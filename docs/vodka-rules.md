@@ -995,3 +995,8 @@ Run `target/loop/w103-ab/0-plain/at-80`. Numbers are from `magick -alpha off`, s
   building outline and lit windows write small or zero alpha, and the lit target #79 shows that geometry lit. w103 at-80
   was 11 s after a late world (69 s); w108 reached it at 32 s. Use scene depth (`CS_GenerateMaterialMasks`' depth SRV), not
   RT0 alpha, before calling geometry missing.
+- **w111/w112 picture runs (main 0788d2c3, 2026-12-19):** street wide shot at 62 s is coherent
+  (`docs/status/w112-street-2026-12-19.jpg`: palms, buildings, car, both characters, clean faces). **Open defect:** in the
+  shocked-expression close-up (w111 at-65) the woman's face has hard-edged dark triangular facets already in G-buffer RT0
+  albedo (`docs/status/w111-face-facets-2026-12-19.png`: RT0 | lit | post); calm-expression shots of the same face are clean.
+  Per-vertex data (blend shapes / wrinkle weights / skinning stream) is suspected, not lighting.
