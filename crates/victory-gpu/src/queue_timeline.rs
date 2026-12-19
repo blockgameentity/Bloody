@@ -15,7 +15,11 @@
 //!   our own work from the call to the slot wait (root publish, streams, injection),
 //!   `between_us` the title's time since the previous call returned; the two fields after them, when
 //!   present: `head_us` (call to the start of its lane-turn wait: the call's own work, any time in a
-//!   backlog, injection) and `turn_us` (waiting for its lane's turn, inside `prep_us`);
+//!   backlog, injection) and `turn_us` (waiting for its lane's turn, inside `prep_us`); then
+//!   `plan_us` (call to the submission being planned: lists cut at their waits, ticket made) and
+//!   `entry_us` (call to `queue_issue::issue` being entered), so `entry_us - plan_us` is the time
+//!   in a hold, a backlog or the release worker's wake, and `head_us - entry_us` the issue
+//!   prologue (frame dump, capture, table watch, arguments snapshot);
 //! - `C <enter_us> <call_us>`: one title call of `ExecuteCommandLists`, from entry to return: the
 //!   time the title's own thread was inside us (a submission issued inline blocks it in the slot
 //!   wait; one in a backlog returns at once);
@@ -186,12 +190,12 @@ impl Drop for HeadClock {
 
 /// One submission (see the module doc for the fields).
 #[allow(clippy::too_many_arguments)]
-pub fn submitted(compute: bool, value: u64, enter_us: u64, wait_us: u64, exec_us: u64, lists: usize, behind: u64, prep_us: u64, between_us: u64, head_us: u64, turn_us: u64) {
+pub fn submitted(compute: bool, value: u64, enter_us: u64, wait_us: u64, exec_us: u64, lists: usize, behind: u64, prep_us: u64, between_us: u64, head_us: u64, turn_us: u64, plan_us: u64, entry_us: u64) {
     if !on() {
         return;
     }
     let lane = if compute { 'c' } else { 'g' };
-    push(format_args!("S {lane} {value} {enter_us} {wait_us} {exec_us} {lists} {behind} {prep_us} {between_us} {head_us} {turn_us}\n"));
+    push(format_args!("S {lane} {value} {enter_us} {wait_us} {exec_us} {lists} {behind} {prep_us} {between_us} {head_us} {turn_us} {plan_us} {entry_us}\n"));
 }
 
 /// A submission's cross-lane waits (`crate::record::xqueue`), only when it
