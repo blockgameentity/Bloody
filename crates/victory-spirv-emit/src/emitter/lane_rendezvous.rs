@@ -78,7 +78,8 @@ pub(crate) fn is_collective_kind(inst: &Inst) -> bool {
     };
     let vector = matches!(v.src[0], Operand::Vector { .. });
     match inst.name() {
-        "v_readlane_b32" | "v_readfirstlane_b32" => vector,
+        // `lane_free`: the word of a lane-independent chain, every invocation has it (`lane_free.rs`).
+        "v_readlane_b32" | "v_readfirstlane_b32" => vector && !inst.lane_free,
         // A scalar may hold EXEC or a saved compare. Vector masks and
         // immediates are already packed and never need a rendezvous.
         "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => matches!(v.src[0], Operand::Scalar { .. }),

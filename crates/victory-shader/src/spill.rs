@@ -29,6 +29,9 @@ const FIRST: u32 = 16;
 pub fn build(native: &NativeProgram) -> Result<Program, ShaderError> {
     let mut p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
     user_data(&mut p, native);
+    if native.stage == HwStage::Cs {
+        crate::lane_free::mark(&mut p);
+    }
     Ok(p)
 }
 

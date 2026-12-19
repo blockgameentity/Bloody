@@ -104,6 +104,12 @@ impl<'a> Emitter<'a> {
         inst: &Inst,
         v: &Valu,
     ) -> Result<Id, Error> {
+        // A lane-independent value (`lane_free.rs`): the shadow, no exchange, in every invocation.
+        if inst.lane_free
+            && let Operand::Vector { .. } = v.src[0]
+        {
+            return Ok(self.bits_of(b, inst, v.src[0]));
+        }
         if let Some(&(site, word)) = self.lane_xchg.first_words.last()
             && site == self.site
         {

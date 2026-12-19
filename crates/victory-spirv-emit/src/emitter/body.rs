@@ -118,6 +118,7 @@ impl<'a> Emitter<'a> {
         if self.udiv_instruction(b) {
             return;
         }
+        self.lane_free_enter(inst);
         self.mask_words_before(b, inst);
         let result = match &inst.fields {
             // The transcendental and three-input families have no core
@@ -137,6 +138,7 @@ impl<'a> Emitter<'a> {
         };
         self.mask_words_after(b, inst);
         self.probe_after(b, inst);
+        self.lane_free_leave(b, inst);
         // Two nested `if`s rather than a let-chain: `self.gap.is_none()`
         // borrows immutably while the body assigns through it.
         #[allow(clippy::collapsible_if)]

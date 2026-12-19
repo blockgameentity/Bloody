@@ -4,7 +4,7 @@
 //! under side A and side B and run as whole workgroups (`wg_ab::translated_ab`; with
 //! `ARCHDIFF_PRINT_STEPS=1` the simulator steps of each side, the dynamic cost). With
 //! `ARCHDIFF_NATIVE=1` each side is also compared with the console reference (`wg.rs`).
-//! `ARCHDIFF_SEEDS` seeds from 7 (default 2), `ARCHDIFF_HOST` (32), `ARCHDIFF_MAX_BYTES` (the
+//! `ARCHDIFF_NAME=<substring>` limits `ARCHDIFF_AB_ALL` to records whose name contains it. `ARCHDIFF_SEEDS` seeds from 7 (default 2), `ARCHDIFF_HOST` (32), `ARCHDIFF_MAX_BYTES` (the
 //! reference's size bound), `ARCHDIFF_GROUP=x,y,z` a workgroup id other than the seed's.
 
 use super::archive;
@@ -44,7 +44,7 @@ fn exact_ab() {
     let host = std::env::var("ARCHDIFF_HOST").ok().and_then(|v| v.parse().ok()).unwrap_or(32u32);
     let seeds = std::env::var("ARCHDIFF_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(2u64);
     let (mut seen, mut matched, mut skipped, mut bad) = (0, 0, 0, Vec::new());
-    for e in archive::compute(&data, "", if all.is_some() { usize::MAX } else { 64 }) {
+    for e in archive::compute(&data, &std::env::var("ARCHDIFF_NAME").unwrap_or_default(), if all.is_some() { usize::MAX } else { 64 }) {
         if let Some(max) = all {
             if !e.program.wave64 || e.program.code.len() > max {
                 continue;

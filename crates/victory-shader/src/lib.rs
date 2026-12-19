@@ -18,6 +18,7 @@ pub mod spv_features;
 pub mod interlock;
 pub mod gfx10;
 pub mod io;
+pub mod lane_free;
 pub mod ir;
 pub mod native;
 pub mod psv;
