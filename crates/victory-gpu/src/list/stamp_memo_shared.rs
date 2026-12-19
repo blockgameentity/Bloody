@@ -148,6 +148,17 @@ pub(super) fn get(key: [u32; 2]) -> Option<Memo> {
     None
 }
 
+/// Pulls in the set a record's entry lives in (a table scan asks for records the thread has not met).
+#[inline]
+pub(super) fn prefetch(key: [u32; 2]) {
+    let t = table();
+    let set = &t.sets[index(t, hash(key))];
+    let p = std::ptr::from_ref(set).cast::<u8>();
+    for k in 0..4 {
+        super::prefetch::line(p.wrapping_add(k * 64));
+    }
+}
+
 /// Stores `m` (the same record replaces itself; otherwise an empty way, else one picked by the
 /// hash). A writer that finds the entry taken skips: the record is stamped whole next time.
 pub(super) fn put(m: &Memo) {

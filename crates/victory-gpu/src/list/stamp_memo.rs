@@ -48,33 +48,40 @@ use super::stamp::Stamp;
 /// Sets of two (16k records a thread, ~1.5 MiB).
 const SETS: usize = 8192;
 
+/// Two cache lines, the first holding what a hit checks (tag, frees, flags, keys, epochs, frame, gens),
+/// the second what it stamps: a set of two is 256 aligned bytes, so a lookup touches the lines it needs
+/// and `stamp_memo_prefetch` knows where they are (w103: a live hit cost ~1 us against 75-110 ns in the bench,
+/// the records of a world frame are cold in cache and each hit was ~3-4 dependent misses over a 112-byte
+/// entry that straddled lines).
 #[derive(Clone, Copy)]
+#[repr(C, align(64))]
 struct Memo {
     /// The record's `i` and generation (`[1..3]` of its words); generation `0` = empty.
     words: [u32; 2],
-    /// Title address of the buffer (`0`: none).
-    target: u64,
-    dev: u64,
+    /// A record of a table entry (kind 0): the entry's free count when it was looked up.
+    frees: u32,
+    has_target: bool,
+    /// A placed texture the CPU may rewrite in place (`placed_volatile`, checked once a frame).
+    volatile: bool,
+    /// Placed texture: its address and the owner of its image (`[0, 0]` for a buffer).
+    keys: [usize; 2],
+    epochs: [u32; 2],
+    frame: u64,
     /// Sum of the mirror and import table generations `dev` was resolved at (both only grow, so
     /// the sum moves when either does); `u64::MAX`: `dev` is asked again on every hit.
     gens: u64,
+    /// Title address of the buffer (`0`: none).
+    target: u64,
+    // Second line.
+    dev: u64,
+    /// `heap_owners` note of a placed view (its address), `0` for a constant view.
+    owner_note: u64,
     size: u32,
     /// The descriptor's length before `stamp_room` cut `size` to its range (`0`: the same as `size`).
     full: u32,
     word6: u32,
     /// The texture slot part of `word6` (`0` for a buffer or the stand-in).
     tex: u32,
-    has_target: bool,
-    /// Placed texture: its address and the owner of its image (`[0, 0]` for a buffer).
-    keys: [usize; 2],
-    /// A placed texture the CPU may rewrite in place (`placed_volatile`, checked once a frame).
-    volatile: bool,
-    epochs: [u32; 2],
-    frame: u64,
-    /// `heap_owners` note of a placed view (its address), `0` for a constant view.
-    owner_note: u64,
-    /// A record of a table entry (kind 0): the entry's free count when it was looked up.
-    frees: u32,
 }
 
 const EMPTY: Memo = Memo {
@@ -405,6 +412,8 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
 
 #[path = "stamp_memo_policy.rs"]
 mod policy;
+#[path = "stamp_memo_prefetch.rs"]
+pub(in crate::list) mod prefetch;
 pub(in crate::list) use policy::heap_enabled;
 use policy::refresh_frame;
 
@@ -562,6 +571,9 @@ mod bench;
 #[cfg(test)]
 #[path = "stamp_contention_bench.rs"]
 mod contention_bench;
+#[cfg(test)]
+#[path = "stamp_prefetch_bench.rs"]
+mod prefetch_bench;
 
 
 #[cfg(test)]

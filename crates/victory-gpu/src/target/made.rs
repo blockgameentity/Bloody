@@ -333,6 +333,12 @@ pub(crate) fn is_dirty(key: usize) -> bool {
     super::dirty::is_dirty(key)
 }
 
+/// Pulls in the filter word [`is_dirty`] reads for `key` (a table scan's prefetch).
+#[inline]
+pub(crate) fn prefetch_dirty(key: usize) {
+    super::dirty::prefetch(key);
+}
+
 /// Whether the image for `key` has to be made again: its memory changed
 /// ([`memory_changed`]). Taken: answering yes clears the mark.
 pub(crate) fn stale(key: usize) -> bool {

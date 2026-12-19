@@ -171,6 +171,12 @@ pub(super) fn is_dirty(key: usize) -> bool {
         && LOCK.lock(&DIRTY).as_ref().is_some_and(|s| s.contains_key(&key))
 }
 
+/// Pulls in the filter word `key` is asked through (the table scan prefetches what its slots will ask).
+#[inline]
+pub(super) fn prefetch(key: usize) {
+    crate::list::prefetch_line(&BITS[bucket(key) >> 6]);
+}
+
 /// Whether any marked key hashes where `key` does (no lock).
 #[inline]
 fn maybe(key: usize) -> bool {

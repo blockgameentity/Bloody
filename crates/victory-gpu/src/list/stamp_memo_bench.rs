@@ -69,7 +69,11 @@ pub(super) fn frames(memo: bool, counted: bool, heap: &Slots, page: &Slots) -> (
     for frame in 0..FRAMES {
         crate::frame::test_advance();
         let mut spent = std::time::Duration::ZERO;
-        for _ in 0..TABLES {
+        let mut each = Vec::new();
+        for _ in 0..TABLES_N.with(|n| if n.get() == 0 { TABLES } else { n.get() }) {
+            // Cold caches before the title copies its records out of the heap: the table it writes is warm, the
+            // records, the memo and the shared words the stamp reads are not.
+            cool();
             let len = 2 + rng.below(9) as usize;
             if cursor + len + SCAN as usize >= PAGE {
                 cursor = 0;
@@ -87,10 +91,18 @@ pub(super) fn frames(memo: bool, counted: bool, heap: &Slots, page: &Slots) -> (
                 super::super::table_fill::note_count(table, len as u64);
             }
             let scanned = std::hint::black_box(stamp_table(table, SCAN));
-            spent += t.elapsed();
+            let took = t.elapsed();
+            spent += took;
+            each.push(took);
             slots += u64::from(frame > 0) * scanned.len;
         }
         if frame > 0 {
+            // A loaded machine preempts a thread now and then, for milliseconds: with `TRIM` the slowest 1 % of
+            // the tables are left out of the sum (what a table costs is what the other 99 % say).
+            if TRIM.with(std::cell::Cell::get) {
+                each.sort_unstable();
+                spent = each[..each.len() - each.len() / 100].iter().sum();
+            }
             total += spent;
         }
     }
@@ -165,4 +177,40 @@ fn bench_table_frames() {
     );
     retire_imports(cb_base, cb_base + (64 << 20));
     retire_imports(tex_base, tex_base + (TEXTURES << 16));
+}
+
+thread_local! {
+    /// Leave the slowest 1 % of the tables out of a frame's time (`frames`).
+    pub(super) static TRIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// Tables per frame (`0`: the default).
+    pub(super) static TABLES_N: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// MiB read before each timed table (`0`: none): the cache a loaded machine leaves a recording thread.
+    pub(super) static COLD_MIB: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COLD: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Reads `COLD_MIB` of memory a line at a time, so the lines the stamp meets next are no longer in L2 (and,
+/// from ~48 MiB on, mostly not in L3 either).
+pub(super) fn cool() {
+    let mib = COLD_MIB.with(std::cell::Cell::get);
+    if mib == 0 {
+        return;
+    }
+    COLD.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() != mib << 17 {
+            *c = vec![1u64; mib << 17];
+        }
+        let mut sum = 0u64;
+        for chunk in c.chunks(8) {
+            sum = sum.wrapping_add(chunk[0]);
+        }
+        std::hint::black_box(sum);
+    });
 }
