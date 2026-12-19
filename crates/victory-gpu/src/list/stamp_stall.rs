@@ -1,0 +1,232 @@
+//! Stall watch of the heap stamping threads (`VICTORY_STAMP_STALL_WATCH`, default on, `=0` off).
+//!
+//! w144-ab: one heap-scan job ran 2.5-7 s of wall time on 16 ms of CPU, in code no timer covers (`heap-scan-2`
+//! `t.stamp` max 7.08 s, sub-timers 1-2 s in all), and the publish that waited for it froze the title for ~10 s.
+//! A timer sees the time only afterwards. This watch names the blocker *while it is stuck*: every whole heap stamp
+//! (and every publish phase) registers `(kind, address, tid, start)` in a small table; a watcher thread polls it
+//! every 100 ms and, for an entry older than `VICTORY_STAMP_STALL_MS` (default 300), logs once the thread's
+//! `/proc/self/task/<tid>/{stat,wchan,syscall}` (state R/S/D, CPU ticks, the futex address or the syscall it sits
+//! in). Counters `stamp_stall.{stuck,max_ms,reported}`.
+//!
+//! Cost on the stamping path: one thread-local read, two relaxed stores and a clock read at the start of a job, one
+//! store and a clock read at its end (~50 ns against a stamp of 4-40 us).
+
+use parking_lot::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+
+const SLOTS: usize = 64;
+
+/// What a registered entry is doing, for the log line.
+#[derive(Clone, Copy)]
+pub(super) enum Kind {
+    Stamp = 1,
+    Import = 2,
+    Publish = 3,
+}
+
+const KINDS: [&str; 4] = ["idle", "heap stamp", "heap import", "publish stamp phase"];
+
+struct Entry {
+    start_ms: AtomicU64,
+    addr: AtomicU64,
+    tid: AtomicU32,
+    kind: AtomicU32,
+    reported: AtomicU64,
+}
+
+static TABLE: [Entry; SLOTS] = [const {
+    Entry {
+        start_ms: AtomicU64::new(0),
+        addr: AtomicU64::new(0),
+        tid: AtomicU32::new(0),
+        kind: AtomicU32::new(0),
+        reported: AtomicU64::new(0),
+    }
+}; SLOTS];
+static NEXT: AtomicU32 = AtomicU32::new(0);
+static STUCK: AtomicU64 = AtomicU64::new(0);
+static MAX_MS: AtomicU64 = AtomicU64::new(0);
+static REPORTED: AtomicU64 = AtomicU64::new(0);
+static OVERFLOW: AtomicU64 = AtomicU64::new(0);
+static WATCHER: Mutex<Option<()>> = Mutex::new(None);
+
+pub(super) fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAMP_STALL_WATCH").is_none_or(|v| v != "0"))
+}
+
+fn threshold_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_STAMP_STALL_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(300).max(1)
+    })
+}
+
+fn now_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    // +1 so that `0` stays "idle".
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+thread_local! {
+    static MINE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn tid() -> u32 {
+    // SAFETY: `gettid` takes no arguments and cannot fail.
+    unsafe { libc::gettid() as u32 }
+}
+
+fn my_entry() -> Option<&'static Entry> {
+    let i = MINE.with(|m| {
+        if m.get().is_none() {
+            let n = NEXT.fetch_add(1, Relaxed) as usize;
+            m.set(Some(n));
+            if n < SLOTS {
+                TABLE[n].tid.store(tid(), Relaxed);
+            }
+        }
+        m.get()
+    })?;
+    if i < SLOTS {
+        Some(&TABLE[i])
+    } else {
+        OVERFLOW.fetch_add(1, Relaxed);
+        None
+    }
+}
+
+/// Registers the running work of this thread until the guard drops. Nested guards are not tracked (the outer
+/// registration stays, the inner one is a no-op).
+pub(super) struct Guard(Option<&'static Entry>);
+
+#[inline]
+pub(super) fn enter(kind: Kind, addr: u64) -> Guard {
+    if !enabled() {
+        return Guard(None);
+    }
+    let Some(e) = my_entry() else { return Guard(None) };
+    if e.start_ms.load(Relaxed) != 0 {
+        return Guard(None);
+    }
+    e.addr.store(addr, Relaxed);
+    e.kind.store(kind as u32, Relaxed);
+    e.start_ms.store(now_ms(), Relaxed);
+    ensure_watcher();
+    Guard(Some(e))
+}
+
+impl Drop for Guard {
+    #[inline]
+    fn drop(&mut self) {
+        let Some(e) = self.0 else { return };
+        let ms = now_ms().saturating_sub(e.start_ms.load(Relaxed));
+        e.start_ms.store(0, Relaxed);
+        if ms >= threshold_ms() {
+            STUCK.fetch_add(1, Relaxed);
+            MAX_MS.fetch_max(ms, Relaxed);
+        }
+    }
+}
+
+fn ensure_watcher() {
+    let mut w = WATCHER.lock();
+    if w.is_some() {
+        return;
+    }
+    *w = Some(());
+    crate::counters::register_provider(fields);
+    if let Err(e) = std::thread::Builder::new().name("stamp-stall".into()).spawn(watch) {
+        tracing::warn!(%e, "no stamp-stall watcher");
+    }
+}
+
+fn watch() {
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let now = now_ms();
+        let limit = threshold_ms();
+        for e in &TABLE {
+            let start = e.start_ms.load(Relaxed);
+            if start == 0 || now.saturating_sub(start) < limit || e.reported.load(Relaxed) == start {
+                continue;
+            }
+            e.reported.store(start, Relaxed);
+            REPORTED.fetch_add(1, Relaxed);
+            let kind = KINDS[(e.kind.load(Relaxed) as usize).min(KINDS.len() - 1)];
+            let tid = e.tid.load(Relaxed);
+            tracing::warn!(
+                kind, slot = format_args!("{:#x}", e.addr.load(Relaxed)), tid, wall_ms = now - start,
+                thread = %thread_state(tid), "a heap stamp job has run past the stall limit"
+            );
+        }
+    }
+}
+
+/// One line of `/proc/self/task/<tid>`: state, CPU ticks (utime+stime), kernel wait channel, syscall.
+fn thread_state(tid: u32) -> String {
+    let read = |f: &str| std::fs::read_to_string(format!("/proc/self/task/{tid}/{f}")).unwrap_or_default();
+    let stat = read("stat");
+    // Fields after the `)` that ends the command: state, ..., utime (12th after it), stime.
+    let rest = stat.rsplit_once(')').map_or("", |(_, r)| r);
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    let (state, ticks) = match f.as_slice() {
+        [state, rest @ ..] if rest.len() > 12 => {
+            let t = |i: usize| rest[i].parse::<u64>().unwrap_or(0);
+            (*state, t(10) + t(11))
+        }
+        _ => ("?", 0),
+    };
+    let wchan = read("wchan");
+    let syscall = read("syscall");
+    format!("state={state} cpu_ticks={ticks} wchan={} syscall={}", wchan.trim(), syscall.trim())
+}
+
+fn fields(out: &mut Vec<(String, u64)>) {
+    for (n, v) in [("stuck", &STUCK), ("max_ms", &MAX_MS), ("reported", &REPORTED), ("overflow", &OVERFLOW)] {
+        out.push((format!("stamp_stall.{n}"), v.load(Relaxed)));
+    }
+}
+
+/// Tests: the entries that have run past `limit_ms` now, as `(kind, addr)`.
+#[cfg(test)]
+pub(super) fn overdue(limit_ms: u64) -> Vec<(&'static str, u64)> {
+    let now = now_ms();
+    TABLE
+        .iter()
+        .filter(|e| e.start_ms.load(Relaxed) != 0 && now.saturating_sub(e.start_ms.load(Relaxed)) >= limit_ms)
+        .map(|e| (KINDS[e.kind.load(Relaxed) as usize], e.addr.load(Relaxed)))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_running_entry_is_overdue_until_its_guard_drops() {
+        let _serial = crate::test_serial::lock();
+        let addr = 0xABCD_0000_u64 + u64::from(tid());
+        let g = enter(Kind::Stamp, addr);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(overdue(20).contains(&("heap stamp", addr)));
+        drop(g);
+        assert!(!overdue(0).iter().any(|(_, a)| *a == addr));
+    }
+
+    #[test]
+    fn a_nested_guard_leaves_the_outer_entry_alone() {
+        let _serial = crate::test_serial::lock();
+        let outer = enter(Kind::Publish, 0x1111_0000 + u64::from(tid()));
+        let inner = enter(Kind::Stamp, 0x2222_0000);
+        drop(inner);
+        assert!(overdue(0).iter().any(|(k, _)| *k == "publish stamp phase"));
+        drop(outer);
+    }
+
+    #[test]
+    fn thread_state_reads_this_thread() {
+        let s = thread_state(tid());
+        assert!(s.starts_with("state=R") || s.starts_with("state=S"), "{s}");
+    }
+}

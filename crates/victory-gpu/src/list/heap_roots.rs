@@ -28,6 +28,8 @@
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+#[path = "heap_light.rs"]
+mod light;
 #[path = "heap_scan.rs"]
 mod heap_scan;
 #[path = "heap_stamp.rs"]
@@ -513,12 +515,13 @@ pub(crate) fn word() -> Option<(u32, u64)> {
             return Some((RESOURCE_HEAP_SLOT, dev));
         }
     }
+    if fast_scan() && async_publish() && light::active() { return light::publish_light(); }
     publish_once(fast_scan() && async_publish())
 }
 
 fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
     heap_stamp::flush_urgent();
-    let _serial = PUBLISH.lock();
+    let mut serial = Some(PUBLISH.lock());
     if allow_cached {
         let dev = FAST_DEV_ADDR.load(Ordering::Acquire);
         if dev != 0 { return Some((RESOURCE_HEAP_SLOT, dev)); }
@@ -535,6 +538,7 @@ fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
         let already = IMPORTED_START.load(Ordering::Acquire) == heap.start
             && IMPORTED_COUNT.load(Ordering::Acquire) == heap.count;
         let imported = (!already).then(|| {
+            let _watch = super::stamp_stall::enter(super::stamp_stall::Kind::Import, heap.start);
             let got = crate::resource::import_span(heap.start, u64::from(heap.count).saturating_mul(heap.step));
             if got.is_some() {
                 IMPORTED_COUNT.store(heap.count, Ordering::Relaxed);
@@ -557,27 +561,21 @@ fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
         jobs.extend(back);
     }
     let gather_us = began.elapsed().as_micros() as u64;
+    light::early(&mut serial, start, allow_cached);
+    let _watch = super::stamp_stall::enter(super::stamp_stall::Kind::Publish, start);
     let results = stamp_jobs(start, step, &jobs);
     let owed = results.iter().filter(|r| r.2 == State::Deferred).count();
     let stamped = settled + results.iter().filter(|r| r.2 != State::Open).count();
     commit(start, count, step, results, false);
-    {
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-        if n <= 4 || n.is_power_of_two() || began.elapsed().as_millis() >= 20 {
-            tracing::info!(
-                n, count, looked, stamped, jobs = jobs.len(), owed, deferred = deferred_n,
-                us = began.elapsed().as_micros() as u64, gather_us, imported = imported.is_some(),
-                "the resource heap's descriptors stamped"
-            );
-        }
-    }
+    light::log_publish(began, [count.into(), looked as u64, stamped as u64, jobs.len() as u64, owed as u64, deferred_n as u64, gather_us, imported.is_some().into()]);
+    drop(_watch);
     let now_ms = fast_now_ms();
     LAST_PUBLISH_MS.store(now_ms, Ordering::Relaxed);
     let dev_addr = crate::resource::device_address_of(start);
     if dev_addr != 0 && fast_scan() {
         FAST_NEXT_SWEEP_MS.store(now_ms.saturating_add(SWEEP_INTERVAL.as_millis() as u64), Ordering::Relaxed);
         FAST_DEV_ADDR.store(dev_addr, Ordering::Release);
+        light::mark_published();
         if async_publish() { worker_ensure_started(); }
     }
     Some((RESOURCE_HEAP_SLOT, dev_addr))
