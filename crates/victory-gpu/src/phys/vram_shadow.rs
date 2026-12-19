@@ -130,7 +130,15 @@ const MIN_PAGES: u64 = 4;
 /// sees bytes at most that stale, not poison.
 pub(super) fn small_enabled() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("VICTORY_VRAM_SHADOW_SMALL").is_some_and(|v| v == "1"))
+    *V.get_or_init(|| std::env::var_os("VICTORY_VRAM_SHADOW_SMALL").is_some_and(|v| v == "1" || v == "only"))
+}
+
+/// `VICTORY_VRAM_SHADOW_SMALL=only`: small shadows without the page-trapping ones. w106 `2-vram_shadow-1`: with
+/// `=1` the large mode shadowed 184 MB in its first seconds, one title access hit a trapped page and the
+/// process died 26 s in, before any small shadow was made.
+fn small_only() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("VICTORY_VRAM_SHADOW_SMALL").is_some_and(|v| v == "only"))
 }
 
 pub(super) fn small_min() -> u64 {
@@ -271,7 +279,7 @@ pub(crate) fn note_ranges(list: usize, ranges: &[(u64, u64)]) {
             if !ok {
                 continue;
             }
-        } else if len < min_bytes() {
+        } else if len < min_bytes() || small_only() {
             continue;
         }
         let fresh = SEEN.with(|s| {
