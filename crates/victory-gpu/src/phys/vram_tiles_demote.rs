@@ -48,7 +48,10 @@ fn demote_entry(
     match policy {
         DemotePolicy::NoBan | DemotePolicy::Written => reg.demote_page(key, false, false),
         DemotePolicy::MarkHost => reg.demote_page(key, true, false),
-        DemotePolicy::FaultCooldown => reg.demote_page_cooldown(key, crate::frame::current(), 30, 3, false),
+        DemotePolicy::FaultCooldown => {
+            let (base, strikes) = super::fault::fault_cooldown();
+            reg.demote_page_cooldown(key, crate::frame::current(), base, strikes, false)
+        },
         DemotePolicy::MixedCooldown => reg.demote_page_cooldown(key, crate::frame::current(), 30, u32::MAX, false),
         DemotePolicy::MixedHold(until) => reg.demote_page_hold(key, until),
     }

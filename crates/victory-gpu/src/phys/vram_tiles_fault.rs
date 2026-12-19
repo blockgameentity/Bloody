@@ -121,6 +121,18 @@ pub(super) fn lock_gate(tile: &TileState) -> Option<MutexGuard<'_, ()>> {
     }
 }
 
+/// The cooldown a tile the CPU faulted on sits out before it is promoted again (frames, doubling per strike),
+/// and the strikes after which it stays on the host (`VICTORY_VRAM_TILES_FAULT_COOLDOWN` 30,
+/// `VICTORY_VRAM_TILES_FAULT_STRIKES` 3): w109 promoted 27,421 tiles for 11,392 CPU demotions, so a tile the
+/// title keeps reading went through up to three promote / snapshot / demote cycles before it was left alone.
+pub(super) fn fault_cooldown() -> (u64, u32) {
+    static C: OnceLock<(u64, u32)> = OnceLock::new();
+    *C.get_or_init(|| {
+        let get = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        (get("VICTORY_VRAM_TILES_FAULT_COOLDOWN", 30), get("VICTORY_VRAM_TILES_FAULT_STRIKES", 3) as u32)
+    })
+}
+
 /// Tiles read ahead of a sequential scan at most (`VICTORY_VRAM_TILES_READAHEAD`, default 16, `0` = off).
 pub(super) fn readahead_max() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();

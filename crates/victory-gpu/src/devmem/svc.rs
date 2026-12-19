@@ -179,3 +179,34 @@ fn fields(out: &mut Vec<(String, u64)>) {
 fn thread_name(tid: u64) -> String {
     std::fs::read_to_string(format!("/proc/self/task/{tid}/comm")).map_or_else(|_| "?".into(), |s| s.trim().to_owned())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a thread that entered is a service thread; `answered` runs the answer either way, and
+    /// a service thread's answer is timed and counted.
+    #[test]
+    fn a_service_thread_is_known_and_its_answers_are_counted() {
+        assert!(!in_service());
+        assert_eq!(answered(0x1000, false, Fault::default(), || 7), 7);
+        let before = ANSWERS.load(Relaxed);
+        let n = std::thread::spawn(|| {
+            assert!(!in_service());
+            enter(3);
+            assert!(in_service());
+            phase(Phase::GpuWait);
+            let r = answered(0x2000, true, Fault { rip: 1, rsp: 2, write: true, tid: 4 }, || {
+                assert_eq!(PHASE[3].load(Relaxed), Phase::Answer as u32);
+                9
+            });
+            assert_eq!(PHASE[3].load(Relaxed), Phase::Idle as u32);
+            r
+        })
+        .join()
+        .unwrap();
+        assert_eq!(n, 9);
+        assert!(ANSWERS.load(Relaxed) > before);
+        assert!((1..=MAX_SERVERS).contains(&servers()));
+    }
+}
