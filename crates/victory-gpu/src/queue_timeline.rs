@@ -24,6 +24,10 @@
 //!   its first and last mark, and the sum of its timed intervals;
 //! - `W <lane> <value> <graphics> <compute>`: the timeline values a submission
 //!   waited for on the lanes (`crate::record::xqueue`; only when non-zero);
+//! - `H <enter_us> <streams_us> <publish_us> <inject_us> <plan_us>`: how the call-side half of one
+//!   `ExecuteCommandLists` (joined to its `C`/`S` line by `enter_us`) spent its time on the title's
+//!   thread before queueing: list-to-stream copy, root-table publish, per-list pipeline state, lane
+//!   choice and value-wait planning (`HeadClock`);
 //! - `P <unix_us> <frame>`: a present.
 //!
 //! GPU ticks are only compared with GPU ticks (the gap between one
@@ -138,6 +142,48 @@ impl Drop for ExitMark {
     }
 }
 
+/// Laps of the call-side half of `ExecuteCommandLists` (the part that runs on the title's own thread
+/// before the submission is queued or issued), written as `H <enter_us> <streams> <publish> <inject> <plan>`
+/// (us) when dropped: `streams` the list-to-stream copy, `publish` the root-table publish, `inject`
+/// the per-list pipeline state, `plan` lane choice + value waits + carried slices. What is left of the
+/// call (`C`) after them is the queue hand-over and, inline, the issue itself.
+pub struct HeadClock {
+    enter_us: Option<u64>,
+    last: std::time::Instant,
+    laps: [u64; HEAD_STAGES],
+}
+
+/// Stages a [`HeadClock`] keeps.
+pub const HEAD_STAGES: usize = 4;
+
+impl HeadClock {
+    /// A clock for a call that entered at `enter_us` (`None`: the timeline is off, nothing is kept).
+    pub fn new(enter_us: Option<u64>) -> Self {
+        Self { enter_us, last: std::time::Instant::now(), laps: [0; HEAD_STAGES] }
+    }
+
+    /// Charges the time since the previous lap (or the start) to `stage`.
+    pub fn lap(&mut self, stage: usize) {
+        if self.enter_us.is_none() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if let Some(slot) = self.laps.get_mut(stage) {
+            *slot += now.duration_since(self.last).as_micros() as u64;
+        }
+        self.last = now;
+    }
+}
+
+impl Drop for HeadClock {
+    fn drop(&mut self) {
+        if let Some(enter) = self.enter_us.filter(|_| on() && self.laps.iter().any(|&l| l > 0)) {
+            let [a, b, c, d] = self.laps;
+            push(format_args!("H {enter} {a} {b} {c} {d}\n"));
+        }
+    }
+}
+
 /// One submission (see the module doc for the fields).
 #[allow(clippy::too_many_arguments)]
 pub fn submitted(compute: bool, value: u64, enter_us: u64, wait_us: u64, exec_us: u64, lists: usize, behind: u64, prep_us: u64, between_us: u64, head_us: u64, turn_us: u64) {
@@ -179,6 +225,19 @@ pub fn presented(frame: u64) {
 mod tests {
     use super::beside_counters;
     use std::path::Path;
+    use super::HeadClock;
+
+    #[test]
+    fn a_head_clock_keeps_nothing_without_a_timeline_and_charges_laps_to_their_stage_with_one() {
+        let mut off = HeadClock::new(None);
+        off.lap(0);
+        assert_eq!(off.laps, [0; 4]);
+        let mut on = HeadClock::new(Some(7));
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        on.lap(2);
+        on.lap(9); // past the stages: ignored, never a panic
+        assert!(on.laps[2] >= 3_000 && on.laps[0] == 0 && on.laps[3] == 0, "{:?}", on.laps);
+    }
 
     #[test]
     fn the_file_sits_beside_the_counters_with_their_suffix() {

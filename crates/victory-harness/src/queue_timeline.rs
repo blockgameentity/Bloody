@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 mod anatomy;
+pub mod head;
 mod lock;
 mod overlap;
 
@@ -65,6 +66,8 @@ pub struct QueueCost {
     pub has_head: bool,
     /// Clock-joined decomposition of the idle time and the in-flight replay (`anatomy`).
     pub anatomy: Option<anatomy::Anatomy>,
+    /// Where the title's thread spends the call-side half of `ExecuteCommandLists` (`head`).
+    pub head_split: Option<head::HeadSplit>,
 }
 
 /// The file for a counters path (same rule as the child's).
@@ -252,6 +255,7 @@ pub(crate) fn compute_selected(text: &str, frames: Option<f64>, selected: impl F
         })
         .collect();
     q.anatomy = anatomy::analyze(&rows, q.frames);
+    q.head_split = Some(head::analyze(text, &selected)).filter(|h| h.calls > 0);
     Some(q)
 }
 
@@ -321,6 +325,9 @@ impl QueueCost {
         }
         if let Some(a) = &self.anatomy {
             out.extend(a.lines());
+        }
+        if let Some(line) = self.head_split.as_ref().and_then(|h| h.line(self.frames)) {
+            out.push(line);
         }
         let c = &self.compute;
         if c.submits > 0 {
