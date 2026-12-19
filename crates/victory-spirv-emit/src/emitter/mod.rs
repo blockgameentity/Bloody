@@ -336,6 +336,8 @@ mod tests_diff10_exec;
 #[cfg(test)]
 mod tests_legacy_lift;
 #[cfg(test)]
+mod tests_diff11_vodka;
+#[cfg(test)]
 mod tests_float_controls;
 #[cfg(test)]
 mod tests_spv_features;
