@@ -110,10 +110,11 @@ fn limits(device: &Device) -> (Limits, Limits) {
                 .min(m.max_task_work_group_total_count),
         );
         let cap = mesh_max();
-        Limits {
+        let limits = Limits {
             axis: min3(m.max_mesh_work_group_count, m.max_task_work_group_count),
             total: if cap == 0 { hw } else { hw.min(cap) },
-        }
+        };
+        if super::one_dim::enabled() { limits.one_dimension() } else { limits }
     } else {
         dispatch
     };
