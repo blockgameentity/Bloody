@@ -759,3 +759,87 @@ VICTORY_DUMP_VIEWS=all-named HEAVY_EXCLUSIVE=1 scripts/gpu ./target/release/vict
   --max-rss 20480 --frame-dump --out target/loop/t3-allviews -- ./target/release/victory run <title.exe> --execute
 scripts/shell python3 -I scripts/range_consumers.py target/loop/t3-allviews/frame-dump.txt bvh_skinning --show 20
 ```
+
+## Complete sweep of vodka's special cases (2026-12-19)
+
+Source: `/tmp/bloody-vodka-current` (vodka `6a4f304` + HEAD notes). Everything vodka does that is specific
+to this title is one of four kinds. This section is the index; the per-family evidence is in the
+sections above and in `docs/vodka-map.md` (hash map, 300 rows). Columns: **picture** = can it change
+what is on screen (y/n/AMD-only), **ours** = file or switch, status as above (a/b/c) plus **MISSING**.
+
+### 1. Translator rules by hash (`emit/by_hash/*.rs`, 20 lists) and `lower.rs` tables
+
+All 20 lists are accounted for in "Rules (`by_hash/*.rs`)" above: `stripped_gone` (66), `idle_lds_reads`
+(46), `swizzle_exec`, `unread`, `chosen_samplers` (47), `bounded_scalar_reads`, `counted_views`,
+`own_barriers`, `exchanged_adds`, `half_wave_lds`, `batched_lane_reads`, `alike`, `ordered_views` (10),
+`whole` (151), `lds_bytes`, `fog_tile_bounds`, `defrag_scan`, `profiles`, `rules`, `reflection_tests`.
+No row is MISSING; the only status-b rows that stay opt-in are `chosen_samplers`
+(`VICTORY_SAMPLER_STATE=1`, dark frames in b56-b58) and `ordered_views` on devices with no fragment
+interlock.
+
+### 2. `CODE` patches (28 entries) and the two opt-in code tables
+
+The 28 default entries are in "Code patches" above (ported: `CalcChunkOffsets`, `DefragHeap`,
+`TransmissionVolumetrics*`, `PS_PedTexturedCutOutTint_Zero` POPS wait; c: vodka's split-wave fixes and
+the atlas layout of issue #2806). Two more tables exist in `by_hash.rs` and were **not listed before**;
+both are off by default in vodka itself, so neither is a parity target:
+
+| vodka table | what | picture | ours | status |
+|---|---|---|---|---|
+| `WATER_TAPS` (`LARP_WATER_TAPS=1`, code len 78528, FNV `50dd1599dd208467`: `CS_TemporalResolve2_Water`) | "Private A/B" from PoolBoyVI #1285: makes the 3x3 temporal search use all four projected taps (two code words at 0x114, 0x1d8) | y (water reflections history), but a deliberate divergence from the console | none; ours runs the title's own code | c (vodka opt-in experiment) |
+| `SUN_TILE_PACK` (`LARP_SUN_TILE_PACK=1`) | sun-shadow tile-flag packing correction from Whiskey v0.1.1 | y (sun tiles), unproven | none | c (vodka: "off by default pending visual checks") |
+
+### 3. Replacement shaders (`shaders/replace`, 204 files = 110 programs + sidecars)
+
+Spec only (policy: no HLSL). Families already compared are in the sections above ("Tiled-lighting
+chain", "indirect_diffuse_lighting / indirect_light_probes", "Misc families", "Shadows family",
+"Lowering audit"). The programs **not covered by any earlier row** are below. Each header says what the
+rewrite is; none states a departure from the console code except where marked.
+
+| program (theirs) | what the replacement is | picture | ours | status |
+|---|---|---|---|---|
+| `7c649c42` `PS_Composite` (final post pass) | speed rewrite (50 `v_mul_legacy`, 11 med3 NaN emulations folded). Keeps `log2(x)` for `x <= 0` / non-finite as -126 and replaces a non-finite colour at the 3D-LUT input with 0 (#1418 "purple outline") | y (post) | our translation runs the title's code; `v_min/v_max/v_med3` NaN rules are in (`VICTORY_NAN_MINMAX`, `NMin/NMax`), `SignedZeroInfNanPreserve` on | a by construction; **no CPU proof of the purple-outline case**: it needs a frame where a NaN reaches the LUT (look for `NAN` in `passes.md` before `PS_Composite`) |
+| `456f02b5` `PS_CompositeIndirectDrawBlend` + `e732a8b4` `VS_TileGridDefaultPass` (DoF composite, 8x8 tile grid, TOPO 19) | speed: early discard when `\|cocBias\| <= 0.5` (alpha provably 0), zero-GS rectangle expansion | y (DoF) | rect lists: `rect_gs.rs`; the early-out is exact arithmetic, not a semantic change | a |
+| `43e24028` `PS_DeferredTextured`, `43fc2af1` `PS_DeferredTexturedStdNC` | speed: drop software `v_cmp_class`, f16 round trips, QuadReadLaneAt -> `ddx_coarse`, native discard | y (G-buffer) | quad reads: `dpp.rs`/swizzle; discard = EXEC clear; f16 round trips are exact in `f16native` | a |
+| `c3f65a5e` `PS_FogVolumeProxy` | speed rewrite of the console's two copies of one body; writes image atomic ORs (3-D fog slices, 2-D masks), no colour target | y (fog) | translation of the title's code; image atomics emitted; fog tile bounds rule is `fog_tile_bounds` | a |
+| `6539386a` / `64ea0f34` `PS_PropFoliageDeferredTo_GBuffer` | speed: helper-lane skip of the voxel loop, 67 `v_mul_legacy`, `ddx_coarse` | y (foliage) | `finite.rs` legacy product, quad ops | a |
+| `2d0cace6` `PS_HairStrandVBuffer` | covered (row above) | y | | a |
+| `5bd95fde` / `f841ad74` `MS_VS_PedTransformPreSkinD` | covered (index kill, `mesh_alloc.rs`) | y | | CPU tested |
+| disabled `89a62261`, `adc5c689`, `a6a6702e`, `b7a81f5b` (foliage / ground-cover / PBR meshlet mesh shaders) | **withdrawn by vodka since 0.4.9**: vertex explosions (issue #16): a packed-meshlet index bug in its own HLSL | n | none, none needed | c |
+| `0aa79340` `CS_FormulaOperation` (animation-graph binary16 evaluator; our hash `2b1c348041e3c771` by name, **not in `docs/vodka-map.md`**: the map predates the file) | keeps the first 4096 workspace words in group memory because **RADV** read stale typed-UAV values between rounds under vkd3d-proton (LarpCity #183, vodka-rdna #51). The half-precision rounding it spells out (`1/y` and the angle reduction rounded to f16) is what the title's own `v_*_f16` code does | y (character / facial rig) | title code translated as is; f16 results via `f16native` (bit-identical to the emulation, fuzzed in `tests_diff*`) | a for semantics; the stale-read is a vkd3d/RADV bug (c). Hash mapping unverified: the BLAKE3 join (`vodka_map` test) was not rerun |
+| `02737aba` `CS_ComputeClosestDepth`, `32ed072b` `CS_LaserLightShadowRaytracing`, `caf96a32` `CS_CollisionRaytraced`, `be59cd59` `CS_PPR_Raytrace`, all `CS_ScreenProbes_TraceRays*`, `CS_RaytraceVBuffer*`, `CS_RaytraceShadows*`, `rtdirectionalshadows:*` (25), `TraceShadowRays*` (9) | the console's BVH walk replaced by a host ray query (`sites/table.rs`: 7 site tables) | y with RT on | RT consumers: skipped with `VICTORY_RAYTRACING=off`; no Vulkan RT walk yet (`docs/rt-plan.md`) | c until the RT path lands |
+| `34fb51b8` `CS_ScreenProbes_TemporalResolve_ReflectiveCaustics`, `c44697c4`..`47c46db3` `CS_DeferredGather_*`, `2dc364df`/`940c2635` `CS_FinalGather_*`, `b1317a69` `CS_VirtualTable_SortJobs`, `0908c3a8` `CS_CloudDensityField`, `6697dff1` `CS_GatherRaymarchedLocalLightsClassified16`, `ecbdc68c`..`d72397c7` water `ClassifyTiles*`/`CombineFacingCount*`, `926c46ba` `TransmissionVolumetricsSubmerged`, `a25ed0e3` `WindNew:CS_ProjectionIteration` | speed rewrites; headers list only dropped redundancies, vectorised loads and `[WaveSize(32)]`. `SortJobs` adds an explicit `group != 0` early return that the original code has as a precondition | y | title code translated; `SortJobs`: ours runs the original, same precondition | a |
+
+### 4. Runtime (`larp-gpu`, `larp-game`, `larp-shader` switches)
+
+vodka's runtime is D3D12 host plumbing for the title's console API: descriptor promotion, copy slabs,
+mip streaming (`larp-game/mips.rs` keys one build by BLAKE3 and a `readback_hash`), upscalers, Reflex,
+frame pacing, DirectStorage. It passes the title's pipeline state through to D3D12 unchanged. What
+reaches the picture:
+
+| vodka | what | picture | ours | status |
+|---|---|---|---|---|
+| `host_blend` (`pipeline/host.rs`): "the console ignores blending on integer targets" (the world enables blend on an `R8_UINT` target) | blend disabled on `UINT`/`SINT` targets | y/driver (blend on an integer format is undefined in Vulkan; validation error) | **was MISSING; now `VICTORY_INTEGER_BLEND` (default on, `=0` old), `pipeline/dynamic.rs::integer_target`**, unit test `an_integer_target_never_blends`; runtime state, no re-warm | b |
+| `OMSetSampleMaskX` quad masks (`set_quad_mask`, `quad_pipeline`) | LOD cross-fade masks | y | `VICTORY_QUAD_MASK=1` (opt-in, CPU-proved) | b (opt-in, see above) |
+| dual-source blend: D3D12 rejects a dual-source PSO if an unbound target still blends | target 1..7 blend off | y | `pipeline/dual_source.rs` (targets 1..7 write mask 0) | a |
+| rect lists / quads draw as triangles; zero-GS expansion for `e732a8b4` | topology | y | `rect_gs.rs`, `topology.rs` | a |
+| `indirect.rs` bounded arguments, `OVER`/`BOUNDED` dispatch split | clamps garbage indirect args, splits > 65535 groups | y | clamp kept at 2^31-1 x 65535 x 65535 (`indirect` row above) | a |
+| `formatviews.rs` (`R9G9B9E5` via `R32_UINT`) | placed alias view | y | `hazard::written_alias` | a |
+| `halves.rs` (typed buffer 16-bit halves as uint views) | `_d16` packing | y | `typed_format*.rs`, b45 R16_UINT fix | a |
+| `primitive.rs` rectangle's fourth corner `v0 + v2 - v1` | geometry | y | `rect_gs.rs` (from VS outputs, as the hardware does) | a |
+| `rootsize.rs` (engine's own root-view sizes; a 1 MiB cut once left mesh streams stale) | view bounds | y | our views use the whole import; `VICTORY_VIEW_BOUNDED_LOADS` family | a |
+| `planes.rs` (a second display plane for the Series S interface, premultiplied over the 3D plane) | present composition | y on a Series S preset only | `queue.rs` reads the primary plane; we run the Series X preset (one plane, the title lays its UI over itself) | a for Series X; MISSING for Series S (not a target) |
+| `LARP_MESH_EDGE_FLAGS` (corner edge flag at bit 9) | vodka takes 10 index bits by default, 9 opt-in | y | `export/mesh.rs` masks `0x1ff` always (the correct reading) | a (ours is the opt-in form) |
+| `LARP_NO_LIVE_QUADS` / `KILLS_GO_ON` / `RDNA_DISCARD_PROGRAMS` | AMD drivers lose the device on live-quad kills (larp #353) | AMD only | NVIDIA host keeps live quads (default) | c |
+| `LARP_PLAIN_INTS`, `LARP_AMD_FAST_FP`, `LARP_AMD_GLASS_PREPASS`, `nonuniform.rs` (`3e28ebd6`) | AMD compiler crash workarounds | AMD only | none | c |
+| `LARP_EARLY_DEPTH_RECOVER`, `LARP_MATERIAL_READS`, `LARP_INPUT_CASTS`, `LARP_HALF_INDEX`, `LARP_EXACT_VIEW_ID`, `LARP_WAVE_FAST_SKIP`, `LARP_PIXEL_WAVE_SKIP` | DXIL optimiser / compile-time switches | n (speed) | n/a (no DXIL) | c |
+| `LARP_ARRAY_VIEWS` (2-D descriptor bound to an array declaration -> one-slice array view) | D3D12 shape check | y if the title does it | opt-in in vodka too; ours picks the image dimension per view | open: check `note_shape_mismatch`-style counter if arrays go black |
+| `postfx.rs` strips (vignette, dark edges, DoF, heat haze), `LARP_RAIN_FIX`, `LARP_WEATHER_FIX`, `LARP_TEXTURE_DETAIL`, `LARP_TRAFFIC_DENSITY` | user options changing the title's look or game state | y by choice | not ported; defaults keep the console picture | n/a |
+| HDR (`hdr.rs`), DLSS/FSR/XeSS, Reflex, frame warp, sharpen | presentation | y by choice | n/a here (native target) | n/a |
+| copy slabs, descriptor/CBV/SRV caches, promoted bindings, `PromotedStageCache`, watch/heapfeed/finals, `cullfirst`, `sendprep` | D3D12 CPU and memory overhead | n | n/a | c |
+
+**Result of the sweep.** Nothing else on vodka's side that is specific to the picture was found
+missing beyond the integer-target blend (now fixed) and the items already tracked above (quad mask
+opt-in, sampler state opt-in, cube/subresource bounds and division/zero-check items owned by another
+agent). The uncertain rows are `PS_Composite`'s NaN sanitisation (needs a frame with a NaN at the LUT
+input), the `CS_FormulaOperation` hash join, and `LARP_ARRAY_VIEWS`.
