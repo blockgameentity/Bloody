@@ -456,6 +456,11 @@ impl Held {
     pub fn unlist(&self) {
         crate::sanitize::retired_at(self.base);
     }
+
+    /// The raw `VkBuffer` handle of this import: what an `IMPORTS` value names it by.
+    pub fn buffer_id(&self) -> u64 {
+        ash::vk::Handle::as_raw(self.buffer)
+    }
 }
 
 impl Drop for Held {

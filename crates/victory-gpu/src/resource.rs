@@ -335,6 +335,8 @@ pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> u64 {
 #[cfg(test)]
 pub(crate) use import_cache::ROOT_FAST;
 mod overlay;
+#[path = "resource/import_heal.rs"]
+mod import_heal;
 pub(crate) use snapshot::{ImportRange, import_ranges, imported_spans, read_mirror};
 
 #[cfg(test)]
@@ -1221,21 +1223,19 @@ pub(crate) fn retire_imports(start: u64, end: u64) -> u64 {
     // `IMPORTS.remove` and `IMPORT_HELD.remove`.
     let mut all = IMPORTS.write();
     let mut held = IMPORT_HELD.write();
-    let ranges: Vec<std::ops::Range<u64>> = all
-        .overlapping(&(retire_start..retire_end))
-        .map(|(r, _)| r.clone())
-        .collect();
+    import_heal::register();
+    let heal = import_heal::enabled();
+    let (ranges, retired) =
+        import_heal::retire_range(&mut all, &mut held, retire_start, retire_end, |h| h.buffer_id(), heal);
     if ranges.is_empty() {
         return 0;
     }
-    let mut retired_held = 0u64;
-    for r in &ranges {
-        all.remove(r.clone());
-        if let Some(h) = held.remove(&r.start) {
-            crate::counters::import_gone(r.end - r.start);
-            crate::remap::retire_unlisted(h, r.end - r.start);
-            retired_held += 1;
-        }
+    let retired_held = retired.len() as u64;
+    for r in retired {
+        let len = r.range.end - r.range.start;
+        import_heal::note((r.range.start, r.range.end), r.device, r.buffer, r.found, heal);
+        crate::counters::import_gone(len);
+        crate::remap::retire_unlisted(r.owner, len);
     }
     drop(held);
     drop(all);
@@ -1353,7 +1353,7 @@ pub(crate) fn hold_import_at(base: u64, bytes: u64, buffer: u64, device: u64, in
         return;
     }
     let end = base.saturating_add(bytes);
-    let (moved, _) = overlay::insert(&mut IMPORTS.write(), None, base, end, (buffer, device, into));
+    let (moved, _) = overlay::insert::<()>(&mut IMPORTS.write(), None, base, end, (buffer, device, into));
     IMPORT_MIN.fetch_min(base, std::sync::atomic::Ordering::Release);
     IMPORT_MAX.fetch_max(end, std::sync::atomic::Ordering::Release);
     overlay::report(moved);
@@ -1825,6 +1825,7 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
     }
     guard.finish(Some(import.buffer));
     crate::counters::import_made(span);
+    import_heal::made(base, span, import.device_address);
     tracing::debug!(
         base = format_args!("{base:#x}"),
         buffer = format_args!("{:#x}", import.buffer),
@@ -3997,8 +3998,28 @@ pub(crate) fn import_windows() -> Vec<(u64, u64, u64)> {
 /// heap (`buffer`, `device` address of `va`, `into` = offset of `va` in the
 /// buffer). Descriptors stamped from the old window are restamped.
 pub(crate) fn devmem_publish(va: u64, len: u64, buffer: u64, device: u64, into: u64) {
-    let _ = overlay::insert(&mut IMPORTS.write(), None, va, va + len, (buffer, device, into));
+    if window_keeps_held() {
+        // A window cut into a host import leaves its head and/or tail in the table, and the memory they name must stay
+        // keyed at each surviving start (`overlay::insert`), or a remap that retires only the head frees memory the tail
+        // still names (a window is a shadow now: `h3-hair`, Xid 31 at the last page of a 3.2 MB import).
+        let orphans = {
+            let mut all = IMPORTS.write();
+            let mut held = IMPORT_HELD.write();
+            overlay::insert(&mut all, Some(&mut *held), va, va + len, (buffer, device, into)).1
+        };
+        for h in orphans {
+            crate::remap::retire_unlisted(h, 0);
+        }
+    } else {
+        let _ = overlay::insert::<()>(&mut IMPORTS.write(), None, va, va + len, (buffer, device, into));
+    }
     crate::list::heap_roots::on_import_retired(va, va + len);
+}
+
+/// `VICTORY_WINDOW_HELD=0`: windows over an import leave its memory keyed by the import's own start only (the old bookkeeping).
+fn window_keeps_held() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_WINDOW_HELD").is_some_and(|v| v == "0"))
 }
 
 /// Forgets the window of a device-local placement; the next bind of these

@@ -11,12 +11,10 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
-
-use victory_vulkan::mirror::Held;
 
 pub(super) type Map = rangemap::RangeMap<u64, (u64, u64, u64)>;
-pub(super) type HeldMap = HashMap<u64, Arc<Held>>;
+/// The key bookkeeping of [`insert`], for any owner type (the tests use plain values: a `Held` needs a device).
+pub(super) type Keyed<H> = HashMap<u64, H>;
 
 /// The part past `hi` of the range holding `hi`, with its value moved to `hi`.
 fn suffix_at(all: &Map, hi: u64) -> Option<(Range<u64>, (u64, u64, u64))> {
@@ -94,13 +92,13 @@ pub(super) fn report(moved: Vec<Moved>) {
 /// answered (to be retired) when nothing is; a tail past a range that starts
 /// before the window shares the memory. Answers the ranges that moved and the
 /// memory nothing names any more.
-pub(super) fn insert(
+pub(super) fn insert<H: Clone>(
     all: &mut Map,
-    held: Option<&mut HeldMap>,
+    held: Option<&mut Keyed<H>>,
     lo: u64,
     hi: u64,
     value: (u64, u64, u64),
-) -> (Vec<Moved>, Vec<Arc<Held>>) {
+) -> (Vec<Moved>, Vec<H>) {
     if hi <= lo {
         return (Vec::new(), Vec::new());
     }
@@ -159,7 +157,7 @@ mod tests {
     fn a_window_over_the_head_of_a_range_keeps_its_tail_addresses() {
         let mut all = Map::new();
         all.insert(0x1000..0x9000, (1, 0x10_0000, 0x500));
-        let (moved, orphans) = insert(&mut all, None, 0, 0x4000, (2, 0x90_0000, 0));
+        let (moved, orphans) = insert::<()>(&mut all, None, 0, 0x4000, (2, 0x90_0000, 0));
         assert_eq!(moved, vec![(0, 0x1000, true), (0x1000, 0x4000, false)], "the unmapped head, then the swallowed part");
         assert!(orphans.is_empty());
         assert_eq!(dev(&all, 0x2000), Some(0x90_2000), "inside the window: the window's");
@@ -173,9 +171,9 @@ mod tests {
         let mut all = Map::new();
         all.insert(0x1000..0x9000, (1, 0x10_0000, 0));
         // The same addresses again: nothing moved.
-        let (moved, _) = insert(&mut all, None, 0x2000, 0x3000, (1, 0x10_1000, 0x1000));
+        let (moved, _) = insert::<()>(&mut all, None, 0x2000, 0x3000, (1, 0x10_1000, 0x1000));
         assert!(moved.is_empty(), "{moved:x?}");
-        let (moved, _) = insert(&mut all, None, 0x2000, 0x3000, (3, 0x70_0000, 0));
+        let (moved, _) = insert::<()>(&mut all, None, 0x2000, 0x3000, (3, 0x70_0000, 0));
         assert_eq!(moved, vec![(0x2000, 0x3000, false)]);
         assert_eq!(dev(&all, 0x1800), Some(0x10_0800), "prefix unchanged");
         assert_eq!(dev(&all, 0x8000), Some(0x10_7000), "suffix unchanged");
@@ -191,9 +189,9 @@ mod tests {
     fn a_window_over_unmapped_bytes_answers_the_gaps() {
         let mut all = Map::new();
         all.insert(0x3000..0x5000, (1, 0x10_3000, 0));
-        let (moved, _) = insert(&mut all, None, 0x1000, 0x8000, (1, 0x10_1000, 0));
+        let (moved, _) = insert::<()>(&mut all, None, 0x1000, 0x8000, (1, 0x10_1000, 0));
         assert_eq!(moved, vec![(0x1000, 0x3000, true), (0x5000, 0x8000, true)], "{moved:x?}");
-        let (moved, _) = insert(&mut all, None, 0x9000, 0xa000, (4, 0x40_0000, 0));
+        let (moved, _) = insert::<()>(&mut all, None, 0x9000, 0xa000, (4, 0x40_0000, 0));
         assert_eq!(moved, vec![(0x9000, 0xa000, true)], "nothing mapped there before");
         assert_eq!(remove(&mut all, 0x7000, 0xc000), vec![(0x7000, 0x8000, false), (0x9000, 0xa000, false)]);
         assert!(remove(&mut all, 0xb000, 0xc000).is_empty(), "nothing mapped, nothing moved");
