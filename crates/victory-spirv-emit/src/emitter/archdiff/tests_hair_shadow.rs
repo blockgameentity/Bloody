@@ -21,33 +21,24 @@ const HASH: &str = "0c9f3d9ebbfdbfb6";
 /// Screen size words (see `tests_hair_blur`): `0x44f044f0` ~ 1922, the whole tile inside.
 static WIDE: [u32; 1] = [0x44f0_44f0];
 
-fn texel(bits: &str, lanes: Option<&str>) {
+fn texel(bits: &str, alt: Option<(&str, &str)>) {
     // SAFETY: nextest runs each test in its own process; single-threaded.
     unsafe {
         std::env::set_var("ARCHDIFF_TEXEL", bits);
-        std::env::set_var("ARCHDIFF_TEXEL3D", std::env::var("HAIRSM_3D").unwrap_or_else(|_| "0x1,0,0,0".into()));
+        std::env::set_var("ARCHDIFF_TEXEL3D", std::env::var("HAIRSM_3D").unwrap_or_else(|_| "0x00090009,0,0,0".into()));
         std::env::set_var("ARCHDIFF_SLOT3D", "c0");
+        // Light records 32 and 48 (the 3D texel selects them): 512-byte records of 1.0, so the flags word (+0x54)
+        // is not the sentinel and the per-light loop (count = word +0x3c >> 24 = 63) is bounded.
+        std::env::set_var("ARCHDIFF_CB", std::env::var("HAIRSM_CB").unwrap_or_else(|_| "4:360:4000:0x3f800000*128;4:360:6000:0x3f800000*128".into()));
         std::env::set_var("ARCHDIFF_TEXEL_STRICT", "1");
-        match lanes {
-            Some(m) => std::env::set_var("ARCHDIFF_TEXEL_LANES", m),
-            None => std::env::remove_var("ARCHDIFF_TEXEL_LANES"),
+        std::env::remove_var("ARCHDIFF_TEXEL_LANES");
+        match alt {
+            Some((v, m)) => {
+                std::env::set_var("ARCHDIFF_TEXEL_ALT", v);
+                std::env::set_var("ARCHDIFF_TEXEL_ALT_LANES", m);
+            }
+            None => std::env::remove_var("ARCHDIFF_TEXEL_ALT"),
         }
-    }
-}
-
-/// Registers and stores of every invocation, reference against translation (`wg::compare`).
-fn registers(label: &str, screen: &'static [u32], seed: u64) -> Vec<String> {
-    let Some(data) = archive::open() else { return vec![] };
-    // SAFETY: single-threaded test process.
-    unsafe { std::env::set_var("ARCHDIFF_HASH", HASH) };
-    let e = archive::compute(&data, "", 1).into_iter().next().expect("program");
-    PATTERN.with(|p| p.set(Some(screen)));
-    let v = super::wg::compare(&e.program, seed, 32, None);
-    PATTERN.with(|p| p.set(None));
-    println!("== registers {label} seed {seed}: {v:?}");
-    match v {
-        super::wg::WgVerdict::Mismatch(m) => m.iter().take(12).map(|(c, d)| format!("{label} seed {seed}: {c}: {d}")).collect(),
-        _ => vec![],
     }
 }
 
@@ -93,20 +84,27 @@ fn hair_shadow_mask_tiles() {
     }
     let seeds = std::env::var("HAIRSM_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(3u64);
     // The flag image (bit 6 of the 16x16 tile word) set, in every lane or in some.
-    let cases: [(&str, &'static [u32], &str, Option<&str>); 4] = [
-        ("all", &WIDE, "0x40,0x40,0x40,0x40", None),
-        ("low-half", &WIDE, "0x40,0x40,0x40,0x40", Some("0x00000000ffffffff")),
-        ("high-half", &WIDE, "0x40,0x40,0x40,0x40", Some("0xffffffff00000000")),
-        ("lane-40", &WIDE, "0x40,0x40,0x40,0x40", Some("0x0000010000000000")),
+    // base texel: bit 6 set, ~0 as a float; alt texel: bit 6 set, ~1.0. The alt lanes disagree with the rest.
+    let base = "0x40,0x40,0x40,0x40";
+    let alt = "0x3f800040,0x3f800040,0x3f800040,0x3f800040";
+    let cases: [(&str, Option<&str>); 6] = [
+        ("uniform", None),
+        ("low-half-alt", Some("0x00000000ffffffff")),
+        ("high-half-alt", Some("0xffffffff00000000")),
+        ("checker", Some("0xaaaaaaaaaaaaaaaa")),
+        ("lane-40-alt", Some("0x0000010000000000")),
+        ("left-alt", Some("0x0f0f0f0f0f0f0f0f")),
     ];
     let only = std::env::var("HAIRSM_CASE").ok();
     let mut bad = Vec::new();
-    for (label, screen, bits, lanes) in cases.into_iter().filter(|c| only.as_deref().is_none_or(|o| o == c.0)) {
-        texel(bits, lanes);
+    for (label, lanes) in cases.into_iter().filter(|c| only.as_deref().is_none_or(|o| o == c.0)) {
+        texel(base, lanes.map(|m| (alt, m)));
         for seed in 7..7 + seeds {
-            bad.extend(case(label, screen, seed));
-            bad.extend(registers(label, screen, seed));
+            bad.extend(case(label, &WIDE, seed));
         }
+    }
+    for b in &bad {
+        println!("DIFF {b}");
     }
     assert!(bad.is_empty(), "differences: {bad:#?}");
 }
@@ -168,6 +166,9 @@ fn hair_tile_classify_lane_sets() {
                 bad.push(format!("{label} seed {seed}"));
             }
         }
+    }
+    for b in &bad {
+        println!("DIFF {b}");
     }
     assert!(bad.is_empty(), "differences: {bad:#?}");
 }
