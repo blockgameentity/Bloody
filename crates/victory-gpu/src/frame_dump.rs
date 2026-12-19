@@ -26,6 +26,7 @@ mod rects;
 mod view;
 mod wanted;
 mod views;
+pub(crate) mod views_top;
 pub(crate) use views::host_and_full;
 mod views_bin;
 use view::{refresh_view, view_note};

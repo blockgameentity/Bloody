@@ -158,6 +158,10 @@ fn log(window: &Window) {
     busiest.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
     let mut top = String::new();
     let shown = top_n();
+    if let Some(n) = crate::frame_dump::views_top::asked() {
+        let labels = busiest.iter().take(n).filter_map(|(raw, _)| crate::frame_dump::pipeline_label(**raw));
+        crate::frame_dump::views_top::publish(labels, n);
+    }
     for (&label, &(ms, n)) in busiest.into_iter().take(shown) {
         use std::fmt::Write;
         let _ = write!(top, "\n    {ms:9.1} ms {:5.1}% x{n:<6} ", 100.0 * ms / total.max(1e-9));
