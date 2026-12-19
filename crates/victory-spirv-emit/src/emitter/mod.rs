@@ -22,6 +22,7 @@
 
 mod bitops;
 mod class_const;
+mod compare_mask;
 pub(crate) mod inline_auto;
 pub(crate) mod inline_expand;
 pub(crate) mod inline_loops;
@@ -247,6 +248,8 @@ mod tests_heap;
 mod tests_heap_image;
 #[cfg(test)]
 mod tests_image_sample;
+#[cfg(test)]
+mod tests_compare_mask;
 #[cfg(test)]
 mod tests_gather;
 #[cfg(test)]

@@ -51,8 +51,13 @@ fn preamble() -> Vec<u32> {
 }
 
 pub(super) fn translate_stage(stage: HwStage, body: &[u32]) -> (Vec<u8>, Vec<(Reg, u32)>) {
+    translate_stage_fold(stage, body, false)
+}
+
+/// [`translate_stage`] with the builder's constant folding forced `fold` (the title's modules fold).
+pub(super) fn translate_stage_fold(stage: HwStage, body: &[u32], fold: bool) -> (Vec<u8>, Vec<(Reg, u32)>) {
     let mut words = preamble();
-    let _fold = victory_spirv::builder::FoldGuard::force(false);
+    let _fold = victory_spirv::builder::FoldGuard::force(fold);
     words.extend_from_slice(body);
     words.push(S_ENDPGM);
     let layout = vec![RootParam {
