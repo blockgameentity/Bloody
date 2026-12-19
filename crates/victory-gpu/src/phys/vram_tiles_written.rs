@@ -41,28 +41,43 @@ const RANGE_MOST: u64 = 256 << 20;
 thread_local! {
     /// Ranges this thread already marked (a dispatch repeats its views every frame).
     static SEEN: RefCell<FxHashSet<(u64, u64)>> = RefCell::new(FxHashSet::default());
+    /// Ranges confirmed not tile-owned at `last_gen` (cleared whenever `TILES_GEN` changes).
+    static CLEAN_AT_GEN: RefCell<(u64, FxHashSet<(u64, u64)>)> = RefCell::new((u64::MAX, FxHashSet::default()));
 }
 
 /// Pages `[start, start + len)` of each range are written by the GPU.
 /// Returns the number of live tiles demoted by this call.
 pub(crate) fn note(ranges: &[(u64, u64)]) -> u64 {
+    let tiles_gen = super::generation();
+    let gen_even = tiles_gen & 1 == 0;
     let mut fresh = Vec::new();
     let mut still_live = Vec::new();
     SEEN.with(|s| {
-        let mut s = s.borrow_mut();
-        if s.len() > 1 << 16 {
-            s.clear();
-        }
-        for &(a, l) in ranges {
-            if l == 0 {
-                continue;
+        CLEAN_AT_GEN.with(|c| {
+            let mut s = s.borrow_mut();
+            let mut c = c.borrow_mut();
+            if s.len() > 1 << 16 {
+                s.clear();
             }
-            if s.insert((a, l)) {
-                fresh.push((a, l));
-            } else if super::owns(a, l.min(RANGE_MOST)) {
-                still_live.push((a, l.min(RANGE_MOST)));
+            if c.0 != tiles_gen || c.1.len() > 1 << 16 {
+                c.0 = tiles_gen;
+                c.1.clear();
             }
-        }
+            for &(a, l) in ranges {
+                if l == 0 {
+                    continue;
+                }
+                if s.insert((a, l)) {
+                    fresh.push((a, l));
+                } else if gen_even && c.1.contains(&(a, l)) {
+                    continue;
+                } else if super::owns(a, l.min(RANGE_MOST)) {
+                    still_live.push((a, l.min(RANGE_MOST)));
+                } else if gen_even && super::generation() == tiles_gen {
+                    c.1.insert((a, l));
+                }
+            }
+        });
     });
     let mut newly = still_live;
     if !fresh.is_empty() {

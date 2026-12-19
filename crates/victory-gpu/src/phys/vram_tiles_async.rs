@@ -175,6 +175,34 @@ pub(super) static REQUESTED: AtomicU64 = AtomicU64::new(0);
 pub(super) static DROPPED: AtomicU64 = AtomicU64::new(0);
 pub(super) static RETIRES: AtomicU64 = AtomicU64::new(0);
 
+const RECENT_SLOTS: usize = 64;
+
+#[derive(Clone, Copy, Default)]
+struct RecentEntry {
+    lo: u64,
+    hi: u64,
+    epoch: u64,
+    at: Option<Instant>,
+}
+
+struct RecentRing {
+    entries: [RecentEntry; RECENT_SLOTS],
+    next: usize,
+}
+
+impl RecentRing {
+    const fn new() -> Self {
+        Self {
+            entries: [RecentEntry { lo: 0, hi: 0, epoch: 0, at: None }; RECENT_SLOTS],
+            next: 0,
+        }
+    }
+}
+
+thread_local! {
+    static RECENT: std::cell::RefCell<RecentRing> = const { std::cell::RefCell::new(RecentRing::new()) };
+}
+
 /// Whether promotion is asynchronous (default on; `VICTORY_VRAM_TILES_ASYNC=0` = synchronous).
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -183,12 +211,36 @@ pub(super) fn enabled() -> bool {
 
 /// Queues `[address, address + span)` for promotion; never waits.
 pub(super) fn request(address: u64, span: u64) {
+    let (lo, hi) = pages(address, span);
+    let epoch = super::fast::skip_epoch();
+    let now = Instant::now();
+    let hit = RECENT.with(|r| {
+        let r = r.borrow();
+        r.entries.iter().any(|e| {
+            e.epoch == epoch
+                && lo >= e.lo
+                && hi <= e.hi
+                && e.at.is_some_and(|t| now.saturating_duration_since(t) < RETRY_AFTER)
+        })
+    });
+    if hit {
+        return;
+    }
     let asked = QUEUE
         .lock()
         .get_or_insert_with(Queue::default)
-        .push(address, span, Instant::now());
+        .push(address, span, now);
     if asked.dropped {
         DROPPED.fetch_add(1, Relaxed);
+    }
+    // Remember even already-queued/cooling ranges so this thread skips QUEUE.lock() until RETRY_AFTER.
+    if !asked.dropped {
+        RECENT.with(|r| {
+            let mut r = r.borrow_mut();
+            let idx = r.next % RECENT_SLOTS;
+            r.entries[idx] = RecentEntry { lo, hi, epoch, at: Some(now) };
+            r.next = r.next.wrapping_add(1);
+        });
     }
     if !asked.added {
         return;

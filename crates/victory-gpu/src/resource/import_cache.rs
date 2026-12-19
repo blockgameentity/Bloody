@@ -19,6 +19,8 @@ use std::sync::atomic::Ordering;
 struct Last {
     mirrors_gen: u64,
     imports_gen: u64,
+    tiles_gen: u64,
+    is_tile: bool,
     start: u64,
     end: u64,
     device: u64,
@@ -42,28 +44,52 @@ pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> u64 {
         let _ = super::import_span(address, byte_size);
         return super::device_address_for(address, byte_size);
     }
-    if crate::phys::vram_tiles::enabled() {
-        if let Some(dev) = crate::phys::vram_tiles::stamp_device_address(address, byte_size) {
-            return dev;
-        }
-    }
+    let tiles_on = crate::phys::vram_tiles::enabled();
+    let tiles_gen = if tiles_on { crate::phys::vram_tiles::generation() } else { 0 };
+    let tiles_even = tiles_gen & 1 == 0;
     let mirrors_gen = super::MIRRORS_GEN.load(Ordering::Acquire);
     let imports_gen = super::IMPORTS.generation();
     if let Some(l) = LAST.with(Cell::get)
-        && l.mirrors_gen == mirrors_gen
-        && l.imports_gen == imports_gen
         && l.start <= address
         && address.saturating_add(byte_size) <= l.end
-        // Promotion changes ownership without writing IMPORTS.
-        && !crate::phys::vram_tiles::owns(address, byte_size.max(1))
     {
-        return l.device + (address - l.start);
+        if l.is_tile {
+            if tiles_on && tiles_even && l.tiles_gen == tiles_gen {
+                crate::phys::vram_tiles::count_fast_hit();
+                return l.device + (address - l.start);
+            }
+        } else if l.mirrors_gen == mirrors_gen
+            && l.imports_gen == imports_gen
+            && (!tiles_on || (tiles_even && l.tiles_gen == tiles_gen))
+        {
+            if tiles_on {
+                crate::phys::vram_tiles::maybe_request_promote(address, byte_size);
+            }
+            return l.device + (address - l.start);
+        }
+    }
+    if tiles_on {
+        if let Some((lo, end, base_dev)) = crate::phys::vram_tiles::stamp_device_span(address, byte_size) {
+            if tiles_even && crate::phys::vram_tiles::generation() == tiles_gen {
+                LAST.with(|l| l.set(Some(Last {
+                    mirrors_gen,
+                    imports_gen,
+                    tiles_gen,
+                    is_tile: true,
+                    start: lo,
+                    end,
+                    device: base_dev,
+                })));
+            }
+            return base_dev + (address - lo);
+        }
     }
     // A pool view over several VRAM windows stays on the host (`VICTORY_VRAM_SEAM`).
     crate::phys::vram_seam::before_stamp(address, byte_size);
     let _ = super::import_span(address, byte_size);
     let device = super::device_address_for(address, byte_size);
-    remember(address);
+    let found = lookup_import(address, tiles_on, tiles_gen);
+    LAST.with(|l| l.set(found));
     device
 }
 
@@ -75,21 +101,44 @@ pub(crate) fn tables_generation() -> (u64, u64) {
     (super::MIRRORS_GEN.load(Ordering::Acquire), super::IMPORTS.generation())
 }
 
-/// Keeps the import range over `address` for this thread, if no mirrored heap
-/// shares any of it (the mirror table is asked first and would answer there).
-fn remember(address: u64) {
+/// Finds the import range over `address` if no mirrored heap shares any of it
+/// (the mirror table is asked first and would answer there). When `tiles_on`,
+/// intersects with the uncovered host gap at `tiles_gen`.
+fn lookup_import(address: u64, tiles_on: bool, tiles_gen: u64) -> Option<Last> {
     // One table at a time (no guard of one is held while the other is taken).
     let import = {
         let imports = super::IMPORTS.read();
         let imports_gen = super::IMPORTS.generation();
         imports.get_key_value(&address).map(|(range, &(_, device, _))| (range.clone(), device, imports_gen))
     };
-    let found = import.and_then(|(range, device, imports_gen)| {
+    import.and_then(|(range, device, imports_gen)| {
         let mirrors = super::MIRRORS.read();
         let mirrors_gen = super::MIRRORS_GEN.load(Ordering::Acquire);
-        (!mirrors.overlaps(&range)).then_some(Last { mirrors_gen, imports_gen, start: range.start, end: range.end, device })
-    });
-    LAST.with(|l| l.set(found));
+        if mirrors.overlaps(&range) {
+            return None;
+        }
+        let (start, end, dev) = if tiles_on {
+            if tiles_gen & 1 != 0 || crate::phys::vram_tiles::generation() != tiles_gen {
+                return None;
+            }
+            let (glo, ghi) = crate::phys::vram_tiles::host_gap_for(address, range.start, range.end)?;
+            if crate::phys::vram_tiles::generation() != tiles_gen {
+                return None;
+            }
+            (glo, ghi, device + (glo - range.start))
+        } else {
+            (range.start, range.end, device)
+        };
+        Some(Last {
+            mirrors_gen,
+            imports_gen,
+            tiles_gen,
+            is_tile: false,
+            start,
+            end,
+            device: dev,
+        })
+    })
 }
 
 /// Import ranges each thread keeps for root arguments: a draw's root slots name a handful of
@@ -118,22 +167,33 @@ thread_local! {
 /// import table (and no mirror shares), with neither table written since and nothing excluded, is
 /// a hit there and has the same device address: answered from the thread's own copy.
 pub(crate) fn root_device_address(address: u64) -> (bool, u64) {
-    let tiles_ro = crate::phys::vram_tiles::enabled() && !crate::phys::vram_tiles::written::allowed();
-    if crate::phys::vram_tiles::enabled() && !tiles_ro {
-        if let Some(device) = crate::phys::vram_tiles::stamp_device_address(address, 1) {
-            return (true, device);
-        }
-    }
+    let tiles_on = crate::phys::vram_tiles::enabled();
+    let tiles_ro = tiles_on && !crate::phys::vram_tiles::written::allowed();
+    let tiles_gen = if tiles_on { crate::phys::vram_tiles::generation() } else { 0 };
+    let tiles_even = tiles_gen & 1 == 0;
     if enabled() && !crate::phys::clip::excluded_va(address) {
         let (mirrors_gen, imports_gen) = tables_generation();
         let hit = ROOT_LAST.with(|r| {
             r.borrow().0.iter().flatten().find_map(|l| {
-                (l.mirrors_gen == mirrors_gen
-                    && l.imports_gen == imports_gen
-                    && l.start <= address
-                    && address < l.end
-                    && (tiles_ro || !crate::phys::vram_tiles::owns(address, 1)))
-                .then(|| l.device + (address - l.start))
+                if !(l.start <= address && address < l.end) {
+                    return None;
+                }
+                if l.is_tile {
+                    (tiles_on && !tiles_ro && tiles_even && l.tiles_gen == tiles_gen).then(|| {
+                        crate::phys::vram_tiles::count_fast_hit();
+                        l.device + (address - l.start)
+                    })
+                } else {
+                    (l.mirrors_gen == mirrors_gen
+                        && l.imports_gen == imports_gen
+                        && (tiles_ro || !tiles_on || (tiles_even && l.tiles_gen == tiles_gen)))
+                    .then(|| {
+                        if tiles_on && !tiles_ro {
+                            crate::phys::vram_tiles::maybe_request_promote(address, 1);
+                        }
+                        l.device + (address - l.start)
+                    })
+                }
             })
         });
         if let Some(device) = hit {
@@ -141,6 +201,30 @@ pub(crate) fn root_device_address(address: u64) -> (bool, u64) {
             ROOT_FAST.with(|c| c.set(c.get() + 1));
             root_hit();
             return (true, device);
+        }
+    }
+    if tiles_on && !tiles_ro {
+        if let Some((lo, end, base_dev)) = crate::phys::vram_tiles::stamp_device_span(address, 1) {
+            if enabled() && tiles_even && crate::phys::vram_tiles::generation() == tiles_gen {
+                let (mirrors_gen, imports_gen) = tables_generation();
+                let entry = Last {
+                    mirrors_gen,
+                    imports_gen,
+                    tiles_gen,
+                    is_tile: true,
+                    start: lo,
+                    end,
+                    device: base_dev,
+                };
+                ROOT_LAST.with(|r| {
+                    let mut r = r.borrow_mut();
+                    let (ranges, next) = &mut *r;
+                    let at = ranges.iter().position(|e| e.is_none_or(|e| e.is_tile && e.start == entry.start)).unwrap_or(*next);
+                    ranges[at] = Some(entry);
+                    *next = (at + 1) % ROOT_RANGES;
+                });
+            }
+            return (true, base_dev + (address - lo));
         }
     }
     let (imported, device) = if tiles_ro {
@@ -157,17 +241,16 @@ pub(crate) fn root_device_address(address: u64) -> (bool, u64) {
         let device = super::device_address_of(address);
         (imported, device)
     };
-    // Kept when a table answered (`remember` keeps only an import range no mirror shares).
+    // Kept when a table answered (`lookup_import` keeps only an import range no mirror shares).
     if device != address && enabled() {
-        remember(address);
-        if let Some(l) = LAST.with(Cell::get)
+        if let Some(l) = lookup_import(address, tiles_on && !tiles_ro, tiles_gen)
             && l.start <= address
             && address < l.end
         {
             ROOT_LAST.with(|r| {
                 let mut r = r.borrow_mut();
                 let (ranges, next) = &mut *r;
-                let at = ranges.iter().position(|e| e.is_none_or(|e| e.start == l.start)).unwrap_or(*next);
+                let at = ranges.iter().position(|e| e.is_none_or(|e| !e.is_tile && e.start == l.start)).unwrap_or(*next);
                 ranges[at] = Some(l);
                 *next = (at + 1) % ROOT_RANGES;
             });

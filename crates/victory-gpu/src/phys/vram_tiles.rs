@@ -27,6 +27,9 @@ mod punch;
 pub(crate) mod snapshots;
 #[path = "vram_tiles_sync.rs"]
 mod sync;
+#[path = "vram_tiles_stamp.rs"]
+mod stamp;
+pub(crate) use stamp::{count_fast_hit, generation, maybe_request_promote, stamp_device_address, stamp_device_span};
 
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
@@ -154,6 +157,7 @@ pub(super) fn slab_pool() -> Option<&'static Arc<TileSlabPool>> {
 pub(super) fn publish(reg: &TileRegistry<Arc<TileState>>) {
     let Some((base, geom, _)) = win_info() else { return };
     let map = reg.snapshot_map(base, geom.origin, geom.size);
+    stamp::begin_publish();
     if fast::fast_enabled() {
         let (pn_lo, pn_hi) = map.prot_none_bounds();
         let packed = fast::pack_pn_bounds(pn_lo, pn_hi);
@@ -165,6 +169,7 @@ pub(super) fn publish(reg: &TileRegistry<Arc<TileState>>) {
         PUBLISHED.store(Arc::new(map));
         LIVE.store(reg.len() as u64, Relaxed);
     }
+    stamp::end_publish();
 }
 
 pub(super) fn start_tick() {
@@ -181,44 +186,6 @@ pub(crate) fn note_heap_changed() {
     if fast::fast_enabled() {
         fast::bump_skip_epoch();
     }
-}
-
-/// Fast-path BDA lookup + lazy promotion for `[address, address + byte_size)` across any eligible
-/// `< 512 GiB` physical run. Returns `Some` only when the entire requested span is covered.
-pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> Option<u64> {
-    if !enabled() || (byte_size == 0 && !written::allowed()) {
-        return None;
-    }
-    let want = byte_size.max(1);
-    let snap = PUBLISHED.load();
-    if snap.device_room(address).is_some_and(|r| r >= want) {
-        FAST_HITS.fetch_add(1, Relaxed);
-        return snap.device_address(address);
-    }
-    drop(snap);
-    if fast::fast_enabled() {
-        let start_page = address & !(GRANULE - 1);
-        let end_page = address
-            .saturating_add(want.min(MAX_ENSURE_SPAN))
-            .saturating_add(GRANULE - 1)
-            & !(GRANULE - 1);
-        if fast::skip_cache_hit(start_page, end_page) {
-            return None;
-        }
-    }
-    if promotion_off() {
-        return None;
-    }
-    if promote::enabled() {
-        promote::request(address, want);
-        return None;
-    }
-    batch::ensure_span(address, want);
-    let snap = PUBLISHED.load();
-    snap.device_room(address)
-        .is_some_and(|r| r >= want)
-        .then(|| snap.device_address(address))
-        .flatten()
 }
 
 /// Keep one ownership snapshot for a complete descriptor range walk.

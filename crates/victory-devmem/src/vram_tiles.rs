@@ -95,6 +95,16 @@ impl TileMap {
         (va >= self.window_origin && va < end).then_some(end - va)
     }
 
+    /// Single-lookup contiguous tile span `(lo, end, base_device)` covering `[va, va + want)`.
+    pub fn device_span(&self, va: u64, want: u64) -> Option<(u64, u64, u64)> {
+        let (lo, hi) = self.span_at(va)?;
+        let win_end = self.window_origin.saturating_add(self.window_size);
+        let start = lo.max(self.window_origin);
+        let end = hi.min(win_end);
+        (va >= start && va < end && end - va >= want)
+            .then(|| (start, end, self.window_base.wrapping_add(start - self.window_origin)))
+    }
+
     /// Whether `[start, end)` overlaps any tile-backed virtual page (ready or pending).
     pub fn owns_any(&self, start: u64, len: u64) -> bool {
         spans_overlap(&self.spans, start, len) || spans_overlap(&self.pending_spans, start, len)

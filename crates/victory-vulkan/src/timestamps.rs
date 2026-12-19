@@ -101,6 +101,9 @@ impl TimestampPool {
     /// Writes a mark: the commands recorded after it, up to the next mark, are
     /// charged to `label`. Allowed inside a rendering pass.
     pub fn mark(&mut self, cb: vk::CommandBuffer, label: u64) {
+        if label != START && self.labels.last().copied() == Some(label) {
+            return;
+        }
         let q = self.labels.len() as u32;
         if q >= POOL_SLOTS {
             self.overflow += 1;
