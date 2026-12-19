@@ -194,8 +194,8 @@ fn relative_vgpr_access_spans_up_to_the_vgpr_count() {
 }
 
 /// A rotated loop entered at `A` and `B` by one test peeled before it and
-/// repeated at its latch (`VICTORY_ROTATED_LOOPS=1`): one new header holds the
-/// test, so nothing is copied; without the switch node splitting copies `B`.
+/// repeated at its latch (`VICTORY_ROTATED_LOOPS`, default on): one new header holds the
+/// test, so nothing is copied; with `=0` node splitting copies `B`.
 #[test]
 fn rotated_loop_entries_fuse_into_one_header() {
     let words = [
@@ -217,10 +217,11 @@ fn rotated_loop_entries_fuse_into_one_header() {
         offsets.sort_unstable();
         offsets.windows(2).filter(|w| w[0] == w[1]).count()
     };
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_ROTATED_LOOPS", "0") };
     let split = build_words(&words, true);
     assert!(copies(&split) > 0, "node splitting copies the second entry");
-    // SAFETY: nextest runs each test in its own process.
-    unsafe { std::env::set_var("VICTORY_ROTATED_LOOPS", "1") };
+    unsafe { std::env::remove_var("VICTORY_ROTATED_LOOPS") };
     let fused = build_words(&words, true);
     let shape: Vec<_> = fused.blocks.iter().map(|b| (b.offset, b.exit)).collect();
     // The new header takes the offset of the latch's branch; nothing is copied.

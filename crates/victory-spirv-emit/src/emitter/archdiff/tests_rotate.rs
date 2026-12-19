@@ -1,5 +1,5 @@
 //! `ARCHDIFF_ROTATE_CENSUS=1`: every compute program whose IR changes under
-//! `VICTORY_ROTATED_LOOPS=1` (rotated loops entered twice fused into one header
+//! `VICTORY_ROTATED_LOOPS` on (default) vs `=0` (rotated loops entered twice fused into one header
 //! instead of node splitting), with its block count and whether the module
 //! leaves the state machine, then the totals. `ARCHDIFF_HOST` is the host wave.
 

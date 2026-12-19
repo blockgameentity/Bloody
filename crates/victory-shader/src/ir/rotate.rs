@@ -1,5 +1,5 @@
 //! Rotated loops entered at two blocks by one uniform test
-//! (`VICTORY_ROTATED_LOOPS=1`, off by default).
+//! (`VICTORY_ROTATED_LOOPS`, on by default; `=0` restores node splitting).
 //!
 //! A compiler-rotated loop often repeats its test twice: once peeled before
 //! the loop and once at the latch, both `s_cmp ...; s_cbranch_scc1 A` falling
@@ -19,9 +19,11 @@
 
 use super::{Block, Exit};
 
-/// Whether `VICTORY_ROTATED_LOOPS=1` asks for the fusion.
+/// Whether the fusion is on: the default (since 2026-12-19); `VICTORY_ROTATED_LOOPS=0` turns it off.
+/// It changes the IR of four archive programs only (the `CS_ReconstructRaymarch*` family), which
+/// node splitting sent to the per-lane state machine (`archdiff` `rotate_census`).
 pub(super) fn wanted() -> bool {
-    std::env::var_os("VICTORY_ROTATED_LOOPS").is_some_and(|v| v == "1")
+    !std::env::var_os("VICTORY_ROTATED_LOOPS").is_some_and(|v| v == "0")
 }
 
 /// A block that does nothing but jump (`s_branch` or no instruction at all).
