@@ -47,7 +47,7 @@ mod batch;
 mod live;
 pub mod model;
 
-pub use live::{Live, async_on, counts, gate, passed};
+pub use live::{Live, async_on, async_present_on, counts, gate, passed};
 
 #[cfg(test)]
 mod capture_tests;

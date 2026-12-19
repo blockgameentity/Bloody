@@ -104,6 +104,7 @@ pub mod framereplay;
 pub mod query;
 pub mod queue;
 mod queue_issue;
+mod queue_present;
 // The switch and the device seam of a NaN/Inf range probe
 // (`VICTORY_RANGE_PROBE`); the classification and the report it feeds are
 // portable and live in `victory_formats::range_probe`. Nothing calls it.
