@@ -132,6 +132,9 @@ impl Report {
         if let Some(tax) = &self.tax {
             lines.extend(tax.lines());
         }
+        if let Some(placement) = &self.placement {
+            lines.extend(placement.lines());
+        }
         if let Some(fp) = &self.footprint {
             lines.extend(fp.lines());
         }

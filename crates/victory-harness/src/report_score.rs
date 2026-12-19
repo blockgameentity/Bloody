@@ -28,6 +28,7 @@ pub fn attach(report: &mut Report, log: &Path) {
     report.shader_times = crate::shader_times::Times::load(log);
     report.score = root_of(report).as_ref().and_then(Scoreboard::from_json);
     report.tax = crate::tax::after_run(report.perf.as_ref(), log);
+    report.placement = crate::placement::after_run(report.perf.as_ref(), report.counters.as_ref(), log);
 }
 
 /// `delta score` and `delta tax` against a previous `report.json`.
@@ -106,6 +107,15 @@ pub fn dispatch() -> Option<anyhow::Result<()>> {
             let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
             let top = flag("--top").and_then(|v| v.parse().ok()).unwrap_or(crate::tax::TOP);
             for line in tax_offline(Path::new(dir), top, flag("--vs").map(Path::new))? {
+                println!("{line}");
+            }
+            Ok(())
+        })()),
+        "--placement" => Some((|| {
+            let dir = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: victory-soak --placement DIR [--top N] [--dump FILE]"))?;
+            let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
+            let top = flag("--top").and_then(|v| v.parse().ok()).unwrap_or(crate::placement::TOP);
+            for line in crate::placement::offline(Path::new(dir), top, flag("--dump").map(Path::new))? {
                 println!("{line}");
             }
             Ok(())

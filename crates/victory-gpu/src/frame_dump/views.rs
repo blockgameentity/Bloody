@@ -1,4 +1,4 @@
-//! `VICTORY_DUMP_VIEWS=<name-or-hash,...|all-named>`: the table entries a draw or dispatch's root tables
+//! `VICTORY_DUMP_VIEWS=<name-or-hash,...|all-named|top[:N]>`: the table entries a draw or dispatch's root tables
 //! hold, as the stamp left them, for the programs asked for (a substring of the pipeline's label: a
 //! hash, `CS_MaterialTiles`, `TL_PS_`; `all-named` = every labelled pipeline). One line per view slot:
 //!
@@ -26,7 +26,11 @@ fn spec() -> &'static Option<Vec<String>> {
     static SPEC: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
     SPEC.get_or_init(|| {
         let v = std::env::var("VICTORY_DUMP_VIEWS").ok().filter(|v| !v.is_empty() && v != "0")?;
-        Some(v.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect())
+        let tokens: Vec<String> = v.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
+        if super::views_top::want(&tokens).is_some() && std::env::var_os("VICTORY_GPU_TIMESTAMPS").is_none_or(|v| v == "0") {
+            tracing::warn!("VICTORY_DUMP_VIEWS=top ranks the pipelines of the GPU time windows: set VICTORY_GPU_TIMESTAMPS=1, else no view is dumped");
+        }
+        Some(tokens)
     })
 }
 
@@ -40,11 +44,20 @@ fn raw_wanted(slot: u64) -> bool {
     list.iter().any(|s| s == "all" || s.parse::<u64>().is_ok_and(|n| n == slot))
 }
 
+/// The tokens of `VICTORY_DUMP_VIEWS` (`gpu_time` asks for `top`).
+pub(super) fn spec_tokens() -> Option<&'static [String]> {
+    spec().as_deref()
+}
+
 /// Whether the pipeline labelled `label` is one `VICTORY_DUMP_VIEWS` asks for.
 pub(super) fn wanted(label: &str) -> bool {
     match spec() {
         None => false,
-        Some(list) => list.iter().any(|t| t == "all-named" || label.contains(t.as_str())),
+        Some(list) => list.iter().any(|t| match t.as_str() {
+            "all-named" => true,
+            _ if super::views_top::parse_token(t).is_some() => super::views_top::contains(label),
+            t => label.contains(t),
+        }),
     }
 }
 

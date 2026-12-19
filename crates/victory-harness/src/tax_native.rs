@@ -17,7 +17,7 @@ use victory_shader::{Container, FourCC, HwStage, native_programs};
 /// container hash -> (stage tag, code bytes, instructions) of each native program.
 pub type Table = HashMap<String, Vec<(String, u64, u64)>>;
 
-fn tag(s: HwStage) -> &'static str {
+pub(crate) fn tag(s: HwStage) -> &'static str {
     match s {
         HwStage::Ls => "ls",
         HwStage::Hs => "hs",
@@ -93,10 +93,15 @@ pub fn render_cache(t: &Table, s: (u64, u64)) -> String {
 
 /// Every container of the archive, measured on all cores.
 fn scan(rpf: &Path) -> anyhow::Result<Table> {
+    scan_with(rpf, measure)
+}
+
+/// [`scan`] with any per-container measure (`placement_used`): hash -> `measure(container bytes)`.
+pub(crate) fn scan_with<T: Send>(rpf: &Path, measure: impl Fn(&[u8]) -> T + Sync) -> anyhow::Result<HashMap<String, T>> {
     let data = std::fs::read(rpf)?;
     let jobs = victory_shaders::sources::sources(&data);
     let next = AtomicUsize::new(0);
-    let out = Mutex::new(Table::new());
+    let out = Mutex::new(HashMap::new());
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     std::thread::scope(|s| {
         for _ in 0..threads {

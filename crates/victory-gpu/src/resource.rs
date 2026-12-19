@@ -311,8 +311,14 @@ pub(crate) use import_cache::{root_device_address, tables_generation};
 
 pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> u64 {
     let dev = match crate::phys::vram_tiles::stamp_device_address(address, byte_size) {
-        Some(dev_va) => dev_va,
-        None => import_cache::stamp_device_address(address, byte_size),
+        Some(dev_va) => {
+            crate::placement::note_stamp(true, byte_size);
+            dev_va
+        }
+        None => {
+            crate::placement::note_stamp(false, byte_size);
+            import_cache::stamp_device_address(address, byte_size)
+        }
     };
     if crate::phys::vram_tiles::coherent::observing() {
         crate::phys::vram_tiles::coherent::observe_stamp(address, byte_size, dev);
