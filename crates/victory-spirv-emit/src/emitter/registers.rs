@@ -144,7 +144,8 @@ impl<'a> Emitter<'a> {
             Reg::Scc => self.types.bool_,
             _ => self.types.i32_,
         };
-        let id = self.new_variable(b, ty);
+        let zero = (self.lane_free_dsts.contains(&reg)).then(|| b.constant_i32(0));
+        let id = self.new_variable_init(b, ty, zero);
         self.vars.insert(reg, id);
         id
     }
@@ -185,6 +186,9 @@ impl<'a> Emitter<'a> {
 
     /// The `i32` a value holds.
     pub(crate) fn load_i32(&mut self, b: &mut Builder, value: Value) -> Option<Id> {
+        if let Some(var) = self.shadow_of(value) {
+            return Some(b.load(self.types.i32_, var));
+        }
         let reg = self.reg_of(value)?;
         Some(self.load_reg_i32(b, reg))
     }

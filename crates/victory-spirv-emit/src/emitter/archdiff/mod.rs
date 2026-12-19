@@ -31,6 +31,7 @@ mod wg_ab;
 mod tests_wg;
 mod tests_wg_fold;
 mod tests_cost;
+mod tests_rfl;
 #[cfg(test)]
 mod tests_view_census;
 mod tests_view_sweep;

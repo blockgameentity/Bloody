@@ -101,6 +101,9 @@ pub struct Inst {
     pub reads: Vec<(Reg, Value)>,
     /// Every register dword written, with the value it receives.
     pub writes: Vec<(Reg, Value)>,
+    /// A lane read of a lane-independent value, or an instruction of the chain that makes one
+    /// ([`crate::lane_free`]); false unless that pass marked it.
+    pub lane_free: bool,
 }
 
 impl Inst {
@@ -194,6 +197,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
                 fields,
                 reads: unset(reads),
                 writes: unset(writes),
+                lane_free: false,
             });
         }
     }

@@ -257,6 +257,13 @@ impl<'a> Emitter<'a> {
     }
 }
 
+/// Positions `(block, index)` of every instruction of a lifted divide that the emitter does not
+/// write itself (the sequence's `skip` set), in `ir`: the lane reads of an estimate among them
+/// make no exchange.
+pub(crate) fn skipped_sites(ir: &Program, st: &Structured) -> HashSet<(usize, usize)> {
+    Plan::build(ir, st).skip
+}
+
 /// The divides in a program, for a census: `(anchors, lifted, quotient-only,
 /// remainder-only, both, uniform estimate)`.
 pub fn census(ir: &Program) -> [usize; 8] {

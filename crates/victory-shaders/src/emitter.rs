@@ -140,6 +140,7 @@ const KEYED: &[&str] = &[
     "VICTORY_LDS_BARRIER_UNIFORM",
     "VICTORY_LANE_EXACT_WAVES",
     "VICTORY_CLASS_CONST",
+    "VICTORY_READFIRST_PURE",
     "VICTORY_FOLD_INT",
     "VICTORY_WAVE_REDUCE",
     // `0`: constant-shape cross-lane reads keep the generic shuffle (`emitter/lane_native.rs`).

@@ -238,6 +238,8 @@ impl<'a> Emitter<'a> {
             Fields::Exp { vm: true, .. } if self.stage() == Stage::Pixel => Shape::Kill,
             Fields::Image { .. } if !super::body::has_store(inst) => Shape::Select,
             _ if cross_lane(inst) => Shape::Select,
+            // A lane-free chain runs in every lane, its word kept in a shadow (`lane_free.rs`).
+            Fields::Valu(_) if inst.lane_free => Shape::Select,
             _ => Shape::Branch,
         };
         if matches!(shape, Shape::Branch) && self.guards.open.is_some_and(|(g, _)| g == guard) {

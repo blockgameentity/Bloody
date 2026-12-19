@@ -148,6 +148,7 @@ pub mod whole_wave;
 pub mod split_hazard;
 mod split_uniform;
 mod scalar_uniform;
+mod lane_free;
 mod readfirst_mov;
 pub mod scalar_census;
 mod legacy;
@@ -689,6 +690,14 @@ pub(crate) struct Emitter<'a> {
     pub(crate) lane_native_on: bool,
     /// Lane reads into SGPRs run outside their lane guard ([`scalar_uniform`]).
     pub(crate) sgpr_uniform: bool,
+    /// Shadow variables of the lane-free chains: the lane-independent word of a value, written in
+    /// every invocation whatever its EXEC bit ([`lane_free`]).
+    pub(crate) pure_shadow: HashMap<Value, Id>,
+    /// The instruction being emitted is part of a lane-free chain: operands read the shadows.
+    pub(crate) raw_mode: bool,
+    /// Vector registers some lane-free chain instruction writes: they start as 0, so the old word a
+    /// chain instruction selects away in a masked lane is never an undefined read.
+    pub(crate) lane_free_dsts: std::collections::HashSet<Reg>,
     /// Whether `GroupNonUniformQuad` was declared.
     pub(crate) quad_cap: bool,
 }
@@ -882,6 +891,9 @@ impl<'a> Emitter<'a> {
             wave_none: HashMap::default(),
             lane_native_on: lane_native::enabled(),
             sgpr_uniform: scalar_uniform::enabled(),
+            pure_shadow: HashMap::default(),
+            raw_mode: false,
+            lane_free_dsts: lane_free::dsts(ir),
             quad_cap: false,
         }
     }
@@ -1531,7 +1543,8 @@ impl<'a> Emitter<'a> {
                 Reg::Scc => self.types.bool_,
                 _ => self.types.i32_,
             };
-            let var = self.new_variable(b, ty);
+            let zero = self.lane_free_dsts.contains(&reg).then(|| b.constant_i32(0));
+            let var = self.new_variable_init(b, ty, zero);
             self.vars.insert(reg, var);
         }
     }

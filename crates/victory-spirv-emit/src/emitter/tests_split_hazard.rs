@@ -61,9 +61,19 @@ fn a_lane_varying_readfirstlane_is_a_recorded_hazard() {
 
 #[test]
 fn a_uniform_readfirstlane_is_recorded_as_uniform() {
+    // The recorder, not the lane-free proof (`lane_free.rs`), is under test.
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_READFIRST_PURE", "0") };
     let (_, seen) = hazards(&uniform(), 32);
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert!(seen[0].uniform, "{seen:?}");
+}
+
+/// A read of a chain of SGPRs and constants is lane free: no exchange, so no hazard to record.
+#[test]
+fn a_lane_free_readfirstlane_is_no_hazard() {
+    let (ok, seen) = hazards(&uniform(), 32);
+    assert!(ok && seen.is_empty(), "{seen:?}");
 }
 
 #[test]
