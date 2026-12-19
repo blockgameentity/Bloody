@@ -725,6 +725,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
         }
         if !crate::pipeline::compute::is_compute(&shaders) {
             crate::taint::set_graphics(this as usize, shaders.iter().map(|s| (s.stage, s.hash().to_string())));
+            crate::bvh_audit::note_graphics_bind(this as usize, shaders.iter().map(|s| (s.stage, s.hash())));
             if victory_vulkan::mesh_probe::enabled()
                 && let Some(ms) = shaders.iter().find(|s| s.stage == "mesh")
             {
@@ -744,6 +745,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
                 };
                 crate::target::note_compute_bound(&cs.hash().to_string());
                 crate::taint::set_pipeline(this as usize, &cs.hash().to_string(), cs.container(), bound);
+                crate::bvh_audit::note_compute_bind(this as usize, cs.hash());
                 crate::dispatch_hint::set_pipeline(this as usize, &cs.hash().to_string(), cs.container());
                 crate::skin_alloc::set_pipeline(this as usize, &cs.hash().to_string(), command.is_some());
                 crate::indirect_audit::note_compute_pipeline(
