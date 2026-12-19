@@ -396,12 +396,14 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     let enter_us = crate::queue_timeline::on().then(crate::queue_timeline::unix_us);
     let between_us = enter_us.map_or(0, crate::queue_timeline::between);
     let _exit = crate::queue_timeline::ExitMark(enter_us);
+    let mut head = crate::queue_timeline::HeadClock::new(enter_us);
     if lists.is_empty() {
         return;
     }
     let Some(streams) = crate::list::vulkan_streams(lists) else {
         return;
     };
+    head.lap(0);
     // Every submitted list gets the pipeline state the title has set.
     //
     // A console title's bind is title-wide; Vulkan's is per command buffer,
@@ -418,6 +420,7 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     // here becomes its own command buffer, so the submission is the last place
     // that can still put the arguments in force into the block a frame reads.
     let published = crate::list::roots::publish();
+    head.lap(1);
     measure_offsets(&streams, published);
     // Whether the submission's own bind is injected at all: the `None` arm
     // below replays the recorded offsets untouched, and that one number
@@ -444,6 +447,7 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
         .map(|&list| crate::pipeline::draw_state::take_null_binds(list))
         .collect();
     let streams = prepare::inject(streams, lists, nulls);
+    head.lap(2);
     let Some(shared) = crate::record::shared() else {
         return;
     };
@@ -451,6 +455,7 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     crate::record::contention_line();
     let lane = crate::record::submit2::select_lane(queue_kind, shared.has_async_compute(), &streams);
     let (value_wait, holds) = crate::list::take_value_waits(queue_id, lists);
+    head.lap(3);
     // The slices the lists wrote (and the one published here) are stamped with
     // whatever submission carries them, when it is issued.
     let mut slices = crate::list::roots::carry::of(lists);
