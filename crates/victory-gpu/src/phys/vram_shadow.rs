@@ -362,6 +362,15 @@ pub(crate) fn serves(start: u64, len: u64) -> bool {
     LIVE.load(Relaxed) != 0 && PUBLISHED.load().cover(start, len).0 == Cover::Inside
 }
 
+/// The shadow `id`, with `REG` released before the caller goes on. Never write `if let Some(sh) =
+/// REG.lock()...` and demote inside: the guard lives through the whole `if let` body and the demotion takes
+/// `REG` again to unlist the shadow, a self-deadlock (w132/w133: `guest-19` parked in `Unlist` on a straddle
+/// demotion until the title's 30 s watchdog).
+fn shadow(id: u64) -> Option<Arc<Shadow>> {
+    let reg = REG.lock();
+    reg.by_id.get(&id).cloned()
+}
+
 /// A view or root `[start, start + len)` is about to be resolved (`keep_whole`): one that has bytes both
 /// inside and outside a shadow has no single address, the shadow goes home first.
 pub(crate) fn check_view(start: u64, len: u64) {
@@ -373,7 +382,7 @@ pub(crate) fn check_view(start: u64, len: u64) {
         return;
     }
     for (_, id) in PUBLISHED.load().overlapping(start, len) {
-        if let Some(sh) = REG.lock().by_id.get(&id).cloned() {
+        if let Some(sh) = shadow(id) {
             life::demote(&sh, Cause::Straddle, false);
         }
     }
@@ -419,7 +428,7 @@ pub(crate) fn on_remapped(start: u64, len: u64) {
         return;
     }
     for (_, id) in PUBLISHED.load().overlapping(start, len) {
-        if let Some(sh) = REG.lock().by_id.get(&id).cloned() {
+        if let Some(sh) = shadow(id) {
             life::demote(&sh, Cause::Remap, false);
         }
     }

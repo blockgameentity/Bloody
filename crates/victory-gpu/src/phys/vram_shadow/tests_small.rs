@@ -86,3 +86,13 @@ fn a_remap_drops_a_small_shadow_without_a_copy() {
     assert!(!w.live());
     w.assert_coherent("scenario");
 }
+
+/// w132/w133: `check_view` looked a shadow up with `if let Some(sh) = REG.lock()...` and demoted it inside the
+/// body, with `REG` still held; the demotion's unlist took `REG` again and the thread parked on itself. The
+/// lookup must hand back the shadow with `REG` free.
+#[test]
+fn looking_a_shadow_up_leaves_the_registry_free_for_its_demotion() {
+    let _ = super::shadow(u64::MAX);
+    let held = super::REG.try_lock();
+    assert!(held.is_some(), "REG is free after a lookup");
+}
