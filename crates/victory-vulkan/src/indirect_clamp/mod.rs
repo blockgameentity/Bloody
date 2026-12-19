@@ -81,7 +81,7 @@ pub enum Barriers {
     /// `all` (`VICTORY_DISPATCH_BARRIERS=all`, the old default): one clamp batch per indirect dispatch, drained against *all* earlier work
     /// (`ALL_COMMANDS` -> compute) and followed by its own barrier.
     All,
-    /// `title` (default since b23): the indirect dispatches between two of the title's barriers share one batch,
+    /// `title` (opt-in): the indirect dispatches between two of the title's barriers share one batch,
     /// and the batch waits only for work recorded since the title's last barrier (nothing when
     /// the title's barrier was the previous command), or for everything when the ring wrapped or
     /// the title's last memory barrier does not cover a compute storage read ([`covers_clamp_read`]).
@@ -98,16 +98,31 @@ pub enum Barriers {
     Precise,
 }
 
-/// The mode (`VICTORY_DISPATCH_BARRIERS=all|title`, default `all`: a bs3 replay A/B moved 101k px in 6 pass targets with
-/// `title` against 1 px for `all` vs `all`, so some dispatch inside a span feeds a later one; `title` stays opt-in).
+/// The mode (`VICTORY_DISPATCH_BARRIERS=all|title|exact|precise`, default `precise` since 2026-12-19).
+///
+/// `all` drained the whole GPU in front of every indirect dispatch and added a barrier behind its clamp
+/// pass, so a title's chain of indirect dispatches that the console runs side by side (no barrier between
+/// them) ran strictly one after another. The particle chain of a street frame is 74 `CS_UpdateParticles`
+/// + 74 `CS_DrawBatch` + 53 `CS_CollisionRaytraced` dispatches of ONE 64-thread workgroup each (4 shared UAV
+/// ranges, none holding a record; `w47-diag`), 8.1 + 4.8 + 2.9 ms of pure latency under `all` (110 us per
+/// one-wave dispatch) and absent from the top 40 under `precise` (`w35-precise` vs `w35-plain`: 7.6 / 4.5 /
+/// 2.7 ms -> below 0.8 ms). `title` stays opt-in: a bs3 replay A/B moved 101k px in 6 pass targets because
+/// some dispatch inside a span feeds a later one; `precise` ends a span exactly there (a write set that
+/// overlaps the later record, or an unresolved write set) and is `exact` for a dispatch without a hint.
+/// `=all` restores the old drain.
 pub fn barriers() -> Barriers {
     static MODE: std::sync::OnceLock<Barriers> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_DISPATCH_BARRIERS").as_deref().map(str::trim) {
-        Ok("title") => Barriers::Title,
-        Ok("exact") => Barriers::Exact,
-        Ok("precise") => Barriers::Precise,
-        _ => Barriers::All,
-    })
+    *MODE.get_or_init(|| parse_barriers(std::env::var("VICTORY_DISPATCH_BARRIERS").ok().as_deref()))
+}
+
+/// [`barriers`] of one `VICTORY_DISPATCH_BARRIERS` value (`None` = unset).
+pub(crate) fn parse_barriers(value: Option<&str>) -> Barriers {
+    match value.map(str::trim) {
+        Some("all" | "0") => Barriers::All,
+        Some("title") => Barriers::Title,
+        Some("exact") => Barriers::Exact,
+        _ => Barriers::Precise,
+    }
 }
 
 /// Whether vertex draws are clamped too (`VICTORY_INDIRECT_CLAMP_DRAWS=0` leaves them out).
