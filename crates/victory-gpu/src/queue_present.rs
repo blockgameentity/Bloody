@@ -31,7 +31,7 @@ pub(crate) fn present_frame(this: This, frame: u64, shown: Option<usize>) {
             let queue = this as usize;
             shared.xq().run_after(queue, move |_| {
                 if let Some(shared) = crate::record::shared_if_open() {
-                    shared.sync_present_compute(queue);
+                    shared.sync_present_compute_in_order(queue);
                 }
                 tail(frame, shown);
             });

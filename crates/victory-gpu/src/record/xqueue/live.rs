@@ -240,6 +240,17 @@ impl<P: Send + 'static> Live<P> {
         st.model.wait_needed(QueueLane::Graphics, pos)
     }
 
+    /// [`present`](Self::present) for a present that already runs in queue order (the async
+    /// present's callback on the release worker): nothing before it is unissued, and the queue is
+    /// `issuing` while the callback runs, so waiting for `busy` to clear would wait on itself for
+    /// the whole `present_wait` (w104 `1-submit_async-1`: 43 of 44 presents timed out, 2 s each,
+    /// 0.5 fps).
+    pub fn present_in_order(&self, queue: QueueId) -> u64 {
+        let st = self.state.lock();
+        let pos = st.model.pos(queue);
+        st.model.wait_needed(QueueLane::Graphics, pos)
+    }
+
     /// The graphics lane waited for compute `value` outside a ticket.
     pub fn note_lane_waited(&self, lane: QueueLane, value: u64) {
         self.state.lock().model.note_lane_waited(lane, value);

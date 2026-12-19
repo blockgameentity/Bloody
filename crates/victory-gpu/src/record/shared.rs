@@ -179,7 +179,16 @@ impl Shared {
     /// behind a `Wait`, then orders the graphics queue after the compute work
     /// the queue follows, without blocking the CPU on the GPU.
     pub fn sync_present_compute(&self, queue_id: usize) {
-        let val = self.xq.present(queue_id);
+        self.order_present(self.xq.present(queue_id));
+    }
+
+    /// [`sync_present_compute`](Self::sync_present_compute) from a callback that already runs in
+    /// queue order (the async present): no backlog wait, which would wait on the callback itself.
+    pub fn sync_present_compute_in_order(&self, queue_id: usize) {
+        self.order_present(self.xq.present_in_order(queue_id));
+    }
+
+    fn order_present(&self, val: u64) {
         let Some(compute_tl) = self.compute_timeline.as_ref() else {
             return;
         };
