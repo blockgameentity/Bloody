@@ -1414,6 +1414,11 @@ extern "win64" fn execute_indirect(
         if let Some(c) = counter {
             crate::phys::vram_tiles::written::note_range(c, 4);
         }
+        // RW tiles: the page a GPU-sized dispatch reads its grid from has one copy (`vram_tiles_args.rs`).
+        crate::phys::vram_tiles::written::args::note(address, u64::from(stride.max(4)) * u64::from(max.max(1)));
+        if let Some(c) = counter {
+            crate::phys::vram_tiles::written::args::note(c, 4);
+        }
         indirect_stats::note(*kind, address, counter);
         if *kind == 2 || *kind == 105 {
             crate::indirect_audit::note_compute_dispatch(this as usize);

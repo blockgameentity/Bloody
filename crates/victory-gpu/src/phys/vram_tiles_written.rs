@@ -15,6 +15,9 @@ use parking_lot::RwLock;
 use rustc_hash::FxHashSet;
 use victory_devmem::GRANULE;
 
+#[path = "vram_tiles_args.rs"]
+pub(crate) mod args;
+
 /// Whether GPU-written pages may become tiles (default off: safe; `=1` opts into the old behaviour).
 pub(crate) fn allowed() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -141,6 +144,10 @@ pub(super) fn keep_on_host(va: u64) -> bool {
     if crate::phys::vram_shadow::keep_off_tiles(va) {
         return true;
     }
+    if args::contains(va) {
+        args::skipped();
+        return true;
+    }
     if allowed() {
         return false;
     }
@@ -155,6 +162,10 @@ pub(super) fn keep_on_host(va: u64) -> bool {
 /// Whether any alias VA in `vas` must stay on the host (single lock acquisition).
 pub(super) fn any_on_host(vas: &[u64]) -> bool {
     if vas.iter().any(|&va| crate::phys::vram_shadow::keep_off_tiles(va)) {
+        return true;
+    }
+    if args::any(vas) {
+        args::skipped();
         return true;
     }
     if allowed() || vas.is_empty() {
@@ -173,6 +184,9 @@ pub(super) fn any_on_host(vas: &[u64]) -> bool {
 
 /// Diagnostic label when `va` is kept on the host under `GPU_WRITTEN=0`.
 pub(super) fn reason(va: u64) -> Option<&'static str> {
+    if args::contains(va) {
+        return Some("indirect_args");
+    }
     if allowed() {
         return None;
     }
