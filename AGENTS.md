@@ -407,6 +407,16 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   previous submission). A live A/B (`rr1`): steady fps 2.2 -> 2.3 (noise) and the rotating side ended
   `GPU TIMELINE FROZEN` (8 s, no Xid). The frame is GPU-bound, so overlap buys nothing yet; don't retry it
   before the GPU cost is down.
+- **Tile promotion upload, pipelined (2026-12-19, CPU-proved only; runtime switches, no warm).** w107: 3,050 batches of ~8 tiles
+  spent 76.7 s wall / 63.4 s CPU in `phase.upload_*` (~25 ms per 512 KB copy): the fence wait sat behind the texture staging
+  ring on the shared transfer queue and spun in the driver on the worker. `VICTORY_TILE_COPY_QUEUE` (default on; `=0` = shared
+  queue): a 2nd queue of the dedicated transfer family (RTX 4090: family 1 has 2) for tile copies, also used by the blocking
+  tile copies. `VICTORY_TILE_PIPE` (default on; `=0` = blocking upload on the worker, `_DEPTH` 4): the worker submits
+  (`TileSlabPool::submit_tiles_async`, bytes are in staging before it returns) and goes on; `vram-finish` sleeps on the fence
+  then binds, publishes and sets `ready` (`vram_tiles_finish.rs`), so a tile is never bound before its copy completed;
+  `pipe::barrier` runs before the heap-import retires of a drain. Read `vram_tiles.async.pipe.*` (`fence_wait_us`,
+  `full_wait_us` = backpressure, `inflight_max`, `barrier_us`) and `phase.upload_*` (now staging + submit only), `placement rt`
+  `not_promoted` MB/frame. Gate `G17` (`g17_tile_async_upload`) times blocking vs pipelined batches on the device.
 - **Heavy-loop cost, CPU-proved only (2026-12-13, b13 outliers `5b5e531f` lightAtlas_Sprite, `298a2e62` SkyRadianceCache,
   `70cd2610` CloudMultiScatteringCache, `7638ef47` PS_BakeDecorations).** Their hot loops make 78 / 67 / 21 / 27 serial
   `DontInline` guarded loads per trip (a call boundary the driver cannot schedule loads across; the console issues the

@@ -204,3 +204,85 @@ impl AsyncPool {
         }
     }
 }
+
+/// `submit_tiles_async` on the device: bytes and zero fills land exactly as with `init_tiles_batch`, several
+/// batches in flight at once, and the pipelined path is timed against the blocking one (same batches).
+/// Compare `VICTORY_TILE_COPY_QUEUE=0` with the default for the effect of the tile queue.
+/// Opt-in `VICTORY_GATES=G17`.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn g17_tile_async_upload() {
+    if !crate::gates::opted_in("G17") {
+        return;
+    }
+    let Some(device) = crate::device::create(c"tile-async", &[]).unwrap() else { return };
+    let pool = Arc::new(TileSlabPool::new(&device));
+    const BATCHES: usize = 96;
+    const PER: usize = 8;
+    let tiles: Vec<_> = match (0..BATCHES.min(32) * PER).map(|_| pool.alloc_tile(&device, u32::MAX)).collect() {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("G17 skipped: {e}");
+            return;
+        }
+    };
+    let pattern = |batch: usize, tile: usize, len: usize| -> Vec<u8> {
+        (0..len).map(|i| (batch * 31 + tile * 7 + i * 13) as u8 | 1).collect()
+    };
+    let lens = [TILE_SIZE as usize, 4096, 0, TILE_SIZE as usize - 4];
+    let make = |batch: usize| -> Vec<Vec<u8>> {
+        (0..PER).map(|t| pattern(batch, t, lens[(batch + t) % lens.len()])).collect()
+    };
+    fn items<'a>(tiles: &[super::slabs::TileSlot], datas: &'a [Vec<u8>], base: usize) -> Vec<BatchTileUpload<'a>> {
+        datas
+            .iter()
+            .enumerate()
+            .map(|(t, d)| BatchTileUpload { slot: tiles[base + t], data: (!d.is_empty()).then_some(d.as_slice()) })
+            .collect()
+    }
+    // Exactness: 4 batches in flight at once over disjoint tiles, then read every tile back.
+    let datas: Vec<Vec<Vec<u8>>> = (0..4).map(make).collect();
+    let pending: Vec<_> = datas
+        .iter()
+        .enumerate()
+        .map(|(b, d)| pool.submit_tiles_async(&device, &items(&tiles, d, b * PER)).unwrap())
+        .collect();
+    for p in pending {
+        p.wait().unwrap();
+    }
+    let mut back = vec![0u8; TILE_SIZE as usize];
+    for (b, d) in datas.iter().enumerate() {
+        for (t, bytes) in d.iter().enumerate() {
+            pool.readback_tile(&device, &tiles[b * PER + t], &mut back).unwrap();
+            assert_eq!(&back[..bytes.len()], &bytes[..], "batch {b} tile {t} bytes");
+            assert!(back[bytes.len()..].iter().all(|&x| x == 0), "batch {b} tile {t} tail not zero-filled");
+        }
+    }
+    // Throughput: BATCHES batches of PER tiles, blocking vs pipelined (depth 4).
+    let datas: Vec<Vec<Vec<u8>>> = (0..BATCHES).map(make).collect();
+    let t0 = std::time::Instant::now();
+    for (b, d) in datas.iter().enumerate() {
+        pool.init_tiles_batch(&device, &items(&tiles, d, (b % 32) * PER)).unwrap();
+    }
+    let sync_us = t0.elapsed().as_micros() as f64 / BATCHES as f64;
+    let t0 = std::time::Instant::now();
+    let mut ring = std::collections::VecDeque::new();
+    for (b, d) in datas.iter().enumerate() {
+        if ring.len() == 4 {
+            ring.pop_front().map(PendingTiles::wait).unwrap().unwrap();
+        }
+        ring.push_back(pool.submit_tiles_async(&device, &items(&tiles, d, (b % 32) * PER)).unwrap());
+    }
+    for p in ring {
+        p.wait().unwrap();
+    }
+    let async_us = t0.elapsed().as_micros() as f64 / BATCHES as f64;
+    for t in tiles {
+        pool.free_tile(t.slab_id, t.slot_idx);
+    }
+    eprintln!(
+        "GATE G17 PASS tile batches of {PER}: blocking {sync_us:.0} us/batch, pipelined x4 {async_us:.0} us/batch \
+         (tile queue: {})",
+        device.tile_copy_lane().is_some()
+    );
+}
