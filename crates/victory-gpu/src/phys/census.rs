@@ -28,6 +28,8 @@ pub(crate) struct Census {
     pub resident: u64,
     pub zero: u64,
     pub zero_granules: u64,
+    /// Of the same chunks, what the books say no address shows (`census_unmapped`).
+    pub split: super::census_unmapped::Split,
 }
 
 impl Census {
@@ -64,6 +66,9 @@ pub(crate) fn census(zero_scan: bool) -> Census {
         // SAFETY: `host_ptr..+len` is the chunk's own mapping, alive while `c` is held.
         let counts = unsafe { scan(c.host_ptr as *const u8, c.len as usize, zero_scan) };
         out.add(c.len, counts);
+        if let Some(s) = super::census_unmapped::of_chunk(c, zero_scan) {
+            out.split.add(s);
+        }
     }
     out
 }

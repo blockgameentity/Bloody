@@ -32,6 +32,9 @@
 //! for the run; a cap on pinned bytes (`VICTORY_PHYS_IMPORT_MAX_MIB`, default
 //! 6144) keeps a small-RAM machine from pinning the whole pool.
 //!
+//! `VICTORY_PHYS_TRIM=1` (off, `phys/trim.rs`) imports only the mapped part around the window instead of
+//! the whole 256 MiB chunk: pages no title address shows are never pinned.
+//!
 //! **On by default** (`VICTORY_PHYS_IMPORT=0` disables it for an A/B; `=check`
 //! only verifies, on the CPU, that the translation reads the same bytes as the
 //! title's address: no import is made and nothing changes for the GPU).
@@ -133,6 +136,9 @@ pub(crate) struct Chunk {
     // Dropped first: the buffer and memory go before the view they cover.
     _held: victory_vulkan::mirror::Held,
     _view: View,
+    /// The backing and the byte offset in it the chunk starts at (the census asks the books what is mapped there).
+    backing: u64,
+    start: u64,
     keep: Weak<dyn Any + Send + Sync>,
     len: u64,
     host_ptr: usize,
@@ -200,6 +206,7 @@ pub(crate) fn counts() -> impl Iterator<Item = (&'static str, u64)> {
             [("deferred_bytes", now), ("deferred_peak_bytes", peak), ("deferred_waiting", waiting)]
         })
         .chain(clip::fields())
+        .chain(trim::fields())
 }
 
 fn default_cap_mib() -> u64 {
@@ -227,13 +234,14 @@ pub(crate) fn chunk_geometry() -> Option<(u64, u64)> {
 /// Whether a live host import of chunk `chunk` of `backing` exists (its pages are pinned on the
 /// host already: a VRAM copy would hold them twice).
 pub(crate) fn host_chunk(backing: u64, chunk: u64) -> bool {
-    CHUNKS.read().as_ref().is_some_and(|m| matches!(m.get(&(backing, chunk)), Some(Slot::Ready(c)) if c.keep.strong_count() > 0))
+    let ready = |key: u64| CHUNKS.read().as_ref().is_some_and(|m| matches!(m.get(&(backing, key)), Some(Slot::Ready(c)) if c.keep.strong_count() > 0));
+    ready(chunk) || (trim::enabled() && chunk_geometry().is_some_and(|(size, align)| trim::host_part_in(backing, chunk, size, align, &ready)))
 }
 
 /// The chunk and window serving `address`, importing the chunk on first use.
 /// `None` is the old per-mapping import (see the module's list of reasons).
 pub(crate) fn place(address: u64) -> Option<Place> {
-    let (run, plan) = match mode() {
+    let (run, plan, align) = match mode() {
         Mode::Off => return None,
         Mode::Check => {
             check(address);
@@ -263,7 +271,7 @@ pub(crate) fn place(address: u64) -> Option<Place> {
                 count(3);
                 return None;
             }
-            (run, plan)
+            (run, plan, limits.alignment)
         }
     };
     // `VICTORY_VRAM_POOL`: the title's GPU-only pool is a VRAM chunk, keyed the same way.
@@ -272,7 +280,9 @@ pub(crate) fn place(address: u64) -> Option<Place> {
         vram::Served::Refused => return None,
         vram::Served::Host => {}
     }
-    let key = (run.backing, plan.chunk);
+    // `VICTORY_PHYS_TRIM`: the host import covers the mapped part around the window only; the window is the same.
+    let hplan = trim::apply(&run, &plan, align).unwrap_or(plan);
+    let key = (run.backing, hplan.chunk);
     let chunk = {
         let known = CHUNKS.read().as_ref().and_then(|m| match m.get(&key) {
             Some(Slot::Ready(c)) if c.keep.strong_count() > 0 => Some(Some(c.clone())),
@@ -285,13 +295,13 @@ pub(crate) fn place(address: u64) -> Option<Place> {
                 count(6);
                 return None;
             }
-            None => make(&run, &plan)?,
+            None => make(&run, &hplan)?,
         }
     };
     count(1);
     // A worker may have promoted this address while the host chunk was made.
     let (va_lo, va_hi) = vram_tiles::host_gap_for(address, plan.va_lo, plan.va_hi)?;
-    let into = plan.into + (va_lo - plan.va_lo);
+    let into = hplan.into + (va_lo - plan.va_lo);
     let windowed = crate::record::shared().and_then(|queue| {
         victory_vulkan::sparse_window::bind_host(
             queue.device(),
@@ -313,8 +323,10 @@ pub(crate) fn place(address: u64) -> Option<Place> {
 
 mod backing;
 mod os;
+pub(crate) mod trim;
 pub(crate) use os::{View, map_view};
 pub(crate) mod census;
+mod census_unmapped;
 pub(crate) mod clip;
 pub(crate) mod vram;
 mod vram_fault;

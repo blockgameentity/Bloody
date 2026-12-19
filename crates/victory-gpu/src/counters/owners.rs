@@ -140,6 +140,10 @@ pub(super) fn fields(t: u64, vmas: &[(u64, u64, u64)], counters: &[(String, u64)
         ("resident", c.resident),
         ("zero", c.zero),
         ("zero_granules", c.zero_granules),
+        ("mapped", c.split.mapped),
+        ("unmapped", c.split.unmapped),
+        ("unmapped_resident", c.split.unmapped_resident),
+        ("unmapped_zero", c.split.unmapped_zero),
     ] {
         out.push((format!("smaps.t{t}.chunks.{name}"), v));
     }
