@@ -177,10 +177,16 @@ impl Queue {
     /// boundaries go to `pick`, which returns `(taken, kept)` pieces; `taken` (in the order `pick` chose)
     /// is moved in flight, `kept` stays pending, touching pieces joined again.
     fn take_with(&mut self, pick: impl FnOnce(Vec<(u64, u64)>) -> (Vec<(u64, u64)>, Vec<(u64, u64)>)) -> Vec<(u64, u64)> {
-        let pieces: Vec<(u64, u64)> = std::mem::take(&mut self.pending)
-            .into_iter()
-            .flat_map(|(lo, hi)| super::hot::windows(lo, hi))
-            .collect();
+        self.take_cut(super::hot::windows, pick)
+    }
+
+    /// [`Self::take_with`] with the cut of a pending range into pieces given (tests: a fixed cut, not the configured one).
+    fn take_cut(
+        &mut self,
+        cut: impl Fn(u64, u64) -> Vec<(u64, u64)>,
+        pick: impl FnOnce(Vec<(u64, u64)>) -> (Vec<(u64, u64)>, Vec<(u64, u64)>),
+    ) -> Vec<(u64, u64)> {
+        let pieces: Vec<(u64, u64)> = std::mem::take(&mut self.pending).into_iter().flat_map(|(lo, hi)| cut(lo, hi)).collect();
         let (take, mut keep) = pick(pieces);
         keep.sort_unstable();
         for (lo, hi) in keep {
@@ -433,6 +439,7 @@ fn worker() {
             continue;
         }
         super::texhyg::apply_pending();
+        super::hot::quarantine::apply();
         let busy_since = Instant::now();
         let drain = stats::Drain::begin();
         let mut promoted = Vec::new();

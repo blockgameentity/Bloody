@@ -8,9 +8,42 @@ fn piece(w: u64, heat: u32) -> Piece {
 
 #[test]
 fn pieces_are_cut_at_window_boundaries() {
-    assert_eq!(windows(0, W), vec![(0, W)]);
-    assert_eq!(windows(W / 2, 2 * W + 3 * GRANULE), vec![(W / 2, W), (W, 2 * W), (2 * W, 2 * W + 3 * GRANULE)]);
-    assert!(windows(5 * W, 5 * W).is_empty());
+    assert_eq!(cut_at(0, W, W), vec![(0, W)]);
+    assert_eq!(cut_at(W / 2, 2 * W + 3 * GRANULE, W), vec![(W / 2, W), (W, 2 * W), (2 * W, 2 * W + 3 * GRANULE)]);
+    assert!(cut_at(5 * W, 5 * W, W).is_empty());
+}
+
+#[test]
+fn a_view_that_fits_a_piece_is_never_cut() {
+    // A pending range starting 3 MiB into a window, a 20 MiB view: one piece with 64 MiB pieces, three with windows.
+    let (lo, hi) = (3 << 20, 23 << 20);
+    assert_eq!(cut_at(lo, hi, 64 << 20), vec![(lo, hi)]);
+    assert_eq!(cut_at(lo, hi, W).len(), 3);
+    // A range longer than a piece is cut from its start, in pieces of exactly `piece` until the tail.
+    assert_eq!(cut_at(lo, lo + 150 * (1 << 20), 64 << 20), vec![(lo, lo + (64 << 20)), (lo + (64 << 20), lo + (128 << 20)), (lo + (128 << 20), lo + 150 * (1 << 20))]);
+    assert!(cut_at(lo, lo, 64 << 20).is_empty());
+}
+
+#[test]
+fn a_piece_is_as_hot_as_its_hottest_window() {
+    let mut b = Book::default();
+    b.note(2 * W + 5, 16, 10, 512);
+    b.note(2 * W + 9, 16, 10, 512);
+    b.note(5 * W, 1, 10, 512);
+    assert_eq!(b.of_range(0, 8 * W, 10, 512), 2);
+    assert_eq!(b.of_range(3 * W, 5 * W, 10, 512), 0, "windows 3 and 4 were never seen");
+    assert_eq!(b.of_range(3 * W, 5 * W + 1, 10, 512), 1);
+    assert_eq!(b.of_range(0, 8 * W, 10 + 512, 512), 1, "and it ages");
+    assert_eq!(b.of_range(7, 7, 10, 512), 0, "an empty range is cold");
+}
+
+#[test]
+fn hot_only_promotion_drops_the_cold_pieces_and_keeps_the_hot_ones_it_could_not_fit() {
+    // Cap 128 tiles: the hotter of two hot windows is taken, the other stays; both cold ones go.
+    let mut p = plan(vec![piece(0, 0), piece(1, 7), piece(2, 3), piece(3, 0)], 128, 0);
+    assert_eq!(p.take.iter().map(|x| x.lo / W).collect::<Vec<_>>(), vec![1]);
+    assert_eq!(drop_cold(&mut p), 2 * 128);
+    assert_eq!(p.keep.iter().map(|x| x.lo / W).collect::<Vec<_>>(), vec![2]);
 }
 
 #[test]

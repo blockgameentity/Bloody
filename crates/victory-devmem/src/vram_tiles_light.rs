@@ -60,6 +60,30 @@ impl<T> TileRegistry<T> {
         Some(out)
     }
 
+    /// Keeps the pages `keys` out of tiles until `until`: the neighbours of a page the CPU just wrote
+    /// (hot-first promotion's quarantine, `vram_tiles_hot_quarantine.rs`). The pages are not tiles, so
+    /// nothing is read back: each gets a cooldown (never shorter than one it already has) and its strike
+    /// count is left alone, so the next real fault is strike 1 + whatever it had. Live tiles, seam pages
+    /// and pages banned for good are skipped. Entries that hold no strike are swept once they expire
+    /// (see [`Self::has_expired_cooldown`]). Returns how many pages were newly held or held longer.
+    pub fn hold_pages(&mut self, keys: &[PageKey], until: u64) -> usize {
+        let mut held = 0;
+        for &key in keys {
+            if self.tiles.contains_key(&key) || self.seam_keys.contains(&key) || self.host_pages.contains(&key) {
+                continue;
+            }
+            let (old_until, strike) = self.host_cooldowns.get(&key).copied().unwrap_or((0, 0));
+            if until > old_until {
+                self.host_cooldowns.insert(key, (until, strike));
+                held += 1;
+            }
+        }
+        if held != 0 {
+            self.next_cooldown_frame = self.next_cooldown_frame.min(until);
+        }
+        held
+    }
+
     /// [`Self::snapshot_map`] the slow way (a tile lookup per alias): the reference in tests.
     #[cfg(test)]
     pub(crate) fn snapshot_map_reference(&self, window_base: u64, window_origin: u64, window_size: u64) -> TileMap {
@@ -301,5 +325,43 @@ mod tests {
         reg.insert_tile((1, 0), 0, &[P], false);
         reg.demote_page_cooldown((1, 0), 100, 30, 3, false).unwrap();
         assert_eq!(reg.cooldown_until((1, 0)), Some(160));
+    }
+
+    #[test]
+    fn a_page_hold_keeps_neighbours_out_of_tiles_without_striking_them() {
+        let mut reg: TileRegistry<u32> = TileRegistry::default();
+        reg.insert_tile((1, 1), 0, &[P], false); // a live tile: left alone
+        reg.mark_seam((1, 2));
+        reg.mark_host((1, 3)); // banned for good: nothing to add
+        reg.demote_page_cooldown((1, 4), 10, 30, 3, false); // not a tile: no entry, no strike
+        reg.insert_tile((1, 5), 0, &[2 * P], false);
+        reg.demote_page_cooldown((1, 5), 10, 30, 3, false).unwrap(); // strike 1, until 40
+        let keys: Vec<_> = (0..8).map(|p| (1, p)).collect();
+        assert_eq!(reg.hold_pages(&keys, 500), 5, "pages 0, 4, 5, 6, 7");
+        for p in [0, 4, 5, 6, 7] {
+            assert!(reg.is_host_or_cooling((1, p), 499) && !reg.is_host_or_cooling((1, p), 500), "page {p}");
+        }
+        assert!(!reg.is_host_or_cooling((1, 1), 100) && !reg.is_host_or_cooling((1, 2), 100), "a tile and a seam page stay");
+        assert!(reg.is_host((1, 3)));
+        // Never shorter than what a page has, and the strike survives: the next fault is strike 2 (60 frames).
+        assert_eq!(reg.hold_pages(&keys, 100), 0);
+        assert_eq!(reg.cooldown_until((1, 5)), Some(500));
+        reg.insert_tile((1, 5), 0, &[2 * P], false);
+        reg.demote_page_cooldown((1, 5), 600, 30, 3, false).unwrap();
+        assert_eq!(reg.cooldown_until((1, 5)), Some(660));
+    }
+
+    #[test]
+    fn expired_holds_without_a_strike_are_forgotten_and_the_rest_stay() {
+        let mut reg: TileRegistry<u32> = TileRegistry::default();
+        reg.hold_pages(&[(1, 0), (1, 1)], 50);
+        reg.insert_tile((1, 1), 0, &[P], false);
+        reg.demote_page_cooldown((1, 1), 10, 30, 3, false).unwrap(); // strike 1, until 40 (the hold said 50 first)
+        assert_eq!(reg.cooldown_until((1, 1)), Some(40));
+        reg.hold_pages(&[(1, 1)], 50);
+        assert!(!reg.has_expired_cooldown(49));
+        assert!(reg.has_expired_cooldown(50));
+        assert_eq!(reg.cooldown_until((1, 0)), None, "the strike-free hold is gone");
+        assert!(reg.cooldown_until((1, 1)).is_some(), "the striked page keeps its count");
     }
 }

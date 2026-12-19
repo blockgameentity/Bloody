@@ -525,6 +525,7 @@ impl<T> TileRegistry<T> {
             }
         }
         self.next_cooldown_frame = next;
+        if any_expired { self.host_cooldowns.retain(|_, &mut (until, strike)| strike != 0 || now_frame < until); } // a hold with no strike (`hold_pages`) has nothing to remember once it ended
         any_expired
     }
 
