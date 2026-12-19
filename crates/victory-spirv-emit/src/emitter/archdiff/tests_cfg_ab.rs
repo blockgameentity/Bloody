@@ -2,6 +2,11 @@
 //! switches) against the plain translation of the same programs: static cost (instructions,
 //! calls, hot-loop calls), `spirv-val`, and the whole-workgroup A/B (`wg_ab.rs`) with
 //! `ARCHDIFF_PRINT_STEPS=1` printing the simulator's executed steps of each side.
+//! `ARCHDIFF_PROD=1` runs the two modules `translate_program` gives (the ones a run loads, the
+//! per-lane state machine included) in place of the register-mapped structured form that
+//! `translate_with_registers` always builds: without it a switch that moves a program on or off the
+//! state machine shows no difference here. That path has no register map, so memory, image writes
+//! and UB notes are what is compared.
 //!
 //! `ARCHDIFF_CFG_AB='VICTORY_GUARD_INLINE_LOOPS=1' ARCHDIFF_HASH=5b5e531f ARCHDIFF_PRINT_STEPS=1 ARCHDIFF_STEPS=50000000 \
 //!  cargo nextest run -p victory-spirv-emit cfg_ab --no-capture`
@@ -42,8 +47,13 @@ fn cfg_ab() {
             "{} {} bytes {}->{} insts {}->{} calls {}->{} hot-loop calls {}->{} valid {ok}",
             e.hash, e.name, off.spirv.len(), on.spirv.len(), a.0, b.0, a.1, b.1, a.2, b.2
         );
+        println!("  machine {} -> {}", off.machine, on.machine);
         for seed in 7..7 + seeds {
-            let v = super::wg_ab::translated_ab(&e.program, seed, host, &|on| apply(&cfg, on));
+            let v = if std::env::var_os("ARCHDIFF_PROD").is_some() {
+                super::wg_ab::compare_sides(&e.program, seed, host, &|_| {}, [Some(&off.spirv), Some(&on.spirv)])
+            } else {
+                super::wg_ab::translated_ab(&e.program, seed, host, &|on| apply(&cfg, on))
+            };
             let keep = if matches!(v, WgVerdict::Mismatch(_)) { 3000 } else { 200 };
             println!("  seed {seed}: {}", format!("{v:?}").chars().take(keep).collect::<String>());
         }
