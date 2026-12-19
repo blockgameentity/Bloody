@@ -197,3 +197,27 @@ fn a_cpu_read_of_an_edge_byte_sees_the_poison_but_the_interior_is_exact() {
     assert!(!w.reads_edge(S + 0x1800, 4));
     assert_eq!(w.cpu_read(S + 0x1800, 4), w.truth[(S + 0x1800 - BASE) as usize..][..4]);
 }
+
+/// `bans.rs`: a ban ends, and the second shadow of a range that the CPU stored into is as coherent as the first
+/// (the model has no clock: `lift_bans` is the cool-down being over).
+#[test]
+fn a_range_shadowed_again_after_its_ban_ended_is_coherent_through_a_second_cpu_store() {
+    let mut w = world();
+    w.gpu_write(S + 0x3000, &[1, 2, 3, 4]);
+    w.cpu_write(S + 0x4000, &[0xaa]);
+    assert!(!w.live());
+    assert!(!w.create(S, LEN, false), "banned while the cool-down runs");
+    w.lift_bans();
+    w.execute_all();
+    assert!(w.create(S, LEN, false), "the title has put the memory to rest: the range may be shadowed again");
+    w.assert_coherent("second shadow");
+    w.gpu_write(S + 0x6000, &[9, 8, 7, 6]);
+    assert_eq!(w.gpu_read(S + 0x6000, 4), vec![9, 8, 7, 6]);
+    assert_eq!(w.cpu_read(S + 0x3000, 4), vec![1, 2, 3, 4], "the first life's GPU bytes came home and survived the second");
+    assert_eq!(w.cpu_read(S + 0x4000, 1), vec![0xaa], "and the CPU's byte too");
+    w.cpu_write(S + 0x7000, &[0xbb]);
+    assert_eq!(w.demotions.len(), 2);
+    assert_eq!(w.cpu_read(S + 0x6000, 4), vec![9, 8, 7, 6], "the second life's GPU bytes came home");
+    assert_eq!(w.cpu_read(S + 0x7000, 1), vec![0xbb]);
+    w.assert_coherent("scenario");
+}

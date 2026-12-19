@@ -124,7 +124,7 @@ fn bail(sh: &Arc<Shadow>, gate: &mut State, why: Why) -> Result<(), Why> {
     }
     if matches!(why, Why::Slow) {
         // A copy that cannot finish in time will not next time either; a GPU that was busy may be idle then.
-        REG.lock().banned.push((sh.plan.start, sh.plan.end));
+        REG.lock().banned.add(sh.plan.start, sh.plan.end, super::bans::Kind::Hard, super::bans::now_ms());
     }
     Err(why)
 }
@@ -142,7 +142,8 @@ pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
     .map_err(Why::Plan)?;
     {
         let reg = REG.lock();
-        let banned = reg.banned.iter().any(|&(s, e)| s < plan.end && plan.start < e);
+        let now = super::bans::now_ms();
+        let banned = reg.banned.blocks(plan.start, plan.end, now);
         let overlaps = !PUBLISHED.load().overlapping(start, len).is_empty();
         // The GPU is idled after the pages are trapped (`Mover::wait_gpu`): idle is true by construction.
         if !may_create(true, banned, overlaps) {
@@ -178,6 +179,12 @@ pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
     {
         let mut reg = REG.lock();
         let Ok(snap) = PUBLISHED.load().with(plan, id) else { return refuse(Why::Overlap) };
+        if reg.banned.note_creation(plan.start, plan.end, super::bans::now_ms()) {
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if SAID.fetch_add(1, Relaxed) < 24 {
+                tracing::info!(start = format_args!("{start:#x}"), len, strikes = reg.banned.strikes(plan.start, plan.end), "VICTORY_VRAM_SHADOW: a ban ended; the range is shadowed again");
+            }
+        }
         reg.by_id.insert(id, sh.clone());
         reg.bytes += len;
         publish(snap);

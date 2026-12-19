@@ -59,6 +59,11 @@ impl World {
         World { truth: host.clone(), host, sh: None, queue: Vec::new(), banned: Vec::new(), generation: 0, faults: 0, demotions: Vec::new(), edge_adopt: false, adopted: 0 }
     }
 
+    /// The cool-down of every ban is over (`bans.rs`): the ranges may be shadowed again.
+    pub(super) fn lift_bans(&mut self) {
+        self.banned.clear();
+    }
+
     pub(super) fn live(&self) -> bool {
         self.sh.as_ref().is_some_and(|s| s.state == State::Live)
     }

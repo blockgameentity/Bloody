@@ -29,6 +29,11 @@
 //! counted (`vram_shadow.edge.*`). `VICTORY_VRAM_SHADOW_MEDIUM` (default on, `=0` off): with SMALL and an explicit `_SMALL_KERNELS`
 //! list, ranges of 16 KiB up to `_MIN_KIB` that are above `_SMALL_MAX_KIB` (`fa264909`'s 183 KiB UAV) are shadowed as large ones.
 //!
+//! **Bans end (w140, `bans.rs`, `VICTORY_VRAM_SHADOW_RETRY=0` = for the run).** A range the CPU stored into or whose edge it rewrote was banned for the
+//! run (w138 side 0: `CS_Primary_GatherCopy`'s 6 MiB UAV, 8.6 ms/frame for 50 s). A ban now ends after `_RETRY_MS` (4000), x4 per further ban (a
+//! store counts twice), for the run after `_RETRY_MAX` (4) strikes; a copy that cannot finish stays banned. The retry is the candidate list
+//! as before: a range some dispatch still writes in `_MIN_HITS` distinct frames is proposed again.
+//!
 //! **Small ranges** (`VICTORY_VRAM_SHADOW_SMALL=1`, off): a view of 1 KiB..32 KiB (`_SMALL_MIN`, `_SMALL_MAX_KIB`) has no
 //! whole 4 KiB page to trap, and its page is the CPU's constants arena (`fa264909` 3072 B UAV: 4.1 of its 4.2 ms;
 //! `CS_Primary_GatherCopy` 2.5-3.5 KiB UAVs). Nothing is trapped and nothing is poisoned: the host bytes are the
@@ -60,6 +65,7 @@
 //! `VICTORY_VRAM_SHADOW_MIN_KIB` (256), `_MAX_MIB` (64), `_BUDGET_MIB` (1024), `_MIN_HITS` (2), `_DELAY_MS` (1500),
 //! `_HOME_MS` (4000, 0 = unbounded), `_FILL_MS` (4000), `_CPU_SCREEN` (1), `_CENSUS_MS` (3000: the thread census of a stuck op).
 
+mod bans;
 mod coherence;
 mod edge;
 mod device;
@@ -235,7 +241,7 @@ fn is_medium_len(len: u64) -> bool {
 #[derive(Default)]
 struct Reg {
     by_id: HashMap<u64, Arc<Shadow>>,
-    banned: Vec<(u64, u64)>,
+    banned: bans::Bans,
     bytes: u64,
 }
 
@@ -274,7 +280,10 @@ fn counts(out: &mut Vec<(String, u64)>) {
     let reg = REG.lock();
     out.push(("vram_shadow.live".into(), reg.by_id.len() as u64));
     out.push(("vram_shadow.live_bytes".into(), reg.bytes));
-    out.push(("vram_shadow.banned".into(), reg.banned.len() as u64));
+    let now = bans::now_ms();
+    out.push(("vram_shadow.banned".into(), reg.banned.live(now) as u64));
+    out.push(("vram_shadow.ban_lifted".into(), reg.banned.lifted(now) as u64));
+    out.push(("vram_shadow.ban_retried".into(), reg.banned.retried));
     drop(reg);
     for (n, v) in [
         ("candidates", &C_CANDIDATES),

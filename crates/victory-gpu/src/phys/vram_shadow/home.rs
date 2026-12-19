@@ -246,7 +246,7 @@ fn read_back_bounded(sh: &Arc<Shadow>, keep_cpu_edges: bool, mark: MarkRef) -> (
 /// A CPU touch (or a straddling view, a remap) overtook a creation: the pages open at once with the bytes the
 /// host has (a creation only copies them out), the creator finds the abort at its next step. `first`: this call
 /// won the abort (counts, bans the range when `ban`).
-pub(super) fn abort_creation(sh: &Shadow, first: bool, ban: bool) {
+pub(super) fn abort_creation(sh: &Shadow, first: bool, ban: Option<super::bans::Kind>) {
     let plan = sh.plan;
     recent::note(plan.start, plan.end);
     let (lo, n) = plan.interior();
@@ -255,17 +255,25 @@ pub(super) fn abort_creation(sh: &Shadow, first: bool, ban: bool) {
     }
     if first {
         C_ABORTED.fetch_add(1, Relaxed);
-        if ban {
-            REG.lock().banned.push((plan.start, plan.end));
+        if let Some(kind) = ban {
+            REG.lock().banned.add(plan.start, plan.end, kind, super::bans::now_ms());
         }
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Relaxed) < 8 {
-            tracing::info!(start = format_args!("{:#x}", plan.start), len = plan.len(), ban, "VICTORY_VRAM_SHADOW: a touch overtook the creation; the pages are open, nothing to read back");
+            tracing::info!(start = format_args!("{:#x}", plan.start), len = plan.len(), ban = ban.is_some(), "VICTORY_VRAM_SHADOW: a touch overtook the creation; the pages are open, nothing to read back");
         }
     }
 }
 
 // ---- demotion ----
+
+/// How long the ban of a range that went home for `cause` lasts (`bans.rs`): a store is the title using the memory.
+fn ban_kind(cause: Cause) -> super::bans::Kind {
+    match cause {
+        Cause::Cpu { write: true, .. } => super::bans::Kind::Store,
+        _ => super::bans::Kind::Soft,
+    }
+}
 
 /// What a demotion starts with, decided without the gate.
 #[derive(Debug, PartialEq, Eq)]
@@ -289,7 +297,7 @@ pub(super) fn demote(sh: &Arc<Shadow>, cause: Cause, may_wait: bool) {
     // Still being made: nothing was moved out of the host bytes, nothing is published. Open the pages now and
     // let the creator clean up; never wait for its GPU idle and its copy.
     if let Entry::Abort { first } = entry(&sh.life) {
-        abort_creation(sh, first, d.ban);
+        abort_creation(sh, first, d.ban.then(|| ban_kind(cause)));
         return;
     }
     let mark = watch::enter("demote", Phase::GateWait, plan.start, plan.len());
@@ -331,7 +339,8 @@ pub(super) fn demote(sh: &Arc<Shadow>, cause: Cause, may_wait: bool) {
         unprotect(&[(lo, n)]);
     }
     mark.phase(Phase::Unlist);
-    let ban = d.ban || abandoned || (plan.is_small() && cause == Cause::Straddle && super::life::straddled_twice(plan.start));
+    let hard = abandoned || (plan.is_small() && cause == Cause::Straddle && super::life::straddled_twice(plan.start));
+    let ban = d.ban || hard;
     {
         let mut reg = REG.lock();
         if reg.by_id.remove(&sh.id).is_some() {
@@ -339,7 +348,8 @@ pub(super) fn demote(sh: &Arc<Shadow>, cause: Cause, may_wait: bool) {
             super::publish(PUBLISHED.load().without(sh.id));
         }
         if ban {
-            reg.banned.push((plan.start, plan.end));
+            let kind = if hard { super::bans::Kind::Hard } else { ban_kind(cause) };
+            reg.banned.add(plan.start, plan.end, kind, super::bans::now_ms());
         }
     }
     *gate = State::Gone;
