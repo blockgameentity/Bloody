@@ -36,6 +36,10 @@ pub struct TileMap {
     pub pending_spans: Vec<(u64, u64)>,
     /// Sorted, disjoint, merged intervals `[lo, hi)` of `PROT_NONE` tiles (ready and pending).
     pub prot_none_spans: Vec<(u64, u64)>,
+    /// Host-bound pages (`TileRegistry::bind_host_va`): reachable on the device, not tiles.
+    pub host_spans: Vec<(u64, u64)>,
+    /// `spans` joined with `host_spans` (empty when there are none: `spans` is the reach then).
+    pub reach_spans: Vec<(u64, u64)>,
     pub window_base: u64,
     pub window_origin: u64,
     pub window_size: u64,
@@ -69,14 +73,15 @@ impl TileMap {
             push_span(&mut spans, va);
             if prot_none { push_span(&mut prot_none_spans, va); }
         }
-        Self { spans, pending_spans: Vec::new(), prot_none_spans, window_base, window_origin, window_size }
+        Self { spans, pending_spans: Vec::new(), prot_none_spans, host_spans: Vec::new(), reach_spans: Vec::new(), window_base, window_origin, window_size }
     }
 
     /// If `va` starts inside a ready tile span covered by the sparse window, returns the
     /// remaining contiguous byte span `(lo..hi)` from `va` to the end of the coalesced run.
     pub fn span_at(&self, va: u64) -> Option<(u64, u64)> {
-        let idx = self.spans.partition_point(|&(lo, _)| lo <= va);
-        let &(lo, hi) = idx.checked_sub(1).and_then(|i| self.spans.get(i))?;
+        let reach = if self.host_spans.is_empty() { &self.spans } else { &self.reach_spans };
+        let idx = reach.partition_point(|&(lo, _)| lo <= va);
+        let &(lo, hi) = idx.checked_sub(1).and_then(|i| reach.get(i))?;
         if va < hi { Some((lo, hi)) } else { None }
     }
 
@@ -177,6 +182,8 @@ pub struct TileRegistry<T> {
     /// The `va_to_page` pages whose owning tile is still pending upload/bind (empty outside batches).
     pending_vas: BTreeSet<u64>,
     host_pages: BTreeSet<PageKey>,
+    /// VA page -> physical page for pages bound to host memory (`vram_tiles_hostbound.rs`).
+    host_bound: BTreeMap<u64, PageKey>,
     host_cooldowns: BTreeMap<PageKey, (u64, u32)>,
     view_rejected: BTreeSet<PageKey>,
     next_cooldown_frame: u64,
@@ -197,7 +204,7 @@ impl<T> Default for TileRegistry<T> {
     fn default() -> Self {
         Self {
             tiles: BTreeMap::new(), va_to_page: BTreeMap::new(), pn_vas: BTreeSet::new(),
-            pending_vas: BTreeSet::new(), host_pages: BTreeSet::new(),
+            pending_vas: BTreeSet::new(), host_pages: BTreeSet::new(), host_bound: BTreeMap::new(),
             host_cooldowns: BTreeMap::new(), view_rejected: BTreeSet::new(),
             next_cooldown_frame: u64::MAX, exposed: BTreeSet::new(),
             pn_log: std::cell::RefCell::new(Vec::new()), light_ok: std::cell::Cell::new(false),
@@ -582,6 +589,8 @@ impl<T> TileRegistry<T> {
 
 #[path = "vram_tiles_light.rs"]
 mod light;
+#[path = "vram_tiles_hostbound.rs"]
+mod hostbound;
 
 #[cfg(test)]
 #[path = "vram_tiles_tests.rs"]

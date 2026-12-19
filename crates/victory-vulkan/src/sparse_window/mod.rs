@@ -15,6 +15,7 @@
 mod bind;
 mod books;
 mod edge;
+mod host_page;
 mod overlay;
 pub mod order;
 pub mod pending;
@@ -35,6 +36,7 @@ pub use bind::{
 };
 pub use books::{Books, Geometry};
 pub use edge::{bind_host, host_import_memory_type};
+pub use host_page::{HostPage, enqueue_host_pages, import_page, retire_host_page};
 pub use order::Order;
 pub use overlay::{demote_tile, enqueue_unbind_after, forget_host};
 use pending::PendingQueue;

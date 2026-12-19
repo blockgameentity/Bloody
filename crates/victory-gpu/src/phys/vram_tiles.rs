@@ -33,10 +33,16 @@ mod demote;
 mod cause;
 #[path = "vram_tiles_readback.rs"]
 mod readback;
+#[path = "vram_tiles_whole.rs"]
+mod whole;
+#[path = "vram_tiles_hostbind.rs"]
+mod hostbind;
 #[path = "vram_tiles_stamp.rs"]
 mod stamp;
 #[path = "vram_tiles_walk.rs"]
 mod walk;
+pub(crate) use whole::keep_whole;
+use whole::mixed;
 pub(crate) use stamp::{count_fast_hit, generation, maybe_request_promote, stamp_device_address, stamp_device_span};
 
 use std::any::Any;
@@ -437,14 +443,6 @@ pub(crate) fn whole_views() -> bool {
         && *ON.get_or_init(|| !std::env::var_os("VICTORY_VRAM_TILES_WHOLE").is_some_and(|v| v == "0"))
 }
 
-fn mixed(map: &TileMap, start: u64, len: u64) -> bool {
-    map.owns_any(start, len) && map.device_room(start).is_none_or(|room| room < len)
-}
-
-static MIXED: AtomicU64 = AtomicU64::new(0);
-static MIXED_HELD: AtomicU64 = AtomicU64::new(0);
-static GAP_PROMOTED: AtomicU64 = AtomicU64::new(0);
-
 /// Pins `[start, start + len)` against concurrent tile promotion/mprotect while host-importing.
 pub(crate) fn pin_host_import(start: u64, len: u64) -> Option<pin::HostImportPin> {
     enabled().then(|| pin::acquire(start, len)).flatten()
@@ -467,48 +465,6 @@ fn demote_overlapping_held(start: u64, len: u64, hold: Option<u64>) -> usize {
         at += bytes;
     }
     done
-}
-
-/// Keep a mixed view whole: first try eagerly promoting missing gap pages into VRAM tiles;
-/// if still mixed (e.g. a cooling page), demote overlapping tiles with cooldown.
-pub(crate) fn keep_whole(start: u64, len: u64) {
-    if !whole_views() || len == 0 || len > MAX_ENSURE_SPAN || LIVE.load(Relaxed) == 0 {
-        return;
-    }
-    if !mixed(&PUBLISHED.load(), start, len)
-        || crate::resource::device_room(start).is_some_and(|room| room >= len)
-    {
-        return;
-    }
-    if !promotion_off() {
-        batch::ensure_span(start, len);
-        if !mixed(&PUBLISHED.load(), start, len)
-            || crate::resource::device_room(start).is_some_and(|room| room >= len)
-        {
-            GAP_PROMOTED.fetch_add(1, Relaxed);
-            crate::list::heap_roots::on_imports_retired(&[(start, start.saturating_add(len))]);
-            return;
-        }
-    }
-    let n = MIXED.fetch_add(1, Relaxed);
-    if n < 24 {
-        let (why, at) = batch::first_uncovered_reason(start, len);
-        tracing::info!(
-            start = format_args!("{start:#x}"),
-            len,
-            why,
-            first_gap = format_args!("{at:#x}"),
-            "vram_tiles: keep_whole cooling mixed view"
-        );
-    }
-    let hold = if cause::hold_enabled() {
-        let cause = cause::of_view(start, len);
-        MIXED_HELD.fetch_add(u64::from(cause != cause::Cause::Other), Relaxed);
-        cause::hold_until(cause, crate::frame::current())
-    } else {
-        None
-    };
-    let _ = demote_overlapping_held(start, len, hold);
 }
 
 /// Inclusive first and last pages for a nonempty host-only range.
@@ -566,9 +522,8 @@ pub(crate) fn on_fault(addr: u64, held: bool, f: Fault) -> Option<bool> { sync::
 
 fn counts_provider(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.live_tiles".into(), LIVE.load(Relaxed)));
-    out.push(("vram_tiles.mixed_views".into(), MIXED.load(Relaxed)));
-    out.push(("vram_tiles.gap_promoted".into(), GAP_PROMOTED.load(Relaxed)));
-    out.push(("vram_tiles.mixed_held".into(), MIXED_HELD.load(Relaxed)));
+    whole::counts(out);
+    hostbind::counts(out);
     out.push(("vram_tiles.promoted".into(), PROMOTED.load(Relaxed)));
     out.push(("vram_tiles.async_requested".into(), promote::REQUESTED.load(Relaxed)));
     out.push(("vram_tiles.async_dropped".into(), promote::DROPPED.load(Relaxed)));
