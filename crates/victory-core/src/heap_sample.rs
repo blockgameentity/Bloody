@@ -152,7 +152,10 @@ fn report() -> Vec<(usize, usize, String)> {
 #[cfg(windows)]
 use libmimalloc_sys as _;
 
+type MiOut = unsafe extern "C" fn(*const std::ffi::c_char, *mut std::ffi::c_void);
+
 unsafe extern "C" {
+    fn mi_stats_print_out(out: Option<MiOut>, arg: *mut std::ffi::c_void);
     fn mi_process_info(
         elapsed: *mut usize, user: *mut usize, sys: *mut usize, cur_rss: *mut usize,
         peak_rss: *mut usize, cur_commit: *mut usize, peak_commit: *mut usize, faults: *mut usize,
@@ -181,13 +184,43 @@ fn glibc_numbers() -> (usize, usize, usize) {
     (0, 0, 0)
 }
 
+unsafe extern "C" fn collect_text(msg: *const std::ffi::c_char, arg: *mut std::ffi::c_void) {
+    if msg.is_null() || arg.is_null() {
+        return;
+    }
+    // SAFETY: mimalloc passes a NUL-terminated string; `arg` is the `String` of `mi_stats_text`.
+    let (s, out) = unsafe { (std::ffi::CStr::from_ptr(msg), &mut *arg.cast::<String>()) };
+    out.push_str(&s.to_string_lossy());
+}
+
+/// mimalloc's own statistics table (`mi_stats_print_out`): committed vs reserved, the live and peak
+/// bytes of every size class and of each segment/page kind. `committed` minus the live heap is what
+/// mimalloc holds free (the purge delay's business); the live part is ours.
+pub fn mi_stats_text() -> String {
+    let mut out = String::new();
+    // SAFETY: the callback only appends to `out`, which outlives the call.
+    unsafe { mi_stats_print_out(Some(collect_text), (&raw mut out).cast()) };
+    out
+}
+
+/// `VICTORY_MI_STATS=1`: also log [`mi_stats_text`] with every 10 s totals line.
+fn mi_stats_on() -> bool {
+    std::env::var("VICTORY_MI_STATS").is_ok_and(|v| !matches!(v.trim(), "" | "0"))
+}
+
 /// Starts sampling when `VICTORY_HEAP_SAMPLE` is set (call once, after logging is up).
 pub fn start_from_env() {
-    let Some(v) = std::env::var("VICTORY_HEAP_SAMPLE").ok() else { return };
-    let kib = v.trim().parse::<usize>().unwrap_or(1).max(1);
-    INTERVAL.store(if kib == 1 { 256 << 10 } else { kib << 10 }, Relaxed);
-    ON.store(true, Relaxed);
-    let _ = std::thread::Builder::new().name("heap-sample".into()).spawn(|| {
+    let sample = std::env::var("VICTORY_HEAP_SAMPLE").ok();
+    let stats = mi_stats_on();
+    if sample.is_none() && !stats {
+        return;
+    }
+    if let Some(v) = &sample {
+        let kib = v.trim().parse::<usize>().unwrap_or(1).max(1);
+        INTERVAL.store(if kib == 1 { 256 << 10 } else { kib << 10 }, Relaxed);
+        ON.store(true, Relaxed);
+    }
+    let _ = std::thread::Builder::new().name("heap-sample".into()).spawn(move || {
         let _ = BUSY.try_with(|b| b.set(true));
         let t0 = std::time::Instant::now();
         loop {
@@ -199,6 +232,14 @@ pub fn start_from_env() {
                 glibc_arena_mib = arena, glibc_used_mib = used, glibc_free_mib = free,
                 "heap-sample totals"
             );
+            if stats {
+                for line in mi_stats_text().lines().filter(|l| !l.trim().is_empty()) {
+                    tracing::info!(t = t0.elapsed().as_secs(), "mi-stats {line}");
+                }
+            }
+            if sample.is_none() {
+                continue;
+            }
             for (b, n, site) in report().into_iter().take(14) {
                 tracing::info!(t = t0.elapsed().as_secs(), mib = b >> 20, samples = n, "heap-sample {site}");
             }

@@ -86,6 +86,11 @@ impl<K: Hash + Eq + Clone> Lru<K> {
 static PRE: Mutex<Option<Lru<String>>> = Mutex::new(None);
 static FRAGMENT: Mutex<Option<Lru<String>>> = Mutex::new(None);
 static EVICTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// glibc bytes in use (`uordblks + hblkhd`) that fell / rose across the evicting `remove` calls, per
+/// kind: what destroying a part gave back of the driver's host memory (other threads' small
+/// allocations add noise; a part another link still holds frees nothing).
+static FREED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// `pipelines.parts.evicted_{pre_raster,fragment}` and `pipelines.parts.linked_{...}` (parts the
 /// eviction is counting).
@@ -94,6 +99,10 @@ pub(crate) fn counts() -> Vec<(String, u64)> {
     vec![
         ("pipelines.parts.evicted_pre_raster".to_owned(), EVICTED[0].load(Relaxed)),
         ("pipelines.parts.evicted_fragment".to_owned(), EVICTED[1].load(Relaxed)),
+        ("pipelines.parts.evict_freed_kib_pre_raster".to_owned(), FREED[0].load(Relaxed) >> 10),
+        ("pipelines.parts.evict_freed_kib_fragment".to_owned(), FREED[1].load(Relaxed) >> 10),
+        ("pipelines.parts.evict_grew_kib_pre_raster".to_owned(), GREW[0].load(Relaxed) >> 10),
+        ("pipelines.parts.evict_grew_kib_fragment".to_owned(), GREW[1].load(Relaxed) >> 10),
         ("pipelines.parts.linked_pre_raster".to_owned(), n(&PRE)),
         ("pipelines.parts.linked_fragment".to_owned(), n(&FRAGMENT)),
     ]
@@ -119,8 +128,13 @@ pub(super) fn linked_with(keep: usize, pre: &str, fragment: &str, mut remove: im
             lru.over(keep)
         };
         for victim in victims {
-            if remove(i, &victim) {
+            let around = crate::counters::driver_mem::Around::begin();
+            let removed = remove(i, &victim);
+            let (freed, grew) = around.end();
+            if removed {
                 EVICTED[i].fetch_add(1, Relaxed);
+                FREED[i].fetch_add(freed, Relaxed);
+                GREW[i].fetch_add(grew, Relaxed);
             }
         }
     }
@@ -130,7 +144,7 @@ pub(super) fn linked_with(keep: usize, pre: &str, fragment: &str, mut remove: im
 pub(super) fn reset_for_test() {
     *PRE.lock() = None;
     *FRAGMENT.lock() = None;
-    for e in &EVICTED {
+    for e in EVICTED.iter().chain(&FREED).chain(&GREW) {
         e.store(0, Relaxed);
     }
 }
@@ -198,6 +212,32 @@ mod tests {
         assert_eq!(get("pipelines.parts.linked_fragment"), 3);
         // Off: nothing is counted or removed.
         linked_with(0, "x", "y", |_, _| panic!("off removes nothing"));
+        reset_for_test();
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn an_eviction_that_frees_a_mapped_chunk_is_counted_as_freed_kib() {
+        let _s = crate::test_serial::lock();
+        reset_for_test();
+        let big = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut::<libc::c_void>());
+        // 64 MiB is a mapped chunk; the "part" is the allocation and `remove` frees it.
+        // SAFETY: malloc/free of one pointer, freed once in the closure.
+        big.store(std::hint::black_box(unsafe { libc::malloc(64 << 20) }), Relaxed);
+        for i in 0..9 {
+            linked_with(8, &format!("v{i}"), "p", |k, _| {
+                if k == 0 {
+                    let p = big.swap(std::ptr::null_mut(), Relaxed);
+                    // SAFETY: `p` is the pointer malloc returned above, swapped out so it is freed once.
+                    unsafe { libc::free(p) };
+                }
+                true
+            });
+        }
+        let c = counts();
+        let get = |n: &str| c.iter().find(|(k, _)| k == n).unwrap().1;
+        assert_eq!(get("pipelines.parts.evicted_pre_raster"), 1);
+        assert!(get("pipelines.parts.evict_freed_kib_pre_raster") >= 32 << 10, "{c:?}");
         reset_for_test();
     }
 }

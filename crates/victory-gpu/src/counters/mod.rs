@@ -19,6 +19,7 @@
 //! Nothing here changes what the title or the recorder does.
 
 mod dump;
+pub(crate) mod driver_mem;
 pub mod hist;
 mod owners;
 pub mod lockstat;

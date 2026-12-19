@@ -46,6 +46,7 @@ mod kernel_events;
 mod kernel_fault;
 mod gpu_clocks;
 mod footprint;
+mod footprint_driver;
 mod lit_shown;
 mod lit_world;
 mod pass_channels;

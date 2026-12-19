@@ -36,6 +36,7 @@ mod g16_byte_stores;
 mod g16_barrier_shapes;
 mod g16_shadow;
 mod g19_sparse_scatter;
+mod g20_driver_host_mem;
 mod g8_clamp;
 mod g9_cache_probe;
 mod g10_direct;
