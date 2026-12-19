@@ -76,7 +76,7 @@ Read, without flattering it:
 Evidence for: the counters above (`table_stamp` per table 21.7/22.3 -> 14.6 us, 119-147 -> 82 ms/frame, `stamp_index.slots`
 823k -> 96k, witnesses live), the 5-thread bench (`bench_transient_threads`, tables in the heap range, this tree: heap slots with
 witness 836-1156 ns/slot, transient + witness 134-161, **x6.2-7.2**), the 1-thread cold benches (x1.5-2.5), picture parity
-(lit 98 %, final 88 % against 91-95 / 69-89), 8 unit tests including identical page bytes on/off. Evidence against: none; what it
+(lit 98 %, final 88 % against 91-95 / 69-89), the `heap_transient` and `heap_stamp` unit tests (identical page bytes on/off among them). Evidence against: none; what it
 gives up (persistent descriptors in a slot that once held a table fill are not restamped by the heap scan after a retire) was
 exercised 0 times (`jobs_dropped` 0). What is missing is a second side to rule out the machine's noise: its fps (4.85) sat between
 two plain sides (4.18, 5.92). Flip it with the second live side below; the shared level and witnesses off/on follow from the same run.
