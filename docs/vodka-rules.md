@@ -644,3 +644,52 @@ modules with and without an existing `FragCoord`, early-test removal) and 186 re
 modules x 2 masks validated (`QUAD_MASK_ZST_DIR=... --run-ignored only real_cache_entries_rewrite_and_validate`).
 Not covered: depth-only pipelines (no pixel stage: vodka synthesises a discard-only stage; drawn whole
 here, `quad_mask.no_pixel_stage`), and the first-use compile of each (shader, mask) variant.
+
+## Exposure state is the lux-compression vector, not the 5x1 texture (2026-12-19, CPU-only read of dumps)
+
+Static reading of the console programs (`victory shader-info --disasm`) and of the saved frame dumps
+(`target/loop/c16-bin`, `c17-bin`, `w40/42/45/47`). Vodka has no per-hash rule or replacement for any
+program named here (`rg` of its tree for the hashes finds nothing); its host answers the title's CPU
+read Maps of GPU-written exposure targets with a readback buffer (`larp-gpu/src/copyback.rs`).
+
+- **What `post.r0+128` is.** The 16-byte buffer SRV of the `PS_CompositeNMBNoise` draw (frame dump
+  line `post.r0+128 ... f32=[a, b, 8, 0.125]`) is written by the `avgLuminanceCompute` kernels, one
+  per frame, as `(x, rcp x, z, rcp z)` with a single `buffer_store_dwordx4`:
+  `c112edc0eb599dcb` `ComputeLuxCompressionInfo` (what every dumped frame ran) reads the 1x1
+  average-luminance image (`image_load`, t135) and writes
+  `x = s1 + (s0 - s1) * sqrt(saturate((lum - s2) / (s3 - s2)))`, `z = s10`; `b740d348...`
+  `...Smooth` blends with the previous frame's `x`; `b72d76b5...` `SetLuxCompressionInfo` writes a
+  constant pair. Two buffers alternate (`0x3563fff0` / `0x3576ff50` in c17), so a dump at record
+  time shows what the frame before last wrote. The composite reads element 0 with
+  `buffer_load_format_x/xy` unless a CB flag supplies constants (`s_buffer 0x3e8/0x3ec`).
+- **`(1, 1, 8, 0.125)` is `lum <= s2`** (saturate or NaN gives 0, so `x = s1 = 1`), i.e. the
+  average-luminance image read 0, NaN or a value under the lower bound. It appears in 4 of the ~50
+  dumped frames (c16 f7761, c17 f8092 and f8094, w47 on 12-18 04:13, after fences were told late by
+  default), between frames of `x` = 6.7..16: a 7-16x brightness swing on one frame. `x` also
+  reaches exactly 16.0 (`d1`) and 20.1 (c17 f8109), so the CB range differs by frame.
+- **`PS_CalculateExposure` / `PS_ResetExposure` / `PS_SetExposurePrevious`** are a different
+  chain: they write the 1x1 R32G32B32A32 target `(e, log2 e, lum.g, lum.a)` (the dumped
+  `passes.md` R/G/B/A) and, through `buffer_store_format_xyzw` elements 0 and 1, the 5x1 texture;
+  they *read* `x` (SetExposurePrevious: `s_buffer_load` first dword of the same 16-byte buffer).
+  Those typed buffer stores were the target of `VICTORY_UAV_TEX_BUFFER`, which is therefore not
+  what produces `x`: `x` lives in a buffer with a real address and is stored correctly (dumped
+  values are non-trivial).
+- **The average-luminance chain per frame** (frame dump, one submission, then the lux kernel in the
+  next): `LuminanceMinMaxDownsample{Init,,Final}CS` (20x12 -> 2x1 -> 1x1, LDS `ds_min/max_u32`, 9
+  barriers), `ClearHistogramDepthWeightedCS` (typed `buffer_store_format_xyzw ... idxen`),
+  `ComputeSceneHistogramDepthWeightedCS` (20 groups of 16x16, `ds_add_u32` + global
+  `buffer_atomic_add ... idxen`), `ComputeAverageDepthWeightedLuminanceFromHistogramCS` (256
+  threads, typed buffer loads, `image_store` of the result), `ColorDownsample{Init,}CS`.
+- **Not shown to be wrong (nothing measured on the GPU):** the translator on these programs (no
+  `.vcap`/`cs_oracle` dump with the images exists: `capture_cs` answers image samples with zero, and
+  the avg-luminance inputs are images), the barrier between the 1x1 `image_store` and the lux
+  kernel's `image_load`, and the title's own choice of `SetLuxCompressionInfo` for a frame.
+- **TAA.** No consecutive-frame picture sequence exists after 12-17 (`w91`, `w93` dumps are 6-8 s
+  apart and show a plausible dark night cutscene at every sample; `road18`'s black frames are the
+  boot fades). The "black / washed-out alternation" is not reproduced in them. The exposure swing
+  above is the only per-frame brightness jump found, and `TAA2:CS_TAA2_Resolve` /
+  `CS_TAA2_PrepareFrameStats` (`225f7456a170b50e`, `4fecd871af82b928`) read the exposure.
+- **Next GPU run (one load):** `--frame-dump` on 30 consecutive frames (as c17-bin did) and read
+  `post.r0+128`; any `(1, 1, ...)` frame names a submission to dump: the 1x1 avg-luminance image
+  (`VICTORY_DUMP_VIEWS=b740d3486f402983,c112edc0eb599dcb` for t135 and the CB at +0x40..+0x50) and
+  the histogram buffers before and after `726bf9027d3260c4`.
