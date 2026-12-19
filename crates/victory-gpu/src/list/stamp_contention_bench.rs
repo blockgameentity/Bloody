@@ -13,7 +13,7 @@ use super::bench::{HEAP, PAGE, Rng, Slots, TEXTURES, frames};
 use crate::descriptor::View;
 use crate::resource::{ResourceDesc, hold_import, retire_imports};
 
-fn heap_view(rng: &mut Rng, cb_base: u64, tex_base: u64, res_words: [u32; 14]) -> View {
+pub(super) fn heap_view(rng: &mut Rng, cb_base: u64, tex_base: u64, res_words: [u32; 14]) -> View {
     if rng.below(10) < 7 {
         View::Constant(cb_base + rng.below(256 * 1024) * 256, 256)
     } else {

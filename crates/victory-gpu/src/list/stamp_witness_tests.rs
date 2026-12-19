@@ -208,3 +208,137 @@ fn a_scan_with_witnesses_leaves_the_bytes_of_a_scan_without() {
     let on = run(true);
     assert!(off == on, "witnesses are an answer the memo would give: the page holds the same bytes");
 }
+
+/// This thread's switches for a scan (thread-locals: a spawned thread starts with none of them).
+fn here(witness: bool, shared: bool) {
+    stamp_memo::TEST_ON.with(|t| t.set(Some(true)));
+    TEST_ON.with(|t| t.set(Some(witness)));
+    TEST_SHARED.with(|t| t.set(Some(shared)));
+}
+
+/// Runs `f` on a thread of its own with `here(witness, shared)` set; its result and the counters it saw.
+fn on_thread<R: Send>(witness: bool, shared: bool, f: impl FnOnce() -> R + Send) -> (R, [u64; 8]) {
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            here(witness, shared);
+            let before = totals();
+            let r = f();
+            let after = totals();
+            let mut d = [0; 8];
+            for i in 0..8 {
+                d[i] = after[i] - before[i];
+            }
+            (r, d)
+        })
+        .join()
+        .unwrap()
+    })
+}
+
+#[test]
+fn a_second_thread_leaves_alone_what_the_first_made_witnesses_for() {
+    let _serial = crate::test_serial::lock();
+    let _on = On::new();
+    TEST_SHARED.with(|t| t.set(Some(true)));
+    let w = World::new(0x6440_0000_0000);
+    // Thread A scans tables 0..4: its witnesses go to the shared table too.
+    let (_, a) = on_thread(true, true, || {
+        for t in 0..4 {
+            w.fill_and_scan(t);
+        }
+    });
+    assert_eq!(a[C_SHARED_PUT], 7, "records 0..7 of the heap are the union of tables 0..4: seven distinct, one put each");
+    // Thread B has no witness of its own: tables 0..4 again, every slot answered by the shared level.
+    let (_, b) = on_thread(true, true, || {
+        for t in 0..4 {
+            w.fill_and_scan(t);
+        }
+    });
+    assert_eq!(b[C_MISS], 0, "no slot goes the memo's way");
+    assert_eq!(b[C_SKIP], 16);
+    assert_eq!(b[C_SHARED_HIT], 7, "one shared read per distinct record, the thread's own table has it after that");
+    // The same without the shared level: every distinct record is a miss on a thread that never saw it.
+    let (_, c) = on_thread(true, false, || {
+        for t in 0..4 {
+            w.fill_and_scan(t);
+        }
+    });
+    assert_eq!(c[C_SHARED_HIT], 0);
+    assert_eq!(c[C_MISS], 7, "a first sight of each record on the thread");
+    retire_imports(w.base, w.base + (1 << 20));
+    TEST_SHARED.with(|t| t.set(None));
+}
+
+#[test]
+fn a_shared_witness_of_an_old_generation_is_not_used() {
+    let _serial = crate::test_serial::lock();
+    let _on = On::new();
+    TEST_SHARED.with(|t| t.set(Some(true)));
+    let w = World::new(0x6450_0000_0000);
+    let (_, _) = on_thread(true, true, || {
+        w.fill_and_scan(3);
+    });
+    // The import moves: its device address changes, so does the generation.
+    retire_imports(w.base, w.base + (1 << 20));
+    hold_import(w.base, 1 << 20, 7, 0xd700_0000_0000);
+    let (_, b) = on_thread(true, true, || {
+        w.fill_and_scan(3);
+    });
+    assert_eq!((b[C_SKIP], b[C_SHARED_HIT]), (0, 0), "no witness of the old generation answers, on any thread");
+    // The slot holds the new device address.
+    // SAFETY: a 32-byte slot.
+    assert_eq!(unsafe { ((w.page.at(12) + 16) as *const u64).read() }, 0xd700_0000_0000 + 0x100 * 4);
+    retire_imports(w.base, w.base + (1 << 20));
+    TEST_SHARED.with(|t| t.set(None));
+}
+
+#[test]
+fn threads_with_the_shared_level_leave_the_bytes_of_threads_without_it() {
+    let _serial = crate::test_serial::lock();
+    let run = |witness: bool, shared: bool| {
+        let _g = On::new();
+        TEST_SHARED.with(|t| t.set(Some(shared)));
+        let w = World::new(0x6460_0000_0000);
+        for frame in 0..3 {
+            for thread in 0..3 {
+                on_thread(witness, shared, || {
+                    for t in 0..N {
+                        w.fill_and_scan((t * 5 + thread) % N);
+                    }
+                });
+            }
+            if frame == 1 {
+                retire_imports(w.base, w.base + (1 << 20));
+                hold_import(w.base, 1 << 20, 8, 0xd800_0000_0000);
+            }
+            crate::frame::test_advance();
+        }
+        let bytes = w.page_bytes();
+        retire_imports(w.base, w.base + (1 << 20));
+        TEST_SHARED.with(|t| t.set(None));
+        bytes
+    };
+    let off = run(false, false);
+    let own = run(true, false);
+    let shared = run(true, true);
+    assert!(off == own, "per-thread witnesses: same bytes");
+    assert!(off == shared, "shared witnesses: same bytes");
+}
+
+#[test]
+fn the_shared_table_stores_and_returns_a_witness_whole() {
+    let _serial = crate::test_serial::lock();
+    TEST_SHARED.with(|t| t.set(Some(true)));
+    shared::clear();
+    let w = W { digest: 0x1234_5678_9abc_def1, world: 7, frame: 9, keys: [0x10, 0], epochs: [3, 0], frees: 5, entry: 11, flags: VOLATILE | KIND0 };
+    assert!(shared::get(w.digest).is_none());
+    assert!(shared::put(&w, 9));
+    assert!(!shared::put(&w, 9), "the same witness of the same frame writes nothing");
+    let g = shared::get(w.digest).expect("stored");
+    assert_eq!((g.world, g.frame, g.keys, g.epochs, g.frees, g.entry, g.flags), (7, 9, [0x10, 0], [3, 0], 5, 11, VOLATILE | KIND0));
+    let w2 = W { frame: 10, ..w };
+    assert!(shared::put(&w2, 10), "a newer frame replaces it");
+    assert_eq!(shared::get(w.digest).unwrap().frame, 10);
+    shared::clear();
+    TEST_SHARED.with(|t| t.set(None));
+}
