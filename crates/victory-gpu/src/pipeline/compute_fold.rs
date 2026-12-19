@@ -16,8 +16,12 @@ pub(super) fn attach(device: &Device, layout: &Layout, cache: vk::PipelineCache,
     let indirect = std::env::var("VICTORY_WG_FOLD_INDIRECT").is_ok_and(|s| {
         s == "1" || s.split(',').map(str::trim).any(|p| p.len() >= 4 && hash.starts_with(p))
     });
-    let fold = if indirect { victory_vulkan::wg_fold::fold_indirect } else { victory_vulkan::wg_fold::fold };
-    let folded = match fold(spirv, threads) {
+    // `VICTORY_WG_FOLD_SUBGROUP=1`: a module with subgroup ops folds when its group is whole subgroups
+    // of the device's width along x (a module translated for another width is the translator's cache
+    // folder's business: this device's `subgroup_size` is the width the title's modules were made for
+    // on every NVIDIA run, wave 32).
+    let subgroup = if victory_vulkan::wg_fold::subgroup_fold_enabled() { device.subgroup_size() } else { 0 };
+    let folded = match victory_vulkan::wg_fold::fold_subgroup(spirv, threads, indirect, subgroup) {
         Ok(f) => f,
         Err(why) => {
             tracing::debug!(hash, why, "wg fold: left as it is");
@@ -34,6 +38,9 @@ pub(super) fn attach(device: &Device, layout: &Layout, cache: vk::PipelineCache,
     let began = std::time::Instant::now();
     match Pipeline::compute(device, layout, &module, cache) {
         Ok(sibling) => {
+            // `VICTORY_SHADER_STATS=1 VICTORY_GPL=0`: the sibling's registers beside the base's (`compute:<hash>`), to see
+            // whether the wider group fits the same occupancy.
+            victory_vulkan::shader_stats::log(device, sibling.handle(), &format!("wgfold-k{}-{}:{hash}", folded.k, if indirect { "indirect" } else { "direct" }));
             tracing::info!(
                 hash,
                 k = folded.k,

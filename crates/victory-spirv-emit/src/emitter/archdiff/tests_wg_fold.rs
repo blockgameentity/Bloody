@@ -5,6 +5,9 @@
 //!
 //! `ARCHDIFF_FOLD_HASH=<hex>[,<hex>...]` names the archive programs (default: the b13 hot ones
 //! below); `ARCHDIFF_FOLD_THREADS` the fold width (default 64); `ARCHDIFF_SEED`.
+//! `ARCHDIFF_FOLD_MODE=direct|indirect|subgroup|subgroup-indirect` picks the fold: `indirect` launches the whole
+//! grid with push 0 (the guard reads `NumWorkgroups.x`, the surplus groups exit), `subgroup` folds modules with
+//! subgroup ops (host subgroup 32; group `[32,1,1]`).
 //! `cargo nextest run -p victory-spirv-emit wg_fold --run-ignored all --no-capture`.
 
 use std::collections::BTreeMap;
@@ -51,6 +54,7 @@ fn run(
     local: [u32; 3],
     groups: &[[u32; 3]],
     push_x: Option<u32>,
+    num: Option<[u32; 3]>,
     seed: u64,
 ) -> Result<(Out, Vec<String>), String> {
     let mut hooks = hooks(program, seed)?;
@@ -68,7 +72,15 @@ fn run(
     let total = local[0] * local[1] * local[2];
     let mut notes = Vec::new();
     for g in groups {
-        let invocations: Vec<_> = (0..total).map(|i| group::builtins(i, local, *g, subgroup)).collect();
+        let invocations: Vec<_> = (0..total)
+            .map(|i| {
+                let mut b = group::builtins(i, local, *g, subgroup);
+                if let Some(n) = num {
+                    b.push((24, Val::Comp(n.iter().map(|x| Val::Int(*x)).collect())));
+                }
+                b
+            })
+            .collect();
         let r = catch_unwind(AssertUnwindSafe(|| group::run_prepared(&p, &invocations, subgroup, unit, &mut hooks)))
             .map_err(|e| format!("sim: {}", panic_text(e)))?;
         notes.extend(r.notes.into_iter().filter(|n| !n.starts_with("undefined: %")));
@@ -80,14 +92,30 @@ fn run(
 }
 
 /// Folded against unfolded for one program over a grid; `Ok(None)` when the module does not fold.
-fn compare(program: &NativeProgram, grid: [u32; 3], threads: u32, seed: u64) -> Result<Option<(u32, usize)>, String> {
+/// Which fold the proof runs (`ARCHDIFF_FOLD_MODE=direct|indirect|subgroup|subgroup-indirect`).
+#[derive(Clone, Copy)]
+struct Mode {
+    indirect: bool,
+    subgroup: u32,
+}
+
+fn mode() -> Mode {
+    match std::env::var("ARCHDIFF_FOLD_MODE").as_deref() {
+        Ok("indirect") => Mode { indirect: true, subgroup: 0 },
+        Ok("subgroup") => Mode { indirect: false, subgroup: 32 },
+        Ok("subgroup-indirect") => Mode { indirect: true, subgroup: 32 },
+        _ => Mode { indirect: false, subgroup: 0 },
+    }
+}
+
+fn compare(program: &NativeProgram, grid: [u32; 3], threads: u32, mode: Mode, seed: u64) -> Result<Option<(u32, usize)>, String> {
     let StageIo::Cs(cs) = &program.io else { return Err("not a compute program".into()) };
     let (module, _) = victory_shader::emit::with_host_max_wave(32, || {
         catch_unwind(AssertUnwindSafe(|| crate::driver::translate_with_registers(program)))
     })
     .map_err(|p| format!("translate: panic {}", panic_text(p)))?
     .map_err(|e| format!("translate: {e}"))?;
-    let folded = match victory_vulkan::wg_fold::fold(&module, threads) {
+    let folded = match victory_vulkan::wg_fold::fold_subgroup(&module, threads, mode.indirect, mode.subgroup) {
         Ok(f) => f,
         Err(_) => return Ok(None),
     };
@@ -109,13 +137,16 @@ fn compare(program: &NativeProgram, grid: [u32; 3], threads: u32, seed: u64) -> 
     let mut wide = Vec::new();
     for z in 0..grid[2] {
         for y in 0..grid[1] {
-            for x in 0..grid[0].div_ceil(k) {
+            // Indirect keeps the whole grid (surplus groups exit); direct launches ceil(X / K).
+            let groups_x = if mode.indirect { grid[0] } else { grid[0].div_ceil(k) };
+            for x in 0..groups_x {
                 wide.push([x, y, z]);
             }
         }
     }
-    let (a, notes_a) = run(program, &module, local, &flat, None, seed)?;
-    let (b, notes_b) = run(program, &folded.spirv, [local[0] * k, local[1], local[2]], &wide, Some(grid[0]), seed)?;
+    let (a, notes_a) = run(program, &module, local, &flat, None, None, seed)?;
+    let (push, num) = if mode.indirect { (Some(0), Some(grid)) } else { (Some(grid[0]), None) };
+    let (b, notes_b) = run(program, &folded.spirv, [local[0] * k, local[1], local[2]], &wide, push, num, seed)?;
     if a != b {
         let first = a.stored.keys().chain(b.stored.keys()).find(|k| a.stored.get(k) != b.stored.get(k));
         return Err(format!(
@@ -143,16 +174,22 @@ const GRIDS: [[u32; 3]; 4] = [[5, 1, 1], [11, 1, 1], [7, 3, 1], [5, 2, 2]];
 #[ignore = "needs the title's shaders.rpf"]
 fn wg_fold_matches_unfolded() {
     let Some(data) = archive::open() else { return };
-    let hashes = std::env::var("ARCHDIFF_FOLD_HASH").unwrap_or_else(|_| DEFAULT.to_owned());
-    // SAFETY: nextest runs each test in its own process.
-    unsafe { std::env::set_var("ARCHDIFF_HASH", &hashes) };
+    // `ARCHDIFF_FOLD_FILTER=<record name substring>` (with `ARCHDIFF_FOLD_LIMIT`, default 16) takes the whole family
+    // instead of the hash list: the way to find programs whose random memory reaches a store.
+    let filter = std::env::var("ARCHDIFF_FOLD_FILTER").unwrap_or_default();
+    let limit: usize = std::env::var("ARCHDIFF_FOLD_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+    if filter.is_empty() {
+        let hashes = std::env::var("ARCHDIFF_FOLD_HASH").unwrap_or_else(|_| DEFAULT.to_owned());
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { std::env::set_var("ARCHDIFF_HASH", &hashes) };
+    }
     let seed = std::env::var("ARCHDIFF_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(7u64);
     let threads = std::env::var("ARCHDIFF_FOLD_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(64u32);
     silence_panics();
     let (mut folded, mut bad) = (0, Vec::new());
-    for e in archive::compute(&data, "", 16) {
+    for e in archive::compute(&data, &filter, limit) {
         for grid in GRIDS {
-            match compare(&e.program, grid, threads, seed) {
+            match compare(&e.program, grid, threads, mode(), seed) {
                 Ok(Some((k, stores))) => {
                     folded += 1;
                     println!("{} {}: folded k={k}, grid {grid:?}: identical, {stores} stores", e.hash, e.name);

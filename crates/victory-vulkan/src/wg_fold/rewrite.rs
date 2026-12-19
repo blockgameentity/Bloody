@@ -57,6 +57,10 @@ const BUILTIN_NUM_WORKGROUPS: u32 = 24;
 const BUILTIN_WORKGROUP_SIZE: u32 = 25;
 const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
+const BUILTIN_SUBGROUP_SIZE: u32 = 36;
+const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
+/// `Scope Subgroup`.
+const SCOPE_SUBGROUP: u32 = 3;
 const STORAGE_INPUT: u32 = 1;
 const STORAGE_WORKGROUP: u32 = 4;
 const STORAGE_PUSH_CONSTANT: u32 = 9;
@@ -131,7 +135,19 @@ fn is_subgroup_op(op: u32) -> bool {
     (264..=276).contains(&op) || (333..=366).contains(&op) || (4421..=4432).contains(&op) || op == 5296
 }
 
-pub(super) fn fold(spirv: &[u8], threads: u32, indirect: bool) -> Res<Folded> {
+/// Whether the op's first operand after its result id is an execution scope (`OpGroup*`, `OpGroupNonUniform*`).
+fn scoped_op(op: u32) -> bool {
+    (264..=276).contains(&op) || (333..=366).contains(&op)
+}
+
+/// The scope constant of a scoped op, when it is a literal constant of the module.
+fn scope_of_op(text: &[u32], consts: &HashMap<u32, u32>) -> Option<u32> {
+    text.get(3).and_then(|id| consts.get(id)).copied()
+}
+
+/// `subgroup`: the device's subgroup width when ops on subgroups may be folded (see
+/// `subgroup_ok_shape`), `None` refuses any module with one.
+pub(super) fn fold(spirv: &[u8], threads: u32, indirect: bool, subgroup: Option<u32>) -> Res<Folded> {
     let m = parse(spirv)?;
     let w = &m.words;
     let entries: Vec<&Span> = m.spans.iter().filter(|s| m.op(s) == OP_ENTRY_POINT).collect();
@@ -190,6 +206,16 @@ pub(super) fn fold(spirv: &[u8], threads: u32, indirect: bool) -> Res<Folded> {
         }
     }
     let builtin_vars: HashSet<u32> = builtin_of.keys().copied().collect();
+    // Subgroup ops fold only when an original group is a whole number of the device's subgroups laid
+    // out along x (then invocation `i` of the folded group is lane `i % width` of the same group's
+    // subgroup as before, and a surplus group's subgroups return together).
+    let subgroup_ok_shape = subgroup.is_some_and(|sg| sg > 0 && local[1] == 1 && local[2] == 1 && local[0] % sg == 0);
+    let mut uint_consts: HashMap<u32, u32> = HashMap::new();
+    for s in &m.spans[..first_fn] {
+        if m.op(s) == OP_CONSTANT && s.len() == 4 {
+            uint_consts.insert(w[s.start + 2], w[s.start + 3]);
+        }
+    }
     let var_of = |b: u32| builtin_of.iter().find(|(v, x)| **x == b && var_type.contains_key(v)).map(|(v, _)| *v);
     let (lid, wid) = (var_of(BUILTIN_LOCAL_INVOCATION_ID), var_of(BUILTIN_WORKGROUP_ID));
     for s in &m.spans[first_fn..] {
@@ -198,7 +224,12 @@ pub(super) fn fold(spirv: &[u8], threads: u32, indirect: bool) -> Res<Folded> {
             return Err("a workgroup barrier");
         }
         if is_subgroup_op(op) {
-            return Err("a subgroup operation");
+            // Subgroup-aware fold: each original group must be whole subgroups, so the ops see the
+            // lanes they saw before and a surplus group's subgroups exit as a whole.
+            let scope_ok = !scoped_op(op) || scope_of_op(&w[s.clone()], &uint_consts) == Some(SCOPE_SUBGROUP);
+            if !(subgroup_ok_shape && scope_ok) {
+                return Err("a subgroup operation");
+            }
         }
         // An atomic load, exchange or compare-exchange is what a spin on another workgroup's flag
         // reads with; folded together the two would share a warp. Counters (add, min, ...) are fine.
@@ -208,7 +239,8 @@ pub(super) fn fold(spirv: &[u8], threads: u32, indirect: bool) -> Res<Folded> {
         if op == OP_LOAD {
             let ptr = w[s.start + 3];
             if let Some(&b) = builtin_of.get(&ptr) {
-                if b != BUILTIN_LOCAL_INVOCATION_ID && b != BUILTIN_WORKGROUP_ID {
+                let lane_builtin = matches!(b, BUILTIN_SUBGROUP_SIZE | BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID);
+                if b != BUILTIN_LOCAL_INVOCATION_ID && b != BUILTIN_WORKGROUP_ID && !(lane_builtin && subgroup_ok_shape) {
                     return Err(if b == BUILTIN_NUM_WORKGROUPS { "NumWorkgroups" } else { "a built-in other than the ids" });
                 }
             }
