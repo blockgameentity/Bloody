@@ -199,6 +199,7 @@ pub struct Report {
     pub score: Option<crate::scoreboard::Scoreboard>,
     /// Translation tax of the top GPU pipelines (`tax`), read after the run.
     pub tax: Option<crate::tax::Tax>,
+    pub placement: Option<crate::placement::Placement>, // `placement`: views over PCIe, after the run
     /// Non-zero % of the priority passes, by shader-family name (`passes.md`).
     pub lit_world: Option<crate::lit_world::LitWorld>,
     /// SRVs asking for a component mapping, counted from the log (`srv_mapping`).
@@ -274,6 +275,7 @@ impl Report {
             perf: None,
             score: None,
             tax: None,
+            placement: None,
             lit_world: None,
             srv_mapping: None,
             footprint: None,

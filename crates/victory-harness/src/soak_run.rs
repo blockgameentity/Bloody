@@ -590,6 +590,7 @@ pub fn soak_with_env(
         perf: Some(perf),
         score: None,
         tax: None,
+        placement: None,
         revision: crate::revision::current(),
         host_notes: crate::host_notes::lines(options),
     };

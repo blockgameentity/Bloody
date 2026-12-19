@@ -83,10 +83,11 @@ impl Report {
             self.pss_peak,
             self.cost.cpu_ticks as f64 / 100.0,
             format!(
-                "{},\"score\":{},\"tax\":{}",
+                "{},\"score\":{},\"tax\":{},\"placement\":{}",
                 self.extra_json(),
                 self.score.as_ref().map_or_else(|| "null".to_owned(), crate::scoreboard::Scoreboard::json),
-                self.tax.as_ref().map_or_else(|| "null".to_owned(), crate::tax::Tax::json)
+                self.tax.as_ref().map_or_else(|| "null".to_owned(), crate::tax::Tax::json),
+                self.placement.as_ref().map_or_else(|| "null".to_owned(), crate::placement::Placement::json)
             ),
         )
     }
