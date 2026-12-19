@@ -351,7 +351,15 @@ fn gfx_inline_covers_pixel_and_vertex_modules_only_under_gfx() {
         helper_controls(&m)
     };
     for stage in [Stage::Pixel, Stage::Vertex] {
-        assert!(controls(stage, "auto", None).iter().all(|&c| c == DONT_INLINE), "auto leaves {stage:?} alone");
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_GUARD_INLINE_GFX_BUDGET", "0") };
+        assert!(controls(stage, "auto", None).iter().all(|&c| c == DONT_INLINE), "auto with the budget off leaves {stage:?} alone");
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("VICTORY_GUARD_INLINE_GFX_BUDGET") };
+        let c = controls(stage, "auto", None);
+        assert!(!c.is_empty() && c.iter().all(|&c| c == INLINE), "auto inlines {stage:?} under the default budget: {c:?}");
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_GUARD_INLINE_GFX_BUDGET", "0") };
         let c = controls(stage, "gfx", None);
         assert!(!c.is_empty() && c.iter().all(|&c| c == INLINE), "gfx inlines {stage:?}: {c:?}");
         assert!(controls(stage, "gfx", Some("0")).iter().all(|&c| c == DONT_INLINE), "gfx over the cap");
@@ -414,4 +422,16 @@ fn compute_guard_helpers_inline_by_default_below_the_size_cap() {
     assert!(!super::inline_loops::enabled());
     let c0 = helper_controls(&super::tests_ptr::guarded_load_program());
     assert!(!c0.is_empty() && c0.iter().all(|&c| c == DONT_INLINE), "=0 outlines: {c0:?}");
+}
+
+#[test]
+fn the_gfx_budget_defaults_to_150_kinstr_and_zero_or_junk_is_off() {
+    // SAFETY: nextest runs each test in a process of its own.
+    unsafe { std::env::remove_var("VICTORY_GUARD_INLINE_GFX_BUDGET") };
+    assert_eq!(super::inline_auto::gfx_budget(), Some(150_000));
+    for (v, want) in [("0", None), ("lots", None), ("", None), ("40", Some(40_000)), (" 7 ", Some(7_000))] {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_GUARD_INLINE_GFX_BUDGET", v) };
+        assert_eq!(super::inline_auto::gfx_budget(), want, "{v:?}");
+    }
 }
