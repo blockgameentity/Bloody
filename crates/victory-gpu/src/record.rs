@@ -32,11 +32,13 @@ use victory_vulkan::device::{self, Device};
 use victory_vulkan::stream::{Command, Stream};
 use victory_vulkan::sync::Timeline;
 
+mod adapt;
 mod banks;
 mod crumbs;
 mod crumbs_peek;
 mod hang;
 mod hang_list;
+pub mod inflight;
 mod shared;
 use hang_list::{Stuck, snapshot};
 pub mod submit2;
@@ -159,6 +161,11 @@ pub struct Recorder {
     depth: usize,
     /// The bank the next submission records into.
     bank: usize,
+    /// Banks in rotation (`depth` unless `VICTORY_QUEUE_OVERLAP=auto` is still growing them), its state, and whether the
+    /// submission about to record waited for its slot (`banks`).
+    eff: usize,
+    adapt: Option<adapt::Adapt>,
+    blocked: bool,
     /// The last submission this queue handed to the GPU: its timeline value
     /// and what it was made of.
     ///
@@ -300,6 +307,11 @@ impl Recorder {
         let mut timing = crate::gpu_time::Slots::default();
         timing.compute = compute;
         let crumbs = victory_vulkan::breadcrumbs::Crumbs::open(ring.shared_device(), if compute { "compute" } else { "graphics" });
+        let adapt = (!compute && depth > 1 && crate::overlap::policy().auto).then(|| adapt::Adapt::new(adapt::START, depth));
+        let eff = adapt.as_ref().map_or(depth, adapt::Adapt::eff);
+        if !compute {
+            inflight::set_eff(eff, false);
+        }
         Ok(Recorder {
             timeline,
             ring,
@@ -307,6 +319,9 @@ impl Recorder {
             slots,
             slot_values: vec![0; slots * depth],
             slots_scratch: (0..slots * depth).collect(),
+            eff,
+            adapt,
+            blocked: false,
             depth,
             bank: 0,
             timing,
@@ -524,6 +539,7 @@ impl Recorder {
         if max_used != 0 {
             self.wait(max_used)?;
         }
+        self.note_record_start(is_compute);
         self.ensure_slots(n)?;
         let range = self.next_range(n);
         let base = range.start;

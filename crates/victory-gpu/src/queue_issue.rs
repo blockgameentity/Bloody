@@ -87,6 +87,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     let prep_us = enter_us.map_or(0, |e| crate::queue_timeline::unix_us().saturating_sub(e));
     let waited_at = std::time::Instant::now();
     let slot_result = pending.map(|p| p.wait());
+    let blocked = slot_result.is_some();
     slot_wait.done();
     let wait_us = waited_at.elapsed().as_micros() as u64;
     if let Some(Err(e)) = slot_result {
@@ -120,6 +121,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     };
     locking.done();
     victory_vulkan::sanitize::flush_if_dirty();
+    recorder.note_blocked(blocked);
     // The queue value the card has completed, for what waits on it after the
     // locks are let go (`crate::texcopy`).
     let mut completed = None;

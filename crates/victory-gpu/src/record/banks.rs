@@ -58,6 +58,28 @@ fn wait_value(values: &[u64], width: usize, depth: usize, bank: usize, next: u64
 }
 
 impl Recorder {
+    /// Before recording: counts what the GPU still holds (`ring.*`, [`super::inflight`]) and lets
+    /// `VICTORY_QUEUE_OVERLAP=auto` ([`super::adapt`]) add a bank when the ring ran the GPU dry.
+    pub(super) fn note_record_start(&mut self, is_compute: bool) {
+        let blocked = std::mem::take(&mut self.blocked);
+        if is_compute {
+            return;
+        }
+        let completed = self.completed().unwrap_or(self.next);
+        super::inflight::note(self.next, completed);
+        let in_flight = self.next.saturating_sub(completed);
+        if let Some(grown) = self.adapt.as_mut().and_then(|a| a.note(blocked, in_flight)) {
+            self.eff = grown;
+            super::inflight::set_eff(grown, true);
+            tracing::info!(depth = grown, "queue overlap auto: the ring ran the GPU dry, one more bank");
+        }
+    }
+
+    /// Whether the submission about to record waited for its ring slot ([`adapt`] reads it).
+    pub(crate) fn note_blocked(&mut self, blocked: bool) {
+        self.blocked = blocked;
+    }
+
     /// The slots the next submission of `lists` lists records into.
     pub(super) fn next_range(&self, lists: usize) -> std::ops::Range<usize> {
         range_of(self.slots, self.bank, lists)
@@ -95,7 +117,7 @@ impl Recorder {
             *v = value;
         }
         self.timing.submitted(range, value);
-        self.bank = (self.bank + 1) % self.depth;
+        self.bank = (self.bank + 1) % self.eff;
     }
 }
 
@@ -216,6 +238,55 @@ mod tests {
             }
             bank = (bank + 1) % depth;
             assert!(next - completed <= depth as u64, "depth {depth}: {} submissions unfinished", next - completed);
+        }
+    }
+
+    /// [`run`] with the rotation growing from `start` to `max` banks, one bank every `every` submissions
+    /// (`VICTORY_QUEUE_OVERLAP=auto`: all `max` are allocated, `Recorder::mark_submitted` rotates `eff`).
+    fn run_growing(start: usize, max: usize, every: usize, seed: u64, submissions: usize, max_lists: usize) {
+        let mut rng = seed | 1;
+        let mut next_rand = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let (mut width, mut bank, mut next, mut completed, mut eff) = (2usize, 0usize, 0u64, 0u64, start);
+        let mut values = vec![0u64; width * max];
+        for step in 0..submissions {
+            if step > 0 && step % every == 0 && eff < max {
+                eff += 1;
+            }
+            let lists = 1 + (next_rand() as usize) % max_lists;
+            let wait = wait_value(&values, width, max, bank, next, lists);
+            completed = completed.max(wait);
+            if lists > width {
+                assert_eq!(completed, next, "a widening starts with the queue drained");
+                values.iter_mut().for_each(|v| *v = 0);
+                bank = 0;
+                width = lists;
+                values.resize(width * max, 0);
+            }
+            let range = range_of(width, bank, lists);
+            assert!(
+                values[range.clone()].iter().all(|&v| v <= completed),
+                "start {start} max {max}: slots {range:?} recorded while in flight (step {step}, eff {eff})"
+            );
+            next += 1;
+            for v in &mut values[range] {
+                *v = next;
+            }
+            bank = (bank + 1) % eff;
+            assert!(next - completed <= eff as u64, "{} unfinished with {eff} banks in rotation", next - completed);
+        }
+    }
+
+    #[test]
+    fn a_growing_rotation_never_records_into_a_slot_in_flight_and_is_bounded_by_its_depth() {
+        for seed in 1..=24u64 {
+            for (start, every) in [(3, 7), (3, 50), (1, 5), (4, 1)] {
+                run_growing(start, crate::overlap::MAX_DEPTH, every, seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), 600, 9);
+            }
         }
     }
 

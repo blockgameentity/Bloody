@@ -1,4 +1,4 @@
-//! `VICTORY_QUEUE_OVERLAP=<n>` (default 3; `=1` or `=0` rolls back to 1):
+//! `VICTORY_QUEUE_OVERLAP=<n>|auto` (default 3; `=1` or `=0` rolls back to 1; `auto` grows from 3 to 8 while the ring runs the GPU dry):
 //! the title's CPU work and the GPU overlap, because the queue keeps `n`
 //! submissions in flight instead of one.
 //!
@@ -44,6 +44,8 @@ pub(crate) struct Policy {
     pub fence_async: bool,
     /// Bottom-of-pipe writes are held until their submission completed.
     pub hold_writes: bool,
+    /// `VICTORY_QUEUE_OVERLAP=auto`: `depth` banks are allocated, [`crate::record`] starts at 3 and grows them.
+    pub auto: bool,
 }
 
 /// The policy for the three switches (`None` = unset).
@@ -56,7 +58,13 @@ pub(crate) fn decide(ring_depth: Option<usize>, overlap: Option<usize>, fence_as
     }
     .clamp(1, MAX_DEPTH);
     let deep = depth > 1;
-    Policy { depth, fence_async: deep || fence_async == Some(true), hold_writes: deep }
+    Policy { depth, fence_async: deep || fence_async == Some(true), hold_writes: deep, auto: false }
+}
+
+/// `VICTORY_QUEUE_OVERLAP=auto`: every bank allocated, honest fences and writes as for any deep ring;
+/// [`crate::record`] decides how many are used ([`crate::record::adapt`]).
+pub(crate) fn auto_policy(fence_async: Option<bool>) -> Policy {
+    Policy { auto: true, ..decide(Some(MAX_DEPTH), None, fence_async) }
 }
 
 fn number(name: &str) -> Option<usize> {
@@ -72,12 +80,16 @@ pub(crate) fn policy() -> Policy {
             "0" => Some(false),
             _ => None,
         });
-        let p = decide(number("VICTORY_RING_DEPTH"), number("VICTORY_QUEUE_OVERLAP"), fa);
+        let mut p = decide(number("VICTORY_RING_DEPTH"), number("VICTORY_QUEUE_OVERLAP"), fa);
+        if std::env::var("VICTORY_QUEUE_OVERLAP").is_ok_and(|v| v.trim() == "auto") {
+            p = auto_policy(fa);
+        }
         if p.depth > 1 {
             if fa == Some(false) {
                 tracing::warn!("VICTORY_FENCE_ASYNC=0 ignored: {} submissions in flight need fences told after the GPU", p.depth);
             }
-            tracing::info!(depth = p.depth, "queue overlap: {} submissions in flight, Signals and bottom-of-pipe writes told after the GPU", p.depth);
+            let what = if p.auto { "auto: up to" } else { "" };
+            tracing::info!(depth = p.depth, auto = p.auto, "queue overlap: {what} {} submissions in flight, Signals and bottom-of-pipe writes told after the GPU", p.depth);
         }
         p
     })
@@ -85,7 +97,7 @@ pub(crate) fn policy() -> Policy {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_DEPTH, decide};
+    use super::{DEFAULT_DEPTH, MAX_DEPTH, auto_policy, decide};
     use crate::record::xqueue::model::{Admit, Model};
 
     #[test]
@@ -93,6 +105,15 @@ mod tests {
         let p = decide(None, None, None);
         assert_eq!((p.depth, p.fence_async, p.hold_writes), (DEFAULT_DEPTH, true, true));
         assert_eq!(p.depth, 3);
+    }
+
+    #[test]
+    fn auto_allocates_every_bank_with_honest_fences_and_plain_settings_are_not_auto() {
+        let p = auto_policy(Some(false));
+        assert_eq!((p.depth, p.fence_async, p.hold_writes, p.auto), (MAX_DEPTH, true, true, true));
+        for (ring, ov) in [(None, None), (Some(6), None), (None, Some(8)), (None, Some(1))] {
+            assert!(!decide(ring, ov, None).auto);
+        }
     }
 
     #[test]

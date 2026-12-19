@@ -301,6 +301,7 @@ pub struct Replay<'p> {
 impl<'p> Replay<'p> {
     /// A replay with nothing recorded yet.
     pub fn new(plan: &'p Plan) -> Self {
+        super::log::SKIPPED_NULL.fetch_add(u64::from(plan.skipped_null), Relaxed);
         Replay {
             plan,
             bases: vec![None; plan.batches.len()],

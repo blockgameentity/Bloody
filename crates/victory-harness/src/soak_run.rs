@@ -482,7 +482,6 @@ pub fn soak_with_env(
                 None
             }
         });
-
     let crate::soak_setup::Loaded { pipelines, gpu_stats, counters, triage, zero_pass, hazards, vuids } =
         crate::soak_setup::load(options, paths, &log_file);
     let golden = crate::soak_setup::artefacts(options, &log_file, picture.as_ref());
@@ -506,6 +505,7 @@ pub fn soak_with_env(
     if let Some((from, to)) = perf.steady_window {
         perf.queue = crate::queue_timeline::compute(&timeline, from, to, perf.steady_frames);
     }
+    crate::queue_timeline::attach_ring(perf.queue.as_mut(), &paths.counters);
     lit_clock.apply(&mut perf, &options.out, std::path::Path::new(&log_file));
     let stuck_log = crate::report_stuck::first_in(log_text.lines());
     drop(log_text);

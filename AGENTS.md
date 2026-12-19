@@ -318,6 +318,10 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   recovers) and *starved* (nothing handed over). Opt-in A/B: `VICTORY_RING_DEPTH=2` (banks, submission k waits for
   k-2) together with `VICTORY_FENCE_ASYNC=1` (Signal told when the GPU passed it); depth without async fences risks
   the title overwriting in-flight data (the likely end of the 2026-12-11 rotating-ring run).
+  **Update 2026-12-19:** depth 3 with honest fences and held writes is the default (`overlap.rs`; `VICTORY_QUEUE_OVERLAP=<n>` up to 8,
+  `=auto` grows 3 -> 8 while the ring runs the GPU dry); 6 and 8 ran clean live but only title-bound. The most a ring can give on
+  w123 is 19 of 109 ms/frame (replay K=8 99, K=inf 90). Read `perf queue    ring:` (`ring.in_flight_*` counters) for the depth a
+  run really had; the clock join over-reads title-bound runs. Details and the A/B: `docs/status/queue-inflight-2026-12-19.md`.
 - **Async compute** (`VICTORY_ASYNC_COMPUTE=1`, off; CPU-proved only, 2026-12-12): title queue `Signal`/`Wait` go
   through `record::xqueue` (per-lane timeline points; a `Wait` before its `Signal` holds that queue's later calls in a
   backlog, issued by `xqueue-release`; fences told when the GPU passes the signal's point while the compute lane runs).

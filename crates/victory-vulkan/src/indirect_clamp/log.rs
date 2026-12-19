@@ -25,6 +25,8 @@ pub(super) static DRAW_BATCHES: AtomicU64 = AtomicU64::new(0);
 pub(super) static GROUPS: AtomicU64 = AtomicU64::new(0);
 pub(super) static RECORDS: AtomicU64 = AtomicU64::new(0);
 pub(super) static SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// Indirect commands that got no batch because their pipeline bind was null ([`super::null_skip`]).
+pub(super) static SKIPPED_NULL: AtomicU64 = AtomicU64::new(0);
 static LOGGED: AtomicU64 = AtomicU64::new(0);
 static LOGGED_DRAW: AtomicU64 = AtomicU64::new(0);
 
@@ -43,6 +45,7 @@ pub fn fields() -> Vec<(&'static str, u64)> {
         ("indirect.clamp_groups", GROUPS.load(Relaxed)),
         ("indirect.clamp_records", RECORDS.load(Relaxed)),
         ("indirect.clamp_skipped", SKIPPED.load(Relaxed)),
+        ("indirect.clamp_skipped_null", SKIPPED_NULL.load(Relaxed)),
         ("indirect.clamp_pre_barrier_elided", super::gpu::ELIDED_PRE.load(Relaxed)),
     ]
 }

@@ -826,6 +826,7 @@ impl Stream {
         let coalesce = barrier_coalesce_enabled();
         let reopen_dispatch = dispatch_reopen_enabled();
         let mut desc_state = crate::descriptor::bound::CommandBindState::default();
+        let mut nulls = crate::null_census::Census::new();
         // `VICTORY_BARRIER_ELIDE=1`: title barriers an earlier one already provides.
         let elide = crate::frame_graph::elide::enabled()
             .then(|| crate::frame_graph::elide::plan_with(&self.commands, crate::bisect::enabled));
@@ -862,6 +863,7 @@ impl Stream {
             {
                 t.mark(commands.raw(), vk::Handle::as_raw(*pipeline));
             }
+            nulls.step(command, clamp.starts_batch(command_index));
             if let Command::ClearTarget {
                 image,
                 format,
