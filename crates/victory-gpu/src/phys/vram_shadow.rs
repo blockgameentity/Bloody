@@ -1,4 +1,4 @@
-//! `VICTORY_VRAM_SHADOW=1` (default off): a GPU-written byte range of title memory served from its own
+//! `VICTORY_VRAM_SHADOW` (default on since w137: 10.5 fps / GPU 77 ms vs plain 8.3-9.4 / 88-91 ms; `=0` = off): a GPU-written byte range of title memory served from its own
 //! device-local buffer, whatever 64 KiB page seams it has.
 //!
 //! **The case.** `CS_Primary_GatherCopy`'s 6 MiB UAV, `fa264909`'s LightClusters UAV and every other
@@ -94,7 +94,7 @@ use table::Snapshot;
 /// Whether the switch is on and a discrete GPU can serve shadows.
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_SHADOW").is_some_and(|v| v == "1")) {
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_SHADOW").is_none_or(|v| v != "0")) {
         return false;
     }
     static READY: OnceLock<bool> = OnceLock::new();
