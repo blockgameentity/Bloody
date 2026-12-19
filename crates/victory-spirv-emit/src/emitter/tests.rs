@@ -384,6 +384,8 @@ pub(super) fn compute_module_with(
     layout: Vec<victory_shader::native::RootParam>,
 ) -> Vec<u8> {
     use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+    // Tests here count what the emitter wrote, so literal operands must not fold away.
+    let _fold = victory_spirv::builder::FoldGuard::force(false);
     let program = NativeProgram {
         float_mode: None,
         stage: HwStage::Cs,

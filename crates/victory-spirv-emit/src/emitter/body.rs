@@ -9,7 +9,7 @@ use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{Inst, Reg, Value};
 use victory_spirv::builder::Builder;
 
-use super::{Emitter, Error};
+use super::{Emitter, Error, emit_census};
 
 impl<'a> Emitter<'a> {
     /// One block: its phis, its instructions, its exit.
@@ -70,7 +70,13 @@ impl<'a> Emitter<'a> {
             if self.udiv.skips((i, at)) {
                 continue;
             }
+            let census_from = emit_census::enabled().then(|| b.function_len());
             self.guarded(b, i, at, inst);
+            if let Some(from) = census_from {
+                let now = b.function_len();
+                let words = b.module.section(victory_spirv::module::Section::Function);
+                emit_census::record(inst.name(), &words[from.min(now)..now]);
+            }
             self.wave_reduce_start(b, (i, at));
             self.capture_atoms(b, &inst.writes);
             self.capture_addr_terms(b, &inst.writes);

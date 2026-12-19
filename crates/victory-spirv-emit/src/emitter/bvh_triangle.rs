@@ -274,6 +274,7 @@ mod tests {
             std::env::set_var("VICTORY_BVH_MISS", "0");
             std::env::remove_var("VICTORY_BVH_NODE_TEST");
         }
+        let _fold = victory_spirv::builder::FoldGuard::force(false);
         let res = super::super::ptr_regs::tests::unforced(|| {
             with_ptr_check(guard, || crate::driver::translate_with_registers(&program))
         });

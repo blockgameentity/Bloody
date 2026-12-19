@@ -130,3 +130,157 @@ impl Builder {
         id
     }
 }
+
+/// Whether `VICTORY_FOLD_INT` is on (default; `=0` emits every integer instruction as asked).
+fn fold_int_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(forced) = FORCED.with(std::cell::Cell::get) {
+        return forced;
+    }
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_FOLD_INT").is_some_and(|v| v == "0"))
+}
+
+thread_local! {
+    static FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Forces integer folding on or off for this thread until the guard drops (tests that count
+/// the instructions a translation emits as asked, whatever `VICTORY_FOLD_INT` says).
+pub struct FoldGuard(Option<bool>);
+
+impl FoldGuard {
+    pub fn force(on: bool) -> Self {
+        Self(FORCED.with(|f| f.replace(Some(on))))
+    }
+}
+
+impl Drop for FoldGuard {
+    fn drop(&mut self) {
+        FORCED.with(|f| f.set(self.0));
+    }
+}
+
+/// What a folded integer instruction became.
+enum Folded {
+    /// The word of a 32-bit integer result (declared under the instruction's own type).
+    Word(u32),
+    /// The result of a compare.
+    Flag(bool),
+    /// One of the operands unchanged.
+    Operand(Id),
+}
+
+/// The 32-bit integer binary operations the builder folds, with the arithmetic of each. A shift by 32
+/// or more is `OpShift*`'s undefined case and is left as asked.
+fn eval(op: Op, a: u32, b: u32) -> Option<Folded> {
+    Some(match op {
+        Op::IAdd => Folded::Word(a.wrapping_add(b)),
+        Op::ISub => Folded::Word(a.wrapping_sub(b)),
+        Op::IMul => Folded::Word(a.wrapping_mul(b)),
+        Op::BitwiseAnd => Folded::Word(a & b),
+        Op::BitwiseOr => Folded::Word(a | b),
+        Op::BitwiseXor => Folded::Word(a ^ b),
+        Op::ShiftRightLogical if b < 32 => Folded::Word(a >> b),
+        Op::ShiftRightArithmetic if b < 32 => Folded::Word(((a as i32) >> b) as u32),
+        Op::ShiftLeftLogical if b < 32 => Folded::Word(a << b),
+        Op::IEqual => Folded::Flag(a == b),
+        Op::INotEqual => Folded::Flag(a != b),
+        Op::ULessThan => Folded::Flag(a < b),
+        Op::ULessThanEqual => Folded::Flag(a <= b),
+        Op::UGreaterThan => Folded::Flag(a > b),
+        Op::UGreaterThanEqual => Folded::Flag(a >= b),
+        Op::SLessThan => Folded::Flag((a as i32) < b as i32),
+        Op::SLessThanEqual => Folded::Flag(a as i32 <= b as i32),
+        Op::SGreaterThan => Folded::Flag(a as i32 > b as i32),
+        Op::SGreaterThanEqual => Folded::Flag(a as i32 >= b as i32),
+        _ => return None,
+    })
+}
+
+impl Builder {
+    /// A 32-bit integer binary instruction with both operands constant is its value; with one operand
+    /// the identity of the operation (`x + 0`, `x | 0`, `x & ~0`, `x << 0`, `x * 1`) it is `x` when
+    /// `x` has the result type, and `x & 0` / `x * 0` are zero. `None`: emit it.
+    fn fold_int(&mut self, op: Op, ty: Id, a: Id, b: Id) -> Option<Id> {
+        if !fold_int_enabled() {
+            return None;
+        }
+        match (self.int32_value(a), self.int32_value(b)) {
+            (Some(x), Some(y)) => match eval(op, x, y)? {
+                Folded::Word(w) if self.is_int32_type(ty) => Some(self.constant_typed(ty, &[w])),
+                Folded::Flag(f) if self.declared.bool_ == Some(ty) => Some(self.constant_bool(f)),
+                _ => None,
+            },
+            (None, Some(y)) => self.identity(op, ty, a, y, false),
+            (Some(x), None) => self.identity(op, ty, b, x, true),
+            (None, None) => None,
+        }
+    }
+
+    /// `op(x, c)` (or `op(c, x)` when `flipped`) where `c` makes it `x` or a zero.
+    fn identity(&mut self, op: Op, ty: Id, x: Id, c: u32, flipped: bool) -> Option<Id> {
+        let same_type = self.module.type_of(x) == Some(ty);
+        let keep = match op {
+            Op::IAdd | Op::BitwiseOr | Op::BitwiseXor => c == 0,
+            Op::ISub => c == 0 && !flipped,
+            Op::IMul => c == 1,
+            Op::BitwiseAnd => c == u32::MAX,
+            Op::ShiftLeftLogical | Op::ShiftRightLogical | Op::ShiftRightArithmetic => c == 0 && !flipped,
+            _ => false,
+        };
+        if keep && same_type {
+            return Some(x);
+        }
+        let zero = match op {
+            Op::BitwiseAnd | Op::IMul => c == 0,
+            _ => false,
+        };
+        (zero && self.is_int32_type(ty)).then(|| self.constant_typed(ty, &[0]))
+    }
+
+    /// Whether `ty` is a 32-bit integer scalar type.
+    fn is_int32_type(&self, ty: Id) -> bool {
+        self.declared.ints.get(&(32, true)) == Some(&ty) || self.declared.ints.get(&(32, false)) == Some(&ty)
+    }
+}
+
+/// The integer binary instructions [`Builder::fold_int`] folds.
+macro_rules! folded {
+    ($($name:ident => $op:ident,)*) => {
+        impl Builder {
+            $(
+                #[doc = concat!("`Op", stringify!($op), "`; constants fold ([`fold_int`](Self::fold_int)).")]
+                pub fn $name(&mut self, ty: Id, a: Id, b: Id) -> Id {
+                    if let Some(id) = self.fold_int(Op::$op, ty, a, b) {
+                        return id;
+                    }
+                    let id = self.module.id();
+                    self.module.op(Op::$op, Some(ty), Some(id), &[a.0, b.0]);
+                    id
+                }
+            )*
+        }
+    };
+}
+
+folded! {
+    iadd => IAdd,
+    isub => ISub,
+    imul => IMul,
+    shift_right_logical => ShiftRightLogical,
+    shift_right_arithmetic => ShiftRightArithmetic,
+    shift_left => ShiftLeftLogical,
+    bitwise_or => BitwiseOr,
+    bitwise_xor => BitwiseXor,
+    bitwise_and => BitwiseAnd,
+    iequal => IEqual,
+    inotequal => INotEqual,
+    ult => ULessThan,
+    slt => SLessThan,
+    ule => ULessThanEqual,
+    sle => SLessThanEqual,
+    ugt => UGreaterThan,
+    sgt => SGreaterThan,
+    uge => UGreaterThanEqual,
+    sge => SGreaterThanEqual,
+}
