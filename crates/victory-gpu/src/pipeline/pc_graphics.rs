@@ -98,11 +98,12 @@ pub fn is_bvh_skinning_name(name: &str) -> bool {
     name.split(':').next().is_some_and(|family| family.starts_with("bvh_skinning"))
 }
 
-/// `VICTORY_SKIP_BVH_SKINNING=1` (off by default): with ray tracing off, drop the BVH skinning kernels
-/// (`is_bvh_skinning_name`). A policy skip taints nothing; audit first with `scripts/range_consumers.py`.
+/// `VICTORY_SKIP_BVH_SKINNING`: with ray tracing off, drop the BVH skinning kernels (`is_bvh_skinning_name`).
+/// Unset or `auto` (default): dropped until the run's own audit (`bvh_audit`) sees a dispatch or draw reading
+/// what they wrote, then they run again; `1` = always dropped, `0` = never (the old behaviour).
+/// A policy skip taints nothing; the offline audit is `scripts/range_consumers.py`.
 pub fn skip_bvh_skinning() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_SKIP_BVH_SKINNING").is_ok_and(|v| v == "1"))
+    crate::bvh_audit::skipping()
 }
 
 /// A compute shader `name` that a run with ray tracing off never dispatches.
@@ -298,8 +299,10 @@ mod tests {
         ] {
             assert!(!is_bvh_skinning_name(n), "{n}");
         }
-        // Without the switch (the default) the family keeps running with ray tracing off.
-        assert!(!is_skipped_when_rt_off("bvh_skinning:CSComputeSkinningRigidVelocity"));
+        // The family follows `skip_bvh_skinning()` (default `auto`: dropped until the audit sees a consumer); the raster
+        // path's skinning is never in it.
+        assert_eq!(is_skipped_when_rt_off("bvh_skinning:CSComputeSkinningRigidVelocity"), skip_bvh_skinning());
+        assert!(!is_skipped_when_rt_off("ped_skinning_cs:CS_PedStandardSkinning_0"));
 
         set_raytracing_enabled(false);
         assert!(!raytracing_enabled());

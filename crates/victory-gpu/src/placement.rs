@@ -200,6 +200,11 @@ pub(crate) fn due(frame: u64, every: u64) -> bool {
     every != 0 && frame % every == 0
 }
 
+/// Whether any frame is a census frame (`VICTORY_PLACEMENT_STATS=0` turns the census, and the BVH-skinning audit on it, off).
+pub(crate) fn census_enabled() -> bool {
+    every() != 0
+}
+
 fn census_frame() -> Option<u64> {
     let e = every();
     let f = crate::frame::current();
@@ -274,6 +279,7 @@ pub(crate) fn on_dispatch(list: usize) {
     register();
     note_frame(frame);
     let (writes, reads) = crate::taint::written_and_read(list, true);
+    crate::bvh_audit::on_dispatch(list, &writes, &reads);
     DISPATCHES.fetch_add(1, Relaxed);
     if writes.is_empty() && reads.is_empty() {
         UNRESOLVED.fetch_add(1, Relaxed);
@@ -295,6 +301,7 @@ pub(crate) fn on_draw(list: usize) {
     register();
     note_frame(frame);
     let (_, reads) = crate::taint::written_and_read(list, false);
+    crate::bvh_audit::on_draw(list, &reads);
     DRAWS.fetch_add(DRAW_SAMPLE, Relaxed);
     flush(&census(&[], &reads, DRAW_SAMPLE, &mut |a, n| memo_classify(frame, a, n)));
 }
