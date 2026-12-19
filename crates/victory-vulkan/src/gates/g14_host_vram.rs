@@ -4,7 +4,10 @@
 //! unguarded `.spv` (`VICTORY_G14_SPV_UNGUARDED`) on **Host-RAM** (`mmap` + `VK_EXT_external_memory_host`,
 //! `pool=false`) vs strict **`DEVICE_LOCAL` (`!HOST_VISIBLE`, 0 BAR1)**.
 //!
-//! `scripts/gpu env VICTORY_GATES=G14 cargo nextest run -p victory-vulkan g14_ --no-capture`
+//! `scripts/gpu env VICTORY_GATES=G14 cargo nextest run -p victory-vulkan g14_host_vs_vram --no-capture`
+//!
+//! These are GLSL stand-ins. The same placement question for the *translated* SPIR-V of the two kernels, with
+//! each view placed separately, is `g14_real` (`g14_real_module_placement`).
 
 use ash::vk;
 
@@ -16,35 +19,35 @@ use crate::pipeline::{
     Bound, Layout, PARAMETERS_BINDING, PARAMETERS_SET, PARAMETERS_SLICE_BYTES, POINTER_CHECK_SLOT,
     Pipeline, SAMPLED_SET, TYPED_FORMAT_HIGH_SHIFT, TYPED_FORMAT_LOW_SHIFT, write_compute_parameters,
 };
-use crate::sanitize::{ImportTable, MAX_ENTRIES, TABLE_BYTES};
+use crate::sanitize::{COUNT_AT, HOT_AT, ImportTable, MAX_ENTRIES, TABLE_BYTES};
 use crate::sanitize_publish::{COUNTER_AT, FLAG_AT, HEADER_BYTES, HEAP_BYTES, SLOT_BYTES};
 
-const VIEW_TAG: u32 = 0x4549_5676; // "vVIE" LE
+pub(super) const VIEW_TAG: u32 = 0x4549_5676; // "vVIE" LE
 const DATA_BYTES: u64 = 8 << 20;
-const TABLE_BUF_BYTES: u64 = 64 << 10;
-const IMPORT_RANGES: usize = 238;
+pub(super) const TABLE_BUF_BYTES: u64 = 64 << 10;
+pub(super) const IMPORT_RANGES: usize = 238;
 const HOST_HANDLE: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::from_raw(0x80);
-const BUF_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+pub(super) const BUF_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
     vk::BufferUsageFlags::STORAGE_BUFFER.as_raw() | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw() | vk::BufferUsageFlags::TRANSFER_SRC.as_raw() | vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
 );
 
-#[derive(Clone, Copy)]
-enum Kind { LightClusters, GatherCopy }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Kind { LightClusters, GatherCopy }
 
 impl Kind {
-    fn from_env() -> Self {
+    pub(super) fn from_env() -> Self {
         match std::env::var("VICTORY_G14_KIND").as_deref() {
             Ok("gathercopy" | "eed314ce") => Self::GatherCopy,
             _ => Self::LightClusters,
         }
     }
-    fn info(self) -> (&'static str, &'static str, u32, u32) {
+    pub(super) fn info(self) -> (&'static str, &'static str, u32, u32) {
         match self {
             Self::LightClusters => ("lightclusters(fa264909)", "fa264909039d99a6", 23_400, 5_990_400),
-            Self::GatherCopy => ("gathercopy(eed314ce)", "eed314cee7b7ecba", 11_168, 6_291_456),
+            Self::GatherCopy => ("gathercopy(eed314ce)", "eed314cee7b7ecba", 11_192, 6_291_456),
         }
     }
-    fn groups(self) -> u32 {
+    pub(super) fn groups(self) -> u32 {
         std::env::var("VICTORY_G14_GROUPS").ok().and_then(|s| s.parse().ok()).unwrap_or(self.info().2)
     }
     fn word24(self, slot: u32) -> u32 {
@@ -57,15 +60,18 @@ impl Kind {
 }
 
 fn baseline_glsl(guarded: bool, reps: u32) -> String {
+    // The offsets are the host table's own (`sanitize::{COUNT_AT, HOT_AT, MAX_ENTRIES}`): this
+    // shader once hard-coded the 256-entry layout (count at 4096, hot pairs at 4104), read a zero
+    // count and zero hot ranges from the real 1024-entry table, and refused every access.
     let check = if guarded {
-        "bool admits(uint64_t hdr, uint64_t a, uint len) {
-          uint64_t tbl = U64(hdr).u[0], e = a + uint64_t(len); U64 h = U64(tbl + 4104ul);
+        format!("bool admits(uint64_t hdr, uint64_t a, uint len) {{
+          uint64_t tbl = U64(hdr).u[0], e = a + uint64_t(len); U64 h = U64(tbl + {HOT_AT}ul);
           if ((a >= h.u[0] && e <= h.u[1]) || (a >= h.u[2] && e <= h.u[3])) return true;
-          uint n = min(U32(tbl + 4096ul).w[0], 256u); U64 ent = U64(tbl);
-          for (uint i = 0u; i < n; i++) { uint64_t b = ent.u[i * 2u], s = ent.u[i * 2u + 1u]; if (a >= b && e <= b + s) return true; }
+          uint n = min(U32(tbl + {COUNT_AT}ul).w[0], {MAX_ENTRIES}u); U64 ent = U64(tbl);
+          for (uint i = 0u; i < n; i++) {{ uint64_t b = ent.u[i * 2u], s = ent.u[i * 2u + 1u]; if (a >= b && e <= b + s) return true; }}
           U32(hdr + 12ul).w[0] = 1u; return false;
-        }"
-    } else { "bool admits(uint64_t hdr, uint64_t a, uint len) { return a >= 0x10000ul; }" };
+        }}")
+    } else { "bool admits(uint64_t hdr, uint64_t a, uint len) { return a >= 0x10000ul; }".to_owned() };
     format!(
         "#version 460
         #extension GL_EXT_buffer_reference : require
@@ -93,10 +99,10 @@ fn baseline_glsl(guarded: bool, reps: u32) -> String {
     )
 }
 
-struct Buf { device: ash::Device, buffer: vk::Buffer, memory: vk::DeviceMemory, addr: u64, size: u64, host_ptr: *mut u8, mmap_raw: *mut u8, mmap_len: usize }
+pub(super) struct Buf { device: ash::Device, pub(super) buffer: vk::Buffer, memory: vk::DeviceMemory, pub(super) addr: u64, pub(super) size: u64, pub(super) host_ptr: *mut u8, mmap_raw: *mut u8, mmap_len: usize }
 
 impl Buf {
-    fn alloc(dev: &Device, size: u64, align: u64, host_import: bool, host_vis: bool) -> Result<Self, String> {
+    pub(super) fn alloc(dev: &Device, size: u64, align: u64, host_import: bool, host_vis: bool) -> Result<Self, String> {
         let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default().handle_types(HOST_HANDLE);
         let mut binfo = vk::BufferCreateInfo::default().size(size).usage(BUF_USAGE);
         if host_import { binfo.p_next = std::ptr::from_mut(&mut ext_buf).cast(); }
@@ -149,7 +155,7 @@ impl Drop for Buf {
     }
 }
 
-fn copy_buf(dev: &Device, src: vk::Buffer, dst: vk::Buffer, size: u64) -> Result<(), String> {
+pub(super) fn copy_buf(dev: &Device, src: vk::Buffer, dst: vk::Buffer, size: u64) -> Result<(), String> {
     let pool = dev.pool()?;
     let mut cb = pool.buffer()?;
     cb.begin()?;
@@ -249,7 +255,7 @@ impl Fixture {
     }
 }
 
-fn bind_compute(cb: &CommandBuffer<'_>, bound: &Bound, layout: &Layout, param_off: u32) {
+pub(super) fn bind_compute(cb: &CommandBuffer<'_>, bound: &Bound, layout: &Layout, param_off: u32) {
     if bound.uses_descriptor_buffer() {
         assert!(CommandBindState::default().try_record_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout.handle(), &[], &[param_off]));
     } else if bound.uses_push_descriptor() {
@@ -257,14 +263,10 @@ fn bind_compute(cb: &CommandBuffer<'_>, bound: &Bound, layout: &Layout, param_of
         cb.bind_descriptor_sets(vk::PipelineBindPoint::COMPUTE, layout.handle(), SAMPLED_SET, &[bound.sampled_set().unwrap(), bound.storage_set().unwrap()], &[]);
     } else { cb.bind_descriptor_sets(vk::PipelineBindPoint::COMPUTE, layout.handle(), PARAMETERS_SET, bound.all(), &[param_off]); }
 }
-fn run_case(dev: &Device, layout: &Layout, bound: &Bound, pipe: &Pipeline, fix: &Fixture, groups: u32, bytes: u64, period_ns: f64) -> Result<(f64, f64, u32, bool), String> {
-    let mut words: Vec<(u32, u64)> = (0..16u32).map(|i| (i, fix.tables[(i as usize).min(2)].addr)).collect();
-    words.push((POINTER_CHECK_SLOT, fix.guard.addr));
-    for (i, p) in [groups * 32, groups, 1, 1, 1920, 1080, fix.kind.info().3, 1].chunks_exact(2).enumerate() {
-        words.push((64 + i as u32, u64::from(p[0]) | (u64::from(p[1]) << 32)));
-    }
-    let param_off = write_compute_parameters(&words);
-    fix.reset_and_verify(dev, true)?;
+
+/// Dispatches `groups x 1 x 1` of `pipe` seven times with the parameter slice at `param_off`
+/// (GPU timestamps around the dispatch only) and returns the median of the last five, in ms.
+pub(super) fn time_dispatch(dev: &Device, layout: &Layout, bound: &Bound, pipe: &Pipeline, param_off: u32, groups: u32, period_ns: f64) -> Result<f64, String> {
     let qp = unsafe { dev.device().create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None) }.map_err(|e| e.to_string())?;
     let (pool, fence) = (dev.pool()?, unsafe { dev.device().create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| e.to_string())?);
     let mut times_ms = Vec::with_capacity(5);
@@ -286,7 +288,18 @@ fn run_case(dev: &Device, layout: &Layout, bound: &Bound, pipe: &Pipeline, fix: 
     }
     unsafe { dev.device().destroy_fence(fence, None); dev.device().destroy_query_pool(qp, None); }
     times_ms.sort_by(f64::total_cmp);
-    let med_ms = times_ms[2];
+    Ok(times_ms[2])
+}
+
+fn run_case(dev: &Device, layout: &Layout, bound: &Bound, pipe: &Pipeline, fix: &Fixture, groups: u32, bytes: u64, period_ns: f64) -> Result<(f64, f64, u32, bool), String> {
+    let mut words: Vec<(u32, u64)> = (0..16u32).map(|i| (i, fix.tables[(i as usize).min(2)].addr)).collect();
+    words.push((POINTER_CHECK_SLOT, fix.guard.addr));
+    for (i, p) in [groups * 32, groups, 1, 1, 1920, 1080, fix.kind.info().3, 1].chunks_exact(2).enumerate() {
+        words.push((64 + i as u32, u64::from(p[0]) | (u64::from(p[1]) << 32)));
+    }
+    let param_off = write_compute_parameters(&words);
+    fix.reset_and_verify(dev, true)?;
+    let med_ms = time_dispatch(dev, layout, bound, pipe, param_off, groups, period_ns)?;
     let (refused, nz) = fix.reset_and_verify(dev, false)?;
     Ok((med_ms, (bytes as f64) / (med_ms * 1e6), refused, nz))
 }
@@ -319,16 +332,20 @@ fn g14_host_vs_vram_shader_roofline() {
     let (p_base, p_guard, p_ung) = (pipe(&layout, &m_base), pipe(&layout, &m_guard), pipe(&layout, &m_ung));
     let (host_fix, vram_fix) = (Fixture::new(&dev, kind, true, align).expect("host"), Fixture::new(&dev, kind, false, align).expect("vram"));
     let bytes = 2 * u64::from(view_bytes);
-    let mut rows = Vec::new();
+    let (mut rows, mut bad) = (Vec::new(), Vec::new());
     for (label, p, src) in [("baseline", &p_base, &s_base), ("guarded", &p_guard, &s_guard), ("unguarded", &p_ung, &s_ung)] {
         for (place, fix) in [("Host-RAM", &host_fix), ("VRAM-DL", &vram_fix)] {
             let (ms, gbps, refused, nz) = run_case(&dev, &layout, &bound, p, fix, groups, bytes, period).expect("run_case");
-            assert_eq!(refused, 0, "{label}/{place}: ptr_check refused={refused}");
-            assert!(nz, "{label}/{place}: output buffer remained zero");
-            rows.push(format!("{label}/{place}={ms:.3}ms({gbps:.1}GB/s,nz={nz},refused={refused},src={src})"));
+            if refused != 0 || !nz { bad.push(format!("{label}/{place}: refused={refused} nonzero={nz}")); }
+            rows.push((label, place, ms, gbps, refused, nz, src.as_str()));
         }
     }
-    say("G14", "PASS", &format!("[kind={kname} groups={groups} bytes={bytes}B | {}]", rows.join(" | ")));
+    eprintln!("G14 table  kind={kname} groups={groups} bytes={bytes}B\n  {:<10} {:<9} {:>9} {:>8} {:>8} {:>3}  src", "shader", "place", "ms", "GB/s", "refused", "nz");
+    for (l, p, ms, g, r, nz, src) in &rows { eprintln!("  {l:<10} {p:<9} {ms:>9.3} {g:>8.1} {r:>8} {:>3}  {src}", u8::from(*nz)); }
+    let ratio = |l: &str| { let t = |p: &str| rows.iter().find(|r| r.0 == l && r.1 == p).map_or(f64::NAN, |r| r.2); t("Host-RAM") / t("VRAM-DL") };
+    let summary = format!("[kind={kname} groups={groups} host/vram x{:.1} baseline, x{:.1} guarded, x{:.1} unguarded]", ratio("baseline"), ratio("guarded"), ratio("unguarded"));
+    if bad.is_empty() { say("G14", "PASS", &summary); } else { say("G14", "FAIL", &format!("{summary} {}", bad.join("; "))); }
+    assert!(bad.is_empty(), "guarded/zero-output cases: {bad:?}");
 }
 #[test]
 fn g14_table_and_descriptor_layout() {
@@ -338,4 +355,35 @@ fn g14_table_and_descriptor_layout() {
     assert_eq!((t.len(), t.dropped()), (238, 0));
     assert!(t.contains(0x1_0000_0000, DATA_BYTES));
     assert_eq!((Kind::GatherCopy.word24(8), Kind::LightClusters.word24(0)), (0x0300_0001, 4));
+}
+
+/// What the guarded GLSL does with the table, line for line, over the words `ImportTable` publishes.
+#[cfg(test)]
+fn glsl_admits(words: &[u32], a: u64, len: u64) -> bool {
+    let q = |at: usize| u64::from(words[at / 4]) | (u64::from(words[at / 4 + 1]) << 32);
+    let e = a + len;
+    if (a >= q(HOT_AT) && e <= q(HOT_AT + 8)) || (a >= q(HOT_AT + 16) && e <= q(HOT_AT + 24)) { return true; }
+    (0..(words[COUNT_AT / 4] as usize).min(MAX_ENTRIES)).any(|i| { let (b, s) = (q(i * 16), q(i * 16 + 8)); a >= b && e <= b + s })
+}
+
+/// The guarded stand-in once refused everything (it read the count at 4096 and the hot ranges at 4104 of a table
+/// that keeps them at `COUNT_AT` / `HOT_AT`): host-RAM views at host-like addresses must be admitted, a straddle
+/// across two imports and an address in a gap refused.
+#[test]
+fn g14_guarded_glsl_admits_the_fixtures_ranges() {
+    let (a, b) = (0x7f12_3456_7000u64, 0x7f12_3556_7000u64);
+    let mut ranges = vec![(a, DATA_BYTES), (b, DATA_BYTES), (0x7f12_0000_0000, TABLE_BUF_BYTES)];
+    for i in 0..235u64 { ranges.push((0x7000_0000_0000_0000 + i * 0x0200_0000, 4096)); }
+    let t = ImportTable::of(ranges);
+    let w = t.words();
+    assert_eq!(w[COUNT_AT / 4] as usize, t.len());
+    assert!(glsl_admits(&w, a + 4, 8) && glsl_admits(&w, b + DATA_BYTES - 8, 8) && glsl_admits(&w, 0x7f12_0000_0000 + 64, 8), "widest two (hot) and a scanned range");
+    assert!(glsl_admits(&w, 0x7000_0000_0000_0000 + 0x0200_0000 * 3 + 8, 8), "a scanned range past the first 256 entries' worth of layout");
+    assert!(!glsl_admits(&w, a + DATA_BYTES - 4, 8) && !glsl_admits(&w, a + DATA_BYTES + 4096, 8), "straddle and gap");
+    let src = baseline_glsl(true, 1);
+    for want in [format!("tbl + {COUNT_AT}ul"), format!("tbl + {HOT_AT}ul"), format!("{MAX_ENTRIES}u")] { assert!(src.contains(&want), "{want}"); }
+    // With glslangValidator on PATH both flavours must compile (the gate would otherwise run a different shader).
+    if std::process::Command::new("glslangValidator").arg("--version").output().is_ok() {
+        assert!(glsl(&src, "comp").is_some() && glsl(&baseline_glsl(false, 2), "comp").is_some(), "stand-ins compile");
+    }
 }
