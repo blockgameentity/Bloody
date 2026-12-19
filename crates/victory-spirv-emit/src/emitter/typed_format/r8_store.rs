@@ -40,7 +40,7 @@ impl Emitter<'_> {
         is_sint: Id,
     ) -> Id {
         if n != 4 || !enabled() {
-            return self.encode_channels(b, p.code, raws, n, d16, is_sint);
+            return self.encode_channels(b, p, raws, n, d16, is_sint);
         }
         let u32_4 = self.types.u32_4;
         let out = self.new_variable(b, u32_4);
@@ -54,7 +54,7 @@ impl Emitter<'_> {
         for (label, channels) in [(one, 1), (all, n)] {
             b.label(label);
             self.block = label;
-            let acc = self.encode_channels(b, p.code, raws, channels, d16, is_sint);
+            let acc = self.encode_channels(b, p, raws, channels, d16, is_sint);
             b.store(out, acc);
             self.flush_and_clear_ssa(b);
             b.branch(done_at);
