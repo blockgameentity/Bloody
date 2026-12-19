@@ -26,6 +26,32 @@ pub(crate) fn idle_priority() {
     }
 }
 
+/// The calling thread's own CPU time in microseconds (user + system; 0 where the host has no per-thread
+/// CPU clock): what a thread spent, as against the wall time it was alive.
+pub(crate) fn thread_cpu_us() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `ts` is a valid out-pointer; `CLOCK_THREAD_CPUTIME_ID` exists on every Linux.
+        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } == 0 {
+            return ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1_000;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: the pseudo handle of the calling thread and four valid out-pointers.
+        if unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) } != 0 {
+            let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) / 10;
+            return ticks(kernel) + ticks(user);
+        }
+    }
+    0
+}
+
 /// The calling thread niced to the lowest priority of the normal class (the
 /// frame-capture thread: the title comes first, but it must still make
 /// progress): `nice 19` on Linux, `THREAD_PRIORITY_LOWEST` on Windows.

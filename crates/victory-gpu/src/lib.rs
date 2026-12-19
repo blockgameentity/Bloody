@@ -45,7 +45,7 @@ mod procmap;
 pub use maps::{Probe as ReadableProbe, set_title_memory_readable};
 mod phys_run;
 mod phys;
-pub use phys::{PhysRun, prewarm_physical_backing, set_title_memory_runs};
+pub use phys::{PhysRun, prewarm_physical_backing, set_title_memory_next_run, set_title_memory_runs};
 pub mod alloc_probe;
 pub mod counters;
 mod interlock_counters;

@@ -40,3 +40,33 @@ pub(crate) fn run_at(address: u64) -> Option<PhysRun> {
 pub fn set_title_memory_runs(lookup: RunLookup) {
     let _ = LOOKUP.set(lookup);
 }
+
+/// Where the next run of title pages starts after `address`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NextRun {
+    /// The title memory manager cannot say (no hook, a host without books): step page by page.
+    Unknown,
+    /// The first run starting after `address` starts here.
+    At(u64),
+    /// No run starts after `address`.
+    Never,
+}
+
+/// The first run starting after `address` (a title address that no run shows).
+pub type NextRunLookup = fn(u64) -> Option<u64>;
+static NEXT: OnceLock<NextRunLookup> = OnceLock::new();
+
+/// Where the next run starts after `address`: the walk of `vram_tiles` crosses a hole in one ask
+/// instead of one ask per page.
+pub(crate) fn next_run_start(address: u64) -> NextRun {
+    match NEXT.get() {
+        None => NextRun::Unknown,
+        Some(lookup) => lookup(address).map_or(NextRun::Never, NextRun::At),
+    }
+}
+
+/// Registers the title memory manager's answer to "where does the next run start after this
+/// address" (the first one stays).
+pub fn set_title_memory_next_run(lookup: NextRunLookup) {
+    let _ = NEXT.set(lookup);
+}
