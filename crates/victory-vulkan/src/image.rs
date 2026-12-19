@@ -23,6 +23,7 @@ use crate::MemoryMode;
 use crate::device::Device;
 
 mod description;
+mod reqs_cache;
 mod view;
 mod view_shaped;
 
@@ -88,6 +89,15 @@ impl Memory {
 /// dedicated `vkAllocateMemory` (`dur.*` in `counters-*.json`: the `image_create` tail).
 static CREATE_IMAGE: crate::waitstat::Stat = crate::waitstat::Stat::dur_named("vk_create_image");
 static PLACE_MEMORY: crate::waitstat::Stat = crate::waitstat::Stat::dur_named("image_place_memory");
+/// `vkBindImageMemory` of every image (`dur.vk_bind_image.*`).
+static BIND_IMAGE: crate::waitstat::Stat = crate::waitstat::Stat::dur_named("vk_bind_image");
+
+/// `VICTORY_DCC_FORMAT_LIST=0` opts out of the format list (read once, not per image).
+fn dcc_format_list() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_DCC_FORMAT_LIST").is_some_and(|v| v == "0"))
+}
+
 static DEDICATED_ALLOC: crate::waitstat::Stat = crate::waitstat::Stat::dur_named("dedicated_alloc");
 
 impl Image {
@@ -139,9 +149,10 @@ impl Image {
         // (default ON; `VICTORY_DCC_FORMAT_LIST=0` opts out).
         let dcc_formats: [vk::Format; 2];
         let mut format_list = vk::ImageFormatListCreateInfo::default();
+        let mut format_listed = false;
         if description.block_view_compatible
             && !description.mutable_format
-            && !std::env::var_os("VICTORY_DCC_FORMAT_LIST").is_some_and(|v| v == "0")
+            && dcc_format_list()
             && let Some(vf) = detile_view_format(description.format)
         {
             dcc_formats = [description.format, vf];
@@ -152,24 +163,35 @@ impl Image {
             };
             format_list = vk::ImageFormatListCreateInfo::default().view_formats(list_slice);
             info.p_next = std::ptr::from_mut(&mut format_list).cast();
+            format_listed = true;
         }
         let sized = if device.has_maintenance4() {
-            let ask = vk::DeviceImageMemoryRequirements::default().create_info(&info);
-            let mut dedicated = vk::MemoryDedicatedRequirements::default();
-            let mut out = vk::MemoryRequirements2::default();
-            out.p_next = std::ptr::from_mut(&mut dedicated).cast();
-            // SAFETY: `ask` names a create info that outlives the call and
-            // `out` (with `dedicated` behind it) is a local that does too.
-            unsafe {
-                device
-                    .device()
-                    .get_device_image_memory_requirements(&ask, &mut out)
-            };
-            Some((
-                out.memory_requirements,
-                dedicated.prefers_dedicated_allocation == vk::TRUE
-                    || dedicated.requires_dedicated_allocation == vk::TRUE,
-            ))
+            let families = if concurrent_count > 1 { concurrent_count } else { 1 };
+            let key = reqs_cache::key(
+                ash::vk::Handle::as_raw(device.device().handle()),
+                &description,
+                families,
+                format_listed,
+            );
+            let sized = reqs_cache::get_or_query(key, || {
+                let ask = vk::DeviceImageMemoryRequirements::default().create_info(&info);
+                let mut dedicated = vk::MemoryDedicatedRequirements::default();
+                let mut out = vk::MemoryRequirements2::default();
+                out.p_next = std::ptr::from_mut(&mut dedicated).cast();
+                // SAFETY: `ask` names a create info that outlives the call and
+                // `out` (with `dedicated` behind it) is a local that does too.
+                unsafe {
+                    device
+                        .device()
+                        .get_device_image_memory_requirements(&ask, &mut out)
+                };
+                reqs_cache::Reqs {
+                    requirements: out.memory_requirements,
+                    dedicated: dedicated.prefers_dedicated_allocation == vk::TRUE
+                        || dedicated.requires_dedicated_allocation == vk::TRUE,
+                }
+            });
+            Some((sized.requirements, sized.dedicated))
         } else {
             None
         };
@@ -235,11 +257,14 @@ impl Image {
         // SAFETY: the memory is a block range or an allocation for this
         // image, and the offset is inside it (`vkBindImageMemory2`'s own
         // rule, satisfied by the allocator's rounding).
-        if let Err(e) = unsafe {
+        let binding = BIND_IMAGE.time();
+        let bound = unsafe {
             device
                 .device()
                 .bind_image_memory(image, memory.handle(), memory.offset())
-        } {
+        };
+        drop(binding);
+        if let Err(e) = bound {
             // SAFETY: the image exists and nothing is bound to the memory.
             match memory {
                 Memory::Dedicated(memory) => unsafe {

@@ -158,6 +158,13 @@ pub(crate) fn view_for_existing(
         })?
 }
 
+// Where a placed texture's time goes outside the stage timers (`dur.placed_*` in `counters-*.json`):
+// everything before its image exists, the image (`image`: phys-cache key, `vkCreateImage`, views,
+// target insert) and everything after the pixels are queued (view, phys cache, warm list).
+static PLACED_PRELUDE: victory_vulkan::waitstat::Stat = victory_vulkan::waitstat::Stat::dur_named("placed_prelude");
+static PLACED_IMAGE: victory_vulkan::waitstat::Stat = victory_vulkan::waitstat::Stat::dur_named("placed_image");
+static PLACED_POST: victory_vulkan::waitstat::Stat = victory_vulkan::waitstat::Stat::dur_named("placed_post");
+
 /// Returns `(view_raw, shader_read_only)` for a `View::Placed` 2D texture at
 /// `addr` whose view starts at mip `first`, creating its Vulkan image and
 /// uploading its levels through the staging ring on first use.
@@ -173,6 +180,7 @@ pub(crate) fn sampled_placed_view(
     if addr < 0x10000 {
         return None;
     }
+    let prelude = PLACED_PRELUDE.time();
     let frame = crate::frame::current();
     // The texels here are a GPU-written image's (a committed UAV over this
     // memory): show that image, never a copy made from memory nobody wrote.
@@ -272,8 +280,11 @@ pub(crate) fn sampled_placed_view(
             return Some((raw, true));
         }
     }
+    drop(prelude);
     let alloc_desc = desc.mip_shifted(mip_shift);
+    let made_image = PLACED_IMAGE.time();
     image(device, key as This, &alloc_desc)?;
+    drop(made_image);
     let (tracked, img_desc) = TARGETS.with_ref(key, |t| {
         (std::sync::Arc::clone(&t._tracked), t.image.description())
     })?;
@@ -332,6 +343,7 @@ pub(crate) fn sampled_placed_view(
         }
         let _ = victory_vulkan::upload::transition_to_general(device, &tracked.image);
     }
+    let _post = PLACED_POST.time();
     let (raw, sro) = TARGETS
         .with_mut(key, |target| {
             target.from = base;
