@@ -63,6 +63,9 @@ impl Hooks for Writers {
         if !super::run::texel_lane_on(self.now % 64) {
             return Some(0.0);
         }
+        if let Some(t) = super::run::texel_alt(self.now % 64) {
+            return Some(t[channel as usize % 4]);
+        }
         self.inner.texel(op, channel)
     }
 }

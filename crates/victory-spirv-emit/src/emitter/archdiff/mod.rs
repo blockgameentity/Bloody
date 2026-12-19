@@ -69,6 +69,7 @@ mod tests_rt_loops;
 mod tests_rt_header;
 mod tests_heat_haze;
 mod tests_hair_blur;
+mod tests_hair_shadow;
 mod tests_heat_haze_exec;
 #[cfg(test)]
 mod desc_census;

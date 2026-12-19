@@ -555,3 +555,25 @@ pub fn first_difference(program: &NativeProgram, seed: u64, lane: usize) -> Opti
     }
     None
 }
+
+/// `ARCHDIFF_TEXEL_ALT=r,g,b,a` with `ARCHDIFF_TEXEL_ALT_LANES=<hex u64>`: the lanes of the mask (by
+/// the invocation's lane in its console wave of 64) read this texel in place of `ARCHDIFF_TEXEL`
+/// (both nonzero, unlike `ARCHDIFF_TEXEL_LANES`, whose other lanes read zero): a tile whose lanes
+/// disagree, so a wave-wide uniformity test or a ballot over sampled values has a mixed answer.
+pub(super) fn texel_alt(lane: usize) -> Option<[f32; 4]> {
+    let alt = std::env::var("ARCHDIFF_TEXEL_ALT").ok()?;
+    let mask = std::env::var("ARCHDIFF_TEXEL_ALT_LANES").ok()?;
+    let mask = u64::from_str_radix(mask.trim().trim_start_matches("0x").replace('_', "").as_str(), 16).ok()?;
+    if mask >> (lane % 64) & 1 == 0 {
+        return None;
+    }
+    let mut out = [0.0; 4];
+    for (k, x) in alt.split(',').take(4).enumerate() {
+        let x = x.trim();
+        out[k] = match x.strip_prefix("0x") {
+            Some(hex) => f32::from_bits(u32::from_str_radix(hex, 16).ok()?),
+            None => x.parse().ok()?,
+        };
+    }
+    Some(out)
+}

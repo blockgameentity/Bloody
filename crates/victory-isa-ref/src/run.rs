@@ -275,7 +275,11 @@ impl Operands {
     /// word at the next one. A uniform source built by [`Source::pair`] gives
     /// the whole 64-bit value at every lane.
     pub(crate) fn qword(&self, i: usize) -> u64 {
-        let lane = self.field.lane;
+        self.qword_at(i, self.field.lane)
+    }
+
+    /// [`Self::qword`] at an explicit lane: a wave-wide compare reads each lane's own pair.
+    pub(crate) fn qword_at(&self, i: usize, lane: usize) -> u64 {
         let low = u64::from(self.sources[i].lane(lane));
         let high = u64::from(self.sources[i].high.get(lane).copied().unwrap_or(0));
         high << 32 | low
