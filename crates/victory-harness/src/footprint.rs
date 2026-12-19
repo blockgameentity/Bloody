@@ -47,6 +47,8 @@ pub struct Footprint {
     pub vram_pool: [u64; 4],
     /// `--idle-probe` readings: anonymous memory not touched for N seconds.
     pub idle: Vec<crate::idle_probe::Idle>,
+    /// The `nvidia-smi` clock line (`gpu_clocks::line`): the card's SM clock during the run, so an A/B can tell clock from change.
+    pub clocks: Option<String>,
 }
 
 fn get(fields: &[(String, u64)], name: &str) -> Option<u64> {
@@ -168,6 +170,7 @@ impl Footprint {
                 cell("glibc arenas", c.arenas)
             ));
         }
+        out.extend(self.clocks.clone());
         if self.vram_peak_card > 0 || self.vram_peak_own > 0 {
             out.push(format!(
                 "footprint     VRAM peak (--max-vram): card {} MiB (whole device, desktop included), own {}",
@@ -289,6 +292,13 @@ mod tests {
 #[cfg(test)]
 mod vram_peak_tests {
     use super::*;
+
+    #[test]
+    fn the_clock_line_is_printed_when_a_run_sampled_one() {
+        let f = Footprint { clocks: Some("footprint     GPU clocks (test)".to_owned()), ..Footprint::default() };
+        assert!(f.lines().iter().any(|l| l.contains("GPU clocks (test)")));
+        assert!(Footprint::default().lines().iter().all(|l| !l.contains("GPU clocks")));
+    }
 
     #[test]
     fn vram_peaks_print_and_serialise() {

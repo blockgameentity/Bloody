@@ -34,6 +34,7 @@ pub mod profile_fold;
 pub mod guest_images;
 pub mod profiler;
 pub mod vram_watch;
+pub mod gpu_clocks;
 pub mod ab_misses;
 pub mod milestones;
 pub mod null_binds;

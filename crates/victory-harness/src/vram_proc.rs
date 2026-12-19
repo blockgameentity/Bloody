@@ -97,6 +97,7 @@ impl ProcessVram {
 pub struct Sampler {
     stop: Arc<AtomicBool>,
     state: Arc<Mutex<Option<ProcessVram>>>,
+    clocks: Arc<Mutex<Vec<crate::gpu_clocks::Sample>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -105,13 +106,21 @@ impl Sampler {
     pub fn start(pid: u32) -> Sampler {
         let stop = Arc::new(AtomicBool::new(false));
         let state: Arc<Mutex<Option<ProcessVram>>> = Arc::new(Mutex::new(None));
+        let clocks: Arc<Mutex<Vec<crate::gpu_clocks::Sample>>> = Arc::new(Mutex::new(Vec::new()));
         let thread = {
-            let (stop, state) = (Arc::clone(&stop), Arc::clone(&state));
+            let (stop, state, clocks) = (Arc::clone(&stop), Arc::clone(&state), Arc::clone(&clocks));
             std::thread::Builder::new()
                 .name("vram-sampler".to_owned())
                 .spawn(move || {
                     let began = Instant::now();
+                    let want_clocks = crate::gpu_clocks::enabled();
+                    let mut tick = 0u32;
                     while !stop.load(Ordering::Acquire) {
+                        tick += 1;
+                        if want_clocks && tick % 2 == 0 {
+                            let sample = crate::gpu_strikes::nvidia_smi(&crate::gpu_clocks::ARGS).and_then(|o| crate::gpu_clocks::first(&String::from_utf8_lossy(&o.stdout)));
+                            clocks.lock().extend(sample);
+                        }
                         if let Some(apps) = query() {
                             let used = tree_usage(&apps, &tree_of(pid));
                             state
@@ -131,6 +140,7 @@ impl Sampler {
         Sampler {
             stop,
             state,
+            clocks,
             thread,
         }
     }
@@ -145,7 +155,12 @@ impl Sampler {
     /// Stops sampling and returns what was seen (`None`: no sample answered).
     /// Waits at most 2 s for the thread: one stuck in the driver is left
     /// behind rather than holding the report (`ab-off2` never wrote one).
-    pub fn finish(mut self) -> Option<ProcessVram> {
+    pub fn finish(self) -> Option<ProcessVram> {
+        self.finish_with_clocks().0
+    }
+
+    /// [`finish`](Self::finish), plus the `nvidia-smi` clock samples taken on the way (`gpu_clocks`).
+    pub fn finish_with_clocks(mut self) -> (Option<ProcessVram>, Vec<crate::gpu_clocks::Sample>) {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             let until = Instant::now() + Duration::from_secs(2);
@@ -156,7 +171,7 @@ impl Sampler {
                 let _ = thread.join();
             }
         }
-        *self.state.lock()
+        (*self.state.lock(), std::mem::take(&mut *self.clocks.lock()))
     }
 }
 

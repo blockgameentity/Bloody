@@ -32,11 +32,11 @@ use super::{glsl, opted_in, say};
 use crate::device::Device;
 use crate::pipeline::{Bound, Layout, Pipeline, write_compute_parameters};
 
-const GROUPS: u32 = 11_168;
+pub(super) const GROUPS: u32 = 11_168;
 /// Records per 16x16 tile and bytes per record, as in the title's atlas.
 const TILE: u32 = 256;
-const REC: u64 = 6;
-const BYTES: u64 = 6 << 20;
+pub(super) const REC: u64 = 6;
+pub(super) const BYTES: u64 = 6 << 20;
 
 /// The destination record of lane `l` of group `g`: group = (tile, 8x4 block of the tile), lane = (x, y) in the block.
 pub(super) fn record(g: u32, l: u32) -> u32 {
@@ -66,7 +66,7 @@ void main() {
   uint lo = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24), hi = b4 | (b5 << 8);
 ";
 
-fn kernel(variant: &str) -> String {
+pub(super) fn kernel(variant: &str) -> String {
     let body = match variant.trim_end_matches("/fold64") {
         "u8x6" => "  B8 o = B8(d);
   o.b[0] = uint8_t(b0); o.b[1] = uint8_t(b1); o.b[2] = uint8_t(b2); o.b[3] = uint8_t(b3); o.b[4] = uint8_t(b4); o.b[5] = uint8_t(b5);
@@ -102,7 +102,7 @@ fn kernel(variant: &str) -> String {
 
 pub(super) const VARIANTS: [&str; 5] = ["u8x6", "u32+u16", "u16x3", "row-dw", "u8x6/fold64"];
 
-fn noise(n: usize) -> Vec<u8> {
+pub(super) fn noise(n: usize) -> Vec<u8> {
     let mut x = 0x2545_F491u32;
     (0..n.div_ceil(4)).flat_map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x.to_le_bytes() }).take(n).collect()
 }

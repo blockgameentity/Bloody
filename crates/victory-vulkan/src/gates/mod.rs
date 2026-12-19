@@ -35,6 +35,7 @@ mod g15_host_seam;
 mod g16_byte_stores;
 mod g16_barrier_shapes;
 mod g16_shadow;
+mod g19_sparse_scatter;
 mod g8_clamp;
 mod g9_cache_probe;
 mod g10_direct;

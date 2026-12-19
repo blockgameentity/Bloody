@@ -389,7 +389,7 @@ pub fn soak_with_env(
 
     let ran = began.elapsed();
     let profile = profiler.finish(&options.out);
-    let vram = vram_sampler.finish();
+    let (vram, clock_samples) = vram_sampler.finish_with_clocks();
     // Wait for reader threads to drain the final fault/backtrace lines BEFORE cloning `tail`.
     // Bounded grace prevents a leaked grandchild fd from hanging the harness.
     let drain_deadline = Instant::now() + Duration::from_millis(1000);
@@ -526,6 +526,9 @@ pub fn soak_with_env(
 
     let mut footprint = crate::footprint::Footprint::load(counters.as_ref());
     crate::footprint::attach(&mut footprint, &idle_probe.done, &vram_watch);
+    if let Some(l) = crate::gpu_clocks::line(&clock_samples) {
+        footprint.get_or_insert_with(Default::default).clocks = Some(l);
+    }
     let mut report = Report {
         ran,
         status,
