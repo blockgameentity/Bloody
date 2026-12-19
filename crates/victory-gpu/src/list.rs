@@ -47,6 +47,7 @@ pub(crate) use stamp::stamp_slot_with as restamp_slot;
 pub(crate) mod table_cache;
 pub(crate) mod table_shared;
 mod table_slots;
+mod stamp_witness;
 mod table_store;
 pub(crate) mod tex_lazy;
 pub(crate) mod views;

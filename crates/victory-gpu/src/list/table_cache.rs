@@ -296,6 +296,7 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
     // (`stamp_memo_prefetch`), so a table of cold records waits for its misses together, not one after another.
     let prefetch = super::stamp_memo::prefetch::enabled() && max_slots > 2;
     let ahead = super::stamp_memo::prefetch::AHEAD as u64;
+    let witness = super::stamp_witness::Scan::begin();
     let words_at = |j: u64| -> Option<[u32; 3]> {
         // SAFETY: `j < max_slots`, so the slot is readable (`max_slots_at`).
         let w = unsafe { ((table_host + j * 32) as *const [u32; 3]).read_unaligned() };
@@ -305,16 +306,35 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
         super::stamp_memo::prefetch::globals();
         for j in 0..ahead.min(max_slots) {
             if let Some(w) = words_at(j) {
-                super::stamp_memo::prefetch::sets(w);
+                if witness.on() {
+                    witness.stage_a(table_host + j * 32);
+                    if j < ahead / 2 && !witness.stage_b(table_host + j * 32) {
+                        super::stamp_memo::prefetch::sets(w);
+                    }
+                } else {
+                    super::stamp_memo::prefetch::sets(w);
+                }
             }
         }
     }
     for i in 0..max_slots {
         if prefetch {
             if i + ahead < max_slots && let Some(w) = words_at(i + ahead) {
-                super::stamp_memo::prefetch::sets(w);
+                if witness.on() {
+                    witness.stage_a(table_host + (i + ahead) * 32);
+                } else {
+                    super::stamp_memo::prefetch::sets(w);
+                }
             }
             if i + ahead / 2 < max_slots && let Some(w) = words_at(i + ahead / 2) {
+                if !witness.on() {
+                    super::stamp_memo::prefetch::deps(w);
+                } else if !witness.stage_b(table_host + (i + ahead / 2) * 32) {
+                    // No witness: the memo's hit is what the slot will ask for.
+                    super::stamp_memo::prefetch::sets(w);
+                }
+            }
+            if witness.on() && i + 1 < max_slots && let Some(w) = words_at(i + 1) && !witness.known(table_host + (i + 1) * 32) {
                 super::stamp_memo::prefetch::deps(w);
             }
         }
@@ -343,8 +363,13 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
             skipped += 1;
             continue;
         }
+        if witness.skip(slot_addr) {
+            continue;
+        }
         if super::stamp::stamp_slot_with(slot_addr, Some(words)) == Stamp::Retry {
             settled = false;
+        } else {
+            witness.record(slot_addr, words);
         }
     }
     if zeros != 0 {

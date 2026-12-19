@@ -52,3 +52,54 @@ pub(super) fn touch(key: usize) -> bool {
     }
     crate::target::touch(key)
 }
+
+/// What a slot witness (`stamp_witness`) keeps of a record's memo entry.
+pub(in crate::list) struct Peek {
+    pub(in crate::list) keys: [usize; 2],
+    pub(in crate::list) epochs: [u32; 2],
+    pub(in crate::list) volatile: bool,
+    pub(in crate::list) frees: u32,
+    pub(in crate::list) dev: u64,
+    pub(in crate::list) size: u32,
+    pub(in crate::list) word6: u32,
+}
+
+/// This thread's memo entry of record `words`, if it is one a later copy of the stamped slot may be left alone for:
+/// made or found in `frame`, its device address a fixed one asked at generation `world`, no buffer missing, the
+/// table entry of a kind-0 record not freed since. No state changes.
+pub(in crate::list) fn peek(words: [u32; 3], frame: u64, world: u64) -> Option<Peek> {
+    if !super::memoable(words) {
+        return None;
+    }
+    let key = [words[1], words[2]];
+    let s = super::set(words);
+    let m = super::MEMO.with(|t| t.borrow().as_ref().and_then(|t| t[s].iter().find(|m| m.words == key).copied()))?;
+    // (A record with no texture key has no frame rule: the memo's hit checks none.)
+    if (m.keys[0] != 0 && m.frame != frame) || (m.target >= 0x10000 && m.gens != world) {
+        return None;
+    }
+    if m.keys.iter().zip(m.epochs).any(|(&k, e)| k != 0 && super::super::table_shared::key_epoch(k) != e) {
+        return None;
+    }
+    if words[2] >> 30 == 0 && crate::descriptor::entry_frees(words[1]) != m.frees {
+        return None;
+    }
+    let dev = if m.target < 0x10000 { 0 } else { m.dev };
+    if super::super::stamp::missing_buffer(m.target, dev, m.size, m.tex) {
+        return None;
+    }
+    Some(Peek { keys: m.keys, epochs: m.epochs, volatile: m.volatile, frees: m.frees, dev, size: m.size, word6: m.word6 })
+}
+
+/// The mask of a thread's memo set index: the table has `mask + 1` sets of two (`VICTORY_STAMP_MEMO_L1_LOG2`, default 13 =
+/// 8192 sets, 16k records, 2 MiB a thread). w123: `miss_absent` 2.47M of 26M lookups against a shared level of 131k records
+/// (`VICTORY_STAMP_MEMO_SHARED_LOG2`): a world frame names more records than a thread's table holds, so a record meets the
+/// next one's eviction before its own next copy. Each step up doubles the memory of every thread that stamps.
+#[inline]
+pub(super) fn l1_mask() -> usize {
+    static MASK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        let log2 = std::env::var("VICTORY_STAMP_MEMO_L1_LOG2").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(13, |n| n.clamp(6, 18));
+        (1usize << log2) - 1
+    })
+}
