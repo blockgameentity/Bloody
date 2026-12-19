@@ -27,6 +27,25 @@ pub(crate) fn is_gfx() -> bool {
     std::env::var("VICTORY_GUARD_INLINE").as_deref() == Ok("gfx")
 }
 
+/// `VICTORY_GUARD_INLINE_GFX_BUDGET=<kinstr>` (default 150, `0` = off = the old `auto`, which left pixel and vertex
+/// modules `DontInline`): under `auto`, a pixel or vertex module whose entry point expands to at most this many
+/// thousand instructions with every helper inlined ([`super::inline_budget::expanded`]) gets `Inline` helpers.
+///
+/// Measured statically on the w141 top kernels: the helper bodies (`resolve_table_bounds_root`, `ptr_check_reach`,
+/// `typed_dec`) are 47 % of `PS_CompositeNMBNoise`'s per-pixel instructions (12 resolves, 10 `typed_dec`, 4 `typed_ld`
+/// calls: 9,187 expanded against 6,267 own), 27 % of `TL_PS_*_STANDARD`'s and 16 % of the light-proxy pixel shader's. Each call
+/// computes every field of the resolved view (an integer `UDiv` for the element count that 1-6 of 12-89 call sites read,
+/// the format code, the reach) and is a call boundary the driver cannot schedule loads across or keep registers over;
+/// inlined, the driver drops the unread fields. The expansion is small (+3k to +14k instructions per module), so the byte
+/// cap of `gfx` is not the right measure; the pixel shaders over the budget keep their loop-only inlining.
+pub(crate) fn gfx_budget() -> Option<usize> {
+    let kinstr = match std::env::var("VICTORY_GUARD_INLINE_GFX_BUDGET") {
+        Ok(v) => v.trim().parse::<usize>().ok()?,
+        Err(_) => 150,
+    };
+    (kinstr > 0).then(|| kinstr.saturating_mul(1000))
+}
+
 /// Pixel/vertex modules up to this many bytes get inlined helpers under `gfx`
 /// (`VICTORY_GUARD_INLINE_GFX_MAX_KIB`, default 1024).
 pub(crate) fn gfx_max_bytes() -> usize {
@@ -99,21 +118,21 @@ pub(crate) fn inline_helpers(spirv: &mut [u8]) -> usize {
 /// loop-only inlining of [`super::inline_loops`] (`VICTORY_GUARD_INLINE_ABOVE_LOOPS=0` = off).
 pub(crate) fn apply(stage: crate::module::Stage, spirv: &mut [u8]) -> bool {
     use crate::module::Stage;
-    let cap = match stage {
-        Stage::Compute if is_auto() => max_bytes(),
-        Stage::Pixel | Stage::Vertex if is_gfx() => gfx_max_bytes(),
+    let fits = match stage {
+        // `VICTORY_GUARD_INLINE_BUDGET` (compute): the expanded instruction count decides, not the bytes.
+        Stage::Compute if is_auto() => super::inline_budget::fits(spirv).unwrap_or(spirv.len() <= max_bytes()),
+        Stage::Pixel | Stage::Vertex if is_gfx() => spirv.len() <= gfx_max_bytes(),
+        Stage::Pixel | Stage::Vertex if is_auto() => match gfx_budget() {
+            Some(budget) => super::inline_budget::expanded(spirv).is_some_and(|n| n <= budget),
+            None => return false,
+        },
         _ => return false,
-    };
-    // `VICTORY_GUARD_INLINE_BUDGET` (compute): the expanded instruction count decides, not the bytes.
-    let fits = match (stage, super::inline_budget::fits(spirv)) {
-        (Stage::Compute, Some(fits)) => fits,
-        _ => spirv.len() <= cap,
     };
     if fits {
         inline_helpers(spirv);
         return false;
     }
-    stage == crate::module::Stage::Compute && above_loops()
+    (stage == Stage::Compute || (is_auto() && gfx_budget().is_some())) && above_loops()
 }
 
 /// `VICTORY_GUARD_INLINE_ABOVE_LOOPS` (default on): modules above the `auto` cap inline only the calls in loops.
