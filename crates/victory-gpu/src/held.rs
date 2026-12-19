@@ -85,6 +85,14 @@ impl<T> TrackedRw<T> {
         self.generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Waits at most `limit` for the write lock (a queued writer holds new readers back for that long).
+    pub(crate) fn try_write_for(&self, limit: std::time::Duration) -> Option<Held<parking_lot::RwLockWriteGuard<'_, T>>> {
+        let g = self.inner.try_write_for(limit)?;
+        enter();
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Some(Held(Some(g), self.after_release))
+    }
+
     /// Never waits; the caller decides what a busy lock means.
     pub(crate) fn try_write(&self) -> Option<Held<parking_lot::RwLockWriteGuard<'_, T>>> {
         let g = self.inner.try_write()?;
@@ -113,6 +121,18 @@ mod tests {
         **L.write() = 5;
         assert!(!any());
         assert_eq!(**L.read(), 5);
+    }
+
+    #[test]
+    fn try_write_for_gives_up_after_its_limit_and_takes_a_free_lock() {
+        let _serial = crate::test_serial::lock();
+        static L: TrackedRw<u32> = TrackedRw::new(0, || {});
+        let r = L.read();
+        let began = std::time::Instant::now();
+        assert!(L.try_write_for(std::time::Duration::from_millis(20)).is_none());
+        assert!(began.elapsed() >= std::time::Duration::from_millis(15));
+        drop(r);
+        assert!(L.try_write_for(std::time::Duration::from_millis(20)).is_some());
     }
 
     #[test]

@@ -45,7 +45,7 @@ fn service(index: usize) {
         trap.serve_once_ctx(true, |addr, held, f| {
             svc::answered(addr, held, f, || match crate::phys::vram::on_fault(addr, held, f) {
                 Some(answer) => answer,
-                None => super::exec::serve(addr, held),
+                None => super::exec::serve(addr, held) || crate::phys::vram_shadow::went_home_recently(addr),
             })
         });
     }

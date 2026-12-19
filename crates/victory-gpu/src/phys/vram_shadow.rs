@@ -32,14 +32,26 @@
 //! `_SMALL_KERNELS=hash,..` restricts which programs propose ranges, `_SMALL_CAP` (64) the live count. A view
 //! straddling a small shadow sends it home; the second time bans it.
 //!
+//! **Stalls and races (w106, w122).** `=1` died twice: w106 with a SIGSEGV in our own code 0.04 s after the shadow over
+//! that address went home (a thread parked on a trapped page was answered after the demotion: `recent.rs` now answers
+//! "retry"), w122 on the title's 30 s hang watchdog at the world's first frame with the GPU and every fault service
+//! thread idle (cause not read from that log). The waits that can block are bounded and named: a service thread gives up
+//! on the gate after `_GATE_MS` (3000), a demotion defers its import-table retract after `_RETRACT_MS` (50), both GPU
+//! waits give up after `_GPU_WAIT_MS` (5000), and `watch.rs` logs every operation open for `_SLOW_MS` (1000) with its
+//! thread, phase and range (`a shadow operation is still waiting`; counters `vram_shadow.slow_waits`, `gate_timeouts`,
+//! `gpu_wait_timeouts`, `faults_retried_after_home`).
+//!
 //! Counters `vram_shadow.*`. Knobs: `VICTORY_VRAM_SHADOW_MIN_KIB` (256), `_MAX_MIB` (256), `_BUDGET_MIB` (1024),
 //! `_MIN_HITS` (2), `_DELAY_MS` (1500).
 
 mod coherence;
 mod device;
+mod gpu_wait;
 mod life;
 mod plan;
+mod recent;
 mod table;
+mod watch;
 #[cfg(test)]
 mod model;
 #[cfg(test)]
@@ -246,6 +258,9 @@ fn counts(out: &mut Vec<(String, u64)>) {
     for (n, v) in ["cpu_read", "cpu_write", "edge_write", "straddle", "remap"].iter().zip(&C_DEMOTED) {
         out.push((format!("vram_shadow.demoted.{n}"), v.load(Relaxed)));
     }
+    watch::counts(out);
+    gpu_wait::counts(out);
+    recent::counts(out);
 }
 
 // ---- candidates: the exact buffer extents a dispatch writes ----
@@ -358,6 +373,12 @@ pub(crate) fn readable_cap(address: u64, end: Option<u64>) -> Option<u64> {
         return Some(end);
     }
     Some(PUBLISHED.load().readable_end(address, end))
+}
+
+/// The last resort for a fault nothing answered (`devmem/trap.rs`, after the executor): a shadow over `addr` went home
+/// after the thread faulted, so the page is plain memory and the access is retried (`recent.rs`).
+pub(crate) fn went_home_recently(addr: u64) -> bool {
+    recent::retry(addr).is_some()
 }
 
 /// A fault on a trapped page of a shadow: the CPU touched GPU-owned bytes, the shadow goes home.
