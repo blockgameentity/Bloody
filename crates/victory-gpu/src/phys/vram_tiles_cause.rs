@@ -30,6 +30,31 @@ pub(crate) fn range_excluded(start: u64, len: u64) -> bool {
     })
 }
 
+/// What the tile books say the CPU does to the 64 KiB granules of `[start, start + len)`:
+/// `(granules, excluded, hostile)`. `excluded` = never tiles (a root table, a texture source: `exclude_host_range`),
+/// `hostile` = host-banned or cooling after a CPU store (a seam page is neither). A granule counts once. A shadow
+/// screen (`vram_shadow/screen.rs`) refuses a range with too many.
+pub(crate) fn cpu_census(start: u64, len: u64) -> (u64, u64, u64) {
+    let lo = start & !(GRANULE - 1);
+    let hi = start.saturating_add(len).saturating_add(GRANULE - 1) & !(GRANULE - 1);
+    let now = crate::frame::current();
+    let reg = REG.lock();
+    let (mut granules, mut excluded, mut hostile) = (0, 0, 0);
+    let mut va = lo;
+    while va < hi {
+        granules += 1;
+        if reg.is_va_excluded(va) {
+            excluded += 1;
+        } else if let Some(run) = super::super::run_at(va).filter(|r| r.fd >= 0 && r.va + r.len >= va + GRANULE) {
+            if reg.is_host_or_cooling((run.backing, (run.offset + (va - run.va)) / GRANULE), now) {
+                hostile += 1;
+            }
+        }
+        va += GRANULE;
+    }
+    (granules, excluded, hostile)
+}
+
 /// Frames a view's tiles stay on the host when its cause never expires (a permanently banned page).
 pub(super) const PERMANENT_HOLD_FRAMES: u64 = 240;
 
@@ -90,6 +115,17 @@ pub(super) fn hold_until(cause: Cause, now: u64) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_census_counts_excluded_granules_once_and_unbacked_ones_as_neither() {
+        // An address range nothing else in the test binary touches: 3 of 8 granules are excluded (root tables), none is backed.
+        let base = 0x7cc0_0000_0000u64;
+        REG.lock().exclude_va_range(base + 2 * GRANULE, 3 * GRANULE);
+        assert_eq!(cpu_census(base, 8 * GRANULE), (8, 3, 0));
+        // An unaligned view touches one granule more at each end.
+        assert_eq!(cpu_census(base + 0x100, 8 * GRANULE), (9, 3, 0));
+        assert_eq!(cpu_census(base, 0), (0, 0, 0));
+    }
 
     #[test]
     fn hold_never_outlasts_a_temporary_cause_and_is_bounded_for_a_permanent_one() {

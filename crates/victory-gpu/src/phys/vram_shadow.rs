@@ -41,15 +41,26 @@
 //! thread, phase and range (`a shadow operation is still waiting`; counters `vram_shadow.slow_waits`, `gate_timeouts`,
 //! `gpu_wait_timeouts`, `faults_retried_after_home`).
 //!
-//! Counters `vram_shadow.*`. Knobs: `VICTORY_VRAM_SHADOW_MIN_KIB` (256), `_MAX_MIB` (256), `_BUDGET_MIB` (1024),
-//! `_MIN_HITS` (2), `_DELAY_MS` (1500).
+//! **w131 side 3 (the stall, fixed in `home.rs`).** The 174 MiB command-chunk span `0xf5200000` was a candidate (a
+//! dispatch's UAV extent is the whole buffer, not the bytes it writes); a job thread wrote it 0.1 s after the pages
+//! were trapped, waited out the creation (GPU idle + upload), then a 174 MiB readback of unchanged bytes held it past the
+//! title's 30 s watchdog. Now: a touch during `Creating` aborts the creation (no gate wait, no readback); a readback is
+//! on its own thread and abandoned after `_HOME_MS` (4000); the copy in is bounded by `_FILL_MS` (4000);
+//! `screen.rs` refuses a range the tile books show the CPU writing (`_CPU_SCREEN=0` = off); `_MAX_MIB` fell 256 -> 64
+//! (every shadow that was worth having in w131 was <= 12.6 MiB).
+//!
+//! Counters `vram_shadow.*` (`aborted_creations`, `abandoned`, `refused_cpu_written` are new). Knobs:
+//! `VICTORY_VRAM_SHADOW_MIN_KIB` (256), `_MAX_MIB` (64), `_BUDGET_MIB` (1024), `_MIN_HITS` (2), `_DELAY_MS` (1500),
+//! `_HOME_MS` (4000, 0 = unbounded), `_FILL_MS` (4000), `_CPU_SCREEN` (1).
 
 mod coherence;
 mod device;
 mod gpu_wait;
+mod home;
 mod life;
 mod plan;
 mod recent;
+mod screen;
 mod table;
 mod watch;
 #[cfg(test)]
@@ -109,7 +120,7 @@ fn min_bytes() -> u64 {
 
 fn max_bytes() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| knob("VICTORY_VRAM_SHADOW_MAX_MIB", 256) << 20)
+    *V.get_or_init(|| knob("VICTORY_VRAM_SHADOW_MAX_MIB", 64) << 20)
 }
 
 fn budget() -> u64 {
@@ -231,6 +242,9 @@ static C_BACKING_UPLOADS: AtomicU64 = AtomicU64::new(0);
 static C_LOST: AtomicU64 = AtomicU64::new(0);
 static C_SMALL_CREATED: AtomicU64 = AtomicU64::new(0);
 static C_SMALL_REFRESHES: AtomicU64 = AtomicU64::new(0);
+static C_ABORTED: AtomicU64 = AtomicU64::new(0);
+static C_ABANDONED: AtomicU64 = AtomicU64::new(0);
+static C_REFUSED_CPU: AtomicU64 = AtomicU64::new(0);
 
 fn counts(out: &mut Vec<(String, u64)>) {
     let reg = REG.lock();
@@ -252,6 +266,9 @@ fn counts(out: &mut Vec<(String, u64)>) {
         ("lost", &C_LOST),
         ("small_created", &C_SMALL_CREATED),
         ("small_refreshes", &C_SMALL_REFRESHES),
+        ("aborted_creations", &C_ABORTED),
+        ("abandoned", &C_ABANDONED),
+        ("refused_cpu_written", &C_REFUSED_CPU),
     ] {
         out.push((format!("vram_shadow.{n}"), v.load(Relaxed)));
     }
