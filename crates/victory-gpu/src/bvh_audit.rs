@@ -10,12 +10,18 @@
 //! checks it on the run itself, on census frames (`placement`: one frame in 16, one draw in 8): every
 //! `bvh_skinning` dispatch registers its written ranges (the views are resolved before the dispatch is dropped,
 //! so a skipped producer still names its output), and every other dispatch or sampled draw is tested against
-//! them. A consumer sets [`consumed`]; in `auto` mode the kernels then run again from the next bind on.
+//! them by the rules of [`crate::bvh_audit_table`]: a range counts until another dispatch writes it, only within
+//! [`window`] frames of its producer, only for a *read*, and on [`confirm`] distinct frames. A consumer sets
+//! [`consumed`]; in `auto` mode the kernels then run again from the next bind on.
+//! `VICTORY_BVH_AUDIT_PRECISE=0` is the first audit (any overlap of any view, at once; w138-w140 tripped in
+//! every run within seconds on address reuse).
 //! Not covered: vertex/index buffers bound through the input assembler, `CopyBufferRegion` sources and
 //! the typed UAVs reached through the resource heap (they are written by the same dispatches as the positions).
 //!
-//! Counters `bvh_audit.{producer_dispatches,ranges,consumer_dispatches,consumer_draws,checked,consumed}`; log lines
-//! `bvh-audit|consumer ...` (first [`LOGGED`] distinct consumers). `VICTORY_BVH_AUDIT=1` runs the audit with the
+//! Counters `bvh_audit.{producer_dispatches,ranges,consumer_dispatches,consumer_draws,checked,consumed}` and, in the
+//! precise mode, `reuse_writes` (dispatches that overwrote a range), `stale_reads`, `live_reads`, `pending`
+//! (live reads short of the confirmations), `frames` (distinct sighting frames); log lines `bvh-audit|consumer`,
+//! `|pending`, `|reuse`, `|stale` (first [`LOGGED`] distinct each). `VICTORY_BVH_AUDIT=1` runs the audit with the
 //! kernels left running (`VICTORY_SKIP_BVH_SKINNING=0`): the A/B side that proves "no consumer" with real data.
 
 use std::cell::Cell;
@@ -25,27 +31,22 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
 
-/// Producer ranges kept (merged when they touch).
-const KEEP: usize = 256;
-/// A range not written for this many frames is dropped (the title reuses the memory for something else).
-const STALE_FRAMES: u64 = 2400;
-/// Distinct consumers logged.
+use crate::bvh_audit_table::{Audit, Outcome, Read};
+
+/// Distinct events logged per kind.
 const LOGGED: usize = 24;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Range {
-    start: u64,
-    end: u64,
-    seen: u64,
-}
-
-static RANGES: Mutex<Vec<Range>> = Mutex::new(Vec::new());
+static AUDIT: Mutex<Audit> = Mutex::new(Audit::new(true, 1, 2));
 static SAID: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static CONSUMED: AtomicBool = AtomicBool::new(false);
 static PRODUCERS: AtomicU64 = AtomicU64::new(0);
 static CONSUMER_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 static CONSUMER_DRAWS: AtomicU64 = AtomicU64::new(0);
 static CHECKED: AtomicU64 = AtomicU64::new(0);
+static REUSE: AtomicU64 = AtomicU64::new(0);
+static STALE: AtomicU64 = AtomicU64::new(0);
+static LIVE: AtomicU64 = AtomicU64::new(0);
+static PENDING: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// `(list, hash)` of the last compute bind on this thread: no lock and no allocation per bind.
@@ -90,6 +91,25 @@ pub(crate) fn mode() -> Mode {
     *M.get_or_init(|| mode_from(std::env::var("VICTORY_SKIP_BVH_SKINNING").ok().as_deref()))
 }
 
+/// `VICTORY_BVH_AUDIT_PRECISE` (default on, `=0` = the first audit), `_WINDOW` (frames, default 1), `_CONFIRM`
+/// (distinct sighting frames, default 2).
+pub(crate) fn settings_from(precise: Option<&str>, window: Option<&str>, confirm: Option<&str>) -> (bool, u64, usize) {
+    let precise = !matches!(precise.map(str::trim), Some("0" | "off" | "false"));
+    let window = window.and_then(|v| v.trim().parse().ok()).unwrap_or(1);
+    let confirm = confirm.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(2).max(1);
+    (precise, window, confirm)
+}
+
+fn settings() -> (bool, u64, usize) {
+    static S: std::sync::OnceLock<(bool, u64, usize)> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let env = |k: &str| std::env::var(k).ok();
+        let s = settings_from(env("VICTORY_BVH_AUDIT_PRECISE").as_deref(), env("VICTORY_BVH_AUDIT_WINDOW").as_deref(), env("VICTORY_BVH_AUDIT_CONFIRM").as_deref());
+        *AUDIT.lock() = Audit::new(s.0, s.1, s.2);
+        s
+    })
+}
+
 /// Whether a consumer of the kernels' output was seen.
 pub(crate) fn consumed() -> bool {
     CONSUMED.load(Relaxed)
@@ -107,7 +127,13 @@ pub(crate) fn skipping() -> bool {
 
 fn active() -> bool {
     static A: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *A.get_or_init(|| mode() != Mode::Off || std::env::var("VICTORY_BVH_AUDIT").is_ok_and(|v| v.trim() == "1"))
+    *A.get_or_init(|| {
+        let on = mode() != Mode::Off || std::env::var("VICTORY_BVH_AUDIT").is_ok_and(|v| v.trim() == "1");
+        if on {
+            settings();
+        }
+        on
+    })
 }
 
 fn register() {
@@ -116,12 +142,21 @@ fn register() {
 }
 
 fn fields(out: &mut Vec<(String, u64)>) {
+    let (ranges, frames) = {
+        let a = AUDIT.lock();
+        (a.ranges.len() as u64, a.sighted_frames() as u64)
+    };
     out.push(("bvh_audit.producer_dispatches".into(), PRODUCERS.load(Relaxed)));
-    out.push(("bvh_audit.ranges".into(), RANGES.lock().len() as u64));
+    out.push(("bvh_audit.ranges".into(), ranges));
     out.push(("bvh_audit.consumer_dispatches".into(), CONSUMER_DISPATCHES.load(Relaxed)));
     out.push(("bvh_audit.consumer_draws".into(), CONSUMER_DRAWS.load(Relaxed)));
     out.push(("bvh_audit.checked".into(), CHECKED.load(Relaxed)));
     out.push(("bvh_audit.consumed".into(), u64::from(consumed())));
+    out.push(("bvh_audit.reuse_writes".into(), REUSE.load(Relaxed)));
+    out.push(("bvh_audit.stale_reads".into(), STALE.load(Relaxed)));
+    out.push(("bvh_audit.live_reads".into(), LIVE.load(Relaxed)));
+    out.push(("bvh_audit.pending".into(), PENDING.load(Relaxed)));
+    out.push(("bvh_audit.frames".into(), frames));
 }
 
 /// A compute pipeline was bound on `list`.
@@ -149,34 +184,6 @@ pub(crate) fn note_graphics_bind<'a>(list: usize, stages: impl Iterator<Item = (
     GRAPHICS.set((list, first, pixel));
 }
 
-/// Adds `[start, start + len)` seen at `frame`, merging what it touches; the oldest is dropped past [`KEEP`].
-fn add_range(ranges: &mut Vec<Range>, start: u64, len: u64, frame: u64) {
-    let (mut lo, mut hi) = (start, start.saturating_add(len));
-    ranges.retain_mut(|r| {
-        if r.start <= hi && lo <= r.end {
-            lo = lo.min(r.start);
-            hi = hi.max(r.end);
-            false
-        } else {
-            frame.saturating_sub(r.seen) < STALE_FRAMES
-        }
-    });
-    ranges.push(Range { start: lo, end: hi, seen: frame });
-    if ranges.len() > KEEP {
-        if let Some(old) = ranges.iter().enumerate().min_by_key(|(_, r)| r.seen).map(|(i, _)| i) {
-            ranges.swap_remove(old);
-        }
-    }
-}
-
-/// The first view of `views` (address, bytes) that overlaps a range, with that range.
-fn first_overlap(ranges: &[Range], views: &[(u64, u64)]) -> Option<((u64, u64), Range)> {
-    views.iter().filter(|&&(a, n)| n != 0 && a >= 0x10000).find_map(|&(a, n)| {
-        let end = a.saturating_add(n);
-        ranges.iter().find(|r| a < r.end && r.start < end).map(|r| ((a, n), *r))
-    })
-}
-
 /// A program that may legitimately read the kernels' output: the kernels themselves and ray tracing (BVH
 /// builders have no name in the archive).
 fn exempt(name: Option<&str>) -> bool {
@@ -186,19 +193,61 @@ fn exempt(name: Option<&str>) -> bool {
     }
 }
 
-fn note_consumer(kind: &str, what: String, view: (u64, u64), producer: Range) {
-    CONSUMED.store(true, Relaxed);
+/// Logs `line` once per `key` (first [`LOGGED`] keys of its kind).
+fn say(kind: &str, key: String, line: impl FnOnce() -> String) {
     let mut said = SAID.lock();
     let said = said.get_or_insert_with(HashSet::new);
-    if said.len() < LOGGED && said.insert(format!("{kind} {what}")) {
-        tracing::warn!(
-            "bvh-audit|consumer kind={kind} {what} view={:#x}+{} overlaps bvh_skinning output {:#x}..{:#x}: \
-             VICTORY_SKIP_BVH_SKINNING=auto runs the kernels from now on",
-            view.0,
-            view.1,
-            producer.start,
-            producer.end
-        );
+    if said.len() < LOGGED * 4 && said.iter().filter(|k| k.starts_with(kind)).count() < LOGGED && said.insert(format!("{kind}|{key}")) {
+        tracing::warn!("bvh-audit|{kind} {}", line());
+    }
+}
+
+/// Counts and logs what the audit made of one event of `kind` (`dispatch`/`draw`) by `what`.
+fn report(kind: &str, what: &str, frame: u64, out: &Outcome) {
+    if let Some((view, range)) = out.reuse {
+        REUSE.fetch_add(1, Relaxed);
+        say("reuse", format!("{kind} {what}"), || {
+            format!(
+                "kind={kind} {what} writes view={:#x}+{} over bvh_skinning output {:#x}..{:#x} (producer frame {}, now {frame}): \
+                 the memory was reused, not read",
+                view.0, view.1, range.start, range.end, range.seen
+            )
+        });
+    }
+    match out.read {
+        Read::None => {}
+        Read::Stale { view, range } => {
+            STALE.fetch_add(1, Relaxed);
+            say("stale", format!("{kind} {what}"), || {
+                format!(
+                    "kind={kind} {what} reads view={:#x}+{} in bvh_skinning output {:#x}..{:#x} written in frame {} (now {frame}): stale, not this frame's skinning",
+                    view.0, view.1, range.start, range.end, range.seen
+                )
+            });
+        }
+        Read::Live { view, range, frames } => {
+            LIVE.fetch_add(1, Relaxed);
+            let counter = if kind == "draw" { &CONSUMER_DRAWS } else { &CONSUMER_DISPATCHES };
+            counter.fetch_add(1, Relaxed);
+            if out.trip {
+                CONSUMED.store(true, Relaxed);
+                say("consumer", format!("{kind} {what}"), || {
+                    format!(
+                        "kind={kind} {what} view={:#x}+{} overlaps bvh_skinning output {:#x}..{:#x} (producer frame {} seq {}, now {frame}, \
+                         {frames} frame(s)): VICTORY_SKIP_BVH_SKINNING=auto runs the kernels from now on",
+                        view.0, view.1, range.start, range.end, range.seen, range.seq
+                    )
+                });
+            } else {
+                PENDING.fetch_add(1, Relaxed);
+                say("pending", format!("{kind} {what}"), || {
+                    format!(
+                        "kind={kind} {what} reads view={:#x}+{} in bvh_skinning output {:#x}..{:#x} (producer frame {} seq {}, now {frame}, {frames} frame(s)): not confirmed yet",
+                        view.0, view.1, range.start, range.end, range.seen, range.seq
+                    )
+                });
+            }
+        }
     }
 }
 
@@ -217,23 +266,16 @@ pub(crate) fn on_dispatch(list: usize, writes: &[(u64, u64)], reads: &[(u64, u64
     if name.as_deref().is_some_and(crate::pipeline::pc_graphics::is_bvh_skinning_name) {
         register();
         PRODUCERS.fetch_add(1, Relaxed);
-        let mut ranges = RANGES.lock();
-        for &(a, n) in writes.iter().filter(|&&(a, n)| n != 0 && a >= 0x10000) {
-            add_range(&mut ranges, a, n, frame);
-        }
+        AUDIT.lock().produce(writes, frame);
         return;
     }
     if exempt(name.as_deref()) {
         return;
     }
     CHECKED.fetch_add(1, Relaxed);
-    let hit = {
-        let ranges = RANGES.lock();
-        first_overlap(&ranges, writes).or_else(|| first_overlap(&ranges, reads))
-    };
-    if let Some((view, producer)) = hit {
-        CONSUMER_DISPATCHES.fetch_add(1, Relaxed);
-        note_consumer("dispatch", format!("{hash}({})", name.unwrap_or_default()), view, producer);
+    let out = AUDIT.lock().dispatch(writes, reads, frame);
+    if out.read != Read::None || out.reuse.is_some() {
+        report("dispatch", &format!("{hash}({})", name.unwrap_or_default()), frame, &out);
     }
 }
 
@@ -243,21 +285,29 @@ pub(crate) fn on_draw(list: usize, reads: &[(u64, u64)]) {
         return;
     }
     CHECKED.fetch_add(1, Relaxed);
-    let hit = first_overlap(&RANGES.lock(), reads);
-    if let Some((view, producer)) = hit {
+    let frame = crate::frame::current();
+    let out = AUDIT.lock().draw(reads, frame);
+    if out.read != Read::None {
         let (bound, first, pixel) = GRAPHICS.get();
         let what = if bound == list {
             format!("{} + {}", label(&first), label(&pixel))
         } else {
             "list unknown".into()
         };
-        CONSUMER_DRAWS.fetch_add(1, Relaxed);
-        note_consumer("draw", what, view, producer);
+        report("draw", &what, frame, &out);
     }
 }
 
 fn label(h: &[u8; 16]) -> String {
     victory_shaders::names::label(hash_str(h))
+}
+
+/// Test hook: the audit as a fresh table with `precise`/`window`/`confirm`, the flags and counters reset.
+#[cfg(test)]
+pub(crate) fn reset_for_test(precise: bool, window: u64, confirm: usize) {
+    *AUDIT.lock() = Audit::new(precise, window, confirm);
+    *SAID.lock() = None;
+    CONSUMED.store(false, Relaxed);
 }
 
 #[cfg(test)]

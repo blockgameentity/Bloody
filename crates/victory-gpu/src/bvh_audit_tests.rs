@@ -1,8 +1,5 @@
 use super::*;
-
-fn r(start: u64, end: u64, seen: u64) -> Range {
-    Range { start, end, seen }
-}
+use crate::bvh_audit_table::Range;
 
 #[test]
 fn the_mode_reads_zero_one_and_everything_else_is_auto() {
@@ -16,42 +13,12 @@ fn the_mode_reads_zero_one_and_everything_else_is_auto() {
 }
 
 #[test]
-fn touching_and_overlapping_writes_merge_into_one_range() {
-    let mut v = Vec::new();
-    add_range(&mut v, 0x1000_0000, 0x100, 1);
-    add_range(&mut v, 0x1000_0100, 0x100, 2); // adjacent
-    add_range(&mut v, 0x1000_0080, 0x400, 3); // inside + beyond
-    assert_eq!(v, vec![r(0x1000_0000, 0x1000_0480, 3)]);
-    add_range(&mut v, 0x2000_0000, 16, 3);
-    assert_eq!(v.len(), 2);
-}
-
-#[test]
-fn a_range_not_written_for_a_long_time_is_forgotten() {
-    let mut v = vec![r(0x1000_0000, 0x1000_1000, 5)];
-    add_range(&mut v, 0x2000_0000, 16, 5 + STALE_FRAMES);
-    assert_eq!(v, vec![r(0x2000_0000, 0x2000_0010, 5 + STALE_FRAMES)]);
-}
-
-#[test]
-fn the_oldest_range_goes_when_the_table_is_full() {
-    let mut v = Vec::new();
-    for i in 0..=KEEP as u64 {
-        add_range(&mut v, 0x1_0000_0000 + i * 0x1_0000, 16, i);
-    }
-    assert_eq!(v.len(), KEEP);
-    assert!(!v.iter().any(|x| x.seen == 0));
-}
-
-#[test]
-fn overlap_is_half_open_and_ignores_empty_and_null_views() {
-    let v = [r(0x1000_0000, 0x1000_1000, 1)];
-    assert!(first_overlap(&v, &[(0x1000_1000, 16)]).is_none(), "starts at the end");
-    assert!(first_overlap(&v, &[(0x0fff_fff0, 16)]).is_none(), "ends at the start");
-    assert!(first_overlap(&v, &[(0x0fff_fff0, 17)]).is_some());
-    assert!(first_overlap(&v, &[(0x1000_0800, 0)]).is_none(), "empty view");
-    assert!(first_overlap(&v, &[(0x100, 0x2000_0000)]).is_none(), "address below 64 KiB is no view");
-    assert_eq!(first_overlap(&v, &[(0x2000_0000, 8), (0x1000_0ff8, 8)]).map(|(view, _)| view), Some((0x1000_0ff8, 8)));
+fn the_precise_audit_is_the_default_and_zero_brings_the_first_one_back() {
+    assert_eq!(settings_from(None, None, None), (true, 1, 2));
+    assert_eq!(settings_from(Some("1"), Some("3"), Some("4")), (true, 3, 4));
+    assert_eq!(settings_from(Some("0"), None, None), (false, 1, 2));
+    assert_eq!(settings_from(Some(" off "), None, None), (false, 1, 2));
+    assert_eq!(settings_from(None, Some("x"), Some("0")), (true, 1, 1), "garbage window = 1, a zero confirm is one");
 }
 
 #[test]
@@ -69,15 +36,36 @@ fn programs_without_a_name_and_the_kernels_themselves_may_read_the_output() {
     assert!(!exempt(Some("MS_VS_PedTransformPreSkinD")));
 }
 
+fn live(frames: usize, trip: bool) -> Outcome {
+    let range = Range { start: 0x1000_0000, end: 0x1000_0100, seen: 1, seq: 1 };
+    Outcome { read: Read::Live { view: (0x1000_0000, 16), range, frames }, reuse: None, trip }
+}
+
 #[test]
-fn auto_drops_the_kernels_until_a_consumer_is_seen() {
+fn auto_drops_the_kernels_until_a_confirmed_consumer_is_seen() {
     let _serial = crate::test_serial::lock();
     // The test environment sets neither switch: `auto` with the census on.
     assert_eq!(mode(), Mode::Auto);
-    CONSUMED.store(false, Relaxed);
+    reset_for_test(true, 1, 2);
     assert!(skipping());
-    note_consumer("draw", "test".into(), (0x1000_0000, 16), r(0x1000_0000, 0x1000_0100, 1));
+    report("draw", "test", 1, &live(1, false));
+    assert!(!consumed(), "one sighting is pending");
+    assert!(skipping());
+    report("draw", "test", 17, &live(2, true));
     assert!(consumed());
     assert!(!skipping(), "a consumer brings the kernels back");
-    CONSUMED.store(false, Relaxed);
+    reset_for_test(true, 1, 2);
+}
+
+#[test]
+fn reuse_and_stale_reads_never_bring_the_kernels_back() {
+    let _serial = crate::test_serial::lock();
+    reset_for_test(true, 1, 2);
+    let range = Range { start: 0x1000_0000, end: 0x1000_0100, seen: 1, seq: 1 };
+    let reuse = Outcome { read: Read::None, reuse: Some(((0x1000_0000, 0x100), range)), trip: false };
+    let stale = Outcome { read: Read::Stale { view: (0x1000_0000, 16), range }, reuse: None, trip: false };
+    report("dispatch", "clear", 100, &reuse);
+    report("dispatch", "reader", 100, &stale);
+    assert!(!consumed());
+    assert!(skipping());
 }
