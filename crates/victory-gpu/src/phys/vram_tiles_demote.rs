@@ -30,6 +30,8 @@ pub(super) enum DemotePolicy {
     MixedCooldown,
     /// Collateral of a mixed view: cools until this frame, no strike (see `cause`).
     MixedHold(u64),
+    /// A tile under a texture's GPU source (`texhyg`): cools per strike, host-banned past `n` strikes.
+    TextureCooldown(u32),
 }
 
 /// Whether the host copy of `tile` may be older than VRAM: it can hold GPU-written bytes.
@@ -54,6 +56,7 @@ fn demote_entry(
         },
         DemotePolicy::MixedCooldown => reg.demote_page_cooldown(key, crate::frame::current(), 30, u32::MAX, false),
         DemotePolicy::MixedHold(until) => reg.demote_page_hold(key, until),
+        DemotePolicy::TextureCooldown(n) => reg.demote_page_cooldown(key, crate::frame::current(), super::texhyg::COOLDOWN_BASE, n, false),
     }
 }
 
