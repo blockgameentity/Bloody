@@ -76,6 +76,7 @@ pub(crate) mod indirect_audit;
 mod args_log;
 mod taint;
 mod placement;
+mod placement_np;
 mod bvh_audit;
 mod placement_kernels;
 mod rtv_ranges;

@@ -79,6 +79,8 @@ pub struct Runtime {
     /// `(access, cell, bytes)`: cell is `tile`, `pool` or `host.<why>`.
     pub cells: Vec<(String, String, u64)>,
     pub stamps: [u64; 4],
+    /// `(access, state, bytes)` of the `not_promoted` host views by promotion-queue state (`placement.np.*`).
+    pub np: Vec<(String, String, u64)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

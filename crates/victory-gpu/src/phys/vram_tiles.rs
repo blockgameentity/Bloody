@@ -55,6 +55,8 @@ pub(crate) mod coherent;
 mod walk;
 #[path = "vram_tiles_pace.rs"]
 mod pace;
+#[path = "vram_tiles_hot.rs"]
+pub(crate) mod hot;
 #[path = "vram_tiles_phase.rs"]
 mod phase;
 #[path = "vram_tiles_pipe.rs"]

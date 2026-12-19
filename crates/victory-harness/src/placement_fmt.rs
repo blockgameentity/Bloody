@@ -25,15 +25,22 @@ impl Runtime {
             return None;
         }
         let mut cells = Vec::new();
+        let mut np = Vec::new();
         for (name, v) in &c.fields {
             let Some(rest) = name.strip_prefix("placement.") else { continue };
             let Some((access, rest)) = rest.split_once('.') else { continue };
+            if access == "np" {
+                if let Some((a, state)) = rest.split_once('.').and_then(|(a, s)| Some((a, s.strip_suffix("_bytes")?))) {
+                    np.push((a.to_owned(), state.to_owned(), *v));
+                }
+                continue;
+            }
             if let (true, Some(cell)) = (matches!(access, "read" | "write"), rest.strip_suffix("_bytes")) {
                 cells.push((access.to_owned(), cell.to_owned(), *v));
             }
         }
         let stamps = ["tile_stamps", "tile_stamp_bytes", "host_stamps", "host_stamp_bytes"].map(|k| c.get(&format!("placement.stamp.{k}")));
-        Some(Runtime { frames, every: c.get("placement.every"), cells, stamps })
+        Some(Runtime { frames, every: c.get("placement.every"), cells, stamps, np })
     }
 
     fn per_frame(&self, bytes: u64) -> f64 {
@@ -62,6 +69,14 @@ impl Runtime {
             if !why.is_empty() {
                 let list: Vec<String> = why.iter().map(|(w, b)| format!("{w} {:.1} MB", self.per_frame(*b))).collect();
                 out.push(format!("placement rt  host {access} per frame by reason: {}", list.join(", ")));
+            }
+        }
+        for access in ["write", "read"] {
+            let mut st: Vec<(&str, u64)> = self.np.iter().filter(|(a, _, _)| a == access).map(|(_, s, b)| (s.as_str(), *b)).collect();
+            st.sort_by_key(|w| std::cmp::Reverse(w.1));
+            if !st.is_empty() {
+                let list: Vec<String> = st.iter().map(|(w, b)| format!("{w} {:.1} MB", self.per_frame(*b))).collect();
+                out.push(format!("placement rt  not_promoted {access} per frame by queue state (pending = waiting for the promoter): {}", list.join(", ")));
             }
         }
         out

@@ -161,6 +161,10 @@ fn the_runtime_counters_become_per_frame_lines() {
             f("placement.write.host.mixed_views", 9),
             f("placement.stamp.tile_stamps", 7),
             f("placement.stamp.host_stamps", 70),
+            f("placement.np.read.pending_bytes", 300_000_000),
+            f("placement.np.read.unasked_bytes", 100_000_000),
+            f("placement.np.write.quiet_bytes", 20_000_000),
+            f("placement.np.read.pending_views", 5),
         ],
     };
     let rt = Runtime::from_counters(&c).unwrap();
@@ -171,6 +175,9 @@ fn the_runtime_counters_become_per_frame_lines() {
     assert!(text.contains("VRAM read 10.0 MB, written 1.0 MB"), "{text}");
     assert!(text.contains("host write per frame by reason: mixed 10.0 MB, gpu_written 2.0 MB"), "{text}");
     assert!(text.contains("host read per frame by reason: not_promoted 100.0 MB"), "{text}");
+    assert!(text.contains("not_promoted read per frame by queue state (pending = waiting for the promoter): pending 75.0 MB, unasked 25.0 MB"), "{text}");
+    assert!(text.contains("not_promoted write per frame by queue state (pending = waiting for the promoter): quiet 5.0 MB"), "{text}");
+    assert!(!text.contains("VRAM read 110"), "np cells are not VRAM: {text}");
     assert!(Runtime::from_counters(&Counters { fields: vec![f("placement.frames", 0)] }).is_none(), "no census frame, no line");
 }
 
