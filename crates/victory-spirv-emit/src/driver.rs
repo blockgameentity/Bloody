@@ -434,6 +434,7 @@ fn assemble<'a>(
         emitter.run(b, function);
     });
     t.tick("emit+finish");
+    crate::emitter::census_flush();
     let mut roles = crate::emitter::gvn::Roles::of(&emitter.helpers);
     if crate::emitter::gvn::smem_enabled(p) {
         roles.smem = std::mem::take(&mut emitter.smem_ids);

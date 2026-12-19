@@ -52,6 +52,7 @@ fn preamble() -> Vec<u32> {
 
 pub(super) fn translate_stage(stage: HwStage, body: &[u32]) -> (Vec<u8>, Vec<(Reg, u32)>) {
     let mut words = preamble();
+    let _fold = victory_spirv::builder::FoldGuard::force(false);
     words.extend_from_slice(body);
     words.push(S_ENDPGM);
     let layout = vec![RootParam {

@@ -13,6 +13,7 @@ include!("../build_test_only.rs");
 const NOT_OUTPUT: &[&str] = &[
     // Dumps and traces: files and log lines beside the module.
     "VICTORY_LICM_TRACE",
+    "VICTORY_EMIT_CENSUS",
     "VICTORY_LANE_EXACT_TRACE",
     "VICTORY_LDS_BARRIER_TRACE",
     "VICTORY_TRANSLATE_PHASES",

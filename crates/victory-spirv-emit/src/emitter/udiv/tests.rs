@@ -144,6 +144,7 @@ fn scalar_unit_both() -> Vec<Vec<u32>> {
 }
 
 fn op_counts(body: &[Vec<u32>], set_d: Vec<u32>, lift: bool, derive_rem: bool) -> OpCounts {
+    let _fold = victory_spirv::builder::FoldGuard::force(false);
     let _g = ForceGuard::new(lift, derive_rem);
     let mut words: Vec<u32> = [set_d, mov(0, 7)]
         .into_iter()

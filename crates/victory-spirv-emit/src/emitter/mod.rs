@@ -21,11 +21,20 @@
 //! can never render wrongly in silence.
 
 mod bitops;
+mod class_const;
 pub(crate) mod inline_auto;
 pub(crate) mod inline_expand;
 pub(crate) mod inline_loops;
 pub(crate) mod typed_unswitch;
 mod body;
+mod emit_census;
+
+/// Prints and clears this thread's `VICTORY_EMIT_CENSUS` tally (nothing when it is off).
+pub(crate) fn census_flush() {
+    if emit_census::enabled() {
+        emit_census::flush();
+    }
+}
 mod frag_probe;
 mod buffer_access;
 mod gather;

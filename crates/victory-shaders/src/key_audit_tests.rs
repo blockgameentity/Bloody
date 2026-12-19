@@ -11,6 +11,7 @@ use std::path::Path;
 /// the validator's plumbing. They change no emitted module.
 const TOOLING: &[&str] = &[
     "VICTORY_LICM_TRACE",
+    "VICTORY_EMIT_CENSUS",
     "VICTORY_LANE_EXACT_TRACE",
     "VICTORY_LDS_BARRIER_TRACE",
     "VICTORY_TRANSLATE_PHASES",

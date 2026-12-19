@@ -16,6 +16,7 @@ mod atomics;
 mod constants;
 mod decorate;
 mod fold;
+pub use fold::FoldGuard;
 mod function;
 pub mod images;
 mod memory;
