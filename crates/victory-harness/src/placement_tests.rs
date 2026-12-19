@@ -200,6 +200,8 @@ fn real_archive_names_the_slots_of_fa264909() {
         return;
     }
     let t = crate::tax_native::scan_with(&rpf, crate::placement_used::measure).unwrap();
+    eprintln!("decoded {} containers from {}", t.len(), rpf.display());
+    eprintln!("decoded {} containers from {}", t.len(), rpf.display());
     let got = crate::placement_used::lookup(&t, "compute", "fa264909039d99a6").unwrap();
     for want in used_table()["fa264909039d99a6"][0].1.iter() {
         assert!(got.contains(want), "{want:?} in {got:?}");
