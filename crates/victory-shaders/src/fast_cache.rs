@@ -229,6 +229,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_TABLE_REACH",
     // `1`: opt-in compute SPIR-V optimizations (`emitter/compute_opt.rs`).
     "VICTORY_COMPUTE_OPT",
+    // `1`: guarded `_root` resolves of sibling arms hoisted onto their dominator (`emitter/compute_opt.rs`).
+    "VICTORY_RESOLVE_SPECULATE",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.

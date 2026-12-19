@@ -52,6 +52,33 @@ pub(crate) fn is_compute(spirv: &[u8]) -> bool {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static FORCE_SPEC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Turns `VICTORY_RESOLVE_SPECULATE` off or on for this thread (`None`: the variable). Tests.
+#[cfg(test)]
+pub(crate) fn force_speculate(on: Option<bool>) {
+    FORCE_SPEC.with(|f| f.set(on));
+}
+
+/// `VICTORY_RESOLVE_SPECULATE=1` (off by default, keyed in both shader caches): in a compute module
+/// the LCA hoist also runs without `VICTORY_COMPUTE_OPT`, and it hoists the guarded `_root` table
+/// resolves (`roles.speculable`) that sit in sibling arms (a uniform `if (view == A) .. else ..`
+/// repeated at every store of a skinning kernel) onto a block that dominates them all, although a path
+/// takes only one arm. The call is pure and range-checked inside (a table pointer under 64 KiB or an
+/// offset past the table's reach gives zeros), so the extra call on a path costs one resolve where its
+/// own arms repeat it at every site. With the pointer guard off (`VICTORY_PTR_CHECK=0`) nothing bounds
+/// the offset, so the switch does nothing there.
+pub(crate) fn speculate() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FORCE_SPEC.with(|f| f.get()) {
+        return on;
+    }
+    std::env::var_os("VICTORY_RESOLVE_SPECULATE").is_some_and(|v| v == "1") && super::ptr_check::enabled()
+}
+
 /// Hoists duplicate `roles.table` resolves to their nearest common dominator
 /// for compute modules when `VICTORY_COMPUTE_OPT=1`.
 pub(crate) fn apply_lca(stage: Stage, spirv: &mut Vec<u8>, roles: &Roles) {
@@ -60,6 +87,21 @@ pub(crate) fn apply_lca(stage: Stage, spirv: &mut Vec<u8>, roles: &Roles) {
     }
     let orig = std::mem::take(spirv);
     *spirv = super::compute_opt_lca::run(orig, roles);
+}
+
+/// The speculative LCA hoist of `VICTORY_RESOLVE_SPECULATE` ([`speculate`]), after [`apply_post`] has made
+/// the arguments of repeated resolves one id (before it, every site builds its own offset chain, so no
+/// two calls carry equal arguments and the hoist finds nothing). Without `VICTORY_COMPUTE_OPT` the SSA
+/// pass runs here for that purpose.
+pub(crate) fn apply_speculate(stage: Stage, spirv: &mut Vec<u8>, roles: &Roles) {
+    if stage != Stage::Compute || !speculate() || roles.table.is_empty() {
+        return;
+    }
+    if !enabled() {
+        ssa_fold(spirv);
+    }
+    let orig = std::mem::take(spirv);
+    *spirv = super::compute_opt_lca::run_with(orig, roles, true);
 }
 
 /// Numbers table-helper calls again once [`apply_post`] has unified their arguments
@@ -78,6 +120,10 @@ pub(crate) fn apply_post(stage: Stage, spirv: &mut Vec<u8>) {
     if stage != Stage::Compute || !enabled() {
         return;
     }
+    ssa_fold(spirv);
+}
+
+fn ssa_fold(spirv: &mut Vec<u8>) {
     if let Some(out) = super::compute_opt_ssa::run(spirv)
         && out.len() <= spirv.len()
     {

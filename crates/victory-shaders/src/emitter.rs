@@ -191,6 +191,8 @@ const KEYED: &[&str] = &[
     "VICTORY_SPIRV_OPT_MIN_KIB",
     // `1`: opt-in compute SPIR-V optimizations (`emitter/compute_opt.rs`).
     "VICTORY_COMPUTE_OPT",
+    // `1`: guarded `_root` resolves of sibling arms hoisted onto their dominator (`emitter/compute_opt.rs`).
+    "VICTORY_RESOLVE_SPECULATE",
     // `psv`: colour exports numbered by the PSV0 targets, not CB_SHADER_MASK (`io::targets`).
     "VICTORY_MRT_RULE",
     // `0`: ds_swizzle/ds_bpermute read inactive source lanes as they are, not 0 (`lds.rs`).
