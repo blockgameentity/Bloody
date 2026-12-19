@@ -10,6 +10,7 @@ use ash::vk;
 use parking_lot::Mutex;
 
 use super::slabs_copy::{CopyCache, create_slab, ensure_staging, submit_copy, upload_batch};
+pub use super::slabs_copy::relax_fence_wait;
 use crate::device::Device;
 use crate::staging::memory::HostBuffer;
 

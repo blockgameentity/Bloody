@@ -10,18 +10,20 @@ use victory_devmem::vram::upload_segments;
 use victory_devmem::vram_tiles::PageKey;
 use victory_vulkan::sparse_window::slabs::{BatchTileUpload, TILE_SIZE};
 
-use super::super::vram::{BACKING_VIEWS, config};
-use super::super::vram_host::{data_ranges, protect, protect_read, unprotect};
-use super::super::vram_sparse::unbind_mark;
+use super::super::vram::BACKING_VIEWS;
+use super::super::vram_host::{data_ranges, unprotect};
+use super::phase;
 use super::{
-    ALIAS_BINDS, EVICTED, MAKE, MAX_ENSURE_SPAN, POOL, PROMOTED, REG,
-    TileLease, TileState, UPLOAD_BYTES, fast, publish, slab_pool, start_tick, tiles_budget,
+    ALIAS_BINDS, MAKE, MAX_ENSURE_SPAN, PROMOTED, REG,
+    TileState, UPLOAD_BYTES, fast, publish, slab_pool, start_tick,
     win_info,
 };
 use crate::devmem::backing::Held;
 
 #[path = "vram_tiles_alias.rs"]
 pub(super) mod alias;
+pub(super) use super::evict::{evict_coldest, first_uncovered_reason};
+use super::evict::ensure_budget_for;
 
 /// Maximum tiles uploaded in one GPU command buffer submit (`128 * 64 KiB = 8 MiB`).
 const BATCH_TILES: usize = 128;
@@ -176,18 +178,23 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
         .map(|(s, c, st)| (s, s.saturating_add(u64::from(c).saturating_mul(st))));
     let in_heap = |va_p: u64| heap_range.is_some_and(|(s, e)| va_p < e && va_p.saturating_add(GRANULE) > s);
     let now = crate::frame::current();
+    let scan = phase::Span::begin();
     if fast {
         match fast_precheck(run, &geom, &in_heap, start_va, end_va, now) {
             Precheck::NeedsMake => {}
             Precheck::Wait(t, advanced) => {
+                scan.end(&phase::SCAN_WALL, &phase::SCAN_CPU);
                 let _ = t.ready.wait();
                 return (advanced, false);
             }
-            Precheck::Skip(advanced, cacheable) => return (advanced, cacheable),
+            Precheck::Skip(advanced, cacheable) => {
+                scan.end(&phase::SCAN_WALL, &phase::SCAN_CPU);
+                return (advanced, cacheable);
+            }
         }
     }
 
-    let making = MAKE.lock();
+    let making = phase::timed_lock(&MAKE, &phase::MAKE_WAIT_WALL);
     let mut cands = Vec::new();
     let mut wait_tile: Option<Arc<TileState>> = None;
     let mut alias_adds: Vec<(PageKey, u64)> = Vec::new();
@@ -196,8 +203,11 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
     let Ok(fd_ref) = Held::of(run) else { return (GRANULE, false) };
     let mut saw_live = false;
     let mut missing_views = false;
+    // The alias publish is left to the tile-creation publish when candidates follow (`phase`).
+    let mut alias_publish_owed = false;
     {
-        let mut reg = REG.lock();
+        let mut reg = phase::timed_lock(&REG, &phase::REG_WAIT_WALL);
+        let held = phase::Held::now();
         while va < end_va && cands.len() < BATCH_TILES {
             let off = run.offset + (va - run.va);
             if off % GRANULE != 0 || !geom.contains_range(va, GRANULE) {
@@ -294,9 +304,15 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
         }
         if !alias_adds.is_empty() {
             alias::arm_and_bind(&mut reg, &alias_adds);
-            publish(&reg);
+            if phase::publish_once() && !cands.is_empty() && wait_tile.is_none() {
+                alias_publish_owed = true;
+            } else {
+                publish(&reg);
+            }
         }
+        held.end();
     }
+    scan.end(&phase::SCAN_WALL, &phase::SCAN_CPU);
     if !written_demotes.is_empty() {
         let d = super::sync::demote_written_keys(&written_demotes);
         if d != 0 {
@@ -313,11 +329,16 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
         return (walked, fast && !saw_live && !missing_views && va == end_va);
     }
 
+    let budget_span = phase::Span::begin();
     let room = ensure_budget_for(cands.len(), pool);
+    budget_span.end(&phase::BUDGET_WALL, &phase::BUDGET_CPU);
     let mut created: Vec<(Candidate, Arc<TileState>, Vec<u64>)> = Vec::with_capacity(cands.len());
     let mut failed_protect: Vec<Arc<TileState>> = Vec::new();
+    let batch_protect = phase::batch_protect();
+    let make_span = phase::Span::begin();
     {
-        let mut reg = REG.lock();
+        let mut reg = phase::timed_lock(&REG, &phase::REG_WAIT_WALL);
+        let held = phase::Held::now();
         reg.tick = now;
         for cand in cands.into_iter().take(room) {
             let blocked = if fast {
@@ -353,32 +374,47 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
             });
             let added = reg.insert_tile(cand.key, tile.clone(), &cand.alias_vas, cand.prot_none);
             reg.set_pending(cand.key, true);
-            let ranges = if fast {
-                fast::coalesce_page_ranges(added.clone())
-            } else {
-                added.iter().map(|&a| (a, GRANULE)).collect()
-            };
-            let prot_res = if cand.prot_none { protect(&ranges) } else { protect_read(&ranges) };
-            if prot_res.is_err() {
-                if fast {
-                    reg.demote_page_cooldown(cand.key, now, 30, 3, false);
-                } else {
-                    reg.demote_page(cand.key, true, false);
-                }
-                tile.ready.set(false);
+            if !batch_protect && phase::protect_one(cand.prot_none, &added, fast).is_err() {
+                phase::fail_tile(&mut reg, cand.key, &tile, now, fast);
                 failed_protect.push(tile);
                 continue;
             }
             created.push((cand, tile, added));
         }
+        if batch_protect && !created.is_empty() {
+            // One protect for the batch; a refusal undoes it and each tile goes the old way.
+            let all = std::mem::take(&mut created);
+            let plan: Vec<(&[u64], bool)> = all.iter().map(|(c, _, a)| (a.as_slice(), c.prot_none)).collect();
+            let protected = phase::protect_batch(&plan, fast);
+            drop(plan);
+            if protected {
+                created = all;
+            } else {
+                for (cand, tile, added) in all {
+                    if phase::protect_one(cand.prot_none, &added, fast).is_err() {
+                        phase::fail_tile(&mut reg, cand.key, &tile, now, fast);
+                        failed_protect.push(tile);
+                    } else {
+                        created.push((cand, tile, added));
+                    }
+                }
+            }
+        }
         // Publish pending protected tiles under `REG` before dropping lock so writers (`pread`)
         // wait on `ready` instead of hitting `EFAULT` on newly `PROT_NONE`/`PROT_READ` pages.
-        if !created.is_empty() {
+        if !created.is_empty() || alias_publish_owed {
             publish(&reg);
         } else {
             super::LIVE.store(reg.len() as u64, Relaxed);
         }
+        if alias_publish_owed && !created.is_empty() {
+            phase::PUBLISH_SKIPPED.fetch_add(1, Relaxed);
+        }
+        held.end();
     }
+    phase::TILES_MADE.fetch_add(created.len() as u64, Relaxed);
+    phase::BATCHES.fetch_add(1, Relaxed);
+    make_span.end(&phase::MAKE_WALL, &phase::MAKE_CPU);
     for bad in failed_protect {
         pool.free_tile(bad.slot.slab_id, bad.slot.slot_idx);
     }
@@ -391,6 +427,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
     }
 
     // Read backing views and upload in a single batched GPU submit.
+    let upload_span = phase::Span::begin();
     let fd_raw = fd_ref.fd();
     let (uploaded, copied_bytes) = if fast {
         let items: Vec<_> = created.iter().map(|(c, t, _)| (c.page_start, t.slot)).collect();
@@ -425,6 +462,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
         drop(views_keep);
         (ok, copied_bytes)
     };
+    upload_span.end(&phase::UPLOAD_WALL, &phase::UPLOAD_CPU);
 
     if !uploaded {
         let mut to_free = Vec::with_capacity(created.len());
@@ -459,10 +497,12 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
         return (walked, false);
     }
 
+    let bind_span = phase::Span::begin();
     UPLOAD_BYTES.fetch_add(copied_bytes, Relaxed);
     let mut punch_list = Vec::new();
     {
-        let mut reg = REG.lock();
+        let mut reg = phase::timed_lock(&REG, &phase::REG_WAIT_WALL);
+        let held = phase::Held::now();
         let mut batch_binds = if fast { Vec::with_capacity(created.len()) } else { Vec::new() };
         for (cand, tile, _) in &created {
             if tile.dead.load(SeqCst) {
@@ -501,113 +541,11 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
         }
         publish(&reg);
         start_tick();
+        held.end();
     }
+    bind_span.end(&phase::BIND_WALL, &phase::BIND_CPU);
+    let punch_span = phase::Span::begin();
     super::punch::punch_tiles(&punch_list);
+    punch_span.end(&phase::PUNCH_WALL, &phase::PUNCH_CPU);
     (walked, false)
-}
-
-fn ensure_budget_for(want: usize, pool: &victory_vulkan::sparse_window::slabs::TileSlabPool) -> usize {
-    let margin = config().map_or(8, |c| c.pressure_margin_pct);
-    victory_vulkan::budget::refresh();
-    let pressure = victory_vulkan::budget::current()
-        .is_some_and(|s| s.exact && victory_devmem::vram::under_pressure(s.budget, s.usage, margin));
-    let room = pool.available_tiles(tiles_budget(), pressure);
-    if room < want {
-        // Do not repeatedly evict a batch for the same outstanding leases.
-        let retiring = pool.stats().1.saturating_sub(REG.lock().len());
-        if retiring < want - room {
-            evict_coldest(want - room - retiring);
-        }
-        return pool.available_tiles(tiles_budget(), pressure);
-    }
-    room
-}
-
-pub(super) fn evict_coldest(count: usize) {
-    let Some(pool) = POOL.get().cloned() else { return };
-    let fast = fast::fast_enabled();
-    let mut reg = REG.lock();
-    // Only discard clean host-backed copies. Pool tiles can hold unique GPU
-    // writes even after a snapshot or removal of every alias.
-    let keys = reg.coldest_n(count, &|t| t.ready.is_ready() && !t.gpu_writable.load(SeqCst));
-    let mark = unbind_mark();
-    let mut retired = Vec::new();
-    let mut unprotect_vas = Vec::new();
-    for key in keys {
-        let Some(e) = reg.get(key) else { continue };
-        let tile = e.tile.clone();
-        let Some(_gate) = tile.gate.try_lock() else { continue };
-        if e.aliases.iter().any(|&va| crate::devmem::pool::is_gpu_writable(va)) {
-            tile.gpu_writable.store(true, SeqCst);
-            continue;
-        }
-        if let Some((_, aliases)) = reg.demote_page(key, false, false) {
-            tile.dead.store(true, SeqCst);
-            for &va in &aliases {
-                victory_vulkan::sparse_window::demote_tile(va, GRANULE, tile.slot.memory, mark);
-            }
-            unprotect_vas.extend(aliases);
-            retired.push(TileLease { pool: pool.clone(), slab_id: tile.slot.slab_id, slot_idx: tile.slot.slot_idx });
-        }
-    }
-    let evicted_ranges = if !unprotect_vas.is_empty() {
-        let r = fast::coalesce_page_ranges(unprotect_vas);
-        unprotect(&r);
-        r
-    } else {
-        Vec::new()
-    };
-    let clean_evicted = retired.len();
-    let writable_keys = if clean_evicted < count {
-        let need = count - clean_evicted;
-        reg.coldest_n(need, &|t| t.ready.is_ready() && t.gpu_writable.load(SeqCst))
-    } else {
-        Vec::new()
-    };
-    if !retired.is_empty() {
-        publish(&reg);
-        crate::list::stamp_memo::note_import_retired();
-    }
-    drop(reg);
-    if !retired.is_empty() {
-        if fast {
-            fast::bump_skip_epoch();
-        }
-        let ranges: Vec<(u64, u64)> = evicted_ranges.into_iter().map(|(va, l)| (va, va + l)).collect();
-        if !ranges.is_empty() {
-            crate::list::heap_roots::on_imports_retired(&ranges);
-        }
-    }
-    EVICTED.fetch_add(clean_evicted as u64, Relaxed);
-    for lease in retired {
-        crate::remap::retire(Box::new(lease));
-    }
-    if !writable_keys.is_empty() {
-        let writable_evicted = super::sync::evict_writable_keys(&writable_keys);
-        EVICTED.fetch_add(writable_evicted as u64, Relaxed);
-    }
-}
-
-/// Diagnostic reason why the first uncovered page of `[start, start + len)` did not promote.
-pub(super) fn first_uncovered_reason(start: u64, len: u64) -> (&'static str, u64) {
-    let lo = start & !(GRANULE - 1);
-    let hi = start.saturating_add(len).saturating_add(GRANULE - 1) & !(GRANULE - 1);
-    let now = crate::frame::current();
-    let reg = REG.lock();
-    let mut va = lo;
-    while va < hi {
-        if reg.owner(va).is_some() { va += GRANULE; continue; }
-        if let Some(why) = super::written::reason(va) { return (why, va); }
-        if reg.is_va_excluded(va) { return ("va_excluded", va); }
-        if super::pin::overlaps_va(va) { return ("import_pinned", va); }
-        let Some(run) = super::super::run_at(va).filter(|r| r.fd >= 0 && r.va + r.len >= va + GRANULE) else {
-            return ("no_memfd_run", va);
-        };
-        let key = (run.backing, (run.offset + (va - run.va)) / GRANULE);
-        if reg.is_host(key) { return ("host_banned", va); }
-        if reg.is_host_or_cooling(key, now) { return ("cooling", va); }
-        if reg.is_view_rejected(key) { return ("view_rejected", va); }
-        return ("unpromoted_other", va);
-    }
-    ("none", lo)
 }

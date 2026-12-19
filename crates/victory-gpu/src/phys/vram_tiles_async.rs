@@ -349,6 +349,9 @@ pub(super) fn request(address: u64, span: u64) {
 }
 
 fn worker() {
+    if super::phase::fence_poll() {
+        victory_vulkan::sparse_window::slabs::relax_fence_wait(true);
+    }
     loop {
         let batch: Vec<(u64, u64)> = {
             let mut q = QUEUE.lock();
@@ -386,6 +389,8 @@ fn worker() {
         drain.end(&stats::DRAIN_WALL_US, &stats::DRAIN_CPU_US);
         if promoted.is_empty() {
             super::pace::after_fruitless(busy_since.elapsed());
+        } else {
+            super::pace::after_fruitful(busy_since.elapsed());
         }
     }
 }

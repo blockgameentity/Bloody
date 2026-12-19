@@ -17,6 +17,8 @@ mod promote;
 pub(crate) mod written;
 #[path = "vram_tiles_batch.rs"]
 mod batch;
+#[path = "vram_tiles_evict.rs"]
+mod evict;
 #[path = "vram_tiles_fast.rs"]
 mod fast;
 #[path = "vram_tiles_pin.rs"]
@@ -49,6 +51,8 @@ pub(crate) mod coherent;
 mod walk;
 #[path = "vram_tiles_pace.rs"]
 mod pace;
+#[path = "vram_tiles_phase.rs"]
+mod phase;
 pub(crate) use cause::range_excluded;
 pub(crate) use whole::keep_whole;
 use whole::mixed;
