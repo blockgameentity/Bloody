@@ -1000,3 +1000,31 @@ Run `target/loop/w103-ab/0-plain/at-80`. Numbers are from `magick -alpha off`, s
   shocked-expression close-up (w111 at-65) the woman's face has hard-edged dark triangular facets already in G-buffer RT0
   albedo (`docs/status/w111-face-facets-2026-12-19.png`: RT0 | lit | post); calm-expression shots of the same face are clean.
   Per-vertex data (blend shapes / wrinkle weights / skinning stream) is suspected, not lighting.
+
+## w118 face facets: the hex-tiled layer is not the miscompile (CPU, 2026-12-19)
+
+- **The face is `PS_DeferredPedTexturedNC` `4768db2bb62abfb1` + `MS_VS_PedTransformPreSkinD` `df82680aff070967`** (draw #326 at
+  `w118-face/at-67`), not `a08d5dedcc10d0b7` (the same code, her arms and body). The two programs differ by 2 KB of
+  `image_sample` counts only.
+- **What the code does** (`victory shader-info --disasm`, 6.8k lines, wave64, starts `s_wqm_b64`): a loop over detail layers
+  (`0xdc0..0x16c8`, count = dword 0 of the CB at table `+0x180`, 128-byte records at table `+0x40`; a layer is skipped when its
+  three texture indices are zero). Per layer: a Mikkelsen-style triangle grid in UV (`v_fract`, `v_cmpx_gt_f32` picks the rhombus
+  half, 3 grid vertices), a per-vertex random rotation/offset from `fract(sin(dot) * 43758.5)` and a noise `image_sample`, then
+  `image_sample_d` of the detail maps at the offset UV. The **gradients are built by hand**: `ds_swizzle_b32` quad broadcasts
+  (`0x8000` = lane 0, `0x8055` lane 1, `0x80aa` lane 2) of the unrotated UV, differenced and scaled by `s39`, passed as
+  `[dsdh, dtdh, dsdv, dtdv, s, t]`. The layer weight is `image_sample_lz` of a mask map (`v48`); the accumulation
+  (`v_fmac` into `v19/21/22/46/47/67..75`) runs under `v_cmpx_lt_f32 exec, 1e-4, v48`, i.e. **only where the mask weight is above
+  1e-4**: an expression (wrinkle) mask, which fits "shocked face only", not distance.
+- **Whole-wave CPU proof** (`archdiff/tests_ped_hex.rs`; `ARCHDIFF_PS_AS_CS=1 ARCHDIFF_STAGE=ps ARCHDIFF_WG=4768db2bb62abfb1
+  ARCHDIFF_PS_THREADS=64 ARCHDIFF_MAX_BYTES=40000 ARCHDIFF_NO_UB=1`, host wave 32): the four gradient registers after both
+  `image_sample_d` are exact on all 64 lanes for 16 seeds, and our SPIR-V builds the same `Grad` pair (checked by hand in
+  `ps4768.spvasm`: `dPdx = (s39*du/dx, s39*dv/dx)`, `dPdy = (s39*du/dy, s39*dv/dy)`). The grid weights and the sample
+  coordinates match on 6 of 8 seeds and differ in the 3rd decimal on the others: `fract(sin(x) * 43758.5)` magnifies the
+  last bits of `v_sin_f32`, so the random cell offset differs, not the shape. With 2 layers forced through the CB
+  (`ARCHDIFF_CB='9:180:0:0x2;9:40:0:<records>'`) and a constant texel the whole program matches on seed 7.
+  `ARCHDIFF_TEXEL_ALT` is not usable here: the reference applies it to gathers differently from the translation.
+- **Not a swizzle-from-inactive-lane problem either:** the swizzles sit at top level under the WQM exec (no divergence above
+  them in the SPIR-V: all `OpSelectionMerge`s before `%7645` have merged), so `shuffle_from_exec` sees every quad lane.
+- **Next lead:** the data, not the code. The calm expression is clean with the same programs, the accumulation is gated on the
+  mask weight, and the weights come from per-vertex wrinkle/blend data. Compare the layer CB and the mask texel for draw #326
+  in a clean and a facet frame, and the MS's interpolants 2 (`attr2.xyzw` -> `v59/v60/v55/v56`) and 9..11. GPU check below.
