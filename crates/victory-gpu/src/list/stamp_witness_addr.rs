@@ -1,6 +1,7 @@
 //! Address-keyed witnesses of indexed heap slots and the frame refresh of texture witnesses (split from `stamp_witness`).
 //!
-//! **Indexed slots** (`VICTORY_WITNESS_INDEXED`, default on; `=0` = refused as before). w199: `stamp_witness.indexed` 16.4M =
+//! **Indexed slots** (`VICTORY_WITNESS_INDEXED=1`; off since w201: addr_record 4.35M vs addr_skip 1.64M,
+//! table_stamp 10.1 -> 12.3 us/call live, the title revisits too few indexed slots; default = refused as before). w199: `stamp_witness.indexed` 16.4M =
 //! 8.19M slot visits that `skip` refused and 8.19M that `record` refused, 27 % of the 30.0M visits of a plain load (the other
 //! counters add up to it: skip 8.18M, miss 13.63M). They are table slots inside the resource heap that no table fill marked
 //! transient (`heap_transient`): persistent descriptors a table scan walks, and slots past the 256 a fill marks. Each is a
@@ -41,7 +42,7 @@ pub(super) fn indexed_enabled() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_WITNESS_INDEXED").is_some_and(|v| v == "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WITNESS_INDEXED").is_some_and(|v| v == "1"))
 }
 
 /// Whether a texture witness of an earlier frame is answered by touching the texture.

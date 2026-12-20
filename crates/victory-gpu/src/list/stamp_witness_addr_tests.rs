@@ -19,6 +19,7 @@ fn persistent(w: &World, hp: &Slots) {
 fn an_indexed_heap_slot_is_left_alone_by_its_own_witness_and_keeps_its_note() {
     let _serial = crate::test_serial::lock();
     let _on = On::new();
+    TEST_INDEXED.with(|t| t.set(Some(true)));
     let w = World::new(0x6600_0000_0000);
     let hp = Slots::new(8);
     let _range = HeapRange::new(&hp, 8);
@@ -47,6 +48,7 @@ fn an_indexed_heap_slot_is_left_alone_by_its_own_witness_and_keeps_its_note() {
 fn an_indexed_witness_answers_only_its_own_address_bytes_and_heap() {
     let _serial = crate::test_serial::lock();
     let _on = On::new();
+    TEST_INDEXED.with(|t| t.set(Some(true)));
     let w = World::new(0x6610_0000_0000);
     let hp = Slots::new(16);
     let _range = HeapRange::new(&hp, 16);
@@ -79,6 +81,7 @@ fn an_indexed_witness_answers_only_its_own_address_bytes_and_heap() {
 fn a_moved_import_makes_indexed_witnesses_miss_and_the_slots_and_notes_follow_it() {
     let _serial = crate::test_serial::lock();
     let _on = On::new();
+    TEST_INDEXED.with(|t| t.set(Some(true)));
     let w = World::new(0x6620_0000_0000);
     let hp = Slots::new(8);
     let _range = HeapRange::new(&hp, 8);

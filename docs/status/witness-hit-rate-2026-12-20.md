@@ -111,3 +111,10 @@ From `counters-*.json`:
 
 A/B (one plain load per side, `--ab-live`, runtime switches, no warm): `plain` vs `VICTORY_WITNESS_INDEXED=0;VICTORY_WITNESS_REFRESH=0`,
 and `plain` vs `VICTORY_WITNESS_SHARED=1` (the only thing that can serve the first-sight 10.5 %).
+
+## w201 live (2026-12-20, single plain load; not an A/B)
+
+9.19 fps, frame 113 ms, GPU busy 49 %, table_stamp **12.3 us/call** (w199 10.1). `addr_record` 4.35M against
+`addr_skip` 1.64M: the title revisits too few indexed heap slots, so address-keyed witnesses mostly cost a record and an
+eviction. `VICTORY_WITNESS_INDEXED` is now **off** (`=1` opts in). `VICTORY_WITNESS_REFRESH` stays on. Host load
+13.6 -> 19.2, mode `mid`, so part of the drop is the host; the record/skip ratio is not.
