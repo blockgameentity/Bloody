@@ -1,6 +1,9 @@
 //! The pure state of [`super`]: what each list has bound, and what this frame tainted.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::index::{self, Index};
 
 /// Ranges kept per frame (a frame names a few hundred buffers at most).
 const MAX_RANGES: usize = 4096;
@@ -38,11 +41,18 @@ pub(crate) struct Hit {
     pub end: u64,
 }
 
-#[derive(Default)]
 pub(crate) struct Book {
     frame: u64,
     ranges: Vec<Tainted>,
+    /// The old linear list (`VICTORY_TAINT_FAST=0`); the indexed form below holds the same entries.
     extra: Vec<(Tainted, Extra)>,
+    /// Indexed `extra` (see [`index`]): entries counted against the same cap, one index per kind.
+    fast: bool,
+    extra_len: usize,
+    extra_inputs: Index,
+    extra_policy: Index,
+    /// Per bound hash: its label and the questions asked of it per dropped dispatch.
+    infos: HashMap<String, Info>,
     /// Per list: the compute shader hash it bound and whether it is ready.
     pipelines: HashMap<usize, (String, Bound)>,
     /// Lists whose bound compute program updates buffers or images with atomics.
@@ -52,6 +62,31 @@ pub(crate) struct Book {
     wild: Option<String>,
     /// Dropped dispatches per producer label.
     drops: HashMap<String, u64>,
+}
+
+/// What a dropped dispatch asks of its producer's name, made once per hash.
+struct Info {
+    /// Whether the shader-name table had loaded when the label was made (a bare hash before it).
+    loaded: bool,
+    label: Arc<str>,
+    args_producer: bool,
+    /// The `drops` key of this label skipped by a policy: `(why, key)`.
+    policy_key: Option<(&'static str, Arc<str>)>,
+}
+
+/// A dropped dispatch's producer: its label, whether it feeds indirect arguments, and the policy that skips it.
+pub(crate) struct Dropped {
+    pub label: Arc<str>,
+    pub args_producer: bool,
+    pub policy: Option<&'static str>,
+    /// The `drops` key of this dispatch: `label`, or `label [skipped by policy: why]`.
+    pub key: Arc<str>,
+}
+
+impl Default for Book {
+    fn default() -> Self {
+        Self::with_fast(index::enabled())
+    }
 }
 
 fn push(list: &mut Vec<Tainted>, producer: &str, ranges: &[(u64, u64)]) {
@@ -69,11 +104,32 @@ fn overlap(t: &Tainted, spans: &[(u64, u64)]) -> bool {
 }
 
 impl Book {
+    /// A book with the indexed `extra` lists on or off (the default is `VICTORY_TAINT_FAST`).
+    pub(crate) fn with_fast(fast: bool) -> Self {
+        Self {
+            frame: 0,
+            ranges: Vec::new(),
+            extra: Vec::new(),
+            fast,
+            extra_len: 0,
+            extra_inputs: Index::default(),
+            extra_policy: Index::default(),
+            infos: HashMap::new(),
+            pipelines: HashMap::new(),
+            accumulating: Default::default(),
+            wild: None,
+            drops: HashMap::new(),
+        }
+    }
+
     fn roll(&mut self, frame: u64) {
         if frame != self.frame {
             self.frame = frame;
             self.ranges.clear();
             self.extra.clear();
+            self.extra_len = 0;
+            self.extra_inputs.clear();
+            self.extra_policy.clear();
             self.wild = None;
         }
     }
@@ -124,6 +180,10 @@ impl Book {
     /// Notes what the old rules would have tainted (see [`Extra`]).
     pub(crate) fn add_extra(&mut self, frame: u64, producer: &str, why: Extra, ranges: &[(u64, u64)]) {
         self.roll(frame);
+        if self.fast {
+            self.add_extra_indexed(producer, why, ranges);
+            return;
+        }
         let mut list = Vec::new();
         push(&mut list, producer, ranges);
         for t in list {
@@ -201,21 +261,142 @@ impl Book {
     /// What the old rules would have hit with `spans`.
     pub(crate) fn extra_hit(&mut self, frame: u64, spans: &[(u64, u64)]) -> Option<Extra> {
         self.roll(frame);
+        if self.fast {
+            return self.first_extra(spans).map(|(_, why, _)| why);
+        }
         self.extra.iter().find(|(t, _)| overlap(t, spans)).map(|(_, why)| *why)
     }
 
     /// Whether `frame` holds anything a draw could read: taint, or the writes of a policy skip.
     pub(crate) fn any_for_draws(&mut self, frame: u64) -> bool {
         self.roll(frame);
+        if self.fast {
+            return !self.ranges.is_empty() || !self.extra_policy.is_empty();
+        }
         !self.ranges.is_empty() || self.extra.iter().any(|(_, why)| *why == Extra::Policy)
     }
 
     /// The range a dispatch skipped by policy would have written that `spans` overlaps.
     pub(crate) fn policy_hit(&mut self, frame: u64, spans: &[(u64, u64)]) -> Option<Hit> {
         self.roll(frame);
+        if self.fast {
+            return self
+                .extra_policy
+                .first_overlap(spans)
+                .map(|e| Hit { producer: e.producer.clone(), start: e.start, end: e.end });
+        }
         self.extra
             .iter()
             .find(|(t, why)| *why == Extra::Policy && overlap(t, spans))
             .map(|(t, _)| Hit { producer: t.producer.clone(), start: t.start, end: t.end })
+    }
+}
+
+impl Book {
+    /// [`Self::add_extra`] on the indexed lists: the same entries, in the same order, under the same cap.
+    fn add_extra_indexed(&mut self, producer: &str, why: Extra, ranges: &[(u64, u64)]) {
+        if self.extra_len >= MAX_RANGES {
+            return;
+        }
+        // The old list deduped inside one call (not against earlier calls) and capped it at the same size.
+        let wide: Option<rustc_hash::FxHashSet<(u64, u64)>> = (ranges.len() > 32).then(Default::default);
+        let mut wide = wide;
+        let mut pushed = 0usize;
+        for (i, &(start, len)) in ranges.iter().enumerate() {
+            let end = start.saturating_add(len.max(1));
+            if pushed >= MAX_RANGES {
+                break;
+            }
+            let dup = match wide.as_mut() {
+                Some(set) => !set.insert((start, end)),
+                None => ranges[..i]
+                    .iter()
+                    .any(|&(s, l)| s == start && s.saturating_add(l.max(1)) == end),
+            };
+            if dup {
+                continue;
+            }
+            pushed += 1;
+            if self.extra_len < MAX_RANGES {
+                let seq = self.extra_len as u32;
+                self.extra_len += 1;
+                match why {
+                    Extra::RootInputs => self.extra_inputs.insert(start, end, seq, producer),
+                    Extra::Policy => self.extra_policy.insert(start, end, seq, producer),
+                }
+            }
+        }
+    }
+
+    /// The first `extra` entry (insertion order across both kinds) any of `spans` overlaps.
+    ///
+    /// Entries of the two kinds were inserted in one order, but each index keeps only its own
+    /// first copies, so the winner is told apart by the position at which it was inserted.
+    fn first_extra(&self, spans: &[(u64, u64)]) -> Option<(u64, Extra, u64)> {
+        let a = self.extra_inputs.first_overlap(spans);
+        let b = self.extra_policy.first_overlap(spans);
+        match (a, b) {
+            (Some(a), Some(b)) => {
+                Some(if a.seq <= b.seq { (a.start, Extra::RootInputs, a.end) } else { (b.start, Extra::Policy, b.end) })
+            }
+            (Some(a), None) => Some((a.start, Extra::RootInputs, a.end)),
+            (None, Some(b)) => Some((b.start, Extra::Policy, b.end)),
+            (None, None) => None,
+        }
+    }
+}
+
+impl Book {
+    /// [`Self::dropped`] with the label made once per hash (a `format!` per dropped dispatch otherwise).
+    pub(crate) fn dropped_info(&mut self, list: usize) -> Option<Dropped> {
+        if !self.fast {
+            let (label, policy) = self.dropped(list)?;
+            let args_producer = crate::pipeline::compute::args_producer(Some(&label));
+            let key: Arc<str> = match policy {
+                Some(why) => format!("{label} [skipped by policy: {why}]").into(),
+                None => label.as_str().into(),
+            };
+            return Some(Dropped { label: label.into(), args_producer, policy, key });
+        }
+        let (hash, bound) = self.pipelines.get(&list)?;
+        let policy = match bound {
+            Bound::Ready => return None,
+            Bound::Pending => None,
+            Bound::Policy(why) => Some(*why),
+        };
+        let loaded = victory_shaders::names::loaded();
+        let stale = self.infos.get(hash.as_str()).is_none_or(|i| i.loaded != loaded);
+        if stale {
+            let label = victory_shaders::names::label(hash);
+            let args_producer = crate::pipeline::compute::args_producer(Some(&label));
+            let info = Info { loaded, label: label.into(), args_producer, policy_key: None };
+            self.infos.insert(hash.clone(), info);
+        }
+        let i = self.infos.get_mut(hash.as_str())?;
+        let key = match policy {
+            None => i.label.clone(),
+            Some(why) => match &i.policy_key {
+                Some((w, k)) if *w == why => k.clone(),
+                _ => {
+                    let k: Arc<str> = format!("{} [skipped by policy: {why}]", i.label).into();
+                    i.policy_key = Some((why, k.clone()));
+                    k
+                }
+            },
+        };
+        Some(Dropped { label: i.label.clone(), args_producer: i.args_producer, policy, key })
+    }
+
+    /// [`Self::count_drop`] of a dropped dispatch from [`Self::dropped_info`], without building the key.
+    pub(crate) fn count_dropped(&mut self, d: &Dropped) {
+        if !self.fast {
+            return self.count_drop(&d.label, d.policy);
+        }
+        match self.drops.get_mut(&*d.key) {
+            Some(n) => *n += 1,
+            None => {
+                self.drops.insert(d.key.to_string(), 1);
+            }
+        }
     }
 }

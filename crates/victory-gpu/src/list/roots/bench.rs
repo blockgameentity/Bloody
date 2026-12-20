@@ -169,3 +169,36 @@ fn bench_root_parts() {
     retire_imports(base, base + (64 << 20));
     drop(mem);
 }
+
+/// `set_constants_for` alone, ns per call with 1 and with 5 threads (each its own list, all the same
+/// slots, a changing value: the live shape of per-draw constants). The difference is the cost of the
+/// process-wide last-set view (`store::set_last_constants`).
+#[test]
+#[ignore = "timing: prints ns per set_constants_for, 1 and 5 threads"]
+fn bench_root_constants_threads() {
+    let _serial = crate::test_serial::lock();
+    const CALLS: u32 = 300_000;
+    for threads in [1usize, 5] {
+        let worst = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..threads)
+                .map(|t| {
+                    s.spawn(move || {
+                        let list = (0x5400 + t * 0x40) as super::super::This;
+                        for d in 0..2_000u32 {
+                            set_constants_for(list, false, 6, 0, &[d, 7, 9, 11]);
+                        }
+                        let t0 = std::time::Instant::now();
+                        for d in 0..CALLS {
+                            set_constants_for(list, false, 6 + (d % 3), 0, &[d, 7, 9, 11]);
+                        }
+                        let e = t0.elapsed();
+                        clear_list(list);
+                        e
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).max().unwrap()
+        });
+        println!("set_constants_for, {threads} thread(s): {:.0} ns/call", worst.as_nanos() as f64 / f64::from(CALLS));
+    }
+}

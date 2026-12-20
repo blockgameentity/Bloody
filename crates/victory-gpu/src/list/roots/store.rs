@@ -138,6 +138,9 @@ pub(super) fn last(w: usize) -> [Root; SLOTS] {
 
 /// Upserts `slot`'s constants into the last-set view.
 pub(super) fn set_last_constants(w: usize, slot: u8, value: ConstantSlot) {
+    if super::last_constants::enabled() {
+        return super::last_constants::set(w, slot, value);
+    }
     let mut all = LAST_CONSTANTS.lock();
     let list = &mut all.get_or_insert_with(Default::default)[w];
     if let Some((_, existing)) = list.iter_mut().find(|(s, _)| *s == slot) {
@@ -149,6 +152,9 @@ pub(super) fn set_last_constants(w: usize, slot: u8, value: ConstantSlot) {
 
 /// The last-set view's constants at `w` that `roots` still names as constants.
 pub(super) fn last_constants(w: usize, roots: &[Root; SLOTS]) -> ConstantSnapshot {
+    if super::last_constants::enabled() {
+        return super::last_constants::snapshot_last(w, roots);
+    }
     LAST_CONSTANTS.lock().as_ref().map_or_else(ConstantSnapshot::new, |all| snapshot_constants(&all[w], roots))
 }
 

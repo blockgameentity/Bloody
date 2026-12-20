@@ -253,6 +253,11 @@ pub fn full_name_of(hash: &str) -> Option<String> {
         .cloned()
 }
 
+/// Whether the name table has finished loading (a [`label`] made before is a bare hash).
+pub fn loaded() -> bool {
+    INDEX.get().is_some()
+}
+
 /// A hash as a line should carry it: `5983e7a1cb6cacb2`, or
 /// `5983e7a1cb6cacb2(PS_IntegrateEnvBRDF)` when the title named it.
 pub fn label(hash: &str) -> String {
