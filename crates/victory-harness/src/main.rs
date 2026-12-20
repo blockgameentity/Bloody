@@ -59,6 +59,7 @@ mod placement;
 mod placement_used;
 mod placement_views;
 mod report_score;
+mod cache_state;
 mod score_valid;
 mod scoreboard;
 mod tax;

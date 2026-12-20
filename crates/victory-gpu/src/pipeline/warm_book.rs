@@ -14,6 +14,7 @@ use rustc_hash::FxHashSet;
 
 use super::Shader;
 use super::async_make::{self, Lane};
+use super::warm_tally::{self, Tally};
 use super::record::{Book, PIPELINES, SHADERS, STAGES, walk_pipelines, walk_shaders};
 
 /// Lock-free status snapshot for the overlay status line (`PLAN_UX.md` Step 5).
@@ -285,6 +286,8 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
         refused: 0,
         eta_secs: None,
     });
+    let mut tally = Tally { total, ..Tally::default() };
+    tracing::info!("warm book started {}", tally.describe(0));
 
     let mut done = 0usize;
     let mut refused = 0usize;
@@ -320,9 +323,15 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
                 failed = true;
                 break;
             };
-            if victory_shaders::fast_cache::precompile_container(&bytes).is_err() {
-                failed = true;
-                break;
+            match victory_shaders::fast_cache::precompile_container(&bytes) {
+                Ok(hit) => {
+                    warm_tally::note(hit);
+                    if hit { tally.cached += 1 } else { tally.translated += 1 }
+                }
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
             }
         }
         if failed {
@@ -330,6 +339,11 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
             refused_set().lock().insert(rec.key);
         }
         done += 1;
+        tally.done = done;
+        tally.refused = refused;
+        if warm_tally::progress_due(done) {
+            tracing::info!("warm book progress {}", tally.describe(began.elapsed().as_millis() as u64));
+        }
         publish_status(WarmStatus {
             active: done < total,
             done,
@@ -339,6 +353,9 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
         });
         victory_core::arena::trim_thread_soon();
     }
+    tally.done = done;
+    tally.refused = refused;
+    tracing::info!("warm book finished {}", tally.describe(began.elapsed().as_millis() as u64));
     publish_status(WarmStatus {
         active: false,
         done,

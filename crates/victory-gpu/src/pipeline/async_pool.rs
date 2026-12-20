@@ -131,9 +131,13 @@ fn start(lane: Lane) -> &'static Pool {
         let _ = std::thread::Builder::new()
             .name(format!("{}-{n}", lane.name()))
             .spawn(move || {
-                victory_core::topology::pin_compile_worker();
                 if matches!(lane, Lane::Warm | Lane::Background) {
+                    // Idle work stays on the E-cores (`VICTORY_WARM_CPUS=e`), not on the P-core
+                    // SMT siblings of the title's threads that `compile_boost` hands out.
+                    victory_core::topology::pin_idle_worker();
                     set_idle_priority();
+                } else {
+                    victory_core::topology::pin_compile_worker();
                 }
                 let mut borrowed_last = false;
                 loop {

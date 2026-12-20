@@ -38,6 +38,8 @@ pub struct RunHealth {
     pub pipelines: Option<(u64, u64)>,
     /// Non-normal stop reason (crash, stall, early exit, blind), if any.
     pub bad_verdict: Option<String>,
+    /// Why the run translated shaders during play (`cache_state`): a cold SPIR-V cache.
+    pub cold_cache: Option<String>,
 }
 
 impl RunHealth {
@@ -74,6 +76,7 @@ impl RunHealth {
             lit_world,
             pipelines,
             bad_verdict,
+            cold_cache: root.pointer("/cache").and_then(crate::cache_state::CacheState::from_json).and_then(|c| c.cold_reason()),
         }
     }
 
@@ -121,11 +124,22 @@ impl RunHealth {
             lit_world,
             pipelines,
             bad_verdict,
+            cold_cache: None,
         }
     }
 
-    /// Why this single run's score is not a valid world-load win (`None` = valid or unmeasured).
+    /// Why this single run's score is not a valid world-load win, a cold cache included (`None` =
+    /// valid or unmeasured): what history, `--vs` and `--ab-live` leave out of best and baselines.
     pub fn self_invalid_reason(&self) -> Option<String> {
+        let mut reasons: Vec<String> = self.warm_invalid_reason().into_iter().collect();
+        if let Some(why) = &self.cold_cache {
+            reasons.push(format!("cold cache: {why}"));
+        }
+        (!reasons.is_empty()).then(|| reasons.join("; "))
+    }
+
+    /// [`Self::self_invalid_reason`] without the cold cache: the score line marks that apart.
+    pub fn warm_invalid_reason(&self) -> Option<String> {
         let mut reasons = Vec::new();
         if let Some(why) = &self.bad_verdict {
             reasons.push(format!("verdict={why}"));
@@ -201,6 +215,9 @@ pub fn compare_invalid(base: &RunHealth, cand: &RunHealth) -> Option<String> {
     }
     if let Some(why) = &cand.bad_verdict {
         reasons.push(format!("candidate verdict={why}"));
+    }
+    if let Some(why) = &cand.cold_cache {
+        reasons.push(format!("candidate cold cache: {why}"));
     }
     if cand.lit_world == Some(false) {
         if base.lit_world == Some(true) {

@@ -60,6 +60,8 @@ pub struct Scoreboard {
     pub gpu_why: Option<String>,
     /// Run validity (lit world, pipeline coverage, verdict) for win guarding.
     pub health: crate::score_valid::RunHealth,
+    /// Was the SPIR-V cache warm (`cache_state`): the `cache` line and the `(cold cache)` mark.
+    pub cache: Option<crate::cache_state::CacheState>,
 }
 
 /// Why a report has no GPU ms/frame: `perf.gpu_blocks_all` (newer reports) and the overrides banner.
@@ -157,6 +159,7 @@ impl Scoreboard {
             gpu_top,
             gpu_why,
             health: crate::score_valid::RunHealth::from_json(root),
+            cache: root.get("cache").and_then(crate::cache_state::CacheState::from_json),
         })
     }
 
@@ -176,8 +179,14 @@ impl Scoreboard {
         }
     }
 
+    /// Why the score is no win; a cold cache is not in it (see [`Self::cold_reason`]).
     pub fn invalid_reason(&self) -> Option<String> {
-        self.health.self_invalid_reason()
+        self.health.warm_invalid_reason()
+    }
+
+    /// Why the run's numbers include shader translation (`None`: warm, or not measured).
+    pub fn cold_reason(&self) -> Option<String> {
+        self.health.cold_cache.clone()
     }
 
     /// How many times faster a frame has to get for [`TARGET_FPS`] (`None` when invalid).
@@ -202,7 +211,9 @@ impl Scoreboard {
 
     pub fn lines(&self) -> Vec<String> {
         let Some(fps) = self.fps else {
-            return vec!["score         no steady window with frames (no score)".to_owned()];
+            let mut out = vec!["score         no steady window with frames (no score)".to_owned()];
+            out.extend(self.cache.as_ref().map(crate::cache_state::CacheState::line));
+            return out;
         };
         let why = self.gpu_why.as_deref().unwrap_or("not measured");
         let busy = self.gpu_busy.map_or_else(|| format!("GPU busy n/a: {why}"), |b| format!("GPU busy {b:.0}%"));
@@ -217,9 +228,10 @@ impl Scoreboard {
             Some(why) => format!("INVALID: {why} (no {TARGET_FPS:.0} fps win)"),
             None => format!("{TARGET_FPS:.0} fps is x{:.0} to go", self.to_go().unwrap_or(f64::NAN)),
         };
-        vec![
+        let cold = if self.cold_reason().is_some() { " (cold cache)" } else { "" };
+        let mut out = vec![
             format!(
-                "score         {} fps steady, {race} | {} ({busy}): {}",
+                "score         {} fps steady{cold}, {race} | {} ({busy}): {}",
                 fmt_fps(fps),
                 self.bound_name(),
                 self.culprit().unwrap_or_else(|| "?".to_owned())
@@ -228,7 +240,9 @@ impl Scoreboard {
                 "score         frame {} ms | {cpu} | {gpu_ms} | top CPU {top_cpu} | top GPU {top_gpu}",
                 opt(self.frame_ms, 1)
             ),
-        ]
+        ];
+        out.extend(self.cache.as_ref().map(crate::cache_state::CacheState::line));
+        out
     }
 
     pub fn json(&self) -> String {

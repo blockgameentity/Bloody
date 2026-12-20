@@ -11,22 +11,28 @@ use crate::scoreboard::Scoreboard;
 
 /// The report's `perf`, `lit_world`, `pipelines`, `milestones`, and `verdict` as the JSON
 /// a scoreboard reads (one code path for this run and for older `report.json`s).
-fn root_of(report: &Report) -> Option<Value> {
+fn root_of(report: &Report, cache: Option<&crate::cache_state::CacheState>) -> Option<Value> {
     let perf = report.perf.as_ref()?.json();
     let lit = report.lit_world.as_ref().map_or_else(|| "null".to_owned(), crate::lit_world::LitWorld::json);
     let pipelines = report.pipelines.as_ref().map_or_else(|| "null".to_owned(), crate::report_pipelines::PipelineStats::json);
     let milestones = report.milestones.as_ref().map_or_else(|| "null".to_owned(), crate::milestones::Milestones::json);
     let verdict = crate::report::json_quoted(if report.lost.any() { "BLIND" } else { report.stop_reason() });
-    serde_json::from_str(&format!(
+    let mut root: Value = serde_json::from_str(&format!(
         "{{\"verdict\":{verdict},\"perf\":{perf},\"lit_world\":{lit},\"pipelines\":{pipelines},\"milestones\":{milestones}}}"
     ))
-    .ok()
+    .ok()?;
+    root["cache"] = cache.map_or(Value::Null, crate::cache_state::CacheState::json);
+    Some(root)
 }
 
 /// After the run: the scoreboard and the tax (reads the log and the caches; the run is over).
 pub fn attach(report: &mut Report, log: &Path) {
     report.shader_times = crate::shader_times::Times::load(log);
-    report.score = root_of(report).as_ref().and_then(Scoreboard::from_json);
+    let cache = std::fs::File::open(log).ok().map(|f| {
+        let perf = report.perf.as_ref().and_then(|p| serde_json::from_str::<Value>(&p.json()).ok());
+        crate::cache_state::CacheState::from_reader(std::io::BufReader::new(f), perf.as_ref())
+    });
+    report.score = root_of(report, cache.as_ref()).as_ref().and_then(Scoreboard::from_json);
     report.tax = crate::tax::after_run(report.perf.as_ref(), log);
     report.placement = crate::placement::after_run(report.perf.as_ref(), report.counters.as_ref(), log);
 }
@@ -54,6 +60,12 @@ pub fn rereport_lines(dir: &Path, vs: Option<&Path>) -> Vec<String> {
     let mut out = Vec::new();
     let Some(mut root) = read_json(&dir.join("report.json")) else { return out };
     let refreshed = crate::rereport_perf::refresh(dir, &mut root);
+    // A report from before the `cache` object: read the run's own log now.
+    if !root.get("cache").is_some_and(Value::is_object)
+        && let Some(f) = crate::rereport::newest_log(dir).and_then(|p| std::fs::File::open(p).ok())
+    {
+        root["cache"] = crate::cache_state::CacheState::from_reader(std::io::BufReader::new(f), root.get("perf")).json();
+    }
     if let Some(s) = Scoreboard::from_json(&root) {
         out.extend(s.lines());
         out.extend(refreshed);

@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::scoreboard::{Scoreboard, TARGET_FPS, fmt_fps};
 
 pub const HEADER: &str =
-    "when\tout\trevision\tverdict\tfps\tframe_ms\tcpu_thread\tcpu_ms\tgpu_ms\tgpu_busy\tbound\tculprit\ttop_gpu\ttop_gpu_ms\tgbuffer\tlit\tfinal\tswitches\tworld\tpipes";
+    "when\tout\trevision\tverdict\tfps\tframe_ms\tcpu_thread\tcpu_ms\tgpu_ms\tgpu_busy\tbound\tculprit\ttop_gpu\ttop_gpu_ms\tgbuffer\tlit\tfinal\tswitches\tworld\tpipes\tcache";
 /// A run slower than this fraction of the previous run with the same switches is flagged.
 const REGRESSION: f64 = 0.85;
 
@@ -114,6 +114,11 @@ pub fn row(root: &Value, out: &Path, when: &str) -> Option<String> {
         if switches.is_empty() { "plain".to_owned() } else { switches.join(" ") },
         world,
         pipes,
+        match &health.cold_cache {
+            Some(_) => "cold".to_owned(),
+            None if root.get("cache").is_some_and(Value::is_object) => "warm".to_owned(),
+            None => "-".to_owned(),
+        },
     ];
     Some(cells.iter().map(|c| clean(c)).collect::<Vec<_>>().join("\t"))
 }
@@ -168,7 +173,9 @@ pub fn render(text: &str, path: &Path, n: usize) -> Vec<String> {
             "no" => Some(false),
             _ => col(r, 15).parse::<f64>().ok().map(|v| v >= 0.5),
         };
-        crate::score_valid::RunHealth { lit_world, pipelines, bad_verdict }
+        // Column 20: `cold` marks a run whose perf numbers include shader translation.
+        let cold_cache = (col(r, 20) == "cold").then(|| "translation during the run".to_owned());
+        crate::score_valid::RunHealth { lit_world, pipelines, bad_verdict, cold_cache }
     };
     let max_world_made = rows
         .iter()
@@ -201,9 +208,11 @@ pub fn render(text: &str, path: &Path, n: usize) -> Vec<String> {
             .iter()
             .rev()
             .find(|p| col(p, 17) == col(r, 17) && row_invalid(p).is_none());
+        // A cold-cache run that is invalid for no other reason says COLD, not INVALID.
+        let label = if invalid.as_deref().is_some_and(|w| w.starts_with("cold cache") && !w.contains(';')) { "COLD" } else { "INVALID" };
         let vs = match (prev.and_then(|p| fps(p)), fps(r), invalid.is_some()) {
-            (Some(a), Some(b), true) if a > 0.0 => format!("{:+.0}% INVALID", 100.0 * (b / a - 1.0)),
-            (_, _, true) => "INVALID".to_owned(),
+            (Some(a), Some(b), true) if a > 0.0 => format!("{:+.0}% {label}", 100.0 * (b / a - 1.0)),
+            (_, _, true) => label.to_owned(),
             (Some(a), Some(b), false) if a > 0.0 => {
                 let flag = if b < a * REGRESSION { " REGRESSED" } else { "" };
                 format!("{:+.0}%{flag}", 100.0 * (b / a - 1.0))

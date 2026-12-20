@@ -933,6 +933,7 @@ mod bg_world;
 pub mod boot_warm;
 pub mod precompile_status;
 pub mod warm_book;
+pub mod warm_tally;
 pub mod hot_pipelines;
 pub mod warm_index;
 mod warm_build;

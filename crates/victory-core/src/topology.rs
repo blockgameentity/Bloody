@@ -201,9 +201,66 @@ pub fn pin_compile_worker() {
     }
 }
 
+/// Where the idle workers (`Lane::Warm` book warmer, `Lane::Background` relinks) may run:
+/// `VICTORY_WARM_CPUS=e` (default: the E-cores only, never a P-core SMT sibling of a title thread)
+/// or `inherit` (what `VICTORY_COMPILE_CORES` says for every other compile worker, which spreads
+/// over all cores while the title looks quiet).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WarmCpus {
+    E,
+    Inherit,
+}
+
+pub fn parse_warm_cpus(v: Option<&str>) -> WarmCpus {
+    match v.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("inherit") || s == "0" => WarmCpus::Inherit,
+        _ => WarmCpus::E,
+    }
+}
+
+/// The CPUs an idle worker is pinned to: the E-cores in `E` mode, none (affinity left as it is)
+/// for `Inherit` and on a machine without E-cores.
+pub fn warm_cpu_set(mode: WarmCpus, topo: &Topology) -> Vec<usize> {
+    match mode {
+        WarmCpus::E => topo.e_cores.clone(),
+        WarmCpus::Inherit => Vec::new(),
+    }
+}
+
+/// Pins the calling idle worker (`SCHED_IDLE` is set by the caller) per `VICTORY_WARM_CPUS`.
+/// Unlike [`pin_compile_worker`] in `auto` mode it is never handed to `compile_boost`, so it
+/// stays off the P-cores even while the title is quiet. No E-cores (or `VICTORY_PIN_CORES=0`):
+/// the compile-worker policy, i.e. the affinity is unchanged.
+pub fn pin_idle_worker() {
+    static MODE: OnceLock<WarmCpus> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| parse_warm_cpus(std::env::var("VICTORY_WARM_CPUS").ok().as_deref()));
+    if enabled() && !warm_cpu_set(mode, host()).is_empty() {
+        pin_background_worker();
+    } else {
+        pin_compile_worker();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn warm_cpus_pick_the_e_cores_and_leave_other_machines_alone() {
+        assert_eq!(parse_warm_cpus(None), WarmCpus::E);
+        assert_eq!(parse_warm_cpus(Some("e")), WarmCpus::E);
+        assert_eq!(parse_warm_cpus(Some(" Inherit ")), WarmCpus::Inherit);
+        assert_eq!(parse_warm_cpus(Some("junk")), WarmCpus::E);
+        let mut hybrid = Vec::new();
+        hybrid.extend((0..16).map(|i| (i, 5_600_000u64)));
+        hybrid.extend((16..28).map(|i| (i, 4_300_000u64)));
+        let t = classify_cores(&hybrid);
+        assert_eq!(warm_cpu_set(WarmCpus::E, &t), (16..28).collect::<Vec<_>>());
+        assert!(warm_cpu_set(WarmCpus::Inherit, &t).is_empty());
+        let homo = classify_cores(&(0..16).map(|i| (i, 5_000_000u64)).collect::<Vec<_>>());
+        assert!(warm_cpu_set(WarmCpus::E, &homo).is_empty(), "no E-cores: affinity unchanged");
+        assert!(warm_cpu_set(WarmCpus::E, &Topology::default()).is_empty());
+    }
+
 
     #[test]
     fn compile_cores_parse() {

@@ -56,9 +56,11 @@ pub(crate) enum Lane {
     /// on `big_compile_lock()` so `libnvidia-glcore` never holds two
     /// multi-hundred-MiB compiler IR graphs simultaneously.
     GiantCompute,
-    /// Work no bind waits for (an optimised relink of a pipeline that exists).
+    /// Work no bind waits for (an optimised relink of a pipeline that exists). Pinned to the
+    /// E-cores like `Warm` (`VICTORY_WARM_CPUS`).
     Background,
-    /// In-process background shader warmer (E-core + `SCHED_IDLE`, yields to
+    /// In-process background shader warmer (pinned to the E-cores by `topology::pin_idle_worker`
+    /// -- `VICTORY_WARM_CPUS=e`, default, `inherit` = the compile-worker policy -- plus `SCHED_IDLE`, yields to
     /// foreground binds and pauses whenever rolling frame p99 exceeds 16.6 ms).
     Warm,
 }
