@@ -22,6 +22,7 @@
 
 use super::table_cache;
 
+mod last_constants;
 mod store;
 mod words;
 pub(crate) use store::Root;

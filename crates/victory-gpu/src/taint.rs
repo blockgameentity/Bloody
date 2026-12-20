@@ -33,9 +33,16 @@ use std::sync::{Once, OnceLock};
 
 use parking_lot::Mutex;
 
+mod accumulates;
+#[cfg(test)]
+pub(crate) use accumulates::accumulates;
+use accumulates::accumulates_cached;
 mod book;
+mod index;
 mod draws;
 mod walk;
+#[cfg(test)]
+mod fast_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -107,6 +114,8 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("taint.kept_by_atomic_writes", &KEPT_RMW),
         ("taint.would_skip_root_inputs", &WOULD_INPUT),
         ("taint.would_skip_policy", &WOULD_POLICY),
+        ("taint.extra_filtered", &index::FILTERED),
+        ("taint.extra_scanned", &index::SCANNED),
     ] {
         out.push((name.to_owned(), v.load(Relaxed)));
     }
@@ -146,45 +155,6 @@ pub(crate) fn set_pipeline(list: usize, hash: &str, container: &[u8], bound: Bou
 fn rmw_clears() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_TAINT_RMW_CLEARS").is_ok_and(|v| v == "1"))
-}
-
-fn accumulates_cached(hash: &str, container: &[u8]) -> bool {
-    static SEEN: Mutex<Option<std::collections::HashMap<String, bool>>> = Mutex::new(None);
-    if let Some(&known) = SEEN.lock().get_or_insert_with(Default::default).get(hash) {
-        return known;
-    }
-    let found = accumulates(container);
-    SEEN.lock().get_or_insert_with(Default::default).insert(hash.to_owned(), found);
-    found
-}
-
-/// Whether a compute container's program updates buffer or image memory with atomics
-/// (`buffer_atomic_*`, `image_atomic_*`, `global/flat_atomic_*`; LDS atomics are its own).
-/// Such a write adds to what is there, so it does not make a tainted range whole again:
-/// `DepthOfField:CS_TileClassificationNeighborhood3x3` adds its tile count to the heat-haze
-/// dispatch record that `CS_ResetIndirectArgsBuffer` zeroes; with the reset dropped, the
-/// record is last frame's count plus this frame's, and the ready adder used to clear the taint.
-pub(crate) fn accumulates(container: &[u8]) -> bool {
-    use victory_shader::gfx10::Encoding;
-    let Ok(c) = victory_shader::Container::parse(container) else {
-        return false;
-    };
-    let Some(part) = c.part(victory_shader::FourCC::DXIL) else {
-        return false;
-    };
-    let Ok(programs) = victory_shader::native::native_programs(part.data) else {
-        return false;
-    };
-    programs.iter().filter(|p| p.stage == victory_shader::native::HwStage::Cs).any(|p| {
-        victory_shader::gfx10::decode(&p.code).is_ok_and(|insts| {
-            insts.iter().any(|i| {
-                matches!(
-                    i.encoding,
-                    Encoding::Mubuf | Encoding::Mtbuf | Encoding::Mimg | Encoding::Flat | Encoding::Global
-                ) && i.name().is_some_and(|n| n.contains("atomic"))
-            })
-        })
-    })
 }
 
 /// What the current compute roots name, as (host address, bytes) ranges.
@@ -281,13 +251,13 @@ fn roots_of_each(list: usize, compute: bool) -> Roots {
 /// (exact); root UAVs; for an args-producing kernel with neither (heap-indexed
 /// UAVs, which the CPU cannot resolve) every indirect mesh/dispatch of the
 /// frame; every buffer in its tables; else counted as unresolved.
-fn resolve<'a>(r: &'a Roots, label: &str) -> (&'static str, &'a [(u64, u64)]) {
+fn resolve<'a>(r: &'a Roots, args_producer: impl FnOnce() -> bool) -> (&'static str, &'a [(u64, u64)]) {
     if !r.uav.is_empty() {
         ("uav", &r.uav)
     } else if !r.raw.is_empty() {
         RAW.fetch_add(1, Relaxed);
         ("raw", &r.raw)
-    } else if crate::pipeline::compute::args_producer(Some(label)) {
+    } else if args_producer() {
         WILD.fetch_add(1, Relaxed);
         ("frame-wide", &[])
     } else if !r.tables.is_empty() {
@@ -409,9 +379,9 @@ fn on_dispatch_with(list: usize, tables: &mut walk::Cache) {
     let frame = crate::frame::current();
     let (dropped, any, clears) = {
         let mut b = book().lock();
-        (b.dropped(list), b.any(frame), b.clears(list))
+        (b.dropped_info(list), b.any(frame), b.clears(list))
     };
-    let Some((label, policy)) = dropped else {
+    let Some(d) = dropped else {
         if any {
             let uav = &tables.roots().uav;
             if uav.is_empty() {
@@ -433,22 +403,23 @@ fn on_dispatch_with(list: usize, tables: &mut walk::Cache) {
         return;
     };
     let r = tables.roots();
+    let (label, policy) = (&*d.label, d.policy);
     let n = DROPPED.fetch_add(1, Relaxed) + 1;
     let free = policy.is_some() && policy_free();
     if policy.is_some() {
         POLICY_DROPPED.fetch_add(1, Relaxed);
     }
-    let (how, ranges) = resolve(&r, &label);
+    let (how, ranges) = resolve(&r, || d.args_producer);
     let mut b = book().lock();
-    b.count_drop(&label, policy);
+    b.count_dropped(&d);
     // What the old rules took on top: root inputs, and (when free) all of it.
-    b.add_extra(frame, &label, Extra::RootInputs, &r.raw_inputs);
+    b.add_extra(frame, label, Extra::RootInputs, &r.raw_inputs);
     if free {
-        b.add_extra(frame, &label, Extra::Policy, ranges);
+        b.add_extra(frame, label, Extra::Policy, ranges);
     } else if how == "frame-wide" {
-        b.add_wild(frame, &label);
+        b.add_wild(frame, label);
     } else {
-        b.add(frame, &label, ranges);
+        b.add(frame, label, ranges);
     }
     RANGES.fetch_add(ranges.len() as u64, Relaxed);
     if say(n) {
@@ -479,6 +450,11 @@ fn on_dispatch_with(list: usize, tables: &mut walk::Cache) {
 /// Logs the most dropped producers every 30 s: what to compile first.
 fn top_drops(b: &Book) {
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    thread_local!(static TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+    // The clock is read once per 64 drops (`VICTORY_TAINT_FAST`); a log 30 s apart does not need more.
+    if index::enabled() && TICK.with(|t| { t.set(t.get().wrapping_add(1)); t.get() % 64 != 0 }) {
+        return;
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -557,7 +533,7 @@ pub(crate) fn skip_indirect(
         let r = roots(list);
         let label = format!("{} (via skipped dispatch)", hit.producer);
         let own = book().lock().bound_name(list);
-        let (how, ranges) = resolve(&r, own.as_deref().unwrap_or(""));
+        let (how, ranges) = resolve(&r, || crate::pipeline::compute::args_producer(Some(own.as_deref().unwrap_or(""))));
         let c = CASCADED.fetch_add(1, Relaxed) + 1;
         if say(c) || log_all() {
             tracing::warn!(
