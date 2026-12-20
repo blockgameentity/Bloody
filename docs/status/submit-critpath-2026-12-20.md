@@ -198,3 +198,25 @@ fps is not compared with w207 (12.2). Picture unchanged (lit 91 %, final 87 %).
   the recorder cannot see that yet.
 - Being named, CPU-only, before the next load: fault waits recorded on the path and the churn cut; the fence spin
   turned into a recorded value wait with its writer.
+
+### w208 per frame: the mean is hitches, and the hitches are scene changes
+
+`victory-soak --critpath target/loop/w208-critpath-waitpatch --frames 425`, binned by path length:
+
+| path per frame | frames | ms in all |
+|---|---|---|
+| < 50 ms (mostly `GPU-wait`: GPU-paced) | 177 | 5,995 |
+| 50-80 | 102 | 6,564 |
+| 80-120 | 76 | 7,448 |
+| 120-200 | 38 | 6,019 |
+| >= 200 | 32 | 12,319 |
+
+The 70 frames over 120 ms are 48 % of the window, and the 32 over 200 ms are 32 %. Their top segments are single stretches of
+150-480 ms: "job title" (blocked), "job hle Sleep" (the fence spin, up to 248 ms), "submit hooks" (up to 553 ms),
+"job hooks" (up to 466 ms). In time they line up with bursts of **new pipelines** (`first bind pipeline` lines a second):
+126 at 17:31:07 and 78 at :08, with frames 14329 -> 14354 in 7 s (about 3.5 fps). The same bursts carry
+`VICTORY_VRAM_SHADOW: the CPU touched a shadowed range` and a devmem backlog stall at :11. Between bursts (17:31:12-23),
+2-6 new pipelines a second and 190 frames in 11 s (~17 fps), close to the GPU's ~20 fps (48 ms). **Reaching GPU-bound
+is mostly about scene-change hitches**: new pipelines (queue 30-150 ms, link up to 90 ms each, submissions blocked in
+`pipe_wait`), tile/shadow faults and the stalls that chain behind them. The per-frame mean of `table_stamp` and
+the other hooks is the smaller part.
