@@ -226,3 +226,22 @@ the other hooks is the smaller part.
 Samples inside the title's fence-wait function `+0x4fb0ad0` (the monitorx/mwaitx loop): w207 835 of 6,094, w208 13 of
 6,273. The loop is now a `Sleep(0)` spin with no SIGILL per pass; what is left on the path is the wait itself (8.1
 ms/frame of `Sleep` calls), which belongs to whoever writes the counter.
+
+## w209 (2026-12-20): the four merged fixes plus an uncapped store prefetch. Void for speed.
+
+`target/loop/w209-critpath-merged`: pipeline link lane (`38cd126b`), VRAM-tile fault cuts (`d78336f6`), job-thread hook
+cuts r4 (`c0339ed8`), fence-spin tracing (`e93e283f`), and `VICTORY_STORE_PREFETCH_MAX_PSS_MIB` left at its default (9216).
+The result was 3.69 fps, frame 257 ms, GPU 72 ms (busy 24 %), with `bind_placed` texture making at 109 ms/frame. **Void:** the user's
+yapfast builds ran through it (load 15.7 at start, 36.8 at the end; CPU pressure avg60 58 %, memory avg60 11 %, 4 GB of swap
+in use), and our PSS peaked at 14.8 GiB against w208's 10.8 (the prefetch imported 548 of 1,361 entries before stopping at
+9,277 MiB). Texture making was ~24 ms an image against ~3 in w208.
+
+What it shows regardless of speed (the new recorder lines):
+- **Fault waits on the path: ~14 ms/frame over all roles** (job 5.1, guest-1 5.1, guest-8 2.0, guest-5 1.7). Demote answers were
+  1,598 at 7.2 ms each, and `other` 120 at 31 ms. `fast_banned` 487 (0 before). Faulting instructions: `+0x2b2636f`, `+0x4de7c30`,
+  `+0x75885`, `+0x4dace4e`, `+0x50e23ed`.
+- **The title's `Sleep(0)` spin is mostly a GPU wait**: 5.25 ms/frame of 6.5 ended by a GPU completion (fence publication),
+  0.38 by `xqueue-release`, and 0.89 with no write seen. 5,025 of 5,068 spin runs were matched to a write of ours.
+- `owed_tables.deferred` 182,020, `forgotten` 181,994, `paid` ~0: the dead-dispatch tables are skipped as intended.
+
+Next: the same load with the old cap (1536), so the four fixes are measured without the prefetch's memory, on a quiet host.
