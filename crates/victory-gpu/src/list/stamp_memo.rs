@@ -557,3 +557,11 @@ mod whole_bench;
 #[cfg(test)]
 #[path = "stamp_memo_shared_tests.rs"]
 mod shared_tests;
+
+#[cfg(test)]
+#[path = "stamp_defer_tests.rs"]
+mod defer_tests;
+
+#[cfg(test)]
+#[path = "stamp_defer_bench.rs"]
+mod defer_bench;

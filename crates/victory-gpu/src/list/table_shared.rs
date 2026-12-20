@@ -160,6 +160,8 @@ static REFILL_DIFF: AtomicU64 = AtomicU64::new(0);
 static SLOT_NO_DIGESTS: AtomicU64 = AtomicU64::new(0);
 /// ... and one that got them but whose entry failed [`validate`] (meaning log, texture epoch, once-a-frame rule).
 static SLOT_INVALID: AtomicU64 = AtomicU64::new(0);
+/// ... and a deferred stamp that dropped its old entry's digests (`stamp_defer`): stamped whole.
+static SLOT_LATE: AtomicU64 = AtomicU64::new(0);
 
 fn fields(out: &mut Vec<(String, u64)>) {
     super::table_store::fields(out);
@@ -177,6 +179,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("refill_diff", &REFILL_DIFF),
         ("slot_no_digests", &SLOT_NO_DIGESTS),
         ("slot_invalid", &SLOT_INVALID),
+        ("slot_late", &SLOT_LATE),
     ] {
         out.push((format!("table_shared.{name}"), v.load(Ordering::Relaxed)));
     }
@@ -288,12 +291,54 @@ fn refill_same(e: &mut Entry, table: u64, frame: u64) -> Option<u64> {
 /// Stamps the root table at `table` unless the shared cache says its stamp
 /// still holds.
 pub(crate) fn ensure(table: u64) {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| crate::counters::register_provider(fields));
     if table < 0x10000 {
         return;
     }
     let frame = crate::frame::current();
+    if let Lookup::Stamp(miss) = lookup(table, frame) {
+        stamp_miss(table, frame, miss);
+    }
+}
+
+/// [`ensure`] with the stamp of a miss handed to the deferred pool (`stamp_defer`, `VICTORY_STAMP_DEFER=1`): the
+/// lookup (the hit path, the old entry's slot digests) stays on this thread, the stamp itself does not.
+pub(crate) fn ensure_deferred(table: u64) {
+    if table < 0x10000 {
+        return;
+    }
+    let frame = crate::frame::current();
+    if let Lookup::Stamp(miss) = lookup(table, frame) {
+        super::stamp_defer::submit(table, frame, miss);
+    }
+}
+
+/// What [`lookup`] found.
+pub(super) enum Lookup {
+    /// A cached entry still holds (or the table has no readable slots).
+    Done,
+    /// The table must be stamped.
+    Stamp(Miss),
+}
+
+/// What a missed lookup hands to [`stamp_miss`]: the slot count it read and the old entry's digests.
+pub(super) struct Miss {
+    max_opt: Option<u64>,
+    prev: Option<Prev>,
+    /// Stamped later than it was looked up (`stamp_defer`): the old entry's digests are checked again first.
+    late: bool,
+}
+
+impl Miss {
+    pub(super) fn late(mut self) -> Self {
+        self.late = true;
+        self
+    }
+}
+
+/// The cache half of [`ensure`]: a hit is answered here, a miss returns what the stamp needs.
+pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| crate::counters::register_provider(fields));
     let mut max_opt: Option<u64> = None;
     let mut prev: Option<Prev> = None;
     if let Some((mut e, fill_gen, home)) = super::table_store::get_with_fill(table) {
@@ -303,7 +348,7 @@ pub(crate) fn ensure(table: u64) {
             check_fast(&mut e, fill_gen, table, frame)
         } else {
             let Some(max) = super::table_cache::max_slots_at(table) else {
-                return;
+                return Lookup::Done;
             };
             max_opt = Some(max);
             check(&mut e, table, max, frame)
@@ -317,7 +362,7 @@ pub(crate) fn ensure(table: u64) {
                 if e.frame != frame_before || e.meaning_gen != gen_before {
                     super::table_store::refresh(table, home, &e);
                 }
-                return;
+                return Lookup::Done;
             }
             Err(why) => {
                 if fast && std::ptr::eq(why, &MISS_CONTENT) && refill_enabled() {
@@ -326,7 +371,7 @@ pub(crate) fn ensure(table: u64) {
                         HITS.fetch_add(1, Ordering::Relaxed);
                         FILL_HITS.fetch_add(1, Ordering::Relaxed);
                         super::table_store::put_with_fill(table, e, new_fill);
-                        return;
+                        return Lookup::Done;
                     }
                     REFILL_DIFF.fetch_add(1, Ordering::Relaxed);
                 }
@@ -340,6 +385,22 @@ pub(crate) fn ensure(table: u64) {
     } else {
         MISS_NEW.fetch_add(1, Ordering::Relaxed);
     }
+    Lookup::Stamp(Miss { max_opt, prev, late: false })
+}
+
+/// The stamp half of [`ensure`]: stamps the table a [`lookup`] missed and keeps the entry. Reads the table's bytes
+/// and the generations now, whichever thread this is, so a table the title rewrote since is stamped as it is.
+pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
+    let Miss { max_opt, prev, late } = miss;
+    // A stamp that waited in a queue (`stamp_defer`) neither uses nor leaves slot digests: the title may fill the table
+    // while it runs, and a digest read from a slot that is not stamped yet (a write whose bump has not come) would
+    // make a later stamp leave that slot alone (found by `stamp_defer_tests`: 8 of 25 streams).
+    let prev = if late && prev.is_some() {
+        SLOT_LATE.fetch_add(1, Ordering::Relaxed);
+        None
+    } else {
+        prev
+    };
     let max = match max_opt {
         Some(m) => m,
         None => match super::table_cache::max_slots_at(table) {
@@ -371,7 +432,7 @@ pub(crate) fn ensure(table: u64) {
     // (a refill compares bytes with this hash: [`refill_same`]).
     let hash = content_hash(table, scanned.len);
     // Only a table the title's fill hook tells of leaves digests (its writes are verified below).
-    let digests = (fg_before.is_some() && super::table_slots::enabled()).then(|| super::table_slots::digests(table, scanned.len));
+    let digests = (fg_before.is_some() && !late && super::table_slots::enabled()).then(|| super::table_slots::digests(table, scanned.len));
     // A retire during the stamp may have come between a slot's lookup and its
     // epoch's read: such a stamp is used once and not kept.
     if !scanned.settled || KEYS_GEN.load(Ordering::Acquire) != keys_gen {
@@ -458,67 +519,8 @@ fn used_textures(prev: Option<&Prev>) -> SmallVec<[Tex; 8]> {
 mod tests;
 
 #[cfg(test)]
-mod fill_gen_tests {
-    use super::*;
-    use crate::descriptor::View;
-
-    #[test]
-    fn fill_gen_fast_path_hits_without_wc_hash_and_invalidates_on_note_or_page_write() {
-        let _serial = crate::test_serial::lock();
-        // This test is about the fill generation alone; `refill_same_*` is about what a refill may keep.
-        TEST_REFILL.with(|t| t.set(Some(false)));
-        super::super::table_fill::clear();
-        super::super::table_store::clear();
-        // Low 40-bit aligned address matching table_fill::pack constraints.
-        let p = unsafe {
-            libc::mmap(
-                0x7d_0000_0000usize as *mut libc::c_void,
-                1 << 16,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
-                -1,
-                0,
-            )
-        };
-        assert_eq!(p as u64, 0x7d_0000_0000);
-        let table = 0x7d_0000_1000u64;
-        for i in 0..4u64 {
-            crate::descriptor::test_record(table + i * 32, View::Constant(0x100 * (i + 1), 0x40));
-        }
-        super::super::table_fill::note_count(table, 4);
-        ensure(table);
-        let (e, fg, _) = super::super::table_store::get_with_fill(table).expect("stored");
-        assert_ne!(fg, 0, "fill_gen recorded");
-        assert_ne!(e.hash, 0, "the bytes are hashed too, for a refill to compare with");
-
-        let hits0 = FILL_HITS.load(Ordering::Relaxed);
-        // Write on an unrelated page leaves the fast-path entry hitting.
-        super::super::table_cache::bump_range(table + 0x8000, table + 0x8020);
-        ensure(table);
-        assert_eq!(FILL_HITS.load(Ordering::Relaxed), hits0 + 1);
-
-        // A sibling table on the same page only invalidates coarse tracking.
-        let hits = FILL_HITS.load(Ordering::Relaxed);
-        let misses = MISS_CONTENT.load(Ordering::Relaxed);
-        super::super::table_cache::bump_range(table + 0x200, table + 0x220);
-        ensure(table);
-        let fine = std::env::var_os("VICTORY_TABLE_WRITE_FINE").is_some_and(|v| v == "1");
-        assert_eq!(FILL_HITS.load(Ordering::Relaxed), hits + u64::from(fine));
-        assert_eq!(MISS_CONTENT.load(Ordering::Relaxed), misses + u64::from(!fine));
-
-        // New fill_count note invalidates via fill_gen change.
-        super::super::table_fill::note_count(table, 4);
-        let miss0 = MISS_CONTENT.load(Ordering::Relaxed);
-        ensure(table);
-        assert_eq!(MISS_CONTENT.load(Ordering::Relaxed), miss0 + 1);
-
-        // Descriptor write on table's page invalidates via write_gen_for change.
-        super::super::table_cache::bump_range(table, table + 32);
-        let miss1 = MISS_CONTENT.load(Ordering::Relaxed);
-        ensure(table);
-        assert_eq!(MISS_CONTENT.load(Ordering::Relaxed), miss1 + 1);
-    }
-}
+#[path = "table_shared_fill_tests.rs"]
+mod fill_gen_tests;
 
 #[cfg(test)]
 #[path = "table_shared_refill_tests.rs"]

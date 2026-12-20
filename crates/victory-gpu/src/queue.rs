@@ -400,6 +400,9 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     if lists.is_empty() {
         return;
     }
+    // Every root table a recording thread noted for a deferred stamp (`VICTORY_STAMP_DEFER`) is stamped before the
+    // lists are read, held, queued or issued: the GPU reads those words.
+    crate::list::stamp_defer::join();
     let Some(streams) = crate::list::vulkan_streams(lists) else {
         return;
     };

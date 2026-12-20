@@ -49,6 +49,7 @@ pub(crate) use stamp::stamp_slot_with as restamp_slot;
 pub(crate) mod table_cache;
 pub(crate) mod table_mirror;
 pub(crate) mod table_shared;
+pub(crate) mod stamp_defer;
 mod table_slots;
 mod stamp_witness;
 pub(crate) mod stamp_stall;
