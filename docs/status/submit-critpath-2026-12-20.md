@@ -329,3 +329,24 @@ Left in the stall table:
   before it returns). The title's frame thread therefore waits for its streaming I/O, which the console does asynchronously.
   Submit is a COM method, not an import, so the HLE spans never saw it. Fix in progress: `VICTORY_DSTORAGE_ASYNC`.
 - Also seen: `vm_mmap_pgoff` 0.9 s (title mmaps through our HLE) and `read_extent_buffer_pages` 0.4 s (file-backed page reads).
+
+## w215 (2026-12-20): async DirectStorage Submit (`4c0d9628`) + stamp-wait bound (`af13b1d7`). No fps change.
+
+`target/loop/w215-critpath-async`, quiet start (load 6.7), `VICTORY_CRIT_HLE=cold`. **10.5 fps steady, frame 98.5 ms, GPU 64.0
+ms/frame, busy 67 %** (w213 9.9 / 70 %, w214 11.2 / 67 %: the same, within run spread). Path 94.4 ms/frame = job hooks 38.8
+(table_stamp 14.0, execute_indirect 8.3, dispatch 6.5, set_pipeline 4.4) + job title 36.3 + submit 7.9 + GPU-wait 7.1. Stalls
+>= 50 ms: 25.3 % of the path.
+
+- The async Submit works: `submit_ms` is 19 ms over 3,046 submits, longest 1 ms, and the worker queue was never deeper than 1.
+  The render thread now spins in `dstorage::queue::status_is_complete` (453 of 8,178 samples): the title polling for its data, as on the
+  console. The worker ran 61 s of the 120 s, and decode took 98 s summed over the read pool, for 14 GB written into title memory.
+- The title's stalls are therefore not Submit. They are the **mmap lock**:
+  - `vm_mmap_pgoff`: 12x, 2.0 s.
+  - `vma_prepare`: 0.9 s.
+  - `process_vm_rw` on the job threads after `list_record.other` / `heap_roots`: 11x, 1.0 s. This is code of ours still calling
+    `process_vm_*`.
+- Lock holders in the counters:
+  - 3,257 Vulkan host-pointer imports (11.0 s, p99 25 ms, max 209 ms; ~350 of them on job threads).
+  - 25,284 VRAM-tile `mprotect`s (7.3 s wall against 0.5 s CPU; `REG` held 27 s).
+- Next: mmap-lock round 2 (process_vm_* off the job threads, fewer and shorter import pins, merged mprotects), and the job-hook
+  lock waits (r6).
