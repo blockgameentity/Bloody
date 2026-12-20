@@ -218,6 +218,32 @@ pub unsafe extern "win64" fn XMemMapPhysicalPages(
     address
 }
 
+/// `VICTORY_XMEM_SCATTER_RUNS` (on; `=0` = one `mmap` per page, the old way): the unmap form of
+/// `XMemMapPhysicalPagesScatter` is applied to whole runs of consecutive addresses.
+fn runs_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VICTORY_XMEM_SCATTER_RUNS").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// The non-null `addrs` as `(start, length)` runs of consecutive pages, in call order (`merge` off:
+/// one run per page). Each run is one `mmap` instead of `length / PAGE` of them, and each `mmap`
+/// takes the process' address-space lock for writing, which queues every page fault and
+/// `process_vm_readv` of the other threads behind it (`docs/status/mmap-lock-2026-12-20.md`).
+pub(super) fn unmap_runs(addrs: &[*mut c_void], merge: bool) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &a in addrs {
+        let a = a as usize;
+        if a == 0 {
+            continue;
+        }
+        match runs.last_mut() {
+            Some((start, len)) if merge && *start + *len == a => *len += PAGE,
+            _ => runs.push((a, PAGE)),
+        }
+    }
+    runs
+}
+
 /// `XMemMapPhysicalPagesScatter(addresses, n, pages) -> BOOL`.
 pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
     addresses: *const *mut c_void,
@@ -229,12 +255,12 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
     }
     let addrs = unsafe { std::slice::from_raw_parts(addresses, n) };
     if pages.is_null() {
-        for &addr in addrs {
-            if !addr.is_null() {
-                super::alias::forget(addr as usize, PAGE);
-                super::readable::none(addr as usize, PAGE);
-                super::host::map_none(addr as usize, PAGE);
-            }
+        // One `mmap` per run of consecutive addresses instead of one per page: each is a write of the
+        // process' address-space lock (`VICTORY_XMEM_SCATTER_RUNS=0` = one per page, as before).
+        for (start, len) in unmap_runs(addrs, runs_enabled()) {
+            super::alias::forget(start, len);
+            super::readable::none(start, len);
+            super::host::map_none(start, len);
         }
         return 1;
     }
@@ -532,5 +558,32 @@ mod write_tests {
         assert_eq!(ranges, vec![(id, (3 * PAGE + 8) as u64, (2 * PAGE - 8) as u64), (id, 9 * PAGE as u64, 8)]);
         assert!(!write_virtual(at + 3 * PAGE, &[1]), "not a physical page");
         super::super::alias::forget(at, 3 * PAGE);
+    }
+}
+
+#[cfg(test)]
+mod unmap_run_tests {
+    use super::*;
+
+    fn at(page: usize) -> *mut c_void {
+        (0x7f00_0000_0000usize + page * PAGE) as *mut c_void
+    }
+
+    #[test]
+    fn consecutive_addresses_are_one_run_and_a_gap_or_a_null_starts_another() {
+        let addrs = [at(4), at(5), at(6), at(9), std::ptr::null_mut(), at(10), at(2)];
+        let base = 0x7f00_0000_0000usize;
+        assert_eq!(
+            unmap_runs(&addrs, true),
+            vec![(base + 4 * PAGE, 3 * PAGE), (base + 9 * PAGE, 2 * PAGE), (base + 2 * PAGE, PAGE)],
+            "a null is skipped (pages 9 and 10 still touch), a gap or a lower address starts a new run"
+        );
+    }
+
+    #[test]
+    fn with_merging_off_every_page_is_its_own_run() {
+        let addrs = [at(1), at(2), at(3)];
+        assert_eq!(unmap_runs(&addrs, false).len(), 3);
+        assert_eq!(unmap_runs(&addrs, false).iter().map(|r| r.1).sum::<usize>(), 3 * PAGE);
     }
 }

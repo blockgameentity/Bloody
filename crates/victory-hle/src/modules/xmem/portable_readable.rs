@@ -203,7 +203,13 @@ pub(super) fn probe(address: u64) -> Probe {
 /// Gives the GPU side the books' answer, once.
 pub(super) fn register() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| victory_gpu::set_title_memory_readable(probe));
+    ONCE.call_once(|| {
+        victory_gpu::set_title_memory_readable(probe);
+        // The value waits read their labels with the loader's fault-safe load, not `process_vm_readv`
+        // (`victory_gpu::host_read`, `VICTORY_VALUE_READ_DIRECT`).
+        #[cfg(target_arch = "x86_64")]
+        victory_gpu::set_fault_safe_read64(victory_loader::linux::read_u64_fault_safe);
+    });
 }
 
 #[cfg(test)]

@@ -37,3 +37,19 @@ pub mod devtrap;
 pub mod vm_range;
 pub mod watch;
 pub mod watchpoints;
+
+/// The 8 bytes at `address`, or `None` where the load would fault (an unmapped page, a `PROT_NONE`
+/// one, a title page the VRAM tiles or the device-memory trap keep protected). A plain `mov` the
+/// signal handler recovers *before* any other fault handling (`signals::on_signal` moves a fault at
+/// the probe's load to its failure label), so it never enters the title's fault path (no
+/// `devtrap` park, no tile demotion), and it takes no `mmap_lock` when the page is present, where
+/// `process_vm_readv` takes it for reading on every call and queues behind every `mmap`,
+/// `munmap` and `mprotect` writer (`docs/status/mmap-lock-2026-12-20.md`). Needs the signal
+/// handler (a title run installs it); an aligned address is read atomically.
+#[cfg(target_arch = "x86_64")]
+pub fn read_u64_fault_safe(address: u64) -> Option<u64> {
+    if !(0x10000..0x0000_8000_0000_0000).contains(&address) {
+        return None;
+    }
+    asm::read64(address)
+}

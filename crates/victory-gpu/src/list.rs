@@ -1569,7 +1569,7 @@ impl ValueWait {
         }
         let bytes = if self.wide { 8 } else { 4 };
         let mut raw = [0u8; 8];
-        (self.address != 0 && crate::host_os::read_own_memory(self.address, &mut raw[..bytes]))
+        (self.address != 0 && crate::host_read::read_value(self.address, &mut raw[..bytes]))
             .then(|| u64::from_le_bytes(raw))
     }
 
@@ -1611,18 +1611,48 @@ static VALUE_WAITS: parking_lot::Mutex<Vec<(usize, ValueWait)>> = parking_lot::M
 /// shortcut: a wait holds its whole list (and submission) back, not only
 /// the commands after it.
 pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
+    let (_, taken) = take_waits_of(lists);
+    taken.into_iter().filter(|t| !t.met_now()).map(|t| t.wait).collect()
+}
+
+/// A wait taken from [`VALUE_WAITS`], with the list's index and, when the lock scope is the old one
+/// (`VICTORY_VALUE_WAIT_READ_UNLOCKED=0`), the answer read while the lock was held.
+struct Taken {
+    index: usize,
+    wait: ValueWait,
+    read_locked: Option<bool>,
+}
+
+impl Taken {
+    fn met_now(&self) -> bool {
+        self.read_locked.unwrap_or_else(|| self.wait.met())
+    }
+}
+
+/// `VICTORY_VALUE_WAIT_READ_UNLOCKED` (on; `=0` = read the labels while `VALUE_WAITS` is held): the
+/// waits of the lists are taken under the lock and read after it is released. The read can sleep in
+/// the kernel on the address-space lock (w212: `submit.value_hold` / `submit.plan` asleep in
+/// `process_vm_rw` up to 3.2 s), and every job thread's `wait_for` takes this lock to record a wait.
+fn read_unlocked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VICTORY_VALUE_WAIT_READ_UNLOCKED").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Takes the waits of `lists` out of [`VALUE_WAITS`] (whether there were any, then them in recorded
+/// order), reading their labels only after the lock is released unless [`read_unlocked`] is off.
+fn take_waits_of(lists: &[This]) -> (bool, Vec<Taken>) {
+    let unlocked = read_unlocked();
+    let mut taken = Vec::new();
     let mut waits = VALUE_WAITS.lock();
-    let mut unmet = Vec::new();
-    waits.retain(|&(list, wait)| {
-        if !lists.iter().any(|&l| l as usize == list) {
-            return true;
+    waits.retain(|&(list, wait)| match lists.iter().position(|&l| l as usize == list) {
+        Some(index) => {
+            taken.push(Taken { index, wait, read_locked: (!unlocked).then(|| wait.met()) });
+            false
         }
-        if !wait.met() {
-            unmet.push(wait);
-        }
-        false
+        None => true,
     });
-    unmet
+    drop(waits);
+    (!taken.is_empty(), taken)
 }
 
 /// `VICTORY_VALUE_WAIT_HOLD` (on; `=0` runs everything in call order): a submission whose lists wait for a value (`>=`) that no
@@ -1658,7 +1688,7 @@ pub(crate) fn label_value(fence: usize) -> Option<u64> {
     }
     let mut raw = [0u8; 8];
     let bytes = if wide { 8 } else { 4 };
-    crate::host_os::read_own_memory(f & !(3 << 62), &mut raw[..bytes]).then(|| u64::from_le_bytes(raw))
+    crate::host_read::read_value(f & !(3 << 62), &mut raw[..bytes]).then(|| u64::from_le_bytes(raw))
 }
 
 impl ValueWait {
@@ -1681,23 +1711,11 @@ pub(crate) fn take_value_waits_any(queue: usize, lists: &[This]) -> bool {
 pub(crate) fn take_value_waits(queue: usize, lists: &[This]) -> (bool, Vec<Vec<ValueWait>>) {
     value_wait_diag::submission();
     let mut per = vec![Vec::new(); lists.len()];
-    let mut waits = VALUE_WAITS.lock();
-    if waits.is_empty() {
+    if VALUE_WAITS.lock().is_empty() {
         return (false, per);
     }
-    let mut found = false;
-    let mut unmet = Vec::new();
-    waits.retain(|&(list, wait)| match lists.iter().position(|&l| l as usize == list) {
-        Some(i) => {
-            found = true;
-            if !wait.met() {
-                unmet.push((i, wait));
-            }
-            false
-        }
-        None => true,
-    });
-    drop(waits);
+    let (found, taken) = take_waits_of(lists);
+    let unmet: Vec<(usize, ValueWait)> = taken.into_iter().filter(|t| !t.met_now()).map(|t| (t.index, t.wait)).collect();
     if !unmet.is_empty() {
         let all: Vec<ValueWait> = unmet.iter().map(|u| u.1).collect();
         value_wait_diag::unmet_at_submit(queue, lists, &all);
