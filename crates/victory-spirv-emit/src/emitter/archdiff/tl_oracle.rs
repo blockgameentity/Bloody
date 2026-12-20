@@ -147,7 +147,7 @@ fn tl_oracle() {
     }
     let views = std::env::var("ARCHDIFF_TL_VIEWS").map(PathBuf::from).unwrap_or_else(|_| tl_dump::views_dir_near(&root, tl_dump::images_frame(&images)));
     if let (Some(img), Some(v)) = (tl_dump::images_frame(&images), views.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix('f')).and_then(|n| n.parse::<u64>().ok())) {
-        println!("frames: images {img}, views f{v}{}", if img.abs_diff(v) > 2 { "  (MISMATCH: images and buffers are of different frames)" } else { "" });
+        println!("frames: images {img}, views f{v}{}", if img != v { "  (MISMATCH: images and buffers are of different frames)" } else { "" });
     }
     let mut buffers = tl_dump::parse_buffers(&views);
     // A slot of this program whose buffer another program's block wrote first has no index line of its own.

@@ -88,7 +88,7 @@ impl Img {
     /// Channels the format holds (what a store to it keeps).
     pub(super) fn channels(&self) -> usize {
         match self.vkfmt {
-            16 | 83 | 101 => 2,
+            16 | 77 | 83 | 101 => 2,
             37 | 41 | 43 | 44 | 50 | 64 | 97 | 109 => 4,
             _ => 1,
         }
@@ -99,7 +99,7 @@ impl Img {
         Some(match self.vkfmt {
             9 | 13 => 1,
             16 | 70 | 74 | 76 => 2,
-            37 | 41 | 43 | 44 | 50 | 64 | 83 | 98 | 100 | 129 | 130 => 4,
+            37 | 41 | 43 | 44 | 50 | 64 | 77 | 83 | 98 | 100 | 129 | 130 => 4,
             97 | 101 => 8,
             109 => 16,
             _ => return None,
@@ -155,6 +155,7 @@ impl Img {
             (13, _) => [u32::from(b[0]), 0, 0, 1],
             (16, _) => [f(f32::from(b[0]) / 255.0), f(f32::from(b[1]) / 255.0), 0, one],
             (70, _) => [f(f32::from(u16::from_le_bytes([b[0], b[1]])) / 65535.0), 0, 0, one],
+            (77, _) => [f((w32(0) & 0xffff) as f32 / 65535.0), f((w32(0) >> 16) as f32 / 65535.0), 0, one],
             (76, _) => [f(half(u16::from_le_bytes([b[0], b[1]]))), 0, 0, one],
             (97, _) => {
                 let h = |k: usize| f(half(u16::from_le_bytes([b[2 * k], b[2 * k + 1]])));
@@ -403,4 +404,12 @@ fn r16_uint_and_stencil_views() {
     // stencil is the `ARCHDIFF_TL_STENCIL` value (default 0) in the green channel.
     let ds = Img::flat(1, 1, 130, 22, vec![0, 0, 0, 0]);
     assert_eq!(ds.texel(0, 0), Some([0, stencil_env().unwrap_or(0), 0, 1]));
+}
+
+#[test]
+fn rg16_unorm_keeps_both_channels_and_texel_stride() {
+    let img = Img::flat(2, 1, 77, 35, vec![0, 0, 255, 255, 0, 128, 52, 18]);
+    assert_eq!(img.channels(), 2);
+    assert_eq!(img.texel(0, 0).unwrap().map(f32::from_bits), [0., 1., 0., 1.]);
+    assert_eq!(img.texel(1, 0).unwrap().map(f32::from_bits), [32768. / 65535., 4660. / 65535., 0., 1.]);
 }

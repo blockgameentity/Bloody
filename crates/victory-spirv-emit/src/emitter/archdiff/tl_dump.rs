@@ -136,7 +136,7 @@ pub(super) fn parse_all_images(dir: &Path) -> Vec<ImageEntry> {
             stencil_raw: None,
             after,
             is_stencil,
-            frame: num(head, "frame=").unwrap_or(0),
+            frame: num(detail, "submit_frame=").or_else(|| num(head, "frame=")).unwrap_or(0),
             label: head.split(' ').next().unwrap_or("").to_owned(),
         });
     }
@@ -291,6 +291,11 @@ fn index_lines_parse() {
     assert_eq!(v.len(), 1);
     assert_eq!((v[0].root, v[0].slot, v[0].w, v[0].h, v[0].vkfmt, v[0].view_dxgi), (0, 54, 2560, 1440, 130, 22));
     assert!(v[0].raw.ends_with("092-X-r0s54-srv.raw"));
+    assert_eq!(v[0].frame, 9240);
+    let index = dir.join("index.txt");
+    let current = std::fs::read_to_string(&index).unwrap().replace("vkfmt=130", "vkfmt=130 submit_frame=9241");
+    std::fs::write(index, current).unwrap();
+    assert_eq!(parse_images(&dir)[0].frame, 9241);
     std::fs::write(dir.join("index.txt"), "t0 slot 2 off 0x40 stride 416 len 998400 full 998400 host 0x351ba360 bytes 4096 file a-t0s2-x.bin TRUNCATED\n").unwrap();
     let b = parse_buffers(&dir);
     assert_eq!((b[0].root, b[0].slot, b[0].stride, b[0].full), (0, 2, 416, 998400));
