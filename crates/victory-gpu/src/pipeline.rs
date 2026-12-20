@@ -924,6 +924,7 @@ mod async_pool;
 mod known_hot;
 pub(crate) mod slow_list;
 mod lane_borrow;
+mod par_parts;
 mod store_prefetch;
 pub(crate) mod async_queue;
 pub(crate) mod async_workers;

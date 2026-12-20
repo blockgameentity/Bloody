@@ -20,7 +20,8 @@
 //! instead of queueing behind compiles of a bigger tier.
 //!
 //! Switches: `VICTORY_STORE_PREFETCH=0` no prefetch, `VICTORY_STORE_PREFETCH_MAX=<n>` entries
-//! (default 3000), `VICTORY_STORE_PREFETCH_THREADS=<n>`, `VICTORY_STORE_PREFETCH_IDLE=0` normal
+//! (default 3000), `VICTORY_STORE_PREFETCH_RAM_WAIT_S=<s>` (default 20: low available RAM is waited out
+//! before the job gives up, the PSS cap is not), `VICTORY_STORE_PREFETCH_THREADS=<n>`, `VICTORY_STORE_PREFETCH_IDLE=0` normal
 //! priority, `VICTORY_STORE_PREFETCH_MIN_MIB=<n>` stop below this much available RAM (default
 //! 6144), `VICTORY_STORE_PREFETCH_SCOPE=hot` also the hot book (default: the waited book only, b18: 1972
 //! imported, 724 bound, driver host memory ~+1.2 GiB), `VICTORY_STORE_PREFETCH_MAX_PSS_MIB=<n>` stop
@@ -331,6 +332,7 @@ fn run(archive: &std::path::Path) {
     let max_pss = env_num("VICTORY_STORE_PREFETCH_MAX_PSS_MIB", 9216);
     let idle = std::env::var("VICTORY_STORE_PREFETCH_IDLE").map_or(true, |v| v.trim() != "0");
     let miss_stop = env_num("VICTORY_STORE_PREFETCH_MISS_STOP", 256);
+    let ram_wait = Duration::from_secs(env_num("VICTORY_STORE_PREFETCH_RAM_WAIT_S", 20));
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for n in 0..threads {
@@ -344,15 +346,12 @@ fn run(archive: &std::path::Path) {
                     let idx = next.fetch_add(1, Relaxed);
                     let Some(entry) = entries.get(idx) else { break };
                     if idx % 32 == 0
-                        && should_stop(
-                            min_mib,
-                            max_pss,
-                            crate::host_os::memory_mib,
-                            crate::host_os::own_pss_mib,
-                            victory_core::arena::trim,
-                        )
+                        && let Some(stop) = check_budget(min_mib, max_pss, ram_wait)
                     {
-                        STOPPED.store(1, Relaxed);
+                        if STOPPED.swap(1, Relaxed) == 0 {
+                            // w208 stopped at entry 6 of 1361 and the log said only "stopped_low_memory".
+                            tracing::info!(?stop, at_entry = idx, "store prefetch: stopped, the rest of the book is imported on demand");
+                        }
                         break;
                     }
                     if let Some(hit) = prefetch_one(entry, containers)
@@ -384,8 +383,36 @@ fn over_pss(pss: Option<u64>, cap: u64) -> bool {
     cap != 0 && pss.is_some_and(|p| p >= cap)
 }
 
+/// Why the prefetch stops importing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stop {
+    /// `MemAvailable` fell below `VICTORY_STORE_PREFETCH_MIN_MIB`: it may recover.
+    LowRam { avail_mib: u64 },
+    /// Our own PSS stays over `VICTORY_STORE_PREFETCH_MAX_PSS_MIB` after a trim: the budget is spent.
+    Pss { pss_mib: u64 },
+}
+
 /// Stops prefetching once available host RAM drops below `min_mib` or our own PSS still meets
 /// `max_pss` after returning freed glibc/mimalloc pages via `trim`.
+pub(super) fn stop_reason(
+    min_mib: u64,
+    max_pss: u64,
+    mem: impl Fn() -> Option<(u64, u64)>,
+    pss: impl Fn() -> Option<u64>,
+    trim: impl FnOnce(),
+) -> Option<Stop> {
+    if let Some((avail_mib, _)) = mem().filter(|&(avail, _)| avail < min_mib) {
+        return Some(Stop::LowRam { avail_mib });
+    }
+    if over_pss(pss(), max_pss) {
+        trim();
+        let after = pss();
+        return over_pss(after, max_pss).then(|| Stop::Pss { pss_mib: after.unwrap_or(0) });
+    }
+    None
+}
+
+#[cfg(test)]
 fn should_stop(
     min_mib: u64,
     max_pss: u64,
@@ -393,14 +420,33 @@ fn should_stop(
     pss: impl Fn() -> Option<u64>,
     trim: impl FnOnce(),
 ) -> bool {
-    if mem().is_some_and(|(avail, _)| avail < min_mib) {
-        return true;
+    stop_reason(min_mib, max_pss, mem, pss, trim).is_some()
+}
+
+/// Whether a stop is final after `waited` of `ram_wait`: low RAM is waited out (the machine is
+/// shared with the user's other programs and a build; w208 gave up for good on the first
+/// look), a spent PSS budget never is.
+pub(super) fn waits_out(stop: Stop, waited: Duration, ram_wait: Duration) -> bool {
+    matches!(stop, Stop::LowRam { .. }) && waited < ram_wait
+}
+
+/// The budget check of one importer: `None` = go on, `Some` = stop (after waiting out low RAM
+/// for up to `ram_wait`, `VICTORY_STORE_PREFETCH_RAM_WAIT_S`, default 20, 0 = stop at once).
+fn check_budget(min_mib: u64, max_pss: u64, ram_wait: Duration) -> Option<Stop> {
+    let began = Instant::now();
+    loop {
+        let stop = stop_reason(
+            min_mib,
+            max_pss,
+            crate::host_os::memory_mib,
+            crate::host_os::own_pss_mib,
+            victory_core::arena::trim,
+        )?;
+        if !waits_out(stop, began.elapsed(), ram_wait) || STOPPED.load(Relaxed) != 0 {
+            return Some(stop);
+        }
+        std::thread::sleep(Duration::from_millis(500));
     }
-    if over_pss(pss(), max_pss) {
-        trim();
-        return over_pss(pss(), max_pss);
-    }
-    false
 }
 
 /// `Some(imported)` when the store was asked, `None` when it was not (no container, not graphics).

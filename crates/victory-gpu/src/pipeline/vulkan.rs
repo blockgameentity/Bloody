@@ -305,7 +305,10 @@ pub(crate) fn bind_for(
                         let complete = slot_job.completion();
                         build_async(slot_job, shaders, color, depth, topology, elements, dual, initial_lane, complete);
                     });
-                    if post_or_present || lighting_or_sky || (non_mesh && critical) || parts_ready {
+                    if parts_ready && !(post_or_present || lighting_or_sky) {
+                        // Only a link is left: its own lane, never behind an import (`Lane::Link`).
+                        super::async_make::submit_link(job);
+                    } else if post_or_present || lighting_or_sky || (non_mesh && critical) || parts_ready {
                         super::async_make::submit_front(job);
                     } else {
                         // Scored by class and size, and by how many draws the
@@ -409,6 +412,7 @@ fn build_async(
         id: super::waits::id_of(&slot),
         set_refused: { let s = Arc::clone(&slot); move || s.cell.set(None).is_ok() },
     };
+    let picked_up = std::time::Instant::now();
     let spirv_bytes = combined_spirv_len(&shaders);
     let is_mesh = shaders
         .iter()
@@ -425,6 +429,8 @@ fn build_async(
     {
         let priority = super::async_make::graphics_priority(class, spirv_bytes);
         let blocked = Arc::clone(&slot.blocked);
+        // Sizing it (the SPIR-V of every stage, from the cache) is work, not queue time.
+        super::waits::worked(super::waits::id_of(&slot), picked_up.elapsed());
         slot.set_running(false);
         super::async_make::submit_graphics(
             next_lane,
@@ -437,20 +443,22 @@ fn build_async(
         );
         return;
     }
-    let began = std::time::Instant::now();
     // One build at a time while the driver answers `VK_ERROR_UNKNOWN` (`driver_gate`).
     // Known hits get their own small gate while a storm lasts.
     let gate = super::driver_gate::enter(cheap);
     super::driver_retry::clear();
     let compile_began = std::time::Instant::now();
+    // A store hit makes its two shader parts at the same time (`par_parts`).
+    let parallel = super::par_parts::allow(cheap);
     let made = settle(&slot, topology, make(&shaders, &color, depth, topology, &elements, spirv_bytes, dual));
+    drop(parallel);
     drop(gate);
     let ok = made.is_some();
     if ok {
         // A compile that took seconds is not a cheap hit next run (`slow_list`).
         super::slow_list::note(&entry.format(), compile_began.elapsed());
     }
-    super::waits::worked(super::waits::id_of(&slot), began.elapsed());
+    super::waits::worked(super::waits::id_of(&slot), picked_up.elapsed());
     let mut complete = Some(complete);
     if !ok && made::retry_after_refusal(&slot, &shaders, || drop(complete.take())) {
         // Asked again by the first bind after the backoff (`Slot::begin`).

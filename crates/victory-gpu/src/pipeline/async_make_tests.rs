@@ -1,3 +1,7 @@
+use std::sync::atomic::AtomicU64;
+
+use parking_lot::Mutex;
+
 use super::*;
 use super::super::async_pool::background_should_wait;
 use super::super::async_queue::Queue;
@@ -104,6 +108,94 @@ fn big_compute_has_concurrent_workers() {
     ran.expect("second BigCompute job should run while first BigCompute worker is blocked");
 }
 
+/// A link whose parts exist runs while every worker of the fast lane is inside an import: it
+/// has its own lane (w208: 33 such links waited 13 ms median and 176 ms worst behind imports).
+#[test]
+fn a_link_runs_while_every_fast_worker_is_busy() {
+    let _serial = crate::test_serial::lock();
+    assert!(link_lane(), "VICTORY_LINK_LANE is on by default");
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(gate));
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let workers = Lane::FastGraphics.workers();
+    for _ in 0..workers {
+        let (gate, started_tx) = (Arc::clone(&gate), started_tx.clone());
+        submit_to(
+            Lane::FastGraphics,
+            Box::new(move || {
+                let _ = started_tx.send(());
+                let _ = gate.lock().recv();
+            }),
+        );
+    }
+    for _ in 0..workers {
+        started.recv_timeout(std::time::Duration::from_secs(5)).expect("every fast worker is in an import");
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    submit_link(Box::new(move || tx.send(()).expect("test receiver")));
+    let ran = rx.recv_timeout(std::time::Duration::from_secs(5));
+    for _ in 0..workers {
+        let _ = release.send(());
+    }
+    ran.expect("the link lane runs it while the fast lane is busy");
+    assert_eq!(Lane::Link.name(), "pipeline-link");
+    assert!(is_foreground(Lane::Link), "a waiting bind counts the link lane as busy work");
+}
+
+/// Cheap (store-hit) builds queued on a lane whose workers are all busy are taken by the idle
+/// workers of other lanes (`lane_borrow`), woken by the push that made the backlog.
+#[test]
+fn a_backed_up_lane_gets_its_cheap_jobs_taken_by_other_lanes() {
+    let _serial = crate::test_serial::lock();
+    // The borrowers' lanes are started (a lane's workers start with its first job).
+    let (up_tx, up) = std::sync::mpsc::channel();
+    for lane in [Lane::FastGraphics, Lane::Lighting] {
+        let up_tx = up_tx.clone();
+        submit_to(lane, Box::new(move || up_tx.send(()).expect("test receiver")));
+        up.recv_timeout(std::time::Duration::from_secs(5)).expect("the lane started");
+    }
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(gate));
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let workers = Lane::Graphics.workers();
+    for _ in 0..workers {
+        let (gate, started_tx) = (Arc::clone(&gate), started_tx.clone());
+        submit_to(
+            Lane::Graphics,
+            Box::new(move || {
+                let _ = started_tx.send(());
+                let _ = gate.lock().recv();
+            }),
+        );
+    }
+    for _ in 0..workers {
+        started.recv_timeout(std::time::Duration::from_secs(5)).expect("every graphics worker is busy");
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let jobs = super::super::lane_borrow::backlog_threshold() + 2;
+    for n in 0..jobs {
+        let tx = tx.clone();
+        submit_graphics(
+            Lane::Graphics,
+            1_000 + n,
+            Arc::new(AtomicU64::new(0)),
+            true,
+            Box::new(move || tx.send(n).expect("test receiver")),
+        );
+    }
+    let mut ran = Vec::new();
+    while ran.len() < jobs {
+        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(n) => ran.push(n),
+            Err(_) => break,
+        }
+    }
+    for _ in 0..workers {
+        let _ = release.send(());
+    }
+    assert_eq!(ran.len(), jobs, "the busy lane's cheap jobs ran on other lanes' workers: {ran:?}");
+}
+
 #[test]
 fn note_frame_ms_tracks_rolling_p99_and_warm_lane_executes() {
     let _serial = crate::test_serial::lock();
@@ -133,7 +225,8 @@ fn graphics_lane_routing_splits_fast_medium_and_giant_spirv() {
         + Lane::GiantGraphics.default_workers()
         + Lane::Compute.default_workers()
         + Lane::BigCompute.default_workers()
-        + Lane::GiantCompute.default_workers();
+        + Lane::GiantCompute.default_workers()
+        + Lane::Link.default_workers();
     assert!(fg_workers <= COMPILE_WORKER_CAP, "fg_workers={fg_workers} > {COMPILE_WORKER_CAP}");
     let sec = GraphicsClass::Secondary;
     let gb = GraphicsClass::GBuffer;

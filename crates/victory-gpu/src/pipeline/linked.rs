@@ -319,52 +319,56 @@ fn gather(
     let ps = shaders.iter().find(|s| s.stage == "pixel")?;
     let (pre_key, fragment_key) = shader_part_keys(shaders, shape, elements, dual)?;
     let keys = (pre_key.clone(), fragment_key.clone());
-    let (vertex_input, pre) = if let Some(ms) = shaders.iter().find(|s| s.stage == "mesh") {
-        // Mesh graphics pipelines have no vertex-input library (3-part GPL:
-        // pre-rasterization mesh + fragment shader + fragment output).
-        let pre = part_for(mode, &PRE, pre_key, || {
-            let translation = translation(ms, &[])?;
-            made(
-                "pre-rasterization",
-                ms.hash(),
-                parts::pre_raster_mesh(device, layout, ms.hash(), &translation),
-            )
-        })?;
-        (None, pre)
-    } else {
-        let vs = shaders.iter().find(|s| s.stage == "vertex")?;
-        let rects = shape.rects;
-        // The topology's class, as the whole pipeline names it (`vulkan::make`):
-        // a rectangle list is a triangle list into the stage that completes it.
-        let class = victory_vulkan::translate::topology(shape.vulkan).ok();
-        let vertex_input = part_for(mode, &VERTEX_INPUT, format!("{class:?}"), || {
-            made(
-                "vertex-input",
-                "",
-                library::vertex_input(device, class, cache!(device)).map(Part::bare),
-            )
-        })?;
-        let ints = super::vertex_layout::integer_inputs(elements);
-        let pre = part_for(mode,
-            &PRE,
-            pre_key,
-            || {
-                let translation = translation(vs, elements)?;
-                let named = format!("{} rects={rects} integer_inputs={ints:x}", vs.hash());
+    // The vertex-input and pre-rasterization parts, and apart from them the fragment part
+    // (`par_parts`: the two are made at the same time for a store hit).
+    let make_pre = || -> Option<(Option<Arc<Part>>, Arc<Part>)> {
+        Some(if let Some(ms) = shaders.iter().find(|s| s.stage == "mesh") {
+            // Mesh graphics pipelines have no vertex-input library (3-part GPL:
+            // pre-rasterization mesh + fragment shader + fragment output).
+            let pre = part_for(mode, &PRE, pre_key, || {
+                let translation = translation(ms, &[])?;
                 made(
                     "pre-rasterization",
-                    &named,
-                    parts::pre_raster(device, layout, vs.hash(), &translation, rects),
+                    ms.hash(),
+                    parts::pre_raster_mesh(device, layout, ms.hash(), &translation),
                 )
-            },
-        )?;
-        // The vertex input a list states is read off the shader (`dynamic`).
-        vs.set_inputs(&pre.inputs);
-        (Some(vertex_input), pre)
+            })?;
+            (None, pre)
+        } else {
+            let vs = shaders.iter().find(|s| s.stage == "vertex")?;
+            let rects = shape.rects;
+            // The topology's class, as the whole pipeline names it (`vulkan::make`):
+            // a rectangle list is a triangle list into the stage that completes it.
+            let class = victory_vulkan::translate::topology(shape.vulkan).ok();
+            let vertex_input = part_for(mode, &VERTEX_INPUT, format!("{class:?}"), || {
+                made(
+                    "vertex-input",
+                    "",
+                    library::vertex_input(device, class, cache!(device)).map(Part::bare),
+                )
+            })?;
+            let ints = super::vertex_layout::integer_inputs(elements);
+            let pre = part_for(mode,
+                &PRE,
+                pre_key,
+                || {
+                    let translation = translation(vs, elements)?;
+                    let named = format!("{} rects={rects} integer_inputs={ints:x}", vs.hash());
+                    made(
+                        "pre-rasterization",
+                        &named,
+                        parts::pre_raster(device, layout, vs.hash(), &translation, rects),
+                    )
+                },
+            )?;
+            // The vertex input a list states is read off the shader (`dynamic`).
+            vs.set_inputs(&pre.inputs);
+            (Some(vertex_input), pre)
+        })
     };
     // The dual-source variant is another module (`super::dual_source`), so another part;
     // every other pixel shader keeps the plain hash as its key.
-    let fragment = part_for(mode, &FRAGMENT, fragment_key, || {
+    let make_fragment = || part_for(mode, &FRAGMENT, fragment_key, || {
         let mut translation = translation(ps, &[])?;
         if let Some(spirv) = super::quad_mask::pixel(ps, &translation.spirv) {
             translation.spirv = spirv;
@@ -380,7 +384,16 @@ fn gather(
             ps.hash(),
             parts::fragment(device, layout, ps.hash(), &translation),
         )
-    })?;
+    });
+    let (made_pre, made_fragment) = if mode == Mode::Make && super::par_parts::allowed() {
+        super::par_parts::both(make_pre, make_fragment)
+    } else {
+        let pre = make_pre();
+        let fragment = pre.as_ref().and_then(|_| make_fragment());
+        (pre, fragment)
+    };
+    let (vertex_input, pre) = made_pre?;
+    let fragment = made_fragment?;
     // Its outputs against this pipeline's attachment formats (`super::output_kinds`); the
     // dual-source variant's `mrt1` blends into target 0, not target 1.
     if !dual {

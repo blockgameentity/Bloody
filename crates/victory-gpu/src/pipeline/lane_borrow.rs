@@ -10,7 +10,7 @@
 //! every worker has been inside one job for `VICTORY_LANE_BORROW_MS`
 //! (default 250, was 1000: `b14`'s 60 borrows came too late) is *stuck*; an idle worker of another foreground lane
 //! ([`is_borrower`]: not `GiantCompute`, whose workers hold giant permits,
-//! nor `Background`/`Warm`, which run at idle priority) looks every [`POLL`]
+//! nor `Background`/`Warm`, which run at idle priority) looks every [`poll`]
 //! and takes the best-scored *cheap* job of a stuck graphics lane
 //! ([`donors_for`]) -- one whose pipeline is in the warm book
 //! (`super::known_hot`), so it is a driver cache hit and costs milliseconds.
@@ -27,8 +27,46 @@ use std::time::Duration;
 
 use super::async_make::Lane;
 
-/// How often an idle borrower looks at the other lanes.
-pub(super) const POLL: Duration = Duration::from_millis(200);
+/// How often an idle borrower looks at the other lanes: `VICTORY_LANE_BORROW_POLL_MS`
+/// (default 50; it was a fixed 200). w208: the queue of imports that other lanes' idle workers
+/// could have taken had a p90 of 252 ms, about one poll; a push that backs a lane up now
+/// wakes them at once as well ([`should_nudge`]).
+pub(super) fn poll() -> Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    Duration::from_millis(*MS.get_or_init(|| {
+        std::env::var("VICTORY_LANE_BORROW_POLL_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&ms| ms > 0)
+            .unwrap_or(50)
+    }))
+}
+
+/// `VICTORY_LANE_BORROW_NUDGE=0` turns the immediate wake of idle borrowers off (they wait
+/// out their poll, as before).
+fn nudge_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_LANE_BORROW_NUDGE").is_some_and(|v| v == "0"))
+}
+
+/// Whether a push that leaves `cheap_queued` cheap jobs on a lane should wake the idle workers
+/// of the other lanes now: borrowing is on, nudging is on and the lane is backlogged.
+pub(super) fn should_nudge(cheap_queued: usize) -> bool {
+    enabled() && nudge_enabled() && backlogged(cheap_queued, backlog_threshold())
+}
+
+/// The lanes whose idle workers a backlog on `donor` wakes.
+pub(super) fn nudge_targets(donor: Lane) -> impl Iterator<Item = Lane> {
+    const LANES: [Lane; 6] = [
+        Lane::FastGraphics,
+        Lane::Lighting,
+        Lane::Graphics,
+        Lane::GiantGraphics,
+        Lane::Compute,
+        Lane::BigCompute,
+    ];
+    LANES.into_iter().filter(move |&l| l != donor && is_borrower(l))
+}
 
 /// The graphics lanes whose cheap jobs may be borrowed.
 const DONORS: [Lane; 4] = [
@@ -105,7 +143,7 @@ pub(super) fn now_ms() -> u64 {
 }
 
 /// Per lane, per worker: when its current job started ([`now_ms`]), 0 = idle.
-static BOARD: [OnceLock<Box<[AtomicU64]>>; 9] = [const { OnceLock::new() }; 9];
+static BOARD: [OnceLock<Box<[AtomicU64]>>; 10] = [const { OnceLock::new() }; 10];
 
 /// Makes `lane`'s row of the board for `workers` workers.
 pub(super) fn board(lane: Lane, workers: usize) {
@@ -158,7 +196,7 @@ impl Drop for Busy {
 }
 
 static BORROWED: AtomicU64 = AtomicU64::new(0);
-static BY_DONOR: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static BY_DONOR: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("lane_borrow.borrowed".to_owned(), BORROWED.load(Relaxed)));

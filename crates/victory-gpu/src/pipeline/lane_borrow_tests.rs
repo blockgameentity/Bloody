@@ -67,6 +67,25 @@ fn borrowers_are_foreground_lanes_without_permits_and_never_their_own_donor() {
 }
 
 #[test]
+fn a_backlog_wakes_the_idle_borrowers_of_the_other_lanes_only() {
+    assert!(!should_nudge(backlog_threshold() - 1), "below the backlog nobody is woken");
+    assert!(should_nudge(backlog_threshold()), "at the backlog the other lanes look now");
+    for donor in DONORS {
+        let woken: Vec<Lane> = nudge_targets(donor).collect();
+        assert!(!woken.contains(&donor), "{donor:?} is not woken by its own backlog");
+        assert!(woken.iter().all(|&l| is_borrower(l)), "{woken:?}");
+        assert!(woken.contains(&Lane::Compute) && woken.contains(&Lane::BigCompute), "compute lanes borrow too");
+    }
+    assert!(!nudge_targets(Lane::Graphics).any(|l| l == Lane::Link), "the link lane never takes imports");
+    assert!(!is_borrower(Lane::Link));
+}
+
+#[test]
+fn the_poll_is_short_by_default() {
+    assert_eq!(poll(), Duration::from_millis(50), "was 200 ms before w208");
+}
+
+#[test]
 fn a_busy_mark_is_set_while_a_job_runs_and_cleared_after() {
     let _serial = crate::test_serial::lock();
     board(Lane::Lighting, 2);

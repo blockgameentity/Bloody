@@ -20,7 +20,7 @@ pub(super) struct Pool {
     pub(super) ready: Condvar,
 }
 
-static POOLS: [OnceLock<&'static Pool>; 9] = [const { OnceLock::new() }; 9];
+static POOLS: [OnceLock<&'static Pool>; 10] = [const { OnceLock::new() }; 10];
 
 /// `lane`'s pool, its workers started on first use.
 pub(super) fn pool(lane: Lane) -> &'static Pool {
@@ -108,6 +108,16 @@ fn borrow(lane: Lane) -> Option<Job> {
     None
 }
 
+/// Wakes the idle workers of the lanes that may borrow from `donor`, whose queue just backed up
+/// (`lane_borrow::should_nudge`): they look at once instead of at their next poll.
+pub(super) fn nudge_borrowers(donor: Lane) {
+    for lane in lane_borrow::nudge_targets(donor) {
+        if let Some(pool) = existing(lane) {
+            pool.ready.notify_one();
+        }
+    }
+}
+
 fn start(lane: Lane) -> &'static Pool {
     let compute_lane = matches!(lane, Lane::Compute | Lane::BigCompute | Lane::GiantCompute);
     // Compute lanes hold ~1000 primed pipelines nobody has bound yet: a bind
@@ -179,11 +189,10 @@ fn start(lane: Lane) -> &'static Pool {
                                 continue;
                             }
                             // Idle: look at the other lanes now and then (`lane_borrow`).
-                            if pool
-                                .ready
-                                .wait_for(&mut queue, lane_borrow::POLL)
-                                .timed_out()
-                                && queue.len() == 0
+                            // A wake with nothing queued here is a nudge from a backed-up
+                            // lane (`nudge_borrowers`) as much as a timeout: look either way.
+                            pool.ready.wait_for(&mut queue, lane_borrow::poll());
+                            if queue.len() == 0
                                 && let Some(job) = MutexGuard::unlocked(&mut queue, || borrow(lane))
                             {
                                 borrowed_last = true;
