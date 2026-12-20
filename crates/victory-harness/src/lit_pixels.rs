@@ -12,6 +12,8 @@ pub(super) struct Pixels {
     width: usize,
     widest: usize,
     wide_rows: usize,
+    skin: usize,
+    hair: usize,
     material: usize,
     dark: usize,
 }
@@ -22,6 +24,7 @@ impl Pixels {
         for (x, pixel) in gb.chunks_exact(4).enumerate() {
             let id = pixel[3] & 31;
             skin += usize::from(id == 29);
+            self.hair += usize::from(id == 6);
             if id != 0 {
                 self.material += 1;
                 if let Some(rgb) = lit {
@@ -29,6 +32,7 @@ impl Pixels {
                 }
             }
         }
+        self.skin += skin;
         self.widest = self.widest.max(skin);
         self.wide_rows += usize::from(skin * 4 > self.width * 3);
     }
@@ -44,6 +48,7 @@ impl Pixels {
         if self.wide_rows > 0 {
             text.push_str(&format!(" WIDE-SKIN {} rows", self.wide_rows));
         }
+        text.push_str(&format!(" | hair {} px, skin {} px", self.hair, self.skin));
         if let (Some(pass), Some(pct)) = (self.lit, self.dark_pct()) {
             text.push_str(&format!(" | #{pass} dark on material {pct:.1}%"));
             if pct >= 90.0 {
@@ -56,6 +61,7 @@ impl Pixels {
     pub(super) fn json(&self) -> serde_json::Value {
         serde_json::json!({"gbuffer_pass":self.gb, "lit_pass":self.lit, "width":self.width,
             "max_skin_pixels_per_row":self.widest, "wide_skin_rows":self.wide_rows,
+            "hair_pixels":self.hair, "skin_pixels":self.skin,
             "material_pixels":self.material, "dark_material_pct":self.dark_pct()})
     }
 }
@@ -116,6 +122,17 @@ pub(super) fn measure(dir: &Path, rows: &[Row]) -> Option<Pixels> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn counts_hair_and_skin_across_rows_without_lighting_or_material_flags() {
+        let mut p = Pixels { width: 3, ..Default::default() };
+        p.row(&[0, 0, 0, 6, 0, 0, 0, 134, 6, 6, 6, 0], None);
+        p.row(&[0, 0, 0, 157, 0, 0, 0, 29, 0, 0, 0, 38], None);
+        assert_eq!(p.json()["hair_pixels"], 3);
+        assert_eq!(p.json()["skin_pixels"], 2);
+        assert!(p.line().contains("hair 3 px, skin 2 px"));
+        assert_eq!(p.material, 5);
+    }
+
     #[test]
     fn counts_tagged_skin_and_ignores_sky_and_hdr_alpha() {
         let mut p = Pixels {
