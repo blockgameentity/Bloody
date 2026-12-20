@@ -31,6 +31,9 @@ pub enum Cat {
     Sleep,
     /// Blocked, and no waker was seen.
     WaitUnknown,
+    /// Parked in the fault handler while a service thread answered: the family is the answer's kind (`fault.vram_tile.*`)
+    /// or, for the stretches the service thread spent in a span of its own, that span (`fault.svc.*`).
+    Fault(u16),
 }
 
 #[derive(Default, Debug)]
@@ -48,6 +51,8 @@ pub struct FramePath {
     pub title: HashMap<(usize, u64), [u64; 4]>,
     /// `(thread, import family)` -> calls on the path (an apportioned run's calls scaled by the part of it that fell on the path).
     pub hle_calls: HashMap<(usize, u16), f64>,
+    /// `(thread, answer family)` -> fault waits on the path.
+    pub faults: HashMap<(usize, u16), u64>,
     pub jumps: usize,
 }
 
@@ -84,6 +89,14 @@ impl Walker<'_> {
             match w.kind {
                 WaitKind::Sleep | WaitKind::TimedOut => {
                     out.add(th, Cat::Sleep, begin, w.end, w.site);
+                    (t, ctx) = (begin, w.site);
+                }
+                WaitKind::Fault(fam) => {
+                    let waker = w.waker.filter(|_| w.signal_ns != 0);
+                    let s = if waker.is_some() { w.signal_ns.clamp(begin, w.end) } else { w.end };
+                    out.add(th, Cat::Wake, s, w.end, w.site);
+                    self.service(&mut out, th, waker, begin, s, fam, w.site);
+                    *out.faults.entry((th, fam)).or_default() += 1;
                     (t, ctx) = (begin, w.site);
                 }
                 WaitKind::Object => match w.waker.filter(|_| w.signal_ns != 0) {
@@ -212,7 +225,7 @@ impl FramePath {
         self.add_ns(th, cat, b.saturating_sub(a), site);
     }
 
-    fn add_ns(&mut self, th: usize, cat: Cat, ns: u64, site: u64) {
+    pub(super) fn add_ns(&mut self, th: usize, cat: Cat, ns: u64, site: u64) {
         if ns > 0 {
             *self.by.entry((th, cat)).or_default() += ns;
             *self.seg.entry((th, cat, site)).or_default() += ns;

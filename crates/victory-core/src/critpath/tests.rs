@@ -1,5 +1,5 @@
 use super::*;
-use crate::critpath::event::{Kind, wait_flags};
+use crate::critpath::event::{Kind, unpack_site, wait_flags};
 
 /// Tests share one process-wide recorder only when run in one process; nextest gives each its own.
 fn started() -> PathBuf {
@@ -170,4 +170,28 @@ fn nested_exact_spans_keep_their_own_scheduler_readings() {
     let inner_ev = th.events.iter().find(|e| e.b == 311).unwrap();
     assert_eq!(outer_ev.flags & span_flags::CPU, inner_ev.flags & span_flags::CPU);
     assert!(inner_ev.a >= outer_ev.a && inner_ev.t <= outer_ev.t);
+}
+
+#[test]
+fn a_fault_wait_names_its_family_the_faulting_instruction_and_the_service_thread() {
+    let path = started();
+    register_image(0x7000_0000, 0x100_0000, "title");
+    let b = wait_begin();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    // The service thread's stamp sits inside the wait.
+    fault_end(b, 321, 0x7000_1234, Stamp { ns: now_ns(), tid: 9, fence: false }, true);
+    // A fault that never began (the recorder was off when it parked) writes nothing.
+    fault_end(0, 321, 0x7000_1234, Stamp::default(), true);
+    flush();
+    let trace = file::parse(&std::fs::read(&path).unwrap()).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let th = trace.threads.iter().find(|t| !t.events.is_empty()).unwrap();
+    let waits: Vec<&Event> = th.events.iter().filter(|e| e.kind() == Some(Kind::Wait)).collect();
+    assert_eq!(waits.len(), 1);
+    let w = waits[0];
+    assert_eq!((w.b, w.x, w.e), (321, 9, 1));
+    assert_ne!(w.flags & wait_flags::FAULT, 0);
+    assert_eq!(w.flags & wait_flags::FENCE, 0);
+    assert!(w.c >= w.a && w.c <= w.t, "the answer's stamp lies inside the park");
+    assert_eq!(unpack_site(w.d as u32), (0, 0x1234));
 }

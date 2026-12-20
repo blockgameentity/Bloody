@@ -38,7 +38,7 @@ impl Fam {
         if critpath::on() { critpath::span(self.id()) } else { critpath::span(0) }
     }
 
-    fn id(&self) -> u16 {
+    pub(crate) fn id(&self) -> u16 {
         match self.id.load(Acquire) {
             0 => self.assign(),
             id => id,

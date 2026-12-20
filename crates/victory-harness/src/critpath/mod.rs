@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use victory_core::critpath::file::{self, Trace};
 
+mod fault;
 mod model;
 mod render;
 mod split;

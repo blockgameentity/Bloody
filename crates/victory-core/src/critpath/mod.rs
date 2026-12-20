@@ -443,6 +443,19 @@ fn wait_checkpoint(begin: u64, end: u64) {
     }
 }
 
+/// A fault wait ended (`wait_flags::FAULT`): the title thread was parked in the SIGSEGV handler from `begin`
+/// ([`wait_begin`]) until a service thread answered; `family` names the kind of answer, `rip` is the faulting
+/// instruction, `answer` the stamp the service thread took when it answered.
+///
+/// Reached from a signal handler on the faulting thread. That is sound here because the fault is synchronous:
+/// the recorder itself never touches title memory, so the handler cannot have interrupted it (no half-written
+/// ring slot, burst or registration), and it allocates only on this thread's first event.
+pub fn fault_end(begin: u64, family: u16, rip: u64, answer: Stamp, ok: bool) {
+    if begin != 0 {
+        wait_end(begin, u64::from(family), u64::from(hle::site_of(rip)), answer, u32::from(ok), event::wait_flags::FAULT);
+    }
+}
+
 /// A blocking wait ended: `signal` is the stamp of the signal that satisfied it (ignored for a timeout).
 pub fn wait_end(begin: u64, handle: u64, site: u64, signal: Stamp, result: u32, mut flags: u8) {
     if begin == 0 {

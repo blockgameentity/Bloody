@@ -23,6 +23,10 @@
 //! **Fast ban.** A tile the CPU faults on within `VICTORY_VRAM_PROMOTE_FAST_BAN_FRAMES` (8) frames of its making is
 //! a page the title writes as it goes: `FaultCooldown` bans it at that first fault (zero strikes allowed) instead of
 //! after the fourth. The title's thread stalls for the fault service once per such page, not four times.
+//!
+//! **Without hot-first (2026-12-20).** The fast ban alone no longer needs `VICTORY_VRAM_PROMOTE_HOT=1`: `VICTORY_VRAM_FAULT_FAST_BAN`
+//! (default on, `=0` = only with HOT, the old rule) bans a page the CPU faults within the fast-ban age whatever chose its tile.
+//! The quarantine stays HOT-only.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -72,9 +76,21 @@ fn fast_ban_frames() -> u64 {
     *N.get_or_init(|| std::env::var("VICTORY_VRAM_PROMOTE_FAST_BAN_FRAMES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8))
 }
 
+/// Whether the fast ban acts without hot-first promotion (`VICTORY_VRAM_FAULT_FAST_BAN`, default on, `=0` = only with
+/// `VICTORY_VRAM_PROMOTE_HOT=1`, the behaviour before 2026-12-20).
+///
+/// w208 ran without hot-first promotion: `vram_tiles.hot.quarantine.fast_banned` 0, 2,171 demote answers of ~4.3 ms each
+/// (`docs/status/fault-path-2026-12-20.md`), `promoted` 29.9k against `demoted` 12.5k. The fast ban is a rule about the
+/// *fault* (the CPU wrote a page of ours within a few frames of its making), not about how the tile was chosen, so it
+/// needs neither the heat census nor the quarantine.
+fn ban_without_hot() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VRAM_FAULT_FAST_BAN").map_or(true, |v| v.trim() != "0"))
+}
+
 /// Whether a CPU fault on a tile of this age (frames) bans its page for good.
 pub(crate) fn fast_ban(age: u64) -> bool {
-    let ban = super::enabled() && age < fast_ban_frames();
+    let ban = (super::enabled() || ban_without_hot()) && age < fast_ban_frames();
     if ban {
         FAST_BANNED.fetch_add(1, Relaxed);
     }

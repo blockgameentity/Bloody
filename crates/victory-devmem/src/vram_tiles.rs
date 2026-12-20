@@ -193,7 +193,7 @@ pub struct TileRegistry<T> {
     /// Tiles a CPU snapshot flipped to `PROT_READ` since the last rearm (see `vram_tiles_light.rs`).
     exposed: BTreeSet<PageKey>,
     /// `prot_none` flips since the last publish, while only those changed (`snapshot_map_light`).
-    pn_log: std::cell::RefCell<Vec<(u64, bool)>>,
+    pn_log: std::cell::RefCell<light::Log>,
     light_ok: std::cell::Cell<bool>,
     excluded_vas: BTreeSet<u64>,
     freed_vas: BTreeSet<u64>,
@@ -210,9 +210,8 @@ impl<T> Default for TileRegistry<T> {
             pending_vas: BTreeSet::new(), host_pages: BTreeSet::new(), host_bound: BTreeMap::new(),
             host_cooldowns: BTreeMap::new(), cpu_struck: BTreeSet::new(), view_rejected: BTreeSet::new(), seam_keys: BTreeSet::new(),
             next_cooldown_frame: u64::MAX, exposed: BTreeSet::new(),
-            pn_log: std::cell::RefCell::new(Vec::new()), light_ok: std::cell::Cell::new(false),
-            excluded_vas: BTreeSet::new(),
-            freed_vas: BTreeSet::new(), lost_vas: BTreeSet::new(),
+            pn_log: std::cell::RefCell::default(), light_ok: std::cell::Cell::new(false),
+            excluded_vas: BTreeSet::new(), freed_vas: BTreeSet::new(), lost_vas: BTreeSet::new(),
             tick: 0, placed_tiles: 0, cpu_demotions: 0,
         }
     }
@@ -359,7 +358,7 @@ impl<T> TileRegistry<T> {
             for &va in &e.aliases {
                 if self.va_to_page.get(&va) == Some(&key) {
                     if prot_none { self.pn_vas.insert(va); } else { self.pn_vas.remove(&va); }
-                    if self.light_ok.get() { self.pn_log.borrow_mut().push((va, prot_none)); }
+                    if self.light_ok.get() { self.pn_log.borrow_mut().pn.push((va, prot_none)); }
                 }
             }
             return true;
@@ -456,13 +455,11 @@ impl<T> TileRegistry<T> {
 
     /// Demotes `key` out of the live tile registry, returning its entry and all live alias VAs.
     pub fn demote_page(
-        &mut self,
-        key: PageKey,
-        mark_host: bool,
-        lost: bool,
+        &mut self, key: PageKey, mark_host: bool, lost: bool,
     ) -> Option<(TileEntry<T>, Vec<u64>)> {
         let entry = self.tiles.remove(&key)?;
-        self.light_ok.set(false);
+        let light = self.light_ok.get() && !entry.pending && light::demote_enabled();
+        self.light_ok.set(light);
         self.exposed.remove(&key);
         let aliases: Vec<u64> = entry.aliases.iter().copied().collect();
         for &va in &aliases {
@@ -470,6 +467,7 @@ impl<T> TileRegistry<T> {
                 self.va_to_page.remove(&va);
                 self.pn_vas.remove(&va);
                 self.pending_vas.remove(&va);
+                if light { self.pn_log.borrow_mut().gone.push(va); }
             }
             if lost {
                 self.lost_vas.insert(va);

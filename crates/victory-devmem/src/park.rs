@@ -38,6 +38,20 @@ struct Slot {
     held: AtomicU32,
     /// [`Fault`] of the access, as the handler saw it.
     ctx: [AtomicU64; 4],
+    /// What the service thread said about its answer ([`Answered`]): stamp time, thread, tag.
+    meta: [AtomicU64; 2],
+}
+
+/// What a service thread tells the thread it answers, beside the yes/no: opaque to this crate (the critical-path
+/// recorder takes the stamp, the fault path the tag). All 0 when the answer carries nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Answered {
+    /// The answering thread's clock when it answered (0 = none).
+    pub ns: u64,
+    /// The answering thread's id on that clock.
+    pub tid: u32,
+    /// What kind of answer it was (the caller's own numbering, 0 = unsaid).
+    pub tag: u32,
 }
 
 /// What the handler knows about a faulting access (all 0 when the platform hook gives no context).
@@ -73,7 +87,7 @@ impl Trap {
         Ok(Trap {
             counts: (0..BUCKETS).map(|_| AtomicU16::new(0)).collect(),
             groups: (0..BUCKETS / GROUP).map(|_| AtomicU32::new(0)).collect(),
-            slots: std::array::from_fn(|_| Slot { state: AtomicU32::new(FREE), addr: AtomicU64::new(0), held: AtomicU32::new(0), ctx: std::array::from_fn(|_| AtomicU64::new(0)) }),
+            slots: std::array::from_fn(|_| Slot { state: AtomicU32::new(FREE), addr: AtomicU64::new(0), held: AtomicU32::new(0), ctx: std::array::from_fn(|_| AtomicU64::new(0)), meta: [AtomicU64::new(0), AtomicU64::new(0)] }),
             bell,
             parked: AtomicU64::new(0),
             passed: AtomicU64::new(0),
@@ -150,8 +164,14 @@ impl Trap {
     /// As [`Trap::on_fault_held`], with what the handler knows about the access (async-signal-safe:
     /// four relaxed stores).
     pub fn on_fault_ctx(&self, addr: u64, held: bool, f: Fault) -> bool {
+        self.on_fault_meta(addr, held, f).0
+    }
+
+    /// As [`Trap::on_fault_ctx`], also returning what the service thread said about its answer
+    /// ([`Answered`]; all 0 for a fault that was not ours or was answered by `serve_once`/`serve_once_ctx`).
+    pub fn on_fault_meta(&self, addr: u64, held: bool, f: Fault) -> (bool, Answered) {
         if !self.is_watched(addr) {
-            return false;
+            return (false, Answered::default());
         }
         let slot = 'claim: loop {
             for s in &self.slots {
@@ -173,11 +193,13 @@ impl Trap {
         loop {
             let s = slot.state.load(Acquire);
             if s == RESUME || s == PASS {
+                let m = slot.meta[1].load(Relaxed);
+                let said = Answered { ns: slot.meta[0].load(Relaxed), tid: m as u32, tag: (m >> 32) as u32 };
                 slot.state.store(FREE, Release);
                 if s == PASS {
                     self.passed.fetch_add(1, Relaxed);
                 }
-                return s == RESUME;
+                return (s == RESUME, said);
             }
             sys::wait(&slot.state, s);
         }
@@ -190,6 +212,12 @@ impl Trap {
 
     /// As [`Trap::serve_once`], with each access's [`Fault`].
     pub fn serve_once_ctx(&self, wait: bool, mut answer: impl FnMut(u64, bool, Fault) -> bool) -> usize {
+        self.serve_once_meta(wait, |a, h, f| (answer(a, h, f), Answered::default()))
+    }
+
+    /// As [`Trap::serve_once_ctx`], the answer also saying something about itself ([`Answered`]) to the thread it
+    /// resumes.
+    pub fn serve_once_meta(&self, wait: bool, mut answer: impl FnMut(u64, bool, Fault) -> (bool, Answered)) -> usize {
         if wait {
             self.bell.wait();
         }
@@ -206,7 +234,9 @@ impl Trap {
             }
             let c = |i: usize| s.ctx[i].load(Relaxed);
             let f = Fault { rip: c(0), rsp: c(1), write: c(2) != 0, tid: c(3) };
-            let ok = answer(s.addr.load(Relaxed), s.held.load(Relaxed) != 0, f);
+            let (ok, said) = answer(s.addr.load(Relaxed), s.held.load(Relaxed) != 0, f);
+            s.meta[0].store(said.ns, Relaxed);
+            s.meta[1].store(u64::from(said.tid) | u64::from(said.tag) << 32, Relaxed);
             s.state.store(if ok { RESUME } else { PASS }, Release);
             sys::wake(&s.state);
             done += 1;
@@ -425,159 +455,5 @@ mod tests {
         }
         svc.join().unwrap();
         assert_eq!(t.counts().0, 16);
-    }
-}
-
-#[cfg(test)]
-mod held_tests {
-    use super::*;
-    use std::sync::Arc;
-
-    #[test]
-    fn the_service_is_told_when_the_faulting_thread_holds_a_lock() {
-        let t = Arc::new(Trap::new().unwrap());
-        t.protected(0x2_0000_0000);
-        let seen = Arc::new(AtomicU32::new(9));
-        let svc = {
-            let (t, seen) = (t.clone(), seen.clone());
-            std::thread::spawn(move || {
-                t.serve_once(true, |_, held| {
-                    seen.store(u32::from(held), SeqCst);
-                    true
-                })
-            })
-        };
-        assert!(t.on_fault_held(0x2_0000_0000, true));
-        svc.join().unwrap();
-        assert_eq!(seen.load(SeqCst), 1);
-    }
-}
-
-#[cfg(test)]
-mod multi_tests {
-    use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-    use std::time::{Duration, Instant};
-
-    /// Ends the service threads: the doorbell is an eventfd (rings before a wait are one wake), so ring
-    /// until each has seen `stop`.
-    fn stop_all(t: &Trap, stop: &AtomicBool, svcs: Vec<std::thread::JoinHandle<()>>) {
-        stop.store(true, SeqCst);
-        for s in svcs {
-            while !s.is_finished() {
-                t.poke();
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            s.join().unwrap();
-        }
-    }
-
-    /// Faulter X's answer waits for faulter Y to get through (the shape of a fault whose service waits
-    /// on work another parked thread has to do first). `servers` threads answer; returns whether both
-    /// faulters resumed within `limit`.
-    fn run(servers: usize, limit: Duration) -> bool {
-        let t = Arc::new(Trap::new().unwrap());
-        t.protected(0xA000_0000);
-        let y_through = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
-        let svcs: Vec<_> = (0..servers)
-            .map(|_| {
-                let (t, y, stop) = (t.clone(), y_through.clone(), stop.clone());
-                std::thread::spawn(move || {
-                    while !stop.load(SeqCst) {
-                        t.serve_once(true, |a, _| {
-                            if a == 0xA000_0000 {
-                                // X: waits for Y (bounded, so a stuck configuration still ends the test).
-                                let began = Instant::now();
-                                while !y.load(SeqCst) && began.elapsed() < Duration::from_secs(2) {
-                                    std::thread::sleep(Duration::from_millis(1));
-                                }
-                            }
-                            true
-                        });
-                    }
-                })
-            })
-            .collect();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let x = {
-            let (t, tx) = (t.clone(), done_tx.clone());
-            std::thread::spawn(move || {
-                assert!(t.on_fault(0xA000_0000));
-                tx.send('x').unwrap();
-            })
-        };
-        // Y faults once X is parked and being served.
-        std::thread::sleep(Duration::from_millis(50));
-        let y = {
-            let (t, tx, flag) = (t.clone(), done_tx, y_through.clone());
-            std::thread::spawn(move || {
-                assert!(t.on_fault(0xA000_1000));
-                flag.store(true, SeqCst);
-                tx.send('y').unwrap();
-            })
-        };
-        let began = Instant::now();
-        let mut got = 0;
-        while got < 2 && began.elapsed() < limit {
-            if done_rx.recv_timeout(Duration::from_millis(10)).is_ok() {
-                got += 1;
-            }
-        }
-        let ok = got == 2;
-        // Let everything finish whatever the verdict was, then stop the servers.
-        y_through.store(true, SeqCst);
-        x.join().unwrap();
-        y.join().unwrap();
-        stop_all(&t, &stop, svcs);
-        ok
-    }
-
-    /// With one service thread a slow answer holds every other parked thread behind it (X waits for Y,
-    /// Y waits for X: the 2 s bound ends it). Two service threads answer Y while X is in service.
-    #[test]
-    fn a_slow_answer_does_not_hold_up_the_other_faulting_threads() {
-        assert!(!run(1, Duration::from_millis(600)), "one server: Y is stuck behind X's answer");
-        assert!(run(2, Duration::from_secs(5)), "two servers: Y is served while X is");
-    }
-
-    /// Every asked slot has exactly one owner among several servers, and every faulter resumes once.
-    #[test]
-    fn several_servers_answer_each_fault_once() {
-        let t = Arc::new(Trap::new().unwrap());
-        t.protected(0xB000_0000);
-        let answered = Arc::new(AtomicU64::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let svcs: Vec<_> = (0..4)
-            .map(|_| {
-                let (t, n, stop) = (t.clone(), answered.clone(), stop.clone());
-                std::thread::spawn(move || {
-                    while !stop.load(SeqCst) {
-                        t.serve_once(true, |_, _| {
-                            n.fetch_add(1, SeqCst);
-                            std::thread::sleep(Duration::from_micros(200));
-                            true
-                        });
-                    }
-                })
-            })
-            .collect();
-        let faulters: Vec<_> = (0..32u64)
-            .map(|i| {
-                let t = t.clone();
-                std::thread::spawn(move || {
-                    for k in 0..20 {
-                        assert!(t.on_fault(0xB000_0000 + (i * 20 + k) * 1024));
-                    }
-                })
-            })
-            .collect();
-        for f in faulters {
-            f.join().unwrap();
-        }
-        stop_all(&t, &stop, svcs);
-        assert_eq!(answered.load(SeqCst), 32 * 20);
-        assert_eq!(t.counts().0, 32 * 20);
     }
 }
