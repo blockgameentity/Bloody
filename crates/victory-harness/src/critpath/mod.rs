@@ -14,12 +14,14 @@ use victory_core::critpath::file::{self, Trace};
 mod fault;
 mod model;
 mod render;
+mod spins;
 mod split;
 #[cfg(test)]
 mod tests;
 mod walk;
 
 pub use model::Model;
+pub use spins::SpinWho;
 pub use walk::{FramePath, Walker};
 
 /// What to analyze.

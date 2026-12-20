@@ -3,8 +3,10 @@
 
 use std::collections::HashMap;
 
-use victory_core::critpath::event::{Kind, NO_THREAD, span_flags, wait_flags};
+use victory_core::critpath::event::{Kind, NO_THREAD, span_flags, value_flags, wait_flags};
 use victory_core::critpath::file::Trace;
+
+use super::spins::{SpinInfo, SpinStats, ValueWrite};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum WaitKind {
@@ -14,6 +16,8 @@ pub enum WaitKind {
     Sleep,
     /// Parked in the fault handler until a service thread answered (`wait_flags::FAULT`); the family names the answer.
     Fault(u16),
+    /// The title polled a counter with `Sleep(0)` until it reached a target (`spins`).
+    Spin,
 }
 
 #[derive(Clone, Debug)]
@@ -26,6 +30,8 @@ pub struct Wait {
     /// The waker's thread, as an index into [`Model::threads`].
     pub waker: Option<usize>,
     pub fence: bool,
+    /// For a [`WaitKind::Spin`]: what it polled and who ended it.
+    pub spin: Option<SpinInfo>,
 }
 
 /// A stretch of one thread's running time: inside one exact span (`exact`), or title code with some
@@ -76,6 +82,7 @@ pub struct Model {
     pub events: usize,
     /// Names of the loaded images the trace registered (index = the call sites' image index; 0 is the title's).
     pub images: Vec<String>,
+    pub spin_stats: SpinStats,
 }
 
 struct SpanRec {
@@ -94,7 +101,8 @@ impl Model {
     pub fn build(trace: &Trace) -> Model {
         let by_tid: HashMap<u16, usize> = trace.threads.iter().enumerate().map(|(i, t)| (t.tid, i)).collect();
         let families: HashMap<u16, String> = trace.families.iter().cloned().collect();
-        let mut model = Model { threads: Vec::new(), families, presents: Vec::new(), lost: trace.lost(), events: trace.event_count(), images: trace.images.iter().map(|i| i.name.clone()).collect() };
+        let mut model = Model { threads: Vec::new(), families, presents: Vec::new(), lost: trace.lost(), events: trace.event_count(), images: trace.images.iter().map(|i| i.name.clone()).collect(), spin_stats: SpinStats::default() };
+        let mut writes: Vec<ValueWrite> = Vec::new();
         let is_family = |model: &Model, id: u16, name: &str| model.families.get(&id).is_some_and(|n| n == name);
         for t in &trace.threads {
             let mut th = Th { name: t.name.clone(), ..Th::default() };
@@ -118,6 +126,7 @@ impl Model {
                             signal_ns: e.c,
                             waker,
                             fence: e.flags & wait_flags::FENCE != 0,
+                            spin: None,
                         });
                     }
                     Some(Kind::Sched) => {
@@ -125,7 +134,14 @@ impl Model {
                         th.cp.push((e.t, e.d, e.e));
                     }
                     Some(Kind::Sleep) => {
-                        th.waits.push(Wait { begin: e.a.min(e.t), end: e.t, site: 0, kind: WaitKind::Sleep, signal_ns: 0, waker: None, fence: false });
+                        th.waits.push(Wait { begin: e.a.min(e.t), end: e.t, site: 0, kind: WaitKind::Sleep, signal_ns: 0, waker: None, fence: false, spin: None });
+                    }
+                    Some(Kind::Spin) => {
+                        let spin = SpinInfo { addr: e.b, target: e.c, calls: e.d, ..SpinInfo::default() };
+                        th.waits.push(Wait { begin: e.a.min(e.t), end: e.t, site: u64::from(e.x), kind: WaitKind::Spin, signal_ns: 0, waker: None, fence: false, spin: Some(spin) });
+                    }
+                    Some(Kind::ValueWrite) => {
+                        writes.push(ValueWrite { t: e.t, addr: e.a, value: e.b, th: by_tid[&t.tid], gpu: e.flags & value_flags::GPU != 0 });
                     }
                     Some(Kind::Span) => {
                         let family = e.b as u16;
@@ -152,6 +168,7 @@ impl Model {
             th.pieces = pieces(spans, &th.waits);
             model.threads.push(th);
         }
+        super::spins::resolve(&mut model, writes);
         model.presents.sort_by_key(|p| p.0);
         model.presents.dedup_by_key(|p| p.1);
         model.assign_roles();

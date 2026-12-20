@@ -30,11 +30,14 @@ mod dump;
 pub mod event;
 mod hle;
 pub mod file;
+pub mod park;
 pub mod ring;
 pub mod sched;
+mod spin;
 
 pub use dump::{default_path, default_path_for, flush, register_family, register_image};
 pub use hle::{HleBegin, hle_begin, hle_end, hle_family, hle_mode, HleMode};
+pub use spin::{SPIN_GAP_NS, set_spin_gap_ns, spin_call, value_write};
 use dump::{RINGS, Registered, start};
 
 use event::{Event, FAM_RECORD_OTHER, Kind, NO_THREAD, SIGNAL_FENCE, span_flags};
@@ -97,7 +100,7 @@ fn init_from_env() -> bool {
     })
 }
 
-struct Local {
+pub(crate) struct Local {
     ring: Cell<Option<&'static Ring>>,
     tid: Cell<u16>,
     /// Open stage spans (so an outermost one is known).
@@ -116,6 +119,8 @@ struct Local {
     busy: Cell<bool>,
     hle: [Cell<hle::Acc>; hle::SLOTS],
     hle_live: Cell<u32>,
+    /// The run of `Sleep(0)` calls this thread is in (`spin`).
+    spin: Cell<spin::Run>,
 }
 
 #[derive(Clone, Copy)]
@@ -136,7 +141,7 @@ const SCHED_DEPTH: usize = 8;
 const NO_RING: u16 = u16::MAX;
 
 thread_local! {
-    static LOCAL: Local = const { Local {
+    pub(crate) static LOCAL: Local = const { Local {
         ring: Cell::new(None),
         tid: Cell::new(NO_RING),
         depth: Cell::new(0),
@@ -149,6 +154,7 @@ thread_local! {
         busy: Cell::new(false),
         hle: [const { Cell::new(hle::Acc::EMPTY) }; hle::SLOTS],
         hle_live: Cell::new(0),
+        spin: Cell::new(spin::Run::EMPTY),
     } };
 }
 
@@ -204,8 +210,14 @@ fn flush_slot(l: &Local, i: usize) {
 }
 
 /// Writes out every pending burst of this thread. Called before any exact event, so a burst never spans a
-/// wait.
+/// wait. It also ends the thread's run of `Sleep(0)` calls (`spin`).
 fn flush_bursts() {
+    flush_bursts_only();
+    let _ = LOCAL.try_with(spin::flush);
+}
+
+/// [`flush_bursts`] without ending the spin run: for an HLE call, which a spin run is made of.
+fn flush_bursts_only() {
     let _ = LOCAL.try_with(|l| {
         (0..NB).for_each(|i| flush_slot(l, i));
         hle::flush(l);
@@ -372,7 +384,7 @@ pub fn list_closed() {
 }
 
 thread_local! {
-    static IN_FENCE: Cell<bool> = const { Cell::new(false) };
+    pub(crate) static IN_FENCE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Runs `f` as one of our fence publications (a signal sent from it says the GPU reached a value).
@@ -542,3 +554,6 @@ mod tests;
 
 #[cfg(test)]
 mod tests_hle;
+
+#[cfg(test)]
+mod tests_spin;

@@ -514,3 +514,4 @@ fn the_report_names_faults_by_answer_service_span_and_instruction() {
     assert!(text.contains("faults on the path, ms/frame, 18.00 in all"), "{text}");
     assert!(text.contains("1.0 waits/frame"), "{text}");
 }
+mod spin;

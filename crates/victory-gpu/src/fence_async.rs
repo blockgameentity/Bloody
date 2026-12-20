@@ -120,10 +120,13 @@ static AT_ONCE: AtomicU64 = AtomicU64::new(0);
 
 /// What the worker does with a due: the fence's value (or the label writes), in the order given.
 fn tell(due: Due) {
-    if due.writes.is_empty() {
-        crate::fence::set_if_live(due.fence, due.value);
-    }
-    write_now(due.writes);
+    // The GPU has passed this work: what a thread waiting on the value learns here is a fence publication.
+    victory_core::critpath::fence_publication(|| {
+        if due.writes.is_empty() {
+            crate::fence::set_if_live(due.fence, due.value);
+        }
+        write_now(due.writes);
+    });
 }
 
 /// The engine, made (and its worker started) once the queues exist; `None` before.

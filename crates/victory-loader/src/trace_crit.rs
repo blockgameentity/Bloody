@@ -25,6 +25,39 @@ fn is_gdk_call(symbol: &str) -> bool {
     c.next() == Some('X') && c.next().is_some_and(|c| c.is_ascii_uppercase())
 }
 
+/// The imports a title spins on: a loop that re-reads a counter and yields (`Sleep(0)`, `SwitchToThread`) until it reaches a
+/// target. The call's caller keeps the counter's address and the target in callee-saved registers, which the trampoline
+/// passes to `victory_core::critpath::spin_call`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpinImport {
+    None,
+    /// `Sleep` / `SleepEx`: a yield only for a 0 argument.
+    Sleep,
+    /// `SwitchToThread`: always a yield.
+    Yield,
+}
+
+impl SpinImport {
+    /// The kind of `dll!symbol`.
+    pub fn of(name: &str) -> SpinImport {
+        match name.rsplit('!').next().unwrap_or(name) {
+            "Sleep" | "SleepEx" => SpinImport::Sleep,
+            "SwitchToThread" => SpinImport::Yield,
+            _ => SpinImport::None,
+        }
+    }
+
+    /// Whether a call with first argument `rcx` is a yield.
+    #[inline]
+    pub fn is_yield(self, rcx: u64) -> bool {
+        match self {
+            SpinImport::None => false,
+            SpinImport::Sleep => rcx as u32 == 0,
+            SpinImport::Yield => true,
+        }
+    }
+}
+
 /// The file name of an image path, for the trace's image table.
 pub fn image_file_name(path: &std::path::Path) -> String {
     path.file_name().and_then(|n| n.to_str()).unwrap_or("image").to_owned()
@@ -94,6 +127,53 @@ mod stub_tests {
         assert!(u64::from(offset) < 0x40_0000 && offset != 0, "the caller is in the stand-in image: {offset:#x}");
         assert!(crate::trace::recent(8).is_empty(), "the call ring never saw it");
     }
+
+    /// Calls the stub as the title would: Win64, `rcx` the first argument, with its own `rdi` and `rsi` live.
+    #[inline(never)]
+    fn call_with_registers(stub: usize, rcx: u64, rdi: u64, rsi: u64) {
+        // SAFETY: `stub` is a sealed trampoline to a Win64 function; the stack is aligned and has the shadow space.
+        unsafe {
+            std::arch::asm!(
+                "mov r12, rsp", "and rsp, -16", "sub rsp, 32", "call {s}", "mov rsp, r12",
+                s = in(reg) stub, in("rcx") rcx, in("rdi") rdi, in("rsi") rsi, out("r12") _,
+                clobber_abi("win64"),
+            );
+        }
+    }
+
+    /// A `Sleep(0)` through the stub reaches the spin recorder with the title's `rdi` / `rsi` (a fence wait's counter
+    /// address and target), a `Sleep(5)` does not, and the stub preserves both registers.
+    #[test]
+    fn a_sleep_stub_hands_the_callers_rdi_and_rsi_to_the_spin_recorder() {
+        let path = std::env::temp_dir().join(format!("trace-spin-{}.bin", std::process::id()));
+        // SAFETY: first thing in a single-threaded test process, before any thread reads the environment.
+        unsafe { std::env::set_var("VICTORY_CRIT_PATH", &path) };
+        assert_eq!(critpath::hle_mode(), critpath::HleMode::All);
+        // The machine may deschedule the test between two calls.
+        critpath::set_spin_gap_ns(60_000_000_000);
+        let mut site = TraceSite::new("kernel32.dll!Sleep", work as *const () as usize);
+        site.ring = false;
+        site.record_for_critpath();
+        site.watch_spins();
+        assert_eq!(site.spin, super::SpinImport::Sleep);
+        let site: &'static TraceSite = Box::leak(Box::new(site));
+        let mut block = ThunkBlock::new_for_trace(1).unwrap();
+        let at = block.emit_trace(site).unwrap();
+        block.seal().unwrap();
+        for _ in 0..6 {
+            call_with_registers(at, 0, 0x7f00_1000, 41);
+        }
+        call_with_registers(at, 5, 0x7f00_1000, 41);
+        for _ in 0..3 {
+            call_with_registers(at, 0, 0x7f00_2000, 42);
+        }
+        critpath::list_closed();
+        critpath::flush();
+        let trace = file::parse(&std::fs::read(&path).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let spins: Vec<(u64, u64, u64)> = trace.threads.iter().flat_map(|t| &t.events).filter(|e| e.kind() == Some(Kind::Spin)).map(|e| (e.b, e.c, e.d)).collect();
+        assert_eq!(spins, vec![(0x7f00_1000, 41, 6), (0x7f00_2000, 42, 3)]);
+    }
 }
 
 #[cfg(all(test, target_arch = "x86_64", not(target_os = "windows")))]
@@ -155,6 +235,11 @@ mod cost {
         site.record_for_critpath();
         assert!(site.crit_exact);
         per_call("stub, recorder, exact call (2 schedstat reads)", stub(site));
+        // A yield import with no family: only the spin run (one `spin_call` per call, never written: a run of one site).
+        let mut site = TraceSite::new("probe.dll!SwitchToThread", work as *const () as usize);
+        site.ring = false;
+        site.watch_spins();
+        per_call("stub, spin run only (a yield from one site)", stub(site));
         let _ = std::fs::remove_file(&path);
     }
 }

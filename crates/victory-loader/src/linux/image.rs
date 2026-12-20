@@ -712,7 +712,9 @@ impl LoadedImage {
         if crit_mode != victory_core::critpath::HleMode::Off {
             victory_core::critpath::register_image(self.base as u64, u64::from(self.info.size_of_image), &crate::trace_crit::image_file_name(&self.path));
         }
-        let mut trace_block = if crate::thunks::tracing() || crit_mode != victory_core::critpath::HleMode::Off {
+        // `Sleep(0)` spin loops (the title's fence wait): the recorder names them, `VICTORY_FENCE_SPIN_PARK` parks them. Read once, here.
+        let spin_hook = victory_core::critpath::park::decide() || victory_core::critpath::on();
+        let mut trace_block = if crate::thunks::tracing() || crit_mode != victory_core::critpath::HleMode::Off || spin_hook {
             Some(ThunkBlock::new_for_trace(4096)?)
         } else {
             None
@@ -754,11 +756,12 @@ impl LoadedImage {
                             victory_core::critpath::HleMode::Cold => !hot,
                             victory_core::critpath::HleMode::All => true,
                         };
+                        let spin = spin_hook && crate::trace_crit::SpinImport::of(&entry.symbol.to_string()) != crate::trace_crit::SpinImport::None;
                         let address = match trace_block.as_mut() {
                             Some(block)
                                 if provenance == Provenance::Hle
                                     && !is_stack_sensitive(&entry.symbol)
-                                    && (ring || crit) =>
+                                    && (ring || crit || spin) =>
                             {
                                 let name: &'static str = Box::leak(
                                     format!("{}!{}", module.dll, entry.symbol).into_boxed_str(),
@@ -767,6 +770,9 @@ impl LoadedImage {
                                 site.ring = ring;
                                 if crit {
                                     site.record_for_critpath();
+                                }
+                                if spin {
+                                    site.watch_spins();
                                 }
                                 let site: &'static TraceSite = Box::leak(Box::new(site));
                                 block.emit_trace(site)?

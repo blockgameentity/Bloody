@@ -162,7 +162,7 @@ fn record(l: &Local, family: u16, b: HleBegin, caller: u64, end: u64) {
     }
     let (dur, x) = (end - from, site_of(caller));
     if b.sched && wait_end <= b.ns {
-        super::flush_bursts();
+        super::flush_bursts_only();
         let mut ev = Event::new(Kind::Span, end);
         (ev.a, ev.b, ev.c, ev.d, ev.x) = (from, u64::from(family), 1, dur, x);
         ev.flags = span_flags::HLE;

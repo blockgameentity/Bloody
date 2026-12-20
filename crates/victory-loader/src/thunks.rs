@@ -193,7 +193,9 @@ pub use crate::trace::{
 // copies it and patches the three 64-bit placeholders. Passes the caller's
 // return address (`0x148(%rsp)`) as arg 6 (`%r9`) to `trace_enter`, and stores
 // the replacement return address back into `0x148(%rsp)` without shifting RSP
-// (so Win64 stack arguments `[rsp+0x28..]` stay at their exact offsets).
+// (so Win64 stack arguments `[rsp+0x28..]` stay at their exact offsets). The title's own `rdi` and `rsi` (callee-saved in
+// Win64, so a caller keeps live values in them across the import) are passed as the 7th and 8th arguments, on the stack
+// (two pushes keep the 16-byte alignment): `Sleep(0)` spin loops keep their counter address and target there.
 #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
 ::core::arch::global_asm!(
     ".section .rodata\n.p2align 4\n.globl victory_trace_template\nvictory_trace_template:\n\
@@ -228,9 +230,12 @@ movq 0x08(%rsp), %rdx\n\
 movq 0x10(%rsp), %rcx\n\
 movq 0x18(%rsp), %r8\n\
 movq 0x148(%rsp), %r9\n\
+pushq 0x140(%rsp)\n\
+pushq 0x40(%rsp)\n\
 movabsq $0x1111111111111111, %rdi\n\
 movabsq $0x2222222222222222, %rax\n\
 callq *%rax\n\
+addq $0x10, %rsp\n\
 movq %rax, 0x148(%rsp)\n\
 movdqu 0x40(%rsp),  %xmm0\n\
 movdqu 0x50(%rsp),  %xmm1\n\
