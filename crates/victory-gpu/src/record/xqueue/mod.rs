@@ -47,7 +47,7 @@ mod batch;
 mod live;
 pub mod model;
 
-pub use live::{Live, async_on, async_present_on, counts, gate, holding, label_points_on, oldest, passed};
+pub use live::{Live, async_on, async_present_on, counts, gate, holding, label_points_on, oldest, passed, present_defer_on};
 pub(crate) use live::note_label_joined;
 
 #[cfg(test)]
@@ -58,6 +58,8 @@ mod capture_tests;
 mod label_tests;
 #[cfg(test)]
 mod merge_tests;
+#[cfg(test)]
+mod poll_tests;
 #[cfg(test)]
 mod sim;
 #[cfg(test)]

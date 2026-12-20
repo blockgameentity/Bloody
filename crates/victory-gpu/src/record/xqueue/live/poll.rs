@@ -1,0 +1,94 @@
+//! The poll of held fences: a title may move a fence or a label by writing its memory, which no call
+//! tells us about, so while a queue is held its fences are read.
+//!
+//! w195: 3,418 of 6,679 holds ended by the 1 ms poll, and the poll ran on the release worker, which
+//! is also the thread that issues the backlog: while it sat in a submission's slot wait (12.8 ms/frame,
+//! up to tens of ms) no hold was read at all, so a hold that ended meanwhile was noticed only after the
+//! submission it waited behind was issued. `VICTORY_XQUEUE_POLL_THREAD` (default on, `=0` = the worker
+//! polls, 1 ms) moves the poll to its own thread (`xqueue-poll`) at `VICTORY_XQUEUE_POLL_US` (default
+//! 250 us): a hold is read every 250 us whatever the worker is doing, and the worker is woken the
+//! moment one ends.
+
+use super::*;
+
+/// `VICTORY_XQUEUE_POLL_THREAD` (default on).
+pub(super) fn thread_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VICTORY_XQUEUE_POLL_THREAD").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// `VICTORY_XQUEUE_POLL_US` (default 250, 20..=5000): the poller's period.
+pub(super) fn period() -> Duration {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    Duration::from_micros(*US.get_or_init(|| {
+        std::env::var("VICTORY_XQUEUE_POLL_US").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(250, |v| v.clamp(20, 5000))
+    }))
+}
+
+impl<P: Send + 'static> Live<P> {
+    /// Starts the poll thread (once), with [`thread_on`].
+    pub(super) fn start_poller(&'static self) {
+        self.poller_started.call_once(|| {
+            let spawned = std::thread::Builder::new().name("xqueue-poll".into()).spawn(move || self.poller(period()));
+            if let Err(why) = spawned {
+                tracing::error!(%why, "xqueue: no poll thread; held fences are not read");
+            }
+        });
+    }
+
+    /// The poll thread: parked while nothing is held; while a queue is held, reads every held fence
+    /// each `every` and wakes the release worker when a hold ended.
+    fn poller(&'static self, every: Duration) {
+        let mut st = self.state.lock();
+        loop {
+            if st.model.holds().is_empty() {
+                st.since.clear();
+                self.poll_wake.wait(&mut st);
+                continue;
+            }
+            MutexGuard::unlocked(&mut st, || std::thread::sleep(every));
+            if st.model.holds().is_empty() {
+                continue;
+            }
+            let before = HOLDING.load(Relaxed);
+            self.poll(&mut st);
+            if HOLDING.load(Relaxed) < before {
+                self.wake.notify_one();
+            }
+        }
+    }
+
+    /// Reads every held fence (outside the lock) and ends the holds it can.
+    pub(super) fn poll(&self, st: &mut MutexGuard<'_, State<P>>) {
+        let holds = st.model.holds();
+        let read: Vec<(QueueId, FenceId, u64, Option<u64>)> =
+            MutexGuard::unlocked(st, || holds.into_iter().map(|(q, f, v)| (q, f, v, crate::list::label_value(f).or_else(|| crate::fence::value_if_live(f)))).collect());
+        let now = Instant::now();
+        for (q, f, v, cur) in read {
+            let since = *st.since.entry(q).or_insert(now);
+            let age = now.saturating_duration_since(since);
+            MAX_HOLD_US.fetch_max(age.as_micros() as u64, Relaxed);
+            match cur {
+                Some(c) if c >= v => {
+                    if st.model.cpu_reached(f, c) > 0 {
+                        POLL_RESOLVED.fetch_add(1, Relaxed);
+                        POLL_AGE_US.fetch_add(age.as_micros() as u64, Relaxed);
+                        released_now();
+                    }
+                }
+                None => {
+                    st.model.force_release(q);
+                    tracing::warn!(fence = f, value = v, "xqueue: a held queue's fence was released; the hold ends");
+                }
+                Some(c) if age > hold_limit() => {
+                    st.model.force_release(q);
+                    tracing::warn!(fence = f, value = v, now = c, held_ms = age.as_millis() as u64, "xqueue: a hold outlived its limit; the queue runs on out of order");
+                }
+                Some(_) => {}
+            }
+        }
+        let held: Vec<QueueId> = st.model.holds().iter().map(|h| h.0).collect();
+        st.since.retain(|q, _| held.contains(q));
+        self.publish(st);
+    }
+}

@@ -136,7 +136,7 @@ pub fn lines(json: &str, fps: Option<f64>) -> Vec<String> {
     if told + polls > 0 {
         let seen = number(json, "fence.poll_seen_n");
         out.push(format!(
-            "perf publish  GPU progress to the title: fence-async told {told} (FIFO delay mean {:.0} us max {:.1} ms; {} already complete when picked up, {:.0} us mean; GPU wait {}; telling mean {:.0} us max {:.1} ms) | title polled {polls} (behind {:.0}%), looked again {:.0} us mean ({} samples, max {:.1} ms) after being told | event waits on fences {} (SetEventOnCompletion with an event)",
+            "perf publish  GPU progress to the title: fence-async told {told} (push to complete-and-picked-up mean {:.0} us max {:.1} ms; {} already complete at their first scan, {:.0} us mean; GPU wait {}; telling mean {:.0} us max {:.1} ms; {} told ahead of an unfinished earlier due, {} held behind the same fence/bytes, {} scans) | title polled {polls} (behind {:.0}%), looked again {:.0} us mean ({} samples, max {:.1} ms) after being told | event waits on fences {} (SetEventOnCompletion with an event)",
             mean(number(json, "fence_async.queue_us"), told),
             number(json, "fence_async.queue_max_us") as f64 / 1000.0,
             number(json, "fence_async.late_n"),
@@ -144,6 +144,9 @@ pub fn lines(json: &str, fps: Option<f64>) -> Vec<String> {
             per_frame(number(json, "fence_async.wait_us")),
             mean(number(json, "fence_async.told_us"), told),
             number(json, "fence_async.told_max_us") as f64 / 1000.0,
+            number(json, "fence_async.ooo_n"),
+            number(json, "fence_async.blocked_n"),
+            number(json, "fence_async.scans"),
             100.0 * mean(number(json, "fence.polls_behind"), polls),
             mean(number(json, "fence.poll_seen_us"), seen),
             seen,
@@ -155,7 +158,7 @@ pub fn lines(json: &str, fps: Option<f64>) -> Vec<String> {
     if holds + number(json, "xqueue.present_waits") > 0 {
         let rel = number(json, "xqueue.release_n");
         out.push(format!(
-            "perf publish  holds: {holds} queue holds, {} ended by the 1 ms poll (mean age {:.1} ms) | release worker picked up {rel} ended holds, mean {:.0} us max {:.2} ms later | presents that waited for a backlog {}: {} in all, max {:.1} ms",
+            "perf publish  holds: {holds} queue holds, {} ended by the poll (mean age {:.1} ms) | release worker picked up {rel} ended holds, mean {:.0} us max {:.2} ms later | presents that waited for a backlog {}: {} in all, max {:.1} ms (held {} / issuing {} / backlog {}); deferred behind the queue {}, refused {}",
             number(json, "xqueue.poll_resolved"),
             mean(number(json, "xqueue.poll_resolved_age_us"), number(json, "xqueue.poll_resolved")) / 1000.0,
             mean(number(json, "xqueue.release_lag_us"), rel),
@@ -163,6 +166,11 @@ pub fn lines(json: &str, fps: Option<f64>) -> Vec<String> {
             number(json, "xqueue.present_waits"),
             per_frame(number(json, "xqueue.present_wait_us")),
             number(json, "xqueue.present_wait_max_us") as f64 / 1000.0,
+            number(json, "xqueue.present_wait_hold_n"),
+            number(json, "xqueue.present_wait_issue_n"),
+            number(json, "xqueue.present_wait_backlog_n"),
+            number(json, "xqueue.present_deferred"),
+            number(json, "xqueue.present_defer_refused"),
         ));
     }
     out
@@ -200,9 +208,9 @@ mod tests {
     #[test]
     fn the_publish_lines_read_the_fence_and_hold_counters() {
         let l = lines(JSON, Some(10.0)).join("\n");
-        assert!(l.contains("fence-async told 50 (FIFO delay mean 100 us max 3.0 ms; 10 already complete when picked up, 100 us mean"), "{l}");
+        assert!(l.contains("fence-async told 50 (push to complete-and-picked-up mean 100 us max 3.0 ms; 10 already complete at their first scan, 100 us mean"), "{l}");
         assert!(l.contains("title polled 200 (behind 75%), looked again 2000 us mean (20 samples, max 9.0 ms)"), "{l}");
-        assert!(l.contains("30 queue holds, 3 ended by the 1 ms poll (mean age 1.0 ms)"), "{l}");
+        assert!(l.contains("30 queue holds, 3 ended by the poll (mean age 1.0 ms)"), "{l}");
         assert!(l.contains("picked up 27 ended holds, mean 100 us max 0.40 ms later"), "{l}");
     }
 

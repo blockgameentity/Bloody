@@ -15,6 +15,9 @@ use parking_lot::{Condvar, Mutex, MutexGuard};
 use super::model::{Admit, Callback, FenceId, Model, Next, Point, QueueId, Stats, Ticket, Told};
 use crate::record::submit2::QueueLane;
 
+mod poll;
+mod present;
+
 /// How often held fences are read while a queue is held.
 const POLL: Duration = Duration::from_millis(1);
 
@@ -109,6 +112,9 @@ struct State<P> {
 pub struct Live<P: Send + 'static> {
     state: Mutex<State<P>>,
     wake: Condvar,
+    /// Wakes the poll thread when a queue is held ([`poll`]).
+    poll_wake: Condvar,
+    poller_started: std::sync::Once,
     drained: Condvar,
     /// Signalled when a submission was issued: an async admission waits on it.
     space: Condvar,
@@ -125,6 +131,8 @@ impl<P: Send + 'static> Live<P> {
         Live {
             state: Mutex::new(State { model: { let mut m = Model::new(); m.set_precise(label_points_on()); m }, since: HashMap::new() }),
             wake: Condvar::new(),
+            poll_wake: Condvar::new(),
+            poller_started: std::sync::Once::new(),
             drained: Condvar::new(),
             space: Condvar::new(),
             holds,
@@ -171,6 +179,11 @@ impl<P: Send + 'static> Live<P> {
 
     fn kick(&'static self, st: &MutexGuard<'_, State<P>>) {
         self.publish(st);
+        if HOLDING.load(Relaxed) > 0 && poll::thread_on() {
+            // Started with the first hold, not at the worker's next idle: the worker may be inside a submission.
+            self.start_poller();
+            self.poll_wake.notify_one();
+        }
         self.space.notify_all();
         if st.model.any_backlog() {
             self.start();
@@ -280,40 +293,6 @@ impl<P: Send + 'static> Live<P> {
         }
     }
 
-    /// Before a present on `queue`: waits (bounded) for its backlog, then
-    /// answers the compute value the graphics lane must still wait for to
-    /// follow the queue (0 = none).
-    pub fn present(&self, queue: QueueId) -> u64 {
-        let mut st = self.state.lock();
-        if st.model.busy(queue) {
-            PRESENT_WAITS.fetch_add(1, Relaxed);
-            let deadline = Instant::now() + present_wait();
-            let began = Instant::now();
-            while st.model.busy(queue) {
-                if self.drained.wait_until(&mut st, deadline).timed_out() {
-                    PRESENT_TIMEOUTS.fetch_add(1, Relaxed);
-                    break;
-                }
-            }
-            let us = began.elapsed().as_micros() as u64;
-            PRESENT_WAIT_US.fetch_add(us, Relaxed);
-            PRESENT_WAIT_MAX_US.fetch_max(us, Relaxed);
-        }
-        let pos = st.model.pos(queue);
-        st.model.wait_needed(QueueLane::Graphics, pos)
-    }
-
-    /// [`present`](Self::present) for a present that already runs in queue order (the async
-    /// present's callback on the release worker): nothing before it is unissued, and the queue is
-    /// `issuing` while the callback runs, so waiting for `busy` to clear would wait on itself for
-    /// the whole `present_wait` (w104 `1-submit_async-1`: 43 of 44 presents timed out, 2 s each,
-    /// 0.5 fps).
-    pub fn present_in_order(&self, queue: QueueId) -> u64 {
-        let st = self.state.lock();
-        let pos = st.model.pos(queue);
-        st.model.wait_needed(QueueLane::Graphics, pos)
-    }
-
     /// The graphics lane waited for compute `value` outside a ticket.
     pub fn note_lane_waited(&self, lane: QueueLane, value: u64) {
         self.state.lock().model.note_lane_waited(lane, value);
@@ -357,8 +336,16 @@ impl<P: Send + 'static> Live<P> {
                         self.wake.wait(&mut st);
                         continue;
                     }
-                    self.wake.wait_for(&mut st, POLL);
-                    self.poll(&mut st);
+                    if poll::thread_on() {
+                        // The poll thread reads the holds and wakes this one when one ends.
+                        self.start_poller();
+                        self.poll_wake.notify_one();
+                        // Bounded: a state change nobody kicked is seen within 20 ms.
+                        self.wake.wait_for(&mut st, Duration::from_millis(20));
+                    } else {
+                        self.wake.wait_for(&mut st, POLL);
+                        self.poll(&mut st);
+                    }
                 }
             };
             match next {
@@ -372,40 +359,9 @@ impl<P: Send + 'static> Live<P> {
         }
     }
 
-    /// Reads every held fence (outside the lock) and ends the holds it can.
-    fn poll(&self, st: &mut MutexGuard<'_, State<P>>) {
-        let holds = st.model.holds();
-        let read: Vec<(QueueId, FenceId, u64, Option<u64>)> =
-            MutexGuard::unlocked(st, || holds.into_iter().map(|(q, f, v)| (q, f, v, crate::list::label_value(f).or_else(|| crate::fence::value_if_live(f)))).collect());
-        let now = Instant::now();
-        for (q, f, v, cur) in read {
-            let since = *st.since.entry(q).or_insert(now);
-            let age = now.saturating_duration_since(since);
-            MAX_HOLD_US.fetch_max(age.as_micros() as u64, Relaxed);
-            match cur {
-                Some(c) if c >= v => {
-                    if st.model.cpu_reached(f, c) > 0 {
-                        POLL_RESOLVED.fetch_add(1, Relaxed);
-                        POLL_AGE_US.fetch_add(age.as_micros() as u64, Relaxed);
-                        released_now();
-                    }
-                }
-                None => {
-                    st.model.force_release(q);
-                    tracing::warn!(fence = f, value = v, "xqueue: a held queue's fence was released; the hold ends");
-                }
-                Some(c) if age > hold_limit() => {
-                    st.model.force_release(q);
-                    tracing::warn!(fence = f, value = v, now = c, held_ms = age.as_millis() as u64, "xqueue: a hold outlived its limit; the queue runs on out of order");
-                }
-                Some(_) => {}
-            }
-        }
-        let held: Vec<QueueId> = st.model.holds().iter().map(|h| h.0).collect();
-        st.since.retain(|q, _| held.contains(q));
-        self.publish(st);
-    }
 }
+
+pub use present::present_defer_on;
 
 /// What a submission retired now must see [`passed`] before it is freed (0 =
 /// nothing held).
@@ -471,6 +427,9 @@ pub fn counts() -> Vec<(&'static str, u64)> {
         ("present_wait_us", PRESENT_WAIT_US.load(Relaxed)),
         ("present_wait_max_us", PRESENT_WAIT_MAX_US.load(Relaxed)),
     ]
+    .into_iter()
+    .chain(present::counts())
+    .collect()
 }
 
 /// `VICTORY_SUBMIT_ASYNC=1` (off): the title's `ExecuteCommandLists` queues the submission and
@@ -587,7 +546,7 @@ impl Live<crate::queue_issue::Pending> {
             self.kick(&st);
             return None;
         }
-        let admit = st.model.submit(queue, lane, value_wait, payload);
+        let admit = st.model.submit_weighted(queue, lane, value_wait, payload, if present::defer_wanted() { weight } else { 0 });
         self.kick(&st);
         match admit {
             Admit::Now(t) => Some(t),

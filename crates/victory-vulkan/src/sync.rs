@@ -263,6 +263,35 @@ impl Timeline {
     pub fn handle(&self) -> vk::Semaphore {
         self.semaphore
     }
+
+    /// Signals `value` from the host (`vkSignalSemaphore`): no queue, no submission. `value` must be
+    /// above the current one (a timeline only moves forward). What a service thread uses to wake
+    /// its own [`Timeline::wait_any`].
+    pub fn signal_host(&self, value: u64) -> Result<(), String> {
+        let info = vk::SemaphoreSignalInfo::default().semaphore(self.semaphore).value(value);
+        // SAFETY: the semaphore is ours and the info borrows nothing.
+        unsafe { self.device.signal_semaphore(&info) }.map_err(|e| format!("vkSignalSemaphore: {e}"))
+    }
+
+    /// Blocks until ANY of `(timeline, value)` is reached (`VK_SEMAPHORE_WAIT_ANY_BIT`), or `timeout`
+    /// passes: `Ok(true)` when one was reached, `Ok(false)` on the timeout. A value of 0 is reached
+    /// already, so leave such an entry out. All timelines must belong to one device.
+    pub fn wait_any(items: &[(&Timeline, u64)], timeout: std::time::Duration) -> Result<bool, String> {
+        let Some((first, _)) = items.first() else { return Ok(true) };
+        let semaphores: Vec<vk::Semaphore> = items.iter().map(|(t, _)| t.semaphore).collect();
+        let values: Vec<u64> = items.iter().map(|&(_, v)| v).collect();
+        let info = vk::SemaphoreWaitInfo::default()
+            .flags(vk::SemaphoreWaitFlags::ANY)
+            .semaphores(&semaphores)
+            .values(&values);
+        let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        // SAFETY: the wait info borrows two vectors that outlive the call; the semaphores are alive.
+        match unsafe { first.device.wait_semaphores(&info, nanos) } {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(e) => Err(format!("vkWaitSemaphores (any): {e}")),
+        }
+    }
 }
 
 impl Drop for Timeline {

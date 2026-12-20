@@ -183,6 +183,24 @@ impl Shared {
         }
     }
 
+    /// Blocks until `lane`'s timeline reaches its `need` (0 = that lane is not waited on), or the
+    /// `wake` timeline reaches `wake_value`, or `limit` passes (`fence_async`: one waiter on both
+    /// lanes, so a point that is done is never behind another lane's unfinished one). `Err` = the
+    /// device is lost; an absent lane is never waited on.
+    pub fn wait_lanes_any(&self, need: [u64; 2], wake: &Timeline, wake_value: u64, limit: Duration) -> Result<bool, String> {
+        let mut items: Vec<(&Timeline, u64)> = Vec::with_capacity(3);
+        if need[0] != 0 {
+            items.push((&self.graphics_timeline, need[0]));
+        }
+        if need[1] != 0
+            && let Some(tl) = self.compute_timeline.as_ref()
+        {
+            items.push((tl, need[1]));
+        }
+        items.push((wake, wake_value));
+        Timeline::wait_any(&items, limit)
+    }
+
     /// Locks the async compute [`Recorder`] (independent of [`Self::lock`]).
     pub fn lock_compute(&self) -> Option<parking_lot::MutexGuard<'_, Recorder>> {
         self.compute.as_ref().map(|m| m.lock())

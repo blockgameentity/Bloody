@@ -199,11 +199,22 @@ impl<P> Model<P> {
     /// A submission of `queue` for `lane`. `value_wait`: the lists carry a
     /// console `WaitOnValue`, which orders after everything the other lane issued.
     pub fn submit(&mut self, queue: QueueId, lane: QueueLane, value_wait: bool, payload: P) -> Admit<P> {
+        self.submit_weighted(queue, lane, value_wait, payload, 0)
+    }
+
+    /// [`Model::submit`] that counts a submission it has to queue as `weight` unissued slices (0 = not
+    /// counted), so a present may be deferred behind it only while the backlog is small (`present_defer`).
+    pub fn submit_weighted(&mut self, queue: QueueId, lane: QueueLane, value_wait: bool, payload: P, weight: u64) -> Admit<P> {
         let q = self.queues.entry(queue).or_default();
         if q.busy() {
             self.next_epoch += 1;
             let epoch = self.next_epoch;
             self.outstanding.insert(epoch);
+            if weight > 0 {
+                self.weights.insert(epoch, weight);
+                self.unissued.0 += 1;
+                self.unissued.1 += weight;
+            }
             q.backlog.push_back(Item::Submit { lane, value_wait, payload, epoch });
             self.stats.held_items += 1;
             return Admit::Held;
@@ -432,6 +443,11 @@ impl<P> Model<P> {
     /// Whether `queue` has a hold, a backlog or a submission being issued.
     pub fn busy(&self, queue: QueueId) -> bool {
         self.queues.get(&queue).is_some_and(Queue::busy)
+    }
+
+    /// What makes `queue` busy: `(a hold, a submission being issued, backlog items)`.
+    pub fn busy_kind(&self, queue: QueueId) -> (bool, bool, usize) {
+        self.queues.get(&queue).map_or((false, false, 0), |q| (q.hold.is_some(), q.issuing, q.backlog.len()))
     }
 
     /// Where `queue` stands on each lane (what a `Signal` made now would

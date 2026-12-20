@@ -24,7 +24,11 @@ use crate::object::This;
 pub(crate) fn present_frame(this: This, frame: u64, shown: Option<usize>) {
     let shared = if this.is_null() { None } else { crate::record::shared_if_open() };
     match shared {
-        Some(shared) if crate::record::xqueue::async_present_on() => {
+        // `VICTORY_SUBMIT_ASYNC`, or `VICTORY_PRESENT_DEFER=1` on a queue with work still to be issued.
+        Some(shared)
+            if crate::record::xqueue::async_present_on()
+                || (crate::record::xqueue::present_defer_on() && shared.xq().present_deferrable(this as usize)) =>
+        {
             crate::isolator::on_present();
             crate::skin_alloc::on_present();
             crate::queue_timeline::presented(frame);
