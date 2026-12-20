@@ -154,6 +154,34 @@ fn fields(out: &mut Vec<(String, u64)>) {
     }
 }
 
+/// What a compute pipeline's bind tells [`hint`]: its class, hash and program summary; `None` when no hint is
+/// wanted. Made once per pipeline (`pipeline::bind_facts`), [`set_bound`] files it per bind.
+pub(crate) type Bound = (Info, Arc<str>, crate::dispatch_access::Prog);
+
+pub(crate) fn bind_parts(hash: &Arc<str>, container: &[u8]) -> Option<Bound> {
+    if !wanted() {
+        return None;
+    }
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| crate::counters::register_provider(fields));
+    let info = *CLASSES
+        .lock()
+        .get_or_insert_with(Default::default)
+        .entry(hash.to_string())
+        .or_insert_with(|| classify(container));
+    let prog = if victory_vulkan::barrier_ranges::mode() == victory_vulkan::barrier_ranges::Mode::Off {
+        crate::dispatch_access::Prog { ok: false, root_uav: true }
+    } else {
+        crate::dispatch_access::program(hash, container)
+    };
+    Some((info, Arc::clone(hash), prog))
+}
+
+/// [`set_pipeline`] with [`bind_parts`] already made: one map insert, no allocation.
+pub(crate) fn set_bound(list: usize, parts: &Bound) {
+    BOUND.lock().get_or_insert_with(Default::default).insert(list, parts.clone());
+}
+
 /// A compute pipeline was bound on `list`.
 pub(crate) fn set_pipeline(list: usize, hash: &str, container: &[u8]) {
     if !wanted() {

@@ -235,3 +235,36 @@ fn indirect_spans_cover_single_arg_and_optional_counter() {
     let (buf3, len3) = indirect_spans(0x3010, 16, 1, None);
     assert_eq!(b.extra_hit(10, &buf3[..len3]), Some(Extra::Policy));
 }
+
+/// `set_pipeline_facts` (hash and atomics answer read once per pipeline) leaves the book as `set_pipeline` does.
+#[test]
+fn a_bind_from_facts_files_what_a_plain_bind_files() {
+    let _serial = crate::test_serial::lock();
+    let container = [1u8, 2, 3, 4];
+    let hash: std::sync::Arc<str> = "b1d0facc5eed0001".into();
+    for (i, bound) in [Bound::Ready, Bound::Pending, Bound::Policy("VICTORY_SKIP_PIPELINES")].into_iter().enumerate() {
+        let (old, new) = (0xb1d0_0000 + 2 * i, 0xb1d0_0001 + 2 * i);
+        super::set_pipeline(old, &hash, &container, bound);
+        super::set_pipeline_facts(new, &hash, || super::accumulates(&container), bound);
+        let b = super::book().lock();
+        assert_eq!(b.dropped(old), b.dropped(new), "{bound:?}");
+        assert_eq!(b.clears(old), b.clears(new), "{bound:?}");
+        assert_eq!(b.bound_name(old), b.bound_name(new), "{bound:?}");
+    }
+}
+
+/// A program that accumulates keeps its list from clearing what it writes, and only when it is ready.
+#[test]
+fn a_bind_from_facts_of_an_accumulating_program_does_not_clear() {
+    let _serial = crate::test_serial::lock();
+    let hash: std::sync::Arc<str> = "b1d0facc5eed0002".into();
+    super::set_pipeline_facts(0xb1d0_1000, &hash, || true, Bound::Ready);
+    super::set_pipeline_facts(0xb1d0_1001, &hash, || true, Bound::Pending);
+    super::set_pipeline_facts(0xb1d0_1002, &hash, || false, Bound::Ready);
+    let b = super::book().lock();
+    if !super::rmw_clears() {
+        assert!(!b.clears(0xb1d0_1000));
+    }
+    assert!(b.clears(0xb1d0_1001));
+    assert!(b.clears(0xb1d0_1002));
+}

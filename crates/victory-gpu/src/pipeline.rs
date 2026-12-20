@@ -217,6 +217,8 @@ struct Pipeline {
     /// same block (`description::depth_stencil`); `None` where nothing
     /// described them.
     depth: Option<[u32; 3]>,
+    /// What a compute bind reads once (`bind_facts`).
+    facts: std::sync::OnceLock<Option<bind_facts::Compute>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -235,7 +237,8 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    // A load first: every later bind of a pipeline many job threads bind would otherwise write its shared line.
+    if p.bound.load(std::sync::atomic::Ordering::Relaxed) || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     if p.shaders.iter().any(|s| s.stage == "mesh") {
@@ -533,6 +536,7 @@ fn hand_out_with_elements(
         blend_rest,
         writes: writes.into(),
         depth,
+        facts: std::sync::OnceLock::new(),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
@@ -903,6 +907,12 @@ pub(crate) fn part_evict_counts() -> Vec<(String, u64)> {
 pub(crate) mod sampler_state;
 /// The title's topology, which the Vulkan pipelines are keyed and built on.
 pub(crate) mod topology;
+pub(crate) mod bind_facts;
+/// A compute pipeline object for tests and benches of the bind path.
+#[cfg(test)]
+pub(crate) fn tests_compute_pipeline(bytes: &[u8]) -> This {
+    Box::into_raw(bind_facts::tests::compute_pipeline(bytes)).cast_const().cast()
+}
 pub(crate) mod dynamic;
 pub(crate) mod dual_source;
 mod dual_source_spirv;

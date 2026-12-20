@@ -29,7 +29,7 @@
 //! (`taint.would_skip_*`) without skipping.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Once, OnceLock};
+use std::sync::{Arc, Once, OnceLock};
 
 use parking_lot::Mutex;
 
@@ -145,6 +145,24 @@ pub(crate) fn set_pipeline(list: usize, hash: &str, container: &[u8], bound: Bou
     let rmw = bound == Bound::Ready && !rmw_clears() && accumulates_cached(hash, container);
     let mut b = book().lock();
     b.set_pipeline(list, hash, bound);
+    if rmw {
+        b.set_accumulating(list);
+    }
+}
+
+/// [`set_pipeline`] for a pipeline whose facts were read once (`pipeline::bind_facts`): the shared hash and
+/// whether its program accumulates (`accumulates_cached`) come from them, so a bind allocates nothing and asks
+/// no map. `VICTORY_BIND_FACTS=0` is the old call.
+pub(crate) use accumulates::accumulates_of;
+
+pub(crate) fn set_pipeline_facts(list: usize, hash: &Arc<str>, accumulates: impl FnOnce() -> bool, bound: Bound) {
+    if !enabled() {
+        return;
+    }
+    register();
+    let rmw = bound == Bound::Ready && !rmw_clears() && accumulates();
+    let mut b = book().lock();
+    b.set_pipeline(list, Arc::clone(hash), bound);
     if rmw {
         b.set_accumulating(list);
     }

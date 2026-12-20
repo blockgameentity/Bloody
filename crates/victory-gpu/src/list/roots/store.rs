@@ -53,6 +53,10 @@ pub(super) struct ListRoots {
     pub(super) sigs: [usize; 2],
     pub(super) table_mask: [u64; 2],
     pub(super) table_cache: TableStampCache,
+    /// The compute bind point binds nothing (see `owed`): a compute table set now is not stamped.
+    pub(super) compute_dead: bool,
+    /// Compute slots whose table was set while the bind point was dead and not stamped yet.
+    pub(super) owed: u64,
 }
 
 impl Default for ListRoots {
@@ -66,6 +70,8 @@ impl Default for ListRoots {
             sigs: [0, 0],
             table_mask: [0, 0],
             table_cache: TableStampCache::default(),
+            compute_dead: false,
+            owed: 0,
         }
     }
 }

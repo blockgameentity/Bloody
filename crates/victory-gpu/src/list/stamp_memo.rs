@@ -552,6 +552,9 @@ mod readdress_tests;
 #[cfg(test)]
 #[path = "table_slot_bench.rs"]
 mod slot_bench;
+#[cfg(test)]
+#[path = "table_fixed_bench.rs"]
+mod fixed_bench;
 
 #[cfg(test)]
 #[path = "stamp_whole_bench.rs"]

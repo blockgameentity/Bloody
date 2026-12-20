@@ -724,6 +724,13 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
     crate::probe!("set_pipeline");
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_PIPELINE);
     crate::pipeline::bound(pipeline);
+    // A compute pipeline's facts (`pipeline::bind_facts`): the same bind without what its container fixed.
+    if !victory_vulkan::mesh_probe::loop_limit_count()
+        && let Some(facts) = crate::pipeline::bind_facts::compute(pipeline)
+    {
+        compute_bind::bind(this, pipeline, facts);
+        return;
+    }
     // Counted before it is dropped: with no host there is no `vk::Pipeline`
     // to bind, but whether the *title* asked is what a report has to be able
     // to tell apart from a title that never binds anything.
@@ -763,6 +770,8 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
         }
         if crate::pipeline::compute::is_compute(&shaders) {
             let command = crate::pipeline::compute::bind_command(&shaders).filter(|_| !skipped);
+            // A bind that binds nothing leaves the tables set under it unstamped; a live one pays them (`roots::owed`).
+            roots::owed::set_compute_state(this, command.is_none());
             if let Some(cs) = shaders.iter().find(|s| s.stage == "compute") {
                 let bound = if command.is_some() {
                     crate::taint::Bound::Ready
@@ -956,6 +965,10 @@ extern "win64" fn ignored_state(_: This) {}
 
 /// Without a host GPU every draw state call is ignored.
 /// Without a host GPU every draw state call is ignored.
+mod compute_bind;
+#[cfg(test)]
+#[path = "list/compute_bind_bench.rs"]
+mod compute_bind_bench;
 mod state;
 
 fn count_draw() {

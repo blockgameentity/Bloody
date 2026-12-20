@@ -15,7 +15,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
-
 use victory_vulkan::pipeline::Pipeline;
 use victory_vulkan::stream::Command;
 
@@ -47,6 +46,10 @@ struct Slot {
     /// A bind already waited for it (`producer_wait`: once per pipeline).
     waited: AtomicBool,
 }
+
+#[path = "compute_slot.rs"]
+mod compute_slot;
+pub(crate) use compute_slot::{SlotHandle, slot_handle};
 
 /// Whether `shaders` is a compute pipeline.
 pub(crate) fn is_compute(shaders: &[Arc<Shader>]) -> bool {
