@@ -86,6 +86,8 @@ struct Memo {
     /// The descriptor's length before `stamp_room` cut `size` to its range (`0`: the same as `size`).
     full: u32,
     word6: u32,
+    /// Local only. Shared entries and slot witnesses cannot reuse a VRAM tile proof.
+    tile: Option<address::Tile>,
     /// The texture slot part of `word6` (`0` for a buffer or the stand-in).
     tex: u32,
 }
@@ -95,6 +97,7 @@ const EMPTY: Memo = Memo {
     target: 0,
     dev: 0,
     gens: u64::MAX,
+    tile: None,
     size: 0,
     full: 0,
     word6: 0,
@@ -208,37 +211,10 @@ fn l1_put(s: usize, memo: Memo) {
     });
 }
 
-// A previously uncut view can shrink when moved, then grow again on a later move.
-fn moved(m: &Memo, dev: u64, size: u32, gens: u64) -> Memo {
-    let full = if m.full == 0 { m.size } else { m.full };
-    Memo { dev, size, full, gens, ..*m }
-}
-
-/// A fixed record re-resolved at generation `g` (read before the resolve, so any table write after it
-/// leaves `g` behind for good: `gens_now` only grows) to `dev`/`size`. Same answer: only `gens` moves.
-/// Moved: the new answer is kept (L1 and shared level) where `Fill::keep` would keep it -- a host import
-/// covering the whole view, never a tile window (`is_window_bda`: promoted tiles come and go) -- and
-/// otherwise the record is marked unfixed. Before this a moved record kept its old address and
-/// generation and was resolved again on every hit.
-fn settle(s: usize, w: usize, m: &Memo, g: u64, dev: u64, size: u32) {
-    let same = dev == m.dev && size == m.size;
-    let fixed = same
-        || (dev != 0
-            && dev != m.target
-            && !crate::phys::vram_tiles::is_window_bda(dev)
-            && crate::resource::covered_device_address(m.target, u64::from(size.max(1))) == Some(dev));
-    let now = moved(m, dev, size, if fixed { g } else { u64::MAX });
-    MEMO.with(|t| {
-        if let Some(t) = t.borrow_mut().as_mut()
-            && t[s][w].words == m.words
-        {
-            t[s][w] = now;
-        }
-    });
-    if !same && shared::enabled() {
-        shared::put(&now);
-    }
-}
+#[path = "stamp_memo_address.rs"]
+mod address;
+#[cfg(test)]
+use address::moved;
 
 /// The stamp of `words` into `slot` from this thread's memo, or `None` (the
 /// caller stamps the whole way and may keep the result with a [`Fill`]).
@@ -311,6 +287,9 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
     let mut size = m.size;
     let dev = if m.target < 0x10000 {
         0
+    } else if m.tile.is_some_and(address::Tile::current) {
+        count(C::TileReuse);
+        m.dev
     } else if m.gens != u64::MAX && m.gens == gens_now() {
         m.dev
     } else {
@@ -321,15 +300,14 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
             count(C::ReaddressUnfixed);
         }
         let g = gens_now();
+        let tile = address::Tile::begin();
         let full = if m.full != 0 { m.full } else { m.size };
         let resolve = || crate::resource::stamp_device_address(m.target, u64::from(full));
         let raw = if m.keys[0] != 0 { crate::phys::vram_tiles::without_promotion(resolve) } else { resolve() };
         let dev = if raw == m.target && super::stamp::live_vulkan() { 0 } else { raw };
         // The tables moved: the range's room may have too (`stamp_room`).
         size = super::stamp_room::stamped_len(Some(m.target), dev, full);
-        if m.gens != u64::MAX {
-            settle(s, w, &m, g, dev, size);
-        }
+        address::settle(s, w, &m, g, dev, size, tile);
         dev
     };
     // A reused address names the copy the stamp chose then: still a reference to it.
@@ -514,6 +492,7 @@ impl Fill {
             target: self.target,
             dev: self.dev,
             gens: if fixed { self.gens } else { u64::MAX },
+            tile: None,
             size: self.size,
             full: self.full,
             word6,

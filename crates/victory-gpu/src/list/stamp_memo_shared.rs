@@ -109,6 +109,7 @@ fn unpack(w: &[u64; WORDS]) -> Memo {
         target: w[1],
         dev: w[2],
         gens: w[3],
+        tile: None,
         size: w[4] as u32,
         full: (w[4] >> 32) as u32,
         word6: w[5] as u32,
@@ -212,6 +213,7 @@ mod tests {
             target: 0x1000 * u64::from(i),
             dev: 0xd000_0000_0000 + u64::from(i),
             gens: 7,
+            tile: None,
             size: 64,
             full: 128,
             word6: 9,
@@ -224,6 +226,16 @@ mod tests {
             owner_note: 0x70_0000_0000,
             frees: 3,
         }
+    }
+
+    #[test]
+    fn shared_entries_cannot_reuse_a_threads_local_tile_proof() {
+        let mut m = memo(77, 11);
+        m.gens = u64::MAX;
+        m.tile = Some(super::super::address::Tile::for_test());
+        let back = unpack(&pack(&m));
+        assert!(back.tile.is_none());
+        assert_eq!(back.gens, u64::MAX);
     }
 
     fn same(a: &Memo, b: &Memo) -> bool {

@@ -25,9 +25,14 @@ pub(super) enum C {
     WholeConstant,
     WholePlaced,
     WholeOther,
+    TileReuse,
+    TileProved,
+    UnfixedTile,
+    UnfixedMissing,
+    UnfixedOther,
 }
-pub(in crate::list) const N: usize = 19;
-const NAMES: [&str; N] = ["hit", "unwritten", "fill", "miss_absent", "miss_frame", "miss_key", "readdress", "kind0", "miss_entry", "refused", "kind0_hit", "shared_hit", "frame_refresh", "readdress_unfixed", "heap_hit", "whole_entry", "whole_constant", "whole_placed", "whole_other"];
+pub(in crate::list) const N: usize = 24;
+const NAMES: [&str; N] = ["hit", "unwritten", "fill", "miss_absent", "miss_frame", "miss_key", "readdress", "kind0", "miss_entry", "refused", "kind0_hit", "shared_hit", "frame_refresh", "readdress_unfixed", "heap_hit", "whole_entry", "whole_constant", "whole_placed", "whole_other", "tile_reuse", "tile_proved", "unfixed_tile", "unfixed_missing", "unfixed_other"];
 static TOTALS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 thread_local! {
