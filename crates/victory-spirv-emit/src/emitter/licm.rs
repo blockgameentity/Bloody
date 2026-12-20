@@ -248,6 +248,8 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
     let regs = super::licm_budget::regs();
     let uses = (smem.is_some() || regs.is_some()).then(|| super::licm_budget::Uses::typed(body, &types));
     let mut moved: HashSet<usize> = HashSet::new();
+    let dedup = super::licm_dedup::enabled();
+    let mut subst: HashMap<u32, u32> = HashMap::new(); // a replaced call's result id -> the hoisted call's
     let mut inserts: HashMap<usize, Vec<usize>> = HashMap::new(); // insertion body index -> moved body indices
     let sets: Vec<HashSet<usize>> = loops.iter().map(|l| l.2.iter().copied().collect()).collect();
     // Reuse the function definition index and visit only instructions in
@@ -269,6 +271,9 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
             let dom_calls: usize = members.iter().filter(|&&bk| latches.iter().all(|&l| dominates(&dom, bk, l))).map(|&bk| calls_in(bk)).sum();
             eprintln!("LICM loop header=%{} blocks={} latches={} outside_preds={} resolves={} in_dominating_blocks={} writes_sb={}", body[blocks[*h].first - 1].operands()[0], members.len(), latches.len(), outside.len(), total, dom_calls, writes_sb);
         }
+        let mut classes = super::licm_dedup::Classes::default();
+        let mut reps: HashMap<u32, u32> = HashMap::new(); // value class -> result id of its hoisted call
+        let mut cls_of: HashMap<usize, u32> = HashMap::new(); // candidate call -> its value class
         let [pre] = outside[..] else { continue };
         let term = blocks[pre].end - 1;
         if body[term].op != Op::Branch as u32 {
@@ -310,6 +315,15 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
                         }
                         let (mut chain, mut scratch) = (Vec::new(), HashMap::new());
                         if i.operands()[3..].iter().all(|w| invariant(*w, body, &def, &in_loop, &block_of, &moved, &fvars, &escaped, &stored_in_loop, &class_of, writes_sb, roles, &all, &mut scratch, &mut chain)) {
+                            // Sites of one value are priced once, through the first.
+                            if dedup {
+                                let cls = classes.of(i.operands()[1], body, &def, &in_loop, &block_of);
+                                let first = !cls_of.values().any(|&c| c == cls);
+                                cls_of.insert(k, cls);
+                                if !first {
+                                    continue;
+                                }
+                            }
                             chain.push(k);
                             chain.retain(|&c| body[c].op == Op::FunctionCall as u32 && (!is_smem || smem_call(&body[c], roles)));
                             chain.sort_unstable();
@@ -341,7 +355,9 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
                 }
             }
         }
-        let smem_ok = |k: usize| if smem_call(&body[k], roles) { allowed.contains(&k) } else { regs.is_none() || allowed.contains(&k) };
+        let allowed_cls: HashSet<u32> = allowed.iter().filter_map(|k| cls_of.get(k).copied()).collect();
+        let member = |k: usize| cls_of.get(&k).is_some_and(|c| allowed_cls.contains(c));
+        let smem_ok = |k: usize| if smem_call(&body[k], roles) { allowed.contains(&k) || member(k) } else { regs.is_none() || allowed.contains(&k) || member(k) };
         let mut memo: HashMap<u32, bool> = HashMap::new();
         for &bk in members {
             if !eligible(bk) {
@@ -360,6 +376,17 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
                     eprintln!("LICM   stays: call %{} operand {:?}", i.operands()[1], what);
                 }
                 if ok {
+                    if dedup {
+                        let r = i.operands()[1];
+                        let cls = classes.of(r, body, &def, &in_loop, &block_of);
+                        if let Some(&first) = reps.get(&cls) {
+                            // The same value is already in the preheader: this site reads it.
+                            subst.insert(r, first);
+                            moved.insert(k);
+                            continue;
+                        }
+                        reps.insert(cls, r);
+                    }
                     chain.push(k);
                     chain.sort_unstable();
                     chain.dedup();
@@ -375,9 +402,14 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
 
     let mut out = Vec::with_capacity(spirv.len());
     out.extend_from_slice(&spirv[..20]);
-    let put = |out: &mut Vec<u8>, i: &Instruction<'_>| {
+    let mut refused = false;
+    let mut put = |out: &mut Vec<u8>, i: &Instruction<'_>| {
         out.extend_from_slice(&(i.word_count() << 16 | i.op).to_le_bytes());
-        for w in i.operands() {
+        let ops = super::licm_dedup::rewritten(i, &subst).unwrap_or_else(|| {
+            refused = true;
+            i.operands().to_vec()
+        });
+        for w in ops {
             out.extend_from_slice(&w.to_le_bytes());
         }
     };
@@ -398,7 +430,7 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
         }
         put(&mut out, i);
     }
-    Some(out)
+    (!refused).then_some(out)
 }
 
 /// Whether the instruction defines a result id at operand 1 (type first).

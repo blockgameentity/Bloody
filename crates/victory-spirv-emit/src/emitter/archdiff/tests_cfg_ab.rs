@@ -35,7 +35,7 @@ fn cfg_ab() {
         spec.split(';').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
     let seeds = std::env::var("ARCHDIFF_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(2u64);
     let host = std::env::var("ARCHDIFF_HOST").ok().and_then(|v| v.parse().ok()).unwrap_or(32u32);
-    for e in archive::compute(&data, &std::env::var("ARCHDIFF_FILTER").unwrap_or_default(), 64) {
+    for e in archive::compute(&data, &std::env::var("ARCHDIFF_FILTER").unwrap_or_default(), std::env::var("ARCHDIFF_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(64)) {
         let tr = |on: bool| {
             apply(&cfg, on);
             victory_shader::emit::with_host_max_wave(host, || crate::driver::translate_program(&e.program))
