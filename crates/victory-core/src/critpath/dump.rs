@@ -25,6 +25,8 @@ pub(super) struct Registered {
     pub(super) ring: &'static Ring,
     pub(super) cursor: u64,
     pub(super) named: bool,
+    /// The OS thread id (`wchan` samples `/proc/self/task/<it>`), 0 when unknown.
+    pub(super) os_tid: u32,
 }
 
 struct Dumper {
@@ -62,6 +64,7 @@ pub(super) fn start(path: PathBuf, signals: bool) -> bool {
     if spawned.is_err() {
         return false;
     }
+    super::wchan::start();
     tracing::info!(path = %path.display(), signals, "VICTORY_CRIT_PATH: recording a critical-path trace");
     true
 }

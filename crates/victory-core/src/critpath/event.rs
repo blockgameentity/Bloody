@@ -23,6 +23,7 @@ pub const EVENT_BYTES: usize = 64;
 /// | [`Kind::Sched`] | begin | CPU ns (cumulative) at begin | runnable ns (cumulative) at begin | CPU ns at `t` | runnable ns at `t` | 0 |
 /// | [`Kind::Spin`] | begin | address polled | target value | calls | 0 | title call site (`pack_site`) |
 /// | [`Kind::ValueWrite`] | address | value | bytes | 0 | 0 | 0 |
+/// | [`Kind::Block`] | begin | sampled thread (recorder id) | wchan family | state letter | 0 | 0 |
 ///
 /// A [`Kind::Spin`] is a value wait the title makes by itself: a loop that re-reads a 64-bit counter and calls
 /// `Sleep(0)` (or `SwitchToThread`) between reads until it reaches a target. The loader reads the counter's address and
@@ -56,6 +57,7 @@ pub enum Kind {
     Sched = 8,
     Spin = 9,
     ValueWrite = 10,
+    Block = 11,
 }
 
 impl Kind {
@@ -71,6 +73,7 @@ impl Kind {
             8 => Kind::Sched,
             9 => Kind::Spin,
             10 => Kind::ValueWrite,
+            11 => Kind::Block,
             _ => return None,
         })
     }

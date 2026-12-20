@@ -17,6 +17,16 @@ impl B {
     }
 }
 
+impl B {
+    /// A wchan sample run of the sampler thread `tid` for thread `target`, over `[begin, end]` ms, in kernel function `family`.
+    fn block(mut self, tid: u16, target: u16, begin: u64, end: u64, family: u64) -> B {
+        let mut e = Event::new(Kind::Block, end * MS);
+        (e.a, e.b, e.c, e.d) = (begin * MS, u64::from(target), family, u64::from(b'S'));
+        self.push(tid, e);
+        self
+    }
+}
+
 fn text(b: &B) -> String {
     b.walk(vec![]).lines(5).join("\n")
 }
@@ -112,4 +122,18 @@ fn the_event_dump_reads_a_utc_window_and_decodes_waits_and_spans() {
     assert!(cut[0].contains("span submit"));
     assert_eq!(events::lines(&b.trace, "nobody", "05:00:07.000", "05:00:08.000").len(), 0);
     assert!(events::lines(&b.trace, "guest", "x", "y")[0].starts_with("bad --from/--to"));
+}
+
+#[test]
+fn a_stall_names_the_kernel_function_the_sampler_saw_the_thread_in() {
+    let mut b = B::new().thread(1, "title-main").thread(2, "guest-23").thread(9, "critpath-wchan");
+    b.trace.families.extend([(0xF000, "rwsem_down_read_slowpath".into()), (0xF001, "futex_do_wait".into())]);
+    let a = b.present(1, 0, 1).wait(1, 10, 290, Some((2, 285)), 0).span(2, 1, 20, 280).block(9, 2, 20, 230, 0xF000).block(9, 2, 230, 280, 0xF001).present(1, 300, 2).walk(vec![]);
+    let s = a.stalls.iter().find(|s| s.class == "hooks").expect("a hook stall");
+    let t = a.stall_text(s);
+    assert!(t.contains("kernel wait rwsem_down_read_slowpath 210, futex_do_wait 50"), "{t}");
+    let table = a.lines(5).join("\n");
+    assert!(table.contains("in rwsem_down_read_slowpath"), "{table}");
+    // Samples of another thread do not leak in.
+    assert!(a.model.kernel_waits(0, 0, 300 * MS).is_empty());
 }

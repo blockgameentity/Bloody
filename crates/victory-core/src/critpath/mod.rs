@@ -34,6 +34,7 @@ pub mod park;
 pub mod ring;
 pub mod sched;
 mod spin;
+mod wchan;
 
 pub use dump::{default_path, default_path_for, flush, register_family, register_image};
 pub use hle::{HleBegin, hle_begin, hle_end, hle_family, hle_mode, HleMode};
@@ -168,7 +169,7 @@ fn register(l: &Local) {
     let tid = rings.len() as u16;
     let ring: &'static Ring = Box::leak(Box::new(Ring::new(RING_EVENTS)));
     let name = std::thread::current().name().map_or_else(|| format!("unnamed-{tid}"), str::to_owned);
-    rings.push(Registered { tid, name, ring, cursor: 0, named: false });
+    rings.push(Registered { tid, name, ring, cursor: 0, named: false, os_tid: wchan::os_tid() });
     l.tid.set(tid);
     l.ring.set(Some(ring));
 }

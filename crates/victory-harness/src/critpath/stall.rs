@@ -115,6 +115,20 @@ impl Stall {
 }
 
 impl Model {
+    /// The kernel wait names the sampler saw `th` in over `[a, b)`: `(name, ns)`, longest first (empty without samples).
+    pub(super) fn kernel_waits(&self, th: usize, a: u64, b: u64) -> Vec<(String, u64)> {
+        let mut by: HashMap<u16, u64> = HashMap::new();
+        for &(x, y, f) in &self.threads[th].blocks {
+            let ov = y.min(b).saturating_sub(x.max(a));
+            if ov > 0 {
+                *by.entry(f).or_default() += ov;
+            }
+        }
+        let mut v: Vec<(String, u64)> = by.into_iter().map(|(f, ns)| (self.families.get(&f).cloned().unwrap_or_else(|| format!("family-{f}")), ns)).collect();
+        v.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+        v
+    }
+
     /// The recorded event of `th` that ended at `t` (within the edge slack), as text: a wait (kind, site, how long, who woke
     /// it) or an exact span / burst family.
     fn before(&self, th: usize, t: u64, fam: &dyn Fn(u16) -> String) -> Option<(String, String)> {
@@ -231,7 +245,8 @@ impl Analysis {
         });
         let what = top.filter(|t| !t.is_empty()).map_or(String::new(), |t| format!(" {t}"));
         let title = if s.class == "title" { format!(": after {}, up to {}", edge(self.model.before(s.th, s.a, &fam)), edge(self.model.after(s.th, s.b, &fam))) } else { String::new() };
-        format!("{} {}{what} {}{title}", self.role(s.th), s.class, s.mode()).replace("  ", " ").trim().to_owned()
+        let kernel = self.model.kernel_waits(s.th, s.a, s.b).first().map_or(String::new(), |(n, _)| format!(" in {n}"));
+        format!("{} {}{what} {}{kernel}{title}", self.role(s.th), s.class, s.mode()).replace("  ", " ").trim().to_owned()
     }
 
     /// One stall, in full.
@@ -243,9 +258,11 @@ impl Analysis {
         let others = self.meanwhile(s.th, s.a, s.b);
         let meanwhile = if others.is_empty() { String::new() } else { format!("; meanwhile {}", others.iter().map(|(t, f, ns)| format!("{t} {f} {:.0}", ms(*ns as f64))).collect::<Vec<_>>().join(", ")) };
         let (cpu, threads, top) = self.others_cpu(s.th, s.a, s.b);
+        let kernel = self.model.kernel_waits(s.th, s.a, s.b);
+        let kernel = if kernel.is_empty() { String::new() } else { format!("; kernel wait {}", kernel.iter().take(3).map(|(n, ns)| format!("{n} {:.0}", ms(*ns as f64))).collect::<Vec<_>>().join(", ")) };
         let busy = if threads == 0 { String::new() } else { format!("; other threads' CPU {:.1} ms over {threads} threads{}", ms(cpu), top.map_or(String::new(), |(n, c)| format!(", most {n} {:.1}", ms(c)))) };
         format!(
-            "stall {:.1} ms at {} {} {}: {}{split}; after {}; up to {}{meanwhile}{busy}",
+            "stall {:.1} ms at {} {} {}: {}{split}; after {}; up to {}{meanwhile}{kernel}{busy}",
             ms(s.ns as f64),
             clock(self.model.origin_unix_us, s.a),
             self.role(s.th),

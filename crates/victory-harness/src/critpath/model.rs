@@ -71,6 +71,8 @@ pub struct Th {
     /// The thread's cumulative scheduler readings `(time, CPU ns, runnable ns)`, sorted by time: the begin and end of
     /// every recorded wait and of every exact span that read the accounting.
     pub cp: Vec<(u64, u64, u64)>,
+    /// What the kernel said the thread was blocked in (`Kind::Block`, the recorder's wchan sampler): `(begin, end, family)`, sorted.
+    pub blocks: Vec<(u64, u64, u16)>,
 }
 
 pub struct Model {
@@ -105,6 +107,7 @@ impl Model {
         let families: HashMap<u16, String> = trace.families.iter().cloned().collect();
         let mut model = Model { threads: Vec::new(), families, presents: Vec::new(), lost: trace.lost(), events: trace.event_count(), images: trace.images.iter().map(|i| i.name.clone()).collect(), spin_stats: SpinStats::default(), origin_unix_us: trace.origin_unix_us };
         let mut writes: Vec<ValueWrite> = Vec::new();
+        let mut blocks: Vec<(usize, u64, u64, u16)> = Vec::new();
         let is_family = |model: &Model, id: u16, name: &str| model.families.get(&id).is_some_and(|n| n == name);
         for t in &trace.threads {
             let mut th = Th { name: t.name.clone(), ..Th::default() };
@@ -159,6 +162,11 @@ impl Model {
                         let calls = if apportion.is_some() { e.c } else { 1 };
                         spans.push(SpanRec { begin: e.a.min(e.t), end: e.t, family, apportion, calls, x: if e.flags & span_flags::HLE != 0 { e.x } else { 0 }, sched });
                     }
+                    Some(Kind::Block) => {
+                        if let Some(&k) = by_tid.get(&(e.b as u16)) {
+                            blocks.push((k, e.a.min(e.t), e.t, e.c as u16));
+                        }
+                    }
                     Some(Kind::Present) => model.presents.push((e.t, e.a, by_tid[&t.tid])),
                     _ => {}
                 }
@@ -170,6 +178,10 @@ impl Model {
             th.pieces = pieces(spans, &th.waits);
             model.threads.push(th);
         }
+        for (k, a, t, f) in blocks {
+            model.threads[k].blocks.push((a, t, f));
+        }
+        model.threads.iter_mut().for_each(|th| th.blocks.sort_unstable());
         super::spins::resolve(&mut model, writes);
         model.presents.sort_by_key(|p| p.0);
         model.presents.dedup_by_key(|p| p.1);
