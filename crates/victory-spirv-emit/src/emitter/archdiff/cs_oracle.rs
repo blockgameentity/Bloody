@@ -235,7 +235,7 @@ fn cs_oracle() {
             match image {
                 Some(i) => {
                     let id = 0x1000 + model.len() as u32;
-                    model.insert(id, Img { w: i.w, h: i.h, vkfmt: i.vkfmt, view_dxgi: i.view_dxgi, data: std::fs::read(&i.raw).unwrap_or_default() });
+                    model.insert(id, Img::from_entry(i));
                     names.insert(id, name.clone());
                     for k in 0..8u64 {
                         backing.desc.insert(desc_at + 4 * k, if k == 0 { id } else { 0 });

@@ -20,9 +20,13 @@ use super::native::Native;
 pub(super) struct Img {
     pub w: u32,
     pub h: u32,
+    /// Z slices in `data` (a 3D image the dump kept whole; `1` otherwise and for every older dump).
+    pub d: u32,
     pub vkfmt: i32,
     pub view_dxgi: u32,
     pub data: Vec<u8>,
+    /// The stencil aspect, `w * h` bytes (empty: the dump kept none, the stencil is `ARCHDIFF_TL_STENCIL`).
+    pub stencil: Vec<u8>,
 }
 
 thread_local! {
@@ -49,8 +53,8 @@ pub(super) fn e5b9g9r9(w: u32) -> [f32; 3] {
 }
 
 /// `ARCHDIFF_TL_STENCIL=<n>`: the stencil every texel of a depth-stencil image answers on a stencil view.
-fn stencil_env() -> u32 {
-    std::env::var("ARCHDIFF_TL_STENCIL").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+fn stencil_env() -> Option<u32> {
+    std::env::var("ARCHDIFF_TL_STENCIL").ok().and_then(|v| v.parse().ok())
 }
 
 fn half(h: u16) -> f32 {
@@ -58,6 +62,29 @@ fn half(h: u16) -> f32 {
 }
 
 impl Img {
+    /// A single-slice image with no stencil plane (every dump before slices and stencil planes were kept).
+    pub(super) fn flat(w: u32, h: u32, vkfmt: i32, view_dxgi: u32, data: Vec<u8>) -> Self {
+        Self { w, h, d: 1, vkfmt, view_dxgi, data, stencil: Vec::new() }
+    }
+
+    /// The image `e` names: its slices (as many as the file holds, at most the index says) and its stencil plane.
+    pub(super) fn from_entry(e: &super::tl_dump::ImageEntry) -> Self {
+        let mut img = Self::flat(e.w, e.h, e.vkfmt, e.view_dxgi, std::fs::read(&e.raw).unwrap_or_default());
+        if let Some(bpp) = img.bpp()
+            && e.depth > 1
+        {
+            let slice = e.w as usize * e.h as usize * bpp;
+            img.d = (img.data.len() / slice.max(1)).clamp(1, e.depth as usize) as u32;
+        }
+        img.stencil = e.stencil_raw.as_ref().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+        img
+    }
+
+    /// The dumped stencil of texel `(x, y)` (0 without a plane or past it).
+    fn stencil_at(&self, x: u32, y: u32) -> u32 {
+        self.stencil.get(y as usize * self.w as usize + x as usize).copied().map_or(0, u32::from)
+    }
+
     /// Channels the format holds (what a store to it keeps).
     pub(super) fn channels(&self) -> usize {
         match self.vkfmt {
@@ -81,8 +108,13 @@ impl Img {
 
     /// The texel at `(x, y)` as register bits (floats for unorm / float views, integers for uint views).
     pub(super) fn texel(&self, x: u32, y: u32) -> Option<[u32; 4]> {
+        self.texel_z(x, y, 0)
+    }
+
+    /// [`Self::texel`] of slice `z` of a 3D image (`None` past the slices the dump holds).
+    pub(super) fn texel_z(&self, x: u32, y: u32, z: u32) -> Option<[u32; 4]> {
         let bpp = self.bpp()?;
-        let at = (y as usize * self.w as usize + x as usize) * bpp;
+        let at = ((z as usize * self.h as usize + y as usize) * self.w as usize + x as usize) * bpp;
         let b = self.data.get(at..at + bpp)?;
         let w32 = |k: usize| u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
         let f = |x: f32| x.to_bits();
@@ -107,9 +139,10 @@ impl Img {
             (98, _) => [w32(0), 0, 0, 1],
             (101, _) => [w32(0), w32(1), 0, 1],
             (83, _) => [f(half(w32(0) as u16)), f(half((w32(0) >> 16) as u16)), 0, one],
-            // The stencil view (`X32_TYPELESS_G8X24_UINT`, G): the dump holds the depth aspect only, so every
-            // texel's stencil is `ARCHDIFF_TL_STENCIL` (default 0; the hair program reads bits 0-3 of it).
-            (130, 22) => [0, stencil_env(), 0, 1],
+            // The stencil view (`X32_TYPELESS_G8X24_UINT`, `X24_TYPELESS_G8_UINT`; G): the stencil plane the dump kept
+            // (`<image>-stencil`), unless `ARCHDIFF_TL_STENCIL=<n>` forces one value everywhere; a dump without the plane
+            // answers 0 (the hair program reads bits 0-3 of it).
+            (130, 22) | (129, 47) => [0, stencil_env().unwrap_or_else(|| self.stencil_at(x, y)), 0, 1],
             (130, _) => [w32(0), 0, 0, one],
             (74, _) => [u32::from(u16::from_le_bytes([b[0], b[1]])), 0, 0, 1],
             (129, _) => [f((w32(0) & 0xff_ffff) as f32 / 16_777_215.0), 0, 0, one],
@@ -151,7 +184,11 @@ impl Native<'_> {
         // (`-1` = no lights), layer z >= 1 = the mask of lights (bit b of layer z = light (z - 1) * 32 + b).
         // `dump:<mask>` (or `dump:<layer>:<mask>`): layer 0 is the dumped slice 0 of this very image (the cell's own
         // `min | max << 16`, what `img_dump` copies of a 3D image), the other layers are the mask.
-        if *dim & 7 == 2 && name.starts_with("image_load") && let Ok(spec) = std::env::var("ARCHDIFF_TL_GRID") {
+        if *dim & 7 == 2
+            && name.starts_with("image_load")
+            && !MODEL.with(|m| m.borrow().as_ref().and_then(|m| m.get(&self.wave.sgpr[*code as usize])).is_some_and(|i| i.d > 1))
+            && let Ok(spec) = std::env::var("ARCHDIFF_TL_GRID")
+        {
             let dumped = spec.starts_with("dump:");
             let words: Vec<u32> = spec.trim_start_matches("dump:").split(':').filter_map(|w| u32::from_str_radix(w.trim().trim_start_matches("0x"), 16).ok()).collect();
             let seed = match (dumped, &words[..]) {
@@ -179,10 +216,11 @@ impl Native<'_> {
                 return Ok(true);
             }
         }
-        // A 3D sample answers slice 0 (all `img_dump` keeps of a 3D image), nearest: the z coordinate is ignored.
-        let slice0 = *dim & 7 == 2 && name.starts_with("image_sample");
-        if slice0 {
-            note("3d sample: slice 0 only");
+        // A 3D load takes (x, y, z), a 3D sample (u, v, w) nearest: the slice the dump holds (`Img::d`; a dump from before
+        // slices were kept holds slice 0 only, and every z answers it, which the stats say).
+        let three = *dim & 7 == 2 && (name.starts_with("image_sample") || name.starts_with("image_load"));
+        if three && MODEL.with(|m| m.borrow().as_ref().and_then(|m| m.get(&self.wave.sgpr[*code as usize])).is_some_and(|i| i.d <= 1)) {
+            note("3d: slice 0 only");
         }
         // `image_gather4*`: the four texels of the bilinear footprint, one channel (the dmask's) of each.
         if name.starts_with("image_gather4") && !name.contains("_c") && matches!(*dim & 7, 1 | 5) {
@@ -224,7 +262,7 @@ impl Native<'_> {
                 }
             };
         }
-        if !matches!(*dim & 7, 1 | 5) && !slice0 {
+        if !matches!(*dim & 7, 1 | 5) && !three {
             note(format!("unmodelled: {name} dim {dim}"));
             return Ok(false);
         }
@@ -243,8 +281,8 @@ impl Native<'_> {
             note(format!("unmodelled: {name}"));
             return Ok(false);
         }
-        let ((x, y), kind) = if load {
-            ((at(0)?, at(1)?), "load")
+        let ((x, y, z), kind) = if load {
+            ((at(0)?, at(1)?, if three { at(2)? } else { 0 }), "load")
         } else {
             let tail = name.trim_start_matches("image_sample");
             let compare = tail.contains("_c");
@@ -260,24 +298,25 @@ impl Native<'_> {
                 k += 1;
             }
             if tail.contains("_d") {
-                k += 4;
+                k += if three { 6 } else { 4 };
             }
             let (u, v) = (f32::from_bits(at(k)?), f32::from_bits(at(k + 1)?));
-            let out = MODEL.with(|m| m.borrow().as_ref().and_then(|m| m.get(&id).map(|i| (i.w, i.h))));
-            let Some((w, h)) = out else {
+            let ww = if three { f32::from_bits(at(k + 2)?) } else { 0.0 };
+            let out = MODEL.with(|m| m.borrow().as_ref().and_then(|m| m.get(&id).map(|i| (i.w, i.h, i.d))));
+            let Some((w, h, d)) = out else {
                 note(format!("unmodelled: {name} T# id {id:#x} not dumped"));
                 return Ok(false);
             };
             let px = |c: f32, n: u32| (((c * n as f32).floor().max(0.0)) as u32).min(n.saturating_sub(1));
-            ((px(u, w), px(v, h)), "sample nearest")
+            ((px(u, w), px(v, h), if three { px(ww, d) } else { 0 }), "sample nearest")
         };
         let texel = MODEL.with(|m| {
             let m = m.borrow();
             let Some(img) = m.as_ref().and_then(|m| m.get(&id)) else { return Err(format!("T# id {id:#x} not dumped")) };
-            if x >= img.w || y >= img.h {
+            if x >= img.w || y >= img.h || z >= img.d.max(1) {
                 return Ok([0; 4]);
             }
-            img.texel(x, y).ok_or_else(|| format!("format vk{} view dxgi{}", img.vkfmt, img.view_dxgi))
+            img.texel_z(x, y, z).ok_or_else(|| format!("format vk{} view dxgi{}", img.vkfmt, img.view_dxgi))
         });
         match texel {
             Ok(t) => {
@@ -306,7 +345,7 @@ fn e5b9g9r9_decodes_shared_exponent() {
 
 #[test]
 fn rgba8_srgb_view_linearises() {
-    let img = Img { w: 1, h: 1, vkfmt: 43, view_dxgi: 29, data: vec![255, 0, 128, 255] };
+    let img = Img::flat(1, 1, 43, 29, vec![255, 0, 128, 255]);
     let t = img.texel(0, 0).unwrap();
     assert_eq!(f32::from_bits(t[0]), 1.0);
     assert!((f32::from_bits(t[2]) - 0.2158).abs() < 1e-3);
@@ -344,7 +383,7 @@ impl Native<'_> {
 
 #[test]
 fn hair_visibility_motion_and_albedo_views() {
-    let image = |vkfmt, view_dxgi, data| Img { w: 1, h: 1, vkfmt, view_dxgi, data };
+    let image = |vkfmt, view_dxgi, data| Img::flat(1, 1, vkfmt, view_dxgi, data);
     let vis = image(101, 17, vec![1, 2, 3, 4, 5, 6, 7, 255]);
     assert_eq!(vis.channels(), 2);
     assert_eq!(vis.texel(0, 0), Some([0x04030201, 0xff070605, 0, 1]));
@@ -358,10 +397,10 @@ fn hair_visibility_motion_and_albedo_views() {
 #[test]
 fn r16_uint_and_stencil_views() {
     // R16_UINT (vk74), what the hair local-shadow weights (`image_gather4` of t1+0x120) are made of.
-    let w = Img { w: 1, h: 1, vkfmt: 74, view_dxgi: 57, data: vec![0x34, 0x12] };
+    let w = Img::flat(1, 1, 74, 57, vec![0x34, 0x12]);
     assert_eq!(w.texel(0, 0), Some([0x1234, 0, 0, 1]));
     // The stencil view (dxgi 22) of a depth-stencil image: `img_dump` keeps the depth aspect only, so the
     // stencil is the `ARCHDIFF_TL_STENCIL` value (default 0) in the green channel.
-    let ds = Img { w: 1, h: 1, vkfmt: 130, view_dxgi: 22, data: vec![0, 0, 0, 0] };
-    assert_eq!(ds.texel(0, 0), Some([0, stencil_env(), 0, 1]));
+    let ds = Img::flat(1, 1, 130, 22, vec![0, 0, 0, 0]);
+    assert_eq!(ds.texel(0, 0), Some([0, stencil_env().unwrap_or(0), 0, 1]));
 }

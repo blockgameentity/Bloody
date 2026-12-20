@@ -373,17 +373,12 @@ pub fn decode(rec: &CmdRec, r: &dyn Resolve) -> R<Command> {
             extent: (extent[0], extent[1]),
         }),
         CmdRec::CopyImageToBuffer { image, format, sub, offset, extent, buffer, buffer_offset, row_length } => {
-            Command::CopyImageToBuffer(crate::copy_memory::ImageToBuffer {
-                image: c.image(*image)?,
-                format: vk::Format::from_raw(*format),
-                sub: (sub[0], sub[1]),
-                offset: (offset[0], offset[1]),
-                extent: (extent[0], extent[1]),
-                buffer: c.buffer(*buffer)?,
-                buffer_offset: *buffer_offset,
-                row_length: *row_length,
-                grid: (0, 0),
-            })
+            Command::CopyImageToBuffer(
+                crate::copy_memory::ImageToBuffer::rect(c.image(*image)?, vk::Format::from_raw(*format), (extent[0], extent[1]), c.buffer(*buffer)?, *buffer_offset)
+                    .sub(sub[0], sub[1])
+                    .at(offset[0], offset[1])
+                    .row_length(*row_length),
+            )
         }
         CmdRec::CopyDepthFromImage {
             src_image, src_view, src_format, dst_image, dst_view, dst_format, src_offset, dst_offset, extent, mode,

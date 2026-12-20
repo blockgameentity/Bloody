@@ -24,7 +24,16 @@
 //! `.raw` (bytes as copied), `.png` (opaque, scaled by the maximum, small images enlarged) and
 //! `.cells.txt` (ranges, value histogram, bit census, per-cell grids; `texels::report`) are
 //! written, and `index.txt` lists every image with its decoded view (`views::ImageView`).
-//! Depth images give the depth aspect (24-bit depth in the low 24 bits of a 32-bit word).
+//! Depth images give the depth aspect (24-bit depth in the low 24 bits of a 32-bit word) and, for a
+//! depth-stencil image, a second `<name>-stencil` entry (R8_UINT, `VICTORY_DUMP_STENCIL=0` = off).
+//! A **3D image** is copied whole: every z slice, tightly, in one `.raw`; the index head line says
+//! `WxHxD` (`layout.rs`; `VICTORY_DUMP_SLICES=0` = slice 0 only, the old dump).
+//!
+//! `VICTORY_DUMP_AFTER=<hash>[,<hash>]` (`snapshot.rs`; works with or without `VICTORY_DUMP_IMAGES`): right after
+//! each dispatch or draw of a program whose label holds the hash, the UAV images (and RT0 of a draw) its tables name
+//! are copied under `<name>-after-<hash8>-<n>` (`VICTORY_DUMP_AFTER_MAX`, 4 runs per round), into the same round and
+//! directory as the consumers' images. Round and views share a frame: the frame dump also writes `[VIEWS]` and the
+//! buffers for the round's frame (`VICTORY_DUMP_SYNC=0` = the periodic cadence only).
 //!
 //! Memory (`stage`, `write`, [`crate::dump_mem`]): the copies wait in a device-memory buffer (`VICTORY_DUMP_VRAM=0`: host
 //! memory, exact size) and are read back one image at a time through one reused host window, on the
@@ -42,23 +51,24 @@
 mod attachment;
 mod constants;
 mod coverage;
+mod layout;
 mod skin_inputs;
+mod snapshot;
 mod stage;
 mod texels;
 mod views;
 mod write;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
-use victory_vulkan::copy_memory::{ImageToBuffer, MemoryCopy};
+use victory_vulkan::copy_memory::MemoryCopy;
 use victory_vulkan::stream::{Command, Stream, handles};
 
 pub(crate) use views::image_view;
 
-use crate::dump_mem;
 use crate::object::This;
 
 /// Set in a tagged copy's `note` (`args_snap` uses bit 62).
@@ -112,15 +122,22 @@ struct Config {
     rounds: u64,
     /// Frames a round stays open (`VICTORY_DUMP_IMAGES_FRAMES`, 3; 1 = the frame it opened in).
     window: u64,
+    /// `VICTORY_DUMP_AFTER=<hash>[,<hash>]`: producers whose images are copied right after each run.
+    after: Vec<String>,
+    /// `VICTORY_DUMP_AFTER_MAX` (4): runs of one producer snapshotted per round.
+    after_max: u64,
 }
 
 fn config() -> &'static Option<Config> {
     static C: std::sync::OnceLock<Option<Config>> = std::sync::OnceLock::new();
     C.get_or_init(|| {
-        let raw = std::env::var("VICTORY_DUMP_IMAGES").ok().filter(|v| !v.is_empty() && v != "0")?;
+        let raw = std::env::var("VICTORY_DUMP_IMAGES").ok().filter(|v| !v.is_empty() && v != "0").unwrap_or_default();
         let specs = parse(&raw);
+        let after = layout::parse_after(&std::env::var("VICTORY_DUMP_AFTER").unwrap_or_default());
         let num = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-        (!specs.is_empty()).then(|| Config {
+        (!specs.is_empty() || !after.is_empty()).then(|| Config {
+            after,
+            after_max: num("VICTORY_DUMP_AFTER_MAX", 4).max(1),
             specs,
             repeat: num("VICTORY_DUMP_IMAGES_REPEAT", 1).max(1),
             max_images: num("VICTORY_DUMP_IMAGES_MAX", 160),
@@ -131,9 +148,16 @@ fn config() -> &'static Option<Config> {
     })
 }
 
-/// Whether `VICTORY_DUMP_IMAGES` is set.
+/// Whether `VICTORY_DUMP_IMAGES` or `VICTORY_DUMP_AFTER` is set.
 pub(crate) fn enabled() -> bool {
     config().is_some()
+}
+
+/// The frame the open round started in: the frame its images are of (`None`: dump off or no round open).
+/// The frame dump (`[VIEWS]` and the buffers) is also written for this frame, so images and views agree.
+pub(crate) fn round_frame() -> Option<u64> {
+    config().as_ref()?;
+    STATE.lock().round.as_ref().map(|r| r.frame)
 }
 
 pub(super) fn record_words(at: u64) -> Option<[u32; 8]> {
@@ -147,6 +171,10 @@ struct Entry {
     name: String,
     width: u32,
     height: u32,
+    /// Z slices copied (`1` for anything but a 3D image): slice `k` is `k * width * height * bpp` bytes in.
+    depth: u32,
+    /// The stencil aspect of the image (R8_UINT), not its depth or colour.
+    stencil: bool,
     fmt: texels::Fmt,
     /// `(raw image, vk format number)`.
     image: (u64, i32),
@@ -172,9 +200,20 @@ struct Round {
     due: Option<usize>,
     dir: PathBuf,
     fired: HashMap<usize, u64>,
+    /// Runs of each `VICTORY_DUMP_AFTER` producer snapshotted this round.
+    after_fired: HashMap<String, u64>,
 }
 
 impl Round {
+    /// The number of the next snapshot of producer `hash` this round (1-based), or `None` once `limit` were taken.
+    fn next_after(&mut self, hash: &str, limit: u64) -> Option<u64> {
+        let n = self.after_fired.entry(hash.to_owned()).or_default();
+        (*n < limit).then(|| {
+            *n += 1;
+            *n
+        })
+    }
+
     fn available(&self, spec: usize, limit: u64) -> bool {
         self.fired.get(&spec).copied().unwrap_or(0) < limit
     }
@@ -273,175 +312,7 @@ pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
         coverage::after_draw(this, push);
     }
     let Some(cfg) = config() else { return };
-    // The cap is per round (b20: a global cap of 64 let one 79-image MaterialTilesInitial dump starve
-    // VS_TiledLighting and the 105 s round).
-    if IMAGES.load(Relaxed) >= cfg.max_images && crate::frame::current() < ROUND_END.load(Relaxed) {
-        return;
-    }
-    let label = if compute { crate::indirect_audit::current_compute_shader(this as usize).map(|t| t.1) } else { draw_label(this) };
-    let Some(label) = label else {
-        census(0, "no shader label for the work");
-        return;
-    };
-    let wanted: Vec<usize> = (0..cfg.specs.len()).filter(|&i| label.contains(cfg.specs[i].needle.as_str())).collect();
-    if wanted.is_empty() {
-        census(1, "label matches no spec");
-        return;
-    }
-    let frame = crate::frame::current();
-    let (dir, opened, hit) = {
-        let mut st = STATE.lock();
-        if round_dir(&mut st, cfg, frame).is_none() {
-            census(2, "no round open (dump time not reached or round closed)");
-            return;
-        }
-        let Some(r) = st.round.as_mut() else { return };
-        let hit: Vec<usize> = wanted.into_iter().filter(|i| r.available(*i, cfg.repeat)).collect();
-        if hit.is_empty() {
-            census(3, "every matching spec already fired this round");
-            return;
-        }
-        (r.dir.clone(), r.frame, hit)
-    };
-    let mut skipped: Vec<String> = Vec::new();
-    let mut entries = Vec::new();
-    let mut seen = HashSet::new();
-    let mut total = 0u64;
-    let asks = |slot| hit.iter().any(|&i| cfg.specs[i].slots.as_ref().is_some_and(|s| s.contains(&slot)));
-    let paired = !compute && asks(attachment::PAIR);
-    if !compute && (paired || asks(attachment::RT0)) {
-        if let Some(entry) = attachment::first_color(this) {
-            total = entry.bytes;
-            if paired {
-                if !crate::list::vulkan(this).is_some_and(|l| attachment::ends_in_draw(l.stream())) {
-                    return;
-                }
-                let mut before = entry.clone();
-                before.name = "rt0-before".into();
-                before.offset = total.next_multiple_of(16);
-                total = before.offset + before.bytes;
-                entries.push(entry);
-                entries.push(before);
-            } else {
-                entries.push(entry);
-            }
-        } else {
-            skipped.push("rt0: no readable single-layer base attachment".into());
-        }
-    }
-    let needs_tables = hit.iter().any(|&i| cfg.specs[i].slots.as_ref().is_none_or(|s| s.iter().any(|&v| v < MAX_TABLE_SLOTS)));
-    let tables = if needs_tables { crate::list::roots::parameters_of(this, compute) } else { Default::default() };
-    for &(root, table) in &tables {
-        let Some(end) = crate::resource::readable_end(table) else { continue };
-        for slot in 0..(end.saturating_sub(table) / 32).min(MAX_TABLE_SLOTS) {
-            if !hit.iter().any(|&i| cfg.specs[i].slots.as_ref().is_none_or(|s| s.contains(&slot))) {
-                continue;
-            }
-            let Some(v) = image_view(table + slot * 32) else {
-                skipped.push(format!("r{root}s{slot}: not an image view"));
-                continue;
-            };
-            let Some(info) = v.image else {
-                skipped.push(format!("r{root}s{slot}: no GPU image (key {:#x})", v.key));
-                continue;
-            };
-            let Some(fmt) = texels::classify(info.bits) else {
-                skipped.push(format!("r{root}s{slot}: format {} not readable", info.bits));
-                continue;
-            };
-            let bytes = u64::from(info.width) * u64::from(info.height) * fmt.bytes() as u64;
-            if !seen.insert((info.raw, v.view_fmt)) || bytes == 0 || bytes > MAX_IMAGE_BYTES {
-                continue;
-            }
-            let off = total.next_multiple_of(16);
-            total = off + bytes;
-            entries.push(Entry {
-                name: format!("r{root}s{slot}-{}", if v.uav { "uav" } else { "srv" }),
-                width: info.width,
-                height: info.height,
-                fmt,
-                image: (info.raw, info.bits),
-                offset: off,
-                bytes,
-                desc: format!("table+{:#x} {}", slot * 32, v.describe()),
-            });
-        }
-    }
-    if entries.is_empty() {
-        census(4, "no readable image slot");
-        // The spec stays armed: a later frame of the round may have its images.
-        skip_note(&label, &skipped);
-        return;
-    }
-    let Some(queue) = crate::record::shared() else { return };
-    let constants = constants::snapshot(this, compute, total.next_multiple_of(16));
-    if let Some(cb) = &constants {
-        total = cb.end();
-    }
-    // Taken before the spec counts as fired (b31d marked the TL spec fired, then lost the job silently
-    // when the staging budget was held by jobs not yet written). A refused buffer retries at the next
-    // draw; nothing grows the process past `VICTORY_DUMP_MEM_MIB` or the PSS room (`dump_mem`).
-    let held = match stage::acquire(queue.device(), total + 16, write::window_need(&entries, constants.as_ref())) {
-        Ok(h) => h,
-        Err(why) => {
-            census(4, "no staging buffer (budget or PSS room)");
-            dump_mem::note_skip(&format!("image dump of {label} skipped: {why}"));
-            return;
-        }
-    };
-    let staging = &held.staging;
-    let claimed = STATE.lock().round.as_mut().is_some_and(|r| r.frame == opened && r.claim(&hit, cfg.repeat));
-    if !claimed {
-        return;
-    }
-    let id = NEXT.fetch_add(1, Relaxed);
-    // Record the before-copy first while the draw is still the last command.
-    let before = entries.get(1).filter(|e| e.name == "rt0-before");
-    for e in before.into_iter().chain(entries.iter().filter(|e| e.name != "rt0-before")) {
-        let copy = Command::CopyImageToBuffer(ImageToBuffer {
-            image: handles::image(e.image.0),
-            format: handles::format(e.image.1),
-            sub: (0, 0),
-            offset: (0, 0),
-            extent: (e.width, e.height),
-            buffer: staging.buffer(),
-            buffer_offset: e.offset,
-            row_length: e.width,
-            grid: (0, 0),
-        });
-        if e.name == "rt0-before" {
-            let mut list = crate::list::vulkan(this).expect("recording list");
-            attachment::before_draw(list.stream_mut(), copy);
-        } else {
-            push(this, copy);
-        }
-    }
-    if let Some(cb) = &constants {
-        for copy in cb.copies(staging.buffer()) {
-            push(this, copy);
-        }
-    }
-    push(
-        this,
-        Command::CopyMemory(MemoryCopy {
-            src: staging.buffer(),
-            src_offset: total,
-            dst: staging.buffer(),
-            dst_offset: total + 8,
-            size: 8,
-            note: NOTE | id,
-        }),
-    );
-    IMAGES.fetch_add(entries.len() as u64, Relaxed);
-    let job = Job { frame, dir, label, entries, held, constants };
-    let mut table = TABLE.lock();
-    let (jobs, order) = table.get_or_insert_with(|| (HashMap::new(), Vec::new()));
-    jobs.insert(id, job);
-    order.push(id);
-    while order.len() > KEPT {
-        let old = order.remove(0);
-        jobs.remove(&old);
-    }
+    snapshot::after_work(cfg, this, compute, push);
 }
 
 /// Counts why `after_work` returned early (`image dump: census ...`, logged at powers of two of the

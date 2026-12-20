@@ -193,6 +193,10 @@ fn write_files(
 /// One image's raw, cells and PNG files; its index lines. The PNG's pixel buffers are dropped on return.
 fn write_image(base: &std::path::Path, label: &str, frame: u64, e: &Entry, bytes: &[u8], cell: usize) -> (String, bool) {
     let (w, h) = (e.width as usize, e.height as usize);
+    // A multi-slice entry: the png and the cells show slice 0, `.slices.txt` lists every slice.
+    if e.depth > 1 {
+        let _ = std::fs::write(base.with_extension("slices.txt"), super::layout::slice_summary(e.fmt, bytes, e.width, e.height, e.depth));
+    }
     let title = format!("{label} frame {frame} {}\n{}", e.name, e.desc);
     let _ = std::fs::write(base.with_extension("raw"), bytes);
     let _ = std::fs::write(base.with_extension("cells.txt"), texels::report(&title, e.fmt, bytes, w, h, cell));
@@ -201,7 +205,7 @@ fn write_image(base: &std::path::Path, label: &str, frame: u64, e: &Entry, bytes
     let _ = std::fs::write(base.with_extension("png"), victory_vulkan::png::rgba_png(pw as u32, ph as u32, &px));
     let content = texels::content_line(bytes);
     let empty = content.contains("EMPTY");
-    (format!("{label} frame={frame} {} {}x{} -> {}\n  {}\n{content}", e.name, w, h, base.display(), e.desc), empty)
+    (format!("{label} frame={frame} {} {} -> {}\n  {}\n{content}", e.name, super::layout::size_token(e.width, e.height, e.depth), base.display(), e.desc), empty)
 }
 
 #[cfg(test)]
@@ -213,6 +217,8 @@ mod tests {
             name: name.into(),
             width: w,
             height: h,
+            depth: 1,
+            stencil: false,
             fmt: texels::classify(37).unwrap(),
             image: (0, 37),
             offset,
@@ -302,6 +308,29 @@ mod tests {
         assert_eq!(fake.reads.len(), 3);
         let index = std::fs::read_to_string(dir.join("index.txt")).unwrap();
         assert!(index.contains("changed_pixels=1"), "{index}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_3d_entry_writes_every_slice_and_names_its_depth_in_the_index() {
+        let _serial = crate::test_serial::lock();
+        let mut e = entry("r1s10-srv", 4, 2, 0);
+        e.depth = 3;
+        e.bytes = 4 * 2 * 4 * 3;
+        let data: Vec<u8> = (0..e.bytes as usize).map(|i| i as u8).collect();
+        let mut fake = Fake { data: data.clone(), window: data.len(), reads: Vec::new(), held_window: Vec::new() };
+        let dir = scratch("slices");
+        write_files(&dir, "abcd(CS_Test)", 5, std::slice::from_ref(&e), None, 0, &mut fake);
+        assert_eq!(std::fs::read(dir.join("000-CS_Test-r1s10-srv.raw")).unwrap(), data, "every slice, in order");
+        let slices = std::fs::read_to_string(dir.join("000-CS_Test-r1s10-srv.slices.txt")).unwrap();
+        assert!(slices.contains("3 slices of 4x2") && slices.contains("slice 2:"), "{slices}");
+        let index = std::fs::read_to_string(dir.join("index.txt")).unwrap();
+        assert!(index.contains("r1s10-srv 4x2x3 -> "), "{index}");
+        // A 2D entry keeps WxH and writes no slices file.
+        let flat = entry("r0s1-srv", 4, 2, 0);
+        write_files(&dir, "abcd(CS_Test)", 6, &[flat], None, 0, &mut Fake { data: vec![0u8; 64], window: 4096, reads: Vec::new(), held_window: Vec::new() });
+        let index = std::fs::read_to_string(dir.join("index.txt")).unwrap();
+        assert!(index.contains("r0s1-srv 4x2 -> "), "{index}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -53,10 +53,12 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
     // buffers took seconds on the title's submit thread (b22d: guest-20 at 84 % of a core).
     let min_gap = Duration::from_secs(1).max(Duration::from_micros(LAST_COST_US.load(std::sync::atomic::Ordering::Relaxed).saturating_mul(duty_factor())));
     let early = crate::settled::since_first_present().unwrap_or(0.0) < dump_after();
-    let should_write = !early && st
-        .last_written
-        .is_none_or(|t| t.elapsed() >= min_gap && total_draws > 0);
-    if !should_write {
+    let periodic = !early && st.last_written.is_none_or(|t| t.elapsed() >= min_gap && total_draws > 0);
+    // An image dump round opened at frame `r` (`VICTORY_DUMP_IMAGES`, `VICTORY_DUMP_AFTER`): its images are of that
+    // frame, so the views and buffers are written for it too, once, whatever the cadence says (w147/p3-hair: images
+    // of frame 13153, the newest periodic dump 13200). `VICTORY_DUMP_SYNC=0` = the cadence only.
+    let synced = total_draws > 0 && sync_due(crate::img_dump::round_frame(), frame);
+    if !periodic && !synced {
         return;
     }
     st.last_written = Some(Instant::now());
@@ -243,6 +245,18 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
     }
 }
 
+/// The last round frame a forced dump was written for.
+static LAST_SYNC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a dump for the image round opened at `round` is still owed at present `frame`; claims it.
+fn sync_due(round: Option<u64>, frame: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("VICTORY_DUMP_SYNC").map_or(true, |v| v != "0"));
+    let Some(r) = round.filter(|_| on) else { return false };
+    frame >= r && LAST_SYNC.fetch_max(r, Relaxed) < r
+}
+
 /// `VICTORY_FRAME_DUMP_AFTER=<s>`: no dump before that many seconds after the first present (the clock of
 /// `--dump-at`), so a dump with views does not slow the load down on the way to the scene it is for.
 fn dump_after() -> f64 {
@@ -276,4 +290,20 @@ fn keep_match(out: &str) -> Option<&str> {
     out.lines()
         .find(|l| l.contains(needle) && !l.contains("nonzero=0/"))
         .map(str::trim)
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::sync_due;
+
+    /// One forced dump per image round, at the first present on or after the round's frame; none without a round.
+    #[test]
+    fn a_round_owes_one_dump_at_its_own_frame() {
+        assert!(!sync_due(None, 90_000));
+        assert!(!sync_due(Some(90_100), 90_099), "the round's frame has not been presented yet");
+        assert!(sync_due(Some(90_100), 90_101));
+        assert!(!sync_due(Some(90_100), 90_102), "paid once");
+        assert!(sync_due(Some(90_300), 90_300), "the next round owes its own");
+        assert!(!sync_due(Some(90_200), 90_400), "an older round is never owed again");
+    }
 }

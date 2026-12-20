@@ -243,17 +243,7 @@ pub(super) fn after_draw(this: This, push: fn(This, Command)) {
     for p in [color, depth].into_iter().flatten() {
         push(
             this,
-            Command::CopyImageToBuffer(ImageToBuffer {
-                image: handles::image(p.image),
-                format: handles::format(p.bits),
-                sub: (0, 0),
-                offset: (0, 0),
-                extent: p.size,
-                buffer,
-                buffer_offset: p.offset,
-                row_length: 0,
-                grid: GRID,
-            }),
+            Command::CopyImageToBuffer(ImageToBuffer::rect(handles::image(p.image), handles::format(p.bits), p.size, buffer, p.offset).grid(GRID.0, GRID.1)),
         );
     }
     if let (Some(s), Some((src, src_offset))) = (&skin, source) {

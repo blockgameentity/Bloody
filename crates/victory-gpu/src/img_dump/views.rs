@@ -221,7 +221,7 @@ mod tests {
             key: 0x2000,
             aliased: true,
             gpu_written: true,
-            image: Some(ImageInfo { raw: 0xabc, bits: 98, width: 160, height: 90, mips: 1, layers: 1 }),
+            image: Some(ImageInfo { raw: 0xabc, bits: 98, width: 160, height: 90, mips: 1, layers: 1, depth: 1 }),
             enc: decode_enc(UINT_IMAGE_BIT | 5),
         };
         let line = v.describe();
@@ -233,10 +233,10 @@ mod tests {
 
     #[test]
     fn a_depth_uav_without_a_twin_and_any_srv_keep_their_own_image() {
-        let own = Some(ImageInfo { raw: 7, bits: 129, width: 4, height: 4, mips: 1, layers: 1 });
+        let own = Some(ImageInfo { raw: 7, bits: 129, width: 4, height: 4, mips: 1, layers: 1, depth: 1 });
         assert_eq!(uav_twin_or(false, 1, 56, own.clone()).map(|i| i.raw), Some(7));
         assert_eq!(uav_twin_or(true, 0xdead, 56, own).map(|i| i.raw), Some(7), "no twin registered: the depth image");
-        let colour = Some(ImageInfo { raw: 9, bits: 13, width: 4, height: 4, mips: 1, layers: 1 });
+        let colour = Some(ImageInfo { raw: 9, bits: 13, width: 4, height: 4, mips: 1, layers: 1, depth: 1 });
         assert_eq!(uav_twin_or(true, 1, 62, colour).map(|i| i.raw), Some(9));
         assert!(is_depth_format(129) && !is_depth_format(97));
     }

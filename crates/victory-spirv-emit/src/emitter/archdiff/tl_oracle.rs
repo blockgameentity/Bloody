@@ -127,8 +127,28 @@ fn tl_oracle() {
 
     // What the dump holds.
     let root = PathBuf::from(&dir);
-    let images = tl_dump::images_dir(&root).map(|d| tl_dump::parse_images(&d)).unwrap_or_default();
-    let views = std::env::var("ARCHDIFF_TL_VIEWS").map(PathBuf::from).unwrap_or_else(|_| tl_dump::views_dir(&root));
+    let images_at = tl_dump::images_dir(&root);
+    let mut images = images_at.as_deref().map(tl_dump::parse_images).unwrap_or_default();
+    // `ARCHDIFF_TL_AFTER=<producer hash>`: where a snapshot taken right after that producer (`VICTORY_DUMP_AFTER`) holds
+    // the same image (same `key=`) as one the consumer reads, the snapshot stands in for it: the A/B of "what the
+    // producer wrote" against "what the consumer saw".
+    if let (Ok(after), Some(dir)) = (std::env::var("ARCHDIFF_TL_AFTER"), images_at.as_deref()) {
+        let snaps = tl_dump::parse_after_images(dir, after.trim());
+        let mut swapped = 0;
+        for i in images.iter_mut().filter(|i| i.key != 0) {
+            // The last run of the producer (the highest `-after-<hash>-<n>`) is the one nearest the consumer.
+            if let Some(s) = snaps.iter().rev().find(|s| s.key == i.key && s.raw.exists()) {
+                i.raw = s.raw.clone();
+                i.depth = s.depth;
+                swapped += 1;
+            }
+        }
+        println!("ARCHDIFF_TL_AFTER={after}: {swapped} image(s) taken from producer snapshots ({} snapshots in the dump)", snaps.len());
+    }
+    let views = std::env::var("ARCHDIFF_TL_VIEWS").map(PathBuf::from).unwrap_or_else(|_| tl_dump::views_dir_near(&root, tl_dump::images_frame(&images)));
+    if let (Some(img), Some(v)) = (tl_dump::images_frame(&images), views.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix('f')).and_then(|n| n.parse::<u64>().ok())) {
+        println!("frames: images {img}, views f{v}{}", if img.abs_diff(v) > 2 { "  (MISMATCH: images and buffers are of different frames)" } else { "" });
+    }
     let mut buffers = tl_dump::parse_buffers(&views);
     // A slot of this program whose buffer another program's block wrote first has no index line of its own.
     let own_block = tl_dump::parse_block_buffers(&views, &hash[..hash.len().min(8)]);
@@ -160,7 +180,7 @@ fn tl_oracle() {
             match found {
                 Some(i) => {
                     let id = 0x1000 + model.len() as u32;
-                    model.insert(id, Img { w: i.w, h: i.h, vkfmt: i.vkfmt, view_dxgi: i.view_dxgi, data: std::fs::read(&i.raw).unwrap_or_default() });
+                    model.insert(id, Img::from_entry(i));
                     for k in 0..8u64 {
                         backing.desc.insert(desc_at + 4 * k, if k == 0 { id } else { 0 });
                     }
