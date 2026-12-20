@@ -9,19 +9,44 @@
 //! light map clears them from the ready and `PROT_NONE` spans (w208: 16k full publishes of ~0.6 ms under the registry lock
 //! against 483 light ones, most after a fault demotion).
 
-use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use super::{PageKey, TileMap, TileRegistry, push_span};
 use crate::GRANULE;
 
-/// What changed since the last full snapshot while only [`TileRegistry::snapshot_map_light`]-safe changes happened.
+/// A page's state in the map: `None` = absent, else `(pending, prot_none)`.
+pub(super) type Page = Option<(bool, bool)>;
+/// Which span lists a logged change can touch: ready + pending membership, and the `PROT_NONE` spans.
+pub(super) const SPANS: u8 = 1;
+pub(super) const PN: u8 = 2;
+
+/// What changed since the last full snapshot while only [`TileRegistry::snapshot_map_light`]-safe changes happened:
+/// per touched page, the state the registry's maps gave it after the change (the last entry of a page wins).
 #[derive(Default)]
 pub(super) struct Log {
-    /// `prot_none` flips (page, now set).
-    pub(super) pn: Vec<(u64, bool)>,
-    /// Alias pages of demoted ready (not pending) tiles, which left the map.
-    pub(super) gone: Vec<u64>,
+    pages: Vec<(u64, Page, u8)>,
+}
+
+impl Log {
+    pub(super) fn note(&mut self, va: u64, page: Page, what: u8) {
+        self.pages.push((va, page, what));
+    }
+}
+
+/// Whether tile creation, alias adds, pending transitions, view drops and demotions of pending tiles keep the registry
+/// light-publishable (`VICTORY_VRAM_TILES_LIGHT_INSERT`, default on, `=0` = each of them forces the next publish to rebuild
+/// the whole map, the behaviour before 2026-12-20; w215 made 9.9k batches of 4 tiles, three full rebuilds each under `REG`).
+pub(super) fn insert_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VRAM_TILES_LIGHT_INSERT").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `light_ok` after a creation, alias add, pending change or view drop: still on only while those are light-publishable
+/// (`VICTORY_VRAM_TILES_LIGHT_INSERT`); `true` = the change is to be logged.
+pub(super) fn gate(light_ok: &std::cell::Cell<bool>) -> bool {
+    let on = light_ok.get() && insert_enabled();
+    light_ok.set(on);
+    on
 }
 
 /// Whether a demotion keeps the registry light-publishable (`VICTORY_VRAM_TILES_LIGHT_DEMOTE`, default on, `=0` = a demotion
@@ -161,29 +186,38 @@ impl<T> TileRegistry<T> {
         if !self.light_ok.get() {
             return None;
         }
-        let Log { pn, gone } = std::mem::take(&mut *self.pn_log.borrow_mut());
-        let mut last: BTreeMap<u64, bool> = BTreeMap::new();
-        for (va, on) in pn {
-            last.insert(va, on);
+        let Log { mut pages } = std::mem::take(&mut *self.pn_log.borrow_mut());
+        // The final state of every touched page (a stable sort keeps the order of one page's entries).
+        pages.sort_by_key(|p| p.0);
+        let (mut ready, mut pending, mut pn): (Vec<(u64, bool)>, Vec<(u64, bool)>, Vec<(u64, bool)>) = Default::default();
+        let mut i = 0;
+        while i < pages.len() {
+            let va = pages[i].0;
+            let (mut page, mut what) = (None, 0u8);
+            while i < pages.len() && pages[i].0 == va {
+                (page, what) = (pages[i].1, what | pages[i].2);
+                i += 1;
+            }
+            if what & SPANS != 0 {
+                ready.push((va, matches!(page, Some((false, _)))));
+                pending.push((va, matches!(page, Some((true, _)))));
+            }
+            if what & PN != 0 {
+                pn.push((va, matches!(page, Some((_, true)))));
+            }
         }
-        // A demoted page leaves the ready spans and the `PROT_NONE` spans (after the flips: it is gone for good).
-        let mut removed: BTreeMap<u64, bool> = BTreeMap::new();
-        for &va in &gone {
-            last.insert(va, false);
-            removed.insert(va, false);
-        }
-        let prot_none_spans = apply_flips(&prev.prot_none_spans, &last);
         let map = TileMap {
-            spans: if removed.is_empty() { prev.spans.clone() } else { apply_flips(&prev.spans, &removed) },
-            pending_spans: prev.pending_spans.clone(),
-            prot_none_spans,
+            spans: apply_flips(&prev.spans, &ready),
+            pending_spans: apply_flips(&prev.pending_spans, &pending),
+            prot_none_spans: apply_flips(&prev.prot_none_spans, &pn),
             host_spans: prev.host_spans.clone(),
             reach_spans: prev.reach_spans.clone(),
             window_base: prev.window_base,
             window_origin: prev.window_origin,
             window_size: prev.window_size,
         };
-        Some(if removed.is_empty() { map } else { let host = map.host_spans.clone(); map.with_host(host) })
+        // The reach joins `spans` with the host-bound pages: only a span change can move it.
+        Some(if ready.is_empty() { map } else { let host = map.host_spans.clone(); map.with_host(host) })
     }
 }
 
@@ -191,9 +225,9 @@ impl<T> TileRegistry<T> {
 const FEW_FLIPS: usize = 32;
 
 /// [`apply_flips`] for a few flips: clones the spans (one memcpy) and edits them in place, one binary search per page.
-fn apply_few(spans: &[(u64, u64)], flips: &BTreeMap<u64, bool>) -> Vec<(u64, u64)> {
+fn apply_few(spans: &[(u64, u64)], flips: &[(u64, bool)]) -> Vec<(u64, u64)> {
     let mut out = spans.to_vec();
-    for (&va, &on) in flips {
+    for &(va, on) in flips {
         let i = out.partition_point(|s| s.1 <= va);
         let inside = out.get(i).is_some_and(|s| s.0 <= va);
         if on && !inside {
@@ -220,14 +254,14 @@ fn apply_few(spans: &[(u64, u64)], flips: &BTreeMap<u64, bool>) -> Vec<(u64, u64
 
 /// `spans` (sorted, disjoint, merged `[lo, hi)`) with every page of `flips` set (`true`) or cleared
 /// (`false`); one linear pass over the spans and the flips.
-fn apply_flips(spans: &[(u64, u64)], flips: &BTreeMap<u64, bool>) -> Vec<(u64, u64)> {
+fn apply_flips(spans: &[(u64, u64)], flips: &[(u64, bool)]) -> Vec<(u64, u64)> {
     if flips.is_empty() {
         return spans.to_vec();
     }
     if flips.len() <= FEW_FLIPS {
         return apply_few(spans, flips);
     }
-    let cleared: Vec<u64> = flips.iter().filter(|&(_, &on)| !on).map(|(&va, _)| va).collect();
+    let cleared: Vec<u64> = flips.iter().filter(|&&(_, on)| !on).map(|&(va, _)| va).collect();
     // Clear: split every span around the cleared pages inside it.
     let mut kept: Vec<(u64, u64)> = Vec::with_capacity(spans.len() + cleared.len());
     let mut at = 0;
@@ -247,7 +281,7 @@ fn apply_flips(spans: &[(u64, u64)], flips: &BTreeMap<u64, bool>) -> Vec<(u64, u
     }
     // Set: merge the two sorted interval lists.
     let mut out: Vec<(u64, u64)> = Vec::with_capacity(kept.len() + flips.len() - cleared.len());
-    let mut sets = flips.iter().filter(|&(_, &on)| on).map(|(&va, _)| (va, va + GRANULE)).peekable();
+    let mut sets = flips.iter().filter(|&&(_, on)| on).map(|&(va, _)| (va, va + GRANULE)).peekable();
     let mut kept = kept.into_iter().peekable();
     loop {
         let next = match (kept.peek(), sets.peek()) {
@@ -268,6 +302,7 @@ fn apply_flips(spans: &[(u64, u64)], flips: &BTreeMap<u64, bool>) -> Vec<(u64, u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     const P: u64 = GRANULE;
 
@@ -294,11 +329,12 @@ mod tests {
             let mut model: std::collections::BTreeSet<u64> = (0..n).map(|_| (rng.next() % 64) * P).collect();
             let mut spans = Vec::new();
             for &va in &model { push_span(&mut spans, va); }
-            let mut flips = BTreeMap::new();
+            let mut flip_map = BTreeMap::new();
             for _ in 0..rng.next() % 60 {
-                flips.insert((rng.next() % 72) * P, rng.next() & 1 == 0);
+                flip_map.insert((rng.next() % 72) * P, rng.next() & 1 == 0);
             }
-            for (&va, &on) in &flips {
+            let flips: Vec<(u64, bool)> = flip_map.into_iter().collect();
+            for &(va, on) in &flips {
                 if on { model.insert(va); } else { model.remove(&va); }
             }
             let mut want = Vec::new();
@@ -363,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn a_structural_change_forces_a_full_snapshot() {
+    fn a_host_binding_forces_a_full_snapshot_but_creation_does_not() {
         let mut reg: TileRegistry<u32> = TileRegistry::default();
         reg.insert_tile((1, 0), 0, &[0x100 * P], true);
         reg.insert_tile((1, 1), 1, &[0x101 * P], false);
@@ -371,7 +407,7 @@ mod tests {
         assert!(reg.snapshot_map_light(&prev).is_some(), "nothing changed: the light map is the old one");
         reg.set_prot_none((1, 1), true);
         reg.add_alias((1, 0), 0x200 * P);
-        assert!(reg.snapshot_map_light(&prev).is_none(), "an alias moved a span");
+        assert_eq!(reg.snapshot_map_light(&prev), Some(reg.snapshot_map_reference(1 << 40, 0, 512 << 30)), "an alias add is light");
         let full = map_of(&reg);
         reg.set_prot_none((1, 0), false);
         assert_eq!(reg.snapshot_map_light(&full), Some(reg.snapshot_map_reference(1 << 40, 0, 512 << 30)));
@@ -379,7 +415,53 @@ mod tests {
         assert_eq!(reg.snapshot_map_light(&full), Some(reg.snapshot_map_reference(1 << 40, 0, 512 << 30)), "a demotion only removes pages");
         let full = map_of(&reg);
         reg.set_pending((1, 1), true);
-        assert!(reg.snapshot_map_light(&full).is_none());
+        assert_eq!(reg.snapshot_map_light(&full), Some(reg.snapshot_map_reference(1 << 40, 0, 512 << 30)), "pending is light");
+        let full = map_of(&reg);
+        assert!(reg.bind_host_va(0x300 * P, (2, 0)));
+        assert!(reg.snapshot_map_light(&full).is_none(), "a host-bound page moves the reach: full rebuild");
+    }
+
+    /// The batch life of a tile (insert pending + protect flips, bind, ready) and every other mutation, in random order,
+    /// with several operations between two publishes: the light map is the full one every time, and light dominates.
+    #[test]
+    fn light_snapshot_equals_a_full_one_after_random_creation_and_removal() {
+        let mut rng = Rng(0x0bad_cafe_f00d_1234);
+        let mut reg: TileRegistry<u32> = TileRegistry::default();
+        let mut prev = map_of(&reg);
+        let (mut light_n, mut full_n) = (0, 0);
+        for step in 0..3000u32 {
+            for _ in 0..1 + rng.next() % 6 {
+                let key = (1 + rng.next() % 2, rng.next() % 48);
+                let va = (0x100 + rng.next() % 160) * P;
+                match rng.next() % 11 {
+                    0 | 1 => {
+                        if reg.get(key).is_none() {
+                            let mut vas = vec![va, (0x100 + rng.next() % 160) * P];
+                            if rng.next() & 1 == 0 { vas.push((0x100 + rng.next() % 160) * P); }
+                            reg.insert_tile(key, step, &vas, rng.next() & 1 == 0);
+                            if rng.next() % 3 != 0 { reg.set_pending(key, true); }
+                        }
+                    }
+                    2 => { reg.add_alias(key, va); }
+                    3 | 4 => { reg.set_pending(key, rng.next() & 1 == 0); }
+                    5 => { reg.set_prot_none(key, rng.next() & 1 == 0); }
+                    6 => { reg.drop_views_in(va, va + rng.next() % 5 * P); }
+                    7 => { reg.demote_page(key, false, rng.next() & 1 == 0); }
+                    8 => { reg.demote_page_cooldown(key, u64::from(step), 2, 3, false); }
+                    9 => { reg.demote_page_hold(key, 100); }
+                    _ => {
+                        if rng.next() % 40 == 0 { reg.bind_host_va((0x400 + rng.next() % 16) * P, (9, rng.next() % 4)); }
+                        if rng.next() % 40 == 0 { reg.take_host_bound_in(0x400 * P, 0x410 * P); }
+                    }
+                }
+            }
+            let want = reg.snapshot_map_reference(1 << 40, 0, 512 << 30);
+            match reg.snapshot_map_light(&prev) {
+                Some(light) => { light_n += 1; assert_eq!(light, want, "step {step}"); prev = light; }
+                None => { full_n += 1; prev = map_of(&reg); assert_eq!(prev, want, "step {step}"); }
+            }
+        }
+        assert!(light_n > 2000 && full_n < 200, "light {light_n} full {full_n}");
     }
 
     #[test]

@@ -328,3 +328,6 @@ fn a_seam_page_is_never_host_banned_or_cooling() {
     assert!(reg.unmark_seam((1, 4)));
     assert!(reg.is_host_or_cooling((1, 4), 21), "unmarked, the strike counts again");
 }
+
+#[path = "vram_tiles_bench_tests.rs"]
+mod bench;

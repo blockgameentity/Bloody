@@ -8,7 +8,7 @@ use victory_devmem::GRANULE;
 use super::super::vram::config;
 use super::super::vram_host::unprotect;
 use super::super::vram_sparse::unbind_mark;
-use super::{EVICTED, POOL, REG, TileLease, fast, publish, tiles_budget};
+use super::{EVICTED, POOL, REG, TileLease, fast, publish_prot, tiles_budget};
 
 pub(super) fn ensure_budget_for(want: usize, pool: &victory_vulkan::sparse_window::slabs::TileSlabPool) -> usize {
     let margin = config().map_or(8, |c| c.pressure_margin_pct);
@@ -69,7 +69,7 @@ pub(super) fn evict_coldest(count: usize) {
         Vec::new()
     };
     if !retired.is_empty() {
-        publish(&reg);
+        publish_prot(&reg);
         crate::list::stamp_memo::note_import_retired();
     }
     drop(reg);
@@ -94,6 +94,7 @@ pub(super) fn evict_coldest(count: usize) {
 
 /// Diagnostic reason why the first uncovered page of `[start, start + len)` did not promote.
 pub(super) fn first_uncovered_reason(start: u64, len: u64) -> (&'static str, u64) {
+    let _site = super::reglock::scope(super::reglock::Site::Census);
     let lo = start & !(GRANULE - 1);
     let hi = start.saturating_add(len).saturating_add(GRANULE - 1) & !(GRANULE - 1);
     let now = crate::frame::current();

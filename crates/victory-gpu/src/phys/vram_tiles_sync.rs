@@ -111,7 +111,7 @@ pub(super) fn on_remapped(start: u64, len: u64) {
             super::batch::alias::arm_and_bind(&mut reg, &remapped_adds);
         }
         if changed {
-            publish(&reg);
+            publish_prot(&reg);
         }
         (dropped_ranges, written_demotes)
     };
@@ -538,7 +538,7 @@ pub(super) fn tick() {
         }
         let expired = fast && reg.has_expired_cooldown(crate::frame::current());
         if changed {
-            publish(&reg);
+            publish_prot(&reg);
             crate::list::stamp_memo::note_import_retired();
         }
         (changed, expired, dead_ranges)

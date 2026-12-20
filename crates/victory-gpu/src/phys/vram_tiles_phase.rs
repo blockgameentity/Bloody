@@ -131,6 +131,13 @@ pub(super) fn publish_once() -> bool {
     *ON.get_or_init(|| on("VICTORY_VRAM_PROMOTE_PUBLISH_ONCE"))
 }
 
+/// Whether `promote_batch` takes its tile slots and the books' views before `REG` instead of under it (default on,
+/// `VICTORY_VRAM_REG_OUT=0` = under it, the old way; see the comment at the make phase).
+pub(super) fn reg_out() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on("VICTORY_VRAM_REG_OUT"))
+}
+
 /// The alias pages of a batch's tiles as the fewest contiguous ranges: `(PROT_NONE ranges, PROT_READ
 /// ranges)`, each sorted, disjoint and merged. `tiles`: `(alias pages, protect none)` per tile.
 pub(super) fn plan_protect(tiles: &[(&[u64], bool)]) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
