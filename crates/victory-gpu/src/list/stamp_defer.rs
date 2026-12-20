@@ -12,7 +12,7 @@
 //! (`descriptor::view`, `+0..+12`, written by our create/copy hooks) and the table's *address* (-> device address by the
 //! import tables), `execute_indirect` resolves its arguments through records and imports, `refresh_compute_roots` notes
 //! its tables again after demoting tiles. The diagnostics that do read stamped words (`desc_trace`, the frame dump,
-//! `VICTORY_CAPTURE`, `VICTORY_STAMP_VERIFY`) turn the deferral off ([`enabled`]).
+//! `VICTORY_CAPTURE`, `VICTORY_STAMP_VERIFY`, `VICTORY_TABLE_MIRROR`, which copies the tables at publish) turn the deferral off ([`enabled`]).
 //!
 //! **Ordering.** Every note takes a ticket under its shard's lock, so tickets rise along a shard's queue.
 //! [`join`] (called first thing in `queue::submit_to_vulkan`, on the title's thread, before streams are read or
@@ -62,6 +62,7 @@ thread_local! {
 fn reads_stamps() -> bool {
     crate::desc_trace::enabled()
         || crate::frame_dump::active()
+        || super::table_mirror::active()
         || ["VICTORY_CAPTURE", "VICTORY_STAMP_VERIFY"].iter().any(|v| std::env::var_os(v).is_some())
 }
 

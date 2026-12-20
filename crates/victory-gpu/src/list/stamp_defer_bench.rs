@@ -30,7 +30,14 @@ struct Result {
     frame_ms: f64,
 }
 
-fn run_thread(deferred: bool, t: usize, heap: &Slots, page: &Slots, joins: &std::sync::atomic::AtomicU64) -> Result {
+fn spin(ns: u64) {
+    let until = Instant::now() + Duration::from_nanos(ns);
+    while Instant::now() < until {
+        std::hint::spin_loop();
+    }
+}
+
+fn run_thread(deferred: bool, t: usize, spin_ns: u64, heap: &Slots, page: &Slots, joins: &std::sync::atomic::AtomicU64) -> Result {
     TEST_ON.with(|o| o.set(Some(deferred)));
     super::TEST_ON.with(|o| o.set(Some(true)));
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (t as u64 + 1));
@@ -58,6 +65,8 @@ fn run_thread(deferred: bool, t: usize, heap: &Slots, page: &Slots, joins: &std:
                 bind += started.elapsed();
                 tables += 1;
             }
+            // The rest of what recording a draw costs the job thread (w148: ~44 ms busy a frame, ~5k tables).
+            spin(spin_ns);
             if deferred && (n + 1) % BATCH == 0 {
                 // The submit thread's call, here on the recording thread: not part of its bind time.
                 let j = Instant::now();
@@ -71,14 +80,14 @@ fn run_thread(deferred: bool, t: usize, heap: &Slots, page: &Slots, joins: &std:
     Result { bind_ns: bind.as_nanos() as f64 / tables as f64, frame_ms: wall.elapsed().as_secs_f64() * 1e3 / FRAMES as f64 }
 }
 
-fn mode(deferred: bool, heap: &Slots, pages: &[Slots]) -> (f64, f64, u64) {
+fn mode(deferred: bool, spin_ns: u64, heap: &Slots, pages: &[Slots]) -> (f64, f64, u64) {
     super::super::table_store::clear();
     super::super::table_fill::clear();
     super::clear();
     let joins = std::sync::atomic::AtomicU64::new(0);
     let before = stamp_defer::run_ns();
     let out: Vec<Result> = std::thread::scope(|s| {
-        let hs: Vec<_> = (0..THREADS).map(|t| s.spawn({ let (joins, page) = (&joins, &pages[t]); move || run_thread(deferred, t, heap, page, joins) })).collect();
+        let hs: Vec<_> = (0..THREADS).map(|t| s.spawn({ let (joins, page) = (&joins, &pages[t]); move || run_thread(deferred, t, spin_ns, heap, page, joins) })).collect();
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
     stamp_defer::join();
@@ -87,7 +96,7 @@ fn mode(deferred: bool, heap: &Slots, pages: &[Slots]) -> (f64, f64, u64) {
     let frame = out.iter().map(|r| r.frame_ms).sum::<f64>() / THREADS as f64;
     let tables = (THREADS * TABLES * FRAMES) as u64;
     println!(
-        "{:<8} job thread: {bind:>7.0} ns/table in the bind call | thread wall {frame:>7.1} ms/frame | pool: {:>6.0} ns/table on workers, joins {} us total",
+        "{:<8} spin {spin_ns:>5} ns: job thread: {bind:>7.0} ns/table in the bind call | thread wall {frame:>7.1} ms/frame | pool: {:>6.0} ns/table on workers, joins {} us total",
         if deferred { "deferred" } else { "inline" },
         worker_ns as f64 / tables as f64,
         joins.load(SeqCst),
@@ -102,11 +111,13 @@ fn bench_stamp_defer() {
     let (cb, tex) = (0x6600_0000_0000u64, 0x72_0000_0000u64);
     let (heap, _) = world(cb, tex);
     let pages: Vec<Slots> = (0..THREADS).map(|t| Slots::low(PAGE + 1, 0x7a_0000_0000 + t as u64 * 0x40_0000)).collect();
-    for round in 0..2 {
-        println!("round {round}");
-        let (i_bind, i_frame, _) = mode(false, &heap, &pages);
-        let (d_bind, d_frame, _) = mode(true, &heap, &pages);
-        println!("  job-thread bind call x{:.1} lower, thread wall x{:.2}", i_bind / d_bind, i_frame / d_frame);
+    for spin_ns in [0, 4_000, 9_000] {
+        for round in 0..2 {
+            println!("round {round}");
+            let (i_bind, i_frame, _) = mode(false, spin_ns, &heap, &pages);
+            let (d_bind, d_frame, _) = mode(true, spin_ns, &heap, &pages);
+            println!("  job-thread bind call x{:.1} lower, thread wall (joins every {BATCH} tables included) x{:.2}", i_bind / d_bind, i_frame / d_frame);
+        }
     }
     retire_imports(cb, cb + (64 << 20));
     retire_imports(tex, tex + (TEXTURES << 16));
