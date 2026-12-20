@@ -1,7 +1,7 @@
 //! Monolithic graphics pipelines, including single-stage depth passes.
 use super::*;
 
-pub(super) type Stages = Vec<(String, String, Vec<u8>)>;
+pub(super) type Stages = Vec<(String, String, crate::spv_intern::Spv)>;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build(
@@ -24,7 +24,7 @@ pub(super) fn build(
     let fallback = victory_shader::emit::mesh_fallback();
     let shape = crate::pipeline::topology::of(topology);
     let mut modules = Vec::new();
-    let mut dump_stages: Vec<(String, String, Vec<u8>)> = Vec::new();
+    let mut dump_stages: Stages = Vec::new();
     let mut outputs: Option<Vec<u32>> = None;
     let mut max_spirv_bytes = 0usize;
     for shader in shaders {

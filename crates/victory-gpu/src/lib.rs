@@ -29,6 +29,8 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+mod dump_mem;
+mod spv_intern;
 mod held;
 mod fence_serial;
 mod fence_async;

@@ -125,6 +125,10 @@ pub(crate) fn begin_passes(device: &Device, dir: &std::path::Path, shown: Option
                 tracing::info!(%why, done = items.len(), "pass-target dump cut short");
                 break;
             }
+            // Over the dump's host budget: this one is left out, a smaller one later may still fit.
+            Err(why) if why.contains(crate::target::shown_async::BUDGET_REFUSED) => {
+                crate::dump_mem::note_skip(&format!("pass-target dump: {why}"));
+            }
             Err(_) => {}
         }
     }
@@ -206,6 +210,10 @@ pub(crate) fn dump_pass_targets_then(
         note_busy(number);
         return false;
     };
+    if let Err(why) = admit_round(shown) {
+        crate::dump_mem::note_skip(&why);
+        return false;
+    }
     // A timed dump otherwise excludes the one image the user actually saw.
     // Never substitute the last UI target when the presented image is gone.
     let present = shown.and_then(|key| {
@@ -227,6 +235,19 @@ pub(crate) fn dump_pass_targets_then(
         done();
     });
     true
+}
+
+/// Whether the PSS has room for the host buffers of this round (every target's readback is begun
+/// at once, each freed as the worker reads it, so the round's peak is about their sum plus the
+/// worker's decode of the largest one).
+fn admit_round(shown: Option<usize>) -> Result<(), String> {
+    let sizes: Vec<u64> = shown
+        .into_iter()
+        .chain(crate::frame_dump::last_pass_metas().into_iter().map(|m| m.target_key).filter(|k| shown != Some(*k)))
+        .filter_map(crate::target::shown_async::dump_bytes)
+        .collect();
+    let need = sizes.iter().sum::<u64>() + sizes.iter().max().copied().unwrap_or(0) / 2;
+    crate::dump_mem::admit(need)
 }
 
 /// [`dump_pass_targets_then`] with nothing to do afterwards.

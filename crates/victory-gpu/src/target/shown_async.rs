@@ -35,6 +35,17 @@ pub(crate) struct PendingPng {
     format_bits: i32,
     grid: Option<(u32, u32)>,
     copy: Option<(Option<Pending>, u32, u32)>,
+    /// The host bytes of the copy's buffer, booked under `VICTORY_DUMP_MEM_MIB` until it is read and freed.
+    _mem: Option<crate::dump_mem::Reservation>,
+}
+
+/// What a refused dump buffer says (a dump over its host budget is skipped, not queued).
+pub(crate) const BUDGET_REFUSED: &str = "dump budget";
+
+/// The bytes of the host buffer a dump of target `key` needs, if it has an image.
+pub(crate) fn dump_bytes(key: usize) -> Option<u64> {
+    let key = resolve_target_key(Some(key), false).ok()?.0;
+    TARGETS.with_ref(key, |t| victory_vulkan::readback::rgba_plan(&t.image).ok().map(|p| p.size)).flatten()
 }
 
 /// Runs `f` under [`crate::record::SUBMITTING`], or answers `None` if it is not free within
@@ -70,8 +81,15 @@ pub(crate) fn begin_png(
         .ok_or_else(|| "the last colour target has no image".to_owned())?;
     let format_bits = image.format_bits();
     let format = image.format();
+    // A dump (not a screenshot, which is the run's verdict) holds its host buffer under the dump budget.
+    let mem = if allow_fallback {
+        None
+    } else {
+        let size = victory_vulkan::readback::rgba_plan(&image).map_or(0, |p| p.size);
+        Some(crate::dump_mem::host().reserve(size).map_err(|why| format!("read back {key:#x}: {BUDGET_REFUSED}: {why}"))?)
+    };
     let skip = std::env::var_os("VICTORY_READBACK_TEST").is_some_and(|v| v == "skip");
-    let mut out = PendingPng { key, png: png.to_owned(), _image: Arc::clone(&image), format, format_bits, grid: None, copy: None };
+    let mut out = PendingPng { key, png: png.to_owned(), _image: Arc::clone(&image), format, format_bits, grid: None, copy: None, _mem: mem };
     if skip {
         let e = image.extent();
         tracing::warn!(width = e.width, height = e.height, "the readback is skipped (VICTORY_READBACK_TEST=skip): a blank frame");

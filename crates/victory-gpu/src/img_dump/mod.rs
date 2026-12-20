@@ -26,6 +26,12 @@
 //! written, and `index.txt` lists every image with its decoded view (`views::ImageView`).
 //! Depth images give the depth aspect (24-bit depth in the low 24 bits of a 32-bit word).
 //!
+//! Memory (`stage`, `write`, [`crate::dump_mem`]): the copies wait in a device-memory buffer (`VICTORY_DUMP_VRAM=0`: host
+//! memory, exact size) and are read back one image at a time through one reused host window, on the
+//! `img-dump-write` thread; the host bytes held at once stay under `VICTORY_DUMP_MEM_MIB` (256), and a round
+//! that would cross the soak's PSS ceiling (`VICTORY_PSS_CEILING_MIB`) is skipped and logged. The old
+//! `VICTORY_SNAPSHOT_BUDGET_MIB` no longer applies here.
+//!
 //! Caps: `VICTORY_DUMP_IMAGES_MAX` images per round (160), 64 MiB each, `VICTORY_DUMP_IMAGES_CELL` texels
 //! per cell side (0/unset: 20 columns), `VICTORY_DUMP_IMAGES_FRAMES` frames a round stays open (3: a round
 //! opens mid-frame at the first matching work, so a shader earlier in that frame would be missed).
@@ -37,19 +43,22 @@ mod attachment;
 mod constants;
 mod coverage;
 mod skin_inputs;
+mod stage;
 mod texels;
 mod views;
+mod write;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
-use victory_vulkan::copy_memory::{ImageToBuffer, MemoryCopy, Staging};
+use victory_vulkan::copy_memory::{ImageToBuffer, MemoryCopy};
 use victory_vulkan::stream::{Command, Stream, handles};
 
 pub(crate) use views::image_view;
 
+use crate::dump_mem;
 use crate::object::This;
 
 /// Set in a tagged copy's `note` (`args_snap` uses bit 62).
@@ -152,7 +161,8 @@ struct Job {
     label: String,
     entries: Vec<Entry>,
     constants: Option<constants::Snapshot>,
-    staging: Staging,
+    /// The staging buffer and the budget bytes it holds; dropped when the files are written.
+    held: stage::Held,
 }
 
 #[derive(Default)]
@@ -368,20 +378,20 @@ pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
     if let Some(cb) = &constants {
         total = cb.end();
     }
-    // Taken before the spec counts as fired: b31d marked the TL spec fired, then lost the job
-    // silently because the MM job still held 512 MiB of the 768 MiB staging budget (a buffer
-    // returns to the pool only once its files are written). A refused buffer retries next draw.
-    let staging = match crate::texcopy::take(queue.device(), total + 16) {
-        Ok(s) => s,
+    // Taken before the spec counts as fired (b31d marked the TL spec fired, then lost the job silently
+    // when the staging budget was held by jobs not yet written). A refused buffer retries at the next
+    // draw; nothing grows the process past `VICTORY_DUMP_MEM_MIB` or the PSS room (`dump_mem`).
+    let held = match stage::acquire(queue.device(), total + 16, write::window_need(&entries, constants.as_ref())) {
+        Ok(h) => h,
         Err(why) => {
-            census(4, "no staging buffer (budget held by jobs not yet written)");
-            skip_note(&label, &[format!("{why}: {} MiB wanted (VICTORY_SNAPSHOT_BUDGET_MIB raises the budget)", (total + 16) >> 20)]);
+            census(4, "no staging buffer (budget or PSS room)");
+            dump_mem::note_skip(&format!("image dump of {label} skipped: {why}"));
             return;
         }
     };
+    let staging = &held.staging;
     let claimed = STATE.lock().round.as_mut().is_some_and(|r| r.frame == opened && r.claim(&hit, cfg.repeat));
     if !claimed {
-        crate::texcopy::give(staging);
         return;
     }
     let id = NEXT.fetch_add(1, Relaxed);
@@ -423,16 +433,14 @@ pub(crate) fn after_work(this: This, compute: bool, push: fn(This, Command)) {
         }),
     );
     IMAGES.fetch_add(entries.len() as u64, Relaxed);
-    let job = Job { frame, dir, label, entries, staging, constants };
+    let job = Job { frame, dir, label, entries, held, constants };
     let mut table = TABLE.lock();
     let (jobs, order) = table.get_or_insert_with(|| (HashMap::new(), Vec::new()));
     jobs.insert(id, job);
     order.push(id);
     while order.len() > KEPT {
         let old = order.remove(0);
-        if let Some(j) = jobs.remove(&old) {
-            crate::texcopy::give(j.staging);
-        }
+        jobs.remove(&old);
     }
 }
 
@@ -496,65 +504,9 @@ pub(crate) fn completed_on(compute: bool, done: u64) {
         *due = kept;
         ready.into_iter().map(|(_, _, j)| j).collect()
     };
-    let cell = config().as_ref().map_or(0, |c| c.cell);
     for job in ready {
-        write_job(&job, cell);
-        crate::texcopy::give(job.staging);
+        write::submit(job);
     }
-}
-
-fn write_job(job: &Job, cell: usize) {
-    let total = job.constants.as_ref().map_or_else(
-        || job.entries.last().map_or(0, |e| e.offset + e.bytes),
-        constants::Snapshot::end,
-    ) as usize;
-    // SAFETY: the queue completed the submission that copied into it.
-    let all = unsafe { job.staging.bytes(total) };
-    if let Err(e) = std::fs::create_dir_all(&job.dir) {
-        tracing::warn!("image dump: {}: {e}", job.dir.display());
-        return;
-    }
-    let short: String = job
-        .label
-        .rsplit(['(', ':'])
-        .next()
-        .unwrap_or("")
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .take(40)
-        .collect();
-    let short = if short.is_empty() { "work".into() } else { short };
-    let seq = std::fs::read_dir(&job.dir).map_or(0, |d| d.count() / 3);
-    let mut index = String::new();
-    if let Some(cb) = &job.constants {
-        index.push_str(&cb.write(&job.dir, seq, all));
-    }
-    if let [after, before, ..] = &job.entries[..] && before.name == "rt0-before" {
-        let data = |e: &Entry| &all[e.offset as usize..(e.offset + e.bytes) as usize];
-        let (changed, widest) = attachment::changes(data(after), data(before), after.width as usize, after.fmt.bytes());
-        index.push_str(&format!("RT0 pair {seq:03} changed_pixels={changed} max_changed_in_row={widest}\n"));
-    }
-    let mut empty = 0usize;
-    for (n, e) in job.entries.iter().enumerate() {
-        let bytes = &all[e.offset as usize..(e.offset + e.bytes) as usize];
-        let base = job.dir.join(format!("{:03}-{short}-{}", seq + n, e.name));
-        let (w, h) = (e.width as usize, e.height as usize);
-        let title = format!("{} frame {} {}\n{}", job.label, job.frame, e.name, e.desc);
-        let _ = std::fs::write(base.with_extension("raw"), bytes);
-        let _ = std::fs::write(base.with_extension("cells.txt"), texels::report(&title, e.fmt, bytes, w, h, cell));
-        let k = (320 / w.max(1)).clamp(1, 32);
-        let (px, pw, ph) = texels::enlarge(&texels::rgba(e.fmt, bytes, w, h), w, h, k);
-        let _ = std::fs::write(base.with_extension("png"), victory_vulkan::png::rgba_png(pw as u32, ph as u32, &px));
-        index.push_str(&format!("{} frame={} {} {}x{} -> {}\n  {}\n", job.label, job.frame, e.name, w, h, base.display(), e.desc));
-        let content = texels::content_line(bytes);
-        empty += usize::from(content.contains("EMPTY"));
-        index.push_str(&content);
-    }
-    use std::io::Write as _;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(job.dir.join("index.txt")) {
-        let _ = f.write_all(index.as_bytes());
-    }
-    tracing::info!("image dump: {} image(s) of {} at frame {} -> {} ({empty} all zero)", job.entries.len(), job.label, job.frame, job.dir.display());
 }
 
 #[cfg(test)]

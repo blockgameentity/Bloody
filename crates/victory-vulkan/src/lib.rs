@@ -32,6 +32,7 @@ mod cache_io;
 mod cache_merge;
 pub mod checkpoints;
 pub mod command;
+pub mod buffer_drain;
 pub mod copy_memory;
 pub mod component_mapping;
 pub mod copy_region;

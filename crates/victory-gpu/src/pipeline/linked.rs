@@ -136,7 +136,7 @@ fn part_for(
 /// What a linked pipeline was made from: its parts, kept for an optimised
 /// relink of the same parts, and their stages for the frame dump.
 pub(super) struct Linked {
-    pub(super) stages: Vec<(String, String, Vec<u8>)>,
+    pub(super) stages: Vec<(String, String, crate::spv_intern::Spv)>,
     parts: Vec<Arc<Part>>,
     big: bool,
 }

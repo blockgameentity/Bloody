@@ -118,6 +118,12 @@ impl Setup {
             (options.window && std::env::var_os("VICTORY_PAD").is_none())
                 .then_some(("VICTORY_PAD", "default")),
         )
+        // The ceiling the soak enforces (MiB of PSS): a dump round reads it to skip itself instead of
+        // crossing it (`victory_gpu::dump_mem`). The caller's own value wins.
+        .envs(
+            (options.max_rss > 0 && std::env::var_os("VICTORY_PSS_CEILING_MIB").is_none())
+                .then(|| ("VICTORY_PSS_CEILING_MIB", options.max_rss.to_string())),
+        )
         .env("VICTORY_SEH_TRACE", seh_trace)
         .env("VICTORY_TRACE_FILE", &trace_file)
         .env("VICTORY_WINDOW_STATS", &window_stats_path)

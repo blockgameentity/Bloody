@@ -446,7 +446,7 @@ mod tests {
 pub(super) fn made_ok(
     pipeline: Pipeline,
     topology: u32,
-    dump_stages: Vec<(String, String, Vec<u8>)>,
+    dump_stages: super::whole::Stages,
     shaders: &[Arc<Shader>],
     spirv_bytes: usize,
     began: std::time::Instant,

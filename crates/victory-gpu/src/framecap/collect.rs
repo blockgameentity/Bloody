@@ -221,7 +221,7 @@ pub(crate) fn prepare(
                 .map(|(stage, hash, spv)| StageRec { stage: stage.clone(), hash: hash.clone(), spirv: spirv_name(stage, hash, spv) })
                 .collect();
             let blobs: Vec<(String, Vec<u8>)> =
-                p.stages.iter().map(|(stage, hash, spv)| (spirv_name(stage, hash, spv), spv.clone())).collect();
+                p.stages.iter().map(|(stage, hash, spv)| (spirv_name(stage, hash, spv), spv.to_vec())).collect();
             let rec = PipelineRec {
                 handle: raw,
                 compute: p.compute,

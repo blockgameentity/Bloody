@@ -27,7 +27,7 @@ fn the_latches_pick_frames() {
 fn the_hooks_do_nothing_when_off() {
     let _serial = crate::test_serial::lock();
     assert!(!armed());
-    let stages = vec![("vertex".to_owned(), "ab".to_owned(), vec![1u8; 1 << 20])];
+    let stages = vec![("vertex".to_owned(), "ab".to_owned(), std::sync::Arc::<[u8]>::from(vec![1u8; 1 << 20]))];
     let t = std::time::Instant::now();
     for i in 0..1_000_000u64 {
         pipes::note_graphics(i, 3, "state", &stages, "label");
