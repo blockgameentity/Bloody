@@ -282,3 +282,21 @@ yapfast test loops ran through it (load 24-30). Its stall table is still useful:
 asleep in `__futex_wait` (title blocked up to a `ReleaseSemaphore` burst; `table_stamp`; `pipe_wait`), plus title stretches in
 `unlink_file_vma_batch_final` / `vm_mmap_pgoff` (the title's own munmap/mmap, i.e. the mmap lock). Next load: `--for 120`
 so the steady window (second half) starts well after the world, and a stricter gate (load < 14, six checks in a row).
+
+## w212 (2026-12-20): `--for 120`, quiet start (load 6.7). Valid, and worse than w210: the mmap lock.
+
+`target/loop/w212-critpath-long`: steady window 60-120 s, **6.8 fps (wall), frame 146.6 ms, GPU 67.6 ms/frame, busy 43 %**.
+The world came at 23-34 s. The "cold cache" flag is 2 new translations in 0.6 s (same SPIR-V cache dir as w210), so it is
+not the cause. Path 127 ms/frame: job hooks 44.5 (table_stamp 22.5) + job title 42.7 + submit hooks 26.3 (value_hold 8.3,
+plan 6.7, execute 6.3) + GPU-wait 10.2. **Stalls >= 50 ms: 151 stretches, 49 % of the path** (w210: ~20 %), named by the new
+kernel-wait sampler:
+- `table_stamp` asleep in `__futex_wait`: 18x, 4.25 s (max 589 ms), all job threads together.
+- `submit.value_hold` / `submit.plan` asleep in **`process_vm_rw`** (value-wait reads of title memory through
+  `process_vm_readv`): 15x 3.2 s + 7x 1.0 s + 5x 0.7 s.
+- job title asleep in `__futex_wait` up to a `ReleaseSemaphore` burst, or in **`vm_mmap_pgoff`** (the title's own
+  mmap through our HLE).
+
+Reading: a **kernel mmap-lock convoy**. Every mmap/munmap/mprotect takes `mmap_lock` for writing: the title's VirtualAlloc
+and XMem calls, and our VRAM-tile `mprotect` (w210: 7,191 protect calls, 4.9 s wall). Page faults and `process_vm_readv`
+take it for reading and queue behind a writer; a thread that holds one of our locks while it faults or reads makes the other
+job threads' futex waits. Being fixed CPU-only next.
