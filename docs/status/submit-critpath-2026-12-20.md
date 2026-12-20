@@ -220,3 +220,9 @@ The 70 frames over 120 ms are 48 % of the window, and the 32 over 200 ms are 32 
 is mostly about scene-change hitches**: new pipelines (queue 30-150 ms, link up to 90 ms each, submissions blocked in
 `pipe_wait`), tile/shadow faults and the stalls that chain behind them. The per-frame mean of `table_stamp` and
 the other hooks is the smaller part.
+
+### The wait patch took effect (w207 vs w208 profiles of guest-19, 199 Hz)
+
+Samples inside the title's fence-wait function `+0x4fb0ad0` (the monitorx/mwaitx loop): w207 835 of 6,094, w208 13 of
+6,273. The loop is now a `Sleep(0)` spin with no SIGILL per pass; what is left on the path is the wait itself (8.1
+ms/frame of `Sleep` calls), which belongs to whoever writes the counter.
