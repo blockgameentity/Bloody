@@ -300,3 +300,18 @@ Reading: a **kernel mmap-lock convoy**. Every mmap/munmap/mprotect takes `mmap_l
 and XMem calls, and our VRAM-tile `mprotect` (w210: 7,191 protect calls, 4.9 s wall). Page faults and `process_vm_readv`
 take it for reading and queue behind a writer; a thread that holds one of our locks while it faults or reads makes the other
 job threads' futex waits. Being fixed CPU-only next.
+
+## w213 (2026-12-20): mmap-lock fixes merged (`7af15328`). GPU busy 43 % -> 70 % on the 120 s run.
+
+`target/loop/w213-critpath-mmaplock`, quiet start (load 6.0), same 60-120 s window as w212. **9.9 fps steady, frame 105.8 ms,
+GPU 69.2 ms/frame, busy 70 %** (w212: 6.7 fps, 146.6, 67.6, 43 %). Path 96.4 ms/frame = job title 41.6 + job hooks 32.8
+(table_stamp 13.0) + GPU-wait 13.1 + **submit hooks 5.9 (w212 26.3; `process_vm_rw` gone from the stall table)**. Stalls >= 50 ms:
+105 stretches, 27.8 % of the path (w212 48.9 %).
+
+Left in the stall table:
+- job title asleep in `__futex_wait` with no recorded wait (4.2 s, max 1,575 ms; plus 1.1 + 0.8 + 0.7 + 0.5 s variants). With
+  `VICTORY_CRIT_HLE=cold` the hot imports (critical sections, SRW locks, WaitOnAddress) are not recorded, so this is most
+  likely the title waiting on one of its own locks. Next: one load with `VICTORY_CRIT_HLE=all` to name it.
+- job title in `vm_mmap_pgoff` (0.65 s): still the mmap lock.
+- `table_stamp` in `__futex_wait` (8x, 0.88 s) and in **`hrtimer_nanosleep`** (7x, 0.50 s): our own code sleeps inside the
+  stamp path.
