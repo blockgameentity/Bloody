@@ -45,3 +45,11 @@ reported a child with no remaining memory and no Xid. Later runs waited for
 23 GiB system memory available and quiet compiler activity, checked RAM during
 the load and interrupted the soak below 3 GiB available. They used the reduced
 pipeline prefetch setting above. No live asset pool was resized.
+
+## Default on (2026-12-20 afternoon)
+
+`VICTORY_STAMP_MEMO_TILE` is now on by default (`=0` = old). The w193 device loss it was suspected of was a freed
+import read by the GPU (`docs/status/w193-import-retire-2026-12-20.md`, fixed by `VICTORY_RETIRE_GROUP`); the fault
+address was a host import, which the tile proof never hands out, and w194 ran the w193 switches (this one on) 106 s
+without a fault. Reason for the default: the CPU cut on the job threads (w188: re-resolved per hit 53 % -> 32 %,
+table_stamp 55.8 -> 43.4 ms/frame summed), in line with the goal of getting the frame GPU-bound.

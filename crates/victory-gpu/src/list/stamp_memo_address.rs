@@ -1,5 +1,6 @@
 //! Keep tile addresses in the local memo only under the published map that proved them.
-//! VICTORY_STAMP_MEMO_TILE=1 opts in. A shared copy has gens=MAX and no tile proof.
+//! VICTORY_STAMP_MEMO_TILE: default on (`=0` = old: re-resolve every tile-window hit). A shared copy has gens=MAX
+//! and no tile proof.
 use super::{C, MEMO, Memo, count, shared};
 use crate::phys::vram_tiles;
 
@@ -18,7 +19,7 @@ impl Tile {
     #[inline]
     pub(super) fn begin() -> Option<Self> {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_STAMP_MEMO_TILE").is_some_and(|v| v == "1"))
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_STAMP_MEMO_TILE").is_none_or(|v| v != "0"))
             || !vram_tiles::enabled()
         {
             return None;
