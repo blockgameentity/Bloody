@@ -1,0 +1,41 @@
+"""Run with python3 -I scripts/test_hair_grids.py."""
+import runpy
+import tempfile
+import unittest
+from pathlib import Path
+
+hair = runpy.run_path(str(Path(__file__).with_name("hair_grids.py")))
+
+
+class Coverage(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def put(self, second, frame, draw=False, image="0x1", count=0):
+        name = "VS_HairStrandGeometry-rt0" if draw else "CS_HairTileClassify-r1s0-srv"
+        path = self.root / f"at-{second}/images/000-{name}.cells.txt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"4b064902 frame {frame} {name}\nvk_image={image} vkfmt=101\n"
+                        f"format 2560x1440, cell\nnon-zero texels {count} of 3686400 (0%)\n")
+
+    def get(self, frame):
+        return hair["coverage"](hair["samples"](self.root)[frame])
+
+    def test_rounds_do_not_define_frame_identity(self):
+        self.put(61, 100, draw=True, count=23)
+        self.put(66, 100)
+        self.assertEqual(self.get(100), (23, 0))
+        self.assertEqual(self.get(101), (None, None))
+
+    def test_distinct_images_or_repeated_frames_are_not_paired(self):
+        self.put(61, 100, draw=True, image="0x2")
+        self.put(61, 100, count=14)
+        self.assertEqual(self.get(100), (None, 14))
+        self.put(66, 100, count=14)
+        self.assertEqual(self.get(100), (None, None))
+
+
+if __name__ == "__main__":
+    unittest.main()

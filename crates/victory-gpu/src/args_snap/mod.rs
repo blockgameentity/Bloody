@@ -18,6 +18,7 @@
 //! GPU copies and barriers, so use a separate run for timing.
 
 mod dispatch;
+mod work;
 mod plan;
 pub(crate) mod tex_trace;
 pub(crate) mod trace;
@@ -79,6 +80,7 @@ pub(crate) fn enabled() -> bool {
 
 /// `streams` with the copies inserted.
 pub(crate) fn inject(device: &Device, streams: Vec<Stream>) -> Vec<Stream> {
+    work::record(&streams);
     let filters = dispatch::filters();
     let streams = if filters.is_empty() || LOGGED.load(Relaxed) >= max_logged() {
         streams

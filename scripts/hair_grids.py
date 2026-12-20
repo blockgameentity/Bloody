@@ -26,28 +26,46 @@ def grids(lines):
     return result
 
 
-def visibility(folder, frame):
-    inputs = list(folder.glob("*-CS_HairTileClassify-r1s0-srv.cells.txt"))
-    if len(inputs) != 1:
-        return None
-    lines = inputs[0].read_text().splitlines()
-    if len(lines) < 4 or f" frame {frame} " not in lines[0] or "vkfmt=101 2560x1440 " not in lines[1]:
-        return None
-    count = re.search(r"non-zero texels (\d+) of 3686400 ", lines[3])
-    return int(count[1]) if count else None
+def samples(run):
+    """Match the actual image frame, even when two dump rounds straddle a shot."""
+    result = defaultdict(dict)
+    for pattern, kind in [("*-CS_HairTileClassify-r1s0-srv.cells.txt", "visibility"),
+                          ("*-VS_HairStrandGeometry-rt0.cells.txt", "draw")]:
+        for path in run.glob("at-*/images/" + pattern):
+            with path.open() as f:
+                title, desc, fmt, stats = [f.readline() for _ in range(4)]
+            frame = re.search(r" frame (\d+) ", title)
+            if not frame:
+                continue
+            row = result[int(frame[1])]
+            image = re.search(r"\bvk_image=(0x[0-9a-fA-F]+)\b", desc)
+            count = re.match(r"non-zero texels (\d+) of 3686400 ", stats)
+            valid = (re.search(r"\bvkfmt=101\b", desc) and "2560x1440," in fmt
+                     and image and count and int(count[1]) <= 3686400)
+            if kind == "draw" and "4b064902" not in title:
+                continue
+            row[kind] = (image[1], int(count[1])) if valid and kind not in row else None
+    return result
+
+
+def coverage(row):
+    draw, visible = row.get("draw"), row.get("visibility")
+    # Only attribute an early draw to the classifier if both see the same image.
+    first = draw[1] if draw and visible and draw[0] == visible[0] else None
+    return first, visible[1] if visible else None
 
 
 def report(run):
     with (run / "run-1-1.log").open() as log:
         captures = grids(log)
-    print(run, "frame visibility groups[0..7] hair skin")
+    images = samples(run)
+    print(run, "frame first_draw visibility groups[0..7] hair skin")
     rows = MATERIAL.findall((run / "report.txt").read_text())
     if not rows:
         raise ValueError(f"{run}: no hair counts in report")
     for folder, hair, skin, frame in rows:
         counts = captures[int(frame)]
-        visible = visibility(run / folder / "images", frame)
-        fields = [visible, *(counts.get(h) for h in RESOLVES)]
+        fields = [*coverage(images[int(frame)]), *(counts.get(h) for h in RESOLVES)]
         print(folder, frame, *("?" if v is None else v for v in fields), hair, skin)
 
 
