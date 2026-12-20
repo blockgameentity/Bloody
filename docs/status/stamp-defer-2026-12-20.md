@@ -47,3 +47,19 @@ next bind re-notes and restamps).
 `scripts/gpu ./target/release/victory-soak --window --ab-live 'plain,VICTORY_STAMP_DEFER=1' --ab-skip-warm --max-rss 20480 --profile-threads guest-23,guest-24 --out target/loop/sdefer -- ./target/release/victory run <exe> --execute`
 Leave `VICTORY_STAGE_TIMERS` unset for the fps read. Check `stamp_defer.{join_waits,join_wait_us,deduped,inline_full,join_stolen,panicked}`,
 job-thread busy %, `t.table_stamp`, picture (lit %) unchanged. Default-on only if the picture is equal and `join_wait_us` per frame is small.
+
+## w195: one load with `VICTORY_STAMP_DEFER=1` (2026-12-20 14:20, not an A/B; host load 13.7 -> 19.9)
+
+`target/loop/w195-defer`. No Xid, ran past `--for`, picture lit (gbuffer 79 %, lit 90 %, final 84 %).
+- 7.99 fps steady, frame 128 ms, GPU 53.9 ms/frame, **GPU busy 41 %** (plain loads: ~95 ms, 58-63 %). Worse.
+- Job threads 17 % of a core (were ~37 %): the stamping left them. `t.table_stamp` 60.4 ms/frame now sits on
+  `stamp-defer-*` (stamp-defer-1 30.7 ms/frame).
+- **Per job 20.9 us** (`run_us` 44.9 s / 2.15M jobs) against 2.1 us in the bench: cold caches and per-thread memos
+  that do not follow the table (each table maps to one worker; the job threads' L1 memos and witnesses are not used).
+- **Joins wait**: 4,011 join waits, 15.4 s in all (~24 ms/frame) on the submitting thread; guest-20 in submit 65 ms/frame
+  (slot wait 27.9, execute 25.6, other 11.4). The critical path moved from the job threads to the submit thread.
+- Stays off. To be worth it, a deferred job must cost about what an inline one does and joins must rarely wait.
+
+New in this run's `perf publish`: GPU progress is told to the title with a FIFO delay of **4.2 ms mean, max 99 ms**
+(fence-async; 31,418 of 52,186 already complete when picked up, mean 4.2 ms); queue holds ended by the 1 ms poll 3,418,
+presents that waited for a backlog 14.4 ms/frame.
