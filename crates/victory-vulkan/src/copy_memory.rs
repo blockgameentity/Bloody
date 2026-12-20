@@ -210,6 +210,74 @@ pub struct ImageToBuffer {
     /// `(columns, rows)`: instead of the whole rectangle, one texel from the middle of each cell of
     /// that grid over it, packed row by row (`row_length` is not used). `(0, 0)`: the rectangle.
     pub grid: (u32, u32),
+    /// Slices (z extent) of a 3D image copied one after another, tightly (`1` = one slice, the old
+    /// copy). Slice `k` starts at `buffer_offset + k * slice_bytes(..)`.
+    pub depth: u32,
+    /// Copy the stencil aspect (one byte a texel) of a depth-stencil image instead of its depth.
+    pub stencil: bool,
+}
+
+impl ImageToBuffer {
+    /// Mip 0 / layer 0 from `(0, 0)`, one slice, tight rows, into `buffer` at `buffer_offset`.
+    pub fn rect(image: vk::Image, format: vk::Format, extent: (u32, u32), buffer: vk::Buffer, buffer_offset: vk::DeviceSize) -> Self {
+        Self {
+            image,
+            format,
+            sub: (0, 0),
+            offset: (0, 0),
+            extent,
+            buffer,
+            buffer_offset,
+            row_length: 0,
+            grid: (0, 0),
+            depth: 1,
+            stencil: false,
+        }
+    }
+
+    pub fn sub(self, mip: u32, layer: u32) -> Self {
+        Self { sub: (mip, layer), ..self }
+    }
+
+    pub fn at(self, x: u32, y: u32) -> Self {
+        Self { offset: (x, y), ..self }
+    }
+
+    pub fn row_length(self, texels: u32) -> Self {
+        Self { row_length: texels, ..self }
+    }
+
+    pub fn grid(self, columns: u32, rows: u32) -> Self {
+        Self { grid: (columns, rows), ..self }
+    }
+
+    /// `slices` z slices of a 3D image (at least one).
+    pub fn slices(self, slices: u32) -> Self {
+        Self { depth: slices.max(1), ..self }
+    }
+
+    /// The stencil aspect instead of the depth.
+    pub fn stencil_aspect(self) -> Self {
+        Self { stencil: true, ..self }
+    }
+
+    /// The one aspect a buffer copy takes: the stencil when asked and the format has one, the depth of a
+    /// depth-stencil image, else the format's own.
+    pub fn aspect(&self) -> vk::ImageAspectFlags {
+        let all = crate::format::aspect(self.format);
+        if self.stencil && all.contains(vk::ImageAspectFlags::STENCIL) {
+            vk::ImageAspectFlags::STENCIL
+        } else if all.contains(vk::ImageAspectFlags::DEPTH) {
+            vk::ImageAspectFlags::DEPTH
+        } else {
+            all
+        }
+    }
+}
+
+/// Bytes between two slices of a tight multi-slice copy of `rows` rows of `row_texels` texels.
+pub fn slice_bytes(rows: u32, row_texels: u32, texel_bytes: u64) -> u64 {
+    u64::from(rows) * u64::from(row_texels) * texel_bytes
 }
 
 /// The `vkCmdCopyImageToBuffer` region this states.
@@ -219,12 +287,7 @@ pub fn region(r: &ImageToBuffer) -> vk::BufferImageCopy {
         .buffer_row_length(r.row_length)
         .buffer_image_height(0)
         .image_subresource(vk::ImageSubresourceLayers {
-            // A buffer copy takes one aspect: the depth of a depth-stencil image.
-            aspect_mask: if crate::format::aspect(r.format).contains(vk::ImageAspectFlags::DEPTH) {
-                vk::ImageAspectFlags::DEPTH
-            } else {
-                crate::format::aspect(r.format)
-            },
+            aspect_mask: r.aspect(),
             mip_level: r.sub.0,
             base_array_layer: r.sub.1,
             layer_count: 1,
@@ -237,7 +300,7 @@ pub fn region(r: &ImageToBuffer) -> vk::BufferImageCopy {
         .image_extent(vk::Extent3D {
             width: r.extent.0,
             height: r.extent.1,
-            depth: 1,
+            depth: r.depth.max(1),
         })
 }
 
@@ -267,6 +330,7 @@ pub fn regions(r: &ImageToBuffer) -> Vec<vk::BufferImageCopy> {
                 extent: (1, 1),
                 buffer_offset: r.buffer_offset + u64::from(y * cols + x) * texel,
                 row_length: 0,
+                depth: 1,
                 ..*r
             })
         })
@@ -357,6 +421,8 @@ mod tests {
             buffer_offset: 512,
             row_length: 16,
             grid: (0, 0),
+            depth: 1,
+            stencil: false,
         };
         let c = region(&r);
         assert_eq!(

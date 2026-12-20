@@ -211,17 +211,12 @@ fn a_bind_takes_the_formats_of_the_pass_that_follows_or_holds_it() {
 fn the_two_copies_that_had_no_record_form_round_trip() {
     use crate::copy_memory::ImageToBuffer;
     use crate::depth_copy::{DepthCopy, DepthCopyMode};
-    let read_back = Command::CopyImageToBuffer(ImageToBuffer {
-        image: vk::Image::from_raw(0x10),
-        format: vk::Format::BC7_UNORM_BLOCK,
-        sub: (2, 1),
-        offset: (4, 8),
-        extent: (16, 16),
-        buffer: vk::Buffer::from_raw(0x40),
-        buffer_offset: 512,
-        row_length: 64,
-        grid: (0, 0),
-    });
+    let read_back = Command::CopyImageToBuffer(
+        ImageToBuffer::rect(vk::Image::from_raw(0x10), vk::Format::BC7_UNORM_BLOCK, (16, 16), vk::Buffer::from_raw(0x40), 512)
+            .sub(2, 1)
+            .at(4, 8)
+            .row_length(64),
+    );
     let depth = |mode| {
         Command::CopyDepthFromImage(DepthCopy {
             src_image: vk::Image::from_raw(0x10),

@@ -83,17 +83,10 @@ pub(super) fn record(
     if place.2 < needed {
         return Err("the destination's buffer ends before the read back does");
     }
-    let copy = ImageToBuffer {
-        image: image(raw),
-        format: vk_format,
-        sub: (mip, layer),
-        offset: (left, top),
-        extent: (w, h),
-        buffer: buffer(place.0),
-        buffer_offset: place.1,
-        row_length: row,
-        grid: (0, 0),
-    };
+    let copy = ImageToBuffer::rect(image(raw), vk_format, (w, h), buffer(place.0), place.1)
+        .sub(mip, layer)
+        .at(left, top)
+        .row_length(row);
     super::vulkan(list).ok_or("no list")?.stream_mut().push(Command::CopyImageToBuffer(copy));
     Ok(())
 }

@@ -21,6 +21,16 @@ pub(super) struct ImageEntry {
     pub view_dxgi: u32,
     pub key: u64,
     pub raw: PathBuf,
+    /// Z slices in `raw` (the head line's `WxHxD`; `1` for a 2D image and for every dump before slices were kept).
+    pub depth: u32,
+    /// The stencil aspect (R8_UINT, `w * h` bytes) the dump kept beside this depth-stencil image.
+    pub stencil_raw: Option<PathBuf>,
+    /// `Some(hash prefix)`: a snapshot taken right after that producer (`VICTORY_DUMP_AFTER`), not the consumer's own image.
+    pub after: Option<String>,
+    /// This entry is the stencil aspect of the entry before it (`parse_images` folds it into `stencil_raw`).
+    pub is_stencil: bool,
+    /// The frame the dump took the image at (`frame=` of the head line).
+    pub frame: u64,
     /// The shader the dump was taken for (`CS_GenerateMaterialMasks`, `VS_TiledLighting`).
     pub label: String,
 }
@@ -59,6 +69,13 @@ pub(super) fn images_dir(dir: &Path) -> Option<PathBuf> {
 /// The `VICTORY_DUMP_VIEW_BIN` directory for an `ARCHDIFF_TL` dump: `<dir>/views` itself when it holds an
 /// `index.txt`, else the newest per-frame subdirectory (`views/f5010`) that does.
 pub(super) fn views_dir(root: &Path) -> PathBuf {
+    views_dir_near(root, None)
+}
+
+/// [`views_dir`], but the per-frame subdirectory closest to `frame` (the frame the images were taken at; ties go to the
+/// later one) instead of the newest: the periodic dump runs about once a second and the newest one is seconds away from
+/// an `--dump-at` round (p3-hair: images of frame 13153, views of 13200). `None` = the newest.
+pub(super) fn views_dir_near(root: &Path, frame: Option<u64>) -> PathBuf {
     let v = root.join("views");
     if v.join("index.txt").exists() {
         return v;
@@ -68,16 +85,28 @@ pub(super) fn views_dir(root: &Path) -> PathBuf {
     for base in std::iter::once(v.clone()).chain(up) {
         let mut subs: Vec<PathBuf> =
             std::fs::read_dir(&base).ok().into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.join("index.txt").exists()).collect();
-        subs.sort_by_key(|p| p.file_name().and_then(|n| n.to_str()).and_then(|n| n.trim_start_matches('f').parse::<u64>().ok()).unwrap_or(0));
-        if let Some(last) = subs.pop() {
-            return last;
+        subs.sort_by_key(|p| frame_of(p));
+        let best = match frame {
+            Some(f) => subs.iter().min_by_key(|p| (frame_of(p).abs_diff(f), std::cmp::Reverse(frame_of(p)))).cloned(),
+            None => subs.pop(),
+        };
+        if let Some(best) = best {
+            return best;
         }
     }
     v
 }
 
-/// Every image of an `img_dump` index, in file order.
-pub(super) fn parse_images(dir: &Path) -> Vec<ImageEntry> {
+/// `(is stencil, after hash, w, h, depth)` of an index head line's name and size tokens.
+fn head_shape(name: &str, size: &str) -> (bool, Option<String>, u32, u32, u32) {
+    let mut dims = size.split('x').map(|v| v.parse::<u32>().unwrap_or(0));
+    let (w, h, d) = (dims.next().unwrap_or(0), dims.next().unwrap_or(0), dims.next().unwrap_or(1).max(1));
+    let after = name.split_once("-after-").map(|(_, t)| t.split('-').next().unwrap_or("").to_owned());
+    (name.ends_with("-stencil"), after, w, h, d)
+}
+
+/// Every entry of an `img_dump` index, in file order: images, stencil planes and producer snapshots.
+pub(super) fn parse_all_images(dir: &Path) -> Vec<ImageEntry> {
     let text = std::fs::read_to_string(dir.join("index.txt")).unwrap_or_default();
     let mut out = Vec::new();
     let mut lines = text.lines();
@@ -85,13 +114,14 @@ pub(super) fn parse_images(dir: &Path) -> Vec<ImageEntry> {
         // RT0 pair statistics and constant-buffer notes are single lines. Only
         // consume a detail line after recognizing an actual table entry.
         let Some(arrow) = head.find(" -> ") else { continue };
-        let Some(rs) = head[..arrow].split_whitespace().rev().nth(1).and_then(|v| v.strip_prefix('r')) else { continue };
+        let Some(name) = head[..arrow].split_whitespace().rev().nth(1) else { continue };
+        let Some(rs) = name.strip_prefix('r') else { continue };
         let Some((root, rest)) = rs.split_once('s') else { continue };
         let Some((slot, _)) = rest.split_once('-') else { continue };
         let (Ok(root), Ok(slot)) = (root.parse(), slot.parse()) else { continue };
         let Some(detail) = lines.next() else { break };
         let size = head[..arrow].rsplit(' ').next().unwrap_or("");
-        let (w, h) = size.split_once('x').map_or((0, 0), |(a, b)| (a.parse().unwrap_or(0), b.parse().unwrap_or(0)));
+        let (is_stencil, after, w, h, depth) = head_shape(name, size);
         let base = head[arrow + 4..].rsplit('/').next().unwrap_or("").trim();
         out.push(ImageEntry {
             root,
@@ -102,10 +132,46 @@ pub(super) fn parse_images(dir: &Path) -> Vec<ImageEntry> {
             view_dxgi: num(detail, "view_dxgi=").unwrap_or(0) as u32,
             key: num(detail, "key=").unwrap_or(0),
             raw: dir.join(format!("{base}.raw")),
+            depth,
+            stencil_raw: None,
+            after,
+            is_stencil,
+            frame: num(head, "frame=").unwrap_or(0),
             label: head.split(' ').next().unwrap_or("").to_owned(),
         });
     }
     out
+}
+
+/// The images the consumer reads, in file order: each depth-stencil image carries the stencil plane the dump kept
+/// right after it; producer snapshots (`VICTORY_DUMP_AFTER`) are left out (see [`parse_after_images`]).
+pub(super) fn parse_images(dir: &Path) -> Vec<ImageEntry> {
+    let all = parse_all_images(dir);
+    let mut out: Vec<ImageEntry> = Vec::new();
+    for e in all {
+        if e.after.is_some() {
+            continue;
+        }
+        if e.is_stencil {
+            if let Some(p) = out.last_mut().filter(|p| p.root == e.root && p.slot == e.slot && p.label == e.label) {
+                p.stencil_raw = Some(e.raw);
+            }
+            continue;
+        }
+        out.push(e);
+    }
+    out
+}
+
+/// The snapshots taken right after a producer (`VICTORY_DUMP_AFTER`), in file order; `hash` keeps those whose
+/// producer hash starts with it (empty: all).
+pub(super) fn parse_after_images(dir: &Path, hash: &str) -> Vec<ImageEntry> {
+    parse_all_images(dir).into_iter().filter(|e| !e.is_stencil && e.after.as_deref().is_some_and(|a| hash.is_empty() || a.starts_with(hash) || hash.starts_with(a))).collect()
+}
+
+/// The newest frame of `images` (the frame a dump round was taken at).
+pub(super) fn images_frame(images: &[ImageEntry]) -> Option<u64> {
+    images.iter().map(|i| i.frame).filter(|&f| f > 0).max()
 }
 
 /// Every buffer of a `views_bin` index.
@@ -240,5 +306,108 @@ fn a_programs_own_block_names_the_files_another_programs_block_wrote() {
     assert_eq!((v[0].root, v[0].slot, v[0].stride, v[0].full), (0, 184, 16, 128));
     assert!(v[0].file.ends_with("70b2acaf-t0s2-10.bin"));
     assert_eq!(parse_block_buffers(&dir, "70b2acaf")[0].slot, 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The frame a `views/f<frame>` directory is of.
+fn frame_of(p: &Path) -> u64 {
+    p.file_name().and_then(|n| n.to_str()).and_then(|n| n.trim_start_matches('f').parse::<u64>().ok()).unwrap_or(0)
+}
+
+#[test]
+fn slices_stencil_planes_and_producer_snapshots_parse() {
+    let dir = std::env::temp_dir().join(format!("tl_dump_slices_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(
+        dir.join("index.txt"),
+        "ce74(TL) frame=13153 r1s10-srv 320x180x34 -> /x/images/000-TL-r1s10-srv\n  table+0x140 IMAGE srv view_dxgi=19 key=0x11 vkfmt=98 320x180 slices=34\n\
+         ce74(TL) frame=13153 r0s54-srv 2560x1440 -> /x/images/001-TL-r0s54-srv\n  table+0x6c0 IMAGE srv view_dxgi=22 key=0x22 vkfmt=130 2560x1440\n\
+         ce74(TL) frame=13153 r0s54-srv-stencil 2560x1440 -> /x/images/002-TL-r0s54-srv-stencil\n  table+0x6c0 IMAGE srv view_dxgi=22 key=0x22 vkfmt=130 2560x1440 stencil aspect (R8_UINT)\n\
+         0c9f(CS_Hair) frame=13153 r0s3-uav-after-0c9f3d9e-2 2560x1440 -> /x/images/003-CS-r0s3-uav-after-0c9f3d9e-2\n  table+0x60 IMAGE uav view_dxgi=61 key=0x33 vkfmt=9 2560x1440\n",
+    )
+    .unwrap();
+    let all = parse_all_images(&dir);
+    assert_eq!(all.len(), 4);
+    assert_eq!((all[0].depth, all[0].w, all[0].h, all[0].frame), (34, 320, 180, 13153));
+    assert!(all[2].is_stencil && all[3].after.as_deref() == Some("0c9f3d9e"));
+    // The consumer's list: the stencil plane is folded into its depth image, the snapshot is left out.
+    let v = parse_images(&dir);
+    assert_eq!(v.len(), 2);
+    assert_eq!((v[0].root, v[0].slot, v[0].depth), (1, 10, 34));
+    assert!(v[1].stencil_raw.as_ref().is_some_and(|p| p.ends_with("002-TL-r0s54-srv-stencil.raw")));
+    assert_eq!(v[1].depth, 1);
+    let snaps = parse_after_images(&dir, "0c9f");
+    assert_eq!((snaps.len(), snaps[0].key, snaps[0].slot), (1, 0x33, 3));
+    assert!(parse_after_images(&dir, "ffff").is_empty());
+    assert_eq!(images_frame(&v), Some(13153));
+    // An index from before slices were kept (`WxH`, no frame count) still reads as one slice.
+    std::fs::write(dir.join("index.txt"), "8a(CS_X) frame=9 r0s54-srv 2x2 -> /x/092-X-r0s54-srv\n  IMAGE vkfmt=98 key=0x1\n").unwrap();
+    assert_eq!(parse_images(&dir)[0].depth, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_views_dump_nearest_the_images_frame_is_chosen() {
+    let root = std::env::temp_dir().join(format!("tl_views_near_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for f in [13100u64, 13153, 13200] {
+        std::fs::create_dir_all(root.join(format!("views/f{f}"))).unwrap();
+        std::fs::write(root.join(format!("views/f{f}/index.txt")), "").unwrap();
+    }
+    assert!(views_dir_near(&root, Some(13153)).ends_with("views/f13153"));
+    assert!(views_dir_near(&root, Some(13190)).ends_with("views/f13200"));
+    assert!(views_dir_near(&root, Some(13126)).ends_with("views/f13100"));
+    assert!(views_dir_near(&root, Some(13150)).ends_with("views/f13153"), "3 from 13153, 50 from 13100");
+    std::fs::remove_dir_all(root.join("views/f13153")).unwrap();
+    assert!(views_dir_near(&root, Some(13150)).ends_with("views/f13200"), "a tie (50 each) goes to the later dump");
+    assert!(views_dir_near(&root, None).ends_with("views/f13200"), "no frame: the newest, as before");
+    assert!(views_dir(&root).ends_with("views/f13200"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_image_entry_loads_all_its_slices_and_its_stencil_plane() {
+    use super::tl_image::Img;
+    let dir = std::env::temp_dir().join(format!("tl_img_entry_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    // 2x1 R32_UINT, 3 slices; slice z holds (z, z + 10).
+    let words: Vec<u8> = (0..3u32).flat_map(|z| [z, z + 10]).flat_map(u32::to_le_bytes).collect();
+    std::fs::write(dir.join("a.raw"), &words).unwrap();
+    std::fs::write(dir.join("s.raw"), [7u8, 9]).unwrap();
+    let entry = |depth, raw: &str, stencil: Option<&str>, vkfmt| ImageEntry {
+        root: 1,
+        slot: 10,
+        w: 2,
+        h: 1,
+        vkfmt,
+        view_dxgi: 22,
+        key: 1,
+        raw: dir.join(raw),
+        depth,
+        stencil_raw: stencil.map(|s| dir.join(s)),
+        after: None,
+        is_stencil: false,
+        frame: 1,
+        label: "x".into(),
+    };
+    let img = Img::from_entry(&entry(3, "a.raw", None, 98));
+    assert_eq!(img.d, 3);
+    assert_eq!(img.texel_z(1, 0, 0), Some([10, 0, 0, 1]));
+    assert_eq!(img.texel_z(0, 0, 2), Some([2, 0, 0, 1]));
+    assert_eq!(img.texel_z(1, 0, 2), Some([12, 0, 0, 1]));
+    assert_eq!(img.texel_z(0, 0, 3), None, "past the last slice");
+    // An index that says more slices than the file holds is cut to the file; an old 2D entry is one slice.
+    assert_eq!(Img::from_entry(&entry(9, "a.raw", None, 98)).d, 3);
+    assert_eq!(Img::from_entry(&entry(1, "a.raw", None, 98)).d, 1);
+    // The dumped stencil answers the stencil view of a depth-stencil image, per texel.
+    let ds = {
+        let mut i = Img::from_entry(&entry(1, "a.raw", Some("s.raw"), 130));
+        i.data = vec![0; 8];
+        i
+    };
+    assert_eq!(ds.texel(0, 0).map(|t| t[1]), Some(if std::env::var_os("ARCHDIFF_TL_STENCIL").is_some() { ds.texel(0, 0).unwrap()[1] } else { 7 }));
+    if std::env::var_os("ARCHDIFF_TL_STENCIL").is_none() {
+        assert_eq!(ds.texel(1, 0).map(|t| t[1]), Some(9));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

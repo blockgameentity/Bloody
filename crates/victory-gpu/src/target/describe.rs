@@ -80,13 +80,20 @@ pub(crate) struct ImageInfo {
     pub height: u32,
     pub mips: u32,
     pub layers: u32,
+    /// Z slices of a 3D image (`1` for anything else).
+    pub depth: u32,
+}
+
+/// The z slices of a 3D image (`1` for 1D and 2D).
+fn slices_of(d: &victory_vulkan::image::Description) -> u32 {
+    if d.image_type == ash::vk::ImageType::TYPE_3D { d.depth.max(1) } else { 1 }
 }
 
 /// The image of the target `key` stands for, with its shape.
 pub(crate) fn info_of_key(key: usize) -> Option<ImageInfo> {
     TARGETS.with_ref(key, |t| {
         let d = t.image.description();
-        ImageInfo { raw: t.image.raw(), bits: t.image.format_bits(), width: d.width, height: d.height, mips: d.mips, layers: d.layers }
+        ImageInfo { raw: t.image.raw(), bits: t.image.format_bits(), width: d.width, height: d.height, mips: d.mips, layers: d.layers, depth: slices_of(&d) }
     })
 }
 
@@ -98,7 +105,7 @@ pub(crate) fn twin_info_of_key(key: usize, stencil: bool) -> Option<ImageInfo> {
         .with_ref(key, |t| {
             let twin = if stencil { t.stencil_uav_twin.as_ref() } else { t.depth_uav_twin.as_ref() }?;
             let d = twin.image.description();
-            Some(ImageInfo { raw: twin.image.raw(), bits: twin.image.format_bits(), width: d.width, height: d.height, mips: d.mips, layers: d.layers })
+            Some(ImageInfo { raw: twin.image.raw(), bits: twin.image.format_bits(), width: d.width, height: d.height, mips: d.mips, layers: d.layers, depth: slices_of(&d) })
         })
         .flatten()
 }

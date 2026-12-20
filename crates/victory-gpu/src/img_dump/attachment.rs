@@ -72,6 +72,8 @@ pub(super) fn first_color(this: This) -> Option<Entry> {
         name: "rt0".into(),
         width,
         height,
+        depth: 1,
+        stencil: false,
         fmt,
         image: (raw, info.bits),
         offset: 0,

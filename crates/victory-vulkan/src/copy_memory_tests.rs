@@ -144,17 +144,11 @@ fn a_read_back_lands_the_rows_where_the_footprint_puts_them() {
     let staging = Staging::new(&device, 4096).expect("a buffer to read back into");
     let mut stream = Stream::new();
     // 2 rows of 3 texels from (1, 1), pitched at 8 texels (32 bytes), 256 in.
-    stream.push(Command::CopyImageToBuffer(ImageToBuffer {
-        image: image.handle(),
-        format: vk::Format::R8G8B8A8_UNORM,
-        sub: (0, 0),
-        offset: (1, 1),
-        extent: (3, 2),
-        buffer: staging.buffer(),
-        buffer_offset: 256,
-        row_length: 8,
-        grid: (0, 0),
-    }));
+    stream.push(Command::CopyImageToBuffer(
+        ImageToBuffer::rect(image.handle(), vk::Format::R8G8B8A8_UNORM, (3, 2), staging.buffer(), 256)
+            .at(1, 1)
+            .row_length(8),
+    ));
     // The image was left in `SHADER_READ_ONLY_OPTIMAL` by the upload; the
     // title's targets are in `GENERAL`, which is what the copy states.
     crate::target_layout::set(image.handle(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
