@@ -96,6 +96,14 @@ pub(crate) fn note(why: &str) -> bool {
     true
 }
 
+/// Notes on this thread a transient refusal that another thread working for the same build
+/// saw (`par_parts`): `noted` is what that thread's [`scoped`] answered.
+pub(crate) fn forward(noted: bool) {
+    if noted {
+        TRANSIENT.set(true);
+    }
+}
+
 /// Forgets an earlier note on this thread (before a build starts).
 pub(crate) fn clear() {
     TRANSIENT.set(false);

@@ -63,6 +63,11 @@ pub(crate) enum Lane {
     /// -- `VICTORY_WARM_CPUS=e`, default, `inherit` = the compile-worker policy -- plus `SCHED_IDLE`, yields to
     /// foreground binds and pauses whenever rolling frame p99 exceeds 16.6 ms).
     Warm,
+    /// Links of graphics pipelines whose library parts all exist (`VICTORY_LINK_LANE`): a
+    /// sub-millisecond job that never waits behind a store import or a compile (w208: 33 pure
+    /// links waited 13 ms median, 176 ms worst, in the queue of the lane that was importing).
+    /// Declared last so the other lanes keep their indexes.
+    Link,
 }
 
 impl Lane {
@@ -79,10 +84,11 @@ impl Lane {
             Lane::GiantCompute => "pipeline-cs-giant",
             Lane::Background => "pipeline-bg",
             Lane::Warm => "pipeline-warm",
+            Lane::Link => "pipeline-link",
         }
     }
 
-    /// Workers per lane (foreground total = 20 == `COMPILE_WORKER_CAP`).
+    /// Workers per lane (foreground total = 22 == `COMPILE_WORKER_CAP`, the link lane's 2 included).
     pub(super) fn workers(self) -> usize {
         let key = match self {
             Lane::FastGraphics => "fast",
@@ -94,6 +100,7 @@ impl Lane {
             Lane::GiantCompute => "giantcompute",
             Lane::Background => "background",
             Lane::Warm => "warm",
+            Lane::Link => "link",
         };
         super::async_workers::configured(key).unwrap_or_else(|| {
             let base = self.default_workers();
@@ -122,6 +129,7 @@ impl Lane {
             Lane::GiantCompute => 4,
             Lane::Background => 1,
             Lane::Warm => 1,
+            Lane::Link => 2,
         }
     }
 }
@@ -365,6 +373,23 @@ pub(crate) fn submit_front(job: Job) {
     pool.ready.notify_one();
 }
 
+/// `VICTORY_LINK_LANE=0` = a bind whose parts exist goes to the front of the fast lane (the old way).
+pub(crate) fn link_lane() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_LINK_LANE").is_some_and(|v| v == "0"))
+}
+
+/// Runs a link whose parts are all made: on [`Lane::Link`] (front), or as `submit_front` did
+/// with `VICTORY_LINK_LANE=0`.
+pub(crate) fn submit_link(job: Job) {
+    if !link_lane() {
+        return submit_front(job);
+    }
+    let pool = pool(Lane::Link);
+    pool.queue.lock().push_front(job);
+    pool.ready.notify_one();
+}
+
 /// Compile jobs running on any lane now (foreground and warm).
 pub(crate) fn active() -> usize {
     ACTIVE_COMPILERS.load(Ordering::Relaxed)
@@ -405,8 +430,15 @@ pub(crate) fn submit_with_binds(lane: Lane, priority: usize, binds: Arc<AtomicU6
 /// take it while this lane's workers are stuck (`super::lane_borrow`).
 pub(crate) fn submit_graphics(lane: Lane, priority: usize, binds: Arc<AtomicU64>, cheap: bool, job: Job) {
     let pool = pool(lane);
-    pool.queue.lock().push_graphics(priority, Some(binds), cheap, job);
+    let cheap_queued = {
+        let mut queue = pool.queue.lock();
+        queue.push_graphics(priority, Some(binds), cheap, job);
+        queue.cheap_len()
+    };
     pool.ready.notify_one();
+    if cheap && super::lane_borrow::should_nudge(cheap_queued) {
+        super::async_pool::nudge_borrowers(lane);
+    }
 }
 
 /// [`submit_with_binds`]; `needs_permit` = the job compiles under a
@@ -420,7 +452,7 @@ pub(crate) fn submit_permit_job(lane: Lane, priority: usize, binds: Arc<AtomicU6
 /// Rolling 1-second frame-time p99 threshold above which `Lane::Warm` pauses.
 const P99_BUDGET_US: u64 = 16_600;
 /// Total compile-worker concurrency cap (counted across foreground + warm).
-const COMPILE_WORKER_CAP: usize = 20;
+const COMPILE_WORKER_CAP: usize = 22;
 
 static P99_US: AtomicU64 = AtomicU64::new(0);
 pub(super) static FOREGROUND_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -445,8 +477,9 @@ fn frame_window() -> &'static Mutex<FrameWindow> {
 }
 
 /// The lanes a bind waits on (not `Background` / `Warm`).
-const FOREGROUND: [Lane; 7] = [
+const FOREGROUND: [Lane; 8] = [
     Lane::FastGraphics, Lane::Lighting, Lane::Graphics, Lane::GiantGraphics, Lane::Compute, Lane::BigCompute, Lane::GiantCompute,
+    Lane::Link,
 ];
 
 pub(super) fn is_foreground(lane: Lane) -> bool {
@@ -464,7 +497,7 @@ pub(crate) fn foreground_busy() -> bool {
 /// this and not to [`foreground_busy`]: the primed compute queue is hundreds
 /// deep for minutes, and a warmer that waited for it translated nothing.
 pub(crate) fn graphics_busy() -> bool {
-    [Lane::FastGraphics, Lane::Lighting, Lane::Graphics, Lane::GiantGraphics]
+    [Lane::FastGraphics, Lane::Lighting, Lane::Graphics, Lane::GiantGraphics, Lane::Link]
         .into_iter()
         .any(|l| pending(l) > 0)
 }

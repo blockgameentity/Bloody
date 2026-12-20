@@ -7,7 +7,7 @@
 //! This only makes the counts measurable; a change of default needs a soak
 //! A/B (see the report of the change that added it). Lane names are the
 //! lower-case variant names: `fast`, `lighting`, `graphics`, `giant`,
-//! `compute`, `bigcompute`, `giantcompute`, `background`, `warm`.
+//! `compute`, `bigcompute`, `giantcompute`, `background`, `warm`, `link`.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -19,9 +19,9 @@ pub(crate) fn parse(spec: &str) -> HashMap<String, usize> {
             let (name, n) = part.split_once('=')?;
             let n: usize = n.trim().parse().ok().filter(|n| (1..=64).contains(n))?;
             let name = name.trim().to_ascii_lowercase();
-            const KNOWN: [&str; 9] = [
+            const KNOWN: [&str; 10] = [
                 "fast", "lighting", "graphics", "giant", "compute", "bigcompute",
-                "giantcompute", "background", "warm",
+                "giantcompute", "background", "warm", "link",
             ];
             KNOWN.contains(&name.as_str()).then_some((name, n))
         })

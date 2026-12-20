@@ -155,6 +155,20 @@ fn should_stop_trims_before_giving_up_on_pss_and_stops_when_still_over_or_low_av
 }
 
 #[test]
+fn the_stop_names_its_reason_and_only_low_ram_is_waited_out() {
+    let low = stop_reason(6144, 9216, || Some((4000, 32000)), || Some(100), || {}).unwrap();
+    assert_eq!(low, Stop::LowRam { avail_mib: 4000 });
+    let spent = stop_reason(6144, 1536, || Some((16000, 32000)), || Some(2000), || {}).unwrap();
+    assert_eq!(spent, Stop::Pss { pss_mib: 2000 });
+    assert_eq!(stop_reason(6144, 9216, || Some((16000, 32000)), || Some(2000), || {}), None);
+    let (wait, limit) = (Duration::from_secs(3), Duration::from_secs(20));
+    assert!(waits_out(low, wait, limit), "RAM may come back");
+    assert!(!waits_out(low, limit, limit), "but not forever");
+    assert!(!waits_out(low, Duration::ZERO, Duration::ZERO), "0 = stop at once");
+    assert!(!waits_out(spent, wait, limit), "a spent PSS budget is final");
+}
+
+#[test]
 fn miss_streak_ends_the_job_only_after_the_limit_and_a_hit_resets_it() {
     let streak = AtomicU64::new(0);
     for _ in 0..3 {
