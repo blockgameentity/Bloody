@@ -56,9 +56,9 @@ pub(super) fn now_ns() -> u64 {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) struct Key {
     pub waiter_thread: u16,
-    pub waiter_site: u32,
+    pub waiter_site: u64,
     pub signal_thread: u16,
-    pub signal_site: u32,
+    pub signal_site: u64,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -92,6 +92,15 @@ static EDGES: Mutex<Option<HashMap<Key, Edge>>> = Mutex::new(None);
 static OVERFLOW: AtomicU64 = AtomicU64::new(0);
 static NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// A test's stand-in for the title's image: the range its own code lies in.
+#[cfg(test)]
+static TEST_RANGE: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(super) fn set_test_range(range: (usize, usize)) {
+    *TEST_RANGE.lock() = Some(range);
+}
+
 thread_local! {
     static SLOT: Cell<u16> = const { Cell::new(u16::MAX) };
 }
@@ -115,6 +124,10 @@ pub(super) fn thread_slot() -> u16 {
 }
 
 fn image_range() -> Option<(usize, usize)> {
+    #[cfg(test)]
+    if let Some(range) = *TEST_RANGE.lock() {
+        return Some(range);
+    }
     static RANGE: OnceLock<Option<(usize, usize)>> = OnceLock::new();
     if let Some(r) = RANGE.get() {
         return *r;
@@ -132,27 +145,50 @@ fn image_range() -> Option<(usize, usize)> {
     range
 }
 
-/// The title return address (as an offset from its image) of the call that reached this hook, or 0.
-#[inline(never)]
-pub(super) fn call_site() -> u32 {
+/// A title call site: the return address of the call into this hook, and the one above it (the title
+/// reaches most waits through a small wrapper, so the first alone names the wrapper), as offsets from
+/// its image packed `outer << 32 | inner`; 0 = unknown.
+///
+/// `marker` is the address of a local of the hook's own frame: the scan starts there, so the stale
+/// words our callees left lower on the stack (title return addresses of earlier calls) are never read.
+pub(super) fn call_site(marker: usize) -> u64 {
     let Some((base, end)) = image_range() else { return 0 };
-    let mut here = 0usize;
-    // SAFETY: reads this thread's own stack pointer; nothing is written.
-    unsafe { std::arch::asm!("mov {}, rsp", out(reg) here, options(nostack, preserves_flags)) };
+    let mut found = [0u32; 2];
+    let mut n = 0;
+    let start = (marker + 7) & !7;
     for i in 0..SCAN_WORDS {
-        // SAFETY: the words above the stack pointer are this thread's live stack, up to the hook's
-        // caller; the scan stops long before the stack's top (the guest's frames lie above).
-        let word = unsafe { std::ptr::read((here + i * 8) as *const usize) };
+        // SAFETY: the words above a local of this frame are this thread's live stack (the hook's
+        // frame, then the title's); the scan is bounded and stops at two hits.
+        let word = unsafe { std::ptr::read((start + i * 8) as *const usize) };
         if word >= base + 8 && word < end && super::diag::after_call(word) {
-            return (word - base) as u32;
+            found[n] = (word - base) as u32;
+            n += 1;
+            if n == 2 {
+                break;
+            }
         }
     }
-    0
+    u64::from(found[1]) << 32 | u64::from(found[0])
+}
+
+/// The address of a local of the caller's frame, for [`call_site`]: the compiler must give it a slot.
+#[inline(always)]
+pub(super) fn frame_marker(local: &u8) -> usize {
+    std::hint::black_box(local) as *const u8 as usize
+}
+
+/// A site as a counter-name part: `<inner>` or `<inner>_<outer>` in hex; `0` = none.
+pub(super) fn site_name(site: u64) -> String {
+    match (site as u32, (site >> 32) as u32) {
+        (0, _) => "0".to_owned(),
+        (inner, 0) => format!("{inner:x}"),
+        (inner, outer) => format!("{inner:x}_{outer:x}"),
+    }
 }
 
 /// One finished blocking wait. `signal` is the object's stamp `(ns, site, thread)` as the waiter
 /// saw it when it took the object (`ns` 0 = none), `began_ns` when the wait began, `woke_ns` now.
-pub(super) fn record(waiter_site: u32, began_ns: u64, woke_ns: u64, signal: (u64, u32, u16), timed_out: bool) {
+pub(super) fn record(waiter_site: u64, began_ns: u64, woke_ns: u64, signal: (u64, u64, u16), timed_out: bool) {
     let blocked_us = woke_ns.saturating_sub(began_ns) / 1000;
     let (stamp, signal_site, signal_thread) = signal;
     // A stamp older than the wait is a previous signal, not the one that woke it.
@@ -198,7 +234,7 @@ fn name(slot: u16) -> String {
 pub(super) fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("wait_edge_overflow".into(), OVERFLOW.load(Ordering::Relaxed)));
     for (k, e) in top(DUMPED) {
-        let base = format!("wait_edge.{}.{:x}.{}.{:x}", name(k.waiter_thread), k.waiter_site, name(k.signal_thread), k.signal_site);
+        let base = format!("wait_edge.{}.{}.{}.{}", name(k.waiter_thread), site_name(k.waiter_site), name(k.signal_thread), site_name(k.signal_site));
         for (field, v) in [
             ("count", e.count),
             ("blocked_us", e.blocked_us),

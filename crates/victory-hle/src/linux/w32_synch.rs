@@ -159,7 +159,7 @@ struct State {
     /// (`sites`): monotonic ns, the signaller's title call site and thread.
     waiters: u32,
     signal_ns: u64,
-    signal_site: u32,
+    signal_site: u64,
     signal_thread: u16,
 }
 
@@ -317,19 +317,19 @@ fn wait_trace_enabled() -> bool {
 /// A signal that meets a blocked waiter leaves its time, call site and thread on the object, so the
 /// waiter can say who woke it and how long the wake took (`sites`).
 #[inline]
-fn stamp_for_waiters(state: &mut State) {
+fn stamp_for_waiters(state: &mut State, marker: usize) {
     if state.waiters > 0 && sites::on() {
         state.signal_ns = sites::now_ns();
-        state.signal_site = sites::call_site();
+        state.signal_site = sites::call_site(marker);
         state.signal_thread = sites::thread_slot();
     }
 }
 
 /// Counts a signal and, when wait tracing is active, remembers who sent it.
 #[inline]
-fn note_signal(state: &mut State) {
+fn note_signal(state: &mut State, marker: usize) {
     state.signals = state.signals.saturating_add(1);
-    stamp_for_waiters(state);
+    stamp_for_waiters(state, marker);
     if wait_trace_enabled() {
         state.last_by.clear();
         state
@@ -438,7 +438,7 @@ fn caller() -> usize {
 }
 
 /// Waits for `handle` to be ready, and says how the wait ended.
-fn wait_one(handle: usize, milliseconds: u32) -> u32 {
+fn wait_one(handle: usize, milliseconds: u32, marker: usize) -> u32 {
     let Some(object) = object(handle) else {
         teb::set_last_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
@@ -461,7 +461,7 @@ fn wait_one(handle: usize, milliseconds: u32) -> u32 {
     let began = trace.then(Instant::now);
     let mut said = false;
     // The wait graph (`sites`): this wait's title call site and start, and a count the signallers see.
-    let measured = sites::on().then(|| (sites::call_site(), sites::now_ns()));
+    let measured = sites::on().then(|| (sites::call_site(marker), sites::now_ns()));
     state.waiters += 1;
     let finish = |mut state: parking_lot::MutexGuard<'_, State>, timed_out: bool| {
         state.waiters -= 1;
@@ -542,6 +542,8 @@ pub extern "win64" fn CreateEventExW(
 
 /// `SetEvent`: signalled, and a manual-reset event stays so.
 pub extern "win64" fn SetEvent(handle: usize) -> i32 {
+    let frame = 0u8;
+    let marker = sites::frame_marker(&frame);
     watched(handle, "SetEvent");
     let Some(object) = object(handle) else {
         teb::set_last_error(ERROR_INVALID_HANDLE);
@@ -558,7 +560,7 @@ pub extern "win64" fn SetEvent(handle: usize) -> i32 {
     {
         let mut state = object.state.lock();
         state.count = 1;
-        note_signal(&mut state);
+        note_signal(&mut state, marker);
         if state.manual {
             object.changed.notify_all();
         } else {
@@ -610,6 +612,8 @@ pub extern "win64" fn CreateMutexExW(
 
 /// `ReleaseMutex`: one level of ownership, and the last wakes a waiter.
 pub extern "win64" fn ReleaseMutex(handle: usize) -> i32 {
+    let frame = 0u8;
+    let marker = sites::frame_marker(&frame);
     let Some(object) = object(handle) else {
         teb::set_last_error(ERROR_INVALID_HANDLE);
         return 0;
@@ -622,7 +626,7 @@ pub extern "win64" fn ReleaseMutex(handle: usize) -> i32 {
     state.recursion = state.recursion.saturating_sub(1);
     if state.recursion == 0 {
         state.owner = 0;
-        stamp_for_waiters(&mut state);
+        stamp_for_waiters(&mut state, marker);
         object.changed.notify_one();
         wake_multi();
     }
@@ -667,6 +671,8 @@ pub extern "win64" fn CreateSemaphoreExW(
 /// `ReleaseSemaphore`: counts the semaphore up, refusing to pass its maximum,
 /// and reports the count before the release when asked.
 pub extern "win64" fn ReleaseSemaphore(handle: usize, release: i32, previous: *mut i32) -> i32 {
+    let frame = 0u8;
+    let marker = sites::frame_marker(&frame);
     let Some(object) = object(handle) else {
         teb::set_last_error(ERROR_INVALID_HANDLE);
         return 0;
@@ -683,7 +689,7 @@ pub extern "win64" fn ReleaseSemaphore(handle: usize, release: i32, previous: *m
             unsafe { previous.write_unaligned(state.count as i32) };
         }
         state.count = had;
-        note_signal(&mut state);
+        note_signal(&mut state, marker);
         if release == 1 {
             object.changed.notify_one();
         } else if release > 1 {
@@ -697,7 +703,8 @@ pub extern "win64" fn ReleaseSemaphore(handle: usize, release: i32, previous: *m
 
 /// `WaitForSingleObject`: the object, or a timeout.
 pub extern "win64" fn WaitForSingleObject(handle: usize, milliseconds: u32) -> u32 {
-    wait_one(handle, milliseconds)
+    let frame = 0u8;
+    wait_one(handle, milliseconds, sites::frame_marker(&frame))
 }
 
 /// `WaitForSingleObjectEx`: there is no alertable state here, so the timeout
@@ -707,7 +714,8 @@ pub extern "win64" fn WaitForSingleObjectEx(
     milliseconds: u32,
     _alertable: i32,
 ) -> u32 {
-    wait_one(handle, milliseconds)
+    let frame = 0u8;
+    wait_one(handle, milliseconds, sites::frame_marker(&frame))
 }
 
 /// `WaitForMultipleObjects`: any of them, or all of them.
@@ -976,8 +984,8 @@ pub(crate) fn module() -> HleModule {
 }
 /// The title call site (offset into its image) of the hook running now, for `victory-gpu`'s fence
 /// poll counters (`fence::use_site_probe`); 0 when unknown or `VICTORY_WAIT_SITES=0`.
-pub fn title_call_site() -> u32 {
-    if sites::on() { sites::call_site() } else { 0 }
+pub fn title_call_site(marker: usize) -> u64 {
+    if sites::on() { sites::call_site(marker) } else { 0 }
 }
 
 #[cfg(test)]

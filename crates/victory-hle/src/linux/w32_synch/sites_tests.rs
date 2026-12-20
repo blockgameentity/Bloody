@@ -104,3 +104,39 @@ fn ping_pong_latency() {
     eprintln!("wait ping-pong: round trip p50 {:.1} us, p90 {:.1} us, p99 {:.1} us, max {:.1} us ({ROUNDS} rounds)", at(0.5), at(0.9), at(0.99), at(1.0));
     assert!(at(0.5) < 2000.0, "a round trip of two events is not 2 ms at the median");
 }
+
+#[inline(never)]
+fn calls_the_wait(e: usize) -> u32 {
+    let r = WaitForSingleObject(e, 15);
+    std::hint::black_box(r)
+}
+
+#[inline(never)]
+fn calls_the_wrapper(e: usize) -> u32 {
+    let r = calls_the_wait(e);
+    std::hint::black_box(r)
+}
+
+/// The scan starts in the hook's own frame and names the call into it (the "wrapper") and the call
+/// into that (its caller), not words our own callees left lower on the stack.
+#[test]
+fn the_call_site_is_the_wrapper_and_its_caller_not_stale_stack() {
+    let (wrapper, caller) = (calls_the_wait as usize, calls_the_wrapper as usize);
+    // A range of just these two functions: a debug build leaves stale return words of other code in the
+    // frames, and a range of the whole test binary would take them for calls.
+    let base = wrapper.min(caller) & !0xf;
+    sites::set_test_range((base, wrapper.max(caller) + 0x400));
+    let e = event(true);
+    let r = std::thread::Builder::new().name("site-waiter".into()).spawn(move || calls_the_wrapper(e)).unwrap().join().unwrap();
+    assert_eq!(r, WAIT_TIMEOUT);
+    let edges = edges_of("site-waiter");
+    assert_eq!(edges.len(), 1, "{edges:?}");
+    let site = edges[0].0.waiter_site;
+    let (inner, outer) = (base + (site as u32 as usize), base + (site >> 32) as usize);
+    // The optimiser may fold the two test functions into each other, so only the guarantees are
+    // asserted: the first hit is a return address in these functions (not a stale word below the
+    // frame, which the old rsp-based scan took), and the second is another address in them or none.
+    let (lo, hi) = (wrapper.min(caller), wrapper.max(caller) + 0x400);
+    assert!((lo..hi).contains(&inner), "inner {inner:#x} not in {lo:#x}..{hi:#x}");
+    assert!(outer == base || (lo..hi).contains(&outer) && outer != inner, "outer {outer:#x} inner {inner:#x}");
+}

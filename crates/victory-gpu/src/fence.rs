@@ -189,7 +189,8 @@ extern "win64" fn completed_called(this: This) -> u64 {
     if behind {
         POLLS_BEHIND.fetch_add(1, Ordering::Relaxed);
     }
-    latency::polled(&f.told_ns, &f.behind_ns, behind);
+    let frame = 0u8;
+    latency::polled(&f.told_ns, &f.behind_ns, behind, std::hint::black_box(&frame) as *const u8 as usize);
     value
 }
 extern "win64" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {

@@ -17,21 +17,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
-static SITE_PROBE: OnceLock<fn() -> u32> = OnceLock::new();
+static SITE_PROBE: OnceLock<fn(usize) -> u64> = OnceLock::new();
 static SEEN_N: AtomicU64 = AtomicU64::new(0);
 static SEEN_US: AtomicU64 = AtomicU64::new(0);
 static SEEN_MAX_US: AtomicU64 = AtomicU64::new(0);
-static SITES: Mutex<Option<HashMap<u32, [u64; 4]>>> = Mutex::new(None);
+static SITES: Mutex<Option<HashMap<u64, [u64; 4]>>> = Mutex::new(None);
 const MAX_SITES: usize = 256;
 
-/// Names the function that finds the title's call site of the hook running now (0 = unknown):
-/// the runtime's own stack probe. Called once, before any fence exists.
-pub fn use_site_probe(probe: fn() -> u32) {
+/// Names the function that finds the title's call site of the hook running now (0 = unknown; the
+/// argument is the address of a local of the hook's own frame, where the scan starts; the answer packs
+/// two return addresses as `outer << 32 | inner`): the runtime's own stack probe. Called once, before
+/// any fence exists.
+pub fn use_site_probe(probe: fn(usize) -> u64) {
     let _ = SITE_PROBE.set(probe);
 }
 
 /// One `GetCompletedValue` of the title: `behind` = it answered below the highest signalled value.
-pub(super) fn polled(told_ns: &AtomicU64, behind_ns: &AtomicU64, behind: bool) {
+pub(super) fn polled(told_ns: &AtomicU64, behind_ns: &AtomicU64, behind: bool, marker: usize) {
     let now = crate::mono::ns();
     let mut seen_us = None;
     if behind {
@@ -48,7 +50,7 @@ pub(super) fn polled(told_ns: &AtomicU64, behind_ns: &AtomicU64, behind: bool) {
             seen_us = Some(us);
         }
     }
-    let site = SITE_PROBE.get().map_or(0, |probe| probe());
+    let site = SITE_PROBE.get().map_or(0, |probe| probe(marker));
     let mut guard = SITES.lock();
     let map = guard.get_or_insert_with(HashMap::new);
     if map.len() >= MAX_SITES && !map.contains_key(&site) {
@@ -63,6 +65,15 @@ pub(super) fn polled(told_ns: &AtomicU64, behind_ns: &AtomicU64, behind: bool) {
     }
 }
 
+/// `<inner>` or `<inner>_<outer>` in hex (the two title return addresses of a probe), `0` = unknown.
+fn site_name(site: u64) -> String {
+    match (site as u32, (site >> 32) as u32) {
+        (0, _) => "0".to_owned(),
+        (inner, 0) => format!("{inner:x}"),
+        (inner, outer) => format!("{inner:x}_{outer:x}"),
+    }
+}
+
 /// `(name, value)` of the latency counters (`fence.*`).
 pub(crate) fn counts() -> Vec<(String, u64)> {
     let mut out = vec![
@@ -71,12 +82,12 @@ pub(crate) fn counts() -> Vec<(String, u64)> {
         ("poll_seen_max_us".to_owned(), SEEN_MAX_US.load(Ordering::Relaxed)),
     ];
     let guard = SITES.lock();
-    let mut rows: Vec<(u32, [u64; 4])> = guard.iter().flat_map(|m| m.iter().map(|(k, v)| (*k, *v))).collect();
+    let mut rows: Vec<(u64, [u64; 4])> = guard.iter().flat_map(|m| m.iter().map(|(k, v)| (*k, *v))).collect();
     drop(guard);
     rows.sort_by_key(|(site, row)| (std::cmp::Reverse(row[0]), *site));
     for (site, row) in rows.into_iter().take(24) {
         for (field, v) in ["polls", "behind", "seen_n", "seen_us"].into_iter().zip(row) {
-            out.push((format!("site.{site:x}.{field}"), v));
+            out.push((format!("site.{}.{field}", site_name(site)), v));
         }
     }
     out
@@ -90,12 +101,12 @@ mod tests {
     fn a_look_after_the_fence_was_told_is_measured_from_the_telling() {
         let (told, behind) = (AtomicU64::new(0), AtomicU64::new(0));
         let before = SEEN_N.load(Ordering::Relaxed);
-        polled(&told, &behind, true); // the title looks: behind
+        polled(&told, &behind, true, 0); // the title looks: behind
         assert_ne!(behind.load(Ordering::Relaxed), 0);
         std::thread::sleep(std::time::Duration::from_millis(3));
         told.store(crate::mono::ns(), Ordering::Release); // told
         std::thread::sleep(std::time::Duration::from_millis(3));
-        polled(&told, &behind, false); // the title sees it
+        polled(&told, &behind, false, 0); // the title sees it
         assert_eq!(behind.load(Ordering::Relaxed), 0);
         assert_eq!(SEEN_N.load(Ordering::Relaxed), before + 1);
         assert!(SEEN_MAX_US.load(Ordering::Relaxed) >= 2500);
@@ -105,14 +116,14 @@ mod tests {
     fn a_fence_told_before_the_title_ever_looked_behind_is_not_a_sample() {
         let (told, behind) = (AtomicU64::new(crate::mono::ns()), AtomicU64::new(0));
         let before = SEEN_N.load(Ordering::Relaxed);
-        polled(&told, &behind, false);
+        polled(&told, &behind, false, 0);
         assert_eq!(SEEN_N.load(Ordering::Relaxed), before);
     }
 
     #[test]
     fn the_site_rows_name_the_title_call_in_hex() {
         let (told, behind) = (AtomicU64::new(0), AtomicU64::new(0));
-        polled(&told, &behind, true);
+        polled(&told, &behind, true, 0);
         assert!(counts().iter().any(|(n, _)| n == "site.0.polls"), "{:?}", counts());
     }
 }

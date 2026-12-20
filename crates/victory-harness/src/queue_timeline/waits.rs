@@ -82,8 +82,14 @@ fn mean(sum: u64, n: u64) -> f64 {
     if n == 0 { 0.0 } else { sum as f64 / n as f64 }
 }
 
+/// `thread +0xINNER (from +0xOUTER)`: the title's call into the hook (often its own small wrapper) and the
+/// call into that.
 fn site(thread: &str, site: &str) -> String {
-    if site == "0" { format!("{thread} (unnamed site)") } else { format!("{thread} +0x{site}") }
+    match site.split_once('_') {
+        _ if site == "0" => format!("{thread} (unnamed site)"),
+        Some((inner, outer)) => format!("{thread} +0x{inner} (from +0x{outer})"),
+        None => format!("{thread} +0x{site}"),
+    }
 }
 
 /// The lines of one run's counters at `fps` steady frames per second (`None` = unknown: per second).
@@ -167,10 +173,10 @@ mod tests {
     use super::*;
 
     const JSON: &str = "{\"uptime_ms\":10000,\
-        \"wait_edge.guest-19.43c3d5d.guest-24.4e3b288.count\":100,\"wait_edge.guest-19.43c3d5d.guest-24.4e3b288.blocked_us\":4000000,\
-        \"wait_edge.guest-19.43c3d5d.guest-24.4e3b288.blocked_max_us\":90000,\"wait_edge.guest-19.43c3d5d.guest-24.4e3b288.wake_n\":100,\
-        \"wait_edge.guest-19.43c3d5d.guest-24.4e3b288.wake_us\":5000,\"wait_edge.guest-19.43c3d5d.guest-24.4e3b288.wake_max_us\":2500,\
-        \"wait_edge.guest-19.43c3d5d.guest-24.4e3b288.wake_1ms\":2,\
+        \"wait_edge.guest-19.56a0d_43c3d5d.guest-24.4e3b288.count\":100,\"wait_edge.guest-19.56a0d_43c3d5d.guest-24.4e3b288.blocked_us\":4000000,\
+        \"wait_edge.guest-19.56a0d_43c3d5d.guest-24.4e3b288.blocked_max_us\":90000,\"wait_edge.guest-19.56a0d_43c3d5d.guest-24.4e3b288.wake_n\":100,\
+        \"wait_edge.guest-19.56a0d_43c3d5d.guest-24.4e3b288.wake_us\":5000,\"wait_edge.guest-19.56a0d_43c3d5d.guest-24.4e3b288.wake_max_us\":2500,\
+        \"wait_edge.guest-19.56a0d_43c3d5d.guest-24.4e3b288.wake_1ms\":2,\
         \"wait_edge.title-main.56a0d.none.0.count\":10,\"wait_edge.title-main.56a0d.none.0.blocked_us\":9000000,\
         \"fence_async.told_n\":50,\"fence_async.queue_us\":5000,\"fence_async.queue_max_us\":3000,\"fence_async.late_n\":10,\"fence_async.late_us\":1000,\
         \"fence_async.wait_us\":2000000,\"fence_async.told_us\":500,\"fence_async.told_max_us\":80,\"fence.polls\":200,\"fence.polls_behind\":150,\
@@ -182,7 +188,7 @@ mod tests {
     fn edges_are_ranked_by_blocked_time_and_name_the_signaller() {
         let l = lines(JSON, Some(10.0)).join("\n");
         let first = l.find("#1 title-main +0x56a0d").unwrap();
-        let second = l.find("#2 guest-19 +0x43c3d5d").unwrap();
+        let second = l.find("#2 guest-19 +0x56a0d (from +0x43c3d5d)").unwrap();
         assert!(first < second, "{l}");
         assert!(l.contains("woken by guest-24 +0x4e3b288"), "{l}");
         assert!(l.contains("timeout or unknown signaller"), "{l}");
