@@ -87,6 +87,7 @@ mod args_log;
 mod taint;
 mod placement;
 mod placement_np;
+mod placement_defer;
 mod bvh_audit;
 mod bvh_audit_table;
 mod placement_kernels;

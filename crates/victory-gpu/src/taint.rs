@@ -587,14 +587,5 @@ pub(crate) fn dispatch_writes(list: usize) -> Option<Vec<(u64, u64)>> {
     (!out.is_empty() || r.uav_other > 0).then_some(out)
 }
 
-/// `VICTORY_DEVMEM` census: what the current roots write (table UAVs, root UAVs)
-/// and only read (table SRV/CBV buffers, root inputs), as `(host address, bytes)`.
-pub(crate) fn written_and_read(list: usize, compute: bool) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
-    let r = roots_of(list, compute);
-    let mut writes = r.uav;
-    writes.extend(r.raw);
-    let mut reads = r.tables;
-    reads.extend(r.raw_inputs);
-    reads.retain(|b| !writes.contains(b));
-    (writes, reads)
-}
+mod census;
+pub(crate) use census::{written_and_read, written_and_read_after_hook};
