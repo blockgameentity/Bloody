@@ -364,3 +364,19 @@ Stalls >= 50 ms: 20.3 % of the path (w215: 25.3 %). The `process_vm_rw` rows are
 - **Imports:** 2,792 imports, 13.1 GB, of which **8.7 GB are reimports**; driver alloc 5.65 s, max 800 ms.
 - `REG` held 20.9 s, max 76 ms; `reg_wait` 8.6 s.
 - Being cut, CPU-only: XMem map call coalescing and no-op skips, reimports, `REG` hold.
+
+## w217 (2026-12-20): + REG light publish (`295894aa`), XMem map no-op/zero/sort (`9075503b`), import grow/clip (`7ff35b0f`). No fps change.
+
+`target/loop/w217-critpath-r3`, start load 7.0. **10.8 fps, frame 95.0 ms, GPU 61.7 ms/frame, busy 65 %.** Path 85.2 ms/frame = job
+hooks 35.8 (table_stamp 15.6, execute_indirect 7.9) + job title 27.7 + GPU-wait 11.3 + submit 5.9. Stalls 17.6 % of the path
+(w216 20.3 %). Top stall still the title in `vm_mmap_pgoff`: 22x, 3.5 s.
+
+What the new counters say:
+- **REG hold: 20.9 s -> 6.8 s.** The light publish works. Job threads, however, spend **43.8 s in `keep_whole` ops** (7.1 M ops; 1,731 synchronous
+  promote batches, 39.9 s; max 4.6 s) against only 0.25 s waiting for `REG`. That is their own synchronous promotes (upload plus fence wait).
+  The untagged `REG` site `other` waits 18.5 s.
+- **XMem maps:** the no-op skip finds nothing. Of the maps, 75.9k are over unmapped ranges and 53.7k continue the previous call's page.
+  The 10.6k zeroes are all over file-shown pages, so they still need an `mmap`. The title truly maps new pages; only lazy mapping could fold them.
+- **Reimports: 9.9 GB of 14.8 GB.** `span_grow` re-pins its whole union per step: 36 imports = 6.5 GB. `grow.made` is only 7,
+  `skipped_room` 66. `fill.fill` 1.9 GB, `fill.other` 0.9 GB.
+- Next (CPU-only, running): `keep_whole` promotes off the job threads; span_grow / fill reimports.
