@@ -975,6 +975,7 @@ mod compute_fold;
 mod compute_poison;
 mod storage_textures;
 mod textures;
+mod textures_lookup_stats;
 pub(crate) mod placed_volatile;
 /// A title compute pipeline on the Vulkan device, bound at the compute point.
 pub(crate) mod compute;

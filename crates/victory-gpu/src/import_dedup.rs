@@ -53,10 +53,12 @@ impl<V: Clone> Slot<V> {
         let bound = join_bound();
         let deadline = bound.map(|b| Instant::now() + b);
         let mut guard = self.state.lock();
+        let mut _crit = None;
         loop {
             if let Some(ref res) = *guard {
                 return res.clone();
             }
+            _crit.get_or_insert_with(|| crate::critspan::WAIT_IMPORT_JOIN.span());
             match deadline {
                 None => self.done.wait(&mut guard),
                 Some(d) => {

@@ -266,6 +266,7 @@ pub(crate) fn stamp_table(table_host: u64, max_slots: u64) -> Scanned {
 /// what a stamp left in them still holds when the caller has validated the entry that made `prev` (`table_slots`).
 pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u64]>) -> Scanned {
     let _t = crate::counters::time(crate::counters::Stage::TableStamp);
+    let _stall = super::stamp_stall::enter_table(table_host);
     // The title's own fill said how many slots the table has (`table_fill`).
     let max_slots = if super::table_fill::hooked() {
         super::table_fill::count_at(table_host).map_or(max_slots, |n| n.min(max_slots))

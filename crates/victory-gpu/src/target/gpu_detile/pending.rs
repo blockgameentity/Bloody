@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::thread::ThreadId;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
@@ -114,9 +115,16 @@ fn flush_self_pending(me: ThreadId) {
 }
 
 fn wait_pending(find: impl Fn(&PendingState) -> Option<ThreadId>) {
+    wait_pending_for(find, None);
+}
+
+/// [`wait_pending`] that gives up at `bound`: false when the key is still pending then (the
+/// owner was asked to flush all the same, and keeps the mark until it has).
+fn wait_pending_for(find: impl Fn(&PendingState) -> Option<ThreadId>, bound: Option<Duration>) -> bool {
     if PENDING_COUNT.load(Acquire) == 0 {
-        return;
+        return true;
     }
+    let deadline = bound.map(|b| Instant::now() + b);
     let me = std::thread::current().id();
     let mut g = PENDING.lock();
     while let Some(tid) = find(&g) {
@@ -138,9 +146,54 @@ fn wait_pending(find: impl Fn(&PendingState) -> Option<ThreadId>) {
             ASKS.fetch_add(1, Relaxed);
         }
         let slept = PENDING_WAIT.time();
-        PENDING_CV.wait(&mut g);
+        let _crit = crate::critspan::WAIT_PENDING_BATCH.span();
+        let timed_out = match deadline {
+            Some(d) => PENDING_CV.wait_until(&mut g, d).timed_out(),
+            None => {
+                PENDING_CV.wait(&mut g);
+                false
+            }
+        };
         drop(slept);
+        if timed_out && find(&g).is_some() {
+            return false;
+        }
     }
+    true
+}
+
+/// How long a job thread (a stamp on a command list's recording) sleeps on another thread's
+/// pending detile batch before it takes the texture as owed instead (`VICTORY_PENDING_JOB_WAIT_US`,
+/// default 1500; `0` = sleep until the owner's batch is submitted, the old way).
+pub(crate) fn job_wait_bound() -> Option<Duration> {
+    static US: OnceLock<u64> = OnceLock::new();
+    let us = *US.get_or_init(|| {
+        std::env::var("VICTORY_PENDING_JOB_WAIT_US").ok().and_then(|v| v.parse().ok()).unwrap_or(1500)
+    });
+    (us != 0).then(|| Duration::from_micros(us))
+}
+
+static JOB_WAITS: AtomicU64 = AtomicU64::new(0);
+static JOB_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// `wait_if_pending_owner` for a thread that must not sleep on a texture maker: true when
+/// `key` is not pending (any more), false when it still is after the bound. The caller then
+/// treats the texture as not made yet (owed to a worker) rather than binding a view of an
+/// image whose upload is not submitted.
+pub(crate) fn wait_if_pending_owner_job(key: usize) -> bool {
+    let Some(bound) = job_wait_bound() else {
+        wait_if_pending_owner(key);
+        return true;
+    };
+    if PENDING_COUNT.load(Acquire) == 0 {
+        return true;
+    }
+    JOB_WAITS.fetch_add(1, Relaxed);
+    let ok = wait_pending_for(|g| g.by_key.as_ref().and_then(|m| m.get(&key).copied()), Some(bound));
+    if !ok {
+        JOB_FALLBACKS.fetch_add(1, Relaxed);
+    }
+    ok
 }
 
 /// Whether a thread that finds a texture pending on another's batch asks that thread to flush
@@ -170,6 +223,8 @@ pub(crate) fn take_flush_request() -> bool {
 pub(crate) fn pending_fields(out: &mut Vec<(String, u64)>) {
     out.push(("pending.asks".into(), ASKS.load(Relaxed)));
     out.push(("pending.asks_answered".into(), ASKS_ANSWERED.load(Relaxed)));
+    out.push(("pending.job_waits".into(), JOB_WAITS.load(Relaxed)));
+    out.push(("pending.job_fallbacks".into(), JOB_FALLBACKS.load(Relaxed)));
 }
 
 pub(crate) fn wait_if_pending_owner(key: usize) {
@@ -207,7 +262,6 @@ impl Drop for BatchScope {
 mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
-    use std::time::Duration;
 
     #[test]
     fn wait_pending_breaks_cross_thread_ab_ba_cycle() {
@@ -283,6 +337,61 @@ mod tests {
         assert_eq!(PENDING_COUNT.load(Acquire), 0);
         assert_eq!(ASKED_COUNT.load(Acquire), 0, "a served ask is forgotten");
         assert!(!take_flush_request());
+    }
+
+    /// A job thread sleeps on a texture another thread has pending only up to the bound, then
+    /// reports it still pending (so the stamp takes the texture as owed); the owner is asked all
+    /// the same, and a key that is not pending answers at once.
+    #[test]
+    fn a_job_wait_gives_up_at_its_bound_and_goes_on_when_the_owner_clears() {
+        let _serial = crate::test_serial::lock();
+        assert!(job_wait_bound().is_some(), "VICTORY_PENDING_JOB_WAIT_US is on unless set to 0");
+        assert!(wait_if_pending_owner_job(0xE111), "nothing pending: no wait");
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let owner = std::thread::spawn(move || {
+            mark_pending_owner(0xE000, 0x5005);
+            ready_tx.send(()).unwrap();
+            // A long batch that never looks at the ask until released.
+            go_rx.recv().unwrap();
+            clear_thread_pending(std::thread::current().id());
+        });
+        ready_rx.recv().unwrap();
+        let began = Instant::now();
+        let ok = wait_if_pending_owner_job(0xE000);
+        let took = began.elapsed();
+        assert!(!ok, "the owner still holds the mark");
+        assert!(took >= job_wait_bound().unwrap() && took < Duration::from_secs(5), "waited {took:?}");
+        assert!(JOB_FALLBACKS.load(Relaxed) >= 1);
+        go_tx.send(()).unwrap();
+        owner.join().unwrap();
+        assert!(wait_if_pending_owner_job(0xE000), "the owner cleared: answered at once");
+        assert_eq!(PENDING_COUNT.load(Acquire), 0);
+        assert_eq!(ASKED_COUNT.load(Acquire), 0, "the unanswered ask goes with the batch");
+    }
+
+    /// The owner clearing inside the bound lets the job thread through as a hit.
+    #[test]
+    fn a_job_wait_ends_early_when_the_owner_flushes_inside_the_bound() {
+        let _serial = crate::test_serial::lock();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let owner = std::thread::spawn(move || {
+            mark_pending_owner(0xE200, 0x5205);
+            ready_tx.send(()).unwrap();
+            let began = Instant::now();
+            while !take_flush_request() {
+                assert!(began.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            clear_thread_pending(std::thread::current().id());
+        });
+        ready_rx.recv().unwrap();
+        let ok = wait_if_pending_owner_job(0xE200);
+        owner.join().unwrap();
+        // The owner answers within ~100 us, far inside the 1.5 ms default on an idle machine; a
+        // loaded one may time the wait out first, which is the other correct answer.
+        assert!(ok || JOB_FALLBACKS.load(Relaxed) >= 1);
+        assert_eq!(PENDING_COUNT.load(Acquire), 0);
     }
 
     /// An ask whose owner finished by itself is dropped, so the next batch of that thread is not

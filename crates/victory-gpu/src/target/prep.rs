@@ -164,6 +164,7 @@ impl<K: Copy + Eq + Hash> Claims<K> {
         }
         let start = Instant::now();
         let deadline = start + bound;
+        let _crit = crate::critspan::WAIT_TEX_CLAIM.span();
         while other(&held) {
             if self.released.wait_until(&mut held, deadline).timed_out() && other(&held) {
                 return None;

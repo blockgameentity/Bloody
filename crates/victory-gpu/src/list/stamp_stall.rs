@@ -38,12 +38,14 @@ pub(crate) enum Kind {
     ExecSparse = 7,
     /// `execute`: `vkQueueSubmit` and its bookkeeping.
     ExecSubmit = 8,
+    /// `table_cache::stamp_table_with` on a job thread (`VICTORY_TABLE_STALL_WATCH`, own limit `VICTORY_TABLE_STALL_MS`).
+    JobTable = 9,
 }
 
 /// First kind that is a submit-path step (its log line says so).
 const FIRST_EXEC: u32 = Kind::ExecRecord as u32;
 
-const KINDS: [&str; 9] = [
+const KINDS: [&str; 10] = [
     "idle",
     "heap stamp",
     "heap import",
@@ -53,6 +55,7 @@ const KINDS: [&str; 9] = [
     "exec pre-submit urgent restamp",
     "exec pre-submit sparse flush",
     "exec vkQueueSubmit",
+    "job table stamp",
 ];
 
 struct Entry {
@@ -77,6 +80,8 @@ static STUCK: AtomicU64 = AtomicU64::new(0);
 static MAX_MS: AtomicU64 = AtomicU64::new(0);
 static REPORTED: AtomicU64 = AtomicU64::new(0);
 static OVERFLOW: AtomicU64 = AtomicU64::new(0);
+/// Table-stall lines written (capped: a loaded run has hundreds).
+static TABLE_LINES: AtomicU64 = AtomicU64::new(0);
 static WATCHER: Mutex<Option<()>> = Mutex::new(None);
 /// Smallest cgroup headroom the watcher saw (sampled every 500 ms), KiB.
 static HEADROOM_MIN_KB: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -91,6 +96,27 @@ fn threshold_ms() -> u64 {
     *MS.get_or_init(|| {
         std::env::var("VICTORY_STAMP_STALL_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(300).max(1)
     })
+}
+
+/// A table stamp that has run this long (default 20 ms; a table is ~10 us) is a stall to name while it is stuck.
+fn table_threshold_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| std::env::var("VICTORY_TABLE_STALL_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(20).max(1))
+}
+
+fn table_watch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| enabled() && std::env::var_os("VICTORY_TABLE_STALL_WATCH").is_none_or(|v| v != "0"))
+}
+
+fn limit_of(kind: u32) -> u64 {
+    if kind == Kind::JobTable as u32 { table_threshold_ms() } else { threshold_ms() }
+}
+
+/// [`enter`] for one table stamp of a job thread: a no-op with `VICTORY_TABLE_STALL_WATCH=0`.
+#[inline]
+pub(crate) fn enter_table(table: u64) -> Guard {
+    if table_watch_on() { enter(Kind::JobTable, table) } else { Guard(None) }
 }
 
 fn now_ms() -> u64 {
@@ -153,7 +179,7 @@ impl Drop for Guard {
         let Some(e) = self.0 else { return };
         let ms = now_ms().saturating_sub(e.start_ms.load(Relaxed));
         e.start_ms.store(0, Relaxed);
-        if ms >= threshold_ms() {
+        if ms >= limit_of(e.kind.load(Relaxed)) {
             STUCK.fetch_add(1, Relaxed);
             MAX_MS.fetch_max(ms, Relaxed);
         }
@@ -176,27 +202,36 @@ fn ensure_watcher() {
 fn watch() {
     let mut round = 0u32;
     loop {
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(std::time::Duration::from_millis(25));
         round = round.wrapping_add(1);
-        if round % 5 == 0
+        if round % 20 == 0
             && let Some(m) = victory_core::pagecache::memcg_headroom_kb()
         {
             HEADROOM_MIN_KB.fetch_min(m, Relaxed);
         }
         let now = now_ms();
-        let limit = threshold_ms();
         for e in &TABLE {
             let start = e.start_ms.load(Relaxed);
+            let limit = limit_of(e.kind.load(Relaxed));
             if start == 0 || now.saturating_sub(start) < limit || e.reported.load(Relaxed) == start {
                 continue;
             }
             e.reported.store(start, Relaxed);
+            if e.kind.load(Relaxed) == Kind::JobTable as u32 && TABLE_LINES.fetch_add(1, Relaxed) >= 400 {
+                continue;
+            }
             REPORTED.fetch_add(1, Relaxed);
             let kind_id = e.kind.load(Relaxed);
             let kind = KINDS[(kind_id as usize).min(KINDS.len() - 1)];
             let tid = e.tid.load(Relaxed);
             let mem = memory_note();
-            if kind_id >= FIRST_EXEC {
+            if kind_id == Kind::JobTable as u32 {
+                // `syscall` ends in the stack pointer and user pc: with the thread's wchan, who a stuck table stamp waits on.
+                tracing::warn!(
+                    table = format_args!("{:#x}", e.addr.load(Relaxed)), tid, wall_ms = now - start,
+                    thread = %thread_state(tid), "a table stamp has run past the table stall limit"
+                );
+            } else if kind_id >= FIRST_EXEC {
                 tracing::warn!(
                     kind, value = e.addr.load(Relaxed), tid, wall_ms = now - start,
                     thread = %thread_state(tid), memory = %mem, "a submission step has run past the stall limit"
@@ -273,6 +308,21 @@ mod tests {
         assert!(!overdue(0).iter().any(|(_, a)| *a == addr));
     }
 
+    /// A table stamp has its own, much lower limit than a heap stamp job (20 ms against 300 ms).
+    #[test]
+    fn a_table_stamp_is_overdue_on_its_own_limit() {
+        let _serial = crate::test_serial::lock();
+        assert!(table_threshold_ms() < threshold_ms());
+        assert_eq!(limit_of(Kind::JobTable as u32), table_threshold_ms());
+        assert_eq!(limit_of(Kind::Stamp as u32), threshold_ms());
+        let table = 0x7777_0000_u64 + u64::from(tid());
+        let g = enter_table(table);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(overdue(table_threshold_ms()).contains(&("job table stamp", table)));
+        drop(g);
+        assert!(!overdue(0).iter().any(|(_, a)| *a == table));
+    }
+
     #[test]
     fn a_nested_guard_leaves_the_outer_entry_alone() {
         let _serial = crate::test_serial::lock();
@@ -301,7 +351,7 @@ mod tests {
             assert!(!overdue(0).iter().any(|(_, a)| *a == value), "{name} left its entry behind");
         }
         // Every kind has a name and the submit steps are the ones the exec log line picks out.
-        assert_eq!(KINDS.len(), Kind::ExecSubmit as usize + 1);
+        assert_eq!(KINDS.len(), Kind::JobTable as usize + 1);
         assert_eq!(FIRST_EXEC, 4);
     }
 

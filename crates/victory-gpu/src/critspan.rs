@@ -105,6 +105,13 @@ fams! {
     PRESENT_FRAME_DUMP = "present.frame_dump";
     PRESENT_FRAMECAP = "present.framecap";
     PRESENT_SCREENSHOT = "present.screenshot";
+    // Waits on another thread's work, inside a stamp or a texture bind (a span exists only for a real wait).
+    /// A thread sleeping on a texture in another thread's un-submitted detile batch (`gpu_detile::pending`).
+    WAIT_PENDING_BATCH = "wait.pending_batch";
+    /// A thread waiting for another thread that is making the same texture (`target::prep` claims).
+    WAIT_TEX_CLAIM = "wait.tex_claim";
+    /// A joiner waiting for the leader of the same import (`import_dedup`).
+    WAIT_IMPORT_JOIN = "wait.import_join";
     // Locks not behind a `LockStat`.
     LOCK_RECORDER = "lock.recorder";
 }
