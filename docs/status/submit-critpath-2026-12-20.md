@@ -273,3 +273,12 @@ ceiling, so watch it.
 
 Next (CPU-only): name the hook inside each long "job hooks" stall and the wait behind long "title blocked" stretches,
 then cut them; `table_stamp` (11.9 on the path, 98.5 ms/frame over all threads) remains the biggest steady hook.
+
+## w211 (2026-12-20): no `--dump-at`, round 5 and the stall analyzer merged. Void (late world, host load).
+
+`target/loop/w211-critpath-nodump`: 3.3 fps, GPU busy 21 %. The world came at 52-68 s (w210: 18-28 s), so the 26 s "steady"
+window was the first-world burst (pipelines still being made: `pipe_wait` 18.9 + 11.4 ms/frame on the path). The user's
+yapfast test loops ran through it (load 24-30). Its stall table is still useful: 58 stretches >= 50 ms, 65 % of the path, all
+asleep in `__futex_wait` (title blocked up to a `ReleaseSemaphore` burst; `table_stamp`; `pipe_wait`), plus title stretches in
+`unlink_file_vma_batch_final` / `vm_mmap_pgoff` (the title's own munmap/mmap, i.e. the mmap lock). Next load: `--for 120`
+so the steady window (second half) starts well after the world, and a stricter gate (load < 14, six checks in a row).
