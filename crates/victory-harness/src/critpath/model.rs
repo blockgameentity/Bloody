@@ -33,11 +33,23 @@ pub struct Piece {
     pub t0: u64,
     pub t1: u64,
     pub exact: Option<u16>,
-    pub mix: Vec<(u16, f64)>,
+    /// The title call site (packed) of an exact HLE call, else 0.
+    pub exact_x: u32,
+    pub mix: Vec<Mix>,
     /// For an exact span that read the scheduler accounting: the share of its own running time (its own interval, less
     /// the spans nested in it and the waits inside it) the thread spent running on a core and runnable behind other
     /// threads; the rest of it was blocked. `None`: the span carries no accounting.
     pub sched: Option<(f64, f64)>,
+}
+
+/// One apportioned family inside a stretch: the share of the stretch its hook time takes, and (for an HLE import) the
+/// call site and how many calls fall in a ns of the stretch.
+#[derive(Clone, Copy, Debug)]
+pub struct Mix {
+    pub family: u16,
+    pub x: u32,
+    pub share: f64,
+    pub calls_per_ns: f64,
 }
 
 #[derive(Default)]
@@ -48,6 +60,9 @@ pub struct Th {
     pub pieces: Vec<Piece>,
     pub submits: usize,
     pub records: usize,
+    /// The thread's cumulative scheduler readings `(time, CPU ns, runnable ns)`, sorted by time: the begin and end of
+    /// every recorded wait and of every exact span that read the accounting.
+    pub cp: Vec<(u64, u64, u64)>,
 }
 
 pub struct Model {
@@ -57,6 +72,8 @@ pub struct Model {
     pub presents: Vec<(u64, u64, usize)>,
     pub lost: u64,
     pub events: usize,
+    /// Names of the loaded images the trace registered (index = the call sites' image index; 0 is the title's).
+    pub images: Vec<String>,
 }
 
 struct SpanRec {
@@ -64,6 +81,9 @@ struct SpanRec {
     end: u64,
     family: u16,
     apportion: Option<f64>,
+    /// Calls an apportioned span sums, and the title call site of an HLE one.
+    calls: u64,
+    x: u32,
     /// `(cpu ns, runnable ns)` the span read from the scheduler, inclusive of the exact spans nested in it.
     sched: Option<(u64, u64)>,
 }
@@ -72,7 +92,7 @@ impl Model {
     pub fn build(trace: &Trace) -> Model {
         let by_tid: HashMap<u16, usize> = trace.threads.iter().enumerate().map(|(i, t)| (t.tid, i)).collect();
         let families: HashMap<u16, String> = trace.families.iter().cloned().collect();
-        let mut model = Model { threads: Vec::new(), families, presents: Vec::new(), lost: trace.lost(), events: trace.event_count() };
+        let mut model = Model { threads: Vec::new(), families, presents: Vec::new(), lost: trace.lost(), events: trace.event_count(), images: trace.images.iter().map(|i| i.name.clone()).collect() };
         let is_family = |model: &Model, id: u16, name: &str| model.families.get(&id).is_some_and(|n| n == name);
         for t in &trace.threads {
             let mut th = Th { name: t.name.clone(), ..Th::default() };
@@ -92,6 +112,10 @@ impl Model {
                             fence: e.flags & wait_flags::FENCE != 0,
                         });
                     }
+                    Some(Kind::Sched) => {
+                        th.cp.push((e.a.min(e.t), e.b, e.c));
+                        th.cp.push((e.t, e.d, e.e));
+                    }
                     Some(Kind::Sleep) => {
                         th.waits.push(Wait { begin: e.a.min(e.t), end: e.t, site: 0, kind: WaitKind::Sleep, signal_ns: 0, waker: None, fence: false });
                     }
@@ -102,7 +126,12 @@ impl Model {
                             (e.d as f64 / len).clamp(0.0, 1.0)
                         });
                         let sched = (e.flags & span_flags::CPU != 0 && apportion.is_none()).then_some((e.e, e.f));
-                        spans.push(SpanRec { begin: e.a.min(e.t), end: e.t, family, apportion, sched });
+                        if sched.is_some() && e.flags & span_flags::CUM != 0 {
+                            th.cp.push((e.a.min(e.t), e.c, e.d));
+                            th.cp.push((e.t, e.c.saturating_add(e.e), e.d.saturating_add(e.f)));
+                        }
+                        let calls = if apportion.is_some() { e.c } else { 1 };
+                        spans.push(SpanRec { begin: e.a.min(e.t), end: e.t, family, apportion, calls, x: if e.flags & span_flags::HLE != 0 { e.x } else { 0 }, sched });
                     }
                     Some(Kind::Present) => model.presents.push((e.t, e.a, by_tid[&t.tid])),
                     _ => {}
@@ -111,6 +140,7 @@ impl Model {
             th.submits = spans.iter().filter(|s| s.apportion.is_none() && is_family(&model, s.family, "submit")).count();
             th.records = spans.iter().filter(|s| s.apportion.is_some() && model.families.get(&s.family).is_some_and(|n| n.starts_with("list_record"))).count();
             th.waits.sort_by_key(|w| (w.end, w.begin));
+            th.cp.sort_by_key(|c| c.0);
             th.pieces = pieces(spans, &th.waits);
             model.threads.push(th);
         }
@@ -160,26 +190,55 @@ fn pieces(mut spans: Vec<SpanRec>, waits: &[Wait]) -> Vec<Piece> {
         active.retain(|&i| spans[i].end > t0);
         let inner = active.iter().filter(|&&i| spans[i].apportion.is_none()).max_by_key(|&&i| (spans[i].begin, std::cmp::Reverse(spans[i].end))).copied();
         let exact = inner.map(|i| spans[i].family);
-        let mut mix: Vec<(u16, f64)> = Vec::new();
+        let mut mix: Vec<Mix> = Vec::new();
         if exact.is_none() {
             for &i in &active {
                 if let Some(d) = spans[i].apportion {
-                    match mix.iter_mut().find(|(f, _)| *f == spans[i].family) {
-                        Some(m) => m.1 += d,
-                        None => mix.push((spans[i].family, d)),
+                    let s = &spans[i];
+                    let calls_per_ns = s.calls as f64 / s.end.saturating_sub(s.begin).max(1) as f64;
+                    match mix.iter_mut().find(|m| m.family == s.family && m.x == s.x) {
+                        Some(m) => {
+                            m.share += d;
+                            m.calls_per_ns += calls_per_ns;
+                        }
+                        None => mix.push(Mix { family: s.family, x: s.x, share: d, calls_per_ns }),
                     }
                 }
             }
-            let sum: f64 = mix.iter().map(|m| m.1).sum();
+            let sum: f64 = mix.iter().map(|m| m.share).sum();
             if sum > 1.0 {
-                mix.iter_mut().for_each(|m| m.1 /= sum);
+                mix.iter_mut().for_each(|m| m.share /= sum);
             }
         }
         if exact.is_some() || !mix.is_empty() {
-            out.push(Piece { t0, t1, exact, mix, sched: inner.and_then(|i| own.shares(i)) });
+            let exact_x = inner.map_or(0, |i| spans[i].x);
+            out.push(Piece { t0, t1, exact, exact_x, mix, sched: inner.and_then(|i| own.shares(i)) });
         }
     }
     out
+}
+
+impl Th {
+    /// The thread's cumulative CPU / runnable ns at `t`, read off its checkpoints (exact at a checkpoint, linear between
+    /// two). `None` outside the checkpoints or without any.
+    fn cum_at(&self, t: u64) -> Option<(f64, f64)> {
+        let i = self.cp.partition_point(|c| c.0 <= t);
+        let prev = *self.cp.get(i.checked_sub(1)?)?;
+        if prev.0 == t {
+            return Some((prev.1 as f64, prev.2 as f64));
+        }
+        let next = *self.cp.get(i)?;
+        let f = (t - prev.0) as f64 / (next.0 - prev.0).max(1) as f64;
+        let lerp = |a: u64, b: u64| a as f64 + (b as f64 - a as f64) * f;
+        Some((lerp(prev.1, next.1), lerp(prev.2, next.2)))
+    }
+
+    /// CPU ns run and ns runnable-but-not-running this thread spent in `[a, b)`, from its scheduler checkpoints.
+    pub fn sched_between(&self, a: u64, b: u64) -> Option<(f64, f64)> {
+        let (c0, d0) = self.cum_at(a)?;
+        let (c1, d1) = self.cum_at(b)?;
+        Some(((c1 - c0).max(0.0), (d1 - d0).max(0.0)))
+    }
 }
 
 /// What an exact span ran by itself, once what is nested in it and the waits inside it are taken away.

@@ -28,11 +28,13 @@ use std::time::Instant;
 
 mod dump;
 pub mod event;
+mod hle;
 pub mod file;
 pub mod ring;
 pub mod sched;
 
-pub use dump::{default_path, default_path_for, flush, register_family};
+pub use dump::{default_path, default_path_for, flush, register_family, register_image};
+pub use hle::{HleBegin, hle_begin, hle_end, hle_family, hle_mode, HleMode};
 use dump::{RINGS, Registered, start};
 
 use event::{Event, FAM_RECORD_OTHER, Kind, NO_THREAD, SIGNAL_FENCE, span_flags};
@@ -106,6 +108,14 @@ struct Local {
     last_poll: Cell<(u64, bool)>,
     /// The scheduler reading at the begin of each open exact span, by nesting depth (`stage_begin_exact`).
     sched: [Cell<Option<sched::Sched>>; SCHED_DEPTH],
+    /// The scheduler reading at the begin of the blocking wait or sleep that is open (`wait_begin`).
+    wait_sched: Cell<Option<sched::Sched>>,
+    /// End time of this thread's latest recorded wait or sleep (an HLE call that contained one counts from here).
+    last_wait_end: Cell<u64>,
+    /// Set while the recorder itself runs for an HLE call (a registration may allocate: no recursion).
+    busy: Cell<bool>,
+    hle: [Cell<hle::Acc>; hle::SLOTS],
+    hle_live: Cell<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -134,6 +144,11 @@ thread_local! {
         bursts: [const { Cell::new(Burst::EMPTY) }; NB],
         last_poll: Cell::new((u64::MAX, false)),
         sched: [const { Cell::new(None) }; SCHED_DEPTH],
+        wait_sched: Cell::new(None),
+        last_wait_end: Cell::new(0),
+        busy: Cell::new(false),
+        hle: [const { Cell::new(hle::Acc::EMPTY) }; hle::SLOTS],
+        hle_live: Cell::new(0),
     } };
 }
 
@@ -191,7 +206,10 @@ fn flush_slot(l: &Local, i: usize) {
 /// Writes out every pending burst of this thread. Called before any exact event, so a burst never spans a
 /// wait.
 fn flush_bursts() {
-    let _ = LOCAL.try_with(|l| (0..NB).for_each(|i| flush_slot(l, i)));
+    let _ = LOCAL.try_with(|l| {
+        (0..NB).for_each(|i| flush_slot(l, i));
+        hle::flush(l);
+    });
 }
 
 fn burst_add(family: u16, begin: u64, end: u64, busy: u64) {
@@ -292,7 +310,8 @@ pub fn stage_end(family: u16, begin: u64, mode: StageMode) {
                 && let Some(to) = sched::thread_sched()
             {
                 let ran = from.since(to);
-                (ev.e, ev.f, ev.flags) = (ran.cpu_ns, ran.delay_ns, span_flags::CPU);
+                (ev.c, ev.d) = (from.cpu_ns, from.delay_ns);
+                (ev.e, ev.f, ev.flags) = (ran.cpu_ns, ran.delay_ns, span_flags::CPU | span_flags::CUM);
             }
             push(ev);
         }
@@ -398,7 +417,30 @@ pub fn signal(handle: u64, site: u64) {
 /// The begin time of a wait that is about to block (0 when off).
 #[inline]
 pub fn wait_begin() -> u64 {
-    if on() { now_ns() } else { 0 }
+    if !on() {
+        return 0;
+    }
+    // The reading is the begin checkpoint of the wait (see `wait_checkpoint`): one `pread`, only for a wait that blocks.
+    let _ = LOCAL.try_with(|l| l.wait_sched.set(sched::thread_sched()));
+    now_ns()
+}
+
+/// The wait or sleep that began at `begin` ended at `end`: its begin and end scheduler readings are written as one
+/// [`Kind::Sched`] event (so the analyzer can split the thread's own stretches into running / runnable / blocked), and
+/// `end` is remembered (an HLE call that contained the wait counts from there).
+fn wait_checkpoint(begin: u64, end: u64) {
+    let from = LOCAL
+        .try_with(|l| {
+            l.last_wait_end.set(end);
+            l.wait_sched.take()
+        })
+        .ok()
+        .flatten();
+    if let (Some(from), Some(to)) = (from, sched::thread_sched()) {
+        let mut ev = Event::new(Kind::Sched, end);
+        (ev.a, ev.b, ev.c, ev.d, ev.e) = (begin, from.cpu_ns, from.delay_ns, to.cpu_ns, to.delay_ns);
+        push(ev);
+    }
 }
 
 /// A blocking wait ended: `signal` is the stamp of the signal that satisfied it (ignored for a timeout).
@@ -408,6 +450,7 @@ pub fn wait_end(begin: u64, handle: u64, site: u64, signal: Stamp, result: u32, 
     }
     let end = now_ns();
     if end.saturating_sub(begin) < MIN_WAIT_NS {
+        let _ = LOCAL.try_with(|l| l.wait_sched.set(None));
         return;
     }
     let mut ev = Event::new(Kind::Wait, end);
@@ -425,6 +468,7 @@ pub fn wait_end(begin: u64, handle: u64, site: u64, signal: Stamp, result: u32, 
     }
     ev.flags = flags;
     flush_bursts();
+    wait_checkpoint(begin, end);
     push(ev);
 }
 
@@ -433,9 +477,11 @@ pub fn sleep_end(begin: u64, milliseconds: u32) {
     if begin == 0 {
         return;
     }
-    let mut ev = Event::new(Kind::Sleep, now_ns());
+    let end = now_ns();
+    let mut ev = Event::new(Kind::Sleep, end);
     (ev.a, ev.b) = (begin, u64::from(milliseconds));
     flush_bursts();
+    wait_checkpoint(begin, end);
     push(ev);
 }
 
@@ -481,3 +527,5 @@ pub fn present(frame: u64) {
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod tests_hle;

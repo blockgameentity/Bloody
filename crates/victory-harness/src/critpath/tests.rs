@@ -323,3 +323,129 @@ fn a_span_without_accounting_says_so() {
     let text = a.sched_lines(1).join("\n");
     assert!(text.contains("(no CPU data)"), "{text}");
 }
+
+impl B {
+    /// The checkpoint pair of a wait or sleep over `[begin, end]` ms: cumulative `(cpu, runnable)` ms at both ends.
+    fn checkpoints(mut self, tid: u16, begin: u64, end: u64, from: (u64, u64), to: (u64, u64)) -> B {
+        let mut e = Event::new(Kind::Sched, end * MS);
+        (e.a, e.b, e.c, e.d, e.e) = (begin * MS, from.0 * MS, from.1 * MS, to.0 * MS, to.1 * MS);
+        self.push(tid, e);
+        self
+    }
+
+    /// An exact span with cumulative readings: `begin_cum` at its begin, then it ran `cpu` and sat runnable `runnable` ms.
+    fn span_cum(mut self, tid: u16, family: u64, begin: u64, end: u64, begin_cum: (u64, u64), cpu: u64, runnable: u64) -> B {
+        let mut e = Event::new(Kind::Span, end * MS);
+        (e.a, e.b, e.c, e.d, e.e, e.f) = (begin * MS, family, begin_cum.0 * MS, begin_cum.1 * MS, cpu * MS, runnable * MS);
+        e.flags = span_flags::CPU | span_flags::CUM;
+        self.push(tid, e);
+        self
+    }
+
+    /// An apportioned run of `calls` calls to an import from title site `x`: `busy` ms inside them over `[begin, end]` ms.
+    fn hle_run(mut self, tid: u16, family: u64, begin: u64, end: u64, busy: u64, calls: u64, x: u32) -> B {
+        let mut e = Event::new(Kind::Span, end * MS);
+        (e.a, e.b, e.c, e.d, e.x, e.flags) = (begin * MS, family, calls, busy * MS, x, span_flags::APPORTION | span_flags::HLE);
+        self.push(tid, e);
+        self
+    }
+}
+
+const HEAP: u64 = 700;
+const READ: u64 = 701;
+
+fn with_hle(b: B) -> B {
+    b.family(HEAP as u16, "hle.kernel32.dll!HeapAlloc").family(READ as u16, "hle.kernel32.dll!ReadFile")
+}
+
+/// One thread, frame [10, 110]: title [10, 60] ran 30 ms and sat runnable 5, a `submit` span [60, 70], title [70, 110] ran
+/// 25 and sat runnable 5. Checkpoints: a wait before the frame, the span's two ends, a wait after it.
+fn title_thread() -> B {
+    B::new()
+        .thread(1, "guest-23")
+        .present(1, 10, 1)
+        .checkpoints(1, 0, 10, (0, 0), (0, 0))
+        .wait(1, 0, 10, None, wait_flags::TIMEOUT)
+        .span_cum(1, 1, 60, 70, (30, 5), 8, 1)
+        .checkpoints(1, 110, 120, (63, 11), (63, 11))
+        .wait(1, 110, 120, None, wait_flags::TIMEOUT)
+        .present(1, 110, 2)
+}
+
+#[test]
+fn the_title_stretches_split_into_running_runnable_and_blocked_by_the_threads_checkpoints() {
+    let a = title_thread().walk(vec![]);
+    let f = &a.frames[0];
+    assert_eq!(total(&a), f.len);
+    let t = f.title[&(0, 0)];
+    // Two stretches: [10, 60] and [70, 110].
+    assert_eq!(t[0], 90 * MS);
+    assert_eq!(t[1], 90 * MS, "every stretch lies between checkpoints");
+    assert_eq!((t[2], t[3]), (55 * MS, 10 * MS), "30 + 25 ms ran, 5 + 5 ms runnable; 25 ms were neither");
+    let text = a.lines(3).join("\n");
+    assert!(text.contains("title (the title's own code) on the path, ms/frame: title 90.00 (run 55.00 + runnable 10.00 + blocked 25.00)"), "{text}");
+}
+
+#[test]
+fn a_title_stretch_outside_every_checkpoint_says_it_has_no_cpu_data() {
+    // The older trace shape: no `Sched` events, no cumulative spans.
+    let a = chain().walk(vec![]);
+    let text = a.lines(3).join("\n");
+    assert!(text.contains("title (the title's own code) on the path, ms/frame: title") && text.contains("(no CPU data)"), "{text}");
+    assert!(a.frames[0].title.values().all(|r| r[1] == 0));
+}
+
+#[test]
+fn a_stretch_between_two_checkpoints_is_read_off_linearly() {
+    let a = title_thread().walk(vec![]);
+    let th = &a.model.threads[0];
+    // [10, 60] ran 30 ms of its 50: a window of a fifth of it ran a fifth of that.
+    let (cpu, delay) = th.sched_between(10 * MS, 30 * MS).unwrap();
+    assert!((cpu - 12.0 * MS as f64).abs() < 1.0 && (delay - 2.0 * MS as f64).abs() < 1.0, "{cpu} {delay}");
+    assert!(th.sched_between(5 * MS, 12 * MS).is_some(), "the wait before the frame reaches back");
+    assert!(th.sched_between(10 * MS, 200 * MS).is_none(), "past the last checkpoint there is nothing to read");
+}
+
+#[test]
+fn hle_runs_and_exact_calls_are_named_by_import_with_calls_callers_and_the_split() {
+    let site = victory_core::critpath::event::pack_site(0, 0x1234);
+    let b = with_hle(title_thread())
+        // 4000 `HeapAlloc` calls, 20 ms inside them, over [20, 60]: half of that stretch.
+        .hle_run(1, HEAP, 20, 60, 20, 4000, site)
+        // One `ReadFile` call [70, 90] that ran 4 ms and sat runnable 2.
+        .span_cum(1, READ, 70, 90, (38, 6), 4, 2);
+    let a = b.walk(vec![]);
+    let f = &a.frames[0];
+    assert_eq!(total(&a), f.len, "the path is conserved");
+    let hle = |name: &str| -> u64 { f.by.iter().filter(|&(&(_, c), _)| matches!(c, Cat::Hle(id) if a.symbol(id) == name)).map(|(_, v)| *v).sum() };
+    assert_eq!(hle("HeapAlloc"), 20 * MS);
+    assert_eq!(hle("ReadFile"), 20 * MS);
+    let text = a.lines(20).join("\n");
+    assert!(text.contains("hle imports on the path, ms/frame, 40.00 in all"), "{text}");
+    assert!(text.contains("HeapAlloc 20.00 (4000 calls/frame, 5.00 us each; from +0x1234 20.00)"), "{text}");
+    assert!(text.contains("ReadFile 20.00 (1 calls/frame, 20000.00 us each; from unknown site 20.00; single calls: run 4.00 + runnable 2.00 + blocked 14.00)"), "{text}");
+    // The title row is what the import calls leave: [10, 20] + [20, 60] half + [60, 70] is the span + [70, 90] the call + [90, 110].
+    assert_eq!(f.title[&(0, 0)][0], 50 * MS, "10 + 20 (half of the run's stretch) + 20 after the call");
+    assert!(text.contains("job hle") || text.contains("guest-23 hle HeapAlloc"), "{text}");
+}
+
+#[test]
+fn a_caller_in_another_image_is_named_with_the_image() {
+    let mut b = with_hle(title_thread()).hle_run(1, HEAP, 20, 40, 10, 10, victory_core::critpath::event::pack_site(1, 0x40));
+    b.trace.images = vec![
+        victory_core::critpath::file::Image { name: "game.exe".into(), ..Default::default() },
+        victory_core::critpath::file::Image { name: "libx.dll".into(), ..Default::default() },
+    ];
+    let text = b.walk(vec![]).lines(5).join("\n");
+    assert!(text.contains("from libx.dll+0x40 10.00"), "{text}");
+}
+
+#[test]
+fn hle_spans_stay_out_of_the_hook_span_lines_and_get_their_own_segments_in_the_top_list() {
+    let b = with_hle(title_thread()).span_cum(1, READ, 70, 90, (38, 6), 4, 2);
+    let a = b.walk(vec![]);
+    let spans = a.sched_lines(1).join("\n");
+    assert!(!spans.contains("ReadFile"), "{spans}");
+    let top = a.lines(10).join("\n");
+    assert!(top.contains("guest-23 hle ReadFile"), "{top}");
+}

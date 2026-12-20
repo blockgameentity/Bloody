@@ -20,6 +20,20 @@ pub const EVENT_BYTES: usize = 64;
 /// | [`Kind::Arm`] | value | handle | 0 | 0 | 0 | 0 |
 /// | [`Kind::Present`] | frame | 0 | 0 | 0 | 0 | 0 |
 /// | [`Kind::Sleep`] | begin | milliseconds asked | 0 | 0 | 0 | 0 |
+/// | [`Kind::Sched`] | begin | CPU ns (cumulative) at begin | runnable ns (cumulative) at begin | CPU ns at `t` | runnable ns at `t` | 0 |
+///
+/// A [`Kind::Sched`] event is a pair of scheduler checkpoints of the recording thread, written right after the wait or
+/// sleep that read them (`a` = its begin, `t` = its end). With the cumulative readings of exact spans
+/// (`span_flags::CUM`) they let the analyzer split any stretch of the thread's own code, between two events, into
+/// running / runnable / blocked.
+///
+/// An exact span with `span_flags::CUM` carries its begin readings in `c` (CPU ns) and `d` (runnable ns), the
+/// cumulative values of the thread's schedstat; `e` and `f` stay the differences to the end reading.
+///
+/// A span with `span_flags::HLE` is a call of one of the title's imports (an HLE function): `b` is the family of that
+/// import (`hle_family`), `x` the call site in the title, packed by [`pack_site`]. An apportioned one is a burst of
+/// `c` calls with `d` ns inside them, an exact one a single call (read with `CPU | CUM` when the import is one that
+/// can block).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Kind {
@@ -30,6 +44,7 @@ pub enum Kind {
     Arm = 5,
     Present = 6,
     Sleep = 7,
+    Sched = 8,
 }
 
 impl Kind {
@@ -42,6 +57,7 @@ impl Kind {
             5 => Kind::Arm,
             6 => Kind::Present,
             7 => Kind::Sleep,
+            8 => Kind::Sched,
             _ => return None,
         })
     }
@@ -69,6 +85,24 @@ pub mod span_flags {
     /// sat runnable behind other threads; the rest of the wall time was blocked (a lock, a futex, a syscall).
     /// Inclusive of the exact spans nested inside it (the analyzer makes them exclusive).
     pub const CPU: u8 = 2;
+    /// With [`CPU`]: `c` and `d` hold the cumulative CPU / runnable ns of the thread at the span's begin.
+    pub const CUM: u8 = 4;
+    /// A call of an HLE import: `b` is the import's family (>= `FAMILY_HLE`), `x` the title call site.
+    pub const HLE: u8 = 8;
+}
+
+/// First family id of the HLE imports (`hle.<dll>!<symbol>`), named in the trace like every family.
+pub const FAMILY_HLE: u16 = 1024;
+
+/// A title call site in 32 bits: the registered image's index in the top 4 bits, the offset in it in the rest
+/// (an unknown address, or an offset past 256 MiB, is 0).
+pub fn pack_site(image: usize, offset: u64) -> u32 {
+    if image < 16 && offset < (1 << 28) { (image as u32) << 28 | offset as u32 } else { 0 }
+}
+
+/// Image index and offset of a [`pack_site`] value.
+pub fn unpack_site(x: u32) -> (usize, u32) {
+    ((x >> 28) as usize, x & 0x0fff_ffff)
 }
 
 /// Flags of a [`Kind::Poll`].

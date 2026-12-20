@@ -706,7 +706,13 @@ impl LoadedImage {
         // way to see which of hundreds of imports the title was inside when it
         // stopped -- a bound import is otherwise a raw address, and four boot
         // diagnoses were guesses at the disassembly because of it.
-        let mut trace_block = if crate::thunks::tracing() {
+        // The critical-path recorder (`VICTORY_CRIT_PATH`) wraps imports too: every one (the hot CRT, lock, allocator and clock
+        // imports the call trace leaves alone included) unless `VICTORY_CRIT_HLE=cold|0`. Decided here, on an ordinary stack.
+        let crit_mode = victory_core::critpath::hle_mode();
+        if crit_mode != victory_core::critpath::HleMode::Off {
+            victory_core::critpath::register_image(self.base as u64, u64::from(self.info.size_of_image), &crate::trace_crit::image_file_name(&self.path));
+        }
+        let mut trace_block = if crate::thunks::tracing() || crit_mode != victory_core::critpath::HleMode::Off {
             Some(ThunkBlock::new_for_trace(4096)?)
         } else {
             None
@@ -741,18 +747,28 @@ impl LoadedImage {
                             Provenance::Host => report.host += 1,
                             Provenance::Title => report.title += 1,
                         }
+                        let hot = is_hot_noise(&module.dll, &entry.symbol);
+                        let ring = crate::thunks::tracing() && !hot && in_traced_dlls(&module.dll);
+                        let crit = match crit_mode {
+                            victory_core::critpath::HleMode::Off => false,
+                            victory_core::critpath::HleMode::Cold => !hot,
+                            victory_core::critpath::HleMode::All => true,
+                        };
                         let address = match trace_block.as_mut() {
                             Some(block)
                                 if provenance == Provenance::Hle
                                     && !is_stack_sensitive(&entry.symbol)
-                                    && !is_hot_noise(&module.dll, &entry.symbol)
-                                    && in_traced_dlls(&module.dll) =>
+                                    && (ring || crit) =>
                             {
                                 let name: &'static str = Box::leak(
                                     format!("{}!{}", module.dll, entry.symbol).into_boxed_str(),
                                 );
-                                let site: &'static TraceSite =
-                                    Box::leak(Box::new(TraceSite::new(name, address)));
+                                let mut site = TraceSite::new(name, address);
+                                site.ring = ring;
+                                if crit {
+                                    site.record_for_critpath();
+                                }
+                                let site: &'static TraceSite = Box::leak(Box::new(site));
                                 block.emit_trace(site)?
                             }
                             _ => address,

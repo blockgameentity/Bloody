@@ -13,6 +13,7 @@ use victory_core::critpath::file::{self, Trace};
 
 mod model;
 mod render;
+mod split;
 #[cfg(test)]
 mod tests;
 mod walk;
@@ -36,6 +37,7 @@ pub struct Analysis {
     pub frames: Vec<FramePath>,
     pub gpu_timeline: bool,
     gpu_wait_families: Vec<u16>,
+    hle_families: Vec<u16>,
 }
 
 /// Family names that are waits on the GPU's progress (a ring slot, a timeline value, a fence).
@@ -51,7 +53,8 @@ pub fn analyze(trace: &Trace, opts: &Opts) -> Option<Analysis> {
     let (from, to) = opts.window.unwrap_or(((first + last) / 2, last));
     let max_frame = if opts.max_frame_ns == 0 { 2_000_000_000 } else { opts.max_frame_ns };
     let gpu_wait_families: Vec<u16> = model.families.iter().filter(|(_, n)| GPU_WAIT_FAMILIES.contains(&n.as_str())).map(|(i, _)| *i).collect();
-    let walker = Walker { model: &model, gpu_busy: &opts.gpu_busy, gpu_wait_families: &gpu_wait_families };
+    let hle_families: Vec<u16> = model.families.iter().filter(|(_, n)| n.starts_with("hle.")).map(|(i, _)| *i).collect();
+    let walker = Walker { model: &model, gpu_busy: &opts.gpu_busy, gpu_wait_families: &gpu_wait_families, hle_families: &hle_families };
     let frames: Vec<FramePath> = model
         .presents
         .windows(2)
@@ -59,7 +62,7 @@ pub fn analyze(trace: &Trace, opts: &Opts) -> Option<Analysis> {
         .map(|w| walker.frame(w[1].1, w[1].2, w[1].0, w[0].0))
         .collect();
     let gpu_timeline = !opts.gpu_busy.is_empty();
-    Some(Analysis { model, frames, gpu_timeline, gpu_wait_families })
+    Some(Analysis { model, frames, gpu_timeline, gpu_wait_families, hle_families })
 }
 
 /// Merges overlapping intervals (and sorts them).

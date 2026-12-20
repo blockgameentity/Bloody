@@ -8,6 +8,7 @@
 //!   2 family name   id:u16  len:u16 name
 //!   3 events        tid:u16 n:u32   n * 64-byte events
 //!   4 lost          tid:u16 n:u64   events a ring dropped before they were written
+//!   5 image         idx:u16 base:u64 size:u64 len:u16 name   a loaded image (the title's call sites are offsets in one)
 //! ```
 //!
 //! Times in events are ns on the recorder's clock, which began at `origin_unix_us` (Unix us), so the
@@ -53,6 +54,16 @@ pub fn write_events(out: &mut impl Write, tid: u16, events: &[Event]) -> io::Res
     Ok(())
 }
 
+pub fn write_image(out: &mut impl Write, idx: u16, base: u64, size: u64, name: &str) -> io::Result<()> {
+    let name = &name.as_bytes()[..name.len().min(255)];
+    out.write_all(&[5])?;
+    out.write_all(&idx.to_le_bytes())?;
+    out.write_all(&base.to_le_bytes())?;
+    out.write_all(&size.to_le_bytes())?;
+    out.write_all(&(name.len() as u16).to_le_bytes())?;
+    out.write_all(name)
+}
+
 pub fn write_lost(out: &mut impl Write, tid: u16, n: u64) -> io::Result<()> {
     if n == 0 {
         return Ok(());
@@ -68,6 +79,15 @@ pub struct Trace {
     pub origin_unix_us: u64,
     pub threads: Vec<ThreadTrace>,
     pub families: Vec<(u16, String)>,
+    /// Loaded images by index (see [`super::event::pack_site`]).
+    pub images: Vec<Image>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Image {
+    pub base: u64,
+    pub size: u64,
+    pub name: String,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -135,6 +155,18 @@ pub fn parse(bytes: &[u8]) -> Option<Trace> {
                 trace.thread_mut(tid).lost += u64::from_le_bytes(n.try_into().ok()?);
                 at += 10;
             }
+            5 => {
+                let (Some(idx), Some(head)) = (u16_at(at), bytes.get(at + 2..at + 18)) else { break };
+                let (base, size) = (u64::from_le_bytes(head[..8].try_into().ok()?), u64::from_le_bytes(head[8..].try_into().ok()?));
+                let Some(len) = u16_at(at + 18) else { break };
+                let Some(name) = bytes.get(at + 20..at + 20 + usize::from(len)) else { break };
+                let idx = usize::from(idx);
+                if trace.images.len() <= idx {
+                    trace.images.resize(idx + 1, Image::default());
+                }
+                trace.images[idx] = Image { base, size, name: String::from_utf8_lossy(name).into_owned() };
+                at += 20 + usize::from(len);
+            }
             _ => break,
         }
     }
@@ -169,5 +201,25 @@ mod tests {
         assert_eq!(cut.threads[0].events.len(), 0);
         assert_eq!(cut.threads[0].name, "guest-20");
         assert!(parse(b"nope").is_none());
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn image_records_round_trip_in_index_order() {
+        let mut buf = Vec::new();
+        write_header(&mut buf, 1).unwrap();
+        write_image(&mut buf, 0, 0x1_4000_0000, 0x600_0000, "game_scarlett_master.exe").unwrap();
+        write_image(&mut buf, 1, 0x7f00_0000_0000, 0x2000, "libHttpClient.GDK.dll").unwrap();
+        let t = parse(&buf).unwrap();
+        assert_eq!(t.images.len(), 2);
+        assert_eq!(t.images[0], Image { base: 0x1_4000_0000, size: 0x600_0000, name: "game_scarlett_master.exe".into() });
+        assert_eq!(t.images[1].name, "libHttpClient.GDK.dll");
+        // A cut record is dropped, the first stays.
+        let cut = parse(&buf[..buf.len() - 3]).unwrap();
+        assert_eq!(cut.images.len(), 1);
     }
 }
