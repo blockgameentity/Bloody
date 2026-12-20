@@ -165,6 +165,11 @@ trait SegmentSink {
     fn label_points(&self) -> bool {
         false
     }
+    /// A write that reaches `fence >= value` was issued already (its point is recorded), though memory
+    /// does not show it yet (the title is told when the GPU has run it).
+    fn label_known(&self, _fence: usize, _value: u64) -> bool {
+        false
+    }
     fn issue_segment(&mut self, pending: Pending);
 }
 
@@ -190,6 +195,10 @@ impl SegmentSink for LiveSink {
 
     fn label_points(&self) -> bool {
         self.shared.xq().precise()
+    }
+
+    fn label_known(&self, fence: usize, value: u64) -> bool {
+        self.shared.xq().label_known(fence, value)
     }
 
     fn issue_segment(&mut self, pending: Pending) {
@@ -290,7 +299,8 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
             }
             let (fence, value, _) = wait.hold_now();
             let (wait_addr, _) = label_addr_and_bytes(fence);
-            let met = wait.is_met();
+            // Met in memory (or as in flight), or a recorded write reaches it: joined to its point below.
+            let met = wait.is_met() || (sink.label_points() && sink.label_known(fence, value));
             if (met && !sink.label_points()) || met_in_writes(&writes, wait_addr, wait) || active_waits.iter().any(|&(f, v)| f == fence && v >= value) {
                 continue;
             }
@@ -298,7 +308,7 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
                 // The writer may still be running on the other lane: follow its point (met on the CPU,
                 // so this never holds the queue).
                 let (fence, value, now) = wait.hold_now();
-                if now >= value {
+                if now >= value || sink.label_known(fence, value) {
                     sink.queue_wait(fence, value, now);
                     crate::record::xqueue::note_label_joined();
                 }
@@ -309,7 +319,7 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
                 flush(sink, &mut segment, &mut writes, &mut skin, &mut active_waits, queued_wait, false);
             }
             // Read now: an earlier segment just issued or another queue may have written it.
-            if wait.is_met() {
+            if wait.is_met() || (sink.label_points() && sink.label_known(fence, value)) {
                 continue;
             }
             let (fence, value, now) = wait.hold_now();

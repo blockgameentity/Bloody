@@ -7,7 +7,7 @@
 //! ticket is issued, and a fence told, with it let go.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -15,8 +15,10 @@ use parking_lot::{Condvar, Mutex, MutexGuard};
 use super::model::{Admit, Callback, FenceId, Model, Next, Point, QueueId, Stats, Ticket, Told};
 use crate::record::submit2::QueueLane;
 
+mod labels;
 mod poll;
 mod present;
+mod release;
 
 /// How often held fences are read while a queue is held.
 const POLL: Duration = Duration::from_millis(1);
@@ -61,31 +63,10 @@ static LABEL_JOINED: AtomicU64 = AtomicU64::new(0);
 /// Holds the 1 ms poll ended (the fence moved with no call or label write telling us), and their age.
 static POLL_RESOLVED: AtomicU64 = AtomicU64::new(0);
 static POLL_AGE_US: AtomicU64 = AtomicU64::new(0);
-/// A hold ended at this `mono::ns` and no worker has picked the released work up yet (0 = none); the
-/// worker's pick-up delay is the lag between a hold ending and the held submission being issued.
-static RELEASE_AT: AtomicU64 = AtomicU64::new(0);
-static RELEASE_N: AtomicU64 = AtomicU64::new(0);
-static RELEASE_LAG_US: AtomicU64 = AtomicU64::new(0);
-static RELEASE_LAG_MAX_US: AtomicU64 = AtomicU64::new(0);
 /// Time a present spent waiting for its queue's backlog (`present`).
 static PRESENT_WAIT_US: AtomicU64 = AtomicU64::new(0);
 static PRESENT_WAIT_MAX_US: AtomicU64 = AtomicU64::new(0);
 
-/// A hold ended just now: the release worker's pick-up delay starts.
-fn released_now() {
-    let _ = RELEASE_AT.compare_exchange(0, crate::mono::ns(), Relaxed, Relaxed);
-}
-
-/// The release worker picked work up: the delay since a hold ended, once per ending.
-fn picked_up() {
-    let at = RELEASE_AT.swap(0, Relaxed);
-    if at != 0 {
-        let us = crate::mono::ns().saturating_sub(at) / 1000;
-        RELEASE_N.fetch_add(1, Relaxed);
-        RELEASE_LAG_US.fetch_add(us, Relaxed);
-        RELEASE_LAG_MAX_US.fetch_max(us, Relaxed);
-    }
-}
 static STATS: Mutex<Stats> = Mutex::new(Stats {
     signals: 0,
     waits: 0,
@@ -129,7 +110,7 @@ pub struct Live<P: Send + 'static> {
 impl<P: Send + 'static> Live<P> {
     pub fn new(holds: bool, issue: fn(Ticket<P>), tell: fn(FenceId, u64, Point)) -> Self {
         Live {
-            state: Mutex::new(State { model: { let mut m = Model::new(); m.set_precise(label_points_on()); m }, since: HashMap::new() }),
+            state: Mutex::new(State { model: { let mut m = Model::new(); m.set_precise(label_points_on()); m.set_label_wait(label_wait_on()); m }, since: HashMap::new() }),
             wake: Condvar::new(),
             poll_wake: Condvar::new(),
             poller_started: std::sync::Once::new(),
@@ -175,6 +156,7 @@ impl<P: Send + 'static> Live<P> {
         GATE.store(st.model.gate(), Relaxed);
         OLDEST.store(st.model.oldest_outstanding(), Relaxed);
         *STATS.lock() = st.model.stats;
+        *labels::LSTATS.lock() = st.model.labels;
     }
 
     fn kick(&'static self, st: &MutexGuard<'_, State<P>>) {
@@ -348,6 +330,7 @@ impl<P: Send + 'static> Live<P> {
                     }
                 }
             };
+            release::WORKER_BUSY.store(true, Relaxed);
             match next {
                 Next::Issue(t) => (self.issue)(t),
                 Next::Tell { fence, value, point } => (self.tell)(fence, value, point),
@@ -356,11 +339,14 @@ impl<P: Send + 'static> Live<P> {
                     callback.call(point);
                 }
             }
+            release::WORKER_BUSY.store(false, Relaxed);
         }
     }
 
 }
 
+use release::{picked_up, released_now};
+pub use labels::{label_join_on, label_wait_on};
 pub use present::present_defer_on;
 
 /// What a submission retired now must see [`passed`] before it is freed (0 =
@@ -421,14 +407,13 @@ pub fn counts() -> Vec<(&'static str, u64)> {
         ("label_joined", LABEL_JOINED.load(Relaxed)),
         ("poll_resolved", POLL_RESOLVED.load(Relaxed)),
         ("poll_resolved_age_us", POLL_AGE_US.load(Relaxed)),
-        ("release_n", RELEASE_N.load(Relaxed)),
-        ("release_lag_us", RELEASE_LAG_US.load(Relaxed)),
-        ("release_lag_max_us", RELEASE_LAG_MAX_US.load(Relaxed)),
         ("present_wait_us", PRESENT_WAIT_US.load(Relaxed)),
         ("present_wait_max_us", PRESENT_WAIT_MAX_US.load(Relaxed)),
     ]
     .into_iter()
     .chain(present::counts())
+    .chain(labels::counts())
+    .chain(release::counts())
     .collect()
 }
 
@@ -564,18 +549,10 @@ impl<P: Send + 'static> Live<P> {
     }
 }
 
-/// `VICTORY_LABEL_POINTS=1` (off): a title value wait follows the point of the write that meets it, not
-/// everything the other lane issued (`model::labels`). Only changes anything with two lanes
-/// (`VICTORY_ASYNC_COMPUTE=1`); a single lane is in order anyway.
+/// Whether label points are on (`VICTORY_LABEL_JOIN`, default on; see `model::labels`): a title value wait
+/// follows the point of the write that meets it, not everything the other lane issued.
 pub fn label_points_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_LABEL_POINTS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
-        if on {
-            tracing::info!("VICTORY_LABEL_POINTS=1: value waits follow the point of the label write that meets them");
-        }
-        on
-    })
+    labels::label_join_on()
 }
 
 /// A wait already met on the CPU was joined to its label's point instead of being skipped.
