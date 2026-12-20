@@ -415,3 +415,16 @@ path** (w218 21.4 %). The title's `vm_mmap_pgoff` stalls are down to 9x, 0.66 s 
   
   Both are being cut (CPU-only agents).
 - GPU side, for later: 2,407 `ALL_COMMANDS` marks/frame, and ranks 41+ are 47 % of GPU time (1,251 small pipelines).
+
+## w220 (2026-12-20): GPU-bound. 13.2 fps, GPU busy 80 %.
+
+`target/loop/w220-critpath-hooks`: + ExecuteIndirect r2 (`3b7f9d52`: table walk memo, note repeat, slice compose) + table stamp r7
+(`216086cd`: tile-proof revalidation, batched owed counters). **Score: `GPU-bound (GPU busy 80%)`, 13.2 fps steady, frame 79.1 ms, GPU
+63.3 ms/frame** (w219: 10.8 fps, 92.2 ms, 74 %). Path 75.8 ms = job hooks 30.1 (table_stamp 11.0, execute_indirect 6.9) + job title 21.4
++ GPU-wait 15.3 + submit 4.9. Stalls >= 50 ms: 9.4 % of the path. Start load 12.0 (the host was not idle), one run.
+
+From here the frame is the GPU's (63.3 ms/frame):
+- The top 10 pipelines are 17.2 ms/frame. Their translations are 5.7x the console's instruction count; `CS_FormulaOperation` is 50x.
+- Ranks 41+ are 48 % of GPU time (1,227 small pipelines, 15.8 us/bind).
+- There are 2,254 `ALL_COMMANDS` marks/frame.
+Next phase: the shader translator.
