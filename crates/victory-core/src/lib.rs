@@ -17,6 +17,7 @@ pub mod heap_sample;
 pub mod config;
 /// The title clock locked to presents (`VICTORY_FRAME_STEP`).
 pub mod frame_clock;
+pub mod guest_pin;
 pub mod hash;
 pub mod logging;
 /// O4: AVX2 non-temporal streaming copy for bulk staging/DirectStorage writes.
