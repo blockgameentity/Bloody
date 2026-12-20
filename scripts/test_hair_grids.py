@@ -1,4 +1,5 @@
 """Run with python3 -I scripts/test_hair_grids.py."""
+import io
 import runpy
 import tempfile
 import unittest
@@ -22,6 +23,15 @@ class Coverage(unittest.TestCase):
 
     def get(self, frame):
         return hair["coverage"](hair["samples"](self.root)[frame])
+
+    def test_tile_halves_and_rows(self):
+        image = bytearray(8 * 16 * 8)
+        for x, y in [(0, 0), (3, 7), (4, 7), (3, 8)]:
+            image[(y * 8 + x) * 8 + 7] = 1
+        self.assertEqual(hair["occupied_tiles"](io.BytesIO(image), 8, 16), 3)
+        for bad in [image[:-1], image + b"x"]:
+            with self.assertRaises(ValueError):
+                hair["occupied_tiles"](io.BytesIO(bad), 8, 16)
 
     def test_submit_frame_matches_argument_snapshots(self):
         self.put(61, 100, draw=True, count=23)

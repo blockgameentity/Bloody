@@ -55,9 +55,49 @@ def coverage(row):
     return first, visible[1] if visible else None
 
 
-def report(run):
+def occupied_tiles(stream, width=2560, height=1440):
+    """Count 4x8 tiles with at least one nonzero R32G32_UINT visibility texel."""
+    if width % 4 or height % 8:
+        raise ValueError("expected complete 4x8 tiles")
+    row = width * 8
+    empty = bytes(4 * 8)
+    total = 0
+    for _ in range(height // 8):
+        band = stream.read(row * 8)
+        if len(band) != row * 8:
+            raise ValueError("short visibility image")
+        if not any(band):
+            continue
+        total += sum(any(band[i:i+32] != empty for i in range(x, len(band), row))
+                     for x in range(0, row, 32))
+    if stream.read(1):
+        raise ValueError("oversized visibility image")
+    return total
+
+
+def tile_report(run, captures):
+    print("image recorded submitted occupied resolve_groups")
+    for path in sorted(run.glob("at-*/images/*-CS_HairTileClassify-r1s0-srv.cells.txt")):
+        with path.open() as f:
+            title, desc, fmt = f.readline(), f.readline(), f.readline()
+        recorded = re.search(r" frame (\d+) ", title)
+        submitted = re.search(r"\bsubmit_frame=(\d+)\b", desc)
+        if not (recorded and re.search(r"\bvkfmt=101\b", desc) and "2560x1440," in fmt):
+            continue
+        frame = int((submitted or recorded)[1])
+        values = [captures[frame].get(h) for h in RESOLVES]
+        with path.with_suffix("").with_suffix(".raw").open("rb") as raw:
+            tiles = occupied_tiles(raw)
+        # Old captures only carry recording labels. Show that comparison explicitly.
+        print(path.parents[1].name, recorded[1], submitted[1] if submitted else "?",
+              tiles, sum(values) if None not in values else "?")
+
+
+def report(run, tiles=False):
     with (run / "run-1-1.log").open() as log:
         captures = grids(log)
+    if tiles:
+        tile_report(run, captures)
     images = samples(run)
     print(run, "frame first_draw visibility groups[0..7] hair skin")
     rows = MATERIAL.findall((run / "report.txt").read_text())
@@ -72,5 +112,7 @@ def report(run):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs", type=Path, nargs="+")
-    for run in parser.parse_args().runs:
-        report(run)
+    parser.add_argument("--tiles", action="store_true", help="compare raw visibility against resolve grids")
+    args = parser.parse_args()
+    for run in args.runs:
+        report(run, args.tiles)
