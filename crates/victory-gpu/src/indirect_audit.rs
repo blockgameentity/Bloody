@@ -189,13 +189,22 @@ fn active() -> bool {
 }
 
 pub(crate) fn note_compute_pipeline(list_id: usize, shader_hash: &str, compiled: bool) {
-    if !active() || shader_hash.is_empty() { return; }
+    if shader_hash.is_empty() || (!active() && !crate::list::roots::stamp_trace::enabled()) { return; }
     let label = victory_shaders::names::label(shader_hash);
     tracker().lock().set_list_shader(list_id, shader_hash, &label, compiled);
 }
 
 pub(crate) fn current_compute_shader(list_id: usize) -> Option<(String, String, bool)> {
     tracker().lock().list_shaders.get(&list_id).cloned()
+}
+
+/// Avoid cloning the shader name and label on every unrelated dispatch.
+pub(crate) fn matching_compute(list_id: usize, kernels: &[String], trace: bool) -> Option<(String, bool)> {
+    let audit = tracker().lock();
+    let (hash, _, compiled) = audit.list_shaders.get(&list_id)?;
+    kernels.iter().any(|k| hash.starts_with(k)).then(|| {
+        (if trace { hash.clone() } else { String::new() }, *compiled)
+    })
 }
 
 fn push_table_addrs(table_host: u64, out: &mut Vec<(u64, u64)>) {

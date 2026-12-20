@@ -4,36 +4,60 @@
 use super::{Root, which, with_list};
 use std::sync::OnceLock;
 
-fn config() -> Option<&'static (u64, Vec<String>)> {
-    static FILTER: OnceLock<Option<(u64, Vec<String>)>> = OnceLock::new();
+struct Filter {
+    bytes: u64,
+    kernels: Vec<String>,
+    trace: bool,
+    repair: bool,
+}
+
+fn parse(get: impl Fn(&str) -> Option<String>) -> Option<Filter> {
+    let repair = get("VICTORY_REPAIR_SMALL_STAMP").as_deref() == Some("1");
+    let trace_bytes = get("VICTORY_TRACE_TABLE_BYTES");
+    let trace = trace_bytes.is_some();
+    let (size, names) = if trace {
+        (trace_bytes?, get("VICTORY_PLACEMENT_KERNELS")?)
+    } else if repair {
+        (
+            get("VICTORY_REPAIR_SMALL_BYTES")?,
+            get("VICTORY_REPAIR_SMALL_KERNELS")?,
+        )
+    } else {
+        return None;
+    };
+    let bytes = size.parse::<u32>().ok()? as u64;
+    let kernels: Vec<_> = names
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    (bytes != 0 && !kernels.is_empty()).then_some(Filter {
+        bytes,
+        kernels,
+        trace,
+        repair,
+    })
+}
+
+fn config() -> Option<&'static Filter> {
+    static FILTER: OnceLock<Option<Filter>> = OnceLock::new();
     FILTER
-        .get_or_init(|| {
-            let bytes = std::env::var("VICTORY_TRACE_TABLE_BYTES")
-                .ok()?
-                .parse()
-                .ok()?;
-            let kernels: Vec<_> = std::env::var("VICTORY_PLACEMENT_KERNELS")
-                .ok()?
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_ascii_lowercase)
-                .collect();
-            (bytes > 0 && !kernels.is_empty()).then_some((bytes, kernels))
-        })
+        .get_or_init(|| parse(|key| std::env::var(key).ok()))
         .as_ref()
 }
 
+pub(crate) fn enabled() -> bool {
+    config().is_some()
+}
+
 pub(super) fn after_flush(id: usize, published: bool) {
-    let Some((bytes, kernels)) = config() else {
+    let Some(filter) = config() else { return };
+    let Some((hash, compiled)) =
+        crate::indirect_audit::matching_compute(id, &filter.kernels, filter.trace)
+    else {
         return;
     };
-    let Some((hash, _, compiled)) = crate::indirect_audit::current_compute_shader(id) else {
-        return;
-    };
-    if !kernels.iter().any(|k| hash.starts_with(k)) {
-        return;
-    }
     let w = which(true);
     let Some((roots, mask, offset)) = with_list(id, |lists| {
         lists
@@ -57,16 +81,18 @@ pub(super) fn after_flush(id: usize, published: bool) {
             let at = base + slot * 32;
             // SAFETY: max_slots_at limits the scan to complete readable slots.
             let words = unsafe { (at as *const [u32; 8]).read_unaligned() };
+            // A partial stamp cannot pass the size check in replace().
+            if !filter.trace && u64::from(words[3]) != filter.bytes {
+                continue;
+            }
             let view = crate::descriptor::view_of_record([words[0], words[1], words[2]]);
             let (Some(host), Some(len)) = crate::frame_dump::host_and_full(view) else {
                 continue;
             };
-            if len != *bytes || host < 0x10000 {
+            if len != filter.bytes || host < 0x10000 {
                 continue;
             }
             let stamped = u64::from(words[4]) | (u64::from(words[5]) << 32);
-            let current = crate::resource::device_address_for(host, len);
-            let shadow = crate::phys::vram_shadow::serves(host, len);
             if let Some(offset) = offset {
                 remember(
                     super::carry::slice_at(offset),
@@ -79,6 +105,11 @@ pub(super) fn after_flush(id: usize, published: bool) {
                     },
                 );
             }
+            if !filter.trace {
+                continue;
+            }
+            let current = crate::resource::device_address_for(host, len);
+            let shadow = crate::phys::vram_shadow::serves(host, len);
             tracing::info!(
                 "table-stamp|{hash}|frame={}|list={id:#x}|offset={offset:?}|published={published}|compiled={compiled}|root={root}|slot={slot}|count={count:?}|at={at:#x}|host={host:#x}+{len}|size={}|stamp={stamped:#x}|current={current:#x}|shadow={shadow}|match={}",
                 crate::frame::current(),
@@ -126,19 +157,30 @@ fn take(pending: &mut Samples, slices: &[Slice]) -> Vec<Sample> {
 // Before taking the submit lock, after the lane's slot wait. A title table can
 // have disappeared or changed identity while its list was waiting to issue.
 pub(crate) fn before_submit(slices: &[Slice]) {
-    if config().is_none() {
-        return;
-    }
+    let Some(filter) = config() else { return };
     let samples = take(&mut PENDING.lock(), slices);
     for s in samples {
+        // Avoid the cross-process read syscall on every steady-state bind.
+        // A live small shadow must actually have moved since recording.
+        if !filter.trace
+            && !needs_check(
+                s.stamped,
+                crate::phys::vram_shadow::small_device(s.host, s.len),
+            )
+        {
+            continue;
+        }
         let mut bytes = [0; 24];
         let stamp = crate::host_os::read_own_memory(s.at, &mut bytes)
             .then(|| decode(&bytes, s.record))
             .flatten();
         let current = crate::resource::device_address_for(s.host, s.len);
         let shadow = crate::phys::vram_shadow::serves(s.host, s.len);
-        let repaired =
-            shadow && stamp == Some(s.stamped) && current != s.stamped && repair(s, current);
+        let repaired = filter.repair
+            && shadow
+            && stamp == Some(s.stamped)
+            && current != s.stamped
+            && repair(s, current);
         tracing::info!(
             "table-issue|at={:#x}|host={:#x}+{}|recorded={:#x}|stamp={stamp:x?}|repaired={repaired}|current={current:#x}|shadow={shadow}|match={}",
             s.at,
@@ -148,6 +190,10 @@ pub(crate) fn before_submit(slices: &[Slice]) {
             stamp == Some(current)
         );
     }
+}
+
+fn needs_check(stamp: u64, device: Option<u64>) -> bool {
+    device.is_some_and(|address| address != stamp)
 }
 
 fn decode(bytes: &[u8; 24], record: [u32; 3]) -> Option<u64> {
@@ -162,6 +208,33 @@ fn decode(bytes: &[u8; 24], record: [u32; 3]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_repair_requires_explicit_filters_and_an_address_change() {
+        let vars = [
+            ("VICTORY_REPAIR_SMALL_STAMP", "1"),
+            ("VICTORY_REPAIR_SMALL_BYTES", "480"),
+            ("VICTORY_REPAIR_SMALL_KERNELS", "ABcd, 1234"),
+        ];
+        let decode = |mask: usize| {
+            parse(|key| {
+                vars.iter()
+                    .enumerate()
+                    .find(|(i, (k, _))| *k == key && (mask & (1 << i)) != 0)
+                    .map(|(_, (_, v))| v.to_string())
+            })
+        };
+        for mask in 0..7 {
+            assert!(decode(mask).is_none());
+        }
+        let f = decode(7).unwrap();
+        assert!(f.repair && !f.trace);
+        assert_eq!(f.bytes, 480);
+        assert_eq!(f.kernels, ["abcd", "1234"]);
+        assert!(!needs_check(42, None));
+        assert!(!needs_check(42, Some(42)));
+        assert!(needs_check(42, Some(45)));
+    }
 
     #[test]
     fn rejects_reused_slot_and_keeps_high_address_bits() {
@@ -192,9 +265,7 @@ mod tests {
 /// Experimental. A promotion between recording and issue can leave a complete
 /// list pointing at the old import. Never patch a demotion or a partial view.
 fn repair(s: Sample, current: u64) -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_REPAIR_SMALL_STAMP").is_some_and(|v| v == "1"))
-        || s.stamped == 0
+    if s.stamped == 0
         || current == 0
         || current == s.host
         || !s.at.is_multiple_of(8)
