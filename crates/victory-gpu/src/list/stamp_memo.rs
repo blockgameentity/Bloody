@@ -208,6 +208,12 @@ fn l1_put(s: usize, memo: Memo) {
     });
 }
 
+// A previously uncut view can shrink when moved, then grow again on a later move.
+fn moved(m: &Memo, dev: u64, size: u32, gens: u64) -> Memo {
+    let full = if m.full == 0 { m.size } else { m.full };
+    Memo { dev, size, full, gens, ..*m }
+}
+
 /// A fixed record re-resolved at generation `g` (read before the resolve, so any table write after it
 /// leaves `g` behind for good: `gens_now` only grows) to `dev`/`size`. Same answer: only `gens` moves.
 /// Moved: the new answer is kept (L1 and shared level) where `Fill::keep` would keep it -- a host import
@@ -221,7 +227,7 @@ fn settle(s: usize, w: usize, m: &Memo, g: u64, dev: u64, size: u32) {
             && dev != m.target
             && !crate::phys::vram_tiles::is_window_bda(dev)
             && crate::resource::covered_device_address(m.target, u64::from(size.max(1))) == Some(dev));
-    let now = Memo { dev, size, gens: if fixed { g } else { u64::MAX }, ..*m };
+    let now = moved(m, dev, size, if fixed { g } else { u64::MAX });
     MEMO.with(|t| {
         if let Some(t) = t.borrow_mut().as_mut()
             && t[s][w].words == m.words

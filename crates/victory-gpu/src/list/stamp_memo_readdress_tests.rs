@@ -11,8 +11,8 @@ fn unrelated_import_additions_do_not_cause_readdress_misses() {
     let base = 0x6900_0000_0000u64;
     let other = 0x6a00_0000_0000u64;
     hold_import(base, 1 << 20, 3, 0xd900_0000_0000);
-    let mut buf = [[0u64; 4]; 3];
-    let sa = ((buf.as_ptr() as u64 + 31) & !31);
+    let mut buf = [[0u64; 4]; 4];
+    let sa = (buf.as_mut_ptr() as u64 + 31) & !31;
     let sb = sa + 32;
     crate::descriptor::test_record(sa, View::Constant(base + 0x100, 0x40));
     crate::descriptor::test_record(sb, View::Constant(base + 0x100, 0x40));
@@ -50,8 +50,8 @@ fn a_moved_fixed_record_is_readdressed_once_and_kept() {
     clear();
     let base = 0x6b00_0000_0000u64;
     hold_import(base, 1 << 20, 3, 0xdc00_0000_0000);
-    let mut buf = [[0u64; 4]; 4];
-    let sa = (buf.as_ptr() as u64 + 31) & !31;
+    let mut buf = [[0u64; 4]; 5];
+    let sa = (buf.as_mut_ptr() as u64 + 31) & !31;
     let (sb, sc, sd) = (sa + 32, sa + 64, sa + 96);
     for s in [sa, sb, sc, sd] {
         crate::descriptor::test_record(s, View::Constant(base + 0x100, 0x40));
@@ -102,8 +102,8 @@ fn a_record_that_lost_its_import_is_marked_unfixed() {
     clear();
     let base = 0x6c00_0000_0000u64;
     hold_import(base, 1 << 20, 3, 0xdf00_0000_0000);
-    let mut buf = [[0u64; 4]; 3];
-    let sa = (buf.as_ptr() as u64 + 31) & !31;
+    let mut buf = [[0u64; 4]; 4];
+    let sa = (buf.as_mut_ptr() as u64 + 31) & !31;
     let (sb, sc) = (sa + 32, sa + 64);
     for s in [sa, sb, sc] {
         crate::descriptor::test_record(s, View::Constant(base + 0x100, 0x40));
@@ -118,4 +118,13 @@ fn a_record_that_lost_its_import_is_marked_unfixed() {
     assert_eq!(t1[C::ReaddressUnfixed as usize] - t0[C::ReaddressUnfixed as usize], 1);
     clear();
     TEST_ON.with(|t| t.set(None));
+}
+
+#[test]
+fn moving_through_a_short_import_keeps_the_requested_length() {
+    let original = Memo { size: 1024, ..EMPTY };
+    let short = moved(&original, 0x10000, 256, 1);
+    assert_eq!((short.size, short.full), (256, 1024));
+    let lost = moved(&short, 0, 0, u64::MAX);
+    assert_eq!((lost.size, lost.full), (0, 1024));
 }
