@@ -342,3 +342,17 @@ fn the_shared_table_stores_and_returns_a_witness_whole() {
     shared::clear();
     TEST_SHARED.with(|t| t.set(None));
 }
+
+#[test]
+fn a_prefetched_witness_cannot_skip_a_replaced_slot() {
+    let _serial = crate::test_serial::lock();
+    let _on = On::new();
+    let w = World::new(0x64e0_0000_0000);
+    let slot = w.fill_and_scan(0);
+    let scan = Scan::begin();
+    let hint = scan.stage_a(slot);
+    copy(w.heap.at(9), slot);
+    assert!(scan.stage_b(hint), "the old hint still hits");
+    assert!(!scan.skip(slot), "the replacement needs a fresh stamp");
+    retire_imports(w.base, w.base + (1 << 20));
+}

@@ -303,41 +303,48 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
         let w = unsafe { ((table_host + j * 32) as *const [u32; 3]).read_unaligned() };
         (w[0] == 0x4549_5676).then_some(w)
     };
+    // Keep only hints across iterations. A slot can change after prefetch,
+    // so the actual stamp below still checks its live bytes and generations.
+    const DIST: usize = super::stamp_memo::prefetch::AHEAD;
+    const _: () = assert!(DIST == 4); // witness set, memo set, dependencies at +4, +2, +1
+    let mut hints = [None; DIST];
+    let mut next_deps = None;
+    let start = |j| {
+        let w = words_at(j)?;
+        if witness.on() {
+            Some((w, witness.stage_a(table_host + j * 32)))
+        } else {
+            super::stamp_memo::prefetch::sets(w);
+            Some((w, 0))
+        }
+    };
+    let memo = |(w, digest)| {
+        if !witness.on() {
+            super::stamp_memo::prefetch::deps(w);
+        } else if !witness.stage_b(digest) {
+            super::stamp_memo::prefetch::sets(w);
+            return Some(w);
+        }
+        None
+    };
     if prefetch {
         super::stamp_memo::prefetch::globals();
         for j in 0..ahead.min(max_slots) {
-            if let Some(w) = words_at(j) {
-                if witness.on() {
-                    witness.stage_a(table_host + j * 32);
-                    if j < ahead / 2 && !witness.stage_b(table_host + j * 32) {
-                        super::stamp_memo::prefetch::sets(w);
-                    }
-                } else {
-                    super::stamp_memo::prefetch::sets(w);
-                }
-            }
+            hints[j as usize] = start(j);
+        }
+        if witness.on() {
+            let _ = hints[0].and_then(memo);
+            next_deps = hints[1].and_then(memo);
         }
     }
     for i in 0..max_slots {
         if prefetch {
-            if i + ahead < max_slots && let Some(w) = words_at(i + ahead) {
-                if witness.on() {
-                    witness.stage_a(table_host + (i + ahead) * 32);
-                } else {
-                    super::stamp_memo::prefetch::sets(w);
-                }
-            }
-            if i + ahead / 2 < max_slots && let Some(w) = words_at(i + ahead / 2) {
-                if !witness.on() {
-                    super::stamp_memo::prefetch::deps(w);
-                } else if !witness.stage_b(table_host + (i + ahead / 2) * 32) {
-                    // No witness: the memo's hit is what the slot will ask for.
-                    super::stamp_memo::prefetch::sets(w);
-                }
-            }
-            if witness.on() && i + 1 < max_slots && let Some(w) = words_at(i + 1) && !witness.known(table_host + (i + 1) * 32) {
+            let at = i as usize % DIST;
+            hints[at] = if i + ahead < max_slots { start(i + ahead) } else { None };
+            if let Some(w) = next_deps {
                 super::stamp_memo::prefetch::deps(w);
             }
+            next_deps = hints[(at + DIST / 2) % DIST].and_then(memo);
         }
         let slot_addr = table_host + i * 32;
         let words = if (i as usize) < probe {

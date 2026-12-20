@@ -163,8 +163,8 @@ pub(super) fn clear() {
 fn digest(slot: u64) -> u64 {
     // SAFETY: a 32-byte descriptor slot of a readable table (`max_slots_at`).
     let q = unsafe { (slot as *const [u64; 4]).read_unaligned() };
-    // Four multiply-xorshift rounds: a few ns against ~12 for xxh3 of 32 bytes, which a scan pays three times a slot
-    // (two prefetch stages and the lookup). The bytes are the title's and ours, not an attacker's.
+    // Four multiply-xorshift rounds: a few ns against ~12 for xxh3 of 32 bytes, which a scan pays twice a slot
+    // (one prefetch digest and a fresh lookup). The bytes are the title's and ours, not an attacker's.
     let mut h = q[0].wrapping_mul(0x9E37_79B9_7F4A_7C15);
     h = (h ^ (h >> 32) ^ q[1]).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     h = (h ^ (h >> 29) ^ q[2]).wrapping_mul(0x1656_67B1_9E37_79F9);
@@ -208,7 +208,7 @@ impl Scan {
 
     /// Prefetch stage A for the slot at `slot`: the pair of witness lines its bytes hash to.
     #[inline]
-    pub(super) fn stage_a(&self, slot: u64) {
+    pub(super) fn stage_a(&self, slot: u64) -> u64 {
         let d = digest(slot);
         let pair = TABLE.with(|t| t.borrow().as_ref().map(|t| std::ptr::from_ref(&t[set_of(d)]).cast::<u8>()));
         if let Some(p) = pair {
@@ -218,19 +218,13 @@ impl Scan {
         if self.shared {
             shared::prefetch(d);
         }
+        d
     }
 
-    /// Whether a witness of the slot's bytes is in the table (valid or not).
+    /// The digest from stage A is only a prefetch hint. The actual skip always
+    /// hashes the current slot again, even if a hint hits.
     #[inline]
-    pub(super) fn known(&self, slot: u64) -> bool {
-        let d = digest(slot);
-        TABLE.with(|t| t.borrow().as_ref().is_some_and(|t| t[set_of(d)].iter().any(|w| w.digest == d))) || (self.shared && shared::known(d))
-    }
-
-    /// Stage B: whether a witness of the slot's bytes is there; if so what its checks read is pulled in.
-    #[inline]
-    pub(super) fn stage_b(&self, slot: u64) -> bool {
-        let d = digest(slot);
+    pub(super) fn stage_b(&self, d: u64) -> bool {
         let found = TABLE.with(|t| t.borrow().as_ref().and_then(|t| t[set_of(d)].iter().find(|w| w.digest == d).copied()));
         let Some(w) = found else { return self.shared && shared::known(d) };
         if w.flags & KIND0 != 0 {
