@@ -87,6 +87,7 @@ fn with_mem<R>(tile: &TileState, key: PageKey, f: impl FnOnce(&[u8]) -> R) -> Op
 fn open_for_write(ranges: &[(u64, u64)]) -> Result<(), String> {
     #[cfg(unix)]
     {
+        let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::TileProtect);
         for &(a, l) in ranges {
             // SAFETY: protected title views of tiles (the registry lock is held: no remap races it).
             if unsafe { libc::mprotect(a as *mut _, l as usize, libc::PROT_READ | libc::PROT_WRITE) } != 0 {

@@ -558,3 +558,8 @@ mod tests_hle;
 
 #[cfg(test)]
 mod tests_spin;
+
+/// Whether the recorder's kernel-wait sampler runs (the mmap census then takes its trigger from it).
+pub(crate) fn wchan_sampler_on() -> bool {
+    on() && wchan::enabled()
+}

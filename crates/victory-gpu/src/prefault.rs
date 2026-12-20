@@ -31,6 +31,7 @@ fn slice() -> u64 {
 /// `MADV_POPULATE_*`): the import that follows then behaves as before.
 #[cfg(target_os = "linux")]
 pub(crate) fn populate_sliced(ptr: usize, len: u64, slice: u64) -> u64 {
+    let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::Prefault);
     const PAGE: u64 = 4096;
     if slice == 0 || len == 0 {
         return 0;

@@ -2005,17 +2005,24 @@ fn import_host_memory(
     base: u64,
     span: u64,
 ) -> Result<(victory_vulkan::mirror::Import, ash::vk::DeviceMemory, ash::vk::Buffer), String> {
+    use victory_core::mmap_census::{Op, enter};
     let clock = crate::import_phases::start();
+    let tag = enter(Op::ImportPin);
     let _pin = crate::phys::vram_tiles::pin_host_import(base, span);
     if _pin.is_some() {
         let _ = crate::phys::vram_tiles::demote_overlapping(base, span);
     }
+    drop(tag);
     crate::import_phases::pinned(clock);
     let clock = crate::import_phases::start();
+    let tag = enter(Op::ImportPrefault);
     crate::prefault::before_import(base as usize, span);
+    drop(tag);
     crate::import_phases::prefaulted(clock);
     let clock = crate::import_phases::start();
+    let tag = enter(Op::ImportAlloc);
     let first = victory_vulkan::mirror::import(device, base as usize, span);
+    drop(tag);
     crate::import_phases::allocated(clock, span);
     if first.is_ok() || _pin.is_none() {
         return first;
@@ -2024,6 +2031,7 @@ fn import_host_memory(
     // when `_pin` was acquired. Calling `demote_overlapping` acquires `REG.lock()`, drains any
     // in-flight protection/unprotection in `[base, base + span)`, and `_pin` blocks new ones.
     let _ = crate::phys::vram_tiles::demote_overlapping(base, span);
+    let _tag = enter(Op::ImportAlloc);
     crate::prefault::before_import(base as usize, span);
     victory_vulkan::mirror::import(device, base as usize, span)
 }

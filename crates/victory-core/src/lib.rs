@@ -17,6 +17,8 @@ pub mod heap_sample;
 pub mod config;
 /// `VICTORY_CRIT_PATH=1`: the critical-path event recorder and its file format.
 pub mod critpath;
+/// `VICTORY_MMAP_CENSUS=1`: who holds the address-space lock while the others queue.
+pub mod mmap_census;
 /// The title clock locked to presents (`VICTORY_FRAME_STEP`).
 pub mod frame_clock;
 pub mod guest_pin;
