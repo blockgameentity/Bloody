@@ -393,3 +393,25 @@ execute_indirect 9.9) + job title 26.5 + GPU-wait 15.8 + submit 6.2. Stalls 21.4
   re-pins; import alloc 4.6 -> 7.3 s). It is now off by default. Window restore worked (45 restored), and `span_grow` re-pins fell 6.5 -> 2.6 GB.
 - Next, CPU-only, running: an mmap-lock holder census (who holds the lock during the title's `vm_mmap_pgoff` stalls), and the
   execute_indirect hook.
+
+## w219 (2026-12-20): + EI hook cuts (`6dd84947`), FILL_CLIP_NEXT off (`334c8848`), mmap census (`a130bea1`). Stalls 21 % -> 12 %.
+
+`target/loop/w219-critpath-census`. **10.8 fps, frame 92.2 ms, GPU 68.5 ms/frame, busy 74 %.** Path 92.1 = job hooks 38.7 (table_stamp
+13.9, execute_indirect 9.0, other 4.4, set_pipeline 3.8) + job title 27.7 + GPU-wait 13.1 + submit 6.2. **Stalls >= 50 ms: 12.1 % of the
+path** (w218 21.4 %). The title's `vm_mmap_pgoff` stalls are down to 9x, 0.66 s (w218 19x, 3.0 s).
+
+- **mmap census.** 196 episodes, 16.8 s of lock waiters in all. Every one of the 15 lock-wait stalls on the path overlaps an episode,
+  and 10 of them name a holder. Top holders, by ms of overlapped stalls:
+  - `dstorage-cache` in D `reserve_bytes`: 102 ms (the inflate cache's file writes);
+  - import prefault on `heap-publish` / `xqueue-release`: 26 + 26 ms;
+  - XMem maps on guest-19: 13 ms;
+  - `brk` on `vk-record-1`: 10 ms;
+  - `tile.map` on `vram-shadow`: 9 ms.
+  
+  Queued waiters: guest-19 / guest-18 / `vram-shadow` in `vm_mmap_pgoff`, and `vram-promote` in `do_mprotect_pkey`.
+- The remaining path is steady per-call hook cost, not stalls:
+  - **`ExecuteIndirect`:** 4.2 M calls, 29.5 s. Most of it is `flush` (11.7 s; 624 calls over 1 ms) and `compute_hooks` (10.4 s).
+  - **`table_stamp`:** 7.5 M tables, 67 s summed over threads. Witnesses skip 9.8 M slots and miss 31.7 M (28.1 M of them absent).
+  
+  Both are being cut (CPU-only agents).
+- GPU side, for later: 2,407 `ALL_COMMANDS` marks/frame, and ranks 41+ are 47 % of GPU time (1,251 small pipelines).
