@@ -115,7 +115,7 @@ fn residuals(rows: &[Row], depth: usize) -> Vec<(u64, f64)> {
 }
 
 /// The ring depth and the clock offset per bucket (`bucket -> unix_ns - gpu_ns`).
-fn calibrate(rows: &[Row]) -> Option<(usize, std::collections::BTreeMap<u64, f64>)> {
+pub(super) fn calibrate(rows: &[Row]) -> Option<(usize, std::collections::BTreeMap<u64, f64>)> {
     let iqr = |depth: usize| {
         let mut r: Vec<f64> = residuals(rows, depth).into_iter().map(|(_, x)| x).collect();
         if r.len() < 16 {
@@ -140,7 +140,7 @@ fn calibrate(rows: &[Row]) -> Option<(usize, std::collections::BTreeMap<u64, f64
     Some((depth, offsets))
 }
 
-fn offset_at(offsets: &std::collections::BTreeMap<u64, f64>, enter_us: u64) -> Option<f64> {
+pub(super) fn offset_at(offsets: &std::collections::BTreeMap<u64, f64>, enter_us: u64) -> Option<f64> {
     let b = enter_us / BUCKET_US;
     [b, b.wrapping_sub(1), b + 1].iter().find_map(|k| offsets.get(k).copied())
 }

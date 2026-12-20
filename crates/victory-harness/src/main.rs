@@ -17,6 +17,7 @@ mod bisect_hidden;
 mod bisect_world;
 mod budget;
 mod cli;
+mod critpath;
 mod frame_capture;
 mod frame_dump_digest;
 mod collector;

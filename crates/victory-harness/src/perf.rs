@@ -72,6 +72,8 @@ pub struct Perf {
     pub steady_window: Option<(f64, f64)>,
     /// Gaps between submissions on the GPU (`perf queue`, `queue-timeline-*.txt`).
     pub queue: Option<crate::queue_timeline::QueueCost>,
+    /// `perf crit` lines of a `VICTORY_CRIT_PATH=1` run ([`crate::critpath`]).
+    pub crit: Vec<String>,
     /// What the machine did to the child in the steady window (`perf host`).
     pub host: Option<crate::perf_host::Host>,
 }
@@ -397,6 +399,7 @@ impl Perf {
         if let Some(q) = &self.queue {
             out.extend(q.lines());
         }
+        out.extend(self.crit.iter().cloned());
         if let Some(t) = &self.tail {
             out.extend(t.lines());
         }

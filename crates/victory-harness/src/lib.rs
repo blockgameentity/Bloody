@@ -56,6 +56,7 @@ pub mod placement_used;
 pub mod placement_views;
 pub mod report_score;
 pub mod cache_state;
+pub mod critpath;
 pub mod score_valid;
 pub mod scoreboard;
 pub mod tax;

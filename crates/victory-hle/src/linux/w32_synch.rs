@@ -1008,6 +1008,8 @@ pub fn title_call_site(marker: usize) -> u64 {
 }
 
 #[cfg(test)]
+mod crit_tests;
+#[cfg(test)]
 mod sites_tests;
 #[cfg(test)]
 mod tests {

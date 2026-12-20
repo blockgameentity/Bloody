@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 mod anatomy;
+pub mod busy;
 pub mod head;
 /// Sets the ring line of `queue` from the run's `counters-*.json`.
 pub fn attach_ring(queue: Option<&mut QueueCost>, counters: &Path, steady_fps: Option<f64>) {

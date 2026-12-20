@@ -113,6 +113,7 @@ pub fn dispatch() -> Option<anyhow::Result<()>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first()?.as_str() {
         "--shader-times" => Some(crate::shader_times::offline(&args)),
+        "--critpath" => Some(crate::critpath::offline(&args)),
         "--history" | "--history-add" => Some(crate::history::main(&args)),
         "--tax" => Some((|| {
             let dir = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: victory-soak --tax DIR [--top N] [--vs PREV]"))?;

@@ -20,19 +20,21 @@
 //! (`file`); `VICTORY_CRIT_PATH=<path>` names the file, `=signals` also records every signal, `=0` is off.
 
 use std::cell::Cell;
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::time::Instant;
 
-use parking_lot::Mutex;
 
+mod dump;
 pub mod event;
 pub mod file;
 pub mod ring;
 
-use event::{Event, FAM_RECORD_OTHER, Kind, NO_THREAD, OWN_FAMILIES, SIGNAL_FENCE, span_flags};
+pub use dump::{default_path, default_path_for, flush, register_family};
+use dump::{RINGS, Registered, start};
+
+use event::{Event, FAM_RECORD_OTHER, Kind, NO_THREAD, SIGNAL_FENCE, span_flags};
 use ring::Ring;
 
 /// Events a thread's ring holds before the oldest are overwritten (1 MiB per thread).
@@ -44,15 +46,15 @@ const BURST_GAP_NS: u64 = 200_000;
 /// A wait shorter than this is not recorded (it did not block).
 const MIN_WAIT_NS: u64 = 1_000;
 /// The file stops growing here.
-const MAX_FILE_BYTES: u64 = 3 << 30;
+pub(crate) const MAX_FILE_BYTES: u64 = 3 << 30;
 /// How often the writer thread appends the rings.
-const DUMP_EVERY_MS: u64 = 500;
+pub(crate) const DUMP_EVERY_MS: u64 = 500;
 
-static STATE: AtomicU8 = AtomicU8::new(0);
-static SIGNALS: AtomicU8 = AtomicU8::new(0);
+pub(crate) static STATE: AtomicU8 = AtomicU8::new(0);
+pub(crate) static SIGNALS: AtomicU8 = AtomicU8::new(0);
 static ORIGIN: OnceLock<(Instant, u64)> = OnceLock::new();
 
-fn origin() -> &'static (Instant, u64) {
+pub(crate) fn origin() -> &'static (Instant, u64) {
     ORIGIN.get_or_init(|| {
         let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
         (Instant::now(), unix)
@@ -90,103 +92,6 @@ fn init_from_env() -> bool {
         STATE.store(if on { 2 } else { 1 }, Relaxed);
         on
     })
-}
-
-/// `critpath-<suffix>.bin` beside `VICTORY_COUNTERS` (`counters-<suffix>.json`), else `critpath.bin`.
-pub fn default_path() -> PathBuf {
-    match std::env::var_os("VICTORY_COUNTERS").map(PathBuf::from) {
-        Some(counters) => {
-            let name = counters.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let stem = name.strip_suffix(".json").unwrap_or(name);
-            counters.with_file_name(format!("critpath{}.bin", stem.strip_prefix("counters").unwrap_or("")))
-        }
-        None => PathBuf::from("critpath.bin"),
-    }
-}
-
-struct Registered {
-    tid: u16,
-    name: String,
-    ring: &'static Ring,
-    cursor: u64,
-    named: bool,
-}
-
-struct Dumper {
-    out: std::io::BufWriter<std::fs::File>,
-    written: u64,
-    families_written: usize,
-}
-
-static RINGS: Mutex<Vec<Registered>> = Mutex::new(Vec::new());
-static FAMILIES: Mutex<Vec<(u16, &'static str)>> = Mutex::new(Vec::new());
-static DUMPER: Mutex<Option<Dumper>> = Mutex::new(None);
-
-/// Starts recording into `path`. False when the file cannot be made.
-fn start(path: PathBuf, signals: bool) -> bool {
-    let Ok(file) = std::fs::File::create(&path) else {
-        tracing::warn!(path = %path.display(), "VICTORY_CRIT_PATH: cannot create the file; recording is off");
-        return false;
-    };
-    let mut out = std::io::BufWriter::new(file);
-    if file::write_header(&mut out, origin().1).is_err() {
-        return false;
-    }
-    FAMILIES.lock().extend(OWN_FAMILIES);
-    *DUMPER.lock() = Some(Dumper { out, written: 16, families_written: 0 });
-    SIGNALS.store(u8::from(signals), Relaxed);
-    STATE.store(2, Relaxed);
-    let spawned = std::thread::Builder::new().name("critpath-dump".into()).spawn(|| {
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(DUMP_EVERY_MS));
-            flush();
-        }
-    });
-    if spawned.is_err() {
-        return false;
-    }
-    tracing::info!(path = %path.display(), signals, "VICTORY_CRIT_PATH: recording a critical-path trace");
-    true
-}
-
-/// Names a span family id (the embedding crate's stage timers), written to the file's header records.
-pub fn register_family(id: u16, name: &'static str) {
-    if on() {
-        let mut f = FAMILIES.lock();
-        if !f.iter().any(|(i, _)| *i == id) {
-            f.push((id, name));
-        }
-    }
-}
-
-/// Appends every ring's new events to the file (the writer thread's tick; also callable at exit).
-pub fn flush() {
-    let mut dumper = DUMPER.lock();
-    let Some(d) = dumper.as_mut() else { return };
-    if d.written > MAX_FILE_BYTES {
-        return;
-    }
-    let mut buf: Vec<u8> = Vec::new();
-    {
-        let families = FAMILIES.lock();
-        for (id, name) in families.iter().skip(d.families_written) {
-            let _ = file::write_family(&mut buf, *id, name);
-        }
-        d.families_written = families.len();
-    }
-    for reg in RINGS.lock().iter_mut() {
-        if !reg.named {
-            let _ = file::write_thread(&mut buf, reg.tid, &reg.name);
-            reg.named = true;
-        }
-        let read = reg.ring.read_from(reg.cursor);
-        reg.cursor = read.next;
-        let _ = file::write_lost(&mut buf, reg.tid, read.lost);
-        let _ = file::write_events(&mut buf, reg.tid, &read.events);
-    }
-    if d.out.write_all(&buf).and_then(|()| d.out.flush()).is_ok() {
-        d.written += buf.len() as u64;
-    }
 }
 
 struct Local {
@@ -528,3 +433,4 @@ pub fn present(frame: u64) {
 
 #[cfg(test)]
 mod tests;
+

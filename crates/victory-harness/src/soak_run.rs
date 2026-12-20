@@ -506,6 +506,9 @@ pub fn soak_with_env(
         perf.queue = crate::queue_timeline::compute(&timeline, from, to, perf.steady_frames);
     }
     crate::queue_timeline::attach_ring(perf.queue.as_mut(), &paths.counters, perf.steady_frames.zip(perf.steady_window).map(|(n, (a, b))| n / (b - a).max(1e-9)));
+    if let Some((from, to)) = perf.steady_window {
+        perf.crit = crate::critpath::perf_lines(&victory_core::critpath::default_path_for(&paths.counters), from, to, &timeline);
+    }
     lit_clock.apply(&mut perf, &options.out, std::path::Path::new(&log_file));
     let stuck_log = crate::report_stuck::first_in(log_text.lines());
     drop(log_text);

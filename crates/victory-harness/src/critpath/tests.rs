@@ -1,0 +1,248 @@
+//! Synthetic event streams with a known critical path.
+
+use victory_core::critpath::event::{Event, Kind, NO_THREAD, span_flags, wait_flags};
+use victory_core::critpath::file::{ThreadTrace, Trace};
+
+use super::walk::Cat;
+use super::*;
+
+const MS: u64 = 1_000_000;
+
+#[derive(Default)]
+struct B {
+    trace: Trace,
+}
+
+impl B {
+    fn new() -> B {
+        let mut b = B::default();
+        b.trace.families = vec![(1, "submit".into()), (2, "table_stamp".into()), (3, "fence_block".into()), (64, "list_record.draw".into())];
+        b
+    }
+
+    fn thread(mut self, tid: u16, name: &str) -> B {
+        self.trace.threads.push(ThreadTrace { tid, name: name.into(), ..ThreadTrace::default() });
+        self
+    }
+
+    fn push(&mut self, tid: u16, mut e: Event) {
+        e.tid = tid;
+        self.trace.threads.iter_mut().find(|t| t.tid == tid).unwrap().events.push(e);
+    }
+
+    /// A wait of `tid` over `[begin, end]` ms woken at `signal` ms by thread `waker`.
+    fn wait(mut self, tid: u16, begin: u64, end: u64, waker: Option<(u16, u64)>, flags: u8) -> B {
+        let mut e = Event::new(Kind::Wait, end * MS);
+        e.a = begin * MS;
+        e.b = 0x1000;
+        e.d = 0x1234;
+        e.x = NO_THREAD;
+        if let Some((w, s)) = waker {
+            (e.x, e.c) = (u32::from(w), s * MS);
+        }
+        e.flags = flags;
+        self.push(tid, e);
+        self
+    }
+
+    fn sleep(mut self, tid: u16, begin: u64, end: u64) -> B {
+        let mut e = Event::new(Kind::Sleep, end * MS);
+        e.a = begin * MS;
+        self.push(tid, e);
+        self
+    }
+
+    fn span(mut self, tid: u16, family: u64, begin: u64, end: u64) -> B {
+        let mut e = Event::new(Kind::Span, end * MS);
+        (e.a, e.b, e.c, e.d) = (begin * MS, family, 1, (end - begin) * MS);
+        self.push(tid, e);
+        self
+    }
+
+    /// An apportioned burst: `busy` ms of hook time over `[begin, end]` ms.
+    fn burst(mut self, tid: u16, family: u64, begin: u64, end: u64, busy: u64) -> B {
+        let mut e = Event::new(Kind::Span, end * MS);
+        (e.a, e.b, e.c, e.d, e.flags) = (begin * MS, family, 9, busy * MS, span_flags::APPORTION);
+        self.push(tid, e);
+        self
+    }
+
+    fn present(mut self, tid: u16, at: u64, frame: u64) -> B {
+        let mut e = Event::new(Kind::Present, at * MS);
+        e.a = frame;
+        self.push(tid, e);
+        self
+    }
+
+    fn walk(&self, gpu: Vec<(u64, u64)>) -> Analysis {
+        let opts = Opts { window: Some((0, u64::MAX)), gpu_busy: gpu.into_iter().map(|(a, b)| (a * MS, b * MS)).collect(), ..Opts::default() };
+        analyze(&self.trace, &opts).expect("two presents")
+    }
+}
+
+/// Charged ns of a thread (by name) and a category predicate in the first frame.
+fn charged(a: &Analysis, thread: &str, cat: impl Fn(Cat) -> bool) -> u64 {
+    a.frames[0].by.iter().filter(|&(&(th, c), _)| a.model.threads[th].name == thread && cat(c)).map(|(_, v)| *v).sum()
+}
+
+fn total(a: &Analysis) -> u64 {
+    a.frames[0].total()
+}
+
+/// main waits for render (signal at 88) from 40 to 90; render waits for the job (signal at 58) from 25 to 60.
+fn chain() -> B {
+    B::new()
+        .thread(1, "title-main")
+        .thread(2, "guest-19")
+        .thread(3, "guest-23")
+        .present(1, 0, 1)
+        .wait(1, 40, 90, Some((2, 88)), 0)
+        .span(2, 1, 70, 80)
+        .wait(2, 25, 60, Some((3, 58)), 0)
+        .burst(3, 2, 10, 40, 24)
+        .present(1, 100, 2)
+}
+
+#[test]
+fn a_three_thread_chain_gives_the_known_path() {
+    let a = chain().walk(vec![]);
+    assert_eq!(a.frames.len(), 1);
+    let f = &a.frames[0];
+    assert_eq!(f.len, 100 * MS);
+    assert_eq!(total(&a), f.len, "the path is conserved");
+    assert_eq!(f.jumps, 2);
+    // main: [90, 100] title; wake 88 -> 90 and 58 -> 60 are charged to the waiters.
+    assert_eq!(charged(&a, "title-main", |c| c == Cat::Title), 10 * MS);
+    assert_eq!(charged(&a, "title-main", |c| c == Cat::Wake), 2 * MS);
+    // render: [60, 88]: 10 ms in the submit span, 18 ms of its own code; wake 2 ms.
+    assert_eq!(charged(&a, "guest-19", |c| c == Cat::Hook(1)), 10 * MS);
+    assert_eq!(charged(&a, "guest-19", |c| c == Cat::Title), 18 * MS);
+    assert_eq!(charged(&a, "guest-19", |c| c == Cat::Wake), 2 * MS);
+    // job: [0, 58]: table_stamp 24 of the 30 ms burst, the rest title.
+    assert_eq!(charged(&a, "guest-23", |c| c == Cat::Hook(2)), 24 * MS);
+    assert_eq!(charged(&a, "guest-23", |c| c == Cat::Title), 34 * MS);
+    // The waits themselves (render 25..60 is on the job's time) are not charged twice.
+    assert_eq!(charged(&a, "guest-19", |c| c == Cat::WaitUnknown), 0);
+}
+
+#[test]
+fn a_wait_that_timed_out_and_a_sleep_are_charged_to_sleep() {
+    let a = B::new()
+        .thread(1, "title-main")
+        .present(1, 0, 1)
+        .wait(1, 20, 50, None, wait_flags::TIMEOUT)
+        .sleep(1, 60, 70)
+        .present(1, 100, 2)
+        .walk(vec![]);
+    assert_eq!(charged(&a, "title-main", |c| c == Cat::Sleep), 40 * MS);
+    assert_eq!(charged(&a, "title-main", |c| c == Cat::Title), 60 * MS);
+    assert_eq!(total(&a), 100 * MS);
+    // A timed-out wait ignores a stale waker stamp.
+    let b = B::new().thread(1, "m").thread(2, "o").present(1, 0, 1).wait(1, 20, 50, Some((2, 30)), wait_flags::TIMEOUT).present(1, 100, 2).walk(vec![]);
+    assert_eq!(b.frames[0].jumps, 0);
+}
+
+#[test]
+fn a_wait_woken_by_a_fence_publication_is_charged_to_the_gpu_and_split_by_the_gpu_timeline() {
+    let b = B::new().thread(1, "guest-20").thread(2, "fence").present(1, 0, 1).wait(1, 30, 90, Some((2, 88)), wait_flags::FENCE).present(1, 100, 2);
+    let plain = b.walk(vec![]);
+    assert_eq!(charged(&plain, "guest-20", |c| c == Cat::GpuWait), 58 * MS);
+    assert_eq!(charged(&plain, "guest-20", |c| c == Cat::Wake), 2 * MS);
+    // The thread's own work before the wait stays on the path.
+    assert_eq!(charged(&plain, "guest-20", |c| c == Cat::Title), 40 * MS);
+    assert_eq!(total(&plain), 100 * MS);
+    assert_eq!(plain.frames[0].jumps, 0);
+    let split = b.walk(vec![(40, 80)]);
+    assert_eq!(charged(&split, "guest-20", |c| c == Cat::GpuBusy), 40 * MS);
+    assert_eq!(charged(&split, "guest-20", |c| c == Cat::GpuIdle), 18 * MS);
+    assert!(split.lines(5)[0].contains("GPU-wait 58.0 (GPU busy 40.0, GPU idle 18.0)"), "{:?}", split.lines(5));
+}
+
+#[test]
+fn a_blocking_fence_hook_is_a_gpu_wait_too() {
+    let a = B::new().thread(1, "guest-20").present(1, 0, 1).span(1, 3, 20, 70).present(1, 100, 2).walk(vec![]);
+    assert_eq!(charged(&a, "guest-20", |c| c == Cat::GpuWait), 50 * MS);
+    assert_eq!(charged(&a, "guest-20", |c| matches!(c, Cat::Hook(_))), 0);
+}
+
+#[test]
+fn a_wait_with_no_waker_stays_on_its_thread_and_the_path_is_still_whole() {
+    let a = B::new().thread(1, "title-main").present(1, 0, 1).wait(1, 10, 60, None, 0).present(1, 100, 2).walk(vec![]);
+    assert_eq!(charged(&a, "title-main", |c| c == Cat::WaitUnknown), 50 * MS);
+    assert_eq!(total(&a), 100 * MS);
+    // A waker thread id that names no recorded thread is the same.
+    let mut b = B::new().thread(1, "title-main").present(1, 0, 1).wait(1, 10, 60, Some((9, 55)), 0).present(1, 100, 2);
+    b.trace.threads[0].events[1].x = 9;
+    let a = b.walk(vec![]);
+    assert_eq!(total(&a), 100 * MS);
+}
+
+#[test]
+fn threads_that_wake_each_other_at_one_instant_do_not_loop() {
+    let a = B::new().thread(1, "a").thread(2, "b").present(1, 0, 1).wait(1, 10, 60, Some((2, 60)), 0).wait(2, 10, 60, Some((1, 60)), 0).present(1, 100, 2).walk(vec![]);
+    assert_eq!(total(&a), 100 * MS);
+}
+
+#[test]
+fn roles_group_the_job_threads_and_name_the_submit_thread_and_the_lines_say_so() {
+    let mut b = B::new().thread(1, "title-main").thread(2, "guest-20").thread(3, "guest-23").thread(4, "guest-24").present(1, 0, 1);
+    for i in 0..4u64 {
+        b = b.span(2, 1, 10 + i, 11 + i).burst(3, 64, 20 + i, 21 + i, 1).burst(4, 64, 30 + i, 31 + i, 1);
+    }
+    let a = b.present(1, 100, 2).walk(vec![]);
+    let roles: Vec<&str> = a.model.threads.iter().map(|t| t.role.as_str()).collect();
+    assert_eq!(roles, vec!["title-main", "submit", "job", "job"]);
+    let lines = a.lines(3);
+    assert!(lines.last().unwrap().contains("job = guest-23/guest-24"), "{lines:?}");
+    assert!(lines[0].starts_with("perf crit     100.0 ms/frame critical path over 1 frames"), "{}", lines[0]);
+}
+
+#[test]
+fn lost_events_are_reported_and_a_trace_with_one_present_has_no_analysis() {
+    let mut b = chain();
+    b.trace.threads[2].lost = 5;
+    assert!(b.walk(vec![]).lines(3).iter().any(|l| l.contains("5 lost to ring wraps")));
+    let one = B::new().thread(1, "m").present(1, 5, 1);
+    assert!(analyze(&one.trace, &Opts::default()).is_none());
+}
+
+#[test]
+fn only_frames_in_the_window_count_and_a_stall_is_left_out() {
+    let b = B::new().thread(1, "m").present(1, 0, 1).present(1, 100, 2).present(1, 200, 3).present(1, 5_000, 4);
+    let opts = Opts { window: Some((150 * MS, 10_000 * MS)), ..Opts::default() };
+    let a = analyze(&b.trace, &opts).unwrap();
+    let frames: Vec<u64> = a.frames.iter().map(|f| f.frame).collect();
+    assert_eq!(frames, vec![3], "frame 4 is 4.8 s long: a stall, not a steady frame");
+}
+
+#[test]
+fn a_real_file_written_by_the_recorder_format_walks() {
+    let b = chain();
+    let mut buf = Vec::new();
+    victory_core::critpath::file::write_header(&mut buf, 42).unwrap();
+    for t in &b.trace.threads {
+        victory_core::critpath::file::write_thread(&mut buf, t.tid, &t.name).unwrap();
+        victory_core::critpath::file::write_events(&mut buf, t.tid, &t.events).unwrap();
+    }
+    for (id, name) in &b.trace.families {
+        victory_core::critpath::file::write_family(&mut buf, *id, name).unwrap();
+    }
+    let dir = std::env::temp_dir().join(format!("critpath-h-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("critpath-1-1.bin");
+    std::fs::write(&path, &buf).unwrap();
+    assert_eq!(newest_in(&dir).as_deref(), Some(path.as_path()));
+    // The window is in Unix seconds, from the file's origin of 42 us: everything.
+    let lines = perf_lines(&path, 0.0, 1.0, "");
+    assert!(lines[0].contains("100.0 ms/frame"), "{lines:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `cargo nextest run -p victory-harness critpath::tests::example_output --no-capture` prints what a report shows.
+#[test]
+fn example_output() {
+    let a = chain().walk(vec![(0, 50)]);
+    for line in a.lines(10).iter().chain(&a.frame_lines(3)) {
+        println!("{line}");
+    }
+}

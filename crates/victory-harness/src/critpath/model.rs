@@ -1,0 +1,173 @@
+//! A trace turned into what the walk asks of it: per thread, the waits in end order and the running time
+//! cut into pieces that each say what the thread was doing.
+
+use std::collections::HashMap;
+
+use victory_core::critpath::event::{Kind, NO_THREAD, span_flags, wait_flags};
+use victory_core::critpath::file::Trace;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WaitKind {
+    /// Woken (or not seen woken) by a signal.
+    Object,
+    TimedOut,
+    Sleep,
+}
+
+#[derive(Clone, Debug)]
+pub struct Wait {
+    pub begin: u64,
+    pub end: u64,
+    pub site: u64,
+    pub kind: WaitKind,
+    pub signal_ns: u64,
+    /// The waker's thread, as an index into [`Model::threads`].
+    pub waker: Option<usize>,
+    pub fence: bool,
+}
+
+/// A stretch of one thread's running time: inside one exact span (`exact`), or title code with some
+/// apportioned hook time mixed in (`mix`: family and the share of the stretch it takes).
+#[derive(Clone, Debug)]
+pub struct Piece {
+    pub t0: u64,
+    pub t1: u64,
+    pub exact: Option<u16>,
+    pub mix: Vec<(u16, f64)>,
+}
+
+#[derive(Default)]
+pub struct Th {
+    pub name: String,
+    pub role: String,
+    pub waits: Vec<Wait>,
+    pub pieces: Vec<Piece>,
+    pub submits: usize,
+    pub records: usize,
+}
+
+pub struct Model {
+    pub threads: Vec<Th>,
+    pub families: HashMap<u16, String>,
+    /// `(time, frame, thread)` of the title's presents, once per frame number.
+    pub presents: Vec<(u64, u64, usize)>,
+    pub lost: u64,
+    pub events: usize,
+}
+
+struct SpanRec {
+    begin: u64,
+    end: u64,
+    family: u16,
+    apportion: Option<f64>,
+}
+
+impl Model {
+    pub fn build(trace: &Trace) -> Model {
+        let by_tid: HashMap<u16, usize> = trace.threads.iter().enumerate().map(|(i, t)| (t.tid, i)).collect();
+        let families: HashMap<u16, String> = trace.families.iter().cloned().collect();
+        let mut model = Model { threads: Vec::new(), families, presents: Vec::new(), lost: trace.lost(), events: trace.event_count() };
+        let is_family = |model: &Model, id: u16, name: &str| model.families.get(&id).is_some_and(|n| n == name);
+        for t in &trace.threads {
+            let mut th = Th { name: t.name.clone(), ..Th::default() };
+            let mut spans: Vec<SpanRec> = Vec::new();
+            for e in &t.events {
+                match e.kind() {
+                    Some(Kind::Wait) => {
+                        let timed_out = e.flags & wait_flags::TIMEOUT != 0;
+                        let waker = (e.x != NO_THREAD).then(|| by_tid.get(&(e.x as u16)).copied()).flatten().filter(|w| *w != by_tid.get(&t.tid).copied().unwrap_or(usize::MAX));
+                        th.waits.push(Wait {
+                            begin: e.a.min(e.t),
+                            end: e.t,
+                            site: e.d,
+                            kind: if timed_out { WaitKind::TimedOut } else { WaitKind::Object },
+                            signal_ns: e.c,
+                            waker,
+                            fence: e.flags & wait_flags::FENCE != 0,
+                        });
+                    }
+                    Some(Kind::Sleep) => {
+                        th.waits.push(Wait { begin: e.a.min(e.t), end: e.t, site: 0, kind: WaitKind::Sleep, signal_ns: 0, waker: None, fence: false });
+                    }
+                    Some(Kind::Span) => {
+                        let family = e.b as u16;
+                        let apportion = (e.flags & span_flags::APPORTION != 0).then(|| {
+                            let len = e.t.saturating_sub(e.a).max(1) as f64;
+                            (e.d as f64 / len).clamp(0.0, 1.0)
+                        });
+                        spans.push(SpanRec { begin: e.a.min(e.t), end: e.t, family, apportion });
+                    }
+                    Some(Kind::Present) => model.presents.push((e.t, e.a, by_tid[&t.tid])),
+                    _ => {}
+                }
+            }
+            th.submits = spans.iter().filter(|s| s.apportion.is_none() && is_family(&model, s.family, "submit")).count();
+            th.records = spans.iter().filter(|s| s.apportion.is_some() && model.families.get(&s.family).is_some_and(|n| n.starts_with("list_record"))).count();
+            th.waits.sort_by_key(|w| (w.end, w.begin));
+            th.pieces = pieces(spans);
+            model.threads.push(th);
+        }
+        model.presents.sort_by_key(|p| p.0);
+        model.presents.dedup_by_key(|p| p.1);
+        model.assign_roles();
+        model
+    }
+
+    /// `submit` for the thread that runs the most submits, `job` for threads that record command lists,
+    /// else the thread's own name.
+    fn assign_roles(&mut self) {
+        let submit = self.threads.iter().enumerate().filter(|(_, t)| t.submits >= 3).max_by_key(|(_, t)| t.submits).map(|(i, _)| i);
+        for (i, t) in self.threads.iter_mut().enumerate() {
+            t.role = if Some(i) == submit {
+                "submit".to_owned()
+            } else if t.records >= 3 {
+                "job".to_owned()
+            } else {
+                t.name.clone()
+            };
+        }
+    }
+}
+
+/// Cuts a thread's spans into non-overlapping pieces: where exact spans nest the innermost wins; apportioned
+/// spans give their share of whatever exact span is not there.
+fn pieces(mut spans: Vec<SpanRec>) -> Vec<Piece> {
+    if spans.is_empty() {
+        return Vec::new();
+    }
+    spans.sort_by_key(|s| (s.begin, std::cmp::Reverse(s.end)));
+    let mut bounds: Vec<u64> = spans.iter().flat_map(|s| [s.begin, s.end]).collect();
+    bounds.sort_unstable();
+    bounds.dedup();
+    let mut out = Vec::with_capacity(bounds.len());
+    let mut next = 0usize;
+    let mut active: Vec<usize> = Vec::new();
+    for w in bounds.windows(2) {
+        let (t0, t1) = (w[0], w[1]);
+        while next < spans.len() && spans[next].begin <= t0 {
+            active.push(next);
+            next += 1;
+        }
+        active.retain(|&i| spans[i].end > t0);
+        let exact = active.iter().filter(|&&i| spans[i].apportion.is_none()).max_by_key(|&&i| (spans[i].begin, std::cmp::Reverse(spans[i].end))).map(|&i| spans[i].family);
+        let mut mix: Vec<(u16, f64)> = Vec::new();
+        if exact.is_none() {
+            for &i in &active {
+                if let Some(d) = spans[i].apportion {
+                    match mix.iter_mut().find(|(f, _)| *f == spans[i].family) {
+                        Some(m) => m.1 += d,
+                        None => mix.push((spans[i].family, d)),
+                    }
+                }
+            }
+            let sum: f64 = mix.iter().map(|m| m.1).sum();
+            if sum > 1.0 {
+                mix.iter_mut().for_each(|m| m.1 /= sum);
+            }
+        }
+        if exact.is_some() || !mix.is_empty() {
+            out.push(Piece { t0, t1, exact, mix });
+        }
+    }
+    out
+}

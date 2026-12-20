@@ -18,6 +18,7 @@
 //!
 //! Nothing here changes what the title or the recorder does.
 
+mod crit;
 mod dump;
 pub(crate) mod driver_mem;
 pub mod hist;
@@ -193,40 +194,8 @@ pub struct Timer {
 pub fn time(stage: Stage) -> Timer {
     dump::ensure();
     let mut timer = Timer::start(stage, timers_enabled());
-    timer.crit = crit_begin(stage);
+    timer.crit = crit::begin(stage);
     timer
-}
-
-/// How a stage is written to the critical-path trace (`None`: not at all). Exact spans are the single
-/// big hooks (a submit, a slot wait); the table stamps of a job are one apportioned burst. The inner
-/// stages of those (`stamp`, `view_decode`...) are left out: they are inside a recorded one, and
-/// millions a run.
-fn crit_mode(stage: Stage) -> Option<victory_core::critpath::StageMode> {
-    use Stage::*;
-    use victory_core::critpath::StageMode::{Burst, Exact};
-    match stage {
-        TableStamp => Some(Burst),
-        Import | Texture | Publish | Submit | SubmitLock | SlotWait | Execute | TimelineWait | FenceBlock | PipeWait | Present
-        | GpuDetile => Some(Exact),
-        _ => None,
-    }
-}
-
-#[inline]
-fn crit_begin(stage: Stage) -> u64 {
-    if crit_mode(stage).is_none() {
-        return 0;
-    }
-    let begin = victory_core::critpath::stage_begin();
-    if begin != 0 {
-        static NAMES_SENT: std::sync::Once = std::sync::Once::new();
-        NAMES_SENT.call_once(|| {
-            for (id, name) in STAGE_NAMES.iter().enumerate() {
-                victory_core::critpath::register_family(id as u16, name);
-            }
-        });
-    }
-    begin
 }
 
 impl Timer {
@@ -244,7 +213,7 @@ impl Timer {
 impl Drop for Timer {
     fn drop(&mut self) {
         if self.crit != 0
-            && let Some(mode) = crit_mode(self.stage)
+            && let Some(mode) = crit::mode(self.stage)
         {
             victory_core::critpath::stage_end(self.stage as u16, self.crit, mode);
         }
