@@ -36,6 +36,7 @@ mod shader_names;
 mod thread_roles;
 mod translate;
 mod sass_board;
+mod shader_stats;
 mod ux_context;
 mod ux_polish;
 mod ux_runtime;
@@ -141,6 +142,8 @@ enum Command {
     },
     /// SASS scoreboard from a stats run (`VICTORY_GPL=0 VICTORY_SHADER_STATS=1`).
     SassBoard(sass_board::Args),
+    /// The driver's compiled-code statistics (SASS) for chosen pipelines: offline, a device but no title.
+    ShaderStats(shader_stats::Args),
     /// Converts a `VICTORY_UI_FONT_CAPTURE=1` capture (`<cache>/ui-font/stream.tee`) to the
     /// title's UI movies and lists their fonts; the overlay then draws with the chosen one.
     UiFont {
@@ -364,6 +367,7 @@ fn main() -> Result<()> {
         Command::ShaderNames { rpf, hashes } => shader_names::run(rpf, hashes),
         Command::UiFont { dir } => ui_font_cmd::run(dir),
         Command::SassBoard(a) => std::process::exit(sass_board::run(a)?),
+        Command::ShaderStats(a) => std::process::exit(shader_stats::run(a)?),
         Command::Translate {
             paths,
             validate,

@@ -36,6 +36,8 @@ mod manifest;
 pub mod names;
 pub mod packfile;
 pub mod sources;
+/// Static cost of one translated module (`victory-soak --tax`, `victory shader-stats`).
+pub mod spirv_cost;
 pub mod store;
 pub mod vulkan;
 mod walk;

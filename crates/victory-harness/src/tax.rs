@@ -165,7 +165,7 @@ impl Tax {
         out.push(format!("tax           SPIR-V from {}", self.source));
         let covered = self.rows.iter().filter(|r| !r.executables.is_empty()).count();
         if covered < self.rows.len() {
-            out.push(format!("tax           executable stats {covered}/{} pipelines | capture with VICTORY_SHADER_STATS=1 VICTORY_GPL=0 VICTORY_GPU_TIMESTAMPS=1 on a driver supporting pipelineExecutableInfo", self.rows.len()));
+            out.push(format!("tax           executable stats {covered}/{} pipelines | `victory shader-stats --top-from <run dir>` writes <run dir>/sass-stats.tsv (a device, no title), or capture with VICTORY_SHADER_STATS=1 VICTORY_GPL=0 VICTORY_GPU_TIMESTAMPS=1 on a driver supporting pipelineExecutableInfo", self.rows.len()));
         }
         for (i, r) in self.rows.iter().enumerate() {
             let s = r.spirv.as_ref();
@@ -177,7 +177,14 @@ impl Tax {
             };
             let sass = r.sass.as_ref().map_or_else(
                 || "?".to_owned(),
-                |x| format!("{} regs {} spill {} KB", x.regs, x.spill, x.bytes.div_ceil(1024)),
+                |x| {
+                    let insts = match (x.insts, r.native) {
+                        (Some(i), Some((n, _))) if n > 0 => format!("{i} insts ({:.1}x native) ", i as f64 / n as f64),
+                        (Some(i), _) => format!("{i} insts "),
+                        _ => String::new(),
+                    };
+                    format!("{insts}{} regs {} spill {} KB", x.regs, x.spill, x.bytes.div_ceil(1024))
+                },
             );
             let missing = if r.missing.is_empty() { String::new() } else { format!(" | missing {}", r.missing.join(", ")) };
             out.push(format!(
@@ -211,7 +218,7 @@ impl Tax {
                     "local_bytes": e.local, "scratch_bytes": e.scratch, "binary_bytes": e.binary,
                 })).collect();
                 format!(
-                    "{{\"key\":{},\"label\":{},\"ms_frame\":{:.4},\"native_insts\":{},\"native_bytes\":{},\"spirv_insts\":{},\"spirv_bytes\":{},\"ratio\":{},\"loops\":{},\"loop_calls\":{},\"loop_dont_inline\":{},\"loop_insts\":{},\"calls\":{},\"dont_inline\":{},\"guard\":{},\"resolve\":{},\"sass_regs\":{},\"sass_spill\":{},\"sass_bytes\":{},\"executable_peaks\":{}}}",
+                    "{{\"key\":{},\"label\":{},\"ms_frame\":{:.4},\"native_insts\":{},\"native_bytes\":{},\"spirv_insts\":{},\"spirv_bytes\":{},\"ratio\":{},\"loops\":{},\"loop_calls\":{},\"loop_dont_inline\":{},\"loop_insts\":{},\"calls\":{},\"dont_inline\":{},\"guard\":{},\"resolve\":{},\"sass_regs\":{},\"sass_spill\":{},\"sass_bytes\":{},\"sass_insts\":{},\"executable_peaks\":{}}}",
                     json_quoted(&r.key),
                     json_quoted(&r.label),
                     if r.ms_frame.is_finite() { r.ms_frame } else { 0.0 },
@@ -231,6 +238,7 @@ impl Tax {
                     o(x.map(|x| u64::from(x.regs))),
                     o(x.map(|x| x.spill)),
                     o(x.map(|x| x.bytes)),
+                    o(x.and_then(|x| x.insts)),
                     Value::Array(executables),
                 )
             })
@@ -297,7 +305,11 @@ pub fn after_run(perf: Option<&crate::perf::Perf>, log: &Path) -> Option<Tax> {
     if pipes.is_empty() {
         return None;
     }
-    let facts = LogFacts::read(&std::fs::read_to_string(log).ok()?);
+    let mut facts = LogFacts::read(&std::fs::read_to_string(log).ok()?);
+    // `victory shader-stats --top-from <run dir>` writes its statistics beside the log.
+    if let Some(dir) = log.parent() {
+        facts.merge_sass_dir(dir);
+    }
     let (cache, rpf) = locations(&facts, None);
     Some(compute(&pipes, &facts, cache.as_deref(), rpf.as_deref(), TOP))
 }

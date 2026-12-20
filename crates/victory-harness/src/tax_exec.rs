@@ -28,6 +28,8 @@ pub struct Executable {
     pub scratch: Option<u64>,
     pub shared: Option<u64>,
     pub binary: Option<u64>,
+    /// Instructions of the code: `victory shader-stats` (counted, or binary size / 16), never a log line.
+    pub insts: Option<u64>,
 }
 
 fn peak(slot: &mut Option<u64>, v: u64) {
@@ -188,6 +190,7 @@ impl Executable {
         old.scratch = old.scratch.max(self.scratch);
         old.shared = old.shared.max(self.shared);
         old.binary = old.binary.max(self.binary);
+        old.insts = old.insts.max(self.insts);
     }
 
     pub fn summary(&self) -> String {
@@ -206,6 +209,7 @@ impl Executable {
             ("scratch B", self.scratch),
             ("stack B", self.stack),
             ("shared B", self.shared),
+            ("insts", self.insts),
         ] {
             if let Some(n) = value {
                 fields.push(format!("{key}={n}"));

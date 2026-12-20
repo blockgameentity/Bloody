@@ -86,7 +86,8 @@ pub fn tax_offline(dir: &Path, top: usize, vs: Option<&Path>) -> anyhow::Result<
     let root = read_json(&dir.join("report.json")).ok_or_else(|| anyhow::anyhow!("no readable report.json in {}", dir.display()))?;
     let pipes = crate::tax::pipes_from_json(&root);
     let log = crate::rereport::newest_log(dir).and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-    let facts = crate::tax_find::LogFacts::read(&log);
+    let mut facts = crate::tax_find::LogFacts::read(&log);
+    facts.merge_sass_dir(dir);
     // The run's own cache folder (its overrides banner), not this shell's config.
     let run_cache = root.get("overrides").and_then(Value::as_array).and_then(|l| {
         l.iter().filter_map(Value::as_str).find_map(|e| e.strip_prefix("VICTORY_CACHE_DIR=")).map(PathBuf::from)

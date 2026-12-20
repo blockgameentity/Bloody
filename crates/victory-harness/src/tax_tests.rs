@@ -57,7 +57,7 @@ fn fixture(tag: &str) -> Fixture {
     std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
     std::fs::write(&cache, crate::tax_native::render_cache(&t, crate::tax_native::stamp(&rpf).unwrap())).unwrap();
     let mut facts = LogFacts { spirv_dir: Some(spirv), ..LogFacts::default() };
-    facts.sass.insert("3476ab1802095759".into(), Sass { regs: 96, spill: 0, bytes: 43008 });
+    facts.sass.insert("3476ab1802095759".into(), Sass { regs: 96, spill: 0, bytes: 43008, insts: None });
     Fixture { root, facts, rpf }
 }
 
@@ -193,4 +193,32 @@ fn top_ten_use_frame_time_and_keep_partial_driver_stats() {
     assert_eq!(peak["local_bytes"], 64);
     assert_eq!(peak["binary_bytes"], Value::Null);
     assert!(tax.lines().join("\n").contains("check spills vs stack"));
+}
+
+#[test]
+fn a_sass_stats_file_beside_the_log_fills_the_sass_cell_with_instructions() {
+    use victory_vulkan::shader_stats::table::{Row, render_tsv};
+    let mut f = fixture("sassfile");
+    f.facts.sass.clear();
+    let row = Row {
+        pipeline: "3476ab1802095759".into(),
+        kind: "compute".into(),
+        executable: "CS".into(),
+        index: Some(0),
+        stages: "COMPUTE".into(),
+        subgroup: Some(32),
+        counters: victory_vulkan::shader_stats::Counters { regs: Some(96), binary: Some(43008), local: Some(0), ..Default::default() },
+        status: "ok".into(),
+        ..Row::default()
+    }
+    .with_instruction_estimate();
+    std::fs::write(f.root.join("sass-stats.tsv"), render_tsv(&[row])).unwrap();
+    f.facts.merge_sass_dir(&f.root);
+    let tax = compute(&pipes(), &f.facts, Some(&f.root), Some(&f.rpf), TOP);
+    let text = tax.lines().join("\n");
+    assert!(text.contains("sass 2688 insts (537.6x native) 96 regs 0 spill 42 KB | 37.7 ms/frame"), "{text}");
+    assert!(text.contains("executable stats 1/2 pipelines"), "{text}");
+    let v: Value = serde_json::from_str(&tax.json()).unwrap();
+    assert_eq!(v["rows"][0]["sass_insts"], 2688);
+    assert_eq!(v["rows"][0]["executable_peaks"][0]["regs"], 96);
 }

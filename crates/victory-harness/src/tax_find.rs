@@ -5,6 +5,9 @@
 #[path = "tax_exec.rs"]
 mod tax_exec;
 pub use tax_exec::Executable;
+#[path = "tax_sass_file.rs"]
+mod tax_sass_file;
+pub use tax_sass_file::FILE as SASS_FILE;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -22,6 +25,8 @@ pub struct Sass {
     pub spill: u64,
     /// Binary size, summed.
     pub bytes: u64,
+    /// Instructions, summed over executables (counted from a listing, else binary size / 16: `victory shader-stats`).
+    pub insts: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -55,6 +60,10 @@ fn aggregate(entries: &[Executable]) -> Option<Sass> {
         total.regs = total.regs.max(e.regs?.try_into().ok()?);
         total.spill = total.spill.checked_add(e.local?)?;
         total.bytes = total.bytes.checked_add(e.binary?)?;
+        total.insts = match (total.insts, e.insts) {
+            (Some(a), Some(b)) => Some(a + b),
+            (a, b) => a.or(b),
+        };
     }
     Some(total)
 }
@@ -167,8 +176,8 @@ mod tests {
         assert_eq!(f.wave, Some(32));
         assert_eq!(f.rpf.as_deref(), Some(Path::new("/g/shaders.rpf")));
         assert_eq!(f.spirv_dir.as_deref(), Some(Path::new("/c/spirv-10ab2da09b199b7d-w32")));
-        assert_eq!(f.sass["3476ab1802095759"], Sass { regs: 96, spill: 0, bytes: 43008 });
-        assert_eq!(f.sass["0eef6c957b18b114+7638ef47ca974229"], Sass { regs: 64, spill: 256, bytes: 3000 });
+        assert_eq!(f.sass["3476ab1802095759"], Sass { regs: 96, spill: 0, bytes: 43008, insts: None });
+        assert_eq!(f.sass["0eef6c957b18b114+7638ef47ca974229"], Sass { regs: 64, spill: 256, bytes: 3000, insts: None });
         let end = f.end.unwrap();
         assert!((end - crate::perf_log::parse_ts("2026-12-12T06:15:26.500000Z").unwrap()).abs() < 1e-6);
     }

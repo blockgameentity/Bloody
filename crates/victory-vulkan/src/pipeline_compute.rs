@@ -116,6 +116,12 @@ impl Pipeline {
         create(device, layout, module, cache, vk::PipelineCreateFlags::empty()).map_err(|f| f.why)
     }
 
+    /// [`Pipeline::compute`] with no pipeline cache: the driver compiles it now (offline measurement,
+    /// `victory shader-stats`).
+    pub fn compute_uncached(device: &Device, layout: &Layout, module: &ShaderModule) -> Result<Pipeline, String> {
+        Self::compute(device, layout, module, vk::PipelineCache::null())
+    }
+
     /// The same pipeline as [`Pipeline::compute`] (same create info, plus
     /// `FAIL_ON_PIPELINE_COMPILE_REQUIRED`), only if the driver can make it
     /// without compiling: from `cache` or its own disk cache.

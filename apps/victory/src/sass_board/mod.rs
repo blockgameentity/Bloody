@@ -9,9 +9,9 @@
 //! ```
 
 mod board;
-mod console;
+pub(crate) mod console;
 mod diff;
-mod parse;
+pub(crate) mod parse;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
