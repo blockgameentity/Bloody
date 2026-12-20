@@ -295,13 +295,37 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
     let mut skipped = 0u64;
     // The slots are independent and their words are in the table: pull in what the stamps of the next ones read
     // (`stamp_memo_prefetch`), so a table of cold records waits for its misses together, not one after another.
-    let prefetch = super::stamp_memo::prefetch::enabled() && max_slots > 2;
+    // Slots a hint is worth: the scan stops at the first non-zero slot that is not a record. The probe holds the
+    // first four slots, so a short table followed by foreign data (floats, guest objects) issues no hint for what
+    // lies behind it, and a slot met later by a hint that is foreign lowers this too (`words_at`).
+    let reach = std::cell::Cell::new(
+        head[..probe]
+            .iter()
+            .position(|w| w[0] != 0x4549_5676 && *w != [0u32; 3])
+            .map_or(max_slots, |p| p as u64),
+    );
+    let prefetch = super::stamp_memo::prefetch::enabled() && reach.get() > 2;
     let ahead = super::stamp_memo::prefetch::AHEAD as u64;
     let witness = super::stamp_witness::Scan::begin();
     let words_at = |j: u64| -> Option<[u32; 3]> {
-        // SAFETY: `j < max_slots`, so the slot is readable (`max_slots_at`).
-        let w = unsafe { ((table_host + j * 32) as *const [u32; 3]).read_unaligned() };
-        (w[0] == 0x4549_5676).then_some(w)
+        if j >= reach.get() {
+            return None;
+        }
+        let w = if (j as usize) < probe {
+            // Read once for the probe already: no second load of the same slot.
+            head[j as usize]
+        } else {
+            // SAFETY: `j < max_slots`, so the slot is readable (`max_slots_at`).
+            unsafe { ((table_host + j * 32) as *const [u32; 3]).read_unaligned() }
+        };
+        if w[0] == 0x4549_5676 {
+            return Some(w);
+        }
+        if w != [0; 3] {
+            // The scan ends here: nothing behind it is worth a hint.
+            reach.set(j);
+        }
+        None
     };
     // Keep only hints across iterations. A slot can change after prefetch,
     // so the actual stamp below still checks its live bytes and generations.
@@ -489,72 +513,5 @@ fn dump_table(table_host: u64, readable_end: u64) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn table_stamp_cache_hits_same_gen_and_invalidates_on_bump_or_clear() {
-        let _serial = crate::test_serial::lock();
-        let mut cache = TableStampCache::default();
-        let g0 = generation();
-        assert!(!cache.contains(0x5000_0000, g0));
-        cache.insert(0x5000_0000, g0);
-        assert!(cache.contains(0x5000_0000, g0));
-        assert!(!cache.contains(0x5000_0020, g0));
-
-        // A write elsewhere leaves the table cached.
-        bump_range(0x6000_0000, 0x6000_0020);
-        bump_range(0x5000_0000 - 0x20, 0x5000_0000);
-        bump_range(0x5000_0000 + TABLE_SPAN, 0x5000_0000 + TABLE_SPAN + 0x20);
-        let g1 = generation();
-        assert!(g1 > g0);
-        assert!(cache.contains(0x5000_0000, g1), "writes beside the table");
-
-        // A write into any of its 256 slots makes it stale.
-        bump_range(0x5000_0000 + 255 * 32, 0x5000_0000 + 256 * 32);
-        let g2 = generation();
-        assert!(!cache.contains(0x5000_0000, g2));
-        cache.insert(0x5000_0000, g2);
-        assert!(cache.contains(0x5000_0000, g2));
-
-        // An unbounded bump (import moved, heap retired) makes every table stale.
-        bump_generation();
-        let g3 = generation();
-        assert!(!cache.contains(0x5000_0000, g3));
-        cache.insert(0x5000_0000, g3);
-
-        // A table older than the log is stamped again.
-        for i in 0..LOG_MOST as u64 + 1 {
-            bump_range(0x7000_0000 + i * 32, 0x7000_0000 + i * 32 + 32);
-        }
-        assert!(!cache.contains(0x5000_0000, generation()));
-        cache.insert(0x5000_0000, generation());
-
-        // Explicit per-list invalidation (barrier/copy) clears it immediately.
-        cache.invalidate();
-        assert!(!cache.contains(0x5000_0000, generation()));
-    }
-
-    #[test]
-    fn stamp_table_slots_stops_at_non_descriptor_data() {
-        let _serial = crate::test_serial::lock();
-        let prev = crate::resource::NO_IMPORT_TEST.with(|n| n.replace(true));
-        // Slot 0: inline constant view; Slot 1: non-descriptor float data;
-        // Slot 2: stale VIEW_TAG bytes behind the float data (must not be stamped).
-        let mut buf = [[0x55u32; 8]; 4];
-        buf[0][0] = 0x4549_5676;
-        buf[0][1] = 0x0010_0000;
-        buf[0][2] = 0x4001_0000;
-        buf[0][7] = super::super::seal_of(buf[0][1], buf[0][2]);
-        buf[1][0] = 0xbf80_0000; // -1.0f
-        buf[2][0] = 0x4549_5676;
-        buf[2][1] = 0x0020_0000;
-        buf[2][2] = 0x4001_0000;
-        buf[2][7] = super::super::seal_of(buf[2][1], buf[2][2]);
-        let sentinel = buf[2][4];
-        assert!(stamp_table_slots(buf.as_ptr() as u64));
-        assert_eq!(buf[0][4], 0x0010_0000, "slot 0 stamped");
-        assert_eq!(buf[2][4], sentinel, "slot 2 past float data untouched");
-        crate::resource::NO_IMPORT_TEST.with(|n| n.set(prev));
-    }
-}
+#[path = "table_cache_tests.rs"]
+mod tests;
