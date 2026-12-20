@@ -211,6 +211,7 @@ pub(super) enum Outcome {
 const OUTCOME_NAMES: [&str; 8] = ["snapshot", "stale_retry", "seam_dirty", "demote", "passed", "gate_busy", "spare6", "spare7"];
 
 pub(super) fn outcome(o: Outcome) {
+    crate::devmem::critfault::tag_outcome(o as usize);
     OUTCOMES[o as usize].fetch_add(1, Relaxed);
 }
 

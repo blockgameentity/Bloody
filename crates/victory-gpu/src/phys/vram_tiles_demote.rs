@@ -7,6 +7,12 @@
 //! heap roots, where the per-tile path did each once per tile (w92: 9.5k demotions, 9.5k publishes
 //! of the whole tile map, a copy submission and a fence wait each). Lock order: tile gates in key order
 //! -> `REG`. `VICTORY_VRAM_TILES_BATCH=0` runs every batch tile by tile.
+//!
+//! **Publish after a demotion (2026-12-20).** A demotion only removes pages, so it publishes through `publish_prot` (the light
+//! map, `victory-devmem` `vram_tiles_light.rs`: clear the demoted pages from the last map) instead of rebuilding every span:
+//! w208 made 15,967 full publishes (~0.6 ms each at 12k tiles, under `REG`: `reg_held_us` 10.0 s) against 483 light ones.
+//! `VICTORY_VRAM_TILES_LIGHT_DEMOTE=0` = the full rebuild. The single-tile path also retires its alias ranges in one call
+//! (`VICTORY_FAULT_RETIRE_ONCE`, `=0` = one `on_import_retired` per range).
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering::{Relaxed, SeqCst};
@@ -19,7 +25,7 @@ use super::super::vram_host::{unprotect};
 use super::super::vram_sparse::unbind_mark;
 use super::readback::{self, readback_tiles_to_fd};
 use super::sync::readback_tile_to_fd;
-use super::{DEMOTED, POOL, READBACK_BYTES, REG, TileLease, TileState, fast, publish};
+use super::{DEMOTED, POOL, READBACK_BYTES, REG, TileLease, TileState, fast, publish_prot};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DemotePolicy {
@@ -175,7 +181,7 @@ fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch
             aliases.into_iter().map(|va| (va, GRANULE)).collect()
         };
         unprotect(&ranges);
-        publish(&reg);
+        publish_prot(&reg);
         crate::list::stamp_memo::note_import_retired();
         break ranges;
     };
@@ -188,10 +194,24 @@ fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch
     }
     match batch.retired.as_mut() {
         Some(all) => all.extend(ranges.iter().map(|&(va, l)| (va, va + l))),
+        None if retire_once() => {
+            let all: Vec<(u64, u64)> = ranges.iter().map(|&(va, l)| (va, va + l)).collect();
+            crate::list::heap_roots::on_imports_retired(&all);
+        },
         None => ranges.iter().for_each(|&(va, l)| crate::list::heap_roots::on_import_retired(va, va + l)),
     }
     DEMOTED.fetch_add(1, Relaxed);
     true
+}
+
+/// A single-tile demotion (the CPU fault path) retires its alias ranges in one call to
+/// `heap_roots::on_imports_retired` (one stamp-memo generation bump and one index pass for all of them) instead of one
+/// `on_import_retired` per range (`VICTORY_FAULT_RETIRE_ONCE`, default on, `=0` = per range, the behaviour before
+/// 2026-12-20). A tile of w208 had ~5 alias ranges (`alias_binds` 85k over 17k tiles): each call bumped the
+/// generation, so every fault made every memoized descriptor miss five times over.
+fn retire_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FAULT_RETIRE_ONCE").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Most tiles whose gates one batch holds at once.
@@ -312,7 +332,7 @@ fn demote_group(
                 aliases_all.into_iter().map(|va| (va, GRANULE)).collect()
             };
             unprotect(&ranges);
-            publish(&reg);
+            publish_prot(&reg);
             crate::list::stamp_memo::note_import_retired();
             retired.extend(ranges.iter().map(|&(va, l)| (va, va + l)));
         }

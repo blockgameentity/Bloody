@@ -12,6 +12,8 @@ pub enum WaitKind {
     Object,
     TimedOut,
     Sleep,
+    /// Parked in the fault handler until a service thread answered (`wait_flags::FAULT`); the family names the answer.
+    Fault(u16),
 }
 
 #[derive(Clone, Debug)]
@@ -106,7 +108,13 @@ impl Model {
                             begin: e.a.min(e.t),
                             end: e.t,
                             site: e.d,
-                            kind: if timed_out { WaitKind::TimedOut } else { WaitKind::Object },
+                            kind: if e.flags & wait_flags::FAULT != 0 {
+                                WaitKind::Fault(e.b as u16)
+                            } else if timed_out {
+                                WaitKind::TimedOut
+                            } else {
+                                WaitKind::Object
+                            },
                             signal_ns: e.c,
                             waker,
                             fence: e.flags & wait_flags::FENCE != 0,

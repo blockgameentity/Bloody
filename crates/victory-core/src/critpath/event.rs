@@ -11,7 +11,7 @@ pub const EVENT_BYTES: usize = 64;
 ///
 /// | kind | `a` | `b` | `c` | `d` | `e` | `x` |
 /// |---|---|---|---|---|---|---|
-/// | [`Kind::Wait`] | begin | handle | signal ns (0 none) | title call site | wait result | waker thread (`NO_THREAD` none) |
+/// | [`Kind::Wait`] | begin | handle (a `wait_flags::FAULT` wait: its span family) | signal ns (0 none) | title call site | wait result | waker thread (`NO_THREAD` none) |
 /// | [`Kind::Signal`] | handle | 0 | 0 | title call site | 0 | 0 |
 /// | [`Kind::Span`] | begin | family | count | busy ns | CPU ns run inside (flag `span_flags::CPU`) | 0 |
 ///
@@ -74,6 +74,12 @@ pub mod wait_flags {
     pub const FENCE: u8 = 2;
     /// A `WaitForMultipleObjects`.
     pub const MULTI: u8 = 4;
+    /// A thread parked in the SIGSEGV handler while a service thread answers its fault on protected title memory
+    /// (`victory-gpu`'s devmem trap). `b` is the span family naming the kind of answer (`fault.vram_tile.demote`, ...)
+    /// instead of a handle, `d` the faulting instruction (a packed call site), `x` the service thread that answered and
+    /// `c` the time it did. The service thread's own exact spans (`fault.svc.*`) inside `[a, c]` say what the answer
+    /// was made of.
+    pub const FAULT: u8 = 8;
 }
 
 /// Flags of a [`Kind::Span`].

@@ -160,3 +160,13 @@ fn bench_the_cost_of_applying_a_full_quarantine_queue() {
     assert_eq!(held, QUEUE_MAX * 16 - (QUEUE_MAX * 16).div_ceil(3), "all but the live tiles (every third page) are held");
     assert!(t_keys + t_hold < std::time::Duration::from_millis(500));
 }
+
+#[test]
+fn the_fast_ban_needs_no_hot_first_promotion() {
+    // `VICTORY_VRAM_PROMOTE_HOT` is not set here, as in w208 (`fast_banned` 0 with 2,171 demote answers).
+    assert!(!enabled(), "no hot-first promotion in this process");
+    let before = FAST_BANNED.load(Relaxed);
+    assert!(fast_ban(0) && fast_ban(fast_ban_frames() - 1), "a page the CPU faults right after its making is banned");
+    assert!(!fast_ban(fast_ban_frames()) && !fast_ban(5000), "a page written once in a while keeps its strikes");
+    assert_eq!(FAST_BANNED.load(Relaxed), before + 2);
+}

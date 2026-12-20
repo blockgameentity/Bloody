@@ -53,6 +53,23 @@ static MAX_US: AtomicU64 = AtomicU64::new(0);
 static BUSY: AtomicU32 = AtomicU32::new(0);
 static BUSY_MAX: AtomicU64 = AtomicU64::new(0);
 static SELF_FAULTS: AtomicU64 = AtomicU64::new(0);
+/// Answers and answer time by kind of answer (`fault::Outcome` index + 1, 0 = other), and time by service phase.
+static BY_KIND_N: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static BY_KIND_US: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static PHASE_US: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+thread_local! {
+    static PHASE_AT: Cell<(u32, u64)> = const { Cell::new((0, 0)) };
+}
+
+fn phase_time(next: u32) {
+    let now = now_us();
+    let _ = PHASE_AT.try_with(|c| {
+        let (was, since) = c.replace((next, now));
+        if since != 0 && (was as usize) < PHASE_US.len() {
+            PHASE_US[was as usize].fetch_add(now.saturating_sub(since), Relaxed);
+        }
+    });
+}
 
 fn epoch() -> Instant {
     static E: OnceLock<Instant> = OnceLock::new();
@@ -89,6 +106,14 @@ pub(crate) fn in_service() -> bool {
 pub(crate) fn phase(p: Phase) {
     if let Some(i) = INDEX.try_with(Cell::get).ok().flatten() {
         PHASE[i].store(p as u32, Relaxed);
+        phase_time(p as u32);
+        super::critfault::phase(match p {
+            Phase::TileGate => Some(&super::critfault::SVC_TILE_GATE),
+            Phase::GpuWait => Some(&super::critfault::SVC_GPU_WAIT),
+            Phase::Readback => Some(&super::critfault::SVC_READBACK),
+            Phase::TileReady => Some(&super::critfault::SVC_TILE_READY),
+            Phase::Idle | Phase::Answer => None,
+        });
     }
 }
 
@@ -103,15 +128,21 @@ pub(crate) fn answered<R>(addr: u64, held: bool, f: Fault, run: impl FnOnce() ->
     let began = now_us();
     SINCE_US[i].store(began, Relaxed);
     PHASE[i].store(Phase::Answer as u32, Relaxed);
+    phase_time(Phase::Answer as u32);
     let busy = BUSY.fetch_add(1, Relaxed) + 1;
     BUSY_MAX.fetch_max(u64::from(busy), Relaxed);
     let r = run();
     BUSY.fetch_sub(1, Relaxed);
+    super::critfault::phase(None);
     PHASE[i].store(Phase::Idle as u32, Relaxed);
+    phase_time(Phase::Idle as u32);
     SINCE_US[i].store(0, Relaxed);
     let took = now_us().saturating_sub(began);
     ANSWERS.fetch_add(1, Relaxed);
     TOTAL_US.fetch_add(took, Relaxed);
+    let kind = super::critfault::peek_tag().min(6) as usize;
+    BY_KIND_N[kind].fetch_add(1, Relaxed);
+    BY_KIND_US[kind].fetch_add(took, Relaxed);
     MAX_US.fetch_max(took, Relaxed);
     if took >= slow_ms() * 1000 {
         SLOW.fetch_add(1, Relaxed);
@@ -175,6 +206,13 @@ fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("devmem.svc.answer_us_sum".into(), TOTAL_US.load(Relaxed)));
     out.push(("devmem.svc.answer_us_max".into(), MAX_US.load(Relaxed)));
     out.push(("devmem.svc.busy_max".into(), BUSY_MAX.load(Relaxed)));
+    for (k, name) in ["other", "snapshot", "stale_retry", "seam_dirty", "demote", "passed", "gate_busy"].into_iter().enumerate() {
+        out.push((format!("devmem.svc.kind.{name}.answers"), BY_KIND_N[k].load(Relaxed)));
+        out.push((format!("devmem.svc.kind.{name}.us"), BY_KIND_US[k].load(Relaxed)));
+    }
+    for (p, name) in NAMES.iter().enumerate().skip(1) {
+        out.push((format!("devmem.svc.phase.{}.us", name.replace(' ', "_")), PHASE_US[p].load(Relaxed)));
+    }
     out.push(("devmem.svc.self_faults".into(), SELF_FAULTS.load(Relaxed)));
 }
 

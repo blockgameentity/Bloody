@@ -449,3 +449,68 @@ fn hle_spans_stay_out_of_the_hook_span_lines_and_get_their_own_segments_in_the_t
     let top = a.lines(10).join("\n");
     assert!(top.contains("guest-23 hle ReadFile"), "{top}");
 }
+
+// ---- fault waits (`wait_flags::FAULT`) ----
+
+impl B {
+    /// A fault wait of `tid` over `[begin, end]` ms for an answer of family `fam` that the service thread `svc` stamped at
+    /// `signal` ms.
+    fn fault(mut self, tid: u16, begin: u64, end: u64, fam: u64, svc: Option<(u16, u64)>) -> B {
+        let mut e = Event::new(Kind::Wait, end * MS);
+        (e.a, e.b, e.d, e.x, e.flags) = (begin * MS, fam, 0x77, NO_THREAD, wait_flags::FAULT);
+        if let Some((w, s)) = svc {
+            (e.x, e.c) = (u32::from(w), s * MS);
+        }
+        self.push(tid, e);
+        self
+    }
+}
+
+fn fault_trace() -> B {
+    let mut b = B::new().thread(1, "title-main").thread(2, "guest-23").thread(3, "devmem-svc");
+    b.trace.families.extend([(300, "fault.vram_tile.demote".into()), (301, "fault.svc.gpu_wait".into()), (302, "fault.svc.readback".into())]);
+    b.present(1, 0, 1)
+        // The job thread parks 30..50 ms; the service thread waits for the GPU 32..44 and reads back 44..47 and stamps at 48.
+        .fault(2, 30, 50, 300, Some((3, 48)))
+        .span(3, 301, 32, 44)
+        .span(3, 302, 44, 47)
+        .wait(1, 10, 90, Some((2, 60)), 0)
+        .present(1, 100, 2)
+}
+
+#[test]
+fn a_fault_wait_is_charged_to_the_service_spans_and_the_answer_and_the_path_stays_whole() {
+    let a = fault_trace().walk(vec![]);
+    let f = &a.frames[0];
+    assert_eq!(total(&a), f.len, "the path is conserved");
+    let fault = |fam: u16| charged(&a, "guest-23", move |c| c == Cat::Fault(fam));
+    assert_eq!(fault(301), 12 * MS, "the service thread's GPU wait inside the park");
+    assert_eq!(fault(302), 3 * MS, "its readback");
+    assert_eq!(fault(300), (48 - 30 - 15) * MS, "the rest up to its stamp is the answer's own family");
+    assert_eq!(charged(&a, "guest-23", |c| c == Cat::Wake), 2 * MS, "the stamp at 48 to the wake at 50");
+    assert_eq!(charged(&a, "title-main", |c| c == Cat::Wake), 30 * MS);
+    assert_eq!(charged(&a, "guest-23", |c| c == Cat::Title), 40 * MS, "10 ms after the park, 30 before it");
+    assert_eq!(f.faults.iter().map(|(_, n)| n).sum::<u64>(), 1);
+}
+
+#[test]
+fn a_fault_wait_with_no_service_stamp_is_all_the_answers_family() {
+    let mut b = B::new().thread(1, "title-main");
+    b.trace.families.push((300, "fault.vram_tile.passed".into()));
+    let a = b.present(1, 0, 1).fault(1, 20, 35, 300, None).present(1, 100, 2).walk(vec![]);
+    assert_eq!(charged(&a, "title-main", |c| c == Cat::Fault(300)), 15 * MS);
+    assert_eq!(charged(&a, "title-main", |c| c == Cat::Title), 85 * MS);
+    assert_eq!(total(&a), 100 * MS);
+}
+
+#[test]
+fn the_report_names_faults_by_answer_service_span_and_instruction() {
+    let a = fault_trace().walk(vec![]);
+    let text = a.lines(10).join("\n");
+    assert!(text.contains("guest-23 fault 18.0"), "{text}");
+    assert!(text.contains("fault.vram_tile.demote 3.00"), "{text}");
+    assert!(text.contains("fault.svc.gpu_wait 12.00"), "{text}");
+    assert!(text.contains("fault.svc.readback 3.00"), "{text}");
+    assert!(text.contains("faults on the path, ms/frame, 18.00 in all"), "{text}");
+    assert!(text.contains("1.0 waits/frame"), "{text}");
+}

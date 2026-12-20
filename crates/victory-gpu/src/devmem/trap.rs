@@ -42,11 +42,12 @@ fn service(index: usize) {
     svc::enter(index);
     let trap = TRAP.get().expect("trap set before the thread");
     loop {
-        trap.serve_once_ctx(true, |addr, held, f| {
-            svc::answered(addr, held, f, || match crate::phys::vram::on_fault(addr, held, f) {
+        trap.serve_once_meta(true, |addr, held, f| {
+            let ok = svc::answered(addr, held, f, || match crate::phys::vram::on_fault(addr, held, f) {
                 Some(answer) => answer,
                 None => super::exec::serve(addr, held) || crate::phys::vram_shadow::went_home_recently(addr),
-            })
+            });
+            (ok, super::critfault::said())
         });
     }
 }

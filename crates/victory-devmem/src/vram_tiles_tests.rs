@@ -174,6 +174,33 @@ fn snapshot_map_cost_at_world_size() {
     eprintln!("snapshot_map: {:?} each", t.elapsed() / n);
 }
 
+/// What a fault demotion costs to publish at the size of a world load: one tile demoted, the light map against a full one.
+/// Prints both (`--release --no-capture`); asserts only that they are equal.
+#[test]
+fn publish_after_one_demotion_light_against_full_at_world_size() {
+    let mut reg = TileRegistry::default();
+    for i in 0..12_000u64 {
+        let base = 0x10_0000_0000 + i * 5 * P;
+        let vas: Vec<u64> = (0..5).map(|k| base + k * P + (k * 0x1_0000_0000)).collect();
+        reg.insert_tile((1, i), i, &vas, i % 3 == 0);
+    }
+    let mut prev = reg.snapshot_map(0x5e_0000_0000, 0, 1 << 47);
+    let (mut light_t, mut full_t) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    let n = 200u64;
+    for i in 0..n {
+        reg.demote_page_cooldown((1, i * 50), 0, 30, 3, false).unwrap();
+        let t = std::time::Instant::now();
+        let light = reg.snapshot_map_light(&prev).expect("a demotion keeps the log");
+        light_t += t.elapsed();
+        let t = std::time::Instant::now();
+        let full = reg.snapshot_map(0x5e_0000_0000, 0, 1 << 47);
+        full_t += t.elapsed();
+        assert_eq!(light, full);
+        prev = full;
+    }
+    eprintln!("publish after a demotion: light {:?} full {:?} (x{:.1})", light_t / n as u32, full_t / n as u32, full_t.as_secs_f64() / light_t.as_secs_f64().max(1e-9));
+}
+
 /// `snapshot_map` (kept from `pn_vas`) equals the per-alias lookup through every mutation:
 /// insert, alias add/overwrite, prot flips, view drops, demotions.
 #[test]

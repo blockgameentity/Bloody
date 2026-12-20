@@ -15,11 +15,12 @@ fn class(cat: Cat) -> &'static str {
         Cat::Wake => "wake",
         Cat::Sleep => "sleep",
         Cat::WaitUnknown => "wait?",
+        Cat::Fault(_) => "fault",
     }
 }
 
 fn thread_less(cat: Cat) -> bool {
-    !matches!(cat, Cat::Title | Cat::Hook(_) | Cat::Hle(_))
+    !matches!(cat, Cat::Title | Cat::Hook(_) | Cat::Hle(_) | Cat::Fault(_))
 }
 
 fn ms(ns: f64) -> f64 {
@@ -57,7 +58,7 @@ impl Analysis {
                 let g = groups.entry((role, class(cat))).or_default();
                 g.0 += ns as f64;
                 let detail = match cat {
-                    Cat::Hook(f) => Some(self.family(f)),
+                    Cat::Hook(f) | Cat::Fault(f) => Some(self.family(f)),
                     Cat::Hle(f) => Some(self.symbol(f)),
                     Cat::GpuBusy => Some("GPU busy".to_owned()),
                     Cat::GpuIdle => Some("GPU idle".to_owned()),
@@ -98,6 +99,7 @@ impl Analysis {
         }
         out.extend(self.sched_lines(n));
         out.extend(self.split_lines(n));
+        out.extend(self.fault_lines(n));
         out.extend(self.top_lines(top, n));
         let (lost, events) = (self.model.lost, self.model.events);
         let jumps = self.frames.iter().map(|f| f.jumps).sum::<usize>() as f64 / n as f64;
@@ -129,6 +131,8 @@ impl Analysis {
             Cat::Title if site == 0 => format!("{role} title (up to the signal or the present)"),
             Cat::Title => format!("{role} title after wait@{}", site_text(site)),
             Cat::Hook(f) => format!("{role} hook {}", self.family(f)),
+            Cat::Fault(f) if site == 0 => format!("{role} fault {}", self.family(f)),
+            Cat::Fault(f) => format!("{role} fault {} at {}", self.family(f), self.caller_text(site)),
             Cat::Hle(f) if site == 0 => format!("{role} hle {}", self.symbol(f)),
             Cat::Hle(f) => format!("{role} hle {} from {}", self.symbol(f), self.caller_text(site)),
             Cat::GpuWait | Cat::GpuBusy | Cat::GpuIdle => {
