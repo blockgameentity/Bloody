@@ -35,8 +35,11 @@ use parking_lot::Mutex;
 
 mod book;
 mod draws;
+mod walk;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod walk_tests;
 
 pub(crate) use book::{Book, Bound, Extra};
 pub(crate) use draws::{set_graphics, skip_draw};
@@ -218,6 +221,14 @@ fn roots(list: usize) -> Roots {
 
 /// [`roots`] of the compute (`true`) or graphics root signature.
 fn roots_of(list: usize, compute: bool) -> Roots {
+    if crate::descriptor::batch::enabled() {
+        walk::roots_of(list, compute)
+    } else {
+        roots_of_each(list, compute)
+    }
+}
+
+fn roots_of_each(list: usize, compute: bool) -> Roots {
     use crate::descriptor::View;
     let mut out = Roots::default();
     for (slot, addr) in crate::list::roots::parameters_in(list as crate::object::This, compute) {
@@ -295,6 +306,14 @@ fn hex(ranges: &[(u64, u64)]) -> Vec<String> {
 /// Scans compute root descriptor tables past `roots_of`'s 16-slot taint cap (up to 256 slots,
 /// e.g. `CS_PedStandardSkinning_*` UAVs at slots 24-25) so `vram_tiles::written` demotes them.
 fn extra_compute_uavs(list: usize) -> Vec<(u64, u64)> {
+    if crate::descriptor::batch::enabled() {
+        walk::extra_compute_uavs(list)
+    } else {
+        extra_compute_uavs_each(list)
+    }
+}
+
+fn extra_compute_uavs_each(list: usize) -> Vec<(u64, u64)> {
     use crate::descriptor::View;
     let mut out = Vec::new();
     for (_, addr) in crate::list::roots::parameters_in(list as crate::object::This, true) {
@@ -349,30 +368,32 @@ fn extra_compute_uavs(list: usize) -> Vec<(u64, u64)> {
 /// writes is tainted. Ready: a tainted buffer it writes through a table UAV
 /// is clean again.
 pub(crate) fn on_dispatch(list: usize) {
+    // The tables are walked once for all of this hook's questions (`VICTORY_VIEW_BATCH=0`: again each time).
+    let mut tables = walk::Cache::new(list);
     if crate::phys::vram_tiles_wait::ledger_on() {
-        let r = roots(list);
         let w = |v: &[(u64, u64)]| crate::phys::vram_tiles_wait::record_list(list, v);
+        let (r, extra) = tables.both();
         w(&r.uav);
         w(&r.raw_full);
         w(&r.uav_placed);
-        w(&extra_compute_uavs(list));
+        w(extra);
     }
     let shadows = crate::phys::vram_shadow::enabled();
     let tracking = crate::phys::vram_tiles::written::tracking();
     if tracking || shadows {
-        let r = roots(list);
-        let extra = extra_compute_uavs(list);
+        let (r, extra) = tables.both();
         if shadows {
             // The exact extents of the buffers a dispatch writes (`VICTORY_VRAM_SHADOW`).
-            for ranges in [&r.uav, &r.uav_placed, &extra] {
+            for ranges in [&r.uav, &r.uav_placed, extra] {
                 crate::phys::vram_shadow::note_ranges(list, ranges);
             }
         }
         if tracking {
             let w = crate::phys::vram_tiles::written::note;
-            let demoted = w(&r.uav) + w(&r.raw_full) + w(&r.uav_placed) + w(&extra);
+            let demoted = w(&r.uav) + w(&r.raw_full) + w(&r.uav_placed) + w(extra);
             if demoted != 0 {
                 crate::list::roots::refresh_compute_roots(list as crate::object::This);
+                tables.forget();
             }
         }
     }
@@ -386,7 +407,7 @@ pub(crate) fn on_dispatch(list: usize) {
     };
     let Some((label, policy)) = dropped else {
         if any {
-            let uav = roots(list).uav;
+            let uav = &tables.roots().uav;
             if uav.is_empty() {
                 // Nothing written through a table: nothing to clear.
             } else if clears {
@@ -405,7 +426,7 @@ pub(crate) fn on_dispatch(list: usize) {
         }
         return;
     };
-    let r = roots(list);
+    let r = tables.roots();
     let n = DROPPED.fetch_add(1, Relaxed) + 1;
     let free = policy.is_some() && policy_free();
     if policy.is_some() {

@@ -1,0 +1,156 @@
+//! The descriptor-table walks of a dispatch hook, batched (`VICTORY_VIEW_BATCH=0` = a lookup per
+//! slot, and `on_dispatch` walks again for every question), and the per-dispatch cache.
+//!
+//! Same answers as `roots_of_each` / `extra_compute_uavs_each` (tests: `walk_tests`).
+
+use smallvec::SmallVec;
+
+use super::{RAW_SPAN, Roots, buffer_of};
+use crate::descriptor::batch::{CHUNK, Slim, enabled, slim_records};
+
+/// [`super::roots_of_each`], with the views of a root table's slots read in one go.
+pub(super) fn roots_of(list: usize, compute: bool) -> Roots {
+    let mut out = Roots::default();
+    let mut slim: SmallVec<[Option<Slim>; CHUNK]> = SmallVec::new();
+    for (slot, addr) in crate::list::roots::parameters_in(list as crate::object::This, compute) {
+        if addr < 0x10000 {
+            continue;
+        }
+        let Some(end) = crate::resource::readable_end(addr) else { continue };
+        let mut words: SmallVec<[[u32; 3]; 16]> = SmallVec::new();
+        for i in 0..(end.saturating_sub(addr) / 32).min(16) {
+            words.extend(crate::descriptor::record_at(addr + i * 32));
+        }
+        slim_records(&words, &mut slim);
+        let mut any_view = false;
+        for view in slim.iter().flatten() {
+            any_view = true;
+            match *view {
+                Slim::Unordered(res, counter) => {
+                    for r in [res, counter] {
+                        if let Some(b) = buffer_of(r) {
+                            out.uav.push(b);
+                            out.tables.push(b);
+                        } else if r != 0 {
+                            out.uav_other += 1;
+                        }
+                    }
+                }
+                Slim::Shader(res) => out.tables.extend(buffer_of(res)),
+                Slim::Constant(buf, size) if buf >= 0x10000 => out.tables.push((buf, u64::from(size))),
+                Slim::PlacedUav(Some(range)) => out.uav_placed.push(range),
+                Slim::PlacedUav(None) => out.uav_other += 1,
+                _ => {}
+            }
+        }
+        if !any_view && let Some((_, _, room)) = crate::resource::device_span(addr) {
+            let span = (addr, room.min(RAW_SPAN));
+            if super::raw_all() || crate::list::root_kinds::is_uav(compute, slot) {
+                out.raw.push(span);
+                out.raw_full.push((addr, room));
+            } else {
+                out.raw_inputs.push(span);
+            }
+        }
+    }
+    out
+}
+
+/// [`super::extra_compute_uavs_each`], resolving the records of a table `CHUNK` at a time.
+pub(super) fn extra_compute_uavs(list: usize) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut slim: SmallVec<[Option<Slim>; CHUNK]> = SmallVec::new();
+    for (_, addr) in crate::list::roots::parameters_in(list as crate::object::This, true) {
+        if addr < 0x10000 {
+            continue;
+        }
+        let Some(end) = crate::resource::readable_end(addr) else { continue };
+        let mut max_slots = (end.saturating_sub(addr) / 32).min(256);
+        if let Some(n) = crate::list::count_at(addr) {
+            max_slots = max_slots.min(n);
+        }
+        if max_slots <= 16 {
+            continue;
+        }
+        // Only walk past slot 16 if the head looks like a descriptor table.
+        let is_table = (0..4).any(|i| crate::descriptor::record_at(addr + i * 32).is_some());
+        if !is_table {
+            continue;
+        }
+        let mut i = 16;
+        let mut stop = false;
+        while i < max_slots && !stop {
+            let mut words: SmallVec<[[u32; 3]; CHUNK]> = SmallVec::new();
+            while i < max_slots && words.len() < CHUNK {
+                let slot_addr = addr + i * 32;
+                i += 1;
+                // SAFETY: `slot_addr..slot_addr + 32` is readable (`readable_end`).
+                let w = unsafe { (slot_addr as *const [u32; 3]).read_unaligned() };
+                if w[0] != 0x4549_5676 {
+                    if w == [0; 3] {
+                        continue;
+                    }
+                    stop = true;
+                    break;
+                }
+                words.push(w);
+            }
+            slim_records(&words, &mut slim);
+            for view in slim.iter().flatten() {
+                match *view {
+                    Slim::Unordered(res, counter) => {
+                        for r in [res, counter] {
+                            if let Some(b) = buffer_of(r) {
+                                out.push(b);
+                            }
+                        }
+                    }
+                    Slim::PlacedUav(Some(range)) => out.push(range),
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What one dispatch hook asked of its list's tables, kept for the hook's later questions
+/// (`VICTORY_VIEW_BATCH=0`: each question walks again, as before).
+pub(super) struct Cache {
+    list: usize,
+    keep: bool,
+    roots: Option<Roots>,
+    extra: Option<Vec<(u64, u64)>>,
+}
+
+impl Cache {
+    pub(super) fn new(list: usize) -> Self {
+        Self { list, keep: enabled(), roots: None, extra: None }
+    }
+
+    pub(super) fn roots(&mut self) -> &Roots {
+        if !self.keep || self.roots.is_none() {
+            self.roots = Some(super::roots(self.list));
+        }
+        self.roots.as_ref().expect("just made")
+    }
+
+    pub(super) fn both(&mut self) -> (&Roots, &[(u64, u64)]) {
+        self.roots();
+        self.extra();
+        (self.roots.as_ref().expect("made"), self.extra.as_deref().expect("made"))
+    }
+
+    pub(super) fn extra(&mut self) -> &[(u64, u64)] {
+        if !self.keep || self.extra.is_none() {
+            self.extra = Some(super::extra_compute_uavs(self.list));
+        }
+        self.extra.as_deref().expect("just made")
+    }
+
+    /// The tables may read differently now (tiles were demoted: the readable ends moved).
+    pub(super) fn forget(&mut self) {
+        self.roots = None;
+        self.extra = None;
+    }
+}

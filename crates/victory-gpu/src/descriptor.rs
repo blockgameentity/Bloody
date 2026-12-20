@@ -43,6 +43,8 @@ pub(crate) fn waited(which: usize, started: std::time::Instant) -> u64 {
     LOCK_WAITS[2 * which + other].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);    ns
 }
 
+pub(crate) mod batch;
+
 /// The places that take the lock of the queue of textures picked by index
 /// (`host::TextureQueue`), counted apart in [`QUEUE_LOCK`].
 pub(crate) mod queue_site {
