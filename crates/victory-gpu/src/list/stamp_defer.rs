@@ -4,7 +4,7 @@
 //! `table_stamp`, the largest single hook; the GPU idles ~35 ms a frame waiting for their next burst. A table the
 //! shared cache ([`super::table_shared`]) already holds is answered on the job thread (a lock-free lookup); only a
 //! *miss* is stamped, and that is what moves here: the job thread notes `(table, frame, what the lookup learned)` in
-//! the queue of the worker the table hashes to and goes on recording.
+//! the queue of the shard the table hashes to and goes on recording ([`pool`]).
 //!
 //! **What reads a stamp, and when.** The stamp is words in the table's own memory (`+12..+32` of each record slot)
 //! and the texture slots / imports behind them. The only reader is the GPU, at execution. On the recording thread
@@ -14,29 +14,37 @@
 //! its tables again after demoting tiles. The diagnostics that do read stamped words (`desc_trace`, the frame dump,
 //! `VICTORY_CAPTURE`, `VICTORY_STAMP_VERIFY`, `VICTORY_TABLE_MIRROR`, which copies the tables at publish) turn the deferral off ([`enabled`]).
 //!
-//! **Ordering.** Every note takes a ticket under its shard's lock, so tickets rise along a shard's queue.
-//! [`join`] (called first thing in `queue::submit_to_vulkan`, on the title's thread, before streams are read or
-//! anything is recorded or issued, and so before a held or `VICTORY_SUBMIT_ASYNC` submission is queued) reads the
-//! newest ticket and waits until no shard has a queued or running job at or below it. A table is stamped by one
-//! worker (the shard is a hash of its address), so two notes of one table run in order and the last one starts after
-//! the last note: a note made after a tile demotion (`refresh_compute_roots`) stamps the demoted state. A stamp reads
-//! the table as it is when it runs, so a table the title rewrote and bound again is stamped from its final bytes; one
+//! **Ordering.** Every note takes a ticket under its shard's lock, so tickets rise along a shard's queue, and a shard
+//! has one runner at a time. A table is stamped by one runner at a time and in note order (the shard is a hash of its
+//! address), so a note made after a tile demotion (`refresh_compute_roots`) stamps the demoted state. A stamp reads the
+//! table as it is when it runs, so a table the title rewrote and bound again is stamped from its final bytes; one
 //! rewritten and not bound again is stamped too (inline it was left as the title wrote it): only more complete.
 //! A job that panics is counted and does not hold a join.
 //!
-//! The wait is bounded by `VICTORY_STAMP_DEFER_JOIN_MS` (default 3000): past it the joining thread takes the
-//! queued jobs at or below its ticket and stamps them itself (`join_stolen`); a job already running is waited for.
-//! Counters: `stamp_defer.*` in `counters-*.json`.
+//! **Joins.** What a submission needs is every table its lists noted, and a list noted all of its tables before the
+//! title closed it: [`list_closed`] stores the newest ticket then (`VICTORY_STAMP_DEFER_LIST_JOIN`, default on; `=0`
+//! joins everything noted up to the submit call, tables of lists recorded since included), and [`join_for`] (called
+//! first thing in `queue::submit_to_vulkan`, before streams are read or anything is recorded or issued) waits for jobs
+//! at or below the newest ticket of its lists; a list that was not closed through the hook makes it the newest ticket
+//! of all. The joining thread stamps queued jobs itself instead of waiting for a worker (`VICTORY_STAMP_DEFER_HELP`,
+//! default on; `=0`: only after `VICTORY_STAMP_DEFER_JOIN_MS`, 3000). With `VICTORY_SUBMIT_ASYNC` the wait moves to
+//! the release worker, right before the submission is issued (`VICTORY_STAMP_DEFER_JOIN_AT=issue`, default; `=call`:
+//! on the title's thread as before): [`join_for`] then returns the ticket for the submission to carry.
+//!
+//! **Workers.** `stamp-defer-N` run on the E cores (`VICTORY_STAMP_DEFER_CPUS=e`, default on a hybrid CPU; `inherit` =
+//! wherever the thread that made the pool ran, which was the guest P-core pin: w195's 2 workers shared hyperthreads
+//! with the critical path), and their number comes from the host topology, not `available_parallelism` of that
+//! pinned thread. Counters: `stamp_defer.*` in `counters-*.json`.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
-
-use parking_lot::{Condvar, Mutex};
-use rustc_hash::FxHashSet;
+use std::time::Duration;
 
 use super::table_shared::{self, Miss};
+
+#[path = "stamp_defer_pool.rs"]
+mod pool;
+pub(super) use pool::Pool;
 
 /// Whether misses are stamped on the pool (`VICTORY_STAMP_DEFER=1`; `=0` or unset: on the recording thread).
 pub(crate) fn enabled() -> bool {
@@ -66,53 +74,6 @@ fn reads_stamps() -> bool {
         || ["VICTORY_CAPTURE", "VICTORY_STAMP_VERIFY"].iter().any(|v| std::env::var_os(v).is_some())
 }
 
-struct Job {
-    table: u64,
-    frame: u64,
-    miss: Miss,
-    ticket: u64,
-}
-
-/// A shard's queued jobs and the tables they are for: a table is queued once (a second note of it, before its job
-/// is taken, is the same stamp: the job reads the table when it runs).
-#[derive(Default)]
-struct Queue {
-    jobs: VecDeque<Job>,
-    tables: FxHashSet<u64>,
-}
-
-impl Queue {
-    fn pop(&mut self) -> Option<Job> {
-        let j = self.jobs.pop_front()?;
-        self.tables.remove(&j.table);
-        Some(j)
-    }
-    fn front_ticket(&self) -> Option<u64> {
-        self.jobs.front().map(|j| j.ticket)
-    }
-}
-
-struct Shard {
-    q: Mutex<Queue>,
-    /// Ticket of the job this shard's worker runs, `u64::MAX` when idle. Set under the queue lock.
-    running: AtomicU64,
-    sleeping: AtomicBool,
-    thread: OnceLock<std::thread::Thread>,
-}
-
-pub(super) struct Pool {
-    shards: Box<[Shard]>,
-    ticket: AtomicU64,
-    waiters: AtomicU32,
-    done: (Mutex<()>, Condvar),
-    stop: AtomicBool,
-    /// Tickets of jobs a joining thread took off a queue and is stamping (read last by [`Pool::busy_upto`]).
-    stealing: Mutex<Vec<u64>>,
-}
-
-/// Queued jobs a shard holds before a note is stamped inline instead.
-const QUEUE_MOST: usize = 8192;
-
 static SUBMITTED: AtomicU64 = AtomicU64::new(0);
 static RUN: AtomicU64 = AtomicU64::new(0);
 static RUN_NS: AtomicU64 = AtomicU64::new(0);
@@ -123,15 +84,27 @@ static JOINS: AtomicU64 = AtomicU64::new(0);
 static JOIN_WAITS: AtomicU64 = AtomicU64::new(0);
 static JOIN_WAIT_US: AtomicU64 = AtomicU64::new(0);
 static JOIN_STOLEN: AtomicU64 = AtomicU64::new(0);
+/// Joins that waited for less than the global ticket (a list's own close-time one) / that carried to the issue.
+static JOIN_LIST: AtomicU64 = AtomicU64::new(0);
+static JOIN_GLOBAL: AtomicU64 = AtomicU64::new(0);
+static JOIN_AT_ISSUE: AtomicU64 = AtomicU64::new(0);
 
 /// Tests: workers take no job while set / stop on the job they took while `STALL` is set.
 #[cfg(test)]
-pub(super) static GATE: AtomicBool = AtomicBool::new(false);
+pub(super) static GATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
-pub(super) static STALL: AtomicBool = AtomicBool::new(false);
-/// Tests: the join bound in ms (`0`: the configured one).
+pub(super) static STALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Tests: the join bound in ms (`0`: the configured one), and whether a join helps at once (`2`: the configured one).
 #[cfg(test)]
 pub(super) static JOIN_BOUND_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+pub(super) static HELP_NOW: AtomicU64 = AtomicU64::new(2);
+/// Tests (bench): whether workers go to the E cores (`2`: as configured).
+#[cfg(test)]
+pub(super) static E_MODE: AtomicU64 = AtomicU64::new(2);
+/// Tests (bench): MiB read before every job, a worker's cold caches.
+#[cfg(test)]
+pub(super) static COLD_JOB_MIB: AtomicU64 = AtomicU64::new(0);
 
 /// Tests: the pool counters.
 #[cfg(test)]
@@ -139,6 +112,10 @@ pub(super) struct Counts {
     pub(super) submitted: u64,
     pub(super) deduped: u64,
     pub(super) stolen: u64,
+    pub(super) joins: u64,
+    pub(super) run: u64,
+    pub(super) waits: u64,
+    pub(super) wait_us: u64,
 }
 
 #[cfg(test)]
@@ -148,7 +125,38 @@ pub(super) fn run_ns() -> u64 {
 
 #[cfg(test)]
 pub(super) fn counts() -> Counts {
-    Counts { submitted: SUBMITTED.load(SeqCst), deduped: DEDUPED.load(SeqCst), stolen: JOIN_STOLEN.load(SeqCst) }
+    Counts {
+        submitted: SUBMITTED.load(SeqCst),
+        deduped: DEDUPED.load(SeqCst),
+        stolen: JOIN_STOLEN.load(SeqCst),
+        joins: JOINS.load(SeqCst),
+        run: RUN.load(SeqCst),
+        waits: JOIN_WAITS.load(SeqCst),
+        wait_us: JOIN_WAIT_US.load(SeqCst),
+    }
+}
+
+/// A worker's cold caches before each job (bench).
+#[cfg(test)]
+fn before_job() {
+    thread_local! {
+        static COLD: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mib = COLD_JOB_MIB.load(SeqCst) as usize;
+    if mib == 0 {
+        return;
+    }
+    COLD.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() != mib << 17 {
+            *c = vec![1u64; mib << 17];
+        }
+        let mut sum = 0u64;
+        for chunk in c.chunks(8) {
+            sum = sum.wrapping_add(chunk[0]);
+        }
+        std::hint::black_box(sum);
+    });
 }
 
 fn fields(out: &mut Vec<(String, u64)>) {
@@ -163,6 +171,9 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("join_waits", &JOIN_WAITS),
         ("join_wait_us", &JOIN_WAIT_US),
         ("join_stolen", &JOIN_STOLEN),
+        ("join_list", &JOIN_LIST),
+        ("join_global", &JOIN_GLOBAL),
+        ("join_at_issue", &JOIN_AT_ISSUE),
     ] {
         // `run_us` holds nanoseconds until here.
         let n = if name == "run_us" { v.load(SeqCst) / 1000 } else { v.load(SeqCst) };
@@ -170,11 +181,44 @@ fn fields(out: &mut Vec<(String, u64)>) {
     }
 }
 
+fn flag(var: &str, default: bool) -> bool {
+    std::env::var(var).ok().map_or(default, |v| !matches!(v.trim(), "0" | "off" | "false"))
+}
+
+/// Workers on the E cores (`VICTORY_STAMP_DEFER_CPUS=e`, default) or where the thread that made the pool ran.
+fn on_e_cores() -> bool {
+    #[cfg(test)]
+    if E_MODE.load(SeqCst) != 2 {
+        return E_MODE.load(SeqCst) == 1;
+    }
+    static E: OnceLock<bool> = OnceLock::new();
+    *E.get_or_init(|| {
+        let mode = std::env::var("VICTORY_STAMP_DEFER_CPUS").ok();
+        !matches!(mode.as_deref().map(str::trim), Some("inherit" | "p" | "0"))
+    })
+}
+
+/// Pins the calling worker (the title's threads are pinned to the P cores and a thread inherits that).
+fn pin_worker() {
+    if on_e_cores() {
+        victory_core::topology::pin_background_worker();
+    }
+}
+
 fn threads() -> usize {
-    std::env::var("VICTORY_STAMP_DEFER_THREADS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map_or_else(|| (std::thread::available_parallelism().map_or(8, |n| n.get()) / 6).clamp(2, 6), |n| n.clamp(1, 16))
+    if let Some(n) = std::env::var("VICTORY_STAMP_DEFER_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        return n.clamp(1, 16);
+    }
+    // The host's CPUs, not `available_parallelism` of the thread that happens to make the pool (a guest thread: its pin).
+    let topo = victory_core::topology::host();
+    let all = topo.p_cores.len() + topo.e_cores.len();
+    let all = if all == 0 { std::thread::available_parallelism().map_or(8, |n| n.get()) } else { all };
+    if on_e_cores() && topo.e_cores.len() >= 4 {
+        // The E cores carry what the title does not need on its P cores: a third of them (12 -> 4).
+        (topo.e_cores.len() / 3).clamp(2, 6)
+    } else {
+        (all / 6).clamp(2, 6)
+    }
 }
 
 fn join_bound() -> Duration {
@@ -188,198 +232,39 @@ fn join_bound() -> Duration {
     }))
 }
 
-impl Pool {
-    /// A pool of `n` shards; `spawn` starts the workers (tests drive a pool without them).
-    pub(super) fn new(n: usize) -> &'static Pool {
-        let pool: &'static Pool = Box::leak(Box::new(Pool {
-            shards: (0..n)
-                .map(|_| Shard {
-                    q: Mutex::new(Queue::default()),
-                    running: AtomicU64::new(u64::MAX),
-                    sleeping: AtomicBool::new(false),
-                    thread: OnceLock::new(),
-                })
-                .collect(),
-            ticket: AtomicU64::new(0),
-            waiters: AtomicU32::new(0),
-            done: (Mutex::new(()), Condvar::new()),
-            stop: AtomicBool::new(false),
-            stealing: Mutex::new(Vec::new()),
-        }));
-        for i in 0..n {
-            let spawned = std::thread::Builder::new().name(format!("stamp-defer-{i}")).spawn(move || pool.work(i));
-            if let Ok(h) = spawned {
-                let _ = pool.shards[i].thread.set(h.thread().clone());
-            }
-        }
-        pool
-    }
-
-    fn shard_of(&self, table: u64) -> usize {
-        let x = (table >> 5) ^ (table >> 21);
-        (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize % self.shards.len()
-    }
-
-    /// Queues the stamp of `table`; `false` when its shard is full (the caller stamps it).
-    pub(super) fn submit(&self, table: u64, frame: u64, miss: Miss) -> Result<(), Miss> {
-        let s = &self.shards[self.shard_of(table)];
-        {
-            let mut q = s.q.lock();
-            if q.tables.contains(&table) {
-                DEDUPED.fetch_add(1, SeqCst);
-                return Ok(());
-            }
-            if q.jobs.len() >= QUEUE_MOST {
-                return Err(miss);
-            }
-            // The ticket is taken under the lock: a joiner that read it and then asks for the lock finds this job.
-            let ticket = self.ticket.fetch_add(1, SeqCst) + 1;
-            q.tables.insert(table);
-            q.jobs.push_back(Job { table, frame, miss, ticket });
-        }
-        SUBMITTED.fetch_add(1, SeqCst);
-        if s.sleeping.load(SeqCst)
-            && let Some(t) = s.thread.get()
-        {
-            t.unpark();
-        }
-        Ok(())
-    }
-
-    fn work(&self, i: usize) {
-        let s = &self.shards[i];
-        while !self.stop.load(SeqCst) {
-            #[cfg(test)]
-            if GATE.load(SeqCst) {
-                std::thread::sleep(Duration::from_millis(1));
-                continue;
-            }
-            let job = {
-                let mut q = s.q.lock();
-                let job = q.pop();
-                if let Some(j) = &job {
-                    s.running.store(j.ticket, SeqCst);
-                }
-                job
-            };
-            match job {
-                Some(j) => {
-                    #[cfg(test)]
-                    while STALL.load(SeqCst) {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    self.execute(j);
-                    s.running.store(u64::MAX, SeqCst);
-                    self.finished();
-                }
-                None => {
-                    s.sleeping.store(true, SeqCst);
-                    // A job pushed between the empty pop and the flag sees `sleeping` or is seen here.
-                    if s.q.lock().jobs.is_empty() {
-                        std::thread::park_timeout(Duration::from_millis(5));
-                    }
-                    s.sleeping.store(false, SeqCst);
-                }
-            }
-        }
-    }
-
-    fn execute(&self, j: Job) {
-        let t = Instant::now();
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| table_shared::stamp_miss(j.table, j.frame, j.miss.late())));
-        if r.is_err() {
-            PANICKED.fetch_add(1, SeqCst);
-        }
-        RUN.fetch_add(1, SeqCst);
-        RUN_NS.fetch_add(t.elapsed().as_nanos() as u64, SeqCst);
-    }
-
-    /// Ends the workers (tests).
+fn help_now() -> bool {
     #[cfg(test)]
-    pub(super) fn stop(&self) {
-        self.stop.store(true, SeqCst);
-        for s in &self.shards {
-            if let Some(t) = s.thread.get() {
-                t.unpark();
-            }
-        }
+    if HELP_NOW.load(SeqCst) != 2 {
+        return HELP_NOW.load(SeqCst) == 1;
     }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| flag("VICTORY_STAMP_DEFER_HELP", true))
+}
 
-    fn finished(&self) {
-        if self.waiters.load(SeqCst) != 0 {
-            let _g = self.done.0.lock();
-            self.done.1.notify_all();
-        }
-    }
-
-    /// Whether a job at or below `ticket` is queued or running.
-    fn busy_upto(&self, ticket: u64) -> bool {
-        let queued = self.shards.iter().any(|s| {
-            let q = s.q.lock();
-            q.front_ticket().is_some_and(|t| t <= ticket) || s.running.load(SeqCst) <= ticket
-        });
-        // Last: a job moves from a queue to this list under the queue lock, never the other way before it is done.
-        queued || self.stealing.lock().iter().any(|&t| t <= ticket)
-    }
-
-    /// Waits until every note made before this call is stamped.
-    pub(super) fn join(&self) {
-        let ticket = self.ticket.load(SeqCst);
-        if ticket == 0 {
-            return;
-        }
-        JOINS.fetch_add(1, SeqCst);
-        if !self.busy_upto(ticket) {
-            return;
-        }
-        JOIN_WAITS.fetch_add(1, SeqCst);
-        let start = Instant::now();
-        let mut stole = false;
-        loop {
-            if !self.busy_upto(ticket) {
-                break;
-            }
-            if !stole && start.elapsed() >= join_bound() {
-                stole = true;
-                self.steal(ticket);
-                continue;
-            }
-            self.waiters.fetch_add(1, SeqCst);
-            let mut g = self.done.0.lock();
-            if self.busy_upto(ticket) {
-                // A timed wait, so a wake that raced the check costs 200 us.
-                self.done.1.wait_for(&mut g, Duration::from_micros(200));
-            }
-            self.waiters.fetch_sub(1, SeqCst);
-        }
-        JOIN_WAIT_US.fetch_add(start.elapsed().as_micros() as u64, SeqCst);
-    }
-
-    /// The queued jobs at or below `ticket`, stamped by this thread.
-    fn steal(&self, ticket: u64) {
-        for s in &self.shards {
-            loop {
-                let job = {
-                    let mut q = s.q.lock();
-                    let job = if q.front_ticket().is_some_and(|t| t <= ticket) { q.pop() } else { None };
-                    if let Some(j) = &job {
-                        self.stealing.lock().push(j.ticket);
-                    }
-                    job
-                };
-                let Some(j) = job else { break };
-                JOIN_STOLEN.fetch_add(1, SeqCst);
-                let t = j.ticket;
-                self.execute(j);
-                self.stealing.lock().retain(|&x| x != t);
-            }
-        }
-    }
+fn list_join() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| flag("VICTORY_STAMP_DEFER_LIST_JOIN", true))
 }
 
 static POOL: OnceLock<&'static Pool> = OnceLock::new();
 
+/// Tests (bench): the pool the notes and joins of the test go to.
+#[cfg(test)]
+pub(super) static TEST_POOL: parking_lot::Mutex<Option<&'static Pool>> = parking_lot::Mutex::new(None);
+
+fn pool_now() -> Option<&'static Pool> {
+    #[cfg(test)]
+    if let Some(p) = *TEST_POOL.lock() {
+        return Some(p);
+    }
+    POOL.get().copied()
+}
+
 fn pool() -> &'static Pool {
+    #[cfg(test)]
+    if let Some(p) = *TEST_POOL.lock() {
+        return p;
+    }
     POOL.get_or_init(|| {
         crate::counters::register_provider(fields);
         Pool::new(threads())
@@ -394,13 +279,72 @@ pub(super) fn submit(table: u64, frame: u64, miss: Miss) {
     }
 }
 
-/// Waits until every table noted before this call is stamped (`queue::submit_to_vulkan`, first thing).
+/// The newest ticket: every table noted so far has a job at or below it (`0`: nothing was ever noted).
 #[inline]
-pub(crate) fn join() {
-    // Nothing was ever noted: no pool, no cost.
-    if let Some(p) = POOL.get() {
-        p.join();
+pub(crate) fn ticket() -> u64 {
+    pool_now().map_or(0, |p| p.ticket())
+}
+
+/// What a list that was never closed through [`list_closed`] stands for: the newest ticket of all, at the join.
+pub(crate) const UNCLOSED: u64 = u64::MAX;
+
+/// The title closed a list: everything the list's recording noted has a ticket at or below this one.
+#[inline]
+pub(crate) fn list_closed() -> u64 {
+    if list_join() { ticket() } else { UNCLOSED }
+}
+
+/// The ticket a submission of lists with these close tickets needs stamped (see [`join_for`]).
+pub(crate) fn needed(closed: impl Iterator<Item = u64>) -> u64 {
+    needed_at(ticket(), closed)
+}
+
+/// [`needed`] when the newest ticket is `now`.
+pub(super) fn needed_at(now: u64, closed: impl Iterator<Item = u64>) -> u64 {
+    if now == 0 {
+        return 0;
     }
+    let mut want = 0;
+    for c in closed {
+        if c == UNCLOSED {
+            JOIN_GLOBAL.fetch_add(1, SeqCst);
+            return now;
+        }
+        want = want.max(c);
+    }
+    if want < now {
+        JOIN_LIST.fetch_add(1, SeqCst);
+    }
+    want.min(now)
+}
+
+/// Waits until every job at or below `ticket` is stamped (`queue::submit_to_vulkan` first thing, or the release worker
+/// right before it issues the submission).
+pub(crate) fn join_upto(ticket: u64) {
+    // Nothing was ever noted: no pool, no cost.
+    if ticket != 0
+        && let Some(p) = pool_now()
+    {
+        p.join_upto(ticket, help_now(), join_bound());
+    }
+}
+
+/// Waits until every table noted before this call is stamped.
+#[inline]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn join() {
+    join_upto(ticket());
+}
+
+/// Whether a submission's wait moves to the thread that issues it (with `VICTORY_SUBMIT_ASYNC`).
+pub(crate) fn join_at_issue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VICTORY_STAMP_DEFER_JOIN_AT").is_ok_and(|v| v.trim() == "call"))
+}
+
+/// Counts a wait made at the issue.
+pub(crate) fn note_join_at_issue() {
+    JOIN_AT_ISSUE.fetch_add(1, SeqCst);
 }
 
 /// [`table_shared::ensure`] for a root table the title bound: the miss path on the pool when deferral is on.

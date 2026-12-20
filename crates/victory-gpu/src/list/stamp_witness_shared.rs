@@ -57,6 +57,19 @@ fn table() -> &'static Table {
     })
 }
 
+thread_local! {
+    /// This thread is a `stamp-defer-N` worker ([`mark_pool_worker`]).
+    static POOL_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the calling thread a stamp-pool worker: its scans use the shared level (`VICTORY_STAMP_DEFER_WITNESS_SHARED`,
+/// default on; `=0` off). A table's jobs are spread over the workers by address, so a record every table copies is a
+/// first sight once per worker; the job threads of the inline path see the same record once per thread too, but there
+/// the shared level was never measured live and stays opt-in (`VICTORY_WITNESS_SHARED=1`).
+pub(in crate::list) fn mark_pool_worker() {
+    POOL_WORKER.with(|w| w.set(true));
+}
+
 /// Whether the shared level is used.
 #[inline]
 pub(super) fn enabled() -> bool {
@@ -66,7 +79,21 @@ pub(super) fn enabled() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WITNESS_SHARED").is_some_and(|v| v == "1"))
+        || (POOL_WORKER.with(std::cell::Cell::get) && workers_shared())
 }
+
+fn workers_shared() -> bool {
+    #[cfg(test)]
+    if WORKER_SHARED.load(Relaxed) != 2 {
+        return WORKER_SHARED.load(Relaxed) == 1;
+    }
+    static WORKERS: OnceLock<bool> = OnceLock::new();
+    *WORKERS.get_or_init(|| !std::env::var_os("VICTORY_STAMP_DEFER_WITNESS_SHARED").is_some_and(|v| v == "0"))
+}
+
+/// Tests (bench): whether pool workers use the shared level (`2`: as configured).
+#[cfg(test)]
+pub(in crate::list) static WORKER_SHARED: AtomicU64 = AtomicU64::new(2);
 
 #[inline]
 fn set_of(t: &Table, digest: u64) -> &[Entry; 2] {

@@ -41,6 +41,8 @@ pub(crate) struct Pending {
     pub skin: Vec<crate::skin_order::Event>,
     /// Title ranges its lists declared writing, for the tile waits (`None`: unknown, `vram_tiles_wait`).
     pub tile_writes: Option<crate::phys::vram_tiles_wait::Writes>,
+    /// Newest deferred root-table stamp (`stamp_defer`) its lists need done before it is issued (`0`: none).
+    pub stamp_ticket: u64,
 }
 
 /// The lane of index `l` (0 graphics, 1 compute).
@@ -62,7 +64,12 @@ static COMPUTE_ORDER: LaneOrder = LaneOrder::new("compute");
 /// Records and submits `t` on its lane, after its cross-lane waits.
 pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) {
     let Ticket { queue, lane, waits, payload, epoch } = t;
-    let Pending { streams, queue_kind, lists, slices, enter_us, between_us, planned_us, writes, skin, tile_writes } = payload;
+    let Pending { streams, queue_kind, lists, slices, enter_us, between_us, planned_us, writes, skin, tile_writes, stamp_ticket } = payload;
+    // Root tables the lists noted for the stamp pool (`VICTORY_STAMP_DEFER`): stamped before the GPU can read them.
+    if stamp_ticket != 0 {
+        crate::list::stamp_defer::note_join_at_issue();
+        crate::list::stamp_defer::join_upto(stamp_ticket);
+    }
     // Call to here: the call's own work, then any time queued behind a hold or the release worker.
     let entry_us = enter_us.map_or(0, |e| crate::queue_timeline::unix_us().saturating_sub(e));
     let plan_us = enter_us.map_or(0, |e| planned_us.saturating_sub(e));
