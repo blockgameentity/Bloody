@@ -181,6 +181,8 @@ fn fused_multi_status_submit_preserves_per_span_errors_and_data() {
     enqueue_request(queue_obj, &r2);
     enqueue_status(queue_obj, status_obj, 2);
     submit(queue_obj);
+    // `Submit` may return before the work is done: `Close` waits for it.
+    queue_close(queue_obj);
 
     assert_eq!(status_result(status_obj, 0), S_OK);
     assert_ne!(status_result(status_obj, 1), S_OK);

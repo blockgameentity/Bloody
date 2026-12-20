@@ -1,20 +1,34 @@
 //! Portable DirectStorage file, status array, and queue.
 //!
 //! Matches the Xbox Series console ABI (`IDStorageFileX`, `IDStorageStatusArrayX`,
-//! `IDStorageQueueX`). A `Submit` completes before it returns: its reads run on
-//! the read pool in [`super::exec`], one span between two status entries at a
-//! time, and its statuses and fence signals are written in queue order after.
+//! `IDStorageQueueX`). `Submit` returns at once, as on the console
+//! (`VICTORY_DSTORAGE_ASYNC`, default on): the queue's ordered worker
+//! ([`super::submit_async`], thread `dstorage-submit-N`) runs the submissions
+//! one after another. Each one's reads run on the read pool in
+//! [`super::exec`], one span between two status entries at a time, its
+//! statuses are stored in queue order and a fence is signalled after
+//! everything before it completed ([`super::run`]); a status reads
+//! `E_PENDING` from `EnqueueStatus` until then. `Close` and `Release` wait for
+//! the submissions in flight. `VICTORY_DSTORAGE_ASYNC=0` brings back the old
+//! behaviour: a `Submit` that completes before it returns, on the caller's
+//! thread.
 
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use parking_lot::Mutex;
 
-use super::exec::{MEMORY_SOURCE, PAGE_DESTINATION, execute_all};
+use super::exec::MEMORY_SOURCE;
+#[cfg(test)]
+use super::exec::PAGE_DESTINATION;
+use super::run::{Command, ErrorState, run_batch};
+#[cfg(test)]
+use super::run::can_fuse_across_status;
+use super::submit_async::Executor;
 use super::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_PENDING, E_POINTER, S_OK};
 
 /// Generic ref-counted COM instance with vtable first.
@@ -196,33 +210,58 @@ pub struct QueueInfo {
     pub until_auto_submit: u16,
 }
 
-enum Command {
-    Read(Request),
-    Status { array: usize, index: u32 },
-    Signal { fence: usize, value: u64 },
-}
-
 pub struct QueueState {
     pub source_type: u64,
     pub capacity: u16,
     pub priority: i8,
     pub name: *const c_char,
     pending: Mutex<Vec<Command>>,
-    errors: AtomicU32,
-    first_error: AtomicI32,
+    /// Failed reads, for `RetrieveErrorRecord`; shared with the worker.
+    errors: Arc<ErrorState>,
+    /// Whether `Submit` returns at once (`VICTORY_DSTORAGE_ASYNC`, default on).
+    asynchronous: bool,
+    /// The ordered worker, made by the first asynchronous `Submit`
+    /// (`Some(None)`: it could not be started, `Submit` runs inline).
+    worker: OnceLock<Option<Executor>>,
+}
+
+/// `VICTORY_DSTORAGE_ASYNC` (default on, `=0` = `Submit` completes before it returns).
+fn async_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_DSTORAGE_ASYNC").is_some_and(|v| v == "0"))
 }
 
 impl QueueState {
     pub fn new(source_type: u64, capacity: u16, priority: i8, name: *const c_char) -> Self {
+        Self::with_mode(source_type, capacity, priority, name, async_enabled())
+    }
+
+    /// As [`Self::new`], with `Submit`'s mode named.
+    pub fn with_mode(source_type: u64, capacity: u16, priority: i8, name: *const c_char, asynchronous: bool) -> Self {
         Self {
             source_type,
             capacity,
             priority,
             name,
             pending: Mutex::new(Vec::with_capacity(usize::from(capacity).min(256))),
-            errors: AtomicU32::new(0),
-            first_error: AtomicI32::new(S_OK),
+            errors: Arc::new(ErrorState::new()),
+            asynchronous,
+            worker: OnceLock::new(),
         }
+    }
+
+    /// The worker `Submit` hands its commands to; `None` = run them inline.
+    fn executor(&self) -> Option<&Executor> {
+        if !self.asynchronous {
+            return None;
+        }
+        self.worker
+            .get_or_init(|| {
+                Executor::spawn(self.errors.clone())
+                    .inspect_err(|e| tracing::warn!(%e, "dstorage(portable): no submit worker, Submit runs inline"))
+                    .ok()
+            })
+            .as_ref()
     }
 }
 
@@ -298,143 +337,38 @@ extern "win64" fn enqueue_signal(this: QueueRef, fence: *mut c_void, value: u64)
         .push(Command::Signal { fence: f, value });
 }
 
+/// `IDStorageQueueX::Submit`: hands everything enqueued to the queue's
+/// ordered worker and returns (inline when `VICTORY_DSTORAGE_ASYNC=0`).
 extern "win64" fn submit(this: QueueRef) {
     let started = std::time::Instant::now();
     let q = &unsafe { &*this }.state;
-    let cmds = std::mem::take(&mut *q.pending.lock());
-    super::portable_reads::unsubmitted(-(cmds.len() as i64));
-    let mut batch_err = S_OK;
-    let mut i = 0usize;
-    while i < cmds.len() {
-        let seg_end = cmds[i..]
-            .iter()
-            .position(|c| matches!(c, Command::Signal { .. }))
-            .map_or(cmds.len(), |p| i + p);
-        if seg_end > i {
-            batch_err = run_segment(q, &cmds[i..seg_end], batch_err);
+    match q.executor() {
+        // The command list is taken and handed over under one lock, so two
+        // threads submitting on one queue cannot swap their submissions.
+        Some(exec) => {
+            let mut pending = q.pending.lock();
+            let cmds = std::mem::take(&mut *pending);
+            super::portable_reads::unsubmitted(-(cmds.len() as i64));
+            if !cmds.is_empty() {
+                exec.push(cmds);
+            }
         }
-        if let Some(&Command::Signal { fence, value }) = cmds.get(seg_end) {
-            let _ = unsafe { com::<extern "win64" fn(usize, u64) -> i32>(fence, 0x50)(fence, value) };
-            let _ = unsafe { com::<extern "win64" fn(usize) -> u32>(fence, 0x10)(fence) };
+        None => {
+            let cmds = std::mem::take(&mut *q.pending.lock());
+            super::portable_reads::unsubmitted(-(cmds.len() as i64));
+            run_batch(&q.errors, &cmds);
         }
-        i = seg_end + 1;
     }
     super::portable_reads::submitted(started);
 }
 
-/// True when multiple read spans separated by `Status` entries are file-sourced
-/// plain-memory reads with pairwise disjoint destinations, allowing one fused
-/// parallel + coalesced `execute_all` call while updating statuses in order.
-fn can_fuse_across_status(cmds: &[Command]) -> bool {
-    let (mut spans, mut in_span) = (0usize, false);
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    for cmd in cmds {
-        match cmd {
-            Command::Read(r) => {
-                if !in_span {
-                    spans += 1;
-                    in_span = true;
-                }
-                if r.options & (MEMORY_SOURCE | PAGE_DESTINATION) != 0 || r.destination.is_null() {
-                    return false;
-                }
-                let start = r.destination as usize;
-                let Some(end) = start.checked_add(r.destination_size as usize) else {
-                    return false;
-                };
-                ranges.push((start, end));
-            }
-            Command::Status { .. } => in_span = false,
-            Command::Signal { .. } => return false,
-        }
-    }
-    if spans < 2 || ranges.len() < 2 {
-        return false;
-    }
-    ranges.sort_unstable_by_key(|&(s, _)| s);
-    ranges.windows(2).all(|w| w[0].1 <= w[1].0)
-}
-
-fn finish_read(q: &QueueState, req: &Request, res: Result<(), i32>, mut batch_err: i32) -> i32 {
-    super::portable_reads::note_read(req.options, u64::from(req.source_size), u64::from(req.destination_size), res);
-    if req.options & MEMORY_SOURCE == 0 && !req.source.is_null() {
-        release_instance(req.source.cast_mut().cast::<Instance<DStorageFile>>());
-    }
-    if let Err(hr) = res {
-        if batch_err == S_OK {
-            batch_err = hr;
-        }
-        if q.errors.fetch_add(1, Ordering::Relaxed) == 0 {
-            q.first_error.store(hr, Ordering::Release);
-        }
-    }
-    batch_err
-}
-
-fn store_status(array: usize, index: u32, batch_err: i32) {
-    let ptr = array as StatusRef;
-    if let Some(slot) = unsafe { &*ptr }.state.entries.get(index as usize) {
-        slot.store(batch_err, Ordering::Release);
-    }
-    release_instance(ptr);
-}
-
-fn run_segment(q: &QueueState, seg: &[Command], mut batch_err: i32) -> i32 {
-    if can_fuse_across_status(seg) {
-        let reads: Vec<Request> = seg
-            .iter()
-            .filter_map(|c| match *c {
-                Command::Read(r) => Some(r),
-                _ => None,
-            })
-            .collect();
-        let mut results = execute_all(&reads).into_iter();
-        for cmd in seg {
-            match *cmd {
-                Command::Read(req) => {
-                    if let Some(res) = results.next() {
-                        batch_err = finish_read(q, &req, res, batch_err);
-                    }
-                }
-                Command::Status { array, index } => {
-                    store_status(array, index, batch_err);
-                    batch_err = S_OK;
-                }
-                Command::Signal { .. } => {}
-            }
-        }
-        return batch_err;
-    }
-    let mut reads: Vec<Request> = Vec::new();
-    for cmd in seg {
-        match *cmd {
-            Command::Read(req) => reads.push(req),
-            Command::Status { array, index } => {
-                batch_err = run_reads(q, &mut reads, batch_err);
-                store_status(array, index, batch_err);
-                batch_err = S_OK;
-            }
-            Command::Signal { .. } => {}
-        }
-    }
-    run_reads(q, &mut reads, batch_err)
-}
-
-/// Runs the reads gathered since the last status or signal -- together, on the
-/// read pool -- and returns the span's first failure in queue order.
-fn run_reads(q: &QueueState, reads: &mut Vec<Request>, mut batch_err: i32) -> i32 {
-    if reads.is_empty() {
-        return batch_err;
-    }
-    let results = execute_all(reads);
-    for (req, res) in reads.drain(..).zip(results) {
-        batch_err = finish_read(q, &req, res, batch_err);
-    }
-    batch_err
-}
-
+/// `Close`: submits what is enqueued and waits for everything submitted to
+/// complete, so the title may free what the queue's requests name.
 extern "win64" fn queue_close(this: QueueRef) {
     submit(this);
+    if let Some(exec) = unsafe { &*this }.state.worker.get().and_then(Option::as_ref) {
+        exec.drain();
+    }
 }
 
 extern "win64" fn error_event(_this: QueueRef) -> *mut c_void {
@@ -446,8 +380,8 @@ extern "win64" fn error_record(this: QueueRef, record: *mut u8) {
         return;
     }
     let q = &unsafe { &*this }.state;
-    let count = q.errors.swap(0, Ordering::AcqRel);
-    let first = q.first_error.swap(S_OK, Ordering::AcqRel);
+    let count = q.errors.errors.swap(0, Ordering::AcqRel);
+    let first = q.errors.first_error.swap(S_OK, Ordering::AcqRel);
     let cmd_type: i32 = if count > 0 { 0 } else { -1 };
     unsafe {
         record.cast::<u32>().write_unaligned(count);
@@ -520,7 +454,7 @@ pub fn queue_vtable() -> &'static [usize] {
 /// # Safety
 /// `object` is a COM object the title owns, and the returned signature matches
 /// the slot's.
-unsafe fn com<F: Copy>(object: usize, slot: usize) -> F {
+pub(super) unsafe fn com<F: Copy>(object: usize, slot: usize) -> F {
     // `read_unaligned` on both hops: a pointer that is not 8-byte aligned is
     // not a COM object, and the alternatives are worse than reading it anyway.
     // A misaligned read is a *panic* in this crate, and a panic inside an
@@ -538,3 +472,7 @@ unsafe fn com<F: Copy>(object: usize, slot: usize) -> F {
 #[cfg(test)]
 #[path = "portable_queue_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "portable_queue_async_tests.rs"]
+mod async_tests;
