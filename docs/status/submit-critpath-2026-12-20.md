@@ -315,3 +315,17 @@ Left in the stall table:
 - job title in `vm_mmap_pgoff` (0.65 s): still the mmap lock.
 - `table_stamp` in `__futex_wait` (8x, 0.88 s) and in **`hrtimer_nanosleep`** (7x, 0.50 s): our own code sleeps inside the
   stamp path.
+
+## w214 (2026-12-20): diagnostic load with `VICTORY_CRIT_HLE=all`
+
+`target/loop/w214-critpath-hleall`, same flags as w213 but every HLE import recorded (costs time itself, not a perf run).
+**11.2 fps steady, frame 93.9 ms, GPU 63.3 ms/frame, busy 67 %.** Path 82.6 ms/frame = job title 32.1 (run 18.3, blocked
+13.6) + job hooks 30.4 + GPU-wait 11.4 + submit 4.9. Stalls >= 50 ms: 22.2 % of the path.
+
+- The title's `__futex_wait` stalls lie between a `QueryPerformanceCounter` and a `ReleaseSemaphore`. No HLE import sits
+  between them, so it is not a critical section / SRW / WaitOnAddress of ours.
+- **The render thread's profile names it: guest-19 is sampled inside `dstorage::exec::execute_all` (a rayon `install`), under
+  `IDStorageQueueX::Submit`.** Our Submit is synchronous (`portable_queue.rs`: reads, inflate, statuses and fence signals all
+  before it returns). The title's frame thread therefore waits for its streaming I/O, which the console does asynchronously.
+  Submit is a COM method, not an import, so the HLE spans never saw it. Fix in progress: `VICTORY_DSTORAGE_ASYNC`.
+- Also seen: `vm_mmap_pgoff` 0.9 s (title mmaps through our HLE) and `read_extent_buffer_pages` 0.4 s (file-backed page reads).
