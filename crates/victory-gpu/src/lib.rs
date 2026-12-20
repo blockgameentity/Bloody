@@ -49,6 +49,9 @@ mod host_read;
 #[cfg(test)]
 mod host_read_bench;
 pub use host_read::set_fault_safe_read64;
+mod host_write;
+mod import_phases;
+pub use host_write::set_fault_safe_write64;
 mod maps;
 mod procmap;
 pub use maps::{Probe as ReadableProbe, set_title_memory_readable};

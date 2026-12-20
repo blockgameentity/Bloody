@@ -42,6 +42,9 @@ use super::context::{Context, RuntimeFunction};
 // store faulted (at victory_seh_probe_store, recovered the same way). An atomic or of zero: the
 // bytes are left as they are, whatever other threads write there meanwhile.
 //
+// probe_put(address rdi, value rsi) -> eax: 1 after storing the 8 bytes, or 0 when the store
+// faulted (at victory_seh_probe_put_store, recovered the same way).
+//
 // The two function entries (frame call, boundary) and their UNWIND_INFO are RVAs from
 // victory_seh_asm_base, so they are all in this section.
 core::arch::global_asm!(
@@ -255,6 +258,16 @@ victory_seh_probe_store:
     movl $1, %eax
     ret
 
+    .globl victory_seh_probe_put
+    .hidden victory_seh_probe_put
+victory_seh_probe_put:
+    .globl victory_seh_probe_put_store
+    .hidden victory_seh_probe_put_store
+victory_seh_probe_put_store:
+    movq %rsi, (%rdi)
+    movl $1, %eax
+    ret
+
     .p2align 2
 victory_seh_frame_info:
     .byte 0x19, 0, 39, 0
@@ -339,6 +352,8 @@ unsafe extern "C" {
     static victory_seh_probe_fail: u8;
     fn victory_seh_probe_write(address: u64) -> u32;
     static victory_seh_probe_store: u8;
+    fn victory_seh_probe_put(address: u64, value: u64) -> u32;
+    static victory_seh_probe_put_store: u8;
 }
 
 unsafe extern "win64" {
@@ -415,12 +430,21 @@ pub(crate) fn writable64(address: u64) -> bool {
     unsafe { victory_seh_probe_write(address) != 0 }
 }
 
+/// Stores `value` at `address` (8 bytes), or false where the store would fault (not mapped, not
+/// writable, a page the VRAM tiles or the device-memory trap protect). With the signal handler
+/// installed; without it the fault is a fault.
+pub(crate) fn write64(address: u64, value: u64) -> bool {
+    // SAFETY: the probe either stores or reports the fault (see the asm).
+    unsafe { victory_seh_probe_put(address, value) != 0 }
+}
+
 /// Where a fault at `rip` continues if it is a probe's load or store.
 pub(crate) fn probe_recovery(rip: u64) -> Option<u64> {
-    let (load, store, fail) = (
+    let (load, store, put, fail) = (
         &raw const victory_seh_probe_load as u64,
         &raw const victory_seh_probe_store as u64,
+        &raw const victory_seh_probe_put_store as u64,
         &raw const victory_seh_probe_fail as u64,
     );
-    (rip == load || rip == store).then_some(fail)
+    (rip == load || rip == store || rip == put).then_some(fail)
 }

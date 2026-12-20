@@ -39,6 +39,9 @@ mod mapping;
 #[cfg(target_os = "linux")]
 #[path = "host_linux.rs"]
 mod host;
+#[cfg(target_os = "linux")]
+#[path = "host_stats.rs"]
+mod host_stats;
 #[cfg(windows)]
 #[path = "host_windows.rs"]
 mod host;
