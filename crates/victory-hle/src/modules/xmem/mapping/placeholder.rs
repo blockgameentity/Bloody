@@ -19,7 +19,7 @@
 
 use std::ffi::c_void;
 
-use super::super::{MAPPINGS, Mapping, PAGE_NOACCESS, State, alias, readable};
+use super::super::{MAPPINGS, Mapping, PAGE_NOACCESS, State, alias, maps_write, readable};
 
 /// `VirtualFree`: merge adjacent placeholders.
 pub(super) const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
@@ -81,7 +81,7 @@ fn cut(
 /// `[address, address + size)` becomes a placeholder of its own (the host mapping is untouched);
 /// the whole of a replaced reservation (size 0 or its size) becomes a placeholder again.
 pub(super) fn preserve(address: usize, size: usize) -> Freed {
-    let mut maps = MAPPINGS.write();
+    let mut maps = maps_write();
     let Some((base, mapping)) = holding(&maps, address) else {
         return Freed::NotMine;
     };
@@ -103,7 +103,7 @@ pub(super) fn preserve(address: usize, size: usize) -> Freed {
             // books tell the GPU side, which may ask the readable probe (it reads `MAPPINGS`).
             drop(maps);
             alias::forget(base, len);
-            let mut maps = MAPPINGS.write();
+            let mut maps = maps_write();
             if maps.get(&base) != Some(&mapping) {
                 return Freed::Refused("the reservation changed during its release");
             }
@@ -134,7 +134,7 @@ pub(super) fn preserve(address: usize, size: usize) -> Freed {
 /// `VirtualFree(address, size, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)`: the placeholders that
 /// exactly tile `[address, address + size)` become one. Books only.
 pub(super) fn coalesce(address: usize, size: usize) -> Freed {
-    let mut maps = MAPPINGS.write();
+    let mut maps = maps_write();
     let Some(&first) = maps.get(&address) else {
         return match holding(&maps, address) {
             Some(_) => Freed::Refused("a coalesce starts inside a placeholder"),
@@ -179,7 +179,7 @@ pub(super) enum Replaced {
 /// range to be one whole placeholder; a range inside a bigger one is cut out of it first. The
 /// caller's [`record`](super::record) enters the result (it replaces the entry made here).
 pub(super) fn replace(address: usize, size: usize, protection: libc::c_int, flags: libc::c_int) -> Replaced {
-    let mut maps = MAPPINGS.write();
+    let mut maps = maps_write();
     let Some((base, mapping)) = holding(&maps, address) else {
         return Replaced::NotPlaceholder;
     };

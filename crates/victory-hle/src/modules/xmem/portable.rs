@@ -133,6 +133,15 @@ enum State {
 static MAPPINGS: LazyLock<RwLock<BTreeMap<usize, Mapping>>> =
     LazyLock::new(|| RwLock::new(BTreeMap::new()));
 
+/// The write lock of [`MAPPINGS`]; taking it marks the books changed (`readable::generation`), so a thread
+/// that remembered a probe answer (`portable_readable`) asks again.
+#[cfg(not(windows))]
+fn maps_write() -> parking_lot::RwLockWriteGuard<'static, BTreeMap<usize, Mapping>> {
+    let maps = MAPPINGS.write();
+    readable::note_books_changed();
+    maps
+}
+
 #[inline]
 pub(super) fn hle_trace_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

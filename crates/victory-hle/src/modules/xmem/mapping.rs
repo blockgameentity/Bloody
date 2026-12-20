@@ -378,8 +378,7 @@ fn record(
     }
     let _ = host_none;
     victory_gpu::counters::memory::reserved(mapped as u64, size as u64, protection, attributes);
-    MAPPINGS
-        .write()
+    maps_write()
         .insert(mapped as usize, Mapping { size, protection, state });
     // The *result* is what a crash needs: a title that dereferences a null
     // answers "why was it null" with the call that returned one. The request is
@@ -456,7 +455,7 @@ pub unsafe extern "win64" fn XMemVirtualFree(
             }
         };
     }
-    let removed = MAPPINGS.write().remove(&addr);
+    let removed = maps_write().remove(&addr);
     #[cfg(target_os = "linux")]
     if let Some(mapping) = &removed {
         super::readable::backed(addr, mapping.size);

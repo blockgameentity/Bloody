@@ -347,7 +347,10 @@ pub fn heap_set(start: u64, count: u32) {
 }
 /// The title wrote descriptors up to (not including) `index_end`.
 pub fn heap_written(index_end: u64) {
-    HEAP_WRITTEN.fetch_max(index_end, Relaxed);
+    // A high-water mark: almost every call is below it, and a read leaves the line shared.
+    if index_end > HEAP_WRITTEN.load(Relaxed) {
+        HEAP_WRITTEN.fetch_max(index_end, Relaxed);
+    }
 }
 /// Test isolation: the high-water marks are process-wide.
 #[cfg(test)]
@@ -357,7 +360,9 @@ pub(crate) fn reset_heap_marks_for_test() {
 }
 /// A scan found a descriptor with non-zero words at `index_end - 1`.
 pub fn heap_nonzero(index_end: u64) {
-    HEAP_NONZERO.fetch_max(index_end, Relaxed);
+    if index_end > HEAP_NONZERO.load(Relaxed) {
+        HEAP_NONZERO.fetch_max(index_end, Relaxed);
+    }
 }
 
 type Provider = fn(&mut Vec<(String, u64)>);
