@@ -251,7 +251,7 @@ pub(super) fn abort_creation(sh: &Shadow, first: bool, ban: Option<super::bans::
     recent::note(plan.start, plan.end);
     let (lo, n) = plan.interior();
     if n > 0 {
-        unprotect(&[(lo, n)]);
+        sh.hold.release(|| unprotect(&[(lo, n)]));
     }
     if first {
         C_ABORTED.fetch_add(1, Relaxed);
@@ -336,7 +336,7 @@ pub(super) fn demote(sh: &Arc<Shadow>, cause: Cause, may_wait: bool) {
     // Before the pages open: a thread parked on one is answered after this and must be told to retry.
     recent::note(plan.start, plan.end);
     if n > 0 {
-        unprotect(&[(lo, n)]);
+        sh.hold.release(|| unprotect(&[(lo, n)]));
     }
     mark.phase(Phase::Unlist);
     let hard = abandoned || (plan.is_small() && cause == Cause::Straddle && super::life::straddled_twice(plan.start));
@@ -375,7 +375,7 @@ pub(super) fn demote(sh: &Arc<Shadow>, cause: Cause, may_wait: bool) {
 pub(super) fn finish_aborted(sh: &Arc<Shadow>) {
     let (lo, n) = sh.plan.interior();
     if n > 0 {
-        unprotect(&[(lo, n)]);
+        sh.hold.release(|| unprotect(&[(lo, n)]));
     }
     recent::note(sh.plan.start, sh.plan.end);
     forget(sh);
