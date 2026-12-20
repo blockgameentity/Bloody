@@ -43,6 +43,8 @@ use std::cell::Cell;
 mod addr;
 #[path = "stamp_witness_counts.rs"]
 mod counts;
+#[path = "stamp_witness_probe.rs"]
+mod probe;
 use counts::*;
 #[cfg(test)]
 pub(super) use counts::{N as COUNTERS, local_all, totals, totals_all};
@@ -168,6 +170,8 @@ pub(super) struct Scan {
     world: u64,
     /// `heap_transient::epoch()`, low 16 bits.
     heap: u32,
+    /// The table this scan reads was announced by the fill hook (`probe::census`; true when not asked).
+    filled: bool,
 }
 
 impl Scan {
@@ -179,7 +183,7 @@ impl Scan {
             && !crate::desc_trace::enabled()
             && !crate::phys::vram_tiles::coherent::observing();
         if !on {
-            return Scan { on: false, shared: false, indexed: false, refresh: false, frame: 0, world: 0, heap: 0 };
+            return Scan { on: false, shared: false, indexed: false, refresh: false, frame: 0, world: 0, heap: 0, filled: true };
         }
         let world = super::stamp_memo::gens_now();
         count(C_SCANS);
@@ -194,6 +198,16 @@ impl Scan {
             frame: crate::frame::current(),
             world,
             heap: super::heap_transient::epoch() & 0xffff,
+            filled: true,
+        }
+    }
+
+    /// `VICTORY_WITNESS_CENSUS=1`: counts whether the title's fill hook announced `table` (diagnostic, changes nothing).
+    #[inline]
+    pub(super) fn note_fill(&mut self, table: u64) {
+        if self.on && probe::census() {
+            self.filled = super::table_fill::fill_gen_at(table).is_some();
+            count(if self.filled { C_FILL_TABLES } else { C_NOFILL_TABLES });
         }
     }
 
@@ -261,6 +275,9 @@ impl Scan {
         }
         let Some(k) = self.key(slot) else {
             count(C_INDEXED);
+            if !self.filled {
+                count(C_NOFILL_INDEXED);
+            }
             return false;
         };
         let found = TABLE.with(|t| {
@@ -403,8 +420,19 @@ impl Scan {
             Ok(p) => p,
             Err(why) => {
                 count(C_REFUSED);
+                if matches!(why, super::stamp_memo::NoPeek::NoMemo) && words[2] >> 30 != 0 && probe::run_probe() {
+                    count(if probe::seen_again(digest(slot), self.frame) { C_RUN_REPEAT } else { C_RUN_SEEN });
+                }
                 count(match (why, words[2] >> 30) {
-                    (super::stamp_memo::NoPeek::Stale, _) => C_REFUSED_STALE,
+                    (super::stamp_memo::NoPeek::Stale(cause), _) => {
+                        count(match cause {
+                            super::stamp_memo::Stale::Frame => C_STALE_FRAME,
+                            super::stamp_memo::Stale::Unfixed => C_STALE_UNFIXED,
+                            super::stamp_memo::Stale::World => C_STALE_WORLD,
+                            super::stamp_memo::Stale::Other => C_STALE_OTHER,
+                        });
+                        C_REFUSED_STALE
+                    }
                     (_, 1) => C_NOMEMO_CONST,
                     (_, 2) => C_NOMEMO_PLACED,
                     // (Kind 0, or a kind the memo never holds.)

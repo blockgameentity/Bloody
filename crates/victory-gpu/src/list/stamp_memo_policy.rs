@@ -75,8 +75,22 @@ pub(in crate::list) struct Peek {
 pub(in crate::list) enum NoPeek {
     /// Not a record the memo holds (a run-stamped view, an entry the thread's memo evicted or never saw).
     NoMemo,
-    /// The memo has it, but of another frame, another generation, an old retire count, a freed entry or a missing buffer.
-    Stale,
+    /// The memo has it, but not in a state a later copy may rely on (why: [`Stale`]).
+    Stale(Stale),
+}
+
+/// What made a memo entry unusable for a slot witness (w219: `refused_stale` 5.47M of 25.06M refusals).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::list) enum Stale {
+    /// The entry is of another frame (a texture record: the first stamp of a frame touches the texture).
+    Frame,
+    /// The device address is not a fixed one (`gens == u64::MAX`: a tile-window or uncovered address, asked again on
+    /// every hit or proved under the tile map's generation only, `stamp_memo_address`).
+    Unfixed,
+    /// A fixed address asked at an older generation (a mirror or import retired or moved since).
+    World,
+    /// A texture key was retired, a table entry freed, or the buffer is missing.
+    Other,
 }
 
 /// This thread's memo entry of record `words`, if it is one a later copy of the stamped slot may be left alone for:
@@ -91,18 +105,21 @@ pub(in crate::list) fn peek(words: [u32; 3], frame: u64, world: u64) -> Result<P
     let m = super::MEMO.with(|t| t.borrow().as_ref().and_then(|t| t[s].iter().find(|m| m.words == key).copied()))
         .ok_or(NoPeek::NoMemo)?;
     // (A record with no texture key has no frame rule: the memo's hit checks none.)
-    if (m.keys[0] != 0 && m.frame != frame) || (m.target >= 0x10000 && m.gens != world) {
-        return Err(NoPeek::Stale);
+    if m.keys[0] != 0 && m.frame != frame {
+        return Err(NoPeek::Stale(Stale::Frame));
+    }
+    if m.target >= 0x10000 && m.gens != world {
+        return Err(NoPeek::Stale(if m.gens == u64::MAX { Stale::Unfixed } else { Stale::World }));
     }
     if m.keys.iter().zip(m.epochs).any(|(&k, e)| k != 0 && super::super::table_shared::key_epoch(k) != e) {
-        return Err(NoPeek::Stale);
+        return Err(NoPeek::Stale(Stale::Other));
     }
     if words[2] >> 30 == 0 && crate::descriptor::entry_frees(words[1]) != m.frees {
-        return Err(NoPeek::Stale);
+        return Err(NoPeek::Stale(Stale::Other));
     }
     let dev = if m.target < 0x10000 { 0 } else { m.dev };
     if super::super::stamp::missing_buffer(m.target, dev, m.size, m.tex) {
-        return Err(NoPeek::Stale);
+        return Err(NoPeek::Stale(Stale::Other));
     }
     Ok(Peek { keys: m.keys, epochs: m.epochs, volatile: m.volatile, frees: m.frees, dev, size: m.size, word6: m.word6 })
 }

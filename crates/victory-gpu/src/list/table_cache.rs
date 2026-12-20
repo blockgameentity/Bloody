@@ -307,7 +307,8 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
     );
     let prefetch = super::stamp_memo::prefetch::enabled() && reach.get() > 2;
     let ahead = super::stamp_memo::prefetch::AHEAD as u64;
-    let witness = super::stamp_witness::Scan::begin();
+    let mut witness = super::stamp_witness::Scan::begin();
+    witness.note_fill(table_host);
     let words_at = |j: u64| -> Option<[u32; 3]> {
         if j >= reach.get() {
             return None;

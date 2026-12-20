@@ -162,3 +162,60 @@ fn at_every_live_dispatch_every_named_table_was_stamped_as_it_is_without_the_swi
         assert!(seen[1].len() <= seen[0].len(), "round {round}");
     }
 }
+
+/// The batched counters add up to what a shared atomic would (threads, flush at 256) and cost less per table.
+#[test]
+fn batched_counters_total_exactly() {
+    let _serial = crate::test_serial::lock();
+    let (d0, _, f0) = counts();
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                for _ in 0..1000 {
+                    bump(0);
+                }
+                for _ in 0..300 {
+                    bump(1);
+                }
+                // Another thread's unflushed remainder is not in `counts()`: flush by hand for the sum.
+                let h = HERE.with(std::cell::Cell::get);
+                DEFERRED.fetch_add(u64::from(h[0]), Relaxed);
+                FORGOTTEN.fetch_add(u64::from(h[1]), Relaxed);
+                HERE.with(|c| c.set([0; 2]));
+            });
+        }
+    });
+    let (d1, _, f1) = counts();
+    assert_eq!((d1 - d0, f1 - f0), (4000, 1200));
+}
+
+/// ns per counted table: one shared atomic vs the batch, `THREADS` threads.
+#[test]
+#[ignore = "timing"]
+fn bench_owed_counters() {
+    const N: u64 = 2_000_000;
+    for threads in [1usize, 5] {
+        let time = |f: &(dyn Fn() + Sync)| {
+            let t = std::time::Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    s.spawn(f);
+                }
+            });
+            t.elapsed().as_nanos() as f64 / (N * threads as u64) as f64
+        };
+        for _ in 0..2 {
+            let shared = time(&|| {
+                for _ in 0..N {
+                    DEFERRED.fetch_add(1, Relaxed);
+                }
+            });
+            let batched = time(&|| {
+                for _ in 0..N {
+                    bump(0);
+                }
+            });
+            println!("owed counter, {threads} threads: shared atomic {shared:.1} ns, batched {batched:.1} ns");
+        }
+    }
+}
