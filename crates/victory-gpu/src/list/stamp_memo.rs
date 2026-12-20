@@ -208,6 +208,32 @@ fn l1_put(s: usize, memo: Memo) {
     });
 }
 
+/// A fixed record re-resolved at generation `g` (read before the resolve, so any table write after it
+/// leaves `g` behind for good: `gens_now` only grows) to `dev`/`size`. Same answer: only `gens` moves.
+/// Moved: the new answer is kept (L1 and shared level) where `Fill::keep` would keep it -- a host import
+/// covering the whole view, never a tile window (`is_window_bda`: promoted tiles come and go) -- and
+/// otherwise the record is marked unfixed. Before this a moved record kept its old address and
+/// generation and was resolved again on every hit.
+fn settle(s: usize, w: usize, m: &Memo, g: u64, dev: u64, size: u32) {
+    let same = dev == m.dev && size == m.size;
+    let fixed = same
+        || (dev != 0
+            && dev != m.target
+            && !crate::phys::vram_tiles::is_window_bda(dev)
+            && crate::resource::covered_device_address(m.target, u64::from(size.max(1))) == Some(dev));
+    let now = Memo { dev, size, gens: if fixed { g } else { u64::MAX }, ..*m };
+    MEMO.with(|t| {
+        if let Some(t) = t.borrow_mut().as_mut()
+            && t[s][w].words == m.words
+        {
+            t[s][w] = now;
+        }
+    });
+    if !same && shared::enabled() {
+        shared::put(&now);
+    }
+}
+
 /// The stamp of `words` into `slot` from this thread's memo, or `None` (the
 /// caller stamps the whole way and may keep the result with a [`Fill`]).
 pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Stamp> {
@@ -295,14 +321,8 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
         let dev = if raw == m.target && super::stamp::live_vulkan() { 0 } else { raw };
         // The tables moved: the range's room may have too (`stamp_room`).
         size = super::stamp_room::stamped_len(Some(m.target), dev, full);
-        if m.gens != u64::MAX && dev == m.dev && size == m.size {
-            MEMO.with(|t| {
-                if let Some(t) = t.borrow_mut().as_mut()
-                    && t[s][w].words == m.words
-                {
-                    t[s][w].gens = g;
-                }
-            });
+        if m.gens != u64::MAX {
+            settle(s, w, &m, g, dev, size);
         }
         dev
     };
