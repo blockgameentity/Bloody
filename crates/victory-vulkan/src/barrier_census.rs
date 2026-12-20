@@ -74,6 +74,32 @@ static CLAMP_PRE_NONE: AtomicU64 = AtomicU64::new(0);
 static CLAMP_POST: AtomicU64 = AtomicU64::new(0);
 static PASS_CLOSE: [AtomicU64; Close::COUNT] = [const { AtomicU64::new(0) }; Close::COUNT];
 static TS_MARKS: AtomicU64 = AtomicU64::new(0);
+static TITLE: [AtomicU64; Fate::COUNT] = [const { AtomicU64::new(0) }; Fate::COUNT];
+
+/// What became of a barrier command the title made (`Command::Barrier` of a stream being recorded).
+#[derive(Clone, Copy, Debug)]
+pub enum Fate {
+    /// Reached the recorder.
+    Seen = 0,
+    /// Left out by `VICTORY_BARRIER_RANGES`.
+    Ranges = 1,
+    /// Every entry left out by `VICTORY_BARRIER_ELIDE`.
+    Elided = 2,
+    /// Nothing had run since the last barrier: narrowed to nothing.
+    Narrowed = 3,
+    /// Handed to the pending set (it may still merge with its neighbours into one call).
+    Recorded = 4,
+}
+
+impl Fate {
+    const COUNT: usize = 5;
+    const NAMES: [&'static str; Self::COUNT] = ["seen", "ranges", "elided", "narrowed", "recorded"];
+}
+
+/// Counts what became of one title barrier command.
+pub fn title(fate: Fate) {
+    TITLE[fate as usize].fetch_add(1, Relaxed);
+}
 
 /// Why a render pass was ended early (and so reopened, with a layout round trip, later).
 #[derive(Clone, Copy, Debug)]
@@ -199,6 +225,10 @@ pub fn fields() -> Vec<(String, u64)> {
             }
         }
     }
+    for (i, name) in Fate::NAMES.iter().enumerate() {
+        out.push((format!("barrier_title_{name}"), TITLE[i].load(Relaxed)));
+    }
+    out.extend(crate::barrier_ranges::fields());
     out
 }
 

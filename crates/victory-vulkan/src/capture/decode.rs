@@ -338,7 +338,7 @@ pub fn decode(rec: &CmdRec, r: &dyn Resolve) -> R<Command> {
                 Some(r) => crate::indirect_clamp::precise::WriteSet::Known(r.iter().map(|&[a, b]| (a, b)).collect()),
             },
             args: args.map(|[a, b]| (a, b)),
-            args_in_uav: *args_in_uav,
+            access: None, args_in_uav: *args_in_uav,
         }),
         CmdRec::DispatchIndirect { buffer, offset } => {
             Command::DispatchIndirect { buffer: c.buffer(*buffer)?, offset: *offset }

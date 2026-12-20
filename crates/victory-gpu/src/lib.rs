@@ -84,6 +84,7 @@ mod bvh_audit;
 mod bvh_audit_table;
 mod placement_kernels;
 mod rtv_ranges;
+mod dispatch_access;
 mod dispatch_hint;
 mod uav_memory;
 mod devmem;

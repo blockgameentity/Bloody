@@ -827,9 +827,15 @@ impl Stream {
         let reopen_dispatch = dispatch_reopen_enabled();
         let mut desc_state = crate::descriptor::bound::CommandBindState::default();
         let mut nulls = crate::null_census::Census::new();
+        // `VICTORY_BARRIER_RANGES`: title barriers between dispatches whose buffer ranges do not conflict.
+        // Planned first: the elision below then sees the stream without them.
+        let ranged = crate::barrier_ranges::plan_for(&self.commands, crate::bisect::enabled);
         // `VICTORY_BARRIER_ELIDE=1`: title barriers an earlier one already provides.
-        let elide = crate::frame_graph::elide::enabled()
-            .then(|| crate::frame_graph::elide::plan_with(&self.commands, crate::bisect::enabled));
+        let elide = crate::frame_graph::elide::enabled().then(|| {
+            crate::frame_graph::elide::plan_with(&self.commands, |c, i| {
+                crate::bisect::enabled(c, i) && !ranged.as_ref().is_some_and(|r| r.drops(i))
+            })
+        });
         let mut elided: Vec<crate::command::Barrier>;
 
         let flush_copies = |commands: &CommandBuffer<'_>,
@@ -948,6 +954,11 @@ impl Stream {
                 flush_copies(commands, &mut run, &mut pending, &mut dirty);
             }
             if let Command::Barrier(barriers) = command {
+                crate::barrier_census::title(crate::barrier_census::Fate::Seen);
+                if ranged.as_ref().is_some_and(|r| r.drops(command_index)) {
+                    crate::barrier_census::title(crate::barrier_census::Fate::Ranges);
+                    continue;
+                }
                 let barriers = match elide.as_ref() {
                     Some(plan) if !plan.dropped.is_empty() => {
                         elided = plan.filter(command_index, barriers);
@@ -957,6 +968,7 @@ impl Stream {
                     _ => &barriers[..],
                 };
                 if barriers.is_empty() {
+                    crate::barrier_census::title(crate::barrier_census::Fate::Elided);
                     continue;
                 }
                 clamp.note_barriers(barriers);
@@ -981,6 +993,11 @@ impl Stream {
                     false,
                 );
                 clamp.note_recorded(&narrowed);
+                crate::barrier_census::title(if narrowed.is_empty() {
+                    crate::barrier_census::Fate::Narrowed
+                } else {
+                    crate::barrier_census::Fate::Recorded
+                });
                 pending.push(commands, narrowed, coalesce);
                 continue;
             }
