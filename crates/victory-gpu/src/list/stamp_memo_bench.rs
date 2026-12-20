@@ -23,13 +23,23 @@ const SCAN: u64 = 54;
 pub(super) const TEXTURES: u64 = 512;
 const FRAMES: usize = 4;
 
-pub(super) struct Slots(Vec<[u64; 4]>, u64);
+pub(super) struct Slots(Vec<[u64; 4]>, u64, usize);
+
+impl Drop for Slots {
+    fn drop(&mut self) {
+        if self.2 != 0 {
+            // SAFETY: low() owns this exact mapping until the bench finishes.
+            let rc = unsafe { libc::munmap(self.1 as *mut libc::c_void, self.2) };
+            debug_assert_eq!(rc, 0);
+        }
+    }
+}
 
 impl Slots {
     pub(super) fn new(n: usize) -> Self {
         let v = vec![[0u64; 4]; n + 1];
         let base = (v.as_ptr() as u64 + 31) & !31;
-        Slots(v, base)
+        Slots(v, base, 0)
     }
     /// At a fixed address below 2^40, as the title's transient page is (`table_fill` notes only those).
     pub(super) fn low(n: usize, at: u64) -> Self {
@@ -38,7 +48,7 @@ impl Slots {
             libc::mmap(at as *mut libc::c_void, n * 32, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE, -1, 0)
         };
         assert_eq!(p as u64, at);
-        Slots(Vec::new(), at)
+        Slots(Vec::new(), at, n * 32)
     }
     pub(super) fn at(&self, i: usize) -> u64 {
         self.1 + i as u64 * 32
