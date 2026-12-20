@@ -18,9 +18,13 @@ pub(super) enum Kind {
     Zero,
     None,
     Window,
+    /// `PROCMAP_QUERY` asks (the no-op and in-place-zero checks).
+    Probe,
+    /// `MADV_DONTNEED` standing in for a zero `mmap`.
+    ZeroInPlace,
 }
 
-const NAMES: [&str; 4] = ["map_shared", "map_zero", "map_none", "window"];
+const NAMES: [&str; 6] = ["map_shared", "map_zero", "map_none", "window", "probe", "zero_madvise"];
 
 struct Cells {
     calls: AtomicU64,
@@ -37,7 +41,7 @@ const NEW: Cells = Cells {
     over_5ms: AtomicU64::new(0),
     pages: AtomicU64::new(0),
 };
-static CELLS: [Cells; 4] = [NEW; 4];
+static CELLS: [Cells; 6] = [NEW; 6];
 
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

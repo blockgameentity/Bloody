@@ -275,45 +275,27 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
         numbers,
         &slices,
     );
-    let mut i = 0usize;
-    while i < addrs.len() {
-        let addr = addrs[i];
-        if addr.is_null() {
-            i += 1;
-            continue;
-        }
-        let base = addr as usize;
-        if let Some(first) = &slices[i] {
-            let mut run = 1usize;
-            while i + run < addrs.len() {
-                if addrs[i + run] as usize != base + run * PAGE {
-                    break;
-                }
-                let Some(next) = &slices[i + run] else {
-                    break;
-                };
-                if !Arc::ptr_eq(&first.backing, &next.backing) || next.index != first.index + run {
-                    break;
-                }
-                run += 1;
+    let order = super::map_runs::scatter_order(addrs);
+    let runs = super::map_runs::scatter_runs(addrs, &slices, order.as_deref());
+    super::map_runs::note_scatter(addrs, &slices, order.as_deref(), &runs);
+    // Entries whose map was skipped (the range showed that page already): not recorded again.
+    let mut unchanged: Vec<bool> = Vec::new();
+    for r in &runs {
+        let at = |j: usize| order.as_ref().map_or(r.pos + j, |o| o[r.pos + j]);
+        let base = addrs[at(0)] as usize;
+        if r.shared {
+            let first = slices[at(0)].as_ref().expect("a shared run starts at a page");
+            if super::map_runs::show(base, first, r.len) == super::map_runs::Applied::Noop {
+                unchanged.resize(addrs.len(), false);
+                (0..r.len).for_each(|j| unchanged[at(j)] = true);
             }
-            super::host::map_shared(base, run * PAGE, &first.backing, first.index * PAGE);
-            i += run;
         } else {
-            let mut run = 1usize;
-            while i + run < addrs.len()
-                && addrs[i + run] as usize == base + run * PAGE
-                && slices[i + run].is_none()
-            {
-                run += 1;
-            }
             // Match `map_contiguous_runs`: a zero entry unmaps the previous
             // physical page and replaces it with a fresh zeroed page.
-            super::host::map_zero(base, run * PAGE);
-            i += run;
+            super::map_runs::zero(base, r.len * PAGE, None);
         }
     }
-    super::alias::record_scatter(addrs, &slices);
+    super::alias::record_scatter(addrs, &slices, &unchanged);
     1
 }
 
@@ -322,8 +304,9 @@ fn map_contiguous_runs(base: usize, slices: &[Option<PageSlice>]) {
     while i < slices.len() {
         let Some(first) = &slices[i] else {
             let addr = base + i * PAGE;
+            let was_shown = super::alias::shows_any(addr, PAGE);
             super::alias::forget(addr, PAGE);
-            super::host::map_zero(addr, PAGE);
+            super::map_runs::zero(addr, PAGE, Some(was_shown));
             i += 1;
             continue;
         };
@@ -339,8 +322,9 @@ fn map_contiguous_runs(base: usize, slices: &[Option<PageSlice>]) {
             }
         }
         let addr = base + i * PAGE;
-        super::host::map_shared(addr, run * PAGE, &first.backing, first.index * PAGE);
-        super::alias::record(addr, first, run);
+        if super::map_runs::show(addr, first, run) != super::map_runs::Applied::Noop {
+            super::alias::record(addr, first, run);
+        }
         i += run;
     }
 }

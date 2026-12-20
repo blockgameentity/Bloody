@@ -29,6 +29,14 @@ struct Run {
     pages: usize,
 }
 
+/// How a range relates to the pages a map would show there ([`relation`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Relation {
+    Same,
+    Other,
+    Nothing,
+}
+
 /// Which physical page is shown where, both ways.
 #[derive(Default)]
 struct Books {
@@ -311,6 +319,24 @@ impl Books {
             index: run.first.index + k,
         })
     }
+
+    /// How `pages` pages of `first`'s backing from `first.index` relate to what `[start, ...)` shows
+    /// now: the same pages, something else (any page there, or a part of the range), nothing.
+    /// Runs are disjoint and a map joins the runs it continues, so a range that shows exactly these
+    /// pages lies inside one run; a range the runs show in two pieces reads as `Other` (a skip missed,
+    /// never a wrong one).
+    fn relation(&self, start: usize, first: &PageSlice, pages: usize) -> Relation {
+        let end = start + pages * PAGE;
+        let Some((&s, run)) = self.views.range(..end).next_back() else { return Relation::Nothing };
+        if s + run.pages * PAGE <= start {
+            return Relation::Nothing;
+        }
+        let same = s <= start
+            && end <= s + run.pages * PAGE
+            && Arc::ptr_eq(&run.first.backing, &first.backing)
+            && run.first.index + (start - s) / PAGE == first.index;
+        if same { Relation::Same } else { Relation::Other }
+    }
 }
 
 /// Notes that `pages` pages from `first` on are now shown at `start`, and
@@ -325,12 +351,15 @@ pub(super) fn record(start: usize, first: &PageSlice, pages: usize) {
 }
 
 /// Batched version of [`record`] for `XMemMapPhysicalPagesScatter`: takes the
-/// books lock once across all scattered pages.
-pub(super) fn record_scatter(addrs: &[*mut c_void], slices: &[Option<PageSlice>]) {
+/// books lock once across all scattered pages. `unchanged[i]` (may be shorter than `addrs`): the
+/// map of entry `i` was skipped because the range showed exactly that page already
+/// (`map_runs::show`): the books and the GPU side keep what they have.
+pub(super) fn record_scatter(addrs: &[*mut c_void], slices: &[Option<PageSlice>], unchanged: &[bool]) {
+    let same = |i: usize| unchanged.get(i).copied().unwrap_or(false);
     {
         let mut books = books();
-        for (&addr, slice) in addrs.iter().zip(slices) {
-            if addr.is_null() {
+        for (i, (&addr, slice)) in addrs.iter().zip(slices).enumerate() {
+            if addr.is_null() || same(i) {
                 continue;
             }
             let start = addr as usize;
@@ -340,11 +369,22 @@ pub(super) fn record_scatter(addrs: &[*mut c_void], slices: &[Option<PageSlice>]
             }
         }
     }
-    for &addr in addrs {
-        if !addr.is_null() {
+    for (i, &addr) in addrs.iter().enumerate() {
+        if !addr.is_null() && !same(i) {
             victory_gpu::remap::memory_remapped(addr as u64, PAGE as u64);
         }
     }
+}
+
+/// What the books say `[start, start + pages * PAGE)` shows relative to `first`'s pages.
+pub(super) fn relation(start: usize, first: &PageSlice, pages: usize) -> Relation {
+    books_read().relation(start, first, pages)
+}
+
+/// Whether the books show any physical page in `[start, start + len)`.
+pub(super) fn shows_any(start: usize, len: usize) -> bool {
+    let b = books_read();
+    b.views.range(..start + len).next_back().is_some_and(|(&s, run)| s + run.pages * PAGE > start)
 }
 
 /// Notes that nothing physical is shown at `[start, start + len)` any more.
