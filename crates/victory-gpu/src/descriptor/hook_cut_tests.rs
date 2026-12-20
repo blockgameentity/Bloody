@@ -55,3 +55,26 @@ fn only_table_entry_records_reach_the_prep_queue() {
     assert!(!names_table_entry(base + 32), "a constant buffer view is named whole");
     assert!(!names_table_entry(base + 64), "zero memory names nothing");
 }
+
+/// A view of a resource keeps its record words from the memo until the resource is released, then the
+/// words are the table's new ones, as without the memo.
+#[test]
+fn an_entry_view_memo_follows_the_release_of_its_resource() {
+    let _serial = crate::test_serial::lock();
+    let buf = crate::resource::test_buffer(0x1000) as usize;
+    let view = View::Shader(buf, None);
+    let first = words_for(view.clone());
+    for _ in 0..3 {
+        assert_eq!(words_for(view.clone()), first, "a repeat names the same entry");
+    }
+    assert_eq!(entry_cache::get(&view), Some(first), "the memo holds it");
+    let other = View::Unordered(buf, 0, None);
+    let second = words_for(other.clone());
+    assert_ne!(second[0], first[0], "another view is another entry");
+    forget(buf);
+    assert_eq!(entry_cache::get(&view), None, "released: the memo does not answer");
+    let again = words_for(view.clone());
+    assert_ne!(again, first, "the entry has a new generation or place");
+    assert_eq!(super::view_at(again[0], again[1]), Some(view.clone()));
+    assert_eq!(super::view_at(first[0], first[1]).filter(|v| *v == view), None, "the old words are stale");
+}

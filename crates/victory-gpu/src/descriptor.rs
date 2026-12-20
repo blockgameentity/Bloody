@@ -45,6 +45,7 @@ pub(crate) fn waited(which: usize, started: std::time::Instant) -> u64 {
 
 pub(crate) mod batch;
 mod shape_cache;
+mod entry_cache;
 #[cfg(test)]
 mod hooks_bench;
 #[cfg(test)]
@@ -677,6 +678,26 @@ fn words_for(view: View) -> [u32; 2] {
             }
             _ => {}
         }
+    }
+    if entry_cache::enabled() && entry_cache::eligible(&view) {
+        if let Some(words) = entry_cache::get(&view) {
+            return words;
+        }
+        // The count of frees is read under the lock that frees take alone, so it matches the words.
+        let (words, frees) = {
+            let views = views_read();
+            match views.entry_of(&view) {
+                Some(words) => (words, entry_frees(words[0])),
+                None => {
+                    drop(views);
+                    let mut views = views_write();
+                    let words = views.entry(view.clone());
+                    (words, entry_frees(words[0]))
+                }
+            }
+        };
+        entry_cache::put(view, words, frees);
+        return words;
     }
     // A view written before keeps its entry and generation.
     if let Some(words) = views_read().entry_of(&view) {
