@@ -158,11 +158,12 @@ fn write_files(
     }
     if let [after, before, ..] = entries
         && before.name == "rt0-before"
+        && let Some(fmt) = after.fmt
     {
         match bytes.range(after.offset, before.offset + before.bytes - after.offset) {
             Ok(both) => {
                 let data = |e: &Entry| &both[(e.offset - after.offset) as usize..][..e.bytes as usize];
-                let delta = attachment::changes(data(after), data(before), after.width as usize, after.fmt.bytes());
+                let delta = attachment::changes(data(after), data(before), after.width as usize, fmt.bytes());
                 let bounds = delta.bounds.map_or_else(|| "none".into(), |[x, y, r, b]| format!("{x},{y}..{r},{b}"));
                 index.push_str(&format!(
                     "RT0 pair {seq:03} changed_pixels={} max_changed_in_row={} bounds={bounds} changed_to_zero={}\n",
@@ -197,19 +198,21 @@ fn write_files(
 /// One image's raw, cells and PNG files; its index lines. The PNG's pixel buffers are dropped on return.
 fn write_image(base: &std::path::Path, label: &str, frame: u64, e: &Entry, bytes: &[u8], cell: usize) -> (String, bool) {
     let (w, h) = (e.width as usize, e.height as usize);
-    // A multi-slice entry: the png and the cells show slice 0, `.slices.txt` lists every slice.
-    if e.depth > 1 {
-        let _ = std::fs::write(base.with_extension("slices.txt"), super::layout::slice_summary(e.fmt, bytes, e.width, e.height, e.depth));
-    }
-    let title = format!("{label} frame {frame} {}\n{}", e.name, e.desc);
     let _ = std::fs::write(base.with_extension("raw"), bytes);
-    let _ = std::fs::write(base.with_extension("cells.txt"), texels::report(&title, e.fmt, bytes, w, h, cell));
-    let k = (320 / w.max(1)).clamp(1, 32);
-    let (px, pw, ph) = texels::enlarge(&texels::rgba(e.fmt, bytes, w, h), w, h, k);
-    let _ = std::fs::write(base.with_extension("png"), victory_vulkan::png::rgba_png(pw as u32, ph as u32, &px));
     let content = texels::content_line(bytes);
     let empty = content.contains("EMPTY");
-    (format!("{label} frame={frame} {} {} -> {}\n  {}\n{content}", e.name, super::layout::size_token(e.width, e.height, e.depth), base.display(), e.desc), empty)
+    let index = format!("{label} frame={frame} {} {} -> {}\n  {}\n{content}", e.name, super::layout::size_token(e.width, e.height, e.depth), base.display(), e.desc);
+    let Some(fmt) = e.fmt else { return (index, empty) };
+    // A multi-slice entry: the png and the cells show slice 0, `.slices.txt` lists every slice.
+    if e.depth > 1 {
+        let _ = std::fs::write(base.with_extension("slices.txt"), super::layout::slice_summary(fmt, bytes, e.width, e.height, e.depth));
+    }
+    let title = format!("{label} frame {frame} {}\n{}", e.name, e.desc);
+    let _ = std::fs::write(base.with_extension("cells.txt"), texels::report(&title, fmt, bytes, w, h, cell));
+    let k = (320 / w.max(1)).clamp(1, 32);
+    let (px, pw, ph) = texels::enlarge(&texels::rgba(fmt, bytes, w, h), w, h, k);
+    let _ = std::fs::write(base.with_extension("png"), victory_vulkan::png::rgba_png(pw as u32, ph as u32, &px));
+    (index, empty)
 }
 
 #[cfg(test)]
@@ -223,7 +226,7 @@ mod tests {
             height: h,
             depth: 1,
             stencil: false,
-            fmt: texels::classify(37).unwrap(),
+            fmt: texels::classify(37),
             image: (0, 37),
             offset,
             bytes: u64::from(w) * u64::from(h) * 4,

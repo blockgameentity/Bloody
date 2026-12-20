@@ -73,7 +73,7 @@ pub(super) fn image_entries(
         height: info.height,
         depth: slices,
         stencil: false,
-        fmt,
+        fmt: Some(fmt),
         image: (info.raw, info.bits),
         offset,
         bytes,
@@ -90,7 +90,7 @@ pub(super) fn image_entries(
             height: info.height,
             depth: 1,
             stencil: true,
-            fmt: sfmt,
+            fmt: Some(sfmt),
             image: (info.raw, info.bits),
             offset,
             bytes: sbytes,
@@ -100,10 +100,29 @@ pub(super) fn image_entries(
     out
 }
 
+/// BC6H uses 16 bytes per 4x4 block, including partial edge blocks.
+/// Keep the original format and texel extent for Vulkan and for the CPU sampler.
+fn bc6h_entry(name: String, desc: String, info: &ImageInfo, total: &mut u64, cap: u64) -> Option<Entry> {
+    if info.depth != 1 || info.width == 0 || info.height == 0 {
+        return None;
+    }
+    let blocks = u64::from(info.width.div_ceil(4)) * u64::from(info.height.div_ceil(4));
+    let bytes = blocks.checked_mul(16)?;
+    if bytes > cap {
+        return None;
+    }
+    let offset = total.checked_next_multiple_of(16)?;
+    *total = offset.checked_add(bytes)?;
+    Some(Entry {
+        name, desc, width: info.width, height: info.height, depth: 1, stencil: false,
+        fmt: None, image: (info.raw, info.bits), offset, bytes,
+    })
+}
+
 /// The copy that fills `e` into `buffer`.
 pub(super) fn copy_of(e: &Entry, buffer: ash::vk::Buffer) -> ImageToBuffer {
     let copy = ImageToBuffer::rect(handles::image(e.image.0), handles::format(e.image.1), (e.width, e.height), buffer, e.offset)
-        .row_length(e.width)
+        .row_length(if e.fmt.is_none() { 0 } else { e.width })
         .slices(e.depth);
     if e.stencil { copy.stencil_aspect() } else { copy }
 }
@@ -205,16 +224,18 @@ fn snapshot(cfg: &Config, this: This, compute: bool, push: fn(This, Command), la
                 skipped.push(format!("r{root}s{slot}: no GPU image (key {:#x})", v.key));
                 continue;
             };
-            let Some(fmt) = texels::classify(info.bits) else {
-                skipped.push(format!("r{root}s{slot}: format {} not readable", info.bits));
-                continue;
-            };
             if !seen.insert((info.raw, v.view_fmt)) {
                 continue;
             }
             let name = want.name(&format!("r{root}s{slot}-{}", if v.uav { "uav" } else { "srv" }));
             let desc = format!("table+{:#x} {}", slot * 32, v.describe());
-            entries.extend(image_entries(&name, &desc, &info, fmt, &mut total, switches, MAX_IMAGE_BYTES));
+            if info.bits == 143 && v.view_fmt == 95 && !v.uav {
+                entries.extend(bc6h_entry(name, desc, &info, &mut total, MAX_IMAGE_BYTES));
+            } else if let Some(fmt) = texels::classify(info.bits) {
+                entries.extend(image_entries(&name, &desc, &info, fmt, &mut total, switches, MAX_IMAGE_BYTES));
+            } else {
+                skipped.push(format!("r{root}s{slot}: format {} not readable", info.bits));
+            }
         }
     }
     if entries.is_empty() {
@@ -299,6 +320,18 @@ mod tests {
     use ash::vk::{self, Handle};
 
     #[test]
+    fn bc6h_stages_whole_blocks_with_a_tight_texel_extent() {
+        let mut total = 3;
+        let image = info(143, 5, 9, 1);
+        assert!(bc6h_entry("a".into(), "d".into(), &image, &mut total, 95).is_none());
+        assert_eq!(total, 3);
+        let e = bc6h_entry("a".into(), "d".into(), &image, &mut total, 96).unwrap();
+        assert_eq!((e.offset, e.bytes, total), (16, 96, 112));
+        let copy = copy_of(&e, vk::Buffer::from_raw(1));
+        assert_eq!((copy.extent, copy.row_length), ((5, 9), 0));
+    }
+
+    #[test]
     fn producer_sweep_stops_before_neighboring_tables() {
         assert_eq!(scan_slots(16384, Some(18)), 18);
         assert_eq!(scan_slots(63, Some(18)), 1);
@@ -333,7 +366,7 @@ mod tests {
         let e = image_entries("r0s54-srv", "d", &info(130, 2560, 1440, 1), fmt, &mut total, (true, true), MAX_IMAGE_BYTES);
         assert_eq!(e.len(), 2);
         assert_eq!((e[0].name.as_str(), e[0].bytes, e[0].stencil), ("r0s54-srv", 2560 * 1440 * 4, false));
-        assert_eq!((e[1].name.as_str(), e[1].bytes, e[1].stencil, e[1].fmt.bytes()), ("r0s54-srv-stencil", 2560 * 1440, true, 1));
+        assert_eq!((e[1].name.as_str(), e[1].bytes, e[1].stencil, e[1].fmt.unwrap().bytes()), ("r0s54-srv-stencil", 2560 * 1440, true, 1));
         assert_eq!(e[1].offset, (2560u64 * 1440 * 4).next_multiple_of(16));
         let copy = copy_of(&e[1], vk::Buffer::from_raw(9));
         assert!(copy.stencil && region_aspect(&copy) == vk::ImageAspectFlags::STENCIL);

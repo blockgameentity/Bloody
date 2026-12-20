@@ -176,7 +176,8 @@ struct Entry {
     depth: u32,
     /// The stencil aspect of the image (R8_UINT), not its depth or colour.
     stencil: bool,
-    fmt: texels::Fmt,
+    /// None for raw block-compressed dumps without a per-texel preview.
+    fmt: Option<texels::Fmt>,
     /// `(raw image, vk format number)`.
     image: (u64, i32),
     offset: u64,

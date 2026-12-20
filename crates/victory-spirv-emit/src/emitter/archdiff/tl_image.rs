@@ -89,6 +89,7 @@ impl Img {
     pub(super) fn channels(&self) -> usize {
         match self.vkfmt {
             16 | 77 | 83 | 101 => 2,
+            143 => 3,
             37 | 41 | 43 | 44 | 50 | 64 | 97 | 109 => 4,
             _ => 1,
         }
@@ -113,6 +114,16 @@ impl Img {
 
     /// [`Self::texel`] of slice `z` of a 3D image (`None` past the slices the dump holds).
     pub(super) fn texel_z(&self, x: u32, y: u32, z: u32) -> Option<[u32; 4]> {
+        if self.vkfmt == 143 && self.view_dxgi == 95 {
+            if z != 0 || x >= self.w || y >= self.h {
+                return None;
+            }
+            let block = u64::from(y / 4) * u64::from(self.w.div_ceil(4)) + u64::from(x / 4);
+            let start = usize::try_from(block).ok()?.checked_mul(16)?;
+            let bytes = self.data.get(start..)?.get(..16)?;
+            let pixels = victory_formats::bcn::decode_block(95, bytes).ok()?;
+            return Some(pixels[((y % 4) * 4 + x % 4) as usize].map(f32::to_bits));
+        }
         let bpp = self.bpp()?;
         let at = ((z as usize * self.h as usize + y as usize) * self.w as usize + x as usize) * bpp;
         let b = self.data.get(at..at + bpp)?;
@@ -412,4 +423,18 @@ fn rg16_unorm_keeps_both_channels_and_texel_stride() {
     assert_eq!(img.channels(), 2);
     assert_eq!(img.texel(0, 0).unwrap().map(f32::from_bits), [0., 1., 0., 1.]);
     assert_eq!(img.texel(1, 0).unwrap().map(f32::from_bits), [32768. / 65535., 4660. / 65535., 0., 1.]);
+}
+
+#[test]
+fn bc6h_uses_block_rows_and_refuses_missing_or_reserved_blocks() {
+    // 5x5 spans four blocks. Only the bottom-right block is valid.
+    let mut bytes = vec![255; 64];
+    bytes[48..].fill(0);
+    let mut img = Img::flat(5, 5, 143, 95, bytes);
+    assert_eq!(img.texel(4, 4).unwrap().map(f32::from_bits), [0., 0., 0., 1.]);
+    assert_eq!(img.texel(0, 4), None);
+    assert_eq!(img.texel(5, 4), None);
+    assert_eq!(img.texel_z(4, 4, 1), None);
+    img.data.pop();
+    assert_eq!(img.texel(4, 4), None);
 }
