@@ -58,6 +58,7 @@ mod stage;
 mod texels;
 mod views;
 mod write;
+mod writers;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -340,6 +341,7 @@ fn skip_note(label: &str, skipped: &[String]) {
 /// `streams` went out as `value` on a lane: their tagged copies are due once it completes.
 pub(crate) fn issued_on(compute: bool, value: u64, streams: &[Stream]) {
     coverage::issued(compute, value, streams);
+    writers::issued(streams);
     if !enabled() {
         return;
     }

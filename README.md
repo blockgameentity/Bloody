@@ -60,9 +60,10 @@ for the picture).
 ![The intro cutscene at night: two lit characters with raised hands; her hair is a flat yellow-olive](docs/status/p4-hair-night-street.jpg)
 
 *The presented frame at 64 s. Skin, cloth, the cap, the beard, the street lamp, bokeh and the chromatic vignette are
-lit and resolved. **Her hair is wrong**: flat yellow-olive instead of brown. The hair lighting reads its mask from an
-R8 2560x1440 render-target texture (`table0+0x1400`, title memory `0x70fcfb0000`) that no pass of the frame writes in
-our tracking (`gpu_written=false`), so it samples a texture made from title memory, all zero. Its writer is not found yet.*
+lit and resolved. **Her hair is wrong**: flat yellow-olive instead of brown. The hair shader reads a 2560×1440 R8
+render target at `table0+0x1400`. All 3,686,400 texels were zero in the p3 capture. The old dump always printed
+`gpu_written=false` for committed images, so that flag could not establish whether the texture had a writer.
+The cause of the colour difference remains open.*
 
 - **Stability**: no Xid, no device loss, no GPU timeline freeze in the last 14 loads. The guest crash in
   `vcruntime140.dll` (a double release of shadow trap counts) is fixed (`VICTORY_SHADOW_TRAP_ONCE`); 1 load in the

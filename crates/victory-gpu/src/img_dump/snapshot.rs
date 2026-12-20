@@ -186,7 +186,10 @@ fn snapshot(cfg: &Config, this: This, compute: bool, push: fn(This, Command), la
     let switches = (layout::slices_wanted(), layout::stencil_wanted());
     for &(root, table) in &tables {
         let Some(end) = crate::resource::readable_end(table) else { continue };
-        for slot in 0..(end.saturating_sub(table) / 32).min(MAX_TABLE_SLOTS) {
+        // An automatic sweep can otherwise copy UAVs from the next table and
+        // exhaust the round before the consumer. Explicit specs stay readable.
+        let count = is_after.then(|| crate::list::count_at(table)).flatten();
+        for slot in 0..scan_slots(end.saturating_sub(table), count) {
             if !want.slot(cfg, slot) {
                 continue;
             }
@@ -281,6 +284,11 @@ fn snapshot(cfg: &Config, this: This, compute: bool, push: fn(This, Command), la
     }
 }
 
+fn scan_slots(readable: u64, count: Option<u64>) -> u64 {
+    let bound = count.filter(|&n| n > 0).unwrap_or(MAX_TABLE_SLOTS);
+    (readable / 32).min(MAX_TABLE_SLOTS).min(bound)
+}
+
 fn cfg_needs_tables(cfg: &Config, hit: &[usize]) -> bool {
     hit.iter().any(|&i| cfg.specs[i].slots.as_ref().is_none_or(|s| s.iter().any(|&v| v < MAX_TABLE_SLOTS)))
 }
@@ -289,6 +297,14 @@ fn cfg_needs_tables(cfg: &Config, hit: &[usize]) -> bool {
 mod tests {
     use super::*;
     use ash::vk::{self, Handle};
+
+    #[test]
+    fn producer_sweep_stops_before_neighboring_tables() {
+        assert_eq!(scan_slots(16384, Some(18)), 18);
+        assert_eq!(scan_slots(63, Some(18)), 1);
+        assert_eq!(scan_slots(16384, None), MAX_TABLE_SLOTS);
+        assert_eq!(scan_slots(16384, Some(0)), MAX_TABLE_SLOTS);
+    }
 
     fn info(bits: i32, w: u32, h: u32, depth: u32) -> ImageInfo {
         ImageInfo { raw: 0x77, bits, width: w, height: h, mips: 1, layers: 1, depth }

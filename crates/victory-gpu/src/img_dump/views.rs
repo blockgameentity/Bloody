@@ -137,7 +137,7 @@ pub(crate) fn image_view(at: u64) -> Option<ImageView> {
                 mem: ptr as u64,
                 key: r,
                 aliased: false,
-                gpu_written: false,
+                gpu_written: crate::hazard::gpu_written(r),
                 image: uav_twin_or(uav, r, d.map_or(0, |d| d[0]), crate::target::info_of_key(r)),
                 enc,
             })
@@ -176,6 +176,7 @@ impl ImageView {
         match &self.image {
             Some(i) => {
                 let _ = write!(s, " vk_image={:#x} vkfmt={} {}x{} mips={} layers={}", i.raw, i.bits, i.width, i.height, i.mips, i.layers);
+                super::writers::describe(i.raw, &mut s);
             }
             None => s.push_str(" vk_image=none"),
         }
