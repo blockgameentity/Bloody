@@ -160,6 +160,20 @@ pub(super) fn enable_on_this_thread() {
     ON.with(|c| c.set(true));
 }
 
+/// While alive, this thread's promotion uploads are pipelined too (a `keep_whole` job thread; `VICTORY_KEEP_WHOLE_ASYNC`).
+pub(super) struct PipeScope(bool);
+
+/// `None` when the pipe is switched off (`VICTORY_TILE_PIPE=0`).
+pub(super) fn scoped() -> Option<PipeScope> {
+    switch_on().then(|| PipeScope(ON.with(|c| c.replace(true))))
+}
+
+impl Drop for PipeScope {
+    fn drop(&mut self) {
+        ON.with(|c| c.set(self.0));
+    }
+}
+
 /// Whether this thread's promotion uploads are pipelined.
 pub(super) fn active() -> bool {
     switch_on() && ON.with(Cell::get)

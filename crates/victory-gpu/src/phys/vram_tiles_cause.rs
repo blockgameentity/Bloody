@@ -22,6 +22,7 @@ use super::REG;
 /// Whether a page of `[start, start + len)` is banned from tiles for good (a texture's source memory, a
 /// descriptor table: `exclude_host_range`). A shadow never covers one.
 pub(crate) fn range_excluded(start: u64, len: u64) -> bool {
+    let _tag = super::reglock::tag(super::reglock::Site::Cause);
     let (lo, hi) = (start & !(GRANULE - 1), start.saturating_add(len).saturating_add(GRANULE - 1) & !(GRANULE - 1));
     let reg = REG.lock();
     (lo / GRANULE..hi / GRANULE).any(|g| {
@@ -44,6 +45,7 @@ fn struck_only() -> bool {
 /// cooling only because a mixed view demoted it (counted as hostile when `VICTORY_VRAM_SHADOW_SCREEN_STRUCK=0`). A granule
 /// counts once. A shadow screen (`vram_shadow/screen.rs`) refuses a range with too many hostile.
 pub(crate) fn cpu_census(start: u64, len: u64) -> (u64, u64, u64, u64) {
+    let _tag = super::reglock::tag(super::reglock::Site::Cause);
     let lo = start & !(GRANULE - 1);
     let hi = start.saturating_add(len).saturating_add(GRANULE - 1) & !(GRANULE - 1);
     let now = crate::frame::current();
@@ -89,6 +91,7 @@ pub(super) enum Cause {
 
 /// The cause of every uncovered page of `[start, start + len)` folded into one.
 pub(super) fn of_view(start: u64, len: u64) -> Cause {
+    let _tag = super::reglock::tag(super::reglock::Site::Cause);
     let lo = start & !(GRANULE - 1);
     let hi = start.saturating_add(len).saturating_add(GRANULE - 1) & !(GRANULE - 1);
     let now = crate::frame::current();

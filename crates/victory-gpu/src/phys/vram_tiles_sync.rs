@@ -22,6 +22,7 @@ use super::{
 };
 
 pub(super) fn on_remapped(start: u64, len: u64) {
+    let _tag = super::reglock::tag(super::reglock::Site::Remap);
     let fast = fast::fast_enabled();
     if fast {
         fast::bump_skip_epoch();
@@ -131,6 +132,7 @@ pub(super) fn on_remapped(start: u64, len: u64) {
 }
 
 pub(super) fn on_backing_written(backing: u64, offset: u64, len: u64) {
+    let _tag = super::reglock::tag(super::reglock::Site::BackingWrite);
     if !enabled() || LIVE.load(Relaxed) == 0 {
         return;
     }
@@ -254,6 +256,7 @@ pub(super) fn prepare_cpu_read(start: u64, len: u64) {
 }
 
 fn snapshot_batch(start: u64, len: u64) -> bool {
+    let _tag = super::reglock::tag(super::reglock::Site::Snapshot);
     let keys: Vec<_> = {
         let reg = REG.lock();
         reg.prot_none_keys_in(start, len)
@@ -362,6 +365,7 @@ fn read_tiles_batched(keys: Vec<(PageKey, Arc<TileState>, u32)>) -> Read {
 }
 
 pub(super) fn exclude_host_range(start: u64, len: u64) {
+    let _tag = super::reglock::tag(super::reglock::Site::Exclude);
     if fast::fast_enabled() {
         fast::bump_skip_epoch();
     }
@@ -373,6 +377,7 @@ pub(super) fn exclude_host_range(start: u64, len: u64) {
 
 /// Demotes any live or pending tiles overlapping a newly-marked GPU-written VA range.
 pub(super) fn demote_written_range(start: u64, len: u64) -> u64 {
+    let _tag = super::reglock::tag(super::reglock::Site::Demote);
     let live_keys = REG.lock().live_keys_in_va_range(start, len);
     demote_written_keys(&live_keys)
 }
@@ -390,6 +395,7 @@ pub(super) fn demote_written_keys(keys: &[PageKey]) -> u64 {
 /// Demotes live tiles inside `[start, start + len)` with cooldown without permanently excluding
 /// the VA range or permanently host-banning pure-GPU tiles when a boundary page is cooling.
 pub(super) fn demote_mixed_range(start: u64, len: u64, hold: Option<u64>) -> usize {
+    let _tag = super::reglock::tag(super::reglock::Site::Demote);
     if fast::fast_enabled() {
         fast::bump_skip_epoch();
     }
@@ -403,6 +409,7 @@ pub(super) fn demote_mixed_range(start: u64, len: u64, hold: Option<u64>) -> usi
 }
 
 pub(super) fn evict_writable_keys(keys: &[PageKey]) -> usize {
+    let _tag = super::reglock::tag(super::reglock::Site::Demote);
     demote_keys_batch(keys, DemotePolicy::NoBan)
 }
 

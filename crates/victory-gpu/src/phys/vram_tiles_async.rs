@@ -397,6 +397,7 @@ pub(super) fn request(address: u64, span: u64) {
 }
 
 fn worker() {
+    super::kw::mark_worker();
     super::pipe::enable_on_this_thread();
     if super::phase::fence_poll() {
         victory_vulkan::sparse_window::slabs::relax_fence_wait(true);

@@ -39,15 +39,33 @@ pub(super) enum Site {
     KeepWhole,
     /// The placement census classifier (`uncovered_reason_at`).
     Census,
+    /// A title thread inside `on_remapped` (every `XMemMapPhysicalPages` remap).
+    Remap,
+    /// `on_backing_written`: a write through a backing (`pwrite`) that may overlap a tile.
+    BackingWrite,
+    /// `exclude_host_range` (descriptor tables, texture sources).
+    Exclude,
+    /// Demotions asked from a title or heap-scan thread (`demote_*`, `evict_writable_keys`, host imports).
+    Demote,
+    /// The CPU-census / exclusion queries (`range_excluded`, `cpu_census`, `cause::of_view`).
+    Cause,
+    /// CPU reads of a `PROT_NONE` tile (`snapshot_batch`) and the texture hygiene queries.
+    Snapshot,
     Other,
 }
 
-const SITES: [(Site, &str); 6] = [
+const SITES: [(Site, &str); 12] = [
     (Site::Promoter, "promoter"),
     (Site::Finish, "finish"),
     (Site::Fault, "fault"),
     (Site::KeepWhole, "keep_whole"),
     (Site::Census, "census"),
+    (Site::Remap, "remap"),
+    (Site::BackingWrite, "backing_write"),
+    (Site::Exclude, "exclude"),
+    (Site::Demote, "demote"),
+    (Site::Cause, "cause"),
+    (Site::Snapshot, "snapshot"),
     (Site::Other, "other"),
 ];
 
@@ -71,7 +89,7 @@ struct Stats {
     batch_over_20ms: AtomicU64,
 }
 
-static STATS: [Stats; 6] = [const { Stats::new() }; 6];
+static STATS: [Stats; 12] = [const { Stats::new() }; 12];
 
 impl Stats {
     const fn new() -> Self {
@@ -122,7 +140,7 @@ pub(super) fn current() -> Site {
 /// Tags the operation running on this thread until the guard drops (nested scopes keep the outer tag), and clocks it.
 pub(super) struct Scope {
     prev: Option<Site>,
-    own: Option<(Site, Instant)>,
+    own: Option<(Site, Option<Instant>)>,
 }
 
 /// Charges every `REG` acquisition of this thread to `site` until the returned guard drops. A thread that is already
@@ -136,13 +154,28 @@ pub(super) fn scope(site: Site) -> Scope {
         return Scope { prev, own: None };
     }
     SCOPED.with(|s| s.set(Some(site)));
-    Scope { prev, own: Some((site, Instant::now())) }
+    Scope { prev, own: Some((site, Some(Instant::now()))) }
+}
+
+/// [`scope`] without the operation clock (no `Instant`, no shared counters on drop): for call sites that run
+/// hundreds of thousands of times a run and only need their `REG` waits and holds named.
+pub(super) fn tag(site: Site) -> Scope {
+    if !stats_on() {
+        return Scope { prev: None, own: None };
+    }
+    let prev = SCOPED.with(Cell::get);
+    if prev.is_some() || site_of_thread() != Site::Other {
+        return Scope { prev, own: None };
+    }
+    SCOPED.with(|s| s.set(Some(site)));
+    Scope { prev, own: Some((site, None)) }
 }
 
 impl Drop for Scope {
     fn drop(&mut self) {
         if let Some((site, t)) = self.own {
             SCOPED.with(|s| s.set(self.prev));
+            let Some(t) = t else { return };
             let us = t.elapsed().as_micros() as u64;
             let st = &STATS[site as usize];
             st.ops.fetch_add(1, Relaxed);

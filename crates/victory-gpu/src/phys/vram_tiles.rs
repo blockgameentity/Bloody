@@ -23,10 +23,8 @@ mod evict;
 mod fast;
 #[path = "vram_tiles_upload.rs"]
 mod upload;
-#[path = "vram_tiles_pin.rs"]
-mod pin;
-#[path = "vram_tiles_punch.rs"]
-mod punch;
+#[path = "vram_tiles_pin.rs"] mod pin;
+#[path = "vram_tiles_punch.rs"] mod punch;
 #[path = "vram_tiles_snapshots.rs"]
 pub(crate) mod snapshots;
 #[path = "vram_tiles_fault.rs"]
@@ -37,8 +35,7 @@ mod sync;
 mod demote;
 #[path = "vram_tiles_cause.rs"]
 mod cause;
-#[path = "vram_tiles_readback.rs"]
-mod readback;
+#[path = "vram_tiles_readback.rs"] mod readback;
 #[path = "vram_tiles_whole.rs"]
 mod whole;
 #[path = "vram_tiles_hostbind.rs"]
@@ -47,25 +44,19 @@ mod hostbind;
 mod seam_model;
 #[path = "vram_tiles_seam.rs"]
 mod seam;
-#[path = "vram_tiles_stamp.rs"]
-mod stamp;
+#[path = "vram_tiles_stamp.rs"] mod stamp;
 #[path = "vram_tiles_coherent.rs"]
 pub(crate) mod coherent;
-#[path = "vram_tiles_walk.rs"]
-mod walk;
-#[path = "vram_tiles_pace.rs"]
-mod pace;
+#[path = "vram_tiles_walk.rs"] mod walk;
+#[path = "vram_tiles_pace.rs"] mod pace;
 #[path = "vram_tiles_hot.rs"]
 pub(crate) mod hot;
 #[path = "vram_tiles_reglock.rs"] mod reglock;
-#[path = "vram_tiles_phase.rs"]
-mod phase;
-#[path = "vram_tiles_pipe.rs"]
-mod pipe;
-#[path = "vram_tiles_finish.rs"]
-mod finish;
-#[path = "vram_tiles_texhyg.rs"]
-mod texhyg;
+#[path = "vram_tiles_phase.rs"] mod phase;
+#[path = "vram_tiles_pipe.rs"] mod pipe;
+#[path = "vram_tiles_finish.rs"] mod finish;
+#[path = "vram_tiles_kw.rs"] pub(in crate::phys) mod kw;
+#[path = "vram_tiles_texhyg.rs"] mod texhyg;
 pub(crate) use texhyg::demote_for_texture;
 pub(crate) use cause::{cpu_census, range_excluded};
 pub(crate) use whole::keep_whole;
@@ -588,7 +579,7 @@ fn counts_provider(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.readback_bytes".into(), READBACK_BYTES.load(Relaxed)));
     out.push(("vram_tiles.punched_bytes".into(), PUNCHED_BYTES.load(Relaxed)));
     out.push(("vram_tiles.punch_calls".into(), PUNCH_CALLS.load(Relaxed)));
-    readback::counts(out); super::vram_tiles_wait::counts(out); reglock::push(out);
+    readback::counts(out); super::vram_tiles_wait::counts(out); reglock::push(out); kw::push(out);
     fault::push_stats(out);
     if let Some(pool) = POOL.get() {
         let (slabs, tiles, bytes, made, freed) = pool.stats();
