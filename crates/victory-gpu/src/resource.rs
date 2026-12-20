@@ -1278,6 +1278,7 @@ fn register_import(
         displaced = !overlaps.is_empty();
         gaps = overlay::uncovered(overlaps.iter().map(|(r, _)| r.clone()), base, end);
         hit = overlaps.iter().map(|(r, _)| (r.start.max(base), r.end.min(end))).collect();
+        crate::import_phases::reimported(hit.iter().map(|&(a, b): &(u64, u64)| b.saturating_sub(a)).sum());
         let mut suffix: Option<(std::ops::Range<u64>, (u64, u64, u64))> = None;
         for (r, (old_buf, old_dev, old_into)) in overlaps {
             if r.end > end {
@@ -1936,12 +1937,18 @@ fn import_host_memory(
     base: u64,
     span: u64,
 ) -> Result<(victory_vulkan::mirror::Import, ash::vk::DeviceMemory, ash::vk::Buffer), String> {
+    let clock = crate::import_phases::start();
     let _pin = crate::phys::vram_tiles::pin_host_import(base, span);
     if _pin.is_some() {
         let _ = crate::phys::vram_tiles::demote_overlapping(base, span);
     }
+    crate::import_phases::pinned(clock);
+    let clock = crate::import_phases::start();
     crate::prefault::before_import(base as usize, span);
+    crate::import_phases::prefaulted(clock);
+    let clock = crate::import_phases::start();
     let first = victory_vulkan::mirror::import(device, base as usize, span);
+    crate::import_phases::allocated(clock, span);
     if first.is_ok() || _pin.is_none() {
         return first;
     }

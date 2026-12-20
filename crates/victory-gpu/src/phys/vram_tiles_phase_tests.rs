@@ -89,3 +89,31 @@ fn mprotect_probe() {
     // SAFETY: unmapping our own mapping.
     unsafe { libc::munmap(base, len) };
 }
+
+/// w215: 9,912 batches made 40,959 tiles (4.1 a batch) and 25,284 `mprotect`s (2.55 a batch), because one walk
+/// of a range is cut into batches at every run of the title's scattered backing pages. The aliases of the
+/// batches of one walk touch (a view is contiguous in title address space), so a protect over the whole walk would be as
+/// many calls as ONE batch makes. `protect_adjacent` counts the batches that touch the one before.
+#[test]
+fn the_batches_of_one_walk_touch_and_would_merge_into_one_protect_per_view() {
+    // Two views of one buffer: a window at 0x100 and its second showing at 0x40000, 4 tiles a batch, 14 batches.
+    let batch = |k: u64| -> Vec<Vec<u64>> { (0..4u64).map(|i| vec![(0x100 + 4 * k + i) * P, (0x40000 + 4 * k + i) * P]).collect() };
+    let (mut per_batch_calls, mut all) = (0usize, Vec::new());
+    for k in 0..14u64 {
+        let owned = batch(k);
+        let tiles: Vec<(&[u64], bool)> = owned.iter().map(|a| (a.as_slice(), false)).collect();
+        let (none, read) = plan_protect(&tiles);
+        per_batch_calls += none.len() + read.len();
+        let ranges: Vec<(u64, u64)> = none.iter().chain(&read).copied().collect();
+        note_protect(&ranges);
+        all.extend(owned);
+    }
+    let tiles: Vec<(&[u64], bool)> = all.iter().map(|a| (a.as_slice(), false)).collect();
+    let (none, read) = plan_protect(&tiles);
+    assert_eq!(per_batch_calls, 28, "two views, one call each, in every batch");
+    assert_eq!(none.len() + read.len(), 2, "the walk's protect: one call a view");
+    assert_eq!(PROTECT_BATCHES.load(Relaxed), 14);
+    assert_eq!(PROTECT_PAGES.load(Relaxed), 14 * 2 * 4 * (P / 4096));
+    // The first batch has no predecessor; each of the 13 after it has both its ranges touching the one before.
+    assert_eq!(PROTECT_ADJACENT.load(Relaxed), 26, "26 of the 28 calls would have been merged into the previous batch's");
+}

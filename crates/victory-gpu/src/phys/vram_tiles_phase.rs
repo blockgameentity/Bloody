@@ -40,7 +40,27 @@ cells!(
     SCAN_WALL, SCAN_CPU, MAKE_WALL, MAKE_CPU, PROTECT_WALL, PROTECT_CPU, UPLOAD_WALL, UPLOAD_CPU,
     BIND_WALL, BIND_CPU, BUDGET_WALL, BUDGET_CPU, HELD_SUM, HELD_MAX, HELD_COUNT, PUNCH_WALL, PUNCH_CPU, REG_WAIT_WALL, MAKE_WAIT_WALL, BATCHES,
     TILES_MADE, PROTECT_CALLS, PROTECT_FALLBACKS, PUBLISH_SKIPPED, UPLOAD_SEEK_US, UPLOAD_MAP_US, UPLOAD_SUBMIT_US,
+    PROTECT_BATCHES, PROTECT_PAGES, PROTECT_ADJACENT, PROTECT_MAX_US, PROTECT_OVER_5MS,
 );
+
+/// The ranges of the previous batch's protect (the promote worker is one thread), to count how many ranges of
+/// a batch touch one of them: those calls one protect over the whole walk would merge into the previous one.
+static LAST_RANGES: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+
+/// Counts a batch protect of `ranges` (all of them, `none` and `read`): batches, 4 KiB pages, and
+/// `protect_adjacent`, the ranges that start where a range of the previous batch ended or end where one began.
+fn note_protect(ranges: &[(u64, u64)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    PROTECT_BATCHES.fetch_add(1, Relaxed);
+    PROTECT_PAGES.fetch_add(ranges.iter().map(|r| r.1 / 4096).sum::<u64>(), Relaxed);
+    let mut last = LAST_RANGES.lock();
+    let touching = ranges.iter().filter(|&&(a, l)| last.iter().any(|&(b, m)| a == b + m || a + l == b)).count();
+    PROTECT_ADJACENT.fetch_add(touching as u64, Relaxed);
+    last.clear();
+    last.extend_from_slice(ranges);
+}
 
 /// A timed stretch: wall and thread CPU added to two counters on [`Self::end`].
 pub(super) struct Span {
@@ -141,7 +161,10 @@ pub(super) fn protect_one(prot_none: bool, added: &[u64], fast: bool) -> Result<
 pub(super) fn protect_batch(tiles: &[(&[u64], bool)], fast: bool) -> bool {
     let _ = fast;
     let (none, read) = plan_protect(tiles);
+    let all: Vec<(u64, u64)> = none.iter().chain(&read).copied().collect();
+    note_protect(&all);
     let t = Span::begin();
+    let clock = Instant::now();
     PROTECT_CALLS.fetch_add((none.len() + read.len()) as u64, Relaxed);
     let ok = (none.is_empty() || vram_host::protect(&none).is_ok()) && {
         let ok = read.is_empty() || vram_host::protect_read(&read).is_ok();
@@ -151,6 +174,11 @@ pub(super) fn protect_batch(tiles: &[(&[u64], bool)], fast: bool) -> bool {
         ok
     };
     t.end(&PROTECT_WALL, &PROTECT_CPU);
+    let us = clock.elapsed().as_micros() as u64;
+    PROTECT_MAX_US.fetch_max(us, Relaxed);
+    if us > 5_000 {
+        PROTECT_OVER_5MS.fetch_add(1, Relaxed);
+    }
     if !ok {
         PROTECT_FALLBACKS.fetch_add(1, Relaxed);
     }
@@ -188,6 +216,8 @@ pub(crate) fn push(out: &mut Vec<(String, u64)>) {
         ("batches", &BATCHES), ("tiles_made", &TILES_MADE),
         ("protect_calls", &PROTECT_CALLS), ("protect_fallbacks", &PROTECT_FALLBACKS),
         ("publish_skipped", &PUBLISH_SKIPPED),
+        ("protect_batches", &PROTECT_BATCHES), ("protect_pages", &PROTECT_PAGES), ("protect_adjacent", &PROTECT_ADJACENT),
+        ("protect_max_us", &PROTECT_MAX_US), ("protect_over_5ms", &PROTECT_OVER_5MS),
     ] {
         out.push((format!("vram_tiles.async.phase.{name}"), cell.load(Relaxed)));
     }

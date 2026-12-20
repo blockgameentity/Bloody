@@ -118,6 +118,10 @@ fn hugepages_enabled() -> bool {
 /// Shows `len` bytes of `backing` from `offset` at `addr`, in place of
 /// whatever is there.
 pub(super) fn map_shared(addr: usize, len: usize, backing: &Arc<Backing>, offset: usize) -> bool {
+    super::host_stats::timed(super::host_stats::Kind::Shared, len / PAGE, || map_shared_call(addr, len, backing, offset))
+}
+
+fn map_shared_call(addr: usize, len: usize, backing: &Arc<Backing>, offset: usize) -> bool {
     // SAFETY: a fixed shared mapping of an owned memfd over title address
     // space the caller names as the destination.
     unsafe {
@@ -141,6 +145,10 @@ pub(super) fn map_shared(addr: usize, len: usize, backing: &Arc<Backing>, offset
 
 /// Fresh zero pages (read-write, no commit charge) at `[addr, addr + len)`.
 pub(super) fn map_zero(addr: usize, len: usize) -> bool {
+    super::host_stats::timed(super::host_stats::Kind::Zero, len / PAGE, || map_zero_call(addr, len))
+}
+
+fn map_zero_call(addr: usize, len: usize) -> bool {
     // SAFETY: a fixed anonymous mapping over title address space.
     let p = unsafe {
         libc::mmap(
@@ -158,6 +166,10 @@ pub(super) fn map_zero(addr: usize, len: usize) -> bool {
 /// `[addr, addr + len)` shows nothing and is not accessible, but stays
 /// reserved.
 pub(super) fn map_none(addr: usize, len: usize) {
+    super::host_stats::timed(super::host_stats::Kind::None, len / PAGE, || map_none_call(addr, len));
+}
+
+fn map_none_call(addr: usize, len: usize) {
     // SAFETY: a fixed anonymous mapping over title address space.
     unsafe {
         libc::mmap(
@@ -180,6 +192,10 @@ pub(super) struct Window {
 impl Window {
     /// Maps `slices` one after another; `None` if the host refuses.
     pub(super) fn new(slices: &[PageSlice]) -> Option<Window> {
+        super::host_stats::timed(super::host_stats::Kind::Window, slices.len(), || Self::make(slices))
+    }
+
+    fn make(slices: &[PageSlice]) -> Option<Window> {
         let mapped = slices.len().checked_mul(PAGE)?;
         // Reserve every virtual page first. MAP_FIXED below can therefore only
         // replace this window's own reservation, never an unrelated mapping.

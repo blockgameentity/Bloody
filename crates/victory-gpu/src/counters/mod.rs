@@ -453,6 +453,9 @@ pub fn fields() -> Vec<(String, u64)> {
     for (name, n) in crate::host_read::counts() {
         out.push((format!("value_read.{name}"), n));
     }
+    for (name, n) in crate::host_write::counts() {
+        out.push((format!("store_direct.{name}"), n));
+    }
     #[cfg(target_os = "linux")]
     for (name, n) in crate::phys::counts() {
         out.push((format!("phys.{name}"), n));

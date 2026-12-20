@@ -165,4 +165,50 @@ mod tests {
         }
         eprintln!("{}", res.join("\n"));
     }
+
+    /// A `MAP_SHARED` memfd view like the title's pages, `len` bytes, not touched.
+    fn memfd_view(len: usize) -> usize {
+        // SAFETY: a fresh memfd of `len` bytes, mapped once, never closed (the test process ends).
+        unsafe {
+            let fd = libc::memfd_create(c"prefault-bench".as_ptr(), 0);
+            assert!(fd >= 0 && libc::ftruncate(fd, len as i64) == 0);
+            let p = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
+            assert_ne!(p, libc::MAP_FAILED);
+            p as usize
+        }
+    }
+
+    /// What one pin-like walk of a range costs, per MiB, for a fresh range and for a resident one, one call
+    /// against 2 MiB slices (`MADV_POPULATE_READ` takes `mmap_lock` for reading for the whole call, as the
+    /// driver's page pin does for the whole import): the floor of an import's hold of the lock *after* the
+    /// prefault. Run with `--run-ignored only --no-capture`.
+    #[test]
+    #[ignore = "bench: needs 256 MiB"]
+    fn bench_pin_walk_cost() {
+        let len = 256usize << 20;
+        let p = memfd_view(len);
+        let walk = |slice: u64| {
+            let t = Instant::now();
+            let mut at = 0u64;
+            while at < len as u64 {
+                let n = slice.min(len as u64 - at);
+                // SAFETY: the bench's own mapping.
+                assert_eq!(unsafe { libc::madvise((p as u64 + at) as *mut _, n as usize, libc::MADV_POPULATE_READ) }, 0);
+                at += n;
+            }
+            t.elapsed()
+        };
+        let fresh = {
+            let t = Instant::now();
+            assert!(populate_sliced(p, len as u64, 2 << 20) > 0);
+            t.elapsed()
+        };
+        let resident_one = walk(len as u64);
+        let resident_sliced = walk(2 << 20);
+        let mib = (len >> 20) as f64;
+        eprintln!(
+            "memfd 256 MiB: fresh populate (2 MiB slices) {:?} = {:.0} us/MiB | resident walk, one call {:?} = {:.0} us/MiB | resident walk, 2 MiB slices {:?} = {:.0} us/MiB",
+            fresh, fresh.as_micros() as f64 / mib, resident_one, resident_one.as_micros() as f64 / mib, resident_sliced, resident_sliced.as_micros() as f64 / mib
+        );
+    }
 }

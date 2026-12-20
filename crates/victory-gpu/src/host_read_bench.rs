@@ -59,9 +59,8 @@ fn measure(word: *const u64, direct: bool, reads: usize) -> (f64, u64, u64) {
     (ns.iter().sum::<u64>() as f64 / ns.len() as f64, percentile(&ns, 0.99), *ns.last().unwrap())
 }
 
-#[test]
-#[ignore = "a benchmark: prints numbers"]
-fn bench_label_read_under_mmap_writers() {
+/// Runs `f(word)` with the writer and the long reader going on (a writable page of the striped mapping).
+fn contended<T>(f: impl FnOnce(usize) -> T) -> T {
     let _serial = crate::test_serial::lock();
     let base = striped(VMAS * 64 + 64);
     let word = base as usize + 2 * PAGE * 64; // a writable page between the flipped ones
@@ -89,12 +88,52 @@ fn bench_label_read_under_mmap_writers() {
         })
     };
     std::thread::sleep(Duration::from_millis(100));
-    let word = word as *const u64;
-    let (kernel, direct) = (measure(word, false, 20_000), measure(word, true, 20_000));
+    let out = f(word);
     stop.store(true, Relaxed);
     writer.join().unwrap();
     walker.join().unwrap();
+    out
+}
+
+#[test]
+#[ignore = "a benchmark: prints numbers"]
+fn bench_label_read_under_mmap_writers() {
+    let (kernel, direct) = contended(|word| {
+        let word = word as *const u64;
+        (measure(word, false, 20_000), measure(word, true, 20_000))
+    });
     eprintln!("label read under an mprotect writer + a smaps walker, ns: mean / p99 / max");
     eprintln!("  process_vm_readv: {:9.0} / {:9} / {:11}", kernel.0, kernel.1, kernel.2);
     eprintln!("  plain load:       {:9.0} / {:9} / {:11}", direct.0, direct.1, direct.2);
+}
+
+/// One 64-byte header zeroing, the way `dxr_zero` does it: through `process_vm_writev` or as eight plain
+/// 8-byte stores (what the loader's fault-safe store compiles to on a present page).
+fn measure_zero(page: usize, direct: bool, n: usize) -> (f64, u64, u64) {
+    let zero = [0u8; 64];
+    let mut ns = Vec::with_capacity(n);
+    for _ in 0..n {
+        let t = Instant::now();
+        if direct {
+            for k in 0..8 {
+                // SAFETY: a resident writable page of the test's mapping.
+                unsafe { std::ptr::write_volatile((page + 8 * k) as *mut u64, 0) };
+            }
+        } else {
+            assert!(crate::host_os::write_own_memory(page as u64, &zero));
+        }
+        ns.push(t.elapsed().as_nanos() as u64);
+        std::thread::sleep(Duration::from_micros(50));
+    }
+    ns.sort_unstable();
+    (ns.iter().sum::<u64>() as f64 / ns.len() as f64, percentile(&ns, 0.99), *ns.last().unwrap())
+}
+
+#[test]
+#[ignore = "a benchmark: prints numbers"]
+fn bench_header_zero_under_mmap_writers() {
+    let (kernel, direct) = contended(|word| (measure_zero(word, false, 20_000), measure_zero(word, true, 20_000)));
+    eprintln!("64-byte header zeroing under an mprotect writer + a smaps walker, ns: mean / p99 / max");
+    eprintln!("  process_vm_writev: {:9.0} / {:9} / {:11}", kernel.0, kernel.1, kernel.2);
+    eprintln!("  plain stores:      {:9.0} / {:9} / {:11}", direct.0, direct.1, direct.2);
 }

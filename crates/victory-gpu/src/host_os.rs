@@ -108,6 +108,9 @@ pub(crate) fn read_own_memory(at: u64, buf: &mut [u8]) -> bool {
 pub(crate) fn write_own_memory(at: u64, bytes: &[u8]) -> bool {
     #[cfg(target_os = "linux")]
     {
+        if let Some(done) = crate::host_write::write_small(at, bytes) {
+            return done;
+        }
         let local = libc::iovec { iov_base: bytes.as_ptr() as *mut libc::c_void, iov_len: bytes.len() };
         let remote = libc::iovec { iov_base: at as *mut libc::c_void, iov_len: bytes.len() };
         // SAFETY: both iovecs describe `bytes.len()` bytes; the local one is only read, the kernel
