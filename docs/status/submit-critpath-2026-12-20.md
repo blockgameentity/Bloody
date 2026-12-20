@@ -350,3 +350,17 @@ ms/frame, busy 67 %** (w213 9.9 / 70 %, w214 11.2 / 67 %: the same, within run s
   - 25,284 VRAM-tile `mprotect`s (7.3 s wall against 0.5 s CPU; `REG` held 27 s).
 - Next: mmap-lock round 2 (process_vm_* off the job threads, fewer and shorter import pins, merged mprotects), and the job-hook
   lock waits (r6).
+
+## w216 (2026-12-20): + hook cuts r6 (`d991c64e`) + mmap-lock r2 (`b7735494`). GPU busy 67 % -> 75 %.
+
+`target/loop/w216-critpath-r2`, start load 10.1. **11.0 fps steady, frame 98.1 ms, GPU 75.2 ms/frame, busy 75 %.** Path 83.8 ms/frame =
+job hooks 31.7 (table_stamp 12.5, execute_indirect 7.2, other 4.1, dispatch 4.1) + job title 28.9 + GPU-wait 13.4 + submit 4.4.
+Stalls >= 50 ms: 20.3 % of the path (w215: 25.3 %). The `process_vm_rw` rows are gone (`store_direct.direct` 16.0k,
+`refused` 11.6k).
+
+- **Top stall: the title in `vm_mmap_pgoff`, 12x, 1.9 s.** The new `xmem.mmap.*` counters name it. The title maps physical pages
+  ~1,900 times a second: `map_shared` 226k calls, 6.5 s, ~1.9 pages a call; `map_zero` 31k calls, 3.4 s. Each call is one
+  `mmap_lock` write.
+- **Imports:** 2,792 imports, 13.1 GB, of which **8.7 GB are reimports**; driver alloc 5.65 s, max 800 ms.
+- `REG` held 20.9 s, max 76 ms; `reg_wait` 8.6 s.
+- Being cut, CPU-only: XMem map call coalescing and no-op skips, reimports, `REG` hold.
