@@ -89,14 +89,22 @@ pub(crate) unsafe fn emulate_amd_only(uc: &mut libc::ucontext_t) -> bool {
             true
         }
         [0x0f, 0x01, 0xfa] => {
-            // `monitorx`: wait hint, no-op.
+            // `monitorx`: wait hint, no-op; replaced by a 3-byte no-op so it never faults again
+            // (`emulate_patch`, `VICTORY_PATCH_WAITS=0` = emulate every time).
+            // SAFETY: title code that just faulted here.
+            let _ = unsafe { super::emulate_patch::patch_wait(rip as usize, first3) };
             uc.uc_mcontext.gregs[libc::REG_RIP as usize] = rip.wrapping_add(3) as i64;
             true
         }
         [0x0f, 0x01, 0xfb] => {
-            // `mwaitx`: wait hint; yield (async-signal-safe).
-            // SAFETY: `sched_yield` has no preconditions and is async-signal-safe.
-            unsafe { libc::sched_yield() };
+            // `mwaitx`: wait hint; replaced by `pause; nop` (`emulate_patch`). Unpatched: yield.
+            // SAFETY: title code that just faulted here.
+            if unsafe { super::emulate_patch::patch_wait(rip as usize, first3) } {
+                std::hint::spin_loop();
+            } else {
+                // SAFETY: `sched_yield` has no preconditions and is async-signal-safe.
+                unsafe { libc::sched_yield() };
+            }
             uc.uc_mcontext.gregs[libc::REG_RIP as usize] = rip.wrapping_add(3) as i64;
             true
         }

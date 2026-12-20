@@ -60,6 +60,15 @@ static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
 static PROBE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PROBES: [ProbeSlot; MAX_PROBES] = [const { ProbeSlot::empty() }; MAX_PROBES];
+
+/// Whether a probe sits in the 4 KiB page at `page` (its page is read + write + execute while it
+/// does). Signal-safe: atomics only.
+pub(crate) fn page_has_probe(page: usize) -> bool {
+    PROBES.iter().any(|p| {
+        let a = p.addr.load(Ordering::Relaxed);
+        a != 0 && a & !4095 == page
+    })
+}
 static PENDING: [PendingSlot; MAX_PENDING] = [const { PendingSlot::empty() }; MAX_PENDING];
 /// Where every hit is also written, whole: `<VICTORY_LOG_FILE>.probes`
 /// (`run-*.log.probes` under a soak), or `-1`. stderr reaches a soak's

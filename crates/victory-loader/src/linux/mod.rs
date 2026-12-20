@@ -16,6 +16,7 @@
 pub(crate) mod asm;
 pub mod context;
 mod emulate;
+mod emulate_patch;
 pub(crate) mod fault_dump;
 mod fault_frames;
 pub mod fp_state;

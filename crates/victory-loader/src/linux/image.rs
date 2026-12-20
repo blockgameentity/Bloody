@@ -842,6 +842,9 @@ impl LoadedImage {
                 return;
             };
             let mprot = MprotectFlags::from_bits_truncate(prot.bits());
+            if prot == ProtFlags::READ | ProtFlags::EXEC {
+                super::emulate_patch::note_code(start, end);
+            }
             // SAFETY: [start, end) is inside our mapping of the image.
             if let Err(e) = unsafe { rustix::mm::mprotect(p.cast().as_ptr(), end - start, mprot) } {
                 tracing::warn!(rva, len, "mprotect of an image range failed: {e}");
