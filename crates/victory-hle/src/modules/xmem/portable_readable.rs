@@ -21,7 +21,7 @@
 //! and counts the differences (`readable.check_*` in the counters).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use parking_lot::RwLock;
 use victory_gpu::ReadableProbe as Probe;
@@ -132,11 +132,46 @@ pub(crate) fn protected(
     done
 }
 
+/// Bumped each time [`MAPPINGS`] is taken for writing (`maps_write`): a remembered run is only good while
+/// it is unchanged.
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// The books of mappings are about to change.
+pub(super) fn note_books_changed() {
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+/// `VICTORY_PROBE_MEMO` (default on, `=0` asks the books every time).
+fn memo_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PROBE_MEMO").is_none_or(|v| v != "0"))
+}
+
+thread_local! {
+    /// The last four runs of touching arenas this thread was answered for: `(start, end, generation)`, and the next to replace.
+    static LAST: std::cell::Cell<([(usize, usize, u64); 4], usize)> = const { std::cell::Cell::new(([(0, 0, 0); 4], 0)) };
+}
+
 /// The answer for the GPU side: how far memory readable from `address` goes.
+///
+/// Every texture a descriptor stamps asks, from five threads, and each answer took two shared
+/// `RwLock` reads (the lines bounce between cores). A thread now keeps the run it was last told about
+/// (arenas that touch, `[start, end)`) while no mapping was added or removed since (`GENERATION`) and no
+/// hole exists (`HOLE_COUNT`): any address inside has the same end.
 pub(super) fn probe(address: u64) -> Probe {
     let at = address as usize;
-    let mut end = {
+    let memo = memo_on();
+    if memo && HOLE_COUNT.load(Ordering::Acquire) == 0 {
+        let (runs, _) = LAST.get();
+        let now = GENERATION.load(Ordering::Acquire);
+        if let Some(&(_, hi, _)) = runs.iter().find(|&&(lo, hi, g)| at >= lo && at < hi && g == now) {
+            return Probe::Readable(hi as u64);
+        }
+    }
+    let (base, mut end, generation) = {
         let maps = super::MAPPINGS.read();
+        // Read under the lock: writers hold it while they bump, so this is the books' generation.
+        let generation = GENERATION.load(Ordering::Acquire);
         let Some((&base, mapping)) = maps.range(..=at).next_back() else {
             return Probe::Unknown;
         };
@@ -149,7 +184,7 @@ pub(super) fn probe(address: u64) -> Probe {
         while let Some(next) = maps.get(&end) {
             end += next.size;
         }
-        end
+        (base, end, generation)
     };
     if HOLE_COUNT.load(Ordering::Acquire) != 0 {
         match HOLES.read().from(at) {
@@ -157,6 +192,10 @@ pub(super) fn probe(address: u64) -> Probe {
             Some((start, _)) => end = end.min(start),
             None => {}
         }
+    } else if memo {
+        let (mut runs, next) = LAST.get();
+        runs[next] = (base, end, generation);
+        LAST.set((runs, (next + 1) % 4));
     }
     Probe::Readable(end as u64)
 }
@@ -262,6 +301,9 @@ mod tests {
         };
         // A hole in the middle of `a`: made `PROT_NONE` for real, as the
         // unmap of physical pages does.
+        // A run the memo holds, then a hole inside it: the next answer ends at the hole.
+        assert_eq!(probe(a as u64), P::Readable((a + 16 * PAGE) as u64));
+        assert_eq!(probe((a + 9 * PAGE) as u64), P::Readable((a + 16 * PAGE) as u64));
         let hole = a + 4 * PAGE;
         none(hole, 2 * PAGE);
         // SAFETY: inside the arena above.
@@ -309,5 +351,34 @@ mod tests {
             XMemVirtualFree(b as *mut _, 0, MEM_RELEASE);
         }
         assert_eq!(probe(a as u64), P::Unknown, "released");
+        assert_eq!(probe((a + 9 * PAGE) as u64), P::Unknown, "released, and not from the memo");
+    }
+
+    /// ns per probe on five threads asking about one arena: `VICTORY_PROBE_MEMO=0` against the default.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "timing"]
+    fn bench_probe_five_threads() {
+        use super::super::*;
+        const PAGE: usize = 64 << 10;
+        // SAFETY: a fresh reservation of our own.
+        let a = unsafe { XMemVirtualAlloc(std::ptr::null_mut(), 64 * PAGE, MEM_RESERVE | MEM_COMMIT, 0, PAGE_READWRITE) } as usize;
+        let n = 400_000usize;
+        let hs: Vec<_> = (0..5)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for k in 0..20_000 {
+                        std::hint::black_box(probe((a + (k % 64) * PAGE) as u64));
+                    }
+                    let s = std::time::Instant::now();
+                    for k in 0..n {
+                        std::hint::black_box(probe((a + ((k + t) % 64) * PAGE + 8) as u64));
+                    }
+                    s.elapsed()
+                })
+            })
+            .collect();
+        let worst = hs.into_iter().map(|h| h.join().unwrap()).max().unwrap();
+        println!("probe {:.0} ns/call (memo {})", worst.as_nanos() as f64 / n as f64, memo_on());
     }
 }

@@ -312,7 +312,10 @@ pub(crate) fn wrote(at: u64, count: u32) {
     let (end, step) = {
         let mut heap = HEAP_LOCK.lock(&HEAP);
         let out = heap.note_wrote(at, count);
-        FAST_NEEDS_WORK.store(true, Ordering::Release);
+        // Cleared only under this lock (`publish`), so a read here is exact: no store, no line bounce, when set.
+        if !FAST_NEEDS_WORK.load(Ordering::Relaxed) {
+            FAST_NEEDS_WORK.store(true, Ordering::Release);
+        }
         out
     };
     crate::counters::heap_written(end);

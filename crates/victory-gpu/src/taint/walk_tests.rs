@@ -154,3 +154,69 @@ fn bench_dispatch_walks() {
         drop(std::hint::black_box(walk::extra_compute_uavs(l)));
     });
 }
+
+#[test]
+fn a_hint_gets_the_walk_of_its_hook_once_and_only_for_its_list() {
+    let _serial = crate::test_serial::lock();
+    let t = table(0x7400, 60, None);
+    let other = table(0x7410, 30, None);
+    let want = dispatch_writes(t.list);
+    assert!(want.as_ref().is_some_and(|w| !w.is_empty()), "the table is written through");
+    let mut c = walk::Cache::new(t.list);
+    c.roots();
+    walk::hand_off(t.list, c);
+    // Another list's hint does not take it, and answers by its own tables.
+    assert_ne!(dispatch_writes(other.list), want);
+    assert_eq!(dispatch_writes(t.list), want, "the handed-over walk answers what a fresh one does");
+    assert!(walk::take_handoff(t.list).is_none(), "it is given out once");
+    assert_eq!(dispatch_writes(t.list), want);
+    // A cache that never walked, or was forgotten, hands over nothing.
+    let mut c = walk::Cache::new(t.list);
+    c.roots();
+    c.forget();
+    walk::hand_off(t.list, c);
+    assert!(walk::take_handoff(t.list).is_none());
+    crate::list::roots::clear_list(t.list as crate::object::This);
+    crate::list::roots::clear_list(other.list as crate::object::This);
+}
+
+/// `on_dispatch` then the hint's `dispatch_writes`, five threads: the walk done twice (old) against once.
+///
+/// `cargo nextest run -p victory-gpu --release --run-ignored only bench_hook_and_hint --no-capture`
+#[test]
+#[ignore = "timing: prints ns per dispatch (hook + hint), five threads"]
+fn bench_hook_and_hint() {
+    let _serial = crate::test_serial::lock();
+    const N: u32 = 20_000;
+    let run = |name: &str, handoff: bool| {
+        let handles: Vec<_> = (0..5usize)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    let (_keep, list) = tables_of(0x7500 + i * 0x10, &[20, 40, 120, 12]);
+                    let one = |list: usize| {
+                        let mut c = walk::Cache::new(list);
+                        c.both();
+                        if handoff {
+                            walk::hand_off(list, c);
+                        }
+                        std::hint::black_box(dispatch_writes(list));
+                    };
+                    for _ in 0..500 {
+                        one(list);
+                    }
+                    let t = std::time::Instant::now();
+                    for _ in 0..N {
+                        one(list);
+                    }
+                    let d = t.elapsed();
+                    crate::list::roots::clear_list(list as crate::object::This);
+                    d
+                })
+            })
+            .collect();
+        let worst = handles.into_iter().map(|t| t.join().unwrap()).max().unwrap();
+        println!("{name:34} {:8.0} ns/dispatch", worst.as_nanos() as f64 / f64::from(N));
+    };
+    run("hook + hint, walks twice", false);
+    run("hook + hint, hand-off", true);
+}

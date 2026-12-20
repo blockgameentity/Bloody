@@ -154,3 +154,40 @@ impl Cache {
         self.extra = None;
     }
 }
+
+/// `VICTORY_WALK_HANDOFF` (default on, `=0` = `dispatch_writes` walks the tables again): the walk of
+/// `on_dispatch` is given to the hint of the same dispatch, which asks the same question one call later.
+pub(super) fn handoff_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WALK_HANDOFF").is_none_or(|v| v != "0"))
+}
+
+thread_local! {
+    /// The roots `on_dispatch` of this thread last walked, and the list they are of.
+    static HANDOFF: std::cell::RefCell<Option<(usize, Roots)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Keeps the roots `tables` walked for the hint of this dispatch. A cache that was forgotten (the tiles
+/// were demoted and the tables may read differently) or never asked hands over nothing, and a handoff the
+/// hint did not take is replaced by the next dispatch's.
+pub(super) fn hand_off(list: usize, tables: Cache) {
+    if !tables.keep || !handoff_enabled() {
+        return;
+    }
+    let roots = tables.roots.map(|r| (list, r));
+    HANDOFF.with(|h| *h.borrow_mut() = roots);
+}
+
+/// The roots of the dispatch `on_dispatch` just walked for `list`, once; `None` for any other call.
+pub(super) fn take_handoff(list: usize) -> Option<Roots> {
+    HANDOFF.with(|h| {
+        let mut h = h.borrow_mut();
+        match h.take() {
+            Some((l, roots)) if l == list => Some(roots),
+            other => {
+                *h = other;
+                None
+            }
+        }
+    })
+}

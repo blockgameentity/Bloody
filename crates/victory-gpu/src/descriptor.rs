@@ -44,8 +44,12 @@ pub(crate) fn waited(which: usize, started: std::time::Instant) -> u64 {
 }
 
 pub(crate) mod batch;
+mod shape_cache;
+mod entry_cache;
 #[cfg(test)]
 mod hooks_bench;
+#[cfg(test)]
+mod hook_cut_tests;
 
 /// The places that take the lock of the queue of textures picked by index
 /// (`host::TextureQueue`), counted apart in [`QUEUE_LOCK`].
@@ -655,8 +659,17 @@ fn words_for(view: View) -> [u32; 2] {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
+                    let shape = if shape_cache::enabled() {
+                        shape_cache::get(&shape).or_else(|| {
+                            let known = views_read().shape_index.get(&shape).copied();
+                            let n = known.or_else(|| views_write().shape(shape))?;
+                            shape_cache::put(&shape, n);
+                            Some(n)
+                        })
+                    } else {
+                        let known = views_read().shape_index.get(&shape).copied();
+                        known.or_else(|| views_write().shape(shape))
+                    };
                     if let Some(shape) = shape {
                         NAMED_WHOLE[1].add(1);
                         return placed_words(shape, address);
@@ -665,6 +678,26 @@ fn words_for(view: View) -> [u32; 2] {
             }
             _ => {}
         }
+    }
+    if entry_cache::enabled() && entry_cache::eligible(&view) {
+        if let Some(words) = entry_cache::get(&view) {
+            return words;
+        }
+        // The count of frees is read under the lock that frees take alone, so it matches the words.
+        let (words, frees) = {
+            let views = views_read();
+            match views.entry_of(&view) {
+                Some(words) => (words, entry_frees(words[0])),
+                None => {
+                    drop(views);
+                    let mut views = views_write();
+                    let words = views.entry(view.clone());
+                    (words, entry_frees(words[0]))
+                }
+            }
+        };
+        entry_cache::put(view, words, frees);
+        return words;
     }
     // A view written before keeps its entry and generation.
     if let Some(words) = views_read().entry_of(&view) {
@@ -848,6 +881,14 @@ pub(crate) fn is_view(handle: u64) -> bool {
         }
     }
     view_of_record(words).is_some()
+}
+
+/// Whether the slot at `handle` holds the record of a table entry (kind 0): the only records that can name
+/// a resource's texture (`view` gives `View::Shader` for nothing else). Plain reads of 12 bytes, no sampling.
+pub(crate) fn names_table_entry(handle: u64) -> bool {
+    // SAFETY: the handle is a descriptor slot of the shader-visible heap, at least 16 bytes.
+    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    words[0] == VIEW_TAG && words[2] >> KIND_SHIFT == 0
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
@@ -1076,7 +1117,6 @@ pub(crate) extern "win64" fn copy_simple(_: This, count: u32, dst: u64, src: u64
         return;
     };
     let len = u64::from(count) * step;
-    crate::list::heap_roots::wrote(dst, count);
     if src != 0 {
         crate::desc_trace::note_copy(dst, src, count, step);
     }
@@ -1087,6 +1127,9 @@ pub(crate) extern "win64" fn copy_simple(_: This, count: u32, dst: u64, src: u64
             std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
         };
     }
+    // After the bytes are in: the heap's dirty note, the table generations and the tex-prep filter read the
+    // slots the copy just wrote (`wrote` came first before, so a scan could take the range and read the old words).
+    crate::list::heap_roots::wrote(dst, count);
 }
 
 /// Device method: ranges of descriptors (start and count each) gathered

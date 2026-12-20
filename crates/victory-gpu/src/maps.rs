@@ -45,11 +45,13 @@ pub fn set_title_memory_readable(probe: fn(u64) -> Probe) {
 /// is made on a later bind), more (a bug: a host read there would fault),
 /// said unreadable where the file said readable, or the reverse.
 static ASKED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Questions the probe answered (slot 0 of `ASKED`, kept per thread: every `readable_end` of five job threads adds one).
+static PROBED: crate::sharded::Sharded = crate::sharded::Sharded::new();
 const NAMES: [&str; 6] = ["probe", "file", "check_shorter", "check_longer", "check_probe_no", "check_probe_yes"];
 
 /// `(name, count)` of the counters above.
 pub(crate) fn counts() -> impl Iterator<Item = (&'static str, u64)> {
-    NAMES.iter().zip(&ASKED).map(|(n, a)| (*n, a.load(Relaxed)))
+    NAMES.iter().zip(&ASKED).enumerate().map(|(i, (n, a))| (*n, if i == 0 { PROBED.get() } else { a.load(Relaxed) }))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -131,7 +133,7 @@ fn readable_end_raw(address: u64) -> Option<u64> {
         return file_end(address);
     }
     if mode() == Mode::On {
-        ASKED[0].fetch_add(1, Relaxed);
+        PROBED.add(1);
         return match probe {
             Probe::Readable(end) => Some(end),
             _ => None,

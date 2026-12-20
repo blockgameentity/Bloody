@@ -370,6 +370,12 @@ fn extra_compute_uavs_each(list: usize) -> Vec<(u64, u64)> {
 pub(crate) fn on_dispatch(list: usize) {
     // The tables are walked once for all of this hook's questions (`VICTORY_VIEW_BATCH=0`: again each time).
     let mut tables = walk::Cache::new(list);
+    on_dispatch_with(list, &mut tables);
+    // The dispatch's hint asks the same question next (`dispatch_writes`): hand it the answer.
+    walk::hand_off(list, tables);
+}
+
+fn on_dispatch_with(list: usize, tables: &mut walk::Cache) {
     if crate::phys::vram_tiles_wait::ledger_on() {
         let w = |v: &[(u64, u64)]| crate::phys::vram_tiles_wait::record_list(list, v);
         let (r, extra) = tables.both();
@@ -578,7 +584,7 @@ pub(crate) fn skip_indirect(
 /// (`VICTORY_DISPATCH_BARRIERS=precise`): the buffers of its table UAVs and the import windows
 /// of its root UAVs. `None` when nothing could be resolved (the caller says "unknown").
 pub(crate) fn dispatch_writes(list: usize) -> Option<Vec<(u64, u64)>> {
-    let r = roots(list);
+    let r = walk::take_handoff(list).unwrap_or_else(|| roots(list));
     let mut out = r.uav;
     out.extend(r.raw_full);
     out.extend(r.uav_placed);

@@ -36,6 +36,7 @@ pub(in crate::target) struct Counters {
     pub(in crate::target) wait_us: AtomicU64,
     pub(in crate::target) wait_expired: AtomicU64,
     pub(in crate::target) claim_found_made: AtomicU64,
+    pub(in crate::target) prefiltered: crate::sharded::Sharded,
 }
 
 const ZERO: AtomicU64 = AtomicU64::new(0);
@@ -60,6 +61,7 @@ pub(in crate::target) static C: Counters = Counters {
     wait_us: ZERO,
     wait_expired: ZERO,
     claim_found_made: ZERO,
+    prefiltered: crate::sharded::Sharded::new(),
 };
 
 /// One more `n`, and the microseconds since `since` into `us`.
@@ -94,6 +96,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
     ] {
         out.push((format!("tex_prep.{name}"), v.load(Relaxed)));
     }
+    out.push(("tex_prep.prefiltered".to_owned(), c.prefiltered.get()));
     out.push(("tex_prep.queue_now".to_owned(), QUEUE.lock().as_ref().map_or(0, |q| q.order.len() as u64)));
 }
 
@@ -145,17 +148,55 @@ pub(crate) fn wrote(at: u64, count: u32, step: u64) {
     }
     start();
     let n = (count as usize).min(CAP) as u64;
-    let mut dropped = 0;
-    {
+    // Most slots written name no texture (constants, placed views, samplers: `names` says `None` to each,
+    // 2.2M of 3.25M queued in w148). Those are left out here, from the record the hook just wrote, and the
+    // rest go in under one lock a call. `VICTORY_TEX_PREP_FILTER=0`: every slot, one lock acquisition each.
+    let filter = prefilter_enabled();
+    let mut kept = [0u64; 64];
+    let mut have = 0;
+    let (mut queued, mut dropped) = (0, 0);
+    let mut flush = |slots: &[u64]| {
+        if slots.is_empty() {
+            return;
+        }
         let mut queue = QUEUE.lock();
         let q = queue.get_or_insert_with(|| Slots::new(CAP));
-        for i in 0..n {
-            dropped += q.push(at + i * step);
+        for &slot in slots {
+            dropped += q.push(slot);
+        }
+        queued += slots.len() as u64;
+    };
+    for i in 0..n {
+        let slot = at + i * step;
+        if !filter {
+            flush(&[slot]);
+            continue;
+        }
+        if !crate::descriptor::names_table_entry(slot) {
+            C.prefiltered.add(1);
+            continue;
+        }
+        kept[have] = slot;
+        have += 1;
+        if have == kept.len() {
+            flush(&kept[..have]);
+            have = 0;
         }
     }
-    C.queued.fetch_add(n, Relaxed);
-    C.dropped.fetch_add(dropped, Relaxed);
-    WAKE.notify_one();
+    flush(&kept[..have]);
+    if queued != 0 {
+        C.queued.fetch_add(queued, Relaxed);
+        if dropped != 0 {
+            C.dropped.fetch_add(dropped, Relaxed);
+        }
+        WAKE.notify_one();
+    }
+}
+
+/// `VICTORY_TEX_PREP_FILTER` (default on, `=0` queues every written slot).
+fn prefilter_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEX_PREP_FILTER").is_none_or(|v| v != "0"))
 }
 
 fn workers() -> usize {
