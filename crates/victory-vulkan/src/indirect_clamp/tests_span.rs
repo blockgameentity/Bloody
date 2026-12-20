@@ -212,7 +212,7 @@ fn hint(writes: Option<&[(u64, u64)]>, args: Option<(u64, u64)>) -> Command {
     Command::DispatchHint(DispatchHint {
         writes: writes.map_or(WriteSet::Unknown, |w| WriteSet::Known(w.into())),
         args,
-        args_in_uav: true,
+        access: None, args_in_uav: true,
     })
 }
 
@@ -274,9 +274,9 @@ fn precise_counts_direct_dispatches_and_forgets_at_a_barrier() {
 fn precise_bounds_a_heap_writer_by_uav_memory() {
     use super::plan_oracle;
     use super::precise::{DispatchHint, WriteSet};
-    let heap_writer = Command::DispatchHint(DispatchHint { writes: WriteSet::Heap(Vec::new().into()), args: None, args_in_uav: true });
+    let heap_writer = Command::DispatchHint(DispatchHint { writes: WriteSet::Heap(Vec::new().into()), args: None, access: None, args_in_uav: true });
     let reader = |at: u64, in_uav: bool| {
-        Command::DispatchHint(DispatchHint { writes: WriteSet::Known(Vec::new().into()), args: Some((at, 12)), args_in_uav: in_uav })
+        Command::DispatchHint(DispatchHint { writes: WriteSet::Known(Vec::new().into()), args: Some((at, 12)), access: None, args_in_uav: in_uav })
     };
     let free = [bind(1), heap_writer.clone(), direct(), bind(2), reader(0x9000, false), ind(0), bind(3), reader(0x9010, false), ind(12)];
     assert_eq!(plan_oracle(&free, Barriers::Precise, &oracle).batches.len(), 1);
@@ -459,7 +459,7 @@ fn precise_differential_planner_handles_repeated_writes_directs_and_overlapping_
         repeated.push(bind(if step % 2 == 0 { 1 } else { 2 }));
         let (b, off) = records[step % records.len()];
         let args = (step % 5 != 0).then(|| (rec_addr(b, off), 12));
-        repeated.push(Command::DispatchHint(DispatchHint { writes: WriteSet::Known(disjoint.as_slice().into()), args, args_in_uav: true }));
+        repeated.push(Command::DispatchHint(DispatchHint { writes: WriteSet::Known(disjoint.as_slice().into()), args, access: None, args_in_uav: true }));
         repeated.push(if step % 5 == 0 { direct() } else { Command::DispatchIndirect { buffer: buf(b), offset: off } });
     }
     assert_precise_differential(&repeated);
@@ -491,7 +491,7 @@ fn precise_differential_planner_handles_repeated_writes_directs_and_overlapping_
                     _ => WriteSet::Unknown,
                 };
                 let args = (!is_direct && next_u64(&mut rng) % 16 != 0).then(|| (rec_addr(b, off), 12));
-                cmds.push(Command::DispatchHint(DispatchHint { writes, args, args_in_uav: next_u64(&mut rng) % 4 == 0 }));
+                cmds.push(Command::DispatchHint(DispatchHint { writes, args, access: None, args_in_uav: next_u64(&mut rng) % 4 == 0 }));
             }
             cmds.push(if is_direct { direct() } else { Command::DispatchIndirect { buffer: buf(b), offset: off } });
         }

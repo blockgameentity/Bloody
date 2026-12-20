@@ -201,7 +201,7 @@ pub fn command_work_stages(command: &Command) -> WorkStages {
 
 /// Whether `barrier` is a generic full-memory barrier (`MEMORY_WRITE` ->
 /// `MEMORY_READ | MEMORY_WRITE` across `ALL_COMMANDS`).
-fn is_generic_memory_barrier(barrier: &Barrier) -> bool {
+pub(crate) fn is_generic_memory_barrier(barrier: &Barrier) -> bool {
     use vk::AccessFlags2 as A;
     match *barrier {
         Barrier::Memory {

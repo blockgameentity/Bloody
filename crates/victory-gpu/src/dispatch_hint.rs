@@ -49,13 +49,18 @@ pub(crate) struct Info {
 /// A table slot at or past this index is not looked at by the root scan.
 const SCAN_VIEWS: u32 = 16;
 
-/// Whether hints are recorded (the mode is `precise` and the clamp is on).
+/// Whether hints are recorded for the clamp planner (the mode is `precise` and the clamp is on).
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         victory_vulkan::indirect_clamp::enabled()
             && victory_vulkan::indirect_clamp::barriers() == victory_vulkan::indirect_clamp::Barriers::Precise
     })
+}
+
+/// Whether a hint is recorded at all: the clamp planner wants it, or `VICTORY_BARRIER_RANGES` does.
+fn wanted() -> bool {
+    enabled() || victory_vulkan::barrier_ranges::mode() != victory_vulkan::barrier_ranges::Mode::Off
 }
 
 fn heap_unknown() -> bool {
@@ -106,7 +111,7 @@ pub(crate) fn classify(container: &[u8]) -> Info {
 }
 
 static CLASSES: Mutex<Option<HashMap<String, Info>>> = Mutex::new(None);
-static BOUND: Mutex<Option<HashMap<usize, (Info, Arc<str>)>>> = Mutex::new(None);
+static BOUND: Mutex<Option<HashMap<usize, (Info, Arc<str>, crate::dispatch_access::Prog)>>> = Mutex::new(None);
 /// Per program hash: `[heap_bounded, heap_unknown, unresolved_bounded, unresolved_unknown]`.
 static BY_HASH: Mutex<Option<HashMap<Arc<str>, [u64; 4]>>> = Mutex::new(None);
 /// Hashes listed in the counters (the programs with the most unknown write sets).
@@ -132,6 +137,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
     ] {
         out.push((name.to_owned(), v.load(Relaxed)));
     }
+    crate::dispatch_access::fields(out);
     let (n, saturated, bufs, textures) = crate::uav_memory::stats();
     out.push(("uav_memory.intervals".to_owned(), n as u64));
     out.push(("uav_memory.saturated".to_owned(), u64::from(saturated)));
@@ -150,7 +156,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
 
 /// A compute pipeline was bound on `list`.
 pub(crate) fn set_pipeline(list: usize, hash: &str, container: &[u8]) {
-    if !enabled() {
+    if !wanted() {
         return;
     }
     static ONCE: Once = Once::new();
@@ -160,19 +166,31 @@ pub(crate) fn set_pipeline(list: usize, hash: &str, container: &[u8]) {
         .get_or_insert_with(Default::default)
         .entry(hash.to_owned())
         .or_insert_with(|| classify(container));
-    BOUND.lock().get_or_insert_with(Default::default).insert(list, (info, hash.into()));
+    let prog = if victory_vulkan::barrier_ranges::mode() == victory_vulkan::barrier_ranges::Mode::Off {
+        crate::dispatch_access::Prog { ok: false, root_uav: true }
+    } else {
+        crate::dispatch_access::program(hash, container)
+    };
+    BOUND.lock().get_or_insert_with(Default::default).insert(list, (info, hash.into(), prog));
 }
 
 /// The hint for the dispatch `list` is about to record; `args` is an indirect record's address.
 pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
-    if !enabled() {
+    if !wanted() {
         return None;
     }
-    let (info, hash) = BOUND
+    let (info, hash, prog) = BOUND
         .lock()
         .as_ref()
         .and_then(|m| m.get(&list).cloned())
-        .unwrap_or((Info { class: Class::Heap, root_uav: true }, "?".into()));
+        .unwrap_or((Info { class: Class::Heap, root_uav: true }, "?".into(), crate::dispatch_access::Prog { ok: false, root_uav: true }));
+    // `VICTORY_BARRIER_RANGES` alone (the clamp is not in `precise`): nobody reads the write set.
+    let access = (victory_vulkan::barrier_ranges::mode() != victory_vulkan::barrier_ranges::Mode::Off)
+        .then(|| crate::dispatch_access::access(list, prog, args))
+        .flatten();
+    if !enabled() {
+        return Some(Command::DispatchHint(DispatchHint { writes: WriteSet::Unknown, args: args.map(|a| (a, 12)), args_in_uav: true, access }));
+    }
     let bump = |k: usize| {
         BY_HASH.lock().get_or_insert_with(Default::default).entry(hash.clone()).or_default()[k] += 1;
     };
@@ -219,7 +237,7 @@ pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
             ARGS_FREE.fetch_add(1, Relaxed);
         }
     }
-    Some(Command::DispatchHint(DispatchHint { writes, args: args.map(|a| (a, 12)), args_in_uav }))
+    Some(Command::DispatchHint(DispatchHint { writes, args: args.map(|a| (a, 12)), args_in_uav, access }))
 }
 
 #[cfg(test)]
