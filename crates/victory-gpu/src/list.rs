@@ -51,7 +51,7 @@ pub(crate) mod table_mirror;
 pub(crate) mod table_shared;
 mod table_slots;
 mod stamp_witness;
-mod stamp_stall;
+pub(crate) mod stamp_stall;
 mod heap_transient;
 mod table_census;
 mod table_store;

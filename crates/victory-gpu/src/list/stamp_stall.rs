@@ -8,6 +8,12 @@
 //! `/proc/self/task/<tid>/{stat,wchan,syscall}` (state R/S/D, CPU ticks, the futex address or the syscall it sits
 //! in). Counters `stamp_stall.{stuck,max_ms,reported}`.
 //!
+//! w148-ab: the same stalls (250-730 ms) sat in single submissions' `execute` (`pre_submit` max 1.25 s, GPU idle 5.5 ms/frame
+//! behind them) at the very moments the stamp jobs stood in `madvise(MADV_POPULATE_WRITE)` in D state; the run's cgroup was
+//! within 2.5-3.5 GiB of its 24 GiB limit. So the submit path registers its steps here too ([`Kind::ExecRecord`] ..
+//! [`Kind::ExecSubmit`]), and a stall line carries the cgroup's headroom and the memory-stall time (PSI `full`) since the
+//! run began, which says whether the step waited on the kernel's reclaim or on something of ours.
+//!
 //! Cost on the stamping path: one thread-local read, two relaxed stores and a clock read at the start of a job, one
 //! store and a clock read at its end (~50 ns against a stamp of 4-40 us).
 
@@ -18,13 +24,36 @@ const SLOTS: usize = 64;
 
 /// What a registered entry is doing, for the log line.
 #[derive(Clone, Copy)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Stamp = 1,
     Import = 2,
     Publish = 3,
+    /// `Recorder::execute`: recording the command buffers.
+    ExecRecord = 4,
+    /// `execute`, before the submit: the seam write-through flush.
+    ExecSeam = 5,
+    /// `execute`, before the submit: the urgent heap restamp (`heap_roots::flush_urgent`).
+    ExecUrgent = 6,
+    /// `execute`, before the submit: the sparse window's flush.
+    ExecSparse = 7,
+    /// `execute`: `vkQueueSubmit` and its bookkeeping.
+    ExecSubmit = 8,
 }
 
-const KINDS: [&str; 4] = ["idle", "heap stamp", "heap import", "publish stamp phase"];
+/// First kind that is a submit-path step (its log line says so).
+const FIRST_EXEC: u32 = Kind::ExecRecord as u32;
+
+const KINDS: [&str; 9] = [
+    "idle",
+    "heap stamp",
+    "heap import",
+    "publish stamp phase",
+    "exec record",
+    "exec pre-submit seam flush",
+    "exec pre-submit urgent restamp",
+    "exec pre-submit sparse flush",
+    "exec vkQueueSubmit",
+];
 
 struct Entry {
     start_ms: AtomicU64,
@@ -49,8 +78,10 @@ static MAX_MS: AtomicU64 = AtomicU64::new(0);
 static REPORTED: AtomicU64 = AtomicU64::new(0);
 static OVERFLOW: AtomicU64 = AtomicU64::new(0);
 static WATCHER: Mutex<Option<()>> = Mutex::new(None);
+/// Smallest cgroup headroom the watcher saw (sampled every 500 ms), KiB.
+static HEADROOM_MIN_KB: AtomicU64 = AtomicU64::new(u64::MAX);
 
-pub(super) fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_STAMP_STALL_WATCH").is_none_or(|v| v != "0"))
 }
@@ -98,10 +129,10 @@ fn my_entry() -> Option<&'static Entry> {
 
 /// Registers the running work of this thread until the guard drops. Nested guards are not tracked (the outer
 /// registration stays, the inner one is a no-op).
-pub(super) struct Guard(Option<&'static Entry>);
+pub(crate) struct Guard(Option<&'static Entry>);
 
 #[inline]
-pub(super) fn enter(kind: Kind, addr: u64) -> Guard {
+pub(crate) fn enter(kind: Kind, addr: u64) -> Guard {
     if !enabled() {
         return Guard(None);
     }
@@ -135,6 +166,7 @@ fn ensure_watcher() {
         return;
     }
     *w = Some(());
+    victory_core::pagecache::psi_baseline();
     crate::counters::register_provider(fields);
     if let Err(e) = std::thread::Builder::new().name("stamp-stall".into()).spawn(watch) {
         tracing::warn!(%e, "no stamp-stall watcher");
@@ -142,8 +174,15 @@ fn ensure_watcher() {
 }
 
 fn watch() {
+    let mut round = 0u32;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(100));
+        round = round.wrapping_add(1);
+        if round % 5 == 0
+            && let Some(m) = victory_core::pagecache::memcg_headroom_kb()
+        {
+            HEADROOM_MIN_KB.fetch_min(m, Relaxed);
+        }
         let now = now_ms();
         let limit = threshold_ms();
         for e in &TABLE {
@@ -153,14 +192,30 @@ fn watch() {
             }
             e.reported.store(start, Relaxed);
             REPORTED.fetch_add(1, Relaxed);
-            let kind = KINDS[(e.kind.load(Relaxed) as usize).min(KINDS.len() - 1)];
+            let kind_id = e.kind.load(Relaxed);
+            let kind = KINDS[(kind_id as usize).min(KINDS.len() - 1)];
             let tid = e.tid.load(Relaxed);
-            tracing::warn!(
-                kind, slot = format_args!("{:#x}", e.addr.load(Relaxed)), tid, wall_ms = now - start,
-                thread = %thread_state(tid), "a heap stamp job has run past the stall limit"
-            );
+            let mem = memory_note();
+            if kind_id >= FIRST_EXEC {
+                tracing::warn!(
+                    kind, value = e.addr.load(Relaxed), tid, wall_ms = now - start,
+                    thread = %thread_state(tid), memory = %mem, "a submission step has run past the stall limit"
+                );
+            } else {
+                tracing::warn!(
+                    kind, slot = format_args!("{:#x}", e.addr.load(Relaxed)), tid, wall_ms = now - start,
+                    thread = %thread_state(tid), memory = %mem, "a heap stamp job has run past the stall limit"
+                );
+            }
         }
     }
+}
+
+/// The limited cgroup's headroom now and the memory-stall time since the run began, for a stall line.
+fn memory_note() -> String {
+    let headroom = victory_core::pagecache::memcg_headroom_kb().map_or_else(|| "?".to_owned(), |kb| (kb >> 10).to_string());
+    let (some, full, max) = victory_core::pagecache::psi_delta().map_or((0, 0, 0), |p| (p.some_us / 1000, p.full_us / 1000, p.max_events));
+    format!("headroom_mib={headroom} psi_some_ms={some} psi_full_ms={full} max_events={max}")
 }
 
 /// One line of `/proc/self/task/<tid>`: state, CPU ticks (utime+stime), kernel wait channel, syscall.
@@ -185,6 +240,10 @@ fn thread_state(tid: u32) -> String {
 fn fields(out: &mut Vec<(String, u64)>) {
     for (n, v) in [("stuck", &STUCK), ("max_ms", &MAX_MS), ("reported", &REPORTED), ("overflow", &OVERFLOW)] {
         out.push((format!("stamp_stall.{n}"), v.load(Relaxed)));
+    }
+    let low = HEADROOM_MIN_KB.load(Relaxed);
+    if low != u64::MAX {
+        out.push(("stamp_stall.headroom_min_kb".to_owned(), low));
     }
 }
 
@@ -222,6 +281,37 @@ mod tests {
         drop(inner);
         assert!(overdue(0).iter().any(|(k, _)| *k == "publish stamp phase"));
         drop(outer);
+    }
+
+    #[test]
+    fn a_submit_step_is_named_in_the_stall_table() {
+        let _serial = crate::test_serial::lock();
+        let value = 0x5000_0000_u64 + u64::from(tid());
+        for (kind, name) in [
+            (Kind::ExecRecord, "exec record"),
+            (Kind::ExecSeam, "exec pre-submit seam flush"),
+            (Kind::ExecUrgent, "exec pre-submit urgent restamp"),
+            (Kind::ExecSparse, "exec pre-submit sparse flush"),
+            (Kind::ExecSubmit, "exec vkQueueSubmit"),
+        ] {
+            let g = enter(kind, value);
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            assert!(overdue(1).contains(&(name, value)), "{name}");
+            drop(g);
+            assert!(!overdue(0).iter().any(|(_, a)| *a == value), "{name} left its entry behind");
+        }
+        // Every kind has a name and the submit steps are the ones the exec log line picks out.
+        assert_eq!(KINDS.len(), Kind::ExecSubmit as usize + 1);
+        assert_eq!(FIRST_EXEC, 4);
+    }
+
+    #[test]
+    fn the_memory_note_is_one_line_of_key_values() {
+        let n = memory_note();
+        for key in ["headroom_mib=", "psi_some_ms=", "psi_full_ms=", "max_events="] {
+            assert!(n.contains(key), "{n}");
+        }
+        assert!(!n.contains('\n'));
     }
 
     #[test]
