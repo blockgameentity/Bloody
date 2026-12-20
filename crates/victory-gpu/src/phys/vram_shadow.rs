@@ -535,3 +535,13 @@ fn register_counters() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| crate::counters::register_provider(counts));
 }
+
+/// Only an exact, live small shadow is eligible for the late table repair.
+pub(crate) fn small_device(start: u64, len: u64) -> Option<u64> {
+    let (plan, id) = PUBLISHED.load().at(start)?;
+    if !plan.is_small() || plan.start != start || plan.len() != len {
+        return None;
+    }
+    let sh = shadow(id)?;
+    sh.life.is_live().then(|| sh.buf.first())
+}

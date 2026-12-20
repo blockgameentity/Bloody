@@ -95,6 +95,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     }
     // Per-lane submit lock acquired AFTER slot_wait so GPU waits never stall
     // shown_async / dump_async / framecap or other SUBMITTING waiters.
+    crate::list::roots::stamp_trace::before_submit(&slices);
     let locking = crate::counters::time(crate::counters::Stage::SubmitLock);
     let _submitting = if is_compute { crate::record::COMPUTE_SUBMITTING.lock() } else { crate::record::SUBMITTING.lock() };
     locking.done();

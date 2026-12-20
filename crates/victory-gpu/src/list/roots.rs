@@ -327,6 +327,16 @@ pub(crate) fn publish() -> u32 {
 /// was written and should be bound, or `None` when the previously bound slice
 /// is still current.
 pub(crate) fn flush_if_dirty(list: super::This, compute: bool) -> Option<u32> {
+    let result = flush_inner(list, compute);
+    if compute {
+        stamp_trace::after_flush(list as usize, result.is_some());
+    }
+    result
+}
+
+pub(crate) mod stamp_trace;
+
+fn flush_inner(list: super::This, compute: bool) -> Option<u32> {
     super::heap_roots::flush_urgent();
     let id = list as usize;
     let w = which(compute);
@@ -379,7 +389,8 @@ pub(crate) fn flush_if_dirty(list: super::This, compute: bool) -> Option<u32> {
 /// returns the parameters-ring offset to bind (used by `SetPipelineState` and
 /// topology rebinds, which always emit `BindDescriptorSets` after `BindPipeline`).
 pub(crate) fn ensure_published(list: super::This, compute: bool) -> u32 {
-    flush_if_dirty(list, compute).unwrap_or_else(|| offset_for(list, compute))
+    // Pipeline setup can still carry the previous shader’s tables. Trace only at dispatch.
+    flush_inner(list, compute).unwrap_or_else(|| offset_for(list, compute))
 }
 
 /// [`publish`] for `list` and `compute` root arguments.
