@@ -60,4 +60,4 @@ Plain run with `VICTORY_GPU_TIMESTAMPS=1` for the defaults, then
 
 Gate for the real `vkWaitSemaphores(ANY)` + host `vkSignalSemaphore` path (not CPU-testable; opt-in, 4000 short waits, no heavy memory):
 `scripts/gpu env VICTORY_GATES=G23 cargo nextest run -p victory-vulkan g23_ --no-capture` (`GATE G23 PASS ...`: timeout, at-once, wake p50/p99).
-Run it before the A/B: if the host-signal wake p99 is not tens of us, `fence_async` falls back to polling only through `VICTORY_FENCE_ASYNC_OOO=0`'s FIFO order, not to the old code.
+Run it before the A/B. `VICTORY_FENCE_ASYNC_OOO=0` keeps the FIFO order but still runs on the new waiter (there is no switch back to the old blocking worker); if G23 fails, the wake path is the thing to suspect.
