@@ -1,8 +1,8 @@
 //! The console's DirectStorage (`XCRDAPI.dll`) on non-Windows hosts.
 //!
 //! Implements `IDStorageFactoryX` (`OpenFile`, `CreateQueue`, `CreateStatusArray`,
-//! `SetStagingBufferSize`) backed by synchronous `pread` + `zlib-rs` + `bcpack`
-//! execution in [`portable_queue`]. Virtual console drives (`G:\`, `T:\`) are
+//! `SetStagingBufferSize`) backed by `pread` + `zlib-rs` + `bcpack`
+//! execution in [`portable_queue`] (`Submit` returns at once: `VICTORY_DSTORAGE_ASYNC`). Virtual console drives (`G:\`, `T:\`) are
 //! resolved through [`crate::volumes::path_of`].
 
 #![allow(non_snake_case)]
@@ -25,6 +25,10 @@ mod portable_reads;
 pub mod provenance;
 #[path = "portable_queue.rs"]
 mod queue;
+#[path = "portable_run.rs"]
+mod run;
+#[path = "portable_async.rs"]
+mod submit_async;
 
 use queue::{DStorageFile, Instance, QueueState, StatusArray};
 

@@ -28,7 +28,7 @@ static DECODE_NS: AlignedU64 = AlignedU64::new(0);
 static WRITE_NS: AlignedU64 = AlignedU64::new(0);
 static BYTES_IN: AlignedU64 = AlignedU64::new(0);
 static BYTES_OUT: AlignedU64 = AlignedU64::new(0);
-/// Wall time the title spent inside `Submit`, and how many it made.
+/// Wall time the title spent inside `Submit` (with `VICTORY_DSTORAGE_ASYNC` on: only the hand-over), and how many it made.
 static SUBMIT_NS: AlignedU64 = AlignedU64::new(0);
 static SUBMITS: AlignedU64 = AlignedU64::new(0);
 /// The longest one `Submit` kept the title waiting.
@@ -111,6 +111,52 @@ pub(super) fn submitted(start: Instant) {
     SUBMITS.0.fetch_add(1, Ordering::Relaxed);
 }
 
+// ---- asynchronous Submit (`VICTORY_DSTORAGE_ASYNC`) -------------------------
+//
+// With it on, `SUBMIT_NS`/`LONGEST_SUBMIT_NS` above are what the title's thread
+// still waits in `Submit` (taking the list and handing it over); these say
+// what happened behind it.
+
+/// Submissions the queue workers ran, the time they waited queued behind earlier ones
+/// and the time they took to run.
+static ASYNC_JOBS: AlignedU64 = AlignedU64::new(0);
+static ASYNC_WAIT_NS: AlignedU64 = AlignedU64::new(0);
+static ASYNC_LONGEST_WAIT_NS: AlignedU64 = AlignedU64::new(0);
+static ASYNC_RUN_NS: AlignedU64 = AlignedU64::new(0);
+/// The most submissions one queue had queued or running at once.
+static ASYNC_DEPTH_MAX: AlignedU64 = AlignedU64::new(0);
+/// `Close` calls that had to wait for work in flight, and how long.
+static ASYNC_DRAINS: AlignedU64 = AlignedU64::new(0);
+static ASYNC_DRAIN_NS: AlignedU64 = AlignedU64::new(0);
+
+/// A submission was queued; `depth` = queued + running for its queue.
+pub(super) fn async_depth(depth: usize) {
+    ASYNC_DEPTH_MAX.0.fetch_max(depth as u64, Ordering::Relaxed);
+}
+
+/// A worker finished a submission queued at `queued` and started at `started`.
+pub(super) fn async_job(queued: Instant, started: Instant) {
+    let wait = started.duration_since(queued).as_nanos() as u64;
+    ASYNC_JOBS.0.fetch_add(1, Ordering::Relaxed);
+    ASYNC_WAIT_NS.0.fetch_add(wait, Ordering::Relaxed);
+    ASYNC_LONGEST_WAIT_NS.0.fetch_max(wait, Ordering::Relaxed);
+    ASYNC_RUN_NS.0.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// A `Close` waited since `start` for work in flight.
+pub(super) fn async_drained(start: Instant) {
+    ASYNC_DRAINS.0.fetch_add(1, Ordering::Relaxed);
+    ASYNC_DRAIN_NS.0.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// The asynchronous counters as `(jobs, wait_ms, longest_wait_ms, run_ms, depth_max, drains, drain_ms)`.
+#[cfg(test)]
+pub(super) fn async_totals() -> (u64, u64, u64, u64, u64, u64, u64) {
+    let ms = |c: &AlignedU64| c.0.load(Ordering::Relaxed) / 1_000_000;
+    let n = |c: &AlignedU64| c.0.load(Ordering::Relaxed);
+    (n(&ASYNC_JOBS), ms(&ASYNC_WAIT_NS), ms(&ASYNC_LONGEST_WAIT_NS), ms(&ASYNC_RUN_NS), n(&ASYNC_DEPTH_MAX), n(&ASYNC_DRAINS), ms(&ASYNC_DRAIN_NS))
+}
+
 /// Counts one read; a failed one is said (bounded), and the running totals at
 /// powers of two and every 4096 reads.
 pub(super) fn note_read(options: u64, source: u64, destination: u64, res: Result<(), i32>) {
@@ -142,6 +188,13 @@ pub(super) fn note_read(options: u64, source: u64, destination: u64, res: Result
             submit_ms = ms(&SUBMIT_NS),
             longest_submit_ms = ms(&LONGEST_SUBMIT_NS),
             submits = SUBMITS.0.load(Ordering::Relaxed),
+            async_jobs = ASYNC_JOBS.0.load(Ordering::Relaxed),
+            async_wait_ms = ms(&ASYNC_WAIT_NS),
+            async_longest_wait_ms = ms(&ASYNC_LONGEST_WAIT_NS),
+            async_run_ms = ms(&ASYNC_RUN_NS),
+            async_depth_max = ASYNC_DEPTH_MAX.0.load(Ordering::Relaxed),
+            async_drains = ASYNC_DRAINS.0.load(Ordering::Relaxed),
+            async_drain_ms = ms(&ASYNC_DRAIN_NS),
             in_mib = mib(&BYTES_IN),
             out_mib = mib(&BYTES_OUT),
             "dstorage(portable): reads so far"
