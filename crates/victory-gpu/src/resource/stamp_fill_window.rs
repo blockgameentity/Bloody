@@ -122,10 +122,12 @@ pub(super) fn adapt_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_ADAPT").is_some_and(|v| v == "1"))
 }
 
-/// `VICTORY_FILL_CLIP_NEXT` (on; `=0` = old): a window's headroom and grid rounding stop at the next import (never swallow it).
+/// `VICTORY_FILL_CLIP_NEXT=1` (off since w218): a window's headroom and grid rounding stop at the next import (never swallow it).
+/// On in w218 it made 9,165 fill imports (w217: 1,746) and 27 GB of fill-over-fill re-pins: each clipped window left the next
+/// view short, so it was filled again.
 pub(super) fn clip_next_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_FILL_CLIP_NEXT").is_some_and(|v| v == "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_CLIP_NEXT").is_some_and(|v| v == "1"))
 }
 
 /// `VICTORY_FILL_HEAT` (8): window imports made in one 16 MiB region per doubling of its grid cell.

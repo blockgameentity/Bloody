@@ -49,7 +49,7 @@ The cycle itself (a shadow is created, straddled, sent home, again) is untouched
 
 | switch | default | |
 |---|---|---|
-| `VICTORY_FILL_CLIP_NEXT` | on (`=0` old) | headroom and grid rounding of a window stop at the next import that starts at/after the view's end (never below the view). Invariant, not a size win: a window no longer swallows a neighbour for headroom. |
+| `VICTORY_FILL_CLIP_NEXT` | **off since w218** (`=1` on; w218: fill imports 1,746 -> 9,165, 27 GB fill-over-fill re-pins) | headroom and grid rounding of a window stop at the next import that starts at/after the view's end (never below the view). Invariant, not a size win: a window no longer swallows a neighbour for headroom. |
 | `VICTORY_FILL_ADAPT` | **off** (`=1`) | grid x2 per `VICTORY_FILL_HEAT` (8) windows made in a 16 MiB region (max 16 MiB), growth x4/x8/x16 after repeated growth of one base |
 
 Model (`w217_fill_variants`: 24 buffers read 600 KiB further per step to 24 MiB + 200 neighbouring 600 KiB views; cost = 435 us/MiB pinned +
