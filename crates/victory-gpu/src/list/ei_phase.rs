@@ -1,0 +1,268 @@
+//! `t.ei.*`: where the title's `ExecuteIndirect` hook spends its time, by phase (`VICTORY_EI_PHASES`).
+//!
+//! w218 (`list_record.execute_indirect` 9.9 ms/frame on the critical path, ~3,900 calls a frame over five job threads, 11 stalls of
+//! 0.9 s and 4 of 0.7 s in `__futex_wait`): the critical-path trace names the hook, never what inside it. Nothing timed the hook's
+//! own steps, and its locks (the taint book, the mirror map, `REG`) had no wait timer.
+//!
+//! * `t.ei.hook.{calls,sum_us,max_us,over_1ms,over_10ms,over_100ms}`: **every** call, two clock reads, batched in the thread and
+//!   added to the shared row every 256 calls. `over_*` count calls longer than 1 / 10 / 100 ms: the stalls.
+//! * `t.ei.<phase>.{count,sum_us,max_us,over_1ms}`: one call in [`SAMPLE`] per thread is timed phase by phase (`mark` charges the time
+//!   since the previous mark to the phase it names); `count` and `sum_us` are scaled by [`SAMPLE`], `max_us` is the largest sampled
+//!   segment. `VICTORY_EI_PHASES=all` times every call (a clock per mark: a diagnostic), `=0` turns all of it off.
+//!
+//! The phases, in the hook's order: `sig` (signature layout, argument and count buffer addresses), `notes` (written / indirect-argument
+//! page notes), `stats` (`indirect_stats::note`), `compute_hooks` (audit, taint, placement, skin hooks of a dispatch kind, the texture
+//! trace of a draw kind), `skip` (`taint::skip_indirect` and `skip_draw`), `keep_whole`, `spans` (`device_span_for` of the arguments and
+//! the count), `flush` (`flush_roots`), `record` (the dispatch hint and the stream command), `after` (everything past the record).
+
+use std::cell::Cell;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
+
+/// One call in this many is timed phase by phase.
+pub(crate) const SAMPLE: u32 = 16;
+/// Calls between two additions of a thread's batch to the shared rows.
+const FLUSH_EVERY: u32 = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Phase {
+    Sig,
+    Notes,
+    Stats,
+    ComputeHooks,
+    Skip,
+    KeepWhole,
+    Spans,
+    Flush,
+    Record,
+    After,
+}
+
+const PHASES: usize = 10;
+const NAMES: [&str; PHASES] = ["sig", "notes", "stats", "compute_hooks", "skip", "keep_whole", "spans", "flush", "record", "after"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Off,
+    Sampled,
+    All,
+}
+
+fn mode() -> Mode {
+    static M: OnceLock<Mode> = OnceLock::new();
+    *M.get_or_init(|| parse(std::env::var("VICTORY_EI_PHASES").ok().as_deref()))
+}
+
+fn parse(v: Option<&str>) -> Mode {
+    match v.map(str::trim) {
+        Some("0" | "off" | "false" | "no") => Mode::Off,
+        Some("all") => Mode::All,
+        _ => Mode::Sampled,
+    }
+}
+
+#[derive(Default)]
+struct Row {
+    count: AtomicU64,
+    sum_ns: AtomicU64,
+    max_ns: AtomicU64,
+    over_1ms: AtomicU64,
+}
+
+#[derive(Default)]
+struct Hook {
+    calls: AtomicU64,
+    sum_ns: AtomicU64,
+    max_ns: AtomicU64,
+    over_1ms: AtomicU64,
+    over_10ms: AtomicU64,
+    over_100ms: AtomicU64,
+}
+
+#[derive(Default)]
+struct Shared {
+    phases: [Row; PHASES],
+    hook: Hook,
+}
+
+fn shared() -> &'static Shared {
+    static S: OnceLock<Shared> = OnceLock::new();
+    S.get_or_init(|| {
+        crate::counters::register_provider(fields);
+        Shared::default()
+    })
+}
+
+fn fields(out: &mut Vec<(String, u64)>) {
+    let s = shared();
+    let h = &s.hook;
+    for (what, v) in [
+        ("calls", h.calls.load(Relaxed)),
+        ("sum_us", h.sum_ns.load(Relaxed) / 1000),
+        ("max_us", h.max_ns.load(Relaxed) / 1000),
+        ("over_1ms", h.over_1ms.load(Relaxed)),
+        ("over_10ms", h.over_10ms.load(Relaxed)),
+        ("over_100ms", h.over_100ms.load(Relaxed)),
+    ] {
+        out.push((format!("t.ei.hook.{what}"), v));
+    }
+    for (name, r) in NAMES.iter().zip(&s.phases) {
+        for (what, v) in [
+            ("count", r.count.load(Relaxed)),
+            ("sum_us", r.sum_ns.load(Relaxed) / 1000),
+            ("max_us", r.max_ns.load(Relaxed) / 1000),
+            ("over_1ms", r.over_1ms.load(Relaxed)),
+        ] {
+            out.push((format!("t.ei.{name}.{what}"), v));
+        }
+    }
+}
+
+/// A thread's unflushed batch.
+struct Local {
+    n: Cell<u32>,
+    sampled: Cell<bool>,
+    last: Cell<Option<Instant>>,
+    count: [Cell<u64>; PHASES],
+    sum_ns: [Cell<u64>; PHASES],
+    max_ns: [Cell<u64>; PHASES],
+    over_1ms: [Cell<u64>; PHASES],
+    calls: Cell<u64>,
+    hook_ns: Cell<u64>,
+    hook_max: Cell<u64>,
+    over: [Cell<u64>; 3],
+}
+
+impl Local {
+    const fn new() -> Self {
+        Self {
+            n: Cell::new(0),
+            sampled: Cell::new(false),
+            last: Cell::new(None),
+            count: [const { Cell::new(0) }; PHASES],
+            sum_ns: [const { Cell::new(0) }; PHASES],
+            max_ns: [const { Cell::new(0) }; PHASES],
+            over_1ms: [const { Cell::new(0) }; PHASES],
+            calls: Cell::new(0),
+            hook_ns: Cell::new(0),
+            hook_max: Cell::new(0),
+            over: [const { Cell::new(0) }; 3],
+        }
+    }
+
+    fn flush(&self, weight: u64) {
+        let s = shared();
+        for (i, r) in s.phases.iter().enumerate() {
+            let c = self.count[i].replace(0);
+            if c != 0 {
+                r.count.fetch_add(c * weight, Relaxed);
+                r.sum_ns.fetch_add(self.sum_ns[i].replace(0) * weight, Relaxed);
+                r.max_ns.fetch_max(self.max_ns[i].replace(0), Relaxed);
+                r.over_1ms.fetch_add(self.over_1ms[i].replace(0) * weight, Relaxed);
+            }
+        }
+        let h = &s.hook;
+        h.calls.fetch_add(self.calls.replace(0), Relaxed);
+        h.sum_ns.fetch_add(self.hook_ns.replace(0), Relaxed);
+        h.max_ns.fetch_max(self.hook_max.replace(0), Relaxed);
+        for (cell, shared) in self.over.iter().zip([&h.over_1ms, &h.over_10ms, &h.over_100ms]) {
+            let v = cell.replace(0);
+            if v != 0 {
+                shared.fetch_add(v, Relaxed);
+            }
+        }
+    }
+
+    fn charge(&self, phase: Phase, ns: u64) {
+        let i = phase as usize;
+        self.count[i].set(self.count[i].get() + 1);
+        self.sum_ns[i].set(self.sum_ns[i].get() + ns);
+        if ns > self.max_ns[i].get() {
+            self.max_ns[i].set(ns);
+        }
+        if ns >= 1_000_000 {
+            self.over_1ms[i].set(self.over_1ms[i].get() + 1);
+        }
+    }
+}
+
+thread_local! {
+    static LOCAL: Local = const { Local::new() };
+}
+
+/// The whole hook call, timed until the guard drops.
+pub(crate) struct Call {
+    began: Option<Instant>,
+}
+
+/// Starts timing one hook call (nothing at all under `VICTORY_EI_PHASES=0`).
+#[inline]
+pub(crate) fn begin() -> Call {
+    let mode = mode();
+    if mode == Mode::Off {
+        return Call { began: None };
+    }
+    let now = Instant::now();
+    LOCAL.with(|l| {
+        let n = l.n.get().wrapping_add(1);
+        l.n.set(n);
+        let sampled = mode == Mode::All || n % SAMPLE == 0;
+        l.sampled.set(sampled);
+        l.last.set(sampled.then_some(now));
+    });
+    Call { began: Some(now) }
+}
+
+/// Charges the time since the previous mark (or the start of the call) to `phase`, on a sampled call.
+#[inline]
+pub(crate) fn mark(phase: Phase) {
+    let _ = LOCAL.try_with(|l| {
+        if !l.sampled.get() {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(prev) = l.last.replace(Some(now)) {
+            l.charge(phase, now.saturating_duration_since(prev).as_nanos() as u64);
+        }
+    });
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        let Some(began) = self.began else { return };
+        let end = Instant::now();
+        let ns = end.saturating_duration_since(began).as_nanos() as u64;
+        let _ = LOCAL.try_with(|l| {
+            if l.sampled.get()
+                && let Some(prev) = l.last.replace(None)
+            {
+                l.charge(Phase::After, end.saturating_duration_since(prev).as_nanos() as u64);
+            }
+            l.calls.set(l.calls.get() + 1);
+            l.hook_ns.set(l.hook_ns.get() + ns);
+            if ns > l.hook_max.get() {
+                l.hook_max.set(ns);
+            }
+            for (cell, floor) in l.over.iter().zip([1_000_000u64, 10_000_000, 100_000_000]) {
+                if ns >= floor {
+                    cell.set(cell.get() + 1);
+                }
+            }
+            if l.n.get() % FLUSH_EVERY == 0 {
+                l.flush(if mode() == Mode::All { 1 } else { u64::from(SAMPLE) });
+            }
+        });
+    }
+}
+
+/// Adds this thread's batch to the shared rows now (tests, and a thread about to idle).
+#[cfg(test)]
+pub(crate) fn flush_here() {
+    LOCAL.with(|l| l.flush(if mode() == Mode::All { 1 } else { u64::from(SAMPLE) }));
+}
+
+#[cfg(test)]
+#[path = "ei_phase_tests.rs"]
+mod tests;

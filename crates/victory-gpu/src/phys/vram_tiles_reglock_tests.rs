@@ -121,3 +121,33 @@ fn every_site_has_a_counter_row() {
     }
     assert_eq!(out.len(), 12 * 16);
 }
+
+/// `vram_tiles.reg.<waiter>.on_<holder>_us`: the wait is charged to the site that held the lock when it began.
+#[test]
+fn a_wait_is_charged_to_the_site_that_held_the_lock() {
+    fn cell(waiter: &str, holder: &str) -> u64 {
+        let mut out = Vec::new();
+        push(&mut out);
+        let key = format!("vram_tiles.reg.{waiter}.on_{holder}_us");
+        out.iter().find(|(k, _)| *k == key).map_or(0, |(_, v)| *v)
+    }
+    let lock = Arc::new(RegLock::default());
+    let before = (cell("fault", "promoter"), cell("fault", "census"));
+    let l2 = lock.clone();
+    let holder = std::thread::Builder::new()
+        .name("vram-promote".into())
+        .spawn(move || {
+            let g = l2.lock();
+            std::thread::sleep(Duration::from_millis(60));
+            drop(g);
+        })
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(15));
+    let l3 = lock.clone();
+    let waiter = std::thread::Builder::new().name("devmem-svc-8".into()).spawn(move || drop(l3.lock())).unwrap();
+    holder.join().unwrap();
+    waiter.join().unwrap();
+    assert!(cell("fault", "promoter") - before.0 >= 20_000, "charged to the promoter");
+    assert_eq!(cell("fault", "census"), before.1, "and to no one else");
+    assert_eq!(HOLDER.load(Relaxed), NO_HOLDER, "nobody holds it now");
+}

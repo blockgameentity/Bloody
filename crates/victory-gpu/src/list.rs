@@ -21,6 +21,7 @@ use crate::resource::PAGEABLE_IIDS;
 pub(crate) mod heap_owners;
 pub(crate) mod heap_index;
 pub(crate) mod heap_roots;
+pub(crate) mod ei_phase;
 pub(crate) mod indirect_stats;
 pub(crate) mod roots;
 pub(crate) mod value_wait_diag;
@@ -1409,12 +1410,14 @@ extern "win64" fn execute_indirect(
     count_offset: u64,
 ) {
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_INDIRECT);
+    let _ei = ei_phase::begin();
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    ei_phase::mark(ei_phase::Phase::Sig);
     let mut ran = false;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())

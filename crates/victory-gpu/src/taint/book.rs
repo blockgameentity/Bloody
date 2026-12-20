@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::index::{self, Index};
+use super::quick::Quick;
 
 /// Ranges kept per frame (a frame names a few hundred buffers at most).
 const MAX_RANGES: usize = 4096;
@@ -62,6 +63,8 @@ pub(crate) struct Book {
     wild: Option<String>,
     /// Dropped dispatches per producer label.
     drops: HashMap<String, u64>,
+    /// The lock-free summary of this frame's ranges, for the global book (`VICTORY_TAINT_QUICK`).
+    quick: Option<&'static Quick>,
 }
 
 /// What a dropped dispatch asks of its producer's name, made once per hash.
@@ -119,7 +122,15 @@ impl Book {
             accumulating: Default::default(),
             wild: None,
             drops: HashMap::new(),
+            quick: None,
         }
+    }
+
+    /// Keeps `quick` in step with this book from now on (it describes this book's current frame).
+    pub(crate) fn with_quick(mut self, quick: &'static Quick) -> Self {
+        quick.reset(self.frame);
+        self.quick = Some(quick);
+        self
     }
 
     fn roll(&mut self, frame: u64) {
@@ -131,6 +142,9 @@ impl Book {
             self.extra_inputs.clear();
             self.extra_policy.clear();
             self.wild = None;
+            if let Some(q) = self.quick {
+                q.reset(frame);
+            }
         }
     }
 
@@ -174,12 +188,18 @@ impl Book {
     /// Taints `ranges` (`start`, `len`) in `frame`.
     pub(crate) fn add(&mut self, frame: u64, producer: &str, ranges: &[(u64, u64)]) {
         self.roll(frame);
+        if let Some(q) = self.quick {
+            q.note(ranges, true);
+        }
         push(&mut self.ranges, producer, ranges);
     }
 
     /// Notes what the old rules would have tainted (see [`Extra`]).
     pub(crate) fn add_extra(&mut self, frame: u64, producer: &str, why: Extra, ranges: &[(u64, u64)]) {
         self.roll(frame);
+        if let Some(q) = self.quick {
+            q.note(ranges, why == Extra::Policy);
+        }
         if self.fast {
             self.add_extra_indexed(producer, why, ranges);
             return;
@@ -196,6 +216,9 @@ impl Book {
     /// Marks every indirect mesh/dispatch of `frame` suspect.
     pub(crate) fn add_wild(&mut self, frame: u64, producer: &str) {
         self.roll(frame);
+        if let Some(q) = self.quick {
+            q.note_wild();
+        }
         self.wild.get_or_insert_with(|| producer.to_owned());
     }
 
