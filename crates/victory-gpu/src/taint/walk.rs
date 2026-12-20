@@ -195,3 +195,12 @@ pub(super) fn take_handoff(list: usize) -> Option<Roots> {
         }
     })
 }
+
+/// Runs `f` on the roots `on_dispatch` of this thread just walked for `list`, leaving them for the hint
+/// (`None` for any other list or when nothing was handed over): the placement census asks the same question.
+pub(super) fn peek_handoff<R>(list: usize, f: impl FnOnce(&Roots) -> R) -> Option<R> {
+    HANDOFF.with(|h| match &*h.borrow() {
+        Some((l, roots)) if *l == list => Some(f(roots)),
+        _ => None,
+    })
+}

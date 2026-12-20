@@ -1110,8 +1110,9 @@ mod record_call {
     pub(super) fn dispatch(this: This, x: u32, y: u32, z: u32) {
         crate::indirect_audit::note_compute_dispatch(this as usize);
         crate::devmem::on_dispatch(this as usize, true);
-        crate::placement::on_dispatch(this as usize);
         crate::taint::on_dispatch(this as usize);
+        // After the taint hook: the census reuses the walk it made (`VICTORY_CENSUS_HANDOFF`).
+        crate::placement::on_dispatch(this as usize);
         crate::skin_alloc::on_dispatch(this as usize);
         super::state::flush_roots(this, true);
         if let Some(hint) = crate::dispatch_hint::hint(this as usize, None) {

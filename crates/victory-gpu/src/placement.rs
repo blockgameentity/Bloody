@@ -25,6 +25,8 @@ use std::sync::Once;
 
 use rustc_hash::FxHashMap;
 
+use crate::placement_defer as defer;
+
 /// Census frames: one in this many (`VICTORY_PLACEMENT_EVERY`).
 pub(crate) const DEFAULT_EVERY: u64 = 16;
 /// Draws resolved: one in this many, each counted with this weight.
@@ -171,7 +173,7 @@ static DRAWS: AtomicU64 = AtomicU64::new(0);
 static UNRESOLVED: AtomicU64 = AtomicU64::new(0);
 static STAMP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn flush(t: &Tally) {
+pub(crate) fn flush(t: &Tally) {
     for a in 0..2 {
         for c in 0..CELLS {
             if t.views[a][c] != 0 {
@@ -263,7 +265,8 @@ fn register() {
 }
 
 fn note_frame(frame: u64) {
-    if LAST_FRAME.swap(frame, Relaxed) != frame {
+    // A load first: every census-frame dispatch of every thread comes here, and the swap writes a shared line.
+    if LAST_FRAME.load(Relaxed) != frame && LAST_FRAME.swap(frame, Relaxed) != frame {
         FRAMES.fetch_add(1, Relaxed);
     }
 }
@@ -286,7 +289,8 @@ pub(crate) fn on_dispatch(list: usize) {
     let Some(frame) = census_frame() else { return };
     register();
     note_frame(frame);
-    let (writes, reads) = crate::taint::written_and_read(list, true);
+    // `taint::on_dispatch` ran first: its walk of this dispatch's tables answers (`VICTORY_CENSUS_HANDOFF`).
+    let (writes, reads) = crate::taint::written_and_read_after_hook(list);
     crate::bvh_audit::on_dispatch(list, &writes, &reads);
     DISPATCHES.fetch_add(1, Relaxed);
     if writes.is_empty() && reads.is_empty() {
@@ -294,6 +298,10 @@ pub(crate) fn on_dispatch(list: usize) {
         return;
     }
     crate::placement_kernels::on_dispatch(list, &writes, &reads, |a, n| memo_classify(frame, a, n));
+    if defer::enabled() {
+        defer::note(frame, &writes, &reads, 1);
+        return;
+    }
     flush(&census(&writes, &reads, 1, &mut |a, n| memo_classify(frame, a, n)));
     crate::placement_np::count(&writes, &reads, 1);
 }
@@ -312,6 +320,10 @@ pub(crate) fn on_draw(list: usize) {
     let (_, reads) = crate::taint::written_and_read(list, false);
     crate::bvh_audit::on_draw(list, &reads);
     DRAWS.fetch_add(DRAW_SAMPLE, Relaxed);
+    if defer::enabled() {
+        defer::note(frame, &[], &reads, DRAW_SAMPLE);
+        return;
+    }
     flush(&census(&[], &reads, DRAW_SAMPLE, &mut |a, n| memo_classify(frame, a, n)));
     crate::placement_np::count(&[], &reads, DRAW_SAMPLE);
 }
@@ -350,6 +362,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
         }
     }
     crate::placement_np::fields(out);
+    defer::fields(out);
     for (name, i) in [("tile_stamps", 0), ("tile_stamp_bytes", 1), ("host_stamps", 2), ("host_stamp_bytes", 3)] {
         out.push((format!("placement.stamp.{name}"), STAMP[i].load(Relaxed)));
     }
