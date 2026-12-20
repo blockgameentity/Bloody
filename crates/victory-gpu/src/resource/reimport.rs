@@ -61,6 +61,8 @@ static GROWN: AtomicU64 = AtomicU64::new(0);
 static GROWN_BYTES: AtomicU64 = AtomicU64::new(0);
 static GROW_SKIP_CAP: AtomicU64 = AtomicU64::new(0);
 static GROW_SKIP_ROOM: AtomicU64 = AtomicU64::new(0);
+/// `skipped_room` by the limit that left no headroom: `[run_end, next_import, span_limit, headroom]`.
+static GROW_SKIP_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static CLIPPED: AtomicU64 = AtomicU64::new(0);
 static CLIP_SAVED: AtomicU64 = AtomicU64::new(0);
 static PARTIAL: AtomicU64 = AtomicU64::new(0);
@@ -136,6 +138,10 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("import.grow.headroom_bytes", &GROWN_BYTES),
         ("import.grow.skipped_cap", &GROW_SKIP_CAP),
         ("import.grow.skipped_room", &GROW_SKIP_ROOM),
+        ("import.grow.skipped_room.run_end", &GROW_SKIP_BY[0]),
+        ("import.grow.skipped_room.next_import", &GROW_SKIP_BY[1]),
+        ("import.grow.skipped_room.span_limit", &GROW_SKIP_BY[2]),
+        ("import.grow.skipped_room.headroom", &GROW_SKIP_BY[3]),
         ("import.clip.clipped", &CLIPPED),
         ("import.clip.saved_bytes", &CLIP_SAVED),
         ("import.partial_retire.windows", &PARTIAL),
@@ -248,6 +254,25 @@ pub(super) enum Grown {
     OverCap,
 }
 
+/// Pure: which limit left no room for headroom beyond `target_end` (index into `GROW_SKIP_BY`): the end of the readable run,
+/// the next import, the span limit, or the headroom cap itself (the existing import is too short to double past the view).
+pub(super) fn binding_limit(g: &Grow) -> usize {
+    let (es, ee) = g.existing;
+    let extra = (ee - es.min(ee)).min(g.max_extra);
+    let own = ee.saturating_add(extra);
+    let span = es.saturating_add(g.max_span);
+    let m = g.avail_end.min(g.next_start).min(span).min(own);
+    if m == g.avail_end {
+        0
+    } else if m == g.next_start {
+        1
+    } else if m == span {
+        2
+    } else {
+        3
+    }
+}
+
 pub(super) fn grow_end(g: &Grow) -> Grown {
     let (es, ee) = g.existing;
     let want = g.target_end;
@@ -277,7 +302,7 @@ pub(super) fn grow(address: u64, existing: Option<(u64, u64)>, target_end: u64, 
     let next_start = super::next_import_start(ee, ee.saturating_add(grow_max().saturating_mul(2)));
     let live = grown_live(|b, e| super::import_range(b) == Some((b, e)));
     let _ = address;
-    match grow_end(&Grow {
+    let plan = Grow {
         existing: (es, ee),
         target_end,
         avail_end,
@@ -286,10 +311,12 @@ pub(super) fn grow(address: u64, existing: Option<(u64, u64)>, target_end: u64, 
         max_extra: grow_max(),
         live,
         live_cap: grow_live_cap(),
-    }) {
+    };
+    match grow_end(&plan) {
         Grown::To(end) => end,
         Grown::NoRoom => {
             GROW_SKIP_ROOM.fetch_add(1, Relaxed);
+            GROW_SKIP_BY[binding_limit(&plan)].fetch_add(1, Relaxed);
             target_end
         }
         Grown::OverCap => {

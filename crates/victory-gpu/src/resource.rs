@@ -316,6 +316,11 @@ mod stamp_fill;
 mod stamp_fill_window;
 #[path = "resource/reimport.rs"]
 mod reimport;
+#[path = "resource/window_restore.rs"]
+mod window_restore;
+#[cfg(test)]
+#[path = "resource/reimport_r2_tests.rs"]
+mod reimport_r2_tests;
 pub(crate) use import_cache::{HostSpan, covered_device_address, host_span, root_device_address, tables_generation};
 
 pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> u64 {
@@ -1196,6 +1201,7 @@ pub(crate) fn retire_imports(start: u64, end: u64) -> u64 {
     if end <= start {
         return 0;
     }
+    window_restore::invalidate(start, end);
     if end <= IMPORT_MIN.load(std::sync::atomic::Ordering::Acquire)
         || start >= IMPORT_MAX.load(std::sync::atomic::Ordering::Acquire)
     {
@@ -4101,13 +4107,16 @@ pub(crate) fn devmem_publish(va: u64, len: u64, buffer: u64, device: u64, into: 
         let orphans = {
             let mut all = IMPORTS.write();
             let mut held = IMPORT_HELD.write();
+            window_restore::capture(&all, va, va + len);
             overlay::insert(&mut all, Some(&mut *held), va, va + len, (buffer, device, into)).1
         };
         for h in orphans {
             crate::remap::retire_unlisted(h, 0);
         }
     } else {
-        let _ = overlay::insert::<()>(&mut IMPORTS.write(), None, va, va + len, (buffer, device, into));
+        let mut all = IMPORTS.write();
+        window_restore::capture(&all, va, va + len);
+        let _ = overlay::insert::<()>(&mut all, None, va, va + len, (buffer, device, into));
     }
     crate::list::heap_roots::on_import_retired(va, va + len);
 }
@@ -4150,6 +4159,40 @@ pub(crate) fn devmem_retract(va: u64, len: u64, may_wait: bool) {
         DEFERRED_COUNT.store(q.len(), std::sync::atomic::Ordering::Release);
     }
     crate::list::heap_roots::on_import_retired(va, va + len);
+}
+
+/// `VICTORY_WINDOW_RESTORE`: the window `va..va+len` of a shadow that went home was cut out of a big host import (recorded by
+/// [`devmem_publish`]); the hole it left is entered again with the mapping it replaced, so the next view over the import is one
+/// device range and nothing is pinned again (`resource/window_restore.rs`). `limit`: how long the table may be waited for
+/// (`None`: not at all, the caller may hold it); a busy table leaves the hole, as before. Call after the pages are open again.
+pub(crate) fn restore_window(va: u64, len: u64, limit: Option<std::time::Duration>) {
+    if !window_restore::on() || len == 0 {
+        return;
+    }
+    apply_deferred_retracts();
+    if DEFERRED_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        // The retract has not landed: restoring now would be removed again with it.
+        window_restore::busy();
+        return;
+    }
+    let Some(cut) = window_restore::take(va, va + len) else { return };
+    let all = match limit {
+        Some(l) => IMPORTS.try_write_for(l),
+        None => IMPORTS.try_write(),
+    };
+    let Some(mut all) = all else {
+        window_restore::busy();
+        return;
+    };
+    let Some(mut held) = IMPORT_HELD.try_write() else {
+        window_restore::busy();
+        return;
+    };
+    let (bytes, moved) = window_restore::apply(&mut all, &mut held, &cut);
+    drop(held);
+    drop(all);
+    window_restore::done(bytes);
+    overlay::report(moved);
 }
 
 #[cfg(test)]
