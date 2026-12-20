@@ -58,6 +58,7 @@ mod bvh_triangle;
 mod cfg_dom;
 mod cfg_graph;
 pub mod barrier_flow;
+pub(crate) mod barrier_uniform;
 mod cfg_norm;
 mod code_table;
 mod compare;

@@ -111,6 +111,8 @@ const KEYED: &[&str] = &[
     "VICTORY_GVN_FORMAT",
     "VICTORY_GVN_SMEM",
     "VICTORY_BARRIER_SCALAR_CMP",
+    "VICTORY_BARRIER_UNIFORM_VALU",
+    "VICTORY_GVN_LATE",
     "VICTORY_ROTATED_LOOPS",
     "VICTORY_RESOLVE_LICM",
     // `1`: a store's descriptor resolve is an invariant call plus the bounds test (`resolve_write`).

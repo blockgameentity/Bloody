@@ -77,7 +77,7 @@ fn every_switch_the_translator_reads_is_keyed_or_tooling() {
 fn todays_ab_switches_are_classified() {
     let (fast, emit): (BTreeSet<_>, BTreeSet<_>) =
         (crate::fast_cache::key_vars().iter().copied().collect(), crate::emitter::key_vars().iter().copied().collect());
-    for v in ["VICTORY_SPIRV_MEM2REG", "VICTORY_GVN_ROOT", "VICTORY_GVN_SMEM", "VICTORY_LIFT_LEGACY_WIDE", "VICTORY_BARRIER_SCALAR_CMP", "VICTORY_ROTATED_LOOPS", "VICTORY_PTR_PAGEDIR", "VICTORY_VIEW_BOUNDED_LOADS", "VICTORY_SMEM_BOUNDS", "VICTORY_SMEM_WHOLE", "VICTORY_VIEW_DIRECT", "VICTORY_BOUNDS_ROOT", "VICTORY_SOFFSET_RANGE", "VICTORY_TABLE_REACH", "VICTORY_RESOLVE_SPECULATE"] {
+    for v in ["VICTORY_SPIRV_MEM2REG", "VICTORY_GVN_ROOT", "VICTORY_GVN_SMEM", "VICTORY_LIFT_LEGACY_WIDE", "VICTORY_BARRIER_SCALAR_CMP", "VICTORY_BARRIER_UNIFORM_VALU", "VICTORY_GVN_LATE", "VICTORY_ROTATED_LOOPS", "VICTORY_PTR_PAGEDIR", "VICTORY_VIEW_BOUNDED_LOADS", "VICTORY_SMEM_BOUNDS", "VICTORY_SMEM_WHOLE", "VICTORY_VIEW_DIRECT", "VICTORY_BOUNDS_ROOT", "VICTORY_SOFFSET_RANGE", "VICTORY_TABLE_REACH", "VICTORY_RESOLVE_SPECULATE"] {
         assert!(fast.contains(v) && emit.contains(v), "{v} must key both lists");
     }
     // Not read by any translator crate (runtime view swizzle).

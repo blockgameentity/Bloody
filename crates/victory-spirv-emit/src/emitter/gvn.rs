@@ -398,3 +398,15 @@ pub(crate) fn smem_enabled(program: &victory_shader::ir::Program) -> bool {
 pub(crate) fn format_enabled() -> bool {
     std::env::var_os("VICTORY_GVN_FORMAT").is_none_or(|v| v != "0")
 }
+
+/// `VICTORY_GVN_LATE=1` (off by default: it saved only ~100 of 152,635 words on the one program measured and would
+/// change every program's SPIR-V; keyed in both shader caches): value numbering runs once
+/// more at the end of the finished-module passes, after `reg_opt` and `mem2reg` made the arguments of repeated
+/// calls the same constants. The first run numbers calls whose arguments are still separate instructions per site,
+/// and the loop hoist (`licm`, speculative) then lands the calls of sibling arms in one preheader as identical
+/// calls. `compute_graph_ops:CS_FormulaOperation` (`2b1c348041e3c771`) kept 23 calls of
+/// `resolve_table_view_root(0, 96, ..)` in two blocks (12 + 11): each is now an `OpCopyObject` of the first.
+/// `VICTORY_COMPUTE_OPT=1` does this as `compute_opt_calls` (opt-in, with other passes).
+pub(crate) fn late_enabled() -> bool {
+    std::env::var_os("VICTORY_GVN_LATE").is_some_and(|v| v == "1")
+}

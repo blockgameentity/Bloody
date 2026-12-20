@@ -200,6 +200,8 @@ fn divergent_control(
         .max()
         .map_or(0, |m| m as usize + 1);
     let mut tainted = vec![false; max + 1];
+    // `VICTORY_BARRIER_UNIFORM_VALU`: vector values that stay workgroup-uniform (`barrier_uniform`).
+    let uniform = super::barrier_uniform::enabled().then(|| super::barrier_uniform::Ctx::new(program, p, max));
     // Workgroup-uniform inputs are the user SGPRs and the group ids. The
     // thread-group-info SGPR (wave index in the group), SGPRs the hardware
     // leaves uninitialized, VCC, M0, EXEC (a group's last wave may be
@@ -210,7 +212,7 @@ fn divergent_control(
     };
     for &(reg, v) in &p.inputs {
         let hot = match reg {
-            Reg::S(s) => s >= initialized || Some(s) == tg_info,
+            Reg::S(s) => (s >= initialized || Some(s) == tg_info) && !uniform.as_ref().is_some_and(|u| u.is_full(v)),
             Reg::V(_) | Reg::Scc => true,
         };
         if hot {
@@ -247,7 +249,10 @@ fn divergent_control(
                     let name = inst.name();
                     let scalar = name.starts_with("s_")
                         && !matches!(name, "s_memtime" | "s_memrealtime" | "s_getreg_b32");
-                    let hot = !scalar || inst.reads.iter().any(|r| tainted[r.1.0 as usize]);
+                    let hot = match &uniform {
+                        Some(u) if !name.starts_with("s_") => u.vector_hot(inst, &tainted),
+                        _ => !scalar || inst.reads.iter().any(|r| tainted[r.1.0 as usize]),
+                    };
                     if hot {
                         for w in &inst.writes {
                             if !tainted[w.1.0 as usize] {
@@ -265,7 +270,7 @@ fn divergent_control(
                     Atom::Uniform(v) => tainted[v.0 as usize],
                     Atom::Lane(v) if scalar_cmp => lane_def
                         .get(v)
-                        .is_none_or(|inst| lane_bit_tainted(inst, &tainted)),
+                        .is_none_or(|inst| lane_bit_tainted(inst, &tainted, uniform.is_some())),
                     _ => true,
                 }),
                 _ => false,
@@ -303,15 +308,18 @@ pub fn scalar_compare_uniform() -> bool {
 /// compare or carry with no vector operand, no DPP/SDWA lane exchange, and every
 /// scalar operand untainted. EXEC is left out: it only masks the result, which
 /// the structured form does per lane.
-fn lane_bit_tainted(inst: &Inst, tainted: &[bool]) -> bool {
+///
+/// With `uniform_valu` (`barrier_uniform`) a VGPR operand counts as its value's taint, and SDWA (a
+/// selection inside one lane) is allowed.
+fn lane_bit_tainted(inst: &Inst, tainted: &[bool], uniform_valu: bool) -> bool {
     let Fields::Valu(valu) = &inst.fields else { return true };
     let name = inst.name();
     let plain = (name.starts_with("v_cmp") || name.starts_with("v_add_co") || name.starts_with("v_sub_co"))
         && valu.dpp.is_none()
-        && valu.sdwa.is_none();
+        && (valu.sdwa.is_none() || uniform_valu);
     !plain
-        || inst.reads.iter().any(|&(reg, v)| match reg {
-            Reg::V(_) => true,
+        || inst.reads[..inst.src_reads.min(inst.reads.len())].iter().any(|&(reg, v)| match reg {
+            Reg::V(_) => !uniform_valu || tainted[v.0 as usize],
             Reg::S(s) if s == EXEC || s == EXEC + 1 => false,
             _ => tainted[v.0 as usize],
         })
