@@ -168,7 +168,11 @@ fn a_run_ends_with_the_import_the_room_and_every_table_write() {
     assert_eq!(words(5), 0xdd00_0000_3100);
     // A retire that leaves no import: the title's own address stands, as the whole stamp leaves it.
     retire_imports(BASE, BASE + (4 << 20));
-    assert_eq!(stamp_at(6, BASE + 0x3200, 256), Stamp::Done);
+    // Exercise the no-device fallback even on hosts where Vulkan can open.
+    let prev = crate::resource::NO_IMPORT_TEST.with(|n| n.replace(true));
+    let status = stamp_at(6, BASE + 0x3200, 256);
+    crate::resource::NO_IMPORT_TEST.with(|n| n.set(prev));
+    assert_eq!(status, Stamp::Done);
     assert_eq!(words(6), BASE + 0x3200);
     retire_imports(BASE - (1 << 20), BASE + SPAN + (1 << 20));
     clear();

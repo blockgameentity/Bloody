@@ -45,12 +45,15 @@ fn only_views_that_are_not_unordered_access_are_deferrable() {
     let mem = vec![[0u32; 8]; 4];
     let base = mem.as_ptr() as u64;
     crate::descriptor::test_record(base, View::Constant(0x1_0000, 256));
-    crate::descriptor::test_record(base + 32, View::Unordered(0x1000, 0, None));
+    // Recording a UAV queries its resource memory for dispatch hints.
+    let key = crate::resource::test_committed(crate::resource::ResourceDesc::sampled(28, 8, 8)) as usize;
+    crate::descriptor::test_record(base + 32, View::Unordered(key, 0, None));
     let constant = crate::descriptor::record_at(base).expect("a record");
     let uav = crate::descriptor::record_at(base + 32).expect("a record");
     assert!(deferrable(constant), "a constant buffer view may be stamped by the worker");
     assert!(!deferrable(uav), "a UAV is stamped before the next submission");
     assert!(!deferrable([0; 3]), "a slot that is no record stays inline");
+    crate::descriptor::forget(key);
 }
 
 #[test]

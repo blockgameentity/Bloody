@@ -74,11 +74,13 @@ fn reads_under_contention_are_never_torn() {
     let tables = same_set(0x7e00_0000_0000, 7);
     let stop = AtomicBool::new(false);
     let seen = AtomicU64::new(0);
+    let start = std::sync::Barrier::new(4);
     std::thread::scope(|s| {
         let writers: Vec<_> = (0..2u64)
             .map(|w| {
-                let tables = &tables;
+                let (tables, start) = (&tables, &start);
                 s.spawn(move || {
+                    start.wait();
                     for ver in 1..=6000u64 {
                         let t = tables[((ver + w * 3) % tables.len() as u64) as usize];
                         let (e, fg) = entry_of(
@@ -92,10 +94,12 @@ fn reads_under_contention_are_never_torn() {
             })
             .collect();
         for r in 0..2usize {
-            let (tables, stop, seen) = (&tables, &stop, &seen);
+            let (tables, stop, seen, start) = (&tables, &stop, &seen, &start);
             s.spawn(move || {
+                start.wait();
                 let mut i = r;
-                while !stop.load(Relaxed) {
+                // Even a reader descheduled at the barrier must inspect a full set.
+                while i < r + tables.len() || !stop.load(Relaxed) {
                     let t = tables[i % tables.len()];
                     i += 1;
                     if let Some((e, fg, home)) = get_with_fill(t) {
