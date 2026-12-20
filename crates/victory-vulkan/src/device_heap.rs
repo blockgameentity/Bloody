@@ -18,6 +18,24 @@ use crate::staging::memory::HostBuffer;
 /// Staging chunk for one copy.
 const CHUNK: u64 = 64 << 20;
 
+/// Pack disjoint writes into one staging buffer. Gaps in the destination
+/// belong to the GPU and must never be filled with the host's stale bytes.
+fn patch_regions(base: u64, size: u64, patches: &[(u64, Vec<u8>)]) -> Result<(u64, Vec<vk::BufferCopy>), String> {
+    let mut regions = Vec::with_capacity(patches.len());
+    let (mut src, mut end) = (0u64, 0u64);
+    for (offset, bytes) in patches {
+        let dst = base.checked_add(*offset).ok_or("patch address overflow")?;
+        let len = bytes.len() as u64;
+        if len == 0 || dst < end || len > size.saturating_sub(dst) || len > CHUNK - src {
+            return Err("invalid or overlapping device heap patches".into());
+        }
+        regions.push(vk::BufferCopy { src_offset: src, dst_offset: dst, size: len });
+        src += len;
+        end = dst + len;
+    }
+    Ok((src, regions))
+}
+
 /// Which queue a fill or copy is submitted on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lane {
@@ -103,6 +121,13 @@ impl DeviceHeap {
     /// Records `record` between two full barriers into a one-time command buffer, submits it on
     /// `lane` and waits for it.
     fn submit(&self, device: &Device, lane: Lane, record: impl FnOnce(&ash::Device, vk::CommandBuffer, vk::Buffer)) -> Result<(), String> {
+        self.submit_tracked(device, lane, &mut false, record)
+    }
+
+    fn submit_tracked(
+        &self, device: &Device, lane: Lane, pending: &mut bool,
+        record: impl FnOnce(&ash::Device, vk::CommandBuffer, vk::Buffer),
+    ) -> Result<(), String> {
         let heap_buffer = self.heap.buffer().ok_or("device heap without a buffer")?;
         let (family, queue) = match lane {
             Lane::Main => (device.queue_family(), device.queue()),
@@ -141,6 +166,7 @@ impl DeviceHeap {
             };
             let never_submitted = submitted.is_err();
             let waited = submitted.and_then(|()| d.wait_for_fences(&[fence], true, 20_000_000_000).map_err(|e| format!("device heap copy: {e}")));
+            *pending = !never_submitted && waited.is_err();
             // A submission that timed out may still run: its pool and fence leak rather than die under it.
             if waited.is_ok() || never_submitted {
                 d.destroy_fence(fence, None);
@@ -169,6 +195,35 @@ impl DeviceHeap {
     /// Writes `bytes` at `offset`, in staged chunks; waits for the copies.
     pub fn upload(&self, device: &Device, offset: u64, bytes: &[u8]) -> Result<(), String> {
         self.upload_on(device, Lane::Main, offset, bytes)
+    }
+
+    /// Upload ordered, non-overlapping changes of at most one staging chunk
+    /// in total. A single queue submission and fence cover all regions.
+    pub fn upload_patches(&self, device: &Device, lane: Lane, base: u64, patches: &[(u64, Vec<u8>)]) -> Result<(), String> {
+        let (size, regions) = patch_regions(base, self.heap.size(), patches)?;
+        if size == 0 {
+            return Ok(());
+        }
+        let mut staging = HostBuffer::new(device, size)?;
+        let mut pending = false;
+        let result = (|| {
+            // SAFETY: this new allocation is uniquely held until submit.
+            let dst = unsafe { staging.bytes_mut(0, size) }.ok_or("staging buffer is not mapped")?;
+            for (region, (_, data)) in regions.iter().zip(patches) {
+                let at = region.src_offset as usize;
+                dst[at..at + data.len()].copy_from_slice(data);
+            }
+            self.submit_tracked(device, lane, &mut pending, |d, cb, heap| {
+                // SAFETY: patch_regions checked both spans and disjointness.
+                unsafe { d.cmd_copy_buffer(cb, staging.buffer(), heap, &regions) };
+            })
+        })();
+        // A timed-out copy may still reference its staging allocation.
+        if !pending {
+            // SAFETY: either no submission was made or the fence completed.
+            unsafe { staging.destroy_in_place(device.device()) };
+        }
+        result
     }
 
     /// [`Self::upload`] on `lane`.
@@ -234,6 +289,19 @@ impl Drop for DeviceHeap {
 mod tests {
     use ash::vk::{MemoryPropertyFlags as F, MemoryType};
 
+    #[test]
+    fn patches_keep_device_gaps_and_reject_invalid_spans() {
+        let patches = [(1, vec![1, 2]), (7, vec![3])];
+        let (len, r) = super::patch_regions(3, 11, &patches).unwrap();
+        assert_eq!(len, 3);
+        assert_eq!(r.iter().map(|p| (p.src_offset, p.dst_offset, p.size)).collect::<Vec<_>>(), [(0, 4, 2), (2, 10, 1)]);
+        assert!(super::patch_regions(3, 10, &patches).is_err());
+        assert!(super::patch_regions(u64::MAX, 11, &patches).is_err());
+        assert!(super::patch_regions(0, 11, &[(2, vec![1, 2]), (3, vec![0])]).is_err());
+        assert!(super::patch_regions(0, 11, &[(1, vec![])]).is_err());
+        assert_eq!(super::patch_regions(0, 0, &[]).unwrap().0, 0);
+    }
+
     fn t(f: F) -> MemoryType {
         MemoryType { property_flags: f, heap_index: 0 }
     }
@@ -266,5 +334,13 @@ mod tests {
         let mut part = vec![0u8; 100];
         heap.read(&device, 4096 + 3 + (64 << 20) - 50, &mut part).unwrap();
         assert_eq!(part[..], data[(64 << 20) - 50..(64 << 20) + 50]);
+        let mut expected = data[..480].to_vec();
+        let patches: Vec<_> = (0..60).map(|i| (8 * i, vec![0xaa, 0xbb])).collect();
+        for (off, bytes) in &patches {
+            expected[*off as usize..*off as usize + 2].copy_from_slice(bytes);
+        }
+        heap.upload_patches(&device, super::Lane::Main, 4096 + 3, &patches).unwrap();
+        heap.read(&device, 4096 + 3, &mut back[..480]).unwrap();
+        assert_eq!(&back[..480], expected);
     }
 }

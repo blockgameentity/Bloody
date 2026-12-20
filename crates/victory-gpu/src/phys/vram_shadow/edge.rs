@@ -170,19 +170,17 @@ pub(super) fn reconcile(sh: &Shadow) -> Outcome {
     if policy() == Policy::Adopt && taken >= adopt_cap() {
         C_OVER_CAP.fetch_add(1, Relaxed);
     }
-    let equal = report(sh, &ch, patch.as_deref(), adopt);
+    let equal = report(sh, &ch, adopt);
     C_EQUAL.fetch_add(equal, Relaxed);
     let Some(patch) = patch.filter(|_| adopt) else {
         C_HOME.fetch_add(1, Relaxed);
         return Outcome::Home;
     };
-    for (off, bytes) in &patch {
-        if sh.buf.upload(*off, bytes).is_err() {
-            C_HOME.fetch_add(1, Relaxed);
-            return Outcome::Home;
-        }
-        C_ADOPTED_BYTES.fetch_add(bytes.len() as u64, Relaxed);
+    if sh.buf.upload_patches(&patch).is_err() {
+        C_HOME.fetch_add(1, Relaxed);
+        return Outcome::Home;
     }
+    C_ADOPTED_BYTES.fetch_add(patch.iter().map(|(_, b)| b.len() as u64).sum(), Relaxed);
     let mut edges = sh.edges.lock();
     for c in ch {
         if let Some((_, b)) = edges.iter_mut().find(|(o, _)| *o == c.off) {
@@ -201,28 +199,59 @@ fn hex(b: &[u8]) -> String {
 /// Lines of [`report`] per run (the first ones carry the answer; a CPU clear repeats it per shadow).
 const MAX_LINES: u64 = 48;
 
-/// Says what changed: which edge, how many runs and bytes, the first run's old and new bytes beside the shadow's own,
-/// how many changed bytes already equal the shadow's (a GPU store that went through the host import writes the
-/// shadow's value; a CPU store writes something else), whether a live shadow shares an edge page (an adjacent UAV),
-/// the shadow's age. Returns the count of changed bytes equal to the shadow's.
-fn report(sh: &Shadow, ch: &[Change], patch: Option<&[Patch]>, adopt: bool) -> u64 {
-    let plan = sh.plan;
-    let mut equal = 0u64;
-    let (mut first, mut bytes, mut runs) = (None, 0u64, 0usize);
-    if let Some(patch) = patch {
-        for (off, new) in patch {
-            let mut dev = vec![0u8; new.len()];
-            let read = sh.buf.read(*off, &mut dev).is_ok();
-            if read {
-                equal += dev.iter().zip(new).filter(|(a, b)| a == b).count() as u64;
-            }
-            if first.is_none() {
-                first = Some((*off, hex(new), if read { hex(&dev) } else { "unread".into() }));
-            }
-            bytes += new.len() as u64;
-            runs += 1;
+#[derive(Default)]
+pub(super) struct Diff {
+    pub runs: usize,
+    pub bytes: u64,
+    pub equal: u64,
+    pub first: Option<(u64, String, String)>,
+}
+
+/// One transfer per changed edge, even for interleaved counter words. Never
+/// copy unchanged bytes back to the device. Over-cap rewrites still have
+/// useful host statistics, but skip the transfer as they did before.
+pub(super) fn diff(ch: &[Change], mut read: impl FnMut(u64, &mut [u8]) -> bool) -> Diff {
+    let mut result = Diff::default();
+    let mut spans = Vec::new();
+    for c in ch {
+        let Some(runs) = changed_runs(&c.base, &c.now) else {
+            continue;
+        };
+        result.runs += runs.len();
+        if let (Some(&(first, _)), Some(&(last, n))) = (runs.first(), runs.last()) {
+            spans.push((c, first, last + n, runs));
         }
     }
+    for (c, start, end, runs) in spans {
+        let mut dev = vec![0; end - start];
+        let ok = result.runs <= MAX_RUNS && read(c.off + start as u64, &mut dev);
+        for (off, n) in runs {
+            let new = &c.now[off..off + n];
+            let old = &dev[off - start..off - start + n];
+            if ok {
+                result.equal += old.iter().zip(new).filter(|(a, b)| a == b).count() as u64;
+            }
+            result.first.get_or_insert_with(|| {
+                (
+                    c.off + off as u64,
+                    hex(new),
+                    if ok { hex(old) } else { "unread".into() },
+                )
+            });
+            result.bytes += n as u64;
+        }
+    }
+    result
+}
+
+fn report(sh: &Shadow, ch: &[Change], adopt: bool) -> u64 {
+    let plan = sh.plan;
+    let Diff {
+        runs,
+        bytes,
+        equal,
+        first,
+    } = diff(ch, |off, dev| sh.buf.read(off, dev).is_ok());
     let head = ch.iter().any(|c| c.off == 0);
     let tail = ch.iter().any(|c| c.off != 0);
     if head {

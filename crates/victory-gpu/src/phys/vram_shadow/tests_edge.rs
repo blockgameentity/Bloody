@@ -219,3 +219,33 @@ fn random_programs_with_adoption_never_show_two_values() {
     }
     assert!(adopted > 20, "the programs exercised adoption ({adopted})");
 }
+
+#[test]
+fn interleaved_words_use_one_read_and_compare_only_changed_bytes() {
+    let mut calls = Vec::new();
+    let change = Change {
+        off: 500,
+        base: vec![0; 7],
+        now: vec![0, 7, 0, 5, 6, 0, 0],
+    };
+    let d = super::edge::diff(&[change], |off, buf| {
+        calls.push((off, buf.len()));
+        buf.copy_from_slice(&[7, 0, 1, 6]);
+        true
+    });
+    assert_eq!(calls, [(501, 4)]);
+    assert_eq!((d.runs, d.bytes, d.equal), (2, 3, 2));
+    assert_eq!(d.first, Some((501, "07".into(), "07".into())));
+}
+
+#[test]
+fn a_rejected_counter_rewrite_still_reports_the_changed_bytes() {
+    let change = Change {
+        off: 0,
+        base: vec![0; 480],
+        now: [1, 2, 0, 0].repeat(120),
+    };
+    let d = super::edge::diff(&[change], |_, _| panic!("over cap"));
+    assert_eq!((d.runs, d.bytes, d.equal), (120, 240, 0));
+    assert_eq!(d.first, Some((0, "0102".into(), "unread".into())));
+}

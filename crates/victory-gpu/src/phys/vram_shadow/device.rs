@@ -69,6 +69,11 @@ impl Buf {
         self.heap.upload_on(device()?, Lane::Transfer, self.lead + off, bytes)
     }
 
+    /// Update disjoint changed bytes without a queue wait per counter.
+    pub(super) fn upload_patches(&self, patches: &[(u64, Vec<u8>)]) -> Result<(), String> {
+        self.heap.upload_patches(device()?, Lane::Transfer, self.lead, patches)
+    }
+
     /// Reads `out.len()` bytes from `off` in the range.
     pub(super) fn read(&self, off: u64, out: &mut [u8]) -> Result<(), String> {
         self.heap.read_on(device()?, Lane::Transfer, self.lead + off, out)
