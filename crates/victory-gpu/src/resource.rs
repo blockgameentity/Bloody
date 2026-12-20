@@ -314,6 +314,8 @@ mod span_pool;
 mod stamp_fill;
 #[path = "resource/stamp_fill_window.rs"]
 mod stamp_fill_window;
+#[path = "resource/reimport.rs"]
+mod reimport;
 pub(crate) use import_cache::{HostSpan, covered_device_address, host_span, root_device_address, tables_generation};
 
 pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> u64 {
@@ -1225,10 +1227,18 @@ pub(crate) fn retire_imports(start: u64, end: u64) -> u64 {
     let mut held = IMPORT_HELD.write();
     import_heal::register();
     let heal = import_heal::enabled();
-    let (ranges, retired) =
-        import_heal::retire_range(&mut all, &mut held, retire_start, retire_end, |h| h.buffer_id(), heal);
+    // `VICTORY_IMPORT_PARTIAL_RETIRE`: a remap that widened nothing retires its own window, not the whole import.
+    let partial = reimport::partial_retire_on() && retire_start == start && retire_end == end;
+    let (ranges, retired) = if partial {
+        retire_window(&mut all, &mut held, start, end, heal)
+    } else {
+        import_heal::retire_range(&mut all, &mut held, retire_start, retire_end, |h| h.buffer_id(), heal)
+    };
     if ranges.is_empty() {
         return 0;
+    }
+    for r in &ranges {
+        reimport::retired(r.start, r.end, r.end.min(end).saturating_sub(r.start.max(start)));
     }
     let retired_held = retired.len() as u64;
     for r in retired {
@@ -1239,7 +1249,7 @@ pub(crate) fn retire_imports(start: u64, end: u64) -> u64 {
     }
     drop(held);
     drop(all);
-    if retired_held > 0 || retire_start < start || retire_end > end {
+    if retired_held > 0 || retire_start < start || retire_end > end || partial {
         crate::list::table_cache::bump_generation();
     }
     // Each removed import's whole range changed its device address, not only the
@@ -1250,11 +1260,41 @@ pub(crate) fn retire_imports(start: u64, end: u64) -> u64 {
     ranges.len() as u64
 }
 
+/// [`import_heal::retire_range`] for the window `lo..hi` only: the ranges cut out of `all` (their parts outside the window
+/// stay, naming the same memory) and the owners nothing names any more.
+fn retire_window(
+    all: &mut overlay::Map,
+    held: &mut std::collections::HashMap<u64, std::sync::Arc<victory_vulkan::mirror::Held>>,
+    lo: u64,
+    hi: u64,
+    heal: bool,
+) -> (Vec<std::ops::Range<u64>>, Vec<import_heal::Retired<std::sync::Arc<victory_vulkan::mirror::Held>>>) {
+    let before: Vec<(std::ops::Range<u64>, u64, u64)> =
+        all.overlapping(&(lo..hi)).map(|(r, &(b, d, _))| (r.clone(), d, b)).collect();
+    let kept: u64 = before
+        .iter()
+        .map(|(r, _, _)| (r.end - r.start).saturating_sub(r.end.min(hi).saturating_sub(r.start.max(lo))))
+        .sum();
+    let (moved, orphans) = overlay::cut(all, held, lo, hi);
+    let mut gone = Vec::new();
+    for (owner, _len) in orphans {
+        let buffer = owner.buffer_id();
+        let Some((range, device, _)) = before.iter().find(|(_, _, b)| *b == buffer).cloned() else { continue };
+        let found = import_heal::rekey_survivors(all, held, buffer, &owner, heal);
+        gone.push(import_heal::Retired { owner, range, device, buffer, found });
+    }
+    if kept > 0 {
+        reimport::count_partial(kept);
+    }
+    (moved.into_iter().filter(|m| !m.2).map(|(a, b, _)| a..b).collect(), gone)
+}
+
 /// Atomically registers an import and its `Held` owner under `(IMPORTS, IMPORT_HELD)`,
 /// preserving `IMPORT_HELD` start-key invariants across overlapping/split ranges and
 /// retiring any displaced `Held` instead of dropping it synchronously.
 /// Returns `true` if any existing `IMPORTS` entry was displaced or split.
 fn register_import(
+    cause: reimport::Cause,
     base: u64,
     bytes: u64,
     buffer: u64,
@@ -1279,6 +1319,11 @@ fn register_import(
         gaps = overlay::uncovered(overlaps.iter().map(|(r, _)| r.clone()), base, end);
         hit = overlaps.iter().map(|(r, _)| (r.start.max(base), r.end.min(end))).collect();
         crate::import_phases::reimported(hit.iter().map(|&(a, b): &(u64, u64)| b.saturating_sub(a)).sum());
+        let over: Vec<(u64, u64)> = overlaps
+            .iter()
+            .map(|(r, v)| (v.0, r.end.min(end).saturating_sub(r.start.max(base))))
+            .collect();
+        reimport::made(cause, base, end, buffer, &over);
         let mut suffix: Option<(std::ops::Range<u64>, (u64, u64, u64))> = None;
         for (r, (old_buf, old_dev, old_into)) in overlaps {
             if r.end > end {
@@ -1410,6 +1455,21 @@ pub(crate) fn imported_base(address: u64) -> Option<u64> {
         .read()
         .get_key_value(&address)
         .map(|(range, &(_, _, into))| range.start - into)
+}
+
+/// The start of the first import that begins at or after `from` and before `limit` (`u64::MAX`: none).
+pub(super) fn next_import_start(from: u64, limit: u64) -> u64 {
+    IMPORTS
+        .read()
+        .overlapping(&(from..limit.max(from + 1)))
+        .map(|(r, _)| r.start.max(from))
+        .min()
+        .unwrap_or(u64::MAX)
+}
+
+/// The ranges of `IMPORTS` over `base..end`, sorted, clipped to it: `(start, end)`.
+pub(super) fn imported_overlaps(base: u64, end: u64) -> Vec<(u64, u64)> {
+    IMPORTS.read().overlapping(&(base..end)).map(|(r, _)| (r.start.max(base), r.end.min(end))).collect()
 }
 
 /// The `IMPORTS` range holding `address`, as `(start, end)`.
@@ -1745,6 +1805,7 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
     } else {
         return crate::phys::vram_tiles::sparse_place(address).map(|(buf, _)| buf);
     }
+    let (base, end) = if base <= address && address < end { reimport::clip(base, end, address) } else { (base, end) };
     let span = end.saturating_sub(base);
     if span < ALIGN || address < base || address >= base.saturating_add(span) {
         return None;
@@ -1817,6 +1878,7 @@ pub(crate) fn import_at(address: u64) -> Option<u64> {
         import.device_address
     });
     if register_import(
+        reimport::Cause::Chunk,
         base,
         span,
         import.buffer,
@@ -2153,6 +2215,14 @@ fn import_span_in(
         }
     }
 
+    // An import that extends another one is made longer than the view needs (`reimport::grow`): the next
+    // step of a buffer read further each frame finds it covered instead of pinning the whole union again.
+    let pre_grow_end = target_end;
+    let target_end = if fill.is_none() {
+        reimport::grow(address, existing.map(|(s, e, _)| (s, e)), target_end, avail_end)
+    } else {
+        target_end
+    };
     let (base, target_end) = if base < target_end && address >= base && address < target_end {
         match crate::phys::vram_tiles::host_gap_for(address, base, target_end) {
             Some((lo, hi)) => (lo, hi),
@@ -2304,7 +2374,20 @@ fn import_span_in(
         }
         import.device_address
     });
+    let cause = if fill.is_some() {
+        reimport::Cause::Fill
+    } else if existing.is_some() {
+        reimport::Cause::SpanGrow
+    } else if import_base < base || import_end > target_end {
+        reimport::Cause::SpanUnion
+    } else {
+        reimport::Cause::SpanNew
+    };
+    if import_end > pre_grow_end && fill.is_none() && existing.is_some() {
+        reimport::note_grown(import_base, import_end, import_end - pre_grow_end);
+    }
     let displaced = register_import(
+        cause,
         import_base,
         span,
         import.buffer,

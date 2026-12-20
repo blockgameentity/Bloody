@@ -130,6 +130,33 @@ pub(super) fn insert<H: Clone>(
     (moved, orphans)
 }
 
+/// A retire of the window `lo..hi` only (`VICTORY_IMPORT_PARTIAL_RETIRE`): [`remove`], and the memory held for a range it
+/// cuts keeps a key at every part left (the head under its own start, the tail under `hi`). Answers the ranges that went
+/// and the memory no part names any more with the length of the range it held (to be retired).
+pub(super) fn cut<H: Clone>(all: &mut Map, held: &mut Keyed<H>, lo: u64, hi: u64) -> (Vec<Moved>, Vec<(H, u64)>) {
+    if hi <= lo {
+        return (Vec::new(), Vec::new());
+    }
+    let starts: Vec<(u64, u64)> = all.overlapping(&(lo..hi)).map(|(r, _)| (r.start, r.end)).collect();
+    let mut orphans = Vec::new();
+    for (start, end) in starts {
+        if start >= lo {
+            if let Some(h) = held.remove(&start) {
+                if end > hi {
+                    held.insert(hi, h);
+                } else {
+                    orphans.push((h, end - start));
+                }
+            }
+        } else if end > hi
+            && let Some(h) = held.get(&start).cloned()
+        {
+            held.insert(hi, h);
+        }
+    }
+    (remove(all, lo, hi), orphans)
+}
+
 /// Unmaps `lo..hi`, keeping the tail of a range it cuts right. Answers the
 /// ranges that went.
 pub(super) fn remove(all: &mut Map, lo: u64, hi: u64) -> Vec<Moved> {
