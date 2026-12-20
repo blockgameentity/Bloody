@@ -188,6 +188,7 @@ fn tl_oracle() {
                     println!("  image  t{rt}+{off:#x} {kinds}: {}x{} vk{} dxgi{} from {} ({})", i.w, i.h, i.vkfmt, i.view_dxgi, i.raw.file_name().map_or_else(String::new, |n| n.to_string_lossy().into()), i.label);
                 }
                 None => {
+                    backing.missing_slot(desc_at, *rt, *off, 8);
                     missing.push(format!("image t{rt}+{off:#x} ({kinds})"));
                     println!("  image  t{rt}+{off:#x} {kinds}: NOT DUMPED (seeded descriptor)");
                 }
@@ -210,6 +211,7 @@ fn tl_oracle() {
                     have += 1;
                 }
                 None => {
+                    backing.missing_slot(desc_at, *rt, *off, 4);
                     missing.push(format!("buffer t{rt}+{off:#x} ({kinds})"));
                     println!("  buffer t{rt}+{off:#x} {kinds}: NOT DUMPED (seeded descriptor)");
                 }
@@ -256,11 +258,15 @@ fn tl_oracle() {
     for (k, &b) in code.iter().enumerate() {
         mem.poke(native::CODE_BASE + k as u64, 1, u64::from(b));
     }
+    let missing_reads = backing.missing_reads.clone();
     fake::BACKING.with(|b| *b.borrow_mut() = Some(Box::new(backing)));
     MODEL.with(|m| *m.borrow_mut() = Some(model));
     let mut edges = BTreeMap::new();
     let clock = std::time::Instant::now();
     let run = native_group(&list, e.program.wave64, vec![wave], &mut mem, &s.pointers, &mut edges);
+    // A descriptor load can be speculative. It does not by itself prove a texture sample.
+    let reached: Vec<_> = missing_reads.borrow().iter().map(|(r, off)| format!("t{r}+{off:#x}")).collect();
+    println!("missing descriptor slots read by wave: {reached:?}");
     println!("native wave: {:.1}s, {}", clock.elapsed().as_secs_f32(), run.as_ref().map(|_| "finished".to_owned()).unwrap_or_else(|e| format!("STOPPED: {e}")));
     TL_STATS.with(|t| println!("texel model: {:?}", t.borrow()));
     let mut hot: Vec<_> = edges.iter().collect();

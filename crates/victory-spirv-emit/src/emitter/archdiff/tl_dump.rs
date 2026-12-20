@@ -240,11 +240,20 @@ pub(super) fn parse_block_buffers(dir: &Path, hash: &str) -> Vec<BufEntry> {
 #[derive(Default)]
 pub(super) struct TlBacking {
     pub desc: BTreeMap<u64, u32>,
+    // Missing descriptor words reached on this wave. The fallback stays untouched.
+    missing: BTreeMap<u64, (u32, u32)>,
+    pub missing_reads: std::rc::Rc<std::cell::RefCell<std::collections::BTreeSet<(u32, u32)>>>,
     /// `(start, bytes)` sorted by start.
     pub regions: Vec<(u64, Vec<u8>)>,
 }
 
 impl TlBacking {
+    pub fn missing_slot(&mut self, at: u64, root: u32, offset: u32, words: u64) {
+        for k in 0..words {
+            self.missing.insert(at + 4 * k, (root, offset));
+        }
+    }
+
     pub fn region(&mut self, start: u64, bytes: Vec<u8>) {
         self.regions.push((start, bytes));
         self.regions.sort_by_key(|r| r.0);
@@ -257,6 +266,9 @@ impl Backing for TlBacking {
             && let Some(w) = self.desc.get(&a)
         {
             return Some(*w);
+        }
+        if side == Side::Native && let Some(&slot) = self.missing.get(&a) {
+            self.missing_reads.borrow_mut().insert(slot);
         }
         let i = self.regions.partition_point(|r| r.0 <= a).checked_sub(1)?;
         let (start, bytes) = &self.regions[i];
@@ -410,4 +422,17 @@ fn an_image_entry_loads_all_its_slices_and_its_stencil_plane() {
         assert_eq!(ds.texel(1, 0).map(|t| t[1]), Some(9));
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missing_descriptor_reads_preserve_fallback_and_ignore_neighbours() {
+    let mut b = TlBacking::default();
+    b.missing_slot(0x1000, 1, 0x40, 4);
+    b.desc.insert(0x1000, 22);
+    assert_eq!(b.word(Side::Native, 0x1000), Some(22));
+    assert_eq!(b.word(Side::Native, 0x1010), None);
+    assert!(b.missing_reads.borrow().is_empty());
+    assert_eq!(b.word(Side::Native, 0x100c), None);
+    assert_eq!(b.word(Side::Native, 0x1004), None);
+    assert_eq!(*b.missing_reads.borrow(), std::collections::BTreeSet::from([(1, 0x40)]));
 }
