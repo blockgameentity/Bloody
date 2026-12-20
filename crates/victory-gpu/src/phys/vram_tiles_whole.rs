@@ -112,6 +112,7 @@ fn make_whole(start: u64, len: u64) {
             "vram_tiles: keep_whole cooling mixed view"
         );
     }
+    let clock = std::time::Instant::now();
     let hold = if cause::hold_enabled() {
         let cause = cause::of_view(start, len);
         MIXED_HELD.fetch_add(u64::from(cause != cause::Cause::Other), Relaxed);
@@ -119,8 +120,10 @@ fn make_whole(start: u64, len: u64) {
     } else {
         None
     };
+    kw::FALLBACK_CAUSE_US.fetch_add(clock.elapsed().as_micros() as u64, Relaxed);
     let clock = std::time::Instant::now();
-    let _ = demote_overlapping_held(start, len, hold);
+    let tiles = demote_overlapping_held(start, len, hold);
+    kw::FALLBACK_DEMOTE_TILES.fetch_add(tiles as u64, Relaxed);
     kw::FALLBACK_DEMOTE.fetch_add(1, Relaxed);
     kw::FALLBACK_DEMOTE_US.fetch_add(clock.elapsed().as_micros() as u64, Relaxed);
 }

@@ -25,7 +25,7 @@ use super::super::vram_host::{unprotect};
 use super::super::vram_sparse::unbind_mark;
 use super::readback::{self, readback_tiles_to_fd};
 use super::sync::readback_tile_to_fd;
-use super::{DEMOTED, POOL, READBACK_BYTES, REG, TileLease, TileState, fast, publish_prot};
+use super::{DEMOTED, POOL, READBACK_BYTES, REG, TileLease, TileState, fast, kw, publish_prot};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DemotePolicy {
@@ -143,9 +143,13 @@ fn ready_tile(key: PageKey) -> Option<Arc<TileState>> {
 /// [`demote_key`] as part of `batch`.
 fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch) -> bool {
     let fast = fast::fast_enabled();
+    let ready = kw::timed(&kw::DEMOTE_READY_US);
     let Some(tile) = ready_tile(key) else { return true };
+    drop(ready);
 
+    let gating = kw::timed(&kw::DEMOTE_GATE_US);
     let _gate = tile.gate.lock();
+    drop(gating);
     // Keep ownership, protections and the lease intact until every byte is
     // restored. A concurrent remap can change the alias set during the wait.
     let mut restored = false;
@@ -158,10 +162,15 @@ fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch
         if !restored && must_readback(policy, &tile, e) {
             drop(reg);
             if !batch.waited || super::super::vram_tiles_wait::mode() != super::super::vram_tiles_wait::Mode::Off {
+                let gpu = kw::timed(&kw::DEMOTE_GPU_US);
                 super::sync::wait_for_tiles(&[(key, &tile)]);
+                drop(gpu);
                 batch.waited = true;
             }
-            match readback_tile_to_fd(key, &tile) {
+            let reading = kw::timed(&kw::DEMOTE_READBACK_US);
+            let read = readback_tile_to_fd(key, &tile);
+            drop(reading);
+            match read {
                 Ok(written) => { READBACK_BYTES.fetch_add(written, Relaxed); }
                 Err(why) => {
                     tracing::error!(why, backing = key.0, page_idx = key.1, "tile readback failed, retaining VRAM");
@@ -247,13 +256,17 @@ fn demote_group(
     let fast = fast::fast_enabled();
     let mut done = 0usize;
     let mut tiles: Vec<(PageKey, Arc<TileState>)> = Vec::with_capacity(group.len());
+    let ready = kw::timed(&kw::DEMOTE_READY_US);
     for &key in group {
         match ready_tile(key) {
             Some(t) => tiles.push((key, t)),
             None => done += 1,
         }
     }
+    drop(ready);
+    let gating = kw::timed(&kw::DEMOTE_GATE_US);
     let _gates: Vec<_> = tiles.iter().map(|(_, t)| t.gate.lock()).collect();
+    drop(gating);
 
     // What needs the GPU's bytes; a tile gone or dead meanwhile is done.
     let mut live: Vec<(PageKey, &Arc<TileState>)> = Vec::with_capacity(tiles.len());
@@ -276,11 +289,16 @@ fn demote_group(
     if !read_idx.is_empty() {
         if !*waited || super::super::vram_tiles_wait::mode() != super::super::vram_tiles_wait::Mode::Off {
             let wait: Vec<(PageKey, &Arc<TileState>)> = read_idx.iter().map(|&i| (live[i].0, live[i].1)).collect();
+            let gpu = kw::timed(&kw::DEMOTE_GPU_US);
             super::sync::wait_for_tiles(&wait);
+            drop(gpu);
             *waited = true;
         }
         let items: Vec<(PageKey, &TileState)> = read_idx.iter().map(|&i| (live[i].0, &**live[i].1)).collect();
-        for (&i, res) in read_idx.iter().zip(readback_tiles_to_fd(&items)) {
+        let reading = kw::timed(&kw::DEMOTE_READBACK_US);
+        let results = readback_tiles_to_fd(&items);
+        drop(reading);
+        for (&i, res) in read_idx.iter().zip(results) {
             match res {
                 Ok(written) => {
                     READBACK_BYTES.fetch_add(written, Relaxed);

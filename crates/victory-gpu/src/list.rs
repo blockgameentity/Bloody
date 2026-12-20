@@ -21,6 +21,7 @@ use crate::resource::PAGEABLE_IIDS;
 pub(crate) mod heap_owners;
 pub(crate) mod heap_index;
 pub(crate) mod heap_roots;
+pub(crate) mod ei_notes;
 pub(crate) mod ei_phase;
 pub(crate) mod indirect_stats;
 pub(crate) mod roots;
@@ -1165,6 +1166,7 @@ mod record_call {
                 .saturating_add(min_bytes)
         };
         crate::phys::vram_tiles::keep_whole(address, needed);
+        super::ei_phase::mark(super::ei_phase::Phase::KeepWhole);
         let Some(args) = crate::resource::device_span_for(address, needed) else {
             return false;
         };
@@ -1183,9 +1185,11 @@ mod record_call {
             }
             None => None,
         };
+        super::ei_phase::mark(super::ei_phase::Phase::Spans);
         match kind {
             0 if max == 1 || stride == 16 => {
                 super::state::flush_roots(this, false);
+                super::ei_phase::mark(super::ei_phase::Phase::Flush);
                 let cmd = match count_span {
                     Some(c) => Command::DrawIndirectCount {
                         buffer: buffer(args.0),
@@ -1205,6 +1209,7 @@ mod record_call {
             }
             1 if max == 1 || stride == 20 => {
                 super::state::flush_roots(this, false);
+                super::ei_phase::mark(super::ei_phase::Phase::Flush);
                 let cmd = match count_span {
                     Some(c) => Command::DrawIndexedIndirectCount {
                         buffer: buffer(args.0),
@@ -1224,6 +1229,7 @@ mod record_call {
             }
             2 | 105 if count_span.is_none() && (max == 1 || stride >= 12 && stride % 4 == 0) => {
                 super::state::flush_roots(this, true);
+                super::ei_phase::mark(super::ei_phase::Phase::Flush);
                 for i in 0..max {
                     if let Some(hint) = crate::dispatch_hint::hint(
                         this as usize,
@@ -1243,6 +1249,7 @@ mod record_call {
             }
             10 if max == 1 || stride == 12 => {
                 super::state::flush_roots(this, false);
+                super::ei_phase::mark(super::ei_phase::Phase::Flush);
                 if crate::mesh_fallback::enabled() {
                     // One scratch region per draw: each command of the run is its own dispatch and draw.
                     // A GPU-side count is only taken for one command: past the count the arguments are
@@ -1453,16 +1460,12 @@ extern "win64" fn execute_indirect(
             }
         }
         // Indirect arguments and counts are GPU-produced (culling): never tiles under GPU_WRITTEN=0.
-        crate::phys::vram_tiles::written::note_range(address, u64::from(stride.max(4)) * u64::from(max.max(1)));
-        if let Some(c) = counter {
-            crate::phys::vram_tiles::written::note_range(c, 4);
-        }
         // RW tiles: the page a GPU-sized dispatch reads its grid from has one copy (`vram_tiles_args.rs`).
-        crate::phys::vram_tiles::written::args::note(address, u64::from(stride.max(4)) * u64::from(max.max(1)));
-        if let Some(c) = counter {
-            crate::phys::vram_tiles::written::args::note(c, 4);
-        }
+        // Both notes of the argument range and of the count word, once per range per thread (`ei_notes`, `VICTORY_EI_NOTES=0` = every call).
+        ei_notes::note(address, u64::from(stride.max(4)) * u64::from(max.max(1)), counter);
+        ei_phase::mark(ei_phase::Phase::Notes);
         indirect_stats::note(*kind, address, counter);
+        ei_phase::mark(ei_phase::Phase::Stats);
         if *kind == 2 || *kind == 105 {
             crate::indirect_audit::note_compute_dispatch(this as usize);
             crate::taint::on_dispatch(this as usize);
@@ -1471,14 +1474,17 @@ extern "win64" fn execute_indirect(
         } else {
             crate::args_snap::tex_trace::draw(this);
         }
+        ei_phase::mark(ei_phase::Phase::ComputeHooks);
         if crate::taint::skip_indirect(this as usize, *kind, address, stride, max, counter) {
             return;
         }
         if matches!(*kind, 0 | 1 | 10) && crate::taint::skip_draw(this as usize) {
             return;
         }
+        ei_phase::mark(ei_phase::Phase::Skip);
         ran = crate::signature::recordable_kind(args, stride, max, counter.is_some()).is_some()
             && record_call::execute_indirect(this, *kind, stride, max, address, counter);
+        ei_phase::mark(ei_phase::Phase::Record);
         if crate::args_log::enabled() {
             crate::args_log::note(this as usize, *kind, address, max, ran);
         }

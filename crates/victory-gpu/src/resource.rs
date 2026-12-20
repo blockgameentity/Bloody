@@ -2668,8 +2668,11 @@ pub(crate) fn device_span_for(address: u64, size: u64) -> Option<(u64, u64, u64)
     found
 }
 
+/// Waits on the mirror table an indirect call's spans read (`lock.mirrors.*`; a span on the critical path when one blocked).
+static MIRRORS_STAT: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("mirrors");
+
 fn device_span_for_inner(address: u64, size: u64) -> Option<(u64, u64, u64)> {
-    if let Some((range, &(buffer, _))) = MIRRORS.read().get_key_value(&address) {
+    if let Some((range, &(buffer, _))) = MIRRORS_STAT.read(&MIRRORS).get_key_value(&address) {
         return Some((buffer, address - range.start, range.end - address));
     }
     if let Some((sparse_buf, off)) = crate::phys::vram_tiles::sparse_place_for(address, size) {

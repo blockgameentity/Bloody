@@ -70,7 +70,11 @@ fn switch() -> bool {
 
 /// Whether arguments pages are kept host: tiles on, GPU-written pages allowed to be tiles (otherwise they all
 /// stay host), switch on.
-fn active() -> bool {
+pub(crate) fn active() -> bool {
+    #[cfg(test)]
+    if super::TEST_TRACKING.load(Relaxed) {
+        return true;
+    }
     switch() && super::super::enabled() && super::allowed()
 }
 
