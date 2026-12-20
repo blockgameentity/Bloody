@@ -14,6 +14,12 @@ use super::{TEST_HEAP, TEST_REFRESH, TEST_TOUCH, TOUCHED};
 /// a texture the CPU may rewrite in place (`volatile`, kind 0 included) and one with a remake
 /// pending are the whole stamp's.
 pub(super) fn refresh_frame(m: &Memo) -> bool {
+    refresh_keys(m.volatile, m.keys)
+}
+
+/// [`refresh_frame`] for a record whose texture keys are known (the memo entry, or a slot witness of an earlier frame):
+/// whether touching the texture answers the first stamp of the frame.
+pub(in crate::list) fn refresh_keys(volatile: bool, keys: [usize; 2]) -> bool {
     #[cfg(test)]
     if TEST_REFRESH.with(Cell::get) == Some(false) {
         return false;
@@ -22,12 +28,12 @@ pub(super) fn refresh_frame(m: &Memo) -> bool {
     if !*ON.get_or_init(|| !std::env::var_os("VICTORY_STAMP_MEMO_REFRESH").is_some_and(|v| v == "0")) {
         return false;
     }
-    if m.volatile || m.keys.iter().any(|&k| k != 0 && crate::target::is_remake_pending(k)) {
+    if volatile || keys.iter().any(|&k| k != 0 && crate::target::is_remake_pending(k)) {
         return false;
     }
-    let owner = if m.keys[1] != 0 { m.keys[1] } else { m.keys[0] };
-    if m.keys[1] != 0 {
-        touch(m.keys[0]);
+    let owner = if keys[1] != 0 { keys[1] } else { keys[0] };
+    if keys[1] != 0 {
+        touch(keys[0]);
     }
     touch(owner)
 }
@@ -64,31 +70,41 @@ pub(in crate::list) struct Peek {
     pub(in crate::list) word6: u32,
 }
 
+/// Why [`peek`] made no [`Peek`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::list) enum NoPeek {
+    /// Not a record the memo holds (a run-stamped view, an entry the thread's memo evicted or never saw).
+    NoMemo,
+    /// The memo has it, but of another frame, another generation, an old retire count, a freed entry or a missing buffer.
+    Stale,
+}
+
 /// This thread's memo entry of record `words`, if it is one a later copy of the stamped slot may be left alone for:
 /// made or found in `frame`, its device address a fixed one asked at generation `world`, no buffer missing, the
 /// table entry of a kind-0 record not freed since. No state changes.
-pub(in crate::list) fn peek(words: [u32; 3], frame: u64, world: u64) -> Option<Peek> {
+pub(in crate::list) fn peek(words: [u32; 3], frame: u64, world: u64) -> Result<Peek, NoPeek> {
     if !super::memoable(words) {
-        return None;
+        return Err(NoPeek::NoMemo);
     }
     let key = [words[1], words[2]];
     let s = super::set(words);
-    let m = super::MEMO.with(|t| t.borrow().as_ref().and_then(|t| t[s].iter().find(|m| m.words == key).copied()))?;
+    let m = super::MEMO.with(|t| t.borrow().as_ref().and_then(|t| t[s].iter().find(|m| m.words == key).copied()))
+        .ok_or(NoPeek::NoMemo)?;
     // (A record with no texture key has no frame rule: the memo's hit checks none.)
     if (m.keys[0] != 0 && m.frame != frame) || (m.target >= 0x10000 && m.gens != world) {
-        return None;
+        return Err(NoPeek::Stale);
     }
     if m.keys.iter().zip(m.epochs).any(|(&k, e)| k != 0 && super::super::table_shared::key_epoch(k) != e) {
-        return None;
+        return Err(NoPeek::Stale);
     }
     if words[2] >> 30 == 0 && crate::descriptor::entry_frees(words[1]) != m.frees {
-        return None;
+        return Err(NoPeek::Stale);
     }
     let dev = if m.target < 0x10000 { 0 } else { m.dev };
     if super::super::stamp::missing_buffer(m.target, dev, m.size, m.tex) {
-        return None;
+        return Err(NoPeek::Stale);
     }
-    Some(Peek { keys: m.keys, epochs: m.epochs, volatile: m.volatile, frees: m.frees, dev, size: m.size, word6: m.word6 })
+    Ok(Peek { keys: m.keys, epochs: m.epochs, volatile: m.volatile, frees: m.frees, dev, size: m.size, word6: m.word6 })
 }
 
 /// The mask of a thread's memo set index: the table has `mask + 1` sets of two (`VICTORY_STAMP_MEMO_L1_LOG2`, default 13 =

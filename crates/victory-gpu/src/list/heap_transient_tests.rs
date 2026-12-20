@@ -157,15 +157,18 @@ fn the_bytes_of_a_scan_do_not_depend_on_the_switch() {
 #[test]
 fn a_transient_slot_gets_a_witness_and_a_heap_slot_does_not() {
     let _serial = crate::test_serial::lock();
-    for (transient, records) in [(false, 0u64), (true, 4)] {
+    // (transient, address-keyed witnesses for indexed slots, witnesses made): a heap slot gets one of its own address, or none.
+    for (transient, indexed, records) in [(false, false, 0u64), (false, true, 4), (true, false, 4), (true, true, 4)] {
         let _on = On::new(transient);
+        stamp_witness::TEST_INDEXED.with(|t| t.set(Some(indexed)));
         let w = World::new(0x6540_0000_0000);
         let t0 = stamp_witness::totals();
         w.fill_and_scan(0);
         w.fill_and_scan(0);
         let t1 = stamp_witness::totals();
-        assert_eq!(t1[2] - t0[2], records, "witnesses made, transient={transient}");
+        assert_eq!(t1[2] - t0[2], records, "witnesses made, transient={transient} indexed={indexed}");
         assert_eq!(t1[0] - t0[0], records, "slots left alone by them");
+        stamp_witness::TEST_INDEXED.with(|t| t.set(None));
         retire_imports(w.base, w.base + (1 << 20));
     }
 }

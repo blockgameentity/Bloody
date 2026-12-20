@@ -16,7 +16,8 @@
 //! - its bytes hash to a witness's digest (anything the title wrote over the slot, the record or the stamp, is a
 //!   miss, so is a copy of a record stamped differently);
 //! - the witness is of this frame (the first stamp of a frame touches the texture and takes the CPU-rewrite and
-//!   remake checks, as before: `stamp_memo::refresh_frame`);
+//!   remake checks, as before: `stamp_memo::refresh_frame`; a witness of an earlier frame does that touch itself, see
+//!   [`addr`]);
 //! - the memo's generations are those it was made at (`gens_now`: a mirror or import retired or moved, so every
 //!   device address is asked again, and the coarse page marks `stamp_index` keeps for the table slots are set again
 //!   by that stamp);
@@ -25,15 +26,26 @@
 //!
 //! A skipped slot still tells the table entry which textures it used (`table_shared::note_texture`), and the memo
 //! hit's other effects (`stamp_index` note of a slot already noted by a copy of the same bytes, a `heap_owners`
-//! note, which is for heap slots only) are not owed: a slot in the descriptor heap is never given a witness, and is
-//! never left alone by one (`skip` refuses `heap_transient::indexed` slots; `indexed` counts both refusals).
+//! note, which is for heap slots only) are not owed. A slot in the descriptor heap that no table fill marked
+//! transient (`heap_transient::indexed`) owes those notes to *its own address*, so its witness is keyed by the bytes
+//! and the address ([`addr`], `VICTORY_WITNESS_INDEXED`) and a bytes-keyed witness never answers it (nor does an
+//! address-keyed one answer another address).
 //!
 //! Per thread, 2 ways of 64-byte entries (`VICTORY_SLOT_WITNESS_LOG2` sets): no sharing, no tearing. A second level every thread
-//! reads and fills is opt-in (`VICTORY_WITNESS_SHARED=1`, [`shared`]). Counters
-//! `stamp_witness.{skip,miss,record,refused,shared_hit,shared_put,retry,indexed}`.
+//! reads and fills is opt-in (`VICTORY_WITNESS_SHARED=1`, [`shared`]; the stamp-defer pool's workers use it by default).
+//! Counters `stamp_witness.*`: [`counts`] says what each one means and how the misses and refusals split by cause.
 
-use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::cell::RefCell;
+#[cfg(test)]
+use std::cell::Cell;
+
+#[path = "stamp_witness_addr.rs"]
+mod addr;
+#[path = "stamp_witness_counts.rs"]
+mod counts;
+use counts::*;
+#[cfg(test)]
+pub(super) use counts::{N as COUNTERS, local_all, totals, totals_all};
 
 /// Sets of the per-thread table (`VICTORY_SLOT_WITNESS_LOG2`, default 13 = 8192 sets of two, 1 MiB a thread). w132: 12.5k
 /// slots a thread a frame against 16k entries, so a frame's records meet each other's evictions.
@@ -46,6 +58,8 @@ fn sets() -> usize {
 
 const VOLATILE: u32 = 1;
 const KIND0: u32 = 2;
+/// The witness is of an indexed heap slot: keyed by the slot's address too, and made in the heap epoch of `flags >> 16`.
+const ADDR: u32 = 4;
 
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
@@ -67,6 +81,8 @@ const EMPTY: W = W { digest: 0, world: 0, frame: 0, keys: [0; 2], epochs: [0; 2]
 
 thread_local! {
     static TABLE: RefCell<Option<Box<[[W; 2]]>>> = const { RefCell::new(None) };
+    /// The `gens_now` of this thread's previous scan (`world_moves`).
+    static LAST_WORLD: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
 }
 
 #[cfg(test)]
@@ -76,6 +92,8 @@ thread_local! {
     /// The same for the shared level (`VICTORY_WITNESS_SHARED`).
     pub(super) static TEST_SHARED: Cell<Option<bool>> = const { Cell::new(None) };
 }
+#[cfg(test)]
+pub(super) use addr::{TEST_INDEXED, TEST_REFRESH as TEST_WITNESS_REFRESH};
 
 /// Whether table scans use witnesses (`VICTORY_SLOT_WITNESS`, on; `=0` off).
 pub(super) fn enabled() -> bool {
@@ -85,72 +103,6 @@ pub(super) fn enabled() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var_os("VICTORY_SLOT_WITNESS").is_some_and(|v| v == "0"))
-}
-
-static SKIP: AtomicU64 = AtomicU64::new(0);
-static MISS: AtomicU64 = AtomicU64::new(0);
-static RECORD: AtomicU64 = AtomicU64::new(0);
-static REFUSED: AtomicU64 = AtomicU64::new(0);
-static SHARED_HIT: AtomicU64 = AtomicU64::new(0);
-static SHARED_PUT: AtomicU64 = AtomicU64::new(0);
-static RETRY: AtomicU64 = AtomicU64::new(0);
-static INDEXED: AtomicU64 = AtomicU64::new(0);
-
-const COUNTERS: [(&str, &AtomicU64); 8] = [
-    ("skip", &SKIP),
-    ("miss", &MISS),
-    ("record", &RECORD),
-    ("refused", &REFUSED),
-    ("shared_hit", &SHARED_HIT),
-    ("shared_put", &SHARED_PUT),
-    ("retry", &RETRY),
-    ("indexed", &INDEXED),
-];
-const C_SKIP: usize = 0;
-const C_MISS: usize = 1;
-const C_RECORD: usize = 2;
-const C_REFUSED: usize = 3;
-const C_SHARED_HIT: usize = 4;
-const C_SHARED_PUT: usize = 5;
-const C_RETRY: usize = 6;
-const C_INDEXED: usize = 7;
-
-thread_local! {
-    static HERE: [Cell<u32>; 8] = const { [const { Cell::new(0) }; 8] };
-}
-
-fn fields(out: &mut Vec<(String, u64)>) {
-    for (n, v) in COUNTERS {
-        out.push((format!("stamp_witness.{n}"), v.load(Relaxed)));
-    }
-}
-
-/// Counted per thread and added in batches (a shared line per slot would cost what the witness saves).
-#[inline]
-fn count(i: usize) {
-    HERE.with(|h| {
-        let n = h[i].get() + 1;
-        if n < 256 {
-            h[i].set(n);
-        } else {
-            h[i].set(0);
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| crate::counters::register_provider(fields));
-            COUNTERS[i].1.fetch_add(u64::from(n), Relaxed);
-        }
-    });
-}
-
-/// The counters so far, this thread's unflushed counts included (tests, bench): skip, miss, record, refused.
-#[cfg(test)]
-pub(super) fn totals() -> [u64; 8] {
-    let mut out = [0; 8];
-    HERE.with(|h| {
-        for (i, (_, v)) in COUNTERS.into_iter().enumerate() {
-            out[i] = v.load(Relaxed) + u64::from(h[i].get());
-        }
-    });
-    out
 }
 
 /// Forgets this thread's witnesses (tests).
@@ -178,13 +130,44 @@ fn set_of(digest: u64) -> usize {
     (digest >> 20) as usize & (sets() - 1)
 }
 
+/// What a slot is looked up by: the digest, and whether it is an indexed heap slot (address-keyed).
+#[derive(Clone, Copy)]
+struct Key {
+    digest: u64,
+    addr: bool,
+}
+
+/// How a witness that answers is entered in this thread's table: not at all, as one refreshed into this frame, or from the
+/// shared level.
+#[derive(Clone, Copy)]
+enum Fresh {
+    No,
+    Local,
+    Shared,
+}
+
+/// Why a witness of a slot's digest does not answer it.
+#[derive(Clone, Copy)]
+enum Why {
+    Absent,
+    Frame,
+    World,
+    Holds,
+}
+
 /// What one table scan knows: whether witnesses are used at all, and the frame and generation they must be of.
 pub(super) struct Scan {
     on: bool,
     /// The shared level is used too (`VICTORY_WITNESS_SHARED`).
     shared: bool,
+    /// Indexed heap slots get address-keyed witnesses (`VICTORY_WITNESS_INDEXED`).
+    indexed: bool,
+    /// A witness of an earlier frame is answered by touching its texture (`VICTORY_WITNESS_REFRESH`).
+    refresh: bool,
     frame: u64,
     world: u64,
+    /// `heap_transient::epoch()`, low 16 bits.
+    heap: u32,
 }
 
 impl Scan {
@@ -196,9 +179,22 @@ impl Scan {
             && !crate::desc_trace::enabled()
             && !crate::phys::vram_tiles::coherent::observing();
         if !on {
-            return Scan { on: false, shared: false, frame: 0, world: 0 };
+            return Scan { on: false, shared: false, indexed: false, refresh: false, frame: 0, world: 0, heap: 0 };
         }
-        Scan { on, shared: shared::enabled(), frame: crate::frame::current(), world: super::stamp_memo::gens_now() }
+        let world = super::stamp_memo::gens_now();
+        count(C_SCANS);
+        if LAST_WORLD.with(|l| l.replace(world)) != world {
+            count(C_WORLD_MOVES);
+        }
+        Scan {
+            on,
+            shared: shared::enabled(),
+            indexed: addr::indexed_enabled(),
+            refresh: addr::refresh_enabled(),
+            frame: crate::frame::current(),
+            world,
+            heap: super::heap_transient::epoch() & 0xffff,
+        }
     }
 
     /// Whether witnesses are used in this scan (the scan then prefetches their lines, not the memo's).
@@ -207,25 +203,42 @@ impl Scan {
         self.on
     }
 
+    /// The lookup key of the slot at `slot`: `None` for an indexed heap slot when those get no witness.
+    #[inline]
+    fn key(&self, slot: u64) -> Option<Key> {
+        let d = digest(slot);
+        // A witness is keyed by the slot's bytes, not its address, outside the heap proper: a copy made in a transient slot
+        // or a table outside the heap matches a slot of the heap holding the same record, and a skip there would drop the
+        // per-address notes (`stamp_index`, `heap_owners`) its stamp owes. An indexed slot's witness is keyed by its own
+        // address as well. Two relaxed loads for a slot outside the heap, one more bit inside it.
+        if super::heap_transient::indexed(slot) {
+            return self.indexed.then(|| Key { digest: addr::keyed(d, slot), addr: true });
+        }
+        Some(Key { digest: d, addr: false })
+    }
+
     /// Prefetch stage A for the slot at `slot`: the pair of witness lines its bytes hash to.
     #[inline]
     pub(super) fn stage_a(&self, slot: u64) -> u64 {
-        let d = digest(slot);
-        let pair = TABLE.with(|t| t.borrow().as_ref().map(|t| std::ptr::from_ref(&t[set_of(d)]).cast::<u8>()));
+        let Some(k) = self.key(slot) else { return 0 };
+        let pair = TABLE.with(|t| t.borrow().as_ref().map(|t| std::ptr::from_ref(&t[set_of(k.digest)]).cast::<u8>()));
         if let Some(p) = pair {
             super::stamp_memo::prefetch::line(p);
             super::stamp_memo::prefetch::line(p.wrapping_add(64));
         }
         if self.shared {
-            shared::prefetch(d);
+            shared::prefetch(k.digest);
         }
-        d
+        k.digest
     }
 
     /// The digest from stage A is only a prefetch hint. The actual skip always
     /// hashes the current slot again, even if a hint hits.
     #[inline]
     pub(super) fn stage_b(&self, d: u64) -> bool {
+        if d == 0 {
+            return false;
+        }
         let found = TABLE.with(|t| t.borrow().as_ref().and_then(|t| t[set_of(d)].iter().find(|w| w.digest == d).copied()));
         let Some(w) = found else { return self.shared && shared::known(d) };
         if w.flags & KIND0 != 0 {
@@ -246,46 +259,114 @@ impl Scan {
         if !self.on {
             return false;
         }
-        // A witness is keyed by the slot's bytes, not its address: a copy made in a transient slot or a table outside
-        // the heap matches a slot of the heap proper holding the same record, and a skip there would drop the
-        // per-address notes (`stamp_index`, `heap_owners`) its stamp owes. `record` never makes a witness at such a
-        // slot, but this lookup is by bytes. Two relaxed loads for a slot outside the heap, one more bit inside it.
-        if super::heap_transient::indexed(slot) {
+        let Some(k) = self.key(slot) else {
             count(C_INDEXED);
             return false;
-        }
-        let d = digest(slot);
+        };
         let found = TABLE.with(|t| {
             let t = t.borrow();
-            let pair = t.as_ref()?.get(set_of(d))?;
-            pair.iter().find(|w| w.digest == d).copied()
+            let pair = t.as_ref()?.get(set_of(k.digest))?;
+            pair.iter().find(|w| w.digest == k.digest).copied()
         });
-        let w = match found {
-            Some(w) if self.usable(&w) => w,
-            _ => {
-                // The thread's own table has none that holds: another thread may have made one this frame.
-                let Some(w) = self.shared.then(|| shared::get(d)).flatten().filter(|w| self.usable(w)) else {
-                    count(C_MISS);
-                    return false;
-                };
-                self.promote(w);
-                count(C_SHARED_HIT);
-                w
+        let mut why = Why::Absent;
+        let mut hit = None;
+        if let Some(w) = found {
+            match self.usable(&w, k) {
+                Ok(w2) => hit = Some((w2, if w2.frame != w.frame { Fresh::Local } else { Fresh::No })),
+                Err(y) => why = y,
             }
+        }
+        if hit.is_none() && self.shared {
+            // The thread's own table has none that holds: another thread may have made one this frame.
+            if let Some(w) = shared::get(k.digest) {
+                match self.usable(&w, k) {
+                    Ok(w2) => {
+                        count(C_SHARED_HIT);
+                        hit = Some((w2, Fresh::Shared));
+                    }
+                    Err(y) => why = if matches!(why, Why::Absent) { y } else { why },
+                }
+            }
+        }
+        let Some((w, fresh)) = hit else {
+            self.missed(k, why);
+            return false;
         };
+        match fresh {
+            Fresh::No => {}
+            Fresh::Shared => self.promote(w),
+            Fresh::Local => {
+                self.promote(w);
+                // A witness refreshed into this frame is of use to the other threads' tables too.
+                if self.shared && shared::put(&w, self.frame) {
+                    count(C_SHARED_PUT);
+                }
+            }
+        }
         if super::table_shared::recording() {
-            for k in w.keys {
-                super::table_shared::note_texture(k, w.flags & VOLATILE != 0);
+            for key in w.keys {
+                super::table_shared::note_texture(key, w.flags & VOLATILE != 0);
             }
         }
         count(C_SKIP);
+        if k.addr {
+            count(C_ADDR_SKIP);
+        }
         true
     }
 
-    /// Whether `w`, a witness of the bytes of a slot, still answers for it in this scan.
+    /// Counts a miss and its cause.
+    #[cold]
+    fn missed(&self, k: Key, why: Why) {
+        count(C_MISS);
+        count(match why {
+            Why::Absent => {
+                if self.set_is_live(k.digest) {
+                    count(C_MISS_ABSENT_FULL);
+                }
+                C_MISS_ABSENT
+            }
+            Why::Frame => C_MISS_FRAME,
+            Why::World => C_MISS_WORLD,
+            Why::Holds => C_MISS_HOLDS,
+        });
+    }
+
+    /// Whether both ways of the set of `digest` hold witnesses that still answer this frame (a new one evicts one).
+    fn set_is_live(&self, digest: u64) -> bool {
+        TABLE.with(|t| {
+            t.borrow().as_ref().is_some_and(|t| {
+                t[set_of(digest)].iter().all(|w| w.digest != 0 && w.world == self.world && (w.frame == self.frame || w.frame == u64::MAX))
+            })
+        })
+    }
+
+    /// `w`, a witness of the digest of a slot, as it answers for it in this scan: itself, or itself of this frame after the
+    /// texture's touch; or why not.
     #[inline]
-    fn usable(&self, w: &W) -> bool {
-        (w.frame == self.frame || w.frame == u64::MAX) && w.world == self.world && still_holds(w)
+    fn usable(&self, w: &W, k: Key) -> Result<W, Why> {
+        if (w.flags & ADDR != 0) != k.addr || (k.addr && (w.flags >> 16) != self.heap) {
+            // (Another heap, or a digest of the other kind: no witness of this slot.)
+            return Err(if k.addr && w.flags & ADDR != 0 { Why::World } else { Why::Absent });
+        }
+        if w.world != self.world {
+            return Err(Why::World);
+        }
+        if !still_holds(w) {
+            return Err(Why::Holds);
+        }
+        if w.frame == self.frame || w.frame == u64::MAX {
+            return Ok(*w);
+        }
+        // Of an earlier frame: the memo's first stamp of a frame touches the texture, and so does this.
+        if self.refresh && w.flags & VOLATILE == 0 && super::stamp_memo::refresh_keys(false, w.keys) {
+            count(C_REFRESHED);
+            return Ok(W { frame: self.frame, ..*w });
+        }
+        if self.refresh {
+            count(C_REFRESH_FAILED);
+        }
+        Err(Why::Frame)
     }
 
     /// Enters `w` in this thread's table (the newer way first).
@@ -314,16 +395,27 @@ impl Scan {
         if !self.on {
             return;
         }
-        if super::heap_transient::indexed(slot) {
+        if !self.indexed && super::heap_transient::indexed(slot) {
             count(C_INDEXED);
             return;
         }
-        let Some(p) = super::stamp_memo::peek(words, self.frame, self.world) else {
-            count(C_REFUSED);
-            return;
+        let p = match super::stamp_memo::peek(words, self.frame, self.world) {
+            Ok(p) => p,
+            Err(why) => {
+                count(C_REFUSED);
+                count(match (why, words[2] >> 30) {
+                    (super::stamp_memo::NoPeek::Stale, _) => C_REFUSED_STALE,
+                    (_, 1) => C_NOMEMO_CONST,
+                    (_, 2) => C_NOMEMO_PLACED,
+                    // (Kind 0, or a kind the memo never holds.)
+                    _ => C_NOMEMO_ENTRY,
+                });
+                return;
+            }
         };
         if !super::stamp_cas::holds(slot, p.dev, p.size, p.word6) {
             count(C_REFUSED);
+            count(C_REFUSED_CAS);
             return;
         }
         // SAFETY: a 32-byte descriptor slot of a readable table.
@@ -331,15 +423,16 @@ impl Scan {
         if now != words {
             return;
         }
-        let d = digest(slot);
+        let Some(k) = self.key(slot) else { return };
         // The bytes just hashed must be the stamped ones: a writer that blanked the stamp (`stamp_defer` stamps while the
         // title may still fill the table) between the first check and the hash would make a witness for an unstamped slot.
         if !super::stamp_cas::holds(slot, p.dev, p.size, p.word6) {
             count(C_REFUSED);
+            count(C_REFUSED_CAS);
             return;
         }
         let w = W {
-            digest: d,
+            digest: k.digest,
             world: self.world,
             // No texture key, no frame rule (as the memo hit).
             frame: if p.keys[0] != 0 { self.frame } else { u64::MAX },
@@ -347,13 +440,18 @@ impl Scan {
             epochs: p.epochs,
             frees: p.frees,
             entry: words[1],
-            flags: u32::from(p.volatile) * VOLATILE | u32::from(words[2] >> 30 == 0) * KIND0,
+            flags: u32::from(p.volatile) * VOLATILE
+                | u32::from(words[2] >> 30 == 0) * KIND0
+                | if k.addr { ADDR | self.heap << 16 } else { 0 },
         };
         if self.shared && shared::put(&w, self.frame) {
             count(C_SHARED_PUT);
         }
         self.promote(w);
         count(C_RECORD);
+        if k.addr {
+            count(C_ADDR_RECORD);
+        }
     }
 }
 
@@ -383,3 +481,6 @@ pub(super) fn mark_pool_worker() {
 #[path = "stamp_witness_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "stamp_witness_addr_tests.rs"]
+mod addr_tests;

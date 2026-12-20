@@ -5,30 +5,30 @@ use crate::descriptor::View;
 use crate::resource::{ResourceDesc, hold_import, retire_imports};
 
 /// 32-byte slots, 32-aligned, in one buffer.
-struct Slots(Vec<[u64; 4]>);
+pub(super) struct Slots(Vec<[u64; 4]>);
 
 impl Slots {
-    fn new(n: usize) -> Self {
+    pub(super) fn new(n: usize) -> Self {
         Slots(vec![[0u64; 4]; n + 1])
     }
-    fn at(&self, i: usize) -> u64 {
+    pub(super) fn at(&self, i: usize) -> u64 {
         ((self.0.as_ptr() as u64 + 31) & !31) + i as u64 * 32
     }
 }
 
-fn bytes(slot: u64) -> [u8; 32] {
+pub(super) fn bytes(slot: u64) -> [u8; 32] {
     // SAFETY: a 32-byte slot.
     unsafe { (slot as *const [u8; 32]).read() }
 }
 
-fn copy(from: u64, to: u64) {
+pub(super) fn copy(from: u64, to: u64) {
     // SAFETY: two 32-byte slots.
     unsafe { std::ptr::copy(from as *const u8, to as *mut u8, 32) };
 }
 
-struct On;
+pub(super) struct On;
 impl On {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         stamp_memo::TEST_ON.with(|t| t.set(Some(true)));
         TEST_ON.with(|t| t.set(Some(true)));
         stamp_memo::clear();
@@ -40,22 +40,24 @@ impl Drop for On {
     fn drop(&mut self) {
         stamp_memo::TEST_ON.with(|t| t.set(None));
         TEST_ON.with(|t| t.set(None));
+        TEST_INDEXED.with(|t| t.set(None));
+        TEST_WITNESS_REFRESH.with(|t| t.set(None));
         stamp_memo::clear();
         clear();
     }
 }
 
 /// A heap of `n` stamped constant views (into one import) and a page of `tables` tables, each a copy of 4 of them.
-struct World {
-    heap: Slots,
-    page: Slots,
-    base: u64,
+pub(super) struct World {
+    pub(super) heap: Slots,
+    pub(super) page: Slots,
+    pub(super) base: u64,
 }
 
-const N: usize = 16;
+pub(super) const N: usize = 16;
 
 impl World {
-    fn new(base: u64) -> World {
+    pub(super) fn new(base: u64) -> World {
         hold_import(base, 1 << 20, 3, 0xd300_0000_0000);
         let heap = Slots::new(N);
         for i in 0..N {
@@ -66,7 +68,7 @@ impl World {
     }
 
     /// The title fills table `t` (4 slots) with heap records `t..t + 4`, then the table is scanned.
-    fn fill_and_scan(&self, t: usize) -> u64 {
+    pub(super) fn fill_and_scan(&self, t: usize) -> u64 {
         for k in 0..4 {
             copy(self.heap.at((t + k) % N), self.page.at(t * 4 + k));
         }
@@ -76,7 +78,7 @@ impl World {
         table
     }
 
-    fn page_bytes(&self) -> Vec<[u8; 32]> {
+    pub(super) fn page_bytes(&self) -> Vec<[u8; 32]> {
         (0..N * 4).map(|i| bytes(self.page.at(i))).collect()
     }
 }
@@ -358,9 +360,9 @@ fn a_prefetched_witness_cannot_skip_a_replaced_slot() {
 }
 
 /// Heap range, transient marks and switch of `heap_transient` reset after a test.
-struct HeapRange;
+pub(super) struct HeapRange;
 impl HeapRange {
-    fn new(page: &Slots, n: usize) -> Self {
+    pub(super) fn new(page: &Slots, n: usize) -> Self {
         super::super::heap_transient::TEST_ON.with(|t| t.set(Some(true)));
         super::super::heap_transient::reset();
         super::super::heap_roots::test_range(page.at(0), page.at(n));
@@ -381,6 +383,7 @@ impl Drop for HeapRange {
 fn a_witness_of_a_copy_does_not_skip_an_indexed_heap_slot() {
     let _serial = crate::test_serial::lock();
     let _on = On::new();
+    TEST_INDEXED.with(|t| t.set(Some(false)));
     let w = World::new(0x6500_0000_0000);
     w.fill_and_scan(0); // four witnesses, made at slots outside the heap
     let hp = Slots::new(8);
@@ -420,6 +423,7 @@ fn a_witness_of_a_copy_does_not_skip_an_indexed_heap_slot() {
 fn skip_refuses_indexed_slots_only() {
     let _serial = crate::test_serial::lock();
     let _on = On::new();
+    TEST_INDEXED.with(|t| t.set(Some(false)));
     let w = World::new(0x6510_0000_0000);
     let plain = w.fill_and_scan(0);
     let hp = Slots::new(2);

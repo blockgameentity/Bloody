@@ -363,7 +363,7 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
 mod policy;
 #[path = "stamp_memo_prefetch.rs"]
 pub(in crate::list) mod prefetch;
-pub(in crate::list) use policy::{Peek, heap_enabled, peek};
+pub(in crate::list) use policy::{NoPeek, Peek, heap_enabled, peek, refresh_keys};
 use policy::refresh_frame;
 
 pub(in crate::list) use unindexed::{note_unindexed_range, take_unindexed};
@@ -542,6 +542,9 @@ mod witness_bench;
 #[cfg(test)]
 #[path = "stamp_witness_shared_bench.rs"]
 mod witness_shared_bench;
+#[cfg(test)]
+#[path = "stamp_witness_live_bench.rs"]
+mod witness_live_bench;
 #[cfg(test)]
 #[path = "stamp_memo_readdress_tests.rs"]
 mod readdress_tests;

@@ -33,6 +33,8 @@ const WORDS: usize = MAX_SLOTS / 64;
 static BITS: [AtomicU64; WORDS] = [const { AtomicU64::new(0) }; WORDS];
 
 static MARKED: AtomicU64 = AtomicU64::new(0);
+/// Bumped by every [`reset`]: a witness of an indexed heap slot (`stamp_witness`, keyed by the slot's address) is of one heap.
+static EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static JOBS_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
@@ -124,8 +126,15 @@ pub(super) fn jobs_dropped(n: usize) {
     }
 }
 
+/// The number of times the heap was replaced or released ([`reset`]).
+#[inline]
+pub(super) fn epoch() -> u32 {
+    EPOCH.load(Relaxed)
+}
+
 /// The heap was replaced or released: nothing is known about the new one.
 pub(super) fn reset() {
+    EPOCH.fetch_add(1, Relaxed);
     for w in &BITS {
         if w.load(Relaxed) != 0 {
             w.store(0, Relaxed);
