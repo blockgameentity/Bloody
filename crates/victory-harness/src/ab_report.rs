@@ -148,23 +148,26 @@ pub fn lines(results: &[SideResult], aborted: Option<&str>) -> Vec<String> {
     }
     out.push(String::new());
     out.push(format!(
-        "{:<22} {:<28} {:>8} {:>8} {:>7} {:>10} {:>11} {:>9}  xid",
-        "side", "verdict", "frames", "fps p50", "1% low", "steady fps", "GPU ms/frm", "PSS peak"
+        "{:<22} {:<28} {:>8} {:>8} {:>7} {:>10} {:>5} {:>11} {:>9}  xid",
+        "side", "verdict", "frames", "fps p50", "1% low", "steady fps", "mode", "GPU ms/frm", "PSS peak"
     ));
     for r in results {
         out.push(format!(
-            "{:<22} {:<28} {:>8} {:>8} {:>7} {:>10} {:>11} {:>7} M  {}",
+            "{:<22} {:<28} {:>8} {:>8} {:>7} {:>10} {:>5} {:>11} {:>7} M  {}",
             r.name,
             crate::blocker_parse::short(&r.verdict, 28),
             if r.warmed_only { "-".to_owned() } else { r.frames.to_string() },
             num(r.perf.fps_p50, 1),
             num(r.perf.fps_low1, 1),
             num(r.steady_fps(), 1),
+            crate::perf_mode::classify(&r.perf).map_or("?", |m| m.class.name()),
             num(r.perf.gpu_ms_frame, 2),
             r.pss_peak >> 20,
             r.xid.as_deref().unwrap_or("none")
         ));
     }
+    let modes: Vec<(&str, Option<crate::perf_mode::Class>)> = results.iter().map(|r| (r.name.as_str(), crate::perf_mode::classify(&r.perf).map(|m| m.class))).collect();
+    out.extend(crate::perf_mode::mismatch(&modes));
     if let Some(base) = results.first() {
         let base_h = side_health(base);
         for r in results.iter().skip(1) {

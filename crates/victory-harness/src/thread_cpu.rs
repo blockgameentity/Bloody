@@ -17,6 +17,10 @@ pub struct ThreadTicks {
     pub comm: String,
     /// utime + stime, clock ticks.
     pub ticks: u64,
+    /// Time spent runnable but not running (`schedstat`, ns): the thread was descheduled. 0 where unknown.
+    pub run_delay_ns: u64,
+    /// The CPU it last ran on (`stat` field 39); `None` where unknown.
+    pub cpu: Option<u32>,
 }
 
 /// All threads of the child at one moment.
@@ -29,6 +33,8 @@ pub struct Snap {
     pub threads: Vec<ThreadTicks>,
     /// Stage timers (`t.<stage>.<thread>.sum_us` / `.count`) of the counters file at that moment.
     pub stages: Vec<(String, u64)>,
+    /// System-wide CPU time per logical CPU and the load average at that moment.
+    pub sys: crate::perf_host::SysStat,
 }
 
 /// `(comm, utime + stime)` of one `stat` line. The name sits in parentheses and
@@ -41,6 +47,20 @@ pub fn parse_stat(stat: &str) -> Option<(String, u64)> {
     let rest: Vec<&str> = stat.get(close + 1..)?.split_whitespace().collect();
     // After the name: state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime stime
     Some((comm, rest.get(11)?.parse::<u64>().ok()? + rest.get(12)?.parse::<u64>().ok()?))
+}
+
+/// Field 39 of a `stat` line: the CPU the thread last ran on.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn parse_cpu(stat: &str) -> Option<u32> {
+    let rest: Vec<&str> = stat.get(stat.rfind(')')? + 1..)?.split_whitespace().collect();
+    // The fields after the name start at field 3 (`state`).
+    rest.get(36)?.parse().ok()
+}
+
+/// The run-queue wait (second field, ns) of a `schedstat` line: `cpu_ns run_delay_ns timeslices`.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn parse_run_delay(text: &str) -> Option<u64> {
+    text.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// The stage timers (`t.<stage>.<thread>.sum_us` and `.count`) of a counters file
@@ -77,7 +97,7 @@ pub fn take(pid: u32, window_stats: Option<&Path>, counters: Option<&Path>) -> S
     let mut threads = Vec::new();
     #[cfg(windows)]
     for t in crate::winhost::threads::snapshot(pid) {
-        threads.push(ThreadTicks { tid: t.tid, comm: t.name, ticks: crate::winhost::proc::to_ticks(t.cpu_100ns) });
+        threads.push(ThreadTicks { tid: t.tid, comm: t.name, ticks: crate::winhost::proc::to_ticks(t.cpu_100ns), run_delay_ns: 0, cpu: None });
     }
     #[cfg(not(windows))]
     if let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/task")) {
@@ -86,13 +106,14 @@ pub fn take(pid: u32, window_stats: Option<&Path>, counters: Option<&Path>) -> S
             if let Ok(text) = std::fs::read_to_string(e.path().join("stat"))
                 && let Some((comm, ticks)) = parse_stat(&text)
             {
-                threads.push(ThreadTicks { tid, comm, ticks });
+                let run_delay_ns = std::fs::read_to_string(e.path().join("schedstat")).ok().and_then(|s| parse_run_delay(&s)).unwrap_or(0);
+                threads.push(ThreadTicks { tid, comm, ticks, run_delay_ns, cpu: parse_cpu(&text) });
             }
         }
     }
     let frames = window_stats.and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| frames_of(&t));
     let stages = counters.and_then(|p| std::fs::read_to_string(p).ok()).map(|t| stages_of(&t)).unwrap_or_default();
-    Snap { unix: now(), frames, threads, stages }
+    Snap { unix: now(), frames, threads, stages, sys: crate::perf_host::SysStat::read() }
 }
 
 /// Takes a snapshot whenever [`CLOCK`] has passed.
