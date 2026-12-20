@@ -121,6 +121,8 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     };
     locking.done();
     victory_vulkan::sanitize::flush_if_dirty();
+    // `VICTORY_TABLE_MIRROR`: a copy of a root table whose source moved since the publish is made again now.
+    crate::list::table_mirror::revalidate(&slices);
     recorder.note_blocked(blocked);
     // The queue value the card has completed, for what waits on it after the
     // locks are let go (`crate::texcopy`).

@@ -288,6 +288,9 @@ impl Recorder {
             Err(e) if victory_vulkan::sparse_window::direct_requested() => return Err(e),
             Err(e) => tracing::warn!(why = %e, "VICTORY_PTR_CHECK: no range table"),
         }
+        if let Err(e) = victory_vulkan::table_mirror::open(ring.device()) {
+            tracing::warn!(why = %e, "VICTORY_TABLE_MIRROR: no mirror, root tables stay in host memory");
+        }
         if let Err(e) = victory_vulkan::mesh_probe::open(ring.device()) {
             tracing::warn!(why = %e, "VICTORY_MESH_PROBE: no counter buffer");
         }
