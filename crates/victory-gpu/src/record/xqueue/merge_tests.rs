@@ -22,6 +22,7 @@ fn pending(lists: usize, offset: u64) -> Pending {
         writes: vec![],
         skin: vec![],
         tile_writes: None,
+        stamp_ticket: 0,
     }
 }
 

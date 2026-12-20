@@ -400,9 +400,14 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     if lists.is_empty() {
         return;
     }
-    // Every root table a recording thread noted for a deferred stamp (`VICTORY_STAMP_DEFER`) is stamped before the
-    // lists are read, held, queued or issued: the GPU reads those words.
-    crate::list::stamp_defer::join();
+    // Every root table the lists noted for a deferred stamp (`VICTORY_STAMP_DEFER`) is stamped before the submission
+    // is issued: the GPU reads those words. The wait is for the jobs the lists need (their close-time tickets), at the
+    // issue (on the release worker with `VICTORY_SUBMIT_ASYNC`) unless the submission is cut by value waits.
+    let stamp_ticket = crate::list::stamp_defer::needed(lists.iter().map(|&l| crate::list::stamp_ticket_of(l)));
+    let join_late = stamp_ticket != 0 && crate::list::stamp_defer::join_at_issue() && !crate::list::value_wait_hold();
+    if !join_late {
+        crate::list::stamp_defer::join_upto(stamp_ticket);
+    }
     let Some(streams) = crate::list::vulkan_streams(lists) else {
         return;
     };
@@ -480,7 +485,7 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
         crate::value_hold::submit(shared, s);
         return;
     }
-    let pending = crate::queue_issue::Pending { streams, queue_kind, lists: lists.len(), slices, enter_us, between_us, planned_us: enter_us.map_or(0, |_| crate::queue_timeline::unix_us()), writes: Vec::new(), skin: lists.iter().flat_map(|&l| crate::skin_order::take(l)).collect(), tile_writes: crate::phys::vram_tiles_wait::of_lists(lists.iter().map(|&l| l as usize)) };
+    let pending = crate::queue_issue::Pending { streams, queue_kind, lists: lists.len(), slices, enter_us, between_us, planned_us: enter_us.map_or(0, |_| crate::queue_timeline::unix_us()), writes: Vec::new(), skin: lists.iter().flat_map(|&l| crate::skin_order::take(l)).collect(), tile_writes: crate::phys::vram_tiles_wait::of_lists(lists.iter().map(|&l| l as usize)), stamp_ticket: if join_late { stamp_ticket } else { 0 } };
     // Issued now, or held behind a `Wait` whose `Signal` has not come
     // (`crate::record::xqueue`): then the release worker issues it, in order.
     if let Some(ticket) = shared.xq().submit_pending(queue_id, lane, value_wait, pending) {

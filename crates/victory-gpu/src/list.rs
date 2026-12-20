@@ -167,6 +167,8 @@ struct List {
     /// being deleted — and it is what makes the recording testable and
     /// countable with no GPU at all.
     vulkan: parking_lot::Mutex<crate::record::List>,
+    /// Newest deferred root-table stamp ticket when the title closed the list ([`crate::list::stamp_defer`]).
+    stamp_ticket: std::sync::atomic::AtomicU64,
 }
 
 impl Drop for List {
@@ -299,6 +301,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         vulkan: parking_lot::Mutex::new(crate::record::List::new()),
+        stamp_ticket: std::sync::atomic::AtomicU64::new(stamp_defer::UNCLOSED),
     });
     let _ = pipeline;
     list
@@ -326,8 +329,19 @@ extern "win64" fn list_type(this: This) -> u32 {
     // SAFETY: `this` is one of our lists.
     unsafe { (*this.cast::<List>()).kind }
 }
+/// The stamp-pool ticket a closed list stands for ([`stamp_defer::list_closed`]; unclosed: [`stamp_defer::UNCLOSED`]).
+pub(crate) fn stamp_ticket_of(list: This) -> u64 {
+    if list.is_null() {
+        return stamp_defer::UNCLOSED;
+    }
+    // SAFETY: the title passes one of our lists.
+    unsafe { (*list.cast::<List>()).stamp_ticket.load(std::sync::atomic::Ordering::SeqCst) }
+}
 extern "win64" fn close(this: This) -> HRESULT {
     let _called = crate::timeline::span("the title's Close");
+    // Everything the recording noted for the stamp pool has a ticket at or below this one.
+    // SAFETY: `this` is one of our lists.
+    unsafe { (*this.cast::<List>()).stamp_ticket.store(stamp_defer::list_closed(), std::sync::atomic::Ordering::SeqCst) };
     S_OK
 }
 extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
@@ -335,6 +349,8 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's list Reset");
+    // SAFETY: `this` is one of our lists.
+    unsafe { (*this.cast::<List>()).stamp_ticket.store(stamp_defer::UNCLOSED, std::sync::atomic::Ordering::SeqCst) };
     crate::fence_serial::forget(this);
     crate::skin_order::forget(this);
     crate::phys::vram_tiles_wait::forget_list(this as usize);

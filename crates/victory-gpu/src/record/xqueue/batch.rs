@@ -63,6 +63,7 @@ pub(super) fn append_merged(prev: &mut Pending, mut next: Pending) {
     prev.streams.append(&mut next.streams);
     prev.slices.append(&mut next.slices);
     prev.lists += next.lists;
+    prev.stamp_ticket = prev.stamp_ticket.max(next.stamp_ticket);
     prev.writes = next.writes;
 }
 
@@ -95,6 +96,7 @@ pub(super) fn append(prev: &mut Pending, mut next: Pending) {
     prev.streams.append(&mut next.streams);
     prev.slices.append(&mut next.slices);
     prev.lists += next.lists;
+    prev.stamp_ticket = prev.stamp_ticket.max(next.stamp_ticket);
 }
 
 #[cfg(test)]
@@ -120,6 +122,7 @@ mod tests {
             writes: vec![],
             skin: vec![],
             tile_writes: None,
+            stamp_ticket: 0,
         }
     }
 

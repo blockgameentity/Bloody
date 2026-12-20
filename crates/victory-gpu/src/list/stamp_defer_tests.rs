@@ -188,6 +188,7 @@ fn no_join_returns_while_a_table_noted_before_it_is_unstamped() {
     let tables = 60;
     filled(&heap, &page, tables);
     super::TEST_ON.with(|t| t.set(Some(true)));
+    stamp_defer::HELP_NOW.store(0, SeqCst);
     let pool = Pool::new(3);
     stamp_defer::GATE.store(true, SeqCst);
     for t in 0..tables {
@@ -204,6 +205,7 @@ fn no_join_returns_while_a_table_noted_before_it_is_unstamped() {
     stamp_defer::GATE.store(false, SeqCst);
     joiner.join().unwrap();
     assert_eq!(unstamped(&page, tables), 0, "after the join every record slot of every noted table is stamped");
+    stamp_defer::HELP_NOW.store(2, SeqCst);
     pool.stop();
     super::TEST_ON.with(|t| t.set(None));
     retire_imports(CB, CB + (64 << 20));
@@ -245,6 +247,7 @@ fn a_join_past_its_bound_stamps_the_queued_tables_itself_and_still_waits_for_the
     let tables = 40;
     filled(&heap, &page, tables);
     super::TEST_ON.with(|t| t.set(Some(true)));
+    stamp_defer::HELP_NOW.store(0, SeqCst);
     let pool = Pool::new(1);
     stamp_defer::STALL.store(true, SeqCst);
     stamp_defer::JOIN_BOUND_MS.store(60, SeqCst);
@@ -254,16 +257,24 @@ fn a_join_past_its_bound_stamps_the_queued_tables_itself_and_still_waits_for_the
         let Lookup::Stamp(miss) = table_shared::lookup(table, 1) else { panic!("a fresh table misses") };
         assert!(pool.submit(table, 1, miss).is_ok());
     }
+    // The worker (a thread that may wait a while for a CPU on a loaded machine) takes its first job and sticks on it.
+    let waited = std::time::Instant::now();
+    while pool.running_shard().is_none() && waited.elapsed() < std::time::Duration::from_secs(20) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     let joiner = std::thread::spawn(move || pool.join());
     std::thread::sleep(std::time::Duration::from_millis(400));
-    // The worker is stuck on the first job (it is running: waited for); the 39 queued ones were stamped by the joiner.
+    // The worker is stuck on a job (running: waited for) and holds its shard; the other shards were stamped by the joiner.
     assert!(!joiner.is_finished(), "a job is still running on the stuck worker");
+    let stuck = pool.running_shard().expect("a job is running");
+    let behind = (0..tables).filter(|&t| pool.shard_of(page.at(t * CELL)) == stuck).count() as u64;
     let stolen = stamp_defer::counts().stolen - before.stolen;
-    assert_eq!(stolen, tables as u64 - 1);
+    assert_eq!(stolen, tables as u64 - behind);
     stamp_defer::STALL.store(false, SeqCst);
     joiner.join().unwrap();
     assert_eq!(unstamped(&page, tables), 0);
     stamp_defer::JOIN_BOUND_MS.store(0, SeqCst);
+    stamp_defer::HELP_NOW.store(2, SeqCst);
     pool.stop();
     super::TEST_ON.with(|t| t.set(None));
     retire_imports(CB, CB + (64 << 20));
@@ -332,4 +343,56 @@ fn the_inline_stream_is_the_same_twice() {
     }
     retire_imports(CB, CB + (64 << 20));
     retire_imports(TEX, TEX + (TEXTURES << 16));
+}
+
+#[test]
+fn a_join_to_a_ticket_stamps_the_jobs_up_to_it_itself_and_leaves_the_later_ones() {
+    let _serial = crate::test_serial::lock();
+    let (heap, _) = world(CB, TEX);
+    let page = Slots::low(PAGE + 1, 0x7b_1400_0000);
+    let tables = 50;
+    filled(&heap, &page, tables);
+    super::TEST_ON.with(|t| t.set(Some(true)));
+    let pool = Pool::new(2);
+    stamp_defer::GATE.store(true, SeqCst);
+    stamp_defer::HELP_NOW.store(1, SeqCst);
+    let note = |from: usize, to: usize| {
+        for t in from..to {
+            let table = page.at(t * CELL);
+            let Lookup::Stamp(miss) = table_shared::lookup(table, 1) else { panic!("a fresh table misses") };
+            assert!(pool.submit(table, 1, miss).is_ok());
+        }
+    };
+    note(0, 30);
+    let upto = pool.ticket();
+    note(30, tables);
+    let before = stamp_defer::counts();
+    // The workers are held: the joining thread stamps what it waits for, and only that.
+    pool.join_to(upto);
+    assert_eq!(unstamped(&page, 30), 0, "the tables noted before the ticket are stamped");
+    assert!(unstamped(&page, tables) > 0, "the tables noted after it are not waited for");
+    let after = stamp_defer::counts();
+    assert_eq!(after.stolen - before.stolen, 30);
+    assert_eq!(after.joins - before.joins, 1);
+    stamp_defer::GATE.store(false, SeqCst);
+    pool.join();
+    assert_eq!(unstamped(&page, tables), 0);
+    stamp_defer::HELP_NOW.store(2, SeqCst);
+    pool.stop();
+    super::TEST_ON.with(|t| t.set(None));
+    retire_imports(CB, CB + (64 << 20));
+    retire_imports(TEX, TEX + (TEXTURES << 16));
+}
+
+#[test]
+fn a_closed_list_stands_for_the_notes_before_its_close_and_an_unclosed_one_for_all() {
+    let _serial = crate::test_serial::lock();
+    // No note ever made: nothing to wait for, whatever the lists say.
+    assert_eq!(stamp_defer::needed_at(0, [stamp_defer::UNCLOSED, 5].into_iter()), 0);
+    // Closed lists: the newest of their tickets, never past the newest ticket there is.
+    assert_eq!(stamp_defer::needed_at(9, [1, 3].into_iter()), 3);
+    assert_eq!(stamp_defer::needed_at(9, [4, 2, 7].into_iter()), 7);
+    assert_eq!(stamp_defer::needed_at(9, [40].into_iter()), 9);
+    // One list not closed through the hook: everything noted.
+    assert_eq!(stamp_defer::needed_at(9, [1, stamp_defer::UNCLOSED].into_iter()), 9);
 }

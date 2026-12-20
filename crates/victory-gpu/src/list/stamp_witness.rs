@@ -372,6 +372,14 @@ fn still_holds(w: &W) -> bool {
 mod shared;
 
 #[cfg(test)]
+pub(super) use shared::WORKER_SHARED;
+
+/// Marks the calling thread a stamp-pool worker (its scans use the shared witness level).
+pub(super) fn mark_pool_worker() {
+    shared::mark_pool_worker();
+}
+
+#[cfg(test)]
 #[path = "stamp_witness_tests.rs"]
 mod tests;
 
