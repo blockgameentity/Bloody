@@ -45,7 +45,7 @@ pub(crate) fn slim_of(view: &View) -> Slim {
 
 impl Views {
     /// [`slim_of`] of the view [`view_at`] would answer, without cloning it.
-    fn slim_at(&self, i: u32, generation: u32) -> Option<Slim> {
+    pub(super) fn slim_at(&self, i: u32, generation: u32) -> Option<Slim> {
         match generation >> KIND_SHIFT {
             0 => {
                 let (view, current) = self.list.get(i as usize)?;

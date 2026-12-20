@@ -6,12 +6,22 @@
 use smallvec::SmallVec;
 
 use super::{RAW_SPAN, Roots, buffer_of};
-use crate::descriptor::batch::{CHUNK, Slim, enabled, slim_records};
+use crate::descriptor::batch::{CHUNK, Slim, enabled};
+use crate::descriptor::batch_memo::{Bufs, resolve_records};
+
+/// What `buffer_of` says of the resources a slim view names (kept by the view memo).
+fn bufs_of(s: &Slim) -> Bufs {
+    match *s {
+        Slim::Unordered(res, counter) => [buffer_of(res), buffer_of(counter)],
+        Slim::Shader(res) => [buffer_of(res), None],
+        _ => [None, None],
+    }
+}
 
 /// [`super::roots_of_each`], with the views of a root table's slots read in one go.
 pub(super) fn roots_of(list: usize, compute: bool) -> Roots {
     let mut out = Roots::default();
-    let mut slim: SmallVec<[Option<Slim>; CHUNK]> = SmallVec::new();
+    let mut slim: SmallVec<[Option<(Slim, Bufs)>; CHUNK]> = SmallVec::new();
     for (slot, addr) in crate::list::roots::parameters_in(list as crate::object::This, compute) {
         if addr < 0x10000 {
             continue;
@@ -21,14 +31,14 @@ pub(super) fn roots_of(list: usize, compute: bool) -> Roots {
         for i in 0..(end.saturating_sub(addr) / 32).min(16) {
             words.extend(crate::descriptor::record_at(addr + i * 32));
         }
-        slim_records(&words, &mut slim);
+        resolve_records(&words, &mut slim, bufs_of);
         let mut any_view = false;
-        for view in slim.iter().flatten() {
+        for (view, bufs) in slim.iter().flatten() {
             any_view = true;
             match *view {
                 Slim::Unordered(res, counter) => {
-                    for r in [res, counter] {
-                        if let Some(b) = buffer_of(r) {
+                    for (r, buf) in [res, counter].into_iter().zip(*bufs) {
+                        if let Some(b) = buf {
                             out.uav.push(b);
                             out.tables.push(b);
                         } else if r != 0 {
@@ -36,7 +46,7 @@ pub(super) fn roots_of(list: usize, compute: bool) -> Roots {
                         }
                     }
                 }
-                Slim::Shader(res) => out.tables.extend(buffer_of(res)),
+                Slim::Shader(_) => out.tables.extend(bufs[0]),
                 Slim::Constant(buf, size) if buf >= 0x10000 => out.tables.push((buf, u64::from(size))),
                 Slim::PlacedUav(Some(range)) => out.uav_placed.push(range),
                 Slim::PlacedUav(None) => out.uav_other += 1,
@@ -59,7 +69,7 @@ pub(super) fn roots_of(list: usize, compute: bool) -> Roots {
 /// [`super::extra_compute_uavs_each`], resolving the records of a table `CHUNK` at a time.
 pub(super) fn extra_compute_uavs(list: usize) -> Vec<(u64, u64)> {
     let mut out = Vec::new();
-    let mut slim: SmallVec<[Option<Slim>; CHUNK]> = SmallVec::new();
+    let mut slim: SmallVec<[Option<(Slim, Bufs)>; CHUNK]> = SmallVec::new();
     for (_, addr) in crate::list::roots::parameters_in(list as crate::object::This, true) {
         if addr < 0x10000 {
             continue;
@@ -95,16 +105,10 @@ pub(super) fn extra_compute_uavs(list: usize) -> Vec<(u64, u64)> {
                 }
                 words.push(w);
             }
-            slim_records(&words, &mut slim);
-            for view in slim.iter().flatten() {
+            resolve_records(&words, &mut slim, bufs_of);
+            for (view, bufs) in slim.iter().flatten() {
                 match *view {
-                    Slim::Unordered(res, counter) => {
-                        for r in [res, counter] {
-                            if let Some(b) = buffer_of(r) {
-                                out.push(b);
-                            }
-                        }
-                    }
+                    Slim::Unordered(..) => out.extend(bufs.iter().flatten()),
                     Slim::PlacedUav(Some(range)) => out.push(range),
                     _ => {}
                 }

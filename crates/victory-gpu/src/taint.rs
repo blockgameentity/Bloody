@@ -116,6 +116,8 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("taint.would_skip_policy", &WOULD_POLICY),
         ("taint.extra_filtered", &index::FILTERED),
         ("taint.extra_scanned", &index::SCANNED),
+        ("view_memo.hit", &crate::descriptor::batch_memo::HITS),
+        ("view_memo.miss", &crate::descriptor::batch_memo::MISSES),
     ] {
         out.push((name.to_owned(), v.load(Relaxed)));
     }
