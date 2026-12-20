@@ -146,6 +146,7 @@ fn wait_pending_for(find: impl Fn(&PendingState) -> Option<ThreadId>, bound: Opt
             ASKS.fetch_add(1, Relaxed);
         }
         let slept = PENDING_WAIT.time();
+        let _crit = crate::critspan::WAIT_PENDING_BATCH.span();
         let timed_out = match deadline {
             Some(d) => PENDING_CV.wait_until(&mut g, d).timed_out(),
             None => {
