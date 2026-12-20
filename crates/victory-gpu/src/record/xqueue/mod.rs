@@ -47,13 +47,15 @@ mod batch;
 mod live;
 pub mod model;
 
-pub use live::{Live, async_on, async_present_on, counts, gate, holding, label_points_on, oldest, passed, present_defer_on};
+pub use live::{Live, async_on, async_present_on, counts, gate, holding, label_join_on, label_points_on, label_wait_on, oldest, passed, present_defer_on};
 pub(crate) use live::note_label_joined;
 
 #[cfg(test)]
 mod backlog_tests;
 #[cfg(test)]
 mod capture_tests;
+#[cfg(test)]
+mod label_join_tests;
 #[cfg(test)]
 mod label_tests;
 #[cfg(test)]

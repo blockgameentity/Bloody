@@ -211,13 +211,10 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
         }
         if let crate::queue::Written::Value(v) = what {
             crate::list::value_wait_diag::wrote(at, v);
-            let mask = if bytes == 8 { u64::MAX } else { 0xFFFF_FFFF };
-            // The write's point first (`VICTORY_LABEL_POINTS`): a hold it meets ends carrying it.
-            if let Some(value) = issued_at {
-                let point = if is_compute { [0, value] } else { [value, 0] };
-                xq.label_issued(crate::list::label_fence(at, bytes == 8), v & mask, point);
-            }
-            xq.cpu_reached(crate::list::label_fence(at, bytes == 8), v & mask);
+            // The write's point with it (`VICTORY_LABEL_JOIN`): a hold it meets ends carrying it, for a
+            // waiter of either width.
+            let point = issued_at.map(|value| if is_compute { [0, value] } else { [value, 0] });
+            xq.label_written(at, bytes, v, point);
         }
     }
     if let Some(done) = completed {

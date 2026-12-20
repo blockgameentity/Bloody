@@ -120,6 +120,8 @@ struct Lane {
     issued: u64,
     /// The other lane's value this lane has already waited for.
     after: u64,
+    /// Its own value a submission of this lane waited for (a joined label, see `labels`).
+    own_after: u64,
 }
 
 struct Queue<P> {
@@ -128,11 +130,13 @@ struct Queue<P> {
     backlog: VecDeque<Item<P>>,
     issuing: bool,
     ready: bool,
+    /// The part of `pos` that came from label writes (`labels`): what the next submission waits on the GPU.
+    lbl: Point,
 }
 
 impl<P> Default for Queue<P> {
     fn default() -> Self {
-        Queue { pos: [0, 0], hold: None, backlog: VecDeque::new(), issuing: false, ready: false }
+        Queue { pos: [0, 0], hold: None, backlog: VecDeque::new(), issuing: false, ready: false, lbl: [0, 0] }
     }
 }
 
@@ -163,6 +167,10 @@ pub struct Model<P> {
     unissued: (u64, u64),
     /// `VICTORY_LABEL_POINTS`: a value wait follows the points of the labels it waits for (see `labels`).
     precise: bool,
+    /// `VICTORY_LABEL_JOIN_WAIT`: a joined label's point is also a GPU wait on its own lane.
+    label_wait: bool,
+    /// What the label path did (`labels`).
+    pub labels: labels::LabelStats,
 }
 
 impl<P> Default for Model<P> {
@@ -178,6 +186,8 @@ impl<P> Default for Model<P> {
             weights: Default::default(),
             unissued: (0, 0),
             precise: false,
+            label_wait: false,
+            labels: Default::default(),
         }
     }
 }
@@ -241,6 +251,7 @@ impl<P> Model<P> {
         } else if need > 0 {
             self.stats.waits_elided += 1;
         }
+        self.label_own_wait(queue, lane, &mut waits);
         Ticket { queue, lane, waits, payload, epoch }
     }
 
@@ -252,6 +263,7 @@ impl<P> Model<P> {
         if let Some(v) = value {
             self.lanes[l].issued = self.lanes[l].issued.max(v);
             self.lanes[l].after = self.lanes[l].after.max(waits[o]);
+            self.label_note_issued(lane, waits);
         }
         if epoch != 0 {
             self.outstanding.remove(&epoch);
@@ -296,8 +308,9 @@ impl<P> Model<P> {
         }
         match self.resolve(fence, value) {
             Some(point) => {
-                let q = self.queues.entry(queue).or_default();
-                q.pos = join(q.pos, point);
+                self.note_resolved(fence);
+                let precise = self.precise;
+                labels::follow(self.queues.entry(queue).or_default(), fence, point, precise);
                 false
             }
             None => {
@@ -307,6 +320,7 @@ impl<P> Model<P> {
                     return false;
                 }
                 self.stats.holds += 1;
+                self.note_hold(fence);
                 self.queues.entry(queue).or_default().hold = Some((fence, value));
                 true
             }
@@ -373,9 +387,9 @@ impl<P> Model<P> {
         let ids: Vec<QueueId> = self.queues.iter().filter(|(_, q)| q.hold.is_some_and(&held)).map(|(id, _)| *id).collect();
         for &id in &ids {
             let q = self.queues.get_mut(&id).expect("listed queue");
-            q.hold = None;
+            let fence = q.hold.take().map_or(0, |h| h.0);
             if let Some(p) = point {
-                q.pos = join(q.pos, p);
+                labels::follow(q, fence, p, self.precise);
             }
             self.requeue(id);
         }
@@ -412,11 +426,12 @@ impl<P> Model<P> {
                 Item::Wait { fence, value } => match self.resolve(fence, value) {
                     Some(p) => {
                         let q = self.queues.get_mut(&id).expect("ready queue");
-                        q.pos = join(q.pos, p);
+                        labels::follow(q, fence, p, self.precise);
                     }
                     None => {
                         self.stats.wait_before_signal += 1;
                         self.stats.holds += 1;
+                        self.note_hold(fence);
                         let q = self.queues.get_mut(&id).expect("ready queue");
                         q.hold = Some((fence, value));
                         q.ready = false;
@@ -536,43 +551,8 @@ impl<P> Model<P> {
 
 mod async_issue;
 mod labels;
+pub use labels::LabelStats;
 pub use async_issue::Callback;
 
 #[cfg(test)]
-mod merge_tests {
-    use super::{Admit, Model, Next, QueueLane::{Compute, Graphics}};
-
-    #[test]
-    fn merged_payload_keeps_original_gate_until_issue() {
-        let mut m = Model::new();
-        assert!(m.wait(1, 5, 3, 0, true));
-        assert!(matches!(m.submit(1, Graphics, false, vec![1]), Admit::Held));
-        let gate = m.gate();
-        assert_ne!(gate, 0);
-        m.merge_tail(1, Graphics, false).unwrap().push(2);
-        m.cpu_reached(5, 3);
-        let Some(Next::Issue(t)) = m.next() else { panic!("missing ticket") };
-        assert_eq!(t.payload, [1, 2]);
-        assert!(!m.passed(gate));
-        m.issued(t.queue, t.lane, t.epoch, t.waits, Some(1));
-        assert!(m.passed(gate));
-        assert!(m.next().is_none());
-    }
-
-    #[test]
-    fn no_merge_across_queue_lane_signal_or_wait() {
-        let mut m = Model::new();
-        m.wait(1, 5, 3, 0, true);
-        m.submit(1, Graphics, false, 1);
-        assert!(m.merge_tail(2, Graphics, false).is_none());
-        assert!(m.merge_tail(1, Compute, false).is_none());
-        assert!(m.merge_tail(1, Graphics, true).is_none());
-        m.signal(1, 7, 1);
-        assert!(m.merge_tail(1, Graphics, false).is_none());
-        m.submit(1, Graphics, false, 2);
-        m.wait(1, 8, 1, 0, true);
-        assert!(m.merge_tail(1, Graphics, false).is_none());
-        m.submit(1, Graphics, true, 3);
-        assert!(m.merge_tail(1, Graphics, false).is_none());
-    }
-}
+mod merge_tests;

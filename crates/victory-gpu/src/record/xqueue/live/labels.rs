@@ -1,0 +1,126 @@
+//! The label path of the process's queue (`VICTORY_LABEL_JOIN`, see `model::labels`): the title's in-list
+//! value waits ordered against the submissions that write their labels.
+//!
+//! A hold on a label ends when the writer's submission is *issued* (handed to Vulkan with its timeline
+//! value), not when the GPU has run it and not when a poll sees memory: [`Live::label_written`] is
+//! called from `crate::queue_issue::issue` for every label write of the issued submission, and the
+//! waiter then carries a GPU wait on the writer's point. The poll stays for labels no recorded
+//! write reaches (a CPU write, or a list the title has not submitted yet); `xqueue.label_hold_*` say
+//! how many holds still fall to it and why.
+//!
+//! Writer and waiter name the label by address *and width* (`crate::list::label_fence`): a 32-bit
+//! write and a 64-bit wait of the same address were two fences, so no write ever ended that hold but
+//! the poll (w198: every wait is 64-bit, `write32` is the title's usual label write). A write now
+//! also tells the other width's fence, with the value a wait of that width would read.
+
+use super::*;
+use crate::list::{label_fence, label_value};
+
+/// `VICTORY_LABEL_JOIN` (default on, `=0` = the old CPU-poll release; the older `VICTORY_LABEL_POINTS=0`
+/// does the same): label writes record the point of the submission that carried them, and waits on a
+/// label join it instead of following everything the other lane issued.
+pub fn label_join_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let flag = |name: &str| std::env::var(name).ok().map(|v| !matches!(v.trim(), "0" | "off" | "false"));
+        let on = flag("VICTORY_LABEL_JOIN").or_else(|| flag("VICTORY_LABEL_POINTS")).unwrap_or(true);
+        if !on {
+            tracing::info!("VICTORY_LABEL_JOIN=0: a hold on a label ends by the CPU (issue of the writer or the poll), with no GPU wait on the writer");
+        }
+        on
+    })
+}
+
+/// `VICTORY_LABEL_JOIN_WAIT` (default on, `=0` off): a label wait whose writer ran on the waiter's own
+/// lane carries a GPU timeline wait on the writer's value too.
+pub fn label_wait_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VICTORY_LABEL_JOIN_WAIT").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")))
+}
+
+pub(super) static LABEL_WRITES: AtomicU64 = AtomicU64::new(0);
+pub(super) static LABEL_WRITES_W32: AtomicU64 = AtomicU64::new(0);
+pub(super) static LABEL_CROSS_RELEASED: AtomicU64 = AtomicU64::new(0);
+pub(super) static LABEL_CROSS_POINTS: AtomicU64 = AtomicU64::new(0);
+pub(super) static LSTATS: Mutex<super::super::model::LabelStats> = Mutex::new(super::super::model::LabelStats {
+    gpu_waits: 0,
+    holds_wide: 0,
+    holds_fence: 0,
+    holds_off: 0,
+    holds_no_writer: 0,
+    holds_value_pending: 0,
+    resolved_at_wait: 0,
+    evicted: 0,
+});
+
+impl<P: Send + 'static> Live<P> {
+    /// A label write of `bytes` (4 or 8) of `value` at `at` was done by a submission just issued at
+    /// `point` (`None`: it failed). Ends the holds it meets, for a waiter of either width, with the
+    /// writer's point.
+    pub fn label_written(&'static self, at: u64, bytes: usize, value: u64, point: Option<Point>) {
+        if !self.precise && HOLDING.load(Relaxed) == 0 {
+            return;
+        }
+        let wide = bytes == 8;
+        let mask = if wide { u64::MAX } else { 0xFFFF_FFFF };
+        let own = label_fence(at, wide);
+        // A waiter of the other width reads what the label holds now: the low half of a 64-bit write for
+        // a 32-bit wait, memory's high half beside a 32-bit write for a 64-bit one.
+        let other = label_fence(at, !wide);
+        let cross = label_value(other);
+        let mut st = self.state.lock();
+        let mut ended = 0;
+        for (n, (fence, v)) in [Some((own, value & mask)), cross.map(|v| (other, v))].into_iter().flatten().enumerate() {
+            let mut now = 0;
+            if let Some(p) = point {
+                now += st.model.label_issued(fence, v, p);
+                if n == 0 {
+                    LABEL_POINTS.fetch_add(1, Relaxed);
+                } else {
+                    LABEL_CROSS_POINTS.fetch_add(1, Relaxed);
+                }
+            }
+            if HOLDING.load(Relaxed) > 0 {
+                now += st.model.cpu_reached(fence, v);
+            }
+            if n == 0 {
+                LABEL_RELEASED.fetch_add(now, Relaxed);
+            } else {
+                LABEL_CROSS_RELEASED.fetch_add(now, Relaxed);
+            }
+            ended += now;
+        }
+        LABEL_WRITES.fetch_add(1, Relaxed);
+        if !wide {
+            LABEL_WRITES_W32.fetch_add(1, Relaxed);
+        }
+        if ended > 0 {
+            released_now();
+            self.kick(&st);
+        }
+    }
+
+    /// Whether a recorded write already reaches `fence >= value` (a wait on it resolves without a hold).
+    pub fn label_known(&self, fence: FenceId, value: u64) -> bool {
+        self.precise && self.state.lock().model.label_known(fence, value)
+    }
+}
+
+/// `xqueue.label_*`.
+pub(super) fn counts() -> Vec<(&'static str, u64)> {
+    let s = *LSTATS.lock();
+    vec![
+        ("label_writes", LABEL_WRITES.load(Relaxed)),
+        ("label_writes_w32", LABEL_WRITES_W32.load(Relaxed)),
+        ("label_holds_w64", s.holds_wide),
+        ("label_cross_points", LABEL_CROSS_POINTS.load(Relaxed)),
+        ("label_cross_released", LABEL_CROSS_RELEASED.load(Relaxed)),
+        ("label_gpu_waits", s.gpu_waits),
+        ("label_resolved_at_wait", s.resolved_at_wait),
+        ("label_hold_no_writer", s.holds_no_writer),
+        ("label_hold_value_pending", s.holds_value_pending),
+        ("label_hold_label_off", s.holds_off),
+        ("label_hold_fence", s.holds_fence),
+        ("label_evicted", s.evicted),
+    ]
+}

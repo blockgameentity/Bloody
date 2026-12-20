@@ -42,6 +42,7 @@ struct RecordingSink {
     segments: Vec<Pending>,
     carried: Vec<(Vec<(u32, u64)>, QueueLane, u64)>,
     precise: bool,
+    known: bool,
 }
 
 impl SegmentSink for RecordingSink {
@@ -56,6 +57,9 @@ impl SegmentSink for RecordingSink {
     }
     fn label_points(&self) -> bool {
         self.precise
+    }
+    fn label_known(&self, _: usize, _: u64) -> bool {
+        self.known
     }
     fn issue_segment(&mut self, pending: Pending) {
         self.segments.push(pending);
@@ -264,4 +268,32 @@ fn a_met_wait_is_joined_to_its_label_point_only_with_label_points() {
     let mut unmet = RecordingSink { precise: true, ..Default::default() };
     submit_planned(&mut unmet, QueueLane::Compute, 2, true, vec![list(false, 3)], Vec::new(), None, 0);
     assert_eq!(unmet.waits.len(), 1);
+}
+
+/// A write that reaches the wait was issued but memory does not show it yet (the title is told when the
+/// GPU has run it): the wait joins its point, never cuts the submission and never holds.
+#[test]
+fn a_wait_a_recorded_write_reaches_is_joined_not_cut() {
+    let addr = 0x6100_0000u64;
+    let list = |streams: usize| -> Vec<ListInput<TestWait>> {
+        (0..streams)
+            .map(|i| ListInput {
+                stream: draw_stream(),
+                waits: if i == 1 { vec![TestWait { seq: 1, addr, value: 7, met: false, now: 3 }] } else { Vec::new() },
+                ordered_writes: Vec::new(),
+                skin: Vec::new(),
+            })
+            .collect()
+    };
+    let mut known = RecordingSink { precise: true, known: true, ..Default::default() };
+    assert_eq!(submit_planned(&mut known, QueueLane::Graphics, 0, true, list(2), Vec::new(), None, 0), 0, "no cut");
+    assert_eq!(known.segments.len(), 1, "one Vulkan submission");
+    assert_eq!(known.waits, vec![(TestWait::label_fence(addr), 7, 3)], "joined, with the value memory has");
+    // The writer is not issued: it cuts the submission and holds, as before.
+    let mut unknown = RecordingSink { precise: true, ..Default::default() };
+    assert_eq!(submit_planned(&mut unknown, QueueLane::Graphics, 0, true, list(2), Vec::new(), None, 0), 1);
+    assert_eq!(unknown.segments.len(), 2);
+    // With label points off a known write changes nothing (the sink says so).
+    let mut off = RecordingSink { known: true, ..Default::default() };
+    assert_eq!(submit_planned(&mut off, QueueLane::Graphics, 0, true, list(2), Vec::new(), None, 0), 1);
 }
