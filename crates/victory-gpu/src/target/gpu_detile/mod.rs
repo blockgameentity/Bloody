@@ -297,13 +297,13 @@ pub(crate) fn try_detile_gpu_in(
     let (page_bdas, keep_alive): (&[u64], Option<Box<dyn Send>>) = match &source {
         GpuSource::Contiguous { pin, .. } => (
             &[],
-            pin.as_ref().map(|arc| Box::new(Arc::clone(arc)) as Box<dyn Send>),
+            pin.as_ref().map(|arc| keep_pins(vec![Arc::clone(arc)])),
         ),
         GpuSource::Scattered {
             page_bdas, pins, ..
         } => (
             page_bdas.as_slice(),
-            (!pins.is_empty()).then(|| Box::new(pins.clone()) as Box<dyn Send>),
+            (!pins.is_empty()).then(|| keep_pins(pins.clone())),
         ),
     };
     let running = crate::counters::time(crate::counters::Stage::DetileRun);
@@ -421,3 +421,20 @@ impl PushParams {
 
 #[cfg(test)]
 mod tests;
+
+/// The imports a detile reads, kept until its submission completes. When the last of them is dropped by the detile
+/// the import may already be retired (its retire entry found a live owner and went), and `Held::drop` frees at once,
+/// with the guard table that admits it on the GPU and the submissions since the retire still running. Given back to
+/// the retired list instead, the last owner leaves the table and is freed after the same waits as any retire
+/// (`VICTORY_RETIRE_GROUP=0` = dropped here).
+fn keep_pins(pins: Vec<Arc<victory_vulkan::mirror::Held>>) -> Box<dyn Send> {
+    struct Pins(Vec<Arc<victory_vulkan::mirror::Held>>);
+    impl Drop for Pins {
+        fn drop(&mut self) {
+            for pin in self.0.drain(..) {
+                crate::remap::retire_unlisted(pin, 0);
+            }
+        }
+    }
+    if crate::remap::group_enabled() { Box::new(Pins(pins)) } else { Box::new(pins) }
+}

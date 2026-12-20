@@ -100,3 +100,60 @@ fn survivors_are_counted_per_buffer_not_per_address() {
     assert_eq!(rekey_survivors(&all, &mut held, 7, &7, true), Found { survivors: 2, added: 0 }, "keys are not made twice");
     assert_eq!(rekey_survivors(&all, &mut held, 5, &5, true), Found { survivors: 0, added: 0 });
 }
+
+/// An import's memory, as the retired list sees it (`Held` needs a device): logs `unlist` and `free` in order.
+struct Memory(std::sync::Arc<parking_lot::Mutex<Vec<&'static str>>>);
+impl Drop for Memory {
+    fn drop(&mut self) {
+        self.0.lock().push("free");
+    }
+}
+impl crate::remap::Unlist for std::sync::Arc<Memory> {
+    fn unlist(&self) -> bool {
+        self.unlist_among(1)
+    }
+    fn owners(&self) -> (usize, usize) {
+        (std::sync::Arc::as_ptr(self) as usize, std::sync::Arc::strong_count(self))
+    }
+    fn unlist_among(&self, retired: usize) -> bool {
+        if std::sync::Arc::strong_count(self) != retired {
+            return false;
+        }
+        let mut log = self.0.lock();
+        if log.last() != Some(&"unlist") {
+            log.push("unlist");
+        }
+        true
+    }
+}
+
+/// `w193-hair`: shadows cut the 193 MB heap import (head and tail keyed by clones of one owner), a view straddling
+/// them imported the span again, and `register_import` retired the head (the replaced key at its base) and the tail
+/// (the key at the window's end) in one call. Retiring pieces of one memory together must not free it before it left
+/// the guard table and what was issued since had completed.
+#[test]
+fn the_pieces_of_a_cut_import_replaced_by_a_new_span_are_freed_after_they_leave_the_table() {
+    use std::sync::Arc;
+    let _serial = crate::test_serial::lock();
+    crate::remap::reset_for_test();
+    let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let mut all = Map::new();
+    let mut held: Keyed<Arc<Memory>> = HashMap::new();
+    all.insert(B..B + 0x32_0000, (7, DEV, 0));
+    held.insert(B, Arc::new(Memory(Arc::clone(&log))));
+    let (_, orphans) = overlay::insert(&mut all, Some(&mut held), B + 0xf_0000, B + 0x19_0000, (99, 0x5000_0000, 0));
+    assert!(orphans.is_empty());
+    assert!(held.contains_key(&B) && held.contains_key(&(B + 0x19_0000)), "head and tail keyed");
+    assert!(Arc::ptr_eq(&held[&B], &held[&(B + 0x19_0000)]), "by one owner");
+    // The new span over the whole range: what `register_import` collects to retire.
+    let retired: Vec<_> = [B, B + 0x19_0000].into_iter().filter_map(|k| held.remove(&k)).collect();
+    assert_eq!(retired.len(), 2);
+    for owner in retired {
+        crate::remap::retire_unlisted(owner, 0x10_0000);
+    }
+    assert!(held.is_empty() && log.lock().is_empty());
+    crate::remap::release_with_compute(u64::MAX, u64::MAX);
+    assert_eq!(*log.lock(), ["unlist"], "left the guard table; the memory is still there");
+    crate::remap::release_with_compute(u64::MAX, u64::MAX);
+    assert_eq!(*log.lock(), ["unlist", "free"]);
+}

@@ -115,7 +115,15 @@ impl Chunk {
 
 impl crate::remap::Unlist for Arc<Chunk> {
     fn unlist(&self) -> bool {
-        if Arc::strong_count(self) != 1 {
+        self.unlist_among(1)
+    }
+
+    fn owners(&self) -> (usize, usize) {
+        (Arc::as_ptr(self) as usize, Arc::strong_count(self))
+    }
+
+    fn unlist_among(&self, retired: usize) -> bool {
+        if Arc::strong_count(self) != retired {
             return false;
         }
         self.heap.unlist();

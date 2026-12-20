@@ -25,6 +25,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
 
+#[path = "remap_group.rs"]
+mod group;
+
 /// Submissions a retired thing outlives the last one issued when it was
 /// retired: lists recorded before a remap may sit through bursts of compute or
 /// copy submissions before `ExecuteCommandLists`, so keep a 256-submission margin.
@@ -176,11 +179,31 @@ pub(crate) trait Unlist {
     /// Removes the range from the guard table (marks it dirty); `false` when
     /// the memory is still shared with a live owner, so nothing was removed.
     fn unlist(&self) -> bool;
+
+    /// `(identity, strong count)` of the memory this entry holds a count of; identity `0` = entries of this kind are
+    /// never grouped (`group`).
+    fn owners(&self) -> (usize, usize) {
+        (0, 0)
+    }
+
+    /// [`Self::unlist`] when `retired` entries of the retired list hold the memory: it is shared only if some
+    /// other owner holds it too.
+    fn unlist_among(&self, _retired: usize) -> bool {
+        self.unlist()
+    }
 }
 
 impl Unlist for std::sync::Arc<victory_vulkan::mirror::Held> {
     fn unlist(&self) -> bool {
-        if std::sync::Arc::strong_count(self) != 1 {
+        self.unlist_among(1)
+    }
+
+    fn owners(&self) -> (usize, usize) {
+        (std::sync::Arc::as_ptr(self) as usize, std::sync::Arc::strong_count(self))
+    }
+
+    fn unlist_among(&self, retired: usize) -> bool {
+        if std::sync::Arc::strong_count(self) != retired {
             return false;
         }
         victory_vulkan::mirror::Held::unlist(self);
@@ -196,6 +219,11 @@ pub fn deferred() -> (u64, u64, u64) {
 /// Retires an import: stays admitted in the guard table until pre-retirement
 /// command lists and `xqueue`-gated work complete, then leaves the guard table
 /// and is freed once the table without it is published and drained.
+/// Whether a retired import's pieces and pins are one retire (`VICTORY_RETIRE_GROUP`, default on; `=0` = the old rule).
+pub(crate) fn group_enabled() -> bool {
+    group::enabled()
+}
+
 pub(crate) fn retire_unlisted<T: Unlist + Send + 'static>(thing: T, bytes: u64) {
     push(Deferred::PendingUnlist(Box::new(thing)), bytes);
 }
@@ -279,11 +307,13 @@ fn release_when(graphics_done: u64, compute_done: u64, published: bool) {
             e.due_gfx = e.due_gfx.max(issued_gfx + MARGIN);
             e.due_compute = e.due_compute.max(issued_compute);
         }
+        let is_due = |e: &Entry| e.gate == 0 && e.due_gfx <= graphics_done && e.due_compute <= compute_done;
+        // Entries naming one memory (a window-cut import retired in pieces) leave the guard table together.
+        let groups = group::plan(&retired, is_due);
         let mut due = Vec::new();
         let mut kept = Vec::with_capacity(retired.len());
         for mut e in retired.drain(..) {
-            let timelines_done =
-                e.gate == 0 && e.due_gfx <= graphics_done && e.due_compute <= compute_done;
+            let timelines_done = is_due(&e);
             match e.thing {
                 Deferred::Plain(_) => {
                     if timelines_done {
@@ -296,7 +326,9 @@ fn release_when(graphics_done: u64, compute_done: u64, published: bool) {
                     if !timelines_done {
                         e.thing = Deferred::PendingUnlist(u);
                         kept.push(e);
-                    } else if u.unlist() {
+                    } else if let Some(n) = group::decide(&groups, u.owners().0)
+                        && u.unlist_among(n)
+                    {
                         // Range is now removed from the guard table (dirty): wait for a
                         // subsequent publish (`published` was sampled before `unlist`)
                         // and for every submission issued up to now to finish.
