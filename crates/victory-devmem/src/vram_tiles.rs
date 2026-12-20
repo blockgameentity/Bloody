@@ -358,7 +358,7 @@ impl<T> TileRegistry<T> {
             for &va in &e.aliases {
                 if self.va_to_page.get(&va) == Some(&key) {
                     if prot_none { self.pn_vas.insert(va); } else { self.pn_vas.remove(&va); }
-                    if self.light_ok.get() { self.pn_log.borrow_mut().pn.push((va, prot_none)); }
+                    if self.light_ok.get() { self.pn_log.borrow_mut().note(va, Some((e.pending, prot_none)), light::PN); }
                 }
             }
             return true;
@@ -371,11 +371,12 @@ impl<T> TileRegistry<T> {
         if let Some(e) = self.tiles.get_mut(&key)
             && e.pending != pending
         {
-            self.light_ok.set(false);
+            let light = light::gate(&self.light_ok);
             e.pending = pending;
             for &va in &e.aliases {
                 if self.va_to_page.get(&va) == Some(&key) {
                     if pending { self.pending_vas.insert(va); } else { self.pending_vas.remove(&va); }
+                    if light { self.pn_log.borrow_mut().note(va, Some((pending, e.prot_none)), light::SPANS); }
                 }
             }
             return true;
@@ -385,7 +386,7 @@ impl<T> TileRegistry<T> {
 
     /// Inserts a newly promoted tile for `key` and binds all initial `alias_vas` (64 KiB page bases).
     pub fn insert_tile(&mut self, key: PageKey, tile: T, alias_vas: &[u64], prot_none: bool) -> Vec<u64> {
-        self.light_ok.set(false);
+        let light = light::gate(&self.light_ok);
         let mut aliases = BTreeSet::new();
         for &raw_va in alias_vas {
             let va_page = raw_va & !(GRANULE - 1);
@@ -395,6 +396,7 @@ impl<T> TileRegistry<T> {
             self.va_to_page.insert(va_page, key);
             self.pending_vas.remove(&va_page);
             if prot_none { self.pn_vas.insert(va_page); } else { self.pn_vas.remove(&va_page); }
+            if light { self.pn_log.borrow_mut().note(va_page, Some((false, prot_none)), light::SPANS | light::PN); }
         }
         let added: Vec<u64> = aliases.iter().copied().collect();
         let tick = self.tick;
@@ -412,12 +414,13 @@ impl<T> TileRegistry<T> {
         if !entry.aliases.insert(va_page) {
             return false;
         }
-        self.light_ok.set(false);
+        let light = light::gate(&self.light_ok);
         self.freed_vas.remove(&va_page);
         self.lost_vas.remove(&va_page);
         self.va_to_page.insert(va_page, key);
         if entry.pending { self.pending_vas.insert(va_page); } else { self.pending_vas.remove(&va_page); }
         if entry.prot_none { self.pn_vas.insert(va_page); } else { self.pn_vas.remove(&va_page); }
+        if light { self.pn_log.borrow_mut().note(va_page, Some((entry.pending, entry.prot_none)), light::SPANS | light::PN); }
         true
     }
 
@@ -438,12 +441,13 @@ impl<T> TileRegistry<T> {
             .range(lo..hi)
             .map(|(&va, &key)| (va, key))
             .collect();
-        if !gone.is_empty() { self.light_ok.set(false); }
+        let light = light::gate(&self.light_ok);
         let mut out = Vec::with_capacity(gone.len());
         for (va, key) in gone {
             self.va_to_page.remove(&va);
             self.pn_vas.remove(&va);
             self.pending_vas.remove(&va);
+            if light { self.pn_log.borrow_mut().note(va, None, light::SPANS | light::PN); }
             if let Some(entry) = self.tiles.get_mut(&key) {
                 entry.aliases.remove(&va);
             }
@@ -458,7 +462,7 @@ impl<T> TileRegistry<T> {
         &mut self, key: PageKey, mark_host: bool, lost: bool,
     ) -> Option<(TileEntry<T>, Vec<u64>)> {
         let entry = self.tiles.remove(&key)?;
-        let light = self.light_ok.get() && !entry.pending && light::demote_enabled();
+        let light = self.light_ok.get() && light::demote_enabled() && (!entry.pending || light::insert_enabled());
         self.light_ok.set(light);
         self.exposed.remove(&key);
         let aliases: Vec<u64> = entry.aliases.iter().copied().collect();
@@ -467,7 +471,7 @@ impl<T> TileRegistry<T> {
                 self.va_to_page.remove(&va);
                 self.pn_vas.remove(&va);
                 self.pending_vas.remove(&va);
-                if light { self.pn_log.borrow_mut().gone.push(va); }
+                if light { self.pn_log.borrow_mut().note(va, None, light::SPANS | light::PN); }
             }
             if lost {
                 self.lost_vas.insert(va);
@@ -549,49 +553,12 @@ impl<T> TileRegistry<T> {
         }
         hits
     }
-
-    /// Collects keys whose backing `is_dead` predicate holds.
-    pub fn dead(&self, is_dead: &dyn Fn(&T) -> bool) -> Vec<PageKey> {
-        self.tiles
-            .iter()
-            .filter_map(|(&k, e)| is_dead(&e.tile).then_some(k))
-            .collect()
-    }
-
-    /// Coldest live tile key (lowest `last_use`).
-    pub fn coldest(&self) -> Option<PageKey> {
-        self.tiles
-            .iter()
-            .min_by_key(|(_, e)| e.last_use)
-            .map(|(&k, _)| k)
-    }
-
-    /// Up to `count` coldest live tiles satisfying `can_evict`.
-    pub fn coldest_n(&self, count: usize, can_evict: &dyn Fn(&T) -> bool) -> Vec<PageKey> {
-        if count == 0 {
-            return Vec::new();
-        }
-        let mut cands: Vec<(u64, PageKey)> = self
-            .tiles
-            .iter()
-            .filter(|(_, e)| can_evict(&e.tile))
-            .map(|(&k, e)| (e.last_use, k))
-            .collect();
-        if cands.len() > count {
-            cands.select_nth_unstable(count);
-            cands.truncate(count);
-        }
-        cands.sort_unstable();
-        cands.into_iter().map(|(_, k)| k).collect()
-    }
-
-    pub fn keys_and_tiles(&self) -> Vec<(PageKey, &T)> {
-        self.tiles.iter().map(|(&k, e)| (k, &e.tile)).collect()
-    }
 }
 
 #[path = "vram_tiles_light.rs"]
 mod light;
+#[path = "vram_tiles_lru.rs"]
+mod lru;
 #[path = "vram_tiles_hostbound.rs"]
 mod hostbound;
 

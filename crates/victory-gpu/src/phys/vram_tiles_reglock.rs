@@ -1,0 +1,278 @@
+//! The tile registry lock `REG`, with who waits on it and who holds it, by call site.
+//!
+//! w215 (`VICTORY_VRAM_TILES=1 VICTORY_VRAM_TILES_GPU_WRITTEN=1`): `reg_held_us` 27.4 s over 29.9k scopes, `reg_wait_us` 11.0 s, but only
+//! the promoter's own scopes were clocked (`phase::timed_lock`), so the waiters were unnamed: the title's faulting threads
+//! (`devmem-svc`), the job threads' `keep_whole` -> `ensure_span`, the placement census, the finisher. Now every `REG.lock()` is
+//! attributed to a [`Site`] and adds to that site's counters (`vram_tiles.reg.<site>.*`):
+//!
+//! * `waits` / `wait_us` / `wait_max_us` / `wait_over_5ms`: acquisitions that found the lock taken, and how long they waited.
+//! * `scopes` / `held_us` / `held_max_us` / `held_over_5ms`: acquisitions and how long the site kept the lock.
+//! * `ops` / `op_us` / `op_max_us` / `op_over_20ms`: the whole tagged operation (a `keep_whole` call, a fault answer), lock waits
+//!   and everything else included, so a stall of the job thread is told apart from the lock.
+//! * `batches` / `batch_us` / `batch_max_us` / `batch_over_20ms`: `promote_batch` calls made by that site (a job thread promotes
+//!   synchronously, with its own upload and fence wait, when a `keep_whole` finds a gap).
+//!
+//! The site of a thread is its name (`vram-promote`, `vram-finish*`, `devmem-svc*`, `placement-census`), else `other`; an operation
+//! on a thread that is not one of those is tagged with [`scope`] (`keep_whole`, the census classifier). `VICTORY_VRAM_REG_STATS=0`:
+//! no clocks and everything is `other` (the lock is then the bare mutex).
+
+use std::cell::Cell;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
+
+use parking_lot::{Mutex, MutexGuard};
+use victory_devmem::vram_tiles::TileRegistry;
+
+use super::TileState;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum Site {
+    /// The `vram-promote` worker: scan, make, budget eviction.
+    Promoter,
+    /// The `vram-finish` threads: bind, publish, ready.
+    Finish,
+    /// The `devmem-svc` threads: a title thread faulted on a protected tile page.
+    Fault,
+    /// A job (or any other) thread inside `keep_whole` / a synchronous `ensure_span`.
+    KeepWhole,
+    /// The placement census classifier (`uncovered_reason_at`).
+    Census,
+    Other,
+}
+
+const SITES: [(Site, &str); 6] = [
+    (Site::Promoter, "promoter"),
+    (Site::Finish, "finish"),
+    (Site::Fault, "fault"),
+    (Site::KeepWhole, "keep_whole"),
+    (Site::Census, "census"),
+    (Site::Other, "other"),
+];
+
+#[derive(Default)]
+struct Stats {
+    waits: AtomicU64,
+    wait_us: AtomicU64,
+    wait_max_us: AtomicU64,
+    wait_over_5ms: AtomicU64,
+    scopes: AtomicU64,
+    held_us: AtomicU64,
+    held_max_us: AtomicU64,
+    held_over_5ms: AtomicU64,
+    ops: AtomicU64,
+    op_us: AtomicU64,
+    op_max_us: AtomicU64,
+    op_over_20ms: AtomicU64,
+    batches: AtomicU64,
+    batch_us: AtomicU64,
+    batch_max_us: AtomicU64,
+    batch_over_20ms: AtomicU64,
+}
+
+static STATS: [Stats; 6] = [const { Stats::new() }; 6];
+
+impl Stats {
+    const fn new() -> Self {
+        Self {
+            waits: AtomicU64::new(0), wait_us: AtomicU64::new(0), wait_max_us: AtomicU64::new(0), wait_over_5ms: AtomicU64::new(0),
+            scopes: AtomicU64::new(0), held_us: AtomicU64::new(0), held_max_us: AtomicU64::new(0), held_over_5ms: AtomicU64::new(0),
+            ops: AtomicU64::new(0), op_us: AtomicU64::new(0), op_max_us: AtomicU64::new(0), op_over_20ms: AtomicU64::new(0),
+            batches: AtomicU64::new(0), batch_us: AtomicU64::new(0), batch_max_us: AtomicU64::new(0), batch_over_20ms: AtomicU64::new(0),
+        }
+    }
+}
+
+fn stats_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VRAM_REG_STATS").map_or(true, |v| v.trim() != "0"))
+}
+
+thread_local! {
+    static BASE: Cell<Option<Site>> = const { Cell::new(None) };
+    static SCOPED: Cell<Option<Site>> = const { Cell::new(None) };
+}
+
+fn site_of_thread() -> Site {
+    BASE.with(|b| {
+        b.get().unwrap_or_else(|| {
+            let t = std::thread::current();
+            let site = match t.name().unwrap_or("") {
+                "vram-promote" => Site::Promoter,
+                n if n.starts_with("vram-finish") => Site::Finish,
+                n if n.starts_with("devmem-svc") => Site::Fault,
+                "placement-census" => Site::Census,
+                _ => Site::Other,
+            };
+            b.set(Some(site));
+            site
+        })
+    })
+}
+
+/// The site `REG` acquisitions on this thread are charged to now.
+pub(super) fn current() -> Site {
+    if !stats_on() {
+        return Site::Other;
+    }
+    SCOPED.with(Cell::get).unwrap_or_else(site_of_thread)
+}
+
+/// Tags the operation running on this thread until the guard drops (nested scopes keep the outer tag), and clocks it.
+pub(super) struct Scope {
+    prev: Option<Site>,
+    own: Option<(Site, Instant)>,
+}
+
+/// Charges every `REG` acquisition of this thread to `site` until the returned guard drops. A thread that is already
+/// the promoter, the finisher or a fault server keeps its own site (their threads are named for what they do).
+pub(super) fn scope(site: Site) -> Scope {
+    if !stats_on() {
+        return Scope { prev: None, own: None };
+    }
+    let prev = SCOPED.with(Cell::get);
+    if prev.is_some() || site_of_thread() != Site::Other {
+        return Scope { prev, own: None };
+    }
+    SCOPED.with(|s| s.set(Some(site)));
+    Scope { prev, own: Some((site, Instant::now())) }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        if let Some((site, t)) = self.own {
+            SCOPED.with(|s| s.set(self.prev));
+            let us = t.elapsed().as_micros() as u64;
+            let st = &STATS[site as usize];
+            st.ops.fetch_add(1, Relaxed);
+            st.op_us.fetch_add(us, Relaxed);
+            st.op_max_us.fetch_max(us, Relaxed);
+            if us > 20_000 {
+                st.op_over_20ms.fetch_add(1, Relaxed);
+            }
+        }
+    }
+}
+
+/// One `promote_batch` made by the current site, `us` long.
+pub(super) fn note_batch(us: u64) {
+    if !stats_on() {
+        return;
+    }
+    let st = &STATS[current() as usize];
+    st.batches.fetch_add(1, Relaxed);
+    st.batch_us.fetch_add(us, Relaxed);
+    st.batch_max_us.fetch_max(us, Relaxed);
+    if us > 20_000 {
+        st.batch_over_20ms.fetch_add(1, Relaxed);
+    }
+}
+
+pub(super) type Registry = TileRegistry<std::sync::Arc<TileState>>;
+
+/// `REG`: the registry in a mutex whose waits and holds are counted by site.
+pub(super) struct RegLock(Mutex<Registry>);
+
+pub(super) struct RegGuard<'a> {
+    g: MutexGuard<'a, Registry>,
+    site: Site,
+    since: Option<Instant>,
+}
+
+impl Default for RegLock {
+    fn default() -> Self {
+        Self(Mutex::new(Registry::default()))
+    }
+}
+
+impl RegLock {
+    pub(super) fn lock(&self) -> RegGuard<'_> {
+        self.lock_counting(None)
+    }
+
+    /// [`Self::lock`], the wait also added to `extra` (the promoter's `reg_wait_us`).
+    pub(super) fn lock_counting(&self, extra: Option<&AtomicU64>) -> RegGuard<'_> {
+        if !stats_on() {
+            let t = extra.map(|_| Instant::now());
+            let g = self.0.lock();
+            if let (Some(t), Some(e)) = (t, extra) {
+                e.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+            }
+            return RegGuard { g, site: Site::Other, since: None };
+        }
+        let site = current();
+        if let Some(g) = self.0.try_lock() {
+            return RegGuard { g, site, since: Some(Instant::now()) };
+        }
+        let t = Instant::now();
+        let g = self.0.lock();
+        let us = t.elapsed().as_micros() as u64;
+        let st = &STATS[site as usize];
+        st.waits.fetch_add(1, Relaxed);
+        st.wait_us.fetch_add(us, Relaxed);
+        st.wait_max_us.fetch_max(us, Relaxed);
+        if us > 5_000 {
+            st.wait_over_5ms.fetch_add(1, Relaxed);
+        }
+        if let Some(e) = extra {
+            e.fetch_add(us, Relaxed);
+        }
+        RegGuard { g, site, since: Some(Instant::now()) }
+    }
+
+    pub(super) fn try_lock(&self) -> Option<RegGuard<'_>> {
+        let g = self.0.try_lock()?;
+        Some(if stats_on() {
+            RegGuard { g, site: current(), since: Some(Instant::now()) }
+        } else {
+            RegGuard { g, site: Site::Other, since: None }
+        })
+    }
+}
+
+impl std::ops::Deref for RegGuard<'_> {
+    type Target = Registry;
+    fn deref(&self) -> &Registry {
+        &self.g
+    }
+}
+
+impl std::ops::DerefMut for RegGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Registry {
+        &mut self.g
+    }
+}
+
+impl Drop for RegGuard<'_> {
+    fn drop(&mut self) {
+        let Some(t) = self.since else { return };
+        let us = t.elapsed().as_micros() as u64;
+        let st = &STATS[self.site as usize];
+        st.scopes.fetch_add(1, Relaxed);
+        st.held_us.fetch_add(us, Relaxed);
+        st.held_max_us.fetch_max(us, Relaxed);
+        if us > 5_000 {
+            st.held_over_5ms.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+pub(crate) fn push(out: &mut Vec<(String, u64)>) {
+    for &(site, name) in &SITES {
+        let st = &STATS[site as usize];
+        for (what, cell) in [
+            ("waits", &st.waits), ("wait_us", &st.wait_us), ("wait_max_us", &st.wait_max_us), ("wait_over_5ms", &st.wait_over_5ms),
+            ("scopes", &st.scopes), ("held_us", &st.held_us), ("held_max_us", &st.held_max_us), ("held_over_5ms", &st.held_over_5ms),
+            ("ops", &st.ops), ("op_us", &st.op_us), ("op_max_us", &st.op_max_us), ("op_over_20ms", &st.op_over_20ms),
+            ("batches", &st.batches), ("batch_us", &st.batch_us), ("batch_max_us", &st.batch_max_us),
+            ("batch_over_20ms", &st.batch_over_20ms),
+        ] {
+            out.push((format!("vram_tiles.reg.{name}.{what}"), cell.load(Relaxed)));
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "vram_tiles_reglock_tests.rs"]
+mod tests;

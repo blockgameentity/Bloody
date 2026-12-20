@@ -15,7 +15,7 @@ use super::super::vram_host::data_ranges_paced as data_ranges;
 use super::finish::{Made, finish_batch};
 use super::phase;
 use super::pipe;
-use super::{MAKE, MAX_ENSURE_SPAN, REG, TileState, fast, publish, slab_pool, upload, win_info};
+use super::{MAKE, MAX_ENSURE_SPAN, REG, TileState, fast, publish_prot, slab_pool, upload, win_info};
 use crate::devmem::backing::Held;
 
 #[path = "vram_tiles_alias.rs"]
@@ -42,6 +42,7 @@ enum Precheck {
 
 pub(super) fn ensure_span(address: u64, byte_size: u64) {
     let Some((_, geom, _)) = win_info() else { return };
+    let _site = super::reglock::scope(super::reglock::Site::KeepWhole);
     let fast = fast::fast_enabled();
     let epoch0 = if fast { fast::skip_epoch() } else { 0 };
     let want = byte_size.max(1);
@@ -87,7 +88,9 @@ pub(super) fn ensure_span(address: u64, byte_size: u64) {
         if batch_end <= at {
             break;
         }
+        let batch_clock = std::time::Instant::now();
         let (promoted_or_skipped, batch_cacheable) = promote_batch(&run, at, batch_end);
+        super::reglock::note_batch(batch_clock.elapsed().as_micros() as u64);
         if !batch_cacheable {
             can_cache = false;
         }
@@ -203,9 +206,27 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
     let mut missing_views = false;
     // The alias publish is left to the tile-creation publish when candidates follow (`phase`).
     let mut alias_publish_owed = false;
+    // The books' views of the pages that are not tiles yet, asked before `REG` (`VICTORY_VRAM_REG_OUT`; the make phase has
+    // the full argument): the scan's use of them is a pre-filter that the make phase checks again, and the answers count only
+    // while the skip epoch is the one read before asking (a remap bumps it before its own `REG` section). A page whose
+    // address a published span already covers needs none (it is a tile, or an alias add of one).
+    let epoch_scan = if fast && phase::reg_out() { fast::skip_epoch() } else { 0 };
+    let mut pre_views: Vec<Option<Vec<(u64, u64, u64)>>> = Vec::new();
+    if fast && phase::reg_out() {
+        let snap = super::PUBLISHED.load();
+        pre_views = (0..(end_va.saturating_sub(start_va) / GRANULE).min(BATCH_TILES as u64 * 2))
+            .map(|i| {
+                let page_va = start_va + i * GRANULE;
+                let off = run.offset + (page_va - run.va);
+                (off % GRANULE == 0 && geom.contains_range(page_va, GRANULE) && !snap.owns_any(page_va, GRANULE))
+                    .then(|| views_of(run.backing, off, GRANULE))
+            })
+            .collect();
+    }
     {
-        let mut reg = phase::timed_lock(&REG, &phase::REG_WAIT_WALL);
+        let mut reg = REG.lock_counting(Some(&phase::REG_WAIT_WALL));
         let held = phase::Held::now();
+        let pre_fresh = !pre_views.is_empty() && fast::skip_epoch() == epoch_scan;
         while va < end_va && cands.len() < BATCH_TILES {
             let off = run.offset + (va - run.va);
             if off % GRANULE != 0 || !geom.contains_range(va, GRANULE) {
@@ -254,7 +275,11 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
                 va += GRANULE;
                 continue;
             }
-            let views = views_of(run.backing, page_start, GRANULE);
+            let idx = ((va - start_va) / GRANULE) as usize;
+            let views = match pre_views.get_mut(idx).and_then(Option::take) {
+                Some(v) if pre_fresh => v,
+                _ => views_of(run.backing, page_start, GRANULE),
+            };
             if views.is_empty() {
                 missing_views = true;
                 va += GRANULE;
@@ -305,7 +330,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
             if phase::publish_once() && !cands.is_empty() && wait_tile.is_none() {
                 alias_publish_owed = true;
             } else {
-                publish(&reg);
+                publish_prot(&reg);
             }
         }
         held.end();
@@ -334,11 +359,42 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
     let mut failed_protect: Vec<Arc<TileState>> = Vec::new();
     let batch_protect = phase::batch_protect();
     let make_span = phase::Span::begin();
+    // Before `REG` (`VICTORY_VRAM_REG_OUT`, default on, `=0` = both under the lock as before):
+    // (1) The tile slots. `alloc_tile` creates a slab (vkCreateBuffer + vkAllocateMemory of 8 MiB) when the pool is
+    //     full, which is milliseconds under the registry lock. A slot belongs to no registry state until `insert_tile`
+    //     names it, so taking `min(cands, room)` of them first changes nothing; the unused ones are freed after the
+    //     lock (a refused candidate leaves its slot in `spare`). The old loop stopped at the first failed allocation:
+    //     `spare` running out stops it at the same place.
+    // (2) The candidates' views as the books show them now, for the "alias set did not change across the budget
+    //     check" test. The books lock is the title's `XMemMapPhysicalPages` lock, and a title thread holds it across
+    //     an `mmap` that can wait behind the address-space convoy: asked under `REG` that wait was a `REG` hold.
+    //     The test only needs to see a remap that completed before the insert. The books change before
+    //     `remap::memory_remapped` reaches `on_remapped`, which bumps the skip epoch before its `REG` section. So:
+    //     read the epoch, ask the books, and under `REG` trust the answer only if the epoch is unchanged. Unchanged: no
+    //     `on_remapped` has started since the books were read, so any remap after our read still has its `REG` section
+    //     ahead of it and drops what we insert (`drop_views_in`). Changed (or not `fast`): ask again under the lock.
+    let out_of_reg = phase::reg_out();
+    let epoch0 = if fast && out_of_reg { fast::skip_epoch() } else { 0 };
+    let mut fresh: Vec<Vec<(u64, u64, u64)>> = if fast && out_of_reg {
+        cands.iter().take(room).map(|c| views_of(run.backing, c.page_start, GRANULE)).collect()
+    } else {
+        Vec::new()
+    };
+    let mut spare: Vec<victory_vulkan::sparse_window::slabs::TileSlot> = Vec::new();
+    if out_of_reg {
+        for _ in 0..cands.len().min(room) {
+            match pool.alloc_tile(q.device(), type_bits) {
+                Ok(slot) => spare.push(slot),
+                Err(_) => break,
+            }
+        }
+    }
     {
-        let mut reg = phase::timed_lock(&REG, &phase::REG_WAIT_WALL);
+        let mut reg = REG.lock_counting(Some(&phase::REG_WAIT_WALL));
         let held = phase::Held::now();
         reg.tick = now;
-        for cand in cands.into_iter().take(room) {
+        let fresh_ok = !fresh.is_empty() && fast::skip_epoch() == epoch0;
+        for (i, cand) in cands.into_iter().take(room).enumerate() {
             let blocked = if fast {
                 reg.is_host_or_cooling(cand.key, now) || reg.is_view_rejected(cand.key)
             } else {
@@ -350,12 +406,22 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
                 || super::coherent::any_defer(&cand.alias_vas)
                 || super::pin::overlaps_any(&cand.alias_vas)
                 || cand.alias_vas.iter().any(|&v| reg.is_va_excluded(v) || reg.owner(v).is_some())
-                || !alias::views_match(&views_of(run.backing, cand.page_start, GRANULE), cand.page_start, &cand.alias_vas)
+                || !alias::views_match(
+                    &if fresh_ok { std::mem::take(&mut fresh[i]) } else { views_of(run.backing, cand.page_start, GRANULE) },
+                    cand.page_start,
+                    &cand.alias_vas,
+                )
             {
                 continue;
             }
-            let Ok(slot) = pool.alloc_tile(q.device(), type_bits) else {
-                break;
+            let slot = if out_of_reg {
+                let Some(slot) = spare.pop() else { break };
+                slot
+            } else {
+                let Ok(slot) = pool.alloc_tile(q.device(), type_bits) else {
+                    break;
+                };
+                slot
             };
             let tile = Arc::new(TileState {
                 slot,
@@ -401,7 +467,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
         // Publish pending protected tiles under `REG` before dropping lock so writers (`pread`)
         // wait on `ready` instead of hitting `EFAULT` on newly `PROT_NONE`/`PROT_READ` pages.
         if !created.is_empty() || alias_publish_owed {
-            publish(&reg);
+            publish_prot(&reg);
         } else {
             super::LIVE.store(reg.len() as u64, Relaxed);
         }
@@ -415,6 +481,9 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
     make_span.end(&phase::MAKE_WALL, &phase::MAKE_CPU);
     for bad in failed_protect {
         pool.free_tile(bad.slot.slab_id, bad.slot.slot_idx);
+    }
+    for unused in spare {
+        pool.free_tile(unused.slab_id, unused.slot_idx);
     }
     // The tiles are reserved (pending, published): other makers wait on their `ready`, and
     // pages they do not share need not queue behind this batch's upload and fence wait

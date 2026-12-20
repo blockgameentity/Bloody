@@ -57,6 +57,7 @@ mod walk;
 mod pace;
 #[path = "vram_tiles_hot.rs"]
 pub(crate) mod hot;
+#[path = "vram_tiles_reglock.rs"] mod reglock;
 #[path = "vram_tiles_phase.rs"]
 mod phase;
 #[path = "vram_tiles_pipe.rs"]
@@ -119,7 +120,7 @@ impl Drop for TileLease {
 
 static POOL: OnceLock<Arc<TileSlabPool>> = OnceLock::new();
 static PUBLISHED: LazyLock<ArcSwap<TileMap>> = LazyLock::new(|| ArcSwap::from_pointee(TileMap::default()));
-static REG: LazyLock<Mutex<TileRegistry<Arc<TileState>>>> = LazyLock::new(|| Mutex::new(TileRegistry::default()));
+static REG: LazyLock<reglock::RegLock> = LazyLock::new(reglock::RegLock::default);
 static MAKE: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 static TICKING: AtomicBool = AtomicBool::new(false);
 static LIVE: AtomicU64 = AtomicU64::new(0);
@@ -147,7 +148,6 @@ fn promotion_off() -> bool {
 }
 static WIN_INFO: OnceLock<Option<(u64, victory_vulkan::sparse_window::Geometry, u32)>> = OnceLock::new();
 static BUDGET: OnceLock<u64> = OnceLock::new();
-
 static PROMOTED: AtomicU64 = AtomicU64::new(0);
 static DEMOTED: AtomicU64 = AtomicU64::new(0);
 static EVICTED: AtomicU64 = AtomicU64::new(0);
@@ -588,7 +588,7 @@ fn counts_provider(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.readback_bytes".into(), READBACK_BYTES.load(Relaxed)));
     out.push(("vram_tiles.punched_bytes".into(), PUNCHED_BYTES.load(Relaxed)));
     out.push(("vram_tiles.punch_calls".into(), PUNCH_CALLS.load(Relaxed)));
-    readback::counts(out); super::vram_tiles_wait::counts(out);
+    readback::counts(out); super::vram_tiles_wait::counts(out); reglock::push(out);
     fault::push_stats(out);
     if let Some(pool) = POOL.get() {
         let (slabs, tiles, bytes, made, freed) = pool.stats();

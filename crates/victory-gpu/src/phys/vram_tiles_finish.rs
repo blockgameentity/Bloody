@@ -12,7 +12,7 @@ use victory_vulkan::sparse_window::slabs::TileSlabPool;
 
 use super::super::vram_host::unprotect;
 use super::phase;
-use super::{ALIAS_BINDS, PROMOTED, REG, TileState, UPLOAD_BYTES, fast, publish, start_tick};
+use super::{ALIAS_BINDS, PROMOTED, REG, TileState, UPLOAD_BYTES, fast, publish_prot, start_tick};
 
 /// A tile made by a batch: its page, whether its views are GPU-written, and its state.
 pub(super) struct Made {
@@ -40,7 +40,7 @@ pub(super) fn finish_batch(
     UPLOAD_BYTES.fetch_add(copied_bytes, Relaxed);
     let mut punch_list = Vec::new();
     {
-        let mut reg = phase::timed_lock(&REG, &phase::REG_WAIT_WALL);
+        let mut reg = REG.lock_counting(Some(&phase::REG_WAIT_WALL));
         let held = phase::Held::now();
         let mut batch_binds = if fast { Vec::with_capacity(made.len()) } else { Vec::new() };
         for m in &made {
@@ -78,7 +78,7 @@ pub(super) fn finish_batch(
                 m.tile.ready.set(true);
             }
         }
-        publish(&reg);
+        publish_prot(&reg);
         start_tick();
         held.end();
     }
@@ -113,7 +113,7 @@ fn roll_back(made: Vec<Made>, pool: &TileSlabPool, now: u64, fast: bool) {
         if fast && !demoted_vas.is_empty() {
             unprotect(&fast::coalesce_page_ranges(demoted_vas));
         }
-        publish(&reg);
+        publish_prot(&reg);
     }
     for t in to_free {
         pool.free_tile(t.slot.slab_id, t.slot.slot_idx);
