@@ -990,6 +990,22 @@ pub fn write_parameters(words: &[(u32, u64)]) -> u32 {
 /// carries in [`SLICE_SERIAL_SLOT`].
 static PUBLISH_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Test hook: 0 = the switch decides, 1 = compose, 2 = in place.
+#[cfg(test)]
+static COMPOSE_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `VICTORY_SLICE_COMPOSE` (default on, `=0` = zero the slice in the ring and patch it in place).
+fn slice_compose() -> bool {
+    #[cfg(test)]
+    match COMPOSE_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLICE_COMPOSE").is_none_or(|v| v != "0"))
+}
+
 fn write_slice(words: &[(u32, u64)]) -> u32 {
     let serial = PUBLISH_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let Some(base) = PARAMETERS.get() else {
@@ -1031,8 +1047,17 @@ fn write_slice(words: &[(u32, u64)]) -> u32 {
     // `PARAMETERS_BYTES`; `byte_offset + PARAMETERS_SLICE_BYTES <= PARAMETERS_BYTES`.
     unsafe {
         let slice_ptr = (base as *mut u8).add(byte_offset);
-        std::ptr::write_bytes(slice_ptr, 0, PARAMETERS_SLICE_BYTES as usize);
-        let u64_ptr = slice_ptr.cast::<u64>();
+        // `VICTORY_SLICE_COMPOSE` (default on): the slice is built in a stack copy and written to the ring once, line by line.
+        // The ring is write-combined memory: zeroing 1 KiB and then patching its lines word by word opens the combining
+        // buffers again for lines already pushed out.
+        let mut staged = [0u64; (PARAMETERS_SLICE_BYTES / 8) as usize];
+        let compose = slice_compose();
+        let u64_ptr = if compose {
+            staged.as_mut_ptr()
+        } else {
+            std::ptr::write_bytes(slice_ptr, 0, PARAMETERS_SLICE_BYTES as usize);
+            slice_ptr.cast::<u64>()
+        };
         for &(slot, value) in words {
             let at = slot as usize * 8;
             if at + 8 > PARAMETERS_SLICE_BYTES as usize {
@@ -1081,6 +1106,9 @@ fn write_slice(words: &[(u32, u64)]) -> u32 {
             u64_ptr
                 .add(SLICE_SERIAL_SLOT as usize)
                 .write_unaligned(serial);
+        }
+        if compose {
+            std::ptr::copy_nonoverlapping(staged.as_ptr(), slice_ptr.cast::<u64>(), staged.len());
         }
     }
     byte_offset as u32
@@ -1997,6 +2025,9 @@ impl Drop for Pipeline {
     }
 }
 
+#[cfg(test)]
+#[path = "pipeline_slice_tests.rs"]
+mod slice_tests;
 #[path = "pipeline_compute.rs"]
 mod compute;
 pub use compute::{Probe, probe_supported};

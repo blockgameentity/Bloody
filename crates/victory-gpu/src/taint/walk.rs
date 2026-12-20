@@ -31,6 +31,14 @@ pub(super) fn roots_of(list: usize, compute: bool) -> Roots {
         for i in 0..(end.saturating_sub(addr) / 32).min(16) {
             words.extend(crate::descriptor::record_at(addr + i * 32));
         }
+        // A table whose records were walked before (`VICTORY_TABLE_WALK_MEMO`) adds what it added then.
+        let learn = match super::walk_memo::apply(&words, &mut out) {
+            super::walk_memo::Walked::Hit => continue,
+            super::walk_memo::Walked::Learn(h) => Some(h),
+            super::walk_memo::Walked::Skip => None,
+        };
+        let frees = learn.map(|_| super::walk_memo::frees_of(&words));
+        let marks = super::walk_memo::Marks::of(&out);
         resolve_records(&words, &mut slim, bufs_of);
         let mut any_view = false;
         for (view, bufs) in slim.iter().flatten() {
@@ -53,7 +61,11 @@ pub(super) fn roots_of(list: usize, compute: bool) -> Roots {
                 _ => {}
             }
         }
-        if !any_view && let Some((_, _, room)) = crate::resource::device_span(addr) {
+        if any_view {
+            if let (Some(h), Some(frees)) = (learn, frees) {
+                super::walk_memo::store(&words, h, frees, &out, marks, &slim);
+            }
+        } else if let Some((_, _, room)) = crate::resource::device_span(addr) {
             let span = (addr, room.min(RAW_SPAN));
             if super::raw_all() || crate::list::root_kinds::is_uav(compute, slot) {
                 out.raw.push(span);

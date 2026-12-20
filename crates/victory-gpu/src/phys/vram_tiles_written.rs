@@ -50,6 +50,8 @@ pub(super) static DEMOTED: AtomicU64 = AtomicU64::new(0);
 const RANGE_MOST: u64 = 256 << 20;
 
 thread_local! {
+    /// Lists of ranges whose last call here changed nothing (`note_repeat`).
+    static REPEAT: super::super::note_repeat::Repeat = const { super::super::note_repeat::Repeat::new() };
     /// Ranges this thread already marked (a dispatch repeats its views every frame).
     static SEEN: RefCell<FxHashSet<(u64, u64)>> = RefCell::new(FxHashSet::default());
     /// Ranges confirmed not tile-owned at `last_gen` (cleared whenever `TILES_GEN` changes).
@@ -61,8 +63,17 @@ thread_local! {
 pub(crate) fn note(ranges: &[(u64, u64)]) -> u64 {
     let tiles_gen = super::generation();
     let gen_even = tiles_gen & 1 == 0;
+    // The same list under the same tile generation, whose last call found nothing to do (`VICTORY_NOTE_REPEAT`).
+    let repeat = (gen_even && super::super::note_repeat::enabled()).then(|| super::super::note_repeat::Repeat::key(ranges));
+    if let Some(key) = repeat
+        && REPEAT.with(|r| r.seen(key, tiles_gen))
+    {
+        return 0;
+    }
     let mut fresh = Vec::new();
     let mut still_live = Vec::new();
+    // Every range known and confirmed not tile-owned at `tiles_gen`: nothing in this call needs doing again.
+    let mut settled = true;
     SEEN.with(|s| {
         CLEAN_AT_GEN.with(|c| {
             let mut s = s.borrow_mut();
@@ -80,16 +91,28 @@ pub(crate) fn note(ranges: &[(u64, u64)]) -> u64 {
                 }
                 if s.insert((a, l)) {
                     fresh.push((a, l));
+                    settled = false;
                 } else if gen_even && c.1.contains(&(a, l)) {
                     continue;
                 } else if super::owns(a, l.min(RANGE_MOST)) {
                     still_live.push((a, l.min(RANGE_MOST)));
+                    settled = false;
                 } else if gen_even && super::generation() == tiles_gen {
                     c.1.insert((a, l));
+                } else {
+                    settled = false;
                 }
             }
         });
     });
+    if settled
+        && let Some(key) = repeat
+        && super::generation() == tiles_gen
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| crate::counters::register_provider(super::super::note_repeat::fields));
+        REPEAT.with(|r| r.remember(key, tiles_gen));
+    }
     let mut newly = still_live;
     if !fresh.is_empty() {
         let mut pages = PAGES.write();
@@ -227,6 +250,41 @@ mod tests {
         assert!(any_on_host(&[base]));
         assert_eq!(reason(base), Some("gpu_writable"));
         crate::devmem::pool::forget_anon_memfd(base);
+    }
+
+    fn pending() -> u32 {
+        REPEAT.with(|r| r.pending())
+    }
+
+    /// A list noted again under the same tile generation is answered from the thread's memo, and answers what the walk answers.
+    #[test]
+    fn a_repeated_list_is_skipped_only_under_the_same_tile_generation() {
+        let _serial = crate::test_serial::lock();
+        TEST_TRACKING.store(true, Relaxed);
+        let ranges = [(0x7000_0000u64, 0x4000u64), (0x7100_0000, 0x2000)];
+        for (mode, expect) in [(1u64, 1u32), (2, 0)] {
+            super::super::super::note_repeat::FORCE.store(mode, Relaxed);
+            let base = pending();
+            let r = [(ranges[0].0 + mode * 0x1000_0000, 0x4000), (ranges[1].0 + mode * 0x1000_0000, 0x2000)];
+            let answers: Vec<u64> = (0..3).map(|_| note(&r)).collect();
+            assert_eq!(answers, [0, 0, 0]);
+            assert_eq!(pending() - base, expect, "mode {mode}: calls answered from the memo");
+        }
+        super::super::super::note_repeat::FORCE.store(1, Relaxed);
+        let r = [(0x9000_0000u64, 0x4000u64)];
+        for _ in 0..3 {
+            note(&r);
+        }
+        let base = pending();
+        super::super::stamp::begin_publish();
+        super::super::stamp::end_publish();
+        note(&r);
+        assert_eq!(pending(), base, "a new tile generation is not skipped");
+        note(&r);
+        note(&r);
+        assert_eq!(pending(), base + 2, "and is learned again under it: the two calls after are skipped");
+        super::super::super::note_repeat::FORCE.store(0, Relaxed);
+        TEST_TRACKING.store(false, Relaxed);
     }
 
     #[test]

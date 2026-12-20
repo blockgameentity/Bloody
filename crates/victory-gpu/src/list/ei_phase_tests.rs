@@ -68,3 +68,19 @@ fn a_hook_with_the_switch_off_records_nothing() {
     assert_eq!(field("t.ei.hook.calls"), 0);
     assert_eq!(field("t.ei.keep_whole.count"), 0);
 }
+
+#[test]
+fn the_flush_sub_phases_are_rows_of_their_own() {
+    for _ in 0..1600 {
+        let _call = begin();
+        mark(Phase::FlushLists);
+        mark(Phase::FlushWords);
+        mark(Phase::FlushSlice);
+        mark(Phase::FlushBind);
+        mark(Phase::Flush);
+    }
+    flush_here();
+    for name in ["flush_lists", "flush_words", "flush_slice", "flush_bind", "flush"] {
+        assert_eq!(field(&format!("t.ei.{name}.count")), 1600, "{name}: 100 sampled calls x 16");
+    }
+}

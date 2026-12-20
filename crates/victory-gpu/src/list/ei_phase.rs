@@ -14,7 +14,12 @@
 //! page notes), `stats` (`indirect_stats::note`), `compute_hooks` (audit, taint, placement, skin hooks of a dispatch kind, the texture
 //! trace of a draw kind), `skip` (`taint::skip_indirect` and `skip_draw`), `keep_whole`, `spans` (`device_span_for` of the arguments and
 //! the count), `flush` (`flush_roots`), `record` (the dispatch hint and the stream command), `after` (everything past the record).
-
+//!
+//! `flush` is cut into four more rows, charged by marks inside `flush_roots` (the remainder, after the last of them, stays in `flush`):
+//! `flush_lists` (urgent heap flush, the list's shard lock, the due owed stamps, the roots snapshot: up to the end of `owed::pay`),
+//! `flush_words` (`device_words`: root addresses, stamps, heap index), `flush_slice` (`write_compute_parameters` / `write_parameters`:
+//! claiming a ring slice, which can wait for the GPU, and writing it), `flush_bind` (the carry note, the push-descriptor command and the
+//! per-list record). w219: `flush` 11.7 s with a tail to 84 ms and no phase named inside it; a run with these rows names it.
 use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -38,10 +43,21 @@ pub(crate) enum Phase {
     Flush,
     Record,
     After,
+    /// Inside `flush`: `flush_roots` up to the publish (urgent heap restamps, the list's entry, owed tables).
+    FlushLists,
+    /// Inside `flush`: the root words of the slice (`device_words`).
+    FlushWords,
+    /// Inside `flush`: the slice written into the ring (`write_slice`, claim, carry, entry update).
+    FlushSlice,
+    /// Inside `flush`: the bind command built and recorded.
+    FlushBind,
 }
 
-const PHASES: usize = 10;
-const NAMES: [&str; PHASES] = ["sig", "notes", "stats", "compute_hooks", "skip", "keep_whole", "spans", "flush", "record", "after"];
+const PHASES: usize = 14;
+const NAMES: [&str; PHASES] = [
+    "sig", "notes", "stats", "compute_hooks", "skip", "keep_whole", "spans", "flush", "record", "after",
+    "flush_lists", "flush_words", "flush_slice", "flush_bind",
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -240,6 +256,7 @@ impl Drop for Call {
             {
                 l.charge(Phase::After, end.saturating_duration_since(prev).as_nanos() as u64);
             }
+            l.sampled.set(false);
             l.calls.set(l.calls.get() + 1);
             l.hook_ns.set(l.hook_ns.get() + ns);
             if ns > l.hook_max.get() {
