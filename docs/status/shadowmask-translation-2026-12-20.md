@@ -97,7 +97,26 @@ back in the loop. That choice needs the device.
 
 ## 4. Archive-wide effect
 
-CENSUS_PLACEHOLDER
+Census (`ARCHDIFF_CFG_AB='VICTORY_LICM_DEDUP=0' ARCHDIFF_SEEDS=0 ARCHDIFF_LIMIT=100000`, `cost()` of `translate_program`, host wave 32,
+SPIR-V instructions new vs `=0`). **Partial: the first 771 compute programs of `shaders.rpf` in file order** (families `billboard_*` ..
+`InstanceCulling` `CS_Grass_*`; ~2 programs/s, stopped by hand because the debug test build needs hours for the giants; the rest is
+not measured):
+
+* 189 of 771 programs change (25 %); 0 grow, 0 gain calls, 0 fail `spirv-val`.
+* Total -157,318 instructions; 10 programs shrink by >= 1 %. The big ones:
+
+| program | before -> after | |
+|---|---|---|
+| `InstanceCulling:CS_Prop_BatchCullReflect` / `CS_Prop_BatchNoCull` | 73,130 -> 26,445 | **-63.8 %** each |
+| `InstanceCulling:CS_Tree_BatchCullReflect` / `CS_Tree_BatchNoCull` | 91,043 -> 72,649 | -20.2 % each |
+| `compute_graph_ops:CS_TransposeMatMulOperation` | 30,783 -> 22,360 | -27.4 % |
+| `compute_graph_ops:CS_FormulaOperation` | 24,026 -> 18,468 | -23.1 % |
+| `ped_standard:CS_RaytracingResolve_ae7b7f3c` | 102,368 -> 94,930 | -7.3 % |
+| `GpuParticleEmit:CS_Emit_Dynamic_Model_Skinned` | 32,775 -> 30,316 | -7.5 % |
+| `CS_ScreenProbes_ActivateRays` (19f092b5) | 418,695 -> 418,578 | -117 instrs |
+
+* The other ~170 change by 1-20 instructions (every `CS_RaytracingResolve`, `FinalGather`, `hair_resolve`: one repeated resolve each).
+* The `InstanceCulling` batch-cull kernels are on the GPU top lists: put `Prop_BatchNoCull` / `Tree_BatchNoCull` in the device A/B as well.
 
 ## 5. What was not done, and why
 
@@ -110,7 +129,7 @@ CENSUS_PLACEHOLDER
 
 ## 6. Device A/B for the GPU runner
 
-Measure `b2c93c42aec7b260`, `0c9f3d9ebbfdbfb6` (and `41722aab93d7db2a`, `932b14b749039ca5`, `61e7a4f76d6e04b8`, the other shadow-mask
+Measure `b2c93c42aec7b260`, `0c9f3d9ebbfdbfb6` (and the InstanceCulling `CS_Prop_BatchNoCull` `88b0aa8822448623`, `CS_Prop_BatchCullReflect` `db7b3a22b7e6cb55`, `CS_Tree_BatchNoCull` `c5a3b4c87dc74c90`; `41722aab93d7db2a`, `932b14b749039ca5`, `61e7a4f76d6e04b8`, the other shadow-mask
 variants); read **registers, local (spill) bytes, SASS count, ms/dispatch**. Baseline: 168 regs, 144/176 B local, 3.7 / 1.6 ms.
 
 ```
