@@ -61,6 +61,11 @@ use crate::{HleModule, hle_export};
 
 #[path = "portable_alias.rs"]
 mod alias;
+#[path = "map_runs.rs"]
+mod map_runs;
+#[cfg(target_os = "linux")]
+#[path = "vma_probe.rs"]
+mod vma_probe;
 #[path = "portable_pages.rs"]
 mod pages;
 #[cfg(target_os = "linux")]

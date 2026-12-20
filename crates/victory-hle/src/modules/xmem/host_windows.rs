@@ -289,6 +289,17 @@ pub(super) fn map_zero(addr: usize, len: usize) -> bool {
     replace(addr, len, Some(Kind::Zero))
 }
 
+/// Windows has no cheap way to ask whether a placeholder range already shows these pages: the
+/// caller maps as before.
+pub(super) fn kernel_shows(_addr: usize, _len: usize, _backing: &Backing, _offset: usize) -> Option<bool> {
+    None
+}
+
+/// No in-place zeroing on Windows.
+pub(super) fn zero_in_place(_addr: usize, _len: usize) -> bool {
+    false
+}
+
 /// `[addr, addr + len)` shows nothing and is not accessible, but stays
 /// reserved (a placeholder).
 pub(super) fn map_none(addr: usize, len: usize) {

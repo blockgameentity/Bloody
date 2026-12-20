@@ -12,6 +12,10 @@ pub(super) struct Backing {
     pub(super) fd: i32,
     /// The file's length in bytes (it never changes after creation).
     pub(super) size: usize,
+    /// `(st_dev major, minor)` and `st_ino` of the memfd: what a VMA of it reports
+    /// (`vma_probe::shows_file`).
+    dev: (u32, u32),
+    ino: u64,
     /// Lazy persistent `MAP_SHARED` mapping of this memfd so `dstorage`
     /// workers copy directly without contending on the kernel `tmpfs` inode
     /// `i_rwsem` lock in `pwrite` (which cost 74.8 s of `write_ms`).
@@ -32,9 +36,20 @@ impl Backing {
             unsafe { libc::close(fd) };
             return None;
         }
+        // SAFETY: `fd` is an open descriptor, `st` a zeroed out-parameter.
+        let (dev, ino) = unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(fd, &mut st) == 0 {
+                ((libc::major(st.st_dev), libc::minor(st.st_dev)), st.st_ino as u64)
+            } else {
+                ((u32::MAX, u32::MAX), 0)
+            }
+        };
         Some(Arc::new(Backing {
             fd,
             size,
+            dev,
+            ino,
             mapped: OnceLock::new(),
         }))
     }
@@ -161,6 +176,39 @@ fn map_zero_call(addr: usize, len: usize) -> bool {
         )
     };
     p != libc::MAP_FAILED
+}
+
+/// Whether the kernel already shows `len` bytes of `backing` from `offset` at `addr`, read-write
+/// and shared: a map of it would replace the VMA by an identical one. `None` = cannot tell.
+pub(super) fn kernel_shows(addr: usize, len: usize, backing: &Backing, offset: usize) -> Option<bool> {
+    if backing.ino == 0 {
+        return None;
+    }
+    let walk = super::host_stats::timed(super::host_stats::Kind::Probe, len / PAGE, || {
+        super::vma_probe::shows_file(addr, len, backing.dev, backing.ino, offset)
+    });
+    match walk {
+        super::vma_probe::Walk::Yes => Some(true),
+        super::vma_probe::Walk::No => Some(false),
+        super::vma_probe::Walk::Unsupported => None,
+    }
+}
+
+/// Fresh zero pages at `[addr, addr + len)` without replacing the VMA: when the range is private
+/// anonymous read-write memory already, `MADV_DONTNEED` drops its pages (they read zero again, a
+/// pinned import keeps its old ones exactly as with a new mapping) under the read side of the
+/// address-space lock. False = not done (not that kind of memory, the kernel refused, no probe):
+/// the caller maps as before.
+pub(super) fn zero_in_place(addr: usize, len: usize) -> bool {
+    let anon = super::host_stats::timed(super::host_stats::Kind::Probe, len / PAGE, || super::vma_probe::private_anon_rw(addr, len));
+    if anon != super::vma_probe::Walk::Yes {
+        return false;
+    }
+    super::host_stats::timed(super::host_stats::Kind::ZeroInPlace, len / PAGE, || {
+        // SAFETY: title address space the caller names as the destination, private anonymous
+        // memory as just seen.
+        unsafe { libc::madvise(addr as *mut c_void, len, libc::MADV_DONTNEED) == 0 }
+    })
 }
 
 /// `[addr, addr + len)` shows nothing and is not accessible, but stays
