@@ -72,6 +72,8 @@ pub struct Perf {
     pub steady_window: Option<(f64, f64)>,
     /// Gaps between submissions on the GPU (`perf queue`, `queue-timeline-*.txt`).
     pub queue: Option<crate::queue_timeline::QueueCost>,
+    /// What the machine did to the child in the steady window (`perf host`).
+    pub host: Option<crate::perf_host::Host>,
 }
 
 pub struct Inputs<'a> {
@@ -164,6 +166,7 @@ pub fn with_timeline(i: &Inputs, timeline: &str) -> Perf {
     gpu(&mut p, i, &frames, steady);
     threads(&mut p, i, &frames, steady);
     budget(&mut p, i, &frames, steady);
+    host(&mut p, i, &frames, steady);
     p
 }
 
@@ -288,6 +291,15 @@ fn threads(p: &mut Perf, i: &Inputs, frames: &Counts, steady: f64) {
     p.threads = out;
 }
 
+/// The host's view of the steady window: system CPU split, run-queue waits ([`crate::perf_host`]).
+fn host(p: &mut Perf, i: &Inputs, frames: &Counts, steady: f64) {
+    let Some(last) = i.snaps.last() else { return };
+    let Some(first) = i.snaps.iter().find(|s| s.unix >= steady && !s.sys.cpus.is_empty()).filter(|s| s.unix < last.unix) else { return };
+    let Some(f) = frames.between(first.unix, last.unix) else { return };
+    let topo = victory_core::topology::host();
+    p.host = crate::perf_host::window(first, last, f, &topo.p_cores, &topo.e_cores);
+}
+
 /// The frame budget: stage timers between the first snapshot of the steady window and the last.
 fn budget(p: &mut Perf, i: &Inputs, frames: &Counts, steady: f64) {
     let Some(last) = i.snaps.last() else { return };
@@ -365,6 +377,9 @@ impl Perf {
                 self.gpu_cell()
             ));
         }
+        if let Some(m) = crate::perf_mode::classify(self) {
+            out.push(m.line());
+        }
         if !self.threads.is_empty() {
             let cells: Vec<String> = self
                 .threads
@@ -375,6 +390,9 @@ impl Perf {
         }
         if let Some(b) = &self.budget {
             out.extend(b.lines_with_busy(self.gpu_busy_pct));
+        }
+        if let Some(h) = &self.host {
+            out.push(h.line());
         }
         if let Some(q) = &self.queue {
             out.extend(q.lines());
@@ -430,7 +448,7 @@ impl Perf {
             .map(|t| format!("{{\"name\":{},\"tid\":{},\"core_pct\":{:.2},\"ms_frame\":{}}}", json_quoted(&t.name), t.tid, t.core_pct, n(t.ms_frame)))
             .collect();
         format!(
-            "{{\"fps_p50\":{},\"fps_low1\":{},\"frame_p99_ms\":{},\"frames\":{},\"ran_s\":{:.1},\"steady_s\":{:.1},\"steady_frames\":{},\"steady_fps\":{},\"gpu_ms_frame\":{},\"gpu_busy_pct\":{},\"gpu_blocks\":{},\"first_lit_s\":{},\"gpu_blocks_all\":{},\"world_from_s\":{},\"world_via\":{},\"shown_world\":{},\"threads\":[{}],\"pipelines\":[{}],\"frame\":{},\"queue\":{},\"pacing\":{}}}",
+            "{{\"fps_p50\":{},\"fps_low1\":{},\"frame_p99_ms\":{},\"frames\":{},\"ran_s\":{:.1},\"steady_s\":{:.1},\"steady_frames\":{},\"steady_fps\":{},\"gpu_ms_frame\":{},\"gpu_busy_pct\":{},\"gpu_blocks\":{},\"first_lit_s\":{},\"gpu_blocks_all\":{},\"world_from_s\":{},\"world_via\":{},\"shown_world\":{},\"threads\":[{}],\"pipelines\":[{}],\"frame\":{},\"queue\":{},\"pacing\":{},\"mode\":{},\"host\":{}}}",
             n(self.fps_p50),
             n(self.fps_low1),
             n(self.frame_p99_ms),
@@ -451,7 +469,9 @@ impl Perf {
             pipes.join(","),
             self.budget.as_ref().map_or("null".to_owned(), |b| b.json()),
             self.queue.as_ref().map_or("null".to_owned(), |q| q.json()),
-            self.pacing.as_ref().map(Pacing::json).unwrap_or_default()
+            self.pacing.as_ref().map(Pacing::json).unwrap_or_default(),
+            crate::perf_mode::classify(self).map_or_else(|| "null".to_owned(), |m| m.json()),
+            self.host.as_ref().map_or_else(|| "null".to_owned(), crate::perf_host::Host::json)
         )
     }
 }
@@ -469,15 +489,15 @@ mod tests {
         let t = perf_log::parse_ts("2026-12-10T05:57:04.000Z").unwrap();
         let th = |render: u64, main: u64| {
             vec![
-                ThreadTicks { tid: 1, comm: "title-main".into(), ticks: main },
-                ThreadTicks { tid: 2, comm: "guest-19".into(), ticks: render },
-                ThreadTicks { tid: 3, comm: "idle".into(), ticks: 1 },
+                ThreadTicks { tid: 1, comm: "title-main".into(), ticks: main, run_delay_ns: 0, cpu: None },
+                ThreadTicks { tid: 2, comm: "guest-19".into(), ticks: render, run_delay_ns: 0, cpu: None },
+                ThreadTicks { tid: 3, comm: "idle".into(), ticks: 1, run_delay_ns: 0, cpu: None },
             ]
         };
         vec![
             Snap { unix: t, frames: Some(0.0), threads: th(0, 0), ..Snap::default() },
-            Snap { unix: t + 50.0, frames: Some(1000.0), threads: th(2000, 1000), stages: vec![("t.submit.all.sum_us".into(), 0), ("t.submit.all.count".into(), 0)] },
-            Snap { unix: t + 100.0, frames: Some(2000.0), threads: th(4000, 1500), stages: vec![("t.submit.all.sum_us".into(), 10_000_000), ("t.submit.all.count".into(), 2000), ("t.submit.guest-19.sum_us".into(), 10_000_000)] },
+            Snap { unix: t + 50.0, frames: Some(1000.0), threads: th(2000, 1000), stages: vec![("t.submit.all.sum_us".into(), 0), ("t.submit.all.count".into(), 0)], ..Snap::default() },
+            Snap { unix: t + 100.0, frames: Some(2000.0), threads: th(4000, 1500), stages: vec![("t.submit.all.sum_us".into(), 10_000_000), ("t.submit.all.count".into(), 2000), ("t.submit.guest-19.sum_us".into(), 10_000_000)], ..Snap::default() },
         ]
     }
 

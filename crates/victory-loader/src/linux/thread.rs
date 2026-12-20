@@ -79,7 +79,8 @@ pub(crate) fn builder(stack_size: usize) -> std::thread::Builder {
 fn pin_preferred_cpus() {
     static MASK: std::sync::OnceLock<Option<libc::cpu_set_t>> = std::sync::OnceLock::new();
     let mask = MASK.get_or_init(|| {
-        let cpus = victory_core::tune::preferred_cpus()?;
+        // `VICTORY_GUEST_PIN`: all P-core CPUs (default), one per core (`smt0`) or no pin (`off`).
+        let cpus = victory_core::guest_pin::cpus(&victory_core::tune::preferred_cpus()?)?;
         if cpus.is_empty() {
             return None;
         }
