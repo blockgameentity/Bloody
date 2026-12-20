@@ -245,3 +245,31 @@ What it shows regardless of speed (the new recorder lines):
 - `owed_tables.deferred` 182,020, `forgotten` 181,994, `paid` ~0: the dead-dispatch tables are skipped as intended.
 
 Next: the same load with the old cap (1536), so the four fixes are measured without the prefetch's memory, on a quiet host.
+
+## w210 (2026-12-20): the four merged fixes, prefetch cap 1536 as before. GPU busy 53 % -> 73 %.
+
+`target/loop/w210-critpath-cap`, started at load 13, same env as w208 plus the fixes. **12.3 fps by wall (11.6 steady
+window), frame 81.3 ms, GPU 57.6 ms/frame, busy 73 %** (w208: 11.0, 89.9, 48.2, 53 %). No Xid; picture lit 91 %, final 86 %.
+
+| on the path, ms/frame | w208 | w210 |
+|---|---|---|
+| job title (run + runnable + blocked) | 32.0 (15.3 + 0.3 + 16.4) | 23.0 (14.0 + 0.1 + 8.9) |
+| job hooks (table_stamp) | 31.5 (12.5) | 25.9 (11.9) |
+| submit hooks | 17.5 | 10.2 |
+| GPU-wait | ~0 | 16.9 (busy 16.4) |
+| job hle (`Sleep(0)` spin) | 8.2 | 0.15, the spin now charged to the GPU it waits for (15.7 ms/frame ended by a GPU completion) |
+| fault waits, all roles | not recorded | ~1.5 |
+| total | 91.4 (p50 59, p90 177) | 80.9 (p50 74, p90 141) |
+
+Frames over 200 ms: 32 (12.3 s, 32 % of the window) -> 23 (7.5 s, 20 %). The rest are single stalls of 150-460 ms,
+in "job hooks" (370, 306, 241, 217 ms), "job title" blocked (461, 287, 271 ms), an `xqueue-release` hook (450 ms), and a
+fault (252 ms). Fault waits on the path fell from ~14 ms/frame (w209, noisy) to ~1.5. `pipe_wait` on the path fell from
+3.1 + 0.7 to 0.86 + 0.
+
+**Host PSS 18.7 GiB against w208's 10.8**, mostly title XMem pages (memfd 6.5 -> 10.5 GiB) and "other anon" (2.1 -> 5.1).
+Driver pipeline memory is the same (4.96 GiB), VRAM promotions halved, and host pages are not punched in either run. The
+scene differs (hair pixels 168k -> 35k), so the title probably streamed more; not ours to cut, but close to the 20 GiB
+ceiling, so watch it.
+
+Next (CPU-only): name the hook inside each long "job hooks" stall and the wait behind long "title blocked" stretches,
+then cut them; `table_stamp` (11.9 on the path, 98.5 ms/frame over all threads) remains the biggest steady hook.
