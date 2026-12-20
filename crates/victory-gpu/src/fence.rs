@@ -95,6 +95,7 @@ static LIVE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 impl Drop for Fence {
     fn drop(&mut self) {
         LIVE.lock().remove(&((&raw const self.value) as usize));
+        victory_core::critpath::park::unregister((&raw const self.value) as u64);
         if let Some(shared) = crate::record::shared_if_open() {
             shared.xq().forget_fence((&raw const *self) as usize);
         }
@@ -125,6 +126,8 @@ pub(crate) extern "win64" fn create(
     });
     LIVE.lock()
         .insert((&raw const fence.value) as usize, &raw const *fence as usize);
+    // A title thread that spins on this value with `Sleep(0)` may sleep until it is written (`VICTORY_FENCE_SPIN_PARK`).
+    victory_core::critpath::park::register((&raw const fence.value) as u64);
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
 
@@ -256,6 +259,8 @@ pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock();
     fence.value.store(value, Ordering::Release);
+    // What a title thread spinning on the value (`+0x4fb0ad0`) waits for: the critical-path trace names its writer by this.
+    victory_core::critpath::value_write((&raw const fence.value) as u64, value, 8, victory_core::critpath::event::value_flags::FENCE);
     fence.told_ns.store(crate::mono::ns(), Ordering::Release);
     waiters.retain(|&(wanted, event, since)| {
         let reached = wanted <= value;
@@ -372,3 +377,6 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests;
 
+
+#[cfg(test)]
+mod spin_tests;

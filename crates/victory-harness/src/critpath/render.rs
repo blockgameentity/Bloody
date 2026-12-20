@@ -14,6 +14,7 @@ fn class(cat: Cat) -> &'static str {
         Cat::GpuWait | Cat::GpuBusy | Cat::GpuIdle => "GPU-wait",
         Cat::Wake => "wake",
         Cat::Sleep => "sleep",
+        Cat::Spin => "spin",
         Cat::WaitUnknown => "wait?",
     }
 }
@@ -98,6 +99,7 @@ impl Analysis {
         }
         out.extend(self.sched_lines(n));
         out.extend(self.split_lines(n));
+        out.extend(self.spin_lines(n));
         out.extend(self.top_lines(top, n));
         let (lost, events) = (self.model.lost, self.model.events);
         let jumps = self.frames.iter().map(|f| f.jumps).sum::<usize>() as f64 / n as f64;
@@ -146,6 +148,7 @@ impl Analysis {
             Cat::Wake => format!("{role} wake latency at wait@{}", site_text(site)),
             Cat::Sleep if site == 0 => format!("{role} Sleep"),
             Cat::Sleep => format!("{role} timeout at wait@{}", site_text(site)),
+            Cat::Spin => format!("{role} Sleep(0) spin at {} (no write to its counter seen)", self.caller_text(site)),
             Cat::WaitUnknown => format!("{role} wait@{} (no waker seen)", site_text(site)),
         }
     }

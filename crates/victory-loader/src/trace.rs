@@ -31,6 +31,8 @@ pub struct TraceSite {
     pub crit_family: u16,
     /// An import that can block: its calls read the scheduler accounting at both ends.
     pub crit_exact: bool,
+    /// A yield import (`Sleep`, `SwitchToThread`): its calls are also fed to the spin recorder / park (`critpath::spin_call`).
+    pub spin: crate::trace_crit::SpinImport,
 }
 
 impl TraceSite {
@@ -42,7 +44,13 @@ impl TraceSite {
             ring: true,
             crit_family: 0,
             crit_exact: false,
+            spin: crate::trace_crit::SpinImport::None,
         }
+    }
+
+    /// Feeds this import's calls to the spin recorder when it is a yield (`Sleep`, `SwitchToThread`).
+    pub fn watch_spins(&mut self) {
+        self.spin = crate::trace_crit::SpinImport::of(self.name);
     }
 
     /// Records this import's calls in the critical-path trace (`VICTORY_CRIT_PATH`). Call it at bind time: it names the
@@ -195,6 +203,8 @@ thread_local! {
 /// Records one traced call and optionally returns the address of `victory_trace_ret`
 /// to capture the return value without shifting the Win64 stack frame.
 ///
+/// `guest_rdi` / `guest_rsi` are the title's own registers at the call (the stub passes them on the stack).
+///
 /// A call is also a span of the critical-path trace (`VICTORY_CRIT_PATH`, `victory_core::critpath::hle_begin`) when its
 /// site has a family: the begin is kept in the thread's return stack and the span is written when it returns.
 pub extern "C" fn trace_enter(
@@ -204,6 +214,8 @@ pub extern "C" fn trace_enter(
     c: u64,
     d: u64,
     orig_ret: u64,
+    guest_rdi: u64,
+    guest_rsi: u64,
 ) -> u64 {
     let ring = site.ring && enabled();
     let crit = if site.crit_family != 0 {
@@ -211,6 +223,10 @@ pub extern "C" fn trace_enter(
     } else {
         victory_core::critpath::HleBegin::default()
     };
+    // A `Sleep(0)` loop on a counter keeps its address and target in `rdi` / `rsi` (callee-saved): the spin recorder and park.
+    if site.spin.is_yield(a) {
+        victory_core::critpath::spin_call(crit.ns, orig_ret, guest_rdi, guest_rsi);
+    }
     if !ring && crit.ns == 0 {
         return orig_ret;
     }

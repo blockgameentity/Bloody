@@ -449,3 +449,5 @@ fn hle_spans_stay_out_of_the_hook_span_lines_and_get_their_own_segments_in_the_t
     let top = a.lines(10).join("\n");
     assert!(top.contains("guest-23 hle ReadFile"), "{top}");
 }
+
+mod spin;

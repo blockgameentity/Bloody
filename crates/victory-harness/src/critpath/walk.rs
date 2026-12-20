@@ -29,6 +29,8 @@ pub enum Cat {
     Wake,
     /// A `Sleep` or a wait that ran out of time.
     Sleep,
+    /// The title polled a counter with `Sleep(0)` and no write of ours to it was seen.
+    Spin,
     /// Blocked, and no waker was seen.
     WaitUnknown,
 }
@@ -49,6 +51,8 @@ pub struct FramePath {
     /// `(thread, import family)` -> calls on the path (an apportioned run's calls scaled by the part of it that fell on the path).
     pub hle_calls: HashMap<(usize, u16), f64>,
     pub jumps: usize,
+    /// `(thread, call site, who ended it)` -> [ns of Sleep(0) spin waits on the path, calls in them].
+    pub spins: HashMap<(usize, u64, super::spins::SpinWho), [f64; 2]>,
 }
 
 pub struct Walker<'a> {
@@ -81,12 +85,17 @@ impl Walker<'_> {
             let Some(w) = wait else { return out };
             let begin = w.begin.max(t_stop);
             let before = t;
+            out.note_spin(th, w, w.end.saturating_sub(begin));
             match w.kind {
+                WaitKind::Spin if w.signal_ns == 0 => {
+                    out.add(th, Cat::Spin, begin, w.end, w.site);
+                    (t, ctx) = (begin, w.site);
+                }
                 WaitKind::Sleep | WaitKind::TimedOut => {
                     out.add(th, Cat::Sleep, begin, w.end, w.site);
                     (t, ctx) = (begin, w.site);
                 }
-                WaitKind::Object => match w.waker.filter(|_| w.signal_ns != 0) {
+                WaitKind::Object | WaitKind::Spin => match w.waker.filter(|_| w.signal_ns != 0) {
                     Some(waker) => {
                         let s = w.signal_ns.clamp(begin, w.end);
                         out.add(th, Cat::Wake, s, w.end, w.site);

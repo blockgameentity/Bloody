@@ -610,6 +610,7 @@ impl Written {
     /// Stores the low `bytes` (4 or 8) of the value at `at` (for
     /// [`Written::From`], `bytes` bytes from there).
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
+        let announce = matches!(self, Written::Value(_));
         let value = match self {
             Written::From(src) => {
                 // As a copy at submission is done (`Step::Copy`): pages that
@@ -637,6 +638,10 @@ impl Written {
             } else {
                 at.cast::<u64>().write_unaligned(value);
             }
+        }
+        if announce {
+            // A label or a fence value the title may poll (the analyzer matches a spin of the title to this write).
+            victory_core::critpath::value_write(at as u64, value, bytes as u64, 0);
         }
         // A fence's value: the events waiting for it are set.
         crate::fence::written(at as usize, bytes);

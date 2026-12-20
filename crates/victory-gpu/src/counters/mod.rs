@@ -430,6 +430,10 @@ pub fn fields() -> Vec<(String, u64)> {
     for (name, n) in crate::fence::counts() {
         out.push((format!("fence.{name}"), n));
     }
+    // The futex park of a title thread spinning on a fence value (`VICTORY_FENCE_SPIN_PARK`).
+    for (name, n) in victory_core::critpath::park::counts() {
+        out.push((format!("fence.{name}"), n));
+    }
     for (name, n) in crate::fence::latency_counts() {
         out.push((format!("fence.{name}"), n));
     }

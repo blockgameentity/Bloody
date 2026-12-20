@@ -21,6 +21,15 @@ pub const EVENT_BYTES: usize = 64;
 /// | [`Kind::Present`] | frame | 0 | 0 | 0 | 0 | 0 |
 /// | [`Kind::Sleep`] | begin | milliseconds asked | 0 | 0 | 0 | 0 |
 /// | [`Kind::Sched`] | begin | CPU ns (cumulative) at begin | runnable ns (cumulative) at begin | CPU ns at `t` | runnable ns at `t` | 0 |
+/// | [`Kind::Spin`] | begin | address polled | target value | calls | 0 | title call site (`pack_site`) |
+/// | [`Kind::ValueWrite`] | address | value | bytes | 0 | 0 | 0 |
+///
+/// A [`Kind::Spin`] is a value wait the title makes by itself: a loop that re-reads a 64-bit counter and calls
+/// `Sleep(0)` (or `SwitchToThread`) between reads until it reaches a target. The loader reads the counter's address and
+/// the target from the callee-saved registers the loop keeps them in (`rdi`, `rsi`) at the `Sleep` import, and the
+/// recorder folds the run of calls from one site into one event (`t` = the last call, `a` = the first). A
+/// [`Kind::ValueWrite`] is a write of ours to memory the title polls (a fence's value, a label): the analyzer names the
+/// writer of a spin by the first write at its address that reaches its target.
 ///
 /// A [`Kind::Sched`] event is a pair of scheduler checkpoints of the recording thread, written right after the wait or
 /// sleep that read them (`a` = its begin, `t` = its end). With the cumulative readings of exact spans
@@ -45,6 +54,8 @@ pub enum Kind {
     Present = 6,
     Sleep = 7,
     Sched = 8,
+    Spin = 9,
+    ValueWrite = 10,
 }
 
 impl Kind {
@@ -58,6 +69,8 @@ impl Kind {
             6 => Kind::Present,
             7 => Kind::Sleep,
             8 => Kind::Sched,
+            9 => Kind::Spin,
+            10 => Kind::ValueWrite,
             _ => return None,
         })
     }
@@ -103,6 +116,14 @@ pub fn pack_site(image: usize, offset: u64) -> u32 {
 /// Image index and offset of a [`pack_site`] value.
 pub fn unpack_site(x: u32) -> (usize, u32) {
     ((x >> 28) as usize, x & 0x0fff_ffff)
+}
+
+/// Flags of a [`Kind::ValueWrite`].
+pub mod value_flags {
+    /// Written from one of our fence publications (`critpath::fence_publication`): the GPU had reached the value.
+    pub const GPU: u8 = 1;
+    /// The write set a fence object's own value (`Fence::set`), not a label a list wrote.
+    pub const FENCE: u8 = 2;
 }
 
 /// Flags of a [`Kind::Poll`].
