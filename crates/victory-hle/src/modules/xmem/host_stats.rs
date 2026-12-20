@@ -24,6 +24,20 @@ pub(super) enum Kind {
     ZeroInPlace,
 }
 
+impl Kind {
+    /// The census tag of the call (`VICTORY_MMAP_CENSUS`).
+    fn op(self) -> victory_core::mmap_census::Op {
+        use victory_core::mmap_census::Op;
+        match self {
+            Kind::Shared => Op::XmemMap,
+            Kind::Zero | Kind::ZeroInPlace => Op::XmemZero,
+            Kind::None => Op::XmemUnmap,
+            Kind::Window => Op::XmemWindow,
+            Kind::Probe => Op::XmemProbe,
+        }
+    }
+}
+
 const NAMES: [&str; 6] = ["map_shared", "map_zero", "map_none", "window", "probe", "zero_madvise"];
 
 struct Cells {
@@ -56,6 +70,7 @@ fn on() -> bool {
 
 /// Runs `f` (a call that maps `pages` pages) and counts it under `kind`.
 pub(super) fn timed<T>(kind: Kind, pages: usize, f: impl FnOnce() -> T) -> T {
+    let _census = victory_core::mmap_census::enter_if_none(kind.op());
     if !on() {
         return f();
     }

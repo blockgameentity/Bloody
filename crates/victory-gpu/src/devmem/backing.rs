@@ -47,6 +47,7 @@ impl Held {
 pub(crate) fn protect(ranges: &[(u64, u64)], none: bool) -> Result<(), String> {
     #[cfg(unix)]
     {
+        let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::TileProtect);
         let prot = if none { libc::PROT_NONE } else { libc::PROT_READ | libc::PROT_WRITE };
         for &(a, l) in ranges {
             // SAFETY: title memory the books say we mapped; a protection change only.

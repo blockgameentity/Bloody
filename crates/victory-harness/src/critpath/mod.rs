@@ -13,6 +13,7 @@ use victory_core::critpath::file::{self, Trace};
 
 mod events;
 mod fault;
+mod mmap;
 mod model;
 mod render;
 mod spins;
@@ -22,6 +23,7 @@ mod stall;
 mod tests;
 mod walk;
 
+pub use mmap::{Holders, Row as HolderRow};
 pub use model::Model;
 pub use spins::SpinWho;
 pub use walk::{FramePath, Walker};
@@ -111,7 +113,11 @@ pub fn perf_lines(bin: &Path, from_s: f64, to_s: f64, timeline: &str) -> Vec<Str
         ..Opts::default()
     };
     match analyze(&trace, &opts) {
-        Some(a) if !a.frames.is_empty() => a.lines(10),
+        Some(a) if !a.frames.is_empty() => {
+            let mut lines = a.lines(10);
+            lines.extend(mmap::load(bin).map(|c| a.mmap_lines(&c, 8)).unwrap_or_default());
+            lines
+        }
         Some(_) => vec!["perf crit     no whole frame (present to present) inside the steady window".to_owned()],
         None => vec!["perf crit     the trace holds fewer than two presents".to_owned()],
     }
@@ -144,6 +150,9 @@ pub fn offline(args: &[String]) -> anyhow::Result<()> {
         Some(a) if !a.frames.is_empty() => {
             for line in a.lines(10) {
                 println!("{line}");
+            }
+            if let Some(census) = mmap::load(&bin) {
+                a.mmap_lines(&census, 12).iter().for_each(|l| println!("{l}"));
             }
             for line in a.frame_lines(per_frame) {
                 println!("{line}");

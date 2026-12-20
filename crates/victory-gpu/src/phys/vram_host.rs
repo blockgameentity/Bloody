@@ -263,6 +263,7 @@ pub(super) fn forget(ranges: &[(u64, u64)]) {
 fn reprotect(ranges: &[(u64, u64)], read: bool) -> Result<(), String> {
     #[cfg(unix)]
     {
+        let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::TileProtect);
         let prot = if read { libc::PROT_READ } else { libc::PROT_NONE };
         for &(a, l) in ranges {
             // SAFETY: protected title views of a VRAM chunk (the book's lock is held: no remap

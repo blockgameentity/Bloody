@@ -146,6 +146,7 @@ fn outside(start: usize, end: usize, spans: &[(usize, usize)]) -> Vec<(usize, us
 /// Zeros pinned `[at, at + len)` where it is: false when a write there would fault (the title
 /// protected it read-only or no-access), which the caller answers by giving the range back.
 fn zero_in_place(at: usize, len: usize) -> bool {
+    let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::XmemDecommit);
     // SAFETY: a range of a live mapping of ours. Populate-write only faults pages in for writing
     // (pinned ones are resident already) and fails where a write would fault.
     if unsafe { libc::madvise(at as *mut c_void, len, libc::MADV_POPULATE_WRITE) } != 0 {
@@ -202,6 +203,7 @@ pub(crate) fn commit_in_place(address: usize, size: usize, protection: u32) -> O
         _ => Some(libc::PROT_READ | libc::PROT_WRITE),
     };
     if let Some(bits) = bits {
+        let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::XmemDecommit);
         // SAFETY: page-aligned pages of a mapping this module made.
         if unsafe { libc::mprotect(start as *mut c_void, end - start, bits) } == 0 {
             readable::backed(start, end - start);

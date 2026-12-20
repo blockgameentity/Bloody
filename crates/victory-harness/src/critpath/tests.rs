@@ -516,3 +516,13 @@ fn the_report_names_faults_by_answer_service_span_and_instruction() {
 }
 mod spin;
 mod stall;
+
+/// One 70 ms hook stall of `guest-20` (20..90 ms of a 100 ms frame) that the kernel-wait sampler saw in `wchan`.
+pub(super) fn stall_analysis(wchan: &str) -> Analysis {
+    let mut b = B::new().thread(1, "guest-20").thread(9, "critpath-wchan");
+    b.trace.families.push((0xF000, wchan.into()));
+    let mut e = Event::new(Kind::Block, 90 * MS);
+    (e.a, e.b, e.c, e.d) = (20 * MS, 1, 0xF000, u64::from(b'D'));
+    b.push(9, e);
+    b.present(1, 0, 1).span(1, 1, 20, 90).present(1, 100, 2).walk(vec![])
+}

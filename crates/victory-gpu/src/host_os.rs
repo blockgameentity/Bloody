@@ -77,6 +77,7 @@ pub(crate) fn lowest_priority() {
 pub(crate) fn read_own_memory(at: u64, buf: &mut [u8]) -> bool {
     #[cfg(target_os = "linux")]
     {
+        let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::ProcessVm);
         let local = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
         let remote = libc::iovec { iov_base: at as *mut libc::c_void, iov_len: buf.len() };
         // SAFETY: both iovecs describe `buf.len()` bytes; the kernel validates the remote one.
@@ -108,6 +109,7 @@ pub(crate) fn read_own_memory(at: u64, buf: &mut [u8]) -> bool {
 pub(crate) fn write_own_memory(at: u64, bytes: &[u8]) -> bool {
     #[cfg(target_os = "linux")]
     {
+        let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::ProcessVm);
         if let Some(done) = crate::host_write::write_small(at, bytes) {
             return done;
         }

@@ -502,6 +502,7 @@ pub fn alloc(
     protect: u32,
     page: usize,
 ) -> Result<usize, u32> {
+    let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::VirtualAlloc);
     const KNOWN: u32 = MEM_COMMIT
         | MEM_RESERVE
         | MEM_RESET
@@ -686,6 +687,7 @@ fn huge(a: usize, base: usize, len: usize, prot: libc::c_int) -> Option<usize> {
 /// a placeholder or turns a replaced one back; with
 /// `MEM_COALESCE_PLACEHOLDERS` joins the placeholders filling the range).
 pub fn free(address: usize, size: usize, kind: u32) -> Result<(), u32> {
+    let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::VirtualAlloc);
     let a = address;
     let op = kind & (MEM_DECOMMIT | MEM_RELEASE);
     let extra = kind & !op;
@@ -786,6 +788,7 @@ pub fn free(address: usize, size: usize, kind: u32) -> Result<(), u32> {
 /// allocation (else `ERROR_INVALID_ADDRESS`). Returns the first page's old
 /// protection.
 pub fn protect(address: usize, size: usize, new: u32) -> Result<u32, u32> {
+    let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::VirtualAlloc);
     let prot = native_protect(new).ok_or(ERROR_INVALID_PARAMETER)?;
     if size == 0 || size > HIGHEST || address > HIGHEST - size {
         return Err(ERROR_INVALID_PARAMETER);
@@ -1042,6 +1045,7 @@ pub fn map_view(
     protect: u32,
     replace_placeholder: bool,
 ) -> Result<usize, u32> {
+    let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::VirtualAlloc);
     let prot = native_protect(protect).ok_or(ERROR_INVALID_PARAMETER)?;
     let size = section.size();
     let len = if len == 0 {
@@ -1127,6 +1131,7 @@ pub fn map_view(
 /// `UnmapViewOfFile2`: the view at `base` goes; with
 /// `preserve_placeholder` its range becomes a placeholder again.
 pub fn unmap_view(base: usize, preserve_placeholder: bool) -> Result<(), u32> {
+    let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::VirtualAlloc);
     let mut state = state();
     let State { runs, shown, .. } = &mut *state;
     let start = find(runs, base).ok_or(ERROR_INVALID_ADDRESS)?;
@@ -1163,6 +1168,7 @@ pub fn unmap_view(base: usize, preserve_placeholder: bool) -> Result<(), u32> {
 /// share their bytes. `to` must lie in one reservation or view; every page
 /// of the source must be a view or physical pages.
 pub fn alias(to: usize, from: usize, len: usize) -> Result<(), u32> {
+    let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::VirtualAlloc);
     if len == 0
         || !to.is_multiple_of(PAGE)
         || !from.is_multiple_of(PAGE)
@@ -1281,6 +1287,7 @@ pub fn phys_free(pages: &[u64]) {
 /// range must lie in one reservation or placeholder of this table. A page can be mapped
 /// at several addresses at once. `MEM_DECOMMIT` unmaps.
 pub fn phys_map(va: usize, pages: &[u64], protect: u32) -> Result<(), u32> {
+    let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::VirtualAlloc);
     let prot = native_protect(protect).ok_or(ERROR_INVALID_PARAMETER)?;
     let n = pages.len();
     if n == 0

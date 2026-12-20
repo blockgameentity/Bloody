@@ -31,6 +31,7 @@ unsafe impl Sync for View {}
 
 impl Drop for View {
     fn drop(&mut self) {
+        let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::TileMap);
         imp::unmap(self);
     }
 }
@@ -41,6 +42,7 @@ mod imp {
 
     /// Maps `len` bytes of `fd` from `offset`, shared, with the address a multiple of `align`.
     pub(crate) fn map_view(fd: i32, offset: u64, len: u64, align: u64) -> Option<View> {
+        let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::TileMap);
         let slack = if align > 4096 { align } else { 0 };
         // SAFETY: an anonymous reservation first, so the aligned part can be
         // replaced by the file mapping without racing another mmap.

@@ -112,6 +112,9 @@ impl Sampler {
         for (tid, os, head) in targets {
             let silent = self.heads.insert(tid, head) == Some(head);
             let reading = silent.then(|| read(os)).flatten();
+            if reading.as_ref().is_some_and(|(_, w)| crate::mmap_census::parse::is_lock_wchan(w)) {
+                crate::mmap_census::poke();
+            }
             let sample = reading.as_ref().map(|(s, w)| (*s, w.as_str()));
             if let Some((run, end)) = self.folders.entry(tid).or_default().feed(now, sample) {
                 let mut e = Event::new(Kind::Block, end);
