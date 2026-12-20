@@ -338,6 +338,7 @@ pub(crate) fn stamp_ticket_of(list: This) -> u64 {
     unsafe { (*list.cast::<List>()).stamp_ticket.load(std::sync::atomic::Ordering::SeqCst) }
 }
 extern "win64" fn close(this: This) -> HRESULT {
+    victory_core::critpath::list_closed();
     let _called = crate::timeline::span("the title's Close");
     // Everything the recording noted for the stamp pool has a ticket at or below this one.
     // SAFETY: `this` is one of our lists.
@@ -349,6 +350,7 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's list Reset");
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_OTHER);
     // SAFETY: `this` is one of our lists.
     unsafe { (*this.cast::<List>()).stamp_ticket.store(stamp_defer::UNCLOSED, std::sync::atomic::Ordering::SeqCst) };
     crate::fence_serial::forget(this);
@@ -624,6 +626,7 @@ extern "win64" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 /// host follows one: the counts are threads, not groups (`draw.rs`
 /// `THREAD_DIMENSIONS`; the ray-tracing structure builder dispatches this way).
 extern "win64" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_DISPATCH);
     count_dispatch();
     {
         const THREAD_DIMENSIONS: u32 = 0x20;
@@ -719,6 +722,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 
 extern "win64" fn set_pipeline(this: This, pipeline: This) {
     crate::probe!("set_pipeline");
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_PIPELINE);
     crate::pipeline::bound(pipeline);
     // Counted before it is dropped: with no host there is no `vk::Pipeline`
     // to bind, but whether the *title* asked is what a report has to be able
@@ -1390,6 +1394,7 @@ extern "win64" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_INDIRECT);
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;

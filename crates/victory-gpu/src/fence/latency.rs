@@ -32,6 +32,11 @@ pub fn use_site_probe(probe: fn(usize) -> u64) {
     let _ = SITE_PROBE.set(probe);
 }
 
+/// The title call site of the hook running now (0 = unknown), for the critical-path trace.
+pub(super) fn site_of(marker: usize) -> u64 {
+    SITE_PROBE.get().map_or(0, |probe| probe(marker))
+}
+
 /// One `GetCompletedValue` of the title: `behind` = it answered below the highest signalled value.
 pub(super) fn polled(told_ns: &AtomicU64, behind_ns: &AtomicU64, behind: bool, marker: usize) {
     let now = crate::mono::ns();

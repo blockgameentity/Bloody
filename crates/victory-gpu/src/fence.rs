@@ -191,11 +191,16 @@ extern "win64" fn completed_called(this: This) -> u64 {
     }
     let frame = 0u8;
     latency::polled(&f.told_ns, &f.behind_ns, behind, std::hint::black_box(&frame) as *const u8 as usize);
+    if victory_core::critpath::on() {
+        let site = latency::site_of(std::hint::black_box(&frame) as *const u8 as usize);
+        victory_core::critpath::poll(value, f.signalled.load(Ordering::Relaxed), site);
+    }
     value
 }
 extern "win64" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock();
+    victory_core::critpath::arm(value, event as u64, fence.value.load(Ordering::Acquire) >= value);
     if fence.value.load(Ordering::Acquire) >= value {
         if !event.is_null() {
             EVENT_READY.fetch_add(1, Ordering::Relaxed);

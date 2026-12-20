@@ -39,7 +39,7 @@ extern "win64" fn create_device(
 /// a value has to signal through this and not the OS's `SetEvent`.
 #[cfg(target_os = "linux")]
 fn set_host_event(handle: usize) {
-    crate::linux::w32_synch::SetEvent(handle);
+    victory_core::critpath::fence_publication(|| crate::linux::w32_synch::SetEvent(handle));
 }
 
 /// Translates `container` into the cache ([`use_shader_cache`]) ahead of

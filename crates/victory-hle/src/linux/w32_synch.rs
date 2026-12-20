@@ -161,6 +161,8 @@ struct State {
     signal_ns: u64,
     signal_site: u64,
     signal_thread: u16,
+    /// The critical-path recorder's stamp of the last signal (`VICTORY_CRIT_PATH`): when, which thread, whether a fence publication.
+    crit: victory_core::critpath::Stamp,
 }
 
 struct Waitable {
@@ -186,6 +188,7 @@ impl Waitable {
                 signal_ns: 0,
                 signal_site: 0,
                 signal_thread: 0,
+                crit: victory_core::critpath::Stamp::default(),
             }),
             changed: Condvar::new(),
         }
@@ -209,6 +212,7 @@ impl Waitable {
                 signal_ns: 0,
                 signal_site: 0,
                 signal_thread: 0,
+                crit: victory_core::critpath::Stamp::default(),
             }),
             changed: Condvar::new(),
         }
@@ -231,6 +235,7 @@ impl Waitable {
                 signal_ns: 0,
                 signal_site: 0,
                 signal_thread: 0,
+                crit: victory_core::critpath::Stamp::default(),
             }),
             changed: Condvar::new(),
         }
@@ -318,6 +323,9 @@ fn wait_trace_enabled() -> bool {
 /// waiter can say who woke it and how long the wake took (`sites`).
 #[inline]
 fn stamp_for_waiters(state: &mut State, marker: usize) {
+    if victory_core::critpath::on() {
+        state.crit = victory_core::critpath::stamp();
+    }
     if state.waiters > 0 && sites::on() {
         state.signal_ns = sites::now_ns();
         state.signal_site = sites::call_site(marker);
@@ -455,6 +463,7 @@ fn wait_one(handle: usize, milliseconds: u32, marker: usize) -> u32 {
     if milliseconds == 0 {
         return WAIT_TIMEOUT;
     }
+    let crit_begin = victory_core::critpath::wait_begin();
     let _budget = victory_gpu::counters::time(victory_gpu::counters::Stage::GuestWait);
     let deadline = (milliseconds != INFINITE).then(|| Deadline::after(milliseconds));
     let trace = wait_trace_enabled();
@@ -466,10 +475,13 @@ fn wait_one(handle: usize, milliseconds: u32, marker: usize) -> u32 {
     let finish = |mut state: parking_lot::MutexGuard<'_, State>, timed_out: bool| {
         state.waiters -= 1;
         let signal = (state.signal_ns, state.signal_site, state.signal_thread);
+        let stamp = state.crit;
         drop(state);
         if let Some((site, began_ns)) = measured {
             sites::record(site, began_ns, sites::now_ns(), signal, timed_out);
         }
+        let (result, flags) = if timed_out { (WAIT_TIMEOUT, victory_core::critpath::event::wait_flags::TIMEOUT) } else { (WAIT_OBJECT_0, 0) };
+        victory_core::critpath::wait_end(crit_begin, handle as u64, measured.map_or(0, |m| m.0), stamp, result, flags);
     };
     loop {
         if let Some(began) = began
@@ -545,6 +557,7 @@ pub extern "win64" fn SetEvent(handle: usize) -> i32 {
     let frame = 0u8;
     let marker = sites::frame_marker(&frame);
     watched(handle, "SetEvent");
+    victory_core::critpath::signal(handle as u64, 0);
     let Some(object) = object(handle) else {
         teb::set_last_error(ERROR_INVALID_HANDLE);
         return 0;
@@ -679,6 +692,7 @@ pub extern "win64" fn ReleaseSemaphore(handle: usize, release: i32, previous: *m
     };
     let release = u32::try_from(release).unwrap_or(0);
     watched(handle, "ReleaseSemaphore");
+    victory_core::critpath::signal(handle as u64, 0);
     let mut state = object.state.lock();
     if let Some(had) = release
         .checked_add(state.count)
@@ -724,12 +738,17 @@ pub extern "win64" fn WaitForSingleObjectEx(
 /// every one is ready before taking any, so a partial take is never left
 /// behind; when it succeeds its answer is `WAIT_OBJECT_0` with nothing taken,
 /// which is what a caller of the all form checks for.
-pub extern "win64" fn WaitForMultipleObjects(
-    count: u32,
-    handles: *const usize,
-    wait_all: i32,
-    milliseconds: u32,
-) -> u32 {
+pub extern "win64" fn WaitForMultipleObjects(count: u32, handles: *const usize, wait_all: i32, milliseconds: u32) -> u32 {
+    let begin = if milliseconds != 0 { victory_core::critpath::wait_begin() } else { 0 };
+    let result = wait_multiple(count, handles, wait_all, milliseconds);
+    if begin != 0 {
+        let frame = 0u8;
+        crit_multi_end(begin, count, handles, wait_all != 0, result, sites::frame_marker(&frame));
+    }
+    result
+}
+
+fn wait_multiple(count: u32, handles: *const usize, wait_all: i32, milliseconds: u32) -> u32 {
     if handles.is_null() || count == 0 {
         teb::set_last_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
@@ -1257,3 +1276,21 @@ mod tests {
     }
 }
 
+
+/// Records a `WaitForMultipleObjects` that may have blocked: its waker is the stamp of the object it took (the
+/// newest of them for an all-wait).
+fn crit_multi_end(begin: u64, count: u32, handles: *const usize, all: bool, result: u32, marker: usize) {
+    // SAFETY: the same array the wait just read.
+    let list = unsafe { std::slice::from_raw_parts(handles, count as usize) };
+    let timed_out = result == WAIT_TIMEOUT;
+    let taken = if all { None } else { result.checked_sub(WAIT_OBJECT_0).and_then(|i| list.get(i as usize).copied()) };
+    let pick: Vec<usize> = if timed_out || result == WAIT_FAILED { Vec::new() } else { taken.map_or_else(|| list.to_vec(), |h| vec![h]) };
+    let stamp = pick
+        .iter()
+        .filter_map(|h| object(*h))
+        .map(|o| o.state.lock().crit)
+        .max_by_key(|s| s.ns)
+        .unwrap_or_default();
+    let flags = victory_core::critpath::event::wait_flags::MULTI | if timed_out { victory_core::critpath::event::wait_flags::TIMEOUT } else { 0 };
+    victory_core::critpath::wait_end(begin, list.first().copied().unwrap_or(0) as u64, title_call_site(marker), stamp, result, flags);
+}

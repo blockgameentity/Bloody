@@ -186,19 +186,55 @@ pub struct Timer {
     began: Option<Instant>,
     /// `VICTORY_STAGE_TIMERS=cpu`: this thread's CPU time at the start (`began` is then `None`).
     cpu: Option<u64>,
+    /// `VICTORY_CRIT_PATH`: the critical-path recorder's begin time (0 = not recorded).
+    crit: u64,
 }
 
 pub fn time(stage: Stage) -> Timer {
     dump::ensure();
-    Timer::start(stage, timers_enabled())
+    let mut timer = Timer::start(stage, timers_enabled());
+    timer.crit = crit_begin(stage);
+    timer
+}
+
+/// How a stage is written to the critical-path trace (`None`: not at all). Exact spans are the single
+/// big hooks (a submit, a slot wait); the table stamps of a job are one apportioned burst. The inner
+/// stages of those (`stamp`, `view_decode`...) are left out: they are inside a recorded one, and
+/// millions a run.
+fn crit_mode(stage: Stage) -> Option<victory_core::critpath::StageMode> {
+    use Stage::*;
+    use victory_core::critpath::StageMode::{Burst, Exact};
+    match stage {
+        TableStamp => Some(Burst),
+        Import | Texture | Publish | Submit | SubmitLock | SlotWait | Execute | TimelineWait | FenceBlock | PipeWait | Present
+        | GpuDetile => Some(Exact),
+        _ => None,
+    }
+}
+
+#[inline]
+fn crit_begin(stage: Stage) -> u64 {
+    if crit_mode(stage).is_none() {
+        return 0;
+    }
+    let begin = victory_core::critpath::stage_begin();
+    if begin != 0 {
+        static NAMES_SENT: std::sync::Once = std::sync::Once::new();
+        NAMES_SENT.call_once(|| {
+            for (id, name) in STAGE_NAMES.iter().enumerate() {
+                victory_core::critpath::register_family(id as u16, name);
+            }
+        });
+    }
+    begin
 }
 
 impl Timer {
     fn start(stage: Stage, enabled: bool) -> Self {
         if enabled && cpu_timers() {
-            return Self { stage, began: None, cpu: Some(thread_cpu_ns()) };
+            return Self { stage, began: None, cpu: Some(thread_cpu_ns()), crit: 0 };
         }
-        Self { stage, began: enabled.then(Instant::now), cpu: None }
+        Self { stage, began: enabled.then(Instant::now), cpu: None, crit: 0 }
     }
 
     /// Ends the sample without waiting for the drop.
@@ -207,6 +243,11 @@ impl Timer {
 
 impl Drop for Timer {
     fn drop(&mut self) {
+        if self.crit != 0
+            && let Some(mode) = crit_mode(self.stage)
+        {
+            victory_core::critpath::stage_end(self.stage as u16, self.crit, mode);
+        }
         if let Some(began) = self.began {
             let ns = began.elapsed().as_nanos() as u64;
             HISTS[self.stage as usize][slot()].record(ns);

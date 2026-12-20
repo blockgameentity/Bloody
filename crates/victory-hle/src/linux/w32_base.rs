@@ -380,6 +380,8 @@ pub extern "win64" fn Sleep(milliseconds: u32) {
         std::thread::yield_now();
         return;
     }
+    let crit = victory_core::critpath::wait_begin();
+    let _sleep_end = CritSleep(crit, milliseconds);
     let _budget = victory_gpu::counters::time(victory_gpu::counters::Stage::GuestWait);
     let scale = clock::scale();
     if scale == 1.0 {
@@ -730,6 +732,8 @@ struct Waiter {
     /// once, and its message does not say which pair; this records it so the
     /// failing wait can be named.
     paired: std::sync::atomic::AtomicUsize,
+    /// The critical-path stamp of the last wake (`VICTORY_CRIT_PATH`).
+    crit: parking_lot::Mutex<victory_core::critpath::Stamp>,
 }
 
 /// A zero-initialised `CONDITION_VARIABLE` is valid on Windows, so a title's
@@ -767,6 +771,7 @@ fn waiter(cv: *mut ConditionVariable) -> Option<&'static Waiter> {
         generation: parking_lot::Mutex::new(0),
         woken: parking_lot::Condvar::new(),
         paired: std::sync::atomic::AtomicUsize::new(0),
+        crit: parking_lot::Mutex::new(victory_core::critpath::Stamp::default()),
     }));
     table.insert(key, w);
     Some(w)
@@ -843,6 +848,9 @@ fn wake(cv: *mut ConditionVariable, all: bool) {
     {
         let mut generation = w.generation.lock();
         *generation = generation.wrapping_add(1);
+        if victory_core::critpath::on() {
+            *w.crit.lock() = victory_core::critpath::stamp();
+        }
     }
     if all {
         w.woken.notify_all();
@@ -870,6 +878,7 @@ pub unsafe extern "win64" fn SleepConditionVariableCS(
         teb::set_last_error(ERROR_TIMEOUT);
         return 0;
     };
+    let (crit_begin, crit_frame) = (victory_core::critpath::wait_begin(), 0u8);
     // The generation is read under its mutex and *before* the section is
     // released, so a wake cannot slip between the two.
     let mut generation = w.generation.lock();
@@ -897,6 +906,7 @@ pub unsafe extern "win64" fn SleepConditionVariableCS(
         break woken;
     };
     drop(generation);
+    crit_cv_end(crit_begin, w, woken, std::hint::black_box(&crit_frame) as *const u8 as usize);
     for _ in 0..depth {
         // SAFETY: forwarded; this thread held it that many times.
         unsafe { EnterCriticalSection(section) };
@@ -928,6 +938,7 @@ pub unsafe extern "win64" fn SleepConditionVariableSRW(
         teb::set_last_error(ERROR_TIMEOUT);
         return 0;
     };
+    let (crit_begin, crit_frame) = (victory_core::critpath::wait_begin(), 0u8);
     let mut generation = w.generation.lock();
     pair(w, &generation);
     let seen = *generation;
@@ -953,6 +964,7 @@ pub unsafe extern "win64" fn SleepConditionVariableSRW(
         break woken;
     };
     drop(generation);
+    crit_cv_end(crit_begin, w, woken, std::hint::black_box(&crit_frame) as *const u8 as usize);
     // SAFETY: the same lock, re-taken by the thread that released it.
     unsafe { state.mutex.lock() };
     if woken {
@@ -1703,3 +1715,22 @@ pub(crate) fn module() -> HleModule {
 // The clock-reading tests' child-process helpers are shared with the waits
 // (`w32_synch`), which read the same clock.
 pub(crate) mod tests;
+
+/// Ends a `Sleep` in the critical-path trace when it drops.
+struct CritSleep(u64, u32);
+
+impl Drop for CritSleep {
+    fn drop(&mut self) {
+        victory_core::critpath::sleep_end(self.0, self.1);
+    }
+}
+
+/// Ends a condition-variable wait in the critical-path trace; its waker is the stamp of the variable's last wake.
+fn crit_cv_end(begin: u64, w: &Waiter, woken: bool, marker: usize) {
+    if begin == 0 {
+        return;
+    }
+    let stamp = *w.crit.lock();
+    let (result, flags) = if woken { (0, 0) } else { (258, victory_core::critpath::event::wait_flags::TIMEOUT) };
+    victory_core::critpath::wait_end(begin, w as *const Waiter as u64, super::w32_synch::title_call_site(marker), stamp, result, flags);
+}

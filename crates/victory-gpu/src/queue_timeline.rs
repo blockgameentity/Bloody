@@ -219,6 +219,7 @@ pub fn gpu_span(compute: bool, value: u64, slot: usize, first_ns: u64, last_ns: 
 
 /// A present.
 pub fn presented(frame: u64) {
+    victory_core::critpath::present(frame);
     if !on() {
         return;
     }

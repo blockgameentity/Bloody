@@ -82,6 +82,7 @@ pub(super) extern "win64" fn draw(
     // host draws it made `draws=0` on this target read as "the title
     // draws nothing", when every frame had been recording its draws.
     crate::probe!("draw");
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_DRAW);
     count_draw();
     // `VICTORY_SKIP_DRAW=d3` drops non-indexed draws of 3 vertices.
     static SKIP: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
@@ -108,6 +109,7 @@ pub(super) extern "win64" fn draw_indexed(
     first_instance: u32,
 ) {
     crate::probe!("draw_indexed");
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_DRAW);
     count_draw();
     if crate::frame_dump::active() {
         crate::frame_dump::record_draw_inputs(
@@ -132,10 +134,12 @@ pub(super) extern "win64" fn draw_indexed(
     record_call::draw_indexed(this, indices, instances, first, base, first_instance);
 }
 pub(super) extern "win64" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_DISPATCH);
     count_dispatch();
     record_call::dispatch(this, x, y, z);
 }
 pub(super) extern "win64" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_DRAW);
     count_draw();
     record_call::draw_mesh_tasks(this, x, y, z);
 }
@@ -146,6 +150,7 @@ pub(super) extern "win64" fn dispatch_mesh_x(
     indirect: u64,
     _payload: u64,
 ) {
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_DRAW);
     count_draw();
     if indirect != 0 {
         let _ = record_call::execute_indirect(this, 10, 12, 1, indirect, None);
@@ -196,6 +201,7 @@ fn root_constants(this: This, compute: bool, slot: u32, offset: u32, values: &[u
         return;
     }
     crate::probe!("root_constants");
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_OTHER);
     super::roots::set_constants_for(this, compute, slot, offset, values);
 }
 
@@ -272,6 +278,7 @@ pub(super) extern "win64" fn graphics_root_signature(this: This, sig: This) {
 /// so its positions come out of the root arguments rather than a vertex buffer.
 fn root(this: This, compute: bool, slot: u32, address: u64, is_table: bool, uav: bool) {
     crate::probe!("root");
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_OTHER);
     if uav && address >= 0x10000 && (crate::phys::vram_tiles::written::tracking() || crate::phys::vram_tiles_wait::ledger_on()) {
         let len = crate::resource::readable_end(address)
             .map_or(4096, |e| e.saturating_sub(address).min(16 << 20).max(1));
@@ -375,6 +382,7 @@ pub(super) extern "win64" fn targets(
     depth: *const u64,
 ) {
     crate::probe!("targets");
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_OTHER);
     saw_targets(count);
     let Some(queue) = crate::record::shared() else {
         return;
@@ -549,6 +557,7 @@ pub(super) use super::ignored_state as depth_bounds;
 /// its completing geometry stage, a strip its strip).
 pub(super) extern "win64" fn topology(this: This, topology: u32) {
     crate::probe!("topology");
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_OTHER);
     use std::sync::atomic::{AtomicU64, Ordering};
     static SAID: AtomicU64 = AtomicU64::new(0);
     let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;

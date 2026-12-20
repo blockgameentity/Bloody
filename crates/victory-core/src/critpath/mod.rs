@@ -464,7 +464,7 @@ pub fn wait_end(begin: u64, handle: u64, site: u64, signal: Stamp, result: u32, 
     ev.d = site;
     ev.e = u64::from(result);
     ev.x = NO_THREAD;
-    if flags & event::wait_flags::TIMEOUT == 0 && signal.ns != 0 && signal.tid != NO_THREAD {
+    if flags & event::wait_flags::TIMEOUT == 0 && signal.ns >= begin && signal.tid != NO_THREAD {
         ev.c = signal.ns;
         ev.x = signal.tid;
         if signal.fence {
