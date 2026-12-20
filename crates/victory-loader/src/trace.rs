@@ -24,6 +24,13 @@ pub struct TraceSite {
     pub target: usize,
     /// Precomputed argument-preview strategy so `trace_enter` does no string matching.
     pub preview: crate::trace_args::PreviewKind,
+    /// Whether a call goes into the call ring (an import bound only for the critical-path recorder does not: the
+    /// ring is one counter every guest core would bounce).
+    pub ring: bool,
+    /// The critical-path recorder's family of this import (`critpath::hle_family`), 0 = not recorded.
+    pub crit_family: u16,
+    /// An import that can block: its calls read the scheduler accounting at both ends.
+    pub crit_exact: bool,
 }
 
 impl TraceSite {
@@ -32,7 +39,18 @@ impl TraceSite {
             name,
             target,
             preview: crate::trace_args::kind_of(name),
+            ring: true,
+            crit_family: 0,
+            crit_exact: false,
         }
+    }
+
+    /// Records this import's calls in the critical-path trace (`VICTORY_CRIT_PATH`). Call it at bind time: it names the
+    /// family, which allocates.
+    pub fn record_for_critpath(&mut self) {
+        let family: &'static str = Box::leak(format!("hle.{}", self.name).into_boxed_str());
+        self.crit_family = victory_core::critpath::hle_family(family);
+        self.crit_exact = crate::trace_crit::can_block(self.name);
     }
 }
 
@@ -137,18 +155,35 @@ static RETVALS: [std::sync::atomic::AtomicU64; TRACE_DEPTH] =
 static HAS_RET: [std::sync::atomic::AtomicBool; TRACE_DEPTH] =
     [const { std::sync::atomic::AtomicBool::new(false) }; TRACE_DEPTH];
 
+/// `RetEntry::at` of a call that is not in the call ring.
+const NO_SLOT: usize = usize::MAX;
+
+/// One call in flight on a thread: where it returns to, its ring slot, and what the critical-path recorder read at
+/// its start.
+#[derive(Clone, Copy)]
+struct RetEntry {
+    orig_ret: u64,
+    at: usize,
+    family: u16,
+    begin: victory_core::critpath::HleBegin,
+}
+
+impl RetEntry {
+    const EMPTY: RetEntry = RetEntry { orig_ret: 0, at: 0, family: 0, begin: victory_core::critpath::HleBegin { ns: 0, cpu: 0, delay: 0, sched: false } };
+}
+
 /// Fixed-capacity `Copy` per-thread return stack (zero heap allocation, zero destructor).
 #[derive(Clone, Copy)]
 struct RetStack {
     depth: usize,
-    entries: [(u64, usize); 64],
+    entries: [RetEntry; 64],
 }
 
 impl RetStack {
     const fn new() -> Self {
         Self {
             depth: 0,
-            entries: [(0, 0); 64],
+            entries: [RetEntry::EMPTY; 64],
         }
     }
 }
@@ -159,6 +194,9 @@ thread_local! {
 
 /// Records one traced call and optionally returns the address of `victory_trace_ret`
 /// to capture the return value without shifting the Win64 stack frame.
+///
+/// A call is also a span of the critical-path trace (`VICTORY_CRIT_PATH`, `victory_core::critpath::hle_begin`) when its
+/// site has a family: the begin is kept in the thread's return stack and the span is written when it returns.
 pub extern "C" fn trace_enter(
     site: &'static TraceSite,
     a: u64,
@@ -167,28 +205,37 @@ pub extern "C" fn trace_enter(
     d: u64,
     orig_ret: u64,
 ) -> u64 {
-    if !enabled() {
+    let ring = site.ring && enabled();
+    let crit = if site.crit_family != 0 {
+        victory_core::critpath::hle_begin(site.crit_exact)
+    } else {
+        victory_core::critpath::HleBegin::default()
+    };
+    if !ring && crit.ns == 0 {
         return orig_ret;
     }
-    let slot = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let at = slot % TRACE_DEPTH;
-    HAS_RET[at].store(false, std::sync::atomic::Ordering::Relaxed);
-    CALLS[at].store(
-        site as *const TraceSite as usize,
-        std::sync::atomic::Ordering::Relaxed,
-    );
-    CALLERS[at].store(orig_ret, std::sync::atomic::Ordering::Relaxed);
-    for (i, word) in [a, b, c, d].into_iter().enumerate() {
-        ARGS[at * 4 + i].store(word, std::sync::atomic::Ordering::Relaxed);
+    let mut at = NO_SLOT;
+    if ring {
+        let slot = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        at = slot % TRACE_DEPTH;
+        HAS_RET[at].store(false, std::sync::atomic::Ordering::Relaxed);
+        CALLS[at].store(
+            site as *const TraceSite as usize,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        CALLERS[at].store(orig_ret, std::sync::atomic::Ordering::Relaxed);
+        for (i, word) in [a, b, c, d].into_iter().enumerate() {
+            ARGS[at * 4 + i].store(word, std::sync::atomic::Ordering::Relaxed);
+        }
+        crate::trace_args::capture(at, site.preview, a, b, c);
     }
-    crate::trace_args::capture(at, site.preview, a, b, c);
     #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
     {
         let pushed = RET_STACK.with(|cell| {
             // SAFETY: thread-local, accessed only inside non-reentrant `trace_enter`/`trace_leave`.
             let st = unsafe { &mut *cell.get() };
             if st.depth < st.entries.len() {
-                st.entries[st.depth] = (orig_ret, at);
+                st.entries[st.depth] = RetEntry { orig_ret, at, family: site.crit_family, begin: crit };
                 st.depth += 1;
                 true
             } else {
@@ -212,10 +259,15 @@ pub extern "C" fn trace_leave(ret: u64) -> u64 {
             return 0;
         }
         st.depth -= 1;
-        let (orig_ret, at) = st.entries[st.depth];
-        RETVALS[at].store(ret, std::sync::atomic::Ordering::Relaxed);
-        HAS_RET[at].store(true, std::sync::atomic::Ordering::Relaxed);
-        orig_ret
+        let e = st.entries[st.depth];
+        if e.at != NO_SLOT {
+            RETVALS[e.at].store(ret, std::sync::atomic::Ordering::Relaxed);
+            HAS_RET[e.at].store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if e.begin.ns != 0 {
+            victory_core::critpath::hle_end(e.family, e.begin, e.orig_ret);
+        }
+        e.orig_ret
     })
 }
 

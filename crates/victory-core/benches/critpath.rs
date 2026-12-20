@@ -14,7 +14,12 @@
 //!   ends (two `pread`s of an open descriptor): what a lock-wait span, a submit stage and every exact stage timer cost;
 //! - `burst`: the same as a burst member (two clock reads, one burst update, an event per burst);
 //! - `hook`: a list-record hook guard around a trivial call (two clock reads, a burst update);
-//! - `poll`: a `GetCompletedValue` whose answer changed.
+//! - `poll`: a `GetCompletedValue` whose answer changed;
+//! - `hle call`: `hle_begin` + `hle_end` around one import call (the loader's trampoline adds its own spill and call on
+//!   top of this; measure that by comparing a traced and an untraced boot, not here): aggregated into the thread's run
+//!   table, then the same for one call site per call (every call a new table entry) and for a blocking-capable import
+//!   (`exact`: two scheduler readings and one event per call);
+//! - `wait + checkpoints`: a recorded wait now also reads the scheduler at both ends and writes a `Sched` event.
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -64,6 +69,23 @@ fn rows(state: &str) {
         let _g = critpath::record_hook(FAM_RECORD_DRAW);
         black_box(1);
     });
+    let fam = critpath::hle_family("hle.bench.dll!Call");
+    // An image covering the sites below, so each new site is a table entry of its own.
+    critpath::register_image(0x1000, 1 << 27, "bench");
+    let mut site = 0x1000u64;
+    per_call("hle call, aggregated", || {
+        let b = critpath::hle_begin(false);
+        critpath::hle_end(fam, black_box(b), 0x1234);
+    });
+    per_call("hle call, every call a new site", || {
+        site = 0x1000 + (site + 1) % (1 << 26);
+        let b = critpath::hle_begin(false);
+        critpath::hle_end(fam, black_box(b), site);
+    });
+    per_call("hle call, exact + schedstat", || {
+        let b = critpath::hle_begin(true);
+        critpath::hle_end(fam, black_box(b), 0x1234);
+    });
     let mut n = 0u64;
     per_call("poll (answer changed)", || {
         n += 1;
@@ -91,6 +113,7 @@ fn main() {
         return;
     }
     assert!(critpath::on(), "the recorder starts");
+    assert_eq!(critpath::hle_mode(), critpath::HleMode::All);
     rows("on (writer thread running)");
     critpath::flush();
 }

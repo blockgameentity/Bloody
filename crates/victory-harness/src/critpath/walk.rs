@@ -18,6 +18,8 @@ pub enum Cat {
     Title,
     /// One of our hook families.
     Hook(u16),
+    /// A call of one of the title's imports (an HLE function): the family names the import.
+    Hle(u16),
     /// Waiting on the GPU, whole (no GPU timeline to split it by).
     GpuWait,
     /// ... while the GPU was busy / idle.
@@ -41,6 +43,11 @@ pub struct FramePath {
     /// `(thread, span family)` -> [wall ns on the path, ns of it whose span carried scheduler accounting, running ns,
     /// runnable ns] over the exact spans on the path (blocked = known - running - runnable).
     pub sched: HashMap<(usize, u16), [u64; 4]>,
+    /// `(thread, site of the wait the stretch followed)` -> [title ns on the path, ns of it with scheduler checkpoints, running
+    /// ns, runnable ns]: the split of the title's own code (outside every hook and import call).
+    pub title: HashMap<(usize, u64), [u64; 4]>,
+    /// `(thread, import family)` -> calls on the path (an apportioned run's calls scaled by the part of it that fell on the path).
+    pub hle_calls: HashMap<(usize, u16), f64>,
     pub jumps: usize,
 }
 
@@ -49,6 +56,8 @@ pub struct Walker<'a> {
     /// Sorted, merged GPU busy intervals in trace ns (empty = no GPU timeline).
     pub gpu_busy: &'a [(u64, u64)],
     pub gpu_wait_families: &'a [u16],
+    /// The families that are HLE imports (their charges are `Cat::Hle`).
+    pub hle_families: &'a [u16],
 }
 
 const MAX_STEPS: usize = 200_000;
@@ -113,17 +122,21 @@ impl Walker<'_> {
         let mut i = pieces.partition_point(|p| p.t1 <= a);
         while pos < b {
             let Some(p) = pieces.get(i).filter(|p| p.t0 < b) else {
-                out.add(th, Cat::Title, pos, b, ctx);
+                self.title(out, th, pos, b, b - pos, ctx);
                 return;
             };
             if p.t0 > pos {
-                out.add(th, Cat::Title, pos, p.t0, ctx);
+                self.title(out, th, pos, p.t0, p.t0 - pos, ctx);
                 pos = p.t0;
             }
             let end = p.t1.min(b);
             if let Some(f) = p.exact {
                 if self.gpu_wait_families.contains(&f) {
                     self.gpu_wait(out, th, pos, end, u64::from(f));
+                } else if self.hle_families.contains(&f) {
+                    out.add(th, Cat::Hle(f), pos, end, u64::from(p.exact_x));
+                    out.add_sched(th, f, end - pos, p.sched);
+                    *out.hle_calls.entry((th, f)).or_default() += 1.0;
                 } else {
                     out.add(th, Cat::Hook(f), pos, end, 0);
                     out.add_sched(th, f, end - pos, p.sched);
@@ -131,17 +144,42 @@ impl Walker<'_> {
             } else {
                 let len = end - pos;
                 let mut used = 0u64;
-                for &(f, share) in &p.mix {
-                    let ns = (len as f64 * share) as u64;
-                    out.add_ns(th, Cat::Hook(f), ns, 0);
+                for m in &p.mix {
+                    let ns = (len as f64 * m.share) as u64;
+                    if self.hle_families.contains(&m.family) {
+                        out.add_ns(th, Cat::Hle(m.family), ns, u64::from(m.x));
+                        *out.hle_calls.entry((th, m.family)).or_default() += m.calls_per_ns * len as f64;
+                    } else {
+                        out.add_ns(th, Cat::Hook(m.family), ns, 0);
+                    }
                     used += ns;
                 }
-                out.add_ns(th, Cat::Title, len - used.min(len), ctx);
+                self.title(out, th, pos, end, len - used.min(len), ctx);
             }
             pos = end;
             i += 1;
         }
     }
+
+    /// Charges `ns` of title code in the stretch `[a, b)` of `th` (the whole stretch, or the part of a stretch the hooks and
+    /// import calls left), and splits it into running / runnable / blocked by the thread's scheduler checkpoints: the stretch's
+    /// own CPU and run-queue time, scaled to the title's share of it.
+    fn title(&self, out: &mut FramePath, th: usize, a: u64, b: u64, ns: u64, ctx: u64) {
+        if ns == 0 {
+            return;
+        }
+        out.add_ns(th, Cat::Title, ns, ctx);
+        let row = out.title.entry((th, ctx)).or_default();
+        row[0] += ns;
+        if let Some((cpu, delay)) = self.model.threads[th].sched_between(a, b) {
+            let share = ns as f64 / b.saturating_sub(a).max(1) as f64;
+            let run = (cpu * share).min(ns as f64);
+            row[1] += ns;
+            row[2] += run as u64;
+            row[3] += (delay * share).min(ns as f64 - run) as u64;
+        }
+    }
+
 
     /// Charges `[a, b)` as waiting for the GPU, split by the GPU timeline when there is one.
     fn gpu_wait(&self, out: &mut FramePath, th: usize, a: u64, b: u64, site: u64) {

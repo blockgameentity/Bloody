@@ -10,6 +10,7 @@ fn class(cat: Cat) -> &'static str {
     match cat {
         Cat::Title => "title",
         Cat::Hook(_) => "hooks",
+        Cat::Hle(_) => "hle",
         Cat::GpuWait | Cat::GpuBusy | Cat::GpuIdle => "GPU-wait",
         Cat::Wake => "wake",
         Cat::Sleep => "sleep",
@@ -18,7 +19,7 @@ fn class(cat: Cat) -> &'static str {
 }
 
 fn thread_less(cat: Cat) -> bool {
-    !matches!(cat, Cat::Title | Cat::Hook(_))
+    !matches!(cat, Cat::Title | Cat::Hook(_) | Cat::Hle(_))
 }
 
 fn ms(ns: f64) -> f64 {
@@ -35,11 +36,11 @@ pub fn site_text(site: u64) -> String {
 }
 
 impl Analysis {
-    fn family(&self, id: u16) -> String {
+    pub(super) fn family(&self, id: u16) -> String {
         self.model.families.get(&id).cloned().unwrap_or_else(|| format!("family-{id}"))
     }
 
-    fn role(&self, th: usize) -> &str {
+    pub(super) fn role(&self, th: usize) -> &str {
         &self.model.threads[th].role
     }
 
@@ -57,6 +58,7 @@ impl Analysis {
                 g.0 += ns as f64;
                 let detail = match cat {
                     Cat::Hook(f) => Some(self.family(f)),
+                    Cat::Hle(f) => Some(self.symbol(f)),
                     Cat::GpuBusy => Some("GPU busy".to_owned()),
                     Cat::GpuIdle => Some("GPU idle".to_owned()),
                     _ => None,
@@ -95,6 +97,7 @@ impl Analysis {
             out.push("perf crit     GPU-wait is not split into busy / idle: no queue timeline with GPU marks (VICTORY_GPU_TIMESTAMPS=1)".to_owned());
         }
         out.extend(self.sched_lines(n));
+        out.extend(self.split_lines(n));
         out.extend(self.top_lines(top, n));
         let (lost, events) = (self.model.lost, self.model.events);
         let jumps = self.frames.iter().map(|f| f.jumps).sum::<usize>() as f64 / n as f64;
@@ -126,6 +129,8 @@ impl Analysis {
             Cat::Title if site == 0 => format!("{role} title (up to the signal or the present)"),
             Cat::Title => format!("{role} title after wait@{}", site_text(site)),
             Cat::Hook(f) => format!("{role} hook {}", self.family(f)),
+            Cat::Hle(f) if site == 0 => format!("{role} hle {}", self.symbol(f)),
+            Cat::Hle(f) => format!("{role} hle {} from {}", self.symbol(f), self.caller_text(site)),
             Cat::GpuWait | Cat::GpuBusy | Cat::GpuIdle => {
                 let what = match cat {
                     Cat::GpuBusy => "GPU busy",
@@ -177,16 +182,16 @@ impl Analysis {
 }
 
 /// One row of the span table: a family's time on the path and how it splits.
-struct SpanRow {
-    name: String,
-    wall: f64,
-    known: f64,
-    run: f64,
-    runnable: f64,
+pub(super) struct SpanRow {
+    pub(super) name: String,
+    pub(super) wall: f64,
+    pub(super) known: f64,
+    pub(super) run: f64,
+    pub(super) runnable: f64,
 }
 
 impl SpanRow {
-    fn text(&self, n: f64) -> String {
+    pub(super) fn text(&self, n: f64) -> String {
         let ms = |v: f64| ms(v / n);
         let blocked = (self.known - self.run - self.runnable).max(0.0);
         if self.known <= 0.0 {
@@ -216,7 +221,7 @@ impl Analysis {
             let mut v: Vec<SpanRow> = fams
                 .iter()
                 .map(|(&id, r)| SpanRow { name: self.family(id), wall: r[0] as f64, known: r[1] as f64, run: r[2] as f64, runnable: r[3] as f64 })
-                .filter(|r| keep(&r.name) && ms(r.wall / n as f64) >= 0.05)
+                .filter(|r| keep(&r.name) && !r.name.starts_with("hle.") && ms(r.wall / n as f64) >= 0.05)
                 .collect();
             v.sort_by(|a, b| b.wall.total_cmp(&a.wall).then_with(|| a.name.cmp(&b.name)));
             v

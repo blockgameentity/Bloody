@@ -82,14 +82,16 @@ fn waits_spans_and_bursts_reach_the_file_and_a_burst_is_cut_before_a_wait() {
     let trace = file::parse(&std::fs::read(&path).unwrap()).unwrap();
     let _ = std::fs::remove_file(&path);
     let th = trace.threads.iter().find(|t| !t.events.is_empty()).unwrap();
-    let kinds: Vec<Kind> = th.events.iter().map(|e| e.kind().unwrap()).collect();
+    // The scheduler checkpoints of the two waits sit beside them: left out here, read in `tests_hle`.
+    let events: Vec<&Event> = th.events.iter().filter(|e| e.kind() != Some(Kind::Sched)).collect();
+    let kinds: Vec<Kind> = events.iter().map(|e| e.kind().unwrap()).collect();
     assert_eq!(kinds, vec![Kind::Wait, Kind::Span, Kind::Wait, Kind::Span, Kind::Present, Kind::Poll], "{kinds:?}");
-    let w = &th.events[0];
+    let w = events[0];
     assert_eq!((w.b, w.x, w.c != 0), (0x1004, 7, true));
     assert_ne!(w.flags & wait_flags::FENCE, 0);
-    let burst = &th.events[1];
+    let burst = events[1];
     assert_eq!((burst.c, burst.flags), (2, span_flags::APPORTION));
-    let timeout = &th.events[2];
+    let timeout = events[2];
     assert_eq!((timeout.x, timeout.c, timeout.e), (NO_THREAD, 0, 258));
     assert!(trace.family_name(FAM_RECORD_OTHER).starts_with("list_record"));
 }

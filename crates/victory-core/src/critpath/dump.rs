@@ -31,10 +31,12 @@ struct Dumper {
     out: std::io::BufWriter<std::fs::File>,
     written: u64,
     families_written: usize,
+    images_written: usize,
 }
 
 pub(super) static RINGS: Mutex<Vec<Registered>> = Mutex::new(Vec::new());
 static FAMILIES: Mutex<Vec<(u16, &'static str)>> = Mutex::new(Vec::new());
+static IMAGE_NAMES: Mutex<Vec<(u64, u64, String)>> = Mutex::new(Vec::new());
 static DUMPER: Mutex<Option<Dumper>> = Mutex::new(None);
 
 /// Starts recording into `path`. False when the file cannot be made.
@@ -48,7 +50,7 @@ pub(super) fn start(path: PathBuf, signals: bool) -> bool {
         return false;
     }
     FAMILIES.lock().extend(OWN_FAMILIES);
-    *DUMPER.lock() = Some(Dumper { out, written: 16, families_written: 0 });
+    *DUMPER.lock() = Some(Dumper { out, written: 16, families_written: 0, images_written: 0 });
     SIGNALS.store(u8::from(signals), Relaxed);
     STATE.store(2, Relaxed);
     let spawned = std::thread::Builder::new().name("critpath-dump".into()).spawn(|| {
@@ -74,6 +76,21 @@ pub fn register_family(id: u16, name: &'static str) {
     }
 }
 
+/// Names a loaded image (`[base, base + size)`) for the trace: call sites of HLE imports are packed as an offset in
+/// the registered image that holds them (`event::pack_site`); the first image registered should be the title's.
+pub fn register_image(base: u64, size: u64, name: &str) {
+    if !on() {
+        return;
+    }
+    let mut images = IMAGE_NAMES.lock();
+    if images.iter().any(|(b, _, _)| *b == base) {
+        return;
+    }
+    if super::hle::add_image(base, size).is_some() {
+        images.push((base, size, name.to_owned()));
+    }
+}
+
 /// Appends every ring's new events to the file (the writer thread's tick; also callable at exit).
 pub fn flush() {
     let mut dumper = DUMPER.lock();
@@ -88,6 +105,13 @@ pub fn flush() {
             let _ = file::write_family(&mut buf, *id, name);
         }
         d.families_written = families.len();
+    }
+    {
+        let images = IMAGE_NAMES.lock();
+        for (i, (base, size, name)) in images.iter().enumerate().skip(d.images_written) {
+            let _ = file::write_image(&mut buf, i as u16, *base, *size, name);
+        }
+        d.images_written = images.len();
     }
     for reg in RINGS.lock().iter_mut() {
         if !reg.named {

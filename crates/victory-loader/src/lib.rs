@@ -34,6 +34,7 @@ pub mod symbol;
 pub mod thunks;
 pub mod trace;
 mod trace_args;
+mod trace_crit;
 
 pub use crash_log::{log_crash, log_crashes_to, note_title_output};
 /// The Linux platform half's surface, at the same names the Windows half
