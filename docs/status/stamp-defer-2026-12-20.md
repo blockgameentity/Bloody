@@ -134,3 +134,16 @@ scripts/gpu ./target/release/victory-soak --window --ab-live 'plain,VICTORY_STAM
 ```
 Read `stamp_defer.{run_us/run (want < 8 us), join_waits, join_wait_us (< 1 ms/frame), join_stolen, join_list, join_global (want ~0), join_at_issue}`,
 `t.table_stamp.stamp-defer-*` p50/mean/max, `perf host`, the submit thread's `execute` ms/frame and GPU busy %; lit % unchanged.
+
+## w196-w198 live (2026-12-20, single loads, not A/Bs)
+
+- **w196** (`STAMP_DEFER=1 SUBMIT_ASYNC=1 PRESENT_DEFER=1`): 10.3 fps, GPU busy 57%. **Void:** the SPIR-V cache of
+  translator `fcdbb4bf` held 2231 of ~3070 entries (an emitter change at 12:15 was never warmed); `pipeline-warm-0` translated
+  at 92% of a core for the whole run, and w194/w195 had the same. Now flagged by the report (`cache  NOT WARM`).
+- **w197** (same switches, warm cache): 7.84 fps, GPU busy 50%. E cores 96% busy (other users' builds moved there by
+  `scripts/quiet-host` + the pool), deferred jobs 36 us each (`run_us/run`), join wait 11.6 s. Deferral pinned to E cores
+  cannot work on a host whose E cores carry other compiles; it stays off.
+- **w198** (plain defaults, warm cache, clean baseline): **10.9 fps, frame 93.8 ms, GPU 51 ms, busy 56%**; table_stamp
+  8.8 us/call inline (49.9 ms/frame over 5 job threads). Idle 39 ms/frame = title 17.5 + our path 21.1 (submissions held by
+  in-list label waits, released by a CPU poll then the release worker: 8597 holds, all `resolved_by_cpu`,
+  `label_points` 0) + presents waiting behind held work 15.4 ms/frame. Next: label holds released at the writer's issue.
