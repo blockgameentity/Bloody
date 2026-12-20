@@ -229,14 +229,12 @@ impl CommandBuffer<'_> {
     /// when the bound one has a sibling (`crate::wg_fold`); a bind starts on the base.
     pub(crate) fn use_folded(&self, folded: bool) {
         let Some(mut bound) = self.fold.get() else { return };
-        if bound.on_folded == folded {
-            return;
+        // `Bound::want`: nothing when that pipeline is bound; else its handle (also when the title's bind was left
+        // for this dispatch, `VICTORY_FOLD_LAZY_BIND`).
+        if let Some(pipeline) = bound.want(folded) {
+            // SAFETY: recording is open outside a pass; both pipelines were made on this layout.
+            unsafe { self.device().cmd_bind_pipeline(self.raw(), vk::PipelineBindPoint::COMPUTE, pipeline) };
         }
-        let pipeline = if folded { bound.binding.folded } else { bound.base };
-        // SAFETY: recording is open outside a pass with a compute pipeline bound; both pipelines
-        // were made on this layout.
-        unsafe { self.device().cmd_bind_pipeline(self.raw(), vk::PipelineBindPoint::COMPUTE, pipeline) };
-        bound.on_folded = folded;
         self.fold.set(Some(bound));
     }
 

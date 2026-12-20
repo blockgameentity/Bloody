@@ -714,12 +714,19 @@ impl CommandBuffer<'_> {
         self.compute_pipeline.set(c);
         if bind_point == vk::PipelineBindPoint::COMPUTE {
             self.heap_compute.set(pipeline != vk::Pipeline::null() && crate::desc_heap::pipeline::is_heap(pipeline));
+            // `VICTORY_FOLD_LAZY_BIND`: a pipeline with a folded sibling is bound by its dispatch (`use_folded`),
+            // which names the pipeline it runs; the title's bind would be replaced at once. Not for a heap
+            // pipeline (its block goes by push data at the bind).
+            let lazy = crate::wg_fold::lazy_bind_enabled() && !self.heap_compute.get();
             self.fold.set(
                 (pipeline != vk::Pipeline::null() && layout != vk::PipelineLayout::null())
                     .then(|| crate::wg_fold::lookup(pipeline))
                     .flatten()
-                    .map(|binding| crate::wg_fold::Bound { binding, base: pipeline, layout, on_folded: false }),
+                    .map(|binding| crate::wg_fold::Bound::at_bind(binding, pipeline, layout, lazy)),
             );
+            if self.fold.get().is_some_and(|b| b.deferred) {
+                return;
+            }
         }
         if pipeline == vk::Pipeline::null() {
             super::null_bind::bound(bind_point);

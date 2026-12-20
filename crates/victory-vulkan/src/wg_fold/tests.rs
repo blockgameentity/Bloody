@@ -338,3 +338,106 @@ fn the_lane_id_builtins_are_read_in_a_subgroup_fold_only() {
 fn the_size_cap_follows_the_default() {
     assert_eq!(max_spirv_bytes(), MAX_SPIRV_BYTES);
 }
+
+mod lazy_bind {
+    use ash::vk::{self, Handle};
+
+    use super::super::{Binding, Bound};
+
+    const BASE: u64 = 0x10;
+    const FOLDED: u64 = 0x20;
+
+    fn binding() -> Binding {
+        Binding { indirect: false, k: 2, folded: vk::Pipeline::from_raw(FOLDED) }
+    }
+
+    /// A command buffer's compute state, as `bind_pipeline` / `use_folded` / `dispatch` drive it.
+    struct Sim {
+        bound: Option<Bound>,
+        gpu: u64,
+        binds: u32,
+        lazy: bool,
+    }
+
+    impl Sim {
+        fn new(lazy: bool) -> Self {
+            Self { bound: None, gpu: 0, binds: 0, lazy }
+        }
+
+        /// The title's `SetPipelineState` of the base pipeline.
+        fn title_bind(&mut self) {
+            self.bound = Some(Bound::at_bind(binding(), vk::Pipeline::from_raw(BASE), vk::PipelineLayout::null(), self.lazy));
+            if !self.lazy {
+                self.gpu = BASE;
+                self.binds += 1;
+            }
+        }
+
+        /// A dispatch: the folded sibling when `folded`, else the base. Returns the pipeline the GPU runs.
+        fn dispatch(&mut self, folded: bool) -> u64 {
+            let mut b = self.bound.expect("a pipeline");
+            if let Some(p) = b.want(folded) {
+                self.gpu = p.as_raw();
+                self.binds += 1;
+            }
+            self.bound = Some(b);
+            self.gpu
+        }
+    }
+
+    #[test]
+    fn a_dispatch_runs_the_pipeline_it_names_whether_the_bind_was_recorded_or_left() {
+        for lazy in [false, true] {
+            let mut s = Sim::new(lazy);
+            s.title_bind();
+            assert_eq!(s.dispatch(true), FOLDED, "lazy={lazy}");
+            assert_eq!(s.dispatch(true), FOLDED, "a second folded dispatch needs no bind");
+            assert_eq!(s.dispatch(false), BASE, "an unfolded dispatch (X below K) goes back to the base");
+            assert_eq!(s.dispatch(true), FOLDED);
+            s.title_bind();
+            assert_eq!(s.dispatch(false), BASE, "a fresh title bind starts on the base");
+        }
+    }
+
+    #[test]
+    fn lazy_records_one_bind_per_folded_dispatch_where_eager_records_two() {
+        let (mut eager, mut lazy) = (Sim::new(false), Sim::new(true));
+        for _ in 0..10 {
+            for s in [&mut eager, &mut lazy] {
+                s.title_bind();
+                assert_eq!(s.dispatch(true), FOLDED);
+            }
+        }
+        assert_eq!((eager.binds, lazy.binds), (20, 10));
+    }
+
+    #[test]
+    fn lazy_never_binds_a_pipeline_that_does_not_run_and_never_more_than_eager() {
+        // title binds the base again before every dispatch of a mixed run
+        let (mut eager, mut lazy) = (Sim::new(false), Sim::new(true));
+        let wants = [true, false, true, true, false, false, true];
+        for &w in &wants {
+            for s in [&mut eager, &mut lazy] {
+                s.title_bind();
+                assert_eq!(s.dispatch(w), if w { FOLDED } else { BASE });
+            }
+        }
+        assert!(lazy.binds <= eager.binds, "{} vs {}", lazy.binds, eager.binds);
+        assert_eq!(lazy.binds, wants.len() as u32, "exactly one bind per dispatch");
+    }
+
+    #[test]
+    fn a_dispatch_on_the_base_right_after_a_lazy_bind_binds_it_once() {
+        let mut s = Sim::new(true);
+        s.title_bind();
+        assert_eq!((s.dispatch(false), s.binds), (BASE, 1));
+        assert_eq!((s.dispatch(false), s.binds), (BASE, 1), "and not again");
+    }
+
+    #[test]
+    fn at_bind_starts_on_the_base_not_deferred_unless_asked() {
+        let b = Bound::at_bind(binding(), vk::Pipeline::from_raw(BASE), vk::PipelineLayout::null(), false);
+        assert_eq!((b.on_folded, b.deferred), (false, false));
+        assert!(Bound::at_bind(binding(), vk::Pipeline::from_raw(BASE), vk::PipelineLayout::null(), true).deferred);
+    }
+}
