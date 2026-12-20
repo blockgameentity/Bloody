@@ -35,6 +35,7 @@ mod spv_intern;
 mod held;
 mod fence_serial;
 mod fence_async;
+mod mono;
 mod overlap;
 mod buffer_dump;
 mod gpu_time;

@@ -415,6 +415,12 @@ pub fn fields() -> Vec<(String, u64)> {
     for (name, n) in crate::fence::counts() {
         out.push((format!("fence.{name}"), n));
     }
+    for (name, n) in crate::fence::latency_counts() {
+        out.push((format!("fence.{name}"), n));
+    }
+    for (name, n) in crate::fence_async::timing() {
+        out.push((format!("fence_async.{name}"), n));
+    }
     for (name, n) in crate::record::xqueue::counts() {
         out.push((format!("xqueue.{name}"), n));
     }

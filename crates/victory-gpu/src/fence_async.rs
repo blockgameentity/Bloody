@@ -56,6 +56,38 @@ struct Due {
     /// Bottom-of-pipe writes of a submission (`fence` is 0 then): done in
     /// order with the fences once the GPU has passed it.
     writes: Vec<(u64, Written, usize)>,
+    /// `crate::mono::ns` when it was queued (0 until [`push`]).
+    pushed_ns: u64,
+}
+
+/// How the worker told what it held (`fence_async.*` in `counters-*.json`): `queue_us` = pushed to
+/// picked up (the FIFO, and the GPU waits of the dues ahead), `late_n`/`late_us` = dues whose GPU work
+/// was already done when the worker got to them (their wait is the FIFO's alone: an upper bound of how
+/// late the title was told), `wait_us` = the worker blocked on the GPU timeline (not a latency),
+/// `told_us` = set the fence / wrote the labels (events set, held queues kicked), `told_max_us`.
+static TIMING: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+const T_QUEUE_US: usize = 0;
+const T_QUEUE_MAX: usize = 1;
+const T_LATE_N: usize = 2;
+const T_LATE_US: usize = 3;
+const T_WAIT_US: usize = 4;
+const T_TOLD_US: usize = 5;
+const T_TOLD_MAX: usize = 6;
+const T_TOLD_N: usize = 7;
+
+/// `(name, value)` of the timing counters (`fence_async.*`).
+pub(crate) fn timing() -> Vec<(&'static str, u64)> {
+    let t = |i: usize| TIMING[i].load(Relaxed);
+    vec![
+        ("told_n", t(T_TOLD_N)),
+        ("queue_us", t(T_QUEUE_US)),
+        ("queue_max_us", t(T_QUEUE_MAX)),
+        ("late_n", t(T_LATE_N)),
+        ("late_us", t(T_LATE_US)),
+        ("wait_us", t(T_WAIT_US)),
+        ("told_us", t(T_TOLD_US)),
+        ("told_max_us", t(T_TOLD_MAX)),
+    ]
 }
 
 static QUEUE: Mutex<VecDeque<Due>> = Mutex::new(VecDeque::new());
@@ -73,7 +105,8 @@ pub(crate) fn tell_at_once(complete: bool, outstanding: u64) -> bool {
     complete && outstanding == 0
 }
 
-fn push(due: Due) {
+fn push(mut due: Due) {
+    due.pushed_ns = crate::mono::ns();
     let mut q = QUEUE.lock();
     OUTSTANDING.fetch_add(1, Relaxed);
     q.push_back(due);
@@ -116,7 +149,7 @@ pub(crate) fn defer_point(fence: usize, value: u64, point: [u64; 2]) -> bool {
         return false;
     }
     start_worker();
-    push(Due { fence, value, graphics, compute, writes: Vec::new() });
+    push(Due { fence, value, graphics, compute, writes: Vec::new(), pushed_ns: 0 });
     let n = DEFERRED.fetch_add(1, Relaxed) + 1;
     if n.is_power_of_two() && n >= 64 {
         tracing::info!(deferred = n, at_once = AT_ONCE.load(Relaxed), "fence async: signals told after the GPU so far");
@@ -144,16 +177,31 @@ fn worker() {
             q.pop_front()
         };
         let Some(due) = due else { continue };
+        let picked = crate::mono::ns();
+        let queued_us = picked.saturating_sub(due.pushed_ns) / 1000;
+        TIMING[T_QUEUE_US].fetch_add(queued_us, Relaxed);
+        TIMING[T_QUEUE_MAX].fetch_max(queued_us, Relaxed);
         if let Some(shared) = crate::record::shared_if_open() {
+            let done = |lane, v: u64| v == 0 || shared.completed_for(lane).is_none_or(|c| c >= v);
+            if done(QueueLane::Graphics, due.graphics) && done(QueueLane::Compute, due.compute) {
+                TIMING[T_LATE_N].fetch_add(1, Relaxed);
+                TIMING[T_LATE_US].fetch_add(queued_us, Relaxed);
+            }
             // A lost device or an absent lane returns at once (the value is
             // then told anyway, as a lost device advances every fence).
             shared.wait_lane_value(QueueLane::Graphics, due.graphics);
             shared.wait_lane_value(QueueLane::Compute, due.compute);
         }
+        let waited = crate::mono::ns();
+        TIMING[T_WAIT_US].fetch_add(waited.saturating_sub(picked) / 1000, Relaxed);
         if due.writes.is_empty() {
             crate::fence::set_if_live(due.fence, due.value);
         }
         write_now(due.writes);
+        let told_us = crate::mono::ns().saturating_sub(waited) / 1000;
+        TIMING[T_TOLD_N].fetch_add(1, Relaxed);
+        TIMING[T_TOLD_US].fetch_add(told_us, Relaxed);
+        TIMING[T_TOLD_MAX].fetch_max(told_us, Relaxed);
         OUTSTANDING.fetch_sub(1, Relaxed);
     }
 }
@@ -200,7 +248,7 @@ pub(crate) fn write_after([graphics, compute]: [u64; 2], writes: Vec<(u64, Writt
         return;
     }
     start_worker();
-    push(Due { fence: 0, value: 0, graphics, compute, writes });
+    push(Due { fence: 0, value: 0, graphics, compute, writes, pushed_ns: 0 });
 }
 
 /// Label values the lane was given a write of and the title is not told yet, by address: the GPU's
@@ -283,7 +331,7 @@ mod tests {
 
     #[test]
     fn a_write_due_carries_its_writes_and_no_fence() {
-        let d = Due { fence: 0, value: 0, graphics: 3, compute: 0, writes: vec![(8, Written::Value(1), 4)] };
+        let d = Due { fence: 0, value: 0, graphics: 3, compute: 0, writes: vec![(8, Written::Value(1), 4)], pushed_ns: 0 };
         assert!(d.fence == 0 && !d.writes.is_empty());
     }
 

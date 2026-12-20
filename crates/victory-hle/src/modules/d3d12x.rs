@@ -29,6 +29,7 @@ extern "win64" fn create_device(
         // `SetEventOnCompletion` has to reach the runtime's own `SetEvent`,
         // or the waiter it registered is never woken.
         victory_gpu::fence::use_event_setter(set_host_event);
+        victory_gpu::fence::use_site_probe(crate::linux::w32_synch::title_call_site);
     }
     device::create(adapter, parameters, iid, out)
 }

@@ -55,6 +55,34 @@ static ASYNC_RUNS: AtomicU64 = AtomicU64::new(0);
 static LABEL_POINTS: AtomicU64 = AtomicU64::new(0);
 static LABEL_RELEASED: AtomicU64 = AtomicU64::new(0);
 static LABEL_JOINED: AtomicU64 = AtomicU64::new(0);
+/// Holds the 1 ms poll ended (the fence moved with no call or label write telling us), and their age.
+static POLL_RESOLVED: AtomicU64 = AtomicU64::new(0);
+static POLL_AGE_US: AtomicU64 = AtomicU64::new(0);
+/// A hold ended at this `mono::ns` and no worker has picked the released work up yet (0 = none); the
+/// worker's pick-up delay is the lag between a hold ending and the held submission being issued.
+static RELEASE_AT: AtomicU64 = AtomicU64::new(0);
+static RELEASE_N: AtomicU64 = AtomicU64::new(0);
+static RELEASE_LAG_US: AtomicU64 = AtomicU64::new(0);
+static RELEASE_LAG_MAX_US: AtomicU64 = AtomicU64::new(0);
+/// Time a present spent waiting for its queue's backlog (`present`).
+static PRESENT_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static PRESENT_WAIT_MAX_US: AtomicU64 = AtomicU64::new(0);
+
+/// A hold ended just now: the release worker's pick-up delay starts.
+fn released_now() {
+    let _ = RELEASE_AT.compare_exchange(0, crate::mono::ns(), Relaxed, Relaxed);
+}
+
+/// The release worker picked work up: the delay since a hold ended, once per ending.
+fn picked_up() {
+    let at = RELEASE_AT.swap(0, Relaxed);
+    if at != 0 {
+        let us = crate::mono::ns().saturating_sub(at) / 1000;
+        RELEASE_N.fetch_add(1, Relaxed);
+        RELEASE_LAG_US.fetch_add(us, Relaxed);
+        RELEASE_LAG_MAX_US.fetch_max(us, Relaxed);
+    }
+}
 static STATS: Mutex<Stats> = Mutex::new(Stats {
     signals: 0,
     waits: 0,
@@ -128,6 +156,7 @@ impl<P: Send + 'static> Live<P> {
         LABEL_POINTS.fetch_add(1, Relaxed);
         LABEL_RELEASED.fetch_add(released, Relaxed);
         if released > 0 {
+            released_now();
             self.kick(&st);
         }
     }
@@ -246,6 +275,7 @@ impl<P: Send + 'static> Live<P> {
         }
         let mut st = self.state.lock();
         if st.model.cpu_reached(fence, value) > 0 {
+            released_now();
             self.kick(&st);
         }
     }
@@ -258,12 +288,16 @@ impl<P: Send + 'static> Live<P> {
         if st.model.busy(queue) {
             PRESENT_WAITS.fetch_add(1, Relaxed);
             let deadline = Instant::now() + present_wait();
+            let began = Instant::now();
             while st.model.busy(queue) {
                 if self.drained.wait_until(&mut st, deadline).timed_out() {
                     PRESENT_TIMEOUTS.fetch_add(1, Relaxed);
                     break;
                 }
             }
+            let us = began.elapsed().as_micros() as u64;
+            PRESENT_WAIT_US.fetch_add(us, Relaxed);
+            PRESENT_WAIT_MAX_US.fetch_max(us, Relaxed);
         }
         let pos = st.model.pos(queue);
         st.model.wait_needed(QueueLane::Graphics, pos)
@@ -314,6 +348,7 @@ impl<P: Send + 'static> Live<P> {
                 loop {
                     if let Some(n) = st.model.next() {
                         self.publish(&st);
+                        picked_up();
                         break n;
                     }
                     self.drained.notify_all();
@@ -349,7 +384,11 @@ impl<P: Send + 'static> Live<P> {
             MAX_HOLD_US.fetch_max(age.as_micros() as u64, Relaxed);
             match cur {
                 Some(c) if c >= v => {
-                    st.model.cpu_reached(f, c);
+                    if st.model.cpu_reached(f, c) > 0 {
+                        POLL_RESOLVED.fetch_add(1, Relaxed);
+                        POLL_AGE_US.fetch_add(age.as_micros() as u64, Relaxed);
+                        released_now();
+                    }
                 }
                 None => {
                     st.model.force_release(q);
@@ -424,6 +463,13 @@ pub fn counts() -> Vec<(&'static str, u64)> {
         ("label_points", LABEL_POINTS.load(Relaxed)),
         ("label_released", LABEL_RELEASED.load(Relaxed)),
         ("label_joined", LABEL_JOINED.load(Relaxed)),
+        ("poll_resolved", POLL_RESOLVED.load(Relaxed)),
+        ("poll_resolved_age_us", POLL_AGE_US.load(Relaxed)),
+        ("release_n", RELEASE_N.load(Relaxed)),
+        ("release_lag_us", RELEASE_LAG_US.load(Relaxed)),
+        ("release_lag_max_us", RELEASE_LAG_MAX_US.load(Relaxed)),
+        ("present_wait_us", PRESENT_WAIT_US.load(Relaxed)),
+        ("present_wait_max_us", PRESENT_WAIT_MAX_US.load(Relaxed)),
     ]
 }
 

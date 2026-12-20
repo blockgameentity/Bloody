@@ -10,7 +10,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
+mod latency;
 mod wake;
+
+pub use latency::use_site_probe;
+pub(crate) use latency::counts as latency_counts;
 
 pub(crate) const FENCE_IIDS: [Iid; 5] = [
     guid(
@@ -43,6 +47,11 @@ struct Fence {
     /// The highest value a queue `Signal` named for it (told or not yet): `GetCompletedValue`
     /// below it is a poll that saw the GPU behind.
     signalled: AtomicU64,
+    /// Monotonic ns (`crate::mono`) of the last move of the value (`set`, a list's write), and of the
+    /// first `GetCompletedValue` that saw it behind the highest signalled value since (0 = none):
+    /// the pair measures how long after being told the title looked (`poll_seen_*`).
+    told_ns: AtomicU64,
+    behind_ns: AtomicU64,
 }
 
 /// Title events registered with a value the fence had not reached (`SetEventOnCompletion`), the
@@ -111,6 +120,8 @@ pub(crate) extern "win64" fn create(
         flags,
         waiters: Mutex::new(Vec::new()),
         signalled: AtomicU64::new(initial),
+        told_ns: AtomicU64::new(0),
+        behind_ns: AtomicU64::new(0),
     });
     LIVE.lock()
         .insert((&raw const fence.value) as usize, &raw const *fence as usize);
@@ -173,9 +184,12 @@ pub(crate) extern "win64" fn completed(this: This) -> u64 {
 extern "win64" fn completed_called(this: This) -> u64 {
     let value = completed(this);
     POLLS.fetch_add(1, Ordering::Relaxed);
-    if value < fence(this).signalled.load(Ordering::Relaxed) {
+    let f = fence(this);
+    let behind = value < f.signalled.load(Ordering::Relaxed);
+    if behind {
         POLLS_BEHIND.fetch_add(1, Ordering::Relaxed);
     }
+    latency::polled(&f.told_ns, &f.behind_ns, behind);
     value
 }
 extern "win64" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
@@ -236,6 +250,7 @@ pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock();
     fence.value.store(value, Ordering::Release);
+    fence.told_ns.store(crate::mono::ns(), Ordering::Release);
     waiters.retain(|&(wanted, event, since)| {
         let reached = wanted <= value;
         if reached {
@@ -301,6 +316,7 @@ pub(crate) fn written(at: usize, bytes: usize) {
     let fence = unsafe { &*(fence as *const Fence) };
     let mut waiters = fence.waiters.lock();
     let value = fence.value.load(Ordering::Acquire);
+    fence.told_ns.store(crate::mono::ns(), Ordering::Release);
     waiters.retain(|&(wanted, event, since)| {
         let reached = wanted <= value;
         if reached {

@@ -23,8 +23,9 @@ use std::path::{Path, PathBuf};
 mod anatomy;
 pub mod head;
 /// Sets the ring line of `queue` from the run's `counters-*.json`.
-pub fn attach_ring(queue: Option<&mut QueueCost>, counters: &Path) {
+pub fn attach_ring(queue: Option<&mut QueueCost>, counters: &Path, steady_fps: Option<f64>) {
     if let Some(q) = queue {
+        q.waits = waits::lines(&std::fs::read_to_string(counters).unwrap_or_default(), steady_fps);
         q.ring = ring::line(&std::fs::read_to_string(counters).unwrap_or_default());
     }
 }
@@ -33,6 +34,7 @@ pub mod issue;
 mod lock;
 mod overlap;
 mod ring;
+mod waits;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct QueueCost {
@@ -81,6 +83,8 @@ pub struct QueueCost {
     pub issue_split: Option<issue::IssueSplit>,
     /// The `ring.*` counters read as one line ([`ring`]), set by the caller that has the counters file.
     pub ring: Option<String>,
+    /// The `perf waits` and `perf publish` lines (`waits`), from the run's counters.
+    pub waits: Vec<String>,
 }
 
 /// The file for a counters path (same rule as the child's).
@@ -314,6 +318,7 @@ impl QueueCost {
         }
         if self.with_gpu == 0 {
             out.push("perf queue    no GPU marks (run with VICTORY_GPU_TIMESTAMPS=1 for gaps between submissions)".to_owned());
+            out.extend(self.waits.clone());
             return out;
         }
         out.push(format!(
@@ -347,6 +352,7 @@ impl QueueCost {
             out.push(line);
         }
         out.extend(self.ring.clone());
+        out.extend(self.waits.clone());
         let c = &self.compute;
         if c.submits > 0 {
             out.push(format!(

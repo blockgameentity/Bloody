@@ -36,6 +36,7 @@ use crate::{HleModule, hle_export};
 
 mod diag;
 mod multi;
+mod sites;
 
 /// Tells `WaitForMultipleObjects` waiters that an object changed.
 #[inline]
@@ -154,6 +155,12 @@ struct State {
     /// signalled and a wait whose signaller stopped are different bugs.
     signals: u32,
     last_by: String,
+    /// Threads blocked in a wait on this object, and the stamp of the last signal that met one
+    /// (`sites`): monotonic ns, the signaller's title call site and thread.
+    waiters: u32,
+    signal_ns: u64,
+    signal_site: u32,
+    signal_thread: u16,
 }
 
 struct Waitable {
@@ -175,6 +182,10 @@ impl Waitable {
                 made_in: String::new(),
                 signals: 0,
                 last_by: String::new(),
+                waiters: 0,
+                signal_ns: 0,
+                signal_site: 0,
+                signal_thread: 0,
             }),
             changed: Condvar::new(),
         }
@@ -194,6 +205,10 @@ impl Waitable {
                 made_in: String::new(),
                 signals: 0,
                 last_by: String::new(),
+                waiters: 0,
+                signal_ns: 0,
+                signal_site: 0,
+                signal_thread: 0,
             }),
             changed: Condvar::new(),
         }
@@ -212,6 +227,10 @@ impl Waitable {
                 made_in: String::new(),
                 signals: 0,
                 last_by: String::new(),
+                waiters: 0,
+                signal_ns: 0,
+                signal_site: 0,
+                signal_thread: 0,
             }),
             changed: Condvar::new(),
         }
@@ -295,10 +314,22 @@ fn wait_trace_enabled() -> bool {
     })
 }
 
+/// A signal that meets a blocked waiter leaves its time, call site and thread on the object, so the
+/// waiter can say who woke it and how long the wake took (`sites`).
+#[inline]
+fn stamp_for_waiters(state: &mut State) {
+    if state.waiters > 0 && sites::on() {
+        state.signal_ns = sites::now_ns();
+        state.signal_site = sites::call_site();
+        state.signal_thread = sites::thread_slot();
+    }
+}
+
 /// Counts a signal and, when wait tracing is active, remembers who sent it.
 #[inline]
 fn note_signal(state: &mut State) {
     state.signals = state.signals.saturating_add(1);
+    stamp_for_waiters(state);
     if wait_trace_enabled() {
         state.last_by.clear();
         state
@@ -429,6 +460,17 @@ fn wait_one(handle: usize, milliseconds: u32) -> u32 {
     let trace = wait_trace_enabled();
     let began = trace.then(Instant::now);
     let mut said = false;
+    // The wait graph (`sites`): this wait's title call site and start, and a count the signallers see.
+    let measured = sites::on().then(|| (sites::call_site(), sites::now_ns()));
+    state.waiters += 1;
+    let finish = |mut state: parking_lot::MutexGuard<'_, State>, timed_out: bool| {
+        state.waiters -= 1;
+        let signal = (state.signal_ns, state.signal_site, state.signal_thread);
+        drop(state);
+        if let Some((site, began_ns)) = measured {
+            sites::record(site, began_ns, sites::now_ns(), signal, timed_out);
+        }
+    };
     loop {
         if let Some(began) = began
             && !said
@@ -450,6 +492,7 @@ fn wait_one(handle: usize, milliseconds: u32) -> u32 {
             }
             Some(ref deadline) => {
                 let Some(left) = deadline.left() else {
+                    finish(state, true);
                     return WAIT_TIMEOUT;
                 };
                 object.changed.wait_for(&mut state, left.min(WAIT_SLICE));
@@ -459,6 +502,7 @@ fn wait_one(handle: usize, milliseconds: u32) -> u32 {
             if Waitable::toggles(&state) {
                 Waitable::take(&mut state);
             }
+            finish(state, false);
             return WAIT_OBJECT_0;
         }
     }
@@ -578,6 +622,7 @@ pub extern "win64" fn ReleaseMutex(handle: usize) -> i32 {
     state.recursion = state.recursion.saturating_sub(1);
     if state.recursion == 0 {
         state.owner = 0;
+        stamp_for_waiters(&mut state);
         object.changed.notify_one();
         wake_multi();
     }
@@ -929,6 +974,14 @@ pub(crate) fn module() -> HleModule {
         ],
     }
 }
+/// The title call site (offset into its image) of the hook running now, for `victory-gpu`'s fence
+/// poll counters (`fence::use_site_probe`); 0 when unknown or `VICTORY_WAIT_SITES=0`.
+pub fn title_call_site() -> u32 {
+    if sites::on() { sites::call_site() } else { 0 }
+}
+
+#[cfg(test)]
+mod sites_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1195,3 +1248,4 @@ mod tests {
         assert_eq!(WaitForMultipleObjects(1, one.as_ptr(), 0, 10), WAIT_TIMEOUT);
     }
 }
+

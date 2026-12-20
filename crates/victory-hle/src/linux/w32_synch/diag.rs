@@ -151,7 +151,7 @@ fn stack_top() -> usize {
 
 /// Whether the bytes before `ret` are a call: `E8 rel32`, or `FF /2` with a
 /// register or a memory operand of up to 6 more bytes.
-fn after_call(ret: usize) -> bool {
+pub(super) fn after_call(ret: usize) -> bool {
     // SAFETY: `ret` is inside a loaded image (the caller checked), so the 8
     // bytes before it are mapped.
     let before = unsafe { std::ptr::read_unaligned((ret - 8) as *const u64) };
