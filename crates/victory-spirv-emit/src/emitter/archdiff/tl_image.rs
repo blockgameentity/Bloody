@@ -48,6 +48,11 @@ pub(super) fn e5b9g9r9(w: u32) -> [f32; 3] {
     [(w & 0x1ff) as f32 * scale, (w >> 9 & 0x1ff) as f32 * scale, (w >> 18 & 0x1ff) as f32 * scale]
 }
 
+/// `ARCHDIFF_TL_STENCIL=<n>`: the stencil every texel of a depth-stencil image answers on a stencil view.
+fn stencil_env() -> u32 {
+    std::env::var("ARCHDIFF_TL_STENCIL").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
 fn half(h: u16) -> f32 {
     super::native_typed::half_to_f32(h)
 }
@@ -66,7 +71,7 @@ impl Img {
     fn bpp(&self) -> Option<usize> {
         Some(match self.vkfmt {
             9 | 13 => 1,
-            16 | 70 | 76 => 2,
+            16 | 70 | 74 | 76 => 2,
             37 | 41 | 43 | 44 | 50 | 64 | 83 | 98 | 100 | 129 | 130 => 4,
             97 | 101 => 8,
             109 => 16,
@@ -102,7 +107,11 @@ impl Img {
             (98, _) => [w32(0), 0, 0, 1],
             (101, _) => [w32(0), w32(1), 0, 1],
             (83, _) => [f(half(w32(0) as u16)), f(half((w32(0) >> 16) as u16)), 0, one],
+            // The stencil view (`X32_TYPELESS_G8X24_UINT`, G): the dump holds the depth aspect only, so every
+            // texel's stencil is `ARCHDIFF_TL_STENCIL` (default 0; the hair program reads bits 0-3 of it).
+            (130, 22) => [0, stencil_env(), 0, 1],
             (130, _) => [w32(0), 0, 0, one],
+            (74, _) => [u32::from(u16::from_le_bytes([b[0], b[1]])), 0, 0, 1],
             (129, _) => [f((w32(0) & 0xff_ffff) as f32 / 16_777_215.0), 0, 0, one],
             (37 | 43, _) => [unorm8(b[0]), unorm8(b[1]), unorm8(b[2]), f(f32::from(b[3]) / 255.0)],
             (44 | 50, _) => [unorm8(b[2]), unorm8(b[1]), unorm8(b[0]), f(f32::from(b[3]) / 255.0)],
@@ -137,25 +146,85 @@ impl Native<'_> {
         if self.wave.exec >> self.lane & 1 == 0 {
             return Ok(true);
         }
-        // `ARCHDIFF_TL_GRID=<layer 0>:<other layers>` (hex u32 words; `<layer 0>:<layer>:<mask>` = only that layer): the light-cluster 3D grid (t1+0x140), which
+        // `ARCHDIFF_TL_GRID=<layer 0>:<other layers>` (hex u32 words; `<layer 0>:<layer>:<mask>` = only that layer; `dump:` forms below): the light-cluster 3D grid (t1+0x140), which
         // no dump holds yet, as one value for every cell: layer 0 = `min | max << 16` of the cell's mask layers
         // (`-1` = no lights), layer z >= 1 = the mask of lights (bit b of layer z = light (z - 1) * 32 + b).
+        // `dump:<mask>` (or `dump:<layer>:<mask>`): layer 0 is the dumped slice 0 of this very image (the cell's own
+        // `min | max << 16`, what `img_dump` copies of a 3D image), the other layers are the mask.
         if *dim & 7 == 2 && name.starts_with("image_load") && let Ok(spec) = std::env::var("ARCHDIFF_TL_GRID") {
-            let words: Vec<u32> = spec.split(':').filter_map(|w| u32::from_str_radix(w.trim().trim_start_matches("0x"), 16).ok()).collect();
-            if let Some((first, zsel, rest)) = match words[..] { [f, r] => Some((f, None, r)), [f, z, r] => Some((f, Some(z), r)), _ => None } {
-                let z = match addr.as_slice() {
-                    [Operand::Vector { reg: r, .. }] => self.read(&Operand::Vector { reg: r.wrapping_add(2), dwords: 1 })?,
-                    [_, _, third, ..] => self.read(third)?,
+            let dumped = spec.starts_with("dump:");
+            let words: Vec<u32> = spec.trim_start_matches("dump:").split(':').filter_map(|w| u32::from_str_radix(w.trim().trim_start_matches("0x"), 16).ok()).collect();
+            let seed = match (dumped, &words[..]) {
+                (true, [r]) => Some((None, None, *r)),
+                (true, [z, r]) => Some((None, Some(*z), *r)),
+                (false, [f, r]) => Some((Some(*f), None, *r)),
+                (false, [f, z, r]) => Some((Some(*f), Some(*z), *r)),
+                _ => None,
+            };
+            if let Some((first, zsel, rest)) = seed {
+                let (x, y, z) = match addr.as_slice() {
+                    [Operand::Vector { reg: r, .. }] => (self.read(&Operand::Vector { reg: *r, dwords: 1 })?, self.read(&Operand::Vector { reg: r.wrapping_add(1), dwords: 1 })?, self.read(&Operand::Vector { reg: r.wrapping_add(2), dwords: 1 })?),
+                    [a, b, third, ..] => (self.read(a)?, self.read(b)?, self.read(third)?),
                     _ => return Ok(false),
                 };
-                if self.wave.exec >> self.lane & 1 != 0 {
-                    self.write32(&Operand::Vector { reg: *reg, dwords: 1 }, if z == 0 { first } else if zsel.is_none_or(|s| s == z) { rest } else { 0 })?;
-                }
-                note("grid seeded");
+                let layer0 = match first {
+                    Some(w) => w,
+                    None => {
+                        let id = self.wave.sgpr[*code as usize];
+                        MODEL.with(|m| m.borrow().as_ref().and_then(|m| m.get(&id)).and_then(|i| i.texel(x, y)).map(|t| t[0])).unwrap_or(u32::MAX)
+                    }
+                };
+                self.write32(&Operand::Vector { reg: *reg, dwords: 1 }, if z == 0 { layer0 } else if zsel.is_none_or(|s| s == z) { rest } else { 0 })?;
+                note(if dumped { "grid: slice 0 dumped, other layers seeded" } else { "grid seeded" });
                 return Ok(true);
             }
         }
-        if !matches!(*dim & 7, 1 | 5) {
+        // A 3D sample answers slice 0 (all `img_dump` keeps of a 3D image), nearest: the z coordinate is ignored.
+        let slice0 = *dim & 7 == 2 && name.starts_with("image_sample");
+        if slice0 {
+            note("3d sample: slice 0 only");
+        }
+        // `image_gather4*`: the four texels of the bilinear footprint, one channel (the dmask's) of each.
+        if name.starts_with("image_gather4") && !name.contains("_c") && matches!(*dim & 7, 1 | 5) {
+            let tail = name.trim_start_matches("image_gather4");
+            let k = usize::from(tail.contains("_o")) + usize::from(tail.contains("_b"));
+            let at = |k: usize| -> Result<u32, String> {
+                let op = match addr.as_slice() {
+                    [Operand::Vector { reg, .. }] => Operand::Vector { reg: reg.wrapping_add(k as u8), dwords: 1 },
+                    [one] => *one,
+                    many => many[k.min(many.len() - 1)],
+                };
+                self.read(&op)
+            };
+            let (u, v) = (f32::from_bits(at(k)?), f32::from_bits(at(k + 1)?));
+            let id = self.wave.sgpr[*code as usize];
+            let ch = (0..4).find(|c| dmask >> c & 1 != 0).unwrap_or(0) as usize;
+            let four = MODEL.with(|m| {
+                let m = m.borrow();
+                let img = m.as_ref()?.get(&id)?;
+                let (i0, j0) = ((u * img.w as f32 - 0.5).floor() as i64, (v * img.h as f32 - 0.5).floor() as i64);
+                let tap = |i: i64, j: i64| -> Option<u32> {
+                    let (i, j) = (i.clamp(0, i64::from(img.w) - 1) as u32, j.clamp(0, i64::from(img.h) - 1) as u32);
+                    img.texel(i, j).map(|t| t[ch])
+                };
+                // Gather order: (i0, j1), (i1, j1), (i1, j0), (i0, j0).
+                Some([tap(i0, j0 + 1)?, tap(i0 + 1, j0 + 1)?, tap(i0 + 1, j0)?, tap(i0, j0)?])
+            });
+            return match four {
+                Some(t) => {
+                    for (n, w) in t.iter().enumerate() {
+                        self.write32(&Operand::Vector { reg: reg + n as u8, dwords: 1 }, *w)?;
+                    }
+                    note("gather ok");
+                    Ok(true)
+                }
+                None => {
+                    note(format!("unmodelled: {name} T# id {id:#x} not dumped"));
+                    Ok(false)
+                }
+            };
+        }
+        if !matches!(*dim & 7, 1 | 5) && !slice0 {
             note(format!("unmodelled: {name} dim {dim}"));
             return Ok(false);
         }
@@ -284,4 +353,15 @@ fn hair_visibility_motion_and_albedo_views() {
     assert_eq!(motion.texel(0, 0).unwrap().map(f32::from_bits), [1., -2., 0., 1.]);
     let albedo = image(43, 28, vec![128, 0, 255, 6]);
     assert_eq!(albedo.texel(0, 0).unwrap().map(f32::from_bits), [128. / 255., 0., 1., 6. / 255.]);
+}
+
+#[test]
+fn r16_uint_and_stencil_views() {
+    // R16_UINT (vk74), what the hair local-shadow weights (`image_gather4` of t1+0x120) are made of.
+    let w = Img { w: 1, h: 1, vkfmt: 74, view_dxgi: 57, data: vec![0x34, 0x12] };
+    assert_eq!(w.texel(0, 0), Some([0x1234, 0, 0, 1]));
+    // The stencil view (dxgi 22) of a depth-stencil image: `img_dump` keeps the depth aspect only, so the
+    // stencil is the `ARCHDIFF_TL_STENCIL` value (default 0) in the green channel.
+    let ds = Img { w: 1, h: 1, vkfmt: 130, view_dxgi: 22, data: vec![0, 0, 0, 0] };
+    assert_eq!(ds.texel(0, 0), Some([0, stencil_env(), 0, 1]));
 }
