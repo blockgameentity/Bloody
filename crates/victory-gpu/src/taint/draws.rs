@@ -102,7 +102,11 @@ pub(crate) fn skip_draw(list: usize) -> bool {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
     let frame = crate::frame::current();
-    if !super::book().lock().any_for_draws(frame) {
+    if super::quick::enabled() && super::quick_summary().no_draws(frame) {
+        super::quick_answered();
+        return false;
+    }
+    if !super::book_lock().any_for_draws(frame) {
         return false;
     }
     LOOKED.fetch_add(1, Relaxed);
@@ -112,7 +116,7 @@ pub(crate) fn skip_draw(list: usize) -> bool {
         return false;
     }
     let (pending, policy) = {
-        let mut b = super::book().lock();
+        let mut b = super::book_lock();
         let p = b.hit(frame, &spans);
         let q = if p.is_none() { b.policy_hit(frame, &spans) } else { None };
         (p, q)

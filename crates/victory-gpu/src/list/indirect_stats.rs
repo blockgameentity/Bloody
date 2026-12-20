@@ -232,6 +232,65 @@ fn maybe_log(frame: u64) {
     );
 }
 
+fn add(bucket: usize, calls: u64, nonzero: u64, unread: u64) {
+    let totals = &TOTALS[bucket];
+    totals.calls.fetch_add(calls, Relaxed);
+    if nonzero != 0 {
+        totals.nonzero.fetch_add(nonzero, Relaxed);
+    }
+    if unread != 0 {
+        totals.unread.fetch_add(unread, Relaxed);
+    }
+}
+
+/// `VICTORY_INDIRECT_STATS_BATCH` (default on, `=0` = three shared `fetch_add`s a call): the counts are kept in the calling thread and
+/// added to the shared totals every [`BATCH`] calls. w218: 3.84 M calls in 123 s over five job threads, every one a write to the
+/// same cache line (the kinds are 64-byte aligned, the threads are not apart); the totals lag by under `BATCH` per thread.
+fn batching() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_STATS_BATCH").is_none_or(|v| v != "0"))
+}
+
+const BATCH: u32 = 256;
+
+thread_local! {
+    /// Per kind: calls, non-zero, unread; and the calls since the last flush.
+    static PENDING: Cell<([[u32; 3]; KINDS], u32)> = const { Cell::new(([[0; 3]; KINDS], 0)) };
+}
+
+fn batch(bucket: usize, nonzero: bool, unread: bool) {
+    PENDING.with(|p| {
+        let (mut rows, mut n) = p.get();
+        rows[bucket][0] += 1;
+        rows[bucket][1] += u32::from(nonzero);
+        rows[bucket][2] += u32::from(unread);
+        n += 1;
+        if n >= BATCH {
+            for (b, r) in rows.iter().enumerate() {
+                if r[0] != 0 {
+                    add(b, u64::from(r[0]), u64::from(r[1]), u64::from(r[2]));
+                }
+            }
+            p.set(([[0; 3]; KINDS], 0));
+        } else {
+            p.set((rows, n));
+        }
+    });
+}
+
+/// The calling thread's unflushed counts, added now (tests).
+#[cfg(test)]
+pub(crate) fn flush_here() {
+    PENDING.with(|p| {
+        let (rows, _) = p.replace(([[0; 3]; KINDS], 0));
+        for (b, r) in rows.iter().enumerate() {
+            if r[0] != 0 {
+                add(b, u64::from(r[0]), u64::from(r[1]), u64::from(r[2]));
+            }
+        }
+    });
+}
+
 /// Records one `execute_indirect` call for periodic non-zero telemetry.
 pub(crate) fn note(kind: u32, address: u64, counter: Option<u64>) {
     if !enabled() {
@@ -242,13 +301,10 @@ pub(crate) fn note(kind: u32, address: u64, counter: Option<u64>) {
         return;
     };
     crate::indirect_audit::note_indirect(kind, address, count_word, words, nonzero, !read);
-    let totals = &TOTALS[bucket];
-    totals.calls.fetch_add(1, Relaxed);
-    if nonzero {
-        totals.nonzero.fetch_add(1, Relaxed);
-    }
-    if !read {
-        totals.unread.fetch_add(1, Relaxed);
+    if batching() {
+        batch(bucket, nonzero, !read);
+    } else {
+        add(bucket, 1, u64::from(nonzero), u64::from(!read));
     }
     let frame = crate::frame::current();
     let poll = CLOCK_GATE.with(|gate| {
@@ -384,6 +440,65 @@ mod tests {
                 ),
                 (tc[k], tn[k], 500)
             );
+        }
+    }
+
+    fn sums() -> (u64, u64, u64) {
+        let t = |f: fn(&BucketTotals) -> u64| TOTALS.iter().map(f).sum::<u64>();
+        (t(|b| b.calls.load(Relaxed)), t(|b| b.nonzero.load(Relaxed)), t(|b| b.unread.load(Relaxed)))
+    }
+
+    #[test]
+    fn batched_counts_add_up_to_the_exact_counts_after_a_flush() {
+        let _serial = crate::test_serial::lock();
+        let before = sums();
+        for i in 0..1000usize {
+            // An address below 0x10000 is never read: counted unread, zero words.
+            note([10, 1, 2, 0][i % 4], 0x1000, None);
+        }
+        let seen = sums();
+        assert_eq!(seen.0 - before.0, 768, "three full batches of 256 are visible, 232 calls are still in the thread");
+        flush_here();
+        let after = sums();
+        assert_eq!((after.0 - before.0, after.1 - before.1, after.2 - before.2), (1000, 0, 1000));
+    }
+
+    #[test]
+    fn the_batch_switch_off_adds_every_call_at_once() {
+        let _serial = crate::test_serial::lock();
+        let before = sums();
+        add(KIND_MESH, 1, 1, 0);
+        assert_eq!(sums().0 - before.0, 1);
+        assert_eq!(sums().1 - before.1, 1);
+    }
+
+    /// The counting step alone, five threads, shared `fetch_add`s against the thread batch.
+    #[test]
+    #[ignore = "bench: cargo nextest run --release -p victory-gpu indirect_stats_bench --run-ignored all --no-capture"]
+    fn indirect_stats_bench() {
+        for threads in [1u64, 5] {
+            for batched in [false, true] {
+                let t0 = Instant::now();
+                let hs: Vec<_> = (0..threads)
+                    .map(|t| {
+                        std::thread::spawn(move || {
+                            for i in 0..2_000_000u64 {
+                                let (bucket, nonzero, unread) = (((i + t) % 4) as usize, i % 5 == 0, i % 2 == 0);
+                                if batched {
+                                    batch(bucket, nonzero, unread);
+                                } else {
+                                    add(bucket, 1, u64::from(nonzero), u64::from(unread));
+                                }
+                            }
+                        })
+                    })
+                    .collect();
+                for h in hs {
+                    h.join().unwrap();
+                }
+                let ns = t0.elapsed().as_nanos() as f64 / 2_000_000.0;
+                println!("indirect_stats bench: {threads} thread(s), batched {batched}: {ns:.1} ns per call per thread");
+            }
         }
     }
 }

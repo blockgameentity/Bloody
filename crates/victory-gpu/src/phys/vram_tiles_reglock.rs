@@ -18,7 +18,7 @@
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 use parking_lot::{Mutex, MutexGuard};
@@ -90,6 +90,30 @@ struct Stats {
 }
 
 static STATS: [Stats; 12] = [const { Stats::new() }; 12];
+
+/// Who holds `REG` now (a `Site as u8`, `NO_HOLDER` when nobody does), set after each acquisition and cleared before each release: a
+/// waiter reads it when it finds the lock taken, so `vram_tiles.reg.<waiter>.on_<holder>_us` says which site blocked which (w218: the
+/// job threads' `__futex_wait` stalls in `execute_indirect` named no lock at all). Racy by design: it names the holder at the moment the
+/// wait began, not the chain of holders it then queued behind.
+static HOLDER: AtomicU8 = AtomicU8::new(NO_HOLDER);
+const NO_HOLDER: u8 = u8::MAX;
+static WAIT_ON: [[AtomicU64; 12]; 12] = [const { [const { AtomicU64::new(0) }; 12] }; 12];
+
+/// One critical-path span family per site (`lock.reg.<site>`), written only when an acquisition really waited.
+static FAMS: [crate::critspan::Fam; 12] = [
+    crate::critspan::Fam::prefixed("lock.reg.", "promoter"),
+    crate::critspan::Fam::prefixed("lock.reg.", "finish"),
+    crate::critspan::Fam::prefixed("lock.reg.", "fault"),
+    crate::critspan::Fam::prefixed("lock.reg.", "keep_whole"),
+    crate::critspan::Fam::prefixed("lock.reg.", "census"),
+    crate::critspan::Fam::prefixed("lock.reg.", "remap"),
+    crate::critspan::Fam::prefixed("lock.reg.", "backing_write"),
+    crate::critspan::Fam::prefixed("lock.reg.", "exclude"),
+    crate::critspan::Fam::prefixed("lock.reg.", "demote"),
+    crate::critspan::Fam::prefixed("lock.reg.", "cause"),
+    crate::critspan::Fam::prefixed("lock.reg.", "snapshot"),
+    crate::critspan::Fam::prefixed("lock.reg.", "other"),
+];
 
 impl Stats {
     const fn new() -> Self {
@@ -236,11 +260,18 @@ impl RegLock {
         }
         let site = current();
         if let Some(g) = self.0.try_lock() {
+            HOLDER.store(site as u8, Relaxed);
             return RegGuard { g, site, since: Some(Instant::now()) };
         }
+        let holder = HOLDER.load(Relaxed);
+        let _span = FAMS[site as usize].span();
         let t = Instant::now();
         let g = self.0.lock();
         let us = t.elapsed().as_micros() as u64;
+        HOLDER.store(site as u8, Relaxed);
+        if let Some(cell) = WAIT_ON[site as usize].get(holder as usize) {
+            cell.fetch_add(us, Relaxed);
+        }
         let st = &STATS[site as usize];
         st.waits.fetch_add(1, Relaxed);
         st.wait_us.fetch_add(us, Relaxed);
@@ -257,7 +288,9 @@ impl RegLock {
     pub(super) fn try_lock(&self) -> Option<RegGuard<'_>> {
         let g = self.0.try_lock()?;
         Some(if stats_on() {
-            RegGuard { g, site: current(), since: Some(Instant::now()) }
+            let site = current();
+            HOLDER.store(site as u8, Relaxed);
+            RegGuard { g, site, since: Some(Instant::now()) }
         } else {
             RegGuard { g, site: Site::Other, since: None }
         })
@@ -280,6 +313,8 @@ impl std::ops::DerefMut for RegGuard<'_> {
 impl Drop for RegGuard<'_> {
     fn drop(&mut self) {
         let Some(t) = self.since else { return };
+        // Before the mutex guard field drops: the next acquirer stores its own site after this.
+        HOLDER.store(NO_HOLDER, Relaxed);
         let us = t.elapsed().as_micros() as u64;
         let st = &STATS[self.site as usize];
         st.scopes.fetch_add(1, Relaxed);
@@ -302,6 +337,13 @@ pub(crate) fn push(out: &mut Vec<(String, u64)>) {
             ("batch_over_20ms", &st.batch_over_20ms),
         ] {
             out.push((format!("vram_tiles.reg.{name}.{what}"), cell.load(Relaxed)));
+        }
+        // Waits by the site that held the lock when the wait began (`vram_tiles.reg.<waiter>.on_<holder>_us`; only non-zero cells).
+        for &(holder, holder_name) in &SITES {
+            let us = WAIT_ON[site as usize][holder as usize].load(Relaxed);
+            if us != 0 {
+                out.push((format!("vram_tiles.reg.{name}.on_{holder_name}_us"), us));
+            }
         }
     }
 }

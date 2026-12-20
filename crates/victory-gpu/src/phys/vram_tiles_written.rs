@@ -30,8 +30,16 @@ fn allowed_for(value: Option<&std::ffi::OsStr>) -> bool {
 
 /// Whether dispatches must report their writes.
 pub(crate) fn tracking() -> bool {
+    #[cfg(test)]
+    if TEST_TRACKING.load(Relaxed) {
+        return true;
+    }
     super::enabled() && (!allowed() || super::coherent::wants_marks())
 }
+
+/// Tests and benches: report tracking on without a device.
+#[cfg(test)]
+pub(crate) static TEST_TRACKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 static PAGES: RwLock<Option<FxHashSet<u64>>> = RwLock::new(None);
 pub(super) static MARKED: AtomicU64 = AtomicU64::new(0);

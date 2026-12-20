@@ -40,7 +40,10 @@ use accumulates::accumulates_cached;
 mod book;
 mod index;
 mod draws;
+mod quick;
 mod walk;
+#[cfg(test)]
+mod quick_tests;
 #[cfg(test)]
 mod fast_tests;
 #[cfg(test)]
@@ -80,7 +83,35 @@ fn raw_all() -> bool {
 
 static BOOK: OnceLock<Mutex<Book>> = OnceLock::new();
 fn book() -> &'static Mutex<Book> {
-    BOOK.get_or_init(|| Mutex::new(Book::default()))
+    BOOK.get_or_init(|| Mutex::new(if quick::enabled() { Book::default().with_quick(quick_summary()) } else { Book::default() }))
+}
+
+/// The lock-free summary of the global book's frame (`VICTORY_TAINT_QUICK`).
+fn quick_summary() -> &'static quick::Quick {
+    static Q: OnceLock<quick::Quick> = OnceLock::new();
+    Q.get_or_init(quick::Quick::new)
+}
+
+static BOOK_STAT: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("taint_book");
+
+/// The global book's lock, its waits counted (`lock.taint_book.*`, and a `lock.taint_book` span on the critical path).
+fn book_lock() -> parking_lot::MutexGuard<'static, Book> {
+    BOOK_STAT.lock(book())
+}
+
+static QUICK_ANSWERED: AtomicU64 = AtomicU64::new(0);
+
+/// Counted in the thread, added to the shared cell every 256 answers.
+fn quick_answered() {
+    thread_local!(static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+    let n = N.with(|n| {
+        n.set(n.get() + 1);
+        n.get()
+    });
+    if n >= 256 {
+        N.with(|n| n.set(0));
+        QUICK_ANSWERED.fetch_add(u64::from(n), Relaxed);
+    }
 }
 
 static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -114,6 +145,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("taint.kept_by_atomic_writes", &KEPT_RMW),
         ("taint.would_skip_root_inputs", &WOULD_INPUT),
         ("taint.would_skip_policy", &WOULD_POLICY),
+        ("taint.quick_answered", &QUICK_ANSWERED),
         ("taint.extra_filtered", &index::FILTERED),
         ("taint.extra_scanned", &index::SCANNED),
         ("view_memo.hit", &crate::descriptor::batch_memo::HITS),
@@ -145,7 +177,7 @@ pub(crate) fn set_pipeline(list: usize, hash: &str, container: &[u8], bound: Bou
     }
     register();
     let rmw = bound == Bound::Ready && !rmw_clears() && accumulates_cached(hash, container);
-    let mut b = book().lock();
+    let mut b = book_lock();
     b.set_pipeline(list, hash, bound);
     if rmw {
         b.set_accumulating(list);
@@ -163,7 +195,7 @@ pub(crate) fn set_pipeline_facts(list: usize, hash: &Arc<str>, accumulates: impl
     }
     register();
     let rmw = bound == Bound::Ready && !rmw_clears() && accumulates();
-    let mut b = book().lock();
+    let mut b = book_lock();
     b.set_pipeline(list, Arc::clone(hash), bound);
     if rmw {
         b.set_accumulating(list);
@@ -398,7 +430,7 @@ fn on_dispatch_with(list: usize, tables: &mut walk::Cache) {
     }
     let frame = crate::frame::current();
     let (dropped, any, clears) = {
-        let mut b = book().lock();
+        let mut b = book_lock();
         (b.dropped_info(list), b.any(frame), b.clears(list))
     };
     let Some(d) = dropped else {
@@ -407,12 +439,12 @@ fn on_dispatch_with(list: usize, tables: &mut walk::Cache) {
             if uav.is_empty() {
                 // Nothing written through a table: nothing to clear.
             } else if clears {
-                CLEARED.fetch_add(book().lock().clear(frame, &uav), Relaxed);
-            } else if book().lock().hit(frame, &uav).is_some() {
+                CLEARED.fetch_add(book_lock().clear(frame, &uav), Relaxed);
+            } else if book_lock().hit(frame, &uav).is_some() {
                 let n = KEPT_RMW.fetch_add(1, Relaxed) + 1;
                 if say(n) {
                     tracing::warn!(
-                        writer = book().lock().bound_name(list).unwrap_or_default(),
+                        writer = book_lock().bound_name(list).unwrap_or_default(),
                         ranges = ?hex(&uav),
                         kept = n,
                         "taint: a ready dispatch adds to a tainted buffer with atomics; it stays tainted"
@@ -430,7 +462,7 @@ fn on_dispatch_with(list: usize, tables: &mut walk::Cache) {
         POLICY_DROPPED.fetch_add(1, Relaxed);
     }
     let (how, ranges) = resolve(&r, || d.args_producer);
-    let mut b = book().lock();
+    let mut b = book_lock();
     b.count_dropped(&d);
     // What the old rules took on top: root inputs, and (when free) all of it.
     b.add_extra(frame, label, Extra::RootInputs, &r.raw_inputs);
@@ -516,8 +548,13 @@ pub(crate) fn skip_indirect(
     let frame = crate::frame::current();
     let (span_buf, span_len) = indirect_spans(address, stride, max, counter);
     let spans = &span_buf[..span_len];
+    // Nothing of this frame near these spans: the book would answer `None` three times, under its lock (`VICTORY_TAINT_QUICK=0` = ask it).
+    if quick::enabled() && quick_summary().nothing(frame, kind, spans) {
+        quick_answered();
+        return false;
+    }
     let (hit, wild) = {
-        let mut b = book().lock();
+        let mut b = book_lock();
         match b.hit(frame, spans) {
             Some(h) => (h, false),
             None => match b.wild_hit(frame, kind) {
@@ -552,7 +589,7 @@ pub(crate) fn skip_indirect(
     if kind == 2 || kind == 105 {
         let r = roots(list);
         let label = format!("{} (via skipped dispatch)", hit.producer);
-        let own = book().lock().bound_name(list);
+        let own = book_lock().bound_name(list);
         let (how, ranges) = resolve(&r, || crate::pipeline::compute::args_producer(Some(own.as_deref().unwrap_or(""))));
         let c = CASCADED.fetch_add(1, Relaxed) + 1;
         if say(c) || log_all() {
@@ -564,7 +601,7 @@ pub(crate) fn skip_indirect(
                 "taint: an indirect dispatch was skipped (its arguments are tainted); what it writes is tainted in turn"
             );
         }
-        let mut b = book().lock();
+        let mut b = book_lock();
         b.add_extra(frame, &label, Extra::RootInputs, &r.raw_inputs);
         if how == "frame-wide" {
             b.add_wild(frame, &label);

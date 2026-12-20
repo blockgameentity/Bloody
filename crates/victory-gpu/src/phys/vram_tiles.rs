@@ -533,6 +533,9 @@ pub(crate) fn seam_flush_before_submit() { seam::flush_dirty(); }
 pub(crate) fn on_backing_written(backing: u64, offset: u64, len: u64) { sync::on_backing_written(backing, offset, len); }
 pub(crate) fn protected(start: u64, len: u64) -> bool { LIVE.load(Relaxed) != 0 && PUBLISHED.load().owns_prot_none(start, len) }
 pub(crate) fn owns(start: u64, len: u64) -> bool { LIVE.load(Relaxed) != 0 && PUBLISHED.load().owns_any(start, len) }
+/// Tests and benches: pretend tiles are live, so `owns` reads the (empty) published map as a run does.
+#[cfg(test)]
+pub(crate) fn test_set_live(n: u64) { LIVE.store(n, Relaxed); }
 
 pub(crate) fn readable_cap(address: u64, end: Option<u64>) -> Option<u64> {
     let end = end?;
