@@ -430,12 +430,30 @@ fn write_and_record(
         publish_graphics_words(roots, consts, &words)
     };
     carry::note(id, at);
-    with_list(id, |lists| {
+    let mask = with_list(id, |lists| {
         let entry = lists.entry(id).or_default();
         entry.offsets[w] = Some(at);
         entry.heap_dev[w] = heap_dev;
+        entry.table_mask[w]
     });
+    if super::table_mirror::active() {
+        mirror_tables(at, roots, mask);
+    }
     at
+}
+
+/// `VICTORY_TABLE_MIRROR`: the tables of the slice just written at `at`, in root order, get a device-local copy.
+fn mirror_tables(at: u32, roots: &[Root; SLOTS], mask: u64) {
+    let mut tables = smallvec::SmallVec::<[(u32, u64); 8]>::new();
+    let mut bits = mask;
+    while bits != 0 && tables.len() < 8 {
+        let slot = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        if let Some(Root::Address(a)) = roots.get(slot).copied() {
+            tables.push((slot as u32, a));
+        }
+    }
+    super::table_mirror::after_publish(at, carry::slice_at(at), &tables);
 }
 
 /// `[r0, r1, r2]` host addresses of the root tables in force (the frame dump's `[VIEWS]`).

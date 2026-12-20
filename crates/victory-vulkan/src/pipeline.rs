@@ -777,6 +777,11 @@ impl ParametersBase {
     }
 }
 
+/// The mapped base of the parameters ring (`table_mirror::patch_slice`).
+pub(crate) fn parameters_base() -> Option<usize> {
+    PARAMETERS.get()
+}
+
 /// Whether the parameters block's memory is `HOST_COHERENT`. `Class::Upload`
 /// asks for it; the memory type the driver picks is the answer, and a host write
 /// reaches the GPU without a flush only when it is.
