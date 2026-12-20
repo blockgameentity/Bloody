@@ -39,8 +39,9 @@ static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES_NEW: AtomicU64 = AtomicU64::new(0);
 static MISSES_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static MISSES_OLD: AtomicU64 = AtomicU64::new(0);
-static BUMPS_RANGE: AtomicU64 = AtomicU64::new(0);
-static BUMPS_ALL: AtomicU64 = AtomicU64::new(0);
+// Bumped on every descriptor the title writes, by every job thread: one line a thread.
+static BUMPS_RANGE: crate::sharded::Sharded = crate::sharded::Sharded::new();
+static BUMPS_ALL: crate::sharded::Sharded = crate::sharded::Sharded::new();
 
 pub(super) use super::write_gen::write_gen_for;
 
@@ -54,7 +55,7 @@ pub(crate) fn generation() -> u64 {
 /// (an import was displaced or retired, a descriptor heap was released).
 #[inline]
 pub(crate) fn bump_generation() {
-    BUMPS_ALL.fetch_add(1, Ordering::Relaxed);
+    BUMPS_ALL.add(1);
     log(0, u64::MAX);
     meaning_log(0, u64::MAX);
 }
@@ -63,7 +64,7 @@ pub(crate) fn bump_generation() {
 /// cached tables overlapping that range are stamped again.
 #[inline]
 pub(crate) fn bump_range(start: u64, end: u64) {
-    BUMPS_RANGE.fetch_add(1, Ordering::Relaxed);
+    BUMPS_RANGE.add(1);
     super::write_gen::bump(start, end);
     log(start, end);
 }
@@ -73,7 +74,7 @@ pub(crate) fn bump_range(start: u64, end: u64) {
 /// per-list caches and the shared one ([`super::table_shared`]) go stale there.
 #[inline]
 pub(crate) fn bump_meaning_range(start: u64, end: u64) {
-    BUMPS_RANGE.fetch_add(1, Ordering::Relaxed);
+    BUMPS_RANGE.add(1);
     super::write_gen::bump(start, end);
     log(start, end);
     meaning_log(start, end);
@@ -85,7 +86,7 @@ pub(crate) fn bump_meaning_range(start: u64, end: u64) {
 /// so this does not reach its log: ~400 retires a second emptied it every 2.5 ms.
 #[inline]
 pub(crate) fn bump_texture(key: usize) {
-    BUMPS_ALL.fetch_add(1, Ordering::Relaxed);
+    BUMPS_ALL.add(1);
     log(0, u64::MAX);
     super::table_shared::bump_key(key);
 }
@@ -166,13 +167,13 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("miss_new", &MISSES_NEW),
         ("miss_written", &MISSES_WRITTEN),
         ("miss_old", &MISSES_OLD),
-        ("bump_range", &BUMPS_RANGE),
-        ("bump_all", &BUMPS_ALL),
         ("untagged_zero_slots", &UNTAGGED_ZERO),
         ("untagged_foreign_stops", &UNTAGGED_FOREIGN),
     ] {
         out.push((format!("table_cache.{name}"), v.load(Ordering::Relaxed)));
     }
+    out.push(("table_cache.bump_range".into(), BUMPS_RANGE.get()));
+    out.push(("table_cache.bump_all".into(), BUMPS_ALL.get()));
 }
 
 /// Per-command-list root descriptor tables already stamped, with the
