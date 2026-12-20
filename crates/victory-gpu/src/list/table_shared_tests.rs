@@ -108,6 +108,25 @@ fn a_table_is_stamped_once_then_hit_until_its_bytes_or_meaning_change() {
     assert_eq!(delta(c5, counts()), [0, 0, 0, 1]);
 }
 
+/// A content miss asks for its old entry's slot digests: a table the fill hook does not tell of (its address is above
+/// 2^40) leaves none, so the miss counts "no digests" and stamps whole, as before. Counted apart from a miss whose
+/// digests were found but whose entry failed `validate` (`table_shared.slot_{no_digests,invalid}`).
+#[test]
+fn a_content_miss_says_why_its_slots_could_not_be_skipped() {
+    let _serial = crate::test_serial::lock();
+    let t = Tables::new(1, 8);
+    let table = t.table(0);
+    ensure(table);
+    let (none, invalid) = (SLOT_NO_DIGESTS.load(Ordering::Relaxed), SLOT_INVALID.load(Ordering::Relaxed));
+    t.word(0, 5)[3] = 0;
+    let c = counts();
+    ensure(table);
+    assert_eq!(delta(c, counts()), [0, 0, 1, 0]);
+    assert_eq!(t.word(0, 5)[3], 0x45, "stamped whole, as before");
+    assert_eq!(SLOT_NO_DIGESTS.load(Ordering::Relaxed), none + u64::from(super::super::table_slots::enabled()));
+    assert_eq!(SLOT_INVALID.load(Ordering::Relaxed), invalid, "no digests: nothing to validate");
+}
+
 #[test]
 fn a_new_descriptor_past_the_stop_is_seen() {
     let _serial = crate::test_serial::lock();

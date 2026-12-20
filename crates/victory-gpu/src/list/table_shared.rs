@@ -154,6 +154,12 @@ static UNCACHED: AtomicU64 = AtomicU64::new(0);
 /// A table the title filled again: its bytes were the stamped ones (a hit) or not.
 static REFILL_SAME: AtomicU64 = AtomicU64::new(0);
 static REFILL_DIFF: AtomicU64 = AtomicU64::new(0);
+/// A content miss that asked for its old entry's slot digests ([`partial`]) and got none: the digest store held
+/// another table or hash (`table_slots`' direct-mapped array thrashing against the entry store), or never had them
+/// (a table the fill hook does not tell of). w181: 1.07M content misses, 22.8k slot-skipping stamps.
+static SLOT_NO_DIGESTS: AtomicU64 = AtomicU64::new(0);
+/// ... and one that got them but whose entry failed [`validate`] (meaning log, texture epoch, once-a-frame rule).
+static SLOT_INVALID: AtomicU64 = AtomicU64::new(0);
 
 fn fields(out: &mut Vec<(String, u64)>) {
     super::table_store::fields(out);
@@ -169,6 +175,8 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("uncached", &UNCACHED),
         ("refill_same", &REFILL_SAME),
         ("refill_diff", &REFILL_DIFF),
+        ("slot_no_digests", &SLOT_NO_DIGESTS),
+        ("slot_invalid", &SLOT_INVALID),
     ] {
         out.push((format!("table_shared.{name}"), v.load(Ordering::Relaxed)));
     }
@@ -417,9 +425,15 @@ struct Prev {
 /// the entry's own checks pass ([`validate`]: meaning log, texture epochs, the once-a-frame rule) and the digests
 /// are those of its stamp (`table_slots`).
 fn partial(e: &mut Entry, table: u64, frame: u64) -> Option<Prev> {
-    let digests = super::table_slots::take(table, e.hash, usize::from(e.len))?;
+    let Some(digests) = super::table_slots::take(table, e.hash, usize::from(e.len)) else {
+        SLOT_NO_DIGESTS.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
     let meaning_gen = super::table_cache::meaning_generation();
-    validate(e, table, frame).ok()?;
+    if validate(e, table, frame).is_err() {
+        SLOT_INVALID.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
     Some(Prev { digests, tex: e.tex.clone(), meaning_gen })
 }
 
