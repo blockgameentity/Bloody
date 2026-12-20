@@ -292,6 +292,8 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
         m.dev
     } else if m.gens != u64::MAX && m.gens == gens_now() {
         m.dev
+    } else if address::revalidate(s, w, &m) {
+        m.dev
     } else {
         count(C::Readdress);
         if m.gens == u64::MAX {
@@ -363,7 +365,7 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
 mod policy;
 #[path = "stamp_memo_prefetch.rs"]
 pub(in crate::list) mod prefetch;
-pub(in crate::list) use policy::{NoPeek, Peek, heap_enabled, peek, refresh_keys};
+pub(in crate::list) use policy::{NoPeek, Peek, Stale, heap_enabled, peek, refresh_keys};
 use policy::refresh_frame;
 
 pub(in crate::list) use unindexed::{note_unindexed_range, take_unindexed};
@@ -571,3 +573,7 @@ mod defer_tests;
 #[cfg(test)]
 #[path = "stamp_defer_bench.rs"]
 mod defer_bench;
+
+#[cfg(test)]
+#[path = "stamp_memo_stale_tests.rs"]
+mod stale_tests;

@@ -57,6 +57,25 @@ static DEFERRED: AtomicU64 = AtomicU64::new(0);
 static PAID: AtomicU64 = AtomicU64::new(0);
 static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    /// This thread's deferred and forgotten counts not yet added to the totals (a shared atomic per deferred table was
+    /// a line five job threads wrote 3.2 M times a run: w219).
+    static HERE: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+/// Counts one deferred (`0`) or forgotten (`1`) table, added to the totals every 256.
+fn bump(i: usize) {
+    HERE.with(|h| {
+        let mut a = h.get();
+        a[i] += 1;
+        if a[i] >= 256 {
+            [&DEFERRED, &FORGOTTEN][i].fetch_add(u64::from(a[i]), Relaxed);
+            a[i] = 0;
+        }
+        h.set(a);
+    });
+}
+
 /// `owed_tables.*`: tables not stamped at their set because their dispatch was dropped, those a live bind
 /// then stamped, and those whose slot changed first (stamps the old path made for nothing).
 fn fields(out: &mut Vec<(String, u64)>) {
@@ -76,14 +95,14 @@ pub(super) fn note_set(entry: &mut ListRoots, w: usize, at: usize, table: bool) 
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| crate::counters::register_provider(fields));
         if entry.owed & bit != 0 {
-            FORGOTTEN.fetch_add(1, Relaxed);
+            bump(1);
         }
         entry.owed |= bit;
-        DEFERRED.fetch_add(1, Relaxed);
+        bump(0);
         true
     } else {
         if entry.owed & bit != 0 {
-            FORGOTTEN.fetch_add(1, Relaxed);
+            bump(1);
         }
         entry.owed &= !bit;
         false
@@ -148,5 +167,6 @@ mod tests;
 /// `(deferred, paid, forgotten)` so far (benches and tests).
 #[cfg(test)]
 pub(crate) fn counts() -> (u64, u64, u64) {
-    (DEFERRED.load(Relaxed), PAID.load(Relaxed), FORGOTTEN.load(Relaxed))
+    let h = HERE.with(std::cell::Cell::get);
+    (DEFERRED.load(Relaxed) + u64::from(h[0]), PAID.load(Relaxed), FORGOTTEN.load(Relaxed) + u64::from(h[1]))
 }

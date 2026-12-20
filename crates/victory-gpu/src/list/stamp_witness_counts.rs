@@ -13,6 +13,14 @@
 //!   `indexed` now only counts those slots when `VICTORY_WITNESS_INDEXED=0`;
 //! - `refreshed`: a texture witness of an earlier frame answered after the texture was touched (also in `skip`);
 //!   `refresh_failed`: the touch (or a volatile / remake-pending texture) sent it the memo's way;
+//! - `stale_{frame,unfixed,world,other}` split `refused_stale` (also counted there) by what made the memo entry unusable:
+//!   another frame, an address that is not a fixed one (`gens == MAX`: tile-window or uncovered, w219 5.47M of its refusals),
+//!   a fixed address of an older generation, or a retired key / freed entry / missing buffer;
+//! - `run_{seen,repeat}` (`VICTORY_WITNESS_RUN_PROBE=1`, off): run-stamped views (no memo entry), first and repeated sights of the same
+//!   32 bytes in one frame on this thread, i.e. what a witness made from the whole-stamp result could ever skip;
+//! - `fill_tables` / `nofill_tables` / `nofill_indexed` (`VICTORY_WITNESS_CENSUS=1`, off): scans of tables the title fill hook
+//!   announced (`table_fill::fill_gen_at`), those it did not, and the indexed heap slots visited in the latter (never marked
+//!   transient, so never witnessed);
 //! - `scans` counts the table scans that used witnesses and `world_moves` the ones whose `gens_now` differed from the previous
 //!   scan of the same thread: every move makes every witness (and memo entry) of that thread a miss once, so
 //!   `world_moves` per frame says how much of `miss_world` + `record` is the generation and not the records.
@@ -44,8 +52,17 @@ pub(super) const C_REFRESHED: usize = 20;
 pub(super) const C_REFRESH_FAILED: usize = 21;
 pub(super) const C_WORLD_MOVES: usize = 22;
 pub(super) const C_SCANS: usize = 23;
+pub(super) const C_STALE_FRAME: usize = 24;
+pub(super) const C_STALE_UNFIXED: usize = 25;
+pub(super) const C_STALE_WORLD: usize = 26;
+pub(super) const C_STALE_OTHER: usize = 27;
+pub(super) const C_RUN_SEEN: usize = 28;
+pub(super) const C_RUN_REPEAT: usize = 29;
+pub(super) const C_FILL_TABLES: usize = 30;
+pub(super) const C_NOFILL_TABLES: usize = 31;
+pub(super) const C_NOFILL_INDEXED: usize = 32;
 
-pub(in crate::list) const N: usize = 24;
+pub(in crate::list) const N: usize = 33;
 
 const NAMES: [&str; N] = [
     "skip",
@@ -72,6 +89,15 @@ const NAMES: [&str; N] = [
     "refresh_failed",
     "world_moves",
     "scans",
+    "stale_frame",
+    "stale_unfixed",
+    "stale_world",
+    "stale_other",
+    "run_seen",
+    "run_repeat",
+    "fill_tables",
+    "nofill_tables",
+    "nofill_indexed",
 ];
 
 static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];

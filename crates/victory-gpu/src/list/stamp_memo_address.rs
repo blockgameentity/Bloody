@@ -91,6 +91,36 @@ pub(super) fn settle(s: usize, w: usize, m: &Memo, g: u64, dev: u64, size: u32, 
     }
 }
 
+/// `VICTORY_STAMP_MEMO_TILE_REVALIDATE` (default on, `=0` = old): an expired tile proof whose view still lies whole in
+/// the same tile run is renewed from the tile map alone. A tile-map publish (~12 a frame) expires every proof, and
+/// each expired hit asked the whole resolve chain again (`readdress_unfixed`, `unfixed_tile` 1.94 M in w219).
+/// Same trust as the proof: a full-extent view (`size == full`), the same device address from the tile map, the
+/// mirror/import tables unchanged since the proof, an even tile generation before and after the lookup.
+pub(super) fn revalidate(s: usize, w: usize, m: &Memo) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let Some(old) = m.tile else { return false };
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_STAMP_MEMO_TILE_REVALIDATE").is_none_or(|v| v != "0")) {
+        return false;
+    }
+    let full = if m.full == 0 { m.size } else { m.full };
+    if m.size != full || m.dev == 0 || m.target < 0x10000 {
+        return false;
+    }
+    let Some(now) = Tile::begin() else { return false };
+    if now.mirrors != old.mirrors || vram_tiles::device_address_for(m.target, u64::from(full)) != Some(m.dev) || !now.current() {
+        return false;
+    }
+    MEMO.with(|t| {
+        if let Some(t) = t.borrow_mut().as_mut()
+            && t[s][w].words == m.words
+        {
+            t[s][w].tile = Some(now);
+        }
+    });
+    count(C::TileRevalidated);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
