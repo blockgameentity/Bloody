@@ -331,8 +331,15 @@ impl Scan {
         if now != words {
             return;
         }
+        let d = digest(slot);
+        // The bytes just hashed must be the stamped ones: a writer that blanked the stamp (`stamp_defer` stamps while the
+        // title may still fill the table) between the first check and the hash would make a witness for an unstamped slot.
+        if !super::stamp_cas::holds(slot, p.dev, p.size, p.word6) {
+            count(C_REFUSED);
+            return;
+        }
         let w = W {
-            digest: digest(slot),
+            digest: d,
             world: self.world,
             // No texture key, no frame rule (as the memo hit).
             frame: if p.keys[0] != 0 { self.frame } else { u64::MAX },

@@ -110,7 +110,7 @@ pub(crate) fn set_for(
     if at < SLOTS {
         store::set_last(w, at, root);
     }
-    if is_table && address >= 0x10000 && super::table_shared::enabled() { super::table_shared::ensure(address) }
+    if is_table && address >= 0x10000 && super::table_shared::enabled() { super::stamp_defer::ensure(address) }
     if needs_stamp && table_cache::stamp_table_slots(address) {
         with_list(id, |lists| {
             if let Some(entry) = lists.get_mut(&id) {
@@ -217,7 +217,7 @@ pub(crate) fn refresh_compute_roots(list: super::This) {
     });
     if super::table_shared::enabled() {
         for addr in tables {
-            super::table_shared::ensure(addr);
+            super::stamp_defer::ensure(addr);
         }
     } else {
         let cur_gen = table_cache::generation();
