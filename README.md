@@ -53,37 +53,37 @@ cargo build --release -p victory
 
 ## Current Status
 
-Measured 2026-12-17 on an i7-14700K, 31 GiB RAM, RTX 4090 (driver 620.85.02), warm shader cache, one 102 s windowed
-load of the intro cutscene at 3840x2160, ray tracing off (`target/loop/streets17`).
+Measured 2026-12-20 on an i7-14700K, 31 GiB RAM, RTX 4090 (driver 620.85.02), warm shader cache, windowed 80 s loads
+of the intro cutscene at 3840x2160, ray tracing off (`target/loop/w153-ab/0-plain` for the numbers, `target/loop/p4-hair`
+for the picture).
 
-![Two frames of the intro cutscene as presented: two lit characters (top), the street with a police car (bottom)](docs/status/streets17-faces-street.jpg)
+![The intro cutscene at night: two lit characters with raised hands; her hair is a flat yellow-olive](docs/status/p4-hair-night-street.jpg)
 
-*Both frames are the presented picture. Top, 75 s: skin, hair, cloth and street lights are lit and textured. Bottom,
-60 s: the buildings, palms, signs and police car draw, but **the road surface is missing**. Only its painted lines and
-decals are there, on black. The woman's hair is also blown out to flat red with black specks.*
+*The presented frame at 64 s. Skin, cloth, the cap, the beard, the street lamp, bokeh and the chromatic vignette are
+lit and resolved. **Her hair is wrong**: flat yellow-olive instead of brown. The hair lighting reads its mask from an
+R8 2560x1440 render-target texture (`table0+0x1400`, title memory `0x70fcfb0000`) that no pass of the frame writes in
+our tracking (`gpu_written=false`), so it samples a texture made from title memory, all zero. Its writer is not found yet.*
 
-- **Stability**: the run reached its time limit with no Xid, no device loss and no GPU timeline freeze. All 951
-  pipelines it asked for were made, 0 refused.
-- **What's drawn**: the intro cutscene plays as a lit 3D scene with post-processing and credits. Characters, clothes,
-  buildings, palms, neon signs, traffic lights and the police car are recognisable in the final picture.
-- **What's wrong in the picture**:
-  - **Black road.** The translator wrote `exp pos1` (clip distances) over the vertex position. In 609 vertex and mesh
-    programs, the lit road's among them, that was the last write, so their draws rasterised nothing. Fixed in `793cd438` and
-    checked on the CPU (1,804 distinct programs translate and validate). **Not confirmed in a game load yet.**
-  - **The police officer's head.** At 90 s slabs stick out of the face, and at 95 s flat polygons replace the head.
-    Cause not found.
-  - **Hair** is over-bright in some shots, as in the lower picture.
-- **Frame time**: 2.16 fps steady, 469 ms per frame, so it is **not playable**. It is GPU-bound: 403 ms of GPU work per
-  frame (86 % busy). The most expensive single program is a screen-probe ray march at 26 ms per frame. On the CPU,
-  binding placed textures costs 146 ms per frame, summed over threads.
-- **Memory**: host PSS peaks at 16.9 GiB, VRAM at 9.8 GiB. Both are over budget for the long-term targets (a 16 GB Steam
-  Deck, a 6 GB GTX 1060).
-- **Ray tracing**: opt-in (`VICTORY_HOST_RT=1`). Acceleration-structure builds, refits and compaction and the title's
-  ray queries run on Vulkan ray tracing in device tests, including a captured title scene. It has not been tested in a
-  full game load, and alpha-tested geometry is not finished.
-- **Fixed since 2026-12-14**: unlit skin and hair, and the light-atlas loop that ran to its 65,535-trip bound. Wedges that
-  covered whole frames, NaN pixels and the alternating black and washed-out frames did not appear in this run's 12 captures
-  (one every 5 s) or in the latest target dumps.
+- **Stability**: no Xid, no device loss, no GPU timeline freeze in the last 14 loads. The guest crash in
+  `vcruntime140.dll` (a double release of shadow trap counts) is fixed (`VICTORY_SHADOW_TRAP_ONCE`); 1 load in the
+  last 14 died in the older title-side crash at `+0x4e9b54a`. All 921 pipelines a run asked for were made, 0 refused.
+- **What's drawn**: the cutscene plays as a lit 3D scene: G-buffer 91 %, lit 91 %, final 86 % of the frame. The black
+  road of 2026-12-17 is fixed.
+- **What's wrong in the picture**: hair lighting (above). Red pupils in some shots may be the title's retroreflective
+  eye material; unverified.
+- **Frame time**: **10.8 fps steady** (95 ms per frame), up from 4.72 fps on the w92
+  baseline (2026-12-17), still far from the 300 fps target. CPU-bound (GPU busy 62 %, 59.6 ms of GPU work per frame): the
+  title's five job threads spend most of their time in our descriptor-table stamping (`table_stamp` 52.7 ms per frame
+  summed over threads). The top GPU program is a screen-probe ray binning pass at 2.5-3.2 ms per frame; four of the top
+  five compute kernels compile to the driver's 168-register cap with spills.
+- **Run-to-run spread**: identical loads land at ~10-12.5 fps or at ~5.5 fps. The slow mode is the same work done
+  slower, with other processes on the P cores (30 % in one slow run). `scripts/gpu` now moves other jobs' builds to the
+  E cores during a GPU run (`scripts/quiet-host`); not measured yet.
+- **Memory**: host PSS peaks at 19.2 GiB, VRAM at 8.75 GiB, over the long-term budgets (13.5 GiB Series X, 6 GB GTX 1060).
+- **Ray tracing**: opt-in (`VICTORY_HOST_RT=1`), not tested in a full game load.
+
+Per-run measurements: `docs/status/w136-w137-h3-2026-12-19.md` (w142-w153), `docs/status/hair-p3-2026-12-20.md`,
+`docs/status/w153-mode-spread-2026-12-20.md`, `docs/status/job-thread-hooks-2026-12-20.md`.
 
 ---
 
