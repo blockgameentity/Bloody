@@ -6,7 +6,7 @@
 //! for that work to be *issued* (`present`), standing in the title's `Present` call: w195, 210 presents
 //! waited 14.4 ms/frame in all, max 381.5 ms.
 //!
-//! `VICTORY_PRESENT_DEFER=1` (default off; needs no `VICTORY_SUBMIT_ASYNC`): a present on a busy queue
+//! `VICTORY_PRESENT_DEFER` (default on since w207, `=0` = the old wait; needs no `VICTORY_SUBMIT_ASYNC`; w207: present waits 11-18 -> 0 ms/frame, submit hooks on the critical path 43.7 -> 13.5 ms/frame, 12.2 fps, picture unchanged): a present on a busy queue
 //! rides the queue instead (`crate::queue_present`, as the async-submit present does): the work that
 //! needs the frame issued runs from the release worker in queue order and the title's call returns.
 //! The title may then run ahead of the issue, which must not lap the root-parameter ring: only while
@@ -27,10 +27,10 @@ static WAIT_BACKLOG_US: AtomicU64 = AtomicU64::new(0);
 static DEFERRED: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
-/// `VICTORY_PRESENT_DEFER=1`.
+/// `VICTORY_PRESENT_DEFER` (default on, `=0` off).
 pub(in crate::record) fn defer_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PRESENT_DEFER").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")))
+    *ON.get_or_init(|| !std::env::var("VICTORY_PRESENT_DEFER").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")))
 }
 
 /// Whether a present may ride the queue now: the switch, and nothing that reads state at the call.

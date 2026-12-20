@@ -165,3 +165,17 @@ If the new `submit` row says blocked and no lock span explains it, the next step
 - `victory-harness`: a span splits into run / runnable / blocked with its nested spans and recorded waits taken out; the lines name
   the lock waits and the split; `(no CPU data)` without accounting.
 - Full suites: `victory-core`, `victory-gpu` (1,597), `victory-harness` (494): all pass.
+
+## w203-w207 live (2026-12-20, single critical-path loads)
+
+- **w205** (plain, `VICTORY_CRIT_PATH=1`): 11.8 fps, path 84.9 ms/frame. #1 `present.sync_compute` 18.4 ms/frame, all
+  blocked: the title's `Present` waited until its queue's held backlog (graphics lists behind label waits for compute
+  lists the title had not submitted yet) was issued. Then job title 15.0, table_stamp 8.6, timeline_wait 7.3.
+  `issue.frame_dump` 4.9 ms is the `--dump-at` pass-target walk near the dump time (tooling, not plain play).
+- **w204** (`SUBMIT_ASYNC=1`) and **w206** (`PRESENT_DEFER=1`): 4.5 / 4.2 fps, slow mode. Texture binds cost 1.2-2.5 ms
+  instead of 0.4-0.5 with E cores 98-99 % busy: `scripts/quiet-host` had moved other users' builds onto all 12 E cores,
+  where our `tex-make` workers run. quiet-host now keeps the first 4 E cores free.
+- **w207** (`PRESENT_DEFER=1`, quiet-host fixed): **12.2 fps, frame 81.2 ms, GPU 51.1, busy 63 %**; presents waiting 0;
+  submit hooks on the path 43.7 -> 13.5 ms/frame; picture unchanged (lit 90 %, final 84 %). `VICTORY_PRESENT_DEFER` is
+  now **default on** (`=0` = the old wait). The path is now the job threads: job hooks 33.6 (table_stamp 15.4,
+  execute_indirect 6.3, other 4.6, set_pipeline 3.5, dispatch 2.7) + job title 33.3 + submit hooks 13.5.
