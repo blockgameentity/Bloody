@@ -54,7 +54,7 @@ pub(crate) struct Book {
     /// Per bound hash: its label and the questions asked of it per dropped dispatch.
     infos: HashMap<String, Info>,
     /// Per list: the compute shader hash it bound and whether it is ready.
-    pipelines: HashMap<usize, (String, Bound)>,
+    pipelines: HashMap<usize, (Arc<str>, Bound)>,
     /// Lists whose bound compute program updates buffers or images with atomics.
     accumulating: std::collections::HashSet<usize>,
     /// This frame: an args-producing kernel was dropped and its writes could not
@@ -134,8 +134,8 @@ impl Book {
         }
     }
 
-    pub(crate) fn set_pipeline(&mut self, list: usize, hash: &str, bound: Bound) {
-        self.pipelines.insert(list, (hash.to_owned(), bound));
+    pub(crate) fn set_pipeline(&mut self, list: usize, hash: impl Into<Arc<str>>, bound: Bound) {
+        self.pipelines.insert(list, (hash.into(), bound));
         self.accumulating.remove(&list);
     }
 
@@ -365,14 +365,14 @@ impl Book {
             Bound::Policy(why) => Some(*why),
         };
         let loaded = victory_shaders::names::loaded();
-        let stale = self.infos.get(hash.as_str()).is_none_or(|i| i.loaded != loaded);
+        let stale = self.infos.get(&**hash).is_none_or(|i| i.loaded != loaded);
         if stale {
             let label = victory_shaders::names::label(hash);
             let args_producer = crate::pipeline::compute::args_producer(Some(&label));
             let info = Info { loaded, label: label.into(), args_producer, policy_key: None };
-            self.infos.insert(hash.clone(), info);
+            self.infos.insert(hash.to_string(), info);
         }
-        let i = self.infos.get_mut(hash.as_str())?;
+        let i = self.infos.get_mut(&**hash)?;
         let key = match policy {
             None => i.label.clone(),
             Some(why) => match &i.policy_key {

@@ -15,9 +15,11 @@ pub(crate) fn note(compute: bool, slot: u32, uav: bool) {
     }
     let bit = 1u64 << slot;
     let w = &LAST_UAV[usize::from(compute)];
-    if uav {
+    // A load first: the word is one line every recording thread shares, and almost every set leaves its bit as it is.
+    let now = w.load(Relaxed) & bit != 0;
+    if uav && !now {
         w.fetch_or(bit, Relaxed);
-    } else {
+    } else if !uav && now {
         w.fetch_and(!bit, Relaxed);
     }
 }

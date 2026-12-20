@@ -142,7 +142,7 @@ fn bench_taint_book() {
     let run = |fast: bool| -> f64 {
         let book = Mutex::new(Book::with_fast(fast));
         for (i, h) in HASHES.iter().enumerate() {
-            book.lock().set_pipeline(i, h, Bound::Policy("binary shaders off"));
+            book.lock().set_pipeline(i, *h, Bound::Policy("binary shaders off"));
         }
         let start = std::sync::Barrier::new(THREADS as usize);
         let worst = std::thread::scope(|s| {

@@ -2,6 +2,10 @@
 
 use parking_lot::Mutex;
 
+pub(crate) fn accumulates_of(hash: &str, container: &[u8]) -> bool {
+    accumulates_cached(hash, container)
+}
+
 pub(super) fn accumulates_cached(hash: &str, container: &[u8]) -> bool {
     static SEEN: Mutex<Option<std::collections::HashMap<String, bool>>> = Mutex::new(None);
     if let Some(&known) = SEEN.lock().get_or_insert_with(Default::default).get(hash) {

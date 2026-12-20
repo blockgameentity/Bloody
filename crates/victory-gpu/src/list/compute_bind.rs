@@ -1,0 +1,64 @@
+//! `SetPipelineState` of a compute pipeline, from the facts the pipeline fixed (`pipeline::bind_facts`).
+//!
+//! The same calls as the compute branch of `set_pipeline`, in the same order and with the same
+//! arguments, minus what a compute pipeline cannot change: `effective_shaders` swaps only pixel stages,
+//! `screen::note_bind` and `settled_movie::note_bind_for_movie` look at pixel/vertex stages only, and
+//! the graphics books are not touched by a compute bind. `VICTORY_BIND_FACTS=0` gives the old branch.
+
+use super::{This, roots, state, vulkan};
+use crate::pipeline::bind_facts::Compute;
+use victory_vulkan::stream::Command;
+
+/// The bind's answer: the command (made pipeline, not skipped), or `None`.
+fn command_of(f: &Compute, skipped: bool) -> Option<Command> {
+    if skipped {
+        return None;
+    }
+    match f.slot.made() {
+        Some(made) => made,
+        // Not made yet: `bind_command` starts or waits on the compile as before.
+        None => crate::pipeline::compute::bind_command(std::slice::from_ref(&f.shader)),
+    }
+}
+
+/// Binds `pipeline` (facts `f`) on list `this`.
+pub(super) fn bind(this: This, pipeline: This, f: &Compute) {
+    let (skipped, why) = f.skipped(pipeline);
+    let command = command_of(f, skipped);
+    roots::owed::set_compute_state(this, command.is_none());
+    let bound = if command.is_some() {
+        crate::taint::Bound::Ready
+    } else if let Some(why) = why {
+        crate::taint::Bound::Policy(why)
+    } else {
+        crate::taint::Bound::Pending
+    };
+    let list = this as usize;
+    crate::target::note_compute_bound(&f.hash);
+    crate::taint::set_pipeline_facts(list, &f.hash, || f.accumulates(), bound);
+    crate::bvh_audit::note_compute_bind(list, &f.hash);
+    if let Some(parts) = &f.hint {
+        crate::dispatch_hint::set_bound(list, parts);
+    }
+    crate::skin_alloc::set_pipeline(list, &f.hash, command.is_some());
+    crate::indirect_audit::note_compute_pipeline(list, &f.hash, command.is_some());
+    let sets = command
+        .as_ref()
+        .and_then(|_| crate::pipeline::compute::sets_command(roots::ensure_published(this, true)));
+    if let Some(mut list) = vulkan(this) {
+        match command {
+            Some(command) => {
+                crate::mesh_fallback::note_compute_bind(this, Some(command.clone()));
+                list.stream_mut().push(command);
+                if let Some(sets) = sets {
+                    list.stream_mut().push(sets);
+                }
+            }
+            None => {
+                crate::mesh_fallback::note_compute_bind(this, None);
+                list.stream_mut().push(Command::unbind(victory_vulkan::stream::handles::compute()));
+            }
+        }
+    }
+    state::saw_pipeline();
+}

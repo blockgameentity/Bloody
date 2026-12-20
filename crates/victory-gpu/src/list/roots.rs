@@ -23,6 +23,7 @@
 use super::table_cache;
 
 mod last_constants;
+pub(crate) mod owed;
 mod store;
 mod words;
 pub(crate) use store::Root;
@@ -93,10 +94,12 @@ pub(crate) fn set_for(
     } else {
         Root::Address(address)
     };
+    let mut deferred = false;
     let needs_stamp = with_list(id, |lists| {
         let entry = lists.entry(id).or_default();
         if at < SLOTS {
-            if is_table && address >= 0x10000 {
+            let table = is_table && address >= 0x10000;
+            if table {
                 entry.table_mask[w] |= 1u64 << at;
             } else {
                 entry.table_mask[w] &= !(1u64 << at);
@@ -105,13 +108,17 @@ pub(crate) fn set_for(
                 entry.roots[w][at] = root;
                 entry.dirty[w] = true;
             }
+            // A compute table set while the bind point binds nothing is owed, not stamped (`owed`).
+            deferred = owed::note_set(entry, w, at, table && super::table_shared::enabled());
         }
         check_table && !entry.table_cache.contains(address, cur_gen)
     });
     if at < SLOTS {
         store::set_last(w, at, root);
     }
-    if is_table && address >= 0x10000 && super::table_shared::enabled() { super::stamp_defer::ensure(address) }
+    if is_table && address >= 0x10000 && super::table_shared::enabled() && !deferred {
+        owed::stamp(address);
+    }
     if needs_stamp && table_cache::stamp_table_slots(address) {
         with_list(id, |lists| {
             if let Some(entry) = lists.get_mut(&id) {
@@ -259,6 +266,7 @@ pub(super) fn set_root_signature(list: super::This, compute: bool, sig: super::T
             entry.dirty[w] = false;
             entry.table_mask[w] = 0;
             entry.constants[w].clear();
+            owed::forget(entry, w);
         }
     });
 }
@@ -274,6 +282,7 @@ pub(crate) fn clear_kind(list: super::This, compute: bool) {
             entry.dirty[w] = false;
             entry.table_mask[w] = 0;
             entry.constants[w].clear();
+            owed::forget(entry, w);
         }
     });
 }
@@ -328,7 +337,7 @@ pub(crate) fn publish() -> u32 {
 /// was written and should be bound, or `None` when the previously bound slice
 /// is still current.
 pub(crate) fn flush_if_dirty(list: super::This, compute: bool) -> Option<u32> {
-    let result = flush_inner(list, compute);
+    let result = flush_inner(list, compute, true);
     if compute {
         stamp_trace::after_flush(list as usize, result.is_some());
     }
@@ -337,7 +346,9 @@ pub(crate) fn flush_if_dirty(list: super::This, compute: bool) -> Option<u32> {
 
 pub(crate) mod stamp_trace;
 
-fn flush_inner(list: super::This, compute: bool) -> Option<u32> {
+/// `pay`: a dispatch is about to read the roots, so the compute tables owed to it are stamped now
+/// (`owed`); a pipeline bind's publish passes `false`: the tables it still names are about to be set again.
+fn flush_inner(list: super::This, compute: bool, pay: bool) -> Option<u32> {
     super::heap_roots::flush_urgent();
     let id = list as usize;
     let w = which(compute);
@@ -345,10 +356,14 @@ fn flush_inner(list: super::This, compute: bool) -> Option<u32> {
         Clean(u64),
         Publish([Root; SLOTS], ConstantSnapshot),
     }
+    let mut due = smallvec::SmallVec::<[u64; 8]>::new();
     let action = with_list(id, |lists| {
         let Some(entry) = lists.get_mut(&id) else {
             return Action::Clean(0);
         };
+        if pay && compute {
+            owed::take_due(entry, &mut due);
+        }
         if entry.dirty[w] || entry.offsets[w].is_none() {
             entry.dirty[w] = false;
             let roots = entry.roots[w];
@@ -358,6 +373,7 @@ fn flush_inner(list: super::This, compute: bool) -> Option<u32> {
             Action::Clean(entry.heap_dev[w])
         }
     });
+    owed::pay(due);
     match action {
         Action::Clean(last_heap) => {
             if !super::heap_roots::needs_publish(last_heap) {
@@ -391,7 +407,7 @@ fn flush_inner(list: super::This, compute: bool) -> Option<u32> {
 /// topology rebinds, which always emit `BindDescriptorSets` after `BindPipeline`).
 pub(crate) fn ensure_published(list: super::This, compute: bool) -> u32 {
     // Pipeline setup can still carry the previous shader’s tables. Trace only at dispatch.
-    flush_inner(list, compute).unwrap_or_else(|| offset_for(list, compute))
+    flush_inner(list, compute, false).unwrap_or_else(|| offset_for(list, compute))
 }
 
 /// [`publish`] for `list` and `compute` root arguments.
