@@ -50,6 +50,20 @@ pub static SUBMITTING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 /// [`SUBMITTING`] so compute recording and submission never block on graphics.
 pub static COMPUTE_SUBMITTING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
+static SUBMITTING_STAT: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("submitting");
+static COMPUTE_SUBMITTING_STAT: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("compute_submitting");
+static COMPUTE_RECORDER_STAT: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("recorder_compute");
+
+/// [`SUBMITTING`], locked: a wait is counted (`lock.submitting.*`) and, with `VICTORY_CRIT_PATH`, a span.
+pub fn lock_submitting() -> parking_lot::MutexGuard<'static, ()> {
+    SUBMITTING_STAT.lock(&SUBMITTING)
+}
+
+/// [`COMPUTE_SUBMITTING`], locked, counted the same way.
+pub fn lock_compute_submitting() -> parking_lot::MutexGuard<'static, ()> {
+    COMPUTE_SUBMITTING_STAT.lock(&COMPUTE_SUBMITTING)
+}
+
 /// The process's Vulkan submission state: primary graphics [`Recorder`],
 /// optional async compute [`Recorder`] on `Device::compute_family()`, lock-free
 /// timeline handles, and the cross-queue model (`super::xqueue`).
@@ -203,7 +217,7 @@ impl Shared {
 
     /// Locks the async compute [`Recorder`] (independent of [`Self::lock`]).
     pub fn lock_compute(&self) -> Option<parking_lot::MutexGuard<'_, Recorder>> {
-        self.compute.as_ref().map(|m| m.lock())
+        self.compute.as_ref().map(|m| COMPUTE_RECORDER_STAT.lock(m))
     }
 
     /// Before a present on `queue_id`: waits (bounded) for a backlog held
@@ -259,6 +273,7 @@ impl Shared {
         if let Some(guard) = self.recorder.try_lock() {
             return guard;
         }
+        let _crit = crate::critspan::LOCK_RECORDER.span();
         let started = Instant::now();
         let guard = self.recorder.lock();
         let ns = started.elapsed().as_nanos() as u64;

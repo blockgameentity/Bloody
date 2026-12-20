@@ -1,0 +1,167 @@
+# What guest-20 does inside `ExecuteCommandLists` / `Present` (2026-12-20, CPU-proved only)
+
+Read from `target/loop/w203-critpath`: the critical path was 95.3 ms/frame (frame 101 ms, GPU 58 ms, CPU-bound); 21.2 ms of it was
+`submit` hooks on guest-20 (`submit` 14.0, `execute` 5.9, `pipe_wait` 1.1) and 21.2 ms the title's own code on that thread, while
+guest-20 used only ~14 ms/frame of CPU. So ~28 ms of what the path charges to it was the thread **not running**: blocked in a lock
+inside our hook (parking_lot locks were not recorded), or descheduled. This adds what is needed to say which, and which stage.
+
+Nothing here has run on the title. Proof: unit tests (below), one end-to-end test through the real recorder, the recording-cost bench.
+
+## What was added
+
+### 1. Scheduler accounting on exact spans (`victory-core/src/critpath/sched.rs`)
+
+An exact span (`stage_begin_exact` .. `stage_end(.., Exact)`) reads `/proc/thread-self/schedstat` (one `pread` of a per-thread open
+descriptor: CPU ns run, run-queue delay ns) at both ends and writes the difference into the event: `e` = CPU ns, `f` = ns runnable but
+not on a core, flag `span_flags::CPU`. The wall time of a span then splits into **running** (CPU), **runnable** (the machine is loaded:
+a thread was ready and had no core) and **blocked** (the rest: a lock, a futex, a syscall). The stage timers that are exact spans
+(`submit`, `submit_lock`, `slot_wait`, `execute`, `timeline_wait`, `fence_block`, `pipe_wait`, `present`, `publish`, `import`, `texture`,
+`gpu_detile`) use it already. Bursts (`table_stamp`, list-record hooks) have no accounting (too frequent). A kernel without schedstat
+leaves the flag off and the analyzer says `(no CPU data)`.
+
+Cost (`cargo bench -p victory-core --bench critpath`, release): exact span 1.5 ns off, 44 ns on without accounting, **584 ns on with it**
+(two ~270 ns reads). A frame has a few hundred exact spans on the title's threads, but thousands where `texture` / `import` run (heap-scan,
+tex-prep), so keep the recorder on only for diagnostic loads (it already is).
+
+### 2. Named spans (`victory-gpu/src/critspan.rs`)
+
+Families are numbered from 256 on first use and named in the trace header. A span is one relaxed load while the recorder is off.
+
+**Stages of the call** (exact spans nested in `submit`, innermost wins in the analyzer, so the `submit` row keeps only what is left):
+
+| span | covers |
+|---|---|
+| `submit.stamp_join` | wait for deferred root-table stamps before the streams are cut (`stamp_defer::join_upto`; absent when the wait moved to the issue) |
+| `submit.streams` | `list::vulkan_streams`: each list's stream cloned under the list's own lock |
+| `submit.publish` | `roots::publish`: the submission's own root arguments |
+| `submit.inject` | `measure_offsets`, `take_null_binds`, `prepare::inject` (the bind put in front of each pass) |
+| `submit.plan` | `shared()`, lane choice, `take_value_waits`, carried slices, the `Pending` record |
+| `submit.handover` | `xq().submit_pending`: the cross-queue model, its lock, async admission, merge |
+| `submit.value_hold` | `value_hold::submit` (`VICTORY_VALUE_WAIT_HOLD`) |
+| `issue` | `queue_issue::issue` whole, inline on the title's thread, or on `xqueue-release` with `VICTORY_SUBMIT_ASYNC` |
+| `issue.stamp_join` / `.args_snap` / `.frame_dump` / `.framecap` / `.revalidate` | the hooks that read title memory or capture, before the locks / under them |
+| `issue.after_execute` | everything after `execute_streams_with_waits` while the recorder and submit lock are held |
+| `issue.free_retired` | retired imports freed (see 4) |
+| `issue.release` / `issue.writes` | recorder and submit lock let go; the label / fence writes |
+| `present.call`, `.sync_compute`, `.frame_dump`, `.framecap`, `.screenshot` | the title's `Present`: ordering the lanes, and each hook of the tail |
+
+(`slot_wait`, `execute`, `submit_lock` stay the existing stage timers.)
+
+**Locks** (a span is written **only when the acquisition really waited**: `LockStat` tries the lock first and the wait path starts the
+span; off or uncontended = one `try_lock`, what `lock()` does anyway):
+
+| span | lock |
+|---|---|
+| `lock.submitting`, `lock.compute_submitting` | the per-lane submit locks (`record::lock_submitting()`; also taken by `framecap` and the screenshot dump) |
+| `lock.recorder`, `lock.recorder_compute` | the queue lock (`Shared::lock` / `lock_compute`; `BLOCKED` counters unchanged) |
+| `lane_turn.graphics`, `lane_turn.compute` | the FIFO turn of a lane (`LaneOrder::acquire`) |
+| `lock.xqueue` | the cross-queue model's lock (every `xq().*` call: submit, issued, signal, wait, present, label) |
+| `lock.heap_roots`, `lock.heap_publish`, `lock.heap_owners`, `lock.dirty`, ... | every existing `LockStat` (they all became spans); `heap_publish` (the `PUBLISH` serializer) and `roots_shard` (list shards) are new |
+
+Each also appears as `lock.<name>.{waits,wait_us,max_us}` in `counters-*.json`, with or without the recorder (the new ones are new keys).
+
+### 3. Analyzer (`victory-harness/src/critpath/`)
+
+An exact span's **own** time is its interval less the exact spans nested in it and less the recorded waits inside it (a futex wait the
+walk charges elsewhere); its CPU / runnable are the span's less its children's. The walk now also tallies, per thread and family, the
+wall time on the path and how it split (`FramePath::sched`). New `perf crit` lines, before the top-segments list:
+
+```
+perf crit     submit spans on the path, ms/frame, 21.2 in all (own time, nested spans taken out): submit 4.10 (run 1.20 + runnable 0.30 + blocked 2.60); lock.submitting 3.50 (run 0.00 + runnable 0.00 + blocked 3.50); ...
+perf crit     job spans on the path, ms/frame, ...
+perf crit     lock and lane-turn waits on the path, ms/frame (a span exists only when the acquisition blocked): submit lock.submitting 3.50; job lock.heap_roots 1.10; ...
+```
+
+(Numbers illustrative.) Up to four roles, 12 families each, rows under 0.05 ms/frame left out. `(of X measured: ...)` = only part of that
+family's time on the path had accounting; `(no CPU data)` = none. Also in `victory-soak --critpath DIR`.
+
+### 4. Two runtime fixes (default on) and a cached lookup
+
+**`VICTORY_ISSUE_UNLOCKED` (default on; `=0` = old order).**
+- **Retired imports/buffers freed outside both locks.** `issue()` called `remap::release_with_compute` inside the `Ok` arm, holding the
+  recorder (the queue lock **every** thread that uploads a texture, builds a pipeline or takes a screenshot needs) *and* the lane's
+  submit lock; it decides which retired things the GPU is past and then **drops them there**: each drop is `vkFreeMemory` /
+  `vkDestroyBuffer` / an unmap. A frame that retires hundreds stood every other thread behind all of them. Now
+  `remap::take_due_with_compute` does the decision under the locks (the guard-table unlisting, gates and `PendingUnlist` -> `Unlisted`
+  stay ordered against this submission) and hands the entries back as `Gone`, freed (`Gone::free`) after `_submitting` is dropped,
+  still inside the lane's turn, so the next submission of the lane is held back exactly as before. Test:
+  `remap::tests::taking_the_due_things_frees_nothing_until_free_and_frees_what_release_would` (same things due, same counters, same
+  entries kept, with and without; nothing dropped before `free`).
+- **`texcopy::issued_on` skips its scan of every command of every stream** until a tagged copy was ever registered (`VICTORY_COPY_MEMORY`
+  is off by default): with an empty job table it cannot find anything, so the output is identical; it ran under both locks every issue.
+
+**`VICTORY_SLICE_TRACE` is read once** (`queue::slice_trace`): it was two `std::env::var_os` calls per `ExecuteCommandLists` (each takes the
+process environment lock and walks every variable).
+
+## What the code says (not measured)
+
+### Under `VICTORY_SUBMIT_ASYNC=1` the title's thread still does
+
+`submit_to_vulkan` up to the hand-over: the stamp join (unless it moved to the issue: `join_late`, default with the async submit),
+`vulkan_streams` (a clone of every command of every list), `roots::publish`, `measure_offsets`, `take_null_binds`, `prepare::inject`,
+`select_lane`, `take_value_waits`, the slice carry, **`admit()`** (waits up to 2 s on `space` while more than 64 submissions / 16,384
+slices are unissued, 20 ms with a held queue: it is the only place the title is throttled, `async_admit_block_us`), the model lock for
+`submit_deferred` + `kick` (publishes `STATS`/`LSTATS` under their own locks, wakes the worker), then after the call
+`fence_async::submitted` (`run_after`: another model lock round). The title's `Signal`/`Wait` and `Present` bookkeeping (`queue_timeline`,
+`isolator`, `skin_alloc`) also stay.
+
+### It moves to `xqueue-release`
+
+The `issue()` body: stamp join (`join_late`), `args_snap::inject`, `table_watch::gather`, **the lane turn, `slot_wait` (the GPU wait)**,
+`SUBMITTING`, the recorder lock, `revalidate`, `execute_streams_with_waits` (recording + `vkQueueSubmit`), all the post-execute
+bookkeeping, `remap` frees (now outside the locks), the label / fence writes, `xq.issued`. Frame dump, frame capture, the isolator and
+serial fences switch the async submit off (`async_on()`), so `issue.frame_dump` / `.framecap` only exist on the title's thread.
+
+### It does **not** change
+
+- `submit.streams` (the clone is proportional to the frame's commands; nothing makes it cheaper but a list that is not cloned).
+- `lock.xqueue` between the title thread, the worker and `Signal`/`Wait` callers: the same mutex; the async submit adds worker traffic to it.
+- Anything a *different* thread holds the title waits on: `LOCK_RECORDER`, `heap_roots`, `roots_shard` (the submit thread reads the lists
+  the job threads are recording), `stamp_defer` joins.
+
+### Looked at, left alone
+
+- `slice_carry::carried` (a loop over every slice of the submission, up to ~31k, with the recorder held): it is the ring's hazard
+  stamp, and a slice that is rewritten before it is stamped would wait on a stale value, so it stays ordered with the issue.
+- `recorder.completed()` (a timeline read) under the recorder: needs it.
+- `contention_line` takes a global mutex per submission (at most once a 5 s does work): trivial, not worth a change unseen.
+- `queue.rs` is 1,125 lines (cap 600): the new spans are the few lines they are, the split is for a change that is not this one.
+
+## What to read on the next diagnostic load
+
+```sh
+scripts/gpu env VICTORY_CRIT_PATH=1 VICTORY_GPU_TIMESTAMPS=1 ./target/release/victory-soak --window --for 80 \
+    --out target/loop/crit2 --max-rss 20480 -- ./target/release/victory run <title.exe> --execute
+victory-soak --critpath target/loop/crit2        # or read the `perf crit` lines of report.txt
+```
+
+1. **`perf crit     submit spans on the path ...`**: for the family `submit` (what is left of the call after the stages below),
+   `submit.streams`, `submit.publish`, `submit.inject`, `submit.plan`, `submit.handover`, `issue`, `issue.after_execute`, `execute`,
+   `slot_wait`. Each carries `run + runnable + blocked`.
+   - **blocked large, no lock span next to it**: a syscall or futex that is not one of ours (the allocator, `process_vm_readv`,
+     `vkQueueSubmit` inside `execute`, the driver). `execute` blocked = the driver. Name it with `--profile-threads guest-20`.
+   - **runnable large**: the machine is loaded (other builds); the path is longer than the code is. The w203 `job threads waited
+     runnable` ~7 ms/frame was this.
+   - **run large**: it is our code on the thread; the stage row says which.
+2. **`perf crit     lock and lane-turn waits on the path`**: `lock.submitting` / `lock.recorder` / `lane_turn.*` on `submit` = it waits for
+   the release worker, a texture upload or a screenshot holding them; the holder is the thread with the same family in its own row, or
+   the top segment on `xqueue-release`. `lock.xqueue` = the model lock. `lock.roots_shard` / `lock.heap_roots` / `lock.heap_publish` on
+   `job` = the job threads against the submit thread.
+3. **`issue.free_retired`** on the worker or the title thread: what the retired frees cost, now off the locks. Compare `lock.recorder`
+   on other threads' rows against a `VICTORY_ISSUE_UNLOCKED=0` run (a runtime switch, no warm).
+4. **`submit.handover`** large with `VICTORY_SUBMIT_ASYNC=1`: admission (`xqueue.async_admit_block_us`), not the code.
+5. `present.sync_compute`, `present.frame_dump`, `present.screenshot`: what the title's `Present` does beside the window sink
+   (`present`).
+6. The `top 10 segments` list is unchanged: `<role> hook <family>` rows are the same wall time the new lines split.
+
+If the new `submit` row says blocked and no lock span explains it, the next step is a `wait?`-style one: add the missing lock (every
+`LockStat` use is a span for free) or sample the thread (`--profile-threads guest-20`).
+
+## Tests
+
+- `victory-core`: schedstat parse / busy-then-asleep span (CPU ~ 20 of 40 ms), nesting of sched readings, `stage_begin` without accounting.
+- `victory-gpu`: contended `LockStat` leaves one named span with its wait (own process: the recorder is switched on through the
+  environment), a waiting lane turn leaves `lane_turn.<lane>`, family ids are stable, `remap` frees nothing until `free`.
+- `victory-harness`: a span splits into run / runnable / blocked with its nested spans and recorded waits taken out; the lines name
+  the lock waits and the split; `(no CPU data)` without accounting.
+- Full suites: `victory-core`, `victory-gpu` (1,597), `victory-harness` (494): all pass.

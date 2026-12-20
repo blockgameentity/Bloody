@@ -106,6 +106,7 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap::empty(0, 0, 32, false));
 static RANGE: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
 /// Serializes [`word`] / worker publishes so two threads never race on the same slots.
 static PUBLISH: Mutex<()> = Mutex::new(());
+static PUBLISH_LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("heap_publish");
 static FAST_DEV_ADDR: AtomicU64 = AtomicU64::new(0);
 static FAST_NEEDS_WORK: AtomicBool = AtomicBool::new(true);
 static FAST_NEXT_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
@@ -524,7 +525,7 @@ pub(crate) fn word() -> Option<(u32, u64)> {
 
 fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
     heap_stamp::flush_urgent();
-    let mut serial = Some(PUBLISH.lock());
+    let mut serial = Some(PUBLISH_LOCK.lock(&PUBLISH));
     if allow_cached {
         let dev = FAST_DEV_ADDR.load(Ordering::Acquire);
         if dev != 0 { return Some((RESOURCE_HEAP_SLOT, dev)); }

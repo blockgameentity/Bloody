@@ -140,3 +140,27 @@ fn a_panicking_holder_or_report_does_not_strand_the_lane() {
     waiter.join().unwrap();
     drop(ORDER.acquire());
 }
+
+/// A turn that had to wait is a `lane_turn.<lane>` span of the critical-path trace; the turn taken at once is not.
+/// Its own process under nextest, so the recorder can be switched on through the environment.
+#[test]
+fn a_turn_that_waits_leaves_a_lane_turn_span() {
+    use victory_core::critpath::{self, event::Kind, file};
+    static ORDER: LaneOrder = LaneOrder::new("test_lane");
+    let path = std::env::temp_dir().join(format!("lane-turn-test-{}.bin", std::process::id()));
+    // SAFETY: first thing in a single-threaded test process.
+    unsafe { std::env::set_var("VICTORY_CRIT_PATH", &path) };
+    assert!(critpath::on());
+    let first = ORDER.acquire();
+    let waiter = std::thread::Builder::new().name("turn-waiter".into()).spawn(|| drop(ORDER.acquire())).unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    drop(first);
+    waiter.join().unwrap();
+    critpath::flush();
+    let trace = file::parse(&std::fs::read(&path).unwrap()).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let id = trace.families.iter().find(|(_, n)| n == "lane_turn.test_lane").map(|(i, _)| *i).expect("named");
+    let by_thread = |name: &str| trace.threads.iter().find(|t| t.name == name).map_or(0, |t| t.events.iter().filter(|e| e.kind() == Some(Kind::Span) && e.b == u64::from(id)).count());
+    assert_eq!(by_thread("turn-waiter"), 1);
+    assert_eq!(trace.threads.iter().flat_map(|t| &t.events).filter(|e| e.b == u64::from(id)).count(), 1);
+}

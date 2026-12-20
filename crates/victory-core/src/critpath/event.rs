@@ -13,7 +13,9 @@ pub const EVENT_BYTES: usize = 64;
 /// |---|---|---|---|---|---|---|
 /// | [`Kind::Wait`] | begin | handle | signal ns (0 none) | title call site | wait result | waker thread (`NO_THREAD` none) |
 /// | [`Kind::Signal`] | handle | 0 | 0 | title call site | 0 | 0 |
-/// | [`Kind::Span`] | begin | family | count | busy ns | 0 | 0 |
+/// | [`Kind::Span`] | begin | family | count | busy ns | CPU ns run inside (flag `span_flags::CPU`) | 0 |
+///
+/// An exact span with `span_flags::CPU` also carries, in `f`, the ns it sat runnable behind other threads.
 /// | [`Kind::Poll`] | completed value | highest signalled value | 0 | title call site | 0 | 0 |
 /// | [`Kind::Arm`] | value | handle | 0 | 0 | 0 | 0 |
 /// | [`Kind::Present`] | frame | 0 | 0 | 0 | 0 | 0 |
@@ -63,6 +65,10 @@ pub mod span_flags {
     /// An apportioned span: `d` ns of busy time spread over `[a, t]`, with title code between (a burst of many
     /// short calls). Without the flag the whole interval is the span (an exact span).
     pub const APPORTION: u8 = 1;
+    /// An exact span read the thread's scheduler accounting at both ends: `e` is the CPU ns it ran, `f` the ns it
+    /// sat runnable behind other threads; the rest of the wall time was blocked (a lock, a futex, a syscall).
+    /// Inclusive of the exact spans nested inside it (the analyzer makes them exclusive).
+    pub const CPU: u8 = 2;
 }
 
 /// Flags of a [`Kind::Poll`].

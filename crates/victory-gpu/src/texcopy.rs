@@ -95,6 +95,9 @@ static SPENT_US: AtomicU64 = AtomicU64::new(0);
 /// whose rows held any non-zero byte, mips put in place.
 static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+/// Whether a job was ever registered: until then no submission can carry a tagged copy and `issued_on` need not look.
+static EVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The size of the staging buffer a snapshot of `bytes` is kept in.
 fn class_of(bytes: u64) -> u64 {
     bytes.next_power_of_two().max(64 << 10)
@@ -134,6 +137,7 @@ pub(crate) fn give(staging: Staging) {
 
 /// Registers `job`; the id goes in the copy's `note`.
 pub(crate) fn register(job: Job) -> u64 {
+    EVER.store(true, Relaxed);
     let mut table = TABLE.lock();
     let id = table.next;
     table.next += 1;
@@ -167,6 +171,9 @@ pub(crate) fn issued(value: u64, streams: &[Stream]) {
 /// `streams` were submitted on the given lane (`compute == true` for async
 /// compute, `false` for graphics) as `value`.
 pub(crate) fn issued_on(compute: bool, value: u64, streams: &[Stream]) {
+    if crate::queue_issue::unlocked_on() && !EVER.load(Relaxed) {
+        return;
+    }
     let mut found = Vec::new();
     for stream in streams {
         for command in stream.commands() {

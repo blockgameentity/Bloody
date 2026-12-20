@@ -45,7 +45,7 @@ use hang_list::{Stuck, snapshot};
 pub mod submit2;
 pub mod xqueue;
 pub use shared::{
-    COMPUTE_SUBMITTING, SUBMITTING, Shared, SlotWait, contention, contention_line,
+    COMPUTE_SUBMITTING, SUBMITTING, Shared, SlotWait, contention, contention_line, lock_compute_submitting, lock_submitting,
 };
 pub use submit2::{QueueLane, async_compute_enabled};
 

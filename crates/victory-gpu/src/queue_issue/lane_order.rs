@@ -50,6 +50,8 @@ pub(super) struct LaneOrder {
     next: AtomicU64,
     state: Mutex<State>,
     cv: Condvar,
+    /// The critical-path span of a turn that had to wait.
+    fam: crate::critspan::Fam,
 }
 
 impl LaneOrder {
@@ -62,6 +64,7 @@ impl LaneOrder {
                 holder: None,
             }),
             cv: Condvar::new(),
+            fam: crate::critspan::Fam::prefixed("lane_turn.", lane),
         }
     }
 
@@ -75,6 +78,7 @@ impl LaneOrder {
         let me = std::thread::current();
         let mut state = self.state.lock();
         if state.active != ticket {
+            let _crit = self.fam.span();
             let began = Instant::now();
             let mut report = Some(report);
             while state.active != ticket {

@@ -114,3 +114,58 @@ fn off_by_default_and_a_wait_before_start_records_nothing() {
     assert!(!on() || std::env::var_os("VICTORY_CRIT_PATH").is_some());
     assert_eq!(wait_begin() == 0, !on());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_exact_span_carries_the_cpu_it_ran_and_a_blocked_one_does_not() {
+    let path = started();
+    if sched::thread_sched().is_none() {
+        return;
+    }
+    // Busy for 20 ms, then asleep for 20 ms, inside one exact span.
+    let t = stage_begin_exact();
+    let spin = std::time::Instant::now();
+    while spin.elapsed() < std::time::Duration::from_millis(20) {
+        std::hint::black_box(0);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    stage_end(300, t, StageMode::Exact);
+    // A span closed as exact without `stage_begin_exact` has no CPU figure.
+    let t = stage_begin();
+    stage_end(301, t, StageMode::Exact);
+    {
+        let _g = span(302);
+    }
+    flush();
+    let trace = file::parse(&std::fs::read(&path).unwrap()).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let th = trace.threads.iter().find(|t| !t.events.is_empty()).unwrap();
+    let by = |fam: u64| th.events.iter().find(|e| e.b == fam).unwrap();
+    let busy_then_asleep = by(300);
+    assert_ne!(busy_then_asleep.flags & span_flags::CPU, 0);
+    let wall = busy_then_asleep.t - busy_then_asleep.a;
+    assert!(wall >= 38_000_000, "{wall}");
+    assert!(busy_then_asleep.e >= 15_000_000, "ran the spin: {}", busy_then_asleep.e);
+    assert!(busy_then_asleep.e <= wall - 15_000_000, "did not run while asleep: cpu {} wall {wall}", busy_then_asleep.e);
+    assert_eq!(by(301).flags & span_flags::CPU, 0);
+    assert_ne!(by(302).flags & span_flags::CPU, 0);
+}
+
+#[test]
+fn nested_exact_spans_keep_their_own_scheduler_readings() {
+    let path = started();
+    let outer = stage_begin_exact();
+    let burst = stage_begin();
+    let inner = stage_begin_exact();
+    stage_end(311, inner, StageMode::Exact);
+    stage_end(310, burst, StageMode::Burst);
+    stage_end(312, outer, StageMode::Exact);
+    flush();
+    let trace = file::parse(&std::fs::read(&path).unwrap()).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let th = trace.threads.iter().find(|t| !t.events.is_empty()).unwrap();
+    let outer_ev = th.events.iter().find(|e| e.b == 312).unwrap();
+    let inner_ev = th.events.iter().find(|e| e.b == 311).unwrap();
+    assert_eq!(outer_ev.flags & span_flags::CPU, inner_ev.flags & span_flags::CPU);
+    assert!(inner_ev.a >= outer_ev.a && inner_ev.t <= outer_ev.t);
+}

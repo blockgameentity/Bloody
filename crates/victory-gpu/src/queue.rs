@@ -316,10 +316,17 @@ fn note_plane_color_space(parameters: *const Plane, planes: u32) {
 /// show as hundreds behind, and it never does. So the recorded offset is not
 /// the stale thing the GPU probe's serial suggested, and the next question is
 /// what the shader's load actually addresses.
+/// `VICTORY_SLICE_TRACE` is set (read once: it is asked twice a submission, and an environment lookup takes the
+/// process's environment lock and walks every variable).
+fn slice_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLICE_TRACE").is_some())
+}
+
 fn measure_offsets(streams: &[victory_vulkan::stream::Stream], now: u32) {
     use victory_vulkan::stream::{Command, handles};
     use std::sync::atomic::{AtomicU64, Ordering};
-    if std::env::var_os("VICTORY_SLICE_TRACE").is_none() {
+    if !slice_trace() {
         return;
     }
     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -406,9 +413,14 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     let stamp_ticket = crate::list::stamp_defer::needed(lists.iter().map(|&l| crate::list::stamp_ticket_of(l)));
     let join_late = stamp_ticket != 0 && crate::list::stamp_defer::join_at_issue() && !crate::list::value_wait_hold();
     if !join_late {
+        let _span = crate::critspan::SUBMIT_STAMP_JOIN.span();
         crate::list::stamp_defer::join_upto(stamp_ticket);
     }
-    let Some(streams) = crate::list::vulkan_streams(lists) else {
+    let streams = {
+        let _span = crate::critspan::SUBMIT_STREAMS.span();
+        crate::list::vulkan_streams(lists)
+    };
+    let Some(streams) = streams else {
         return;
     };
     head.lap(0);
@@ -427,14 +439,18 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     // than where the title set them: a console bind is title-wide and a list
     // here becomes its own command buffer, so the submission is the last place
     // that can still put the arguments in force into the block a frame reads.
-    let published = crate::list::roots::publish();
+    let published = {
+        let _span = crate::critspan::SUBMIT_PUBLISH.span();
+        crate::list::roots::publish()
+    };
     head.lap(1);
+    let inject_span = crate::critspan::SUBMIT_INJECT.span();
     measure_offsets(&streams, published);
     // Whether the submission's own bind is injected at all: the `None` arm
     // below replays the recorded offsets untouched, and that one number
     // decides whether the shader can be reading an old slice because nothing
     // replaced the offset or in spite of its replacement.
-    if std::env::var_os("VICTORY_SLICE_TRACE").is_some() {
+    if slice_trace() {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SAID: AtomicU64 = AtomicU64::new(0);
         let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
@@ -455,7 +471,9 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
         .map(|&list| crate::pipeline::draw_state::take_null_binds(list))
         .collect();
     let streams = prepare::inject(streams, lists, nulls);
+    drop(inject_span);
     head.lap(2);
+    let plan_span = crate::critspan::SUBMIT_PLAN.span();
     let Some(shared) = crate::record::shared() else {
         return;
     };
@@ -470,6 +488,8 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     slices.push(crate::list::roots::carry::slice_at(published));
     if crate::list::value_wait_hold() {
         // Cut at the lists that wait for a value not written yet (`crate::value_hold`).
+        drop(plan_span);
+        let _span = crate::critspan::SUBMIT_VALUE_HOLD.span();
         let s = crate::value_hold::Submission {
             queue: queue_id,
             queue_kind,
@@ -486,9 +506,13 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
         return;
     }
     let pending = crate::queue_issue::Pending { streams, queue_kind, lists: lists.len(), slices, enter_us, between_us, planned_us: enter_us.map_or(0, |_| crate::queue_timeline::unix_us()), writes: Vec::new(), skin: lists.iter().flat_map(|&l| crate::skin_order::take(l)).collect(), tile_writes: crate::phys::vram_tiles_wait::of_lists(lists.iter().map(|&l| l as usize)), stamp_ticket: if join_late { stamp_ticket } else { 0 } };
+    drop(plan_span);
     // Issued now, or held behind a `Wait` whose `Signal` has not come
     // (`crate::record::xqueue`): then the release worker issues it, in order.
-    if let Some(ticket) = shared.xq().submit_pending(queue_id, lane, value_wait, pending) {
+    let handover = crate::critspan::SUBMIT_HANDOVER.span();
+    let ticket = shared.xq().submit_pending(queue_id, lane, value_wait, pending);
+    drop(handover);
+    if let Some(ticket) = ticket {
         crate::queue_issue::issue(shared, ticket);
     }
 }
@@ -737,6 +761,7 @@ extern "win64" fn present(
 ) -> HRESULT {
     let _ = this;
     let called = crate::timeline::span("the title's Present");
+    let _crit = crate::critspan::PRESENT_CALL.span();
     // Submissions sent to the card and not waited for are settled first,
     // and what that frees runs in its own order, before anything is forced.
     // shortcut: what a queue still holds at a present runs now, whatever

@@ -292,11 +292,39 @@ pub(crate) fn release_with_compute(graphics_done: u64, compute_done: u64) {
     release_when(graphics_done, compute_done, table_published());
 }
 
+/// What [`take_due_with_compute`] left to free: dropping it later (see [`Gone::free`]) is what releases the memory.
+/// Dropping an import is a driver call (`vkFreeMemory`, an unmap), too long for a thread that holds the queue lock.
+#[must_use = "the retired things are only freed by `free()`"]
+pub(crate) struct Gone(Vec<Entry>);
+
+impl Gone {
+    /// Frees what was taken (counted as [`release_with_compute`] counts it).
+    pub(crate) fn free(self) {
+        finish(self.0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// [`release_with_compute`] without the freeing: everything is decided now (the guard-table unlisting, the gates,
+/// which entries stay) and what is due is handed back, to be dropped by the caller once it holds no lock another
+/// thread needs (`VICTORY_ISSUE_UNLOCKED`).
+pub(crate) fn take_due_with_compute(graphics_done: u64, compute_done: u64) -> Gone {
+    Gone(take_due(graphics_done, compute_done, table_published()))
+}
+
 fn release_when(graphics_done: u64, compute_done: u64, published: bool) {
+    finish(take_due(graphics_done, compute_done, published));
+}
+
+fn take_due(graphics_done: u64, compute_done: u64, published: bool) -> Vec<Entry> {
     let gone: Vec<Entry> = {
         let mut retired = RETIRED.lock();
         if retired.is_empty() {
-            return;
+            return Vec::new();
         }
         let issued_gfx = ISSUED.load(Relaxed);
         let issued_compute = COMPUTE_ISSUED.load(Relaxed);
@@ -355,7 +383,7 @@ fn release_when(graphics_done: u64, compute_done: u64, published: bool) {
         *retired = kept;
         due
     };
-    finish(gone);
+    gone
 }
 
 /// Frees every retired thing now: the device is idle or going away.
@@ -413,6 +441,40 @@ mod tests {
         assert!(!dropped_b.load(Relaxed), "b waits for its own margin");
         release(150 + MARGIN);
         assert!(dropped_b.load(Relaxed), "b released");
+    }
+
+    /// What the issue path now does (`VICTORY_ISSUE_UNLOCKED`): the same things are due as with
+    /// `release_when`, nothing is dropped until `free`, and the counters read the same afterwards.
+    #[test]
+    fn taking_the_due_things_frees_nothing_until_free_and_frees_what_release_would() {
+        let _serial = crate::test_serial::lock();
+        let scenario = |take: bool| {
+            reset_for_test();
+            note_issued(100);
+            let flags: Vec<Arc<AtomicBool>> = (0..3).map(|_| Arc::new(AtomicBool::new(false))).collect();
+            retire(Box::new(Flag(Arc::clone(&flags[0]))));
+            retire(Box::new(Flag(Arc::clone(&flags[1]))));
+            note_issued(500);
+            retire(Box::new(Flag(Arc::clone(&flags[2]))));
+            let before = counts().2;
+            // The queue is past the first two (issued 100 + margin) but not the third (500 + margin).
+            let past = 100 + MARGIN;
+            if take {
+                let gone = Gone(take_due(past, u64::MAX, true));
+                assert_eq!(gone.len(), 2);
+                assert!(flags.iter().all(|f| !f.load(Relaxed)), "nothing is dropped while the caller holds its locks");
+                assert_eq!(counts().2, before, "and nothing is counted as released yet");
+                gone.free();
+            } else {
+                release_when(past, u64::MAX, true);
+            }
+            (flags.iter().map(|f| f.load(Relaxed)).collect::<Vec<_>>(), counts().2 - before, deferred())
+        };
+        let old = scenario(false);
+        let new = scenario(true);
+        assert_eq!(old, new);
+        assert_eq!(new.0, [true, true, false]);
+        assert_eq!(new.1, 2);
     }
 
     /// A test double for an import: logs `unlist` and `free` in order.

@@ -94,6 +94,7 @@ impl Analysis {
         if !self.gpu_timeline && shown.iter().any(|r| r.0 == "GPU-wait") {
             out.push("perf crit     GPU-wait is not split into busy / idle: no queue timeline with GPU marks (VICTORY_GPU_TIMESTAMPS=1)".to_owned());
         }
+        out.extend(self.sched_lines(n));
         out.extend(self.top_lines(top, n));
         let (lost, events) = (self.model.lost, self.model.events);
         let jumps = self.frames.iter().map(|f| f.jumps).sum::<usize>() as f64 / n as f64;
@@ -172,5 +173,81 @@ impl Analysis {
                 format!("  frame {:<8} {:6.1} ms  {} jumps  {}", f.frame, ms(f.len as f64), f.jumps, top.join(", "))
             })
             .collect()
+    }
+}
+
+/// One row of the span table: a family's time on the path and how it splits.
+struct SpanRow {
+    name: String,
+    wall: f64,
+    known: f64,
+    run: f64,
+    runnable: f64,
+}
+
+impl SpanRow {
+    fn text(&self, n: f64) -> String {
+        let ms = |v: f64| ms(v / n);
+        let blocked = (self.known - self.run - self.runnable).max(0.0);
+        if self.known <= 0.0 {
+            format!("{} {:.2} (no CPU data)", self.name, ms(self.wall))
+        } else if self.known < self.wall * 0.95 {
+            format!("{} {:.2} (of {:.2} measured: run {:.2} + runnable {:.2} + blocked {:.2})", self.name, ms(self.wall), ms(self.known), ms(self.run), ms(self.runnable), ms(blocked))
+        } else {
+            format!("{} {:.2} (run {:.2} + runnable {:.2} + blocked {:.2})", self.name, ms(self.wall), ms(self.run), ms(self.runnable), ms(blocked))
+        }
+    }
+}
+
+impl Analysis {
+    /// Lines for the exact spans on the path, per role: each family's own time (spans nested in it taken out)
+    /// split by the scheduler accounting into running on a core, runnable behind other threads, and blocked
+    /// (a lock, a futex, a syscall: time the thread was neither on a core nor in the run queue). Then the lock
+    /// waits on their own: those spans exist only when an acquisition really blocked.
+    pub(super) fn sched_lines(&self, n: usize) -> Vec<String> {
+        let mut by_role: HashMap<String, HashMap<u16, [u64; 4]>> = HashMap::new();
+        for f in &self.frames {
+            for (&(th, fam), row) in &f.sched {
+                let acc = by_role.entry(self.role(th).to_owned()).or_default().entry(fam).or_default();
+                acc.iter_mut().zip(row).for_each(|(a, r)| *a += r);
+            }
+        }
+        let rows_of = |fams: &HashMap<u16, [u64; 4]>, keep: &dyn Fn(&str) -> bool| -> Vec<SpanRow> {
+            let mut v: Vec<SpanRow> = fams
+                .iter()
+                .map(|(&id, r)| SpanRow { name: self.family(id), wall: r[0] as f64, known: r[1] as f64, run: r[2] as f64, runnable: r[3] as f64 })
+                .filter(|r| keep(&r.name) && ms(r.wall / n as f64) >= 0.05)
+                .collect();
+            v.sort_by(|a, b| b.wall.total_cmp(&a.wall).then_with(|| a.name.cmp(&b.name)));
+            v
+        };
+        let n = n as f64;
+        let mut roles: Vec<(&String, &HashMap<u16, [u64; 4]>)> = by_role.iter().collect();
+        roles.sort_by(|a, b| {
+            let w = |m: &HashMap<u16, [u64; 4]>| m.values().map(|r| r[0]).sum::<u64>();
+            w(b.1).cmp(&w(a.1)).then_with(|| a.0.cmp(b.0))
+        });
+        let mut out = Vec::new();
+        for (role, fams) in roles.iter().take(4) {
+            let rows = rows_of(fams, &|_| true);
+            if rows.is_empty() {
+                continue;
+            }
+            let total: f64 = rows.iter().map(|r| r.wall).sum();
+            let list: Vec<String> = rows.iter().take(12).map(|r| r.text(n)).collect();
+            out.push(format!("perf crit     {role} spans on the path, ms/frame, {:.1} in all (own time, nested spans taken out): {}", ms(total / n), list.join("; ")));
+        }
+        let mut locks: Vec<(String, f64)> = Vec::new();
+        for (role, fams) in &by_role {
+            for r in rows_of(fams, &|name| name.starts_with("lock.") || name.starts_with("lane_turn.")) {
+                locks.push((format!("{role} {}", r.name), r.wall));
+            }
+        }
+        locks.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        if !locks.is_empty() {
+            let list: Vec<String> = locks.iter().take(10).map(|(k, v)| format!("{k} {:.2}", ms(v / n))).collect();
+            out.push(format!("perf crit     lock and lane-turn waits on the path, ms/frame (a span exists only when the acquisition blocked): {}", list.join("; ")));
+        }
+        out
     }
 }

@@ -75,6 +75,8 @@ pub(super) type Lists = FxHashMap<usize, ListRoots>;
 
 pub(super) const SHARDS: usize = 64;
 static SHARD: [Mutex<Option<Lists>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
+/// Waits for a list shard (the submit thread reading lists a job thread is recording): `lock.roots_shard.*`.
+static SHARD_LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("roots_shard");
 
 pub(super) fn shard_of(id: usize) -> usize {
     // List objects are heap allocations a few hundred bytes apart: mix before taking bits.
@@ -83,7 +85,7 @@ pub(super) fn shard_of(id: usize) -> usize {
 
 /// The map holding `id`'s entry (and some other lists'), locked for `f`.
 pub(super) fn with_list<R>(id: usize, f: impl FnOnce(&mut Lists) -> R) -> R {
-    let mut guard = SHARD[shard_of(id)].lock();
+    let mut guard = SHARD_LOCK.lock(&SHARD[shard_of(id)]);
     f(guard.get_or_insert_with(FxHashMap::default))
 }
 

@@ -246,3 +246,80 @@ fn example_output() {
         println!("{line}");
     }
 }
+
+impl B {
+    /// An exact span that carries scheduler accounting: `cpu` and `runnable` ms of its own interval.
+    fn span_cpu(mut self, tid: u16, family: u64, begin: u64, end: u64, cpu: u64, runnable: u64) -> B {
+        let mut e = Event::new(Kind::Span, end * MS);
+        (e.a, e.b, e.c, e.d, e.e, e.f, e.flags) = (begin * MS, family, 1, (end - begin) * MS, cpu * MS, runnable * MS, span_flags::CPU);
+        self.push(tid, e);
+        self
+    }
+
+    fn family(mut self, id: u16, name: &str) -> B {
+        self.trace.families.push((id, name.into()));
+        self
+    }
+}
+
+/// A submit thread: `submit` [0, 100] ran 30 ms of CPU and sat runnable 10 ms, with a lock wait nested in
+/// [20, 60] (no CPU: blocked) and `streams` [70, 90] (15 ms of CPU) inside it.
+fn submit_thread() -> B {
+    B::new()
+        .family(300, "lock.submitting")
+        .family(301, "submit.streams")
+        .thread(1, "guest-20")
+        .present(1, 0, 1)
+        .span_cpu(1, 1, 0, 100, 45, 10)
+        .span_cpu(1, 300, 20, 60, 0, 0)
+        .span_cpu(1, 301, 70, 90, 15, 0)
+        .present(1, 100, 2)
+}
+
+#[test]
+fn a_span_splits_into_running_runnable_and_blocked_with_nested_spans_taken_out() {
+    let a = submit_thread().walk(vec![]);
+    let f = &a.frames[0];
+    assert_eq!(total(&a), f.len);
+    let th = 0;
+    let row = |fam: u16| f.sched[&(th, fam)];
+    // The lock wait: 40 ms, all blocked.
+    assert_eq!(row(300), [40 * MS, 40 * MS, 0, 0]);
+    // `streams`: 20 ms, 15 of them running.
+    assert_eq!(row(301), [20 * MS, 20 * MS, 15 * MS, 0]);
+    // `submit` itself: 100 - 40 - 20 = 40 ms of its own, with 45 - 0 - 15 = 30 ms of CPU and 10 ms runnable.
+    assert_eq!(row(1), [40 * MS, 40 * MS, 30 * MS, 10 * MS]);
+}
+
+#[test]
+fn a_recorded_wait_inside_a_span_does_not_count_as_blocked_time_of_the_span() {
+    // 100 ms span, a 50 ms recorded wait inside it; the other 50 ms ran 25 ms on a core.
+    let b = B::new()
+        .thread(1, "guest-20")
+        .present(1, 0, 1)
+        .span_cpu(1, 1, 0, 100, 25, 0)
+        .wait(1, 20, 70, None, 0)
+        .present(1, 100, 2);
+    let a = b.walk(vec![]);
+    let f = &a.frames[0];
+    // The walk charges the wait elsewhere; the running stretches [0, 20) and [70, 100) are the span's: 50 ms.
+    let row = f.sched[&(0, 1)];
+    assert_eq!(row[0], 50 * MS);
+    assert_eq!((row[2], row[3]), (25 * MS, 0), "half of the running stretch ran, the rest was blocked");
+}
+
+#[test]
+fn the_report_names_the_split_of_the_submit_thread_and_its_lock_waits() {
+    let a = submit_thread().walk(vec![]);
+    let text = a.lines(5).join("\n");
+    assert!(text.contains("lock.submitting 40.00 (run 0.00 + runnable 0.00 + blocked 40.00)"), "{text}");
+    assert!(text.contains("lock and lane-turn waits on the path"), "{text}");
+    assert!(text.contains("submit.streams 20.00 (run 15.00 + runnable 0.00 + blocked 5.00)"), "{text}");
+}
+
+#[test]
+fn a_span_without_accounting_says_so() {
+    let a = chain().walk(vec![]);
+    let text = a.sched_lines(1).join("\n");
+    assert!(text.contains("(no CPU data)"), "{text}");
+}

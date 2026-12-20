@@ -42,6 +42,7 @@ pub(crate) fn present_frame(this: This, frame: u64, shown: Option<usize>) {
         }
         _ => {
             if let Some(shared) = shared {
+                let _span = crate::critspan::PRESENT_SYNC_COMPUTE.span();
                 shared.sync_present_compute(this as usize);
             }
             crate::isolator::on_present();
@@ -54,10 +55,19 @@ pub(crate) fn present_frame(this: This, frame: u64, shown: Option<usize>) {
 
 /// The part of a present that reads the finished frame.
 fn tail(frame: u64, shown: Option<usize>) {
-    crate::frame_dump::on_present(frame, shown);
-    crate::settled::on_present(frame, shown);
-    crate::framecap::on_present(frame, shown);
-    crate::screenshot::capture_frame(frame, shown);
+    {
+        let _span = crate::critspan::PRESENT_FRAME_DUMP.span();
+        crate::frame_dump::on_present(frame, shown);
+        crate::settled::on_present(frame, shown);
+    }
+    {
+        let _span = crate::critspan::PRESENT_FRAMECAP.span();
+        crate::framecap::on_present(frame, shown);
+    }
+    {
+        let _span = crate::critspan::PRESENT_SCREENSHOT.span();
+        crate::screenshot::capture_frame(frame, shown);
+    }
     // The window, when this run has one: the frame is blitted into its swapchain here, on the thread
     // that presents (the title's, or the release worker's with an async present), so a vsynced
     // present paces it.

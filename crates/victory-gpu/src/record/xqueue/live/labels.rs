@@ -68,7 +68,7 @@ impl<P: Send + 'static> Live<P> {
         // a 32-bit wait, memory's high half beside a 32-bit write for a 64-bit one.
         let other = label_fence(at, !wide);
         let cross = label_value(other);
-        let mut st = self.state.lock();
+        let mut st = self.st();
         let mut ended = 0;
         for (n, (fence, v)) in [Some((own, value & mask)), cross.map(|v| (other, v))].into_iter().flatten().enumerate() {
             let mut now = 0;
@@ -102,7 +102,7 @@ impl<P: Send + 'static> Live<P> {
 
     /// Whether a recorded write already reaches `fence >= value` (a wait on it resolves without a hold).
     pub fn label_known(&self, fence: FenceId, value: u64) -> bool {
-        self.precise && self.state.lock().model.label_known(fence, value)
+        self.precise && self.st().model.label_known(fence, value)
     }
 }
 

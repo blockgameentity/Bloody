@@ -30,6 +30,7 @@ mod dump;
 pub mod event;
 pub mod file;
 pub mod ring;
+pub mod sched;
 
 pub use dump::{default_path, default_path_for, flush, register_family};
 use dump::{RINGS, Registered, start};
@@ -103,6 +104,8 @@ struct Local {
     nested: Cell<u64>,
     bursts: [Cell<Burst>; NB],
     last_poll: Cell<(u64, bool)>,
+    /// The scheduler reading at the begin of each open exact span, by nesting depth (`stage_begin_exact`).
+    sched: [Cell<Option<sched::Sched>>; SCHED_DEPTH],
 }
 
 #[derive(Clone, Copy)]
@@ -119,6 +122,7 @@ impl Burst {
 }
 
 const NB: usize = 8;
+const SCHED_DEPTH: usize = 8;
 const NO_RING: u16 = u16::MAX;
 
 thread_local! {
@@ -129,6 +133,7 @@ thread_local! {
         nested: Cell::new(0),
         bursts: [const { Cell::new(Burst::EMPTY) }; NB],
         last_poll: Cell::new((u64::MAX, false)),
+        sched: [const { Cell::new(None) }; SCHED_DEPTH],
     } };
 }
 
@@ -236,38 +241,80 @@ pub enum StageMode {
 /// Opens a stage span: the begin time, or 0 when off.
 #[inline]
 pub fn stage_begin() -> u64 {
+    open(false)
+}
+
+/// [`stage_begin`] for a span that will be closed as [`StageMode::Exact`]: also reads this thread's scheduler
+/// accounting, so the event can say how much of its wall time was running, runnable or blocked.
+#[inline]
+pub fn stage_begin_exact() -> u64 {
+    open(true)
+}
+
+#[inline]
+fn open(exact: bool) -> u64 {
     if !on() {
         return 0;
     }
-    let _ = LOCAL.try_with(|l| l.depth.set(l.depth.get() + 1));
+    let _ = LOCAL.try_with(|l| {
+        let d = l.depth.get() as usize;
+        l.depth.set(d as u32 + 1);
+        if let Some(slot) = l.sched.get(d) {
+            slot.set(if exact { sched::thread_sched() } else { None });
+        }
+    });
     now_ns()
 }
 
-/// Closes a stage span opened by [`stage_begin`] (`begin` 0 = nothing).
+/// Closes a stage span opened by [`stage_begin`] / [`stage_begin_exact`] (`begin` 0 = nothing).
 pub fn stage_end(family: u16, begin: u64, mode: StageMode) {
     if begin == 0 {
         return;
     }
     let end = now_ns();
-    let outer = LOCAL
+    let started = LOCAL
         .try_with(|l| {
             let d = l.depth.get().saturating_sub(1);
             l.depth.set(d);
             if d == 0 {
                 l.nested.set(l.nested.get() + end.saturating_sub(begin));
             }
-            d == 0
+            l.sched.get(d as usize).and_then(Cell::take)
         })
-        .unwrap_or(false);
-    let _ = outer;
+        .unwrap_or(None);
     match mode {
         StageMode::Burst => burst_add(family, begin, end, end.saturating_sub(begin)),
         StageMode::Exact => {
             flush_bursts();
             let mut ev = Event::new(Kind::Span, end);
             (ev.a, ev.b, ev.c, ev.d) = (begin, u64::from(family), 1, end.saturating_sub(begin));
+            if let Some(from) = started
+                && let Some(to) = sched::thread_sched()
+            {
+                let ran = from.since(to);
+                (ev.e, ev.f, ev.flags) = (ran.cpu_ns, ran.delay_ns, span_flags::CPU);
+            }
             push(ev);
         }
+    }
+}
+
+/// An exact span of `family` from now to its drop (cheap no-op while the recorder is off): for a stage of our own
+/// code or a lock that actually waited.
+#[must_use]
+pub struct SpanGuard {
+    family: u16,
+    begin: u64,
+}
+
+#[inline]
+pub fn span(family: u16) -> SpanGuard {
+    SpanGuard { family, begin: stage_begin_exact() }
+}
+
+impl Drop for SpanGuard {
+    fn drop(&mut self) {
+        stage_end(self.family, self.begin, StageMode::Exact);
     }
 }
 

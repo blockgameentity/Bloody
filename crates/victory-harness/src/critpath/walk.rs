@@ -38,6 +38,9 @@ pub struct FramePath {
     pub by: HashMap<(usize, Cat), u64>,
     /// `(thread, category, site)`: the finer rows the top-segments list is made of.
     pub seg: HashMap<(usize, Cat, u64), u64>,
+    /// `(thread, span family)` -> [wall ns on the path, ns of it whose span carried scheduler accounting, running ns,
+    /// runnable ns] over the exact spans on the path (blocked = known - running - runnable).
+    pub sched: HashMap<(usize, u16), [u64; 4]>,
     pub jumps: usize,
 }
 
@@ -123,6 +126,7 @@ impl Walker<'_> {
                     self.gpu_wait(out, th, pos, end, u64::from(f));
                 } else {
                     out.add(th, Cat::Hook(f), pos, end, 0);
+                    out.add_sched(th, f, end - pos, p.sched);
                 }
             } else {
                 let len = end - pos;
@@ -156,6 +160,16 @@ impl Walker<'_> {
 }
 
 impl FramePath {
+    fn add_sched(&mut self, th: usize, family: u16, ns: u64, shares: Option<(f64, f64)>) {
+        let row = self.sched.entry((th, family)).or_default();
+        row[0] += ns;
+        if let Some((run, runnable)) = shares {
+            row[1] += ns;
+            row[2] += (ns as f64 * run) as u64;
+            row[3] += (ns as f64 * runnable) as u64;
+        }
+    }
+
     fn add(&mut self, th: usize, cat: Cat, a: u64, b: u64, site: u64) {
         self.add_ns(th, cat, b.saturating_sub(a), site);
     }

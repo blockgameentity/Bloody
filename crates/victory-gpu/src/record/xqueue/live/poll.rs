@@ -39,7 +39,7 @@ impl<P: Send + 'static> Live<P> {
     /// The poll thread: parked while nothing is held; while a queue is held, reads every held fence
     /// each `every` and wakes the release worker when a hold ended.
     fn poller(&'static self, every: Duration) {
-        let mut st = self.state.lock();
+        let mut st = self.st();
         loop {
             if st.model.holds().is_empty() {
                 st.since.clear();

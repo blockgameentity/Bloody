@@ -10,6 +10,8 @@
 //! - `ring push`: the eight stores and the head publish, no clock;
 //! - `wait`: `wait_begin` + `wait_end` over a recorded wait (two clock reads, one event);
 //! - `span`: `stage_begin` + `stage_end` as an exact span (two clock reads, one event);
+//! - `span + schedstat`: the same through `stage_begin_exact`, which also reads `/proc/thread-self/schedstat` at both
+//!   ends (two `pread`s of an open descriptor): what a lock-wait span, a submit stage and every exact stage timer cost;
 //! - `burst`: the same as a burst member (two clock reads, one burst update, an event per burst);
 //! - `hook`: a list-record hook guard around a trivial call (two clock reads, a burst update);
 //! - `poll`: a `GetCompletedValue` whose answer changed.
@@ -48,6 +50,10 @@ fn rows(state: &str) {
     });
     per_call("stage span, exact", || {
         let b = critpath::stage_begin();
+        critpath::stage_end(14, black_box(b), StageMode::Exact);
+    });
+    per_call("stage span, exact + schedstat", || {
+        let b = critpath::stage_begin_exact();
         critpath::stage_end(14, black_box(b), StageMode::Exact);
     });
     per_call("stage span, burst member", || {

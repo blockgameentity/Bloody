@@ -34,6 +34,10 @@ pub struct Piece {
     pub t1: u64,
     pub exact: Option<u16>,
     pub mix: Vec<(u16, f64)>,
+    /// For an exact span that read the scheduler accounting: the share of its own running time (its own interval, less
+    /// the spans nested in it and the waits inside it) the thread spent running on a core and runnable behind other
+    /// threads; the rest of it was blocked. `None`: the span carries no accounting.
+    pub sched: Option<(f64, f64)>,
 }
 
 #[derive(Default)]
@@ -60,6 +64,8 @@ struct SpanRec {
     end: u64,
     family: u16,
     apportion: Option<f64>,
+    /// `(cpu ns, runnable ns)` the span read from the scheduler, inclusive of the exact spans nested in it.
+    sched: Option<(u64, u64)>,
 }
 
 impl Model {
@@ -95,7 +101,8 @@ impl Model {
                             let len = e.t.saturating_sub(e.a).max(1) as f64;
                             (e.d as f64 / len).clamp(0.0, 1.0)
                         });
-                        spans.push(SpanRec { begin: e.a.min(e.t), end: e.t, family, apportion });
+                        let sched = (e.flags & span_flags::CPU != 0 && apportion.is_none()).then_some((e.e, e.f));
+                        spans.push(SpanRec { begin: e.a.min(e.t), end: e.t, family, apportion, sched });
                     }
                     Some(Kind::Present) => model.presents.push((e.t, e.a, by_tid[&t.tid])),
                     _ => {}
@@ -104,7 +111,7 @@ impl Model {
             th.submits = spans.iter().filter(|s| s.apportion.is_none() && is_family(&model, s.family, "submit")).count();
             th.records = spans.iter().filter(|s| s.apportion.is_some() && model.families.get(&s.family).is_some_and(|n| n.starts_with("list_record"))).count();
             th.waits.sort_by_key(|w| (w.end, w.begin));
-            th.pieces = pieces(spans);
+            th.pieces = pieces(spans, &th.waits);
             model.threads.push(th);
         }
         model.presents.sort_by_key(|p| p.0);
@@ -130,12 +137,14 @@ impl Model {
 }
 
 /// Cuts a thread's spans into non-overlapping pieces: where exact spans nest the innermost wins; apportioned
-/// spans give their share of whatever exact span is not there.
-fn pieces(mut spans: Vec<SpanRec>) -> Vec<Piece> {
+/// spans give their share of whatever exact span is not there. An exact span that read the scheduler accounting
+/// also gets the share of its own running time spent on a core and runnable (`Piece::sched`).
+fn pieces(mut spans: Vec<SpanRec>, waits: &[Wait]) -> Vec<Piece> {
     if spans.is_empty() {
         return Vec::new();
     }
     spans.sort_by_key(|s| (s.begin, std::cmp::Reverse(s.end)));
+    let own = Own::of(&spans, waits);
     let mut bounds: Vec<u64> = spans.iter().flat_map(|s| [s.begin, s.end]).collect();
     bounds.sort_unstable();
     bounds.dedup();
@@ -149,7 +158,8 @@ fn pieces(mut spans: Vec<SpanRec>) -> Vec<Piece> {
             next += 1;
         }
         active.retain(|&i| spans[i].end > t0);
-        let exact = active.iter().filter(|&&i| spans[i].apportion.is_none()).max_by_key(|&&i| (spans[i].begin, std::cmp::Reverse(spans[i].end))).map(|&i| spans[i].family);
+        let inner = active.iter().filter(|&&i| spans[i].apportion.is_none()).max_by_key(|&&i| (spans[i].begin, std::cmp::Reverse(spans[i].end))).copied();
+        let exact = inner.map(|i| spans[i].family);
         let mut mix: Vec<(u16, f64)> = Vec::new();
         if exact.is_none() {
             for &i in &active {
@@ -166,8 +176,66 @@ fn pieces(mut spans: Vec<SpanRec>) -> Vec<Piece> {
             }
         }
         if exact.is_some() || !mix.is_empty() {
-            out.push(Piece { t0, t1, exact, mix });
+            out.push(Piece { t0, t1, exact, mix, sched: inner.and_then(|i| own.shares(i)) });
         }
     }
     out
+}
+
+/// What an exact span ran by itself, once what is nested in it and the waits inside it are taken away.
+struct Own {
+    /// Per span (sorted order): its own interval's running wall time, and the CPU / runnable ns of its own.
+    rows: Vec<Option<(u64, u64, u64)>>,
+}
+
+impl Own {
+    fn of(spans: &[SpanRec], waits: &[Wait]) -> Own {
+        // `inner[i]`: the exact spans nested directly in span `i`; found with a stack of the open ones.
+        let mut child_wall = vec![0u64; spans.len()];
+        let mut child_cpu = vec![0u64; spans.len()];
+        let mut child_delay = vec![0u64; spans.len()];
+        let mut stack: Vec<usize> = Vec::new();
+        for (i, s) in spans.iter().enumerate().filter(|(_, s)| s.apportion.is_none()) {
+            while stack.last().is_some_and(|&p| spans[p].end < s.end || spans[p].end <= s.begin) {
+                stack.pop();
+            }
+            if let Some(&p) = stack.last() {
+                child_wall[p] += wait_free(s.begin, s.end, waits);
+                if let Some((cpu, delay)) = s.sched {
+                    child_cpu[p] += cpu;
+                    child_delay[p] += delay;
+                }
+            }
+            stack.push(i);
+        }
+        let rows = spans
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let (cpu, delay) = s.sched?;
+                let wall = wait_free(s.begin, s.end, waits).saturating_sub(child_wall[i]);
+                Some((wall, cpu.saturating_sub(child_cpu[i]), delay.saturating_sub(child_delay[i])))
+            })
+            .collect();
+        Own { rows }
+    }
+
+    fn shares(&self, i: usize) -> Option<(f64, f64)> {
+        let (wall, cpu, delay) = self.rows.get(i).copied().flatten()?;
+        let wall = wall.max(1) as f64;
+        let run = (cpu as f64 / wall).min(1.0);
+        let runnable = (delay as f64 / wall).min(1.0 - run);
+        Some((run, runnable))
+    }
+}
+
+/// `[a, b)` less the time this thread spent in recorded waits (`waits` do not overlap and are sorted).
+fn wait_free(a: u64, b: u64, waits: &[Wait]) -> u64 {
+    let mut left = b.saturating_sub(a);
+    let mut i = waits.partition_point(|w| w.end <= a);
+    while let Some(w) = waits.get(i).filter(|w| w.begin < b) {
+        left = left.saturating_sub(w.end.min(b).saturating_sub(w.begin.max(a)));
+        i += 1;
+    }
+    left
 }

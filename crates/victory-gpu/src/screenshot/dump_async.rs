@@ -294,7 +294,7 @@ mod tests {
         let (held_tx, held_rx) = mpsc::channel::<()>();
         let (go_tx, go_rx) = mpsc::channel::<()>();
         let holder = std::thread::spawn(move || {
-            let _g = crate::record::SUBMITTING.lock();
+            let _g = crate::record::lock_submitting();
             held_tx.send(()).unwrap();
             let _ = go_rx.recv();
         });

@@ -18,6 +18,7 @@ use crate::record::xqueue::model::{Point, Ticket};
 
 mod failed;
 mod lane_order;
+mod unlocked;
 
 use lane_order::LaneOrder;
 
@@ -45,6 +46,11 @@ pub(crate) struct Pending {
     pub stamp_ticket: u64,
 }
 
+/// `VICTORY_ISSUE_UNLOCKED` (see `unlocked`).
+pub(crate) fn unlocked_on() -> bool {
+    unlocked::on()
+}
+
 /// The lane of index `l` (0 graphics, 1 compute).
 fn lane_of(l: usize) -> QueueLane {
     if l == 0 { QueueLane::Graphics } else { QueueLane::Compute }
@@ -65,8 +71,10 @@ static COMPUTE_ORDER: LaneOrder = LaneOrder::new("compute");
 pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) {
     let Ticket { queue, lane, waits, payload, epoch } = t;
     let Pending { streams, queue_kind, lists, slices, enter_us, between_us, planned_us, writes, skin, tile_writes, stamp_ticket } = payload;
+    let _issue = crate::critspan::ISSUE.span();
     // Root tables the lists noted for the stamp pool (`VICTORY_STAMP_DEFER`): stamped before the GPU can read them.
     if stamp_ticket != 0 {
+        let _join = crate::critspan::ISSUE_STAMP_JOIN.span();
         crate::list::stamp_defer::note_join_at_issue();
         crate::list::stamp_defer::join_upto(stamp_ticket);
     }
@@ -76,10 +84,19 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     let xq = shared.xq();
     // One frame label for the whole submission, even when a slot wait crosses present.
     let submit_frame = crate::frame::current();
-    let mut streams = crate::args_snap::inject(shared.device(), streams, submit_frame);
+    let mut streams = {
+        let _span = crate::critspan::ISSUE_ARGS_SNAP.span();
+        crate::args_snap::inject(shared.device(), streams, submit_frame)
+    };
     let is_compute = lane == QueueLane::Compute;
-    let dump_seq = crate::frame_dump::record_submission(&streams, if is_compute { "compute" } else { "direct" });
-    crate::framecap::on_submission(queue_kind, is_compute, &streams);
+    let dump_seq = {
+        let _span = crate::critspan::ISSUE_FRAME_DUMP.span();
+        crate::frame_dump::record_submission(&streams, if is_compute { "compute" } else { "direct" })
+    };
+    {
+        let _span = crate::critspan::ISSUE_FRAMECAP.span();
+        crate::framecap::on_submission(queue_kind, is_compute, &streams);
+    }
     let table_watch = if is_compute { None } else { crate::table_watch::gather(&streams) };
     // Hold per-lane turn across slot_wait + submit so k+1 never overtakes k or
     // reads stale bank state, while keeping SUBMITTING free during slot_wait.
@@ -106,7 +123,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     // shown_async / dump_async / framecap or other SUBMITTING waiters.
     crate::list::roots::stamp_trace::before_submit(&slices);
     let locking = crate::counters::time(crate::counters::Stage::SubmitLock);
-    let _submitting = if is_compute { crate::record::COMPUTE_SUBMITTING.lock() } else { crate::record::SUBMITTING.lock() };
+    let _submitting = if is_compute { crate::record::lock_compute_submitting() } else { crate::record::lock_submitting() };
     locking.done();
     // The graphics submission lock orders scene mutations, including lists
     // held by a cross-queue wait. Imports may need the recorder lock themselves.
@@ -130,14 +147,19 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
         shared.lock()
     };
     locking.done();
-    victory_vulkan::sanitize::flush_if_dirty();
-    // `VICTORY_TABLE_MIRROR`: a copy of a root table whose source moved since the publish is made again now.
-    crate::list::table_mirror::revalidate(&slices);
+    {
+        let _span = crate::critspan::ISSUE_REVALIDATE.span();
+        victory_vulkan::sanitize::flush_if_dirty();
+        // `VICTORY_TABLE_MIRROR`: a copy of a root table whose source moved since the publish is made again now.
+        crate::list::table_mirror::revalidate(&slices);
+    }
     recorder.note_blocked(blocked);
     // The queue value the card has completed, for what waits on it after the
     // locks are let go (`crate::texcopy`).
     let mut completed = None;
     let mut issued_at = None;
+    // Retired imports and buffers the GPU is past: decided under the locks, dropped (a driver call each) after them.
+    let mut retired_gone = None;
     let exec_at = std::time::Instant::now();
     let executing = crate::counters::time(crate::counters::Stage::Execute);
     crate::phys::vram_tiles_wait::carry(tile_writes);
@@ -145,6 +167,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     crate::phys::vram_tiles_wait::carry(None);
     executing.done();
     let exec_us = exec_at.elapsed().as_micros() as u64;
+    let after = crate::critspan::ISSUE_AFTER_EXECUTE.span();
     match executed {
         Ok(value) => {
             // What a remap retired is freed once both queues are past it
@@ -169,7 +192,11 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
                 let other = if is_compute { QueueLane::Graphics } else { QueueLane::Compute };
                 let other_done = shared.completed_for(other).unwrap_or(if is_compute { 0 } else { u64::MAX });
                 let (gfx_done, comp_done) = if is_compute { (other_done, done) } else { (done, other_done) };
-                crate::remap::release_with_compute(gfx_done, comp_done);
+                if unlocked::on() {
+                    retired_gone = Some(crate::remap::take_due_with_compute(gfx_done, comp_done));
+                } else {
+                    crate::remap::release_with_compute(gfx_done, comp_done);
+                }
                 completed = Some(done);
                 if let Some(enter_us) = enter_us {
                     let behind = value.saturating_sub(1).saturating_sub(done);
@@ -184,8 +211,10 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
             failed::log_failure(&streams, lists, &e);
         }
     }
+    drop(after);
     // Levels the card finished writing are read into their images with the
     // queue and the submission lock let go: a walk of a texture's memory.
+    let release = crate::critspan::ISSUE_RELEASE.span();
     drop(recorder);
     #[cfg(target_arch = "x86_64")]
     if let (Some(batch), Some(value)) = (scene, issued_at) {
@@ -196,6 +225,12 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
         crate::dxr_record::submit::retire(done);
     }
     drop(_submitting);
+    if let Some(gone) = retired_gone {
+        let _span = crate::critspan::ISSUE_FREE_RETIRED.span();
+        gone.free();
+    }
+    drop(release);
+    let _writes = crate::critspan::ISSUE_WRITES.span();
     // Its lists' values, now that what precedes them on the lane is issued: a queue held for
     // one of them runs on (`VICTORY_VALUE_WAIT_HOLD`).
     // The title sees them in memory then too, or, with fences told after the GPU

@@ -22,7 +22,10 @@ pub(super) fn begin(stage: Stage) -> u64 {
     if mode(stage).is_none() {
         return 0;
     }
-    let begin = victory_core::critpath::stage_begin();
+    let begin = match mode(stage) {
+        Some(victory_core::critpath::StageMode::Exact) => victory_core::critpath::stage_begin_exact(),
+        _ => victory_core::critpath::stage_begin(),
+    };
     if begin != 0 {
         static NAMES_SENT: std::sync::Once = std::sync::Once::new();
         NAMES_SENT.call_once(|| {

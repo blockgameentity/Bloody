@@ -107,7 +107,15 @@ pub struct Live<P: Send + 'static> {
     started: std::sync::Once,
 }
 
+/// Waits for the model's lock are counted (`lock.xqueue.*`) and traced (`VICTORY_CRIT_PATH`).
+static STATE_LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("xqueue");
+
 impl<P: Send + 'static> Live<P> {
+    /// The model, locked.
+    pub(super) fn st(&self) -> MutexGuard<'_, State<P>> {
+        STATE_LOCK.lock(&self.state)
+    }
+
     pub fn new(holds: bool, issue: fn(Ticket<P>), tell: fn(FenceId, u64, Point)) -> Self {
         Live {
             state: Mutex::new(State { model: { let mut m = Model::new(); m.set_precise(label_points_on()); m.set_label_wait(label_wait_on()); m }, since: HashMap::new() }),
@@ -140,7 +148,7 @@ impl<P: Send + 'static> Live<P> {
         if !self.precise {
             return;
         }
-        let mut st = self.state.lock();
+        let mut st = self.st();
         let released = st.model.label_issued(fence, value, point);
         LABEL_POINTS.fetch_add(1, Relaxed);
         LABEL_RELEASED.fetch_add(released, Relaxed);
@@ -185,7 +193,7 @@ impl<P: Send + 'static> Live<P> {
     /// A submission: `Some` = issue it now (then [`issued`](Self::issued)),
     /// `None` = queued behind a hold.
     pub fn submit(&'static self, queue: QueueId, lane: QueueLane, value_wait: bool, payload: P) -> Option<Ticket<P>> {
-        let mut st = self.state.lock();
+        let mut st = self.st();
         let admit = st.model.submit(queue, lane, value_wait, payload);
         self.kick(&st);
         match admit {
@@ -198,7 +206,7 @@ impl<P: Send + 'static> Live<P> {
     /// with the queue's position when nothing is in front of it, else from the release worker once
     /// everything before it was issued. The point is where the queue stands then.
     pub fn run_after(&'static self, queue: QueueId, f: impl FnOnce(Point) + Send + 'static) {
-        let mut st = self.state.lock();
+        let mut st = self.st();
         match st.model.run_after(queue, Callback::new(f)) {
             Some(callback) => {
                 let point = st.model.pos(queue);
@@ -236,14 +244,14 @@ impl<P: Send + 'static> Live<P> {
 
     /// A ticket's submission went out as `value` (`None`: it failed).
     pub fn issued(&'static self, queue: QueueId, lane: QueueLane, epoch: u64, waits: Point, value: Option<u64>) {
-        let mut st = self.state.lock();
+        let mut st = self.st();
         st.model.issued(queue, lane, epoch, waits, value);
         self.kick(&st);
     }
 
     /// `Signal`: `Told::Now` = tell the fence (at once or when the GPU passes the point).
     pub fn signal(&'static self, queue: QueueId, fence: FenceId, value: u64) -> Told {
-        let mut st = self.state.lock();
+        let mut st = self.st();
         let told = st.model.signal(queue, fence, value);
         self.kick(&st);
         told
@@ -251,12 +259,12 @@ impl<P: Send + 'static> Live<P> {
 
     /// Where `queue` stands (see `Model::position`): `None` while it is held.
     pub fn position(&self, queue: QueueId) -> Option<Point> {
-        self.state.lock().model.position(queue)
+        self.st().model.position(queue)
     }
 
     /// `Wait`, the fence holding `cpu` now.
     pub fn wait(&'static self, queue: QueueId, fence: FenceId, value: u64, cpu: u64) {
-        let mut st = self.state.lock();
+        let mut st = self.st();
         if st.model.wait(queue, fence, value, cpu, self.holds) {
             st.since.entry(queue).or_insert_with(Instant::now);
         }
@@ -268,7 +276,7 @@ impl<P: Send + 'static> Live<P> {
         if HOLDING.load(Relaxed) == 0 {
             return;
         }
-        let mut st = self.state.lock();
+        let mut st = self.st();
         if st.model.cpu_reached(fence, value) > 0 {
             released_now();
             self.kick(&st);
@@ -277,16 +285,16 @@ impl<P: Send + 'static> Live<P> {
 
     /// The graphics lane waited for compute `value` outside a ticket.
     pub fn note_lane_waited(&self, lane: QueueLane, value: u64) {
-        self.state.lock().model.note_lane_waited(lane, value);
+        self.st().model.note_lane_waited(lane, value);
     }
 
     /// The highest value issued on `lane`.
     pub fn lane_issued(&self, lane: QueueLane) -> u64 {
-        self.state.lock().model.lane_issued(lane)
+        self.st().model.lane_issued(lane)
     }
 
     pub fn forget_queue(&self, queue: QueueId) {
-        let mut st = self.state.lock();
+        let mut st = self.st();
         let dropped = st.model.forget_queue(queue);
         st.since.remove(&queue);
         if dropped > 0 {
@@ -297,7 +305,7 @@ impl<P: Send + 'static> Live<P> {
     }
 
     pub fn forget_fence(&'static self, fence: FenceId) {
-        let mut st = self.state.lock();
+        let mut st = self.st();
         st.model.forget_fence(fence);
         self.kick(&st);
     }
@@ -305,7 +313,7 @@ impl<P: Send + 'static> Live<P> {
     fn worker(&'static self) {
         loop {
             let next = {
-                let mut st = self.state.lock();
+                let mut st = self.st();
                 loop {
                     if let Some(n) = st.model.next() {
                         self.publish(&st);
@@ -504,7 +512,7 @@ impl Live<crate::queue_issue::Pending> {
             return self.submit(queue, lane, value_wait, payload);
         }
         let weight = payload.slices.len() as u64 + 1;
-        let mut st = self.state.lock();
+        let mut st = self.st();
         if asynchronous {
             self.admit(&mut st, weight);
         }
@@ -544,7 +552,7 @@ impl Live<crate::queue_issue::Pending> {
 impl<P: Send + 'static> Live<P> {
     /// The tail submission of `queue`'s backlog, read through `f` (tests).
     pub(super) fn with_tail<R>(&self, queue: QueueId, lane: QueueLane, f: impl FnOnce(&mut P) -> R) -> Option<R> {
-        let mut st = self.state.lock();
+        let mut st = self.st();
         st.model.merge_tail(queue, lane, false).map(f)
     }
 }

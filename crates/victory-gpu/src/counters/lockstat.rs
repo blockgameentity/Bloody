@@ -18,6 +18,8 @@ pub struct LockStat {
     ns: AtomicU64,
     max_ns: AtomicU64,
     listed: AtomicBool,
+    /// The critical-path trace's span family for a wait on this lock (`lock.<name>`).
+    fam: crate::critspan::Fam,
 }
 
 static LISTED: Mutex<Vec<&'static LockStat>> = Mutex::new(Vec::new());
@@ -32,7 +34,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
 
 impl LockStat {
     pub const fn new(name: &'static str) -> LockStat {
-        LockStat { name, waits: AtomicU64::new(0), ns: AtomicU64::new(0), max_ns: AtomicU64::new(0), listed: AtomicBool::new(false) }
+        LockStat { name, waits: AtomicU64::new(0), ns: AtomicU64::new(0), max_ns: AtomicU64::new(0), listed: AtomicBool::new(false), fam: crate::critspan::Fam::prefixed("lock.", name) }
     }
 
     #[cold]
@@ -53,6 +55,7 @@ impl LockStat {
         if let Some(g) = m.try_lock() {
             return g;
         }
+        let _crit = self.fam.span();
         let started = Instant::now();
         let g = m.lock();
         self.waited(started);
@@ -65,6 +68,7 @@ impl LockStat {
         if let Some(g) = l.try_read() {
             return g;
         }
+        let _crit = self.fam.span();
         let started = Instant::now();
         let g = l.read();
         self.waited(started);
@@ -77,6 +81,7 @@ impl LockStat {
         if let Some(g) = l.try_write() {
             return g;
         }
+        let _crit = self.fam.span();
         let started = Instant::now();
         let g = l.write();
         self.waited(started);

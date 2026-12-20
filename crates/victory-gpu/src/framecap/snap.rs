@@ -123,8 +123,8 @@ pub(crate) fn begin(phase: &str, min_frame: u64, spill: Arc<Spill>, pick: impl F
         }
         let group = &chosen[run];
         let waited = Instant::now();
-        let _g = crate::record::SUBMITTING.lock();
-        let _c = crate::record::COMPUTE_SUBMITTING.lock();
+        let _g = crate::record::lock_submitting();
+        let _c = crate::record::lock_compute_submitting();
         let held = Instant::now();
         let compute_wait = shared
             .lock_compute()

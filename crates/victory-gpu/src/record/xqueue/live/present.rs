@@ -61,7 +61,7 @@ impl<P: Send + 'static> Live<P> {
     /// answers the compute value the graphics lane must still wait for to
     /// follow the queue (0 = none).
     pub fn present(&self, queue: QueueId) -> u64 {
-        let mut st = self.state.lock();
+        let mut st = self.st();
         if st.model.busy(queue) {
             PRESENT_WAITS.fetch_add(1, Relaxed);
             let (held, issuing, backlog) = st.model.busy_kind(queue);
@@ -96,7 +96,7 @@ impl<P: Send + 'static> Live<P> {
     /// the whole `present_wait` (w104 `1-submit_async-1`: 43 of 44 presents timed out, 2 s each,
     /// 0.5 fps).
     pub fn present_in_order(&self, queue: QueueId) -> u64 {
-        let st = self.state.lock();
+        let st = self.st();
         let pos = st.model.pos(queue);
         st.model.wait_needed(QueueLane::Graphics, pos)
     }
@@ -104,7 +104,7 @@ impl<P: Send + 'static> Live<P> {
     /// Whether a present on `queue` may be queued behind its work instead of waiting for it
     /// ([`present_defer_on`]): the queue is busy and the unissued backlog is under the caps.
     pub fn present_deferrable(&self, queue: QueueId) -> bool {
-        let st = self.state.lock();
+        let st = self.st();
         if !st.model.busy(queue) {
             return false;
         }
