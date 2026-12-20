@@ -25,7 +25,8 @@
 //!
 //! A skipped slot still tells the table entry which textures it used (`table_shared::note_texture`), and the memo
 //! hit's other effects (`stamp_index` note of a slot already noted by a copy of the same bytes, a `heap_owners`
-//! note, which is for heap slots only) are not owed: a slot in the descriptor heap is never given a witness.
+//! note, which is for heap slots only) are not owed: a slot in the descriptor heap is never given a witness, and is
+//! never left alone by one (`skip` refuses `heap_transient::indexed` slots; `indexed` counts both refusals).
 //!
 //! Per thread, 2 ways of 64-byte entries (`VICTORY_SLOT_WITNESS_LOG2` sets): no sharing, no tearing. A second level every thread
 //! reads and fills is opt-in (`VICTORY_WITNESS_SHARED=1`, [`shared`]). Counters
@@ -243,6 +244,14 @@ impl Scan {
     #[inline]
     pub(super) fn skip(&self, slot: u64) -> bool {
         if !self.on {
+            return false;
+        }
+        // A witness is keyed by the slot's bytes, not its address: a copy made in a transient slot or a table outside
+        // the heap matches a slot of the heap proper holding the same record, and a skip there would drop the
+        // per-address notes (`stamp_index`, `heap_owners`) its stamp owes. `record` never makes a witness at such a
+        // slot, but this lookup is by bytes. Two relaxed loads for a slot outside the heap, one more bit inside it.
+        if super::heap_transient::indexed(slot) {
+            count(C_INDEXED);
             return false;
         }
         let d = digest(slot);

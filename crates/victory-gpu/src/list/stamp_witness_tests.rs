@@ -356,3 +356,80 @@ fn a_prefetched_witness_cannot_skip_a_replaced_slot() {
     assert!(!scan.skip(slot), "the replacement needs a fresh stamp");
     retire_imports(w.base, w.base + (1 << 20));
 }
+
+/// Heap range, transient marks and switch of `heap_transient` reset after a test.
+struct HeapRange;
+impl HeapRange {
+    fn new(page: &Slots, n: usize) -> Self {
+        super::super::heap_transient::TEST_ON.with(|t| t.set(Some(true)));
+        super::super::heap_transient::reset();
+        super::super::heap_roots::test_range(page.at(0), page.at(n));
+        HeapRange
+    }
+}
+impl Drop for HeapRange {
+    fn drop(&mut self) {
+        super::super::heap_roots::test_range(0, 0);
+        super::super::heap_transient::reset();
+        super::super::heap_transient::TEST_ON.with(|t| t.set(None));
+    }
+}
+
+/// The lookup is by bytes: a witness made at a table outside the heap must not leave alone an indexed heap slot
+/// holding the same record (its `stamp_index` note is owed), while a transient slot of the heap may be left alone.
+#[test]
+fn a_witness_of_a_copy_does_not_skip_an_indexed_heap_slot() {
+    let _serial = crate::test_serial::lock();
+    let _on = On::new();
+    let w = World::new(0x6500_0000_0000);
+    w.fill_and_scan(0); // four witnesses, made at slots outside the heap
+    let hp = Slots::new(8);
+    let _range = HeapRange::new(&hp, 8);
+    for k in 0..4 {
+        copy(w.heap.at(k), hp.at(k));
+    }
+    let t0 = totals();
+    assert!(stamp_table(hp.at(0), 4).settled);
+    let t1 = totals();
+    assert_eq!(t1[0] - t0[0], 0, "no skip of an indexed heap slot");
+    assert_eq!(t1[2] - t0[2], 0, "and no witness made there");
+    for k in 0..4 {
+        assert!(
+            super::super::stamp_index::target_of(hp.at(k)).is_some(),
+            "slot {k}: its stamp ran and noted the slot in the heap index"
+        );
+        assert!(!super::super::heap_transient::is(hp.at(k)));
+    }
+    // The same bytes in a slot a table fill marked transient: left alone, as before.
+    for k in 0..4 {
+        copy(w.heap.at(k), hp.at(4 + k));
+    }
+    super::super::heap_transient::mark(hp.at(4), 4);
+    let t2 = totals();
+    assert!(stamp_table(hp.at(4), 4).settled);
+    let t3 = totals();
+    assert_eq!(t3[0] - t2[0], 4, "transient slots are still left alone by the witnesses");
+    for k in 0..4 {
+        assert!(super::super::stamp_index::target_of(hp.at(4 + k)).is_none());
+    }
+    retire_imports(w.base, w.base + (1 << 20));
+}
+
+/// The direct check on `skip`: the same bytes at an indexed slot are refused, at a plain slot they hold.
+#[test]
+fn skip_refuses_indexed_slots_only() {
+    let _serial = crate::test_serial::lock();
+    let _on = On::new();
+    let w = World::new(0x6510_0000_0000);
+    let plain = w.fill_and_scan(0);
+    let hp = Slots::new(2);
+    let _range = HeapRange::new(&hp, 2);
+    copy(plain, hp.at(0));
+    copy(plain, hp.at(1));
+    super::super::heap_transient::mark(hp.at(1), 1);
+    let scan = Scan::begin();
+    assert!(scan.skip(plain), "outside the heap: left alone");
+    assert!(!scan.skip(hp.at(0)), "indexed heap slot: stamped");
+    assert!(scan.skip(hp.at(1)), "transient heap slot: left alone");
+    retire_imports(w.base, w.base + (1 << 20));
+}
