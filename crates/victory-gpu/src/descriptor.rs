@@ -43,6 +43,10 @@ pub(crate) fn waited(which: usize, started: std::time::Instant) -> u64 {
     LOCK_WAITS[2 * which + other].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);    ns
 }
 
+pub(crate) mod batch;
+#[cfg(test)]
+mod hooks_bench;
+
 /// The places that take the lock of the queue of textures picked by index
 /// (`host::TextureQueue`), counted apart in [`QUEUE_LOCK`].
 pub(crate) mod queue_site {
@@ -446,7 +450,7 @@ fn inline() -> bool {
 
 /// Views named whole in their records since the start: constant buffer
 /// views, views of placed memory (for the memory line).
-static NAMED_WHOLE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static NAMED_WHOLE: [crate::sharded::Sharded; 2] = [const { crate::sharded::Sharded::new() }; 2];
 
 /// The two record words of the 62 bits `payload` of kind `kind`.
 fn kind_words(kind: u32, payload: u64) -> [u32; 2] {
@@ -643,7 +647,7 @@ fn words_for(view: View) -> [u32; 2] {
         match &view {
             View::Constant(address, size) => {
                 if let Some(words) = constant_words(*address, *size) {
-                    NAMED_WHOLE[0].fetch_add(1, Relaxed);
+                    NAMED_WHOLE[0].add(1);
                     return words;
                 }
             }
@@ -654,7 +658,7 @@ fn words_for(view: View) -> [u32; 2] {
                     let known = views_read().shape_index.get(&shape).copied();
                     let shape = known.or_else(|| views_write().shape(shape));
                     if let Some(shape) = shape {
-                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                        NAMED_WHOLE[1].add(1);
                         return placed_words(shape, address);
                     }
                 }

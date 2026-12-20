@@ -30,6 +30,7 @@
 //! `present` (swap chain).
 
 mod dump_mem;
+mod sharded;
 mod spv_intern;
 mod held;
 mod fence_serial;

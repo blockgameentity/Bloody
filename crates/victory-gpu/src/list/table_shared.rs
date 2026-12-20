@@ -50,6 +50,12 @@ thread_local! {
     pub(super) static TEST_ON: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Tests: this thread runs with the shared cache on, as a run does by default.
+#[cfg(test)]
+pub(crate) fn test_on(on: bool) {
+    TEST_ON.with(|t| t.set(on));
+}
+
 /// Retire count per texture-key bucket.
 static KEY_EPOCH: [AtomicU32; KEY_BUCKETS] = [const { AtomicU32::new(0) }; KEY_BUCKETS];
 /// One step per retire of any key: a stamp that saw one is not cached.

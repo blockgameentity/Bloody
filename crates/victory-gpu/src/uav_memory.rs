@@ -66,11 +66,12 @@ impl Set {
 }
 
 static SET: Mutex<Set> = Mutex::new(Set { map: BTreeMap::new(), saturated: false });
-static NOTED: AtomicU64 = AtomicU64::new(0);
-static TEXTURES: AtomicU64 = AtomicU64::new(0);
+static NOTED: crate::sharded::Sharded = crate::sharded::Sharded::new();
+static TEXTURES: crate::sharded::Sharded = crate::sharded::Sharded::new();
 
 /// The buffer range a UAV view names, `None` for a texture (it cannot hold a record).
-fn range_of(view: &View) -> Vec<(u64, u64)> {
+fn range_of(view: &View) -> smallvec::SmallVec<[(u64, u64); 2]> {
+    use smallvec::smallvec;
     match view {
         View::Unordered(res, counter, _) => [*res, *counter]
             .into_iter()
@@ -82,9 +83,9 @@ fn range_of(view: &View) -> Vec<(u64, u64)> {
             // `D3D12_RESOURCE_DESC`: dimension, padding, alignment (2 words), width (words 4, 5).
             let total = u64::from(res[4]) | u64::from(res[5]) << 32;
             // The whole resource (a shader may run past the view's window under our bounds).
-            if base >= 0x10000 { vec![(base, total.max(1))] } else { Vec::new() }
+            if base >= 0x10000 { smallvec![(base, total.max(1))] } else { smallvec![] }
         }
-        _ => Vec::new(),
+        _ => smallvec![],
     }
 }
 
@@ -98,25 +99,77 @@ pub(crate) fn note(view: &View) {
     }
     let ranges = range_of(view);
     if ranges.is_empty() {
-        TEXTURES.fetch_add(1, Relaxed);
+        TEXTURES.add(1);
         return;
     }
-    NOTED.fetch_add(1, Relaxed);
-    let mut set = SET.lock();
+    NOTED.add(1);
     for (s, l) in ranges {
-        set.add(s, l);
+        // The set only grows, so a range this thread added once is in it for good: a title makes
+        // the same UAV descriptors again every frame, and each was a lock of the one global set.
+        if memo_on() && memo::added(s, l) {
+            continue;
+        }
+        SET.lock().add(s, l);
+        if memo_on() {
+            memo::add(s, l);
+        }
     }
 }
 
 /// Whether some UAV descriptor names memory overlapping `[start, start + len)`.
 pub(crate) fn covers(start: u64, len: u64) -> bool {
-    SET.lock().overlaps(start, len)
+    // A "yes" stays a yes (the set only grows), so it is remembered per thread; a "no" asks again.
+    if memo_on() && memo::covered(start, len) {
+        return true;
+    }
+    let yes = SET.lock().overlaps(start, len);
+    if yes && memo_on() {
+        memo::cover(start, len);
+    }
+    yes
+}
+
+/// `VICTORY_UAV_MEMO=0`: every descriptor and every dispatch asks the global set (the old way).
+fn memo_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UAV_MEMO").is_none_or(|v| v != "0"))
+}
+
+mod memo {
+    use std::cell::RefCell;
+
+    const WAYS: usize = 512;
+
+    /// Direct-mapped `(start, len)` rows; `(0, 0)` is empty (a range has a start >= 64 KiB).
+    type Rows = [(u64, u64); WAYS];
+
+    thread_local! {
+        static ADDED: RefCell<Rows> = const { RefCell::new([(0, 0); WAYS]) };
+        static COVERED: RefCell<Rows> = const { RefCell::new([(0, 0); WAYS]) };
+    }
+
+    fn row(start: u64, len: u64) -> usize {
+        ((start >> 4 ^ len.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize) & (WAYS - 1)
+    }
+
+    fn has(rows: &'static std::thread::LocalKey<RefCell<Rows>>, start: u64, len: u64) -> bool {
+        (start, len) != (0, 0) && rows.try_with(|r| r.borrow()[row(start, len)] == (start, len)).unwrap_or(false)
+    }
+
+    fn put(rows: &'static std::thread::LocalKey<RefCell<Rows>>, start: u64, len: u64) {
+        let _ = rows.try_with(|r| r.borrow_mut()[row(start, len)] = (start, len));
+    }
+
+    pub(super) fn added(s: u64, l: u64) -> bool { has(&ADDED, s, l) }
+    pub(super) fn add(s: u64, l: u64) { put(&ADDED, s, l) }
+    pub(super) fn covered(s: u64, l: u64) -> bool { has(&COVERED, s, l) }
+    pub(super) fn cover(s: u64, l: u64) { put(&COVERED, s, l) }
 }
 
 /// `(intervals, saturated, buffer UAVs noted, texture UAVs ignored)`.
 pub(crate) fn stats() -> (usize, bool, u64, u64) {
     let s = SET.lock();
-    (s.map.len(), s.saturated, NOTED.load(Relaxed), TEXTURES.load(Relaxed))
+    (s.map.len(), s.saturated, NOTED.get(), TEXTURES.get())
 }
 
 #[cfg(test)]
@@ -150,5 +203,31 @@ mod tests {
         }
         assert!(s.saturated);
         assert!(s.overlaps(0xdead_0000_0000, 12));
+    }
+}
+
+#[cfg(test)]
+mod memo_tests {
+    use super::*;
+
+    /// The thread's memo answers what the global set answers: a range added once stays covered
+    /// (also for an overlapping ask), an empty or foreign one is not, whatever the memo holds.
+    #[test]
+    fn the_memo_never_says_what_the_set_does_not() {
+        let _serial = crate::test_serial::lock();
+        let base = 0x7a00_0000_0000u64;
+        assert!(!covers(base, 12));
+        SET.lock().add(base, 0x1000);
+        assert!(covers(base + 8, 12));
+        assert!(covers(base + 8, 12), "from the memo");
+        assert!(!covers(base + 0x2000, 12), "a no is asked again");
+        SET.lock().add(base + 0x2000, 0x10);
+        assert!(covers(base + 0x2000, 12), "and turns into a yes once the set grows");
+        assert!(!covers(0, 0) || SET.lock().overlaps(0, 0));
+        // `note` of a descriptor twice leaves one interval.
+        memo::add(base + 0x9000, 0x40);
+        assert!(memo::added(base + 0x9000, 0x40));
+        assert!(!memo::added(base + 0x9000, 0x41));
+        assert!(!memo::added(0, 0));
     }
 }

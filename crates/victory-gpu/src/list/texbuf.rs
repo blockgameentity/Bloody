@@ -37,7 +37,9 @@ pub(super) enum Mode {
 pub(super) const EXPOSURE_MAX_WIDTH: u32 = 64;
 
 pub(super) fn mode() -> Mode {
-    mode_for(std::env::var_os("VICTORY_UAV_TEX_BUFFER").as_deref())
+    // Read once: it was a getenv (a lock and a scan of the environment) per texture-view stamp.
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| mode_for(std::env::var_os("VICTORY_UAV_TEX_BUFFER").as_deref()))
 }
 
 fn mode_for(value: Option<&std::ffi::OsStr>) -> Mode {
