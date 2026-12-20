@@ -67,7 +67,9 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     let entry_us = enter_us.map_or(0, |e| crate::queue_timeline::unix_us().saturating_sub(e));
     let plan_us = enter_us.map_or(0, |e| planned_us.saturating_sub(e));
     let xq = shared.xq();
-    let mut streams = crate::args_snap::inject(shared.device(), streams);
+    // One frame label for the whole submission, even when a slot wait crosses present.
+    let submit_frame = crate::frame::current();
+    let mut streams = crate::args_snap::inject(shared.device(), streams, submit_frame);
     let is_compute = lane == QueueLane::Compute;
     let dump_seq = crate::frame_dump::record_submission(&streams, if is_compute { "compute" } else { "direct" });
     crate::framecap::on_submission(queue_kind, is_compute, &streams);
@@ -155,7 +157,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
             crate::texcopy::issued_on(is_compute, value, &streams);
             crate::frame_dump::dispatches::note_value(dump_seq, value);
             crate::args_snap::issued_on(is_compute, value, &streams);
-            crate::img_dump::issued_on(is_compute, value, &streams);
+            crate::img_dump::issued_on(is_compute, value, &streams, submit_frame);
             if let Ok(done) = recorder.completed() {
                 let other = if is_compute { QueueLane::Graphics } else { QueueLane::Compute };
                 let other_done = shared.completed_for(other).unwrap_or(if is_compute { 0 } else { u64::MAX });

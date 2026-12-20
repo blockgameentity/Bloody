@@ -23,6 +23,15 @@ class Coverage(unittest.TestCase):
     def get(self, frame):
         return hair["coverage"](hair["samples"](self.root)[frame])
 
+    def test_submit_frame_matches_argument_snapshots(self):
+        self.put(61, 100, draw=True, count=23)
+        self.put(61, 101, count=41)
+        for path in self.root.glob("at-*/images/*.cells.txt"):
+            path.write_text(path.read_text().replace("vkfmt=101", "vkfmt=101 submit_frame=102"))
+        self.assertEqual(self.get(100), (None, None))
+        self.assertEqual(self.get(101), (None, None))
+        self.assertEqual(self.get(102), (23, 41))
+
     def test_rounds_do_not_define_frame_identity(self):
         self.put(61, 100, draw=True, count=23)
         self.put(66, 100)

@@ -20,7 +20,7 @@ fn matches(label: &str, prefixes: &[String]) -> Option<u64> {
         })
 }
 
-pub(super) fn record(streams: &[Stream]) {
+pub(super) fn record(streams: &[Stream], frame: u64) {
     static FILTER: OnceLock<Vec<String>> = OnceLock::new();
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     let prefixes = FILTER.get_or_init(|| {
@@ -36,7 +36,6 @@ pub(super) fn record(streams: &[Stream]) {
     if prefixes.is_empty() || LOGGED.load(Relaxed) >= super::max_logged() {
         return;
     }
-    let frame = crate::frame::current();
     visit(
         streams,
         |p| matches(&crate::frame_dump::pipeline_label(p)?, prefixes),

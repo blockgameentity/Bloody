@@ -339,7 +339,7 @@ fn skip_note(label: &str, skipped: &[String]) {
 }
 
 /// `streams` went out as `value` on a lane: their tagged copies are due once it completes.
-pub(crate) fn issued_on(compute: bool, value: u64, streams: &[Stream]) {
+pub(crate) fn issued_on(compute: bool, value: u64, streams: &[Stream], submit_frame: u64) {
     coverage::issued(compute, value, streams);
     writers::issued(streams);
     if !enabled() {
@@ -353,9 +353,15 @@ pub(crate) fn issued_on(compute: bool, value: u64, streams: &[Stream]) {
             if let Command::CopyMemory(copy) = command
                 && copy.note & NOTE != 0
                 && copy.note & (1 << 62) == 0
-                && let Some(job) = jobs.remove(&(copy.note & !NOTE))
+                && let Some(mut job) = jobs.remove(&(copy.note & !NOTE))
             {
                 order.retain(|&i| i != copy.note & !NOTE);
+                // Keep the title's recording frame for older tools. Argument snapshots
+                // use the frame at queue issue, which can differ on pipelined lists.
+                for entry in &mut job.entries {
+                    use std::fmt::Write as _;
+                    let _ = write!(entry.desc, " submit_frame={submit_frame}");
+                }
                 due.push((compute, value, job));
             }
         }

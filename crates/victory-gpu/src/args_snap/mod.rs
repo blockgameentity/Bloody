@@ -79,8 +79,8 @@ pub(crate) fn enabled() -> bool {
 }
 
 /// `streams` with the copies inserted.
-pub(crate) fn inject(device: &Device, streams: Vec<Stream>) -> Vec<Stream> {
-    work::record(&streams);
+pub(crate) fn inject(device: &Device, streams: Vec<Stream>, frame: u64) -> Vec<Stream> {
+    work::record(&streams, frame);
     let filters = dispatch::filters();
     let streams = if filters.is_empty() || LOGGED.load(Relaxed) >= max_logged() {
         streams
@@ -93,7 +93,7 @@ pub(crate) fn inject(device: &Device, streams: Vec<Stream>) -> Vec<Stream> {
                 src: range.0, src_offset: range.1, dst: staging.buffer(), dst_offset: 0,
                 size: range.2, note: NOTE | id,
             };
-            let job = Job { point, frame: crate::frame::current(), group: id, ranges: vec![range], staging };
+            let job = Job { point, frame, group: id, ranges: vec![range], staging };
             TABLE.lock().get_or_insert_with(HashMap::new).insert(id, job);
             inserts.push((at, vec![Command::CopyMemory(copy)]));
         }
@@ -143,7 +143,7 @@ pub(crate) fn inject(device: &Device, streams: Vec<Stream>) -> Vec<Stream> {
         if let Some(last) = copies.last_mut() {
             last.note = NOTE | id;
         }
-        let job = Job { point, frame: crate::frame::current(), group, ranges: found.ranges.clone(), staging };
+        let job = Job { point, frame, group, ranges: found.ranges.clone(), staging };
         TABLE.lock().get_or_insert_with(HashMap::new).insert(id, job);
         inserts.push((at, copies.into_iter().map(Command::CopyMemory).collect()));
     }

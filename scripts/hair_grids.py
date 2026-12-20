@@ -34,7 +34,7 @@ def samples(run):
         for path in run.glob("at-*/images/" + pattern):
             with path.open() as f:
                 title, desc, fmt, stats = [f.readline() for _ in range(4)]
-            frame = re.search(r" frame (\d+) ", title)
+            frame = re.search(r"\bsubmit_frame=(\d+)\b", desc) or re.search(r" frame (\d+) ", title)
             if not frame:
                 continue
             row = result[int(frame[1])]
