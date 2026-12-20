@@ -94,6 +94,7 @@ fn demote_entry(
 }
 
 pub(super) fn demote_keys_batch(keys: &[PageKey], policy: DemotePolicy) -> usize {
+    let _tag = super::reglock::tag(super::reglock::Site::Demote);
     if keys.is_empty() {
         return 0;
     }
@@ -118,6 +119,7 @@ fn demote_keys_each(keys: &[PageKey], policy: DemotePolicy) -> usize {
 }
 
 pub(super) fn demote_key(key: PageKey, policy: DemotePolicy) -> bool {
+    let _tag = super::reglock::tag(super::reglock::Site::Demote);
     demote_key_waited(key, policy, &mut DemoteBatch { waited: false, retired: None })
 }
 

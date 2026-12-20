@@ -43,6 +43,8 @@ enum Precheck {
 pub(super) fn ensure_span(address: u64, byte_size: u64) {
     let Some((_, geom, _)) = win_info() else { return };
     let _site = super::reglock::scope(super::reglock::Site::KeepWhole);
+    // A job thread's batches go through the tile pipe and it waits for their tiles once, after the last (`vram_tiles_kw`).
+    let async_scope = super::kw::begin_async();
     let fast = fast::fast_enabled();
     let epoch0 = if fast { fast::skip_epoch() } else { 0 };
     let want = byte_size.max(1);
@@ -91,6 +93,7 @@ pub(super) fn ensure_span(address: u64, byte_size: u64) {
         let batch_clock = std::time::Instant::now();
         let (promoted_or_skipped, batch_cacheable) = promote_batch(&run, at, batch_end);
         super::reglock::note_batch(batch_clock.elapsed().as_micros() as u64);
+        super::kw::pay_pace();
         if !batch_cacheable {
             can_cache = false;
         }
@@ -103,10 +106,22 @@ pub(super) fn ensure_span(address: u64, byte_size: u64) {
         retries = 0;
         at = at.saturating_add(promoted_or_skipped.max(GRANULE));
     }
+    if let Some(scope) = async_scope {
+        scope.finish();
+    }
     // An unmapped gap can end the walk before we inspect later pages.
     // Never use a negative result for a subspan we did not visit.
     if can_cache && at >= end_page && super::PUBLISHED.load().device_room(address).is_none_or(|r| r < want) {
         fast::skip_cache_insert(start_page, end_page, epoch0);
+    }
+}
+
+/// Sleeps on a tile another thread is making (`Ready`), the time counted when a `keep_whole` thread does it.
+fn wait_pending(t: &TileState) {
+    let clock = std::time::Instant::now();
+    let _ = t.ready.wait();
+    if super::kw::job() {
+        super::kw::note(&super::kw::PENDING_WAITS, &super::kw::PENDING_WAIT_US, clock);
     }
 }
 
@@ -185,7 +200,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
             Precheck::NeedsMake => {}
             Precheck::Wait(t, advanced) => {
                 scan.end(&phase::SCAN_WALL, &phase::SCAN_CPU);
-                let _ = t.ready.wait();
+                wait_pending(&t);
                 return (advanced, false);
             }
             Precheck::Skip(advanced, cacheable) => {
@@ -344,7 +359,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
     }
     if let Some(t) = wait_tile {
         drop(making);
-        let _ = t.ready.wait();
+        wait_pending(&t);
         return (va.saturating_sub(start_va), false);
     }
     let walked = va.saturating_sub(start_va).max(GRANULE);
@@ -353,12 +368,15 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
     }
 
     let budget_span = phase::Span::begin();
+    let budget_kw = super::kw::timed(&super::kw::BUDGET_US);
     let room = ensure_budget_for(cands.len(), pool);
+    drop(budget_kw);
     budget_span.end(&phase::BUDGET_WALL, &phase::BUDGET_CPU);
     let mut created: Vec<(Candidate, Arc<TileState>, Vec<u64>)> = Vec::with_capacity(cands.len());
     let mut failed_protect: Vec<Arc<TileState>> = Vec::new();
     let batch_protect = phase::batch_protect();
     let make_span = phase::Span::begin();
+    let make_kw = super::kw::timed(&super::kw::MAKE_US);
     // Before `REG` (`VICTORY_VRAM_REG_OUT`, default on, `=0` = both under the lock as before):
     // (1) The tile slots. `alloc_tile` creates a slab (vkCreateBuffer + vkAllocateMemory of 8 MiB) when the pool is
     //     full, which is milliseconds under the registry lock. A slot belongs to no registry state until `insert_tile`
@@ -489,6 +507,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
     // pages they do not share need not queue behind this batch's upload and fence wait
     // (`MAKE` held across `init_tiles_batch` made a stamp 750 us on average, `w35-fasttiles`).
     drop(making);
+    drop(make_kw);
     if created.is_empty() {
         return (walked, false);
     }
@@ -499,6 +518,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
 
     // Read backing views and upload in a single batched GPU submit.
     let upload_span = phase::Span::begin();
+    let upload_kw = super::kw::timed(&super::kw::UPLOAD_US);
     let fd_raw = fd_ref.fd();
     if fast && pipe::active() {
         // Pipelined: submit the copies to the tile-copy queue and go on; `vram-finish` binds the tiles
@@ -508,10 +528,15 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
             pool.submit_tiles_async(dev, uploads)
         });
         upload_span.end(&phase::UPLOAD_WALL, &phase::UPLOAD_CPU);
+        drop(upload_kw);
         drop(created);
         match sent {
             Some((pending, copied)) => {
                 let n = made.len();
+                if super::kw::job() {
+                    super::kw::ASYNC_BATCHES.fetch_add(1, Relaxed);
+                }
+                super::kw::note_made(made.iter().map(|m| m.tile.clone()));
                 let finisher_made = made;
                 pipe::submit(n, pipe::Job {
                     wait: Box::new(move || pending.wait().is_ok()),
@@ -556,7 +581,13 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
         (ok, copied_bytes)
     };
     upload_span.end(&phase::UPLOAD_WALL, &phase::UPLOAD_CPU);
+    drop(upload_kw);
     drop(created);
+    let finish_kw = super::kw::timed(&super::kw::FINISH_US);
+    if super::kw::job() {
+        super::kw::SYNC_BATCHES.fetch_add(1, Relaxed);
+    }
     finish_batch(made, uploaded, copied_bytes, pool, device, now, fast);
+    drop(finish_kw);
     (walked, false)
 }

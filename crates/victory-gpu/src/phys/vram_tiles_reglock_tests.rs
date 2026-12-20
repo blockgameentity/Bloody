@@ -77,3 +77,47 @@ fn try_lock_gives_the_registry_and_fails_while_it_is_held() {
     drop(g);
     assert!(lock.try_lock().is_some());
 }
+
+#[test]
+fn a_tag_names_the_site_without_an_operation_clock_and_a_scope_inside_it_keeps_the_tag() {
+    let lock = Arc::new(RegLock::default());
+    let l = lock.clone();
+    let (ops0, scopes0, held_scopes0) = (get("remap", "ops"), get("remap", "scopes"), get("keep_whole", "ops"));
+    std::thread::spawn(move || {
+        {
+            let _t = tag(Site::Remap);
+            assert_eq!(current(), Site::Remap);
+            let _inner = scope(Site::KeepWhole);
+            assert_eq!(current(), Site::Remap, "the outer tag stays");
+            drop(l.lock());
+        }
+        assert_eq!(current(), Site::Other, "the tag is gone with its guard");
+        let _s = scope(Site::KeepWhole);
+        let _t = tag(Site::Demote);
+        assert_eq!(current(), Site::KeepWhole, "a tag inside a scope keeps the scope's site");
+    })
+    .join()
+    .unwrap();
+    assert_eq!(get("remap", "ops"), ops0, "a tag clocks no operation");
+    assert_eq!(get("remap", "scopes") - scopes0, 1, "the lock was held under the tag's site");
+    assert_eq!(get("keep_whole", "ops") - held_scopes0, 1, "only the real scope counted an op");
+    std::thread::Builder::new()
+        .name("devmem-svc-3".into())
+        .spawn(|| {
+            let _t = tag(Site::Cause);
+            assert_eq!(current(), Site::Fault, "a named thread keeps its name");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn every_site_has_a_counter_row() {
+    let mut out = Vec::new();
+    push(&mut out);
+    for name in ["promoter", "finish", "fault", "keep_whole", "census", "remap", "backing_write", "exclude", "demote", "cause", "snapshot", "other"] {
+        assert!(out.iter().any(|(k, _)| *k == format!("vram_tiles.reg.{name}.scopes")), "{name}");
+    }
+    assert_eq!(out.len(), 12 * 16);
+}

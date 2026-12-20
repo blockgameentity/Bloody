@@ -173,8 +173,29 @@ pub(super) fn data_ranges(fd: i32, start: u64, len: u64) -> Vec<(u64, u64)> {
 /// walk used to cost (outside any lock), so promotion keeps its rate (`vram_seek_lock`).
 pub(super) fn data_ranges_paced(fd: i32, start: u64, len: u64) -> Vec<(u64, u64)> {
     let out = data_ranges(fd, start, len);
+    let pace = pace_window(len);
+    if !pace.is_zero() {
+        std::thread::sleep(pace);
+    }
+    out
+}
+
+/// What [`data_ranges_paced`] sleeps for a window of `len` bytes: nothing when the probe is switched on or the pace is 0.
+pub(super) fn pace_window(len: u64) -> std::time::Duration {
     if super::vram_seek_lock::nowalk() && !super::vram_hole_scan::enabled() && super::vram_seek_lock::pace_us_per_tile() > 0 {
-        std::thread::sleep(super::vram_seek_lock::pace_for(len));
+        super::vram_seek_lock::pace_for(len)
+    } else {
+        std::time::Duration::ZERO
+    }
+}
+
+/// [`data_ranges_paced`] for the upload of a tile batch: the sleep is the promote worker's alone, and it pays it after its batch
+/// went to the pipe (`vram_tiles_kw`: `VICTORY_KEEP_WHOLE_NOPACE`, `VICTORY_SEEK_PACE_AFTER`; `=0` both = `data_ranges_paced`).
+pub(super) fn data_ranges_tile_upload(fd: i32, start: u64, len: u64) -> Vec<(u64, u64)> {
+    let out = data_ranges(fd, start, len);
+    let now = super::vram_tiles::kw::paced_sleep_now(pace_window(len));
+    if !now.is_zero() {
+        std::thread::sleep(now);
     }
     out
 }

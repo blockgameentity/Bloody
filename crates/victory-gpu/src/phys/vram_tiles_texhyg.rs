@@ -153,6 +153,7 @@ pub(super) fn apply_pending() {
 /// `vram_tiles::demote_overlapping` for a texture's GPU source: with `VICTORY_TEX_TILE_STRIKES` a tile
 /// under it cools per strike and is host-banned past the limit instead of cooling forever.
 pub(crate) fn demote_for_texture(start: u64, len: u64) -> usize {
+    let _tag = super::reglock::tag(super::reglock::Site::Demote);
     let Some(strikes) = strikes() else { return super::demote_overlapping(start, len) };
     if !super::enabled() || len == 0 {
         return 0;
