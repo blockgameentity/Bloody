@@ -42,6 +42,9 @@ mod index;
 mod draws;
 mod quick;
 mod walk;
+mod walk_memo;
+#[cfg(test)]
+mod walk_memo_tests;
 #[cfg(test)]
 mod quick_tests;
 #[cfg(test)]
@@ -50,6 +53,8 @@ mod fast_tests;
 mod tests;
 #[cfg(test)]
 mod walk_tests;
+#[cfg(test)]
+mod hook_bench;
 
 pub(crate) use book::{Book, Bound, Extra};
 pub(crate) use draws::{set_graphics, skip_draw};
@@ -153,6 +158,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
     ] {
         out.push((name.to_owned(), v.load(Relaxed)));
     }
+    walk_memo::fields(out);
 }
 
 fn register() {

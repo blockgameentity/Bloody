@@ -353,6 +353,9 @@ static CANDS: LazyLock<Mutex<Cands>> = LazyLock::new(Default::default);
 thread_local! {
     /// `(start, len)` -> the frame this thread last noted it in.
     static SEEN: std::cell::RefCell<rustc_hash::FxHashMap<(u64, u64), u64>> = std::cell::RefCell::new(Default::default());
+    /// Lists whose last call here found every range known (`note_repeat`), and how often `SEEN` was cleared.
+    static REPEAT: super::note_repeat::Repeat = const { super::note_repeat::Repeat::new() };
+    static SEEN_CLEARS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether a candidate's hits are distinct *frames* (default; `VICTORY_VRAM_SHADOW_HITS=thread` = distinct recording
@@ -370,6 +373,17 @@ pub(crate) fn note_ranges(list: usize, ranges: &[(u64, u64)]) {
     }
     let mut kernel_ok = None;
     let frame = if hits_by_frame() { crate::frame::current() } else { u64::MAX };
+    // A list this thread already noted in this frame, every range of it known: nothing to do (`VICTORY_NOTE_REPEAT`; the
+    // kernel filter reads the list's shader, which the list of ranges does not say).
+    let repeat = (super::note_repeat::enabled() && small_kernels().is_empty()).then(|| {
+        (super::note_repeat::Repeat::key(ranges), frame.wrapping_add(SEEN_CLEARS.with(std::cell::Cell::get) << 40))
+    });
+    if let Some((key, epoch)) = repeat
+        && REPEAT.with(|r| r.seen(key, epoch))
+    {
+        return;
+    }
+    let mut pure = true;
     for &(start, len) in ranges {
         if start < 0x10000 || len > max_bytes() {
             continue;
@@ -389,6 +403,7 @@ pub(crate) fn note_ranges(list: usize, ranges: &[(u64, u64)]) {
             let mut s = s.borrow_mut();
             if s.len() > 1 << 14 {
                 s.clear();
+                SEEN_CLEARS.with(|c| c.set(c.get() + 1));
             }
             // By thread (`frame == MAX`): once per thread. By frame: once per thread and frame.
             s.insert((start, len), frame) != Some(frame)
@@ -396,6 +411,7 @@ pub(crate) fn note_ranges(list: usize, ranges: &[(u64, u64)]) {
         if !fresh {
             continue;
         }
+        pure = false;
         life::start_worker();
         let mut c = CANDS.lock();
         if c.seen.len() > 4096 {
@@ -406,6 +422,14 @@ pub(crate) fn note_ranges(list: usize, ranges: &[(u64, u64)]) {
             Cand { hits: 0, first: std::time::Instant::now(), frame: u64::MAX - 1, said: false }
         });
         e.hit(frame);
+    }
+    if pure
+        && let Some((key, _)) = repeat
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| crate::counters::register_provider(super::note_repeat::fields));
+        let epoch = frame.wrapping_add(SEEN_CLEARS.with(std::cell::Cell::get) << 40);
+        REPEAT.with(|r| r.remember(key, epoch));
     }
 }
 

@@ -374,6 +374,7 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> Option<u32> {
         }
     });
     owed::pay(due);
+    super::ei_phase::mark(super::ei_phase::Phase::FlushLists);
     match action {
         Action::Clean(last_heap) => {
             if !super::heap_roots::needs_publish(last_heap) {
@@ -437,6 +438,7 @@ fn write_and_record(
     precomputed_heap: Option<Option<(u32, u64)>>,
 ) -> u32 {
     let (words, heap_dev) = device_words(roots, consts, precomputed_heap);
+    super::ei_phase::mark(super::ei_phase::Phase::FlushWords);
     #[cfg(test)]
     if tests::RECORDING.with(std::cell::Cell::get) {
         let uncached = words::device_words_uncached(roots, consts, precomputed_heap).0.to_vec();
@@ -457,6 +459,7 @@ fn write_and_record(
     } else {
         publish_graphics_words(roots, consts, &words)
     };
+    super::ei_phase::mark(super::ei_phase::Phase::FlushSlice);
     carry::note(id, at);
     let mask = with_list(id, |lists| {
         let entry = lists.entry(id).or_default();

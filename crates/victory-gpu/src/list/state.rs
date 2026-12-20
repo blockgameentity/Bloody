@@ -191,6 +191,7 @@ pub(super) fn flush_roots(this: This, compute: bool) {
         if let Some(bind) = bind {
             super::record(this, bind);
         }
+        super::ei_phase::mark(super::ei_phase::Phase::FlushBind);
     }
 }
 

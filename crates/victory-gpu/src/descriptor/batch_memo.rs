@@ -51,6 +51,12 @@ thread_local! {
 pub(crate) static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The table entry a kind-0 record (a view of a resource) names, `None` for any other record (constant and placed
+/// records name their view whole). Its [`entry_frees`] is what a memoized answer about the record is checked against.
+pub(crate) fn kind0_entry(w: &[u32; 3]) -> Option<u32> {
+    (w[0] == VIEW_TAG && w[2] >> KIND_SHIFT == 0).then_some(w[1])
+}
+
 /// [`Slim`] of each record and what `bufs_of` says of it, `None` for a record that names no view; the
 /// same answers as [`slim_records`] followed by `bufs_of` of each, whichever way [`enabled`] says.
 pub(crate) fn resolve_records(words: &[[u32; 3]], out: &mut SmallVec<[Option<(Slim, Bufs)>; CHUNK]>, bufs_of: impl Fn(&Slim) -> Bufs) {
