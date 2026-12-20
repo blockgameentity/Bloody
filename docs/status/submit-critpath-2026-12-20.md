@@ -179,3 +179,22 @@ If the new `submit` row says blocked and no lock span explains it, the next step
   submit hooks on the path 43.7 -> 13.5 ms/frame; picture unchanged (lit 90 %, final 84 %). `VICTORY_PRESENT_DEFER` is
   now **default on** (`=0` = the old wait). The path is now the job threads: job hooks 33.6 (table_stamp 15.4,
   execute_indirect 6.3, other 4.6, set_pipeline 3.5, dispatch 2.7) + job title 33.3 + submit hooks 13.5.
+
+## w208 (2026-12-20): monitorx/mwaitx patched, job title split (`VICTORY_CRIT_HLE=cold`)
+
+`target/loop/w208-critpath-waitpatch`, same env as w207 plus the Linux wait patch (`39838ea4`) and the title/HLE split
+(`cdfd4426`). 11.0 fps steady, frame 89.9 ms, GPU 48.2 ms (busy 53 %); one load, host noise not controlled, so the
+fps is not compared with w207 (12.2). Picture unchanged (lit 91 %, final 87 %).
+
+- Path 91.4 ms/frame (p50 59, p90 177) = job title 32.0 + job hooks 31.5 (table_stamp 12.5) + submit hooks 17.5 +
+  **job hle 8.2** + other 2.2.
+- **job title = run 15.3 + runnable 0.3 + blocked 16.4.** Runnable is ~0: not short of cores. Blocked is a wait we do
+  not record. The suspect is the VRAM-tile fault path: `devmem.svc.answers` 2,787 at 4.3 ms each (12.0 s over the run,
+  max 307 ms), `vram_tiles.demoted_by.fault` 2,081, promoted 29,916 against demoted 12,457. Fault answers are not
+  recorded on the path, so they would show as "title blocked".
+- **job hle Sleep 8.1 ms/frame: 24,342 `Sleep(0)` calls a frame from `+0x4fb0c27`.** This is the title's fence wait at
+  `+0x4fb0ad0`: monitorx/mwaitx on a 64-bit counter `[rdi]` until it reaches `rsi`, then `Sleep(0)`. With the
+  patch it is a `Sleep(0)` spin. It waits for a value we write, so its time belongs to whoever writes that counter;
+  the recorder cannot see that yet.
+- Being named, CPU-only, before the next load: fault waits recorded on the path and the churn cut; the fence spin
+  turned into a recorded value wait with its writer.
