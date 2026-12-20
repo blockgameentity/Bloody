@@ -78,3 +78,16 @@ fn an_entry_view_memo_follows_the_release_of_its_resource() {
     assert_eq!(super::view_at(again[0], again[1]), Some(view.clone()));
     assert_eq!(super::view_at(first[0], first[1]).filter(|v| *v == view), None, "the old words are stale");
 }
+
+/// `wrote` (heap dirty note, prep filter) sees the words a copy leaves, not the ones it replaces.
+#[test]
+fn a_copied_slot_is_named_by_its_new_words() {
+    let _serial = crate::test_serial::lock();
+    let mut mem = vec![0u8; 4096];
+    let base = aligned(&mut mem);
+    let buf = crate::resource::test_buffer(0x1000);
+    create_srv(std::ptr::null(), buf as This, std::ptr::null(), base);
+    assert!(!names_table_entry(base + 128));
+    copy_simple(std::ptr::null(), 1, base + 128, base, 0);
+    assert!(names_table_entry(base + 128), "the copy's words are a table entry's");
+}

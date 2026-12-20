@@ -1117,7 +1117,6 @@ pub(crate) extern "win64" fn copy_simple(_: This, count: u32, dst: u64, src: u64
         return;
     };
     let len = u64::from(count) * step;
-    crate::list::heap_roots::wrote(dst, count);
     if src != 0 {
         crate::desc_trace::note_copy(dst, src, count, step);
     }
@@ -1128,6 +1127,9 @@ pub(crate) extern "win64" fn copy_simple(_: This, count: u32, dst: u64, src: u64
             std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
         };
     }
+    // After the bytes are in: the heap's dirty note, the table generations and the tex-prep filter read the
+    // slots the copy just wrote (`wrote` came first before, so a scan could take the range and read the old words).
+    crate::list::heap_roots::wrote(dst, count);
 }
 
 /// Device method: ranges of descriptors (start and count each) gathered
