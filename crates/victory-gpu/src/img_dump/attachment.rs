@@ -27,16 +27,37 @@ pub(super) fn before_draw(stream: &mut super::Stream, copy: Command) {
     *stream = super::Stream::from_commands(commands);
 }
 
-/// Only changed pixels are attributable to this draw. Equal writes are invisible.
-pub(super) fn changes(after: &[u8], before: &[u8], width: usize, stride: usize) -> (usize, usize) {
-    let mut total = 0;
-    let mut widest = 0;
-    for (a, b) in after.chunks_exact(width * stride).zip(before.chunks_exact(width * stride)) {
-        let n = a.chunks_exact(stride).zip(b.chunks_exact(stride)).filter(|(x, y)| x != y).count();
-        total += n;
-        widest = widest.max(n);
+/// Changed pixels only. Equal writes are invisible. Bounds are half-open, in
+/// target coordinates. A cleared pixel has every byte zero, including alpha.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Changes {
+    pub total: usize,
+    pub widest: usize,
+    pub bounds: Option<[usize; 4]>,
+    pub all_zero: usize,
+}
+
+pub(super) fn changes(after: &[u8], before: &[u8], width: usize, stride: usize) -> Changes {
+    let mut result = Changes::default();
+    for (y, (a, b)) in after.chunks_exact(width * stride).zip(before.chunks_exact(width * stride)).enumerate() {
+        if a == b {
+            continue;
+        }
+        let start = result.total;
+        for (x, (new, old)) in a.chunks_exact(stride).zip(b.chunks_exact(stride)).enumerate() {
+            if new == old {
+                continue;
+            }
+            result.total += 1;
+            result.all_zero += usize::from(new.iter().all(|&b| b == 0));
+            let bounds = result.bounds.get_or_insert([x, y, x + 1, y + 1]);
+            bounds[0] = bounds[0].min(x);
+            bounds[2] = bounds[2].max(x + 1);
+            bounds[3] = y + 1;
+        }
+        result.widest = result.widest.max(result.total - start);
     }
-    (total, widest)
+    result
 }
 
 fn current(commands: &[Command]) -> Option<(u64, u32, u32)> {
@@ -90,8 +111,11 @@ mod tests {
     fn pair_counts_each_changed_pixel_once_within_its_row() {
         let a = [0; 8];
         let b = [1, 1, 0, 0, 1, 0, 0, 1];
-        assert_eq!(changes(&a, &b, 2, 2), (3, 2));
-        assert_eq!(changes(&a, &a, 2, 2), (0, 0));
+        assert_eq!(changes(&a, &b, 2, 2), Changes { total: 3, widest: 2, bounds: Some([0, 0, 2, 2]), all_zero: 3 });
+        assert_eq!(changes(&a, &a, 2, 2), Changes::default());
+        let mut face = [0; 48];
+        face[23] = 29; // Black with a material id, distinct from an unwritten pixel.
+        assert_eq!(changes(&face, &[0; 48], 4, 4), Changes { total: 1, widest: 1, bounds: Some([1, 1, 2, 2]), all_zero: 0 });
     }
 
     #[test]

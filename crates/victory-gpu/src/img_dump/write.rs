@@ -162,8 +162,12 @@ fn write_files(
         match bytes.range(after.offset, before.offset + before.bytes - after.offset) {
             Ok(both) => {
                 let data = |e: &Entry| &both[(e.offset - after.offset) as usize..][..e.bytes as usize];
-                let (changed, widest) = attachment::changes(data(after), data(before), after.width as usize, after.fmt.bytes());
-                index.push_str(&format!("RT0 pair {seq:03} changed_pixels={changed} max_changed_in_row={widest}\n"));
+                let delta = attachment::changes(data(after), data(before), after.width as usize, after.fmt.bytes());
+                let bounds = delta.bounds.map_or_else(|| "none".into(), |[x, y, r, b]| format!("{x},{y}..{r},{b}"));
+                index.push_str(&format!(
+                    "RT0 pair {seq:03} changed_pixels={} max_changed_in_row={} bounds={bounds} changed_to_zero={}\n",
+                    delta.total, delta.widest, delta.all_zero
+                ));
             }
             Err(why) => index.push_str(&format!("RT0 pair {seq:03} not read: {why}\n")),
         }
