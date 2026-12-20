@@ -12,6 +12,7 @@ use smallvec::SmallVec;
 use super::vulkan::BOUND;
 
 use crate::target::Plane;
+use super::textures_lookup_stats::{HITS, MISS_ABSENT, MISS_DESC, MISS_EVICTED, MISS_OWNER, MISS_PENDING, MISS_REWRITTEN, MISS_STALE, MISS_VIEW, cache_miss, pending_done};
 use victory_vulkan::view_shape::ViewShape;
 
 #[path = "texture_slots.rs"]
@@ -258,6 +259,33 @@ pub(crate) fn placed_texture_cached(
     view_dxgi: u32,
     shape: ViewShape,
 ) -> Option<u32> {
+    placed_texture_lookup(addr, desc, first, plane, view_dxgi, shape, false)
+}
+
+/// [`placed_texture_cached`] for a stamp on a job thread: an image pending in another thread's
+/// detile batch is waited for `VICTORY_PENDING_JOB_WAIT_US` (default 1500, `0` = unbounded),
+/// then `None` (`MISS_PENDING`): the stamp owes it to a worker. Never hands out an unsubmitted upload.
+pub(crate) fn placed_texture_cached_job(
+    addr: u64,
+    desc: &crate::resource::ResourceDesc,
+    first: u32,
+    plane: Plane,
+    view_dxgi: u32,
+    shape: ViewShape,
+) -> Option<u32> {
+    placed_texture_lookup(addr, desc, first, plane, view_dxgi, shape, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn placed_texture_lookup(
+    addr: u64,
+    desc: &crate::resource::ResourceDesc,
+    first: u32,
+    plane: Plane,
+    view_dxgi: u32,
+    shape: ViewShape,
+    job: bool,
+) -> Option<u32> {
     if addr < 0x10000 {
         return None;
     }
@@ -318,7 +346,10 @@ pub(crate) fn placed_texture_cached(
             cache_miss(&MISS_EVICTED);
             return None;
         }
-        crate::target::gpu_detile::wait_if_pending_owner(owner);
+        if !pending_done(owner, job) {
+            cache_miss(&MISS_PENDING);
+            return None;
+        }
         let slot = binding.slot;
         cache_miss(&HITS);
         victory_vulkan::stats::slot_named(slot);
@@ -327,7 +358,10 @@ pub(crate) fn placed_texture_cached(
     // Secondary view miss on an already-live image: drop the shard lock before
     // waiting on any pending GPU detile or creating the view, then re-acquire to record.
     drop(map);
-    crate::target::gpu_detile::wait_if_pending_owner(owner);
+    if !pending_done(owner, job) {
+        cache_miss(&MISS_PENDING);
+        return None;
+    }
     if let Some(bound) = BOUND.get().and_then(|b| b.as_ref())
         && let Some(recorder) = crate::record::shared()
         && let Some((view_raw, sro)) = crate::target::view_for_placed_existing(
@@ -562,37 +596,5 @@ mod tests {
         }
         forget_texture_slots(res);
         assert!(SLOTS.lock().as_ref().is_none_or(|m| !m.contains_key(&res)));
-    }
-}
-
-// Why `placed_texture_cached` answered as it did (`placed_cache.*` in the counters):
-// a texture made again and again shows up as `desc`/`stale`/`rewritten`/`evicted`.
-static HITS: AtomicU64 = AtomicU64::new(0);
-static MISS_ABSENT: AtomicU64 = AtomicU64::new(0);
-static MISS_VIEW: AtomicU64 = AtomicU64::new(0);
-static MISS_DESC: AtomicU64 = AtomicU64::new(0);
-static MISS_STALE: AtomicU64 = AtomicU64::new(0);
-static MISS_REWRITTEN: AtomicU64 = AtomicU64::new(0);
-static MISS_OWNER: AtomicU64 = AtomicU64::new(0);
-static MISS_EVICTED: AtomicU64 = AtomicU64::new(0);
-
-fn cache_miss(which: &AtomicU64) {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| crate::counters::register_provider(cache_fields));
-    which.fetch_add(1, Ordering::Relaxed);
-}
-
-fn cache_fields(out: &mut Vec<(String, u64)>) {
-    for (name, v) in [
-        ("hit", &HITS),
-        ("absent", &MISS_ABSENT),
-        ("view", &MISS_VIEW),
-        ("desc", &MISS_DESC),
-        ("stale", &MISS_STALE),
-        ("rewritten", &MISS_REWRITTEN),
-        ("evicted", &MISS_EVICTED),
-        ("owner_or_view", &MISS_OWNER),
-    ] {
-        out.push((format!("placed_cache.{name}"), v.load(Ordering::Relaxed)));
     }
 }

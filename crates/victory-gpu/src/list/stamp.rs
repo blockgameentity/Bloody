@@ -428,7 +428,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
                 }
                 bound
             } else if let Some(slot) =
-                crate::pipeline::vulkan::placed_texture_cached(addr, &desc, first, plane, view_dxgi, shape)
+                crate::pipeline::vulkan::placed_texture_cached_job(addr, &desc, first, plane, view_dxgi, shape)
             {
                 slot
             } else {

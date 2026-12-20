@@ -566,7 +566,7 @@ pub(crate) use super::storage_textures::{
 };
 pub(crate) use super::textures::{
     bind_placed_texture, bind_sampled_texture, clear_sampled_slot_if, forget_texture_slots,
-    make_placed_texture, placed_texture_cached,
+    make_placed_texture, placed_texture_cached, placed_texture_cached_job,
 };
 
 /// Same as [`sets_command`], binding the parameters ring at `offset`.

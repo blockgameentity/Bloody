@@ -17,7 +17,7 @@ use victory_formats::texture::DetileParams;
 
 pub(crate) use pending::{
     BatchScope, flush_batch_and_clear, in_batch, mark_pending_owner, take_flush_request, unmark_pending_owner,
-    wait_if_pending_image, wait_if_pending_owner,
+    wait_if_pending_image, wait_if_pending_owner, wait_if_pending_owner_job,
 };
 
 #[allow(unused_imports)]
