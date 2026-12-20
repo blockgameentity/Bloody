@@ -60,23 +60,25 @@ fn env_u32(name: &str, default: u32) -> u32 {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
 }
 
-struct Fixture<'a> {
-    dev: &'a Device,
-    stage: &'a Buf,
-    align: u64,
-    uses: &'a std::collections::BTreeMap<u32, RootUse>,
-    view_len: u32,
+pub(super) struct Fixture<'a> {
+    pub dev: &'a Device,
+    pub stage: &'a Buf,
+    pub align: u64,
+    pub uses: &'a std::collections::BTreeMap<u32, RootUse>,
+    pub view_len: u32,
 }
 
 /// Everything one case binds, kept alive while it runs.
-struct Bufs {
+pub(super) struct Bufs {
     _data: Vec<Buf>,
     _tables: Vec<Buf>,
-    guard: Buf,
-    param_off: u32,
+    pub guard: Buf,
+    pub param_off: u32,
+    /// The slice's `(root slot, address)` words: G22 writes a second, identical slice from them.
+    pub words: Vec<(u32, u64)>,
 }
 
-fn build(f: &Fixture<'_>, case: Case) -> Result<Bufs, String> {
+pub(super) fn build(f: &Fixture<'_>, case: Case) -> Result<Bufs, String> {
     let (dev, stage) = (f.dev, f.stage);
     // Four data buffers the views take in turn: the kernel's loads and stores land in memory of the case's kind.
     let data: Vec<Buf> = (0..4).map(|_| Buf::alloc(dev, u64::from(f.view_len), f.align, case.data_host, false)).collect::<Result<_, _>>()?;
@@ -125,7 +127,8 @@ fn build(f: &Fixture<'_>, case: Case) -> Result<Bufs, String> {
     g[HEADER_BYTES..HEADER_BYTES + TABLE_BYTES].copy_from_slice(bytemuck::cast_slice(&table.words()));
     put(dev, stage, &guard, false, 0, &g)?;
     words.push((POINTER_CHECK_SLOT, guard.addr));
-    Ok(Bufs { _data: data, _tables: tables, guard, param_off: write_compute_parameters(&words) })
+    let param_off = write_compute_parameters(&words);
+    Ok(Bufs { _data: data, _tables: tables, guard, param_off, words })
 }
 
 /// Microseconds per dispatch of `runs` timed command buffers, each `reps` dispatches with a barrier between them.

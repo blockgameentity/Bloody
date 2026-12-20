@@ -71,6 +71,15 @@ pub fn max_spirv_bytes() -> usize {
     })
 }
 
+/// `VICTORY_FOLD_LAZY_BIND=1` (default off): a bind of a pipeline that has a folded sibling is not recorded; the
+/// dispatch binds whichever of the two it runs (`Bound::want`). Today every folded dispatch records the title's
+/// base bind and then, with nothing between them that needs it, the sibling's: one `vkCmdBindPipeline` per
+/// dispatch for a pipeline that never runs (G22 times what that costs on the card).
+pub fn lazy_bind_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FOLD_LAZY_BIND").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Whether `VICTORY_WG_FOLD_SUBGROUP=1` asks for the subgroup-aware fold (default off).
 pub fn subgroup_fold_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

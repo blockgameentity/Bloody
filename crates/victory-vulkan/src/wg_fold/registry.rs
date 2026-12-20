@@ -37,6 +37,27 @@ pub struct Bound {
     pub layout: vk::PipelineLayout,
     /// Whether the sibling is the pipeline bound now (the base is, at a bind).
     pub on_folded: bool,
+    /// `VICTORY_FOLD_LAZY_BIND`: the title's bind of `base` was not recorded; the GPU has some other
+    /// pipeline until the dispatch names the one it needs ([`Bound::want`]).
+    pub deferred: bool,
+}
+
+impl Bound {
+    /// The state right after the title bound `base`: recorded, or (`lazy`) left for the dispatch.
+    pub fn at_bind(binding: Binding, base: vk::Pipeline, layout: vk::PipelineLayout, lazy: bool) -> Self {
+        Self { binding, base, layout, on_folded: false, deferred: lazy }
+    }
+
+    /// The pipeline the next dispatch needs bound: `None` when it already is, else the pipeline to bind (and the
+    /// state moves to it). The one place that decides, so a deferred base bind and a folded dispatch agree.
+    pub fn want(&mut self, folded: bool) -> Option<vk::Pipeline> {
+        if !self.deferred && self.on_folded == folded {
+            return None;
+        }
+        self.deferred = false;
+        self.on_folded = folded;
+        Some(if folded { self.binding.folded } else { self.base })
+    }
 }
 
 /// Makes `folded` (which runs `k` workgroups of `base` per workgroup) the direct-dispatch form of
