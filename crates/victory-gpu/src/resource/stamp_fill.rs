@@ -169,7 +169,10 @@ pub(super) fn wants(address: u64, size: u64) -> Fill {
     let existing = super::import_range(address)
         .or_else(|| super::import_range((address & !4095).saturating_sub(1)))
         .filter(|&(_, e)| e >= address & !4095);
-    let (lo, hi) = super::stamp_fill_window::window(address, size, super::stamp_fill_window::grid(), existing, super::readable_end);
+    let end = (address + size + 4095) & !4095;
+    let next = super::next_import_start(end, end.saturating_add(512 << 20));
+    let (grid, tune) = super::stamp_fill_window::adapted(address, existing.map(|(b, _)| b), next);
+    let (lo, hi) = super::stamp_fill_window::window_with(address, size, grid, existing, super::readable_end, tune);
     if live().saturating_add(hi - lo) > cap_bytes() {
         SKIP_CAP.fetch_add(1, Relaxed);
         return Fill::No;

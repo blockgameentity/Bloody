@@ -355,6 +355,8 @@ pub(super) fn demote(sh: &Arc<Shadow>, cause: Cause, may_wait: bool) {
     *gate = State::Gone;
     sh.life.gone();
     drop(gate);
+    // The pages are open and the host bytes current: a window cut out of a big host import is put back, not pinned again.
+    crate::resource::restore_window(plan.start, plan.len(), may_wait.then(retract_limit));
     let slot = match cause {
         Cause::Cpu { write: false, .. } => 0,
         Cause::Cpu { write: true, .. } => 1,
