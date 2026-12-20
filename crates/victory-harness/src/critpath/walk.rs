@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 
 use super::model::{Model, WaitKind};
+use super::stall::Seg;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Cat {
@@ -58,6 +59,8 @@ pub struct FramePath {
     pub jumps: usize,
     /// `(thread, call site, who ended it)` -> [ns of Sleep(0) spin waits on the path, calls in them].
     pub spins: HashMap<(usize, u64, super::spins::SpinWho), [f64; 2]>,
+    /// Every charge with its interval, in walk order (latest first): [`super::stall`] merges them into stretches.
+    pub segs: Vec<Seg>,
 }
 
 pub struct Walker<'a> {
@@ -70,6 +73,7 @@ pub struct Walker<'a> {
 }
 
 const MAX_STEPS: usize = 200_000;
+const MAX_SEGS: usize = 400_000;
 
 impl Walker<'_> {
     pub fn frame(&self, frame: u64, thread: usize, t_end: u64, t_stop: u64) -> FramePath {
@@ -163,11 +167,13 @@ impl Walker<'_> {
                     out.add(th, Cat::Hook(f), pos, end, 0);
                     out.add_sched(th, f, end - pos, p.sched);
                 }
+                out.sched_of_last(end - pos, p.sched);
             } else {
                 let len = end - pos;
                 let mut used = 0u64;
                 for m in &p.mix {
                     let ns = (len as f64 * m.share) as u64;
+                    out.seg(th, if self.hle_families.contains(&m.family) { Cat::Hle(m.family) } else { Cat::Hook(m.family) }, pos, end, ns, u64::from(m.x), [0; 3]);
                     if self.hle_families.contains(&m.family) {
                         out.add_ns(th, Cat::Hle(m.family), ns, u64::from(m.x));
                         *out.hle_calls.entry((th, m.family)).or_default() += m.calls_per_ns * len as f64;
@@ -193,13 +199,17 @@ impl Walker<'_> {
         out.add_ns(th, Cat::Title, ns, ctx);
         let row = out.title.entry((th, ctx)).or_default();
         row[0] += ns;
+        let mut sched = [0; 3];
         if let Some((cpu, delay)) = self.model.threads[th].sched_between(a, b) {
             let share = ns as f64 / b.saturating_sub(a).max(1) as f64;
             let run = (cpu * share).min(ns as f64);
+            let runnable = (delay * share).min(ns as f64 - run);
             row[1] += ns;
             row[2] += run as u64;
-            row[3] += (delay * share).min(ns as f64 - run) as u64;
+            row[3] += runnable as u64;
+            sched = [ns, run as u64, runnable as u64];
         }
+        out.seg(th, Cat::Title, a, b, ns, ctx, sched);
     }
 
 
@@ -216,6 +226,8 @@ impl Walker<'_> {
         }
         out.add_ns(th, Cat::GpuBusy, busy, site);
         out.add_ns(th, Cat::GpuIdle, (b - a) - busy, site);
+        out.seg(th, Cat::GpuBusy, a, b, busy, site, [0; 3]);
+        out.seg(th, Cat::GpuIdle, a, b, (b - a) - busy, site, [0; 3]);
     }
 }
 
@@ -232,6 +244,22 @@ impl FramePath {
 
     fn add(&mut self, th: usize, cat: Cat, a: u64, b: u64, site: u64) {
         self.add_ns(th, cat, b.saturating_sub(a), site);
+        self.seg(th, cat, a, b, b.saturating_sub(a), site, [0; 3]);
+    }
+
+    /// Records `ns` of `cat` inside `[a, b)` for the stall report (`sched` = known, running, runnable ns).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn seg(&mut self, th: usize, cat: Cat, a: u64, b: u64, ns: u64, site: u64, sched: [u64; 3]) {
+        if ns > 0 && self.segs.len() < MAX_SEGS {
+            self.segs.push(Seg { th, cat, a, b, ns, site, sched });
+        }
+    }
+
+    /// Gives the segment just recorded the scheduler split of the exact span it came from.
+    fn sched_of_last(&mut self, ns: u64, shares: Option<(f64, f64)>) {
+        if let (Some((run, runnable)), Some(s)) = (shares, self.segs.last_mut()) {
+            s.sched = [ns, (ns as f64 * run) as u64, (ns as f64 * runnable) as u64];
+        }
     }
 
     pub(super) fn add_ns(&mut self, th: usize, cat: Cat, ns: u64, site: u64) {

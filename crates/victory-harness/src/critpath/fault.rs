@@ -26,12 +26,14 @@ impl Walker<'_> {
                 if let Some(f) = p.exact {
                     let ns = p.t1.min(b).saturating_sub(p.t0.max(a)).min(left);
                     out.add_ns(th, Cat::Fault(f), ns, site);
+                    out.seg(th, Cat::Fault(f), p.t0.max(a), p.t1.min(b), ns, site, [0; 3]);
                     left -= ns;
                 }
                 i += 1;
             }
         }
         out.add_ns(th, Cat::Fault(fam), left, site);
+        out.seg(th, Cat::Fault(fam), a, b, left, site, [0; 3]);
     }
 }
 

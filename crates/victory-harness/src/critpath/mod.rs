@@ -11,11 +11,13 @@ use std::path::{Path, PathBuf};
 
 use victory_core::critpath::file::{self, Trace};
 
+mod events;
 mod fault;
 mod model;
 mod render;
 mod spins;
 mod split;
+mod stall;
 #[cfg(test)]
 mod tests;
 mod walk;
@@ -39,6 +41,8 @@ pub struct Analysis {
     pub model: Model,
     pub frames: Vec<FramePath>,
     pub gpu_timeline: bool,
+    /// Stretches of the path of [`stall::STALL_NS`] or more, in frame order.
+    pub stalls: Vec<stall::Stall>,
     gpu_wait_families: Vec<u16>,
     hle_families: Vec<u16>,
 }
@@ -65,7 +69,8 @@ pub fn analyze(trace: &Trace, opts: &Opts) -> Option<Analysis> {
         .map(|w| walker.frame(w[1].1, w[1].2, w[1].0, w[0].0))
         .collect();
     let gpu_timeline = !opts.gpu_busy.is_empty();
-    Some(Analysis { model, frames, gpu_timeline, gpu_wait_families, hle_families })
+    let stalls = stall::find(&frames, stall::STALL_NS);
+    Some(Analysis { model, frames, gpu_timeline, stalls, gpu_wait_families, hle_families })
 }
 
 /// Merges overlapping intervals (and sorts them).
@@ -125,6 +130,11 @@ pub fn offline(args: &[String]) -> anyhow::Result<()> {
     let bin = if target.is_dir() { newest_in(&target).ok_or_else(|| anyhow::anyhow!("no critpath-*.bin in {}", target.display()))? } else { target };
     let per_frame: usize = args.iter().position(|a| a == "--frames").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(0);
     let trace = file::parse(&std::fs::read(&bin)?).ok_or_else(|| anyhow::anyhow!("{} is not a critpath file", bin.display()))?;
+    let arg = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1));
+    if let (Some(th), Some(f), Some(t)) = (arg("--events"), arg("--from"), arg("--to")) {
+        events::lines(&trace, th, f, t).iter().for_each(|l| println!("{l}"));
+        return Ok(());
+    }
     let name = bin.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let suffix = name.strip_prefix("critpath").and_then(|s| s.strip_suffix(".bin")).unwrap_or("");
     let timeline = std::fs::read_to_string(bin.with_file_name(format!("queue-timeline{suffix}.txt"))).unwrap_or_default();

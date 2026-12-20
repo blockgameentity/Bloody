@@ -71,12 +71,12 @@ impl Analysis {
                 .take(6)
                 .filter(|(_, r)| ms(r[0] as f64 / n) >= 0.05)
                 .map(|&(&site, r)| {
-                    let what = if site == 0 { "up to the signal or the present".to_owned() } else { format!("after wait@{}", site_text(site)) };
+                    let what = if site == 0 { "up to the signal or the present".to_owned() } else { format!("up to wait@{}", site_text(site)) };
                     row(what, *r).text(n)
                 })
                 .collect();
             out.push(format!(
-                "perf crit     {role} title (the title's own code) on the path, ms/frame: {}; by the wait it followed: {}",
+                "perf crit     {role} title (the title's own code) on the path, ms/frame: {}; by the wait it ran up to: {}",
                 row("title".to_owned(), tot).text(n),
                 list.join("; ")
             ));

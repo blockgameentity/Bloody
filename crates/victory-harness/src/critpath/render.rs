@@ -6,7 +6,7 @@ use super::walk::Cat;
 use super::{Analysis, mean};
 
 /// The term of the split a category belongs to: threads' own rows, and the thread-less ones.
-fn class(cat: Cat) -> &'static str {
+pub(super) fn class(cat: Cat) -> &'static str {
     match cat {
         Cat::Title => "title",
         Cat::Hook(_) => "hooks",
@@ -102,6 +102,7 @@ impl Analysis {
         out.extend(self.split_lines(n));
         out.extend(self.fault_lines(n));
         out.extend(self.spin_lines(n));
+        out.extend(self.stall_lines(12));
         out.extend(self.top_lines(top, n));
         let (lost, events) = (self.model.lost, self.model.events);
         let jumps = self.frames.iter().map(|f| f.jumps).sum::<usize>() as f64 / n as f64;
@@ -127,11 +128,11 @@ impl Analysis {
         if v.is_empty() { "each thread its own".to_owned() } else { v.join("; ") }
     }
 
-    fn label(&self, th: usize, cat: Cat, site: u64) -> String {
+    pub(super) fn label(&self, th: usize, cat: Cat, site: u64) -> String {
         let role = self.role(th);
         match cat {
             Cat::Title if site == 0 => format!("{role} title (up to the signal or the present)"),
-            Cat::Title => format!("{role} title after wait@{}", site_text(site)),
+            Cat::Title => format!("{role} title up to wait@{}", site_text(site)),
             Cat::Hook(f) => format!("{role} hook {}", self.family(f)),
             Cat::Fault(f) if site == 0 => format!("{role} fault {}", self.family(f)),
             Cat::Fault(f) => format!("{role} fault {} at {}", self.family(f), self.caller_text(site)),
@@ -182,8 +183,11 @@ impl Analysis {
                 let mut v: Vec<(String, u64)> = f.by.iter().map(|(&(th, cat), &ns)| (format!("{} {}", if thread_less(cat) { "" } else { self.role(th) }, class(cat)).trim().to_owned(), ns)).collect();
                 v.sort_by(|a, b| b.1.cmp(&a.1));
                 let top: Vec<String> = v.iter().take(4).map(|(k, ns)| format!("{k} {:.1}", ms(*ns as f64))).collect();
-                format!("  frame {:<8} {:6.1} ms  {} jumps  {}", f.frame, ms(f.len as f64), f.jumps, top.join(", "))
+                let mut lines = vec![format!("  frame {:<8} {:6.1} ms  {} jumps  {}", f.frame, ms(f.len as f64), f.jumps, top.join(", "))];
+                lines.extend(self.frame_stall_lines(f.frame));
+                lines
             })
+            .flatten()
             .collect()
     }
 }

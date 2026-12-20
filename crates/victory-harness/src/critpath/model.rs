@@ -83,6 +83,8 @@ pub struct Model {
     /// Names of the loaded images the trace registered (index = the call sites' image index; 0 is the title's).
     pub images: Vec<String>,
     pub spin_stats: SpinStats,
+    /// Unix us at trace time 0 (to print a trace time as a log timestamp).
+    pub origin_unix_us: u64,
 }
 
 struct SpanRec {
@@ -101,7 +103,7 @@ impl Model {
     pub fn build(trace: &Trace) -> Model {
         let by_tid: HashMap<u16, usize> = trace.threads.iter().enumerate().map(|(i, t)| (t.tid, i)).collect();
         let families: HashMap<u16, String> = trace.families.iter().cloned().collect();
-        let mut model = Model { threads: Vec::new(), families, presents: Vec::new(), lost: trace.lost(), events: trace.event_count(), images: trace.images.iter().map(|i| i.name.clone()).collect(), spin_stats: SpinStats::default() };
+        let mut model = Model { threads: Vec::new(), families, presents: Vec::new(), lost: trace.lost(), events: trace.event_count(), images: trace.images.iter().map(|i| i.name.clone()).collect(), spin_stats: SpinStats::default(), origin_unix_us: trace.origin_unix_us };
         let mut writes: Vec<ValueWrite> = Vec::new();
         let is_family = |model: &Model, id: u16, name: &str| model.families.get(&id).is_some_and(|n| n == name);
         for t in &trace.threads {
