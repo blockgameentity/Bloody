@@ -380,3 +380,16 @@ What the new counters say:
 - **Reimports: 9.9 GB of 14.8 GB.** `span_grow` re-pins its whole union per step: 36 imports = 6.5 GB. `grow.made` is only 7,
   `skipped_room` 66. `fill.fill` 1.9 GB, `fill.other` 0.9 GB.
 - Next (CPU-only, running): `keep_whole` promotes off the job threads; span_grow / fill reimports.
+
+## w218 (2026-12-20): + keep_whole async (`692db3e3`) + window restore / fill clip (`e5703871`). 10.9 fps, GPU busy 70 %.
+
+`target/loop/w218-critpath-kw`. **10.9 fps, frame 95.9 ms, GPU 66.2 ms/frame, busy 70 %.** Path 91.3 = job hooks 38.0 (table_stamp 14.0,
+execute_indirect 9.9) + job title 26.5 + GPU-wait 15.8 + submit 6.2. Stalls 21.4 %; top is still the title in `vm_mmap_pgoff` (19x, 3.0 s).
+
+- **keep_whole:** synchronous promote time 39.9 s -> 1.8 s (`batch_us`). 8.67 M of 9.26 M calls take the fast path. What is left:
+  `fallback_demote`, 777 calls, 5.9 s. The REG sites tagged this time wait: `backing_write` 8.8 s, `demote` 2.2 s, `remap` 2.2 s,
+  `exclude` 1.4 s.
+- **Regression found and reverted (`334c8848`):** `VICTORY_FILL_CLIP_NEXT` raised fill imports 1,746 -> 9,165 (27 GB of fill-over-fill
+  re-pins; import alloc 4.6 -> 7.3 s). It is now off by default. Window restore worked (45 restored), and `span_grow` re-pins fell 6.5 -> 2.6 GB.
+- Next, CPU-only, running: an mmap-lock holder census (who holds the lock during the title's `vm_mmap_pgoff` stalls), and the
+  execute_indirect hook.
