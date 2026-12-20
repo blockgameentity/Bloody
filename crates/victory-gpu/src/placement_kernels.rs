@@ -6,6 +6,13 @@
 //! page, access, class (`tile`, `pool`, `host.<why>`), the first page that keeps it off the tiles and what
 //! the *other views of the same dispatch* share that page (a 3 KB UAV beside a CPU-written constants
 //! buffer is a page the CPU keeps cooling). Cost: nothing while the variable is unset.
+//!
+//! `VICTORY_PLACEMENT_RANGES=0xstart+bytes,...` also reports any compute view intersecting
+//! those title addresses, regardless of kernel. A view is a possible access, not proof
+//! that a shader read or wrote it. Placement is sampled when recording the dispatch.
+//! `VICTORY_PLACEMENT_FOLLOW_MAX=N` watches up to 64 additional ranges discovered
+//! from named kernels' writes of at most N bytes. Addresses can change between
+//! loads. Reuse of an address may bring unrelated views into the log.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, OnceLock};
@@ -22,6 +29,61 @@ fn kernels() -> &'static [String] {
 
 fn parse(v: Option<&str>) -> Vec<String> {
     v.map(|s| s.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect()).unwrap_or_default()
+}
+
+fn ranges() -> &'static [(u64, u64)] {
+    static R: OnceLock<Vec<(u64, u64)>> = OnceLock::new();
+    R.get_or_init(|| {
+        let Some(spec) = std::env::var("VICTORY_PLACEMENT_RANGES").ok() else {
+            return Vec::new();
+        };
+        spec.split(',')
+            .filter_map(|s| {
+                let range = parse_range(s);
+                if range.is_none() {
+                    tracing::warn!(range = s, "ignoring invalid placement range");
+                }
+                range
+            })
+            .collect()
+    })
+}
+
+fn parse_range(s: &str) -> Option<(u64, u64)> {
+    let number = |s: &str| {
+        let s = s.trim();
+        match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            Some(hex) => u64::from_str_radix(hex, 16).ok(),
+            None => s.parse::<u64>().ok(),
+        }
+    };
+    let (a, n) = s.split_once('+')?;
+    let (a, n) = (number(a)?, number(n)?);
+    Some((a, a.checked_add(n.checked_sub(1)?)?))
+}
+
+// Inclusive endpoints keep the last address representable.
+fn watched(ranges: &[(u64, u64)], a: u64, n: u64) -> bool {
+    n != 0
+        && ranges
+            .iter()
+            .any(|&(lo, hi)| a <= hi && a.saturating_add(n - 1) >= lo)
+}
+
+fn follow_max() -> u64 {
+    static MAX: OnceLock<u64> = OnceLock::new();
+    *MAX.get_or_init(|| std::env::var("VICTORY_PLACEMENT_FOLLOW_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(0))
+}
+
+fn learn(spans: &mut Vec<(u64, u64)>, writes: &[(u64, u64)], max: u64) {
+    for &(a, n) in writes {
+        if spans.len() >= 64 {
+            break;
+        }
+        if a >= 0x10000 && n != 0 && n <= max && let Some(end) = a.checked_add(n - 1) && !spans.contains(&(a, end)) {
+            spans.push((a, end));
+        }
+    }
 }
 
 /// A view of the dispatch: `(access, start, len)`.
@@ -44,11 +106,33 @@ static SAID: LazyLock<Mutex<HashMap<(String, u64, u64, bool), (String, u64)>>> =
 /// A compute dispatch of `list` on a census frame resolved these views.
 pub(crate) fn on_dispatch(list: usize, writes: &[(u64, u64)], reads: &[(u64, u64)], mut classify: impl FnMut(u64, u64) -> Class) {
     let filter = kernels();
-    if filter.is_empty() {
+    let spans = ranges();
+    if filter.is_empty()
+        && (spans.is_empty()
+            || !writes
+                .iter()
+                .chain(reads)
+                .any(|&(a, n)| watched(spans, a, n)))
+    {
         return;
     }
-    let Some((hash, label, _)) = crate::indirect_audit::current_compute_shader(list) else { return };
-    if !filter.iter().any(|p| hash.starts_with(p.as_str())) {
+    let Some((hash, label, _)) = crate::indirect_audit::current_compute_shader(list) else {
+        return;
+    };
+    let named = filter.iter().any(|p| hash.starts_with(p.as_str()));
+    static LEARNED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+    let max = follow_max();
+    let mut learned = smallvec::SmallVec::<[(u64, u64); 8]>::new();
+    if max != 0 {
+        let mut current = LEARNED.lock();
+        if named {
+            learn(&mut current, writes, max);
+        } else {
+            learned.extend_from_slice(&current);
+        }
+    }
+    let matches = |a, n| watched(spans, a, n) || watched(&learned, a, n);
+    if !named && !writes.iter().chain(reads).any(|&(a, n)| matches(a, n)) {
         return;
     }
     let mut views: Vec<View> = writes.iter().map(|&(a, n)| (Access::Write, a, n)).collect();
@@ -56,8 +140,12 @@ pub(crate) fn on_dispatch(list: usize, writes: &[(u64, u64)], reads: &[(u64, u64
     views.retain(|&(_, a, n)| a >= 0x10000 && n != 0);
     for i in 0..views.len() {
         let (access, a, n) = views[i];
+        if !named && !matches(a, n) {
+            continue;
+        }
         let class = classify(a, n);
         let cell = match class {
+            Class::Tile if crate::phys::vram_shadow::serves(a, n) => "shadow".to_owned(),
             Class::Tile => "tile".to_owned(),
             Class::Pool => "pool".to_owned(),
             Class::Host(w) => format!("host.{}", w.slug()),
@@ -76,7 +164,11 @@ pub(crate) fn on_dispatch(list: usize, writes: &[(u64, u64)], reads: &[(u64, u64
             e.0 = cell.clone();
         }
         let host = matches!(class, Class::Host(_));
-        let (reason, page) = if host { crate::phys::vram_tiles::uncovered_reason_at(a, n) } else { ("-", 0) };
+        let (reason, page) = if host {
+            crate::phys::vram_tiles::uncovered_reason_at(a, n)
+        } else {
+            ("-", 0)
+        };
         let mates: Vec<String> = page_mates(&views, i)
             .iter()
             .map(|&(x, s, l)| format!("{}:{s:#x}+{l}", if x == Access::Write { "W" } else { "R" }))
@@ -93,6 +185,42 @@ pub(crate) fn on_dispatch(list: usize, writes: &[(u64, u64)], reads: &[(u64, u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn learn_tracks_bounded_distinct_writes_across_load_addresses() {
+        let mut spans = Vec::new();
+        let writes = [(0x734ec9f6c0, 480), (0x734c43fe90, 52), (0x10000, 57600), (0, 1), (0x20000, 0), (u64::MAX, 2)];
+        for _ in 0..2 {
+            learn(&mut spans, &writes, 480);
+        }
+        assert_eq!(spans.len(), 2);
+        assert!(watched(&spans, 0x734ec9f6d0, 4));
+        assert!(watched(&spans, 0x734c43fe8c, 8));
+        assert!(!watched(&spans, 0x734c43ff10, 12));
+        for i in 0..100 {
+            learn(&mut spans, &[(0x30000 + i, 1)], 480);
+        }
+        assert_eq!(spans.len(), 64);
+    }
+
+    #[test]
+    fn watch_includes_partial_aliases_but_excludes_adjacent_counters() {
+        let r = [parse_range(" 0x7340e4ff30 + 52 ").unwrap()];
+        assert!(watched(&r, 0x7340e4ff2f, 2));
+        assert!(watched(&r, 0x7340e4ff63, 4));
+        assert!(watched(&r, 0x7340e40000, GRANULE));
+        assert!(!watched(&r, 0x7340e4ff20, 16));
+        assert!(!watched(&r, 0x7340e4ff64, 4));
+        assert!(!watched(&r, 0x7340e4ff30, 0));
+        assert_eq!(parse_range("123+0X10"), Some((123, 138)));
+        assert_eq!(parse_range("1+0"), None);
+        assert_eq!(parse_range("0xffffffffffffffff+2"), None);
+        assert!(watched(
+            &[parse_range("0xffffffffffffffff+1").unwrap()],
+            u64::MAX,
+            1
+        ));
+    }
 
     #[test]
     fn the_filter_is_a_comma_list_of_lowercase_prefixes() {

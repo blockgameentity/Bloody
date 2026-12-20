@@ -12,7 +12,12 @@
 //!
 //! Also `trace`: the buffer descriptors the classifier's tables hold at its
 //! dispatch, next to the address the draws read.
+//!
+//! `VICTORY_ARGS_SNAPSHOT_COMPUTE=hashprefix,...` independently snapshots the
+//! three grid words just before each matching indirect dispatch. This inserts
+//! GPU copies and barriers, so use a separate run for timing.
 
+mod dispatch;
 mod plan;
 pub(crate) mod tex_trace;
 pub(crate) mod trace;
@@ -44,6 +49,7 @@ pub(crate) enum Point {
     AfterReset,
     AfterClassifier,
     BeforeDraw,
+    BeforeDispatch(u64),
 }
 
 struct Job {
@@ -73,6 +79,24 @@ pub(crate) fn enabled() -> bool {
 
 /// `streams` with the copies inserted.
 pub(crate) fn inject(device: &Device, streams: Vec<Stream>) -> Vec<Stream> {
+    let filters = dispatch::filters();
+    let streams = if filters.is_empty() || LOGGED.load(Relaxed) >= max_logged() {
+        streams
+    } else {
+        let mut inserts = Vec::new();
+        for (at, point, range) in dispatch::plan(&streams, filters, crate::frame_dump::pipeline_label) {
+            let Ok(staging) = crate::texcopy::take(device, range.2) else { continue };
+            let id = NEXT.fetch_add(1, Relaxed);
+            let copy = MemoryCopy {
+                src: range.0, src_offset: range.1, dst: staging.buffer(), dst_offset: 0,
+                size: range.2, note: NOTE | id,
+            };
+            let job = Job { point, frame: crate::frame::current(), group: id, ranges: vec![range], staging };
+            TABLE.lock().get_or_insert_with(HashMap::new).insert(id, job);
+            inserts.push((at, vec![Command::CopyMemory(copy)]));
+        }
+        if inserts.is_empty() { streams } else { apply(streams, inserts) }
+    };
     if !enabled() {
         return streams;
     }
@@ -147,7 +171,7 @@ fn apply(streams: Vec<Stream>, mut inserts: Vec<(plan::At, Vec<Command>)>) -> Ve
 /// `streams` went out as `value` on a lane: their tagged copies are due once
 /// it completes.
 pub(crate) fn issued_on(compute: bool, value: u64, streams: &[Stream]) {
-    if !enabled() {
+    if !enabled() && dispatch::filters().is_empty() {
         return;
     }
     let mut table = TABLE.lock();
@@ -203,10 +227,15 @@ pub(crate) fn format_job(
     addrs: &[Option<u64>],
     bytes: &[u8],
 ) -> String {
+    let dispatch;
     let name = match point {
         Point::AfterReset => "after-reset",
         Point::AfterClassifier => "after-classifier",
         Point::BeforeDraw => "before-draw",
+        Point::BeforeDispatch(hash) => {
+            dispatch = format!("before-dispatch hash={hash:016x}");
+            &dispatch
+        }
     };
     let mut out = format!("args snapshot {name} frame={frame} group={group}:");
     let mut at = 0usize;
