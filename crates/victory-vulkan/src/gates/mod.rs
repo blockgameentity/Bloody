@@ -42,6 +42,7 @@ mod g21_table_chain;
 mod g22_dispatch_shape;
 mod g22_modules;
 mod g22_plan;
+mod g23_wait_any;
 mod g8_clamp;
 mod g9_cache_probe;
 mod g10_direct;

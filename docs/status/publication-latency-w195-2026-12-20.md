@@ -1,7 +1,7 @@
 # Cutting the title's GPU-completion latency (w195 read, 2026-12-20, CPU-proved only)
 
 Source: `target/loop/w195-defer` (`perf publish`, `perf waits`, `counters-1-1.json`). Machine loaded, STAMP_DEFER on (ignore its stamping).
-Branch `t3/12b476a2`.
+Branch `t3/cut-gpu-publication-latency`.
 
 ## What w195 said
 * `fence-async told 52186`: queue delay (push -> picked up) mean 4229 us, max 99.1 ms; 31,418 of them were **already complete** when
@@ -57,3 +57,7 @@ Plain run with `VICTORY_GPU_TIMESTAMPS=1` for the defaults, then
 `scripts/gpu ./target/release/victory-soak --ab-live 'plain,VICTORY_PRESENT_DEFER=1,VICTORY_FENCE_ASYNC_OOO=0;VICTORY_XQUEUE_POLL_THREAD=0' --ab-skip-warm ...`
 (same flags as w195). Read `perf publish` (told mean delay, `ooo_n`, `blocked_n`; holds ended by the poll; present waits by cause;
 `present_deferred` / `present_defer_refused`), `ring.in_flight_*`, and watch for `xqueue: a hold outlived its limit`.
+
+Gate for the real `vkWaitSemaphores(ANY)` + host `vkSignalSemaphore` path (not CPU-testable; opt-in, 4000 short waits, no heavy memory):
+`scripts/gpu env VICTORY_GATES=G23 cargo nextest run -p victory-vulkan g23_ --no-capture` (`GATE G23 PASS ...`: timeout, at-once, wake p50/p99).
+Run it before the A/B: if the host-signal wake p99 is not tens of us, `fence_async` falls back to polling only through `VICTORY_FENCE_ASYNC_OOO=0`'s FIFO order, not to the old code.
