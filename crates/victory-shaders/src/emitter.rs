@@ -193,6 +193,9 @@ const KEYED: &[&str] = &[
     "VICTORY_TYPED_UNSWITCH_MAX",
     "VICTORY_TYPED_UNSWITCH_CODES",
     "VICTORY_TYPED_UNSWITCH_MIN",
+    // `0`: a giant compute module copies the typed converting bodies into its loops again (`emitter/typed_pin.rs`).
+    "VICTORY_TYPED_COLD_PIN",
+    "VICTORY_TYPED_COLD_PIN_MIN_KINSTR",
     // `0`: `s_buffer_load_*` through a table view reads past its byte length; `exact`: zero per dword (`emitter/smem_bounds.rs`).
     "VICTORY_SMEM_BOUNDS",
     "VICTORY_SMEM_WHOLE",

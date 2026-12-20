@@ -124,6 +124,9 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_TYPED_UNSWITCH_MAX",
     "VICTORY_TYPED_UNSWITCH_CODES",
     "VICTORY_TYPED_UNSWITCH_MIN",
+    // `0`: a giant compute module copies the typed converting bodies into its loops again (`emitter/typed_pin.rs`).
+    "VICTORY_TYPED_COLD_PIN",
+    "VICTORY_TYPED_COLD_PIN_MIN_KINSTR",
     "VICTORY_BARRIER_STRUCTURED",
     "VICTORY_LIFT_LEGACY_MUL",
     "VICTORY_LIFT_LEGACY_POS",
