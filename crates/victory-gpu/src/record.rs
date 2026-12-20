@@ -545,6 +545,7 @@ impl Recorder {
             self.wait(max_used)?;
         }
         laps.lap(exec_phase::Phase::BankWait);
+        let record_watch = exec_phase::watch(crate::list::stamp_stall::Kind::ExecRecord, value);
         self.note_record_start(is_compute);
         self.ensure_slots(n)?;
         let range = self.next_range(n);
@@ -636,9 +637,20 @@ impl Recorder {
             }
         }
         laps.lap(exec_phase::Phase::Record);
+        drop(record_watch);
+        // Three steps that can wait on something that is not ours (`exec_phase`, `list::stamp_stall`).
+        let step = exec_phase::watch(crate::list::stamp_stall::Kind::ExecSeam, value);
         crate::phys::vram_tiles::seam_flush_before_submit();
+        laps.sub(exec_phase::Phase::Seam);
+        drop(step);
+        let step = exec_phase::watch(crate::list::stamp_stall::Kind::ExecUrgent, value);
         crate::list::heap_roots::flush_urgent();
+        laps.sub(exec_phase::Phase::Urgent);
+        drop(step);
+        let step = exec_phase::watch(crate::list::stamp_stall::Kind::ExecSparse, value);
         let sparse_wait = victory_vulkan::sparse_window::flush_for_submit(self.ring.device());
+        laps.sub(exec_phase::Phase::Sparse);
+        drop(step);
         let all_waits_buf;
         let all_waits = if let Some((sem, s_val)) = sparse_wait {
             all_waits_buf = [waits, &[Sem::timeline(sem, s_val)]].concat();
@@ -647,6 +659,7 @@ impl Recorder {
             waits
         };
         laps.lap(exec_phase::Phase::PreSubmit);
+        let submit_watch = exec_phase::watch(crate::list::stamp_stall::Kind::ExecSubmit, value);
         if let Err(e) = self.ring.submit_with_waits(
             &self.slots_scratch[range.clone()],
             &self.timeline,
@@ -663,6 +676,7 @@ impl Recorder {
             return Err(e);
         }
         laps.lap(exec_phase::Phase::Submit);
+        drop(submit_watch);
         // Only a submitted value names a slot: marked before the submit, a
         // failed record or submit left a value nothing will signal, and the
         // next submission waited on it forever, holding the queue.

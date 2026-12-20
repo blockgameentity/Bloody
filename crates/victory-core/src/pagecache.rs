@@ -128,6 +128,84 @@ pub fn memcg() -> Option<Memcg> {
     }
 }
 
+/// What the kernel says about stalls in the limited cgroup level: microseconds some / all of its tasks were stalled
+/// on memory (`memory.pressure` totals) and how often `memory.max` was about to be crossed (`memory.events`).
+/// Cumulative since the cgroup began; [`psi_delta`] is the part since [`psi_baseline`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Psi {
+    pub some_us: u64,
+    pub full_us: u64,
+    pub max_events: u64,
+}
+
+/// `total=<us>` of the `some` / `full` lines of a `memory.pressure` text.
+pub fn parse_pressure(text: &str) -> (u64, u64) {
+    let total = |line: &str| line.split_whitespace().find_map(|w| w.strip_prefix("total=")).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let (mut some, mut full) = (0, 0);
+    for line in text.lines() {
+        match line.split_whitespace().next() {
+            Some("some") => some = total(line),
+            Some("full") => full = total(line),
+            _ => {}
+        }
+    }
+    (some, full)
+}
+
+/// The `max` count of a `memory.events` text.
+pub fn parse_events_max(text: &str) -> u64 {
+    text.lines().find_map(|l| l.strip_prefix("max ")).and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+}
+
+/// The limited level's pressure totals now (`None` off Linux, with no limited level or without PSI).
+pub fn psi() -> Option<Psi> {
+    #[cfg(target_os = "linux")]
+    {
+        let dir = limited_dir()?;
+        let (some_us, full_us) = parse_pressure(&std::fs::read_to_string(dir.join("memory.pressure")).ok()?);
+        let max_events = std::fs::read_to_string(dir.join("memory.events")).ok().map_or(0, |t| parse_events_max(&t));
+        Some(Psi { some_us, full_us, max_events })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+static PSI_BASE: OnceLock<Option<Psi>> = OnceLock::new();
+
+/// Notes the totals now as the start of this run (the first call wins).
+pub fn psi_baseline() {
+    PSI_BASE.get_or_init(psi);
+}
+
+/// Pressure since [`psi_baseline`] (the first call to either takes the baseline: then zeros).
+pub fn psi_delta() -> Option<Psi> {
+    let base = (*PSI_BASE.get_or_init(psi))?;
+    let now = psi()?;
+    Some(Psi {
+        some_us: now.some_us.saturating_sub(base.some_us),
+        full_us: now.full_us.saturating_sub(base.full_us),
+        max_events: now.max_events.saturating_sub(base.max_events),
+    })
+}
+
+/// Headroom of the limited level in KiB, or `None` (no level, or no limit: not worth a number).
+pub fn memcg_headroom_kb() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let dir = limited_dir()?;
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok();
+        let max = parse_max(&read("memory.max")?);
+        let current: u64 = read("memory.current")?.trim().parse().ok()?;
+        (max != u64::MAX).then(|| max.saturating_sub(current) >> 10)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Headroom, read at most every 100 ms.
 fn headroom_cached() -> Option<u64> {
     static LAST: parking_lot::Mutex<Option<(Instant, u64)>> = parking_lot::Mutex::new(None);
@@ -228,6 +306,12 @@ pub fn fields() -> Vec<(String, u64)> {
             out.push((format!("cgroup.{k}_kb"), v >> 10));
         }
     }
+    // Memory-stall time of the run: how long the kernel's reclaim held tasks of this cgroup (`full` = all of them).
+    if let Some(p) = psi_delta() {
+        out.push(("cgroup.psi_some_us".to_owned(), p.some_us));
+        out.push(("cgroup.psi_full_us".to_owned(), p.full_us));
+        out.push(("cgroup.max_events".to_owned(), p.max_events));
+    }
     out
 }
 
@@ -242,6 +326,25 @@ mod tests {
         assert_eq!((m.anon, m.file, m.file_mapped, m.shmem, m.kernel), (10, 20, 5, 7, 3));
         assert_eq!(parse_max("max\n"), u64::MAX);
         assert_eq!(parse_max("1024\n"), 1024);
+    }
+
+    #[test]
+    fn pressure_and_events_parse() {
+        let text = "some avg10=0.00 avg60=0.11 avg300=0.38 total=111633028\nfull avg10=0.00 avg60=0.11 avg300=0.38 total=106003345\n";
+        assert_eq!(parse_pressure(text), (111_633_028, 106_003_345));
+        assert_eq!(parse_pressure(""), (0, 0));
+        assert_eq!(parse_events_max("low 1\nhigh 0\nmax 239389\noom 0\n"), 239_389);
+        assert_eq!(parse_events_max("low 1\n"), 0);
+    }
+
+    #[test]
+    fn the_baseline_is_taken_once_and_deltas_never_go_negative() {
+        psi_baseline();
+        psi_baseline();
+        // The delta is what the cumulative totals gained since the baseline: never more than they are.
+        if let (Some(d), Some(now)) = (psi_delta(), psi()) {
+            assert!(d.some_us <= now.some_us && d.full_us <= now.full_us && d.max_events <= now.max_events);
+        }
     }
 
     #[test]

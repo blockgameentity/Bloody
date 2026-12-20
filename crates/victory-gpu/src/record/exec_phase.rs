@@ -6,7 +6,13 @@
 //! nothing said which step stood still. Each phase here has a count, a sum and a maximum, and a step that takes
 //! more than [`SLOW_MS`] says so once in the log (first 16), with the phase and the submission's value.
 //!
-//! `VICTORY_EXEC_PHASE=0` turns the timers off (four `Instant::now()` per submission otherwise).
+//! w148-ab: whole-run `pre_submit` max 1.25 s (0-plain) / 145 ms (2-plain) while `record` and `submit` stayed under 47 ms, 26
+//! submissions in 40 s stood 10-538 ms in `execute` and the GPU idled 5.5 ms/frame behind them, but `pre_submit` has three
+//! steps (seam flush, urgent heap restamp, sparse flush) and nothing said which. [`Laps::sub`] times each of them
+//! (`exec_phase.pre_seam|pre_urgent|pre_sparse`; `pre_submit` stays the sum) and [`watch`] registers the step with the
+//! stall watch (`list::stamp_stall`), which names the thread's wait channel and the cgroup's headroom while it is stuck.
+//!
+//! `VICTORY_EXEC_PHASE=0` turns the timers off (four `Instant::now()` per submission otherwise; the sub-steps add three).
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
@@ -24,13 +30,20 @@ pub(crate) enum Phase {
     PreSubmit,
     /// `vkQueueSubmit` and the bookkeeping after it.
     Submit,
+    /// Of `PreSubmit`: the seam write-through flush.
+    Seam,
+    /// Of `PreSubmit`: the urgent heap restamp.
+    Urgent,
+    /// Of `PreSubmit`: the sparse window's flush.
+    Sparse,
 }
 
-const NAMES: [&str; 4] = ["bank_wait", "record", "pre_submit", "submit"];
+const N: usize = 7;
+const NAMES: [&str; N] = ["bank_wait", "record", "pre_submit", "submit", "pre_seam", "pre_urgent", "pre_sparse"];
 
-static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-static SUM_US: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-static MAX_US: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static COUNT: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+static SUM_US: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+static MAX_US: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static SLOW: AtomicU64 = AtomicU64::new(0);
 
 fn on() -> bool {
@@ -41,6 +54,8 @@ fn on() -> bool {
 /// Laps of one `execute`.
 pub(crate) struct Laps {
     last: Option<Instant>,
+    /// Start of the current sub-step ([`Laps::sub`]); reset by every [`Laps::lap`].
+    sub: Option<Instant>,
     value: u64,
 }
 
@@ -51,7 +66,17 @@ impl Laps {
         if on {
             REGISTERED.call_once(|| crate::counters::register_provider(counts));
         }
-        Laps { last: on.then(Instant::now), value }
+        let now = on.then(Instant::now);
+        Laps { last: now, sub: now, value }
+    }
+
+    /// The time since the previous sub-step (or lap) belongs to `phase`, a part of the lap that follows; the lap's own
+    /// clock is not touched.
+    pub(crate) fn sub(&mut self, phase: Phase) {
+        let Some(from) = self.sub else { return };
+        let now = Instant::now();
+        self.sub = Some(now);
+        note(phase, now.duration_since(from).as_micros() as u64, self.value);
     }
 
     /// The time since the previous lap (or the start) belongs to `phase`.
@@ -60,8 +85,15 @@ impl Laps {
         let now = Instant::now();
         let us = now.duration_since(last).as_micros() as u64;
         self.last = Some(now);
+        self.sub = Some(now);
         note(phase, us, self.value);
     }
+}
+
+/// Registers the running step of this thread with the stall watch until the guard drops (`value` names the submission).
+#[inline]
+pub(crate) fn watch(step: crate::list::stamp_stall::Kind, value: u64) -> crate::list::stamp_stall::Guard {
+    crate::list::stamp_stall::enter(step, value)
 }
 
 pub(crate) fn note(phase: Phase, us: u64, value: u64) {
@@ -89,16 +121,40 @@ mod tests {
     #[test]
     fn laps_charge_each_step_to_its_own_phase() {
         let before = COUNT[Phase::Record as usize].load(Relaxed);
-        let mut laps = Laps { last: Some(Instant::now()), value: 1 };
+        let now = Some(Instant::now());
+        let mut laps = Laps { last: now, sub: now, value: 1 };
         std::thread::sleep(std::time::Duration::from_millis(3));
         laps.lap(Phase::Record);
         assert_eq!(COUNT[Phase::Record as usize].load(Relaxed), before + 1);
         assert!(MAX_US[Phase::Record as usize].load(Relaxed) >= 3000);
-        let mut off = Laps { last: None, value: 2 };
+        let mut off = Laps { last: None, sub: None, value: 2 };
         off.lap(Phase::Record);
+        off.sub(Phase::Seam);
         assert_eq!(COUNT[Phase::Record as usize].load(Relaxed), before + 1);
         let mut out = Vec::new();
         counts(&mut out);
         assert!(out.iter().any(|(k, _)| k == "exec_phase.submit.max_us"));
+        assert!(out.iter().any(|(k, _)| k == "exec_phase.pre_urgent.sum_us"));
+    }
+
+    #[test]
+    fn sub_steps_are_parts_of_the_lap_that_follows_them() {
+        let now = Some(Instant::now());
+        let mut laps = Laps { last: now, sub: now, value: 3 };
+        let (c0, c1, pre) = (COUNT[Phase::Urgent as usize].load(Relaxed), COUNT[Phase::Sparse as usize].load(Relaxed), COUNT[Phase::PreSubmit as usize].load(Relaxed));
+        let (s0, p0) = (SUM_US[Phase::Urgent as usize].load(Relaxed), SUM_US[Phase::PreSubmit as usize].load(Relaxed));
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        laps.sub(Phase::Urgent);
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        laps.sub(Phase::Sparse);
+        laps.lap(Phase::PreSubmit);
+        assert_eq!(COUNT[Phase::Urgent as usize].load(Relaxed), c0 + 1);
+        assert_eq!(COUNT[Phase::Sparse as usize].load(Relaxed), c1 + 1);
+        assert_eq!(COUNT[Phase::PreSubmit as usize].load(Relaxed), pre + 1);
+        // The lap saw both sleeps: the sub-steps did not eat the lap's clock.
+        assert!(SUM_US[Phase::PreSubmit as usize].load(Relaxed) - p0 >= 8000);
+        // Each sub-step saw only its own sleep.
+        let urgent = SUM_US[Phase::Urgent as usize].load(Relaxed) - s0;
+        assert!((4000..8000).contains(&urgent), "{urgent}");
     }
 }
