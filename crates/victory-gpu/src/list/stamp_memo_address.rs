@@ -62,13 +62,20 @@ pub(super) fn settle(s: usize, w: usize, m: &Memo, g: u64, dev: u64, size: u32, 
             && vram_tiles::device_address_for(m.target, u64::from(full)) == Some(dev)
             && t.current()
     });
+    // A tile may have gone home. Only restore host reuse after checking the
+    // original extent, including any tail that a shorter import had cut.
+    let recover = !was_fixed && tile.is_some() && !window && !missing && size == full
+        && crate::resource::covered_device_address(m.target, u64::from(full.max(1))) == Some(dev)
+        && tile.is_some_and(Tile::current);
     if proof.is_some() {
         count(C::TileProved);
+    } else if recover {
+        count(C::HostRecovered);
     } else if !was_fixed && m.tile.is_none() {
         return;
     }
-    let fixed = was_fixed && !window && (same || (!missing
-        && crate::resource::covered_device_address(m.target, u64::from(size.max(1))) == Some(dev)));
+    let fixed = recover || (was_fixed && !window && (same || (!missing
+        && crate::resource::covered_device_address(m.target, u64::from(size.max(1))) == Some(dev))));
     let mut now = moved(m, dev, size, if fixed { g } else { u64::MAX });
     now.tile = proof;
     MEMO.with(|t| {
@@ -96,6 +103,31 @@ mod tests {
         assert!(!t.matches(44, 3));
         assert!(!t.matches(42, 4));
         assert!(!Tile { generation: 43, mirrors: 3 }.matches(43, 3));
+    }
+
+    #[test]
+    fn only_a_matching_full_import_restores_host_reuse() {
+        use crate::resource::{hold_import, retire_imports};
+        let _serial = crate::test_serial::lock();
+        super::super::clear();
+        let base = 0x6d00_0000_0000;
+        let dev = 0xd000_0000_0000;
+        hold_import(base, 4096, 8, dev);
+        let m = Memo { target: base, words: [3, 5], size: 64, ..EMPTY };
+        super::super::l1_put(0, m);
+        let tile = Tile { generation: vram_tiles::generation(), mirrors: crate::resource::tables_generation().0 };
+        let cached = || MEMO.with(|t| t.borrow().as_ref().unwrap()[0][0]);
+        for (addr, len) in [(dev, 32), (dev + 1, 64), (0, 64), (base, 64)] {
+            settle(0, 0, &m, 12, addr, len, Some(tile));
+            assert_eq!(cached().gens, u64::MAX);
+        }
+        settle(0, 0, &m, 12, dev, 64, Some(Tile { generation: tile.generation + 2, ..tile }));
+        assert_eq!(cached().gens, u64::MAX);
+        settle(0, 0, &m, 12, dev, 64, Some(tile));
+        assert_eq!((cached().dev, cached().gens), (dev, 12));
+        assert!(cached().tile.is_none());
+        retire_imports(base, base + 4096);
+        super::super::clear();
     }
 
     #[test]
