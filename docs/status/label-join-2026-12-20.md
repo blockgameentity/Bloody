@@ -107,3 +107,12 @@ Read `xqueue.*` of the first side:
 * `release_busy_n` vs `release_n`, `release_busy_lag_us` vs `release_lag_us`: how much of the 1.78 ms pick-up is the worker being busy.
 * Then `perf queue`: gaps `serial`/`starved`, `anatomy` (our path before the turn 20.1 ms), `xqueue.present_wait_us` (13.4 s), and the
   third side against the second for the cost of the semaphore.
+
+## w199 live (2026-12-20, single plain load with label join + hook cuts r3; not an A/B)
+
+11.0 fps, frame 91.5 ms, GPU 55.7 ms, busy 62 % (w198: 10.9 / 93.8 / 51.0 / 56 %). Host load 20-22.
+Holds 8597 -> 4725; 4124 `resolved_by_signal` (label released at the writer's issue), 599 by the poll;
+`label_writes_w32` 71k vs `label_holds_w64` 4725 (the width mismatch was real); 4543 GPU waits added;
+release lag 1784 -> 37 us mean. Queue anatomy idle: our path 21.1 -> 9.6 ms/frame, title 17.5 -> 24.2.
+Presents behind held work 15.4 -> 11.3 ms/frame. Next on the critical path: the title's chain (job threads
+~25 ms/frame each, table_stamp 10.1 us/call live).
