@@ -1,0 +1,173 @@
+//! The `critpath-*.bin` file: a header and a stream of records, appended as the run goes, so a run that
+//! is killed leaves everything but the last chunk.
+//!
+//! ```text
+//! "VCRITP01" origin_unix_us:u64le
+//! then records, each a tag byte:
+//!   1 thread name   tid:u16 len:u16 name
+//!   2 family name   id:u16  len:u16 name
+//!   3 events        tid:u16 n:u32   n * 64-byte events
+//!   4 lost          tid:u16 n:u64   events a ring dropped before they were written
+//! ```
+//!
+//! Times in events are ns on the recorder's clock, which began at `origin_unix_us` (Unix us), so the
+//! analyzer can put them next to the queue timeline's Unix-us lines.
+
+use std::io::{self, Write};
+
+use super::event::{EVENT_BYTES, Event};
+
+pub const MAGIC: &[u8; 8] = b"VCRITP01";
+
+pub fn write_header(out: &mut impl Write, origin_unix_us: u64) -> io::Result<()> {
+    out.write_all(MAGIC)?;
+    out.write_all(&origin_unix_us.to_le_bytes())
+}
+
+fn write_named(out: &mut impl Write, tag: u8, id: u16, name: &str) -> io::Result<()> {
+    let name = &name.as_bytes()[..name.len().min(255)];
+    out.write_all(&[tag])?;
+    out.write_all(&id.to_le_bytes())?;
+    out.write_all(&(name.len() as u16).to_le_bytes())?;
+    out.write_all(name)
+}
+
+pub fn write_thread(out: &mut impl Write, tid: u16, name: &str) -> io::Result<()> {
+    write_named(out, 1, tid, name)
+}
+
+pub fn write_family(out: &mut impl Write, id: u16, name: &str) -> io::Result<()> {
+    write_named(out, 2, id, name)
+}
+
+pub fn write_events(out: &mut impl Write, tid: u16, events: &[Event]) -> io::Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    out.write_all(&[3])?;
+    out.write_all(&tid.to_le_bytes())?;
+    out.write_all(&(events.len() as u32).to_le_bytes())?;
+    for e in events {
+        out.write_all(&e.to_bytes())?;
+    }
+    Ok(())
+}
+
+pub fn write_lost(out: &mut impl Write, tid: u16, n: u64) -> io::Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    out.write_all(&[4])?;
+    out.write_all(&tid.to_le_bytes())?;
+    out.write_all(&n.to_le_bytes())
+}
+
+/// What a file holds.
+#[derive(Debug, Default, Clone)]
+pub struct Trace {
+    pub origin_unix_us: u64,
+    pub threads: Vec<ThreadTrace>,
+    pub families: Vec<(u16, String)>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ThreadTrace {
+    pub tid: u16,
+    pub name: String,
+    pub events: Vec<Event>,
+    pub lost: u64,
+}
+
+impl Trace {
+    pub fn thread_mut(&mut self, tid: u16) -> &mut ThreadTrace {
+        if let Some(i) = self.threads.iter().position(|t| t.tid == tid) {
+            return &mut self.threads[i];
+        }
+        self.threads.push(ThreadTrace { tid, name: format!("thread-{tid}"), ..ThreadTrace::default() });
+        self.threads.last_mut().expect("just pushed")
+    }
+
+    pub fn family_name(&self, id: u16) -> String {
+        self.families.iter().find(|(i, _)| *i == id).map_or_else(|| format!("family-{id}"), |(_, n)| n.clone())
+    }
+
+    pub fn event_count(&self) -> usize {
+        self.threads.iter().map(|t| t.events.len()).sum()
+    }
+
+    pub fn lost(&self) -> u64 {
+        self.threads.iter().map(|t| t.lost).sum()
+    }
+}
+
+/// Parses a file's bytes; a truncated tail (a killed run) is dropped, a wrong magic is `None`.
+pub fn parse(bytes: &[u8]) -> Option<Trace> {
+    if bytes.get(..8)? != MAGIC {
+        return None;
+    }
+    let mut trace = Trace { origin_unix_us: u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?), ..Trace::default() };
+    let mut at = 16;
+    let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    while let Some(&tag) = bytes.get(at) {
+        at += 1;
+        match tag {
+            1 | 2 => {
+                let (Some(id), Some(len)) = (u16_at(at), u16_at(at + 2)) else { break };
+                let Some(name) = bytes.get(at + 4..at + 4 + usize::from(len)) else { break };
+                let name = String::from_utf8_lossy(name).into_owned();
+                at += 4 + usize::from(len);
+                if tag == 1 {
+                    trace.thread_mut(id).name = name;
+                } else {
+                    trace.families.retain(|(i, _)| *i != id);
+                    trace.families.push((id, name));
+                }
+            }
+            3 => {
+                let (Some(tid), Some(n)) = (u16_at(at), bytes.get(at + 2..at + 6)) else { break };
+                let n = u32::from_le_bytes(n.try_into().ok()?) as usize;
+                let Some(body) = bytes.get(at + 6..at + 6 + n * EVENT_BYTES) else { break };
+                trace.thread_mut(tid).events.extend(body.chunks_exact(EVENT_BYTES).filter_map(Event::from_bytes));
+                at += 6 + n * EVENT_BYTES;
+            }
+            4 => {
+                let (Some(tid), Some(n)) = (u16_at(at), bytes.get(at + 2..at + 10)) else { break };
+                trace.thread_mut(tid).lost += u64::from_le_bytes(n.try_into().ok()?);
+                at += 10;
+            }
+            _ => break,
+        }
+    }
+    Some(trace)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::critpath::event::Kind;
+
+    #[test]
+    fn a_file_round_trips_and_a_cut_tail_is_dropped() {
+        let mut buf = Vec::new();
+        write_header(&mut buf, 1234).unwrap();
+        write_thread(&mut buf, 3, "guest-20").unwrap();
+        write_family(&mut buf, 5, "submit").unwrap();
+        let mut ev = Event::new(Kind::Span, 900);
+        ev.a = 100;
+        ev.b = 5;
+        ev.tid = 3;
+        write_events(&mut buf, 3, &[ev, ev]).unwrap();
+        write_lost(&mut buf, 3, 7).unwrap();
+        let full = parse(&buf).unwrap();
+        assert_eq!(full.origin_unix_us, 1234);
+        assert_eq!(full.threads[0].name, "guest-20");
+        assert_eq!(full.threads[0].events, vec![ev, ev]);
+        assert_eq!(full.threads[0].lost, 7);
+        assert_eq!(full.family_name(5), "submit");
+        // Cut inside the second event: the whole chunk goes, the rest stays.
+        let cut = parse(&buf[..buf.len() - 10 - 70]).unwrap();
+        assert_eq!(cut.threads[0].events.len(), 0);
+        assert_eq!(cut.threads[0].name, "guest-20");
+        assert!(parse(b"nope").is_none());
+    }
+}

@@ -15,6 +15,8 @@
 pub mod arena;
 pub mod heap_sample;
 pub mod config;
+/// `VICTORY_CRIT_PATH=1`: the critical-path event recorder and its file format.
+pub mod critpath;
 /// The title clock locked to presents (`VICTORY_FRAME_STEP`).
 pub mod frame_clock;
 pub mod guest_pin;

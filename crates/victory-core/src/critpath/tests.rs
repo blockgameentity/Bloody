@@ -1,0 +1,116 @@
+use super::*;
+use crate::critpath::event::{Kind, wait_flags};
+
+/// Tests share one process-wide recorder only when run in one process; nextest gives each its own.
+fn started() -> PathBuf {
+    let path = std::env::temp_dir().join(format!("critpath-test-{}-{:?}.bin", std::process::id(), std::thread::current().id()));
+    assert!(start(path.clone(), true));
+    path
+}
+
+#[test]
+fn a_ring_that_wraps_keeps_the_newest_events_and_counts_the_rest_lost() {
+    let ring = Ring::new(8);
+    for i in 0..21u64 {
+        let mut e = Event::new(Kind::Present, i + 1);
+        e.a = i;
+        ring.push(&e);
+    }
+    let read = ring.read_from(0);
+    // Capacity 8, one slot kept clear of the writer: indices 14..21 survive.
+    assert_eq!(read.next, 21);
+    assert_eq!(read.lost, 14);
+    assert_eq!(read.events.len(), 7);
+    assert_eq!(read.events.first().unwrap().a, 14);
+    assert_eq!(read.events.last().unwrap().a, 20);
+    // Reading on from `next` after one more event gets exactly that one.
+    let mut e = Event::new(Kind::Present, 99);
+    e.a = 21;
+    ring.push(&e);
+    let more = ring.read_from(read.next);
+    assert_eq!((more.events.len(), more.lost), (1, 0));
+}
+
+#[test]
+fn a_reader_racing_a_writer_never_sees_a_torn_event() {
+    let ring = std::sync::Arc::new(Ring::new(64));
+    let w = ring.clone();
+    let writer = std::thread::spawn(move || {
+        for i in 1..=200_000u64 {
+            let mut e = Event::new(Kind::Span, i);
+            (e.a, e.b, e.c, e.d) = (i, i, i, i);
+            w.push(&e);
+        }
+    });
+    let mut from = 0;
+    let mut seen = 0u64;
+    while seen < 150_000 {
+        let r = ring.read_from(from);
+        for e in &r.events {
+            assert!(e.a == e.t && e.b == e.t && e.c == e.t && e.d == e.t, "torn: {e:?}");
+        }
+        seen += r.events.len() as u64;
+        from = r.next;
+        if ring.written() >= 200_000 && r.events.is_empty() {
+            break;
+        }
+    }
+    writer.join().unwrap();
+}
+
+#[test]
+fn waits_spans_and_bursts_reach_the_file_and_a_burst_is_cut_before_a_wait() {
+    let path = started();
+    let b = wait_begin();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let other = Stamp { ns: now_ns(), tid: 7, fence: true };
+    wait_end(b, 0x1004, 0xabc, other, 0, 0);
+    // Two table-stamp style bursts then a wait: one burst event, before the wait.
+    let t0 = stage_begin();
+    stage_end(23, t0, StageMode::Burst);
+    let t1 = stage_begin();
+    stage_end(23, t1, StageMode::Burst);
+    let b = wait_begin();
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    wait_end(b, 0x1008, 0, Stamp::default(), 258, wait_flags::TIMEOUT);
+    let t2 = stage_begin();
+    stage_end(14, t2, StageMode::Exact);
+    present(5);
+    poll(3, 4, 0x77);
+    poll(3, 4, 0x77);
+    flush();
+    let trace = file::parse(&std::fs::read(&path).unwrap()).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let th = trace.threads.iter().find(|t| !t.events.is_empty()).unwrap();
+    let kinds: Vec<Kind> = th.events.iter().map(|e| e.kind().unwrap()).collect();
+    assert_eq!(kinds, vec![Kind::Wait, Kind::Span, Kind::Wait, Kind::Span, Kind::Present, Kind::Poll], "{kinds:?}");
+    let w = &th.events[0];
+    assert_eq!((w.b, w.x, w.c != 0), (0x1004, 7, true));
+    assert_ne!(w.flags & wait_flags::FENCE, 0);
+    let burst = &th.events[1];
+    assert_eq!((burst.c, burst.flags), (2, span_flags::APPORTION));
+    let timeout = &th.events[2];
+    assert_eq!((timeout.x, timeout.c, timeout.e), (NO_THREAD, 0, 258));
+    assert!(trace.family_name(FAM_RECORD_OTHER).starts_with("list_record"));
+}
+
+#[test]
+fn a_record_hook_does_not_count_the_stage_spans_that_ran_inside_it() {
+    let _ = started();
+    {
+        let _g = record_hook(event::FAM_RECORD_DISPATCH);
+        let t = stage_begin();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        stage_end(23, t, StageMode::Burst);
+    }
+    let busy = LOCAL
+        .with(|l| (0..NB).map(|i| l.bursts[i].get()).find(|b| b.family == event::FAM_RECORD_DISPATCH).map(|b| b.busy))
+        .unwrap();
+    assert!(busy < 1_000_000, "the 3 ms inside belongs to the stage span, not the hook: {busy} ns");
+}
+
+#[test]
+fn off_by_default_and_a_wait_before_start_records_nothing() {
+    assert!(!on() || std::env::var_os("VICTORY_CRIT_PATH").is_some());
+    assert_eq!(wait_begin() == 0, !on());
+}

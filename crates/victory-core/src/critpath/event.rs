@@ -1,0 +1,143 @@
+//! The recorder's one event shape: 64 bytes, one cache line, eight little-endian words on disk.
+//!
+//! Every event is *complete when written*: a wait or a span is written once, at its end, carrying its
+//! own begin time, so the analyzer never pairs begins with ends and a ring that wrapped loses whole
+//! events, never half of one.
+
+/// Bytes of one event, in memory and on disk.
+pub const EVENT_BYTES: usize = 64;
+
+/// What an event says. Field use by kind (`t` is the event's own, end, time in ns on the recorder's clock):
+///
+/// | kind | `a` | `b` | `c` | `d` | `e` | `x` |
+/// |---|---|---|---|---|---|---|
+/// | [`Kind::Wait`] | begin | handle | signal ns (0 none) | title call site | wait result | waker thread (`NO_THREAD` none) |
+/// | [`Kind::Signal`] | handle | 0 | 0 | title call site | 0 | 0 |
+/// | [`Kind::Span`] | begin | family | count | busy ns | 0 | 0 |
+/// | [`Kind::Poll`] | completed value | highest signalled value | 0 | title call site | 0 | 0 |
+/// | [`Kind::Arm`] | value | handle | 0 | 0 | 0 | 0 |
+/// | [`Kind::Present`] | frame | 0 | 0 | 0 | 0 | 0 |
+/// | [`Kind::Sleep`] | begin | milliseconds asked | 0 | 0 | 0 | 0 |
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Kind {
+    Wait = 1,
+    Signal = 2,
+    Span = 3,
+    Poll = 4,
+    Arm = 5,
+    Present = 6,
+    Sleep = 7,
+}
+
+impl Kind {
+    pub fn from_u8(v: u8) -> Option<Kind> {
+        Some(match v {
+            1 => Kind::Wait,
+            2 => Kind::Signal,
+            3 => Kind::Span,
+            4 => Kind::Poll,
+            5 => Kind::Arm,
+            6 => Kind::Present,
+            7 => Kind::Sleep,
+            _ => return None,
+        })
+    }
+}
+
+/// `x` of a wait nobody was seen to wake.
+pub const NO_THREAD: u32 = u32::MAX;
+
+/// Flags of a [`Kind::Wait`].
+pub mod wait_flags {
+    /// The wait ran out of time.
+    pub const TIMEOUT: u8 = 1;
+    /// The signal that woke it was a fence publication (our GPU completion path), so the wait was for the GPU.
+    pub const FENCE: u8 = 2;
+    /// A `WaitForMultipleObjects`.
+    pub const MULTI: u8 = 4;
+}
+
+/// Flags of a [`Kind::Span`].
+pub mod span_flags {
+    /// An apportioned span: `d` ns of busy time spread over `[a, t]`, with title code between (a burst of many
+    /// short calls). Without the flag the whole interval is the span (an exact span).
+    pub const APPORTION: u8 = 1;
+}
+
+/// Flags of a [`Kind::Poll`].
+pub const POLL_BEHIND: u8 = 1;
+/// Flags of a [`Kind::Arm`]: the fence had reached the value already.
+pub const ARM_READY: u8 = 1;
+/// Flags of a [`Kind::Signal`]: sent by our fence publication.
+pub const SIGNAL_FENCE: u8 = 2;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C, align(64))]
+pub struct Event {
+    pub t: u64,
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub d: u64,
+    pub e: u64,
+    pub f: u64,
+    pub kind: u8,
+    pub flags: u8,
+    /// The recording thread's small id.
+    pub tid: u16,
+    pub x: u32,
+}
+
+const _: () = assert!(size_of::<Event>() == EVENT_BYTES);
+
+impl Event {
+    pub fn kind(&self) -> Option<Kind> {
+        Kind::from_u8(self.kind)
+    }
+
+    pub fn new(kind: Kind, t: u64) -> Event {
+        Event { kind: kind as u8, t, ..Event::default() }
+    }
+
+    pub fn words(&self) -> [u64; 8] {
+        [self.t, self.a, self.b, self.c, self.d, self.e, self.f, u64::from(self.kind) | u64::from(self.flags) << 8 | u64::from(self.tid) << 16 | u64::from(self.x) << 32]
+    }
+
+    pub fn from_words(w: [u64; 8]) -> Event {
+        Event { t: w[0], a: w[1], b: w[2], c: w[3], d: w[4], e: w[5], f: w[6], kind: w[7] as u8, flags: (w[7] >> 8) as u8, tid: (w[7] >> 16) as u16, x: (w[7] >> 32) as u32 }
+    }
+
+    pub fn to_bytes(&self) -> [u8; EVENT_BYTES] {
+        let mut out = [0u8; EVENT_BYTES];
+        for (chunk, w) in out.chunks_exact_mut(8).zip(self.words()) {
+            chunk.copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Event> {
+        let mut w = [0u64; 8];
+        for (slot, chunk) in w.iter_mut().zip(bytes.get(..EVENT_BYTES)?.chunks_exact(8)) {
+            *slot = u64::from_le_bytes(chunk.try_into().ok()?);
+        }
+        Some(Event::from_words(w))
+    }
+}
+
+/// Family ids of the spans this crate names itself (the recorder's own list-record hooks); ids below
+/// [`FAMILY_OWN`] are the embedding crate's (its stage timers), named through `register_family`.
+pub const FAMILY_OWN: u16 = 64;
+pub const FAM_RECORD_DRAW: u16 = 64;
+pub const FAM_RECORD_DISPATCH: u16 = 65;
+pub const FAM_RECORD_INDIRECT: u16 = 66;
+pub const FAM_RECORD_PIPELINE: u16 = 67;
+pub const FAM_RECORD_OTHER: u16 = 68;
+
+pub const OWN_FAMILIES: [(u16, &str); 5] = [
+    (FAM_RECORD_DRAW, "list_record.draw"),
+    (FAM_RECORD_DISPATCH, "list_record.dispatch"),
+    (FAM_RECORD_INDIRECT, "list_record.execute_indirect"),
+    (FAM_RECORD_PIPELINE, "list_record.set_pipeline"),
+    (FAM_RECORD_OTHER, "list_record.other"),
+];
