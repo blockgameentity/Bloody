@@ -58,3 +58,16 @@ generation; a host-import address is reused only through `gens == gens_now()`, a
   a stale read of live memory (drained before the free) instead of a fault. A time floor on `MARGIN` was not added.
 * The shadow create/home cycle over the 174 MB view is the reason for the re-imports (each costs a 193 MB import and a
   pinned-pages range): `vram_shadow` should not create a shadow inside a range a live view already holds whole.
+
+## w194: the w193 switches again, with `VICTORY_RETIRE_GROUP` (default on), 2026-12-20 12:54
+
+Same script and switches as w193 (`VICTORY_STAMP_MEMO_TILE=1`, small shadows off, the hair image/view dumps,
+`--frame-dump --dump-at 74`), release at the merge of `a51fca4a`. `target/loop/w194-retire`.
+
+- Ran past `--for 106`, `kernel Xid: none`, no device fault (w193 lost the device at ~64 s, before its 74 s dump).
+- `remap.group.pieces_unlisted` 432, `remap.group.pieces_gave_up` 816: the grouped retire path ran.
+- The 74 s dump was written: gbuffer 79 %, lit 90 %, final 84 %, 122,437 hair px.
+- Not a timing run: dumps on and the host at load 22-25 from another project's build (`perf host`: others 19 % of the P
+  cores, E cores 71 %); 4.56 fps, `perf mode slow`.
+- One clean run does not prove the fix (w188 also ran clean with `STAMP_MEMO_TILE=1`); it is the first run with the
+  fix and the w193 switches, and it did not fault.
