@@ -44,8 +44,11 @@ pub(crate) fn waited(which: usize, started: std::time::Instant) -> u64 {
 }
 
 pub(crate) mod batch;
+mod shape_cache;
 #[cfg(test)]
 mod hooks_bench;
+#[cfg(test)]
+mod hook_cut_tests;
 
 /// The places that take the lock of the queue of textures picked by index
 /// (`host::TextureQueue`), counted apart in [`QUEUE_LOCK`].
@@ -655,8 +658,17 @@ fn words_for(view: View) -> [u32; 2] {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
+                    let shape = if shape_cache::enabled() {
+                        shape_cache::get(&shape).or_else(|| {
+                            let known = views_read().shape_index.get(&shape).copied();
+                            let n = known.or_else(|| views_write().shape(shape))?;
+                            shape_cache::put(&shape, n);
+                            Some(n)
+                        })
+                    } else {
+                        let known = views_read().shape_index.get(&shape).copied();
+                        known.or_else(|| views_write().shape(shape))
+                    };
                     if let Some(shape) = shape {
                         NAMED_WHOLE[1].add(1);
                         return placed_words(shape, address);
@@ -848,6 +860,14 @@ pub(crate) fn is_view(handle: u64) -> bool {
         }
     }
     view_of_record(words).is_some()
+}
+
+/// Whether the slot at `handle` holds the record of a table entry (kind 0): the only records that can name
+/// a resource's texture (`view` gives `View::Shader` for nothing else). Plain reads of 12 bytes, no sampling.
+pub(crate) fn names_table_entry(handle: u64) -> bool {
+    // SAFETY: the handle is a descriptor slot of the shader-visible heap, at least 16 bytes.
+    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    words[0] == VIEW_TAG && words[2] >> KIND_SHIFT == 0
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
