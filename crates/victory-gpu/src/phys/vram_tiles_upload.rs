@@ -42,7 +42,7 @@ pub(super) fn upload_and_init_batch_with<R>(
         let run_start = items[r_lo].0;
         let run_len = (r_hi - r_lo) as u64 * TILE_SIZE;
         let t = Instant::now();
-        let run_data = super::super::vram_host::data_ranges(fd_raw, run_start, run_len);
+        let run_data = super::super::vram_host::data_ranges_paced(fd_raw, run_start, run_len);
         UPLOAD_SEEK_US.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
         let mut has_data = Vec::with_capacity(r_hi - r_lo);
         for &(page_start, _) in &items[r_lo..r_hi] {

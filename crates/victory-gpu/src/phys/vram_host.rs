@@ -128,7 +128,8 @@ impl crate::remap::Unlist for Arc<Chunk> {
 pub(super) fn data_ranges(fd: i32, start: u64, len: u64) -> Vec<(u64, u64)> {
     #[cfg(unix)]
     {
-        if len <= super::vram_hole_scan::PROBE_MAX && super::vram_hole_scan::enabled() {
+        // No `SEEK_HOLE` (`vram_seek_lock`): it holds the inode lock for a walk of every populated page.
+        if (len <= super::vram_hole_scan::PROBE_MAX && super::vram_hole_scan::enabled()) || super::vram_seek_lock::nowalk() {
             // SAFETY: plain `lseek` on our own descriptor. Page by page: `SEEK_HOLE` walks the whole
             // populated run after `data`, ~8.5 ms a GiB (`vram_hole_scan`).
             return super::vram_hole_scan::probe_ranges(start, len, |at| unsafe {
@@ -158,6 +159,16 @@ pub(super) fn data_ranges(fd: i32, start: u64, len: u64) -> Vec<(u64, u64)> {
         let _ = fd;
         vec![(start, len)]
     }
+}
+
+/// [`data_ranges`] for the promote worker: with the walk gone and the probe not switched on, sleeps what the
+/// walk used to cost (outside any lock), so promotion keeps its rate (`vram_seek_lock`).
+pub(super) fn data_ranges_paced(fd: i32, start: u64, len: u64) -> Vec<(u64, u64)> {
+    let out = data_ranges(fd, start, len);
+    if super::vram_seek_lock::nowalk() && !super::vram_hole_scan::enabled() && super::vram_seek_lock::pace_us_per_tile() > 0 {
+        std::thread::sleep(super::vram_seek_lock::pace_for(len));
+    }
+    out
 }
 
 /// Whether backing bytes `at..at+len` are all a hole (read zero, hold no page).

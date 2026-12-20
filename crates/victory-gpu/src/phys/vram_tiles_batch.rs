@@ -11,7 +11,7 @@ use victory_devmem::vram_tiles::PageKey;
 use victory_vulkan::sparse_window::slabs::{BatchTileUpload, TILE_SIZE};
 
 use super::super::vram::BACKING_VIEWS;
-use super::super::vram_host::data_ranges;
+use super::super::vram_host::data_ranges_paced as data_ranges;
 use super::finish::{Made, finish_batch};
 use super::phase;
 use super::pipe;

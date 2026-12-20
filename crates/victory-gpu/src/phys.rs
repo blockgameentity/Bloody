@@ -332,6 +332,7 @@ pub(crate) mod vram;
 mod vram_fault;
 mod vram_host;
 mod vram_hole_scan;
+mod vram_seek_lock;
 mod vram_lock;
 mod vram_place;
 pub(crate) mod vram_punch;
