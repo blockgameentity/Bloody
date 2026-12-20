@@ -34,6 +34,11 @@
 //! store counts twice), for the run after `_RETRY_MAX` (4) strikes; a copy that cannot finish stays banned. The retry is the candidate list
 //! as before: a range some dispatch still writes in `_MIN_HITS` distinct frames is proposed again.
 //!
+//! **Trap counts are released once (w141, `hold.rs`, `VICTORY_SHADOW_TRAP_ONCE=0` = old).** An overtaken creation gave its pages back once per
+//! touching thread plus once for the creator; the trap counts are per 2 MiB bucket and floor at 0, so the extra releases took other holders'
+//! counts (tile granules, a neighbouring shadow) and a later title write to their `PROT_NONE` page was an unhandled access violation
+//! (`vcruntime140.dll` memcpy crashes of w140, w143, w146). `vram_shadow.trap_redundant_releases` counts the releases that were no-ops.
+//!
 //! **Small ranges** (`VICTORY_VRAM_SHADOW_SMALL=1`, off): a view of 1 KiB..32 KiB (`_SMALL_MIN`, `_SMALL_MAX_KIB`) has no
 //! whole 4 KiB page to trap, and its page is the CPU's constants arena (`fa264909` 3072 B UAV: 4.1 of its 4.2 ms;
 //! `CS_Primary_GatherCopy` 2.5-3.5 KiB UAVs). Nothing is trapped and nothing is poisoned: the host bytes are the
@@ -70,6 +75,7 @@ mod coherence;
 mod edge;
 mod device;
 mod gpu_wait;
+mod hold;
 mod home;
 mod life;
 mod plan;
@@ -313,6 +319,7 @@ fn counts(out: &mut Vec<(String, u64)>) {
     watch::counts(out);
     gpu_wait::counts(out);
     recent::counts(out);
+    out.push(("vram_shadow.trap_redundant_releases".into(), hold::C_REDUNDANT.load(Relaxed)));
 }
 
 // ---- candidates: the exact buffer extents a dispatch writes ----

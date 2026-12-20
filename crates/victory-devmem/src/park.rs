@@ -62,6 +62,9 @@ pub struct Trap {
     bell: sys::Bell,
     parked: AtomicU64,
     passed: AtomicU64,
+    /// [`Trap::unprotected`] calls that found the bucket already at 0: a holder released more than it took
+    /// (every one of them may have taken another holder's count; `devmem.trap.underflows`).
+    underflows: AtomicU64,
 }
 
 impl Trap {
@@ -74,6 +77,7 @@ impl Trap {
             bell,
             parked: AtomicU64::new(0),
             passed: AtomicU64::new(0),
+            underflows: AtomicU64::new(0),
         })
     }
 
@@ -95,6 +99,8 @@ impl Trap {
         let b = Self::bucket(addr);
         if self.counts[b].try_update(SeqCst, SeqCst, |c| c.checked_sub(1)).is_ok() {
             let _ = self.groups[b >> GROUP_SHIFT].try_update(SeqCst, SeqCst, |c| c.checked_sub(1));
+        } else {
+            self.underflows.fetch_add(1, Relaxed);
         }
     }
 
@@ -213,6 +219,11 @@ impl Trap {
         self.bell.ring();
     }
 
+    /// Releases that found nothing to release (see the field).
+    pub fn underflows(&self) -> u64 {
+        self.underflows.load(Relaxed)
+    }
+
     pub fn counts(&self) -> (u64, u64) {
         (self.parked.load(Relaxed), self.passed.load(Relaxed))
     }
@@ -222,6 +233,19 @@ impl Trap {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn a_release_below_zero_is_counted_and_never_goes_negative() {
+        let t = Trap::new().unwrap();
+        t.protected(0x4000_0000);
+        t.unprotected(0x4000_0000);
+        assert_eq!(t.underflows(), 0);
+        t.unprotected(0x4000_0000);
+        assert_eq!(t.underflows(), 1);
+        assert!(!t.is_watched(0x4000_0000));
+        t.protected(0x4000_0000);
+        assert!(t.is_watched(0x4000_0000), "the floor held: one protect is one count");
+    }
 
     #[test]
     fn an_unwatched_address_costs_nothing_and_passes() {
