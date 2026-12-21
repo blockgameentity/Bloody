@@ -159,7 +159,7 @@ pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
             return refuse(Why::Budget);
         }
     }
-    if crate::phys::vram_tiles::range_excluded(start, len) {
+    if super::screen::banned(start, len, plan.is_small()) {
         return refuse(Why::Excluded);
     }
     if !plan.is_small() && super::screen::enabled() {

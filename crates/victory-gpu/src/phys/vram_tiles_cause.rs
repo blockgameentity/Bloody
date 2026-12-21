@@ -19,17 +19,51 @@ use victory_devmem::GRANULE;
 
 use super::REG;
 
-/// Whether a page of `[start, start + len)` is banned from tiles for good (a texture's source memory, a
-/// descriptor table: `exclude_host_range`). A shadow never covers one.
-pub(crate) fn range_excluded(start: u64, len: u64) -> bool {
-    let _tag = super::reglock::tag(super::reglock::Site::Cause);
-    let (lo, hi) = (start & !(GRANULE - 1), start.saturating_add(len).saturating_add(GRANULE - 1) & !(GRANULE - 1));
-    let reg = REG.lock();
-    (lo / GRANULE..hi / GRANULE).any(|g| {
+/// How a range stands against the tile books' permanent host bans (`host_pages`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Exclusion {
+    /// No granule of the range is banned.
+    Clear,
+    /// Only the range's first and/or last granule is banned, and each is shared with bytes outside the range (`n` of them):
+    /// the neighbour's CPU writes put the ban there, not the range's own bytes. Reported only when the caller allows it.
+    EdgeOnly(u64),
+    /// A granule that is banned for good and lies inside the range (or an edge granule the caller does not allow): its first address.
+    Banned(u64),
+}
+
+/// The ban census of `[start, start + len)` over `banned(granule address)`. With `edge_ok`, a banned granule that is the range's first
+/// or last and is not wholly inside it (`[g, g + 64 KiB)` reaches outside `[start, end)`) is an edge shared with a neighbour: the
+/// shadow traps whole 4 KiB pages inside the range and compares the bytes of its two edges, so a CPU neighbour on that granule
+/// is not a CPU writer of the range (w226/w228: 12,600,000 bytes at `0x7355100000`, its tail granule `0x7355d00000` shared with the
+/// title's per-frame hair constants, banned; the shadow was refused for the whole run as `Excluded`).
+pub(crate) fn exclusion_with(start: u64, len: u64, edge_ok: bool, mut banned: impl FnMut(u64) -> bool) -> Exclusion {
+    let end = start.saturating_add(len);
+    let (lo, hi) = (start & !(GRANULE - 1), end.saturating_add(GRANULE - 1) & !(GRANULE - 1));
+    let (mut edges, mut g) = (0, lo / GRANULE);
+    while g < hi / GRANULE {
         let va = g * GRANULE;
+        if banned(va) {
+            let shared = va < start || va + GRANULE > end;
+            if edge_ok && shared && (va == lo || g + 1 == hi / GRANULE) {
+                edges += 1;
+            } else {
+                return Exclusion::Banned(va);
+            }
+        }
+        g += 1;
+    }
+    if edges == 0 { Exclusion::Clear } else { Exclusion::EdgeOnly(edges) }
+}
+
+/// [`exclusion_with`] over the live books: a granule is banned when its backing page is in `host_pages`.
+pub(crate) fn range_exclusion(start: u64, len: u64, edge_ok: bool) -> Exclusion {
+    let _tag = super::reglock::tag(super::reglock::Site::Cause);
+    let reg = REG.lock();
+    exclusion_with(start, len, edge_ok, |va| {
         super::super::run_at(va).is_some_and(|run| reg.is_host((run.backing, (run.offset + (va - run.va)) / GRANULE)))
     })
 }
+
 
 /// Whether the shadow screen counts only pages the CPU struck (default; `VICTORY_VRAM_SHADOW_SCREEN_STRUCK=0` = every
 /// cooling page, the old census). A mixed view's collateral demotion cools every tile of the view, so the old census
