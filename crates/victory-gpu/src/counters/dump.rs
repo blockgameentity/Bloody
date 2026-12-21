@@ -103,6 +103,12 @@ fn sample(t: u64, age: f64) {
     out.push((format!("smaps.t{t}.rss_kb"), vmas.iter().map(|v| v.rss).sum()));
     out.push((format!("smaps.t{t}.pss_kb"), vmas.iter().map(|v| v.pss).sum()));
     out.push((format!("smaps.t{t}.arena_heaps"), smaps::arena_heaps(&vmas)));
+    // Memory held by 2 MiB entries (the TLB reach of the title's data): all of it, and the XMem memfd views.
+    out.push((format!("smaps.t{t}.huge_kb"), vmas.iter().map(|v| v.huge).sum()));
+    out.push((
+        format!("smaps.t{t}.memfd_xmem.huge_kb"),
+        vmas.iter().filter(|v| smaps::backing(&v.path) == "memfd_xmem").map(|v| v.huge).sum(),
+    ));
     if let Some((rss, commit)) = victory_core::arena::heap_numbers() {
         out.push((format!("smaps.t{t}.mimalloc_rss_mib"), rss as u64));
         out.push((format!("smaps.t{t}.mimalloc_commit_mib"), commit as u64));

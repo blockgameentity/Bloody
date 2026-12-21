@@ -17,6 +17,8 @@ pub struct Vma {
     pub path: String,
     pub rss: u64,
     pub pss: u64,
+    /// Bytes (kB) mapped by 2 MiB entries: `AnonHugePages`, `ShmemPmdMapped`, `FilePmdMapped`.
+    pub huge: u64,
     /// `rw` permissions (a glibc heap's used part).
     pub writable: bool,
     /// `---` permissions (the reserved rest of a glibc heap).
@@ -37,12 +39,13 @@ pub fn parse(text: &str) -> Vec<Vma> {
             let inaccessible = perms.starts_with("---");
             // offset, device, inode, then the path (which may be absent).
             let path = fields.skip(3).collect::<Vec<_>>().join(" ");
-            out.push(Vma { start, end, path, rss: 0, pss: 0, writable, inaccessible });
+            out.push(Vma { start, end, path, rss: 0, pss: 0, huge: 0, writable, inaccessible });
         } else if let Some(vma) = out.last_mut() {
             let kb = |f: &mut std::str::SplitWhitespace| f.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
             match first {
                 "Rss:" => vma.rss = kb(&mut fields),
                 "Pss:" => vma.pss = kb(&mut fields),
+                "AnonHugePages:" | "ShmemPmdMapped:" | "FilePmdMapped:" => vma.huge += kb(&mut fields),
                 _ => {}
             }
         }
@@ -51,7 +54,7 @@ pub fn parse(text: &str) -> Vec<Vma> {
 }
 
 /// What backs a mapping, as a short name.
-fn backing(path: &str) -> &'static str {
+pub(super) fn backing(path: &str) -> &'static str {
     if path.starts_with("/memfd:victory-xmem") {
         "memfd_xmem"
     } else if path.starts_with("/memfd:") {
@@ -203,6 +206,7 @@ mod tests {
 Size:               1024 kB
 Rss:                 512 kB
 Pss:                 256 kB
+ShmemPmdMapped:      2048 kB
 7f0000100000-7f0000200000 rw-p 00000000 00:00 0
 Size:               1024 kB
 Rss:                 100 kB
@@ -222,6 +226,7 @@ Pss:                  10 kB
         assert_eq!(v.len(), 4);
         assert_eq!(v[0].path, "/memfd:victory-xmem (deleted)");
         assert_eq!((v[0].rss, v[0].pss), (512, 256));
+        assert_eq!((v[0].huge, v[1].huge), (2048, 0));
         assert_eq!(v[1].path, "");
         assert_eq!(v[2].path, "[heap]");
         assert_eq!(v[3].start, 0x7f00_0030_0000);

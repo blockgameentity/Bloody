@@ -80,6 +80,7 @@ pub fn vmas() -> Vec<Vma> {
                     path: path.to_owned(),
                     rss: valid * (PAGE as u64 / 1024),
                     pss: pss8 * (PAGE as u64 / 1024) / 8,
+                    huge: 0,
                     // No glibc heaps on Windows: nothing is told apart as an arena.
                     writable: false,
                     inaccessible: false,
