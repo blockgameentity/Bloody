@@ -1,5 +1,4 @@
 //! The resource-heap root argument: the base a bindless shader indexes.
-//!
 //! A shader with dynamic resources (SM 6.6) loads a descriptor from
 //! `ResourceDescriptorHeap[index]` with `s_load` through the heap's address in
 //! a user SGPR, which the console's runtime sets from `SetDescriptorHeaps`.
