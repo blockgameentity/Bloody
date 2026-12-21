@@ -129,6 +129,9 @@ impl Host for TitleHost {
         each_granule(r, |g| trap.protected(g));
         let res = super::backing::protect(r, true);
         if res.is_err() {
+            // A partial failure closed the pages before the one that failed: open them again (the caller must not
+            // unprotect after an `Err`: the counts are already given back here).
+            let _ = super::backing::protect(r, false);
             each_granule(r, |g| trap.unprotected(g));
         }
         res

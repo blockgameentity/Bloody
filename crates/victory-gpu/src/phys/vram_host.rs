@@ -266,6 +266,7 @@ fn reprotect(ranges: &[(u64, u64)], read: bool) -> Result<(), String> {
         let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::TileProtect);
         let prot = if read { libc::PROT_READ } else { libc::PROT_NONE };
         for &(a, l) in ranges {
+            crate::devmem::orphan::note_range(a, l);
             // SAFETY: protected title views of a VRAM chunk (the book's lock is held: no remap
             // races it); a protection change only.
             if unsafe { libc::mprotect(a as *mut _, l as usize, prot) } != 0 {

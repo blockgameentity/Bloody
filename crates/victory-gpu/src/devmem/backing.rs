@@ -48,11 +48,17 @@ pub(crate) fn protect(ranges: &[(u64, u64)], none: bool) -> Result<(), String> {
     #[cfg(unix)]
     {
         let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::TileProtect);
-        let prot = if none { libc::PROT_NONE } else { libc::PROT_READ | libc::PROT_WRITE };
         for &(a, l) in ranges {
-            // SAFETY: title memory the books say we mapped; a protection change only.
-            if unsafe { libc::mprotect(a as *mut _, l as usize, prot) } != 0 {
-                return Err(format!("mprotect {a:#x}+{l:#x}: {}", std::io::Error::last_os_error()));
+            if none {
+                // Marked before the call: a page closed is a page the orphan check may open (`orphan.rs`).
+                super::orphan::note_range(a, l);
+                // SAFETY: title memory the books say we mapped; a protection change only.
+                if unsafe { libc::mprotect(a as *mut _, l as usize, libc::PROT_NONE) } != 0 {
+                    return Err(format!("mprotect {a:#x}+{l:#x}: {}", std::io::Error::last_os_error()));
+                }
+            } else {
+                // Not a bare `mprotect`: a hole in the range must not leave the pages after it closed.
+                super::orphan::open_rw(a, l)?;
             }
         }
         Ok(())
