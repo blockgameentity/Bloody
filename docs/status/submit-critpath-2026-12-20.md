@@ -498,3 +498,15 @@ predicted), `VICTORY_RAYBIN_COUNTER`. One warm (3,339 built, 0 refused, 226 s).
 - w223/w224 are both ~25 % slower than w221 on the title's own code and on nearly every GPU kernel at once; at idle the
   card shows 28 % utilisation from another process (`test_screen_source`, a user project) and its desktop apps, so part
   of it is likely the machine. Not settled: no A/B run (goal rule).
+
+## w225 (2026-12-21): shadow window keep, conservative depth modes
+
+- **`fa264909` CS_ComputeDerivedLightClusters: 4.1 -> 0.12 ms/bind** from the second 5 s window on (per-window
+  ms/bind 3.91 1.14 0.12 0.14 0.12 ... 0.09). `vram_shadow.scratch.audited` 2167 slots: `served` 2090, `host` 0,
+  `host_stale` 0, `no_shadow` 77 (the first frames). `vram_shadow.window.lost` 0, so the shadows were not displaced in
+  this run; what kept w224 on the host is still not named, but the stamps are now audited each dispatch.
+- 120 s clean, no Xid. **6.29 fps, frame 142.6 ms, GPU 68.2 ms/frame, busy 46 %: CPU-bound, and the machine was
+  busy**: other processes 20 % of the P cores (w221 8 %), load 26-32, swap in use, job threads waited runnable
+  11.0 ms/frame; title's own code 37.8 ms/frame on the path (w221 21.2). Top CPU `bind_placed` 111 ms/frame
+  (texture 72). Not a measurement of our changes.
+- Top GPU: Checkerboard_NoHair 4.66, Gather16 2.21, ActivateRays 2.09, LinearDepth pre-pass 1.85, HairOnly 1.48.
