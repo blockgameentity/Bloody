@@ -13,6 +13,10 @@ use crate::descriptor::{View, test_record};
 static ARENA_LO: AtomicU64 = AtomicU64::new(0);
 static ARENA_HI: AtomicU64 = AtomicU64::new(0);
 static ARENA_AT: AtomicU64 = AtomicU64::new(0);
+/// 0 = lists bind nothing, 1 = a compute pipeline skipped by policy, 2 = one still compiling (dispatches dropped).
+pub(super) static BOUND: AtomicU64 = AtomicU64::new(0);
+/// Set while a bench takes its own rounds: `run` prints nothing.
+static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn probe(a: u64) -> crate::maps::Probe {
     let hi = ARENA_HI.load(Relaxed);
@@ -34,7 +38,7 @@ fn arena_alloc(bytes: u64) -> u64 {
 }
 
 /// `generation` rewrites the constant records so every value of it is a different table content.
-fn fill(list: usize, sizes: &[usize], generation: u64, buffers: &[usize]) -> Vec<u64> {
+pub(super) fn fill(list: usize, sizes: &[usize], generation: u64, buffers: &[usize]) -> Vec<u64> {
     let mut bases = Vec::new();
     for (root, &slots) in sizes.iter().enumerate() {
         let base = arena_alloc((slots as u64 + 2) * 32 + 64) + 31 & !31;
@@ -86,6 +90,10 @@ fn run(name: &str, threads: usize, mix: Mix, sizes: &'static [usize], f: fn(usiz
                 let lists: Vec<usize> = (0..variants(mix) as usize).map(|g| 0x10_0000 + (i * 5000 + g) * 0x10).collect();
                 for (g, &list) in lists.iter().enumerate() {
                     fill(list, sizes, g as u64 + i as u64 * 10_000, &buffers);
+                    if BOUND.load(Relaxed) != 0 {
+                        let how = if BOUND.load(Relaxed) == 1 { Bound::Policy("binary shaders off") } else { Bound::Pending };
+                        book_lock().set_pipeline(list, "2506e7c55e535e91", how);
+                    }
                 }
                 for n in 0..2000 {
                     f(lists[n % lists.len()]);
@@ -104,11 +112,13 @@ fn run(name: &str, threads: usize, mix: Mix, sizes: &'static [usize], f: fn(usiz
         .collect();
     let worst = handles.into_iter().map(|t| t.join().unwrap()).max().unwrap();
     let ns = worst.as_nanos() as f64 / f64::from(N);
-    println!("{name:50} {threads} thr {ns:8.0} ns/hook");
+    if !QUIET.load(Relaxed) {
+        println!("{name:50} {threads} thr {ns:8.0} ns/hook");
+    }
     ns
 }
 
-const SHAPE: &[usize] = &[16, 16, 12, 6];
+pub(super) const SHAPE: &[usize] = &[16, 16, 12, 6];
 
 #[test]
 #[ignore = "timing: prints ns per dispatch hook, old and new"]
@@ -174,4 +184,55 @@ fn bench_walk_pieces() {
             std::hint::black_box(walk::extra_compute_uavs(l));
         });
     }
+}
+
+#[test]
+#[ignore = "timing: prints ns per dispatch hook of a dispatch the policy skips (live: 1.1 M of the 1.4 M indirect dispatches)"]
+fn bench_on_dispatch_policy_drop() {
+    use super::drop_fast::{BATCH, FORCE, MEMO, MERGE, QUICK};
+    let _serial = crate::test_serial::lock();
+    crate::phys::vram_tiles::written::TEST_TRACKING.store(true, Relaxed);
+    BOUND.store(1, Relaxed);
+    // The title's frame changes every ~75 ms and a thread makes ~1,300 drops in one: a ticker moves the frame every 2 ms here.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ticker = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                crate::frame::test_advance();
+            }
+        })
+    };
+    QUIET.store(true, Relaxed);
+    const PARTS: [(u32, &str); 5] = [
+        (0, "old"),
+        (MERGE, "merge"),
+        (MERGE | MEMO, "merge+memo"),
+        (MERGE | MEMO | BATCH, "merge+memo+batch"),
+        (MERGE | MEMO | BATCH | QUICK, "all"),
+    ];
+    // The machine is shared (load 30 on a 28-thread box): variants alternate over ROUNDS rounds, the table shows the fastest and the median.
+    const ROUNDS: usize = 9;
+    for threads in [1usize, 5] {
+        for (mix, label) in [(Mix::Hit, "hit"), (Mix::Rotate, "rotate8")] {
+            let mut ns = vec![Vec::new(); PARTS.len()];
+            for _ in 0..ROUNDS {
+                for (i, (parts, _)) in PARTS.iter().enumerate() {
+                    FORCE.store(0x100 | u64::from(*parts), Relaxed);
+                    ns[i].push(run("", threads, mix, SHAPE, |l| on_dispatch(l)));
+                }
+            }
+            for (i, (_, what)) in PARTS.iter().enumerate() {
+                ns[i].sort_by(f64::total_cmp);
+                println!("[{label}] on_dispatch, policy-skipped, {what:18} {threads} thr  best {:6.0}  median {:6.0} ns/hook", ns[i][0], ns[i][ROUNDS / 2]);
+            }
+        }
+    }
+    QUIET.store(false, Relaxed);
+    FORCE.store(0, Relaxed);
+    stop.store(true, Relaxed);
+    ticker.join().unwrap();
+    BOUND.store(0, Relaxed);
+    crate::phys::vram_tiles::written::TEST_TRACKING.store(false, Relaxed);
 }

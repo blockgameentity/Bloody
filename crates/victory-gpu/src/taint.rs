@@ -40,6 +40,8 @@ use accumulates::accumulates_cached;
 mod book;
 mod index;
 mod draws;
+mod drop_fast;
+mod dropped;
 mod quick;
 mod walk;
 mod walk_memo;
@@ -53,6 +55,8 @@ mod fast_tests;
 mod tests;
 #[cfg(test)]
 mod walk_tests;
+#[cfg(test)]
+mod drop_fast_tests;
 #[cfg(test)]
 mod hook_bench;
 
@@ -159,6 +163,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
         out.push((name.to_owned(), v.load(Relaxed)));
     }
     walk_memo::fields(out);
+    drop_fast::fields(out);
 }
 
 fn register() {
@@ -313,16 +318,16 @@ fn resolve<'a>(r: &'a Roots, args_producer: impl FnOnce() -> bool) -> (&'static 
     if !r.uav.is_empty() {
         ("uav", &r.uav)
     } else if !r.raw.is_empty() {
-        RAW.fetch_add(1, Relaxed);
+        drop_fast::bump(drop_fast::Tally::Raw, 1);
         ("raw", &r.raw)
     } else if args_producer() {
-        WILD.fetch_add(1, Relaxed);
+        drop_fast::bump(drop_fast::Tally::Wild, 1);
         ("frame-wide", &[])
     } else if !r.tables.is_empty() {
-        TABLES.fetch_add(1, Relaxed);
+        drop_fast::bump(drop_fast::Tally::Tables, 1);
         ("tables", &r.tables)
     } else {
-        UNRESOLVED.fetch_add(1, Relaxed);
+        drop_fast::bump(drop_fast::Tally::Unresolved, 1);
         ("unresolved", &[])
     }
 }
@@ -437,9 +442,14 @@ fn on_dispatch_with(list: usize, tables: &mut walk::Cache) {
     let frame = crate::frame::current();
     let (dropped, any, clears) = {
         let mut b = book_lock();
-        (b.dropped_info(list), b.any(frame), b.clears(list))
+        // One lock for the lookup and the count, and no `Arc` clone (`VICTORY_TAINT_DROP_FAST`): a policy drop took the book twice.
+        let found = match drop_fast::on(drop_fast::MERGE).then(|| b.drop_facts(list)).flatten() {
+            Some(facts) => facts.map(dropped::Found::lean),
+            None => b.dropped_info(list).map(dropped::Found::full),
+        };
+        (found, b.any(frame), b.clears(list))
     };
-    let Some(d) = dropped else {
+    let Some(found) = dropped else {
         if any {
             let uav = &tables.roots().uav;
             if uav.is_empty() {
@@ -460,68 +470,7 @@ fn on_dispatch_with(list: usize, tables: &mut walk::Cache) {
         }
         return;
     };
-    let r = tables.roots();
-    let (label, policy) = (&*d.label, d.policy);
-    let n = DROPPED.fetch_add(1, Relaxed) + 1;
-    let free = policy.is_some() && policy_free();
-    if policy.is_some() {
-        POLICY_DROPPED.fetch_add(1, Relaxed);
-    }
-    let (how, ranges) = resolve(&r, || d.args_producer);
-    let mut b = book_lock();
-    b.count_dropped(&d);
-    // What the old rules took on top: root inputs, and (when free) all of it.
-    b.add_extra(frame, label, Extra::RootInputs, &r.raw_inputs);
-    if free {
-        b.add_extra(frame, label, Extra::Policy, ranges);
-    } else if how == "frame-wide" {
-        b.add_wild(frame, label);
-    } else {
-        b.add(frame, label, ranges);
-    }
-    RANGES.fetch_add(ranges.len() as u64, Relaxed);
-    if say(n) {
-        match policy {
-            Some(why) => tracing::warn!(
-                producer = label,
-                why,
-                how,
-                tainted = !free,
-                ranges = ?hex(ranges),
-                inputs_not_tainted = ?hex(&r.raw_inputs),
-                dropped = n,
-                "taint: a compute dispatch was skipped by policy, not a pending compile"
-            ),
-            None => tracing::warn!(
-                producer = label,
-                how,
-                ranges = ?hex(ranges),
-                inputs_not_tainted = ?hex(&r.raw_inputs),
-                dropped = n,
-                "taint: a compute dispatch was dropped (pending compile), its writes are tainted for the frame"
-            ),
-        }
-    }
-    top_drops(&b);
-}
-
-/// Logs the most dropped producers every 30 s: what to compile first.
-fn top_drops(b: &Book) {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    thread_local!(static TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
-    // The clock is read once per 64 drops (`VICTORY_TAINT_FAST`); a log 30 s apart does not need more.
-    if index::enabled() && TICK.with(|t| { t.set(t.get().wrapping_add(1)); t.get() % 64 != 0 }) {
-        return;
-    }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let due = NEXT.load(Relaxed);
-    if now < due || NEXT.compare_exchange(due, now + 30, Relaxed, Relaxed).is_err() {
-        return;
-    }
-    let lines: Vec<String> = b.top_drops(20).iter().map(|(k, v)| format!("{v} {k}")).collect();
-    tracing::warn!(top = ?lines, "taint: the 20 most dropped compute pipelines (pending compile, or skipped by policy as marked)");
+    dropped::note(list, tables, found, frame);
 }
 
 fn indirect_spans(

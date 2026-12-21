@@ -423,3 +423,56 @@ impl Book {
         }
     }
 }
+
+/// What a dropped dispatch asks of the book, without an `Arc` clone (see [`super::drop_fast`]).
+#[derive(Clone, Copy)]
+pub(crate) struct DropFacts {
+    pub args_producer: bool,
+    pub policy: Option<&'static str>,
+}
+
+impl Book {
+    /// [`Self::dropped_info`] followed by [`Self::count_dropped`], for a book with indexed lists (`None` when the book is the
+    /// old linear one: the caller asks the two as before). The label and key `Arc`s stay in the book: every job thread that
+    /// dispatches the same pipeline touched their counts twice a call (four contended read-modify-writes).
+    pub(crate) fn drop_facts(&mut self, list: usize) -> Option<Option<DropFacts>> {
+        if !self.fast {
+            return None;
+        }
+        let Some((hash, bound)) = self.pipelines.get(&list) else { return Some(None) };
+        let policy = match bound {
+            Bound::Ready => return Some(None),
+            Bound::Pending => None,
+            Bound::Policy(why) => Some(*why),
+        };
+        let loaded = victory_shaders::names::loaded();
+        if self.infos.get(&**hash).is_none_or(|i| i.loaded != loaded) {
+            let label = victory_shaders::names::label(hash);
+            let args_producer = crate::pipeline::compute::args_producer(Some(&label));
+            self.infos.insert(hash.to_string(), Info { loaded, label: label.into(), args_producer, policy_key: None });
+        }
+        let i = self.infos.get_mut(&**hash)?;
+        let key = match policy {
+            None => &i.label,
+            Some(why) => {
+                if !matches!(&i.policy_key, Some((w, _)) if *w == why) {
+                    i.policy_key = Some((why, format!("{} [skipped by policy: {why}]", i.label).into()));
+                }
+                &i.policy_key.as_ref()?.1
+            }
+        };
+        match self.drops.get_mut(&**key) {
+            Some(n) => *n += 1,
+            None => {
+                self.drops.insert(key.to_string(), 1);
+            }
+        }
+        Some(Some(DropFacts { args_producer: i.args_producer, policy }))
+    }
+
+    /// The label of the producer `list` bound, if it is still known.
+    pub(crate) fn label_of(&self, list: usize) -> Option<Arc<str>> {
+        let (hash, _) = self.pipelines.get(&list)?;
+        self.infos.get(&**hash).map(|i| i.label.clone())
+    }
+}

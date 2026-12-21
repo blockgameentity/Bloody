@@ -32,6 +32,8 @@ struct Level {
 
 pub(crate) struct Quick {
     frame: AtomicU64,
+    /// Resets so far: a memo of "already noted" is good only under the epoch it was made in (`super::drop_fast`).
+    epoch: AtomicU64,
     levels: [Level; 3],
     /// A range bigger than the last level can hold: every query is "maybe" until the next frame.
     huge: AtomicBool,
@@ -62,6 +64,7 @@ impl Quick {
         let level = |bits: u32| Level { words: (0..1usize << (bits - 6)).map(|_| AtomicU64::new(0)).collect(), held: AtomicU32::new(0) };
         Self {
             frame: AtomicU64::new(u64::MAX),
+            epoch: AtomicU64::new(0),
             levels: [level(BITS[0]), level(BITS[1]), level(BITS[2])],
             huge: AtomicBool::new(false),
             wild: AtomicBool::new(false),
@@ -81,11 +84,13 @@ impl Quick {
         self.huge.store(false, Relaxed);
         self.wild.store(false, Relaxed);
         self.draws.store(false, Relaxed);
+        self.epoch.fetch_add(1, Relaxed);
         self.frame.store(frame, Release);
     }
 
     /// The book kept `ranges` (`start`, `len`); `draws`: a draw could read them (taint or a policy skip's writes).
     pub(crate) fn note(&self, ranges: &[(u64, u64)], draws: bool) {
+        let tbs = super::drop_fast::on(super::drop_fast::QUICK);
         for &(start, len) in ranges {
             match (0..SHIFTS.len()).find(|&l| {
                 let p = pages(start, len, SHIFTS[l]);
@@ -95,9 +100,14 @@ impl Quick {
                     let (lo, hi) = pages(start, len, SHIFTS[l]);
                     for page in lo..=hi {
                         let (w, m) = slot(page, BITS[l]);
-                        self.levels[l].words[w].fetch_or(m, Relaxed);
+                        // A bit already set leaves its line shared (`VICTORY_TAINT_DROP_FAST`).
+                        if !tbs || self.levels[l].words[w].load(Relaxed) & m == 0 {
+                            self.levels[l].words[w].fetch_or(m, Relaxed);
+                        }
                     }
-                    self.levels[l].held.fetch_add(1, Relaxed);
+                    if !tbs || self.levels[l].held.load(Relaxed) == 0 {
+                        self.levels[l].held.fetch_add(1, Relaxed);
+                    }
                 }
                 None => self.huge.store(true, Relaxed),
             }
@@ -105,6 +115,16 @@ impl Quick {
         if draws && !ranges.is_empty() {
             self.draws.store(true, Relaxed);
         }
+    }
+
+    /// How many times the summary was reset (read under the book lock to be exact).
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Acquire)
+    }
+
+    /// The frame the summary describes.
+    pub(crate) fn frame(&self) -> u64 {
+        self.frame.load(Acquire)
     }
 
     pub(crate) fn note_wild(&self) {
