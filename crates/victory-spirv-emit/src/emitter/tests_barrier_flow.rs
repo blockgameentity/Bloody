@@ -2,7 +2,7 @@
 //! (`barrier_flow`): uniform flow is structured, lane-dependent flow stays on
 //! the machine, and every module passes `spirv-val`.
 
-use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+use victory_shader::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
 use victory_shader::{ir, structure};
 use victory_spirv::ops::Op;
 
@@ -12,7 +12,6 @@ use super::tests::{count, validate};
 const S_BARRIER: u32 = 0xBF8A_0000;
 const S_ENDPGM: u32 = 0xBF81_0000;
 const V_MOV_V1_0: u32 = 0x7E02_0280;
-const V_MOV_V4_0: u32 = 0x7E08_0280;
 const V_ADD_V4_1: u32 = 0x4A08_0881;
 const V_CMP_EQ_VCC_V0: u32 = 0x7D84_0080;
 const V_CMP_GT_VCC_2_V4: u32 = 0x7D08_0882;
@@ -33,6 +32,12 @@ fn program(words: &[u32]) -> NativeProgram {
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     }
+}
+
+fn program_threads(words: &[u32], threads: [u32; 3]) -> NativeProgram {
+    let mut p = program(words);
+    p.io = StageIo::Cs(ComputeIo { rsrc2: 1 << 11 | 4 << 1, threads });
+    p
 }
 
 fn flow(program: &NativeProgram) -> BarrierFlow {
@@ -127,7 +132,7 @@ fn uniform_scalar_loop_with_a_barrier_is_structured() {
 #[test]
 fn lane_dependent_loop_with_a_barrier_stays_on_the_machine() {
     let p = program(&[
-        V_MOV_V4_0,
+        0x7E08_0300, // v_mov_b32 v4, v0 (the thread id)
         S_BARRIER,
         V_ADD_V4_1,
         V_CMP_GT_VCC_2_V4,
@@ -155,15 +160,15 @@ fn barrier_under_an_uninitialized_sgpr_branch_stays_on_the_machine() {
 
 #[test]
 fn barrier_under_an_exec_count_branch_stays_on_the_machine() {
-    // The last wave of a group may start with a partial EXEC.
-    let p = program(&[
+    // 96 threads: the last wave of the group starts with a partial EXEC.
+    let p = program_threads(&[
         0xBE84_107E, // s_bcnt1_i32_b64 s4, exec
         0xBF06_C004, // s_cmp_eq_u32 s4, 64
         0xBF85_0002, // s_cbranch_scc1 +2 -> end
         S_BARRIER,
         V_MOV_V1_0,
         S_ENDPGM,
-    ]);
+    ], [96, 1, 1]);
     assert_eq!(flow(&p), BarrierFlow::Divergent);
     assert_eq!(shape(&p).0, 1);
 }
@@ -196,4 +201,62 @@ fn barrier_behind_a_scalar_compare_exit_is_structured_by_default() {
     assert_eq!(barriers, 1);
     // A compare of a VGPR (the thread id) stays divergent.
     assert_eq!(flow(&scalar_compare_exit(true)), BarrierFlow::Divergent);
+}
+
+// `VICTORY_BARRIER_UNIFORM_VALU` (`barrier_uniform`): a loop count loaded through a uniform address.
+const S_LOAD_X4_S8_S2_0X20: [u32; 2] = [0xF408_0201, 0xFA00_0020]; // s_load_dwordx4 s[8:11], s[2:3], 0x20
+const V_MOV_V0_0: u32 = 0x7E00_0280;
+const LOAD_D16_X_V3_V0: [u32; 2] = [0xE200_2000, 0x8002_0300]; // buffer_load_format_d16_x v3, v0, s[8:11], 0 idxen
+const STORE_D16_X_V3_V0: [u32; 2] = [0xE210_2000, 0x8002_0300]; // buffer_store_format_d16_x v3, v0, s[8:11], 0 idxen
+const S_MOV_S4_0: u32 = 0xBE84_0380;
+const S_ADD_S4_1: u32 = 0x8004_8184;
+const V_CMP_LT_S4_V3: u32 = 0x7D02_0604; // v_cmp_lt_i32 vcc, s4, v3
+
+/// `s_load` descriptor, `[v_mov_b32 v0, 0]` uniform index, `buffer_load v3`, then a loop of
+/// `s_barrier; [store]; s_add s4; v_cmp s4 < v3; s_cbranch_vccnz`.
+fn counted_by_a_loaded_vgpr(uniform_index: bool, store_to_it: bool) -> NativeProgram {
+    let mut words = S_LOAD_X4_S8_S2_0X20.to_vec();
+    if uniform_index {
+        words.push(V_MOV_V0_0);
+    }
+    words.extend(LOAD_D16_X_V3_V0);
+    words.extend([S_MOV_S4_0, S_BARRIER]);
+    let mut back = 0xFFFC_u32; // -4: barrier, add, cmp, branch
+    if store_to_it {
+        words.extend(STORE_D16_X_V3_V0);
+        back -= 2;
+    }
+    words.extend([S_ADD_S4_1, V_CMP_LT_S4_V3, 0xBF87_0000 | back, S_ENDPGM]);
+    let mut p = program(&words);
+    p.layout = vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 2, slot: 0 }];
+    p
+}
+
+#[test]
+fn barrier_loop_counted_by_a_uniform_load_is_structured_by_default() {
+    let p = counted_by_a_loaded_vgpr(true, false);
+    assert_eq!(flow(&p), BarrierFlow::UniformLoop, "the count is the same words in every lane");
+    let (switches, barriers) = shape(&p);
+    assert_eq!(switches, 0);
+    assert_eq!(barriers, 1);
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_BARRIER_UNIFORM_VALU", "0") };
+    assert_eq!(flow(&p), BarrierFlow::Divergent, "=0 restores the old classification");
+    assert!(shape(&p).0 > 0, "the machine has a switch");
+    unsafe { std::env::remove_var("VICTORY_BARRIER_UNIFORM_VALU") };
+}
+
+#[test]
+fn barrier_loop_counted_by_a_thread_indexed_load_stays_on_the_machine() {
+    // v0 is the thread id: every lane reads its own element.
+    let p = counted_by_a_loaded_vgpr(false, false);
+    assert_eq!(flow(&p), BarrierFlow::Divergent);
+    assert!(shape(&p).0 > 0, "the machine has a switch");
+}
+
+#[test]
+fn barrier_loop_counted_by_a_load_the_loop_stores_to_stays_on_the_machine() {
+    // The same descriptor is stored through in the loop: another lane's store may change the count.
+    let p = counted_by_a_loaded_vgpr(true, true);
+    assert_eq!(flow(&p), BarrierFlow::Divergent);
 }

@@ -79,12 +79,13 @@ fn cost_dump() {
     }
 }
 
-/// `ARCHDIFF_BARRIER_CENSUS=1`: every compute program whose barrier-flow class
-/// differs between the plain classification and `VICTORY_BARRIER_SCALAR_CMP=1`,
+/// `ARCHDIFF_BARRIER_CENSUS=1|<VAR>`: every compute program whose barrier-flow class
+/// differs with `ARCHDIFF_BARRIER_CENSUS=<VAR>` (default `VICTORY_BARRIER_UNIFORM_VALU`) 0 and 1,
 /// one `hash name before -> after` line each, then the totals.
 #[test]
 fn barrier_census() {
-    let (Some(data), Some(_)) = (archive::open(), std::env::var_os("ARCHDIFF_BARRIER_CENSUS")) else { return };
+    let (Some(data), Some(var)) = (archive::open(), std::env::var("ARCHDIFF_BARRIER_CENSUS").ok()) else { return };
+    let var = if var.starts_with("VICTORY_") { var } else { "VICTORY_BARRIER_UNIFORM_VALU".to_string() };
     let (mut seen, mut moved) = (0usize, 0usize);
     for e in archive::compute(&data, "", usize::MAX) {
         let Ok(p) = victory_shader::spill::build(&e.program) else { continue };
@@ -92,7 +93,7 @@ fn barrier_census() {
         let Ok(st) = victory_shader::structure::structure_with(&p, skip_free) else { continue };
         let class = |on: &str| {
             // SAFETY: nextest runs each test in its own process; no other thread reads it.
-            unsafe { std::env::set_var("VICTORY_BARRIER_SCALAR_CMP", on) };
+            unsafe { std::env::set_var(&var, on) };
             crate::emitter::barrier_flow::classify(&e.program, &p, &st)
         };
         let (before, after) = (class("0"), class("1"));

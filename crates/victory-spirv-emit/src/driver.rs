@@ -460,6 +460,9 @@ fn assemble<'a>(
     }
     crate::emitter::reg_opt::apply(&mut spirv);
     crate::emitter::mem2reg::apply(&mut spirv);
+    if crate::emitter::gvn::late_enabled() {
+        spirv = crate::emitter::gvn::run(spirv, &roles);
+    }
     crate::emitter::compute_opt::apply_post(emitter.stage(), &mut spirv);
     crate::emitter::compute_opt::apply_speculate(emitter.stage(), &mut spirv, &roles);
     crate::emitter::compute_opt::apply_calls(emitter.stage(), &mut spirv, &roles);

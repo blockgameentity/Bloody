@@ -104,6 +104,10 @@ pub struct Inst {
     /// A lane read of a lane-independent value, or an instruction of the chain that makes one
     /// ([`crate::lane_free`]); false unless that pass marked it.
     pub lane_free: bool,
+    /// `reads[..src_reads]` are the instruction's own operands (and M0 where it reads it); what follows is
+    /// the implicit EXEC of a vector instruction and the old value of each VGPR it writes (lanes outside
+    /// EXEC keep it). The old value of a destination that is also a source is in the first part.
+    pub src_reads: usize,
 }
 
 impl Inst {
@@ -190,7 +194,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
                 Flow::Stop => Exit::End,
             };
         }
-        if let Some((reads, writes)) = effects(&machine, &fields, name, lanes, vgprs)? {
+        if let Some((reads, writes, src_reads)) = effects(&machine, &fields, name, lanes, vgprs)? {
             let unset = |regs: Vec<Reg>| regs.into_iter().map(|r| (r, NONE)).collect();
             blocks[b].insts.push(Inst {
                 machine,
@@ -198,6 +202,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
                 reads: unset(reads),
                 writes: unset(writes),
                 lane_free: false,
+                src_reads,
             });
         }
     }
@@ -669,8 +674,9 @@ const DROPPED: &[&str] = &[
     "v_clrexcp",
 ];
 
-/// Registers read, registers written.
-type Effects = (Vec<Reg>, Vec<Reg>);
+/// Registers read, registers written, and how many leading reads are the instruction's own operands
+/// ([`Inst::src_reads`]).
+type Effects = (Vec<Reg>, Vec<Reg>, usize);
 
 /// Registers an instruction reads and writes, one per dword, or `None` if
 /// the IR drops it.
@@ -938,6 +944,15 @@ fn effects(
             }
         }
     }
+    let src_reads = {
+        let mut seen: Vec<Reg> = Vec::with_capacity(r.len());
+        for reg in &r {
+            if !seen.contains(reg) {
+                seen.push(*reg);
+            }
+        }
+        seen.len()
+    };
     if vector {
         r.extend(mask(EXEC));
         // Lanes disabled in EXEC keep the old value.
@@ -949,7 +964,7 @@ fn effects(
         seen.push(*reg);
         new
     });
-    Ok(Some((r, w)))
+    Ok(Some((r, w, src_reads)))
 }
 
 /// Scalar ALU opcodes that set SCC (carry, overflow, comparison, or "result
