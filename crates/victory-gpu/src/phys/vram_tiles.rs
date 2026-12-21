@@ -58,7 +58,9 @@ pub(crate) mod hot;
 #[path = "vram_tiles_kw.rs"] pub(in crate::phys) mod kw;
 #[path = "vram_tiles_texhyg.rs"] mod texhyg;
 pub(crate) use texhyg::demote_for_texture;
-pub(crate) use cause::{cpu_census, range_excluded};
+pub(crate) use cause::{Exclusion, cpu_census, range_exclusion};
+#[cfg(test)]
+pub(crate) use cause::exclusion_with;
 pub(crate) use whole::keep_whole;
 use whole::mixed;
 pub(crate) use stamp::{count_fast_hit, generation, maybe_request_promote, stamp_device_address, stamp_device_span};

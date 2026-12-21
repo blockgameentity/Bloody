@@ -22,6 +22,31 @@ pub(super) fn enabled() -> bool {
     *V.get_or_init(|| std::env::var_os("VICTORY_VRAM_SHADOW_CPU_SCREEN").is_none_or(|v| v != "0"))
 }
 
+/// Whether a host-banned edge granule of a range (shared with the CPU neighbour of an unaligned end) lets a shadow go on (default;
+/// `VICTORY_VRAM_SHADOW_EDGE_BAN=0` = any banned granule refuses the range as `Excluded`, the old rule).
+pub(super) fn edge_ban_ok() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("VICTORY_VRAM_SHADOW_EDGE_BAN").is_none_or(|v| v != "0"))
+}
+
+/// Whether a host ban keeps `[start, start + len)` from a shadow. A large or medium plan (it traps whole pages) tolerates a banned
+/// first or last granule that reaches outside the range; a small plan, whose every byte is an edge, and any interior granule do not.
+pub(super) fn banned(start: u64, len: u64, small: bool) -> bool {
+    use crate::phys::vram_tiles::{Exclusion, range_exclusion};
+    match range_exclusion(start, len, !small && edge_ban_ok()) {
+        Exclusion::Clear => false,
+        Exclusion::Banned(_) => true,
+        Exclusion::EdgeOnly(n) => {
+            static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            super::C_EDGE_BAN.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+                tracing::info!(start = format_args!("{start:#x}"), len, edges = n, "VICTORY_VRAM_SHADOW: a host-banned edge granule is the neighbour's, not the range's; the shadow goes on");
+            }
+            false
+        }
+    }
+}
+
 /// Whether a range of `granules` 64 KiB pages with `excluded` (root tables, texture sources) and `hostile`
 /// (host-banned or cooling) pages among them is written by the CPU.
 pub(super) fn cpu_written(granules: u64, excluded: u64, hostile: u64) -> bool {

@@ -105,6 +105,8 @@ mod tests_small;
 mod tests_window;
 #[cfg(test)]
 mod tests_scratch_window;
+#[cfg(test)]
+mod tests_edge_ban;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -289,6 +291,7 @@ static C_SMALL_REFRESHES: AtomicU64 = AtomicU64::new(0);
 static C_ABORTED: AtomicU64 = AtomicU64::new(0);
 static C_ABANDONED: AtomicU64 = AtomicU64::new(0);
 static C_REFUSED_CPU: AtomicU64 = AtomicU64::new(0);
+static C_EDGE_BAN: AtomicU64 = AtomicU64::new(0);
 
 fn counts(out: &mut Vec<(String, u64)>) {
     let reg = REG.lock();
@@ -316,6 +319,7 @@ fn counts(out: &mut Vec<(String, u64)>) {
         ("aborted_creations", &C_ABORTED),
         ("abandoned", &C_ABANDONED),
         ("refused_cpu_written", &C_REFUSED_CPU),
+        ("edge_ban_tolerated", &C_EDGE_BAN),
     ] {
         out.push((format!("vram_shadow.{n}"), v.load(Relaxed)));
     }
