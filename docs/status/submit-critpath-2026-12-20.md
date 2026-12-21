@@ -531,3 +531,12 @@ predicted), `VICTORY_RAYBIN_COUNTER`. One warm (3,339 built, 0 refused, 226 s).
   shows them `shadow` and a 94 MB view `tile`. In slow w226 the same two shadows were also created (04:18:00/01),
   never sent home, and the solver stayed at 2-5 ms/bind: "created but not served", as `fa264909` in w224. A stamp
   audit for every placement kernel is being added to name the mechanism.
+
+## w228 (2026-12-21): stamp audit for every placement kernel, window check on all shadows
+
+- 120 s clean, no Xid. 11.7 fps, frame 88.2 ms, GPU 69.1 ms/frame, busy 79 %; host load rose 15 -> 34 during it.
+- **A slow-hair load, and the audit names the operand**: `4105abc0` 2.0-5.4 ms/bind all run. The 12.6 MB range
+  0x7355100000 (slot 16) is `keep_whole ... why="host_banned"` at 04:46:28 and then `shadow-verdict ... excluded`;
+  it stays `class=Host` for the whole run. Same two lines in slow w226; in fast w227 the same range is
+  `why="cooling"` and then `created`. Three 2.6 MB views (slot 12) are also Host; the 2.8 MB 0x73560ca5f0 is Served.
+- `vram_shadow.window.lost` 9 / `republished` 9 (the all-shadow window check repaired 9 displaced windows, 26 MB).
