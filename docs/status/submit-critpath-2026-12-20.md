@@ -456,3 +456,19 @@ the same fps.
 | Gather16 | 1.74 | 1.46 |
 
 The lit world came at 46.7 s; 16 translations happened in the run.
+
+## w222 (2026-12-21): depth export fix, prologue trim, clzero patch, RayBinning counter in VRAM
+
+Merged since w221: `VICTORY_FRAG_DEPTH_EXPORT` (1,171 depth-writing pixel programs never stored their depth; now
+they do), `VICTORY_PRIVATE_DEAD` / `_DEAD_SUBGROUP` / `_ROOT_NONWRITABLE` (prologue trim), `VICTORY_LICM_MIN_SITES`
+(off), `VICTORY_PATCH_CLZERO` (title `clzero` loops patched to plain stores: `clzero.patched` 5, `emulated` 5, as
+predicted), `VICTORY_RAYBIN_COUNTER`. One warm (3,339 built, 0 refused, 226 s).
+
+- **15.1 fps steady (w221 13.1), frame 65.6 ms (76.8), GPU 55.1 ms/frame (55.6), busy 84 %: GPU-bound.**
+- Critical path 62.2 ms/frame: job hooks 23.5 (table_stamp 7.8, execute_indirect 6.1), job title 17.1 (w221 ~21),
+  GPU-wait 12.5, submit hooks 5.7.
+- Top GPU: CS_ComputeDerivedLightClusters 2.64, Checkerboard_NoHair 2.06 (w221 3.03), RayBinning 1.71 (2.86),
+  Gather16 1.60, Gather_Classified_2 1.31, HairOnly 1.25, ActivateRays 1.23.
+- **Crashed at 58 s**: unhandled write fault `+0x2bd416e` (title global array at 0xfaf14510) inside a VRAM shadow
+  range that had just been re-armed after a ban (0xfae6a410) while an overlapping shadow (0xfae6a370) went home
+  (Straddle). Never seen before; being fixed on the CPU (`docs/status/vram-shadow-fault-2026-12-21.md`). No Xid.
