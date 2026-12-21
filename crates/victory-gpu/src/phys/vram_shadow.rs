@@ -79,6 +79,7 @@ mod hold;
 mod home;
 mod life;
 mod plan;
+pub(crate) mod raybin;
 mod recent;
 mod screen;
 mod table;
@@ -135,7 +136,7 @@ pub(crate) fn enabled() -> bool {
 }
 
 fn knob(name: &str, default: u64) -> u64 {
-    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+    raybin::var(name).and_then(|v| v.trim().parse().ok()).unwrap_or(default)
 }
 
 fn min_bytes() -> u64 {
@@ -178,7 +179,7 @@ const MIN_PAGES: u64 = 4;
 /// sees bytes at most that stale, not poison.
 pub(super) fn small_enabled() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("VICTORY_VRAM_SHADOW_SMALL").is_some_and(|v| v == "1" || v == "only"))
+    *V.get_or_init(|| raybin::var("VICTORY_VRAM_SHADOW_SMALL").is_some_and(|v| v == "1" || v == "only"))
 }
 
 /// `VICTORY_VRAM_SHADOW_SMALL=only`: small shadows without the page-trapping ones. w106 `2-vram_shadow-1`: with
@@ -186,7 +187,7 @@ pub(super) fn small_enabled() -> bool {
 /// process died 26 s in, before any small shadow was made.
 fn small_only() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("VICTORY_VRAM_SHADOW_SMALL").is_some_and(|v| v == "only"))
+    *V.get_or_init(|| raybin::var("VICTORY_VRAM_SHADOW_SMALL").is_some_and(|v| v == "only"))
 }
 
 pub(super) fn small_min() -> u64 {
@@ -216,7 +217,7 @@ pub(super) fn small_refresh_ticks() -> u64 {
 fn small_kernels() -> &'static [String] {
     static V: OnceLock<Vec<String>> = OnceLock::new();
     V.get_or_init(|| {
-        std::env::var("VICTORY_VRAM_SHADOW_SMALL_KERNELS")
+        raybin::var("VICTORY_VRAM_SHADOW_SMALL_KERNELS")
             .map(|s| s.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect())
             .unwrap_or_default()
     })
@@ -239,7 +240,7 @@ fn is_small_len(len: u64) -> bool {
 /// large-style shadow of fewer pages.
 fn is_medium_len(len: u64) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    let on = *ON.get_or_init(|| small_enabled() && !small_kernels().is_empty() && std::env::var_os("VICTORY_VRAM_SHADOW_MEDIUM").is_none_or(|v| v != "0"));
+    let on = *ON.get_or_init(|| small_enabled() && !small_kernels().is_empty() && raybin::var("VICTORY_VRAM_SHADOW_MEDIUM").is_none_or(|v| v != "0"));
     on && len > small_max() && len < min_bytes() && len >= MIN_PAGES * 4096
 }
 
@@ -375,7 +376,7 @@ pub(crate) fn note_ranges(list: usize, ranges: &[(u64, u64)]) {
     let frame = if hits_by_frame() { crate::frame::current() } else { u64::MAX };
     // A list this thread already noted in this frame, every range of it known: nothing to do (`VICTORY_NOTE_REPEAT`; the
     // kernel filter reads the list's shader, which the list of ranges does not say).
-    let repeat = (super::note_repeat::enabled() && small_kernels().is_empty()).then(|| {
+    let repeat = (super::note_repeat::enabled() && !kernel_filter_matters(ranges)).then(|| {
         (super::note_repeat::Repeat::key(ranges), frame.wrapping_add(SEEN_CLEARS.with(std::cell::Cell::get) << 40))
     });
     if let Some((key, epoch)) = repeat
@@ -431,6 +432,12 @@ pub(crate) fn note_ranges(list: usize, ranges: &[(u64, u64)]) {
         let epoch = frame.wrapping_add(SEEN_CLEARS.with(std::cell::Cell::get) << 40);
         REPEAT.with(|r| r.remember(key, epoch));
     }
+}
+
+/// Whether the small-kernel filter decides anything for a list with these ranges: only a range of small or medium size is
+/// proposed by kernel, so a list without one is the same whichever program the list holds (`note_repeat` may skip it).
+fn kernel_filter_matters(ranges: &[(u64, u64)]) -> bool {
+    !small_kernels().is_empty() && ranges.iter().any(|&(_, len)| is_small_len(len) || is_medium_len(len))
 }
 
 /// The candidates ripe for a shadow now, removed from the list. One that has waited long without the hits is

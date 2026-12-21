@@ -40,10 +40,15 @@ fn parse(get: impl Fn(&str) -> Option<String>) -> Option<Filter> {
     })
 }
 
+#[cfg(test)]
+pub(crate) fn parse_for_test(get: impl Fn(&str) -> Option<String>) -> Option<(u64, Vec<String>, bool, bool)> {
+    parse(get).map(|f| (f.bytes, f.kernels, f.repair, f.trace))
+}
+
 fn config() -> Option<&'static Filter> {
     static FILTER: OnceLock<Option<Filter>> = OnceLock::new();
     FILTER
-        .get_or_init(|| parse(|key| std::env::var(key).ok()))
+        .get_or_init(|| parse(|key| crate::phys::vram_shadow::raybin::var(key)))
         .as_ref()
 }
 
