@@ -505,6 +505,9 @@ fn zeros(at: usize, len: usize) -> bool {
 /// views, and pages whose views are not all in one class.
 fn census(out: &mut Vec<(String, u64)>) {
     use victory_gpu::counters::memory::{CLASS_NAMES, CLASSES, classify};
+    // The title's `clzero` loops emulated and replaced (the loader's counters; Linux).
+    #[cfg(target_os = "linux")]
+    victory_loader::linux::emulate_clzero::fields(out);
     let mut pages = [0u64; CLASSES];
     let (mut aliased, mut extra, mut mixed) = ([0u64; CLASSES], [0u64; CLASSES], [0u64; CLASSES]);
     let books = books();

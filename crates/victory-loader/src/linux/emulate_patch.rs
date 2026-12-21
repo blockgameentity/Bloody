@@ -32,7 +32,7 @@ pub(crate) fn note_code(start: usize, end: usize) {
     }
 }
 
-fn in_code(at: usize) -> bool {
+pub(super) fn in_code(at: usize) -> bool {
     CODE.iter().any(|(s, e)| {
         let start = s.load(Ordering::Acquire);
         start != 0 && at >= start && at + 3 <= e.load(Ordering::Acquire)
@@ -63,14 +63,35 @@ pub(super) fn replacement(was: [u8; 3]) -> Option<[u8; 3]> {
     }
 }
 
+/// The sites patched so far (`patch_code` records each): a thread that had already fetched the old
+/// bytes when another patched them still takes its `#UD`, and finds the new instruction there.
+const SITES: usize = 512;
+static DONE: [AtomicUsize; SITES] = [const { AtomicUsize::new(0) }; SITES];
+
+fn note_done(at: usize) {
+    for slot in &DONE {
+        match slot.compare_exchange(0, at, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(now) if now == at => return,
+            Err(_) => {}
+        }
+    }
+}
+
+/// Whether the code at `at` was patched by [`patch_code`]: a `#UD` there is a stale fetch, and the
+/// instruction is simply run again.
+pub(super) fn is_patched(at: usize) -> bool {
+    DONE.iter().any(|s| s.load(Ordering::Acquire) == at)
+}
+
 /// `word` (16 aligned bytes) with `new` at `at`'s offset in it.
-fn with_patch(word: u128, at: usize, new: &[u8; 3]) -> Option<u128> {
+fn with_patch(word: u128, at: usize, new: &[u8]) -> Option<u128> {
     let offset = at & 15;
-    if offset + 3 > 16 {
+    if offset + new.len() > 16 {
         return None;
     }
     let mut bytes = word.to_le_bytes();
-    bytes[offset..offset + 3].copy_from_slice(new);
+    bytes[offset..offset + new.len()].copy_from_slice(new);
     Some(u128::from_le_bytes(bytes))
 }
 
@@ -84,7 +105,28 @@ fn with_patch(word: u128, at: usize, new: &[u8; 3]) -> Option<u128> {
 /// outside this call.
 pub(super) unsafe fn patch_wait(at: usize, was: [u8; 3]) -> bool {
     let Some(new) = replacement(was) else { return false };
-    if !enabled() || (at & 15) + 3 > 16 || !in_code(at) || super::probes::page_has_probe(at & !4095) {
+    if !enabled() {
+        return false;
+    }
+    // SAFETY: as ours.
+    unsafe { patch_code(at, &was, &new) }
+}
+
+/// Replaces the `was.len()` bytes of title code at `at` by `new` (the same length, all inside the
+/// aligned 16 bytes holding `at`) in one `cmpxchg16b`, which other threads see whole: whether the
+/// bytes there are `new` now. Not done outside a code range the loader made read + execute, on a page
+/// holding a `--break` probe, or when the page cannot be made writable.
+///
+/// # Safety
+/// `at` is in mapped title code whose page is `PROT_READ | PROT_EXEC` outside this call, and no thread
+/// runs the bytes `was` covers other than from `at` (a thread in the middle of them would see a mix).
+pub(super) unsafe fn patch_code(at: usize, was: &[u8], new: &[u8]) -> bool {
+    if was.len() != new.len()
+        || was.is_empty()
+        || (at & 15) + was.len() > 16
+        || !in_code(at)
+        || super::probes::page_has_probe(at & !4095)
+    {
         return false;
     }
     if !std::is_x86_feature_detected!("cmpxchg16b") {
@@ -95,7 +137,7 @@ pub(super) unsafe fn patch_wait(at: usize, was: [u8; 3]) -> bool {
     }
     let page = at & !4095;
     let word = (at & !15) as *mut u128;
-    let here = (at & 15)..(at & 15) + 3;
+    let here = (at & 15)..(at & 15) + was.len();
     // SAFETY: the 16 aligned bytes around the instruction lie in one page of mapped code, made
     // writable for the store and put back to read + execute (the loader's protection of title code).
     let done = unsafe {
@@ -109,7 +151,7 @@ pub(super) unsafe fn patch_wait(at: usize, was: [u8; 3]) -> bool {
             if bytes == new {
                 break true;
             }
-            let Some(next) = (bytes == was).then(|| with_patch(now, at, &new)).flatten() else {
+            let Some(next) = (bytes == was).then(|| with_patch(now, at, new)).flatten() else {
                 break false;
             };
             let there = std::arch::x86_64::cmpxchg16b(word, now, next, Ordering::SeqCst, Ordering::SeqCst);
@@ -122,6 +164,9 @@ pub(super) unsafe fn patch_wait(at: usize, was: [u8; 3]) -> bool {
         done
     };
     PATCHING.store(false, Ordering::Release);
+    if done {
+        note_done(at);
+    }
     done
 }
 
