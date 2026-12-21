@@ -377,6 +377,8 @@ fn tick() {
         C_EDGE_CHECKS.fetch_add(1, Relaxed);
         if outcome == Outcome::Home {
             demote(&sh, Cause::EdgeWrite, true);
+        } else {
+            super::window::check(&sh);
         }
     }
     for (start, len) in ripe() {

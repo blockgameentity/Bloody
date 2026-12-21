@@ -316,6 +316,8 @@ mod stamp_fill;
 mod stamp_fill_window;
 #[path = "resource/reimport.rs"]
 mod reimport;
+#[path = "resource/window_check.rs"]
+pub(crate) mod window_check;
 #[path = "resource/window_restore.rs"]
 mod window_restore;
 #[cfg(test)]
@@ -4132,6 +4134,25 @@ pub(crate) fn devmem_publish(va: u64, len: u64, buffer: u64, device: u64, into: 
     crate::list::heap_roots::on_import_retired(va, va + len);
 }
 
+/// [`devmem_publish`] for a window that is already published and was overwritten by a host import: the same entry, but
+/// `window_restore` keeps the cut recorded at creation (capturing again would record the displaced state and replace the
+/// good one, and a later retract would restore the host import that displaced the window).
+pub(crate) fn devmem_republish(va: u64, len: u64, buffer: u64, device: u64, into: u64) {
+    if window_keeps_held() {
+        let orphans = {
+            let mut all = IMPORTS.write();
+            let mut held = IMPORT_HELD.write();
+            overlay::insert(&mut all, Some(&mut *held), va, va + len, (buffer, device, into)).1
+        };
+        for h in orphans {
+            crate::remap::retire_unlisted(h, 0);
+        }
+    } else {
+        let _ = overlay::insert::<()>(&mut IMPORTS.write(), None, va, va + len, (buffer, device, into));
+    }
+    crate::list::heap_roots::on_import_retired(va, va + len);
+}
+
 /// `VICTORY_WINDOW_HELD=0`: windows over an import leave its memory keyed by the import's own start only (the old bookkeeping).
 fn window_keeps_held() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -4214,3 +4235,9 @@ pub(crate) fn devmem_deferred() -> usize {
 #[cfg(test)]
 #[path = "resource/devmem_tests.rs"]
 mod devmem_tests;
+
+/// An empty import table of the table's own type (the window walk's tests build their own).
+#[cfg(test)]
+pub(crate) fn overlay_map_for_test() -> overlay::Map {
+    overlay::Map::new()
+}

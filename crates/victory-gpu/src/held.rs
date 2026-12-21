@@ -72,6 +72,13 @@ impl<T> TrackedRw<T> {
         Held(Some(g), self.after_release)
     }
 
+    /// Never waits (a writer that is queued or running counts as busy): the caller decides what that means.
+    pub(crate) fn try_read(&self) -> Option<Held<parking_lot::RwLockReadGuard<'_, T>>> {
+        let g = self.inner.try_read()?;
+        enter();
+        Some(Held(Some(g), self.after_release))
+    }
+
     pub(crate) fn write(&self) -> Held<parking_lot::RwLockWriteGuard<'_, T>> {
         let g = self.inner.write();
         enter();

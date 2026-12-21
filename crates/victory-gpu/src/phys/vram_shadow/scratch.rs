@@ -73,7 +73,7 @@ pub(super) fn parse_kernels(v: Option<&str>) -> Vec<String> {
     v.unwrap_or(DEFAULT_KERNELS).split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect()
 }
 
-fn kernels() -> &'static [String] {
+pub(crate) fn kernels() -> &'static [String] {
     static V: OnceLock<Vec<String>> = OnceLock::new();
     V.get_or_init(|| parse_kernels(std::env::var("VICTORY_SHADOW_SCRATCH_KERNELS").ok().as_deref()))
 }
@@ -100,7 +100,7 @@ static C_MARKED: AtomicU64 = AtomicU64::new(0);
 static C_SHADOWS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `(start, len)` was marked as a scratch range.
-pub(super) fn is_marked(start: u64, len: u64) -> bool {
+pub(crate) fn is_marked(start: u64, len: u64) -> bool {
     MARKS.read().as_ref().is_some_and(|m| m.contains(&(start, len)))
 }
 
@@ -126,6 +126,7 @@ pub(super) fn mark(start: u64, len: u64) -> bool {
 pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     out.push(("vram_shadow.scratch.marked".into(), C_MARKED.load(Relaxed)));
     out.push(("vram_shadow.scratch.shadows".into(), C_SHADOWS.load(Relaxed)));
+    audit_counts(out);
 }
 
 thread_local! {
@@ -239,4 +240,75 @@ mod tests_note {
         note(list, &[(tiny, 4096), (big, 1 << 40), (0x8000, 5_990_400)]);
         assert!(!is_marked(tiny, 4096) && !is_marked(big, 1 << 40) && !is_marked(0x8000, 5_990_400));
     }
+}
+
+/// Whether any range was marked yet (one load: the per-dispatch audit's first test).
+pub(crate) fn any_marked() -> bool {
+    C_MARKED.load(Relaxed) != 0
+}
+
+// ---- what a dispatch's table slots held (`list/roots/scratch_audit.rs`) ----
+
+/// What one marked range's table slot was stamped with, against the shadow and the import table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stamped {
+    /// The shadow's own device address: the dispatch reads VRAM.
+    Served,
+    /// No live shadow over exactly this range (one went home, or none was made yet).
+    NoShadow,
+    /// The slot holds another address and the import table no longer answers the shadow at `host` either:
+    /// the window was overwritten (`resource/window_check.rs`).
+    HostTable,
+    /// The slot holds another address while the import table answers the shadow: a stale stamp (a cache, a copied slot).
+    HostStale,
+}
+
+/// `stamped`: the address in the slot; `live`: a live shadow's first byte; `table`: the import table's answer for `host`.
+pub(crate) fn classify(stamped: u64, live: Option<u64>, table: u64) -> Stamped {
+    match live {
+        None => Stamped::NoShadow,
+        Some(l) if stamped == l => Stamped::Served,
+        Some(l) if table != l => Stamped::HostTable,
+        Some(_) => Stamped::HostStale,
+    }
+}
+
+static C_SERVED: AtomicU64 = AtomicU64::new(0);
+static C_NO_SHADOW: AtomicU64 = AtomicU64::new(0);
+static C_HOST_TABLE: AtomicU64 = AtomicU64::new(0);
+static C_HOST_STALE: AtomicU64 = AtomicU64::new(0);
+static C_AUDITED: AtomicU64 = AtomicU64::new(0);
+
+/// Counts one audited slot; `true` when it was not served and the caller may log it.
+pub(crate) fn tally(c: Stamped) -> bool {
+    let (n, served) = match c {
+        Stamped::Served => (&C_SERVED, true),
+        Stamped::NoShadow => (&C_NO_SHADOW, false),
+        Stamped::HostTable => (&C_HOST_TABLE, false),
+        Stamped::HostStale => (&C_HOST_STALE, false),
+    };
+    C_AUDITED.fetch_add(1, Relaxed);
+    n.fetch_add(1, Relaxed) < 12 && !served
+}
+
+pub(super) fn audit_counts(out: &mut Vec<(String, u64)>) {
+    for (n, v) in [
+        ("audited", &C_AUDITED),
+        ("served", &C_SERVED),
+        ("host", &C_HOST_TABLE),
+        ("host_stale", &C_HOST_STALE),
+        ("no_shadow", &C_NO_SHADOW),
+    ] {
+        out.push((format!("vram_shadow.scratch.{n}"), v.load(Relaxed)));
+    }
+}
+
+/// The first byte of the live shadow over exactly `start..start+len` (any size).
+pub(crate) fn live_device(start: u64, len: u64) -> Option<u64> {
+    let (plan, id) = super::PUBLISHED.load().at(start)?;
+    if plan.start != start || plan.len() != len {
+        return None;
+    }
+    let sh = super::shadow(id)?;
+    sh.life.is_live().then(|| sh.buf.first())
 }
