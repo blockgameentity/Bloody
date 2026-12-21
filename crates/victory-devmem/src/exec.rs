@@ -36,6 +36,8 @@ pub struct Mark {
 pub trait Host {
     /// Every range that shows the pages of `va..va+len` (the range itself included).
     fn views(&self, va: u64, len: u64) -> Vec<(u64, u64)>;
+    /// Closes the ranges (`PROT_NONE`) and counts them in the trap. An `Err` leaves nothing closed and nothing counted
+    /// (a caller that unprotects after a failure would release counts it never took).
     fn protect_none(&self, ranges: &[(u64, u64)]) -> Result<(), String>;
     fn unprotect(&self, ranges: &[(u64, u64)]) -> Result<(), String>;
     /// Copies the pages' bytes into VRAM at `slot` and waits for the copy.
@@ -269,7 +271,8 @@ impl<H: Host> Executor<H> {
         }
         let views = alias::merge(starts.iter().flatten().copied());
         if self.host.protect_none(&views).is_err() {
-            let _ = self.host.unprotect(&views);
+            // `Host::protect_none` leaves nothing closed and nothing counted when it fails: a second `unprotect` here
+            // gave back the trap counts of other holders in the same 2 MiB buckets (`devmem/orphan.rs`).
             return abort(self, "protect");
         }
         let Some(slot) = self.arena.alloc(len) else {

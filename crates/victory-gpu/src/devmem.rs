@@ -27,6 +27,7 @@ pub(crate) mod trap;
 pub(crate) mod svc;
 pub(crate) mod critfault;
 pub(crate) mod host;
+pub(crate) mod orphan;
 pub(crate) mod hot;
 pub(crate) mod pool;
 mod watch;
@@ -238,9 +239,12 @@ pub(crate) fn fault_ctx(address: u64, rip: u64, rsp: u64, write: bool) -> bool {
     #[cfg(not(target_os = "linux"))]
     let tid = 0;
     let begin = critfault::begin();
+    // Read before the answer: the count is what the fast path of `on_fault_meta` decides on.
+    let watched = t.is_watched(address);
     let (ok, said) = t.on_fault_meta(address, crate::held::any(), victory_devmem::park::Fault { rip, rsp, write, tid });
     critfault::end(begin, rip, ok, said);
-    ok
+    // Nobody answered: a page of ours that no holder counts is opened instead of reaching the title (`orphan.rs`).
+    ok || orphan::recover(address, watched)
 }
 
 /// The title remaps `start..end`: granules of it in VRAM come home first.

@@ -95,6 +95,8 @@ mod tests_gather;
 #[cfg(test)]
 mod tests_model;
 #[cfg(test)]
+mod tests_orphan;
+#[cfg(test)]
 mod tests_small;
 #[cfg(test)]
 mod tests_window;
