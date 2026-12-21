@@ -121,6 +121,8 @@ const KEYED: &[&str] = &[
     "VICTORY_LICM_SMEM",
     // `<n>`/`off`: the per-loop cap of live-in dwords the table-resolve hoist may reach (`licm_pressure`); default 96.
     "VICTORY_LICM_REGS",
+    // `0`: every in-loop resolve site is priced and hoisted on its own (`emitter/licm_dedup.rs`).
+    "VICTORY_LICM_DEDUP",
     // `0`: a helper call whose result nothing reads is kept (`emitter/dead_calls.rs`).
     "VICTORY_DEAD_CALLS",
     // `0`: lane-condition diagrams keep their `OpSelect` chains and per-use bool loads (`emitter/lanes.rs`).

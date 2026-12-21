@@ -162,7 +162,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_ROTATED_LOOPS",
     "VICTORY_RESOLVE_LICM",
     "VICTORY_RESOLVE_WRITE",
-    "VICTORY_LICM_SMEM", "VICTORY_LICM_REGS", "VICTORY_DEAD_CALLS", "VICTORY_EXEC_SSA",
+    "VICTORY_LICM_SMEM", "VICTORY_LICM_REGS", "VICTORY_LICM_DEDUP", "VICTORY_DEAD_CALLS", "VICTORY_EXEC_SSA",
     "VICTORY_SPARSE_DIRECT",
     // `1`: buffer loads range-checked against their descriptor (`emitter/load_bounds.rs`); default on since 2026-12-13 (=0 off; +1-3 % SPIR-V).
     "VICTORY_LOAD_BOUNDS",

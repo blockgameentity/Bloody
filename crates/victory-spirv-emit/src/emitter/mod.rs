@@ -98,11 +98,14 @@ mod reg_opt_cfg;
 mod reg_opt_meta;
 pub(crate) mod licm;
 mod licm_budget;
+mod licm_dedup;
 mod licm_pressure;
 #[cfg(test)]
 mod tests_licm;
 #[cfg(test)]
 mod tests_licm_regs;
+#[cfg(test)]
+mod tests_licm_dedup;
 #[cfg(test)]
 mod tests_inline_loops;
 #[cfg(test)]
