@@ -168,6 +168,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_LICM_SMEM", "VICTORY_LICM_REGS", "VICTORY_LICM_DEDUP", "VICTORY_LICM_MIN_SITES", "VICTORY_DEAD_CALLS", "VICTORY_EXEC_SSA",
     "VICTORY_PRIVATE_DEAD", "VICTORY_DEAD_BRANCHES_ALL", "VICTORY_DEAD_SUBGROUP", "VICTORY_ROOT_NONWRITABLE",
     "VICTORY_FRAG_DEPTH_EXPORT",
+    // `0`: a depth-writing pixel program gets no `DepthLess`/`DepthGreater` from `CONSERVATIVE_Z_EXPORT` (`victory_shader::depth_mode`).
+    "VICTORY_CONSERVATIVE_DEPTH",
     "VICTORY_SPARSE_DIRECT",
     // `1`: buffer loads range-checked against their descriptor (`emitter/load_bounds.rs`); default on since 2026-12-13 (=0 off; +1-3 % SPIR-V).
     "VICTORY_LOAD_BOUNDS",

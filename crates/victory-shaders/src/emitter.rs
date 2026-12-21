@@ -137,6 +137,8 @@ const KEYED: &[&str] = &[
     "VICTORY_ROOT_NONWRITABLE",
     // `0`: an `exp mrtz` depth export is not stored to `gl_FragDepth` (`interface.rs`, the old behaviour).
     "VICTORY_FRAG_DEPTH_EXPORT",
+    // `0`: a depth-writing pixel program gets no `DepthLess`/`DepthGreater` from `CONSERVATIVE_Z_EXPORT` (`victory_shader::depth_mode`).
+    "VICTORY_CONSERVATIVE_DEPTH",
     // `0`: lane-condition diagrams keep their `OpSelect` chains and per-use bool loads (`emitter/lanes.rs`).
     "VICTORY_EXEC_SSA",
     "VICTORY_GUARD_INLINE",

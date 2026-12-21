@@ -130,6 +130,8 @@ pub struct Module {
     interlock: bool,
     /// Early depth/stencil tests (`EarlyFragmentTests`, [`Module::set_early_fragment_tests`]).
     early_fragment_tests: bool,
+    /// Conservative depth (`DepthLess`/`DepthGreater`, [`Module::set_depth_mode`]); written only with `DepthReplacing`.
+    depth_mode: Option<victory_shader::depth_mode::DepthMode>,
 }
 
 impl Module {
@@ -232,6 +234,7 @@ impl Module {
             float_plan: Default::default(),
             interlock: false,
             early_fragment_tests: false,
+            depth_mode: None,
             interface: Vec::new(),
             void,
         }
@@ -259,6 +262,14 @@ impl Module {
     pub fn set_early_fragment_tests(&mut self) {
         if self.stage == Stage::Pixel {
             self.early_fragment_tests = true;
+        }
+    }
+
+    /// States how the program's depth export relates to the fragment's own depth: the entry point gets
+    /// `DepthLess` / `DepthGreater` beside `DepthReplacing` (only when the module writes `gl_FragDepth`).
+    pub fn set_depth_mode(&mut self, mode: Option<victory_shader::depth_mode::DepthMode>) {
+        if self.stage == Stage::Pixel {
+            self.depth_mode = mode;
         }
     }
 
@@ -808,6 +819,17 @@ impl Module {
                     victory_spirv::ops::ExecutionMode::DepthReplacing,
                     &[],
                 );
+                if let Some(mode) = self.depth_mode {
+                    use victory_shader::depth_mode::DepthMode;
+                    self.builder.execution_mode(
+                        function.id,
+                        match mode {
+                            DepthMode::Less => victory_spirv::ops::ExecutionMode::DepthLess,
+                            DepthMode::Greater => victory_spirv::ops::ExecutionMode::DepthGreater,
+                        },
+                        &[],
+                    );
+                }
             } else if self.early_fragment_tests {
                 self.builder.execution_mode(
                     function.id,
