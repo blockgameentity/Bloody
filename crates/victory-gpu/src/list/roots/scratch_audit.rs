@@ -10,11 +10,11 @@
 use super::{Root, which, with_list};
 use crate::phys::vram_shadow::scratch::{self, live_device};
 
+/// Also feeds `vram_shadow.audit.*` for every kernel `VICTORY_PLACEMENT_KERNELS` names (each view, not only marked ranges).
 pub(super) fn after_flush(id: usize) {
-    if !scratch::enabled() || !scratch::any_marked() {
-        return;
-    }
-    if crate::indirect_audit::matching_compute(id, scratch::kernels(), false).is_none() {
+    let scratch_on = scratch::enabled() && scratch::any_marked() && crate::indirect_audit::matching_compute(id, scratch::kernels(), false).is_some();
+    let named = crate::placement_kernels::named_label(id);
+    if !scratch_on && named.is_none() {
         return;
     }
     let w = which(true);
@@ -32,10 +32,16 @@ pub(super) fn after_flush(id: usize) {
             let words = unsafe { (at as *const [u32; 8]).read_unaligned() };
             let view = crate::descriptor::view_of_record([words[0], words[1], words[2]]);
             let (Some(host), Some(len)) = crate::frame_dump::host_and_full(view) else { continue };
-            if host < 0x10000 || !scratch::is_marked(host, len) {
+            if host < 0x10000 {
                 continue;
             }
             let stamped = u64::from(words[4]) | (u64::from(words[5]) << 32);
+            if let Some(label) = &named {
+                crate::phys::vram_shadow::audit::view(label, id, root, slot, host, len, stamped);
+            }
+            if !scratch_on || !scratch::is_marked(host, len) {
+                continue;
+            }
             let live = live_device(host, len);
             let table = crate::resource::device_address_for(host, len);
             let class = scratch::classify(stamped, live, table);

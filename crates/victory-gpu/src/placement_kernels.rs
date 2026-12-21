@@ -95,6 +95,16 @@ fn learn(spans: &mut Vec<(u64, u64)>, writes: &[(u64, u64)], max: u64) {
     }
 }
 
+/// The label (`hash(name)`) of the compute program bound on `list` when `VICTORY_PLACEMENT_KERNELS` names it (`vram_shadow/audit.rs`).
+pub(crate) fn named_label(list: usize) -> Option<String> {
+    let filter = kernels();
+    if filter.is_empty() {
+        return None;
+    }
+    let (hash, label, _) = crate::indirect_audit::current_compute_shader(list)?;
+    filter.iter().any(|p| filter_matches(p, &hash, &label)).then_some(label)
+}
+
 /// A view of the dispatch: `(access, start, len)`.
 pub(crate) type View = (Access, u64, u64);
 

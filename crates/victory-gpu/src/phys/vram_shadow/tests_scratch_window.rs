@@ -126,3 +126,47 @@ fn the_audit_names_what_a_slot_was_stamped_with() {
     assert_eq!(classify(0xd2aa, shadow, 0xe100_0000_0100), Stamped::HostStale);
     assert_eq!(classify(0xd2aa, None, 0xd2aa), Stamped::NoShadow);
 }
+
+/// w226's hair solver (`smh_sim_*`): two double-buffered 2,809,960-byte ranges, not scratch shadows, so the first window check never
+/// looked at them. The table sequence is the same as `fa264909`'s; the audit classes (`vram_shadow/audit.rs`) say what a stamp held.
+#[test]
+fn the_hair_buffers_are_cut_by_a_neighbour_and_the_audit_calls_it_cut_then_served() {
+    use super::audit::{Class, Where, classify};
+    use super::window::{Mode, applies_in};
+    assert!(applies_in(Mode::All, false), "a hair shadow is not scratch and is kept by default");
+    let _serial = crate::test_serial::lock();
+    let (hair_a, hair_b, len) = (0x7355_e1c580u64, 0x7356_0ca5f0u64, 2_809_960u64);
+    let (dev_a, dev_b) = (0xe300_0000_0080u64, 0xe400_0000_00f0u64);
+    let base_a = base_of(hair_a);
+    let base_b = base_of(hair_b);
+    hold_import(base_a, CHUNK, 7, HOST_DEV);
+    hold_import(base_b, CHUNK, 7, HOST_DEV + 0x2000_0000);
+    devmem_publish(hair_a, len, 11, dev_a, 0x80);
+    devmem_publish(hair_b, len, 12, dev_b, 0xf0);
+    let class = |host: u64, buffer: u64, first: u64, stamped: u64| {
+        let state = window_state(host, len, buffer, first).unwrap();
+        let table = crate::resource::device_address_for(host, len);
+        classify(stamped, Where::Inside { expected: first }, table, matches!(state, Window::Displaced { .. }), false)
+    };
+    assert_eq!(class(hair_a, 11, dev_a, dev_a), Class::Served);
+    assert_eq!(class(hair_b, 12, dev_b, dev_b), Class::Served);
+    // Neighbours import the pages the two ranges share with their CPU neighbours (the title's per-frame hair constants, say).
+    let (tail_a, head_b) = ((hair_a + len) & !0xfff, hair_b & !0xfff);
+    hold_import_at(tail_a, 4 << 20, 8, HOST_DEV + 0x4000_0000, 0);
+    hold_import_at(head_b - (1 << 20), (1 << 20) + 0x1000, 8, HOST_DEV + 0x5000_0000, 0);
+    // The stamp still holds the shadow's address (the start byte maps to it) and the room is cut: served, short.
+    assert_eq!(stamp_device_address(hair_a, len), dev_a);
+    assert_eq!(class(hair_a, 11, dev_a, dev_a), Class::Cut);
+    // The head of the other range now answers the neighbour: a slot stamped with it is a lost window, not a stale stamp.
+    assert_eq!(class(hair_b, 12, dev_b, HOST_DEV + 0x5000_0000 + (1 << 20)), Class::HostTable);
+    // The tick's republish puts both back; the same stamps are served.
+    devmem_republish(hair_a, len, 11, dev_a, 0x80);
+    devmem_republish(hair_b, len, 12, dev_b, 0xf0);
+    assert_eq!(class(hair_a, 11, dev_a, dev_a), Class::Served);
+    assert_eq!(device_room(hair_b), Some(len));
+    assert_eq!(class(hair_b, 12, dev_b, HOST_DEV + 0x2000_0000 + (hair_b - base_b)), Class::HostStale, "the table answers the shadow again: the stale slot is for a restamp");
+    devmem_retract(hair_a, len, true);
+    devmem_retract(hair_b, len, true);
+    retire_imports(base_a, base_a + CHUNK + (8 << 20));
+    retire_imports(base_b - (2 << 20), base_b + CHUNK);
+}

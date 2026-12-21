@@ -56,6 +56,8 @@ pub(super) struct Shadow {
     pub(super) adopted: std::sync::atomic::AtomicU64,
     /// Whether the pages hold trap counts: released once (`hold.rs`).
     pub(super) hold: super::hold::Hold,
+    /// How many times the tick entered a displaced window again (`window.rs` caps it).
+    pub(super) republished: std::sync::atomic::AtomicU32,
 }
 
 /// Why a candidate got no shadow.
@@ -177,7 +179,7 @@ pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
     }
     let buf = Arc::new(Buf::make(start, len).map_err(Why::Device)?);
     let id = NEXT_ID.fetch_add(1, Relaxed);
-    let sh = Arc::new(Shadow { id, plan, gate: Mutex::new(State::Creating), life: Life::new(), buf, segs, keep, edges: Mutex::new(Vec::new()), born: Instant::now(), scratch: super::scratch::claim(start, len), adopted: Default::default(), hold: Default::default() });
+    let sh = Arc::new(Shadow { id, plan, gate: Mutex::new(State::Creating), life: Life::new(), buf, segs, keep, edges: Mutex::new(Vec::new()), born: Instant::now(), scratch: super::scratch::claim(start, len), adopted: Default::default(), hold: Default::default(), republished: Default::default() });
     let mark = watch::enter("create", Phase::Protect, start, len);
     let mut gate = sh.gate.lock();
     {

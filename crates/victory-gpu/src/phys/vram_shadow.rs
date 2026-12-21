@@ -81,6 +81,7 @@ mod life;
 mod plan;
 pub(crate) mod raybin;
 mod recent;
+pub(crate) mod audit;
 pub(crate) mod scratch;
 mod screen;
 mod table;
@@ -325,6 +326,7 @@ fn counts(out: &mut Vec<(String, u64)>) {
     edge::counts(out);
     scratch::counts(out);
     window::counts(out);
+    audit::counts(out);
     watch::counts(out);
     gpu_wait::counts(out);
     recent::counts(out);
