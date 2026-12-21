@@ -521,3 +521,13 @@ predicted), `VICTORY_RAYBIN_COUNTER`. One warm (3,339 built, 0 refused, 226 s).
   1.25..5.2 ms/bind, growing over the first 30 s; `4411bf2b` 1.86, `aae719f5` 0.70): 11 ms/frame, the top GPU cost.
   Their SPIR-V is byte-identical to w225's and no runtime code changed between the runs: run-time state, not the
   translator. Being traced; the next load logs their placement (`VICTORY_PLACEMENT_KERNELS` += 4105abc0,4411bf2b,aae719f5).
+
+## w227 (2026-12-21): hair placement logging (`VICTORY_PLACEMENT_KERNELS` += `name:smh_sim`)
+
+- 120 s clean, no Xid. **13.6 fps steady (best full 120 s run so far), frame 75.2 ms, GPU 59.5 ms/frame, busy 80 %**;
+  host load 13. Top CPU table_stamp 55.2 ms/frame (over all job threads).
+- A fast load for the hair solver: `4105abc0` 1.71 ms/bind in the first window, then 0.11-0.26. Its two
+  double-buffered 2.8 MB ranges (0x7355e1c580, 0x73560ca5f0) were shadowed at 04:31:17/18 and the placement census
+  shows them `shadow` and a 94 MB view `tile`. In slow w226 the same two shadows were also created (04:18:00/01),
+  never sent home, and the solver stayed at 2-5 ms/bind: "created but not served", as `fa264909` in w224. A stamp
+  audit for every placement kernel is being added to name the mechanism.
