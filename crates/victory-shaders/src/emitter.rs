@@ -125,6 +125,14 @@ const KEYED: &[&str] = &[
     "VICTORY_LICM_DEDUP",
     // `0`: a helper call whose result nothing reads is kept (`emitter/dead_calls.rs`).
     "VICTORY_DEAD_CALLS",
+    // `0`: the guard snapshot stays when no instruction reads it (`emitter/private_dead.rs`).
+    "VICTORY_PRIVATE_DEAD",
+    // `0`: empty selections are folded only in modules from 512 KiB (`emitter/dead_calls.rs`).
+    "VICTORY_DEAD_BRANCHES_ALL",
+    // `0`: an unused subgroup vote / ballot stays (`emitter/dead_calls.rs`).
+    "VICTORY_DEAD_SUBGROUP",
+    // `0`: the parameter block is not declared `NonWritable` (`module.rs`).
+    "VICTORY_ROOT_NONWRITABLE",
     // `0`: lane-condition diagrams keep their `OpSelect` chains and per-use bool loads (`emitter/lanes.rs`).
     "VICTORY_EXEC_SSA",
     "VICTORY_GUARD_INLINE",

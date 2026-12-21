@@ -691,6 +691,12 @@ impl Module {
         let block = self.builder.struct_of(&[array]);
         self.builder.decorate(block, Decoration::Block, &[]);
         self.builder.decorate_offset(block, 0, 0);
+        // The host writes the block (one slice per draw); no shader ever does. Said so, the driver may
+        // read it through the read-only data path, hold a value across the guard's device-memory
+        // stores and merge the repeated reads of one slot (`VICTORY_ROOT_NONWRITABLE=0`: not said).
+        if root_nonwritable() {
+            self.builder.member_decorate(block, 0, Decoration::NonWritable, &[]);
+        }
         let id = self
             .builder
             .variable(block, StorageClass::StorageBuffer, None);
@@ -871,4 +877,10 @@ impl Module {
         }
         self.builder.finish()
     }
+}
+
+/// `VICTORY_ROOT_NONWRITABLE` (default on, `=0` = the block is not decorated; keyed in both shader
+/// caches): the parameter block is declared `NonWritable`, which it is in every translation.
+pub(crate) fn root_nonwritable() -> bool {
+    !std::env::var_os("VICTORY_ROOT_NONWRITABLE").is_some_and(|v| v == "0")
 }
