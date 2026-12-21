@@ -1,0 +1,146 @@
+//! Register-file state live into a loop, for the hoist's register cap (`VICTORY_LICM_VARS`).
+//!
+//! The cap of `VICTORY_LICM_REGS` ([`super::licm_pressure::live_in`]) counts SSA values defined before a
+//! loop and read in it. The emulated register file lives in `Function` variables instead (one per console
+//! dword: SGPRs, VGPRs, SCC), which the driver turns into per-lane registers: 54 of the 110 dwords that
+//! `CS_GenerateShadowMasks_Checkerboard_NoHair`'s 26k-line loop keeps live into it, none of which the cap
+//! saw (it measured 45 and let 14 more resolves, 61 dwords, join them). [`live_in`] is a backward liveness
+//! over the function's blocks: a variable is live into a block when some path from it loads the variable
+//! before storing it. A variable that is address-taken (`escaped`) is left out, as the hoist's own
+//! invariance test leaves it out.
+//!
+//! `VICTORY_LICM_VARS=1` (default off, keyed): the cap sees these dwords. `=0` is the old count.
+
+use std::collections::HashMap;
+
+use victory_spirv::ops::Op;
+use victory_spirv::parse::Instruction;
+
+/// Whether `VICTORY_LICM_VARS` is on.
+pub(crate) fn enabled() -> bool {
+    std::env::var("VICTORY_LICM_VARS").is_ok_and(|v| v != "0" && !v.is_empty())
+}
+
+/// The dwords of the variable state live into each block. `spans[b]` is `(first, end)` of block `b` in
+/// `body`, `succ[b]` its successors, `words` the dwords of each tracked variable (id -> dwords).
+pub(crate) fn live_in(body: &[Instruction<'_>], spans: &[(usize, usize)], succ: &[&[usize]], words: &HashMap<u32, usize>) -> Vec<usize> {
+    let index: HashMap<u32, usize> = words.keys().copied().enumerate().map(|(n, v)| (v, n)).collect();
+    let width: Vec<usize> = {
+        let mut w = vec![0; index.len()];
+        for (v, &n) in &index {
+            w[n] = words[v];
+        }
+        w
+    };
+    let lanes = index.len().div_ceil(64).max(1);
+    let n = spans.len();
+    // use[b]: loaded before any store in b; kill[b]: stored in b.
+    let (mut used, mut kill) = (vec![vec![0u64; lanes]; n], vec![vec![0u64; lanes]; n]);
+    for (b, &(first, end)) in spans.iter().enumerate() {
+        for i in &body[first..end] {
+            let o = i.operands();
+            if i.op == Op::Load as u32 && o.len() >= 3 {
+                if let Some(&x) = index.get(&o[2]) {
+                    if kill[b][x / 64] >> (x % 64) & 1 == 0 {
+                        used[b][x / 64] |= 1 << (x % 64);
+                    }
+                }
+            } else if i.op == Op::Store as u32 {
+                if let Some(&x) = index.get(&o[0]) {
+                    kill[b][x / 64] |= 1 << (x % 64);
+                }
+            }
+        }
+    }
+    let mut live = used.clone();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..n).rev() {
+            for l in 0..lanes {
+                let out = succ[b].iter().fold(0u64, |a, &s| a | live[s][l]);
+                let v = used[b][l] | (out & !kill[b][l]);
+                if v != live[b][l] {
+                    live[b][l] = v;
+                    changed = true;
+                }
+            }
+        }
+    }
+    live.iter()
+        .map(|bits| {
+            (0..width.len()).filter(|&x| bits[x / 64] >> (x % 64) & 1 == 1).map(|x| width[x]).sum()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use victory_spirv::enums::{StorageClass, function_control};
+    use victory_spirv::module::Module;
+    use victory_spirv::parse::parse;
+
+    use super::*;
+
+    /// entry (store a) -> header (load a; load b) -> body (store b) -> header; exit.
+    /// `a` is live into the header (read before any store on the way), `b` is read before its store in
+    /// the loop but stored nowhere before it: live into the header too; `c` is stored before its load in
+    /// the body only: not live into the header.
+    #[test]
+    fn a_variable_read_before_it_is_written_is_live_into_the_loop() {
+        let mut m = Module::new();
+        let (void, bool_, u32_, ptr, fn_main, main) = (m.id(), m.id(), m.id(), m.id(), m.id(), m.id());
+        m.op(Op::TypeVoid, None, Some(void), &[]);
+        m.op(Op::TypeBool, None, Some(bool_), &[]);
+        m.op(Op::TypeInt, None, Some(u32_), &[32, 0]);
+        m.op(Op::TypePointer, None, Some(ptr), &[StorageClass::Function as u32, u32_.0]);
+        m.op(Op::TypeFunction, None, Some(fn_main), &[void.0]);
+        let (zero, cond) = (m.id(), m.id());
+        m.op(Op::Constant, Some(u32_), Some(zero), &[0]);
+        m.op(Op::ConstantTrue, Some(bool_), Some(cond), &[]);
+        m.op(Op::Function, Some(void), Some(main), &[function_control::NONE, fn_main.0]);
+        let (entry, header, body_b, exit) = (m.id(), m.id(), m.id(), m.id());
+        m.op(Op::Label, None, Some(entry), &[]);
+        let (a, b, c) = (m.id(), m.id(), m.id());
+        for v in [a, b, c] {
+            m.op_in_function(Op::Variable, Some(ptr), Some(v), &[StorageClass::Function as u32]);
+        }
+        m.op(Op::Store, None, None, &[a.0, zero.0]);
+        m.op(Op::Branch, None, None, &[header.0]);
+        m.op(Op::Label, None, Some(header), &[]);
+        let (la, lb) = (m.id(), m.id());
+        m.op(Op::Load, Some(u32_), Some(la), &[a.0]);
+        m.op(Op::Load, Some(u32_), Some(lb), &[b.0]);
+        m.op(Op::BranchConditional, None, None, &[cond.0, body_b.0, exit.0]);
+        m.op(Op::Label, None, Some(body_b), &[]);
+        m.op(Op::Store, None, None, &[c.0, zero.0]);
+        let lc = m.id();
+        m.op(Op::Load, Some(u32_), Some(lc), &[c.0]);
+        m.op(Op::Store, None, None, &[b.0, lc.0]);
+        m.op(Op::Branch, None, None, &[header.0]);
+        m.op(Op::Label, None, Some(exit), &[]);
+        m.op(Op::Return, None, None, &[]);
+        m.op(Op::FunctionEnd, None, None, &[]);
+        let bytes = m.finish();
+        let all = parse(&bytes).expect("parses");
+        let start = all.iter().position(|i| i.op == Op::Function as u32).expect("function");
+        let body = &all[start + 1..];
+        let mut spans = Vec::new();
+        for (k, i) in body.iter().enumerate() {
+            if i.op == Op::Label as u32 {
+                if let Some(s) = spans.last_mut() {
+                    let s: &mut (usize, usize) = s;
+                    s.1 = k;
+                }
+                spans.push((k + 1, body.len()));
+            }
+        }
+        let succ: Vec<Vec<usize>> = vec![vec![1], vec![2, 3], vec![1], vec![]];
+        let succ: Vec<&[usize]> = succ.iter().map(Vec::as_slice).collect();
+        let words = HashMap::from([(a.0, 1), (b.0, 1), (c.0, 2)]);
+        let live = live_in(body, &spans, &succ, &words);
+        assert_eq!(live[1], 2, "a and b are read in the header before any store on the way; c is not");
+        assert_eq!(live[2], 1, "the body stores c and b before reading them, but a is read again by the header");
+        assert_eq!(live[0], 1, "a is stored in the entry; b is read before any store, c never is");
+    }
+}

@@ -202,6 +202,10 @@ for i in range(start, end):
     series[i] = live
 peak_i = max(series, key=series.get)
 want = int(opts.get("loop", "0"))
+if not by_size:
+    # a program without a loop: main peak only
+    print(f"{label}: {len(lines)} lines, no loop | main peak {series[peak_i]} dw")
+    sys.exit(0)
 H, M = by_size[want]
 loop_peak_i = max(range(H, M), key=lambda i: series[i])
 livein = {r: it for r, it in iv.items() if it[0] < H and it[1] > H and it[2]}

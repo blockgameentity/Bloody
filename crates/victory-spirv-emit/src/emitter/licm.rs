@@ -22,6 +22,10 @@
 //! hoist keeps every such class live across the whole loop for a resolve that one branch needs; on
 //! `CS_GenerateShadowMasks_*` that is 13 views of 4-6 live dwords (`docs/status/register-pressure-2026-12-21.md`).
 //!
+//! `VICTORY_LICM_VARS=1` (default off, keyed): the register cap also counts the register-file variables live into a
+//! loop (`licm_vars.rs`; the cap then defaults to 128). On `CS_GenerateShadowMasks_*` the cap used to see 45 of the
+//! 110 dwords the 26k-line loop keeps live and let 61 more join (`docs/status/shadowmask-regs-2026-12-21.md`).
+//!
 //! `VICTORY_LICM_SMEM=1` (off; needs `VICTORY_GVN_SMEM=1`, which records which calls are
 //! SMEM reads): an SMEM read (`s_load_*` / `s_buffer_load_*` as a `guarded_load_*` call)
 //! with invariant operands moves too, as a table call does. On the console such a read
@@ -100,6 +104,7 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
     let body = &all[start + 1..stop];
 
     let mut ptr_class: HashMap<u32, u32> = HashMap::new();
+    let mut ptr_to: HashMap<u32, u32> = HashMap::new();
     let mut res_ty: HashMap<u32, u32> = HashMap::new();
     let mut fvars: HashSet<u32> = HashSet::new();
     for i in &all {
@@ -107,6 +112,7 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
         match i.op {
             x if x == Op::TypePointer as u32 => {
                 ptr_class.insert(o[0], o[1]);
+                ptr_to.insert(o[0], o[2]);
             }
             x if x == Op::Variable as u32 => {
                 res_ty.insert(o[1], o[0]);
@@ -265,6 +271,20 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
             super::licm_pressure::live_in(body, &block_of, set, &types, &def, indices)
         }).collect()
     } else { Vec::new() };
+    if regs.is_some() && super::licm_vars::enabled() {
+        // The register file's own dwords live into each loop count against the cap (`licm_vars`).
+        let words: HashMap<u32, usize> = fvars
+            .iter()
+            .filter(|v| !escaped.contains(v))
+            .filter_map(|v| Some((*v, types.dwords(*ptr_to.get(res_ty.get(v)?)?)?)))
+            .collect();
+        let spans: Vec<(usize, usize)> = blocks.iter().map(|b| (b.first, b.end)).collect();
+        let succ: Vec<&[usize]> = blocks.iter().map(|b| b.succ.as_slice()).collect();
+        let vars = super::licm_vars::live_in(body, &spans, &succ, &words);
+        for (l, (h, _, _)) in lives.iter_mut().zip(&loops) {
+            *l += vars[*h];
+        }
+    }
     for (li, (h, latches, members)) in loops.iter().enumerate() {
         let in_loop: HashSet<usize> = members.iter().copied().collect();
         let outside: Vec<usize> = preds[*h].iter().copied().filter(|p| !latches.contains(p)).collect();
