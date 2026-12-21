@@ -472,3 +472,17 @@ predicted), `VICTORY_RAYBIN_COUNTER`. One warm (3,339 built, 0 refused, 226 s).
 - **Crashed at 58 s**: unhandled write fault `+0x2bd416e` (title global array at 0xfaf14510) inside a VRAM shadow
   range that had just been re-armed after a ban (0xfae6a410) while an overlapping shadow (0xfae6a370) went home
   (Straddle). Never seen before; being fixed on the CPU (`docs/status/vram-shadow-fault-2026-12-21.md`). No Xid.
+
+## w223 (2026-12-21): orphan-page recovery, `--dump-at 90`
+
+- **Ran past --for (120 s), no crash, no Xid**; `orphan.*` all 0 (the w222 crash did not recur, so the recovery
+  was not exercised).
+- **Picture at 90 s (`docs/status/w223-at90.png`): a fully lit cutscene** (faces, hair, cap print, badge, neon), no
+  skinned-mesh wedges. lit-world: gbuffer 91 % | lit 91 % RGB max 1/1/1 | final 78 %. First run with
+  `VICTORY_FRAG_DEPTH_EXPORT`.
+- 10.5 fps, frame 98.0 ms, GPU 71.8 ms/frame, busy 72 % (CPU-bound by the score rule); host load 24.
+  Not comparable to w222 (that run's steady window was 27-58 s; this one 60-120 s with one pass dump inside it).
+  Against w221 (same window) nearly every kernel is 30-50 % slower (Checkerboard 3.03 -> 4.51, RayBinning 2.86 ->
+  3.20, light proxy 0.66 -> 2.03, HairOnly 0.68 -> 1.58) and `PS_LinearDepthOpaque` 1.30 -> 1.76 ms/frame
+  (now writes depth). A broad slowdown, not one kernel: the pass dump, the scene (night cutscene) or GPU contention.
+  `fa264909` 4.06 ms/frame (shadow banned; fixed by `VICTORY_SHADOW_SCRATCH`, merged after this run).
