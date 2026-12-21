@@ -105,3 +105,35 @@ fn barrier_census() {
     }
     println!("barrier census: {seen} programs, {moved} change class");
 }
+
+/// `ARCHDIFF_PIN_CENSUS=<hash>[,<hash>...]`: each compute program translated as a run does, with
+/// `VICTORY_TYPED_COLD_PIN=0` and with the switch's default, one line `pin <hash> <name> off <words> on <words>`
+/// (SPIR-V words; equal = the module is below `VICTORY_TYPED_COLD_PIN_MIN_KINSTR` or has no typed access
+/// in a loop), then the totals. Host wave 32.
+#[test]
+fn typed_pin_census() {
+    let (Some(data), Ok(hashes)) = (archive::open(), std::env::var("ARCHDIFF_PIN_CENSUS")) else { return };
+    // SAFETY: nextest runs each test in its own process; no other thread reads it.
+    unsafe { std::env::set_var("ARCHDIFF_HASH", &hashes) };
+    let words = |e: &archive::Entry, pin: &str| {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_TYPED_COLD_PIN", pin) };
+        victory_shader::emit::with_host_max_wave(32, || {
+            victory_shader::emit::with_program(&e.hash, || crate::driver::translate_program(&e.program))
+        })
+        .ok()
+        .map(|t| t.spirv.len() / 4)
+    };
+    let (mut seen, mut changed, mut off_sum, mut on_sum) = (0usize, 0usize, 0usize, 0usize);
+    for e in archive::compute(&data, "", usize::MAX) {
+        let (Some(off), Some(on)) = (words(&e, "0"), words(&e, "1")) else { continue };
+        seen += 1;
+        off_sum += off;
+        on_sum += on;
+        if on != off {
+            changed += 1;
+            println!("pin {} {} off {off} on {on} ({:+.1}%)", e.hash, e.name, (on as f64 / off as f64 - 1.0) * 100.0);
+        }
+    }
+    println!("pin census: {seen} compute programs, {changed} change, {off_sum} -> {on_sum} words");
+}

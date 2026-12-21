@@ -30,8 +30,18 @@ pub(crate) fn budget() -> Option<usize> {
 }
 
 /// Instructions of the entry point with every call expanded (a callee's body counted at each call
-/// site, labels and function brackets left out), or `None` when the words are not a module.
+/// site, labels and function brackets left out), or `None` when the words are not a module. A function
+/// that stays `DontInline` whatever the size ([`super::inline_auto::pinned_ids`]) is counted as its call.
 pub(crate) fn expanded(spirv: &[u8]) -> Option<usize> {
+    expanded_skipping(spirv, &super::inline_auto::pinned_ids(spirv))
+}
+
+/// [`expanded`] with every function counted, pinned or not (what [`super::typed_pin`] measures a module by).
+pub(crate) fn expanded_raw(spirv: &[u8]) -> Option<usize> {
+    expanded_skipping(spirv, &std::collections::HashSet::new())
+}
+
+fn expanded_skipping(spirv: &[u8], skip: &std::collections::HashSet<u32>) -> Option<usize> {
     if spirv.len() < 20 || spirv.len() % 4 != 0 {
         return None;
     }
@@ -65,17 +75,26 @@ pub(crate) fn expanded(spirv: &[u8]) -> Option<usize> {
         }
         at += n;
     }
-    fn walk(id: u32, funcs: &HashMap<u32, (usize, Vec<u32>)>, memo: &mut HashMap<u32, usize>, depth: u32) -> usize {
+    fn walk(
+        id: u32,
+        funcs: &HashMap<u32, (usize, Vec<u32>)>,
+        skip: &std::collections::HashSet<u32>,
+        memo: &mut HashMap<u32, usize>,
+        depth: u32,
+    ) -> usize {
         if let Some(&v) = memo.get(&id) {
             return v;
         }
+        if depth > 0 && skip.contains(&id) {
+            return 0;
+        }
         let Some((own, calls)) = funcs.get(&id) else { return 0 };
         // A recursive module is not valid SPIR-V; the depth bound keeps a bad one finite.
-        let total = if depth > 32 { *own } else { own + calls.iter().map(|c| walk(*c, funcs, memo, depth + 1)).sum::<usize>() };
+        let total = if depth > 32 { *own } else { own + calls.iter().map(|c| walk(*c, funcs, skip, memo, depth + 1)).sum::<usize>() };
         memo.insert(id, total);
         total
     }
-    Some(walk(entry?, &funcs, &mut HashMap::new(), 0))
+    Some(walk(entry?, &funcs, skip, &mut HashMap::new(), 0))
 }
 
 /// Whether a compute module of these bytes is inlined whole under the switch: `Some(true/false)`,

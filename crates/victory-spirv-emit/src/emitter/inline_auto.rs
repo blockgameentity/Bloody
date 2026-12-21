@@ -68,7 +68,9 @@ pub(crate) fn pinned_ids(spirv: &[u8]) -> std::collections::HashSet<u32> {
         _ => super::compute_opt::enabled() && super::compute_opt::is_compute(spirv),
     };
     let pin_reach = super::ptr_reach::split_enabled();
-    if !pin && !pin_reach {
+    // `VICTORY_TYPED_COLD_PIN`: the cold converting bodies of a giant compute module's typed accesses.
+    let pin_typed = super::typed_pin::applies(spirv);
+    if !pin && !pin_reach && !pin_typed {
         return out;
     }
     let mut at = 20;
@@ -82,7 +84,10 @@ pub(crate) fn pinned_ids(spirv: &[u8]) -> std::collections::HashSet<u32> {
         if op == 5 {
             let name = &spirv[at + 8..at + count * 4];
             // `VICTORY_REACH_SPLIT`: the reach's range search stays out of line too (`ptr_reach.rs`).
-            if (pin && name.starts_with(b"ptr_check_search\0")) || (pin_reach && name.starts_with(b"ptr_check_reach_search\0")) {
+            if (pin && name.starts_with(b"ptr_check_search\0"))
+                || (pin_reach && name.starts_with(b"ptr_check_reach_search\0"))
+                || (pin_typed && super::typed_pin::is_typed_body(name))
+            {
                 out.insert(word(at + 4));
             }
         }

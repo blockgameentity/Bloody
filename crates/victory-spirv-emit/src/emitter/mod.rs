@@ -27,6 +27,7 @@ pub(crate) mod inline_auto;
 pub(crate) mod inline_budget;
 pub(crate) mod inline_expand;
 pub(crate) mod inline_loops;
+pub(crate) mod typed_pin;
 pub(crate) mod typed_unswitch;
 mod body;
 mod emit_census;
