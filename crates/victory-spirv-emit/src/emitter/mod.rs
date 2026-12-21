@@ -45,6 +45,7 @@ mod buffer_access;
 mod gather;
 mod gather_level;
 mod pcf;
+mod pcf_share;
 mod image_cs_grad;
 mod buffer_atomic;
 mod texbuf;
@@ -625,6 +626,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) image_query_cap: bool,
     /// The gather the next `emit_sample_call` makes in place of a sample ([`gather`]).
     pub(crate) pending_gather: Option<gather::Gather>,
+    /// A two-armed shadow lookup whose arms share one compare-and-blend tail ([`pcf_share`]).
+    pub(crate) pcf_split: Option<pcf_share::Split>,
     /// Set 2 as `R32ui` storage images per dimension, for `image_atomic_*` ([`image_atomic`]).
     pub(crate) atomic_bindings: [StorageBinding; 7],
     /// The host GPU's wave width (`VICTORY_HOST_WAVE`, default 32).
@@ -870,6 +873,7 @@ impl<'a> Emitter<'a> {
             float64: false,
             image_query_cap: false,
             pending_gather: None,
+            pcf_split: None,
             atomic_bindings: [StorageBinding::NONE; 7],
             host_lanes,
             subgroup_lane: None,

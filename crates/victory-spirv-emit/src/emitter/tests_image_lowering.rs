@@ -128,3 +128,31 @@ fn victory_cube_face_coord_0_keeps_the_coordinates() {
     let (module, _) = translate_stage(HwStage::Ps, &body);
     assert_eq!(count(&module, Op::FSub), 1);
 }
+
+/// Two image aliases (plain 2D and 2D-array) each gather their own footprint, and the compare and
+/// blend tail runs once on the merged texels (`pcf_share`).
+#[test]
+fn a_two_armed_shadow_sample_shares_its_compare_and_blend_tail() {
+    // SAFETY: one test per process; read once by `image_ext::array_as_2d`.
+    unsafe { std::env::set_var("VICTORY_ARRAY_AS_2D", "1") };
+    for (stage, d16) in [(HwStage::Ps, false), (HwStage::Cs, false), (HwStage::Cs, true)] {
+        let body = mimg_dim(DIM_2D, SAMPLE_C_LZ, 10, 0, 0x1, false, d16);
+        let (module, _) = translate_stage(stage, &body);
+        assert_eq!(count(&module, Op::ImageGather), 2, "{stage:?} one footprint per alias");
+        assert_eq!(count(&module, Op::ImageQuerySizeLod), 2, "{stage:?}");
+        let less = count(&module, Op::FOrdLessThanEqual) + count(&module, Op::FOrdLessThan);
+        assert_eq!(less, 4, "{stage:?} the compare of four texels, once");
+    }
+}
+
+#[test]
+fn victory_pcf_shared_tail_0_repeats_the_tail_in_each_arm() {
+    // SAFETY: one test per process; read once by `pcf_share::on`.
+    unsafe { std::env::set_var("VICTORY_ARRAY_AS_2D", "1") };
+    unsafe { std::env::set_var("VICTORY_PCF_SHARED_TAIL", "0") };
+    let body = mimg_dim(DIM_2D, SAMPLE_C_LZ, 10, 0, 0x1, false, false);
+    let (module, _) = translate_stage(HwStage::Cs, &body);
+    assert_eq!(count(&module, Op::ImageGather), 2);
+    let less = count(&module, Op::FOrdLessThanEqual) + count(&module, Op::FOrdLessThan);
+    assert_eq!(less, 8, "the compare of four texels in both arms");
+}
