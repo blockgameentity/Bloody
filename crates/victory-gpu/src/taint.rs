@@ -38,10 +38,12 @@ mod accumulates;
 pub(crate) use accumulates::accumulates;
 use accumulates::accumulates_cached;
 mod book;
+mod book_hash;
 mod index;
 mod draws;
 mod drop_fast;
 mod dropped;
+mod notes;
 mod quick;
 mod walk;
 mod walk_memo;
@@ -59,6 +61,10 @@ mod walk_tests;
 mod drop_fast_tests;
 #[cfg(test)]
 mod hook_bench;
+#[cfg(test)]
+mod chain_bench;
+#[cfg(test)]
+mod ch_tests;
 
 pub(crate) use book::{Book, Bound, Extra};
 pub(crate) use draws::{set_graphics, skip_draw};
@@ -241,6 +247,19 @@ struct Roots {
     tables: Vec<(u64, u64)>,
 }
 
+impl Roots {
+    /// Empties every list, keeping their capacity.
+    fn clear(&mut self) {
+        self.uav.clear();
+        self.raw.clear();
+        self.raw_inputs.clear();
+        self.raw_full.clear();
+        self.uav_placed.clear();
+        self.uav_other = 0;
+        self.tables.clear();
+    }
+}
+
 /// Most bytes tainted behind a raw root address.
 const RAW_SPAN: u64 = 16 << 20;
 
@@ -406,36 +425,12 @@ pub(crate) fn on_dispatch(list: usize) {
     on_dispatch_with(list, &mut tables);
     // The dispatch's hint asks the same question next (`dispatch_writes`): hand it the answer.
     walk::hand_off(list, tables);
+    crate::compute_phase::mark(crate::compute_phase::Phase::Handoff);
 }
 
 fn on_dispatch_with(list: usize, tables: &mut walk::Cache) {
-    if crate::phys::vram_tiles_wait::ledger_on() {
-        let w = |v: &[(u64, u64)]| crate::phys::vram_tiles_wait::record_list(list, v);
-        let (r, extra) = tables.both();
-        w(&r.uav);
-        w(&r.raw_full);
-        w(&r.uav_placed);
-        w(extra);
-    }
-    let shadows = crate::phys::vram_shadow::enabled();
-    let tracking = crate::phys::vram_tiles::written::tracking();
-    if tracking || shadows {
-        let (r, extra) = tables.both();
-        if shadows {
-            // The exact extents of the buffers a dispatch writes (`VICTORY_VRAM_SHADOW`).
-            for ranges in [&r.uav, &r.uav_placed, extra] {
-                use crate::phys::vram_shadow::{note_ranges, scratch}; scratch::note(list, ranges); note_ranges(list, ranges);
-            }
-        }
-        if tracking {
-            let w = crate::phys::vram_tiles::written::note;
-            let demoted = w(&r.uav) + w(&r.raw_full) + w(&r.uav_placed) + w(extra);
-            if demoted != 0 {
-                crate::list::roots::refresh_compute_roots(list as crate::object::This);
-                tables.forget();
-            }
-        }
-    }
+    use crate::compute_phase::{Phase as P, mark};
+    notes::run(list, tables);
     if !enabled() {
         return;
     }
@@ -447,8 +442,10 @@ fn on_dispatch_with(list: usize, tables: &mut walk::Cache) {
             Some(facts) => facts.map(dropped::Found::lean),
             None => b.dropped_info(list).map(dropped::Found::full),
         };
-        (found, b.any(frame), b.clears(list))
+        // A dropped dispatch reads neither: its notes roll the book themselves (`VICTORY_CH_BOOK_LEAN=0` asks anyway).
+        if found.is_some() && crate::compute_hooks::BOOK_LEAN.on() { (found, false, false) } else { (found, b.any(frame), b.clears(list)) }
     };
+    mark(P::Book);
     let Some(found) = dropped else {
         if any {
             let uav = &tables.roots().uav;
@@ -468,9 +465,11 @@ fn on_dispatch_with(list: usize, tables: &mut walk::Cache) {
                 }
             }
         }
+        mark(P::Clear);
         return;
     };
     dropped::note(list, tables, found, frame);
+    mark(P::Dropped);
 }
 
 fn indirect_spans(
@@ -573,10 +572,13 @@ pub(crate) fn skip_indirect(
 /// of its root UAVs. `None` when nothing could be resolved (the caller says "unknown").
 pub(crate) fn dispatch_writes(list: usize) -> Option<Vec<(u64, u64)>> {
     let r = walk::take_handoff(list).unwrap_or_else(|| roots(list));
-    let mut out = r.uav;
-    out.extend(r.raw_full);
-    out.extend(r.uav_placed);
-    (!out.is_empty() || r.uav_other > 0).then_some(out)
+    let mut r = r;
+    let mut out = std::mem::take(&mut r.uav);
+    out.extend_from_slice(&r.raw_full);
+    out.extend_from_slice(&r.uav_placed);
+    let other = r.uav_other;
+    walk::pool_give(r);
+    (!out.is_empty() || other > 0).then_some(out)
 }
 
 mod census;

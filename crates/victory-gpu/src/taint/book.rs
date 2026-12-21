@@ -1,6 +1,6 @@
 //! The pure state of [`super`]: what each list has bound, and what this frame tainted.
 
-use std::collections::HashMap;
+use super::book_hash::{Map as HashMap, Set};
 use std::sync::Arc;
 
 use super::index::{self, Index};
@@ -57,7 +57,7 @@ pub(crate) struct Book {
     /// Per list: the compute shader hash it bound and whether it is ready.
     pipelines: HashMap<usize, (Arc<str>, Bound)>,
     /// Lists whose bound compute program updates buffers or images with atomics.
-    accumulating: std::collections::HashSet<usize>,
+    accumulating: Set<usize>,
     /// This frame: an args-producing kernel was dropped and its writes could not
     /// be resolved, so every indirect mesh/dispatch is suspect.
     wild: Option<String>,
@@ -117,11 +117,11 @@ impl Book {
             extra_len: 0,
             extra_inputs: Index::default(),
             extra_policy: Index::default(),
-            infos: HashMap::new(),
-            pipelines: HashMap::new(),
+            infos: HashMap::default(),
+            pipelines: HashMap::default(),
             accumulating: Default::default(),
             wild: None,
-            drops: HashMap::new(),
+            drops: HashMap::default(),
             quick: None,
         }
     }

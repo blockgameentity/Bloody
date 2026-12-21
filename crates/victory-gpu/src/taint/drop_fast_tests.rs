@@ -8,21 +8,21 @@ use super::hook_bench::{BOUND, SHAPE, fill};
 use super::quick::Quick;
 use super::*;
 
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0
     }
-    fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 }
 
 /// What the book and its summary say of a grid of spans in `frame`.
-fn probe(frame: u64, spans: &[(u64, u64)]) -> Vec<String> {
+pub(super) fn probe(frame: u64, spans: &[(u64, u64)]) -> Vec<String> {
     let mut out = Vec::new();
     let q = quick_summary();
     out.push(format!("no_draws={} any_for_draws={}", q.no_draws(frame), book_lock().any_for_draws(frame)));
@@ -39,12 +39,12 @@ fn probe(frame: u64, spans: &[(u64, u64)]) -> Vec<String> {
     out
 }
 
-fn counters() -> [u64; 3] {
+pub(super) fn counters() -> [u64; 3] {
     drop_fast::flush_local();
     [DROPPED.load(Relaxed), POLICY_DROPPED.load(Relaxed), RANGES.load(Relaxed)]
 }
 
-fn drops() -> std::collections::BTreeMap<String, u64> {
+pub(super) fn drops() -> std::collections::BTreeMap<String, u64> {
     book_lock().top_drops(1000).into_iter().collect()
 }
 

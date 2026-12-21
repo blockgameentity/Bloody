@@ -20,9 +20,14 @@ fn bufs_of(s: &Slim) -> Bufs {
 
 /// [`super::roots_of_each`], with the views of a root table's slots read in one go.
 pub(super) fn roots_of(list: usize, compute: bool) -> Roots {
-    let mut out = Roots::default();
+    roots_of_params(&crate::list::roots::parameters_in(list as crate::object::This, compute), compute)
+}
+
+/// [`roots_of`] over the root addresses `params` the caller already has (`parameters_in` of the list).
+pub(super) fn roots_of_params(params: &[(u32, u64)], compute: bool) -> Roots {
+    let mut out = pool_take();
     let mut slim: SmallVec<[Option<(Slim, Bufs)>; CHUNK]> = SmallVec::new();
-    for (slot, addr) in crate::list::roots::parameters_in(list as crate::object::This, compute) {
+    for &(slot, addr) in params {
         if addr < 0x10000 {
             continue;
         }
@@ -80,15 +85,26 @@ pub(super) fn roots_of(list: usize, compute: bool) -> Roots {
 
 /// [`super::extra_compute_uavs_each`], resolving the records of a table `CHUNK` at a time.
 pub(super) fn extra_compute_uavs(list: usize) -> Vec<(u64, u64)> {
+    extra_compute_uavs_params(&crate::list::roots::parameters_in(list as crate::object::This, true))
+}
+
+/// [`extra_compute_uavs`] over the root addresses `params` the caller already has.
+pub(super) fn extra_compute_uavs_params(params: &[(u32, u64)]) -> Vec<(u64, u64)> {
+    let count_first = crate::compute_hooks::EXTRA_COUNT_FIRST.on();
     let mut out = Vec::new();
     let mut slim: SmallVec<[Option<(Slim, Bufs)>; CHUNK]> = SmallVec::new();
-    for (_, addr) in crate::list::roots::parameters_in(list as crate::object::This, true) {
+    for &(_, addr) in params {
         if addr < 0x10000 {
+            continue;
+        }
+        // A table the title said holds 16 slots or fewer has nothing past slot 16 (`VICTORY_CH_EXTRA_COUNT_FIRST`: no readable-end probe for it).
+        let count = crate::list::count_at(addr);
+        if count_first && count.is_some_and(|n| n <= 16) {
             continue;
         }
         let Some(end) = crate::resource::readable_end(addr) else { continue };
         let mut max_slots = (end.saturating_sub(addr) / 32).min(256);
-        if let Some(n) = crate::list::count_at(addr) {
+        if let Some(n) = count {
             max_slots = max_slots.min(n);
         }
         if max_slots <= 16 {
@@ -130,6 +146,38 @@ pub(super) fn extra_compute_uavs(list: usize) -> Vec<(u64, u64)> {
     out
 }
 
+thread_local! {
+    /// Walk results this thread is done with, their vectors kept (`VICTORY_CH_ROOTS_POOL`).
+    static POOL: std::cell::RefCell<Vec<Roots>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Most walk results a thread keeps.
+const POOL_MAX: usize = 4;
+
+/// An empty [`Roots`], with the capacity of an earlier one when the pool has it.
+fn pool_take() -> Roots {
+    if crate::compute_hooks::ROOTS_POOL.on() {
+        if let Some(r) = POOL.with(|p| p.borrow_mut().pop()) {
+            return r;
+        }
+    }
+    Roots::default()
+}
+
+/// Gives `r` back: cleared, its vectors kept.
+pub(super) fn pool_give(mut r: Roots) {
+    if !crate::compute_hooks::ROOTS_POOL.on() {
+        return;
+    }
+    r.clear();
+    POOL.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.len() < POOL_MAX {
+            p.push(r);
+        }
+    });
+}
+
 /// What one dispatch hook asked of its list's tables, kept for the hook's later questions
 /// (`VICTORY_VIEW_BATCH=0`: each question walks again, as before).
 pub(super) struct Cache {
@@ -137,16 +185,20 @@ pub(super) struct Cache {
     keep: bool,
     roots: Option<Roots>,
     extra: Option<Vec<(u64, u64)>>,
+    /// The list's compute root addresses, read once for both walks (`VICTORY_CH_PARAMS_ONCE`).
+    params: Option<Vec<(u32, u64)>>,
 }
 
 impl Cache {
     pub(super) fn new(list: usize) -> Self {
-        Self { list, keep: enabled(), roots: None, extra: None }
+        Self { list, keep: enabled(), roots: None, extra: None, params: None }
     }
 
     pub(super) fn roots(&mut self) -> &Roots {
         if !self.keep || self.roots.is_none() {
-            self.roots = Some(super::roots(self.list));
+            let r = if self.once() { roots_of_params(self.params(), true) } else { super::roots(self.list) };
+            self.roots = Some(r);
+            crate::compute_phase::mark(crate::compute_phase::Phase::WalkRoots);
         }
         self.roots.as_ref().expect("just made")
     }
@@ -159,15 +211,37 @@ impl Cache {
 
     pub(super) fn extra(&mut self) -> &[(u64, u64)] {
         if !self.keep || self.extra.is_none() {
-            self.extra = Some(super::extra_compute_uavs(self.list));
+            let e = if self.once() { extra_compute_uavs_params(self.params()) } else { super::extra_compute_uavs(self.list) };
+            self.extra = Some(e);
+            crate::compute_phase::mark(crate::compute_phase::Phase::WalkExtra);
         }
         self.extra.as_deref().expect("just made")
     }
 
+    fn once(&self) -> bool {
+        self.keep && enabled() && crate::compute_hooks::PARAMS_ONCE.on()
+    }
+
+    fn params(&mut self) -> &[(u32, u64)] {
+        let list = self.list;
+        self.params.get_or_insert_with(|| crate::list::roots::parameters_in(list as crate::object::This, true))
+    }
+
     /// The tables may read differently now (tiles were demoted: the readable ends moved).
     pub(super) fn forget(&mut self) {
-        self.roots = None;
+        if let Some(r) = self.roots.take() {
+            pool_give(r);
+        }
         self.extra = None;
+        self.params = None;
+    }
+}
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        if let Some(r) = self.roots.take() {
+            pool_give(r);
+        }
     }
 }
 
@@ -186,12 +260,14 @@ thread_local! {
 /// Keeps the roots `tables` walked for the hint of this dispatch. A cache that was forgotten (the tiles
 /// were demoted and the tables may read differently) or never asked hands over nothing, and a handoff the
 /// hint did not take is replaced by the next dispatch's.
-pub(super) fn hand_off(list: usize, tables: Cache) {
+pub(super) fn hand_off(list: usize, mut tables: Cache) {
     if !tables.keep || !handoff_enabled() {
         return;
     }
-    let roots = tables.roots.map(|r| (list, r));
-    HANDOFF.with(|h| *h.borrow_mut() = roots);
+    let roots = tables.roots.take().map(|r| (list, r));
+    if let Some((_, old)) = HANDOFF.with(|h| std::mem::replace(&mut *h.borrow_mut(), roots)) {
+        pool_give(old);
+    }
 }
 
 /// The roots of the dispatch `on_dispatch` just walked for `list`, once; `None` for any other call.
