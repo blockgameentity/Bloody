@@ -559,3 +559,13 @@ predicted), `VICTORY_RAYBIN_COUNTER`. One warm (3,339 built, 0 refused, 226 s).
 - Useful even so: keep_whole fallback demotion 3.19 s over the run (w229 9.8 s), REG acquisitions in the ready
   lookup 5,656 for 15,477 tiles; hair solver 0.10-0.21 ms/bind (fast again). Largest stall class now
   `submit hooks execute blocked in __futex_wait` 14x 1.97 s (URGENT_FLUSH suspected, see stamp-stalls doc).
+
+## w231 (2026-12-21): `VICTORY_DEMOTE_REG_MERGE`
+
+- 120 s clean, no Xid. 11.4 fps, frame 89.4 ms, GPU 63.6 ms/frame, busy 71 %; host load 18-25 (user builds; other
+  processes 17 % of the P cores), job threads waited runnable 10.6 ms/frame.
+- **Stalls on the path 17.1 % (w229) -> 12.0 %**; `table_stamp in __futex_wait` 8x 1,953 ms -> 4x 460 ms.
+  Critical path 87.4 ms/frame (p50 76.2): job hooks 40.0 (table_stamp 13.6), job title 25.7, submit hooks 8.4.
+- keep_whole fallback demotions 707 (5.97 s); merged REG scopes 548; tiles demoted needing readback 8,726 vs clean
+  6,037; **261 of the 707 fallbacks were views demoted before** (`fallback_repeat_views`): a per-view quarantine
+  would remove up to 37 %.
