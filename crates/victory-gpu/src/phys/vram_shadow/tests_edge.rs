@@ -249,3 +249,70 @@ fn a_rejected_counter_rewrite_still_reports_the_changed_bytes() {
     assert_eq!((d.runs, d.bytes, d.equal), (120, 240, 0));
     assert_eq!(d.first, Some((0, "0102".into(), "unread".into())));
 }
+
+// ---- scratch ranges (`scratch.rs`): the caps of a range only a named GPU kernel writes ----
+
+/// `n` changed single bytes two apart in the head edge (`n` runs), one tick.
+fn scatter(w: &mut World, n: u64, value: u8) {
+    for i in 0..n {
+        w.cpu_write(S + 0x20 + 2 * i, &[value]);
+    }
+    w.tick();
+}
+
+#[test]
+fn w222_b_a_183_run_rewrite_goes_home_under_the_default_runs_and_is_adopted_under_the_scratch_runs() {
+    // `0x734e06d210`, 01:57:03.68: 183 runs, 232 bytes of the head edge.
+    let mut w = world();
+    scatter(&mut w, 183, 0x4d);
+    assert_eq!(w.demotions, vec![Cause::EdgeWrite]);
+    w.assert_coherent("default");
+
+    let mut w = world();
+    w.edge_limits = (super::scratch::EDGE_MAX as u32, super::scratch::RUNS_MAX);
+    scatter(&mut w, 183, 0x4d);
+    assert!(w.live() && w.demotions.is_empty());
+    assert_eq!(w.adopted, 1);
+    assert_eq!(w.gpu_read(S + 0x20, 1), vec![0x4d]);
+    assert_eq!(w.gpu_read(S + 0x20 + 2 * 182, 1), vec![0x4d]);
+    assert_eq!(w.gpu_read(S + 0x21, 1), w.truth[(S + 0x21 - BASE) as usize..][..1], "a byte that did not change keeps the shadow's truth");
+    w.assert_coherent("scratch");
+}
+
+#[test]
+fn w222_a_the_ninth_change_goes_home_at_the_default_cap_and_not_at_the_scratch_cap() {
+    // `0x734dab6a10`, 01:57:08.26: `adopted_before=8`.
+    let run = |limits: (u32, usize), changes: u8| {
+        let mut w = world();
+        w.edge_limits = limits;
+        for v in 0..changes {
+            w.cpu_write(S + 0x90, &[0x10 + v]);
+            w.tick();
+        }
+        w
+    };
+    let w = run((8, MAX_RUNS), 9);
+    assert_eq!(w.adopted, 8);
+    assert_eq!(w.demotions, vec![Cause::EdgeWrite]);
+    let mut w = run((super::scratch::EDGE_MAX as u32, super::scratch::RUNS_MAX), 100);
+    assert!(w.live() && w.demotions.is_empty());
+    assert_eq!(w.adopted, 100);
+    assert_eq!(w.gpu_read(S + 0x90, 1), vec![0x10 + 99]);
+    w.assert_coherent("scratch");
+}
+
+#[test]
+fn a_scratch_shadow_still_goes_home_on_a_cpu_touch_of_its_interior_and_past_its_caps() {
+    let mut w = world();
+    w.edge_limits = (3, 4);
+    scatter(&mut w, 4, 1);
+    assert!(w.live(), "4 runs are under the 4-run limit");
+    scatter(&mut w, 5, 2);
+    assert_eq!(w.demotions, vec![Cause::EdgeWrite], "5 runs are over it");
+
+    let mut w = world();
+    w.edge_limits = (super::scratch::EDGE_MAX as u32, super::scratch::RUNS_MAX);
+    w.cpu_read(S + 0x4000, 1);
+    assert!(!w.live(), "the trapped interior is untouched by the preset");
+    w.assert_coherent("interior");
+}
