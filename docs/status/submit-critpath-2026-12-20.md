@@ -486,3 +486,15 @@ predicted), `VICTORY_RAYBIN_COUNTER`. One warm (3,339 built, 0 refused, 226 s).
   3.20, light proxy 0.66 -> 2.03, HairOnly 0.68 -> 1.58) and `PS_LinearDepthOpaque` 1.30 -> 1.76 ms/frame
   (now writes depth). A broad slowdown, not one kernel: the pass dump, the scene (night cutscene) or GPU contention.
   `fa264909` 4.06 ms/frame (shadow banned; fixed by `VICTORY_SHADOW_SCRATCH`, merged after this run).
+
+## w224 (2026-12-21): `VICTORY_SHADOW_SCRATCH`, plain (no dump)
+
+- 120 s clean, no Xid, `orphan.*` 0. **10.0 fps, frame 106.0 ms, GPU 66.3 ms/frame, busy 62 % (CPU-bound)**;
+  top CPU `bind_placed` 63.9 ms/frame (texture 45.8 of it), critical path 99.4 ms/frame (w221 76.5): job hooks 38.0,
+  job title 25.4 (21.2), GPU-wait 21.7 (10.6). Host load 23-30 (as w221), job threads waited runnable 8.6 ms/frame (5.1).
+- **`fa264909` unchanged at ~4.1 ms/bind** in every 5 s window after the first: both 5.99 MB shadows were created
+  (`scratch.shadows` 2, never sent home or banned) but the dispatch stopped using them after one window
+  (1.87 ms/bind). Being looked at.
+- w223/w224 are both ~25 % slower than w221 on the title's own code and on nearly every GPU kernel at once; at idle the
+  card shows 28 % utilisation from another process (`test_screen_source`, a user project) and its desktop apps, so part
+  of it is likely the machine. Not settled: no A/B run (goal rule).
