@@ -510,3 +510,14 @@ predicted), `VICTORY_RAYBIN_COUNTER`. One warm (3,339 built, 0 refused, 226 s).
   11.0 ms/frame; title's own code 37.8 ms/frame on the path (w221 21.2). Top CPU `bind_placed` 111 ms/frame
   (texture 72). Not a measurement of our changes.
 - Top GPU: Checkerboard_NoHair 4.66, Gather16 2.21, ActivateRays 2.09, LinearDepth pre-pass 1.85, HairOnly 1.48.
+
+## w226 (2026-12-21): `VICTORY_LICM_VARS=auto`
+
+- 120 s clean, no Xid. **11.0 fps, frame 95.4 ms, GPU 72.1 ms/frame, busy 76 %**; host load 11-14 (quieter than
+  w223-w225). Critical path 90.4 ms/frame: job hooks 37.3 (table_stamp 13.5), job title 28.6, GPU-wait 12.8.
+- Light clusters `fa264909` stay at ~0.11 ms/bind from the third window on.
+- Gather16 `e93df671` 1.72 ms/frame (offline SASS -7 %, local spill 112 -> 80 B with `auto`).
+- **New: the strand-hair solver is 25x slower per dispatch** (`4105abc0` SolvePerVertConstraint 0.10-0.15 ->
+  1.25..5.2 ms/bind, growing over the first 30 s; `4411bf2b` 1.86, `aae719f5` 0.70): 11 ms/frame, the top GPU cost.
+  Their SPIR-V is byte-identical to w225's and no runtime code changed between the runs: run-time state, not the
+  translator. Being traced; the next load logs their placement (`VICTORY_PLACEMENT_KERNELS` += 4105abc0,4411bf2b,aae719f5).
