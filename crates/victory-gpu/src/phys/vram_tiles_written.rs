@@ -165,6 +165,20 @@ fn pages_of(start: u64, len: u64) -> (u64, u64) {
     (start / GRANULE, start.saturating_add(len.max(1) - 1) / GRANULE)
 }
 
+/// Tests: the marked pages (sorted) and the mark / skip / demote counters; `reset` empties them first.
+#[cfg(test)]
+pub(crate) fn test_state(reset: bool) -> (Vec<u64>, [u64; 3]) {
+    if reset {
+        *PAGES.write() = None;
+        for c in [&MARKED, &SKIPPED, &DEMOTED] {
+            c.store(0, Relaxed);
+        }
+    }
+    let mut pages: Vec<u64> = PAGES.read().as_ref().map(|s| s.iter().copied().collect()).unwrap_or_default();
+    pages.sort_unstable();
+    (pages, [MARKED.load(Relaxed), SKIPPED.load(Relaxed), DEMOTED.load(Relaxed)])
+}
+
 /// Whether a GPU command was recorded writing the page at `va` (`tracking` on).
 pub(super) fn marked(va: u64) -> bool {
     PAGES.read().as_ref().is_some_and(|s| s.contains(&(va / GRANULE)))

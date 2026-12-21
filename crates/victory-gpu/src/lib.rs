@@ -88,6 +88,8 @@ pub(crate) mod shader_traits;
 pub(crate) mod indirect_audit;
 mod args_log;
 mod taint;
+mod compute_phase;
+mod compute_hooks;
 mod placement;
 mod placement_np;
 mod placement_defer;

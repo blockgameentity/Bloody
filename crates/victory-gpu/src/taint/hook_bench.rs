@@ -16,7 +16,7 @@ static ARENA_AT: AtomicU64 = AtomicU64::new(0);
 /// 0 = lists bind nothing, 1 = a compute pipeline skipped by policy, 2 = one still compiling (dispatches dropped).
 pub(super) static BOUND: AtomicU64 = AtomicU64::new(0);
 /// Set while a bench takes its own rounds: `run` prints nothing.
-static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(super) static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn probe(a: u64) -> crate::maps::Probe {
     let hi = ARENA_HI.load(Relaxed);
@@ -27,7 +27,15 @@ fn probe(a: u64) -> crate::maps::Probe {
 fn arena_alloc(bytes: u64) -> u64 {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        let mem: &'static mut [u8] = Box::leak(vec![0u8; 64 << 20].into_boxed_slice());
+        // Below 2^40 where the title's own heap is, so `table_fill`'s count words (40-bit tables) can name these tables.
+        // SAFETY: an anonymous private mapping at a hint; the kernel picks another place when the hint is taken.
+        let at = unsafe { libc::mmap(0x40_0000_0000usize as *mut _, 64 << 20, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+        let mem: &'static mut [u8] = if at == libc::MAP_FAILED {
+            Box::leak(vec![0u8; 64 << 20].into_boxed_slice())
+        } else {
+            // SAFETY: 64 MiB just mapped, never unmapped.
+            unsafe { std::slice::from_raw_parts_mut(at.cast(), 64 << 20) }
+        };
         let lo = (mem.as_mut_ptr() as u64 + 4095) & !4095;
         ARENA_LO.store(lo, Relaxed);
         ARENA_AT.store(lo, Relaxed);
@@ -62,7 +70,7 @@ pub(super) fn fill(list: usize, sizes: &[usize], generation: u64, buffers: &[usi
 
 /// Calls of `f` per thread, the variants of the tables each call sees, in what order.
 #[derive(Clone, Copy)]
-enum Mix {
+pub(super) enum Mix {
     /// One table content: every call repeats the last.
     Hit,
     /// Eight contents in turn.
@@ -71,7 +79,7 @@ enum Mix {
     Fresh,
 }
 
-fn variants(mix: Mix) -> u64 {
+pub(super) fn variants(mix: Mix) -> u64 {
     match mix {
         Mix::Hit => 1,
         Mix::Rotate => 8,
@@ -79,7 +87,7 @@ fn variants(mix: Mix) -> u64 {
     }
 }
 
-fn run(name: &str, threads: usize, mix: Mix, sizes: &'static [usize], f: fn(usize)) -> f64 {
+pub(super) fn run(name: &str, threads: usize, mix: Mix, sizes: &'static [usize], f: fn(usize)) -> f64 {
     const N: u32 = 50_000;
     ARENA_AT.store(ARENA_LO.load(Relaxed).max(1), Relaxed); // the previous run's tables are gone
     let handles: Vec<_> = (0..threads)
@@ -103,6 +111,7 @@ fn run(name: &str, threads: usize, mix: Mix, sizes: &'static [usize], f: fn(usiz
                     f(lists[n % lists.len()]);
                 }
                 let d = t.elapsed();
+                crate::compute_phase::flush_local();
                 for &list in &lists {
                     crate::list::roots::clear_list(list as crate::object::This);
                 }
