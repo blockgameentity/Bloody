@@ -119,6 +119,7 @@ pub(super) fn ensure_span(address: u64, byte_size: u64) {
 /// Sleeps on a tile another thread is making (`Ready`), the time counted when a `keep_whole` thread does it.
 fn wait_pending(t: &TileState) {
     let clock = std::time::Instant::now();
+    let _span = crate::critspan::WAIT_TILE_READY.span();
     let _ = t.ready.wait();
     if super::kw::job() {
         super::kw::note(&super::kw::PENDING_WAITS, &super::kw::PENDING_WAIT_US, clock);

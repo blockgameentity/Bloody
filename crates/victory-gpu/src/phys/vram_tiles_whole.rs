@@ -115,6 +115,7 @@ fn make_whole(start: u64, len: u64) {
     let clock = std::time::Instant::now();
     let hold = if cause::hold_enabled() {
         let cause = cause::of_view(start, len);
+        note_cause(cause, start, len);
         MIXED_HELD.fetch_add(u64::from(cause != cause::Cause::Other), Relaxed);
         cause::hold_until(cause, crate::frame::current())
     } else {
@@ -126,4 +127,45 @@ fn make_whole(start: u64, len: u64) {
     kw::FALLBACK_DEMOTE_TILES.fetch_add(tiles as u64, Relaxed);
     kw::FALLBACK_DEMOTE.fetch_add(1, Relaxed);
     kw::FALLBACK_DEMOTE_US.fetch_add(clock.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// Views this process demoted through the fallback, as 63-bit hashes in a direct-mapped table: a second demotion of the same
+/// `(start, len)` is a repeat (`keep_whole.fallback_repeat_views`). A diagnostic for a "mixed view memory" (w229 had none: only
+/// 24 of 621 fallbacks were logged, 1 of them a repeat): it names how many of the next load's fallbacks a per-view hold could remove.
+const SEEN_SLOTS: usize = 4096;
+static SEEN: [AtomicU64; SEEN_SLOTS] = [const { AtomicU64::new(0) }; SEEN_SLOTS];
+
+fn view_hash(start: u64, len: u64) -> u64 {
+    (start.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ len.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)).rotate_left(29) | 1
+}
+
+/// Counts the cause of a fallback demotion and whether this view was demoted before.
+fn note_cause(cause: cause::Cause, start: u64, len: u64) {
+    let cell = match cause {
+        cause::Cause::Until(_) => &kw::FALLBACK_CAUSE_UNTIL,
+        cause::Cause::Permanent => &kw::FALLBACK_CAUSE_PERMANENT,
+        cause::Cause::Other => &kw::FALLBACK_CAUSE_OTHER,
+    };
+    cell.fetch_add(1, Relaxed);
+    let h = view_hash(start, len);
+    if SEEN[(h >> 20) as usize % SEEN_SLOTS].swap(h, Relaxed) == h {
+        kw::FALLBACK_REPEAT_VIEWS.fetch_add(1, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_view_demoted_twice_is_a_repeat_and_a_new_one_is_not() {
+        let before = kw::FALLBACK_REPEAT_VIEWS.load(Relaxed);
+        let (s, l) = (0x7e11_0000_0000u64, 460_800u64);
+        note_cause(cause::Cause::Permanent, s, l);
+        assert_eq!(kw::FALLBACK_REPEAT_VIEWS.load(Relaxed), before, "the first time is not a repeat");
+        note_cause(cause::Cause::Until(10), s, l);
+        assert_eq!(kw::FALLBACK_REPEAT_VIEWS.load(Relaxed), before + 1);
+        note_cause(cause::Cause::Other, s + 0x1000, l);
+        assert_eq!(kw::FALLBACK_REPEAT_VIEWS.load(Relaxed), before + 1, "another start is another view");
+    }
 }

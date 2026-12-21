@@ -63,6 +63,11 @@ cells!(
     FALLBACK_CAUSE_US, FALLBACK_DEMOTE_TILES, DEMOTE_READY_US, DEMOTE_GATE_US, DEMOTE_GPU_US, DEMOTE_READBACK_US,
     // `REG` scopes the ready lookups of `demote_*` took, and keys one scope answered (`VICTORY_DEMOTE_READY_BATCH`).
     DEMOTE_READY_LOCKS, DEMOTE_READY_BATCHED,
+    // `REG` scopes of the demotion path, validation scopes kept for the demoting scope, tiles answered from the caller's lookup, and the
+    // tiles of a demotion that needed the GPU's bytes against clean copies (`VICTORY_DEMOTE_REG_MERGE`, `vram_tiles_demote_reg.rs`).
+    DEMOTE_REG_SCOPES, DEMOTE_REG_MERGED, DEMOTE_HINTED, DEMOTE_TILES_READBACK, DEMOTE_TILES_CLEAN,
+    // Why the fallback demoted: the cause of the view's uncovered pages (`cause::of_view`), whether it was a view this process demoted before.
+    FALLBACK_CAUSE_UNTIL, FALLBACK_CAUSE_PERMANENT, FALLBACK_CAUSE_OTHER, FALLBACK_REPEAT_VIEWS,
 );
 
 /// Whether the calling thread is inside `keep_whole` (a job thread, not the worker, the finisher or a fault server).
@@ -71,13 +76,20 @@ pub(super) fn job() -> bool {
 }
 
 /// A timed stretch of a `keep_whole` thread, added to `cell` (microseconds) on drop. Free on every other thread.
+/// [`timed_in`] also holds a critical-path span of that name (any thread; nothing while the recorder is off).
 pub(super) struct Timed {
     t: Option<Instant>,
     cell: &'static AtomicU64,
+    _span: Option<victory_core::critpath::SpanGuard>,
 }
 
 pub(super) fn timed(cell: &'static AtomicU64) -> Timed {
-    Timed { t: job().then(Instant::now), cell }
+    Timed { t: job().then(Instant::now), cell, _span: None }
+}
+
+/// [`timed`] inside a `wait.*` span of `fam`.
+pub(super) fn timed_in(cell: &'static AtomicU64, fam: &crate::critspan::Fam) -> Timed {
+    Timed { t: job().then(Instant::now), cell, _span: Some(fam.span()) }
 }
 
 impl Drop for Timed {
@@ -275,7 +287,9 @@ impl AsyncScope {
         }
         let t = Instant::now();
         let readies: Vec<&super::super::vram_ready::Ready> = tiles.iter().map(|t| &t.ready).collect();
+        let span = readies.iter().any(|r| r.is_pending()).then(|| crate::critspan::WAIT_TILE_READY.span());
         let waited = settle(&readies, || drop(super::REG.lock()));
+        drop(span);
         ASYNC_TILES.fetch_add(tiles.len() as u64, Relaxed);
         if waited {
             note(&ASYNC_WAITS, &ASYNC_WAIT_US, t);
@@ -313,6 +327,10 @@ pub(crate) fn push(out: &mut Vec<(String, u64)>) {
         ("demote_ready_us", &DEMOTE_READY_US), ("demote_gate_us", &DEMOTE_GATE_US),
         ("demote_gpu_us", &DEMOTE_GPU_US), ("demote_readback_us", &DEMOTE_READBACK_US),
         ("demote_ready_locks", &DEMOTE_READY_LOCKS), ("demote_ready_batched", &DEMOTE_READY_BATCHED),
+        ("demote_reg_scopes", &DEMOTE_REG_SCOPES), ("demote_reg_merged", &DEMOTE_REG_MERGED), ("demote_hinted", &DEMOTE_HINTED),
+        ("demote_tiles_readback", &DEMOTE_TILES_READBACK), ("demote_tiles_clean", &DEMOTE_TILES_CLEAN),
+        ("fallback_cause_until", &FALLBACK_CAUSE_UNTIL), ("fallback_cause_permanent", &FALLBACK_CAUSE_PERMANENT),
+        ("fallback_cause_other", &FALLBACK_CAUSE_OTHER), ("fallback_repeat_views", &FALLBACK_REPEAT_VIEWS),
         ("pace_owed_us", &PACE_OWED_US), ("pace_paid_us", &PACE_PAID_US), ("pace_skipped_us", &PACE_SKIPPED_US),
     ] {
         out.push((format!("vram_tiles.keep_whole.{name}"), cell.load(Relaxed)));

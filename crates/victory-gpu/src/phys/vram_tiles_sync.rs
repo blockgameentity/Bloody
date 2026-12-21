@@ -399,13 +399,25 @@ pub(super) fn demote_mixed_range(start: u64, len: u64, hold: Option<u64>) -> usi
     if fast::fast_enabled() {
         fast::bump_skip_epoch();
     }
-    let live_keys = REG.lock().live_keys_in_va_range(start, len);
+    // The tiles are cloned in the same scope as the key lookup: the batched demotion answers its tile lookups from them instead
+    // of taking `REG` again (`VICTORY_DEMOTE_REG_MERGE`, `vram_tiles_demote_reg.rs`).
+    let (live_keys, hint) = {
+        let reg = REG.lock();
+        super::demote::count_reg_scope();
+        let keys = reg.live_keys_in_va_range(start, len);
+        let hint = if super::demote::merge_enabled() {
+            super::demote::sorted_hint(keys.iter().filter_map(|&k| reg.get(k).map(|e| (k, e.tile.clone()))).collect())
+        } else {
+            Vec::new()
+        };
+        (keys, hint)
+    };
     let policy = match hold {
         Some(until) if fast::fast_enabled() => DemotePolicy::MixedHold(until),
         _ if fast::fast_enabled() => DemotePolicy::MixedCooldown,
         _ => DemotePolicy::NoBan,
     };
-    demote_keys_batch(&live_keys, policy)
+    super::demote::demote_keys_batch_hinted(&live_keys, &hint, policy)
 }
 
 pub(super) fn evict_writable_keys(keys: &[PageKey]) -> usize {
