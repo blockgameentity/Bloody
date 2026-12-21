@@ -147,8 +147,20 @@ pub(crate) const DEFAULT_REGS: usize = 96;
 /// (`VICTORY_LICM_REGS=off`). Unset: [`DEFAULT_REGS`]; `=<n>`: `n`. `=exact` / `=exact:<n>` /
 /// `=exact:off` take the same caps with the exact dword accounting ([`exact`]).
 pub(crate) fn regs() -> Option<usize> {
-    parse_regs(std::env::var("VICTORY_LICM_REGS").ok().as_deref()).0
+    let v = std::env::var("VICTORY_LICM_REGS").ok();
+    let cap = parse_regs(v.as_deref()).0;
+    // `VICTORY_LICM_VARS=1` counts the register file's dwords too, which the default of 96 was not
+    // tuned for: with the cap unset, it is [`VARS_REGS`].
+    if cap == Some(DEFAULT_REGS) && v.as_deref().is_none_or(|s| s.is_empty() || s == "exact") && super::licm_vars::enabled() {
+        return Some(VARS_REGS);
+    }
+    cap
 }
+
+/// The cap when `VICTORY_LICM_VARS=1` counts register-file variables ([`super::licm_vars`]): on the 305 hot
+/// compute programs of 1,500-9,000 native instructions 128 lowers the estimated peak of 75 and raises one
+/// (-973 dwords); 96 would also unhoist `CS_Prop_BatchNoCull` (152 -> 1,822 global loads).
+pub(crate) const VARS_REGS: usize = 128;
 
 /// Whether `VICTORY_LICM_REGS=exact...` is set: a value is priced in the dwords of its type
 /// ([`Uses::typed`]), statements' operands count as reads in the loop's estimate

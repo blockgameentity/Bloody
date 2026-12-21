@@ -95,3 +95,18 @@ fn the_cap_stops_the_hoist_at_the_dwords_it_allows() {
     assert_eq!(hoisted("2"), 2, "two dwords of room: two calls move");
     assert_eq!(hoisted("0"), 0, "no room: every resolve stays in the loop");
 }
+
+/// [`hoisted`] under `VICTORY_LICM_VARS=vars`.
+fn hoisted_with_vars(cap: &str, vars: &str) -> usize {
+    // SAFETY: as in `hoisted`.
+    unsafe { std::env::set_var("VICTORY_LICM_VARS", vars) };
+    hoisted(cap)
+}
+
+#[test]
+fn the_cap_counts_the_register_file_variables_live_into_the_loop() {
+    // The loop reads three variables set before it: three dwords of register-file state stay live.
+    assert_eq!(hoisted_with_vars("3", "0"), 3, "off: the cap sees no variable, three dwords of room");
+    assert_eq!(hoisted_with_vars("3", "1"), 0, "on: the state alone reaches the cap, nothing may join it");
+    assert_eq!(hoisted_with_vars("5", "1"), 3, "on: a hoist that replaces a variable read costs the state nothing");
+}

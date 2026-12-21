@@ -125,6 +125,8 @@ const KEYED: &[&str] = &[
     "VICTORY_LICM_DEDUP",
     // `<n>`: a resolve class whose in-loop sites weigh less than `n` stays in the loop (`emitter/licm_budget.rs`).
     "VICTORY_LICM_MIN_SITES",
+    // `1`: the register cap of the hoist also counts the register-file variables live into a loop (`emitter/licm_vars.rs`).
+    "VICTORY_LICM_VARS",
     // `0`: a helper call whose result nothing reads is kept (`emitter/dead_calls.rs`).
     "VICTORY_DEAD_CALLS",
     // `0`: the guard snapshot stays when no instruction reads it (`emitter/private_dead.rs`).
