@@ -112,6 +112,14 @@ fams! {
     WAIT_TEX_CLAIM = "wait.tex_claim";
     /// A joiner waiting for the leader of the same import (`import_dedup`).
     WAIT_IMPORT_JOIN = "wait.import_join";
+    /// A `keep_whole` demotion waiting for a tile's gate (another thread is uploading, finishing or faulting it).
+    WAIT_TILE_GATE = "wait.tile_gate";
+    /// A thread sleeping on a tile another thread is still making (`vram_ready::Ready`): `ensure_span`, a demotion, an async batch's settle.
+    WAIT_TILE_READY = "wait.tile_ready";
+    /// A demotion waiting for the GPU writers of the tiles it must read back (`wait_for_tiles`).
+    WAIT_TILE_GPU = "wait.tile_gpu";
+    /// A demotion's tile readback: copy submission, fence and the write into the memfd.
+    WAIT_TILE_READBACK = "wait.tile_readback";
     // Locks not behind a `LockStat`.
     LOCK_RECORDER = "lock.recorder";
 }

@@ -27,6 +27,24 @@ use super::readback::{self, readback_tiles_to_fd};
 use super::sync::readback_tile_to_fd;
 use super::{DEMOTED, POOL, READBACK_BYTES, REG, TileLease, TileState, fast, kw, publish_prot};
 
+#[path = "vram_tiles_demote_reg.rs"]
+mod reg_merge;
+
+/// `VICTORY_DEMOTE_REG_MERGE` (default on): see `vram_tiles_demote_reg.rs`.
+pub(super) fn merge_enabled() -> bool {
+    reg_merge::enabled()
+}
+
+/// One `REG` scope of the demotion path, for `demote_reg_scopes`.
+pub(super) fn count_reg_scope() {
+    reg_merge::count_scope();
+}
+
+/// A hint for [`demote_keys_batch_hinted`]: tiles cloned under the caller's own `REG` scope.
+pub(super) fn sorted_hint(hint: Vec<(PageKey, Arc<TileState>)>) -> Vec<(PageKey, Arc<TileState>)> {
+    reg_merge::sorted(hint)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DemotePolicy {
     NoBan,
@@ -94,12 +112,17 @@ fn demote_entry(
 }
 
 pub(super) fn demote_keys_batch(keys: &[PageKey], policy: DemotePolicy) -> usize {
+    demote_keys_batch_hinted(keys, &[], policy)
+}
+
+/// [`demote_keys_batch`] with the tiles of `keys` the caller already cloned out of `REG` (`hint`, sorted by key: [`reg_merge::sorted`]).
+pub(super) fn demote_keys_batch_hinted(keys: &[PageKey], hint: &[(PageKey, Arc<TileState>)], policy: DemotePolicy) -> usize {
     let _tag = super::reglock::tag(super::reglock::Site::Demote);
     if keys.is_empty() {
         return 0;
     }
     if readback::batching() && keys.len() > 1 {
-        return demote_keys_fast(keys, policy);
+        return demote_keys_fast(keys, hint, policy);
     }
     demote_keys_each(keys, policy)
 }
@@ -131,9 +154,11 @@ struct DemoteBatch {
 /// The tile of `key`, once it is ready; `None` when the key is gone.
 fn ready_tile(key: PageKey) -> Option<Arc<TileState>> {
     loop {
+        reg_merge::count_scope();
         kw::DEMOTE_READY_LOCKS.fetch_add(1, Relaxed);
         let t = REG.lock().get(key)?.tile.clone();
         if t.ready.is_pending() {
+            let _span = crate::critspan::WAIT_TILE_READY.span();
             let _ = t.ready.wait();
             continue;
         }
@@ -168,10 +193,30 @@ fn ready_many<T>(
 }
 
 /// The ready tiles of `keys` (`None` = gone) with one `REG` scope for the lookup.
-fn ready_tiles(keys: &[PageKey]) -> Vec<Option<Arc<TileState>>> {
+fn ready_tiles(keys: &[PageKey], hint: &[(PageKey, Arc<TileState>)]) -> Vec<Option<Arc<TileState>>> {
     if !ready_batch() || keys.len() < 2 {
         return keys.iter().map(|&k| ready_tile(k)).collect();
     }
+    if !hint.is_empty() && reg_merge::enabled() {
+        // The caller cloned these tiles under its own `REG` scope: only the keys it does not have take one more.
+        let (mut found, missing) = reg_merge::from_hint(keys, hint);
+        kw::DEMOTE_HINTED.fetch_add((keys.len() - missing.len()) as u64, Relaxed);
+        if !missing.is_empty() {
+            kw::DEMOTE_READY_LOCKS.fetch_add(1, Relaxed);
+            reg_merge::count_scope();
+            let reg = REG.lock();
+            for &i in &missing {
+                found[i] = reg.get(keys[i]).map(|e| e.tile.clone());
+            }
+        }
+        for (slot, &key) in found.iter_mut().zip(keys) {
+            if slot.as_ref().is_some_and(|t| t.ready.is_pending()) {
+                *slot = ready_tile(key);
+            }
+        }
+        return found;
+    }
+    reg_merge::count_scope();
     kw::DEMOTE_READY_LOCKS.fetch_add(1, Relaxed);
     kw::DEMOTE_READY_BATCHED.fetch_add(keys.len() as u64, Relaxed);
     ready_many(
@@ -193,7 +238,7 @@ fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch
     drop(ready);
 
     let gating = kw::timed(&kw::DEMOTE_GATE_US);
-    let _gate = tile.gate.lock();
+    let _gate = lock_gate(&tile);
     drop(gating);
     // Keep ownership, protections and the lease intact until every byte is
     // restored. A concurrent remap can change the alias set during the wait.
@@ -207,12 +252,12 @@ fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch
         if !restored && must_readback(policy, &tile, e) {
             drop(reg);
             if !batch.waited || super::super::vram_tiles_wait::mode() != super::super::vram_tiles_wait::Mode::Off {
-                let gpu = kw::timed(&kw::DEMOTE_GPU_US);
+                let gpu = kw::timed_in(&kw::DEMOTE_GPU_US, &crate::critspan::WAIT_TILE_GPU);
                 super::sync::wait_for_tiles(&[(key, &tile)]);
                 drop(gpu);
                 batch.waited = true;
             }
-            let reading = kw::timed(&kw::DEMOTE_READBACK_US);
+            let reading = kw::timed_in(&kw::DEMOTE_READBACK_US, &crate::critspan::WAIT_TILE_READBACK);
             let read = readback_tile_to_fd(key, &tile);
             drop(reading);
             match read {
@@ -260,6 +305,15 @@ fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch
     true
 }
 
+/// The gate of `tile`; a wait for another thread's hold (an upload, a finish, a fault) is a `wait.tile_gate` span.
+fn lock_gate(tile: &TileState) -> parking_lot::MutexGuard<'_, ()> {
+    if let Some(guard) = tile.gate.try_lock() {
+        return guard;
+    }
+    let _span = crate::critspan::WAIT_TILE_GATE.span();
+    tile.gate.lock()
+}
+
 /// A single-tile demotion (the CPU fault path) retires its alias ranges in one call to
 /// `heap_roots::on_imports_retired` (one stamp-memo generation bump and one index pass for all of them) instead of one
 /// `on_import_retired` per range (`VICTORY_FAULT_RETIRE_ONCE`, default on, `=0` = per range, the behaviour before
@@ -275,7 +329,7 @@ const GATED: usize = 4 * READBACK_BATCH;
 
 /// Demotes `keys` (the result counts keys demoted or already gone, like the per-tile path) in groups
 /// of [`GATED`] tiles: each group is read back and demoted under one hold of its gates.
-fn demote_keys_fast(keys: &[PageKey], policy: DemotePolicy) -> usize {
+fn demote_keys_fast(keys: &[PageKey], hint: &[(PageKey, Arc<TileState>)], policy: DemotePolicy) -> usize {
     let mut keys = keys.to_vec();
     // One order for every batch thread: gates are taken in key order.
     keys.sort_unstable();
@@ -284,7 +338,7 @@ fn demote_keys_fast(keys: &[PageKey], policy: DemotePolicy) -> usize {
     let mut retired: Vec<(u64, u64)> = Vec::new();
     let mut waited = false;
     for group in keys.chunks(GATED) {
-        done += demote_group(group, policy, &mut waited, &mut retired);
+        done += demote_group(group, hint, policy, &mut waited, &mut retired);
     }
     if !retired.is_empty() {
         crate::list::heap_roots::on_imports_retired(&retired);
@@ -294,6 +348,7 @@ fn demote_keys_fast(keys: &[PageKey], policy: DemotePolicy) -> usize {
 
 fn demote_group(
     group: &[PageKey],
+    hint: &[(PageKey, Arc<TileState>)],
     policy: DemotePolicy,
     waited: &mut bool,
     retired: &mut Vec<(u64, u64)>,
@@ -302,7 +357,7 @@ fn demote_group(
     let mut done = 0usize;
     let mut tiles: Vec<(PageKey, Arc<TileState>)> = Vec::with_capacity(group.len());
     let ready = kw::timed(&kw::DEMOTE_READY_US);
-    for (&key, found) in group.iter().zip(ready_tiles(group)) {
+    for (&key, found) in group.iter().zip(ready_tiles(group, hint)) {
         match found {
             Some(t) => tiles.push((key, t)),
             None => done += 1,
@@ -310,14 +365,17 @@ fn demote_group(
     }
     drop(ready);
     let gating = kw::timed(&kw::DEMOTE_GATE_US);
-    let _gates: Vec<_> = tiles.iter().map(|(_, t)| t.gate.lock()).collect();
+    let _gates: Vec<_> = tiles.iter().map(|(_, t)| lock_gate(t)).collect();
     drop(gating);
 
     // What needs the GPU's bytes; a tile gone or dead meanwhile is done.
     let mut live: Vec<(PageKey, &Arc<TileState>)> = Vec::with_capacity(tiles.len());
     let mut read_idx: Vec<usize> = Vec::new();
+    // One guard for the validation and, when nothing needs the GPU's bytes, the demoting scope too (`vram_tiles_demote_reg.rs`).
+    let mut held = Some(REG.lock());
+    reg_merge::count_scope();
     {
-        let reg = REG.lock();
+        let reg = held.as_ref().expect("just taken");
         for (key, tile) in &tiles {
             match reg.get(*key) {
                 Some(e) if Arc::ptr_eq(tile, &e.tile) && !tile.dead.load(SeqCst) => {
@@ -330,17 +388,22 @@ fn demote_group(
             }
         }
     }
+    kw::DEMOTE_TILES_READBACK.fetch_add(read_idx.len() as u64, Relaxed);
+    kw::DEMOTE_TILES_CLEAN.fetch_add((live.len() - read_idx.len()) as u64, Relaxed);
+    if !reg_merge::keep_guard(reg_merge::enabled(), read_idx.len()) {
+        held = None;
+    }
     let mut read_ok = vec![false; live.len()];
     if !read_idx.is_empty() {
         if !*waited || super::super::vram_tiles_wait::mode() != super::super::vram_tiles_wait::Mode::Off {
             let wait: Vec<(PageKey, &Arc<TileState>)> = read_idx.iter().map(|&i| (live[i].0, live[i].1)).collect();
-            let gpu = kw::timed(&kw::DEMOTE_GPU_US);
+            let gpu = kw::timed_in(&kw::DEMOTE_GPU_US, &crate::critspan::WAIT_TILE_GPU);
             super::sync::wait_for_tiles(&wait);
             drop(gpu);
             *waited = true;
         }
         let items: Vec<(PageKey, &TileState)> = read_idx.iter().map(|&i| (live[i].0, &**live[i].1)).collect();
-        let reading = kw::timed(&kw::DEMOTE_READBACK_US);
+        let reading = kw::timed_in(&kw::DEMOTE_READBACK_US, &crate::critspan::WAIT_TILE_READBACK);
         let results = readback_tiles_to_fd(&items);
         drop(reading);
         for (&i, res) in read_idx.iter().zip(results) {
@@ -360,7 +423,16 @@ fn demote_group(
     let mut gone: Vec<(&Arc<TileState>, Vec<u64>)> = Vec::new();
     let mut aliases_all: Vec<u64> = Vec::new();
     {
-        let mut reg = REG.lock();
+        let mut reg = match held.take() {
+            Some(guard) => {
+                kw::DEMOTE_REG_MERGED.fetch_add(1, Relaxed);
+                guard
+            }
+            None => {
+                reg_merge::count_scope();
+                REG.lock()
+            }
+        };
         let mut was_read = vec![false; live.len()];
         for &i in &read_idx {
             was_read[i] = true;

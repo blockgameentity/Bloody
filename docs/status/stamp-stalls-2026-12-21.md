@@ -66,3 +66,67 @@ a pending tile is looked up again alone and a vanished key is `None`; one answer
 - `perf crit` stalls: `table_stamp in __futex_wait` count and the worst frame.
 - Next candidates, not done: `wait.*` critspans around the tile gate, `ready.wait`, `wait_for_tiles` and `URGENT_FLUSH` to name the
   remaining 7 s; a per-range guard so `unprotect` can leave `REG`; splitting `demote_group`'s gate hold across smaller groups.
+
+## Synchronous demotion on the job thread: options evaluated, `VICTORY_DEMOTE_REG_MERGE` (2026-12-21, CPU-proved only)
+
+Read from w229's `counters-1-1.json`, `run-1-1.log`, `profile-guest-{19,23,24,25}.folded`; nothing here is a measurement of the change.
+
+### What the 621 fallbacks are
+
+- [proved] 24 of 24 logged `keep_whole cooling mixed view` lines say `why="cooling"` and, in the ones checked, `first_gap` is the **last 64 KiB page of the view**
+  (`0x7345d86000 + 307200` ends inside page `0x7345dd0000`; likewise `0x7345d3b000`/`0x7345d80000`, `0x7345cf0000`/`0x7345d30000`): the packed tail
+  of a view shares its page with the next allocation, which the CPU writes. This is the seam case of `vram_tiles_seam.rs` / `vram_tiles_hostbind.rs`
+  (both off by default: `SEAM_WT` stalled in w103, hostbind failed on this driver, G15).
+- [proved] 527 of 621 (85 %) had a known cause (`mixed_held`), 94 had none (`Other`). The counters do not split `Until` from `Permanent`; they do now (below).
+- [proved] Of the run's 21.5k demotions 16.6k (77 %) are collateral of a mixed view (`demoted_by.mixed` 9,933 + `mixed_hold` 6,678), 4.4k CPU faults. The tiles were
+  promoted (48.2k promoted, 12k batches, `upload_wall` 12.2 s) and then taken back: that is the waste, not only the demotion.
+- [proved] Where the 9.83 s goes: `demote_gate_us` 3.22, `demote_readback_us` 3.66, `demote_ready_us` 1.19, `demote_gpu_us` 1.0, cause 0.18, rest 0.6. The profiles
+  of guest-23/24/25 put most samples in `demote_mixed_range -> lock -> syscall` (a `REG` or gate futex, frames are scan-derived): `reg.demote` waited
+  **2,441 times for 6.6 s** (mean 2.7 ms, max 91 ms) and the promoter held `REG` **9.07 s in 38.6k scopes** (411 holds over 5 ms, max 92 ms; its `protect` phase is 7.2 s wall
+  against 0.66 s CPU: `mprotect` under `REG` waits on the kernel `mmap_lock`). About a third of the demoted tiles needed a readback (`readback_tiles` 11.3k of all sources).
+- [not separable] Which of the 621 are repeats of one view: only 24 were logged (1 repeat: `0x7340dd0000` len 460800, 10.3k frames apart). Counted from the next load on.
+
+### The three options, with what each would have removed
+
+- **(a) stamp with what is valid now, demote in the background.** Correct only for tiles that are read-only copies of host memory (`!must_readback`: not
+  `gpu_writable`, not `prot_none`, no GPU-writable alias): their bytes equal the host's, so a host import over them is always right. Not for the others, whose newest
+  bytes are only in VRAM (readback tiles; about a third of the demoted ones, 3.66 + 1.0 s of the 9.83 s). It also needs the stamp to pick the host import over a tile that
+  still owns the page: `resource::device_room`/`room::contiguous` give tiles priority, and the existing escape (`device_room_for`) is keyed on the global
+  `written::allowed()`, which is **on** in this run. `gpu_writable` is also not a stable property (`vram_tiles_evict.rs` re-reads the aliases and sets it late; `must_readback`
+  re-checks `is_gpu_writable` per demotion), so "clean at stamp time" is not an invariant I can prove on the CPU. A wrong answer is a stale view, and a missing
+  device-address rule is a GPU fault. **Not implemented.**
+- **(b) remember mixed views and stop promoting their pages.** The collateral is real (77 % of demotions), but the existing machinery for it is `vram_tiles_hot_quarantine.rs`,
+  which only runs with `VICTORY_VRAM_PROMOTE_HOT=1` (w229: `hot.on=0`, `quarantine.*` all 0; the fast ban, 930 pages, runs alone). A per-view memory would remove
+  only *repeats*, and the one repeat visible in the log is 10.3k frames (~12 s) apart, far beyond the 240-frame permanent hold; the first-time views, the bulk of a heap
+  publish after a 194 MB import, are not touched. Without the repeat count (now counted) its effect is not quantifiable. **Not implemented.** Enabling the quarantine
+  without HOT (a switch for the plain promoter) is the likelier lever for the 77 % but changes residency; it needs a live A/B, not CPU proof.
+- **(c) promote the whole view instead.** `make_whole` already does this first (`ensure_span`), and the 621 are exactly the views where it **failed** (cooling/banned page, 117 of
+  738 slow calls succeeded: `gap_promoted`). A banned seam page cannot be promoted. Nothing to remove.
+
+### What is changed instead: fewer `REG` scopes per demotion (`VICTORY_DEMOTE_REG_MERGE`, default on, `=0` = the old shape)
+
+The queueing, not the work, is what the job thread pays: one demotion took `REG` **four** times (`demote_mixed_range`'s key lookup, `ready_tiles`, the validation scope, the demoting scope),
+each a new place in a queue behind the promoter. Two merges, same tiles, same gate order (key order), same policy, same readbacks (`vram_tiles_demote_reg.rs`):
+
+1. the key lookup in `demote_mixed_range` also clones the tiles; `ready_tiles` answers from that hint (pending tiles are still waited for and looked up again alone; a tile replaced or
+   removed since is rejected by the validation scope's `Arc::ptr_eq`/`dead` test, as a tile that vanished between lookup and gates always was);
+2. when no tile of the group needs the GPU's bytes the validation guard is kept for the demoting scope (nothing but allocations ran between them). With a readback the guard is released for
+   the GPU wait and the copy, as before.
+
+Expected effect: 4 -> 2 scopes for a group without readback (about two thirds of the tiles), 4 -> 3 with one. With `reg.demote` at 2.7 ms mean wait, that is up to ~half of the 6.6 s
+`reg.demote` queueing on the job thread's side; the promoter's 9 s of holds, the gate waits (3.2 s) and the readbacks (3.7 s) are untouched. An estimate, not a measurement.
+
+New `wait.*` crit spans (a span exists only for a real wait; `victory-soak --critpath` names them): `wait.tile_gate` (a demotion waiting for another thread's hold of a tile gate),
+`wait.tile_ready` (`ensure_span`'s pending tile, a demotion's pending tile, the async batch's settle), `wait.tile_gpu` (`wait_for_tiles`), `wait.tile_readback`.
+
+Tests: `phys::vram_tiles::demote::reg_merge::tests` (the hint answers its keys and names the missing ones, same `Arc`, sorted/deduped; empty and full hint; the guard is kept only without a
+readback and only with the switch on), `whole::tests` (repeat counting), and the 347 existing `phys::` tests (351 pass). The guard merge itself is a control-flow change in `demote_group` that no
+test drives (it needs a device for `demote_tile`); it is the part to check first in a load: `demote_reg_merged` must be > 0 and `demote_reg_scopes` per fallback down.
+
+### Read in the next load
+
+- `vram_tiles.keep_whole.demote_reg_scopes` per `fallback_demote` (old shape ~4+, new ~2-3), `demote_reg_merged`, `demote_hinted`, `demote_tiles_readback` vs `demote_tiles_clean`
+  (the share (a) could have covered), `reg.demote.wait_us`/`waits`, `fallback_demote_us` (9.83 s in w229).
+- `fallback_cause_until|permanent|other` and `fallback_repeat_views`: how much of (b) a per-view hold could take (repeats / fallback_demote).
+- `perf crit`: `wait.tile_gate`, `wait.tile_ready`, `wait.tile_gpu`, `wait.tile_readback` next to `lock.reg.demote` on the `table_stamp` stalls.
+- Not done, and the likelier big lever: the promoter's `protect` under `REG` (7.2 s wall, 0.66 s CPU) and promoting tiles that are collateral later (quarantine without HOT).
