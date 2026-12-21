@@ -540,3 +540,14 @@ predicted), `VICTORY_RAYBIN_COUNTER`. One warm (3,339 built, 0 refused, 226 s).
   it stays `class=Host` for the whole run. Same two lines in slow w226; in fast w227 the same range is
   `why="cooling"` and then `created`. Three 2.6 MB views (slot 12) are also Host; the 2.8 MB 0x73560ca5f0 is Served.
 - `vram_shadow.window.lost` 9 / `republished` 9 (the all-shadow window check repaired 9 displaced windows, 26 MB).
+
+## w229 (2026-12-21): `VICTORY_VRAM_SHADOW_EDGE_BAN`
+
+- 120 s clean, no Xid. **GPU 52.2 ms/frame (lowest yet)**, 10.5 fps, frame 95.3 ms, busy 56 %: CPU-bound.
+- **Hair fix proved live**: the tail granule of 0x7355100000 was host-banned again (`edge_ban_tolerated` 11, log
+  "a host-banned edge granule is the neighbour's, not the range's; the shadow goes on"), the shadow was created
+  at 04:58:32, slot 16 audits `Served`, and `4105abc0` ran 0.10-0.15 ms/bind from the second window on.
+- Critical path 85.4 ms/frame (p50 67.6): job hooks 40.4 (table_stamp 14.9, execute_indirect 9.3), job title 23.6,
+  submit hooks 8.2, GPU-wait 7.8. **Stalls of 50 ms or more are 17.1 % of the path**: table_stamp in
+  `__futex_wait` 8x 1.95 s (max 1,165 ms), submit `execute` futex 6x 520 ms, title in `vm_mmap_pgoff` after
+  `lock.reg.remap` 5x 483 ms, list_record.dispatch 5x 411 ms.
