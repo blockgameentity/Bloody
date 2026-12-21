@@ -340,11 +340,13 @@ pub(crate) fn flush_if_dirty(list: super::This, compute: bool) -> Option<u32> {
     let result = flush_inner(list, compute, true);
     if compute {
         stamp_trace::after_flush(list as usize, result.is_some());
+        scratch_audit::after_flush(list as usize);
     }
     result
 }
 
 pub(crate) mod stamp_trace;
+mod scratch_audit;
 
 /// `pay`: a dispatch is about to read the roots, so the compute tables owed to it are stamped now
 /// (`owed`); a pipeline bind's publish passes `false`: the tables it still names are about to be set again.

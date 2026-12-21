@@ -87,6 +87,7 @@ mod table;
 mod verdict;
 mod watch;
 mod wchan;
+mod window;
 #[cfg(test)]
 mod model;
 #[cfg(test)]
@@ -101,6 +102,8 @@ mod tests_orphan;
 mod tests_small;
 #[cfg(test)]
 mod tests_window;
+#[cfg(test)]
+mod tests_scratch_window;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -321,6 +324,7 @@ fn counts(out: &mut Vec<(String, u64)>) {
     verdict::counts(out);
     edge::counts(out);
     scratch::counts(out);
+    window::counts(out);
     watch::counts(out);
     gpu_wait::counts(out);
     recent::counts(out);

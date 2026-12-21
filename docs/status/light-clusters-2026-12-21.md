@@ -91,3 +91,41 @@ Read in the next load: `rg 'edge bytes changed' run-*.log` (expect `scratch=true
 `vram_shadow.scratch.*`, `vram_shadow.edge.{adopted,home,over_cap}` (home should drop by the two 5.99 MB ranges), `perf gpu` `fa264909` ms/bind in every window (0.05-0.12 from the first shadowed window), `placement-kernel|fa264909...|W|` lines
 reading `shadow` and staying there. A wrong picture in the top-left / bottom-right screen tiles' light lists (the edge clusters) is the one thing to look at: `VICTORY_SHADOW_SCRATCH=0` is the one switch back.
 Unchanged by this change and not looked at: why the host edge copy is written at all (name the writer with `VICTORY_PLACEMENT_RANGES=0x734dab6a10+1520` and the stamp trace), the `mask` SRV staying host (0.11 ms with it), the 187,200 B range (not an operand).
+
+## 6. w224: the shadows lived, the dispatch did not read them (CPU analysis, 2026-12-21)
+
+w224 (`target/loop/w224-scratch`, first load with `VICTORY_SHADOW_SCRATCH`): both 5.99 MB shadows were made (`B` 45.012, `A` 45.927), never went home, never banned (`vram_shadow.edge.home` 6, all other ranges),
+and `fa264909` was 1.87 ms/bind in the window they were made and 3.98-4.26 ms/bind in every window after. The two 47.5 s `Overlap` verdicts are re-attempts over ranges that are already shadows (`attempts.overlap` 5054), harmless.
+In w222 one host operand of either was enough to keep the kernel at 4.07 ms (A shadow + B host = both host = 4.07), so **a single operand stamped with a host address explains the whole number**.
+
+**What the log proves and what it does not.** `serves()`, the `placement-kernel` census and `vram_shadow.live` all read the *shadow table* (`PUBLISHED`). The stamp reads the *import table* (`IMPORTS`), through a window `devmem_publish` entered. Nothing
+compares the two, so "`shadow` in the census" is not evidence for "stamped with the shadow". The edge-change lines (real GPU stores to the host copy of the edge pages, from 47.43 on) say some writer used a host address for those bytes after the shadow was live.
+**The exact displacing event is not in the log** (no `stamp room:` line names A or B, `clamped_short` is 4 in the whole run), so the cause below is the one the code allows and a test proves, not one observed.
+
+**Mechanism (proved on the table, `tests_scratch_window`).** A shadow's interior whole pages are `PROT_NONE`; the head and tail edge pages (here A's first 0x5f0 bytes, B's last 0xf10) are shared with CPU neighbours and mapped. `register_import`
+(a host import: `import_at`'s chunk at a VMA start, `import_span` growth, `stamp_fill`'s windows) does `all.insert(base..end, ..)` over **whatever it overlaps, windows included**. A neighbour's import over an edge page rewrites that part of
+the window to a host address: `window_state` -> `Displaced`, `device_room(B)` falls from 5,990,400 to the page boundary, `device_address_of(B.end - 1)` is the host's, and the next stamp of a view over that range writes a host address or a clamped length
+while `serves()` still answers "shadow". Nothing re-entered the window until the shadow went home, which these never did. (`import.cause.span_grow` 32 / 3.5 GB and `stamp_fill.span_whole` 2,153 / 3.59 GB in w224 are the importers that could.)
+
+**Fix (default for scratch shadows; `VICTORY_SHADOW_SCRATCH=0` = old, `VICTORY_SHADOW_WINDOW_KEEP=0` off, `=all` every shadow).** The 250 ms tick (`vram_shadow/window.rs`, after the edge reconcile, no gate held, table taken with `try_read`) reads each live shadow older than 1 s against the
+import table (`resource/window_check.rs`: every byte maps into the shadow buffer at the shadow's own offset). A displaced window is entered again with `devmem_republish` (= `devmem_publish` without `window_restore::capture`, so the cut recorded at creation
+stays the good one and a later home restores the host import, not the neighbour: tested), which also tells `heap_roots` so slots stamped from the host address are stamped again; a demotion racing it is re-checked and its window retracted.
+
+**Diagnostics (read these first in the next load).**
+
+| counter / line | meaning |
+|---|---|
+| `vram_shadow.scratch.audited` | table slots over a marked range seen at the flush of every `fa264909` dispatch (`list/roots/scratch_audit.rs`, up to 64 slots a table) |
+| `vram_shadow.scratch.served` | slot stamped with the live shadow's address. Should be ~all of `audited` (2 per dispatch) |
+| `vram_shadow.scratch.host` | slot not served, **and the import table no longer answers the shadow at the range**: a window overwritten |
+| `vram_shadow.scratch.host_stale` | slot not served while the table answers the shadow: a stamp cache / copied slot is the cause, not the table |
+| `vram_shadow.scratch.no_shadow` | no live shadow over exactly that range at that time (before creation, or after a home) |
+| `scratch-audit|frame=..|host=..+len|stamped=..|shadow=..|table=..|class=..|window=..` | first 12 of each non-served class, with the table walk (`window=Some(Displaced{at,by})`) |
+| `vram_shadow.window.{checks,lost,lost_gap,lost_bytes,republished,gone_meanwhile,busy}` + log `a host import overwrote a live shadow's window; entering it again` (first 24; names the displacing entry) | the self-heal; `lost` > 0 proves the mechanism live |
+
+Reading: `host` > 0 and `window.lost` > 0 = the mechanism above (fix should show `fa264909` falling to ~0.1 ms/bind after the first republish); `host_stale` > 0 = the stamp caches (`stamp_memo`, `stamp_witness`, `table_shared`) keep an old address and this fix does
+nothing for it: dump that slot's record with the line's `stamped`/`table` and look at the generation (`gens_now`) next; `no_shadow` dominant = the shadow is not live at record time (a home that the log missed).
+
+**Tests** (`phys::vram_shadow::tests_scratch_window`, 5; `cargo nextest run -p victory-gpu`: 1730 passed): the w224 layout (A, B 5,990,400 at `0x734dab6a10` / `0x734e06d210`-class offsets, 64 MiB host chunk) with a neighbour import over the tail / head edge page -> `Displaced`, room cut, host address at the last byte, republish
+-> `Whole`, room 5,990,400, neighbour keeps its own address; one operand displaced while the other is whole; restore after republish gives the host import; the walk names gaps, a wrong buffer and a 16-byte-shifted tail (equal adjacent values merge in `rangemap`: not displaced); `classify`.
+Runtime-only change: no translator edit, no warm.
