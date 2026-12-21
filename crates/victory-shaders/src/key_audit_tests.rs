@@ -124,3 +124,24 @@ fn the_bvh_switches_key_the_node_tests_answer() {
     });
     assert_eq!(crate::fast_cache::probe_suffix(|_| None), "", "a plain run keeps its folder");
 }
+
+/// `VICTORY_LICM_VARS` is `auto` unset (`licm_vars::mode`), so `auto`, `1` and `0` are three keys in both lists, and
+/// the unset default is a key of its own (the translator hash and the folder of the plain run are unchanged by it).
+#[test]
+fn the_licm_vars_modes_key_three_translations() {
+    let emitter = |p: &[(&str, &str)]| crate::emitter::key_of(&env(p), None);
+    let folder = |p: &[(&str, &str)]| {
+        let v = env(p);
+        crate::fast_cache::probe_suffix(|k| v.get(k).cloned())
+    };
+    let modes = [("VICTORY_LICM_VARS", "auto")];
+    let (one, zero) = ([("VICTORY_LICM_VARS", "1")], [("VICTORY_LICM_VARS", "0")]);
+    assert_ne!(emitter(&modes), emitter(&one));
+    assert_ne!(emitter(&modes), emitter(&zero));
+    assert_ne!(emitter(&one), emitter(&zero));
+    assert_ne!(emitter(&modes), emitter(&[]), "an explicit auto is a different key from the unset default");
+    assert_ne!(folder(&modes), folder(&one));
+    assert_ne!(folder(&modes), folder(&zero));
+    assert_ne!(folder(&one), folder(&zero));
+    assert_ne!(folder(&modes), "", "a set value never shares the plain folder");
+}
