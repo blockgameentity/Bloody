@@ -108,6 +108,8 @@ mod tests_licm_regs;
 #[cfg(test)]
 mod tests_licm_dedup;
 #[cfg(test)]
+mod tests_licm_sites;
+#[cfg(test)]
 mod tests_inline_loops;
 #[cfg(test)]
 mod tests_reg_opt;

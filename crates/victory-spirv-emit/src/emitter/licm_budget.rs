@@ -175,6 +175,27 @@ fn parse_regs(v: Option<&str>) -> (Option<usize>, bool) {
     (cap, exact)
 }
 
+/// `VICTORY_LICM_MIN_SITES=<n>` (`=0`/`=1` = every invariant resolve is a candidate): a table resolve
+/// class leaves a loop only when its in-loop sites weigh at least `n` ([`site_weight`]). One resolve
+/// in one conditional block runs once per taken trip; hoisted it runs once per loop entry and its
+/// 4-5 dwords stay live across the whole loop, which on `CS_GenerateShadowMasks_*` is 13 resolved views.
+pub(crate) fn min_sites() -> usize {
+    std::env::var("VICTORY_LICM_MIN_SITES").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_MIN_SITES)
+}
+
+/// Default of [`min_sites`].
+pub(crate) const DEFAULT_MIN_SITES: usize = 0;
+
+/// What one in-loop resolve site weighs: four in a block every iteration runs, one in a conditional block.
+///
+/// Nesting depth is not counted: a class left alone because it is rarely run must stay alone in the
+/// next round too, when the loop around this one is the one hoisted from (the first try weighted a
+/// site eight times per loop inside, and the classes it left moved out of the outer loop instead:
+/// 43 fewer loads in `CS_GenerateShadowMasks_Checkerboard_NoHair`, live-in +5 dwords).
+pub(crate) fn site_weight(dominates_latches: bool) -> usize {
+    if dominates_latches { 4 } else { 1 }
+}
+
 /// The SMEM calls (body indices) one loop may move: each candidate is `(its own index, the
 /// SMEM calls its move needs, itself included)`; the cheapest go first while the words fit.
 pub(crate) fn pick(mut candidates: Vec<(usize, Vec<usize>)>, words: impl Fn(usize) -> usize, budget: usize) -> HashSet<usize> {
