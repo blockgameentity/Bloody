@@ -123,6 +123,8 @@ const KEYED: &[&str] = &[
     "VICTORY_LICM_REGS",
     // `0`: every in-loop resolve site is priced and hoisted on its own (`emitter/licm_dedup.rs`).
     "VICTORY_LICM_DEDUP",
+    // `<n>`: a resolve class whose in-loop sites weigh less than `n` stays in the loop (`emitter/licm_budget.rs`).
+    "VICTORY_LICM_MIN_SITES",
     // `0`: a helper call whose result nothing reads is kept (`emitter/dead_calls.rs`).
     "VICTORY_DEAD_CALLS",
     // `0`: the guard snapshot stays when no instruction reads it (`emitter/private_dead.rs`).

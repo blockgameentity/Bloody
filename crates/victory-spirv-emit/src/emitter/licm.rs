@@ -17,6 +17,11 @@
 //! non-latch predecessor when that block ends in a plain `OpBranch`. Nested
 //! loops hoist one level per round.
 //!
+//! `VICTORY_LICM_MIN_SITES=<n>` (default 0 = off): a resolve class whose in-loop sites weigh less than `n` stays
+//! where it is (a site in a block every iteration runs weighs 4, one in a conditional block 1). The speculative
+//! hoist keeps every such class live across the whole loop for a resolve that one branch needs; on
+//! `CS_GenerateShadowMasks_*` that is 13 views of 4-6 live dwords (`docs/status/register-pressure-2026-12-21.md`).
+//!
 //! `VICTORY_LICM_SMEM=1` (off; needs `VICTORY_GVN_SMEM=1`, which records which calls are
 //! SMEM reads): an SMEM read (`s_load_*` / `s_buffer_load_*` as a `guarded_load_*` call)
 //! with invariant operands moves too, as a table call does. On the console such a read
@@ -306,7 +311,11 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
                     cap.saturating_sub(top)
                 });
                 let (mut smem_cands, mut table_cands) = (Vec::new(), Vec::new());
+                // `VICTORY_LICM_MIN_SITES`: what moving a class out of this loop is worth, in weighted sites.
+                let mut class_weight: HashMap<u32, usize> = HashMap::new();
+                let mut site_weight: HashMap<usize, usize> = HashMap::new();
                 for &bk in members.iter().filter(|&&bk| eligible(bk)) {
+                    let w = super::licm_budget::site_weight(latches.iter().all(|&l| dominates(&dom, bk, l)));
                     for k in blocks[bk].first..blocks[bk].end {
                         let i = &body[k];
                         let is_smem = i.op == Op::FunctionCall as u32 && smem_call(i, roles);
@@ -316,10 +325,12 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
                         let (mut chain, mut scratch) = (Vec::new(), HashMap::new());
                         if i.operands()[3..].iter().all(|w| invariant(*w, body, &def, &in_loop, &block_of, &moved, &fvars, &escaped, &stored_in_loop, &class_of, writes_sb, roles, &all, &mut scratch, &mut chain)) {
                             // Sites of one value are priced once, through the first.
+                            site_weight.insert(k, w);
                             if dedup {
                                 let cls = classes.of(i.operands()[1], body, &def, &in_loop, &block_of);
                                 let first = !cls_of.values().any(|&c| c == cls);
                                 cls_of.insert(k, cls);
+                                *class_weight.entry(cls).or_default() += w;
                                 if !first {
                                     continue;
                                 }
@@ -333,6 +344,16 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
                     }
                 }
                 let w = |k: usize| uses.words(body, body[k].operands()[1]);
+                // A class too rarely run to pay for the dwords it keeps live stays where it is.
+                let min_sites = super::licm_budget::min_sites();
+                if min_sites > 1 {
+                    let benefit = |k: usize| cls_of.get(&k).and_then(|c| class_weight.get(c)).or(site_weight.get(&k)).copied().unwrap_or(usize::MAX);
+                    let before = table_cands.len();
+                    table_cands.retain(|(k, _)| benefit(*k) >= min_sites);
+                    if trace {
+                        eprintln!("LICM   {} of {before} table candidates are worth {min_sites} weighted sites", table_cands.len());
+                    }
+                }
                 let mut picked = smem.map_or_else(HashSet::new, |b| super::licm_budget::pick(smem_cands, w, b));
                 if let Some(room) = room {
                     if trace {
