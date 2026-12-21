@@ -398,6 +398,12 @@ fn assemble<'a>(
     if crate::emitter::interlock::early_depth_wanted(program, io) {
         module.set_early_fragment_tests();
     }
+    // `DB_SHADER_CONTROL.CONSERVATIVE_Z_EXPORT`: the exported depth is on one side of the fragment's own.
+    if let StageIo::Ps { db_shader_control, .. } = &program.io {
+        if program.stage == HwStage::Ps && victory_shader::depth_mode::enabled() {
+            module.set_depth_mode(victory_shader::depth_mode::mode(*db_shader_control));
+        }
+    }
     // A compute or mesh program's workgroup is the console's thread group.
     match &program.io {
         StageIo::Cs(cs) => {
