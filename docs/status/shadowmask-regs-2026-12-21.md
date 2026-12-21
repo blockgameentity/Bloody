@@ -117,3 +117,16 @@ spill, and the next lever is the resolve itself (rematerialise fields 3/4/5 of t
 five descriptor words).
 If `local_b`/`shared_b` do not move, the driver does not follow our live ranges and the lever is the program's own state (Gather16: 66 register-file variables + 44
 selects live at once).
+
+## Offline driver statistics, plain vs `VICTORY_LICM_VARS=1` (2026-12-21, `victory shader-stats --cold`)
+
+| kernel | SPIR-V insts | regs | SASS insts (est) | local spill B | shared spill B |
+|---|---|---|---|---|---|
+| b2c93c42 Checkerboard_NoHair | 30,954 -> 33,301 | 168 -> 128 | 21,072 -> 23,408 | 128 -> 208 | 8,336 -> 6,288 |
+| 0c9f3d9e HairOnly | 38,981 -> 41,619 | 168 -> 128 | 23,472 -> 25,736 | 176 -> 176 | 16,656 -> 12,560 |
+| e93df671 Gather16 | 32,348 -> 29,998 | 168 -> 168 | 23,288 -> 21,736 | 112 -> 80 | 8,320 -> 8,320 |
+| 88b0aa88 Prop_BatchNoCull | unchanged | 168 | 23,744 | 64 | 9,984 |
+
+The shadowmask kernels drop to the next occupancy tier (128 regs, 16 warps) but run 11 % more instructions with no
+less spill; Gather16 is a clean win. Not made the default; an `auto` rule (apply only where in-loop loads do not grow)
+is being written.
