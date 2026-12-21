@@ -1,4 +1,4 @@
-//! `VICTORY_PLACEMENT_KERNELS=<hash prefix,...>`: which view of a named kernel is host memory, and why.
+//! `VICTORY_PLACEMENT_KERNELS=<hash prefix|name:<shader name text>,...>`: which view of a named kernel is host memory, and why.
 //!
 //! The `placement.*` counters sum every dispatch of a census frame; they cannot say that `fa264909`'s UAV
 //! is the one view over PCIe. For the named compute programs each census-frame dispatch logs, once per
@@ -29,6 +29,15 @@ fn kernels() -> &'static [String] {
 
 fn parse(v: Option<&str>) -> Vec<String> {
     v.map(|s| s.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect()).unwrap_or_default()
+}
+
+/// Whether a filter entry names this program: a hash prefix, or `name:<text>` for a substring of its shader name
+/// (`name:smh_sim` = the whole hair-simulation family, whose hashes differ per kernel and per sim width).
+fn filter_matches(entry: &str, hash: &str, label: &str) -> bool {
+    match entry.strip_prefix("name:") {
+        Some(text) => !text.is_empty() && label.to_ascii_lowercase().contains(text),
+        None => hash.starts_with(entry),
+    }
 }
 
 fn ranges() -> &'static [(u64, u64)] {
@@ -119,7 +128,7 @@ pub(crate) fn on_dispatch(list: usize, writes: &[(u64, u64)], reads: &[(u64, u64
     let Some((hash, label, _)) = crate::indirect_audit::current_compute_shader(list) else {
         return;
     };
-    let named = filter.iter().any(|p| hash.starts_with(p.as_str()));
+    let named = filter.iter().any(|p| filter_matches(p, &hash, &label));
     static LEARNED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
     let max = follow_max();
     let mut learned = smallvec::SmallVec::<[(u64, u64); 8]>::new();
@@ -227,6 +236,18 @@ mod tests {
         assert_eq!(parse(Some("FA264909, eed314ce,,")), vec!["fa264909", "eed314ce"]);
         assert!(parse(None).is_empty());
         assert!(parse(Some("")).is_empty());
+    }
+
+    #[test]
+    fn a_name_entry_matches_the_shader_name_not_the_hash() {
+        let label = "4105abc0ddf4ac32(smh_sim_3:CS_SolvePerVertConstraint)";
+        assert!(filter_matches("name:smh_sim", "4105abc0ddf4ac32", label));
+        assert!(filter_matches("name:cs_solvepervert", "4105abc0ddf4ac32", label));
+        assert!(!filter_matches("name:smh_sim", "fa264909039d99a6", "fa264909039d99a6(deferred_tiled:CS_ComputeDerivedLightClusters)"));
+        assert!(!filter_matches("name:", "4105abc0ddf4ac32", label));
+        assert!(filter_matches("4105abc0", "4105abc0ddf4ac32", label));
+        assert!(!filter_matches("smh_sim", "4105abc0ddf4ac32", label));
+        assert_eq!(parse(Some("Name:SMH_sim, fa264909")), vec!["name:smh_sim", "fa264909"]);
     }
 
     #[test]
