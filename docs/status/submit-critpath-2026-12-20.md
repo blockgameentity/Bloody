@@ -551,3 +551,11 @@ predicted), `VICTORY_RAYBIN_COUNTER`. One warm (3,339 built, 0 refused, 226 s).
   submit hooks 8.2, GPU-wait 7.8. **Stalls of 50 ms or more are 17.1 % of the path**: table_stamp in
   `__futex_wait` 8x 1.95 s (max 1,165 ms), submit `execute` futex 6x 520 ms, title in `vm_mmap_pgoff` after
   `lock.reg.remap` 5x 483 ms, list_record.dispatch 5x 411 ms.
+
+## w230 (2026-12-21): `VICTORY_DEMOTE_READY_BATCH` (not a measurement)
+
+- 120 s clean, no Xid, but **host load 34-35 during the run** (a delegate's cargo build ran beside it; my mistake:
+  no load beside agent builds): 6.29 fps, title code 43.3 ms/frame on the path (w229 23.6). Not comparable.
+- Useful even so: keep_whole fallback demotion 3.19 s over the run (w229 9.8 s), REG acquisitions in the ready
+  lookup 5,656 for 15,477 tiles; hair solver 0.10-0.21 ms/bind (fast again). Largest stall class now
+  `submit hooks execute blocked in __futex_wait` 14x 1.97 s (URGENT_FLUSH suspected, see stamp-stalls doc).
