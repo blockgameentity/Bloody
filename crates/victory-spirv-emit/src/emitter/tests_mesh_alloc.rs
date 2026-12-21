@@ -13,6 +13,9 @@ const SENDMSG_ALLOC: u32 = 0xBF90_0009;
 const BARRIER: u32 = 0xBF8A_0000;
 const ENDPGM: u32 = 0xBF81_0000;
 const CMP_TRUE: u32 = 0xBF06_8080; // s_cmp_eq_u32 0, 0
+/// `s_cmp_eq_u32 s0, s1`: a run-time scalar condition (`CMP_TRUE` is folded away with the code it skips,
+/// `VICTORY_FOLD_CONST_BRANCHES`).
+const CMP_RUNTIME: u32 = 0xBF06_0100;
 const EXP_POS0: [u32; 2] = [0xF800_00CF, 0x0302_0100];
 
 fn program(words: &[u32]) -> NativeProgram {
@@ -126,7 +129,7 @@ fn conditional_message_allocates_after_the_uniform_barrier() {
 /// allocation, so no output is written before `OpSetMeshOutputsEXT`.
 #[test]
 fn early_export_and_divergent_barrier_wait_for_the_alloc_point() {
-    let mut w = vec![CMP_TRUE, 0xBF85_0005, MOV_M0_0, SENDMSG_ALLOC, BARRIER];
+    let mut w = vec![CMP_RUNTIME, 0xBF85_0005, MOV_M0_0, SENDMSG_ALLOC, BARRIER];
     w.extend(EXP_POS0);
     w.push(BARRIER);
     w.extend(EXP_POS0);

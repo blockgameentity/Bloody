@@ -79,8 +79,11 @@ pub mod finite;
 mod flat;
 mod flow;
 mod guard;
+mod const_branches;
 mod dead_branches;
 pub(crate) mod dead_calls;
+#[cfg(test)]
+mod tests_const_branches;
 #[cfg(test)]
 mod tests_dead_calls;
 pub(crate) mod gvn;
