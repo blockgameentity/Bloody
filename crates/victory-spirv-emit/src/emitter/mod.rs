@@ -103,6 +103,8 @@ pub(crate) mod licm;
 mod licm_budget;
 mod licm_dedup;
 mod licm_pressure;
+pub(crate) mod licm_cost;
+pub(crate) mod post_licm;
 mod licm_vars;
 #[cfg(test)]
 mod tests_licm;

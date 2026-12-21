@@ -145,13 +145,13 @@ pub(crate) const DEFAULT_REGS: usize = 96;
 /// The cap on the estimated dwords a loop reads that were defined before it, after the
 /// table resolves are hoisted ([`super::licm_pressure::live_in`]); `None` = no cap
 /// (`VICTORY_LICM_REGS=off`). Unset: [`DEFAULT_REGS`]; `=<n>`: `n`. `=exact` / `=exact:<n>` /
-/// `=exact:off` take the same caps with the exact dword accounting ([`exact`]).
-pub(crate) fn regs() -> Option<usize> {
+/// `=exact:off` take the same caps with the exact dword accounting ([`exact`]). `vars`: the variable-aware build of the pass.
+pub(crate) fn regs(vars: bool) -> Option<usize> {
     let v = std::env::var("VICTORY_LICM_REGS").ok();
     let cap = parse_regs(v.as_deref()).0;
-    // `VICTORY_LICM_VARS=1` counts the register file's dwords too, which the default of 96 was not
-    // tuned for: with the cap unset, it is [`VARS_REGS`].
-    if cap == Some(DEFAULT_REGS) && v.as_deref().is_none_or(|s| s.is_empty() || s == "exact") && super::licm_vars::enabled() {
+    // `vars` (`VICTORY_LICM_VARS`, [`super::licm_vars`]) counts the register file's dwords too, which the
+    // default of 96 was not tuned for: with the cap unset, it is [`VARS_REGS`].
+    if cap == Some(DEFAULT_REGS) && v.as_deref().is_none_or(|s| s.is_empty() || s == "exact") && vars {
         return Some(VARS_REGS);
     }
     cap
@@ -346,6 +346,6 @@ mod tests {
         // SAFETY: as above.
         unsafe { std::env::set_var("VICTORY_LICM_REGS", "exact:64") };
         assert!(Uses::typed(body, &Types::of(&all)).exact.is_some());
-        assert_eq!((regs(), exact()), (Some(64), true));
+        assert_eq!((regs(false), exact()), (Some(64), true));
     }
 }

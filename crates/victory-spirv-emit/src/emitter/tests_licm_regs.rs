@@ -10,7 +10,7 @@ use super::licm::run;
 use super::tests::validate;
 
 /// entry (four vars) -> header (loop) -> body (three calls of loaded vars, summed, stored) -> cont -> header | merge.
-fn module() -> (Vec<u8>, u32) {
+pub(super) fn module() -> (Vec<u8>, u32) {
     let mut m = Module::new();
     m.op(Op::Capability, None, None, &[Capability::Shader as u32]);
     m.op(Op::MemoryModel, None, None, &[AddressingModel::Logical as u32, MemoryModel::Glsl450 as u32]);
@@ -109,4 +109,24 @@ fn the_cap_counts_the_register_file_variables_live_into_the_loop() {
     assert_eq!(hoisted_with_vars("3", "0"), 3, "off: the cap sees no variable, three dwords of room");
     assert_eq!(hoisted_with_vars("3", "1"), 0, "on: the state alone reaches the cap, nothing may join it");
     assert_eq!(hoisted_with_vars("5", "1"), 3, "on: a hoist that replaces a variable read costs the state nothing");
+}
+
+#[test]
+fn auto_takes_the_variable_aware_cap_only_where_the_loop_runs_no_more_calls() {
+    // The variable-aware cap of 3 keeps all three calls in the loop (`=1` above): auto refuses it.
+    assert_eq!(hoisted_with_vars("3", "auto"), 3, "auto: the loop would run three calls more, plain stays");
+    assert_eq!(hoisted_with_vars("3", ""), 3, "unset or empty is auto");
+    assert_eq!(hoisted_with_vars("3", "1"), 0, "1 is always");
+    assert_eq!(hoisted_with_vars("3", "0"), 3, "0 is off");
+    assert_eq!(hoisted_with_vars("off", "auto"), 3, "no cap: one build");
+}
+
+#[test]
+fn the_mode_names() {
+    use super::licm_vars::{Mode, parse};
+    assert_eq!(parse(None), Mode::Auto);
+    assert_eq!(parse(Some("auto")), Mode::Auto);
+    assert_eq!(parse(Some("0")), Mode::Off);
+    assert_eq!(parse(Some("off")), Mode::Off);
+    assert_eq!(parse(Some("1")), Mode::On);
 }

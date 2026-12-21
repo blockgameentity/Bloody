@@ -22,9 +22,10 @@
 //! hoist keeps every such class live across the whole loop for a resolve that one branch needs; on
 //! `CS_GenerateShadowMasks_*` that is 13 views of 4-6 live dwords (`docs/status/register-pressure-2026-12-21.md`).
 //!
-//! `VICTORY_LICM_VARS=1` (default off, keyed): the register cap also counts the register-file variables live into a
-//! loop (`licm_vars.rs`; the cap then defaults to 128). On `CS_GenerateShadowMasks_*` the cap used to see 45 of the
-//! 110 dwords the 26k-line loop keeps live and let 61 more join (`docs/status/shadowmask-regs-2026-12-21.md`).
+//! `VICTORY_LICM_VARS` (keyed; `auto` default, `1` always, `0` off): the register cap also counts the register-file
+//! variables live into a loop (`licm_vars.rs`; the cap then defaults to 128). On `CS_GenerateShadowMasks_*` the cap used
+//! to see 45 of the 110 dwords the 26k-line loop keeps live and let 61 more join (`docs/status/shadowmask-regs-2026-12-21.md`).
+//! `auto` keeps that build only where no loop runs more loads or helper calls per iteration (`licm_cost.rs`).
 //!
 //! `VICTORY_LICM_SMEM=1` (off; needs `VICTORY_GVN_SMEM=1`, which records which calls are
 //! SMEM reads): an SMEM read (`s_load_*` / `s_buffer_load_*` as a `guarded_load_*` call)
@@ -71,10 +72,46 @@ fn speculative() -> bool {
     std::env::var_os("VICTORY_RESOLVE_LICM").is_none_or(|v| v == "spec")
 }
 
-/// Hoists until no loop changes (at most four rounds, one nesting level each).
-pub(crate) fn run(mut spirv: Vec<u8>, roles: &Roles) -> Vec<u8> {
+/// Hoists until no loop changes (at most four rounds, one nesting level each). `VICTORY_LICM_VARS=auto`
+/// (the default) builds the module with the plain cap and with the variable-aware one and keeps the second
+/// where no loop pays more loads or calls per iteration for it ([`super::licm_cost::pick`]).
+pub(crate) fn run(spirv: Vec<u8>, roles: &Roles) -> Vec<u8> {
+    match variants(spirv, roles) {
+        Hoisted::One(m) => m,
+        // The driver finishes both builds before it compares them (`driver::assemble`); a caller with
+        // nothing after the hoist compares the hoisted modules themselves.
+        Hoisted::Two { plain, vars } => super::licm_cost::pick(plain, vars),
+    }
+}
+
+/// What the hoist made of a module.
+pub(crate) enum Hoisted {
+    /// The one build the mode asks for (or both builds came out alike).
+    One(Vec<u8>),
+    /// `VICTORY_LICM_VARS=auto` and the builds differ: the plain cap's and the variable-aware one's.
+    Two { plain: Vec<u8>, vars: Vec<u8> },
+}
+
+/// The hoist under the mode of `VICTORY_LICM_VARS` ([`super::licm_vars::mode`]).
+pub(crate) fn variants(spirv: Vec<u8>, roles: &Roles) -> Hoisted {
+    use super::licm_vars::Mode;
+    match super::licm_vars::mode() {
+        Mode::Off => Hoisted::One(run_as(spirv, roles, false)),
+        Mode::On => Hoisted::One(run_as(spirv, roles, true)),
+        // With no cap the variables are never counted: the two builds are one.
+        Mode::Auto if super::licm_budget::regs(false).is_none() => Hoisted::One(run_as(spirv, roles, false)),
+        Mode::Auto => {
+            let plain = run_as(spirv.clone(), roles, false);
+            let vars = run_as(spirv, roles, true);
+            if plain == vars { Hoisted::One(plain) } else { Hoisted::Two { plain, vars } }
+        }
+    }
+}
+
+/// [`run`] with the variables counted by the cap (`vars`) or not.
+fn run_as(mut spirv: Vec<u8>, roles: &Roles, vars: bool) -> Vec<u8> {
     for _ in 0..4 {
-        match round(&spirv, roles) {
+        match round(&spirv, roles, vars) {
             Some(out) => spirv = out,
             None => break,
         }
@@ -96,7 +133,7 @@ fn dominates(dom: &[Vec<u64>], a: usize, b: usize) -> bool {
     dom[b].get(a / 64).is_some_and(|w| w >> (a % 64) & 1 != 0)
 }
 
-fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
+fn round(spirv: &[u8], roles: &Roles, vars: bool) -> Option<Vec<u8>> {
     let all = parse(spirv)?;
     let main = all.iter().find(|i| i.op == Op::EntryPoint as u32)?.operands()[1];
     let start = all.iter().position(|i| i.op == Op::Function as u32 && i.operands()[1] == main)?;
@@ -256,7 +293,7 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
         eprintln!("LICM round");
     }
     let smem = super::licm_budget::budget();
-    let regs = super::licm_budget::regs();
+    let regs = super::licm_budget::regs(vars);
     let uses = (smem.is_some() || regs.is_some()).then(|| super::licm_budget::Uses::typed(body, &types));
     let mut moved: HashSet<usize> = HashSet::new();
     let dedup = super::licm_dedup::enabled();
@@ -271,7 +308,7 @@ fn round(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
             super::licm_pressure::live_in(body, &block_of, set, &types, &def, indices)
         }).collect()
     } else { Vec::new() };
-    if regs.is_some() && super::licm_vars::enabled() {
+    if regs.is_some() && vars {
         // The register file's own dwords live into each loop count against the cap (`licm_vars`).
         let words: HashMap<u32, usize> = fvars
             .iter()

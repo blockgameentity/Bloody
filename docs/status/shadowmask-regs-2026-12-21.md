@@ -117,3 +117,83 @@ spill, and the next lever is the resolve itself (rematerialise fields 3/4/5 of t
 five descriptor words).
 If `local_b`/`shared_b` do not move, the driver does not follow our live ranges and the lever is the program's own state (Gather16: 66 register-file variables + 44
 selects live at once).
+
+## 6. `VICTORY_LICM_VARS=auto`, the default (2026-12-21, CPU-proved only; needs a warm)
+
+The offline `victory shader-stats` read of section 3 (NVIDIA driver, `--cold`, plain vs `=1`; SPIR-V insts / regs / SASS insts / local B / shared B):
+
+| kernel | plain | `=1` |
+|---|---|---|
+| `b2c93c42` shadowmask NoHair | 30954 / 168 / 21072 / 128 / 8336 | 33301 / 128 / 23408 / 208 / 6288 |
+| `0c9f3d9e` shadowmask HairOnly | 38981 / 168 / 23472 / 176 / 16656 | 41619 / 128 / 25736 / 176 / 12560 |
+| `e93df671` Gather16 | 32348 / 168 / 23288 / 112 / 8320 | 29998 / 168 / 21736 / 80 / 8320 |
+| `88b0aa88` Prop_BatchNoCull | unchanged | unchanged |
+
+Where the variable-aware cap only removes hoisted state without adding loads inside a loop (Gather16, loads 537 -> 490) it is a clean win (SASS -7 %, local spill
+-29 %); where it re-materialises resolves in the loop (shadowmask, +120 / +136 global loads) SASS grows 11 % and the spill does not fall. So the switch is now
+a per-module choice.
+
+**The values.** `VICTORY_LICM_VARS` is `auto` unset or `auto`; `1` always (the old on); `0` / `off` never (the old default, plain). All three are keyed by value in both
+key lists (`key_audit_tests::the_licm_vars_modes_key_three_translations`); the default moves with the translator hash, so the plain folder is a cold warm anyway.
+
+**The rule** (`emitter/licm_cost.rs`, `emitter/post_licm.rs`). The hoist runs twice, with the plain cap (96) and with the variable-aware one (cap 128 plus the live
+register-file dwords). When the two modules are equal nothing else happens. When they differ, **both are taken through the whole rest of the pipeline** (`lca`,
+typed unswitch, dead calls, guard inlining, `reg_opt`, `mem2reg`, late GVN, `compute_opt`: a resolve call is only its loads once the helpers are inlined, and the
+late passes remove the duplicated chains) and the finished modules are compared by `licm_cost::pick`, which keeps the variable-aware one only if it runs
+no more of either **global loads** (`OpLoad` through `Uniform`/`CrossWorkgroup`/`PushConstant`/`StorageBuffer`/`PhysicalStorageBuffer`) or **helper calls**
+(`OpFunctionCall`):
+
+* in total over the entry function's loops, each block weighted `4^d` for its `d` enclosing loops (`d` capped at 6), and
+* in each *outermost* loop both modules have (keyed by the header label, which neither hoist changes), the nest priced as one: inner loops count at their weight.
+
+The nest rule is the judgment call. Gather16's variable-aware build runs 12 loads more in each of four small inner loops (25 -> 37, 23 -> 35, ...) and 47 fewer in the
+loop that holds them, so judged loop by loop it would be refused and it is the kernel that has to change. `75e5d4a9` (Transmission volumetrics) is the other way: 155 fewer loads
+in total, but its one outermost loop runs 1,397 -> 3,333 weighted, so it stays plain. Deterministic: no measurement, only the two modules. Cost: a module whose two
+hoists differ is finished twice (not timed: `scripts/warmd` after the merge will show it; at most the 112 programs below).
+
+`VICTORY_LICM_TRACE=1` prints `LICM auto: variable-aware|plain (...)` and the outermost loops that grew. `scripts/shell cargo nextest run -p victory-spirv-emit licm_cost::tests::census
+--run-ignored all --no-capture` with `LICM_COST_DIR_A`/`_B` (directories of `<hash>.spv`) and `LICM_COST_HASHES` reproduces the verdict on saved modules.
+
+### Census, the 305 hot compute programs (`census-hashes2`, wave 32, `scripts/kernel-static`, three configs: `VICTORY_LICM_VARS=0`, `=1`, unset)
+
+| | plain (`=0`) | `=1` | **auto** |
+|---|---|---|---|
+| programs that differ from plain | - | 112 | **49** (all 49 are byte-for-byte the `=1` module; the other 63 of the 112 stay plain) |
+| sum of estimated peak dwords (`spirv_pressure`, main) | 53,726 | 52,753 (-973) | **53,470 (-256)** |
+| sum of global loads, whole module (static) | 104,123 | 104,152 (+29) | **102,747 (-1,376)** |
+| sum of global loads inside loops (`kernel-static`, nested loops counted at each level) | 109,922 | 104,988 (-4,934) | **102,930 (-6,992)** |
+| sum of helper calls, whole module / inside loops | 20,402 / 33 | 20,162 / 26 | 20,338 / 33 |
+| sum of module lines | 6,977,217 | 6,864,227 (-112,990) | 6,874,105 (-103,112) |
+
+Split of the 112 programs `=1` changes: the 49 auto takes (plain -> `=1`: peak 12,901 -> 12,645 = -256 dw, whole-module loads 25,738 -> 24,362 = -1,376, loads in loops
+64,877 -> 57,885 = -6,992, lines -103,112) and the 63 it refuses (peak 13,386 -> 12,669 = -717 dw, **loads 17,736 -> 19,141 = +1,405, loads in loops 13,370 -> 15,428 = +2,058**:
+the shadowmask trade of section 3, which the offline `shader-stats` read says does not pay). No program of the 49 has a loop nest running more loads than plain.
+
+Kernels: `e93df671` Gather16 **changes** (546 -> 499 loads, 37,761 -> 35,028 lines, peak 269 unchanged) with 31 siblings of the same family (peak 268-271, 500-684 loads, listed
+below) and 17 smaller programs (peak 242, 266-268 and 217: each loses ~200 weighted loop loads and gains 11 outside loops, their peak falls 16 dw in 16 of them). **`b2c93c42` and
+`0c9f3d9e` stay plain** (their loop would run 989 -> 2,278 / 2,518 weighted loads), as do `75e5d4a9`, `276aff95`, `4a83c5f4`, `5b5e531f`, `a7b12c7d` (the `=1` movers of section 3: one outermost loop of
+each grows, `75e5d4a9`'s 1,397 -> 3,333 although its total falls) and `88b0aa88` (no difference to begin with).
+
+All 49 changed hashes (16 hex digits), for `victory shader-stats` after a warm:
+
+```
+015980afba070de8 07d8372f0472b7a7 0813d55564795eb1 0df34ff32aa625d7 0eca016cccc76694 1bfb27cad60e06cb 1ec5878a11189932 2015a0a162858872
+27dfb6dd71b8ee06 2c068f77a13b13cb 32cc67089ffc565b 353fca546d65dcb8 3685e35eaa74dea7 388994c70dfcf78c 3d22ce74ade0731b 450336d3da597ed5
+4706bd5927ce5c73 534296526b624d9d 55ac7584d2743760 576530534fe4e9af 591febf200085818 5d6d7162e85d01c6 656fe8da5b6600ed 65dcb7f471a13464
+661b032173a86049 66e5ef82546e20a5 682441f5826c0170 6a1bea62daf2829b 78ea01a4370d2da0 7e6f042f947ac85f 965944d5736a7e9d 9d1877382e1eba9d
+a39415b72fe514cd b37c3acca8add03e b8b2c6bbce8f04d6 bd5bc6437bcc3ee8 bef05ca68319b028 c25c856b83e9c627 c7ba872701ed6a8f ca7cbffca4d3ebfe
+caf268d508c91977 cdb1c998956ddbb8 d81baf432a72a7bc dfc9bbdd321989e5 e60efcb37f1d99d7 e8d8aa61bb639b6d e93df6716fe499af f023f0df654559b0
+f1ef077de3325fbc
+```
+
+### Proof
+
+- `spirv-val` (`--target-env vulkan1.3`) on the 49 auto-changed modules: 49 valid.
+- archdiff A/B of all 49, whole workgroup, wave 32, seeds 7-10: `ARCHDIFF_CFG_BASE='VICTORY_LICM_VARS=0' ARCHDIFF_CFG_AB='VICTORY_LICM_VARS=auto'
+  ARCHDIFF_HASH=<the 49> ARCHDIFF_SEEDS=4` (new `ARCHDIFF_CFG_BASE` in `tests_cfg_ab.rs`: the "off" side of a switch whose unset state is not the plain translation):
+  49 of 49 `valid true`, 196 of 196 seeds `Match` (stores 7-33; the Gather16 family 32-33).
+- Unit tests: `licm_cost` (a loop's call count per iteration, `pick` keeps the build with fewer calls and refuses the one with more), `tests_licm_regs`
+  (`auto` keeps the plain hoist where the variable-aware one would put calls back in the loop, `1` / `0` / unset / `auto` / `off`), `key_audit_tests` (three modes, three keys);
+  `-p victory-spirv-emit -p victory-shaders -p victory-spirv`.
+- Not proven: a SASS or timing gain. After a warm: `victory shader-stats` on the list above (expect Gather16 `sass_insts` -7 %, local spill -29 %, as the `--cold` read of `=1`), and
+  on `b2c93c42` / `0c9f3d9e` the *plain* numbers (168 regs, 128 / 176 B local, 8,336 / 16,656 B shared), since auto leaves them as they were.

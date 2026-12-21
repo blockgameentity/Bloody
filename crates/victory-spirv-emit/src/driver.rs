@@ -448,36 +448,7 @@ fn assemble<'a>(
     let mut spirv = crate::emitter::gvn::run(spirv, &roles);
     t.tick("gvn");
     crate::emitter::compute_opt::apply_lca(emitter.stage(), &mut spirv, &roles);
-    if crate::emitter::licm::enabled() {
-        spirv = crate::emitter::licm::run(spirv, &roles);
-        crate::emitter::compute_opt::apply_lca(emitter.stage(), &mut spirv, &roles);
-    }
-    t.tick("licm");
-    crate::emitter::typed_unswitch::apply(&mut spirv, &roles.format_word, &roles.format_extracts);
-    t.tick("typed_unswitch");
-    if crate::emitter::dead_calls::enabled() {
-        spirv = crate::emitter::dead_calls::run(spirv);
-    }
-    t.tick("dead_calls");
-    let above_cap = crate::emitter::inline_auto::apply(emitter.stage(), &mut spirv);
-    crate::emitter::inline_loops::apply(&mut spirv, above_cap);
-    if emitter.stage() != crate::module::Stage::Mesh {
-        crate::emitter::inline_expand::apply(&mut spirv);
-    }
-    crate::emitter::reg_opt::apply(&mut spirv);
-    crate::emitter::mem2reg::apply(&mut spirv);
-    if crate::emitter::gvn::late_enabled() {
-        spirv = crate::emitter::gvn::run(spirv, &roles);
-    }
-    crate::emitter::compute_opt::apply_post(emitter.stage(), &mut spirv);
-    crate::emitter::compute_opt::apply_speculate(emitter.stage(), &mut spirv, &roles);
-    crate::emitter::compute_opt::apply_calls(emitter.stage(), &mut spirv, &roles);
-    if interlock {
-        match crate::emitter::interlock::wrap(&spirv) {
-            Some(wrapped) => spirv = wrapped,
-            None => tracing::warn!("a primitive-ordered pixel program has no entry function to put the interlock around"),
-        }
-    }
+    let spirv = crate::emitter::post_licm::finish_all(emitter.stage(), spirv, &roles, interlock, crate::emitter::licm::enabled(), |name| t.tick(name));
     t.tick("inline");
     (spirv, emitter)
 }

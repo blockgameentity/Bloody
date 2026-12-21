@@ -1,0 +1,56 @@
+//! Everything `driver::assemble` does to a module after the loop-invariant hoist ([`super::licm`]), and the hoist's
+//! choice between its two builds under `VICTORY_LICM_VARS=auto` ([`super::licm_vars`], [`super::licm_cost`]).
+
+use super::gvn::Roles;
+use super::licm::Hoisted;
+use crate::module::Stage;
+
+/// The hoist and the rest of the pipeline, to the finished module. `licm` is whether the hoist is on.
+pub(crate) fn finish_all(stage: Stage, spirv: Vec<u8>, roles: &Roles, interlock: bool, licm: bool, mut tick: impl FnMut(&str)) -> Vec<u8> {
+    if !licm {
+        tick("licm");
+        return finish(stage, spirv, roles, interlock, false);
+    }
+    let hoisted = super::licm::variants(spirv, roles);
+    tick("licm");
+    match hoisted {
+        Hoisted::One(m) => finish(stage, m, roles, interlock, true),
+        // `VICTORY_LICM_VARS=auto`: both builds finish, and the finished modules are compared (a resolve
+        // call becomes its loads only once the guard helpers are inlined).
+        Hoisted::Two { plain, vars } => {
+            let (plain, vars) = (finish(stage, plain, roles, interlock, true), finish(stage, vars, roles, interlock, true));
+            super::licm_cost::pick(plain, vars)
+        }
+    }
+}
+
+/// The passes after the hoist; `hoisted`: the hoist ran, so the lane-condition pass runs again.
+fn finish(stage: Stage, mut spirv: Vec<u8>, roles: &Roles, interlock: bool, hoisted: bool) -> Vec<u8> {
+    if hoisted {
+        super::compute_opt::apply_lca(stage, &mut spirv, roles);
+    }
+    super::typed_unswitch::apply(&mut spirv, &roles.format_word, &roles.format_extracts);
+    if super::dead_calls::enabled() {
+        spirv = super::dead_calls::run(spirv);
+    }
+    let above_cap = super::inline_auto::apply(stage, &mut spirv);
+    super::inline_loops::apply(&mut spirv, above_cap);
+    if stage != Stage::Mesh {
+        super::inline_expand::apply(&mut spirv);
+    }
+    super::reg_opt::apply(&mut spirv);
+    super::mem2reg::apply(&mut spirv);
+    if super::gvn::late_enabled() {
+        spirv = super::gvn::run(spirv, roles);
+    }
+    super::compute_opt::apply_post(stage, &mut spirv);
+    super::compute_opt::apply_speculate(stage, &mut spirv, roles);
+    super::compute_opt::apply_calls(stage, &mut spirv, roles);
+    if interlock {
+        match super::interlock::wrap(&spirv) {
+            Some(wrapped) => spirv = wrapped,
+            None => tracing::warn!("a primitive-ordered pixel program has no entry function to put the interlock around"),
+        }
+    }
+    spirv
+}

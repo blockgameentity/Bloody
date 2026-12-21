@@ -9,16 +9,41 @@
 //! before storing it. A variable that is address-taken (`escaped`) is left out, as the hoist's own
 //! invariance test leaves it out.
 //!
-//! `VICTORY_LICM_VARS=1` (default off, keyed): the cap sees these dwords. `=0` is the old count.
+//! `VICTORY_LICM_VARS` (keyed): `1` the cap sees these dwords (and defaults to 128, [`super::licm_budget::VARS_REGS`]);
+//! `0` is the old count; **`auto` (the default)** builds the module both ways and keeps the variable-aware one only
+//! when no loop runs more global loads or helper calls per iteration than in the plain one
+//! ([`super::licm_cost`]). The `1` form re-materialises the resolves it no longer hoists inside the loop: on the
+//! shadowmask kernels that is +120 loads in a 26k-line loop (SASS +11 %, spill unchanged), while on `Gather16` it
+//! removes the duplicated chains and saves loads (-7 % SASS, -29 % local spill).
 
 use std::collections::HashMap;
 
 use victory_spirv::ops::Op;
 use victory_spirv::parse::Instruction;
 
-/// Whether `VICTORY_LICM_VARS` is on.
-pub(crate) fn enabled() -> bool {
-    std::env::var("VICTORY_LICM_VARS").is_ok_and(|v| v != "0" && !v.is_empty())
+/// How `VICTORY_LICM_VARS` applies.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Mode {
+    /// `0` / `off`: the old count.
+    Off,
+    /// Any other value (`1`): always.
+    On,
+    /// Unset, empty or `auto`: per module, where the loops pay no more loads and calls.
+    Auto,
+}
+
+/// The mode a value of `VICTORY_LICM_VARS` names.
+pub(crate) fn parse(v: Option<&str>) -> Mode {
+    match v {
+        None | Some("" | "auto") => Mode::Auto,
+        Some("0" | "off") => Mode::Off,
+        Some(_) => Mode::On,
+    }
+}
+
+/// `VICTORY_LICM_VARS` as the environment has it.
+pub(crate) fn mode() -> Mode {
+    parse(std::env::var("VICTORY_LICM_VARS").ok().as_deref())
 }
 
 /// The dwords of the variable state live into each block. `spans[b]` is `(first, end)` of block `b` in

@@ -8,6 +8,8 @@
 //! state machine shows no difference here. That path has no register map, so memory, image writes
 //! and UB notes are what is compared.
 //!
+//! `ARCHDIFF_CFG_BASE` sets the baseline side of a switch that has a non-plain default.
+//!
 //! `ARCHDIFF_CFG_AB='VICTORY_GUARD_INLINE_LOOPS=1' ARCHDIFF_HASH=5b5e531f ARCHDIFF_PRINT_STEPS=1 ARCHDIFF_STEPS=50000000 \
 //!  cargo nextest run -p victory-spirv-emit cfg_ab --no-capture`
 
@@ -15,12 +17,21 @@ use super::archive;
 use super::tests_switch_ab::cost;
 use super::wg::WgVerdict;
 
+/// `ARCHDIFF_CFG_BASE=<VAR=v;VAR=v>`: what the "off" side sets for a switch whose unset state is not the plain
+/// translation (`VICTORY_LICM_VARS` is `auto` unset: `ARCHDIFF_CFG_BASE='VICTORY_LICM_VARS=0'`).
+fn base(key: &str) -> Option<String> {
+    let spec = std::env::var("ARCHDIFF_CFG_BASE").ok()?;
+    spec.split(';').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == key).map(|(_, v)| v.to_owned())
+}
+
 fn apply(cfg: &[(String, String)], on: bool) {
     for (k, v) in cfg {
         // SAFETY: nextest runs each test in its own process; this test is single-threaded.
         unsafe {
             if on {
                 std::env::set_var(k, v);
+            } else if let Some(base) = base(k) {
+                std::env::set_var(k, base);
             } else {
                 std::env::remove_var(k);
             }
