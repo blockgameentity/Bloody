@@ -569,3 +569,14 @@ predicted), `VICTORY_RAYBIN_COUNTER`. One warm (3,339 built, 0 refused, 226 s).
 - keep_whole fallback demotions 707 (5.97 s); merged REG scopes 548; tiles demoted needing readback 8,726 vs clean
   6,037; **261 of the 707 fallbacks were views demoted before** (`fallback_repeat_views`): a per-view quarantine
   would remove up to 37 %.
+
+## w232 (2026-12-21): `VICTORY_PCF_SHARED_TAIL` + `VICTORY_MIXED_QUARANTINE`
+
+- 120 s clean, no Xid. **13.5 fps, frame 76.8 ms, GPU 59.5 ms/frame, busy 75 %**; host load 13-19.
+- **Stalls on the path 8.3 %** (w231 12.0 %, w229 17.1 %); critical path 73.8 ms/frame (p50 67.7): job hooks 34.2
+  (table_stamp 11.2, execute_indirect 8.4), job title 21.2, GPU-wait 9.0, submit hooks 5.6.
+- keep_whole fallbacks 607 / 3.38 s (w231 707 / 5.97 s), repeats 149 (261). Quarantine: 607 views, 28,685 pages
+  added, 3,792 promotions withheld, relapses 66 active / 35 expired.
+- Placement census host reads 609 -> 687 MB/frame (view-length upper bounds): `cooling` 128 -> 292 (the quarantine's
+  held pages), `not_promoted` 199 -> 74. GPU time per frame unchanged against w227 (59.5).
+- Checkerboard_NoHair 3.07 ms/frame (offline SASS 21,072 -> 20,344 with the shared PCF tail); HairOnly 1.36.
