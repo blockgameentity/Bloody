@@ -428,3 +428,31 @@ From here the frame is the GPU's (63.3 ms/frame):
 - Ranks 41+ are 48 % of GPU time (1,227 small pipelines, 15.8 us/bind).
 - There are 2,254 `ALL_COMMANDS` marks/frame.
 Next phase: the shader translator.
+
+## w221 (2026-12-21): translator phase 2, first batch. GPU 63.3 -> 55.6 ms/frame (-12 %).
+
+Merged and warmed once (636 pipelines rebuilt, 0 refused):
+- `VICTORY_BARRIER_UNIFORM_VALU` (`ced08d57`): `CS_FormulaOperation` leaves the per-lane state machine.
+- `VICTORY_LICM_DEDUP` (`7e9e33b0`): one hoisted resolve per structural value. Shadow-mask hot-loop global loads -33/-37 %.
+- `VICTORY_TYPED_COLD_PIN` (`6e7f89da`): the cold typed-fetch decode stays a call in modules over ~60k instructions. ActivateRays -48 % words.
+
+`victory shader-stats` (driver SASS, offline):
+
+| kernel | SASS insts | shared | local |
+|---|---|---|---|
+| `CS_FormulaOperation` | 26,952 -> 10,504 | 45,072 -> 0 B | 384 -> 0 B |
+| shadow masks | 23,496 / 25,968 -> 21,160 / 23,504 | | |
+
+The shadow masks still use 168 registers.
+
+`target/loop/w221-translator-p2`: **13.1 fps, frame 76.8 ms, GPU 55.6 ms/frame (w220 63.3), busy 72 %**, so the frame is CPU-bound again at
+the same fps.
+
+| pipeline | w220 ms/frame | w221 ms/frame |
+|---|---|---|
+| `CS_FormulaOperation` | 1.2 | out of the top 14 |
+| HairOnly | 1.65 | 0.68 |
+| Checkerboard | 3.69 | 3.03 |
+| Gather16 | 1.74 | 1.46 |
+
+The lit world came at 46.7 s; 16 translations happened in the run.
