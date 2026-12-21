@@ -63,12 +63,9 @@ pub(super) fn write_back(key: PageKey, tile: &TileState, buf: &[u8]) -> Result<u
     let page_start = key.1 * GRANULE;
     let mut written = 0u64;
     for (b, l) in blocks_to_write(buf, 0, GRANULE as usize, &|o, l| is_hole(fd, page_start + o, l)) {
-        let at = page_start + b as u64;
-        let page = at & !4095;
-        let view = crate::phys::map_view(fd, page, (at - page) + l as u64, 4096).ok_or("map_view")?;
-        // SAFETY: view maps `(at - page) + l` bytes, shared and writable.
-        let out = unsafe { std::slice::from_raw_parts_mut(view.ptr.add((at - page) as usize), l) };
-        out.copy_from_slice(&buf[b..b + l]);
+        if !crate::phys::backing_io::write(fd, page_start + b as u64, &buf[b..b + l]) {
+            return Err("map_view".into());
+        }
         written += l as u64;
     }
     Ok(written)

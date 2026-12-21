@@ -157,18 +157,20 @@ pub(super) fn on_backing_written(backing: u64, offset: u64, len: u64) {
             }
             tile.punched.store(false, SeqCst);
             let at = key.1 * GRANULE + in_tile_off;
-            let page = at & !4095;
-            if let Some(view) = crate::phys::map_view(tile.fd.fd(), page, (at - page) + n, 4096) {
-                // SAFETY: view covers `(at - page) + n` bytes of the backing memfd.
-                let bytes = unsafe { std::slice::from_raw_parts(view.ptr.add((at - page) as usize), n as usize) };
+            let sent = crate::phys::backing_io::read_with(tile.fd.fd(), at, n, |bytes| {
                 if pool.upload_range(q.device(), &tile.slot, in_tile_off, bytes).is_ok() {
                     UPLOAD_BYTES.fetch_add(n, Relaxed);
                     super::seam::resync(key, in_tile_off, bytes);
                     if in_tile_off == 0 && n == GRANULE {
                         tile.upload_failed.store(false, SeqCst);
                     }
-                    continue;
+                    true
+                } else {
+                    false
                 }
+            });
+            if sent == Some(true) {
+                continue;
             }
             // The backing may now hold newer bytes than VRAM. A partial
             // success later cannot prove that the entire tile is coherent.

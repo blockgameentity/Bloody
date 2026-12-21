@@ -77,10 +77,7 @@ fn recount(m: &BTreeMap<PageKey, SeamPage>) {
 
 /// Runs `f` on the host bytes of the tile's page (a private mapping of the memfd, not the title's view).
 fn with_mem<R>(tile: &TileState, key: PageKey, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-    let view = crate::phys::map_view(tile.fd.fd(), key.1 * GRANULE, GRANULE, 4096)?;
-    // SAFETY: the view maps GRANULE bytes of the memfd page, shared and live until `view` drops.
-    let mem = unsafe { std::slice::from_raw_parts(view.ptr as *const u8, GRANULE as usize) };
-    Some(f(mem))
+    crate::phys::backing_io::read_with(tile.fd.fd(), key.1 * GRANULE, GRANULE, f)
 }
 
 /// `PROT_READ | PROT_WRITE` on title ranges whose trap counts stay as they are.

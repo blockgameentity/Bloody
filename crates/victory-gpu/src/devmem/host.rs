@@ -92,11 +92,10 @@ impl TitleHost {
         for (i, chunk) in bytes.chunks(GRANULE as usize).enumerate() {
             let g = (va + i as u64 * GRANULE) / GRANULE;
             let (fd, at, _) = self.backing.lock().get(&g).cloned().ok_or("no backing recorded for the granule")?;
-            let page = at & !4095;
-            let view = crate::phys::map_view(fd.fd(), page, (at - page) + chunk.len() as u64, 4096).ok_or("map_view")?;
-            // SAFETY: the view maps `(at - page) + len` bytes, shared and writable.
-            let out = unsafe { std::slice::from_raw_parts_mut(view.ptr.add((at - page) as usize), chunk.len()) };
-            out.copy_from_slice(chunk);
+            // `pwrite` into the memfd: no mapping, no address-space lock (`phys::backing_io`).
+            if !crate::phys::backing_io::write(fd.fd(), at, chunk) {
+                return Err("map_view".into());
+            }
         }
         Ok(())
     }
@@ -156,7 +155,6 @@ impl Host for TitleHost {
             let run = crate::phys::run_at(va + done).ok_or("not physical pages")?;
             let n = (run.va + run.len - (va + done)).min(len - done);
             let at = run.offset + (va + done - run.va);
-            let page = at & !4095;
             {
                 let owned = super::backing::Held::of(&run)?;
                 let mut b = self.backing.lock();
@@ -164,10 +162,8 @@ impl Host for TitleHost {
                     b.insert(g / GRANULE, (owned.clone(), at + (g - (va + done)), run.backing));
                 }
             }
-            let view = crate::phys::map_view(run.fd, page, (at - page) + n, 4096).ok_or("map_view")?;
-            // SAFETY: the view maps `(at - page) + n` bytes.
-            let bytes = unsafe { std::slice::from_raw_parts(view.ptr.add((at - page) as usize), n as usize) };
-            heaps[slot.heap as usize].0.upload(dev, slot.offset + done, bytes)?;
+            crate::phys::backing_io::read_with(run.fd, at, n, |bytes| heaps[slot.heap as usize].0.upload(dev, slot.offset + done, bytes))
+                .ok_or("map_view")??;
             done += n;
         }
         Ok(())
@@ -184,11 +180,11 @@ impl Host for TitleHost {
             let g = (va + done) / GRANULE;
             let (fd, at, _) = self.backing.lock().remove(&g).ok_or("no backing recorded for the granule")?;
             let n = GRANULE.min(len - done);
-            let page = at & !4095;
-            let view = crate::phys::map_view(fd.fd(), page, (at - page) + n, 4096).ok_or("map_view")?;
-            // SAFETY: the view maps `(at - page) + n` bytes, shared and writable.
-            let out = unsafe { std::slice::from_raw_parts_mut(view.ptr.add((at - page) as usize), n as usize) };
-            heap.read(dev, slot.offset + done, out)?;
+            let mut out = vec![0u8; n as usize];
+            heap.read(dev, slot.offset + done, &mut out)?;
+            if !crate::phys::backing_io::write(fd.fd(), at, &out) {
+                return Err("map_view".into());
+            }
             done += n;
         }
         Ok(())

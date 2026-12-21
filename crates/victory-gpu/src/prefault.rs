@@ -12,31 +12,103 @@
 //! `MADV_POPULATE_WRITE` (Linux 5.14) over [`SLICE`]-sized pieces takes and releases the lock
 //! per piece, so a writer gets in between; the pin that follows finds the pages present and is
 //! short. Same pages end up resident as the pin would have made. `VICTORY_IMPORT_PREFAULT=0`
-//! turns it off (the old single long pin); `=<MiB>` sets the slice (default 2).
+//! turns it off (the old single long pin); `=<MiB>` sets the slice (default 2), `VICTORY_IMPORT_PREFAULT_KIB=<KiB>` in KiB.
+//!
+//! **Adaptive (`VICTORY_PREFAULT_ADAPT`, default on, `=0` = fixed slices):** in w232 the census named a 2 MiB
+//! `MADV_POPULATE_WRITE` run of the `heap-publish` thread as the only holder while 6 writers queued behind it
+//! (192-738 ms at a time, the thread in `D` inside the populate: page allocation under memory pressure). A slice is
+//! a stretch in which the writer at the head of the queue, and with it every page fault, waits, and what it costs
+//! grows with its pages. On an idle machine a 2 MiB slice takes ~0.2 ms and a finer one only adds calls (the
+//! bench is noisy there), so the slice stays 2 MiB until one takes over 1.5 ms, then halves (down to 128 KiB)
+//! and doubles back once slices are fast again: a slow stretch is cut into pieces a waiter can get between.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Slice length in bytes; 0 = off.
 fn slice() -> u64 {
     static S: OnceLock<u64> = OnceLock::new();
-    *S.get_or_init(|| match std::env::var("VICTORY_IMPORT_PREFAULT").ok().as_deref() {
-        Some("0") => 0,
-        Some(v) => v.parse::<u64>().map_or(2 << 20, |m| m.max(1) << 20),
-        None => 2 << 20,
+    *S.get_or_init(|| {
+        if let Some(k) = std::env::var("VICTORY_IMPORT_PREFAULT_KIB").ok().and_then(|v| v.parse::<u64>().ok()) {
+            return k.max(4) << 10;
+        }
+        match std::env::var("VICTORY_IMPORT_PREFAULT").ok().as_deref() {
+            Some("0") => 0,
+            Some(v) => v.parse::<u64>().map_or(DEFAULT_SLICE, |m| m.max(1) << 20),
+            None => DEFAULT_SLICE,
+        }
     })
+}
+
+const DEFAULT_SLICE: u64 = 2 << 20;
+/// Finest slice the adaptive policy goes down to.
+const MIN_SLICE: u64 = 128 << 10;
+/// A slice slower than this halves the next one (microseconds); one faster than a fifth of it doubles it back.
+const SLOW_US: u64 = 1500;
+
+fn adaptive() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("VICTORY_PREFAULT_ADAPT").ok().as_deref(), Some("0" | "off")))
+}
+
+/// The slice after one of `cur` bytes took `took_us`, never above `base` or below [`MIN_SLICE`].
+pub(crate) fn next_slice(cur: u64, took_us: u64, base: u64) -> u64 {
+    let floor = MIN_SLICE.min(base);
+    if took_us > SLOW_US {
+        (cur / 2).max(floor)
+    } else if took_us < SLOW_US / 5 {
+        (cur * 2).min(base)
+    } else {
+        cur
+    }
+}
+
+static SLICE_US: AtomicU64 = AtomicU64::new(0);
+static SLICE_MAX_US: AtomicU64 = AtomicU64::new(0);
+static SLICE_OVER_1MS: AtomicU64 = AtomicU64::new(0);
+static SLICE_OVER_5MS: AtomicU64 = AtomicU64::new(0);
+
+/// `(name, value)` for the counters dump (`import.prefault_slice_*`): one `madvise` is one hold of the lock (read side,
+/// but a queued writer makes every later reader wait for it too), so its time is what a waiter can wait.
+pub fn fields() -> [(&'static str, u64); 4] {
+    [
+        ("import.prefault_slice_us", SLICE_US.load(Relaxed)),
+        ("import.prefault_slice_max_us", SLICE_MAX_US.load(Relaxed)),
+        ("import.prefault_slice_over_1ms", SLICE_OVER_1MS.load(Relaxed)),
+        ("import.prefault_slice_over_5ms", SLICE_OVER_5MS.load(Relaxed)),
+    ]
+}
+
+fn note_slice(us: u64) {
+    SLICE_US.fetch_add(us, Relaxed);
+    SLICE_MAX_US.fetch_max(us, Relaxed);
+    if us >= 1000 {
+        SLICE_OVER_1MS.fetch_add(1, Relaxed);
+        if us >= 5000 {
+            SLICE_OVER_5MS.fetch_add(1, Relaxed);
+        }
+    }
 }
 
 /// Populates `[ptr, ptr + len)` in slices of `slice` bytes. Returns the number of slices that
 /// were populated; stops at the first slice the kernel refuses (a `PROT_NONE` hole, no
 /// `MADV_POPULATE_*`): the import that follows then behaves as before.
 #[cfg(target_os = "linux")]
+#[cfg_attr(not(test), allow(dead_code))] // the fixed-slice form; `before_import` takes the adaptive one
 pub(crate) fn populate_sliced(ptr: usize, len: u64, slice: u64) -> u64 {
+    populate_with(ptr, len, slice, false)
+}
+
+/// [`populate_sliced`], with the slice following [`next_slice`] when `adapt`.
+#[cfg(target_os = "linux")]
+fn populate_with(ptr: usize, len: u64, slice: u64, adapt: bool) -> u64 {
     let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::Prefault);
     const PAGE: u64 = 4096;
     if slice == 0 || len == 0 {
         return 0;
     }
-    let slice = slice.max(PAGE) & !(PAGE - 1);
+    let base = slice.max(PAGE) & !(PAGE - 1);
+    let mut slice = base;
     let start = ptr as u64 & !(PAGE - 1);
     let end = (ptr as u64 + len + PAGE - 1) & !(PAGE - 1);
     let mut at = start;
@@ -44,8 +116,14 @@ pub(crate) fn populate_sliced(ptr: usize, len: u64, slice: u64) -> u64 {
     let mut advice = libc::MADV_POPULATE_WRITE;
     while at < end {
         let n = slice.min(end - at);
+        let began = std::time::Instant::now();
         // SAFETY: `madvise` over the caller's mapping; populate never changes contents.
         let r = unsafe { libc::madvise(at as *mut libc::c_void, n as usize, advice) };
+        let took = began.elapsed().as_micros() as u64;
+        note_slice(took);
+        if adapt {
+            slice = next_slice(slice, took, base) & !(PAGE - 1);
+        }
         if r != 0 {
             // A read-only mapping refuses the write form: try the read form once.
             if advice == libc::MADV_POPULATE_WRITE
@@ -74,6 +152,9 @@ pub(crate) fn before_import(ptr: usize, len: u64) {
     if s == 0 {
         return;
     }
+    #[cfg(target_os = "linux")]
+    let n = populate_with(ptr, len, s, adaptive());
+    #[cfg(not(target_os = "linux"))]
     let n = populate_sliced(ptr, len, s);
     if n > 0 {
         crate::counters::prefault(n);
@@ -112,6 +193,30 @@ mod tests {
         assert_eq!(populate_sliced(p + 100, len as u64 - 200, 1 << 20), 8);
         assert_eq!(resident(p, len), len / 4096);
         assert_eq!(populate_sliced(p, len as u64, 0), 0);
+    }
+
+    #[test]
+    fn a_slow_slice_halves_and_a_fast_one_doubles_back() {
+        let base = 2 << 20;
+        assert_eq!(next_slice(base, 5_000, base), 1 << 20);
+        assert_eq!(next_slice(1 << 20, 5_000, base), 512 << 10);
+        assert_eq!(next_slice(MIN_SLICE, 50_000, base), MIN_SLICE, "never below the floor");
+        assert_eq!(next_slice(512 << 10, 100, base), 1 << 20);
+        assert_eq!(next_slice(base, 100, base), base, "never above the base");
+        assert_eq!(next_slice(1 << 20, 800, base), 1 << 20, "in between: unchanged");
+        assert_eq!(next_slice(64 << 10, 5_000, 64 << 10), 64 << 10, "a base below the floor stays");
+    }
+
+    #[test]
+    fn adapting_populates_the_same_pages_as_fixed_slices() {
+        let len = 8 << 20;
+        let (a, b) = (map(len), map(len));
+        assert_eq!(resident(a, len), 0);
+        // A fixed run of 1 MiB slices and an adaptive one (slices change size with the clock) leave every page resident.
+        assert_eq!(populate_sliced(a + 100, len as u64 - 200, 1 << 20), 8);
+        assert!(populate_with(b + 100, len as u64 - 200, 1 << 20, true) >= 8);
+        assert_eq!(resident(a, len), resident(b, len));
+        assert_eq!(resident(b, len), len / 4096);
     }
 
     #[test]
@@ -165,6 +270,55 @@ mod tests {
             unsafe { libc::munmap(p as *mut _, big) };
         }
         eprintln!("{}", res.join("\n"));
+    }
+
+    /// What a writer of the address-space lock (the title's `mmap(MAP_FIXED)` of 64 KiB) waits while one thread
+    /// populates a fresh 256 MiB memfd view in slices of 2 MiB / 512 KiB / 128 KiB: p50 / p99 / max of the writer's
+    /// call, and the populate's own time (the cost of the finer slice). Run with `--run-ignored only --no-capture`.
+    #[test]
+    #[ignore = "bench: needs 256 MiB, ~3 s"]
+    fn bench_writer_wait_by_slice() {
+        let len = 256usize << 20;
+        let mut out = Vec::new();
+        for slice in [2u64 << 20, 512 << 10, 128 << 10] {
+            let p = memfd_view(len);
+            // A second fd to map the writer's pieces from.
+            // SAFETY: a memfd of our own for the writer's mappings.
+            let wfd = unsafe { libc::memfd_create(c"prefault-writer".as_ptr(), 0) };
+            assert!(wfd >= 0 && unsafe { libc::ftruncate(wfd, 64 << 20) } == 0);
+            let stop = AtomicBool::new(false);
+            let (lat, took) = std::thread::scope(|s| {
+                let w = s.spawn(|| {
+                    // SAFETY: a reservation replaced piece by piece.
+                    let base = unsafe { libc::mmap(std::ptr::null_mut(), 64 * (64 << 10), libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0) };
+                    assert_ne!(base, libc::MAP_FAILED);
+                    let (mut lat, mut i) = (Vec::<u32>::new(), 0usize);
+                    while !stop.load(Ordering::Relaxed) {
+                        let t = Instant::now();
+                        // SAFETY: inside the reservation.
+                        let q = unsafe { libc::mmap(base.cast::<u8>().add((i % 64) * (64 << 10)).cast(), 64 << 10, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_FIXED, wfd, ((i % 1000) * (64 << 10)) as libc::off_t) };
+                        lat.push(t.elapsed().as_micros() as u32);
+                        assert_ne!(q, libc::MAP_FAILED);
+                        i += 1;
+                        std::thread::sleep(std::time::Duration::from_micros(100));
+                    }
+                    lat
+                });
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                let t = Instant::now();
+                populate_sliced(p, len as u64, slice);
+                let took = t.elapsed();
+                stop.store(true, Ordering::Relaxed);
+                (w.join().unwrap(), took)
+            });
+            let mut lat = lat;
+            lat.sort_unstable();
+            let at = |q: f64| lat[((lat.len() as f64 * q) as usize).min(lat.len() - 1)];
+            out.push(format!("slice {:>5} KiB: populate {:?} | writer mmap p50 {} p99 {} max {} us (n={})", slice >> 10, took, at(0.5), at(0.99), at(1.0), lat.len()));
+            // SAFETY: our mapping and fd.
+            unsafe { libc::munmap(p as *mut _, len); libc::close(wfd) };
+        }
+        eprintln!("{}", out.join("\n"));
     }
 
     /// A `MAP_SHARED` memfd view like the title's pages, `len` bytes, not touched.

@@ -214,6 +214,8 @@ pub(crate) fn counts() -> impl Iterator<Item = (&'static str, u64)> {
             [("deferred_bytes", now), ("deferred_peak_bytes", peak), ("deferred_waiting", waiting)]
         })
         .chain(clip::fields())
+        .chain(os::fields())
+        .chain(backing_io::fields())
         .chain(trim::fields())
 }
 
@@ -331,6 +333,7 @@ pub(crate) fn place(address: u64) -> Option<Place> {
 
 mod backing;
 mod os;
+pub(crate) mod backing_io;
 pub(crate) mod trim;
 pub(crate) use os::{View, map_view};
 pub(crate) mod census;

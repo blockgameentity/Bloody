@@ -1,8 +1,8 @@
 //! The shadow's device-local buffer and the byte moves between it and the title's backing.
 //!
-//! Title bytes are only ever touched through a fresh shared mapping of the backing memfd
-//! (`phys::map_view`), never by their title address: the interior pages are `PROT_NONE` while the
-//! shadow lives, and the edge pages belong to the CPU's neighbours.
+//! Title bytes are only ever touched through the backing memfd (`phys::backing_io`: `pread` / `pwrite`, or a fresh
+//! shared mapping with `VICTORY_BACKING_IO=0`), never by their title address: the interior pages are `PROT_NONE`
+//! while the shadow lives, and the edge pages belong to the CPU's neighbours.
 
 use std::sync::Arc;
 
@@ -112,13 +112,15 @@ pub(super) fn segments(start: u64, len: u64, runs: &dyn Fn(u64) -> Option<PhysRu
     Some(out)
 }
 
-/// Runs `f` on the backing bytes `at..at+n` of `held`, through a mapping of our own.
-pub(super) fn with_bytes<R>(held: &Held, at: u64, n: u64, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
-    let page = at & !4095;
-    let view = crate::phys::map_view(held.fd(), page, (at - page) + n, 4096)?;
-    // SAFETY: the view maps `(at - page) + n` bytes of the backing, shared and writable.
-    let bytes = unsafe { std::slice::from_raw_parts_mut(view.ptr.add((at - page) as usize), n as usize) };
-    Some(f(bytes))
+/// Runs `f` on the backing bytes `at..at+n` of `held`: read with `pread`, no mapping of ours (`phys::backing_io`;
+/// `VICTORY_BACKING_IO=0` maps the memfd as before).
+pub(super) fn with_bytes<R>(held: &Held, at: u64, n: u64, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    crate::phys::backing_io::read_with(held.fd(), at, n, f)
+}
+
+/// Writes `bytes` at the backing offset `at` of `held` (`pwrite`).
+pub(super) fn put_bytes(held: &Held, at: u64, bytes: &[u8]) -> Option<()> {
+    crate::phys::backing_io::write(held.fd(), at, bytes).then_some(())
 }
 
 /// The backing bytes of one stretch.
@@ -156,7 +158,7 @@ mod tests {
         let r = PhysRun { va: 0x7000_0000, offset: 0, len: 1 << 20, backing: 9, fd, size: 1 << 20, keep: Arc::new(()) };
         let held = Held::of(&r).unwrap();
         let s = Seg { off: 0, len: 6, backing: 9, at: 0x1ffd, held };
-        with_bytes(&s.held, s.at, s.len, |b| b.copy_from_slice(&[1, 2, 3, 4, 5, 6])).unwrap();
+        put_bytes(&s.held, s.at, &[1, 2, 3, 4, 5, 6]).unwrap();
         assert_eq!(read_seg(&s).unwrap(), vec![1, 2, 3, 4, 5, 6]);
         // The write crossed a page edge and is visible at the next offsets of another stretch.
         let t = Seg { off: 0, len: 2, backing: 9, at: 0x2000, held: s.held.clone() };

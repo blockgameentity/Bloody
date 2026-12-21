@@ -165,3 +165,38 @@ fn resident_bytes_counts_what_was_touched() {
     let after = clip::resident_bytes(v.ptr, len as usize);
     assert!(after >= before + 3 * PG, "touching three pages made them resident ({before} -> {after})");
 }
+
+/// A page-aligned request is one `mmap` (no reservation to cut): same bytes, same alignment, one mapping, and
+/// the `munmap` on drop takes all of it away.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_aligned_view_is_one_mapping_with_the_bytes_of_the_reserved_one() {
+    let _serial = crate::test_serial::lock();
+    let maps = || std::fs::read_to_string("/proc/self/maps").unwrap().lines().count();
+    let len = 32 * PG;
+    let b = TestBacking::new(len);
+    let seed = map_view(b.0, 0, len, PG).unwrap();
+    fill(&seed, 32);
+    drop(seed);
+    let before = maps();
+    for (off, n) in [(0, 32 * PG), (4 * PG, 8 * PG), (31 * PG, PG), (5 * PG, 3 * PG + 17)] {
+        let direct = os::map_view_inner(b.0, off, n, PG, true).unwrap();
+        let reserved = os::map_view_inner(b.0, off, n, PG, false).unwrap();
+        assert_eq!(direct.ptr as u64 % PG, 0);
+        assert_ne!(direct.ptr, reserved.ptr);
+        // SAFETY: both map `n` bytes.
+        let (x, y) = unsafe { (std::slice::from_raw_parts(direct.ptr, n as usize), std::slice::from_raw_parts(reserved.ptr, n as usize)) };
+        assert_eq!(x, y, "the same bytes at {off}+{n}");
+        assert_eq!(x[0], (off / PG + 1) as u8);
+        // A store through one is visible through the other (one page cache).
+        // SAFETY: writable shared views.
+        unsafe { direct.ptr.write(0xEE) };
+        assert_eq!(unsafe { reserved.ptr.read() }, 0xEE);
+        unsafe { direct.ptr.write(x[0].wrapping_sub(0xEE).wrapping_add(0xEE)) };
+        assert!(maps() <= before + 2, "two views, at most two mappings");
+    }
+    assert!(maps() <= before, "every view unmapped: nothing left behind (a reservation tail would stay)");
+    // An alignment above a page still takes the reservation: the address is a multiple of it.
+    let big = os::map_view_inner(b.0, 0, 4 * PG, 16 * PG, true).unwrap();
+    assert_eq!(big.ptr as u64 % (16 * PG), 0);
+}

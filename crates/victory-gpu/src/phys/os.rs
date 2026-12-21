@@ -13,6 +13,18 @@
 
 pub(crate) use imp::*;
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+pub(crate) static MAP_CALLS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static MAP_US: AtomicU64 = AtomicU64::new(0);
+static UNMAP_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// `(name, value)` for the counters dump (`phys.map_view.*`): every call is an acquisition of the address-space lock
+/// for writing, `us` the wall time of the mapping calls (the wait for the lock included).
+pub(crate) fn fields() -> [(&'static str, u64); 3] {
+    [("map_view.calls", MAP_CALLS.load(Relaxed)), ("map_view.us", MAP_US.load(Relaxed)), ("map_view.unmaps", UNMAP_CALLS.load(Relaxed))]
+}
+
 /// A private view of a backing's chunk.
 pub(crate) struct View {
     /// First byte the caller asked for (a multiple of the alignment).
@@ -32,6 +44,7 @@ unsafe impl Sync for View {}
 impl Drop for View {
     fn drop(&mut self) {
         let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::TileMap);
+        UNMAP_CALLS.fetch_add(1, Relaxed);
         imp::unmap(self);
     }
 }
@@ -43,7 +56,39 @@ mod imp {
     /// Maps `len` bytes of `fd` from `offset`, shared, with the address a multiple of `align`.
     pub(crate) fn map_view(fd: i32, offset: u64, len: u64, align: u64) -> Option<View> {
         let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::TileMap);
+        let began = std::time::Instant::now();
+        let view = map_view_inner(fd, offset, len, align, direct());
+        super::MAP_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        super::MAP_US.fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        view
+    }
+
+    /// `VICTORY_MAP_VIEW_DIRECT` (default on, `=0` = reserve first, as before).
+    fn direct() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| !matches!(std::env::var("VICTORY_MAP_VIEW_DIRECT").ok().as_deref(), Some("0" | "off")))
+    }
+
+    /// The view of a page-aligned request: one `mmap` of the file, the kernel picks the address. The reservation
+    /// below exists so a *more* aligned address can be cut out of it; a page-aligned one needs none, and each
+    /// `mmap` is an acquisition of the address-space lock for writing (a queue every page fault waits behind).
+    fn map_view_direct(fd: i32, offset: u64, len: u64) -> Option<View> {
+        // SAFETY: a fresh shared mapping of the caller's fd; the kernel chooses the address.
+        let got = unsafe {
+            libc::mmap(std::ptr::null_mut(), len as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, offset as libc::off_t)
+        };
+        if got == libc::MAP_FAILED {
+            return None;
+        }
+        Some(View { ptr: got.cast(), len: len as usize, base: got.cast(), span: len as usize })
+    }
+
+    /// `map_view` with the reservation switch chosen by the caller (tests compare the two).
+    pub(crate) fn map_view_inner(fd: i32, offset: u64, len: u64, align: u64, direct: bool) -> Option<View> {
         let slack = if align > 4096 { align } else { 0 };
+        if slack == 0 && len > 0 && direct {
+            return map_view_direct(fd, offset, len);
+        }
         // SAFETY: an anonymous reservation first, so the aligned part can be
         // replaced by the file mapping without racing another mmap.
         let raw = unsafe {

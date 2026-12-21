@@ -34,7 +34,15 @@ pub(super) fn upload_and_init_batch_with<R>(
     use victory_devmem::vram::upload_segments;
     use victory_vulkan::sparse_window::slabs::{BatchTileUpload, TILE_SIZE};
 
-    let mut views_keep = Vec::new();
+    // Where each run's bytes live until the submit has copied them to staging: a buffer filled with `pread`
+    // (`phys::backing_io`, no mapping, no address-space lock) or, with `VICTORY_BACKING_IO=0`, a view of the memfd.
+    enum Keep {
+        Buf(Vec<u8>),
+        /// Only held: the unmap on drop is what ends it.
+        #[allow(dead_code)]
+        View(crate::phys::View),
+    }
+    let mut views_keep: Vec<Keep> = Vec::new();
     let mut uploads: Vec<BatchTileUpload<'_>> = Vec::with_capacity(items.len());
     let mut copied_bytes = 0u64;
     let runs = super::fast::coalesce_contiguous_runs(items, TILE_SIZE, |&(ps, _)| ps);
@@ -73,11 +81,21 @@ pub(super) fn upload_and_init_batch_with<R>(
             let map_len = (end_idx - idx) as u64 * TILE_SIZE;
             let page = map_start & !4095;
             let t = Instant::now();
-            let view = crate::phys::map_view(fd_raw, page, (map_start - page) + map_len, 4096);
+            let mut buf = crate::phys::backing_io::take_buf();
+            let base_ptr: *const u8 = if crate::phys::backing_io::fill_buf(fd_raw, map_start, map_len as usize, &mut buf) {
+                // The heap block does not move when the `Vec` does.
+                let p = buf.as_ptr();
+                views_keep.push(Keep::Buf(buf));
+                p
+            } else {
+                crate::phys::backing_io::give_buf(buf);
+                let view = crate::phys::map_view(fd_raw, page, (map_start - page) + map_len, 4096)?;
+                // SAFETY: the view maps `(map_start - page) + map_len` bytes.
+                let p = unsafe { view.ptr.add((map_start - page) as usize) } as *const u8;
+                views_keep.push(Keep::View(view));
+                p
+            };
             UPLOAD_MAP_US.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
-            let view = view?;
-            let base_ptr = unsafe { view.ptr.add((map_start - page) as usize) };
-            views_keep.push(view);
             for k in idx..end_idx {
                 let ptr = unsafe { base_ptr.add((k - idx) * TILE_SIZE as usize) };
                 // SAFETY: `views_keep` stays alive until after `init_tiles_batch` waits on its fence.
@@ -91,6 +109,10 @@ pub(super) fn upload_and_init_batch_with<R>(
     let res = submit(device, &uploads);
     UPLOAD_SUBMIT_US.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
     drop(uploads);
-    drop(views_keep);
+    for k in views_keep {
+        if let Keep::Buf(b) = k {
+            crate::phys::backing_io::give_buf(b);
+        }
+    }
     res.ok().map(|r| (r, copied_bytes))
 }

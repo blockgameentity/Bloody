@@ -90,11 +90,9 @@ impl Chunk {
     /// Backing bytes `start+off .. +n` (written by someone other than the GPU) into VRAM at `off`.
     pub(super) fn upload_range(&self, start: u64, off: u64, n: u64) -> Result<(), String> {
         let at = start + off;
-        let page = at & !4095;
-        let view = crate::phys::map_view(self.fd.fd(), page, (at - page) + n, 4096).ok_or("map_view")?;
-        // SAFETY: the view maps `(at - page) + n` bytes of the backing, shared.
-        let bytes = unsafe { std::slice::from_raw_parts(view.ptr.add((at - page) as usize), n as usize) };
-        self.heap.upload_on(device()?, Lane::Transfer, off, bytes)
+        // `pread` into a buffer of this thread (no mapping, no address-space lock; `VICTORY_BACKING_IO=0` maps).
+        crate::phys::backing_io::read_with(self.fd.fd(), at, n, |bytes| self.heap.upload_on(device()?, Lane::Transfer, off, bytes))
+            .ok_or("map_view")?
     }
 
     /// The chunk's `VkDeviceMemory` and memory type (bound into the sparse window, `vram_sparse`).
@@ -305,12 +303,9 @@ impl Chunk {
         let base = key_start + s.off;
         let mut written = 0;
         for (b, l) in blocks_to_write(&buf, s.off, GRANULE as usize, &|o, l| is_hole(fd, key_start + o, l)) {
-            let at = base + b as u64;
-            let page = at & !4095;
-            let view = crate::phys::map_view(fd, page, (at - page) + l as u64, 4096).ok_or("map_view")?;
-            // SAFETY: the view maps `(at - page) + l` bytes, shared and writable.
-            let out = unsafe { std::slice::from_raw_parts_mut(view.ptr.add((at - page) as usize), l) };
-            out.copy_from_slice(&buf[b..b + l]);
+            if !crate::phys::backing_io::write(fd, base + b as u64, &buf[b..b + l]) {
+                return Err("map_view".into());
+            }
             written += l as u64;
         }
         reprotect(&[(s.va, s.len)], true)?;
@@ -379,12 +374,9 @@ impl victory_devmem::vram::Mover<Arc<Chunk>> for Mover {
             let piece = &mut buf[..n as usize];
             chunk.heap.read_on(dev, Lane::Transfer, off, piece)?;
             for (b, l) in blocks_to_write(piece, off, GRANULE as usize, &|o, l| is_hole(fd, start + o, l)) {
-                let at = start + off + b as u64;
-                let page = at & !4095;
-                let view = crate::phys::map_view(fd, page, (at - page) + l as u64, 4096).ok_or("map_view")?;
-                // SAFETY: the view maps `(at - page) + l` bytes, shared and writable.
-                let out = unsafe { std::slice::from_raw_parts_mut(view.ptr.add((at - page) as usize), l) };
-                out.copy_from_slice(&piece[b..b + l]);
+                if !crate::phys::backing_io::write(fd, start + off + b as u64, &piece[b..b + l]) {
+                    return Err("map_view".into());
+                }
                 written += l as u64;
             }
             off += n;

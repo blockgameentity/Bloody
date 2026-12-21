@@ -20,7 +20,7 @@ use victory_devmem::park::Fault;
 
 use super::coherence::{Cause, State, may_create, poison_bytes, readback_bytes};
 use super::edge::{self, Outcome};
-use super::device::{Buf, Seg, read_seg, segments, with_bytes};
+use super::device::{Buf, Seg, put_bytes, read_seg, segments, with_bytes};
 use super::home::{Life, finish_aborted};
 use super::plan::Plan;
 use super::watch::{self, Phase};
@@ -103,7 +103,7 @@ pub(super) fn read_host(segs: &[Seg], off: u64, len: u64) -> Option<Vec<u8>> {
 
 pub(super) fn write_host(segs: &[Seg], off: u64, bytes: &[u8]) -> Option<()> {
     each_part(segs, off, bytes.len() as u64, |s, so, n, at| {
-        with_bytes(&s.held, s.at + so, n, |b| b.copy_from_slice(&bytes[at as usize..(at + n) as usize]))
+        put_bytes(&s.held, s.at + so, &bytes[at as usize..(at + n) as usize])
     })
 }
 
