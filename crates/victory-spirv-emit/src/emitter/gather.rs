@@ -111,6 +111,12 @@ impl Emitter<'_> {
         };
         let component = b.constant_u32(if g.compare.is_some() { 0 } else { g.component });
         let texels = b.image_gather(self.types.f32_4, sampled, coordinate, component, ImageOperands::None);
+        // The two arms of an aliased shadow lookup share the compare and the blend (`pcf_share`).
+        if let Some(point) = g.pcf
+            && self.pcf_defer(b, image_ty, sampled, img_dim, coordinate0, texels, g.compare, point)
+        {
+            return texels;
+        }
         let compared = self.gather_compared(b, texels, g.compare);
         match g.pcf {
             Some(point) => self.pcf_blend(b, image_ty, sampled, img_dim, coordinate0, compared, point),

@@ -53,28 +53,46 @@ impl Emitter<'_> {
         passes: Id,
         point: Id,
     ) -> Id {
+        let (f32_, i32_) = (self.types.f32_, self.types.i32_);
+        let size = self.pcf_size(b, image_ty, sampled, img_dim);
+        let mut weight = Vec::with_capacity(2);
+        for k in 0..2u32 {
+            let extent = b.composite_extract(i32_, size, k);
+            weight.push(self.pcf_weight(b, extent, |b| b.composite_extract(f32_, coordinate, k), point));
+        }
+        self.pcf_lerp(b, passes, [weight[0], weight[1]])
+    }
+
+    /// The size of the sampled image's base level: `(w, h[, layers])`, one `ImageQuerySizeLod`.
+    pub(super) fn pcf_size(&mut self, b: &mut Builder, image_ty: Id, sampled: Id, img_dim: ImageDim) -> Id {
         if !self.image_query_cap {
             self.image_query_cap = true;
             b.capability(victory_spirv::ops::Capability::ImageQuery);
         }
-        let (f32_, i32_, bool_) = (self.types.f32_, self.types.i32_, self.types.bool_);
         let image = b.image_from_sampled(image_ty, sampled);
-        let size_ty = b.vector(i32_, if img_dim == ImageDim::TwoDArray { 3 } else { 2 });
+        let size_ty = b.vector(self.types.i32_, if img_dim == ImageDim::TwoDArray { 3 } else { 2 });
         let zero_i = b.constant_i32(0);
-        let size = b.image_query_size_lod(size_ty, image, zero_i);
+        b.image_query_size_lod(size_ty, image, zero_i)
+    }
+
+    /// The bilinear weight along one axis: `fract(at * extent - 0.5)`, rounded to 0 or 1 for a
+    /// point-filtered S#. `at` makes the coordinate's component (so the old emission order stays).
+    pub(super) fn pcf_weight(&mut self, b: &mut Builder, extent: Id, at: impl FnOnce(&mut Builder) -> Id, point: Id) -> Id {
+        let (f32_, bool_) = (self.types.f32_, self.types.bool_);
         let (half, one, zero) = (b.constant_f32(0.5), b.constant_f32(1.0), b.constant_f32(0.0));
-        let mut weight = Vec::with_capacity(2);
-        for k in 0..2u32 {
-            let extent = b.composite_extract(i32_, size, k);
-            let n = b.convert_s_to_f(f32_, extent);
-            let at = b.composite_extract(f32_, coordinate, k);
-            let scaled = b.fmul(f32_, at, n);
-            let t = b.fsub(f32_, scaled, half);
-            let f = self.glsl(b, f32_, Glsl::Fract, &[t]);
-            let far = b.ford_greater_than_equal(bool_, f, half);
-            let nearest = b.select(f32_, far, one, zero);
-            weight.push(b.select(f32_, point, nearest, f));
-        }
+        let n = b.convert_s_to_f(f32_, extent);
+        let at = at(b);
+        let scaled = b.fmul(f32_, at, n);
+        let t = b.fsub(f32_, scaled, half);
+        let f = self.glsl(b, f32_, Glsl::Fract, &[t]);
+        let far = b.ford_greater_than_equal(bool_, f, half);
+        let nearest = b.select(f32_, far, one, zero);
+        b.select(f32_, point, nearest, f)
+    }
+
+    /// The four compare results `passes` blended by the two weights, in all four channels.
+    pub(super) fn pcf_lerp(&mut self, b: &mut Builder, passes: Id, weight: [Id; 2]) -> Id {
+        let f32_ = self.types.f32_;
         let p: Vec<Id> = (0..4).map(|k| b.composite_extract(f32_, passes, k)).collect();
         // Rows of v0 (z, w) and of v1 (y, x), each blended along u, then along v.
         let mix = |b: &mut Builder, a: Id, c: Id, w: Id| {

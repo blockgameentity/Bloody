@@ -93,9 +93,14 @@ impl<'a> Emitter<'a> {
         if !forward {
             self.flush_and_clear_ssa(b);
         }
+        // A shadow lookup's arms stop at the gather and the size query: no words to join.
+        let split = forward && self.pcf_split_wanted(inst, ext, other);
+        if split {
+            self.pcf_split_begin();
+        }
         let finish = |s: &mut Self, b: &mut Builder| {
             if let Some(saved) = &saved {
-                let words: Vec<_> = inst.writes.iter().map(|&(r, _)| s.load_reg_i32(b, r)).collect();
+                let words: Vec<_> = if split { Vec::new() } else { inst.writes.iter().map(|&(r, _)| s.load_reg_i32(b, r)).collect() };
                 s.ssa_cache.restore(saved);
                 words
             } else {
@@ -129,6 +134,9 @@ impl<'a> Emitter<'a> {
         for (&(reg, _), (a, c)) in inst.writes.iter().zip(left.into_iter().zip(right)) {
             let value = b.phi(self.types.i32_, &[(a, left_end), (c, right_end)]);
             self.store_i32(b, reg, value);
+        }
+        if split {
+            self.pcf_join(b, inst, left_end, right_end)?;
         }
         Ok(())
     }

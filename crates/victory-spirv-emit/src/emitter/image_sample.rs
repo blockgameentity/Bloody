@@ -18,7 +18,7 @@
 //! packed `f16x2` words (`PackHalf2x16`) when `d16` is set.
 
 use victory_shader::gfx10::{Fields, Operand};
-use victory_shader::ir::{Inst, Reg};
+use victory_shader::ir::Inst;
 use victory_spirv::Id;
 use victory_spirv::builder::Builder;
 use victory_spirv::enums::StorageClass;
@@ -48,19 +48,19 @@ pub(super) use sample_lod::SampleLod;
 
 /// Parsed MIMG modifier flags for `image_sample*` / `image_gather4*`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct SampleMods {
-    offset: bool,
-    bias: bool,
-    compare: bool,
-    derivs: bool,
+pub(super) struct SampleMods {
+    pub(super) offset: bool,
+    pub(super) bias: bool,
+    pub(super) compare: bool,
+    pub(super) derivs: bool,
     grad16: bool,
-    lod: bool,
+    pub(super) lod: bool,
     lod_zero: bool,
     clamp: bool,
-    gather: bool,
+    pub(super) gather: bool,
 }
 
-fn parse_sample_mods(name: &str) -> SampleMods {
+pub(super) fn parse_sample_mods(name: &str) -> SampleMods {
     let mut mods = SampleMods {
         gather: name.starts_with("image_gather4"),
         ..SampleMods::default()
@@ -124,15 +124,12 @@ impl<'a> Emitter<'a> {
             dmask,
             dim,
             a16,
-            d16,
-            tfe,
-            lwe,
             ..
         } = &inst.fields
         else {
             return Err(unsupported(inst));
         };
-        let Operand::Vector { reg, .. } = *data else {
+        let Operand::Vector { .. } = *data else {
             return Err(unsupported(inst));
         };
         let mods = parse_sample_mods(inst.name());
@@ -306,6 +303,9 @@ impl<'a> Emitter<'a> {
             self.pending_gather = Some(super::gather::Gather { component, offset: gather_offset, compare, level, pcf: None });
         }
         let zero_i = b.constant_i32(0);
+        // Under `pcf_share` the two simple paths below hand the gather over instead of blending it.
+        let split = pcf && !heap && self.pcf_split.is_some() && (slot.is_some() || (img_dim == ImageDim::TwoD && dref.is_none()));
+        self.pcf_arm(split);
         let texel = if heap {
             let sampled = self.heap_sampled(b, img_dim, hslot)?;
             self.emit_sample_with(b, sampled, coordinate, lod, None)
@@ -345,45 +345,11 @@ impl<'a> Emitter<'a> {
 
         self.heap_leftover_sampler = None;
         self.pending_gather = None;
-
-        // `dmask` picks the components, and they land in consecutive registers
-        // from `data` (packed 2x `f16` per register when `d16` is set). A
-        // gather returns four texels of the one component `dmask` names.
-        let dmask = if mods.gather || *dmask == 0 {
-            0xF
-        } else {
-            *dmask
-        };
-        let mut channels = Vec::with_capacity(4);
-        for k in 0..4u8 {
-            if (dmask >> k) & 1 != 0 {
-                channels.push(b.composite_extract(self.types.f32_, texel, u32::from(k)));
-            }
+        // The two aliases' arms met in one shared PCF tail (`pcf_share`): it stores the result.
+        if split {
+            return if self.pcf_took_arm() { Ok(()) } else { Err(unsupported(inst)) };
         }
-        let mut to = 0u8;
-        if *d16 {
-            let zero_f = b.constant_f32(0.0);
-            for pair in channels.chunks(2) {
-                let c0 = pair[0];
-                let c1 = pair.get(1).copied().unwrap_or(zero_f);
-                let vec2 = b.composite_construct(self.types.f32_2, &[c0, c1]);
-                let packed = self.glsl(b, self.types.u32_, Glsl::PackHalf2x16, &[vec2]);
-                let bits = b.bitcast(self.types.i32_, packed);
-                self.store_i32(b, Reg::V(reg.wrapping_add(to)), bits);
-                to += 1;
-            }
-        } else {
-            for ch in channels {
-                let bits = b.bitcast(self.types.i32_, ch);
-                self.store_i32(b, Reg::V(reg.wrapping_add(to)), bits);
-                to += 1;
-            }
-        }
-        if *tfe || *lwe {
-            let zero = b.constant_i32(0);
-            self.store_i32(b, Reg::V(reg.wrapping_add(to)), zero);
-        }
-        Ok(())
+        self.store_sample_result(b, inst, texel)
     }
 
     /// Loads the Set 1 `OpTypeSampledImage` at `index` and emits the SPIR-V
