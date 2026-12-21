@@ -165,7 +165,7 @@ fn fast_precheck(
             va += GRANULE;
             continue;
         }
-        if reg.is_host_or_cooling(key, now)
+        if super::mixedq::cooling(&reg, key, now)
             || reg.is_view_rejected(key)
             || reg.is_va_excluded(va)
             || in_heap(va)
@@ -273,7 +273,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
                 continue;
             }
             let blocked = if fast {
-                reg.is_host_or_cooling(key, now) || reg.is_view_rejected(key)
+                super::mixedq::cooling(&reg, key, now) || reg.is_view_rejected(key)
             } else {
                 reg.is_host(key)
             };
@@ -415,7 +415,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
         let fresh_ok = !fresh.is_empty() && fast::skip_epoch() == epoch0;
         for (i, cand) in cands.into_iter().take(room).enumerate() {
             let blocked = if fast {
-                reg.is_host_or_cooling(cand.key, now) || reg.is_view_rejected(cand.key)
+                super::mixedq::cooling(&reg, cand.key, now) || reg.is_view_rejected(cand.key)
             } else {
                 reg.is_host(cand.key)
             };

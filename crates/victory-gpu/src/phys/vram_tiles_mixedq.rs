@@ -1,0 +1,204 @@
+//! Mixed-view quarantine (`VICTORY_MIXED_QUARANTINE`, default on, `=0` = the old behaviour): after `keep_whole` had to demote a view, its pages
+//! stay off the tiles for a bounded time, so the promoter does not make them tiles again just for the next stamp to demote them again.
+//!
+//! **Why (w231, `docs/status/stamp-stalls-2026-12-21.md`).** 707 synchronous fallback demotions cost the job threads 5.97 s; 261 of them were views
+//! that had been demoted before (`keep_whole.fallback_repeat_views`), and 77 % of the run's demotions were collateral of a mixed view: promoted
+//! (an upload), then taken back (a gate wait, a readback). A view is mixed because one of its pages is cooling or banned (the seam page it shares with
+//! a neighbour the CPU writes). The demotion already cools the view's tiles, but only until the cause's own cooldown ends (or 240 frames for a
+//! banned page): then the promoter promotes the whole view again, the CPU writes the seam page again, and the view is mixed again.
+//! (`vram_tiles_hot_quarantine.rs` is the same idea for the neighbours of a faulted page, but only with `VICTORY_VRAM_PROMOTE_HOT=1`.)
+//!
+//! **The rule.** The fallback of a view quarantines **all** of its pages (`TileRegistry::quarantine_pages`): until `now + hold`, where `hold` is
+//! `base` (`VICTORY_MIXED_QUARANTINE_FRAMES`, 600) for a view not seen before, `base << repeats` (at most `<< 4`, 9600) for a view demoted again, and at least twice
+//! the gap since its last demotion (a view that relapses every `g` frames is held through the next relapse), never more than `max`
+//! (`VICTORY_MIXED_QUARANTINE_MAX_FRAMES`, 19200) before it is rounded up to a 64-frame grid and never shorter than the cause's own hold. Its tiles are demoted with
+//! a hold until then (`MixedHold`, no strike) and its other pages get the same cooldown, **all expiring together**: a cause page that cooled
+//! shorter than the rest would be promoted alone and make the view mixed again. Every promotion path already refuses a cooling page.
+//!
+//! **What does not change.** What the GPU reads: a quarantined page is a host page, which is what the demotion made it. The view is the unit:
+//! pages of a view never demoted by the fallback are never held (a test proves a never-mixed view loses no promotion). Memory is bounded: a
+//! direct-mapped table of [`SLOTS`] views here, at most `VICTORY_MIXED_QUARANTINE_PAGES` (32768) pages in the registry (a page over the cap is
+//! not held, i.e. the old behaviour), swept as holds end. No bytes are kept twice. Deterministic: frames, the view and the call order.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use parking_lot::Mutex;
+use victory_devmem::GRANULE;
+use victory_devmem::vram_tiles::PageKey;
+
+use super::reglock::Registry;
+
+/// Views remembered (direct-mapped by hash: a collision forgets the older view).
+pub(super) const SLOTS: usize = 1024;
+const GRID_FRAMES: u64 = 64;
+/// The most a hold doubles: `base << 4`.
+const MAX_SHIFT: u32 = 4;
+
+static ADDED: AtomicU64 = AtomicU64::new(0);
+static WITHHELD: AtomicU64 = AtomicU64::new(0);
+static EXPIRED: AtomicU64 = AtomicU64::new(0);
+static ACTIVE: AtomicU64 = AtomicU64::new(0);
+static VIEWS: AtomicU64 = AtomicU64::new(0);
+static RELAPSE_ACTIVE: AtomicU64 = AtomicU64::new(0);
+static RELAPSE_EXPIRED: AtomicU64 = AtomicU64::new(0);
+static TOO_LARGE: AtomicU64 = AtomicU64::new(0);
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+}
+
+pub(super) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MIXED_QUARANTINE").map_or(true, |v| v.trim() != "0"))
+}
+
+fn base_frames() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| env_u64("VICTORY_MIXED_QUARANTINE_FRAMES", 600))
+}
+
+fn max_frames() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| env_u64("VICTORY_MIXED_QUARANTINE_MAX_FRAMES", 19_200).max(base_frames()))
+}
+
+fn max_pages() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| env_u64("VICTORY_MIXED_QUARANTINE_PAGES", 32_768) as usize)
+}
+
+/// What the table remembers of a view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Seen {
+    pub hash: u64,
+    /// The frame of its last fallback demotion.
+    pub last: u64,
+    /// Fallbacks before that one.
+    pub repeats: u32,
+    /// The frame its last quarantine ends.
+    pub until: u64,
+}
+
+const EMPTY: Seen = Seen { hash: 0, last: 0, repeats: 0, until: 0 };
+static TABLE: Mutex<[Seen; SLOTS]> = Mutex::new([EMPTY; SLOTS]);
+
+pub(super) fn view_hash(start: u64, len: u64) -> u64 {
+    (start.wrapping_mul(0xD6E8_FEB8_6659_FD93) ^ len.wrapping_mul(0xA076_1D64_78BD_642F)).rotate_left(31) | 1
+}
+
+fn slot_of(hash: u64) -> usize {
+    (hash >> 24) as usize % SLOTS
+}
+
+/// The frame a quarantine begun at `now` ends, and the repeat count after it: `prev` is the view's last entry (`None` = not seen).
+pub(super) fn plan(prev: Option<Seen>, now: u64, base: u64, max: u64) -> (u64, u32) {
+    let (repeats, gap) = prev.map_or((0, 0), |p| (p.repeats.saturating_add(1), now.saturating_sub(p.last)));
+    let hold = (base << repeats.min(MAX_SHIFT)).max(gap.saturating_mul(2)).min(max.max(base));
+    (now.saturating_add(hold).checked_next_multiple_of(GRID_FRAMES).unwrap_or(u64::MAX), repeats)
+}
+
+/// A view's quarantine: its pages' keys and when it ends.
+pub(super) struct Quarantine {
+    pub until: u64,
+    /// When the tiles' own hold would have ended (the cause's, else `now`): what `withheld` counts from.
+    pub base: u64,
+    pub keys: Vec<PageKey>,
+}
+
+/// The tile pages behind the granules of `[start, start + len)` (`key_of` = the XMem books' answer for a granule address).
+pub(super) fn keys_of(start: u64, len: u64, key_of: impl Fn(u64) -> Option<PageKey>) -> Vec<PageKey> {
+    let (lo, hi) = (start & !(GRANULE - 1), start.saturating_add(len).saturating_add(GRANULE - 1) & !(GRANULE - 1));
+    let mut keys: Vec<PageKey> = (lo / GRANULE..hi / GRANULE).filter_map(|g| key_of(g * GRANULE)).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+/// The fallback demotion of `[start, start + len)` at `now`, whose tiles would otherwise hold until `cause_hold`: records the view and
+/// returns its quarantine (`None`: off, or a view too big for the book).
+pub(super) fn admit(start: u64, len: u64, cause_hold: Option<u64>, now: u64) -> Option<Quarantine> {
+    if !enabled() || !super::fast::fast_enabled() || len == 0 || len / GRANULE + 2 > max_pages() as u64 {
+        if enabled() && super::fast::fast_enabled() && len != 0 {
+            TOO_LARGE.fetch_add(1, Relaxed);
+        }
+        return None;
+    }
+    let hash = view_hash(start, len);
+    let (until, repeats, prev) = {
+        let mut table = TABLE.lock();
+        let slot = &mut table[slot_of(hash)];
+        let prev = (slot.hash == hash).then_some(*slot);
+        let (until, repeats) = plan(prev, now, base_frames(), max_frames());
+        let until = until.max(cause_hold.unwrap_or(0));
+        *slot = Seen { hash, last: now, repeats, until };
+        (until, repeats, prev)
+    };
+    VIEWS.fetch_add(1, Relaxed);
+    if let Some(p) = prev {
+        let cell = if p.until > now { &RELAPSE_ACTIVE } else { &RELAPSE_EXPIRED };
+        cell.fetch_add(1, Relaxed);
+    }
+    let _ = repeats;
+    let keys = keys_of(start, len, |va| {
+        let run = super::super::run_at(va).filter(|r| r.fd >= 0 && r.va <= va && r.va + r.len >= va + GRANULE)?;
+        Some((run.backing, (run.offset + (va - run.va)) / GRANULE))
+    });
+    Some(Quarantine { until, base: cause_hold.unwrap_or(now), keys })
+}
+
+/// The hold the view's tiles are demoted with: the longer of the cause's and the quarantine's.
+pub(super) fn hold(cause_hold: Option<u64>, q: Option<&Quarantine>) -> Option<u64> {
+    match q {
+        Some(q) => Some(q.until.max(cause_hold.unwrap_or(0))),
+        None => cause_hold,
+    }
+}
+
+/// Records the quarantine in the registry (under the caller's `REG` scope: the demotion's first lookup).
+pub(super) fn record(reg: &mut Registry, q: &Quarantine) {
+    let now = crate::frame::current();
+    let added = reg.quarantine_pages(&q.keys, q.until, q.base, now, max_pages());
+    ADDED.fetch_add(added as u64, Relaxed);
+    ACTIVE.store(reg.quarantine_len() as u64, Relaxed);
+}
+
+/// `is_host_or_cooling` for a promotion path, counting a refusal that only the quarantine explains (once per page and episode).
+#[inline]
+pub(super) fn cooling(reg: &Registry, key: PageKey, now: u64) -> bool {
+    let cooling = reg.is_host_or_cooling(key, now);
+    if cooling && reg.quarantine_len() != 0 && reg.note_withheld(key, now) {
+        WITHHELD.fetch_add(1, Relaxed);
+    }
+    cooling
+}
+
+/// The tick's cooldown sweep: ends the quarantines that are over, then `has_expired_cooldown`.
+pub(super) fn expire(reg: &mut Registry, now: u64) -> bool {
+    let n = reg.sweep_quarantine(now);
+    if n != 0 {
+        EXPIRED.fetch_add(n as u64, Relaxed);
+        ACTIVE.store(reg.quarantine_len() as u64, Relaxed);
+    }
+    reg.has_expired_cooldown(now)
+}
+
+pub(super) fn counts(out: &mut Vec<(String, u64)>) {
+    for (name, v) in [
+        ("on", u64::from(enabled())),
+        ("added", ADDED.load(Relaxed)),
+        ("withheld", WITHHELD.load(Relaxed)),
+        ("expired", EXPIRED.load(Relaxed)),
+        ("active", ACTIVE.load(Relaxed)),
+        ("views", VIEWS.load(Relaxed)),
+        ("relapse_active", RELAPSE_ACTIVE.load(Relaxed)),
+        ("relapse_expired", RELAPSE_EXPIRED.load(Relaxed)),
+        ("too_large", TOO_LARGE.load(Relaxed)),
+    ] {
+        out.push((format!("vram_tiles.quarantine.{name}"), v));
+    }
+}
+
+#[cfg(test)]
+#[path = "vram_tiles_mixedq_tests.rs"]
+mod tests;

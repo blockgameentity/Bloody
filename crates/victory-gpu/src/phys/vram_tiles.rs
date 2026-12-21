@@ -15,10 +15,8 @@
 mod promote;
 #[path = "vram_tiles_written.rs"]
 pub(crate) mod written;
-#[path = "vram_tiles_batch.rs"]
-mod batch;
-#[path = "vram_tiles_evict.rs"]
-mod evict;
+#[path = "vram_tiles_batch.rs"] mod batch;
+#[path = "vram_tiles_evict.rs"] mod evict;
 #[path = "vram_tiles_fast.rs"]
 mod fast;
 #[path = "vram_tiles_upload.rs"]
@@ -49,8 +47,8 @@ mod seam;
 pub(crate) mod coherent;
 #[path = "vram_tiles_walk.rs"] mod walk;
 #[path = "vram_tiles_pace.rs"] mod pace;
-#[path = "vram_tiles_hot.rs"]
-pub(crate) mod hot;
+#[path = "vram_tiles_hot.rs"] pub(crate) mod hot;
+#[path = "vram_tiles_mixedq.rs"] mod mixedq;
 #[path = "vram_tiles_reglock.rs"] mod reglock;
 #[path = "vram_tiles_phase.rs"] mod phase;
 #[path = "vram_tiles_pipe.rs"] mod pipe;
@@ -474,11 +472,11 @@ pub(crate) fn pin_host_import(start: u64, len: u64) -> Option<pin::HostImportPin
 
 /// Demotes any live or pending tiles overlapping `[start, start + len)` with cooldown.
 pub(crate) fn demote_overlapping(start: u64, len: u64) -> usize {
-    demote_overlapping_held(start, len, None)
+    demote_overlapping_held(start, len, None, None)
 }
 
 /// [`demote_overlapping`] with the tiles cooling until `hold` (no strike) instead of an escalating cooldown.
-fn demote_overlapping_held(start: u64, len: u64, hold: Option<u64>) -> usize {
+fn demote_overlapping_held(start: u64, len: u64, hold: Option<u64>, q: Option<&mixedq::Quarantine>) -> usize {
     if !enabled() || len == 0 {
         return 0;
     }
@@ -486,7 +484,7 @@ fn demote_overlapping_held(start: u64, len: u64, hold: Option<u64>) -> usize {
     let (mut at, end, mut done) = (start, start.saturating_add(len.min(MAX_ENSURE_SPAN)), 0);
     while at < end {
         let bytes = (end - at).min(64 << 20);
-        done += sync::demote_mixed_range(at, bytes, hold);
+        done += sync::demote_mixed_range(at, bytes, hold, q.filter(|_| at == start));
         at += bytes;
     }
     done

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use victory_devmem::vram_tiles::TileMap;
 
-use super::{LIVE, MAX_ENSURE_SPAN, PUBLISHED, batch, cause, demote_overlapping_held, hostbind, kw, promotion_off, seam, whole_views};
+use super::{LIVE, MAX_ENSURE_SPAN, PUBLISHED, batch, cause, demote_overlapping_held, hostbind, kw, mixedq, promotion_off, seam, whole_views};
 
 pub(super) fn mixed(map: &TileMap, start: u64, len: u64) -> bool {
     map.owns_any(start, len) && map.device_room(start).is_none_or(|room| room < len)
@@ -20,6 +20,7 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.mixed_views".into(), MIXED.load(Relaxed)));
     out.push(("vram_tiles.gap_promoted".into(), GAP_PROMOTED.load(Relaxed)));
     out.push(("vram_tiles.mixed_held".into(), MIXED_HELD.load(Relaxed)));
+    mixedq::counts(out);
 }
 
 fn whole_now(start: u64, len: u64) -> bool {
@@ -121,9 +122,11 @@ fn make_whole(start: u64, len: u64) {
     } else {
         None
     };
+    let quarantine = mixedq::admit(start, len, hold, crate::frame::current());
+    let hold = mixedq::hold(hold, quarantine.as_ref());
     kw::FALLBACK_CAUSE_US.fetch_add(clock.elapsed().as_micros() as u64, Relaxed);
     let clock = std::time::Instant::now();
-    let tiles = demote_overlapping_held(start, len, hold);
+    let tiles = demote_overlapping_held(start, len, hold, quarantine.as_ref());
     kw::FALLBACK_DEMOTE_TILES.fetch_add(tiles as u64, Relaxed);
     kw::FALLBACK_DEMOTE.fetch_add(1, Relaxed);
     kw::FALLBACK_DEMOTE_US.fetch_add(clock.elapsed().as_micros() as u64, Relaxed);

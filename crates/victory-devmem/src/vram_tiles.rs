@@ -189,6 +189,7 @@ pub struct TileRegistry<T> {
     cpu_struck: BTreeSet<PageKey>,
     view_rejected: BTreeSet<PageKey>,
     seam_keys: BTreeSet<PageKey>, // seam pages: never cooling or banned (`vram_tiles_light.rs`)
+    quarantine: quarantine::Book, // mixed-view quarantine records (`vram_tiles_quarantine.rs`)
     next_cooldown_frame: u64,
     /// Tiles a CPU snapshot flipped to `PROT_READ` since the last rearm (see `vram_tiles_light.rs`).
     exposed: BTreeSet<PageKey>,
@@ -208,7 +209,7 @@ impl<T> Default for TileRegistry<T> {
         Self {
             tiles: BTreeMap::new(), va_to_page: BTreeMap::new(), pn_vas: BTreeSet::new(),
             pending_vas: BTreeSet::new(), host_pages: BTreeSet::new(), host_bound: BTreeMap::new(),
-            host_cooldowns: BTreeMap::new(), cpu_struck: BTreeSet::new(), view_rejected: BTreeSet::new(), seam_keys: BTreeSet::new(),
+            host_cooldowns: BTreeMap::new(), cpu_struck: BTreeSet::new(), view_rejected: BTreeSet::new(), seam_keys: BTreeSet::new(), quarantine: quarantine::Book::new(),
             next_cooldown_frame: u64::MAX, exposed: BTreeSet::new(),
             pn_log: std::cell::RefCell::default(), light_ok: std::cell::Cell::new(false),
             excluded_vas: BTreeSet::new(), freed_vas: BTreeSet::new(), lost_vas: BTreeSet::new(),
@@ -561,6 +562,8 @@ mod light;
 mod lru;
 #[path = "vram_tiles_hostbound.rs"]
 mod hostbound;
+#[path = "vram_tiles_quarantine.rs"]
+mod quarantine;
 
 #[cfg(test)]
 #[path = "vram_tiles_tests.rs"]

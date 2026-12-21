@@ -130,3 +130,54 @@ test drives (it needs a device for `demote_tile`); it is the part to check first
 - `fallback_cause_until|permanent|other` and `fallback_repeat_views`: how much of (b) a per-view hold could take (repeats / fallback_demote).
 - `perf crit`: `wait.tile_gate`, `wait.tile_ready`, `wait.tile_gpu`, `wait.tile_readback` next to `lock.reg.demote` on the `table_stamp` stalls.
 - Not done, and the likelier big lever: the promoter's `protect` under `REG` (7.2 s wall, 0.66 s CPU) and promoting tiles that are collateral later (quarantine without HOT).
+
+## Mixed-view quarantine: `VICTORY_MIXED_QUARANTINE` (2026-12-21, CPU-proved only; runtime switch, no warm)
+
+Read from w231 (`target/loop/w231-reg-merge/counters-1-1.json`, `run-1-1.log`): `keep_whole.fallback_demote` 707 (5.97 s, 20,888 tiles, mean 8.4 ms and 29.5 tiles per fallback),
+`fallback_repeat_views` 261 (the 4096-slot hash table undercounts a little), `fallback_cause_{until,permanent,other}` 427 / 158 / 122, `demoted_by.{mixed,mixed_hold}` 11,161 + 5,868 of 22,561 demotions,
+`promoted` 51,140, `hot.quarantine.*` all 0 (the existing quarantine needs `VICTORY_VRAM_PROMOTE_HOT=1`). The first-gap of the logged fallbacks is the seam page of the view or its first cooling page.
+
+### Why a view is demoted again
+
+The fallback already cools the view's tiles, but only until the **cause's** cooldown ends (the seam page's 30/60/120 frames) or 240 frames for a banned page
+(`cause::hold_until`). Then the promoter promotes the whole view again (an upload per tile), the CPU writes the seam page again, the view is mixed again, and the next stamp demotes every
+tile (gate wait, GPU wait, readback) on the job thread. After the fourth CPU fault the seam page is banned for good: every 240 frames the same view cycles promote -> demote.
+
+### The rule (`vram_tiles_mixedq.rs`, `victory-devmem` `vram_tiles_quarantine.rs`)
+
+- The fallback demotion of a view `V` quarantines **all** of `V`'s pages until `now + hold`: `hold = base << min(repeats, 4)` (`base` 600 frames), at least twice the gap since `V`'s last
+  fallback (a view that relapses every `g` frames is held through the next relapse), at most `max` (19,200) before a 64-frame grid, and never shorter than the cause's own hold.
+- Tiles of `V` are demoted with `MixedHold(until)` (no strike, as the cause hold already did); the pages that are not tiles get the same cooldown through `hold_pages`. They all end together:
+  a cause page that cooled shorter than the rest would be promoted alone and make `V` mixed again. Every promotion path already refuses a cooling page, so no promoter path was touched except
+  to count (`mixedq::cooling` replaces `is_host_or_cooling` at the three sites in `vram_tiles_batch.rs`).
+- The registry is told inside the demotion's **first** `REG` scope (`demote_mixed_range`'s key lookup): no extra `REG` wait on the job thread (an extra scope would cost the 2.7 ms mean `reg.demote` wait the
+  `VICTORY_DEMOTE_REG_MERGE` change was removing).
+- The view table is direct-mapped by `(start, len)` hash, 1,024 slots (24 KiB); the registry book holds at most 32,768 pages (`VICTORY_MIXED_QUARANTINE_PAGES`; a page over the cap is not held: the old
+  behaviour), swept by the promoter's tick as holds end (`mixedq::expire`, before `has_expired_cooldown`, which bumps the skip epoch). Views over the cap are not quarantined (`too_large`).
+- Not changed: what the GPU reads (a quarantined page is a host page: exactly what the demotion made it), the memfd (nothing is kept twice, nothing freed), the title's live pools, views that were never
+  demoted by the fallback (their pages are never recorded: tested). `VICTORY_MIXED_QUARANTINE=0` = old; `_FRAMES`, `_MAX_FRAMES`, `_PAGES` tune it. Frames are the title's frame counter: 18k frames in the
+  first 42 s of w231 (430/s) but ~13/s in the world, so 600 frames is ~1.4 s while loading and ~45 s in the world.
+
+### What it would have prevented in w231 (from counters, not a replay: only 24 fallbacks are logged)
+
+- Upper bound, all 261 repeats avoided: 261 x 8.4 ms = **~2.2 s** of the 5.97 s and ~7.7k of 20.9k fallback-demoted tiles; those tiles were also promoted before (an upload each), ~15 % of the 51k promotions.
+- The second fallback of a view is **not** prevented unless its gap is under `base` (nothing can relapse inside a hold): the rule removes the third and later fallbacks of a view, and a first fallback's
+  longer hold. How many of the 261 are second fallbacks is not in the counters (they count repeats, not views). Counted from the next load: `fallback_repeat_views` and `quarantine.relapse_{active,expired}`.
+- Model (`vram_tiles_mixedq_tests.rs::model`, run with `--no-capture`): a view of 8 pages whose seam page the CPU writes every `P` frames through the real registry (fault cooldown 30 frames x 3 strikes, then a ban), promoter pass every frame,
+  the fallback as `make_whole` does it, a never-mixed view beside it. Fallbacks off -> on (60k frames): P=100 251 -> 7, 300 249 -> 7, 900 239 -> 6, 3000 204 -> 5, 10,300 82 -> 3; promotions
+  1,769 -> 61 (P=100), 586 -> 32 (P=10,300); pages the promoter would have taken and the quarantine refused (`withheld`) 24-52. That is the banned-seam worst case (the 158 `permanent` fallbacks and what follows them);
+  the 427 `until` fallbacks end when their cause ends, and the model says nothing about the real mix. The never-mixed view is promoted once (8 of 8 pages, 0 quarantined, 0 withheld).
+- Risk, not measured: a view mixed once is hosted for up to `base` frames instead of its cause's 30-240; the pages are read over PCIe in that time (the same reads as right after the demotion). If a load shows
+  `not_promoted`/`cooling` MB per frame rising with no drop in `fallback_demote`, lower `VICTORY_MIXED_QUARANTINE_FRAMES`.
+
+Tests: `victory-devmem` `vram_tiles::quarantine::tests` (5: pages cool until the end and a tile is recorded only; seam/banned left out and the cap; withheld once per episode and only after the ordinary hold; extend never
+shortens; sweep and re-admission) and `phys::vram_tiles::mixedq::tests` (9: base, doubling and cap; gap rule; keys of a view; the tiles' hold is the longer; `cooling` counts only quarantine refusals, once; the model above for
+five periods; a never-mixed view loses no promotion; the end on time and re-admission). 399 `phys::`/`vram_tiles` tests pass, `cargo check` clean. The `demote_mixed_range` plumbing (a control-flow edit under `REG`) is not driven by a test (needs a device); check `quarantine.added > 0` first.
+
+### Read in the next load
+
+- `vram_tiles.quarantine.{added,withheld,expired,active}` (pages recorded, promotions refused that only the quarantine explains - once per page and episode -, records ended, records now),
+  `.views` (fallbacks that quarantined), `.relapse_active` (a view demoted again **inside** its quarantine: the rule leaked, e.g. a tile made by a path that ignores cooldowns), `.relapse_expired` (after it ended: the hold was too short),
+  `.too_large`.
+- `keep_whole.fallback_demote` (707), `fallback_demote_us` (5.97 s), `fallback_repeat_views` (261), `fallback_demote_tiles`, `demoted_by.mixed_hold`, `vram_tiles.promoted` (51k), `reg.demote.wait_us`.
+- `placement rt` `not_promoted`/`cooling` MB per frame (the residency cost) and the lit-world/fps column of the same A/B (`VICTORY_MIXED_QUARANTINE=0` against default needs no warm).

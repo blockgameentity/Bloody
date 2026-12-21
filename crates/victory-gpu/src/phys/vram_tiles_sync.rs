@@ -394,7 +394,7 @@ pub(super) fn demote_written_keys(keys: &[PageKey]) -> u64 {
 
 /// Demotes live tiles inside `[start, start + len)` with cooldown without permanently excluding
 /// the VA range or permanently host-banning pure-GPU tiles when a boundary page is cooling.
-pub(super) fn demote_mixed_range(start: u64, len: u64, hold: Option<u64>) -> usize {
+pub(super) fn demote_mixed_range(start: u64, len: u64, hold: Option<u64>, q: Option<&super::mixedq::Quarantine>) -> usize {
     let _tag = super::reglock::tag(super::reglock::Site::Demote);
     if fast::fast_enabled() {
         fast::bump_skip_epoch();
@@ -402,7 +402,10 @@ pub(super) fn demote_mixed_range(start: u64, len: u64, hold: Option<u64>) -> usi
     // The tiles are cloned in the same scope as the key lookup: the batched demotion answers its tile lookups from them instead
     // of taking `REG` again (`VICTORY_DEMOTE_REG_MERGE`, `vram_tiles_demote_reg.rs`).
     let (live_keys, hint) = {
-        let reg = REG.lock();
+        let mut reg = REG.lock();
+        if let Some(q) = q {
+            super::mixedq::record(&mut reg, q); // in the lookup scope: no extra `REG` wait
+        }
         super::demote::count_reg_scope();
         let keys = reg.live_keys_in_va_range(start, len);
         let hint = if super::demote::merge_enabled() {
@@ -555,7 +558,7 @@ pub(super) fn tick() {
                 }
             }
         }
-        let expired = fast && reg.has_expired_cooldown(crate::frame::current());
+        let expired = fast && super::mixedq::expire(&mut reg, crate::frame::current());
         if changed {
             publish_prot(&reg);
             crate::list::stamp_memo::note_import_retired();
