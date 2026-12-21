@@ -525,6 +525,12 @@ impl Interface {
         if matches!(key, Key::Position(_)) {
             return self.position.as_ref();
         }
+        // `gl_FragDepth` is declared apart from the numbered outputs (`frag_depth`), so an `exp mrtz`
+        // used to find no row and was dropped as a discard: every depth-writing pixel program ran
+        // with `DepthReplacing` and never stored its depth (`docs/status/pixel-kill-2026-12-21.md`).
+        if key == Key::Depth && frag_depth_export() {
+            return self.frag_depth.as_ref();
+        }
         self.outputs.get(&key)
     }
 
@@ -567,6 +573,12 @@ fn key_of(target: &Target) -> Option<Key> {
         Target::Primitive => Some(Key::Primitive),
         Target::Null | Target::Unread => None,
     }
+}
+
+/// `VICTORY_FRAG_DEPTH_EXPORT` (default on, `=0` = depth exports are dropped as before; keyed in
+/// both shader caches): an `exp mrtz` stores its first channel to `gl_FragDepth`.
+fn frag_depth_export() -> bool {
+    !std::env::var_os("VICTORY_FRAG_DEPTH_EXPORT").is_some_and(|v| v == "0")
 }
 
 /// Whether a stage writes colour.

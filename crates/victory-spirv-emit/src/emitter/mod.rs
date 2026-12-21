@@ -358,6 +358,8 @@ mod tests_spv_features;
 #[cfg(test)]
 mod tests_export_compr;
 #[cfg(test)]
+mod tests_export_depth;
+#[cfg(test)]
 mod tests_ps_sim;
 #[cfg(test)]
 mod tests_interp_f16;

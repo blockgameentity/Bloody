@@ -59,6 +59,10 @@ impl<'a> Emitter<'a> {
         if self.stage() == crate::module::Stage::Mesh {
             return self.export_mesh(b, &export, &row);
         }
+        // `exp mrtz` with the depth channel off (stencil / sample mask only) has no depth to store.
+        if matches!(export.target, victory_shader::io::Target::Depth) && export.values[0].is_none() {
+            return Ok(());
+        }
         if let victory_shader::io::Target::Position(n @ 1..) = export.target {
             self.export_distances(b, &export, n, None);
             return Ok(());
