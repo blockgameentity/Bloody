@@ -1,0 +1,121 @@
+//! What the dispatch hook notes for a dropped compute dispatch (pending compile or skipped by policy): the drop is counted, what it
+//! would have written is tainted (a pending compile) or only noted (a policy skip under the default rules). See [`super::drop_fast`]
+//! for the cheaper form of the common case, a policy skip that repeats.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+
+use super::book::{DropFacts, Dropped, Extra};
+use super::drop_fast::{self, Tally};
+use super::{book_lock, hex, policy_free, resolve, say, walk};
+
+/// What the book said of a dropped dispatch: its facts, and (the old lookup) the label `Arc`s, with the drop not yet counted.
+pub(super) struct Found {
+    facts: DropFacts,
+    full: Option<Dropped>,
+}
+
+impl Found {
+    /// Looked up and counted in one pass (`Book::drop_facts`).
+    pub(super) fn lean(facts: DropFacts) -> Self {
+        Self { facts, full: None }
+    }
+
+    /// `Book::dropped_info`: the drop is counted by [`note`].
+    pub(super) fn full(d: Dropped) -> Self {
+        Self { facts: DropFacts { args_producer: d.args_producer, policy: d.policy }, full: Some(d) }
+    }
+}
+
+/// A dropped dispatch of `list` in `frame`.
+pub(super) fn note(list: usize, tables: &mut walk::Cache, found: Found, frame: u64) {
+    let r = tables.roots();
+    let DropFacts { args_producer, policy } = found.facts;
+    let n = drop_fast::bump(Tally::Dropped, 1);
+    let free = policy.is_some() && policy_free();
+    if policy.is_some() {
+        drop_fast::bump(Tally::Policy, 1);
+    }
+    let (how, ranges) = resolve(&r, || args_producer);
+    // A free policy skip adds notes only (the old rules' counts): the same ranges again in the same frame add nothing.
+    let use_memo = free && drop_fast::on(drop_fast::MEMO) && super::quick::enabled();
+    let repeat = use_memo && {
+        let q = super::quick_summary();
+        q.frame() == frame && drop_fast::seen(frame, q.epoch(), ranges, &r.raw_inputs)
+    };
+    if !repeat || found.full.is_some() {
+        let mut b = book_lock();
+        if let Some(d) = &found.full {
+            b.count_dropped(d);
+        }
+        if !repeat {
+            let label: Arc<str> = match &found.full {
+                Some(d) => d.label.clone(),
+                None => b.label_of(list).unwrap_or_else(|| "?".into()),
+            };
+            // What the old rules took on top: root inputs, and (when free) all of it.
+            b.add_extra(frame, &label, Extra::RootInputs, &r.raw_inputs);
+            if free {
+                b.add_extra(frame, &label, Extra::Policy, ranges);
+                if use_memo {
+                    drop_fast::remember(frame, super::quick_summary().epoch(), ranges, &r.raw_inputs);
+                }
+            } else if how == "frame-wide" {
+                b.add_wild(frame, &label);
+            } else {
+                b.add(frame, &label, ranges);
+            }
+        }
+    }
+    drop_fast::bump(Tally::Ranges, ranges.len() as u64);
+    if say(n) {
+        let label: Arc<str> = match &found.full {
+            Some(d) => d.label.clone(),
+            None => book_lock().label_of(list).unwrap_or_else(|| "?".into()),
+        };
+        match policy {
+            Some(why) => tracing::warn!(
+                producer = &*label,
+                why,
+                how,
+                tainted = !free,
+                ranges = ?hex(ranges),
+                inputs_not_tainted = ?hex(&r.raw_inputs),
+                dropped = n,
+                "taint: a compute dispatch was skipped by policy, not a pending compile"
+            ),
+            None => tracing::warn!(
+                producer = &*label,
+                how,
+                ranges = ?hex(ranges),
+                inputs_not_tainted = ?hex(&r.raw_inputs),
+                dropped = n,
+                "taint: a compute dispatch was dropped (pending compile), its writes are tainted for the frame"
+            ),
+        }
+    }
+    if top_drops_due() {
+        top_drops(&book_lock());
+    }
+}
+
+/// Whether the 30 s top-drops line is due (the clock is read once per 64 drops, `VICTORY_TAINT_FAST`).
+fn top_drops_due() -> bool {
+    use std::sync::atomic::AtomicU64;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    thread_local!(static TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+    if super::index::enabled() && TICK.with(|t| { t.set(t.get().wrapping_add(1)); t.get() % 64 != 0 }) {
+        return false;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let due = NEXT.load(Relaxed);
+    !(now < due || NEXT.compare_exchange(due, now + 30, Relaxed, Relaxed).is_err())
+}
+
+/// Logs the most dropped producers: what to compile first.
+fn top_drops(b: &super::Book) {
+    let lines: Vec<String> = b.top_drops(20).iter().map(|(k, v)| format!("{v} {k}")).collect();
+    tracing::warn!(top = ?lines, "taint: the 20 most dropped compute pipelines (pending compile, or skipped by policy as marked)");
+}
