@@ -58,13 +58,36 @@ pub(crate) fn run_counted(spirv: Vec<u8>) -> (Vec<u8>, usize) {
     }
 }
 
+/// Whether the empty-selection fold runs on every module and not only the big ones and those that
+/// lost a dead private store (`VICTORY_DEAD_BRANCHES_ALL=1`; default off: it fuses the blocks of small
+/// modules whose register stores the CPU-simulator tests count, 17 of them fail with it on).
+fn fold_all() -> bool {
+    std::env::var_os("VICTORY_DEAD_BRANCHES_ALL").is_some_and(|v| v == "1")
+}
+
+/// Whether an unused subgroup vote / ballot / shuffle result is removed like any pure value
+/// (`VICTORY_DEAD_SUBGROUP=0` keeps them).
+fn dead_subgroup() -> bool {
+    std::env::var_os("VICTORY_DEAD_SUBGROUP").is_none_or(|v| v != "0")
+}
+
 /// `spirv` without its dead pure instructions (unchanged when nothing is dead).
 pub(crate) fn run(spirv: Vec<u8>) -> Vec<u8> {
+    let (spirv, stripped) =
+        if super::private_dead::enabled() { super::private_dead::strip_stores(spirv) } else { (spirv, 0) };
     let cleaned = run_counted(spirv).0;
-    if cleaned.len() >= 512 * 1024 && let Some(folded) = super::dead_branches::fold(&cleaned) {
+    if (cleaned.len() >= 512 * 1024 || fold_all() || stripped > 0)
+        && let Some(folded) = super::dead_branches::fold(&cleaned)
+    {
         return run_counted(folded).0;
     }
     cleaned
+}
+
+/// `OpGroupNonUniformElect` .. `OpGroupNonUniformShuffleDown`: a vote, ballot or shuffle has no effect
+/// beyond its result.
+fn subgroup_value(op: u32) -> bool {
+    dead_subgroup() && matches!(op, 333..=348)
 }
 
 /// A value instruction with no side effect: conversions, arithmetic, relational and
@@ -138,7 +161,11 @@ fn removed(spirv: &[u8]) -> Option<(Vec<u8>, usize)> {
         }
     }
     let removable = |i: &Instruction<'_>| {
-        pure_value(i.op) || plain_load(i) || glsl_inst(i) || (i.op == OP_FUNCTION_CALL && pure.contains(&i.operands()[2]))
+        pure_value(i.op)
+            || subgroup_value(i.op)
+            || plain_load(i)
+            || glsl_inst(i)
+            || (i.op == OP_FUNCTION_CALL && pure.contains(&i.operands()[2]))
     };
     let in_body: Vec<bool> = {
         let mut v = vec![false; all.len()];

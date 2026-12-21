@@ -31,6 +31,8 @@ pub(crate) mod typed_pin;
 pub(crate) mod typed_unswitch;
 mod body;
 mod emit_census;
+pub(crate) mod private_dead;
+pub(crate) mod prologue_stats;
 
 /// Prints and clears this thread's `VICTORY_EMIT_CENSUS` tally (nothing when it is off).
 pub(crate) fn census_flush() {
@@ -1339,12 +1341,14 @@ impl<'a> Emitter<'a> {
         // which `spirv-val` refuses and which is why six vertex modules in a
         // run never became pipelines.
         self.decls_at = Some(b.function_len());
+        prologue_stats::begin(b);
         self.init_addr_vars(b);
         self.init_hi_lane_spills(b);
         self.plan_mask_words();
         self.init_mask_words(b);
         self.init_lane_rendezvous(b);
         self.init_exact_banks(b);
+        prologue_stats::mark(b, "lanes");
         // A vertex shader's fetched attributes arrive as `vec4` `Input`s, one
         // per row, and the console's fetch put channel `c` of a row in its own
         // VGPR. Loading them here -- in the entry block, before any body -- is
@@ -1362,14 +1366,21 @@ impl<'a> Emitter<'a> {
         } else if self.stage() == Stage::Pixel {
             self.load_fragment_inputs(b);
         }
+        prologue_stats::mark(b, "inputs");
         self.seed_exec(b);
+        prologue_stats::mark(b, "exec");
         self.load_root_constants(b);
+        prologue_stats::mark(b, "rootc");
         self.init_guard_regs(b);
+        prologue_stats::mark(b, "guard");
         self.init_pagedir(b);
+        prologue_stats::mark(b, "pagedir");
         self.init_sparse_base(b);
+        prologue_stats::mark(b, "sparse");
         let entry_inputs = self.ir.inputs.clone();
         self.capture_addr_terms(b, &entry_inputs);
         self.flush_and_clear_ssa(b);
+        prologue_stats::mark(b, "addr");
         // Every block's id is needed before any body is written (a branch
         // refers forward), but a function's blocks must appear in order with
         // each label immediately followed by its own body. So the ids are
@@ -1422,6 +1433,7 @@ impl<'a> Emitter<'a> {
         b.end_function(function);
         self.sparse_base_ssa = None;
         self.sparse_pad_ssa = None;
+        prologue_stats::flush(b, &format!("{:?}", self.stage()));
         self.emit_helper_functions(b);
     }
 
