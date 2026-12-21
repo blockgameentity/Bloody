@@ -419,7 +419,7 @@ fn on_dispatch_with(list: usize, tables: &mut walk::Cache) {
         if shadows {
             // The exact extents of the buffers a dispatch writes (`VICTORY_VRAM_SHADOW`).
             for ranges in [&r.uav, &r.uav_placed, extra] {
-                crate::phys::vram_shadow::note_ranges(list, ranges);
+                use crate::phys::vram_shadow::{note_ranges, scratch}; scratch::note(list, ranges); note_ranges(list, ranges);
             }
         }
         if tracking {

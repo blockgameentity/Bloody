@@ -95,12 +95,18 @@ pub(super) fn changed_runs(base: &[u8], now: &[u8]) -> Option<Vec<(usize, usize)
 
 /// The shadow writes of a set of changed edges: every changed run, at its offset in the range. `None`: more than
 /// [`MAX_RUNS`] runs or a length mismatch (not adoptable).
+#[cfg(test)]
 pub(super) fn patches(changes: &[Change]) -> Option<Vec<Patch>> {
+    patches_max(changes, MAX_RUNS)
+}
+
+/// [`patches`] with the run limit of the shadow (`scratch.rs` raises it for a GPU scratch range).
+pub(super) fn patches_max(changes: &[Change], max_runs: usize) -> Option<Vec<Patch>> {
     let mut out = Vec::new();
     for c in changes {
         for (o, n) in changed_runs(&c.base, &c.now)? {
             out.push((c.off + o as u64, c.now[o..o + n].to_vec()));
-            if out.len() > MAX_RUNS {
+            if out.len() > max_runs {
                 return None;
             }
         }
@@ -165,12 +171,13 @@ pub(super) fn reconcile(sh: &Shadow) -> Outcome {
     }
     C_CHANGES.fetch_add(1, Relaxed);
     let taken = sh.adopted.load(Relaxed);
-    let patch = patches(&ch);
-    let adopt = policy() == Policy::Adopt && taken < adopt_cap() && patch.is_some();
-    if policy() == Policy::Adopt && taken >= adopt_cap() {
+    let (cap, max_runs) = super::scratch::limits(sh.scratch, adopt_cap(), MAX_RUNS);
+    let patch = patches_max(&ch, max_runs);
+    let adopt = policy() == Policy::Adopt && taken < cap && patch.is_some();
+    if policy() == Policy::Adopt && taken >= cap {
         C_OVER_CAP.fetch_add(1, Relaxed);
     }
-    let equal = report(sh, &ch, adopt);
+    let equal = report(sh, &ch, adopt, max_runs);
     C_EQUAL.fetch_add(equal, Relaxed);
     let Some(patch) = patch.filter(|_| adopt) else {
         C_HOME.fetch_add(1, Relaxed);
@@ -210,7 +217,12 @@ pub(super) struct Diff {
 /// One transfer per changed edge, even for interleaved counter words. Never
 /// copy unchanged bytes back to the device. Over-cap rewrites still have
 /// useful host statistics, but skip the transfer as they did before.
-pub(super) fn diff(ch: &[Change], mut read: impl FnMut(u64, &mut [u8]) -> bool) -> Diff {
+#[cfg(test)]
+pub(super) fn diff(ch: &[Change], read: impl FnMut(u64, &mut [u8]) -> bool) -> Diff {
+    diff_max(ch, MAX_RUNS, read)
+}
+
+pub(super) fn diff_max(ch: &[Change], max_runs: usize, mut read: impl FnMut(u64, &mut [u8]) -> bool) -> Diff {
     let mut result = Diff::default();
     let mut spans = Vec::new();
     for c in ch {
@@ -224,7 +236,7 @@ pub(super) fn diff(ch: &[Change], mut read: impl FnMut(u64, &mut [u8]) -> bool) 
     }
     for (c, start, end, runs) in spans {
         let mut dev = vec![0; end - start];
-        let ok = result.runs <= MAX_RUNS && read(c.off + start as u64, &mut dev);
+        let ok = result.runs <= max_runs && read(c.off + start as u64, &mut dev);
         for (off, n) in runs {
             let new = &c.now[off..off + n];
             let old = &dev[off - start..off - start + n];
@@ -244,14 +256,14 @@ pub(super) fn diff(ch: &[Change], mut read: impl FnMut(u64, &mut [u8]) -> bool) 
     result
 }
 
-fn report(sh: &Shadow, ch: &[Change], adopt: bool) -> u64 {
+fn report(sh: &Shadow, ch: &[Change], adopt: bool, max_runs: usize) -> u64 {
     let plan = sh.plan;
     let Diff {
         runs,
         bytes,
         equal,
         first,
-    } = diff(ch, |off, dev| sh.buf.read(off, dev).is_ok());
+    } = diff_max(ch, max_runs, |off, dev| sh.buf.read(off, dev).is_ok());
     let head = ch.iter().any(|c| c.off == 0);
     let tail = ch.iter().any(|c| c.off != 0);
     if head {
@@ -287,6 +299,7 @@ fn report(sh: &Shadow, ch: &[Change], adopt: bool) -> u64 {
             neighbour_shadow_on_page = mate,
             age_ms = sh.born.elapsed().as_millis() as u64,
             adopted_before = sh.adopted.load(Relaxed),
+            scratch = sh.scratch,
             adopt,
             "VICTORY_VRAM_SHADOW: edge bytes changed in the host copy"
         );

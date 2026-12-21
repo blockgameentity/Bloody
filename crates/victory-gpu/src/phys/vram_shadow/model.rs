@@ -6,7 +6,7 @@
 //! GPU idle" is for.
 
 use super::coherence::{Cause, State, demotion, edges_changed, may_create, poison_bytes, readback_bytes};
-use super::edge::{Change, patches};
+use super::edge::{Change, MAX_RUNS, patches_max};
 use super::plan::{Cover, Plan};
 
 pub(super) const BASE: u64 = 0x7000_0000;
@@ -47,6 +47,8 @@ pub(super) struct World {
     /// `VICTORY_VRAM_SHADOW_EDGE=adopt`: a changed edge is taken into the shadow, which stays live.
     pub edge_adopt: bool,
     pub adopted: u32,
+    /// Adoptions allowed and runs one change may have (`scratch.rs` raises both for a GPU scratch range; the real defaults are 8 and 64).
+    pub edge_limits: (u32, usize),
 }
 
 fn off(a: u64) -> usize {
@@ -56,7 +58,7 @@ fn off(a: u64) -> usize {
 impl World {
     pub(super) fn new() -> World {
         let host: Vec<u8> = (0..N).map(|i| (i * 7 + 3) as u8).collect();
-        World { truth: host.clone(), host, sh: None, queue: Vec::new(), banned: Vec::new(), generation: 0, faults: 0, demotions: Vec::new(), edge_adopt: false, adopted: 0 }
+        World { truth: host.clone(), host, sh: None, queue: Vec::new(), banned: Vec::new(), generation: 0, faults: 0, demotions: Vec::new(), edge_adopt: false, adopted: 0, edge_limits: (u32::MAX, MAX_RUNS) }
     }
 
     /// The cool-down of every ban is over (`bans.rs`): the ranges may be shadowed again.
@@ -236,7 +238,10 @@ impl World {
         if changes.is_empty() {
             return;
         }
-        if self.edge_adopt && let Some(patch) = patches(&changes) {
+        if self.edge_adopt
+            && self.adopted < self.edge_limits.0
+            && let Some(patch) = patches_max(&changes, self.edge_limits.1)
+        {
             let s = self.sh.as_mut().expect("live");
             for (o, bytes) in patch {
                 s.dev[o as usize..o as usize + bytes.len()].copy_from_slice(&bytes);

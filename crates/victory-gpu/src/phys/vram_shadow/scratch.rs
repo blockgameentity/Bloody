@@ -1,0 +1,242 @@
+//! `VICTORY_SHADOW_SCRATCH` (default on, `=0` = old): GPU-scratch shadows survive their edge writes.
+//!
+//! `fa264909` `CS_ComputeDerivedLightClusters` (40 console instructions, 23,400 x 64 threads) copies a 5.99 MB
+//! cluster-mask array `A` (`table0+0xe0`, SRV) through a 12-entry mask table into a 5.99 MB array `B`
+//! (`table1+0x20`, UAV): 12 MB of streaming, 4.1 ms while `A` and `B` are host imports read over PCIe and 0.05-0.11 ms
+//! while both are VRAM shadows (g14_real 3.91 -> 0.046; w222 last window 0.11 ms/dispatch). The shadows exist and are
+//! fine; **what kept them off is the edge policy** (w222, `run-1-1.log`):
+//!
+//! | time (UTC) | range | event |
+//! |---|---|---|
+//! | 01:57:03.68 | `B` `0x734e06d210` | edge changed in 183 runs (232 bytes, mask words `4d01`...) > `MAX_RUNS` 64: `went home cause=EdgeWrite ban=true` |
+//! | 01:57:08.26 | `A` `0x734dab6a10` | 9th change (40 runs, `5f`/`3f` bit masks), `adopted_before=8` = `_EDGE_MAX`: home, ban |
+//! | 01:57:09.35 | `B` | 118 runs: home again; the second ban waits 16 s (`bans.rs`: x4 per strike) |
+//! | 01:57:27.9 | `B` | shadowed for the rest of the run (the last window: 0.11 ms) |
+//!
+//! `B` was a host import from :03.7 to :27.9 and `A` from :08.3 to :14.3: the kernel ran 4.07-4.12 ms/dispatch in every
+//! window until :24 and 0.11 ms in the last (`perf gpu` of the run: 2.64 ms/frame, the top GPU cost).
+//!
+//! **What the changed bytes are.** Not a CPU rewrite of the head and tail edges (`first_at=4`, then 420, 1460 = 4 + 416 k: dword index 1 mod 13,
+//! one byte of a mask word changing per run, values `7d 3d 1f 3f 5f 4d 5d`: the cluster bit masks this very kernel family
+//! computes; 13 words per cluster = 1 header + 12 masks). Only the first 1,520 and last 528 bytes of the range are edges (the
+//! 4 KiB page a neighbour shares); the GPU writes them through a host-addressed view while the shadow serves the rest.
+//! Which writer keeps the host address (a table slot the title copied without a restamp, or a list recorded before the shadow and
+//! issued after it) is **not proven on the CPU**; the host edge holds the *newest* mask, the shadow the one before (`new=3d00
+//! shadow=7d01`), so adopting the host's changed bytes (what `edge.rs` does) is the right direction for GPU scratch. The 8-adoption
+//! and 64-run caps of `edge.rs` exist to catch a CPU rewrite of a range the CPU owns (w137: `guest-26` clearing 2 MiB scratch);
+//! they are wrong for a range only a named GPU kernel writes.
+//!
+//! **The change.** A dispatch of a kernel in `VICTORY_SHADOW_SCRATCH_KERNELS` (default `fa264909`) marks every UAV extent it writes of
+//! shadow size (`min_bytes()` ..= `max_bytes()`) as scratch ([`note`], called from `taint::on_dispatch` beside `note_ranges`; one
+//! range-set hash probe per call after the first answer of a frame). A shadow made over a marked range takes
+//! [`EDGE_MAX`] (4096) adoptions and [`RUNS_MAX`] (4096) runs per change instead of 8 and 64 (`VICTORY_SHADOW_SCRATCH_EDGE_MAX`,
+//! `..._RUNS`). Nothing else changes: a CPU fault in the trapped interior, a straddling view, a remap and a hard ban still send the
+//! shadow home exactly as before, the adoption still writes exactly the changed runs, and a range no listed kernel writes keeps 8 / 64.
+//! Cost of an adoption: one small transfer-queue upload per 250 ms tick that saw a change.
+//!
+//! Known price (same as `edge.rs`): a GPU store through the host edge that equals the baseline is invisible, and a consumer that
+//! reads those edge bytes through the shadow in the tick before they are adopted sees the previous frame's mask (the first ~29 and last ~10
+//! clusters of the grid, one tick at most).
+
+use std::collections::HashSet;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use parking_lot::RwLock;
+
+use crate::phys::note_repeat::Repeat;
+
+/// Adoptions a scratch shadow takes before it is called CPU-written (`VICTORY_SHADOW_SCRATCH_EDGE_MAX`).
+pub(super) const EDGE_MAX: u64 = 4096;
+/// Runs one change of a scratch shadow's edges may have and still be adopted (`VICTORY_SHADOW_SCRATCH_RUNS`).
+pub(super) const RUNS_MAX: usize = 4096;
+/// Most marked ranges kept.
+const MARKS_MAX: usize = 256;
+
+/// Program hash prefixes of the scratch writers when the variable is not set.
+const DEFAULT_KERNELS: &str = "fa264909";
+
+/// Whether the preset applies (`VICTORY_SHADOW_SCRATCH` not `0`, shadows on).
+pub(crate) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = |n: &str| std::env::var_os(n).is_some_and(|v| v == "0");
+        let on = !off("VICTORY_SHADOW_SCRATCH") && !off("VICTORY_VRAM_SHADOW");
+        if on {
+            tracing::info!(kernels = %kernels().join(","), "VICTORY_SHADOW_SCRATCH: shadows over the ranges these programs write keep their edge adoptions (=0: off)");
+        }
+        on
+    })
+}
+
+pub(super) fn parse_kernels(v: Option<&str>) -> Vec<String> {
+    v.unwrap_or(DEFAULT_KERNELS).split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect()
+}
+
+fn kernels() -> &'static [String] {
+    static V: OnceLock<Vec<String>> = OnceLock::new();
+    V.get_or_init(|| parse_kernels(std::env::var("VICTORY_SHADOW_SCRATCH_KERNELS").ok().as_deref()))
+}
+
+fn env_num(name: &str) -> Option<u64> {
+    std::env::var(name).ok().and_then(|v| v.trim().parse().ok())
+}
+
+/// `(adoption cap, runs cap)` of a shadow: its own, or the scratch values when `scratch` (and the preset) say so.
+pub(super) fn limits(scratch: bool, cap: u64, runs: usize) -> (u64, usize) {
+    static V: OnceLock<(u64, usize)> = OnceLock::new();
+    let s = *V.get_or_init(|| {
+        (env_num("VICTORY_SHADOW_SCRATCH_EDGE_MAX").unwrap_or(EDGE_MAX), env_num("VICTORY_SHADOW_SCRATCH_RUNS").map_or(RUNS_MAX, |n| n as usize))
+    });
+    limits_with(scratch, cap, runs, s)
+}
+
+pub(super) fn limits_with(scratch: bool, cap: u64, runs: usize, scratch_limits: (u64, usize)) -> (u64, usize) {
+    if scratch { (cap.max(scratch_limits.0), runs.max(scratch_limits.1)) } else { (cap, runs) }
+}
+
+static MARKS: RwLock<Option<HashSet<(u64, u64)>>> = RwLock::new(None);
+static C_MARKED: AtomicU64 = AtomicU64::new(0);
+static C_SHADOWS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `(start, len)` was marked as a scratch range.
+pub(super) fn is_marked(start: u64, len: u64) -> bool {
+    MARKS.read().as_ref().is_some_and(|m| m.contains(&(start, len)))
+}
+
+/// Whether a shadow made now over `(start, len)` is scratch (counted once per shadow).
+pub(super) fn claim(start: u64, len: u64) -> bool {
+    let on = enabled() && is_marked(start, len);
+    if on {
+        C_SHADOWS.fetch_add(1, Relaxed);
+    }
+    on
+}
+
+pub(super) fn mark(start: u64, len: u64) -> bool {
+    let mut g = MARKS.write();
+    let m = g.get_or_insert_with(HashSet::new);
+    if m.len() >= MARKS_MAX || !m.insert((start, len)) {
+        return false;
+    }
+    C_MARKED.fetch_add(1, Relaxed);
+    true
+}
+
+pub(super) fn counts(out: &mut Vec<(String, u64)>) {
+    out.push(("vram_shadow.scratch.marked".into(), C_MARKED.load(Relaxed)));
+    out.push(("vram_shadow.scratch.shadows".into(), C_SHADOWS.load(Relaxed)));
+}
+
+thread_local! {
+    /// Range sets of a dispatch of another program, answered this frame.
+    static OTHER: Repeat = const { Repeat::new() };
+}
+
+/// A dispatch of `list` writes `ranges`: when its program is a scratch writer, every shadow-sized range of it is marked.
+pub(crate) fn note(list: usize, ranges: &[(u64, u64)]) {
+    if !enabled() {
+        return;
+    }
+    let (lo, hi) = (super::min_bytes(), super::max_bytes());
+    let mut todo = [(0u64, 0u64); 8];
+    let mut n = 0;
+    for &(start, len) in ranges {
+        if n < todo.len() && start >= 0x10000 && (lo..=hi).contains(&len) && !is_marked(start, len) {
+            todo[n] = (start, len);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return;
+    }
+    let todo = &todo[..n];
+    // The list is part of the key: another program's dispatch of the same ranges must not answer for this one.
+    let (key, epoch) = (Repeat::key(todo) ^ (list as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, crate::frame::current());
+    if OTHER.with(|r| r.seen(key, epoch)) {
+        return;
+    }
+    if crate::indirect_audit::matching_compute(list, kernels(), false).is_none() {
+        OTHER.with(|r| r.remember(key, epoch));
+        return;
+    }
+    for &(start, len) in todo {
+        mark(start, len);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_kernel_is_the_light_cluster_program() {
+        assert_eq!(parse_kernels(None), vec!["fa264909".to_string()]);
+        assert_eq!(parse_kernels(Some(" FA264909, ,b2c93c42")), vec!["fa264909".to_string(), "b2c93c42".into()]);
+        assert!(parse_kernels(Some("")).is_empty());
+    }
+
+    #[test]
+    fn a_scratch_shadow_gets_the_larger_caps_and_never_less_than_its_own() {
+        let s = (EDGE_MAX, RUNS_MAX);
+        assert_eq!(limits_with(false, 8, 64, s), (8, 64));
+        assert_eq!(limits_with(true, 8, 64, s), (4096, 4096));
+        // An explicit larger base value stays; the scratch values only raise.
+        assert_eq!(limits_with(true, 10_000, 9_000, s), (10_000, 9_000));
+        assert_eq!(limits_with(true, 8, 64, (1, 1)), (8, 64));
+    }
+
+    #[test]
+    fn marks_are_exact_ranges_and_bounded() {
+        let base = 0x7000_0000_0000u64;
+        assert!(!is_marked(base, 5_990_400));
+        assert!(mark(base, 5_990_400));
+        assert!(!mark(base, 5_990_400), "already marked");
+        assert!(is_marked(base, 5_990_400));
+        assert!(!is_marked(base, 5_990_401), "a range of another length is another range");
+        assert!(!is_marked(base + 16, 5_990_400));
+        for i in 0..2 * MARKS_MAX as u64 {
+            mark(base + 0x100_0000 + i * 0x1000, 1 << 20);
+        }
+        assert!(MARKS.read().as_ref().unwrap().len() <= MARKS_MAX);
+    }
+}
+
+#[cfg(test)]
+mod tests_note {
+    use super::*;
+
+    const LIST_SCRATCH: usize = 0x5c4a_7c01;
+    const LIST_OTHER: usize = 0x5c4a_7c02;
+
+    #[test]
+    fn a_dispatch_of_the_listed_program_marks_its_big_ranges_and_another_program_does_not() {
+        if !enabled() {
+            return; // VICTORY_SHADOW_SCRATCH=0 / VICTORY_VRAM_SHADOW=0 in the environment
+        }
+        crate::indirect_audit::note_compute_pipeline(LIST_SCRATCH, "fa264909039d99a6", true);
+        crate::indirect_audit::note_compute_pipeline(LIST_OTHER, "151fe94a551b2bbe", true);
+        let (a, b, c, small) = (0x7e00_0000_0000u64, 0x7e00_0100_0000u64, 0x7e00_0200_0000u64, 0x7e00_0300_0000u64);
+        let ranges = [(a, 5_990_400), (b, 5_990_400), (small, 3072), (c, 187_200)];
+        // Another program: nothing marked, and asking again in the same frame answers from the memo.
+        note(LIST_OTHER, &ranges);
+        note(LIST_OTHER, &ranges);
+        assert!(!is_marked(a, 5_990_400) && !is_marked(b, 5_990_400));
+        note(LIST_SCRATCH, &ranges);
+        assert!(is_marked(a, 5_990_400) && is_marked(b, 5_990_400), "both 5.99 MB UAVs");
+        assert!(!is_marked(small, 3072), "a 3 KiB range is not a large shadow's");
+        assert!(claim(a, 5_990_400) && !claim(a, 5_990_401));
+    }
+
+    #[test]
+    fn a_range_below_the_shadow_minimum_or_above_the_maximum_is_never_marked() {
+        if !enabled() {
+            return;
+        }
+        let list = LIST_SCRATCH + 8;
+        crate::indirect_audit::note_compute_pipeline(list, "fa264909039d99a6", true);
+        let (big, tiny) = (0x7e10_0000_0000u64, 0x7e10_1000_0000u64);
+        note(list, &[(tiny, 4096), (big, 1 << 40), (0x8000, 5_990_400)]);
+        assert!(!is_marked(tiny, 4096) && !is_marked(big, 1 << 40) && !is_marked(0x8000, 5_990_400));
+    }
+}

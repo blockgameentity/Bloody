@@ -189,7 +189,7 @@ fn active() -> bool {
 }
 
 pub(crate) fn note_compute_pipeline(list_id: usize, shader_hash: &str, compiled: bool) {
-    if shader_hash.is_empty() || (!active() && !crate::list::roots::stamp_trace::enabled()) { return; }
+    if shader_hash.is_empty() || (!active() && !crate::list::roots::stamp_trace::enabled() && !crate::phys::vram_shadow::scratch::enabled()) { return; }
     let label = victory_shaders::names::label(shader_hash);
     tracker().lock().set_list_shader(list_id, shader_hash, &label, compiled);
 }
