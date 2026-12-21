@@ -133,6 +133,8 @@ const KEYED: &[&str] = &[
     "VICTORY_DEAD_SUBGROUP",
     // `0`: the parameter block is not declared `NonWritable` (`module.rs`).
     "VICTORY_ROOT_NONWRITABLE",
+    // `0`: an `exp mrtz` depth export is not stored to `gl_FragDepth` (`interface.rs`, the old behaviour).
+    "VICTORY_FRAG_DEPTH_EXPORT",
     // `0`: lane-condition diagrams keep their `OpSelect` chains and per-use bool loads (`emitter/lanes.rs`).
     "VICTORY_EXEC_SSA",
     "VICTORY_GUARD_INLINE",

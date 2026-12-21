@@ -1,4 +1,4 @@
-//! `prologue_census <shaders.rpf> [hash-prefix ...]`: translates every container of the archive (or the
+//! `[CENSUS_STAGE=Ps] prologue_census <shaders.rpf> [hash-prefix ...]`: translates every container of the archive (or the
 //! named ones) as a run would and prints one `modstats|<hash>|<stage>|...` line per program on stdout:
 //! module size, `main`'s size, guard calls, whether the pointer guard's `Private` snapshot is ever read,
 //! whether the root block is `NonWritable`, empty `if` bodies and unused subgroup ballots.
@@ -99,6 +99,13 @@ fn stats(w: &[u32]) -> String {
             ballots.insert(w[s + 2], false);
         }
     }
+    // `gl_FragDepth` declared (OpDecorate BuiltIn FragDepth) and the stores to it.
+    let depth_var = insts
+        .iter()
+        .find(|i| i.1 == 71 && i.2 >= 4 && w[i.0 + 2] == 11 && w[i.0 + 3] == 22)
+        .map(|i| w[i.0 + 1]);
+    let depth_stores = depth_var
+        .map_or(0, |d| insts.iter().filter(|i| i.1 == 62 && w[i.0 + 1] == d).count());
     let dead_ballots = ballots
         .keys()
         .filter(|id| {
@@ -110,9 +117,10 @@ fn stats(w: &[u32]) -> String {
         })
         .count();
     format!(
-        "words={} insts={insts_total} main={main_insts} guard_calls={guard_calls} private_loads={private_loads} nonwritable={} empty_if={empty_if} dead_ballots={dead_ballots}",
+        "words={} insts={insts_total} main={main_insts} guard_calls={guard_calls} private_loads={private_loads} nonwritable={} empty_if={empty_if} dead_ballots={dead_ballots} depth_decl={} depth_stores={depth_stores}",
         w.len(),
-        u8::from(nonwritable)
+        u8::from(nonwritable),
+        u8::from(depth_var.is_some())
     )
 }
 
@@ -131,6 +139,9 @@ fn main() {
         let Ok(progs) = native_programs(dxil.data) else { return };
         for p in progs {
             let tag = format!("{:?}", p.stage);
+            if std::env::var("CENSUS_STAGE").is_ok_and(|s| s != tag) {
+                continue;
+            }
             // As `driver::translate`: the container's own PSV0 part, when it describes this stage.
             let psv = c
                 .part(FourCC::PSV0)
