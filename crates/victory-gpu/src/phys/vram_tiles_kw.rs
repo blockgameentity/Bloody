@@ -61,6 +61,8 @@ cells!(
     // Where a job thread's `fallback_demote` time goes (w218: 5.9 s over 777 calls = 7.6 ms each): `cause::of_view`, the tiles demoted, and
     // inside `demote_*` the wait for a tile that is still pending, for its gate, for the GPU to finish writing it, and the readback itself.
     FALLBACK_CAUSE_US, FALLBACK_DEMOTE_TILES, DEMOTE_READY_US, DEMOTE_GATE_US, DEMOTE_GPU_US, DEMOTE_READBACK_US,
+    // `REG` scopes the ready lookups of `demote_*` took, and keys one scope answered (`VICTORY_DEMOTE_READY_BATCH`).
+    DEMOTE_READY_LOCKS, DEMOTE_READY_BATCHED,
 );
 
 /// Whether the calling thread is inside `keep_whole` (a job thread, not the worker, the finisher or a fault server).
@@ -310,6 +312,7 @@ pub(crate) fn push(out: &mut Vec<(String, u64)>) {
         ("fallback_cause_us", &FALLBACK_CAUSE_US), ("fallback_demote_tiles", &FALLBACK_DEMOTE_TILES),
         ("demote_ready_us", &DEMOTE_READY_US), ("demote_gate_us", &DEMOTE_GATE_US),
         ("demote_gpu_us", &DEMOTE_GPU_US), ("demote_readback_us", &DEMOTE_READBACK_US),
+        ("demote_ready_locks", &DEMOTE_READY_LOCKS), ("demote_ready_batched", &DEMOTE_READY_BATCHED),
         ("pace_owed_us", &PACE_OWED_US), ("pace_paid_us", &PACE_PAID_US), ("pace_skipped_us", &PACE_SKIPPED_US),
     ] {
         out.push((format!("vram_tiles.keep_whole.{name}"), cell.load(Relaxed)));

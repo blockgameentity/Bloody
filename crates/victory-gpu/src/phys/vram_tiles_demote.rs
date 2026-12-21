@@ -131,6 +131,7 @@ struct DemoteBatch {
 /// The tile of `key`, once it is ready; `None` when the key is gone.
 fn ready_tile(key: PageKey) -> Option<Arc<TileState>> {
     loop {
+        kw::DEMOTE_READY_LOCKS.fetch_add(1, Relaxed);
         let t = REG.lock().get(key)?.tile.clone();
         if t.ready.is_pending() {
             let _ = t.ready.wait();
@@ -138,6 +139,50 @@ fn ready_tile(key: PageKey) -> Option<Arc<TileState>> {
         }
         return Some(t);
     }
+}
+
+/// `VICTORY_DEMOTE_READY_BATCH` (default on, `=0` = one `REG` scope per key, the behaviour before 2026-12-21): a group
+/// of up to [`GATED`] keys looks its tiles up under one `REG` scope. w229: 34.7k tiles were demoted on job threads by
+/// `keep_whole`'s fallback, each one taking `REG` alone just to clone its `Arc`, and every one of those acquisitions
+/// queued behind the promoter/remap/backing-write convoy (`vram_tiles.reg.*.wait_us` 43 s over 54 s).
+fn ready_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DEMOTE_READY_BATCH").map_or(true, |v| v.trim() != "0"))
+}
+
+/// One answer per key of `keys`, in order: the ready tile, `None` for a key that is gone. The lookup takes `lookup` once for
+/// the whole slice; a key whose tile is still pending is waited for outside it and looked up again alone, as `ready_tile` does.
+fn ready_many<T>(
+    keys: &[PageKey],
+    lookup: impl FnOnce(&[PageKey]) -> Vec<Option<Arc<T>>>,
+    pending: impl Fn(&Arc<T>) -> bool,
+    mut single: impl FnMut(PageKey) -> Option<Arc<T>>,
+) -> Vec<Option<Arc<T>>> {
+    let mut found = lookup(keys);
+    for (slot, &key) in found.iter_mut().zip(keys) {
+        if slot.as_ref().is_some_and(&pending) {
+            *slot = single(key);
+        }
+    }
+    found
+}
+
+/// The ready tiles of `keys` (`None` = gone) with one `REG` scope for the lookup.
+fn ready_tiles(keys: &[PageKey]) -> Vec<Option<Arc<TileState>>> {
+    if !ready_batch() || keys.len() < 2 {
+        return keys.iter().map(|&k| ready_tile(k)).collect();
+    }
+    kw::DEMOTE_READY_LOCKS.fetch_add(1, Relaxed);
+    kw::DEMOTE_READY_BATCHED.fetch_add(keys.len() as u64, Relaxed);
+    ready_many(
+        keys,
+        |keys| {
+            let reg = REG.lock();
+            keys.iter().map(|&k| reg.get(k).map(|e| e.tile.clone())).collect()
+        },
+        |t| t.ready.is_pending(),
+        ready_tile,
+    )
 }
 
 /// [`demote_key`] as part of `batch`.
@@ -257,8 +302,8 @@ fn demote_group(
     let mut done = 0usize;
     let mut tiles: Vec<(PageKey, Arc<TileState>)> = Vec::with_capacity(group.len());
     let ready = kw::timed(&kw::DEMOTE_READY_US);
-    for &key in group {
-        match ready_tile(key) {
+    for (&key, found) in group.iter().zip(ready_tiles(group)) {
+        match found {
             Some(t) => tiles.push((key, t)),
             None => done += 1,
         }
@@ -379,4 +424,81 @@ fn demote_group(
         done += demote_keys_each(&again, policy);
     }
     done
+}
+
+#[cfg(test)]
+mod ready_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Fake {
+        pending: AtomicBool,
+    }
+
+    fn keys(n: u64) -> Vec<PageKey> {
+        (0..n).map(|i| (7, i)).collect()
+    }
+
+    fn fake(pending: bool) -> Arc<Fake> {
+        Arc::new(Fake { pending: AtomicBool::new(pending) })
+    }
+
+    #[test]
+    fn one_lookup_answers_every_ready_key_and_none_goes_alone() {
+        let ks = keys(5);
+        let tiles: Vec<Option<Arc<Fake>>> = vec![Some(fake(false)), None, Some(fake(false)), Some(fake(false)), None];
+        let lookups = Cell::new(0);
+        let singles = Cell::new(0);
+        let out = ready_many(
+            &ks,
+            |_| {
+                lookups.set(lookups.get() + 1);
+                tiles.clone()
+            },
+            |t| t.pending.load(Ordering::Relaxed),
+            |_| {
+                singles.set(singles.get() + 1);
+                None
+            },
+        );
+        assert_eq!(lookups.get(), 1);
+        assert_eq!(singles.get(), 0, "a ready or gone key needs no second look");
+        let shape: Vec<bool> = out.iter().map(Option::is_some).collect();
+        assert_eq!(shape, [true, false, true, true, false]);
+        assert!(Arc::ptr_eq(out[0].as_ref().unwrap(), tiles[0].as_ref().unwrap()));
+    }
+
+    #[test]
+    fn a_pending_tile_is_looked_up_again_alone_as_the_per_key_path_does() {
+        let ks = keys(3);
+        let ready_later = fake(false);
+        let tiles = vec![Some(fake(false)), Some(fake(true)), Some(fake(true))];
+        let asked = std::cell::RefCell::new(Vec::new());
+        let out = ready_many(
+            &ks,
+            |_| tiles.clone(),
+            |t| t.pending.load(Ordering::Relaxed),
+            |k| {
+                asked.borrow_mut().push(k);
+                // Key 1 became ready, key 2 vanished while it was waited for.
+                (k == ks[1]).then(|| ready_later.clone())
+            },
+        );
+        assert_eq!(*asked.borrow(), vec![ks[1], ks[2]]);
+        assert!(Arc::ptr_eq(out[0].as_ref().unwrap(), tiles[0].as_ref().unwrap()));
+        assert!(Arc::ptr_eq(out[1].as_ref().unwrap(), &ready_later));
+        assert!(out[2].is_none());
+    }
+
+    #[test]
+    fn the_answer_has_one_entry_per_key_in_order() {
+        let ks = keys(64);
+        let tiles: Vec<Option<Arc<Fake>>> = ks.iter().map(|k| (k.1 % 3 != 0).then(|| fake(false))).collect();
+        let out = ready_many(&ks, |_| tiles.clone(), |t| t.pending.load(Ordering::Relaxed), |_| unreachable!());
+        assert_eq!(out.len(), ks.len());
+        for (a, b) in out.iter().zip(&tiles) {
+            assert_eq!(a.is_some(), b.is_some());
+        }
+    }
 }
