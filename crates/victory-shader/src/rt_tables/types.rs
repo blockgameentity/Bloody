@@ -97,7 +97,7 @@ impl Field {
 /// A candidate body: the title code the walk runs for a non-opaque candidate,
 /// kept as it is inside a per-lane `Proceed` loop. Offsets are of instructions; a block is
 /// split where one falls inside it.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Body {
     /// The body's first instruction.
     pub c: usize,

@@ -14,6 +14,7 @@ mod data;
 mod derive;
 mod first_lane;
 mod flow;
+mod goes_on;
 mod lanes;
 mod lowering;
 mod stop;
@@ -53,9 +54,6 @@ pub fn table() -> &'static [&'static Entry] {
 
 /// Checks `entry` against the program as decoded.
 pub fn check(entry: &Entry, p: &Program) -> Result<(), String> {
-    if p.wave64 {
-        return Err("a wave64 program (the sites are read for wave32)".into());
-    }
     let mut cuts = Vec::with_capacity(entry.sites.len());
     for (k, site) in entry.sites.iter().enumerate() {
         let at = |why: String| format!("site {k} (E {:#x}): {why}", site.entry);
@@ -85,7 +83,7 @@ pub fn check(entry: &Entry, p: &Program) -> Result<(), String> {
             .filter(|(b, i, _)| !body.as_ref().is_some_and(|r: &body::Range| r.contains(*b, *i)))
             .map(|x| x.2)
             .collect();
-        derive::check(site, p, &walk, &insts).map_err(at)?;
+        derive::check(site, p, &walk, &insts, body.as_ref()).map_err(at)?;
         cuts.push(flow::Cut { site, walk, body });
     }
     for (a, first) in cuts.iter().enumerate() {
@@ -126,6 +124,9 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+#[path = "rt_tables/goes_on_tests.rs"]
+mod goes_on_tests;
 #[cfg(test)]
 #[path = "rt_tables/lane_tests.rs"]
 mod lane_tests;

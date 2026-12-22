@@ -35,6 +35,7 @@ fn value_of(atom: Atom) -> Option<Value> {
 
 pub(super) struct Conditions {
     st: WaveMasks,
+    wave64: bool,
     /// Per walk, the values its replaced code defines, and all of them together.
     walks: Vec<HashSet<Value>>,
     walk: HashSet<Value>,
@@ -97,19 +98,28 @@ impl Conditions {
             .iter()
             .map(|b| {
                 let phis = b.phis.iter().filter(|ph| atoms.contains(&Atom::Phi(ph.value)));
-                phis.map(|ph| (Atom::Phi(ph.value), ph.args.iter().map(|a| st.masks.get(a).copied()).collect()))
-                    .collect()
+                phis.map(|ph| {
+                    // (wave64: the other dword's join of the same block; without one the
+                    // join's mask stays unknown)
+                    let high = match ph.reg {
+                        Reg::S(c) if p.wave64 => b.phis.iter().find(|h| h.reg == Reg::S(c ^ 1)),
+                        _ => Some(ph),
+                    };
+                    let arg = |(n, &a): (usize, &Value)| st.masks.get(&(a, high?.args[n])).copied();
+                    (Atom::Phi(ph.value), ph.args.iter().enumerate().map(arg).collect())
+                })
+                .collect()
             })
             .collect();
         let preds = p.blocks.iter().map(|b| b.preds.clone()).collect();
         let none = no_lane_sides(p);
         let exits = p.blocks.iter().map(|b| b.exit).collect();
-        Ok(Self { st, walks, walk, walk_branch, loops, index, joins, none, preds, exits, live: Vec::new() })
+        Ok(Self { st, wave64: p.wave64, walks, walk, walk_branch, loops, index, joins, none, preds, exits, live: Vec::new() })
     }
 
-    /// The lane's bit of a mask value.
-    pub fn mask(&self, v: Value) -> Option<Bool> {
-        self.st.masks.get(&v).copied()
+    /// The lane's bit of the mask with these dwords (in wave32 the same one twice).
+    pub fn mask(&self, low: Value, high: Value) -> Option<Bool> {
+        self.st.masks.get(&(low, high)).copied()
     }
 
     pub fn bools(&mut self) -> &mut Bools {
@@ -132,7 +142,7 @@ impl Conditions {
 
     /// The lanes in EXEC at `inst`; `None`: not known.
     pub fn exec(&self, inst: &Inst) -> Option<Bool> {
-        self.st.masks.get(&inst.read(Reg::S(EXEC))?).copied()
+        exec_of(&self.st, self.wave64, inst)
     }
 
     pub fn without_walks(&mut self, c: Bool) -> Bool {
@@ -180,9 +190,9 @@ impl Conditions {
         let b = &self.st.bools;
         let mut live: Vec<HashSet<Atom>> = vec![HashSet::new(); p.blocks.len()];
         for (n, block) in p.blocks.iter().enumerate() {
-            let execs = block.insts.iter().filter_map(|i| self.st.masks.get(&i.read(Reg::S(EXEC))?));
+            let execs: Vec<Bool> = block.insts.iter().filter_map(|i| exec_of(&self.st, self.wave64, i)).collect();
             let kept = entries.iter().filter(|(blocks, _)| blocks[n]).map(|(_, c)| c);
-            for &c in execs.chain(kept).chain(self.st.when[n].iter()) {
+            for c in execs.into_iter().chain(kept.copied()).chain(self.st.when[n]) {
                 support(b, c, &mut live[n], &mut HashSet::new());
             }
         }
@@ -210,14 +220,28 @@ impl Conditions {
     }
 }
 
+fn exec_of(st: &WaveMasks, wave64: bool, inst: &Inst) -> Option<Bool> {
+    let low = inst.read(Reg::S(EXEC))?;
+    let high = if wave64 { inst.read(Reg::S(EXEC + 1))? } else { low };
+    st.masks.get(&(low, high)).copied()
+}
+
+/// Whether `name` is a scalar operation on a whole lane mask: `_b32` in wave32, `_b64` in
+/// wave64, where a `_b32` one has half the lanes in its operands and its SCC.
+pub(super) fn whole_mask(wave64: bool, name: &str) -> bool {
+    name.ends_with(if wave64 { "_b64" } else { "_b32" })
+}
+
 /// Per block: the successor taken only where the mask its branch tests is zero in the
 /// whole wave: taken for `z` and `scc0`, not taken for `nz` and `scc1`. SCC counts only
 /// where a mask operation set it (else the branch says nothing of a lane).
-fn no_lane_sides(p: &Program) -> Vec<Option<usize>> {
+pub(super) fn no_lane_sides(p: &Program) -> Vec<Option<usize>> {
     let def: HashMap<Value, &str> =
         p.blocks.iter().flat_map(|b| &b.insts).flat_map(|i| i.writes.iter().map(move |w| (w.1, i.name()))).collect();
     let mask_op = |name: &str| {
-        ["s_and_b", "s_andn2_b", "s_or_b", "s_orn2_b"].iter().any(|p| name.starts_with(p)) || name.contains("saveexec")
+        whole_mask(p.wave64, name)
+            && (["s_and_b", "s_andn2_b", "s_or_b", "s_orn2_b"].iter().any(|p| name.starts_with(p))
+                || name.contains("saveexec"))
     };
     p.blocks
         .iter()
