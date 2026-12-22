@@ -39,6 +39,7 @@ impl Pending {
 }
 
 mod compact;
+mod life;
 use std::sync::atomic::{AtomicU64, Ordering};
 struct Object {
     compacted: AtomicU64,
@@ -64,16 +65,35 @@ struct State {
 }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
-// Descriptor stamping may re-enter through an import made by prepare.
-static TOPS: parking_lot::RwLock<BTreeMap<u64, u64>> = parking_lot::RwLock::new(BTreeMap::new());
+/// What a structure view's slot holds for the top level at `title`: its cell's
+/// address (`cells`, locked apart from `STATE`: a stamp may re-enter through an
+/// import made by `prepare`), or 0 with no device, no cell, or async compute,
+/// whose submissions neither the retirement nor the cell's barriers cover.
+pub(crate) fn cell_address(title: u64) -> u64 {
+    let Some(shared) = crate::record::shared_if_open() else { return 0 };
+    let d = shared.device();
+    if crate::record::async_compute_enabled() && d.has_async_compute() {
+        count(C::ViewsAsync, 1);
+        return 0;
+    }
+    let cell = super::cells::cell(d, title);
+    if cell.is_none() {
+        count(C::ViewsNoCell, 1);
+    }
+    cell.map_or(0, |c| c.address)
+}
+
+/// The device address of the top level published at `title`.
+#[cfg(test)]
 pub(crate) fn address(title: u64) -> u64 {
-    TOPS.read().get(&title).copied().unwrap_or_default()
+    let state = STATE.lock();
+    let object = state.as_ref().and_then(|s| s.objects.get(&title));
+    object.filter(|o| o.plan.top).map_or(0, |o| o.structure.address)
 }
 
 pub(crate) fn retire(done: u64) {
     if let Some(s) = STATE.lock().as_mut() {
-        while s.flights.front().is_some_and(|(v, _)| *v <= done) {
-            let (_, flight) = s.flights.pop_front().unwrap();
+        for flight in life::due(&mut s.flights, done) {
             for sizes in flight.sizes {
                 sizes.retired();
             }
@@ -85,6 +105,8 @@ pub(crate) fn retire(done: u64) {
 struct Prepared {
     compactable: Vec<Arc<Object>>,
     sizes: Option<Arc<compact::Sizes>>,
+    /// The cell write naming this op's top level, after its build or copy.
+    publish: Option<AccelCommand>,
     pipeline: Option<Arc<Decoders<'static>>>,
     decode: Vec<Decode>,
     command: AccelCommand,
@@ -108,6 +130,9 @@ impl Prepared {
         self.decode.append(&mut next.decode);
         true
     }
+    fn only(command: AccelCommand) -> Self {
+        Self { compactable: Vec::new(), sizes: None, publish: None, pipeline: None, decode: Vec::new(), command }
+    }
     fn command(mut self, d: &'static Device, flight: &mut Flight) -> Command {
         self.sizes = compact::Sizes::new(d, std::mem::take(&mut self.compactable));
         if let Some(sizes) = &self.sizes {
@@ -124,20 +149,25 @@ impl Prepared {
 }
 impl Operation for Prepared {
     fn record(&self, cb: &CommandBuffer<'_>) -> bool {
-        if let Some(p) = &self.pipeline {
-            // SAFETY: resolve checked every input span, and each decoded
-            // output is an independent range kept until the queue retires.
-            if !unsafe { p.record(cb, &self.decode) } {
-                return false;
-            }
-        }
-        if !accel::record(cb, &self.command) {
-            return false;
-        }
-        if let Some(sizes) = &self.sizes {
+        // SAFETY: resolve checked every input span, and each decoded output is
+        // an independent range kept until the queue retires.
+        let decoded = self.pipeline.as_ref().is_none_or(|p| unsafe { p.record(cb, &self.decode) });
+        let made = decoded && accel::record(cb, &self.command);
+        if made && let Some(sizes) = &self.sizes {
             sizes.record(cb);
         }
-        true
+        if let Some(publish) = &self.publish {
+            // A top level that was not recorded is not named.
+            let publish = match publish {
+                &AccelCommand::Publish { buffer, offset, .. } if !made => AccelCommand::Publish { buffer, offset, value: 0 },
+                other => other.clone(),
+            };
+            if !made {
+                count(C::Unpublished, 1);
+            }
+            accel::record(cb, &publish);
+        }
+        made
     }
 }
 
@@ -286,6 +316,7 @@ impl Submission {
             Prepared {
                 compactable: Vec::new(),
                 sizes: None,
+                publish: None,
                 pipeline,
                 decode,
                 command: AccelCommand::Build(vec![build]),
@@ -329,6 +360,7 @@ impl Submission {
             Prepared {
                 compactable: Vec::new(),
                 sizes: None,
+                publish: None,
                 pipeline: None,
                 decode: vec![],
                 command,
@@ -336,8 +368,16 @@ impl Submission {
         ))
     }
 
+    /// Makes the cell of `key` name `object`'s address, or nothing.
+    fn publication(d: &'static Device, key: u64, object: Option<&Arc<Object>>) -> Option<AccelCommand> {
+        let cell = super::cells::cell(d, key)?;
+        let value = object.map_or(0, |o| o.structure.address);
+        Some(AccelCommand::Publish { buffer: cell.buffer, offset: cell.offset, value })
+    }
+
     fn append(
         &mut self,
+        d: &'static Device,
         state: &State,
         key: u64,
         result: Option<(Arc<Object>, Prepared)>,
@@ -348,7 +388,12 @@ impl Submission {
         {
             self.table = None;
         }
+        let was_top = self.get(state, key).is_some_and(|o| o.plan.top);
         let Some((obj, mut prepared)) = result else {
+            // What was there is retired with this submission: unname it.
+            if was_top && let Some(command) = Self::publication(d, key, None) {
+                out.push(Prepared::only(command));
+            }
             self.changes.insert(key, None);
             count(C::Refused, 1);
             count(C::NotRecorded, 1);
@@ -364,6 +409,9 @@ impl Submission {
         {
             prepared.compactable.push(obj.clone());
         }
+        if was_top || obj.plan.top {
+            prepared.publish = Self::publication(d, key, Some(&obj).filter(|o| o.plan.top));
+        }
         let decoded = !prepared.decode.is_empty();
         self.flight.keep.push(obj.clone());
         self.changes.insert(key, Some(obj));
@@ -375,34 +423,12 @@ impl Submission {
     }
 
     pub(crate) fn finish(mut self, value: u64) {
-        let mut tops = Vec::new();
-        {
-            let mut slot = STATE.lock();
-            let state = slot.get_or_insert_with(State::default);
-            let mut published = TOPS.write();
-            for (key, next) in self.changes {
-                let old = state.objects.remove(&key);
-                if old.as_ref().is_some_and(|o| o.plan.top) || next.as_ref().is_some_and(|o| o.plan.top) {
-                    tops.push(key);
-                    if let Some(top) = next.as_ref().filter(|o| o.plan.top) {
-                        published.insert(key, top.structure.address);
-                    } else {
-                        published.remove(&key);
-                    }
-                }
-                if let Some(prev) = old {
-                    self.flight.keep.push(prev);
-                }
-                if let Some(obj) = next {
-                    state.objects.insert(key, obj);
-                }
-            }
-            state.flights.push_back((value, self.flight));
-        }
+        let mut slot = STATE.lock();
+        let state = slot.get_or_insert_with(State::default);
+        life::replace(&mut state.objects, self.changes, &mut self.flight.keep);
+        state.flights.push_back((value, self.flight));
+        drop(slot);
         count(C::Recorded, self.recorded);
-        for key in tops {
-            crate::dxr_view::restamp(key);
-        }
     }
 }
 
@@ -460,12 +486,12 @@ pub(crate) fn prepare(d: &'static Device, streams: &mut [Stream]) -> Option<Subm
                 Pending::Builds(jobs) => {
                     for (dest, req) in jobs {
                         let result = req.as_ref().and_then(|req| batch.build(state, d, req));
-                        restore |= batch.append(state, *dest, result, &mut ready);
+                        restore |= batch.append(d, state, *dest, result, &mut ready);
                     }
                 }
                 Pending::Copy { dest, source, mode } if dest != source && *dest != 0 => {
                     let result = batch.copy(state, d, *source, *mode);
-                    batch.append(state, *dest, result, &mut ready);
+                    batch.append(d, state, *dest, result, &mut ready);
                 }
                 _ => {}
             }

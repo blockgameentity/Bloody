@@ -58,6 +58,7 @@ impl Random {
     }
 }
 
+#[derive(Clone)]
 struct Triangle {
     vertices: [[f32; 3]; 3],
     opaque: bool,
@@ -65,6 +66,7 @@ struct Triangle {
     primitive: u32,
 }
 
+#[derive(Clone)]
 struct Scene {
     triangles: Vec<Triangle>,
     contribution: u32,
@@ -208,6 +210,7 @@ impl Query {
             (Meaning::BaryI, c) => c.map_or(entry, |c| c.2.to_bits()),
             (Meaning::BaryJ, c) => c.map_or(entry, |c| c.3.to_bits()),
             (Meaning::HitKind, c) => c.map_or(entry, |_| 0xfe),
+            (Meaning::Zero | Meaning::T, _) => unreachable!("refused by the cut's input"),
         }
     }
 
@@ -467,3 +470,6 @@ fn rt_cut_notices_an_output_left_out() {
         assert!(!t.differences.is_empty(), "leaving out {omit:?} went unnoticed");
     }
 }
+
+#[path = "tests_rt_sim.rs"]
+mod sim_run;

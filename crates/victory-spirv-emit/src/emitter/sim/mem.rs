@@ -47,6 +47,15 @@ pub trait Hooks {
     /// The invocation now running (see [`Self::invocation`]) entered block `label` (`OpLabel`):
     /// how often a loop header is entered is the loop's trip count (`tests_rt_loops.rs`).
     fn label(&mut self, _label: u32) {}
+    /// Register variables set before the run starts, by id (a run that begins in the middle of a
+    /// program).
+    fn preset(&self, _variable: u32) -> Option<super::Val> {
+        None
+    }
+    /// The triangles of the acceleration structure at `address`.
+    fn ray_scene(&mut self, _address: u64) -> Option<Vec<super::rayq::RayTriangle>> {
+        None
+    }
     /// Instructions a run may take before it is called endless.
     fn step_limit(&self) -> u64 {
         50_000_000

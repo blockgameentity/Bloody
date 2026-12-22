@@ -10,6 +10,8 @@ pub(super) enum Kind {
     Structure,
     Temporary,
     Upload,
+    /// The named cells (`cells`): read by shaders, written by the queue.
+    Cells,
 }
 
 struct Slab {
@@ -42,6 +44,7 @@ impl Slab {
         let usage = U::SHADER_DEVICE_ADDRESS
             | match kind {
                 Kind::Structure => U::ACCELERATION_STRUCTURE_STORAGE_KHR,
+                Kind::Cells => U::TRANSFER_DST,
                 _ => U::STORAGE_BUFFER | U::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
             };
         let d = device.device();
@@ -62,7 +65,7 @@ impl Slab {
             let req = d.get_buffer_memory_requirements(buffer);
             let props = device.memory_properties();
             let types = &props.memory_types[..props.memory_type_count as usize];
-            let ty = if kind == Kind::Upload {
+            let ty = if matches!(kind, Kind::Upload | Kind::Cells) {
                 victory_vulkan::resource::memory_type(
                     req.memory_type_bits,
                     types,
@@ -78,7 +81,7 @@ impl Slab {
             alloc.p_next = std::ptr::from_mut(&mut flags).cast();
             slab.memory = d.allocate_memory(&alloc, None).ok()?;
             d.bind_buffer_memory(buffer, slab.memory, 0).ok()?;
-            if kind == Kind::Upload {
+            if matches!(kind, Kind::Upload | Kind::Cells) {
                 slab.host = Some(d.map_memory(slab.memory, 0, size, vk::MemoryMapFlags::empty()).ok()? as usize);
             }
             slab.address = d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
@@ -140,8 +143,17 @@ impl Pool {
         if let Some(r) = self.0.iter().find_map(reserve) {
             return Some(r);
         }
-        let granularity = if kind == Kind::Upload { 64 << 10 } else { super::SLAB };
-        let slab = Slab::new(d, size.checked_next_multiple_of(granularity)?, kind)?;
+        let granularity = if matches!(kind, Kind::Upload | Kind::Cells) { 64 << 10 } else { super::SLAB };
+        let bytes = size.checked_next_multiple_of(granularity)?;
+        let held: u64 = self.0.iter().map(|s| s.allocator.lock().capacity()).sum();
+        if !admits(held, bytes, budget()) {
+            crate::dxr_host::count(crate::dxr_host::C::OverBudget, 1);
+            return None;
+        }
+        let Some(slab) = Slab::new(d, bytes, kind) else {
+            crate::dxr_host::count(crate::dxr_host::C::AllocFailed, 1);
+            return None;
+        };
         let range = reserve(&slab)?;
         self.0.push(slab);
         Some(range)
@@ -149,7 +161,7 @@ impl Pool {
 
     /// Keep a single idle slab per class to avoid allocation churn.
     pub fn trim(&mut self) {
-        let mut idle = [false; 3];
+        let mut idle = [false; 4];
         self.0.retain(|s| {
             if Arc::strong_count(s) > 1 {
                 return true;
@@ -157,5 +169,39 @@ impl Pool {
             let cached = &mut idle[s.kind as usize];
             s.allocator.lock().capacity() <= super::SLAB && !std::mem::replace(cached, true)
         });
+    }
+}
+
+/// Device memory the host structures, their scratch and their inputs may hold
+/// together (`VICTORY_HOST_RT_BUDGET_MIB`, default 1536; the 64 KiB of named
+/// cells are beside it). Past it a structure is not made: its cell reads 0, a
+/// miss, and `dxr.over_budget` counts.
+fn budget() -> u64 {
+    static MIB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIB.get_or_init(|| parse_budget(std::env::var("VICTORY_HOST_RT_BUDGET_MIB").ok().as_deref()))
+}
+
+fn parse_budget(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1536).saturating_mul(1 << 20)
+}
+
+fn admits(held: u64, add: u64, budget: u64) -> bool {
+    held.checked_add(add).is_some_and(|total| total <= budget)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slab_past_the_budget_is_refused() {
+        let budget = parse_budget(Some("8"));
+        assert_eq!(budget, 8 << 20);
+        assert!(admits(0, super::super::SLAB, budget));
+        assert!(admits(4 << 20, 4 << 20, budget));
+        assert!(!admits(4 << 20, (4 << 20) + 1, budget));
+        assert!(!admits(u64::MAX, 1, budget));
+        assert_eq!(parse_budget(None), 1536 << 20);
+        assert_eq!(parse_budget(Some("junk")), 1536 << 20);
     }
 }

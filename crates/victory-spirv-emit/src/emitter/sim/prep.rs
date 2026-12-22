@@ -110,7 +110,8 @@ pub(crate) fn prepare<'m>(module: &'m [u8], hooks: &mut dyn Hooks) -> Prep<'m> {
             32 => {
                 types.insert(o[0], Ty::Pointer(o[2]));
             }
-            33 | 24 | 25 | 26 | 27 => {
+            // Also the ray query and acceleration structure types.
+            33 | 24 | 25 | 26 | 27 | 4472 | 5341 => {
                 types.insert(o[0], Ty::Other);
             }
             41 => {

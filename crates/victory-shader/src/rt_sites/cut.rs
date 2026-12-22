@@ -21,6 +21,7 @@
 
 pub mod asm;
 mod flow;
+pub mod input;
 mod layout;
 mod live;
 mod matcher;
@@ -78,13 +79,51 @@ pub fn wanted(native: &NativeProgram) -> Option<Arc<Cut>> {
 pub const SLOT_SIZE_WORD: u32 = 12;
 
 /// The ray a BEGIN traces, as registers at E.
+/// The ray flags the query is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flags {
+    Fixed(u32),
+    /// The flags a VGPR holds at E.
+    Reg(u8),
+}
+
+/// One walk as the cut takes it: the input type, for a caller with its own
+/// table ([`of_walks`]); [`of_table`] makes them from `SHADOW32`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Walk {
+    /// What `rt_sites::check_site` holds the code to: E, X, the stop compare
+    /// and pass-count register, the view (an index of `views`), t min's VGPR,
+    /// t max and the registers read after X. `site.flags` is what the check
+    /// reads; `site.form` is not read.
+    pub site: super::Site,
+    /// The candidate body: its first instruction, and the
+    /// `v_cmp_eq_u32 -1, vD` the walk takes over at.
+    pub body: (u32, u32),
+    /// Given to the query as they are.
+    pub flags: Flags,
+    pub mask: u32,
+    /// Refused unless the view is loaded through this SGPR pair.
+    pub view_base: Option<u8>,
+}
+
+impl Walk {
+    /// A `SHADOW32` site: the near flags are constant, the mask is the form's.
+    pub fn shadow(site: super::Site, body: (u32, u32)) -> Self {
+        let flags = match site.flags {
+            SiteFlags::Const => Flags::Fixed(super::Site::NEAR_FLAGS),
+            SiteFlags::Reg(r) => Flags::Reg(r),
+        };
+        Self { site, body, flags, mask: site.mask(), view_base: None }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ray {
     pub origin: [u8; 3],
     pub direction: [u8; 3],
     pub tmin: u8,
     pub tmax: u32,
-    pub flags: SiteFlags,
+    pub flags: Flags,
     pub mask: u32,
     /// First of the four SGPRs holding the structure view's slot from +12:
     /// the mark, the device address.
@@ -157,7 +196,19 @@ pub fn table(native: &NativeProgram) -> Option<usize> {
 
 /// `native`'s code with the walks of table `index` replaced.
 pub fn of_table(native: &NativeProgram, index: usize) -> Result<Cut, String> {
-    let found = matcher::program(native, &super::SHADOW32[index], super::BODIES[index])?;
+    let (table, bodies) = (&super::SHADOW32[index], super::BODIES[index]);
+    if bodies.len() != table.sites.len() {
+        return Err("the body table does not match the site table".into());
+    }
+    let walks: Vec<Walk> = table.sites.iter().zip(bodies).map(|(&s, &b)| Walk::shadow(s, b)).collect();
+    of_walks(native, table.views, &walks)
+}
+
+/// The cut of `walks`, which must be every walk of the program. `views` is, per
+/// view, the dword of root parameter 1 its address is read from. A walk of
+/// another shape than the shadow programs' is refused, with the reason.
+pub fn of_walks(native: &NativeProgram, views: &[u8], walks: &[Walk]) -> Result<Cut, String> {
+    let found = matcher::program(native, views, walks)?;
     let cut = layout::write(&native.code, &found)?;
     matcher::verify(native, &cut)?;
     Ok(cut)

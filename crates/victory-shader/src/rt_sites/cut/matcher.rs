@@ -4,11 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::flow::{Defs, Leaf, constant, scalar_code, source, vector_reg};
-use super::{Cut, Ray, Word, live};
+use super::{Cut, Flags, Ray, Walk, Word, live};
 use crate::gfx10::{self, Fields, Instruction, Operand};
 use crate::ir::{self, Inst, Reg, Value};
 use crate::native::{NativeProgram, RootType};
-use crate::rt_sites::{self, Meaning, Program, Site, SiteFlags};
+use crate::rt_sites::{self, Meaning, Site};
 
 /// The root parameter the structure views are in.
 const VIEW_TABLE: u8 = 1;
@@ -63,12 +63,9 @@ fn reg_is_exec(r: Reg) -> bool {
     matches!(r, Reg::S(126 | 127))
 }
 
-pub fn program(native: &NativeProgram, table: &Program, bodies: &[(u32, u32)]) -> Result<Matched, String> {
+pub fn program(native: &NativeProgram, views: &[u8], walks: &[Walk]) -> Result<Matched, String> {
     if native.wave64 {
         return Err("a 64-lane program".into());
-    }
-    if bodies.len() != table.sites.len() {
-        return Err("the body table does not match the site table".into());
     }
     let raw = gfx10::decode(&native.code).map_err(|e| e.to_string())?;
     let p = ir::build(&native.code, native.wave64, native.vgprs).map_err(|e| e.to_string())?;
@@ -79,14 +76,16 @@ pub fn program(native: &NativeProgram, table: &Program, bodies: &[(u32, u32)]) -
     let (temp, sgprs) = free_registers(&p, native)?;
     let mut sites = Vec::new();
     let mut refused = Vec::new();
-    for (index, (site, &body)) in table.sites.iter().zip(bodies).enumerate() {
-        match cx.site(&p, table, index, site, body, temp, sgprs) {
+    for (index, walk) in walks.iter().enumerate() {
+        match cx.site(&p, views, index, walk, temp, sgprs) {
             Ok(f) => sites.push(f),
             Err(why) => refused.push((index, why)),
         }
     }
-    cx.live_after(table, bodies, &mut sites, &mut refused)?;
-    let post = cx.post_loads(table)?;
+    let listed: Vec<Site> = walks.iter().map(|w| w.site).collect();
+    let bodies: Vec<(u32, u32)> = walks.iter().map(|w| w.body).collect();
+    cx.live_after(&listed, &bodies, &mut sites, &mut refused)?;
+    let post = cx.post_loads(&listed)?;
     Ok(Matched { sites, post, refused })
 }
 
@@ -127,13 +126,13 @@ impl<'a> Ctx<'a> {
     fn site(
         &self,
         p: &ir::Program,
-        table: &Program,
+        views: &[u8],
         index: usize,
-        site: &'static Site,
-        (c, j): (u32, u32),
+        walk: &Walk,
         temp: u8,
         (slot, save, spin): (u8, u8, u8),
     ) -> Result<Found, String> {
+        let (site, (c, j)) = (&walk.site, walk.body);
         let checked = rt_sites::check_site(site, p, self.raw)?;
         let (entry, exit, c, j) = (site.entry as usize, site.exit as usize, c as usize, j as usize);
         let end = checked.bypass.iter().map(|b| b.1).min().unwrap_or(exit);
@@ -158,7 +157,7 @@ impl<'a> Ctx<'a> {
         let direction: [u8; 3] = checked.ray[at + 3..at + 6].try_into().map_err(|_| "ray")?;
         let mut ray_regs: Vec<u8> = origin.iter().chain(&direction).copied().collect();
         ray_regs.push(site.tmin);
-        if let SiteFlags::Reg(r) = site.flags {
+        if let Flags::Reg(r) = walk.flags {
             ray_regs.push(r);
         }
         for i in self.in_range(entry..checked.test) {
@@ -168,8 +167,11 @@ impl<'a> Ctx<'a> {
         }
 
         let lanes = self.lanes(entry, c)?;
-        let view = *table.views.get(site.view as usize).ok_or("no such view")?;
+        let view = *views.get(site.view as usize).ok_or("no such view")?;
         let base = self.view_table(u32::from(view) * 4)?;
+        if walk.view_base.is_some_and(|b| b != base) {
+            return Err(format!("the view is not loaded through root parameter 1 (s{base})"));
+        }
         let root = self.root(&checked.bypass, entry)?;
         let loads = self.body_loads(body)?;
         let own = self.first_lanes(body)?;
@@ -188,8 +190,8 @@ impl<'a> Ctx<'a> {
                 direction,
                 tmin: site.tmin,
                 tmax: site.tmax,
-                flags: site.flags,
-                mask: site.mask(),
+                flags: walk.flags,
+                mask: walk.mask,
                 slot,
             },
             t,
@@ -405,12 +407,12 @@ impl<'a> Ctx<'a> {
     /// by the candidate bodies, and by a walk's BEGIN (ray and lane mask).
     fn live_after(
         &self,
-        table: &Program,
+        listed: &[Site],
         bodies: &[(u32, u32)],
         sites: &mut Vec<Found>,
         refused: &mut Vec<(usize, String)>,
     ) -> Result<(), String> {
-        let walks: Vec<_> = table.sites.iter().map(range).collect();
+        let walks: Vec<_> = listed.iter().map(range).collect();
         let mut readers: Vec<live::Reader<'_>> = Vec::new();
         for &i in &self.insts {
             let o = i.machine.offset;
@@ -423,7 +425,7 @@ impl<'a> Ctx<'a> {
             let ray = &f.ray;
             let mut regs: Vec<Reg> = ray.origin.iter().chain(&ray.direction).map(|&v| Reg::V(v)).collect();
             regs.push(Reg::V(ray.tmin));
-            if let SiteFlags::Reg(r) = ray.flags {
+            if let Flags::Reg(r) = ray.flags {
                 regs.push(Reg::V(r));
             }
             regs.extend([Reg::V(f.lanes.1), Reg::S(f.lanes.0)]);
@@ -439,7 +441,7 @@ impl<'a> Ctx<'a> {
                 (f.entry, scalars.chain(vectors.map(Reg::V)).collect())
             })
             .collect();
-        let bad = live::check(&live::successors(self.raw)?, &self.insts, &readers, table.sites, bodies, &set);
+        let bad = live::check(&live::successors(self.raw)?, &self.insts, &readers, listed, bodies, &set);
         sites.retain(|f| !bad.contains_key(&f.index));
         for (k, why) in bad {
             if !refused.iter().any(|r| r.0 == k) {
@@ -450,8 +452,8 @@ impl<'a> Ctx<'a> {
     }
 
     /// The node loads through a committed node pointer, after the walks.
-    fn post_loads(&self, table: &Program) -> Result<Vec<(usize, Word)>, String> {
-        let walks: Vec<_> = table.sites.iter().map(range).collect();
+    fn post_loads(&self, listed: &[Site]) -> Result<Vec<(usize, Word)>, String> {
+        let walks: Vec<_> = listed.iter().map(range).collect();
         let mut out = Vec::new();
         for i in &self.insts {
             let at = i.machine.offset;
@@ -461,7 +463,7 @@ impl<'a> Ctx<'a> {
             let Some(address) = self.address(i) else { continue };
             let ancestors = self.defs.ancestors(address);
             let through_pointer = ancestors.iter().any(|d| {
-                walks.iter().zip(table.sites).any(|(w, s)| {
+                walks.iter().zip(listed).any(|(w, s)| {
                     w.contains(&d.machine.offset)
                         && s.outputs.iter().any(|&(x, m)| {
                             matches!(m, Meaning::Hit | Meaning::Instance) && d.write(Reg::V(x)).is_some()

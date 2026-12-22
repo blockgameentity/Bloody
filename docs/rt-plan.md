@@ -181,8 +181,9 @@ vodka changes these programs in two ways:
 
 - The structure view the title makes is an SRV of dimension 11 (RTAS) whose description holds a GPU address
   (D3D12 dwords 4-5, vodka `descriptor::structure_address`). Our descriptor recording and stamping recognise it,
-  and the block slot the program reads gets the **device address of the host top level built there**, or of an
-  empty TLAS made at device creation.
+  and the block slot the program reads gets the **address of a permanent cell** holding the device address of the
+  host top level built there, or 0 (`dxr_record/cells.rs`; lifetime and barriers:
+  `status/rt-traversal-2026-12-22.md` section 7).
 - In SPIR-V, `OpConvertUToAccelerationStructureKHR` (SPV_KHR_ray_query) turns that 64-bit address into an
   `OpTypeAccelerationStructureKHR`. Our pointer-based design keeps working: no new descriptor set, no heap change,
   nothing different on the descriptor-buffer or Pascal paths.
@@ -293,9 +294,7 @@ CPU-provable first; device steps go to the GPU owner as requests.
 4. **Done (`2a9dfce5`, `180bf690`).** The device asks for `VK_KHR_ray_tracing_position_fetch` (hidden with ray
    query by `VICTORY_CAPS_MASK`). `crates/victory-gpu/src/dxr_view.rs`: a shader view of dimension 11 names its
    top level in description words 4-5; under `VICTORY_HOST_RT=1` its stamped slot (+16) holds the host top
-   level's device address (`dxr_record::Store::top_level`, `Structure::device`) or 0, and the slots are noted
-   per title address for `dxr_view::restamp`. The walk takes address 0 as a miss (`rt_walk::trace`), so the
-   empty TLAS of 2.4 is not needed.
+   level's cell (2.4); slots are never restamped. A null cell is a miss, so no empty TLAS is needed.
 5. **Device gate GRT, 2026-12-17.** G7 already names a sparse-memory gate. GRT checks a quantised
    vertex buffer, packed indices, a translated triangle and two patched instances, including an unresolved
    address. It compares a GLSL query and the actual SPIR-V walk against an analytic 8 by 8 ray grid. The
@@ -311,7 +310,7 @@ CPU-provable first; device steps go to the GPU owner as requests.
    TLASes rebuild because remapping a missing mesh can change instance activity. Pointer arrays of
    instances are refused. Storage suballocations, decode outputs, uploads and scratch live through the
    queue timeline. A TLAS retains the snapshot of BLASes used for its instance patch. Only an accepted
-   submission publishes scene changes and restamps matching views. An aborted submit leaves the prior
+   submission publishes scene changes. An aborted submit leaves the prior
    generation visible. Copies before compacted-size readback and the title's own postbuild slots use
    the conservative result-size bound. A host compact copy after readback uses the queried size.
    The device test runs with `VICTORY_HOST_RT=1 VICTORY_GATES=GRT` and
@@ -357,7 +356,8 @@ After the remaining scene lifetime checks, a `--for 60` saved-profile load with
 2. `dxr.*` in `counters-*.json`: `prebuild_top` / `prebuild_bottom` non-zero and `prebuild_refused` small;
    `build_calls` / `build_elements`, `rehydrate_calls` / `rehydrate_elements`, `copy_calls`; `refused` and
    `unreadable` near 0 (each refusal is a title shape `dxr_vk` does not plan); `recorded` should rise with successful issues.
-   Check `not_recorded` and inspect `views_no_top` after TLAS publication.
+   Check `not_recorded`, and `over_budget`, `alloc_failed`, `unpublished`, `views_no_cell`,
+   `views_async_compute` (expected 0).
 3. No `D3D12 XDXR Error` line and no C++ throw from `XboxBvhBuilder.dll`: our prebuild sizes and scratch are
    what the title then allocates and passes back.
 4. No watchdog `+0x23cf683` and no guest crash after the first builds: the compacted-size slots are answered

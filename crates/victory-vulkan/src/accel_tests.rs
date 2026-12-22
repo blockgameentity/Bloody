@@ -71,6 +71,7 @@ fn every_command_has_a_name_and_a_stream_slot() {
             dst: vk::AccelerationStructureKHR::null(),
             mode: vk::CopyAccelerationStructureModeKHR::COMPACT,
         },
+        AccelCommand::Publish { buffer: vk::Buffer::null(), offset: 8, value: 0 },
         AccelCommand::CompactedSizes {
             structures: vec![],
             pool: vk::QueryPool::null(),
@@ -81,12 +82,12 @@ fn every_command_has_a_name_and_a_stream_slot() {
         },
     ];
     let names: Vec<_> = commands.iter().map(AccelCommand::name).collect();
-    assert_eq!(names, ["build_acceleration_structures", "copy_acceleration_structure", "write_compacted_sizes"]);
+    assert_eq!(names, ["build_acceleration_structures", "copy_acceleration_structure", "publish_acceleration_structure", "write_compacted_sizes"]);
     let mut stream = crate::stream::Stream::new();
     for c in commands {
         stream.push(crate::stream::Command::Accel(c));
     }
-    assert_eq!(stream.commands().len(), 3);
+    assert_eq!(stream.commands().len(), 4);
 }
 
 /// The barriers name the build stage on the side that touches structures.
@@ -99,4 +100,52 @@ fn barriers_order_builds_against_everything_else() {
     assert_eq!(src_stage, vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR);
     assert_eq!(src_access, vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR);
     assert!(dst_access.contains(vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR));
+}
+
+/// Whether `barrier` makes a write at `from` available and visible to an
+/// access at `to` (the stages and accesses that stand for others included).
+fn orders(barrier: &Barrier, from: (Stage, Access), to: (Stage, Access)) -> bool {
+    let Barrier::MemoryScoped { src_stage, dst_stage, src_access, dst_access } = *barrier else { return false };
+    let stage = |have: Stage, want: Stage| have.contains(Stage::ALL_COMMANDS) || have.contains(want);
+    let written = src_access.contains(Access::MEMORY_WRITE) || src_access.contains(from.1);
+    let read = dst_access.contains(to.1)
+        || (dst_access.contains(Access::MEMORY_READ) && to.1 != Access::TRANSFER_WRITE);
+    stage(src_stage, from.0) && stage(dst_stage, to.0) && written && read
+}
+
+type Stage = vk::PipelineStageFlags2;
+type Access = vk::AccessFlags2;
+
+/// Build input written by a shader or a copy -> build -> ray query in any
+/// consuming stage, and the cell the slot names between them. Each check is
+/// also run against a barrier with that side taken away, which it must refuse.
+#[test]
+fn a_trace_is_ordered_after_the_build_and_the_build_after_its_inputs() {
+    let built = (Stage::ACCELERATION_STRUCTURE_BUILD_KHR, Access::ACCELERATION_STRUCTURE_WRITE_KHR);
+    let input = (Stage::ACCELERATION_STRUCTURE_BUILD_KHR, Access::SHADER_READ);
+    for stage in [Stage::COMPUTE_SHADER, Stage::FRAGMENT_SHADER] {
+        let trace = (stage, Access::ACCELERATION_STRUCTURE_READ_KHR);
+        assert!(orders(&AFTER, built, trace), "{stage:?}");
+        let cell = (Stage::ALL_TRANSFER, Access::TRANSFER_WRITE);
+        assert!(orders(&AFTER_PUBLISH, cell, (stage, Access::SHADER_READ)), "{stage:?}");
+    }
+    for writer in [(Stage::COMPUTE_SHADER, Access::SHADER_STORAGE_WRITE), (Stage::ALL_TRANSFER, Access::TRANSFER_WRITE)] {
+        assert!(orders(&BEFORE, writer, input), "{writer:?}");
+    }
+    // A shader of an earlier command is done before the cell changes.
+    let reader = (Stage::COMPUTE_SHADER, Access::MEMORY_WRITE);
+    assert!(orders(&BEFORE_PUBLISH, reader, (Stage::ALL_TRANSFER, Access::TRANSFER_WRITE)));
+
+    let broken = |b: Barrier, f: fn(&mut Stage, &mut Access)| {
+        let Barrier::MemoryScoped { src_stage, mut dst_stage, src_access, mut dst_access } = b else { panic!() };
+        f(&mut dst_stage, &mut dst_access);
+        Barrier::MemoryScoped { src_stage, dst_stage, src_access, dst_access }
+    };
+    let trace = (Stage::COMPUTE_SHADER, Access::ACCELERATION_STRUCTURE_READ_KHR);
+    let builds_only = broken(AFTER, |s, _| *s = Stage::ACCELERATION_STRUCTURE_BUILD_KHR);
+    assert!(!orders(&builds_only, built, trace), "a consuming stage left out must be seen");
+    let no_read = broken(AFTER, |_, a| *a = Access::ACCELERATION_STRUCTURE_WRITE_KHR);
+    assert!(!orders(&no_read, built, trace), "a missing read access must be seen");
+    assert!(!orders(&broken(BEFORE, |_, a| *a = Access::ACCELERATION_STRUCTURE_WRITE_KHR),
+        (Stage::COMPUTE_SHADER, Access::SHADER_STORAGE_WRITE), input));
 }

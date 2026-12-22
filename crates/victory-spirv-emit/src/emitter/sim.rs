@@ -166,6 +166,7 @@ fn store(at: &mut Val, path: &[usize], value: Val) {
 }
 
 mod ops;
+pub mod rayq;
 mod ftz;
 pub mod mem;
 

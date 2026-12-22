@@ -33,6 +33,8 @@ pub(crate) struct Inv {
     pub undefined: std::collections::HashSet<u32>,
     /// The host subgroup this invocation is in (poisoned values differ by it).
     pub sg: usize,
+    /// Ray queries initialized, by their variable.
+    pub queries: HashMap<u32, super::rayq::Query>,
 }
 
 /// What the scheduler watches across invocations: reads of variables nothing
@@ -128,6 +130,7 @@ impl Inv {
             index: 0,
             undefined: p.vars.keys().filter(|v| !p.shared(**v) && !p.defined.contains(*v) && !builtins.iter().any(|b| p.builtins.iter().any(|(id, n)| id == *v && *n == b.0))).copied().collect(),
             sg: 0,
+            queries: HashMap::new(),
         }
     }
 
@@ -201,8 +204,9 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
         // Variables inside the function: declared where they are.
         59 => {
             let Ty::Pointer(pointee) = p.types[&o[0]].clone() else { panic!("variable of a non-pointer") };
-            let fresh = match super::poison_seed(o[1], inv.sg) {
-                Some(mut seed) if o.get(3).is_none() => super::poison_of(&p.types, pointee, &mut seed),
+            let fresh = match (hooks.preset(o[1]), super::poison_seed(o[1], inv.sg)) {
+                (Some(value), _) => value,
+                (None, Some(mut seed)) if o.get(3).is_none() => super::poison_of(&p.types, pointee, &mut seed),
                 _ => zero_of(&p.types, pointee),
             };
             inv.vars.insert(o[1], fresh);
@@ -404,6 +408,7 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
             }
             inv.vals.insert(o[1], Val::Ptr(var, path));
         }
+        op if super::rayq::is_ray_query(op) => super::rayq::step(inv, hooks, op, o),
         _ => {
             let mut none = HashMap::new();
             if let Some((id, value)) = exec(&p.types, &inv.vals, &p.glsl_sets, &mut none, i.op, o) {

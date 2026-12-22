@@ -12,6 +12,7 @@
 //! Hook calls append requests to the title list. Submission resolves those
 //! requests against the scene in queue order. The live path uses reference-
 //! counted slab ranges to retain the BLAS generation visible to each TLAS.
+mod cells;
 mod inputs;
 mod storage;
 pub(crate) mod submit;

@@ -139,6 +139,7 @@ pub fn output(b: &mut Builder, int: Id, m: Meaning, traced: &Traced, entry: Id) 
         }
         Meaning::Count => as_int(b, traced.count),
         Meaning::Scratch => entry,
+        Meaning::Zero | Meaning::T => unreachable!("refused by the cut's input"),
     }
 }
 

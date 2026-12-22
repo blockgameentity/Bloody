@@ -853,7 +853,7 @@ impl<'a> Emitter<'a> {
                 ext_sampled: [SampledBinding::NONE; 8],
                 ext_storage: [StorageBinding::NONE; 8],
             },
-            cut: program.ray_query_cut(),
+            cut: cut_of(program),
             cut_state: None,
             cut_tmax: 0.0,
             non_uniform_declared: false,
@@ -1679,3 +1679,19 @@ pub(crate) fn zero_regs() -> bool {
 }
 #[cfg(test)]
 mod tests_nan_minmax;
+
+/// The walks of `program` this translation replaces.
+fn cut_of(program: &NativeProgram) -> Option<std::sync::Arc<victory_shader::rt_sites::cut::Cut>> {
+    #[cfg(test)]
+    if let Some(cut) = TEST_CUT.with(|c| c.borrow().clone()) {
+        return Some(cut);
+    }
+    program.ray_query_cut()
+}
+
+// A test's cut, for a program made of one walk of a title program (`archdiff`).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_CUT: std::cell::RefCell<Option<std::sync::Arc<victory_shader::rt_sites::cut::Cut>>> =
+        const { std::cell::RefCell::new(None) };
+}
