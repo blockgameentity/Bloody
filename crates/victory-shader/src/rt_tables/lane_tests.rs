@@ -83,3 +83,24 @@ fn a_loop_whose_later_turn_adds_walk_lanes_is_refused() {
     // The first turn reads with the skipping lanes, the next with all.
     refused(&[OTHERS, READ, ALL, again(2)]);
 }
+
+#[test]
+fn a_lane_the_wave_carries_through_a_write_still_holds_what_it_held() {
+    // The other lanes write under their EXEC, a branch to the end if there are none; then
+    // every lane reads. The walk's lanes went through the write with EXEC off.
+    refused(&[OTHERS, 0xBF88_0003, WRITE, ALL, READ]);
+}
+
+const SHRINK: u32 = 0x877E_6A7E; // s_and_b32 exec_lo, exec_lo, vcc_lo
+const GROW: u32 = 0x887E_027E; // s_or_b32 exec_lo, exec_lo, s2
+const WHILE_EXEC: u32 = 0xBF89_FFFD; // s_cbranch_execnz two words back
+
+#[test]
+fn a_loop_whose_mask_only_shrinks_stays_among_the_lanes_it_began_with() {
+    verdict(&[OTHERS, READ, SHRINK, WHILE_EXEC]).unwrap();
+}
+
+#[test]
+fn a_loop_whose_mask_grows_is_refused() {
+    refused(&[OTHERS, READ, GROW, again(2)]);
+}

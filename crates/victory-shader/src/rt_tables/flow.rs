@@ -90,6 +90,12 @@ fn lane_bits(inst: &Inst) -> bool {
     }
 }
 
+/// Whether `inst` runs only in the lanes of EXEC.
+fn masked(inst: &Inst) -> bool {
+    !matches!(inst.fields, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. })
+        && !matches!(inst.name(), "v_readlane_b32" | "v_writelane_b32" | "v_readfirstlane_b32")
+}
+
 /// Whether `inst` reads other lanes' registers than its own.
 fn cross_lane(inst: &Inst) -> bool {
     let name = inst.name();
@@ -171,7 +177,17 @@ impl Flow<'_> {
             self.walk_step(state, k, inst);
             return Ok(());
         }
-        let guard = self.lanes.guard(b, i);
+        // The lanes that may run it, and those that surely do.
+        let (guard, sure) = match masked(inst).then(|| self.lanes.exec(inst)) {
+            None => (Bool::TRUE, Bool::TRUE),
+            Some(None) => (Bool::TRUE, Bool::FALSE),
+            Some(Some(m)) => {
+                // Surely in it: in it whatever a walk's values are.
+                let not = self.lanes.bools().not(m);
+                let out = self.lanes.without_walks(not);
+                (self.lanes.without_walks(m), self.lanes.bools().not(out))
+            }
+        };
         let body = self.cuts.iter().position(|c| c.in_body(b, i));
         let at = inst.machine.offset;
         let listed = self.listed.get(&at).copied();
@@ -238,7 +254,7 @@ impl Flow<'_> {
                 Taint::new()
             };
             if per_lane(r) && !keeps.contains(&r) {
-                self.end(&mut t, guard);
+                self.end(&mut t, sure);
             }
             let own = per_lane(r) || lane_bits(inst);
             let wave = |c: Bool| if own || c == Bool::FALSE { c } else { Bool::TRUE };
@@ -315,7 +331,7 @@ impl Flow<'_> {
     fn entering(&mut self, c: &Cut, e: usize) -> (Bool, bool) {
         let p = self.p;
         let block = &p.blocks[e];
-        let exec = |f: &mut Self, v| f.lanes.st.masks.get(&v).copied();
+        let exec = |f: &mut Self, v| f.lanes.mask(v);
         let mut lanes = Bool::FALSE;
         let mut exact = true;
         match block.phis.iter().find(|ph| ph.reg == Reg::S(EXEC)) {
@@ -328,10 +344,9 @@ impl Flow<'_> {
                 }
             }
             None => {
-                let m = block.insts.iter().find_map(|i| i.read(Reg::S(EXEC))).and_then(|v| exec(self, v));
+                let m = block.insts.iter().find_map(|i| self.lanes.exec(i));
                 exact = m.is_some();
-                let reach = self.lanes.reach(e);
-                lanes = self.lanes.and(m.unwrap_or(Bool::TRUE), reach);
+                lanes = m.unwrap_or(Bool::TRUE);
             }
         }
         let free = self.lanes.without_walks(lanes);
@@ -406,6 +421,8 @@ pub(super) fn check(p: &Program, cuts: &[Cut]) -> Result<(), String> {
         let entry = flow.entering(c, e);
         flow.entry.push(entry);
     }
+    let entries: Vec<(&[bool], Bool)> = cuts.iter().zip(&flow.entry).map(|(c, e)| (c.walk.as_slice(), e.0)).collect();
+    flow.lanes.liveness(p, &entries);
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             let replaced = flow.replaced(b, i).is_some();

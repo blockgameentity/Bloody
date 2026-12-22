@@ -219,6 +219,7 @@ pub fn structure_plan(program: &Program, no_skip: Vec<bool>, wave_skip: Vec<bool
 mod bools;
 mod conds;
 pub mod stale;
+pub mod wave;
 pub mod whole_wave;
 mod masks;
 mod seeds;
