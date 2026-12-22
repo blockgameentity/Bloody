@@ -17,6 +17,8 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use super::entry_values::{Root, at_entry};
+
 use super::stop::{Known, step, successors};
 use super::types::Site;
 use super::walk::address;
@@ -31,6 +33,8 @@ const RECIPROCAL: Name = 1 << 63;
 const RESULT: Name = 1 << 61;
 /// A name given where ways meet: bits 16 and up say which join.
 const JOINED: Name = 1 << 60;
+/// A root read off the SSA form at E.
+const ROOT: Name = 1 << 59;
 const SLOTS: u64 = (1 << 40) - 1;
 
 type Names = BTreeMap<Reg, Name>;
@@ -206,10 +210,11 @@ fn ray_of(inst: &Inst, node_dwords: usize) -> Option<([Reg; 3], [Reg; 3])> {
 }
 
 /// Refuses a walk `w` entered at block `e` with a node test whose inverse direction may not
-/// be that of its direction. `before` is the straight code run last before E.
+/// be that of its direction. `before` is the straight code run last before E. Where that
+/// code alone does not show it, the run starts again from what the SSA form says the
+/// registers hold at E ([`super::entry_values`]).
 pub(super) fn check(site: &Site, p: &Program, w: &[bool], e: usize, before: &[usize]) -> Result<(), String> {
     let exec = Reg::S(EXEC);
-    let node_dwords = if site.bottom.is_some() { 1 } else { 2 };
     let mut known = Known::from([(exec, 1)]);
     let mut names = Names::new();
     for &b in before {
@@ -228,6 +233,24 @@ pub(super) fn check(site: &Site, p: &Program, w: &[bool], e: usize, before: &[us
         }
     }
     known.insert(exec, 1);
+    let Err(refused) = walk(site, p, w, e, known.clone(), names) else { return Ok(()) };
+    let names: Names = at_entry(p, w, e)
+        .into_iter()
+        .map(|(r, (root, inverted))| {
+            let name = match root {
+                Root::Constant(c) => CONSTANT | u64::from(c),
+                Root::Value(v) => ROOT | u64::from(v.0),
+            };
+            (r, if inverted { reciprocal(name).unwrap_or(name) } else { name })
+        })
+        .collect();
+    walk(site, p, w, e, known, names).map_err(|_| refused)
+}
+
+/// The run over the walk, from `known` and `names` at E.
+fn walk(site: &Site, p: &Program, w: &[bool], e: usize, known: Known, names: Names) -> Result<(), String> {
+    let exec = Reg::S(EXEC);
+    let node_dwords = if site.bottom.is_some() { 1 } else { 2 };
     // Per block and per bit of the lane's EXEC there: what every way in knows.
     let mut entered: HashMap<(usize, Option<u32>), (Known, Names)> = HashMap::new();
     // Forked runs, then the joins that changed, each once.

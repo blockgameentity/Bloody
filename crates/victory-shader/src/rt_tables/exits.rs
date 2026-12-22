@@ -11,7 +11,8 @@
 //! - it must never reach X;
 //! - no write may take it out of a mask it is in, except out of the bottom loop's mask where
 //!   its own bottom-level node is empty (`x < 1` inside that loop, taken both ways);
-//! - at every stack pop it must still be in the top level's mask, and at the bottom level
+//! - at every stack pop it must be in the top level's mask (one made before the walk has
+//!   to hold the entry lanes provably), and at the bottom level
 //!   node test in the bottom loop's.
 //!
 //! **Not proven:** that the wave-wide walk visits every child each lane's node test hit (the
@@ -20,6 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::entry_values::holding_entry;
 use super::stop::{Known, step, successors};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, VCC};
@@ -323,7 +325,10 @@ pub(super) fn check(
     let top_mask: HashSet<Reg> = pops.values().copied().collect();
     let run = Run { p, bottom, top_mask, bottom_mask, bottom_test, pops, commits };
     let mut known = Known::from([(Reg::S(EXEC), 1)]);
-    known.extend(run.top_mask.iter().map(|&m| (m, 1)));
+    // (a mask made before the walk counts only where it provably holds the entry lanes;
+    // one the walk makes itself is followed from where it does)
+    let held = holding_entry(p, w, e, run.top_mask.iter().copied());
+    known.extend(held.into_iter().map(|m| (m, 1)));
     let start = State { known, empty: false, vcc_none: false };
     let mut entered: HashMap<usize, HashSet<State>> = HashMap::new();
     let mut work = vec![(e, 0, start)];
