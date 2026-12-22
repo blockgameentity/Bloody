@@ -90,6 +90,10 @@ pub enum AccelCommand {
     /// batched build or rehydrate (Vulkan builds them in any order: the
     /// caller puts a structure that reads another's result in a later one).
     Build(Vec<Build>),
+    /// `value` into the 8-byte cell at `offset` of `buffer` (`vkCmdUpdateBuffer`):
+    /// what a structure view's slot names (`victory_gpu::dxr_cells`), written in
+    /// stream order so earlier commands read the old structure, later the new one.
+    Publish { buffer: vk::Buffer, offset: vk::DeviceSize, value: u64 },
     /// `vkCmdCopyAccelerationStructureKHR` (`CLONE` or `COMPACT`).
     Copy {
         src: vk::AccelerationStructureKHR,
@@ -117,6 +121,7 @@ impl AccelCommand {
         match self {
             Self::Work(_) => "acceleration_structure_work",
             Self::Build(_) => "build_acceleration_structures",
+            Self::Publish { .. } => "publish_acceleration_structure",
             Self::Copy { .. } => "copy_acceleration_structure",
             Self::CompactedSizes { .. } => "write_compacted_sizes",
         }
@@ -250,6 +255,23 @@ const AFTER: Barrier = Barrier::MemoryScoped {
     ),
 };
 
+/// Earlier commands (their shaders read the cell and then the structure it
+/// names) are done before the cell changes.
+const BEFORE_PUBLISH: Barrier = Barrier::MemoryScoped {
+    src_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+    dst_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
+    src_access: vk::AccessFlags2::MEMORY_WRITE,
+    dst_access: vk::AccessFlags2::TRANSFER_WRITE,
+};
+
+/// Later shaders read the new address.
+const AFTER_PUBLISH: Barrier = Barrier::MemoryScoped {
+    src_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
+    dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+    src_access: vk::AccessFlags2::TRANSFER_WRITE,
+    dst_access: vk::AccessFlags2::MEMORY_READ,
+};
+
 /// Records `command` on `commands`. Nothing without the extension, or with a
 /// pass open (a stream closes its pass first; a list replayed without that
 /// drops the command rather than break the pass). Returns whether it was
@@ -300,6 +322,13 @@ pub fn record(commands: &CommandBuffer<'_>, command: &AccelCommand) -> bool {
             // alive until the submission retires.
             unsafe { loader.cmd_build_acceleration_structures(raw, &infos, &range_refs) };
             commands.barrier(&[AFTER]);
+        }
+        AccelCommand::Publish { buffer, offset, value } => {
+            commands.barrier(&[BEFORE_PUBLISH]);
+            // SAFETY: an 8-byte aligned cell of the caller's live buffer, outside
+            // a pass (checked above).
+            unsafe { commands.device().cmd_update_buffer(raw, *buffer, *offset, &value.to_le_bytes()) };
+            commands.barrier(&[AFTER_PUBLISH]);
         }
         AccelCommand::Copy { src, dst, mode } => {
             let info = vk::CopyAccelerationStructureInfoKHR::default().src(*src).dst(*dst).mode(*mode);

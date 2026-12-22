@@ -127,7 +127,7 @@ impl Emitter<'_> {
     }
 
     /// `if cond { body }` with its own merge block; the caller goes on after it.
-    fn title_step(&mut self, b: &mut Builder, cond: Id, body: impl FnOnce(&mut Self, &mut Builder)) {
+    pub(super) fn title_step(&mut self, b: &mut Builder, cond: Id, body: impl FnOnce(&mut Self, &mut Builder)) {
         let (then_label, merge_label) = (b.reserve_label().label, b.reserve_label().label);
         let (then_block, merge_block) = (b.at(then_label), b.at(merge_label));
         b.selection_merge(merge_block, 0);
@@ -140,7 +140,7 @@ impl Emitter<'_> {
         self.block = merge_label;
     }
 
-    fn load_word(&mut self, b: &mut Builder, ty: Id, address: Id, align: u32) -> Id {
+    pub(super) fn load_word(&mut self, b: &mut Builder, ty: Id, address: Id, align: u32) -> Id {
         let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, ty);
         let ptr = b.convert_u_to_ptr(ptr_ty, address);
         b.load_aligned(ty, ptr, align)

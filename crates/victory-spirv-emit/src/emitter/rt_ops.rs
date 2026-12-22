@@ -71,9 +71,8 @@ impl Emitter<'_> {
         let hi = b.uconvert(u64_ty, hi);
         let shift = b.constant_u64(32);
         let hi = b.shift_left(u64_ty, hi, shift);
-        let address = b.bitwise_or(u64_ty, lo, hi);
-        let null = b.constant_u64(0);
-        let structure = b.select(u64_ty, marked, address, null);
+        let cell = b.bitwise_or(u64_ty, lo, hi);
+        let structure = self.ray_query_structure(b, marked, cell);
         let float = |this: &mut Self, b: &mut Builder, v: u8| {
             let bits = this.load_reg_i32(b, Reg::V(v));
             b.bitcast(f32_ty, bits)
@@ -101,6 +100,23 @@ impl Emitter<'_> {
             cap: None,
             accept_first: true,
         }
+    }
+
+    /// The structure a marked slot's cell holds now (`victory_gpu::dxr_cells`: the
+    /// queue writes it after each build, so no slot is ever stamped again), or 0:
+    /// no mark, no cell, or nothing built. An unmarked slot's words are not read.
+    fn ray_query_structure(&mut self, b: &mut Builder, marked: Id, cell: Id) -> Id {
+        let u64_ty = b.int(64, false);
+        let null = b.constant_u64(0);
+        let found = self.new_variable(b, u64_ty);
+        b.store(found, null);
+        let some = b.inotequal(self.types.bool_, cell, null);
+        let read = b.logical_and(self.types.bool_, marked, some);
+        self.title_step(b, read, |this, b| {
+            let held = this.load_word(b, u64_ty, cell, 8);
+            b.store(found, held);
+        });
+        b.load(u64_ty, found)
     }
 
     fn ray_query_state(&mut self, b: &mut Builder) -> State {

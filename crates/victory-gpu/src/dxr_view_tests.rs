@@ -22,23 +22,7 @@ fn a_dimension_11_view_names_its_top_level() {
 }
 
 #[test]
-fn slots_are_noted_once_per_title_address_and_bounded() {
-    let title = 0x77_0000_0000;
-    note(0x1000, title);
-    note(0x1000, title);
-    note(0x1020, title);
-    assert_eq!(slots_of(title), vec![0x1000, 0x1020]);
-    for k in 0..100 {
-        note(0x10_0000 + 32 * k, title + 1);
-    }
-    let kept = slots_of(title + 1);
-    assert_eq!(kept.len(), SLOTS_PER_TOP);
-    assert_eq!(kept.last(), Some(&(0x10_0000 + 32 * 99)), "the newest are kept");
-    assert!(slots_of(title + 2).is_empty());
-}
-
-#[test]
-fn only_a_slot_with_a_structure_carries_the_mark() {
+fn only_a_slot_with_a_cell_carries_the_mark() {
     assert_eq!(slot_size(0x1_2345_6700, 0), victory_shader::rt_sites::cut::STRUCTURE_MARK);
     assert_eq!(slot_size(0, 64), 64);
 }

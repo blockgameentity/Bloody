@@ -171,11 +171,16 @@ pub(crate) enum C {
     /// Counted after successful queue submission.
     Recorded,
     NotRecorded,
-    /// Structure views stamped (`dxr_view`), and those with no host top level yet.
+    /// Structure views stamped (`dxr_view`), those left without a cell (none free,
+    /// no memory, or async compute), and structures the cell could not be made to name.
     ViewsStamped,
-    ViewsNoTop,
+    ViewsNoCell,
+    ViewsAsync,
+    OverBudget,
+    AllocFailed,
+    Unpublished,
 }
-const NAMES: [&str; 16] = [
+const NAMES: [&str; 20] = [
     "prebuild_top",
     "prebuild_bottom",
     "prebuild_refused",
@@ -191,9 +196,13 @@ const NAMES: [&str; 16] = [
     "recorded",
     "not_recorded",
     "views_stamped",
-    "views_no_top",
+    "views_no_cell",
+    "views_async_compute",
+    "over_budget",
+    "alloc_failed",
+    "unpublished",
 ];
-static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static COUNTS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
 
 pub(crate) fn count(c: C, n: u64) {
     static ONCE: std::sync::Once = std::sync::Once::new();
