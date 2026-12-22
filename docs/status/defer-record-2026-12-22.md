@@ -89,5 +89,5 @@ picture and `gpu-stats` draw counts too.
 Defer render targets and clears by copying their CPU descriptors at the call, so graphics lists stop draining
 mid-list. Do it only if the live `defer.caller_run` share says drains are the problem.
 
-File sizes: `list.rs` (> 2000) and `list/state.rs` (> 700) were over the 600-line cap before this work and grew a
+File sizes: `list.rs` (> 2000) and `list/state.rs` (679) were over the 600-line cap before this work and grew a
 little; splitting them was left alone.
