@@ -1,7 +1,8 @@
 # Test baseline, 2026-12-22
 
 `cargo nextest run --no-fail-fast` crate by crate, CPU only (GPU hidden), on a machine at load 50-60.
-Branch `t3/test-green-baseline`, with `main` merged up to `ebe9bdf7`.
+Branch `t3/test-green-baseline`, with `main` merged up to `ebe9bdf7`. The two last test fixes (abandoned sweep, procfs) were
+checked on their own tests only, not by another full pass.
 
 ## State
 
@@ -25,25 +26,34 @@ Every crate passes except:
 The two failures noted on 2026-12-19 are gone: the `heap_sweep` SIGSEGV was a test bug (fake resource pointer,
 fixed by `ed1ba357`), and the `shared_tests` flake did not reproduce in 200 runs.
 
-## Test bugs (wall time or scheduling assumed on a loaded machine)
+## Per test
 
-- critpath: "spun for N ms" was wall time, not CPU time; a recorded wait's tail bounded by 10 ms.
-- `ei_phase` slow-call counts, `exec_phase` sub-step bound, `critspan` lock waiter not yet asleep.
-- fence and `WaitForMultipleObjects` wake latency: fixed thresholds. Now the 10th percentile against a plain
-  condvar in the same rounds; with `VICTORY_WAIT_WAKE=0` both fail.
-- `pipeline::vulkan::made` grace test, `import_dedup` single flight: assumed the other thread starts in time.
-- `desc_trace` cost comparison: one long run per side; now the best of alternating rounds.
-- mmap census idle detector: wall time counted as cost, census started before the parked threads were parked.
-- w32 readers: fixed margins between two clock reads; frame-clock lock broken by 100 ms of load.
+"Break" = fails on a deliberate break or on the old code. "N/N" = repeats passed, machine at load 50-60.
+
+| test | cause | fix | proof |
+|---|---|---|---|
+| critpath `sched`/`tests`/`tests_hle` spin tests (4) | spun for wall time, not CPU time | spin until CPU time advanced | 60/60; old failed under load |
+| critpath recorded-wait tail | tail bounded by 10 ms | bounded by the measured tail | 60/60; old 1 of 60 failed; no break |
+| `ptrace_stop` tracer-exit, new exit-poll test | product: exit poll reaped a ptrace stop | `may_reap` | break: old 100/100 fail; 100/100 |
+| `after_presents_every_reader` (message time) | product: `tick()` had its own clock | `GetTickCount64` | break: fails; 200/200 |
+| same, real-mode readers | fixed margins between two reads | bracketed by two host reads | 200/200; no break |
+| same, frame-clock `Sleep` | 100 ms of load breaks the clock lock | present first, retry a broken or preempted try (20x) | 200/200, old 2 of 100 failed; no break |
+| `ei_phase` counts | quick calls do stall under load | counts bounded by measured wall times | 50/50; no break |
+| fence blocking wait | fixed 300 us median | p10 < plain condvar p10 + 150 us | break: 10/10 fail; 150/150 |
+| `wait_any_wakes_on_a_signal` | fixed 200 us median, 1 s timeout | same p10 rule, 30 s timeout | break: 8/8 fail; 100/100 |
+| mmap census rename, piggyback | product: stale cached thread name | name read from each `stat` line | 100/100; new rename test not run on the old code |
+| mmap idle detector | wall time as cost; threads not yet parked | sampler CPU time; wait until parked | 100/100; no break |
+| `critspan` contended lock | waiter not yet asleep | hold from when it sleeps | 100/100; no break |
+| `exec_phase` sub steps | upper bound on a sleep | sub steps fit inside their lap | 100/100; no break |
+| `desc_trace` stamp cost | one long run per side | best of 40 alternating rounds | 100/100; no break |
+| `made` grace | worker not started after 5 ms | wait for its start | 100/100; no break |
+| `import_dedup` single flight | a late thread led a second flight | leader waits for 7 joiners | 200/200; no break |
+| `made` abandoned sweep | product budget defers a mark to the next sweep | sweep until both decided | break: slowed check fails old, passes new; 100/100 |
+| `procfs` ptrace fallback names libc wait | 300 ms sleep before the child was in its sleep | wait for its nanosleep | break: no pause fails old 20/20; 100/100 |
+
+**Loosened:** fence and `wait_any` judge the 10th percentile, not the median: a regression that slows under 90 % of
+wakes now passes. The abandoned sweep no longer has to finish in one call. `ei_phase` counts are ranges. The
+frame-clock `Sleep` check may take up to 20 tries. Thresholds tied to fixed times (tail, `exec_phase`) now follow
+measured times.
 
 ## Not fixed (not seen to fail)
-
-Same class, may flake: `critpath::tests_hle` short calls (20 us threshold), `record_hook` busy < 1 ms,
-`import_dedup::dropped_leader_guard_*` (10 ms sleep before the drop), the other w32 frame-clock readers if
-preempted 100 ms.
-
-## Line cap
-
-83 `.rs` files are over 600 lines; this branch adds none (`report.rs` was at 602 and was split). Largest:
-`victory-gpu/src/resource.rs` 4263, `victory-shader/src/resource.rs` 3617, `gameinput.rs` 2640,
-`victory-formats/src/texture.rs` 2516, `stream.rs` 2505, `victory-gpu/src/list.rs` 2265.
