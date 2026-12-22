@@ -149,7 +149,30 @@ GPU readers: the five resolve helpers that read +16 (`resolve_table_view`, `reso
 
 ## GPU cost of `VICTORY_TITLE_ADDR=1` on w232's top 10 pipelines (static SPIR-V, 2026-12-22)
 
-@@COST@@
+`scripts/kernel-static` off/on, wave 32, the 12 stages of the ten pipelines of `report.txt`'s `tax` list, on
+this branch after the merge of `main`. A tagged resolve is now about **27 SPIR-V instructions and 1 dependent
+load** (the two-level walk: ~44-49 and 3). Every module also reads the table's address once (the +1 load and
+~40 instructions below). "copies" = added global loads less that one.
+
+| program | ms/frame (pipeline) | instrs off -> on | copies | of them in a loop |
+|---|---|---|---|---|
+| b2c93c42 ShadowMasks_Checkerboard_NoHair | 3.1 | 32748 -> 33166 (+1.3 %) | 15 | 14 |
+| af41f5f8 + 3e15e653 LinearDepthSkin | 1.8 | +40 each (+0.3 %, +11 %) | 1 + 1 | 0 |
+| e93df671 GatherRaymarchedLocalLights16 | 1.8 | 30179 -> 30654 (+1.6 %) | 16 | 15 |
+| 19f092b5 ScreenProbes_ActivateRays | 1.6 | 74353 -> 77769 (+4.6 %) | 126 | 125 |
+| 0c9f3d9e ShadowMasks_HairOnly | 1.4 | 41439 -> 41857 (+1.0 %) | 15 | 14 |
+| 606e9bee + 000d0757 TiledLighting | 0.8 | +40 each (+5.5 %, +0.3 %) | 1 + 1 | 0 |
+| 5f4a8014 FinalGather | 0.8 | 7735 -> 7775 (+0.5 %) | 1 | 0 |
+| 8e2d5008 ReconstructRaymarch | 0.8 | 15337 -> 15377 (+0.3 %) | 1 | 0 |
+| 4f426e1f SSSPrefilterHalf | 0.7 | 4878 -> 4919 (+0.8 %) | 1 | 0 |
+| edd83d08 ScreenProbe_RayMiss | 0.7 | 40782 -> 42041 (+3.1 %) | 43 | 42 |
+
+"In a loop" is static: how often a copy runs per invocation is not known. `19f092b5` needs
+`VICTORY_WARM_TRANSLATE_MAX_S=3600` in a debug build.
+
+**Against the CPU side:** the switch saves **0 ms** today: stage 2 tags records but the CPU does the same work.
+Stage 2b's ~5 ms of `table_stamp` on the path is an estimate. The GPU side is real added work, one dependent load
+per resolve, in loops in five of the ten. So it **stays opt-in**.
 
 ## Not proved
 
