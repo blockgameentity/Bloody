@@ -1,0 +1,104 @@
+//! Walk sites of the ray-tracing programs outside the shadow family of [`crate::rt_sites`]:
+//! walks with candidate bodies, field loads through the committed node pointers and pairs.
+//!
+//! The data and most checks are ported from vodka (<https://github.com/skuza-oss/vodka>,
+//! GPL-3.0 like this project; `crates/larp-shader/src/emit/sites*` at e71f45a). Our
+//! containers are byte-identical to theirs, so the console offsets apply to our decode.
+//!
+//! Nothing lowers these sites yet. [`proven`] is the only way to get an entry for a
+//! program, and it answers only when every check holds on the code, so a program with one
+//! unproven site keeps all its walks.
+
+mod body;
+mod data;
+mod flow;
+mod types;
+mod walk;
+
+pub use types::{Body, Commit, Field, Meaning, Site, Tmin};
+
+use crate::ir::Program;
+
+/// D3D12 ray flags a site names.
+pub mod flags {
+    pub const FORCE_OPAQUE: u32 = 0x1;
+    pub const FORCE_NON_OPAQUE: u32 = 0x2;
+    pub const ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x4;
+    pub const CULL_BACK_FACING_TRIANGLES: u32 = 0x10;
+    pub const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
+}
+
+/// One program's sites.
+#[derive(Debug)]
+pub struct Entry {
+    /// `victory_shaders::names::hash16`.
+    pub ours: u64,
+    /// vodka's hash of the same container.
+    pub theirs: u64,
+    pub name: &'static str,
+    pub sites: &'static [Site],
+}
+
+/// Every tabled program, proven or not.
+pub fn table() -> &'static [&'static Entry] {
+    data::TABLE
+}
+
+/// Checks `entry` against the program as decoded.
+pub fn check(entry: &Entry, p: &Program) -> Result<(), String> {
+    if p.wave64 {
+        return Err("a wave64 program (the sites are read for wave32)".into());
+    }
+    let mut cuts = Vec::with_capacity(entry.sites.len());
+    for (k, site) in entry.sites.iter().enumerate() {
+        let at = |why: String| format!("site {k} (E {:#x}): {why}", site.entry);
+        let walk = walk::check_site(site, p).map_err(at)?;
+        body::meanings_check(site).map_err(at)?;
+        if let Some(m) = site.pair
+            && (m == k || entry.sites.get(m).is_none_or(|o| o.pair != Some(k)))
+        {
+            return Err(at("pair: the other site does not name this one".into()));
+        }
+        let body = match &site.body {
+            Some(b) => Some(body::check_body(site, b, p, &walk).map_err(at)?),
+            None => None,
+        };
+        let (e, x) = (walk::block_at(p, site.entry), walk::block_at(p, site.exit));
+        let (Some(e), Some(x)) = (e, x) else { return Err(at("no block at E or X".into())) };
+        if !walk::exec_kept(p, &walk, e, x) {
+            return Err(at("EXEC at X is not EXEC at E".into()));
+        }
+        cuts.push(flow::Cut { site, walk, body });
+    }
+    for (a, first) in cuts.iter().enumerate() {
+        for (b, second) in cuts.iter().enumerate().skip(a + 1) {
+            if first.walk.iter().zip(&second.walk).any(|(x, y)| *x && *y) {
+                return Err(format!("sites {a} and {b}: the walks overlap"));
+            }
+        }
+    }
+    flow::check(p, &cuts)
+}
+
+/// The entry for the program with our hash `ours`, only where [`check`] holds on `p`.
+pub fn proven(ours: u64, p: &Program) -> Option<&'static Entry> {
+    let entry = data::TABLE.iter().copied().find(|e| e.ours == ours)?;
+    check(entry, p).ok().map(|()| entry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_program_is_tabled_once_and_not_by_the_shadow_table_too() {
+        let mut seen = std::collections::BTreeSet::new();
+        for e in table() {
+            assert!(seen.insert(e.ours), "{} twice", e.name);
+            assert!(crate::rt_sites::of(e.ours).is_none(), "{} is a shadow program", e.name);
+            for site in e.sites {
+                assert!(site.entry < site.test && site.test < site.exit, "{}: {:#x}", e.name, site.entry);
+            }
+        }
+    }
+}

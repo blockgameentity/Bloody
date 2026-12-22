@@ -60,3 +60,24 @@ still corrupt. Next: the half-mask read (`6ddfce0e`), then the scan tail (`f8096
 Run: `cargo nextest run --release -p victory-spirv-emit builder_programs_match_the_reference
 --no-capture` with `ARCHDIFF_WG_MAX=1024 ARCHDIFF_MAX_BYTES=300000`, `ARCHDIFF_HOST=32|64`;
 `builder_first_divergence` with `ARCHDIFF_BVH_FIRST=1 ARCHDIFF_HASH=<hex> ARCHDIFF_LANE=wg`.
+
+## Census over `shaders.rpf`: what the two switches change
+
+`cargo run --release -p victory-shaders --example switch_census -- <shaders.rpf> <out.tsv>` (all cores; about
+20 minutes, not the minute aimed for: the literal-mask predicate is loose and picks 20,581 programs).
+It translates each candidate with the defaults and with the switch at `=0` (host wave 32) and compares the
+SPIR-V.
+
+| switch | candidates | translated modules that change |
+|---|---|---|
+| `VICTORY_BUILT_STRIDE` | 294 (an `idxen` MUBUF access through a descriptor built in the shader) | **0** |
+| `VICTORY_LITERAL_MASK` | 20,581 (a `v_cndmask` on an SGPR, and some SGPR moved a constant) | **0** |
+
+So neither switch changes any program of the archive: hair, skin, `TL_PS_*`, TAA, exposure, screen probes
+and skinning are untouched. Both fixes act on `XboxBvhBuilder.dll` programs only (which are not in the
+archive). No site with a built stride of 0 and `idxen` exists in the archive. 37 candidates fail to translate
+with and without the switches (`VS_VoxelizeGeneric` and the like: stages not supported); they are compared
+as equal failures, so the census says nothing about them.
+
+Cross-check without translating (`switch_census <shaders.rpf> <out> --static`): 0 of the 20,581 candidates have
+a `v_cndmask_b32` whose selector value is written by a move of a constant.

@@ -26,6 +26,7 @@ pub mod pack2;
 pub mod psv;
 pub mod resource;
 pub mod rt_sites;
+pub mod rt_tables;
 pub mod sampler_spec;
 pub mod sampler_state;
 pub mod signature;
