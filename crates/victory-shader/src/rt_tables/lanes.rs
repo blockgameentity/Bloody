@@ -38,6 +38,8 @@ pub(super) struct Conditions {
     /// Per walk, the values its replaced code defines, and all of them together.
     walks: Vec<HashSet<Value>>,
     walk: HashSet<Value>,
+    /// Per block: its branch is a walk's replaced code.
+    walk_branch: Vec<bool>,
     /// Per loop header: the values defined in its natural loop.
     loops: HashMap<usize, HashSet<Value>>,
     /// Per block: reverse-postorder index (`usize::MAX`: not reached).
@@ -61,7 +63,7 @@ fn defined(p: &Program, b: usize) -> impl Iterator<Item = Value> {
 
 impl Conditions {
     /// `walks`: what each walk's replaced code defines (a body's values are kept code's).
-    pub fn new(p: &Program, walks: Vec<HashSet<Value>>) -> Result<Self, String> {
+    pub fn new(p: &Program, walks: Vec<HashSet<Value>>, walk_branch: Vec<bool>) -> Result<Self, String> {
         let st = wave_masks(p).map_err(|e| format!("lane conditions: {e}"))?;
         let order = ir::reverse_postorder(&p.blocks);
         let mut index = vec![usize::MAX; p.blocks.len()];
@@ -102,7 +104,7 @@ impl Conditions {
         let preds = p.blocks.iter().map(|b| b.preds.clone()).collect();
         let none = no_lane_sides(p);
         let exits = p.blocks.iter().map(|b| b.exit).collect();
-        Ok(Self { st, walks, walk, loops, index, joins, none, preds, exits, live: Vec::new() })
+        Ok(Self { st, walks, walk, walk_branch, loops, index, joins, none, preds, exits, live: Vec::new() })
     }
 
     /// The lane's bit of a mask value.
@@ -161,7 +163,9 @@ impl Conditions {
             }
             _ => Bool::TRUE,
         };
-        let when = self.without_walks(when);
+        // (a kept branch, a candidate body's too, speaks of the same values the state does;
+        // forgetting them out of `!(walk's lanes & its own)` would leave nothing)
+        let when = if self.walk_branch[q] { self.without_walks(when) } else { when };
         let c = self.and(c, when);
         let c = self.joined(c, q, s);
         match self.live.get(s) {

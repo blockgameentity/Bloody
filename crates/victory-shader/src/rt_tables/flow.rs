@@ -447,7 +447,16 @@ fn listed(p: &Program, cuts: &[Cut]) -> Result<HashMap<usize, Listed>, String> {
 
 /// The check over the whole program.
 pub(super) fn check(p: &Program, cuts: &[Cut]) -> Result<(), String> {
-    let lanes = Conditions::new(p, cuts.iter().map(|c| c.replaced_values(p)).collect())?;
+    let walk_branch = p
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(b, block)| {
+            let last = block.insts.len().saturating_sub(1);
+            cuts.iter().any(|c| c.walk[b] && !c.in_body(b, last))
+        })
+        .collect();
+    let lanes = Conditions::new(p, cuts.iter().map(|c| c.replaced_values(p)).collect(), walk_branch)?;
     let mut flow = Flow {
         p,
         cuts,
