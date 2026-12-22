@@ -15,7 +15,7 @@ use super::run::{self, Verdict};
 /// Non-zero data, so a zero in a register can only come from the range check.
 pub(super) const DATA: [u32; 8] = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444, 0x5555_5555, 0x6666_6666, 0x7777_7777, 0x8888_8888];
 
-fn program(body: &[u32]) -> NativeProgram {
+pub(super) fn program(body: &[u32]) -> NativeProgram {
     let mut words = vec![
         0xBE84_0300, // s_mov_b32 s4, s0
         0xBE85_0380, // s_mov_b32 s5, 0
