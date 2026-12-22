@@ -46,6 +46,10 @@ pub enum Meaning {
     Count,
     /// Carried through the walk: the value at E.
     Scratch,
+    /// 0: a counter or flag the query has none of. No shadow walk has one.
+    Zero,
+    /// The candidate's t, not a value after the walk. No shadow walk has one.
+    T,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

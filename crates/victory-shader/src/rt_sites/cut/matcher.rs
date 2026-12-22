@@ -169,6 +169,9 @@ impl<'a> Ctx<'a> {
         let lanes = self.lanes(entry, c)?;
         let view = *views.get(site.view as usize).ok_or("no such view")?;
         let base = self.view_table(u32::from(view) * 4)?;
+        if walk.view_base.is_some_and(|b| b != base) {
+            return Err(format!("the view is not loaded through root parameter 1 (s{base})"));
+        }
         let root = self.root(&checked.bypass, entry)?;
         let loads = self.body_loads(body)?;
         let own = self.first_lanes(body)?;

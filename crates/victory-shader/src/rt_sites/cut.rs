@@ -21,6 +21,7 @@
 
 pub mod asm;
 mod flow;
+pub mod input;
 mod layout;
 mod live;
 mod matcher;
@@ -101,6 +102,8 @@ pub struct Walk {
     /// Given to the query as they are.
     pub flags: Flags,
     pub mask: u32,
+    /// Refused unless the view is loaded through this SGPR pair.
+    pub view_base: Option<u8>,
 }
 
 impl Walk {
@@ -110,7 +113,7 @@ impl Walk {
             SiteFlags::Const => Flags::Fixed(super::Site::NEAR_FLAGS),
             SiteFlags::Reg(r) => Flags::Reg(r),
         };
-        Self { site, body, flags, mask: site.mask() }
+        Self { site, body, flags, mask: site.mask(), view_base: None }
     }
 }
 

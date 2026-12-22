@@ -210,6 +210,7 @@ impl Query {
             (Meaning::BaryI, c) => c.map_or(entry, |c| c.2.to_bits()),
             (Meaning::BaryJ, c) => c.map_or(entry, |c| c.3.to_bits()),
             (Meaning::HitKind, c) => c.map_or(entry, |_| 0xfe),
+            (Meaning::Zero | Meaning::T, _) => unreachable!("refused by the cut's input"),
         }
     }
 

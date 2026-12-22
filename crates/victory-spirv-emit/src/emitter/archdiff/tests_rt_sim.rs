@@ -198,6 +198,7 @@ impl Walk {
                     !one || a == b || (x - y).abs() <= 1e-4 * x.abs().max(1.0)
                 }
                 Some(Meaning::HitKind) | None => !one || a == b,
+                Some(Meaning::Zero | Meaning::T) => unreachable!("refused by the cut's input"),
             };
             if !same {
                 return Some(format!("v{reg} {meaning:?} {:?}: console {a:#x} of {console:x?}, translated {b:#x} of {translated:x?}", part.word));

@@ -182,6 +182,8 @@ pub fn output(b: &mut Builder, state: &State, int: Id, m: Meaning, entry: Id, tm
             b.bitcast(int, count)
         }
         Meaning::Scratch => entry,
+        // [`victory_shader::rt_sites::cut::input`] refuses both.
+        Meaning::Zero | Meaning::T => unreachable!("refused by the cut's input"),
         Meaning::Hit | Meaning::Instance => {
             let hit = hit(b, state);
             let (one, zero) = (b.constant_i32(1), b.constant_i32(0));
