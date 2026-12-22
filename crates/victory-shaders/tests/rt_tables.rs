@@ -4,7 +4,7 @@
 //! `VICTORY_RPF=<shaders.rpf> cargo nextest run -p victory-shaders --test rt_tables --run-ignored only --no-capture`
 
 use victory_shader::native::native_programs;
-use victory_shader::rt_tables::{self, Entry, Site, Tmin, flags};
+use victory_shader::rt_tables::{self, Entry, Meaning, Site, Tmin, flags};
 use victory_shader::{Container, FourCC};
 use victory_shaders::sources::sources;
 
@@ -15,6 +15,7 @@ fn every_tabled_program_is_proven_and_a_wrong_table_is_not() {
     let data = std::fs::read(&archive).expect("archive");
     let mut seen = std::collections::BTreeSet::new();
     let mut proven = 0;
+    let mut swaps = 0;
     let mut report = Vec::new();
     for src in sources(&data) {
         let Some(bytes) = src.bytes() else { continue };
@@ -46,6 +47,7 @@ fn every_tabled_program_is_proven_and_a_wrong_table_is_not() {
                 proven += 1;
                 report.push(format!("proven  {:016x} {} sites  {}", ours, entry.sites.len(), entry.name));
                 wrong_tables_are_refused(entry, &ir);
+                swaps += swapped_meanings_are_refused(entry, &ir);
                 let walks = rt_tables::walks(ours, &ir).expect("walks of a proven program");
                 assert_eq!(walks.len(), entry.sites.len(), "{}", entry.name);
                 for w in walks {
@@ -59,7 +61,7 @@ fn every_tabled_program_is_proven_and_a_wrong_table_is_not() {
         }
     }
     report.sort();
-    println!("{}\n{proven} of {} proven", report.join("\n"), rt_tables::table().len());
+    println!("{}\n{proven} of {} proven, {swaps} swapped meanings refused", report.join("\n"), rt_tables::table().len());
     assert_eq!(seen.len(), rt_tables::table().len(), "programs of the table not in the archive");
 }
 
@@ -142,4 +144,44 @@ fn wrong_tables_are_refused(entry: &Entry, ir: &victory_shader::ir::Program) {
             assert!(rt_tables::check(&bad, ir).is_err(), "{} site {k}: accepted with {what}", entry.name);
         }
     }
+}
+
+/// `list` with the meanings of its entries `a` and `b` exchanged.
+fn swapped(list: &[(u8, Meaning)], a: usize, b: usize) -> &'static [(u8, Meaning)] {
+    let mut list = list.to_vec();
+    (list[a].1, list[b].1) = (list[b].1, list[a].1);
+    Box::leak(list.into_boxed_slice())
+}
+
+/// Any two outputs, or candidate registers, of any site with their meanings exchanged refuse
+/// the program. How many were tried.
+fn swapped_meanings_are_refused(entry: &Entry, ir: &victory_shader::ir::Program) -> usize {
+    let mut tried = 0;
+    for (k, site) in entry.sites.iter().enumerate() {
+        let candidates = site.body.as_ref().map_or(&[][..], |b| b.candidates);
+        for (list, of_body) in [(site.outputs, false), (candidates, true)] {
+            for (a, b) in (0..list.len()).flat_map(|a| (a + 1..list.len()).map(move |b| (a, b))) {
+                if list[a].1 == list[b].1 {
+                    continue;
+                }
+                let mut s = copy(site);
+                match (of_body, &mut s.body) {
+                    (true, Some(body)) => body.candidates = swapped(list, a, b),
+                    _ => s.outputs = swapped(list, a, b),
+                }
+                let sites: Vec<Site> = entry.sites.iter().enumerate().map(|(i, o)| copy(if i == k { &s } else { o })).collect();
+                let bad = Entry { ours: entry.ours, theirs: entry.theirs, name: entry.name, sites: Box::leak(sites.into_boxed_slice()) };
+                let Err(why) = rt_tables::check(&bad, ir) else {
+                    panic!("{} site {k}: accepted with v{} and v{} exchanged", entry.name, list[a].0, list[b].0)
+                };
+                // (an earlier check may see it first; what the meaning check never saw is
+                // printed)
+                if !why.contains("meanings:") {
+                    println!("other      {} site {k} v{}/v{}: {why}", entry.name, list[a].0, list[b].0);
+                }
+                tried += 1;
+            }
+        }
+    }
+    tried
 }

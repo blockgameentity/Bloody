@@ -17,6 +17,7 @@ mod flow;
 mod goes_on;
 mod lanes;
 mod lowering;
+mod meanings;
 mod stop;
 mod types;
 mod view;
@@ -71,6 +72,7 @@ pub fn check(entry: &Entry, p: &Program) -> Result<(), String> {
         };
         let (e, x) = (walk::block_at(p, site.entry), walk::block_at(p, site.exit));
         let (Some(e), Some(x)) = (e, x) else { return Err(at("no block at E or X".into())) };
+        meanings::check(site, p, &walk, x, body.as_ref().map(|b| b.c)).map_err(at)?;
         if !walk::exec_kept(p, &walk, e, x) {
             return Err(at("EXEC at X is not EXEC at E".into()));
         }
