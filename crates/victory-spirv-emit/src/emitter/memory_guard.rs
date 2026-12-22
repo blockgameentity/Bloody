@@ -84,6 +84,8 @@ pub(crate) struct HelperFns {
     /// `VICTORY_VIEW_DIRECT`: `resolve_table_view` and `ptr_check_reach` ([`super::view_direct`]).
     pub resolve_view: Option<Id>,
     pub resolve_view_root: Option<Id>,
+    /// `VICTORY_TITLE_ADDR`: `translate_title` ([`super::title_addr`]).
+    pub title_address: Option<Id>,
     pub reach: Option<Id>,
     pub root_reach: Option<Id>,
     /// `VICTORY_REACH_SPLIT`: the range search of `ptr_check_reach` as its own pinned function.
@@ -316,6 +318,7 @@ impl<'a> Emitter<'a> {
         let shift = b.constant_u64(32);
         let hi_shifted = b.shift_left(u64_, hi64, shift);
         let dev_addr = b.bitwise_or(u64_, lo64, hi_shifted);
+        let dev_addr = self.title_address(b, dev_addr);
         // For stores/atomics (`!allow_fallback`), discard writes past `byte_len`
         // (when `byte_len != 0`) or with wrapped/zero `access_end`.
         let no_len = b.iequal(self.types.bool_, byte_len, zero32);
@@ -381,6 +384,7 @@ impl<'a> Emitter<'a> {
         }
         self.emit_resolve_write_fn(b);
         self.emit_resolve_view_fn(b);
+        self.emit_title_address_fn(b);
         self.emit_root_reach_fn(b);
         self.emit_ptr_check_reach_fn(b);
         self.emit_reach_search_fn(b);

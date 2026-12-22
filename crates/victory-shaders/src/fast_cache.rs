@@ -241,6 +241,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_VIEW_BOUNDED_LOADS",
     // `1`: accesses through a stamped view or a root parameter check one inline bound, no guard call (`emitter/view_direct.rs`).
     "VICTORY_VIEW_DIRECT",
+    // `1`: stamped title addresses are translated through the host page table (`emitter/title_addr.rs`).
+    "VICTORY_TITLE_ADDR",
     "VICTORY_SOFFSET_RANGE",
     // `0`: a load through a root-parameter table resolves it by loaded address, not by slot (`emitter/load_bounds.rs`).
     "VICTORY_BOUNDS_ROOT",

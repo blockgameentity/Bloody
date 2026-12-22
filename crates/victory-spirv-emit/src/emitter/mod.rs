@@ -216,6 +216,7 @@ mod ptr_pagedir;
 mod soffset_range;
 mod view_bounds;
 mod view_direct;
+mod title_addr;
 mod ptr_reach;
 #[cfg(test)]
 mod tests_pagedir;
@@ -223,6 +224,8 @@ mod tests_pagedir;
 mod tests_view_bounds;
 #[cfg(test)]
 mod tests_view_direct;
+#[cfg(test)]
+mod tests_title_addr;
 mod register_address;
 mod registers;
 mod root_param;

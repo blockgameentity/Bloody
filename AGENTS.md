@@ -371,7 +371,7 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **Stamping cost, read from w116 (2026-12-19, CPU-proved only; runtime switches, no warm).** Job threads `guest-23..27`: whole stamps
   are 1.2 s of each thread's 5.0 s `table_stamp` (360k whole stamps, 3.4 us); the other ~76 % is ~10.7 memo hits a table and the scan.
   The 65 s of `t.stamp.all` is mostly the heap-scan threads (41 s) and `heap-publish` (14.5 s), off the job threads' path. New:
-  `VICTORY_TABLE_SLOT_SKIP` (default on, `=0` old; `table_slots.rs`): a table that misses on content takes per-slot xxh3 digests of its
+  `VICTORY_TABLE_SLOT_SKIP` (off since 2026-12-22, `=1` on: it skipped ~0.02 % of slot visits in w220..w232 while every miss paid its digests; `table_slots.rs`): a table that misses on content takes per-slot xxh3 digests of its
   old entry, validates the entry as for a hit and stamps only changed slots (`table_shared.slot_{tables,skipped,stamped}`; bench
   `bench_table_slot_skip` x1.2-1.46 per table at 1-2 new slots of 12). `VICTORY_TABLE_REFILL_SAME` is off (63 same vs 921k diff).
   `VICTORY_ROOM_CACHE` (default on; `resource/room_cache.rs`) and `VICTORY_COVERED_FAST` (default on) answer a whole stamp's room and

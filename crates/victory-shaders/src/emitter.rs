@@ -101,6 +101,8 @@ const KEYED: &[&str] = &[
     "VICTORY_PTR_PAGEDIR",
     "VICTORY_VIEW_BOUNDED_LOADS",
     "VICTORY_VIEW_DIRECT",
+    // `1`: stamped title addresses are translated through the host page table (`emitter/title_addr.rs`).
+    "VICTORY_TITLE_ADDR",
     "VICTORY_SOFFSET_RANGE",
     "VICTORY_BOUNDS_ROOT",
     // `1`: a by-slot descriptor resolve checks its table slot against the table's reach, one hoistable call per slot (`emitter/table_reach.rs`).
