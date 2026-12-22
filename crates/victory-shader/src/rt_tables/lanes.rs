@@ -10,7 +10,9 @@
 //!
 //! An atom is a lane's bit of one value. It says nothing of that value's next definition,
 //! so a condition that goes round a loop's back edge forgets the atoms born in the loop,
-//! and one that leaves a walk (which the query replaces) forgets the atoms born in walks.
+//! and walk code (which the query replaces) forgets the atoms born in walks where the pass
+//! steps over it (`flow`'s `walk_step`): between such steps a candidate body's own masks,
+//! which are made from the walk's, keep their meaning.
 //! Forgetting takes a variable out existentially: the condition holds in at least the
 //! lanes it held in before. An atom no later instruction, join or branch speaks of is
 //! taken out too, which changes no answer and keeps the conditions small.
@@ -252,8 +254,6 @@ impl Conditions {
                 set.push((name, *atom));
             }
         }
-        // (after all the joins, which may speak of the same values)
-        c = self.without_walks(c);
         if !back {
             return c;
         }

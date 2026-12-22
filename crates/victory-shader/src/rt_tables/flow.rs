@@ -177,16 +177,13 @@ impl Flow<'_> {
             self.walk_step(state, k, inst);
             return Ok(());
         }
-        // The lanes that may run it, and those that surely do.
+        // The lanes that may run it, and those that surely do. A mask made from a walk's
+        // values (a candidate body's) is one unknown set of lanes for as long as no walk
+        // code runs, which is when `walk_step` forgets it.
         let (guard, sure) = match masked(inst).then(|| self.lanes.exec(inst)) {
             None => (Bool::TRUE, Bool::TRUE),
             Some(None) => (Bool::TRUE, Bool::FALSE),
-            Some(Some(m)) => {
-                // Surely in it: in it whatever a walk's values are.
-                let not = self.lanes.bools().not(m);
-                let out = self.lanes.without_walks(not);
-                (self.lanes.without_walks(m), self.lanes.bools().not(out))
-            }
+            Some(Some(m)) => (m, m),
         };
         let body = self.cuts.iter().position(|c| c.in_body(b, i));
         let at = inst.machine.offset;
