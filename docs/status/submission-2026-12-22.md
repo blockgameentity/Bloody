@@ -133,10 +133,62 @@ driver with `vkQueueSubmit` and gives part of it back.
 `perf queue    before the turn` splits the gap time before the lane turn into the call's own work, queued (hold, backlog,
 release worker) and issue prologue; crit-path spin events print the address and target.
 
-## Next
+## Parallel recording: already built; the remaining cut is not worth building (step 1, 2026-12-22)
 
-Record the lists of one submission in parallel: recording (15 s of the 60 s window on the one release worker) overlaps
-3.9 s of GPU idle (~4.9 ms/frame). Larger change: command pools per worker, secondaries or several primaries in order.
+**Correction.** An earlier version of this file said recording overlapped ~4.9 ms/frame of GPU idle and named parallel
+recording as the next cut. Overlap is not cause (one worker is nearly always recording something), and recording of a
+submission's lists is already parallel. The causal figure is the anatomy's `record+submit 1.4` ms/frame.
+
+**What exists** (`c50c7193`, in w232's build `b8a0cfa65`): a submission with >= 2 non-empty lists and >= 64 commands records
+them on a `vk-record` rayon pool (2..8 threads, not pinned, so they share cores with the title's job threads), one command
+pool per ring slot, after a serial layout pre-pass (`Stream::plan_layouts`), and submits them in order in one call.
+
+### What `Stream::record_with` carries between the streams of a submission
+
+One stream is one command buffer and one title list.
+
+| state | scope | for parallel recording |
+|---|---|---|
+| image layouts and last writers (`target_layout::LAYOUTS`, compute/graphics epochs) | global | fixed up front: `plan_layouts`, then `commit_layouts` |
+| pending barriers, `dirty` work stages | stream (`dirty` starts as ALL) | nothing carried |
+| open pass, reopen, skipped clears, held bind/sets, last bind/sets/viewport/scissor, stencil ref, copy runs, viewport trail | stream | nothing carried |
+| descriptor-buffer bindings (`CommandBindState`) | command buffer | nothing carried |
+| indirect clamp plan and replay | stream | nothing carried |
+| clamp scratch ring cursor and statistics slots | global, locked | allocation order differs, so buffer offsets differ; the ring-wrap barrier goes to whichever stream wrapped (not examined further) |
+| barrier ranges / elision plans | stream | nothing carried |
+| timestamps, breadcrumbs | per ring slot | nothing carried; `ptr_pagedir::prologue` goes in the first list |
+| hazard state, slice stamping, taint | not touched: they are `victory-gpu` state, settled before the streams reach the recorder | nothing carried |
+
+### How much recording a submission has (w232, second half, 765 frames; `exec` = record + pre-submit + `vkQueueSubmit`)
+
+| lists in the submission | subs/frame | lists/frame | exec ms/frame | mean ms |
+|---|---|---|---|---|
+| 0 | 3.0 | 0 | 0.06 | 0.02 |
+| 1 | 19.9 | 19.9 | 6.44 | 0.32 |
+| 2-3 | 9.1 | 18.3 | 4.83 | 0.53 |
+| 4-8 | 3.6 | 20.8 | 3.16 | 0.87 |
+| 9-16 | 3.1 | 38.0 | 3.51 | 1.13 |
+| 17+ | 4.1 | 81.9 | 6.86 | 1.69 |
+| all | 42.8 | 179 | 24.9 | |
+
+Record is 78 % of the three phases (`exec_phase.*`, whole run: record 23.9 s, pre-submit 4.4 s, submit 2.5 s). w232 does
+not record time per list, so how a multi-list submission's time is spread over its lists is **not known**.
+
+### Best case
+
+- Splitting by stream: **0**, it is in the tree.
+- Critical path: `execute` is 2.9 of 73.8 ms/frame, so recording on the path is at most ~2.3 ms, and that is with the lists
+  already side by side. Only splitting *inside* a list could cut it: it needs a pre-pass that replays the whole per-stream
+  state above (most of `record_with`) to find each piece's starting state. Cutting the path's longest recording in two,
+  free of pre-pass and seam cost, gains at most ~1.1 ms; four ways ~1.7 ms; real figures are lower and unmeasured.
+- GPU idle: `record+submit` 1.4 ms/frame of idle (so <= ~1.1 ms of recording), and the path has only 0.5 ms of GPU-idle
+  wait. Submitting a submission's first lists early is bounded by the same figure.
+
+**Verdict: not built.** A realistic gain is below 1 ms/frame. To reopen it, first count record time per list (longest list
+of each submission vs the sum); if the longest lists carry most of the path's 2.3 ms, splitting inside a list is the cut.
+
+Smaller, unexamined: pre-submit is 14 % of `exec` (`pre_sparse` 2.8 s, `pre_urgent` 1.5 s of the run, the latter with a
+247 ms worst case), <= ~0.4 ms of the path.
 
 ## Tests run (CPU, `.swarm/slot`, on the merge 8b66d28f)
 
