@@ -248,7 +248,7 @@ impl Native<'_> {
             // A lane mask (VCC, EXEC) is the wave's, not a register of this lane: the
             // translator keeps it as control flow and ballots.
             Operand::Scalar { code: 106 | 107 | 126 | 127, .. } => !self.full,
-            Operand::Scalar { code, dwords } if code <= 105 => {
+            Operand::Scalar { code, dwords } if code <= 105 || (108..=123).contains(&code) => {
                 (0..dwords.max(1)).any(|k| self.taint.contains(&Key::S(code + k)))
             }
             Operand::Vector { reg, dwords } => (0..dwords.max(1)).any(|k| self.taint.contains(&Key::V(reg + k))),
@@ -266,7 +266,8 @@ impl Native<'_> {
     pub(super) fn read(&self, op: &Operand) -> Result<u32, String> {
         Ok(match *op {
             Operand::Scalar { code, .. } => match code {
-                0..=105 => self.wave.sgpr[code as usize],
+                // 108..=123: the trap registers, which a cut walk borrows.
+                0..=105 | 108..=123 => self.wave.sgpr[code as usize],
                 106 => self.wave.vcc as u32,
                 107 => (self.wave.vcc >> 32) as u32,
                 124 => self.wave.sgpr[124],
@@ -305,7 +306,7 @@ impl Native<'_> {
         Ok(match *op {
             Operand::Scalar { code: 106, .. } => self.wave.vcc,
             Operand::Scalar { code: 126, .. } => self.wave.exec,
-            Operand::Scalar { code, dwords: 2 } if code <= 104 => {
+            Operand::Scalar { code, dwords: 2 } if code <= 104 || (108..=122).contains(&code) => {
                 u64::from(self.wave.sgpr[code as usize])
                     | u64::from(self.wave.sgpr[code as usize + 1]) << 32
             }
@@ -322,7 +323,7 @@ impl Native<'_> {
     pub(super) fn write32(&mut self, op: &Operand, v: u32) -> Result<(), String> {
         match *op {
             Operand::Scalar { code, .. } => match code {
-                0..=105 => {
+                0..=105 | 108..=123 => {
                     self.wave.sgpr[code as usize] = v;
                     self.set_writer(Key::S(code));
                     self.taint_key(Key::S(code));
@@ -349,7 +350,7 @@ impl Native<'_> {
         match *op {
             Operand::Scalar { code: 106, .. } => self.wave.vcc = v & self.mask_all(),
             Operand::Scalar { code: 126, .. } => self.wave.exec = v & self.mask_all(),
-            Operand::Scalar { code, .. } if code <= 104 => {
+            Operand::Scalar { code, .. } if code <= 104 || (108..=122).contains(&code) => {
                 self.write32(&Operand::Scalar { code, dwords: 1 }, v as u32)?;
                 self.write32(&Operand::Scalar { code: code + 1, dwords: 1 }, (v >> 32) as u32)?;
             }

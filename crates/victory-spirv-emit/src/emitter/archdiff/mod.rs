@@ -69,6 +69,7 @@ mod tests_lane_native;
 mod tests_vodka_table;
 mod dump_table;
 mod tests_hang_ab;
+mod tests_rt_cut;
 mod tests_rt_loops;
 mod tests_rt_header;
 mod tests_heat_haze;

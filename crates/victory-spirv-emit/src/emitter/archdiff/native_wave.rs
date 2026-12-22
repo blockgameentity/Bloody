@@ -87,7 +87,7 @@ impl Native<'_> {
     pub(super) fn is_mask(&self, op: &Operand) -> bool {
         match *op {
             Operand::Scalar { code: 106 | 107 | 126 | 127, .. } => true,
-            Operand::Scalar { code, dwords } if code <= 105 => {
+            Operand::Scalar { code, dwords } if code <= 105 || (108..=123).contains(&code) => {
                 (0..dwords.max(1)).any(|k| self.mask_keys.contains(&Key::S(code + k)))
             }
             _ => false,

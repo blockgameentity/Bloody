@@ -171,3 +171,18 @@ pub fn of(native: &NativeProgram) -> Option<Result<Cut, String>> {
 #[cfg(test)]
 #[path = "cut_tests.rs"]
 mod tests;
+
+/// The scalar pair the cut's view load is based on.
+pub fn view_table_sgpr(cut: &Cut) -> Option<usize> {
+    let list = crate::gfx10::decode(&cut.code).ok()?;
+    list.iter().find_map(|i| match i.fields(false) {
+        crate::gfx10::Fields::Smem {
+            data: Some(crate::gfx10::Operand::Scalar { code: data, .. }),
+            base: crate::gfx10::Operand::Scalar { code, .. },
+            ..
+        } if i.name() == Some("s_load_dwordx4") && cut.ops.values().any(|o| matches!(o, Op::Begin(r) if r.slot == data)) => {
+            Some(code as usize)
+        }
+        _ => None,
+    })
+}
