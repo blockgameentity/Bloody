@@ -61,7 +61,7 @@ Runs vary by several times, so only old against the other two is a clear differe
 thread: it shows the uncontended cost of the lock is inside the noise, not what writers waiting on each other cost.
 The times are far below the table above, which was measured once on a different day's load.
 
-Also: `mesh_probe::loop_limit_count` called `getenv` on every pipeline bind; now read once. `getenv` + `strncmp` are
+Also: `mesh_probe::loop_limit_count` called `getenv` on every pipeline bind; `main` now reads it once (same fix, merged). `getenv` + `strncmp` are
 ~0.8 % of each job thread in the profile, this is part of it (~0.1 ms/frame, not measured). The rest includes
 `victory_shader::emit::mesh_fallback` (translator-hashed, so changing it re-warms: batch it with an emitter change).
 
