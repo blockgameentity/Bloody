@@ -251,7 +251,7 @@ fn v_mbcnt_handles_lane_id_idiom_and_packed_prefix_count() {
 
 /// Mesh shader inputs seed `v5 = gl_WorkGroupID.x * threads` and `s3` bits
 /// `[27:24] = (LocalInvocationIndex >> 6) & 0xf`, and `fp16: true, pack2: true`
-/// mesh outputs declare both `attribute_location(row)` and `row + 1` with
+/// mesh outputs declare `attribute_location(row)` and the row's high-half `Location` with
 /// `UnpackHalf2x16` (`OpExtInst` 62).
 #[test]
 fn mesh_inputs_and_pack2_fp16_output_translate_and_validate() {
@@ -304,13 +304,14 @@ fn mesh_inputs_and_pack2_fp16_output_translate_and_validate() {
         .filter(|i| i.op == Op::ExtInst as u32 && i.operands.get(3) == Some(&62))
         .count();
     assert_eq!(unpacks, 4, "expected 4 UnpackHalf2x16 ops for packed fp16 param0");
-    // Must declare both Location 11 (row 3) and Location 12 (row 4).
+    // Must declare both Location 11 (row 3) and row 3's high halves (`VICTORY_PACK2_CHANNELS`).
     let locs: Vec<u32> = parsed
         .iter()
         .filter(|i| i.op == Op::Decorate as u32 && i.operands.get(1) == Some(&30))
         .filter_map(|i| i.operands.get(2).copied())
         .collect();
-    assert!(locs.contains(&11) && locs.contains(&12), "expected Locations 11 and 12, got {locs:?}");
+    let high = victory_shader::pack2::high_location(3);
+    assert!(locs.contains(&11) && locs.contains(&high), "expected Locations 11 and {high}, got {locs:?}");
 }
 
 /// Regression for `ptfx_VS` (`1f16a17226a16fa5`, `554005b77c2f43be`): when a

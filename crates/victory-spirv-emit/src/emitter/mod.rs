@@ -285,6 +285,8 @@ mod tests_lane;
 #[cfg(test)]
 mod tests_pack2;
 #[cfg(test)]
+mod tests_pack2_channels;
+#[cfg(test)]
 mod tests_split_hazard;
 #[cfg(test)]
 mod tests_lane_rendezvous;

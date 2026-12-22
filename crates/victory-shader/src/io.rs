@@ -294,7 +294,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             .find(|i: &&PsInput| i.attr == index)
             .map(|i| Attribute {
                 usage: i.usage,
-                row: if high && i.pack2 { i.row2 } else { i.row },
+                row: if high && i.pack2 { crate::pack2::high_row(i.row).unwrap_or(i.row2) } else { i.row },
                 channel: chan,
                 high,
             })

@@ -246,6 +246,8 @@ const KEYED: &[&str] = &[
     "VICTORY_CVT_RPI",
     // `0`: a `pack2` output's second row is `row + 1`, not the one `PSV0` leaves unnamed (`victory_shader::pack2`).
     "VICTORY_PACK2_PSV_ROW",
+    // `0`: the high halves of a `pack2` row go to its second row, not to a private `Location`.
+    "VICTORY_PACK2_CHANNELS",
     // `0`: 16-bit results always round to nearest even, whatever `MODE` the program set (`emitter/round16.rs`).
     "VICTORY_MODE_ROUND",
     // `0`: `image_gather4*` takes the old sample path instead of `OpImageGather` (`gather`).

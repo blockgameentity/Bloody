@@ -1,4 +1,4 @@
-//! Every container of `shaders.rpf` translated with `VICTORY_PACK2_PSV_ROW` off and on.
+//! Every container of `shaders.rpf` translated with `VICTORY_PACK2_CHANNELS` off and on.
 //!
 //! `pack2_modules`: a program without a `pack2` output must be the same bytes (and the same
 //! refusal), every changed module must pass `spirv-val`, and in every linked pair (the books of
@@ -152,10 +152,10 @@ fn pack2_modules() {
     victory_shader::emit::set_host_max_wave(32);
 
     // SAFETY: no translator thread is running between the passes.
-    unsafe { std::env::set_var("VICTORY_PACK2_PSV_ROW", "0") };
+    unsafe { std::env::set_var("VICTORY_PACK2_CHANNELS", "0") };
     let (off, off_modules, _) = pass(&units, &keep, None);
     // SAFETY: as above.
-    unsafe { std::env::remove_var("VICTORY_PACK2_PSV_ROW") };
+    unsafe { std::env::remove_var("VICTORY_PACK2_CHANNELS") };
     let (on, on_modules, invalid) = pass(&units, &keep, Some(&off));
 
     let mut count = BTreeMap::new();
