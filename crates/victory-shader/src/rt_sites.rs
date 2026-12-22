@@ -146,6 +146,10 @@ use SiteFlags::{Const as C, Reg as R};
 #[rustfmt::skip]
 pub static SHADOW32: &[Program] = include!("rt_sites/shadow32.rs");
 
+/// Per program of [`SHADOW32`], per site: the candidate body `C .. J`.
+#[rustfmt::skip]
+pub static BODIES: &[&[(u32, u32)]] = include!("rt_sites/shadow32_bodies.rs");
+
 /// The sites of the program with our hash `ours`, if it is in a table.
 pub fn of(ours: u64) -> Option<&'static Program> {
     SHADOW32.iter().find(|p| p.ours == ours)
