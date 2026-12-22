@@ -66,6 +66,11 @@ impl Bools {
         vars
     }
 
+    /// Whether the node limit was passed: results are then wrong.
+    pub(crate) fn overflowed(&self) -> bool {
+        self.overflow
+    }
+
     pub(crate) fn atom(&mut self, atom: Atom, born: usize) -> Bool {
         let v = *self.ids.entry(atom).or_insert_with(|| {
             self.atoms.push(atom);
