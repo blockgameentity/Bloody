@@ -115,3 +115,90 @@ fn a_clamped_direction_is_refused_unless_the_test_gets_the_clamped_one() {
     let body = [vec![max, rcp(28, 80)], tests()].concat();
     assert!(verdict(&inverses(), &body).is_err());
 }
+
+/// `s_and_saveexec_b32 s4, s5` and `s_mov_b32 exec_lo, s4`.
+const NARROW: u32 = 0xBE84_3C05;
+const RESTORE: u32 = 0xBEFE_0304;
+/// `s_cbranch_scc1` over the next word, and `s_nop`: a diamond.
+const SKIP: u32 = 0xBF85_0001;
+const NOP: u32 = 0xBF80_0000;
+
+/// Directions from s40.. and their inverses by way of the first lane in s50.., all before a
+/// diamond, so that the straight code before E shows neither: only the SSA form does.
+struct Early {
+    direction: Vec<u32>,
+    inverse: Vec<u32>,
+    /// Between the two.
+    between: Vec<u32>,
+    /// In the diamond's skipped side.
+    side: u32,
+    after: Vec<u32>,
+}
+
+impl Early {
+    fn new() -> Early {
+        Early {
+            direction: (0..3).flat_map(|k| [mov(25 + k, 40 + k), mov(65 + k, 40 + k)]).collect(),
+            inverse: (0..3).flat_map(|k| [rcp_of_scalar(80 + k, 40 + k), first_lane(50 + k, 80 + k)]).collect(),
+            between: Vec::new(),
+            side: NOP,
+            after: Vec::new(),
+        }
+    }
+
+    fn verdict(&self) -> Result<(), String> {
+        let mut head = [&self.direction[..], &self.between, &self.inverse].concat();
+        head.extend([SKIP, self.side]);
+        head.extend((0..3).flat_map(|k| [mov(28 + k, 50 + k), mov(68 + k, 50 + k)]));
+        head.extend(&self.after);
+        verdict(&head, &tests())
+    }
+}
+
+/// `v_rcp_f32 v<d>, s<s>`.
+fn rcp_of_scalar(d: u32, s: u32) -> u32 {
+    0x7E00_5400 | d << 17 | s
+}
+
+#[test]
+fn a_direction_set_long_before_the_walk_is_read_off_the_ssa_form() {
+    Early::new().verdict().unwrap();
+    // (through a narrowed and restored EXEC, and into a walk entered by fewer lanes)
+    Early { between: vec![NARROW, NOP, RESTORE], after: vec![NARROW], ..Early::new() }.verdict().unwrap();
+}
+
+#[test]
+fn the_ssa_way_refuses_what_it_cannot_prove() {
+    let refused = |what: &str, early: Early| assert!(early.verdict().is_err(), "{what}");
+    // A first lane of a value the lanes need not share: directions and inverses from v90.
+    let mut own = Early::new();
+    own.direction = (0..3).flat_map(|k| [copy(25 + k, 90 + k), copy(65 + k, 90 + k)]).collect();
+    own.inverse = (0..3).flat_map(|k| [rcp(80 + k, 90 + k), first_lane(50 + k, 80 + k)]).collect();
+    refused("first lane of a per-lane value", own);
+    let mut narrow = Early::new();
+    narrow.direction.insert(0, NARROW);
+    narrow.direction.push(RESTORE);
+    refused("a direction written under a narrower EXEC", narrow);
+    let mut unread = Early::new();
+    unread.inverse.insert(0, NARROW);
+    unread.inverse.push(RESTORE);
+    refused("a first lane read under an EXEC that may hold no entering lane", unread);
+    // v_rcp_f32 under fewer lanes than read the first of
+    let mut partly = Early::new();
+    partly.inverse = (0..3)
+        .flat_map(|k| [NARROW, rcp_of_scalar(80 + k, 40 + k), RESTORE, first_lane(50 + k, 80 + k)])
+        .collect();
+    refused("a first lane of a partly written register", partly);
+    refused("a direction of two sources", Early { side: mov(25, 43), ..Early::new() });
+    // s_mov_b32 s40, s43
+    refused("another value in the same register", Early { between: vec![0xBEA8_032B], ..Early::new() });
+    let mut looped = Early::new();
+    // s_cbranch_scc1 back to the word before
+    looped.direction.push(0xBF85_FFFE);
+    refused("a definition that can run again", looped);
+}
+
+/// `v_readfirstlane_b32 s<d>, v<s>`.
+fn first_lane(d: u32, s: u32) -> u32 {
+    0x7E00_0500 | d << 17 | (256 + s)
+}

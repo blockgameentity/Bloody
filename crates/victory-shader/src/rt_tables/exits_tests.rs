@@ -43,6 +43,12 @@ struct Extra {
     top: Vec<u32>,
     /// The bottom loop's mask is never set.
     unentered: bool,
+    /// The pop's mask is made from another register, not from EXEC.
+    stranger: bool,
+    /// The pop's mask is EXEC or 0 by a compare nothing is known of; `guarded`: the walk
+    /// is skipped where it is 0.
+    selected: bool,
+    guarded: bool,
 }
 
 /// The exit rule's verdict on the walk with `extra`, and the limits found in it.
@@ -77,11 +83,28 @@ fn verdict(extra: &Extra) -> (Result<(), String>, Vec<Limit>) {
     for at in branches {
         body[at] |= (body.len() - at - 1) as u32;
     }
-    let mut words = vec![0xBF82_0000]; // s_branch to E, so that E starts a block
+    // s_mov_b32 s20, <exec_lo, or s55>
+    let from = if extra.stranger { 55 } else { EXEC };
+    let mut words = vec![0xBE80_0300 | 20 << 16 | from];
+    let mut guard = None;
+    if extra.selected {
+        // s_cselect_b32 s56, exec_lo, 0 and s_and_b32 s20, s56, exec_lo
+        words = vec![0x8000_0000 | 0x0A << 23 | 56 << 16 | 128 << 8 | EXEC];
+        words.push(0x8000_0000 | 0x0E << 23 | 20 << 16 | EXEC << 8 | 56);
+        if extra.guarded {
+            words.push(0xBF00_0000 | 6 << 16 | 128 << 8 | 20); // s_cmp_eq_u32 s20, 0
+            guard = Some(words.len());
+            words.push(0xBF85_0000); // s_cbranch_scc1 to X
+        }
+    }
+    words.push(0xBF82_0000); // s_branch to E
     let entry = 4 * words.len();
     words.extend(&body);
     let exit = 4 * words.len();
     words.push(0xBF81_0000);
+    if let Some(at) = guard {
+        words[at] |= (exit / 4 - at - 1) as u32;
+    }
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let p = ir::build(&code, false, 256).expect("builds");
     let at = |test: [u32; 2]| entry + 4 * body.windows(2).position(|w| w == test).expect("a test");
@@ -145,4 +168,17 @@ fn a_lane_dropped_by_another_condition_is_refused_at_each_level() {
 fn a_bottom_loop_whose_mask_may_not_hold_the_lane_is_refused() {
     let why = refusal(Extra { unentered: true, ..Extra::default() });
     assert!(why.contains("out of the loop's mask"), "{why}");
+}
+
+#[test]
+fn a_lane_that_may_be_missing_at_a_stack_pop_is_refused() {
+    let why = refusal(Extra { stranger: true, ..Extra::default() });
+    assert!(why.contains("at the stack pop"), "{why}");
+}
+
+#[test]
+fn a_selected_pop_mask_counts_only_past_the_branch_that_skips_an_empty_one() {
+    verdict(&Extra { selected: true, guarded: true, ..Extra::default() }).0.unwrap();
+    let why = refusal(Extra { selected: true, ..Extra::default() });
+    assert!(why.contains("at the stack pop"), "{why}");
 }
