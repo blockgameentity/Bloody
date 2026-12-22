@@ -186,6 +186,12 @@ impl Flow<'_> {
             Some(Some(m)) => (m, m),
         };
         let body = self.cuts.iter().position(|c| c.in_body(b, i));
+        // A body runs candidates of lanes that entered its walk and no others. (The walk's
+        // own masks say so round its loop, which the query replaces.)
+        let guard = match body {
+            Some(k) => self.lanes.and(guard, self.entry[k].0),
+            None => guard,
+        };
         let at = inst.machine.offset;
         let listed = self.listed.get(&at).copied();
         let alu = matches!(inst.fields, Fields::Sop { .. } | Fields::Valu(_));
@@ -341,7 +347,10 @@ impl Flow<'_> {
                 }
             }
             None => {
-                let m = block.insts.iter().find_map(|i| self.lanes.exec(i));
+                // EXEC as it comes in: not what an instruction reads after the block
+                // has set it anew.
+                let first = block.insts.iter().find(|i| i.read(Reg::S(EXEC)).is_some() || i.write(Reg::S(EXEC)).is_some());
+                let m = first.and_then(|i| self.lanes.exec(i));
                 exact = m.is_some();
                 lanes = m.unwrap_or(Bool::TRUE);
             }

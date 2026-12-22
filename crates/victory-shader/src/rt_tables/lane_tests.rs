@@ -1,6 +1,7 @@
 //! The per-lane part of the check on hand-made programs: lanes with `v0 == 0` run the walk
 //! (one block writing v5), the others skip it.
 
+use super::body::Range;
 use super::flow::{Cut, check};
 use super::types::{Site, Tmin};
 use crate::ir;
@@ -21,10 +22,12 @@ fn again(words: u16) -> u32 {
     0xBF85_0000 | u32::from((words + 1).wrapping_neg())
 }
 
-static SITE: Site = Site {
-    entry: 0x14,
-    exit: 0x18,
-    test: 0x14,
+static SITE: Site = Site { entry: 0x14, exit: 0x18, test: 0x14, ..PLAIN };
+
+const PLAIN: Site = Site {
+    entry: 0,
+    exit: 0,
+    test: 0,
     bottom: None,
     ray: [10, 11, 12, 13, 14, 15, 16],
     view: 0,
@@ -103,4 +106,42 @@ fn a_loop_whose_mask_only_shrinks_stays_among_the_lanes_it_began_with() {
 #[test]
 fn a_loop_whose_mask_grows_is_refused() {
     refused(&[OTHERS, READ, GROW, again(2)]);
+}
+
+const WALK2: u32 = 0x7E0C_0281; // v_mov_b32 v6, 1
+const SKIP_BODY: u32 = 0xBF88_0005; // s_cbranch_execz over the second walk
+const LOAD_MASK: [u32; 2] = [0xF400_0200, 0xFA00_0000]; // s_load_dword s8, s[0:1], 0
+const AS_LOADED: u32 = 0xBEFE_0308; // s_mov_b32 exec_lo, s8
+
+static SECOND: Site = Site { entry: 0x20, exit: 0x34, test: 0x20, ..PLAIN };
+
+/// The first walk, then `lanes`, then a second walk whose body reads `v5` under a mask the
+/// walk loaded: nothing in the code ties that mask to the lanes that entered it.
+fn body_read(lanes: u32) -> Result<(), String> {
+    let mut words = LOAD_VIEW.to_vec();
+    words.extend([CMP, SAVE, SKIP, WALK, lanes, SKIP_BODY, WALK2]);
+    words.extend(LOAD_MASK);
+    words.extend([AS_LOADED, READ, ALL, END]);
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&code, false, 256).expect("builds");
+    let at = |o| p.blocks.iter().position(|b| b.offset == o).expect("block");
+    let walk = |o| (0..p.blocks.len()).map(|b| b == at(o)).collect::<Vec<bool>>();
+    let second = at(SECOND.entry);
+    let body = Range { c: (second, 3), j: (second, 4), blocks: walk(SECOND.entry) };
+    let cuts = [
+        Cut { site: &SITE, walk: walk(SITE.entry), body: None },
+        Cut { site: &SECOND, walk: walk(SECOND.entry), body: Some(body) },
+    ];
+    check(&p, &cuts)
+}
+
+#[test]
+fn a_body_runs_only_in_lanes_that_entered_its_walk() {
+    body_read(OTHERS).unwrap();
+}
+
+#[test]
+fn a_body_may_not_read_what_an_earlier_walk_left_in_its_own_lanes() {
+    let why = body_read(ALL).expect_err("must be refused");
+    assert!(why.contains("V(5)"), "{why}");
 }
