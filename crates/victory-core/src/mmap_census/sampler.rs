@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::file::{self, Stats};
-use super::parse::{Sys, Thread, is_lock_wchan, parse_state, parse_syscall};
+use super::parse::{Sys, Thread, is_lock_wchan, parse_name, parse_state, parse_syscall};
 use super::track::{Episode, Tracker};
 use super::{DETECT_MS, Op, SAMPLE_US, tagged};
 
@@ -101,7 +101,6 @@ fn now_us() -> u64 {
 /// One thread's open `/proc` files.
 #[derive(Default)]
 struct Files {
-    comm: Option<String>,
     stat: Option<File>,
     wchan: Option<File>,
     syscall: Option<File>,
@@ -161,11 +160,10 @@ impl Reader {
                 self.files.remove(&tid);
                 continue;
             };
-            let Some(state) = std::str::from_utf8(&buf[..n]).ok().and_then(parse_state) else { continue };
-            if f.comm.is_none() {
-                f.comm = std::fs::read_to_string(format!("/proc/self/task/{tid}/comm")).ok().map(|s| s.trim().to_owned());
-            }
-            let name = f.comm.clone().unwrap_or_default();
+            let line = String::from_utf8_lossy(&buf[..n]);
+            let Some(state) = parse_state(&line) else { continue };
+            // Read with every sample: a thread is often seen before it has named itself, and may rename later.
+            let name = parse_name(&line).to_owned();
             let (mut wchan, mut sys) = (String::new(), Sys::Running);
             if matches!(state, b'S' | b'D') {
                 if let Some(n) = pread(&mut f.wchan, tid, "wchan", &mut buf) {
@@ -257,4 +255,37 @@ fn run(cfg: Config, mut out: File, stop: &AtomicBool) {
         finish(ep, &mut stats, &mut out);
     }
     let _ = out.write_all(file::stats_line(&stats).as_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_renamed_after_it_was_first_sampled_is_reported_by_its_new_name() {
+        let (to_thread, renamed_please) = std::sync::mpsc::channel::<()>();
+        let (to_test, from_thread) = std::sync::mpsc::channel::<u32>();
+        let thread = std::thread::Builder::new()
+            .name("before".into())
+            .spawn(move || {
+                // SAFETY: no arguments; returns the caller's thread id.
+                let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+                to_test.send(tid).unwrap();
+                renamed_please.recv().unwrap();
+                // SAFETY: renames the calling thread to a NUL-terminated name.
+                unsafe { libc::pthread_setname_np(libc::pthread_self(), c"after".as_ptr()) };
+                to_test.send(tid).unwrap();
+                renamed_please.recv().unwrap();
+            })
+            .unwrap();
+        let tid = from_thread.recv().unwrap();
+        let mut reader = Reader { files: HashMap::new(), own: 0 };
+        let name = |r: &mut Reader| r.sample(&HashMap::new()).into_iter().find(|t| t.tid == tid).map(|t| t.name);
+        assert_eq!(name(&mut reader).as_deref(), Some("before"));
+        to_thread.send(()).unwrap();
+        from_thread.recv().unwrap();
+        assert_eq!(name(&mut reader).as_deref(), Some("after"));
+        to_thread.send(()).unwrap();
+        thread.join().unwrap();
+    }
 }

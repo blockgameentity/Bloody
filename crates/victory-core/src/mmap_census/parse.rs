@@ -104,6 +104,11 @@ pub fn takes_mmap_lock(nr: i64) -> bool {
     matches!(nr, 9 | 10 | 11 | 12 | 25 | 27 | 28 | 149 | 150 | 310 | 311 | 440)
 }
 
+/// The thread name of a `/proc/<pid>/stat` line: between the first `(` and the last `)`.
+pub fn parse_name(stat: &str) -> &str {
+    stat.split_once('(').and_then(|(_, rest)| rest.rsplit_once(')')).map_or("", |(name, _)| name)
+}
+
 /// The state letter of a `/proc/<pid>/stat` line (`pid (comm) S ...`; the name may hold anything, so after the last `)`).
 pub fn parse_state(stat: &str) -> Option<u8> {
     stat.rsplit_once(')')?.1.trim_start().bytes().next()
@@ -199,6 +204,9 @@ mod tests {
 
     #[test]
     fn the_state_is_read_after_the_last_paren_of_the_name() {
+        assert_eq!(parse_name("123 (guest-19) S 1 2 3"), "guest-19");
+        assert_eq!(parse_name("123 (we) ird) D 1"), "we) ird");
+        assert_eq!(parse_name("garbage"), "");
         assert_eq!(parse_state("123 (guest-19) S 1 2 3"), Some(b'S'));
         assert_eq!(parse_state("123 (we) ird) D 1"), Some(b'D'));
         assert_eq!(parse_state("garbage"), None);
