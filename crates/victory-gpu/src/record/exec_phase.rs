@@ -143,6 +143,7 @@ mod tests {
         let mut laps = Laps { last: now, sub: now, value: 3 };
         let (c0, c1, pre) = (COUNT[Phase::Urgent as usize].load(Relaxed), COUNT[Phase::Sparse as usize].load(Relaxed), COUNT[Phase::PreSubmit as usize].load(Relaxed));
         let (s0, p0) = (SUM_US[Phase::Urgent as usize].load(Relaxed), SUM_US[Phase::PreSubmit as usize].load(Relaxed));
+        let x0 = SUM_US[Phase::Sparse as usize].load(Relaxed);
         std::thread::sleep(std::time::Duration::from_millis(4));
         laps.sub(Phase::Urgent);
         std::thread::sleep(std::time::Duration::from_millis(4));
@@ -153,8 +154,11 @@ mod tests {
         assert_eq!(COUNT[Phase::PreSubmit as usize].load(Relaxed), pre + 1);
         // The lap saw both sleeps: the sub-steps did not eat the lap's clock.
         assert!(SUM_US[Phase::PreSubmit as usize].load(Relaxed) - p0 >= 8000);
-        // Each sub-step saw only its own sleep.
+        // Each sub-step saw only its own sleep: together they fit in the lap (a sub-step that kept the earlier one's
+        // clock would count it twice). No upper bound in time: a loaded machine oversleeps by any amount.
         let urgent = SUM_US[Phase::Urgent as usize].load(Relaxed) - s0;
-        assert!((4000..8000).contains(&urgent), "{urgent}");
+        let sparse = SUM_US[Phase::Sparse as usize].load(Relaxed) - x0;
+        let lap = SUM_US[Phase::PreSubmit as usize].load(Relaxed) - p0;
+        assert!(urgent >= 4000 && sparse >= 4000 && urgent + sparse <= lap, "{urgent} + {sparse} of {lap}");
     }
 }
