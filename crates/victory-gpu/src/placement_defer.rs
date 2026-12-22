@@ -111,7 +111,7 @@ pub(crate) fn process(
             for access in [Access::Write, Access::Read] {
                 let weight = w[access as usize];
                 if weight != 0 {
-                    t.add(access, class, n, weight);
+                    t.add_at(a, access, class, n, weight);
                 }
             }
             after(a, n, w);

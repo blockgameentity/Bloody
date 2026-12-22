@@ -46,6 +46,10 @@ fn add(into: &mut Tally, t: Tally) {
             into.bytes[a][c] += t.bytes[a][c];
             into.views[a][c] += t.views[a][c];
         }
+        for m in 0..into.mem[a].len() {
+            into.mem[a][m][0] += t.mem[a][m][0];
+            into.mem[a][m][1] += t.mem[a][m][1];
+        }
     }
 }
 

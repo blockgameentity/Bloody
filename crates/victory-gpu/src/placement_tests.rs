@@ -118,3 +118,19 @@ fn field(name: &str) -> u64 {
     fields(&mut out);
     out.into_iter().find(|(n, _)| n == name).map_or(0, |(_, v)| v)
 }
+
+#[test]
+fn bytes_are_split_by_the_title_memory_class_of_the_address() {
+    // A reservation of our own far from any other test's addresses; bit 0x400 is write-combined.
+    let at = 0x7_1234_0000_0000u64;
+    crate::counters::memory::reserved(at, 1 << 20, 0x2404, 0x283);
+    let t = census(&[(at + 0x100, 4096)], &[(at + 0x2000, 1000), (at + (1 << 21), 7)], 2, &mut |a, _| {
+        if a == at + 0x100 { Class::Tile } else { Class::Host(Why::Cooling) }
+    });
+    crate::counters::memory::released(at);
+    let wc = crate::counters::memory::Class::WriteCombined.index();
+    let other = crate::counters::memory::Class::Other.index();
+    assert_eq!(t.mem[Access::Write as usize][wc], [8192, 0]);
+    assert_eq!(t.mem[Access::Read as usize][wc], [0, 2000]);
+    assert_eq!(t.mem[Access::Read as usize][other], [0, 14]);
+}
