@@ -37,7 +37,7 @@ pub fn intervals_unix_us(text: &str) -> Vec<(u64, u64)> {
         .filter(|(_, _, nonempty)| *nonempty)
         .filter_map(|(value, [enter, wait, exec, prep], _)| {
             let &(first, last) = gpu.get(value)?;
-            Some((Row { enter_us: *enter, prep_us: *prep, wait_us: *wait, exec_us: *exec, head_us: *prep, first_ns: first, last_ns: last }, (first, last)))
+            Some((Row { enter_us: *enter, prep_us: *prep, wait_us: *wait, exec_us: *exec, head_us: *prep, plan_us: 0, entry_us: 0, first_ns: first, last_ns: last }, (first, last)))
         })
         .collect();
     let plain: Vec<Row> = rows.iter().map(|r| r.0).collect();

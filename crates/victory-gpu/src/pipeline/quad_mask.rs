@@ -125,12 +125,21 @@ pub(crate) fn any_twin(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| s.twin.is_some())
 }
 
+/// Whether the device demotes (`Extensions::demote_to_helper`); without it a masked pixel is killed.
+static DEMOTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn init(demote: bool) {
+    // `VICTORY_QUAD_MASK_DEMOTE=0`: kill the left-out pixels (old).
+    let off = std::env::var_os("VICTORY_QUAD_MASK_DEMOTE").is_some_and(|v| v == "0");
+    DEMOTE.store(demote && !off, Ordering::Relaxed);
+}
+
 /// The twin pixel module of `shader`: `spirv` (its source's translation) with
 /// the masked pixels discarded. A plain shader, or a module the rewrite does
 /// not take, gives `None` (built plain, counted).
 pub(crate) fn pixel(shader: &Shader, spirv: &[u8]) -> Option<Vec<u8>> {
     let pixels = shader.quad_pixels()?;
-    match super::quad_mask_spirv::masked(spirv, pixels) {
+    match super::quad_mask_spirv::masked(spirv, pixels, DEMOTE.load(Ordering::Relaxed)) {
         Ok(Some(m)) => {
             let n = count(&REWRITTEN);
             if n <= 8 || n.is_power_of_two() {

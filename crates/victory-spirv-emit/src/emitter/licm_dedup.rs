@@ -87,3 +87,38 @@ pub(super) fn rewritten(i: &Instruction<'_>, subst: &HashMap<u32, u32>) -> Optio
     }
     victory_spirv::opt::rewrite_uses(i.op as u16, &mut ops, f).then_some(ops)
 }
+
+/// `VICTORY_LICM_LITERALS` (default on, `=0` = old; keyed): only the entry function's instructions are
+/// rewritten after a dedup. A replaced call's result is a function-local value, so no other instruction
+/// can use it, but [`rewritten`] finds uses by comparing every word: an `OpConstant` whose literal
+/// happened to equal a replaced id has no id operands [`rewritten`] knows, was refused, and the whole
+/// hoist round was thrown away. In `CS_ScreenProbes_ActivateRays` (`19f092b5`) that left 101 resolves of
+/// one descriptor in the hot loop.
+fn literals_fixed() -> bool {
+    std::env::var_os("VICTORY_LICM_LITERALS").is_none_or(|v| v != "0")
+}
+
+/// What to write for one instruction of the module after a dedup.
+pub(super) enum Emit {
+    Words(Vec<u32>),
+    /// A name or decoration of a replaced call's result.
+    Drop,
+    /// The instruction uses a replaced id and cannot be rewritten: the round is abandoned.
+    Refused,
+}
+
+const OP_NAME: u32 = 5;
+const OP_DECORATE: u32 = 71;
+const OP_DECORATE_ID: u32 = 332;
+
+/// [`rewritten`] for the instruction at `in_body` (inside the entry function, or not).
+pub(super) fn emit(i: &Instruction<'_>, subst: &HashMap<u32, u32>, in_body: bool) -> Emit {
+    if !in_body && literals_fixed() {
+        let names = matches!(i.op, OP_NAME | OP_DECORATE | OP_DECORATE_ID);
+        return match i.operands().first() {
+            Some(target) if names && subst.contains_key(target) => Emit::Drop,
+            _ => Emit::Words(i.operands().to_vec()),
+        };
+    }
+    rewritten(i, subst).map_or(Emit::Refused, Emit::Words)
+}

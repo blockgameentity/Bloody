@@ -171,8 +171,6 @@ pub struct Model<P> {
     label_wait: bool,
     /// What the label path did (`labels`).
     pub labels: labels::LabelStats,
-    /// Labels whose writer's point is recorded and whose memory write is in progress (`label_coming`).
-    coming: Vec<FenceId>,
 }
 
 impl<P> Default for Model<P> {
@@ -190,7 +188,6 @@ impl<P> Default for Model<P> {
             precise: false,
             label_wait: false,
             labels: Default::default(),
-            coming: Vec::new(),
         }
     }
 }
@@ -343,13 +340,6 @@ impl<P> Model<P> {
     }
 
     fn record_point(&mut self, fence: FenceId, value: u64, point: Point) {
-        self.note_point(fence, value, point);
-        let released = self.release_where(|h| h.0 == fence && h.1 <= value, Some(point));
-        self.stats.resolved_by_signal += released;
-    }
-
-    /// [`record_point`](Self::record_point) without ending holds.
-    fn note_point(&mut self, fence: FenceId, value: u64, point: Point) {
         let f = self.fences.entry(fence).or_default();
         let at = f.points.entry(value).or_insert([0, 0]);
         *at = join(*at, point);
@@ -358,6 +348,8 @@ impl<P> Model<P> {
                 f.floor = join(f.floor, p);
             }
         }
+        let released = self.release_where(|h| h.0 == fence && h.1 <= value, Some(point));
+        self.stats.resolved_by_signal += released;
     }
 
     /// The fence reached `value` on the CPU (a CPU signal, a bottom-of-pipe
@@ -365,10 +357,6 @@ impl<P> Model<P> {
     pub fn cpu_reached(&mut self, fence: FenceId, value: u64) -> u64 {
         let f = self.fences.entry(fence).or_default();
         f.cpu = f.cpu.max(value);
-        if self.coming.contains(&fence) {
-            // The writer's report is on its way and ends the hold with its point.
-            return 0;
-        }
         let released = if self.precise {
             self.release_resolved(fence, value)
         } else {

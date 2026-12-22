@@ -213,6 +213,7 @@ pub(crate) fn counts() -> impl Iterator<Item = (&'static str, u64)> {
             let (now, peak, waiting) = crate::remap::deferred();
             [("deferred_bytes", now), ("deferred_peak_bytes", peak), ("deferred_waiting", waiting)]
         })
+        .chain(crate::remap::free_fields())
         .chain(clip::fields())
         .chain(os::fields())
         .chain(backing_io::fields())

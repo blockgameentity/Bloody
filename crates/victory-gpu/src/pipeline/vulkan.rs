@@ -252,6 +252,10 @@ pub(crate) fn bind_for(
     let dual = super::dual_source::wanted(draw);
     super::counters::lookup();
     let slot = MADE.get_or_init(|| Mutex::new(HashMap::default())).lock().entry(key).or_default().clone();
+    #[cfg(test)]
+    if TestReady::on() {
+        return Some(Command::Barrier(Vec::new()));
+    }
     if super::async_make::enabled() {
         return match slot.cell.get() {
             Some(_) => slot.current().map(|pipeline| pipeline.bind_command()),
@@ -903,5 +907,31 @@ mod tests {
         assert_eq!(unsupported_graphics_stage(&[ms.clone()], false), Some("mesh"));
         assert_eq!(unsupported_graphics_stage(&[ms.clone(), ps], true), None);
         assert_eq!(unsupported_graphics_stage(&[ms], true), None);
+    }
+}
+
+/// Tests and benches with no device: while one lives, every graphics bind is answered as made (after
+/// its key and slot were looked up, as a made one is).
+#[cfg(test)]
+pub(crate) struct TestReady;
+
+#[cfg(test)]
+static TEST_READY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+impl TestReady {
+    pub(crate) fn new() -> TestReady {
+        TEST_READY.fetch_add(1, Ordering::Relaxed);
+        TestReady
+    }
+    fn on() -> bool {
+        TEST_READY.load(Ordering::Relaxed) != 0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestReady {
+    fn drop(&mut self) {
+        TEST_READY.fetch_sub(1, Ordering::Relaxed);
     }
 }

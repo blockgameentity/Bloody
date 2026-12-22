@@ -399,6 +399,9 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
             .sparse_residency_buffer(true)
             .sparse_residency_aliased(sparse_caps.residency_aliased);
     }
+    // Core and mandatory since 1.3: the quad-masked pixel shaders demote instead of kill.
+    let mut demote = vk::PhysicalDeviceShaderDemoteToHelperInvocationFeatures::default()
+        .shader_demote_to_helper_invocation(true);
     let mut vk14 = offered.vulkan_1_4_features();
     // P1: the heap extension's feature bit, in a chain node of its own. Asked
     // for exactly when the extension's name was enabled; `extensions.descriptor_heap`
@@ -419,6 +422,10 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
     if offered.vulkan_1_4 {
         vk14.p_next = chain;
         chain = std::ptr::from_mut(&mut vk14).cast::<std::ffi::c_void>();
+    }
+    if offered.vulkan_1_4 {
+        demote.p_next = chain;
+        chain = std::ptr::from_mut(&mut demote).cast::<std::ffi::c_void>();
     }
     if offered.descriptor_indexing {
         indexing.p_next = chain;
@@ -500,6 +507,7 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
         full_screen_exclusive: enabled.contains(&vk::EXT_FULL_SCREEN_EXCLUSIVE_NAME),
         swapchain: enabled.contains(&vk::KHR_SWAPCHAIN_NAME),
         synchronization2: has_sync2,
+        demote_to_helper: offered.vulkan_1_4,
         dynamic_rendering: offered.dynamic_rendering,
         vulkan_1_4: offered.vulkan_1_4,
         push_descriptor: offered.push_descriptor,

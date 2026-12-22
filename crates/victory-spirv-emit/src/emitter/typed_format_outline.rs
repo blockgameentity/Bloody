@@ -38,6 +38,13 @@ pub(crate) fn enabled() -> bool {
     FORCE.with(std::cell::Cell::get).unwrap_or_else(|| std::env::var_os("VICTORY_TYPED_OUTLINE").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_TYPED_ALIGN_CALLEE` (default on, `=0` = old; keyed): the outlined helper aligns the view itself
+/// ([`Emitter::align_typed_view`]) instead of every access site doing it before the call. The same
+/// instructions, once per helper rather than ~11 per site (443 sites in `19f092b5c239b260`).
+pub(super) fn align_in_callee() -> bool {
+    enabled() && std::env::var_os("VICTORY_TYPED_ALIGN_CALLEE").is_none_or(|v| v != "0")
+}
+
 /// Index into `HelperFns::typed_ld` / `typed_st`.
 fn slot(bounded: bool, d16: bool, n: usize) -> usize {
     (usize::from(bounded) * 2 + usize::from(d16)) * 4 + n - 1
@@ -155,10 +162,21 @@ impl Emitter<'_> {
         self.view_bound = None;
     }
 
+    /// The helper's view: aligned here when the sites leave it to the callee.
+    fn helper_view(&mut self, b: &mut Builder, base_u64: Id, offset: Id) -> (Id, Id) {
+        if !align_in_callee() {
+            return (base_u64, offset);
+        }
+        let a = Access { base_u64, offset, reg: 0, storing: false, named: 0, d16: false };
+        let a = self.align_typed_view(b, &a);
+        (a.base_u64, a.offset)
+    }
+
     fn emit_typed_ld_fn(&mut self, b: &mut Builder, fn_id: Id, bounded: bool, d16: bool, n: usize) {
         let u32_4 = self.types.u32_4;
         let (function, params) = self.open_typed_fn(b, fn_id, "typed_ld", u32_4, bounded, 0);
-        let (base, off, code) = (params[0], params[1], params[params.len() - 1]);
+        let code = params[params.len() - 1];
+        let (base, off) = self.helper_view(b, params[0], params[1]);
         let p = self.format_parts(b, code);
         let (aligned, shift) = self.dword_field(b, off);
         let w = self.typed_words(b, base, aligned, shift, code, n);
@@ -203,7 +221,7 @@ impl Emitter<'_> {
         let m = if d16 { n.div_ceil(2) } else { n };
         let void = b.void();
         let (function, params) = self.open_typed_fn(b, fn_id, "typed_st", void, bounded, m);
-        let (base, off) = (params[0], params[1]);
+        let (base, off) = self.helper_view(b, params[0], params[1]);
         let code = params[params.len() - 1 - m];
         let raws = params[params.len() - m..].to_vec();
         let p = self.format_parts(b, code);

@@ -325,6 +325,11 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   `=auto` grows 3 -> 8 while the ring runs the GPU dry); 6 and 8 ran clean live but only title-bound. The most a ring can give on
   w123 is 19 of 109 ms/frame (replay K=8 99, K=inf 90). Read `perf queue    ring:` (`ring.in_flight_*` counters) for the depth a
   run really had; the clock join over-reads title-bound runs. Details and the A/B: `docs/status/queue-inflight-2026-12-19.md`.
+- **Retired imports are freed on a `retire-free` thread (2026-12-22, CPU-proved only; runtime switch, no warm).** `VICTORY_RETIRE_FREE_THREAD`
+  (default on, `=0` = the submitting thread frees; `remap_free.rs`): w232 spent ~4 ms/frame of the submitting thread in `issue.free_retired`,
+  ~2.4 of it with the GPU idle. What may be freed is decided as before. Read `phys.retire_free_{handed,inline,us,max_us}` (`inline` > 0 = the
+  4096-entry queue was full). `perf queue    before the turn` (new) splits the time before the lane turn into the call's own work, queued and
+  prologue. `docs/status/submission-2026-12-22.md`.
 - **Async compute** (`VICTORY_ASYNC_COMPUTE=1`, off; CPU-proved only, 2026-12-12): title queue `Signal`/`Wait` go
   through `record::xqueue` (per-lane timeline points; a `Wait` before its `Signal` holds that queue's later calls in a
   backlog, issued by `xqueue-release`; fences told when the GPU passes the signal's point while the compute lane runs).
@@ -371,7 +376,7 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **Stamping cost, read from w116 (2026-12-19, CPU-proved only; runtime switches, no warm).** Job threads `guest-23..27`: whole stamps
   are 1.2 s of each thread's 5.0 s `table_stamp` (360k whole stamps, 3.4 us); the other ~76 % is ~10.7 memo hits a table and the scan.
   The 65 s of `t.stamp.all` is mostly the heap-scan threads (41 s) and `heap-publish` (14.5 s), off the job threads' path. New:
-  `VICTORY_TABLE_SLOT_SKIP` (default on, `=0` old; `table_slots.rs`): a table that misses on content takes per-slot xxh3 digests of its
+  `VICTORY_TABLE_SLOT_SKIP` (off since 2026-12-22, `=1` on: it skipped ~0.02 % of slot visits in w220..w232 while every miss paid its digests; `table_slots.rs`): a table that misses on content takes per-slot xxh3 digests of its
   old entry, validates the entry as for a hit and stamps only changed slots (`table_shared.slot_{tables,skipped,stamped}`; bench
   `bench_table_slot_skip` x1.2-1.46 per table at 1-2 new slots of 12). `VICTORY_TABLE_REFILL_SAME` is off (63 same vs 921k diff).
   `VICTORY_ROOM_CACHE` (default on; `resource/room_cache.rs`) and `VICTORY_COVERED_FAST` (default on) answer a whole stamp's room and

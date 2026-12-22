@@ -2,7 +2,7 @@
 //! value waits ordered against the submissions that write their labels.
 //!
 //! A hold on a label ends when the writer's submission is *issued* (handed to Vulkan with its timeline
-//! value), not when the GPU has run it and not when a poll sees memory: [`Live::label_write`] is
+//! value), not when the GPU has run it and not when a poll sees memory: [`Live::label_written`] is
 //! called from `crate::queue_issue::issue` for every label write of the issued submission, and the
 //! waiter then carries a GPU wait on the writer's point. The poll stays for labels no recorded
 //! write reaches (a CPU write, or a list the title has not submitted yet); `xqueue.label_hold_*` say
@@ -12,6 +12,8 @@
 //! write and a 64-bit wait of the same address were two fences, so no write ever ended that hold but
 //! the poll (w198: every wait is 64-bit, `write32` is the title's usual label write). A write now
 //! also tells the other width's fence, with the value a wait of that width would read.
+
+use std::sync::atomic::Ordering::SeqCst;
 
 use super::*;
 use crate::list::{label_fence, label_value};
@@ -53,31 +55,41 @@ pub(super) static LSTATS: Mutex<super::super::model::LabelStats> = Mutex::new(su
     evicted: 0,
 });
 
-impl<P: Send + 'static> Live<P> {
-    /// A label write of `bytes` (4 or 8) of `value` at `at` by a submission just issued at `point`
-    /// (`None`: it failed): does `write` and ends the holds it meets, for a waiter of either width,
-    /// with the writer's point. The point is recorded before `write`, so that whoever sees the memory
-    /// finds it. No lock is held across `write`, which touches title memory.
-    pub fn label_write(&'static self, at: u64, bytes: usize, value: u64, point: Option<Point>, write: impl FnOnce()) {
-        let mut coming = [None; 2];
-        if let Some(p) = point.filter(|_| self.precise) {
-            let wide = bytes == 8;
-            // What a waiter of the other width will read once `write` is done.
-            let low = value & 0xFFFF_FFFF;
-            let other = label_fence(at, !wide);
-            let cross = label_value(other).map(|old| if wide { low } else { old & !0xFFFF_FFFF | low });
-            let own = (label_fence(at, wide), if wide { value } else { low });
-            let mut st = self.st();
-            for (slot, (fence, v)) in coming.iter_mut().zip([Some(own), cross.map(|v| (other, v))].into_iter().flatten()) {
-                st.model.label_coming(fence, v, p);
-                *slot = Some(fence);
-            }
-        }
-        write();
-        self.label_written(at, bytes, value, point, coming);
-    }
+/// Submissions between making their label values visible (memory, or `fence_async::note_in_flight`)
+/// and [`Live::label_written`] recording the point that carried them.
+static PUBLISHING: AtomicU64 = AtomicU64::new(0);
 
-    fn label_written(&'static self, at: u64, bytes: usize, value: u64, point: Option<Point>, coming: [Option<FenceId>; 2]) {
+/// Held by an issue from before its label values can be read until [`Live::label_written`] was told of
+/// all of them. A reader that sees such a value meanwhile knows no writer for it: the poll would end the
+/// hold, and a new wait would be met, with no GPU wait on the writer's point. While one is alive neither
+/// takes a label's visible value; `label_written` ends the hold, or the next poll does. (Telling the point
+/// first is no way out: the waiter could then issue a newer write of the label, which this one overwrites.)
+pub struct Publishing(());
+
+impl Publishing {
+    pub fn begin() -> Self {
+        PUBLISHING.fetch_add(1, SeqCst);
+        Publishing(())
+    }
+}
+
+impl Drop for Publishing {
+    fn drop(&mut self) {
+        PUBLISHING.fetch_sub(1, SeqCst);
+    }
+}
+
+/// Whether the value read of `fence` may be one whose writer is not recorded yet. Ask with the model
+/// locked, after the read: a write published before that has its point in the model.
+pub(super) fn unattributed(fence: FenceId) -> bool {
+    fence as u64 >> 63 == 1 && PUBLISHING.load(SeqCst) > 0
+}
+
+impl<P: Send + 'static> Live<P> {
+    /// A label write of `bytes` (4 or 8) of `value` at `at` was done by a submission just issued at
+    /// `point` (`None`: it failed). Ends the holds it meets, for a waiter of either width, with the
+    /// writer's point.
+    pub fn label_written(&'static self, at: u64, bytes: usize, value: u64, point: Option<Point>) {
         if !self.precise && HOLDING.load(Relaxed) == 0 {
             return;
         }
@@ -89,9 +101,6 @@ impl<P: Send + 'static> Live<P> {
         let other = label_fence(at, !wide);
         let cross = label_value(other);
         let mut st = self.st();
-        for fence in coming.into_iter().flatten() {
-            st.model.label_came(fence);
-        }
         let mut ended = 0;
         for (n, (fence, v)) in [Some((own, value & mask)), cross.map(|v| (other, v))].into_iter().flatten().enumerate() {
             let mut now = 0;

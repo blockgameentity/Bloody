@@ -8,7 +8,7 @@
 //!   import is a driver call (`vkFreeMemory`, a `vkDestroyBuffer`, an unmap), so a frame that retires a few
 //!   hundred of them stood the thread asking for the queue lock behind all of them. What is due is still decided
 //!   under the locks (the guard-table unlisting and the gates are ordered against this submission); only the
-//!   drop moves behind them, where the lane's turn still holds the next submission of this lane back;
+//!   drop moves behind them, and off the submitting thread (`remap_free`, `VICTORY_RETIRE_FREE_THREAD`);
 //! - **the full scan of every stream for tagged copies** (`texcopy::issued_on`) in a run that never registered one
 //!   (`VICTORY_COPY_MEMORY` is off by default): the scan can find nothing then.
 

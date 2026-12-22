@@ -24,6 +24,7 @@ pub(crate) extern "win64" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    super::defer::drain(this);
     super::copy_vulkan::copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 

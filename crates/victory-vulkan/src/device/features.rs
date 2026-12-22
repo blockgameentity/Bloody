@@ -12,6 +12,8 @@ pub use super::dynamic_state::Eds3;
 /// so a caller can tell a fast path from the fallback rather than assuming.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Extensions {
+    /// `shaderDemoteToHelperInvocation` (core 1.3), enabled with a 1.4 device.
+    pub demote_to_helper: bool,
     /// `VK_KHR_buffer_device_address`: a heap can report a GPU address.
     pub buffer_device_address: bool,
     /// `VK_EXT_descriptor_buffer`: a descriptor heap can live in a buffer.

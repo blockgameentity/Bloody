@@ -1,0 +1,325 @@
+//! A happens-before checker over a stream as `Stream::record` issues it: batches of dependencies
+//! (one `vkCmdPipelineBarrier2` each, which do not chain within themselves) between work items.
+//!
+//! Model: an execution dependency from `a` to `b` is a chain of dependencies, each in a later batch,
+//! the first naming `a`'s stage as source, each next one's source meeting the previous destination,
+//! the last naming `b`'s stage as destination. A write of `a` is visible to `b` when a dependency of
+//! the chain that names `a`'s stage and write access made it available, and a dependency at or after
+//! it whose destination reaches `b` names `b`'s access. An image barrier moves memory for its image
+//! only, but its execution dependency is global.
+
+use std::collections::HashMap;
+
+use ash::vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+
+use crate::command::Barrier;
+use crate::frame_graph::stages::{expand_access, expand_stages};
+use crate::stream::Command;
+use crate::stream_opt::{WorkStages, coalesce_barriers, command_work_stages, narrow_barriers};
+
+/// The first resource id that names an attachment image; below are buffers.
+pub const ATTACHMENT: u64 = 100;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Access {
+    pub res: u64,
+    pub write: bool,
+    pub stage: S,
+    pub access: A,
+}
+
+/// The buffer accesses of the work commands, by command index.
+pub type Accesses = HashMap<usize, Vec<Access>>;
+
+#[derive(Clone, Copy, Debug)]
+struct Dep {
+    /// Named stages: the access scopes are limited to these.
+    src: S,
+    dst: S,
+    /// With the logically earlier / later stages: the execution scopes.
+    src_exec: S,
+    dst_exec: S,
+    src_access: A,
+    dst_access: A,
+    /// `Some` for an image barrier: the image its memory scopes are limited to.
+    image: Option<u64>,
+}
+
+/// The graphics stages in pipeline order; `DRAW_INDIRECT` also comes before compute.
+const ORDER: [S; 8] = [
+    S::DRAW_INDIRECT,
+    S::INDEX_INPUT,
+    S::VERTEX_ATTRIBUTE_INPUT,
+    S::VERTEX_SHADER,
+    S::EARLY_FRAGMENT_TESTS,
+    S::FRAGMENT_SHADER,
+    S::LATE_FRAGMENT_TESTS,
+    S::COLOR_ATTACHMENT_OUTPUT,
+];
+
+fn logically_earlier(stages: S) -> S {
+    let mut out = stages;
+    if let Some(last) = ORDER.iter().rposition(|&s| stages.contains(s)) {
+        ORDER[..last].iter().for_each(|&s| out |= s);
+    }
+    if stages.contains(S::COMPUTE_SHADER) {
+        out |= S::DRAW_INDIRECT;
+    }
+    out
+}
+
+fn logically_later(stages: S) -> S {
+    let mut out = stages;
+    if let Some(first) = ORDER.iter().position(|&s| stages.contains(s)) {
+        ORDER[first..].iter().for_each(|&s| out |= s);
+    }
+    if stages.contains(S::DRAW_INDIRECT) {
+        out |= S::COMPUTE_SHADER;
+    }
+    out
+}
+
+enum Item {
+    Work(usize),
+    Batch(Vec<Dep>),
+}
+
+/// A stream as issued.
+pub struct Issued {
+    items: Vec<Item>,
+}
+
+fn dep(src: S, dst: S, src_access: A, dst_access: A, image: Option<u64>) -> Dep {
+    let (src, dst) = (expand_stages(src).expect("modelled stage"), expand_stages(dst).expect("modelled stage"));
+    Dep {
+        src,
+        dst,
+        src_exec: logically_earlier(src),
+        dst_exec: logically_later(dst),
+        src_access: expand_access(src_access).expect("modelled access"),
+        dst_access: expand_access(dst_access).expect("modelled access"),
+        image,
+    }
+}
+
+fn lower_barrier(b: &Barrier) -> Dep {
+    use ash::vk::Handle;
+    match *b {
+        Barrier::Memory { src_access, dst_access } => dep(S::ALL_COMMANDS, S::ALL_COMMANDS, src_access, dst_access, None),
+        Barrier::MemoryScoped { src_stage, dst_stage, src_access, dst_access } => {
+            dep(src_stage, dst_stage, src_access, dst_access, None)
+        }
+        Barrier::Image { image, src, dst, src_access, dst_access, .. } => {
+            dep(src, dst, src_access, dst_access, Some(image.as_raw()))
+        }
+    }
+}
+
+/// The pass's close transition, as `open_pass::close_barrier` states it for a colour attachment.
+fn close(image: u64) -> Dep {
+    dep(
+        S::COLOR_ATTACHMENT_OUTPUT,
+        S::ALL_GRAPHICS | S::COMPUTE_SHADER | S::ALL_TRANSFER,
+        A::COLOR_ATTACHMENT_WRITE,
+        A::SHADER_READ | A::SHADER_WRITE | A::TRANSFER_READ | A::TRANSFER_WRITE,
+        Some(image),
+    )
+}
+
+/// The transition into the attachment layout: its source is the image's recorded writer
+/// (`TargetState::effective_writer`).
+fn open(image: u64, writer: S) -> Dep {
+    dep(
+        writer,
+        S::COLOR_ATTACHMENT_OUTPUT,
+        if writer.is_empty() { A::NONE } else { A::MEMORY_WRITE },
+        A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE,
+        Some(image),
+    )
+}
+
+struct Recorder<'a> {
+    items: Vec<Item>,
+    pending: Vec<Dep>,
+    commands: &'a [Command],
+    dirty: WorkStages,
+    /// The stages that last wrote each attachment in `GENERAL`; none for one not yet used.
+    writers: HashMap<u64, S>,
+}
+
+impl Recorder<'_> {
+    fn flush(&mut self) {
+        if !self.pending.is_empty() {
+            self.items.push(Item::Batch(std::mem::take(&mut self.pending)));
+        }
+    }
+
+    fn close(&mut self, image: u64) {
+        self.pending.push(close(image));
+        self.writers.insert(image, S::COLOR_ATTACHMENT_OUTPUT);
+    }
+
+    fn open(&mut self, image: u64) {
+        let writer = self.writers.get(&image).copied().unwrap_or(S::NONE);
+        self.pending.push(open(image, writer));
+    }
+
+    fn title(&mut self, index: usize, barriers: &[Barrier]) -> Vec<Barrier> {
+        narrow_barriers(barriers, &mut self.dirty, self.commands, index, false)
+    }
+
+    fn work(&mut self, index: usize, command: &Command) {
+        self.flush();
+        self.items.push(Item::Work(index));
+        self.dirty = self.dirty.union(command_work_stages(command));
+        // Shader work since an image was closed may have written it too.
+        let also = match command {
+            Command::Dispatch { .. } => S::COMPUTE_SHADER,
+            c if crate::stream_opt::is_draw(c) => S::ALL_GRAPHICS,
+            _ => S::NONE,
+        };
+        self.writers.values_mut().for_each(|w| *w |= also);
+    }
+}
+
+/// `commands` as `Stream::record` issues them; `early` turns the before-the-draws rule on.
+pub fn issue(commands: &[Command], early: bool) -> Issued {
+    use ash::vk::Handle;
+    let mut r = Recorder { items: Vec::new(), pending: Vec::new(), commands, dirty: WorkStages::ALL, writers: HashMap::new() };
+    // The open title pass's attachment, and the one to reopen with.
+    let mut open_pass: Option<u64> = None;
+    let mut reopen: Option<u64> = None;
+    let mut skip: Vec<usize> = Vec::new();
+    for (index, command) in commands.iter().enumerate() {
+        if skip.contains(&index) {
+            continue;
+        }
+        match command {
+            Command::Barrier(barriers) => {
+                if let Some(image) = open_pass.take() {
+                    r.close(image);
+                    reopen = Some(image);
+                }
+                let narrowed = r.title(index, barriers);
+                r.pending.extend(narrowed.iter().map(lower_barrier));
+            }
+            Command::BeginTarget { color, .. } => {
+                if let Some(image) = open_pass.take() {
+                    r.close(image);
+                }
+                let image = color[0].0.as_raw();
+                let mut front = Vec::new();
+                if early {
+                    let found = super::before_draws_of(commands, index, |_| false, |_, _| true);
+                    for &at in &found {
+                        let Command::Barrier(b) = &commands[at] else { unreachable!() };
+                        let narrowed = r.title(at, b);
+                        if front.is_empty() {
+                            front.push(super::empty_close_order(command));
+                        }
+                        coalesce_barriers(&mut front, narrowed);
+                    }
+                    skip.extend_from_slice(&found);
+                }
+                r.open(image);
+                r.flush();
+                r.pending.extend(front.iter().map(lower_barrier));
+                r.work(index, command);
+                open_pass = Some(image);
+                reopen = None;
+            }
+            Command::EndRendering => {
+                if let Some(image) = open_pass.take() {
+                    r.close(image);
+                }
+                reopen = None;
+            }
+            c if crate::stream_opt::is_pure_state(c) => {}
+            c if crate::stream_opt::is_draw(c) => {
+                if open_pass.is_none()
+                    && let Some(image) = reopen.take()
+                {
+                    r.open(image);
+                    open_pass = Some(image);
+                }
+                r.work(index, command);
+            }
+            _ => {
+                if let Some(image) = open_pass.take() {
+                    r.close(image);
+                    reopen = Some(image);
+                }
+                r.work(index, command);
+            }
+        }
+    }
+    if let Some(image) = open_pass {
+        r.close(image);
+    }
+    r.flush();
+    Issued { items: r.items }
+}
+
+impl Issued {
+    fn position(&self, command: usize) -> Option<usize> {
+        self.items.iter().position(|i| matches!(i, Item::Work(c) if *c == command))
+    }
+
+    /// Whether access `a` of command `i` is ordered before access `b` of the later command `j`.
+    pub fn orders(&self, i: usize, a: Access, j: usize, b: Access) -> bool {
+        let (Some(from), Some(to)) = (self.position(i), self.position(j)) else {
+            return false;
+        };
+        // Stages reached by the execution chain, by a chain that made the write available, and
+        // where the write is visible to `b`'s access.
+        let (mut exec, mut avail, mut visible) = (S::empty(), S::empty(), S::empty());
+        for item in &self.items[from + 1..to] {
+            let Item::Batch(deps) = item else { continue };
+            let (mut new_exec, mut new_avail, mut new_visible) = (exec, avail, visible);
+            for d in deps {
+                let direct = d.src_exec.contains(a.stage);
+                if direct || d.src_exec.intersects(exec) {
+                    new_exec |= d.dst_exec;
+                }
+                let mine = d.image.is_none_or(|image| image == a.res);
+                let available_here = d.src.contains(a.stage) && mine && d.src_access.contains(a.access);
+                if available_here || d.src_exec.intersects(avail) {
+                    new_avail |= d.dst_exec;
+                    if mine && d.dst_access.contains(b.access) {
+                        new_visible |= d.dst;
+                    }
+                }
+            }
+            (exec, avail, visible) = (new_exec, new_avail, new_visible);
+        }
+        if a.write { visible.contains(b.stage) } else { exec.contains(b.stage) }
+    }
+
+    /// Every conflicting pair (two accesses of one buffer, one of them a write) of work commands,
+    /// earlier first.
+    pub fn pairs(accesses: &Accesses) -> impl Iterator<Item = (usize, Access, usize, Access)> {
+        let mut at: Vec<usize> = accesses.keys().copied().collect();
+        at.sort_unstable();
+        let mut out = Vec::new();
+        for (n, &i) in at.iter().enumerate() {
+            for &j in &at[n + 1..] {
+                for &a in &accesses[&i] {
+                    for &b in &accesses[&j] {
+                        if a.res == b.res && (a.write || b.write) {
+                            out.push((i, a, j, b));
+                        }
+                    }
+                }
+            }
+        }
+        out.into_iter()
+    }
+}
+
+/// The conflicting pairs `old` orders and `new` does not.
+pub fn lost(old: &Issued, new: &Issued, accesses: &Accesses) -> Vec<(usize, usize)> {
+    Issued::pairs(accesses)
+        .filter(|&(i, a, j, b)| old.orders(i, a, j, b) && !new.orders(i, a, j, b))
+        .map(|(i, _, j, _)| (i, j))
+        .collect()
+}

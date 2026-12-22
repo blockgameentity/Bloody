@@ -227,7 +227,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     drop(_submitting);
     if let Some(gone) = retired_gone {
         let _span = crate::critspan::ISSUE_FREE_RETIRED.span();
-        gone.free();
+        gone.free_later();
     }
     drop(release);
     let _writes = crate::critspan::ISSUE_WRITES.span();
@@ -236,26 +236,21 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     // The title sees them in memory then too, or, with fences told after the GPU
     // (`VICTORY_FENCE_ASYNC`), when the card has passed this submission: it recycles memory by them.
     let later = issued_at.filter(|_| !writes.is_empty() && crate::fence_async::wanted());
+    let _publishing = (!writes.is_empty()).then(crate::record::xqueue::Publishing::begin);
     if let Some(value) = later {
         crate::fence_async::note_in_flight(&writes);
         crate::fence_async::write_after(if is_compute { [0, value] } else { [value, 0] }, writes.clone());
     }
     for (at, what, bytes) in writes {
-        let write = || {
-            if later.is_none() {
-                what.write(at as *mut u8, bytes);
-            }
-        };
+        if later.is_none() {
+            what.write(at as *mut u8, bytes);
+        }
         if let crate::queue::Written::Value(v) = what {
+            crate::list::value_wait_diag::wrote(at, v);
             // The write's point with it (`VICTORY_LABEL_JOIN`): a hold it meets ends carrying it, for a
             // waiter of either width.
             let point = issued_at.map(|value| if is_compute { [0, value] } else { [value, 0] });
-            xq.label_write(at, bytes, v, point, || {
-                write();
-                crate::list::value_wait_diag::wrote(at, v);
-            });
-        } else {
-            write();
+            xq.label_written(at, bytes, v, point);
         }
     }
     if let Some(done) = completed {

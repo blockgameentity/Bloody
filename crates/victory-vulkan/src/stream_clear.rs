@@ -49,7 +49,7 @@ pub(crate) fn clear_outside_pass(
                 Command::BeginTarget { color: Vec::new(), depth: Some(entry), extent: area.extent, clear: [0.0; 4] }
             }
         };
-        record_begin_target(&begin, commands, &[], 0, None, None, false, open, pending, coalesce);
+        record_begin_target(&begin, commands, &[], 0, None, None, false, open, pending, coalesce, Vec::new());
         crate::target_layout::record_clear_area(commands, image, format, value, Some(area), open);
         commands.end_rendering();
         pending.push(commands, open.close_barriers(), coalesce);

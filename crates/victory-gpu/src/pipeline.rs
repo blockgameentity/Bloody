@@ -913,6 +913,11 @@ pub(crate) mod bind_facts;
 pub(crate) fn tests_compute_pipeline(bytes: &[u8]) -> This {
     Box::into_raw(bind_facts::tests::compute_pipeline(bytes)).cast_const().cast()
 }
+/// A graphics pipeline object for tests and benches of the bind path.
+#[cfg(test)]
+pub(crate) fn tests_graphics_pipeline(stages: &[&'static str], seed: u8) -> This {
+    Box::into_raw(bind_facts::tests::graphics_pipeline(stages, seed)).cast_const().cast()
+}
 pub(crate) mod dynamic;
 pub(crate) mod dual_source;
 mod dual_source_spirv;
@@ -951,6 +956,7 @@ mod warm_build;
 mod warm_memory;
 pub mod compute_warm;
 pub(crate) mod draw_state;
+pub(crate) mod hook_switch;
 /// What the pipeline key costs: distinct values per key field, per run.
 mod counters;
 pub(crate) use counters::log_queue_depth;

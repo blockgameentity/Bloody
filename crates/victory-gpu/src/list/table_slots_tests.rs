@@ -31,6 +31,7 @@ fn dev_of(table: u64, i: u64) -> u64 {
 }
 
 fn setup(at: usize, n: u64) -> u64 {
+    super::super::table_slots::TEST_ON.with(|t| t.set(Some(true)));
     let _ = TEST_REFILL.with(|t| t.set(Some(false)));
     super::super::table_fill::clear();
     super::super::table_store::clear();
