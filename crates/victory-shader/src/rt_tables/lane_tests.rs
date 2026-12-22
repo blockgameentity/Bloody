@@ -253,3 +253,28 @@ fn a_bodys_lanes_outside_the_branch_still_hold_what_they_held() {
     let why = body_branch(AS_BODY).expect_err("must be refused");
     assert!(why.contains("V(5)"), "{why}");
 }
+
+const FIRST: u32 = 0x7E28_0505; // v_readfirstlane_b32 s20, v5
+const IF_ANY: u32 = 0xBF88_0001; // s_cbranch_execz over one word
+const NONE: u32 = 0xBEFE_0380; // s_mov_b32 exec_lo, 0
+const SAVE_EXEC: u32 = 0xBE9A_037E; // s_mov_b32 s26, exec_lo
+const RESTORE: u32 = 0xBEFE_031A; // s_mov_b32 exec_lo, s26
+
+#[test]
+fn the_first_lane_of_a_mask_that_is_not_empty_is_one_of_its_lanes() {
+    verdict(&[OTHERS, IF_ANY, FIRST]).unwrap();
+    // Saved where it held a lane, and set back.
+    verdict(&[OTHERS, 0xBF88_0004, SAVE_EXEC, NONE, RESTORE, FIRST]).unwrap();
+}
+
+#[test]
+fn the_first_lane_may_be_any_where_the_mask_may_be_empty_or_holds_walk_lanes() {
+    refused(&[OTHERS, FIRST]);
+    refused(&[ALL, IF_ANY, FIRST]);
+    // Set anew after the branch.
+    refused(&[OTHERS, 0xBF88_0002, OTHERS, FIRST]);
+    // Saved where it may be empty.
+    refused(&[OTHERS, SAVE_EXEC, NONE, RESTORE, FIRST]);
+    // The saved mask written over.
+    refused(&[OTHERS, 0xBF88_0005, SAVE_EXEC, 0xBE9A_0380, NONE, RESTORE, FIRST]);
+}

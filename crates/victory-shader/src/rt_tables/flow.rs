@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::body::{Range, constant};
+use super::first_lane;
 use super::lanes::{Conditions, per_lane};
 use super::types::{Field, Site};
 use super::walk::{block_at, inst_at, old_reads, reads_of, regs_of, status_test};
@@ -82,6 +83,8 @@ struct Flow<'a> {
     /// No kept instruction reads LDS: what kept code writes there (a walk stack's first
     /// entry) is dead.
     lds_write_only: bool,
+    /// The `v_readfirstlane_b32`s that read a lane of EXEC ([`first_lane`]).
+    first: HashSet<(usize, usize)>,
     /// The VGPRs any walk writes.
     walk_vgprs: BTreeSet<Reg>,
 }
@@ -224,6 +227,10 @@ impl Flow<'_> {
             Some(Some(m)) => (m, m),
         };
         let body = self.cuts.iter().position(|c| c.in_body(b, i));
+        let guard = match self.first.contains(&(b, i)).then(|| self.lanes.exec(inst)) {
+            Some(Some(m)) => m,
+            _ => guard,
+        };
         // A body runs candidates of lanes that entered its walk and no others. (The walk's
         // own masks say so round its loop, which the query replaces.)
         let guard = match body {
@@ -464,6 +471,7 @@ pub(super) fn check(p: &Program, cuts: &[Cut]) -> Result<(), String> {
         lanes,
         entry: Vec::new(),
         lds_write_only: true,
+        first: first_lane::held(p),
         walk_vgprs: BTreeSet::new(),
     };
     for (k, c) in cuts.iter().enumerate() {
