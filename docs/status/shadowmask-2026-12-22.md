@@ -40,7 +40,7 @@ taps per pixel are unknown.
 2. Occupancy or instructions? One run with `VICTORY_GPU_TIME_TOP=40` under the same A/B answers it; if `VARS=1` is faster
    the kernels are latency-bound, and register cuts (not instruction cuts) are the next work.
 3. HairOnly: 96 barriers come from cross-half lane reads (`lane_exact`). Batching the exchanges of one lane index
-   (`s_ff1_i32_b64` then several `v_readlane`) into one barrier pair is the next cut if the barriers cost; an A/B with
-   the light-loop's exchange count is not possible offline. Owner: wave emulation.
+   (`s_ff1_i32_b64` then several `v_readlane`) into one barrier pair is the next cut if the barriers cost. Their
+   executed count and cost cannot be read offline. Owner: wave emulation.
 4. `victory shader-stats --dump` of a two-line compute shader holding `select(a==0||c==0, 0, a*c)` and the
    `NMin(abs)` form: if either yields `FMUL.DNZ`, the legacy multiply drops to one instruction archive-wide.
