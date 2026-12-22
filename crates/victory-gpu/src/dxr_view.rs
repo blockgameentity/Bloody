@@ -68,6 +68,13 @@ pub(crate) fn slot_value(slot: u64, view: &View) -> Option<u64> {
     Some(device)
 }
 
+/// What the slot of a structure view holds at +12: the mark that tells a cut
+/// walk (`rt_sites::cut`) that +16 is a host structure's device address. With
+/// no structure the size stays, so the walk makes no query on anything.
+pub(crate) fn slot_size(top: u64, size: u32) -> u32 {
+    if top != 0 { victory_shader::rt_sites::cut::STRUCTURE_MARK } else { size }
+}
+
 /// The slots last stamped from views of the top level at `title`.
 pub(crate) fn slots_of(title: u64) -> Vec<u64> {
     SLOTS.lock().as_ref().and_then(|m| m.get(&title)).cloned().unwrap_or_default()

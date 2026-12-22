@@ -341,6 +341,7 @@ pub enum Capability {
     VulkanMemoryModel = 5345,
     ShaderNonUniform = 5301,
     RuntimeDescriptorArray = 5302,
+    SampledImageArrayNonUniformIndexing = 5307,
     ImageRobustAccess = 4484,
     /// `SPV_EXT_mesh_shader` (spirv-as: 5283).
     MeshShadingEXT = 5283,

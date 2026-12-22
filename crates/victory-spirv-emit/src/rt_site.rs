@@ -63,15 +63,7 @@ impl<'a> Binding<'a> {
             SiteFlags::Const => b.constant_u32(Site::NEAR_FLAGS),
             SiteFlags::Reg(r) => {
                 let bits = read(b, r);
-                let bits = b.bitcast(u, bits);
-                // The console sets SKIP_AABBS. Reject procedural candidates
-                // in the loop, without requiring rayTraversalPrimitiveCulling.
-                let allowed = b.constant_u32(
-                    flags::CULL_BACK_FACING_TRIANGLES | flags::CULL_FRONT_FACING_TRIANGLES | flags::CULL_NO_OPAQUE,
-                );
-                let cull = b.bitwise_and(u, bits, allowed);
-                let first = b.constant_u32(flags::ACCEPT_FIRST_HIT_AND_END_SEARCH);
-                b.bitwise_or(u, cull, first)
+                register_flags(b, bits)
             }
         };
         let walk = Walk {
@@ -104,6 +96,20 @@ impl<'a> Binding<'a> {
             .collect();
         (traced, writes)
     }
+}
+
+/// The ray flags of a far site, from the integer register holding the console's.
+/// The console sets SKIP_AABBS: procedural candidates are dropped in the loop
+/// instead, without requiring `rayTraversalPrimitiveCulling`.
+pub fn register_flags(b: &mut Builder, bits: Id) -> Id {
+    let u = b.int(32, false);
+    let bits = b.bitcast(u, bits);
+    let allowed = b.constant_u32(
+        flags::CULL_BACK_FACING_TRIANGLES | flags::CULL_FRONT_FACING_TRIANGLES | flags::CULL_NO_OPAQUE,
+    );
+    let cull = b.bitwise_and(u, bits, allowed);
+    let first = b.constant_u32(flags::ACCEPT_FIRST_HIT_AND_END_SEARCH);
+    b.bitwise_or(u, cull, first)
 }
 
 /// Values used by post-walk node field loads, in the console's packed form.

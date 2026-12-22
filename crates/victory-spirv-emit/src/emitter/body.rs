@@ -115,6 +115,10 @@ impl<'a> Emitter<'a> {
     /// an error and never a silently dropped operation.
     pub(super) fn instruction(&mut self, b: &mut Builder, inst: &Inst) {
         self.hazard_at = inst.machine.offset;
+        if self.cut.is_some() && self.ray_query_instruction(b, inst) {
+            return;
+        }
+        let non_uniform = self.in_candidate_body(inst).then(|| b.module.function_len());
         if self.udiv_instruction(b) {
             return;
         }
@@ -136,6 +140,9 @@ impl<'a> Emitter<'a> {
             | Fields::Ds { .. } => self.memory(b, inst),
             Fields::Vintrp { .. } => self.interp(b, inst),
         };
+        if let Some(from) = non_uniform {
+            self.decorate_non_uniform(b, from);
+        }
         self.mask_words_after(b, inst);
         self.probe_after(b, inst);
         self.lane_free_leave(b, inst);

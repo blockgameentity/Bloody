@@ -366,3 +366,88 @@ After the remaining scene lifetime checks, a `--for 60` saved-profile load with
 6. The title's own RT arena (its `XMemVirtualAlloc` graphics reservations) against the host sizes the prebuilds
    answered: the input to phase B (step 10).
 7. With `VICTORY_CAPS_MASK=ray_query` as well: the `NoDevice` warning, and the run as without the switch.
+
+## 6. Site tables: how one is made and checked
+
+A site table tells the translator where one program's console walks are, so
+that `rt_sites::cut` can replace each with a ray-query loop. Three tables per
+program, all in `crates/victory-shader/src/rt_sites/`, in the same order:
+
+| file | holds |
+|---|---|
+| `shadow32.rs` | per program its hashes and `views`, per walk one `s(...)` row |
+| `shadow32_bodies.rs` | per walk the candidate body `(C, J)` |
+| `shadow32_keys.rs` | per program `(code length, FNV-1a)`, printed by the `rt_cut` example |
+
+A new family needs its own three statics beside `SHADOW32`, `BODIES` and
+`CODE_KEYS`; `cut::table` and `cut::wanted` (its cache array is `[_; 20]`) have
+to look there too.
+
+### 6.1 The fields of a row
+
+All offsets are console byte offsets in the program's GFX10 code.
+
+| field | how to find it |
+|---|---|
+| form | *far* if the flags are built per lane (`0x204 \| cull \| 0x80?`, mask 0xA0), *near* if constant (0x4, mask 0xE5). Another flag or mask value needs a new `Form`: do not reuse these |
+| E | the first instruction of the walk (vodka's site header); the loop is entered there |
+| X | the first instruction after the walk's loop, where the hit results are used |
+| view | index into the program's `views`: the dword of root parameter 1 the structure view is at |
+| flags, t min, t max | the node test's inputs at E |
+| count, stop | the pass counter VGPR and the offset of `v_cmp_gt_u32 vcc, 0xffff, vC` |
+| outputs | every VGPR the code after X reads that the walk wrote, with its `Meaning` |
+| fields | which committed node words are loaded after X |
+| C, J | first instruction of the candidate (alpha test) code, and its `v_cmp_eq_u32 vcc, -1, vD` |
+
+Sources: the header of vodka's replacement of the program
+(`shaders/replace/<theirs>.compute.hlsl`, GPL-3.0, keep the attribution) gives
+everything but C and J. Without one, read the disassembly
+(`victory shader-info --disasm`, or `victory-shaders --example rt_walks` to find
+the programs). C and J are read from the disassembly either way: J is the only
+compare against -1 between the node test and the loop's back edge.
+
+### 6.2 Worked example: `928ff18128a724a2` (`CS_RTShadowTrace32HQFarOnly`), walk 0
+
+```
+views: &[8]
+s(Far, 0x1d10, 0x2c20, 0, R(31), 36, 0x45800000, 32, 0x2b44,
+  &[(18, BJ), (19, BI), (26, T), (27, H), (28, I), (32, N)], 15)
+body: (0x27d0, 0x2a14)
+```
+
+- E `0x1d10` is `v_lshlrev_b32 v53, v30, 1`, the lane bit of the walk's lane mask test.
+- The ray flags are in v31 at E, t min in v36, t max is 4096.0.
+- `views[0] = 8`: the view's four dwords are loaded from the root table at offset `8 * 4 = 0x20` (into s72:73 here).
+- The root node's `s_load_dword` at `0x1c48` is before E and is tested by a bypass branch at `0x1ccc` that
+  jumps to the miss epilogue at `0x2c0c`. The cut forces the root to 1 and keeps the epilogue.
+- The body is `0x27d0` (`s_and_b32 s14, s20, 0xffffff00`) to the compare at `0x2a14`.
+- After X, `0x2cb4..0x2d8c` load words through the node pointers in v27 and v28 (the `fields` = 15).
+
+### 6.3 Checks
+
+1. `rt_sites::check_site` (`crates/victory-shaders/tests/rt_sites.rs`, needs
+   `VICTORY_RPF`, `--run-ignored only`): E, X and the stop are instruction
+   boundaries, a node test lies between, inputs are read and outputs written in
+   the walk.
+2. `cargo run -p victory-shaders --example rt_cut -- <shaders.rpf>`: prints the
+   code key, and per program how many walks are wired and why each other one is
+   not. Put the key into the keys file; without a matching key nothing is cut.
+3. What the matcher (`cut/matcher.rs`) demands of a walk, else it keeps the
+   console form: 32 lanes; `E < C < J < end`; a self-contained body (no branch
+   out, stores, atomics, LDS, readlane); ray registers not written before the
+   first node test; the lane mask made before E; the view loaded from root
+   parameter 1; every node load in the body one of +48, +52, +60; the body's
+   walk-made inputs only t, the two node pointers and address pieces of those
+   loads; and no register the walk wrote read elsewhere unless listed in
+   `outputs` (`cut/live.rs`).
+4. `VICTORY_BVH_RAY_QUERY=1 VICTORY_SPV_FEATURES=8000007f cargo run -p
+   victory-shaders --example rt_emit -- <shaders.rpf> --tabled --out <dir>`,
+   then `spirv-val --target-env vulkan1.3 --scalar-block-layout` on each file.
+
+The matcher cannot check the *meaning* of an output: two outputs swapped in the
+table give a wrong picture and pass every check above. Compare each row with
+the code after X by hand.
+
+`victory_shader::rt_tables` (`docs/status/rt-tables-2026-12-22.md`) holds tables for 9 more walkers in vodka's own
+format. The cut does not read those: to wire one, give it rows in the form above (the entry and exit, ray
+registers and outputs carry over; `C`, `J` and the code key do not exist there).

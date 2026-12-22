@@ -243,6 +243,7 @@ mod sdwa;
 pub(crate) mod structure;
 mod trans;
 mod rcp_round;
+mod rt_ops;
 mod round16;
 mod mad64;
 mod mad_unfused;
@@ -539,6 +540,12 @@ impl Types {
 /// A shader's translation in progress.
 pub(crate) struct Emitter<'a> {
     pub(crate) program: &'a NativeProgram,
+    /// The walks replaced by ray queries (`rt_ops`), their variables once used,
+    /// and the t max of the walk being lowered.
+    pub(crate) cut: Option<std::sync::Arc<victory_shader::rt_sites::cut::Cut>>,
+    pub(crate) cut_state: Option<crate::rt_steps::State>,
+    pub(crate) cut_tmax: f32,
+    pub(crate) non_uniform_declared: bool,
     pub(crate) ir: &'a Program,
     pub(crate) st: &'a Structured,
     pub(crate) io: &'a Io,
@@ -846,6 +853,10 @@ impl<'a> Emitter<'a> {
                 ext_sampled: [SampledBinding::NONE; 8],
                 ext_storage: [StorageBinding::NONE; 8],
             },
+            cut: program.ray_query_cut(),
+            cut_state: None,
+            cut_tmax: 0.0,
+            non_uniform_declared: false,
             vars: HashMap::default(),
             regs,
             labels: Vec::new(),
