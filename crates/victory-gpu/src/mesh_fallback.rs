@@ -21,6 +21,7 @@
 //! in slots 56-59 (`MESH_*_SLOT`), written per draw because every draw reuses one scratch region.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use parking_lot::Mutex;
@@ -32,10 +33,29 @@ use victory_vulkan::mesh_scratch::{self, Hazard, MAX_GROUPS, Scratch};
 use victory_vulkan::stream::Command;
 
 use crate::object::This;
+use crate::pipeline::hook_switch::Switch;
 
-/// Whether mesh draws go through the compute fallback.
+/// `VICTORY_MESH_FALLBACK_MEMO=0`: every ask reads the environment, as `emit::mesh_fallback` does.
+pub(crate) static MEMO: Switch = Switch::new("VICTORY_MESH_FALLBACK_MEMO");
+
+/// The device has no mesh stage ([`force`]).
+static FORCED: AtomicBool = AtomicBool::new(false);
+
+/// Every mesh program from now on is the compute form: the emitter is told, and so is [`enabled`].
+pub(crate) fn force() {
+    FORCED.store(true, Ordering::Relaxed);
+    victory_shader::emit::set_mesh_fallback_forced(true);
+}
+
+/// Whether mesh draws go through the compute fallback. Asked on every compute bind and mesh draw:
+/// an environment read there takes std's env lock and scans the whole environment.
 pub(crate) fn enabled() -> bool {
-    victory_shader::emit::mesh_fallback()
+    if !MEMO.on() {
+        return victory_shader::emit::mesh_fallback();
+    }
+    static ENV: OnceLock<bool> = OnceLock::new();
+    FORCED.load(Ordering::Relaxed)
+        || *ENV.get_or_init(|| std::env::var("VICTORY_MESH_FALLBACK").is_ok_and(|v| v == "compute"))
 }
 
 const ALIGN: u64 = 256;
@@ -154,7 +174,7 @@ pub(crate) fn note_compute_bind(this: This, command: Option<Command>) {
 }
 
 fn dropped(why: &str) {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 8 || n.is_power_of_two() {

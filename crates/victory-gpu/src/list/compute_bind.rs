@@ -63,3 +63,15 @@ pub(super) fn bind(this: This, pipeline: This, f: &Compute) {
     }
     state::saw_pipeline();
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "hook_env_probe.rs"]
+mod hook_env_probe;
+
+#[cfg(test)]
+#[path = "bind_hooks_bench.rs"]
+mod bind_hooks_bench;
+
+#[cfg(test)]
+#[path = "bind_hooks_tests.rs"]
+mod bind_hooks_tests;
