@@ -1,6 +1,7 @@
 //! `indirect_light_probes:CS_Primary_GatherVBuffer_WithFar_cc76bb5a`: vodka's site table, ported from `emit/sites/table.rs` (GPL-3.0).
 use super::super::Entry;
-use super::super::types::{Body, Commit, Field, Meaning, Site, Tmin};
+use super::super::Limit;
+use super::super::types::{Ends, Body, Commit, Field, Meaning, Site, Tmin};
 use super::super::flags::{FORCE_NON_OPAQUE};
 
 // CS_Primary_GatherVBuffer_WithFar (wave32, 64-bit node tests). A wave is one probe, a lane one
@@ -92,6 +93,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: None,
+            ends: Ends::Proven,
+            limits: &[Limit::Passes(0x1024)],
         },
         // Far structure, alone: view at table +0x40 (s[24:27], loaded at 0x344); the root pointer
         // loaded at 0xb38. Entered at 0x1c18 (from 0xbd0); 0x1c10 only by the back edge from 0x25ec;
@@ -150,6 +153,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: None,
+            ends: Ends::Proven,
+            limits: &[Limit::Passes(0x1ddc)],
         },
         // Second phase, far structure alone: the view load of site 2; the root pointer loaded at
         // 0x2ab4. Entered at 0x2b48 (from 0x2b3c); 0x2b40 only by the back edge from 0x351c; leaves
@@ -208,6 +213,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: None,
+            ends: Ends::Proven,
+            limits: &[Limit::Passes(0x2d0c)],
         },
         // Second phase, near structure: the view load of site 1; the root pointer loaded at 0x39a8.
         // Entered at 0x3a50 (from 0x3a44); 0x3a48 only by the back edge from 0x451c; leaves to
@@ -269,6 +276,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: Some(5),
+            ends: Ends::Proven,
+            limits: &[Limit::Passes(0x3c14)],
         },
         // First phase, near structure, before site 8: the view load of site 1; the root pointer
         // loaded at 0xd48. Entered at 0x4650 (from 0xdf0); 0x4648 only by the back edge from 0x511c
@@ -330,6 +339,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: Some(7),
+            ends: Ends::Proven,
+            limits: &[Limit::Passes(0x4814)],
         },
         // Second phase, far structure after site 4, on the lanes it committed nothing, from where
         // the ray leaves the sphere: the view load of site 2; the root pointer loaded at 0x45d4.
@@ -379,6 +390,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: Some(3),
+            ends: Ends::Proven,
+            limits: &[Limit::Passes(0x541c)],
         },
         // Last, the third view at table +0xc0 (s[0:3], loaded at 0x7724); the root pointer loaded at
         // 0x779c. Entered at 0x77e8 (from 0x77d8); 0x77e0 only by the back edge from 0x7f64; leaves
@@ -419,6 +432,8 @@ pub static ENTRY: Entry = Entry {
                 loads: &[],
             }),
             pair: None,
+            ends: Ends::Proven,
+            limits: &[],
         },
         // First phase, far structure after site 5, on the lanes it committed nothing, from where the
         // ray leaves the sphere: the view load of site 2; the root pointer loaded at 0x51d8. Entered
@@ -469,6 +484,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: Some(4),
+            ends: Ends::Proven,
+            limits: &[Limit::Passes(0x8eec)],
         },
     ],
 };

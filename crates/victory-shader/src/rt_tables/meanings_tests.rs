@@ -2,7 +2,7 @@
 //! it, a register of every meaning.
 
 use super::meanings::check;
-use super::types::{Meaning, Site, Tmin};
+use super::types::{Ends, Meaning, Site, Tmin};
 use crate::ir;
 
 const TEST: [u32; 2] = [0xF198_9F01, 0x0000_2814]; // image_bvh_intersect_ray v40, v20.., s0
@@ -52,6 +52,8 @@ fn verdict(tail: &[u32], outputs: &'static [(u8, Meaning)]) -> Result<(), String
         loads: &[],
         body: None,
         pair: None,
+        ends: Ends::Proven,
+        limits: &[],
     };
     let w: Vec<bool> = p.blocks.iter().map(|b| (4..exit).contains(&b.offset)).collect();
     let x = p.blocks.iter().position(|b| b.offset == exit).expect("X starts a block");

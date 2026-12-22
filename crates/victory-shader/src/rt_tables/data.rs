@@ -27,7 +27,6 @@ pub static TABLE: &[&super::Entry] = &[
     &irradiance_shadow::ENTRY,
     &irradiance_shadow_far::ENTRY,
     &shadows_mixed::ENTRY,
-    &shadows_shared::ENTRY,
     &laser_light::ENTRY,
     &deferred_gather_mixed32::ENTRY,
     &deferred_gather_shared32::ENTRY,
@@ -46,4 +45,9 @@ pub static TABLE: &[&super::Entry] = &[
     &gather_alpha::ENTRY,
     &irradiance_gather::ENTRY,
     &primary_gather::ENTRY,
+];
+
+/// The entries with a site of the approximate class.
+pub static APPROXIMATE: &[&super::Entry] = &[
+    &shadows_shared::ENTRY,
 ];

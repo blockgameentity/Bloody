@@ -4,7 +4,7 @@
 
 use super::inverse::check;
 use super::ray_value::before;
-use super::types::{Site, Tmin};
+use super::types::{Ends, Site, Tmin};
 use crate::ir;
 
 const TOP: [u32; 2] = [0xF198_9F01, 0x0000_2814];
@@ -59,6 +59,8 @@ fn verdict(head: &[u32], body: &[u32]) -> Result<(), String> {
         loads: &[],
         body: None,
         pair: None,
+        ends: Ends::Proven,
+        limits: &[],
     };
     let w: Vec<bool> = p.blocks.iter().map(|b| (entry..site.exit).contains(&b.offset)).collect();
     let e = p.blocks.iter().position(|b| b.offset == entry).expect("E starts a block");

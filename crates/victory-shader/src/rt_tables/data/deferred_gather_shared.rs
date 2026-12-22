@@ -2,7 +2,7 @@
 //! (opcodes and constants aligned, offsets and registers mapped); the check decides. The
 //! outputs' meanings are the sibling's: the check does not tell one output from another.
 use super::super::Entry;
-use super::super::types::{Field, Meaning, Site, Tmin};
+use super::super::types::{Ends, Field, Meaning, Site, Tmin};
 use super::super::flags::{CULL_BACK_FACING_TRIANGLES, FORCE_OPAQUE};
 
 #[rustfmt::skip]
@@ -27,6 +27,8 @@ pub static ENTRY: Entry = Entry {
             loads: &[(0xf4c, Field::Base), (0xf7c, Field::Geometry), (0xfc4, Field::InstanceIndex), (0xff0, Field::Base), (0x103c, Field::Primitive), ],
             body: None,
             pair: None,
+            ends: Ends::Proven,
+            limits: &[],
         },
     ],
 };

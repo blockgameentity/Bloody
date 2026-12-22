@@ -2,7 +2,7 @@
 //! (opcodes and constants aligned, offsets and registers mapped), then views, roots, the cap
 //! flag and the field loads taken from vodka's HLSL header (9ac4b1d124bf5473, GPL-3.0).
 use super::super::Entry;
-use super::super::types::{Body, Commit, Field, Meaning, Site, Tmin};
+use super::super::types::{Ends, Body, Commit, Field, Meaning, Site, Tmin};
 use super::super::flags::{CULL_BACK_FACING_TRIANGLES, FORCE_NON_OPAQUE};
 
 #[rustfmt::skip]
@@ -63,6 +63,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: None,
+            ends: Ends::Proven,
+            limits: &[],
         },
         // irradiance_gather_far site 7, 0.98 of its walk matched.
         Site {
@@ -92,6 +94,8 @@ pub static ENTRY: Entry = Entry {
                 loads: &[],
             }),
             pair: None,
+            ends: Ends::Proven,
+            limits: &[],
         },
         // primary_gather_far site 7, 0.99 of its walk matched.
         Site {
@@ -121,6 +125,8 @@ pub static ENTRY: Entry = Entry {
                 loads: &[],
             }),
             pair: None,
+            ends: Ends::Proven,
+            limits: &[],
         },
     ],
 };

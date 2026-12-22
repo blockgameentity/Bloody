@@ -53,3 +53,9 @@ fn walk(site: &'static Site, p: &Program) -> Option<Walk> {
 pub fn walks(ours: u64, p: &Program) -> Option<Vec<Walk>> {
     super::proven(ours, p)?.sites.iter().map(|s| walk(s, p)).collect()
 }
+
+/// The walks of a program of the [`super::Ends::Approximate`] class; their flags ask for a
+/// closest hit where the end is not proven.
+pub fn approximate_walks(ours: u64, p: &Program) -> Option<Vec<Walk>> {
+    super::approximate(ours, p)?.sites.iter().map(|s| walk(s, p)).collect()
+}

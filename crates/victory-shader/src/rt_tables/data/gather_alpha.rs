@@ -1,6 +1,7 @@
 //! `indirect_light_probes:CS_GatherAlphaVBuffer_e491b82f`: the site tables of vodka's HLSL header (3d121c93c7f9a057, GPL-3.0), read by script.
 use super::super::Entry;
-use super::super::types::{Body, Commit, Field, Meaning, Site, Tmin};
+use super::super::Limit;
+use super::super::types::{Ends, Body, Commit, Field, Meaning, Site, Tmin};
 use super::super::flags::{CULL_BACK_FACING_TRIANGLES, FORCE_NON_OPAQUE};
 
 #[rustfmt::skip]
@@ -61,6 +62,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: None,
+            ends: Ends::Proven,
+            limits: &[Limit::Passes(0x6e4)],
         },
         Site {
             entry: 0x2058,
@@ -97,6 +100,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: None,
+            ends: Ends::Proven,
+            limits: &[],
         },
     ],
 };
