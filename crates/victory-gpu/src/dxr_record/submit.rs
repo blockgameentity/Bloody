@@ -118,6 +118,10 @@ impl Prepared {
         let (AccelCommand::Build(group), AccelCommand::Build(add)) = (&mut self.command, &mut next.command) else {
             return false;
         };
+        // Its cell write would be lost, and the cell would name a freed structure.
+        if next.publish.is_some() {
+            return false;
+        }
         let independent = |b: &Build| !b.top && b.mode == vk::BuildAccelerationStructureModeKHR::BUILD;
         if !group.first().is_some_and(independent) || !add.first().is_some_and(independent) {
             return false;
@@ -517,4 +521,37 @@ pub(crate) fn compacted_size(title: u64) -> u64 {
         .as_ref()
         .and_then(|s| s.objects.get(&title))
         .map_or(0, |obj| obj.compacted.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bottom(publish: Option<AccelCommand>) -> Prepared {
+        let build = Build {
+            top: false,
+            mode: vk::BuildAccelerationStructureModeKHR::BUILD,
+            flags: vk::BuildAccelerationStructureFlagsKHR::empty(),
+            src: vk::AccelerationStructureKHR::null(),
+            dst: vk::AccelerationStructureKHR::null(),
+            geometries: Vec::new(),
+            primitives: Vec::new(),
+            scratch: 0,
+        };
+        Prepared { publish, ..Prepared::only(AccelCommand::Build(vec![build])) }
+    }
+
+    /// A bottom level built where a top level was clears that top level's cell:
+    /// joining the batch before it must not lose the write.
+    #[test]
+    fn a_build_that_unnames_a_top_level_keeps_its_cell_write() {
+        let clear = AccelCommand::Publish { buffer: vk::Buffer::null(), offset: 8, value: 0 };
+        assert!(bottom(None).combine(&mut bottom(None)));
+        let mut next = bottom(Some(clear.clone()));
+        assert!(!bottom(None).combine(&mut next));
+        assert!(next.publish.is_some());
+        let mut first = bottom(Some(clear));
+        assert!(first.combine(&mut bottom(None)));
+        assert!(first.publish.is_some());
+    }
 }
