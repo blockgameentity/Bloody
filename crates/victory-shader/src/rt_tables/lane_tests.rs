@@ -3,7 +3,7 @@
 
 use super::body::Range;
 use super::flow::{Cut, check};
-use super::types::{Site, Tmin};
+use super::types::{Body, Commit, Meaning, Site, Tmin};
 use crate::ir;
 
 const LOAD_VIEW: [u32; 2] = [0xF408_0100, 0xFA00_0000]; // s_load_dwordx4 s[4:7], s[0:1], 0
@@ -143,5 +143,38 @@ fn a_body_runs_only_in_lanes_that_entered_its_walk() {
 #[test]
 fn a_body_may_not_read_what_an_earlier_walk_left_in_its_own_lanes() {
     let why = body_read(ALL).expect_err("must be refused");
+    assert!(why.contains("V(5)"), "{why}");
+}
+
+/// Two walks in a row, the second entered under a mask the first one set, so the pass cannot
+/// know which lanes enter it: its body reads `v5`, which both walks write.
+fn candidate_read(candidates: &'static [(u8, Meaning)]) -> Result<(), String> {
+    let mut words = LOAD_VIEW.to_vec();
+    words.extend([CMP, SAVE, 0xBF88_0004, WALK]);
+    words.extend(LOAD_MASK);
+    words.extend([AS_LOADED, WALK, READ, END]);
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&code, false, 256).expect("builds");
+    let at = |o| p.blocks.iter().position(|b| b.offset == o).expect("block");
+    let walk = |o| (0..p.blocks.len()).map(|b| b == at(o)).collect::<Vec<bool>>();
+    let second = at(0x24);
+    let body = Body { c: 0x28, j: 0x2c, decision: 7, commit: Commit::Eq(0), candidates, loads: &[] };
+    let site = Site { entry: 0x24, exit: 0x2c, test: 0x24, body: Some(body), ..PLAIN };
+    let range = Range { c: (second, 1), j: (second, 2), blocks: walk(0x24) };
+    let cuts = [
+        Cut { site: &SITE, walk: walk(SITE.entry), body: None },
+        Cut { site: &site, walk: walk(0x24), body: Some(range) },
+    ];
+    check(&p, &cuts)
+}
+
+#[test]
+fn a_body_finds_its_candidate_registers_written_by_its_query() {
+    candidate_read(&[(5, Meaning::Zero)]).unwrap();
+}
+
+#[test]
+fn a_register_that_is_no_candidate_is_not_written_for_a_body() {
+    let why = candidate_read(&[]).expect_err("must be refused");
     assert!(why.contains("V(5)"), "{why}");
 }

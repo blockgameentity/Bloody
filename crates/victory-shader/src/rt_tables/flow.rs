@@ -172,11 +172,34 @@ impl Flow<'_> {
         }
     }
 
+    /// Where a body starts: its query has written every candidate register for the lanes
+    /// that run it, whatever those registers held for them before.
+    fn candidates_written(&mut self, state: &mut State, b: usize, i: usize) {
+        let cuts = self.cuts;
+        let Some(k) = cuts.iter().position(|c| c.body.as_ref().is_some_and(|r| r.c == (b, i))) else { return };
+        let Some(body) = &cuts[k].site.body else { return };
+        // EXEC as the body begins (not known where the block sets it before reading it).
+        let insts = &self.p.blocks[b].insts[i..];
+        let first = insts.iter().find(|i| i.read(Reg::S(EXEC)).is_some() || i.write(Reg::S(EXEC)).is_some());
+        let Some(lanes) = first.and_then(|i| self.lanes.exec(i)) else { return };
+        for &(r, m) in body.candidates {
+            let r = Reg::V(r);
+            let mut t = state.remove(&r).unwrap_or_default();
+            self.end(&mut t, lanes);
+            self.add(&mut t, Kind::Candidate(k), lanes);
+            if m.pointer() {
+                self.add(&mut t, Kind::Address, lanes);
+            }
+            state.insert(r, t);
+        }
+    }
+
     fn step(&mut self, state: &mut State, b: usize, i: usize, inst: &Inst, check: bool) -> Result<(), String> {
         if let Some(k) = self.replaced(b, i) {
             self.walk_step(state, k, inst);
             return Ok(());
         }
+        self.candidates_written(state, b, i);
         // The lanes that may run it, and those that surely do. A mask made from a walk's
         // values (a candidate body's) is one unknown set of lanes for as long as no walk
         // code runs, which is when `walk_step` forgets it.
