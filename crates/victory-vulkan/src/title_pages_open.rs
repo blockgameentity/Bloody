@@ -9,10 +9,16 @@ use crate::title_pages::{BYTES, ENTRIES, TitleTable};
 /// With `VICTORY_TITLE_ADDR=1`, makes the table (host-visible and, on this driver, device-local: the mapping
 /// the host writes is the one the shader reads), installs it and writes its address into the guard header at
 /// `header`.
-pub(crate) fn open(device: &crate::device::Device, header: usize) -> Result<(), String> {
-    if std::env::var_os("VICTORY_TITLE_ADDR").is_none_or(|v| v != "1") {
-        return Ok(());
+/// A failure leaves the header word 0 and no table: every stamp stays a device address.
+pub(crate) fn open(device: &crate::device::Device, header: usize) {
+    if std::env::var_os("VICTORY_TITLE_ADDR").is_some_and(|v| v == "1")
+        && let Err(e) = make(device, header)
+    {
+        tracing::warn!(%e, "VICTORY_TITLE_ADDR: no title table, every stamp is a device address");
     }
+}
+
+fn make(device: &crate::device::Device, header: usize) -> Result<(), String> {
     // SAFETY: the device is live; the heap is never freed (forgotten below).
     let heap = unsafe { device.heap(crate::resource::Class::Upload, BYTES)? };
     let (Some(address), Some(at)) = (heap.address(), heap.pointer()) else {
