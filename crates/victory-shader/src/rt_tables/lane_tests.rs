@@ -216,3 +216,40 @@ fn a_candidate_register_may_not_be_read_outside_its_body_by_the_lanes_that_enter
     let why = candidate_after(KEPT).expect_err("must be refused");
     assert!(why.contains("V(6)"), "{why}");
 }
+
+const CMP1: u32 = 0x7D84_0280; // v_cmp_eq_u32 vcc, 0, v1
+const SAVE12: u32 = 0xBE8C_3C6A; // s_and_saveexec_b32 s12, vcc_lo
+const AS_CMP: u32 = 0xBEFE_036A; // s_mov_b32 exec_lo, vcc_lo
+const AS_BODY: u32 = 0xBEFE_030C; // s_mov_b32 exec_lo, s12
+
+/// A walk whose body, under a loaded mask, writes `v5` in the lanes of a compare behind a
+/// branch that skips the write where there are none; then `lanes` read it.
+fn body_branch(lanes: u32) -> Result<(), String> {
+    let mut words = LOAD_VIEW.to_vec();
+    words.extend([CMP, SAVE, SKIP, WALK, ALL, 0xBF88_000A, WALK2]);
+    words.extend(LOAD_MASK);
+    words.extend([AS_LOADED, CMP1, SAVE12, SKIP, WRITE, lanes, READ, ALL, END]);
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&code, false, 256).expect("builds");
+    let at = |o| p.blocks.iter().position(|b| b.offset == o).expect("block");
+    let (second, write, join) = (at(0x20), at(0x3c), at(0x40));
+    let walk: Vec<bool> = (0..p.blocks.len()).map(|b| [second, write, join].contains(&b)).collect();
+    let body = Range { c: (second, 3), j: (join, 2), blocks: walk.clone() };
+    let first = (0..p.blocks.len()).map(|b| b == at(SITE.entry)).collect();
+    let cuts = [
+        Cut { site: &SITE, walk: first, body: None },
+        Cut { site: &SECOND, walk, body: Some(body) },
+    ];
+    check(&p, &cuts)
+}
+
+#[test]
+fn a_bodys_skipped_block_is_skipped_only_where_no_lane_would_write() {
+    body_branch(AS_CMP).unwrap();
+}
+
+#[test]
+fn a_bodys_lanes_outside_the_branch_still_hold_what_they_held() {
+    let why = body_branch(AS_BODY).expect_err("must be refused");
+    assert!(why.contains("V(5)"), "{why}");
+}
