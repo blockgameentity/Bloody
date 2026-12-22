@@ -273,6 +273,21 @@ impl<'a> Emitter<'a> {
         } else {
             None
         };
+        // A literal point S#: the console's one texel, under any host filter (`point_snap`).
+        self.pending_snap = if !mods.compare
+            && !mods.gather
+            && !mods.derivs
+            && !mods.bias
+            && !mods.clamp
+            && (mods.lod || mods.lod_zero)
+            && !heap
+            && (*dim & 7) != super::image_ext::DIM_CUBE
+            && matches!(img_dim, ImageDim::TwoD | ImageDim::TwoDArray)
+        {
+            self.point_snap(inst, *sampler, mods.offset)
+        } else {
+            None
+        };
         let lod = SampleLod { grad, explicit_lod, bias, min_lod, offset };
         let pick = if heap { None } else { self.sampler_index(b, inst, *sampler, dref.is_some()) };
         // Heap form under `VICTORY_SAMPLER_STATE`: this access's sampler is a sampler heap slot.
@@ -354,6 +369,7 @@ impl<'a> Emitter<'a> {
 
         self.heap_leftover_sampler = None;
         self.pending_gather = None;
+        self.pending_snap = None;
         // The two aliases' arms met in one shared PCF tail (`pcf_share`): it stores the result.
         if split {
             return if self.pcf_took_arm() { Ok(()) } else { Err(unsupported(inst)) };
@@ -395,6 +411,13 @@ impl<'a> Emitter<'a> {
         };
         if let Some(g) = self.pending_gather.take() {
             return self.gather_with(b, binding.image, sampled, img_dim, coordinate, g);
+        }
+        let (mut coordinate, mut lod) = (coordinate, lod);
+        if let Some(snap) = self.pending_snap {
+            let explicit = lod.explicit_lod;
+            let (at, level) = self.snapped(b, binding.image, sampled, img_dim, coordinate, explicit, snap);
+            coordinate = at;
+            lod.explicit_lod = Some(level);
         }
         self.emit_sample_with(b, sampled, coordinate, lod, dref)
     }

@@ -1034,7 +1034,7 @@ Run `target/loop/w103-ab/0-plain/at-80`. Numbers are from `magick -alpha off`, s
 
 | change since `6a4f304` | ours |
 |---|---|
-| `599d6c4` rounded point samples: `CS_MinMaxGenerateMipMaps` point-samples at `u = n/w` with `TRUNC_COORD` clear; nudged by 1/512 texel | **open**. The stand-in sampler is linear there with `VICTORY_SAMPLER_STATE` off; with it on the sample is point but not nudged |
+| `599d6c4` rounded point samples: `CS_MinMaxGenerateMipMaps` point-samples at `u = n/w` with `TRUNC_COORD` clear; nudged by 1/512 texel | **ported, generalised** (`VICTORY_POINT_SNAP`, on, `=0` old; `emitter/point_snap.rs`): every explicit-level 2D sample with a literal XY-point S# snaps to the texel centre on the 1/256 grid. The host sampler's filter no longer matters; `VICTORY_SHARP_ALU` makes this program's `s_brev_b32` S# a literal. Implicit-derivative and non-literal samples: open |
 | `599d6c4` cube arrays (layer = face + 8 * slice) | **same** (`image_ext::cube_layer`) |
 | `599d6c4` `SUN_TILE_PACK` is now on by default (`LARP_SUN_TILE_PACK=0` off) | **open**, code words `0x1330`, `0x1354`; semantics not worked out |
 | `599d6c4` shadow-mask sampling body wave-local at wave 32 | speed; ours is `VICTORY_LANE_EXACT_LOOPS` |

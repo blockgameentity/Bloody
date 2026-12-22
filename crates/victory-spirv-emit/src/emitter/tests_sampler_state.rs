@@ -181,3 +181,24 @@ fn a_sharp_word_built_by_bit_reverse_is_a_literal() {
     assert_eq!(t.samplers, vec![[0x92, 0x00c0_0000, 0x1400_0000, 0]]);
     assert!(!ops(&t.spirv).contains(&(Op::IMul as u32)), "no run-time hash");
 }
+
+/// Without the sampler switch, the pyramid's point S# still reads one texel: the coordinate is
+/// moved to the texel centre from the image's size. A bilinear S# is left alone, and so is
+/// everything with `VICTORY_POINT_SNAP=0`.
+#[test]
+fn a_point_sharp_samples_the_texel_centre_under_the_stand_in() {
+    // SAFETY: this test owns its process (nextest).
+    unsafe { std::env::remove_var("VICTORY_SAMPLER_STATE") };
+    let lz = mimg_dim(1, 0x27, 10, 0, 0xF, false, false);
+    let point = [0x92, 0x00c0_0000, 0x1400_0000, 0];
+    let snapped = translate(&lz, Some(point));
+    let o = ops(&snapped.spirv);
+    assert!(o.contains(&(Op::ImageQuerySizeLod as u32)));
+    assert!(o.contains(&(Op::ImageSampleExplicitLod as u32)));
+    assert!(snapped.samplers.is_empty(), "no sampler array without the switch");
+    let linear = translate(&lz, Some([0x92, 0x00c0_0000, 0x1450_0000, 0]));
+    assert!(!ops(&linear.spirv).contains(&(Op::ImageQuerySizeLod as u32)));
+    // SAFETY: as above.
+    unsafe { std::env::set_var("VICTORY_POINT_SNAP", "0") };
+    assert!(!ops(&translate(&lz, Some(point)).spirv).contains(&(Op::ImageQuerySizeLod as u32)));
+}
