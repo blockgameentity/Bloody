@@ -25,6 +25,7 @@ use std::sync::Once;
 
 use rustc_hash::FxHashMap;
 
+use crate::counters::memory;
 use crate::placement_defer as defer;
 
 /// Census frames: one in this many (`VICTORY_PLACEMENT_EVERY`).
@@ -147,6 +148,10 @@ pub(crate) struct Tally {
     /// Rows: read, write, then the same two for dispatches that never run (see [`Tally::add_skipped`]).
     pub bytes: [[u64; CELLS]; ROWS],
     pub views: [[u64; CELLS]; ROWS],
+    /// Bytes of dispatches that run, by access (read, write), the title's memory class of the address (`counters::memory`,
+    /// `wc`|`uc`|`cached`|`other`) and where they are (`[0]` = VRAM, `[1]` = a host import). `wc` outside the pool is
+    /// the title's write-combined heaps.
+    pub mem: [[[u64; 2]; memory::CLASSES]; 2],
 }
 
 impl Tally {
@@ -166,6 +171,13 @@ impl Tally {
         self.views[a][c] += weight;
     }
 
+    /// [`Tally::add`] plus the memory class of the reservation that holds `address`.
+    pub(crate) fn add_at(&mut self, address: u64, access: Access, class: Class, bytes: u64, weight: u64) {
+        self.add(access, class, bytes, weight);
+        let m = &mut self.mem[access as usize][memory::classify(address).index()][usize::from(matches!(class, Class::Host(_)))];
+        *m = m.saturating_add(bytes.saturating_mul(weight));
+    }
+
     /// Bytes of `access` over PCIe (every host cell).
     pub(crate) fn host_bytes(&self, access: Access) -> u64 {
         self.bytes[access as usize][2..].iter().sum()
@@ -178,6 +190,7 @@ impl Tally {
 
 static BYTES: [[AtomicU64; CELLS]; ROWS] = [const { [const { AtomicU64::new(0) }; CELLS] }; ROWS];
 static VIEWS: [[AtomicU64; CELLS]; ROWS] = [const { [const { AtomicU64::new(0) }; CELLS] }; ROWS];
+static MEM: [[[AtomicU64; 2]; memory::CLASSES]; 2] = [const { [const { [const { AtomicU64::new(0) }; 2] }; memory::CLASSES] }; 2];
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 static DISPATCHES: AtomicU64 = AtomicU64::new(0);
@@ -191,6 +204,15 @@ pub(crate) fn flush(t: &Tally) {
             if t.views[a][c] != 0 {
                 BYTES[a][c].fetch_add(t.bytes[a][c], Relaxed);
                 VIEWS[a][c].fetch_add(t.views[a][c], Relaxed);
+            }
+        }
+    }
+    for (a, classes) in t.mem.iter().enumerate() {
+        for (m, host) in classes.iter().enumerate() {
+            for (w, &n) in host.iter().enumerate() {
+                if n != 0 {
+                    MEM[a][m][w].fetch_add(n, Relaxed);
+                }
             }
         }
     }
@@ -289,7 +311,7 @@ pub(crate) fn census(writes: &[(u64, u64)], reads: &[(u64, u64)], weight: u64, c
     for (list, access) in [(writes, Access::Write), (reads, Access::Read)] {
         for &(a, n) in list {
             if n != 0 && a >= 0x10000 {
-                t.add(access, classify(a, n), n, weight);
+                t.add_at(a, access, classify(a, n), n, weight);
             }
         }
     }
@@ -391,6 +413,17 @@ fn fields(out: &mut Vec<(String, u64)>) {
                 let cn = cell_name(c);
                 out.push((format!("placement.{name}.{cn}_bytes"), b));
                 out.push((format!("placement.{name}.{cn}_views"), v));
+            }
+        }
+    }
+    // Only the dispatches that run: the first two rows.
+    for (a, name) in ACCESS.iter().take(MEM.len()).enumerate() {
+        for (m, mn) in memory::CLASS_NAMES.iter().enumerate() {
+            for (w, place) in ["vram", "host"].iter().enumerate() {
+                let n = MEM[a][m][w].load(Relaxed);
+                if n != 0 {
+                    out.push((format!("placement.mem.{mn}.{name}.{place}_bytes"), n));
+                }
             }
         }
     }
