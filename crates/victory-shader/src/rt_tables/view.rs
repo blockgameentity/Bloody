@@ -57,6 +57,8 @@ fn operands(inst: &Inst) -> Vec<Value> {
     // `v_cndmask_b32 d, a, b, mask`: the address is `a` or `b`.
     let own = match inst.name() {
         "v_cndmask_b32" => &own[..own.len().min(2)],
+        // `v_readlane_b32 d, v, lane`: a lane of `v`, whichever it is.
+        "v_readlane_b32" => &own[..own.len().min(1)],
         _ => own,
     };
     own.iter().filter(|r| !matches!(r.0, Reg::Scc)).map(|r| r.1).collect()
@@ -81,6 +83,23 @@ mod tests {
     #[test]
     fn a_root_loaded_through_the_view_is_tied_to_it() {
         tied(0).unwrap();
+    }
+
+    /// The lane a root pointer is read back from may depend on anything.
+    #[test]
+    fn the_lane_read_is_not_part_of_the_address() {
+        let words: [u32; 10] = [
+            0xF408_0100, 0xFA00_0000, // s_load_dwordx4 s[4:7], s[0:1], 0
+            0xF400_0500, 0xFA00_0020, // s_load_dword s20, s[0:1], 32
+            0x7E00_0204, // v_mov_b32 v0, s4
+            0xD760_000C, 0x0000_2900, // v_readlane_b32 s12, v0, s20
+            0xF404_0386, 0xFA00_0030, // s_load_dwordx2 s[14:15], s[12:13], 48
+            0xBF81_0000,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 256).expect("builds");
+        check(&p, 0, &[0x1c]).unwrap();
+        assert!(check(&p, 8, &[0x1c]).is_err());
     }
 
     #[test]
