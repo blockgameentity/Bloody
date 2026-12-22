@@ -229,6 +229,7 @@ pub fn fields() -> Vec<(String, u64)> {
         out.push((format!("barrier_title_{name}"), TITLE[i].load(Relaxed)));
     }
     out.extend(crate::barrier_ranges::fields());
+    out.extend(crate::barrier_ask::fields());
     out
 }
 

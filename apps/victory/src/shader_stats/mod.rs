@@ -87,7 +87,18 @@ struct Prepared {
     problem: Option<String>,
 }
 
+/// A cache entry; a plain `<hash>.spv` beside it wins (a hand-made module, to ask what the driver makes of a pattern).
 fn load_entry(path: &Path) -> Result<CachedSpirv, String> {
+    if let Ok(spirv) = std::fs::read(path.with_extension("spv")) {
+        return Ok(CachedSpirv {
+            spirv,
+            vertex_inputs: Vec::new(),
+            vertex_outputs: Vec::new(),
+            mesh_pull: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+        });
+    }
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     decode_zstd(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
