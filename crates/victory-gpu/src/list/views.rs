@@ -76,7 +76,7 @@ pub(crate) extern "win64" fn vertex_buffers(
     views: *const VertexView,
 ) {
     crate::probe!("vertex_buffers");
-    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_OTHER);
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_OTHER_VERTEX_BUFFERS);
     if views.is_null() || count == 0 {
         return;
     }
@@ -251,7 +251,7 @@ pub(crate) extern "win64" fn index_buffer(this: This, view: *const IndexView) {
         return;
     }
     crate::probe!("index_buffer");
-    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_OTHER);
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_OTHER_INDEX_BUFFER);
     // SAFETY: the title passes a view or null.
     let Some(view) = (unsafe { view.as_ref() }) else {
         return;
