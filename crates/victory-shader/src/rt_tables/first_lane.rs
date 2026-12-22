@@ -66,8 +66,10 @@ pub(super) fn held(p: &Program) -> HashSet<(usize, usize)> {
             let scc = branch.read(Reg::Scc)?;
             let at = block.insts.iter().position(|i| i.write(Reg::Scc) == Some(scc))?;
             let set = &block.insts[at];
-            let later = block.insts[at + 1..].iter().any(|i| i.write(Reg::S(EXEC)).is_some());
-            (set.write(Reg::S(EXEC)).is_some() && !later).then_some(())
+            // (wave64: a later write of either dword may have emptied it)
+            let exec = |i: &Inst| i.write(Reg::S(EXEC)).is_some() || p.wave64 && i.write(Reg::S(EXEC + 1)).is_some();
+            let later = block.insts[at + 1..].iter().any(exec);
+            (exec(set) && !later).then_some(())
         };
         let some_lane = match branch.name() {
             "s_cbranch_execz" => s == not_taken,

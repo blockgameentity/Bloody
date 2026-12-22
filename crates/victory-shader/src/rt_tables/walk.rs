@@ -181,11 +181,13 @@ pub(super) fn check_site(site: &Site, p: &Program) -> Result<Vec<bool>, String> 
 /// the registers that hold E's EXEC: a copy carries it, a save of EXEC carries its old value,
 /// an AND or OR of two such registers is it again; any other write ends it.
 pub(super) fn exec_kept(p: &Program, w: &[bool], e: usize, x: usize) -> bool {
-    let exec = Reg::S(EXEC);
+    // (EXEC's dwords, and the width of the operations on a whole mask)
+    let exec: Vec<Reg> = (0..1 + u8::from(p.wave64)).map(|k| Reg::S(EXEC + k)).collect();
+    let (mov, and, or) =
+        if p.wave64 { ("s_mov_b64", "s_and_b64", "s_or_b64") } else { ("s_mov_b32", "s_and_b32", "s_or_b32") };
     if let Some(first) = p.blocks[x].insts.first()
-        && first.name() == "s_mov_b32"
-        && first.write(exec).is_some()
-        && first.read(exec).is_none()
+        && first.name() == mov
+        && exec.iter().all(|&r| first.write(r).is_some() && first.read(r).is_none())
     {
         return true;
     }
@@ -196,30 +198,26 @@ pub(super) fn exec_kept(p: &Program, w: &[bool], e: usize, x: usize) -> bool {
             Fields::Sop { src, .. } => src.iter().map(regs_of).collect(),
             _ => Vec::new(),
         };
-        let single = |k: usize| match src.get(k).map(Vec::as_slice) {
-            Some(&[r]) => Some(r),
-            _ => None,
+        let kept = |k: usize| {
+            src.get(k).is_some_and(|s| s.len() == exec.len() && s.iter().all(|r| before.contains(r)))
         };
         let dst = match &inst.fields {
-            Fields::Sop { dst: Some(d), .. } => match regs_of(d)[..] {
-                [r] => Some(r),
-                _ => None,
-            },
-            _ => None,
+            Fields::Sop { dst: Some(d), .. } => regs_of(d),
+            _ => Vec::new(),
         };
         let carried = match name {
-            "s_mov_b32" => single(0).is_some_and(|s| before.contains(&s)),
-            "s_and_b32" | "s_or_b32" => {
-                single(0).is_some_and(|s| before.contains(&s)) && single(1).is_some_and(|s| before.contains(&s))
+            _ if name == mov => kept(0),
+            _ if name == and || name == or => kept(0) && kept(1),
+            _ if name.contains("saveexec") && super::lanes::whole_mask(p.wave64, name) => {
+                exec.iter().all(|r| before.contains(r))
             }
-            _ if name.contains("saveexec") => before.contains(&exec),
             _ => false,
         };
         for (r, _) in &inst.writes {
             held.remove(r);
         }
-        if carried && let Some(d) = dst {
-            held.insert(d);
+        if carried && dst.len() == exec.len() {
+            held.extend(dst);
         }
     };
     let order = crate::ir::reverse_postorder(&p.blocks);
@@ -229,7 +227,7 @@ pub(super) fn exec_kept(p: &Program, w: &[bool], e: usize, x: usize) -> bool {
     while changed {
         changed = false;
         for &b in order.iter().filter(|&&b| w[b]) {
-            let mut held: Option<BTreeSet<Reg>> = (b == e).then(|| BTreeSet::from([exec]));
+            let mut held: Option<BTreeSet<Reg>> = (b == e).then(|| exec.iter().copied().collect());
             for &q in p.blocks[b].preds.iter().filter(|&&q| w[q]) {
                 if let Some(o) = &out[q] {
                     held = Some(match held {
@@ -252,7 +250,7 @@ pub(super) fn exec_kept(p: &Program, w: &[bool], e: usize, x: usize) -> bool {
         .preds
         .iter()
         .filter(|&&q| w[q])
-        .all(|&q| out[q].as_ref().is_some_and(|o| o.contains(&exec)))
+        .all(|&q| out[q].as_ref().is_some_and(|o| exec.iter().all(|r| o.contains(r))))
 }
 
 /// Whether `inst` reads `r` only as the committed-status test reads a node pointer: a

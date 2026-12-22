@@ -43,14 +43,44 @@ const PLAIN: Site = Site {
 
 /// The verdict on the walk followed by `after`.
 fn verdict(after: &[u32]) -> Result<(), String> {
+    verdict_in(false, SAVE, after)
+}
+
+fn verdict_in(wave64: bool, save: u32, after: &[u32]) -> Result<(), String> {
     let mut words = LOAD_VIEW.to_vec();
-    words.extend([CMP, SAVE, SKIP, WALK]);
+    words.extend([CMP, save, SKIP, WALK]);
     words.extend(after);
     words.push(END);
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let p = ir::build(&code, false, 256).expect("builds");
+    let p = ir::build(&code, wave64, 256).expect("builds");
     let walk = p.blocks.iter().map(|b| b.offset == SITE.entry).collect();
     check(&p, &[Cut { site: &SITE, walk, body: None }])
+}
+
+// The wave64 forms of SAVE, OTHERS and ALL.
+const SAVE64: u32 = 0xBE82_246A; // s_and_saveexec_b64 s[2:3], vcc
+const OTHERS64: u32 = 0x8AFE_7E02; // s_andn2_b64 exec, s[2:3], exec
+const ALL64: u32 = 0xBEFE_0402; // s_mov_b64 exec, s[2:3]
+const HALF_OTHER: u32 = 0xBE83_0308; // s_mov_b32 s3, s8
+
+fn wide(after: &[u32]) -> Result<(), String> {
+    verdict_in(true, SAVE64, after)
+}
+
+#[test]
+fn a_wave64_wave_is_split_by_its_pairs() {
+    wide(&[OTHERS64, READ]).unwrap();
+    wide(&[WRITE, ALL64, READ]).unwrap();
+    assert!(wide(&[READ]).is_err());
+    assert!(wide(&[ALL64, READ]).is_err());
+}
+
+#[test]
+fn a_wave64_mask_half_written_is_refused() {
+    // The `_b32` forms leave the upper lanes as they were.
+    assert!(wide(&[OTHERS, READ]).is_err());
+    // The saved pair's high dword replaced before it is used.
+    assert!(wide(&[HALF_OTHER, OTHERS64, READ]).is_err());
 }
 
 fn refused(after: &[u32]) {
@@ -127,7 +157,7 @@ fn body_read(lanes: u32) -> Result<(), String> {
     let at = |o| p.blocks.iter().position(|b| b.offset == o).expect("block");
     let walk = |o| (0..p.blocks.len()).map(|b| b == at(o)).collect::<Vec<bool>>();
     let second = at(SECOND.entry);
-    let body = Range { c: (second, 3), j: (second, 4), blocks: walk(SECOND.entry) };
+    let body = Range { c: (second, 3), j: (second, 4), blocks: walk(SECOND.entry), compare: (0, 0) };
     let cuts = [
         Cut { site: &SITE, walk: walk(SITE.entry), body: None },
         Cut { site: &SECOND, walk: walk(SECOND.entry), body: Some(body) },
@@ -160,7 +190,7 @@ fn candidate_read(candidates: &'static [(u8, Meaning)]) -> Result<(), String> {
     let second = at(0x24);
     let body = Body { c: 0x28, j: 0x2c, decision: 7, commit: Commit::Eq(0), candidates, loads: &[] };
     let site = Site { entry: 0x24, exit: 0x2c, test: 0x24, body: Some(body), ..PLAIN };
-    let range = Range { c: (second, 1), j: (second, 2), blocks: walk(0x24) };
+    let range = Range { c: (second, 1), j: (second, 2), blocks: walk(0x24), compare: (0, 0) };
     let cuts = [
         Cut { site: &SITE, walk: walk(SITE.entry), body: None },
         Cut { site: &site, walk: walk(0x24), body: Some(range) },
@@ -198,7 +228,7 @@ fn candidate_after(lanes: u32) -> Result<(), String> {
     let second = at(0x24);
     let body = Body { c: 0x34, j: 0x38, decision: 7, commit: Commit::Eq(0), candidates: &[(6, Meaning::Zero)], loads: &[] };
     let site = Site { entry: 0x24, exit: 0x38, test: 0x24, body: Some(body), ..PLAIN };
-    let range = Range { c: (second, 3), j: (second, 4), blocks: walk(0x24) };
+    let range = Range { c: (second, 3), j: (second, 4), blocks: walk(0x24), compare: (0, 0) };
     let cuts = [
         Cut { site: &SITE, walk: walk(SITE.entry), body: None },
         Cut { site: &site, walk: walk(0x24), body: Some(range) },
@@ -234,7 +264,7 @@ fn body_branch(lanes: u32) -> Result<(), String> {
     let at = |o| p.blocks.iter().position(|b| b.offset == o).expect("block");
     let (second, write, join) = (at(0x20), at(0x3c), at(0x40));
     let walk: Vec<bool> = (0..p.blocks.len()).map(|b| [second, write, join].contains(&b)).collect();
-    let body = Range { c: (second, 3), j: (join, 2), blocks: walk.clone() };
+    let body = Range { c: (second, 3), j: (join, 2), blocks: walk.clone(), compare: (0, 0) };
     let first = (0..p.blocks.len()).map(|b| b == at(SITE.entry)).collect();
     let cuts = [
         Cut { site: &SITE, walk: first, body: None },

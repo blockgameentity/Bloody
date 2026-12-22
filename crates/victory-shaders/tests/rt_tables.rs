@@ -77,7 +77,7 @@ fn copy(s: &Site) -> Site {
         tmin: s.tmin,
         outputs: s.outputs,
         loads: s.loads,
-        body: None,
+        body: s.body.clone(),
         pair: s.pair,
     }
 }
@@ -124,6 +124,17 @@ fn wrong_tables_are_refused(entry: &Entry, ir: &victory_shader::ir::Program) {
             s.body = None;
             s.flags = s.flags & !flags::FORCE_NON_OPAQUE | flags::FORCE_OPAQUE;
             wrong.push(("its candidate body left out", s));
+        }
+        // What a commit of the console's accept-first-hit reaches, the check of a
+        // closest-hit walk has to see.
+        if site.flags & flags::ACCEPT_FIRST_HIT_AND_END_SEARCH != 0 {
+            let mut s = copy(site);
+            s.flags &= !flags::ACCEPT_FIRST_HIT_AND_END_SEARCH;
+            let sites: Vec<Site> = entry.sites.iter().enumerate().map(|(i, o)| copy(if i == k { &s } else { o })).collect();
+            let bad = Entry { ours: entry.ours, theirs: entry.theirs, name: entry.name, sites: Box::leak(sites.into_boxed_slice()) };
+            let why = rt_tables::check(&bad, ir).expect_err("accept-first-hit left out");
+            println!("closest    {} site {k}: {why}", entry.name);
+            assert!(why.contains("accept first hit: unknown"), "{}: {why}", entry.name);
         }
         for (what, s) in wrong {
             let sites: Vec<Site> = entry.sites.iter().map(copy).enumerate().map(|(i, o)| if i == k { copy(&s) } else { o }).collect();

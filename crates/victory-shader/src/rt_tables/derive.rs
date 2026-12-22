@@ -13,10 +13,12 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use super::types::{Meaning, Site, Tmin};
+use super::body::Range;
+use super::goes_on::Commits;
+use super::types::{Body, Meaning, Site, Tmin};
 use super::{flags, stop};
 use crate::gfx10::{Fields, Operand};
-use crate::ir::{Inst, Program, Reg, VCC, Value};
+use crate::ir::{EXEC, Inst, Program, Reg, VCC, Value};
 
 /// The operand as a constant word.
 fn word(op: &Operand) -> Option<u32> {
@@ -281,10 +283,67 @@ fn lower_bounds(insts: &[&Inst], tmax: u8) -> BTreeSet<Result<u32, u8>> {
 /// The walk's commit selects: a `v_cndmask_b32` that keeps a committed output or takes the
 /// committing triangle's value, as (the instruction making its mask, the mask, the mask's
 /// bit of a lane that commits). A mask no instruction makes is given as never proven.
-fn commits(site: &Site, p: &Program, insts: &[&Inst]) -> Vec<((usize, usize), Reg, bool)> {
-    let all = || {
-        p.blocks.iter().enumerate().flat_map(|(b, k)| k.insts.iter().enumerate().map(move |(i, x)| ((b, i), x)))
-    };
+/// A body's commit: the compare at J, and what J's block selects by it from the candidate's
+/// t.
+fn at_j(body: &Body, p: &Program, range: &Range) -> Commits {
+    let (cb, ci) = range.compare;
+    let mask: Vec<Value> = p.blocks[cb].insts[ci].writes.iter().map(|w| w.1).collect();
+    let t: Vec<u8> = body.candidates.iter().filter(|c| c.1 == Meaning::T).map(|c| c.0).collect();
+    let selects = p.blocks[range.j.0].insts[range.j.1..].iter().filter(|i| {
+        i.name() == "v_cndmask_b32" && i.reads[..i.src_reads].iter().any(|r| mask.contains(&r.1))
+    });
+    let distances = selects
+        .filter(|i| {
+            let Fields::Valu(v) = &i.fields else { return false };
+            v.src.iter().take(2).any(|o| vgpr(o).is_some_and(|r| t.contains(&r)))
+        })
+        .flat_map(|i| i.writes.iter().map(|w| w.1))
+        .collect();
+    Commits { masks: [range.compare].into(), distances }
+}
+
+/// The commits made by EXEC: an instruction of the walk that narrows EXEC, followed by a
+/// write of the committed pointer or t under it. Narrowing that is none of a commit's is
+/// taken along, which only asks more of the walk.
+fn masked_writes(site: &Site, p: &Program, w: &[bool]) -> Result<Commits, String> {
+    let mut found = Commits::default();
+    let walk = || p.blocks.iter().enumerate().filter(|(b, _)| w[*b]);
+    for (_, block) in walk() {
+        for inst in &block.insts {
+            let kept = inst.writes.iter().find_map(|&(r, v)| match (r, site.meaning(r)) {
+                (Reg::V(_), Some(m @ (Meaning::Hit | Meaning::CommittedTOrEntry))) => Some((m, v)),
+                _ => None,
+            });
+            let Some((meaning, value)) = kept else { continue };
+            // (a select that keeps the register decides by its mask: a commit select)
+            if inst.name() == "v_cndmask_b32"
+                && inst.reads[..inst.src_reads].iter().any(|r| inst.write(r.0).is_some())
+            {
+                continue;
+            }
+            let Some(exec) = inst.read(Reg::S(EXEC)) else { continue };
+            let narrowed = walk().find_map(|(b, k)| {
+                let i = k.insts.iter().position(|i| i.write(Reg::S(EXEC)) == Some(exec))?;
+                Some((b, i))
+            });
+            // (an EXEC from before the walk or from a join narrows nothing here)
+            let Some(at) = narrowed else { continue };
+            let by = p.blocks[at.0].insts[at.1].name();
+            if by.starts_with("s_mov") || by.starts_with("s_or") {
+                continue;
+            }
+            found.masks.insert(at);
+            if meaning == Meaning::CommittedTOrEntry {
+                found.distances.insert(value);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Each commit select: its mask's maker (`usize::MAX`: a join), the mask register, its bit
+/// of a committing lane, and the committed t where that is what it writes.
+fn commits(site: &Site, p: &Program, insts: &[&Inst]) -> Vec<((usize, usize), Reg, bool, Option<Value>)> {
     let mut found = Vec::new();
     for inst in insts.iter().filter(|i| i.name() == "v_cndmask_b32") {
         let Fields::Valu(v) = &inst.fields else { continue };
@@ -298,17 +357,25 @@ fn commits(site: &Site, p: &Program, insts: &[&Inst]) -> Vec<((usize, usize), Re
             Some(&Operand::Scalar { code, .. }) => Reg::S(code),
             _ => Reg::S(VCC),
         };
-        let at = inst.read(mask).and_then(|m| all().find(|(_, x)| x.writes.iter().any(|w| w.1 == m)));
+        let at = super::body::mask_maker(p, inst, mask);
         // (a mask from a join: nothing to run the lane from, so the walk's own end, which
         // goes on)
-        found.push((at.map_or((usize::MAX, 0), |x| x.0), mask, a == dst));
+        let distance = site.meaning(Reg::V(dst)) == Some(Meaning::CommittedTOrEntry);
+        let distance = distance.then(|| inst.write(Reg::V(dst))).flatten();
+        found.push((at.map_or((usize::MAX, 0), |(b, i, _)| (b, i)), mask, a == dst, distance));
     }
     found
 }
 
 /// Compares `site`'s flags, mask and t min with the code of its walk `insts` (its body
 /// left out). What the code does not say in these shapes is refused too.
-pub(super) fn check(site: &Site, p: &Program, w: &[bool], insts: &[&Inst]) -> Result<(), String> {
+pub(super) fn check(
+    site: &Site,
+    p: &Program,
+    w: &[bool],
+    insts: &[&Inst],
+    body: Option<&Range>,
+) -> Result<(), String> {
     let found = find(p, insts, site.ray[0]);
     if found.masks != BTreeSet::from([site.mask]) {
         return Err(format!("instance mask {:#x}: the walk tests {:x?}", site.mask, found.masks));
@@ -342,10 +409,29 @@ pub(super) fn check(site: &Site, p: &Program, w: &[bool], insts: &[&Inst]) -> Re
     }
     let first = site.flags & flags::ACCEPT_FIRST_HIT_AND_END_SEARCH != 0;
     let tests = insts.iter().filter(|i| i.name().starts_with("image_bvh")).map(|i| i.machine.offset).collect();
-    let ends = super::walk::block_at(p, site.entry)
-        .is_some_and(|e| stop::ends_at_commit(p, w, e, &tests, &commits(site, p, insts)));
-    if first != ends {
-        return Err(format!("accept first hit: flags {:#x}, a commit {} the walk", site.flags, if first { "does not end" } else { "ends" }));
+    let e = super::walk::block_at(p, site.entry).ok_or("accept first hit: no block at the walk's entry")?;
+    let found_commits = commits(site, p, insts);
+    let stops: Vec<_> = found_commits.iter().map(|c| (c.0, c.1, c.2)).collect();
+    let ends = stop::ends_at_commit(p, w, e, &tests, &stops);
+    if first && !ends {
+        return Err(format!("accept first hit: flags {:#x}, a commit does not end the walk", site.flags));
+    }
+    // (a walk this check cannot follow reads as one that goes on: that it does is proven
+    // apart)
+    if !first {
+        let followed = match (&site.body, body) {
+            (Some(table), Some(range)) => at_j(table, p, range),
+            _ => {
+                let mut followed = masked_writes(site, p, w)?;
+                followed.masks.extend(found_commits.iter().map(|c| c.0));
+                followed.distances.extend(found_commits.iter().filter_map(|c| c.3));
+                followed
+            }
+        };
+        super::goes_on::independent(p, w, e, &followed).map_err(|why| format!("accept first hit: unknown, {why}"))?;
+        if ends {
+            return Err(format!("accept first hit: flags {:#x}, a commit ends the walk", site.flags));
+        }
     }
     let tmin = match site.tmin {
         Tmin::Const(x) => Ok(x.to_bits()),

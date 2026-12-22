@@ -32,6 +32,8 @@ impl<'a> Lanes<'a> {
             defs,
             phis,
             same: Map::default(),
+            strict: false,
+            apart: false,
             unresolved: HashSet::default(),
             b: Bools::new(),
             masks: Map::default(),
@@ -293,6 +295,9 @@ impl<'a> Lanes<'a> {
                     })
                 };
                 let derived = exec_write(lo, k.0) || exec_write(hi, k.1);
+                if self.strict && !self.one_pair(k) {
+                    self.apart = true;
+                }
                 let m = m.or_else(|| self.split_pair(k));
                 let m = m.unwrap_or_else(|| {
                     let born = self.born(k.0);
@@ -308,6 +313,28 @@ impl<'a> Lanes<'a> {
         };
         cache.insert(k, m);
         (m, derived)
+    }
+
+    /// Whether the dwords of `k` are one mask: made by one instruction, both the program's
+    /// inputs, or two constants. Any other pair has no atom of its own (an opaque one is
+    /// named by its low dword, and would stand for every mask sharing that dword).
+    fn one_pair(&mut self, k: Key) -> bool {
+        if k.0 == k.1 {
+            return true;
+        }
+        let made = |v| (self.defs.get(&v).copied(), self.phis.get(&v).copied());
+        match (made(k.0), made(k.1)) {
+            ((Some(a), _), (Some(b), _)) if a == b => true,
+            // Two inputs: the two registers of one pair.
+            ((None, None), (None, None)) => {
+                let reg = |v| self.p.inputs.iter().find(|i| i.1 == v).map(|i| i.0);
+                matches!((reg(k.0), reg(k.1)), (Some(Reg::S(l)), Some(Reg::S(h))) if l & 1 == 0 && h == l + 1)
+            }
+            _ => matches!(
+                (self.dword(k.0, false), self.dword(k.1, true)),
+                (Some(Dword::Bits(_)), Some(Dword::Bits(_)))
+            ),
+        }
     }
 
     /// A wave64 mask whose two dwords were written apart: `s_mov_b32 exec_lo, 0xffff0000`

@@ -12,10 +12,17 @@ use crate::gfx10::{Fields, Operand};
 use crate::ir::{Block, EXEC, Exit, Inst, Program, Reg, VCC};
 
 /// For each scalar mask register, those that hold a superset of it.
-type Within = BTreeMap<u8, BTreeSet<u8>>;
+pub(super) type Within = BTreeMap<u8, BTreeSet<u8>>;
+
+fn forget(sets: &mut Within, r: u8) {
+    sets.remove(&r);
+    sets.values_mut().for_each(|up| {
+        up.remove(&r);
+    });
+}
 
 /// The mask registers `inst` leaves within others.
-fn within(sets: &mut Within, inst: &Inst) {
+pub(super) fn within(wave64: bool, sets: &mut Within, inst: &Inst) {
     let name = inst.name();
     let scalar = |op: Option<&Operand>| match op {
         Some(&Operand::Scalar { code, .. }) => Some(code),
@@ -27,12 +34,6 @@ fn within(sets: &mut Within, inst: &Inst) {
             up.insert(r);
             up
         })
-    };
-    let forget = |sets: &mut Within, r: u8| {
-        sets.remove(&r);
-        sets.values_mut().for_each(|up| {
-            up.remove(&r);
-        });
     };
     // Gives `d` the registers `up`, and itself to those already within `equals`.
     let define = |sets: &mut Within, d: u8, mut up: BTreeSet<u8>, equals: Option<u8>| {
@@ -46,8 +47,17 @@ fn within(sets: &mut Within, inst: &Inst) {
         }
         sets.insert(d, up);
     };
-    let written: Vec<u8> =
+    let mut written: Vec<u8> =
         inst.writes.iter().filter_map(|w| if let Reg::S(r) = w.0 { Some(r) } else { None }).collect();
+    if wave64 {
+        // A pair is kept at its low dword; a dword written alone ends the pair.
+        let whole: Vec<u8> = written.iter().copied().filter(|r| r & 1 == 0 && written.contains(&(r | 1))).collect();
+        for &r in written.iter().filter(|&&r| !whole.contains(&(r & !1))) {
+            forget(sets, r & !1);
+            forget(sets, r);
+        }
+        written = whole;
+    }
     let Fields::Sop { src, dst, .. } = &inst.fields else {
         for d in written {
             // (a compare's mask lies within EXEC, and `v_cmpx` only narrows EXEC)
@@ -65,7 +75,16 @@ fn within(sets: &mut Within, inst: &Inst) {
     };
     let (a, b) = (scalar(src.first()), scalar(src.get(1)));
     let d = scalar(dst.as_ref());
-    if let Some(op) = name.strip_suffix("_saveexec_b32") {
+    let width = if wave64 { "_b64" } else { "_b32" };
+    // (a wave64 `_b32` operation has half the lanes: what it writes is not a mask)
+    let name = match name.strip_suffix(width) {
+        Some(op) => op,
+        None => {
+            written.iter().for_each(|&w| forget(sets, w));
+            return;
+        }
+    };
+    if let Some(op) = name.strip_suffix("_saveexec") {
         let mut new = match op {
             "s_and" => &above(sets, a) | &above(sets, Some(EXEC)),
             "s_andn1" => above(sets, Some(EXEC)),
@@ -92,19 +111,19 @@ fn within(sets: &mut Within, inst: &Inst) {
             continue;
         }
         match name {
-            "s_mov_b32" => {
+            "s_mov" => {
                 let up = above(sets, a);
                 define(sets, w, up, a);
             }
-            "s_and_b32" => {
+            "s_and" => {
                 let up = &above(sets, a) | &above(sets, b);
                 define(sets, w, up, None);
             }
-            "s_andn2_b32" => {
+            "s_andn2" => {
                 let up = above(sets, a);
                 define(sets, w, up, None);
             }
-            "s_or_b32" => {
+            "s_or" => {
                 let up = &above(sets, a) & &above(sets, b);
                 let under: Vec<u8> = [a, b].into_iter().flatten().filter(|&x| x != w).collect();
                 define(sets, w, up, None);
@@ -120,6 +139,16 @@ fn within(sets: &mut Within, inst: &Inst) {
 /// The registers that hold every lane EXEC holds before instruction `(b, i)`, on every way
 /// there from the walk's entry `e`.
 fn holding_exec(p: &Program, w: &[bool], e: usize, (b, i): (usize, usize)) -> BTreeSet<u8> {
+    let mut at = within_blocks(p, w, e).swap_remove(b).unwrap_or_default();
+    for inst in &p.blocks[b].insts[..i] {
+        within(p.wave64, &mut at, inst);
+    }
+    at.remove(&EXEC).unwrap_or_default()
+}
+
+/// The mask containments on entry to each block of the walk, on every way there from its
+/// entry `e`; `None`: not reached.
+pub(super) fn within_blocks(p: &Program, w: &[bool], e: usize) -> Vec<Option<Within>> {
     let order = crate::ir::reverse_postorder(&p.blocks);
     // `None`: not reached yet (every relation).
     let mut out: Vec<Option<Within>> = vec![None; p.blocks.len()];
@@ -143,7 +172,7 @@ fn holding_exec(p: &Program, w: &[bool], e: usize, (b, i): (usize, usize)) -> BT
         for &k in order.iter().filter(|&&k| w[k]) {
             let Some(mut at) = entry(&out, k) else { continue };
             for inst in &p.blocks[k].insts {
-                within(&mut at, inst);
+                within(p.wave64, &mut at, inst);
             }
             if out[k].as_ref() != Some(&at) {
                 out[k] = Some(at);
@@ -151,11 +180,7 @@ fn holding_exec(p: &Program, w: &[bool], e: usize, (b, i): (usize, usize)) -> BT
             }
         }
     }
-    let mut at = entry(&out, b).unwrap_or_default();
-    for inst in &p.blocks[b].insts[..i] {
-        within(&mut at, inst);
-    }
-    at.remove(&EXEC).unwrap_or_default()
+    (0..p.blocks.len()).map(|k| entry(&out, k)).collect()
 }
 
 /// What is known of the lane: a VGPR's word, a scalar register's bit of this lane (0 or 1).
@@ -179,16 +204,35 @@ fn lane_word(known: &Known, op: &Operand) -> Option<u32> {
     }
 }
 
-/// This lane's bit of a mask operand.
-fn lane_bit(known: &Known, op: &Operand) -> Option<u32> {
+/// This lane's bit of a mask operand (in wave64 kept at the pair's low dword).
+fn lane_bit(wave64: bool, known: &Known, op: &Operand) -> Option<u32> {
     match *op {
         Operand::Scalar { code, .. } => known.get(&Reg::S(code)).copied(),
-        // (of a constant only all and none say the same for every lane)
+        // (of a constant only all and none say the same for every lane; a 32-bit literal
+        // of a 64-bit operand is not taken for all)
         _ => match word(op)? {
             0 => Some(0),
-            u32::MAX => Some(1),
+            u32::MAX if !wave64 || matches!(op, Operand::Const(_)) => Some(1),
             _ => None,
         },
+    }
+}
+
+/// Sets what `inst` leaves in its scalar registers: the lane's bit of the mask it writes.
+fn set_mask(wave64: bool, known: &mut Known, inst: &Inst, value: Option<u32>) {
+    for &(r, _) in &inst.writes {
+        match r {
+            Reg::S(c) if wave64 => {
+                // Both dwords written: the bit is the pair's; one alone ends the pair's.
+                let pair = inst.write(Reg::S(c ^ 1)).is_some();
+                set(known, r, value.filter(|_| pair && c & 1 == 0));
+                if !pair {
+                    set(known, Reg::S(c & !1), None);
+                }
+            }
+            Reg::S(_) => set(known, r, value),
+            _ => {}
+        }
     }
 }
 
@@ -235,7 +279,7 @@ fn not(a: Option<u32>) -> Option<u32> {
     a.map(|x| x ^ 1)
 }
 
-fn step(known: &mut Known, inst: &Inst) {
+fn step(wave64: bool, known: &mut Known, inst: &Inst) {
     let name = inst.name();
     let exec = Reg::S(EXEC);
     let live = known.get(&exec).copied();
@@ -251,9 +295,7 @@ fn step(known: &mut Known, inst: &Inst) {
             };
             // (a lane outside EXEC gets 0)
             let bit = and(live, bit);
-            for &(r, _) in &inst.writes {
-                set(known, r, bit);
-            }
+            set_mask(wave64, known, inst, bit);
         }
         Fields::Valu(v) => {
             let plain = v.abs == 0 && v.neg == 0 && v.opsel == 0 && !v.clamp && v.omod == 0 && v.sdwa.is_none() && v.dpp.is_none();
@@ -283,16 +325,19 @@ fn step(known: &mut Known, inst: &Inst) {
                             set(known, r, kept);
                         }
                     },
-                    // (a carry, or a lane read into a scalar register)
                     Reg::S(_) | Reg::Scc => set(known, r, None),
                 }
             }
+            // (a carry, or a lane read into a scalar register)
+            set_mask(wave64, known, inst, None);
         }
         Fields::Sop { src, .. } => {
-            let a = src.first().and_then(|o| lane_bit(known, o));
-            let b = src.get(1).and_then(|o| lane_bit(known, o));
-            let dst = inst.writes.iter().map(|w| w.0).filter(|&r| r != exec).collect::<Vec<_>>();
-            if let Some(op) = name.strip_suffix("_saveexec_b32") {
+            let width = if wave64 { "_b64" } else { "_b32" };
+            // (a wave64 `_b32` operation has half the lanes: nothing is known of its results)
+            let name = name.strip_suffix(width).unwrap_or("");
+            let a = src.first().and_then(|o| lane_bit(wave64, known, o));
+            let b = src.get(1).and_then(|o| lane_bit(wave64, known, o));
+            if let Some(op) = name.strip_suffix("_saveexec") {
                 let new = match op {
                     "s_and" => and(live, a),
                     "s_or" => or(live, a),
@@ -300,30 +345,39 @@ fn step(known: &mut Known, inst: &Inst) {
                     "s_andn2" => and(a, not(live)),
                     _ => None,
                 };
-                for r in dst {
-                    set(known, r, live);
+                set_mask(wave64, known, inst, live);
+                for &(r, _) in &inst.writes {
+                    if r == Reg::Scc {
+                        set(known, r, None);
+                    }
                 }
                 set(known, exec, new);
                 return;
             }
             let value = match name {
-                "s_mov_b32" => a,
-                "s_not_b32" => not(a),
-                "s_and_b32" => and(a, b),
-                "s_or_b32" => or(a, b),
-                "s_andn2_b32" => and(a, not(b)),
-                "s_xor_b32" => a.zip(b).map(|(a, b)| a ^ b),
+                "s_mov" => a,
+                "s_not" => not(a),
+                "s_and" => and(a, b),
+                "s_or" => or(a, b),
+                "s_andn2" => and(a, not(b)),
+                "s_xor" => a.zip(b).map(|(a, b)| a ^ b),
                 _ => None,
             };
             for &(r, _) in &inst.writes {
-                set(known, r, value.filter(|_| name != "s_cmp_lg_u32"));
+                if r == Reg::Scc {
+                    set(known, r, None);
+                }
             }
+            set_mask(wave64, known, inst, value);
         }
         _ => {
             for &(r, _) in &inst.writes {
                 match r {
                     Reg::V(_) if live == Some(0) => {}
                     _ => set(known, r, None),
+                }
+                if wave64 && let Reg::S(c) = r {
+                    set(known, Reg::S(c & !1), None);
                 }
             }
         }
@@ -362,7 +416,7 @@ fn goes_on(p: &Program, w: &[bool], (b, i): (usize, usize), known: Known, tests:
             if tests.contains(&inst.machine.offset) && known.get(&Reg::S(EXEC)) != Some(&0) {
                 return true;
             }
-            step(&mut known, inst);
+            step(p.wave64, &mut known, inst);
         }
         for s in successors(&p.blocks[b], &known) {
             if !w[s] {

@@ -15,6 +15,8 @@ pub(super) struct Range {
     pub(super) j: (usize, usize),
     /// The blocks holding body instructions (C's and J's among them).
     pub(super) blocks: Vec<bool>,
+    /// The compare that decides the commit (block, index).
+    pub(super) compare: (usize, usize),
 }
 
 impl Range {
@@ -132,7 +134,7 @@ pub(super) fn check_body(site: &Site, body: &Body, p: &Program, w: &[bool]) -> R
             }
         }
     }
-    let range = Range { c, j, blocks };
+    let mut range = Range { c, j, blocks, compare: (0, 0) };
     let r = &range;
     let insts = || {
         p.blocks.iter().enumerate().flat_map(move |(b, block)| {
@@ -161,7 +163,7 @@ pub(super) fn check_body(site: &Site, body: &Body, p: &Program, w: &[bool]) -> R
     if !insts().any(|i| i.write(Reg::V(body.decision)).is_some()) {
         return Err("body: it does not write its decision register".into());
     }
-    commit_check(body, p, &range)?;
+    range.compare = commit_check(body, p, &range)?;
     Ok(range)
 }
 
@@ -193,7 +195,7 @@ pub(super) fn across_lanes(inst: &Inst) -> bool {
 /// the candidate is on and the compare's kind give the values that commit, which must be the
 /// table's. The candidate's pointer is the one the edge into the body gives: neither the body
 /// nor the walk from J to the select writes it.
-pub(super) fn commit_check(body: &Body, p: &Program, range: &Range) -> Result<(), String> {
+pub(super) fn commit_check(body: &Body, p: &Program, range: &Range) -> Result<(usize, usize), String> {
     let Some(&(cand, _)) = body.candidates.iter().find(|c| c.1 == Meaning::Hit) else {
         return Err("commit: no candidate triangle pointer".into());
     };
@@ -208,7 +210,8 @@ pub(super) fn commit_check(body: &Body, p: &Program, range: &Range) -> Result<()
             select = Some((k, inst, v));
             break;
         }
-        if inst.write(Reg::V(cand)).is_some() || inst.write(Reg::S(EXEC)).is_some() {
+        let exec = inst.write(Reg::S(EXEC)).is_some() || p.wave64 && inst.write(Reg::S(EXEC + 1)).is_some();
+        if inst.write(Reg::V(cand)).is_some() || exec {
             return Err(format!("commit: J's block writes the candidate pointer or EXEC at {:#x} before its select", inst.machine.offset));
         }
     }
@@ -226,14 +229,7 @@ pub(super) fn commit_check(body: &Body, p: &Program, range: &Range) -> Result<()
         Some(&Operand::Scalar { code, .. }) => Reg::S(code),
         _ => Reg::S(crate::ir::VCC),
     };
-    let m = select.read(mask).ok_or("commit: the select's mask is not read")?;
-    let Some((cb, ci, cmp)) = p
-        .blocks
-        .iter()
-        .enumerate()
-        .flat_map(|(b, block)| block.insts.iter().enumerate().map(move |(i, inst)| (b, i, inst)))
-        .find(|(_, _, inst)| inst.writes.iter().any(|w| w.1 == m))
-    else {
+    let Some((cb, ci, cmp)) = mask_maker(p, select, mask) else {
         return Err(format!("commit: the mask of the select at {:#x} is not an instruction's", select.machine.offset));
     };
     let Fields::Valu(cv) = &cmp.fields else {
@@ -272,7 +268,23 @@ pub(super) fn commit_check(body: &Body, p: &Program, range: &Range) -> Result<()
     if commit != body.commit {
         return Err(format!("commit: the walk commits where the decision register is {commit:?}, the table says {:?}", body.commit));
     }
-    Ok(())
+    Ok((cb, ci))
+}
+
+/// The instruction that makes the lane mask `select` reads at `mask`: in wave64 the one
+/// that writes both dwords.
+pub(super) fn mask_maker<'a>(p: &'a Program, select: &Inst, mask: Reg) -> Option<(usize, usize, &'a Inst)> {
+    let low = select.read(mask)?;
+    let high = match (p.wave64, mask) {
+        (true, Reg::S(c)) => Some(select.read(Reg::S(c + 1))?),
+        _ => None,
+    };
+    p.blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(b, block)| block.insts.iter().enumerate().map(move |(i, inst)| (b, i, inst)))
+        .find(|(_, _, inst)| inst.writes.iter().any(|w| w.1 == low))
+        .filter(|(_, _, inst)| high.is_none_or(|h| inst.writes.iter().any(|w| w.1 == h)))
 }
 
 /// The body's instructions.
