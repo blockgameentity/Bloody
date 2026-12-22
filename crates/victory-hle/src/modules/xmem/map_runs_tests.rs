@@ -501,3 +501,6 @@ fn bench_alias_contended() {
     populate.join().unwrap();
     protect.join().unwrap();
 }
+
+#[path = "alias_review_tests.rs"]
+mod alias_review;
