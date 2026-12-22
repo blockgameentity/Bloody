@@ -10,9 +10,10 @@
 //!
 //! An atom is a lane's bit of one value. It says nothing of that value's next definition,
 //! so a condition that goes round a loop's back edge forgets the atoms born in the loop,
-//! and walk code (which the query replaces) forgets the atoms born in walks where the pass
-//! steps over it (`flow`'s `walk_step`): between such steps a candidate body's own masks,
-//! which are made from the walk's, keep their meaning.
+//! and a walk's code (which the query replaces) forgets the atoms born in that walk where the
+//! pass steps over it (`flow`'s `walk_step`): between such steps a candidate body's own
+//! masks, which are made from the walk's, keep their meaning, and so does a later walk's
+//! choice of lanes made from an earlier one's body.
 //! Forgetting takes a variable out existentially: the condition holds in at least the
 //! lanes it held in before. An atom no later instruction, join or branch speaks of is
 //! taken out too, which changes no answer and keeps the conditions small.
@@ -34,7 +35,8 @@ fn value_of(atom: Atom) -> Option<Value> {
 
 pub(super) struct Conditions {
     st: WaveMasks,
-    /// Values defined in any walk's blocks.
+    /// Per walk, the values its replaced code defines, and all of them together.
+    walks: Vec<HashSet<Value>>,
     walk: HashSet<Value>,
     /// Per loop header: the values defined in its natural loop.
     loops: HashMap<usize, HashSet<Value>>,
@@ -58,18 +60,15 @@ fn defined(p: &Program, b: usize) -> impl Iterator<Item = Value> {
 }
 
 impl Conditions {
-    /// `walks`: the blocks of each walk.
-    pub fn new(p: &Program, walks: &[&[bool]]) -> Result<Self, String> {
+    /// `walks`: what each walk's replaced code defines (a body's values are kept code's).
+    pub fn new(p: &Program, walks: Vec<HashSet<Value>>) -> Result<Self, String> {
         let st = wave_masks(p).map_err(|e| format!("lane conditions: {e}"))?;
         let order = ir::reverse_postorder(&p.blocks);
         let mut index = vec![usize::MAX; p.blocks.len()];
         for (i, &b) in order.iter().enumerate() {
             index[b] = i;
         }
-        let walk = (0..p.blocks.len())
-            .filter(|&b| walks.iter().any(|w| w[b]))
-            .flat_map(|b| defined(p, b))
-            .collect();
+        let walk = walks.iter().flatten().copied().collect();
         let mut members: HashMap<usize, HashSet<usize>> = HashMap::new();
         for &q in &order {
             for s in p.blocks[q].exit.successors() {
@@ -103,7 +102,7 @@ impl Conditions {
         let preds = p.blocks.iter().map(|b| b.preds.clone()).collect();
         let none = no_lane_sides(p);
         let exits = p.blocks.iter().map(|b| b.exit).collect();
-        Ok(Self { st, walk, loops, index, joins, none, preds, exits, live: Vec::new() })
+        Ok(Self { st, walks, walk, loops, index, joins, none, preds, exits, live: Vec::new() })
     }
 
     /// The lane's bit of a mask value.
@@ -135,7 +134,12 @@ impl Conditions {
     }
 
     pub fn without_walks(&mut self, c: Bool) -> Bool {
-        let walk = &self.walk;
+        self.without(c, None)
+    }
+
+    /// `c` without what walk `k` (`None`: any walk) says.
+    pub fn without(&mut self, c: Bool, k: Option<usize>) -> Bool {
+        let walk = k.map_or(&self.walk, |k| &self.walks[k]);
         let gone = |a| value_of(a).is_some_and(|v| walk.contains(&v));
         forget(&mut self.st.bools, c, &gone, &mut HashMap::new())
     }

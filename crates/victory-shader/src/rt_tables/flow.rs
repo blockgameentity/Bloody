@@ -8,14 +8,14 @@
 //! the committed status test, address arithmetic and the listed loads; a listed field
 //! load's unknown bits must be dropped by each use.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::body::{Range, constant};
 use super::lanes::{Conditions, per_lane};
 use super::types::{Field, Site};
 use super::walk::{block_at, inst_at, old_reads, reads_of, regs_of, status_test};
 use crate::gfx10::{Fields, Operand};
-use crate::ir::{self, EXEC, Inst, Program, Reg};
+use crate::ir::{self, EXEC, Inst, Program, Reg, Value};
 use crate::structure::Bool;
 
 /// One site with its walk blocks and body.
@@ -28,6 +28,19 @@ pub(super) struct Cut<'a> {
 impl Cut<'_> {
     fn in_body(&self, b: usize, i: usize) -> bool {
         self.body.as_ref().is_some_and(|r| r.contains(b, i))
+    }
+
+    /// What the walk's code outside its body defines: what the query takes away.
+    fn replaced_values(&self, p: &Program) -> HashSet<Value> {
+        let mut values = HashSet::new();
+        for (b, block) in p.blocks.iter().enumerate().filter(|(b, _)| self.walk[*b]) {
+            if !self.body.as_ref().is_some_and(|r| r.phis(b)) {
+                values.extend(block.phis.iter().map(|ph| ph.value));
+            }
+            let insts = block.insts.iter().enumerate().filter(|(i, _)| !self.in_body(b, *i));
+            values.extend(insts.flat_map(|(_, inst)| inst.writes.iter().map(|w| w.1)));
+        }
+        values
     }
 }
 
@@ -134,7 +147,7 @@ impl Flow<'_> {
         // What a body's conditions said of this walk's values is gone with them.
         for t in state.values_mut() {
             for lanes in t.values_mut() {
-                *lanes = self.lanes.without_walks(*lanes);
+                *lanes = self.lanes.without(*lanes, Some(k));
             }
         }
         let site = self.cuts[k].site;
@@ -354,7 +367,7 @@ impl Flow<'_> {
     }
 
     /// The lanes that enter `c`'s walk at block `e`: EXEC on each way in from outside it.
-    fn entering(&mut self, c: &Cut, e: usize) -> (Bool, bool) {
+    fn entering(&mut self, k: usize, c: &Cut, e: usize) -> (Bool, bool) {
         let p = self.p;
         let block = &p.blocks[e];
         let exec = |f: &mut Self, v| f.lanes.mask(v);
@@ -378,7 +391,7 @@ impl Flow<'_> {
                 lanes = m.unwrap_or(Bool::TRUE);
             }
         }
-        let free = self.lanes.without_walks(lanes);
+        let free = self.lanes.without(lanes, Some(k));
         exact &= free == lanes;
         (free, exact)
     }
@@ -434,8 +447,7 @@ fn listed(p: &Program, cuts: &[Cut]) -> Result<HashMap<usize, Listed>, String> {
 
 /// The check over the whole program.
 pub(super) fn check(p: &Program, cuts: &[Cut]) -> Result<(), String> {
-    let walks: Vec<&[bool]> = cuts.iter().map(|c| c.walk.as_slice()).collect();
-    let lanes = Conditions::new(p, &walks)?;
+    let lanes = Conditions::new(p, cuts.iter().map(|c| c.replaced_values(p)).collect())?;
     let mut flow = Flow {
         p,
         cuts,
@@ -445,9 +457,9 @@ pub(super) fn check(p: &Program, cuts: &[Cut]) -> Result<(), String> {
         lds_write_only: true,
         walk_vgprs: BTreeSet::new(),
     };
-    for c in cuts {
+    for (k, c) in cuts.iter().enumerate() {
         let e = block_at(p, c.site.entry).ok_or("no block at E")?;
-        let entry = flow.entering(c, e);
+        let entry = flow.entering(k, c, e);
         flow.entry.push(entry);
     }
     let entries: Vec<(&[bool], Bool)> = cuts.iter().zip(&flow.entry).map(|(c, e)| (c.walk.as_slice(), e.0)).collect();
