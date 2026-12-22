@@ -836,7 +836,6 @@ impl Stream {
                 crate::bisect::enabled(c, i) && !ranged.as_ref().is_some_and(|r| r.drops(i))
             })
         });
-        let mut elided: Vec<crate::command::Barrier>;
 
         let flush_copies = |commands: &CommandBuffer<'_>,
                             run: &mut Vec<&crate::copy_memory::MemoryCopy>,
@@ -914,6 +913,7 @@ impl Stream {
                         &mut open,
                         &mut pending,
                         coalesce,
+                        Vec::new(),
                     );
                     if rect {
                         crate::target_layout::record_clear_area(commands, *image, *format, *value, area, &open);
@@ -954,26 +954,14 @@ impl Stream {
                 flush_copies(commands, &mut run, &mut pending, &mut dirty);
             }
             if let Command::Barrier(barriers) = command {
-                crate::barrier_census::title(crate::barrier_census::Fate::Seen);
-                if ranged.as_ref().is_some_and(|r| r.drops(command_index)) {
-                    crate::barrier_census::title(crate::barrier_census::Fate::Ranges);
+                use crate::title_barrier::{kept, narrowed};
+                let Some(barriers) = kept(command_index, barriers, ranged.as_ref(), elide.as_ref()) else {
                     continue;
-                }
-                let barriers = match elide.as_ref() {
-                    Some(plan) if !plan.dropped.is_empty() => {
-                        elided = plan.filter(command_index, barriers);
-                        crate::frame_graph::elide::note_dropped(barriers.len() - elided.len());
-                        &elided[..]
-                    }
-                    _ => &barriers[..],
                 };
-                if barriers.is_empty() {
-                    crate::barrier_census::title(crate::barrier_census::Fate::Elided);
-                    continue;
-                }
-                clamp.note_barriers(barriers);
+                clamp.note_barriers(&barriers);
                 if commands.pass_is_open() {
                     if last_begin.is_some() {
+                        crate::title_barrier::note_pass_end(&barriers);
                         commands.end_rendering();
                         crate::barrier_census::pass_closed(crate::barrier_census::Close::Barrier);
                         pending.push(commands, open.close_barriers(), coalesce);
@@ -985,19 +973,7 @@ impl Stream {
                         continue;
                     }
                 }
-                let narrowed = crate::stream_opt::narrow_barriers(
-                    barriers,
-                    &mut dirty,
-                    &self.commands,
-                    command_index,
-                    false,
-                );
-                clamp.note_recorded(&narrowed);
-                crate::barrier_census::title(if narrowed.is_empty() {
-                    crate::barrier_census::Fate::Narrowed
-                } else {
-                    crate::barrier_census::Fate::Recorded
-                });
+                let narrowed = narrowed(&self.commands, command_index, &barriers, &mut dirty, &mut clamp);
                 pending.push(commands, narrowed, coalesce);
                 continue;
             }
@@ -1080,6 +1056,21 @@ impl Stream {
                 }
                 flush_copies(commands, &mut run, &mut pending, &mut dirty);
                 let pass_cmp = pass_depth_compare(&self.commands, command_index);
+                // Title barriers in front of the first draw go before the pass (`title_barrier`).
+                let early = crate::title_barrier::before_draws(&self.commands, command_index, |i| clamp.starts_batch(i));
+                let mut front = Vec::new();
+                for &index in &early {
+                    use crate::title_barrier::{kept, narrowed};
+                    let Command::Barrier(barriers) = &self.commands[index] else { continue };
+                    if let Some(barriers) = kept(index, barriers, ranged.as_ref(), elide.as_ref()) {
+                        clamp.note_barriers(&barriers);
+                        let narrowed = narrowed(&self.commands, index, &barriers, &mut dirty, &mut clamp);
+                        if front.is_empty() {
+                            front.push(crate::title_barrier::empty_close_order(command));
+                        }
+                        crate::stream_opt::coalesce_barriers(&mut front, narrowed);
+                    }
+                }
                 skipped_clears = record_begin_target(
                     command,
                     commands,
@@ -1091,7 +1082,9 @@ impl Stream {
                     &mut open,
                     &mut pending,
                     coalesce,
+                    front,
                 );
+                crate::title_barrier::merge_skips(&mut skipped_clears, &early);
                 skip_cursor = 0;
                 last_begin = Some(command);
                 // The title's viewport and scissor outlive a change of target
@@ -1163,6 +1156,7 @@ impl Stream {
                     &mut open,
                     &mut pending,
                     coalesce,
+                    Vec::new(),
                 );
                 commands.set_stencil_reference(stencil_reference);
                 for again in [last_viewport, last_scissor, last_bind, last_sets]
@@ -1220,15 +1214,8 @@ impl Stream {
                     last_cbind = (*pipeline != vk::Pipeline::null()).then_some(command);
                     clamp.note_compute_bind(*pipeline);
                 }
-                Command::PushConstants {
-                    stages,
-                    offset: at,
-                    ..
-                } if stages.contains(vk::ShaderStageFlags::COMPUTE) => {
-                    last_cpush.retain(|c| {
-                        !matches!(c, Command::PushConstants { offset, .. } if offset == at)
-                    });
-                    last_cpush.push(command);
+                Command::PushConstants { stages, .. } if stages.contains(vk::ShaderStageFlags::COMPUTE) => {
+                    crate::indirect_clamp::keep_push(&mut last_cpush, command);
                 }
                 _ => {}
             }
@@ -1490,6 +1477,10 @@ impl Stream {
                         true,
                     )
                     .skipped_indices;
+                    // As the replay: barriers recorded before the pass do not end it.
+                    let batch = |i| clamp_plan.batch_at(i).is_some();
+                    skipped_clears.extend_from_slice(&crate::title_barrier::before_draws(&self.commands, command_index, batch));
+                    skipped_clears.sort_unstable();
                     skip_cursor = 0;
                     open_begin(command, &mut open, &mut seed, snapshot);
                     last_begin = Some(command);
@@ -1598,6 +1589,8 @@ pub(crate) fn record_begin_target(
     open: &mut crate::target_layout::OpenPass,
     pending: &mut crate::stream_opt::PendingBarriers,
     coalesce: bool,
+    // Title barriers recorded after the attachment transitions, before the pass begins.
+    front: Vec<crate::command::Barrier>,
 ) -> Vec<usize> {
     let Command::BeginTarget {
         color,
@@ -1655,6 +1648,10 @@ pub(crate) fn record_begin_target(
     }
     pending.push(commands, barriers, coalesce);
     pending.flush(commands);
+    if !front.is_empty() {
+        pending.push(commands, front, coalesce);
+        pending.flush(commands);
+    }
     for (image, _, _) in color {
         crate::target_layout::set_writer(
             *image,
@@ -1796,6 +1793,7 @@ impl Command {
                     &mut open,
                     &mut pending,
                     false,
+                    Vec::new(),
                 );
             }
             Command::BindPipeline {

@@ -11,6 +11,7 @@ use super::tests::{compute_module_with, count};
 use super::typed_format::{self, FORMAT_HIGH_SHIFT, FORMAT_LOW_SHIFT};
 
 mod branch;
+mod census;
 mod pin;
 mod pre_format;
 mod r8_load;

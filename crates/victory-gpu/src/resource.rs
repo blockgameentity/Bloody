@@ -344,6 +344,8 @@ pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> u64 {
 #[cfg(test)]
 pub(crate) use import_cache::ROOT_FAST;
 mod overlay;
+#[path = "resource/title_stamp.rs"]
+pub(crate) mod title_stamp;
 #[path = "resource/import_heal.rs"]
 mod import_heal;
 pub(crate) use snapshot::{ImportRange, import_ranges, imported_spans, read_mirror};
@@ -1368,6 +1370,7 @@ fn register_import(
                 held.insert(end, old_h);
             }
         }
+        title_stamp::changing(base..end);
         all.insert(base..end, (buffer, device, 0));
         if let Some((sr, sv)) = suffix {
             all.insert(sr, sv);
@@ -1421,6 +1424,7 @@ pub(crate) fn drop_windows_of_buffer(buffer: u64) -> Vec<(u64, u64)> {
         let mut all = IMPORTS.write();
         let ranges: Vec<_> = all.iter().filter(|(_, v)| v.0 == buffer).map(|(r, _)| r.clone()).collect();
         for r in ranges {
+            title_stamp::changing(r.clone());
             all.remove(r.clone());
             gone.push((r.start, r.end));
         }
@@ -3506,6 +3510,23 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// What [`crate::list::map_readback`] asks of a resource before copying it back.
+pub(crate) fn shape(this: This) -> Option<crate::list::map_readback::Shape> {
+    if this.is_null() {
+        return None;
+    }
+    let d = &resource(this).desc;
+    Some(crate::list::map_readback::Shape {
+        dimension: d.dimension,
+        width: d.width,
+        height: d.height,
+        layers: d.depth_or_array_size,
+        mips: d.mip_levels,
+        samples: d.sample_count,
+        format: d.format,
+    })
+}
+
 /// Whether resource `this` lies in memory the title mapped itself (made at
 /// an address): the only resource memory that can be unmapped while the
 /// resource lives. A committed resource's memory and a heap's are ours,
@@ -3821,6 +3842,9 @@ extern "win64" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mu
     // (`target::refresh_mapped`), since no call says when the title writes it.
     if resource(this).desc.dimension != BUFFER {
         crate::target::note_mapped(this as usize);
+        if let Some(shape) = shape(this) {
+            crate::list::map_readback::note_map(this, shape);
+        }
     }
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
@@ -4113,6 +4137,7 @@ pub(crate) fn import_windows() -> Vec<(u64, u64, u64)> {
 /// heap (`buffer`, `device` address of `va`, `into` = offset of `va` in the
 /// buffer). Descriptors stamped from the old window are restamped.
 pub(crate) fn devmem_publish(va: u64, len: u64, buffer: u64, device: u64, into: u64) {
+    title_stamp::window(va, len, true);
     if window_keeps_held() {
         // A window cut into a host import leaves its head and/or tail in the table, and the memory they name must stay
         // keyed at each surviving start (`overlay::insert`), or a remap that retires only the head frees memory the tail
@@ -4138,6 +4163,7 @@ pub(crate) fn devmem_publish(va: u64, len: u64, buffer: u64, device: u64, into: 
 /// `window_restore` keeps the cut recorded at creation (capturing again would record the displaced state and replace the
 /// good one, and a later retract would restore the host import that displaced the window).
 pub(crate) fn devmem_republish(va: u64, len: u64, buffer: u64, device: u64, into: u64) {
+    title_stamp::window(va, len, true);
     if window_keeps_held() {
         let orphans = {
             let mut all = IMPORTS.write();
@@ -4167,6 +4193,7 @@ fn window_keeps_held() -> bool {
 /// A caller that holds a lock a table reader may need (a shadow's gate: the reader can be parked on that gate
 /// while holding the table, and a queued writer also holds every new reader back) must not wait for good.
 pub(crate) fn devmem_retract_for(va: u64, len: u64, limit: std::time::Duration) -> bool {
+    title_stamp::window(va, len, false);
     let done = if let Some(mut all) = IMPORTS.try_write_for(limit) {
         overlay::remove(&mut all, va, va + len);
         true
@@ -4181,6 +4208,7 @@ pub(crate) fn devmem_retract_for(va: u64, len: u64, limit: std::time::Duration) 
 }
 
 pub(crate) fn devmem_retract(va: u64, len: u64, may_wait: bool) {
+    title_stamp::window(va, len, false);
     if may_wait {
         overlay::remove(&mut IMPORTS.write(), va, va + len);
     } else if let Some(mut all) = IMPORTS.try_write() {

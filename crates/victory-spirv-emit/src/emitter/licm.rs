@@ -481,32 +481,38 @@ fn round(spirv: &[u8], roles: &Roles, vars: bool) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(spirv.len());
     out.extend_from_slice(&spirv[..20]);
     let mut refused = false;
-    let mut put = |out: &mut Vec<u8>, i: &Instruction<'_>| {
-        out.extend_from_slice(&(i.word_count() << 16 | i.op).to_le_bytes());
-        let ops = super::licm_dedup::rewritten(i, &subst).unwrap_or_else(|| {
-            refused = true;
-            i.operands().to_vec()
-        });
+    let mut put = |out: &mut Vec<u8>, i: &Instruction<'_>, in_body: bool| {
+        use super::licm_dedup::Emit;
+        let ops = match super::licm_dedup::emit(i, &subst, in_body) {
+            Emit::Words(ops) => ops,
+            Emit::Drop => return,
+            Emit::Refused => {
+                refused = true;
+                i.operands().to_vec()
+            }
+        };
+        out.extend_from_slice(&((ops.len() as u32 + 1) << 16 | i.op).to_le_bytes());
         for w in ops {
             out.extend_from_slice(&w.to_le_bytes());
         }
     };
     for (idx, i) in all.iter().enumerate() {
-        if idx > start && idx < stop {
+        let in_body = idx > start && idx < stop;
+        if in_body {
             let k = idx - start - 1;
             if let Some(list) = inserts.get(&k) {
                 let mut sorted = list.clone();
                 sorted.sort_unstable();
                 sorted.dedup();
                 for m in sorted {
-                    put(&mut out, &body[m]);
+                    put(&mut out, &body[m], true);
                 }
             }
             if moved.contains(&k) {
                 continue;
             }
         }
-        put(&mut out, i);
+        put(&mut out, i, in_body);
     }
     (!refused).then_some(out)
 }

@@ -44,6 +44,7 @@ const OWN: &[&str] = &[
     "pipeline_binary.hits",
     "pipeline_binary.bytes_read",
     "pipeline_binary.import_us",
+    "pipeline_binary.shared_reused_bytes",
     "store_prefetch.imported",
     "pagecache.drop_bytes",
     "cgroup.current_kb",

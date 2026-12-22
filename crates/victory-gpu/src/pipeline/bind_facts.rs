@@ -87,6 +87,9 @@ pub(crate) mod tests;
 pub(crate) static FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 fn enabled() -> bool {
+    if let Some(on) = victory_core::ab::live::get(victory_core::ab::live::Live::BindFacts) {
+        return on;
+    }
     #[cfg(test)]
     match FORCE.load(std::sync::atomic::Ordering::Relaxed) {
         1 => return true,

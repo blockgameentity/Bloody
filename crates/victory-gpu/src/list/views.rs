@@ -76,12 +76,15 @@ pub(crate) extern "win64" fn vertex_buffers(
     views: *const VertexView,
 ) {
     crate::probe!("vertex_buffers");
-    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_OTHER);
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_OTHER_VERTEX_BUFFERS);
     if views.is_null() || count == 0 {
         return;
     }
     // SAFETY: the title passes `count` views.
     let views = unsafe { std::slice::from_raw_parts(views, count as usize) };
+    if crate::list::defer::take(this, || crate::list::defer::Op::VertexBuffers { start, views: views.into() }) {
+        return;
+    }
     // A bind names a handful of buffers (D3D12 allows 16).
     let mut buffers: smallvec::SmallVec<[(victory_vulkan::stream::handles::Buffer, u64); 4]> =
         smallvec::SmallVec::with_capacity(views.len());
@@ -243,8 +246,12 @@ pub(crate) extern "win64" fn vertex_buffers(
 
 /// `IASetIndexBuffer`, translated the same way.
 pub(crate) extern "win64" fn index_buffer(this: This, view: *const IndexView) {
+    // SAFETY: the title passes a view or null.
+    if crate::list::defer::take(this, || crate::list::defer::Op::IndexBuffer(unsafe { view.as_ref() }.copied())) {
+        return;
+    }
     crate::probe!("index_buffer");
-    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_OTHER);
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_OTHER_INDEX_BUFFER);
     // SAFETY: the title passes a view or null.
     let Some(view) = (unsafe { view.as_ref() }) else {
         return;

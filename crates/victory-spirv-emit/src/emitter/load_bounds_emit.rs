@@ -138,6 +138,7 @@ impl<'a> Emitter<'a> {
         let shift = b.constant_u64(32);
         let hi_shifted = b.shift_left(u64_, hi64, shift);
         let dev_addr = b.bitwise_or(u64_, lo64, hi_shifted);
+        let dev_addr = self.title_address(b, dev_addr);
         let untagged = self.untagged_base(b, base, table_off, table_u64);
         let addr = b.select(u64_, is_view, dev_addr, untagged);
         let has_stride = b.inotequal(bool_, stamped, zero32);

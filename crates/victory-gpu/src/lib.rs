@@ -90,6 +90,8 @@ mod args_log;
 mod taint;
 mod compute_phase;
 mod compute_hooks;
+/// In-run paired A/B (`victory-soak --ab-variants` / `--ab-switches`).
+mod ab;
 mod placement;
 mod placement_np;
 mod placement_defer;
@@ -120,6 +122,7 @@ pub mod pipeline;
 // Not gated: nothing in it calls host D3D12, which is the point of it.
 pub mod record;
 mod framecap;
+mod free_hooks;
 mod table_watch;
 pub(crate) mod desc_trace;
 pub mod framereplay;

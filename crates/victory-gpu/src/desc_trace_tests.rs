@@ -83,16 +83,11 @@ fn recording_a_stamp_is_cheaper_than_the_sip_map_it_replaced() {
     let _serial = crate::test_serial::lock();
     let _t = Trace::on();
     let s = Slots::new(4096);
-    let n = 400_000usize;
+    // The best of many short rounds, the two shapes taking turns: a preempted round says nothing.
+    let (rounds, n) = (40, 10_000usize);
     for i in 0..4096 {
         note_stamp(s.at(i), "full");
     }
-    let t = Instant::now();
-    for i in 0..n {
-        note_stamp(s.at(i % 4096), "memo");
-    }
-    let new_ns = t.elapsed().as_nanos() as f64 / n as f64;
-
     // The old shape: std HashMap (SipHash), Vec per slot, a DefaultHasher thread number per call.
     let old: Mutex<std::collections::HashMap<u64, Vec<Ev>>> = Mutex::new(std::collections::HashMap::new());
     let old_thread = || {
@@ -101,19 +96,27 @@ fn recording_a_stamp_is_cheaper_than_the_sip_map_it_replaced() {
         std::thread::current().id().hash(&mut h);
         h.finish() & 0xffff
     };
-    let t = Instant::now();
-    for i in 0..n {
-        let slot = s.at(i % 4096);
-        let ev = Ev { what: What::Stamp("memo", 0, 0), frame: 0, thread: old_thread() };
-        let mut g = old.lock();
-        let v = g.entry(slot).or_default();
-        v.retain(|e| !matches!(e.what, What::Stamp(..)));
-        if v.len() >= KEEP {
-            v.remove(0);
+    let (mut new_ns, mut old_ns) = (f64::MAX, f64::MAX);
+    for _ in 0..rounds {
+        let t = Instant::now();
+        for i in 0..n {
+            note_stamp(s.at(i % 4096), "memo");
         }
-        v.push(ev);
+        new_ns = new_ns.min(t.elapsed().as_nanos() as f64 / n as f64);
+        let t = Instant::now();
+        for i in 0..n {
+            let slot = s.at(i % 4096);
+            let ev = Ev { what: What::Stamp("memo", 0, 0), frame: 0, thread: old_thread() };
+            let mut g = old.lock();
+            let v = g.entry(slot).or_default();
+            v.retain(|e| !matches!(e.what, What::Stamp(..)));
+            if v.len() >= KEEP {
+                v.remove(0);
+            }
+            v.push(ev);
+        }
+        old_ns = old_ns.min(t.elapsed().as_nanos() as f64 / n as f64);
     }
-    let old_ns = t.elapsed().as_nanos() as f64 / n as f64;
     eprintln!("desc_trace stamp record: {new_ns:.0} ns/stamp (was {old_ns:.0} ns/stamp)");
     assert!(new_ns <= old_ns * 1.2, "{new_ns} vs {old_ns}");
 }

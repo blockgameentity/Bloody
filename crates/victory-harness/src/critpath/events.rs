@@ -34,7 +34,7 @@ pub fn lines(trace: &Trace, thread: &str, from: &str, to: &str) -> Vec<String> {
                 Kind::Span if e.flags & span_flags::APPORTION != 0 => format!("burst {} calls={} busy={:.2}ms", fam(e.b), e.c, e.d as f64 / 1e6),
                 Kind::Span => format!("span {} x={} cpu={:.2}ms runnable={:.2}ms", fam(e.b), site(u64::from(e.x)), e.e as f64 / 1e6, e.f as f64 / 1e6),
                 Kind::Wait => format!("wait flags={:#x} site={} handle={:#x} signal={} waker={}", e.flags, site(e.d), e.b, e.c, if e.x == u32::MAX { "-".to_owned() } else { e.x.to_string() }),
-                Kind::Spin => format!("spin site={} calls={}", site(u64::from(e.x)), e.d),
+                Kind::Spin => format!("spin site={} calls={} addr={:#x} target={:#x}", site(u64::from(e.x)), e.d, e.b, e.c),
                 other => format!("{other:?} a={:#x} b={:#x} c={:#x} d={:#x}", e.a, e.b, e.c, e.d),
             };
             out.push(format!("{}#{} t={:.3}ms +{:.3}ms {what}", th.name, th.tid, begin as f64 / 1e6, dur as f64 / 1e6));

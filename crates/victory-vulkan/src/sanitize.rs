@@ -479,6 +479,7 @@ pub fn open(device: &crate::device::Device) -> Result<(), String> {
     if let Err(e) = crate::tex_feedback::open(device, table.header_ptr()) {
         tracing::warn!(%e, "VICTORY_TEX_FEEDBACK: no bitmap");
     }
+    crate::title_pages_open::open(device, table.header_ptr());
     TABLE_ADDRESS.store(address, std::sync::atomic::Ordering::Release);
     *held = Some(table);
     crate::stats::pointer_table_published(built.len());

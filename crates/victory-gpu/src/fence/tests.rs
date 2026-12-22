@@ -87,23 +87,49 @@ fn a_blocking_fence_wait_wakes_in_microseconds_and_not_in_a_poll_tick() {
     let mut f = std::ptr::null();
     assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
     let addr = f as usize;
-    let mut lat = Vec::new();
-    for round in 1..=500u64 {
+    // What a wake costs here: a plain condvar, measured in the same rounds. On a loaded machine the
+    // scheduler alone takes hundreds of microseconds; a poll tick comes on top of that.
+    static PLAIN: (parking_lot::Mutex<u64>, parking_lot::Condvar) = (parking_lot::Mutex::new(0), parking_lot::Condvar::new());
+    let wake = |wait: Box<dyn FnOnce() + Send>, signal: &dyn Fn()| {
         let waiter = std::thread::spawn(move || {
-            let f = addr as This;
-            let wait = slot::<extern "win64" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48);
-            wait(f, round, std::ptr::null_mut());
+            wait();
             Instant::now()
         });
         std::thread::sleep(Duration::from_micros(300));
         let at = Instant::now();
-        set(f, round);
-        let woke = waiter.join().unwrap();
-        lat.push(woke.saturating_duration_since(at));
+        signal();
+        waiter.join().unwrap().saturating_duration_since(at)
+    };
+    let (mut lat, mut plain) = (Vec::new(), Vec::new());
+    for round in 1..=500u64 {
+        lat.push(wake(
+            Box::new(move || {
+                let f = addr as This;
+                let wait = slot::<extern "win64" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48);
+                wait(f, round, std::ptr::null_mut());
+            }),
+            &|| set(f, round),
+        ));
+        plain.push(wake(
+            Box::new(move || {
+                let mut value = PLAIN.0.lock();
+                while *value < round {
+                    PLAIN.1.wait(&mut value);
+                }
+            }),
+            &|| {
+                *PLAIN.0.lock() = round;
+                PLAIN.1.notify_all();
+            },
+        ));
     }
-    lat.sort();
-    let median = lat[lat.len() / 2];
-    assert!(median < Duration::from_micros(300), "median wake {median:?}");
+    // The fastest tenth: a poll tick delays every wake, a busy scheduler only some of them.
+    let low = |mut v: Vec<Duration>| {
+        v.sort();
+        v[v.len() / 10]
+    };
+    let (fence, plain) = (low(lat), low(plain));
+    assert!(fence < plain + Duration::from_micros(150), "10th percentile wake {fence:?}, a plain condvar's {plain:?}");
 }
 
 /// `SetEventOnCompletion` counts the events it must wait for (value not reached) apart from the

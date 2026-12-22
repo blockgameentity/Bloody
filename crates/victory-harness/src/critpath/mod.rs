@@ -16,6 +16,7 @@ mod fault;
 mod mmap;
 mod model;
 mod render;
+mod rows;
 mod spins;
 mod split;
 mod stall;
@@ -26,7 +27,7 @@ mod walk;
 pub use mmap::{Holders, Row as HolderRow};
 pub use model::Model;
 pub use spins::SpinWho;
-pub use walk::{FramePath, Walker};
+pub use walk::{Cat, FramePath, Walker};
 
 /// What to analyze.
 #[derive(Default, Debug, Clone)]

@@ -55,6 +55,27 @@ impl Sched {
     }
 }
 
+/// Busy work until this thread has *run* for `ms`. The tests assert on CPU time, and on a loaded machine a
+/// spin of `ms` of wall time gets a fraction of that.
+#[cfg(test)]
+pub(crate) fn spin_cpu(ms: u64) {
+    let wall = std::time::Instant::now();
+    let start = thread_sched();
+    loop {
+        let ran = match (start, thread_sched()) {
+            (Some(a), Some(b)) => a.since(b).cpu_ns,
+            _ => wall.elapsed().as_nanos() as u64,
+        };
+        if ran >= ms * 1_000_000 {
+            return;
+        }
+        assert!(wall.elapsed().as_secs() < 60, "no {ms} ms of CPU in a minute");
+        for i in 0..1000u32 {
+            std::hint::black_box(i);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,12 +91,8 @@ mod tests {
     #[test]
     fn busy_work_moves_the_cpu_counter() {
         let Some(a) = thread_sched() else { return };
-        let t = std::time::Instant::now();
-        let mut x = 0u64;
-        while t.elapsed() < std::time::Duration::from_millis(20) {
-            x = x.wrapping_add(std::hint::black_box(1));
-        }
+        spin_cpu(20);
         let b = thread_sched().unwrap();
-        assert!(a.since(b).cpu_ns >= 5_000_000, "{x} {:?}", a.since(b));
+        assert!(a.since(b).cpu_ns >= 5_000_000, "{:?}", a.since(b));
     }
 }

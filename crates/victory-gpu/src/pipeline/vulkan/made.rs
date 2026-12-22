@@ -336,17 +336,18 @@ mod tests {
         let slot = Arc::new(Slot::default());
         slot.started.store(true, Ordering::Release);
         let worker_slot = Arc::clone(&slot);
+        let (started, starts) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let complete = worker_slot.completion();
             worker_slot.set_running(true);
+            started.send(std::time::Instant::now()).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(60));
             drop(complete);
         });
-        let at = std::time::Instant::now();
-        // Give the worker its start, then wait with a grace-sized queue wait.
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        // Wait for the worker's start: a loaded machine may schedule it after the grace is over.
+        let at: std::time::Instant = starts.recv().unwrap();
         slot.wait_for_mode(std::time::Duration::from_millis(500), false);
-        assert!(at.elapsed() >= std::time::Duration::from_millis(55), "waited to the end: {:?}", at.elapsed());
+        assert!(at.elapsed() >= std::time::Duration::from_millis(60), "waited to the end: {:?}", at.elapsed());
         assert!(*slot.done.lock());
         worker.join().unwrap();
     }

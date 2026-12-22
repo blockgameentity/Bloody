@@ -1,4 +1,7 @@
-//! The slots of a stamped root table that a refill left as they were (`VICTORY_TABLE_SLOT_SKIP`, on; `=0` = old).
+//! The slots of a stamped root table that a refill left as they were (`VICTORY_TABLE_SLOT_SKIP=1`; off by default).
+//!
+//! Off since 2026-12-22: in the runs w220..w232 it applied to 20-70k tables of ~7.4M misses and left ~10-30k of
+//! ~60M slot visits alone, while every miss of a hooked table paid its digests (an xxh3 per slot, a `Vec`, a mutex).
 //!
 //! `w116`: 1.79M root tables published in 70 s, ~11.6 `stamp_slot` calls each (20.8M), 76 % of the job threads'
 //! `table_stamp` time spent in memo hits (~1 us each, cache misses) and not in whole stamps. The title writes its
@@ -37,7 +40,7 @@ pub(super) fn enabled() -> bool {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_TABLE_SLOT_SKIP").is_some_and(|v| v == "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_SLOT_SKIP").is_some_and(|v| v == "1"))
 }
 
 #[derive(Default)]

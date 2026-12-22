@@ -77,6 +77,9 @@ pub(super) extern "win64" fn draw(
     first: u32,
     first_instance: u32,
 ) {
+    if super::defer::take(this, || super::defer::Op::Draw { vertices, instances, first, first_instance }) {
+        return;
+    }
     // Counted here as the host path counts it: this is the draw the
     // console sent, and it is in the stream. Counting it only where a
     // host draws it made `draws=0` on this target read as "the title
@@ -108,6 +111,9 @@ pub(super) extern "win64" fn draw_indexed(
     base: i32,
     first_instance: u32,
 ) {
+    if super::defer::take(this, || super::defer::Op::DrawIndexed { indices, instances, first, base, first_instance }) {
+        return;
+    }
     crate::probe!("draw_indexed");
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_DRAW);
     count_draw();
@@ -134,11 +140,17 @@ pub(super) extern "win64" fn draw_indexed(
     record_call::draw_indexed(this, indices, instances, first, base, first_instance);
 }
 pub(super) extern "win64" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+    if super::defer::take(this, || super::defer::Op::Dispatch(x, y, z)) {
+        return;
+    }
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_DISPATCH);
     count_dispatch();
     record_call::dispatch(this, x, y, z);
 }
 pub(super) extern "win64" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+    if super::defer::take(this, || super::defer::Op::DispatchMesh(x, y, z)) {
+        return;
+    }
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_DRAW);
     count_draw();
     record_call::draw_mesh_tasks(this, x, y, z);
@@ -150,6 +162,9 @@ pub(super) extern "win64" fn dispatch_mesh_x(
     indirect: u64,
     _payload: u64,
 ) {
+    if super::defer::take(this, || super::defer::Op::DispatchMeshX { x, flags: _flags, indirect, payload: _payload }) {
+        return;
+    }
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_DRAW);
     count_draw();
     if indirect != 0 {
@@ -162,6 +177,10 @@ pub(super) extern "win64" fn dispatch_mesh_x(
 /// reads. Dynamic state (`crate::pipeline::dynamic`); null is D3D12's default,
 /// all ones.
 pub(super) extern "win64" fn blend_factor(this: This, factor: *const [f32; 4]) {
+    // SAFETY: the title passes four floats or null.
+    if super::defer::take(this, || super::defer::Op::BlendFactor(unsafe { factor.as_ref() }.copied())) {
+        return;
+    }
     // SAFETY: the title passes four floats or null.
     let factor = unsafe { factor.as_ref() }.copied();
     let changed = crate::pipeline::draw_state::edit(this, |d| {
@@ -197,12 +216,15 @@ pub(super) fn flush_roots(this: This, compute: bool) {
 
 /// Inline 32-bit root constants (`Set*Root32BitConstant(s)`), recorded and
 /// published lazily before the next draw/dispatch into slots `64..128`.
-fn root_constants(this: This, compute: bool, slot: u32, offset: u32, values: &[u32]) {
+pub(super) fn root_constants(this: This, compute: bool, slot: u32, offset: u32, values: &[u32]) {
+    if super::defer::take(this, || super::defer::Op::Constants { compute, slot, offset, values: values.into() }) {
+        return;
+    }
     if values.is_empty() {
         return;
     }
     crate::probe!("root_constants");
-    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_OTHER);
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_OTHER_ROOT_CONSTANTS);
     super::roots::set_constants_for(this, compute, slot, offset, values);
 }
 
@@ -250,7 +272,8 @@ pub(super) use super::ignored_state as graphics_table;
 pub(super) use super::ignored_state as graphics_view;
 /// `SetDescriptorHeaps`: the view heap is the base of what a bindless shader
 /// indexes ([`super::heap_roots`]).
-pub(super) extern "win64" fn heaps(_: This, count: u32, heaps: *const This) {
+pub(super) extern "win64" fn heaps(this: This, count: u32, heaps: *const This) {
+    super::defer::drain(this);
     if heaps.is_null() || count == 0 || count > 2 {
         return;
     }
@@ -262,10 +285,16 @@ pub(super) extern "win64" fn heaps(_: This, count: u32, heaps: *const This) {
 /// bind point's root arguments when the signature handle actually changes
 /// (per D3D12/D3D12X, re-binding the same signature preserves inline constants).
 pub(super) extern "win64" fn compute_root_signature(this: This, sig: This) {
+    if super::defer::take(this, || super::defer::Op::RootSignature { compute: true, signature: sig }) {
+        return;
+    }
     super::roots::set_root_signature(this, true, sig);
 }
 
 pub(super) extern "win64" fn graphics_root_signature(this: This, sig: This) {
+    if super::defer::take(this, || super::defer::Op::RootSignature { compute: false, signature: sig }) {
+        return;
+    }
     super::roots::set_root_signature(this, false, sig);
 }
 
@@ -277,9 +306,12 @@ pub(super) extern "win64" fn graphics_root_signature(this: This, sig: This) {
 /// block is code's to write, and this title needs it written: its vertex
 /// pipeline declares no vertex attributes at all (measured, `attributes=[]`),
 /// so its positions come out of the root arguments rather than a vertex buffer.
-fn root(this: This, compute: bool, slot: u32, address: u64, is_table: bool, uav: bool) {
+pub(super) fn root(this: This, compute: bool, slot: u32, address: u64, is_table: bool, uav: bool) {
+    if super::defer::take(this, || super::defer::Op::Root { compute, slot, address, is_table, uav }) {
+        return;
+    }
     crate::probe!("root");
-    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_OTHER);
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_OTHER_ROOT_ARGUMENT);
     if uav && address >= 0x10000 && (crate::phys::vram_tiles::written::tracking() || crate::phys::vram_tiles_wait::ledger_on()) {
         let len = crate::resource::readable_end(address)
             .map_or(4096, |e| e.saturating_sub(address).min(16 << 20).max(1));
@@ -382,8 +414,9 @@ pub(super) extern "win64" fn targets(
     one_range: i32,
     depth: *const u64,
 ) {
+    super::defer::drain(this);
     crate::probe!("targets");
-    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_OTHER);
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_OTHER_RENDER_TARGETS);
     saw_targets(count);
     let Some(queue) = crate::record::shared() else {
         return;
@@ -544,6 +577,9 @@ pub(super) extern "win64" fn targets(
 /// `OMSetStencilRef`: the reference the pipelines that test the stencil
 /// compare with (Scaleform's mask level), recorded where the title set it.
 pub(super) extern "win64" fn stencil_ref(this: This, reference: u32) {
+    if super::defer::take(this, || super::defer::Op::StencilRef(reference)) {
+        return;
+    }
     if let Some(mut list) = super::vulkan(this) {
         list.stream_mut().push(victory_vulkan::stream::Command::SetStencilReference(reference));
     }
@@ -557,8 +593,11 @@ pub(super) use super::ignored_state as depth_bounds;
 /// in force here -- the one made for the new primitive (a rectangle list gets
 /// its completing geometry stage, a strip its strip).
 pub(super) extern "win64" fn topology(this: This, topology: u32) {
+    if super::defer::take(this, || super::defer::Op::Topology(topology)) {
+        return;
+    }
     crate::probe!("topology");
-    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_OTHER);
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_OTHER_TOPOLOGY);
     use std::sync::atomic::{AtomicU64, Ordering};
     static SAID: AtomicU64 = AtomicU64::new(0);
     let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
@@ -610,6 +649,9 @@ pub(super) extern "win64" fn viewports(this: This, count: u32, views: *const [f3
     }
     // SAFETY: the title passes `count` viewports.
     let all = unsafe { std::slice::from_raw_parts(views, count as usize) };
+    if super::defer::take(this, || super::defer::Op::Viewports(all.into())) {
+        return;
+    }
     {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -637,6 +679,9 @@ pub(super) extern "win64" fn scissors(this: This, count: u32, rects: *const [i32
     }
     // SAFETY: the title passes `count` rectangles.
     let first = unsafe { *rects };
+    if super::defer::take(this, || super::defer::Op::Scissor(first)) {
+        return;
+    }
     if let Some(mut list) = super::vulkan(this) {
         list.stream_mut().push(victory_vulkan::stream::Command::SetScissor(vec![
             victory_vulkan::stream::handles::scissor(first),

@@ -394,20 +394,33 @@ fn readers(mode: &str) {
             said.push("wait_timeout=ok".to_owned());
 
             // `Sleep` is the frame boundary's job: 16 ms of the title's time
-            // is neither waited for nor made to pass.
-            let before = titled_ns();
-            let real = std::time::Instant::now();
-            Sleep(STEP_MS as u32);
-            let after = titled_ns();
+            // is neither waited for nor made to pass. A measurement says so
+            // only while the clock stays locked: 100 ms without a present (a
+            // loaded machine) frees it, so each attempt follows a present and
+            // one with a break in it, or preempted, is taken again.
+            let mut attempts = 0;
+            let (took, advanced) = loop {
+                victory_core::frame_clock::note_present();
+                let breaks = victory_core::frame_clock::breaks();
+                let before = titled_ns();
+                let real = std::time::Instant::now();
+                Sleep(STEP_MS as u32);
+                let advanced = titled_ns() - before;
+                let took = real.elapsed();
+                attempts += 1;
+                let kept = victory_core::frame_clock::breaks() == breaks
+                    && took < std::time::Duration::from_millis(50);
+                if kept || attempts == 20 {
+                    break (took, advanced);
+                }
+            };
             assert!(
-                real.elapsed() < std::time::Duration::from_millis(50),
-                "Sleep(16) with the frame clock on took {:?}",
-                real.elapsed()
+                took < std::time::Duration::from_millis(50),
+                "Sleep(16) with the frame clock on took {took:?}"
             );
             assert!(
-                after - before < STEP_MS * 1_000_000,
-                "Sleep advances nothing of the title's time: {}",
-                after - before
+                advanced < STEP_MS * 1_000_000,
+                "Sleep advances nothing of the title's time: {advanced}"
             );
             said.push("sleep=idle".to_owned());
             wall("locked");
@@ -428,21 +441,18 @@ fn readers(mode: &str) {
                 "QPC moves with a real Sleep(5): {moved} ns"
             );
             // `GetTickCount64` and a message's `time` are that same clock in ms.
-            let monotonic_ms = monotonic().as_millis() as u64;
-            let tick_count = GetTickCount64();
-            assert!(
-                tick_count.abs_diff(monotonic_ms) <= 5,
-                "GetTickCount64 {tick_count} against {monotonic_ms} ms"
-            );
-            let message = u64::from(crate::linux::user32::tick());
-            assert!(
-                message.abs_diff(monotonic_ms) <= 5,
-                "a message's time {message} against {monotonic_ms} ms"
-            );
-            assert!(
-                titled_ns().abs_diff(monotonic().as_nanos() as u64) < 1_000_000,
-                "the shared reading is the host's clock when the switch is unset"
-            );
+            // Each reading lies between two of the host's: a margin instead fails when the thread is preempted.
+            let ms = || monotonic().as_millis() as u64;
+            let ns = || monotonic().as_nanos() as u64;
+            for (name, read, clock) in [
+                ("GetTickCount64", &GetTickCount64 as &dyn Fn() -> u64, &ms as &dyn Fn() -> u64),
+                ("a message's time", &|| u64::from(crate::linux::user32::tick()), &ms),
+                // The shared reading is the host's clock when the switch is unset.
+                ("titled_ns", &titled_ns, &ns),
+            ] {
+                let (low, read, high) = (clock(), read(), clock());
+                assert!((low..=high).contains(&read), "{name} {read} outside {low}..={high}");
+            }
             // A present moves nothing, and a real 5 ms ends a 1 ms deadline.
             let deadline = Deadline::after(1);
             victory_core::frame_clock::note_present();

@@ -27,6 +27,7 @@
 
 mod export;
 mod import;
+mod share;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -103,6 +104,8 @@ pub(crate) struct Shared {
     driver: Driver,
     api: ash::khr::pipeline_binary::Device,
     stats: Stats,
+    /// Large binaries kept for every create (`VICTORY_BINARY_SHARE=1`, [`share`]).
+    shelf: Option<share::Shelf<vk::PipelineBinaryKHR>>,
 }
 
 impl Shared {
@@ -138,7 +141,41 @@ impl Shared {
             root = %store.root().display(), driver = %driver.to_hex(), files, mib = bytes >> 20, dropped,
             "pipeline binary store (VICTORY_PIPELINE_STORE=binary): no VkPipelineCache is loaded"
         );
-        Ok(Shared { store, driver, api, stats: Stats::default() })
+        let shelf = share::wanted().then(share::Shelf::default);
+        Ok(Shared { store, driver, api, stats: Stats::default(), shelf })
+    }
+
+    /// The same store with shared binaries on or off (tests; a run uses `VICTORY_BINARY_SHARE`).
+    #[cfg(test)]
+    pub(crate) fn sharing(mut self, on: bool) -> Shared {
+        self.destroy_shelf();
+        self.shelf = on.then(share::Shelf::default);
+        self
+    }
+
+    /// Destroys the kept binary objects. The device that made them must still be alive.
+    fn destroy_shelf(&self) {
+        let Some(shelf) = &self.shelf else { return };
+        for handle in shelf.take() {
+            // SAFETY: made by `vkCreatePipelineBinariesKHR` on this device, held only by the shelf, and
+            // every create that borrowed it has returned.
+            unsafe { (self.api.fp().destroy_pipeline_binary_khr)(self.api.device(), handle, std::ptr::null()) };
+        }
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.destroy_shelf();
+    }
+}
+
+/// What the process's store keeps on `device`, destroyed: called before `vkDestroyDevice`.
+pub(crate) fn release_shared(device: vk::Device) {
+    if let Some(Some(shared)) = SHARED.get()
+        && shared.api.device() == device
+    {
+        shared.destroy_shelf();
     }
 }
 
@@ -220,9 +257,11 @@ fn shared(device: &Device) -> Option<&'static Shared> {
 }
 
 /// `pipeline_binary.*` counters for `counters-*.json` (zeros when off).
-pub fn counts() -> [(&'static str, u64); 15] {
+pub fn counts() -> [(&'static str, u64); 18] {
     let s = SHARED.get().and_then(Option::as_ref).map(|s| &s.stats);
     let n = |f: fn(&Stats) -> &AtomicU64| s.map_or(0, |s| f(s).load(Relaxed));
+    let (held, reused, reused_bytes) =
+        SHARED.get().and_then(Option::as_ref).and_then(|s| s.shelf.as_ref()).map_or((0, 0, 0), share::Shelf::counts);
     [
         ("active", u64::from(s.is_some())),
         ("hits", n(|s| &s.hits)),
@@ -239,6 +278,9 @@ pub fn counts() -> [(&'static str, u64); 15] {
         ("bytes_written", n(|s| &s.bytes_written)),
         ("import_us", n(|s| &s.import_us)),
         ("capture_us", n(|s| &s.capture_us)),
+        ("shared_held", held),
+        ("shared_reused", reused),
+        ("shared_reused_bytes", reused_bytes),
     ]
 }
 

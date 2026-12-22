@@ -72,10 +72,15 @@ const KEYED: &[&str] = &[
     "VICTORY_MESH_OUTPUT_STRICT",
     "VICTORY_BVH_FENCES",
     "VICTORY_BVH_BOUNDS",
+    // `0`: an `idxen` access through a built root `V#` steps by its own size, not the stride (`built_stride.rs`).
+    "VICTORY_BUILT_STRIDE",
+    // `0`: `v_cndmask_b32` on a constant SGPR mask tests the word, not the lane's bit (`literal_mask.rs`).
+    "VICTORY_LITERAL_MASK",
     // Keyed by the node test's answer (`victory_shader::bvh_miss::key_value`), which the builder
     // switches decide while it is unset.
     "VICTORY_BVH_MISS",
     "VICTORY_BVH_NODE_TEST",
+    "VICTORY_BVH_LOAD4",
     "VICTORY_NAN_SCRUB",
     "VICTORY_MEMORY_NEAR",
     "VICTORY_MESH_LINK",
@@ -101,6 +106,8 @@ const KEYED: &[&str] = &[
     "VICTORY_PTR_PAGEDIR",
     "VICTORY_VIEW_BOUNDED_LOADS",
     "VICTORY_VIEW_DIRECT",
+    // `1`: stamped title addresses are translated through the host page table (`emitter/title_addr.rs`).
+    "VICTORY_TITLE_ADDR",
     "VICTORY_SOFFSET_RANGE",
     "VICTORY_BOUNDS_ROOT",
     // `1`: a by-slot descriptor resolve checks its table slot against the table's reach, one hoistable call per slot (`emitter/table_reach.rs`).
@@ -123,6 +130,7 @@ const KEYED: &[&str] = &[
     "VICTORY_LICM_REGS",
     // `0`: every in-loop resolve site is priced and hoisted on its own (`emitter/licm_dedup.rs`).
     "VICTORY_LICM_DEDUP",
+    "VICTORY_LICM_LITERALS",
     // `<n>`: a resolve class whose in-loop sites weigh less than `n` stays in the loop (`emitter/licm_budget.rs`).
     "VICTORY_LICM_MIN_SITES",
     // `1`: the register cap of the hoist also counts the register-file variables live into a loop (`emitter/licm_vars.rs`).
@@ -208,6 +216,7 @@ const KEYED: &[&str] = &[
     "VICTORY_TYPED_BRANCH",
     // `0`: a typed access keeps its converting body at the site instead of one helper call (`emitter/typed_format_outline.rs`).
     "VICTORY_TYPED_OUTLINE",
+    "VICTORY_TYPED_ALIGN_CALLEE",
     "VICTORY_TYPED_HOIST",
     "VICTORY_TYPED_UNSWITCH",
     "VICTORY_TYPED_UNSWITCH_MAX",
@@ -254,7 +263,7 @@ const KEYED: &[&str] = &[
     // `0`: `v_med3_f32` with a NaN operand is the plain median, not `v_min3_f32` (`trans.rs`).
     // `0`: `v_interp_p2_f16` writes a full f32 instead of a half in op_sel[3]'s half (`interp.rs`).
     "VICTORY_INTERP_F16",
-    "VICTORY_GATHER", "VICTORY_INFNAN_PRESERVE", "VICTORY_GATHER_LEVEL", "VICTORY_CS_SAMPLE_GRAD", "VICTORY_A16_BIAS", "VICTORY_CUBE_FACE_COORD", "VICTORY_SAMPLE_C_PCF", "VICTORY_PCF_SHARED_TAIL", "VICTORY_FOLD_CONST_BRANCHES", "VICTORY_COMPARE_MASK",
+    "VICTORY_GATHER", "VICTORY_INFNAN_PRESERVE", "VICTORY_GATHER_LEVEL", "VICTORY_CS_SAMPLE_GRAD", "VICTORY_A16_BIAS", "VICTORY_CUBE_FACE_COORD", "VICTORY_SAMPLE_C_PCF", "VICTORY_SHARP_ALU", "VICTORY_POINT_SNAP", "VICTORY_PCF_SHARED_TAIL", "VICTORY_FOLD_CONST_BRANCHES", "VICTORY_COMPARE_MASK",
     // `0`: a primitive-ordered pixel program (DB_SHADER_CONTROL bit 16) is not wrapped in the fragment shader interlock
     // (`emitter/interlock.rs`); the device bit itself is the `-il` folder suffix (`form_suffix`).
     "VICTORY_INTERLOCK",

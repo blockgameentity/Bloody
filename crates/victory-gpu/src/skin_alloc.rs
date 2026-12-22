@@ -10,12 +10,17 @@
 //!
 //! A frame capture can only show this after the fact (its memory is read at the present), so this
 //! reads the title's own descriptors and constants when the dispatch is recorded. Log lines:
-//! `skin alloc` (first 24) and `skin alloc overlap` (first 60, then every 256th), with the
-//! presents and records between the two dispatches; counters `skin_alloc.{dispatches,unread,
-//! overlaps,overlaps_same_frame}`.
+//! `skin alloc` (first 24); counters `skin_alloc.{dispatches,unread,unread_draws}`. The yes/no
+//! answer is `crate::skin_order`'s `skin verdict` line.
+//!
+//! `VICTORY_SKIN_ALLOC=overlap` also searches the last 4096 ranges for one each new range meets
+//! (`skin alloc overlap`, counters `skin_alloc.overlaps*`). It is off with `=1`: the search is the
+//! one costly part, and an overlap is not evidence of a clobber (the title records the next frame's
+//! skinning before this one's present).
 //!
 //! `VICTORY_SKIN_ALLOC_HASHES=<hash,...>` replaces the default program list.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -32,7 +37,7 @@ const KEEP: usize = 4096;
 fn hashes() -> Option<&'static HashSet<String>> {
     static SET: OnceLock<Option<HashSet<String>>> = OnceLock::new();
     SET.get_or_init(|| {
-        if !std::env::var("VICTORY_SKIN_ALLOC").is_ok_and(|v| v.trim() == "1") {
+        if !std::env::var("VICTORY_SKIN_ALLOC").is_ok_and(|v| matches!(v.trim(), "1" | "overlap")) {
             return None;
         }
         crate::counters::register_provider(fields);
@@ -81,10 +86,16 @@ struct Range {
 
 static RANGES: Mutex<VecDeque<Range>> = Mutex::new(VecDeque::new());
 
+fn overlaps_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SKIN_ALLOC").is_ok_and(|v| v.trim() == "overlap"))
+}
+
 /// A title present.
 pub(crate) fn on_present() {
     if hashes().is_some() {
         PRESENTS.fetch_add(1, Relaxed);
+        crate::skin_order::tick(UNREAD.load(Relaxed) + UNREAD_DRAWS.load(Relaxed));
     }
 }
 
@@ -201,7 +212,8 @@ pub(crate) fn on_dispatch(list: usize) {
         tracing::info!(seq, hash, buffer, job = format_args!("{job:#010x}"), count, start = format_args!("{start:#x}"), end = format_args!("{end:#x}"), "skin alloc");
     }
     let mut ranges = RANGES.lock();
-    for r in ranges.iter().rev() {
+    let searched = if overlaps_wanted() { ranges.len() } else { 0 };
+    for r in ranges.iter().rev().take(searched) {
         if r.buffer == buffer && r.start < end && start < r.end {
             let n = OVERLAPS.fetch_add(1, Relaxed) + 1;
             let same = r.present == present;
@@ -263,12 +275,27 @@ pub(crate) fn dispatched(list: usize) -> Option<(Writer, u64)> {
     Some((writer_of(start)?, start))
 }
 
+/// Whether the title named `hash` a `*PreSkin*` program. Kept per thread: this runs on every draw.
+fn is_preskin(hash: &str) -> bool {
+    thread_local!(static SEEN: RefCell<HashMap<String, bool>> = RefCell::default());
+    if let Some(known) = SEEN.with_borrow(|m| m.get(hash).copied()) {
+        return known;
+    }
+    let label = victory_shaders::names::label(hash);
+    let yes = label.contains("PreSkin");
+    // A bare hash may be the name table not loaded yet: ask again.
+    if label.len() > hash.len() {
+        SEEN.with_borrow_mut(|m| m.insert(hash.to_owned(), yes));
+    }
+    yes
+}
+
 /// The allocation (title address) a pre-skinned ped draw reads; `None` for another draw,
 /// `Some(None)` when its record could not be read.
 pub(crate) fn allocation_of(this: crate::object::This) -> Option<Option<u64>> {
     let state = crate::pipeline::draw_state::snapshot(this);
     let (_, shaders) = state.bind.as_ref()?;
-    if !shaders.iter().any(|s| victory_shaders::names::label(s.hash()).contains("PreSkin")) {
+    if !shaders.iter().any(|s| is_preskin(s.hash())) {
         return None;
     }
     let params = crate::list::roots::parameters_in(this, false);

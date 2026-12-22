@@ -14,6 +14,7 @@
 //!   ends (two `pread`s of an open descriptor): what a lock-wait span, a submit stage and every exact stage timer cost;
 //! - `burst`: the same as a burst member (two clock reads, one burst update, an event per burst);
 //! - `hook`: a list-record hook guard around a trivial call (two clock reads, a burst update);
+//! - `hook + 4 parts`: the same cut four times (`record_part`: one clock read each) with five burst updates at the end;
 //! - `poll`: a `GetCompletedValue` whose answer changed;
 //! - `hle call`: `hle_begin` + `hle_end` around one import call (the loader's trampoline adds its own spill and call on
 //!   top of this; measure that by comparing a traced and an untraced boot, not here): aggregated into the thread's run
@@ -24,7 +25,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use victory_core::critpath::event::{Event, FAM_RECORD_DRAW, Kind};
+use victory_core::critpath::event::{Event, FAM_PIPELINE_BOOKS, FAM_PIPELINE_KEY, FAM_PIPELINE_ROOTS, FAM_PIPELINE_STATE, FAM_RECORD_DRAW, FAM_RECORD_PIPELINE, Kind};
 use victory_core::critpath::ring::Ring;
 use victory_core::critpath::{self, StageMode, Stamp};
 
@@ -68,6 +69,12 @@ fn rows(state: &str) {
     per_call("record hook guard", || {
         let _g = critpath::record_hook(FAM_RECORD_DRAW);
         black_box(1);
+    });
+    per_call("record hook guard + 4 parts", || {
+        let _g = critpath::record_hook(FAM_RECORD_PIPELINE);
+        for part in [FAM_PIPELINE_BOOKS, FAM_PIPELINE_KEY, FAM_PIPELINE_STATE, FAM_PIPELINE_ROOTS] {
+            critpath::record_part(black_box(part));
+        }
     });
     let fam = critpath::hle_family("hle.bench.dll!Call");
     // An image covering the sites below, so each new site is a table entry of its own.

@@ -47,6 +47,9 @@ pub(super) struct SimHooks {
 }
 
 impl Hooks for SimHooks {
+    fn image_write(&mut self, coord: [u32; 2], texel: [u32; 4]) {
+        super::wg_images::translated(coord, texel);
+    }
     fn storage(&mut self, _set: u32, _binding: u32) -> Option<Vec<u64>> {
         Some(self.block.clone())
     }
@@ -248,6 +251,9 @@ pub(super) fn setup(program: &NativeProgram, p: &ir::Program, io: &io::Io, seed:
                 *slot = *slot & !(0xffff_ffffu64 << (32 * (k % 2))) | u64::from(word) << (32 * (k % 2));
             }
         }
+    }
+    if victory_shader::spill::is_spilled(program) {
+        super::spill_table::lay_spilled_table(program, &mut wave);
     }
     Ok(Setup { wave, block, windows, lane, group, local, pointers })
 }

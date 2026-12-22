@@ -147,7 +147,7 @@ impl Emitter<'_> {
         // and atomic updates promise Aligned 4. Move the prefix into the
         // field offset after indexing, preserving the view's exclusive end.
         let saved = self.view_bound;
-        let aligned = self.align_typed_view(b, a);
+        let aligned = if super::typed_format_outline::align_in_callee() { Access { ..*a } } else { self.align_typed_view(b, a) };
         let result = self.typed_access(b, inst, &aligned, code);
         self.view_bound = saved;
         result?;
@@ -163,7 +163,7 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    fn align_typed_view(&mut self, b: &mut Builder, a: &Access) -> Access {
+    pub(super) fn align_typed_view(&mut self, b: &mut Builder, a: &Access) -> Access {
         let (u32_, bool_) = (self.types.u32_, self.types.bool_);
         let u64_ = b.int(64, false);
         let lo = b.uconvert(u32_, a.base_u64);

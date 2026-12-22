@@ -507,7 +507,12 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
         }
     } else {
         let word6 = if tex_slot != 0 { tex_slot } else { buf_stride };
-        if !write_words(slot_addr, dev_addr, byte_size, word6) {
+        // `VICTORY_TITLE_ADDR`: a buffer view's address word may be its title address.
+        let addr_word = match target_host {
+            Some(host) if tex_slot == 0 && !matches!(words[2] >> 30, 1 | 2) => crate::resource::title_stamp::word(host, dev_addr, u64::from(byte_size)),
+            _ => dev_addr,
+        };
+        if !write_words(slot_addr, addr_word, byte_size, word6) {
             // The seal is gone: the title's data lies over `+12..+32`. b13's
             // 34,615 "did not survive" warnings were these refused writes read back.
             REFUSED_UNSEALED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
