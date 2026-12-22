@@ -78,4 +78,36 @@ impl Device {
             )
         }
     }
+
+    /// A mapped heap in *cached* system memory with a device address: for words a shader writes
+    /// rarely and the CPU reads often, where reading [`Class::Upload`] (uncached memory across the
+    /// bus) costs about a microsecond a word. Its [`Heap`] behaves as an upload heap.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::heap`].
+    pub unsafe fn heap_cached_addressed(&self, bytes: u64) -> Result<Heap, String> {
+        // SAFETY: the device is live, which `&self` guarantees.
+        let properties = unsafe {
+            self.instance()
+                .get_physical_device_memory_properties(self.physical())
+        };
+        let want = Class::Readback.properties();
+        let Some(index) = memory_type(u32::MAX, &properties.memory_types, want) else {
+            return Err(format!("no memory type has {want:?}"));
+        };
+        let shared = self.compute_sharing_families();
+        // SAFETY: a host-visible, coherent type from the adapter's table (what mapping needs; the
+        // class only decides mapping and addressing), freed by the caller before the device goes.
+        unsafe {
+            Heap::new_shared(
+                self.device(),
+                index,
+                Class::Upload,
+                bytes,
+                self.extensions.buffer_device_address,
+                shared.as_ref().map(|f| f.as_slice()),
+            )
+        }
+    }
 }

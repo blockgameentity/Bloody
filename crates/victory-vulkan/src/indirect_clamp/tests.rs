@@ -222,19 +222,41 @@ fn a_count_word_is_clamped_to_max_count_and_records_past_it_are_untouched() {
     assert_eq!(out[3], [4, 4, 4]);
 }
 
-fn tools(args: &[&str], words: &[u32]) -> Option<bool> {
-    let path = std::env::temp_dir().join(format!("victory-clamp-{}.spv", std::process::id()));
+/// `spirv-val`'s verdict on `words` (`name` keeps the temporary files of tests apart); `None` when
+/// the tool is not on the path.
+pub(super) fn spirv_val(words: &[u32], name: &str) -> Option<bool> {
+    let path = std::env::temp_dir().join(format!("victory-clamp-{name}-{}.spv", std::process::id()));
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     std::fs::write(&path, bytes).ok()?;
-    let out = Process::new("spirv-val").args(args).arg(&path).output().ok();
+    let out = Process::new("spirv-val").args(["--target-env", "vulkan1.2"]).arg(&path).output().ok();
     let _ = std::fs::remove_file(path);
     out.map(|o| o.status.success())
+}
+
+/// `glsl` compiled for Vulkan 1.2; `None` when `glslangValidator` is not on the path.
+pub(super) fn compiled(glsl: &str, name: &str) -> Option<Vec<u32>> {
+    let dir = std::env::temp_dir();
+    let src = dir.join(format!("victory-clamp-{name}-{}.comp", std::process::id()));
+    let out = dir.join(format!("victory-clamp-{name}-{}-b.spv", std::process::id()));
+    std::fs::write(&src, glsl).unwrap();
+    let ran = Process::new("glslangValidator")
+        .args(["-V", "--target-env", "vulkan1.2"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&out)
+        .output();
+    let Ok(ran) = ran else { return None };
+    assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stdout));
+    let bytes = std::fs::read(&out).unwrap();
+    let _ = std::fs::remove_file(src);
+    let _ = std::fs::remove_file(out);
+    Some(bytes.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
 }
 
 #[test]
 fn the_shader_passes_spirv_val() {
     // Skips when spirv-val is not on the path.
-    if let Some(ok) = tools(&["--target-env", "vulkan1.2"], SPIRV) {
+    if let Some(ok) = spirv_val(SPIRV, "group") {
         assert!(ok, "spirv-val rejected the clamp shader");
     }
     assert_eq!(SPIRV[0], 0x0723_0203);
@@ -242,23 +264,9 @@ fn the_shader_passes_spirv_val() {
 
 #[test]
 fn the_embedded_module_is_the_glsl() {
-    let dir = std::env::temp_dir();
-    let src = dir.join(format!("victory-clamp-{}.comp", std::process::id()));
-    let out = dir.join(format!("victory-clamp-{}-b.spv", std::process::id()));
-    std::fs::write(&src, GLSL).unwrap();
-    let ran = Process::new("glslangValidator")
-        .args(["-V", "--target-env", "vulkan1.2"])
-        .arg(&src)
-        .arg("-o")
-        .arg(&out)
-        .output();
-    let Ok(ran) = ran else { return };
-    assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stdout));
-    let bytes = std::fs::read(&out).unwrap();
-    let _ = std::fs::remove_file(src);
-    let _ = std::fs::remove_file(out);
-    let words: Vec<u32> = bytes.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-    assert_eq!(words, SPIRV, "shader.rs is stale: rebuild SPIRV from GLSL");
+    if let Some(words) = compiled(GLSL, "group") {
+        assert_eq!(words, SPIRV, "shader.rs is stale: rebuild SPIRV from GLSL");
+    }
 }
 
 fn buf(n: u64) -> vk::Buffer {
