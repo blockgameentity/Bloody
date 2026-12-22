@@ -157,7 +157,14 @@ mod tests {
         let early = crate::run::poll_exit(&mut child).unwrap();
         drop(release_tx);
         tracer.join().unwrap();
-        let status = child.wait().unwrap();
+        // Not `wait`: the thread is joined before the kernel has detached it, so the stop can still be there.
+        let status = loop {
+            if let Some(status) = crate::run::poll_exit(&mut child).unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "the child never exited");
+            std::thread::sleep(Duration::from_millis(10));
+        };
         assert!(early.is_none(), "a ptrace stop was taken for the exit: {early:?}");
         assert!(status.success(), "{status:?}");
     }
