@@ -228,7 +228,10 @@ pub(super) fn restamp_buffer_slot(slot_addr: u64, heap_index: Option<usize>) -> 
     }
     #[cfg(target_arch = "x86_64")]
     let dev_addr = match crate::dxr_view::slot_value(slot_addr, &view) {
-        Some(top) => top,
+        Some(top) => {
+            byte_size = crate::dxr_view::slot_size(top, byte_size);
+            top
+        }
         None => dev_addr,
     };
     if crate::descriptor::record_at(slot_addr) != Some(words) {

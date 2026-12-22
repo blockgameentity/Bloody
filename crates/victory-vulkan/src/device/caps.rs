@@ -335,6 +335,7 @@ impl CapsMask {
             caps.extras.device_fault_khr = false;
         }
         caps.ray_tracing = caps.ray_tracing.hide(self);
+        caps.extras.ray_query &= caps.ray_tracing.ray_query;
         caps
     }
 }

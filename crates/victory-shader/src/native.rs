@@ -177,10 +177,19 @@ pub struct NativeProgram {
 }
 
 impl NativeProgram {
+    /// The walks of this program replaced by ray queries, under
+    /// `VICTORY_BVH_RAY_QUERY` on a device that has them.
+    pub fn ray_query_cut(&self) -> Option<std::sync::Arc<crate::rt_sites::cut::Cut>> {
+        crate::rt_sites::cut::wanted(self)
+    }
+
     /// The code with each render target's export patched for its full
     /// 32-bit format, so exports carry the shader's values unconverted (as
     /// the console does at pipeline creation for that format).
     pub fn patched_code(&self) -> Vec<u8> {
+        if let Some(cut) = self.ray_query_cut() {
+            return cut.code.clone();
+        }
         let mut code = self.code.clone();
         // Per-program code replacements (`code_patch`), keyed by the code as stored.
         crate::code_patch::apply(&mut code);

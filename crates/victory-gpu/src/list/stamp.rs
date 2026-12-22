@@ -367,6 +367,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
     let dev_addr = match crate::dxr_view::slot_value(slot_addr, &view) {
         Some(top) => {
             memo.refuse();
+            byte_size = crate::dxr_view::slot_size(top, byte_size);
             top
         }
         None => dev_addr,

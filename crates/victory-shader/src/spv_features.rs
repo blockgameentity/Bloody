@@ -33,6 +33,9 @@ pub mod support {
     pub const MIN_LOD: u32 = 1 << 4;
     /// Physical storage buffers accept byte and halfword writes.
     pub const NARROW_STORES: u32 = 1 << 5;
+    /// `VK_KHR_ray_query` with `VK_KHR_acceleration_structure`; counted only
+    /// under `VICTORY_BVH_RAY_QUERY`, so without it no cache key changes.
+    pub const RAY_QUERY: u32 = 1 << 6;
     /// Set whenever a backend stated the support ("stated: nothing" differs from "never stated").
     pub const STATED: u32 = 1 << 31;
     /// RTX 4090, device features (`vulkaninfo`, 2026-12-16): everything.
@@ -74,6 +77,7 @@ pub fn features() -> u32 {
         bits => bits,
     });
     let raw = if off("VICTORY_TYPED_STORE_NARROW") { raw & !support::NARROW_STORES } else { raw };
+    let raw = if crate::emit::bvh_ray_query() { raw } else { raw & !support::RAY_QUERY };
     mask(raw, off("VICTORY_MAX_RECONV"), off("VICTORY_QUAD_CONTROL"), off("VICTORY_COMPUTE_DERIV"))
 }
 

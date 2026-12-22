@@ -36,3 +36,9 @@ fn slots_are_noted_once_per_title_address_and_bounded() {
     assert_eq!(kept.last(), Some(&(0x10_0000 + 32 * 99)), "the newest are kept");
     assert!(slots_of(title + 2).is_empty());
 }
+
+#[test]
+fn only_a_slot_with_a_structure_carries_the_mark() {
+    assert_eq!(slot_size(0x1_2345_6700, 0), victory_shader::rt_sites::cut::STRUCTURE_MARK);
+    assert_eq!(slot_size(0, 64), 64);
+}

@@ -26,6 +26,8 @@ mod live;
 mod matcher;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use super::{Meaning, SiteFlags};
 use crate::native::NativeProgram;
@@ -34,6 +36,43 @@ use crate::native::NativeProgram;
 /// view (no buffer view is that close to 4 GiB): its +16 is then the device
 /// address of a host acceleration structure.
 pub const STRUCTURE_MARK: u32 = 0xFFFF_AC51;
+
+/// Walks cut into queries and walks left as the title has them, over the
+/// programs translated in this process.
+pub static WIRED: AtomicU64 = AtomicU64::new(0);
+pub static REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// The cut a translation of `native` uses: only under `VICTORY_BVH_RAY_QUERY`,
+/// for a device with ray queries, and only where at least one walk matched.
+/// A module made without it has every walk as the title has it, which misses
+/// for a host structure: the fallback of a device without the feature.
+pub fn wanted(native: &NativeProgram) -> Option<Arc<Cut>> {
+    if !crate::emit::bvh_ray_query() || crate::spv_features::features() & crate::spv_features::support::RAY_QUERY == 0 {
+        return None;
+    }
+    static MADE: [OnceLock<Option<Arc<Cut>>>; 20] = [const { OnceLock::new() }; 20];
+    let index = table(native)?;
+    MADE[index]
+        .get_or_init(|| {
+            let name = super::SHADOW32[index].name;
+            let cut = match of_table(native, index) {
+                Ok(cut) => cut,
+                Err(why) => {
+                    REFUSED.fetch_add(super::SHADOW32[index].sites.len() as u64, Ordering::Relaxed);
+                    eprintln!("rt_cut: {name}: no walk cut: {why}");
+                    return None;
+                }
+            };
+            WIRED.fetch_add(cut.wired.len() as u64, Ordering::Relaxed);
+            REFUSED.fetch_add(cut.refused.len() as u64, Ordering::Relaxed);
+            eprintln!("rt_cut: {name}: {} walks cut, {} left", cut.wired.len(), cut.refused.len());
+            for (site, why) in &cut.refused {
+                eprintln!("rt_cut: {name} walk {site} left: {why}");
+            }
+            (!cut.wired.is_empty()).then(|| Arc::new(cut))
+        })
+        .clone()
+}
 
 /// The byte offset of that word in a view's slot.
 pub const SLOT_SIZE_WORD: u32 = 12;

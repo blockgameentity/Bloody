@@ -19,6 +19,9 @@ pub const PRESENT_WAIT2_NAME: &CStr = c"VK_KHR_present_wait2";
 /// What came back, on [`super::Extensions`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Extras {
+    /// `rayQuery` with `accelerationStructure`, as `ray_tracing` answers it:
+    /// here too for the translator's feature bits.
+    pub ray_query: bool,
     /// `VK_EXT_memory_budget`: `heapBudget`/`heapUsage` per heap.
     pub memory_budget: bool,
     /// `VK_EXT_memory_priority`: `VkMemoryPriorityAllocateInfoEXT`.
@@ -82,6 +85,7 @@ impl Extras {
             | flag(self.quad_control, s::QUAD_CONTROL)
             | flag(self.compute_derivative_linear, s::DERIVATIVES_LINEAR)
             | flag(self.compute_derivative_quads, s::DERIVATIVES_QUADS)
+            | flag(self.ray_query, s::RAY_QUERY)
     }
 
     /// The line the device logs.
@@ -178,6 +182,12 @@ pub(super) fn plan(
     offered
 }
 
+/// Whether a shader may trace a ray query here.
+fn ray_query(instance: &ash::Instance, physical: vk::PhysicalDevice, available: &[String]) -> bool {
+    let rt = super::ray_tracing::query(instance, physical, available, false);
+    rt.ray_query && rt.acceleration_structure
+}
+
 /// `VICTORY_ADDRESS_BINDING_REPORT=1`.
 pub fn binding_report_asked() -> bool {
     std::env::var_os("VICTORY_ADDRESS_BINDING_REPORT").is_some_and(|v| v == "1")
@@ -195,6 +205,7 @@ pub(super) fn query(
     if std::env::var_os("VICTORY_EXTRAS").is_some_and(|v| v == "0") {
         return Extras::default();
     }
+    let ray_query = ray_query(instance, physical, available);
     let has = |name: &CStr| available.iter().any(|a| name.to_string_lossy() == *a);
     let mut narrow8 = vk::PhysicalDevice8BitStorageFeatures::default();
     let mut narrow16 = vk::PhysicalDevice16BitStorageFeatures::default();
@@ -267,6 +278,7 @@ pub(super) fn query(
     Extras {
         narrow_stores: on(narrow8.storage_buffer8_bit_access) && on(narrow16.storage_buffer16_bit_access),
         shader_resource_min_lod: on(query.features.shader_resource_min_lod),
+        ray_query,
         memory_budget: has(vk::EXT_MEMORY_BUDGET_NAME),
         memory_priority: on(priority.memory_priority),
         pageable_device_local_memory: on(pageable.pageable_device_local_memory)

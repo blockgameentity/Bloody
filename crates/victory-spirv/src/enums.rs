@@ -47,6 +47,7 @@ pub enum Decoration {
     /// `SPV_EXT_descriptor_heap`: an array's stride given as the id of a
     /// constant (`OpDecorateId`), not as a literal (spirv-as: 5124).
     ArrayStrideIdEXT = 5124,
+    NonUniform = 5300,
 }
 
 /// A value the API supplies or the pipeline expects.
