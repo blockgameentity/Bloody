@@ -184,7 +184,7 @@ pub(super) fn within_blocks(p: &Program, w: &[bool], e: usize) -> Vec<Option<Wit
 }
 
 /// What is known of the lane: a VGPR's word, a scalar register's bit of this lane (0 or 1).
-type Known = BTreeMap<Reg, u32>;
+pub(super) type Known = BTreeMap<Reg, u32>;
 
 /// The operand as a constant word.
 fn word(op: &Operand) -> Option<u32> {
@@ -279,7 +279,7 @@ fn not(a: Option<u32>) -> Option<u32> {
     a.map(|x| x ^ 1)
 }
 
-fn step(wave64: bool, known: &mut Known, inst: &Inst) {
+pub(super) fn step(wave64: bool, known: &mut Known, inst: &Inst) {
     let name = inst.name();
     let exec = Reg::S(EXEC);
     let live = known.get(&exec).copied();
@@ -386,7 +386,7 @@ fn step(wave64: bool, known: &mut Known, inst: &Inst) {
 
 /// The successors the lane's state allows: a branch on EXEC being empty is not taken while
 /// the lane is in it.
-fn successors(block: &Block, known: &Known) -> Vec<usize> {
+pub(super) fn successors(block: &Block, known: &Known) -> Vec<usize> {
     let all = block.exit.successors();
     if known.get(&Reg::S(EXEC)) == Some(&1)
         && let Exit::Branch { taken, not_taken } = &block.exit

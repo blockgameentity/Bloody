@@ -18,6 +18,7 @@ mod goes_on;
 mod lanes;
 mod lowering;
 mod meanings;
+mod ray_value;
 mod stop;
 mod types;
 mod view;
@@ -61,6 +62,8 @@ pub fn check(entry: &Entry, p: &Program) -> Result<(), String> {
         let walk = walk::check_site(site, p).map_err(at)?;
         body::meanings_check(site).map_err(at)?;
         view::check(p, site.view, site.roots).map_err(at)?;
+        let e = walk::block_at(p, site.entry).ok_or_else(|| at("no block at E".into()))?;
+        ray_value::check(site, p, &walk, e).map_err(at)?;
         if let Some(m) = site.pair
             && (m == k || entry.sites.get(m).is_none_or(|o| o.pair != Some(k)))
         {
@@ -132,6 +135,13 @@ mod goes_on_tests;
 #[cfg(test)]
 #[path = "rt_tables/lane_tests.rs"]
 mod lane_tests;
+#[cfg(test)]
+#[cfg(test)]
+#[path = "rt_tables/meanings_tests.rs"]
+mod meanings_tests;
+#[cfg(test)]
+#[path = "rt_tables/ray_value_tests.rs"]
+mod ray_value_tests;
 #[cfg(test)]
 #[path = "rt_tables/stop_tests.rs"]
 mod stop_tests;
