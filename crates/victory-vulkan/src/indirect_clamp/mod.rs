@@ -31,6 +31,8 @@
 //!   trace both use it, so they agree on where a pass is closed.
 //! * [`gpu`] owns the pipelines, the ring and the statistics; `log` reads them.
 //! * [`shader`] and [`draw`] are the SPIR-V; `sim` (tests) runs them on the CPU.
+//! * `table` is what a batch records between its barriers: one dispatch over a table of its
+//!   ranges (`table_shader`, `VICTORY_CLAMP_TABLE`, `=0` = one dispatch a range).
 
 use std::collections::HashMap;
 
@@ -45,9 +47,12 @@ mod emit;
 mod hoist;
 mod null_skip;
 mod one_dim;
+mod pipelines;
 pub mod precise;
 pub mod scope;
 pub mod shader;
+mod table;
+mod table_shader;
 pub mod writes;
 #[cfg(test)]
 mod sim;
@@ -65,10 +70,13 @@ mod tests_scope;
 mod tests_span;
 #[cfg(test)]
 mod tests_one_dim;
+#[cfg(test)]
+mod tests_table;
 
 pub use log::fields;
 pub use null_skip::enabled as skip_null_enabled;
 pub use one_dim::clamp_record;
+pub(crate) use table::keep_push;
 pub use scope::covers_clamp_read;
 use emit::emit;
 
