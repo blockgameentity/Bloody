@@ -124,7 +124,12 @@ impl<'a> Emitter<'a> {
         // targeting a 4-byte `R32_UINT` counter has stride 4, not 16).
         // For loads, combine address + stride into one `ptr_check_admits` call.
         let mut resolved_table_base = bounded_view.map(|v| v.addr).or(view.map(|v| v.base));
-        let table_stride = if let Some(view) = bounded_view {
+        // A descriptor built around a root pointer carries its stride in its own dword 1.
+        let built = if *idxen && matches!(access_base, AccessBase::Direct(_)) { self.built_stride() } else { None };
+        let built = built.map(|s| b.constant_u32(s));
+        let table_stride = if built.is_some() {
+            built
+        } else if let Some(view) = bounded_view {
             (*idxen || is_mubuf_format).then(|| self.view_stride(b, view))
         } else if let Some(v) = view {
             (*idxen || is_mubuf_format).then_some(v.stride)

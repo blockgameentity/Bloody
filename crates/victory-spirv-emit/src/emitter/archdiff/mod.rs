@@ -119,6 +119,8 @@ mod census;
 mod census_pack2;
 mod census_pack2_modules;
 mod tests;
+mod tests_bvh_builder;
+mod tests_literal_mask;
 mod tests_atomic;
 mod tests_typed;
 mod tests_int_target;
