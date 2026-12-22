@@ -663,7 +663,14 @@ mod tests {
         made_from().write().insert(diff, start, end, None, true, false, Some(hash ^ 1));
         crate::target::dirty::mark_at([same, diff], 1, 1);
         let marks = abandoned_dirty(1);
-        let kept = sweep_abandoned(marks.clone(), 2);
+        // A sweep spends a bounded time and leaves the rest of the marks for the next one, so on a loaded
+        // machine one call may decide only one of the two: sweep until both are decided.
+        let mut kept = Vec::new();
+        while crate::target::dirty::is_dirty(same) || !kept.contains(&diff) {
+            let left = marks.iter().filter(|m| !kept.contains(&m.0) && crate::target::dirty::is_dirty(m.0)).copied().collect::<Vec<_>>();
+            assert!(!left.is_empty(), "a mark was dropped that should have been retired: {kept:?}");
+            kept.extend(sweep_abandoned(left, 2));
+        }
         assert!(kept.contains(&diff) && !kept.contains(&same));
         assert!(!crate::target::dirty::is_dirty(same));
         // A write between the read of the marks and the drop keeps the mark.

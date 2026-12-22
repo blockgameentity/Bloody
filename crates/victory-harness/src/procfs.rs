@@ -410,10 +410,14 @@ mod tests {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn the_ptrace_fallback_names_a_sleeping_childs_libc_wait() {
-        let Ok(mut child) = std::process::Command::new("sleep").arg("3").spawn() else {
+        let Ok(mut child) = std::process::Command::new("sleep").arg("600").spawn() else {
             return;
         };
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        // Until it is asleep in its sleep: a loaded machine may still be loading the program after any fixed pause.
+        let syscall = format!("/proc/{}/syscall", child.id());
+        while !std::fs::read_to_string(&syscall).is_ok_and(|s| s.starts_with("230 ") || s.starts_with("35 ")) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let lines = super::ptrace_fallback_stacks(child.id());
         let _ = child.kill();
         let _ = child.wait();
