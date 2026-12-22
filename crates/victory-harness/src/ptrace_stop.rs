@@ -120,7 +120,7 @@ mod tests {
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
-            if let Some(status) = child.try_wait().unwrap() {
+            if let Some(status) = crate::run::poll_exit(&mut child).unwrap() {
                 assert!(late && status.success());
                 return;
             }
@@ -129,5 +129,36 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         panic!("child remained stopped after tracer exit");
+    }
+
+    #[test]
+    fn an_exit_poll_leaves_a_pending_stop_to_the_tracer() {
+        let mut child = std::process::Command::new("sleep").arg("0.3").spawn().unwrap();
+        let tid = child.id() as i32;
+        let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let tracer = std::thread::spawn(move || {
+            let null = std::ptr::null_mut::<libc::c_void>;
+            // SAFETY: seizes and interrupts our own child. Neither request uses a data buffer.
+            let ok = unsafe {
+                libc::ptrace(libc::PTRACE_SEIZE, tid, null(), null()) == 0
+                    && libc::ptrace(libc::PTRACE_INTERRUPT, tid, null(), null()) == 0
+            };
+            stopped_tx.send(ok).unwrap();
+            // Stays the tracer, with the stop uncollected, until the poll has run.
+            let _ = release_rx.recv();
+        });
+        assert!(stopped_rx.recv().unwrap(), "could not trace the child");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !std::fs::read_to_string(format!("/proc/{tid}/stat")).unwrap().contains(") t ") {
+            assert!(Instant::now() < deadline, "the interrupt never landed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let early = crate::run::poll_exit(&mut child).unwrap();
+        drop(release_tx);
+        tracer.join().unwrap();
+        let status = child.wait().unwrap();
+        assert!(early.is_none(), "a ptrace stop was taken for the exit: {early:?}");
+        assert!(status.success(), "{status:?}");
     }
 }
