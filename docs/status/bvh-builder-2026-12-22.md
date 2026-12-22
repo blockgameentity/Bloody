@@ -78,3 +78,6 @@ and skinning are untouched. Both fixes act on `XboxBvhBuilder.dll` programs only
 archive). No site with a built stride of 0 and `idxen` exists in the archive. 37 candidates fail to translate
 with and without the switches (`VS_VoxelizeGeneric` and the like: stages not supported); they are compared
 as equal failures, so the census says nothing about them.
+
+Cross-check without translating (`switch_census <shaders.rpf> <out> --static`): 0 of the 20,581 candidates have
+a `v_cndmask_b32` whose selector value is written by a move of a constant.
