@@ -11,7 +11,6 @@ and every node test is a miss (`victory_shader::bvh_miss`). So a load with `on` 
 no ray-traced effect**: nothing is occluded and nothing is hit. Unknown until a load:
 
 - which walker variants the title creates with RT on (no kept run has it on);
-- whether all of them translate: the 50 not created by w232 have no translation in its cache folder;
 - the compile cost of `CS_RaytracingResolve_*` (about 200 programs, never compiled while skipped);
 - what the no-hit light looks like, and the GPU ms of the traversal and resolve passes.
 
@@ -42,7 +41,9 @@ Never use `VICTORY_BVH_BUILDER=1` for this: it corrupts title heaps (AGENTS.md).
 | GpuParticleCollision | 1 | 1 | 0 | `7428c920` |
 
 - Console size: 539 to 46,666 instructions. The `CS_RTShadowTrace32*` are the big ones (8k-47k); GI walkers 1k-11k.
-- All 14 created in w232 had a translation (miss form, 60 KiB to 1.1 MiB). Refused: none of those 14.
+- All 64 translate (miss form): `cargo xtask shaders --rt --wave 32 <dir with shaders.rpf>`, **0 of 64 refused**. Run without
+  a device (float controls 0) and without `spirv-val` (`VICTORY_RT_VALIDATE` unset), so driver compile and module
+  validity are not proved. The 14 created in w232 are 60 KiB to 1.1 MiB of SPIR-V.
 - Preset: w232 created no `CS_RTShadowTrace32*`. Whether that is the preset or the RT-off branch is not known.
 - `CS_RaytracingResolve_*` (about 200) consume hit results and hold no node test.
 
