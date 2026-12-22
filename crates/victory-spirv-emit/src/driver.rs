@@ -77,12 +77,10 @@ pub fn translate(container: &[u8]) -> Result<Translation, Error> {
             offset: 0,
             what: "a container without a vertex, pixel, compute, mesh or geometry program",
         })?;
-    // The signature rows' types and interpolation, when the part is the
-    // program's own (a merged stage keeps its description elsewhere).
+    // Unfiltered: `translate_full` keeps it only where it describes the program.
     let psv = c
         .part(victory_shader::FourCC::PSV0)
         .and_then(|p| victory_shader::psv::Psv::parse(p.data).ok())
-        .filter(|p| p.is_stage(program.stage))
         .map(std::sync::Arc::new);
     translate_full(&program, false, psv)
 }
@@ -105,7 +103,11 @@ pub fn translate_full(
     force_machine: bool,
     psv: Option<std::sync::Arc<victory_shader::psv::Psv>>,
 ) -> Result<Translation, Error> {
-    let mut t = crate::emitter::lane_exact_retrying(|| translate_once(program, force_machine, psv.clone()))?;
+    let pack2 = victory_shader::pack2::program_second_rows(program, psv.as_deref());
+    // The signature rows' types and interpolation, when the part is the program's own (a merged
+    // stage keeps its description elsewhere).
+    let psv = psv.filter(|p| p.is_stage(program.stage));
+    let mut t = crate::emitter::lane_exact_retrying(|| translate_once(program, force_machine, psv.clone(), &pack2))?;
     // `VICTORY_SPIRV_OPT` (off): `spirv-opt -O` over the giant compute modules (`crate::opt`).
     crate::opt::apply(program.stage, &mut t.spirv);
     Ok(t)
@@ -128,6 +130,7 @@ fn translate_once(
     program: &NativeProgram,
     force_machine: bool,
     psv: Option<std::sync::Arc<victory_shader::psv::Psv>>,
+    pack2: &[(u8, Option<u8>)],
 ) -> Result<Translation, Error> {
     let mut t = Phases::new("translate");
     let p = victory_shader::spill::build(program)?;
@@ -139,6 +142,7 @@ fn translate_once(
         _ => 0,
     };
     io.set_targets(psv, mask);
+    io.set_pack2_rows(pack2.to_vec());
     // Structurisation first: tracing per-lane descriptors needs it.
     let st = crate::emitter::exact_structure(program, &p, &io);
     t.tick("exact_structure");

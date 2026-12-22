@@ -437,19 +437,18 @@ impl Interface {
                     components: 4,
                 },
             );
-            // Packed FP16 (`pack2: true`) carries a second 16-bit row in the
-            // high half of each dword; declare its own Location (`row + 1`) so
+            // Packed FP16 (`pack2`) carries a second 16-bit row in the high half
+            // of each dword (`victory_shader::pack2`): declare its own Location so
             // the rasterizer interpolates unpacked `f32` values cleanly.
             if let Key::Param { row } = key
                 && vs_outputs.iter().any(|o| o.row == row && o.pack2)
+                && let Some(second) = io.pack2_second_row(row)
             {
-                let hi_key = Key::Param {
-                    row: row.saturating_add(1),
-                };
+                let hi_key = Key::Param { row: second };
                 if !self.outputs.contains_key(&hi_key)
                     && !io.exports.iter().any(|e| key_of(&e.target) == Some(hi_key))
                 {
-                    let hi_loc = attribute_location(row.saturating_add(1));
+                    let hi_loc = attribute_location(second);
                     let hi_var = if stage == Stage::Mesh {
                         module.mesh_output_at(hi_loc, max_v, v4)
                     } else {

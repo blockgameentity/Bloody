@@ -22,6 +22,7 @@ pub mod io;
 pub mod lane_free;
 pub mod ir;
 pub mod native;
+pub mod pack2;
 pub mod psv;
 pub mod resource;
 pub mod rt_sites;

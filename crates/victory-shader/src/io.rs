@@ -188,6 +188,8 @@ pub struct Io {
     /// The container's `PSV0` part when the translation came from a container
     /// of the same stage: the types and interpolation of the signature rows.
     pub psv: Option<std::sync::Arc<crate::psv::Psv>>,
+    /// `(row, second row)` of the `pack2` outputs ([`crate::pack2`]); empty: each is `row + 1`.
+    pub(crate) pack2_rows: Vec<(u8, Option<u8>)>,
 }
 
 /// Raises the I/O of `p`, built from `native`'s patched code. Fails for

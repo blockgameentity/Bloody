@@ -117,6 +117,7 @@ mod capture_cull;
 mod pagedir_proof;
 mod census;
 mod census_pack2;
+mod census_pack2_modules;
 mod tests;
 mod tests_atomic;
 mod tests_typed;

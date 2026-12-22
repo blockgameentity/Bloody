@@ -434,7 +434,7 @@ impl<'a> Emitter<'a> {
         if let Some((true, pack2, param_row)) = self.fp16_param_output(&export.target) {
             let (lo_val, hi_val) = self.unpack_fp16_export(b, &export);
             b.store(row.variable.id, lo_val);
-            if pack2 && let Some(hi_row) = self.param_output_row(param_row.saturating_add(1)) {
+            if pack2 && let Some(hi_row) = self.pack2_high_row(param_row) {
                 b.store(hi_row.variable.id, hi_val);
             }
             return Ok(());
@@ -516,6 +516,11 @@ impl<'a> Emitter<'a> {
             .iter()
             .find(|o| o.row == row && o.fp16)
             .map(|o| (o.fp16, o.pack2, row))
+    }
+
+    /// The output the high halves of the `pack2` output at `row` go to, if they have a row.
+    fn pack2_high_row(&self, row: u8) -> Option<crate::interface::Row> {
+        self.param_output_row(self.io.pack2_second_row(row)?)
     }
 
     fn param_output_row(&self, row: u8) -> Option<crate::interface::Row> {

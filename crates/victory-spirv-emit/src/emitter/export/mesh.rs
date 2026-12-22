@@ -156,7 +156,7 @@ impl<'a> Emitter<'a> {
                     self.mesh_store_vec4(b, local_idx, k, lo_val);
                 }
                 if pack2
-                    && let Some(hi_row) = self.param_output_row(param_row.saturating_add(1))
+                    && let Some(hi_row) = self.pack2_high_row(param_row)
                     && let Some(k) = hi_row.location.and_then(|l| self.mesh_record_of(l))
                 {
                     self.mesh_store_vec4(b, local_idx, k, hi_val);
@@ -165,7 +165,7 @@ impl<'a> Emitter<'a> {
                 let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::Output, self.types.f32_4);
                 let at = b.access_chain(ptr_ty, row.variable.id, &[local_idx]);
                 b.store(at, lo_val);
-                if pack2 && let Some(hi_row) = self.param_output_row(param_row.saturating_add(1)) {
+                if pack2 && let Some(hi_row) = self.pack2_high_row(param_row) {
                     let hi_at = b.access_chain(ptr_ty, hi_row.variable.id, &[local_idx]);
                     b.store(hi_at, hi_val);
                 }

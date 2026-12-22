@@ -244,6 +244,8 @@ const KEYED: &[&str] = &[
     "VICTORY_MAD_UNFUSED",
     // `0`: v_cvt_rpi_i32_f32 rounds half to even, not `floor(x + 0.5)` (`emitter/trans.rs`).
     "VICTORY_CVT_RPI",
+    // `0`: a `pack2` output's second row is `row + 1`, not the one `PSV0` leaves unnamed (`victory_shader::pack2`).
+    "VICTORY_PACK2_PSV_ROW",
     // `0`: 16-bit results always round to nearest even, whatever `MODE` the program set (`emitter/round16.rs`).
     "VICTORY_MODE_ROUND",
     // `0`: `image_gather4*` takes the old sample path instead of `OpImageGather` (`gather`).
