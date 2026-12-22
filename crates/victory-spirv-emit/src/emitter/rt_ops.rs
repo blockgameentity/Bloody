@@ -2,8 +2,7 @@
 //! instruction of the program, so the lane guard around it is the usual one.
 
 use victory_shader::ir::{Inst, Reg};
-use victory_shader::rt_sites::SiteFlags;
-use victory_shader::rt_sites::cut::{Op as Cut, Ray, STRUCTURE_MARK};
+use victory_shader::rt_sites::cut::{Op as Cut, Ray, STRUCTURE_MARK, Flags};
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
 use victory_spirv::ops::{Capability, Op};
@@ -81,8 +80,8 @@ impl Emitter<'_> {
         let direction = ray.direction.map(|v| float(self, b, v));
         let tmin = float(self, b, ray.tmin);
         let flags = match ray.flags {
-            SiteFlags::Const => b.constant_u32(victory_shader::rt_sites::Site::NEAR_FLAGS),
-            SiteFlags::Reg(r) => {
+            Flags::Fixed(flags) => b.constant_u32(flags),
+            Flags::Reg(r) => {
                 let bits = self.load_reg_i32(b, Reg::V(r));
                 crate::rt_site::register_flags(b, bits)
             }
