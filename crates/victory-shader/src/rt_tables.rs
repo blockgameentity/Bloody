@@ -17,6 +17,7 @@ mod flow;
 mod lanes;
 mod lowering;
 mod types;
+mod view;
 mod walk;
 
 pub use lowering::{Walk, walks};
@@ -59,6 +60,7 @@ pub fn check(entry: &Entry, p: &Program) -> Result<(), String> {
         let at = |why: String| format!("site {k} (E {:#x}): {why}", site.entry);
         let walk = walk::check_site(site, p).map_err(at)?;
         body::meanings_check(site).map_err(at)?;
+        view::check(p, site.view, site.roots).map_err(at)?;
         if let Some(m) = site.pair
             && (m == k || entry.sites.get(m).is_none_or(|o| o.pair != Some(k)))
         {
