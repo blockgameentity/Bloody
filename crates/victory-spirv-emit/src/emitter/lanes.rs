@@ -69,7 +69,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// The SPIR-V boolean an atom is.
-    fn atom(&mut self, b: &mut Builder, atom: Atom) -> Option<Id> {
+    pub(super) fn atom(&mut self, b: &mut Builder, atom: Atom) -> Option<Id> {
         match atom {
             // A compare's or a carry's lane bit: the compare wrote its
             // per-lane condition to the mask, and the dword the IR recorded

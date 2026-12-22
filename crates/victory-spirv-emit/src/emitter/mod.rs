@@ -49,6 +49,7 @@ mod pcf_share;
 mod point_snap;
 mod image_cs_grad;
 mod buffer_atomic;
+mod built_stride;
 mod texbuf;
 mod typed_format;
 mod typed_format_branch;
@@ -200,6 +201,7 @@ mod tests_counted_views;
 mod lds_barrier;
 mod lds_rmw;
 mod machine;
+mod literal_mask;
 mod mask_words;
 mod masks;
 mod memory;
@@ -712,6 +714,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) merged_slots: merged_slot::MergedSlots,
     /// Lane masks read as data ([`mask_words`]).
     pub(crate) mask_words: mask_words::MaskWords,
+    /// SGPR values that are a constant dword ([`literal_mask`]).
+    literal_words: victory_spirv::det::HashMap<victory_shader::ir::Value, u32>,
     /// Intra-block SSA register cache ([`registers::SsaCache`]).
     pub(crate) ssa_cache: registers::SsaCache,
     /// What is known of each float value (`finite`).
@@ -929,6 +933,7 @@ impl<'a> Emitter<'a> {
             heap_img: None,
             merged_slots: merged_slot::MergedSlots::collect(ir, res),
             mask_words: Default::default(),
+            literal_words: literal_mask::constant_words(ir),
             ssa_cache: registers::SsaCache::new(),
             facts: finite::Facts::analyze(ir),
             smem_ids: Vec::new(),
