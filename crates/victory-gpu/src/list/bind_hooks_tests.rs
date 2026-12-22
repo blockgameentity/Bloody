@@ -37,7 +37,7 @@ impl Rng {
 fn said(command: &Command) -> String {
     match command {
         Command::Dynamic(state) => format!("{state:?}"),
-        Command::Dispatch { x, y, z } => format!("dispatch {x} {y} {z}"),
+        Command::Dispatch { x, y, z, .. } => format!("dispatch {x} {y} {z}"),
         other => other.name().to_owned(),
     }
 }

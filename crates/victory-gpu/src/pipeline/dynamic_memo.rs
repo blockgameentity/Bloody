@@ -11,8 +11,9 @@ use std::sync::Arc;
 
 use rustc_hash::FxHasher;
 
-use super::{Block, block_in, dual_source};
+use super::{Block, block_in};
 use crate::pipeline::draw_state::State;
+use crate::pipeline::dual_source;
 use crate::pipeline::hook_switch::Switch;
 
 pub(crate) static MEMO: Switch = Switch::new("VICTORY_DYNAMIC_MEMO");
