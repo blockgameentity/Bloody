@@ -53,7 +53,9 @@ Next: graphics (pixel) variants, the same plan on the graphics pipeline cache.
 A null arm (`VICTORY_BIND_FACTS=1`, its default) beside one real switch, short blocks so 8 cycles fit:
 
 ```sh
-scripts/gpu env VICTORY_CRIT_PATH=1 ./target/release/victory-soak --window --warm-auto --max-rss 20480 \
-  --for 240 --ab-switch-block 20 --ab-switches 'VICTORY_BIND_FACTS=1,VICTORY_CH_PARAMS_ONCE=0' \
-  --out target/loop/ab-first -- ./target/release/victory run <title.exe> --execute
+scripts/shell cargo build --release -p victory -p victory-harness
+scripts/load --warm ab-first -- --for 240 --ab-switch-block 20 \
+  --ab-switches 'VICTORY_BIND_FACTS=1,VICTORY_CH_PARAMS_ONCE=0'
 ```
+
+Then `rg '^ab ' target/loop/ab-first/report.txt`. `s1` (the null arm) must read `not told apart`.
