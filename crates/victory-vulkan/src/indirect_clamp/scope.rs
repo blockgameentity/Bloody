@@ -20,7 +20,6 @@
 
 use ash::vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
 
-use super::covers_clamp_read;
 use crate::command::Barrier;
 use crate::frame_graph::stages::{GRAPHICS, TRANSFER, expand_access, expand_stages, work_stages};
 use crate::stream::Command;
@@ -47,6 +46,22 @@ const NO_BUFFER_WRITES: S = S::from_raw(
         | S::PRE_RASTERIZATION_SHADERS.as_raw()
         | S::ALL_TRANSFER.as_raw(),
 );
+
+/// Whether `barrier` makes earlier writes visible to a *compute shader's storage read*, which is
+/// how the clamp reads the records. [`super::Barriers::Title`] relies on the title's barrier in front of
+/// a batch for that (a title barrier that only names `DRAW_INDIRECT` / `INDIRECT_COMMAND_READ` as
+/// its consumer, as for an `ExecuteIndirect`, would not cover it). Image barriers carry no buffer
+/// memory dependency.
+pub fn covers_clamp_read(barrier: &Barrier) -> bool {
+    let reads = A::SHADER_READ | A::SHADER_STORAGE_READ | A::MEMORY_READ;
+    match *barrier {
+        Barrier::Memory { dst_access, .. } => dst_access.intersects(reads),
+        Barrier::MemoryScoped { dst_stage, dst_access, .. } => {
+            dst_stage.intersects(S::COMPUTE_SHADER | S::ALL_COMMANDS) && dst_access.intersects(reads)
+        }
+        Barrier::Image { .. } => false,
+    }
+}
 
 /// Acceleration-structure and ray-tracing stages. Nothing writes an indirect record there, so they are
 /// left out of the set until an `Accel` command has been recorded in this process (then earlier

@@ -1,0 +1,85 @@
+//! `VICTORY_CLAMP_HOIST` (on by default, `=0` = off): records a mesh-task or vertex-draw batch
+//! where no render pass has to be broken up for it.
+//!
+//! [`super::plan`] puts a run's batch in front of its first indirect draw, which is usually inside
+//! the pass `BeginTarget` opened: the recorder then ends the pass, moves every attachment to
+//! `GENERAL`, records barrier, clamp and barrier, and opens the pass again with `LOAD`. The clamp
+//! reads only the indirect records, so it can run anywhere earlier as long as nothing between can
+//! write them. This moves the batch back over draws, state, clears and queries (the commands a run
+//! already assumes do not write the records) to just after the last other command, or in front of
+//! the `BeginTarget` itself. It never moves across a barrier, a dispatch, a copy, a conditional
+//! edge or anything else.
+
+use crate::stream::Command;
+
+use super::{Kind, Plan};
+
+/// Batches that share an index are all recorded before any of their draws; their ring space
+/// together stays well under the ring, so a lap cannot overwrite one of them.
+const MAX_SHARED_BYTES: u64 = 1 << 20;
+
+/// Whether hoisting is on.
+pub(crate) fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_HOIST").is_none_or(|v| v != "0"))
+}
+
+/// Commands a batch may move back across.
+pub(crate) fn transparent(command: &Command) -> bool {
+    crate::stream_opt::is_draw(command)
+        || crate::stream_opt::is_pure_state(command)
+        || matches!(command, Command::ClearTarget { .. } | Command::BeginQuery { .. } | Command::EndQuery { .. })
+}
+
+/// Commands the recorder handles before it looks for a batch: a batch cannot sit on one.
+fn skips_batch_check(command: &Command) -> bool {
+    matches!(command, Command::ClearTarget { .. } | Command::CopyMemory(_))
+}
+
+/// Where the batch now in front of `start` may be recorded.
+fn anchor(commands: &[Command], start: usize) -> usize {
+    let mut at = start;
+    while at > 0 && transparent(&commands[at - 1]) {
+        at -= 1;
+    }
+    if at > 0 && matches!(commands[at - 1], Command::BeginTarget { .. }) {
+        return at - 1;
+    }
+    while at < start && skips_batch_check(&commands[at]) {
+        at += 1;
+    }
+    at
+}
+
+/// Moves the graphics batches of `plan` to their anchors.
+pub(crate) fn apply(plan: &mut Plan, commands: &[Command]) {
+    for b in 0..plan.batches.len() {
+        let batch = &plan.batches[b];
+        if batch.kind == Kind::Dispatch {
+            continue;
+        }
+        let (start, bytes) = (batch.start, batch.bytes);
+        let to = anchor(commands, start);
+        // Worth it only if something in between has the pass open: the `BeginTarget` that opens it,
+        // or a draw or query that opens it again.
+        let opens = |c: &Command| {
+            crate::stream_opt::is_draw(c) || matches!(c, Command::BeginTarget { .. } | Command::BeginQuery { .. })
+        };
+        let pass_exists = commands[..start].iter().any(|c| matches!(c, Command::BeginTarget { .. }));
+        if to == start || !pass_exists || !commands[to..start].iter().any(opens) {
+            continue;
+        }
+        let shared: u64 = plan.at.get(&to).map_or(0, |v| v.iter().map(|&o| plan.batches[o].bytes).sum());
+        if shared + bytes > MAX_SHARED_BYTES {
+            continue;
+        }
+        if let Some(v) = plan.at.get_mut(&start) {
+            v.retain(|&o| o != b);
+            if v.is_empty() {
+                plan.at.remove(&start);
+            }
+        }
+        plan.at.entry(to).or_default().push(b);
+        plan.batches[b].start = to;
+    }
+}

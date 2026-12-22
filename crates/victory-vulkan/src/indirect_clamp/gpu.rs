@@ -360,16 +360,22 @@ impl<'p> Replay<'p> {
         self.plan.batch_at(index).is_some()
     }
 
-    /// Records the batch in front of `index`, if the plan has one and the
-    /// device can run it (the pass must be closed). Returns whether it did,
+    /// Records the batches in front of `index`, if the plan has any and the
+    /// device can run them (the pass must be closed). Returns whether it recorded one,
     /// which is when the caller must put back its own compute state.
     ///
     /// `dirty` is the work recorded since the stream's last barrier: in
     /// [`super::Barriers::Title`] mode the batch waits for that and nothing else.
     pub fn run(&mut self, commands: &CommandBuffer<'_>, index: usize, dirty: WorkStages) -> bool {
-        let Some((b, batch)) = self.plan.batch_at(index) else {
-            return false;
-        };
+        let plan = self.plan;
+        let mut ran = false;
+        for (b, batch) in plan.batches_at(index) {
+            ran |= self.run_one(commands, b, batch, dirty);
+        }
+        ran
+    }
+
+    fn run_one(&mut self, commands: &CommandBuffer<'_>, b: usize, batch: &Batch, dirty: WorkStages) -> bool {
         if commands.pass_is_open() {
             return false;
         }

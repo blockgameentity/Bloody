@@ -108,13 +108,16 @@ enum Cmd {
 /// process (refusal counters and caches are process-wide), failing if either
 /// fails. 32 first: it is the width NVIDIA runs.
 fn all_waves() -> Result<()> {
+    // A child that lands here again would start children without end (2026-12-22: 9,500 processes, 32 GB of swap).
+    const CHILD: &str = "XTASK_WAVE_CHILD";
+    anyhow::ensure!(std::env::var_os(CHILD).is_none(), "the per-width child of the shader gate asked for all widths again");
     let exe = std::env::current_exe()?;
     let mut failed = Vec::new();
     for wave in ["32", "64"] {
         println!("=== shaders gate, host wave {wave} ===");
         let mut args: Vec<String> = std::env::args().skip(1).collect();
         args.extend(["--wave".into(), wave.into()]);
-        if !Command::new(&exe).args(&args).status()?.success() {
+        if !Command::new(&exe).args(&args).env(CHILD, "1").status()?.success() {
             failed.push(wave);
         }
     }
