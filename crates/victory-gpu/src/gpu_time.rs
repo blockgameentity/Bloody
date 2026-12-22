@@ -35,6 +35,8 @@ pub(crate) struct Slots {
     pending: Vec<bool>,
     /// The submission value each slot was last submitted with ([`Slots::submitted`]).
     values: Vec<u64>,
+    /// The frame each slot was last recorded in (`crate::ab` pairs intervals by it).
+    frames: Vec<u64>,
     /// The async compute queue's slots, for the queue timeline's lane.
     pub(crate) compute: bool,
 }
@@ -51,11 +53,12 @@ impl Slots {
             self.pools.resize_with(slot + 1, || None);
             self.pending.resize(slot + 1, false);
             self.values.resize(slot + 1, 0);
+            self.frames.resize(slot + 1, 0);
         }
         if std::mem::take(&mut self.pending[slot])
             && let Some(pool) = &self.pools[slot]
         {
-            charge(pool, &mut self.ticks, self.compute, self.values[slot], slot);
+            charge(pool, &mut self.ticks, self.compute, self.values[slot], slot, self.frames[slot]);
         }
         if self.pools[slot].is_none() {
             match TimestampPool::new(device) {
@@ -67,6 +70,7 @@ impl Slots {
             }
         }
         self.pending[slot] = true;
+        self.frames[slot] = crate::frame::current();
         self.pools[slot].as_mut()
     }
 
@@ -86,12 +90,13 @@ impl Slots {
             self.pools.resize_with(count, || None);
             self.pending.resize(count, false);
             self.values.resize(count, 0);
+            self.frames.resize(count, 0);
         }
         for slot in range.clone() {
             if std::mem::take(&mut self.pending[slot])
                 && let Some(pool) = &self.pools[slot]
             {
-                charge(pool, &mut self.ticks, self.compute, self.values[slot], slot);
+                charge(pool, &mut self.ticks, self.compute, self.values[slot], slot, self.frames[slot]);
             }
             if self.pools[slot].is_none() {
                 match TimestampPool::new(device) {
@@ -103,6 +108,7 @@ impl Slots {
                 }
             }
             self.pending[slot] = true;
+            self.frames[slot] = crate::frame::current();
         }
         Some(&mut self.pools[range])
     }
@@ -132,7 +138,7 @@ static LAST_END: Mutex<[u64; 2]> = Mutex::new([0; 2]);
 
 /// Adds a completed buffer's intervals to the window, and logs the window
 /// once it is [`WINDOW`] old.
-fn charge(pool: &TimestampPool, ticks: &mut Vec<u64>, compute: bool, value: u64, slot: usize) {
+fn charge(pool: &TimestampPool, ticks: &mut Vec<u64>, compute: bool, value: u64, slot: usize, frame: u64) {
     let Some((intervals, span)) = pool.resolve_into(ticks) else {
         return;
     };
@@ -153,8 +159,12 @@ fn charge(pool: &TimestampPool, ticks: &mut Vec<u64>, compute: bool, value: u64,
         index: WINDOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     });
     let mut timed_ms = 0.0;
+    let arms = crate::ab::variants::on();
     for (label, ms) in intervals {
         let ms = covered.unwrap_or(ms);
+        if arms {
+            crate::ab::variants::interval(label, ms, frame);
+        }
         timed_ms += ms;
         let entry = window.by_pipeline.entry(label).or_default();
         entry.0 += ms;
@@ -244,5 +254,5 @@ fn retune_hot(index: u64, busiest: &[(&u64, &(f64, u64))]) {
         return;
     }
     let skip = |l: u64| matches!(l, timestamps::START | timestamps::GROUP | 0);
-    timestamps::set_hot(busiest.iter().map(|(l, _)| **l).filter(|l| !skip(*l)).take(n));
+    timestamps::set_hot(busiest.iter().map(|(l, _)| **l).filter(|l| !skip(*l)).take(n).chain(crate::ab::variants::handles()));
 }

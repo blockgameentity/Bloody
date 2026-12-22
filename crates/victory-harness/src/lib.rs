@@ -24,6 +24,8 @@ pub mod gpu_guard;
 pub mod gpu_lines;
 pub mod gpu_strikes;
 pub mod hot_pipelines;
+pub mod inrun;
+pub mod inrun_report;
 pub mod host_notes;
 pub mod hot_shaders;
 pub mod idle_probe;

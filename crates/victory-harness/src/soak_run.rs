@@ -62,6 +62,7 @@ pub fn soak_with_env(
     let trace_dt_path = &paths.trace_dt;
     let seeded_data = setup.seeded_data.clone();
     let mut cmd = setup.command(options, extra_env);
+    let ab_path = options.inrun.hand_to(&mut cmd, &options.out, attempt_id);
     // Said here as well as by the child: the harness is what decided it, and
     // a run whose report keeps only the child's last lines would otherwise
     // never show which way movies were asked for.
@@ -598,9 +599,11 @@ pub fn soak_with_env(
         score: None,
         tax: None,
         placement: None,
+        inrun: None,
         revision: crate::revision::current(),
         host_notes: crate::host_notes::lines(options),
     };
+    report.inrun = options.inrun.enabled().then(|| crate::inrun_report::Section::load(&ab_path, options.inrun.from_s));
     crate::report_score::attach(&mut report, std::path::Path::new(&log_file));
     report.vs_lines = crate::report_progress::vs_lines(options.vs.as_deref(), &options.out, &report);
     Ok(report)

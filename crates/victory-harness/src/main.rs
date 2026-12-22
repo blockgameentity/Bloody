@@ -29,6 +29,8 @@ mod gpu_guard;
 mod gpu_lines;
 mod gpu_strikes;
 mod hot_pipelines;
+mod inrun;
+mod inrun_report;
 mod host_notes;
 mod hot_shaders;
 mod idle_probe;
@@ -229,6 +231,9 @@ fn run() -> Result<()> {
     }
     println!("{}", gpu_lock::line_or_unknown(gpu_lock::GpuLock::from_env().as_ref()));
     // Before the watchdog arms: the warm is not part of the run's clock.
+    if options.ab.sides.is_empty() {
+        options.inrun.warm(&options);
+    }
     if options.ab.sides.is_empty()
         && let Err(why) = warm_auto::auto(&options)
     {
