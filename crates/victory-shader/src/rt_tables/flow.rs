@@ -368,30 +368,28 @@ impl Flow<'_> {
         Err("lane conditions do not settle".into())
     }
 
-    /// The lanes that enter `c`'s walk at block `e`: EXEC on each way in from outside it.
+    /// The lanes that enter walk `k` at block `e`: EXEC on each way in from outside it. They
+    /// are exactly known where the ways in bring one mask that says nothing of the walk.
     fn entering(&mut self, k: usize, c: &Cut, e: usize) -> (Bool, bool) {
         let p = self.p;
         let block = &p.blocks[e];
-        let exec = |f: &mut Self, v| f.lanes.mask(v);
-        let mut lanes = Bool::FALSE;
-        let mut exact = true;
-        match block.phis.iter().find(|ph| ph.reg == Reg::S(EXEC)) {
+        let masks: Vec<Option<Bool>> = match block.phis.iter().find(|ph| ph.reg == Reg::S(EXEC)) {
             Some(ph) => {
-                for (&q, &v) in block.preds.iter().zip(&ph.args).filter(|(q, _)| !c.walk[**q]) {
-                    let m = exec(self, v);
-                    exact &= m.is_some();
-                    let m = self.lanes.carry(m.unwrap_or(Bool::TRUE), q, e);
-                    lanes = self.lanes.or(lanes, m);
-                }
+                let outside = block.preds.iter().zip(&ph.args).filter(|(q, _)| !c.walk[**q]);
+                outside.map(|(_, &v)| self.lanes.mask(v)).collect()
             }
             None => {
-                // EXEC as it comes in: not what an instruction reads after the block
-                // has set it anew.
+                // EXEC as it comes in: not what an instruction reads after the block has
+                // set it anew.
                 let first = block.insts.iter().find(|i| i.read(Reg::S(EXEC)).is_some() || i.write(Reg::S(EXEC)).is_some());
-                let m = first.and_then(|i| self.lanes.exec(i));
-                exact = m.is_some();
-                lanes = m.unwrap_or(Bool::TRUE);
+                vec![first.and_then(|i| self.lanes.exec(i))]
             }
+        };
+        let mut lanes = Bool::FALSE;
+        let mut exact = masks.windows(2).all(|m| m[0] == m[1]);
+        for m in masks {
+            exact &= m.is_some();
+            lanes = self.lanes.or(lanes, m.unwrap_or(Bool::TRUE));
         }
         let free = self.lanes.without(lanes, Some(k));
         exact &= free == lanes;

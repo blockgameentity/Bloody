@@ -146,13 +146,13 @@ fn a_body_may_not_read_what_an_earlier_walk_left_in_its_own_lanes() {
     assert!(why.contains("V(5)"), "{why}");
 }
 
-/// Two walks in a row, the second entered under a mask the first one set, so the pass cannot
-/// know which lanes enter it: its body reads `v5`, which both walks write.
+/// Two walks in a row, the second entered under a mask the first one loaded. Its body reads
+/// `v5`, which the first walk wrote and only the second's query gives.
 fn candidate_read(candidates: &'static [(u8, Meaning)]) -> Result<(), String> {
     let mut words = LOAD_VIEW.to_vec();
     words.extend([CMP, SAVE, 0xBF88_0004, WALK]);
     words.extend(LOAD_MASK);
-    words.extend([AS_LOADED, WALK, READ, END]);
+    words.extend([AS_LOADED, WALK2, READ, END]);
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let p = ir::build(&code, false, 256).expect("builds");
     let at = |o| p.blocks.iter().position(|b| b.offset == o).expect("block");
