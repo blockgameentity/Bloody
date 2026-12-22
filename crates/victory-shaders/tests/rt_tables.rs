@@ -4,7 +4,7 @@
 //! `VICTORY_RPF=<shaders.rpf> cargo nextest run -p victory-shaders --test rt_tables --run-ignored only --no-capture`
 
 use victory_shader::native::native_programs;
-use victory_shader::rt_tables::{self, Entry, Site};
+use victory_shader::rt_tables::{self, Entry, Site, Tmin, flags};
 use victory_shader::{Container, FourCC};
 use victory_shaders::sources::sources;
 
@@ -46,6 +46,14 @@ fn every_tabled_program_is_proven_and_a_wrong_table_is_not() {
                 proven += 1;
                 report.push(format!("proven  {:016x} {} sites  {}", ours, entry.sites.len(), entry.name));
                 wrong_tables_are_refused(entry, &ir);
+                let walks = rt_tables::walks(ours, &ir).expect("walks of a proven program");
+                assert_eq!(walks.len(), entry.sites.len(), "{}", entry.name);
+                for w in walks {
+                    println!(
+                        "walk {ours:016x} E {:#x} view s{}+{:#x} mask {:#x} flags {:#x} {:?}",
+                        w.entry, w.view_base, w.view_offset, w.mask, w.flags, w.tmin
+                    );
+                }
             }
             Err(why) => report.push(format!("refused {ours:016x} {}: {why}", entry.name)),
         }
@@ -87,6 +95,15 @@ fn wrong_tables_are_refused(entry: &Entry, ir: &victory_shader::ir::Program) {
     let mut s = copy(site);
     s.outputs = &[];
     wrong.push(("no outputs", s));
+    let mut s = copy(site);
+    s.mask ^= 1;
+    wrong.push(("another instance mask", s));
+    let mut s = copy(site);
+    s.flags ^= flags::CULL_BACK_FACING_TRIANGLES;
+    wrong.push(("other culling", s));
+    let mut s = copy(site);
+    s.tmin = Tmin::Const(1.0);
+    wrong.push(("another t min", s));
     for (what, s) in wrong {
         let sites: &'static [Site] = Box::leak(Box::new([s]));
         let bad = Entry { ours: entry.ours, theirs: entry.theirs, name: entry.name, sites };
