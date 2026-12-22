@@ -54,6 +54,8 @@ pub struct FramePath {
     pub title: HashMap<(usize, u64), [u64; 4]>,
     /// `(thread, import family)` -> calls on the path (an apportioned run's calls scaled by the part of it that fell on the path).
     pub hle_calls: HashMap<(usize, u16), f64>,
+    /// `(thread, hook family)` -> record-hook calls on the path, as `hle_calls` for imports.
+    pub hook_calls: HashMap<(usize, u16), f64>,
     /// `(thread, answer family)` -> fault waits on the path.
     pub faults: HashMap<(usize, u16), u64>,
     pub jumps: usize,
@@ -179,6 +181,7 @@ impl Walker<'_> {
                         *out.hle_calls.entry((th, m.family)).or_default() += m.calls_per_ns * len as f64;
                     } else {
                         out.add_ns(th, Cat::Hook(m.family), ns, 0);
+                        *out.hook_calls.entry((th, m.family)).or_default() += m.calls_per_ns * len as f64;
                     }
                     used += ns;
                 }

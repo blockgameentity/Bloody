@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use super::rows::hook_group;
 use super::walk::Cat;
 use super::{Analysis, mean};
 
@@ -59,7 +60,8 @@ impl Analysis {
                 let g = groups.entry((role, class(cat))).or_default();
                 g.0 += ns as f64;
                 let detail = match cat {
-                    Cat::Hook(f) | Cat::Fault(f) => Some(self.family(f)),
+                    Cat::Hook(f) => Some(hook_group(&self.family(f)).to_owned()),
+                    Cat::Fault(f) => Some(self.family(f)),
                     Cat::Hle(f) => Some(self.symbol(f)),
                     Cat::GpuBusy => Some("GPU busy".to_owned()),
                     Cat::GpuIdle => Some("GPU idle".to_owned()),
@@ -98,6 +100,7 @@ impl Analysis {
         if !self.gpu_timeline && shown.iter().any(|r| r.0 == "GPU-wait") {
             out.push("perf crit     GPU-wait is not split into busy / idle: no queue timeline with GPU marks (VICTORY_GPU_TIMESTAMPS=1)".to_owned());
         }
+        out.extend(self.hook_lines(n));
         out.extend(self.sched_lines(n));
         out.extend(self.split_lines(n));
         out.extend(self.fault_lines(n));

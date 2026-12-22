@@ -80,6 +80,27 @@ fn force(to: u8) {
     crate::pipeline::draw_state::SHARDED.force.store(to, Relaxed);
 }
 
+/// The one allocation a graphics bind makes (`writes`, the pipeline's eight write masks as a shared slice),
+/// against keeping the list's slice when the masks are the same.
+fn writes_allocation() {
+    let masks = [0xfu8; 8];
+    for threads in [1usize, THREADS] {
+        let best = |op: &(dyn Fn(This, usize) + Sync)| (0..8).map(|_| run(threads, 200_000, op)).fold(f64::MAX, f64::min);
+        let fresh = best(&|this, _| {
+            crate::pipeline::draw_state::edit(this, |d| d.writes = Arc::from(std::hint::black_box(masks)));
+        });
+        let kept = best(&|this, _| {
+            crate::pipeline::draw_state::edit(this, |d| {
+                let new = std::hint::black_box(masks);
+                if d.writes[..] != new {
+                    d.writes = Arc::from(new);
+                }
+            });
+        });
+        println!("{threads} threads: bind state write masks: new slice each bind {fresh:.1} ns, kept when equal {kept:.1} ns, saving {:.1} ns", fresh - kept);
+    }
+}
+
 #[test]
 #[ignore]
 fn bench_bind_hook_parts() {
@@ -97,6 +118,7 @@ fn bench_bind_hook_parts() {
     let graphics: Vec<usize> =
         (0..200u32).map(|i| pipeline(&["vertex", "pixel"], i as u8) as usize).collect();
     let mesh: Vec<usize> = (0..200u32).map(|i| pipeline(&["mesh", "pixel"], i as u8) as usize).collect();
+    writes_allocation();
     let env = std::env::vars_os().count();
     println!("{env} environment variables");
     for threads in [1usize, THREADS] {

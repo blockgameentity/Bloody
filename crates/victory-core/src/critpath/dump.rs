@@ -1,5 +1,5 @@
 //! The writer half of the recorder: the registry of per-thread rings, the family names, and the thread that
-//! appends them to the file (`file`) twice a second.
+//! appends them to the file (`file`) five times a second.
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -51,7 +51,7 @@ pub(super) fn start(path: PathBuf, signals: bool) -> bool {
     if file::write_header(&mut out, origin().1).is_err() {
         return false;
     }
-    FAMILIES.lock().extend(OWN_FAMILIES);
+    FAMILIES.lock().extend(OWN_FAMILIES.iter().copied());
     *DUMPER.lock() = Some(Dumper { out, written: 16, families_written: 0, images_written: 0 });
     SIGNALS.store(u8::from(signals), Relaxed);
     STATE.store(2, Relaxed);
