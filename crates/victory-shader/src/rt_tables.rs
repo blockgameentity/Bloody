@@ -136,6 +136,10 @@ mod goes_on_tests;
 #[path = "rt_tables/lane_tests.rs"]
 mod lane_tests;
 #[cfg(test)]
+#[cfg(test)]
+#[path = "rt_tables/meanings_tests.rs"]
+mod meanings_tests;
+#[cfg(test)]
 #[path = "rt_tables/ray_value_tests.rs"]
 mod ray_value_tests;
 #[cfg(test)]
