@@ -10,7 +10,9 @@
 //!   that is, result 0, 2 or 3 over result 1;
 //! - hit kind: the constant 0xFE or 0xFF;
 //! - a node pointer: a word as the node test, the stack or memory gave it, or with its
-//!   flag bits masked off. The instance's is the one copied only where the node's type is 6;
+//!   flag bits masked off. The instance's is the one copied only where the node's type is 6,
+//!   or the one in the SGPR that the top level's node test reads (the same SSA value, through
+//!   copies and one-source phis). That a value is in an SGPR alone says nothing;
 //! - anything else (a counter, a flag, a loaded bit) is none of these: [`Meaning::Zero`].
 
 use std::collections::{HashMap, HashSet};
@@ -69,12 +71,14 @@ fn sources(inst: &Inst) -> &[Operand] {
 struct Code<'a> {
     defs: HashMap<Value, &'a Inst>,
     phis: HashMap<Value, &'a [Value]>,
+    /// What the top level's node test reads as its node, behind its copies.
+    top_node: Option<Value>,
 }
 
 impl<'a> Code<'a> {
     /// The walk's definitions, and the joins at its exit `x`.
-    fn new(p: &'a Program, w: &[bool], x: usize) -> Self {
-        let mut code = Code { defs: HashMap::new(), phis: HashMap::new() };
+    fn new(site: &Site, p: &'a Program, w: &[bool], x: usize) -> Self {
+        let mut code = Code { defs: HashMap::new(), phis: HashMap::new(), top_node: None };
         code.phis.extend(p.blocks[x].phis.iter().map(|ph| (ph.value, ph.args.as_slice())));
         for (_, block) in p.blocks.iter().enumerate().filter(|(b, _)| w[*b]) {
             code.phis.extend(block.phis.iter().map(|ph| (ph.value, ph.args.as_slice())));
@@ -82,7 +86,42 @@ impl<'a> Code<'a> {
                 code.defs.extend(inst.writes.iter().map(|w| (w.1, inst)));
             }
         }
+        // (one node test for both levels reads bottom level nodes too)
+        if site.bottom.is_some() {
+            let test = super::walk::inst_at(p, site.test).map(|(_, i)| i);
+            let node = test.and_then(|i| i.read(Reg::V(*super::walk::address(i)?.first()?)));
+            code.top_node = node.map(|v| code.behind_copies(v));
+        }
         code
+    }
+
+    /// `v` without the moves, first lanes and one-source phis in front of it.
+    fn behind_copies(&self, mut v: Value) -> Value {
+        let mut seen = HashSet::new();
+        while seen.insert(v) {
+            if let Some(args) = self.phis.get(&v) {
+                let mut others = args.iter().copied().filter(|&a| a != v);
+                match others.next() {
+                    Some(first) if others.all(|a| a == first) => v = first,
+                    _ => break,
+                }
+                continue;
+            }
+            let Some(&inst) = self.defs.get(&v) else { break };
+            if !matches!(inst.name(), "v_mov_b32" | "s_mov_b32" | "v_readfirstlane_b32") {
+                break;
+            }
+            let source = sources(inst).first().and_then(operand_reg).and_then(|r| inst.read(r));
+            let Some(source) = source else { break };
+            v = source;
+        }
+        v
+    }
+
+    /// Whether source `k` of `inst` is the SGPR that holds the top level's node.
+    fn shared_instance(&self, inst: &Inst, k: usize) -> bool {
+        let Some(&Operand::Scalar { code, .. }) = sources(inst).get(k) else { return false };
+        inst.read(Reg::S(code)).is_some_and(|v| Some(self.behind_copies(v)) == self.top_node)
     }
 
     /// `Some`: the value is the mask of `== 6` (true) or `!= 6`.
@@ -116,9 +155,8 @@ impl<'a> Code<'a> {
         let mut from: Vec<(Value, Option<bool>)> = Vec::new();
         match inst.name() {
             "v_mov_b32" | "s_mov_b32" | "v_readfirstlane_b32" => {
-                // A node the whole wave shares in an SGPR is the top level's: an instance.
-                let shared = inst.name() == "v_mov_b32" && matches!(sources(inst).first(), Some(Operand::Scalar { .. }));
-                from.extend(read(0).map(|a| (a, at_instance.or(shared.then_some(true)))));
+                let instance = inst.name() == "v_mov_b32" && self.shared_instance(inst, 0);
+                from.extend(read(0).map(|a| (a, at_instance.or(instance.then_some(true)))));
             }
             "v_cndmask_b32" => {
                 let mask = match sources(inst).get(2) {
@@ -131,6 +169,7 @@ impl<'a> Code<'a> {
                     let keeps = sources(inst).get(k).and_then(operand_reg) == dst;
                     // A new value taken by the node's type says whose pointer it is.
                     let at = eq.filter(|_| !keeps).map(|eq| eq == set).or(at_instance);
+                    let at = at.or(self.shared_instance(inst, k).then_some(true));
                     from.extend(read(k).map(|a| (a, at)));
                 }
             }
@@ -272,7 +311,7 @@ fn value_at(p: &Program, mut b: usize, mut i: usize, r: Reg) -> Option<Value> {
 /// Refuses a site whose outputs or candidate registers do not hold what the table says.
 /// `x` is the exit's block, `c` the body's first instruction.
 pub(super) fn check(site: &Site, p: &Program, w: &[bool], x: usize, c: Option<(usize, usize)>) -> Result<(), String> {
-    let code = Code::new(p, w, x);
+    let code = Code::new(site, p, w, x);
     let outputs = site.outputs.iter().map(|o| ("output", o, value_at(p, x, 0, Reg::V(o.0))));
     let candidates = site.body.iter().zip(c).flat_map(|(body, c)| {
         body.candidates.iter().map(move |o| ("candidate", o, value_at(p, c.0, c.1, Reg::V(o.0))))
