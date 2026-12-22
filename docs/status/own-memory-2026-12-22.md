@@ -35,8 +35,9 @@ entry works with its own, sharing turns itself off for the run and the entry is 
 
 * **Expected: up to ~4.2 GiB of driver host memory, or nothing.** It depends on whether the driver refers to the binary
   object or copies it into each pipeline; that cannot be read from the CPU. Measure before turning it on.
-* Cost: one XXH3 of 2 MiB per import on the worker that imports (see the test below for the figure); it also skips a
-  2 MiB copy inside the driver per import.
+* Cost: one XXH3 of 2 MiB per import on the worker that imports: **158 us** (`the_cost_of_one_identity_of_a_two_mib_binary`,
+  test build, best of 20, machine at load ~110), so ~0.34 s summed over a load's ~2,165 imports and nothing per frame.
+  If the driver does share, it may also skip a 2 MiB copy per import (not measured).
 * Off by default because it changes how the driver is called (this driver has already corrupted the heap on one
   `VK_KHR_pipeline_binary` call).
 
