@@ -10,6 +10,7 @@ mod gather_alpha_far;
 mod primary_gather_far;
 mod irradiance_gather_far;
 mod trace_rays_binned_far;
+mod trace_rays_binned;
 
 /// Every entry.
 pub static TABLE: &[&super::Entry] = &[
@@ -24,4 +25,5 @@ pub static TABLE: &[&super::Entry] = &[
     &primary_gather_far::ENTRY,
     &irradiance_gather_far::ENTRY,
     &trace_rays_binned_far::ENTRY,
+    &trace_rays_binned::ENTRY,
 ];
