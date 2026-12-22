@@ -3,9 +3,9 @@
 use std::ffi::c_void;
 
 use ash::vk;
-use victory_pipeline::Entry;
+use victory_pipeline::{Binary, Entry};
 
-use super::Shared;
+use super::{Shared, share};
 use crate::device::Device;
 
 /// The bytes of a `VkPipelineBinaryKeyKHR`.
@@ -55,7 +55,8 @@ pub(super) fn pipeline_key(
 
 /// Makes `entry`'s binaries, then the pipeline from them: `make` gets a
 /// `VkPipelineBinaryInfoKHR` (chained before `p_next`) and must use no cache.
-/// The binary handles are destroyed whatever the create answers.
+/// A large binary comes from the shelf when sharing is on ([`super::share`]);
+/// every other handle is destroyed whatever the create answers.
 pub(super) fn create_from(
     device: &Device,
     shared: &Shared,
@@ -65,12 +66,54 @@ pub(super) fn create_from(
 ) -> Result<Vec<vk::Pipeline>, String> {
     let began = std::time::Instant::now();
     let imported_bytes: u64 = entry.binaries.iter().map(|b| b.data.len() as u64).sum();
-    let keys: Vec<vk::PipelineBinaryKeyKHR<'_>> = entry.binaries.iter().map(|b| key_of(&b.key)).collect();
     // The import takes mutable data pointers: the entry is ours, so its own
     // buffers are handed over.
-    let mut datas: Vec<Vec<u8>> = entry.binaries.into_iter().map(|b| b.data).collect();
-    let data: Vec<vk::PipelineBinaryDataKHR<'_>> =
-        datas.iter_mut().map(|d| vk::PipelineBinaryDataKHR::default().data(d)).collect();
+    let mut binaries = entry.binaries;
+    let shelf = shared.shelf.as_ref().filter(|s| !s.off());
+    let ids = if shelf.is_some() { share::ids(&binaries) } else { vec![None; binaries.len()] };
+    let made = share::with_fallback(shelf, |shelf| {
+        let none = share::Shelf::default();
+        let used = shelf.is_some() && ids.iter().any(Option::is_some);
+        let alone = vec![None; ids.len()];
+        let (shelf, ids) = shelf.map_or((&none, &alone), |shelf| (shelf, &ids));
+        let set = match shelf.assemble(ids, |missing| make_binaries(device, shared, &mut binaries, missing)) {
+            Ok(set) => set,
+            Err(why) => return (Err(why), used),
+        };
+        let guard = Handles { device, api: &shared.api, handles: set.owned };
+        let mut info = vk::PipelineBinaryInfoKHR::default().pipeline_binaries(&set.handles);
+        info.p_next = p_next;
+        let made = make(std::ptr::from_ref(&info).cast::<c_void>(), false);
+        drop(guard);
+        let made = match made {
+            Ok(p) if p.first().is_some_and(|p| *p != vk::Pipeline::null()) => Ok(p),
+            Ok(_) => Err("the create from binaries made nothing".to_owned()),
+            Err(why) => Err(why),
+        };
+        (made, set.shared)
+    });
+    shared.stats.import_us.fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    if made.is_ok() {
+        super::note_import_bytes(imported_bytes);
+    }
+    made
+}
+
+/// One `vkCreatePipelineBinariesKHR` for the binaries at `indices` (ascending): their handles, or
+/// nothing made.
+fn make_binaries(
+    device: &Device,
+    shared: &Shared,
+    binaries: &mut [Binary],
+    indices: &[usize],
+) -> Result<Vec<vk::PipelineBinaryKHR>, String> {
+    let keys: Vec<vk::PipelineBinaryKeyKHR<'_>> = indices.iter().map(|&i| key_of(&binaries[i].key)).collect();
+    let data: Vec<vk::PipelineBinaryDataKHR<'_>> = binaries
+        .iter_mut()
+        .enumerate()
+        .filter(|(i, _)| indices.contains(i))
+        .map(|(_, b)| vk::PipelineBinaryDataKHR::default().data(&mut b.data))
+        .collect();
     let keys_and_data = vk::PipelineBinaryKeysAndDataKHR::default().pipeline_binary_keys(&keys).pipeline_binary_data(&data);
     let making = vk::PipelineBinaryCreateInfoKHR::default().keys_and_data_info(&keys_and_data);
     let mut handles = vec![vk::PipelineBinaryKHR::null(); keys.len()];
@@ -82,26 +125,14 @@ pub(super) fn create_from(
             (shared.api.fp().create_pipeline_binaries_khr)(device.device().handle(), &making, std::ptr::null(), &mut output)
         }
     };
-    let guard = Handles { device, api: &shared.api, handles };
+    let mut guard = Handles { device, api: &shared.api, handles };
     if result != vk::Result::SUCCESS {
         return Err(format!("vkCreatePipelineBinariesKHR (import): {result}"));
     }
     if guard.handles.iter().any(|h| *h == vk::PipelineBinaryKHR::null()) {
         return Err("vkCreatePipelineBinariesKHR left a binary null".to_owned());
     }
-    let mut info = vk::PipelineBinaryInfoKHR::default().pipeline_binaries(&guard.handles);
-    info.p_next = p_next;
-    let made = make(std::ptr::from_ref(&info).cast::<c_void>(), false);
-    drop(guard);
-    shared.stats.import_us.fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-    match made {
-        Ok(p) if p.first().is_some_and(|p| *p != vk::Pipeline::null()) => {
-            super::note_import_bytes(imported_bytes);
-            Ok(p)
-        }
-        Ok(_) => Err("the create from binaries made nothing".to_owned()),
-        Err(why) => Err(why),
-    }
+    Ok(std::mem::take(&mut guard.handles))
 }
 
 /// Binary handles destroyed when dropped.

@@ -36,6 +36,9 @@ pub(in crate::list) fn enabled() -> bool {
     if let Some(on) = TEST_ON.with(std::cell::Cell::get) {
         return on;
     }
+    if let Some(on) = victory_core::ab::live::get(victory_core::ab::live::Live::StampPrefetch) {
+        return on;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !std::env::var_os("VICTORY_STAMP_PREFETCH").is_some_and(|v| v == "0"))
 }

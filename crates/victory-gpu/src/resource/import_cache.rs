@@ -319,7 +319,9 @@ pub(crate) fn covered_device_address(address: u64, size: u64) -> Option<u64> {
         return None;
     }
     static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if enabled() && *FAST.get_or_init(|| !std::env::var_os("VICTORY_COVERED_FAST").is_some_and(|v| v == "0")) {
+    let fast = victory_core::ab::live::get(victory_core::ab::live::Live::CoveredFast)
+        .unwrap_or_else(|| *FAST.get_or_init(|| !std::env::var_os("VICTORY_COVERED_FAST").is_some_and(|v| v == "0")));
+    if enabled() && fast {
         let tiles_on = crate::phys::vram_tiles::enabled();
         let tiles_gen = if tiles_on { crate::phys::vram_tiles::generation() } else { 0 };
         let (mirrors_gen, imports_gen) = tables_generation();

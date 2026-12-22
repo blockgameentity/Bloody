@@ -35,6 +35,9 @@ thread_local! {
 }
 
 fn enabled() -> bool {
+    if let Some(on) = victory_core::ab::live::get(victory_core::ab::live::Live::RoomCache) {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var_os("VICTORY_ROOM_CACHE").is_some_and(|v| v == "0"))
 }

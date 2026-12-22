@@ -37,6 +37,9 @@ pub(super) static FORCE: AtomicU64 = AtomicU64::new(0);
 
 /// Which parts are on (`VICTORY_TAINT_DROP_FAST=0` = none).
 pub(super) fn mask() -> u32 {
+    if let Some(on) = victory_core::ab::live::get(victory_core::ab::live::Live::TaintDropFast) {
+        return if on { ALL } else { 0 };
+    }
     #[cfg(test)]
     {
         let f = FORCE.load(Relaxed);

@@ -82,9 +82,11 @@ pub fn create_info(w: [u32; 4], compare: bool, caps: Caps) -> vk::SamplerCreateI
     let s = Sharp::decode(w);
     let linear = |f: u8| if f == 1 || f == 3 { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
     let aniso = (s.mag >= 2 || s.min >= 2) && caps.anisotropy && s.aniso_log2 > 0;
-    // No mip filter pins the sample to the first level allowed by the S# minimum.
+    // No mip filter reads the first level the S# minimum allows. Vulkan picks mag or min filter by
+    // the *clamped* LOD, so a range of zero width would use the mag filter for every footprint: a
+    // quarter level (the specification's own recipe) keeps both filters and still rounds to it.
     let (min_lod, max_lod) = if s.mip == 0 {
-        (s.min_lod, s.min_lod)
+        (s.min_lod, s.min_lod + no_mip_range())
     } else {
         (s.min_lod, s.max_lod.max(s.min_lod))
     };
@@ -241,6 +243,14 @@ const _: () = assert!(SAMPLER_COUNT == 2 * COMPARE_HALF);
 #[cfg(test)]
 #[path = "sampler_state_tests.rs"]
 mod tests;
+
+/// `VICTORY_SAMPLER_NOMIP_RANGE=0`: a sampler with no mip filter gets `maxLod == minLod` (old).
+fn no_mip_range() -> f32 {
+    static RANGE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *RANGE.get_or_init(|| {
+        if std::env::var_os("VICTORY_SAMPLER_NOMIP_RANGE").is_some_and(|v| v == "0") { 0.0 } else { 0.25 }
+    })
+}
 
 /// `VICTORY_SAMPLER_MIN_LOD=<lod>` (diagnostic, off): every S# sampler skips the levels finer
 /// than `lod` (min and max LOD raised to it), to tell a texture whose fine levels hold no
