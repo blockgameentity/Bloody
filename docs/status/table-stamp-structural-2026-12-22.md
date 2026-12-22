@@ -22,9 +22,9 @@ Data: `target/loop/w232-pcf-quarantine` (`counters-1-1.json`, `report.txt`). No 
 | (d) stamp at submit, used tables only | ~0 beyond owed tables (1.65M table sets already skipped) | `VICTORY_STAMP_DEFER` was slower live (w195-w198); no |
 
 Emitter today: the resolve helpers read tag, length, address (+16) and stride from the slot (host import over
-PCIe), then range-check the address against the guard's table. (a) adds two dependent loads per resolve of a
-tagged address (root, leaf, both in VRAM if the table is placed there). The resolves are hoisted out of loops
-today (`VICTORY_RESOLVE_LICM`), but **the GPU cost is not measured**.
+PCIe), then range-check the address against the guard's table. (a) adds three dependent loads per resolve of a
+tagged address (the header word, root, leaf; in VRAM if placed there). Many resolves are hoisted out of loops
+today (`VICTORY_RESOLVE_LICM`), not all (table below); **the GPU time is not measured**.
 
 ## Plan (the ms are estimates, none measured)
 
@@ -75,6 +75,33 @@ key audit. The modules built are `spirv-val` clean.
   translate or skip.
 - A guard-less module passes the tag through: the host must not tag for one.
 - Host memory: 32 KiB per 256 MiB of mapped span, plus a 32 KiB root.
+
+## GPU cost of `VICTORY_TITLE_ADDR=1` on w232's top 10 pipelines (static SPIR-V, 2026-12-22)
+
+`scripts/kernel-static` off/on, wave 32, the 12 stages of the ten pipelines of `report.txt`'s `tax` list. A tagged
+resolve adds ~44-49 SPIR-V instructions and **3 dependent loads** (header +48, root, leaf); an untagged one adds a
+compare and a branch. "copies" = added global loads / 3, the translate sites after the emitter's inlining.
+
+| program | ms/frame (pipeline) | instrs off -> on | copies | of them in a loop |
+|---|---|---|---|---|
+| b2c93c42 ShadowMasks_Checkerboard_NoHair | 3.1 | 29628 -> 30293 (+2.2 %) | 15 | 14 |
+| af41f5f8 + 3e15e653 LinearDepthSkin | 1.8 | +49 each (+0.4 %, +13 %) | 1 + 1 | 0 |
+| e93df671 GatherRaymarchedLocalLights16 | 1.8 | 30179 -> 30918 (+2.4 %) | 16 | 15 |
+| 19f092b5 ScreenProbes_ActivateRays | 1.6 | 74353 -> 79903 (+7.5 %) | 126 | 125 |
+| 0c9f3d9e ShadowMasks_HairOnly | 1.4 | 38319 -> 38984 (+1.7 %) | 15 | 14 |
+| 606e9bee + 000d0757 TiledLighting | 0.8 | +49 each (+6.8 %, +0.4 %) | 1 + 1 | 0 |
+| 5f4a8014 FinalGather | 0.8 | 7735 -> 7784 (+0.6 %) | 1 | 0 |
+| 8e2d5008 ReconstructRaymarch | 0.8 | 15337 -> 15386 (+0.3 %) | 1 | 0 |
+| 4f426e1f SSSPrefilterHalf | 0.7 | 4878 -> 4928 (+1.0 %) | 1 | 0 |
+| edd83d08 ScreenProbe_RayMiss | 0.7 | 41112 -> 42244 (+2.8 %) | ~41 | ~40 |
+
+"In a loop" is static: how often a copy runs per invocation is not known.
+
+**Against the CPU side:** today the switch saves **0 ms** (nothing publishes the table or tags an address), and the
+stage 2 saving (~5 ms of `table_stamp` on the path) is an estimate. The GPU side is real added work, up to 3 extra
+dependent loads at every resolve, in loops in five of the ten. Neither side is shown to win, so it **stays opt-in**.
+Before stage 2 the walk has to get cheaper (cache the root and leaf address per invocation, or hoist the walk with
+the resolve) or the gate below has to show it is free.
 
 ## Not proved
 
