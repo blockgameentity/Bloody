@@ -122,15 +122,18 @@ fn a_call_that_contained_a_recorded_wait_counts_only_from_the_waits_end() {
     let b = hle_begin(true);
     let w = wait_begin();
     std::thread::sleep(std::time::Duration::from_millis(30));
+    let tail = std::time::Instant::now();
     wait_end(w, 1, 0, Stamp::default(), 258, event::wait_flags::TIMEOUT);
     std::thread::sleep(std::time::Duration::from_millis(1));
     hle_end(fam, b, 0);
+    let tail = tail.elapsed();
     let trace = read(&path);
     let th = trace.threads.iter().find(|t| !t.events.is_empty()).unwrap();
     let wait = th.events.iter().find(|e| e.kind() == Some(Kind::Wait)).unwrap();
     let call = th.events.iter().find(|e| e.flags & span_flags::HLE != 0).unwrap();
     assert!(call.a >= wait.t, "starts after the wait ended: {} < {}", call.a, wait.t);
-    assert!(call.t - call.a < 10_000_000);
+    // No longer than the time since the wait's end as the test saw it (a sleep can overshoot by much).
+    assert!(u128::from(call.t - call.a) <= tail.as_nanos(), "{} ns of a tail of {tail:?}", call.t - call.a);
 }
 
 #[test]
