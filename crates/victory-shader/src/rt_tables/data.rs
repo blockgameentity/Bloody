@@ -15,6 +15,12 @@ mod ppr_raytrace;
 mod gather_alpha;
 mod irradiance_gather;
 mod primary_gather;
+mod deferred_gather_shared;
+mod screen_probes_trace_rays_bvh_mixed_shader_binning_with_far;
+mod screen_probes_trace_rays_bvh_shared_shader_binning;
+mod screen_probes_trace_rays_bvh_mixed_shader_binning;
+mod deferred_gather_mixed;
+mod screen_probes_trace_rays_bvh_shared_shader_binning_with_far;
 
 /// Every entry.
 pub static TABLE: &[&super::Entry] = &[
@@ -29,6 +35,12 @@ pub static TABLE: &[&super::Entry] = &[
     &primary_gather_far::ENTRY,
     &irradiance_gather_far::ENTRY,
     &trace_rays_binned_far::ENTRY,
+    &deferred_gather_shared::ENTRY,
+    &screen_probes_trace_rays_bvh_mixed_shader_binning_with_far::ENTRY,
+    &screen_probes_trace_rays_bvh_shared_shader_binning::ENTRY,
+    &screen_probes_trace_rays_bvh_mixed_shader_binning::ENTRY,
+    &deferred_gather_mixed::ENTRY,
+    &screen_probes_trace_rays_bvh_shared_shader_binning_with_far::ENTRY,
     &trace_rays_binned::ENTRY,
     &ppr_raytrace::ENTRY,
     &gather_alpha::ENTRY,
