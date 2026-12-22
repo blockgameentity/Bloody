@@ -241,6 +241,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_CVT_RPI",
     // `0`: a `pack2` output's second row is `row + 1`, not the one `PSV0` leaves unnamed (`victory_shader::pack2`).
     "VICTORY_PACK2_PSV_ROW",
+    // `0`: the high halves of a `pack2` row go to its second row, not to a private `Location`.
+    "VICTORY_PACK2_CHANNELS",
     // `0`: 16-bit results always round to nearest even, whatever `MODE` the program set (`emitter/round16.rs`).
     "VICTORY_MODE_ROUND",
     // `1`: a load through a table view past its stamped byte length reads 0 (`emitter/memory_guard.rs`).

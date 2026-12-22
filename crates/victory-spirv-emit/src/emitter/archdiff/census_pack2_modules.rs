@@ -1,4 +1,4 @@
-//! Every container of `shaders.rpf` translated with `VICTORY_PACK2_PSV_ROW` off and on.
+//! Every container of `shaders.rpf` translated with `VICTORY_PACK2_CHANNELS` off and on.
 //!
 //! `pack2_modules`: a program without a `pack2` output must be the same bytes (and the same
 //! refusal), every changed module must pass `spirv-val`, and in every linked pair (the books of
@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use victory_game::sgd5;
-use victory_shader::native::native_programs;
+use victory_shader::native::{StageIo, native_programs};
 use victory_shader::{Container, FourCC};
 use victory_spirv::enums::StorageClass;
 use victory_spirv::ops::Op;
@@ -89,6 +89,9 @@ fn pass(units: &[Unit], keep: &BTreeSet<&str>, against: Option<&[Outcome]>) -> (
                 .spawn_scoped(scope, || loop {
                     let at = next.fetch_add(1, Ordering::Relaxed);
                     let Some(unit) = units.get(at) else { break };
+                    if at % 1000 == 0 {
+                        println!("progress {at} of {}", units.len());
+                    }
                     let translated = std::panic::catch_unwind(|| {
                         victory_shader::emit::with_program(&unit.hash, || crate::driver::translate(&unit.bytes))
                     });
@@ -141,21 +144,24 @@ fn pack2_modules() {
         if programs.is_empty() {
             continue;
         }
-        let pack2 = programs.iter().any(|p| outputs(p).iter().any(|o| o.pack2));
+        // Outputs, or a pixel program's inputs: `VICTORY_PACK2_CHANNELS` changes both.
+        let pack2 = programs.iter().any(|p| {
+            outputs(p).iter().any(|o| o.pack2) || matches!(&p.io, StageIo::Ps { inputs, .. } if inputs.iter().any(|i| i.pack2))
+        });
         units.push(Unit { hash, bytes, pack2 });
     }
     let mut linked = pairs();
     linked.extend(BROKEN.iter().map(|&(v, p)| (v.to_owned(), p.to_owned())));
     let keep: BTreeSet<&str> = linked.iter().flat_map(|(v, p)| [v.as_str(), p.as_str()]).collect();
-    println!("containers {}, with pack2 outputs {}, linked pairs {}", units.len(), units.iter().filter(|u| u.pack2).count(), linked.len());
+    println!("containers {}, with pack2 outputs or inputs {}, linked pairs {}", units.len(), units.iter().filter(|u| u.pack2).count(), linked.len());
     // What a run on NVIDIA sets.
     victory_shader::emit::set_host_max_wave(32);
 
     // SAFETY: no translator thread is running between the passes.
-    unsafe { std::env::set_var("VICTORY_PACK2_PSV_ROW", "0") };
+    unsafe { std::env::set_var("VICTORY_PACK2_CHANNELS", "0") };
     let (off, off_modules, _) = pass(&units, &keep, None);
     // SAFETY: as above.
-    unsafe { std::env::remove_var("VICTORY_PACK2_PSV_ROW") };
+    unsafe { std::env::remove_var("VICTORY_PACK2_CHANNELS") };
     let (on, on_modules, invalid) = pass(&units, &keep, Some(&off));
 
     let mut count = BTreeMap::new();
