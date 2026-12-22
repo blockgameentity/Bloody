@@ -199,9 +199,11 @@ impl Flow<'_> {
             let r = Reg::V(r);
             let mut t = state.remove(&r).unwrap_or_default();
             self.end(&mut t, lanes);
-            self.add(&mut t, Kind::Candidate(k), lanes);
+            // The candidates are lanes of those that entered the walk.
+            let ran = self.lanes.and(lanes, self.entry[k].0);
+            self.add(&mut t, Kind::Candidate(k), ran);
             if m.pointer() {
-                self.add(&mut t, Kind::Address, lanes);
+                self.add(&mut t, Kind::Address, ran);
             }
             state.insert(r, t);
         }
