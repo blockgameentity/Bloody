@@ -40,3 +40,20 @@ unkeyed switches; report section, json, `--vs`.
 - A switch that only matters on threads that never reset a list flips at once (stamp workers).
 
 Next: graphics (pixel) variants, the same plan on the graphics pipeline cache.
+
+## Tests run (after merging `main`, through the swarm slot)
+
+- `victory-core ab::` 10 passed; `victory-gpu` (ab, compute, bind_facts, gpu_time, ch, drop_fast, room_cache,
+  prefetch filter) 55 passed; `victory-shaders` (key_audit, fast_cache, variant) 14 passed.
+- `victory-harness` 448 tests: 447 passed, 1 failed (a wrong pair count in the new report test), fixed; the
+  3 `inrun` tests then passed. The rest of the harness suite was not rerun after that one-number test edit.
+
+## First run
+
+A null arm (`VICTORY_BIND_FACTS=1`, its default) beside one real switch, short blocks so 8 cycles fit:
+
+```sh
+scripts/gpu env VICTORY_CRIT_PATH=1 ./target/release/victory-soak --window --warm-auto --max-rss 20480 \
+  --for 240 --ab-switch-block 20 --ab-switches 'VICTORY_BIND_FACTS=1,VICTORY_CH_PARAMS_ONCE=0' \
+  --out target/loop/ab-first -- ./target/release/victory run <title.exe> --execute
+```

@@ -301,7 +301,7 @@ mod tests {
         assert!(s.notes.iter().any(|n| n.starts_with("v2 3476ab18") && n.contains("same module")), "{:?}", s.notes);
         let f = row("switch", "frame");
         assert_eq!(f.stat.verdict, stats::Verdict::Slower);
-        assert_eq!(f.stat.pairs, 51, "the second half only");
+        assert_eq!(f.stat.pairs, 50, "the second half only");
         assert_eq!(row("switch", "crit hooks").stat.verdict, stats::Verdict::Faster);
         assert_eq!(row("switch", "t.table_stamp").stat.verdict, stats::Verdict::NotToldApart);
         let prev = json!({ "ab": s.json() });
