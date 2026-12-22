@@ -118,14 +118,18 @@ pub(crate) struct Candidate {
     pub bytes: u64,
 }
 
-/// Whether any stream opens a pass with `image` as a colour target.
-fn renders_into(streams: &[Stream], image: u64) -> bool {
-    let image = handles::image(image);
-    streams.iter().any(|s| {
-        s.commands()
-            .iter()
-            .any(|c| matches!(c, Command::BeginTarget { color, .. } if color.iter().any(|&(i, _, _)| i == image)))
-    })
+/// Which candidates some stream opens a pass on as a colour target. One walk over the commands
+/// whatever the number of candidates: this runs on the submitting thread, switch on or off.
+fn rendered(streams: &[Stream], candidates: &[Candidate]) -> Vec<bool> {
+    let mut found = vec![false; candidates.len()];
+    for command in streams.iter().flat_map(|s| s.commands()) {
+        let Command::BeginTarget { color, .. } = command else { continue };
+        for (candidate, found) in candidates.iter().zip(&mut found) {
+            let image = handles::image(candidate.image);
+            *found |= color.iter().any(|&(i, _, _)| i == image);
+        }
+    }
+    found
 }
 
 /// Appends to the last stream one copy per candidate the streams render into; `place` answers the
@@ -136,10 +140,13 @@ pub(crate) fn plan(
     copy: bool,
     place: impl Fn(u64, u64) -> Option<(u64, u64)>,
 ) -> Vec<usize> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
     let mut commands = Vec::new();
     let mut copied = Vec::new();
-    for c in candidates {
-        if !renders_into(streams, c.image) {
+    for (c, drawn) in candidates.iter().zip(rendered(streams, candidates)) {
+        if !drawn {
             continue;
         }
         WRITTEN.fetch_add(1, Relaxed);
