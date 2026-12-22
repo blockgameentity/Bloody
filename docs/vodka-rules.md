@@ -104,8 +104,9 @@ timed dumps. A black UI texture alone does not establish a black screen.
 
 ### Sampler state on Vulkan
 
-With `VICTORY_SAMPLER_STATE=1`, a sampler with no mip filter pins both LOD
-limits to the console minimum, as in vodka's `larp-gpu/src/sampler.rs`.
+With `VICTORY_SAMPLER_STATE=1`, a sampler with no mip filter allows a quarter
+level above the console minimum. Equal limits, as in vodka's D3D12 layer, make
+Vulkan use the magnification filter for every footprint.
 Plain minimum and maximum filters use Vulkan sampler reduction when the
 device enables it. Comparison samplers retain weighted averaging. Mirror
 clamp now requires the enabled feature and falls back to mirrored repeat.
@@ -1028,3 +1029,17 @@ Run `target/loop/w103-ab/0-plain/at-80`. Numbers are from `magick -alpha off`, s
 - **Next lead:** the data, not the code. The calm expression is clean with the same programs, the accumulation is gated on the
   mask weight, and the weights come from per-vertex wrinkle/blend data. Compare the layer CB and the mask texel for draw #326
   in a clean and a facet frame, and the MS's interpolants 2 (`attr2.xyzw` -> `v59/v60/v55/v56`) and 9..11. GPU check below.
+
+## Rechecked at `da4549a` (v0.8.1, 2026-12-19) on 2026-12-22
+
+| change since `6a4f304` | ours |
+|---|---|
+| `599d6c4` rounded point samples: `CS_MinMaxGenerateMipMaps` point-samples at `u = n/w` with `TRUNC_COORD` clear; nudged by 1/512 texel | **open**. The stand-in sampler is linear there with `VICTORY_SAMPLER_STATE` off; with it on the sample is point but not nudged |
+| `599d6c4` cube arrays (layer = face + 8 * slice) | **same** (`image_ext::cube_layer`) |
+| `599d6c4` `SUN_TILE_PACK` is now on by default (`LARP_SUN_TILE_PACK=0` off) | **open**, code words `0x1330`, `0x1354`; semantics not worked out |
+| `599d6c4` shadow-mask sampling body wave-local at wave 32 | speed; ours is `VICTORY_LANE_EXACT_LOOPS` |
+| `599d6c4` submerged volumetric columns | underwater only, not looked at |
+| `9eaebdc`, `e4cf540`, `7fc1ea0`, `678d3ed` | D3D12 limits, their mip bias, their lighting split, overlay: **c** |
+| `65c272d`, `8df4d24`, `136d72f` streamed textures and caches | runtime of their layer, not compared |
+
+The ray-tracing replacement shaders belong to the ray-tracing areas.

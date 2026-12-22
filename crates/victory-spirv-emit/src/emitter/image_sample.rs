@@ -282,10 +282,19 @@ impl<'a> Emitter<'a> {
         // A comparison sampler may only read a depth image: anything else
         // (the stand-in, a colour format) takes the plain sampler and a
         // comparison made here.
-        let guard = match dref {
+        let mut guard = match dref {
             Some(_) => self.dref_guard(b, inst, *rsrc, *sampler),
             None => None,
         };
+        if let (Some(guard), Some(sampler)) = (guard.as_mut(), *sampler)
+            && !mods.derivs
+            && !mods.lod
+            && !mods.offset
+            && super::pcf::on()
+            && super::gather::fits(img_dim)
+        {
+            guard.pcf = self.sampler_is_point(b, inst, sampler);
+        }
         if pcf && let (Some(dref), Some(sampler)) = (gather_dref, *sampler) {
             let func = self.gather_compare_func(b, inst, Some(sampler));
             let point = self.sampler_is_point(b, inst, sampler);

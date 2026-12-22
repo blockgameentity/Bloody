@@ -112,8 +112,10 @@ fn the_sampler_comes_from_the_s_sharp() {
     assert!(o.contains(&(Op::ImageSampleDrefExplicitLod as u32)));
     // A non-depth image (the stand-in, a colour format) takes the plain
     // sampler and a comparison made in the shader: no Dref on it.
-    assert!(o.contains(&(Op::ImageSampleExplicitLod as u32)), "the non-depth fallback samples plain");
-    assert!(o.contains(&(Op::FOrdLessThanEqual as u32)), "and compares by the S# function");
+    // Each texel is compared and the results filtered, as the console does: a gather, not one
+    // filtered sample.
+    assert!(o.contains(&(Op::ImageGather as u32)), "the non-depth fallback gathers the footprint");
+    assert!(!o.contains(&(Op::ImageSampleExplicitLod as u32)), "and takes no filtered texel");
     let words_c: Vec<u32> = cmp.spirv.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let ec = victory_shader::sampler_spec::entries(&words_c);
     // The comparison sample and the guard's plain fallback.
@@ -159,4 +161,23 @@ fn a_sampler_the_branch_chose_among_literals_hands_both_to_the_host() {
     let o = ops(&t.spirv);
     assert!(o.contains(&(Op::Select as u32)), "the index is picked by the words held");
     assert!(o.contains(&(Op::IMul as u32)), "with the run-time hash as the fallback");
+}
+
+/// The min/max shadow pyramid's S# (`CS_MinMaxGenerateMipMaps`): word 2 is `s_brev_b32 s18, 40`
+/// (0x14000000: point, point mips) and word 1's `s_mov_b32`, word 0 `s_movk_i32`. All four words
+/// are constants, so the host is handed the sampler.
+#[test]
+fn a_sharp_word_built_by_bit_reverse_is_a_literal() {
+    // SAFETY: this test owns its process (nextest).
+    unsafe { std::env::set_var("VICTORY_SAMPLER_STATE", "1") };
+    let mut body = vec![
+        0xB010_0092, // s_movk_i32 s16, 0x92
+        0xBE91_03FF, 0x00C0_0000, // s_mov_b32 s17, 0x00c00000
+        0xBE92_0BA8, // s_brev_b32 s18, 40
+        0xBE93_0380, // s_mov_b32 s19, 0
+    ];
+    body.extend(mimg_dim(1, 0x27, 10, 0, 0xF, false, false));
+    let t = translate(&body, None);
+    assert_eq!(t.samplers, vec![[0x92, 0x00c0_0000, 0x1400_0000, 0]]);
+    assert!(!ops(&t.spirv).contains(&(Op::IMul as u32)), "no run-time hash");
 }
