@@ -23,6 +23,7 @@
 //! (`v_cmp_gt_u32 vcc, 0xffff, vC`), the registers read after X with their
 //! meaning, and which committed fields are loaded after X.
 
+pub mod cut;
 mod region;
 use crate::gfx10::{Fields, Instruction, Operand};
 use crate::ir::{self, Reg};
@@ -149,6 +150,10 @@ pub static SHADOW32: &[Program] = include!("rt_sites/shadow32.rs");
 /// Per program of [`SHADOW32`], per site: the candidate body `C .. J`.
 #[rustfmt::skip]
 pub static BODIES: &[&[(u32, u32)]] = include!("rt_sites/shadow32_bodies.rs");
+
+/// Per program of [`SHADOW32`]: [`cut::key`] of its code.
+#[rustfmt::skip]
+pub static CODE_KEYS: &[(usize, u64)] = include!("rt_sites/shadow32_keys.rs");
 
 /// The sites of the program with our hash `ours`, if it is in a table.
 pub fn of(ours: u64) -> Option<&'static Program> {
