@@ -439,8 +439,13 @@ mod width {
         assert_eq!(super::super::holding(), 1);
         // The writer's list ran at issue: the title's 32-bit write of 5 (memory first, as `issue` does), then its
         // point (graphics value 3).
+        let publishing = super::super::Publishing::begin();
         word.store(5, SeqCst);
+        // The poll (every 250 us) reads the 5 now and must not end the hold: no writer is known yet.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(ISSUED.lock().is_empty(), "released before the writer's point was recorded");
         l.label_written(at, 4, 5, Some([3, 0]));
+        drop(publishing);
         wait_for("the waiter is issued", || !ISSUED.lock().is_empty());
         assert_eq!(*ISSUED.lock(), vec![(1, [3, 0])], "released with a GPU wait on the writer's value");
         assert_eq!(counter("label_cross_released"), 1, "ended through the other width's fence");
@@ -452,10 +457,26 @@ mod width {
         let narrow = crate::list::label_fence(at, false);
         l.wait(3, narrow, 0x11, 0x5);
         assert!(l.submit(3, Graphics, true, 2).is_none());
+        let publishing = super::super::Publishing::begin();
         word.store(0x1_0000_0011, SeqCst);
+        // A wait that arrives now, already reading the value, is held for the point as well.
+        l.wait(4, narrow, 0x11, 0x11);
+        assert!(l.submit(4, Graphics, true, 3).is_none(), "met without its writer's point");
         l.label_written(at, 8, 0x1_0000_0011, Some([4, 0]));
-        wait_for("the second waiter is issued", || ISSUED.lock().len() == 2);
-        assert_eq!(ISSUED.lock()[1], (2, [4, 0]));
-        assert!(l.label_known(narrow, 0x11) && !l.label_known(narrow, 0x12));
+        drop(publishing);
+        wait_for("both waiters are issued", || ISSUED.lock().len() == 3);
+        let mut last = ISSUED.lock()[1..].to_vec();
+        last.sort_unstable();
+        // One lane: the first of the two carries the wait, and it covers the other.
+        assert_eq!(last.iter().filter(|(_, p)| *p == [4, 0]).count(), 1, "{last:?}");
+        assert_eq!(ISSUED.lock()[1].1, [4, 0], "the first one issued");
+        assert_eq!([last[0].0, last[1].0], [2, 3]);
+        // A value no submission published (a CPU write) still ends a hold by the poll.
+        l.wait(5, narrow, 0x12, 0x11);
+        assert!(l.submit(5, Graphics, true, 4).is_none());
+        word.store(0x1_0000_0012, SeqCst);
+        wait_for("the poll ends the hold", || ISSUED.lock().len() == 4);
+        assert_eq!(counter("poll_resolved"), 1);
+        assert!(l.label_known(narrow, 0x11) && !l.label_known(narrow, 0x13));
     }
 }

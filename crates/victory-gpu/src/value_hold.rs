@@ -318,8 +318,14 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
                 cuts += 1;
                 flush(sink, &mut segment, &mut writes, &mut skin, &mut active_waits, queued_wait, false);
             }
-            // Read now: an earlier segment just issued or another queue may have written it.
+            // Read now: an earlier segment just issued or another queue may have written it. With label
+            // points it is still told, to follow the writer's point as above.
             if wait.is_met() || (sink.label_points() && sink.label_known(fence, value)) {
+                if sink.label_points() {
+                    let (fence, value, now) = wait.hold_now();
+                    sink.queue_wait(fence, value, now);
+                    crate::record::xqueue::note_label_joined();
+                }
                 continue;
             }
             let (fence, value, now) = wait.hold_now();

@@ -13,6 +13,8 @@
 //! the poll (w198: every wait is 64-bit, `write32` is the title's usual label write). A write now
 //! also tells the other width's fence, with the value a wait of that width would read.
 
+use std::sync::atomic::Ordering::SeqCst;
+
 use super::*;
 use crate::list::{label_fence, label_value};
 
@@ -52,6 +54,36 @@ pub(super) static LSTATS: Mutex<super::super::model::LabelStats> = Mutex::new(su
     resolved_at_wait: 0,
     evicted: 0,
 });
+
+/// Submissions between making their label values visible (memory, or `fence_async::note_in_flight`)
+/// and [`Live::label_written`] recording the point that carried them.
+static PUBLISHING: AtomicU64 = AtomicU64::new(0);
+
+/// Held by an issue from before its label values can be read until [`Live::label_written`] was told of
+/// all of them. A reader that sees such a value meanwhile knows no writer for it: the poll would end the
+/// hold, and a new wait would be met, with no GPU wait on the writer's point. While one is alive neither
+/// takes a label's visible value; `label_written` ends the hold, or the next poll does. (Telling the point
+/// first is no way out: the waiter could then issue a newer write of the label, which this one overwrites.)
+pub struct Publishing(());
+
+impl Publishing {
+    pub fn begin() -> Self {
+        PUBLISHING.fetch_add(1, SeqCst);
+        Publishing(())
+    }
+}
+
+impl Drop for Publishing {
+    fn drop(&mut self) {
+        PUBLISHING.fetch_sub(1, SeqCst);
+    }
+}
+
+/// Whether the value read of `fence` may be one whose writer is not recorded yet. Ask with the model
+/// locked, after the read: a write published before that has its point in the model.
+pub(super) fn unattributed(fence: FenceId) -> bool {
+    fence as u64 >> 63 == 1 && PUBLISHING.load(SeqCst) > 0
+}
 
 impl<P: Send + 'static> Live<P> {
     /// A label write of `bytes` (4 or 8) of `value` at `at` was done by a submission just issued at
