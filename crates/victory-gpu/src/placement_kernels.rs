@@ -123,7 +123,7 @@ pub(crate) fn page_mates(views: &[View], at: usize) -> Vec<View> {
 static SAID: LazyLock<Mutex<HashMap<(String, u64, u64, bool), (String, u64)>>> = LazyLock::new(Default::default);
 
 /// A compute dispatch of `list` on a census frame resolved these views.
-pub(crate) fn on_dispatch(list: usize, writes: &[(u64, u64)], reads: &[(u64, u64)], mut classify: impl FnMut(u64, u64) -> Class) {
+pub(crate) fn on_dispatch(list: usize, writes: &[(u64, u64)], reads: &[(u64, u64)], skipped: bool, mut classify: impl FnMut(u64, u64) -> Class) {
     let filter = kernels();
     let spans = ranges();
     if filter.is_empty()
@@ -188,15 +188,18 @@ pub(crate) fn on_dispatch(list: usize, writes: &[(u64, u64)], reads: &[(u64, u64
         } else {
             ("-", 0)
         };
+        // All the pages of a host view, not only the first: an edge page shared with a neighbour, or the whole view.
+        let [granules, tiles, banned, cooling] = if host { crate::phys::vram_tiles::granule_census(a, n) } else { [0; 4] };
         let mates: Vec<String> = page_mates(&views, i)
             .iter()
             .map(|&(x, s, l)| format!("{}:{s:#x}+{l}", if x == Access::Write { "W" } else { "R" }))
             .collect();
         tracing::info!(
-            "placement-kernel|{hash}|{label}|{}|{a:#x}+{n}|page_off={:#x}|{cell}|first_blocking_page={page:#x} reason={reason}|page_mates=[{}]",
+            "placement-kernel|{hash}|{label}|{}|{a:#x}+{n}|page_off={:#x}|{cell}|first_blocking_page={page:#x} reason={reason}|page_mates=[{}]|granules={granules} tiles={tiles} banned={banned} cooling={cooling}{}",
             if access == Access::Write { "W" } else { "R" },
             a % GRANULE,
-            mates.join(" ")
+            mates.join(" "),
+            if skipped { "|skipped" } else { "" }
         );
     }
 }

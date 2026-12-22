@@ -511,6 +511,9 @@ fn record_barriers(this: This, barriers: &[Barrier]) {
     if barriers.is_empty() {
         return;
     }
+    for b in barriers {
+        victory_vulkan::barrier_ask::legacy(b.flags);
+    }
     record_memory_barrier(this);
     if !crate::target::has_any_depth_uav_twin() {
         return;
@@ -916,6 +919,10 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
 /// (Arguments may be what earlier shaders wrote from here on:
 /// `State::synced`.)
 extern "win64" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    // Counted at the title's call, not again when a queued barrier runs.
+    if !defer::replaying() {
+        victory_vulkan::barrier_ask::sync(flags, control);
+    }
     if defer::take(this, || defer::Op::MemoryBarrier) {
         return;
     }
@@ -1917,10 +1924,17 @@ fn enhanced_read(count: u32, groups: *const u8) -> Enhanced {
     if !skip_barriers() {
         let mut raw: Vec<[u32; 4]> = Vec::new();
         // SAFETY: `groups` points to `count` title barrier groups (or null).
-        let parsed = unsafe { group_barriers(groups, count, |_, words| raw.push(words)) };
+        let parsed = unsafe {
+            group_barriers(groups, count, |kind, words| {
+                victory_vulkan::barrier_ask::enhanced(kind, words);
+                raw.push(words);
+            })
+        };
         if !parsed {
             read.memory = EnhancedMemory::Full;
-        } else if let Some(b) = victory_vulkan::command::enhanced_memory_barrier(&raw) {
+            return read;
+        }
+        if let Some(b) = victory_vulkan::command::enhanced_memory_barrier(&raw) {
             read.memory = EnhancedMemory::One(b);
         }
     }

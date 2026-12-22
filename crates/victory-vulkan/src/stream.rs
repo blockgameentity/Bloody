@@ -1007,7 +1007,10 @@ impl Stream {
             if clamp.starts_batch(command_index) {
                 if commands.pass_is_open() && last_begin.is_some() {
                     commands.end_rendering();
-                    crate::barrier_census::pass_closed(crate::barrier_census::Close::Clamp);
+                    // In front of a `BeginTarget` (`indirect_clamp::hoist`) that pass ends anyway.
+                    if !matches!(command, Command::BeginTarget { .. }) {
+                        crate::barrier_census::pass_closed(crate::barrier_census::Close::Clamp);
+                    }
                     pending.push(commands, open.close_barriers(), coalesce);
                     reopen_pending = last_begin;
                 }

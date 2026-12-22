@@ -56,7 +56,7 @@ pub(crate) mod coherent;
 #[path = "vram_tiles_kw.rs"] pub(in crate::phys) mod kw;
 #[path = "vram_tiles_texhyg.rs"] mod texhyg;
 pub(crate) use texhyg::demote_for_texture;
-pub(crate) use cause::{Exclusion, cpu_census, range_exclusion};
+pub(crate) use cause::{Exclusion, cpu_census, granule_census, range_exclusion};
 #[cfg(test)]
 pub(crate) use cause::exclusion_with;
 pub(crate) use whole::keep_whole;

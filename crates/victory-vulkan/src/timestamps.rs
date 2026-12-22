@@ -64,10 +64,49 @@ fn fold_with(hot: Option<&std::collections::HashSet<u64>>, label: u64, on: bool)
     }
 }
 
-/// Whether GPU timestamps are enabled (`VICTORY_GPU_TIMESTAMPS=1`).
+/// What `VICTORY_GPU_TIMESTAMPS` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// No marks.
+    Off,
+    /// `1`: a mark before every pipeline bind, to say which pipeline the time goes to. Each is an
+    /// `ALL_COMMANDS` write, so the dispatches it sits between no longer overlap: the frame measured
+    /// is longer than the frame run.
+    PerBind,
+    /// `submit`: two marks per command buffer (`TOP_OF_PIPE` first, `BOTTOM_OF_PIPE` last) and
+    /// nothing between, so nothing inside the buffer waits for the profiler. The GPU frame of a plain
+    /// load: the time of each buffer, with overlap between consecutive buffers counted once
+    /// ([`union_ns`]). No time by pipeline.
+    PerBuffer,
+}
+
+/// [`Mode`] of one `VICTORY_GPU_TIMESTAMPS` value (`None` = unset).
+pub fn parse_mode(value: Option<&str>) -> Mode {
+    match value.map(str::trim) {
+        Some("1") => Mode::PerBind,
+        Some("submit") => Mode::PerBuffer,
+        _ => Mode::Off,
+    }
+}
+
+/// The mode of this process.
+pub fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_mode(std::env::var("VICTORY_GPU_TIMESTAMPS").ok().as_deref()))
+}
+
+/// Whether GPU timestamps are enabled.
 pub fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_TIMESTAMPS").is_some_and(|v| v == "1"))
+    mode() != Mode::Off
+}
+
+/// The nanoseconds of the span `first..last` not already covered by an earlier one that ended at
+/// `*end`, which moves to the later of the two. Spans must arrive in the order they started
+/// (one queue's command buffers, read back in submission order).
+pub fn union_ns(end: &mut u64, first: u64, last: u64) -> u64 {
+    let new = last.saturating_sub(first.max(*end));
+    *end = (*end).max(last);
+    new
 }
 
 /// The stage a mark is written at (`VICTORY_GPU_TIMESTAMP_STAGE`): `all` (default) is
@@ -159,6 +198,10 @@ impl TimestampPool {
     /// Writes a mark: the commands recorded after it, up to the next mark, are
     /// charged to `label`. Allowed inside a rendering pass.
     pub fn mark(&mut self, cb: vk::CommandBuffer, label: u64) {
+        let per_buffer = mode() == Mode::PerBuffer;
+        if per_buffer && label != START {
+            return;
+        }
         let label = folded(label);
         if label != START && self.labels.last().copied() == Some(label) {
             return;
@@ -169,9 +212,16 @@ impl TimestampPool {
             return;
         }
         crate::barrier_census::timestamp_mark();
+        let stage = match (per_buffer, q) {
+            (false, _) => mark_stage(),
+            // Nothing waits for either: the first is written as the buffer is reached, the last
+            // once the buffer's work has finished.
+            (true, 0) => vk::PipelineStageFlags2::TOP_OF_PIPE,
+            (true, _) => vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+        };
         // SAFETY: `cb` is recording and `q < POOL_SLOTS`.
         unsafe {
-            self.device.cmd_write_timestamp2(cb, mark_stage(), self.pool, q);
+            self.device.cmd_write_timestamp2(cb, stage, self.pool, q);
         }
         self.labels.push(label);
     }
@@ -275,6 +325,20 @@ mod tests {
             }
         }
         assert_eq!(written, [1, GROUP, 2]);
+    }
+
+    #[test]
+    fn overlapping_buffers_are_counted_once_and_gaps_not_at_all() {
+        assert_eq!(parse_mode(Some("1")), Mode::PerBind);
+        assert_eq!(parse_mode(Some("submit")), Mode::PerBuffer);
+        assert_eq!(parse_mode(Some("0")), Mode::Off);
+        assert_eq!(parse_mode(None), Mode::Off);
+        let mut end = 0;
+        let got: Vec<u64> = [(100, 200), (150, 260), (170, 190), (300, 310)]
+            .iter()
+            .map(|&(a, b)| union_ns(&mut end, a, b))
+            .collect();
+        assert_eq!(got, [100, 60, 0, 10]);
     }
 
     #[test]

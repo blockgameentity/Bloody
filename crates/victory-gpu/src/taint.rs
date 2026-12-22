@@ -582,4 +582,4 @@ pub(crate) fn dispatch_writes(list: usize) -> Option<Vec<(u64, u64)>> {
 }
 
 mod census;
-pub(crate) use census::{written_and_read, written_and_read_after_hook};
+pub(crate) use census::{policy_skipped, written_and_read, written_and_read_after_hook};

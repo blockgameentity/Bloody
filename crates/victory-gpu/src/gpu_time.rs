@@ -127,6 +127,8 @@ struct Window {
 
 static WINDOW_NOW: Mutex<Option<Window>> = Mutex::new(None);
 static WINDOWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Where each lane's last timed buffer ended (GPU ns), for `VICTORY_GPU_TIMESTAMPS=submit`.
+static LAST_END: Mutex<[u64; 2]> = Mutex::new([0; 2]);
 
 /// Adds a completed buffer's intervals to the window, and logs the window
 /// once it is [`WINDOW`] old.
@@ -134,6 +136,14 @@ fn charge(pool: &TimestampPool, ticks: &mut Vec<u64>, compute: bool, value: u64,
     let Some((intervals, span)) = pool.resolve_into(ticks) else {
         return;
     };
+    // One interval per buffer in per-buffer mode: keep only what the previous buffers did not cover.
+    let mut covered = None;
+    if timestamps::mode() == timestamps::Mode::PerBuffer
+        && let Some((first, last)) = span
+    {
+        let ns = timestamps::union_ns(&mut LAST_END.lock()[usize::from(compute)], first, last);
+        covered = Some(ns as f64 * 1e-6);
+    }
     let mut guard = WINDOW_NOW.lock();
     let window = guard.get_or_insert_with(|| Window {
         began: Instant::now(),
@@ -144,6 +154,7 @@ fn charge(pool: &TimestampPool, ticks: &mut Vec<u64>, compute: bool, value: u64,
     });
     let mut timed_ms = 0.0;
     for (label, ms) in intervals {
+        let ms = covered.unwrap_or(ms);
         timed_ms += ms;
         let entry = window.by_pipeline.entry(label).or_default();
         entry.0 += ms;
