@@ -6,13 +6,17 @@
 //! current state means; [`delta`] answers what a stream still needs to be told
 //! after a change, and [`full`] is the whole block for the top of a pass.
 
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::sync::{Arc, OnceLock};
 
+use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use victory_vulkan::dynamic::{BlendEquation, DynamicState, VertexAttribute, VertexBinding};
 use victory_vulkan::stream::Command;
 
 use super::draw_state::{self, State};
+use super::hook_switch::Switch;
 use crate::object::This;
 
 /// The calls one state means, always in this order: topology, vertex input,
@@ -22,7 +26,7 @@ pub(crate) type Block = Arc<[DynamicState]>;
 
 /// `VICTORY_DEPTH_TEST=off`: no depth test or write anywhere.
 fn depth_forced_off() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static OFF: OnceLock<bool> = OnceLock::new();
     *OFF.get_or_init(|| std::env::var_os("VICTORY_DEPTH_TEST").is_some_and(|v| v == "off"))
 }
 
@@ -31,7 +35,7 @@ fn depth_forced_off() -> bool {
 /// world enables it on an `R8_UINT` one; vodka's `host_blend`), and Vulkan has no blend for
 /// them (`COLOR_ATTACHMENT_BLEND` is not a feature of integer formats), so it is turned off.
 fn integer_blend_off() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_INTEGER_BLEND").map_or(true, |v| v != "0"))
 }
 
@@ -97,28 +101,7 @@ fn vertex_input(state: &State, shaders: &[Arc<super::Shader>]) -> DynamicState {
     };
     let elements = fallback_elements.as_ref().unwrap_or(&state.elements);
     let described = super::vertex_layout::described(&inputs, stride, elements);
-    {
-        use std::collections::HashSet;
-        use std::sync::OnceLock;
-        static SEEN: OnceLock<parking_lot::Mutex<HashSet<(String, u32, bool)>>> = OnceLock::new();
-        let vs_hash = shaders
-            .iter()
-            .find(|s| s.stage == "vertex")
-            .map(|s| s.hash().to_string())
-            .unwrap_or_default();
-        let key = (vs_hash, stride, !elements.is_empty());
-        let mut seen = SEEN.get_or_init(Default::default).lock();
-        if seen.len() < 200 && seen.insert(key) {
-            tracing::warn!(
-                stages = ?shaders,
-                stride,
-                from_pso = !elements.is_empty(),
-                pso_elements = ?elements,
-                described = ?described,
-                "the vertex input a list sets"
-            );
-        }
-    }
+    say_once(shaders, stride, elements, &described);
     DynamicState::VertexInput {
         bindings: vec![VertexBinding { binding: 0, stride, per_instance: false, divisor: 1 }],
         attributes: described
@@ -132,6 +115,47 @@ fn vertex_input(state: &State, shaders: &[Arc<super::Shader>]) -> DynamicState {
                 offset,
             })
             .collect(),
+    }
+}
+
+/// `VICTORY_VERTEX_SEEN_LOCAL=0`: every vertex input takes the process-wide lock to ask whether
+/// its line was logged.
+pub(crate) static SEEN_LOCAL: Switch = Switch::new("VICTORY_VERTEX_SEEN_LOCAL");
+
+/// Logs the vertex input once per vertex shader, stride and source, 200 lines at most.
+fn say_once(
+    shaders: &[Arc<super::Shader>],
+    stride: u32,
+    elements: &[(u32, u32, u32)],
+    described: &super::vertex_layout::Described,
+) {
+    let vs_hash = shaders.iter().find(|s| s.stage == "vertex").map_or("", |s| s.hash());
+    let from_pso = !elements.is_empty();
+    // What this thread has asked about before is in the process's set or the set is full: either
+    // way nothing is logged again, and no lock or `String` is needed to find that out.
+    if SEEN_LOCAL.on() {
+        thread_local! {
+            static ASKED: RefCell<FxHashSet<([u8; 16], u32, bool)>> = RefCell::default();
+        }
+        let mut name = [0u8; 16];
+        let n = vs_hash.len().min(name.len());
+        name[..n].copy_from_slice(&vs_hash.as_bytes()[..n]);
+        if !ASKED.with_borrow_mut(|asked| asked.insert((name, stride, from_pso))) {
+            return;
+        }
+    }
+    static SEEN: OnceLock<parking_lot::Mutex<HashSet<(String, u32, bool)>>> = OnceLock::new();
+    let key = (vs_hash.to_owned(), stride, from_pso);
+    let mut seen = SEEN.get_or_init(Default::default).lock();
+    if seen.len() < 200 && seen.insert(key) {
+        tracing::warn!(
+            stages = ?shaders,
+            stride,
+            from_pso,
+            pso_elements = ?elements,
+            described = ?described,
+            "the vertex input a list sets"
+        );
     }
 }
 

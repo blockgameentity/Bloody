@@ -69,3 +69,19 @@ fn a_hint_from_facts_is_the_hint_of_a_plain_bind() {
         assert_eq!(shape(0xb1d0_2000), shape(0xb1d0_2001));
     }
 }
+
+/// A graphics pipeline of the stages named, each with a container of its own made from `seed`.
+pub(crate) fn graphics_pipeline(stages: &[&'static str], seed: u8) -> Box<Pipeline> {
+    let mut p = compute_pipeline(&[seed]);
+    p.shaders = stages
+        .iter()
+        .enumerate()
+        .map(|(at, &stage)| {
+            let mut bytes = [seed; 64];
+            bytes[0] = at as u8;
+            super::super::shader(stage, &bytes)
+        })
+        .collect::<Vec<_>>()
+        .into();
+    p
+}

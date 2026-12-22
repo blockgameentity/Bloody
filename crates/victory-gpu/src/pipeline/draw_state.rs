@@ -21,6 +21,7 @@ use rustc_hash::FxHasher;
 use victory_vulkan::stream::Command;
 
 use crate::pipeline::Shader;
+use crate::pipeline::hook_switch::Switch;
 
 /// The shaders a bind was made from, shared with the pipeline that owns them.
 pub(crate) type Shaders = Arc<[Arc<Shader>]>;
@@ -124,10 +125,30 @@ impl State {
 
 type Lists = HashMap<usize, Draw, BuildHasherDefault<FxHasher>>;
 
-static LISTS: Mutex<Option<Lists>> = Mutex::new(None);
+/// `VICTORY_DRAW_STATE_SHARDS=0` puts every list behind one lock. The title's job threads each
+/// record their own list, and every bind, state change and vertex bind takes the lock several
+/// times: with one lock they wait for each other and pass its cache line around.
+pub(crate) static SHARDED: Switch = Switch::new("VICTORY_DRAW_STATE_SHARDS");
+
+const SHARD_BITS: u32 = 6;
+
+/// A shard per cache-line pair, so two threads' locks do not share one.
+#[repr(align(128))]
+struct Shard(Mutex<Option<Lists>>);
+
+static LISTS: [Shard; 1 << SHARD_BITS] = [const { Shard(Mutex::new(None)) }; 1 << SHARD_BITS];
+
+/// The lock list `this` lives behind. A list never moves between shards in one run.
+fn lists_of(this: crate::object::This) -> &'static Mutex<Option<Lists>> {
+    let at = match SHARDED.on() {
+        true => ((this as usize as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - SHARD_BITS)) as usize,
+        false => 0,
+    };
+    &LISTS[at].0
+}
 
 fn with_list<R>(this: crate::object::This, change: impl FnOnce(&mut Draw) -> R) -> R {
-    let mut lists = LISTS.lock();
+    let mut lists = lists_of(this).lock();
     change(lists.get_or_insert_with(Lists::default).entry(this as usize).or_default())
 }
 
@@ -151,24 +172,24 @@ pub(crate) fn note_null_bind(this: crate::object::This) {
 /// submitted list must not retain history that would repair a later replay
 /// with stale state.
 pub(crate) fn take_null_binds(this: crate::object::This) -> Vec<Arc<State>> {
-    LISTS.lock().as_mut().and_then(|m| m.get_mut(&(this as usize))).map_or_else(Vec::new, |d| {
+    lists_of(this).lock().as_mut().and_then(|m| m.get_mut(&(this as usize))).map_or_else(Vec::new, |d| {
         std::mem::take(Arc::make_mut(&mut d.nulls))
     })
 }
 
 /// List `this`'s state, shared: no copy of any field.
 pub(crate) fn snapshot(this: crate::object::This) -> Draw {
-    LISTS.lock().as_ref().and_then(|m| m.get(&(this as usize)).cloned()).unwrap_or_default()
+    lists_of(this).lock().as_ref().and_then(|m| m.get(&(this as usize)).cloned()).unwrap_or_default()
 }
 
 /// The vertex stride list `this` last stated.
 pub(crate) fn stride(this: crate::object::This) -> Option<u32> {
-    LISTS.lock().as_ref().and_then(|m| m.get(&(this as usize))?.state.stride)
+    lists_of(this).lock().as_ref().and_then(|m| m.get(&(this as usize))?.state.stride)
 }
 
 /// A reset (or release) forgets what the list had set.
 pub(crate) fn reset(this: crate::object::This) {
-    if let Some(m) = LISTS.lock().as_mut() {
+    if let Some(m) = lists_of(this).lock().as_mut() {
         m.remove(&(this as usize));
     }
 }
