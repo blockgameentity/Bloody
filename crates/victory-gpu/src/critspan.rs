@@ -163,9 +163,20 @@ mod trace_tests {
         assert!(critpath::on());
         drop(STAT.lock(&M));
         let held = M.lock();
+        static WAITER_TID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
         let waiter = std::thread::Builder::new().name("lock-waiter".into()).spawn(|| {
+            // SAFETY: no arguments; returns the caller's thread id.
+            WAITER_TID.store(unsafe { libc::syscall(libc::SYS_gettid) } as i32, std::sync::atomic::Ordering::Release);
             let _g = STAT.lock(&M);
         });
+        // Hold on for 30 ms from when the waiter is asleep on the lock: a loaded machine may start it late.
+        let asleep = || {
+            let tid = WAITER_TID.load(std::sync::atomic::Ordering::Acquire);
+            tid != 0 && std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).is_ok_and(|s| s.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('S')))
+        };
+        while !asleep() {
+            std::thread::yield_now();
+        }
         std::thread::sleep(std::time::Duration::from_millis(30));
         drop(held);
         waiter.unwrap().join().unwrap();

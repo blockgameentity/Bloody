@@ -18,20 +18,13 @@ fn read(path: &PathBuf) -> file::Trace {
     trace
 }
 
-fn spin(ms: u64) {
-    let t = std::time::Instant::now();
-    while t.elapsed() < std::time::Duration::from_millis(ms) {
-        std::hint::black_box(0);
-    }
-}
-
 #[test]
 fn a_wait_leaves_a_checkpoint_pair_and_the_sleep_inside_it_ran_no_cpu() {
     let path = started();
     if sched::thread_sched().is_none() {
         return;
     }
-    spin(5);
+    sched::spin_cpu(5);
     let b = wait_begin();
     std::thread::sleep(std::time::Duration::from_millis(15));
     wait_end(b, 0x10, 0x20, Stamp::default(), 258, event::wait_flags::TIMEOUT);
@@ -51,10 +44,10 @@ fn a_cum_span_carries_its_begin_readings_so_the_end_reading_is_begin_plus_delta(
     if sched::thread_sched().is_none() {
         return;
     }
-    spin(5);
+    sched::spin_cpu(5);
     std::thread::yield_now();
     let t = stage_begin_exact();
-    spin(10);
+    sched::spin_cpu(10);
     stage_end(400, t, StageMode::Exact);
     let trace = read(&path);
     let th = trace.threads.iter().find(|t| !t.events.is_empty()).unwrap();
@@ -105,7 +98,7 @@ fn a_slow_call_is_a_span_of_its_own_and_an_exact_call_splits_into_run_and_blocke
     hle_end(fam, b, 0);
     // Exact call: 10 ms of CPU then 20 ms asleep.
     let b = hle_begin(true);
-    spin(10);
+    sched::spin_cpu(10);
     std::thread::sleep(std::time::Duration::from_millis(20));
     hle_end(fam, b, 0);
     let trace = read(&path);
@@ -129,15 +122,18 @@ fn a_call_that_contained_a_recorded_wait_counts_only_from_the_waits_end() {
     let b = hle_begin(true);
     let w = wait_begin();
     std::thread::sleep(std::time::Duration::from_millis(30));
+    let tail = std::time::Instant::now();
     wait_end(w, 1, 0, Stamp::default(), 258, event::wait_flags::TIMEOUT);
     std::thread::sleep(std::time::Duration::from_millis(1));
     hle_end(fam, b, 0);
+    let tail = tail.elapsed();
     let trace = read(&path);
     let th = trace.threads.iter().find(|t| !t.events.is_empty()).unwrap();
     let wait = th.events.iter().find(|e| e.kind() == Some(Kind::Wait)).unwrap();
     let call = th.events.iter().find(|e| e.flags & span_flags::HLE != 0).unwrap();
     assert!(call.a >= wait.t, "starts after the wait ended: {} < {}", call.a, wait.t);
-    assert!(call.t - call.a < 10_000_000);
+    // No longer than the time since the wait's end as the test saw it (a sleep can overshoot by much).
+    assert!(u128::from(call.t - call.a) <= tail.as_nanos(), "{} ns of a tail of {tail:?}", call.t - call.a);
 }
 
 #[test]

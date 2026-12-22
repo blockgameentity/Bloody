@@ -1221,6 +1221,25 @@ mod tests {
         h.to_vec()
     }
 
+    /// Signal to wake of a bare condition variable whose signaller sleeps `after` first.
+    fn plain_condvar_wake(after: Duration) -> Duration {
+        let shared = std::sync::Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+        let signaller = shared.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(after);
+            let at = Instant::now();
+            *signaller.0.lock() = true;
+            signaller.1.notify_one();
+            at
+        });
+        let mut set = shared.0.lock();
+        while !*set {
+            shared.1.wait(&mut set);
+        }
+        let done = Instant::now();
+        done.saturating_duration_since(t.join().unwrap())
+    }
+
     /// WaitAny wakes on a signal from another thread well under the old 1 ms poll.
     #[test]
     fn wait_any_wakes_on_a_signal_in_microseconds() {
@@ -1230,6 +1249,8 @@ mod tests {
         let b = make(Waitable::event(false, false));
         let list = handles_of(&[a, b]);
         let mut lat = Vec::new();
+        // What a wake costs here, a plain condvar in the same rounds: a loaded machine adds to both.
+        let mut plain = Vec::new();
         for _ in 0..1000 {
             let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let s2 = started.clone();
@@ -1243,15 +1264,19 @@ mod tests {
                 at
             });
             started.store(true, Ordering::Release);
-            let r = WaitForMultipleObjects(2, list.as_ptr(), 0, 1000);
+            // Long: the signaller of a loaded machine can be a second late, and the latency is what is judged.
+            let r = WaitForMultipleObjects(2, list.as_ptr(), 0, 30_000);
             let done = Instant::now();
             let at = t.join().unwrap();
             assert_eq!(r, WAIT_OBJECT_0 + 1);
             lat.push(done.saturating_duration_since(at));
+            plain.push(plain_condvar_wake(Duration::from_micros(200)));
         }
+        // The fastest tenth: a poll tick delays every wake, a busy scheduler only some of them.
         lat.sort();
-        let median = lat[lat.len() / 2];
-        assert!(median < Duration::from_micros(200), "median wake {median:?}");
+        plain.sort();
+        let (multi, plain) = (lat[lat.len() / 10], plain[plain.len() / 10]);
+        assert!(multi < plain + Duration::from_micros(150), "10th percentile wake {multi:?}, a plain condvar's {plain:?}");
     }
 
     #[test]

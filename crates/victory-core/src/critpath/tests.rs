@@ -180,10 +180,7 @@ fn an_exact_span_carries_the_cpu_it_ran_and_a_blocked_one_does_not() {
     }
     // Busy for 20 ms, then asleep for 20 ms, inside one exact span.
     let t = stage_begin_exact();
-    let spin = std::time::Instant::now();
-    while spin.elapsed() < std::time::Duration::from_millis(20) {
-        std::hint::black_box(0);
-    }
+    sched::spin_cpu(20);
     std::thread::sleep(std::time::Duration::from_millis(20));
     stage_end(300, t, StageMode::Exact);
     // A span closed as exact without `stage_begin_exact` has no CPU figure.
