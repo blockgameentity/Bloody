@@ -138,7 +138,7 @@ impl super::super::Unlist for Import {
     }
 }
 
-/// The rule: retired memory is freed only once the GPU is done with every submission that could name it, however
+/// The rule: retired memory is freed only once the GPU is the margin past what had been issued at retire, however
 /// late the free runs, on both timelines; memory the guard table admitted, also with every submission issued before
 /// it left the table.
 #[test]
@@ -168,8 +168,8 @@ fn nothing_is_freed_while_the_gpu_may_still_read_it() {
                 super::super::note_compute_issued(compute);
             }
             2 => {
-                // What `note_issued` was told so far: the highest value of a list in flight.
-                let need = (super::super::ISSUED.load(SeqCst), super::super::COMPUTE_ISSUED.load(SeqCst));
+                // The rule: the margin past what was issued (lists recorded and not yet submitted), and all compute.
+                let need = (super::super::ISSUED.load(SeqCst) + super::super::MARGIN, super::super::COMPUTE_ISSUED.load(SeqCst));
                 let listed = pick(2) == 0;
                 let memory = Memory { need, unlisted: Arc::default(), listed, freed: freed.clone(), early: early.clone() };
                 made += 1;
@@ -187,7 +187,11 @@ fn nothing_is_freed_while_the_gpu_may_still_read_it() {
                 let (at, to) = (DONE_COMPUTE.load(SeqCst), super::super::COMPUTE_ISSUED.load(SeqCst));
                 DONE_COMPUTE.store(at + pick((to - at.min(to)) + 1), SeqCst);
             }
-            _ => super::super::take_due_with_compute(DONE_GFX.load(SeqCst), DONE_COMPUTE.load(SeqCst)).free_later(),
+            _ => {
+                super::super::take_due_with_compute(DONE_GFX.load(SeqCst), DONE_COMPUTE.load(SeqCst)).free_later();
+                // Checked before the GPU moves on: a late free would hide an early decision (later is only safer).
+                super::drain();
+            }
         }
     }
     super::drain();
@@ -230,4 +234,51 @@ fn a_shared_owner_is_let_go_by_the_caller_even_while_the_free_thread_is_busy() {
     assert_eq!(Arc::strong_count(&live), 1);
     open.send(()).unwrap();
     super::drain();
+}
+
+struct Counted(Arc<AtomicUsize>);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, SeqCst);
+    }
+}
+
+impl super::super::Unlist for Counted {
+    fn unlist(&self) -> bool {
+        true
+    }
+}
+
+/// Each bound to the exact value, which random progress seldom lands on: one short on either timeline frees nothing.
+#[test]
+fn one_step_short_of_any_bound_frees_nothing() {
+    let _serial = crate::test_serial::lock();
+    let freed = Arc::new(AtomicUsize::new(0));
+    let after = |gfx: u64, compute: u64| {
+        super::super::take_due_with_compute(gfx, compute).free_later();
+        super::drain();
+        freed.load(SeqCst)
+    };
+    let margin = super::super::MARGIN;
+
+    super::super::reset_for_test();
+    super::super::note_issued(100);
+    super::super::note_compute_issued(50);
+    super::super::retire(Box::new(Counted(freed.clone())));
+    assert_eq!(after(100 + margin - 1, 50), 0, "graphics one short");
+    assert_eq!(after(100 + margin, 49), 0, "compute one short");
+    assert_eq!(after(100 + margin, 50), 1);
+
+    // Guard-table memory waits again, for what had been issued when it left the table.
+    super::super::reset_for_test();
+    super::super::note_issued(100);
+    super::super::note_compute_issued(50);
+    super::super::retire_unlisted(Counted(freed.clone()), 1);
+    super::super::note_issued(900);
+    super::super::note_compute_issued(70);
+    assert_eq!(after(100 + margin, 50), 1, "this take only unlists");
+    assert_eq!(after(899, 70), 1, "graphics one short of the unlist");
+    assert_eq!(after(900, 69), 1, "compute one short of the unlist");
+    assert_eq!(after(900, 70), 2);
 }

@@ -138,9 +138,29 @@ release worker) and issue prologue; crit-path spin events print the address and 
 Record the lists of one submission in parallel: recording (15 s of the 60 s window on the one release worker) overlaps
 3.9 s of GPU idle (~4.9 ms/frame). Larger change: command pools per worker, secondaries or several primaries in order.
 
-## Tests run (CPU, `.swarm/slot`, after merging `main` at 9108f246)
+## Tests run (CPU, `.swarm/slot`, on the merge 8b66d28f)
 
-- `cargo nextest run -p victory-gpu --no-fail-fast`: 1789 run, 1786 passed. The 3 failures: the new ordering test (a bug in the
-  test's own bookkeeping, fixed) and two timing assertions in untouched files (`ei_phase` stall count, fence wake
-  latency) under build load; all three pass in the rerun (`remap` + the two, 30 of 30).
+- `cargo nextest run -p victory-gpu --no-fail-fast`: 1790 run, 1788 passed; the 2 failures are timing assertions in untouched
+  files (`desc_trace` cost, fence wake latency) under build load, and both pass in the rerun below.
 - `cargo nextest run -p victory-harness --no-fail-fast queue_timeline critpath`: 64 of 64.
+- After tightening the ordering tests: `cargo nextest run -p victory-gpu remap` + those two: 31 of 31.
+
+### What the ordering tests catch (each mutation applied to `remap.rs`, then reverted)
+
+| mutation | fails |
+|---|---|
+| graphics or compute bound one early | random test, exact-bound test |
+| retire margin one short (255) | both |
+| second wait after leaving the guard table, graphics or compute one early | both |
+| shared part queued to the free thread instead of dropped by the caller | shared-owner test |
+
+The table-publish condition is covered by the older `remap::tests::a_free_waits_for_both_timelines_and_the_published_table`,
+not by these.
+
+### The first version's "3 of 6,678 freed early"
+
+A test bug. It called `note_issued(counter.fetch_add(n))`, which passes the value *before* the add, while the guard-table
+double recorded the counter itself at unlist time: one step more than `remap` had ever been told. Replayed with that counter
+restored: 1773 flags, all guard-table memory, all with the GPU past everything the code was told and short only of the test's
+counter. Only 3 showed originally because the drop was checked on the free thread after the test had moved the GPU on; the
+random test now drains after every take, so a late free cannot hide an early decision.
