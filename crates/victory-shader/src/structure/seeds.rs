@@ -31,6 +31,7 @@ impl<'a> Lanes<'a> {
             incoming,
             defs,
             phis,
+            same: Map::default(),
             unresolved: HashSet::default(),
             b: Bools::new(),
             masks: Map::default(),

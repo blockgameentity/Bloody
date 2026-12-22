@@ -17,6 +17,7 @@ pub struct WaveMasks {
 
 pub fn wave_masks(p: &Program) -> Result<WaveMasks, ShaderError> {
     let mut l = Lanes::new(p)?;
+    l.same = same::same_masks(p);
     l.unresolved.extend(p.blocks.iter().flat_map(|b| b.phis.iter().map(|ph| ph.value)));
     l.masks_in_order();
     if l.b.overflow {

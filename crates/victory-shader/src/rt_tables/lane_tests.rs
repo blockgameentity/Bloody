@@ -278,3 +278,21 @@ fn the_first_lane_may_be_any_where_the_mask_may_be_empty_or_holds_walk_lanes() {
     // The saved mask written over.
     refused(&[OTHERS, 0xBF88_0005, SAVE_EXEC, 0xBE9A_0380, NONE, RESTORE, FIRST]);
 }
+
+const SAVE_INNER: u32 = 0xBE9B_037E; // s_mov_b32 s27, exec_lo
+const RESTORE_INNER: u32 = 0xBEFE_031B; // s_mov_b32 exec_lo, s27
+
+/// Two loops, each saving EXEC, narrowing it and setting `back`; then a read.
+fn nested(back: u32) -> [u32; 9] {
+    [OTHERS, SAVE_EXEC, SAVE_INNER, SHRINK, RESTORE_INNER, again(3), back, again(6), READ]
+}
+
+#[test]
+fn a_mask_only_carried_round_loops_is_the_mask_that_went_in() {
+    verdict(&nested(RESTORE)).unwrap();
+}
+
+#[test]
+fn a_loop_that_sets_another_mask_is_refused() {
+    refused(&nested(ALL));
+}
