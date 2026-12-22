@@ -224,7 +224,7 @@ pub(super) fn root_constants(this: This, compute: bool, slot: u32, offset: u32, 
         return;
     }
     crate::probe!("root_constants");
-    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_OTHER);
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_OTHER_ROOT_CONSTANTS);
     super::roots::set_constants_for(this, compute, slot, offset, values);
 }
 
@@ -311,7 +311,7 @@ pub(super) fn root(this: This, compute: bool, slot: u32, address: u64, is_table:
         return;
     }
     crate::probe!("root");
-    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_OTHER);
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_OTHER_ROOT_ARGUMENT);
     if uav && address >= 0x10000 && (crate::phys::vram_tiles::written::tracking() || crate::phys::vram_tiles_wait::ledger_on()) {
         let len = crate::resource::readable_end(address)
             .map_or(4096, |e| e.saturating_sub(address).min(16 << 20).max(1));
@@ -416,7 +416,7 @@ pub(super) extern "win64" fn targets(
 ) {
     super::defer::drain(this);
     crate::probe!("targets");
-    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_OTHER);
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_OTHER_RENDER_TARGETS);
     saw_targets(count);
     let Some(queue) = crate::record::shared() else {
         return;
@@ -597,7 +597,7 @@ pub(super) extern "win64" fn topology(this: This, topology: u32) {
         return;
     }
     crate::probe!("topology");
-    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_OTHER);
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_OTHER_TOPOLOGY);
     use std::sync::atomic::{AtomicU64, Ordering};
     static SAID: AtomicU64 = AtomicU64::new(0);
     let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;

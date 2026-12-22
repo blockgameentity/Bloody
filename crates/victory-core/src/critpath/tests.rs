@@ -93,7 +93,7 @@ fn waits_spans_and_bursts_reach_the_file_and_a_burst_is_cut_before_a_wait() {
     assert_eq!((burst.c, burst.flags), (2, span_flags::APPORTION));
     let timeout = events[2];
     assert_eq!((timeout.x, timeout.c, timeout.e), (NO_THREAD, 0, 258));
-    assert!(trace.family_name(FAM_RECORD_OTHER).starts_with("list_record"));
+    assert!(trace.family_name(event::FAM_RECORD_OTHER).starts_with("list_record"));
 }
 
 #[test]
@@ -109,6 +109,60 @@ fn a_record_hook_does_not_count_the_stage_spans_that_ran_inside_it() {
         .with(|l| (0..NB).map(|i| l.bursts[i].get()).find(|b| b.family == event::FAM_RECORD_DISPATCH).map(|b| b.busy))
         .unwrap();
     assert!(busy < 1_000_000, "the 3 ms inside belongs to the stage span, not the hook: {busy} ns");
+}
+
+fn burst(family: u16) -> Option<Burst> {
+    LOCAL.with(|l| (0..NB).map(|i| l.bursts[i].get()).find(|b| b.count > 0 && b.family == family))
+}
+
+fn run_for(ms: u64) {
+    std::thread::sleep(std::time::Duration::from_millis(ms));
+}
+
+#[test]
+fn the_parts_of_a_hook_and_what_is_left_of_it_add_up_to_its_time() {
+    let _ = started();
+    flush_bursts();
+    record_part(event::FAM_DISPATCH_ROOTS);
+    {
+        let _g = record_hook(event::FAM_RECORD_PIPELINE);
+        run_for(2);
+        record_part(event::FAM_PIPELINE_BOOKS);
+        let t = stage_begin();
+        run_for(3);
+        stage_end(23, t, StageMode::Burst);
+        run_for(1);
+        record_part(event::FAM_PIPELINE_ROOTS);
+        // A hook inside a hook leaves the outer one's parts alone.
+        drop(record_hook(event::FAM_OTHER_TOPOLOGY));
+        run_for(1);
+        record_part(event::FAM_PIPELINE_BOOKS);
+    }
+    record_part(event::FAM_DISPATCH_ROOTS);
+    assert!(burst(event::FAM_DISPATCH_ROOTS).is_none(), "a cut outside a hook is nothing");
+    let hook = burst(event::FAM_RECORD_PIPELINE).unwrap();
+    let books = burst(event::FAM_PIPELINE_BOOKS).unwrap();
+    let roots = burst(event::FAM_PIPELINE_ROOTS).unwrap();
+    let stage = burst(23).unwrap();
+    assert_eq!((books.count, roots.count, hook.count), (1, 1, 1), "one call each, however many cuts");
+    assert!(books.busy >= 3_000_000 && roots.busy >= 1_000_000, "{} {}", books.busy, roots.busy);
+    assert_eq!((books.first, books.last, roots.first, roots.last), (hook.first, hook.last, hook.first, hook.last));
+    assert_eq!(hook.busy + books.busy + roots.busy + stage.busy, hook.last - hook.first, "nothing is counted twice or lost");
+}
+
+#[test]
+fn every_hook_family_has_its_own_burst_slot() {
+    let _ = started();
+    flush_bursts();
+    for &(family, _) in event::OWN_FAMILIES {
+        drop(record_hook(family));
+    }
+    for &(family, _) in event::OWN_FAMILIES {
+        assert_eq!(burst(family).map(|b| b.count), Some(1), "family {family} was evicted");
+        assert!(family >= event::FAMILY_OWN && family < event::FAMILY_OWN + event::OWN_SLOTS);
+    }
+    list_closed();
+    assert!(LOCAL.with(|l| l.live.get()) == 0 && burst(event::FAM_RECORD_PIPELINE).is_none());
 }
 
 #[test]

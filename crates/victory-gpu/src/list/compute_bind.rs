@@ -26,6 +26,7 @@ pub(super) fn bind(this: This, pipeline: This, f: &Compute) {
     let (skipped, why) = f.skipped(pipeline);
     let _ab = crate::ab::list_scope(this as usize);
     let command = command_of(f, skipped);
+    victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_KEY);
     roots::owed::set_compute_state(this, command.is_none());
     let bound = if command.is_some() {
         crate::taint::Bound::Ready
@@ -43,9 +44,11 @@ pub(super) fn bind(this: This, pipeline: This, f: &Compute) {
     }
     crate::skin_alloc::set_pipeline(list, &f.hash, command.is_some());
     crate::indirect_audit::note_compute_pipeline(list, &f.hash, command.is_some());
+    victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_BOOKS);
     let sets = command
         .as_ref()
         .and_then(|_| crate::pipeline::compute::sets_command(roots::ensure_published(this, true)));
+    victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_ROOTS);
     if let Some(mut list) = vulkan(this) {
         match command {
             Some(command) => {

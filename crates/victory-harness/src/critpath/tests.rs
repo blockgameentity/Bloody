@@ -526,3 +526,44 @@ pub(super) fn stall_analysis(wchan: &str) -> Analysis {
     b.push(9, e);
     b.present(1, 0, 1).span(1, 1, 20, 90).present(1, 100, 2).walk(vec![])
 }
+
+/// One job thread's frame: `bursts` of `(family, begin, end, busy)`, and two presents.
+fn hooks_frame(bursts: &[(u64, u64, u64, u64)]) -> Vec<String> {
+    let mut b = B::new().thread(1, "guest-23").present(1, 0, 1);
+    b.trace.families.extend([
+        (67, "list_record.set_pipeline".to_owned()),
+        (81, "list_record.set_pipeline.roots".to_owned()),
+        (68, "list_record.other".to_owned()),
+        (71, "list_record.other.index_buffer".to_owned()),
+        (72, "list_record.other.root_constants".to_owned()),
+    ]);
+    for &(family, begin, end, busy) in bursts {
+        b = b.burst(1, family, begin, end, busy);
+    }
+    b.present(1, 100, 2).walk(vec![]).lines(20)
+}
+
+#[test]
+fn hooks_and_their_parts_each_get_a_row_and_the_headline_keeps_the_hook() {
+    let lines = hooks_frame(&[(67, 10, 50, 4), (81, 10, 50, 6), (72, 50, 90, 8), (71, 50, 90, 2)]);
+    assert!(lines[0].contains("list_record.other 10.0") && lines[0].contains("list_record.set_pipeline 10.0"), "{}", lines[0]);
+    let row = |what: &str| {
+        let head = format!("hook {what} ");
+        lines.iter().find(|l| l.starts_with("perf crit     ") && l.contains(&head)).cloned().unwrap_or_else(|| panic!("no row {what}: {lines:#?}"))
+    };
+    // 9 calls a burst (the builder's count): the hook's own family counts its calls, `other` its methods'.
+    assert!(row("list_record.set_pipeline").ends_with("10.00 (9 calls, 1111.11 us each)"), "{}", row("list_record.set_pipeline"));
+    assert!(row("  list_record.set_pipeline.roots").contains("6.00 (9 calls"), "{lines:#?}");
+    assert!(row("  list_record.set_pipeline (rest)").ends_with("4.00"), "{lines:#?}");
+    assert!(row("list_record.other").contains("10.00 (18 calls"), "{lines:#?}");
+    assert!(row("  list_record.other.root_constants").contains("8.00 (9 calls"), "{lines:#?}");
+    assert!(row("  list_record.other.index_buffer").contains("2.00"), "{lines:#?}");
+}
+
+#[test]
+fn a_recording_without_parts_still_gives_a_row_per_hook() {
+    let lines = hooks_frame(&[(68, 10, 50, 10), (67, 50, 70, 3), (67, 70, 90, 2)]);
+    assert!(lines.iter().any(|l| l.contains("job hook list_record.other 10.00 (9 calls")), "{lines:#?}");
+    assert!(lines.iter().any(|l| l.contains("job hook list_record.set_pipeline 5.00")), "{lines:#?}");
+    assert!(!lines.iter().any(|l| l.contains(" hook   ")), "{lines:#?}");
+}

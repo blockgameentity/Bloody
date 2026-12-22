@@ -368,7 +368,7 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's list Reset");
-    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_OTHER);
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_OTHER_RESET);
     // SAFETY: `this` is one of our lists.
     unsafe { (*this.cast::<List>()).stamp_ticket.store(stamp_defer::UNCLOSED, std::sync::atomic::Ordering::SeqCst) };
     if let Some(table) = free_hooks::table_for(crate::device::newer()) {
@@ -810,9 +810,11 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
                 victory_vulkan::mesh_probe::note(&hash, &victory_shaders::names::label(&hash));
             }
         }
+        victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_BOOKS);
         if crate::pipeline::compute::is_compute(&shaders) {
             let _ab = crate::ab::list_scope(this as usize);
             let command = crate::pipeline::compute::bind_command(&shaders).filter(|_| !skipped);
+            victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_KEY);
             // A bind that binds nothing leaves the tables set under it unstamped; a live one pays them (`roots::owed`).
             roots::owed::set_compute_state(this, command.is_none());
             if let Some(cs) = shaders.iter().find(|s| s.stage == "compute") {
@@ -834,9 +836,11 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
                     command.is_some(),
                 );
             }
+            victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_BOOKS);
             let sets = command
                 .as_ref()
                 .and_then(|_| crate::pipeline::compute::sets_command(roots::ensure_published(this, true)));
+            victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_ROOTS);
             if let Some(mut list) = vulkan(this) {
                 match command {
                     Some(command) => {
@@ -858,18 +862,22 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
             state::saw_pipeline();
             return;
         }
+        let writes: std::sync::Arc<[u8]> = crate::pipeline::writes_of(pipeline).into();
+        victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_ALLOC);
         crate::pipeline::draw_state::edit(this, |d| {
             d.elements = crate::pipeline::input_elements_of(pipeline);
             d.blend = crate::pipeline::blend_of(pipeline);
             d.blend_rest = crate::pipeline::blend_rest_of(pipeline);
-            d.writes = crate::pipeline::writes_of(pipeline).into();
+            d.writes = writes;
             d.depth_stencil = crate::pipeline::depth_of(pipeline);
             // The console resets the quad sample mask at every SetPipelineState.
             d.quad_bits = None;
             d.int_inputs = crate::pipeline::vertex_layout::integer_inputs(&d.elements);
         });
         let draw = crate::pipeline::draw_state::snapshot(this);
+        victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_STATE);
         let command = crate::pipeline::vulkan::bind_command(&draw, &shaders).filter(|_| !skipped);
+        victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_KEY);
         if let Some(command) = command {
             // Our snapshot is let go before the list's state changes: a state
             // still shared is copied whole by the change.
@@ -877,10 +885,13 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
             // Kept as the list's state as well: its submission re-emits it
             // into each pass.
             crate::pipeline::vulkan::remember_bind(this, &shaders, command.clone());
+            victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_STATE);
             // What the pipeline no longer bakes, for this list's stream.
             let state = crate::pipeline::dynamic::delta(this);
+            victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_DELTA);
             let offset = roots::ensure_published(this, false);
             let sets = crate::pipeline::vulkan::sets_command_at(offset);
+            victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_ROOTS);
             if let Some(mut list) = vulkan(this) {
                 list.stream_mut().push(command);
                 // The sets its shaders read, right after the bind: a draw with
@@ -1164,10 +1175,13 @@ mod record_call {
     pub(super) fn dispatch(this: This, x: u32, y: u32, z: u32) {
         // audit, devmem, taint, then the census (it reuses the taint walk, `VICTORY_CENSUS_HANDOFF`), skin alloc: `compute_hooks`.
         crate::compute_hooks::run(this as usize, true);
+        victory_core::critpath::record_part(victory_core::critpath::event::FAM_DISPATCH_HOOKS);
         super::state::flush_roots(this, true);
+        victory_core::critpath::record_part(victory_core::critpath::event::FAM_DISPATCH_ROOTS);
         if let Some(hint) = crate::dispatch_hint::hint(this as usize, None) {
             record(this, hint);
         }
+        victory_core::critpath::record_part(victory_core::critpath::event::FAM_DISPATCH_HINT);
         record(this, Command::Dispatch { x, y, z });
         crate::img_dump::after_work(this, true, record);
     }
