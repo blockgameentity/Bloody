@@ -60,12 +60,41 @@ is an assumption).
 2. `VICTORY_BARRIER_RANGES=census` (never run live): how many title barriers separate disjoint dispatches.
 3. `VICTORY_CLAMP_PRE=scoped`: the clamp's pre-barrier often repeats what the title's barrier just ordered,
    because `dirty` is only cleared by generic barriers.
-4. The clamp's ~2,200 one-group dispatches a frame (10.7 per batch): one dispatch over a range table.
+4. ~~The clamp's ~2,200 one-group dispatches a frame~~ **Done: `VICTORY_CLAMP_TABLE` (default on, `=0` old;
+   runtime, no warm), CPU-proved only.** A batch's ranges are named in one 248-byte push block (13 slots; a
+   `*Count` range takes two) and dispatched together (`indirect_clamp/table.rs`, `table_shader.rs`); a longer
+   batch takes one dispatch per full table. No table memory: the table lives in the command buffer, so the ring
+   depth (up to 8) cannot touch it. No new extension; a device with less than 248 bytes of push constants keeps
+   the old form (Pascal has 256). Plan, hoisting, barriers, ring layout, redirects and the conditional-edge rules
+   are unchanged. On the same recording path:
+   * the statistics heap is in cached system memory: the recorder reads 4 counter words a batch (~208 a frame),
+     which were uncached reads across the bus; the shader adds to them only when it zeroes or cuts;
+   * a buffer's device address is asked once per run of ranges, and the log's `args_read` text is formatted only
+     when it is printed (both are host-only and also apply with `=0`);
+   * correctness, also with `=0`: the title's compute pushes re-recorded after a batch keep an earlier push
+     unless a later one covers all of it (a shorter push at the same offset used to drop the rest).
+
+   Proof (`indirect_clamp/tests_table.rs`): both forms of a batch, from the function the recorder calls, run
+   through the compiled SPIR-V on equal memory and must leave every word equal (ring records, count words,
+   statistics, samples, title buffers), over 60 random command streams (and every batch they plan) planned in `precise`, `title` and `all`
+   (overlapping source ranges, count words past the maximum, zero and huge records, 3/4/5-word records) and
+   directed cases (table capacity, a counted range at the boundary, group limit of one dispatch); `spirv-val`
+   and GLSL-equals-SPIR-V on the new module.
+
+   **Expected (estimates, nothing measured): CPU 0.5-1.2 ms/frame on the recording thread** (about 1,900 fewer
+   push + dispatch + address calls, ~0.2-0.5 ms; the uncached counter reads, ~0.3-0.7 ms), **GPU 0.1-0.5
+   ms/frame** (about 1,900 fewer one-group launches, which already overlapped: no barrier between them).
+
+   Read on one live A/B (section 5): `indirect.clamp_dispatches` per frame (old form: equal to
+   `indirect.clamp_groups`; new: near `indirect.clamp_batches`), `indirect.clamp_table_dispatches` (equal to
+   `clamp_dispatches`, else the table form is not in use; the log's `indirect clamp ready ... table=true`),
+   `indirect.zeroed*` and pictures unchanged, `perf crit` `submit hooks` / `execute` and `perf steady` GPU ms.
 
 ## 5. For the GPU runner
 
 ```
 --ab-live 'VICTORY_GPU_TIMESTAMPS=submit,VICTORY_GPU_TIMESTAMPS=submit;VICTORY_CLAMP_HOIST=0,plain,VICTORY_BARRIER_RANGES=census' --ab-skip-warm
+--ab-live 'VICTORY_GPU_TIMESTAMPS=submit,VICTORY_GPU_TIMESTAMPS=submit;VICTORY_CLAMP_TABLE=0' --ab-skip-warm
 ```
 
 * Side 1 against `plain`: `perf steady` GPU ms/frame and fps. The difference is the profiler's own cost.
