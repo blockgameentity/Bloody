@@ -9,7 +9,7 @@ use super::{Gate, glsl, pattern, say};
 
 /// The transform both directions use: `dst[i] = src[i] * 3 + 1` over u64 words
 /// at two device addresses.
-const TRANSFORM: &str = "#version 460
+pub(super) const TRANSFORM: &str = "#version 460
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 layout(local_size_x = 256) in;
