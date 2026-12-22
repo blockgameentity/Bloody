@@ -205,9 +205,15 @@ impl<'a> Emitter<'a> {
         // `D.u = mask[i] ? S1.u : S0.u` (`src1` when mask bit is set, `src0`
         // when clear). `OpSelect` takes `(cond, true_val, false_val)`.
         if name == "v_cndmask_b32" {
-            let bits = self.src_bits(b, inst, &v, 2);
-            let zero = b.constant_i32(0);
-            let condition = b.inotequal(self.types.bool_, bits, zero);
+            // A constant selector is the console's whole mask: this lane takes its own bit.
+            let condition = match self.literal_select(b, inst, v.src[2]) {
+                Some(bit) => bit,
+                None => {
+                    let bits = self.src_bits(b, inst, &v, 2);
+                    let zero = b.constant_i32(0);
+                    b.inotequal(self.types.bool_, bits, zero)
+                }
+            };
             // VOP3 `abs`/`neg` apply to the two sources as float sign bits
             // (`v_cndmask_b32 v13, v12, -v12, vcc`: the octahedral normal
             // decode of the title's tiled lighting). Dropping them picked `v12`.

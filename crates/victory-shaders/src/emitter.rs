@@ -72,10 +72,15 @@ const KEYED: &[&str] = &[
     "VICTORY_MESH_OUTPUT_STRICT",
     "VICTORY_BVH_FENCES",
     "VICTORY_BVH_BOUNDS",
+    // `0`: an `idxen` access through a built root `V#` steps by its own size, not the stride (`built_stride.rs`).
+    "VICTORY_BUILT_STRIDE",
+    // `0`: `v_cndmask_b32` on a constant SGPR mask tests the word, not the lane's bit (`literal_mask.rs`).
+    "VICTORY_LITERAL_MASK",
     // Keyed by the node test's answer (`victory_shader::bvh_miss::key_value`), which the builder
     // switches decide while it is unset.
     "VICTORY_BVH_MISS",
     "VICTORY_BVH_NODE_TEST",
+    "VICTORY_BVH_LOAD4",
     "VICTORY_NAN_SCRUB",
     "VICTORY_MEMORY_NEAR",
     "VICTORY_MESH_LINK",

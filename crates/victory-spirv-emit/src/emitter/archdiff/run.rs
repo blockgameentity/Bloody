@@ -252,6 +252,9 @@ pub(super) fn setup(program: &NativeProgram, p: &ir::Program, io: &io::Io, seed:
             }
         }
     }
+    if victory_shader::spill::is_spilled(program) {
+        super::spill_table::lay_spilled_table(program, &mut wave);
+    }
     Ok(Setup { wave, block, windows, lane, group, local, pointers })
 }
 

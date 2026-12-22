@@ -195,6 +195,7 @@ pub unsafe extern "win64" fn XMemMapPhysicalPages(
         return std::ptr::null_mut();
     }
     if pages.is_null() {
+        let _writer = super::dest_lock::range(address as usize, n * PAGE);
         super::alias::forget(address as usize, n * PAGE);
         super::readable::none(address as usize, n * PAGE);
         // Unmap back to reserved inaccessible pages so the reservation stays intact.
@@ -258,6 +259,7 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
         // One `mmap` per run of consecutive addresses instead of one per page: each is a write of the
         // process' address-space lock (`VICTORY_XMEM_SCATTER_RUNS=0` = one per page, as before).
         for (start, len) in unmap_runs(addrs, runs_enabled()) {
+            let _writer = super::dest_lock::range(start, len);
             super::alias::forget(start, len);
             super::readable::none(start, len);
             super::host::map_none(start, len);
@@ -275,9 +277,17 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
         numbers,
         &slices,
     );
+    map_scattered(addrs, &slices);
+    1
+}
+
+/// The map form of `XMemMapPhysicalPagesScatter`, its entries' pages already looked up.
+pub(super) fn map_scattered(addrs: &[*mut c_void], slices: &[Option<PageSlice>]) {
+    let touched = addrs.iter().filter(|a| !a.is_null()).fold(0, |set, &a| set | super::dest_lock::stripes(a as usize, PAGE));
+    let _writer = super::dest_lock::lock(touched);
     let order = super::map_runs::scatter_order(addrs);
-    let runs = super::map_runs::scatter_runs(addrs, &slices, order.as_deref());
-    super::map_runs::note_scatter(addrs, &slices, order.as_deref(), &runs);
+    let runs = super::map_runs::scatter_runs(addrs, slices, order.as_deref());
+    super::map_runs::note_scatter(addrs, slices, order.as_deref(), &runs);
     // Entries whose map was skipped (the range showed that page already): not recorded again.
     let mut unchanged: Vec<bool> = Vec::new();
     for r in &runs {
@@ -295,11 +305,11 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
             super::map_runs::zero(base, r.len * PAGE, None);
         }
     }
-    super::alias::record_scatter(addrs, &slices, &unchanged);
-    1
+    super::alias::record_scatter(addrs, slices, &unchanged);
 }
 
-fn map_contiguous_runs(base: usize, slices: &[Option<PageSlice>]) {
+pub(super) fn map_contiguous_runs(base: usize, slices: &[Option<PageSlice>]) {
+    let _writer = super::dest_lock::range(base, slices.len() * PAGE);
     let mut i = 0usize;
     while i < slices.len() {
         let Some(first) = &slices[i] else {

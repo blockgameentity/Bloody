@@ -192,6 +192,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_REGISTER_ADDRESS",
     "VICTORY_BRANCH_UNDEFINED",
     "VICTORY_BVH_NODE_TEST",
+    "VICTORY_BVH_LOAD4",
     "VICTORY_BVH_NO_HIT",
     "VICTORY_BVH_RAY_QUERY",
     "VICTORY_F16",
@@ -224,6 +225,10 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_MRT_RULE",
     // `0`: ds_swizzle/ds_bpermute read inactive source lanes as they are, not 0 (`lds.rs`).
     "VICTORY_SWIZZLE_EXEC",
+    // `0`: built root descriptors step by the access size (`built_stride.rs`).
+    "VICTORY_BUILT_STRIDE",
+    // `0`: `v_cndmask_b32` on a constant SGPR mask tests the word, not the lane's bit (`literal_mask.rs`).
+    "VICTORY_LITERAL_MASK",
     // `0`: V# dword 2 / T# words 1..=5 from a table slot are memory's, not count / shape (`counted_views.rs`, `tsharp.rs`).
     "VICTORY_COUNTED_VIEWS", "VICTORY_TSHARP_FIELDS",
     // `0`: no per-program GFX10 code replacements (`victory_shader::code_patch`); `all`: also the opt-in ones.

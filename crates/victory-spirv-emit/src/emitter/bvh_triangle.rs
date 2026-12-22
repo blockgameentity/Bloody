@@ -179,7 +179,7 @@ impl<'a> Emitter<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::HashMap;
     use victory_shader::bvh::{self, BOX_SORT, NONE, Ray, TRIANGLE_VERTICES};
     use victory_shader::ir::Reg;
@@ -213,7 +213,7 @@ mod tests {
         }
     }
 
-    fn run_bvh(
+    pub(crate) fn run_bvh(
         opcode: u32,
         word0: u32,
         word1: u32,
