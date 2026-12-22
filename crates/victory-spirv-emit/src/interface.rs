@@ -595,6 +595,5 @@ fn attribute_location(row: u8) -> u32 {
     }
 }
 
-/// The first `Location` an interpolated attribute takes: after the eight
-/// colour targets a fragment stage can write.
+/// The first `Location` an interpolated attribute takes: after the eight colour targets.
 const PARAM_BASE: u32 = 8;
