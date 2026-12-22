@@ -15,6 +15,7 @@
 //!   different rounds).
 //!
 //! A select of a mask or 0 is the mask where a branch before E has left if the result is 0.
+//! A mask phi of a loop is followed only against a mask made outside that loop.
 //! "Provably holds" follows the masks' definitions (`s_mov`, `s_*_saveexec`, `s_and`,
 //! `s_andn2`, `s_or`, `v_cmp`, phis), nothing else. Wave64 and programs with relative
 //! VGPR moves prove nothing.
@@ -37,7 +38,7 @@ pub(super) type Held = (Root, bool);
 
 #[derive(Clone, Copy)]
 enum Def<'a> {
-    Phi(&'a [Value]),
+    Phi(usize, &'a [Value]),
     Inst(usize, &'a Inst),
 }
 
@@ -72,7 +73,7 @@ impl<'a> Ssa<'a> {
         let mut seen = HashSet::new();
         while seen.insert(v) {
             v = match self.defs.get(&v) {
-                Some(&Def::Phi(args)) => match one_source(v, args) {
+                Some(&Def::Phi(_, args)) => match one_source(v, args) {
                     Some(a) => a,
                     None => return v,
                 },
@@ -86,18 +87,52 @@ impl<'a> Ssa<'a> {
         v
     }
 
-    /// Whether every lane of mask `a` is provably in mask `b`. `assumed` holds the masks
-    /// under proof: a phi met again round a loop holds if every way into it does.
-    fn within(&self, a: Value, b: Value, assumed: &mut HashSet<Value>) -> bool {
+    /// Whether block `d` lies in a loop headed by block `h` (`h` itself counts): between
+    /// `h` and a way back into it.
+    fn in_loop_of(&self, h: usize, d: usize) -> bool {
+        let reaches = |from: usize, to: usize, not: usize| {
+            let mut seen = HashSet::new();
+            let mut work = vec![from];
+            while let Some(b) = work.pop() {
+                if b == to {
+                    return true;
+                }
+                if b != not && seen.insert(b) {
+                    work.extend(self.p.blocks[b].exit.successors().iter().copied());
+                }
+            }
+            false
+        };
+        // (a way back: from a block that the entry reaches only through `h`)
+        let back = self.p.blocks[h].preds.iter().filter(|&&q| q == h || !reaches(0, q, h));
+        back.into_iter().any(|&q| d == h || reaches(h, d, usize::MAX) && reaches(d, q, h))
+    }
+
+    /// The block that defines `v`.
+    fn block_of(&self, v: Value) -> Option<usize> {
+        self.defs.get(&v).map(|d| match *d {
+            Def::Phi(b, _) | Def::Inst(b, _) => b,
+        })
+    }
+
+    /// Whether every lane of mask `a` is provably in mask `b`. `assumed` holds the claims
+    /// under proof (`a` in `b`, both): one met again round a loop holds if every way into
+    /// its phi does.
+    fn within(&self, a: Value, b: Value, assumed: &mut HashSet<(Value, Value)>) -> bool {
         let (a, b) = (self.canon(a), self.canon(b));
         if a == b {
             return true;
         }
-        if !assumed.insert(a) {
+        if !assumed.insert((a, b)) {
             return true;
         }
         let holds = match self.defs.get(&a) {
-            Some(&Def::Phi(args)) => args.iter().all(|&x| self.within(x, b, &mut assumed.clone())),
+            // (round a loop the ways into the phi are compared with one `b`: it has to be
+            // the same value in every round)
+            Some(&Def::Phi(h, args)) => {
+                !self.block_of(b).is_some_and(|d| self.in_loop_of(h, d))
+                    && args.iter().all(|&x| self.within(x, b, &mut assumed.clone()))
+            }
             Some(&Def::Inst(_, inst)) => {
                 let name = inst.name();
                 let src: &[Operand] = match &inst.fields {
@@ -173,7 +208,7 @@ impl<'a> Ssa<'a> {
         }
         let (b, inst) = match self.defs.get(&v) {
             None => return leaf,
-            Some(&Def::Phi(args)) => {
+            Some(&Def::Phi(_, args)) => {
                 return one_source(v, args).and_then(|a| self.root(reg, a, lanes, depth - 1));
             }
             Some(&Def::Inst(b, inst)) => (b, inst),
@@ -315,7 +350,7 @@ fn from_entry<'a>(p: &'a Program, w: &[bool], e: usize) -> Option<(Ssa<'a>, BTre
     let entry = at.get(&Reg::S(EXEC)).copied().flatten()?;
     let mut defs = HashMap::new();
     for (b, block) in p.blocks.iter().enumerate() {
-        defs.extend(block.phis.iter().map(|x| (x.value, Def::Phi(&x.args[..]))));
+        defs.extend(block.phis.iter().map(|x| (x.value, Def::Phi(b, &x.args[..]))));
         for inst in &block.insts {
             defs.extend(inst.writes.iter().map(|&(_, v)| (v, Def::Inst(b, inst))));
         }
@@ -377,3 +412,7 @@ pub(super) fn holding_entry(p: &Program, w: &[bool], e: usize, masks: impl Itera
     let Some((ssa, at)) = from_entry(p, w, e) else { return Vec::new() };
     masks.filter(|m| at.get(m).copied().flatten().is_some_and(|v| ssa.holds(v, ssa.entry))).collect()
 }
+
+#[cfg(test)]
+#[path = "entry_values_tests.rs"]
+mod tests;
