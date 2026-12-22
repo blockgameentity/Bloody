@@ -40,8 +40,9 @@ impl Pending {
 
 mod compact;
 mod life;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 struct Object {
+    built: AtomicBool,
     compacted: AtomicU64,
     // Drop the handle before returning its range.
     structure: PlacedStructure<'static>,
@@ -56,10 +57,17 @@ struct Flight {
     keep: Vec<Arc<Object>>,
     sizes: Vec<Arc<compact::Sizes>>,
 }
+type Publication = life::Publication<Object>;
 #[derive(Default)]
 struct State {
     pool: Pool,
     objects: BTreeMap<u64, Arc<Object>>,
+    /// What each cell names on the card, as far as recorded writes say. Held
+    /// apart from `objects`: a generation whose cell write was not recorded
+    /// stays alive here.
+    named: BTreeMap<u64, Arc<Object>>,
+    /// Never freed: an abandoned submission may have written a cell.
+    pinned: Vec<Arc<Object>>,
     flights: VecDeque<(u64, Flight)>,
     pipelines: Option<Arc<Decoders<'static>>>,
 }
@@ -106,7 +114,9 @@ struct Prepared {
     compactable: Vec<Arc<Object>>,
     sizes: Option<Arc<compact::Sizes>>,
     /// The cell write naming this op's top level, after its build or copy.
-    publish: Option<AccelCommand>,
+    publish: Option<(AccelCommand, Arc<Publication>)>,
+    /// The structures this op makes, marked built once it is recorded.
+    makes: Vec<Arc<Object>>,
     pipeline: Option<Arc<Decoders<'static>>>,
     decode: Vec<Decode>,
     command: AccelCommand,
@@ -123,6 +133,7 @@ impl Prepared {
             return false;
         }
         group.append(add);
+        self.makes.append(&mut next.makes);
         self.compactable.append(&mut next.compactable);
         if self.pipeline.is_none() {
             self.pipeline = next.pipeline.take();
@@ -131,7 +142,15 @@ impl Prepared {
         true
     }
     fn only(command: AccelCommand) -> Self {
-        Self { compactable: Vec::new(), sizes: None, publish: None, pipeline: None, decode: Vec::new(), command }
+        Self {
+            compactable: Vec::new(),
+            sizes: None,
+            publish: None,
+            makes: Vec::new(),
+            pipeline: None,
+            decode: Vec::new(),
+            command,
+        }
     }
     fn command(mut self, d: &'static Device, flight: &mut Flight) -> Command {
         self.sizes = compact::Sizes::new(d, std::mem::take(&mut self.compactable));
@@ -156,7 +175,10 @@ impl Operation for Prepared {
         if made && let Some(sizes) = &self.sizes {
             sizes.record(cb);
         }
-        if let Some(publish) = &self.publish {
+        if made {
+            self.makes.iter().for_each(|o| o.built.store(true, Ordering::Relaxed));
+        }
+        if let Some((publish, publication)) = &self.publish {
             // A top level that was not recorded is not named.
             let publish = match publish {
                 &AccelCommand::Publish { buffer, offset, .. } if !made => AccelCommand::Publish { buffer, offset, value: 0 },
@@ -165,7 +187,9 @@ impl Operation for Prepared {
             if !made {
                 count(C::Unpublished, 1);
             }
-            accel::record(cb, &publish);
+            if accel::record(cb, &publish) {
+                publication.written(made);
+            }
         }
         made
     }
@@ -177,6 +201,8 @@ type AddressTable = (u64, u32, Arc<Vec<Arc<Object>>>);
 pub(crate) struct Submission {
     table: Option<AddressTable>,
     changes: BTreeMap<u64, Option<Arc<Object>>>,
+    /// Cell writes in issue order.
+    publications: Vec<Arc<Publication>>,
     flight: Flight,
     recorded: u64,
 }
@@ -242,6 +268,7 @@ impl Submission {
             storage,
             plan,
             children,
+            built: AtomicBool::new(false),
         }))
     }
 
@@ -317,6 +344,7 @@ impl Submission {
                 compactable: Vec::new(),
                 sizes: None,
                 publish: None,
+                makes: Vec::new(),
                 pipeline,
                 decode,
                 command: AccelCommand::Build(vec![build]),
@@ -361,6 +389,7 @@ impl Submission {
                 compactable: Vec::new(),
                 sizes: None,
                 publish: None,
+                makes: Vec::new(),
                 pipeline: None,
                 decode: vec![],
                 command,
@@ -369,10 +398,12 @@ impl Submission {
     }
 
     /// Makes the cell of `key` name `object`'s address, or nothing.
-    fn publication(d: &'static Device, key: u64, object: Option<&Arc<Object>>) -> Option<AccelCommand> {
+    fn publication(&mut self, d: &'static Device, key: u64, object: Option<&Arc<Object>>) -> Option<(AccelCommand, Arc<Publication>)> {
         let cell = super::cells::cell(d, key)?;
         let value = object.map_or(0, |o| o.structure.address);
-        Some(AccelCommand::Publish { buffer: cell.buffer, offset: cell.offset, value })
+        let publication = Arc::new(Publication::new(key, object.cloned()));
+        self.publications.push(publication.clone());
+        Some((AccelCommand::Publish { buffer: cell.buffer, offset: cell.offset, value }, publication))
     }
 
     fn append(
@@ -388,11 +419,15 @@ impl Submission {
         {
             self.table = None;
         }
-        let was_top = self.get(state, key).is_some_and(|o| o.plan.top);
+        // A cell that may still name an older top level is written too.
+        let was_top = self.get(state, key).is_some_and(|o| o.plan.top) || state.named.contains_key(&key);
         let Some((obj, mut prepared)) = result else {
             // What was there is retired with this submission: unname it.
-            if was_top && let Some(command) = Self::publication(d, key, None) {
-                out.push(Prepared::only(command));
+            if was_top && let Some((command, publication)) = self.publication(d, key, None) {
+                // The command of a lone publish is the publish itself: nothing else.
+                let mut prepared = Prepared::only(AccelCommand::Build(Vec::new()));
+                prepared.publish = Some((command, publication));
+                out.push(prepared);
             }
             self.changes.insert(key, None);
             count(C::Refused, 1);
@@ -410,9 +445,10 @@ impl Submission {
             prepared.compactable.push(obj.clone());
         }
         if was_top || obj.plan.top {
-            prepared.publish = Self::publication(d, key, Some(&obj).filter(|o| o.plan.top));
+            prepared.publish = self.publication(d, key, Some(&obj).filter(|o| o.plan.top));
         }
         let decoded = !prepared.decode.is_empty();
+        prepared.makes.push(obj.clone());
         self.flight.keep.push(obj.clone());
         self.changes.insert(key, Some(obj));
         self.recorded += 1;
@@ -425,10 +461,21 @@ impl Submission {
     pub(crate) fn finish(mut self, value: u64) {
         let mut slot = STATE.lock();
         let state = slot.get_or_insert_with(State::default);
+        // What no command built is not there: a later top level must not take it.
+        life::drop_unbuilt(&mut self.changes, |o| o.built.load(Ordering::Relaxed));
         life::replace(&mut state.objects, self.changes, &mut self.flight.keep);
+        life::rename(&mut state.named, &self.publications, &mut self.flight.keep);
         state.flights.push_back((value, self.flight));
         drop(slot);
         count(C::Recorded, self.recorded);
+    }
+
+    /// The submission failed. If a cell write was recorded, part of it may
+    /// have run: what it made is kept for ever.
+    pub(crate) fn abandon(mut self) {
+        if self.publications.iter().any(|p| p.was_written()) {
+            STATE.lock().get_or_insert_with(State::default).pinned.append(&mut self.flight.keep);
+        }
     }
 }
 
