@@ -108,6 +108,17 @@ fn a_compute_pipeline_is_captured_once_then_made_from_its_binary() {
     destroy(second);
     assert_eq!(outcome, Outcome::Hit, "made from the stored binary");
     assert_eq!(shared.stats.hits.load(Relaxed), 1);
+    // The same store with `VICTORY_BINARY_SHARE`: two imports, both hits, and whatever large binary
+    // the driver's entry carries is made once.
+    let sharing = Shared::open(&device, &root).expect("reopened").sharing(true);
+    for _ in 0..2 {
+        let (p, outcome) = make(&device, &sharing, &layout, &m);
+        destroy(p);
+        assert_eq!(outcome, Outcome::Hit, "made from the stored binary, shared or not");
+    }
+    let (held, reused, _) = sharing.shelf.as_ref().map_or((0, 0, 0), share::Shelf::counts);
+    eprintln!("shared: {held} binaries held, {reused} reused");
+    assert_eq!(reused, held, "the second create takes every kept object");
 
     // The same module in a second process's store: one store, one key.
     let again = Shared::open(&device, &root).expect("reopened");
@@ -243,17 +254,24 @@ fn g18_host_memory_per_pipeline() {
             per(n, freed, before),
             bytes / files.max(1) as u64
         );
-        let before = host_bytes();
-        let imported: Vec<(vk::Pipeline, Outcome)> = modules.iter().map(|m| make(&device, &shared, &layout, m)).collect();
-        let hits = imported.iter().filter(|(_, o)| *o == Outcome::Hit).count();
-        let live = host_bytes();
-        imported.into_iter().for_each(|(p, _)| destroy(p));
-        let freed = host_bytes();
-        eprintln!(
-            "GATE G18 compute import ({hits}/{n} hits): live {} | after destroy {}",
-            per(n, live, before),
-            per(n, freed, before)
-        );
+        // Without and with `VICTORY_BINARY_SHARE`: the difference per pipeline is what one object for
+        // the large binary of every entry saves in driver memory.
+        let mut shared = shared;
+        for share in [false, true] {
+            shared = shared.sharing(share);
+            let before = host_bytes();
+            let imported: Vec<(vk::Pipeline, Outcome)> = modules.iter().map(|m| make(&device, &shared, &layout, m)).collect();
+            let hits = imported.iter().filter(|(_, o)| *o == Outcome::Hit).count();
+            let live = host_bytes();
+            imported.into_iter().for_each(|(p, _)| destroy(p));
+            let freed = host_bytes();
+            let (held, reused, _) = shared.shelf.as_ref().map_or((0, 0, 0), share::Shelf::counts);
+            eprintln!(
+                "GATE G18 compute import share={share} ({hits}/{n} hits, {held} held, {reused} reused): live {} | after destroy {}",
+                per(n, live, before),
+                per(n, freed, before)
+            );
+        }
     }
 
     // 3. GPL: parts alone, with their links, and the links once the parts are destroyed.
