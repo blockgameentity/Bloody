@@ -18,20 +18,13 @@ fn read(path: &PathBuf) -> file::Trace {
     trace
 }
 
-fn spin(ms: u64) {
-    let t = std::time::Instant::now();
-    while t.elapsed() < std::time::Duration::from_millis(ms) {
-        std::hint::black_box(0);
-    }
-}
-
 #[test]
 fn a_wait_leaves_a_checkpoint_pair_and_the_sleep_inside_it_ran_no_cpu() {
     let path = started();
     if sched::thread_sched().is_none() {
         return;
     }
-    spin(5);
+    sched::spin_cpu(5);
     let b = wait_begin();
     std::thread::sleep(std::time::Duration::from_millis(15));
     wait_end(b, 0x10, 0x20, Stamp::default(), 258, event::wait_flags::TIMEOUT);
@@ -51,10 +44,10 @@ fn a_cum_span_carries_its_begin_readings_so_the_end_reading_is_begin_plus_delta(
     if sched::thread_sched().is_none() {
         return;
     }
-    spin(5);
+    sched::spin_cpu(5);
     std::thread::yield_now();
     let t = stage_begin_exact();
-    spin(10);
+    sched::spin_cpu(10);
     stage_end(400, t, StageMode::Exact);
     let trace = read(&path);
     let th = trace.threads.iter().find(|t| !t.events.is_empty()).unwrap();
@@ -105,7 +98,7 @@ fn a_slow_call_is_a_span_of_its_own_and_an_exact_call_splits_into_run_and_blocke
     hle_end(fam, b, 0);
     // Exact call: 10 ms of CPU then 20 ms asleep.
     let b = hle_begin(true);
-    spin(10);
+    sched::spin_cpu(10);
     std::thread::sleep(std::time::Duration::from_millis(20));
     hle_end(fam, b, 0);
     let trace = read(&path);
