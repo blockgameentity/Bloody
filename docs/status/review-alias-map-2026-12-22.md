@@ -9,3 +9,8 @@ To prove: `.swarm/slot cargo nextest run -p victory-hle xmem --no-fail-fast`. Ex
 Finding: two `map_alias` calls on one destination are no longer serialised, so books and kernel can
 disagree until the range is mapped again (`alias_map.rs:105-108`, `:137-140`). Needs the title to remap one
 destination from two threads at once. Not judged a merge blocker.
+
+## Outcome
+
+Confirmed and fixed on `t3/title-runtime-mmap-hotpath` (`xmem/dest_lock.rs`); all three tests pass. See
+`title-code-2026-12-22.md`.

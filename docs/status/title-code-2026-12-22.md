@@ -16,8 +16,8 @@ across every `mmap`. It is not a recorded hook, so `perf crit` charges it to "jo
 - An unmap over anonymous memory is `madvise` (read side of the lock).
 - Entries of one list that continue each other at both ends are joined (not where the source reaches into the
   destination).
-- The books lock is not held across the `mmap`s, as on the XMem path. Consequence: during the `mmap` another thread
-  may still read the old books, and two maps of one range are no longer serialised (only the title racing itself).
+- The books lock is not held across the `mmap`s. Readers of the books may see the old pages during an `mmap`.
+- Writers are ordered by `dest_lock.rs` (see the section below).
 - `memory_remapped` is told the whole range as before, also for a skipped run.
 
 Tests: `alias_lists_leave_what_the_locked_path_leaves` (600 random lists with overlapping sources, holes and repeats;
@@ -33,6 +33,33 @@ shared), wall of 2,000 lists, old -> new:
 | 90 % | 1,844 ms | 121 ms |
 
 The title's repeat share is not known. Expected: 0.3-0.8 ms/frame on `guest-19`; not proven.
+
+## The race the review found, and the fix
+
+9f144105 dropped the books lock without putting anything in its place: two maps of one destination could leave the
+books and the kernel showing different pages until the next map (review test: 5,934 of 20,000 rounds for a map
+against an unmap). The `XMemMapPhysicalPages*` paths had the same two-step window before this branch.
+
+`dest_lock.rs`: 64 striped locks over 2 MiB units of address, always taken in ascending order. Every writer
+(`XMemMapPhysicalPages` map and unmap, both scatter forms, `CopyPageMappings`, old path included) holds its
+destination stripes from before the skip decision until the books are told; `CopyPageMappings` holds its source
+stripes too. Readers of the books never take them. Not covered: decommit and free.
+
+Tests: the three in `alias_review_tests.rs`, and `overlapping_writers_leave_books_and_kernel_agreeing` (4 threads,
+all four writers, 4,000 rounds). With the locks mutated to nothing it reports 2,553 disagreements and the review
+test fails.
+
+Same bench, `--stress-count 7`, median wall of 2,000 lists, locked old path / 9f144105 / fixed:
+
+| repeats | old | first | fixed |
+|---|---|---|---|
+| 0 % | 217 ms | 88 ms | 117 ms |
+| 50 % | 109 ms | 27 ms | 31 ms |
+| 90 % | 142 ms | 25 ms | 16 ms |
+
+Runs vary by several times, so only old against the other two is a clear difference. The bench has one mapping
+thread: it shows the uncontended cost of the lock is inside the noise, not what writers waiting on each other cost.
+The times are far below the table above, which was measured once on a different day's load.
 
 Also: `mesh_probe::loop_limit_count` called `getenv` on every pipeline bind; now read once. `getenv` + `strncmp` are
 ~0.8 % of each job thread in the profile, this is part of it (~0.1 ms/frame, not measured). The rest includes

@@ -63,6 +63,8 @@ use crate::{HleModule, hle_export};
 mod alias;
 #[path = "map_runs.rs"]
 mod map_runs;
+#[path = "dest_lock.rs"]
+mod dest_lock;
 #[cfg(target_os = "linux")]
 #[path = "vma_probe.rs"]
 mod vma_probe;

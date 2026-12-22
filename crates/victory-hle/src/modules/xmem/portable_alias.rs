@@ -437,7 +437,7 @@ pub(super) fn shown_ranges(slices: &[PageSlice]) -> Vec<(usize, usize)> {
 pub(super) mod alias_map;
 pub use alias_map::{map_alias, map_aliases};
 #[cfg(test)]
-pub(super) use alias_map::{alias_locked, alias_runs};
+pub(super) use alias_map::{alias_locked, alias_runs, alias_runs_unordered};
 
 /// The pages shown now, for the counters dump: distinct physical pages by the
 /// class of their first view, how many are shown more than once, the extra

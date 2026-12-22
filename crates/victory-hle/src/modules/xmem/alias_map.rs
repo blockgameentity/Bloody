@@ -8,7 +8,8 @@
 //! * a run whose destination already shows exactly those pages is not mapped again
 //!   (`map_runs::show`, the check the `XMemMapPhysicalPages` path has);
 //! * an unmap over memory that is anonymous already is `madvise` (`map_runs::zero`);
-//! * the books lock is not held across the `mmap`s (every reader of the books stood behind it).
+//! * the books lock is not held across the `mmap`s (every reader of the books stood behind it);
+//!   writers of one range are ordered by `dest_lock` instead, which readers do not take.
 //!
 //! The GPU side hears [`victory_gpu::remap::memory_remapped`] for the whole range as before, also
 //! for a run that was not mapped: the title may have rewritten a pool page and mapped it again to
@@ -19,6 +20,7 @@
 
 use std::sync::OnceLock;
 
+use super::super::dest_lock;
 use super::super::map_runs::{self, Applied};
 use super::{Books, PAGE, PageSlice, books, books_read};
 
@@ -114,6 +116,19 @@ fn valid(to: usize, from: usize, len: usize) -> bool {
 
 /// The new path: see the module.
 pub(in super::super) fn alias_runs(to: usize, from: usize, len: usize) -> bool {
+    let _writer = writers(to, from, len);
+    alias_runs_unordered(to, from, len)
+}
+
+/// The stripes of what `alias` writes and of what it reads, so the pages it copies cannot move
+/// between being looked up and being shown.
+fn writers(to: usize, from: usize, len: usize) -> dest_lock::Guard {
+    let source = if from == 0 { 0 } else { dest_lock::stripes(from, len) };
+    dest_lock::lock(dest_lock::stripes(to, len) | source)
+}
+
+/// [`alias_runs`] without the writers' lock: for the bench that measures it, nothing else.
+pub(in super::super) fn alias_runs_unordered(to: usize, from: usize, len: usize) -> bool {
     if len == 0 {
         return true;
     }
@@ -160,6 +175,7 @@ pub(in super::super) fn alias_locked(to: usize, from: usize, len: usize) -> bool
     if !valid(to, from, len) {
         return false;
     }
+    let _writer = writers(to, from, len);
     let mut books = books();
     if from == 0 {
         books.forget(to, len);

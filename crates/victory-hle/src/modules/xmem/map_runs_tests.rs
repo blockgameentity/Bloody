@@ -464,11 +464,14 @@ fn bench_alias_contended() {
         })
     };
     for repeat in [0usize, 50, 90] {
-        let (a, b) = (World::new(), World::new());
+        let (a, b, c) = (World::new(), World::new(), World::new());
         pool(&a, &[Some((0, 0))]);
         pool(&b, &[Some((0, 0))]);
+        pool(&c, &[Some((0, 0))]);
         let mut rng = Rng(0x5851_F42D_4C95_7F2D);
-        let (mut t_new, mut t_old) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        // The locked path, the first version (no writers' lock), the fixed one.
+        let mut spent = [std::time::Duration::ZERO; 3];
+        let paths = [alias::alias_locked, alias::alias_runs_unordered, alias::alias_runs];
         let mut last = (1usize, 4usize, true);
         for round in 0..2000 {
             if rng.below(100) >= repeat {
@@ -477,25 +480,18 @@ fn bench_alias_contended() {
             }
             let (page, run, map) = last;
             // Interleaved, the order swapped every round.
-            for new in if round % 2 == 0 { [true, false] } else { [false, true] } {
-                let w = if new { &a } else { &b };
+            for which in if round % 2 == 0 { [0, 1, 2] } else { [2, 1, 0] } {
+                let w = [&b, &c, &a][which];
                 let t = std::time::Instant::now();
                 for k in 0..if map { run } else { 1 } {
                     let (to, from, len) = if map { (w.at(page + k), w.at(0), PAGE) } else { (w.at(page), 0, run * PAGE) };
-                    if new {
-                        alias::alias_runs(to, from, len);
-                    } else {
-                        alias::alias_locked(to, from, len);
-                    }
+                    paths[which](to, from, len);
                 }
-                if new {
-                    t_new += t.elapsed();
-                } else {
-                    t_old += t.elapsed();
-                }
+                spent[which] += t.elapsed();
             }
         }
-        println!("repeat {repeat} %: 2000 lists, wall old {t_old:?} new {t_new:?}");
+        let [old, first, fixed] = spent;
+        println!("repeat {repeat} %: 2000 lists, wall old {old:?} first {first:?} fixed {fixed:?}");
     }
     stop.store(true, Relaxed);
     populate.join().unwrap();
@@ -504,3 +500,5 @@ fn bench_alias_contended() {
 
 #[path = "alias_review_tests.rs"]
 mod alias_review;
+#[path = "alias_race_tests.rs"]
+mod alias_race;
