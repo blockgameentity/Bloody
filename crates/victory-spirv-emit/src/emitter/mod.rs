@@ -59,7 +59,10 @@ mod typed_format_fns;
 mod typed_format_outline;
 mod bvh;
 mod bvh_node;
-mod bvh_triangle;
+mod bvh_load;
+#[cfg(test)]
+mod bvh_random_tests;
+pub(crate) mod bvh_triangle;
 mod cfg_dom;
 mod cfg_graph;
 pub mod barrier_flow;
