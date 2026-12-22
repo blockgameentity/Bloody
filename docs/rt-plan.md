@@ -447,3 +447,7 @@ body: (0x27d0, 0x2a14)
 The matcher cannot check the *meaning* of an output: two outputs swapped in the
 table give a wrong picture and pass every check above. Compare each row with
 the code after X by hand.
+
+`victory_shader::rt_tables` (`docs/status/rt-tables-2026-12-22.md`) holds tables for 9 more walkers in vodka's own
+format. The cut does not read those: to wire one, give it rows in the form above (the entry and exit, ray
+registers and outputs carry over; `C`, `J` and the code key do not exist there).

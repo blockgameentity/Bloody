@@ -16,9 +16,7 @@ no ray-traced effect**: nothing is occluded and nothing is hit. Unknown until a 
 
 For RT that draws something, in order:
 
-1. **Wire the ray-query walk into the emitter** (`rt-plan.md` step 7, the rest): cut each walk's E..X blocks, call
-   `rt_walk::trace`, set the outputs, key `VICTORY_BVH_RAY_QUERY`. `rt_walk`, `rt_site` and the shadow site table
-   (20 programs, 256 sites) exist and are validated in isolation. Nothing calls them from a full program.
+1. ~~Wire the ray-query walk into the emitter~~ Done for 160 of the 256 shadow walks, off by default (section 6).
 2. **Site tables for the other 44 walkers** (GI, VBuffer, shadow mask, distant shadows, particles). This is the large part.
 3. **Host structures proven live** (`VICTORY_HOST_RT=1`; builder/`dxr.rs` owner): TLAS visibility within one submission,
    release tracking, footprint, one full game load.
@@ -89,7 +87,7 @@ fork measured 13.3 ms of builder plus 24 ms of traces (`docs/fork-ray-tracing.md
   format 16 and index format 53 are decoded by our passes; D3D12 and Vulkan instance records are the same 64 bytes,
   so only the BLAS address and two flag bits are patched.
 - **Instance masks and flags:** carried in the instance record unchanged; each walk's own mask and ray flags go into
-  `rayQueryInitialize` (shadows: flags `0x14`, mask `0xD5`). A missing BLAS gets mask 0.
+  `rayQueryInitialize` (`CS_TraceShadowRays` of the shadow mask: flags `0x14`, mask `0xD5`; the `CS_RTShadowTrace32*` walks use flags `0x4` or `0x204 | cull` and masks `0xE5` and `0xA0`). A missing BLAS gets mask 0.
 - **Custom any-hit:** a `Proceed` loop per walk, candidate body cut from the original program, confirm or not,
   capped at the walk's own `0xFFFF` passes.
 - **Held twice:** nothing for inputs and structures once the title's arena is our buffer (phase B); in phase A the
@@ -110,4 +108,36 @@ Each step needs the one before it to be clean (no Xid, no watchdog, no `D3D12 XD
    `CS_RaytracingResolve*`, lit % and the dumps against an `off` run.
 2. `scripts/load --warm rt-host VICTORY_RAYTRACING=on VICTORY_HOST_RT=1`. Read: the `rt-plan.md` "first live run"
    list (`host ray tracing: ...`, `dxr.*` counters, footprint). Walkers still miss: this proves builds only.
-3. After step 7 of the plan: the same with `VICTORY_BVH_RAY_QUERY` on, shadow family only, `--dump-at` against step 2.
+3. `scripts/load --warm rt-query VICTORY_RAYTRACING=on VICTORY_HOST_RT=1 VICTORY_BVH_RAY_QUERY=1 -- --dump-at 60,90`,
+   against step 2. Read: the `rt_cut:` lines in the log (which programs were cut; none means the title created none of
+   the 20), Xid, the walkers in `gpu-time-all`, and the shadow targets in the dumps.
+
+## 6. The shadow walks as ray queries (`VICTORY_BVH_RAY_QUERY`, off, keyed in both lists)
+
+`rt_sites::cut` rewrites a walk that matches its table into a query loop, keeping the title's candidate body;
+`emitter/rt_ops.rs` and `rt_steps.rs` lower it. A walk that does not match keeps the console form, which misses on a
+host structure; a device without ray query gets the console form everywhere. Method for new tables: `rt-plan.md` 6.
+
+- **Wired: all 20 programs, 160 of 256 walks.** The 96 left are all in `*Tiled*` programs (half of each one's walks):
+  a VGPR the walk writes is read later (`rt_cut` names it). Probably lanes that are disjoint by EXEC, which the
+  liveness pass (`cut/live.rs`) does not prove. A program with walks left traces only part of its rays.
+- **Structure:** the walk's own view in root parameter 1. Under `VICTORY_HOST_RT=1` `dxr_view` puts the host top level's
+  device address at slot +16, and the stamp now puts `STRUCTURE_MARK` at +12 with it. The query is initialized only
+  if the mark is there and the address is not 0; otherwise the walk misses. Ray flags and mask come from the table.
+- **Proved on the CPU:**
+  - 20 of 20 modules pass `spirv-val` at vulkan1.3 and 1.4, 160 `OpRayQueryInitializeKHR`.
+  - Switch off: the 64 walkers and 266 other programs are byte-identical to the build before this work (the same 2
+    translate errors on both), with the device's ray-query bit stated.
+  - `archdiff/tests_rt_cut.rs`: walk 0 of `928ff181` against the console walk on 2,000 random two-level structures,
+    0 differences in hit, t, barycentrics; leaving out any of its five outputs is noticed.
+- **Not proved:**
+  - The differential runs both sides on the console reference interpreter with a software query. It does not run the
+    SPIR-V lowering (`rt_ops`, `rt_steps`); only `spirv-val` covers that.
+  - One walk of 160. The others share the body shape and the matcher, not the register numbers.
+  - Node loads after X (instance and primitive data through the committed pointers) are not in the differential.
+  - Table meanings the differential does not reach: `HitKind`, `Count` past the cap.
+  - `cut/live.rs` assumes a lane that reads a register written under EXEC is a lane that wrote it.
+  - Structure lifetime (a destroyed or rebuilt top level still stamped in a slot) and the build-to-trace barrier are
+    the builder side's (`dxr_record`); a stale address would fault the GPU.
+  - Whether the title creates any of the 20 at the current preset: no kept run had RT on.
+  - GPU cost: not measured.
