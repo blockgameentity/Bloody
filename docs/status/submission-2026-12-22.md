@@ -1,0 +1,146 @@
+# Submit path and GPU idle gaps (2026-12-22)
+
+Data: `target/loop/w232-pcf-quarantine` (read only). Everything here is read from that run and CPU tests; no GPU run.
+
+## The frame
+
+`perf queue` anatomy: GPU busy 55.4 + idle 18.5 ms/frame = title 10.1 (nothing handed over) + our path 7.7 + driver 0.7.
+The per-submission split added here (another window of the same run) reads busy 58.0 + idle 19.3 = title 10.0 + our path 8.6
+(before the lane turn 6.6, of which queued 6.4; record+submit 1.5; slot wait 0.4) + driver 0.8.
+
+Critical path 73.8 ms/frame: job hooks 34.2, job title 21.2, GPU-wait 9.0 (GPU busy 8.5, idle 0.5), submit hooks 5.6, wake 1.7.
+
+### Title waits and GPU idle, by owner
+
+| place | ms/frame | whose | cut |
+|---|---|---|---|
+| title has handed nothing over | 10.1 idle | title CPU phase (with our hooks inside it: `table_stamp` 11.2, list record 16.5 on the path) | not the submit path |
+| submissions held by in-list value waits (~13 holds/frame) | part of "queued" 5.8-6.4 | title's ordering | keep |
+| **`vkFreeMemory` + unpin of retired imports on the submitting thread** | **~2.4 of the idle, ~4 of the thread** | ours | **this change** |
+| recording lists on the one release worker | ~4.9 of the idle | ours | next |
+| slot wait | 0.3 idle | ours | none |
+| record+submit between two submissions | 1.4 idle | ours | with the recording cut |
+| driver latency | 0.7 | driver | none |
+
+### The `+0x74fb0c27` wait
+
+The render thread's `Sleep(0)` loop (`game_scarlett_master.exe+0x4fb0c27`) on an `ID3D12Fence` value of the graphics queue
+(address `0x200079a0010` in this run: our `Fence.value`). GPU completion ends it: `fence-async` publishes, and the spin exits
+in the same millisecond as the value write, so publication latency is the thread wake (~15 us). Of its 8.4 ms/frame on the
+path, 8.5 ms (all waits of the kind) is GPU busy and 0.5 idle: **it waits for the frame's GPU work, not for publication.**
+Splitting a submission at a label or publishing earlier cannot shorten it; less GPU time can, and so could running work on a
+second queue (the title's four compute queues share our one lane, `VICTORY_ASYNC_COMPUTE` off; not evaluated here).
+
+### One steady frame
+
+Frame 17526 of the run (74.9 ms between presents, 54 submissions, chosen for near-average idle). "call" and "issue" are CPU
+ms from the previous present; "gpu start" is on the GPU's clock from the frame's first mark (the two clocks are not joined).
+Issue runs ~80-90 ms after the call: the submissions queue behind the title's value waits and the ones before them, so the
+CPU submit side runs more than a frame behind the calls.
+
+```
+frame 17526: 74.9 ms between presents
+   call ms  value   lists | issue-start ms  slot-wait  rec+sub | gpu start  gpu ms  gap before | behind
+      4.41   77217     1 |         88.30       9.95     0.40 |     0.00    0.00       0.00 | 7
+     13.86   77218     4 |        100.83       6.67     1.33 |     0.02    1.32       0.01 | 5
+     23.29   77219     2 |        110.65       0.00     0.11 |     1.35    0.01       0.02 | 6
+     13.44   77220     1 |        110.81       0.00     0.11 |     1.38    0.29       0.02 | 7
+     13.33   77221     0 |        110.98       0.00     0.01 |        -       -          - | 8
+     13.53   77222     1 |        111.05       6.12     0.61 |     1.69    0.11       0.02 | 7
+     13.49   77223     1 |        117.92       0.00     0.14 |     1.81    0.11       0.01 | 8
+     23.29   77224    19 |        118.13       1.96     1.90 |     1.94    3.69       0.02 | 8
+     13.60   77225     1 |        122.31       0.00     0.24 |     5.65    0.11       0.01 | 7
+     13.56   77226     1 |        122.63       0.00     0.12 |     5.77    0.11       0.01 | 8
+     13.65   77227     1 |        122.82       0.75     0.36 |     5.90    0.11       0.02 | 4
+     13.62   77228     1 |        124.07       0.00     0.21 |     6.03    0.11       0.01 | 4
+     41.92   77229     5 |        124.36       0.00     0.28 |     6.44    0.74       0.31 | 5
+     13.72   77230     1 |        124.74       0.00     0.15 |     7.20    0.11       0.01 | 6
+     13.69   77231     1 |        124.95       0.00     0.15 |     7.32    0.11       0.01 | 7
+     13.77   77232     1 |        125.16       2.65     0.18 |     7.66    0.10       0.23 | 5
+     13.75   77233     1 |        128.37       0.00     0.26 |     7.88    0.11       0.12 | 4
+     41.92   77234    15 |        128.75       0.00     1.96 |     8.52    7.28       0.52 | 0
+     13.81   77235     1 |        136.30       0.00     0.31 |    15.86    0.11       0.06 | 1
+     13.79   77236     1 |        136.79       0.00     0.12 |    15.99    0.10       0.01 | 2
+     13.84   77237     1 |        136.98       0.00     0.10 |    16.10    0.10       0.01 | 3
+     13.82   77238     1 |        137.13       0.00     0.09 |    16.22    0.10       0.01 | 4
+     23.15   77239     1 |        137.35       0.00     0.75 |    16.34    1.48       0.01 | 3
+     41.92   77240     2 |        144.84       0.00     0.35 |    23.52    0.01       5.71 | 0
+     42.77   77241    11 |        145.37       0.00     1.59 |    24.69    2.76       1.15 | 0
+     41.57   77242     1 |        147.09       0.00     2.50 |    27.46    1.14       0.01 | 0
+     43.19   77243     1 |        149.77       0.00     0.39 |    28.99    0.00       0.40 | 1
+     41.83   77244     0 |        150.21       0.00     0.01 |        -       -          - | 2
+     43.19   77245     2 |        150.33       0.00     1.42 |    29.64    0.54       0.65 | 0
+     41.83   77246     1 |        151.81       0.00     1.58 |    31.24    1.37       1.06 | 0
+     43.19   77247     4 |        153.54       0.00     0.74 |    32.62    0.72       0.01 | 1
+     43.19   77248     2 |        154.48       0.00     0.32 |    33.36    0.19       0.01 | 1
+     43.19   77249     2 |        154.88       0.00     0.28 |    33.56    0.22       0.01 | 2
+     43.19   77250     2 |        155.21       0.00     0.40 |    33.79    0.43       0.01 | 2
+     43.19   77251     2 |        155.65       0.00     0.35 |    34.24    0.65       0.01 | 1
+     43.19   77252     2 |        156.05       0.00     0.30 |    34.90    0.14       0.01 | 1
+     43.19   77253     2 |        156.40       0.00     0.41 |    35.05    0.24       0.01 | 2
+     43.19   77254     1 |        156.87       0.00     0.62 |    35.76    0.32       0.47 | 0
+     43.19   77255     3 |        157.53       0.00     0.56 |    36.10    0.31       0.01 | 1
+     43.19   77256     2 |        158.15       0.00     0.31 |    36.42    0.26       0.01 | 1
+     43.19   77257     2 |        158.51       0.00     1.22 |    38.25    0.40       1.57 | 0
+     43.19   77258     1 |        159.81       0.00     0.09 |    38.66    0.00       0.01 | 1
+     43.19   77259     1 |        159.96       0.00     0.07 |    38.68    0.00       0.01 | 2
+     73.02   77260    10 |        160.09       0.00     0.47 |    38.70    0.62       0.01 | 3
+     73.33   77261     2 |        160.66       0.00     0.50 |    39.33    0.45       0.01 | 1
+     72.75   77262     0 |        161.27       0.00     0.01 |        -       -          - | 2
+     73.33   77263    14 |        161.34       0.00     1.45 |    40.49   13.77       0.72 | 0
+     73.33   77264     8 |        162.85       0.00     1.00 |    54.28   10.04       0.01 | 1
+     74.14   77265     2 |        164.03       0.00     0.10 |    64.34    0.01       0.01 | 2
+     72.75   77266     1 |        164.18       0.00     0.31 |    64.36    0.25       0.01 | 3
+     74.19   77267    17 |        164.59       0.00     1.34 |    64.62    8.94       0.01 | 4
+     72.86   77268     1 |        166.07       0.00     0.09 |    73.58    0.46       0.01 | 5
+     74.19   77269     7 |        166.20       0.00     0.48 |    74.05    2.86       0.01 | 6
+     74.69   77270    19 |        166.78       0.00     0.75 |    76.92    1.82       0.01 | 7
+```
+
+## The cut: retired imports are freed off the submitting thread
+
+`issue` dropped what `take_due` found due inline (`issue.free_retired`). In the 60 s steady window of w232 the single
+submitting thread (`xqueue-release`) spent 3247 ms there (2671 ms in 379 calls over 2 ms, 2611 ms CPU, max 130 ms) ~ 4
+ms/frame; the title's own thread 569 ms more. 1.95 s of the window's 14.3 s of GPU idle lies under those spans (~2.4
+ms/frame); one 34.7 ms GPU gap at 06:37:07 was one 33.9 ms burst.
+
+`VICTORY_RETIRE_FREE_THREAD` (default on, `=0` = old; `victory-gpu/src/remap_free.rs`): the drop goes to a `retire-free`
+thread; past 4096 waiting things the caller frees its own batch.
+
+**Ordering.** What may be freed is decided by `take_due` under the submission's locks, unchanged (retire margin, both
+timelines, the `xqueue` gate, the guard table without the range published). Only the drop moves, and only later. The one
+drop that is not moved is a piece of memory another owner still holds (`Deferred::Shared`): queued, its reference count
+would make that owner's own retirement read "shared", skip the guard table and free the memory at once while the table still
+admitted it (the w193 `READ_INVALID` class). It is one reference count, dropped by the caller as before.
+
+Tests (`remap_free_tests.rs`):
+- `nothing_is_freed_while_the_gpu_may_still_read_it`: 40,000 random steps of issue / retire / GPU progress / take on both
+  timelines; every drop, on the free thread, checks the GPU is past what had been issued at retire, and for guard-table
+  memory also past what had been issued when it left the table; everything is dropped exactly once.
+- `a_shared_owner_is_let_go_by_the_caller_even_while_the_free_thread_is_busy`.
+- the slow-free, cap, drain and due/not-due tests.
+
+**Expected:** ~2 ms/frame less GPU idle (at most 2.4) and ~4 ms/frame off the submitting thread; fps follows only as far as
+the thread is on the critical path. **Not proved:** live ms; whether `vkFreeMemory` on another thread contends inside the
+driver with `vkQueueSubmit` and gives part of it back.
+
+**To prove on the GPU:** A/B `VICTORY_RETIRE_FREE_THREAD=0` with `VICTORY_GPU_TIMESTAMPS=1 VICTORY_CRIT_PATH=1`; compare
+`perf queue    anatomy` ("our path"), the `before the turn` line, `issue.free_retired` in the crit path, and
+`phys.retire_free_{handed,inline,us,max_us}` beside `phys.deferred_*`.
+
+## Also in this change (harness only)
+
+`perf queue    before the turn` splits the gap time before the lane turn into the call's own work, queued (hold, backlog,
+release worker) and issue prologue; crit-path spin events print the address and target.
+
+## Next
+
+Record the lists of one submission in parallel: recording (15 s of the 60 s window on the one release worker) overlaps
+3.9 s of GPU idle (~4.9 ms/frame). Larger change: command pools per worker, secondaries or several primaries in order.
+
+## Tests run (CPU, `.swarm/slot`, after merging `main` at 9108f246)
+
+- `cargo nextest run -p victory-gpu --no-fail-fast`: 1789 run, 1786 passed. The 3 failures: the new ordering test (a bug in the
+  test's own bookkeeping, fixed) and two timing assertions in untouched files (`ei_phase` stall count, fence wake
+  latency) under build load; all three pass in the rerun (`remap` + the two, 30 of 30).
+- `cargo nextest run -p victory-harness --no-fail-fast queue_timeline critpath`: 64 of 64.

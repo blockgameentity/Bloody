@@ -44,6 +44,10 @@ pub struct Row {
     /// Of `prep_us`: the part before the lane-turn wait began (the call's own work, a hold or a backlog);
     /// the rest is the lane turn (a timeline that predates the field counts all of `prep` as before the turn).
     pub head_us: u64,
+    /// Of `head_us`: call to the ticket being planned (the call's own work), and call to `issue` being entered (so
+    /// `entry - plan` is a hold, a backlog or the release worker, `head - entry` the issue prologue).
+    pub plan_us: u64,
+    pub entry_us: u64,
     /// First and last GPU mark, device ns.
     pub first_ns: u64,
     pub last_ns: u64,
@@ -86,6 +90,10 @@ pub struct Anatomy {
     /// Of `prep_ms`: before the lane turn (call-side work, hold, backlog) and the lane turn itself.
     pub head_ms: f64,
     pub turn_ms: f64,
+    /// Of `head_ms`: the call's own work, time queued (hold, backlog, worker wake) and the issue prologue.
+    pub call_ms: f64,
+    pub queued_ms: f64,
+    pub prologue_ms: f64,
     pub wait_ms: f64,
     pub exec_ms: f64,
     pub latency_ms: f64,
@@ -224,6 +232,13 @@ fn decompose(rows: &[Row], offsets: &std::collections::BTreeMap<u64, f64>, a: &m
         a.prep_ms += prep / 1e3;
         a.head_ms += head / 1e3;
         a.turn_ms += (prep - head) / 1e3;
+        // Within the head, in order: the call's own work, then queued, then the prologue; the gap may have started
+        // inside any of them, so each takes what of it fell into the gap (counted from the head's end).
+        let prologue = head.min(next.head_us.saturating_sub(next.entry_us) as f64);
+        let queued = (head - prologue).min(next.entry_us.saturating_sub(next.plan_us) as f64);
+        a.prologue_ms += prologue / 1e3;
+        a.queued_ms += queued / 1e3;
+        a.call_ms += (head - prologue - queued) / 1e3;
         a.wait_ms += wait / 1e3;
         a.exec_ms += exec / 1e3;
         a.latency_ms += latency / 1e3;
@@ -268,6 +283,12 @@ impl Anatomy {
                 self.pf(self.wait_ms),
                 self.pf(self.exec_ms),
                 self.pf(self.latency_ms),
+            ));
+            out.push(format!(
+                "perf queue    before the turn, ms/frame of gap: the call's own work {}, queued (hold, backlog, release worker) {}, issue prologue {}",
+                self.pf(self.call_ms),
+                self.pf(self.queued_ms),
+                self.pf(self.prologue_ms),
             ));
             out.push(format!(
                 "perf queue    run-ahead: before {} title-late gaps the GPU still had p50 {:.1} / p90 {:.1} ms queued when the title's last call returned, and its next call came p50 {:.1} / p90 {:.1} ms later",
@@ -322,6 +343,8 @@ mod tests {
                     wait_us: wake - enter,
                     exec_us: 100,
                     head_us: 0,
+                    plan_us: 0,
+                    entry_us: 0,
                     // The device clock runs 7 s ahead of Unix.
                     first_ns: (start + 7_000_000) * 1000,
                     last_ns: (gpu_end + 7_000_000) * 1000,
