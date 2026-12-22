@@ -117,7 +117,7 @@ pub(crate) fn process(
             for access in [Access::Write, Access::Read] {
                 let (ran, dropped) = (w[access as usize], w[2 + access as usize]);
                 if ran != 0 {
-                    t.add(access, class, n, ran);
+                    t.add_at(a, access, class, n, ran);
                 }
                 if dropped != 0 {
                     t.add_skipped(access, class, n, dropped);
