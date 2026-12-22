@@ -11,7 +11,7 @@
 //! every graphics pipeline, so its root arguments come out of the same ring.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
@@ -30,26 +30,10 @@ static MADE: OnceLock<Mutex<HashMap<String, Made>>> = OnceLock::new();
 /// async compiling off; on, it blocks nothing).
 type Made = Arc<Slot>;
 
-#[derive(Default)]
-struct Slot {
-    cell: OnceLock<Option<Arc<Pipeline>>>,
-    /// A worker has been started for it (`super::async_make`).
-    started: AtomicBool,
-    /// How many times a draw/dispatch asked for this pipeline while uncompiled.
-    binds: Arc<AtomicU64>,
-    /// Whether it makes indirect arguments (a dropped dispatch of it taints
-    /// the buffers a later indirect call reads, `crate::taint`), so each
-    /// blocked bind weighs like a presented one.
-    producer: OnceLock<bool>,
-    /// A worker is in `make` for it now (`producer_wait`).
-    running: AtomicBool,
-    /// A bind already waited for it (`producer_wait`: once per pipeline).
-    waited: AtomicBool,
-}
-
 #[path = "compute_slot.rs"]
 mod compute_slot;
-pub(crate) use compute_slot::{SlotHandle, slot_handle};
+use compute_slot::Slot;
+pub(crate) use compute_slot::{SlotHandle, slot_handle, variant_pipeline};
 
 /// Whether `shaders` is a compute pipeline.
 pub(crate) fn is_compute(shaders: &[Arc<Shader>]) -> bool {
@@ -127,13 +111,13 @@ fn bind_or_prime(shaders: &[Arc<Shader>], bound: bool) -> Option<Command> {
                     let ready = super::producer_wait::wait_until(limit, || slot.cell.get().is_some());
                     super::producer_wait::note(shader.hash(), ready, began.elapsed());
                     if ready {
-                        return slot.cell.get()?.as_ref().map(|pipeline| pipeline.bind_command());
+                        return slot.command();
                     }
                 }
             }
             return None;
         }
-        return slot.cell.get()?.as_ref().map(|pipeline| pipeline.bind_command());
+        return slot.command();
     }
     let made = slot.cell.get_or_init(|| match make(shaders, shader, None) {
         Built::Done(made) => made,
@@ -253,6 +237,9 @@ fn build(slot: Made, shaders: Vec<Arc<Shader>>, lane: Option<super::async_make::
     match built {
         Built::Done(made) => {
             let ok = made.is_some();
+            if let Some(arms) = made.as_ref().and_then(|base| crate::ab::variants::base_made(&shaders, base)) {
+                let _ = slot.ab.set(arms);
+            }
             let _ = slot.cell.set(made);
             // After the set: a bind in between would open a wait nothing ends.
             super::waits::finished(super::waits::id_of(&slot), ok);

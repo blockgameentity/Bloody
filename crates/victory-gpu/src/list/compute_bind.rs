@@ -24,6 +24,7 @@ fn command_of(f: &Compute, skipped: bool) -> Option<Command> {
 /// Binds `pipeline` (facts `f`) on list `this`.
 pub(super) fn bind(this: This, pipeline: This, f: &Compute) {
     let (skipped, why) = f.skipped(pipeline);
+    let _ab = crate::ab::list_scope(this as usize);
     let command = command_of(f, skipped);
     roots::owed::set_compute_state(this, command.is_none());
     let bound = if command.is_some() {

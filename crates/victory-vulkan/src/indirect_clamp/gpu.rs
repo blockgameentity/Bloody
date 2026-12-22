@@ -10,9 +10,11 @@ use ash::vk;
 use ash::vk::Handle as _;
 use parking_lot::Mutex;
 
-use super::log::{BATCHES, DRAW_BATCHES, GROUPS, Note, RECORDS, SAMPLES, SKIPPED, account};
+use super::log::{Args, BATCHES, DISPATCHES, DRAW_BATCHES, GROUPS, Note, RECORDS, SAMPLES, SKIPPED, TABLE_DISPATCHES, account};
 pub use super::log::{Namer, set_namer};
 use super::shader::{PUSH_BYTES, SPIRV};
+use super::pipelines::{pipeline, push_layout, table_pipeline};
+use super::table::{self, Addresses, Rule, Targets};
 use super::{Batch, Kind, Limits, Plan};
 use crate::command::{Barrier, CommandBuffer};
 use crate::device::Device;
@@ -68,6 +70,9 @@ struct Resources {
     pipeline: vk::Pipeline,
     /// The vertex-draw shader (`draw::SPIRV`); `None` leaves vertex draws unclamped.
     draw_pipeline: Option<vk::Pipeline>,
+    /// The range-table shader and its wider layout (`VICTORY_CLAMP_TABLE`, [`table`]); `None`
+    /// records one push and dispatch a range.
+    table: Option<(vk::PipelineLayout, vk::Pipeline)>,
     /// `VICTORY_INDIRECT_DRAW_MAX` as the shader's total.
     draw_total: u64,
     ring: Heap,
@@ -121,40 +126,12 @@ fn limits(device: &Device) -> (Limits, Limits) {
     (mesh_limits, dispatch)
 }
 
-/// A compute pipeline of `spirv` on `layout`.
-fn pipeline(device: &Device, spirv: &[u32], layout: vk::PipelineLayout) -> Result<vk::Pipeline, String> {
-    let raw = device.device();
-    let info = vk::ShaderModuleCreateInfo::default().code(spirv);
-    // SAFETY: both clamp modules are spirv-val checked (tests).
-    let module = unsafe { raw.create_shader_module(&info, None) }
-        .map_err(|e| format!("vkCreateShaderModule: {e}"))?;
-    let stage = vk::PipelineShaderStageCreateInfo::default()
-        .stage(vk::ShaderStageFlags::COMPUTE)
-        .module(module)
-        .name(c"main");
-    let pipe_info = vk::ComputePipelineCreateInfo::default()
-        .stage(stage)
-        .layout(layout);
-    // SAFETY: the module and layout were made on this device.
-    let made = unsafe { raw.create_compute_pipelines(vk::PipelineCache::null(), &[pipe_info], None) };
-    // SAFETY: a module is not needed once the pipeline exists (or failed).
-    unsafe { raw.destroy_shader_module(module, None) };
-    made.map(|p| p[0]).map_err(|(_, e)| format!("vkCreateComputePipelines: {e}"))
-}
-
 fn build(device: &Device) -> Result<Resources, String> {
     if !device.extensions.buffer_device_address {
         return Err("no buffer device address".to_owned());
     }
     let raw = device.device();
-    let range = [vk::PushConstantRange::default()
-        .stage_flags(vk::ShaderStageFlags::COMPUTE)
-        .offset(0)
-        .size(PUSH_BYTES)];
-    let layout_info = vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range);
-    // SAFETY: `range` outlives the call.
-    let layout = unsafe { raw.create_pipeline_layout(&layout_info, None) }
-        .map_err(|e| format!("vkCreatePipelineLayout: {e}"))?;
+    let layout = push_layout(device, PUSH_BYTES)?;
     let main = pipeline(device, SPIRV, layout)?;
     let draw_pipeline = if super::draws_enabled() {
         pipeline(device, super::draw::SPIRV, layout)
@@ -165,7 +142,15 @@ fn build(device: &Device) -> Result<Resources, String> {
     };
     // SAFETY: the heaps live in `Resources`, which is never dropped.
     let ring = unsafe { device.heap(Class::Device, RING_BYTES)? };
-    let stats = unsafe { device.heap(Class::Upload, SLOTS as u64 * SLOT_BYTES)? };
+    // The recorder reads a slot's counters back once a batch: in cached memory with the table form
+    // on (the shader adds to them only when it zeroes or cuts something).
+    let cached = table::enabled()
+        .then(|| unsafe { device.heap_cached_addressed(SLOTS as u64 * SLOT_BYTES) }.ok())
+        .flatten();
+    let stats = match cached {
+        Some(heap) => heap,
+        None => unsafe { device.heap(Class::Upload, SLOTS as u64 * SLOT_BYTES)? },
+    };
     let (Some(_), Some(_), Some(p)) = (ring.address(), stats.address(), stats.pointer()) else {
         return Err("the ring or the statistics have no address".to_owned());
     };
@@ -173,12 +158,14 @@ fn build(device: &Device) -> Result<Resources, String> {
     unsafe { std::ptr::write_bytes(p.as_ptr(), 0, SLOTS * SLOT_BYTES as usize) };
     let (mesh, dispatch) = limits(device);
     let draw_total = super::draw::total(super::draw::draw_max());
-    tracing::info!(?mesh, ?dispatch, draw_total, draws = draw_pipeline.is_some(), "indirect clamp ready");
+    let table = table_pipeline(device);
+    tracing::info!(?mesh, ?dispatch, draw_total, draws = draw_pipeline.is_some(), table = table.is_some(), "indirect clamp ready");
     Ok(Resources {
         device_raw: raw.handle().as_raw(),
         layout,
         pipeline: main,
         draw_pipeline,
+        table,
         draw_total,
         ring,
         stats,
@@ -473,7 +460,7 @@ pub(crate) fn pre_barrier(mode: super::Barriers, wrapped: bool, dirty: WorkStage
     Some(Barrier::MemoryScoped { src_stage, dst_stage: dst.0, src_access, dst_access: dst.1 })
 }
 
-fn address(device: &Device, buffer: vk::Buffer) -> u64 {
+pub(crate) fn address(device: &Device, buffer: vk::Buffer) -> u64 {
     let info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
     // SAFETY: every title buffer is made with `SHADER_DEVICE_ADDRESS` (heap
     // and import buffers alike) on a device that enabled the feature.
@@ -491,12 +478,14 @@ fn record(
     since: &super::scope::Since,
 ) {
     use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
-    let (limits, pipeline) = match batch.kind {
+    let (limits, plain) = match batch.kind {
         Kind::Mesh => (res.mesh, res.pipeline),
         Kind::Dispatch => (res.dispatch, res.pipeline),
         // `run` refused a draw batch without the draw shader.
         Kind::Draw => (res.dispatch, res.draw_pipeline.unwrap_or(res.pipeline)),
     };
+    let (layout, pipeline) = res.table.unwrap_or((res.layout, plain));
+    let mut addr = Addresses::new(|buffer| address(device, buffer));
     let slot = res.slot.fetch_add(1, Relaxed) as usize % SLOTS;
     // The slot may be reused: remember what it already holds.
     let mut seen = [0u32; 4];
@@ -513,13 +502,7 @@ fn record(
         writers: writers.to_vec(),
         consumers: batch.consumers.clone(),
         seen,
-        args: batch
-            .groups
-            .iter()
-            .take(6)
-            .map(|g| format!("{:#x}x{}", address(device, g.src) + g.src_offset, g.records))
-            .collect::<Vec<_>>()
-            .join(","),
+        args: Args::new(batch.groups.iter().map(|g| (addr.of(g.src) + g.src_offset, g.records))),
     });
     let ring_addr = res.ring.address().unwrap_or(0) + base;
     let stats_addr = res.stats.address().unwrap_or(0) + slot as u64 * SLOT_BYTES;
@@ -540,22 +523,18 @@ fn record(
     let cb = commands.raw();
     // SAFETY: recording is open outside a pass; the pipeline and layout match.
     unsafe { raw.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline) };
-    for g in &batch.groups {
-        let (count_src, count_dst) = match g.count {
-            Some((buf, off)) => (address(device, buf) + off, ring_addr + g.count_dst),
-            None => (0, 0),
-        };
-        let (src, dst) = (address(device, g.src) + g.src_offset, ring_addr + g.dst);
-        let bytes = if batch.kind == Kind::Draw {
-            super::draw::push_bytes(src, dst, count_src, count_dst, stats_addr, g.records, g.words, res.draw_total)
-        } else {
-            push_bytes(src, dst, count_src, count_dst, stats_addr, g.records, &limits)
-        };
+    let targets = Targets { ring: ring_addr, stats: stats_addr };
+    let rule = Rule { limits: &limits, draw_total: res.draw_total };
+    let made = table::dispatches(batch, targets, rule, res.table.is_some(), &mut addr, |push, groups| {
         // SAFETY: as above; the push block is exactly the layout's range.
         unsafe {
-            raw.cmd_push_constants(cb, res.layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
-            raw.cmd_dispatch(cb, g.records.div_ceil(64), 1, 1);
+            raw.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, push);
+            raw.cmd_dispatch(cb, groups, 1, 1);
         }
+    });
+    DISPATCHES.fetch_add(u64::from(made), Relaxed);
+    if res.table.is_some() {
+        TABLE_DISPATCHES.fetch_add(u64::from(made), Relaxed);
     }
     commands.barrier(&[Barrier::MemoryScoped {
         src_stage: S::COMPUTE_SHADER,
