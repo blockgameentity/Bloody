@@ -78,8 +78,6 @@ fn force(to: u8) {
     use std::sync::atomic::Ordering::Relaxed;
     crate::mesh_fallback::MEMO.force.store(to, Relaxed);
     crate::pipeline::draw_state::SHARDED.force.store(to, Relaxed);
-    crate::pipeline::dynamic::SEEN_LOCAL.force.store(to, Relaxed);
-    crate::pipeline::dynamic::memo::MEMO.force.store(to, Relaxed);
 }
 
 #[test]
@@ -103,7 +101,10 @@ fn bench_bind_hook_parts() {
     println!("{env} environment variables");
     for threads in [1usize, THREADS] {
         let say = |name: &str, (old, new): (f64, f64)| println!("{threads} threads: {name}: old {old:.0} ns, new {new:.0} ns");
-        say("env var read", both(threads, 6, 100_000, |_, _| {
+        say("mesh_fallback::enabled", both(threads, 6, 100_000, |_, _| {
+            std::hint::black_box(crate::mesh_fallback::enabled());
+        }));
+        say("env var read (control)", both(threads, 6, 100_000, |_, _| {
             std::hint::black_box(std::env::var("VICTORY_MESH_FALLBACK").is_ok());
         }));
         say("draw_state edit", both(threads, 6, 100_000, |this, i| {

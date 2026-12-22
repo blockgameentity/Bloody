@@ -11,8 +11,6 @@ use victory_vulkan::stream::Command;
 fn force(to: u8) {
     crate::mesh_fallback::MEMO.force.store(to, Relaxed);
     crate::pipeline::draw_state::SHARDED.force.store(to, Relaxed);
-    crate::pipeline::dynamic::SEEN_LOCAL.force.store(to, Relaxed);
-    crate::pipeline::dynamic::memo::MEMO.force.store(to, Relaxed);
 }
 
 #[repr(C)]
@@ -76,7 +74,8 @@ fn record(seed: u64, steps: usize, pipelines: &[usize]) -> Vec<String> {
             11 | 12 => {
                 crate::pipeline::draw_state::edit(this, |d| {
                     d.blend = [None, Some(0xe5010504), Some(0x80000000)][rng.next(3) as usize];
-                    d.writes = [Arc::from([]), Arc::from([0xfu8; 8]), Arc::from([7u8, 8])][rng.next(3) as usize].clone();
+                    let writes: [Arc<[u8]>; 3] = [Arc::from([]), Arc::from([0xfu8; 8]), Arc::from([7u8, 8])];
+                    d.writes = writes[rng.next(3) as usize].clone();
                     d.depth_stencil = [None, Some([0x2f1, 0, 0x01ffff00]), Some([0, 0, 0])][rng.next(3) as usize];
                 });
                 let sent = crate::pipeline::dynamic::delta(this);
