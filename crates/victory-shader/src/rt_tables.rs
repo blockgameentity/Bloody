@@ -94,6 +94,11 @@ pub fn check(entry: &Entry, p: &Program) -> Result<(), String> {
             }
         }
     }
+    // A walk left out would still run the console's, over a structure the host does not have.
+    let tests = p.blocks.iter().enumerate().filter(|(b, _)| !cuts.iter().any(|c| c.walk[*b]));
+    if let Some(i) = tests.flat_map(|(_, b)| &b.insts).find(|i| i.name().contains("intersect_ray")) {
+        return Err(format!("the node test at {:#x} is in no listed walk", i.machine.offset));
+    }
     flow::check(p, &cuts)
 }
 
