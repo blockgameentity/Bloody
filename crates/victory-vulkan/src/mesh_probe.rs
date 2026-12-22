@@ -29,7 +29,9 @@ pub fn enabled() -> bool {
 /// `VICTORY_LOOP_LIMIT_COUNT=1`: translated loops add to [`LOOP_LIMIT_WORD`] of their program's bucket when a
 /// lane leaves at `VICTORY_LOOP_LIMIT`; the reader logs `loop limit hit: <program> N` (translation-keyed).
 pub fn loop_limit_count() -> bool {
-    std::env::var_os("VICTORY_LOOP_LIMIT_COUNT").is_some_and(|v| v == "1")
+    // Read once: this is asked on every pipeline bind, and `getenv` was 0.5-1 % of a job thread.
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOP_LIMIT_COUNT").is_some_and(|v| v == "1"))
 }
 
 /// One of the `VICTORY_MESH_PROBE` modes.

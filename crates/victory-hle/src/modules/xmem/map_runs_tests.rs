@@ -341,3 +341,163 @@ fn bench_map_calls() {
         );
     }
 }
+
+/// The pool half of an alias world: every page of it shows a backing page, in the books too.
+fn pool(w: &World, entries: &[Option<(usize, usize)>]) {
+    for (page, e) in entries.iter().enumerate() {
+        match e {
+            Some((b, i)) => new_show(w, page, *b, *i, 1),
+            None => new_zero(w, page, 1),
+        }
+    }
+}
+
+/// `CopyPageMappings` against the old path: maps (also from overlapping ranges, from pages with
+/// nothing, repeats of what is shown) and unmaps, the memory and the books equal after each.
+#[test]
+fn alias_lists_leave_what_the_locked_path_leaves() {
+    let (a, b) = (World::new(), World::new());
+    let mut rng = Rng(0xA076_1D64_78BD_642F);
+    let start: Vec<Option<(usize, usize)>> = (0..ARENA)
+        .map(|_| (rng.below(5) != 0).then(|| (rng.below(NB), rng.below(BACKING_PAGES))))
+        .collect();
+    pool(&a, &start);
+    pool(&b, &start);
+    let shown = |w: &World, p: usize| {
+        alias::slices_for(w.at(p), PAGE).map(|s| {
+            let bk = w.backings.iter().position(|x| Arc::ptr_eq(x, &s[0].backing)).unwrap();
+            (bk, s[0].index)
+        })
+    };
+    for round in 0..600 {
+        // A list in pages, the same for both worlds: (to, from or none, pages).
+        let mut list: Vec<(usize, Option<usize>, usize)> = Vec::new();
+        for _ in 0..1 + rng.below(6) {
+            let run = 1 + rng.below(3);
+            let (to, from) = match list.last() {
+                // One that continues the last, so lists join.
+                Some(&(t, f, n)) if rng.below(2) == 0 && t + n + run <= ARENA && f.is_none_or(|f| f + n + run <= ARENA) => {
+                    (t + n, f.map(|f| f + n))
+                }
+                _ => {
+                    let from = (rng.below(4) != 0).then(|| rng.below(ARENA - run + 1));
+                    (rng.below(ARENA - run + 1), from)
+                }
+            };
+            list.push((to, from, run));
+            if rng.below(5) == 0 {
+                list.push((to, from, run));
+            }
+        }
+        let of = |w: &World| -> Vec<(u64, u64, u64)> {
+            list.iter().map(|&(t, f, n)| (w.at(t) as u64, f.map_or(0, |f| w.at(f) as u64), (n * PAGE) as u64)).collect()
+        };
+        let ok_a = alias::alias_map::merged(&of(&a))
+            .iter()
+            .fold(true, |ok, &(t, f, n)| alias::alias_runs(t as usize, f as usize, n as usize) & ok);
+        let ok_b = of(&b).iter().fold(true, |ok, &(t, f, n)| alias::alias_locked(t as usize, f as usize, n as usize) & ok);
+        assert_eq!(ok_a, ok_b, "round {round} {list:?}");
+        assert_eq!(a.snapshot(), b.snapshot(), "round {round} {list:?}");
+        for p in 0..ARENA {
+            assert_eq!(shown(&a, p), shown(&b, p), "books page {p}, round {round} {list:?}");
+        }
+        let (p, v) = (rng.below(ARENA), rng.next() | 1);
+        a.write(p, 0, v);
+        b.write(p, 0, v);
+        assert_eq!(a.snapshot(), b.snapshot(), "write, round {round}");
+    }
+}
+
+#[test]
+fn alias_entries_join_only_where_one_after_the_other_is_the_same() {
+    let p = |n: u64| n * PAGE as u64;
+    let join = |l: &[(u64, u64, u64)]| alias::alias_map::merged(l).len();
+    assert_eq!(join(&[(p(10), p(50), p(1)), (p(11), p(51), p(2))]), 1);
+    assert_eq!(join(&[(p(10), 0, p(1)), (p(11), 0, p(1))]), 1);
+    // One source page over many addresses, an unmap beside a map, a gap.
+    assert_eq!(join(&[(p(10), p(50), p(1)), (p(11), p(50), p(1))]), 2);
+    assert_eq!(join(&[(p(10), 0, p(1)), (p(11), p(1), p(1))]), 2);
+    assert_eq!(join(&[(p(10), p(50), p(1)), (p(12), p(52), p(1))]), 2);
+    // The second reads what the first mapped.
+    assert_eq!(join(&[(p(11), p(10), p(1)), (p(12), p(11), p(1))]), 2);
+    // Unaligned entries keep their own failure.
+    assert_eq!(join(&[(p(10), p(50), 1), (p(10) + 1, p(50) + 1, p(1))]), 2);
+}
+
+/// `cargo nextest run -p victory-hle --run-ignored only bench_alias_contended --no-capture`
+///
+/// The title's `CopyPageMappings` pattern (one source page shown over a range page by page, ranges
+/// unmapped) while other threads take the address-space lock: one populates a fresh 64 MiB mapping in
+/// 2 MiB steps (a long reader), one flips a page's protection (a writer). `repeat` of 100 = how often
+/// the list already describes what is mapped, which the title's real share is not known to be.
+#[test]
+#[ignore = "bench"]
+fn bench_alias_contended() {
+    use std::sync::atomic::AtomicBool;
+    let stop = Arc::new(AtomicBool::new(false));
+    let populate = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop.load(Relaxed) {
+                let len = 64 << 20;
+                // SAFETY: a mapping of this thread's own.
+                unsafe {
+                    let p = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+                    for at in (0..len).step_by(2 << 20) {
+                        libc::madvise(p.cast::<u8>().add(at).cast(), 2 << 20, 23 /* MADV_POPULATE_WRITE */);
+                    }
+                    libc::munmap(p, len);
+                }
+            }
+        })
+    };
+    let protect = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let w = World::new();
+            while !stop.load(Relaxed) {
+                w.readonly(0);
+                // SAFETY: the thread's own page.
+                unsafe { libc::mprotect(w.at(0) as *mut _, PAGE, libc::PROT_READ | libc::PROT_WRITE) };
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        })
+    };
+    for repeat in [0usize, 50, 90] {
+        let (a, b) = (World::new(), World::new());
+        pool(&a, &[Some((0, 0))]);
+        pool(&b, &[Some((0, 0))]);
+        let mut rng = Rng(0x5851_F42D_4C95_7F2D);
+        let (mut t_new, mut t_old) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        let mut last = (1usize, 4usize, true);
+        for round in 0..2000 {
+            if rng.below(100) >= repeat {
+                let run = 1 + rng.below(4);
+                last = (1 + rng.below(ARENA - 1 - run), run, rng.below(3) != 0);
+            }
+            let (page, run, map) = last;
+            // Interleaved, the order swapped every round.
+            for new in if round % 2 == 0 { [true, false] } else { [false, true] } {
+                let w = if new { &a } else { &b };
+                let t = std::time::Instant::now();
+                for k in 0..if map { run } else { 1 } {
+                    let (to, from, len) = if map { (w.at(page + k), w.at(0), PAGE) } else { (w.at(page), 0, run * PAGE) };
+                    if new {
+                        alias::alias_runs(to, from, len);
+                    } else {
+                        alias::alias_locked(to, from, len);
+                    }
+                }
+                if new {
+                    t_new += t.elapsed();
+                } else {
+                    t_old += t.elapsed();
+                }
+            }
+        }
+        println!("repeat {repeat} %: 2000 lists, wall old {t_old:?} new {t_new:?}");
+    }
+    stop.store(true, Relaxed);
+    populate.join().unwrap();
+    protect.join().unwrap();
+}

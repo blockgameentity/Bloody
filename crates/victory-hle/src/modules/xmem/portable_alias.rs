@@ -433,72 +433,11 @@ pub(super) fn shown_ranges(slices: &[PageSlice]) -> Vec<(usize, usize)> {
     out
 }
 
-/// Maps the physical pages shown at `[from, from + len)` at `to` as well, in
-/// place of what `to` shows; `from` 0 unmaps (zeros, still readable: a
-/// reservation here is read-write so the GPU can import it). False when an
-/// address is not page-aligned or a source page is not physical memory (the
-/// pages that are, are mapped all the same, as on Windows).
-pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
-    let ok = alias(to as usize, from as usize, len as usize);
-    // Outside the books' lock: the GPU side takes its own.
-    victory_gpu::remap::memory_remapped(to, len);
-    ok
-}
-
-fn alias(to: usize, from: usize, len: usize) -> bool {
-    if len == 0 {
-        return true;
-    }
-    if to % PAGE != 0 || from % PAGE != 0 || len % PAGE != 0 {
-        return false;
-    }
-    let mut books = books();
-    if from == 0 {
-        books.forget(to, len);
-        return zeros(to, len);
-    }
-    // Every source page first: the source may overlap the destination.
-    let slices: Vec<Option<PageSlice>> = (0..len / PAGE)
-        .map(|k| books.slice_at(from + k * PAGE))
-        .collect();
-    books.forget(to, len);
-    let mut ok = true;
-    let mut k = 0;
-    while k < slices.len() {
-        let at = to + k * PAGE;
-        let Some(first) = &slices[k] else {
-            ok = false;
-            zeros(at, PAGE);
-            k += 1;
-            continue;
-        };
-        let mut run = 1;
-        while let Some(Some(next)) = slices.get(k + run) {
-            if !Arc::ptr_eq(&next.backing, &first.backing) || next.index != first.index + run {
-                break;
-            }
-            run += 1;
-        }
-        if !super::host::map_shared(at, run * PAGE, &first.backing, first.index * PAGE) {
-            ok = false;
-        } else {
-            books.insert(at, first, run);
-        }
-        k += run;
-    }
-    ok
-}
-/// [`map_alias`] of many ranges, in order.
-pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
-    ranges
-        .iter()
-        .fold(true, |ok, &(to, from, len)| map_alias(to, from, len) & ok)
-}
-
-/// Fresh zero pages at `[at, at + len)`.
-fn zeros(at: usize, len: usize) -> bool {
-    super::host::map_zero(at, len)
-}
+#[path = "alias_map.rs"]
+pub(super) mod alias_map;
+pub use alias_map::{map_alias, map_aliases};
+#[cfg(test)]
+pub(super) use alias_map::{alias_locked, alias_runs};
 
 /// The pages shown now, for the counters dump: distinct physical pages by the
 /// class of their first view, how many are shown more than once, the extra
