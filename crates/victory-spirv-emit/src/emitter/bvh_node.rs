@@ -31,7 +31,6 @@
 use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{Inst, Reg};
 use victory_spirv::builder::{Block, Builder};
-use victory_spirv::enums::StorageClass;
 use victory_spirv::module::Id;
 
 use super::{Emitter, unsupported};
@@ -265,19 +264,6 @@ impl<'a> Emitter<'a> {
         b.phi(bool_, &[(inside, then_end), (false_id, entry_block)])
     }
 
-    /// Loads `N` consecutive 4-byte-aligned dwords from physical `address`.
-    fn bvh_load_dwords<const N: usize>(&mut self, b: &mut Builder, address: Id) -> [Id; N] {
-        let u32_ = self.types.u32_;
-        let at_zero = b.constant_u32(0);
-        let array = self.physical_array(b);
-        let pointer_type = b.pointer(StorageClass::PhysicalStorageBuffer, array);
-        let base = self.direct_ptr(b, pointer_type, address);
-        std::array::from_fn(|k| {
-            let source = self.dword_pointer(b, base, at_zero, k as u8);
-            b.load_aligned(u32_, source, DWORD)
-        })
-    }
-
     /// Loads and decodes a box node's 4 child pointers and 24 float bounds, or
     /// zeros when the guard refuses the access.
     fn load_box_dwords(
@@ -366,9 +352,11 @@ impl<'a> Emitter<'a> {
         let ceiling = b.constant_f32(f32::MAX);
         let floor = b.constant_f32(-f32::MAX);
         // Clamp infinite reciprocals to +/-f32::MAX so `0 * inf` on a face is 0, not NaN.
+        // Maximum then minimum, as `victory_shader::bvh::boxes` (and GPURT's `clamp`): a NaN
+        // reciprocal becomes -f32::MAX, not +f32::MAX.
         let inverse: [Id; 3] = std::array::from_fn(|a| {
-            let high = nmin(b, f32_, glsl, ray[7 + a], ceiling);
-            nmax(b, f32_, glsl, high, floor)
+            let low = nmax(b, f32_, glsl, ray[7 + a], floor);
+            nmin(b, f32_, glsl, low, ceiling)
         });
         let none = b.constant_u32(NONE);
         let none_signed = b.constant_i32(NONE as i32);
@@ -438,7 +426,7 @@ impl<'a> Emitter<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::node_test_on;
     use victory_shader::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
     use victory_spirv::enums::StorageClass;
@@ -446,6 +434,11 @@ mod tests {
     use victory_spirv::parse::parse;
 
     fn translate_opcode(opcode: u32) -> Result<Vec<u8>, crate::Error> {
+        crate::driver::translate_with_registers(&node_test_program(opcode)).map(|(module, _)| module)
+    }
+
+    /// A compute program holding one node test.
+    pub(crate) fn node_test_program(opcode: u32) -> NativeProgram {
         let low = opcode & 0x7f;
         let high = opcode >> 7 & 1;
         let mimg = 0xF000_0000 | low << 18 | high | 0xf << 8;
@@ -468,7 +461,7 @@ mod tests {
             user_data: 0,
             slot: 0,
         }];
-        let program = NativeProgram {
+        NativeProgram {
             float_mode: None,
             stage: HwStage::Cs,
             wave64: true,
@@ -480,8 +473,7 @@ mod tests {
                 threads: [64, 1, 1],
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        };
-        crate::driver::translate_with_registers(&program).map(|(module, _)| module)
+        }
     }
 
     fn translate() -> Result<Vec<u8>, crate::Error> {

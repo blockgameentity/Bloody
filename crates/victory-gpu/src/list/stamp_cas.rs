@@ -39,7 +39,8 @@ pub(super) fn holds(slot: u64, addr: u64, size: u32, word6: u32) -> bool {
     };
     let w8 = q8.load(Acquire);
     let w24 = q24.load(Acquire);
-    if (w8 >> 32) as u32 != size || w24 as u32 != word6 || q16.load(Acquire) != addr {
+    let w16 = q16.load(Acquire);
+    if (w8 >> 32) as u32 != size || w24 as u32 != word6 || (w16 != addr && !crate::resource::title_stamp::stands_for(w16, addr)) {
         return false;
     }
     // SAFETY: as `q`.

@@ -75,6 +75,7 @@ pub(super) fn retire_range<H: Clone>(
 ) -> (Vec<std::ops::Range<u64>>, Vec<Retired<H>>) {
     let ranges: Vec<(std::ops::Range<u64>, u64)> = all.overlapping(&(lo..hi)).map(|(r, &(_, device, _))| (r.clone(), device)).collect();
     for (r, _) in &ranges {
+        super::title_stamp::changing(r.clone());
         all.remove(r.clone());
     }
     let mut gone = Vec::new();

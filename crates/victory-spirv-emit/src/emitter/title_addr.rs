@@ -3,18 +3,19 @@
 //! uses it. Untagged addresses pass, so the host chooses per record.
 //!
 //! ```text
-//! a < 2^63                           -> a
-//! a &= !TAG; a >= 2^40, or header word 0 -> 0
-//! leaf = load(root + 8 * (a >> 28));      0 -> 0
-//! page = load(leaf + 8 * (a >> 16 & 0xfff)); 0 -> 0
-//! page + (a & 0xffff)
+//! a < 2^63                  -> a
+//! o = a & !TAG; o >= 2^36, or no table -> 0
+//! e = load u32(table + 4 * (o >> 16));    0 -> 0
+//! (e << 12) + (o & 0xffff)
 //! ```
 //!
-//! 0 is what the resolve helpers already answer for no view (loads 0, stores dropped). The guard's reach
-//! then runs on the translated device address as before. Needs the guard's header: without the guard the
-//! address passes untouched (the host must not tag then).
+//! The table's address is read from the guard header once, in `main`'s entry block, into a `Private`
+//! variable, so a tagged resolve is one dependent load. 0 is what the resolve helpers already answer for no
+//! view (loads 0, stores dropped). The guard's reach then runs on the translated device address as before,
+//! which is what keeps a stale entry from reaching freed memory. Without the guard the address passes
+//! untouched (the host must not tag then).
 
-use victory_shader::emit::{TITLE_ADDR_TAG, TITLE_LEAF_BITS, TITLE_PAGE_BITS, TITLE_PAGES_HEADER_AT, TITLE_SPAN_BITS};
+use victory_shader::emit::{TITLE_ADDR_TAG, TITLE_ENTRY_SHIFT, TITLE_PAGE_BITS, TITLE_PAGES_HEADER_AT, TITLE_SPAN_BITS};
 use victory_spirv::Id;
 use victory_spirv::builder::Builder;
 use victory_spirv::enums::StorageClass;
@@ -38,9 +39,37 @@ pub(crate) fn enabled() -> bool {
 }
 
 impl Emitter<'_> {
-    /// The device address of the stamped address `addr` (`addr` itself while the switch is off).
+    /// Declares the `Private` variable holding the table's device address, when this module translates.
+    pub(crate) fn declare_title_table(&mut self, module: &mut crate::module::Module) {
+        if !enabled() || self.ptr_check.is_none() || self.parameters.is_none() {
+            return;
+        }
+        let b = module.builder();
+        let u64_ = b.int(64, false);
+        let zero = b.constant_u64(0);
+        let id = b.variable(u64_, StorageClass::Private, Some(zero));
+        module.include_global(id);
+        self.title_table = Some(id);
+    }
+
+    /// `main`'s entry block: reads the table's address (`+48`) from the guard header once.
+    pub(crate) fn init_title_table(&mut self, b: &mut Builder) {
+        let Some(var) = self.title_table else { return };
+        let (bool_, u64_) = (self.types.bool_, b.int(64, false));
+        let header = self.table_address(b, PtrCheck);
+        let min = b.constant_u64(MIN_DEVICE_ADDRESS);
+        let has = b.uge(bool_, header, min);
+        let at = b.constant_u64(u64::from(TITLE_PAGES_HEADER_AT));
+        let at = b.iadd(u64_, header, at);
+        self.title_step(b, has, |e, b| {
+            let table = e.load_word(b, u64_, at, 8);
+            b.store(var, table);
+        });
+    }
+
+    /// The device address of the stamped address `addr` (`addr` itself in a module that does not translate).
     pub(crate) fn title_address(&mut self, b: &mut Builder, addr: Id) -> Id {
-        if !enabled() || self.ptr_check.is_none() {
+        if self.title_table.is_none() {
             return addr;
         }
         let u64_ = b.int(64, false);
@@ -50,8 +79,8 @@ impl Emitter<'_> {
 
     /// Emits `translate_title(u64) -> u64` if anything called it.
     pub(crate) fn emit_title_address_fn(&mut self, b: &mut Builder) {
-        let Some(fn_id) = self.helpers.title_address else { return };
-        let (bool_, u64_) = (self.types.bool_, b.int(64, false));
+        let (Some(fn_id), Some(var)) = (self.helpers.title_address, self.title_table) else { return };
+        let (bool_, u64_, u32_) = (self.types.bool_, b.int(64, false), self.types.u32_);
         let (function, params) = b.function_with_params_at(fn_id, "translate_title", u64_, &[u64_], self.helper_control());
         self.block = function.entry.label;
         self.decls_at = Some(b.function_len());
@@ -60,62 +89,38 @@ impl Emitter<'_> {
         b.store(out, addr);
         let tag = b.constant_u64(TITLE_ADDR_TAG);
         let tagged = b.uge(bool_, addr, tag);
-        let merge_label = b.reserve_label().label;
-        let merge_block = b.at(merge_label);
-        let then_label = b.reserve_label().label;
-        let then_block = b.at(then_label);
-        b.selection_merge(merge_block, 0);
-        b.branch_conditional(tagged, then_block, merge_block);
-
-        b.label(then_label);
-        self.block = then_label;
-        let zero = b.constant_u64(0);
-        b.store(out, zero);
-        let not_tag = b.constant_u64(!TITLE_ADDR_TAG);
-        let title = b.bitwise_and(u64_, addr, not_tag);
-        let span = b.constant_u64(1 << TITLE_SPAN_BITS);
-        let inside = b.ult(bool_, title, span);
-        let header = self.table_address(b, PtrCheck);
-        let min = b.constant_u64(MIN_DEVICE_ADDRESS);
-        let published = b.uge(bool_, header, min);
-        let inside = b.logical_and(bool_, inside, published);
-        // Each step is its own diamond: nothing is loaded through a zero.
-        let at = b.constant_u64(u64::from(TITLE_PAGES_HEADER_AT));
-        let at = b.iadd(u64_, header, at);
-        self.title_step(b, inside, |e, b| {
-            let root = e.load_u64(b, at);
-            let have = e.nonzero(b, root);
-            e.title_step(b, have, |e, b| {
-                let shift = b.constant_u64(u64::from(TITLE_PAGE_BITS + TITLE_LEAF_BITS));
-                let index = b.shift_right_logical(u64_, title, shift);
-                let eight = b.constant_u64(8);
-                let index = b.imul(u64_, index, eight);
-                let at = b.iadd(u64_, root, index);
-                let leaf = e.load_u64(b, at);
-                let have = e.nonzero(b, leaf);
-                e.title_step(b, have, |e, b| {
-                    let shift = b.constant_u64(u64::from(TITLE_PAGE_BITS));
-                    let page = b.shift_right_logical(u64_, title, shift);
-                    let mask = b.constant_u64((1 << TITLE_LEAF_BITS) - 1);
-                    let page = b.bitwise_and(u64_, page, mask);
-                    let eight = b.constant_u64(8);
-                    let page = b.imul(u64_, page, eight);
-                    let at = b.iadd(u64_, leaf, page);
-                    let entry = e.load_u64(b, at);
-                    let have = e.nonzero(b, entry);
-                    let low = b.constant_u64((1 << TITLE_PAGE_BITS) - 1);
-                    let low = b.bitwise_and(u64_, title, low);
-                    let device = b.iadd(u64_, entry, low);
-                    let zero = b.constant_u64(0);
-                    let device = b.select(u64_, have, device, zero);
-                    b.store(out, device);
-                });
+        self.title_step(b, tagged, |e, b| {
+            let zero = b.constant_u64(0);
+            b.store(out, zero);
+            let not_tag = b.constant_u64(!TITLE_ADDR_TAG);
+            let offset = b.bitwise_and(u64_, addr, not_tag);
+            let span = b.constant_u64(1 << TITLE_SPAN_BITS);
+            let inside = b.ult(bool_, offset, span);
+            let table = b.load(u64_, var);
+            let min = b.constant_u64(MIN_DEVICE_ADDRESS);
+            let published = b.uge(bool_, table, min);
+            let inside = b.logical_and(bool_, inside, published);
+            // Its own diamond: nothing is loaded through a zero.
+            e.title_step(b, inside, |e, b| {
+                let shift = b.constant_u64(u64::from(TITLE_PAGE_BITS));
+                let index = b.shift_right_logical(u64_, offset, shift);
+                let four = b.constant_u64(4);
+                let index = b.imul(u64_, index, four);
+                let at = b.iadd(u64_, table, index);
+                let entry = e.load_word(b, u32_, at, 4);
+                let zero32 = b.constant_u32(0);
+                let have = b.inotequal(bool_, entry, zero32);
+                let entry = b.uconvert(u64_, entry);
+                let up = b.constant_u64(u64::from(TITLE_ENTRY_SHIFT));
+                let page = b.shift_left(u64_, entry, up);
+                let low = b.constant_u64((1 << TITLE_PAGE_BITS) - 1);
+                let low = b.bitwise_and(u64_, offset, low);
+                let device = b.iadd(u64_, page, low);
+                let zero = b.constant_u64(0);
+                let device = b.select(u64_, have, device, zero);
+                b.store(out, device);
             });
         });
-        b.branch(merge_block);
-
-        b.label(merge_label);
-        self.block = merge_label;
         let result = b.load(u64_, out);
         b.return_value(result);
         b.end_function(function);
@@ -135,15 +140,9 @@ impl Emitter<'_> {
         self.block = merge_label;
     }
 
-    fn nonzero(&mut self, b: &mut Builder, value: Id) -> Id {
-        let zero = b.constant_u64(0);
-        b.inotequal(self.types.bool_, value, zero)
-    }
-
-    fn load_u64(&mut self, b: &mut Builder, address: Id) -> Id {
-        let u64_ = b.int(64, false);
-        let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, u64_);
+    fn load_word(&mut self, b: &mut Builder, ty: Id, address: Id, align: u32) -> Id {
+        let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, ty);
         let ptr = b.convert_u_to_ptr(ptr_ty, address);
-        b.load_aligned(u64_, ptr, 8)
+        b.load_aligned(ty, ptr, align)
     }
 }

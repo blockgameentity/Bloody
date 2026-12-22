@@ -122,6 +122,9 @@ classes! {
     unmap_lt_1s,
     unmap_older,
     unmap_not_seen,
+    // `CopyPageMappings`: ranges listed (calls) and their pages; entries that joined their neighbour.
+    alias_listed,
+    alias_joined,
     // Scatter calls: runs as listed against runs after sorting by address.
     scatter_listed_runs,
     scatter_sorted_runs,
@@ -238,6 +241,17 @@ pub(super) fn zero(addr: usize, len: usize, was_shown: Option<bool>) -> bool {
         C.zero_mapped_after_probe.add(pages);
     }
     host::map_zero(addr, len)
+}
+
+/// Counts a `CopyPageMappings` list and how many of its entries joined another.
+pub(super) fn note_alias(listed: &[(u64, u64, u64)], joined: usize) {
+    if !classes_on() {
+        return;
+    }
+    let pages = listed.iter().map(|r| r.2 as usize / PAGE).sum::<usize>();
+    C.alias_listed.calls.fetch_add(listed.len() as u64, Relaxed);
+    C.alias_listed.pages.fetch_add(pages as u64, Relaxed);
+    C.alias_joined.calls.fetch_add((listed.len() - joined) as u64, Relaxed);
 }
 
 /// One run of a scatter list, over `order` positions `pos..pos + len` (list positions when no order).
