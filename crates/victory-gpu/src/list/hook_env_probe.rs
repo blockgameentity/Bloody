@@ -47,8 +47,6 @@ fn asked_by(f: impl FnOnce()) -> Vec<String> {
     ASKED.with(|v| std::mem::take(&mut *v.borrow_mut()))
 }
 
-/// Names another branch already caches (`t3/defer-command-list-work`, `mesh_probe::loop_limit_count`).
-const ELSEWHERE: &[&str] = &["VICTORY_LOOP_LIMIT_COUNT"];
 
 #[test]
 fn a_warm_recording_hook_reads_no_environment() {
@@ -87,10 +85,9 @@ fn a_warm_recording_hook_reads_no_environment() {
     };
     hooks();
     hooks();
-    let mut names = asked_by(&hooks);
+    let mut names = asked_by(hooks);
     names.sort();
     names.dedup();
-    names.retain(|n| !ELSEWHERE.contains(&n.as_str()));
     // SAFETY: made by `Box::into_raw` above and used by this thread only.
     drop(unsafe { Box::from_raw(list) });
     assert!(names.is_empty(), "read on a recording path: {names:?}");
