@@ -12,11 +12,13 @@
 mod body;
 mod data;
 mod derive;
+mod exits;
 mod first_lane;
 mod flow;
 mod goes_on;
 mod inverse;
 mod lanes;
+mod limits;
 mod lowering;
 mod meanings;
 mod ray_value;
@@ -25,8 +27,9 @@ mod types;
 mod view;
 mod walk;
 
-pub use lowering::{Walk, walks};
-pub use types::{Body, Commit, Field, Meaning, Site, Tmin};
+pub use limits::Limit;
+pub use lowering::{Walk, approximate_walks, walks};
+pub use types::{Body, Commit, Ends, Field, HitRead, Meaning, Site, Tmin};
 
 use crate::ir::Program;
 
@@ -50,9 +53,14 @@ pub struct Entry {
     pub sites: &'static [Site],
 }
 
-/// Every tabled program, proven or not.
+/// Every tabled program whose sites all end as proven ([`Ends::Proven`]), checked or not.
 pub fn table() -> &'static [&'static Entry] {
     data::TABLE
+}
+
+/// Every tabled program with an [`Ends::Approximate`] site.
+pub fn approximate_table() -> &'static [&'static Entry] {
+    data::APPROXIMATE
 }
 
 /// Checks `entry` against the program as decoded.
@@ -91,6 +99,10 @@ pub fn check(entry: &Entry, p: &Program) -> Result<(), String> {
             .map(|x| x.2)
             .collect();
         derive::check(site, p, &walk, &insts, body.as_ref()).map_err(at)?;
+        let found = limits::found(p, &walk);
+        if found != site.limits {
+            return Err(at(format!("limits: the walk has {found:x?}")));
+        }
         cuts.push(flow::Cut { site, walk, body });
     }
     for (a, first) in cuts.iter().enumerate() {
@@ -108,9 +120,18 @@ pub fn check(entry: &Entry, p: &Program) -> Result<(), String> {
     flow::check(p, &cuts)
 }
 
-/// The entry for the program with our hash `ours`, only where [`check`] holds on `p`.
+/// The entry for the program with our hash `ours`, only where [`check`] holds on `p` and
+/// every site's end is proven.
 pub fn proven(ours: u64, p: &Program) -> Option<&'static Entry> {
     let entry = data::TABLE.iter().copied().find(|e| e.ours == ours)?;
+    let ends = entry.sites.iter().all(|s| s.ends == Ends::Proven);
+    (ends && check(entry, p).is_ok()).then_some(entry)
+}
+
+/// The entry of the [`Ends::Approximate`] class for `ours`, where [`check`] holds on `p`.
+/// Only for that class's own opt-in.
+pub fn approximate(ours: u64, p: &Program) -> Option<&'static Entry> {
+    let entry = data::APPROXIMATE.iter().copied().find(|e| e.ours == ours)?;
     check(entry, p).ok().map(|()| entry)
 }
 
@@ -122,6 +143,12 @@ mod tests {
     fn each_program_is_tabled_once_and_not_by_the_shadow_table_too() {
         let mut seen = std::collections::BTreeSet::new();
         for e in table() {
+            assert!(e.sites.iter().all(|s| s.ends == Ends::Proven), "{}", e.name);
+        }
+        for e in approximate_table() {
+            assert!(e.sites.iter().any(|s| s.ends != Ends::Proven), "{}", e.name);
+        }
+        for e in table().iter().chain(approximate_table()) {
             assert!(seen.insert(e.ours), "{} twice", e.name);
             assert!(crate::rt_sites::of(e.ours).is_none(), "{} is a shadow program", e.name);
             for site in e.sites {
@@ -137,6 +164,9 @@ mod goes_on_tests;
 #[cfg(test)]
 #[path = "rt_tables/lane_tests.rs"]
 mod lane_tests;
+#[cfg(test)]
+#[path = "rt_tables/exits_tests.rs"]
+mod exits_tests;
 #[cfg(test)]
 #[path = "rt_tables/inverse_tests.rs"]
 mod inverse_tests;

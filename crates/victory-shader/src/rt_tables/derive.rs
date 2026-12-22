@@ -15,7 +15,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use super::body::Range;
 use super::goes_on::Commits;
-use super::types::{Body, Meaning, Site, Tmin};
+use super::types::{Ends, HitRead, Body, Meaning, Site, Tmin};
 use super::{flags, stop};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{EXEC, Inst, Program, Reg, VCC, Value};
@@ -413,12 +413,33 @@ pub(super) fn check(
     let found_commits = commits(site, p, insts);
     let stops: Vec<_> = found_commits.iter().map(|c| (c.0, c.1, c.2)).collect();
     let ends = stop::ends_at_commit(p, w, e, &tests, &stops);
-    if first && !ends {
+    if let Ends::Approximate(reads) = site.ends {
+        // (neither proof may hold, else the site is one of the proven class)
+        if first {
+            return Err("end: an approximate site asks for a closest hit".into());
+        }
+        if ends {
+            return Err("end: a commit ends the walk: a proven accept-first site".into());
+        }
+        let record = !site.loads.is_empty() || site.outputs.iter().any(|o| o.1 == Meaning::Instance);
+        if (reads == HitRead::InstanceRecord) != record || site.needs_t() {
+            return Err(format!("end: the kept code does not read {reads:?} of the hit"));
+        }
+        let mut followed = masked_writes(site, p, w)?;
+        followed.masks.extend(found_commits.iter().map(|c| c.0));
+        followed.distances.extend(found_commits.iter().filter_map(|c| c.3));
+        if super::goes_on::independent(p, w, e, &followed).is_ok() {
+            return Err("end: the walk goes on after a commit: a proven closest-hit site".into());
+        }
+        let x = super::walk::block_at(p, site.exit).ok_or("end: no block at X")?;
+        let Some(bottom) = site.bottom else { return Err("end: the exit rule is of the 32-bit walk".into()) };
+        super::exits::check(p, w, (e, x), (site.test, bottom), &stops)?;
+    } else if first && !ends {
         return Err(format!("accept first hit: flags {:#x}, a commit does not end the walk", site.flags));
     }
     // (a walk this check cannot follow reads as one that goes on: that it does is proven
     // apart)
-    if !first {
+    if !first && site.ends == Ends::Proven {
         let followed = match (&site.body, body) {
             (Some(table), Some(range)) => at_j(table, p, range),
             _ => {

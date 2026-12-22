@@ -1,6 +1,7 @@
 //! Ported from vodka (<https://github.com/skuza-oss/vodka>, GPL-3.0 like this project),
 //! `crates/larp-shader/src/emit/sites.rs` at e71f45a.
 //! What one site of a table says.
+use super::limits::Limit;
 use crate::ir::Reg;
 
 /// What a register holds: after X, of the committed hit; at a candidate body's first
@@ -132,6 +133,30 @@ pub enum Tmin {
     Reg { reg: u8, test: usize },
 }
 
+/// How the walk ends at a commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ends {
+    /// As the flags say, proven: accept-first-hit ends the lane at its commit
+    /// ([`super::stop`]), without it the walk goes on ([`super::goes_on`]).
+    Proven,
+    /// Neither can be proven, and the query is a closest hit: exact where the console goes
+    /// on, and where it stops at its first commit one of that walk's allowed answers. The
+    /// walk ends a lane only by an empty stack, its commit or a [`Limit`] (the exit rule,
+    /// [`super::exits`]); **not proven** is that it visits every child each lane hit. Never
+    /// part of [`super::proven`] or [`super::walks`]: it takes its own opt-in and a picture
+    /// comparison.
+    Approximate(HitRead),
+}
+
+/// What the kept code reads of the hit of an [`Ends::Approximate`] site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitRead {
+    /// Hit or miss only: which occluder a query reports changes nothing.
+    HitOrMiss,
+    /// The record of the hit instance: the picture depends on which occluder is reported.
+    InstanceRecord,
+}
+
 /// One query site of a program.
 #[derive(Debug)]
 pub struct Site {
@@ -159,6 +184,9 @@ pub struct Site {
     /// The other site of a pair (its place in the program): the two write the same field
     /// registers, each under its own lanes.
     pub pair: Option<usize>,
+    pub ends: Ends,
+    /// The walk's limits, all of them ([`super::limits`]).
+    pub limits: &'static [Limit],
 }
 
 impl Site {

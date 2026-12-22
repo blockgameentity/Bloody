@@ -4,7 +4,7 @@
 //! `VICTORY_RPF=<shaders.rpf> cargo nextest run -p victory-shaders --test rt_tables --run-ignored only --no-capture`
 
 use victory_shader::native::native_programs;
-use victory_shader::rt_tables::{self, Entry, Meaning, Site, Tmin, flags};
+use victory_shader::rt_tables::{self, Ends, Entry, HitRead, Meaning, Site, Tmin, flags};
 use victory_shader::{Container, FourCC};
 use victory_shaders::sources::sources;
 
@@ -20,7 +20,7 @@ fn every_tabled_program_is_proven_and_a_wrong_table_is_not() {
     for src in sources(&data) {
         let Some(bytes) = src.bytes() else { continue };
         let ours = u64::from_str_radix(&victory_shaders::names::hash16(&bytes), 16).expect("hex");
-        let Some(&entry) = rt_tables::table().iter().find(|e| e.ours == ours) else { continue };
+        let Some(&entry) = all().find(|e| e.ours == ours) else { continue };
         if !seen.insert(ours) {
             continue;
         }
@@ -45,10 +45,16 @@ fn every_tabled_program_is_proven_and_a_wrong_table_is_not() {
         match rt_tables::check(entry, &ir) {
             Ok(()) => {
                 proven += 1;
-                report.push(format!("proven  {:016x} {} sites  {}", ours, entry.sites.len(), entry.name));
+                let class = if entry.sites.iter().all(|s| s.ends == Ends::Proven) { "proven " } else { "approx " };
+                report.push(format!("{class} {:016x} {} sites  {}", ours, entry.sites.len(), entry.name));
                 wrong_tables_are_refused(entry, &ir);
                 swaps += swapped_meanings_are_refused(entry, &ir);
-                let walks = rt_tables::walks(ours, &ir).expect("walks of a proven program");
+                // The approximate class is never among the walks of a proven program.
+                let approximate = rt_tables::approximate_table().iter().any(|e| e.ours == ours);
+                assert_eq!(rt_tables::walks(ours, &ir).is_none(), approximate, "{}", entry.name);
+                assert_eq!(rt_tables::approximate_walks(ours, &ir).is_some(), approximate, "{}", entry.name);
+                let walks = if approximate { rt_tables::approximate_walks(ours, &ir) } else { rt_tables::walks(ours, &ir) };
+                let walks = walks.expect("walks of a checked program");
                 assert_eq!(walks.len(), entry.sites.len(), "{}", entry.name);
                 for w in walks {
                     println!(
@@ -61,8 +67,12 @@ fn every_tabled_program_is_proven_and_a_wrong_table_is_not() {
         }
     }
     report.sort();
-    println!("{}\n{proven} of {} proven, {swaps} swapped meanings refused", report.join("\n"), rt_tables::table().len());
-    assert_eq!(seen.len(), rt_tables::table().len(), "programs of the table not in the archive");
+    println!("{}\n{proven} of {} checked, {swaps} swapped meanings refused", report.join("\n"), all().count());
+    assert_eq!(seen.len(), all().count(), "programs of the table not in the archive");
+}
+
+fn all() -> impl Iterator<Item = &'static &'static Entry> {
+    rt_tables::table().iter().chain(rt_tables::approximate_table())
 }
 
 fn copy(s: &Site) -> Site {
@@ -81,6 +91,8 @@ fn copy(s: &Site) -> Site {
         loads: s.loads,
         body: s.body.clone(),
         pair: s.pair,
+        ends: s.ends,
+        limits: s.limits,
     }
 }
 
@@ -121,6 +133,26 @@ fn wrong_tables_are_refused(entry: &Entry, ir: &victory_shader::ir::Program) {
         let mut s = copy(site);
         s.flags ^= flags::FORCE_OPAQUE;
         wrong.push(("force-opaque flipped", s));
+        let mut s = copy(site);
+        s.limits = &[];
+        if !site.limits.is_empty() {
+            wrong.push(("its limits left out", s));
+        }
+        // An end of one class is not taken for the other.
+        let mut s = copy(site);
+        s.ends = match site.ends {
+            Ends::Proven => Ends::Approximate(HitRead::HitOrMiss),
+            Ends::Approximate(_) => Ends::Proven,
+        };
+        wrong.push(("the other end class", s));
+        if let Ends::Approximate(reads) = site.ends {
+            let mut s = copy(site);
+            s.ends = Ends::Approximate(match reads {
+                HitRead::HitOrMiss => HitRead::InstanceRecord,
+                HitRead::InstanceRecord => HitRead::HitOrMiss,
+            });
+            wrong.push(("another reading of the hit", s));
+        }
         if site.body.is_some() {
             let mut s = copy(site);
             s.body = None;

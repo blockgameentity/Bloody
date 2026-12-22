@@ -1,6 +1,7 @@
 //! `indirect_light_probes:CS_GatherAlphaVBuffer_WithFar_e491b82f`: vodka's site table, ported from `emit/sites/table.rs` (GPL-3.0).
 use super::super::Entry;
-use super::super::types::{Body, Commit, Field, Meaning, Site, Tmin};
+use super::super::Limit;
+use super::super::types::{Ends, Body, Commit, Field, Meaning, Site, Tmin};
 use super::super::flags::{FORCE_NON_OPAQUE, CULL_BACK_FACING_TRIANGLES};
 
 // CS_GatherAlphaVBuffer_WithFar (wave32, 64-bit node tests). Per thread a ray from a cell
@@ -84,6 +85,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: None,
+            ends: Ends::Proven,
+            limits: &[Limit::Passes(0x6dc)],
         },
         // Second structure: view at table +0x60 (s[28:31], loaded at 0x248); the root
         // pointer loaded at 0x1360. Entered at 0x1418 (from 0x1408); 0x1410 only by the
@@ -142,6 +145,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: Some(2),
+            ends: Ends::Proven,
+            limits: &[Limit::Passes(0x15dc)],
         },
         // First structure again, on the lanes the second site committed nothing, from
         // where the ray leaves the sphere: the view load of site 1; the root pointer loaded
@@ -188,6 +193,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: Some(1),
+            ends: Ends::Proven,
+            limits: &[Limit::Passes(0x21e4)],
         },
         // Second structure, straight up from the cell: the view load of site 2; the root
         // pointer loaded at 0x39cc. Entered at 0x3a58 (from 0x3a48); 0x3a50 only by the
@@ -227,6 +234,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: None,
+            ends: Ends::Proven,
+            limits: &[],
         },
     ],
 };

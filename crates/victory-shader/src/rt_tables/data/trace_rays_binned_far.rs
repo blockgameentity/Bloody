@@ -1,6 +1,6 @@
 //! `indirect_diffuse_lighting:CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar_43a82a92`: vodka's site table, ported from `emit/sites/table.rs` (GPL-3.0).
 use super::super::Entry;
-use super::super::types::{Body, Commit, Field, Meaning, Site, Tmin};
+use super::super::types::{Ends, Body, Commit, Field, Meaning, Site, Tmin};
 use super::super::flags::{FORCE_NON_OPAQUE, CULL_BACK_FACING_TRIANGLES};
 
 // CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar (wave32, 64-bit node
@@ -89,6 +89,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: None,
+            ends: Ends::Proven,
+            limits: &[],
         },
         // Inside the sphere: view at table +0x60 (s[24:27], loaded at 0x1620); the root pointer
         // loaded at 0x16c4. Entered at 0x1738 (from 0x172c); 0x1730 only by the back edge from
@@ -151,6 +153,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: Some(2),
+            ends: Ends::Proven,
+            limits: &[],
         },
         // The structure of site 1 again, on the lanes the previous site committed nothing, from
         // where the ray leaves the sphere: the view load of site 1; the root pointer loaded at
@@ -201,6 +205,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: Some(1),
+            ends: Ends::Proven,
+            limits: &[],
         },
         // The structure at table +0xc0 (s[20:23], loaded at 0x2ef4) from the probe's position,
         // on the lanes with no hit; the root pointer loaded at 0x2f6c. Entered at 0x2ff0 (from
@@ -243,6 +249,8 @@ pub static ENTRY: Entry = Entry {
                 loads: &[],
             }),
             pair: None,
+            ends: Ends::Proven,
+            limits: &[],
         },
         // The structure of site 4 again, on the lanes site 2 hit: the view load of site 4; the
         // root pointer loaded at 0x3974. Entered at 0x39f8 (from 0x39ec); 0x39f0 only by the back
@@ -280,6 +288,8 @@ pub static ENTRY: Entry = Entry {
                 loads: &[],
             }),
             pair: None,
+            ends: Ends::Proven,
+            limits: &[],
         },
     ],
 };

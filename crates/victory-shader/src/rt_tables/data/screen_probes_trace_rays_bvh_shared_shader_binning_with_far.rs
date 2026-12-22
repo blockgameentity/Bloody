@@ -2,7 +2,7 @@
 //! (opcodes and constants aligned, offsets and registers mapped); the check decides. The
 //! outputs' meanings are the sibling's: the check does not tell one output from another.
 use super::super::Entry;
-use super::super::types::{Body, Commit, Field, Meaning, Site, Tmin};
+use super::super::types::{Ends, Body, Commit, Field, Meaning, Site, Tmin};
 use super::super::flags::{CULL_BACK_FACING_TRIANGLES, FORCE_NON_OPAQUE};
 
 #[rustfmt::skip]
@@ -60,6 +60,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: None,
+            ends: Ends::Proven,
+            limits: &[],
         },
         // trace_rays_binned_far site 2, 1.00 of its walk matched.
         Site {
@@ -113,6 +115,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: Some(2),
+            ends: Ends::Proven,
+            limits: &[],
         },
         // trace_rays_binned_far site 3, 1.00 of its walk matched.
         Site {
@@ -146,6 +150,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: Some(1),
+            ends: Ends::Proven,
+            limits: &[],
         },
         // trace_rays_binned site 3, 0.99 of its walk matched.
         Site {
@@ -170,6 +176,8 @@ pub static ENTRY: Entry = Entry {
                 loads: &[],
             }),
             pair: None,
+            ends: Ends::Proven,
+            limits: &[],
         },
         // trace_rays_binned site 3, 0.99 of its walk matched.
         Site {
@@ -199,6 +207,8 @@ pub static ENTRY: Entry = Entry {
                 loads: &[],
             }),
             pair: None,
+            ends: Ends::Proven,
+            limits: &[],
         },
     ],
 };

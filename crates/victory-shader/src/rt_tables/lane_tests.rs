@@ -3,7 +3,7 @@
 
 use super::body::Range;
 use super::flow::{Cut, check};
-use super::types::{Body, Commit, Meaning, Site, Tmin};
+use super::types::{Ends, Body, Commit, Meaning, Site, Tmin};
 use crate::ir;
 
 const LOAD_VIEW: [u32; 2] = [0xF408_0100, 0xFA00_0000]; // s_load_dwordx4 s[4:7], s[0:1], 0
@@ -39,6 +39,8 @@ const PLAIN: Site = Site {
     loads: &[],
     body: None,
     pair: None,
+    ends: Ends::Proven,
+    limits: &[],
 };
 
 /// The verdict on the walk followed by `after`.
