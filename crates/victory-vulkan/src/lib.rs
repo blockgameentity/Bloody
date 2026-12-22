@@ -118,6 +118,7 @@ pub mod depth_load;
 pub mod open_pass;
 pub mod stencil_copy;
 pub mod target_layout;
+pub mod title_barrier;
 pub mod viewport_trail;
 pub mod table_mirror;
 pub mod tex_cache;

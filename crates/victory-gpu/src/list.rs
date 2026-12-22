@@ -500,6 +500,13 @@ fn record_barriers(this: This, barriers: &[Barrier]) {
     for b in barriers {
         victory_vulkan::barrier_ask::legacy(b.flags);
     }
+    // `VICTORY_SPLIT_BEGIN_DROP=1`: the end half records a full barrier of its own.
+    if victory_vulkan::title_barrier::split_begin_drop()
+        && victory_vulkan::title_barrier::legacy_begin_only(barriers.iter().map(|b| b.flags))
+    {
+        roots::invalidate_tables_for(this);
+        return;
+    }
     record_memory_barrier(this);
     if !crate::target::has_any_depth_uav_twin() {
         return;
@@ -1859,6 +1866,9 @@ fn record_enhanced_barrier(this: This, count: u32, groups: *const u8) {
         record_memory_barrier(this);
         return;
     }
+    if victory_vulkan::title_barrier::split_begin_drop() {
+        victory_vulkan::title_barrier::drop_split_begins(&mut raw);
+    }
     if let Some(b) = victory_vulkan::command::enhanced_memory_barrier(&raw) {
         record(this, victory_vulkan::stream::Command::Barrier(vec![b]));
     }
@@ -1898,6 +1908,12 @@ pub(super) unsafe fn collect_depth_twin_uav_ends(
             // [SyncBefore, SyncAfter, AccessBefore, AccessAfter, LayoutBefore, LayoutAfter, pResource(u64), ...]
             let base = unsafe { g.barriers.add(i * TEXTURE_SIZE) };
             let header = unsafe { base.cast::<[u32; 6]>().read_unaligned() };
+            // A begin half left out has no barrier for the copy to stand behind: the end half syncs.
+            if victory_vulkan::title_barrier::split_begin_drop()
+                && victory_vulkan::title_barrier::is_droppable_begin([header[0], header[1], header[2], header[3]])
+            {
+                continue;
+            }
             let access_before = header[2];
             let access_after = header[3];
             let layout_before = header[4];
