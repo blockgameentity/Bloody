@@ -178,3 +178,41 @@ fn a_register_that_is_no_candidate_is_not_written_for_a_body() {
     let why = candidate_read(&[]).expect_err("must be refused");
     assert!(why.contains("V(5)"), "{why}");
 }
+
+const KEEP: u32 = 0xBE8A_037E; // s_mov_b32 s10, exec_lo
+const NOT_KEPT: u32 = 0x8A7E_0A02; // s_andn2_b32 exec_lo, s2, s10
+const KEPT: u32 = 0xBEFE_030A; // s_mov_b32 exec_lo, s10
+const READ6: u32 = 0x7E0E_0306; // v_mov_b32 v7, v6
+
+/// The skipping lanes run a second walk whose body, under a loaded mask, has the candidate
+/// register `v6`; then `lanes` read it.
+fn candidate_after(lanes: u32) -> Result<(), String> {
+    let mut words = LOAD_VIEW.to_vec();
+    words.extend([CMP, SAVE, SKIP, WALK, OTHERS, KEEP, 0xBF88_0005, WALK2]);
+    words.extend(LOAD_MASK);
+    words.extend([AS_LOADED, READ, lanes, READ6, END]);
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&code, false, 256).expect("builds");
+    let at = |o| p.blocks.iter().position(|b| b.offset == o).expect("block");
+    let walk = |o| (0..p.blocks.len()).map(|b| b == at(o)).collect::<Vec<bool>>();
+    let second = at(0x24);
+    let body = Body { c: 0x34, j: 0x38, decision: 7, commit: Commit::Eq(0), candidates: &[(6, Meaning::Zero)], loads: &[] };
+    let site = Site { entry: 0x24, exit: 0x38, test: 0x24, body: Some(body), ..PLAIN };
+    let range = Range { c: (second, 3), j: (second, 4), blocks: walk(0x24) };
+    let cuts = [
+        Cut { site: &SITE, walk: walk(SITE.entry), body: None },
+        Cut { site: &site, walk: walk(0x24), body: Some(range) },
+    ];
+    check(&p, &cuts)
+}
+
+#[test]
+fn a_candidate_register_is_untouched_in_lanes_that_never_entered_the_walk() {
+    candidate_after(NOT_KEPT).unwrap();
+}
+
+#[test]
+fn a_candidate_register_may_not_be_read_outside_its_body_by_the_lanes_that_entered() {
+    let why = candidate_after(KEPT).expect_err("must be refused");
+    assert!(why.contains("V(6)"), "{why}");
+}
