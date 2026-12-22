@@ -125,6 +125,7 @@ const KEYED: &[&str] = &[
     "VICTORY_LICM_REGS",
     // `0`: every in-loop resolve site is priced and hoisted on its own (`emitter/licm_dedup.rs`).
     "VICTORY_LICM_DEDUP",
+    "VICTORY_LICM_LITERALS",
     // `<n>`: a resolve class whose in-loop sites weigh less than `n` stays in the loop (`emitter/licm_budget.rs`).
     "VICTORY_LICM_MIN_SITES",
     // `1`: the register cap of the hoist also counts the register-file variables live into a loop (`emitter/licm_vars.rs`).
@@ -210,6 +211,7 @@ const KEYED: &[&str] = &[
     "VICTORY_TYPED_BRANCH",
     // `0`: a typed access keeps its converting body at the site instead of one helper call (`emitter/typed_format_outline.rs`).
     "VICTORY_TYPED_OUTLINE",
+    "VICTORY_TYPED_ALIGN_CALLEE",
     "VICTORY_TYPED_HOIST",
     "VICTORY_TYPED_UNSWITCH",
     "VICTORY_TYPED_UNSWITCH_MAX",
