@@ -173,16 +173,18 @@ pub(crate) fn append(streams: &mut [Stream]) {
     if HELD.load(Relaxed) == 0 {
         return;
     }
-    let keys = MAPPED.lock().clone();
-    let candidates: Vec<Candidate> = keys
-        .into_iter()
-        .filter_map(|key| {
+    // Held while the resources are read: a release waits in [`forget`].
+    let mapped = MAPPED.lock();
+    let candidates: Vec<Candidate> = mapped
+        .iter()
+        .filter_map(|&key| {
             let (address, _) = crate::resource::texture_memory(key as This)?;
             let bytes = eligible(crate::resource::shape(key as This)?)?;
             let (image, _, format, ..) = crate::target::handles(key as This)?;
             Some(Candidate { key, image, format, address: address as u64, bytes })
         })
         .collect();
+    drop(mapped);
     let copied = plan(streams, &candidates, on(), |address, bytes| {
         crate::phys::vram_tiles_wait::note_view(address, bytes);
         crate::phys::vram_tiles::written::note_range(address, bytes);

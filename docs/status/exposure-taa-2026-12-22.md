@@ -62,4 +62,37 @@ A/B with `=1`: the exposure over consecutive frames (`--dump-at`), and `PS_Reset
 "Match" of an image-writing program compared nothing. `ARCHDIFF_IMAGES=1` (new, `archdiff/wg_images.rs`)
 compares 2D stores by coordinate and dmask channel.
 
-RESULTS_PENDING
+One whole workgroup each, host wave 32, seed 7, every image read `(0.25, 0.5, 0.75, 1)`, buffers random.
+
+| Program | Compared | Result |
+|---|---|---|
+| TAA2 Resolve, UnpackEntityMask, Disocclusion, ComputeShadingChange, FilterShadingChange, SceneColorTemporalResolve (DOF) | 64-512 image stores each | match |
+| TAA2 PrepareFrameStats | 128 image stores | match, once the reference converts `d16` loads (it answered 0; ours loads the half) |
+| LuminanceMinMax Init / CS / Final | 3, 3, 4 image stores | match |
+| ColorDownsample Init / CS | 1 image store each | match |
+| ClearHistogram, ComputeSceneHistogram | 512 buffer stores each | match |
+| AverageLuminanceFromHistogram | 1 image store | match |
+| ComputeLuxCompressionInfo (`c112`) | 4 buffer stores | match |
+| Bloom downsample Karis, TAAHistory, OpticalMask | 196, 392, 196 image stores | match |
+| ReconstructSurfaces, ComputeLuminanceBilateralGrid | nothing (no 2D store on this input) | **not proved** |
+
+- `ColorDownsampleInit` (3 variables) and `AverageLuminance` (1) read registers before any store. With random
+  bits in them (`ARCHDIFF_POISON`, 3 seeds) the stored texels still match.
+- `PrepareFrameStats` has no `s_barrier`: on the console one 64-lane wave fills the LDS and then reads it.
+  At host wave 32 the halves need a barrier, and the module has one (`OpControlBarrier` after the write
+  loop's merge, `lds_barrier.rs`). The simulator's "workgroup read before any store" is the atomic
+  and/or pair that writes one half of a dword.
+
+Not run at all: the exposure pixel programs (`PS_ResetExposure`, `PS_CalculateExposure`,
+`PS_SetExposurePrevious`), bloom upsample and the pixel Karis, the composites and the TAA spatial upscale.
+The whole-workgroup harness takes compute programs only.
+
+So: no translator fault found in the compute chain, on a weak input (constant images, one path).
+
+## Tests
+
+- `cargo nextest run --no-fail-fast -p victory-gpu -p victory-spirv-emit`, after merging `main`
+  (572c91f0): 2677 run, 2676 passed, 158 skipped. The failure is
+  `list::ei_phase::tests::every_call_is_timed_and_a_slow_one_is_counted_as_a_stall`, a timing assertion in
+  code this branch does not touch (alone: 2 of 3 runs pass).
+- `cargo clippy` stops on an existing error in `victory-core`, so this branch was not linted.
