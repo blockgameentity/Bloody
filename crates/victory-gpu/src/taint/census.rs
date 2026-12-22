@@ -36,3 +36,9 @@ pub(crate) fn written_and_read_after_hook(list: usize) -> (Vec<(u64, u64)>, Vec<
     }
     written_and_read(list, true)
 }
+
+/// Whether the compute program bound on `list` is dropped by policy (`Bound::Policy`: never recorded for the GPU). A pending
+/// compile is not: the submission may still wait for it and run the dispatch.
+pub(crate) fn policy_skipped(list: usize) -> bool {
+    super::enabled() && super::book_lock().policy_skipped(list)
+}

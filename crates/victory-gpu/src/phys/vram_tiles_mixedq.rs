@@ -98,6 +98,27 @@ pub(super) fn plan(prev: Option<Seen>, now: u64, base: u64, max: u64) -> (u64, u
     (now.saturating_add(hold).checked_next_multiple_of(GRID_FRAMES).unwrap_or(u64::MAX), repeats)
 }
 
+/// `VICTORY_MIXED_QUARANTINE_REPEAT_ONLY=1` (default off): a view's first fallback is only remembered; its pages are held from the
+/// second on. 149 of w232's 607 fallbacks repeated a view, and every first hold lasts `base` frames whether the view comes back or not.
+fn repeat_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MIXED_QUARANTINE_REPEAT_ONLY").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Books a fallback of the view `hash` at `now` in its slot: the view's previous entry and, unless the view is only to be
+/// remembered (`repeat_only` and not seen), the frame its quarantine ends.
+fn book(slot: &mut Seen, hash: u64, now: u64, base: u64, max: u64, cause_hold: Option<u64>, repeat_only: bool) -> (Option<Seen>, Option<u64>) {
+    let prev = (slot.hash == hash).then_some(*slot);
+    if repeat_only && prev.is_none() {
+        *slot = Seen { hash, last: now, repeats: 0, until: 0 };
+        return (None, None);
+    }
+    let (until, repeats) = plan(prev, now, base, max);
+    let until = until.max(cause_hold.unwrap_or(0));
+    *slot = Seen { hash, last: now, repeats, until };
+    (prev, Some(until))
+}
+
 /// A view's quarantine: its pages' keys and when it ends.
 pub(super) struct Quarantine {
     pub until: u64,
@@ -116,7 +137,7 @@ pub(super) fn keys_of(start: u64, len: u64, key_of: impl Fn(u64) -> Option<PageK
 }
 
 /// The fallback demotion of `[start, start + len)` at `now`, whose tiles would otherwise hold until `cause_hold`: records the view and
-/// returns its quarantine (`None`: off, or a view too big for the book).
+/// returns its quarantine (`None`: off, a view too big for the book, or a first fallback under `REPEAT_ONLY`).
 pub(super) fn admit(start: u64, len: u64, cause_hold: Option<u64>, now: u64) -> Option<Quarantine> {
     if !enabled() || !super::fast::fast_enabled() || len == 0 || len / GRANULE + 2 > max_pages() as u64 {
         if enabled() && super::fast::fast_enabled() && len != 0 {
@@ -125,21 +146,13 @@ pub(super) fn admit(start: u64, len: u64, cause_hold: Option<u64>, now: u64) -> 
         return None;
     }
     let hash = view_hash(start, len);
-    let (until, repeats, prev) = {
-        let mut table = TABLE.lock();
-        let slot = &mut table[slot_of(hash)];
-        let prev = (slot.hash == hash).then_some(*slot);
-        let (until, repeats) = plan(prev, now, base_frames(), max_frames());
-        let until = until.max(cause_hold.unwrap_or(0));
-        *slot = Seen { hash, last: now, repeats, until };
-        (until, repeats, prev)
-    };
+    let (prev, until) = book(&mut TABLE.lock()[slot_of(hash)], hash, now, base_frames(), max_frames(), cause_hold, repeat_only());
+    let until = until?;
     VIEWS.fetch_add(1, Relaxed);
     if let Some(p) = prev {
         let cell = if p.until > now { &RELAPSE_ACTIVE } else { &RELAPSE_EXPIRED };
         cell.fetch_add(1, Relaxed);
     }
-    let _ = repeats;
     let keys = keys_of(start, len, |va| {
         let run = super::super::run_at(va).filter(|r| r.fd >= 0 && r.va <= va && r.va + r.len >= va + GRANULE)?;
         Some((run.backing, (run.offset + (va - run.va)) / GRANULE))

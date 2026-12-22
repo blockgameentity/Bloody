@@ -500,6 +500,9 @@ fn record_barriers(this: This, barriers: &[Barrier]) {
     if barriers.is_empty() {
         return;
     }
+    for b in barriers {
+        victory_vulkan::barrier_ask::legacy(b.flags);
+    }
     record_memory_barrier(this);
     if !crate::target::has_any_depth_uav_twin() {
         return;
@@ -895,6 +898,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
 /// (Arguments may be what earlier shaders wrote from here on:
 /// `State::synced`.)
 extern "win64" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    victory_vulkan::barrier_ask::sync(flags, control);
     record_memory_barrier(this);
     let _ = (this, flags, control, address, size);
 }
@@ -1849,7 +1853,12 @@ fn record_enhanced_barrier(this: This, count: u32, groups: *const u8) {
     }
     let mut raw: Vec<[u32; 4]> = Vec::new();
     // SAFETY: `groups` points to `count` title barrier groups (or null).
-    let parsed = unsafe { group_barriers(groups, count, |_, words| raw.push(words)) };
+    let parsed = unsafe {
+        group_barriers(groups, count, |kind, words| {
+            victory_vulkan::barrier_ask::enhanced(kind, words);
+            raw.push(words);
+        })
+    };
     if !parsed {
         record_memory_barrier(this);
         return;

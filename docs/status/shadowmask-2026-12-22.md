@@ -44,3 +44,17 @@ taps per pixel are unknown.
    executed count and cost cannot be read offline. Owner: wave emulation.
 4. `victory shader-stats --dump` of a two-line compute shader holding `select(a==0||c==0, 0, a*c)` and the
    `NMin(abs)` form: if either yields `FMUL.DNZ`, the legacy multiply drops to one instruction archive-wide.
+
+## Legacy multiply on the device (2026-12-22, main agent): no `FMUL.DNZ`
+
+64 chained products, one buffer load each, compiled by the RTX 4090's driver (`victory shader-stats --cold`, hand-made modules).
+Instruction counts are binary size / 16. With and without `NoContraction` the sizes are the same.
+
+| form | instructions | per product over a plain `FMul` |
+|---|---|---|
+| plain `a * c` | 216 | 0 |
+| ours, `(abs(a) < 2^-126 or abs(c) < 2^-126) ? 0 : a * c` | 408 | +3 |
+| `a == 0 or c == 0`; `NMin`/`FMin` of the magnitudes `== 0` or `< 2^-126` | 408 | +3 |
+| zero each operand by the other's test, then multiply (or `fma` with 0) | 472 | +4 |
+
+Our form is already the cheapest of the nine tried. Do not chase this again; fewer legacy products have to come from facts about the operands.

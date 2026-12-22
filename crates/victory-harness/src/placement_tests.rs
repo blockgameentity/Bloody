@@ -165,6 +165,8 @@ fn the_runtime_counters_become_per_frame_lines() {
             f("placement.np.read.unasked_bytes", 100_000_000),
             f("placement.np.write.quiet_bytes", 20_000_000),
             f("placement.np.read.pending_views", 5),
+            f("placement.skipped.read.host.banned_bytes", 80_000_000),
+            f("placement.skipped.write.tile_bytes", 80_000_000),
         ],
     };
     let rt = Runtime::from_counters(&c).unwrap();
@@ -178,6 +180,7 @@ fn the_runtime_counters_become_per_frame_lines() {
     assert!(text.contains("not_promoted read per frame by queue state (pending = waiting for the promoter): pending 75.0 MB, unasked 25.0 MB"), "{text}");
     assert!(text.contains("not_promoted write per frame by queue state (pending = waiting for the promoter): quiet 5.0 MB"), "{text}");
     assert!(!text.contains("VRAM read 110"), "np cells are not VRAM: {text}");
+    assert!(text.contains("dropped by policy (the GPU never runs them; not in the figures above): host read 20.0 MB, written 0.0 MB"), "{text}");
     assert!(Runtime::from_counters(&Counters { fields: vec![f("placement.frames", 0)] }).is_none(), "no census frame, no line");
 }
 
