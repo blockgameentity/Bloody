@@ -138,7 +138,10 @@ impl Native<'_> {
                 }
                 self.image_zero(f, name.starts_with("image_gather")).map(|()| true)
             }
-            Fields::Image { .. } if name.starts_with("image_store") => self.tl_store(f).map(|()| true),
+            Fields::Image { .. } if name.starts_with("image_store") => {
+                super::wg_images::native(self, f)?;
+                self.tl_store(f).map(|()| true)
+            }
             Fields::Image { data: Operand::Vector { reg, .. }, dmask, .. } if matches!(name, "image_get_lod" | "image_get_resinfo") => {
                 // A texture's size and the hardware's LOD are not simulated on either side (the
                 // texture descriptors are fakes): the channels become tainted zeros.

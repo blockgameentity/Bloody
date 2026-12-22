@@ -46,6 +46,7 @@ mod gather;
 mod gather_level;
 mod pcf;
 mod pcf_share;
+mod point_snap;
 mod image_cs_grad;
 mod buffer_atomic;
 mod texbuf;
@@ -631,6 +632,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) image_query_cap: bool,
     /// The gather the next `emit_sample_call` makes in place of a sample ([`gather`]).
     pub(crate) pending_gather: Option<gather::Gather>,
+    /// The one-texel rule of the next sample's literal point S# ([`point_snap`]).
+    pub(crate) pending_snap: Option<point_snap::Snap>,
     /// A two-armed shadow lookup whose arms share one compare-and-blend tail ([`pcf_share`]).
     pub(crate) pcf_split: Option<pcf_share::Split>,
     /// Set 2 as `R32ui` storage images per dimension, for `image_atomic_*` ([`image_atomic`]).
@@ -878,6 +881,7 @@ impl<'a> Emitter<'a> {
             float64: false,
             image_query_cap: false,
             pending_gather: None,
+            pending_snap: None,
             pcf_split: None,
             atomic_bindings: [StorageBinding::NONE; 7],
             host_lanes,

@@ -27,6 +27,7 @@ mod native_dpp;
 mod native_exec;
 mod native_half;
 mod wg;
+mod wg_images;
 mod wg_ab;
 mod tests_wg;
 mod tests_ped_hex;

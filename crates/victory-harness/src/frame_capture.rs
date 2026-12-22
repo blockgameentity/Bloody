@@ -78,7 +78,11 @@ pub fn default_stop(options: &crate::cli::Options) -> Option<String> {
         if options.frame_capture.is_some() {
             Some(WRITTEN_LINE.to_owned())
         } else {
-            options.dump_at_settled.then(|| DUMPED_LINE.to_owned())
+            options
+                .dump_at_settled
+                .then(|| DUMPED_LINE.to_owned())
+                // `VICTORY_FREE_HOOKS` with a length: the run ends with its window.
+                .or_else(|| crate::free_hooks::stop_line(std::env::var("VICTORY_FREE_HOOKS").ok().as_deref()))
         }
     })
 }

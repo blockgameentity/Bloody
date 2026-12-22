@@ -28,6 +28,7 @@
 pub mod cache_prune;
 pub mod emitter;
 pub mod fast_cache;
+pub mod variant_cache;
 #[cfg(test)]
 mod key_audit_tests;
 pub mod gaps;

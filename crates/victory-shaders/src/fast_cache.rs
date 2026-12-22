@@ -95,7 +95,7 @@ const PROBE_VARS: &[&str] = &[
     // `0`: `v_med3_f32` with a NaN operand is the plain median, not `v_min3_f32` (`trans.rs`).
     // `0`: `v_interp_p2_f16` writes a full f32 instead of a half in op_sel[3]'s half (`interp.rs`).
     "VICTORY_INTERP_F16",
-    "VICTORY_GATHER", "VICTORY_INFNAN_PRESERVE", "VICTORY_GATHER_LEVEL", "VICTORY_CS_SAMPLE_GRAD", "VICTORY_A16_BIAS", "VICTORY_CUBE_FACE_COORD", "VICTORY_SAMPLE_C_PCF", "VICTORY_PCF_SHARED_TAIL", "VICTORY_FOLD_CONST_BRANCHES", "VICTORY_COMPARE_MASK",
+    "VICTORY_GATHER", "VICTORY_INFNAN_PRESERVE", "VICTORY_GATHER_LEVEL", "VICTORY_CS_SAMPLE_GRAD", "VICTORY_A16_BIAS", "VICTORY_CUBE_FACE_COORD", "VICTORY_SAMPLE_C_PCF", "VICTORY_SHARP_ALU", "VICTORY_POINT_SNAP", "VICTORY_PCF_SHARED_TAIL", "VICTORY_FOLD_CONST_BRANCHES", "VICTORY_COMPARE_MASK",
     // `0`: a primitive-ordered pixel program (DB_SHADER_CONTROL bit 16) is not wrapped in the fragment shader interlock
     // (`emitter/interlock.rs`); the device bit itself is the `-il` folder suffix (`form_suffix`).
     "VICTORY_INTERLOCK",
@@ -376,6 +376,21 @@ fn probed(hash: &str) -> bool {
     scoped_probe().is_some_and(|l| l.iter().any(|h| hash.starts_with(h.as_str())))
 }
 
+/// The cache folder under the settings `get` answers (`variant_cache`: an in-run A/B reads another setting's).
+pub(crate) fn dir_under(get: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if std::env::var_os("VICTORY_SPIRV_CACHE").is_some_and(|v| v == "0") || DEBUG_PROBES.iter().any(|k| get(k).is_some_and(|v| !v.is_empty())) {
+        return None;
+    }
+    let probes = probe_suffix(|k| get(k));
+    if let Some(custom) = std::env::var_os("VICTORY_SPIRV_CACHE_DIR").filter(|c| !c.is_empty()) {
+        let custom = PathBuf::from(custom);
+        return Some(if probes.is_empty() { custom } else { custom.join(probes.trim_start_matches('-')) });
+    }
+    let cfg = victory_core::Config::load().ok()?;
+    let sub = spirv_cache_subdir(TRANSLATOR_HASH, victory_shader::emit::host_max_wave(), &probes);
+    cfg.cache_subdir(&sub).ok()
+}
+
 /// Resolves the on-disk SPIR-V cache directory, or `None` when disabled/probed.
 pub fn spirv_cache_dir() -> Option<PathBuf> {
     enum Base {
@@ -457,15 +472,19 @@ pub fn load_spirv(hash: &str) -> Option<CachedSpirv> {
     if probed(hash) {
         return None;
     }
-    let dir = spirv_cache_dir()?;
-    if let Some(bytes) = crate::packfile::load_bytes(&dir, hash)
+    load_in(&spirv_cache_dir()?, hash)
+}
+
+/// [`load_spirv`] from a named folder.
+pub(crate) fn load_in(dir: &std::path::Path, hash: &str) -> Option<CachedSpirv> {
+    if let Some(bytes) = crate::packfile::load_bytes(dir, hash)
         && let Ok(entry) = decode_zstd(&bytes)
     {
         return Some(entry);
     }
     let bytes = {
         use std::io::Read as _;
-        let mut file = std::fs::File::open(entry_path(&dir, hash)).ok()?;
+        let mut file = std::fs::File::open(entry_path(dir, hash)).ok()?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).ok()?;
         victory_core::pagecache::drop_file(&file);

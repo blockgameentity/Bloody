@@ -1,0 +1,103 @@
+//! `image_store`s in the whole-workgroup diff (`ARCHDIFF_IMAGES=1`). Without it a program whose
+//! output is a storage image matches whatever it writes: nothing of it is compared.
+//!
+//! 2D stores only, by coordinate (which image is not told apart). The reference keeps the dmask
+//! channels of each store, the translation's `OpImageWrite` its whole texel.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+
+use victory_shader::gfx10::{Fields, Operand};
+
+use super::native::Native;
+use super::run::{near, same};
+use super::wg::Tally;
+
+type Texels = BTreeMap<(u32, u32), Vec<[Option<u32>; 4]>>;
+
+thread_local! {
+    static NATIVE: RefCell<Option<Texels>> = const { RefCell::new(None) };
+    static TRANSLATED: RefCell<Texels> = const { RefCell::new(BTreeMap::new()) };
+    static SKIPPED: RefCell<BTreeSet<&'static str>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+/// Starts recording both sides, if asked for.
+pub(super) fn start() {
+    let on = std::env::var_os("ARCHDIFF_IMAGES").is_some();
+    NATIVE.with(|n| *n.borrow_mut() = on.then(Texels::new));
+    TRANSLATED.with(|t| t.borrow_mut().clear());
+    SKIPPED.with(|s| s.borrow_mut().clear());
+}
+
+/// The reference's current lane runs `image_store`.
+pub(super) fn native(n: &Native, f: &Fields) -> Result<(), String> {
+    if NATIVE.with(|m| m.borrow().is_none()) || n.wave.exec >> n.lane & 1 == 0 {
+        return Ok(());
+    }
+    let Fields::Image { data: Operand::Vector { reg, .. }, addr, dmask, dim, a16, d16, .. } = f else { return Ok(()) };
+    if *dim & 7 != 1 || *d16 {
+        SKIPPED.with(|s| s.borrow_mut().insert(if *d16 { "d16" } else { "not 2D" }));
+        return Ok(());
+    }
+    let word = |k: usize| match addr.as_slice() {
+        [Operand::Vector { reg, .. }] => n.read(&Operand::Vector { reg: reg.wrapping_add(k as u8), dwords: 1 }),
+        many => n.read(&many[k.min(many.len() - 1)]),
+    };
+    let at = if *a16 {
+        let w = word(0)?;
+        (w & 0xffff, w >> 16)
+    } else {
+        (word(0)?, word(1)?)
+    };
+    let mut texel = [None; 4];
+    let mut packed = 0;
+    for (channel, slot) in texel.iter_mut().enumerate() {
+        if dmask >> channel & 1 == 0 {
+            continue;
+        }
+        *slot = Some(n.read(&Operand::Vector { reg: reg + packed, dwords: 1 })?);
+        packed += 1;
+    }
+    NATIVE.with(|m| m.borrow_mut().get_or_insert_default().entry(at).or_default().push(texel));
+    Ok(())
+}
+
+/// The translation's `OpImageWrite`.
+pub(super) fn translated(coord: [u32; 2], texel: [u32; 4]) {
+    TRANSLATED.with(|t| t.borrow_mut().entry((coord[0], coord[1])).or_default().push(texel.map(Some)));
+}
+
+/// Adds a mismatch class per kind of difference, and says how many stores were compared.
+pub(super) fn compare(out: &mut Tally) {
+    let Some(native) = NATIVE.with(|n| n.borrow_mut().take()) else { return };
+    let translated = TRANSLATED.with(|t| std::mem::take(&mut *t.borrow_mut()));
+    let near_ok = std::env::var_os("ARCHDIFF_NEAR").is_some();
+    let count = |m: &Texels| m.values().map(Vec::len).sum::<usize>();
+    println!(
+        "  images: {} native stores, {} translated, skipped {:?}",
+        count(&native),
+        count(&translated),
+        SKIPPED.with(|s| s.borrow().clone())
+    );
+    for at in native.keys().chain(translated.keys()).collect::<BTreeSet<_>>() {
+        let (x, y) = (native.get(at), translated.get(at));
+        let (Some(x), Some(y)) = (x, y) else {
+            let kind = if x.is_some() { "missing" } else { "extra" };
+            out.add(format!("image:{kind}"), format!("{at:?}"), 0);
+            continue;
+        };
+        if x.len() != y.len() {
+            out.add("image:count".into(), format!("{at:?} native {} translated {}", x.len(), y.len()), 0);
+            continue;
+        }
+        let agree = |a: &[Option<u32>; 4], b: &[Option<u32>; 4]| {
+            a.iter().zip(b).all(|(a, b)| match (a, b) {
+                (Some(a), Some(b)) => same(*a, *b) || near_ok && near(*a, *b),
+                _ => true,
+            })
+        };
+        if !x.iter().zip(y).all(|(a, b)| agree(a, b)) {
+            out.add("image:value".into(), format!("{at:?} native {:x?} translated {:x?}", x[0], y[0]), 0);
+        }
+    }
+}

@@ -352,3 +352,14 @@ mod tests {
         assert_eq!(recordable_kind(&[], 12, 1, false), None);
     }
 }
+
+/// A signature of one argument of `kind` (tests).
+#[cfg(test)]
+pub(crate) fn test_signature(stride: u32, kind: u32) -> This {
+    let argument = [kind, 0, 0, 0];
+    let desc = Desc { stride, count: 1, arguments: &argument, nodes: 0 };
+    let mut out = std::ptr::null();
+    let hr = create(std::ptr::null(), &desc, std::ptr::null(), &SIGNATURE_IIDS[0], &mut out);
+    assert_eq!(hr, crate::object::S_OK);
+    out
+}

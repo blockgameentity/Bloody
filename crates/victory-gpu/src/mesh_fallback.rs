@@ -210,6 +210,7 @@ pub(crate) fn record(this: This, work: Work) -> bool {
         dropped("scratch too small for one meshlet");
         return true;
     };
+    let _ab = crate::ab::list_scope(this as usize);
     let Some(cbind) = crate::pipeline::compute::bind_mesh_command(shaders) else { return true };
     let Some(slice) = roots::publish_with(this, &slot_words(scratch.address, &plan)) else { return true };
     let (Some(compute_sets), Some(graphics_sets)) = (
