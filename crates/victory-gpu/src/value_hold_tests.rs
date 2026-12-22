@@ -297,3 +297,98 @@ fn a_wait_a_recorded_write_reaches_is_joined_not_cut() {
     let mut off = RecordingSink { known: true, ..Default::default() };
     assert_eq!(submit_planned(&mut off, QueueLane::Graphics, 0, true, list(2), Vec::new(), None, 0), 1);
 }
+
+/// What a queue is handed, in order: a hold, or the label writes of one issued segment.
+enum Handed {
+    Wait(usize, u64),
+    Writes(Vec<(u64, u64)>, usize),
+}
+
+#[derive(Default)]
+struct OrderSink(Vec<Handed>);
+
+impl SegmentSink for OrderSink {
+    fn completed_for(&self, _: QueueLane) -> Option<u64> {
+        Some(1)
+    }
+    fn carry_slices(&mut self, _: &[(u32, u64)], _: QueueLane, _: u64) {}
+    fn queue_wait(&mut self, fence: usize, value: u64, _: u64) {
+        self.0.push(Handed::Wait(fence, value));
+    }
+    fn issue_segment(&mut self, pending: Pending) {
+        let writes = pending.writes.iter().map(|&(at, what, _)| match what {
+            Written::Value(v) => (at, v),
+            _ => unreachable!("only values are recorded here"),
+        });
+        let commands = pending.streams.iter().map(Stream::len).sum();
+        self.0.push(Handed::Writes(writes.collect(), commands));
+    }
+}
+
+/// The `VICTORY_FREE_HOOKS` window submits lists with empty streams: over random lists of label writes
+/// and value waits, every write is handed over once, in recorded order, with no command, and a write
+/// recorded after an unmet wait never goes before the queue holds for that wait (or an earlier write
+/// already reaches it).
+#[test]
+fn free_submissions_hand_over_labels_and_waits_in_recorded_order() {
+    let mut x = 0x9e37_79b9_u64;
+    let mut next = |n: u64| {
+        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (x >> 33) % n
+    };
+    let labels = [0x1000_u64, 0x2000, 0x3000];
+    for round in 0..500 {
+        let mut seq = 0;
+        // Recorded order over all lists: `Ok` a write, `Err` a wait.
+        let mut recorded: Vec<Result<(u64, u64), (u64, u64, bool)>> = Vec::new();
+        let inputs: Vec<ListInput<TestWait>> = (0..1 + next(6))
+            .map(|_| {
+                let (mut waits, mut ordered_writes) = (Vec::new(), Vec::new());
+                for _ in 0..next(6) {
+                    seq += 1;
+                    let (addr, value) = (labels[next(3) as usize], next(8));
+                    if next(2) == 0 {
+                        ordered_writes.push((addr, Written::Value(value), 8, seq));
+                        recorded.push(Ok((addr, value)));
+                    } else {
+                        let met = next(4) == 0;
+                        waits.push(TestWait { seq, addr, value, met, now: 0 });
+                        recorded.push(Err((addr, value, met)));
+                    }
+                }
+                ListInput { stream: Stream::new(), waits, ordered_writes, skin: Vec::new() }
+            })
+            .collect();
+        let mut sink = OrderSink::default();
+        submit_planned(&mut sink, QueueLane::Graphics, 0, true, inputs, Vec::new(), None, 0);
+
+        let mut issued = Vec::new();
+        // For each issued write, how many hand-overs came before its segment.
+        let mut at = Vec::new();
+        for (i, handed) in sink.0.iter().enumerate() {
+            if let Handed::Writes(writes, commands) = handed {
+                assert_eq!(*commands, 0, "round {round}: a free submission carries no command");
+                for &w in writes {
+                    issued.push(w);
+                    at.push(i);
+                }
+            }
+        }
+        let writes: Vec<(u64, u64)> = recorded.iter().filter_map(|r| r.ok()).collect();
+        assert_eq!(issued, writes, "round {round}");
+
+        let mut before = 0;
+        for (i, event) in recorded.iter().enumerate() {
+            let &Err((addr, value, met)) = event else {
+                before += 1;
+                continue;
+            };
+            let reached = recorded[..i].iter().filter_map(|r| r.ok()).rfind(|&(a, _)| a == addr).is_some_and(|(_, v)| v >= value);
+            if met || reached || before == writes.len() {
+                continue;
+            }
+            let held = sink.0[..at[before]].iter().any(|h| matches!(h, Handed::Wait(f, v) if *f == TestWait::label_fence(addr) && *v >= value));
+            assert!(held, "round {round}: a write after the wait for {addr:#x} >= {value} went first");
+        }
+    }
+}

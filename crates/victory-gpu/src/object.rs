@@ -57,6 +57,11 @@ impl Object {
             refs: AtomicU32::new(0),
         }
     }
+
+    /// Another method table for the calls from now on (`crate::free_hooks`).
+    pub(crate) fn set_table<const N: usize>(&mut self, table: &'static Table<N>) {
+        self.functions = table.0.as_ptr();
+    }
 }
 
 pub(crate) type This = *const Object;

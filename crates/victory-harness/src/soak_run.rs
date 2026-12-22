@@ -490,17 +490,18 @@ pub fn soak_with_env(
     let refusals = crate::report::Refusals::from_run(&log_text, &tail);
     lit_clock.poll(child_began.elapsed().as_secs_f64());
     let timeline = std::fs::read_to_string(crate::queue_timeline::path_for(&paths.counters)).unwrap_or_default();
-    let mut perf = {
+    let (mut perf, timeline) = {
         let mut names = std::collections::HashMap::new();
         crate::blocker_parse::load_names_file(&mut names);
         let window_now = crate::report_window::WindowStats::load(&window_stats_path);
-        crate::perf::with_timeline(&crate::perf::Inputs {
+        // With a `VICTORY_FREE_HOOKS` window: of the run before it, the window's own lines added.
+        crate::free_hooks::perf(&crate::perf::Inputs {
             log: &log_text,
             window: window_now.as_ref(),
             snaps: &thread_cpu.snaps,
             names: &names,
             ran_s: ran.as_secs_f64(),
-        }, &timeline)
+        }, timeline, &paths.counters)
     };
     if let Some((from, to)) = perf.steady_window {
         perf.queue = crate::queue_timeline::compute(&timeline, from, to, perf.steady_frames);
