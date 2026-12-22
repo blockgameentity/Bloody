@@ -3,14 +3,16 @@
 //! its own list. No device: pipelines are made ready by `TestReady`.
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use crate::object::This;
 
 const THREADS: usize = 5;
 const RESET_EVERY: usize = 256;
 
-/// Mean ns per call of `op` over `threads` threads, `calls` each, every thread with its own list.
+/// Mean CPU ns per call of `op` over `threads` threads, `calls` each, every thread with its own list.
+///
+/// Thread CPU time: on a loaded machine wall time measures who else ran. It counts the stalls of a
+/// contended line and a lock's spinning, not the time a waiter sleeps.
 pub(super) fn run(threads: usize, calls: usize, op: impl Fn(This, usize) + Sync) -> f64 {
     let lists: Vec<usize> = (0..threads).map(|_| Box::into_raw(crate::list::boxed(0, std::ptr::null(), false)) as usize).collect();
     for &l in &lists {
@@ -28,7 +30,7 @@ pub(super) fn run(threads: usize, calls: usize, op: impl Fn(This, usize) + Sync)
                 scope.spawn(move || {
                     let this = list as This;
                     start.wait();
-                    let t0 = Instant::now();
+                    let t0 = cpu_ns();
                     for i in 0..calls {
                         op(this, i);
                         if i % RESET_EVERY == RESET_EVERY - 1
@@ -37,7 +39,7 @@ pub(super) fn run(threads: usize, calls: usize, op: impl Fn(This, usize) + Sync)
                             l.reset();
                         }
                     }
-                    t0.elapsed().as_nanos() as f64 / calls as f64
+                    (cpu_ns() - t0) as f64 / calls as f64
                 })
             })
             .collect();
@@ -49,6 +51,13 @@ pub(super) fn run(threads: usize, calls: usize, op: impl Fn(This, usize) + Sync)
         drop(unsafe { Box::from_raw(l as *mut crate::list::List) });
     }
     total / threads as f64
+}
+
+fn cpu_ns() -> u64 {
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: the call writes the one `timespec` it is given.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut now) };
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
 /// `(old, new)` ns per call: best of `rounds` each, the switches flipped in turn, after one warm-up.
@@ -70,6 +79,7 @@ fn force(to: u8) {
     crate::mesh_fallback::MEMO.force.store(to, Relaxed);
     crate::pipeline::draw_state::SHARDED.force.store(to, Relaxed);
     crate::pipeline::dynamic::SEEN_LOCAL.force.store(to, Relaxed);
+    crate::pipeline::dynamic::memo::MEMO.force.store(to, Relaxed);
 }
 
 #[test]
@@ -81,14 +91,14 @@ fn bench_bind_hook_parts() {
     let _ready = crate::pipeline::vulkan::TestReady::new();
     let pipeline = |stages: &[&'static str], seed: u8| {
         let p = crate::pipeline::tests_graphics_pipeline(stages, seed);
-        for shader in crate::pipeline::shaders_of(&raw const *p as This).iter().filter(|s| s.stage == "vertex") {
+        for shader in crate::pipeline::shaders_of(p).iter().filter(|s| s.stage == "vertex") {
             shader.set_inputs(&[(0, 3), (1, 4), (2, 2)]);
         }
         p
     };
     let graphics: Vec<usize> =
-        (0..200u32).map(|i| Box::into_raw(pipeline(&["vertex", "pixel"], i as u8)) as usize).collect();
-    let mesh: Vec<usize> = (0..200u32).map(|i| Box::into_raw(pipeline(&["mesh", "pixel"], i as u8)) as usize).collect();
+        (0..200u32).map(|i| pipeline(&["vertex", "pixel"], i as u8) as usize).collect();
+    let mesh: Vec<usize> = (0..200u32).map(|i| pipeline(&["mesh", "pixel"], i as u8) as usize).collect();
     let env = std::env::vars_os().count();
     println!("{env} environment variables");
     for threads in [1usize, THREADS] {
@@ -108,6 +118,24 @@ fn bench_bind_hook_parts() {
         say("set_pipeline mesh+pixel", both(threads, 6, 20_000, |this, i| {
             crate::list::set_pipeline(this, mesh[(i / 3) % mesh.len()] as This);
         }));
+        // The pieces of a graphics bind, each on the state a bind leaves.
+        for (kind, ring) in [("mesh", &mesh), ("vertex", &graphics)] {
+            let ready = |this: This, i: usize| {
+                if i == 0 {
+                    crate::list::set_pipeline(this, ring[0] as This);
+                }
+            };
+            say(&format!("{kind} delta, nothing changed"), both(threads, 6, 20_000, |this, i| {
+                ready(this, i);
+                std::hint::black_box(crate::pipeline::dynamic::delta(this));
+            }));
+            say(&format!("{kind} bind_command"), both(threads, 6, 20_000, |this, i| {
+                ready(this, i);
+                let draw = crate::pipeline::draw_state::snapshot(this);
+                let shaders = crate::pipeline::shaders_of(ring[(i / 3) % ring.len()] as This);
+                std::hint::black_box(crate::pipeline::vulkan::bind_command(&draw, &shaders).is_some());
+            }));
+        }
         // What `dynamic::delta` costs after a change that leaves most of the block alone.
         for &l in &graphics[..1] {
             say("topology flip", both(threads, 6, 20_000, |this, i| {

@@ -17,6 +17,9 @@ use victory_vulkan::stream::Command;
 
 use super::draw_state::{self, State};
 use super::hook_switch::Switch;
+
+#[path = "dynamic_memo.rs"]
+pub(crate) mod memo;
 use crate::object::This;
 
 /// The calls one state means, always in this order: topology, vertex input,
@@ -222,10 +225,10 @@ pub(crate) fn block_in(state: &State, colors: usize, has_depth: bool) -> Option<
     Some(calls.into())
 }
 
-/// [`block_in`] for the pass `state`'s last `OMSetRenderTargets` named.
+/// [`block_in`] for the pass `state`'s last `OMSetRenderTargets` named, remembered where it can be.
 pub(crate) fn block(state: &State) -> Option<Block> {
     let formats = state.formats.as_ref()?;
-    block_in(state, formats.0.len(), formats.1.is_some())
+    memo::block(state, formats.0.len(), formats.1.is_some())
 }
 
 /// Every call of `block`, as stream commands.
@@ -243,6 +246,10 @@ pub(crate) fn delta(this: This) -> SmallVec<[Command; 16]> {
     };
     let sent = draw.sent.clone();
     drop(draw);
+    // The very block the stream was last sent (the memo's): nothing to compare or to store.
+    if sent.as_ref().is_some_and(|before| Arc::ptr_eq(before, &now)) {
+        return SmallVec::new();
+    }
     let changed = now
         .iter()
         .enumerate()

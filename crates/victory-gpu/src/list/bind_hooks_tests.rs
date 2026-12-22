@@ -6,11 +6,13 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use crate::list::state;
 use crate::object::This;
+use victory_vulkan::stream::Command;
 
 fn force(to: u8) {
     crate::mesh_fallback::MEMO.force.store(to, Relaxed);
     crate::pipeline::draw_state::SHARDED.force.store(to, Relaxed);
     crate::pipeline::dynamic::SEEN_LOCAL.force.store(to, Relaxed);
+    crate::pipeline::dynamic::memo::MEMO.force.store(to, Relaxed);
 }
 
 #[repr(C)]
@@ -31,6 +33,15 @@ impl Rng {
     }
 }
 
+/// What a recorded command says, as far as these hooks vary it (`Command` has no `Debug`).
+fn said(command: &Command) -> String {
+    match command {
+        Command::Dynamic(state) => format!("{state:?}"),
+        Command::Dispatch { x, y, z } => format!("dispatch {x} {y} {z}"),
+        other => other.name().to_owned(),
+    }
+}
+
 /// Runs `steps` random hooks over four lists and says what each list recorded and holds.
 fn record(seed: u64, steps: usize, pipelines: &[usize]) -> Vec<String> {
     let lists: Vec<*mut crate::list::List> =
@@ -40,7 +51,7 @@ fn record(seed: u64, steps: usize, pipelines: &[usize]) -> Vec<String> {
     for step in 0..steps {
         let at = rng.next(lists.len() as u64) as usize;
         let this: This = lists[at].cast_const().cast();
-        match rng.next(12) {
+        match rng.next(14) {
             0..=2 => crate::list::set_pipeline(this, pipelines[rng.next(pipelines.len() as u64) as usize] as This),
             3 => state::topology(this, [1, 3, 4, 5, 17][rng.next(5) as usize]),
             4 => {
@@ -60,6 +71,19 @@ fn record(seed: u64, steps: usize, pipelines: &[usize]) -> Vec<String> {
             8 => state::dispatch(this, 1, 2, 3),
             9 => state::dispatch_mesh(this, 1, 1, 1),
             10 => state::root_cbv(this, 1, 0),
+            // The state words only a pipeline sets, changed under the bound one, then what a
+            // change of state sends.
+            11 | 12 => {
+                crate::pipeline::draw_state::edit(this, |d| {
+                    d.blend = [None, Some(0xe5010504), Some(0x80000000)][rng.next(3) as usize];
+                    d.writes = [Arc::from([]), Arc::from([0xfu8; 8]), Arc::from([7u8, 8])][rng.next(3) as usize].clone();
+                    d.depth_stencil = [None, Some([0x2f1, 0, 0x01ffff00]), Some([0, 0, 0])][rng.next(3) as usize];
+                });
+                let sent = crate::pipeline::dynamic::delta(this);
+                if let Some(mut l) = crate::list::vulkan(this) {
+                    l.stream_mut().extend(sent);
+                }
+            }
             _ => {
                 if rng.next(6) == 0 {
                     crate::pipeline::draw_state::reset(this);
@@ -84,7 +108,7 @@ fn record(seed: u64, steps: usize, pipelines: &[usize]) -> Vec<String> {
     for (at, list) in lists.into_iter().enumerate() {
         let this: This = list.cast_const().cast();
         if let Some(l) = crate::list::vulkan(this) {
-            out.push(format!("list {at}: {:?}", l.stream().commands()));
+            out.push(format!("list {at}: {}", l.stream().commands().iter().map(said).collect::<Vec<_>>().join("; ")));
         }
         out.push(format!("nulls {at}: {}", crate::pipeline::draw_state::take_null_binds(this).len()));
         crate::pipeline::draw_state::reset(this);
@@ -101,17 +125,17 @@ fn random_hook_sequences_record_the_same_with_the_cuts_on_and_off() {
     let _ready = crate::pipeline::vulkan::TestReady::new();
     let mut pipelines: Vec<usize> = Vec::new();
     for seed in [0x91u8, 0x92] {
-        pipelines.push(Box::into_raw(crate::pipeline::tests_graphics_pipeline(&["vertex", "pixel"], seed)) as usize);
-        pipelines.push(Box::into_raw(crate::pipeline::tests_graphics_pipeline(&["mesh", "pixel"], seed + 8)) as usize);
+        pipelines.push(crate::pipeline::tests_graphics_pipeline(&["vertex", "pixel"], seed) as usize);
+        pipelines.push(crate::pipeline::tests_graphics_pipeline(&["mesh", "pixel"], seed + 8) as usize);
         pipelines.push(crate::pipeline::tests_compute_pipeline(&[seed; 64]) as usize);
     }
     // A vertex shader with inputs, so a stride makes a vertex input.
     for seed in [0x93u8, 0x94] {
         let p = crate::pipeline::tests_graphics_pipeline(&["vertex", "pixel"], seed);
-        for shader in crate::pipeline::shaders_of(&raw const *p as This).iter().filter(|s| s.stage == "vertex") {
+        for shader in crate::pipeline::shaders_of(p).iter().filter(|s| s.stage == "vertex") {
             shader.set_inputs(&[(0, 3), (1, 4)]);
         }
-        pipelines.push(Box::into_raw(p) as usize);
+        pipelines.push(p as usize);
     }
     for seed in 1..=8u64 {
         force(2);

@@ -88,6 +88,15 @@ pub(crate) struct Draw {
     nulls: Arc<Vec<Arc<State>>>,
 }
 
+impl Draw {
+    /// An empty state of the list's own. A list kept a reference to the shared empty lists of
+    /// [`Draw::default`] until it first changed them (the null binds: never), so every snapshot
+    /// of every list counted up and down on lines all job threads write.
+    fn own() -> Draw {
+        Draw { state: Arc::default(), opens: Arc::default(), sent: None, nulls: Arc::default() }
+    }
+}
+
 /// A list that has set nothing shares one empty state, so asking for it
 /// allocates nothing.
 impl Default for Draw {
@@ -149,7 +158,8 @@ fn lists_of(this: crate::object::This) -> &'static Mutex<Option<Lists>> {
 
 fn with_list<R>(this: crate::object::This, change: impl FnOnce(&mut Draw) -> R) -> R {
     let mut lists = lists_of(this).lock();
-    change(lists.get_or_insert_with(Lists::default).entry(this as usize).or_default())
+    let fresh = || if SHARDED.on() { Draw::own() } else { Draw::default() };
+    change(lists.get_or_insert_with(Lists::default).entry(this as usize).or_insert_with(fresh))
 }
 
 /// Changes list `this`'s state.
