@@ -174,6 +174,11 @@ impl Book {
         }
     }
 
+    /// See [`super::policy_skipped`].
+    pub(crate) fn policy_skipped(&self, list: usize) -> bool {
+        matches!(self.pipelines.get(&list), Some((_, Bound::Policy(_))))
+    }
+
     /// The label of the compute shader `list` bound, whatever its state.
     pub(crate) fn bound_name(&self, list: usize) -> Option<String> {
         self.pipelines.get(&list).map(|(h, _)| victory_shaders::names::label(h))

@@ -23,8 +23,8 @@ use rustc_hash::FxHashMap;
 
 use crate::placement::{Access, Class, Tally};
 
-/// Weights per range: `[read, write]`.
-type Weights = FxHashMap<(u64, u64), [u64; 2]>;
+/// Weights per range: `[read, write, skipped read, skipped write]`.
+type Weights = FxHashMap<(u64, u64), [u64; 4]>;
 
 /// `VICTORY_PLACEMENT_DEFER` (default on, `=0` = classify in the hook, as before).
 pub(crate) fn enabled() -> bool {
@@ -57,10 +57,16 @@ thread_local! {
 /// Adds one dispatch's (or a sampled draw's) views to this thread's frame, `weight` times each.
 pub(crate) fn note(frame: u64, writes: &[(u64, u64)], reads: &[(u64, u64)], weight: u64) {
     start_worker();
-    note_raw(frame, writes, reads, weight);
+    note_raw(frame, writes, reads, weight, 0);
 }
 
-fn note_raw(frame: u64, writes: &[(u64, u64)], reads: &[(u64, u64)], weight: u64) {
+/// [`note`] for a dispatch that never runs (weight 1, `Tally::add_skipped`).
+pub(crate) fn note_skipped(frame: u64, writes: &[(u64, u64)], reads: &[(u64, u64)]) {
+    start_worker();
+    note_raw(frame, writes, reads, 1, 2);
+}
+
+fn note_raw(frame: u64, writes: &[(u64, u64)], reads: &[(u64, u64)], weight: u64, row: usize) {
     MINE.with(|cell| {
         let mine = cell.get_or_init(|| {
             let p = Arc::new(Mutex::new(Pending { frame: u64::MAX, ..Pending::default() }));
@@ -88,7 +94,7 @@ fn note_raw(frame: u64, writes: &[(u64, u64)], reads: &[(u64, u64)], weight: u64
                     DROPPED.fetch_add(1, Relaxed);
                     continue;
                 }
-                p.map.entry((a, n)).or_default()[access as usize] += weight;
+                p.map.entry((a, n)).or_default()[row + access as usize] += weight;
             }
         }
     });
@@ -109,12 +115,17 @@ pub(crate) fn process(
         for ((a, n), w) in map {
             let class = classify(a, n);
             for access in [Access::Write, Access::Read] {
-                let weight = w[access as usize];
-                if weight != 0 {
-                    t.add(access, class, n, weight);
+                let (ran, dropped) = (w[access as usize], w[2 + access as usize]);
+                if ran != 0 {
+                    t.add(access, class, n, ran);
+                }
+                if dropped != 0 {
+                    t.add_skipped(access, class, n, dropped);
                 }
             }
-            after(a, n, w);
+            if w[0] | w[1] != 0 {
+                after(a, n, [w[0], w[1]]);
+            }
         }
     }
     t
@@ -129,8 +140,9 @@ fn take(all: bool) -> BTreeMap<u64, Weights> {
         let into = frames.entry(frame).or_default();
         for (k, w) in map {
             let e = into.entry(k).or_default();
-            e[0] += w[0];
-            e[1] += w[1];
+            for (e, w) in e.iter_mut().zip(w) {
+                *e += w;
+            }
         }
     };
     for p in registry {
