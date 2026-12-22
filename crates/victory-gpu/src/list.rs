@@ -548,6 +548,7 @@ mod copy_memory;
 mod copy_placed;
 pub(crate) mod copy_plan;
 mod copy_readback;
+pub(crate) mod map_readback;
 mod copy_vulkan;
 pub(crate) use copies::{CopyLocation, copy_texture_region, copy_texture_region_x, resolve};
 pub(crate) use views::{IndexView, VertexView, index_buffer, vertex_buffers};

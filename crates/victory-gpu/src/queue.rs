@@ -470,7 +470,8 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
         .iter()
         .map(|&list| crate::pipeline::draw_state::take_null_binds(list))
         .collect();
-    let streams = prepare::inject(streams, lists, nulls);
+    let mut streams = prepare::inject(streams, lists, nulls);
+    crate::list::map_readback::append(&mut streams);
     drop(inject_span);
     head.lap(2);
     let plan_span = crate::critspan::SUBMIT_PLAN.span();

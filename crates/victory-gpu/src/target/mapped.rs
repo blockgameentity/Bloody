@@ -29,8 +29,9 @@ pub(crate) fn is_mapped(key: usize) -> bool {
     MAPPED.lock().as_ref().is_some_and(|m| m.contains(&key))
 }
 
-/// Drops the shadow snapshot for a retired target so its bytes can be freed.
-pub(super) fn forget_shadow(key: usize) {
+/// Drops the shadow snapshot for a retired target so its bytes can be freed,
+/// or for an image the GPU now owns ([`crate::list::map_readback`]).
+pub(crate) fn forget_shadow(key: usize) {
     if let Some(shadows) = SHADOWS.lock().as_mut() {
         shadows.remove(&key);
     }
