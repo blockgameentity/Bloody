@@ -2,9 +2,9 @@ use super::*;
 
 thread_local! {
     /// Every slice `write_and_record` wrote on this thread: its inputs and words.
-    pub(super) static WRITTEN: std::cell::RefCell<Vec<Written>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(in crate::list) static WRITTEN: std::cell::RefCell<Vec<Written>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Whether [`WRITTEN`] records (off for the other tests and the benches: it doubles the work).
-    pub(super) static RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(in crate::list) static RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Every list's entry as one map, for `f` (the store keeps them in shards).

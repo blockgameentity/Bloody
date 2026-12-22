@@ -579,7 +579,7 @@ pub(crate) fn offset_for(list: super::This, compute: bool) -> u32 {
 
 #[cfg(test)]
 #[path = "roots_tests.rs"]
-mod tests;
+pub(in crate::list) mod tests;
 
 #[cfg(test)]
 mod bench;
