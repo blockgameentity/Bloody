@@ -5,16 +5,20 @@
 //! GPL-3.0 like this project; `crates/larp-shader/src/emit/sites*` at e71f45a). Our
 //! containers are byte-identical to theirs, so the console offsets apply to our decode.
 //!
-//! Nothing lowers these sites yet. [`proven`] is the only way to get an entry for a
+//! Nothing lowers these sites yet; [`walks`] is what a lowering would take. [`proven`] is the only way to get an entry for a
 //! program, and it answers only when every check holds on the code, so a program with one
 //! unproven site keeps all its walks.
 
 mod body;
 mod data;
+mod derive;
 mod flow;
+mod lanes;
+mod lowering;
 mod types;
 mod walk;
 
+pub use lowering::{Walk, walks};
 pub use types::{Body, Commit, Field, Meaning, Site, Tmin};
 
 use crate::ir::Program;
@@ -68,6 +72,16 @@ pub fn check(entry: &Entry, p: &Program) -> Result<(), String> {
         if !walk::exec_kept(p, &walk, e, x) {
             return Err(at("EXEC at X is not EXEC at E".into()));
         }
+        let insts: Vec<_> = p
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(b, _)| walk[*b])
+            .flat_map(|(b, block)| block.insts.iter().enumerate().map(move |(i, x)| (b, i, x)))
+            .filter(|(b, i, _)| !body.as_ref().is_some_and(|r: &body::Range| r.contains(*b, *i)))
+            .map(|x| x.2)
+            .collect();
+        derive::check(site, p, &insts).map_err(at)?;
         cuts.push(flow::Cut { site, walk, body });
     }
     for (a, first) in cuts.iter().enumerate() {
@@ -102,3 +116,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "rt_tables/lane_tests.rs"]
+mod lane_tests;
