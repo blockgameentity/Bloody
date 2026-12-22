@@ -12,9 +12,16 @@
 //! - `unrun`: its dispatch was recorded with no pipeline bound.
 //!
 //! Counters `skin_order.*`; log lines `skin order` (one per submission with bad reads, first 200).
+//!
+//! The one line to read is **`skin verdict`**, every 5 s, about the reads since the line before (so
+//! the warm-up's unrun dispatches do not colour a later window): `yes` = every pre-skinned draw read
+//! its own frame's (or the previous frame's) skinning output in issue order, `no` = at least one did
+//! not, `unknown` = nothing to judge, or more than 1 % of the dispatches and draws could not be read.
+//! It judges the CPU issue order only, not the contents or the GPU's execution order.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
 
 use parking_lot::Mutex;
 
@@ -121,6 +128,82 @@ pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
     }
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Totals {
+    ok: u64,
+    stale: u64,
+    clobbered: u64,
+    missing: u64,
+    unrun: u64,
+    late: u64,
+    writes: u64,
+    unread: u64,
+}
+
+impl Totals {
+    fn since(self, then: Totals) -> Totals {
+        Totals {
+            ok: self.ok - then.ok,
+            stale: self.stale - then.stale,
+            clobbered: self.clobbered - then.clobbered,
+            missing: self.missing - then.missing,
+            unrun: self.unrun - then.unrun,
+            late: self.late - then.late,
+            writes: self.writes - then.writes,
+            unread: self.unread - then.unread,
+        }
+    }
+
+    fn reads(self) -> u64 {
+        self.ok + self.stale + self.clobbered + self.missing + self.unrun
+    }
+
+    fn answer(self) -> &'static str {
+        let reads = self.reads();
+        match () {
+            () if reads == 0 || self.unread * 100 > reads + self.writes => "unknown",
+            () if reads > self.ok => "no",
+            () => "yes",
+        }
+    }
+}
+
+/// A title present; `unread` is the running count of dispatches and draws nothing could be read of.
+pub(crate) fn tick(unread: u64) {
+    static LAST: Mutex<Option<(Instant, Totals)>> = Mutex::new(None);
+    let mut last = LAST.lock();
+    let now = Instant::now();
+    if last.is_some_and(|(at, _)| now.duration_since(at).as_secs() < 5) {
+        return;
+    }
+    let of = |n: &AtomicU64| n.load(Relaxed);
+    let total = Totals {
+        ok: of(&OK),
+        stale: of(&STALE),
+        clobbered: of(&CLOBBERED),
+        missing: of(&MISSING),
+        unrun: of(&UNRUN),
+        late: of(&LATE),
+        writes: of(&WRITES),
+        unread,
+    };
+    let w = total.since(last.map_or_else(Totals::default, |(_, t)| t));
+    *last = Some((now, total));
+    tracing::info!(
+        reads = w.reads(),
+        ok = w.ok,
+        stale = w.stale,
+        clobbered = w.clobbered,
+        missing = w.missing,
+        unrun = w.unrun,
+        late = w.late,
+        writes = w.writes,
+        unread = w.unread,
+        "skin verdict: {}",
+        w.answer()
+    );
+}
+
 pub(crate) fn record(list: usize, event: Event) {
     EVENTS.lock().get_or_insert_with(HashMap::new).entry(list).or_default().push(event);
 }
@@ -213,6 +296,18 @@ mod tests {
         assert_eq!(m.read(0x40, 1, 10), Verdict::Missing);
         assert!(m.write(0x40, live(0x80, 1, 12), [0; 8]));
         assert!(!m.write(0x40, live(0x80, 2, 20), [0; 8]));
+    }
+
+    #[test]
+    fn the_verdict_is_yes_only_when_every_judged_read_was_ok() {
+        let good = Totals { ok: 500, writes: 100, unread: 6, ..Totals::default() };
+        assert_eq!(good.answer(), "yes");
+        assert_eq!(Totals { missing: 1, ..good }.answer(), "no");
+        assert_eq!(Totals { stale: 1, ..good }.answer(), "no");
+        assert_eq!(Totals::default().answer(), "unknown", "nothing drawn is no evidence");
+        assert_eq!(Totals { unread: 7, ..good }.answer(), "unknown", "over 1 % unread");
+        let later = Totals { ok: 700, writes: 140, unrun: 3, ..good };
+        assert_eq!(later.since(Totals { unrun: 3, ..good }).answer(), "yes", "old failures stay in their window");
     }
 
     #[test]

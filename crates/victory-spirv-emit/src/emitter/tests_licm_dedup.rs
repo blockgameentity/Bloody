@@ -75,6 +75,10 @@ fn module(same: bool) -> (Vec<u8>, u32) {
 /// reads one id twice.
 fn hoisted(same: bool, dedup: &str) -> (usize, usize, bool) {
     let (spirv, helper) = module(same);
+    hoisted_from(spirv, helper, dedup)
+}
+
+fn hoisted_from(spirv: Vec<u8>, helper: u32, dedup: &str) -> (usize, usize, bool) {
     assert_eq!(validate(&spirv), None);
     // SAFETY: nextest runs each test in its own process.
     unsafe { std::env::set_var("VICTORY_LICM_DEDUP", dedup) };
@@ -101,4 +105,38 @@ fn switched_off_each_site_is_hoisted_on_its_own() {
 #[test]
 fn sites_of_different_values_stay_two_calls() {
     assert_eq!(hoisted(false, "1"), (2, 0, false));
+}
+
+/// `module(true)` with the constant 7 given the literal of the second call's result id.
+fn colliding() -> (Vec<u8>, u32) {
+    let (mut spirv, helper) = module(true);
+    let second = parse(&spirv)
+        .expect("parses")
+        .iter()
+        .filter(|i| i.op == Op::FunctionCall as u32)
+        .nth(1)
+        .expect("two calls")
+        .operands()[1];
+    // `OpConstant` of four words whose literal is 7.
+    let head = (4u32 << 16 | Op::Constant as u32).to_le_bytes();
+    let at = (20..spirv.len() - 12)
+        .step_by(4)
+        .find(|&k| spirv[k..k + 4] == head && spirv[k + 12..k + 16] == 7u32.to_le_bytes())
+        .expect("the constant");
+    spirv[at + 12..at + 16].copy_from_slice(&second.to_le_bytes());
+    (spirv, helper)
+}
+
+#[test]
+fn a_literal_equal_to_a_replaced_id_does_not_abandon_the_hoist() {
+    let (spirv, helper) = colliding();
+    assert_eq!(hoisted_from(spirv, helper, "1"), (1, 0, true));
+}
+
+#[test]
+fn the_old_rewrite_abandoned_the_round_on_it() {
+    let (spirv, helper) = colliding();
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_LICM_LITERALS", "0") };
+    assert_eq!(hoisted_from(spirv, helper, "1"), (0, 2, false));
 }

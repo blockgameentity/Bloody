@@ -47,6 +47,9 @@ pub(super) struct SimHooks {
 }
 
 impl Hooks for SimHooks {
+    fn image_write(&mut self, coord: [u32; 2], texel: [u32; 4]) {
+        super::wg_images::translated(coord, texel);
+    }
     fn storage(&mut self, _set: u32, _binding: u32) -> Option<Vec<u64>> {
         Some(self.block.clone())
     }

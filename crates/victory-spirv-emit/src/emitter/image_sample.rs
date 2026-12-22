@@ -273,6 +273,21 @@ impl<'a> Emitter<'a> {
         } else {
             None
         };
+        // A literal point S#: the console's one texel, under any host filter (`point_snap`).
+        self.pending_snap = if !mods.compare
+            && !mods.gather
+            && !mods.derivs
+            && !mods.bias
+            && !mods.clamp
+            && (mods.lod || mods.lod_zero)
+            && !heap
+            && (*dim & 7) != super::image_ext::DIM_CUBE
+            && matches!(img_dim, ImageDim::TwoD | ImageDim::TwoDArray)
+        {
+            self.point_snap(inst, *sampler, mods.offset)
+        } else {
+            None
+        };
         let lod = SampleLod { grad, explicit_lod, bias, min_lod, offset };
         let pick = if heap { None } else { self.sampler_index(b, inst, *sampler, dref.is_some()) };
         // Heap form under `VICTORY_SAMPLER_STATE`: this access's sampler is a sampler heap slot.
@@ -282,10 +297,19 @@ impl<'a> Emitter<'a> {
         // A comparison sampler may only read a depth image: anything else
         // (the stand-in, a colour format) takes the plain sampler and a
         // comparison made here.
-        let guard = match dref {
+        let mut guard = match dref {
             Some(_) => self.dref_guard(b, inst, *rsrc, *sampler),
             None => None,
         };
+        if let (Some(guard), Some(sampler)) = (guard.as_mut(), *sampler)
+            && !mods.derivs
+            && !mods.lod
+            && !mods.offset
+            && super::pcf::on()
+            && super::gather::fits(img_dim)
+        {
+            guard.pcf = self.sampler_is_point(b, inst, sampler);
+        }
         if pcf && let (Some(dref), Some(sampler)) = (gather_dref, *sampler) {
             let func = self.gather_compare_func(b, inst, Some(sampler));
             let point = self.sampler_is_point(b, inst, sampler);
@@ -345,6 +369,7 @@ impl<'a> Emitter<'a> {
 
         self.heap_leftover_sampler = None;
         self.pending_gather = None;
+        self.pending_snap = None;
         // The two aliases' arms met in one shared PCF tail (`pcf_share`): it stores the result.
         if split {
             return if self.pcf_took_arm() { Ok(()) } else { Err(unsupported(inst)) };
@@ -386,6 +411,13 @@ impl<'a> Emitter<'a> {
         };
         if let Some(g) = self.pending_gather.take() {
             return self.gather_with(b, binding.image, sampled, img_dim, coordinate, g);
+        }
+        let (mut coordinate, mut lod) = (coordinate, lod);
+        if let Some(snap) = self.pending_snap {
+            let explicit = lod.explicit_lod;
+            let (at, level) = self.snapped(b, binding.image, sampled, img_dim, coordinate, explicit, snap);
+            coordinate = at;
+            lod.explicit_lod = Some(level);
         }
         self.emit_sample_with(b, sampled, coordinate, lod, dref)
     }

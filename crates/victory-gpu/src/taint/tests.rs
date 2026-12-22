@@ -25,6 +25,7 @@ fn a_policy_skip_says_why_and_is_not_a_pending_compile() {
     b.set_pipeline(2, "8961485a51d21f55", Bound::Pending);
     assert_eq!(b.dropped(1).unwrap().1, Some("binary shaders off"));
     assert_eq!(b.dropped(2).unwrap().1, None);
+    assert!(b.policy_skipped(1) && !b.policy_skipped(2) && !b.policy_skipped(3), "only a policy skip never runs");
     b.count_drop("2506e7c55e535e91", Some("binary shaders off"));
     b.count_drop("8961485a51d21f55", None);
     let top: Vec<String> = b.top_drops(5).into_iter().map(|(k, _)| k).collect();

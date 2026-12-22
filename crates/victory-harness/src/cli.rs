@@ -206,6 +206,8 @@ pub struct Options {
     pub warm_auto: bool,
     /// `--ab-live` and its helpers: the sides and how they are warmed and loaded.
     pub ab: crate::ab_sides::AbOptions,
+    /// `--ab-variants` / `--ab-switches`: paired A/B inside one load (`inrun`).
+    pub inrun: crate::inrun::Flags,
     /// `--idle-probe 5,15,30`: read idle anonymous memory at these offsets after the midpoint.
     pub idle_probe: Vec<u64>,
     /// `--lit-threshold PCT`: lit HDR % that counts as a lit frame (time to first lit frame).
@@ -312,6 +314,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         warm_all_used: false,
         warm_auto: false,
         ab: crate::ab_sides::AbOptions::default(),
+        inrun: Default::default(),
         idle_probe: Vec::new(),
         lit_threshold: crate::lit_clock::DEFAULT_PCT,
         cold_cache: false,
@@ -481,6 +484,10 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
             "--warm-all-used" => options.warm_all_used = true,
             "--idle-probe" => options.idle_probe = crate::idle_probe::parse_offsets(&value("--idle-probe")?).map_err(anyhow::Error::msg)?,
             "--lit-threshold" => options.lit_threshold = value("--lit-threshold")?.trim().parse().context("--lit-threshold wants a percentage")?,
+            "--ab-variants" | "--ab-hashes" | "--ab-variant-block" | "--ab-switches" | "--ab-switch-block" | "--ab-switch-settle" | "--ab-from" => {
+                let text = value(&arg)?;
+                options.inrun.flag(&arg, &text)?;
+            }
             "--ab-live" => options.ab.sides = crate::ab_sides::parse_sides(&value("--ab-live")?)?,
             "--ab-skip-warm" => options.ab.skip_warm = true,
             "--ab-allow-cold" => options.ab.allow_cold = true,
@@ -538,7 +545,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                      [--dedup | --no-dedup] [--vram MiB | --no-vram] [--slots N] \
                      [--ram MiB] [--reserve-ram MiB] [--max-rss|--max-pss MiB] [--frozen-after SECONDS] [--period MS] \
                      [--skip-movie 1|all | --no-skip-movie] [--speed N] [--frame-step MS] [--window] [--trace-dt] \
-                     [--warm-from PATH|latest] [--warm-all-used] [--warm-auto] [--cold-cache] [--max-wall SECONDS] [--blocker-of DIR] [--rereport DIR] [--shader-times LOG|DIR [--sort work|translate|compile|graphics|queue] [--top N] [--json]] [--seed-data DIR] [--golden PNG] [--validate] [--vs DIR|latest] [--stop-on-world N] \
+                     [--warm-from PATH|latest] [--warm-all-used] [--warm-auto] [--cold-cache] [--max-wall SECONDS] [--blocker-of DIR] [--rereport DIR] [--shader-times LOG|DIR [--sort work|translate|compile|graphics|queue] [--top N] [--json]] [--ab-variants SIDES --ab-hashes H|@FILE [--ab-variant-block N]] [--ab-switches SIDES [--ab-switch-block N] [--ab-switch-settle N] [--ab-from S]] [--seed-data DIR] [--golden PNG] [--validate] [--vs DIR|latest] [--stop-on-world N] \
                      [--bisect GOOD [--bisect-bad REV] | --bisect-gpu | --bisect-blank | --bisect-hidden default|VAR=v;... | --bisect-world] \
                      -- COMMAND [ARGS...]"
                 );
@@ -567,6 +574,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
     if modes > 0 && (options.repeat.is_some() || options.trials.is_some()) {
         anyhow::bail!("bisection runs one command at a time, not --repeat or --trials");
     }
+    options.inrun.check(options.ab.sides.is_empty())?;
     if options.golden.is_some() && options.screenshot.is_none() {
         options.screenshot = Some("last".to_owned());
     }

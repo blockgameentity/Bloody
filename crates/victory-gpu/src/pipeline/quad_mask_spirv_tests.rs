@@ -46,7 +46,7 @@ fn valid(spirv: &[u8]) {
 fn a_module_without_frag_coord_gets_one_and_a_kill() {
     let plain = pixel(false, false);
     valid(&plain);
-    let m = masked(&plain, 0b0101).expect("a module").expect("rewritten");
+    let m = masked(&plain, 0b0101, false).expect("a module").expect("rewritten");
     valid(&m);
     let t = text(&m);
     assert!(t.contains("BuiltIn FragCoord"), "{t}");
@@ -62,7 +62,7 @@ fn a_module_without_frag_coord_gets_one_and_a_kill() {
 fn an_existing_frag_coord_is_reused() {
     let plain = pixel(true, false);
     valid(&plain);
-    let m = masked(&plain, 0b0011).expect("a module").expect("rewritten");
+    let m = masked(&plain, 0b0011, false).expect("a module").expect("rewritten");
     valid(&m);
     let t = text(&m);
     assert_eq!(t.matches("BuiltIn FragCoord").count(), 1, "{t}");
@@ -74,7 +74,7 @@ fn early_fragment_tests_are_dropped() {
     let plain = pixel(false, true);
     valid(&plain);
     assert!(text(&plain).contains("EarlyFragmentTests"));
-    let m = masked(&plain, 0b1010).unwrap().unwrap();
+    let m = masked(&plain, 0b1010, false).unwrap().unwrap();
     valid(&m);
     assert!(!text(&m).contains("EarlyFragmentTests"), "{}", text(&m));
 }
@@ -85,16 +85,16 @@ fn only_fragment_modules_are_rewritten() {
         b.return_void();
         b.end_function(f);
     });
-    assert_eq!(masked(&vertex, 1), Ok(None));
-    assert!(masked(&[1, 2, 3], 1).is_err());
-    assert!(masked(&[0u8; 24], 1).is_err());
+    assert_eq!(masked(&vertex, 1, false), Ok(None));
+    assert!(masked(&[1, 2, 3], 1, false).is_err());
+    assert!(masked(&[0u8; 24], 1, false).is_err());
 }
 
 #[test]
 fn the_variant_is_deterministic_and_per_mask() {
     let plain = pixel(false, false);
-    assert_eq!(masked(&plain, 0b0110), masked(&plain, 0b0110));
-    assert_ne!(masked(&plain, 0b0110), masked(&plain, 0b1001));
+    assert_eq!(masked(&plain, 0b0110, false), masked(&plain, 0b0110, false));
+    assert_ne!(masked(&plain, 0b0110, false), masked(&plain, 0b1001, false));
 }
 
 /// The test the spliced code makes, on the CPU: pixel `(x, y)` is kept when bit
@@ -139,7 +139,7 @@ fn real_cache_entries_rewrite_and_validate() {
             continue;
         };
         for pixels in [0b0101u8, 0b1010] {
-            match masked(&cached.spirv, pixels) {
+            match masked(&cached.spirv, pixels, false) {
                 Ok(Some(m)) => {
                     valid(&m);
                     fragments += 1;
@@ -150,4 +150,18 @@ fn real_cache_entries_rewrite_and_validate() {
         }
     }
     println!("{fragments} fragment rewrites validated, {other} non-fragment modules left alone");
+}
+
+/// Demoting keeps the quad's derivatives: no `OpKill`, the capability and extension declared, and
+/// the branch rejoins the program.
+#[test]
+fn the_demoting_variant_validates_and_never_kills() {
+    for frag_coord in [false, true] {
+        let m = masked(&pixel(frag_coord, true), 0b0110, true).unwrap().unwrap();
+        valid(&m);
+        let t = text(&m);
+        assert!(t.contains("OpDemoteToHelperInvocation"), "{t}");
+        assert!(t.contains("SPV_EXT_demote_to_helper_invocation"), "{t}");
+        assert!(!t.contains("OpKill"), "{t}");
+    }
 }

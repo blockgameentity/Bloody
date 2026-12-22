@@ -125,6 +125,8 @@ fn stats(w: &[u32]) -> String {
 }
 
 fn main() {
+    // Proof of which build a census came from.
+    eprintln!("translator {}", victory_shaders::fast_cache::TRANSLATOR_HASH);
     let mut args = std::env::args().skip(1);
     let data = std::fs::read(args.next().expect("archive")).expect("read");
     let only: Vec<String> = args.collect();

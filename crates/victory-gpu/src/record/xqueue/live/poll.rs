@@ -69,6 +69,7 @@ impl<P: Send + 'static> Live<P> {
             let age = now.saturating_duration_since(since);
             MAX_HOLD_US.fetch_max(age.as_micros() as u64, Relaxed);
             match cur {
+                Some(c) if c >= v && self.precise && labels::unattributed(f) => {}
                 Some(c) if c >= v => {
                     if st.model.cpu_reached(f, c) > 0 {
                         POLL_RESOLVED.fetch_add(1, Relaxed);

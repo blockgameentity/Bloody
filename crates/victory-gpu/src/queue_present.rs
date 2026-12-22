@@ -31,6 +31,7 @@ pub(crate) fn present_frame(this: This, frame: u64, shown: Option<usize>) {
         {
             crate::isolator::on_present();
             crate::skin_alloc::on_present();
+            crate::ab::presented(frame);
             crate::queue_timeline::presented(frame);
             let queue = this as usize;
             shared.xq().run_after(queue, move |_| {
@@ -47,14 +48,21 @@ pub(crate) fn present_frame(this: This, frame: u64, shown: Option<usize>) {
             }
             crate::isolator::on_present();
             crate::skin_alloc::on_present();
+            crate::ab::presented(frame);
             crate::queue_timeline::presented(frame);
             tail(frame, shown);
         }
     }
+    // Last: the one place `VICTORY_FREE_HOOKS` flips, between the title's frames.
+    crate::free_hooks::on_present();
 }
 
 /// The part of a present that reads the finished frame.
 fn tail(frame: u64, shown: Option<usize>) {
+    // Nothing was drawn (`VICTORY_FREE_HOOKS`): nothing to dump, capture or show, and no GPU work for it.
+    if crate::free_hooks::free_now() {
+        return;
+    }
     {
         let _span = crate::critspan::PRESENT_FRAME_DUMP.span();
         crate::frame_dump::on_present(frame, shown);

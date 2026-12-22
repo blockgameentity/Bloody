@@ -468,6 +468,7 @@ impl Emitter<'_> {
         let shift = b.constant_u64(32);
         let hi64 = b.shift_left(u64_, hi64, shift);
         let dev_addr = b.bitwise_or(u64_, lo64, hi64);
+        let dev_addr = self.title_address(b, dev_addr);
         let untagged = self.untagged_base(b, slot, table_off, table_u64);
         let raw = b.select(u64_, fallback, untagged, zero64);
         let addr = b.select(u64_, is_view, dev_addr, raw);

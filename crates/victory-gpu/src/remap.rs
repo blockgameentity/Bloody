@@ -25,8 +25,11 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
 
+#[path = "remap_free.rs"]
+mod free_thread;
 #[path = "remap_group.rs"]
 mod group;
+pub(crate) use free_thread::fields as free_fields;
 
 /// Submissions a retired thing outlives the last one issued when it was
 /// retired: lists recorded before a remap may sit through bursts of compute or
@@ -147,6 +150,9 @@ enum Deferred {
     /// table without it is published and every submission that could have
     /// observed the old table has completed.
     Unlisted(Box<dyn UnlistSend>),
+    /// Due, and another owner holds the memory: dropping this frees nothing, and the caller drops it at once so
+    /// that a later retirement of the same memory does not count it as an owner still (`remap_free`).
+    Shared(Box<dyn UnlistSend>),
 }
 
 /// One retired thing: the `(graphics, compute)` values it waits for, the bytes
@@ -303,6 +309,13 @@ impl Gone {
         finish(self.0);
     }
 
+    /// [`Self::free`] off this thread (`VICTORY_RETIRE_FREE_THREAD`), for the submission path.
+    pub(crate) fn free_later(self) {
+        let (shared, rest): (Vec<Entry>, Vec<Entry>) = self.0.into_iter().partition(|e| matches!(e.thing, Deferred::Shared(_)));
+        finish(shared);
+        free_thread::free_later(rest);
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.0.len()
@@ -366,9 +379,14 @@ fn take_due(graphics_done: u64, compute_done: u64, published: bool) -> Vec<Entry
                         kept.push(e);
                     } else {
                         // Shared with another live owner; nothing left the guard table.
-                        e.thing = Deferred::Unlisted(u);
+                        e.thing = Deferred::Shared(u);
                         due.push(e);
                     }
+                }
+                // Only made for `due`, never kept.
+                Deferred::Shared(u) => {
+                    e.thing = Deferred::Shared(u);
+                    due.push(e);
                 }
                 Deferred::Unlisted(u) => {
                     e.thing = Deferred::Unlisted(u);
@@ -388,6 +406,7 @@ fn take_due(graphics_done: u64, compute_done: u64, published: bool) -> Vec<Entry
 
 /// Frees every retired thing now: the device is idle or going away.
 pub fn release_all() {
+    free_thread::drain();
     let all: Vec<Entry> = std::mem::take(&mut *RETIRED.lock());
     finish(all);
 }
@@ -409,186 +428,5 @@ pub fn counts() -> (u64, u64, u64) {
 
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-
-    struct Flag(Arc<AtomicBool>);
-    impl Drop for Flag {
-        fn drop(&mut self) {
-            self.0.store(true, Relaxed);
-        }
-    }
-
-    /// A retired thing outlives the submissions in flight when it was
-    /// retired, and goes once the queue is past them.
-    #[test]
-    fn a_retired_thing_waits_for_the_queue() {
-        let _serial = crate::test_serial::lock();
-        reset_for_test();
-        note_issued(100);
-        let dropped_a = Arc::new(AtomicBool::new(false));
-        let dropped_b = Arc::new(AtomicBool::new(false));
-        retire(Box::new(Flag(Arc::clone(&dropped_a))));
-        note_issued(150);
-        retire(Box::new(Flag(Arc::clone(&dropped_b))));
-        release(100 + MARGIN - 1);
-        assert!(!dropped_a.load(Relaxed), "a still in flight");
-        assert!(!dropped_b.load(Relaxed), "b still in flight");
-        release(100 + MARGIN);
-        assert!(dropped_a.load(Relaxed), "a released");
-        assert!(!dropped_b.load(Relaxed), "b waits for its own margin");
-        release(150 + MARGIN);
-        assert!(dropped_b.load(Relaxed), "b released");
-    }
-
-    /// What the issue path now does (`VICTORY_ISSUE_UNLOCKED`): the same things are due as with
-    /// `release_when`, nothing is dropped until `free`, and the counters read the same afterwards.
-    #[test]
-    fn taking_the_due_things_frees_nothing_until_free_and_frees_what_release_would() {
-        let _serial = crate::test_serial::lock();
-        let scenario = |take: bool| {
-            reset_for_test();
-            note_issued(100);
-            let flags: Vec<Arc<AtomicBool>> = (0..3).map(|_| Arc::new(AtomicBool::new(false))).collect();
-            retire(Box::new(Flag(Arc::clone(&flags[0]))));
-            retire(Box::new(Flag(Arc::clone(&flags[1]))));
-            note_issued(500);
-            retire(Box::new(Flag(Arc::clone(&flags[2]))));
-            let before = counts().2;
-            // The queue is past the first two (issued 100 + margin) but not the third (500 + margin).
-            let past = 100 + MARGIN;
-            if take {
-                let gone = Gone(take_due(past, u64::MAX, true));
-                assert_eq!(gone.len(), 2);
-                assert!(flags.iter().all(|f| !f.load(Relaxed)), "nothing is dropped while the caller holds its locks");
-                assert_eq!(counts().2, before, "and nothing is counted as released yet");
-                gone.free();
-            } else {
-                release_when(past, u64::MAX, true);
-            }
-            (flags.iter().map(|f| f.load(Relaxed)).collect::<Vec<_>>(), counts().2 - before, deferred())
-        };
-        let old = scenario(false);
-        let new = scenario(true);
-        assert_eq!(old, new);
-        assert_eq!(new.0, [true, true, false]);
-        assert_eq!(new.1, 2);
-    }
-
-    /// A test double for an import: logs `unlist` and `free` in order.
-    struct Import {
-        log: Arc<Mutex<Vec<&'static str>>>,
-        frees: Arc<AtomicU64>,
-        shared: bool,
-    }
-    impl Unlist for Import {
-        fn unlist(&self) -> bool {
-            if self.shared {
-                return false;
-            }
-            self.log.lock().push("unlist");
-            true
-        }
-    }
-    impl Drop for Import {
-        fn drop(&mut self) {
-            self.log.lock().push("free");
-            self.frees.fetch_add(1, Relaxed);
-        }
-    }
-
-    fn import(log: &Arc<Mutex<Vec<&'static str>>>, frees: &Arc<AtomicU64>) -> Import {
-        Import { log: Arc::clone(log), frees: Arc::clone(frees), shared: false }
-    }
-
-    /// (a) The range stays listed while pre-retirement work is in flight, then
-    /// leaves the table before the memory is freed on a subsequent published release.
-    #[test]
-    fn the_range_leaves_the_table_after_in_flight_work_and_before_free() {
-        let _serial = crate::test_serial::lock();
-        reset_for_test();
-        let (log, frees) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
-        retire_unlisted(import(&log, &frees), 4096);
-        assert!(log.lock().is_empty(), "stays listed at retire while in-flight work may name it");
-        assert_eq!(deferred().0, 4096);
-        release_when(u64::MAX, u64::MAX, true);
-        assert_eq!(*log.lock(), ["unlist"], "unlisted once pre-retirement work completes, not freed yet");
-        assert_eq!(deferred().0, 4096);
-        release_when(u64::MAX, u64::MAX, true);
-        assert_eq!(*log.lock(), ["unlist", "free"]);
-        assert_eq!(deferred().0, 0);
-        assert_eq!(deferred().1, 4096, "peak kept");
-    }
-
-    /// (b) Unlist waits for both pre-retirement timelines; free then waits for
-    /// the published table and any post-unlist timelines.
-    #[test]
-    fn a_free_waits_for_both_timelines_and_the_published_table() {
-        let _serial = crate::test_serial::lock();
-        reset_for_test();
-        let (log, frees) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
-        note_issued(10);
-        note_compute_issued(7);
-        retire_unlisted(import(&log, &frees), 1);
-        release_when(10 + MARGIN - 1, 7, true);
-        assert!(log.lock().is_empty(), "graphics lane not past retire margin");
-        release_when(10 + MARGIN, 6, true);
-        assert!(log.lock().is_empty(), "compute lane not past retire value");
-        // Pre-retirement work is now done: unlist happens here, even before publish.
-        note_issued(10 + MARGIN + 5);
-        note_compute_issued(9);
-        release_when(10 + MARGIN, 7, true);
-        assert_eq!(*log.lock(), ["unlist"]);
-        assert_eq!(frees.load(Relaxed), 0, "must wait for publish + post-unlist drain");
-        // Post-unlist: must wait for both the new issued timelines and published == true.
-        release_when(10 + MARGIN + 4, 9, true);
-        assert_eq!(frees.load(Relaxed), 0, "graphics lane not past post-unlist submission");
-        release_when(10 + MARGIN + 5, 8, true);
-        assert_eq!(frees.load(Relaxed), 0, "compute lane not past post-unlist submission");
-        release_when(10 + MARGIN + 5, 9, false);
-        assert_eq!(frees.load(Relaxed), 0, "table still admits the range");
-        release_when(10 + MARGIN + 5, 9, true);
-        assert_eq!(frees.load(Relaxed), 1);
-        assert_eq!(*log.lock(), ["unlist", "free"]);
-    }
-
-    /// (c) Releasing again frees nothing twice; a shared owner skips unlist and drops once due.
-    #[test]
-    fn no_double_free_and_shared_owner_skips_unlist() {
-        let _serial = crate::test_serial::lock();
-        reset_for_test();
-        let (log, frees) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
-        retire_unlisted(import(&log, &frees), 1);
-        release_when(u64::MAX, u64::MAX, true);
-        release_when(u64::MAX, u64::MAX, true);
-        release_when(u64::MAX, u64::MAX, true);
-        release_all();
-        assert_eq!(frees.load(Relaxed), 1);
-
-        let (slog, sfrees) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
-        retire_unlisted(Import { log: Arc::clone(&slog), frees: Arc::clone(&sfrees), shared: true }, 16);
-        release_when(u64::MAX, u64::MAX, false);
-        assert_eq!(*slog.lock(), ["free"], "shared owner drops immediately without waiting for publish");
-        assert_eq!(sfrees.load(Relaxed), 1);
-        assert_eq!(deferred().0, 0);
-    }
-
-    /// (d) Shutdown frees everything, due or not.
-    #[test]
-    fn shutdown_frees_everything() {
-        let _serial = crate::test_serial::lock();
-        reset_for_test();
-        let (log, frees) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
-        note_issued(1_000);
-        for _ in 0..3 {
-            retire_unlisted(import(&log, &frees), 8);
-        }
-        release_when(0, 0, false);
-        assert_eq!(frees.load(Relaxed), 0);
-        release_all();
-        assert_eq!(frees.load(Relaxed), 3);
-        assert_eq!(deferred(), (0, 24, 0));
-    }
-}
+#[path = "remap_tests.rs"]
+mod tests;

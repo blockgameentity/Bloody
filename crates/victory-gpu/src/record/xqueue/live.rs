@@ -265,6 +265,8 @@ impl<P: Send + 'static> Live<P> {
     /// `Wait`, the fence holding `cpu` now.
     pub fn wait(&'static self, queue: QueueId, fence: FenceId, value: u64, cpu: u64) {
         let mut st = self.st();
+        // A label's writer that is not recorded yet: hold, `label_written` or the next poll ends it.
+        let cpu = if self.precise && self.holds && labels::unattributed(fence) { 0 } else { cpu };
         if st.model.wait(queue, fence, value, cpu, self.holds) {
             st.since.entry(queue).or_insert_with(Instant::now);
         }
@@ -354,7 +356,7 @@ impl<P: Send + 'static> Live<P> {
 }
 
 use release::{picked_up, released_now};
-pub use labels::{label_join_on, label_wait_on};
+pub use labels::{Publishing, label_join_on, label_wait_on};
 pub use present::present_defer_on;
 
 /// What a submission retired now must see [`passed`] before it is freed (0 =

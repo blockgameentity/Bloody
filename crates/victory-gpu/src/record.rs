@@ -223,7 +223,7 @@ impl Recorder {
         // A device without mesh shaders or half-rate-or-better f16 gets the compute mesh form and the
         // f32 lowering (VICTORY_MESH_FALLBACK=compute / VICTORY_F16=f32 force them on any device).
         if !device.extensions.mesh_shader {
-            victory_shader::emit::set_mesh_fallback_forced(true);
+            crate::mesh_fallback::force();
         }
         if !device.extensions.shader_float16 {
             victory_shader::emit::set_f16_f32_forced(true);
@@ -231,6 +231,7 @@ impl Recorder {
         victory_shader::emit::set_robustness(clamps.null_descriptor, clamps.buffer_access);
         // POPS programs are made with the fragment shader interlock where the device has it (`interlock.unsupported` otherwise).
         crate::interlock_counters::init(device.extensions.fragment_shader_interlock);
+        crate::pipeline::quad_mask::init(device.extensions.demote_to_helper);
         // The denormal execution modes this device takes (`VK_KHR_shader_float_controls`): stated
         // before the host wave, which background translation waits for.
         let float_controls = victory_vulkan::device::float_controls::query(device.instance(), device.physical());

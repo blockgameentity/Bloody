@@ -3506,6 +3506,23 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// What [`crate::list::map_readback`] asks of a resource before copying it back.
+pub(crate) fn shape(this: This) -> Option<crate::list::map_readback::Shape> {
+    if this.is_null() {
+        return None;
+    }
+    let d = &resource(this).desc;
+    Some(crate::list::map_readback::Shape {
+        dimension: d.dimension,
+        width: d.width,
+        height: d.height,
+        layers: d.depth_or_array_size,
+        mips: d.mip_levels,
+        samples: d.sample_count,
+        format: d.format,
+    })
+}
+
 /// Whether resource `this` lies in memory the title mapped itself (made at
 /// an address): the only resource memory that can be unmapped while the
 /// resource lives. A committed resource's memory and a heap's are ours,
@@ -3821,6 +3838,9 @@ extern "win64" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mu
     // (`target::refresh_mapped`), since no call says when the title writes it.
     if resource(this).desc.dimension != BUFFER {
         crate::target::note_mapped(this as usize);
+        if let Some(shape) = shape(this) {
+            crate::list::map_readback::note_map(this, shape);
+        }
     }
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.

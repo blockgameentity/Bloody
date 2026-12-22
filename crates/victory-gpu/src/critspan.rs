@@ -122,6 +122,8 @@ fams! {
     WAIT_TILE_READBACK = "wait.tile_readback";
     // Locks not behind a `LockStat`.
     LOCK_RECORDER = "lock.recorder";
+    /// A thread running a list's deferred calls itself, or waiting for their worker (`list::defer`).
+    WAIT_DEFER = "wait.defer_drain";
 }
 
 #[cfg(test)]

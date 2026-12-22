@@ -399,12 +399,19 @@ fn measure_offsets(streams: &[victory_vulkan::stream::Stream], now: u32) {
 }
 
 fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
+    victory_core::ab::live::latch();
     let _budget = crate::counters::time(crate::counters::Stage::Submit);
     let enter_us = crate::queue_timeline::on().then(crate::queue_timeline::unix_us);
     let between_us = enter_us.map_or(0, crate::queue_timeline::between);
     let _exit = crate::queue_timeline::ExitMark(enter_us);
     let mut head = crate::queue_timeline::HeadClock::new(enter_us);
     if lists.is_empty() {
+        return;
+    }
+    crate::free_hooks::note_submit(lists.len());
+    // `VICTORY_FREE_HOOKS`: in its window a submission carries the waits and label writes only.
+    if crate::free_hooks::free_now() {
+        crate::free_hooks::submit(queue_id, queue_kind, lists, enter_us, between_us);
         return;
     }
     // Every root table the lists noted for a deferred stamp (`VICTORY_STAMP_DEFER`) is stamped before the submission
@@ -470,7 +477,8 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
         .iter()
         .map(|&list| crate::pipeline::draw_state::take_null_binds(list))
         .collect();
-    let streams = prepare::inject(streams, lists, nulls);
+    let mut streams = prepare::inject(streams, lists, nulls);
+    crate::list::map_readback::append(&mut streams);
     drop(inject_span);
     head.lap(2);
     let plan_span = crate::critspan::SUBMIT_PLAN.span();

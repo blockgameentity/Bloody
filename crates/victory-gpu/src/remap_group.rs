@@ -65,7 +65,7 @@ pub(super) fn plan(retired: &[Entry], due: impl Fn(&Entry) -> bool) -> HashMap<u
         let (u, pending) = match &e.thing {
             Deferred::PendingUnlist(u) => (u, true),
             Deferred::Unlisted(u) => (u, false),
-            Deferred::Plain(_) => continue,
+            Deferred::Plain(_) | Deferred::Shared(_) => continue,
         };
         let (id, _) = u.owners();
         if id == 0 {

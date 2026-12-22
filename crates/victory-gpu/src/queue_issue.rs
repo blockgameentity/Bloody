@@ -227,7 +227,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     drop(_submitting);
     if let Some(gone) = retired_gone {
         let _span = crate::critspan::ISSUE_FREE_RETIRED.span();
-        gone.free();
+        gone.free_later();
     }
     drop(release);
     let _writes = crate::critspan::ISSUE_WRITES.span();
@@ -236,6 +236,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     // The title sees them in memory then too, or, with fences told after the GPU
     // (`VICTORY_FENCE_ASYNC`), when the card has passed this submission: it recycles memory by them.
     let later = issued_at.filter(|_| !writes.is_empty() && crate::fence_async::wanted());
+    let _publishing = (!writes.is_empty()).then(crate::record::xqueue::Publishing::begin);
     if let Some(value) = later {
         crate::fence_async::note_in_flight(&writes);
         crate::fence_async::write_after(if is_compute { [0, value] } else { [value, 0] }, writes.clone());
