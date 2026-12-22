@@ -67,6 +67,16 @@ pub(super) fn reads_of(inst: &Inst) -> Vec<Reg> {
     regs
 }
 
+/// The address VGPRs of an image instruction.
+pub(super) fn address(inst: &Inst) -> Option<Vec<u8>> {
+    let Fields::Image { addr, .. } = &inst.fields else { return None };
+    let vgpr = |r| match r {
+        Reg::V(v) => Some(v),
+        _ => None,
+    };
+    Some(addr.iter().flat_map(regs_of).filter_map(vgpr).collect())
+}
+
 /// Checks 1 to 3, the ray and t min registers; the walk's blocks.
 pub(super) fn check_site(site: &Site, p: &Program) -> Result<Vec<bool>, String> {
     let e = block_at(p, site.entry).ok_or_else(|| "entry: no single block at E".to_string())?;
@@ -126,17 +136,9 @@ pub(super) fn check_site(site: &Site, p: &Program) -> Result<Vec<bool>, String> 
         return Err(format!("node tests: not exactly the listed ones in the walk, as {name}"));
     }
     let test = tests.iter().find(|t| t.machine.offset == site.test).expect("found above");
-    let Fields::Image { addr, .. } = &test.fields else {
+    let Some(regs) = address(test) else {
         return Err("node tests: not an image instruction".into());
     };
-    let regs: Vec<u8> = addr
-        .iter()
-        .flat_map(regs_of)
-        .filter_map(|r| match r {
-            Reg::V(v) => Some(v),
-            _ => None,
-        })
-        .collect();
     if regs.len() != node_dwords + 10 || regs[node_dwords..node_dwords + 7] != site.ray {
         return Err("ray: the node test names other registers than the listed ones".into());
     }
