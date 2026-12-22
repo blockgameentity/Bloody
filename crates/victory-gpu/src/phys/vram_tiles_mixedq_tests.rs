@@ -214,3 +214,18 @@ fn the_quarantine_never_makes_the_fallbacks_of_a_view_more_and_covers_every_peri
         assert!(on.fallbacks <= off.fallbacks && on.promoted <= off.promoted, "period {period}");
     }
 }
+
+#[test]
+fn repeat_only_remembers_the_first_fallback_and_holds_from_the_second() {
+    let mut slot = Seen { hash: 0, last: 0, repeats: 0, until: 0 };
+    assert_eq!(book(&mut slot, 7, 100, 600, 19_200, None, true), (None, None));
+    assert_eq!((slot.hash, slot.last, slot.until), (7, 100, 0), "remembered, nothing held");
+    let (prev, until) = book(&mut slot, 7, 400, 600, 19_200, None, true);
+    assert_eq!(prev.map(|p| p.last), Some(100));
+    assert!(until.is_some_and(|u| u >= 400 + 1200), "a repeat is held, doubled: {until:?}");
+    // Another view in the slot is a first sighting again (a collision forgets: the old behaviour for it, never a longer hold).
+    assert_eq!(book(&mut slot, 9, 500, 600, 19_200, None, true), (None, None));
+    // Without the switch the first fallback is held, as before, and never shorter than its cause.
+    let (prev, until) = book(&mut slot, 11, 100, 600, 19_200, Some(5000), false);
+    assert_eq!((prev, until), (None, Some(5000)));
+}
