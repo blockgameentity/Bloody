@@ -144,6 +144,9 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
     - `VICTORY_LDS_BARRIER_UNIFORM`.
     - `VICTORY_INTERP_F16`: `v_interp_p2_f16` writes an f16 into op_sel[3]'s half.
     - `VICTORY_CVT_RPI`: round half up.
+    - `VICTORY_PACK2_CHANNELS` (2026-12-22, CPU-proved only): the high halves of a packed 16-bit parameter row travel in their own
+      `Location` 0..=6, which pixel *inputs* and vertex *outputs* now use (colour outputs keep theirs). 1,169 pixel programs (ped, vehicle,
+      particle, glass families) read a wrong value before. `docs/status/pack2-row2-2026-12-22.md`.
     - `VICTORY_SAMPLE_C_PCF`: z-compare of `image_sample_c*` when `SAMPLER_STATE` is off; it used to return raw depth.
     - `VICTORY_GATHER_LEVEL`, `VICTORY_CS_SAMPLE_GRAD`, `VICTORY_A16_BIAS`, `VICTORY_CUBE_FACE_COORD`.
     - `VICTORY_INTERLOCK`: fragment shader interlock for the 10 POPS programs, found by `DB_SHADER_CONTROL` bit 16.
