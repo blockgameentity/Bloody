@@ -8,14 +8,15 @@
 //! the committed status test, address arithmetic and the listed loads; a listed field
 //! load's unknown bits must be dropped by each use.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::body::{Range, constant};
+use super::first_lane;
 use super::lanes::{Conditions, per_lane};
 use super::types::{Field, Site};
 use super::walk::{block_at, inst_at, old_reads, reads_of, regs_of, status_test};
 use crate::gfx10::{Fields, Operand};
-use crate::ir::{self, EXEC, Inst, Program, Reg};
+use crate::ir::{self, EXEC, Inst, Program, Reg, Value};
 use crate::structure::Bool;
 
 /// One site with its walk blocks and body.
@@ -28,6 +29,19 @@ pub(super) struct Cut<'a> {
 impl Cut<'_> {
     fn in_body(&self, b: usize, i: usize) -> bool {
         self.body.as_ref().is_some_and(|r| r.contains(b, i))
+    }
+
+    /// What the walk's code outside its body defines: what the query takes away.
+    fn replaced_values(&self, p: &Program) -> HashSet<Value> {
+        let mut values = HashSet::new();
+        for (b, block) in p.blocks.iter().enumerate().filter(|(b, _)| self.walk[*b]) {
+            if !self.body.as_ref().is_some_and(|r| r.phis(b)) {
+                values.extend(block.phis.iter().map(|ph| ph.value));
+            }
+            let insts = block.insts.iter().enumerate().filter(|(i, _)| !self.in_body(b, *i));
+            values.extend(insts.flat_map(|(_, inst)| inst.writes.iter().map(|w| w.1)));
+        }
+        values
     }
 }
 
@@ -69,6 +83,8 @@ struct Flow<'a> {
     /// No kept instruction reads LDS: what kept code writes there (a walk stack's first
     /// entry) is dead.
     lds_write_only: bool,
+    /// The `v_readfirstlane_b32`s that read a lane of EXEC ([`first_lane`]).
+    first: HashSet<(usize, usize)>,
     /// The VGPRs any walk writes.
     walk_vgprs: BTreeSet<Reg>,
 }
@@ -88,6 +104,12 @@ fn lane_bits(inst: &Inst) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether `inst` runs only in the lanes of EXEC.
+fn masked(inst: &Inst) -> bool {
+    !matches!(inst.fields, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. })
+        && !matches!(inst.name(), "v_readlane_b32" | "v_writelane_b32" | "v_readfirstlane_b32")
 }
 
 /// Whether `inst` reads other lanes' registers than its own.
@@ -128,7 +150,7 @@ impl Flow<'_> {
         // What a body's conditions said of this walk's values is gone with them.
         for t in state.values_mut() {
             for lanes in t.values_mut() {
-                *lanes = self.lanes.without_walks(*lanes);
+                *lanes = self.lanes.without(*lanes, Some(k));
             }
         }
         let site = self.cuts[k].site;
@@ -166,13 +188,55 @@ impl Flow<'_> {
         }
     }
 
+    /// Where a body starts: its query has written every candidate register for the lanes
+    /// that run it, whatever those registers held for them before.
+    fn candidates_written(&mut self, state: &mut State, b: usize, i: usize) {
+        let cuts = self.cuts;
+        let Some(k) = cuts.iter().position(|c| c.body.as_ref().is_some_and(|r| r.c == (b, i))) else { return };
+        let Some(body) = &cuts[k].site.body else { return };
+        // EXEC as the body begins (not known where the block sets it before reading it).
+        let insts = &self.p.blocks[b].insts[i..];
+        let first = insts.iter().find(|i| i.read(Reg::S(EXEC)).is_some() || i.write(Reg::S(EXEC)).is_some());
+        let Some(lanes) = first.and_then(|i| self.lanes.exec(i)) else { return };
+        for &(r, m) in body.candidates {
+            let r = Reg::V(r);
+            let mut t = state.remove(&r).unwrap_or_default();
+            self.end(&mut t, lanes);
+            // The candidates are lanes of those that entered the walk.
+            let ran = self.lanes.and(lanes, self.entry[k].0);
+            self.add(&mut t, Kind::Candidate(k), ran);
+            if m.pointer() {
+                self.add(&mut t, Kind::Address, ran);
+            }
+            state.insert(r, t);
+        }
+    }
+
     fn step(&mut self, state: &mut State, b: usize, i: usize, inst: &Inst, check: bool) -> Result<(), String> {
         if let Some(k) = self.replaced(b, i) {
             self.walk_step(state, k, inst);
             return Ok(());
         }
-        let guard = self.lanes.guard(b, i);
+        self.candidates_written(state, b, i);
+        // The lanes that may run it, and those that surely do. A mask made from a walk's
+        // values (a candidate body's) is one unknown set of lanes for as long as no walk
+        // code runs, which is when `walk_step` forgets it.
+        let (guard, sure) = match masked(inst).then(|| self.lanes.exec(inst)) {
+            None => (Bool::TRUE, Bool::TRUE),
+            Some(None) => (Bool::TRUE, Bool::FALSE),
+            Some(Some(m)) => (m, m),
+        };
         let body = self.cuts.iter().position(|c| c.in_body(b, i));
+        let guard = match self.first.contains(&(b, i)).then(|| self.lanes.exec(inst)) {
+            Some(Some(m)) => m,
+            _ => guard,
+        };
+        // A body runs candidates of lanes that entered its walk and no others. (The walk's
+        // own masks say so round its loop, which the query replaces.)
+        let guard = match body {
+            Some(k) => self.lanes.and(guard, self.entry[k].0),
+            None => guard,
+        };
         let at = inst.machine.offset;
         let listed = self.listed.get(&at).copied();
         let alu = matches!(inst.fields, Fields::Sop { .. } | Fields::Valu(_));
@@ -238,7 +302,7 @@ impl Flow<'_> {
                 Taint::new()
             };
             if per_lane(r) && !keeps.contains(&r) {
-                self.end(&mut t, guard);
+                self.end(&mut t, sure);
             }
             let own = per_lane(r) || lane_bits(inst);
             let wave = |c: Bool| if own || c == Bool::FALSE { c } else { Bool::TRUE };
@@ -311,30 +375,30 @@ impl Flow<'_> {
         Err("lane conditions do not settle".into())
     }
 
-    /// The lanes that enter `c`'s walk at block `e`: EXEC on each way in from outside it.
-    fn entering(&mut self, c: &Cut, e: usize) -> (Bool, bool) {
+    /// The lanes that enter walk `k` at block `e`: EXEC on each way in from outside it. They
+    /// are exactly known where the ways in bring one mask that says nothing of the walk.
+    fn entering(&mut self, k: usize, c: &Cut, e: usize) -> (Bool, bool) {
         let p = self.p;
         let block = &p.blocks[e];
-        let exec = |f: &mut Self, v| f.lanes.st.masks.get(&v).copied();
-        let mut lanes = Bool::FALSE;
-        let mut exact = true;
-        match block.phis.iter().find(|ph| ph.reg == Reg::S(EXEC)) {
+        let masks: Vec<Option<Bool>> = match block.phis.iter().find(|ph| ph.reg == Reg::S(EXEC)) {
             Some(ph) => {
-                for (&q, &v) in block.preds.iter().zip(&ph.args).filter(|(q, _)| !c.walk[**q]) {
-                    let m = exec(self, v);
-                    exact &= m.is_some();
-                    let m = self.lanes.carry(m.unwrap_or(Bool::TRUE), q, e);
-                    lanes = self.lanes.or(lanes, m);
-                }
+                let outside = block.preds.iter().zip(&ph.args).filter(|(q, _)| !c.walk[**q]);
+                outside.map(|(_, &v)| self.lanes.mask(v)).collect()
             }
             None => {
-                let m = block.insts.iter().find_map(|i| i.read(Reg::S(EXEC))).and_then(|v| exec(self, v));
-                exact = m.is_some();
-                let reach = self.lanes.reach(e);
-                lanes = self.lanes.and(m.unwrap_or(Bool::TRUE), reach);
+                // EXEC as it comes in: not what an instruction reads after the block has
+                // set it anew.
+                let first = block.insts.iter().find(|i| i.read(Reg::S(EXEC)).is_some() || i.write(Reg::S(EXEC)).is_some());
+                vec![first.and_then(|i| self.lanes.exec(i))]
             }
+        };
+        let mut lanes = Bool::FALSE;
+        let mut exact = masks.windows(2).all(|m| m[0] == m[1]);
+        for m in masks {
+            exact &= m.is_some();
+            lanes = self.lanes.or(lanes, m.unwrap_or(Bool::TRUE));
         }
-        let free = self.lanes.without_walks(lanes);
+        let free = self.lanes.without(lanes, Some(k));
         exact &= free == lanes;
         (free, exact)
     }
@@ -390,8 +454,16 @@ fn listed(p: &Program, cuts: &[Cut]) -> Result<HashMap<usize, Listed>, String> {
 
 /// The check over the whole program.
 pub(super) fn check(p: &Program, cuts: &[Cut]) -> Result<(), String> {
-    let walks: Vec<&[bool]> = cuts.iter().map(|c| c.walk.as_slice()).collect();
-    let lanes = Conditions::new(p, &walks)?;
+    let walk_branch = p
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(b, block)| {
+            let last = block.insts.len().saturating_sub(1);
+            cuts.iter().any(|c| c.walk[b] && !c.in_body(b, last))
+        })
+        .collect();
+    let lanes = Conditions::new(p, cuts.iter().map(|c| c.replaced_values(p)).collect(), walk_branch)?;
     let mut flow = Flow {
         p,
         cuts,
@@ -399,13 +471,16 @@ pub(super) fn check(p: &Program, cuts: &[Cut]) -> Result<(), String> {
         lanes,
         entry: Vec::new(),
         lds_write_only: true,
+        first: first_lane::held(p),
         walk_vgprs: BTreeSet::new(),
     };
-    for c in cuts {
+    for (k, c) in cuts.iter().enumerate() {
         let e = block_at(p, c.site.entry).ok_or("no block at E")?;
-        let entry = flow.entering(c, e);
+        let entry = flow.entering(k, c, e);
         flow.entry.push(entry);
     }
+    let entries: Vec<(&[bool], Bool)> = cuts.iter().zip(&flow.entry).map(|(c, e)| (c.walk.as_slice(), e.0)).collect();
+    flow.lanes.liveness(p, &entries);
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             let replaced = flow.replaced(b, i).is_some();

@@ -1,0 +1,31 @@
+//! Lane masks as the whole console wave holds them.
+//!
+//! [`super::structure`] may take a join of masks for a constant, and simplifies branch
+//! conditions, by what every lane that *reaches* a block knows. That holds of the code we
+//! emit, where a lane leaves early. The console carries a lane along with its EXEC bit off,
+//! so here every join of differing masks stays an atom and nothing is simplified by reach.
+
+use super::*;
+
+pub struct WaveMasks {
+    pub bools: Bools,
+    /// Each lane's bit of a mask value, by its low dword's value.
+    pub masks: HashMap<Value, Bool>,
+    /// Per block ending in a branch: the lane's bit of what the branch tests.
+    pub when: Vec<Option<Bool>>,
+}
+
+pub fn wave_masks(p: &Program) -> Result<WaveMasks, ShaderError> {
+    let mut l = Lanes::new(p)?;
+    l.same = same::same_masks(p);
+    l.unresolved.extend(p.blocks.iter().flat_map(|b| b.phis.iter().map(|ph| ph.value)));
+    l.masks_in_order();
+    if l.b.overflow {
+        return Err(TOO_LARGE);
+    }
+    Ok(WaveMasks {
+        masks: l.other.iter().chain(&l.masks).map(|(&(lo, _), &m)| (lo, m)).collect(),
+        when: l.when,
+        bools: l.b,
+    })
+}

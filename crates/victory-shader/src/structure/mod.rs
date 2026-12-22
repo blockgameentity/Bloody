@@ -219,8 +219,10 @@ pub fn structure_plan(program: &Program, no_skip: Vec<bool>, wave_skip: Vec<bool
 mod bools;
 mod conds;
 pub mod stale;
+pub mod wave;
 pub mod whole_wave;
 mod masks;
+mod same;
 mod seeds;
 
 /// A lane mask by the values of its low and high dword (both the low one in
@@ -238,6 +240,8 @@ struct Lanes<'a> {
     defs: Map<Value, (usize, usize)>,
     /// Block and index of each phi value.
     phis: Map<Value, (usize, usize)>,
+    /// Masks that are another value ([`same::same_masks`]); filled for [`wave`] only.
+    same: Map<Value, Value>,
     /// Mask joins found wrong when resolved to a constant: atoms instead.
     unresolved: HashSet<Value>,
     b: Bools,

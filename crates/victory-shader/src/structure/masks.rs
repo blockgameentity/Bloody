@@ -6,6 +6,10 @@ impl<'a> Lanes<'a> {
     /// lane arriving so far has the incoming mask set (or clear), the join
     /// is that constant, for a lane can only read it after arriving.
     pub(crate) fn join(&mut self, k: Key) -> Option<(Bool, bool)> {
+        let one = |v: Value| self.same.get(&v).copied();
+        if let (Some(lo), Some(hi)) = (one(k.0), one(k.1)) {
+            return Some(self.mask((lo, hi)));
+        }
         let p = self.p;
         let (lo, hi) = (self.phis.get(&k.0).copied(), self.phis.get(&k.1).copied());
         let block = match (lo, hi) {

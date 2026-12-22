@@ -13,10 +13,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use super::flags;
-use super::types::{Site, Tmin};
+use super::types::{Meaning, Site, Tmin};
+use super::{flags, stop};
 use crate::gfx10::{Fields, Operand};
-use crate::ir::{Inst, Program, Reg, Value};
+use crate::ir::{Inst, Program, Reg, VCC, Value};
 
 /// The operand as a constant word.
 fn word(op: &Operand) -> Option<u32> {
@@ -278,9 +278,37 @@ fn lower_bounds(insts: &[&Inst], tmax: u8) -> BTreeSet<Result<u32, u8>> {
         .collect()
 }
 
+/// The walk's commit selects: a `v_cndmask_b32` that keeps a committed output or takes the
+/// committing triangle's value, as (the instruction making its mask, the mask, the mask's
+/// bit of a lane that commits). A mask no instruction makes is given as never proven.
+fn commits(site: &Site, p: &Program, insts: &[&Inst]) -> Vec<((usize, usize), Reg, bool)> {
+    let all = || {
+        p.blocks.iter().enumerate().flat_map(|(b, k)| k.insts.iter().enumerate().map(move |(i, x)| ((b, i), x)))
+    };
+    let mut found = Vec::new();
+    for inst in insts.iter().filter(|i| i.name() == "v_cndmask_b32") {
+        let Fields::Valu(v) = &inst.fields else { continue };
+        let Some(Operand::Vector { reg: dst, .. }) = v.dst else { continue };
+        let kept = matches!(site.meaning(Reg::V(dst)), Some(Meaning::Hit | Meaning::CommittedTOrEntry));
+        let (Some(a), Some(b)) = (v.src.first().and_then(vgpr), v.src.get(1).and_then(vgpr)) else { continue };
+        if !kept || (a == dst) == (b == dst) {
+            continue;
+        }
+        let mask = match v.src.get(2) {
+            Some(&Operand::Scalar { code, .. }) => Reg::S(code),
+            _ => Reg::S(VCC),
+        };
+        let at = inst.read(mask).and_then(|m| all().find(|(_, x)| x.writes.iter().any(|w| w.1 == m)));
+        // (a mask from a join: nothing to run the lane from, so the walk's own end, which
+        // goes on)
+        found.push((at.map_or((usize::MAX, 0), |x| x.0), mask, a == dst));
+    }
+    found
+}
+
 /// Compares `site`'s flags, mask and t min with the code of its walk `insts` (its body
 /// left out). What the code does not say in these shapes is refused too.
-pub(super) fn check(site: &Site, p: &Program, insts: &[&Inst]) -> Result<(), String> {
+pub(super) fn check(site: &Site, p: &Program, w: &[bool], insts: &[&Inst]) -> Result<(), String> {
     let found = find(p, insts, site.ray[0]);
     if found.masks != BTreeSet::from([site.mask]) {
         return Err(format!("instance mask {:#x}: the walk tests {:x?}", site.mask, found.masks));
@@ -301,12 +329,23 @@ pub(super) fn check(site: &Site, p: &Program, insts: &[&Inst]) -> Result<(), Str
     let agrees = match found.opacity.iter().collect::<Vec<_>>()[..] {
         [Some(4)] => opaque && !not,
         [Some(8)] => not && !opaque,
-        // The instance's: a walk without an opaque test forces opaque all the same.
-        [None] => !not,
+        // The instance's: the walk's opaque test is its candidate body; a walk without one
+        // commits every triangle, which is forced opaque.
+        [None] => !not && opaque == site.body.is_none(),
         _ => false,
     };
     if !agrees {
         return Err(format!("opacity: flags {:#x}, the walk's bits are {:?}", site.flags, found.opacity));
+    }
+    if not && site.body.is_none() {
+        return Err(format!("opacity: flags {:#x} and no candidate body to commit a triangle", site.flags));
+    }
+    let first = site.flags & flags::ACCEPT_FIRST_HIT_AND_END_SEARCH != 0;
+    let tests = insts.iter().filter(|i| i.name().starts_with("image_bvh")).map(|i| i.machine.offset).collect();
+    let ends = super::walk::block_at(p, site.entry)
+        .is_some_and(|e| stop::ends_at_commit(p, w, e, &tests, &commits(site, p, insts)));
+    if first != ends {
+        return Err(format!("accept first hit: flags {:#x}, a commit {} the walk", site.flags, if first { "does not end" } else { "ends" }));
     }
     let tmin = match site.tmin {
         Tmin::Const(x) => Ok(x.to_bits()),

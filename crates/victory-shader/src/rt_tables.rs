@@ -12,10 +12,13 @@
 mod body;
 mod data;
 mod derive;
+mod first_lane;
 mod flow;
 mod lanes;
 mod lowering;
+mod stop;
 mod types;
+mod view;
 mod walk;
 
 pub use lowering::{Walk, walks};
@@ -58,6 +61,7 @@ pub fn check(entry: &Entry, p: &Program) -> Result<(), String> {
         let at = |why: String| format!("site {k} (E {:#x}): {why}", site.entry);
         let walk = walk::check_site(site, p).map_err(at)?;
         body::meanings_check(site).map_err(at)?;
+        view::check(p, site.view, site.roots).map_err(at)?;
         if let Some(m) = site.pair
             && (m == k || entry.sites.get(m).is_none_or(|o| o.pair != Some(k)))
         {
@@ -81,7 +85,7 @@ pub fn check(entry: &Entry, p: &Program) -> Result<(), String> {
             .filter(|(b, i, _)| !body.as_ref().is_some_and(|r: &body::Range| r.contains(*b, *i)))
             .map(|x| x.2)
             .collect();
-        derive::check(site, p, &insts).map_err(at)?;
+        derive::check(site, p, &walk, &insts).map_err(at)?;
         cuts.push(flow::Cut { site, walk, body });
     }
     for (a, first) in cuts.iter().enumerate() {
@@ -90,6 +94,11 @@ pub fn check(entry: &Entry, p: &Program) -> Result<(), String> {
                 return Err(format!("sites {a} and {b}: the walks overlap"));
             }
         }
+    }
+    // A walk left out would still run the console's, over a structure the host does not have.
+    let tests = p.blocks.iter().enumerate().filter(|(b, _)| !cuts.iter().any(|c| c.walk[*b]));
+    if let Some(i) = tests.flat_map(|(_, b)| &b.insts).find(|i| i.name().contains("intersect_ray")) {
+        return Err(format!("the node test at {:#x} is in no listed walk", i.machine.offset));
     }
     flow::check(p, &cuts)
 }
@@ -120,3 +129,6 @@ mod tests {
 #[cfg(test)]
 #[path = "rt_tables/lane_tests.rs"]
 mod lane_tests;
+#[cfg(test)]
+#[path = "rt_tables/stop_tests.rs"]
+mod stop_tests;
