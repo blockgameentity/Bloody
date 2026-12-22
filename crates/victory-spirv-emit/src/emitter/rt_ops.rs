@@ -79,6 +79,7 @@ impl Emitter<'_> {
         let origin = ray.origin.map(|v| float(self, b, v));
         let direction = ray.direction.map(|v| float(self, b, v));
         let tmin = float(self, b, ray.tmin);
+        let tmin = self.below(b, tmin);
         let flags = match ray.flags {
             Flags::Fixed(flags) => b.constant_u32(flags),
             Flags::Reg(r) => {
@@ -99,6 +100,20 @@ impl Emitter<'_> {
             cap: None,
             accept_first: true,
         }
+    }
+
+    /// The console takes a hit at exactly t min and a ray query does not: the
+    /// query starts one float lower where t min is above 0. At 0 (and below,
+    /// which `rt_steps::begin` raises to 0) a hit at t = 0 stays a miss.
+    fn below(&mut self, b: &mut Builder, tmin: Id) -> Id {
+        let (u32_ty, f32_ty) = (self.types.u32_, self.types.f32_);
+        let zero = b.constant_f32(0.0);
+        let above = b.ford_greater_than(self.types.bool_, tmin, zero);
+        let bits = b.bitcast(u32_ty, tmin);
+        let one = b.constant_u32(1);
+        let lower = b.isub(u32_ty, bits, one);
+        let lower = b.bitcast(f32_ty, lower);
+        b.select(f32_ty, above, lower, tmin)
     }
 
     /// The structure a marked slot's cell holds now (`victory_gpu::dxr_cells`: the
