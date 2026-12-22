@@ -76,6 +76,7 @@ const KEYED: &[&str] = &[
     // switches decide while it is unset.
     "VICTORY_BVH_MISS",
     "VICTORY_BVH_NODE_TEST",
+    "VICTORY_BVH_LOAD4",
     "VICTORY_NAN_SCRUB",
     "VICTORY_MEMORY_NEAR",
     "VICTORY_MESH_LINK",

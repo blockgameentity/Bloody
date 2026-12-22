@@ -145,3 +145,11 @@ fn the_licm_vars_modes_key_three_translations() {
     assert_ne!(folder(&one), folder(&zero));
     assert_ne!(folder(&modes), "", "a set value never shares the plain folder");
 }
+
+/// `VICTORY_BVH_LOAD4=0` (the node test reads dword by dword) is another translation in both keys.
+#[test]
+fn the_node_load_form_is_keyed() {
+    assert_ne!(crate::emitter::key_of(&env(&[("VICTORY_BVH_LOAD4", "0")]), None), crate::emitter::key_of(&env(&[]), None));
+    let v = env(&[("VICTORY_BVH_LOAD4", "0")]);
+    assert_ne!(crate::fast_cache::probe_suffix(|k| v.get(k).cloned()), crate::fast_cache::probe_suffix(|_| None));
+}
