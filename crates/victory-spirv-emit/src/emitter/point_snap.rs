@@ -1,0 +1,225 @@
+//! A literal point-filtered S# reads one texel, whatever sampler the host has bound.
+//!
+//! Without `VICTORY_SAMPLER_STATE` every sample goes through Set 1's one linear, clamp-to-edge
+//! sampler, so a shader that point-samples gets a blend: `CS_MinMaxGenerateMipMaps` (the sun
+//! shadow's min/max pyramid) samples at `u = n / width`, exactly between four texels, and takes
+//! min/max of four such blends, which loses the extremes. The same coordinate also sits on the
+//! boundary where the console and the host may round apart.
+//!
+//! The console turns a point sample's coordinate into fixed point with 8 subtexel bits, to
+//! nearest (truncating with `TRUNC_COORD`), and takes the floor. So the texel is
+//! `floor(u * size + 1/512)`, and the coordinate is moved to that texel's centre, where linear and
+//! point filtering return the same value. The level is rounded the same way as the sampler's
+//! point mip filter and passed as the explicit LOD.
+//!
+//! Only S# words that are constants in the program are seen. A wrap address is applied here
+//! (modulo) while the clamping stand-in is bound; a clamp address is the sampler's own.
+//! vodka (skuza-oss/vodka, GPL-3.0, `rounded_point_samples.rs`) has the rounding rule for its one
+//! program. `VICTORY_POINT_SNAP=0` = old; translation-keyed.
+
+use victory_shader::gfx10::Operand;
+use victory_shader::ir::Inst;
+use victory_shader::sampler_state::Sharp;
+use victory_spirv::Id;
+use victory_spirv::builder::Builder;
+
+use super::trans::Glsl;
+use super::{Emitter, ImageDim};
+
+fn on() -> bool {
+    std::env::var("VICTORY_POINT_SNAP").map_or(true, |v| v.trim() != "0")
+}
+
+/// What one point sample needs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Snap {
+    /// Axes to wrap here (the bound sampler clamps).
+    wrap: [bool; 2],
+    /// Truncate the coordinate instead of rounding it on the 1/256 grid.
+    truncate: bool,
+    /// No mip filter: level 0. Otherwise the nearest level, at most this.
+    max_level: i32,
+}
+
+/// The snap an S# asks for: `None` unless it point-samples one texel of one level.
+/// `own_sampler`: the host sampler is the S#'s own (`VICTORY_SAMPLER_STATE=1`).
+fn of_sharp(w: [u32; 4], own_sampler: bool) -> Option<Snap> {
+    let s = Sharp::decode(w);
+    if s.mag != 0 || s.min != 0 || s.mip == 2 || s.reduction != 0 || s.unnormalized {
+        return None;
+    }
+    if s.min_lod != 0.0 || s.lod_bias != 0.0 {
+        return None;
+    }
+    let mut wrap = [false; 2];
+    if !own_sampler {
+        for (k, mode) in s.address[..2].iter().enumerate() {
+            match mode {
+                0 => wrap[k] = true,
+                2 => {}
+                _ => return None,
+            }
+        }
+    }
+    let max_level = if s.mip == 0 { 0 } else { s.max_lod.round() as i32 };
+    Some(Snap { wrap, truncate: w[0] >> 27 & 1 != 0, max_level })
+}
+
+impl Emitter<'_> {
+    /// The snap for a base or explicit-level 2D sample with the literal S# in `sampler`.
+    pub(super) fn point_snap(&mut self, inst: &Inst, sampler: Option<Operand>, offset: bool) -> Option<Snap> {
+        if !on() {
+            return None;
+        }
+        let Some(Operand::Scalar { code, .. }) = sampler else {
+            return None;
+        };
+        if code >= 100 {
+            return None;
+        }
+        let words = self.literal_sharp_words(inst, code)?;
+        let snap = of_sharp(words, super::sampler_pick::sampler_state_on())?;
+        // A hardware offset is added to the texel before the address mode: a wrap made here
+        // would come too early.
+        (!offset || snap.wrap == [false; 2]).then_some(snap)
+    }
+
+    /// `coordinate` moved to the centre of the texel the console reads at `lod`, and that level.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn snapped(
+        &mut self,
+        b: &mut Builder,
+        image_ty: Id,
+        sampled: Id,
+        img_dim: ImageDim,
+        coordinate: Id,
+        lod: Option<Id>,
+        snap: Snap,
+    ) -> (Id, Id) {
+        let (f32_, i32_) = (self.types.f32_, self.types.i32_);
+        if !self.image_query_cap {
+            self.image_query_cap = true;
+            b.capability(victory_spirv::ops::Capability::ImageQuery);
+        }
+        let image = b.image_from_sampled(image_ty, sampled);
+        let level = match lod {
+            Some(lod) if snap.max_level > 0 => {
+                let zero = b.constant_f32(0.0);
+                let half = b.constant_f32(0.5);
+                let lod = self.glsl(b, f32_, Glsl::NMax, &[lod, zero]);
+                let lod = b.fadd(f32_, lod, half);
+                let lod = b.convert_f_to_s(i32_, lod);
+                let levels = b.image_query_levels(self.types.u32_, image);
+                let levels = b.bitcast(i32_, levels);
+                let one = b.constant_i32(1);
+                let last = b.isub(i32_, levels, one);
+                let limit = b.constant_i32(snap.max_level);
+                let last = self.glsl(b, i32_, Glsl::SMin, &[last, limit]);
+                self.glsl(b, i32_, Glsl::SMin, &[lod, last])
+            }
+            _ => b.constant_i32(0),
+        };
+        let arrayed = img_dim == ImageDim::TwoDArray;
+        let size_ty = b.vector(i32_, if arrayed { 3 } else { 2 });
+        let size = b.image_query_size_lod(size_ty, image, level);
+        let mut moved = Vec::with_capacity(3);
+        for k in 0..2u32 {
+            let extent = b.composite_extract(i32_, size, k);
+            let n = b.convert_s_to_f(f32_, extent);
+            let at = b.composite_extract(f32_, coordinate, k);
+            let mut texels = b.fmul(f32_, at, n);
+            if !snap.truncate {
+                let nudge = b.constant_f32(1.0 / 512.0);
+                texels = b.fadd(f32_, texels, nudge);
+            }
+            let texels = self.glsl(b, f32_, Glsl::Floor, &[texels]);
+            let mut texel = b.convert_f_to_s(i32_, texels);
+            if snap.wrap[k as usize] {
+                texel = b.smod(i32_, texel, extent);
+            }
+            let texel = b.convert_s_to_f(f32_, texel);
+            let half = b.constant_f32(0.5);
+            let centre = b.fadd(f32_, texel, half);
+            moved.push(b.fdiv(f32_, centre, n));
+        }
+        let coordinate = if arrayed {
+            moved.push(b.composite_extract(f32_, coordinate, 2));
+            b.composite_construct(self.types.f32_3, &moved)
+        } else {
+            b.composite_construct(self.types.f32_2, &moved)
+        };
+        (coordinate, b.convert_s_to_f(f32_, level))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The texel the console reads: 8 subtexel bits (to nearest, or truncated), then the floor.
+    fn console_texel(u: f32, size: u32, truncate: bool) -> i64 {
+        let fixed = f64::from(u) * f64::from(size) * 256.0;
+        let fixed = if truncate { fixed.floor() } else { (fixed + 0.5).floor() };
+        (fixed / 256.0).floor() as i64
+    }
+
+    /// The emitted arithmetic, in `f32` as the shader runs it.
+    fn snapped(u: f32, size: u32, snap: Snap, axis: usize) -> f32 {
+        let n = size as f32;
+        let mut t = u * n;
+        if !snap.truncate {
+            t += 1.0 / 512.0;
+        }
+        let mut texel = t.floor() as i32;
+        if snap.wrap[axis] {
+            texel = texel.rem_euclid(size as i32);
+        }
+        (texel as f32 + 0.5) / n
+    }
+
+    /// The snapped coordinate puts the console's texel under a linear filter with a weight that
+    /// rounds to 1 at the host's 8 subtexel bits: boundaries included, wrap included.
+    #[test]
+    fn the_snapped_coordinate_reads_the_consoles_texel() {
+        for size in [1u32, 2, 3, 165, 330, 1024, 2560, 5808, 16384] {
+            for truncate in [false, true] {
+                let snap = Snap { wrap: [true, false], truncate, max_level: 0 };
+                let step = (size / 97).max(1);
+                let mut seed = 0x2545_f491u32;
+                for n in (0..size * 2).step_by(step as usize) {
+                    seed = seed.wrapping_mul(0x0019_660d).wrapping_add(0x3c6e_f35f);
+                    let jitter = (seed >> 8) as f32 / (1u32 << 24) as f32;
+                    // A texel boundary, a point inside the texel, and both sides of the console's rounding step.
+                    for at in [n as f32, n as f32 + jitter, n as f32 - 0.001, n as f32 - 0.01] {
+                        let u = at / size as f32 - 0.5;
+                        for (axis, wrap) in [(0, true), (1, false)] {
+                            let want = console_texel(u, size, truncate);
+                            // Skip the pairs `f32` cannot tell apart from the step itself.
+                            let exact = f64::from(u) * f64::from(size) + if truncate { 0.0 } else { 1.0 / 512.0 };
+                            if (exact - exact.round()).abs() < 1e-3 && exact != exact.round() {
+                                continue;
+                            }
+                            let want = if wrap { want.rem_euclid(i64::from(size)) } else { want };
+                            let x = f64::from(snapped(u, size, snap, axis)) * f64::from(size) - 0.5;
+                            assert!((x - want as f64).abs() < 1.0 / 512.0, "size {size} u {u} truncate {truncate} wrap {wrap}: {x} != {want}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The pyramid's S# (clamp, point, point mips) snaps; a linear one, a border one under the
+    /// stand-in and a biased one do not.
+    #[test]
+    fn only_a_one_texel_sharp_snaps() {
+        let pyramid = [0x92, 0x00c0_0000, 0x1400_0000, 0];
+        assert_eq!(of_sharp(pyramid, false), Some(Snap { wrap: [false; 2], truncate: false, max_level: 12 }));
+        assert_eq!(of_sharp([0, 0x00c0_0000, 0x1400_0000, 0], false).map(|s| s.wrap), Some([true; 2]));
+        assert_eq!(of_sharp([0x92, 0x00c0_0000, 0x1450_0000, 0], false), None, "bilinear");
+        assert_eq!(of_sharp([0x1b6, 0x00c0_0000, 0x1400_0000, 0], false), None, "border needs its own sampler");
+        assert!(of_sharp([0x1b6, 0x00c0_0000, 0x1400_0000, 0], true).is_some());
+        assert_eq!(of_sharp([0x92, 0x00c0_0000, 0x1400_0100, 0], false), None, "LOD bias");
+        assert_eq!(of_sharp([0x92, 0x00c0_0000, 0x0000_0000, 0], false).map(|s| s.max_level), Some(0), "no mip filter");
+    }
+}
