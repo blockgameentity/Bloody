@@ -407,6 +407,12 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     if lists.is_empty() {
         return;
     }
+    crate::free_hooks::note_submit(lists.len());
+    // `VICTORY_FREE_HOOKS`: in its window a submission carries the waits and label writes only.
+    if crate::free_hooks::free_now() {
+        crate::free_hooks::submit(queue_id, queue_kind, lists, enter_us, between_us);
+        return;
+    }
     // Every root table the lists noted for a deferred stamp (`VICTORY_STAMP_DEFER`) is stamped before the submission
     // is issued: the GPU reads those words. The wait is for the jobs the lists need (their close-time tickets), at the
     // issue (on the release worker with `VICTORY_SUBMIT_ASYNC`) unless the submission is cut by value waits.

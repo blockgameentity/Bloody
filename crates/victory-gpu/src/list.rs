@@ -288,7 +288,7 @@ fn new_list(
 /// A list; with `thin` one whose calls are written down (it has no host list).
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
     let _ = thin;
-    let list = Box::new(List {
+    let mut list = Box::new(List {
         object: match (crate::device::newer(), thin) {
             (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
             (false, false) => Object::new(&LIST_FUNCTIONS),
@@ -306,6 +306,10 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         stamp_ticket: std::sync::atomic::AtomicU64::new(stamp_defer::UNCLOSED),
     });
     let _ = pipeline;
+    // `VICTORY_FREE_HOOKS`: the counted or free method table instead.
+    if let Some(table) = free_hooks::table_for(crate::device::newer()) {
+        list.object.set_table(table);
+    }
     list
 }
 
@@ -355,6 +359,10 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_OTHER);
     // SAFETY: `this` is one of our lists.
     unsafe { (*this.cast::<List>()).stamp_ticket.store(stamp_defer::UNCLOSED, std::sync::atomic::Ordering::SeqCst) };
+    if let Some(table) = free_hooks::table_for(crate::device::newer()) {
+        // SAFETY: the title does not call into a list while it resets it.
+        unsafe { (*this.cast::<List>().cast_mut()).object.set_table(table) };
+    }
     crate::fence_serial::forget(this);
     crate::skin_order::forget(this);
     crate::phys::vram_tiles_wait::forget_list(this as usize);
@@ -976,6 +984,7 @@ mod compute_bind;
 #[path = "list/compute_bind_bench.rs"]
 mod compute_bind_bench;
 mod state;
+mod free_hooks;
 
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
