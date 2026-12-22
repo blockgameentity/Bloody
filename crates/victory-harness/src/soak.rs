@@ -365,7 +365,7 @@ fn trial(search: &Search, session: &Scenario) -> Result<Verdict> {
     let mut stall_detail = String::new();
     let mut timed_out = false;
     let status = loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = crate::run::poll_exit(&mut child)? {
             break Some(status);
         }
         if sampled.elapsed() >= Duration::from_millis(20) {

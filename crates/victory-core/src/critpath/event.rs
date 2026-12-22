@@ -197,17 +197,41 @@ impl Event {
 
 /// Family ids of the spans this crate names itself (the recorder's own list-record hooks); ids below
 /// [`FAMILY_OWN`] are the embedding crate's (its stage timers), named through `register_family`.
+///
+/// A name has up to three dot segments: `list_record.<hook>` or `list_record.<hook>.<part>`. A part is a
+/// stretch of a hook's own time cut out by `record_part`; what no part takes stays in the hook's family.
+/// `list_record.other.<method>` are the small state hooks, one family each.
 pub const FAMILY_OWN: u16 = 64;
-pub const FAM_RECORD_DRAW: u16 = 64;
-pub const FAM_RECORD_DISPATCH: u16 = 65;
-pub const FAM_RECORD_INDIRECT: u16 = 66;
-pub const FAM_RECORD_PIPELINE: u16 = 67;
-pub const FAM_RECORD_OTHER: u16 = 68;
+/// Ids `FAMILY_OWN .. FAMILY_OWN + OWN_SLOTS` are the recorder's own.
+pub const OWN_SLOTS: u16 = 32;
 
-pub const OWN_FAMILIES: [(u16, &str); 5] = [
-    (FAM_RECORD_DRAW, "list_record.draw"),
-    (FAM_RECORD_DISPATCH, "list_record.dispatch"),
-    (FAM_RECORD_INDIRECT, "list_record.execute_indirect"),
-    (FAM_RECORD_PIPELINE, "list_record.set_pipeline"),
-    (FAM_RECORD_OTHER, "list_record.other"),
-];
+macro_rules! own_families {
+    ($($id:ident = $value:literal $name:literal;)*) => {
+        $(pub const $id: u16 = $value;)*
+        pub const OWN_FAMILIES: &[(u16, &str)] = &[$(($id, $name)),*];
+    };
+}
+
+own_families! {
+    FAM_RECORD_DRAW = 64 "list_record.draw";
+    FAM_RECORD_DISPATCH = 65 "list_record.dispatch";
+    FAM_RECORD_INDIRECT = 66 "list_record.execute_indirect";
+    FAM_RECORD_PIPELINE = 67 "list_record.set_pipeline";
+    FAM_RECORD_OTHER = 68 "list_record.other";
+    FAM_OTHER_RESET = 69 "list_record.other.reset";
+    FAM_OTHER_VERTEX_BUFFERS = 70 "list_record.other.vertex_buffers";
+    FAM_OTHER_INDEX_BUFFER = 71 "list_record.other.index_buffer";
+    FAM_OTHER_ROOT_CONSTANTS = 72 "list_record.other.root_constants";
+    FAM_OTHER_ROOT_ARGUMENT = 73 "list_record.other.root_argument";
+    FAM_OTHER_RENDER_TARGETS = 74 "list_record.other.render_targets";
+    FAM_OTHER_TOPOLOGY = 75 "list_record.other.topology";
+    FAM_PIPELINE_BOOKS = 76 "list_record.set_pipeline.books";
+    FAM_PIPELINE_KEY = 77 "list_record.set_pipeline.key";
+    FAM_PIPELINE_STATE = 78 "list_record.set_pipeline.state";
+    FAM_PIPELINE_ALLOC = 79 "list_record.set_pipeline.alloc";
+    FAM_PIPELINE_DELTA = 80 "list_record.set_pipeline.delta";
+    FAM_PIPELINE_ROOTS = 81 "list_record.set_pipeline.roots";
+    FAM_DISPATCH_HOOKS = 82 "list_record.dispatch.hooks";
+    FAM_DISPATCH_ROOTS = 83 "list_record.dispatch.roots";
+    FAM_DISPATCH_HINT = 84 "list_record.dispatch.hint";
+}

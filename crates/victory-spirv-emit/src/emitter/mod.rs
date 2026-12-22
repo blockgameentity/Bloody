@@ -49,6 +49,7 @@ mod pcf_share;
 mod point_snap;
 mod image_cs_grad;
 mod buffer_atomic;
+mod built_stride;
 mod texbuf;
 mod typed_format;
 mod typed_format_branch;
@@ -200,6 +201,7 @@ mod tests_counted_views;
 mod lds_barrier;
 mod lds_rmw;
 mod machine;
+mod literal_mask;
 mod mask_words;
 mod masks;
 mod memory;
@@ -292,6 +294,8 @@ mod tests_image_dims;
 mod tests_lane;
 #[cfg(test)]
 mod tests_pack2;
+#[cfg(test)]
+mod tests_pack2_channels;
 #[cfg(test)]
 mod tests_split_hazard;
 #[cfg(test)]
@@ -673,6 +677,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) pagedir: Option<Id>,
     /// `VICTORY_SPARSE_DIRECT`: the `Private` copy of the window base header word (`+24`).
     pub(crate) sparse_base: Option<Id>,
+    /// `VICTORY_TITLE_ADDR`: the `Private` variable holding the title table's address ([`title_addr`]).
+    pub(crate) title_table: Option<Id>,
     /// `main`-only SSA copy of [`Self::sparse_base`], dominating `main` (`None` inside helpers).
     pub(crate) sparse_base_ssa: Option<Id>,
     /// `main`-only SSA copy of `sparse_base + SPARSE_WINDOW_BYTES` for select-form clamping.
@@ -717,6 +723,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) merged_slots: merged_slot::MergedSlots,
     /// Lane masks read as data ([`mask_words`]).
     pub(crate) mask_words: mask_words::MaskWords,
+    /// SGPR values that are a constant dword ([`literal_mask`]).
+    literal_words: victory_spirv::det::HashMap<victory_shader::ir::Value, u32>,
     /// Intra-block SSA register cache ([`registers::SsaCache`]).
     pub(crate) ssa_cache: registers::SsaCache,
     /// What is known of each float value (`finite`).
@@ -911,6 +919,7 @@ impl<'a> Emitter<'a> {
             guard_regs: None,
             pagedir: None,
             sparse_base: None,
+            title_table: None,
             sparse_base_ssa: None,
             sparse_pad_ssa: None,
             helpers: memory_guard::HelperFns::default(),
@@ -937,6 +946,7 @@ impl<'a> Emitter<'a> {
             heap_img: None,
             merged_slots: merged_slot::MergedSlots::collect(ir, res),
             mask_words: Default::default(),
+            literal_words: literal_mask::constant_words(ir),
             ssa_cache: registers::SsaCache::new(),
             facts: finite::Facts::analyze(ir),
             smem_ids: Vec::new(),
@@ -1365,6 +1375,7 @@ impl<'a> Emitter<'a> {
         self.declare_guard_regs(module);
         self.declare_pagedir(module);
         self.declare_sparse_base(module);
+        self.declare_title_table(module);
     }
 
     /// Writes the whole shader into `function`.
@@ -1416,6 +1427,7 @@ impl<'a> Emitter<'a> {
         prologue_stats::mark(b, "pagedir");
         self.init_sparse_base(b);
         prologue_stats::mark(b, "sparse");
+        self.init_title_table(b);
         let entry_inputs = self.ir.inputs.clone();
         self.capture_addr_terms(b, &entry_inputs);
         self.flush_and_clear_ssa(b);

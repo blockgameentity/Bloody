@@ -6,6 +6,10 @@
 //! pixel program reads them from (`PsInput::row2`). No output entry names B: it is the next 16-bit
 //! row of the `PSV0` output signature that none names. Results:
 //! `docs/status/pack2-row2-2026-12-22.md`.
+//!
+//! `VICTORY_PACK2_CHANNELS` (on): the high halves go to a private `Location` of row A instead, as the
+//! hardware has them: `exp param` dword k is what `attr.k` reads, either half. No row B, `PSV0` or
+//! layout is then involved, and both stages derive the `Location` from row A's number alone.
 
 use crate::io::Io;
 use crate::native::{HwStage, NativeProgram, StageIo, VsOutput};
@@ -17,6 +21,25 @@ const PSV_CONSOLE_MESH: u8 = 13;
 /// `VICTORY_PACK2_PSV_ROW` (on unless `0`, keyed): the second row comes from `PSV0`; `0`: `row + 1`.
 fn enabled() -> bool {
     std::env::var_os("VICTORY_PACK2_PSV_ROW").is_none_or(|v| v != "0")
+}
+
+/// Bit of a row number that names the high halves of the `pack2` row below it (rows end at 21).
+pub const HIGH_ROW: u8 = 0x80;
+
+/// The `Location` of the high halves of row `r`, all below the parameters' 8: rows of the archive's
+/// 0..=17 are coloured so that no program's `pack2` rows share one (census `pack2_reads`).
+const HIGH_LOCATION: [u8; 18] = [2, 0, 0, 2, 5, 1, 1, 4, 3, 3, 6, 2, 2, 6, 4, 3, 4, 1];
+
+/// The `Location` a [`HIGH_ROW`] row takes.
+pub fn high_location(row: u8) -> u32 {
+    u32::from(HIGH_LOCATION[usize::from(row & !HIGH_ROW)])
+}
+
+/// `VICTORY_PACK2_CHANNELS` (on unless `0`, keyed): the row the high halves of the `pack2` row
+/// `row` are transported as; `None`: the switch is off, or the table has no such row.
+pub fn high_row(row: u8) -> Option<u8> {
+    let on = std::env::var_os("VICTORY_PACK2_CHANNELS").is_none_or(|v| v != "0");
+    (on && usize::from(row) < HIGH_LOCATION.len()).then_some(HIGH_ROW | row)
 }
 
 /// `(row, second row)` of every `pack2` per-vertex output, in row order, each second row claimed
@@ -66,6 +89,9 @@ impl Io {
 
     /// The row the high halves of the `pack2` output at `row` go to; `None`: they have no row.
     pub fn pack2_second_row(&self, row: u8) -> Option<u8> {
+        if let Some(high) = high_row(row) {
+            return Some(high);
+        }
         match self.pack2_rows.iter().find(|&&(at, _)| at == row) {
             Some(&(_, second)) => second,
             None => row.checked_add(1),

@@ -54,7 +54,8 @@ pub(in crate::list) fn note_stamped(slot_addr: u64, dev_addr: u64, byte_size: u3
     // A slot without our seal is the title's (its page allocator reuses freed
     // descriptor pages; a stale record keeps the tag at `+0`): `+16` is its
     // data, not a lost stamp.
-    if (!tagged || read != dev_addr) && owned(slot_addr) {
+    let lost = read != dev_addr && !crate::resource::title_stamp::stands_for(read, dev_addr);
+    if (!tagged || lost) && owned(slot_addr) {
         tracing::warn!(
             slot = format_args!("{slot_addr:#x}"),
             tag = format_args!("{tag:#x}"),

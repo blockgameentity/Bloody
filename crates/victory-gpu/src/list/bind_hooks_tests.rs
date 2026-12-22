@@ -149,3 +149,70 @@ fn random_hook_sequences_record_the_same_with_the_cuts_on_and_off() {
         assert!(old.iter().any(|line| line.contains("VertexInput")), "seed {seed}: no vertex input was recorded");
     }
 }
+
+/// With the recorder on, each hook writes the family that names it, and the long ones their parts
+/// (`victory_core::critpath::event`). One process per test (nextest), so the recorder can be switched on
+/// through the environment before its first use.
+#[test]
+fn each_recording_hook_and_each_part_writes_its_own_family() {
+    use victory_core::critpath::{self, event, file};
+    let _serial = crate::test_serial::lock();
+    let path = std::env::temp_dir().join(format!("hook-families-{}.bin", std::process::id()));
+    // SAFETY: before anything in this test process reads the variable; no other test runs in it.
+    unsafe { std::env::set_var("VICTORY_CRIT_PATH", &path) };
+    assert!(critpath::on());
+    let _ = victory_shaders::names::install(None, std::path::Path::new("/nonexistent/shaders.rpf"));
+    let _ready = crate::pipeline::vulkan::TestReady::new();
+    let graphics = crate::pipeline::tests_graphics_pipeline(&["vertex", "pixel"], 0xa1);
+    let compute = crate::pipeline::tests_compute_pipeline(&[0xa2; 64]);
+    let list = Box::into_raw(crate::list::boxed(0, std::ptr::null(), false));
+    let this: This = list.cast_const().cast();
+    crate::pipeline::draw_state::edit(this, |d| d.formats = Some(Arc::new((vec![97], None))));
+    crate::list::set_pipeline(this, graphics);
+    crate::list::set_pipeline(this, compute);
+    state::dispatch(this, 1, 1, 1);
+    state::topology(this, 4);
+    let view = View { address: 0, size: 256, stride: 16 };
+    crate::list::views::vertex_buffers(this, 0, 1, (&raw const view).cast());
+    crate::list::views::index_buffer(this, std::ptr::null());
+    state::graphics_constants(this, 0, 1, [1u32].as_ptr(), 0);
+    state::root_cbv(this, 1, 0);
+    crate::list::reset(this, this, std::ptr::null());
+    critpath::list_closed();
+    critpath::flush();
+    let trace = file::parse(&std::fs::read(&path).unwrap()).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let wrote: std::collections::HashSet<String> = trace
+        .threads
+        .iter()
+        .flat_map(|t| &t.events)
+        .filter(|e| e.kind() == Some(event::Kind::Span))
+        .map(|e| trace.family_name(e.b as u16))
+        .collect();
+    let want = [
+        "set_pipeline",
+        "set_pipeline.books",
+        "set_pipeline.key",
+        "set_pipeline.state",
+        "set_pipeline.alloc",
+        "set_pipeline.delta",
+        "set_pipeline.roots",
+        "dispatch",
+        "dispatch.hooks",
+        "dispatch.roots",
+        "dispatch.hint",
+        "other.topology",
+        "other.vertex_buffers",
+        "other.index_buffer",
+        "other.root_constants",
+        "other.root_argument",
+        "other.reset",
+    ];
+    for name in want {
+        assert!(wrote.contains(&format!("list_record.{name}")), "no span of list_record.{name}: {wrote:?}");
+    }
+    assert!(!wrote.contains("list_record.other"), "a hook is still in the unnamed family: {wrote:?}");
+    crate::pipeline::draw_state::reset(this);
+    // SAFETY: made by `Box::into_raw` above and used by this thread only.
+    drop(unsafe { Box::from_raw(list) });
+}

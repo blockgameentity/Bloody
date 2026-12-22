@@ -41,6 +41,7 @@ fn constant<'a>(mut rows: impl Iterator<Item = &'a victory_shader::psv::PsvEleme
 
 /// A pixel input row the signature declares `nointerpolation`.
 pub fn constant_input(io: &Io, row: u8) -> bool {
+    let row = row & !victory_shader::pack2::HIGH_ROW;
     io.psv
         .as_deref()
         .is_some_and(|p: &Psv| constant(p.inputs_at(u32::from(row))))
@@ -48,6 +49,7 @@ pub fn constant_input(io: &Io, row: u8) -> bool {
 
 /// A vertex or mesh output row the signature declares `nointerpolation`.
 pub fn constant_output(io: &Io, row: u8) -> bool {
+    let row = row & !victory_shader::pack2::HIGH_ROW;
     io.psv
         .as_deref()
         .is_some_and(|p: &Psv| constant(p.outputs_at(u32::from(row))))
@@ -91,4 +93,14 @@ pub fn color_type(module: &mut Module, io: &Io, n: u8, float_vec: Id) -> Id {
         None => return float_vec,
     };
     module.builder().vector(scalar, 4)
+}
+
+/// `Flat` for a vertex or mesh output of register `row` at `location`: on the variable, or, for a
+/// mesh program made as compute, in the list the pull vertex shader decorates from.
+pub fn flat_vertex_output(module: &mut Module, io: &Io, variable: Id, row: u8, location: u32, pulled: &mut Vec<u32>) {
+    if !module.mesh_compute() {
+        flat_output(module, io, variable, row);
+    } else if constant_output(io, row) {
+        pulled.push(location);
+    }
 }

@@ -70,6 +70,9 @@ fn program(stage: HwStage, rows: &[(u8, bool)]) -> NativeProgram {
 }
 
 fn translate(program: &NativeProgram, psv: Psv) -> Vec<u8> {
+    // These are the tests of the `PSV0` row rule, which `VICTORY_PACK2_CHANNELS` replaces.
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_PACK2_CHANNELS", "0") };
     let t = crate::driver::translate_full(program, false, Some(Arc::new(psv))).expect("translates");
     if let Some(err) = super::tests::validate(&t.spirv) {
         panic!("invalid SPIR-V: {err}");

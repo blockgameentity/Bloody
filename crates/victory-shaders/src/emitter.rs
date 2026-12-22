@@ -72,6 +72,10 @@ const KEYED: &[&str] = &[
     "VICTORY_MESH_OUTPUT_STRICT",
     "VICTORY_BVH_FENCES",
     "VICTORY_BVH_BOUNDS",
+    // `0`: an `idxen` access through a built root `V#` steps by its own size, not the stride (`built_stride.rs`).
+    "VICTORY_BUILT_STRIDE",
+    // `0`: `v_cndmask_b32` on a constant SGPR mask tests the word, not the lane's bit (`literal_mask.rs`).
+    "VICTORY_LITERAL_MASK",
     // Keyed by the node test's answer (`victory_shader::bvh_miss::key_value`), which the builder
     // switches decide while it is unset.
     "VICTORY_BVH_MISS",
@@ -251,6 +255,8 @@ const KEYED: &[&str] = &[
     "VICTORY_CVT_RPI",
     // `0`: a `pack2` output's second row is `row + 1`, not the one `PSV0` leaves unnamed (`victory_shader::pack2`).
     "VICTORY_PACK2_PSV_ROW",
+    // `0`: the high halves of a `pack2` row go to its second row, not to a private `Location`.
+    "VICTORY_PACK2_CHANNELS",
     // `0`: 16-bit results always round to nearest even, whatever `MODE` the program set (`emitter/round16.rs`).
     "VICTORY_MODE_ROUND",
     // `0`: `image_gather4*` takes the old sample path instead of `OpImageGather` (`gather`).

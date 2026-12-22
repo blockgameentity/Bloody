@@ -183,28 +183,32 @@ impl<V: Clone> SingleFlight<(u64, u64), V> {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Barrier};
+    use std::sync::Arc;
 
     use super::*;
 
     #[test]
     fn concurrent_range_callers_share_one_leader_import() {
         let _serial = crate::test_serial::lock();
+        // A joiner that waits out the other threads' start must not give up: no join bound here.
+        // SAFETY: nextest runs each test in its own process; set before the switch is first read.
+        unsafe { std::env::set_var("VICTORY_IMPORT_JOIN_MS", "0") };
         let sf = Arc::new(SingleFlight::<(u64, u64), u64>::new());
         let leaders = Arc::new(AtomicUsize::new(0));
-        let start = Arc::new(Barrier::new(8));
         let mut handles = Vec::new();
         for tid in 0..8u64 {
             let sf = Arc::clone(&sf);
             let leaders = Arc::clone(&leaders);
-            let start = Arc::clone(&start);
             handles.push(std::thread::spawn(move || {
-                start.wait();
                 let addr = 0x1_0000_0000 + tid * 4096;
                 match sf.acquire_range(addr, (0x1_0000_0000, 64 << 20)) {
                     Flight::Leader(g) => {
                         leaders.fetch_add(1, Ordering::Relaxed);
-                        std::thread::sleep(std::time::Duration::from_millis(15));
+                        // Fly until the other seven have joined (each holds the slot): a caller that a
+                        // loaded machine starts after the flight ended would rightly lead one of its own.
+                        while Arc::strong_count(&g.slot) < 9 {
+                            std::thread::yield_now();
+                        }
                         g.finish(Some(0xDEAD_BEEF));
                         Some(0xDEAD_BEEF)
                     }

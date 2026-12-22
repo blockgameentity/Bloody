@@ -15,6 +15,7 @@ use victory_spirv::det::HashMap;
 
 use victory_shader::io::{Interp, Io, Target};
 use victory_shader::native::HwStage;
+use victory_shader::pack2::{HIGH_ROW, high_location};
 use victory_spirv::enums::{BuiltIn, Decoration};
 
 use victory_spirv::module::Id;
@@ -419,12 +420,7 @@ impl Interface {
                 module.output_at(location, ty)
             };
             if let (Key::Param { row }, Target::Param { .. }) = (key, export.target) {
-                if !module.mesh_compute() {
-                    crate::psv_rows::flat_output(module, io, variable.id, row);
-                } else if crate::psv_rows::constant_output(io, row) {
-                    // The pull vertex shader decorates these `Flat` itself.
-                    self.mesh_flat.push(location);
-                }
+                crate::psv_rows::flat_vertex_output(module, io, variable.id, row, location, &mut self.mesh_flat);
             }
             // Smooth interpolation by default: matches `declare_fragment_inputs`
             // and `rect_gs`'s `vec4` outputs without `Flat`.
@@ -437,9 +433,8 @@ impl Interface {
                     components: 4,
                 },
             );
-            // Packed FP16 (`pack2`) carries a second 16-bit row in the high half
-            // of each dword (`victory_shader::pack2`): declare its own Location so
-            // the rasterizer interpolates unpacked `f32` values cleanly.
+            // Packed FP16 (`pack2`): the high halves take a `Location` of their own, so the
+            // rasterizer interpolates unpacked `f32` values (`victory_shader::pack2`).
             if let Key::Param { row } = key
                 && vs_outputs.iter().any(|o| o.row == row && o.pack2)
                 && let Some(second) = io.pack2_second_row(row)
@@ -454,6 +449,10 @@ impl Interface {
                     } else {
                         module.output_at(hi_loc, v4)
                     };
+                    // Both halves of a dword are one parameter, so they interpolate alike.
+                    if second & HIGH_ROW != 0 {
+                        crate::psv_rows::flat_vertex_output(module, io, hi_var.id, second, hi_loc, &mut self.mesh_flat);
+                    }
                     self.outputs.insert(
                         hi_key,
                         Row {
@@ -587,11 +586,14 @@ pub fn writes_color(stage: HwStage) -> bool {
 
 /// The `Location` an interpolated attribute takes, in both stages: derived from the console row number so a
 /// vertex `Output` and a pixel `Input` agree (`VUID-RuntimeSpirv-OpEntryPoint-08743`). A row (a `vec4`) is one
-/// location, not one per channel. Above the eight colour targets, which share the namespace.
+/// location, not one per channel. From 8 up; below are the high halves of `pack2` rows ([`high_location`]).
 fn attribute_location(row: u8) -> u32 {
-    PARAM_BASE + u32::from(row)
+    if row & HIGH_ROW != 0 {
+        high_location(row)
+    } else {
+        PARAM_BASE + u32::from(row)
+    }
 }
 
-/// The first `Location` an interpolated attribute takes: after the eight
-/// colour targets a fragment stage can write.
+/// The first `Location` an interpolated attribute takes: after the eight colour targets.
 const PARAM_BASE: u32 = 8;

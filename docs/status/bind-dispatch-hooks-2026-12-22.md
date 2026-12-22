@@ -8,7 +8,8 @@ CPU only: nothing here ran on a GPU or in the game. Data: `target/loop/w232-pcf-
 `list_record.other` is every hook that records under `FAM_RECORD_OTHER`: `Reset`, `IASetVertexBuffers`,
 `IASetIndexBuffer`, `IASetPrimitiveTopology`, `OMSetRenderTargets`, root constants and root arguments. The recorder
 stores the family only, and the w232 folded profiles are stack scans with impossible chains (`blend_factor;topology`),
-so **w232 gives no split of those 4.2 ms by hook**. `OMSetBlendFactor` records under no family at all.
+so **w232 gives no split of those 4.2 ms by hook**; a recording made with the families below does.
+`OMSetBlendFactor` records under no family at all (it is counted as title code).
 
 ## Cuts
 
@@ -82,8 +83,84 @@ To prove it, two loads of one binary, then compare `perf crit job hook list_reco
 
 ## Seen and left
 
-- `list.rs` `set_pipeline`: `d.writes = writes_of(pipeline).into()` allocates an `Arc<[u8]>` on every graphics bind,
-  and `ensure_published` follows it. Both are in files other branches own.
+- `set_pipeline`'s allocation per graphics bind: measured in the second pass below, and left.
 - `dispatch`: what is left in this area is `dispatch_hint`'s two global locks (about 0.1 ms, under the bar). The rest
   of the hook is the compute chain cut on 2026-12-21 (still not measured live) and root publishing.
 - Vertex/index binds look up `resource::MIRRORS` (a shared `RwLock`): not measured.
+
+# Second pass: the next recording names what is inside the hooks
+
+## What the recorder writes now
+
+One family a hook and one a part (`victory-core/src/critpath/event.rs`, `OWN_FAMILIES`); cuts by `record_part`.
+
+- `other` is split by method: `reset`, `vertex_buffers`, `index_buffer`, `root_constants`, `root_argument`,
+  `render_targets`, `topology`.
+- `set_pipeline.books` (shader list, skip/vignette check, bind notes, per-pipeline books), `.key` (the pipeline's
+  command), `.state` (list draw state), `.alloc` (the write-mask slice), `.delta` (dynamic state), `.roots` (root-table
+  publish), `(rest)` (stream push and everything between).
+- `dispatch.hooks` (devmem, taint, census, skin), `.roots`, `.hint`, `(rest)` (record, image dump).
+
+A part's time is taken out of the hook's, and both are written over the hook's own interval, so the walk charges a
+hook the same total as before. Stage spans and lock waits inside a part stay their own rows (`table_stamp` under
+`.roots`). `perf crit` and `victory-soak --critpath DIR` print `job hook list_record.<hook> ms (calls, us each)` and
+one `job hook   <name>` row a part; the headline keeps one term a hook. The file format did not change: w232's
+recording parses and gives the hook rows, without parts.
+
+## Cost
+
+Release, load ~24, `cargo bench -p victory-core --bench critpath`:
+
+| | recorder off | on |
+|---|---|---|
+| hook guard | 2.9 ns | 30 ns |
+| hook guard + 4 parts | 7.2 ns | 101 ns (about 18 ns a part) |
+| ring push (the event itself, 64 B) | - | 4.7 ns |
+
+- Time added while on: about 23k cuts a frame (w232 counts) x 18 ns = 0.4 ms of thread time over five threads, about
+  0.1 ms on the path. The guards were there before.
+- Events are one a family a burst, not one a call. w232's steady window has 7,511 events/frame over all threads (455 a
+  job thread). The new families add **at most 5,800 a frame** (every family active in every burst), so at most ~1,650 a
+  job thread.
+- The ring holds 16k events a thread and is now drained every 200 ms (was 500), so 80k events/s a thread. w232 lost
+  393k events, none on a `guest-23..27` thread (313k on `guest-20`). The file grows at most 1.8x (763 MB there; the cap
+  is 3 GiB).
+
+## The allocation in `set_pipeline`
+
+`d.writes = writes_of(pipeline).into()` is the one allocation a graphics bind makes. Five-thread bench, release: a new
+slice each bind 55.2 ns, the list's slice kept when equal 29.4 ns (one thread: 54.4 -> 29.8). **25 ns a bind**, times at
+most 2,928 binds a frame = 0.07 ms of thread time, about 0.03 ms on the path. **Under the 0.3 ms bar: left as it is.**
+(The test binary allocates with glibc, the game with mimalloc; several times the figure would still be under.) The
+`.alloc` row of the next load gives the live figure.
+
+The same run is a third reading of the first pass's table: at this load five threads show draw state `edit` 29 -> 29 ns
+and `snapshot` 62 -> 61 ns. The shards' gain depends on how much the job threads overlap, and only a live A/B says.
+
+## The next load
+
+In the main checkout, after the merge. This branch changes no translator source, but `main` since `e367afcc`
+(`VICTORY_BUILT_STRIDE`, `VICTORY_LITERAL_MASK`, on and keyed) needs a warm, so the load warms first:
+
+    scripts/shell cargo build --release -p victory -p victory-harness
+    scripts/load --warm w-hooks
+    target/release/victory-soak --critpath target/loop/w-hooks | rg 'job hook'
+
+`scripts/load` records the critical path by default, and `target/loop/w-hooks/report.txt` holds the same rows.
+
+## Proof
+
+- `victory-core`: a hook's parts and what is left add up to its time, stage spans excluded; a cut outside a hook writes
+  nothing; a hook inside a hook leaves the outer parts alone; every hook family has its own burst slot.
+- `victory-gpu` `each_recording_hook_and_each_part_writes_its_own_family`: the hooks, run with the recorder on, write
+  each of the names above (not `render_targets`, which would open a Vulkan device).
+- `victory-harness`: the rows from a made-up frame, and from one without parts.
+- Not proved: any live number, and that a game run's event volume stays inside the bound above.
+
+## Test runs of the second pass (`main` at the merge of `bcc48281`, debug, no Vulkan device, load 30-38)
+
+`cargo nextest run -p victory-core -p victory-harness -p victory-gpu --no-fail-fast`: 2391 passed, 3 failed, 70 skipped.
+The three assert CPU or elapsed time of a spin or a child: `critpath::tests::an_exact_span_carries_the_cpu_it_ran…`,
+`critpath::tests_hle::a_wait_leaves_a_checkpoint_pair…` (both passed in two earlier runs of this code),
+`run::grace_tests::a_child_that_handles_sigterm…` (not touched). The known `xqueue` width test failed in the run before
+and passed in this one.

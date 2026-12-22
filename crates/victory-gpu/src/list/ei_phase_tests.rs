@@ -6,11 +6,16 @@ fn field(name: &str) -> u64 {
     out.iter().find(|(k, _)| k == name).map(|(_, v)| *v).unwrap_or_else(|| panic!("no counter {name}"))
 }
 
-fn one_call(work: std::time::Duration) {
-    let _call = begin();
-    mark(Phase::Sig);
-    std::thread::sleep(work);
-    mark(Phase::KeepWhole);
+/// One hook call with `work` in `keep_whole`; returns the wall time around it, never less than what the hook saw.
+fn one_call(work: std::time::Duration) -> std::time::Duration {
+    let began = std::time::Instant::now();
+    {
+        let _call = begin();
+        mark(Phase::Sig);
+        std::thread::sleep(work);
+        mark(Phase::KeepWhole);
+    }
+    began.elapsed()
 }
 
 #[test]
@@ -27,21 +32,21 @@ fn every_call_is_timed_and_a_slow_one_is_counted_as_a_stall() {
     // One process per test (nextest): the switch is read once, before any call.
     // SAFETY: first thing in a single-threaded test process.
     unsafe { std::env::set_var("VICTORY_EI_PHASES", "all") };
-    for _ in 0..40 {
-        one_call(std::time::Duration::from_micros(10));
-    }
-    one_call(std::time::Duration::from_millis(12));
+    let mut walls: Vec<_> = (0..40).map(|_| one_call(std::time::Duration::from_micros(10))).collect();
+    walls.push(one_call(std::time::Duration::from_millis(12)));
     flush_here();
+    // On a loaded machine a quick call can be preempted for as long as a stall, and then counts as one.
+    let at_least = |ms| walls.iter().filter(|w| w.as_millis() >= ms).count() as u64;
     assert_eq!(field("t.ei.hook.calls"), 41);
-    assert_eq!(field("t.ei.hook.over_10ms"), 1);
-    assert_eq!(field("t.ei.hook.over_100ms"), 0);
+    assert!((1..=at_least(10)).contains(&field("t.ei.hook.over_10ms")));
+    assert!(field("t.ei.hook.over_100ms") <= at_least(100));
     assert!(field("t.ei.hook.max_us") >= 12_000);
     // `all`: every call is phased, unscaled; the sleep lands in the phase named by the mark after it.
     assert_eq!(field("t.ei.keep_whole.count"), 41);
     assert_eq!(field("t.ei.sig.count"), 41);
     assert!(field("t.ei.keep_whole.sum_us") >= 12_000);
     assert!(field("t.ei.keep_whole.max_us") >= 12_000);
-    assert_eq!(field("t.ei.keep_whole.over_1ms"), 1);
+    assert!((1..=at_least(1)).contains(&field("t.ei.keep_whole.over_1ms")));
     assert!(field("t.ei.sig.sum_us") < field("t.ei.keep_whole.sum_us"), "the work is in keep_whole, not sig");
     assert_eq!(field("t.ei.record.count"), 0);
 }

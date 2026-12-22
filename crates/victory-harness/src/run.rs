@@ -147,7 +147,29 @@ pub(crate) static LEADER: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 pub(crate) fn poll_exit(child: &mut std::process::Child) -> std::io::Result<Option<std::process::ExitStatus>> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let _guard = LEADER.lock();
+    // The lock cannot cover a tracer that gave up on a sample: its thread exits, and lets the child
+    // go, only after the guard is dropped.
+    #[cfg(target_os = "linux")]
+    if !may_reap(child.id()) {
+        return Ok(None);
+    }
     child.try_wait()
+}
+
+/// Whether `try_wait` can only return an exit. `waitpid` also reports the ptrace stops of a child
+/// traced by any of our threads, and `std` keeps such a stop as the exit status. `WNOWAIT` looks
+/// without consuming. An error (the child is already reaped) leaves the answer to `try_wait`.
+#[cfg(target_os = "linux")]
+fn may_reap(pid: u32) -> bool {
+    // SAFETY: waitid fills a zero-initialized siginfo_t and, with WNOWAIT, changes no state.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        if libc::waitid(libc::P_PID, pid, &mut info, flags) != 0 {
+            return true;
+        }
+        info.si_pid() != 0 && matches!(info.si_code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED)
+    }
 }
 
 /// Waits up to `limit` for the child to exit; whether it did.

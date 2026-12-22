@@ -16,7 +16,7 @@
 //!
 //! Off, every entry point is one relaxed load of a static. On, an event is one cache line written to the
 //! thread's own ring (`ring`), by a clock read (`Instant`, a vDSO call) and eight relaxed stores. A
-//! thread of its own appends the rings to `critpath-<suffix>.bin` beside `VICTORY_COUNTERS` twice a second
+//! thread of its own appends the rings to `critpath-<suffix>.bin` beside `VICTORY_COUNTERS` five times a second
 //! (`file`); `VICTORY_CRIT_PATH=<path>` names the file, `=signals` also records every signal, `=0` is off.
 
 use std::cell::Cell;
@@ -29,6 +29,7 @@ use std::time::Instant;
 mod dump;
 pub mod event;
 mod hle;
+mod record;
 pub mod file;
 pub mod park;
 pub mod ring;
@@ -38,10 +39,11 @@ mod wchan;
 
 pub use dump::{default_path, default_path_for, flush, register_family, register_image};
 pub use hle::{HleBegin, hle_begin, hle_end, hle_family, hle_mode, HleMode};
+pub use record::{RecGuard, list_closed, record_hook, record_part};
 pub use spin::{SPIN_GAP_NS, set_spin_gap_ns, spin_call, value_write};
 use dump::{RINGS, Registered, start};
 
-use event::{Event, FAM_RECORD_OTHER, Kind, NO_THREAD, SIGNAL_FENCE, span_flags};
+use event::{Event, Kind, NO_THREAD, SIGNAL_FENCE, span_flags};
 use ring::Ring;
 
 /// Events a thread's ring holds before the oldest are overwritten (1 MiB per thread).
@@ -55,7 +57,7 @@ const MIN_WAIT_NS: u64 = 1_000;
 /// The file stops growing here.
 pub(crate) const MAX_FILE_BYTES: u64 = 3 << 30;
 /// How often the writer thread appends the rings.
-pub(crate) const DUMP_EVERY_MS: u64 = 500;
+pub(crate) const DUMP_EVERY_MS: u64 = 200;
 
 pub(crate) static STATE: AtomicU8 = AtomicU8::new(0);
 pub(crate) static SIGNALS: AtomicU8 = AtomicU8::new(0);
@@ -109,6 +111,10 @@ pub(crate) struct Local {
     /// Time of outermost stage spans closed so far: a list-record hook subtracts what ran inside it.
     nested: Cell<u64>,
     bursts: [Cell<Burst>; NB],
+    /// Bit `i`: burst slot `i` holds calls.
+    live: Cell<u64>,
+    /// The record hook that is open: its parts so far (`record`).
+    hook: record::Open,
     last_poll: Cell<(u64, bool)>,
     /// The scheduler reading at the begin of each open exact span, by nesting depth (`stage_begin_exact`).
     sched: [Cell<Option<sched::Sched>>; SCHED_DEPTH],
@@ -137,7 +143,12 @@ impl Burst {
     const EMPTY: Burst = Burst { family: 0, count: 0, first: 0, last: 0, busy: 0 };
 }
 
-const NB: usize = 8;
+/// Burst slots of the record-hook families (`event::FAMILY_OWN` up): one each, found by index.
+const OWN_SLOTS: usize = event::OWN_SLOTS as usize;
+/// Burst slots shared by the other families (stage timers), found by search.
+const OTHER_SLOTS: usize = 8;
+const NB: usize = OWN_SLOTS + OTHER_SLOTS;
+const _: () = assert!(NB <= 64);
 const SCHED_DEPTH: usize = 8;
 const NO_RING: u16 = u16::MAX;
 
@@ -148,6 +159,8 @@ thread_local! {
         depth: Cell::new(0),
         nested: Cell::new(0),
         bursts: [const { Cell::new(Burst::EMPTY) }; NB],
+        live: Cell::new(0),
+        hook: record::Open::new(),
         last_poll: Cell::new((u64::MAX, false)),
         sched: [const { Cell::new(None) }; SCHED_DEPTH],
         wait_sched: Cell::new(None),
@@ -203,6 +216,7 @@ fn push(mut ev: Event) {
 
 fn flush_slot(l: &Local, i: usize) {
     let b = l.bursts[i].replace(Burst::EMPTY);
+    l.live.set(l.live.get() & !(1 << i));
     if b.count > 0 {
         let mut ev = Event::new(Kind::Span, b.last);
         (ev.a, ev.b, ev.c, ev.d, ev.flags) = (b.first, u64::from(b.family), b.count, b.busy, span_flags::APPORTION);
@@ -220,35 +234,37 @@ fn flush_bursts() {
 /// [`flush_bursts`] without ending the spin run: for an HLE call, which a spin run is made of.
 fn flush_bursts_only() {
     let _ = LOCAL.try_with(|l| {
-        (0..NB).for_each(|i| flush_slot(l, i));
+        let mut live = l.live.get();
+        while live != 0 {
+            flush_slot(l, live.trailing_zeros() as usize);
+            live &= live - 1;
+        }
         hle::flush(l);
     });
 }
 
+/// The slot `family`'s burst is in, or is to be put in (flushing what it evicts).
+fn slot_of(l: &Local, family: u16) -> usize {
+    let own = usize::from(family.wrapping_sub(event::FAMILY_OWN));
+    if own < OWN_SLOTS {
+        return own;
+    }
+    let held = |i: usize| l.bursts[i].get();
+    if let Some(i) = (OWN_SLOTS..NB).find(|&i| held(i).count > 0 && held(i).family == family) {
+        return i;
+    }
+    (OWN_SLOTS..NB).find(|&i| held(i).count == 0).unwrap_or_else(|| {
+        flush_slot(l, OWN_SLOTS);
+        OWN_SLOTS
+    })
+}
+
 fn burst_add(family: u16, begin: u64, end: u64, busy: u64) {
     let _ = LOCAL.try_with(|l| {
-        let mut slot = None;
-        for i in 0..NB {
-            let b = l.bursts[i].get();
-            if b.count > 0 && b.family == family {
-                slot = Some(i);
-                break;
-            }
+        let i = slot_of(l, family);
+        if l.bursts[i].get().count > 0 && begin.saturating_sub(l.bursts[i].get().last) > BURST_GAP_NS {
+            flush_slot(l, i);
         }
-        let i = match slot {
-            Some(i) if begin.saturating_sub(l.bursts[i].get().last) > BURST_GAP_NS => {
-                flush_slot(l, i);
-                i
-            }
-            Some(i) => i,
-            None => match (0..NB).find(|&i| l.bursts[i].get().count == 0) {
-                Some(i) => i,
-                None => {
-                    flush_slot(l, 0);
-                    0
-                }
-            },
-        };
         let mut b = l.bursts[i].get();
         if b.count == 0 {
             b = Burst { family, count: 0, first: begin, last: end, busy: 0 };
@@ -257,6 +273,7 @@ fn burst_add(family: u16, begin: u64, end: u64, busy: u64) {
         b.last = b.last.max(end);
         b.busy += busy;
         l.bursts[i].set(b);
+        l.live.set(l.live.get() | 1 << i);
     });
 }
 
@@ -347,40 +364,6 @@ pub fn span(family: u16) -> SpanGuard {
 impl Drop for SpanGuard {
     fn drop(&mut self) {
         stage_end(self.family, self.begin, StageMode::Exact);
-    }
-}
-
-/// A list-record hook call (`event::FAM_RECORD_*`): its own time, less the stage spans that ran inside it,
-/// is added to this thread's burst of that family.
-pub struct RecGuard {
-    family: u16,
-    begin: u64,
-    nested0: u64,
-}
-
-#[inline]
-pub fn record_hook(family: u16) -> RecGuard {
-    if !on() {
-        return RecGuard { family, begin: 0, nested0: 0 };
-    }
-    let nested0 = LOCAL.try_with(|l| l.nested.get()).unwrap_or(0);
-    RecGuard { family: if family < event::FAMILY_OWN { FAM_RECORD_OTHER } else { family }, begin: now_ns(), nested0 }
-}
-
-impl Drop for RecGuard {
-    fn drop(&mut self) {
-        if self.begin != 0 {
-            let end = now_ns();
-            let inner = LOCAL.try_with(|l| l.nested.get()).unwrap_or(0).saturating_sub(self.nested0);
-            burst_add(self.family, self.begin, end, end.saturating_sub(self.begin).saturating_sub(inner));
-        }
-    }
-}
-
-/// The title closed a list: the record bursts end here.
-pub fn list_closed() {
-    if on() {
-        flush_bursts();
     }
 }
 

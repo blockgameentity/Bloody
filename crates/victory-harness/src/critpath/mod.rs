@@ -16,6 +16,7 @@ mod fault;
 mod mmap;
 mod model;
 mod render;
+mod rows;
 mod spins;
 mod split;
 mod stall;
