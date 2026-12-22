@@ -85,7 +85,7 @@ fn deferred_totals_are_the_totals_of_the_inline_census_from_any_number_of_thread
         .map(|share| {
             std::thread::spawn(move || {
                 for (w, r, weight) in &share {
-                    note_raw(100, w, r, *weight);
+                    note_raw(100, w, r, *weight, 0);
                 }
             })
         })
@@ -109,10 +109,10 @@ fn frames_stay_apart_and_a_frame_in_progress_waits_until_it_is_over() {
     let _ = take(true);
     let (a, b) = (workload(1, 50), workload(2, 50));
     for (w, r, weight) in &a {
-        note_raw(200, w, r, *weight);
+        note_raw(200, w, r, *weight, 0);
     }
     for (w, r, weight) in &b {
-        note_raw(201, w, r, *weight);
+        note_raw(201, w, r, *weight, 0);
     }
     // Frame 200 was left by frame 201's first note; 201 is the thread's current one (the title's counter is
     // 0 in a test, so it is not over).
@@ -134,7 +134,7 @@ fn a_thread_that_outruns_the_worker_keeps_its_last_frames_and_counts_the_rest_as
     let _ = take(true);
     let before = DROPPED.load(Relaxed);
     for frame in 300..300 + MAX_DONE as u64 + 3 {
-        note_raw(frame, &[], &[(0x10_0000, 4096)], 1);
+        note_raw(frame, &[], &[(0x10_0000, 4096)], 1, 0);
     }
     let frames = take(true);
     // `MAX_DONE` finished frames and the one in progress; the older ones were dropped (counted).
@@ -190,7 +190,7 @@ fn bench_census_hook() {
                         for (w, r, weight) in &work {
                             let one = Instant::now();
                             if deferred {
-                                note_raw(1000 + frame, w, r, *weight);
+                                note_raw(1000 + frame, w, r, *weight, 0);
                             } else {
                                 let t = census(w, r, *weight, &mut |a, n| *memo.entry((a, n)).or_insert_with(|| locked_classify(a, n)));
                                 std::hint::black_box(t);
@@ -218,4 +218,20 @@ fn bench_census_hook() {
     }
     stop.store(true, Ordering::Relaxed);
     promoter.join().unwrap();
+}
+
+#[test]
+fn a_dropped_dispatch_is_counted_apart_from_pcie_traffic() {
+    let _serial = crate::test_serial::lock();
+    let _ = take(true);
+    let frame = 16;
+    note_raw(frame, &[], &[(0x20_2000, 100)], 1, 0); // host.cooling, runs
+    note_raw(frame, &[(0x20_2000, 100)], &[(0x20_2000, 100)], 1, 2); // the same range, dropped
+    let mut seen = Vec::new();
+    let t = process(take(true), &mut |a, n| classify(a, n), &mut |_, _, w| seen.push(w), &mut || {});
+    assert_eq!(t.host_bytes(Access::Read), 100);
+    assert_eq!(t.host_bytes(Access::Write), 0);
+    assert_eq!(t.bytes[2 + Access::Read as usize].iter().sum::<u64>(), 100);
+    assert_eq!(t.bytes[2 + Access::Write as usize].iter().sum::<u64>(), 100);
+    assert_eq!(seen, vec![[1, 0]], "the queue-state census sees only what runs");
 }

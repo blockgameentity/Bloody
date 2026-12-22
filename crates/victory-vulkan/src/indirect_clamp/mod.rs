@@ -41,6 +41,8 @@ use crate::stream::Command;
 pub mod draw;
 pub mod gpu;
 mod log;
+mod emit;
+mod hoist;
 mod null_skip;
 mod one_dim;
 pub mod precise;
@@ -54,6 +56,8 @@ pub(crate) mod tests;
 #[cfg(test)]
 mod tests_null;
 #[cfg(test)]
+mod tests_hoist;
+#[cfg(test)]
 mod tests_draw;
 #[cfg(test)]
 mod tests_scope;
@@ -65,6 +69,8 @@ mod tests_one_dim;
 pub use log::fields;
 pub use null_skip::enabled as skip_null_enabled;
 pub use one_dim::clamp_record;
+pub use scope::covers_clamp_read;
+use emit::emit;
 
 /// Bytes of one mesh-task or dispatch argument record (three `u32`).
 pub const RECORD: u64 = 12;
@@ -222,17 +228,22 @@ pub struct Redirect {
 #[derive(Debug, Default)]
 pub struct Plan {
     pub batches: Vec<Batch>,
-    at: HashMap<usize, usize>,
+    at: HashMap<usize, Vec<usize>>,
     redirects: HashMap<usize, Redirect>,
     /// Indirect commands left without a batch because their pipeline bind is null ([`null_skip`]).
     pub skipped_null: u32,
 }
 
 impl Plan {
-    /// The batch to record in front of command `index`.
+    /// The first batch to record in front of command `index`.
     pub fn batch_at(&self, index: usize) -> Option<(usize, &Batch)> {
-        let b = *self.at.get(&index)?;
+        let b = *self.at.get(&index)?.first()?;
         Some((b, &self.batches[b]))
+    }
+
+    /// Every batch to record in front of command `index`, in order.
+    pub fn batches_at(&self, index: usize) -> impl Iterator<Item = (usize, &Batch)> {
+        self.at.get(&index).into_iter().flatten().map(|&b| (b, &self.batches[b]))
     }
 
     /// The redirect of command `index`.
@@ -254,10 +265,6 @@ struct Item {
     /// Words of one record (3, 4 or 5).
     words: u32,
     count: Option<(vk::Buffer, u64)>,
-}
-
-fn align16(v: u64) -> u64 {
-    (v + 15) & !15
 }
 
 /// Commands a run of draws may contain without anything being written that
@@ -345,6 +352,20 @@ pub fn plan_with(commands: &[Command], mode: Barriers) -> Plan {
 /// [`plan_with`] with the answer to "may the compute pipeline with this raw handle write
 /// memory" given ([`Barriers::Exact`] asks it).
 pub fn plan_oracle(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -> bool) -> Plan {
+    let mut plan = place_batches(commands, mode, may_write);
+    if hoist::enabled() {
+        hoist::apply(&mut plan, commands);
+    }
+    plan
+}
+
+/// [`plan_with`] with every batch still in front of its first indirect command.
+#[cfg(test)]
+pub(crate) fn plan_unhoisted(commands: &[Command], mode: Barriers) -> Plan {
+    place_batches(commands, mode, &|pipeline| writes::of(pipeline).any())
+}
+
+fn place_batches(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -> bool) -> Plan {
     let mut plan = Plan::default();
     if !enabled() {
         return plan;
@@ -466,35 +487,6 @@ pub fn plan_oracle(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64)
     plan
 }
 
-/// Whether `barrier` makes earlier writes visible to a *compute shader's storage read*, which is
-/// how the clamp reads the records. [`Barriers::Title`] relies on the title's barrier in front of
-/// a batch for that (a title barrier that only names `DRAW_INDIRECT` / `INDIRECT_COMMAND_READ` as
-/// its consumer, as for an `ExecuteIndirect`, would not cover it). Image barriers carry no buffer
-/// memory dependency.
-pub fn covers_clamp_read(barrier: &crate::command::Barrier) -> bool {
-    use crate::command::Barrier;
-    use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
-    let reads = A::SHADER_READ | A::SHADER_STORAGE_READ | A::MEMORY_READ;
-    match *barrier {
-        Barrier::Memory { dst_access, .. } => dst_access.intersects(reads),
-        Barrier::MemoryScoped { dst_stage, dst_access, .. } => {
-            dst_stage.intersects(S::COMPUTE_SHADER | S::ALL_COMMANDS) && dst_access.intersects(reads)
-        }
-        Barrier::Image { .. } => false,
-    }
-}
-
-fn place(plan: &mut Plan, batch: usize, item: &Item, g: &Group, rel: u64) {
-    plan.redirects.insert(
-        item.index,
-        Redirect {
-            batch,
-            dst: g.dst + rel,
-            count_dst: item.count.map(|_| g.count_dst),
-        },
-    );
-}
-
 /// Commands an indirect-dispatch span ([`Barriers::Title`]) may contain: other dispatches and
 /// state. A draw, a barrier, a copy, a pass edge, a query: anything else ends it.
 fn continues_span(command: &Command) -> bool {
@@ -514,87 +506,3 @@ fn flush(plan: &mut Plan, run: &mut Run) {
     }
 }
 
-/// Bytes of `records` records of `words` words.
-fn span(records: u32, words: u32) -> u64 {
-    u64::from(records) * u64::from(words) * 4
-}
-
-/// Turns one run into a batch: items of one buffer and record size with no
-/// count word merge into shared copies when their ranges touch and their
-/// records line up.
-fn emit(plan: &mut Plan, kind: Kind, items: Vec<Item>, consumers: Vec<u64>) {
-    let start = items.iter().map(|i| i.index).min().unwrap_or(0);
-    let batch = plan.batches.len();
-    let mut groups: Vec<Group> = Vec::new();
-    let mut bytes = 0u64;
-    let (counted, plain): (Vec<&Item>, Vec<&Item>) = items.iter().partition(|i| i.count.is_some());
-    for item in counted {
-        let dst = bytes;
-        bytes = align16(bytes + span(item.records, item.words));
-        let count_dst = bytes;
-        bytes += 16;
-        groups.push(Group {
-            src: item.src,
-            src_offset: item.src_offset,
-            records: item.records,
-            words: item.words,
-            count: item.count,
-            dst,
-            count_dst,
-        });
-        place(plan, batch, item, &groups[groups.len() - 1], 0);
-    }
-    let mut plain = plain;
-    plain.sort_by_key(|i| (vk::Handle::as_raw(i.src), i.words, i.src_offset));
-    let mut members: Vec<(usize, &Item)> = Vec::new();
-    let mut open: Option<usize> = None;
-    for item in plain {
-        let rec = u64::from(item.words) * 4;
-        let end = item.src_offset + span(item.records, item.words);
-        match open.map(|g| (g, &groups[g])) {
-            // A record of one draw read from the middle of another's would be judged at the
-            // wrong word: only records that line up merge.
-            Some((g, cur))
-                if cur.src == item.src
-                    && cur.words == item.words
-                    && (item.src_offset - cur.src_offset) % rec == 0
-                    && item.src_offset <= cur.src_offset + span(cur.records, cur.words) + MERGE_GAP =>
-            {
-                let new_end = end.max(cur.src_offset + span(cur.records, cur.words));
-                groups[g].records = ((new_end - cur.src_offset) / rec) as u32;
-                members.push((g, item));
-            }
-            _ => {
-                groups.push(Group {
-                    src: item.src,
-                    src_offset: item.src_offset,
-                    records: item.records,
-                    words: item.words,
-                    count: None,
-                    dst: 0,
-                    count_dst: 0,
-                });
-                open = Some(groups.len() - 1);
-                members.push((groups.len() - 1, item));
-            }
-        }
-    }
-    // Plain groups were pushed after the counted ones and have no ring
-    // offsets yet: lay them out now that their sizes are final.
-    for g in groups.iter_mut().filter(|g| g.count.is_none()) {
-        g.dst = bytes;
-        bytes = align16(bytes + span(g.records, g.words));
-    }
-    for (g, item) in members {
-        let rel = item.src_offset - groups[g].src_offset;
-        place(plan, batch, item, &groups[g], rel);
-    }
-    plan.at.insert(start, batch);
-    plan.batches.push(Batch {
-        start,
-        kind,
-        groups,
-        bytes,
-        consumers,
-    });
-}

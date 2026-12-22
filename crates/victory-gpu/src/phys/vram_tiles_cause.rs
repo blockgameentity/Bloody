@@ -104,6 +104,31 @@ pub(crate) fn cpu_census(start: u64, len: u64) -> (u64, u64, u64, u64) {
     (granules, excluded, hostile, collateral)
 }
 
+/// `[granules, tiles, banned, cooling]` of `[start, start + len)`: how much of a view keeps it on the host (`placement-kernel|`).
+pub(crate) fn granule_census(start: u64, len: u64) -> [u64; 4] {
+    let _tag = super::reglock::tag(super::reglock::Site::Cause);
+    let hi = start.saturating_add(len).saturating_add(GRANULE - 1) & !(GRANULE - 1);
+    let now = crate::frame::current();
+    let reg = REG.lock();
+    let mut out = [0; 4];
+    let mut va = start & !(GRANULE - 1);
+    while va < hi {
+        out[0] += 1;
+        if reg.owner(va).is_some() {
+            out[1] += 1;
+        } else if let Some(run) = super::super::run_at(va).filter(|r| r.fd >= 0 && r.va + r.len >= va + GRANULE) {
+            let key = (run.backing, (run.offset + (va - run.va)) / GRANULE);
+            if reg.is_host(key) {
+                out[2] += 1;
+            } else if reg.is_host_or_cooling(key, now) {
+                out[3] += 1;
+            }
+        }
+        va += GRANULE;
+    }
+    out
+}
+
 /// Frames a view's tiles stay on the host when its cause never expires (a permanently banned page).
 pub(super) const PERMANENT_HOLD_FRAMES: u64 = 240;
 

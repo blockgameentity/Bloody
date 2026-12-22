@@ -19,6 +19,7 @@
 pub mod accel;
 pub mod accel_passes;
 pub mod allocator;
+pub mod barrier_ask;
 pub mod barrier_census;
 pub mod barrier_ranges;
 pub mod bisect;
