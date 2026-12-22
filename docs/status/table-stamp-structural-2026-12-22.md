@@ -31,8 +31,9 @@ today (`VICTORY_RESOLVE_LICM`), not all (table below); **the GPU time is not mea
 | stage | what | `table_stamp` on the path |
 |---|---|---|
 | 0, landed | `VICTORY_TABLE_SLOT_SKIP` off by default | 11.2 -> ~10.8 |
-| 1, landed, off | page table format (`victory_vulkan::title_pages`) and its walk in the resolve helpers (`VICTORY_TITLE_ADDR=1`) | 0 (enabler) |
-| 2 | the host publishes the table (imports, tile publishes), buffer records are stamped as tagged title addresses, their scan only checks seal + tag | ~6 |
+| 1, landed, off | page table and its lookup in the resolve helpers (`VICTORY_TITLE_ADDR=1`) | 0 (enabler) |
+| 2, landed, off | the host publishes the table and tags buffer records; the CPU does the same work as before | 0 |
+| 2b | a tagged record's scan checks seal + tag only (no memo lookup, no frame or world rule) | ~6 |
 | 3 | textures through a GPU record -> Set 1 slot table, stamp at creation, no table scan | ~1 |
 
 A 10x cut needs stage 3. Stage 2 alone is under 2x.
@@ -46,70 +47,124 @@ from that work, not from a bench. Runtime switch, no warm; `=1` = old. Skipped s
 ordinary path (witness, memo), which writes the same bytes
 (`the_bytes_a_partial_stamp_leaves_are_those_of_a_whole_one`).
 
-### Stage 1
+### Stage 1 and 2: what is in the tree
 
-- Format and walk: module docs of `title_pages.rs` and `emitter/title_addr.rs`. Tag = bit 63 of the address
-  word; 64 KiB granules; 40-bit span; root address at guard header +48. Unpublished, unmapped or out of span =
-  null view.
-- Only whole granules are mapped. A view that is not `covers()`-ed is stamped with a device address, as today.
-- Calls sit in the five resolve paths that read +16 (`memory_guard`, `memory_guard_fns`, `load_bounds_emit`,
-  `resolve_write`, `view_direct`).
-- Keyed in both key lists. Off = the module as before (`off_is_the_module_as_before`).
-- The source edit changes the translator hash: the next load needs a warm even with the switch off. Batch it
-  with other emitter changes.
-- Nothing publishes the table and nothing tags an address yet: do not set the switch on a live run.
+`VICTORY_TITLE_ADDR=1`, off, keyed. The source edit changes the translator hash: the next load needs a warm even
+with the switch off.
 
-Tests (CPU): `tests_title_addr` (direct and bounded resolves: a tagged address with the table stores what the
-device address stores; untagged passes; unpublished, unmapped and past-span drop), `title_pages` unit tests,
-key audit. The modules built are `spirv-val` clean.
+- Stamped word: `TAG (bit 63) | (title - 0x70_0000_0000)`. Window 64 GiB; every XMem arena of w232 lies in
+  `0x70..0x80_0000_0000`.
+- Table: one `u32` per 64 KiB granule (device address >> 12, 0 = none), 4 MiB, host-visible and device-local
+  (`Class::Upload`), written in place. Its address is at guard header +48.
+- Tagged: buffer views (not constants, not textures) whose device address is what a plain host import answers,
+  with every granule of the view wholly inside that import. Everything else keeps the device stamp: partial
+  granules, device addresses not 4 KiB aligned or past 2^44, VRAM tile answers, device-local windows, top-level
+  structure views, the heap-scan and constant-view paths.
+- The stamped length is clamped by `stamp_room` from the device address before tagging, as before.
 
-### Stage 2, what has to be solved
+### The lookup: which form, and why
 
-- Publish order: the table must change only when no in-flight submission still needs the old entry. This is
-  the main risk (tile publishes and import retires).
-- A test or audit that every reader of the slot's +16 goes through `title_address`: the sim runs one program in its
-  direct and load-bounds variants, not each of the five helpers on its own.
-- The stamped length is no longer clamped by `stamp_room`; the guard's reach on the translated address has to
-  cover that.
-- CPU readers of stamp words (`desc_trace`, frame dump, capture, `STAMP_VERIFY`, `TABLE_MIRROR`) need to
-  translate or skip.
-- A guard-less module passes the tag through: the host must not tag for one.
-- Host memory: 32 KiB per 256 MiB of mapped span, plus a 32 KiB root.
+| | dependent loads per resolve | needs | span |
+|---|---|---|---|
+| two levels (stage 1 as first built) | 3 (header, root, leaf) | device address only | 2^40 |
+| (a) flat 2^24 entries, sparse | 1 | `sparseBinding`, `sparseResidencyBuffer`, `residencyNonResidentStrict` (else a zero page bound over every hole), a sparse queue for binds, and the two-level table as fallback | 2^40 |
+| (b) reuse root and leaf within an invocation | 1-3 | a cache keyed on the address bits, per invocation | 2^40 |
+| **chosen: flat window, header word cached** | **1** | `bufferDeviceAddress` only | 2^36 at `0x70_0000_0000` |
+
+The window makes (a)'s flat table small enough to be an ordinary 4 MiB buffer, so no sparse features, no binds and
+no second code path; Pascal has all it needs. What (b) was after is in it: the table's address is read once, in
+`main`'s entry block, into a `Private` variable. An address outside the window keeps the device stamp.
+
+**Hoisting** was checked first (12 kernels, `%main` off against on): 11 show only added blocks, no line removed or
+moved, so `RESOLVE_LICM`/`GVN_ROOT` hoist a translated resolve exactly where they hoisted the plain one (the
+lookup is inside the helper they act on). The exception is `edd83d08`: the larger helper crosses the inline
+budget there, and 4 `translate_title` and a few typed-load calls stay calls. The copies in loops are
+`inline_loops` putting helper bodies into loops, as it does with the switch off.
+
+### The in-flight rule
+
+An entry is read by a submission at any time while it runs. When an import moves or memory is unmapped, every
+submission recorded or issued before the change may still read the old entry; a submission issued later may read
+the old or the new one.
+
+What keeps that safe is not the table. **A translated address goes through the pointer guard like any device
+address**, and the guard's listing is what holds import memory:
+
+1. A retired import stays alive and listed until the graphics queue is `MARGIN` (256) submissions past the
+   retire and the compute work issued before it is done (`remap::retire_unlisted`). Then it is unlisted, and it
+   is freed only after the table without it is published and drained.
+2. So an old entry names listed, live memory or an address the guard refuses (loads 0, stores dropped). It can
+   not reach freed memory. This is the same guarantee a stale device stamp has today.
+3. An entry is written only with the import table held for reading, and only for granules wholly inside one
+   import, whose memory is the title's live pages (an import is never a copy: nothing is half-copied).
+4. A change of the import table (`overlay::insert`/`remove`, `retire_range`, `register_import`,
+   `drop_windows_of_buffer`) queues a `Refresh` on the same retire list, holding the entries as they are at the
+   change. When the old work has drained, each of those still unchanged follows the current import or goes to 0;
+   one published since stays (applying the map's newest state to it would take a later change's memory from
+   work that is still allowed to read it: the randomised test found exactly that). A restamp publishes the new
+   mapping sooner.
+5. An entry is one aligned `u32`: a concurrent reader gets the old or the new value.
+6. Tile promotion and demotion do not touch the table: it maps host imports only. A restamp after a promotion
+   writes the window's device address over the tagged word, as it does over a device stamp.
+
+Limits of the guarantee: it is about memory safety and about work from before a change. After a move, a later
+submission whose record was not restamped follows the table: the new pages (which is what the title's address now
+means), where a device stamp would have read the retiring ones; after an unmap it reads the old pages until the
+retire list drains, then nothing, as a device stamp does. If the device address of freed memory were given
+to a new import, an entry not yet refreshed would read that; a refresh is due no later than the free (it is late
+only when the import table was busy at that moment), and the randomised test covers only its own addresses.
+
+Without the pointer guard the module does not translate, and the host publishes no table (`title_pages_open` runs
+only from `sanitize::open`).
+
+### Host readers of a stamped address
+
+| reader | how it is safe |
+|---|---|
+| `stamp_cas::holds` (memo, witness, "already stamped") | a tagged word that translates to the wanted device address counts as held |
+| `stamp_note` read-back warning | same |
+| stamp memo, stamp index, heap mirror, `stamp_room` | keep the device address, taken before tagging |
+| `parameters_in` | root parameters, not slot words |
+| taint, placement census | read words 0..3 (object and view), not +16 |
+| table mirror, table cache, table shared | copy and compare bytes |
+| tex_lazy | texture records only; never tagged |
+| indirect, vertex and index binds | the title's own GPU addresses, not records |
+| frame dump, capture and replay, `DUMP_VIEWS`, `DUMP_BUFFER`, image dumps, desc trace, stamp verify, scratch audit, stamp traces, placement kernels | **nothing is tagged while one of their switches is set** (`title_stamp::HOST_READERS`) |
+
+GPU readers: the five resolve helpers that read +16 (`resolve_table_view`, `resolve_table_address`,
+`resolve_table_bounds`, `resolve_table_load_stride`, `resolve_table_write`), each with a test. A hand-made module
+(`VICTORY_SPIRV_OVERRIDE`) would see the tagged word; the guard refuses it.
+
+### Tests (CPU)
+
+- `tests_title_addr`: per helper, tagged = device-stamped stores; untagged passes; unpublished, unmapped and
+  past-window drop. Off = the module as before.
+- `title_stamp` tests: 3,000 random maps, moves, windows, unmaps and stamps with submissions in flight, against
+  the real retire list and import-map edits; every record that was current at submit (table = import map) reads
+  live, listed memory holding its title address until the submission completes. The same run with the wait removed fails (8 of 8
+  seeds).
+- `title_pages`: whole granules only, unencodable addresses refused, refresh adds nothing.
+- Not tested: the Vulkan allocation and header write (`title_pages_open`), and the stamp paths end to end (they
+  need a descriptor record and an import from a device).
 
 ## GPU cost of `VICTORY_TITLE_ADDR=1` on w232's top 10 pipelines (static SPIR-V, 2026-12-22)
 
-`scripts/kernel-static` off/on, wave 32, the 12 stages of the ten pipelines of `report.txt`'s `tax` list. A tagged
-resolve adds ~44-49 SPIR-V instructions and **3 dependent loads** (header +48, root, leaf); an untagged one adds a
-compare and a branch. "copies" = added global loads / 3, the translate sites after the emitter's inlining.
-
-| program | ms/frame (pipeline) | instrs off -> on | copies | of them in a loop |
-|---|---|---|---|---|
-| b2c93c42 ShadowMasks_Checkerboard_NoHair | 3.1 | 29628 -> 30293 (+2.2 %) | 15 | 14 |
-| af41f5f8 + 3e15e653 LinearDepthSkin | 1.8 | +49 each (+0.4 %, +13 %) | 1 + 1 | 0 |
-| e93df671 GatherRaymarchedLocalLights16 | 1.8 | 30179 -> 30918 (+2.4 %) | 16 | 15 |
-| 19f092b5 ScreenProbes_ActivateRays | 1.6 | 74353 -> 79903 (+7.5 %) | 126 | 125 |
-| 0c9f3d9e ShadowMasks_HairOnly | 1.4 | 38319 -> 38984 (+1.7 %) | 15 | 14 |
-| 606e9bee + 000d0757 TiledLighting | 0.8 | +49 each (+6.8 %, +0.4 %) | 1 + 1 | 0 |
-| 5f4a8014 FinalGather | 0.8 | 7735 -> 7784 (+0.6 %) | 1 | 0 |
-| 8e2d5008 ReconstructRaymarch | 0.8 | 15337 -> 15386 (+0.3 %) | 1 | 0 |
-| 4f426e1f SSSPrefilterHalf | 0.7 | 4878 -> 4928 (+1.0 %) | 1 | 0 |
-| edd83d08 ScreenProbe_RayMiss | 0.7 | 41112 -> 42244 (+2.8 %) | ~41 | ~40 |
-
-"In a loop" is static: how often a copy runs per invocation is not known.
-
-**Against the CPU side:** today the switch saves **0 ms** (nothing publishes the table or tags an address), and the
-stage 2 saving (~5 ms of `table_stamp` on the path) is an estimate. The GPU side is real added work, up to 3 extra
-dependent loads at every resolve, in loops in five of the ten. Neither side is shown to win, so it **stays opt-in**.
-Before stage 2 the walk has to get cheaper (cache the root and leaf address per invocation, or hoist the walk with
-the resolve) or the gate below has to show it is free.
+@@COST@@
 
 ## Not proved
 
-Any live gain; the GPU cost of the walk; publish ordering; the tile integration; the critical-path estimates.
+Any live run at all; any gain (stage 2 saves nothing); the GPU time of the lookup; that a 4 KiB-aligned import
+address is what this driver gives (else nothing is tagged: see the gate below); untracked copies of a tagged
+record across a tile promotion (they keep reading the host import, as device-stamped copies do).
 
-## GPU asks
+## GPU run that settles it
 
-1. After a load on this branch: `t.table_stamp`, `table_shared.{miss_new,miss_content}` and
-   `--ab-live 'plain,VICTORY_TABLE_SLOT_SKIP=1'` (runtime, no extra warm).
-2. Before stage 2: a gate that times a resolve-heavy dispatch with a direct address against a tagged one, table
-   in VRAM and in host memory. If the walk costs more than it saves on the GPU tail, stop at stage 1.
+One warm and one A/B, same build, runtime otherwise plain:
+
+1. `scripts/load --warm ta-base` then `scripts/load --warm ta-on VICTORY_TITLE_ADDR=1` (keyed: two SPIR-V sets).
+2. `./target/release/victory-soak --ab-live 'plain,VICTORY_TITLE_ADDR=1' --ab-skip-warm` with the load's flags,
+   under `scripts/gpu`. Read GPU ms/frame and the five pipelines of the table above, the log line
+   `the title table is published`, no Xid, `ptr_guard.refused` not above plain, and the same picture.
+
+The switch only costs GPU time until stage 2b exists. Stage 2b is worth building if that GPU delta is under the
+~6 ms of CPU path it could remove, and the run is GPU-idle enough for the CPU side to matter.
