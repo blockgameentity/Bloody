@@ -282,7 +282,9 @@ fn new_list(
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command list");
-    object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
+    let list = boxed(kind, pipeline, false);
+    crate::ab::list_reset(std::ptr::from_ref(&*list) as usize);
+    object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
 
 /// A list; with `thin` one whose calls are written down (it has no host list).
@@ -357,6 +359,7 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
     unsafe { (*this.cast::<List>()).stamp_ticket.store(stamp_defer::UNCLOSED, std::sync::atomic::Ordering::SeqCst) };
     crate::fence_serial::forget(this);
     crate::skin_order::forget(this);
+    crate::ab::list_reset(this as usize);
     crate::phys::vram_tiles_wait::forget_list(this as usize);
     value_wait_diag::forget(this);
     // A wait recorded and never submitted goes with the recording.
@@ -771,6 +774,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
             }
         }
         if crate::pipeline::compute::is_compute(&shaders) {
+            let _ab = crate::ab::list_scope(this as usize);
             let command = crate::pipeline::compute::bind_command(&shaders).filter(|_| !skipped);
             // A bind that binds nothing leaves the tables set under it unstamped; a live one pays them (`roots::owed`).
             roots::owed::set_compute_state(this, command.is_none());

@@ -26,13 +26,13 @@ mod owners;
 pub mod lockstat;
 pub mod memory;
 mod smaps;
+mod totals;
+pub(crate) use totals::stage_totals;
 #[cfg(windows)]
 mod winws;
-
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
-
 use parking_lot::Mutex;
 
 use hist::Hist;

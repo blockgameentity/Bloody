@@ -31,6 +31,7 @@ pub(crate) fn present_frame(this: This, frame: u64, shown: Option<usize>) {
         {
             crate::isolator::on_present();
             crate::skin_alloc::on_present();
+            crate::ab::presented(frame);
             crate::queue_timeline::presented(frame);
             let queue = this as usize;
             shared.xq().run_after(queue, move |_| {
@@ -47,6 +48,7 @@ pub(crate) fn present_frame(this: This, frame: u64, shown: Option<usize>) {
             }
             crate::isolator::on_present();
             crate::skin_alloc::on_present();
+            crate::ab::presented(frame);
             crate::queue_timeline::presented(frame);
             tail(frame, shown);
         }
