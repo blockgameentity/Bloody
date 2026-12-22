@@ -16,6 +16,7 @@ mod first_lane;
 mod flow;
 mod lanes;
 mod lowering;
+mod stop;
 mod types;
 mod view;
 mod walk;
@@ -84,7 +85,7 @@ pub fn check(entry: &Entry, p: &Program) -> Result<(), String> {
             .filter(|(b, i, _)| !body.as_ref().is_some_and(|r: &body::Range| r.contains(*b, *i)))
             .map(|x| x.2)
             .collect();
-        derive::check(site, p, &insts).map_err(at)?;
+        derive::check(site, p, &walk, &insts).map_err(at)?;
         cuts.push(flow::Cut { site, walk, body });
     }
     for (a, first) in cuts.iter().enumerate() {
@@ -128,3 +129,6 @@ mod tests {
 #[cfg(test)]
 #[path = "rt_tables/lane_tests.rs"]
 mod lane_tests;
+#[cfg(test)]
+#[path = "rt_tables/stop_tests.rs"]
+mod stop_tests;

@@ -109,4 +109,26 @@ fn wrong_tables_are_refused(entry: &Entry, ir: &victory_shader::ir::Program) {
         let bad = Entry { ours: entry.ours, theirs: entry.theirs, name: entry.name, sites };
         assert!(rt_tables::check(&bad, ir).is_err(), "{}: accepted with {what}", entry.name);
     }
+    // The ray flags the code has to show, of every site.
+    for k in 0..entry.sites.len() {
+        let site = &entry.sites[k];
+        let mut wrong = Vec::new();
+        let mut s = copy(site);
+        s.flags ^= flags::ACCEPT_FIRST_HIT_AND_END_SEARCH;
+        wrong.push(("accept-first-hit flipped", s));
+        let mut s = copy(site);
+        s.flags ^= flags::FORCE_OPAQUE;
+        wrong.push(("force-opaque flipped", s));
+        if site.body.is_some() {
+            let mut s = copy(site);
+            s.body = None;
+            s.flags = s.flags & !flags::FORCE_NON_OPAQUE | flags::FORCE_OPAQUE;
+            wrong.push(("its candidate body left out", s));
+        }
+        for (what, s) in wrong {
+            let sites: Vec<Site> = entry.sites.iter().map(copy).enumerate().map(|(i, o)| if i == k { copy(&s) } else { o }).collect();
+            let bad = Entry { ours: entry.ours, theirs: entry.theirs, name: entry.name, sites: Box::leak(sites.into_boxed_slice()) };
+            assert!(rt_tables::check(&bad, ir).is_err(), "{} site {k}: accepted with {what}", entry.name);
+        }
+    }
 }
