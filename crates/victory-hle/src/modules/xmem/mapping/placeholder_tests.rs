@@ -185,7 +185,12 @@ fn no_other_mapping_lands_in_a_placeholder_while_it_is_carved() {
             })
         })
         .collect();
-    for round in 0..300 {
+    // On a busy machine the other threads hardly run: more rounds until they probed enough.
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    for round in 0.. {
+        if round >= 300 && (probes.load(Relaxed) > 1000 || std::time::Instant::now() > give_up) {
+            break;
+        }
         let base = placeholder(total);
         *range.write() = Some((base, total));
         for i in 0..PIECES {
