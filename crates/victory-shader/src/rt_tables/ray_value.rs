@@ -108,7 +108,7 @@ fn mask_of(holds: impl Fn(usize) -> bool) -> u8 {
 }
 
 /// The straight code every way into E runs last, first block first.
-fn before(p: &Program, w: &[bool], e: usize) -> Vec<usize> {
+pub(super) fn before(p: &Program, w: &[bool], e: usize) -> Vec<usize> {
     let mut chain = Vec::new();
     let mut at: Vec<usize> = p.blocks[e].preds.iter().copied().filter(|&q| !w[q]).collect();
     while let [b] = at[..] {
