@@ -23,6 +23,9 @@ static COUNT_CLAMPED: AtomicU64 = AtomicU64::new(0);
 pub(super) static BATCHES: AtomicU64 = AtomicU64::new(0);
 pub(super) static DRAW_BATCHES: AtomicU64 = AtomicU64::new(0);
 pub(super) static GROUPS: AtomicU64 = AtomicU64::new(0);
+/// `vkCmdDispatch` calls the batches recorded, and those of them with a range table ([`super::table`]).
+pub(super) static DISPATCHES: AtomicU64 = AtomicU64::new(0);
+pub(super) static TABLE_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 pub(super) static RECORDS: AtomicU64 = AtomicU64::new(0);
 pub(super) static SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// Indirect commands that got no batch because their pipeline bind was null ([`super::null_skip`]).
@@ -43,6 +46,8 @@ pub fn fields() -> Vec<(&'static str, u64)> {
         ("indirect.clamp_batches", BATCHES.load(Relaxed)),
         ("indirect.clamp_draw_batches", DRAW_BATCHES.load(Relaxed)),
         ("indirect.clamp_groups", GROUPS.load(Relaxed)),
+        ("indirect.clamp_dispatches", DISPATCHES.load(Relaxed)),
+        ("indirect.clamp_table_dispatches", TABLE_DISPATCHES.load(Relaxed)),
         ("indirect.clamp_records", RECORDS.load(Relaxed)),
         ("indirect.clamp_skipped", SKIPPED.load(Relaxed)),
         ("indirect.clamp_skipped_null", SKIPPED_NULL.load(Relaxed)),
@@ -68,6 +73,33 @@ fn name_of(raw: u64) -> String {
     }
 }
 
+/// Device address and record count of a batch's first six ranges, formatted only when logged.
+pub(super) struct Args {
+    list: [(u64, u32); 6],
+    len: usize,
+}
+
+impl Args {
+    pub(super) fn new(ranges: impl Iterator<Item = (u64, u32)>) -> Args {
+        let mut args = Args { list: [(0, 0); 6], len: 0 };
+        for range in ranges.take(args.list.len()) {
+            args.list[args.len] = range;
+            args.len += 1;
+        }
+        args
+    }
+}
+
+impl std::fmt::Display for Args {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, (address, records)) in self.list[..self.len].iter().enumerate() {
+            let comma = if i == 0 { "" } else { "," };
+            write!(f, "{comma}{address:#x}x{records}")?;
+        }
+        Ok(())
+    }
+}
+
 /// What a statistics slot was used for.
 pub(super) struct Note {
     pub(super) kind: Kind,
@@ -78,7 +110,7 @@ pub(super) struct Note {
     pub(super) seen: [u32; 4],
     /// `device address + records` of the first copies' sources: the args
     /// buffers the batch read, to match against the title's own buffers.
-    pub(super) args: String,
+    pub(super) args: Args,
 }
 
 /// Turns the growth of one slot (`now`: its counter words and samples) into counters and, the

@@ -59,6 +59,8 @@ impl Drop for Device {
         // The staging ring's command pool, buffers and timeline go before the
         // device they were made on.
         drop(self.uploads.take());
+        // Likewise the pipeline binaries the store kept for this device.
+        crate::pipeline_binary::release_shared(self.device.handle());
         // SAFETY: `device` was created by `vkCreateDevice` on `instance` and
         // nothing has destroyed it since; it is the only device this struct
         // made, so no second destroy can race or repeat.

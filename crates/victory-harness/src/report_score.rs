@@ -48,6 +48,9 @@ pub fn vs_lines(prev_json: &str, prev_dir: &Path, report: &Report) -> Vec<String
         let prev_tax = if prev.get("tax").is_some_and(Value::is_object) { Some(prev) } else { read_json(&prev_dir.join("tax.json")) };
         out.extend(prev_tax.and_then(|p| crate::tax::vs_line(&p, tax)));
     }
+    if let Some(ab) = &report.inrun {
+        out.extend(read_json(&prev_dir.join("report.json")).map(|p| ab.vs_lines(&p)).unwrap_or_default());
+    }
     out
 }
 
@@ -73,6 +76,12 @@ pub fn rereport_lines(dir: &Path, vs: Option<&Path>) -> Vec<String> {
         if let Some(line) = prev.and_then(|p| read_json(&p)).and_then(|p| crate::scoreboard::vs_line(&p, &s)) {
             out.push(line);
         }
+    }
+    if let Some(path) = crate::inrun_report::newest_in(dir) {
+        let ab = crate::inrun_report::Section::load(&path, None);
+        out.extend(ab.lines());
+        let prev = vs.map(|p| if p.is_dir() { p.join("report.json") } else { p.to_path_buf() });
+        out.extend(prev.and_then(|p| read_json(&p)).map(|p| ab.vs_lines(&p)).unwrap_or_default());
     }
     if let Ok(text) = std::fs::read_to_string(dir.join("tax.txt")) {
         out.extend(text.lines().map(str::to_owned));

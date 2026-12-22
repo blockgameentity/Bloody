@@ -19,6 +19,11 @@ pub fn refresh(dir: &Path, root: &mut Value) -> Option<String> {
     let timeline = std::fs::read_to_string(log_path.with_file_name(format!("queue-timeline-{suffix}.txt"))).unwrap_or_default();
     let ran_s = root.pointer("/perf/ran_s").and_then(Value::as_f64).unwrap_or(0.0);
     let names = std::collections::HashMap::new();
+    // A `VICTORY_FREE_HOOKS` window is not part of the run's perf.
+    let (log, timeline) = match crate::free_hooks::find(&log) {
+        Some(w) => (log[..w.at].to_owned(), crate::free_hooks::normal_timeline(&timeline, &w)),
+        None => (log, timeline),
+    };
     let p = crate::perf::with_timeline(&crate::perf::Inputs { log: &log, window: None, snaps: &[], names: &names, ran_s }, &timeline);
     let had_lit = root.pointer("/perf/first_lit_s").is_some_and(|v| !v.is_null())
         || root.get("lit_world").is_some_and(Value::is_object);
