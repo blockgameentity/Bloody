@@ -88,7 +88,7 @@ pub(super) fn opened() -> bool {
 }
 
 /// Calls `f` with every container an earlier run kept (the boot prefetch hashes them to find
-/// the ones its book names without unpacking the archive).
+/// the ones its book names without unpacking the archive), then lets the file's pages go.
 pub(super) fn for_each(mut f: impl FnMut(&'static [u8])) {
     let Some((map, by)) = STORE.get().and_then(|s| s.kept.as_ref()) else { return };
     for &(start, len) in by.values() {
@@ -96,6 +96,16 @@ pub(super) fn for_each(mut f: impl FnMut(&'static [u8])) {
             f(bytes);
         }
     }
+    // The pass faulted the whole file in (188 MiB of clean pages that count against the run); the
+    // few thousand containers a load reads fault back from the page cache.
+    if release_wanted(std::env::var("VICTORY_SHADER_KEEP_RELEASE").ok().as_deref()) {
+        crate::host_os::release_mapped_pages(map);
+    }
+}
+
+/// `VICTORY_SHADER_KEEP_RELEASE=0` keeps the kept file resident after a pass over all of it.
+fn release_wanted(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
 }
 
 /// Notes a container this run unpacked, to be written for the next.
@@ -229,5 +239,49 @@ mod tests {
         let bytes = encode((1, 2), &all);
         assert!(parse(&bytes[..bytes.len() - 1], (1, 2)).is_none());
         assert!(parse(&bytes[..10], (1, 2)).is_none());
+    }
+
+    #[test]
+    fn only_zero_keeps_the_kept_file_resident() {
+        assert!(release_wanted(None));
+        assert!(release_wanted(Some("1")));
+        assert!(!release_wanted(Some("0")));
+        assert!(!release_wanted(Some(" 0\n")));
+    }
+
+    /// Resident KiB of the mapping that starts at `start`, from `/proc/self/smaps`.
+    #[cfg(target_os = "linux")]
+    fn resident_kib(start: usize) -> u64 {
+        let text = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let head = format!("{start:x}-");
+        let mut lines = text.lines().skip_while(|l| !l.starts_with(&head));
+        lines.next().expect("the mapping is listed");
+        lines.find_map(|l| l.strip_prefix("Rss:")).and_then(|l| l.split_whitespace().next()?.parse().ok()).unwrap()
+    }
+
+    /// The release itself: the pages go, the bytes read back the same. Prints what reading a
+    /// released file again costs (containers are a few pages each).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_released_file_mapping_leaves_memory_and_reads_back_the_same() {
+        use std::io::Write;
+        let _serial = crate::test_serial::lock();
+        const LEN: usize = 16 << 20;
+        let mut file = tempfile::tempfile().unwrap();
+        let data: Vec<u8> = (0..LEN).map(|i| (i * 31 + i / 4096) as u8).collect();
+        file.write_all(&data).unwrap();
+        // SAFETY: a private temporary file nothing else writes.
+        let map = unsafe { memmap2::Mmap::map(&file) }.unwrap();
+        let sum = |m: &[u8]| m.iter().step_by(512).map(|&b| u64::from(b)).sum::<u64>();
+        let before = sum(&map);
+        let touched = resident_kib(map.as_ptr() as usize);
+        assert!(touched >= (LEN >> 10) as u64 / 2, "{touched} KiB resident after a pass");
+        crate::host_os::release_mapped_pages(&map);
+        let released = resident_kib(map.as_ptr() as usize);
+        assert!(released < touched / 8, "{released} KiB still resident of {touched}");
+        let began = Instant::now();
+        assert_eq!(sum(&map), before);
+        let us = began.elapsed().as_secs_f64() * 1e6;
+        eprintln!("release: {touched} KiB -> {released} KiB; reading it all again {us:.0} us, {:.2} us per 16 KiB", us / (LEN >> 14) as f64);
     }
 }
