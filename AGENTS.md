@@ -650,6 +650,9 @@ replaces per-session scratch scripts that were lost on reboot). It holds the swi
 comparable; waits until the machine is quiet (>= 14 GiB, load < 14, no `rustc`); prints the score lines. `--warm` first warms
 with the load's own environment, overrides included, which a hand-started `scripts/warmd` got wrong on 2026-12-16. `--dry` prints
 the commands. Examples: `scripts/load --warm w240-merged`; `scripts/load w241-rt VICTORY_RAYTRACING=on -- --dump-at 60,90`.
+**True GPU frame time:** the default `VICTORY_GPU_TIMESTAMPS=1` puts an `ALL_COMMANDS` drain at every pipeline bind, so nothing
+overlaps and its GPU ms/frame is an upper bound. `scripts/load <name> VICTORY_GPU_TIMESTAMPS=submit` marks only list ends: the real
+GPU ms/frame and fps, no per-pipeline table. Use `submit` for fps claims and `1` to find what is expensive.
 **When you change victory-soak, `scripts/load` or `scripts/gpu`, update this file in the same commit** (user, 2026-12-22).
 
 ### Soak flags
