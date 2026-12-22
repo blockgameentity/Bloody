@@ -663,6 +663,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) pagedir: Option<Id>,
     /// `VICTORY_SPARSE_DIRECT`: the `Private` copy of the window base header word (`+24`).
     pub(crate) sparse_base: Option<Id>,
+    /// `VICTORY_TITLE_ADDR`: the `Private` variable holding the title table's address ([`title_addr`]).
+    pub(crate) title_table: Option<Id>,
     /// `main`-only SSA copy of [`Self::sparse_base`], dominating `main` (`None` inside helpers).
     pub(crate) sparse_base_ssa: Option<Id>,
     /// `main`-only SSA copy of `sparse_base + SPARSE_WINDOW_BYTES` for select-form clamping.
@@ -897,6 +899,7 @@ impl<'a> Emitter<'a> {
             guard_regs: None,
             pagedir: None,
             sparse_base: None,
+            title_table: None,
             sparse_base_ssa: None,
             sparse_pad_ssa: None,
             helpers: memory_guard::HelperFns::default(),
@@ -1351,6 +1354,7 @@ impl<'a> Emitter<'a> {
         self.declare_guard_regs(module);
         self.declare_pagedir(module);
         self.declare_sparse_base(module);
+        self.declare_title_table(module);
     }
 
     /// Writes the whole shader into `function`.
@@ -1402,6 +1406,7 @@ impl<'a> Emitter<'a> {
         prologue_stats::mark(b, "pagedir");
         self.init_sparse_base(b);
         prologue_stats::mark(b, "sparse");
+        self.init_title_table(b);
         let entry_inputs = self.ir.inputs.clone();
         self.capture_addr_terms(b, &entry_inputs);
         self.flush_and_clear_ssa(b);
