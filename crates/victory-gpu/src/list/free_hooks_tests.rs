@@ -3,6 +3,8 @@ use super::*;
 use crate::free_hooks::{OFF, WAITING, WINDOW, force_mode};
 use crate::object::slot;
 
+// An optimised build may give one function two addresses (one per codegen unit), so this compares only in debug.
+#[cfg(debug_assertions)]
 #[test]
 fn every_replaced_slot_holds_the_original_it_stands_for() {
     for newer in [false, true] {
