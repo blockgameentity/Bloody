@@ -338,7 +338,12 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
         }
         count(C::Unwritten);
     } else {
-        if !super::stamp::write_changed(slot, dev, size, m.word6) {
+        let addr_word = if m.has_target && m.tex == 0 && !matches!(words[2] >> 30, 1 | 2) {
+            crate::resource::title_stamp::word(m.target, dev, u64::from(size))
+        } else {
+            dev
+        };
+        if !super::stamp::write_changed(slot, addr_word, size, m.word6) {
             super::stamp::REFUSED_UNSEALED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Some(Stamp::Nothing);
         }

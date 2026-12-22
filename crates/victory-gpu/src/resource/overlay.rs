@@ -102,6 +102,7 @@ pub(super) fn insert<H: Clone>(
     if hi <= lo {
         return (Vec::new(), Vec::new());
     }
+    super::title_stamp::changing(lo..hi);
     let moved = moved(all, lo, hi, Some(value.1));
     let suffix = suffix_at(all, hi);
     let mut orphans = Vec::new();
@@ -163,6 +164,7 @@ pub(super) fn remove(all: &mut Map, lo: u64, hi: u64) -> Vec<Moved> {
     if hi <= lo {
         return Vec::new();
     }
+    super::title_stamp::changing(lo..hi);
     let moved = moved(all, lo, hi, None);
     let suffix = suffix_at(all, hi);
     all.remove(lo..hi);
