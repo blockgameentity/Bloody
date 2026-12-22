@@ -4,7 +4,9 @@
 use std::collections::HashSet;
 use std::process::Command;
 
-use super::g24_plan::{DST, OBJECT, WORDS, bar1_used, bounded, remapped, sample, slot};
+use super::g24_plan::{
+    DST, OBJECT, PLAIN, PLAIN_DST, WINDOW, WINDOW_AT, WORDS, bar1_used, bar_covers, bounded, remapped, sample, slot, speed_words,
+};
 use super::g1_placed::TRANSFORM;
 use super::glsl;
 
@@ -45,4 +47,31 @@ fn g24_shader_validates() {
         assert!(out.status.success(), "spirv-val: {}", String::from_utf8_lossy(&out.stderr));
     }
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn g24_heap_and_window_dispatches_stay_in_bounds() {
+    // Every size the gate accepts, in steps of the console's page.
+    for size in (64_u64 << 20..=2560 << 20).step_by(64 << 20) {
+        // The rounds at the start and at the far end.
+        for at in [0, size - OBJECT] {
+            assert!(at + DST + u64::from(WORDS) * 8 <= size);
+            assert_eq!(at % 8, 0);
+        }
+        // The speed transform: source in the low half, destination in the high half.
+        let bytes = u64::from(speed_words(size)) * 8;
+        assert!(bytes <= size / 2 && size / 2 + bytes <= size);
+        // The same words over the unmapped buffer.
+        assert!(bytes <= PLAIN_DST && PLAIN_DST + bytes <= PLAIN);
+    }
+    // The window binds one object; the transform stays in it.
+    assert!(WINDOW_AT % OBJECT == 0 && WINDOW_AT + OBJECT <= WINDOW);
+    assert!(DST + u64::from(WORDS) * 8 <= OBJECT);
+}
+
+#[test]
+fn g24_skips_without_resizable_bar() {
+    assert!(!bar_covers(256 << 20, 1 << 30));
+    assert!(bar_covers(24 << 30, 2560 << 20));
+    assert!(!bar_covers(4 << 30, 2560 << 20));
 }

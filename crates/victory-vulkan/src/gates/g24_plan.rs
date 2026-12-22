@@ -45,3 +45,23 @@ pub(super) fn bar1_used(text: &str) -> Option<u64> {
     let line = section.lines().find(|l| l.trim_start().starts_with("Used"))?;
     line.split(':').nth(1)?.split_whitespace().next()?.parse().ok()
 }
+
+/// Words of the GPU-speed transform on a heap of `size` bytes: 16 MiB, or less for a small one.
+pub(super) fn speed_words(size: u64) -> u32 {
+    (2_u64 << 20).min(size / 16) as u32
+}
+
+/// Video memory the speed comparison's unmapped buffer holds, and where its destination starts.
+pub(super) const PLAIN: u64 = 64 << 20;
+pub(super) const PLAIN_DST: u64 = PLAIN / 2;
+
+/// The sparse window of part C: its size, and the offset the heap's first object is bound at.
+pub(super) const WINDOW: u64 = 1 << 30;
+pub(super) const WINDOW_AT: u64 = 3 * OBJECT;
+
+/// Whether a `DEVICE_LOCAL | HOST_VISIBLE` heap of `heap` bytes can hold `need` mapped bytes beside
+/// what else lives in it. Without resizable BAR that heap is 256 MiB: the gate skips, and a port
+/// keeps title memory in host memory.
+pub(super) fn bar_covers(heap: u64, need: u64) -> bool {
+    heap >= need.saturating_mul(2)
+}

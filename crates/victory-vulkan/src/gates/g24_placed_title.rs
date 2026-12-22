@@ -14,7 +14,9 @@ use std::time::Instant;
 use ash::vk;
 
 use super::g1_placed::check_transformed;
-use super::g24_plan::{DST, OBJECT, WORDS, bar1_used, bounded, remapped, sample, slot};
+use super::g24_plan::{
+    DST, OBJECT, PLAIN, PLAIN_DST, WINDOW, WINDOW_AT, WORDS, bar1_used, bar_covers, bounded, remapped, sample, slot, speed_words,
+};
 use super::g24_probes::{locked_ns, stream_read_mbps, syscalls};
 use super::host::{self, Ram};
 use super::{Gate, pattern, say};
@@ -154,13 +156,13 @@ fn one_heap(g: &Gate, size: u64) -> (String, Result<(), String>) {
     let calls = syscalls(at, 4 << 20);
 
     // GPU speed: the same 16 MiB transform over the mapped object and over unmapped video memory.
-    let words16 = (2 << 20).min((size / 16) as u32);
+    let words16 = speed_words(size);
     let half = size / 2;
     let timed = |src: u64, dst: u64| (0..5).map(|_| g.run_transform(src, dst, words16)).min().unwrap();
     let mapped_gpu = timed(address, address + half);
-    let (plain, plain_memory) = g.buffer_with_memory(64 << 20, USAGE, vk::MemoryPropertyFlags::DEVICE_LOCAL);
+    let (plain, plain_memory) = g.buffer_with_memory(PLAIN, USAGE, vk::MemoryPropertyFlags::DEVICE_LOCAL);
     let p = g.address(plain);
-    let plain_gpu = timed(p, p + (32 << 20));
+    let plain_gpu = timed(p, p + PLAIN_DST);
 
     let text = format!(
         "one {} MiB object: alloc {alloc_ms:.1} ms, placed map {map_ms:.2} ms, BAR1 {before:?} -> {after:?} MiB; CPU write memcpy {write:.2} GB/s \
@@ -191,21 +193,20 @@ fn sparse_window_of(g: &Gate, buffer: vk::Buffer, memory: vk::DeviceMemory, at: 
     // SAFETY: a live buffer.
     let req = unsafe { g.device.get_buffer_memory_requirements(buffer) };
     let Some(ty) = g.rebar_type(req.memory_type_bits) else { return ("no ReBAR type".into(), Ok(())) };
-    let size = 1_u64 << 30;
-    let Ok((window, page, bits)) = g.sparse_buffer(size) else { return ("no sparse buffer".into(), Ok(())) };
+    let Ok((window, page, bits)) = g.sparse_buffer(WINDOW) else { return ("no sparse buffer".into(), Ok(())) };
     let taken = bits & (1 << ty) != 0;
     let mut ok = Ok(());
     let text = format!("sparse buffer memory types {bits:#x}, ReBAR type {ty} {}", if taken { "accepted" } else { "refused" });
     if taken && page <= OBJECT {
-        // Offset 3 pages of the window shows the heap's offset 0: one address is title address + constant.
-        let bind = |mem, offset| vk::SparseMemoryBind::default().resource_offset(3 * OBJECT).size(OBJECT).memory(mem).memory_offset(offset);
+            // The window at `WINDOW_AT` shows the heap's offset 0: one address is title address + constant.
+        let bind = |mem, offset| vk::SparseMemoryBind::default().resource_offset(WINDOW_AT).size(OBJECT).memory(mem).memory_offset(offset);
         if g.bind_sparse(window, &[bind(memory, 0)]).is_ok() {
             let words = at.cast::<u64>();
             for i in 0..WORDS as usize {
                 // SAFETY: inside the mapping.
                 unsafe { words.add(i).write(pattern(i as u64, 9)) };
             }
-            let w = g.address(window) + 3 * OBJECT;
+            let w = g.address(window) + WINDOW_AT;
             g.run_transform(w, w + DST, WORDS);
             // SAFETY: the destination half of the same object, read through the CPU mapping.
             ok = check_transformed(unsafe { at.add(DST as usize) }.cast(), WORDS as usize, 9).map_err(|e| format!("window: {e}"));
@@ -217,6 +218,12 @@ fn sparse_window_of(g: &Gate, buffer: vk::Buffer, memory: vk::DeviceMemory, at: 
     // SAFETY: unbound and idle.
     unsafe { g.device.destroy_buffer(window, None) };
     (text, ok)
+}
+
+/// Size of the largest heap with a `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` type.
+fn rebar_heap(g: &Gate) -> Option<u64> {
+    let ty = g.rebar_type(u32::MAX)?;
+    Some(g.mem.memory_heaps[g.mem.memory_types[ty as usize].heap_index as usize].size)
 }
 
 #[test]
@@ -233,8 +240,13 @@ fn g24_video_memory_as_title_pages() {
         say("G24", "SKIP", "memoryMapPlaced or memoryUnmapReserve is false");
         return;
     }
-    let objects = env_bounded("VICTORY_G24_OBJECTS", 2048, 16, 8192);
     let big = env_bounded("VICTORY_G24_BIG_MIB", 1024, 64, 2560) << 20;
+    let Some(heap) = rebar_heap(&g).filter(|&h| bar_covers(h, big)) else {
+        say("G24", "SKIP", "no DEVICE_LOCAL | HOST_VISIBLE heap large enough (no resizable BAR): title memory stays in host memory");
+        return;
+    };
+    say("G24", "INFO", &format!("BAR heap {} MiB, heap object {} MiB", heap >> 20, big >> 20));
+    let objects = env_bounded("VICTORY_G24_OBJECTS", 2048, 16, 8192);
     let (a, a_ok) = many_objects(&g, objects);
     say("G24", "INFO", &a);
     let (b, b_ok) = one_heap(&g, big);

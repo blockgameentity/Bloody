@@ -35,6 +35,13 @@ impl Runtime {
                 }
                 continue;
             }
+            // `placement.skipped.<read|write>.<cell>`: views of dispatches a policy drops, never in the totals.
+            if access == "skipped" {
+                if let Some((a, cell)) = rest.strip_suffix("_bytes").and_then(|r| r.split_once('.')) {
+                    cells.push((format!("skipped {a}"), cell.to_owned(), *v));
+                }
+                continue;
+            }
             if let (true, Some(cell)) = (matches!(access, "read" | "write"), rest.strip_suffix("_bytes")) {
                 cells.push((access.to_owned(), cell.to_owned(), *v));
             }
@@ -63,6 +70,14 @@ impl Runtime {
             self.stamps[0],
             self.stamps[2],
         )];
+        let (sr, sw) = (self.sum("skipped read", true), self.sum("skipped write", true));
+        if sr + sw != 0 {
+            out.push(format!(
+                "placement rt  dispatches dropped by policy (the GPU never runs them; not in the figures above): host read {:.1} MB, written {:.1} MB",
+                self.per_frame(sr),
+                self.per_frame(sw),
+            ));
+        }
         for access in ["write", "read"] {
             let mut why: Vec<(&str, u64)> = self.cells.iter().filter(|(a, c, _)| a == access && c.starts_with("host.")).map(|(_, c, b)| (&c[5..], *b)).collect();
             why.sort_by_key(|w| std::cmp::Reverse(w.1));

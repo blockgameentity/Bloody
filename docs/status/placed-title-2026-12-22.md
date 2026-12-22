@@ -1,7 +1,8 @@
 # Title pages straight in video memory (`VK_EXT_map_memory_placed`), 2026-12-22
 
-CPU only; no GPU run. Verdict: **the idea works for one arena, not for title memory in general.** Run gate G24, then
-build step 1 (the write-combined heap) if it passes. No runtime behaviour changed; one counter and one gate were added.
+CPU only; no GPU run. Verdict: **the idea works for one arena, not for title memory in general, and no frame-time gain is
+shown yet.** Run gate G24; build step 1 (the write-combined heap) only if it passes. No runtime behaviour changed; one
+counter family and one opt-in gate were added. Read `placement-2026-12-22.md` with this.
 
 ## The title's memory (w232 `counters-1-1.json`, `run-1-1.log`)
 
@@ -22,7 +23,9 @@ detile 2,166 MiB (757 calls), mapped-texture compare 769 MiB (206), upload 22.5 
 Descriptor reads (1,812 MiB) are on the `0xf4..` ranges and stay on the host.
 
 GPU: 687 MB read and 141 MB written over PCIe per frame (view lengths, an upper bound). 585 MB of the reads are
-`banned` or `cooling`, both caused by CPU writes. For the seven kernel families in `VICTORY_PLACEMENT_KERNELS`, every
+`banned` or `cooling`, both caused by CPU writes. **But that run also counted dispatches a policy drops** (ray tracing off,
+1.10M drops; three of the four big `banned` readers are dropped `bvh_skinning` kernels), so part of those MB never crossed
+PCIe. The census now keeps dropped dispatches apart (`placement.skipped.*`). For the seven kernel families in `VICTORY_PLACEMENT_KERNELS`, every
 `host.*` view in the log lies in the `2404/283` heap (distinct views: reads 41 MB, writes 19 MB), beside 1,822 MB
 of tile views and 108 MB of shadow views of the same heap; pool views are pool, and no host view is in a cached arena.
 Those are distinct views, not traffic. `placement.mem.<wc|cached|other>.<read|write>.<vram|host>_bytes` (new) splits
@@ -50,16 +53,23 @@ Churn that exists because of the two copies (120 s): 52,626 tiles promoted, 22,1
 - **Locked operations** on write-combined memory are bus locks. If the title does interlocked writes in the heap,
   Linux may throttle it (`split_lock_mitigate`). G24 times `lock add`; a run must check `journalctl -k` for `bus_lock`.
 
-## Gate G24 (main agent)
+## Gate G24 (main agent, when the GPU is free)
 
 ```sh
-scripts/gpu env VICTORY_GATES=G24 VICTORY_G24_BIG_MIB=2304 scripts/shell \
-  cargo nextest run --release -p victory-vulkan g24_ --no-capture
+scripts/gpu env VICTORY_GATES=G24 VICTORY_G24_BIG_MIB=2304 cargo nextest run --release -p victory-vulkan g24_ --no-capture
 ```
 
-It uses at most about 2.6 GiB of VRAM, maps nothing twice and exports nothing. Read the two `GATE G24 INFO` lines
-(2,048 scattered 64 KiB objects; one heap-sized object) and the verdict. CPU proof: the address plan's bounds and
-`spirv-val` of the transform (`g24_cpu`).
+`scripts/gpu` enters the dev shell itself. It uses at most about 2.6 GiB of VRAM. Read the `GATE G24 INFO` lines (BAR heap
+size; 2,048 scattered 64 KiB objects; one heap-sized object) and the verdict. It skips without a `DEVICE_LOCAL |
+HOST_VISIBLE` heap of twice the object (no resizable BAR). CPU proof (`g24_cpu`): the address plan of all three parts
+stays in bounds, and `spirv-val` accepts the transform.
+
+**Why it cannot fault the way G3 did.** G3 exported ReBAR memory as a dma-buf and mapped that file itself, a second CPU
+mapping the Vulkan driver did not make, and the GPU raised an MMU fault. G24 enables no external-memory extension, exports
+and imports nothing, and maps each allocation exactly once with `vkMapMemory2`, the path G1 and G2 test. That removes G3's
+mechanism; it is not a proof that no other fault exists. One thing is new: part C, if the driver accepts type 4 in a sparse
+buffer, gives 64 KiB of the heap a second *GPU* address (the sparse bind, as G12 does with device-local memory) and uses
+only that address while bound. Every GPU address the shaders get is inside a bound range.
 
 ## Step 1, if G24 passes: `VICTORY_WC_VRAM=1` (off by default, not written yet)
 
@@ -75,8 +85,10 @@ our reads then cost under 3 s of a 120 s run, on worker threads); and `lock add`
 
 ## Estimate (not measured)
 
-- GPU: **3 to 8 ms/frame** of 59.5. Low confidence: the 687 MB are view lengths; the one card-level PCIe sample on
-  record (878 MB/s received, a different run) implies far less traffic. The counter above narrows this.
+- GPU: **0 to a few ms/frame** of 59.5; no gain is claimed. `placement-2026-12-22.md` finds the named host readers that run
+  cost under 1 ms/frame in all (work included), and GPU time did not move when `cooling` went from 128 to 292 MB. The one
+  result for moving buffers to VRAM (a replay, 2026-12-10, 41 % less GPU time) moved all title memory, long before tiles.
+  The one card-level PCIe sample (878 MB/s received, another run) also implies little traffic.
 - CPU critical path: **up to 1.5 ms/frame** (w232: `lock.reg.remap` 1.27, `wait.tile_gate` 0.33, both only partly
   from this heap) plus some of the `mmap_lock` stalls. Stamping does not get cheaper.
 - Memory: VRAM +2.2 GiB, less the heap's tile and shadow copies (all tiles live are 1.86 GiB); host -2.2 GiB of

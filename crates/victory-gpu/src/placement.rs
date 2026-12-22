@@ -121,7 +121,8 @@ pub(crate) enum Access {
     Write = 1,
 }
 
-const ACCESS: [&str; 2] = ["read", "write"];
+const ACCESS: [&str; ROWS] = ["read", "write", "skipped.read", "skipped.write"];
+const ROWS: usize = 4;
 /// Cells of one access: tile, pool, then one per [`Why`].
 const CELLS: usize = 2 + WHYS.len();
 
@@ -144,16 +145,28 @@ fn cell_name(i: usize) -> String {
 /// Bytes and view counts of one census, by access and cell. Plain data so a test can drive it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Tally {
-    pub bytes: [[u64; CELLS]; 2],
-    pub views: [[u64; CELLS]; 2],
-    /// Bytes by access, the title's memory class of the address (`counters::memory`, `wc`|`uc`|`cached`|`other`) and
-    /// where they are (`[0]` = VRAM, `[1]` = a host import). `wc` outside the pool is the title's write-combined heaps.
+    /// Rows: read, write, then the same two for dispatches that never run (see [`Tally::add_skipped`]).
+    pub bytes: [[u64; CELLS]; ROWS],
+    pub views: [[u64; CELLS]; ROWS],
+    /// Bytes of dispatches that run, by access (read, write), the title's memory class of the address (`counters::memory`,
+    /// `wc`|`uc`|`cached`|`other`) and where they are (`[0]` = VRAM, `[1]` = a host import). `wc` outside the pool is
+    /// the title's write-combined heaps.
     pub mem: [[[u64; 2]; memory::CLASSES]; 2],
 }
 
 impl Tally {
     pub(crate) fn add(&mut self, access: Access, class: Class, bytes: u64, weight: u64) {
-        let (a, c) = (access as usize, cell(class));
+        self.add_row(access as usize, class, bytes, weight);
+    }
+
+    /// A view of a dispatch that a policy drops (ray tracing off): it is stamped but the GPU never reads it, so it is kept out of
+    /// [`Tally::host_bytes`] and `vram_bytes` and counted as `placement.skipped.*`.
+    pub(crate) fn add_skipped(&mut self, access: Access, class: Class, bytes: u64, weight: u64) {
+        self.add_row(2 + access as usize, class, bytes, weight);
+    }
+
+    fn add_row(&mut self, a: usize, class: Class, bytes: u64, weight: u64) {
+        let c = cell(class);
         self.bytes[a][c] = self.bytes[a][c].saturating_add(bytes.saturating_mul(weight));
         self.views[a][c] += weight;
     }
@@ -175,8 +188,8 @@ impl Tally {
     }
 }
 
-static BYTES: [[AtomicU64; CELLS]; 2] = [const { [const { AtomicU64::new(0) }; CELLS] }; 2];
-static VIEWS: [[AtomicU64; CELLS]; 2] = [const { [const { AtomicU64::new(0) }; CELLS] }; 2];
+static BYTES: [[AtomicU64; CELLS]; ROWS] = [const { [const { AtomicU64::new(0) }; CELLS] }; ROWS];
+static VIEWS: [[AtomicU64; CELLS]; ROWS] = [const { [const { AtomicU64::new(0) }; CELLS] }; ROWS];
 static MEM: [[[AtomicU64; 2]; memory::CLASSES]; 2] = [const { [const { [const { AtomicU64::new(0) }; 2] }; memory::CLASSES] }; 2];
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -186,14 +199,16 @@ static UNRESOLVED: AtomicU64 = AtomicU64::new(0);
 static STAMP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 pub(crate) fn flush(t: &Tally) {
-    for a in 0..2 {
+    for a in 0..ROWS {
         for c in 0..CELLS {
             if t.views[a][c] != 0 {
                 BYTES[a][c].fetch_add(t.bytes[a][c], Relaxed);
                 VIEWS[a][c].fetch_add(t.views[a][c], Relaxed);
             }
         }
-        for (m, host) in t.mem[a].iter().enumerate() {
+    }
+    for (a, classes) in t.mem.iter().enumerate() {
+        for (m, host) in classes.iter().enumerate() {
             for (w, &n) in host.iter().enumerate() {
                 if n != 0 {
                     MEM[a][m][w].fetch_add(n, Relaxed);
@@ -303,6 +318,12 @@ pub(crate) fn census(writes: &[(u64, u64)], reads: &[(u64, u64)], weight: u64, c
     t
 }
 
+/// `VICTORY_PLACEMENT_SKIPPED` (default on, `=0` = old): views of policy-dropped dispatches are counted apart, not as PCIe traffic.
+fn skipped_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACEMENT_SKIPPED").is_none_or(|v| v != "0"))
+}
+
 /// A compute dispatch of `list` is being recorded.
 pub(crate) fn on_dispatch(list: usize) {
     let Some(frame) = census_frame() else { return };
@@ -316,9 +337,24 @@ pub(crate) fn on_dispatch(list: usize) {
         UNRESOLVED.fetch_add(1, Relaxed);
         return;
     }
-    crate::placement_kernels::on_dispatch(list, &writes, &reads, |a, n| memo_classify(frame, a, n));
+    let skipped = skipped_apart() && crate::taint::policy_skipped(list);
+    crate::placement_kernels::on_dispatch(list, &writes, &reads, skipped, |a, n| memo_classify(frame, a, n));
     if defer::enabled() {
-        defer::note(frame, &writes, &reads, 1);
+        if skipped {
+            defer::note_skipped(frame, &writes, &reads);
+        } else {
+            defer::note(frame, &writes, &reads, 1);
+        }
+        return;
+    }
+    if skipped {
+        let mut t = Tally::default();
+        for (list, access) in [(&writes, Access::Write), (&reads, Access::Read)] {
+            for &(a, n) in list.iter().filter(|v| v.1 != 0 && v.0 >= 0x10000) {
+                t.add_skipped(access, memo_classify(frame, a, n), n, 1);
+            }
+        }
+        flush(&t);
         return;
     }
     flush(&census(&writes, &reads, 1, &mut |a, n| memo_classify(frame, a, n)));
@@ -380,7 +416,8 @@ fn fields(out: &mut Vec<(String, u64)>) {
             }
         }
     }
-    for (a, name) in ACCESS.iter().enumerate() {
+    // Only the dispatches that run: the first two rows.
+    for (a, name) in ACCESS.iter().take(MEM.len()).enumerate() {
         for (m, mn) in memory::CLASS_NAMES.iter().enumerate() {
             for (w, place) in ["vram", "host"].iter().enumerate() {
                 let n = MEM[a][m][w].load(Relaxed);
