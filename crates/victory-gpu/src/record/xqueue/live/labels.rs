@@ -2,7 +2,7 @@
 //! value waits ordered against the submissions that write their labels.
 //!
 //! A hold on a label ends when the writer's submission is *issued* (handed to Vulkan with its timeline
-//! value), not when the GPU has run it and not when a poll sees memory: [`Live::label_written`] is
+//! value), not when the GPU has run it and not when a poll sees memory: [`Live::label_write`] is
 //! called from `crate::queue_issue::issue` for every label write of the issued submission, and the
 //! waiter then carries a GPU wait on the writer's point. The poll stays for labels no recorded
 //! write reaches (a CPU write, or a list the title has not submitted yet); `xqueue.label_hold_*` say
@@ -54,10 +54,30 @@ pub(super) static LSTATS: Mutex<super::super::model::LabelStats> = Mutex::new(su
 });
 
 impl<P: Send + 'static> Live<P> {
-    /// A label write of `bytes` (4 or 8) of `value` at `at` was done by a submission just issued at
-    /// `point` (`None`: it failed). Ends the holds it meets, for a waiter of either width, with the
-    /// writer's point.
-    pub fn label_written(&'static self, at: u64, bytes: usize, value: u64, point: Option<Point>) {
+    /// A label write of `bytes` (4 or 8) of `value` at `at` by a submission just issued at `point`
+    /// (`None`: it failed): does `write` and ends the holds it meets, for a waiter of either width,
+    /// with the writer's point. The point is recorded before `write`, so that whoever sees the memory
+    /// finds it. No lock is held across `write`, which touches title memory.
+    pub fn label_write(&'static self, at: u64, bytes: usize, value: u64, point: Option<Point>, write: impl FnOnce()) {
+        let mut coming = [None; 2];
+        if let Some(p) = point.filter(|_| self.precise) {
+            let wide = bytes == 8;
+            // What a waiter of the other width will read once `write` is done.
+            let low = value & 0xFFFF_FFFF;
+            let other = label_fence(at, !wide);
+            let cross = label_value(other).map(|old| if wide { low } else { old & !0xFFFF_FFFF | low });
+            let own = (label_fence(at, wide), if wide { value } else { low });
+            let mut st = self.st();
+            for (slot, (fence, v)) in coming.iter_mut().zip([Some(own), cross.map(|v| (other, v))].into_iter().flatten()) {
+                st.model.label_coming(fence, v, p);
+                *slot = Some(fence);
+            }
+        }
+        write();
+        self.label_written(at, bytes, value, point, coming);
+    }
+
+    fn label_written(&'static self, at: u64, bytes: usize, value: u64, point: Option<Point>, coming: [Option<FenceId>; 2]) {
         if !self.precise && HOLDING.load(Relaxed) == 0 {
             return;
         }
@@ -69,6 +89,9 @@ impl<P: Send + 'static> Live<P> {
         let other = label_fence(at, !wide);
         let cross = label_value(other);
         let mut st = self.st();
+        for fence in coming.into_iter().flatten() {
+            st.model.label_came(fence);
+        }
         let mut ended = 0;
         for (n, (fence, v)) in [Some((own, value & mask)), cross.map(|v| (other, v))].into_iter().flatten().enumerate() {
             let mut now = 0;

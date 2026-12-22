@@ -437,10 +437,12 @@ mod width {
         l.wait(2, crate::list::label_fence(at, true), 5, 0);
         assert!(l.submit(2, Graphics, true, 1).is_none(), "the label is not written: held");
         assert_eq!(super::super::holding(), 1);
-        // The writer's list ran at issue: the title's 32-bit write of 5 (memory first, as `issue` does), then its
-        // point (graphics value 3).
-        word.store(5, SeqCst);
-        l.label_written(at, 4, 5, Some([3, 0]));
+        // The writer's list ran at issue (graphics value 3): the title's 32-bit write of 5, as `issue` makes it.
+        // The poll has many turns between the memory write and the report, and must leave the hold to it.
+        l.label_write(at, 4, 5, Some([3, 0]), || {
+            word.store(5, SeqCst);
+            std::thread::sleep(Duration::from_millis(5));
+        });
         wait_for("the waiter is issued", || !ISSUED.lock().is_empty());
         assert_eq!(*ISSUED.lock(), vec![(1, [3, 0])], "released with a GPU wait on the writer's value");
         assert_eq!(counter("label_cross_released"), 1, "ended through the other width's fence");
@@ -452,8 +454,7 @@ mod width {
         let narrow = crate::list::label_fence(at, false);
         l.wait(3, narrow, 0x11, 0x5);
         assert!(l.submit(3, Graphics, true, 2).is_none());
-        word.store(0x1_0000_0011, SeqCst);
-        l.label_written(at, 8, 0x1_0000_0011, Some([4, 0]));
+        l.label_write(at, 8, 0x1_0000_0011, Some([4, 0]), || word.store(0x1_0000_0011, SeqCst));
         wait_for("the second waiter is issued", || ISSUED.lock().len() == 2);
         assert_eq!(ISSUED.lock()[1], (2, [4, 0]));
         assert!(l.label_known(narrow, 0x11) && !l.label_known(narrow, 0x12));

@@ -95,6 +95,24 @@ impl<P> Model<P> {
         self.stats.resolved_by_signal - before
     }
 
+    /// `fence := value` is about to be written to memory by the submission issued at `point`. A wait
+    /// made from now on joins the point, and seeing the memory ends no hold before
+    /// [`label_came`](Self::label_came): the poll would release it with no GPU wait on the writer.
+    pub fn label_coming(&mut self, fence: usize, value: u64, point: Point) {
+        if self.fences.len() > LABEL_FENCES {
+            self.evict_labels();
+        }
+        self.note_point(fence, value, point);
+        self.coming.push(fence);
+    }
+
+    /// The write of one [`label_coming`](Self::label_coming) is done.
+    pub fn label_came(&mut self, fence: usize) {
+        if let Some(i) = self.coming.iter().position(|&f| f == fence) {
+            self.coming.swap_remove(i);
+        }
+    }
+
     /// Whether a recorded write reaches `fence >= value` (so a wait for it resolves without a hold).
     pub fn label_known(&self, fence: usize, value: u64) -> bool {
         self.precise && self.fences.get(&fence).is_some_and(|f| f.points.range(value..).next().is_some())

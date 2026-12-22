@@ -241,15 +241,21 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
         crate::fence_async::write_after(if is_compute { [0, value] } else { [value, 0] }, writes.clone());
     }
     for (at, what, bytes) in writes {
-        if later.is_none() {
-            what.write(at as *mut u8, bytes);
-        }
+        let write = || {
+            if later.is_none() {
+                what.write(at as *mut u8, bytes);
+            }
+        };
         if let crate::queue::Written::Value(v) = what {
-            crate::list::value_wait_diag::wrote(at, v);
             // The write's point with it (`VICTORY_LABEL_JOIN`): a hold it meets ends carrying it, for a
             // waiter of either width.
             let point = issued_at.map(|value| if is_compute { [0, value] } else { [value, 0] });
-            xq.label_written(at, bytes, v, point);
+            xq.label_write(at, bytes, v, point, || {
+                write();
+                crate::list::value_wait_diag::wrote(at, v);
+            });
+        } else {
+            write();
         }
     }
     if let Some(done) = completed {
