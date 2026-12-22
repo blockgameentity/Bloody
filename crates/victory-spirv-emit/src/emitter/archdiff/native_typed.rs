@@ -132,8 +132,19 @@ impl Native<'_> {
             let mask = if *dmask == 0 || gather { 0xf } else { *dmask };
             let words: Vec<u32> = (0..4).filter(|c| mask >> c & 1 != 0).map(|c| t[c].to_bits()).collect();
             let n = if gather { 4 } else if *d16 { dmask.count_ones().div_ceil(2) } else { dmask.count_ones() };
+            // A `d16` load packs two half channels a register. Answered as zero except under
+            // `ARCHDIFF_IMAGES`, where what is stored from it is compared.
+            let halves = *d16 && !gather && std::env::var_os("ARCHDIFF_IMAGES").is_some();
+            let half = |k: usize| words.get(k).map_or(0, |&w| victory_isa_ref::half::to_f16_bits(f32::from_bits(w), true));
             for k in 0..n.max(1) as u8 {
-                let word = if *d16 { 0 } else { words.get(usize::from(k)).copied().unwrap_or(0) };
+                let at = usize::from(k);
+                let word = if halves {
+                    victory_isa_ref::half::pack(half(2 * at), half(2 * at + 1))
+                } else if *d16 {
+                    0
+                } else {
+                    words.get(at).copied().unwrap_or(0)
+                };
                 self.write32(&Operand::Vector { reg: reg + k, dwords: 1 }, word)?;
             }
         }

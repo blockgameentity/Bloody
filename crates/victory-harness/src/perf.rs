@@ -74,6 +74,8 @@ pub struct Perf {
     pub queue: Option<crate::queue_timeline::QueueCost>,
     /// `perf crit` lines of a `VICTORY_CRIT_PATH=1` run ([`crate::critpath`]).
     pub crit: Vec<String>,
+    /// `free ...` lines of a `VICTORY_FREE_HOOKS` window ([`crate::free_hooks`]).
+    pub free: Vec<String>,
     /// What the machine did to the child in the steady window (`perf host`).
     pub host: Option<crate::perf_host::Host>,
 }
@@ -400,6 +402,7 @@ impl Perf {
             out.extend(q.lines());
         }
         out.extend(self.crit.iter().cloned());
+        out.extend(self.free.iter().cloned());
         if let Some(t) = &self.tail {
             out.extend(t.lines());
         }

@@ -151,6 +151,7 @@ impl<'a> Emitter<'a> {
         let shift = b.constant_u64(32);
         let hi_shifted = b.shift_left(u64_, hi64, shift);
         let dev_addr = b.bitwise_or(u64_, lo64, hi_shifted);
+        let dev_addr = self.title_address(b, dev_addr);
         let addr = b.select(u64_, is_view, dev_addr, zero64);
         let len = b.select(u32_, is_view, byte_len, zero32);
         let chosen = b.composite_construct(ret_ty, &[addr, len]);

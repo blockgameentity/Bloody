@@ -15,17 +15,17 @@ use super::sim::{self, mem::Hooks};
 use super::tests::compute_module_with;
 use super::tests_ptr::with_guard;
 
-const HEADER: u64 = 0x7000_0000;
-const TABLE: u64 = 0x7100_0000;
-const DATA: u64 = 0x7300_0000;
-const ROOT: u64 = 0x7500_0000;
+pub(super) const HEADER: u64 = 0x7000_0000;
+pub(super) const TABLE: u64 = 0x7100_0000;
+pub(super) const DATA: u64 = 0x7300_0000;
+pub(super) const ROOT: u64 = 0x7500_0000;
 const GUARD: u64 = 0x7700_0000;
 /// Bytes of [`DATA`] and [`ROOT`] inside an imported range.
 const REACH: u64 = 32;
 
-struct Mem {
+pub(super) struct Mem {
     bytes: BTreeMap<u64, u8>,
-    stores: Vec<(u64, u64)>,
+    pub(super) stores: Vec<(u64, u64)>,
     /// `DATA`'s slot is stamped with this address (a stale one is outside every range).
     view_at: u64,
 }
@@ -34,7 +34,7 @@ impl Mem {
     /// A view slot of `len` bytes at `view_at` (tagged when `tag`), data words `0x1111_1111 * (k + 1)` at
     /// [`DATA`] and `0x0101_0101 * (k + 1)` at [`ROOT`], and a guard table admitting the descriptor table,
     /// `REACH` bytes of each, through the hot pairs (`hot`) or the search alone.
-    fn new(len: u32, tag: bool, hot: bool, view_at: u64) -> Mem {
+    pub(super) fn new(len: u32, tag: bool, hot: bool, view_at: u64) -> Mem {
         let mut m = Mem { bytes: BTreeMap::new(), stores: Vec::new(), view_at };
         m.set(TABLE, 4, if tag { 0x4549_5676 } else { 0 });
         m.set(TABLE + 12, 4, u64::from(len));
@@ -58,7 +58,7 @@ impl Mem {
         m
     }
 
-    fn set(&mut self, a: u64, n: u64, v: u64) {
+    pub(super) fn set(&mut self, a: u64, n: u64, v: u64) {
         for k in 0..n {
             self.bytes.insert(a + k, (v >> (8 * k)) as u8);
         }
@@ -91,7 +91,7 @@ impl Hooks for Mem {
     }
 }
 
-fn layout() -> Vec<RootParam> {
+pub(super) fn layout() -> Vec<RootParam> {
     vec![
         RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
         RootParam { root: RootType::Descriptor, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 2, slot: 1 },
@@ -100,7 +100,7 @@ fn layout() -> Vec<RootParam> {
 
 /// `v0 = offset`; `s[8:11]` = table slot 0; `v4 = load(view + v0)` (`load`: dwords at a time, 1 or 2);
 /// `store(view + 0) = v4`; `store(view + v0) = v4`; `s12 = s_load(root + root_off)`; `store(view + 4) = s12`.
-fn program(offset: u32, load: u32, root_off: u32) -> Vec<u32> {
+pub(super) fn program(offset: u32, load: u32, root_off: u32) -> Vec<u32> {
     let (load_op, store_op) = match load {
         1 => (0xE030_1000, 0xE070_1000),
         _ => (0xE034_1000, 0xE074_1000), // buffer_{load,store}_dwordx2
@@ -125,7 +125,7 @@ fn program(offset: u32, load: u32, root_off: u32) -> Vec<u32> {
     ]
 }
 
-fn module(on: bool, offset: u32, load: u32, root_off: u32) -> Vec<u8> {
+pub(super) fn module(on: bool, offset: u32, load: u32, root_off: u32) -> Vec<u8> {
     // SAFETY: nextest runs each test in a process of its own.
     unsafe { std::env::set_var("VICTORY_VIEW_DIRECT", if on { "1" } else { "0" }) };
     // These cases are the guard-vs-direct comparison of unbounded-by-length loads.
@@ -142,7 +142,7 @@ fn ops(module: &[u8], op: victory_spirv::ops::Op) -> usize {
 }
 
 /// Calls of the functions whose names start with `prefix`.
-fn calls(module: &[u8], prefix: &str) -> usize {
+pub(super) fn calls(module: &[u8], prefix: &str) -> usize {
     use victory_spirv::ops::Op;
     let list = victory_spirv::parse::parse(module).expect("it parses");
     let ids: Vec<u32> = list

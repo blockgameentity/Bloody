@@ -185,6 +185,7 @@ fn inner(program: &NativeProgram, seed: u64, host: u32, live: Option<&BTreeSet<R
     for (k, &byte) in program.code.iter().enumerate() {
         native_mem.poke(super::native::CODE_BASE + k as u64, 1, u64::from(byte));
     }
+    super::wg_images::start();
     let runs = native_group(&list, program.wave64, waves, &mut native_mem, &s.pointers, &mut BTreeMap::new())?;
     compare_translated(program, &p, &s, seed, host, live, t, total, width, &runs, &native_mem)
 }
@@ -369,6 +370,7 @@ pub(super) fn compare_translated(
             }
         }
     }
+    super::wg_images::compare(&mut out);
     // Memory.
     let (a, b) = (native_mem.stored(), hooks.mem.stored());
     if MEMO_ON.with(std::cell::Cell::get) {

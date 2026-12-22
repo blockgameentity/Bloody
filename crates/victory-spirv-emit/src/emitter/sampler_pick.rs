@@ -48,19 +48,38 @@ impl HashOps<Id> for Ids<'_> {
     }
 }
 
+/// `VICTORY_SHARP_ALU=0`: a literal S# word made by `s_brev_b32` / `s_bfm_b32` is not seen
+/// (old); the sample then hashes it at run time, finds no sampler and takes the stand-in.
+/// Translation-keyed.
+fn sharp_alu_on() -> bool {
+    std::env::var("VICTORY_SHARP_ALU").map_or(true, |v| v.trim() != "0")
+}
+
 /// The values the program gives SGPRs with `s_mov_b32` / `s_movk_i32` of a
-/// constant: where a literal S# is found.
+/// constant, or computes from constants (`s_brev_b32`, `s_bfm_b32`: how the compiler writes a
+/// point filter's `0x14000000`): where a literal S# is found.
 pub(crate) fn literal_values(blocks: &[victory_shader::ir::Block]) -> HashMap<Value, u32> {
     let mut map = HashMap::new();
     for inst in blocks.iter().flat_map(|b| &b.insts) {
         let Fields::Sop { src, imm, .. } = &inst.fields else {
             continue;
         };
-        let word = match (inst.name(), src.first(), imm) {
-            ("s_mov_b32", Some(Operand::Literal(v)), _) => *v,
-            ("s_mov_b32", Some(Operand::Const(c)), _) => super::operands::const_value(*c) as u32,
-            ("s_movk_i32", _, Some(k)) => i32::from(*k as i16) as u32,
-            _ => continue,
+        let constant = |o: Option<&Operand>| match o {
+            Some(Operand::Literal(v)) => Some(*v),
+            Some(Operand::Const(c)) => Some(super::operands::const_value(*c) as u32),
+            _ => None,
+        };
+        let word = match (inst.name(), imm) {
+            ("s_mov_b32", _) => constant(src.first()),
+            ("s_movk_i32", Some(k)) => Some(i32::from(*k as i16) as u32),
+            ("s_brev_b32", _) if sharp_alu_on() => constant(src.first()).map(u32::reverse_bits),
+            ("s_bfm_b32", _) if sharp_alu_on() => constant(src.first())
+                .zip(constant(src.get(1)))
+                .map(|(size, offset)| ((1u32 << (size & 31)) - 1) << (offset & 31)),
+            _ => None,
+        };
+        let Some(word) = word else {
+            continue;
         };
         if let Some((_, v)) = inst.writes.first() {
             map.insert(*v, word);
@@ -272,6 +291,9 @@ pub(crate) struct DrefGuard {
     depth: Id,
     plain: Id,
     func: Id,
+    /// The S#'s point flag when a non-depth image is to be compared per texel and filtered
+    /// afterwards (`pcf`); `None` compares the one filtered texel (`_l`, gradients, offsets).
+    pub(super) pcf: Option<Id>,
 }
 
 type SampleArgs = (Id, super::ImageDim, Id, super::image_sample::SampleLod);
@@ -309,7 +331,7 @@ impl Emitter<'_> {
         let shifted = b.shift_right_logical(ty, w0, sh);
         let seven = b.constant_i32(7);
         let func = b.bitwise_and(ty, shifted, seven);
-        Some(DrefGuard { depth, plain, func })
+        Some(DrefGuard { depth, plain, func, pcf: None })
     }
 
     /// A comparison sample that reads a depth image through the comparison
@@ -339,14 +361,25 @@ impl Emitter<'_> {
 
         b.label(other_lbl);
         self.block = other_lbl;
+        // The console compares each texel and filters the results. A filtered texel compared
+        // afterwards gives a hard, wrong edge, so the footprint is gathered where it can be.
+        if let Some(point) = guard.pcf {
+            let compare = Some((dref, guard.func));
+            self.pending_gather =
+                Some(super::gather::Gather { component: 0, offset: None, compare, level: None, pcf: Some(point) });
+        }
         let texel =
             self.emit_sample_call(b, index, img_dim, coordinate, lod, Some(guard.plain), None, None);
-        let x = b.composite_extract(self.types.f32_, texel, 0);
-        let pass = self.compare_by_func(b, dref, x, guard.func);
-        let one = b.constant_f32(1.0);
-        let zero = b.constant_f32(0.0);
-        let v = b.select(self.types.f32_, pass, one, zero);
-        let splat = b.composite_construct(f4, &[v, v, v, v]);
+        let splat = if guard.pcf.is_some() {
+            texel
+        } else {
+            let x = b.composite_extract(self.types.f32_, texel, 0);
+            let pass = self.compare_by_func(b, dref, x, guard.func);
+            let one = b.constant_f32(1.0);
+            let zero = b.constant_f32(0.0);
+            let v = b.select(self.types.f32_, pass, one, zero);
+            b.composite_construct(f4, &[v, v, v, v])
+        };
         let other_end = b.at(b.current_label().expect("plain sample result"));
         b.branch(merge_at);
 

@@ -27,6 +27,7 @@ pub(crate) mod indirect_stats;
 pub(crate) mod roots;
 pub(crate) mod value_wait_diag;
 pub(crate) mod root_kinds;
+pub(crate) mod defer;
 mod rect_clear;
 mod stamp;
 mod stamp_cas;
@@ -171,10 +172,15 @@ struct List {
     vulkan: parking_lot::Mutex<crate::record::List>,
     /// Newest deferred root-table stamp ticket when the title closed the list ([`crate::list::stamp_defer`]).
     stamp_ticket: std::sync::atomic::AtomicU64,
+    /// Calls not run yet (`VICTORY_DEFER_RECORD`, [`defer`]); made by the first deferred call.
+    defer: std::sync::OnceLock<std::sync::Arc<defer::Queue>>,
 }
 
 impl Drop for List {
     fn drop(&mut self) {
+        if let Some(queue) = self.defer.get() {
+            queue.close_for_good();
+        }
         roots::drop_list(std::ptr::from_ref::<List>(self) as This);
     }
 }
@@ -282,13 +288,15 @@ fn new_list(
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command list");
-    object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
+    let list = boxed(kind, pipeline, false);
+    crate::ab::list_reset(std::ptr::from_ref(&*list) as usize);
+    object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
 
 /// A list; with `thin` one whose calls are written down (it has no host list).
-fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
+pub(crate) fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
     let _ = thin;
-    let list = Box::new(List {
+    let mut list = Box::new(List {
         object: match (crate::device::newer(), thin) {
             (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
             (false, false) => Object::new(&LIST_FUNCTIONS),
@@ -304,8 +312,13 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         uploads: Default::default(),
         vulkan: parking_lot::Mutex::new(crate::record::List::new()),
         stamp_ticket: std::sync::atomic::AtomicU64::new(stamp_defer::UNCLOSED),
+        defer: std::sync::OnceLock::new(),
     });
     let _ = pipeline;
+    // `VICTORY_FREE_HOOKS`: the counted or free method table instead.
+    if let Some(table) = free_hooks::table_for(crate::device::newer()) {
+        list.object.set_table(table);
+    }
     list
 }
 
@@ -325,6 +338,7 @@ extern "win64" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HRE
     object::answer(LIST, iid, object::is(iid, &LIST_IIDS).then_some(this), out)
 }
 extern "win64" fn list_release(this: This) -> u32 {
+    defer::drain(this);
     object::release_boxed::<List>(this)
 }
 extern "win64" fn list_type(this: This) -> u32 {
@@ -340,6 +354,7 @@ pub(crate) fn stamp_ticket_of(list: This) -> u64 {
     unsafe { (*list.cast::<List>()).stamp_ticket.load(std::sync::atomic::Ordering::SeqCst) }
 }
 extern "win64" fn close(this: This) -> HRESULT {
+    defer::drain(this);
     victory_core::critpath::list_closed();
     let _called = crate::timeline::span("the title's Close");
     // Everything the recording noted for the stamp pool has a ticket at or below this one.
@@ -348,6 +363,7 @@ extern "win64" fn close(this: This) -> HRESULT {
     S_OK
 }
 extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+    defer::drain(this);
     if allocator.is_null() {
         return E_INVALIDARG;
     }
@@ -355,8 +371,13 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_OTHER);
     // SAFETY: `this` is one of our lists.
     unsafe { (*this.cast::<List>()).stamp_ticket.store(stamp_defer::UNCLOSED, std::sync::atomic::Ordering::SeqCst) };
+    if let Some(table) = free_hooks::table_for(crate::device::newer()) {
+        // SAFETY: the title does not call into a list while it resets it.
+        unsafe { (*this.cast::<List>().cast_mut()).object.set_table(table) };
+    }
     crate::fence_serial::forget(this);
     crate::skin_order::forget(this);
+    crate::ab::list_reset(this as usize);
     crate::phys::vram_tiles_wait::forget_list(this as usize);
     value_wait_diag::forget(this);
     // A wait recorded and never submitted goes with the recording.
@@ -450,6 +471,9 @@ extern "win64" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u
     if count > 0 && !barriers.is_null() && !skip_barriers() {
         // SAFETY: the title passes `count` barriers.
         let title = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        if defer::take(this, || defer::Op::Barriers(title.into())) {
+            return 0;
+        }
         record_barriers(this, title);
     }
     0
@@ -468,6 +492,7 @@ extern "win64" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    defer::drain(this);
     roots::invalidate_tables_for(this);
     // Recorded on every target: the two host addresses are the buffers the
     // stream names, which is the console's own model.
@@ -541,6 +566,7 @@ fn record_barriers(this: This, barriers: &[Barrier]) {
 
 
 extern "win64" fn copy_resource(this: This, dst: This, src: This) {
+    defer::drain(this);
     roots::invalidate_tables_for(this);
     copy_images::copy_resource(this, dst, src);
 }
@@ -555,6 +581,7 @@ mod copy_memory;
 mod copy_placed;
 pub(crate) mod copy_plan;
 mod copy_readback;
+pub(crate) mod map_readback;
 mod copy_vulkan;
 pub(crate) use copies::{CopyLocation, copy_texture_region, copy_texture_region_x, resolve};
 pub(crate) use views::{IndexView, VertexView, index_buffer, vertex_buffers};
@@ -574,6 +601,7 @@ extern "win64" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    defer::drain(this);
     {
         // Recorded where the title asked for it: passes load their targets,
         // so this is what clears one. Rectangles are kept (`rect_clear`).
@@ -598,6 +626,7 @@ extern "win64" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    defer::drain(this);
     {
         // Flags: 1 depth, 2 stencil. Recorded as the colour clear is.
         // SAFETY: the title passes `count` rectangles.
@@ -617,6 +646,7 @@ extern "win64" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "win64" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    defer::drain(this);
     roots::invalidate_tables_for(this);
     if dst != 0 && src != 0 && len > 0 && dst != src {
         record_call::copy_buffer(this, dst, 0, src, 0, len);
@@ -638,6 +668,9 @@ extern "win64" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 /// host follows one: the counts are threads, not groups (`draw.rs`
 /// `THREAD_DIMENSIONS`; the ray-tracing structure builder dispatches this way).
 extern "win64" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    if defer::take(this, || defer::Op::DispatchX(x, y, z, flags)) {
+        return;
+    }
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_DISPATCH);
     count_dispatch();
     {
@@ -690,6 +723,7 @@ extern "win64" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    defer::drain(this);
     const OCCLUSION: u32 = 0;
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
@@ -733,6 +767,9 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 };
 
 extern "win64" fn set_pipeline(this: This, pipeline: This) {
+    if defer::take(this, || defer::Op::Pipeline(pipeline)) {
+        return;
+    }
     crate::probe!("set_pipeline");
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_PIPELINE);
     crate::pipeline::bound(pipeline);
@@ -781,6 +818,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
             }
         }
         if crate::pipeline::compute::is_compute(&shaders) {
+            let _ab = crate::ab::list_scope(this as usize);
             let command = crate::pipeline::compute::bind_command(&shaders).filter(|_| !skipped);
             // A bind that binds nothing leaves the tables set under it unstamped; a live one pays them (`roots::owed`).
             roots::owed::set_compute_state(this, command.is_none());
@@ -901,7 +939,13 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
 /// (Arguments may be what earlier shaders wrote from here on:
 /// `State::synced`.)
 extern "win64" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
-    victory_vulkan::barrier_ask::sync(flags, control);
+    // Counted at the title's call, not again when a queued barrier runs.
+    if !defer::replaying() {
+        victory_vulkan::barrier_ask::sync(flags, control);
+    }
+    if defer::take(this, || defer::Op::MemoryBarrier) {
+        return;
+    }
     record_memory_barrier(this);
     let _ = (this, flags, control, address, size);
 }
@@ -957,6 +1001,9 @@ extern "win64" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut
 /// `VICTORY_QUAD_MASK=1`), by each pixel's sample 0 bit: host targets have one
 /// sample. The first mask that leaves samples out is logged.
 extern "win64" fn sample_mask_x(this: This, mask: u64) {
+    if defer::take(this, || defer::Op::SampleMask(mask)) {
+        return;
+    }
     if crate::pipeline::quad_mask::set(this, mask) {
         state::rebind_in_force(this);
     }
@@ -983,6 +1030,7 @@ mod compute_bind;
 #[path = "list/compute_bind_bench.rs"]
 mod compute_bind_bench;
 mod state;
+mod free_hooks;
 
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1374,6 +1422,21 @@ mod record_call {
 /// The Vulkan recording of a title list, for a queue that is about to run it
 /// ([`crate::record::Recorder`]) and for a diagnostics run that counts what a
 /// frame recorded.
+/// The queue of `list`'s deferred calls, made on first use.
+fn queue_of(this: This) -> &'static std::sync::Arc<defer::Queue> {
+    // SAFETY: the title passes one of our lists, which outlives its use (as [`vulkan`]).
+    let list = unsafe { &*this.cast::<List>() };
+    list.defer.get_or_init(|| defer::Queue::new(this))
+}
+
+fn queue_if_any(this: This) -> Option<&'static std::sync::Arc<defer::Queue>> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: as [`queue_of`].
+    unsafe { &*this.cast::<List>() }.defer.get()
+}
+
 pub(crate) fn vulkan(this: This) -> Option<parking_lot::MutexGuard<'static, crate::record::List>> {
     if this.is_null() {
         return None;
@@ -1381,6 +1444,10 @@ pub(crate) fn vulkan(this: This) -> Option<parking_lot::MutexGuard<'static, crat
     // SAFETY: the title passes one of our lists, which outlives the guard's
     // use of it (the caller holds the list while the queue runs it).
     let list = unsafe { &*this.cast::<List>() };
+    // A reader of the recording never sees it with calls still queued.
+    if let Some(queue) = list.defer.get() {
+        queue.drain();
+    }
     Some(list.vulkan.lock())
 }
 
@@ -1423,6 +1490,9 @@ extern "win64" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    if defer::take(this, || defer::Op::Indirect { signature, max, arguments, offset, count, count_offset }) {
+        return;
+    }
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_INDIRECT);
     let _ei = ei_phase::begin();
     count_draw();
@@ -1747,6 +1817,7 @@ pub(crate) fn take_value_waits(queue: usize, lists: &[This]) -> (bool, Vec<Vec<V
 
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+    defer::drain(this);
     let wait = ValueWait {
         seq: crate::fence_serial::next_seq(),
         address,
@@ -1850,27 +1921,62 @@ unsafe fn group_writes(groups: *const u8, count: u32) -> GroupWrites {
 
 /// Records scoped Vulkan memory barriers from D3D12 Enhanced Barrier groups,
 /// falling back safely to `ALL_COMMANDS` when `groups` is null or unknown.
-fn record_enhanced_barrier(this: This, count: u32, groups: *const u8) {
-    if skip_barriers() || count == 0 {
-        return;
+/// What `Barrier(groups)` records, read from the title's arrays at the call: the memory barrier, then the
+/// depth-twin copies of the resources whose UAV writes ended.
+#[derive(Default)]
+pub(crate) struct Enhanced {
+    memory: EnhancedMemory,
+    syncs: Vec<This>,
+}
+
+#[derive(Default)]
+enum EnhancedMemory {
+    #[default]
+    None,
+    Full,
+    One(victory_vulkan::command::Barrier),
+}
+
+fn enhanced_read(count: u32, groups: *const u8) -> Enhanced {
+    let mut read = Enhanced::default();
+    if count == 0 {
+        return read;
     }
-    let mut raw: Vec<[u32; 4]> = Vec::new();
-    // SAFETY: `groups` points to `count` title barrier groups (or null).
-    let parsed = unsafe {
-        group_barriers(groups, count, |kind, words| {
-            victory_vulkan::barrier_ask::enhanced(kind, words);
-            raw.push(words);
-        })
-    };
-    if !parsed {
-        record_memory_barrier(this);
-        return;
+    if !skip_barriers() {
+        let mut raw: Vec<[u32; 4]> = Vec::new();
+        // SAFETY: `groups` points to `count` title barrier groups (or null).
+        let parsed = unsafe {
+            group_barriers(groups, count, |kind, words| {
+                victory_vulkan::barrier_ask::enhanced(kind, words);
+                raw.push(words);
+            })
+        };
+        if !parsed {
+            read.memory = EnhancedMemory::Full;
+            return read;
+        }
+        if victory_vulkan::title_barrier::split_begin_drop() {
+            victory_vulkan::title_barrier::drop_split_begins(&mut raw);
+        }
+        if let Some(b) = victory_vulkan::command::enhanced_memory_barrier(&raw) {
+            read.memory = EnhancedMemory::One(b);
+        }
     }
-    if victory_vulkan::title_barrier::split_begin_drop() {
-        victory_vulkan::title_barrier::drop_split_begins(&mut raw);
+    if !groups.is_null() && crate::target::has_any_depth_uav_twin() {
+        // SAFETY: title passed `count` barrier groups for this call.
+        unsafe { collect_depth_twin_uav_ends(groups, count, &mut read.syncs) };
     }
-    if let Some(b) = victory_vulkan::command::enhanced_memory_barrier(&raw) {
-        record(this, victory_vulkan::stream::Command::Barrier(vec![b]));
+    read
+}
+
+fn enhanced_apply(this: This, read: Enhanced) {
+    match read.memory {
+        EnhancedMemory::None => {}
+        EnhancedMemory::Full => record_memory_barrier(this),
+        EnhancedMemory::One(b) => record(this, victory_vulkan::stream::Command::Barrier(vec![b])),
+    }
+    if !read.syncs.is_empty() {
+        sync_depth_uav_twins(this, &read.syncs, "barrier_groups");
     }
 }
 
@@ -1964,33 +2070,30 @@ pub(super) fn sync_depth_uav_twins(this: This, resources: &[This], via: &'static
 /// first, so only their ordering matters: scoped stage/access barriers from
 /// the title's `SyncBefore`/`SyncAfter`/`AccessBefore`/`AccessAfter`.
 extern "win64" fn barrier_groups(this: This, count: u32, groups: *const u8) {
-    if count > 0 {
-        record_enhanced_barrier(this, count, groups);
-        if !groups.is_null() && crate::target::has_any_depth_uav_twin() {
-            let mut syncs = Vec::new();
-            // SAFETY: title passed `count` barrier groups for this call.
-            unsafe { collect_depth_twin_uav_ends(groups, count, &mut syncs) };
-            if !syncs.is_empty() {
-                sync_depth_uav_twins(this, &syncs, "barrier_groups");
-            }
-        }
+    if count == 0 {
+        return;
     }
-    // The groups are read only where what they say is used: in diagnostics
-    // builds, or with `VICTORY_GROUP_WAITS` set. Else every call waits, as
-    // before, and nothing of them is looked at.
-    // Diagnostics: counted by what they say, and left out under
-    // `VICTORY_BARRIER_TEST=groups`.
-    let _ = (this, count, groups);
+    let read = enhanced_read(count, groups);
+    if matches!(read.memory, EnhancedMemory::None) && read.syncs.is_empty() {
+        return;
+    }
+    if defer::enabled() && !defer::replaying() {
+        defer::take(this, || defer::Op::Enhanced(Box::new(read)));
+        return;
+    }
+    enhanced_apply(this, read);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 extern "win64" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    defer::drain(this);
     defer_write(this, address, Written::Value(u64::from(value)), 4);
     value_written(this, address, u64::from(value));
 }
 extern "win64" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+    defer::drain(this);
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {

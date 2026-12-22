@@ -1214,15 +1214,8 @@ impl Stream {
                     last_cbind = (*pipeline != vk::Pipeline::null()).then_some(command);
                     clamp.note_compute_bind(*pipeline);
                 }
-                Command::PushConstants {
-                    stages,
-                    offset: at,
-                    ..
-                } if stages.contains(vk::ShaderStageFlags::COMPUTE) => {
-                    last_cpush.retain(|c| {
-                        !matches!(c, Command::PushConstants { offset, .. } if offset == at)
-                    });
-                    last_cpush.push(command);
+                Command::PushConstants { stages, .. } if stages.contains(vk::ShaderStageFlags::COMPUTE) => {
+                    crate::indirect_clamp::keep_push(&mut last_cpush, command);
                 }
                 _ => {}
             }

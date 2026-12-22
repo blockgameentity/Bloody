@@ -6,6 +6,10 @@
 //! drawing the old and the new one with complementary masks. Host targets have
 //! one sample, so a pixel is kept when its **sample 0** bit is set.
 //!
+//! Coverage does not stop a pixel shader on the console: the quad's other lanes keep their
+//! derivatives. So a left-out pixel is *demoted* to a helper (no colour, depth or memory writes,
+//! still there for `ddx`/`ddy`), and killed only on a device without that feature.
+//!
 //! Ported from vodka (skuza-oss/vodka, GPL-3.0): `crates/larp-gpu/src/draw.rs`
 //! (`set_quad_mask`, `quad_pipeline`, `masked_out`) and
 //! `crates/larp-shader/src/emit/{mod.rs,lower.rs}` (`translate_quad_masked`,
@@ -42,6 +46,12 @@ const OP_LABEL: u32 = 248;
 const OP_SELECTION_MERGE: u32 = 247;
 const OP_BRANCH_CONDITIONAL: u32 = 250;
 const OP_KILL: u32 = 252;
+const OP_BRANCH: u32 = 249;
+const OP_CAPABILITY: u32 = 17;
+const OP_EXTENSION: u32 = 10;
+const OP_DEMOTE_TO_HELPER_INVOCATION: u32 = 5380;
+const CAPABILITY_DEMOTE_TO_HELPER_INVOCATION: u32 = 5379;
+const DEMOTE_EXTENSION: &str = "SPV_EXT_demote_to_helper_invocation";
 const DECORATION_BUILTIN: u32 = 11;
 const BUILTIN_FRAG_COORD: u32 = 15;
 const EXECUTION_MODEL_FRAGMENT: u32 = 4;
@@ -58,7 +68,7 @@ fn word(op: u32, len: usize) -> u32 {
 /// `pixels` (bit `(x & 1) | (y & 1) << 1`): `Ok(None)` when it is not a
 /// fragment module or has already been masked, `Err` when it is not a module
 /// this rewrite understands.
-pub(crate) fn masked(spirv: &[u8], pixels: u8) -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn masked(spirv: &[u8], pixels: u8, demote: bool) -> Result<Option<Vec<u8>>, String> {
     if spirv.len() % 4 != 0 || spirv.len() < 20 {
         return Err(format!("{} bytes is not a module", spirv.len()));
     }
@@ -172,6 +182,15 @@ pub(crate) fn masked(spirv: &[u8], pixels: u8) -> Result<Option<Vec<u8>>, String
     let ids: Vec<u32> = (0..11).map(|_| new_id()).collect();
     let [fc, fx, fy, xi, yi, x1, y1, y2, pl, sh, b] = ids[..] else { unreachable!() };
     let (keep, kill, cont) = (new_id(), new_id(), new_id());
+    let leave: Vec<u32> = if demote {
+        vec![word(OP_DEMOTE_TO_HELPER_INVOCATION, 1), word(OP_BRANCH, 2), cont]
+    } else {
+        vec![word(OP_KILL, 1)]
+    };
+    // The module declares neither yet (the emitter never demotes).
+    let declare = demote
+        && !spans.iter().any(|s| op(s) == OP_CAPABILITY && words[s.start + 1] == CAPABILITY_DEMOTE_TO_HELPER_INVOCATION);
+    let after_capabilities = spans.iter().position(|s| op(s) != OP_CAPABILITY).unwrap_or(0);
     #[rustfmt::skip]
     let code: Vec<u32> = [
         &[word(OP_LOAD, 4), ty_vec4, fc, frag][..],
@@ -189,7 +208,7 @@ pub(crate) fn masked(spirv: &[u8], pixels: u8) -> Result<Option<Vec<u8>>, String
         &[word(OP_SELECTION_MERGE, 3), cont, 0],
         &[word(OP_BRANCH_CONDITIONAL, 4), keep, cont, kill],
         &[word(OP_LABEL, 2), kill],
-        &[word(OP_KILL, 1)],
+        &leave,
         &[word(OP_LABEL, 2), cont],
     ]
     .concat();
@@ -198,6 +217,15 @@ pub(crate) fn masked(spirv: &[u8], pixels: u8) -> Result<Option<Vec<u8>>, String
     out[3] = bound;
     for (k, s) in spans.iter().enumerate() {
         let w = &words[s.clone()];
+        if k == 0 && declare {
+            out.extend([word(OP_CAPABILITY, 2), CAPABILITY_DEMOTE_TO_HELPER_INVOCATION]);
+        }
+        if k == after_capabilities && declare {
+            let mut name = DEMOTE_EXTENSION.as_bytes().to_vec();
+            name.resize((name.len() / 4 + 1) * 4, 0);
+            out.push(word(OP_EXTENSION, 1 + name.len() / 4));
+            out.extend(name.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+        }
         if k == first_type && new_variable {
             out.extend([word(OP_DECORATE, 4), frag, DECORATION_BUILTIN, BUILTIN_FRAG_COORD]);
         }

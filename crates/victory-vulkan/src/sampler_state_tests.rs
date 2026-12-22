@@ -50,7 +50,7 @@ fn anisotropy_bias_and_the_missing_mip_filter() {
     assert_eq!(create_info(w, false, none).anisotropy_enable, vk::FALSE);
     // Mip filter none: zero minimum selects level zero.
     let n = create_info([0, 0xFFF << 12, 1 << 20, 0], false, CAPS);
-    assert_eq!((n.min_lod, n.max_lod), (0.0, 0.0));
+    assert_eq!((n.min_lod, n.max_lod), (0.0, 0.25), "a zero-width range would never minify");
     assert_eq!(n.mipmap_mode, vk::SamplerMipmapMode::NEAREST);
     assert_eq!(n.mag_filter, vk::Filter::LINEAR);
     assert_eq!(n.min_filter, vk::Filter::NEAREST);
@@ -78,7 +78,7 @@ fn no_mip_filter_keeps_the_console_minimum() {
     let w = victory_shader::sampler_state::Desc::from_console(&words).to_sharp();
     for compare in [false, true] {
         let i = create_info(w, compare, CAPS);
-        assert_eq!((i.min_lod, i.max_lod), (2.5, 2.5));
+        assert_eq!((i.min_lod, i.max_lod), (2.5, 2.75));
     }
 }
 

@@ -576,6 +576,7 @@ pub(crate) fn retire_resource(key: usize) {
     retire(key);
     super::shown::forget(key);
     super::mapped::forget_mapped(key);
+    crate::list::map_readback::forget(key);
 }
 
 #[cfg(test)]

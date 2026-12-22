@@ -11,6 +11,8 @@
 //! * [`arena`]: the glibc malloc-arena cap a run can ask for
 //!   (`VICTORY_ARENA_MAX`, PLAN §16 P10).
 
+/// Paired A/B measurements inside one game load.
+pub mod ab;
 /// `VICTORY_ARENA_MAX`: how many glibc malloc arenas this process may make.
 pub mod arena;
 pub mod heap_sample;
