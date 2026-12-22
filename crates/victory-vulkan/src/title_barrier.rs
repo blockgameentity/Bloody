@@ -2,7 +2,7 @@
 //! (`docs/status/barriers-2026-12-22.md`). `hb.rs` (tests) is the happens-before checker both rules
 //! are run through.
 //!
-//! - **Before the draws** (`VICTORY_BARRIER_EARLY`, default on, `=0` old): a title memory barrier
+//! - **Before the draws** (`VICTORY_BARRIER_EARLY=1`, default off until a device run): a title memory barrier
 //!   between `BeginTarget` and its first draw ended the empty pass. It is recorded after the pass's
 //!   layout transitions and before `vkCmdBeginRendering` instead, so the pass is begun once. Every
 //!   ordering between the title's accesses stays.
@@ -40,7 +40,7 @@ static GRAPHICS_FREE: AtomicU64 = AtomicU64::new(0);
 /// Whether a barrier in front of a pass's first draw is recorded before the pass.
 pub fn early_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_BARRIER_EARLY").is_some_and(|v| v == "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BARRIER_EARLY").is_some_and(|v| v == "1"))
 }
 
 /// Whether split begin halves are left out.
