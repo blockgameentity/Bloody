@@ -227,7 +227,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     drop(_submitting);
     if let Some(gone) = retired_gone {
         let _span = crate::critspan::ISSUE_FREE_RETIRED.span();
-        gone.free();
+        gone.free_later();
     }
     drop(release);
     let _writes = crate::critspan::ISSUE_WRITES.span();

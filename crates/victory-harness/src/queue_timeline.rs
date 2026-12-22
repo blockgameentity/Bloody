@@ -98,6 +98,8 @@ pub fn path_for(counters: &Path) -> PathBuf {
 
 struct Sub {
     head_us: Option<u64>,
+    plan_us: u64,
+    entry_us: u64,
     turn_us: u64,
     enter_us: u64,
     wait_us: u64,
@@ -169,6 +171,8 @@ pub(crate) fn compute_selected(text: &str, frames: Option<f64>, selected: impl F
                 }
                 let sub = Sub {
                     head_us: num(10),
+                    plan_us: num(12).unwrap_or(0),
+                    entry_us: num(13).unwrap_or(0),
                     turn_us: num(11).unwrap_or(0),
                     enter_us,
                     wait_us: num(4).unwrap_or(0),
@@ -269,7 +273,7 @@ pub(crate) fn compute_selected(text: &str, frames: Option<f64>, selected: impl F
         .filter(|(_, s)| s.lists > 0)
         .filter_map(|(v, s)| {
             let &(first, last, _) = gpu.get(v)?;
-            Some(anatomy::Row { enter_us: s.enter_us, prep_us: s.prep_us, wait_us: s.wait_us, exec_us: s.exec_us, head_us: s.head_us.unwrap_or(s.prep_us).min(s.prep_us), first_ns: first, last_ns: last })
+            Some(anatomy::Row { enter_us: s.enter_us, prep_us: s.prep_us, wait_us: s.wait_us, exec_us: s.exec_us, head_us: s.head_us.unwrap_or(s.prep_us).min(s.prep_us), plan_us: s.plan_us, entry_us: s.entry_us, first_ns: first, last_ns: last })
         })
         .collect();
     q.anatomy = anatomy::analyze(&rows, q.frames);
