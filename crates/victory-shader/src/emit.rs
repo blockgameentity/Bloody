@@ -687,3 +687,23 @@ const _: () = assert!(
         && PAGEDIR_HEADER_AT + 8 <= 256
         && PAGEDIR_PAGES_PER_WORD == 16
 );
+
+/// `VICTORY_TITLE_ADDR=1`: bit of a stamped buffer address (slot `+16`) that says it is a *title* address
+/// the shader translates, not a device address. Title addresses lie below `2^TITLE_SPAN_BITS`.
+pub const TITLE_ADDR_TAG: u64 = 1 << 63;
+/// Guard-header offset of the title page table's device address (one `u64`, 0 = none: a tagged address
+/// reads as unmapped).
+pub const TITLE_PAGES_HEADER_AT: u32 = 48;
+/// Title addresses the table covers: below `2^40`.
+pub const TITLE_SPAN_BITS: u32 = 40;
+/// One leaf entry maps `2^16` bytes (the XMem and VRAM-tile granule).
+pub const TITLE_PAGE_BITS: u32 = 16;
+/// Entries of one leaf; the root has `2^(40 - 16 - 12)` entries. Both are `u64`s.
+pub const TITLE_LEAF_BITS: u32 = 12;
+
+const _: () = assert!(
+    TITLE_PAGES_HEADER_AT % 8 == 0
+        && TITLE_PAGES_HEADER_AT > PAGEDIR_HEADER_AT
+        && TITLE_PAGES_HEADER_AT + 8 <= 256
+        && TITLE_SPAN_BITS > TITLE_PAGE_BITS + TITLE_LEAF_BITS
+);
