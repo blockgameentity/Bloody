@@ -41,6 +41,9 @@ fn finish(stage: Stage, mut spirv: Vec<u8>, roles: &Roles, interlock: bool, hois
     super::reg_opt::apply(&mut spirv);
     super::const_branches::settle(&mut spirv);
     super::mem2reg::apply(&mut spirv);
+    if super::image_query_cse::enabled() {
+        spirv = super::image_query_cse::run(spirv);
+    }
     if super::gvn::late_enabled() {
         spirv = super::gvn::run(spirv, roles);
     }

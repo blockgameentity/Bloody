@@ -30,6 +30,12 @@ fn on() -> bool {
     std::env::var("VICTORY_POINT_SNAP").map_or(true, |v| v.trim() != "0")
 }
 
+/// `VICTORY_POINT_SNAP_SKIP_OWN=1`: skip point snapping when `VICTORY_SAMPLER_STATE=1` binds a
+/// real `NEAREST` Vulkan sampler with the S#'s own address mode. Translation-keyed.
+pub(crate) fn skip_own_on() -> bool {
+    std::env::var_os("VICTORY_POINT_SNAP_SKIP_OWN").is_some_and(|v| v == "1")
+}
+
 /// What one point sample needs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Snap {
@@ -39,6 +45,8 @@ pub(crate) struct Snap {
     truncate: bool,
     /// No mip filter: level 0. Otherwise the nearest level, at most this.
     max_level: i32,
+    /// `image_sample_lz`: the explicit LOD is constant 0.0.
+    pub(super) lod_zero: bool,
 }
 
 /// The snap an S# asks for: `None` unless it point-samples one texel of one level.
@@ -62,13 +70,17 @@ fn of_sharp(w: [u32; 4], own_sampler: bool) -> Option<Snap> {
         }
     }
     let max_level = if s.mip == 0 { 0 } else { s.max_lod.round() as i32 };
-    Some(Snap { wrap, truncate: w[0] >> 27 & 1 != 0, max_level })
+    Some(Snap { wrap, truncate: w[0] >> 27 & 1 != 0, max_level, lod_zero: false })
 }
 
 impl Emitter<'_> {
     /// The snap for a base or explicit-level 2D sample with the literal S# in `sampler`.
     pub(super) fn point_snap(&mut self, inst: &Inst, sampler: Option<Operand>, offset: bool) -> Option<Snap> {
         if !on() {
+            return None;
+        }
+        let own_sampler = super::sampler_pick::sampler_state_on();
+        if own_sampler && skip_own_on() {
             return None;
         }
         let Some(Operand::Scalar { code, .. }) = sampler else {
@@ -78,7 +90,7 @@ impl Emitter<'_> {
             return None;
         }
         let words = self.literal_sharp_words(inst, code)?;
-        let snap = of_sharp(words, super::sampler_pick::sampler_state_on())?;
+        let snap = of_sharp(words, own_sampler)?;
         // A hardware offset is added to the texel before the address mode: a wrap made here
         // would come too early.
         (!offset || snap.wrap == [false; 2]).then_some(snap)
@@ -103,7 +115,7 @@ impl Emitter<'_> {
         }
         let image = b.image_from_sampled(image_ty, sampled);
         let level = match lod {
-            Some(lod) if snap.max_level > 0 => {
+            Some(lod) if snap.max_level > 0 && !(snap.lod_zero && super::image_query_cse::enabled()) => {
                 let zero = b.constant_f32(0.0);
                 let half = b.constant_f32(0.5);
                 let lod = self.glsl(b, f32_, Glsl::NMax, &[lod, zero]);
@@ -140,7 +152,13 @@ impl Emitter<'_> {
             let texel = b.convert_s_to_f(f32_, texel);
             let half = b.constant_f32(0.5);
             let centre = b.fadd(f32_, texel, half);
-            moved.push(b.fdiv(f32_, centre, n));
+            if super::image_query_cse::enabled() {
+                let one = b.constant_f32(1.0);
+                let rcp = b.fdiv(f32_, one, n);
+                moved.push(b.fmul(f32_, centre, rcp));
+            } else {
+                moved.push(b.fdiv(f32_, centre, n));
+            }
         }
         let coordinate = if arrayed {
             moved.push(b.composite_extract(f32_, coordinate, 2));
@@ -164,7 +182,7 @@ mod tests {
     }
 
     /// The emitted arithmetic, in `f32` as the shader runs it.
-    fn snapped(u: f32, size: u32, snap: Snap, axis: usize) -> f32 {
+    fn snapped(u: f32, size: u32, snap: Snap, axis: usize, use_rcp: bool) -> f32 {
         let n = size as f32;
         let mut t = u * n;
         if !snap.truncate {
@@ -174,7 +192,8 @@ mod tests {
         if snap.wrap[axis] {
             texel = texel.rem_euclid(size as i32);
         }
-        (texel as f32 + 0.5) / n
+        let centre = texel as f32 + 0.5;
+        if use_rcp { centre * (1.0 / n) } else { centre / n }
     }
 
     /// The snapped coordinate puts the console's texel under a linear filter with a weight that
@@ -183,7 +202,7 @@ mod tests {
     fn the_snapped_coordinate_reads_the_consoles_texel() {
         for size in [1u32, 2, 3, 165, 330, 1024, 2560, 5808, 16384] {
             for truncate in [false, true] {
-                let snap = Snap { wrap: [true, false], truncate, max_level: 0 };
+                let snap = Snap { wrap: [true, false], truncate, max_level: 0, lod_zero: false };
                 let step = (size / 97).max(1);
                 let mut seed = 0x2545_f491u32;
                 for n in (0..size * 2).step_by(step as usize) {
@@ -200,8 +219,10 @@ mod tests {
                                 continue;
                             }
                             let want = if wrap { want.rem_euclid(i64::from(size)) } else { want };
-                            let x = f64::from(snapped(u, size, snap, axis)) * f64::from(size) - 0.5;
-                            assert!((x - want as f64).abs() < 1.0 / 512.0, "size {size} u {u} truncate {truncate} wrap {wrap}: {x} != {want}");
+                            for use_rcp in [false, true] {
+                                let x = f64::from(snapped(u, size, snap, axis, use_rcp)) * f64::from(size) - 0.5;
+                                assert!((x - want as f64).abs() < 1.0 / 512.0, "size {size} u {u} truncate {truncate} wrap {wrap} rcp {use_rcp}: {x} != {want}");
+                            }
                         }
                     }
                 }
@@ -214,7 +235,7 @@ mod tests {
     #[test]
     fn only_a_one_texel_sharp_snaps() {
         let pyramid = [0x92, 0x00c0_0000, 0x1400_0000, 0];
-        assert_eq!(of_sharp(pyramid, false), Some(Snap { wrap: [false; 2], truncate: false, max_level: 12 }));
+        assert_eq!(of_sharp(pyramid, false), Some(Snap { wrap: [false; 2], truncate: false, max_level: 12, lod_zero: false }));
         assert_eq!(of_sharp([0, 0x00c0_0000, 0x1400_0000, 0], false).map(|s| s.wrap), Some([true; 2]));
         assert_eq!(of_sharp([0x92, 0x00c0_0000, 0x1450_0000, 0], false), None, "bilinear");
         assert_eq!(of_sharp([0x1b6, 0x00c0_0000, 0x1400_0000, 0], false), None, "border needs its own sampler");

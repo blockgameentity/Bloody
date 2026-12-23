@@ -25,6 +25,13 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_SAMPLE_C_PCF").map_or(true, |v| v.trim() != "0"))
 }
 
+/// `VICTORY_HW_PCF=1`: under `VICTORY_SAMPLER_STATE=1`, depth-flagged `image_sample_c*` uses
+/// hardware `OpImageSampleDrefExplicitLod` and the non-depth fallback uses a plain sample plus a
+/// single compare instead of the 55-instruction software gather PCF arm. Translation-keyed.
+pub(crate) fn hw_pcf_on() -> bool {
+    std::env::var_os("VICTORY_HW_PCF").is_some_and(|v| v == "1")
+}
+
 impl Emitter<'_> {
     /// Whether the S# `sampler` names a point magnification filter (word 2, bits 20-21: 1 and 3
     /// are linear).

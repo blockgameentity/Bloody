@@ -47,6 +47,7 @@ mod gather_level;
 mod pcf;
 mod pcf_share;
 mod point_snap;
+mod image_query_cse;
 mod image_cs_grad;
 mod buffer_atomic;
 mod built_stride;
