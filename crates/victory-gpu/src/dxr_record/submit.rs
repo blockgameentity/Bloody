@@ -3,6 +3,7 @@
 //! handle, and an old generation survives every submission and referencing TLAS.
 use super::inputs::{Inputs, Request, Resources};
 use super::storage::{Kind, Pool, Range};
+use super::tally::{Holds, REASONS, Tally, Totals};
 use super::{BuildPlan, C, CopyMode, count};
 use ash::vk;
 use parking_lot::Mutex;
@@ -39,7 +40,9 @@ impl Pending {
 }
 
 mod compact;
-mod life;
+mod prepared;
+use prepared::Prepared;
+pub(super) mod life;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 struct Object {
     built: AtomicBool,
@@ -56,6 +59,7 @@ struct Flight {
     resources: Resources,
     keep: Vec<Arc<Object>>,
     sizes: Vec<Arc<compact::Sizes>>,
+    tallies: Vec<Arc<Tally<Range>>>,
 }
 type Publication = life::Publication<Object>;
 #[derive(Default)]
@@ -69,6 +73,7 @@ struct State {
     /// Never freed: an abandoned submission may have written a cell.
     pinned: Vec<Arc<Object>>,
     flights: VecDeque<(u64, Flight)>,
+    totals: Totals,
     pipelines: Option<Arc<Decoders<'static>>>,
 }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -101,101 +106,27 @@ pub(crate) fn address(title: u64) -> u64 {
 
 pub(crate) fn retire(done: u64) {
     if let Some(s) = STATE.lock().as_mut() {
+        let before = s.totals.snapshot();
         for flight in life::due(&mut s.flights, done) {
             for sizes in flight.sizes {
                 sizes.retired();
             }
+            // Read before the flight gives its ranges back.
+            for tally in &flight.tallies {
+                for title in s.totals.add(tally) {
+                    let holds = match s.objects.get(&title) {
+                        Some(o) if o.plan.top => Holds::Top,
+                        Some(_) => Holds::Bottom,
+                        None => Holds::Nothing,
+                    };
+                    if let Some(line) = REASONS.lock().line(title, holds) {
+                        tracing::warn!("{line}");
+                    }
+                }
+            }
         }
+        s.totals.report(&before);
         s.pool.trim();
-    }
-}
-
-struct Prepared {
-    compactable: Vec<Arc<Object>>,
-    sizes: Option<Arc<compact::Sizes>>,
-    /// The cell write naming this op's top level, after its build or copy.
-    publish: Option<(AccelCommand, Arc<Publication>)>,
-    /// The structures this op makes, marked built once it is recorded.
-    makes: Vec<Arc<Object>>,
-    pipeline: Option<Arc<Decoders<'static>>>,
-    decode: Vec<Decode>,
-    command: AccelCommand,
-}
-impl Prepared {
-    // All full BLAS builds get disjoint private storage, scratch and decode
-    // ranges. Neither an update nor a TLAS may cross its input producer.
-    fn combine(&mut self, next: &mut Self) -> bool {
-        let (AccelCommand::Build(group), AccelCommand::Build(add)) = (&mut self.command, &mut next.command) else {
-            return false;
-        };
-        // Its cell write would be lost, and the cell would name a freed structure.
-        if next.publish.is_some() {
-            return false;
-        }
-        let independent = |b: &Build| !b.top && b.mode == vk::BuildAccelerationStructureModeKHR::BUILD;
-        if !group.first().is_some_and(independent) || !add.first().is_some_and(independent) {
-            return false;
-        }
-        group.append(add);
-        self.makes.append(&mut next.makes);
-        self.compactable.append(&mut next.compactable);
-        if self.pipeline.is_none() {
-            self.pipeline = next.pipeline.take();
-        }
-        self.decode.append(&mut next.decode);
-        true
-    }
-    fn only(command: AccelCommand) -> Self {
-        Self {
-            compactable: Vec::new(),
-            sizes: None,
-            publish: None,
-            makes: Vec::new(),
-            pipeline: None,
-            decode: Vec::new(),
-            command,
-        }
-    }
-    fn command(mut self, d: &'static Device, flight: &mut Flight) -> Command {
-        self.sizes = compact::Sizes::new(d, std::mem::take(&mut self.compactable));
-        if let Some(sizes) = &self.sizes {
-            flight.sizes.push(sizes.clone());
-        }
-        // Consecutive decodes of one type share a compute pipeline bind.
-        self.decode.sort_unstable_by_key(|op| match op {
-            Decode::Positions(_) => 0,
-            Decode::Indices(_) => 1,
-            Decode::Instances(_) => 2,
-        });
-        Command::Accel(AccelCommand::Work(Work(Arc::new(self))))
-    }
-}
-impl Operation for Prepared {
-    fn record(&self, cb: &CommandBuffer<'_>) -> bool {
-        // SAFETY: resolve checked every input span, and each decoded output is
-        // an independent range kept until the queue retires.
-        let decoded = self.pipeline.as_ref().is_none_or(|p| unsafe { p.record(cb, &self.decode) });
-        let made = decoded && accel::record(cb, &self.command);
-        if made && let Some(sizes) = &self.sizes {
-            sizes.record(cb);
-        }
-        if made {
-            self.makes.iter().for_each(|o| o.built.store(true, Ordering::Relaxed));
-        }
-        if let Some((publish, publication)) = &self.publish {
-            // A top level that was not recorded is not named.
-            let publish = match publish {
-                &AccelCommand::Publish { buffer, offset, .. } if !made => AccelCommand::Publish { buffer, offset, value: 0 },
-                other => other.clone(),
-            };
-            if !made {
-                count(C::Unpublished, 1);
-            }
-            if accel::record(cb, &publish) {
-                publication.written(made);
-            }
-        }
-        made
     }
 }
 
@@ -209,6 +140,8 @@ pub(crate) struct Submission {
     publications: Vec<Arc<Publication>>,
     flight: Flight,
     recorded: u64,
+    /// Why the last build or copy made nothing (`tally::Reasons`).
+    why: &'static str,
 }
 
 impl Submission {
@@ -279,15 +212,20 @@ impl Submission {
     fn build(&mut self, state: &mut State, d: &'static Device, request: &Request) -> Option<(Arc<Object>, Prepared)> {
         let job = &request.job;
         let plan = &job.plan;
+        state.pool.refused = None;
+        self.why = "the driver gave it no result size";
         if job.dest == 0 || request.sizes.result == 0 {
             return None;
         }
+        self.why = "its instance table could not be made";
         let table = if plan.top { Some(self.table(state, d)?) } else { None };
+        self.why = "its vertex, index or transform memory is not imported, or its format is not supported";
         let mut input = Inputs {
             device: d,
             pool: &mut state.pool,
             resources: &mut self.flight.resources,
             decode: Vec::new(),
+            tally: None,
         };
         let (geometries, children) = if let Some((table, n, refs)) = table {
             (input.top(plan, table, n)?, refs)
@@ -295,6 +233,8 @@ impl Submission {
             (input.bottom(request)?, Arc::new(Vec::new()))
         };
         let decode = input.decode;
+        let tally = input.tally;
+        self.why = "no pass decodes its input";
         let pipeline = if decode.is_empty() {
             None
         } else {
@@ -326,8 +266,10 @@ impl Submission {
         } else {
             built.mode = vk::BuildAccelerationStructureModeKHR::BUILD;
         }
+        self.why = "no structure could be made";
         let mode = built.mode;
         let object = Self::place(state, d, built, request.sizes.result, children)?;
+        self.why = "no scratch for its build";
         let scratch = self
             .flight
             .resources
@@ -347,6 +289,7 @@ impl Submission {
             Prepared {
                 compactable: Vec::new(),
                 sizes: None,
+                tally,
                 publish: None,
                 makes: Vec::new(),
                 pipeline,
@@ -363,7 +306,10 @@ impl Submission {
         src: u64,
         mode: CopyMode,
     ) -> Option<(Arc<Object>, Prepared)> {
+        state.pool.refused = None;
+        self.why = "copied from an address that holds no structure";
         let source = self.get(state, src)?;
+        self.why = "no structure could be made for the copy";
         // Reserve the full upper bound until a compacted-size query retires.
         let compact = mode == CopyMode::Compact
             && source
@@ -392,6 +338,7 @@ impl Submission {
             Prepared {
                 compactable: Vec::new(),
                 sizes: None,
+                tally: None,
                 publish: None,
                 makes: Vec::new(),
                 pipeline: None,
@@ -426,6 +373,10 @@ impl Submission {
         // A cell that may still name an older top level is written too.
         let was_top = self.get(state, key).is_some_and(|o| o.plan.top) || state.named.contains_key(&key);
         let Some((obj, mut prepared)) = result else {
+            let why = state.pool.refused.unwrap_or(self.why);
+            if !why.is_empty() {
+                REASONS.lock().refused(key, why);
+            }
             // What was there is retired with this submission: unname it.
             if was_top && let Some((command, publication)) = self.publication(d, key, None) {
                 // The command of a lone publish is the publish itself: nothing else.
@@ -465,10 +416,22 @@ impl Submission {
     pub(crate) fn finish(mut self, value: u64) {
         let mut slot = STATE.lock();
         let state = slot.get_or_insert_with(State::default);
-        // What no command built is not there: a later top level must not take it.
+        // What no command built is not there: say so for a miss later.
+        {
+            let mut reasons = REASONS.lock();
+            for (&key, next) in &self.changes {
+                match next {
+                    Some(o) if o.built.load(Ordering::Relaxed) => reasons.built(key),
+                    Some(_) => reasons.refused(key, "its build was not recorded"),
+                    None if state.objects.contains_key(&key) => reasons.released(key),
+                    None => {}
+                }
+            }
+        }
         life::drop_unbuilt(&mut self.changes, |o| o.built.load(Ordering::Relaxed));
         life::replace(&mut state.objects, self.changes, &mut self.flight.keep);
         life::rename(&mut state.named, &self.publications, &mut self.flight.keep);
+        count(C::InstanceBuilds, self.flight.tallies.iter().filter(|t| t.was_recorded()).count() as u64);
         state.flights.push_back((value, self.flight));
         drop(slot);
         count(C::Recorded, self.recorded);
@@ -536,6 +499,9 @@ pub(crate) fn prepare(d: &'static Device, streams: &mut [Stream]) -> Option<Subm
             match op {
                 Pending::Builds(jobs) => {
                     for (dest, req) in jobs {
+                        // With no request `builds` already said why.
+                        batch.why = "";
+                        state.pool.refused = None;
                         let result = req.as_ref().and_then(|req| batch.build(state, d, req));
                         restore |= batch.append(d, state, *dest, result, &mut ready);
                     }

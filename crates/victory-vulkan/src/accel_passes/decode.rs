@@ -14,7 +14,7 @@ pub enum Decode {
 }
 
 impl Decode {
-    fn params(self) -> (usize, u32, [u64; 4]) {
+    fn params(self) -> (usize, u32, [u64; 5]) {
         let pair = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
         match self {
             Self::Indices(a) => (
@@ -25,17 +25,18 @@ impl Decode {
                     a.dst,
                     pair(a.bytes, a.triangles),
                     pair(a.vertices, a.swap),
+                    0,
                 ],
             ),
             Self::Positions(a) => (
                 1,
                 groups(a.vertices),
-                [a.header, a.src, a.dst, pair(a.vertices, a.stride)],
+                [a.header, a.src, a.dst, pair(a.vertices, a.stride), 0],
             ),
             Self::Instances(a) => (
                 2,
                 groups(a.count),
-                [a.src, a.dst, a.table, pair(a.count, a.entries)],
+                [a.src, a.dst, a.table, pair(a.count, a.entries), a.stats],
             ),
         }
     }
@@ -57,10 +58,10 @@ impl<'a> Decoders<'a> {
         let dev = device.device();
         let ranges = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            .size(32)];
+            .size(40)];
         let info = vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges);
         // SAFETY: the instance owns this adapter. Each pass has the same
-        // scalar push range and uses no descriptor sets.
+        // scalar push range (the longest pass's) and uses no descriptor sets.
         let (limit, layout) = unsafe {
             let props = device
                 .instance()
@@ -143,12 +144,21 @@ impl<'a> Decoders<'a> {
                 self.layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
-                bytemuck::cast_slice(&words),
+                bytemuck::cast_slice(&words[..ALL[index].push_bytes as usize / 8]),
             );
             // SAFETY: nonzero dispatch within device limits, valid pipeline
             // and addresses above. Internal builds must never inherit the
             // title dispatch skip or workgroup folding overrides.
             unsafe { cb.device().cmd_dispatch(cb.raw(), x, 1, 1) };
+        }
+        if batch.iter().any(|op| matches!(op, Decode::Instances(_))) {
+            // The counts are read by the host once the submission retired.
+            cb.barrier(&[Barrier::MemoryScoped {
+                src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                dst_stage: vk::PipelineStageFlags2::HOST,
+                src_access: vk::AccessFlags2::SHADER_WRITE,
+                dst_access: vk::AccessFlags2::HOST_READ,
+            }]);
         }
         true
     }
@@ -179,7 +189,7 @@ fn odd_triangles_and_per_vertex_groups_use_distinct_counts() {
     });
     assert_eq!(
         indices.params(),
-        (0, 2, [0, 0, 400 | (129 << 32), 8 | (1 << 32)])
+        (0, 2, [0, 0, 400 | (129 << 32), 8 | (1 << 32), 0])
     );
     for n in [0, 1, 64, 65, 129] {
         let op = Decode::Positions(QuantisedArgs {

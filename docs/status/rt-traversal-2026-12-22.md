@@ -353,3 +353,28 @@ and rays miss, which is also what an empty structure gives.
 
 On a device later: `scripts/load --warm rt-host VICTORY_RAYTRACING=on VICTORY_HOST_RT=1`, `dxr.*` failure
 counters 0 and no Xid.
+
+## 13. Is the scene in the structures complete (`dxr_record::tally`, `victory-soak` `dxr` line)
+
+The instance pass counts each record as resolved, missed, degenerate or empty; `dxr.instances_*` in
+`counters-*.json`, one `dxr` line in `report.txt` (`dxr` in `report.json`; described in AGENTS.md).
+
+**Cost.** Atomics only for records that are not resolved: a complete scene makes none, one plain store (the
+record count, proof the dispatch ran) and one compute-to-host barrier per top level. A missed record adds one
+counter atomic and at most 8 compare-and-swaps. The 112-byte block is in host-visible memory (the upload
+pool), so a scene that is mostly missing makes its atomics over PCIe; not measured. The host reads it when the
+flight retires, on the path that reads compacted sizes: no wait, no extra submission.
+
+**Life of a block** (`tally_tests`): owned by the flight; zeroed when taken, so a range's last tenant leaves
+nothing; dropped unread with an abandoned submission; a flight that never finishes keeps its range and is never
+read; a pass that was not recorded is not read; a recorded pass that did not write its count goes to
+`dxr.instance_tally_bad` and adds nothing.
+
+**Miss reasons** are the last thing known of the address when the block is read, not when the top level was
+built: a bottom level built after that top level reads "built, but not before that top level". Up to 8 distinct
+addresses a top level (distinct by bits 8..40), 32 logged a run.
+
+**Proven on the CPU:** counts and kept addresses equal the CPU rule's over every case of section 12, plus 1, 8,
+9 and 40 distinct missed addresses; the tally life cycle with host memory; the report line.
+**Not proven:** anything on a device (the atomics and the host barrier; `grt` checks them but was not run);
+`submit.rs`'s wiring of reasons and tallies needs a device and has no test.

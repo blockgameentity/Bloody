@@ -54,3 +54,41 @@ pub fn patch_instance(record: &mut [u8; 64], host: impl Fn(u64) -> Option<u64>) 
     record[56..64].copy_from_slice(&address.unwrap_or(0).to_le_bytes());
     outcome
 }
+
+/// Words of the block [`super::INSTANCES`] counts into: the record count,
+/// written by the first invocation (proof that the dispatch ran), missed,
+/// degenerate, empty, one claim word per kept address, then the addresses.
+/// The host zeroes it before the submission. Resolved is the rest, so a top
+/// level with every instance in place makes no atomic.
+pub const STATS_WORDS: usize = 4 + MISSED_KEPT * 3;
+
+/// Distinct missed addresses kept per top level.
+pub const MISSED_KEPT: usize = 8;
+
+/// The block after the pass.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InstanceStats {
+    pub resolved: u32,
+    pub missed: u32,
+    pub degenerate: u32,
+    pub empty: u32,
+    /// Distinct title addresses of missed instances, at most [`MISSED_KEPT`].
+    pub addresses: Vec<u64>,
+}
+
+impl InstanceStats {
+    /// `None` if the block is not that of a pass over `count` records.
+    pub fn parse(words: &[u32; STATS_WORDS], count: u32) -> Option<InstanceStats> {
+        let [seen, missed, degenerate, empty] = [words[0], words[1], words[2], words[3]];
+        let others = missed.checked_add(degenerate)?.checked_add(empty)?;
+        let resolved = count.checked_sub(others)?;
+        let addresses = (0..MISSED_KEPT)
+            .filter(|&k| words[4 + k] != 0)
+            .map(|k| {
+                let at = 4 + MISSED_KEPT + 2 * k;
+                u64::from(words[at]) | u64::from(words[at + 1]) << 32
+            })
+            .collect();
+        (seen == count).then_some(InstanceStats { resolved, missed, degenerate, empty, addresses })
+    }
+}

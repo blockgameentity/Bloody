@@ -179,8 +179,21 @@ pub(crate) enum C {
     OverBudget,
     AllocFailed,
     Unpublished,
+    /// Instance records of the top levels read back (`dxr_record::tally`):
+    /// with a structure, without one, with a transform that has no inverse,
+    /// and with address 0.
+    InstancesResolved,
+    InstancesMissed,
+    InstancesDegenerate,
+    InstancesEmpty,
+    /// Top levels submitted with a count, those read back, the frames that
+    /// had one of them, and counts the pass did not write.
+    InstanceBuilds,
+    InstanceBuildsRead,
+    InstanceFrames,
+    InstanceTallyBad,
 }
-const NAMES: [&str; 20] = [
+const NAMES: [&str; 28] = [
     "prebuild_top",
     "prebuild_bottom",
     "prebuild_refused",
@@ -201,8 +214,16 @@ const NAMES: [&str; 20] = [
     "over_budget",
     "alloc_failed",
     "unpublished",
+    "instances_resolved",
+    "instances_missed",
+    "instances_degenerate",
+    "instances_empty",
+    "instance_builds",
+    "instance_builds_read",
+    "instance_frames",
+    "instance_tally_bad",
 ];
-static COUNTS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+static COUNTS: [AtomicU64; 28] = [const { AtomicU64::new(0) }; 28];
 
 pub(crate) fn count(c: C, n: u64) {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -352,6 +373,7 @@ pub struct Job {
 fn job(dest: u64, inputs: &Inputs, source: u64, scratch: u64, rehydrate: bool) -> Option<Job> {
     // The instance patch pass expects contiguous 64-byte records.
     if inputs.top && inputs.pointers {
+        crate::dxr_record::refused(dest, "refused: instances given as pointers");
         count(C::Refused, 1);
         return None;
     }
@@ -361,12 +383,14 @@ fn job(dest: u64, inputs: &Inputs, source: u64, scratch: u64, rehydrate: bool) -
         inputs.flags &= !0x20;
     }
     let Some(geometries) = dxr::geometries(&inputs) else {
+        crate::dxr_record::refused(dest, "its geometry descriptions are unreadable");
         count(C::Unreadable, 1);
         return None;
     };
     match dxr_vk::plan(&inputs, &geometries, &options()) {
         Ok(plan) => Some(Job { dest, plan, source, scratch, rehydrate }),
-        Err(_) => {
+        Err(why) => {
+            crate::dxr_record::refused(dest, format!("refused: {why:?}"));
             count(C::Refused, 1);
             None
         }

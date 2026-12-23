@@ -23,7 +23,7 @@ mod decode;
 #[path = "accel_passes/instance.rs"]
 mod instance;
 pub use decode::{Decode, Decoders};
-pub use instance::{Instance, patch_instance, transform_usable};
+pub use instance::{Instance, InstanceStats, MISSED_KEPT, STATS_WORDS, patch_instance, transform_usable};
 
 /// Invocations per group of every pass.
 pub const GROUP: u32 = 64;
@@ -107,6 +107,8 @@ pub struct InstancesArgs {
     pub table: u64,
     pub count: u32,
     pub entries: u32,
+    /// [`STATS_WORDS`] zeroed words the pass counts into.
+    pub stats: u64,
 }
 
 /// Groups for `n` items of one invocation each.

@@ -113,6 +113,21 @@ impl Range {
         Some(())
     }
 }
+impl super::tally::Block for Range {
+    fn write(&mut self, data: &[u8]) -> Option<()> {
+        Range::write(self, data)
+    }
+    fn read(&self, out: &mut [u8]) -> Option<()> {
+        if out.len() as u64 > self.size {
+            return None;
+        }
+        let src = (self.slab.host? as *const u8).wrapping_add(self.offset as usize);
+        // SAFETY: mapped coherent bytes of this range; the caller asks once the
+        // card has passed the submission that wrote them.
+        unsafe { src.copy_to_nonoverlapping(out.as_mut_ptr(), out.len()) };
+        Some(())
+    }
+}
 impl Drop for Range {
     fn drop(&mut self) {
         let freed = self.slab.allocator.lock().free(self.offset, self.size);
@@ -121,7 +136,11 @@ impl Drop for Range {
 }
 
 #[derive(Default)]
-pub(super) struct Pool(Vec<Arc<Slab>>);
+pub(super) struct Pool {
+    slabs: Vec<Arc<Slab>>,
+    /// Why the last range that was not given was not.
+    pub refused: Option<&'static str>,
+}
 
 impl Pool {
     pub fn take(&mut self, d: &'static Device, kind: Kind, size: u64, align: u64) -> Option<Range> {
@@ -140,29 +159,31 @@ impl Pool {
                 size,
             })
         };
-        if let Some(r) = self.0.iter().find_map(reserve) {
+        if let Some(r) = self.slabs.iter().find_map(reserve) {
             return Some(r);
         }
         let granularity = if matches!(kind, Kind::Upload | Kind::Cells) { 64 << 10 } else { super::SLAB };
         let bytes = size.checked_next_multiple_of(granularity)?;
-        let held: u64 = self.0.iter().map(|s| s.allocator.lock().capacity()).sum();
+        let held: u64 = self.slabs.iter().map(|s| s.allocator.lock().capacity()).sum();
         if !admits(held, bytes, budget()) {
+            self.refused = Some("over budget");
             crate::dxr_host::count(crate::dxr_host::C::OverBudget, 1);
             return None;
         }
         let Some(slab) = Slab::new(d, bytes, kind) else {
+            self.refused = Some("no device memory");
             crate::dxr_host::count(crate::dxr_host::C::AllocFailed, 1);
             return None;
         };
         let range = reserve(&slab)?;
-        self.0.push(slab);
+        self.slabs.push(slab);
         Some(range)
     }
 
     /// Keep a single idle slab per class to avoid allocation churn.
     pub fn trim(&mut self) {
         let mut idle = [false; 4];
-        self.0.retain(|s| {
+        self.slabs.retain(|s| {
             if Arc::strong_count(s) > 1 {
                 return true;
             }

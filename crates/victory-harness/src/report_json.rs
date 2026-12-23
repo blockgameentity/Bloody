@@ -123,7 +123,7 @@ impl Report {
         let note =
             crate::picture::capture_note(self.capture.0.as_deref(), self.capture.1, self.capture.2);
         format!(
-            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"shader_refusal_examples\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"golden\":{},\"frame_capture\":{},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"triage\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{},\"vuids\":{},\"zero_pass\":{},\"milestones\":{},\"hazards\":{},\"blocker\":{},\"gpu_lock\":{},\"warm\":{},\"perf\":{},\"lit_world\":{},\"srv_mapping\":{},\"footprint\":{},\"pending_at\":{},\"shader_times\":{},\"waits\":{},\"profile\":{},\"host_notes\":{}",
+            "\"overrides\":{},\"frame_dump\":{},\"frames_presented\":{},\"pipelines_built\":{},\"shader_refusals\":{},\"shader_refusal_examples\":{},\"readback_timeouts\":{},\"device_lost\":{{\"count\":{},\"from_frame\":{},\"first\":{}}},\"picture\":{picture},\"golden\":{},\"frame_capture\":{},\"capture\":{{\"asked\":{},\"wrote\":{},\"refused\":{},\"note\":{}}},\"vram\":{},\"pipelines\":{},\"gpu_stats\":{},\"triage\":{},\"counters\":{},\"window\":{},\"range_probe\":{},\"trace_dt\":{},\"device_fault\":{},\"vuids\":{},\"zero_pass\":{},\"milestones\":{},\"hazards\":{},\"dxr\":{},\"blocker\":{},\"gpu_lock\":{},\"warm\":{},\"perf\":{},\"lit_world\":{},\"srv_mapping\":{},\"footprint\":{},\"pending_at\":{},\"shader_times\":{},\"waits\":{},\"profile\":{},\"host_notes\":{}",
             json_list(&self.overrides),
             json_list(&self.frame_dump),
             self.presented(),
@@ -186,6 +186,7 @@ impl Report {
             self.hazards
                 .as_ref()
                 .map_or_else(|| "null".to_owned(), crate::report_hazards::Hazards::json),
+            self.counters.as_ref().and_then(crate::report_dxr::Dxr::from).map_or_else(|| "null".to_owned(), |d| d.json()),
             self.blocker.as_ref().map_or_else(|| "null".to_owned(), crate::blocker::Blocker::json),
             self.gpu_lock.as_ref().map_or_else(|| "null".to_owned(), crate::gpu_lock::GpuLock::json),
             self.warm.as_ref().map_or_else(|| "null".to_owned(), crate::warm_auto::Summary::json),
