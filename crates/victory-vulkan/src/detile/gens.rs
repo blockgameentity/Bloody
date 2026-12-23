@@ -1,9 +1,8 @@
 //! Bookkeeping for the batched detile path's per-thread resources. Device-free.
 //!
 //! [`Gens`]: descriptor pools of one thread, used as generations. A set is never
-//! freed alone; a pool is reset once every set taken from it belongs to work
-//! the timeline has passed (`vkResetDescriptorPool`: no per-set free, no global
-//! pool limit that makes every worker wait for the GPU).
+//! freed alone. Once every submission using the pool has completed, the
+//! worker rewinds its handle cursor and rewrites those sets on demand.
 //! [`Graveyard`]: what a thread leaves behind when it exits while its work is
 //! still in flight, freed by whoever sees the timeline pass its value.
 
@@ -23,7 +22,7 @@ struct Gen<P> {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Alloc {
     /// Take the sets from pool generation `idx`; reset these generations
-    /// first (their pools).
+    /// first (rewind their descriptor cursors).
     Use { idx: usize, resets: Vec<usize> },
     /// Make a pool with room for `cap` sets, [`Gens::add`] it, ask again.
     /// (`resets` as above: do them before asking again.)

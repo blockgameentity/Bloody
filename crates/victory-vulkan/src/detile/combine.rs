@@ -48,7 +48,11 @@ pub(super) trait Submitter<I> {
 }
 
 struct State<I> {
-    queue: Vec<(u64, I)>,
+    // Each non-empty submit_many appends all its items under the lock.
+    // The entire queue always drains together, so its callers are exactly
+    // the contiguous ticket range queued_from..next_ticket.
+    queue: Vec<I>,
+    queued_from: u64,
     leader: bool,
     collecting: bool,
     done: HashMap<u64, Result<u64, String>>,
@@ -69,6 +73,7 @@ impl<I> Combiner<I> {
         Combiner {
             st: Mutex::new(State {
                 queue: Vec::new(),
+                queued_from: 0,
                 leader: false,
                 collecting: false,
                 done: HashMap::new(),
@@ -100,7 +105,10 @@ impl<I> Combiner<I> {
     pub(super) fn shutdown(&self) {
         let mut g = self.st.lock();
         g.shutdown = true;
-        for (t, _) in std::mem::take(&mut g.queue) {
+        g.queue.clear();
+        let tickets = g.queued_from..g.next_ticket;
+        g.queued_from = g.next_ticket;
+        for t in tickets {
             g.done.insert(t, Err("detile combiner shut down".to_owned()));
         }
         self.cv.notify_all();
@@ -126,23 +134,14 @@ impl<I> Combiner<I> {
         if g.shutdown {
             return Err("detile combiner shut down".to_owned());
         }
-        let first_ticket = g.next_ticket;
-        let mut count = 0u64;
-        for item in iter {
-            let t = g.next_ticket;
-            g.next_ticket += 1;
-            g.queue.push((t, item));
-            count += 1;
-        }
-        let last_ticket = first_ticket + count;
+        let ticket = g.next_ticket;
+        g.next_ticket += 1;
+        g.queue.extend(iter);
         if g.queue.len() >= COALESCE_TARGET && (g.collecting || g.leader) {
             self.cv.notify_all();
         }
         loop {
-            if let Some(r) = g.done.remove(&first_ticket) {
-                for t in (first_ticket + 1)..last_ticket {
-                    g.done.remove(&t);
-                }
+            if let Some(r) = g.done.remove(&ticket) {
                 return r;
             }
             if g.leader || g.collecting {
@@ -161,21 +160,20 @@ impl<I> Combiner<I> {
                 }
                 g.collecting = false;
                 if g.shutdown {
-                    for t in first_ticket..last_ticket {
-                        g.done.remove(&t);
-                    }
+                    g.done.remove(&ticket);
                     self.cv.notify_all();
                     return Err("detile combiner shut down".to_owned());
                 }
             }
             g.leader = true;
-            while !g.done.contains_key(&first_ticket) {
-                let batch = std::mem::take(&mut g.queue);
-                if batch.is_empty() {
+            while !g.done.contains_key(&ticket) {
+                let mut batch_items = std::mem::take(&mut g.queue);
+                if batch_items.is_empty() {
                     break;
                 }
                 let value = g.next_value + 1;
-                let (tickets, batch_items): (Vec<u64>, Vec<I>) = batch.into_iter().unzip();
+                let tickets = g.queued_from..g.next_ticket;
+                g.queued_from = g.next_ticket;
                 let res = parking_lot::MutexGuard::unlocked(&mut g, || {
                     std::panic::catch_unwind(AssertUnwindSafe(|| sub.submit(&batch_items, value)))
                         .unwrap_or_else(|_| Err("detile batch submit panicked".to_owned()))
@@ -183,7 +181,11 @@ impl<I> Combiner<I> {
                 if res.is_ok() {
                     g.next_value = value;
                     self.batches.fetch_add(1, Relaxed);
-                    self.items.fetch_add(tickets.len() as u64, Relaxed);
+                    self.items.fetch_add(batch_items.len() as u64, Relaxed);
+                }
+                if g.queue.is_empty() {
+                    batch_items.clear();
+                    g.queue = batch_items;
                 }
                 for t in tickets {
                     g.done.insert(t, res.clone().map(|()| value));
@@ -340,6 +342,21 @@ mod tests {
         let c = Combiner::new();
         c.start_values_above(10);
         assert_eq!(c.submit(&Fake::default(), 1), Ok(11));
+    }
+
+    #[test]
+    fn one_ticket_per_caller_even_after_failure_and_empty_submissions() {
+        let c = Combiner::new();
+        let f = Fake::default();
+        assert_eq!(c.submit_many(&f, []), Ok(0));
+        *f.fail_on.lock() = Some(7);
+        assert!(c.submit_many(&f, [1, 7, 9]).is_err());
+        assert_eq!(c.submit_many(&f, [10, 11, 12, 13]), Ok(1));
+        assert_eq!(c.stats(), (1, 4));
+        let g = c.st.lock();
+        assert_eq!((g.queued_from, g.next_ticket), (2, 2));
+        assert!(g.done.is_empty() && g.queue.is_empty());
+        assert!(g.queue.capacity() >= 4);
     }
 
     #[test]

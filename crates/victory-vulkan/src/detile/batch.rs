@@ -10,7 +10,7 @@
 //! (`STATIC`) and scattered page-table slots from a dedicated [`page`] ring
 //! with zero `RUNNER` contention. Views, descriptor sets and the command
 //! buffer come from the worker's own pools (`ThreadCtx`: command pool,
-//! descriptor pools reset per generation, see `gens`), and the finished
+//! descriptor sets rewritten per generation, see `gens`), and the finished
 //! command buffer goes to the [`Combiner`]: one leader submits everything
 //! queued in one `vkQueueSubmit2` signalling one timeline value. A worker
 //! returns when its batch was submitted, the same point the serial path
@@ -18,6 +18,8 @@
 //! value. Every ordering rule of the serial path stays: the image is handed out
 //! only after its commands are queued, source pins (`keep_alive`) live until
 //! the GPU passed the batch, the queue is only touched under `queue_access`.
+
+mod sets;
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -145,7 +147,9 @@ struct ThreadCtx {
     cmd_pool: vk::CommandPool,
     free_cbs: Vec<vk::CommandBuffer>,
     used: Vec<Used>,
+    progress: sets::BatchProgress,
     gens: Gens<vk::DescriptorPool>,
+    sets: Vec<sets::PoolSets>,
 }
 
 /// A thread's pools after it exited, freed once the GPU passed its last batch.
@@ -316,7 +320,9 @@ impl ThreadCtx {
             cmd_pool,
             free_cbs: Vec::new(),
             used: Vec::new(),
+            progress: sets::BatchProgress::default(),
             gens: Gens::new(SETS_PER_POOL, MAX_POOLS),
+            sets: Vec::new(),
         })
     }
 
@@ -365,28 +371,13 @@ impl ThreadCtx {
             match self.gens.alloc(n, done) {
                 Alloc::Use { idx, resets } => {
                     for r in resets {
-                        // SAFETY: every set of that pool belongs to work the
-                        // timeline passed (`Gens` checked), and the pool is ours.
-                        unsafe {
-                            self.dev.reset_descriptor_pool(
-                                self.gens.pool(r),
-                                vk::DescriptorPoolResetFlags::empty(),
-                            )
-                        }
-                        .map_err(|e| format!("vkResetDescriptorPool (detile batch): {e}"))?;
+                        self.sets[r].rewind();
                     }
                     return Ok(idx);
                 }
                 Alloc::NeedPool { resets } => {
                     for r in resets {
-                        // SAFETY: as above.
-                        unsafe {
-                            self.dev.reset_descriptor_pool(
-                                self.gens.pool(r),
-                                vk::DescriptorPoolResetFlags::empty(),
-                            )
-                        }
-                        .map_err(|e| format!("vkResetDescriptorPool (detile batch): {e}"))?;
+                        self.sets[r].rewind();
                     }
                     let sizes = [vk::DescriptorPoolSize::default()
                         .ty(vk::DescriptorType::STORAGE_IMAGE)
@@ -398,6 +389,7 @@ impl ThreadCtx {
                     let pool = unsafe { self.dev.create_descriptor_pool(&info, None) }
                         .map_err(|e| format!("vkCreateDescriptorPool (detile batch): {e}"))?;
                     self.gens.add(pool);
+                    self.sets.push(sets::PoolSets::default());
                 }
                 Alloc::Wait(v) => {
                     let t = std::time::Instant::now();
@@ -535,8 +527,13 @@ fn record_one(
         }
         drop(reaped);
     }
-    let done = st.timeline.value().unwrap_or(0);
-    ctx.reclaim(done);
+    // Only the first texture of a local batch needs to poll and reclaim.
+    // Pool exhaustion still waits and refreshes the timeline independently.
+    let first = BATCH.with(|b| b.borrow().items.is_empty());
+    let done = ctx.progress.sample(first, || st.timeline.value().unwrap_or(0));
+    if first {
+        ctx.reclaim(done);
+    }
     let n = dispatches.len() as u32;
     let idx = ctx.reserve_sets_with(n, done, &st.timeline)?;
     let cb = match ctx.acquire_cb() {
@@ -548,7 +545,9 @@ fn record_one(
     };
     let (dev, pool, set_layout) = (&ctx.dev, ctx.gens.pool(idx), st.set_layout);
     let mut alloc_sets = |count: usize, out: &mut SmallVec<[vk::DescriptorSet; 16]>| {
-        record::alloc_sets_from_pool(dev, pool, set_layout, count, out, "detile batch")
+        ctx.sets[idx].take(count, out, |n, fresh| {
+            record::alloc_sets_from_pool(dev, pool, set_layout, n, fresh, "detile batch")
+        })
     };
     let rctx = Ctx {
         dev,

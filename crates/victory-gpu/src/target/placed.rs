@@ -31,75 +31,9 @@ use super::plane::{Plane, plane_views};
 use super::{DESCRIPTIONS, TARGETS, Target, This, image};
 use crate::resource::ResourceDesc;
 
-/// O14 (opt-in VRAM saver, `VICTORY_MIP_CLAMP=1`): `1` for large (`>= 1024`) read-only placed
-/// textures with at least 3 mips so the host `VkImage` skips mip 0 (75% less VRAM, 4x less detile
-/// work). **Off by default**: mip 0 is resident and the world is shown at the title's full
-/// resolution; the clamp halves it for every eligible texture (it was on by default before).
-#[cold]
-fn init_mip_clamp(slot: &std::sync::atomic::AtomicU8) -> bool {
-    let on = clamp_enabled(std::env::var("VICTORY_MIP_CLAMP").ok().as_deref());
-    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-    on
-}
-
-#[inline]
-fn mip_clamp_enabled() -> bool {
-    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    match ON.load(Ordering::Relaxed) {
-        2 => true,
-        1 => false,
-        _ => init_mip_clamp(&ON),
-    }
-}
-
-fn mip_clamp_shift(desc: &ResourceDesc, has_layout: bool) -> u32 {
-    clamp_shift(mip_clamp_enabled(), desc, has_layout)
-}
-
-/// Fast path for [`mip_range`]: when `first == 0` and O14 mip clamping is off
-/// (the default), both upload base and view start are guaranteed to be `0`
-/// without querying `resource::texture_layout`.
-#[inline]
-fn fast_mip_range(first: u32) -> Option<(u32, u32)> {
-    fast_mip_range_with(mip_clamp_enabled(), first)
-}
-
-#[inline]
-pub(super) fn fast_mip_range_with(clamp_on: bool, first: u32) -> Option<(u32, u32)> {
-    (first == 0 && !clamp_on).then_some((0, 0))
-}
-
-fn clamp_enabled(var: Option<&str>) -> bool {
-    var == Some("1")
-}
-
-fn clamp_shift(enabled: bool, desc: &ResourceDesc, has_layout: bool) -> u32 {
-    u32::from(enabled && has_layout && desc.mip_clamp_eligible())
-}
-
-/// Selects the host `VkImage` mip shift: read-only placed textures with a
-/// known layout drop all unmapped mips `0..base` directly (even when `base >= 2`);
-/// writable textures or missing layouts cap at O14's `wanted_shift`.
-fn mip_shift_for(desc: &ResourceDesc, has_layout: bool, base: u32) -> u32 {
-    let wanted_shift = mip_clamp_shift(desc, has_layout);
-    if !desc.gpu_writable() && has_layout {
-        base
-    } else {
-        wanted_shift.min(base)
-    }
-}
-
-/// Packed levels share upload blocks. The shader still sees the requested
-/// level at LOD zero, even when the upload must start at the top of the chain.
-fn mip_range(
-    desc: &ResourceDesc,
-    first: u32,
-    layout: Option<&victory_formats::texture::Layout>,
-) -> (u32, u32) {
-    let view = first.max(mip_clamp_shift(desc, layout.is_some()));
-    let upload = layout.filter(|_| view > 0).map_or(0, |l| crate::resource::read_from(l, view));
-    (upload, view)
-}
+use super::detile::{TextureLayout, fast_mip_range, mip_range, mip_shift_for};
+#[cfg(test)]
+pub(super) use super::detile::fast_mip_range_with;
 
 /// Inserts a `Target` backed by an already-uploaded physical `TrackedImage`.
 fn insert_aliased_target(
@@ -300,12 +234,11 @@ pub(crate) fn sampled_placed_view(
     crate::hazard::note_bind(crate::hazard::Side::Sampled, addr as usize, addr, desc, "srv_placed");
     let key = addr as usize;
     super::gpu_detile::wait_if_pending_owner(key);
-    let mut texture = None;
+    let layout = TextureLayout::new(desc);
     let (base, view_first) = if let Some(fast) = fast_mip_range(first) {
         fast
     } else {
-        texture = crate::resource::texture_layout(desc).filter(|t| t.planes.len() == 1);
-        mip_range(desc, first, texture.as_ref().map(|t| &t.planes[0].layout))
+        mip_range(desc, first, layout.get().map(|t| &t.planes[0].layout))
     };
     // A target already under this address may have been made from another resource's
     // description (a placed `R32_UINT` UAV that packs `R9G9B9E5`/`R11G11B10`, made by
@@ -332,7 +265,7 @@ pub(crate) fn sampled_placed_view(
             }
         }
     }
-    let texture = texture.or_else(|| crate::resource::texture_layout(desc).filter(|t| t.planes.len() == 1));
+    let texture = layout.get();
     let mip_shift = mip_shift_for(desc, texture.is_some(), base);
     let vk_desc = desc.vulkan_image().ok()?;
     let _texture = crate::counters::time(crate::counters::Stage::Texture);
@@ -342,11 +275,11 @@ pub(crate) fn sampled_placed_view(
         vk_desc.height,
         vk_desc.depth,
     )?;
-    let reads = match &texture {
+    let reads = match texture {
         Some(t) if base > 0 => t.planes[0].layout.bytes_from(base),
         _ => needed,
     };
-    let span = match &texture {
+    let span = match texture {
         Some(_) if base > 0 => reads,
         Some(t) => t.size.max(needed),
         None => needed,
@@ -399,7 +332,9 @@ pub(crate) fn sampled_placed_view(
     if batching {
         super::gpu_detile::mark_pending_owner(key, image_raw);
     }
-    let gpu_detiled = super::gpu_detile::try_detile_gpu(device, &tracked.image, addr, desc, base, mip_shift);
+    let gpu_detiled = super::gpu_detile::try_detile_layout(
+        device, &tracked.image, addr, &layout, base, mip_shift, false,
+    );
     if !gpu_detiled {
         if batching {
             super::gpu_detile::unmark_pending_owner(key, image_raw);
@@ -409,7 +344,7 @@ pub(crate) fn sampled_placed_view(
             return None;
         }
         let detiling = crate::counters::time(crate::counters::Stage::Detile);
-        let cpu = super::detile::detile_placed_cpu(addr, desc, img_desc, needed, base, mip_shift);
+        let cpu = super::detile::detile_placed_with_layout(addr, &layout, img_desc, needed, base, mip_shift);
         detiling.done();
         let mut levels: smallvec::SmallVec<[((u32, u32), &[u8]); 16]> = smallvec::SmallVec::with_capacity(1 + cpu.rest.len());
         if let Some(detiled) = &cpu.mip0 {
@@ -632,48 +567,6 @@ pub(super) fn view_from_rel(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn lighting_srv_keeps_its_level_inside_a_packed_mip_tail() {
-        let _serial = crate::test_serial::lock();
-        // b72 TL_PS_PBR_MATERIAL_STANDARD, table 0 slot 46. Exercise a
-        // last-level SRV on that BC5 chain (the dump omits MostDetailedMip).
-        let desc = ResourceDesc::sampled(83, 1024, 1024).with_mips_and_flags(9, 0x300000);
-        let texture = crate::resource::texture_layout(&desc).expect("BC5 mip chain");
-        let layout = &texture.planes[0].layout;
-        let (base, first) = mip_range(&desc, 8, Some(layout));
-        assert!(base < 8, "last mip shares an upload block");
-        assert_eq!(first, 8);
-        assert_eq!(mip_range(&desc, 4, None), (0, 4));
-        assert_eq!(mip_range(&desc, 0, Some(layout)), (0, 0));
-    }
-
-    /// Full resolution by default: a 2048x2048 read-only BC7 with 12 mips and mip 0 resident keeps mip 0.
-    #[test]
-    fn the_o14_clamp_is_opt_in_and_a_default_load_keeps_mip_zero() {
-        let _serial = crate::test_serial::lock();
-        let big = ResourceDesc::sampled(78, 2048, 2048).with_mips_and_flags(12, 0);
-        assert!(big.mip_clamp_eligible());
-        assert!(!clamp_enabled(None));
-        assert!(!clamp_enabled(Some("0")));
-        assert!(clamp_enabled(Some("1")));
-        assert_eq!(clamp_shift(clamp_enabled(None), &big, true), 0);
-        assert_eq!(mip_shift_for(&big, true, 0), 0, "nothing unmapped: nothing dropped");
-        assert_eq!(clamp_shift(clamp_enabled(Some("1")), &big, true), 1, "the opt-in still clamps");
-    }
-
-    #[test]
-    fn mip_shift_for_drops_unmapped_high_mips_for_readonly_streamed_textures() {
-        let _serial = crate::test_serial::lock();
-        let ro = ResourceDesc::sampled(71, 2048, 2048).with_mips_and_flags(12, 0);
-        assert_eq!(mip_shift_for(&ro, true, 3), 3);
-        assert_eq!(mip_shift_for(&ro, true, 0), 0);
-        // Without a layout, fall back cleanly to 0 (no mip shift).
-        assert_eq!(mip_shift_for(&ro, false, 3), 0);
-        // GPU-writable textures stay capped at O14's <= 1 shift (0 for writable).
-        let rw = ro.with_mips_and_flags(12, 0x4); // ALLOW_UNORDERED_ACCESS
-        assert_eq!(mip_shift_for(&rw, true, 4), 0);
-    }
 
     /// A null-desc SRV (view format 0) of a placed R9G9B9E5 texture over an R32_UINT UAV's memory asks
     /// the alias owner for DXGI 67, so `cast_or_default_view` casts; it used to fall to the owner's

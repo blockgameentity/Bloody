@@ -11,8 +11,9 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Once, Weak};
 
-use parking_lot::Mutex;
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use parking_lot::RwLock;
+use rustc_hash::FxHashMap as HashMap;
+use smallvec::SmallVec;
 use victory_vulkan::image::{Image, Memory};
 
 use crate::resource::ResourceDesc;
@@ -116,12 +117,14 @@ struct Entry<T> {
     mip_shift: u32,
     shader_read_only: bool,
     span: u64,
-    vas: HashSet<usize>,
 }
 
 pub(crate) struct PhysCache<T> {
-    entries: HashMap<PhysKey, Entry<T>>,
-    by_page: HashMap<(u64, u64), Vec<PhysKey>>,
+    // Weak ownership alone decides liveness. A VA set never governed eviction:
+    // an unmapped image may still serve a remap until GPU retirement.
+    entries: HashMap<Arc<PhysKey>, Entry<T>>,
+    // One shared key per entry. Most pages have just one texture.
+    by_page: HashMap<(u64, u64), SmallVec<[Arc<PhysKey>; 1]>>,
 }
 
 impl<T> Default for PhysCache<T> {
@@ -134,19 +137,19 @@ impl<T> Default for PhysCache<T> {
 }
 
 impl<T> PhysCache<T> {
-    fn index_key(&mut self, key: &PhysKey, span: u64) {
+    fn index_key(&mut self, key: &Arc<PhysKey>, span: u64) {
         key.backing.for_each_page(span, |page| {
             let list = self.by_page.entry(page).or_default();
-            if !list.contains(key) {
+            if !list.iter().any(|k| Arc::ptr_eq(k, key)) {
                 list.push(key.clone());
             }
         });
     }
 
-    fn unindex_key(&mut self, key: &PhysKey, span: u64) {
+    fn unindex_key(&mut self, key: &Arc<PhysKey>, span: u64) {
         key.backing.for_each_page(span, |page| {
             if let Some(list) = self.by_page.get_mut(&page) {
-                list.retain(|k| k != key);
+                list.retain(|k| !Arc::ptr_eq(k, key));
                 if list.is_empty() {
                     self.by_page.remove(&page);
                 }
@@ -155,30 +158,26 @@ impl<T> PhysCache<T> {
     }
 
     fn remove_entry(&mut self, key: &PhysKey) -> bool {
-        let Some(old) = self.entries.remove(key) else {
+        let Some((stored, old)) = self.entries.remove_entry(key) else {
             return false;
         };
-        self.unindex_key(key, old.span);
+        self.unindex_key(&stored, old.span);
         true
     }
 
-    pub(crate) fn lookup(
-        &mut self,
+    // Ok(None) is the common miss. Only a dead weak reference needs a writer.
+    fn probe(
+        &self,
         key: &PhysKey,
         base: u32,
         want_read_only: Option<bool>,
-        va_key: usize,
-    ) -> Option<(Arc<T>, u32, u32, bool)> {
-        let entry = self.entries.get_mut(key)?;
+    ) -> Result<Option<(Arc<T>, u32, u32, bool)>, ()> {
+        let Some(entry) = self.entries.get(key) else { return Ok(None) };
         if entry.from > base || want_read_only.is_some_and(|w| w != entry.shader_read_only) {
-            return None;
+            return Ok(None);
         }
-        if let Some(item) = entry.item.upgrade() {
-            entry.vas.insert(va_key);
-            return Some((item, entry.from, entry.mip_shift, entry.shader_read_only));
-        }
-        self.remove_entry(key);
-        None
+        let item = entry.item.upgrade().ok_or(())?;
+        Ok(Some((item, entry.from, entry.mip_shift, entry.shader_read_only)))
     }
 
     pub(crate) fn record(
@@ -187,21 +186,19 @@ impl<T> PhysCache<T> {
         item: &Arc<T>,
         from: u32,
         mip_shift: u32,
-        va_key: usize,
+        _va_key: usize,
         shader_read_only: bool,
         span: u64,
     ) {
-        if let Some(existing) = self.entries.get_mut(&key)
+        if let Some(existing) = self.entries.get(&key)
             && existing.from <= from
             && existing.shader_read_only == shader_read_only
             && existing.item.strong_count() > 0
         {
-            existing.vas.insert(va_key);
             return;
         }
         self.remove_entry(&key);
-        let mut vas = HashSet::default();
-        vas.insert(va_key);
+        let key = Arc::new(key);
         self.entries.insert(
             key.clone(),
             Entry {
@@ -210,25 +207,13 @@ impl<T> PhysCache<T> {
                 mip_shift,
                 shader_read_only,
                 span,
-                vas,
             },
         );
         self.index_key(&key, span);
     }
 
-    pub(crate) fn detach_va(&mut self, key: &PhysKey, va_key: usize, content_changed: bool) {
-        if content_changed {
-            self.remove_entry(key);
-            return;
-        }
-        let dead = match self.entries.get_mut(key) {
-            Some(entry) => {
-                entry.vas.remove(&va_key);
-                entry.item.strong_count() == 0
-            }
-            None => false,
-        };
-        if dead {
+    pub(crate) fn detach_va(&mut self, key: &PhysKey, _va_key: usize, content_changed: bool) {
+        if content_changed || self.entries.get(key).is_some_and(|e| e.item.strong_count() == 0) {
             self.remove_entry(key);
         }
     }
@@ -248,7 +233,7 @@ impl<T> PhysCache<T> {
     }
 
     pub(crate) fn prune_dead(&mut self) {
-        let dead: Vec<PhysKey> = self
+        let dead: Vec<Arc<PhysKey>> = self
             .entries
             .iter()
             .filter(|(_, entry)| entry.item.strong_count() == 0)
@@ -272,7 +257,7 @@ impl<T> PhysCache<T> {
     }
 }
 
-static PHYS_IMAGES: Mutex<Option<PhysCache<TrackedImage>>> = Mutex::new(None);
+static PHYS_IMAGES: RwLock<Option<PhysCache<TrackedImage>>> = RwLock::new(None);
 static HAS_ENTRIES: AtomicBool = AtomicBool::new(false);
 static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 const ST_HITS_PLACED: usize = 0;
@@ -287,7 +272,7 @@ fn register_counters() {
 }
 
 fn fields(out: &mut Vec<(String, u64)>) {
-    let entries = PHYS_IMAGES.lock().as_ref().map_or(0, |c| c.len() as u64);
+    let entries = PHYS_IMAGES.read().as_ref().map_or(0, |c| c.len() as u64);
     out.push(("phys_cache.hits_placed".into(), STATS[ST_HITS_PLACED].load(Relaxed)));
     out.push(("phys_cache.hits_target".into(), STATS[ST_HITS_TARGET].load(Relaxed)));
     out.push(("phys_cache.saved_mip0_bytes".into(), STATS[ST_SAVED_MIP0].load(Relaxed)));
@@ -305,11 +290,16 @@ pub(crate) fn lookup(
     if !HAS_ENTRIES.load(Relaxed) {
         return None;
     }
-    let mut guard = PHYS_IMAGES.lock();
-    let cache = guard.as_mut()?;
-    let hit = cache.lookup(key, base, want_read_only, va_key);
-    HAS_ENTRIES.store(!cache.entries.is_empty(), Relaxed);
-    hit
+    let probe = PHYS_IMAGES.read().as_ref()?.probe(key, base, want_read_only);
+    match probe {
+        Ok(hit) => hit,
+        Err(()) => {
+            // Recheck liveness under the write lock: a concurrent upload
+            // may have replaced this expired entry since the read.
+            detach_va(key, va_key, false);
+            None
+        }
+    }
 }
 
 pub(crate) fn note_hit(is_placed: bool, tracked: &TrackedImage, key: &PhysKey) {
@@ -343,7 +333,7 @@ pub(crate) fn record(
     span: u64,
 ) {
     register_counters();
-    let mut guard = PHYS_IMAGES.lock();
+    let mut guard = PHYS_IMAGES.write();
     let cache = guard.get_or_insert_with(PhysCache::default);
     cache.record(key, tracked, from, mip_shift, va_key, shader_read_only, span);
     HAS_ENTRIES.store(!cache.entries.is_empty(), Relaxed);
@@ -353,7 +343,7 @@ pub(crate) fn detach_va(key: &PhysKey, va_key: usize, content_changed: bool) {
     if !HAS_ENTRIES.load(Relaxed) {
         return;
     }
-    let mut guard = PHYS_IMAGES.lock();
+    let mut guard = PHYS_IMAGES.write();
     if let Some(cache) = guard.as_mut() {
         cache.detach_va(key, va_key, content_changed);
         HAS_ENTRIES.store(!cache.entries.is_empty(), Relaxed);
@@ -368,7 +358,7 @@ pub(crate) fn invalidate_written_range(start: u64, end: u64) {
     if pages.is_empty() {
         return;
     }
-    let mut guard = PHYS_IMAGES.lock();
+    let mut guard = PHYS_IMAGES.write();
     if let Some(cache) = guard.as_mut() {
         let removed = cache.invalidate_pages(&pages);
         if removed > 0 {
@@ -382,7 +372,7 @@ pub(super) fn prune_dead() {
     if !HAS_ENTRIES.load(Relaxed) {
         return;
     }
-    let mut guard = PHYS_IMAGES.lock();
+    let mut guard = PHYS_IMAGES.write();
     if let Some(cache) = guard.as_mut() {
         cache.prune_dead();
         HAS_ENTRIES.store(!cache.entries.is_empty(), Relaxed);
@@ -401,6 +391,55 @@ mod tests {
     }
 
     #[test]
+    fn readers_share_hits_and_expiry_cleanup_spares_a_new_upload() {
+        let cache = RwLock::new(PhysCache::default());
+        let img = Arc::new(1);
+        let k = key(0);
+        cache.write().record(k.clone(), &img, 0, 0, 1, true, 65536);
+        {
+            let reader = cache.read();
+            assert!(reader.probe(&k, 0, Some(true)).unwrap().is_some());
+            assert!(cache.try_read().unwrap().probe(&key(65536), 0, None).unwrap().is_none());
+            drop(img);
+            assert!(reader.probe(&k, 0, None).is_err());
+        }
+        let replacement = Arc::new(2);
+        let mut writer = cache.write();
+        writer.record(k.clone(), &replacement, 0, 0, 2, true, 65536);
+        writer.detach_va(&k, 1, false);
+        assert_eq!(*writer.probe(&k, 0, None).unwrap().unwrap().0, 2);
+        drop(replacement);
+        writer.detach_va(&k, 2, false);
+        assert!(writer.by_page.is_empty());
+    }
+
+    #[test]
+    fn page_index_shares_one_key_and_unlinks_equal_replacements() {
+        let mut cache = PhysCache::default();
+        let image = Arc::new(1);
+        let mut k = key(0);
+        k.backing = crate::phys::PhysBacking::Scatter {
+            first_offset: 0,
+            pages: Arc::from([(1, 0), (1, 65536), (1, 0)]),
+        };
+        cache.record(k.clone(), &image, 1, 1, 1, true, 3 << 16);
+        let old = cache.by_page[&(1, 0)][0].clone();
+        assert!(!cache.by_page[&(1, 0)].spilled());
+        assert!(Arc::ptr_eq(&old, &cache.by_page[&(1, 65536)][0]));
+        // A more detailed upload replaces an equal key, even with live aliases.
+        let replacement = Arc::new(2);
+        cache.record(k.clone(), &replacement, 0, 0, 2, true, 3 << 16);
+        assert_eq!(cache.by_page[&(1, 0)].len(), 1);
+        assert_eq!(Arc::strong_count(&old), 1);
+        for va in 3..100 {
+            assert_eq!(*cache.probe(&k, 0, Some(true)).unwrap().unwrap().0, 2);
+            cache.detach_va(&k, va, false);
+        }
+        assert_eq!(cache.invalidate_pages(&[(1, 65536)]), 1);
+        assert!(cache.by_page.is_empty());
+    }
+
+    #[test]
     fn overlapping_pages_invalidate_each_image_once() {
         let mut cache = PhysCache::default();
         let image = Arc::new(1);
@@ -410,7 +449,7 @@ mod tests {
         assert_eq!(cache.invalidate_pages(&[(1, 2 << 16), (1, 3 << 16), (1, 2 << 16)]), 3);
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.by_page.len(), 2);
-        assert!(cache.lookup(&key(4 << 16), 0, Some(true), 4).is_some());
+        assert!(cache.probe(&key(4 << 16), 0, Some(true)).unwrap().is_some());
     }
 
     #[test]
@@ -422,26 +461,26 @@ mod tests {
         cache.record(k.clone(), &img, 1, 1, 0xA000, true, 64 << 10);
 
         // Alias with same or higher base hits.
-        let (got, from, shift, sro) = cache.lookup(&k, 2, Some(true), 0xB000).expect("alias hit");
+        let (got, from, shift, sro) = cache.probe(&k, 2, Some(true)).unwrap().expect("alias hit");
         assert_eq!((*got, from, shift, sro), (42, 1, 1, true));
         assert!(Arc::ptr_eq(&got, &img));
         drop(got);
 
         // Layout-mismatched lookup (wanting GENERAL when cached is SHADER_READ_ONLY_OPTIMAL) misses.
-        assert!(cache.lookup(&k, 1, Some(false), 0xB000).is_none());
+        assert!(cache.probe(&k, 1, Some(false)).unwrap().is_none());
 
         // Higher-detail request (`base = 0 < from = 1`) misses.
-        assert!(cache.lookup(&k, 0, Some(true), 0xC000).is_none());
+        assert!(cache.probe(&k, 0, Some(true)).unwrap().is_none());
 
         // Unmapping both VAs (`content_changed = false`) retains the entry while `img` lives.
         cache.detach_va(&k, 0xA000, false);
         cache.detach_va(&k, 0xB000, false);
-        assert!(cache.lookup(&k, 1, Some(true), 0xD000).is_some());
+        assert!(cache.probe(&k, 1, Some(true)).unwrap().is_some());
 
         // Physical page write invalidates even after VAs were unmapped.
         assert_eq!(cache.invalidate_pages(&[(1, 0x10000)]), 1);
         assert_eq!(cache.len(), 0);
-        assert!(cache.lookup(&k, 1, Some(true), 0xE000).is_none());
+        assert!(cache.probe(&k, 1, Some(true)).unwrap().is_none());
 
         // Content overwrite (`content_changed = true`) evicts immediately even with live VAs.
         cache.record(k.clone(), &img, 0, 0, 0xA000, true, 64 << 10);
@@ -453,7 +492,7 @@ mod tests {
         drop(img);
         cache.prune_dead();
         assert_eq!(cache.len(), 0);
-        assert!(cache.lookup(&k, 0, Some(true), 0xB000).is_none());
+        assert!(cache.probe(&k, 0, Some(true)).unwrap().is_none());
     }
 
     #[test]
