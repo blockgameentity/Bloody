@@ -100,6 +100,8 @@ mod tests_guard_coalesce;
 #[cfg(test)]
 mod tests_guard_view_opt;
 #[cfg(test)]
+mod tests_bitcast_opt;
+#[cfg(test)]
 mod tests_bool_select_opt;
 mod const_branches;
 mod dead_branches;
@@ -127,6 +129,7 @@ pub(crate) mod fn_mem_opt;
 mod fn_mem_opt_dse;
 #[cfg(test)]
 mod tests_fn_mem_opt;
+pub(crate) mod bitcast_opt;
 pub(crate) mod flag_pack;
 #[cfg(test)]
 mod tests_flag_pack;
