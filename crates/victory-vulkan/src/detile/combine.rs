@@ -20,10 +20,38 @@ use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
 
-const COALESCE_WINDOW: Duration = Duration::from_micros(200);
+const DEFAULT_COALESCE_US: u64 = 50;
 const COALESCE_TARGET: usize = 24;
 
 static ACTIVE_PRODUCERS: AtomicUsize = AtomicUsize::new(0);
+
+/// `VICTORY_DETILE_COALESCE_US` (default 50, 0 = no dwell / immediate submit, clamped to 0..=5000).
+#[inline]
+fn coalesce_window() -> Duration {
+    static US: AtomicU64 = AtomicU64::new(u64::MAX);
+    let cached = US.load(Relaxed);
+    let us = if cached != u64::MAX {
+        cached
+    } else {
+        init_coalesce_us(&US)
+    };
+    Duration::from_micros(us)
+}
+
+#[cold]
+fn init_coalesce_us(slot: &AtomicU64) -> u64 {
+    let us = coalesce_us_with(std::env::var("VICTORY_DETILE_COALESCE_US").ok().as_deref());
+    slot.store(us, Relaxed);
+    us
+}
+
+fn coalesce_us_with(val: Option<&str>) -> u64 {
+    match val.map(str::trim) {
+        Some("0" | "off" | "false") => 0,
+        Some(v) => v.parse::<u64>().map_or(DEFAULT_COALESCE_US, |n| n.min(5000)),
+        None => DEFAULT_COALESCE_US,
+    }
+}
 
 /// Marks the calling thread as an active detile producer so the combiner briefly
 /// coalesces submissions across concurrent `tex-make` workers (0 us dwell when <= 1).
@@ -148,15 +176,20 @@ impl<I> Combiner<I> {
                 self.cv.wait(&mut g);
                 continue;
             }
-            if ACTIVE_PRODUCERS.load(Relaxed) > 1 && g.queue.len() < COALESCE_TARGET && !g.shutdown {
+            let window = coalesce_window();
+            if !window.is_zero()
+                && ACTIVE_PRODUCERS.load(Relaxed) > 1
+                && g.queue.len() < COALESCE_TARGET
+                && !g.shutdown
+            {
                 g.collecting = true;
-                let deadline = std::time::Instant::now() + COALESCE_WINDOW;
+                let deadline = std::time::Instant::now() + window;
                 while !g.shutdown && g.queue.len() < COALESCE_TARGET {
-                    let now = std::time::Instant::now();
-                    if now >= deadline {
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
                         break;
                     }
-                    self.cv.wait_for(&mut g, deadline - now);
+                    self.cv.wait_for(&mut g, rem);
                 }
                 g.collecting = false;
                 if g.shutdown {
@@ -367,5 +400,16 @@ mod tests {
         assert_eq!(c.submit_many(&f, [10, 20, 30]), Ok(1));
         assert_eq!(c.stats(), (1, 3));
         assert_eq!(*f.log.lock(), vec![(vec![10, 20, 30], 1)]);
+    }
+
+    #[test]
+    fn coalesce_us_parses_default_zero_and_clamps() {
+        assert_eq!(coalesce_us_with(None), DEFAULT_COALESCE_US);
+        assert_eq!(coalesce_us_with(Some("0")), 0);
+        assert_eq!(coalesce_us_with(Some(" off ")), 0);
+        assert_eq!(coalesce_us_with(Some("false")), 0);
+        assert_eq!(coalesce_us_with(Some("200")), 200);
+        assert_eq!(coalesce_us_with(Some("99999")), 5000);
+        assert_eq!(coalesce_us_with(Some("bogus")), DEFAULT_COALESCE_US);
     }
 }

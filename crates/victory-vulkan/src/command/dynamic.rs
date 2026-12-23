@@ -82,6 +82,9 @@ impl CommandBuffer<'_> {
     /// `vkCmdSetCullMode`.
     pub fn set_cull_mode(&self, mode: vk::CullModeFlags) -> Result<(), String> {
         let device = self.eds1()?;
+        if super::state_cache::enabled() && self.state.borrow_mut().same_or_set_cull_mode(mode) {
+            return Ok(());
+        }
         // SAFETY: recording is open and the feature is enabled (`eds1`).
         unsafe { device.cmd_set_cull_mode(self.raw(), mode) };
         Ok(())
@@ -90,6 +93,9 @@ impl CommandBuffer<'_> {
     /// `vkCmdSetFrontFace`.
     pub fn set_front_face(&self, face: vk::FrontFace) -> Result<(), String> {
         let device = self.eds1()?;
+        if super::state_cache::enabled() && self.state.borrow_mut().same_or_set_front_face(face) {
+            return Ok(());
+        }
         // SAFETY: as `set_cull_mode`.
         unsafe { device.cmd_set_front_face(self.raw(), face) };
         Ok(())
@@ -98,6 +104,11 @@ impl CommandBuffer<'_> {
     /// `vkCmdSetPrimitiveTopology`: a title's `IASetPrimitiveTopology`.
     pub fn set_primitive_topology(&self, topology: vk::PrimitiveTopology) -> Result<(), String> {
         let device = self.eds1()?;
+        if super::state_cache::enabled()
+            && self.state.borrow_mut().same_or_set_primitive_topology(topology)
+        {
+            return Ok(());
+        }
         // SAFETY: as `set_cull_mode`.
         unsafe { device.cmd_set_primitive_topology(self.raw(), topology) };
         Ok(())
@@ -106,6 +117,10 @@ impl CommandBuffer<'_> {
     /// `vkCmdSetPrimitiveRestartEnable` (EDS2): the strip cut value.
     pub fn set_primitive_restart(&self, on: bool) -> Result<(), String> {
         let device = self.eds2()?;
+        if super::state_cache::enabled() && self.state.borrow_mut().same_or_set_primitive_restart(on)
+        {
+            return Ok(());
+        }
         // SAFETY: as `set_cull_mode`, with EDS2.
         unsafe { device.cmd_set_primitive_restart_enable(self.raw(), on) };
         Ok(())
@@ -114,6 +129,9 @@ impl CommandBuffer<'_> {
     /// `vkCmdSetDepthTestEnable`.
     pub fn set_depth_test(&self, on: bool) -> Result<(), String> {
         let device = self.eds1()?;
+        if super::state_cache::enabled() && self.state.borrow_mut().same_or_set_depth_test(on) {
+            return Ok(());
+        }
         // SAFETY: as `set_cull_mode`.
         unsafe { device.cmd_set_depth_test_enable(self.raw(), on) };
         Ok(())
@@ -122,6 +140,9 @@ impl CommandBuffer<'_> {
     /// `vkCmdSetDepthWriteEnable`.
     pub fn set_depth_write(&self, on: bool) -> Result<(), String> {
         let device = self.eds1()?;
+        if super::state_cache::enabled() && self.state.borrow_mut().same_or_set_depth_write(on) {
+            return Ok(());
+        }
         // SAFETY: as `set_cull_mode`.
         unsafe { device.cmd_set_depth_write_enable(self.raw(), on) };
         Ok(())
@@ -130,6 +151,9 @@ impl CommandBuffer<'_> {
     /// `vkCmdSetDepthCompareOp`.
     pub fn set_depth_compare(&self, op: vk::CompareOp) -> Result<(), String> {
         let device = self.eds1()?;
+        if super::state_cache::enabled() && self.state.borrow_mut().same_or_set_depth_compare(op) {
+            return Ok(());
+        }
         // SAFETY: as `set_cull_mode`.
         unsafe { device.cmd_set_depth_compare_op(self.raw(), op) };
         Ok(())
@@ -138,6 +162,10 @@ impl CommandBuffer<'_> {
     /// `vkCmdSetDepthBoundsTestEnable`.
     pub fn set_depth_bounds_test(&self, on: bool) -> Result<(), String> {
         let device = self.eds1()?;
+        if super::state_cache::enabled() && self.state.borrow_mut().same_or_set_depth_bounds_test(on)
+        {
+            return Ok(());
+        }
         // SAFETY: as `set_cull_mode`.
         unsafe { device.cmd_set_depth_bounds_test_enable(self.raw(), on) };
         Ok(())
@@ -146,6 +174,10 @@ impl CommandBuffer<'_> {
     /// `vkCmdSetDepthBiasEnable` (EDS2).
     pub fn set_depth_bias_enable(&self, on: bool) -> Result<(), String> {
         let device = self.eds2()?;
+        if super::state_cache::enabled() && self.state.borrow_mut().same_or_set_depth_bias_enable(on)
+        {
+            return Ok(());
+        }
         // SAFETY: as `set_cull_mode`, with EDS2.
         unsafe { device.cmd_set_depth_bias_enable(self.raw(), on) };
         Ok(())
@@ -154,6 +186,9 @@ impl CommandBuffer<'_> {
     /// `vkCmdSetStencilTestEnable`.
     pub fn set_stencil_test(&self, on: bool) -> Result<(), String> {
         let device = self.eds1()?;
+        if super::state_cache::enabled() && self.state.borrow_mut().same_or_set_stencil_test(on) {
+            return Ok(());
+        }
         // SAFETY: as `set_cull_mode`.
         unsafe { device.cmd_set_stencil_test_enable(self.raw(), on) };
         Ok(())
@@ -169,6 +204,14 @@ impl CommandBuffer<'_> {
         compare: vk::CompareOp,
     ) -> Result<(), String> {
         let device = self.eds1()?;
+        if super::state_cache::enabled()
+            && self
+                .state
+                .borrow_mut()
+                .same_or_set_stencil_op(faces, fail, pass, depth_fail, compare)
+        {
+            return Ok(());
+        }
         // SAFETY: as `set_cull_mode`.
         unsafe { device.cmd_set_stencil_op(self.raw(), faces, fail, pass, depth_fail, compare) };
         Ok(())
@@ -176,6 +219,11 @@ impl CommandBuffer<'_> {
 
     /// `vkCmdSetStencilCompareMask`, both faces.
     pub fn set_stencil_compare_mask(&self, mask: u32) {
+        if super::state_cache::enabled()
+            && self.state.borrow_mut().same_or_set_stencil_compare_mask(mask)
+        {
+            return;
+        }
         // SAFETY: core 1.0 state; recording is open.
         unsafe {
             self.device().cmd_set_stencil_compare_mask(
@@ -188,6 +236,11 @@ impl CommandBuffer<'_> {
 
     /// `vkCmdSetStencilWriteMask`, both faces.
     pub fn set_stencil_write_mask(&self, mask: u32) {
+        if super::state_cache::enabled()
+            && self.state.borrow_mut().same_or_set_stencil_write_mask(mask)
+        {
+            return;
+        }
         // SAFETY: core 1.0 state; recording is open.
         unsafe {
             self.device().cmd_set_stencil_write_mask(
@@ -200,6 +253,14 @@ impl CommandBuffer<'_> {
 
     /// `vkCmdSetBlendConstants`: a title's `OMSetBlendFactor`.
     pub fn set_blend_constants(&self, constants: [f32; 4]) {
+        if super::state_cache::enabled()
+            && self
+                .state
+                .borrow_mut()
+                .same_or_set_blend_constants(constants)
+        {
+            return;
+        }
         // SAFETY: core 1.0 state; recording is open.
         unsafe {
             self.device()
@@ -213,7 +274,16 @@ impl CommandBuffer<'_> {
             self.backend_device().extensions.eds3.color_blend_enable,
             "colorBlendEnable",
         )?;
-        let enable: Vec<vk::Bool32> = enable.iter().map(|&on| vk::Bool32::from(on)).collect();
+        if super::state_cache::enabled()
+            && self
+                .state
+                .borrow_mut()
+                .same_or_set_color_blend_enable(first, enable)
+        {
+            return Ok(());
+        }
+        let enable: smallvec::SmallVec<[vk::Bool32; 8]> =
+            enable.iter().map(|&on| vk::Bool32::from(on)).collect();
         // SAFETY: recording is open, the bit is enabled and the slice borrows
         // for the call.
         unsafe { table.cmd_set_color_blend_enable(self.raw(), first, &enable) };
@@ -230,6 +300,14 @@ impl CommandBuffer<'_> {
             self.backend_device().extensions.eds3.color_blend_equation,
             "colorBlendEquation",
         )?;
+        if super::state_cache::enabled()
+            && self
+                .state
+                .borrow_mut()
+                .same_or_set_color_blend_equation(first, equations)
+        {
+            return Ok(());
+        }
         // SAFETY: as `set_color_blend_enable`.
         unsafe { table.cmd_set_color_blend_equation(self.raw(), first, equations) };
         Ok(())
@@ -245,6 +323,14 @@ impl CommandBuffer<'_> {
             self.backend_device().extensions.eds3.color_write_mask,
             "colorWriteMask",
         )?;
+        if super::state_cache::enabled()
+            && self
+                .state
+                .borrow_mut()
+                .same_or_set_color_write_mask(first, masks)
+        {
+            return Ok(());
+        }
         // SAFETY: as `set_color_blend_enable`.
         unsafe { table.cmd_set_color_write_mask(self.raw(), first, masks) };
         Ok(())
@@ -256,6 +342,9 @@ impl CommandBuffer<'_> {
             self.backend_device().extensions.eds3.polygon_mode,
             "polygonMode",
         )?;
+        if super::state_cache::enabled() && self.state.borrow_mut().same_or_set_polygon_mode(mode) {
+            return Ok(());
+        }
         // SAFETY: as `set_color_blend_enable`.
         unsafe { table.cmd_set_polygon_mode(self.raw(), mode) };
         Ok(())
@@ -267,6 +356,10 @@ impl CommandBuffer<'_> {
             self.backend_device().extensions.eds3.logic_op_enable,
             "logicOpEnable",
         )?;
+        if super::state_cache::enabled() && self.state.borrow_mut().same_or_set_logic_op_enable(on)
+        {
+            return Ok(());
+        }
         // SAFETY: as `set_color_blend_enable`.
         unsafe { table.cmd_set_logic_op_enable(self.raw(), on) };
         Ok(())

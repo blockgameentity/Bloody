@@ -87,7 +87,7 @@ impl<P: Send + 'static> Live<P> {
     /// Answers whether a hold was force-released (possibly freeing waiting state).
     pub(super) fn poll(&self, st: &mut MutexGuard<'_, State<P>>) -> bool {
         let holds = st.model.holds();
-        let read: Vec<(QueueId, FenceId, u64, Option<u64>)> =
+        let read: smallvec::SmallVec<[(QueueId, FenceId, u64, Option<u64>); 8]> =
             MutexGuard::unlocked(st, || holds.into_iter().map(|(q, f, v)| (q, f, v, crate::list::label_value(f).or_else(|| crate::fence::value_if_live(f)))).collect());
         let now = Instant::now();
         let mut forced = false;

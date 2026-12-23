@@ -75,7 +75,7 @@ impl CommandBuffer<'_> {
         extent: vk::Extent2D,
         clears: &[vk::ClearValue],
     ) {
-        let color_attachments: Vec<vk::RenderingAttachmentInfo<'_>> = color
+        let color_attachments: smallvec::SmallVec<[vk::RenderingAttachmentInfo<'_>; 8]> = color
             .iter()
             .enumerate()
             .map(|(index, view)| {
@@ -148,7 +148,7 @@ impl CommandBuffer<'_> {
         extent: vk::Extent2D,
         clears: &[vk::ClearValue],
     ) {
-        let color_attachments: Vec<vk::RenderingAttachmentInfo<'_>> = color
+        let color_attachments: smallvec::SmallVec<[vk::RenderingAttachmentInfo<'_>; 8]> = color
             .iter()
             .enumerate()
             .map(|(index, (view, load))| {
@@ -215,7 +215,7 @@ impl CommandBuffer<'_> {
     /// [`Self::clear_attachments`] over rectangles of the pass area (D3D12 clear
     /// rectangles: not clipped by the scissor, in texels of the attachment).
     pub fn clear_attachments_rects(&self, clears: &[vk::ClearAttachment], rects: &[vk::Rect2D]) {
-        let rects: Vec<vk::ClearRect> = rects
+        let rects: smallvec::SmallVec<[vk::ClearRect; 4]> = rects
             .iter()
             .map(|rect| vk::ClearRect { rect: *rect, base_array_layer: 0, layer_count: 1 })
             .collect();
@@ -288,6 +288,9 @@ impl CommandBuffer<'_> {
         // all the same.
         self.graphics_pipeline.set(false);
         self.mesh_pipeline.set(false);
+        self.state
+            .borrow_mut()
+            .clear_pipeline(vk::PipelineBindPoint::GRAPHICS);
     }
 
     /// Sets viewports, from index 0.
@@ -301,18 +304,27 @@ impl CommandBuffer<'_> {
         {
             use std::sync::atomic::{AtomicU64, Ordering};
             static SAID: AtomicU64 = AtomicU64::new(0);
-            if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+            if SAID.load(Ordering::Relaxed) < 4 && SAID.fetch_add(1, Ordering::Relaxed) < 4 {
                 tracing::warn!(viewports = ?viewports, "a viewport is set");
             }
+        }
+        if super::state_cache::enabled()
+            && self.state.borrow_mut().same_or_set_viewport(viewports)
+        {
+            return;
         }
         // SAFETY: recording is open; the slice borrows for the call.
         unsafe { self.device().cmd_set_viewport(self.raw(), 0, viewports) };
     }
 
-    /// Sets scissor rectangles, from index 0.
     /// Sets the stencil reference of both faces (`vkCmdSetStencilReference`):
     /// a title's `OMSetStencilRef`, for the pipelines that test it.
     pub fn set_stencil_reference(&self, reference: u32) {
+        if super::state_cache::enabled()
+            && self.state.borrow_mut().same_or_set_stencil_ref(reference)
+        {
+            return;
+        }
         // SAFETY: recording is open; this is state, legal in or out of a pass.
         unsafe {
             self.device().cmd_set_stencil_reference(
@@ -323,15 +335,19 @@ impl CommandBuffer<'_> {
         };
     }
 
+    /// Sets scissor rectangles, from index 0.
     pub fn set_scissor(&self, scissors: &[vk::Rect2D]) {
         {
             use std::sync::atomic::{AtomicU64, Ordering};
             static SAID: AtomicU64 = AtomicU64::new(0);
-            if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+            if SAID.load(Ordering::Relaxed) < 4 && SAID.fetch_add(1, Ordering::Relaxed) < 4 {
                 tracing::warn!(scissors = ?scissors, "a scissor is set");
             }
         }
         if scissors.is_empty() {
+            return;
+        }
+        if super::state_cache::enabled() && self.state.borrow_mut().same_or_set_scissor(scissors) {
             return;
         }
         crate::mesh_test::note_scissor(scissors);
@@ -454,6 +470,9 @@ impl CommandBuffer<'_> {
     /// none is).
     pub(crate) fn bind_graphics(&self, bound: bool) {
         self.graphics_pipeline.set(bound);
+        if !bound {
+            self.state.borrow_mut().invalidate_graphics();
+        }
     }
     /// Draws `vertex_count` vertices, `instance_count` times.
     pub fn draw(&self, vertex_count: u32, instance_count: u32, first: u32, first_instance: u32) {

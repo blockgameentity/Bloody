@@ -112,7 +112,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     // Our own work between the call and the wait for a ring slot (publish, streams, injection).
     let prep_us = enter_us.map_or(0, |e| crate::queue_timeline::unix_us().saturating_sub(e));
     let waited_at = enter_us.map(|_| std::time::Instant::now());
-    let slot_result = pending.map(|p| p.wait());
+    let slot_result = pending.map(|p| p.wait_direct(shared.device()));
     let blocked = slot_result.is_some();
     slot_wait.done();
     let wait_us = waited_at.map_or(0, |t| t.elapsed().as_micros() as u64);
@@ -158,7 +158,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     // locks are let go (`crate::texcopy`).
     let mut completed = None;
     let mut issued_at = None;
-    // Retired imports and buffers the GPU is past: decided under the locks, dropped (a driver call each) after them.
+    // Retired imports and buffers the GPU is past: decided under `_submitting`, dropped after it.
     let mut retired_gone = None;
     let exec_at = enter_us.map(|_| std::time::Instant::now());
     let executing = crate::counters::time(crate::counters::Stage::Execute);
@@ -168,7 +168,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     executing.done();
     let exec_us = exec_at.map_or(0, |t| t.elapsed().as_micros() as u64);
     let after = crate::critspan::ISSUE_AFTER_EXECUTE.span();
-    match executed {
+    let ok_value = match executed {
         Ok(value) => {
             // What a remap retired is freed once both queues are past it
             // (`crate::remap`); noted before the model lets a remap gate pass.
@@ -179,43 +179,47 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
             }
             victory_vulkan::slice_carry::carried(&slices, lane.index(), value);
             xq.issued(queue, lane, epoch, waits, Some(value));
-            crate::skin_order::issued(skin, value);
             issued_at = Some(value);
-            if let Some(w) = table_watch {
-                crate::table_watch::issued(w, value);
-            }
-            crate::texcopy::issued_on(is_compute, value, &streams);
-            crate::frame_dump::dispatches::note_value(dump_seq, value);
-            crate::args_snap::issued_on(is_compute, value, &streams);
-            crate::img_dump::issued_on(is_compute, value, &streams, submit_frame);
-            if let Ok(done) = recorder.completed() {
-                let other = if is_compute { QueueLane::Graphics } else { QueueLane::Compute };
-                let other_done = shared.completed_for(other).unwrap_or(if is_compute { 0 } else { u64::MAX });
-                let (gfx_done, comp_done) = if is_compute { (other_done, done) } else { (done, other_done) };
-                if unlocked::on() {
-                    retired_gone = Some(crate::remap::take_due_with_compute(gfx_done, comp_done));
-                } else {
-                    crate::remap::release_with_compute(gfx_done, comp_done);
-                }
-                completed = Some(done);
-                if let Some(enter_us) = enter_us {
-                    let behind = value.saturating_sub(1).saturating_sub(done);
-                    crate::queue_timeline::submitted(is_compute, value, enter_us, wait_us, exec_us, streams.len(), behind, prep_us, between_us, issue_start_us.map_or(0, |s| s.saturating_sub(enter_us)), turn_us, plan_us, entry_us);
-                    crate::queue_timeline::waited(is_compute, value, waits);
-                }
-            }
-            say_submitted(&streams, lists, value, lane);
+            completed = recorder.completed().ok();
+            Some(value)
         }
         Err(e) => {
             xq.issued(queue, lane, epoch, waits, None);
             failed::log_failure(&streams, lists, &e);
+            None
         }
-    }
+    };
     drop(after);
     // Levels the card finished writing are read into their images with the
     // queue and the submission lock let go: a walk of a texture's memory.
     let release = crate::critspan::ISSUE_RELEASE.span();
     drop(recorder);
+    if let Some(value) = ok_value {
+        crate::skin_order::issued(skin, value);
+        if let Some(w) = table_watch {
+            crate::table_watch::issued(w, value);
+        }
+        crate::texcopy::issued_on(is_compute, value, &streams);
+        crate::frame_dump::dispatches::note_value(dump_seq, value);
+        crate::args_snap::issued_on(is_compute, value, &streams);
+        crate::img_dump::issued_on(is_compute, value, &streams, submit_frame);
+        if let Some(done) = completed {
+            let other = if is_compute { QueueLane::Graphics } else { QueueLane::Compute };
+            let other_done = shared.completed_for(other).unwrap_or(if is_compute { 0 } else { u64::MAX });
+            let (gfx_done, comp_done) = if is_compute { (other_done, done) } else { (done, other_done) };
+            if unlocked::on() {
+                retired_gone = Some(crate::remap::take_due_with_compute(gfx_done, comp_done));
+            } else {
+                crate::remap::release_with_compute(gfx_done, comp_done);
+            }
+            if let Some(enter_us) = enter_us {
+                let behind = value.saturating_sub(1).saturating_sub(done);
+                crate::queue_timeline::submitted(is_compute, value, enter_us, wait_us, exec_us, streams.len(), behind, prep_us, between_us, issue_start_us.map_or(0, |s| s.saturating_sub(enter_us)), turn_us, plan_us, entry_us);
+                crate::queue_timeline::waited(is_compute, value, waits);
+            }
+        }
+        say_submitted(&streams, lists, value, lane);
+    }
     #[cfg(target_arch = "x86_64")]
     match (scene, issued_at) {
         (Some(batch), Some(value)) => batch.finish(value),

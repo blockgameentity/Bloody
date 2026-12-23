@@ -315,6 +315,39 @@ impl SlotWait {
     pub fn wait(&self) -> Result<(), String> {
         wait_on(&self.timeline, self.value, self.submission.as_ref())
     }
+
+    /// Blocks until the GPU reaches the value, skipping the redundant initial
+    /// `vkGetSemaphoreCounterValue` call since `slot_wait` just observed
+    /// `current < value`. Rolls back to [`Self::wait`] with
+    /// `VICTORY_SLOT_WAIT_DIRECT=0`.
+    pub fn wait_direct(&self, device: &Device) -> Result<(), String> {
+        if !slot_wait_direct_on() {
+            return self.wait();
+        }
+        wait_on_direct(device, &self.timeline, self.value, self.submission.as_ref())
+    }
+}
+
+/// `VICTORY_SLOT_WAIT_DIRECT=0` restores the duplicate `timeline.value()` poll before `vkWaitSemaphores`.
+#[inline]
+pub(super) fn slot_wait_direct_on() -> bool {
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_slot_wait_direct(&ON),
+    }
+}
+
+#[cold]
+fn init_slot_wait_direct(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = slot_wait_direct_with(std::env::var("VICTORY_SLOT_WAIT_DIRECT").ok().as_deref());
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+pub(super) fn slot_wait_direct_with(val: Option<&str>) -> bool {
+    !matches!(val.map(str::trim), Some("0" | "off" | "false"))
 }
 
 impl Recorder {
@@ -343,11 +376,44 @@ pub(super) fn wait_on(
     value: u64,
     last_submit: Option<&(u64, Arc<super::hang_list::Stuck>)>,
 ) -> Result<(), String> {
+    wait_on_loop(value, last_submit, timeline, || timeline.wait_up_to(value, SAMPLE))
+}
+
+/// Same as [`wait_on`], but calls `vkWaitSemaphores` directly on the first
+/// iteration without re-querying `vkGetSemaphoreCounterValue`.
+fn wait_on_direct(
+    device: &Device,
+    timeline: &Timeline,
+    value: u64,
+    last_submit: Option<&(u64, Arc<super::hang_list::Stuck>)>,
+) -> Result<(), String> {
+    let sem = timeline.handle();
+    let nanos = u64::try_from(SAMPLE.as_nanos()).unwrap_or(u64::MAX);
+    wait_on_loop(value, last_submit, timeline, || {
+        let info = ash::vk::SemaphoreWaitInfo::default()
+            .semaphores(std::slice::from_ref(&sem))
+            .values(std::slice::from_ref(&value));
+        // SAFETY: `sem` belongs to `timeline` (live for the wait) and `info`
+        // borrows locals that outlive the call.
+        match unsafe { device.device().wait_semaphores(&info, nanos) } {
+            Ok(()) => Ok(true),
+            Err(ash::vk::Result::TIMEOUT) => Ok(false),
+            Err(e) => Err(format!("vkWaitSemaphores: {e}")),
+        }
+    })
+}
+
+fn wait_on_loop(
+    value: u64,
+    last_submit: Option<&(u64, Arc<super::hang_list::Stuck>)>,
+    timeline: &Timeline,
+    mut wait_step: impl FnMut() -> Result<bool, String>,
+) -> Result<(), String> {
     let _budget = crate::counters::time(crate::counters::Stage::TimelineWait);
     let started = Instant::now();
     let mut said = false;
     loop {
-        if timeline.wait_up_to(value, SAMPLE)? {
+        if wait_step()? {
             let waited = started.elapsed();
             if waited > SAMPLE {
                 tracing::warn!(
@@ -374,5 +440,19 @@ pub(super) fn wait_on(
             submission = stuck.as_str(),
             "still waiting for a timeline value"
         );
+    }
+}
+
+#[cfg(test)]
+mod slot_wait_tests {
+    use super::slot_wait_direct_with;
+
+    #[test]
+    fn slot_wait_direct_defaults_on_with_zero_rollback() {
+        assert!(slot_wait_direct_with(None));
+        assert!(slot_wait_direct_with(Some("1")));
+        assert!(!slot_wait_direct_with(Some("0")));
+        assert!(!slot_wait_direct_with(Some(" off ")));
+        assert!(!slot_wait_direct_with(Some("false")));
     }
 }

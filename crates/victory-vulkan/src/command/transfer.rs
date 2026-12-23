@@ -66,10 +66,16 @@ impl CommandBuffer<'_> {
         } else {
             regions
         };
-        let regions: Vec<vk::BufferImageCopy> = regions
-            .iter()
-            .map(|region| region.buffer_offset(region.buffer_offset + src_offset))
-            .collect();
+        let offset_regions: smallvec::SmallVec<[vk::BufferImageCopy; 8]>;
+        let regions = if src_offset == 0 {
+            regions
+        } else {
+            offset_regions = regions
+                .iter()
+                .map(|region| region.buffer_offset(region.buffer_offset + src_offset))
+                .collect();
+            &offset_regions
+        };
         // SAFETY: recording is open; the image is in a transfer destination
         // layout and `src` was created with `TRANSFER_SRC`, both of which
         // are the caller's obligation, and the regions borrow for the call.
@@ -79,7 +85,7 @@ impl CommandBuffer<'_> {
                 src,
                 image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &regions,
+                regions,
             );
         }
     }
@@ -232,6 +238,9 @@ impl CommandBuffer<'_> {
         // `Bound::want`: nothing when that pipeline is bound; else its handle (also when the title's bind was left
         // for this dispatch, `VICTORY_FOLD_LAZY_BIND`).
         if let Some(pipeline) = bound.want(folded) {
+            self.state
+                .borrow_mut()
+                .set_pipeline(vk::PipelineBindPoint::COMPUTE, pipeline);
             // SAFETY: recording is open outside a pass; both pipelines were made on this layout.
             unsafe { self.device().cmd_bind_pipeline(self.raw(), vk::PipelineBindPoint::COMPUTE, pipeline) };
         }
@@ -241,6 +250,9 @@ impl CommandBuffer<'_> {
     /// Zero selects the original GPU-supplied width in an indirect-capable sibling.
     pub(crate) fn bind_folded(&self, layout: vk::PipelineLayout, x: u32) {
         self.use_folded(true);
+        self.state
+            .borrow_mut()
+            .invalidate_push_range(crate::wg_fold::X_PUSH_OFFSET, 4);
         // SAFETY: recording is open with a compute pipeline bound and no pass open; the
         // sibling was made on this layout, whose guard range covers the push.
         unsafe {

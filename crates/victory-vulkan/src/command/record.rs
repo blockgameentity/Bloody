@@ -526,6 +526,7 @@ impl<'a> Pool<'a> {
                 heap_compute: std::cell::Cell::new(false),
                 fold: std::cell::Cell::new(None),
                 index_buffer: std::cell::Cell::new(false),
+                state: std::cell::RefCell::new(super::state_cache::StateCache::new()),
             })
             .collect())
     }
@@ -573,6 +574,8 @@ pub struct CommandBuffer<'a> {
     pub(crate) fold: std::cell::Cell<Option<crate::wg_fold::Bound>>,
     /// Whether an index buffer has been bound in this recording.
     pub(crate) index_buffer: std::cell::Cell<bool>,
+    /// Cached Vulkan state for redundant command elision (`VICTORY_CMD_STATE_DEDUP`).
+    pub(crate) state: std::cell::RefCell<super::state_cache::StateCache>,
 }
 
 impl<'a> CommandBuffer<'a> {
@@ -588,9 +591,10 @@ impl<'a> CommandBuffer<'a> {
             graphics_pipeline: std::cell::Cell::new(false),
             mesh_pipeline: std::cell::Cell::new(false),
             compute_pipeline: std::cell::Cell::new(false),
-                heap_compute: std::cell::Cell::new(false),
-                fold: std::cell::Cell::new(None),
+            heap_compute: std::cell::Cell::new(false),
+            fold: std::cell::Cell::new(None),
             index_buffer: std::cell::Cell::new(false),
+            state: std::cell::RefCell::new(super::state_cache::StateCache::new()),
         }
     }
 
@@ -638,6 +642,7 @@ impl<'a> CommandBuffer<'a> {
         self.heap_compute.set(false);
         self.fold.set(None);
         self.index_buffer.set(false);
+        self.state.borrow_mut().reset();
         Ok(())
     }
 
@@ -698,6 +703,9 @@ impl CommandBuffer<'_> {
             });
             return;
         }
+        // Out-of-band helpers (`indirect_clamp`, `depth_copy`) mutate pipeline/push
+        // state via `commands.raw()` immediately before calling `barrier()`.
+        self.state.borrow_mut().invalidate_after_barrier();
         crate::stats::barrier();
         // Most calls carry one dependency. Large batches spill without a
         // separate recording path or a change to the order of image transitions.
@@ -770,9 +778,12 @@ impl CommandBuffer<'_> {
             self.mesh_pipeline.get(),
             self.compute_pipeline.get(),
         );
-        self.bind_graphics(g);
+        self.graphics_pipeline.set(g);
         self.mesh_pipeline.set(m);
         self.compute_pipeline.set(c);
+        if is_mesh {
+            self.state.borrow_mut().invalidate_mesh_topology();
+        }
         if bind_point == vk::PipelineBindPoint::COMPUTE {
             self.heap_compute.set(pipeline != vk::Pipeline::null() && crate::desc_heap::pipeline::is_heap(pipeline));
             // `VICTORY_FOLD_LAZY_BIND`: a pipeline with a folded sibling is bound by its dispatch (`use_folded`),
@@ -790,7 +801,16 @@ impl CommandBuffer<'_> {
             }
         }
         if pipeline == vk::Pipeline::null() {
+            self.state.borrow_mut().clear_pipeline(bind_point);
             super::null_bind::bound(bind_point);
+            return;
+        }
+        if super::state_cache::enabled()
+            && self
+                .state
+                .borrow_mut()
+                .same_or_set_pipeline(bind_point, pipeline)
+        {
             return;
         }
         // `vkCmdBindPipeline` does not take the layout, but every later
@@ -860,6 +880,7 @@ impl<'a> CommandBuffer<'a> {
         let Ok(api) = crate::desc_heap::loader(self.backend_device()) else {
             return false;
         };
+        self.state.borrow_mut().invalidate_push();
         let bytes = address.to_le_bytes();
         let push = ash::vk::PushDataInfoEXT {
             offset: 0,
@@ -906,16 +927,21 @@ impl<'a> CommandBuffer<'a> {
         if constants.is_empty() {
             return;
         }
+        let bytes: &[u8] = bytemuck::cast_slice(constants);
+        if super::state_cache::enabled()
+            && self
+                .state
+                .borrow_mut()
+                .same_or_set_push_constants(layout, stages, offset, bytes)
+        {
+            return;
+        }
         // SAFETY: recording is open; `cast_slice` only reinterprets the
         // `u32`s as bytes, which are the same bytes in the same order.
         unsafe {
-            self.device.device().cmd_push_constants(
-                self.buffer,
-                layout,
-                stages,
-                offset,
-                bytemuck::cast_slice(constants),
-            );
+            self.device
+                .device()
+                .cmd_push_constants(self.buffer, layout, stages, offset, bytes);
         }
     }
 
@@ -972,6 +998,17 @@ impl<'a> CommandBuffer<'a> {
         if sets.is_empty() {
             return;
         }
+        if super::state_cache::enabled()
+            && self.state.borrow_mut().same_or_set_desc_sets(
+                bind_point,
+                layout,
+                first_set,
+                sets,
+                dynamic_offsets,
+            )
+        {
+            return;
+        }
         // SAFETY: recording is open; the sets came from a layout compatible
         // with `layout`, which pairing them at bind time makes the caller's
         // one obligation.
@@ -1004,6 +1041,7 @@ impl<'a> CommandBuffer<'a> {
             tracing::warn!(?bind_point, "push descriptor for a null layout was dropped");
             return;
         }
+        self.state.borrow_mut().invalidate_desc_sets(bind_point);
         let info = [vk::DescriptorBufferInfo::default()
             .buffer(buffer)
             .offset(offset)

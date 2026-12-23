@@ -114,7 +114,7 @@ impl Submitter<vk::CommandBuffer> for QueueSubmitter<'_> {
 struct Used {
     value: u64,
     cb: vk::CommandBuffer,
-    _views: Vec<ImageView>,
+    views: Vec<ImageView>,
     _keep_alive: Option<Box<dyn Send>>,
 }
 
@@ -139,6 +139,8 @@ struct BatchBuf {
     items: Vec<PendingCb>,
 }
 
+const MAX_SPARE_VIEWS: usize = 32;
+
 /// One worker thread's pools.
 struct ThreadCtx {
     device_raw: u64,
@@ -146,6 +148,7 @@ struct ThreadCtx {
     timeline: Arc<Timeline>,
     cmd_pool: vk::CommandPool,
     free_cbs: Vec<vk::CommandBuffer>,
+    spare_views: Vec<Vec<ImageView>>,
     used: Vec<Used>,
     progress: sets::BatchProgress,
     gens: Gens<vk::DescriptorPool>,
@@ -279,7 +282,7 @@ fn release_item(ctx_slot: &mut Option<ThreadCtx>, item: PendingCb, submitted_val
             ctx.used.push(Used {
                 value,
                 cb: item.cb,
-                _views: item.views,
+                views: item.views,
                 _keep_alive: item.keep_alive,
             });
         }
@@ -288,6 +291,11 @@ fn release_item(ctx_slot: &mut Option<ThreadCtx>, item: PendingCb, submitted_val
         if let Some(ctx) = ctx_slot.as_mut().filter(|x| x.device_raw == item.device_raw) {
             ctx.gens.abort(item.idx, item.n_sets);
             ctx.free_cbs.push(item.cb);
+            let mut views = item.views;
+            views.clear();
+            if ctx.spare_views.len() < MAX_SPARE_VIEWS {
+                ctx.spare_views.push(views);
+            }
         }
     }
 }
@@ -319,6 +327,7 @@ impl ThreadCtx {
             timeline: Arc::clone(&st.timeline),
             cmd_pool,
             free_cbs: Vec::new(),
+            spare_views: Vec::new(),
             used: Vec::new(),
             progress: sets::BatchProgress::default(),
             gens: Gens::new(SETS_PER_POOL, MAX_POOLS),
@@ -331,8 +340,12 @@ impl ThreadCtx {
         let mut i = 0;
         while i < self.used.len() {
             if self.used[i].value <= done {
-                let u = self.used.swap_remove(i);
+                let mut u = self.used.swap_remove(i);
                 self.free_cbs.push(u.cb);
+                u.views.clear();
+                if self.spare_views.len() < MAX_SPARE_VIEWS {
+                    self.spare_views.push(u.views);
+                }
             } else {
                 i += 1;
             }
@@ -555,7 +568,9 @@ fn record_one(
         pipe,
         in_place,
     };
-    let mut views = Vec::with_capacity(dispatches.len());
+    let mut views = ctx.spare_views.pop().unwrap_or_default();
+    views.clear();
+    views.reserve(dispatches.len());
     let rec = record::record(
         &rctx,
         device,
@@ -571,6 +586,10 @@ fn record_one(
     if let Err(e) = rec {
         ctx.gens.abort(idx, n);
         ctx.free_cbs.push(cb);
+        views.clear();
+        if ctx.spare_views.len() < MAX_SPARE_VIEWS {
+            ctx.spare_views.push(views);
+        }
         return Err(e);
     }
     Ok((idx, cb, views))

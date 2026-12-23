@@ -264,28 +264,24 @@ impl Ring {
         if let [task] = tasks {
             return slot_slice[0].record(device, |commands| f(0, task, commands));
         }
-        let results: Vec<Result<(), String>> = match recording_pool() {
+        match recording_pool() {
             Some(pool) => pool.install(|| {
                 slot_slice
                     .par_iter_mut()
                     .zip(tasks.par_iter_mut())
                     .enumerate()
-                    .map(|(idx, (slot, task))| {
+                    .try_for_each(|(idx, (slot, task))| {
                         slot.record(device, |commands| f(idx, task, commands))
                     })
-                    .collect()
             }),
             _ => slot_slice
                 .iter_mut()
                 .zip(tasks.iter_mut())
                 .enumerate()
-                .map(|(idx, (slot, task))| slot.record(device, |commands| f(idx, task, commands)))
-                .collect(),
-        };
-        for res in results {
-            res?;
+                .try_for_each(|(idx, (slot, task))| {
+                    slot.record(device, |commands| f(idx, task, commands))
+                }),
         }
-        Ok(())
     }
 
     /// Submits `slots` in the order given, waiting on and signalling

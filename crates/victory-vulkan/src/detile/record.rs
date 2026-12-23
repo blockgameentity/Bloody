@@ -134,10 +134,15 @@ pub(super) fn record(
     }
 
     for (d, &set) in dispatches.iter().zip(set_buf.iter()) {
-        let mut push = d.push_bytes;
-        if let Some(pt_bda) = page_table_bda {
-            push[..8].copy_from_slice(&pt_bda.to_ne_bytes());
-        }
+        let patched;
+        let push: &[u8] = if let Some(pt_bda) = page_table_bda {
+            let mut buf = d.push_bytes;
+            buf[..8].copy_from_slice(&pt_bda.to_ne_bytes());
+            patched = buf;
+            &patched
+        } else {
+            &d.push_bytes
+        };
         // SAFETY: `cb` is recording, `set` was just updated, and `pipe_layout` matches.
         unsafe {
             c.dev.cmd_bind_descriptor_sets(
@@ -153,7 +158,7 @@ pub(super) fn record(
                 c.pipe_layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
-                &push,
+                push,
             );
             c.dev.cmd_dispatch(
                 cb,

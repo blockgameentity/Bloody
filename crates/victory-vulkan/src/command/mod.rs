@@ -82,6 +82,7 @@ mod owned;
 mod reduce;
 mod record;
 mod render;
+mod state_cache;
 mod transfer;
 
 pub use crate::submit2::Sem;
@@ -127,8 +128,8 @@ impl Device {
         signal: &[vk::Semaphore],
         fence: vk::Fence,
     ) -> Result<(), String> {
-        let waits: Vec<Sem> = wait.iter().map(|s| Sem::binary(*s)).collect();
-        let signals: Vec<Sem> = signal.iter().map(|s| Sem::binary(*s)).collect();
+        let waits: smallvec::SmallVec<[Sem; 4]> = wait.iter().map(|s| Sem::binary(*s)).collect();
+        let signals: smallvec::SmallVec<[Sem; 4]> = signal.iter().map(|s| Sem::binary(*s)).collect();
         // The buffer was recorded from `begin` to `end` before it got here,
         // and the semaphores and the fence belong to the caller, who is not
         // using them from a second thread during this call.
@@ -150,11 +151,8 @@ impl Device {
         signal_value: u64,
     ) -> Result<(), String> {
         let handle = timeline.handle();
-        let waits: Vec<Sem> = wait_value
-            .map(|v| Sem::timeline(handle, v))
-            .into_iter()
-            .collect();
-        self.submit_timeline_many_with_waits(buffers, timeline, &waits, signal_value)
+        let wait = wait_value.map(|v| Sem::timeline(handle, v));
+        self.submit_timeline_many_with_waits(buffers, timeline, wait.as_slice(), signal_value)
     }
 
     /// Submits `buffers` on the primary graphics queue, waiting on `waits`
