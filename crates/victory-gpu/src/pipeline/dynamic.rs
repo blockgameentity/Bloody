@@ -257,33 +257,169 @@ fn build_block_in(state: &State, colors: usize, has_depth: bool) -> Option<[Dyna
     ])
 }
 
+fn emit_block_in(
+    state: &State,
+    colors: usize,
+    has_depth: bool,
+    mut emit: impl FnMut(Command),
+) -> bool {
+    // A bind that waited for its first pass is remembered as an unbind and made
+    // for real when the pass opens (`inject`): the block is the list's either way.
+    let Some((_, shaders)) = state.bind.as_ref() else {
+        return false;
+    };
+    let (enable, equations, masks) = compute_blend_parts(state, colors);
+    let [d0, d1, d2, d3, d4, d5, d6, d7] = depth_states(state, has_depth);
+    emit(Command::Dynamic(topology_state(state)));
+    emit(Command::Dynamic(vertex_input(state, shaders)));
+    emit(Command::Dynamic(DynamicState::ColorBlendEnable { first: 0, enable: enable.into_vec() }));
+    emit(Command::Dynamic(DynamicState::ColorBlendEquation {
+        first: 0,
+        equations: equations.into_vec(),
+    }));
+    emit(Command::Dynamic(DynamicState::ColorWriteMask { first: 0, masks: masks.into_vec() }));
+    for d in [d0, d1, d2, d3, d4, d5, d6, d7] {
+        emit(Command::Dynamic(d));
+    }
+    emit(Command::Dynamic(blend_constants_state(state)));
+    true
+}
+
+/// Appends the 14 dynamic-state commands for `state` in a pass of `colors`
+/// colour targets (with or without depth) directly into `out`, avoiding the
+/// intermediate `Arc<[DynamicState]>` allocation and cloning.
+pub(crate) fn push_block_in(
+    state: &State,
+    colors: usize,
+    has_depth: bool,
+    out: &mut Vec<Command>,
+) -> bool {
+    emit_block_in(state, colors, has_depth, |cmd| out.push(cmd))
+}
+
+/// [`push_block_in`] for the pass `state`'s last `OMSetRenderTargets` named.
+pub(crate) fn push_block(state: &State, out: &mut Vec<Command>) -> bool {
+    let Some(formats) = state.formats.as_ref() else {
+        return false;
+    };
+    push_block_in(state, formats.0.len(), formats.1.is_some(), out)
+}
+
 /// The calls for `state` in a pass of `colors` colour targets, with a depth
 /// attachment or without; `None` while the list has no pipeline to set them for.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn block_in(state: &State, colors: usize, has_depth: bool) -> Option<Block> {
     let calls = build_block_in(state, colors, has_depth)?;
     Some(Arc::from(calls))
 }
 
 /// [`block_in`] for the pass `state`'s last `OMSetRenderTargets` named.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn block(state: &State) -> Option<Block> {
     let formats = state.formats.as_ref()?;
     block_in(state, formats.0.len(), formats.1.is_some())
 }
 
-/// What list `this`'s stream still needs after a change of state: the calls of
-/// its block that differ from what it was last sent, and the block is then
-/// what it was sent.
-pub(crate) fn delta(this: This) -> SmallVec<[Command; 16]> {
+enum SentSink<'a> {
+    InPlace(&'a mut [DynamicState; 14]),
+    Deferred {
+        prev: &'a [DynamicState; 14],
+        updates: SmallVec<[(usize, DynamicState); 14]>,
+    },
+}
+
+impl<'a> SentSink<'a> {
+    #[inline]
+    fn slot(&self, at: usize) -> &DynamicState {
+        match self {
+            SentSink::InPlace(dst) => &dst[at],
+            SentSink::Deferred { prev, .. } => &prev[at],
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, at: usize, value: DynamicState) {
+        match self {
+            SentSink::InPlace(dst) => dst[at] = value,
+            SentSink::Deferred { updates, .. } => updates.push((at, value)),
+        }
+    }
+}
+
+fn apply_partial(
+    d: &State,
+    shaders: &[Arc<super::Shader>],
+    colors: usize,
+    has_depth: bool,
+    mask: u8,
+    sink: &mut SentSink<'_>,
+    mut emit: impl FnMut(Command),
+) {
+    if mask & draw_state::DIRTY_TOPO != 0 {
+        let topo = topology_state(d);
+        if *sink.slot(0) != topo {
+            emit(Command::Dynamic(topo.clone()));
+            sink.set(0, topo);
+        }
+    }
+    if mask & draw_state::DIRTY_VERTEX != 0 {
+        let vi = vertex_input(d, shaders);
+        if *sink.slot(1) != vi {
+            emit(Command::Dynamic(vi.clone()));
+            sink.set(1, vi);
+        }
+    }
+    if mask & draw_state::DIRTY_BLEND != 0 {
+        let (enable, equations, masks) = compute_blend_parts(d, colors);
+        if !matches!(sink.slot(2), DynamicState::ColorBlendEnable { first: 0, enable: old } if old.as_slice() == enable.as_slice()) {
+            let s = DynamicState::ColorBlendEnable { first: 0, enable: enable.into_vec() };
+            emit(Command::Dynamic(s.clone()));
+            sink.set(2, s);
+        }
+        if !matches!(sink.slot(3), DynamicState::ColorBlendEquation { first: 0, equations: old } if old.as_slice() == equations.as_slice()) {
+            let s = DynamicState::ColorBlendEquation { first: 0, equations: equations.into_vec() };
+            emit(Command::Dynamic(s.clone()));
+            sink.set(3, s);
+        }
+        if !matches!(sink.slot(4), DynamicState::ColorWriteMask { first: 0, masks: old } if old.as_slice() == masks.as_slice()) {
+            let s = DynamicState::ColorWriteMask { first: 0, masks: masks.into_vec() };
+            emit(Command::Dynamic(s.clone()));
+            sink.set(4, s);
+        }
+    }
+    if mask & draw_state::DIRTY_DEPTH != 0 {
+        let ds = depth_states(d, has_depth);
+        for (i, s) in ds.into_iter().enumerate() {
+            let at = 5 + i;
+            if *sink.slot(at) != s {
+                emit(Command::Dynamic(s.clone()));
+                sink.set(at, s);
+            }
+        }
+    }
+    if mask & draw_state::DIRTY_BLEND_FACTOR != 0 {
+        let bf = blend_constants_state(d);
+        if *sink.slot(13) != bf {
+            emit(Command::Dynamic(bf.clone()));
+            sink.set(13, bf);
+        }
+    }
+}
+
+/// Calls `emit` for each dynamic-state command list `this`'s stream still needs
+/// after a change of state, updating the remembered `sent` block in place.
+/// Avoids constructing or returning an intermediate `SmallVec<[Command; 16]>`.
+pub(crate) fn delta_with(this: This, mut emit: impl FnMut(Command)) {
     draw_state::with_existing(this, |d| {
         if d.sent_gen == Some(d.state_gen) && d.sent.is_some() {
-            return SmallVec::new();
+            return;
         }
         let Some(formats) = d.formats.as_ref() else {
-            return SmallVec::new();
+            return;
         };
-        let Some((_, shaders)) = d.bind.as_ref() else {
-            return SmallVec::new();
-        };
+        if d.bind.is_none() {
+            return;
+        }
         let colors = formats.0.len();
         let has_depth = formats.1.is_some();
         let mask = d.dirty_mask;
@@ -291,103 +427,74 @@ pub(crate) fn delta(this: This) -> SmallVec<[Command; 16]> {
 
         if d.sent.is_some() && mask == 0 {
             d.sent_gen = Some(state_gen);
-            return SmallVec::new();
+            return;
         }
 
         if d.sent.is_none() || mask == draw_state::DIRTY_ALL {
             let Some(now) = build_block_in(d, colors, has_depth) else {
-                return SmallVec::new();
+                return;
             };
-            let mut changed = SmallVec::new();
             if let Some(prev) = d.sent.as_ref() {
+                let mut any = false;
                 for at in 0..14 {
                     if prev[at] != now[at] {
-                        changed.push(Command::Dynamic(now[at].clone()));
+                        emit(Command::Dynamic(now[at].clone()));
+                        any = true;
                     }
+                }
+                if any {
+                    *Arc::make_mut(d.sent.as_mut().unwrap()) = now;
                 }
             } else {
                 for call in &now {
-                    changed.push(Command::Dynamic(call.clone()));
+                    emit(Command::Dynamic(call.clone()));
                 }
-            }
-            if d.sent.is_none() || !changed.is_empty() {
-                if let Some(prev) = d.sent.as_mut() {
-                    *Arc::make_mut(prev) = now;
-                } else {
-                    d.sent = Some(Arc::new(now));
-                }
+                d.sent = Some(Arc::new(now));
             }
             d.dirty_mask = 0;
             d.sent_gen = Some(state_gen);
-            return changed;
+            return;
         }
 
         // Partial update: recompute and diff only the slot groups marked dirty.
-        let mut changed = SmallVec::new();
-        let prev = d.sent.as_ref().unwrap();
-        let mut updates: SmallVec<[(usize, DynamicState); 14]> = SmallVec::new();
-
-        if mask & draw_state::DIRTY_TOPO != 0 {
-            let topo = topology_state(d);
-            if prev[0] != topo {
-                changed.push(Command::Dynamic(topo.clone()));
-                updates.push((0, topo));
-            }
-        }
-        if mask & draw_state::DIRTY_VERTEX != 0 {
-            let vi = vertex_input(d, shaders);
-            if prev[1] != vi {
-                changed.push(Command::Dynamic(vi.clone()));
-                updates.push((1, vi));
-            }
-        }
-        if mask & draw_state::DIRTY_BLEND != 0 {
-            let (enable, equations, masks) = compute_blend_parts(d, colors);
-            if !matches!(&prev[2], DynamicState::ColorBlendEnable { first: 0, enable: old } if old.as_slice() == enable.as_slice()) {
-                let s = DynamicState::ColorBlendEnable { first: 0, enable: enable.into_vec() };
-                changed.push(Command::Dynamic(s.clone()));
-                updates.push((2, s));
-            }
-            if !matches!(&prev[3], DynamicState::ColorBlendEquation { first: 0, equations: old } if old.as_slice() == equations.as_slice()) {
-                let s = DynamicState::ColorBlendEquation { first: 0, equations: equations.into_vec() };
-                changed.push(Command::Dynamic(s.clone()));
-                updates.push((3, s));
-            }
-            if !matches!(&prev[4], DynamicState::ColorWriteMask { first: 0, masks: old } if old.as_slice() == masks.as_slice()) {
-                let s = DynamicState::ColorWriteMask { first: 0, masks: masks.into_vec() };
-                changed.push(Command::Dynamic(s.clone()));
-                updates.push((4, s));
-            }
-        }
-        if mask & draw_state::DIRTY_DEPTH != 0 {
-            let ds = depth_states(d, has_depth);
-            for (i, s) in ds.into_iter().enumerate() {
-                let at = 5 + i;
-                if prev[at] != s {
-                    changed.push(Command::Dynamic(s.clone()));
-                    updates.push((at, s));
+        // Move `sent` out so `&*d` is disjoint with `&mut sent` (preserving exact
+        // `Arc` refcount for the in-place fast path when uniquely owned).
+        let mut sent = d.sent.take().unwrap();
+        let shaders = d.bind.as_ref().unwrap().1.as_ref();
+        if let Some(dst) = Arc::get_mut(&mut sent) {
+            let mut sink = SentSink::InPlace(dst);
+            apply_partial(d, shaders, colors, has_depth, mask, &mut sink, emit);
+        } else {
+            let mut sink = SentSink::Deferred { prev: &sent, updates: SmallVec::new() };
+            apply_partial(d, shaders, colors, has_depth, mask, &mut sink, emit);
+            if let SentSink::Deferred { updates, .. } = sink
+                && !updates.is_empty()
+            {
+                let dst = Arc::make_mut(&mut sent);
+                for (at, s) in updates {
+                    dst[at] = s;
                 }
             }
         }
-        if mask & draw_state::DIRTY_BLEND_FACTOR != 0 {
-            let bf = blend_constants_state(d);
-            if prev[13] != bf {
-                changed.push(Command::Dynamic(bf.clone()));
-                updates.push((13, bf));
-            }
-        }
-
-        if !updates.is_empty() {
-            let dst = Arc::make_mut(d.sent.as_mut().unwrap());
-            for (at, s) in updates {
-                dst[at] = s;
-            }
-        }
+        d.sent = Some(sent);
         d.dirty_mask = 0;
         d.sent_gen = Some(state_gen);
-        changed
-    })
-    .unwrap_or_default()
+    });
+}
+
+/// Appends the dynamic-state commands list `this`'s stream still needs directly
+/// into `stream`, avoiding intermediate `SmallVec<[Command; 16]>` spills and `extend`.
+pub(crate) fn delta_into(this: This, stream: &mut victory_vulkan::stream::Stream) {
+    delta_with(this, |cmd| stream.push(cmd));
+}
+
+/// What list `this`'s stream still needs after a change of state: the calls of
+/// its block that differ from what it was last sent, and the block is then
+/// what it was sent.
+pub(crate) fn delta(this: This) -> SmallVec<[Command; 16]> {
+    let mut changed = SmallVec::new();
+    delta_with(this, |cmd| changed.push(cmd));
+    changed
 }
 
 #[cfg(test)]

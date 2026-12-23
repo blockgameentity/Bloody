@@ -424,27 +424,52 @@ fn batching() -> bool {
 
 const BATCH: u32 = 256;
 
+struct Pending {
+    rows: [[Cell<u32>; 3]; KINDS],
+    n: Cell<u32>,
+}
+
+impl Pending {
+    const fn new() -> Self {
+        Self {
+            rows: [const { [const { Cell::new(0) }; 3] }; KINDS],
+            n: Cell::new(0),
+        }
+    }
+
+    fn flush(&self) {
+        for (b, r) in self.rows.iter().enumerate() {
+            let calls = r[0].replace(0);
+            if calls != 0 {
+                let nonzero = r[1].replace(0);
+                let unread = r[2].replace(0);
+                add(b, u64::from(calls), u64::from(nonzero), u64::from(unread));
+            }
+        }
+        self.n.set(0);
+    }
+}
+
 thread_local! {
     /// Per kind: calls, non-zero, unread; and the calls since the last flush.
-    static PENDING: Cell<([[u32; 3]; KINDS], u32)> = const { Cell::new(([[0; 3]; KINDS], 0)) };
+    static PENDING: Pending = const { Pending::new() };
 }
 
 fn batch(bucket: usize, nonzero: bool, unread: bool) {
     PENDING.with(|p| {
-        let (mut rows, mut n) = p.get();
-        rows[bucket][0] += 1;
-        rows[bucket][1] += u32::from(nonzero);
-        rows[bucket][2] += u32::from(unread);
-        n += 1;
+        let r = &p.rows[bucket];
+        r[0].set(r[0].get() + 1);
+        if nonzero {
+            r[1].set(r[1].get() + 1);
+        }
+        if unread {
+            r[2].set(r[2].get() + 1);
+        }
+        let n = p.n.get() + 1;
         if n >= BATCH {
-            for (b, r) in rows.iter().enumerate() {
-                if r[0] != 0 {
-                    add(b, u64::from(r[0]), u64::from(r[1]), u64::from(r[2]));
-                }
-            }
-            p.set(([[0; 3]; KINDS], 0));
+            p.flush();
         } else {
-            p.set((rows, n));
+            p.n.set(n);
         }
     });
 }
@@ -452,14 +477,7 @@ fn batch(bucket: usize, nonzero: bool, unread: bool) {
 /// The calling thread's unflushed counts, added now (tests).
 #[cfg(test)]
 pub(crate) fn flush_here() {
-    PENDING.with(|p| {
-        let (rows, _) = p.replace(([[0; 3]; KINDS], 0));
-        for (b, r) in rows.iter().enumerate() {
-            if r[0] != 0 {
-                add(b, u64::from(r[0]), u64::from(r[1]), u64::from(r[2]));
-            }
-        }
-    });
+    PENDING.with(Pending::flush);
 }
 
 /// Records one `execute_indirect` call for periodic non-zero telemetry.

@@ -436,9 +436,21 @@ const UAV_BARRIER: Barrier = Barrier {
 };
 
 /// Whether `VICTORY_BARRIER_TEST=skip` disabled title barriers.
+#[inline]
 fn skip_barriers() -> bool {
-    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SKIP.get_or_init(|| std::env::var_os("VICTORY_BARRIER_TEST").is_some_and(|v| v == "skip"))
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static SKIP: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = std::env::var_os("VICTORY_BARRIER_TEST").is_some_and(|v| v == "skip");
+        SKIP.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    match SKIP.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
+    }
 }
 
 /// Records a full memory barrier into the list's Vulkan stream.
@@ -939,20 +951,20 @@ fn finish_graphics_bind(
         crate::pipeline::vulkan::remember_bind(this, shaders, command.clone());
         victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_STATE);
         // What the pipeline no longer bakes, for this list's stream.
-        let state = crate::pipeline::dynamic::delta(this);
-        victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_DELTA);
         let offset = roots::ensure_published(this, false);
         let sets = crate::pipeline::vulkan::sets_command_at(offset);
         victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_ROOTS);
         if let Some(mut list) = vulkan(this) {
-            list.stream_mut().push(command);
+            let stream = list.stream_mut();
+            stream.push(command);
             // The sets its shaders read, right after the bind: a draw with
             // a pipeline and no descriptor set is `-08600`.
             if let Some(sets) = sets {
-                list.stream_mut().push(sets);
+                stream.push(sets);
             }
-            list.stream_mut().extend(state);
+            crate::pipeline::dynamic::delta_into(this, stream);
         }
+        victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_DELTA);
         state::pushed_pipeline();
     } else {
         // A pipeline this target could not make: none is bound from here,
@@ -1227,13 +1239,20 @@ mod record_call {
         // audit, devmem, taint, then the census (it reuses the taint walk, `VICTORY_CENSUS_HANDOFF`), skin alloc: `compute_hooks`.
         crate::compute_hooks::run(this as usize, true);
         victory_core::critpath::record_part(victory_core::critpath::event::FAM_DISPATCH_HOOKS);
-        super::state::flush_roots(this, true);
+        let sets = super::state::flush_roots_cmd(this, true);
         victory_core::critpath::record_part(victory_core::critpath::event::FAM_DISPATCH_ROOTS);
-        if let Some(hint) = crate::dispatch_hint::hint(this as usize, None) {
-            record(this, hint);
-        }
+        let hint = crate::dispatch_hint::hint(this as usize, None);
         victory_core::critpath::record_part(victory_core::critpath::event::FAM_DISPATCH_HINT);
-        record(this, Command::Dispatch { x, y, z });
+        if let Some(mut list) = super::vulkan(this) {
+            let stream = list.stream_mut();
+            if let Some(sets) = sets {
+                stream.push(sets);
+            }
+            if let Some(hint) = hint {
+                stream.push(hint);
+            }
+            stream.push(Command::Dispatch { x, y, z });
+        }
         crate::img_dump::after_work(this, true, record);
     }
 
@@ -1262,15 +1281,20 @@ mod record_call {
         counter: Option<u64>,
     ) -> bool {
         use victory_vulkan::stream::handles::buffer;
+        let counted = counter.is_some();
+        let (min_bytes, ok) = match kind {
+            0 => (16u64, max == 1 || stride == 16),
+            1 => (20u64, max == 1 || stride == 20),
+            2 | 105 => (12u64, !counted && (max == 1 || (stride >= 12 && stride % 4 == 0))),
+            10 => (12u64, max == 1 || stride == 12),
+            _ => return false,
+        };
+        if !ok {
+            return false;
+        }
         if max == 0 {
             return true;
         }
-        let min_bytes = match kind {
-            0 => 16u64,
-            1 => 20u64,
-            2 | 10 | 105 => 12u64,
-            _ => return false,
-        };
         let needed = if max == 1 {
             min_bytes
         } else {
@@ -1301,8 +1325,8 @@ mod record_call {
         };
         super::ei_phase::mark(super::ei_phase::Phase::Spans);
         match kind {
-            0 if max == 1 || stride == 16 => {
-                super::state::flush_roots(this, false);
+            0 => {
+                let sets = super::state::flush_roots_cmd(this, false);
                 super::ei_phase::mark(super::ei_phase::Phase::Flush);
                 let cmd = match count_span {
                     Some(c) => Command::DrawIndirectCount {
@@ -1318,11 +1342,17 @@ mod record_call {
                         count: max,
                     },
                 };
-                record(this, cmd);
+                if let Some(mut list) = super::vulkan(this) {
+                    let stream = list.stream_mut();
+                    if let Some(sets) = sets {
+                        stream.push(sets);
+                    }
+                    stream.push(cmd);
+                }
                 true
             }
-            1 if max == 1 || stride == 20 => {
-                super::state::flush_roots(this, false);
+            1 => {
+                let sets = super::state::flush_roots_cmd(this, false);
                 super::ei_phase::mark(super::ei_phase::Phase::Flush);
                 let cmd = match count_span {
                     Some(c) => Command::DrawIndexedIndirectCount {
@@ -1338,33 +1368,61 @@ mod record_call {
                         count: max,
                     },
                 };
-                record(this, cmd);
-                true
-            }
-            2 | 105 if count_span.is_none() && (max == 1 || stride >= 12 && stride % 4 == 0) => {
-                super::state::flush_roots(this, true);
-                super::ei_phase::mark(super::ei_phase::Phase::Flush);
-                for i in 0..max {
-                    if let Some(hint) = crate::dispatch_hint::hint(
-                        this as usize,
-                        Some(address + u64::from(i) * u64::from(stride)),
-                    ) {
-                        record(this, hint);
+                if let Some(mut list) = super::vulkan(this) {
+                    let stream = list.stream_mut();
+                    if let Some(sets) = sets {
+                        stream.push(sets);
                     }
-                    record(
-                        this,
-                        Command::DispatchIndirect {
-                            buffer: buffer(args.0),
-                            offset: args.1 + u64::from(i) * u64::from(stride),
-                        },
-                    );
+                    stream.push(cmd);
                 }
                 true
             }
-            10 if max == 1 || stride == 12 => {
-                super::state::flush_roots(this, false);
+            2 | 105 => {
+                let sets = super::state::flush_roots_cmd(this, true);
+                super::ei_phase::mark(super::ei_phase::Phase::Flush);
+                if max == 1 {
+                    let hint = crate::dispatch_hint::hint(this as usize, Some(address));
+                    if let Some(mut list) = super::vulkan(this) {
+                        let stream = list.stream_mut();
+                        if let Some(sets) = sets {
+                            stream.push(sets);
+                        }
+                        if let Some(hint) = hint {
+                            stream.push(hint);
+                        }
+                        stream.push(Command::DispatchIndirect {
+                            buffer: buffer(args.0),
+                            offset: args.1,
+                        });
+                    }
+                } else {
+                    if let Some(sets) = sets {
+                        record(this, sets);
+                    }
+                    for i in 0..max {
+                        let off = u64::from(i) * u64::from(stride);
+                        let hint = crate::dispatch_hint::hint(this as usize, Some(address + off));
+                        if let Some(mut list) = super::vulkan(this) {
+                            let stream = list.stream_mut();
+                            if let Some(hint) = hint {
+                                stream.push(hint);
+                            }
+                            stream.push(Command::DispatchIndirect {
+                                buffer: buffer(args.0),
+                                offset: args.1 + off,
+                            });
+                        }
+                    }
+                }
+                true
+            }
+            10 => {
+                let sets = super::state::flush_roots_cmd(this, false);
                 super::ei_phase::mark(super::ei_phase::Phase::Flush);
                 if crate::mesh_fallback::enabled() {
+                    if let Some(sets) = sets {
+                        record(this, sets);
+                    }
                     // One scratch region per draw: each command of the run is its own dispatch and draw.
                     // A GPU-side count is only taken for one command: past the count the arguments are
                     // whatever the producer left.
@@ -1392,10 +1450,16 @@ mod record_call {
                         count: max,
                     },
                 };
-                record(this, cmd);
+                if let Some(mut list) = super::vulkan(this) {
+                    let stream = list.stream_mut();
+                    if let Some(sets) = sets {
+                        stream.push(sets);
+                    }
+                    stream.push(cmd);
+                }
                 true
             }
-            _ => false,
+            _ => unreachable!(),
         }
     }
 
@@ -1627,7 +1691,8 @@ extern "win64" fn execute_indirect(
         ei_phase::mark(ei_phase::Phase::Notes);
         indirect_stats::note(*kind, address, counter);
         ei_phase::mark(ei_phase::Phase::Stats);
-        if *kind == 2 || *kind == 105 {
+        let is_compute = *kind == 2 || *kind == 105;
+        if is_compute {
             crate::compute_hooks::run(this as usize, false);
         } else if crate::compute_hooks::tex_trace_active() {
             crate::args_snap::tex_trace::draw(this);
@@ -1640,17 +1705,16 @@ extern "win64" fn execute_indirect(
             return;
         }
         ei_phase::mark(ei_phase::Phase::Skip);
-        ran = crate::signature::recordable_kind(args, stride, max, counter.is_some()).is_some()
-            && record_call::execute_indirect(this, *kind, stride, max, address, counter);
+        ran = record_call::execute_indirect(this, *kind, stride, max, address, counter);
         ei_phase::mark(ei_phase::Phase::Record);
         if crate::args_log::enabled() {
             crate::args_log::note(this as usize, *kind, address, max, ran);
         }
         if ran {
-            if !matches!(*kind, 2 | 105) {
+            if !is_compute {
                 crate::skin_alloc::on_draw(this);
             }
-            crate::img_dump::after_work(this, *kind == 2 || *kind == 105, record);
+            crate::img_dump::after_work(this, is_compute, record);
         }
     }
     if ran {
@@ -1801,9 +1865,21 @@ impl Taken {
 /// waits of the lists are taken under the lock and read after it is released. The read can sleep in
 /// the kernel on the address-space lock (w212: `submit.value_hold` / `submit.plan` asleep in
 /// `process_vm_rw` up to 3.2 s), and every job thread's `wait_for` takes this lock to record a wait.
+#[inline]
 fn read_unlocked() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("VICTORY_VALUE_WAIT_READ_UNLOCKED").is_ok_and(|v| v.trim() == "0"))
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = !std::env::var("VICTORY_VALUE_WAIT_READ_UNLOCKED").is_ok_and(|v| v.trim() == "0");
+        ON.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
+    }
 }
 
 /// Takes the waits of `lists` out of [`VALUE_WAITS`] (whether there were any, then them in recorded
@@ -1828,15 +1904,24 @@ fn take_waits_of(lists: &[This]) -> (bool, Vec<Taken>) {
 /// and every list's bottom-of-pipe writes are done when the list is issued, so the lane runs the
 /// waiting work after the work that writes its value, as the console's GPU does. Not with
 /// `VICTORY_FENCE_SERIALIZE` (which does the writes at completion and never holds).
+#[inline]
 pub(crate) fn value_wait_hold() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
         let on = !std::env::var("VICTORY_VALUE_WAIT_HOLD").is_ok_and(|v| v.trim() == "0") && !crate::fence_serial::on();
         if !on {
             tracing::warn!("VICTORY_VALUE_WAIT_HOLD=0: in-list value waits order nothing; queues run in call order");
         }
+        ON.store(if on { 2 } else { 1 }, Relaxed);
         on
-    })
+    }
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
+    }
 }
 
 /// The xqueue fence that stands for the label at `address` (bit 63 set; bit 62 for a 32-bit one).

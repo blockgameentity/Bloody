@@ -265,7 +265,6 @@ pub(crate) fn begin() -> Call {
             l.last.set(Some(t));
             CallState::Sampled(t)
         } else {
-            l.last.set(None);
             CallState::Unsampled
         }
     });

@@ -21,24 +21,34 @@
 //! What no longer happens is the stamp of a table no recorded command reads. Every table a live
 //! dispatch can name has been stamped before the dispatch is recorded (tests: `owed_tests`).
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 use super::store::{ListRoots, Root, SLOTS, with_list};
 
 /// Test hook: 0 = the switch decides, 1 = on, 2 = off.
 #[cfg(test)]
-pub(crate) static FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub(crate) static FORCE: AtomicU8 = AtomicU8::new(0);
 
+#[inline]
 pub(super) fn enabled() -> bool {
     #[cfg(test)]
-    match FORCE.load(std::sync::atomic::Ordering::Relaxed) {
+    match FORCE.load(Relaxed) {
         1 => return true,
         2 => return false,
         _ => {}
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_OWED_TABLES").is_none_or(|v| v != "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = std::env::var_os("VICTORY_OWED_TABLES").is_none_or(|v| v != "0");
+        ON.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
+    }
 }
 
 /// The table stamp of the shared path, behind one name (tests count it).

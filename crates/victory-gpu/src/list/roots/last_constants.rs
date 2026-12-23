@@ -17,9 +17,21 @@ use smallvec::SmallVec;
 use super::store::{ConstantList, ConstantSlot, ConstantSnapshot, snapshot_constants, Root, SLOTS};
 
 /// Whether the sharded view is on (`VICTORY_LAST_CONSTANTS_SHARDED=0` is the old shared table).
+#[inline]
 pub(super) fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAST_CONSTANTS_SHARDED").is_none_or(|v| v != "0"))
+    use std::sync::atomic::AtomicU8;
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = std::env::var_os("VICTORY_LAST_CONSTANTS_SHARDED").is_none_or(|v| v != "0");
+        ON.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
+    }
 }
 
 struct Entry {
@@ -69,8 +81,11 @@ impl Registry {
         t
     }
 
-    /// Upserts `slot`'s constants at `w` in `table` (the calling thread's).
-    pub(super) fn set(&self, table: &Table, w: usize, slot: u8, value: &ConstantSlot) {
+    /// Upserts `slot`'s constants at `w` in `table` (the calling thread's), copying only active
+    /// words and skipping the write when the value is unchanged.
+    pub(super) fn set_slice(&self, table: &Table, w: usize, slot: u8, words: &[u32]) {
+        let len = words.len().min(super::store::MAX_CONSTANTS);
+        let len_u8 = len as u8;
         let mut t = table.0.lock();
         // Never behind this table's own latest stamp, so one thread's sequence reads back exactly.
         let at = self.next_stamp().max(t.last + 1);
@@ -79,10 +94,28 @@ impl Registry {
         match list.iter_mut().find(|e| e.slot == slot) {
             Some(e) => {
                 e.at = at;
-                e.value = *value;
+                let old_len = usize::from(e.value.1).min(super::store::MAX_CONSTANTS);
+                if old_len == len && e.value.0[..len] == words[..len] {
+                    return;
+                }
+                e.value.0[..len].copy_from_slice(&words[..len]);
+                if len < old_len {
+                    e.value.0[len..old_len].fill(0);
+                }
+                e.value.1 = len_u8;
             }
-            None => list.push(Entry { slot, first: at, at, value: *value }),
+            None => {
+                let mut value = ([0u32; super::store::MAX_CONSTANTS], len_u8);
+                value.0[..len].copy_from_slice(&words[..len]);
+                list.push(Entry { slot, first: at, at, value });
+            }
         }
+    }
+
+    /// Upserts `slot`'s constants at `w` in `table` (the calling thread's).
+    pub(super) fn set(&self, table: &Table, w: usize, slot: u8, value: &ConstantSlot) {
+        let len = usize::from(value.1).min(super::store::MAX_CONSTANTS);
+        self.set_slice(table, w, slot, &value.0[..len]);
     }
 
     /// The last-set constants at `w` that `roots` still names as constants (see `store::last_constants`).
@@ -114,6 +147,11 @@ thread_local! {
     static MINE: Arc<Table> = REGISTRY.new_table();
 }
 
+pub(super) fn set_slice(w: usize, slot: u8, words: &[u32]) {
+    MINE.with(|t| REGISTRY.set_slice(t, w, slot, words));
+}
+
+#[allow(dead_code)]
 pub(super) fn set(w: usize, slot: u8, value: &ConstantSlot) {
     MINE.with(|t| REGISTRY.set(t, w, slot, value));
 }

@@ -66,7 +66,7 @@ pub(super) fn device_words_addrs(
     } else {
         consts
             .iter()
-            .map(|&(_, _, len)| usize::from(len).min(MAX_CONSTANTS).div_ceil(2) + 1)
+            .map(|(_, words)| words.len().min(MAX_CONSTANTS).div_ceil(2) + 1)
             .sum()
     };
     let mut words: SmallVec<[(u32, u64); 16]> =
@@ -105,7 +105,9 @@ fn finish(
     consts: &ConstantSnapshot,
     precomputed_heap: Option<Option<(u32, u64)>>,
 ) -> (SmallVec<[(u32, u64); 16]>, u64) {
-    pack_constants(consts, &mut words);
+    if !consts.is_empty() {
+        pack_constants(consts, &mut words);
+    }
     let heap = precomputed_heap.unwrap_or_else(super::super::heap_roots::word);
     let heap_dev = heap.map_or(0, |(_, dev)| dev);
     if let Some(h) = heap {
@@ -123,8 +125,8 @@ fn finish(
 /// parameter slice and writes each slot's starting `u64` index at `block[slot]`.
 fn pack_constants(consts: &ConstantSnapshot, out: &mut SmallVec<[(u32, u64); 16]>) {
     let mut cursor = CONSTANTS_BASE_SLOT;
-    for &(slot, ref words, len) in consts {
-        let len = usize::from(len).min(MAX_CONSTANTS);
+    for (slot, words) in consts.iter() {
+        let len = words.len().min(MAX_CONSTANTS);
         let pairs = (len as u32).div_ceil(2);
         if pairs == 0 || cursor + pairs > SLICE_U64_SLOTS {
             continue;

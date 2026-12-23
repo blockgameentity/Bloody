@@ -86,17 +86,29 @@ pub(super) extern "win64" fn draw(
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_DRAW);
     count_draw();
     // `VICTORY_SKIP_DRAW=d3` drops non-indexed draws of 3 vertices.
+    static HAS_SKIP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     static SKIP: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
-    let skip = SKIP.get_or_init(|| {
-        std::env::var("VICTORY_SKIP_DRAW")
-            .map(|v| {
-                v.split(',')
-                    .filter_map(|n| n.trim().strip_prefix('d')?.parse().ok())
-                    .collect()
-            })
-            .unwrap_or_default()
-    });
-    if skip.contains(&vertices) {
+    #[cold]
+    fn init_skip() -> bool {
+        let list = SKIP.get_or_init(|| {
+            std::env::var("VICTORY_SKIP_DRAW")
+                .map(|v| {
+                    v.split(',')
+                        .filter_map(|n| n.trim().strip_prefix('d')?.parse().ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        let non_empty = !list.is_empty();
+        HAS_SKIP.store(if non_empty { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        non_empty
+    }
+    let has_skip = match HAS_SKIP.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_skip(),
+    };
+    if has_skip && SKIP.get().is_some_and(|s| s.contains(&vertices)) {
         return;
     }
     record_call::draw(this, vertices, instances, first, first_instance);
@@ -126,13 +138,25 @@ pub(super) extern "win64" fn draw_indexed(
     }
     // Bisect probe: `VICTORY_SKIP_DRAW=774,870` drops indexed draws of those
     // index counts, to learn which draw paints which part of a picture.
+    static HAS_SKIP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     static SKIP: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
-    let skip = SKIP.get_or_init(|| {
-        std::env::var("VICTORY_SKIP_DRAW")
-            .map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect())
-            .unwrap_or_default()
-    });
-    if skip.contains(&indices) {
+    #[cold]
+    fn init_skip() -> bool {
+        let list = SKIP.get_or_init(|| {
+            std::env::var("VICTORY_SKIP_DRAW")
+                .map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect())
+                .unwrap_or_default()
+        });
+        let non_empty = !list.is_empty();
+        HAS_SKIP.store(if non_empty { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        non_empty
+    }
+    let has_skip = match HAS_SKIP.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_skip(),
+    };
+    if has_skip && SKIP.get().is_some_and(|s| s.contains(&indices)) {
         return;
     }
     record_call::draw_indexed(this, indices, instances, first, base, first_instance);
@@ -189,26 +213,28 @@ pub(super) extern "win64" fn blend_factor(this: This, factor: *const [f32; 4]) {
     if !changed {
         return;
     }
-    let state = crate::pipeline::dynamic::delta(this);
-    if !state.is_empty()
-        && let Some(mut list) = super::vulkan(this)
-    {
-        list.stream_mut().extend(state);
+    if let Some(mut list) = super::vulkan(this) {
+        crate::pipeline::dynamic::delta_into(this, list.stream_mut());
     }
+}
+/// Flushes dirty root arguments for `this` (`compute` or graphics) once before
+/// a draw, dispatch, or indirect execution, returning the descriptor-set bind
+/// command (if any) so callers can emit it under the same stream lock.
+pub(super) fn flush_roots_cmd(this: This, compute: bool) -> Option<victory_vulkan::stream::Command> {
+    let offset = super::roots::flush_if_dirty(this, compute)?;
+    let bind = if compute {
+        crate::pipeline::compute::sets_command(offset)
+    } else {
+        crate::pipeline::vulkan::sets_command_at(offset)
+    };
+    super::ei_phase::mark(super::ei_phase::Phase::FlushBind);
+    bind
 }
 /// Flushes dirty root arguments for `this` (`compute` or graphics) once before
 /// a draw, dispatch, or indirect execution, avoiding per-slot publishes.
 pub(super) fn flush_roots(this: This, compute: bool) {
-    if let Some(offset) = super::roots::flush_if_dirty(this, compute) {
-        let bind = if compute {
-            crate::pipeline::compute::sets_command(offset)
-        } else {
-            crate::pipeline::vulkan::sets_command_at(offset)
-        };
-        if let Some(bind) = bind {
-            super::record(this, bind);
-        }
-        super::ei_phase::mark(super::ei_phase::Phase::FlushBind);
+    if let Some(bind) = flush_roots_cmd(this, compute) {
+        super::record(this, bind);
     }
 }
 
@@ -628,18 +654,18 @@ pub(super) extern "win64" fn topology(this: This, topology: u32) {
             let offset = super::roots::ensure_published(this, false);
             let sets = crate::pipeline::vulkan::sets_command_at(offset);
             if let Some(mut list) = super::vulkan(this) {
-                list.stream_mut().push(command);
+                let stream = list.stream_mut();
+                stream.push(command);
                 if let Some(sets) = sets {
-                    list.stream_mut().push(sets);
+                    stream.push(sets);
                 }
+                crate::pipeline::dynamic::delta_into(this, stream);
             }
+            return;
         }
     }
-    let state = crate::pipeline::dynamic::delta(this);
-    if !state.is_empty()
-        && let Some(mut list) = super::vulkan(this)
-    {
-        list.stream_mut().extend(state);
+    if let Some(mut list) = super::vulkan(this) {
+        crate::pipeline::dynamic::delta_into(this, list.stream_mut());
     }
 }
 pub(super) use super::views::{index_buffer, vertex_buffers};
@@ -669,9 +695,21 @@ pub(super) extern "win64" fn viewports(this: This, count: u32, views: *const [f3
 }
 
 /// `VICTORY_SCISSOR_TEST=full`: the title's scissors are not applied.
+#[inline]
 fn scissor_test_full() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_SCISSOR_TEST").as_deref() == Ok("full"))
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = std::env::var("VICTORY_SCISSOR_TEST").as_deref() == Ok("full");
+        ON.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
+    }
 }
 
 /// `RSSetScissorRects`: the title's first scissor (it was ignored here).

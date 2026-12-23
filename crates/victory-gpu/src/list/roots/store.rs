@@ -32,7 +32,52 @@ pub(super) const MAX_CONSTANTS: usize = 64;
 
 pub(super) type ConstantSlot = ([u32; MAX_CONSTANTS], u8);
 pub(super) type ConstantList = SmallVec<[(u8, ConstantSlot); 2]>;
-pub(super) type ConstantSnapshot = SmallVec<[(u32, [u32; MAX_CONSTANTS], u8); 4]>;
+/// Compact snapshot of active inline 32-bit root constants (only active words are copied).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ConstantSnapshot {
+    /// `(root_slot, start_in_words, len)`.
+    slots: SmallVec<[(u32, u16, u8); 4]>,
+    words: SmallVec<[u32; 16]>,
+}
+
+impl ConstantSnapshot {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, slot: u32, words: &[u32]) {
+        let len = words.len().min(MAX_CONSTANTS);
+        if len == 0 {
+            return;
+        }
+        let start = self.words.len() as u16;
+        self.words.extend_from_slice(&words[..len]);
+        self.slots.push((slot, start, len as u8));
+    }
+
+    #[inline]
+    pub(super) fn iter(&self) -> impl Iterator<Item = (u32, &[u32])> {
+        self.slots.iter().map(|&(slot, start, len)| {
+            let s = usize::from(start);
+            (slot, &self.words[s..s + usize::from(len)])
+        })
+    }
+
+    #[inline]
+    pub(super) fn find(&self, target: u32) -> Option<&[u32]> {
+        self.slots.iter().find(|&&(slot, _, _)| slot == target).map(|&(_, start, len)| {
+            let s = usize::from(start);
+            &self.words[s..s + usize::from(len)]
+        })
+    }
+}
 
 /// What a root argument is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,8 +222,18 @@ const CONSTANTS: u8 = 2;
 /// Whether the per-thread seqlock `last` table is enabled (`VICTORY_LAST_ROOTS_SHARDED=0` = global `LAST`).
 #[inline]
 fn last_sharded_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAST_ROOTS_SHARDED").is_none_or(|v| v != "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = std::env::var_os("VICTORY_LAST_ROOTS_SHARDED").is_none_or(|v| v != "0");
+        ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
+    }
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
+    }
 }
 
 #[repr(align(128))]
@@ -411,20 +466,35 @@ pub(super) fn last(w: usize) -> [Root; SLOTS] {
     })
 }
 
-/// Upserts `slot`'s constants into the last-set view.
-pub(super) fn set_last_constants(w: usize, slot: u8, value: &ConstantSlot) {
+/// Upserts `slot`'s active constant words into the last-set view.
+pub(super) fn set_last_constants_slice(w: usize, slot: u8, words: &[u32]) {
     if super::last_constants::enabled() {
-        return super::last_constants::set(w, slot, value);
+        return super::last_constants::set_slice(w, slot, words);
     }
+    let len = words.len().min(MAX_CONSTANTS);
     let mut all = LAST_CONSTANTS.lock();
     let list = &mut all.get_or_insert_with(Default::default)[w];
     if let Some((_, existing)) = list.iter_mut().find(|(s, _)| *s == slot) {
-        if *existing != *value {
-            *existing = *value;
+        let old_len = usize::from(existing.1).min(MAX_CONSTANTS);
+        if old_len != len || existing.0[..len] != words[..len] {
+            existing.0[..len].copy_from_slice(&words[..len]);
+            if len < old_len {
+                existing.0[len..old_len].fill(0);
+            }
+            existing.1 = len as u8;
         }
     } else {
-        list.push((slot, *value));
+        let mut value = ([0u32; MAX_CONSTANTS], len as u8);
+        value.0[..len].copy_from_slice(&words[..len]);
+        list.push((slot, value));
     }
+}
+
+/// Upserts `slot`'s constants into the last-set view.
+#[allow(dead_code)]
+pub(super) fn set_last_constants(w: usize, slot: u8, value: &ConstantSlot) {
+    let len = usize::from(value.1).min(MAX_CONSTANTS);
+    set_last_constants_slice(w, slot, &value.0[..len]);
 }
 
 /// The last-set view's constants at `w` that `roots` still names as constants.
@@ -469,9 +539,10 @@ pub(super) fn collect_roots(roots: &[Root; SLOTS]) -> SmallVec<[(u32, u64); 16]>
 /// The constants of `consts` whose slot `roots` names as constants, in their order.
 pub(super) fn snapshot_constants(consts: &ConstantList, roots: &[Root; SLOTS]) -> ConstantSnapshot {
     let mut out = ConstantSnapshot::new();
-    for &(slot, (words, len)) in consts {
+    for &(slot, ref slot_buf) in consts {
+        let len = usize::from(slot_buf.1).min(MAX_CONSTANTS);
         if roots[usize::from(slot)] == Root::Constants && len > 0 {
-            out.push((u32::from(slot), words, len));
+            out.push(u32::from(slot), &slot_buf.0[..len]);
         }
     }
     out

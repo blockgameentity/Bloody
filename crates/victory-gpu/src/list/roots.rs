@@ -63,11 +63,11 @@ fn exclude_table_if_needed(address: u64) {
     const TABLE_BYTES: u64 = 8192;
     let pages = crate::phys::vram_tiles::host_pages(address, TABLE_BYTES);
     thread_local! {
-        static FAST: std::cell::Cell<[(u64, u64); 4]> =
-            const { std::cell::Cell::new([(u64::MAX, u64::MAX); 4]) };
+        static FAST: std::cell::RefCell<[(u64, u64); 4]> =
+            const { std::cell::RefCell::new([(u64::MAX, u64::MAX); 4]) };
         static SEEN: std::cell::RefCell<rustc_hash::FxHashSet<(u64, u64)>> = Default::default();
     }
-    if FAST.with(|f| f.get().contains(&pages)) {
+    if FAST.with(|f| f.borrow().contains(&pages)) {
         return;
     }
     let fresh = SEEN.with(|s| {
@@ -78,10 +78,9 @@ fn exclude_table_if_needed(address: u64) {
         s.insert(pages)
     });
     FAST.with(|f| {
-        let mut a = f.get();
+        let mut a = f.borrow_mut();
         a.rotate_right(1);
         a[0] = pages;
-        f.set(a);
     });
     if fresh {
         crate::phys::vram_tiles::exclude_host_range(address, TABLE_BYTES);
@@ -181,7 +180,7 @@ pub(crate) fn set_constants_for(
     let id = list as usize;
     let w = which(compute);
     let slot_u8 = slot as u8;
-    let updated = with_list(id, |lists| {
+    let updated: smallvec::SmallVec<[u32; 16]> = with_list(id, |lists| {
         let entry = lists.entry(id).or_default();
         let was_const = entry.roots[w][at] == Root::Constants;
         if !was_const {
@@ -225,10 +224,11 @@ pub(crate) fn set_constants_for(
         if changed {
             entry.dirty[w] = true;
         }
-        *slot_buf
+        let len = usize::from(slot_buf.1).min(MAX_CONSTANTS);
+        smallvec::SmallVec::from_slice(&slot_buf.0[..len])
     });
     store::set_last(w, at, Root::Constants);
-    store::set_last_constants(w, slot_u8, &updated);
+    store::set_last_constants_slice(w, slot_u8, &updated);
 }
 
 /// Invalidates cached stamped root tables for `list` (called on barriers,
@@ -646,9 +646,7 @@ fn write_and_record(
         // lap earlier (b16: CS_GenerateMaterialMasks "slot 110 = BC4 8x4" was another table's slot).
         if crate::frame_dump::active() && let Some(roots) = roots {
             crate::frame_dump::record_root_tables(at, frame_dump_tables(roots, consts));
-            let slot1 = consts.iter().find(|(slot, _, _)| *slot == 1)
-                .map(|(_, words, len)| &words[..usize::from(*len).min(words.len())]);
-            crate::frame_dump::dispatches::record_constants(at, slot1);
+            crate::frame_dump::dispatches::record_constants(at, consts.find(1));
         }
         at
     } else if let Some(roots) = roots {
@@ -694,9 +692,9 @@ fn frame_dump_tables(roots: &[Root; SLOTS], consts: &ConstantSnapshot) -> [u64; 
     let r2_val = match roots[2] {
         Root::Address(a) => a,
         Root::Constants => consts
-            .iter()
-            .find(|(slot, _, _)| *slot == 2)
-            .map_or(0, |(_, w, _)| u64::from(w[0]) | (u64::from(w[1]) << 32)),
+            .find(2)
+            .filter(|w| w.len() >= 2)
+            .map_or(0, |w| u64::from(w[0]) | (u64::from(w[1]) << 32)),
         Root::None => 0,
     };
     [
@@ -739,7 +737,7 @@ fn publish_graphics_words(
     let at = victory_vulkan::pipeline::write_parameters(words);
     if crate::frame_dump::active() {
         crate::frame_dump::record_root_tables(at, frame_dump_tables(roots, consts));
-        if let Some((_, cwords, _)) = consts.iter().find(|(slot, _, _)| *slot == 4) {
+        if let Some(cwords) = consts.find(4) && cwords.len() >= 2 {
             crate::frame_dump::record_root_constants_slot4(at, [cwords[0], cwords[1]]);
         } else if let Root::Address(addr) = roots[4] {
             crate::frame_dump::record_root_address_slot4(at, addr);

@@ -152,11 +152,9 @@ fn append_at_opening(
         super::unbound::note("pass_open", draw, shaders, false);
     }
     let waiting = matches!(opening, Command::BeginTarget { .. });
-    let block = match opening {
-        Command::BeginTarget { color, depth, .. } => {
-            super::dynamic::block_in(draw, color.len(), depth.is_some())
-        }
-        _ => super::dynamic::block(draw),
+    let target_shape = match opening {
+        Command::BeginTarget { color, depth, .. } => Some((color.len(), depth.is_some())),
+        _ => None,
     };
     // P1 (`VICTORY_DESC_HEAP=1`): the title's descriptor heap, bound once per
     // pass. Vulkan's heap binding is command-buffer state like a pipeline, so
@@ -187,8 +185,13 @@ fn append_at_opening(
     // The dynamic state the pipeline leaves to the list, for *this* pass:
     // topology, vertex input, blend, depth and stencil. The whole block, not
     // a change: whatever the stream set before is not this pass's to assume.
-    if let Some(block) = block {
-        out.extend(block.iter().cloned().map(Command::Dynamic));
+    match target_shape {
+        Some((colors, has_depth)) => {
+            super::dynamic::push_block_in(draw, colors, has_depth, out);
+        }
+        None => {
+            super::dynamic::push_block(draw, out);
+        }
     }
     // Without the vertex and index binds the list that draws is
     // `VUID-vkCmdDraw-None-04007`.
