@@ -2,13 +2,16 @@
 //! relink of a linked one, and the counters and frame-dump entry every made
 //! pipeline gets.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use arc_swap::ArcSwapOption;
 use parking_lot::{Condvar, Mutex};
 use victory_vulkan::pipeline::Pipeline;
+use victory_vulkan::stream::Command;
 
 use super::super::Shader;
+use super::super::cold_evict::{STATE_EMPTY, STATE_EVICTING, STATE_READY, STATE_REFUSED};
 use super::{COUNTS, MADE_US, layout_with_sets};
 
 /// A pipeline's place in [`MADE`]: what it came to, and whether a worker has
@@ -16,8 +19,18 @@ use super::{COUNTS, MADE_US, layout_with_sets};
 #[derive(Default)]
 pub(super) struct Slot {
     pub(super) ready: Mutex<Option<Box<super::prelink::Ready>>>,
-    pub(super) cell: OnceLock<Option<Arc<Pipeline>>>,
-    pub(super) started: std::sync::atomic::AtomicBool,
+    state: AtomicU8,
+    live: ArcSwapOption<Pipeline>,
+    /// Sync-mode (`VICTORY_ASYNC_PIPELINES=0`) serialization lock.
+    init_lock: OnceLock<Mutex<()>>,
+    /// Last frame (and monotonic ms) this pipeline was bound or created.
+    last_used_frame: AtomicU64,
+    last_used_ms: AtomicU64,
+    /// `true` when created from the binary pipeline store (fast reloadable).
+    store_backed: AtomicBool,
+    /// `true` after cold eviction until reloaded (`pipeline.cold_reloaded`).
+    evicted: AtomicBool,
+    pub(super) started: AtomicBool,
     /// Weighted count of binds that found this pipeline not made
     /// (`async_queue::note_blocked`): what its compile job is scored by.
     pub(super) blocked: Arc<AtomicU64>,
@@ -25,9 +38,9 @@ pub(super) struct Slot {
     finished: Condvar,
     /// A submission already waited [`wait_limit`] for this compile and it
     /// was not done: later submissions do not wait for it again.
-    gave_up: std::sync::atomic::AtomicBool,
+    gave_up: AtomicBool,
     /// A fast-linked pipeline's optimised relink (`super::super::linked::relinks`),
-    /// bound instead once it is made. The fast one stays in `cell`: lists
+    /// bound instead once it is made. The fast one stays in `live`: lists
     /// already recorded name it.
     better: OnceLock<Arc<Pipeline>>,
     /// Builds refused with `VK_ERROR_UNKNOWN` and asked again
@@ -36,9 +49,9 @@ pub(super) struct Slot {
     /// No new build before this ([`now_ms`]); 0 = none waiting.
     retry_at_ms: AtomicU64,
     /// A worker is on this compile now (not merely queued behind others).
-    running: std::sync::atomic::AtomicBool,
+    running: AtomicBool,
     /// A submission found it queued and did not wait ([`Slot::wait_for_mode`]).
-    skipped_queued: std::sync::atomic::AtomicBool,
+    skipped_queued: AtomicBool,
 }
 
 /// Milliseconds since the first call, plus one (0 stays "never").
@@ -48,9 +61,157 @@ fn now_ms() -> u64 {
 }
 
 impl Slot {
-    /// The pipeline a bind gets now, `None` while there is none or it was refused.
-    pub(super) fn current(&self) -> Option<&Arc<Pipeline>> {
-        self.better.get().or_else(|| self.cell.get()?.as_ref())
+    #[inline]
+    pub(super) fn is_finished(&self) -> bool {
+        matches!(self.state.load(Ordering::Acquire), STATE_READY | STATE_REFUSED)
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        !self.is_finished()
+    }
+
+    #[inline]
+    pub(super) fn is_ready(&self) -> bool {
+        self.better.get().is_some() || self.state.load(Ordering::Acquire) == STATE_READY
+    }
+
+    #[inline]
+    pub(super) fn is_refused(&self) -> bool {
+        self.state.load(Ordering::Acquire) == STATE_REFUSED
+    }
+
+    #[inline]
+    fn touch_frame(&self) {
+        let now = crate::frame::current();
+        if self.last_used_frame.load(Ordering::Relaxed) != now {
+            self.last_used_frame.store(now, Ordering::Relaxed);
+            self.last_used_ms.store(super::super::cold_evict::now_ms(), Ordering::Relaxed);
+            super::super::cold_evict::maybe_sweep(now);
+        }
+    }
+
+    /// The bind command if the slot is finished (`Some(None)` = refused), or `None`
+    /// while unbuilt or racing with cold eviction.
+    #[inline]
+    pub(super) fn ready_command(&self) -> Option<Option<Command>> {
+        if let Some(better) = self.better.get() {
+            self.touch_frame();
+            return Some(Some(better.bind_command()));
+        }
+        match self.state.load(Ordering::Acquire) {
+            STATE_READY => self.bind_command().map(Some),
+            STATE_REFUSED => Some(None),
+            _ => None,
+        }
+    }
+
+    /// The bind command for the current live pipeline (preferring an optimised relink).
+    #[inline]
+    pub(super) fn bind_command(&self) -> Option<Command> {
+        if let Some(better) = self.better.get() {
+            self.touch_frame();
+            return Some(better.bind_command());
+        }
+        if self.state.load(Ordering::Acquire) != STATE_READY {
+            return None;
+        }
+        let guard = self.live.load();
+        let pipeline = guard.as_ref()?;
+        self.touch_frame();
+        Some(pipeline.bind_command())
+    }
+
+    /// Publishes a finished build result into the slot.
+    pub(super) fn set_result(&self, made: Option<Arc<Pipeline>>, store_backed: bool) {
+        match made {
+            Some(pipeline) => {
+                self.store_backed.store(store_backed, Ordering::Release);
+                self.last_used_frame.store(crate::frame::current(), Ordering::Release);
+                self.last_used_ms.store(super::super::cold_evict::now_ms(), Ordering::Release);
+                self.live.store(Some(pipeline));
+                self.state.store(STATE_READY, Ordering::Release);
+                if self.evicted.swap(false, Ordering::AcqRel) {
+                    super::super::cold_evict::note_reloaded();
+                }
+            }
+            None => {
+                self.store_backed.store(false, Ordering::Release);
+                self.live.store(None);
+                self.state.store(STATE_REFUSED, Ordering::Release);
+            }
+        }
+    }
+
+    /// Records a refusal only if the slot is not already finished (unwind guard).
+    pub(super) fn set_refused_if_empty(&self) -> bool {
+        let ok = self
+            .state
+            .compare_exchange(STATE_EMPTY, STATE_REFUSED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        if ok {
+            self.store_backed.store(false, Ordering::Release);
+            self.live.store(None);
+        }
+        ok
+    }
+
+    /// Sync-mode (`VICTORY_ASYNC_PIPELINES=0`) initializer.
+    pub(super) fn get_or_init_command(
+        &self,
+        init: impl FnOnce() -> (Option<Arc<Pipeline>>, bool),
+    ) -> Option<Command> {
+        if self.is_finished() {
+            return self.bind_command();
+        }
+        let _guard = self.init_lock.get_or_init(|| Mutex::new(())).lock();
+        if self.is_finished() {
+            return self.bind_command();
+        }
+        let (made, store_backed) = init();
+        self.set_result(made, store_backed);
+        self.bind_command()
+    }
+
+    /// Cold-evicts this graphics pipeline if it is binary-store-backed, has no
+    /// optimised relink, and has been unbound for at least `max_idle_frames`
+    /// and `min_idle_ms`.
+    pub(super) fn evict_if_cold(
+        &self,
+        now_frame: u64,
+        max_idle_frames: u64,
+        now_ms: u64,
+        min_idle_ms: u64,
+    ) -> Option<Arc<Pipeline>> {
+        if !self.store_backed.load(Ordering::Acquire) || self.better.get().is_some() {
+            return None;
+        }
+        let last_frame = self.last_used_frame.load(Ordering::Acquire);
+        let last_ms = self.last_used_ms.load(Ordering::Acquire);
+        if !super::super::cold_evict::is_cold(now_frame, last_frame, max_idle_frames, now_ms, last_ms, min_idle_ms) {
+            return None;
+        }
+        self.state
+            .compare_exchange(STATE_READY, STATE_EVICTING, Ordering::AcqRel, Ordering::Relaxed)
+            .ok()?;
+        let last_frame = self.last_used_frame.load(Ordering::Acquire);
+        let last_ms = self.last_used_ms.load(Ordering::Acquire);
+        if !super::super::cold_evict::is_cold(now_frame, last_frame, max_idle_frames, now_ms, last_ms, min_idle_ms) {
+            self.state.store(STATE_READY, Ordering::Release);
+            return None;
+        }
+        let Some(old) = self.live.swap(None) else {
+            self.state.store(STATE_EMPTY, Ordering::Release);
+            return None;
+        };
+        self.gave_up.store(false, Ordering::Release);
+        self.running.store(false, Ordering::Release);
+        self.skipped_queued.store(false, Ordering::Release);
+        *self.done.lock() = false;
+        self.evicted.store(true, Ordering::Release);
+        self.started.store(false, Ordering::Release);
+        self.state.store(STATE_EMPTY, Ordering::Release);
+        Some(old)
     }
 
     /// Claims the compile for the caller: `true` once per build, and never
@@ -247,8 +408,10 @@ fn wait_limit() -> std::time::Duration {
 
 /// `made`'s pipeline, with its optimised relink started on a worker when it
 /// was linked from libraries and relinks are on.
-pub(super) fn settle(slot: &Arc<Slot>, topology: u32, made: Option<Built>) -> Option<Arc<Pipeline>> {
-    let (pipeline, linked) = made?;
+pub(super) fn settle(slot: &Arc<Slot>, topology: u32, made: Option<Built>) -> (Option<Arc<Pipeline>>, bool) {
+    let Some((pipeline, linked, store_backed)) = made else {
+        return (None, false);
+    };
     if let Some(mut linked) = linked.filter(|_| super::super::linked::relinks()) {
         let slot = Arc::clone(slot);
         let fast = Arc::clone(&pipeline);
@@ -275,11 +438,12 @@ pub(super) fn settle(slot: &Arc<Slot>, topology: u32, made: Option<Built>) -> Op
             }
         }));
     }
-    Some(pipeline)
+    (Some(pipeline), store_backed)
 }
 
-/// What [`make`] made: the pipeline, and the parts it was linked from when it was.
-pub(super) type Built = (Arc<Pipeline>, Option<super::super::linked::Linked>);
+/// What [`make`] made: the pipeline, the parts it was linked from when it was,
+/// and whether its backing binary came from the binary store.
+pub(super) type Built = (Arc<Pipeline>, Option<super::super::linked::Linked>, bool);
 
 #[cfg(test)]
 mod tests {
@@ -504,7 +668,7 @@ pub(super) fn made_ok(
 pub(crate) fn stranded() -> (usize, usize) {
     let Some(map) = super::MADE.get() else { return (0, 0) };
     let slots: Vec<Arc<Slot>> = map.lock().values().cloned().collect();
-    let open = slots.iter().filter(|s| s.started.load(Ordering::Acquire) && s.cell.get().is_none());
+    let open = slots.iter().filter(|s| s.started.load(Ordering::Acquire) && s.is_empty());
     open.fold((0, 0), |(run, fin), s| {
         if *s.done.lock() { (run, fin + 1) } else { (run + 1, fin) }
     })

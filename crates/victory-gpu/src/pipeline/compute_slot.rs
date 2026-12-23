@@ -1,16 +1,29 @@
 //! A compute pipeline's slot, and what the bind facts (`pipeline::bind_facts`) keep of it.
 
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use arc_swap::ArcSwapOption;
+use parking_lot::Mutex;
 use victory_vulkan::pipeline::Pipeline;
 use victory_vulkan::stream::Command;
 
+use super::super::cold_evict::{STATE_EMPTY, STATE_EVICTING, STATE_READY, STATE_REFUSED};
 use super::{Shader, compute_inline};
 
 #[derive(Default)]
 pub(super) struct Slot {
-    pub(super) cell: OnceLock<Option<Arc<Pipeline>>>,
+    state: AtomicU8,
+    live: ArcSwapOption<Pipeline>,
+    /// Sync-mode (`VICTORY_ASYNC_PIPELINES=0`) serialization lock.
+    init_lock: OnceLock<Mutex<()>>,
+    /// Last frame (and monotonic ms) this pipeline was bound or created.
+    last_used_frame: AtomicU64,
+    last_used_ms: AtomicU64,
+    /// `true` when created as a binary-store hit (guaranteed reloadable in <1 ms).
+    store_backed: AtomicBool,
+    /// `true` after cold eviction until reloaded (drives `pipeline.cold_reloaded`).
+    evicted: AtomicBool,
     /// A worker has been started for it (`super::async_make`).
     pub(super) started: AtomicBool,
     /// How many times a draw/dispatch asked for this pipeline while uncompiled.
@@ -28,10 +41,125 @@ pub(super) struct Slot {
 }
 
 impl Slot {
+    #[inline]
+    pub(super) fn is_finished(&self) -> bool {
+        matches!(self.state.load(Ordering::Acquire), STATE_READY | STATE_REFUSED)
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        !self.is_finished()
+    }
+
+    #[inline]
+    fn touch_frame(&self) {
+        let now = crate::frame::current();
+        if self.last_used_frame.load(Ordering::Relaxed) != now {
+            self.last_used_frame.store(now, Ordering::Relaxed);
+            self.last_used_ms.store(super::super::cold_evict::now_ms(), Ordering::Relaxed);
+            super::super::cold_evict::maybe_sweep(now);
+        }
+    }
+
+    /// Publishes a finished build result into the slot.
+    pub(super) fn set_result(&self, made: Option<Arc<Pipeline>>, store_backed: bool) {
+        match made {
+            Some(pipeline) => {
+                self.store_backed.store(store_backed, Ordering::Release);
+                self.last_used_frame.store(crate::frame::current(), Ordering::Release);
+                self.last_used_ms.store(super::super::cold_evict::now_ms(), Ordering::Release);
+                self.live.store(Some(pipeline));
+                self.state.store(STATE_READY, Ordering::Release);
+                if self.evicted.swap(false, Ordering::AcqRel) {
+                    super::super::cold_evict::note_reloaded();
+                }
+            }
+            None => {
+                self.store_backed.store(false, Ordering::Release);
+                self.live.store(None);
+                self.state.store(STATE_REFUSED, Ordering::Release);
+            }
+        }
+    }
+
+    /// Records a refusal only if the slot is not already finished (unwind guard).
+    pub(super) fn set_refused_if_empty(&self) -> bool {
+        let ok = self
+            .state
+            .compare_exchange(STATE_EMPTY, STATE_REFUSED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        if ok {
+            self.store_backed.store(false, Ordering::Release);
+            self.live.store(None);
+        }
+        ok
+    }
+
+    /// Sync-mode (`VICTORY_ASYNC_PIPELINES=0`) initializer.
+    pub(super) fn get_or_init_command(
+        &self,
+        init: impl FnOnce() -> (Option<Arc<Pipeline>>, bool),
+    ) -> Option<Command> {
+        if self.is_finished() {
+            return self.command();
+        }
+        let _guard = self.init_lock.get_or_init(|| Mutex::new(())).lock();
+        if self.is_finished() {
+            return self.command();
+        }
+        let (made, store_backed) = init();
+        self.set_result(made, store_backed);
+        self.command()
+    }
+
+    /// Evicts this compute pipeline to the deferred retire queue if it is
+    /// binary-store-backed, has no active A/B test, and has been idle for at
+    /// least `max_idle_frames` and `min_idle_ms`.
+    pub(super) fn evict_if_cold(
+        &self,
+        now_frame: u64,
+        max_idle_frames: u64,
+        now_ms: u64,
+        min_idle_ms: u64,
+    ) -> Option<Arc<Pipeline>> {
+        if !self.store_backed.load(Ordering::Acquire) || self.ab.get().is_some() {
+            return None;
+        }
+        let last_frame = self.last_used_frame.load(Ordering::Acquire);
+        let last_ms = self.last_used_ms.load(Ordering::Acquire);
+        if !super::super::cold_evict::is_cold(now_frame, last_frame, max_idle_frames, now_ms, last_ms, min_idle_ms) {
+            return None;
+        }
+        self.state
+            .compare_exchange(STATE_READY, STATE_EVICTING, Ordering::AcqRel, Ordering::Relaxed)
+            .ok()?;
+        // Re-check after transition in case a bind updated `last_used_frame` concurrently.
+        let last_frame = self.last_used_frame.load(Ordering::Acquire);
+        let last_ms = self.last_used_ms.load(Ordering::Acquire);
+        if !super::super::cold_evict::is_cold(now_frame, last_frame, max_idle_frames, now_ms, last_ms, min_idle_ms) {
+            self.state.store(STATE_READY, Ordering::Release);
+            return None;
+        }
+        let Some(old) = self.live.swap(None) else {
+            self.state.store(STATE_EMPTY, Ordering::Release);
+            return None;
+        };
+        self.evicted.store(true, Ordering::Release);
+        self.waited.store(false, Ordering::Release);
+        self.started.store(false, Ordering::Release);
+        self.state.store(STATE_EMPTY, Ordering::Release);
+        Some(old)
+    }
+
     /// The bind command of the made pipeline (the frame's A/B arm of it, when it has arms).
     #[inline]
     pub(super) fn command(&self) -> Option<Command> {
-        let base = self.cell.get()?.as_ref()?;
+        if self.state.load(Ordering::Acquire) != STATE_READY {
+            return None;
+        }
+        let guard = self.live.load();
+        let base = guard.as_ref()?;
+        self.touch_frame();
         Some(match self.ab.get() {
             Some(arms) => arms.command(base),
             None => base.bind_command(),
@@ -49,7 +177,11 @@ impl SlotHandle {
     /// it is not: the caller then asks [`super::bind_command`], which starts the compile.
     #[inline]
     pub(crate) fn made(&self) -> Option<Option<Command>> {
-        self.0.cell.get().map(|_| self.0.command())
+        match self.0.state.load(Ordering::Acquire) {
+            STATE_READY => self.0.command().map(Some),
+            STATE_REFUSED => Some(None),
+            _ => None,
+        }
     }
 }
 

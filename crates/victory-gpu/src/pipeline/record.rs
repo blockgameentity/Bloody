@@ -257,6 +257,16 @@ impl Book {
         Some(bytes)
     }
 
+    /// Opens `known-shaders.bin` once for repeated [`Self::read_container`] calls.
+    pub fn open_shaders(&self) -> Option<std::fs::File> {
+        std::fs::File::open(self.dir.join(SHADERS)).ok()
+    }
+
+    /// Reads one shader's container bytes from an already-opened `known-shaders.bin`.
+    pub fn read_container(&self, file: &mut std::fs::File, hash: &[u8; 32]) -> Option<Vec<u8>> {
+        Self::read_with(file, &self.places, hash)
+    }
+
     /// The same, for a reader shared across a whole warm: one open file
     /// instead of one per container.
     pub fn read_with(

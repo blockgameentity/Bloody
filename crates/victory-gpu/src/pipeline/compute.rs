@@ -86,7 +86,7 @@ fn bind_or_prime(shaders: &[Arc<Shader>], bound: bool) -> Option<Command> {
         // main thread, until its 30 s hang watchdog (`+0x23cf683`) fired. As
         // for graphics, the first bind starts the compile on a worker and every
         // bind until it is done is a bind of no pipeline: its dispatches wait.
-        if slot.cell.get().is_none() {
+        if slot.is_empty() {
             let producer = *slot.producer.get_or_init(|| args_producer(shader_name(shader).as_deref()));
             if bound {
                 super::async_queue::note_blocked(&slot.binds, producer);
@@ -119,7 +119,7 @@ fn bind_or_prime(shaders: &[Arc<Shader>], bound: bool) -> Option<Command> {
                 let running = slot.running.load(Ordering::Acquire);
                 if super::producer_wait::should_wait(limit, producer, running, &slot.waited) {
                     let began = std::time::Instant::now();
-                    let ready = super::producer_wait::wait_until(limit, || slot.cell.get().is_some());
+                    let ready = super::producer_wait::wait_until(limit, || slot.is_finished());
                     super::producer_wait::note(shader.hash(), ready, began.elapsed());
                     if ready {
                         return slot.command();
@@ -130,11 +130,10 @@ fn bind_or_prime(shaders: &[Arc<Shader>], bound: bool) -> Option<Command> {
         }
         return slot.command();
     }
-    let made = slot.cell.get_or_init(|| match make(shaders, shader, None) {
-        Built::Done(made) => made,
-        Built::Requeue(..) => None,
-    });
-    made.as_ref().map(|pipeline| pipeline.bind_command())
+    slot.get_or_init_command(|| match make(shaders, shader, None) {
+        Built::Done(made, store_backed) => (made, store_backed),
+        Built::Requeue(..) => (None, false),
+    })
 }
 
 /// Starts the Vulkan compute pipeline of a compute `container` ahead of any
@@ -161,7 +160,7 @@ pub(super) fn warm(shaders: Vec<Arc<Shader>>) -> bool {
     let Some(shader) = shaders.iter().find(|s| s.stage == "compute") else {
         return false;
     };
-    matches!(make(&shaders, shader, None), Built::Done(Some(_)))
+    matches!(make(&shaders, shader, None), Built::Done(Some(_), _))
 }
 
 /// `stage:hash(name)` for logs (`VICTORY_SHADER_STATS`).
@@ -238,7 +237,7 @@ fn build(slot: Made, shaders: Vec<Arc<Shader>>, lane: Option<super::async_make::
     };
     let _unwind = super::unwind::RefuseOnUnwind {
         id: super::waits::id_of(&slot),
-        set_refused: { let s = Arc::clone(&slot); move || { s.running.store(false, Ordering::Release); s.cell.set(None).is_ok() } },
+        set_refused: { let s = Arc::clone(&slot); move || { s.running.store(false, Ordering::Release); s.set_refused_if_empty() } },
     };
     slot.running.store(true, Ordering::Release);
     let began = std::time::Instant::now();
@@ -246,12 +245,12 @@ fn build(slot: Made, shaders: Vec<Arc<Shader>>, lane: Option<super::async_make::
     slot.running.store(false, Ordering::Release);
     super::waits::worked(super::waits::id_of(&slot), began.elapsed());
     match built {
-        Built::Done(made) => {
+        Built::Done(made, store_backed) => {
             let ok = made.is_some();
             if let Some(arms) = made.as_ref().and_then(|base| crate::ab::variants::base_made(&shaders, base)) {
                 let _ = slot.ab.set(arms);
             }
-            let _ = slot.cell.set(made);
+            slot.set_result(made, store_backed);
             // After the set: a bind in between would open a wait nothing ends.
             super::waits::finished(super::waits::id_of(&slot), ok);
             super::counters::publish_queues();
@@ -377,7 +376,7 @@ pub(crate) fn sets_command(offset: u32) -> Option<Command> {
 /// What [`make`] did: built (or refused) the pipeline, or deferred a heavy
 /// translation to a dedicated lane.
 enum Built {
-    Done(Option<Arc<Pipeline>>),
+    Done(Option<Arc<Pipeline>>, bool),
     Requeue(super::async_make::Lane, usize),
 }
 
@@ -419,12 +418,12 @@ fn make(
     lane: Option<super::async_make::Lane>,
 ) -> Built {
     let Some(queue) = crate::record::shared() else {
-        return Built::Done(None);
+        return Built::Done(None, false);
     };
     let device = queue.device();
     let hash = shader.hash();
     let Some(Inputs { layout, translation }) = build_inputs(device, shaders, shader) else {
-        return Built::Done(None);
+        return Built::Done(None, false);
     };
     // A heap-form module (`VICTORY_DESC_HEAP=1`) can only run as a heap pipeline.
     let heap_form = victory_vulkan::desc_heap::asked()
@@ -438,7 +437,7 @@ fn make(
             shaders,
             &format!("compute {hash} is heap form but the device lacks VK_EXT_descriptor_heap; run without VICTORY_DESC_HEAP=1"),
         );
-        return Built::Done(None);
+        return Built::Done(None, false);
     }
     let spirv_bytes = translation.spirv.len();
     let next = lane.and_then(|cur| next_tier(cur, spirv_bytes));
@@ -462,7 +461,7 @@ fn make(
             shaders,
             &format!("compute {hash} is listed in compute/too-big.txt (the driver ran out of memory on it)"),
         );
-        return Built::Done(None);
+        return Built::Done(None, false);
     }
     let key = hash.to_string();
     let spirv = super::spirv_override::apply("compute", &key, &translation.spirv);
@@ -471,7 +470,7 @@ fn make(
         Ok(module) => module,
         Err(e) => {
             super::vulkan::compute_refused(shaders, &format!("compute {hash} is not a module: {e}"));
-            return Built::Done(None);
+            return Built::Done(None, false);
         }
     };
     crate::pipeline::sampler_state::learn_module(&module);
@@ -481,9 +480,10 @@ fn make(
         let ask = || Pipeline::compute_cached(device, layout, &module, cache);
         let hit = super::giant_probe::try_cached(ask, &hash.to_string(), spirv_bytes);
         if let Some(pipeline) = hit {
+            let store_backed = victory_vulkan::pipeline_binary::active(device);
             super::compute_fold::attach(device, layout, cache, &hash.to_string(), &spirv, &pipeline);
             victory_core::arena::trim_soon();
-            return made(device, shader, &spirv, pipeline, began, true);
+            return made(device, shader, &spirv, pipeline, began, true, store_backed);
         }
         if let Some(next) = next {
             return Built::Requeue(next, spirv_bytes);
@@ -514,6 +514,10 @@ fn make(
     } else {
         Pipeline::compute(device, layout, &module, cache)
     };
+    let store_backed = !heap_form
+        && result.is_ok()
+        && victory_vulkan::pipeline_binary::active(device)
+        && victory_vulkan::pipeline_binary::last_create_was_store_hit();
     let compile_ms = compiling.elapsed().as_secs_f64() * 1e3;
     drop(_flight);
     drop(_big_guard);
@@ -533,11 +537,11 @@ fn make(
             if !heap_form {
                 super::compute_fold::attach(device, layout, cache, &hash.to_string(), &spirv, &pipeline);
             }
-            made(device, shader, &spirv, pipeline, began, false)
+            made(device, shader, &spirv, pipeline, began, false, store_backed)
         }
         Err(e) => {
             super::vulkan::compute_refused(shaders, &e);
-            Built::Done(None)
+            Built::Done(None, false)
         }
     }
 }
@@ -550,6 +554,7 @@ fn made(
     pipeline: Pipeline,
     began: std::time::Instant,
     cached: bool,
+    store_backed: bool,
 ) -> Built {
     let hash = shader.hash();
     victory_vulkan::shader_stats::log(device, pipeline.handle(), &labelled(shader));
@@ -575,7 +580,31 @@ fn made(
         cached,
         "a title compute pipeline is now a Vulkan pipeline"
     );
-    Built::Done(Some(Arc::new(pipeline)))
+    Built::Done(Some(Arc::new(pipeline)), store_backed)
+}
+
+/// Cold-evicts binary-store-backed compute pipelines that have stayed unbound
+/// for at least `max_idle_frames` and `min_idle_ms`, retiring their handles
+/// through [`crate::remap::retire`].
+pub(super) fn evict_cold(
+    now_frame: u64,
+    max_idle_frames: u64,
+    now_ms: u64,
+    min_idle_ms: u64,
+) -> u64 {
+    let Some(map) = MADE.get() else {
+        return 0;
+    };
+    let slots: Vec<Arc<Slot>> = map.lock().values().cloned().collect();
+    let mut evicted = 0u64;
+    for slot in slots {
+        if let Some(old) = slot.evict_if_cold(now_frame, max_idle_frames, now_ms, min_idle_ms) {
+            super::cold_evict::retire_pipeline(old);
+            evicted += 1;
+        }
+    }
+    super::cold_evict::note_evicted_compute(evicted);
+    evicted
 }
 
 /// `VICTORY_REFUSED_DUMP=dir`: the containers of a pipeline that did not

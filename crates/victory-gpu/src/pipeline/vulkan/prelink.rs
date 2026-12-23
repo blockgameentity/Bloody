@@ -15,11 +15,12 @@ pub(super) struct Ready(
     Source,
     std::time::Duration,
     Option<Arc<[(u32, u8)]>>,
+    bool,
 );
 
 // Only the first real bind publishes diagnostics and schedules an optimized relink.
 pub(super) fn consume(slot: &Made, topology: u32, shaders: &[Arc<Shader>]) -> Option<Command> {
-    let Ready(pipeline, source, elapsed, inputs) = *slot.ready.lock().take()?;
+    let Ready(pipeline, source, elapsed, inputs, store_backed) = *slot.ready.lock().take()?;
     // Archive-backed shaders and the book's owned containers can be separate objects.
     if let Some(inputs) = inputs
         && let Some(vs) = shaders.iter().find(|s| s.stage == "vertex")
@@ -33,8 +34,8 @@ pub(super) fn consume(slot: &Made, topology: u32, shaders: &[Arc<Shader>]) -> Op
         Source::Whole(stages) => (stages, None),
     };
     let pipeline = made_ok(pipeline, topology, stages, shaders, 0, began);
-    let made = settle(slot, topology, Some((pipeline, parts)));
-    let _ = slot.cell.set(made);
+    let (made, store_backed) = settle(slot, topology, Some((pipeline, parts, store_backed)));
+    slot.set_result(made, store_backed);
     crate::pipeline::waits::finished(crate::pipeline::waits::id_of(slot), true);
     store_prefetch::REUSED.fetch_add(1, Ordering::Relaxed);
     // Keep file I/O off the recording thread and coalesce bursts of first binds.
@@ -45,7 +46,7 @@ pub(super) fn consume(slot: &Made, topology: u32, shaders: &[Arc<Shader>]) -> Op
             crate::pipeline::counters::publish();
         }));
     }
-    slot.current().map(|pipeline| pipeline.bind_command())
+    slot.bind_command()
 }
 
 fn depth_only(shaders: &[Arc<Shader>], color: &[i32], dual: bool) -> bool {
@@ -117,16 +118,19 @@ pub(in crate::pipeline) fn prefetch(
     let (result, _) = driver_retry::scoped(|| {
         if single {
             victory_vulkan::pipeline_binary::store_only(|| {
-                let (pipeline, stages, _) = whole::build(
+                let (pipeline, stages, _, store_backed) = whole::build(
                     device, layout, shaders, color, depth, topology, elements, dual, true,
                 )?;
-                Some((pipeline, Source::Whole(stages)))
+                Some((pipeline, Source::Whole(stages), store_backed))
             })
         } else {
             linked::make(
                 device, layout, shaders, color, depth, &shape, elements, dual,
             )
-            .map(|(pipeline, parts)| (pipeline, Source::Libraries(parts)))
+            .map(|(pipeline, parts)| {
+                let store_backed = parts.store_backed;
+                (pipeline, Source::Libraries(parts), store_backed)
+            })
         }
     });
     drop(gate);
@@ -135,14 +139,14 @@ pub(in crate::pipeline) fn prefetch(
         let _ = victory_vulkan::pipeline_binary::take_store_miss();
         return false;
     }
-    if let Some((pipeline, parts)) = result {
+    if let Some((pipeline, parts, store_backed)) = result {
         let mut ready = slot.ready.lock();
         if !slot.started.load(Ordering::Acquire) && ready.is_none() {
             let inputs = shaders
                 .iter()
                 .find(|s| s.stage == "vertex")
                 .map(|s| s.inputs());
-            *ready = Some(Box::new(Ready(pipeline, parts, began.elapsed(), inputs)));
+            *ready = Some(Box::new(Ready(pipeline, parts, began.elapsed(), inputs, store_backed)));
             store_prefetch::PRELINKED.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -188,7 +192,7 @@ mod tests {
         let slot = Made::default();
         assert!(slot.begin());
         assert!(consume(&slot, 4, &[]).is_none());
-        assert!(slot.cell.get().is_none());
+        assert!(slot.is_empty());
         assert!(!slot.begin());
     }
 }

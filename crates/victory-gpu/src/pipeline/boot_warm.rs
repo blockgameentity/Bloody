@@ -226,11 +226,15 @@ fn prime_hot_compute(jobs: &[victory_shaders::sources::Source<'_>], wanted: &FxH
     let began = Instant::now();
     let mut seen = FxHashSet::default();
     let mut primed = 0usize;
+    let rt_enabled = super::pc_graphics::raytracing_enabled();
     for job in jobs {
         let Some(bytes) = job.bytes() else { continue };
         let hash = victory_core::hash::hash(&bytes).to_hex()[..16].to_owned();
         if wanted.contains(&hash)
-            && seen.insert(hash)
+            && seen.insert(hash.clone())
+            && (rt_enabled
+                || !victory_shaders::names::name_of(&hash)
+                    .is_some_and(|name| super::pc_graphics::is_skipped_when_rt_off(&name)))
             && super::compute::is_compute_container(&bytes)
             && super::compute::prime(&bytes)
         {
@@ -318,7 +322,17 @@ fn run_warm(archive: PathBuf) {
                             continue;
                         };
                         let hash = victory_core::hash::hash(&bytes).to_hex()[..16].to_owned();
-                        if !wanted.contains(&hash) || !done.lock().insert(hash) {
+                        if !wanted.contains(&hash) || !done.lock().insert(hash.clone()) {
+                            continue;
+                        }
+                        if !super::pc_graphics::raytracing_enabled()
+                            && victory_shaders::names::name_of(&hash)
+                                .is_some_and(|name| super::pc_graphics::is_skipped_when_rt_off(&name))
+                        {
+                            continue;
+                        }
+                        if victory_shaders::fast_cache::is_cached(&hash) {
+                            counts[1].fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
                         match victory_shaders::fast_cache::precompile_container(&bytes) {

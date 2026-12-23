@@ -65,10 +65,33 @@ fn init_enabled(cell: &std::sync::atomic::AtomicU8) -> bool {
     on
 }
 
-/// Removes a finished, unreferenced part from `map`, dropping it *after* releasing
-/// the map lock so `vkDestroyPipeline` never stalls concurrent lookups or
-/// `parts_ready` checks. Returns `true` when removed.
-fn drop_part_from(map: &Parts, key: &str) -> bool {
+/// Deferred destructor wrapper sent to [`crate::remap::retire`].
+/// Measures glibc host memory released when the driver finally executes
+/// `vkDestroyPipeline` after the timeline-safe retire margin.
+struct RetiredPart {
+    kind: usize,
+    slot: Option<Slot>,
+}
+
+impl Drop for RetiredPart {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            let around = crate::counters::driver_mem::Around::begin();
+            drop(slot);
+            let (freed, grew) = around.end();
+            evict::note_part_drop_mem(self.kind, freed, grew);
+        }
+    }
+}
+
+/// Removes a finished, unreferenced part from `map` and queues it for
+/// timeline-safe deferred destruction via `retire`.
+fn drop_part_from_with(
+    kind: usize,
+    map: &Parts,
+    key: &str,
+    retire: impl FnOnce(RetiredPart),
+) -> bool {
     let removed = {
         let mut map = map.lock();
         let can_drop = map.get(key).is_some_and(|slot| {
@@ -77,9 +100,21 @@ fn drop_part_from(map: &Parts, key: &str) -> bool {
         });
         if can_drop { map.remove(key) } else { None }
     };
-    let did_remove = removed.is_some();
-    drop(removed);
-    did_remove
+    let Some(slot) = removed else {
+        return false;
+    };
+    retire(RetiredPart { kind, slot: Some(slot) });
+    true
+}
+
+/// Removes a finished, unreferenced part from `map`, retiring it through
+/// [`crate::remap::retire`] after releasing the map lock so `vkDestroyPipeline`
+/// never runs synchronously under an active link or in-flight command buffer.
+#[cfg(test)]
+fn drop_part_from(map: &Parts, key: &str) -> bool {
+    drop_part_from_with(0, map, key, |retired| {
+        crate::remap::retire(Box::new(retired));
+    })
 }
 
 /// Removes a finished, unreferenced part from its map (`evict`): `kind` 0
@@ -87,7 +122,9 @@ fn drop_part_from(map: &Parts, key: &str) -> bool {
 /// live `Linked` / `prelink::Ready` / concurrent `gather` stay.
 fn drop_part(kind: usize, key: &str) -> bool {
     let Some(map) = [&PRE, &FRAGMENT][kind].get() else { return false };
-    drop_part_from(map, key)
+    drop_part_from_with(kind, map, key, |retired| {
+        crate::remap::retire(Box::new(retired));
+    })
 }
 
 fn slot(parts: &'static OnceLock<Parts>, key: String) -> Slot {
@@ -165,6 +202,7 @@ pub(super) struct Linked {
     pub(super) stages: Vec<(String, String, crate::spv_intern::Spv)>,
     parts: Vec<Arc<Part>>,
     big: bool,
+    pub(super) store_backed: bool,
 }
 
 impl Linked {
@@ -563,12 +601,14 @@ fn link_parts(
         .chain(&parts[frag_idx].stages)
         .cloned()
         .collect();
+    let store_backed = parts[pre_idx].store_backed && parts[frag_idx].store_backed;
     Some((
         pipeline,
         Linked {
             stages,
             parts,
             big,
+            store_backed,
         },
     ))
 }
@@ -652,6 +692,21 @@ mod tests {
         let _ = refused_slot.set(None);
         map.lock().insert("refused".to_owned(), refused_slot);
         assert!(!drop_part_from(&map, "refused"));
+        assert!(map.lock().contains_key("refused"));
+    }
+
+    #[test]
+    fn drop_part_from_with_checks_retire_callback_contract() {
+        let map: Parts = Default::default();
+        let mut retired = Vec::new();
+        assert!(!drop_part_from_with(1, &map, "missing", |r| retired.push(r)));
+        assert!(retired.is_empty());
+
+        let refused_slot: Slot = Arc::default();
+        let _ = refused_slot.set(None);
+        map.lock().insert("refused".to_owned(), refused_slot);
+        assert!(!drop_part_from_with(1, &map, "refused", |r| retired.push(r)));
+        assert!(retired.is_empty());
         assert!(map.lock().contains_key("refused"));
     }
 }

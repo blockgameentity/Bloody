@@ -972,6 +972,7 @@ pub(crate) mod slow_list;
 mod lane_borrow;
 mod par_parts;
 mod store_prefetch;
+pub(crate) mod cold_evict;
 pub(crate) mod async_queue;
 pub(crate) mod async_workers;
 pub mod bg_policy;

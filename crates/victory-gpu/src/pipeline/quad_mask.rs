@@ -73,10 +73,20 @@ fn fields(out: &mut Vec<(String, u64)>) {
     }
 }
 
-/// `VICTORY_QUAD_MASK=1`.
+fn enabled_from(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false")
+    )
+}
+
+/// `VICTORY_QUAD_MASK` (default ON; `0`, `off`, or `false` disables).
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_MASK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let raw = std::env::var("VICTORY_QUAD_MASK").ok();
+        enabled_from(raw.as_deref())
+    })
 }
 
 fn parse_max_twins(raw: Option<&str>) -> usize {
@@ -608,5 +618,19 @@ mod budget_tests {
                 tiny_twin >> 24
             );
         }
+    }
+
+    #[test]
+    fn enabled_defaults_on_and_disables_with_zero_off_or_false() {
+        assert!(enabled_from(None));
+        assert!(enabled_from(Some("")));
+        assert!(enabled_from(Some("1")));
+        assert!(enabled_from(Some("true")));
+        assert!(!enabled_from(Some("0")));
+        assert!(!enabled_from(Some(" 0 ")));
+        assert!(!enabled_from(Some("off")));
+        assert!(!enabled_from(Some("OFF")));
+        assert!(!enabled_from(Some("false")));
+        assert!(!enabled_from(Some(" False ")));
     }
 }

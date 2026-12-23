@@ -266,7 +266,42 @@ pub fn start_warm_from_dir(book_dir: PathBuf) {
     );
 }
 
+fn hash16_hex(hash: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(16);
+    for &b in &hash[..8] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+fn skip_rt_enabled_from(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false")
+    )
+}
+
+/// `VICTORY_WARM_BOOK_SKIP_RT` (default ON; `0`/`off`/`false` disables).
+fn skip_rt_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("VICTORY_WARM_BOOK_SKIP_RT").ok();
+        skip_rt_enabled_from(raw.as_deref())
+    })
+}
+
+fn should_skip_rt_shader(stage: u8, hex16: &str, rt_enabled: bool, skip_rt: bool) -> bool {
+    if stage != 5 || rt_enabled || !skip_rt {
+        return false;
+    }
+    victory_shaders::names::name_of(hex16)
+        .is_some_and(|name| super::pc_graphics::is_skipped_when_rt_off(&name))
+}
+
 pub(crate) fn warm_book_blocking(book_dir: &Path) {
+
     let mut book = Book::open(book_dir);
     let mut entries = Vec::new();
     book.for_each(|_, rec| {
@@ -289,8 +324,13 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
     let mut tally = Tally { total, ..Tally::default() };
     tracing::info!("warm book started {}", tally.describe(0));
 
+    let mut shader_file = book.open_shaders();
+    let mut seen_shaders = rustc_hash::FxHashSet::<[u8; 32]>::default();
+    let skip_rt = skip_rt_enabled();
+    let mut skipped_rt = 0usize;
     let mut done = 0usize;
     let mut refused = 0usize;
+    let mut last_status_publish = Instant::now();
     for rec in entries {
         // `Lane::Warm` runs SCHED_IDLE, so it only takes CPU nobody else
         // wants; it yields to graphics compiles only (what a draw waits on).
@@ -317,9 +357,27 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
             done += 1;
             continue;
         }
+        let rt_enabled = super::pc_graphics::raytracing_enabled();
         let mut failed = false;
-        for &(_, ref hash) in &rec.shaders {
-            let Some(bytes) = book.container(hash) else {
+        for &(stage, ref hash) in &rec.shaders {
+            if !seen_shaders.insert(*hash) {
+                continue;
+            }
+            let hex16 = hash16_hex(hash);
+            if should_skip_rt_shader(stage, &hex16, rt_enabled, skip_rt) {
+                skipped_rt += 1;
+                continue;
+            }
+            if victory_shaders::fast_cache::is_cached(&hex16) {
+                warm_tally::note(true);
+                tally.cached += 1;
+                continue;
+            }
+            let bytes = match shader_file.as_mut() {
+                Some(file) => book.read_container(file, hash),
+                None => book.container(hash),
+            };
+            let Some(bytes) = bytes else {
                 failed = true;
                 break;
             };
@@ -344,17 +402,23 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
         if warm_tally::progress_due(done) {
             tracing::info!("warm book progress {}", tally.describe(began.elapsed().as_millis() as u64));
         }
-        publish_status(WarmStatus {
-            active: done < total,
-            done,
-            total,
-            refused,
-            eta_secs: compute_eta_secs(done, total, began.elapsed()),
-        });
+        if done == total || done.is_multiple_of(16) || last_status_publish.elapsed() >= Duration::from_millis(250) {
+            last_status_publish = Instant::now();
+            publish_status(WarmStatus {
+                active: done < total,
+                done,
+                total,
+                refused,
+                eta_secs: compute_eta_secs(done, total, began.elapsed()),
+            });
+        }
         victory_core::arena::trim_thread_soon();
     }
     tally.done = done;
     tally.refused = refused;
+    if skipped_rt > 0 {
+        tracing::info!(skipped_rt, "warm book skipped RT-policy compute shaders (VICTORY_RAYTRACING=off)");
+    }
     tracing::info!("warm book finished {}", tally.describe(began.elapsed().as_millis() as u64));
     publish_status(WarmStatus {
         active: false,
@@ -459,5 +523,24 @@ mod tests {
         });
         assert_eq!(order.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hash16_hex_and_skip_rt_toggle() {
+        let mut h = [0u8; 32];
+        h[..8].copy_from_slice(&[0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
+        assert_eq!(hash16_hex(&h), "0123456789abcdef");
+
+        assert!(skip_rt_enabled_from(None));
+        assert!(skip_rt_enabled_from(Some("")));
+        assert!(skip_rt_enabled_from(Some("1")));
+        assert!(!skip_rt_enabled_from(Some("0")));
+        assert!(!skip_rt_enabled_from(Some("off")));
+        assert!(!skip_rt_enabled_from(Some("FALSE")));
+
+        // Non-compute stages, RT-enabled, and skip-RT-disabled never skip.
+        assert!(!should_skip_rt_shader(0, "0123456789abcdef", false, true));
+        assert!(!should_skip_rt_shader(5, "0123456789abcdef", true, true));
+        assert!(!should_skip_rt_shader(5, "0123456789abcdef", false, false));
     }
 }

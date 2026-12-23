@@ -14,7 +14,7 @@ pub(super) fn build(
     elements: &[(u32, u32, u32)],
     dual: bool,
     store_only: bool,
-) -> Option<(Pipeline, Stages, std::time::Instant)> {
+) -> Option<(Pipeline, Stages, std::time::Instant, bool)> {
     // A speculative import failure leaves the live pipeline unclaimed.
     let refused = |shaders: &[Arc<Shader>], why: &str| {
         if !store_only {
@@ -240,6 +240,9 @@ pub(super) fn build(
         crate::pipeline::vk_cache::cache(device)
             .map_or_else(Default::default, victory_vulkan::cache::Cache::handle),
     );
+    let store_backed = result.is_ok()
+        && victory_vulkan::pipeline_binary::active(device)
+        && victory_vulkan::pipeline_binary::last_create_was_store_hit();
     drop(_big_guard);
     if max_spirv_bytes > 64 * 1024 {
         victory_core::arena::trim();
@@ -247,7 +250,7 @@ pub(super) fn build(
         victory_core::arena::trim_soon();
     }
     match result {
-        Ok(pipeline) => Some((pipeline, dump_stages, began)),
+        Ok(pipeline) => Some((pipeline, dump_stages, began, store_backed)),
         Err(e) => {
             refused(shaders, &e);
             None

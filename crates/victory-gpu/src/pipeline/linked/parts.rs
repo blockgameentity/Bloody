@@ -19,12 +19,14 @@ pub(crate) struct Part {
     /// `Arc` with the same hash gets them from here when its part exists.
     pub(crate) inputs: Vec<(u32, u8)>,
     pub(crate) big: bool,
+    /// `true` when created as a binary-store hit (fast reloadable on eviction).
+    pub(crate) store_backed: bool,
 }
 
 impl Part {
     /// A part with no shader of its own (vertex input, fragment output).
     pub(crate) fn bare(pipeline: Pipeline) -> Part {
-        Part { pipeline, stages: Vec::new(), inputs: Vec::new(), big: false }
+        Part { pipeline, stages: Vec::new(), inputs: Vec::new(), big: false, store_backed: false }
     }
 }
 
@@ -111,6 +113,9 @@ pub(crate) fn pre_raster(
     let big = spirv_bytes > super::super::async_make::BIG_GRAPHICS_LOCK_SPIRV;
     let _big_guard = super::super::async_make::graphics_compile_lock(class, spirv_bytes);
     let pipeline = library::pre_raster(device, layout, &infos, cache!(device));
+    let store_backed = pipeline.is_ok()
+        && victory_vulkan::pipeline_binary::active(device)
+        && victory_vulkan::pipeline_binary::last_create_was_store_hit();
     drop(_big_guard);
     trim_after_compile(spirv_bytes);
     let pipeline = pipeline?;
@@ -119,6 +124,7 @@ pub(crate) fn pre_raster(
         stages,
         inputs: translation.vertex_inputs.clone(),
         big,
+        store_backed,
     })
 }
 
@@ -141,6 +147,9 @@ pub(crate) fn pre_raster_mesh(
     let big = spirv_bytes > super::super::async_make::BIG_GRAPHICS_LOCK_SPIRV;
     let _big_guard = super::super::async_make::graphics_compile_lock(class, spirv_bytes);
     let pipeline = library::pre_raster(device, layout, std::slice::from_ref(&stage), cache!(device));
+    let store_backed = pipeline.is_ok()
+        && victory_vulkan::pipeline_binary::active(device)
+        && victory_vulkan::pipeline_binary::last_create_was_store_hit();
     drop(_big_guard);
     trim_after_compile(spirv_bytes);
     let pipeline = pipeline?;
@@ -153,6 +162,7 @@ pub(crate) fn pre_raster_mesh(
         )],
         inputs: Vec::new(),
         big,
+        store_backed,
     })
 }
 
@@ -175,6 +185,9 @@ pub(crate) fn fragment(
     let big = spirv_bytes > super::super::async_make::BIG_GRAPHICS_LOCK_SPIRV;
     let _big_guard = super::super::async_make::graphics_compile_lock(class, spirv_bytes);
     let pipeline = library::fragment_shader(device, layout, &stage, cache!(device));
+    let store_backed = pipeline.is_ok()
+        && victory_vulkan::pipeline_binary::active(device)
+        && victory_vulkan::pipeline_binary::last_create_was_store_hit();
     drop(_big_guard);
     trim_after_compile(spirv_bytes);
     let pipeline = pipeline?;
@@ -187,5 +200,6 @@ pub(crate) fn fragment(
         )],
         inputs: Vec::new(),
         big,
+        store_backed,
     })
 }

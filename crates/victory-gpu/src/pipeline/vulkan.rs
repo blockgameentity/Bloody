@@ -129,10 +129,10 @@ fn try_ready_command(key: u128) -> Option<Option<Command>> {
     MADE_CACHE.with(|c| {
         let borrow = c.borrow();
         let (k, slot) = borrow[idx].as_ref()?;
-        if *k != key || slot.cell.get().is_none() {
+        if *k != key {
             return None;
         }
-        Some(slot.current().map(|pipeline| pipeline.bind_command()))
+        slot.ready_command()
     })
 }
 
@@ -382,10 +382,7 @@ pub(crate) fn bind_for(
                 (None, Some(cmd))
             } else {
                 let slot = slot_for(key);
-                let ready = slot
-                    .cell
-                    .get()
-                    .map(|_| slot.current().map(|pipeline| pipeline.bind_command()));
+                let ready = slot.ready_command();
                 (Some(slot), ready)
             };
             return resolve_async_quad_bind(
@@ -402,7 +399,7 @@ pub(crate) fn bind_for(
     }
     // The slot is initialised once per key: that is the miss.
     let slot = slot_for(key);
-    slot.cell.get_or_init(|| {
+    slot.get_or_init_command(|| {
         super::counters::miss(draw, shaders, color, depth, topology);
         let spirv_bytes = combined_spirv_len(shaders);
         super::driver_retry::clear();
@@ -411,8 +408,7 @@ pub(crate) fn bind_for(
         super::driver_retry::clear();
         super::counters::publish();
         made
-    });
-    slot.current().map(|pipeline| pipeline.bind_command())
+    })
 }
 
 /// Resolves an async bind when `quad_mask::apply` admitted a masked twin:
@@ -490,8 +486,8 @@ fn bind_or_queue_plain(
         return cmd;
     }
     let slot = slot_for(key);
-    match slot.cell.get() {
-        Some(_) => slot.current().map(|pipeline| pipeline.bind_command()),
+    match slot.ready_command() {
+        Some(cmd) => cmd,
         None => {
             // The first bind starts the compile; every bind until it is
             // done is a bind of no pipeline, and its draws wait a frame.
@@ -562,12 +558,12 @@ fn bind_or_queue_plain(
                 // very first 3D frame. Wait up to 500 ms on FastGraphics so the
                 // presented frame is never dropped as pipe:0x0.
                 slot.wait_for(std::time::Duration::from_millis(500));
-                if let Some(p) = slot.current() {
-                    return Some(p.bind_command());
+                if let Some(cmd) = slot.bind_command() {
+                    return Some(cmd);
                 }
             }
-            if slot.cell.get().is_some() {
-                return slot.current().map(|p| p.bind_command());
+            if let Some(cmd) = slot.ready_command() {
+                return cmd;
             }
             let id = super::waits::id_of(&slot);
             let _ = super::waits::blocked(id, || {
@@ -575,9 +571,9 @@ fn bind_or_queue_plain(
                 (entry.format(), super::waits::name_order(shaders))
             });
             // A concurrent first bind can finish while this wait is being registered.
-            if let Some(result) = slot.cell.get() {
-                super::waits::finished(id, result.is_some());
-                return slot.current().map(|p| p.bind_command());
+            if let Some(cmd) = slot.ready_command() {
+                super::waits::finished(id, cmd.is_some());
+                return cmd;
             }
             None
         }
@@ -629,7 +625,7 @@ fn build_async(
     slot.set_running(true);
     let _unwind = super::unwind::RefuseOnUnwind {
         id: super::waits::id_of(&slot),
-        set_refused: { let s = Arc::clone(&slot); move || s.cell.set(None).is_ok() },
+        set_refused: { let s = Arc::clone(&slot); move || s.set_refused_if_empty() },
     };
     let picked_up = std::time::Instant::now();
     let spirv_bytes = combined_spirv_len(&shaders);
@@ -690,7 +686,7 @@ fn build_async(
     let compile_began = std::time::Instant::now();
     // A store hit makes its two shader parts at the same time (`par_parts`).
     let parallel = super::par_parts::allow(cheap);
-    let made = settle(&slot, topology, make(&shaders, &color, depth, topology, &elements, spirv_bytes, dual));
+    let (made, store_backed) = settle(&slot, topology, make(&shaders, &color, depth, topology, &elements, spirv_bytes, dual));
     drop(parallel);
     drop(gate);
     let ok = made.is_some();
@@ -708,7 +704,7 @@ fn build_async(
     if ok && slot.attempts() > 0 {
         super::driver_retry::made_on_retry();
     }
-    let _ = slot.cell.set(made);
+    slot.set_result(made, store_backed);
     super::waits::finished(super::waits::id_of(&slot), ok);
     super::counters::publish();
 }
@@ -753,7 +749,7 @@ fn bind_in_inner(
     if wait
         && super::async_make::enabled()
         && let Some(slot) = pipeline_slot(draw, shaders, &color, depth, topology)
-        && slot.cell.get().is_none()
+        && slot.is_empty()
     {
         sync.map_or_else(|| slot.wait(), |limit| slot.wait_for(limit));
     }
@@ -974,8 +970,9 @@ fn make(
             super::linked::make(device, layout, shaders, color, depth, &shape, elements, dual)
         });
         if let Some((pipeline, linked)) = linked {
+            let store_backed = linked.store_backed;
             let pipeline = made_ok(pipeline, topology, linked.stages.clone(), shaders, spirv_bytes, began);
-            return Some((pipeline, Some(linked)));
+            return Some((pipeline, Some(linked), store_backed));
         }
         if transient && super::driver_retry::enabled() {
             // The driver refused a part or the link with VK_ERROR_UNKNOWN: the
@@ -984,8 +981,33 @@ fn make(
             return None;
         }
     }
-    let (pipeline, stages, began) = whole::build(device, layout, shaders, color, depth, topology, elements, dual, false)?;
-    Some((made_ok(pipeline, topology, stages, shaders, spirv_bytes, began), None))
+    let (pipeline, stages, began, store_backed) = whole::build(device, layout, shaders, color, depth, topology, elements, dual, false)?;
+    Some((made_ok(pipeline, topology, stages, shaders, spirv_bytes, began), None, store_backed))
+}
+
+/// Cold-evicts binary-store-backed graphics pipelines that have stayed unbound
+/// for at least `max_idle_frames` and `min_idle_ms`, retiring their handles
+/// through [`crate::remap::retire`]. `MADE_CACHE` keeps `Arc<Slot>` intact so
+/// a subsequent bind reloads from the binary store.
+pub(super) fn evict_cold(
+    now_frame: u64,
+    max_idle_frames: u64,
+    now_ms: u64,
+    min_idle_ms: u64,
+) -> u64 {
+    let Some(map) = MADE.get() else {
+        return 0;
+    };
+    let slots: Vec<Arc<Slot>> = map.lock().values().cloned().collect();
+    let mut evicted = 0u64;
+    for slot in slots {
+        if let Some(old) = slot.evict_if_cold(now_frame, max_idle_frames, now_ms, min_idle_ms) {
+            super::cold_evict::retire_pipeline(old);
+            evicted += 1;
+        }
+    }
+    super::cold_evict::note_evicted_graphics(evicted);
+    evicted
 }
 
 /// What makes two binds the same host pipeline: the stages and their hashes,
@@ -1128,12 +1150,16 @@ pub(super) fn slot_state(draw: &State, shaders: &[Arc<Shader>]) -> &'static str 
     let Some(slot) = MADE.get().and_then(|m| m.lock().get(&key).cloned()) else {
         return "never asked for under this pass's formats";
     };
-    match slot.cell.get() {
-        None if slot.started.load(Ordering::Acquire) => "still being made on a worker (async compiling)",
-        None if slot.attempts() > 0 => "refused with VK_ERROR_UNKNOWN, asked again after a backoff",
-        None => "asked for, compile not started",
-        Some(_) if slot.current().is_none() => "refused: translation or pipeline creation failed",
-        Some(_) => "made now (the bind that dropped it was earlier)",
+    if slot.is_refused() {
+        "refused: translation or pipeline creation failed"
+    } else if slot.is_ready() {
+        "made now (the bind that dropped it was earlier)"
+    } else if slot.started.load(Ordering::Acquire) {
+        "still being made on a worker (async compiling)"
+    } else if slot.attempts() > 0 {
+        "refused with VK_ERROR_UNKNOWN, asked again after a backoff"
+    } else {
+        "asked for, compile not started"
     }
 }
 
@@ -1323,7 +1349,7 @@ mod tests {
                                             if *ek != k {
                                                 return None;
                                             }
-                                            Some(slot.cell.get().is_some())
+                                            Some(slot.is_finished())
                                         });
                                         std::hint::black_box(hit);
                                     }
@@ -1435,8 +1461,8 @@ mod tests {
         // When plain is marked refused (ready cell = Some(None)), falling back
         // resolves cleanly with None and never panics without a Vulkan device.
         let plain_slot = slot_for(plain_key);
-        let _ = plain_slot.cell.set(None);
-        assert!(plain_slot.cell.get().is_some());
+        plain_slot.set_result(None, false);
+        assert!(plain_slot.is_finished());
 
         // queue_twin_if_first claims the twin slot exactly once (never double-submits).
         let twin_slot = slot_for(twin_key);
@@ -1460,8 +1486,8 @@ mod tests {
         let draw = State::default();
         let twin_slot = slot_for(twin_key);
         let plain_slot = slot_for(plain_key);
-        assert!(twin_slot.cell.get().is_none());
-        assert!(plain_slot.cell.get().is_none());
+        assert!(twin_slot.is_empty());
+        assert!(plain_slot.is_empty());
 
         let out = resolve_async_quad_bind(
             None,

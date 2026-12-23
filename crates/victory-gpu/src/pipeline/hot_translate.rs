@@ -89,7 +89,10 @@ static LIST: Mutex<List> = Mutex::new(List { wanted: Vec::new(), seq: 0 });
 /// A bind waits for the compute pipeline of `shader`, queued at `priority`
 /// with its blocked-bind counter `urgency`: offer its translation to the helpers.
 pub(crate) fn note(shader: &Arc<Shader>, priority: usize, urgency: &Arc<AtomicU64>) {
-    if !enabled() || victory_shaders::fast_cache::is_cached(shader.hash()) {
+    if !enabled()
+        || super::pc_graphics::is_rt_shader_skipped(std::slice::from_ref(shader))
+        || victory_shaders::fast_cache::is_cached(shader.hash())
+    {
         return;
     }
     LIST.lock().push(Arc::clone(shader), priority, Arc::clone(urgency));
@@ -100,7 +103,9 @@ pub(crate) fn note(shader: &Arc<Shader>, priority: usize, urgency: &Arc<AtomicU6
 pub(crate) fn serve_one() -> bool {
     loop {
         let Some(shader) = LIST.lock().take_last() else { return false };
-        if victory_shaders::fast_cache::is_cached(shader.hash()) {
+        if super::pc_graphics::is_rt_shader_skipped(std::slice::from_ref(&shader))
+            || victory_shaders::fast_cache::is_cached(shader.hash())
+        {
             continue;
         }
         let began = std::time::Instant::now();

@@ -22,12 +22,19 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
-/// `VICTORY_GPL_PART_KEEP`: parts of each shader kind kept, 0 = all (off).
+/// Default per-kind GPL part retention when `VICTORY_PIPELINE_STORE=binary` is active
+/// and `VICTORY_GPL_PART_KEEP` is unset.
 ///
-/// Kept off by default because `w122 side 4` (`=400`) died with SIGSEGV in
-/// `libnvidia-glcore+0xe8592f` (fault addr `0x200204b7`) just after 68 fragment
-/// parts were destroyed under live fast-linked pipelines (`docs/status/driver-host-mem-2026-12-19.md`),
-/// and `G20 phase 3` (`VICTORY_G20_DESTROY_PARTS=1`) has not yet cleared that crash class.
+/// CAUTION (`w122` caveat): `w122 side 4` (`=400`) previously SIGSEGV'd in
+/// `libnvidia-glcore+0xe8592f` (fault addr `0x200204b7`) after synchronous part
+/// destruction under live fast-linked pipelines (`docs/status/driver-host-mem-2026-12-19.md`).
+/// Wave 19-D routes destruction through `crate::remap::retire` (timeline-safe deferred
+/// destroy queue) instead of synchronous `drop`. Set `VICTORY_GPL_PART_KEEP=0` to roll back.
+const DEFAULT_KEEP_BINARY: usize = 256;
+
+/// `VICTORY_GPL_PART_KEEP`: parts of each shader kind kept, 0 = all (off).
+/// When unset and `VICTORY_PIPELINE_STORE=binary` is active, defaults to
+/// [`DEFAULT_KEEP_BINARY`]; explicit `0` or non-numeric disables (rollback).
 /// Below 8 is raised to 8 so the four parts of the pipeline being linked are never the ones to go.
 #[inline]
 pub(super) fn keep() -> usize {
@@ -36,20 +43,33 @@ pub(super) fn keep() -> usize {
     if v != usize::MAX {
         return v;
     }
-    init_keep(&N)
-}
-
-#[cold]
-fn init_keep(cell: &AtomicUsize) -> usize {
-    let v = keep_from(std::env::var("VICTORY_GPL_PART_KEEP").ok().as_deref());
-    cell.store(v, Relaxed);
+    let binary_active = super::super::cold_evict::binary_store_active();
+    let raw = std::env::var("VICTORY_GPL_PART_KEEP").ok();
+    let v = keep_from_with(raw.as_deref(), binary_active);
+    if raw.is_some() || crate::record::shared().is_some() {
+        N.store(v, Relaxed);
+    }
     v
 }
 
+#[cfg(test)]
 fn keep_from(value: Option<&str>) -> usize {
-    match value.and_then(|v| v.trim().parse::<usize>().ok()) {
-        None | Some(0) => 0,
-        Some(n) => n.max(8),
+    keep_from_with(value, false)
+}
+
+fn keep_from_with(value: Option<&str>, binary_store_active: bool) -> usize {
+    match value.map(str::trim) {
+        None | Some("") => {
+            if binary_store_active {
+                DEFAULT_KEEP_BINARY
+            } else {
+                0
+            }
+        }
+        Some(v) => match v.parse::<usize>() {
+            Ok(0) | Err(_) => 0,
+            Ok(n) => n.max(8),
+        },
     }
 }
 
@@ -174,6 +194,17 @@ static PSS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static FREED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Records glibc host memory delta measured inside `RetiredPart::drop` when
+/// the timeline-safe deferred retire queue finally destroys an evicted part.
+pub(super) fn note_part_drop_mem(kind: usize, freed: u64, grew: u64) {
+    if let Some(slot) = FREED.get(kind) {
+        slot.fetch_add(freed, Relaxed);
+    }
+    if let Some(slot) = GREW.get(kind) {
+        slot.fetch_add(grew, Relaxed);
+    }
+}
+
 /// `pipelines.parts.evicted_{pre_raster,fragment}`, skip counters, and `pipelines.parts.linked_{...}`
 /// (parts the eviction is counting).
 pub(crate) fn counts() -> Vec<(String, u64)> {
@@ -227,13 +258,13 @@ pub(super) fn linked_with(keep: usize, pre: &str, fragment: &str, mut remove: im
         };
         let mut deferred = Vec::new();
         for victim in victims {
-            let around = crate::counters::driver_mem::Around::begin();
+            // Destruction is deferred through `crate::remap::retire`, so `FREED`/`GREW`
+            // are recorded inside `RetiredPart::drop` via `note_part_drop_mem` to avoid
+            // double-counting.
             let removed = remove(i, &victim);
-            let (freed, grew) = around.end();
             if removed {
                 EVICTED[i].fetch_add(1, Relaxed);
-                FREED[i].fetch_add(freed, Relaxed);
-                GREW[i].fetch_add(grew, Relaxed);
+                super::super::cold_evict::note_part_evicted();
             } else {
                 SKIPPED_IN_USE[i].fetch_add(1, Relaxed);
                 deferred.push(victim);
@@ -274,6 +305,12 @@ mod tests {
         assert_eq!(keep_from(Some("many")), 0);
         assert_eq!(keep_from(Some("2")), 8);
         assert_eq!(keep_from(Some(" 400 ")), 400);
+        assert_eq!(keep_from_with(None, true), DEFAULT_KEEP_BINARY);
+        assert_eq!(keep_from_with(Some(""), true), DEFAULT_KEEP_BINARY);
+        assert_eq!(keep_from_with(Some("0"), true), 0, "explicit 0 rolls back binary-store default");
+        assert_eq!(keep_from_with(Some("many"), true), 0);
+        assert_eq!(keep_from_with(Some("2"), true), 8);
+        assert_eq!(keep_from_with(Some(" 400 "), true), 400);
     }
 
     #[test]
@@ -341,9 +378,12 @@ mod tests {
         for i in 0..9 {
             linked_with(8, &format!("v{i}"), "p", |k, _| {
                 if k == 0 {
+                    let around = crate::counters::driver_mem::Around::begin();
                     let p = big.swap(std::ptr::null_mut(), Relaxed);
                     // SAFETY: `p` is the pointer malloc returned above, swapped out so it is freed once.
                     unsafe { libc::free(p) };
+                    let (freed, grew) = around.end();
+                    note_part_drop_mem(k, freed, grew);
                 }
                 true
             });
