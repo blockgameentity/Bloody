@@ -57,15 +57,20 @@ fn the_cap_the_floor_and_the_end_of_time() {
 
 #[test]
 fn a_page_written_every_frame_is_banned_and_one_touched_now_and_then_is_not() {
-    // Every frame: the first touch comes at age 1, a probation; the second is the ban.
-    let mut reg = TileRegistry::default();
-    let born = tile(&mut reg, 100);
-    cpu_touch(&mut reg, KEY, born, born + 1, true, (30, 3)).unwrap();
-    let free = free_at(&reg).expect("not banned at the first touch");
-    assert_eq!(free, born + 1 + PROBATION);
-    let born = tile(&mut reg, free);
-    cpu_touch(&mut reg, KEY, born, born + 1, true, (30, 3)).unwrap();
-    assert_eq!(free_at(&reg), None, "banned at the second");
+    // Every frame: every touch comes at age 1; the short probation, the long one, the ban. `0` = the long one, the ban.
+    for (first, holds) in [(Some(FIRST_PROBATION), &[FIRST_PROBATION, PROBATION][..]), (None, &[PROBATION][..])] {
+        let mut reg = TileRegistry::default();
+        let mut now = 100;
+        for &hold in holds {
+            let born = tile(&mut reg, now);
+            cpu_touch_with(&mut reg, KEY, born, born + 1, true, (30, 3), first).unwrap();
+            now = free_at(&reg).expect("not banned yet");
+            assert_eq!(now, born + 1 + hold);
+        }
+        let born = tile(&mut reg, now);
+        cpu_touch_with(&mut reg, KEY, born, born + 1, true, (30, 3), first).unwrap();
+        assert_eq!(free_at(&reg), None, "banned");
+    }
     // Every 1000 frames, for 20,000 frames: never out for longer than a first strike.
     let mut reg = TileRegistry::default();
     let mut born = tile(&mut reg, 100);
@@ -114,4 +119,47 @@ fn an_importer_never_bans_and_its_strikes_are_not_the_cpus() {
     let born = tile(&mut reg, now);
     cpu_touch(&mut reg, KEY, born, born + 50, false, (30, 3)).unwrap();
     assert_eq!(free_at(&reg), Some(born + 50 + 30));
+}
+
+#[test]
+fn the_probation_switch() {
+    assert_eq!(first_probation_for(None), Some(FIRST_PROBATION));
+    assert_eq!(first_probation_for(Some("0")), None, "the rollback");
+    assert_eq!(first_probation_for(Some("600")), None, "no shorter than the long one: one step");
+    assert_eq!(first_probation_for(Some(" 240 ")), Some(240));
+    assert_eq!(first_probation_for(Some("junk")), Some(FIRST_PROBATION));
+}
+
+/// One page the CPU writes every frame until `writes_end`, promoted whenever it may be, over `frames` frames:
+/// `(frames off the tiles, demotions, banned)`.
+fn life_of_a_page(first: Option<u64>, writes_end: u64, frames: u64) -> (u64, u32, bool) {
+    let mut reg = TileRegistry::default();
+    let (mut born, mut off, mut demotions) = (None, 0, 0);
+    for now in 1..=frames {
+        if born.is_none() && !reg.is_host_or_cooling(KEY, now) {
+            born = Some(tile(&mut reg, now));
+        } else if let Some(b) = born.filter(|_| now < writes_end) {
+            cpu_touch_with(&mut reg, KEY, b, now, true, (30, 3), first).unwrap();
+            demotions += 1;
+            born = None;
+        }
+        off += u64::from(born.is_none());
+    }
+    (off, demotions, reg.is_host(KEY))
+}
+
+#[test]
+fn a_page_written_once_is_back_five_times_sooner_and_a_hot_one_costs_one_demotion_more() {
+    let (old, new) = (None, Some(FIRST_PROBATION));
+    // An initialisation that ends right after the promotion.
+    assert_eq!(life_of_a_page(old, 3, 2000), (PROBATION, 1, false));
+    assert_eq!(life_of_a_page(new, 3, 2000), (FIRST_PROBATION, 1, false));
+    // One that ends between the two steps is worse off: the short probation is spent for nothing.
+    let (off_old, off_new) = (life_of_a_page(old, 300, 2000), life_of_a_page(new, 300, 2000));
+    assert_eq!((off_old.0, off_old.1), (PROBATION, 1));
+    assert!(off_new.0 > off_old.0 && off_new.0 <= FIRST_PROBATION + PROBATION + 1 && off_new.1 == 2, "{off_new:?}");
+    // A page written for good ends banned either way.
+    let (hot_old, hot_new) = (life_of_a_page(old, u64::MAX, 5000), life_of_a_page(new, u64::MAX, 5000));
+    assert!(hot_old.2 && hot_new.2);
+    assert_eq!(hot_new.1, hot_old.1 + 1, "{hot_old:?} {hot_new:?}");
 }

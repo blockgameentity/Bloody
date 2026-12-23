@@ -320,7 +320,7 @@ pub(super) fn demote(sh: &Arc<Shadow>, cause: Cause, may_wait: bool) {
     let mut abandoned = false;
     if d.readback {
         mark.phase(Phase::GpuWait);
-        if !gpu_wait::idle() {
+        if !gpu_wait::idle_for_demotion() {
             tracing::error!(start = format_args!("{:#x}", plan.start), len = plan.len(), "VICTORY_VRAM_SHADOW: the GPU did not idle in time; the shadow is read back as it is");
         }
         mark.phase(Phase::Readback);

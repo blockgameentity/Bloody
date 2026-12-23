@@ -72,6 +72,20 @@ impl<T> TileRegistry<T> {
         self.demote_page_struck(key, now.saturating_add(hold), strikes.max(1)).map(|(e, a)| (e, a, false))
     }
 
+    /// [`Self::demote_page_probation`] in two steps. A first fast touch sits out `first` frames with one strike; one that finds a strike sits
+    /// out `hold` with `strikes`; one that finds two or more is the ban. An initialisation that was over is back after `first` frames
+    /// instead of `hold`; a page the title keeps writing costs one more fault before its ban. `true` in the answer = banned.
+    pub fn demote_page_graded(
+        &mut self, key: PageKey, born: u64, now: u64, (first, hold): (u64, u64), strikes: u32, forgive: u64,
+    ) -> Option<(TileEntry<T>, Vec<u64>, bool)> {
+        let (delay, strike) = match self.strikes_at(key, born, now, forgive) {
+            0 => (first, 1),
+            1 => (hold, strikes.max(2)),
+            _ => return self.demote_page_probation(key, born, now, hold, strikes, forgive),
+        };
+        self.demote_page_struck(key, now.saturating_add(delay), strike).map(|(e, a)| (e, a, false))
+    }
+
     fn demote_page_struck(&mut self, key: PageKey, until: u64, strike: u32) -> Option<(TileEntry<T>, Vec<u64>)> {
         let out = self.demote_page(key, false, false)?;
         self.host_cooldowns.insert(key, (until, strike));
@@ -197,6 +211,33 @@ mod tests {
         r.insert_tile(init, 0, &[init.1 * P], false);
         assert!(!r.demote_page_probation(init, 0, 605 + 3 * 600, 600, 3, 600).unwrap().2);
         assert!(!r.is_host(init));
+    }
+
+    #[test]
+    fn a_graded_probation_is_short_first_long_second_and_a_ban_third() {
+        let (mut r, k) = (reg(), (1, 7));
+        let mut fast = |r: &mut TileRegistry<u32>, now: u64| {
+            r.insert_tile(k, 0, &[k.1 * P], false);
+            let banned = r.demote_page_graded(k, now - 1, now, (120, 600), 3, 600).unwrap().2;
+            (banned, r.cooldown_until(k).map(|u| u - now))
+        };
+        assert_eq!(fast(&mut r, 5), (false, Some(120)));
+        assert_eq!(fast(&mut r, 126), (false, Some(600)));
+        assert_eq!(fast(&mut r, 727), (true, None));
+        assert!(r.is_host(k));
+        // Quiet for `forgive` frames as a tile after the first: a fast touch is a first one again.
+        let mut q = reg();
+        q.insert_tile(k, 0, &[0], false);
+        q.demote_page_graded(k, 0, 5, (120, 600), 3, 600).unwrap();
+        q.insert_tile(k, 0, &[0], false);
+        q.demote_page_graded(k, 125, 125 + 600, (120, 600), 3, 600).unwrap();
+        assert_eq!(q.cooldown_until(k), Some(725 + 120));
+        // A limit of one strike still has a second step, then the ban.
+        let mut one = reg();
+        for (now, banned) in [(1, false), (200, false), (900, true)] {
+            one.insert_tile(k, 0, &[0], false);
+            assert_eq!(one.demote_page_graded(k, now, now, (120, 600), 1, 600).unwrap().2, banned, "at {now}");
+        }
     }
 
     #[test]

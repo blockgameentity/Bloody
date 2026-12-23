@@ -1,7 +1,7 @@
 //! A shadow's life: made by the worker thread from the candidates dispatches report, checked once a
 //! tick, sent home by a CPU fault, a straddling view, a remap or an edge write.
 //!
-//! Locks: a shadow's `gate` is held while its bytes move (creation: protect, wait for the GPU, copy in;
+//! Locks: a shadow's `gate` is held while its bytes move (creation: protect, copy in, open while it waits for the GPU (`gpu_wait.rs`);
 //! demotion: retract, wait, copy back, unprotect). It is never held while waiting for the import table
 //! (`devmem_publish` runs after creation released it), so a faulting thread that holds the table (`held`)
 //! can be answered. `REG` is taken only for short bookkeeping, never across a GPU wait.
@@ -24,7 +24,7 @@ use super::device::{Buf, Seg, put_bytes, read_seg, segments, with_bytes};
 use super::home::{Life, finish_aborted};
 use super::plan::Plan;
 use super::watch::{self, Phase};
-use super::gpu_wait;
+use super::{gpu_wait, standing};
 use super::{
     C_BACKING_UPLOADS, C_BYTES_UP, C_CREATED, C_EDGE_CHECKS, C_FAILED, C_REFUSED, C_REFUSED_CPU, C_SMALL_CREATED, C_SMALL_REFRESHES, MIN_PAGES, NEXT_ID, PUBLISHED, REG,
     budget, max_bytes, min_bytes, publish, register_counters, ripe,
@@ -66,6 +66,8 @@ pub(super) struct Shadow {
 pub(super) enum Why {
     Plan(super::plan::Refuse),
     Banned,
+    /// A view in use straddles it (`standing.rs`): it would go home at that view's next resolution.
+    Standing,
     Overlap,
     Budget,
     Excluded,
@@ -159,6 +161,9 @@ pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
             return refuse(Why::Budget);
         }
     }
+    if standing::blocks(&plan) {
+        return refuse(Why::Standing);
+    }
     if super::screen::banned(start, len, plan.is_small()) {
         return refuse(Why::Excluded);
     }
@@ -208,7 +213,7 @@ pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
         return bail(&sh, &mut gate, Why::Aborted);
     }
     mark.phase(Phase::GpuWait);
-    if !gpu_wait::idle() {
+    if !gpu_wait::idle_ungated(&mut gate) {
         // The GPU did not finish what was issued: its bytes are not the range's truth to copy. Give the range back.
         tracing::warn!(start = format_args!("{start:#x}"), len, "VICTORY_VRAM_SHADOW: the GPU did not idle in time; no shadow for this range");
         return bail(&sh, &mut gate, Why::Device("the GPU did not idle in time".into()));

@@ -84,6 +84,7 @@ mod recent;
 pub(crate) mod audit;
 pub(crate) mod scratch;
 mod screen;
+mod standing;
 mod table;
 mod verdict;
 mod watch;
@@ -385,6 +386,7 @@ fn counts(out: &mut Vec<(String, u64)>) {
     audit::counts(out);
     watch::counts(out);
     gpu_wait::counts(out);
+    standing::counts(out);
     recent::counts(out);
     out.push(("vram_shadow.trap_redundant_releases".into(), hold::C_REDUNDANT.load(Relaxed)));
 }
@@ -675,6 +677,7 @@ fn check_view_miss(start: u64, len: u64, seq: u64) {
 fn demote_straddling(start: u64, len: u64) {
     for (_, id) in PUBLISHED.load().overlapping(start, len) {
         if let Some(sh) = shadow(id) {
+            standing::note(start, len, &sh.plan);
             // w137 side 2: 30 straddles and no line (the demotion log stops at 32): which view undid which shadow?
             static SAID: AtomicU64 = AtomicU64::new(0);
             if SAID.fetch_add(1, Relaxed) < 48 {

@@ -18,11 +18,19 @@
 //!   longer, and is given no history: the chain ends when its first link does;
 //! * a view with a banned page can never be whole: it starts at 600 frames;
 //! * a page the CPU touched: the same 30, 60, 120 frames and the ban, but [`forgive_frames`] quiet frames *as a tile* take a strike back;
-//! * a page the CPU touched within a few frames of its making (`fast_ban`): [`PROBATION`] frames at the first time (an initialisation that
-//!   was still running), the ban at the second;
+//! * a page the CPU touched within a few frames of its making (`fast_ban`): [`FIRST_PROBATION`] frames at the first time (an initialisation that
+//!   was still running), [`PROBATION`] at the second, the ban at the third (`VICTORY_COOLING_PROBATION`, below);
 //! * a page an importer took: `30 << n` up to 960 frames, with strikes of its own (`TileRegistry::demote_page_soft`).
 //!
-//! A page the title really writes every frame ends where it ended before: banned, after one more fault at most.
+//! A page the title really writes every frame ends where it ended before: banned, after two more faults at most.
+//!
+//! **The first probation (`VICTORY_COOLING_PROBATION`, default 120 frames; `=0` = one step of 600, then the ban).** A cooling page keeps every
+//! view over it on the host, whatever that view's other pages do. w239 (13 fps): 581 probations and 360 bans at a fast touch (a ban also follows an
+//! ordinary strike, so at least 221 probations did not end in one), each 600 frames, ~45 s, for the page and all its views. That is at most
+//! ~350k page-frames, against an estimated 180k of the ordinary 30-120 frame cooldowns. With a first step of 120 a page touched once is back
+//! five times sooner; a page that is written on gets the 600 frames at its second touch and the ban at its third: at most one demotion more
+//! for each (360 against w239's 5,081 fault demotions). A page whose writes end between the two steps is out for 720 frames, not 600.
+//! CPU-proved only: which kind of page is the common one needs a live A/B (`backoff.{probations,probation_seconds,probation_bans}`).
 
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
@@ -36,10 +44,13 @@ pub(super) const RELAPSE: u64 = 300;
 const MAX_SHIFT: u32 = 8;
 /// How long a page touched right after its making sits out the first time.
 pub(super) const PROBATION: u64 = 600;
+/// The first of the two probations (`first_probation`).
+const FIRST_PROBATION: u64 = 120;
 /// `30 << 5` = 960 frames: the longest an importer's demotions cool a page.
 const SOFT_SHIFT: u32 = 5;
 
 static PROBATIONS: AtomicU64 = AtomicU64::new(0);
+static PROBATION_SECONDS: AtomicU64 = AtomicU64::new(0);
 static PROBATION_BANS: AtomicU64 = AtomicU64::new(0);
 static FORGIVEN: AtomicU64 = AtomicU64::new(0);
 pub(super) static COLLATERAL_VIEWS: AtomicU64 = AtomicU64::new(0);
@@ -62,6 +73,17 @@ pub(super) fn enabled() -> bool {
 fn forgive_frames() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("VICTORY_VRAM_TILES_STRIKE_FORGIVE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(600))
+}
+
+/// Frames of the first probation; `None` = there is only the long one (`VICTORY_COOLING_PROBATION=0`).
+fn first_probation() -> Option<u64> {
+    static N: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| first_probation_for(std::env::var("VICTORY_COOLING_PROBATION").ok().as_deref()))
+}
+
+fn first_probation_for(v: Option<&str>) -> Option<u64> {
+    let n = v.and_then(|v| v.trim().parse().ok()).unwrap_or(FIRST_PROBATION);
+    (n != 0 && n < PROBATION).then_some(n)
 }
 
 /// One hold of a view or a window.
@@ -101,17 +123,33 @@ type Demoted<T> = Option<(TileEntry<T>, Vec<u64>)>;
 
 /// A CPU touch demotes `key`, a tile since `born`. `fast`: it came within the fast-ban age. `(base, strikes)` = `fault_cooldown()`.
 pub(super) fn cpu_touch<T>(
-    reg: &mut TileRegistry<T>, key: PageKey, born: u64, now: u64, fast: bool, (base, strikes): (u64, u32),
+    reg: &mut TileRegistry<T>, key: PageKey, born: u64, now: u64, fast: bool, limits: (u64, u32),
+) -> Demoted<T> {
+    cpu_touch_with(reg, key, born, now, fast, limits, first_probation())
+}
+
+fn cpu_touch_with<T>(
+    reg: &mut TileRegistry<T>, key: PageKey, born: u64, now: u64, fast: bool, (base, strikes): (u64, u32), first: Option<u64>,
 ) -> Demoted<T> {
     let forgive = forgive_frames();
     let had = reg.strikes_at(key, born, now, 0);
-    if reg.strikes_at(key, born, now, forgive) < had {
+    let had_now = reg.strikes_at(key, born, now, forgive);
+    if had_now < had {
         FORGIVEN.fetch_add(1, Relaxed);
     }
     // No strikes allowed at all (`VICTORY_VRAM_TILES_FAULT_STRIKES=0`): the plain rule bans at once.
     if fast && strikes != 0 {
-        let (entry, aliases, banned) = reg.demote_page_probation(key, born, now, PROBATION.max(base), strikes, forgive)?;
-        if banned { &PROBATION_BANS } else { &PROBATIONS }.fetch_add(1, Relaxed);
+        let long = PROBATION.max(base);
+        let (entry, aliases, banned) = match first {
+            Some(first) => reg.demote_page_graded(key, born, now, (first.max(base), long), strikes, forgive)?,
+            None => reg.demote_page_probation(key, born, now, long, strikes, forgive)?,
+        };
+        let cell = match banned {
+            true => &PROBATION_BANS,
+            false if first.is_some() && had_now != 0 => &PROBATION_SECONDS,
+            false => &PROBATIONS,
+        };
+        cell.fetch_add(1, Relaxed);
         return Some((entry, aliases));
     }
     reg.demote_page_backoff(key, born, now, Backoff { base, max_strikes: strikes, max_shift: 16, forgive })
@@ -127,6 +165,7 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     for (name, v) in [
         ("on", u64::from(enabled())),
         ("probations", PROBATIONS.load(Relaxed)),
+        ("probation_seconds", PROBATION_SECONDS.load(Relaxed)),
         ("probation_bans", PROBATION_BANS.load(Relaxed)),
         ("strikes_forgiven", FORGIVEN.load(Relaxed)),
         ("collateral_views", COLLATERAL_VIEWS.load(Relaxed)),

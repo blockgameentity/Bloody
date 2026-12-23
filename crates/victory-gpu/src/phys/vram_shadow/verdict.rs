@@ -22,8 +22,8 @@ use super::life::Why;
 const VERDICT_MIN: u64 = 256 << 10;
 const MAX_LINES: usize = 512;
 
-const KINDS: [&str; 11] = [
-    "plan", "banned", "overlap", "budget", "excluded", "not_physical", "cpu_written", "aborted", "slow", "device", "created",
+const KINDS: [&str; 12] = [
+    "plan", "banned", "overlap", "budget", "excluded", "not_physical", "cpu_written", "aborted", "slow", "device", "standing", "created",
 ];
 static COUNTS: [AtomicU64; KINDS.len()] = [const { AtomicU64::new(0) }; KINDS.len()];
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
@@ -41,7 +41,8 @@ fn kind(why: &Result<(), Why>) -> usize {
         Err(Why::Aborted) => 7,
         Err(Why::Slow) => 8,
         Err(Why::Device(_)) => 9,
-        Ok(()) => 10,
+        Err(Why::Standing) => 10,
+        Ok(()) => 11,
     }
 }
 
@@ -106,9 +107,10 @@ mod tests {
         assert_eq!(kind(&Ok(())), KINDS.len() - 1);
         assert_eq!(KINDS[kind(&Err(Why::CpuWritten { granules: 1, excluded: 0, hostile: 1, collateral: 0 }))], "cpu_written");
         assert_eq!(KINDS[kind(&Err(Why::Aborted))], "aborted");
+        assert_eq!(KINDS[kind(&Err(Why::Standing))], "standing");
         let base = 0x7a00_0000_0000u64;
         assert!(say(base, 6 << 20, 6));
         assert!(!say(base, 6 << 20, 6), "the same outcome is not said twice");
-        assert!(say(base, 6 << 20, 10), "a different outcome is");
+        assert!(say(base, 6 << 20, 11), "a different outcome is");
     }
 }
