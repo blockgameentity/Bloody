@@ -17,6 +17,7 @@ fn main() {
         "view_memo.blood",
         "table_hash.blood",
         "stamp_memo.blood",
+        "range_scan.blood",
     ] {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }

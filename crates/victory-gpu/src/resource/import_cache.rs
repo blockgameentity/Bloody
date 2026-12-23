@@ -235,6 +235,12 @@ fn root_device_address_inner(address: u64) -> (bool, u64) {
             return (true, base_dev + (address - lo));
         }
     }
+    if (tiles_ro || !tiles_on) && !crate::phys::clip::excluded_va(address) {
+        if let Some(device) = super::range_blood::lookup_host(address) {
+            root_hit();
+            return (true, device);
+        }
+    }
     let (imported, device) = if tiles_ro {
         if let Some(device) = super::host_device_address_of(address) {
             (true, device)

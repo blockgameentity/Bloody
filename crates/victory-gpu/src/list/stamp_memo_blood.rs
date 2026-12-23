@@ -245,7 +245,24 @@ pub(in crate::list) unsafe fn scan_table(
     n_slots: usize,
     out_slow: &mut [u32],
 ) -> Option<ScanStats> {
-    if n_slots == 0 || n_slots > 256 || out_slow.len() < n_slots {
+    unsafe {
+        scan_table_raw(table_host, n_slots, out_slow.as_mut_ptr(), out_slow.len())
+    }
+}
+
+/// Scans `n_slots` of `table_host` into a possibly uninitialized `out_slow_ptr`.
+///
+/// # Safety
+/// `table_host..table_host + n_slots * 32` must be readable and 4-byte aligned, and
+/// `out_slow_ptr` must be valid for writes of at least `out_slow_cap` `u32` elements.
+#[inline]
+pub(in crate::list) unsafe fn scan_table_raw(
+    table_host: u64,
+    n_slots: usize,
+    out_slow_ptr: *mut u32,
+    out_slow_cap: usize,
+) -> Option<ScanStats> {
+    if n_slots == 0 || n_slots > 256 || out_slow_cap < n_slots {
         return None;
     }
     let (dirty_any, dirty_filter, dirty_bits_ptr) = crate::target::dirty_snapshot();
@@ -286,7 +303,7 @@ pub(in crate::list) unsafe fn scan_table(
         let table = guard.as_ref()?;
         // SAFETY: static global arrays match exact constants; caller guarantees `table_host` readability.
         unsafe {
-            table.scan_batch(
+            table.scan_batch_raw(
                 crate::descriptor::frees_ptr(),
                 super::super::table_shared::key_epochs_ptr(),
                 dirty_bits_ptr,
@@ -294,7 +311,8 @@ pub(in crate::list) unsafe fn scan_table(
                 table_host as *const u32,
                 n_slots,
                 &params,
-                out_slow,
+                out_slow_ptr,
+                out_slow_cap,
             )
         }
     })?;

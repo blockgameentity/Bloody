@@ -403,9 +403,45 @@ impl BloodStampMemo {
         params: &ScanParams,
         out_slow: &mut [u32],
     ) -> Option<ScanStats> {
-        debug_assert!(out_slow.len() >= n_slots);
-        let mut stats = [0u64; 6];
-        // SAFETY: caller upholds all raw pointer readability guarantees and `out_slow` capacity.
+        unsafe {
+            self.scan_batch_raw(
+                frees_ptr,
+                key_epochs_ptr,
+                dirty_bits_ptr,
+                unindexed_bits_ptr,
+                table_words_ptr,
+                n_slots,
+                params,
+                out_slow.as_mut_ptr(),
+                out_slow.len(),
+            )
+        }
+    }
+
+    /// Scans up to `n_slots` 32-byte descriptor slots into a caller-provided raw output buffer
+    /// (which may be uninitialized; only `out_slow_ptr[..stats.slow_count]` is written).
+    ///
+    /// # Safety
+    /// Same as [`Self::scan_batch`], plus `out_slow_ptr` must be valid for writes of at least
+    /// `out_slow_cap` `u32` elements.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn scan_batch_raw(
+        &self,
+        frees_ptr: *const u32,
+        key_epochs_ptr: *const u32,
+        dirty_bits_ptr: *const u64,
+        unindexed_bits_ptr: *const u64,
+        table_words_ptr: *const u32,
+        n_slots: usize,
+        params: &ScanParams,
+        out_slow_ptr: *mut u32,
+        out_slow_cap: usize,
+    ) -> Option<ScanStats> {
+        debug_assert!(out_slow_cap >= n_slots);
+        let mut stats = std::mem::MaybeUninit::<[u64; 6]>::uninit();
+        // SAFETY: caller upholds all raw pointer readability guarantees and `out_slow_cap` capacity;
+        // `victory_blood_stamp_scan_batch` initializes all 6 `stats` elements before returning 1.
         let ok = unsafe {
             victory_blood_stamp_scan_batch(
                 self.ctrl.as_ptr(),
@@ -426,13 +462,15 @@ impl BloodStampMemo {
                 table_words_ptr,
                 n_slots * 8,
                 params as *const ScanParams,
-                out_slow.as_mut_ptr(),
-                out_slow.len(),
-                stats.as_mut_ptr(),
-                stats.len(),
+                out_slow_ptr,
+                out_slow_cap,
+                stats.as_mut_ptr().cast::<u64>(),
+                6,
             )
         };
         if ok == 1 {
+            // SAFETY: kernel initialized all 6 entries on returning 1.
+            let stats = unsafe { stats.assume_init() };
             Some(ScanStats {
                 scanned_len: stats[0] as usize,
                 slow_count: stats[1] as usize,

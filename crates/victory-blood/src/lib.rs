@@ -2,6 +2,7 @@
 //! they are measured against.
 
 pub mod raw;
+pub mod range_scan;
 pub mod table_hash;
 pub mod tuned;
 pub mod win64;

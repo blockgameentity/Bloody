@@ -266,15 +266,73 @@ pub(crate) fn stamp_table(table_host: u64, max_slots: u64) -> Scanned {
 /// what a stamp left in them still holds when the caller has validated the entry that made `prev` (`table_slots`).
 pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u64]>) -> Scanned {
     let _t = crate::counters::time(crate::counters::Stage::TableStamp);
-    let _stall = super::stamp_stall::enter_table(table_host);
     // The title's own fill said how many slots the table has (`table_fill`).
     let max_slots = if super::table_fill::hooked() {
         super::table_fill::count_at(table_host).map_or(max_slots, |n| n.min(max_slots))
     } else {
         max_slots
     };
-    // Read slots 0..probe once and reuse them in the scan loop below.
     let probe = max_slots.min(4) as usize;
+    #[cfg(test)]
+    let witness_forced = super::stamp_witness::TEST_ON.with(std::cell::Cell::get) == Some(true);
+    #[cfg(not(test))]
+    let witness_forced = false;
+    // Blood AVX2 batch root-table fast path (`VICTORY_BLOOD_STAMP_MEMO=1`): runs BEFORE the
+    // probe `view_of_record`, `reach`, `prefetch`, `stamp_witness`, and `stamp_stall` wrapper work.
+    // Scans all slots in one zero-`setjmp` call, completes all pure `Unwritten` hits directly,
+    // and falls back to Rust only for slow-path slots.
+    if super::stamp_memo::blood::enabled()
+        && super::stamp_memo::blood::batch_enabled()
+        && super::stamp_memo::enabled()
+        && prev.is_none()
+        && !witness_forced
+        && max_slots <= 256
+        && !crate::desc_trace::enabled()
+        && !crate::phys::vram_tiles::coherent::observing()
+        && super::heap_transient::all_unindexed(table_host, max_slots)
+    {
+        let mut slow = std::mem::MaybeUninit::<[u32; 256]>::uninit();
+        let slow_ptr = slow.as_mut_ptr().cast::<u32>();
+        // SAFETY: `table_host..table_host + max_slots * 32` is readable (`max_slots_at`);
+        // `scan_table_raw` writes only `0..stats.slow_count`.
+        if let Some(stats) = unsafe { super::stamp_memo::blood::scan_table_raw(table_host, max_slots as usize, slow_ptr, 256) } {
+            dump_table(table_host, table_host + max_slots * 32);
+            // If `hits > 0 && zeros < 4`, at least one of the first 4 slots was a valid memoized
+            // record, so `is_table` is guaranteed true without reading `head[..probe]`.
+            let guaranteed_table = stats.hits > 0 && stats.zeros < 4;
+            if !guaranteed_table && !probe_is_table(table_host, probe) {
+                return Scanned { settled: true, len: probe as u64, skipped: 0 };
+            }
+            let mut settled = true;
+            if stats.slow_count != 0 {
+                let _stall = super::stamp_stall::enter_table(table_host);
+                // SAFETY: `stats.slow_count <= max_slots <= 256` entries were initialized by `scan_table_raw`.
+                let slow_slice = unsafe { std::slice::from_raw_parts(slow_ptr, stats.slow_count) };
+                for &idx in slow_slice {
+                    let slot_addr = table_host + u64::from(idx) * 32;
+                    // SAFETY: `idx < stats.scanned_len <= max_slots`.
+                    let words = unsafe { (slot_addr as *const [u32; 3]).read_unaligned() };
+                    if super::stamp::stamp_slot_with(slot_addr, Some(words)) == Stamp::Retry {
+                        settled = false;
+                    }
+                }
+            }
+            super::stamp_memo::blood::note_batch_hits(stats.hits, stats.kind0_hits);
+            if stats.zeros != 0 {
+                UNTAGGED_ZERO.fetch_add(stats.zeros, Ordering::Relaxed);
+            }
+            if stats.stopped_foreign {
+                UNTAGGED_FOREIGN.fetch_add(1, Ordering::Relaxed);
+            }
+            let len = stats.scanned_len as u64;
+            if super::table_census::enabled() {
+                super::table_census::note(table_host, len.min(max_slots));
+            }
+            return Scanned { settled, len, skipped: 0 };
+        }
+    }
+    let _stall = super::stamp_stall::enter_table(table_host);
+    // Read slots 0..probe once and reuse them in the scan loop below.
     let mut head = [[0u32; 3]; 4];
     for (i, dst) in head[..probe].iter_mut().enumerate() {
         // SAFETY: `table_host + i * 32..+32` is readable (`max_slots_at`).
@@ -309,45 +367,6 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
     let ahead = super::stamp_memo::prefetch::AHEAD as u64;
     let mut witness = super::stamp_witness::Scan::begin();
     witness.note_fill(table_host);
-    // Blood AVX2 batch root-table fast path (`VICTORY_BLOOD_STAMP_MEMO=1`): scans all slots in
-    // one zero-`setjmp` call, completes all pure `Unwritten` hits directly, and returns only the
-    // compact list of slots needing Rust slow-path work.
-    if super::stamp_memo::blood::enabled()
-        && super::stamp_memo::blood::batch_enabled()
-        && super::stamp_memo::enabled()
-        && prev.is_none()
-        && !witness.on()
-        && max_slots <= 256
-        && !crate::desc_trace::enabled()
-        && !crate::phys::vram_tiles::coherent::observing()
-        && super::heap_transient::all_unindexed(table_host, max_slots)
-    {
-        let mut slow = [0u32; 256];
-        // SAFETY: `table_host..table_host + max_slots * 32` is readable (`max_slots_at`).
-        if let Some(stats) = unsafe { super::stamp_memo::blood::scan_table(table_host, max_slots as usize, &mut slow[..max_slots as usize]) } {
-            let mut settled = true;
-            for &idx in &slow[..stats.slow_count] {
-                let slot_addr = table_host + u64::from(idx) * 32;
-                // SAFETY: `idx < stats.scanned_len <= max_slots`.
-                let words = unsafe { (slot_addr as *const [u32; 3]).read_unaligned() };
-                if super::stamp::stamp_slot_with(slot_addr, Some(words)) == Stamp::Retry {
-                    settled = false;
-                }
-            }
-            super::stamp_memo::blood::note_batch_hits(stats.hits, stats.kind0_hits);
-            if stats.zeros != 0 {
-                UNTAGGED_ZERO.fetch_add(stats.zeros, Ordering::Relaxed);
-            }
-            if stats.stopped_foreign {
-                UNTAGGED_FOREIGN.fetch_add(1, Ordering::Relaxed);
-            }
-            let len = stats.scanned_len as u64;
-            if super::table_census::enabled() {
-                super::table_census::note(table_host, len.min(max_slots));
-            }
-            return Scanned { settled, len, skipped: 0 };
-        }
-    }
     let words_at = |j: u64| -> Option<[u32; 3]> {
         if j >= reach.get() {
             return None;
@@ -455,9 +474,33 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
     Scanned { settled, len, skipped }
 }
 
+/// Checks whether any of the first `probe` slots is a valid view record (matching the
+/// `is_table` rule of [`stamp_table_with`]).
+#[cold]
+fn probe_is_table(table_host: u64, probe: usize) -> bool {
+    for i in 0..probe {
+        // SAFETY: `table_host + i * 32..+32` is readable (`max_slots_at`).
+        let w = unsafe { ((table_host + (i as u64) * 32) as *const [u32; 3]).read_unaligned() };
+        if w[0] == 0x4549_5676
+            && (matches!(w[2] >> 30, 1 | 2) || crate::descriptor::view_of_record(w).is_some())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn dump_bloom_mask(addr: u64) -> u64 {
+    let b0 = (addr >> 5) & 63;
+    let b1 = ((addr >> 11) ^ (addr >> 17)) & 63;
+    (1u64 << b0) | (1u64 << b1)
+}
+
 /// One line per distinct table (the first 24): its first four slots, which
 /// are view records, and what each constant-buffer view holds -- the values
 /// a blit pass multiplies by, read when the root argument is set.
+#[inline]
 fn dump_table(table_host: u64, readable_end: u64) {
     if table_host.saturating_add(128) > readable_end {
         return;
@@ -471,9 +514,16 @@ fn dump_table(table_host: u64, readable_end: u64) {
     // Once 24 tables are listed, the list is fixed: a table not in it (nearly every
     // publish of a frame, on every recording thread) is told so without the lock.
     static LISTED: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
+    static LISTED_BLOOM: AtomicU64 = AtomicU64::new(0);
     static FULL: AtomicBool = AtomicBool::new(false);
-    if FULL.load(Ordering::Acquire) && !LISTED.iter().any(|a| a.load(Ordering::Relaxed) == table_host) {
-        return;
+    if FULL.load(Ordering::Acquire) {
+        let mask = dump_bloom_mask(table_host);
+        if (LISTED_BLOOM.load(Ordering::Relaxed) & mask) != mask {
+            return;
+        }
+        if !LISTED.iter().any(|a| a.load(Ordering::Relaxed) == table_host) {
+            return;
+        }
     }
     let times = {
         let mut seen = SEEN.lock();
@@ -488,6 +538,7 @@ fn dump_table(table_host: u64, readable_end: u64) {
             }
             None => {
                 LISTED[seen.len()].store(table_host, Ordering::Relaxed);
+                LISTED_BLOOM.fetch_or(dump_bloom_mask(table_host), Ordering::Release);
                 seen.push((table_host, 1));
                 1
             }

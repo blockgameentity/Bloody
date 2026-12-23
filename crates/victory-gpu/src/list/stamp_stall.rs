@@ -58,6 +58,7 @@ const KINDS: [&str; 10] = [
     "job table stamp",
 ];
 
+#[repr(align(64))]
 struct Entry {
     start_ms: AtomicU64,
     addr: AtomicU64,
@@ -186,12 +187,24 @@ impl Drop for Guard {
     }
 }
 
+static WATCHER_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
 fn ensure_watcher() {
+    if WATCHER_STARTED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    ensure_watcher_slow();
+}
+
+#[cold]
+fn ensure_watcher_slow() {
     let mut w = WATCHER.lock();
     if w.is_some() {
         return;
     }
     *w = Some(());
+    WATCHER_STARTED.store(true, std::sync::atomic::Ordering::Release);
     victory_core::pagecache::psi_baseline();
     crate::counters::register_provider(fields);
     if let Err(e) = std::thread::Builder::new().name("stamp-stall".into()).spawn(watch) {
