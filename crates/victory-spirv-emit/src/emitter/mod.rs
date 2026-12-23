@@ -108,6 +108,7 @@ mod tests_compute_opt;
 #[cfg(test)]
 mod tests_compute_opt_calls;
 pub(crate) mod reg_opt;
+pub(crate) mod flag_pack;
 mod reg_opt_cfg;
 mod reg_opt_meta;
 pub(crate) mod licm;
@@ -169,6 +170,7 @@ pub(crate) use lane_exact::exact_wanted as lane_exact_wanted;
 pub(crate) use exact_regions::exact_structure;
 pub(crate) use lane_exact::retrying as lane_exact_retrying;
 mod lane_xchg;
+pub(crate) mod lane_batch;
 mod wave_reduce;
 pub mod whole_wave;
 pub mod split_hazard;

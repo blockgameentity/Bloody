@@ -58,10 +58,9 @@ pub(crate) fn run_counted(spirv: Vec<u8>) -> (Vec<u8>, usize) {
     }
 }
 
-/// Whether the empty-selection fold runs on every module and not only the big ones and those that
-/// lost a dead private store (`VICTORY_DEAD_BRANCHES_ALL=1`; default off: it fuses the blocks of small
-/// modules whose register stores the CPU-simulator tests count, 17 of them fail with it on).
-fn fold_all() -> bool {
+/// Whether the empty-selection fold runs on every module (and again after `compute_opt::apply_calls`)
+/// rather than only big modules and those that lost a dead private store (`VICTORY_DEAD_BRANCHES_ALL=1`).
+pub(crate) fn fold_all() -> bool {
     std::env::var_os("VICTORY_DEAD_BRANCHES_ALL").is_some_and(|v| v == "1")
 }
 

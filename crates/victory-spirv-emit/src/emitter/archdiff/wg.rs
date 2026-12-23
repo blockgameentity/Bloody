@@ -336,6 +336,19 @@ pub(super) fn compare_translated(
             );
         }
     }
+    let static_stores: BTreeMap<u32, usize> = victory_spirv::parse::parse(&module)
+        .map(|code| {
+            let mut m = BTreeMap::new();
+            for i in code {
+                if i.op == 62
+                    && let Some(&ptr) = i.operands().first()
+                {
+                    *m.entry(ptr).or_insert(0) += 1;
+                }
+            }
+            m
+        })
+        .unwrap_or_default();
     for (k, vars) in g.vars.iter().enumerate() {
         let (r, lane) = (&runs[k / width], k % width);
         let sg = k / subgroup as usize;
@@ -351,7 +364,14 @@ pub(super) fn compare_translated(
             if !matches!(key, Key::V(_)) && r.written.get(key).is_some_and(|e| e >> lane & 1 == 0) {
                 continue;
             }
-            let threshold = if p.inputs.iter().any(|(r, _)| *r == reg) { 2 } else { 1 };
+            let seeded = p.inputs.iter().any(|(r, _)| *r == reg);
+            let threshold = if seeded {
+                let single_fused = by_reg.get(&reg).is_some_and(|id| static_stores.get(id).copied().unwrap_or(0) == 1)
+                    && r.written.get(key).is_some_and(|e| e >> lane & 1 != 0);
+                if single_fused { 1 } else { 2 }
+            } else {
+                1
+            };
             let Some(id) = by_reg.get(&reg).filter(|id| g.stores[k].get(id).copied().unwrap_or(0) >= threshold) else { continue };
             let got = match vars.get(id) {
                 Some(Val::Int(v)) => *v,
