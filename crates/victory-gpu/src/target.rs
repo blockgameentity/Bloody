@@ -69,6 +69,23 @@ pub(crate) struct Target {
     pub(crate) stencil_uav_twin: Option<depth_twin::DepthUavTwin>,
 }
 
+impl Target {
+    /// Updates `last_used_frame` only when it differs from `frame`, avoiding
+    /// cache-line invalidation across concurrent reader threads.
+    #[inline]
+    pub(crate) fn touch_frame(&self, frame: u64) {
+        touch_frame_atomic(&self.last_used_frame, frame);
+    }
+}
+
+/// Shared helper for [`Target::touch_frame`]: skips the store when unchanged.
+#[inline]
+pub(super) fn touch_frame_atomic(slot: &AtomicU64, frame: u64) {
+    if slot.load(Ordering::Relaxed) != frame {
+        slot.store(frame, Ordering::Relaxed);
+    }
+}
+
 /// The images made so far, by the title resource they stand for (64-shard map).
 static TARGETS: shards::ShardedTargets = shards::ShardedTargets::new("targets");
 
@@ -145,6 +162,8 @@ pub(crate) mod shown_async;
 mod storage;
 pub(crate) mod texsrc;
 pub(crate) mod tex_modes;
+#[cfg(test)]
+mod read_probe_tests;
 #[cfg(test)]
 mod xor_tests;
 pub(crate) use storage::{storage_placed_view, storage_read_view, storage_view};
@@ -408,10 +427,9 @@ pub(crate) use placed::{sampled_placed_view, view_for_existing as view_for_place
 /// size: `(image, view, format, width, height)`, all of them numbers so this
 /// crate keeps its distance from `ash`.
 pub(crate) fn handles(resource: This) -> Option<(u64, u64, i32, u32, u32)> {
+    let frame = crate::frame::current();
     TARGETS.with_ref(resource as usize, |target| {
-        target
-            .last_used_frame
-            .store(crate::frame::current(), Ordering::Relaxed);
+        target.touch_frame(frame);
         let description = target.image.description();
         (
             target.image.raw(),

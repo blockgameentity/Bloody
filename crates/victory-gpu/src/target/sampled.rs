@@ -4,14 +4,12 @@
 //! of its first stamp (`prep` workers) is checked against the memory before
 //! anyone samples it.
 
-use std::sync::atomic::Ordering;
-
 use victory_vulkan::device::Device;
 use victory_vulkan::view_shape::ViewShape;
 
 use super::{
     Plane, TARGETS, UPLOADED, detile, gpu_detile, image_or_reuse, linear_mip0, phys_cache,
-    placed::view_from, prep, span, uploaded_with_phys,
+    placed::{cached_view_from, view_from}, prep, span, uploaded_with_phys,
 };
 use crate::object::This;
 
@@ -73,13 +71,20 @@ fn cached_view(
     view_dxgi: u32,
     shape: ViewShape,
 ) -> Option<Option<(u64, bool)>> {
-    let hit = TARGETS.with_mut(key, |target| {
-        target
-            .last_used_frame
-            .store(crate::frame::current(), Ordering::Relaxed);
-        let raw = view_from(device, target, first, plane, view_dxgi, shape)?;
-        Some((raw, target.image.is_general()))
+    let frame = crate::frame::current();
+    let probed = TARGETS.with_ref(key, |target| {
+        target.touch_frame(frame);
+        cached_view_from(target, first, plane, view_dxgi, shape)
+            .map(|opt| opt.map(|raw| (raw, target.image.is_general())))
     })?;
+    let hit = match probed {
+        Some(hit) => hit,
+        None => TARGETS.with_mut(key, |target| {
+            target.touch_frame(frame);
+            let raw = view_from(device, target, first, plane, view_dxgi, shape)?;
+            Some((raw, target.image.is_general()))
+        })?,
+    };
     let Some((raw, is_general)) = hit else {
         return Some(None);
     };
@@ -104,17 +109,32 @@ pub(super) fn make(
     }
     let _texture = crate::counters::time(crate::counters::Stage::Texture);
     let (reused, sro, phys_info) = image_or_reuse(device, resource, &desc, None)?;
-    let (img, raw, img_desc, tracked) = TARGETS
-        .with_mut(key, |target| {
-            let raw = view_from(device, target, first, plane, view_dxgi, shape)?;
-            Some((
-                std::sync::Arc::clone(&target.image),
-                raw,
-                target.image.description(),
-                std::sync::Arc::clone(&target._tracked),
-            ))
+    let probed = TARGETS.with_ref(key, |target| {
+        cached_view_from(target, first, plane, view_dxgi, shape).map(|opt| {
+            opt.map(|raw| {
+                (
+                    std::sync::Arc::clone(&target.image),
+                    raw,
+                    target.image.description(),
+                    std::sync::Arc::clone(&target._tracked),
+                )
+            })
         })
-        .flatten()?;
+    })?;
+    let (img, raw, img_desc, tracked) = match probed {
+        Some(res) => res?,
+        None => TARGETS
+            .with_mut(key, |target| {
+                let raw = view_from(device, target, first, plane, view_dxgi, shape)?;
+                Some((
+                    std::sync::Arc::clone(&target.image),
+                    raw,
+                    target.image.description(),
+                    std::sync::Arc::clone(&target._tracked),
+                ))
+            })
+            .flatten()?,
+    };
     let needed = victory_vulkan::upload::byte_size_3d(
         img_desc.format, img_desc.width, img_desc.height, img_desc.depth,
     )?;

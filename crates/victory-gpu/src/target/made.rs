@@ -535,11 +535,10 @@ pub(crate) fn retire(key: usize) {
 /// Updates `last_used_frame` on `key` when a cached descriptor or image is reused.
 /// Returns whether `key` still has an image.
 pub(crate) fn touch(key: usize) -> bool {
+    let frame = crate::frame::current();
     TARGETS
         .with_ref(key, |target| {
-            target
-                .last_used_frame
-                .store(crate::frame::current(), Ordering::Relaxed);
+            target.touch_frame(frame);
         })
         .is_some()
 }
@@ -547,6 +546,19 @@ pub(crate) fn touch(key: usize) -> bool {
 /// Records that Set 1 `slot` now holds `view_raw` belonging to `key`.
 /// Returns `false` if `key` was already retired or replaced before binding.
 pub(crate) fn note_bound_slot(key: usize, slot: u32, view_raw: u64) -> bool {
+    match TARGETS.with_ref(key, |target| {
+        if !target.owns_view(view_raw) {
+            Some(false)
+        } else if target.bound_slots.contains(&slot) {
+            Some(true)
+        } else {
+            None
+        }
+    }) {
+        Some(Some(res)) => return res,
+        None => return false,
+        Some(None) => {}
+    }
     TARGETS
         .with_mut(key, |target| {
             if !target.owns_view(view_raw) {
@@ -563,6 +575,19 @@ pub(crate) fn note_bound_slot(key: usize, slot: u32, view_raw: u64) -> bool {
 /// Records that Set 2 `slot` now holds storage `view_raw` belonging to `key`.
 /// Returns `false` if `key` was already retired or replaced before binding.
 pub(crate) fn note_bound_storage_slot(key: usize, slot: u32, view_raw: u64) -> bool {
+    match TARGETS.with_ref(key, |target| {
+        if !target.owns_view(view_raw) {
+            Some(false)
+        } else if target.bound_storage_slots.contains(&slot) {
+            Some(true)
+        } else {
+            None
+        }
+    }) {
+        Some(Some(res)) => return res,
+        None => return false,
+        Some(None) => {}
+    }
     TARGETS
         .with_mut(key, |target| {
             if !target.owns_view(view_raw) {

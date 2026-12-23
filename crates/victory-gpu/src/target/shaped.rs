@@ -18,6 +18,39 @@ use super::plane::Plane;
 /// `(first mip, plane, storage, shape.key(view_dxgi))`.
 pub(crate) type ShapedKey = (u32, Plane, bool, u64);
 
+/// Normalises `(storage, view_dxgi, shape)` into the `Target::shaped` cache key.
+fn shaped_key_for(
+    rel: u32,
+    plane: Plane,
+    view_dxgi: u32,
+    storage: bool,
+    shape: ViewShape,
+) -> (ViewShape, ShapedKey) {
+    let shape = if storage { shape.with_swizzle(0) } else { shape };
+    let cache_dxgi = if plane == Plane::Default { view_dxgi } else { 0 };
+    (shape, shaped_key(rel, plane, storage, cache_dxgi, shape))
+}
+
+/// Read-only probe for a previously cached shaped view on `target`.
+pub(super) fn cached_shaped_view(
+    target: &Target,
+    rel: u32,
+    plane: Plane,
+    view_dxgi: u32,
+    storage: bool,
+    shape: ViewShape,
+) -> Option<u64> {
+    let (_, key) = shaped_key_for(rel, plane, view_dxgi, storage, shape);
+    cached_shaped_lookup(target.shaped.iter().map(|(k, v)| (*k, v.raw())), key)
+}
+
+pub(super) fn cached_shaped_lookup(
+    mut entries: impl Iterator<Item = (ShapedKey, u64)>,
+    key: ShapedKey,
+) -> Option<u64> {
+    entries.find(|(k, _)| *k == key).map(|(_, raw)| raw)
+}
+
 /// The `VkImageView` raw handle of `target` for a `shape` that needs a view of
 /// its own (`ViewShape::own_view`), from the mip `rel` on, for `plane` and
 /// `view_dxgi` (`0` = the image's own format), made once and kept. `None` (so
@@ -32,11 +65,9 @@ pub(super) fn shaped_view(
     storage: bool,
     shape: ViewShape,
 ) -> Option<u64> {
-    let shape = if storage { shape.with_swizzle(0) } else { shape };
-    let cache_dxgi = if plane == Plane::Default { view_dxgi } else { 0 };
-    let key = shaped_key(rel, plane, storage, cache_dxgi, shape);
-    if let Some((_, view)) = target.shaped.iter().find(|(k, _)| *k == key) {
-        return Some(view.raw());
+    let (shape, key) = shaped_key_for(rel, plane, view_dxgi, storage, shape);
+    if let Some(raw) = cached_shaped_lookup(target.shaped.iter().map(|(k, v)| (*k, v.raw())), key) {
+        return Some(raw);
     }
     let sel = match plane {
         Plane::Default => ViewPlane::Default,
@@ -52,7 +83,7 @@ pub(super) fn shaped_view(
 }
 
 /// The key of a view in `Target::shaped`.
-fn shaped_key(rel: u32, plane: Plane, storage: bool, cache_dxgi: u32, shape: ViewShape) -> ShapedKey {
+pub(super) fn shaped_key(rel: u32, plane: Plane, storage: bool, cache_dxgi: u32, shape: ViewShape) -> ShapedKey {
     (rel, plane, storage, shape.key(cache_dxgi))
 }
 

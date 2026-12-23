@@ -126,9 +126,23 @@ pub fn reclaimed_dead_total() -> u64 {
     RECLAIMED_DEAD_TOTAL.load(Ordering::Relaxed)
 }
 
+static LAST_MAINTAIN_FRAME: AtomicU64 = AtomicU64::new(0);
+
 /// Runs periodic dead-texture reclamation and P6 VRAM budget LRU eviction.
 pub(crate) fn maintain(current_frame: u64) {
     super::footprint::register();
+    if current_frame != 0 {
+        let prev = LAST_MAINTAIN_FRAME.load(Ordering::Relaxed);
+        if prev >= current_frame {
+            return;
+        }
+        if LAST_MAINTAIN_FRAME
+            .compare_exchange(prev, current_frame, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+    }
     #[cfg(target_os = "linux")]
     crate::phys::clip::maintain();
     super::feedback::pump(current_frame);

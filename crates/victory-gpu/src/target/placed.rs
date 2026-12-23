@@ -35,10 +35,26 @@ use crate::resource::ResourceDesc;
 /// textures with at least 3 mips so the host `VkImage` skips mip 0 (75% less VRAM, 4x less detile
 /// work). **Off by default**: mip 0 is resident and the world is shown at the title's full
 /// resolution; the clamp halves it for every eligible texture (it was on by default before).
-fn mip_clamp_shift(desc: &ResourceDesc, has_layout: bool) -> u32 {
+fn mip_clamp_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let enabled = *ON.get_or_init(|| clamp_enabled(std::env::var("VICTORY_MIP_CLAMP").ok().as_deref()));
-    clamp_shift(enabled, desc, has_layout)
+    *ON.get_or_init(|| clamp_enabled(std::env::var("VICTORY_MIP_CLAMP").ok().as_deref()))
+}
+
+fn mip_clamp_shift(desc: &ResourceDesc, has_layout: bool) -> u32 {
+    clamp_shift(mip_clamp_enabled(), desc, has_layout)
+}
+
+/// Fast path for [`mip_range`]: when `first == 0` and O14 mip clamping is off
+/// (the default), both upload base and view start are guaranteed to be `0`
+/// without querying `resource::texture_layout`.
+#[inline]
+fn fast_mip_range(first: u32) -> Option<(u32, u32)> {
+    fast_mip_range_with(mip_clamp_enabled(), first)
+}
+
+#[inline]
+pub(super) fn fast_mip_range_with(clamp_on: bool, first: u32) -> Option<(u32, u32)> {
+    (first == 0 && !clamp_on).then_some((0, 0))
 }
 
 fn clamp_enabled(var: Option<&str>) -> bool {
@@ -119,10 +135,72 @@ fn insert_aliased_target(
             .get_or_insert_with(HashMap::new)
             .insert(key, *desc);
     }
+    let probed = TARGETS.with_ref(key, |target| {
+        target.touch_frame(frame);
+        cached_view_from(target, first, plane, view_dxgi, shape)
+    })?;
+    if let Some(hit) = probed {
+        return hit;
+    }
     TARGETS.with_mut(key, |target| {
-        target.last_used_frame.store(frame, Ordering::Relaxed);
+        target.touch_frame(frame);
         view_from(device, target, first, plane, view_dxgi, shape)
     })?
+}
+
+/// Shared read-first control flow for placed-view lookups where `target.from > base`
+/// must return `Err(())` so the caller can retire and recreate from an earlier mip.
+#[inline]
+pub(super) fn resolve_placed_hit_with<R>(
+    read_probe: impl FnOnce() -> Option<Result<Option<R>, ()>>,
+    write_fallback: impl FnOnce() -> Option<Result<R, ()>>,
+) -> Option<Result<R, ()>> {
+    match read_probe()? {
+        Ok(Some(res)) => Some(Ok(res)),
+        Err(()) => Some(Err(())),
+        Ok(None) => write_fallback(),
+    }
+}
+
+/// Looks up `(view_raw, sro)` for an existing target at `key` using a shared
+/// read lock first, falling back to a write lock only when a sub-view or
+/// format-cast view must be created.
+fn read_first_alias_view(
+    device: &Device,
+    key: usize,
+    frame: u64,
+    check_base: Option<u32>,
+    view_first: u32,
+    plane: Plane,
+    view_dxgi: u32,
+    resource_dxgi: u32,
+    shape: ViewShape,
+) -> Option<Result<Option<(u64, bool)>, ()>> {
+    let quiet_dxgi = alias_view_dxgi_quiet(view_dxgi, resource_dxgi, plane);
+    resolve_placed_hit_with(
+        || {
+            TARGETS.with_ref(key, |target| {
+                if check_base.is_some_and(|base| target.from > base) {
+                    return Err(());
+                }
+                target.touch_frame(frame);
+                let sro = !target.image.is_general();
+                Ok(cached_view_from(target, view_first, plane, quiet_dxgi, shape)
+                    .map(|opt| opt.map(|raw| (raw, sro))))
+            })
+        },
+        || {
+            let dxgi = alias_view_dxgi(view_dxgi, resource_dxgi, plane);
+            TARGETS.with_mut(key, |target| {
+                if check_base.is_some_and(|base| target.from > base) {
+                    return Err(());
+                }
+                target.touch_frame(frame);
+                let sro = !target.image.is_general();
+                Ok(view_from(device, target, view_first, plane, dxgi, shape).map(|raw| (raw, sro)))
+            })
+        },
+    )
 }
 
 /// Resolves and caches a secondary `(first, plane, view_dxgi, shape)` view
@@ -142,20 +220,26 @@ pub(crate) fn view_for_existing(
     let frame = crate::frame::current();
     let (base, view_first) = if written_alias {
         (first, first)
+    } else if let Some(fast) = fast_mip_range(first) {
+        fast
     } else {
         let texture = crate::resource::texture_layout(desc).filter(|t| t.planes.len() == 1);
         mip_range(desc, first, texture.as_ref().map(|t| &t.planes[0].layout))
     };
-    TARGETS
-        .with_mut(owner, |target| {
-            if !written_alias && target.from > base {
-                return None;
-            }
-            target.last_used_frame.store(frame, Ordering::Relaxed);
-            let sro = !target.image.is_general();
-            let dxgi = alias_view_dxgi(view_dxgi, desc.shape_summary().1, plane);
-            view_from(device, target, view_first, plane, dxgi, shape).map(|raw| (raw, sro))
-        })?
+    let check_base = (!written_alias).then_some(base);
+    read_first_alias_view(
+        device,
+        owner,
+        frame,
+        check_base,
+        view_first,
+        plane,
+        view_dxgi,
+        desc.shape_summary().1,
+        shape,
+    )?
+    .ok()
+    .flatten()
 }
 
 // Where a placed texture's time goes outside the stage timers (`dur.placed_*` in `counters-*.json`):
@@ -182,46 +266,53 @@ pub(crate) fn sampled_placed_view(
     }
     let prelude = PLACED_PRELUDE.time();
     let frame = crate::frame::current();
+    let resource_dxgi = desc.shape_summary().1;
     // The texels here are a GPU-written image's (a committed UAV over this
     // memory): show that image, never a copy made from memory nobody wrote.
     if let Some(owner) = crate::hazard::written_alias(addr, desc) {
         super::gpu_detile::wait_if_pending_owner(owner);
-        if let Some(hit) = TARGETS
-            .with_mut(owner, |target| {
-                target.last_used_frame.store(frame, Ordering::Relaxed);
-                let sro = !target.image.is_general();
-                let dxgi = alias_view_dxgi(view_dxgi, desc.shape_summary().1, plane);
-                view_from(device, target, first, plane, dxgi, shape).map(|raw| (raw, sro))
-            })
-            .flatten()
-        {
+        if let Some(Ok(Some(hit))) = read_first_alias_view(
+            device,
+            owner,
+            frame,
+            None,
+            first,
+            plane,
+            view_dxgi,
+            resource_dxgi,
+            shape,
+        ) {
             return Some(hit);
         }
     }
     crate::hazard::note_bind(crate::hazard::Side::Sampled, addr as usize, addr, desc, "srv_placed");
     let key = addr as usize;
     super::gpu_detile::wait_if_pending_owner(key);
-    let texture = crate::resource::texture_layout(desc).filter(|t| t.planes.len() == 1);
-    let (base, view_first) = mip_range(desc, first, texture.as_ref().map(|t| &t.planes[0].layout));
-    let mip_shift = mip_shift_for(desc, texture.is_some(), base);
-    if let Some(hit) = TARGETS.with_mut(key, |target| {
-        if target.from <= base {
-            target.last_used_frame.store(frame, Ordering::Relaxed);
-            let sro = !target.image.is_general();
-            // A target already under this address may have been made from another resource's
-            // description (a placed `R32_UINT` UAV that packs `R9G9B9E5`/`R11G11B10`, made by
-            // `storage_placed_view`, which `hazard::written_alias` need not recognise): a null-desc
-            // SRV must view it as *this* resource's format, as the written-alias branch does, or the
-            // float sample reads the packed bits in red and 0 in green and blue.
-            let dxgi = alias_view_dxgi(view_dxgi, desc.shape_summary().1, plane);
-            Ok(view_from(device, target, view_first, plane, dxgi, shape).map(|raw| (raw, sro)))
-        } else {
-            Err(())
-        }
-    }) {
+    let mut texture = None;
+    let (base, view_first) = if let Some(fast) = fast_mip_range(first) {
+        fast
+    } else {
+        texture = crate::resource::texture_layout(desc).filter(|t| t.planes.len() == 1);
+        mip_range(desc, first, texture.as_ref().map(|t| &t.planes[0].layout))
+    };
+    // A target already under this address may have been made from another resource's
+    // description (a placed `R32_UINT` UAV that packs `R9G9B9E5`/`R11G11B10`, made by
+    // `storage_placed_view`, which `hazard::written_alias` need not recognise): a null-desc
+    // SRV must view it as *this* resource's format, as the written-alias branch does, or the
+    // float sample reads the packed bits in red and 0 in green and blue.
+    if let Some(hit) = read_first_alias_view(
+        device,
+        key,
+        frame,
+        Some(base),
+        view_first,
+        plane,
+        view_dxgi,
+        resource_dxgi,
+        shape,
+    ) {
         match hit {
-            Ok(Some(res)) => return Some(res),
-            Ok(None) => return None,
+            Ok(res) => return res,
             Err(()) => {
                 // Made from a later level than this view reads: make it again.
                 crate::hazard::retiring(key, crate::hazard::Reason::MipBase);
@@ -229,6 +320,8 @@ pub(crate) fn sampled_placed_view(
             }
         }
     }
+    let texture = texture.or_else(|| crate::resource::texture_layout(desc).filter(|t| t.planes.len() == 1));
+    let mip_shift = mip_shift_for(desc, texture.is_some(), base);
     let vk_desc = desc.vulkan_image().ok()?;
     let _texture = crate::counters::time(crate::counters::Stage::Texture);
     let needed = victory_vulkan::upload::byte_size_3d(
@@ -251,8 +344,9 @@ pub(crate) fn sampled_placed_view(
         return None;
     }
     super::residency::maintain(frame);
-    let phys_key = crate::phys::backing_of(addr, span)
-        .filter(|_| !desc.gpu_writable())
+    let phys_key = (!desc.gpu_writable())
+        .then(|| crate::phys::backing_of(addr, span))
+        .flatten()
         .map(|backing| PhysKey {
             backing,
             desc: PhysDescKey::from_desc(desc),
@@ -375,10 +469,19 @@ pub(crate) fn sampled_placed_view(
 /// over memory an `R32_UINT` UAV writes must be a cast view (`MUTABLE_FORMAT`, 0e46f07d), or the float
 /// sample of the `R32_UINT` view gives the packed bits in red and 0 in green and blue (red-only lit
 /// target, b13 at-120). `VICTORY_ALIAS_INHERIT=0` = old (the owner's own format).
-fn alias_view_dxgi(view_dxgi: u32, resource_dxgi: u32, plane: Plane) -> u32 {
+fn alias_inherit_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var("VICTORY_ALIAS_INHERIT").map_or(true, |v| v != "0"));
-    let dxgi = alias_view_dxgi_with(on, view_dxgi, resource_dxgi, plane);
+    *ON.get_or_init(|| std::env::var("VICTORY_ALIAS_INHERIT").map_or(true, |v| v != "0"))
+}
+
+/// Lock-free / counter-free version of [`alias_view_dxgi`] for shared read hits.
+#[inline]
+fn alias_view_dxgi_quiet(view_dxgi: u32, resource_dxgi: u32, plane: Plane) -> u32 {
+    alias_view_dxgi_with(alias_inherit_enabled(), view_dxgi, resource_dxgi, plane)
+}
+
+fn alias_view_dxgi(view_dxgi: u32, resource_dxgi: u32, plane: Plane) -> u32 {
+    let dxgi = alias_view_dxgi_with(alias_inherit_enabled(), view_dxgi, resource_dxgi, plane);
     if dxgi != view_dxgi {
         // First 16, then powers of two: which formats a null-desc alias SRV inherited.
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -392,6 +495,62 @@ fn alias_view_dxgi(view_dxgi: u32, resource_dxgi: u32, plane: Plane) -> u32 {
 
 fn alias_view_dxgi_with(on: bool, view_dxgi: u32, resource_dxgi: u32, plane: Plane) -> u32 {
     if on && view_dxgi == 0 && plane == Plane::Default { resource_dxgi } else { view_dxgi }
+}
+
+/// Read-only probe for [`view_from`]:
+/// - `Some(Some(raw))` = cached/default view hit under a shared read lock.
+/// - `Some(None)` = guaranteed `None` (e.g. `rel >= d.mips`) without creating a view.
+/// - `None` = cache miss; caller must fall back to `TARGETS.with_mut(...)` + [`view_from`].
+pub(super) fn cached_view_from(
+    target: &Target,
+    base: u32,
+    plane: Plane,
+    view_dxgi: u32,
+    shape: ViewShape,
+) -> Option<Option<u64>> {
+    let rel = base.saturating_sub(target.mip_shift);
+    if shape.own_view() {
+        return super::shaped::cached_shaped_view(target, rel, plane, view_dxgi, false, shape)
+            .map(Some);
+    }
+    if plane == Plane::Default && view_dxgi != 0 {
+        return super::storage::cached_cast_or_default_view(target, rel, view_dxgi, false, shape);
+    }
+    cached_view_from_rel(target, rel, plane)
+}
+
+/// Read-only probe for [`view_from_rel`].
+pub(super) fn cached_view_from_rel(target: &Target, rel: u32, plane: Plane) -> Option<Option<u64>> {
+    if rel == 0 {
+        return Some(Some(target.view_for_plane(plane)));
+    }
+    cached_view_from_rel_iter(
+        target.image.description().mips,
+        0,
+        target.firsts.iter().map(|(b, p, v)| (*b, *p, v.raw())),
+        rel,
+        plane,
+    )
+}
+
+/// Shared non-zero-mip read-only lookup for [`cached_view_from_rel`] and unit tests.
+pub(super) fn cached_view_from_rel_iter(
+    mips: u32,
+    default_raw: u64,
+    mut firsts: impl Iterator<Item = (u32, Plane, u64)>,
+    rel: u32,
+    plane: Plane,
+) -> Option<Option<u64>> {
+    if rel == 0 {
+        return Some(Some(default_raw));
+    }
+    if let Some((_, _, raw)) = firsts.find(|(b, p, _)| *b == rel && *p == plane) {
+        return Some(Some(raw));
+    }
+    if rel >= mips {
+        return Some(None);
+    }
+    None
 }
 
 /// The view of `target` that starts at mip `base` for `(plane, view_dxgi)`.

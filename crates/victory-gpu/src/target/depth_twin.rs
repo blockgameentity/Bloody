@@ -168,7 +168,7 @@ pub(super) fn storage_view_for_depth(
         static SAID: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
         PENDING_STENCIL.set(Some((key, view_dxgi, frame)));
-        if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+        if SAID.load(Ordering::Relaxed) < 16 && SAID.fetch_add(1, Ordering::Relaxed) < 16 {
             tracing::warn!(
                 key = format_args!("{key:#x}"),
                 view_dxgi,
@@ -341,36 +341,81 @@ pub(crate) fn cross_format_depth_copy(
         return None;
     }
     let queue = crate::record::shared()?;
-    let (src_image, src_format, src_view) = TARGETS
-        .with_mut(src as usize, |from| {
-            if !from.image.is_depth() {
+    let cached_attach_view = |target: &super::Target, sub: (u32, u32), depth_plane: bool| {
+        target
+            .attach
+            .iter()
+            .find(|(m, l, p, _)| (*m, *l, *p) == (sub.0, sub.1, depth_plane))
+            .map(|(_, _, _, v)| v.raw())
+    };
+    let src_probed = TARGETS.with_ref(src as usize, |from| {
+        if !from.image.is_depth() {
+            return Some(None);
+        }
+        let view = if src_sub == (0, 0) {
+            from.depth_view.as_ref().unwrap_or(&from.view).raw()
+        } else {
+            let Some(view) = cached_attach_view(from, src_sub, true) else {
                 return None;
-            }
-            let view = if src_sub == (0, 0) {
-                from.depth_view.as_ref().unwrap_or(&from.view).raw()
-            } else {
-                super::attach::sub_view(queue.device(), from, src_sub.0, src_sub.1, true)?
             };
-            Some((from.image.raw(), from.image.format_bits(), view))
-        })
-        .flatten()?;
-    let (dst_image, dst_format, dst_view) = TARGETS
-        .with_mut(dst as usize, |to| {
-            if !to.image.is_depth() {
-                return None;
-            }
-            let to_desc = to.image.description();
-            let view = if dst_sub == (0, 0) {
-                if !subviews && (to_desc.mip_levels() != 1 || to_desc.array_layers() != 1) {
+            view
+        };
+        Some(Some((from.image.raw(), from.image.format_bits(), view)))
+    })?;
+    let (src_image, src_format, src_view) = match src_probed {
+        Some(res) => res?,
+        None => TARGETS
+            .with_mut(src as usize, |from| {
+                if !from.image.is_depth() {
                     return None;
                 }
-                to.view.raw()
-            } else {
-                super::attach::sub_view(queue.device(), to, dst_sub.0, dst_sub.1, false)?
+                let view = if src_sub == (0, 0) {
+                    from.depth_view.as_ref().unwrap_or(&from.view).raw()
+                } else {
+                    super::attach::sub_view(queue.device(), from, src_sub.0, src_sub.1, true)?
+                };
+                Some((from.image.raw(), from.image.format_bits(), view))
+            })
+            .flatten()?,
+    };
+    let dst_probed = TARGETS.with_ref(dst as usize, |to| {
+        if !to.image.is_depth() {
+            return Some(None);
+        }
+        let to_desc = to.image.description();
+        let view = if dst_sub == (0, 0) {
+            if !subviews && (to_desc.mip_levels() != 1 || to_desc.array_layers() != 1) {
+                return Some(None);
+            }
+            to.view.raw()
+        } else {
+            let Some(view) = cached_attach_view(to, dst_sub, false) else {
+                return None;
             };
-            Some((to.image.raw(), to.image.format_bits(), view))
-        })
-        .flatten()?;
+            view
+        };
+        Some(Some((to.image.raw(), to.image.format_bits(), view)))
+    })?;
+    let (dst_image, dst_format, dst_view) = match dst_probed {
+        Some(res) => res?,
+        None => TARGETS
+            .with_mut(dst as usize, |to| {
+                if !to.image.is_depth() {
+                    return None;
+                }
+                let to_desc = to.image.description();
+                let view = if dst_sub == (0, 0) {
+                    if !subviews && (to_desc.mip_levels() != 1 || to_desc.array_layers() != 1) {
+                        return None;
+                    }
+                    to.view.raw()
+                } else {
+                    super::attach::sub_view(queue.device(), to, dst_sub.0, dst_sub.1, false)?
+                };
+                Some((to.image.raw(), to.image.format_bits(), view))
+            })
+            .flatten()?,
+    };
     Some(DepthCopy {
         src_image: handles::image(src_image),
         src_view: handles::image_view(src_view),
