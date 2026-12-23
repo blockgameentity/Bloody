@@ -1,5 +1,5 @@
-//! Opt-in Blood 4-way interleaved branchless Eytzinger range resolver for
-//! `IMPORTS` (`VICTORY_BLOOD_RANGE_SCAN=1`, default off).
+//! Blood 4-way interleaved branchless Eytzinger range resolver for
+//! `IMPORTS` (default on; `VICTORY_BLOOD_RANGE_SCAN=0` disables).
 //!
 //! Caches a flat SoA Eytzinger snapshot of all import ranges that do not overlap
 //! any `MIRRORS` range, validated by `(MIRRORS_GEN, IMPORTS.generation())`. Reads
@@ -67,7 +67,7 @@ pub fn set_readable_snapshot_providers(
     let _ = READABLE_PROVIDERS.set(ReadableProviders { maps_snap_gen, maps_snap, holes_snap_gen, holes_snap });
 }
 
-/// Whether the Blood Eytzinger range-scan path is enabled (`VICTORY_BLOOD_RANGE_SCAN=1`).
+/// Whether the Blood Eytzinger range-scan path is enabled (default on; `VICTORY_BLOOD_RANGE_SCAN=0` disables).
 #[inline]
 pub(crate) fn enabled() -> bool {
     #[cfg(test)]
@@ -83,7 +83,7 @@ pub(crate) fn enabled() -> bool {
         1 => false,
         2 => true,
         _ => {
-            let on = std::env::var_os("VICTORY_BLOOD_RANGE_SCAN").is_some_and(|v| v == "1");
+            let on = std::env::var_os("VICTORY_BLOOD_RANGE_SCAN").is_none_or(|v| v != "0");
             ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
             on
         }

@@ -158,7 +158,7 @@ fn blood_table_hash_enabled() -> bool {
         1 => false,
         2 => true,
         _ => {
-            let on = std::env::var_os("VICTORY_BLOOD_TABLE_HASH").is_some_and(|v| v == "1");
+            let on = std::env::var_os("VICTORY_BLOOD_TABLE_HASH").is_none_or(|v| v != "0");
             ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
             on
         }

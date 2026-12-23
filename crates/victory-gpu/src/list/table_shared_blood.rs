@@ -1,5 +1,5 @@
-//! Opt-in per-thread Blood 16-way SIMD SwissMap L1 cache for settled
-//! `table_shared` entries (`VICTORY_BLOOD_TABLE_SHARED=1`, default off).
+//! Per-thread Blood 16-way SIMD SwissMap L1 cache for settled
+//! `table_shared` entries (default on; `VICTORY_BLOOD_TABLE_SHARED=0` disables).
 //!
 //! Caches entries with `fill_gen != 0 && tex.len() <= 4` in a flat 260 KiB/thread
 //! table (`4096 * 64B` entries + `4112B` control bytes). Same-frame hits validate
@@ -35,7 +35,7 @@ fn log2_cap() -> u32 {
     })
 }
 
-/// Whether the Blood per-thread L1 cache is enabled (`VICTORY_BLOOD_TABLE_SHARED=1`).
+/// Whether the Blood per-thread L1 cache is enabled (default on; `VICTORY_BLOOD_TABLE_SHARED=0` disables).
 #[inline]
 pub(super) fn enabled() -> bool {
     #[cfg(test)]
@@ -49,7 +49,7 @@ pub(super) fn enabled() -> bool {
         1 => false,
         2 => true,
         _ => {
-            let on = std::env::var_os("VICTORY_BLOOD_TABLE_SHARED").is_some_and(|v| v == "1");
+            let on = std::env::var_os("VICTORY_BLOOD_TABLE_SHARED").is_none_or(|v| v != "0");
             ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
             on
         }

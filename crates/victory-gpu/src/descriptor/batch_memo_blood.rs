@@ -1,6 +1,6 @@
 //! Blood SIMD SwissTable backend for [`super::batch_memo`] and `taint::walk::extra_compute_uavs_params`.
 //!
-//! Opt-in via `VICTORY_BLOOD_VIEW_MEMO=1` (default off so A/B runs use the same binary).
+//! Enabled by default (`VICTORY_BLOOD_VIEW_MEMO=0` disables for A/B runs).
 //! Each thread owns a [`victory_blood::view_memo::BloodViewMemo`] (64-byte buckets, 16-way SIMD
 //! probing in `blood/kernels/view_memo.blood`, dynamic growth up to `1 << max_log2`, and cached
 //! immutable placed-view shapes). Global `HITS`/`MISSES` counters are flushed in batches of 256
@@ -36,7 +36,7 @@ pub(crate) fn set_test_enabled(on: Option<bool>) {
     TEST_MODE.store(v, Ordering::SeqCst);
 }
 
-/// `VICTORY_BLOOD_VIEW_MEMO=1` (default off).
+/// Blood SIMD view_memo backend (default on; `VICTORY_BLOOD_VIEW_MEMO=0` disables).
 #[inline]
 pub(crate) fn enabled() -> bool {
     #[cfg(test)]
@@ -55,7 +55,7 @@ pub(crate) fn enabled() -> bool {
 
 #[cold]
 fn init_enabled(state: &std::sync::atomic::AtomicU8) -> bool {
-    let on = std::env::var_os("VICTORY_BLOOD_VIEW_MEMO").is_some_and(|v| v == "1");
+    let on = std::env::var_os("VICTORY_BLOOD_VIEW_MEMO").is_none_or(|v| v != "0");
     state.store(if on { 2 } else { 1 }, Ordering::Relaxed);
     on
 }

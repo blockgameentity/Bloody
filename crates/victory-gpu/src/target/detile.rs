@@ -24,15 +24,15 @@ pub(crate) fn is_uncached_wc(addr: u64) -> bool {
     )
 }
 
-/// Whether `VICTORY_BLOOD_DETILE=1` selects the zero-`setjmp` Blood AVX2/SSE detile kernel.
+/// Whether Blood's zero-`setjmp` AVX2/SSE detile kernel is enabled (`VICTORY_BLOOD_DETILE=0` disables).
 #[inline]
 pub(crate) fn blood_detile_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BLOOD_DETILE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BLOOD_DETILE").is_none_or(|v| v != "0"))
 }
 
-/// Detiles one subresource into `linear`, using `victory_blood::detile_fast` when
-/// `VICTORY_BLOOD_DETILE=1` and falling back to [`victory_formats::texture::Layout::detile`].
+/// Detiles one subresource into `linear`, using `victory_blood::detile_fast` by default
+/// (`VICTORY_BLOOD_DETILE=0` disables) and falling back to [`victory_formats::texture::Layout::detile`].
 #[inline]
 pub(crate) fn detile_into(
     layout: &victory_formats::texture::Layout,

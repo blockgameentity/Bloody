@@ -1,7 +1,7 @@
 //! Blood AVX2 compact hot/cold 16-way SwissMap backend for [`super`] and
 //! `table_cache::stamp_table_with`.
 //!
-//! Opt-in via `VICTORY_BLOOD_STAMP_MEMO=1` (default off so A/B runs use the same binary).
+//! Enabled by default (`VICTORY_BLOOD_STAMP_MEMO=0` disables for A/B runs).
 
 use std::cell::RefCell;
 #[cfg(test)]
@@ -36,7 +36,7 @@ pub(in crate::list) fn batch_enabled() -> bool {
     true
 }
 
-/// Whether the Blood stamp memo backend is enabled (`VICTORY_BLOOD_STAMP_MEMO=1`, default off).
+/// Whether the Blood stamp memo backend is enabled (default on; `VICTORY_BLOOD_STAMP_MEMO=0` disables).
 #[inline]
 pub(in crate::list) fn enabled() -> bool {
     #[cfg(test)]
@@ -53,7 +53,7 @@ pub(in crate::list) fn enabled() -> bool {
 
 #[cold]
 fn init_enabled(slot: &AtomicU8) -> bool {
-    let on = std::env::var_os("VICTORY_BLOOD_STAMP_MEMO").is_some_and(|v| v == "1");
+    let on = std::env::var_os("VICTORY_BLOOD_STAMP_MEMO").is_none_or(|v| v != "0");
     slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
     on
 }
