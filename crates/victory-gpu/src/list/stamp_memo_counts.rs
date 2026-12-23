@@ -34,9 +34,13 @@ pub(super) enum C {
     TileRevalidated,
     /// A fixed address whose generation moved, found unmoved without the resolve (`address::revalidate_host`).
     HostRevalidated,
+    /// A texture record's first stamp of a frame on this thread, answered by another thread's of the frame (`frame_share`).
+    FrameShared,
+    /// Whole stamps of storage textures that were kept (`storage`).
+    Storage,
 }
-pub(in crate::list) const N: usize = 27;
-const NAMES: [&str; N] = ["hit", "unwritten", "fill", "miss_absent", "miss_frame", "miss_key", "readdress", "kind0", "miss_entry", "refused", "kind0_hit", "shared_hit", "frame_refresh", "readdress_unfixed", "heap_hit", "whole_entry", "whole_constant", "whole_placed", "whole_other", "tile_reuse", "tile_proved", "unfixed_tile", "unfixed_missing", "unfixed_other", "host_recovered", "tile_revalidated", "host_revalidated"];
+pub(in crate::list) const N: usize = 29;
+const NAMES: [&str; N] = ["hit", "unwritten", "fill", "miss_absent", "miss_frame", "miss_key", "readdress", "kind0", "miss_entry", "refused", "kind0_hit", "shared_hit", "frame_refresh", "readdress_unfixed", "heap_hit", "whole_entry", "whole_constant", "whole_placed", "whole_other", "tile_reuse", "tile_proved", "unfixed_tile", "unfixed_missing", "unfixed_other", "host_recovered", "tile_revalidated", "host_revalidated", "frame_shared", "fill_storage"];
 static TOTALS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 thread_local! {

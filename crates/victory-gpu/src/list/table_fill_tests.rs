@@ -279,3 +279,32 @@ fn concurrent_notes_and_reads_never_tear_or_duplicate() {
         }
     }
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_filled_table_inside_the_heap_needs_no_question_where_its_memory_ends() {
+    let _serial = crate::test_serial::lock();
+    clear();
+    TEST_READABLE.with(|t| t.set(Some(true)));
+    let page = low_page(0x7c_1000_0000);
+    let (lo, hi) = (page + 0x1000, page + 0x2000);
+    let _heap = super::super::heap_roots::tests::TestRangeGuard::new(lo, hi);
+    note_count(lo + 0x100, 7);
+    assert_eq!(filled_slots(lo + 0x100), Some(7));
+    // A fill that would run past the heap, one outside it, a table nobody filled, an empty one.
+    note_count(hi - 64, 3);
+    note_count(hi - 128, 4);
+    note_count(hi + 0x100, 4);
+    note_count(lo + 0x400, 0);
+    assert_eq!((filled_slots(hi - 64), filled_slots(hi - 128)), (None, Some(4)));
+    assert_eq!((filled_slots(hi + 0x100), filled_slots(lo + 0x800), filled_slots(lo + 0x400)), (None, None, None));
+    // A fill of too many frames ago says nothing about the table that is there now.
+    for _ in 0..=FRESH {
+        crate::frame::test_advance();
+    }
+    assert_eq!(filled_slots(lo + 0x100), None);
+    note_count(lo + 0x100, 7);
+    TEST_READABLE.with(|t| t.set(Some(false)));
+    assert_eq!(filled_slots(lo + 0x100), None, "switched off");
+    TEST_READABLE.with(|t| t.set(None));
+}

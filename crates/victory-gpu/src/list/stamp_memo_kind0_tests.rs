@@ -139,7 +139,7 @@ fn a_remembered_resource_texture_holds_until_retired_remapped_or_the_frame_ends(
 }
 
 #[test]
-fn a_mapped_texture_and_a_storage_texture_are_never_remembered() {
+fn a_mapped_texture_is_never_remembered_sampled_or_stored() {
     let _serial = crate::test_serial::lock();
     let _on = On::new();
     let desc = ResourceDesc::sampled(28, 32, 32);
@@ -157,7 +157,7 @@ fn a_mapped_texture_and_a_storage_texture_are_never_remembered() {
     for i in 0..4 {
         stamp_slot(s.at(i));
     }
-    assert_eq!(delta(&before, C::Kind0Hit), 0, "the CPU writes a mapped texture; a storage bind is never skipped");
+    assert_eq!(delta(&before, C::Kind0Hit), 0, "the CPU writes a mapped texture");
     assert_eq!(delta(&before, C::Fill), 0);
     crate::pipeline::vulkan::forget_texture_slots(key);
     crate::descriptor::forget(key);

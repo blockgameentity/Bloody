@@ -592,7 +592,11 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
     let had_prev = partial_prev.is_some();
     let max = match max_opt {
         Some(m) => m,
-        None => match super::table_cache::max_slots_at(table) {
+        // (A refill compares the entry's readable length with the table's.)
+        None => match super::table_fill::filled_slots(table)
+            .filter(|_| !refill_enabled())
+            .or_else(|| super::table_cache::max_slots_at(table))
+        {
             Some(m) => m,
             None => {
                 if let Some(p) = partial_prev {
@@ -626,8 +630,9 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
         super::table_slots::STAMPED.fetch_add(scanned.len.saturating_sub(scanned.skipped), Ordering::Relaxed);
     }
     // Hashed before the generations are verified below, so a write the hooks saw meanwhile leaves the entry uncached
-    // (a refill compares bytes with this hash: [`refill_same`]).
-    let hash = content_hash(table, scanned.len);
+    // (a refill compares bytes with this hash: [`refill_same`]). An entry of a table the fill hook tells of is checked by
+    // its generations and read for its hash by those two switches only: `0` (no hash) without them.
+    let hash = if needs_hash(fg_before.is_some()) { content_hash(table, scanned.len) } else { 0 };
     // Only a table the title's fill hook tells of leaves digests (its writes are verified below).
     let digests = (fg_before.is_some() && !late && super::table_slots::enabled()).then(|| super::table_slots::digests(table, scanned.len));
     // A retire during the stamp may have come between a slot's lookup and its
@@ -677,6 +682,14 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
         super::table_shared_blood::put(table, fill_gen, entry.meaning_gen, entry.frame, entry.len, &entry.tex);
     }
     super::table_store::put_with_fill(table, entry, fill_gen);
+}
+
+/// Whether anything will read the content hash of the entry a stamp leaves (`VICTORY_TABLE_HASH_LAZY=0` = always hashed).
+/// w238: 9.8M tables the hook tells of were hashed after their stamp and none of those hashes was read.
+fn needs_hash(hooked: bool) -> bool {
+    static LAZY: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| !std::env::var_os("VICTORY_TABLE_HASH_LAZY").is_some_and(|v| v == "0"));
+    !hooked || refill_enabled() || super::table_slots::enabled() || !*LAZY
 }
 
 /// What a stamp that leaves some slots alone keeps of the entry it found.

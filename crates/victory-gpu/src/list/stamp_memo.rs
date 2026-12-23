@@ -132,6 +132,10 @@ thread_local! {
 
 #[path = "stamp_memo_shared.rs"]
 mod shared;
+#[path = "stamp_memo_frame.rs"]
+mod frame_share;
+#[path = "stamp_memo_storage.rs"]
+mod storage;
 
 #[inline]
 pub(super) fn enabled() -> bool {
@@ -288,7 +292,7 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
         count(C::Shared);
         Some((0, m))
     });
-    let Some((w, mut m)) = found else {
+    let Some((mut w, mut m)) = found else {
         count(C::MissAbsent);
         return None;
     };
@@ -315,27 +319,35 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
         if m.frame != now {
             // The first stamp of a frame touches the texture (residency); only one the CPU may
             // rewrite, or with a remake pending, has to go the whole way.
-            if !refresh_frame(&m) {
+            if refresh_frame(&m) {
+                m.frame = now;
+                if use_blood {
+                    blood::update_frame(w, m.words, now);
+                } else {
+                    let s = get_set();
+                    MEMO.with(|t| {
+                        if let Some(t) = t.borrow_mut().as_mut()
+                            && t[s][w].words == m.words
+                        {
+                            t[s][w].frame = now;
+                        }
+                    });
+                }
+                if shared::enabled() {
+                    shared::put(&m);
+                }
+                count(C::Refreshed);
+            } else if let Some(theirs) = frame_share::adopt(&m, now) {
+                // Another thread went the whole way this frame.
+                m = theirs;
+                let s = if use_blood { 0 } else { get_set() };
+                l1_put(s, m);
+                w = 0;
+                count(C::FrameShared);
+            } else {
                 count(C::MissFrame);
                 return None;
             }
-            m.frame = now;
-            if use_blood {
-                blood::update_frame(w, m.words, now);
-            } else {
-                let s = get_set();
-                MEMO.with(|t| {
-                    if let Some(t) = t.borrow_mut().as_mut()
-                        && t[s][w].words == m.words
-                    {
-                        t[s][w].frame = now;
-                    }
-                });
-            }
-            if shared::enabled() {
-                shared::put(&m);
-            }
-            count(C::Refreshed);
         }
         super::table_shared::note_texture(k0, m.volatile);
         if k1 != 0 {
@@ -382,6 +394,10 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
         address::settle(s, w, &m, g, dev, size, tile);
         dev
     };
+    if storage::lost_address(&m, dev) {
+        count(C::MissKey);
+        return None;
+    }
     // A reused address names the copy the stamp chose then: still a reference to it.
     if dev != 0 && m.target >= 0x10000 && crate::phys::vram_tiles::coherent::observing() {
         crate::phys::vram_tiles::coherent::observe_stamp(m.target, u64::from(size), dev);
@@ -522,3 +538,9 @@ mod stale_tests;
 #[cfg(test)]
 #[path = "stamp_memo_blood_bench.rs"]
 mod blood_bench;
+#[cfg(test)]
+#[path = "stamp_memo_frame_tests.rs"]
+mod frame_share_tests;
+#[cfg(test)]
+#[path = "stamp_memo_storage_tests.rs"]
+mod storage_tests;

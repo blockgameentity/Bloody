@@ -4,6 +4,9 @@ use super::*;
 use crate::list::heap_transient;
 use crate::list::stamp::{Stamp, stamp_slot_with};
 
+#[path = "heap_urgent.rs"]
+mod urgent;
+
 /// Only mirror the resolved device range. The record header contains a view
 /// index and generation, and shaders using the fallback still need the stamp.
 pub(in crate::list) fn mirror_buffer(i: usize, address: u64, size: u32) -> bool {
@@ -299,66 +302,44 @@ pub(crate) fn retry_retired(slots: &[u64]) {
     }
 }
 
-static URGENT_PENDING: AtomicBool = AtomicBool::new(false);
-static URGENT_RETRY: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-static URGENT_FLUSH: Mutex<()> = Mutex::new(());
+static URGENT: urgent::Urgent = urgent::Urgent::new();
 
 #[inline]
 pub(super) fn urgent_pending() -> bool {
-    URGENT_PENDING.load(Ordering::Acquire)
+    URGENT.pending()
 }
 
 pub(super) fn enqueue_urgent(slots: impl Iterator<Item = u64>) {
-    URGENT_RETRY.lock().extend(slots);
-    URGENT_PENDING.store(true, Ordering::Release);
+    URGENT.enqueue(slots);
 }
 
 pub(super) fn clear_urgent() {
-    URGENT_RETRY.lock().clear();
-    URGENT_PENDING.store(false, Ordering::Release);
+    URGENT.clear();
 }
 
-/// Synchronously re-stamps retired buffer descriptors before the next draw/dispatch,
-/// holding neither `PUBLISH` nor `HEAP` and never running texture creation or GPU waits.
+/// A flush over the bound heap: its `(start, count, step)`.
+struct Restamp(Option<(u64, u32, u64)>);
+
+impl urgent::Work for Restamp {
+    fn stamp(&self, at: u64) -> bool {
+        let idx = self.0.and_then(|(start, count, step)| {
+            (at >= start && step > 0)
+                .then(|| ((at - start) / step) as usize)
+                .filter(|&i| i < count as usize)
+        });
+        restamp_buffer_slot(at, idx)
+    }
+
+    fn hand_over(&self, slots: &[u64]) {
+        retry_many(slots);
+    }
+}
+
+/// Synchronously re-stamps retired buffer descriptors before the next draw/dispatch, together with the other
+/// threads that ask meanwhile (`heap_urgent`). Holds neither `PUBLISH` nor `HEAP` and never makes a texture.
+#[inline]
 pub(super) fn flush_urgent() {
-    if !URGENT_PENDING.load(Ordering::Acquire) {
-        return;
-    }
-    let _serial = URGENT_FLUSH.lock();
-    let mut fallback = Vec::new();
-    let geom = geometry();
-    for _round in 0..4 {
-        let mut slots = {
-            let mut q = URGENT_RETRY.lock();
-            if q.is_empty() {
-                URGENT_PENDING.store(false, Ordering::Release);
-                break;
-            }
-            std::mem::take(&mut *q)
-        };
-        slots.sort_unstable();
-        slots.dedup();
-        for at in slots {
-            let idx = geom.and_then(|(start, count, step)| {
-                (at >= start && step > 0)
-                    .then(|| ((at - start) / step) as usize)
-                    .filter(|&i| i < count as usize)
-            });
-            if !restamp_buffer_slot(at, idx) {
-                fallback.push(at);
-            }
-        }
-    }
-    {
-        let mut q = URGENT_RETRY.lock();
-        if !q.is_empty() {
-            fallback.extend(std::mem::take(&mut *q));
-        }
-        URGENT_PENDING.store(false, Ordering::Release);
-    }
-    if !fallback.is_empty() {
-        retry_many(&fallback);
-    }
+    URGENT.flush(urgent::help_enabled(), || Restamp(geometry()));
 }
 
 #[cfg(test)]

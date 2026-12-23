@@ -73,3 +73,52 @@ fn bench_cbv_stamp() {
     }
     retire_imports(CB, CB + (64 << 20));
 }
+
+/// What of a run hit is the decode and the search (a batch kernel could take it over) and what is the slot's own writes
+/// and notes: `cargo nextest run -p victory-gpu --run-ignored only bench_run_parts --no-capture`
+#[test]
+#[ignore = "timing: ns per run hit, whole and without its writes"]
+fn bench_run_parts() {
+    let _serial = crate::test_serial::lock();
+    hold_import(CB, 64 << 20, 11, 0xd800_0000_0000);
+    TEST_MODE.with(|m| m.set(Some(Mode::Front)));
+    stamp_memo::TEST_ON.with(|o| o.set(Some(true)));
+    let mem = vec![[0u64; 4]; N + 1];
+    let at = |i: usize| ((mem.as_ptr() as u64 + 31) & !31) + i as u64 * 32;
+    let fill = |r: usize| {
+        for i in 0..N {
+            let addr = CB + ((r * N + i) as u64 % (200 * 1024)) * 256;
+            crate::descriptor::test_record(at(i), View::Constant(addr, 256));
+        }
+    };
+    let (mut best, mut parts) = (f64::MAX, f64::MAX);
+    for r in 0..40 {
+        fill(r);
+        let t0 = std::time::Instant::now();
+        for t in 0..N / 8 {
+            let _scan = ScanGuard::enter();
+            for i in t * 8..t * 8 + 8 {
+                // SAFETY: a slot of `mem`.
+                let words = unsafe { (at(i) as *const [u32; 3]).read() };
+                let (lean, _) = std::hint::black_box(view(words)).expect("a constant view");
+                let (keys, _) = scan_keys_and_epoch().expect("keys");
+                std::hint::black_box(lookup(&keys, lean.buf, lean.size));
+            }
+        }
+        parts = parts.min(t0.elapsed().as_nanos() as f64 / N as f64);
+        let t0 = std::time::Instant::now();
+        for t in 0..N / 8 {
+            let _scan = ScanGuard::enter();
+            for i in t * 8..t * 8 + 8 {
+                // SAFETY: a slot of `mem`.
+                let words = unsafe { (at(i) as *const [u32; 3]).read() };
+                std::hint::black_box(crate::list::stamp::stamp_slot_with(at(i), Some(words)));
+            }
+        }
+        best = best.min(t0.elapsed().as_nanos() as f64 / N as f64);
+    }
+    println!("run hit, tables of 8: whole {best:.1} ns, decode + keys + search {parts:.1} ns");
+    TEST_MODE.with(|m| m.set(None));
+    stamp_memo::TEST_ON.with(|o| o.set(None));
+    retire_imports(CB, CB + (64 << 20));
+}

@@ -254,6 +254,8 @@ pub(super) fn revalidate_host(s: usize, w: usize, m: &Memo, gens: u64) -> bool {
         None if runs.resolve() => return false,
         Some(span) => Some(span.device + (m.target - span.start)),
         None => {
+            use super::super::stamp_stall::{Phase, table_phase};
+            let _phase = table_phase(Phase::Revalidate, m.target);
             vram_tiles::keep_whole(m.target, len);
             crate::resource::covered_device_address(m.target, want).filter(|_| !vram_tiles::owns(m.target, want))
         }

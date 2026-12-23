@@ -1,0 +1,316 @@
+use super::*;
+use std::sync::Barrier;
+use std::time::{Duration, Instant};
+
+/// Slot `i` (address `i * 32`) is owed version `want[i]`; a stamp reads it, works, and writes it to `have[i]`.
+struct Model {
+    want: Vec<AtomicU64>,
+    have: Vec<AtomicU64>,
+    handed: Mutex<Vec<u64>>,
+    refuse: Option<u64>,
+    spin: Duration,
+}
+
+impl Model {
+    fn new(n: usize) -> Self {
+        Self {
+            want: (0..n).map(|_| AtomicU64::new(0)).collect(),
+            have: (0..n).map(|_| AtomicU64::new(0)).collect(),
+            handed: Mutex::new(Vec::new()),
+            refuse: None,
+            spin: Duration::ZERO,
+        }
+    }
+
+    fn work(&self, slot: u64) {
+        let i = (slot / 32) as usize;
+        let v = self.want[i].load(Ordering::SeqCst);
+        let t = Instant::now();
+        while t.elapsed() < self.spin {
+            std::hint::spin_loop();
+        }
+        self.have[i].store(v, Ordering::SeqCst);
+    }
+}
+
+impl Work for &Model {
+    fn stamp(&self, slot: u64) -> bool {
+        if self.refuse == Some(slot) {
+            return false;
+        }
+        self.work(slot);
+        true
+    }
+
+    fn hand_over(&self, slots: &[u64]) {
+        self.handed.lock().extend_from_slice(slots);
+    }
+}
+
+/// A [`Work`] of closures.
+struct Fns<S, H>(S, H);
+
+impl<S: Fn(u64) -> bool + Sync, H: Fn(&[u64]) + Sync> Work for Fns<S, H> {
+    fn stamp(&self, slot: u64) -> bool {
+        self.0(slot)
+    }
+
+    fn hand_over(&self, slots: &[u64]) {
+        self.1(slots);
+    }
+}
+
+/// Five threads retire slots and flush, as recording threads do: at every return the slots a thread retired before its
+/// call hold at least the version it asked for, whoever stamped them.
+fn retire_and_flush(help: bool) {
+    let u = Urgent::new();
+    let mut m = Model::new(64);
+    m.spin = Duration::from_nanos(200);
+    std::thread::scope(|s| {
+        for t in 0..5u64 {
+            let (u, m) = (&u, &m);
+            s.spawn(move || {
+                let mut x = t + 1;
+                for _ in 0..3000 {
+                    let mut mine = Vec::new();
+                    for _ in 0..6 {
+                        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        let i = (x >> 40) % 64;
+                        let v = m.want[i as usize].fetch_add(1, Ordering::SeqCst) + 1;
+                        mine.push((i, v));
+                    }
+                    u.enqueue(mine.iter().map(|&(i, _)| i * 32));
+                    u.flush(help, || m);
+                    for (i, v) in mine {
+                        let have = m.have[i as usize].load(Ordering::SeqCst);
+                        assert!(have >= v, "slot {i} holds {have}, retired at {v}");
+                    }
+                }
+            });
+        }
+    });
+    assert!(!u.pending());
+    assert!(u.queue.lock().active.is_empty());
+}
+
+#[test]
+fn no_thread_leaves_before_the_slots_retired_before_its_call_are_stamped() {
+    retire_and_flush(true);
+}
+
+#[test]
+fn the_old_single_flusher_keeps_the_same_rule() {
+    retire_and_flush(false);
+}
+
+#[test]
+fn a_slow_slot_holds_up_neither_the_other_slots_nor_the_rule() {
+    let u = Urgent::new();
+    let (stuck, release, left) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+    let done = AtomicU64::new(0);
+    let work = || {
+        Fns(
+            |slot| {
+                if slot == 0 {
+                    stuck.store(true, Ordering::SeqCst);
+                    while !release.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                }
+                done.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+            |_: &[u64]| {},
+        )
+    };
+    u.enqueue((0..100).map(|i| i * 32));
+    std::thread::scope(|s| {
+        s.spawn(|| u.flush(true, work));
+        while !stuck.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        s.spawn(|| {
+            u.flush(true, work);
+            left.store(true, Ordering::SeqCst);
+        });
+        // The second thread does all but what the first claimed with slot 0.
+        while done.load(Ordering::SeqCst) < 100 - CLAIM as u64 {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!left.load(Ordering::SeqCst), "slot 0 is still owed");
+        assert!(u.pending(), "a third thread waits as well");
+        release.store(true, Ordering::SeqCst);
+    });
+    assert!(left.load(Ordering::SeqCst));
+    assert_eq!(done.load(Ordering::SeqCst), 100, "each slot once");
+    assert!(!u.pending());
+}
+
+#[test]
+fn refused_slots_are_handed_over_once_before_the_flush_returns() {
+    let u = Urgent::new();
+    let mut m = Model::new(16);
+    m.refuse = Some(5 * 32);
+    u.enqueue([3u64, 5, 5, 7, 5].into_iter().map(|i| i * 32));
+    u.flush(true, || &m);
+    assert_eq!(*m.handed.lock(), [5 * 32]);
+    assert!(!u.pending());
+}
+
+#[test]
+fn a_stamp_that_panics_leaves_its_slots_to_the_publish_and_nobody_waiting() {
+    let u = Urgent::new();
+    let handed = Mutex::new(Vec::new());
+    u.enqueue((0..6).map(|i| i * 32));
+    let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        u.flush(true, || Fns(|slot| if slot == 32 { panic!("stamp") } else { true }, |s: &[u64]| handed.lock().extend_from_slice(s)));
+    }));
+    assert!(hit.is_err());
+    assert!(!FLUSHING.get(), "the thread may flush again");
+    // The claim it died in is accounted for; the unclaimed slots are the next thread's.
+    assert!(u.pending());
+    u.flush(true, || Fns(|_| true, |s: &[u64]| handed.lock().extend_from_slice(s)));
+    assert_eq!(*handed.lock(), [32, 64, 96]);
+    assert!(!u.pending());
+}
+
+/// Another thread retires a slot during every stamp, so the rounds run out with one of them queued: it is not given to the
+/// publish (its thread would find nothing to wait for), the next flush stamps it.
+#[test]
+fn slots_other_threads_retire_meanwhile_stay_queued_when_the_rounds_run_out() {
+    let u = Urgent::new();
+    let seen = Mutex::new(Vec::new());
+    u.enqueue(std::iter::once(0));
+    u.flush(true, || {
+        Fns(
+            |slot| {
+                seen.lock().push(slot);
+                std::thread::scope(|s| {
+                    s.spawn(|| u.enqueue(std::iter::once(slot + 32)));
+                });
+                true
+            },
+            |_: &[u64]| panic!("another thread's slot went to the publish"),
+        )
+    });
+    assert_eq!(seen.lock().len(), ROUNDS);
+    assert!(u.pending());
+    u.flush(true, || Fns(|slot| { seen.lock().push(slot); true }, |_: &[u64]| {}));
+    assert_eq!(seen.lock().last(), Some(&(ROUNDS as u64 * 32)));
+    assert!(!u.pending());
+}
+
+#[test]
+fn slots_a_stamp_retires_are_stamped_too_and_an_endless_run_goes_to_the_publish() {
+    let u = Urgent::new();
+    let seen = Mutex::new(Vec::new());
+    let handed = Mutex::new(Vec::new());
+    // Slot 0 retires slot 1 (its tile goes home), and asks for a flush inside the stamp: not waited for.
+    u.enqueue(std::iter::once(0));
+    let nested = || Fns(|_: u64| -> bool { unreachable!() }, |_: &[u64]| {});
+    u.flush(true, || {
+        Fns(
+            |slot| {
+                seen.lock().push(slot);
+                if slot == 0 {
+                    u.enqueue(std::iter::once(32));
+                    u.flush(true, nested);
+                }
+                true
+            },
+            |s: &[u64]| handed.lock().extend_from_slice(s),
+        )
+    });
+    assert_eq!(*seen.lock(), [0, 32]);
+    assert!(handed.lock().is_empty() && !u.pending());
+
+    let n = AtomicU64::new(0);
+    u.enqueue(std::iter::once(0));
+    u.flush(true, || {
+        Fns(
+            |slot| {
+                n.fetch_add(1, Ordering::SeqCst);
+                u.enqueue(std::iter::once(slot + 32));
+                true
+            },
+            |s: &[u64]| {
+                assert!(u.pending(), "a thread that comes now waits for the hand-over");
+                handed.lock().extend_from_slice(s);
+            },
+        )
+    });
+    assert_eq!(n.load(Ordering::SeqCst), ROUNDS as u64);
+    assert_eq!(*handed.lock(), [ROUNDS as u64 * 32]);
+    assert!(!u.pending());
+}
+
+#[test]
+fn clearing_forgets_queued_slots() {
+    let u = Urgent::new();
+    u.enqueue(std::iter::once(64));
+    u.clear();
+    assert!(!u.pending());
+    u.flush(true, || Fns(|_| panic!("nothing is queued"), |_: &[u64]| {}));
+}
+
+/// Time a thread spends in a flush: five threads, a batch of 200 slots of 300 ns, one of them 2 ms (a tile that goes home).
+///
+/// `cargo nextest run -p victory-gpu --release --run-ignored only bench_urgent_flush --no-capture`
+#[test]
+#[ignore = "bench"]
+fn bench_urgent_flush() {
+    const THREADS: usize = 5;
+    const ROUNDS: usize = 300;
+    for (name, slow, n) in [("200 slots", None, 200u64), ("200 slots, one 2 ms", Some(Duration::from_millis(2)), 200), ("4 slots", None, 4)] {
+        for help in [false, true, false, true] {
+            let u = Urgent::new();
+            let barrier = Barrier::new(THREADS);
+            let spin = |d: Duration| {
+                let t = Instant::now();
+                while t.elapsed() < d {
+                    std::hint::spin_loop();
+                }
+            };
+            let mut all: Vec<f64> = std::thread::scope(|s| {
+                let hs: Vec<_> = (0..THREADS)
+                    .map(|t| {
+                        let (u, barrier) = (&u, &barrier);
+                        s.spawn(move || {
+                            let mut took = Vec::new();
+                            for _ in 0..ROUNDS {
+                                barrier.wait();
+                                if t == 0 {
+                                    u.enqueue((0..n).map(|i| i * 32));
+                                }
+                                barrier.wait();
+                                let at = Instant::now();
+                                u.flush(help, || {
+                                    Fns(
+                                        |slot| {
+                                            spin(if slot == 0 { slow.unwrap_or(Duration::from_nanos(300)) } else { Duration::from_nanos(300) });
+                                            true
+                                        },
+                                        |_: &[u64]| {},
+                                    )
+                                });
+                                took.push(at.elapsed().as_secs_f64() * 1e6);
+                            }
+                            took
+                        })
+                    })
+                    .collect();
+                hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+            });
+            all.sort_by(f64::total_cmp);
+            let mean = all.iter().sum::<f64>() / all.len() as f64;
+            println!("{name:<22} help={help:<5} mean {mean:8.1} us  p50 {:8.1}  p99 {:8.1}", all[all.len() / 2], all[all.len() * 99 / 100]);
+        }
+    }
+    let u = Urgent::new();
+    let t = Instant::now();
+    for _ in 0..10_000_000 {
+        std::hint::black_box(&u).flush(true, || Fns(|_| true, |_: &[u64]| {}));
+    }
+    println!("nothing queued: {:.2} ns", t.elapsed().as_secs_f64() * 1e9 / 1e7);
+}

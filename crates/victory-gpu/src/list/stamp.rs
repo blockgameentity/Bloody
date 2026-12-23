@@ -407,13 +407,13 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
             encode_tex_slot(slot, desc.as_ref(), plane, view_dxgi, shape)
         }
         View::Unordered(res, _, uav_desc) if res != 0 && target_host.is_none() => {
-            memo.refuse();
             let view_dxgi = uav_desc.map_or(0, |d| d[0]);
             let desc = crate::resource::description_of(res as super::This);
             let shape = resolved_shape(true, uav_desc.as_ref().map(|d| &d[..]), desc.as_ref());
             let first = uav_desc.map_or(0, |d| committed_mip(uav_first_mip(&d), true));
             super::table_shared::note_texture(res, true);
             let slot = crate::pipeline::vulkan::bind_storage_texture(res, first, view_dxgi, shape);
+            memo.storage_texture(res, slot);
             let enc = encode_tex_slot(slot, desc.as_ref(), crate::target::Plane::Default, view_dxgi, shape);
             let (enc, width) = super::texbuf::apply(res as u64, enc, desc.as_ref(), view_dxgi, dev_addr, first);
             texbuf_width = width;
@@ -467,7 +467,6 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
             encode_tex_slot(slot, Some(&desc), plane, view_dxgi, shape)
         }
         View::Placed(true, res_words, view_words) if res_words[0] != 1 => {
-            memo.refuse();
             let addr = u64::from(view_words[10]) | (u64::from(view_words[11]) << 32);
             let desc = crate::resource::ResourceDesc::from_words(res_words);
             let view_dxgi = view_words[0];
@@ -479,6 +478,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
                 super::table_shared::note_texture(addr as usize, false);
                 crate::pipeline::vulkan::bind_storage_placed(addr, &desc, first, view_dxgi, shape)
             };
+            memo.storage_texture(addr as usize, slot);
             let enc = encode_tex_slot(slot, Some(&desc), crate::target::Plane::Default, view_dxgi, shape);
             let (enc, width) = super::texbuf::apply(addr, enc, Some(&desc), view_dxgi, dev_addr, first);
             texbuf_width = width;

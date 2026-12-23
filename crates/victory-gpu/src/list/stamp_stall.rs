@@ -179,12 +179,12 @@ pub(super) fn enter_roots(id: usize) -> Guard {
 
 #[derive(Clone, Copy)]
 pub(super) enum Phase {
-    Entry, List, Words, Slice, Carry, MemoAddress, BufferAddress, Lean, Texture,
+    Entry, List, Words, Slice, Carry, MemoAddress, BufferAddress, Lean, Texture, Revalidate, Written,
 }
 
-const PHASES: [&str; 9] = [
+const PHASES: [&str; 11] = [
     "entry", "list and heap", "resolve words", "ring write", "carry",
-    "memo readdress", "buffer address", "lean stamp", "texture binding",
+    "memo readdress", "buffer address", "lean stamp", "texture binding", "memo revalidate", "note written range",
 ];
 
 pub(super) struct TablePhase(Option<&'static Entry>);

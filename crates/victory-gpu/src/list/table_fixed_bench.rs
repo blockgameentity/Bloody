@@ -79,6 +79,29 @@ fn bench_table_fixed() {
     retire_imports(tex, tex + (TEXTURES << 16));
 }
 
+/// The same tables inside the title's heap, as they are in a run: what the fill told against asking where the memory ends.
+/// (The question goes to `/proc/self/maps` snapshots here; a run's XMem books answer it in ~75 ns, w238.)
+#[test]
+#[ignore = "timing: ns per refilled root table, readable end asked against known"]
+fn bench_table_readable() {
+    let _serial = crate::test_serial::lock();
+    let (cb, tex) = (0x6600_0000_0000u64, 0x72_0000_0000u64);
+    let (heap, _) = world(cb, tex);
+    let page = Slots::low(super::bench::PAGE + 16, 0x7a_0000_0000);
+    let _range = super::super::heap_roots::tests::TestRangeGuard::new(page.at(0), page.at(super::bench::PAGE));
+    let mut best = [f64::MAX; 2];
+    for _ in 0..6 {
+        for (k, on) in [false, true].into_iter().enumerate() {
+            super::super::table_fill::TEST_READABLE.with(|t| t.set(Some(on)));
+            best[k] = best[k].min(run(&heap, &page, cb, 6, false));
+        }
+    }
+    super::super::table_fill::TEST_READABLE.with(|t| t.set(None));
+    println!("6 slots a table: asked {:.0} ns/table, known {:.0}", best[0], best[1]);
+    retire_imports(cb, cb + (64 << 20));
+    retire_imports(tex, tex + (TEXTURES << 16));
+}
+
 /// ns per call of each piece of a table's miss path, one thread, the tables of the bench (warm).
 #[test]
 #[ignore = "timing: ns per call of the pieces of a table's fixed cost"]

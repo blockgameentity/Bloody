@@ -30,7 +30,11 @@ fn fill_gen_fast_path_hits_without_wc_hash_and_invalidates_on_note_or_page_write
     ensure(table);
     let (e, fg, _) = super::super::table_store::get_with_fill(table).expect("stored");
     assert_ne!(fg, 0, "fill_gen recorded");
-    assert_ne!(e.hash, 0, "the bytes are hashed too, for a refill to compare with");
+    assert_eq!(e.hash, 0, "no refill, no slot digests: nothing would read the hash (`needs_hash`)");
+    assert!(!needs_hash(true) && needs_hash(false), "a table no hook tells of is checked by its bytes");
+    TEST_REFILL.with(|t| t.set(Some(true)));
+    assert!(needs_hash(true), "a refill compares the bytes with it");
+    TEST_REFILL.with(|t| t.set(Some(false)));
 
     let hits0 = FILL_HITS.get();
     // Write on an unrelated page leaves the fast-path entry hitting.

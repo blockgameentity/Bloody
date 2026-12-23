@@ -322,6 +322,39 @@ pub(super) fn fill_gen_at(table: u64) -> Option<u64> {
     None
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: `Some(on)` overrides `VICTORY_TABLE_FILL_READABLE` on this thread.
+    pub(super) static TEST_READABLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+fn readable_known() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_READABLE.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| !std::env::var_os("VICTORY_TABLE_FILL_READABLE").is_some_and(|v| v == "0"));
+    *ON
+}
+
+/// The slots of a table the title has just filled inside its own descriptor heap: as many as the fill told, all of them
+/// readable, for the heap is mapped whole while it is published. `None` asks where the memory ends
+/// (`VICTORY_TABLE_FILL_READABLE=0` always does; w238: 21M questions of the five job threads, 1.6 s).
+#[inline]
+pub(super) fn filled_slots(table: u64) -> Option<u64> {
+    if !readable_known() {
+        return None;
+    }
+    let (lo, hi) = super::heap_roots::heap_bounds();
+    if table < lo || table >= hi {
+        return None;
+    }
+    let n = count_at(table)?;
+    ((1..=256).contains(&n) && n * 32 <= hi - table).then_some(n)
+}
+
 /// Whether any fill was ever told (no hook: no lookups at all).
 #[inline]
 pub(super) fn hooked() -> bool {
