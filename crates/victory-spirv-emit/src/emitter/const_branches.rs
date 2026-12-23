@@ -24,13 +24,11 @@
 use victory_spirv::det::{HashMap, HashSet};
 use victory_spirv::opt::defined_id_index;
 
-const OP_NAME: u32 = 5;
 const OP_TYPE_INT: u32 = 21;
 const OP_CONSTANT_TRUE: u32 = 41;
 const OP_CONSTANT_FALSE: u32 = 42;
 const OP_FUNCTION: u32 = 54;
 const OP_FUNCTION_END: u32 = 56;
-const OP_DECORATE: u32 = 71;
 const OP_PHI: u32 = 245;
 const OP_LOOP_MERGE: u32 = 246;
 const OP_SELECTION_MERGE: u32 = 247;
@@ -39,8 +37,6 @@ const OP_BRANCH: u32 = 249;
 const OP_BRANCH_CONDITIONAL: u32 = 250;
 const OP_SWITCH: u32 = 251;
 const OP_UNREACHABLE: u32 = 255;
-const OP_DECORATE_ID: u32 = 332;
-const OP_DECORATE_STRING: u32 = 5632;
 /// Rounds of fold + sweep [`settle`] makes at most.
 const ROUNDS: usize = 4;
 
@@ -138,7 +134,7 @@ pub(super) fn fold(bytes: &[u8]) -> Option<Vec<u8>> {
     out.extend_from_slice(&w[..5]);
     for &n in &outside {
         let i = insts[n];
-        let target = matches!(i.op, OP_NAME | OP_DECORATE | OP_DECORATE_ID | OP_DECORATE_STRING) && deleted.contains(&w[i.at + 1]);
+        let target = super::guard_spv::is_id_annotation(i.op) && deleted.contains(&w[i.at + 1]);
         if !target {
             out.extend_from_slice(&w[i.at..i.at + i.len]);
         }

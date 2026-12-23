@@ -450,6 +450,22 @@ pub(super) fn exec(
             (a, b) => int(a.u() & b.u()),
         }),
         200 => out(int(!v(2).u())),
+        202 => {
+            let base = v(2).u();
+            let offset = v(3).u();
+            let count = v(4).u();
+            let val = if count == 0 || offset >= 32 {
+                0
+            } else if count >= 32 {
+                base
+            } else if offset + count >= 32 {
+                ((base as i32) >> offset) as u32
+            } else {
+                let sh = 32 - (offset + count);
+                (((base << sh) as i32) >> (sh + offset)) as u32
+            };
+            out(int(val))
+        }
         203 => {
             let base = v(2).u();
             let offset = v(3).u();

@@ -571,21 +571,26 @@ pub(crate) fn cse_pure_dom_mode(bytes: &[u8], preserve_local_idx: bool) -> Optio
             continue;
         }
         let Some(cfg) = build_cfg(&w, &insts, fstart, fend) else { continue };
-        let mut canon: HashMap<CseKey, u32> = HashMap::new();
-        let mut var_canon: HashMap<VarCseKey, u32> = HashMap::new();
+        // Maximum instruction distance for reusing a dominating pure expression.
+        // Unbounded cross-shader CSE forces cheap 1-cycle ALU/cmp/extract values to stay live
+        // across 10k-35k instructions, inflating peak live SSA counts by +20%..+39%.
+        const MAX_CSE_SPAN: usize = 512;
+
+        let mut canon: HashMap<CseKey, (u32, usize)> = HashMap::new();
+        let mut var_canon: HashMap<VarCseKey, (u32, usize)> = HashMap::new();
         let mut scoped_remap: HashMap<u32, u32> = HashMap::new();
         let mut fn_remap: HashMap<u32, u32> = HashMap::new();
-        // Dominating `OpBitcast %T %res %inner` -> `%inner` (undecorated only).
-        let mut bc_inner: HashMap<u32, u32> = HashMap::new();
-        // Dominating `OpFNegate %T %res %inner` -> `%inner` (undecorated only).
-        let mut neg_inner: HashMap<u32, u32> = HashMap::new();
+        // Dominating `OpBitcast %T %res %inner` -> `(%inner, def_idx)` (undecorated only).
+        let mut bc_inner: HashMap<u32, (u32, usize)> = HashMap::new();
+        // Dominating `OpFNegate %T %res %inner` -> `(%inner, def_idx)` (undecorated only).
+        let mut neg_inner: HashMap<u32, (u32, usize)> = HashMap::new();
         // Dominating canonical magnitude operand for `OpFNegate` / `GLSL FAbs`.
-        let mut mag_of: HashMap<u32, u32> = HashMap::new();
+        let mut mag_of: HashMap<u32, (u32, usize)> = HashMap::new();
         // Dominating undecorated `GLSL FAbs` result ids.
         let mut is_fabs: HashSet<u32> = HashSet::new();
 
-        let mut key_undo: Vec<CseKey> = Vec::new();
-        let mut var_key_undo: Vec<VarCseKey> = Vec::new();
+        let mut key_undo: Vec<(CseKey, Option<(u32, usize)>)> = Vec::new();
+        let mut var_key_undo: Vec<(VarCseKey, Option<(u32, usize)>)> = Vec::new();
         let mut remap_undo: Vec<u32> = Vec::new();
         let mut bc_undo: Vec<u32> = Vec::new();
         let mut neg_undo: Vec<u32> = Vec::new();
@@ -596,13 +601,27 @@ pub(crate) fn cse_pure_dom_mode(bytes: &[u8], preserve_local_idx: bool) -> Optio
         while let Some((bi, exit, [k0, vk0, r0, b0, n0, m0, f0])) = stack.pop() {
             if exit {
                 while key_undo.len() > k0 {
-                    if let Some(k) = key_undo.pop() {
-                        canon.remove(&k);
+                    if let Some((k, prev)) = key_undo.pop() {
+                        match prev {
+                            Some(p) => {
+                                canon.insert(k, p);
+                            }
+                            None => {
+                                canon.remove(&k);
+                            }
+                        }
                     }
                 }
                 while var_key_undo.len() > vk0 {
-                    if let Some(vk) = var_key_undo.pop() {
-                        var_canon.remove(&vk);
+                    if let Some((vk, prev)) = var_key_undo.pop() {
+                        match prev {
+                            Some(p) => {
+                                var_canon.insert(vk, p);
+                            }
+                            None => {
+                                var_canon.remove(&vk);
+                            }
+                        }
                     }
                 }
                 while remap_undo.len() > r0 {
@@ -668,7 +687,10 @@ pub(crate) fn cse_pure_dom_mode(bytes: &[u8], preserve_local_idx: bool) -> Optio
                         } else {
                             let mut cur = rsrc;
                             for _ in 0..8 {
-                                let Some(&next) = bc_inner.get(&cur) else { break };
+                                let Some(&(next, def_at)) = bc_inner.get(&cur) else { break };
+                                if idx.abs_diff(def_at) > MAX_CSE_SPAN {
+                                    break;
+                                }
                                 if type_of.get(&next).copied() == Some(ty) {
                                     folded = Some(next);
                                     break;
@@ -683,15 +705,17 @@ pub(crate) fn cse_pure_dom_mode(bytes: &[u8], preserve_local_idx: bool) -> Optio
                             fn_remap.insert(res, prev);
                         } else {
                             let key = CseKey { op: OP_BITCAST, ty, ext_set: 0, ext_op: 0, a: rsrc, b: 0, c: 0 };
-                            if let Some(&prev) = canon.get(&key) {
+                            if let Some(&(prev, def_at)) = canon.get(&key)
+                                && idx.abs_diff(def_at) <= MAX_CSE_SPAN
+                            {
                                 drop_inst.insert(idx);
                                 scoped_remap.insert(res, prev);
                                 remap_undo.push(res);
                                 fn_remap.insert(res, prev);
                             } else {
-                                canon.insert(key, res);
-                                key_undo.push(key);
-                                bc_inner.insert(res, rsrc);
+                                let old = canon.insert(key, (res, idx));
+                                key_undo.push((key, old));
+                                bc_inner.insert(res, (rsrc, idx));
                                 bc_undo.push(res);
                             }
                         }
@@ -702,7 +726,8 @@ pub(crate) fn cse_pure_dom_mode(bytes: &[u8], preserve_local_idx: bool) -> Optio
                     let (ty, res, src) = (o[0], o[1], o[2]);
                     if !meta.decorated.contains(&res) {
                         let rsrc = scoped_remap.get(&src).copied().unwrap_or(src);
-                        if let Some(&orig) = neg_inner.get(&rsrc)
+                        if let Some(&(orig, def_at)) = neg_inner.get(&rsrc)
+                            && idx.abs_diff(def_at) <= MAX_CSE_SPAN
                             && type_of.get(&orig).copied() == Some(ty)
                         {
                             drop_inst.insert(idx);
@@ -711,17 +736,23 @@ pub(crate) fn cse_pure_dom_mode(bytes: &[u8], preserve_local_idx: bool) -> Optio
                             fn_remap.insert(res, orig);
                         } else {
                             let key = CseKey { op: OP_FNEGATE, ty, ext_set: 0, ext_op: 0, a: rsrc, b: 0, c: 0 };
-                            if let Some(&prev) = canon.get(&key) {
+                            if let Some(&(prev, def_at)) = canon.get(&key)
+                                && idx.abs_diff(def_at) <= MAX_CSE_SPAN
+                            {
                                 drop_inst.insert(idx);
                                 scoped_remap.insert(res, prev);
                                 remap_undo.push(res);
                                 fn_remap.insert(res, prev);
                             } else {
-                                canon.insert(key, res);
-                                key_undo.push(key);
-                                neg_inner.insert(res, rsrc);
+                                let old = canon.insert(key, (res, idx));
+                                key_undo.push((key, old));
+                                neg_inner.insert(res, (rsrc, idx));
                                 neg_undo.push(res);
-                                let mk = mag_of.get(&rsrc).copied().unwrap_or(rsrc);
+                                let mk = mag_of
+                                    .get(&rsrc)
+                                    .filter(|&&(_, d)| idx.abs_diff(d) <= MAX_CSE_SPAN)
+                                    .copied()
+                                    .unwrap_or((rsrc, idx));
                                 if mag_of.insert(res, mk).is_none() {
                                     mag_undo.push(res);
                                 }
@@ -745,24 +776,30 @@ pub(crate) fn cse_pure_dom_mode(bytes: &[u8], preserve_local_idx: bool) -> Optio
                             remap_undo.push(res);
                             fn_remap.insert(res, rsrc);
                         } else {
-                            let mk = mag_of.get(&rsrc).copied().unwrap_or(rsrc);
+                            let mk = mag_of
+                                .get(&rsrc)
+                                .filter(|&&(_, d)| idx.abs_diff(d) <= MAX_CSE_SPAN)
+                                .copied()
+                                .unwrap_or((rsrc, idx));
                             let key = CseKey {
                                 op: OP_EXT_INST,
                                 ty,
                                 ext_set: meta.glsl_id,
                                 ext_op: GLSL_FABS,
-                                a: mk,
+                                a: mk.0,
                                 b: 0,
                                 c: 0,
                             };
-                            if let Some(&prev) = canon.get(&key) {
+                            if let Some(&(prev, def_at)) = canon.get(&key)
+                                && idx.abs_diff(def_at) <= MAX_CSE_SPAN
+                            {
                                 drop_inst.insert(idx);
                                 scoped_remap.insert(res, prev);
                                 remap_undo.push(res);
                                 fn_remap.insert(res, prev);
                             } else {
-                                canon.insert(key, res);
-                                key_undo.push(key);
+                                let old = canon.insert(key, (res, idx));
+                                key_undo.push((key, old));
                                 if is_fabs.insert(res) {
                                     fabs_undo.push(res);
                                 }
@@ -777,28 +814,32 @@ pub(crate) fn cse_pure_dom_mode(bytes: &[u8], preserve_local_idx: bool) -> Optio
                 if let Some((res, key)) = cse_key(i, o, meta.glsl_id, &input_vars, &skip_local_ids, &scoped_remap)
                     && !meta.decorated.contains(&res)
                 {
-                    if let Some(&prev) = canon.get(&key) {
+                    if let Some(&(prev, def_at)) = canon.get(&key)
+                        && idx.abs_diff(def_at) <= MAX_CSE_SPAN
+                    {
                         drop_inst.insert(idx);
                         scoped_remap.insert(res, prev);
                         remap_undo.push(res);
                         fn_remap.insert(res, prev);
                     } else {
-                        canon.insert(key, res);
-                        key_undo.push(key);
+                        let old = canon.insert(key, (res, idx));
+                        key_undo.push((key, old));
                     }
                     continue;
                 }
                 if let Some((res, vkey)) = var_cse_key(i, o, &scoped_remap)
                     && !meta.decorated.contains(&res)
                 {
-                    if let Some(&prev) = var_canon.get(&vkey) {
+                    if let Some(&(prev, def_at)) = var_canon.get(&vkey)
+                        && idx.abs_diff(def_at) <= MAX_CSE_SPAN
+                    {
                         drop_inst.insert(idx);
                         scoped_remap.insert(res, prev);
                         remap_undo.push(res);
                         fn_remap.insert(res, prev);
                     } else {
-                        var_canon.insert(vkey.clone(), res);
-                        var_key_undo.push(vkey);
+                        let old = var_canon.insert(vkey.clone(), (res, idx));
+                        var_key_undo.push((vkey, old));
                     }
                 }
             }
@@ -825,10 +866,6 @@ pub(crate) fn cse_pure_dom_mode(bytes: &[u8], preserve_local_idx: bool) -> Optio
     if !any_change {
         return None;
     }
-    const OP_NAME: u32 = 5;
-    const OP_DECORATE: u32 = 71;
-    const OP_DECORATE_ID: u32 = 332;
-    const OP_DECORATE_STRING: u32 = 5632;
     let mut dropped_ids: HashSet<u32> = HashSet::with_capacity(drop_inst.len());
     for &idx in &drop_inst {
         if let Some(id) = def_id(&w, insts[idx]) {
@@ -841,7 +878,7 @@ pub(crate) fn cse_pure_dom_mode(bytes: &[u8], preserve_local_idx: bool) -> Optio
         if drop_inst.contains(&idx) {
             continue;
         }
-        if matches!(i.op, OP_NAME | OP_DECORATE | OP_DECORATE_ID | OP_DECORATE_STRING)
+        if super::guard_spv::is_id_annotation(i.op)
             && ops_of(&w, i).first().is_some_and(|id| dropped_ids.contains(id))
         {
             continue;

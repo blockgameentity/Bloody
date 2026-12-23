@@ -465,3 +465,210 @@ fn guard_dyn_coalesce_aligned_mask_and_rejects_unaligned_coff() {
         }
     }
 }
+
+#[test]
+fn bool_select_opt_wave10_rules_and_name_hygiene() {
+    let mut b = Builder::new();
+    let (void, bool_, u32_, i32_, u64_, arr_u64, sb_var, main_id) = sb_header(&mut b);
+    b.entry_point(ExecutionModel::GlCompute, main_id, "main", &[]);
+    b.execution_mode(main_id, ExecutionMode::LocalSize, &[1, 1, 1]);
+    let (f, _) = b.function_with_params_at(main_id, "main", void, &[], 0);
+
+    let x_raw = load_slot(&mut b, u32_, u64_, arr_u64, sb_var, 0);
+    let y_raw = load_slot(&mut b, u32_, u64_, arr_u64, sb_var, 1);
+    let x = b.uconvert(u32_, x_raw);
+    let y = b.uconvert(u32_, y_raw);
+    let out_base = load_slot(&mut b, u32_, u64_, arr_u64, sb_var, 2);
+
+    let z = b.constant_u32(0);
+    let c1 = b.constant_u32(1);
+    let c2 = b.constant_u32(2);
+    let c3 = b.constant_u32(3);
+    let c4 = b.constant_u32(4);
+    let c8 = b.constant_u32(8);
+    let m1 = b.constant_u32(0x00ff);
+    let m2 = b.constant_u32(0xff00);
+    let m_hi = b.constant_u32(0xffff_ff00);
+    let m_lo = b.constant_u32(0x0000_00ff);
+    let zi = b.constant_i32(0);
+    let c8i = b.constant_i32(8);
+    let c4i = b.constant_i32(4);
+    let xs = b.bitcast(i32_, x);
+
+    let p = b.ult(bool_, x, y);
+    let q = b.ugt(bool_, x, y);
+    let np = raw(&mut b, Op::LogicalNot, bool_, &[p]);
+
+    // Attach OpName to a value that bool_select_opt will alias away.
+    let drop_me = raw(&mut b, Op::IAdd, u32_, &[x, z]);
+    b.name(drop_me, "dead_add_zero");
+
+    // LogicalAnd / LogicalOr absorption & idempotence.
+    let pq = raw(&mut b, Op::LogicalAnd, bool_, &[p, q]);
+    let absorb_or = raw(&mut b, Op::LogicalOr, bool_, &[pq, p]); // -> p
+    let p_or_q = raw(&mut b, Op::LogicalOr, bool_, &[p, q]);
+    let absorb_and = raw(&mut b, Op::LogicalAnd, bool_, &[p_or_q, p]); // -> p
+    let idem_and = raw(&mut b, Op::LogicalAnd, bool_, &[pq, p]); // -> pq
+    let idem_or = raw(&mut b, Op::LogicalOr, bool_, &[p_or_q, p]); // -> p_or_q
+
+    // Nested constant-arm select compared against constant.
+    let ns_in1 = raw(&mut b, Op::Select, u32_, &[q, c1, z]);
+    let ns_out1 = raw(&mut b, Op::Select, u32_, &[p, ns_in1, z]);
+    let cmp_ns_and = raw(&mut b, Op::INotEqual, bool_, &[ns_out1, z]); // -> p && q
+
+    let ns_in2 = raw(&mut b, Op::Select, u32_, &[q, c1, z]);
+    let ns_out2 = raw(&mut b, Op::Select, u32_, &[p, c1, ns_in2]);
+    let cmp_ns_or = raw(&mut b, Op::IEqual, bool_, &[ns_out2, c1]); // -> p || q
+
+    // Single-use single-const select compared against constant.
+    let s1c = raw(&mut b, Op::Select, u32_, &[p, x, z]);
+    let cmp_s1c = raw(&mut b, Op::INotEqual, bool_, &[s1c, z]); // -> p && (x != 0)
+
+    // Single-use nested select collapsing.
+    let nsel_in = raw(&mut b, Op::Select, u32_, &[q, x, y]);
+    let nsel_t = raw(&mut b, Op::Select, u32_, &[p, nsel_in, y]); // -> select(p && q, x, y)
+    let nsel_in2 = raw(&mut b, Op::Select, u32_, &[q, x, y]);
+    let nsel_f = raw(&mut b, Op::Select, u32_, &[p, x, nsel_in2]); // -> select(p || q, x, y)
+
+    // Distribute unary/binary ops into single-use OpSelect(p, k1, k2).
+    let sel_not_in = raw(&mut b, Op::Select, u32_, &[p, c1, c2]);
+    let not_sel = raw(&mut b, Op::Not, u32_, &[sel_not_in]);
+    let sel_add_in = raw(&mut b, Op::Select, u32_, &[p, c1, c2]);
+    let add_sel = raw(&mut b, Op::IAdd, u32_, &[sel_add_in, c3]);
+    let sel_and_in = raw(&mut b, Op::Select, u32_, &[p, m1, m2]);
+    let and_sel = raw(&mut b, Op::BitwiseAnd, u32_, &[sel_and_in, m1]);
+
+    // Bitwise absorption, complements, factoring, and IAdd reassociation.
+    let not_x = raw(&mut b, Op::Not, u32_, &[x]);
+    let and_compl = raw(&mut b, Op::BitwiseAnd, u32_, &[x, not_x]); // -> 0
+    let or_compl = raw(&mut b, Op::BitwiseOr, u32_, &[x, not_x]); // -> u32::MAX
+    let xor_compl = raw(&mut b, Op::BitwiseXor, u32_, &[x, not_x]); // -> u32::MAX
+    let or_and_sub = {
+        let t = raw(&mut b, Op::BitwiseAnd, u32_, &[x, m_lo]);
+        raw(&mut b, Op::BitwiseOr, u32_, &[t, m_hi]) // -> x | m_hi
+    };
+    let and_or_sub = {
+        let t = raw(&mut b, Op::BitwiseOr, u32_, &[x, m_hi]);
+        raw(&mut b, Op::BitwiseAnd, u32_, &[t, m_lo]) // -> x & m_lo
+    };
+    let or_and_fact = {
+        let a = raw(&mut b, Op::BitwiseAnd, u32_, &[x, m1]);
+        let bb = raw(&mut b, Op::BitwiseAnd, u32_, &[x, m2]);
+        raw(&mut b, Op::BitwiseOr, u32_, &[a, bb]) // -> x & (m1 | m2)
+    };
+    let add_add = {
+        let t = raw(&mut b, Op::IAdd, u32_, &[x, c2]);
+        raw(&mut b, Op::IAdd, u32_, &[t, c3]) // -> x + 5
+    };
+
+    // Single-use (x >>u off) & mask -> BitFieldUExtract, shift chains -> BitField*Extract / And.
+    let bfe_u = {
+        let sh = raw(&mut b, Op::ShiftRightLogical, u32_, &[x, c4]);
+        raw(&mut b, Op::BitwiseAnd, u32_, &[sh, m1]) // -> BFE_U(x, 4, 8)
+    };
+    let shl_lshr_eq = {
+        let sh = raw(&mut b, Op::ShiftLeftLogical, u32_, &[x, c8]);
+        raw(&mut b, Op::ShiftRightLogical, u32_, &[sh, c8]) // -> x & 0x00ff_ffff
+    };
+    let shl_lshr_gt = {
+        let sh = raw(&mut b, Op::ShiftLeftLogical, u32_, &[x, c4]);
+        raw(&mut b, Op::ShiftRightLogical, u32_, &[sh, c8]) // -> BFE_U(x, 4, 24)
+    };
+    let shl_ashr = {
+        let sh = raw(&mut b, Op::ShiftLeftLogical, i32_, &[xs, c4i]);
+        raw(&mut b, Op::ShiftRightArithmetic, i32_, &[sh, c8i]) // -> BFE_S(xs, 4, 24)
+    };
+    let lshr_shl_eq = {
+        let sh = raw(&mut b, Op::ShiftRightLogical, u32_, &[x, c8]);
+        raw(&mut b, Op::ShiftLeftLogical, u32_, &[sh, c8]) // -> x & 0xffff_ff00
+    };
+    let _ = zi;
+
+    // OpBranchConditional(OpLogicalNot(p), t_lbl, f_lbl) -> OpBranchConditional(p, f_lbl, t_lbl).
+    let t_lbl = b.reserve_label().label;
+    let f_lbl = b.reserve_label().label;
+    let m_lbl = b.reserve_label().label;
+    let (tb, fb, mb) = (b.at(t_lbl), b.at(f_lbl), b.at(m_lbl));
+    b.selection_merge(mb, 0);
+    b.branch_conditional(np, tb, fb);
+    b.label(t_lbl);
+    b.branch(mb);
+    b.label(f_lbl);
+    b.branch(mb);
+    b.label(m_lbl);
+    let br_phi = b.phi(u32_, &[(c1, tb), (c2, fb)]);
+
+    let mut outs: Vec<Id> = [
+        absorb_or, absorb_and, idem_and, idem_or, cmp_ns_and, cmp_ns_or, cmp_s1c,
+    ]
+    .into_iter()
+    .map(|v| b2u(&mut b, u32_, c1, z, v))
+    .collect();
+    outs.extend([
+        drop_me,
+        nsel_t,
+        nsel_f,
+        not_sel,
+        add_sel,
+        and_sel,
+        and_compl,
+        or_compl,
+        xor_compl,
+        or_and_sub,
+        and_or_sub,
+        or_and_fact,
+        add_add,
+        bfe_u,
+        shl_lshr_eq,
+        shl_lshr_gt,
+        b.bitcast(u32_, shl_ashr),
+        lshr_shl_eq,
+        br_phi,
+    ]);
+    store_outputs(&mut b, u64_, u32_, out_base, &outs);
+    b.return_void();
+    b.end_function(f);
+
+    let before = b.finish();
+    validate(&before);
+    let after = bool_select_opt::run(&before).expect("wave10 bool_select_opt should simplify");
+    validate(&after);
+    let cleaned = super::guard_coalesce::pure_dce(&after).unwrap_or_else(|| after.clone());
+    validate(&cleaned);
+
+    assert_eq!(count_op(&cleaned, Op::BitFieldUExtract), 2, "shr+and and shl+lshr -> BFE_U");
+    assert_eq!(count_op(&cleaned, Op::BitFieldSExtract), 1, "shl+ashr -> BFE_S");
+    assert_eq!(count_op(&cleaned, Op::ShiftLeftLogical), 0);
+    assert_eq!(count_op(&cleaned, Op::ShiftRightLogical), 0);
+    assert_eq!(count_op(&cleaned, Op::ShiftRightArithmetic), 0);
+    let parsed_after = parse(&after).expect("parse");
+    let br_cond = parsed_after
+        .iter()
+        .find(|i| i.op == Op::BranchConditional as u32)
+        .expect("branch conditional")
+        .operands[0];
+    assert!(
+        !parsed_after
+            .iter()
+            .any(|i| i.op == Op::LogicalNot as u32 && i.operands.get(1).copied() == Some(br_cond)),
+        "OpBranchConditional(OpLogicalNot(p), t, f) must swap to p"
+    );
+    assert!(
+        count_op(&after, Op::Name) < count_op(&before, Op::Name),
+        "OpName targeting aliased drop_me must be stripped"
+    );
+
+    let out_addr = 0x2000_0000u64;
+    let edges = [0u32, 1, 0x1234_5678, 0x7fff_ffff, 0x8000_0000, 0xdead_beef, u32::MAX];
+    for &xv in &edges {
+        for &yv in &edges {
+            let run = |m: &[u8]| {
+                let mut h = BufHooks::new(vec![u64::from(xv), u64::from(yv), out_addr]);
+                h.mapped.push((out_addr, out_addr + (outs.len() as u64) * 4));
+                sim::run_hooked(m, &[], &mut h);
+                h.read_words(out_addr, outs.len())
+            };
+            assert_eq!(run(&after), run(&before), "mismatch x={xv:#x} y={yv:#x}");
+        }
+    }
+}

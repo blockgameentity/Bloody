@@ -23,8 +23,8 @@ use victory_spirv::opt::{defined_id_index, rewrite_uses};
 
 use super::fn_mem_opt_dse::{Stats, build_cfg, dce_and_dse, dominates};
 use super::reg_opt_meta::{
-    BOT, Meta, OP_CONTROL_BARRIER, OP_DECORATE, OP_DECORATE_ID, OP_FUNCTION, OP_FUNCTION_END,
-    OP_FUNCTION_PARAMETER, OP_LABEL, OP_LOAD, OP_MEMORY_BARRIER, OP_NAME, OP_STORE, OP_SWITCH,
+    BOT, Meta, OP_CONTROL_BARRIER, OP_FUNCTION, OP_FUNCTION_END,
+    OP_FUNCTION_PARAMETER, OP_LABEL, OP_LOAD, OP_MEMORY_BARRIER, OP_STORE, OP_SWITCH,
     OP_VARIABLE, SC_FUNCTION, Span, TOP, collect_meta, fn_has_external_effect, inst_uses,
     parse_insts, resolve,
 };
@@ -268,7 +268,7 @@ fn run_stats(spirv: &[u8]) -> Option<(Vec<u8>, Stats)> {
         if dead[idx] {
             continue;
         }
-        if matches!(sp.op, OP_NAME | OP_DECORATE | OP_DECORATE_ID) {
+        if super::guard_spv::is_id_annotation(sp.op) {
             let tgt = words[sp.start + 1] as usize;
             if tgt < meta.bound && deleted[tgt] {
                 continue;

@@ -685,6 +685,78 @@ fn cse_pure_dom_folds_copy_bitcast_negate_fabs_and_extract() {
 }
 
 #[test]
+fn cse_pure_dom_respects_max_cse_span() {
+    let mut b = Builder::new();
+    let (void, _bool_, u32_, _i32_, u64_, arr_u64, sb_var, main_id, _) =
+        build_sb_header(&mut b, false);
+    b.entry_point(ExecutionModel::GlCompute, main_id, "main", &[]);
+    b.execution_mode(main_id, ExecutionMode::LocalSize, &[1, 1, 1]);
+    let (f, _) = b.function_with_params_at(main_id, "main", void, &[], 0);
+
+    let x_raw = load_slot(&mut b, u32_, u64_, arr_u64, sb_var, 0);
+    let out_base = load_slot(&mut b, u32_, u64_, arr_u64, sb_var, 1);
+    let x = b.uconvert(u32_, x_raw);
+    let c7 = b.constant_u32(7);
+    let c1 = b.constant_u32(1);
+
+    // Put `first`, `second`, and `third` in separate dominated blocks so
+    // `Builder::finish` does not pre-CSE them before `cse_pure_dom` runs.
+    let first = b.iadd(u32_, x, c7);
+    let mut acc = x;
+    for _ in 0..520 {
+        acc = b.iadd(u32_, acc, c1);
+    }
+    let b2_lbl = b.reserve_label().label;
+    let b2 = b.at(b2_lbl);
+    b.branch(b2);
+    b.label(b2_lbl);
+    let second = b.iadd(u32_, x, c7);
+
+    let b3_lbl = b.reserve_label().label;
+    let b3 = b.at(b3_lbl);
+    b.branch(b3);
+    b.label(b3_lbl);
+    let third = b.iadd(u32_, x, c7);
+
+    let p_out = b.pointer(StorageClass::PhysicalStorageBuffer, u32_);
+    for (idx, val) in [first, acc, second, third].into_iter().enumerate() {
+        let a = if idx == 0 {
+            out_base
+        } else {
+            let off = b.constant_u64((idx as u64) * 4);
+            b.iadd(u64_, out_base, off)
+        };
+        let ptr = b.convert_u_to_ptr(p_out, a);
+        b.store_aligned(ptr, val, 4);
+    }
+    b.return_void();
+    b.end_function(f);
+
+    let before = b.finish();
+    validate(&before);
+    let after = cse_pure_dom(&before).expect("nearby third x+7 should still CSE with second");
+    validate(&after);
+
+    // 523 u32 IAdds + 3 u64 address IAdds = 526 before.
+    assert_eq!(count_op(&before, Op::IAdd), 526);
+    // `first` and `second` stay separate (>512 span), `third` merges into `second` (<=512 span).
+    assert_eq!(
+        count_op(&after, Op::IAdd),
+        525,
+        "only the nearby third x+7 should CSE; distant second must stay local"
+    );
+
+    let out_addr = 0x3000_0000u64;
+    let run = |m: &[u8]| {
+        let mut h = BufHooks::new(vec![42u64, out_addr]);
+        h.mapped.push((out_addr, out_addr + 16));
+        sim::run_hooked(m, &[], &mut h);
+        h.read_words(out_addr, 4)
+    };
+    assert_eq!(run(&after), run(&before));
+}
+
+#[test]
 #[ignore]
 fn sample_guard_view_opt_dump() {
     for name in [

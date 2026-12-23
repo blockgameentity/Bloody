@@ -29,7 +29,6 @@ const OP_SPEC_CONSTANT_TRUE: u32 = Op::SpecConstantTrue as u32;
 const OP_SPEC_CONSTANT_FALSE: u32 = Op::SpecConstantFalse as u32;
 const OP_SPEC_CONSTANT_COMPOSITE: u32 = Op::SpecConstantComposite as u32;
 const OP_UNDEF: u32 = Op::Undef as u32;
-const OP_NAME: u32 = Op::Name as u32;
 const OP_MEMBER_DECORATE: u32 = Op::MemberDecorate as u32;
 const OP_MEMBER_DECORATE_STRING: u32 = 5633;
 
@@ -958,7 +957,7 @@ fn run_once(bytes: &[u8]) -> Option<Vec<u8>> {
         if drop_inst.contains(&idx) {
             continue;
         }
-        if i.op == OP_NAME {
+        if super::guard_spv::is_id_annotation(i.op) {
             let o = ops_of(&w, i);
             if !o.is_empty() && orig_fn_ids.contains(&o[0]) && !live_ids.contains(&o[0]) {
                 continue;

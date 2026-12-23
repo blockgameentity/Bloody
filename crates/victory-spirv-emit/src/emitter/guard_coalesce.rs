@@ -1289,7 +1289,7 @@ fn propagate_copies(words: &[u32], alias: &HashMap<u32, u32>) -> Vec<u32> {
             at += len;
             continue;
         }
-        if matches!(op, OP_NAME | OP_DECORATE | OP_DECORATE_ID | OP_DECORATE_STRING)
+        if super::guard_spv::is_id_annotation(op)
             && ops.first().is_some_and(|id| alias.contains_key(id))
         {
             at += len;
@@ -1327,8 +1327,8 @@ fn propagate_copies(words: &[u32], alias: &HashMap<u32, u32>) -> Vec<u32> {
                     *x = resolve(*x);
                 }
             }
-            OP_NAME | OP_DECORATE | OP_DECORATE_ID | OP_DECORATE_STRING | OP_LABEL
-            | OP_BRANCH | OP_LOOP_MERGE | OP_SELECTION_MERGE => {}
+            OP_LABEL | OP_BRANCH | OP_LOOP_MERGE | OP_SELECTION_MERGE => {}
+            _ if super::guard_spv::is_id_annotation(op) => {}
             _ if op == Op::ReturnValue as u32 && buf.len() >= 2 => {
                 buf[1] = resolve(buf[1]);
             }

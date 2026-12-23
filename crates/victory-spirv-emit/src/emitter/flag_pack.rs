@@ -31,8 +31,8 @@ pub(in crate::emitter) use cfg::{Inst, encode_module, parse_module};
 use cfg::{Inst, encode_module, parse_module};
 use cfg::{
     Ctx, OP_BITCAST, OP_BITFIELD_UEXTRACT, OP_BITWISE_AND, OP_BITWISE_OR, OP_BRANCH,
-    OP_CONSTANT, OP_DECORATE, OP_DECORATE_ID, OP_FUNCTION, OP_FUNCTION_END, OP_IEQUAL,
-    OP_INOT_EQUAL, OP_LABEL, OP_LOAD, OP_LOOP_MERGE, OP_NAME, OP_SELECTION_MERGE, OP_STORE,
+    OP_CONSTANT, OP_FUNCTION, OP_FUNCTION_END, OP_IEQUAL,
+    OP_INOT_EQUAL, OP_LABEL, OP_LOAD, OP_LOOP_MERGE, OP_SELECTION_MERGE, OP_STORE,
     OP_TYPE_INT, OP_TYPE_POINTER, OP_VARIABLE, SC_FUNCTION, Slot, assign_affinity, assign_ffd,
     compute_dirty_words, find_mask_cmp_loads, is_barrier_or_call,
     is_terminator_or_merge, rewrite_aliases,
@@ -183,9 +183,9 @@ pub(crate) fn run_excluding(spirv: &[u8], protected: &HashSet<u32>) -> Option<(V
         return None;
     }
 
-    // Drop any OpName / OpDecorate targeting removed variable/forwarded-load IDs.
+    // Drop any OpName / OpMemberName / OpDecorate* targeting removed variable/forwarded-load IDs.
     insts.retain(|i| {
-        !(matches!(i.op, OP_NAME | OP_DECORATE | OP_DECORATE_ID)
+        !(super::guard_spv::is_id_annotation(i.op)
             && i.ops.first().is_some_and(|id| removed_vars.contains(id)))
     });
 

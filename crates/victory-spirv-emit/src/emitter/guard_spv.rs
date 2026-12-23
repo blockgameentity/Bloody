@@ -33,9 +33,17 @@ pub(super) const OP_COPY_OBJECT: u32 = Op::CopyObject as u32;
 pub(super) const OP_COMPOSITE_EXTRACT: u32 = Op::CompositeExtract as u32;
 pub(super) const OP_BITCAST: u32 = Op::Bitcast as u32;
 pub(super) const OP_FNEGATE: u32 = Op::FNegate as u32;
+pub(super) const OP_NAME: u32 = Op::Name as u32;
+pub(super) const OP_MEMBER_NAME: u32 = Op::MemberName as u32;
 pub(super) const OP_DECORATE: u32 = Op::Decorate as u32;
 pub(super) const OP_DECORATE_ID: u32 = Op::DecorateId as u32;
 pub(super) const OP_DECORATE_STRING: u32 = 5632;
+
+/// Whether `op` is a SPIR-V name/decoration annotation targeting its operand 0 result ID.
+#[inline]
+pub(super) fn is_id_annotation(op: u32) -> bool {
+    matches!(op, OP_NAME | OP_MEMBER_NAME | OP_DECORATE | OP_DECORATE_ID | OP_DECORATE_STRING)
+}
 
 pub(super) const GLSL_FABS: u32 = 4;
 pub(super) const GLSL_UMIN: u32 = 38;

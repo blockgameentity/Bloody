@@ -69,8 +69,6 @@ const OP_GROUP_OR: u32 = 360;
 const OP_GROUP_XOR: u32 = 361;
 const OP_DECORATE: u32 = 71;
 const OP_BUILTIN: u32 = 11;
-const OP_NAME: u32 = 5;
-const OP_DECORATE_ID: u32 = 332;
 const OP_COPY_OBJECT: u32 = 83;
 const OP_IMAGE_WRITE: u32 = 99;
 const OP_ATOMIC_EXCHANGE: u32 = 229;
@@ -637,8 +635,20 @@ pub(crate) fn run(spirv: &[u8]) -> Option<(Vec<u8>, Stats)> {
         id
     };
     if !replacements.is_empty() {
+        let mut live_defs: HashSet<u32> = HashSet::default();
+        for i in &insts {
+            if let Some(d) = i.def() {
+                live_defs.insert(d);
+            }
+        }
+        insts.retain(|i| {
+            !(super::guard_spv::is_id_annotation(i.op)
+                && i.ops
+                    .first()
+                    .is_some_and(|id| replacements.contains_key(id) && !live_defs.contains(id)))
+        });
         for i in &mut insts {
-            if matches!(i.op, OP_NAME | OP_DECORATE | OP_DECORATE_ID) {
+            if super::guard_spv::is_id_annotation(i.op) {
                 continue;
             }
             rewrite_uses(i.op as u16, &mut i.ops, |id| resolve_rep(id, &replacements));
