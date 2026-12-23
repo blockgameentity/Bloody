@@ -272,9 +272,12 @@ pub(super) fn events_with_clamp(
             pass_open = false;
             reopen_pending = last_is_title;
         }
-        // If this command closes a pass and has no entry guaranteed to survive elision
-        // (image, generic, or unmodelled barrier), keep its first scoped entry so the
-        // recorder still closes the pass exactly where the un-elided stream did.
+        // If this command closes a pass with a following draw in the same pass and has no
+        // entry guaranteed to survive elision (image, generic, or unmodelled barrier), keep
+        // its first scoped entry so the `draw1 -> close_dep() -> draw2` ordering is preserved.
+        let needs_pass_anchor = closing_pass
+            && (!window_enabled()
+                || crate::title_barrier::has_draw_after_in_pass(commands, index, &enabled, &starts_batch));
         let has_anchor = barriers.iter().any(|b| match *b {
             Barrier::Image { .. } => true,
             Barrier::Memory { .. } => true,
@@ -283,7 +286,7 @@ pub(super) fn events_with_clamp(
                 Scope::new(src_stage, dst_stage, src_access, dst_access).is_none()
             }
         });
-        let mut pinned_one = !closing_pass || has_anchor;
+        let mut pinned_one = !needs_pass_anchor || has_anchor;
         for (entry, b) in barriers.iter().enumerate() {
             match *b {
                 Barrier::Image { src, dst, .. } => out.push(image_dep(src, dst)),
@@ -310,6 +313,26 @@ pub(super) fn events_with_clamp(
     out
 }
 
+/// Whether the multi-entry covering window and relaxed trailing-pass anchor are enabled
+/// (default ON; `VICTORY_BARRIER_ELIDE_WINDOW=0|off|false` opts out).
+#[inline]
+pub fn window_enabled() -> bool {
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_window_enabled(&ON),
+    }
+}
+
+#[cold]
+fn init_window_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var("VICTORY_BARRIER_ELIDE_WINDOW")
+        .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
+}
+
 /// `commands` as events (without clamp batch hints).
 pub(super) fn events(commands: &[Command], enabled: impl Fn(&Command, usize) -> bool) -> Vec<Event> {
     events_with_clamp(commands, enabled, |_| false)
@@ -329,60 +352,96 @@ pub fn plan_with_clamp(
     }
     const DROPPED: u8 = 1;
     const RELIED: u8 = 2;
+    const MAX_WINDOW: usize = 8;
+    let max_win = if window_enabled() { MAX_WINDOW } else { 1 };
     let mut flags = vec![0u8; ev.len()];
-    // Covered before: the last kept global barrier and the stages worked or produced
-    // by a dependency barrier since.
-    let mut prev: Option<(usize, Scope)> = None;
-    let mut since = S::empty();
+    // Covered before: recent kept global barriers and the stages worked or produced
+    // by a dependency barrier since each one.
+    let mut prev: smallvec::SmallVec<[(usize, Scope, S); MAX_WINDOW]> = smallvec::SmallVec::new();
     for (i, e) in ev.iter().enumerate() {
         match *e {
-            Event::Work(s) => since |= s,
-            Event::Dep { dst_exec, .. } => since |= dst_exec,
-            Event::Forget => prev = None,
+            Event::Work(s) => {
+                for (_, _, since) in &mut prev {
+                    *since |= s;
+                }
+            }
+            Event::Dep { dst_exec, .. } => {
+                for (_, _, since) in &mut prev {
+                    *since |= dst_exec;
+                }
+            }
+            Event::Forget => prev.clear(),
             Event::Global { scope, exec, must_keep, .. } => {
                 plan.judged += 1;
-                match (prev, scope, exec) {
-                    (Some((k, p)), Some(s), Some((src_exec, _)))
-                        if !must_keep && p.covers(&s) && !since.intersects(src_exec) =>
-                    {
-                        flags[i] |= DROPPED;
-                        flags[k] |= RELIED;
+                let cover = match (scope, exec) {
+                    (Some(s), Some((src_exec, _))) if !must_keep => {
+                        prev.iter().rev().find(|(_, p, since)| p.covers(&s) && !since.intersects(src_exec)).map(|&(k, _, _)| k)
                     }
-                    _ => {
-                        prev = scope.map(|s| (i, s));
-                        since = S::empty();
+                    _ => None,
+                };
+                if let Some(k) = cover {
+                    flags[i] |= DROPPED;
+                    flags[k] |= RELIED;
+                } else if let (Some(s), Some((_, dst_exec))) = (scope, exec) {
+                    // A kept barrier may make an earlier write available and chain
+                    // into a later barrier's dst_exec -> src_exec handoff.
+                    for (_, _, since) in &mut prev {
+                        *since |= dst_exec;
                     }
+                    if prev.len() >= max_win {
+                        prev.remove(0);
+                    }
+                    prev.push((i, s, S::empty()));
+                } else {
+                    prev.clear();
                 }
             }
         }
     }
-    // Covered after, from the end: the next kept global barrier and the stages worked
-    // or consumed by a dependency barrier before it.
-    let mut next: Option<Scope> = None;
-    let mut until = S::empty();
+    // Covered after, from the end: recent kept global barriers and the stages worked
+    // or consumed by a dependency barrier before each one.
+    let mut next: smallvec::SmallVec<[(Scope, S); MAX_WINDOW]> = smallvec::SmallVec::new();
     let mut drop_count = 0usize;
     for (i, e) in ev.iter().enumerate().rev() {
         match *e {
-            Event::Work(s) => until |= s,
-            Event::Dep { src_exec, .. } => until |= src_exec,
-            Event::Forget => next = None,
+            Event::Work(s) => {
+                for (_, until) in &mut next {
+                    *until |= s;
+                }
+            }
+            Event::Dep { src_exec, .. } => {
+                for (_, until) in &mut next {
+                    *until |= src_exec;
+                }
+            }
+            Event::Forget => next.clear(),
             Event::Global { scope, exec, must_keep, .. } => {
                 if flags[i] & DROPPED != 0 {
                     drop_count += 1;
                     continue;
                 }
-                match (next, scope, exec) {
-                    (Some(n), Some(s), Some((_, dst_exec)))
-                        if !must_keep && (flags[i] & RELIED == 0) && n.covers(&s) && !until.intersects(dst_exec) =>
-                    {
-                        flags[i] |= DROPPED;
-                        plan.by_later += 1;
-                        drop_count += 1;
+                let covered = match (scope, exec) {
+                    (Some(s), Some((_, dst_exec))) if !must_keep && (flags[i] & RELIED == 0) => {
+                        next.iter().rev().any(|(n, until)| n.covers(&s) && !until.intersects(dst_exec))
                     }
-                    _ => {
-                        next = scope;
-                        until = S::empty();
+                    _ => false,
+                };
+                if covered {
+                    flags[i] |= DROPPED;
+                    plan.by_later += 1;
+                    drop_count += 1;
+                } else if let (Some(s), Some((src_exec, _))) = (scope, exec) {
+                    // Symmetric chain guard: an earlier barrier must not drop across a
+                    // kept barrier whose src_exec could consume its availability chain.
+                    for (_, until) in &mut next {
+                        *until |= src_exec;
                     }
+                    if next.len() >= max_win {
+                        next.remove(0);
+                    }
+                    next.push((s, S::empty()));
+                } else {
+                    next.clear();
                 }
             }
         }

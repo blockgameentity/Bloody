@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use ash::vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+use ash::vk::{self, AccessFlags2 as A, PipelineStageFlags2 as S};
 
 use crate::command::Barrier;
 use crate::frame_graph::stages::{expand_access, expand_stages, logically_earlier, logically_later};
@@ -270,6 +270,226 @@ pub fn issue_with_opts(
     if let Some(image) = open_pass {
         r.close(image);
     }
+    r.flush();
+    Issued { items: r.items }
+}
+
+/// Issues `commands` with Wave 17-D optimizations (producer/consumer narrowing via
+/// `DomainState`, optional trailing-pass deferral, noop-close skip, and `early_clear`)
+/// so `tests_narrow.rs` can verify zero lost orderings against [`issue`].
+pub fn issue_narrowed(
+    commands: &[Command],
+    use_src: bool,
+    use_dst: bool,
+    defer_trailing: bool,
+    use_elide: bool,
+    early_clear: bool,
+) -> Issued {
+    use super::narrow::{DomainState, covering_dst_stages, narrow_dst, narrow_src};
+    use super::{before_draws_with_fused_of, is_noop_barrier, is_trailing_in_pass};
+    use ash::vk::Handle;
+
+    let elide = use_elide.then(|| crate::frame_graph::elide::plan(commands));
+    let last_cond = crate::stream_opt::last_conditional_index(commands);
+    let mut r = Recorder {
+        items: Vec::new(),
+        pending: Vec::new(),
+        commands,
+        dirty: WorkStages::ALL,
+        writers: HashMap::new(),
+    };
+    let mut domains = DomainState::default();
+    let mut open_pass: Option<u64> = None;
+    let mut has_draw_in_pass = false;
+    let mut reopen: Option<u64> = None;
+    let mut deferred: Vec<Dep> = Vec::new();
+    let mut skip: Vec<usize> = Vec::new();
+
+    let run_narrow = |index: usize,
+                      barriers: &[Barrier],
+                      allow_drop: bool,
+                      allow_dst: bool,
+                      domains: &mut DomainState,
+                      dirty: &mut WorkStages|
+     -> Vec<Barrier> {
+        let cond = last_cond.is_some_and(|last| last > index);
+        let mut eff_dirty = if use_src { domains.to_work_stages() } else { *dirty };
+        let orig_dirty = *dirty;
+        let base = crate::stream_opt::narrow_barriers_cow(barriers, &mut eff_dirty, || cond, false);
+        *dirty = eff_dirty;
+        let src_domains = *domains;
+        let mut next_domains = src_domains;
+        let mut out = Vec::with_capacity(base.len());
+        let mut any_dst_narrowed = false;
+        for &b in base.iter() {
+            let Some(cur) = (if use_src {
+                narrow_src(b, src_domains, cond, allow_drop)
+            } else {
+                Some(b)
+            }) else {
+                continue;
+            };
+            let (after_dst, dst_narrowed) = if use_dst && allow_dst && !cond {
+                if let Some(used) = covering_dst_stages(
+                    commands,
+                    index,
+                    &cur,
+                    |_, _| true,
+                    |_| false,
+                    elide.as_ref(),
+                ) {
+                    narrow_dst(cur, used, allow_drop)
+                } else {
+                    (Some(cur), false)
+                }
+            } else {
+                (Some(cur), false)
+            };
+            any_dst_narrowed |= dst_narrowed;
+            if let Some(final_b) = after_dst {
+                if !dst_narrowed {
+                    next_domains.note_barrier(&final_b, cond);
+                }
+                out.push(final_b);
+            }
+        }
+        *domains = next_domains;
+        if use_src {
+            *dirty = next_domains.to_work_stages();
+        } else if any_dst_narrowed {
+            *dirty = orig_dirty;
+        }
+        out
+    };
+
+    for (index, command) in commands.iter().enumerate() {
+        if skip.contains(&index) {
+            continue;
+        }
+        match command {
+            Command::Barrier(barriers) => {
+                let left = match &elide {
+                    Some(plan) => plan.filter(index, barriers),
+                    None => barriers.to_vec(),
+                };
+                if left.is_empty() {
+                    continue;
+                }
+                let in_pass = open_pass.is_some();
+                let allow_drop = if in_pass {
+                    !(has_draw_in_pass
+                        && super::has_draw_after_in_pass(commands, index, |_, _| true, |_| false))
+                } else {
+                    true
+                };
+                let narrowed = run_narrow(index, &left, allow_drop, allow_drop, &mut domains, &mut r.dirty);
+                if in_pass && defer_trailing {
+                    if narrowed.is_empty() || narrowed.iter().all(is_noop_barrier) {
+                        continue;
+                    }
+                    if is_trailing_in_pass(commands, index, |_, _| true, |_| false) {
+                        deferred.extend(narrowed.iter().map(lower_barrier));
+                        continue;
+                    }
+                }
+                if let Some(image) = open_pass.take() {
+                    r.close(image);
+                    r.pending.append(&mut deferred);
+                    reopen = Some(image);
+                    has_draw_in_pass = false;
+                }
+                r.pending.extend(narrowed.iter().map(lower_barrier));
+            }
+            Command::BeginTarget { color, depth, clear, .. } => {
+                if let Some(image) = open_pass.take() {
+                    r.close(image);
+                }
+                r.pending.append(&mut deferred);
+                let image = color[0].0.as_raw();
+                let color_from = vec![vk::ImageLayout::GENERAL; color.len()];
+                let depth_from = depth.map(|_| vk::ImageLayout::GENERAL);
+                let fused_clears = if early_clear {
+                    crate::stream_opt::plan_fused_clears(
+                        commands,
+                        index,
+                        color,
+                        *depth,
+                        &color_from,
+                        depth_from,
+                        *clear,
+                        0.0,
+                        true,
+                    )
+                    .skipped_indices
+                } else {
+                    Vec::new()
+                };
+                let (found, _) = before_draws_with_fused_of(commands, index, &fused_clears, early_clear, |_| false, |_, _| true);
+                let mut front = Vec::new();
+                for &at in &found {
+                    let Command::Barrier(b) = &commands[at] else { unreachable!() };
+                    let left = match &elide {
+                        Some(plan) => plan.filter(at, b),
+                        None => b.to_vec(),
+                    };
+                    if left.is_empty() {
+                        continue;
+                    }
+                    let narrowed = run_narrow(at, &left, true, true, &mut domains, &mut r.dirty);
+                    if !narrowed.is_empty() {
+                        if front.is_empty() {
+                            front.push(super::empty_close_order(command));
+                        }
+                        coalesce_barriers(&mut front, narrowed);
+                    }
+                }
+                skip.extend_from_slice(&found);
+                skip.extend_from_slice(&fused_clears);
+                r.open(image);
+                r.flush();
+                r.pending.extend(front.iter().map(lower_barrier));
+                r.work(index, command);
+                domains.note_stages(WorkStages::GRAPHICS);
+                open_pass = Some(image);
+                has_draw_in_pass = false;
+                reopen = None;
+            }
+            Command::EndRendering => {
+                if let Some(image) = open_pass.take() {
+                    r.close(image);
+                }
+                r.pending.append(&mut deferred);
+                reopen = None;
+                has_draw_in_pass = false;
+            }
+            c if crate::stream_opt::is_pure_state(c) => {}
+            c if crate::stream_opt::is_draw(c) => {
+                if open_pass.is_none()
+                    && let Some(image) = reopen.take()
+                {
+                    r.open(image);
+                    open_pass = Some(image);
+                }
+                has_draw_in_pass = true;
+                r.work(index, command);
+                domains.note_command(command);
+            }
+            _ => {
+                if let Some(image) = open_pass.take() {
+                    r.close(image);
+                    reopen = Some(image);
+                    has_draw_in_pass = false;
+                }
+                r.pending.append(&mut deferred);
+                r.work(index, command);
+                domains.note_command(command);
+            }
+        }
+    }
+    if let Some(image) = open_pass {
+        r.close(image);
+    }
+    r.pending.append(&mut deferred);
     r.flush();
     Issued { items: r.items }
 }
