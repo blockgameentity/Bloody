@@ -1,0 +1,242 @@
+/// Per-thread 16-way AVX2 SIMD SwissMap + flat-slab walk memo for
+/// `victory_gpu::taint::walk_memo`.
+///
+/// 100% safe Blood (no `std.Unsafe`), zero heap allocation, zero bounds checks and
+/// zero null checks in hot loops: upfront capacity guards let LLVM elide every slice
+/// check on `ctrl`, `entries`, `seen`, `words_slab`, `frees_slab`, `frees_table`,
+/// `words`, and `out_res`. Exported via `@c_fn(..., signal_safe: true)` so calls enter
+/// the AVX2 kernel directly with zero `setjmp`/TLS wrapper overhead.
+namespace kernels
+
+const WALK_CTRL_EMPTY: u8 = 0xff
+const WALK_FX_K: u64 = 0x9e37_79b9_7f4a_7c15
+const WALK_PROBE_K: u64 = 0xf135_7aea_2e62_a9c5
+const WALK_FREES_LEN: u64 = 262144
+const WALK_FREES_MASK: u32 = 0x3_ffff
+
+pub const WALK_STATUS_SKIP: u32 = 0
+pub const WALK_STATUS_LEARN: u32 = 1
+pub const WALK_STATUS_HIT: u32 = 2
+pub const WALK_STATUS_STALE: u32 = 3
+pub const WALK_STATUS_ERR: u32 = 4
+
+/// 32-byte compact descriptor stored in the 16-way SIMD SwissMap (two per cache line).
+/// Shared `#[repr(C)]` layout with `victory_blood::walk_memo::WalkEntry`.
+@repr(C) @derive(Copy)
+pub struct WalkEntry {
+    hash: u64
+    words_off: u32
+    frees_off: u32
+    ranges_off: u32
+    words_len: u16
+    frees_len: u16
+    uav_len: u16
+    tables_len: u16
+    placed_len: u16
+    uav_other: u16
+}
+
+/// Computes the exact non-zero 64-bit hash of `n_words` `[u32; 3]` records.
+@inline(always) @overflow(wrap)
+fn walk_hash_words(words: [u32], n_words: u64) -> u64 {
+    let h = n_words
+    let end = n_words * 3
+    let i: u64 = 0
+    while i < end {
+        let w1 = words[i + 1].to_u64()
+        let w2 = words[i + 2].to_u64()
+        let rot = (h << 23) | (h >> 41)
+        h = (rot ^ ((w1 << 32) | w2)) * WALK_FX_K
+        i += 3
+    }
+    h | 1
+}
+
+/// Compares `words[0..n_u32]` against `words_slab[off..off+n_u32]`.
+@inline(always)
+fn walk_words_eq(words_slab: [u32], off: u64, words: [u32], n_u32: u64) -> bool {
+    if off + n_u32 > words_slab.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < n_u32 {
+        if words_slab[off + i] != words[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Probes the 16-way SIMD SwissMap for `words` (`n_words` `[u32; 3]` records),
+/// validates all kind-0 `entry_frees` directly against `frees_table`, and updates
+/// the single-hit admission filter `seen` on miss.
+///
+/// Writes `out_res[0] = hash`, `out_res[1] = slot` (for `HIT`/`STALE`).
+/// Returns `WALK_STATUS_{SKIP,LEARN,HIT,STALE,ERR}`.
+@c_fn("victory_blood_walk_memo_probe", signal_safe: true) @overflow(wrap)
+pub fn victory_blood_walk_memo_probe(
+    ctrl: [u8],
+    entries: [WalkEntry],
+    mut seen: [u64],
+    mask: u64,
+    words_slab: [u32],
+    frees_slab: [u32],
+    frees_table: [u32],
+    words: [u32],
+    n_words: u64,
+    mut out_res: [u64],
+) -> u32 {
+    if mask > 0x0fff_ffff
+        || n_words == 0
+        || n_words > 65535
+        || ctrl.len() < mask + 17
+        || entries.len() < mask + 1
+        || seen.len() < mask + 1
+        || frees_table.len() != WALK_FREES_LEN
+        || words.len() < n_words * 3
+        || out_res.len() < 2
+    {
+        return WALK_STATUS_ERR
+    }
+
+    let n_u32 = n_words * 3
+    let h = walk_hash_words(words, n_words)
+    let ph = h * WALK_PROBE_K
+    let tag = (ph >> 57).to_u8()
+    let tag_vec = std.simd.u8x16.splat(tag)
+    let empty_vec = std.simd.u8x16.splat(WALK_CTRL_EMPTY)
+    let pos = (ph >> 26) & mask
+    let step: u64 = 0
+
+    loop {
+        let g = std.simd.u8x16.load(ctrl, pos)
+        let mm = std.simd.boolx16.bitmask(g == tag_vec)
+        while mm != 0 {
+            let tz = mm.trailing_zeros().to_u64()
+            let slot = (pos + tz) & mask
+            if entries[slot].hash == h && entries[slot].words_len.to_u64() == n_words {
+                let e = entries[slot]
+                if walk_words_eq(words_slab, e.words_off.to_u64(), words, n_u32) {
+                    let f_off = e.frees_off.to_u64()
+                    let f_u32 = e.frees_len.to_u64() * 2
+                    let stale = false
+                    if f_u32 != 0 {
+                        if f_off + f_u32 > frees_slab.len() {
+                            stale = true
+                        } else {
+                            let fi: u64 = 0
+                            while fi < f_u32 {
+                                let idx = frees_slab[f_off + fi]
+                                let exp = frees_slab[f_off + fi + 1]
+                                if frees_table[(idx & WALK_FREES_MASK).to_u64()] != exp {
+                                    stale = true
+                                    break
+                                }
+                                fi += 2
+                            }
+                        }
+                    }
+                    out_res[0] = h
+                    out_res[1] = slot
+                    if stale {
+                        return WALK_STATUS_STALE
+                    }
+                    return WALK_STATUS_HIT
+                }
+            }
+            mm = mm & (mm - 1)
+        }
+        if std.simd.boolx16.bitmask(g == empty_vec) != 0 {
+            break
+        }
+        step += 16
+        pos = (pos + step) & mask
+    }
+
+    let s_idx = (ph >> 26) & mask
+    out_res[0] = h
+    out_res[1] = 0
+    if seen[s_idx] == h {
+        return WALK_STATUS_LEARN
+    }
+    seen[s_idx] = h
+    WALK_STATUS_SKIP
+}
+
+/// Inserts or updates `entry` in the 16-way SIMD SwissMap, comparing exact `words`
+/// against `words_slab` so distinct tables with colliding hashes occupy separate slots.
+///
+/// Returns `1` if a new slot was occupied, `0` if an existing matching entry was
+/// overwritten in place, or `2` on invalid arguments.
+@c_fn("victory_blood_walk_memo_put", signal_safe: true) @overflow(wrap)
+pub fn victory_blood_walk_memo_put(
+    mut ctrl: [u8],
+    mut entries: [WalkEntry],
+    mask: u64,
+    words_slab: [u32],
+    words: [u32],
+    entry: WalkEntry,
+) -> u32 {
+    let e = entry
+    let n_words = e.words_len.to_u64()
+    if mask > 0x0fff_ffff
+        || n_words == 0
+        || ctrl.len() < mask + 17
+        || entries.len() < mask + 1
+        || words.len() < n_words * 3
+    {
+        return 2
+    }
+
+    let n_u32 = n_words * 3
+    let h = e.hash
+    let ph = h * WALK_PROBE_K
+    let tag = (ph >> 57).to_u8()
+    let tag_vec = std.simd.u8x16.splat(tag)
+    let empty_vec = std.simd.u8x16.splat(WALK_CTRL_EMPTY)
+    let pos = (ph >> 26) & mask
+    let step: u64 = 0
+    let cap = mask + 1
+
+    loop {
+        let g = std.simd.u8x16.load(ctrl, pos)
+        let mm = std.simd.boolx16.bitmask(g == tag_vec)
+        while mm != 0 {
+            let tz = mm.trailing_zeros().to_u64()
+            let slot = (pos + tz) & mask
+            if entries[slot].hash == h && entries[slot].words_len.to_u64() == n_words {
+                if walk_words_eq(words_slab, entries[slot].words_off.to_u64(), words, n_u32) {
+                    entries[slot] = e
+                    return 0
+                }
+            }
+            mm = mm & (mm - 1)
+        }
+        let em = std.simd.boolx16.bitmask(g == empty_vec)
+        if em != 0 {
+            let slot = (pos + em.trailing_zeros().to_u64()) & mask
+            ctrl[slot] = tag
+            if slot < 16 {
+                ctrl[slot + cap] = tag
+            }
+            entries[slot] = e
+            return 1
+        }
+        step += 16
+        pos = (pos + step) & mask
+    }
+}
+
+extern service WalkMemoSyms {
+    @c_symbol("victory_blood_walk_memo_probe")
+    fn probe() -> std.ffi.CFn<fn([u8], [WalkEntry], mut [u64], u64, [u32], [u32], [u32], [u32], u64, mut [u64]) -> u32>
+    @c_symbol("victory_blood_walk_memo_put")
+    fn put() -> std.ffi.CFn<fn(mut [u8], mut [WalkEntry], u64, [u32], [u32], WalkEntry) -> u32>
+}
+
+/// Roots the two `@c_fn(..., signal_safe: true)` symbols in the staticlib.
+@export("victory_blood_walk_memo_anchor")
+pub fn victory_blood_walk_memo_anchor() -> u64 needs { WalkMemoSyms } {
+    std.ffi.CFn.raw(WalkMemoSyms.probe()) ^ std.ffi.CFn.raw(WalkMemoSyms.put())
+}

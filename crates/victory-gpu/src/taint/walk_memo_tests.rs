@@ -130,3 +130,29 @@ fn different_contents_never_answer_for_each_other() {
     crate::list::roots::clear_list(b.list as crate::object::This);
     let _ = a.base + b.base;
 }
+
+#[test]
+fn blood_and_rust_walk_memo_backends_match() {
+    let _serial = crate::test_serial::lock();
+    walk_memo::FORCE.store(1, Relaxed);
+    for (mode, seed) in [(1u8, 40u64), (2u8, 60u64)] {
+        walk_memo::BLOOD_FORCE.store(mode, Relaxed);
+        let t = table(0x7350 + usize::from(mode), 12, seed);
+        let each = roots_of_each(t.list, true);
+        let before = walk_memo::thread_counts();
+        for _ in 0..4 {
+            assert!(same(&walk::roots_of(t.list, true), &each), "mode {mode}");
+        }
+        let after = walk_memo::thread_counts();
+        assert_eq!(after[0] - before[0], 2, "mode {mode}: 2 hits on 3rd and 4th walks");
+        assert_eq!(after[1] - before[1], 2, "mode {mode}: 2 misses on 1st and 2nd walks");
+        crate::descriptor::forget(t.buffers[0]);
+        let after_forget = roots_of_each(t.list, true);
+        let b2 = walk_memo::thread_counts();
+        assert!(same(&walk::roots_of(t.list, true), &after_forget), "mode {mode}: stale");
+        assert_eq!(walk_memo::thread_counts()[2], b2[2] + 1, "mode {mode}: counted stale");
+        crate::list::roots::clear_list(t.list as crate::object::This);
+    }
+    walk_memo::BLOOD_FORCE.store(0, Relaxed);
+    walk_memo::FORCE.store(0, Relaxed);
+}

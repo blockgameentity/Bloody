@@ -47,6 +47,7 @@ fn walk_params_into(
     let use_blood = enabled()
         && crate::descriptor::batch_memo::enabled()
         && crate::descriptor::batch_memo_blood::enabled();
+    let walk_memo_on = super::walk_memo::enabled();
     for &(slot, addr) in params {
         if addr < 0x10000 {
             continue;
@@ -57,7 +58,7 @@ fn walk_params_into(
         let mut head_is_table: Option<bool> = None;
 
         'roots: {
-            if use_blood && (addr & 3) == 0 {
+            if !walk_memo_on && use_blood && (addr & 3) == 0 {
                 // SAFETY: `addr..addr + max_slots * 32` is readable (`readable_end`) and 4-byte aligned.
                 if let Some(any_view) = unsafe {
                     crate::descriptor::batch_memo_blood::taint_walk_table(
@@ -115,11 +116,41 @@ fn walk_params_into(
                 }
                 break 'roots;
             }
-            // A table whose records were walked before (`VICTORY_TABLE_WALK_MEMO`) adds what it added then.
+            // A table whose records were walked before (`VICTORY_TABLE_WALK_MEMO`, backed by Blood
+            // `walk_memo.blood`) adds what it added then in one SIMD probe.
             let learn = match super::walk_memo::apply(&words, out) {
                 super::walk_memo::Walked::Hit => break 'roots,
                 super::walk_memo::Walked::Learn(h) => Some(h),
-                super::walk_memo::Walked::Skip => None,
+                super::walk_memo::Walked::Skip => {
+                    if use_blood && (addr & 3) == 0 {
+                        // Transient 1-shot table: resolve directly in one Blood call.
+                        // SAFETY: `addr..addr + max_slots * 32` is readable and 4-byte aligned.
+                        if let Some(any_view) = unsafe {
+                            crate::descriptor::batch_memo_blood::taint_walk_table(
+                                addr as *const u32,
+                                max_slots as usize,
+                                &mut out.uav,
+                                &mut out.tables,
+                                &mut out.uav_placed,
+                                &mut out.uav_other,
+                            )
+                        } {
+                            if !any_view
+                                && let Some((_, _, room)) = crate::resource::device_span(addr)
+                            {
+                                let span = (addr, room.min(RAW_SPAN));
+                                if super::raw_all() || crate::list::root_kinds::is_uav(compute, slot) {
+                                    out.raw.push(span);
+                                    out.raw_full.push((addr, room));
+                                } else {
+                                    out.raw_inputs.push(span);
+                                }
+                            }
+                            break 'roots;
+                        }
+                    }
+                    None
+                }
             };
             let frees = learn.map(|_| super::walk_memo::frees_of(&words));
             let marks = super::walk_memo::Marks::of(out);

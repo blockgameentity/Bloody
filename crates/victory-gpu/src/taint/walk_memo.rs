@@ -56,9 +56,36 @@ pub(super) fn enabled() -> bool {
     }
 }
 
+/// `VICTORY_BLOOD_WALK_MEMO` (default on; `=0` uses the Rust 2-way boxed fallback).
+#[inline]
+pub(super) fn blood_enabled() -> bool {
+    #[cfg(test)]
+    match BLOOD_FORCE.load(Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = std::env::var_os("VICTORY_BLOOD_WALK_MEMO").is_none_or(|v| v != "0");
+        ON.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
+    }
+}
+
 /// Test hook: 0 = the switch decides, 1 = on, 2 = off.
 #[cfg(test)]
 pub(super) static FORCE: AtomicU64 = AtomicU64::new(0);
+
+/// Test hook for Blood backend: 0 = env decides (default on), 1 = Blood, 2 = Rust fallback.
+#[cfg(test)]
+pub(super) static BLOOD_FORCE: AtomicU8 = AtomicU8::new(0);
 
 /// Sets of a thread's 2-way memo (a power of two; `VICTORY_TABLE_WALK_MEMO_LOG2`, default 10, 4..=16).
 #[inline]
@@ -105,9 +132,10 @@ impl Set {
     }
 }
 
-/// A thread's memo: 2-way sets and unflushed `[hit, miss, stale]` counters (merged to avoid a
-/// second TLS lookup on every table walk).
+/// A thread's memo: Blood 16-way SIMD SwissMap (default on) or Rust 2-way sets, plus unflushed
+/// `[hit, miss, stale]` counters (merged to avoid a second TLS lookup on every table walk).
 struct Memo {
+    blood: Option<victory_blood::walk_memo::BloodWalkMemo>,
     sets: Vec<Set>,
     batch: [u32; 3],
 }
@@ -142,7 +170,7 @@ impl Memo {
 }
 
 thread_local! {
-    static MEMO: RefCell<Memo> = const { RefCell::new(Memo { sets: Vec::new(), batch: [0; 3] }) };
+    static MEMO: RefCell<Memo> = const { RefCell::new(Memo { blood: None, sets: Vec::new(), batch: [0; 3] }) };
 }
 
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -188,6 +216,44 @@ pub(super) fn apply(words: &[[u32; 3]], out: &mut Roots) -> Walked {
         return Walked::Skip;
     }
     let bits = log2();
+    if blood_enabled() {
+        return MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            let blood = m
+                .blood
+                .get_or_insert_with(|| victory_blood::walk_memo::BloodWalkMemo::with_log2(bits + 1));
+            // SAFETY: `crate::descriptor::frees_ptr()` points to `1 << 18` readable `u32`s.
+            let outcome = unsafe { blood.probe(words, crate::descriptor::frees_ptr()) };
+            match outcome {
+                victory_blood::walk_memo::ProbeOutcome::Hit { uav, tables, placed, uav_other } => {
+                    if !uav.is_empty() {
+                        out.uav.extend_from_slice(uav);
+                    }
+                    if !tables.is_empty() {
+                        out.tables.extend_from_slice(tables);
+                    }
+                    if !placed.is_empty() {
+                        out.uav_placed.extend_from_slice(placed);
+                    }
+                    out.uav_other += uav_other;
+                    m.count_hit();
+                    Walked::Hit
+                }
+                victory_blood::walk_memo::ProbeOutcome::Stale(h) => {
+                    m.count_miss(true);
+                    Walked::Learn(h)
+                }
+                victory_blood::walk_memo::ProbeOutcome::Learn(h) => {
+                    m.count_miss(false);
+                    Walked::Learn(h)
+                }
+                victory_blood::walk_memo::ProbeOutcome::Skip => {
+                    m.count_miss(false);
+                    Walked::Skip
+                }
+            }
+        });
+    }
     let h = hash(words);
     let at = index(h, bits);
     MEMO.with(|m| {
@@ -271,6 +337,18 @@ pub(super) fn store_if_valid(words: &[[u32; 3]], hash: u64, frees: SmallVec<[(u3
     let uav = &out.uav[marks.0[0]..];
     let tables = &out.tables[marks.0[1]..];
     let placed = &out.uav_placed[marks.0[2]..];
+    let uav_other = out.uav_other - marks.0[3];
+    if blood_enabled() {
+        let bits = log2();
+        MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            let blood = m
+                .blood
+                .get_or_insert_with(|| victory_blood::walk_memo::BloodWalkMemo::with_log2(bits + 1));
+            blood.put(hash, words, &frees, uav, tables, placed, uav_other);
+        });
+        return;
+    }
     let total = uav.len() + tables.len() + placed.len();
     let mut ranges = Vec::with_capacity(total);
     ranges.extend_from_slice(uav);
@@ -283,11 +361,14 @@ pub(super) fn store_if_valid(words: &[[u32; 3]], hash: u64, frees: SmallVec<[(u3
         ranges: ranges.into_boxed_slice(),
         uav_len: uav.len() as u32,
         tables_len: tables.len() as u32,
-        uav_other: out.uav_other - marks.0[3],
+        uav_other,
     };
     let at = index(hash, log2());
     MEMO.with(|m| {
         let mut m = m.borrow_mut();
+        if m.sets.is_empty() {
+            m.sets.resize_with(1 << log2(), Set::empty);
+        }
         let set = &mut m.sets[at];
         let target = if set.ways[0].as_ref().is_some_and(|p| p.hash == hash && *p.words == *words) {
             0
