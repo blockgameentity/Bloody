@@ -1,4 +1,5 @@
 use rustc_hash::FxHashMap;
+use std::collections::hash_map::Entry;
 use std::hint::black_box;
 use std::time::Instant;
 #[global_allocator]
@@ -22,6 +23,30 @@ fn books(n: u64, keys: u64) -> u64 {
             if u64::from(old.stride) != i % 7 { m.insert(k, Slot { address: k + i, stride: (i % 7) as u32, kind: 1, epoch: i }); }
         } else {
             m.insert(k, Slot { address: k, stride: 0, kind: 0, epoch: i });
+        }
+    }
+    sum.wrapping_add(m.len() as u64)
+}
+
+#[inline(never)]
+fn books_1p(n: u64, keys: u64) -> u64 {
+    let mut m: FxHashMap<u64, Slot> = FxHashMap::default();
+    let mut s = SEED;
+    let mut sum = 0u64;
+    for i in 0..n {
+        let k = (next(&mut s) % keys) << 8;
+        match m.entry(k) {
+            Entry::Occupied(mut e) => {
+                let old = e.get_mut();
+                sum = sum.wrapping_add(old.address.wrapping_add(old.epoch));
+                let want = (i % 7) as u32;
+                if old.stride != want {
+                    *old = Slot { address: k + i, stride: want, kind: 1, epoch: i };
+                }
+            }
+            Entry::Vacant(e) => {
+                e.insert(Slot { address: k, stride: 0, kind: 0, epoch: i });
+            }
         }
     }
     sum.wrapping_add(m.len() as u64)
@@ -78,6 +103,8 @@ fn timed(name: &str, runs: u64, f: impl Fn() -> u64) {
 fn main() {
     timed("books_4k", 40, || books(black_box(1000000), black_box(4000)));
     timed("books_200k", 15, || books(black_box(1000000), black_box(200000)));
+    timed("books_1p_4k", 40, || books_1p(black_box(1000000), black_box(4000)));
+    timed("books_1p_200k", 15, || books_1p(black_box(1000000), black_box(200000)));
     timed("hits_4k", 40, || hits(black_box(1000000), black_box(4000)));
     timed("hits_200k", 15, || hits(black_box(1000000), black_box(200000)));
     timed("lists", 20, || lists(black_box(300000)));

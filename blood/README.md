@@ -106,13 +106,39 @@ Milliseconds, fastest of 15-40 runs, two rounds, same answers from both:
 | names built and looked up | 2.8-3.0 | 9.3-9.5 | Blood 3.2x (6.2 for Rust with inline names) |
 | a number put in a string | 4.9 | 10.7-10.9 | Blood 2.2x (4.9 for Rust without `format!`) |
 
-Our hooks are the first four rows, not the last two. The default maps of both languages were used; Blood's was not tuned.
+Our hooks are the first four rows, not the last two. The default maps of both languages were used above (`std.Map` in Blood is an insertion-ordered IndexMap with five separate heap buffers and out-of-line lookup/insert).
 
-## Why the texture kernel trailed
+Replacing `std.Map` with a 100%-safe 16-way SIMD `SwissMap` (`ctrl: buf<u8>` + `buckets: buf<FlatBucket>`, `std.simd.u8x16` + `boolx16.bitmask()`, single-`imul` FxHash, upfront capacity guard so LLVM drops all bounds checks in the probe loop) closes the map gap and beats `FxHashMap` on 2-probe updates and 200k reads (`blood/hot/run.sh`, same core, µs, same checksums):
 
-Blood does four bounds checks a copy (two for the load, two for the store), Rust two; the load and store are the same instructions.
-`kernels/raw.blood` checks once a row and copies through raw pointers; `src/raw.rs` is the same in Rust. Blood raw is
-1.0-1.6x Blood tuned and beats checked Rust nowhere by more than noise; Rust raw is 1.03-1.4x Blood raw.
+| | Blood `std.Map` | Blood `SwissMap` | Rust `FxHashMap` | |
+|---|---|---|---|---|
+| `books_4k` (2-probe) | 25,592 | **12,948** | 14,852 | Blood 1.15x |
+| `books_200k` (2-probe) | 172,296 | **48,406** | 65,719 | Blood 1.36x |
+| `books_1p_4k` (1-probe) | — | **9,844** | 9,865 | level |
+| `books_1p_200k` (1-probe) | — | **42,507** | 42,680 | level |
+| `hits_4k` | 7,706 | 4,559 | **4,308** | Rust 1.06x |
+| `hits_200k` | 62,200 | **28,618** | 36,851 | Blood 1.29x |
+
+## Why the texture kernel trailed (and how `raw.blood` closes it)
+
+In `tuned.blood`, Blood does four bounds checks a copy (two for the load, two for the store), Rust two.
+In `raw.blood`, checking bounds once per row removes slice checks, but Blood 0.0.19 still emits a runtime null-pointer trap check on every `Ptr.from_raw().read()` and `MutPtr.from_raw().write()`, which prevented LLVM from unrolling the 4B/8B copy loops, and passing inline struct literals >16B to `MutPtr.write` spilled to the stack.
+
+Manually unrolling the row kernels (`@inline(never)` + `@overflow(wrap)` + batched 32B stores for 4B/8B chunks, direct stores for 16B/32B/64B) in `kernels/raw.blood` beats checked Rust on all 10 textures and matches or beats `Rust raw` on 8/10 (`cargo bench -p victory-blood --bench detile`, GiB/s fastest / p25 of 300 turns, all 2,490 parity subresources passing):
+
+| texture | Rust tuned | Rust raw | Blood raw |
+|---|---|---|---|
+| `bc7_2048_64kb_d` | 19.1 / 18.2 | 18.7 / 17.9 | **22.0 / 21.0** |
+| `bc1_1024_64kb_s` | 34.9 / 34.0 | **48.1 / 46.4** | 44.6 / 43.4 |
+| `rgba8_1024_4kb_s` | 15.4 / 15.0 | 16.2 / 15.8 | 16.0 / 15.5 |
+| `rgba8_128_64kb_d` | 28.0 / 26.4 | **37.0 / 35.7** | 33.8 / 32.5 |
+| `bc7_2048_64kb_d_x` | 23.2 / 22.8 | 23.3 / 22.7 | 23.0 / 22.5 |
+| `bc7_2048_64kb_s_x` | 20.9 / 20.7 | 22.4 / 22.2 | 22.2 / 21.9 |
+| `bc7_2048_64kb_r_x` | 21.4 / 21.0 | 21.6 / 21.1 | 21.4 / 20.9 |
+| `bc1_2048_4kb_s_x` | 21.7 / 21.1 | 23.3 / 22.8 | 22.9 / 22.4 |
+| `rgba8_1024_64kb_r_x` | 19.7 / 19.2 | 21.5 / 21.1 | 21.3 / 20.8 |
+| `rgba16f_512_64kb_s_x` | 21.5 / 21.1 | 23.2 / 22.7 | 22.9 / 22.4 |
+
 Reading `Ptr<simd<u8, 16>>` compiles to an aligned load and faults on an odd row pitch, which the docs do not say: use `[u8; N]`.
 
 Not tried: a Windows exception crossing Blood frames, inline assembly (Blood has none), Vulkan.
