@@ -7,7 +7,7 @@
 //! shapes it met answers a repeat with one hash and one compare, no lock and no tree walk.
 
 use super::Shape;
-use std::cell::RefCell;
+use std::cell::UnsafeCell;
 
 const SLOTS: usize = 256;
 
@@ -18,22 +18,28 @@ pub(super) fn enabled() -> bool {
     match ON.load(std::sync::atomic::Ordering::Relaxed) {
         1 => false,
         2 => true,
-        _ => {
-            let on = std::env::var_os("VICTORY_SHAPE_CACHE").is_none_or(|v| v != "0");
-            ON.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-            on
-        }
+        _ => init_enabled(&ON),
     }
+}
+
+#[cold]
+fn init_enabled(on_cell: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_SHAPE_CACHE").is_none_or(|v| v != "0");
+    on_cell.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 type Table = [Option<(Shape, u32)>; SLOTS];
 
-struct Memo {
-    slots: Option<Box<Table>>,
+thread_local! {
+    // Only accessed inside `get` and `put`, which perform pure POD reads/writes with no callbacks
+    // or re-entrancy.
+    static MEMO: UnsafeCell<Option<Box<Table>>> = const { UnsafeCell::new(None) };
 }
 
-thread_local! {
-    static MEMO: RefCell<Memo> = const { RefCell::new(Memo { slots: None }) };
+#[cold]
+fn alloc_table() -> Box<Table> {
+    Box::new([const { None }; SLOTS])
 }
 
 #[inline]
@@ -54,10 +60,10 @@ fn slot_of(shape: &Shape) -> usize {
 /// The number of `shape` if this thread has met it.
 #[inline]
 pub(super) fn get(shape: &Shape) -> Option<u32> {
-    let idx = slot_of(shape);
     MEMO.with(|m| {
-        let m = m.borrow();
-        let table = m.slots.as_deref()?;
+        // SAFETY: thread-local, non-reentrant pure POD comparison.
+        let table = unsafe { (*m.get()).as_deref() }?;
+        let idx = slot_of(shape);
         match &table[idx] {
             Some((s, n)) if s == shape => Some(*n),
             _ => None,
@@ -70,8 +76,9 @@ pub(super) fn get(shape: &Shape) -> Option<u32> {
 pub(super) fn put(shape: &Shape, n: u32) {
     let idx = slot_of(shape);
     MEMO.with(|m| {
-        let mut m = m.borrow_mut();
-        let table = m.slots.get_or_insert_with(|| Box::new([const { None }; SLOTS]));
+        // SAFETY: thread-local, non-reentrant write; `alloc_table` completes before mutating the slot.
+        let slot = unsafe { &mut *m.get() };
+        let table = slot.get_or_insert_with(alloc_table);
         table[idx] = Some((*shape, n));
     });
 }

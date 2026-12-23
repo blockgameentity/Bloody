@@ -33,8 +33,7 @@
 //! Counters: `vram_tiles.args_host.{pages,notes,demoted,skips,overflow}`.
 
 use std::cell::RefCell;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 use parking_lot::RwLock;
 use rustc_hash::FxHashSet;
@@ -47,6 +46,7 @@ const RANGE_MOST: u64 = 4 << 20;
 const LOG_FIRST: u64 = 16;
 
 static PAGES: RwLock<Option<FxHashSet<u64>>> = RwLock::new(None);
+static PAGES_NONEMPTY: AtomicBool = AtomicBool::new(false);
 static NOTES: AtomicU64 = AtomicU64::new(0);
 static MARKED: AtomicU64 = AtomicU64::new(0);
 static DEMOTED: AtomicU64 = AtomicU64::new(0);
@@ -63,13 +63,26 @@ fn switch_on(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 /// `VICTORY_VRAM_TILES_ARGS_HOST` (default on; `=0` = old).
+#[inline]
 fn switch() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switch_on(std::env::var_os("VICTORY_VRAM_TILES_ARGS_HOST").as_deref()))
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_switch(&STATE),
+    }
+}
+
+#[cold]
+fn init_switch(state: &AtomicU8) -> bool {
+    let on = switch_on(std::env::var_os("VICTORY_VRAM_TILES_ARGS_HOST").as_deref());
+    state.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }
 
 /// Whether arguments pages are kept host: tiles on, GPU-written pages allowed to be tiles (otherwise they all
 /// stay host), switch on.
+#[inline]
 pub(crate) fn active() -> bool {
     #[cfg(test)]
     if super::TEST_TRACKING.load(Relaxed) {
@@ -127,6 +140,15 @@ pub(crate) fn note(start: u64, len: u64) {
 /// Puts the pages of `[start, start + len)` in the set; how many were new.
 fn mark(start: u64, len: u64) -> u64 {
     let (lo, hi) = pages_of(start, len);
+    if PAGES_NONEMPTY.load(Acquire)
+        && hi.saturating_sub(lo) < 64
+        && PAGES
+            .read()
+            .as_ref()
+            .is_some_and(|set| (lo..=hi).all(|p| set.contains(&p)))
+    {
+        return 0;
+    }
     let mut fresh = 0u64;
     let mut pages = PAGES.write();
     let set = pages.get_or_insert_with(FxHashSet::default);
@@ -141,6 +163,9 @@ fn mark(start: u64, len: u64) -> u64 {
         set.insert(p);
         fresh += 1;
     }
+    if fresh != 0 {
+        PAGES_NONEMPTY.store(true, Release);
+    }
     fresh
 }
 
@@ -150,17 +175,24 @@ fn forget(start: u64, pages: u64) {
         for p in 0..pages {
             set.remove(&(start / GRANULE + p));
         }
+        if set.is_empty() {
+            PAGES_NONEMPTY.store(false, Release);
+        }
     }
 }
 
 /// Whether the page at `va` holds indirect arguments (the promoter leaves it on the host).
+#[inline]
 pub(super) fn contains(va: u64) -> bool {
-    PAGES.read().as_ref().is_some_and(|s| s.contains(&(va / GRANULE)))
+    PAGES_NONEMPTY.load(Acquire) && PAGES.read().as_ref().is_some_and(|s| s.contains(&(va / GRANULE)))
 }
 
 /// [`contains`] for any alias of a page (one lock).
+#[inline]
 pub(super) fn any(vas: &[u64]) -> bool {
-    !vas.is_empty() && PAGES.read().as_ref().is_some_and(|s| vas.iter().any(|&va| s.contains(&(va / GRANULE))))
+    !vas.is_empty()
+        && PAGES_NONEMPTY.load(Acquire)
+        && PAGES.read().as_ref().is_some_and(|s| vas.iter().any(|&va| s.contains(&(va / GRANULE))))
 }
 
 /// A skip the promoter counted.
@@ -169,7 +201,11 @@ pub(super) fn skipped() {
 }
 
 fn fields(out: &mut Vec<(String, u64)>) {
-    let pages = PAGES.read().as_ref().map_or(0, |s| s.len() as u64);
+    let pages = if PAGES_NONEMPTY.load(Acquire) {
+        PAGES.read().as_ref().map_or(0, |s| s.len() as u64)
+    } else {
+        0
+    };
     for (n, v) in [
         ("pages", pages),
         ("notes", NOTES.load(Relaxed)),

@@ -9,7 +9,7 @@
 //! ranges (`taint::on_dispatch`) mark their 64 KiB pages here, and the promoter skips marked pages.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 use parking_lot::RwLock;
 use rustc_hash::FxHashSet;
@@ -25,12 +25,15 @@ pub(crate) fn allowed() -> bool {
     match ON.load(Relaxed) {
         1 => false,
         2 => true,
-        _ => {
-            let on = allowed_for(std::env::var_os("VICTORY_VRAM_TILES_GPU_WRITTEN").as_deref());
-            ON.store(if on { 2 } else { 1 }, Relaxed);
-            on
-        }
+        _ => init_allowed(&ON),
     }
+}
+
+#[cold]
+fn init_allowed(on_cell: &std::sync::atomic::AtomicU8) -> bool {
+    let on = allowed_for(std::env::var_os("VICTORY_VRAM_TILES_GPU_WRITTEN").as_deref());
+    on_cell.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }
 
 fn allowed_for(value: Option<&std::ffi::OsStr>) -> bool {
@@ -49,9 +52,10 @@ pub(crate) fn tracking() -> bool {
 
 /// Tests and benches: report tracking on without a device.
 #[cfg(test)]
-pub(crate) static TEST_TRACKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static TEST_TRACKING: AtomicBool = AtomicBool::new(false);
 
 static PAGES: RwLock<Option<FxHashSet<u64>>> = RwLock::new(None);
+static PAGES_NONEMPTY: AtomicBool = AtomicBool::new(false);
 pub(super) static MARKED: AtomicU64 = AtomicU64::new(0);
 pub(super) static SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub(super) static DEMOTED: AtomicU64 = AtomicU64::new(0);
@@ -59,18 +63,34 @@ pub(super) static DEMOTED: AtomicU64 = AtomicU64::new(0);
 /// The most bytes one UAV range marks: a view of a whole heap is not a write of all of it.
 const RANGE_MOST: u64 = 256 << 20;
 
+struct ThreadWritten {
+    /// Ranges this thread already marked (a dispatch repeats its views every frame).
+    seen: FxHashSet<(u64, u64)>,
+    /// Generation corresponding to `clean` (invariant: `clean` is a subset of `seen`).
+    clean_gen: u64,
+    /// Ranges confirmed not tile-owned at `clean_gen`.
+    clean: FxHashSet<(u64, u64)>,
+}
+
+impl Default for ThreadWritten {
+    fn default() -> Self {
+        Self { seen: FxHashSet::default(), clean_gen: u64::MAX, clean: FxHashSet::default() }
+    }
+}
+
 thread_local! {
     /// Lists of ranges whose last call here changed nothing (`note_repeat`).
     static REPEAT: super::super::note_repeat::Repeat = const { super::super::note_repeat::Repeat::new() };
-    /// Ranges this thread already marked (a dispatch repeats its views every frame).
-    static SEEN: RefCell<FxHashSet<(u64, u64)>> = RefCell::new(FxHashSet::default());
-    /// Ranges confirmed not tile-owned at `last_gen` (cleared whenever `TILES_GEN` changes).
-    static CLEAN_AT_GEN: RefCell<(u64, FxHashSet<(u64, u64)>)> = RefCell::new((u64::MAX, FxHashSet::default()));
+    /// Combined per-thread seen/clean cache (single TLS lookup and single `RefCell` borrow).
+    static THREAD_STATE: RefCell<ThreadWritten> = RefCell::new(ThreadWritten::default());
 }
 
 /// Pages `[start, start + len)` of each range are written by the GPU.
 /// Returns the number of live tiles demoted by this call.
 pub(crate) fn note(ranges: &[(u64, u64)]) -> u64 {
+    if ranges.is_empty() {
+        return 0;
+    }
     let tiles_gen = super::generation();
     let gen_even = tiles_gen & 1 == 0;
     // The same list under the same tile generation, whose last call found nothing to do (`VICTORY_NOTE_REPEAT`).
@@ -84,42 +104,42 @@ pub(crate) fn note(ranges: &[(u64, u64)]) -> u64 {
     let mut still_live: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
     // Every range known and confirmed not tile-owned at `tiles_gen`: nothing in this call needs doing again.
     let mut settled = true;
-    SEEN.with(|s| {
-        CLEAN_AT_GEN.with(|c| {
-            let mut s = s.borrow_mut();
-            let mut c = c.borrow_mut();
-            if s.len() > 1 << 16 {
-                s.clear();
+    THREAD_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.seen.len() > 1 << 16 {
+            st.seen.clear();
+            st.clean.clear();
+            st.clean_gen = tiles_gen;
+        } else if st.clean_gen != tiles_gen || st.clean.len() > 1 << 16 {
+            st.clean_gen = tiles_gen;
+            st.clean.clear();
+        }
+        for &(a, l) in ranges {
+            if l == 0 {
+                continue;
             }
-            if c.0 != tiles_gen || c.1.len() > 1 << 16 {
-                c.0 = tiles_gen;
-                c.1.clear();
+            // Invariant: `clean` is a subset of `seen`, so a hit in `clean` skips hashing `seen`.
+            if gen_even && st.clean.contains(&(a, l)) {
+                continue;
             }
-            for &(a, l) in ranges {
-                if l == 0 {
-                    continue;
-                }
-                if s.insert((a, l)) {
-                    fresh.push((a, l));
-                    settled = false;
-                } else if gen_even && c.1.contains(&(a, l)) {
-                    continue;
-                } else if super::owns(a, l.min(RANGE_MOST)) {
-                    still_live.push((a, l.min(RANGE_MOST)));
-                    settled = false;
-                } else if gen_even && super::generation() == tiles_gen {
-                    c.1.insert((a, l));
-                } else {
-                    settled = false;
-                }
+            if st.seen.insert((a, l)) {
+                fresh.push((a, l));
+                settled = false;
+            } else if super::owns(a, l.min(RANGE_MOST)) {
+                still_live.push((a, l.min(RANGE_MOST)));
+                settled = false;
+            } else if gen_even && super::generation() == tiles_gen {
+                st.clean.insert((a, l));
+            } else {
+                settled = false;
             }
-        });
+        }
     });
     if settled
         && let Some(key) = repeat
         && super::generation() == tiles_gen
     {
-        static REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static REGISTERED: AtomicBool = AtomicBool::new(false);
         if !REGISTERED.load(Relaxed) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| crate::counters::register_provider(super::super::note_repeat::fields));
@@ -129,20 +149,52 @@ pub(crate) fn note(ranges: &[(u64, u64)]) -> u64 {
     }
     let mut newly = still_live;
     if !fresh.is_empty() {
-        let mut pages = PAGES.write();
-        let set = pages.get_or_insert_with(FxHashSet::default);
+        let mut total_pages = 0u64;
         for &(start, len) in &fresh {
-            let len = len.min(RANGE_MOST);
-            let (lo, hi) = pages_of(start, len);
-            let mut any = false;
-            for p in lo..=hi {
-                if set.insert(p) {
-                    MARKED.fetch_add(1, Relaxed);
-                    any = true;
+            let (lo, hi) = pages_of(start, len.min(RANGE_MOST));
+            total_pages = total_pages.saturating_add(hi - lo + 1);
+            if total_pages > 64 {
+                break;
+            }
+        }
+        let all_present = total_pages <= 64
+            && PAGES_NONEMPTY.load(Acquire)
+            && PAGES.read().as_ref().is_some_and(|set| {
+                fresh.iter().all(|&(start, len)| {
+                    let (lo, hi) = pages_of(start, len.min(RANGE_MOST));
+                    (lo..=hi).all(|p| set.contains(&p))
+                })
+            });
+        if all_present {
+            for &(start, len) in &fresh {
+                let len = len.min(RANGE_MOST);
+                if super::owns(start, len) {
+                    newly.push((start, len));
                 }
             }
-            if any || super::owns(start, len) {
-                newly.push((start, len));
+        } else {
+            let mut marked_any = false;
+            {
+                let mut pages = PAGES.write();
+                let set = pages.get_or_insert_with(FxHashSet::default);
+                for &(start, len) in &fresh {
+                    let len = len.min(RANGE_MOST);
+                    let (lo, hi) = pages_of(start, len);
+                    let mut any = false;
+                    for p in lo..=hi {
+                        if set.insert(p) {
+                            MARKED.fetch_add(1, Relaxed);
+                            any = true;
+                            marked_any = true;
+                        }
+                    }
+                    if any || super::owns(start, len) {
+                        newly.push((start, len));
+                    }
+                }
+            }
+            if marked_any {
+                PAGES_NONEMPTY.store(true, Release);
             }
         }
     }
@@ -184,6 +236,7 @@ fn pages_of(start: u64, len: u64) -> (u64, u64) {
 pub(crate) fn test_state(reset: bool) -> (Vec<u64>, [u64; 3]) {
     if reset {
         *PAGES.write() = None;
+        PAGES_NONEMPTY.store(false, Release);
         for c in [&MARKED, &SKIPPED, &DEMOTED] {
             c.store(0, Relaxed);
         }
@@ -194,8 +247,9 @@ pub(crate) fn test_state(reset: bool) -> (Vec<u64>, [u64; 3]) {
 }
 
 /// Whether a GPU command was recorded writing the page at `va` (`tracking` on).
+#[inline]
 pub(super) fn marked(va: u64) -> bool {
-    PAGES.read().as_ref().is_some_and(|s| s.contains(&(va / GRANULE)))
+    PAGES_NONEMPTY.load(Acquire) && PAGES.read().as_ref().is_some_and(|s| s.contains(&(va / GRANULE)))
 }
 
 /// Whether the page at `va` must stay on the host (counted as a skip).
@@ -211,7 +265,7 @@ pub(super) fn keep_on_host(va: u64) -> bool {
         return false;
     }
     let hit = crate::devmem::pool::is_gpu_writable(va)
-        || PAGES.read().as_ref().is_some_and(|s| s.contains(&(va / GRANULE)));
+        || (PAGES_NONEMPTY.load(Acquire) && PAGES.read().as_ref().is_some_and(|s| s.contains(&(va / GRANULE))));
     if hit {
         SKIPPED.fetch_add(1, Relaxed);
     }
@@ -231,10 +285,11 @@ pub(super) fn any_on_host(vas: &[u64]) -> bool {
         return false;
     }
     let hit = vas.iter().any(|&va| crate::devmem::pool::is_gpu_writable(va))
-        || PAGES
-            .read()
-            .as_ref()
-            .is_some_and(|s| vas.iter().any(|&va| s.contains(&(va / GRANULE))));
+        || (PAGES_NONEMPTY.load(Acquire)
+            && PAGES
+                .read()
+                .as_ref()
+                .is_some_and(|s| vas.iter().any(|&va| s.contains(&(va / GRANULE)))));
     if hit {
         SKIPPED.fetch_add(1, Relaxed);
     }
@@ -252,7 +307,8 @@ pub(super) fn reason(va: u64) -> Option<&'static str> {
     if crate::devmem::pool::is_gpu_writable(va) {
         return Some("gpu_writable");
     }
-    PAGES.read().as_ref().is_some_and(|s| s.contains(&(va / GRANULE))).then_some("gpu_written")
+    (PAGES_NONEMPTY.load(Acquire) && PAGES.read().as_ref().is_some_and(|s| s.contains(&(va / GRANULE))))
+        .then_some("gpu_written")
 }
 
 #[cfg(test)]

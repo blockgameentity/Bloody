@@ -7,14 +7,13 @@
 //!
 //! Lock order: `REG -> PINS` (leaf lock; never acquires `REG` or any other mutex).
 
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use victory_devmem::GRANULE;
 
-static COUNT: AtomicUsize = AtomicUsize::new(0);
-static PINS: LazyLock<Mutex<Vec<(u64, u64)>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static ACTIVE_PINS: AtomicUsize = AtomicUsize::new(0);
+static PINS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
 pub(crate) struct HostImportPin {
     lo: u64,
@@ -38,7 +37,7 @@ pub(super) fn acquire(base: u64, span: u64) -> Option<HostImportPin> {
     {
         let mut pins = PINS.lock();
         pins.push((lo, hi));
-        COUNT.fetch_add(1, Ordering::SeqCst);
+        ACTIVE_PINS.fetch_add(1, Ordering::SeqCst);
     }
     Some(HostImportPin { lo, hi })
 }
@@ -48,14 +47,14 @@ impl Drop for HostImportPin {
         let mut pins = PINS.lock();
         if let Some(i) = pins.iter().position(|&p| p == (self.lo, self.hi)) {
             pins.swap_remove(i);
-            COUNT.fetch_sub(1, Ordering::SeqCst);
+            ACTIVE_PINS.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
 
 #[inline]
 pub(super) fn overlaps_va(va: u64) -> bool {
-    if COUNT.load(Ordering::Acquire) == 0 {
+    if ACTIVE_PINS.load(Ordering::Acquire) == 0 {
         return false;
     }
     let lo = va & !(GRANULE - 1);
@@ -65,7 +64,7 @@ pub(super) fn overlaps_va(va: u64) -> bool {
 
 #[inline]
 pub(super) fn overlaps_any(vas: &[u64]) -> bool {
-    if COUNT.load(Ordering::Acquire) == 0 || vas.is_empty() {
+    if vas.is_empty() || ACTIVE_PINS.load(Ordering::Acquire) == 0 {
         return false;
     }
     let pins = PINS.lock();
@@ -106,6 +105,42 @@ mod tests {
         drop(pin2);
         assert!(!overlaps_va(p0));
         assert!(!overlaps_va(p1));
+    }
+
+    #[test]
+    fn overlaps_any_handles_zero_one_and_multiple_pins() {
+        let _serial = crate::test_serial::lock();
+        let a = 0x7000_4000_0000u64;
+        let b = 0x7000_4010_0000u64;
+        let c = 0x7000_4020_0000u64;
+
+        // 0 pins: fast path skips the lock.
+        assert_eq!(ACTIVE_PINS.load(Ordering::Acquire), 0);
+        assert!(!overlaps_any(&[]));
+        assert!(!overlaps_any(&[a, b, c]));
+
+        // 1 pin.
+        let p1 = acquire(a + 0x100, 0x200).expect("pin a");
+        assert_eq!(ACTIVE_PINS.load(Ordering::Acquire), 1);
+        assert!(!overlaps_any(&[]));
+        assert!(overlaps_any(&[c, a + 0x10]));
+        assert!(!overlaps_any(&[b, c]));
+
+        // Multiple disjoint pins.
+        let p2 = acquire(b, GRANULE * 2).expect("pin b");
+        assert_eq!(ACTIVE_PINS.load(Ordering::Acquire), 2);
+        assert!(overlaps_any(&[a]));
+        assert!(overlaps_any(&[b + GRANULE]));
+        assert!(!overlaps_any(&[b + GRANULE * 2, c]));
+
+        drop(p1);
+        assert_eq!(ACTIVE_PINS.load(Ordering::Acquire), 1);
+        assert!(!overlaps_any(&[a]));
+        assert!(overlaps_any(&[b]));
+
+        drop(p2);
+        assert_eq!(ACTIVE_PINS.load(Ordering::Acquire), 0);
+        assert!(!overlaps_any(&[a, b, c]));
     }
 
     #[test]

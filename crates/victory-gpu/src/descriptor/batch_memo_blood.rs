@@ -45,18 +45,36 @@ pub(crate) fn enabled() -> bool {
         2 => return false,
         _ => {}
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BLOOD_VIEW_MEMO").is_some_and(|v| v == "1"))
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_enabled(&STATE),
+    }
 }
 
+#[cold]
+fn init_enabled(state: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_BLOOD_VIEW_MEMO").is_some_and(|v| v == "1");
+    state.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+#[inline]
 fn max_log2() -> u32 {
-    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("VICTORY_BLOOD_VIEW_MEMO_LOG2")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .map_or(14, |n: u32| n.clamp(6, 16))
-    })
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.load(Ordering::Relaxed);
+    if n != 0 { n } else { init_max_log2(&N) }
+}
+
+#[cold]
+fn init_max_log2(slot: &std::sync::atomic::AtomicU32) -> u32 {
+    let n = std::env::var("VICTORY_BLOOD_VIEW_MEMO_LOG2")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(14, |n: u32| n.clamp(6, 16));
+    slot.store(n, Ordering::Relaxed);
+    n
 }
 
 struct ThreadMemo {
@@ -76,8 +94,7 @@ impl ThreadMemo {
     fn note_hits(&mut self, n: u64) {
         self.pending_hits += n;
         if self.pending_hits >= FLUSH_BATCH {
-            HITS.fetch_add(self.pending_hits, Ordering::Relaxed);
-            self.pending_hits = 0;
+            flush_counter(&HITS, &mut self.pending_hits);
         }
     }
 
@@ -85,10 +102,15 @@ impl ThreadMemo {
     fn note_misses(&mut self, n: u64) {
         self.pending_misses += n;
         if self.pending_misses >= FLUSH_BATCH {
-            MISSES.fetch_add(self.pending_misses, Ordering::Relaxed);
-            self.pending_misses = 0;
+            flush_counter(&MISSES, &mut self.pending_misses);
         }
     }
+}
+
+#[cold]
+fn flush_counter(counter: &std::sync::atomic::AtomicU64, pending: &mut u64) {
+    counter.fetch_add(*pending, Ordering::Relaxed);
+    *pending = 0;
 }
 
 impl Drop for ThreadMemo {

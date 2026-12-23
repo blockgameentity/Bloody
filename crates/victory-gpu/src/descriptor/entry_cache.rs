@@ -9,7 +9,7 @@
 //! would answer the same words.
 
 use super::View;
-use std::cell::RefCell;
+use std::cell::UnsafeCell;
 
 const SLOTS: usize = 512;
 
@@ -19,12 +19,15 @@ pub(super) fn enabled() -> bool {
     match ON.load(std::sync::atomic::Ordering::Relaxed) {
         1 => false,
         2 => true,
-        _ => {
-            let on = std::env::var_os("VICTORY_ENTRY_CACHE").is_none_or(|v| v != "0");
-            ON.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-            on
-        }
+        _ => init_enabled(&ON),
     }
+}
+
+#[cold]
+fn init_enabled(on_cell: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_ENTRY_CACHE").is_none_or(|v| v != "0");
+    on_cell.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 /// Whether `view` is one this memo holds (a view of a resource: the table's entries).
@@ -42,7 +45,14 @@ struct Slot {
 type Table = [Option<Slot>; SLOTS];
 
 thread_local! {
-    static MEMO: RefCell<Option<Box<Table>>> = const { RefCell::new(None) };
+    // Only accessed inside `get` and `put`, which perform pure POD reads/writes and an atomic load
+    // with no callbacks or re-entrancy.
+    static MEMO: UnsafeCell<Option<Box<Table>>> = const { UnsafeCell::new(None) };
+}
+
+#[cold]
+fn alloc_table() -> Box<Table> {
+    Box::new([const { None }; SLOTS])
 }
 
 #[inline]
@@ -76,10 +86,10 @@ fn slot_of(view: &View) -> usize {
 /// The words of `view` if this thread has them and the entry was not freed since.
 #[inline]
 pub(super) fn get(view: &View) -> Option<[u32; 2]> {
-    let idx = slot_of(view);
     MEMO.with(|m| {
-        let m = m.borrow();
-        let table = m.as_deref()?;
+        // SAFETY: thread-local, non-reentrant pure POD comparison and atomic load.
+        let table = unsafe { (*m.get()).as_deref() }?;
+        let idx = slot_of(view);
         let s = table[idx].as_ref()?;
         (s.view == *view && super::entry_frees(s.words[0]) == s.frees).then_some(s.words)
     })
@@ -90,8 +100,9 @@ pub(super) fn get(view: &View) -> Option<[u32; 2]> {
 pub(super) fn put(view: View, words: [u32; 2], frees: u32) {
     let at = slot_of(&view);
     MEMO.with(|m| {
-        let mut m = m.borrow_mut();
-        let table = m.get_or_insert_with(|| Box::new([const { None }; SLOTS]));
+        // SAFETY: thread-local, non-reentrant write; `alloc_table` completes before mutating the slot.
+        let slot = unsafe { &mut *m.get() };
+        let table = slot.get_or_insert_with(alloc_table);
         table[at] = Some(Slot { view, words, frees });
     });
 }

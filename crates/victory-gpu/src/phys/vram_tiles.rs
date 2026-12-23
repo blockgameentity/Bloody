@@ -145,7 +145,9 @@ fn promotion_off() -> bool {
     NO_PROMOTE.get()
 }
 static WIN_INFO: OnceLock<Option<(u64, victory_vulkan::sparse_window::Geometry, u32)>> = OnceLock::new();
-static BUDGET: OnceLock<u64> = OnceLock::new();
+static WIN_BASE: AtomicU64 = AtomicU64::new(0);
+static WIN_SIZE: AtomicU64 = AtomicU64::new(0);
+static BUDGET: AtomicU64 = AtomicU64::new(0);
 static PROMOTED: AtomicU64 = AtomicU64::new(0);
 static DEMOTED: AtomicU64 = AtomicU64::new(0);
 static EVICTED: AtomicU64 = AtomicU64::new(0);
@@ -161,43 +163,58 @@ static PUNCH_CALLS: AtomicU64 = AtomicU64::new(0);
 #[inline]
 pub(crate) fn enabled() -> bool {
     static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    match STATE.load(Relaxed) {
+    // Acquire pairs with Release in `init_enabled` so `WIN_BASE`/`WIN_SIZE` are visible once `2`.
+    match STATE.load(std::sync::atomic::Ordering::Acquire) {
         1 => false,
         2 => true,
-        _ => {
-            if !victory_vulkan::sparse_window::tiles_requested()
-                || crate::devmem::unified_memory()
-                || config().is_err()
-            {
-                STATE.store(1, Relaxed);
-                return false;
-            }
-            if win_info().is_some() {
-                STATE.store(2, Relaxed);
-                true
-            } else {
-                false
-            }
-        }
+        _ => init_enabled(&STATE),
     }
 }
 
+#[cold]
+fn init_enabled(state: &std::sync::atomic::AtomicU8) -> bool {
+    if !victory_vulkan::sparse_window::tiles_requested()
+        || crate::devmem::unified_memory()
+        || config().is_err()
+    {
+        state.store(1, Relaxed);
+        return false;
+    }
+    if win_info().is_some() {
+        state.store(2, std::sync::atomic::Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
+#[inline]
 pub(super) fn tiles_budget() -> u64 {
-    *BUDGET.get_or_init(|| {
-        if let Ok(mib) = std::env::var("VICTORY_VRAM_TILES_MAX_MIB")
-            && let Ok(v) = mib.trim().parse::<u64>()
-        {
-            return (v << 20).max(64 << 20);
-        }
+    let b = BUDGET.load(Relaxed);
+    if b != 0 { b } else { init_tiles_budget() }
+}
+
+#[cold]
+fn init_tiles_budget() -> u64 {
+    let b = if let Ok(mib) = std::env::var("VICTORY_VRAM_TILES_MAX_MIB")
+        && let Ok(v) = mib.trim().parse::<u64>()
+    {
+        (v << 20).max(64 << 20)
+    } else {
         config().map_or(512 << 20, |c| c.budget)
-    })
+    };
+    BUDGET.store(b, Relaxed);
+    b
 }
 
 pub(super) fn win_info() -> Option<(u64, victory_vulkan::sparse_window::Geometry, u32)> {
     *WIN_INFO.get_or_init(|| {
         let q = crate::record::shared()?;
         register_order();
-        victory_vulkan::sparse_window::window_info(q.device())
+        let info = victory_vulkan::sparse_window::window_info(q.device())?;
+        WIN_BASE.store(info.0, Relaxed);
+        WIN_SIZE.store(info.1.size, Relaxed);
+        Some(info)
     })
 }
 
@@ -276,11 +293,13 @@ pub(crate) fn note_heap_changed() {
 }
 
 /// Whether any tile map is live (what [`snapshot`] checks), without taking the snapshot.
+#[inline]
 pub(crate) fn live() -> bool {
     LIVE.load(Relaxed) != 0
 }
 
 /// Keep one ownership snapshot for a complete descriptor range walk.
+#[inline]
 pub(crate) fn snapshot() -> Option<arc_swap::Guard<Arc<TileMap>>> {
     (LIVE.load(Relaxed) != 0).then(|| PUBLISHED.load())
 }
@@ -295,16 +314,18 @@ pub(crate) fn window_buffer(buffer: u64) -> bool {
 }
 
 /// Contiguous GPU-accessible room from `address` in tile-backed sparse VRAM.
+#[inline]
 pub(crate) fn device_room(address: u64) -> Option<u64> {
-    if !enabled() {
+    if LIVE.load(Relaxed) == 0 || !enabled() {
         return None;
     }
     PUBLISHED.load().device_room(address)
 }
 
 /// Check a stamped view against a single tile snapshot without promoting it.
+#[inline]
 pub(crate) fn covers_view(address: u64, device: u64, bytes: u64) -> bool {
-    if !enabled() || device == 0 || bytes == 0 {
+    if device == 0 || bytes == 0 || LIVE.load(Relaxed) == 0 || !enabled() {
         return false;
     }
     let snap = PUBLISHED.load();
@@ -313,8 +334,9 @@ pub(crate) fn covers_view(address: u64, device: u64, bytes: u64) -> bool {
 }
 
 /// O(log N) window BDA lookup without allocating/promoting.
+#[inline]
 pub(crate) fn device_address_of(address: u64) -> Option<u64> {
-    if !enabled() {
+    if LIVE.load(Relaxed) == 0 || !enabled() {
         return None;
     }
     PUBLISHED.load().device_address(address)
@@ -323,10 +345,12 @@ pub(crate) fn device_address_of(address: u64) -> Option<u64> {
 /// Lock-free check whether `dev_addr` lies inside the sparse window (and `vram_tiles` is active).
 #[inline]
 pub(crate) fn is_window_bda(dev_addr: u64) -> bool {
-    enabled()
-        && dev_addr != 0
-        && win_info()
-            .is_some_and(|(base, geom, _)| dev_addr >= base && dev_addr.saturating_sub(base) < geom.size)
+    if dev_addr == 0 || !enabled() {
+        return false;
+    }
+    let base = WIN_BASE.load(Relaxed);
+    let size = WIN_SIZE.load(Relaxed);
+    dev_addr >= base && dev_addr.wrapping_sub(base) < size
 }
 
 /// Returns `(base, size)` of the active sparse window, or `(0, 0)` when disabled.
@@ -335,15 +359,13 @@ pub(crate) fn window_bounds() -> (u64, u64) {
     if !enabled() {
         return (0, 0);
     }
-    match win_info() {
-        Some((base, geom, _)) => (base, geom.size),
-        None => (0, 0),
-    }
+    (WIN_BASE.load(Relaxed), WIN_SIZE.load(Relaxed))
 }
 
 /// Window BDA lookup requiring contiguous tile coverage of `[address, address + size)`.
+#[inline]
 pub(crate) fn device_address_for(address: u64, size: u64) -> Option<u64> {
-    if !enabled() || (size == 0 && !written::allowed()) {
+    if LIVE.load(Relaxed) == 0 || !enabled() || (size == 0 && !written::allowed()) {
         return None;
     }
     let want = size.max(1);
@@ -355,29 +377,31 @@ pub(crate) fn device_address_for(address: u64, size: u64) -> Option<u64> {
 }
 
 /// Sparse window `(buffer, offset)` if `address` is live in `vram_tiles`.
+#[inline]
 pub(crate) fn sparse_place(address: u64) -> Option<(u64, u64)> {
-    if !enabled() {
+    if LIVE.load(Relaxed) == 0 || !enabled() {
         return None;
     }
-    let q = crate::record::shared()?;
     let snap = PUBLISHED.load();
     let _ = snap.span_at(address)?;
+    let q = crate::record::shared()?;
     let (buf, _, geom, _) = victory_vulkan::sparse_window::buffer_info(q.device())?;
     let off = address.checked_sub(geom.origin)?;
     (off < geom.size).then_some((buf, off))
 }
 
 /// Sparse window `(buffer, offset)` only if `[address, address + size)` is contiguously live.
+#[inline]
 pub(crate) fn sparse_place_for(address: u64, size: u64) -> Option<(u64, u64)> {
-    if !enabled() || (size == 0 && !written::allowed()) {
+    if LIVE.load(Relaxed) == 0 || !enabled() || (size == 0 && !written::allowed()) {
         return None;
     }
     let want = size.max(1);
-    let q = crate::record::shared()?;
     let snap = PUBLISHED.load();
     if snap.device_room(address).is_none_or(|room| room < want) {
         return None;
     }
+    let q = crate::record::shared()?;
     let (buf, _, geom, _) = victory_vulkan::sparse_window::buffer_info(q.device())?;
     let off = address.checked_sub(geom.origin)?;
     (off.saturating_add(want) <= geom.size).then_some((buf, off))
@@ -509,10 +533,22 @@ pub(crate) fn host_gap_for(address: u64, lo: u64, hi: u64) -> Option<(u64, u64)>
 
 /// A descriptor has a single base address. A sparse prefix followed by an
 /// unrelated host address (or vice versa) would drop everything past the seam.
+#[inline]
 pub(crate) fn whole_views() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    victory_vulkan::sparse_window::tiles_requested()
-        && *ON.get_or_init(|| !std::env::var_os("VICTORY_VRAM_TILES_WHOLE").is_some_and(|v| v == "0"))
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match STATE.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_whole_views(&STATE),
+    }
+}
+
+#[cold]
+fn init_whole_views(state: &std::sync::atomic::AtomicU8) -> bool {
+    let on = victory_vulkan::sparse_window::tiles_requested()
+        && !std::env::var_os("VICTORY_VRAM_TILES_WHOLE").is_some_and(|v| v == "0");
+    state.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }
 
 /// Pins `[start, start + len)` against concurrent tile promotion/mprotect while host-importing.
@@ -570,8 +606,9 @@ pub(crate) fn exclude_host_range(start: u64, len: u64) {
 }
 
 /// Snapshots any `PROT_NONE` tiles overlapping `[start, start + len)` to `PROT_READ` before CPU reads.
+#[inline]
 pub(crate) fn prepare_cpu_read(start: u64, len: u64) {
-    if !enabled() || LIVE.load(Relaxed) == 0 || len == 0 || !PUBLISHED.load().owns_prot_none(start, len) {
+    if len == 0 || LIVE.load(Relaxed) == 0 || !enabled() || !PUBLISHED.load().owns_prot_none(start, len) {
         return;
     }
     sync::prepare_cpu_read(start, len);
@@ -581,8 +618,10 @@ pub(crate) fn on_remapped(start: u64, len: u64) { sync::on_remapped(start, len);
 /// Before a submission is issued: the CPU's writes to seam pages (`VICTORY_VRAM_TILES_SEAM_WT`) go to their tiles.
 pub(crate) fn seam_flush_before_submit() { seam::flush_dirty(); }
 pub(crate) fn on_backing_written(backing: u64, offset: u64, len: u64) { sync::on_backing_written(backing, offset, len); }
-pub(crate) fn protected(start: u64, len: u64) -> bool { LIVE.load(Relaxed) != 0 && PUBLISHED.load().owns_prot_none(start, len) }
-pub(crate) fn owns(start: u64, len: u64) -> bool { LIVE.load(Relaxed) != 0 && PUBLISHED.load().owns_any(start, len) }
+#[inline]
+pub(crate) fn protected(start: u64, len: u64) -> bool { len != 0 && LIVE.load(Relaxed) != 0 && PUBLISHED.load().owns_prot_none(start, len) }
+#[inline]
+pub(crate) fn owns(start: u64, len: u64) -> bool { len != 0 && LIVE.load(Relaxed) != 0 && PUBLISHED.load().owns_any(start, len) }
 /// Tests and benches: pretend tiles are live, so `owns` reads the (empty) published map as a run does.
 #[cfg(test)]
 pub(crate) fn test_set_live(n: u64) { LIVE.store(n, Relaxed); }
