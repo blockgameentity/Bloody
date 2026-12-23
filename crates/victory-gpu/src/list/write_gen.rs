@@ -19,7 +19,12 @@ const PAGES_MOST: u64 = 64;
 /// Chunks one write may step before it is counted by pages instead.
 const FINE_MOST: u64 = 64;
 
-static PAGE_GEN: [AtomicU64; PAGE_BUCKETS] = [const { AtomicU64::new(0) }; PAGE_BUCKETS];
+#[repr(align(64))]
+struct PaddedGen(AtomicU64);
+
+/// One cache line per 4 KiB page bucket (4096 * 64B = 256 KiB) so threads writing
+/// adjacent descriptor heap pages never bounce each other's cache lines.
+static PAGE_GEN: [PaddedGen; PAGE_BUCKETS] = [const { PaddedGen(AtomicU64::new(0)) }; PAGE_BUCKETS];
 static CHUNK_GEN: [AtomicU64; CHUNK_BUCKETS] = [const { AtomicU64::new(0) }; CHUNK_BUCKETS];
 static ALL_GEN: AtomicU64 = AtomicU64::new(1);
 
@@ -62,13 +67,27 @@ fn bump_as(fine: bool, start: u64, end: u64) {
         ALL_GEN.fetch_add(1, Ordering::Release);
         return;
     }
-    step(&PAGE_GEN, first, last);
+    step_padded(&PAGE_GEN, first, last);
+}
+
+fn step_padded(gens: &[PaddedGen], first: u64, last: u64) {
+    for at in first..=last {
+        gens[(at as usize) & (gens.len() - 1)].0.fetch_add(1, Ordering::Release);
+    }
 }
 
 fn step(gens: &[AtomicU64], first: u64, last: u64) {
     for at in first..=last {
         gens[(at as usize) & (gens.len() - 1)].fetch_add(1, Ordering::Release);
     }
+}
+
+fn mix_padded(mut acc: u64, gens: &[PaddedGen], first: u64, last: u64) -> u64 {
+    for at in first..=last {
+        let g = gens[(at as usize) & (gens.len() - 1)].0.load(Ordering::Acquire);
+        acc = acc.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ g;
+    }
+    acc
 }
 
 fn mix(mut acc: u64, gens: &[AtomicU64], first: u64, last: u64) -> u64 {
@@ -91,7 +110,7 @@ fn write_gen_as(fine: bool, table: u64, bytes: u64) -> u32 {
     if bytes != 0 {
         let end = table.saturating_add(bytes - 1);
         let first = table >> PAGE_SHIFT;
-        acc = mix(acc, &PAGE_GEN, first, (end >> PAGE_SHIFT).min(first + 16));
+        acc = mix_padded(acc, &PAGE_GEN, first, (end >> PAGE_SHIFT).min(first + 16));
         if fine {
             // Every chunk touched: a small write is recorded nowhere else.
             acc = mix(acc, &CHUNK_GEN, table >> CHUNK_SHIFT, end >> CHUNK_SHIFT);
@@ -145,5 +164,45 @@ mod tests {
             assert!(changed(fine, 0x9000_0000, 0x9000_0000 + pages + 0x1000));
             assert!(changed(fine, 0, u64::MAX));
         }
+    }
+
+    #[test]
+    #[ignore = "timing"]
+    fn bench_bump_range_five_threads() {
+        let _serial = crate::test_serial::lock();
+        let n = 400_000usize;
+        // Compare cache-line padded PAGE_GEN against unpadded contiguous [AtomicU64; 4096].
+        static UNPADDED: [AtomicU64; PAGE_BUCKETS] = [const { AtomicU64::new(0) }; PAGE_BUCKETS];
+        let run = |label: &str, padded: bool| {
+            let t0 = std::time::Instant::now();
+            let worst = std::thread::scope(|s| {
+                let hs: Vec<_> = (0..5usize)
+                    .map(|t| {
+                        s.spawn(move || {
+                            let ts = std::time::Instant::now();
+                            // Adjacent 4 KiB pages across 5 threads (classic false-sharing pattern).
+                            for k in 0..n {
+                                let page = ((t + (k & 3) * 5) & (PAGE_BUCKETS - 1)) as u64;
+                                if padded {
+                                    step_padded(&PAGE_GEN, page, page);
+                                } else {
+                                    step(&UNPADDED, page, page);
+                                }
+                            }
+                            ts.elapsed()
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap()).max().unwrap()
+            });
+            eprintln!(
+                "write_gen bump (5 threads, adjacent pages) {label}: {:.1} ns/op worst-thread (wall {:?}, PAGE_GEN={} KiB)",
+                worst.as_nanos() as f64 / n as f64,
+                t0.elapsed(),
+                std::mem::size_of_val(&PAGE_GEN) / 1024
+            );
+        };
+        run("unpadded [AtomicU64; 4096] (32 KiB)", false);
+        run("padded 64B [PaddedGen; 4096] (256 KiB)", true);
     }
 }

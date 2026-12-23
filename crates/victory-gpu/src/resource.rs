@@ -304,7 +304,7 @@ mod snapshot;
 #[path = "resource/import_cache.rs"]
 mod import_cache;
 #[path = "resource/range_blood.rs"]
-mod range_blood;
+pub(crate) mod range_blood;
 mod room;
 #[path = "resource/room_cache.rs"]
 mod room_cache;

@@ -54,7 +54,7 @@ mod import_phases;
 pub use host_write::set_fault_safe_write64;
 mod maps;
 mod procmap;
-pub use maps::{Probe as ReadableProbe, set_title_memory_readable};
+pub use maps::{Probe as ReadableProbe, set_title_memory_readable, set_title_memory_readable_snapshots};
 mod phys_run;
 mod phys;
 pub use phys::{PhysRun, prewarm_physical_backing, set_title_memory_next_run, set_title_memory_runs};

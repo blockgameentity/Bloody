@@ -9,9 +9,9 @@ use std::cell::Cell;
 
 use victory_blood::stamp_memo::{
     BloodStampMemo, CFG_DIRTY_ANY, CFG_DIRTY_FILTER, CFG_KIND0_ON, CFG_LIVE_VULKAN,
-    CFG_RECORDING, CFG_TABLE_ALIGNED, CFG_TRACK_UNINDEXED, FLAG_HAS_KEY1, FLAG_HAS_KEYS,
-    FLAG_HAS_OWNER, FLAG_HAS_TARGET, FLAG_HAS_TILE, FLAG_KIND0, FLAG_TEX_NZ, FLAG_VOLATILE,
-    ScanParams, ScanStats, StampCold, StampHot, record_key,
+    CFG_RECORDING, CFG_TABLE_ALIGNED, CFG_TRACK_UNINDEXED, CFG_TRANS_ON, FLAG_HAS_KEY1,
+    FLAG_HAS_KEYS, FLAG_HAS_OWNER, FLAG_HAS_TARGET, FLAG_HAS_TILE, FLAG_KIND0, FLAG_TEX_NZ,
+    FLAG_VOLATILE, ScanParams, ScanStats, StampCold, StampHot, record_key,
 };
 
 use super::{Memo, address};
@@ -289,15 +289,37 @@ pub(in crate::list) unsafe fn scan_table_raw(
     if super::super::stamp_index::enabled() {
         cfg |= CFG_TRACK_UNINDEXED;
     }
+    let (heap_lo, heap_hi) = super::super::heap_roots::heap_bounds();
+    let trans_epoch = super::super::heap_transient::epoch();
+    let overlaps = heap_lo < heap_hi
+        && table_host < heap_hi
+        && table_host.saturating_add((n_slots as u64) * 32) > heap_lo;
+    let (heap_start, heap_end, heap_stride) = if overlaps {
+        (heap_lo, heap_hi, 32u64)
+    } else {
+        (0, 0, 32u64)
+    };
+    if overlaps && super::super::heap_transient::enabled() {
+        cfg |= CFG_TRANS_ON;
+    }
     let params = ScanParams {
         cur_gens: super::gens_now(),
         cur_frame: crate::frame::current(),
         win_base,
         win_size,
+        table_addr: table_host,
+        heap_start,
+        heap_end,
+        heap_stride,
         cfg_flags: cfg,
         pad: 0,
     };
     let since = super::super::stamp_index::epoch();
+    let (tb_ptr, tb_len) = if overlaps {
+        (super::super::heap_transient::bits_ptr(), super::super::heap_transient::BITS_WORDS)
+    } else {
+        (std::ptr::null(), 0)
+    };
     let stats = BLOOD_MEMO.with(|cell| {
         let guard = cell.borrow();
         let table = guard.as_ref()?;
@@ -308,6 +330,8 @@ pub(in crate::list) unsafe fn scan_table_raw(
                 super::super::table_shared::key_epochs_ptr(),
                 dirty_bits_ptr,
                 super::unindexed::unindexed_bits_ptr(),
+                tb_ptr,
+                tb_len,
                 table_host as *const u32,
                 n_slots,
                 &params,
@@ -316,8 +340,11 @@ pub(in crate::list) unsafe fn scan_table_raw(
             )
         }
     })?;
-    if super::super::stamp_index::epoch() != since {
-        // An import retired mid-scan: fall back to per-slot path so RACED handling runs verbatim.
+    if super::super::stamp_index::epoch() != since
+        || super::super::heap_transient::epoch() != trans_epoch
+        || super::super::heap_roots::heap_bounds() != (heap_lo, heap_hi)
+    {
+        // An import retired or the heap changed mid-scan: fall back to per-slot path verbatim.
         return None;
     }
     Some(stats)

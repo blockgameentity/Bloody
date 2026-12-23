@@ -406,3 +406,162 @@ fn bench_blood_stamp_direct() {
     retire_imports(cb_base, cb_base + (64 << 20));
     retire_imports(tex_base, tex_base + (TEXTURES << 16));
 }
+
+#[test]
+fn mixed_heap_stamp_batch_parity() {
+    let _serial = crate::test_serial::lock();
+    struct Cleanup(u64);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            TEST_ON.with(|t| t.set(None));
+            TEST_KIND0.with(|t| t.set(None));
+            TEST_SHARED.with(|t| t.set(None));
+            blood::TEST_ON.with(|t| t.set(None));
+            blood::TEST_BATCH.with(|t| t.set(None));
+            super::super::heap_transient::TEST_ON.with(|t| t.set(None));
+            super::super::heap_roots::test_range(0, 0);
+            super::super::heap_transient::reset();
+            super::super::stamp_witness::clear();
+            retire_imports(self.0, self.0 + (16 << 20));
+        }
+    }
+    let cb_base = 0x6920_0000_0000u64;
+    let _cleanup = Cleanup(cb_base);
+    hold_import(cb_base, 16 << 20, 26, 0xe700_0000_0000);
+
+    // Put a 256-slot heap region in heap_roots; table sits at slot 0 with 12 active slots:
+    // even slots marked transient (unindexed), odd slots left indexed, plus slot 200 indexed.
+    let heap = Slots::low(256, 0x7c_0000_0000);
+    let table_addr = heap.at(0);
+    super::super::heap_transient::reset();
+    super::super::heap_roots::test_range(heap.at(0), heap.at(256));
+    super::super::heap_transient::TEST_ON.with(|t| t.set(Some(true)));
+    for k in (0..12usize).step_by(2) {
+        super::super::heap_transient::mark(heap.at(k), 1);
+    }
+
+    let populate = || {
+        for k in 0..12usize {
+            unsafe { (heap.at(k) as *mut [u32; 8]).write([0; 8]) };
+            crate::descriptor::test_record(heap.at(k), View::Constant(cb_base + (k as u64) * 256, 256));
+        }
+        // Foreign sentinel at slot 12.
+        unsafe { (heap.at(12) as *mut u32).write(0xdead_beef) };
+        // Indexed tail slot at 200 (must NOT disqualify slots 0..12).
+        unsafe { (heap.at(200) as *mut [u32; 8]).write([0; 8]) };
+        crate::descriptor::test_record(heap.at(200), View::Constant(cb_base + 200 * 256, 256));
+    };
+
+    let snapshot = || -> Vec<[u32; 8]> {
+        (0..13)
+            .map(|k| unsafe { (heap.at(k) as *const [u32; 8]).read_unaligned() })
+            .collect()
+    };
+
+    // Baseline Rust stamp_table.
+    TEST_ON.with(|t| t.set(Some(true)));
+    TEST_KIND0.with(|t| t.set(Some(true)));
+    TEST_SHARED.with(|t| t.set(Some(false)));
+    blood::TEST_ON.with(|t| t.set(Some(false)));
+    super::super::stamp_witness::clear();
+    clear();
+    populate();
+    let rust_res = stamp_table(table_addr, 256);
+    let rust_words = snapshot();
+
+    // Blood batch scan_table_raw directly on mixed heap table: 6 even hits, 6 odd slow.
+    // (Slot 12 is the foreign sentinel that terminates the scan at scanned_len=13.)
+    blood::TEST_ON.with(|t| t.set(Some(true)));
+    blood::TEST_BATCH.with(|t| t.set(Some(true)));
+    super::super::stamp_witness::clear();
+    clear();
+    populate();
+    let first_blood = stamp_table(table_addr, 256);
+    let blood_words_1 = snapshot();
+    assert_eq!(first_blood.len, rust_res.len);
+    assert_eq!(blood_words_1, rust_words);
+
+    // Second pass hits Blood memo for all 6 transient even slots and pushes the 6 odd indexed slots to slow.
+    let mut slow = [0u32; 256];
+    let st = unsafe { blood::scan_table(table_addr, 256, &mut slow) }.expect("mixed heap table must scan");
+    assert_eq!(st.scanned_len, 13);
+    assert!(st.stopped_foreign);
+    assert_eq!(st.hits, 6);
+    assert_eq!(&slow[..st.slow_count], &[1, 3, 5, 7, 9, 11]);
+
+    let blood_res = stamp_table(table_addr, 256);
+    let blood_words_2 = snapshot();
+    assert_eq!(blood_res.len, rust_res.len);
+    assert_eq!(blood_words_2, rust_words);
+
+    // All-transient active prefix (slots 0..12 transient, slot 200 indexed): 12 hits, 0 slow.
+    for k in (1..12usize).step_by(2) {
+        super::super::heap_transient::mark(heap.at(k), 1);
+    }
+    super::super::stamp_witness::clear();
+    populate();
+    let _ = stamp_table(table_addr, 256);
+    let st2 = unsafe { blood::scan_table(table_addr, 256, &mut slow) }.expect("transient prefix with indexed tail");
+    assert_eq!(st2.scanned_len, 13);
+    assert!(st2.stopped_foreign);
+    assert_eq!(st2.hits, 12);
+    assert_eq!(st2.slow_count, 0);
+}
+
+#[test]
+#[ignore = "timing: mixed heap table (max_slots=256, indexed tail slot 200) Rust vs Blood"]
+fn bench_mixed_heap_stamp_batch() {
+    let _serial = crate::test_serial::lock();
+    let cb_base = 0x6930_0000_0000u64;
+    hold_import(cb_base, 16 << 20, 27, 0xe800_0000_0000);
+    let heap = Slots::low(256, 0x7b_0000_0000);
+    let table_addr = heap.at(0);
+    super::super::heap_transient::reset();
+    super::super::heap_roots::test_range(heap.at(0), heap.at(256));
+    super::super::heap_transient::TEST_ON.with(|t| t.set(Some(true)));
+    // Active prefix slots 0..12 transient; slot 200 indexed (previously rejected entire table!).
+    super::super::heap_transient::mark(heap.at(0), 12);
+    for k in 0..12usize {
+        crate::descriptor::test_record(heap.at(k), View::Constant(cb_base + (k as u64) * 256, 256));
+    }
+    unsafe { (heap.at(12) as *mut u32).write(0xdead_beef) };
+    crate::descriptor::test_record(heap.at(200), View::Constant(cb_base + 200 * 256, 256));
+
+    let iters = 100_000usize;
+    for (label, use_blood, use_batch) in [
+        ("Rust stamp_memo (old gate)", false, false),
+        ("Blood 1-slot (old gate)", true, false),
+        ("Blood batch (mixed heap unlocked)", true, true),
+    ] {
+        TEST_ON.with(|t| t.set(Some(true)));
+        TEST_KIND0.with(|t| t.set(Some(true)));
+        TEST_SHARED.with(|t| t.set(Some(false)));
+        blood::TEST_ON.with(|t| t.set(Some(use_blood)));
+        blood::TEST_BATCH.with(|t| t.set(Some(use_batch)));
+        clear();
+        // Warmup.
+        for _ in 0..1_000 {
+            std::hint::black_box(stamp_table(table_addr, 256));
+        }
+        let t0 = cpu_now();
+        for _ in 0..iters {
+            std::hint::black_box(stamp_table(table_addr, 256));
+        }
+        let el = cpu_now() - t0;
+        eprintln!(
+            "mixed_heap (max=256, active=12, idx@200) {label:<34}: {:.1} ns/table ({:.2} ns/slot)",
+            el.as_nanos() as f64 / iters as f64,
+            el.as_nanos() as f64 / (iters * 12) as f64,
+        );
+    }
+
+    TEST_ON.with(|t| t.set(None));
+    TEST_KIND0.with(|t| t.set(None));
+    TEST_SHARED.with(|t| t.set(None));
+    blood::TEST_ON.with(|t| t.set(None));
+    blood::TEST_BATCH.with(|t| t.set(None));
+    super::super::heap_transient::TEST_ON.with(|t| t.set(None));
+    super::super::heap_roots::test_range(0, 0);
+    super::super::heap_transient::reset();
+    retire_imports(cb_base, cb_base + (16 << 20));
+}

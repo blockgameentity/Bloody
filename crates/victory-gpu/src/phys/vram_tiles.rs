@@ -112,6 +112,9 @@ impl Drop for TileLease {
 
 static POOL: OnceLock<Arc<TileSlabPool>> = OnceLock::new();
 static PUBLISHED: LazyLock<ArcSwap<TileMap>> = LazyLock::new(|| ArcSwap::from_pointee(TileMap::default()));
+static PUB_SEQ: AtomicU64 = AtomicU64::new(0);
+static PROT_NONE_EYTZ: LazyLock<ArcSwap<(u64, victory_blood::range_scan::EytzRanges)>> =
+    LazyLock::new(|| ArcSwap::from_pointee((u64::MAX, victory_blood::range_scan::EytzRanges::default())));
 static REG: LazyLock<reglock::RegLock> = LazyLock::new(reglock::RegLock::default);
 static MAKE: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 static TICKING: AtomicBool = AtomicBool::new(false);
@@ -225,6 +228,11 @@ pub(super) fn publish_prot(reg: &TileRegistry<Arc<TileState>>) {
 
 fn store_map(reg: &TileRegistry<Arc<TileState>>, map: TileMap) {
     stamp::begin_publish();
+    let seq = PUB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release).wrapping_add(1);
+    if crate::resource::range_blood::enabled() {
+        let eytz = victory_blood::range_scan::EytzRanges::from_spans(map.prot_none_spans.clone());
+        PROT_NONE_EYTZ.store(Arc::new((seq, eytz)));
+    }
     if fast::fast_enabled() {
         let (pn_lo, pn_hi) = map.prot_none_bounds();
         let packed = fast::pack_pn_bounds(pn_lo, pn_hi);
@@ -581,6 +589,13 @@ pub(crate) fn readable_cap(address: u64, end: Option<u64>) -> Option<u64> {
             .is_some_and(|trap| !super::vram::span_watched(trap, address, end))
         {
             return Some(end);
+        }
+    }
+    if crate::resource::range_blood::enabled() {
+        let seq = PUB_SEQ.load(std::sync::atomic::Ordering::Acquire);
+        let snap = PROT_NONE_EYTZ.load();
+        if snap.0 == seq {
+            return Some(snap.1.cap_one(address, end));
         }
     }
     Some(PUBLISHED.load().readable_end(address, end))

@@ -530,4 +530,74 @@ mod tests {
         frees[1] = 1;
         assert!(unsafe { memo.extra_uavs_walk(frees.as_ptr(), table.as_ptr(), 7, &mut uavs) }.is_none());
     }
+
+    #[test]
+    fn extra_uavs_walk_skips_4slot_zero_runs_accurately() {
+        let frees = vec![0u32; FREES_LEN];
+        let mut memo = BloodViewMemo::new(6, 10);
+        memo.insert(&ViewBucket {
+            key: entry_key(7, 1),
+            b0_addr: 0x4000_0000,
+            b0_len: 0x100,
+            meta: TAG_UNORDERED | FLAG_B0,
+            ..Default::default()
+        });
+        let mut table = vec![0u32; 24 * 8];
+        // Slots 0..8 zeros, slot 8 UAV, slots 9..17 zeros, slot 17 UAV, slots 18..22 zeros, slot 22 foreign, slot 23 UAV.
+        for s in [8usize, 17, 23] {
+            table[s * 8] = VIEW_TAG;
+            table[s * 8 + 1] = 7;
+            table[s * 8 + 2] = 1;
+        }
+        table[22 * 8] = 0xdead_beef;
+        let mut uavs = [UavRange::default(); 8];
+        let (n, hits) = unsafe { memo.extra_uavs_walk(frees.as_ptr(), table.as_ptr(), 24, &mut uavs) }.unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(hits, 2);
+        assert_eq!(uavs[0], UavRange { addr: 0x4000_0000, len: 0x100 });
+        assert_eq!(uavs[1], UavRange { addr: 0x4000_0000, len: 0x100 });
+    }
+
+    #[test]
+    #[ignore = "timing"]
+    fn bench_extra_uavs_walk() {
+        let frees = vec![0u32; FREES_LEN];
+        let mut memo = BloodViewMemo::new(8, 12);
+        for k in 1..64u32 {
+            memo.insert(&ViewBucket {
+                key: entry_key(k, 1),
+                b0_addr: 0x4000_0000 + u64::from(k) * 0x1000,
+                b0_len: 0x100,
+                meta: if k % 4 == 0 { TAG_UNORDERED | FLAG_B0 } else { TAG_SHADER | FLAG_B0 },
+                ..Default::default()
+            });
+        }
+        let mut sparse = vec![0u32; 64 * 8];
+        for s in [0usize, 12, 24, 40, 56] {
+            sparse[s * 8] = VIEW_TAG;
+            sparse[s * 8 + 1] = (s as u32 % 60) + 1;
+            sparse[s * 8 + 2] = 1;
+        }
+        let mut dense = vec![0u32; 64 * 8];
+        for s in 0..64usize {
+            dense[s * 8] = VIEW_TAG;
+            dense[s * 8 + 1] = (s as u32 % 60) + 1;
+            dense[s * 8 + 2] = 1;
+        }
+        let mut uavs = [UavRange::default(); 64];
+        let iters = 200_000usize;
+        for (label, tbl) in [("sparse 64-slot", &sparse), ("dense 64-slot", &dense)] {
+            for _ in 0..10_000 {
+                let _ = std::hint::black_box(unsafe { memo.extra_uavs_walk(frees.as_ptr(), tbl.as_ptr(), 64, &mut uavs) });
+            }
+            let t0 = std::time::Instant::now();
+            let mut acc = 0usize;
+            for _ in 0..iters {
+                let (n, h) = unsafe { memo.extra_uavs_walk(frees.as_ptr(), tbl.as_ptr(), 64, &mut uavs) }.unwrap();
+                acc += n + h as usize;
+            }
+            let el = t0.elapsed();
+            eprintln!("extra_uavs_walk {label}: {:.1} ns/call (acc={acc})", el.as_nanos() as f64 / iters as f64);
+        }
+    }
 }

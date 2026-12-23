@@ -59,6 +59,36 @@ unsafe extern "C" {
         out_end_len: usize,
     ) -> u32;
 
+    fn victory_blood_range_eytz_one(
+        e_bases: *const u64,
+        e_bases_len: usize,
+        e_ends: *const u64,
+        e_ends_len: usize,
+        e_devs: *const u64,
+        e_devs_len: usize,
+        n: u64,
+        addr: u64,
+    ) -> u64;
+
+    fn victory_blood_range_readable_eytz_one(
+        e_bases: *const u64,
+        e_bases_len: usize,
+        e_ends: *const u64,
+        e_ends_len: usize,
+        n: u64,
+        addr: u64,
+    ) -> u64;
+
+    fn victory_blood_range_cap_eytz_one(
+        e_bases: *const u64,
+        e_bases_len: usize,
+        e_ends: *const u64,
+        e_ends_len: usize,
+        n: u64,
+        start: u64,
+        req_end: u64,
+    ) -> u64;
+
     fn victory_blood_range_scan_small_batch(
         bases: *const u64,
         bases_len: usize,
@@ -322,6 +352,69 @@ impl EytzRanges {
             ) == 1
         }
     }
+
+    /// Single-query device-address lookup via Blood's zero-`setjmp` Eytzinger kernel.
+    #[inline]
+    pub fn lookup_one(&self, addr: u64) -> Option<u64> {
+        if self.n == 0 || self.e_devs.len() < self.n + 1 {
+            return None;
+        }
+        // SAFETY: all slices are valid and live for the duration of the call.
+        let dev = unsafe {
+            victory_blood_range_eytz_one(
+                self.e_bases.as_ptr(),
+                self.e_bases.len(),
+                self.e_ends.as_ptr(),
+                self.e_ends.len(),
+                self.e_devs.as_ptr(),
+                self.e_devs.len(),
+                self.n as u64,
+                addr,
+            )
+        };
+        (dev != RANGE_MISS).then_some(dev)
+    }
+
+    /// Single-query `readable_end` lookup via Blood's zero-`setjmp` Eytzinger kernel.
+    /// Returns the containing span's end address, or `None` if not readable.
+    #[inline]
+    pub fn readable_one(&self, addr: u64) -> Option<u64> {
+        if self.n == 0 {
+            return None;
+        }
+        // SAFETY: all slices are valid and live for the duration of the call.
+        let end = unsafe {
+            victory_blood_range_readable_eytz_one(
+                self.e_bases.as_ptr(),
+                self.e_bases.len(),
+                self.e_ends.as_ptr(),
+                self.e_ends.len(),
+                self.n as u64,
+                addr,
+            )
+        };
+        (end != 0).then_some(end)
+    }
+
+    /// Single-query `readable_end` cap against disjoint `PROT_NONE` spans via Blood.
+    #[inline]
+    pub fn cap_one(&self, start: u64, req_end: u64) -> u64 {
+        if self.n == 0 || start >= req_end {
+            return req_end;
+        }
+        // SAFETY: all slices are valid and live for the duration of the call.
+        unsafe {
+            victory_blood_range_cap_eytz_one(
+                self.e_bases.as_ptr(),
+                self.e_bases.len(),
+                self.e_ends.as_ptr(),
+                self.e_ends.len(),
+                self.n as u64,
+                start,
+                req_end,
+            )
+        }
+    }
 }
 
 /// Scalar `eytz_pred` for single-address fallback when batching isn't available.
@@ -416,6 +509,9 @@ mod tests {
                 assert_eq!(out_rd[q], exp_rd, "readable mismatch n={n} q={q} a={a:#x}");
                 let exp_cp = ref_cap(&spans, a, req_ends[q]);
                 assert_eq!(out_cp[q], exp_cp, "cap mismatch n={n} q={q} a={a:#x}");
+                assert_eq!(eytz.lookup_one(a).unwrap_or(RANGE_MISS), exp, "lookup_one mismatch n={n} q={q} a={a:#x}");
+                assert_eq!(eytz.readable_one(a).unwrap_or(0), exp_rd, "readable_one mismatch n={n} q={q} a={a:#x}");
+                assert_eq!(eytz.cap_one(a, req_ends[q]), exp_cp, "cap_one mismatch n={n} q={q} a={a:#x}");
                 assert_eq!(rust_eytz_lookup(&eytz, a).unwrap_or(RANGE_MISS), exp);
             }
 

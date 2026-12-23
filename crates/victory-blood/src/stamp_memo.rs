@@ -23,6 +23,7 @@ pub const CFG_LIVE_VULKAN: u32 = 8;
 pub const CFG_RECORDING: u32 = 16;
 pub const CFG_TABLE_ALIGNED: u32 = 32;
 pub const CFG_TRACK_UNINDEXED: u32 = 64;
+pub const CFG_TRANS_ON: u32 = 128;
 
 const CTRL_EMPTY: u8 = 0xff;
 
@@ -67,6 +68,10 @@ pub struct ScanParams {
     pub cur_frame: u64,
     pub win_base: u64,
     pub win_size: u64,
+    pub table_addr: u64,
+    pub heap_start: u64,
+    pub heap_end: u64,
+    pub heap_stride: u64,
     pub cfg_flags: u32,
     pub pad: u32,
 }
@@ -84,7 +89,7 @@ pub struct ScanStats {
 
 const _: () = assert!(std::mem::size_of::<StampHot>() == 64);
 const _: () = assert!(std::mem::size_of::<StampCold>() == 48);
-const _: () = assert!(std::mem::size_of::<ScanParams>() == 40);
+const _: () = assert!(std::mem::size_of::<ScanParams>() == 72);
 
 unsafe extern "C" {
     fn victory_blood_stamp_memo_put(
@@ -149,6 +154,8 @@ unsafe extern "C" {
         dirty_bits_len: usize,
         unindexed_bits: *const u64,
         unindexed_bits_len: usize,
+        trans_bits: *const u64,
+        trans_bits_len: usize,
         table_words: *const u32,
         table_words_len: usize,
         params: *const ScanParams,
@@ -409,6 +416,45 @@ impl BloodStampMemo {
                 key_epochs_ptr,
                 dirty_bits_ptr,
                 unindexed_bits_ptr,
+                std::ptr::null(),
+                0,
+                table_words_ptr,
+                n_slots,
+                params,
+                out_slow.as_mut_ptr(),
+                out_slow.len(),
+            )
+        }
+    }
+
+    /// Scans up to `n_slots` 32-byte descriptor slots with heap-transient bitmap checking.
+    ///
+    /// # Safety
+    /// Same as [`Self::scan_batch`], plus `trans_bits_ptr` must be readable for `trans_bits_len`
+    /// `u64` words (when `params.heap_start != params.heap_end` and `CFG_TRANS_ON` is set).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn scan_batch_with_trans(
+        &self,
+        frees_ptr: *const u32,
+        key_epochs_ptr: *const u32,
+        dirty_bits_ptr: *const u64,
+        unindexed_bits_ptr: *const u64,
+        trans_bits_ptr: *const u64,
+        trans_bits_len: usize,
+        table_words_ptr: *const u32,
+        n_slots: usize,
+        params: &ScanParams,
+        out_slow: &mut [u32],
+    ) -> Option<ScanStats> {
+        unsafe {
+            self.scan_batch_raw(
+                frees_ptr,
+                key_epochs_ptr,
+                dirty_bits_ptr,
+                unindexed_bits_ptr,
+                trans_bits_ptr,
+                trans_bits_len,
                 table_words_ptr,
                 n_slots,
                 params,
@@ -423,7 +469,8 @@ impl BloodStampMemo {
     ///
     /// # Safety
     /// Same as [`Self::scan_batch`], plus `out_slow_ptr` must be valid for writes of at least
-    /// `out_slow_cap` `u32` elements.
+    /// `out_slow_cap` `u32` elements, and `trans_bits_ptr` must be readable for `trans_bits_len`
+    /// `u64` words when `params.heap_start != params.heap_end && (params.cfg_flags & CFG_TRANS_ON) != 0`.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn scan_batch_raw(
@@ -432,6 +479,8 @@ impl BloodStampMemo {
         key_epochs_ptr: *const u32,
         dirty_bits_ptr: *const u64,
         unindexed_bits_ptr: *const u64,
+        trans_bits_ptr: *const u64,
+        trans_bits_len: usize,
         table_words_ptr: *const u32,
         n_slots: usize,
         params: &ScanParams,
@@ -440,6 +489,11 @@ impl BloodStampMemo {
     ) -> Option<ScanStats> {
         debug_assert!(out_slow_cap >= n_slots);
         let mut stats = std::mem::MaybeUninit::<[u64; 6]>::uninit();
+        let (tb_ptr, tb_len) = if trans_bits_ptr.is_null() {
+            (std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const(), 0)
+        } else {
+            (trans_bits_ptr, trans_bits_len)
+        };
         // SAFETY: caller upholds all raw pointer readability guarantees and `out_slow_cap` capacity;
         // `victory_blood_stamp_scan_batch` initializes all 6 `stats` elements before returning 1.
         let ok = unsafe {
@@ -459,6 +513,8 @@ impl BloodStampMemo {
                 DIRTY_WORDS,
                 unindexed_bits_ptr,
                 UNINDEXED_WORDS,
+                tb_ptr,
+                tb_len,
                 table_words_ptr,
                 n_slots * 8,
                 params as *const ScanParams,
@@ -629,6 +685,10 @@ mod tests {
             cur_frame: 12,
             win_base: 0,
             win_size: 0,
+            table_addr: 0,
+            heap_start: 0,
+            heap_end: 0,
+            heap_stride: 32,
             cfg_flags: CFG_DIRTY_ANY
                 | CFG_DIRTY_FILTER
                 | CFG_KIND0_ON
@@ -698,5 +758,146 @@ mod tests {
         .expect("scan ok");
         assert_eq!(stats3.hits, 0);
         assert_eq!(&slow[..stats3.slow_count], &[0, 1, 3, 4, 5]);
+    }
+
+    #[test]
+    fn scan_batch_mixed_heap_indexed_and_unindexed() {
+        let frees = vec![0u32; FREES_LEN];
+        let epochs = vec![0u32; EPOCH_LEN];
+        let dirty = vec![0u64; DIRTY_WORDS];
+        let unindexed = vec![!0u64; UNINDEXED_WORDS];
+        let mut memo = BloodStampMemo::new(6, 10);
+
+        let mut table = vec![0u32; 8 * 8];
+        for i in 0..7u32 {
+            let w1 = 100 + i;
+            let w2 = (1u32 << 30) | (i + 1);
+            let k = record_key(w1, w2);
+            memo.put(
+                &StampHot {
+                    key: k,
+                    dev: 0xd100_0000 + u64::from(i) * 256,
+                    target: 0x6100_0000 + u64::from(i) * 256,
+                    gens: 9,
+                    size: 256,
+                    word6: i,
+                    flags: FLAG_HAS_TARGET,
+                    ..Default::default()
+                },
+                &StampCold::default(),
+            );
+            write_slot(&mut table, i as usize, w1, w2, 256, 0xd100_0000 + u64::from(i) * 256, i);
+        }
+        // Foreign terminator at slot 7
+        table[7 * 8] = 0xdead_beef;
+
+        // Place table inside heap [0xf400_0000, 0xf400_2000). Mark slots 0, 1, 3, 5, 6 transient;
+        // leave slots 2, 4 indexed.
+        let heap_start = 0xf400_0000u64;
+        let table_addr = heap_start + 64 * 32; // starts at heap slot index 64 (word 1, bit 0)
+        let mut trans_bits = vec![0u64; 8];
+        for &s in &[0usize, 1, 3, 5, 6] {
+            let idx = 64 + s;
+            trans_bits[idx >> 6] |= 1u64 << (idx & 63);
+        }
+
+        let params = ScanParams {
+            cur_gens: 9,
+            cur_frame: 1,
+            win_base: 0,
+            win_size: 0,
+            table_addr,
+            heap_start,
+            heap_end: heap_start + 0x2000,
+            heap_stride: 32,
+            cfg_flags: CFG_TABLE_ALIGNED | CFG_TRACK_UNINDEXED | CFG_TRANS_ON,
+            pad: 0,
+        };
+        let mut slow = [0u32; 16];
+        let stats = unsafe {
+            memo.scan_batch_with_trans(
+                frees.as_ptr(),
+                epochs.as_ptr(),
+                dirty.as_ptr(),
+                unindexed.as_ptr(),
+                trans_bits.as_ptr(),
+                trans_bits.len(),
+                table.as_ptr(),
+                8,
+                &params,
+                &mut slow,
+            )
+        }
+        .expect("scan ok");
+        assert_eq!(stats.scanned_len, 8);
+        assert!(stats.stopped_foreign);
+        assert_eq!(stats.hits, 5);
+        assert_eq!(&slow[..stats.slow_count], &[2, 4]);
+
+        // With CFG_TRANS_ON off, every overlapping heap slot must go slow.
+        let mut params_off = params;
+        params_off.cfg_flags &= !CFG_TRANS_ON;
+        let stats_off = unsafe {
+            memo.scan_batch_with_trans(
+                frees.as_ptr(),
+                epochs.as_ptr(),
+                dirty.as_ptr(),
+                unindexed.as_ptr(),
+                trans_bits.as_ptr(),
+                trans_bits.len(),
+                table.as_ptr(),
+                8,
+                &params_off,
+                &mut slow,
+            )
+        }
+        .expect("scan ok");
+        assert_eq!(stats_off.hits, 0);
+        assert_eq!(&slow[..stats_off.slow_count], &[0, 1, 2, 3, 4, 5, 6]);
+
+        // Slot past heap_end (table straddles heap end at slot 4) stays unindexed outside heap.
+        let mut params_straddle = params;
+        params_straddle.heap_end = table_addr + 4 * 32;
+        let stats_st = unsafe {
+            memo.scan_batch_with_trans(
+                frees.as_ptr(),
+                epochs.as_ptr(),
+                dirty.as_ptr(),
+                unindexed.as_ptr(),
+                trans_bits.as_ptr(),
+                trans_bits.len(),
+                table.as_ptr(),
+                8,
+                &params_straddle,
+                &mut slow,
+            )
+        }
+        .expect("scan ok");
+        // Slots 0,1,3 transient; slot 2 indexed; slots 4,5,6 outside heap -> unindexed hits!
+        assert_eq!(stats_st.hits, 6);
+        assert_eq!(&slow[..stats_st.slow_count], &[2]);
+
+        // Non-32 stride fallback: stride=64 makes odd relative slots indexed.
+        let mut params_s64 = params;
+        params_s64.heap_stride = 64;
+        params_s64.table_addr = heap_start; // slots 0..7 at offsets 0, 32, 64, 96, ...
+        trans_bits.fill(!0u64);
+        let stats_s64 = unsafe {
+            memo.scan_batch_with_trans(
+                frees.as_ptr(),
+                epochs.as_ptr(),
+                dirty.as_ptr(),
+                unindexed.as_ptr(),
+                trans_bits.as_ptr(),
+                trans_bits.len(),
+                table.as_ptr(),
+                8,
+                &params_s64,
+                &mut slow,
+            )
+        }
+        .expect("scan ok");
+        assert_eq!(stats_s64.hits, 4);
+        assert_eq!(&slow[..stats_s64.slow_count], &[1, 3, 5]);
     }
 }

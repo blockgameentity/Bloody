@@ -8,6 +8,7 @@ pub mod tuned;
 pub mod win64;
 pub mod view_memo;
 pub mod stamp_memo;
+pub mod table_shared;
 
 use victory_formats::texture::{Layout, WalkInput};
 

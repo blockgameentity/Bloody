@@ -376,6 +376,7 @@ pub(super) fn clear() {
         *m.lock() = None;
         n.store(0, Relaxed);
     }
+    super::table_shared_blood::on_clear();
 }
 
 #[cfg(test)]

@@ -296,6 +296,14 @@ pub(super) fn in_heap(at: u64) -> bool {
 #[inline]
 pub(super) fn heap_start() -> u64 { RANGE.0.load(Ordering::Relaxed) }
 
+/// The published heap's `(start, end)` bounds (lock-free).
+#[inline]
+pub(super) fn heap_bounds() -> (u64, u64) {
+    let hi = RANGE.1.load(Ordering::Acquire);
+    let lo = RANGE.0.load(Ordering::Relaxed);
+    (lo, hi)
+}
+
 /// Whether `[start, start + len_bytes)` overlaps the published heap range.
 #[inline]
 pub(super) fn overlaps_heap(start: u64, len_bytes: u64) -> bool {

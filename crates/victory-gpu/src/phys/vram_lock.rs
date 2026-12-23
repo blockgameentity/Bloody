@@ -106,22 +106,50 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
 /// published *before* it is protected, so a reader never misses a view that can fault.
 pub(super) struct Published<C> {
     ranges: ArcSwap<Vec<(u64, u64)>>,
+    eytz: ArcSwap<(u64, victory_blood::range_scan::EytzRanges)>,
+    seq: std::sync::atomic::AtomicU64,
     chunks: ArcSwap<Vec<(Key, u64, C)>>,
 }
 
 impl<C: Clone> Published<C> {
     pub(super) fn new() -> Self {
-        Published { ranges: ArcSwap::from_pointee(Vec::new()), chunks: ArcSwap::from_pointee(Vec::new()) }
+        Published {
+            ranges: ArcSwap::from_pointee(Vec::new()),
+            eytz: ArcSwap::from_pointee((u64::MAX, victory_blood::range_scan::EytzRanges::default())),
+            seq: std::sync::atomic::AtomicU64::new(0),
+            chunks: ArcSwap::from_pointee(Vec::new()),
+        }
     }
 
     /// Call with the book's lock held, after a change to its views or chunks.
     pub(super) fn publish(&self, book: &Book<C>) {
-        self.ranges.store(Arc::new(book.owner_ranges()));
+        let ranges = book.owner_ranges();
+        let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::Release).wrapping_add(1);
+        if crate::resource::range_blood::enabled() {
+            let spans = ranges.iter().map(|&(s, l)| (s, s + l)).collect();
+            self.eytz.store(Arc::new((seq, victory_blood::range_scan::EytzRanges::from_spans(spans))));
+        }
+        self.ranges.store(Arc::new(ranges));
         self.chunks.store(Arc::new(book.chunk_list()));
     }
 
     /// [`Book::readable_end`] without the lock.
     pub(super) fn readable_end(&self, va: u64, end: u64) -> u64 {
+        if crate::resource::range_blood::enabled() {
+            let seq = self.seq.load(std::sync::atomic::Ordering::Acquire);
+            let snap = self.eytz.load();
+            if snap.0 == seq {
+                let g0 = va / victory_devmem::GRANULE * victory_devmem::GRANULE;
+                if let Some(inside_end) = snap.1.readable_one(g0) {
+                    return inside_end.min(end);
+                }
+                if g0 >= end {
+                    return end;
+                }
+                let capped = snap.1.cap_one(g0, end);
+                return if capped < end { capped.max(va) } else { end };
+            }
+        }
         readable_end_in(&self.ranges.load(), va, end)
     }
 

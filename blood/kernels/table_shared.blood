@@ -1,0 +1,208 @@
+/// Per-thread fixed-capacity 16-way SIMD SwissMap L1 cache for settled
+/// `victory_gpu::list::table_shared` entries (`tex_cnt <= 4`).
+///
+/// 100% safe Blood (no `std.Unsafe`), exported via `@c_fn(..., signal_safe: true)`.
+/// Every `SharedEntry` is exactly 64 bytes (1 cache line) with inline `KEY_EPOCH`
+/// bucket indices so same-frame hits validate `fill_gen`, `meaning_gen`, `frame`,
+/// and up to 4 texture epochs in a single cache-line touch.
+namespace kernels
+
+const TS_CTRL_EMPTY: u8 = 0xff
+const TS_FX_K: u64 = 0xf1357aea2e62a9c5
+const TS_KEY_BUCKETS: u64 = 65536
+
+/// 64-byte flat cache-line entry for settled root-table stamps.
+/// Shared `#[repr(C)]` layout with `victory_blood::table_shared::SharedEntry`.
+@repr(C) @derive(Copy)
+pub struct SharedEntry {
+    table: u64
+    fill_gen: u64
+    meaning_gen: u64
+    frame: u64
+    len: u16
+    tex_cnt: u16
+    b0: u16
+    b1: u16
+    b2: u16
+    b3: u16
+    digest: u32
+    epoch0: u32
+    epoch1: u32
+    epoch2: u32
+    epoch3: u32
+}
+
+/// Inserts or updates `entry` in a fixed-capacity power-of-two SwissMap
+/// (`ctrl.len() >= mask + 17`, `entries.len() >= mask + 1`).
+/// Returns 1 if a new slot was occupied, 0 if updated in place, 2 on invalid args.
+@c_fn("victory_blood_table_shared_put", signal_safe: true) @overflow(wrap)
+pub fn victory_blood_table_shared_put(
+    mut ctrl: [u8],
+    mut entries: [SharedEntry],
+    mask: u64,
+    entry: SharedEntry,
+) -> u32 {
+    if mask > 0x00ff_ffff || ctrl.len() < mask + 17 || entries.len() < mask + 1 {
+        return 2
+    }
+    let e = entry
+    let k = e.table
+    let h = k * TS_FX_K
+    let tag = (h >> 57).to_u8()
+    let tag_vec = std.simd.u8x16.splat(tag)
+    let empty_vec = std.simd.u8x16.splat(TS_CTRL_EMPTY)
+    let pos = (h >> 26) & mask
+    let step: u64 = 0
+    let cap = mask + 1
+    loop {
+        let g = std.simd.u8x16.load(ctrl, pos)
+        let mm = std.simd.boolx16.bitmask(g == tag_vec)
+        while mm != 0 {
+            let tz = mm.trailing_zeros().to_u64()
+            let slot = (pos + tz) & mask
+            if entries[slot].table == k {
+                entries[slot] = e
+                return 0
+            }
+            mm = mm & (mm - 1)
+        }
+        let em = std.simd.boolx16.bitmask(g == empty_vec)
+        if em != 0 {
+            let slot = (pos + em.trailing_zeros().to_u64()) & mask
+            ctrl[slot] = tag
+            if slot < 16 {
+                ctrl[slot + cap] = tag
+            }
+            entries[slot] = e
+            return 1
+        }
+        step += 16
+        pos = (pos + step) & mask
+    }
+}
+
+/// Query/result struct for `victory_blood_table_shared_hit` (5 args total -> register ABI, calls=0).
+@repr(C) @derive(Copy)
+pub struct HitQuery {
+    table: u64
+    cur_fill_hi: u64
+    cur_meaning_gen: u64
+    cur_frame: u64
+    out_len: u32
+    out_digest: u32
+}
+
+/// Validates a cached root-table stamp in Blood against `q.cur_fill_hi` (top 32 bits = fill gen),
+/// `q.cur_meaning_gen`, `q.cur_frame`, and inline `key_epochs` (`65536` `u32` buckets).
+/// On hit returns `(1 << 63) | (len << 32) | digest`; on miss returns `0`.
+@c_fn("victory_blood_table_shared_hit", signal_safe: true) @overflow(wrap)
+pub fn victory_blood_table_shared_hit(
+    ctrl: [u8],
+    entries: [SharedEntry],
+    mask: u64,
+    key_epochs: [u32],
+    query: HitQuery,
+) -> u64 {
+    if mask > 0x00ff_ffff
+        || ctrl.len() < mask + 17
+        || entries.len() < mask + 1
+        || key_epochs.len() < TS_KEY_BUCKETS
+    {
+        return 0
+    }
+    let table = query.table
+    let h = table * TS_FX_K
+    let tag = (h >> 57).to_u8()
+    let tag_vec = std.simd.u8x16.splat(tag)
+    let empty_vec = std.simd.u8x16.splat(TS_CTRL_EMPTY)
+    let pos = (h >> 26) & mask
+    let step: u64 = 0
+    loop {
+        let g = std.simd.u8x16.load(ctrl, pos)
+        let mm = std.simd.boolx16.bitmask(g == tag_vec)
+        while mm != 0 {
+            let tz = mm.trailing_zeros().to_u64()
+            let slot = (pos + tz) & mask
+            if entries[slot].table == table {
+                let e = entries[slot]
+                if e.fill_gen == 0
+                    || (e.fill_gen >> 32) != (query.cur_fill_hi >> 32)
+                    || e.meaning_gen != query.cur_meaning_gen
+                    || e.frame != query.cur_frame
+                    || e.tex_cnt > 4
+                {
+                    return 0
+                }
+                let tc = e.tex_cnt
+                if tc >= 1 && key_epochs[e.b0.to_u64()] != e.epoch0 { return 0 }
+                if tc >= 2 && key_epochs[e.b1.to_u64()] != e.epoch1 { return 0 }
+                if tc >= 3 && key_epochs[e.b2.to_u64()] != e.epoch2 { return 0 }
+                if tc >= 4 && key_epochs[e.b3.to_u64()] != e.epoch3 { return 0 }
+                return (1u64 << 63) | (e.len.to_u64() << 32) | e.digest.to_u64()
+            }
+            mm = mm & (mm - 1)
+        }
+        let em = std.simd.boolx16.bitmask(g == empty_vec)
+        if em != 0 {
+            return 0
+        }
+        step += 16
+        pos = (pos + step) & mask
+    }
+}
+
+/// Invalidates `table` in place by setting `entries[slot].fill_gen = 0` (no tombstones).
+/// Returns 1 if an entry was found and cleared, 0 otherwise.
+@c_fn("victory_blood_table_shared_invalidate", signal_safe: true) @overflow(wrap)
+pub fn victory_blood_table_shared_invalidate(
+    ctrl: [u8],
+    mut entries: [SharedEntry],
+    mask: u64,
+    table: u64,
+) -> u32 {
+    if mask > 0x00ff_ffff || ctrl.len() < mask + 17 || entries.len() < mask + 1 {
+        return 0
+    }
+    let h = table * TS_FX_K
+    let tag = (h >> 57).to_u8()
+    let tag_vec = std.simd.u8x16.splat(tag)
+    let empty_vec = std.simd.u8x16.splat(TS_CTRL_EMPTY)
+    let pos = (h >> 26) & mask
+    let step: u64 = 0
+    loop {
+        let g = std.simd.u8x16.load(ctrl, pos)
+        let mm = std.simd.boolx16.bitmask(g == tag_vec)
+        while mm != 0 {
+            let tz = mm.trailing_zeros().to_u64()
+            let slot = (pos + tz) & mask
+            if entries[slot].table == table {
+                entries[slot].fill_gen = 0
+                return 1
+            }
+            mm = mm & (mm - 1)
+        }
+        let em = std.simd.boolx16.bitmask(g == empty_vec)
+        if em != 0 {
+            return 0
+        }
+        step += 16
+        pos = (pos + step) & mask
+    }
+}
+
+extern service TableSharedSyms {
+    @c_symbol("victory_blood_table_shared_put")
+    fn put() -> std.ffi.CFn<fn(mut [u8], mut [SharedEntry], u64, SharedEntry) -> u32>
+    @c_symbol("victory_blood_table_shared_hit")
+    fn hit() -> std.ffi.CFn<fn([u8], [SharedEntry], u64, [u32], HitQuery) -> u64>
+    @c_symbol("victory_blood_table_shared_invalidate")
+    fn invalidate() -> std.ffi.CFn<fn([u8], mut [SharedEntry], u64, u64) -> u32>
+}
+
+/// Roots the `@c_fn(..., signal_safe: true)` symbols in the staticlib.
+@export("victory_blood_table_shared_anchor")
+pub fn victory_blood_table_shared_anchor() -> u64 needs { TableSharedSyms } {
+    std.ffi.CFn.raw(TableSharedSyms.put())
+        ^ std.ffi.CFn.raw(TableSharedSyms.hit())
+        ^ std.ffi.CFn.raw(TableSharedSyms.invalidate())
+}

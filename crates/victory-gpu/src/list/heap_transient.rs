@@ -132,6 +132,7 @@ pub(super) fn indexed(at: u64) -> bool {
 }
 
 /// Whether every slot in `table..table + count * 32` is guaranteed unindexed (`!indexed(slot)`).
+#[allow(dead_code)]
 #[inline]
 pub(super) fn all_unindexed(table: u64, count: u64) -> bool {
     if count == 0 {
@@ -171,6 +172,14 @@ pub(super) fn jobs_dropped(n: usize) {
         register();
         JOBS_DROPPED.fetch_add(n as u64, Relaxed);
     }
+}
+
+/// Raw pointer and word count of `BITS` for read-only Blood AVX2 heap-indexed checks.
+pub(super) const BITS_WORDS: usize = WORDS;
+
+#[inline]
+pub(super) fn bits_ptr() -> *const u64 {
+    BITS.as_ptr().cast::<u64>()
 }
 
 /// The number of times the heap was replaced or released ([`reset`]).

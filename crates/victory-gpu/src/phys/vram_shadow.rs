@@ -264,11 +264,19 @@ struct Reg {
 static REG: LazyLock<Mutex<Reg>> = LazyLock::new(Default::default);
 /// The ranges of `REG`, for lock-free lookups. Written under `REG`.
 static PUBLISHED: LazyLock<ArcSwap<Snapshot>> = LazyLock::new(|| ArcSwap::from_pointee(Snapshot::default()));
+static PUB_SEQ: AtomicU64 = AtomicU64::new(0);
+static TRAPPED_EYTZ: LazyLock<ArcSwap<(u64, victory_blood::range_scan::EytzRanges)>> =
+    LazyLock::new(|| ArcSwap::from_pointee((u64::MAX, victory_blood::range_scan::EytzRanges::default())));
 static LIVE: AtomicU64 = AtomicU64::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Replaces the published snapshot (the caller holds `REG`).
 fn publish(snap: Snapshot) {
+    let seq = PUB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release).wrapping_add(1);
+    if crate::resource::range_blood::enabled() {
+        let eytz = victory_blood::range_scan::EytzRanges::from_spans(snap.trapped_spans());
+        TRAPPED_EYTZ.store(Arc::new((seq, eytz)));
+    }
     LIVE.store(snap.len() as u64, Relaxed);
     PUBLISHED.store(Arc::new(snap));
 }
@@ -528,6 +536,13 @@ pub(crate) fn readable_cap(address: u64, end: Option<u64>) -> Option<u64> {
     let end = end?;
     if LIVE.load(Relaxed) == 0 {
         return Some(end);
+    }
+    if crate::resource::range_blood::enabled() {
+        let seq = PUB_SEQ.load(std::sync::atomic::Ordering::Acquire);
+        let snap = TRAPPED_EYTZ.load();
+        if snap.0 == seq {
+            return Some(snap.1.cap_one(address, end));
+        }
     }
     Some(PUBLISHED.load().readable_end(address, end))
 }

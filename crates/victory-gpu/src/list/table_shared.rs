@@ -70,7 +70,7 @@ static KEY_EPOCH: [AtomicU32; KEY_BUCKETS] = [const { AtomicU32::new(0) }; KEY_B
 /// One step per retire of any key: a stamp that saw one is not cached.
 static KEYS_GEN: AtomicU64 = AtomicU64::new(0);
 
-fn bucket(key: usize) -> usize {
+pub(super) fn bucket(key: usize) -> usize {
     (((key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 48) as usize & (KEY_BUCKETS - 1)
 }
 
@@ -190,6 +190,7 @@ static SLOT_LATE: AtomicU64 = AtomicU64::new(0);
 fn fields(out: &mut Vec<(String, u64)>) {
     super::table_store::fields(out);
     super::table_slots::fields(out);
+    super::table_shared_blood::fields(out);
     for (name, v) in [
         ("hit", &HITS),
         ("fill_hit", &FILL_HITS),
@@ -363,6 +364,11 @@ impl Miss {
 pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
+    if super::table_shared_blood::try_hit(table, frame) {
+        HITS.fetch_add(1, Ordering::Relaxed);
+        FILL_HITS.fetch_add(1, Ordering::Relaxed);
+        return Lookup::Done;
+    }
     let mut max_opt: Option<u64> = None;
     let mut prev: Option<Prev> = None;
     if let Some((mut e, fill_gen, home)) = super::table_store::get_with_fill(table) {
@@ -386,6 +392,9 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
                 if e.frame != frame_before || e.meaning_gen != gen_before {
                     super::table_store::refresh(table, home, &e);
                 }
+                if fast {
+                    super::table_shared_blood::put(table, fill_gen, e.meaning_gen, e.frame, e.len, &e.tex);
+                }
                 return Lookup::Done;
             }
             Err(why) => {
@@ -403,6 +412,7 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
                     prev = partial(&mut e, table, frame);
                 }
                 why.fetch_add(1, Ordering::Relaxed);
+                super::table_shared_blood::invalidate(table);
                 super::table_store::remove(table, home);
             }
         }
@@ -496,6 +506,7 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
     {
         super::table_slots::put(table, hash, d);
     }
+    super::table_shared_blood::put(table, fill_gen, entry.meaning_gen, entry.frame, entry.len, &entry.tex);
     super::table_store::put_with_fill(table, entry, fill_gen);
 }
 

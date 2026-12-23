@@ -95,12 +95,15 @@ fn round(start: usize, len: usize) -> (usize, usize) {
 static HOLES: RwLock<Holes> = RwLock::new(Holes(BTreeMap::new()));
 /// Holes now: a read of memory with none skips the lock.
 static HOLE_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Bumped inside `HOLES.write()` whenever holes change, validating Eytzinger snapshots.
+static HOLES_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// `[start, start + len)` is about to be (or has been made) unreadable.
 pub(super) fn none(start: usize, len: usize) {
     let mut holes = HOLES.write();
     holes.add(start, len);
     HOLE_COUNT.store(holes.0.len(), Ordering::Release);
+    HOLES_GEN.fetch_add(1, Ordering::AcqRel);
 }
 
 /// `[start, start + len)` is readable memory again (or was never a hole).
@@ -111,6 +114,7 @@ pub(super) fn backed(start: usize, len: usize) {
     let mut holes = HOLES.write();
     holes.cut(start, len);
     HOLE_COUNT.store(holes.0.len(), Ordering::Release);
+    HOLES_GEN.fetch_add(1, Ordering::AcqRel);
 }
 
 /// What `mprotect(start, len, ..)` makes of the range, for the title's own
@@ -200,11 +204,53 @@ pub(super) fn probe(address: u64) -> Probe {
     Probe::Readable(end as u64)
 }
 
+fn maps_gen() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
+
+fn maps_snapshot() -> (u64, Vec<(u64, u64)>) {
+    let maps = super::MAPPINGS.read();
+    let generation = GENERATION.load(Ordering::Acquire);
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(maps.len());
+    for (&base, mapping) in maps.iter() {
+        let lo = base as u64;
+        let hi = lo.saturating_add(mapping.size as u64);
+        if hi <= lo {
+            continue;
+        }
+        match merged.last_mut() {
+            Some((_, last_hi)) if *last_hi == lo => *last_hi = hi,
+            _ => merged.push((lo, hi)),
+        }
+    }
+    (generation, merged)
+}
+
+fn holes_gen() -> u64 {
+    HOLES_GEN.load(Ordering::Acquire)
+}
+
+fn holes_snapshot() -> (u64, Vec<(u64, u64)>) {
+    if HOLE_COUNT.load(Ordering::Acquire) == 0 {
+        return (HOLES_GEN.load(Ordering::Acquire), Vec::new());
+    }
+    let holes = HOLES.read();
+    let generation = HOLES_GEN.load(Ordering::Acquire);
+    let spans = holes.0.iter().map(|(&s, &e)| (s as u64, e as u64)).collect();
+    (generation, spans)
+}
+
 /// Gives the GPU side the books' answer, once.
 pub(super) fn register() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         victory_gpu::set_title_memory_readable(probe);
+        victory_gpu::set_title_memory_readable_snapshots(
+            maps_gen,
+            maps_snapshot,
+            holes_gen,
+            holes_snapshot,
+        );
         // The value waits read their labels with the loader's fault-safe load, not `process_vm_readv`
         // (`victory_gpu::host_read`, `VICTORY_VALUE_READ_DIRECT`).
         #[cfg(target_arch = "x86_64")]

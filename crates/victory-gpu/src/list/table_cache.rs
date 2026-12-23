@@ -308,7 +308,6 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
         && max_slots <= 256
         && !crate::desc_trace::enabled()
         && !crate::phys::vram_tiles::coherent::observing()
-        && super::heap_transient::all_unindexed(table_host, max_slots)
     {
         let mut slow = std::mem::MaybeUninit::<[u32; 256]>::uninit();
         let slow_ptr = slow.as_mut_ptr().cast::<u32>();
@@ -316,9 +315,11 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
         // `scan_table_raw` writes only `0..stats.slow_count`.
         if let Some(stats) = unsafe { super::stamp_memo::blood::scan_table_raw(table_host, max_slots as usize, slow_ptr, 256) } {
             dump_table(table_host, table_host + max_slots * 32);
-            // If `hits > 0 && zeros < 4`, at least one of the first 4 slots was a valid memoized
-            // record, so `is_table` is guaranteed true without reading `head[..probe]`.
-            let guaranteed_table = stats.hits > 0 && stats.zeros < 4;
+            // If `hits > 0 && zeros < 4` and no slot in `0..4` went to `slow_idx`, at least one
+            // of the first 4 slots was a valid memoized record, so `is_table` is guaranteed true.
+            // SAFETY: `slow_ptr[0]` is initialized when `stats.slow_count != 0`.
+            let no_early_slow = stats.slow_count == 0 || unsafe { *slow_ptr } >= 4;
+            let guaranteed_table = stats.hits > 0 && stats.zeros < 4 && no_early_slow;
             if !guaranteed_table && !probe_is_table(table_host, probe) {
                 return Scanned { settled: true, len: probe as u64, skipped: 0 };
             }
