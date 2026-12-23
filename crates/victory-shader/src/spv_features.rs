@@ -49,8 +49,41 @@ thread_local! {
     static HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-fn off(var: &str) -> bool {
-    std::env::var(var).is_ok_and(|v| v.trim() == "0")
+fn env_config() -> (bool, u32, bool, bool, bool, bool) {
+    // Bit layout: 0=init, 1=spv_off, 2=narrow_off, 3=reconv_off, 4=quad_off, 5=deriv_off.
+    static FLAGS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    static ENV_BITS: AtomicU32 = AtomicU32::new(0);
+    let mut f = FLAGS.load(Ordering::Relaxed);
+    if f == 0 {
+        let spv_raw = std::env::var("VICTORY_SPV_FEATURES").ok();
+        let spv_off = spv_raw.as_deref().is_some_and(|v| v.trim() == "0");
+        let env_bits = if spv_off {
+            0
+        } else {
+            spv_raw
+                .as_deref()
+                .and_then(|v| u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
+                .map_or(0, |b| if b == 0 { 0 } else { b | support::STATED })
+        };
+        let off = |var: &str| std::env::var(var).is_ok_and(|v| v.trim() == "0");
+        f = 1
+            | (u8::from(spv_off) << 1)
+            | (u8::from(off("VICTORY_TYPED_STORE_NARROW")) << 2)
+            | (u8::from(off("VICTORY_MAX_RECONV")) << 3)
+            | (u8::from(off("VICTORY_QUAD_CONTROL")) << 4)
+            | (u8::from(off("VICTORY_COMPUTE_DERIV")) << 5);
+        ENV_BITS.store(env_bits, Ordering::Relaxed);
+        FLAGS.store(f, Ordering::Release);
+    }
+    let env_bits = ENV_BITS.load(Ordering::Acquire);
+    (
+        f & (1 << 1) != 0,
+        env_bits,
+        f & (1 << 2) != 0,
+        f & (1 << 3) != 0,
+        f & (1 << 4) != 0,
+        f & (1 << 5) != 0,
+    )
 }
 
 /// The device's bits, as its backend queried them.
@@ -60,25 +93,24 @@ pub fn set_device(bits: u32) {
 
 /// Whether a backend (or the environment) stated the features yet.
 pub fn stated() -> bool {
-    off("VICTORY_SPV_FEATURES") || features() & support::STATED != 0
+    let (spv_off, ..) = env_config();
+    spv_off || features() & support::STATED != 0
 }
 
 /// The features translations are made for: this thread's override, else the device's, else
 /// `VICTORY_SPV_FEATURES=<hex>`, else none; each family can be switched off by env.
 pub fn features() -> u32 {
-    if off("VICTORY_SPV_FEATURES") {
+    let (spv_off, env_bits, no_narrow, no_reconv, no_quad, no_deriv) = env_config();
+    if spv_off {
         return 0;
     }
     let raw = HERE.with(std::cell::Cell::get).unwrap_or_else(|| match DEVICE.load(Ordering::Relaxed) {
-        0 => std::env::var("VICTORY_SPV_FEATURES")
-            .ok()
-            .and_then(|v| u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
-            .map_or(0, |b| if b == 0 { 0 } else { b | support::STATED }),
+        0 => env_bits,
         bits => bits,
     });
-    let raw = if off("VICTORY_TYPED_STORE_NARROW") { raw & !support::NARROW_STORES } else { raw };
+    let raw = if no_narrow { raw & !support::NARROW_STORES } else { raw };
     let raw = if crate::emit::bvh_ray_query() { raw } else { raw & !support::RAY_QUERY };
-    mask(raw, off("VICTORY_MAX_RECONV"), off("VICTORY_QUAD_CONTROL"), off("VICTORY_COMPUTE_DERIV"))
+    mask(raw, no_reconv, no_quad, no_deriv)
 }
 
 fn mask(mut bits: u32, no_reconv: bool, no_quad: bool, no_deriv: bool) -> u32 {

@@ -138,10 +138,16 @@ fn begin_slow(exact: bool) -> HleBegin {
 }
 
 /// The end of an import call that [`hle_begin`] opened; `caller` is the title's return address.
+#[inline]
 pub fn hle_end(family: u16, b: HleBegin, caller: u64) {
     if b.ns == 0 || family == 0 {
         return;
     }
+    hle_end_slow(family, b, caller);
+}
+
+#[inline(never)]
+fn hle_end_slow(family: u16, b: HleBegin, caller: u64) {
     let end = now_ns();
     let _ = super::LOCAL.try_with(|l| {
         if l.busy.get() {
@@ -270,10 +276,12 @@ pub(super) fn add_image(base: u64, size: u64) -> Option<usize> {
 }
 
 /// The packed call site (`event::pack_site`) of a title address, 0 when it is in no registered image.
+#[inline]
 pub fn site_of(addr: u64) -> u32 {
-    for i in 0..IMAGE_COUNT.load(Relaxed).min(MAX_IMAGES) {
-        let base = IMAGES[i].base.load(Relaxed);
-        if addr >= base && addr < IMAGES[i].end.load(Relaxed) {
+    let count = IMAGE_COUNT.load(Relaxed).min(MAX_IMAGES);
+    for (i, image) in IMAGES[..count].iter().enumerate() {
+        let base = image.base.load(Relaxed);
+        if addr >= base && addr < image.end.load(Relaxed) {
             return pack_site(i, addr - base);
         }
     }

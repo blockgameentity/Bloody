@@ -19,9 +19,22 @@ pub struct Topology {
 
 /// Whether O3 background-worker pinning is enabled (default ON;
 /// `VICTORY_PIN_CORES=0` opts out).
+#[inline]
 pub fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_PIN_CORES").is_some_and(|v| v == "0"))
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => enabled_init(&STATE),
+    }
+}
+
+#[cold]
+fn enabled_init(state: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_PIN_CORES").is_some_and(|v| v == "0");
+    state.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 /// Classifies `(cpu_id, max_freq_or_capacity)` pairs into P-cores and E-cores.

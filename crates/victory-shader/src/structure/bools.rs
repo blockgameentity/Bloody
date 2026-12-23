@@ -51,17 +51,55 @@ impl Bools {
     }
 
     pub(crate) fn vars(&self, b: Bool) -> Vec<u32> {
-        let (mut seen, mut vars, mut stack) = (Vec::new(), Vec::new(), vec![b]);
-        while let Some(b) = stack.pop() {
-            let (v, lo, hi) = self.nodes[b.0 as usize];
-            if v == TERMINAL || seen.contains(&b) {
+        let (v, lo, hi) = self.nodes[b.0 as usize];
+        if v == TERMINAL {
+            return Vec::new();
+        }
+        let mut seen = Vec::new();
+        let mut seen_set: Option<std::collections::HashSet<Bool, BuildHasherDefault<Fx>>> = None;
+        let mut vars = Vec::new();
+        let mut vars_set: Option<std::collections::HashSet<u32, BuildHasherDefault<Fx>>> = None;
+        let mut stack = vec![lo, hi];
+        seen.push(b);
+        vars.push(v);
+        while let Some(cur) = stack.pop() {
+            let (cv, clo, chi) = self.nodes[cur.0 as usize];
+            if cv == TERMINAL {
                 continue;
             }
-            seen.push(b);
-            if !vars.contains(&v) {
-                vars.push(v);
+            let already_seen = if let Some(set) = seen_set.as_mut() {
+                !set.insert(cur)
+            } else if seen.contains(&cur) {
+                true
+            } else {
+                if seen.len() >= 32 {
+                    let mut set: std::collections::HashSet<Bool, BuildHasherDefault<Fx>> =
+                        seen.iter().copied().collect();
+                    set.insert(cur);
+                    seen_set = Some(set);
+                } else {
+                    seen.push(cur);
+                }
+                false
+            };
+            if already_seen {
+                continue;
             }
-            stack.extend([lo, hi]);
+            if let Some(set) = vars_set.as_mut() {
+                if set.insert(cv) {
+                    vars.push(cv);
+                }
+            } else if !vars.contains(&cv) {
+                if vars.len() >= 32 {
+                    let mut set: std::collections::HashSet<u32, BuildHasherDefault<Fx>> =
+                        vars.iter().copied().collect();
+                    set.insert(cv);
+                    vars_set = Some(set);
+                }
+                vars.push(cv);
+            }
+            stack.push(clo);
+            stack.push(chi);
         }
         vars
     }
@@ -158,6 +196,10 @@ impl Bools {
     /// that contradict it, and gave up. That was the whole of the pack's 15
     /// `a waterfall loop whose compares do not select the access's lanes`.
     pub fn meet(&self, all: &[(Bool, bool)]) -> bool {
+        let fails = |&(b, holds): &(Bool, bool)| b == if holds { Bool::FALSE } else { Bool::TRUE };
+        if all.iter().any(fails) {
+            return false;
+        }
         let mut budget = MAX_MEET;
         let sets: Vec<Vec<u32>> = all.iter().map(|&(b, _)| self.vars(b)).collect();
         let mut parent: Vec<u32> = (0..self.atoms.len() as u32).collect();
@@ -173,6 +215,9 @@ impl Bools {
         // A constraint with no variable is a constant, and stands alone.
         let mut groups: Vec<(Option<u32>, Vec<(Bool, bool)>)> = Vec::new();
         for (i, &(b, holds)) in all.iter().enumerate() {
+            if b == Bool::FALSE || b == Bool::TRUE {
+                continue;
+            }
             let key = sets[i].first().map(|&v| root_of(&mut parent, v));
             match groups.iter_mut().find(|(k, _)| *k == key) {
                 Some((_, list)) => list.push((b, holds)),
@@ -190,20 +235,27 @@ impl Bools {
             return false;
         }
         all.retain(|&(b, _)| b != Bool::FALSE && b != Bool::TRUE);
-        if all.is_empty() || *budget == 0 {
+        // Every remaining constraint is a non-constant reduced BDD, so a
+        // single one is always satisfiable (both `TRUE` and `FALSE` are
+        // reachable from it).
+        if all.len() <= 1 || *budget == 0 {
             return true;
         }
         *budget -= 1;
         let top = |b: Bool| self.nodes[b.0 as usize].0;
         let v = all.iter().map(|&(b, _)| top(b)).min().expect("not empty");
         [false, true].into_iter().any(|value| {
-            let next = all
-                .iter()
-                .map(|&(b, holds)| {
-                    let (lo, hi) = self.split(b, v);
-                    (if value { hi } else { lo }, holds)
-                })
-                .collect();
+            let mut next = Vec::with_capacity(all.len());
+            for &(b, holds) in &all {
+                let (lo, hi) = self.split(b, v);
+                let chosen = if value { hi } else { lo };
+                if chosen == if holds { Bool::FALSE } else { Bool::TRUE } {
+                    return false;
+                }
+                if chosen != Bool::FALSE && chosen != Bool::TRUE {
+                    next.push((chosen, holds));
+                }
+            }
             self.meet_in(next, budget)
         })
     }
@@ -260,13 +312,16 @@ impl Bools {
 
     /// `b` with each atom that `known` decides replaced by its value.
     pub(crate) fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
+        let mut memo = Map::default();
         for v in self.vars(b) {
             let x = self.mk(v, Bool::FALSE, Bool::TRUE);
             let nx = self.not(x);
             if self.implies(known, x) {
-                b = self.restrict(b, v, true, &mut Map::default());
+                memo.clear();
+                b = self.restrict(b, v, true, &mut memo);
             } else if self.implies(known, nx) {
-                b = self.restrict(b, v, false, &mut Map::default());
+                memo.clear();
+                b = self.restrict(b, v, false, &mut memo);
             }
         }
         b

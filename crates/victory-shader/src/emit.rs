@@ -189,18 +189,50 @@ fn flag(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| v == "1")
 }
 
+fn cached_flag(state: &std::sync::atomic::AtomicU8, name: &str) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match state.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let on = flag(name);
+            state.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
+}
+
+fn cached_number(
+    state: &std::sync::atomic::AtomicU8,
+    val: &std::sync::atomic::AtomicU32,
+    name: &str,
+    default: u32,
+) -> u32 {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    if state.load(Acquire) == 0 {
+        let n = number(name, default);
+        val.store(n, Relaxed);
+        state.store(1, Release);
+        return n;
+    }
+    val.load(Relaxed)
+}
+
 /// The bound on an analysis loop.
 pub fn loop_limit() -> u32 {
     number("VICTORY_LOOP_LIMIT", DEFAULT_LOOP_LIMIT)
 }
 
 /// How many views the view heap holds: a caller's override, else the switch.
+#[inline]
 pub fn view_heap_limit() -> u32 {
     let over = VIEW_HEAP_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
     if over != 0 {
         return over;
     }
-    number("VICTORY_VIEW_HEAP_LIMIT", 65_536)
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    static VAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    cached_number(&STATE, &VAL, "VICTORY_VIEW_HEAP_LIMIT", 65_536)
 }
 
 /// Sets the view heap's limit, or `0` to go back to the switch.
@@ -215,6 +247,7 @@ static VIEW_HEAP_OVERRIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::Ato
 ///
 /// It decides the float behaviour a translated shader may assume, which is
 /// why it is part of the cache key rather than a runtime detail.
+#[inline]
 pub fn host_rdna() -> bool {
     HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -232,18 +265,26 @@ pub fn early_depth() -> bool {
 }
 
 /// The barrier a group sync writes.
+#[inline]
 pub fn group_sync() -> u8 {
-    number("VICTORY_GROUP_SYNC", 0) as u8
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    static VAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    cached_number(&STATE, &VAL, "VICTORY_GROUP_SYNC", 0) as u8
 }
 
 /// The shader optimisation level.
+#[inline]
 pub fn shader_opt() -> u32 {
-    number("VICTORY_SHADER_OPT", u32::MAX)
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    static VAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    cached_number(&STATE, &VAL, "VICTORY_SHADER_OPT", u32::MAX)
 }
 
 /// Whether a ray that misses on purpose reports a hit.
+#[inline]
 pub fn bvh_no_hit() -> bool {
-    flag("VICTORY_BVH_NO_HIT")
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    cached_flag(&STATE, "VICTORY_BVH_NO_HIT")
 }
 
 /// Whether the console's node test is lowered to a Vulkan ray query instead of
@@ -288,8 +329,10 @@ pub fn address_phi() -> bool {
 
 /// Whether per-lane marks are recorded for a sampled texture. It costs a
 /// store per sample, so it is off unless asked for.
+#[inline]
 pub fn sampled_marks_on() -> bool {
-    flag("VICTORY_SAMPLED_MARKS")
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    cached_flag(&STATE, "VICTORY_SAMPLED_MARKS")
 }
 
 /// The switches' values, as a cache key records them: the loop limit, the
@@ -368,12 +411,15 @@ pub fn set_raw_views(base: u32) {
 }
 
 /// Where the raw twins of the heap's views start.
+#[inline]
 pub fn raw_views() -> u32 {
     let set = RAW_VIEWS.load(std::sync::atomic::Ordering::Relaxed);
     if set != 0 {
         return set;
     }
-    number("VICTORY_RAW_VIEWS", 0)
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    static VAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    cached_number(&STATE, &VAL, "VICTORY_RAW_VIEWS", 0)
 }
 
 static RAW_VIEWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -492,10 +538,22 @@ pub fn pixel_mask() -> bool {
 /// with no mesh stage. A caller states "the device has no mesh shaders" with
 /// [`set_mesh_fallback_forced`]; a test or a tool asks for one thread with
 /// [`with_mesh_fallback`]. Off by default; keyed in the caches only while on.
+#[inline]
 pub fn mesh_fallback() -> bool {
     MESH_FALLBACK_HERE.with(std::cell::Cell::get).unwrap_or_else(|| {
-        MESH_FALLBACK_FORCED.load(std::sync::atomic::Ordering::Relaxed)
-            || std::env::var("VICTORY_MESH_FALLBACK").is_ok_and(|v| v == "compute")
+        if MESH_FALLBACK_FORCED.load(std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
+        static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        match STATE.load(std::sync::atomic::Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => {
+                let on = std::env::var("VICTORY_MESH_FALLBACK").is_ok_and(|v| v == "compute");
+                STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+                on
+            }
+        }
     })
 }
 
@@ -524,10 +582,22 @@ static F16_FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// float and rounded to half where a result is stored, instead of with the
 /// `Float16` capability (Pascal runs f16 at 1/64 rate, and a host without
 /// `shaderFloat16` cannot create the module). Forced with [`set_f16_f32_forced`].
+#[inline]
 pub fn f16_f32() -> bool {
     F16_HERE.with(std::cell::Cell::get).unwrap_or_else(|| {
-        F16_FORCED.load(std::sync::atomic::Ordering::Relaxed)
-            || std::env::var("VICTORY_F16").is_ok_and(|v| v == "f32")
+        if F16_FORCED.load(std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
+        static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        match STATE.load(std::sync::atomic::Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => {
+                let on = std::env::var("VICTORY_F16").is_ok_and(|v| v == "f32");
+                STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+                on
+            }
+        }
     })
 }
 

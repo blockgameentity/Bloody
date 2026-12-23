@@ -64,11 +64,25 @@ pub fn supported() -> bool {
 }
 
 /// `VICTORY_INTERLOCK=0`: translate POPS programs as before.
+#[inline]
 pub fn switch_on() -> bool {
-    std::env::var("VICTORY_INTERLOCK").map_or(true, |v| v.trim() != "0")
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => switch_init(&STATE),
+    }
+}
+
+#[cold]
+fn switch_init(state: &AtomicU8) -> bool {
+    let on = std::env::var("VICTORY_INTERLOCK").map_or(true, |v| v.trim() != "0");
+    state.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
 }
 
 /// Whether a POPS program gets the interlock: the device has it and the switch is on.
+#[inline]
 pub fn enabled() -> bool {
     switch_on() && supported()
 }

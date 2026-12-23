@@ -40,6 +40,7 @@ pub struct Sampling<A>(pub A);
 
 // SAFETY: every call is forwarded to the wrapped allocator unchanged.
 unsafe impl<A: GlobalAlloc> GlobalAlloc for Sampling<A> {
+    #[inline]
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         let p = unsafe { self.0.alloc(l) };
         if ON.load(Relaxed) && !p.is_null() {
@@ -47,6 +48,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Sampling<A> {
         }
         p
     }
+    #[inline]
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         let p = unsafe { self.0.alloc_zeroed(l) };
         if ON.load(Relaxed) && !p.is_null() {
@@ -54,12 +56,14 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Sampling<A> {
         }
         p
     }
+    #[inline]
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         if ON.load(Relaxed) {
             forget(p as usize);
         }
         unsafe { self.0.dealloc(p, l) }
     }
+    #[inline]
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
         if ON.load(Relaxed) {
             forget(p as usize);
@@ -72,6 +76,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Sampling<A> {
     }
 }
 
+#[cold]
 fn sample(ptr: usize, size: usize) {
     let hit = LEFT.try_with(|c| {
         c.set(c.get() - size as isize);
@@ -99,6 +104,7 @@ fn sample(ptr: usize, size: usize) {
     let _ = BUSY.try_with(|b| b.set(false));
 }
 
+#[cold]
 fn forget(ptr: usize) {
     let s = slot(ptr);
     if PTRS[s].load(Relaxed) == ptr && PTRS[s].compare_exchange(ptr, 0, Relaxed, Relaxed).is_ok() {

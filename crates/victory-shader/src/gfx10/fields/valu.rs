@@ -14,8 +14,6 @@ impl Instruction {
             Encoding::Vop3 => self.opcode < 0x100,
             _ => false,
         };
-        let vop3b = VOP3B.contains(&name);
-        let carry_in = name.ends_with("_co_ci_u32") || name == "v_cndmask_b32";
         let mut v = Valu::default();
         match self.encoding {
             Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc => {
@@ -91,6 +89,8 @@ impl Instruction {
                         v.src = vec![op0];
                     }
                     _ => {
+                        let carry_out = name.ends_with("_co_ci_u32");
+                        let carry_in = carry_out || name == "v_cndmask_b32";
                         v.dst = Some(vector(w0 >> 17 & 0xFF, dst_n));
                         v.src = match name {
                             n if n.ends_with("mk_f32") || n.ends_with("mk_f16") => {
@@ -104,7 +104,7 @@ impl Instruction {
                         if carry_in {
                             v.src.push(scalar(VCC, lanes));
                         }
-                        if name.ends_with("_co_ci_u32") {
+                        if carry_out {
                             v.carry = Some(scalar(VCC, lanes));
                         }
                     }
@@ -113,6 +113,9 @@ impl Instruction {
             Encoding::Vop3 | Encoding::Vop3p => {
                 let w1 = w(1);
                 let field = |i: u32| w1 >> (9 * i) & 0x1FF;
+                let carry_in = self.encoding == Encoding::Vop3
+                    && (0x100..0x140).contains(&self.opcode)
+                    && (name.ends_with("_co_ci_u32") || name == "v_cndmask_b32");
                 let count = match self.opcode {
                     _ if self.encoding == Encoding::Vop3p => {
                         if name.starts_with("v_pk_")
@@ -154,7 +157,7 @@ impl Instruction {
                     v.opsel_hi = (w1 >> 27 & 3 | w0 >> 12 & 4) as u8;
                 } else {
                     v.omod = (w1 >> 27 & 3) as u8;
-                    if vop3b {
+                    if is_vop3b(name) {
                         v.carry = Some(scalar((w0 >> 8 & 0x7F) as u8, lanes));
                     } else {
                         v.abs = (w0 >> 8 & 7) as u8;

@@ -123,9 +123,22 @@ pub fn limit_arenas() -> Option<i32> {
     }
 }
 
+#[inline]
 fn trim_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| !std::env::var_os("VICTORY_MALLOC_TRIM").is_some_and(|v| v == "0"))
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => trim_enabled_init(&STATE),
+    }
+}
+
+#[cold]
+fn trim_enabled_init(state: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_MALLOC_TRIM").is_some_and(|v| v == "0");
+    state.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 static HEAP_PURGE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
@@ -184,24 +197,45 @@ pub fn trim() {
 /// Minimum gap between rate-limited [`trim_soon`] and [`trim_thread_soon`] calls.
 const TRIM_INTERVAL_MS: u64 = 2_000;
 
+#[inline]
 fn elapsed_ms() -> u64 {
-    use std::sync::OnceLock;
-    use std::time::Instant;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `ts` is a valid writable `timespec` for `CLOCK_MONOTONIC_COARSE`.
+        unsafe {
+            libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut ts);
+        }
+        (ts.tv_sec as u64)
+            .wrapping_mul(1_000)
+            .wrapping_add((ts.tv_nsec as u64) / 1_000_000)
+            .max(1)
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        use std::sync::OnceLock;
+        use std::time::Instant;
 
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
 }
 
 /// Rate-limited [`trim`] (at most once every 2 s globally for `malloc_trim(0)`,
 /// and once every 2 s *per thread* for the registered heap purge) for frequent
 /// callers like `XMemVirtualFree`, `ucrt_heap::free`, small pipeline compiles,
 /// and cache saves.
+#[inline]
 pub fn trim_soon() {
-    use std::sync::atomic::AtomicU64;
-
     if !trim_enabled() {
         return;
     }
+    trim_soon_on();
+}
+
+fn trim_soon_on() {
+    use std::sync::atomic::AtomicU64;
+
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
     let now_ms = elapsed_ms();
     if should_trim_at(now_ms, &LAST_MS, TRIM_INTERVAL_MS) {
@@ -210,7 +244,7 @@ pub fn trim_soon() {
     // `mi_collect(true)` only purges the calling thread's mimalloc heap, so a
     // process-wide throttle would leave worker pools (`dstorage-*`, `pipeline-*`)
     // retaining freed segments indefinitely.
-    trim_thread_soon();
+    trim_thread_soon_on(now_ms);
 }
 
 /// Rate-limited per-thread heap purge (at most once every 2 s *per thread*).
@@ -218,16 +252,20 @@ pub fn trim_soon() {
 /// Call from worker pools after temporary allocations are dropped so idle
 /// threads return unused mimalloc segments to the OS without contending on a
 /// process-wide `malloc_trim(0)`.
+#[inline]
 pub fn trim_thread_soon() {
-    use std::cell::Cell;
-
     if !trim_enabled() {
         return;
     }
+    trim_thread_soon_on(elapsed_ms());
+}
+
+fn trim_thread_soon_on(now_ms: u64) {
+    use std::cell::Cell;
+
     thread_local! {
         static LAST_MS: Cell<u64> = const { Cell::new(0) };
     }
-    let now_ms = elapsed_ms();
     let should_purge = LAST_MS.with(|cell| {
         let prev = cell.get();
         if should_trim_thread_at(prev, now_ms, TRIM_INTERVAL_MS) {

@@ -81,8 +81,22 @@ pub fn by_psv(declared: &[u32], slots: u16) -> Option<[u8; 8]> {
 
 /// `VICTORY_MRT_RULE=psv`: number colour exports by the `PSV0` part alone
 /// (the rule before [`by_mask`]). Keyed in the shader caches.
+#[inline]
 pub fn psv_rule() -> bool {
-    std::env::var("VICTORY_MRT_RULE").is_ok_and(|v| v == "psv")
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => psv_rule_init(&STATE),
+    }
+}
+
+#[cold]
+fn psv_rule_init(state: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var("VICTORY_MRT_RULE").is_ok_and(|v| v == "psv");
+    state.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 /// The target of each `mrt<k>` under the rule in force; `None` keeps

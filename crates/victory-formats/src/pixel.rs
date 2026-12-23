@@ -36,23 +36,31 @@ pub const R9G9B9E5_TINY: f32 = 5.960_464_5e-8;
 /// `1.0` only as an IEEE half.
 pub const R9G9B9E5_ONE: u32 = 0x8402_0100;
 
+/// Exact `2^exp` for `-126 <= exp <= 127` as an `f32` without calling `powi`.
+#[inline]
+fn pow2_f32(exp: i32) -> f32 {
+    f32::from_bits(((exp + 127) as u32) << 23)
+}
+
 /// One channel of a float packed as `1.mantissa * 2^(exp - 15)`, `mantissa`
 /// bits wide, unsigned: the shape both packed formats share, one exponent per
 /// channel in R11G11B10 and one per texel in R9G9B9E5.
+#[inline]
 fn small_float(bits: u32, mantissa_bits: u32) -> f32 {
     let unit = (1u32 << mantissa_bits) as f32;
     let exp = (bits >> mantissa_bits) & 0x1f;
     let man = (bits & ((1 << mantissa_bits) - 1)) as f32;
     match exp {
-        0 => man / unit * 2f32.powi(-14),
+        0 => man / unit * pow2_f32(-14),
         31 => f32::INFINITY,
-        e => (1.0 + man / unit) * 2f32.powi(e as i32 - 15),
+        e => (1.0 + man / unit) * pow2_f32(e as i32 - 15),
     }
 }
 
 /// The inverse, saturating: a negative value and a NaN are the smallest
 /// encodable value (this format has no sign bit and no NaN), an infinity or
 /// anything past the largest finite one is exponent field 31, mantissa 0.
+#[inline]
 fn encode_small(value: f32, mantissa_bits: u32) -> u32 {
     let max_man = (1u32 << mantissa_bits) - 1;
     if !value.is_nan() && value.is_infinite() && value > 0.0 {
@@ -61,16 +69,16 @@ fn encode_small(value: f32, mantissa_bits: u32) -> u32 {
     if !(value > 0.0) {
         return 0;
     }
-    if value < 2f32.powi(-14) {
-        let step = 2f32.powi(14 + mantissa_bits as i32);
+    if value < pow2_f32(-14) {
+        let step = pow2_f32(14 + mantissa_bits as i32);
         return (value * step).round().min(max_man as f32) as u32;
     }
     let mut e = -15i32;
-    while e < 15 && value >= 2f32.powi(e + 1) {
+    while e < 15 && value >= pow2_f32(e + 1) {
         e += 1;
     }
     let field = (e + 15) as u32;
-    let m = ((value / 2f32.powi(e) - 1.0) * (max_man + 1) as f32).round();
+    let m = ((value / pow2_f32(e) - 1.0) * (max_man + 1) as f32).round();
     if m > max_man as f32 {
         // Rounds up into the next exponent; field 30 is the last one, so
         // anything beyond it saturates at the largest finite value.
@@ -86,6 +94,7 @@ fn encode_small(value: f32, mantissa_bits: u32) -> u32 {
 
 /// R11G11B10_FLOAT as three numbers: 11 bits of red, 11 of green, 10 of blue,
 /// each unsigned with its own 5-bit exponent.
+#[inline]
 pub fn r11g11b10(packed: u32) -> [f32; 3] {
     [
         small_float(packed & 0x7ff, 6),
@@ -95,6 +104,7 @@ pub fn r11g11b10(packed: u32) -> [f32; 3] {
 }
 
 /// The encoding of three numbers as R11G11B10_FLOAT.
+#[inline]
 pub fn pack_r11g11b10(rgb: [f32; 3]) -> u32 {
     encode_small(rgb[0], 6) | encode_small(rgb[1], 6) << 11 | encode_small(rgb[2], 5) << 22
 }
@@ -102,8 +112,9 @@ pub fn pack_r11g11b10(rgb: [f32; 3]) -> u32 {
 /// R9G9B9E5_SHAREDEXP as three numbers: three 9-bit mantissas with one 5-bit
 /// exponent for the whole texel, `mantissa * 2^(field - 24)`. No sign bit, no
 /// NaN, no infinity: the field is a scale, not a float's exponent.
+#[inline]
 pub fn r9g9b9e5(packed: u32) -> [f32; 3] {
-    let scale = 2f32.powi((packed >> 27) as i32 - 24);
+    let scale = pow2_f32((packed >> 27) as i32 - 24);
     [
         (packed & 0x1ff) as f32 * scale,
         (packed >> 9 & 0x1ff) as f32 * scale,
@@ -114,6 +125,7 @@ pub fn r9g9b9e5(packed: u32) -> [f32; 3] {
 /// The canonical encoding of three numbers as R9G9B9E5_SHAREDEXP: the smallest
 /// exponent field whose largest mantissa still fills 9 bits, so a channel far
 /// below the brightest one loses its bits — that is what sharing costs.
+#[inline]
 pub fn pack_r9g9b9e5(rgb: [f32; 3]) -> u32 {
     let brightest = rgb
         .iter()
@@ -124,21 +136,23 @@ pub fn pack_r9g9b9e5(rgb: [f32; 3]) -> u32 {
         return 0;
     }
     let mut field = 0u32;
-    while field < 30 && brightest * 2f32.powi(24 - field as i32) > 511.0 {
+    while field < 30 && brightest * pow2_f32(24 - field as i32) > 511.0 {
         field += 1;
     }
-    let scale = 2f32.powi(24 - field as i32);
+    let scale = pow2_f32(24 - field as i32);
     let quantise = |v: f32| (v * scale).round().clamp(0.0, 511.0) as u32;
     field << 27 | quantise(rgb[0]) | quantise(rgb[1]) << 9 | quantise(rgb[2]) << 18
 }
 
 /// An 8-bit UNORM byte as the linear value the format names.
+#[inline]
 pub fn unorm8(byte: u8) -> f32 {
     f32::from(byte) / 255.0
 }
 
 /// The linear value an 8-bit *sRGB* view of those same bytes reads: the stored
 /// byte is display-encoded, so it is decoded on the way out.
+#[inline]
 pub fn srgb8_decode(byte: u8) -> f32 {
     let v = unorm8(byte);
     if v <= 0.040_45 {
@@ -150,6 +164,7 @@ pub fn srgb8_decode(byte: u8) -> f32 {
 
 /// A linear value written through an 8-bit sRGB view: encoded exactly once,
 /// then quantised (saturating, so `1.0` is 255 and `-0.0` is 0).
+#[inline]
 pub fn srgb8_encode(linear: f32) -> u8 {
     let v = if linear <= 0.003_130_8 {
         12.92 * linear

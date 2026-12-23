@@ -156,7 +156,8 @@ impl Instruction {
                     bit(w1, 31),
                 );
                 let (r128, tfe, lwe) = (bit(w0, 15), bit(w0, 16), bit(w0, 17));
-                let mut data = if name.starts_with("image_gather4") {
+                let is_gather4 = name.starts_with("image_gather4");
+                let mut data = if is_gather4 {
                     4
                 } else {
                     dmask.count_ones().max(1) as u8
@@ -177,9 +178,8 @@ impl Instruction {
                         })
                         .collect()
                 };
-                let sampled = ["image_sample", "image_gather4", "image_get_lod"]
-                    .iter()
-                    .any(|p| name.starts_with(p));
+                let sampled =
+                    is_gather4 || name.starts_with("image_sample") || name.starts_with("image_get_lod");
                 Fields::Image {
                     data: vector(w1 >> 8 & 0xFF, data + u8::from(tfe || lwe)),
                     addr,

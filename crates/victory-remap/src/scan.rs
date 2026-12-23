@@ -20,6 +20,8 @@ use std::path::Path;
 
 use crate::pattern::{Found, Signature};
 
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
 /// `len` bytes of `bytes` from `offset`, as IDA-style text.
 ///
 /// `offset` is clamped to the file, so an offset past the end is an empty
@@ -28,11 +30,19 @@ use crate::pattern::{Found, Signature};
 pub fn bytes_at(bytes: &[u8], offset: usize, len: usize) -> String {
     let start = offset.min(bytes.len());
     let end = start.saturating_add(len).min(bytes.len());
-    bytes[start..end]
-        .iter()
-        .map(|b| format!("{b:02X}"))
-        .collect::<Vec<_>>()
-        .join(" ")
+    let slice = &bytes[start..end];
+    if slice.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(slice.len() * 3 - 1);
+    for (i, &b) in slice.iter().enumerate() {
+        if i != 0 {
+            out.push(' ');
+        }
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
 }
 
 /// The same, with every byte of a `call`/`jmp` displacement or an absolute
@@ -45,35 +55,46 @@ pub fn bytes_at(bytes: &[u8], offset: usize, len: usize) -> String {
 pub fn signature_at(bytes: &[u8], offset: usize, len: usize) -> String {
     let start = offset.min(bytes.len());
     let end = start.saturating_add(len).min(bytes.len());
-    let mut out: Vec<String> = bytes[start..end]
-        .iter()
-        .map(|b| format!("{b:02X}"))
-        .collect();
-    let at = |i: usize| -> Option<u8> { bytes.get(start + i).copied() };
+    let slice = &bytes[start..end];
+    if slice.is_empty() {
+        return String::new();
+    }
+    let mut wild = vec![false; slice.len()];
     let mut i = 0;
-    while i < out.len() {
-        let wild = |out: &mut Vec<String>, from: usize, count: usize| {
-            for j in from..(from + count).min(out.len()) {
-                out[j] = "??".into();
-            }
+    while i < slice.len() {
+        let mut mark = |from: usize, count: usize| {
+            let stop = (from + count).min(wild.len());
+            wild[from..stop].fill(true);
         };
-        match at(i) {
-            Some(0xE8) | Some(0xE9) => {
-                wild(&mut out, i + 1, 4);
+        match slice[i] {
+            0xE8 | 0xE9 => {
+                mark(i + 1, 4);
                 i += 5;
             }
-            Some(0x0F) if matches!(at(i + 1), Some(0x80..=0x8F)) => {
-                wild(&mut out, i + 2, 4);
+            0x0F if matches!(slice.get(i + 1), Some(0x80..=0x8F)) => {
+                mark(i + 2, 4);
                 i += 6;
             }
-            Some(0x48) if matches!(at(i + 1), Some(0xB8..=0xBF)) => {
-                wild(&mut out, i + 2, 8);
+            0x48 if matches!(slice.get(i + 1), Some(0xB8..=0xBF)) => {
+                mark(i + 2, 8);
                 i += 10;
             }
             _ => i += 1,
         }
     }
-    out.join(" ")
+    let mut out = String::with_capacity(slice.len() * 3 - 1);
+    for (i, (&b, &is_wild)) in slice.iter().zip(&wild).enumerate() {
+        if i != 0 {
+            out.push(' ');
+        }
+        if is_wild {
+            out.push_str("??");
+        } else {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
 }
 
 /// What `signature` finds in `bytes`.

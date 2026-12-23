@@ -100,6 +100,7 @@ fn cut(part: u16) {
 }
 
 impl Drop for RecGuard {
+    #[inline]
     fn drop(&mut self) {
         if self.begin != 0 {
             let end = now_ns();

@@ -40,6 +40,7 @@ pub enum Fault {
 
 impl Fault {
     /// The `EXCEPTION_RECORD.ExceptionCode` this maps to.
+    #[inline]
     pub fn code(self) -> u32 {
         match self {
             Fault::AccessViolation { .. } => 0xC000_0005,
@@ -51,6 +52,7 @@ impl Fault {
     }
 
     /// The address the fault names.
+    #[inline]
     pub fn address(self) -> u64 {
         match self {
             Fault::AccessViolation { address, .. }
@@ -85,16 +87,18 @@ impl Guards {
     }
 
     /// Whether `address` is inside a guarded block, without opening it.
+    #[inline]
     pub fn guarded(&self, address: u64) -> bool {
-        let block = address / crate::region::GRANULARITY * crate::region::GRANULARITY;
+        let block = address & !(crate::region::GRANULARITY - 1);
         self.blocks.contains_key(&block)
     }
 
     /// Opens the block containing `address` once, as a guard page does: the
     /// answer is `true` the first time and `false` afterwards, so a handler
     /// can tell a write it means to see from one that has to fault.
+    #[inline]
     pub fn take(&self, address: u64) -> bool {
-        let block = address / crate::region::GRANULARITY * crate::region::GRANULARITY;
+        let block = address & !(crate::region::GRANULARITY - 1);
         let mut opened = false;
         if let Some(mut count) = self.blocks.get_mut(&block) {
             if *count > 0 {
@@ -118,8 +122,9 @@ impl Guards {
     /// interpose at all: one bitset walk beats one map probe per block.
     pub fn in_range(&self, first: u64, blocks: usize) -> FixedBitSet {
         let mut set = FixedBitSet::with_capacity(blocks);
+        let shift = crate::region::GRANULARITY.trailing_zeros();
         for index in 0..blocks {
-            let at = (first + index as u64) * crate::region::GRANULARITY;
+            let at = (first + index as u64) << shift;
             if self.blocks.contains_key(&at) {
                 set.insert(index);
             }
@@ -169,6 +174,7 @@ impl Bus {
     }
 
     /// Queues `fault` from a handler. Never blocks and never allocates.
+    #[inline]
     pub fn post(&self, fault: Fault) {
         match self.sender.try_send(fault) {
             Ok(()) => {}

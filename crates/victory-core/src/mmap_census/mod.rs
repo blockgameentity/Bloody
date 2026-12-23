@@ -196,7 +196,15 @@ thread_local! {
 }
 
 fn os_tid() -> u32 {
-    std::fs::read_link("/proc/thread-self").ok().and_then(|p| p.file_name()?.to_str()?.parse().ok()).unwrap_or(0)
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: `gettid` has no preconditions and always succeeds on Linux.
+        return unsafe { libc::syscall(libc::SYS_gettid) as u32 };
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        std::fs::read_link("/proc/thread-self").ok().and_then(|p| p.file_name()?.to_str()?.parse().ok()).unwrap_or(0)
+    }
 }
 
 fn register() -> &'static OpCell {

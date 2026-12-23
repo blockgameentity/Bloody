@@ -295,40 +295,83 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
     })
 }
 
+const fn build_lut<const N: usize>(table: &[(u16, &str)]) -> [u16; N] {
+    let mut lut = [0u16; N];
+    let mut i = 0;
+    while i < table.len() {
+        let op = table[i].0 as usize;
+        assert!(op < N);
+        lut[op] = (i + 1) as u16;
+        i += 1;
+    }
+    lut
+}
+
+#[inline]
+fn lookup<const N: usize>(
+    table: &[(u16, &'static str)],
+    lut: &[u16; N],
+    opcode: u16,
+) -> Option<&'static str> {
+    let idx = usize::from(*lut.get(opcode as usize)?);
+    if idx == 0 {
+        None
+    } else {
+        Some(table[idx - 1].1)
+    }
+}
+
+#[inline]
 fn name(encoding: Encoding, opcode: u16) -> Option<&'static str> {
     use opcodes as t;
-    let (table, op) = match encoding {
-        Encoding::Sop2 => (t::SOP2, opcode),
-        Encoding::Sopk => (t::SOPK, opcode),
-        Encoding::Sop1 => (t::SOP1, opcode),
-        Encoding::Sopc => (t::SOPC, opcode),
-        Encoding::Sopp => (t::SOPP, opcode),
-        Encoding::Smem => (t::SMEM, opcode),
-        Encoding::Vop2 => (t::VOP2, opcode),
-        Encoding::Vop1 => (t::VOP1, opcode),
-        Encoding::Vopc => (t::VOPC, opcode),
+    const SOP2_LUT: [u16; 64] = build_lut(t::SOP2);
+    const SOPK_LUT: [u16; 32] = build_lut(t::SOPK);
+    const SOP1_LUT: [u16; 96] = build_lut(t::SOP1);
+    const SOPC_LUT: [u16; 32] = build_lut(t::SOPC);
+    const SOPP_LUT: [u16; 64] = build_lut(t::SOPP);
+    const SMEM_LUT: [u16; 256] = build_lut(t::SMEM);
+    const VOP2_LUT: [u16; 64] = build_lut(t::VOP2);
+    const VOP1_LUT: [u16; 128] = build_lut(t::VOP1);
+    const VOPC_LUT: [u16; 256] = build_lut(t::VOPC);
+    const VOP3_LUT: [u16; 1024] = build_lut(t::VOP3);
+    const VOP3P_LUT: [u16; 64] = build_lut(t::VOP3P);
+    const VINTRP_LUT: [u16; 4] = build_lut(t::VINTRP);
+    const DS_LUT: [u16; 256] = build_lut(t::DS);
+    const MUBUF_LUT: [u16; 256] = build_lut(t::MUBUF);
+    const MTBUF_LUT: [u16; 16] = build_lut(t::MTBUF);
+    const MIMG_LUT: [u16; 256] = build_lut(t::MIMG);
+    const FLAT_LUT: [u16; 128] = build_lut(t::FLAT);
+    const GLOBAL_LUT: [u16; 128] = build_lut(t::GLOBAL);
+    const SCRATCH_LUT: [u16; 128] = build_lut(t::SCRATCH);
+
+    match encoding {
+        Encoding::Sop2 => lookup(t::SOP2, &SOP2_LUT, opcode),
+        Encoding::Sopk => lookup(t::SOPK, &SOPK_LUT, opcode),
+        Encoding::Sop1 => lookup(t::SOP1, &SOP1_LUT, opcode),
+        Encoding::Sopc => lookup(t::SOPC, &SOPC_LUT, opcode),
+        Encoding::Sopp => lookup(t::SOPP, &SOPP_LUT, opcode),
+        Encoding::Smem => lookup(t::SMEM, &SMEM_LUT, opcode),
+        Encoding::Vop2 => lookup(t::VOP2, &VOP2_LUT, opcode),
+        Encoding::Vop1 => lookup(t::VOP1, &VOP1_LUT, opcode),
+        Encoding::Vopc => lookup(t::VOPC, &VOPC_LUT, opcode),
         // VOP3 also encodes the VOPC, VOP2 and VOP1 opcodes at fixed bases.
         Encoding::Vop3 => match opcode {
-            0x000..0x100 => (t::VOPC, opcode),
-            0x100..0x140 => (t::VOP2, opcode - 0x100),
-            0x180..0x200 => (t::VOP1, opcode - 0x180),
-            _ => (t::VOP3, opcode),
+            0x000..0x100 => lookup(t::VOPC, &VOPC_LUT, opcode),
+            0x100..0x140 => lookup(t::VOP2, &VOP2_LUT, opcode - 0x100),
+            0x180..0x200 => lookup(t::VOP1, &VOP1_LUT, opcode - 0x180),
+            _ => lookup(t::VOP3, &VOP3_LUT, opcode),
         },
-        Encoding::Vop3p => (t::VOP3P, opcode),
-        Encoding::Vintrp => (t::VINTRP, opcode),
-        Encoding::Ds => (t::DS, opcode),
-        Encoding::Mubuf => (t::MUBUF, opcode),
-        Encoding::Mtbuf => (t::MTBUF, opcode),
-        Encoding::Mimg => (t::MIMG, opcode),
-        Encoding::Exp => return Some("exp"),
-        Encoding::Flat => (t::FLAT, opcode),
-        Encoding::Global => (t::GLOBAL, opcode),
-        Encoding::Scratch => (t::SCRATCH, opcode),
-    };
-    table
-        .binary_search_by_key(&op, |&(o, _)| o)
-        .ok()
-        .map(|i| table[i].1)
+        Encoding::Vop3p => lookup(t::VOP3P, &VOP3P_LUT, opcode),
+        Encoding::Vintrp => lookup(t::VINTRP, &VINTRP_LUT, opcode),
+        Encoding::Ds => lookup(t::DS, &DS_LUT, opcode),
+        Encoding::Mubuf => lookup(t::MUBUF, &MUBUF_LUT, opcode),
+        Encoding::Mtbuf => lookup(t::MTBUF, &MTBUF_LUT, opcode),
+        Encoding::Mimg => lookup(t::MIMG, &MIMG_LUT, opcode),
+        Encoding::Exp => Some("exp"),
+        Encoding::Flat => lookup(t::FLAT, &FLAT_LUT, opcode),
+        Encoding::Global => lookup(t::GLOBAL, &GLOBAL_LUT, opcode),
+        Encoding::Scratch => lookup(t::SCRATCH, &SCRATCH_LUT, opcode),
+    }
 }
 
 fn isa(offset: usize, reason: &'static str) -> ShaderError {

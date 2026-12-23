@@ -50,23 +50,29 @@ pub(crate) const VOP3_TWO_SOURCES: &[&str] = &[
 ];
 
 /// VOP3 opcodes whose bits 14:8 hold a scalar destination instead of `abs`/`opsel`.
-pub(crate) const VOP3B: &[&str] = &[
-    "v_add_co_u32",
-    "v_sub_co_u32",
-    "v_subrev_co_u32",
-    "v_add_co_ci_u32",
-    "v_sub_co_ci_u32",
-    "v_subrev_co_ci_u32",
-    "v_div_scale_f32",
-    "v_div_scale_f64",
-    "v_mad_u64_u32",
-    "v_mad_i64_i32",
-];
+#[inline]
+pub(crate) fn is_vop3b(name: &str) -> bool {
+    matches!(
+        name,
+        "v_add_co_u32"
+            | "v_sub_co_u32"
+            | "v_subrev_co_u32"
+            | "v_add_co_ci_u32"
+            | "v_sub_co_ci_u32"
+            | "v_subrev_co_ci_u32"
+            | "v_div_scale_f32"
+            | "v_div_scale_f64"
+            | "v_mad_u64_u32"
+            | "v_mad_i64_i32"
+    )
+}
 
+#[inline]
 pub(crate) fn scalar(code: u8, dwords: u8) -> Operand {
     Operand::Scalar { code, dwords }
 }
 
+#[inline]
 pub(crate) fn vector(reg: u32, dwords: u8) -> Operand {
     Operand::Vector {
         reg: reg as u8,
@@ -75,6 +81,7 @@ pub(crate) fn vector(reg: u32, dwords: u8) -> Operand {
 }
 
 /// A 9-bit source field (8-bit scalar fields are the same codes below 256).
+#[inline]
 pub(crate) fn source(code: u32, dwords: u8, literal: u32) -> Operand {
     match code {
         0..=127 => scalar(code as u8, dwords),
@@ -85,6 +92,7 @@ pub(crate) fn source(code: u32, dwords: u8, literal: u32) -> Operand {
 }
 
 /// VALU destinations that are SGPRs.
+#[inline]
 pub(crate) fn valu_dst(name: &str, field: u32, dwords: u8) -> Operand {
     match name {
         "v_readlane_b32" | "v_readfirstlane_b32" => scalar(field as u8, 1),
@@ -93,15 +101,14 @@ pub(crate) fn valu_dst(name: &str, field: u32, dwords: u8) -> Operand {
 }
 
 /// LDS opcodes on two addresses (`ds_read2_b32`...), with `offset0`/`offset1`.
+#[inline]
 pub(crate) fn ds_pair(name: &str) -> bool {
-    name.split('_').any(|t| {
-        ["read2", "write2", "wrxchg2"]
-            .iter()
-            .any(|p| t.starts_with(p))
-    })
+    name.split('_')
+        .any(|t| t.starts_with("read2") || t.starts_with("write2") || t.starts_with("wrxchg2"))
 }
 
 /// Dwords of a type suffix such as `b64` or `f32`.
+#[inline]
 pub(crate) fn type_dwords(token: &str) -> u8 {
     match token {
         "b64" | "u64" | "i64" | "f64" => 2,
@@ -126,7 +133,6 @@ pub(crate) fn salu_dwords(name: &str) -> (u8, u8, u8) {
 
 /// (vdst, [src0, src1, src2]) dwords of a VALU opcode.
 pub(crate) fn valu_dwords(name: &str) -> (u8, [u8; 3]) {
-    let parts: Vec<&str> = name.split('_').collect();
     match name {
         "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => (2, [1, 2, 2]),
         "v_ldexp_f64" | "v_trig_preop_f64" | "v_cmp_class_f64" | "v_cmpx_class_f64" => {
@@ -136,11 +142,19 @@ pub(crate) fn valu_dwords(name: &str) -> (u8, [u8; 3]) {
         "v_qsad_pk_u16_u8" | "v_mqsad_pk_u16_u8" => (2, [2, 1, 2]),
         "v_mqsad_u32_u8" => (4, [2, 1, 4]),
         "v_frexp_exp_i32_f64" => (1, [2; 3]),
-        _ if parts.len() == 4 && parts[1] == "cvt" => {
-            (type_dwords(parts[2]), [type_dwords(parts[3]); 3])
-        }
         _ => {
-            let n = type_dwords(parts.last().copied().unwrap_or(""));
+            let mut it = name.split('_');
+            let _ = it.next();
+            let p1 = it.next();
+            let p2 = it.next();
+            let p3 = it.next();
+            if p1 == Some("cvt")
+                && let (Some(dst), Some(src), None) = (p2, p3, it.next())
+            {
+                return (type_dwords(dst), [type_dwords(src); 3]);
+            }
+            let last = it.next_back().or(p3).or(p2).or(p1).unwrap_or("");
+            let n = type_dwords(last);
             (n, [n; 3])
         }
     }

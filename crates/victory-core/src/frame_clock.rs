@@ -23,7 +23,7 @@
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 /// The step between two queries of one thread inside a frame.
 pub const TICK_NS: u64 = 1_000;
@@ -49,9 +49,22 @@ thread_local! {
     static LOCAL: Cell<(u64, u64)> = const { Cell::new((u64::MAX, 0)) };
 }
 
+/// 0 unset, 1 off, 2 on.
+static CLOCK_STATE: AtomicU8 = AtomicU8::new(0);
+static CLOCK: OnceLock<Option<Clock>> = OnceLock::new();
+
+#[inline]
 fn clock() -> Option<&'static Clock> {
-    static CLOCK: OnceLock<Option<Clock>> = OnceLock::new();
-    CLOCK
+    match CLOCK_STATE.load(Ordering::Relaxed) {
+        1 => None,
+        2 => CLOCK.get().and_then(Option::as_ref),
+        _ => clock_init(),
+    }
+}
+
+#[cold]
+fn clock_init() -> Option<&'static Clock> {
+    let c = CLOCK
         .get_or_init(|| {
             let ms = parse_step(std::env::var("VICTORY_FRAME_STEP").ok().as_deref())?;
             tracing::info!(
@@ -60,7 +73,9 @@ fn clock() -> Option<&'static Clock> {
             );
             Some(Clock::new((ms * 1.0e6) as u64))
         })
-        .as_ref()
+        .as_ref();
+    CLOCK_STATE.store(if c.is_some() { 2 } else { 1 }, Ordering::Release);
+    c
 }
 
 /// `"16.667"` -> 16.667; anything not a positive finite number is off.
@@ -73,6 +88,7 @@ pub fn parse_step(text: Option<&str>) -> Option<f64> {
 }
 
 /// Whether the frame clock is on.
+#[inline]
 pub fn enabled() -> bool {
     clock().is_some()
 }
@@ -87,23 +103,29 @@ fn real_ns() -> u64 {
 }
 
 /// Called once per title present.
+#[inline]
 pub fn note_present() {
     if let Some(c) = clock() {
-        c.present(real_ns());
-        // Lock breaks, logged at 1, 2, 4, 8...: frames after one are not deterministic.
-        let breaks = c.breaks.load(Ordering::Acquire);
-        static LOGGED: AtomicU64 = AtomicU64::new(0);
-        if breaks.is_power_of_two() && LOGGED.fetch_max(breaks, Ordering::AcqRel) < breaks {
-            tracing::warn!(
-                breaks,
-                presents = c.presents.load(Ordering::Acquire),
-                "frame clock: the title waited on time with no present, the clock ran on real time"
-            );
-        }
+        note_present_on(c);
+    }
+}
+
+fn note_present_on(c: &Clock) {
+    c.present(real_ns());
+    // Lock breaks, logged at 1, 2, 4, 8...: frames after one are not deterministic.
+    let breaks = c.breaks.load(Ordering::Acquire);
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if breaks.is_power_of_two() && LOGGED.fetch_max(breaks, Ordering::AcqRel) < breaks {
+        tracing::warn!(
+            breaks,
+            presents = c.presents.load(Ordering::Acquire),
+            "frame clock: the title waited on time with no present, the clock ran on real time"
+        );
     }
 }
 
 /// The title's time in ns, or `None` when the frame clock is off.
+#[inline]
 pub fn now() -> Option<u64> {
     clock().map(|c| c.now(real_ns()))
 }
@@ -125,15 +147,18 @@ pub fn wall_start() -> Option<u64> {
 /// The current title frame: presents seen so far (`0` before the first), or
 /// `None` when the frame clock is off, because frame numbers do not exist
 /// without a locked clock. Input scripts key on this (`VICTORY_PAD`'s `f<N>:`).
+#[inline]
 pub fn frame() -> Option<u64> {
     clock().map(|c| c.presents.load(Ordering::Acquire))
 }
 
 /// Presents seen, and lock breaks (frames reached by real time).
+#[inline]
 pub fn presents() -> u64 {
     clock().map_or(0, |c| c.presents.load(Ordering::Acquire))
 }
 
+#[inline]
 pub fn breaks() -> u64 {
     clock().map_or(0, |c| c.breaks.load(Ordering::Acquire))
 }
@@ -157,7 +182,7 @@ pub fn trace_dt(text: Option<&str>) -> Option<std::path::PathBuf> {
 }
 
 /// The trace's file, opened once and appended to from the presenting thread.
-struct Sink(std::sync::Mutex<std::fs::File>);
+struct Sink(parking_lot::Mutex<std::fs::File>);
 
 impl Sink {
     /// The file at `path`, created or replaced: a second run into the same
@@ -165,13 +190,13 @@ impl Sink {
     fn open(path: &std::path::Path) -> Option<Sink> {
         std::fs::File::create(path)
             .ok()
-            .map(|f| Sink(std::sync::Mutex::new(f)))
+            .map(|f| Sink(parking_lot::Mutex::new(f)))
     }
 
     fn write(&self, line: &str) {
         use std::io::Write;
         // A full disk loses the trace, never the frame.
-        let _ = self.0.lock().map(|mut f| f.write_all(line.as_bytes()));
+        let _ = self.0.lock().write_all(line.as_bytes());
     }
 }
 

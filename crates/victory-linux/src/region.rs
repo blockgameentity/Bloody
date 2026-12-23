@@ -116,9 +116,11 @@ impl Reservation {
     }
 }
 
-/// Rounds `value` up to `to`; `None` on overflow.
+/// Rounds `value` up to `to` (power of two); `None` on overflow.
+#[inline]
 fn round_up(value: u64, to: u64) -> Option<u64> {
-    value.checked_add(to - 1).map(|v| v / to * to)
+    debug_assert!(to.is_power_of_two());
+    value.checked_add(to - 1).map(|v| v & !(to - 1))
 }
 
 /// The reservations of one process, and the search for a free range.
@@ -246,8 +248,8 @@ impl Table {
     /// on Windows.
     pub fn commit(&self, base: u64, size: u64, protect: u32) -> Result<(), RegionError> {
         self.for_pages(base, size, |reservation, first, last| {
+            reservation.committed[first..last].fill(true);
             for page in first..last {
-                reservation.committed.set(page, true);
                 reservation.protect.insert(page, protect);
             }
             Ok(())
@@ -258,8 +260,8 @@ impl Table {
     /// zero.
     pub fn decommit(&self, base: u64, size: u64) -> Result<(), RegionError> {
         self.for_pages(base, size, |reservation, first, last| {
+            reservation.committed[first..last].fill(false);
             for page in first..last {
-                reservation.committed.set(page, false);
                 reservation.protect.remove(&page);
             }
             Ok(())
@@ -302,23 +304,17 @@ impl Table {
     /// title that queries in a loop pays a logarithm per call, not the number
     /// of reservations it happens to have standing.
     pub fn query(&self, address: u64) -> Option<BasicInformation> {
+        const PAGE_SHIFT: u32 = PAGE.trailing_zeros();
         let inner = self.inner.read();
         let reservation = inner.find(address)?;
-        let page = ((address - reservation.base) / PAGE) as usize;
-        let state = if reservation.committed[page] {
-            MEM_COMMIT
-        } else {
-            MEM_RESERVE
-        };
-        let protect = reservation.protect.get(&page).copied().unwrap_or(0);
+        let page = ((address - reservation.base) >> PAGE_SHIFT) as usize;
+        let committed = reservation.committed[page];
+        let state = if committed { MEM_COMMIT } else { MEM_RESERVE };
         // The run is as long as this page's state and protection last.
         //
         // `protect` is a sorted map holding only pages that were committed,
         // so the next page whose protection differs is the next key above
-        // this one: a lookup, not a probe per page. The scan it replaces was
-        // paid per page, and a reservation that is mostly reserved is mostly
-        // pages `protect` has no entry for -- the free region above a title's
-        // heap cost the whole reservation to query. `committed` still ends
+        // this one: a lookup, not a probe per page. `committed` still ends
         // the run at the first page of the other state.
         let total = reservation.committed.len();
         let next_different_state = || {
@@ -328,7 +324,7 @@ impl Table {
             let (mut lo, mut hi) = (page, total);
             while hi - lo > 1 {
                 let mid = lo + (hi - lo).div_ceil(2);
-                if reservation.committed[mid] == reservation.committed[page] {
+                if reservation.committed[mid] == committed {
                     lo = mid;
                 } else {
                     hi = mid;
@@ -336,29 +332,28 @@ impl Table {
             }
             hi
         };
-        // The next recorded page whose protection actually differs. Every
-        // committed page has an entry, so the entries in between are pages
-        // with this page's own protection and the walk past them is short --
-        // the alternative, comparing each page's entry, is what the old loop
-        // did and this only pays for the pages that were recorded.
-        let by_protect = reservation
-            .protect
-            .range((page + 1)..)
-            .find(|&(_, &other)| other != protect)
-            .map_or(total, |(&next, _)| next);
-        let end = by_protect.min(next_different_state());
+        let (protect, end) = if committed {
+            let protect = reservation.protect.get(&page).copied().unwrap_or(0);
+            // The next recorded page whose protection actually differs.
+            let by_protect = reservation
+                .protect
+                .range((page + 1)..)
+                .find(|&(_, &other)| other != protect)
+                .map_or(total, |(&next, _)| next);
+            (protect, by_protect.min(next_different_state()))
+        } else {
+            // Reserved pages have no entry in `protect`, so the next state
+            // transition alone bounds the run.
+            (PAGE_NOACCESS, next_different_state())
+        };
         Some(BasicInformation {
-            base_address: reservation.base + page as u64 * PAGE,
+            base_address: reservation.base + ((page as u64) << PAGE_SHIFT),
             allocation_base: reservation.base,
             allocation_protect: reservation.allocation_protect,
             partition_id: 0,
-            region_size: (end - page) as u64 * PAGE,
+            region_size: ((end - page) as u64) << PAGE_SHIFT,
             state,
-            protect: if state == MEM_COMMIT {
-                protect
-            } else {
-                PAGE_NOACCESS
-            },
+            protect,
             kind: reservation.kind,
         })
     }
@@ -376,7 +371,8 @@ impl Table {
         size: u64,
         f: impl FnOnce(&mut Reservation, usize, usize) -> Result<(), RegionError>,
     ) -> Result<(), RegionError> {
-        if base % PAGE != 0 || size == 0 || size % PAGE != 0 {
+        const PAGE_SHIFT: u32 = PAGE.trailing_zeros();
+        if base & (PAGE - 1) != 0 || size == 0 || size & (PAGE - 1) != 0 {
             return Err(RegionError::InvalidParameter);
         }
         let mut inner = self.inner.write();
@@ -393,8 +389,8 @@ impl Table {
         if last_address > reservation.end() {
             return Err(RegionError::InvalidAddress);
         }
-        let first = ((base - reservation.base) / PAGE) as usize;
-        let last = first + (size / PAGE) as usize;
+        let first = ((base - reservation.base) >> PAGE_SHIFT) as usize;
+        let last = first + (size >> PAGE_SHIFT) as usize;
         f(reservation, first, last)
     }
 }

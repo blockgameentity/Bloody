@@ -212,33 +212,50 @@ pub fn set_float_controls(bits: u32) {
     STATED_BITS.store(bits | support::STATED, Ordering::Relaxed);
 }
 
+fn env_float_controls() -> (bool, u32) {
+    // 0 unset, 1 off ("0"), 2 parsed.
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    static BITS: AtomicU32 = AtomicU32::new(0);
+    let state = STATE.load(Ordering::Acquire);
+    if state == 0 {
+        let raw = std::env::var("VICTORY_FLOAT_CONTROLS").ok();
+        let off = raw.as_deref().is_some_and(|v| v == "0");
+        let bits = if off {
+            0
+        } else {
+            raw.as_deref()
+                .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+                .map_or(0, |b| if b == 0 { 0 } else { b | support::STATED })
+        };
+        BITS.store(bits, Ordering::Relaxed);
+        STATE.store(if off { 1 } else { 2 }, Ordering::Release);
+        return (off, bits);
+    }
+    (state == 1, BITS.load(Ordering::Acquire))
+}
+
 /// The float controls translations are made for: this thread's override, else
 /// what a backend stated, else `VICTORY_FLOAT_CONTROLS=<hex bits>`, else none
 /// (no execution mode: the translation every device takes).
 pub fn float_controls() -> u32 {
     // `VICTORY_FLOAT_CONTROLS=0`: never declare a mode, whatever the device offers.
-    if std::env::var("VICTORY_FLOAT_CONTROLS").is_ok_and(|v| v == "0") {
+    let (off, env_bits) = env_float_controls();
+    if off {
         return 0;
     }
     if let Some(bits) = HERE.with(std::cell::Cell::get) {
         return bits;
     }
     match STATED_BITS.load(Ordering::Relaxed) {
-        0 => from_env(),
+        0 => env_bits,
         bits => bits,
     }
 }
 
-fn from_env() -> u32 {
-    std::env::var("VICTORY_FLOAT_CONTROLS")
-        .ok()
-        .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
-        .map_or(0, |b| if b == 0 { 0 } else { b | support::STATED })
-}
-
 /// Whether a backend (or the environment) stated the float controls yet.
 pub fn float_controls_stated() -> bool {
-    std::env::var("VICTORY_FLOAT_CONTROLS").is_ok_and(|v| v == "0") || float_controls() & support::STATED != 0
+    let (off, _) = env_float_controls();
+    off || float_controls() & support::STATED != 0
 }
 
 /// `f` with this thread's float controls stated as `bits`.

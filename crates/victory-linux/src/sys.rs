@@ -186,17 +186,32 @@ pub fn map_fd(fd: &OwnedFd, offset: u64, len: u64) -> io::Result<u64> {
 
 /// The host page size, which a layer assumes is [`crate::region::PAGE`] at
 /// its peril: aarch64 hosts may report 16 KiB.
+#[inline]
 pub fn page_size() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static CACHED: AtomicU64 = AtomicU64::new(0);
+    let size = CACHED.load(Relaxed);
+    if size != 0 {
+        return size;
+    }
+    page_size_init(&CACHED)
+}
+
+#[cold]
+fn page_size_init(cached: &std::sync::atomic::AtomicU64) -> u64 {
     // SAFETY: `sysconf` takes a constant and has no preconditions.
     let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if size > 0 {
+    let size = if size > 0 {
         size as u64
     } else {
         crate::region::PAGE
-    }
+    };
+    cached.store(size, std::sync::atomic::Ordering::Relaxed);
+    size
 }
 
 /// Whether the console's 4 KiB page assumptions hold on this host.
+#[inline]
 pub fn page_size_is_console_compatible() -> bool {
     page_size() == crate::region::PAGE
 }

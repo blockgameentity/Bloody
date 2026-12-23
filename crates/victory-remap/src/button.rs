@@ -67,6 +67,7 @@ impl Button {
     /// The console's own numbering, which is not the order a player would
     /// guess: the triggers are digital bits here, and the two shoulder buttons
     /// sit between the face buttons and them.
+    #[inline]
     pub fn bit(self) -> u16 {
         match self {
             Button::DpadUp => 0x0001,
@@ -92,6 +93,7 @@ impl Button {
 
     /// The name the binding file uses (`left_bumper`, not `LB`), so a file a
     /// player edits reads like the pad.
+    #[inline]
     pub fn name(self) -> &'static str {
         match self {
             Button::A => "a",
@@ -114,13 +116,33 @@ impl Button {
     }
 
     /// The button a binding file's name means.
+    #[inline]
     pub fn from_name(name: &str) -> Option<Button> {
-        Button::ALL.into_iter().find(|button| button.name() == name)
+        Some(match name {
+            "a" => Button::A,
+            "b" => Button::B,
+            "x" => Button::X,
+            "y" => Button::Y,
+            "left_bumper" => Button::LeftBumper,
+            "right_bumper" => Button::RightBumper,
+            "left_trigger" => Button::LeftTrigger,
+            "right_trigger" => Button::RightTrigger,
+            "left_stick" => Button::LeftStick,
+            "right_stick" => Button::RightStick,
+            "dpad_up" => Button::DpadUp,
+            "dpad_down" => Button::DpadDown,
+            "dpad_left" => Button::DpadLeft,
+            "dpad_right" => Button::DpadRight,
+            "start" => Button::Start,
+            "back" => Button::Back,
+            _ => return None,
+        })
     }
 
     /// The glyph a button is drawn with: the face buttons are a letter, the
     /// rest are an abbreviation, and that is what a keyboard replacement has
     /// to keep recognisable.
+    #[inline]
     pub fn glyph(self) -> &'static str {
         match self {
             Button::A => "A",

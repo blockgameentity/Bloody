@@ -98,7 +98,7 @@ impl Signature {
     ) -> Result<Signature, PatternError> {
         // `None` is a wildcard, `Some(byte)` must match: the shape
         // `coolfindpattern` searches with, built once at parse time.
-        let mut pattern: Vec<Option<u8>> = Vec::new();
+        let mut pattern: Vec<Option<u8>> = Vec::with_capacity(text.len().div_ceil(3));
         for token in text.split_whitespace() {
             match token {
                 "??" | "?" | "**" => pattern.push(None),
@@ -341,7 +341,15 @@ impl Signatures {
 
     /// The signature for a button's glyph, by the name `glyph.<button>`.
     pub fn glyph(&self, button: Button) -> Option<&Signature> {
-        self.get(&format!("glyph.{}", button.name()))
+        let name = button.name();
+        self.entries
+            .iter()
+            .find(|(entry, _)| {
+                entry
+                    .strip_prefix("glyph.")
+                    .is_some_and(|rest| rest == name)
+            })
+            .map(|(_, signature)| signature)
     }
 
     /// Every name in the file, in order.

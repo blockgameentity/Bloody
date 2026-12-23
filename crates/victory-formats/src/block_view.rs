@@ -21,7 +21,7 @@
 //! Pure but for one environment read ([`switch`]), so every row of the table
 //! is a unit test on a machine with no GPU at all.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use crate::texture::{self, Dimension, Layout};
 
@@ -43,6 +43,7 @@ impl BlockView {
     /// depend on. Vulkan's numbering is fixed, and `victory-vulkan`'s G5 gate
     /// names the same two numbers through `ash`: a test there would have to
     /// compare them, one here only pins them.
+    #[inline]
     pub fn vulkan_format(self) -> i32 {
         match self {
             BlockView::R32G32 => 103,
@@ -51,6 +52,7 @@ impl BlockView {
     }
 
     /// 32-bit words one block takes through the view.
+    #[inline]
     pub fn words(self) -> u32 {
         match self {
             BlockView::R32G32 => 2,
@@ -59,6 +61,7 @@ impl BlockView {
     }
 
     /// The console block size this view is one texel of.
+    #[inline]
     pub fn block_bytes(self) -> u32 {
         4 * self.words()
     }
@@ -86,6 +89,7 @@ impl FormatFeatures {
     /// The format is everywhere the view needs it: a storage image to write
     /// through, a sampled image to read the compression through, and the two
     /// create-time flags that make one image of both.
+    #[inline]
     pub fn serves_a_block_view(&self) -> bool {
         let all = self.linear_tiling & self.optimal_tiling & self.buffer;
         all & (STORAGE_IMAGE | SAMPLED_IMAGE | BLOCK_TEXEL_VIEW_COMPATIBLE | EXTENDED_USAGE)
@@ -123,12 +127,20 @@ pub const NONE: FormatFeatures = FormatFeatures {
 /// 73-75 BC2, 76-78 BC3, 79-81 BC4, 82-84 BC5, 94-95 BC6H, 98-99 BC7. Each
 /// one's block size is `texture::format`'s `bytes`, so the two tables cannot
 /// disagree about a block and be right about it.
+#[inline]
 pub fn block_view(dxgi: u32) -> Option<BlockView> {
-    match dxgi {
-        // BC1 (and its alpha mode, which is the same 8-byte block) and BC4.
-        70..=72 | 79..=81 => Some(BlockView::R32G32),
-        // BC2, BC3, BC5 and the two HDR 16-byte families.
-        73..=78 | 82..=84 | 94..=99 => Some(BlockView::R32G32B32A32),
+    const LUT: [u8; 30] = [
+        // 70..=72 BC1, 73..=78 BC2/BC3, 79..=81 BC4, 82..=84 BC5
+        1, 1, 1, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2,
+        // 85..=93 uncompressed
+        0, 0, 0, 0, 0, 0, 0, 0, 0,
+        // 94..=99 BC6H/BC7
+        2, 2, 2, 2, 2, 2,
+    ];
+    let idx = dxgi.wrapping_sub(70) as usize;
+    match *LUT.get(idx)? {
+        1 => Some(BlockView::R32G32),
+        2 => Some(BlockView::R32G32B32A32),
         _ => None,
     }
 }
@@ -176,6 +188,7 @@ pub enum Reason {
 
 impl Reason {
     /// The word a log, a counter or a report prints it as.
+    #[inline]
     pub fn name(self) -> &'static str {
         match self {
             Reason::SwitchOff => "switch_off",
@@ -198,13 +211,26 @@ pub const MIN_SIDE: u32 = 64;
 /// Whether the card's way is asked for at all (`VICTORY_TEX_GPU_DETILE`):
 /// unset or `0` is off, any other value on. Read once, so a run keeps the
 /// answer it started with, and off is today's path for every texture.
+#[inline]
 pub fn switch() -> bool {
-    static SWITCH: OnceLock<bool> = OnceLock::new();
-    *SWITCH.get_or_init(|| std::env::var_os("VICTORY_TEX_GPU_DETILE").is_some_and(|v| v != "0"))
+    static SWITCH: AtomicU8 = AtomicU8::new(0);
+    match SWITCH.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => switch_init(&SWITCH),
+    }
+}
+
+#[cold]
+fn switch_init(state: &AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_TEX_GPU_DETILE").is_some_and(|v| v != "0");
+    state.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }
 
 /// The mip count a description asks for: `0` is the full chain, as
 /// `Texture::new` reads it.
+#[inline]
 pub fn resolved_mips(desc: &texture::TextureDesc) -> u32 {
     if desc.mips != 0 {
         return desc.mips;

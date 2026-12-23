@@ -6,7 +6,7 @@
 //!
 //! Default ON; `VICTORY_NT_STORES=0` opts out to plain `copy_from_slice`.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 /// Minimum transfer size (64 KiB) to use non-temporal streaming stores.
 pub const NT_THRESHOLD: usize = 64 * 1024;
@@ -16,9 +16,21 @@ pub const WC_LOAD_THRESHOLD: usize = 64;
 
 /// Whether O4 non-temporal streaming stores are enabled (default ON;
 /// `VICTORY_NT_STORES=0` opts out).
+#[inline]
 pub fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_NT_STORES").is_some_and(|v| v == "0"))
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => enabled_init(&STATE),
+    }
+}
+
+#[cold]
+fn enabled_init(state: &AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_NT_STORES").is_some_and(|v| v == "0");
+    state.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }
 
 /// Copies `src` into `dst` (panics if lengths differ), using AVX2 non-temporal

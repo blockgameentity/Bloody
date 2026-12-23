@@ -395,10 +395,15 @@ fn open(exact: bool) -> u64 {
 }
 
 /// Closes a stage span opened by [`stage_begin`] / [`stage_begin_exact`] (`begin` 0 = nothing).
+#[inline]
 pub fn stage_end(family: u16, begin: u64, mode: StageMode) {
     if begin == 0 {
         return;
     }
+    stage_end_slow(family, begin, mode);
+}
+
+fn stage_end_slow(family: u16, begin: u64, mode: StageMode) {
     let end = now_ns();
     let _ = LOCAL.try_with(|l| {
         let d = l.depth.get().saturating_sub(1);
@@ -441,6 +446,7 @@ pub fn span(family: u16) -> SpanGuard {
 }
 
 impl Drop for SpanGuard {
+    #[inline]
     fn drop(&mut self) {
         stage_end(self.family, self.begin, StageMode::Exact);
     }
@@ -471,22 +477,32 @@ pub struct Stamp {
 }
 
 /// The stamp of a signal sent now (zeros when off).
+#[inline]
 pub fn stamp() -> Stamp {
     if !on() {
         return Stamp::default();
     }
+    stamp_on()
+}
+
+fn stamp_on() -> Stamp {
     Stamp { ns: now_ns(), tid: thread_id(), fence: IN_FENCE.try_with(Cell::get).unwrap_or(false) }
 }
 
 /// A signal (`SetEvent`, `ReleaseSemaphore`, ...): recorded only with `VICTORY_CRIT_PATH=signals`.
+#[inline]
 pub fn signal(handle: u64, site: u64) {
     if on() && SIGNALS.load(Relaxed) != 0 {
-        let mut ev = Event::new(Kind::Signal, now_ns());
-        (ev.a, ev.d) = (handle, site);
-        ev.flags = if IN_FENCE.try_with(Cell::get).unwrap_or(false) { SIGNAL_FENCE } else { 0 };
-        flush_bursts();
-        push(ev);
+        signal_on(handle, site);
     }
+}
+
+fn signal_on(handle: u64, site: u64) {
+    let mut ev = Event::new(Kind::Signal, now_ns());
+    (ev.a, ev.d) = (handle, site);
+    ev.flags = if IN_FENCE.try_with(Cell::get).unwrap_or(false) { SIGNAL_FENCE } else { 0 };
+    flush_bursts();
+    push(ev);
 }
 
 /// The begin time of a wait that is about to block (0 when off).
@@ -574,10 +590,15 @@ pub fn sleep_end(begin: u64, milliseconds: u32) {
 }
 
 /// The title's `GetCompletedValue`: written when the answer or its "behind" state changed since this thread's last.
+#[inline]
 pub fn poll(completed: u64, signalled: u64, site: u64) {
     if !on() {
         return;
     }
+    poll_on(completed, signalled, site);
+}
+
+fn poll_on(completed: u64, signalled: u64, site: u64) {
     let behind = completed < signalled;
     let changed = LOCAL
         .try_with(|l| {
@@ -594,22 +615,32 @@ pub fn poll(completed: u64, signalled: u64, site: u64) {
 }
 
 /// `SetEventOnCompletion(value, handle)`; `ready` = the fence had reached it.
+#[inline]
 pub fn arm(value: u64, handle: u64, ready: bool) {
     if on() {
-        let mut ev = Event::new(Kind::Arm, now_ns());
-        (ev.a, ev.b, ev.flags) = (value, handle, u8::from(ready));
-        push(ev);
+        arm_on(value, handle, ready);
     }
 }
 
+fn arm_on(value: u64, handle: u64, ready: bool) {
+    let mut ev = Event::new(Kind::Arm, now_ns());
+    (ev.a, ev.b, ev.flags) = (value, handle, u8::from(ready));
+    push(ev);
+}
+
 /// A present of the title: the frame mark the analyzer walks back from.
+#[inline]
 pub fn present(frame: u64) {
     if on() {
-        let mut ev = Event::new(Kind::Present, now_ns());
-        ev.a = frame;
-        flush_bursts();
-        push(ev);
+        present_on(frame);
     }
+}
+
+fn present_on(frame: u64) {
+    let mut ev = Event::new(Kind::Present, now_ns());
+    ev.a = frame;
+    flush_bursts();
+    push(ev);
 }
 
 #[cfg(test)]

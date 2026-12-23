@@ -62,56 +62,64 @@ impl Swizzle {
 
     /// log2 of the block size in bytes (0 for linear); `None` for modes
     /// GFX10 does not have.
+    #[inline]
     pub fn block_log2(self) -> Option<u32> {
-        Some(match self.0 {
-            0 => 0,
-            1 | 2 => 8,
-            5 | 6 | 21..=23 => 12,
-            9 | 10 | 17 | 18 | 24..=27 => 16,
-            _ => return None,
-        })
+        const LUT: [u8; 32] = {
+            let mut t = [0xFFu8; 32];
+            t[0] = 0;
+            t[1] = 8;
+            t[2] = 8;
+            t[5] = 12;
+            t[6] = 12;
+            t[9] = 16;
+            t[10] = 16;
+            t[17] = 16;
+            t[18] = 16;
+            t[21] = 12;
+            t[22] = 12;
+            t[23] = 12;
+            t[24] = 16;
+            t[25] = 16;
+            t[26] = 16;
+            t[27] = 16;
+            t
+        };
+        let v = *LUT.get(self.0 as usize)?;
+        (v != 0xFF).then_some(u32::from(v))
     }
 
+    #[inline]
     fn standard(self) -> bool {
         matches!(self.0, 1 | 5 | 9 | 17 | 21 | 25)
     }
 
+    #[inline]
     fn display(self) -> bool {
         matches!(self.0, 2 | 6 | 10 | 18 | 22 | 26)
     }
 
+    #[inline]
     fn z_order(self) -> bool {
         self.0 == 24
     }
 
     /// Pipe and bank XOR modes (`_T`, `_X`): their addresses depend on the
     /// GPU's pipe configuration.
+    #[inline]
     pub fn xor(self) -> bool {
         self.0 >= 16
     }
 
     /// The mode's name as addrlib writes it, without `ADDR_SW_` (`"?"` for
     /// a number GFX10 has no mode for).
+    #[inline]
     pub fn name(self) -> &'static str {
-        match self.0 {
-            0 => "LINEAR",
-            1 => "256B_S",
-            2 => "256B_D",
-            5 => "4KB_S",
-            6 => "4KB_D",
-            9 => "64KB_S",
-            10 => "64KB_D",
-            17 => "64KB_S_T",
-            18 => "64KB_D_T",
-            21 => "4KB_S_X",
-            22 => "4KB_D_X",
-            23 => "4KB_R_X",
-            24 => "64KB_Z_X",
-            25 => "64KB_S_X",
-            26 => "64KB_D_X",
-            27 => "64KB_R_X",
-            _ => "?",
-        }
+        const NAMES: [&str; 28] = [
+            "LINEAR", "256B_S", "256B_D", "?", "?", "4KB_S", "4KB_D", "?", "?", "64KB_S", "64KB_D",
+            "?", "?", "?", "?", "?", "?", "64KB_S_T", "64KB_D_T", "?", "?", "4KB_S_X", "4KB_D_X",
+            "4KB_R_X", "64KB_Z_X", "64KB_S_X", "64KB_D_X", "64KB_R_X",
+        ];
+        NAMES.get(self.0 as usize).copied().unwrap_or("?")
     }
 }
 
@@ -153,6 +161,7 @@ pub struct Desc {
 
 /// Elements along one side of mip `mip`, as data and copies see it: texels
 /// halve rounding down (to at least 1), then round up to whole elements.
+#[inline]
 fn dim(texels: u32, mip: u32, block: u32) -> u32 {
     (texels >> mip).max(1).div_ceil(block)
 }
@@ -160,6 +169,7 @@ fn dim(texels: u32, mip: u32, block: u32) -> u32 {
 /// Elements along one side of mip `mip` for placement (padding, tail,
 /// offsets): addrlib halves mip 0's elements rounding up, which can be one
 /// more than [`dim`] for odd sizes.
+#[inline]
 fn padded_dim(texels: u32, mip: u32, block: u32) -> u32 {
     texels.max(1).div_ceil(block).div_ceil(1 << mip)
 }
@@ -984,12 +994,14 @@ impl Layout {
 
     /// The byte offsets inside a block of each element coordinate along x,
     /// y and z (block width, height and depth entries; empty for linear).
+    #[inline]
     pub fn pattern_tables(&self) -> [&[u32]; 3] {
         [&self.pattern[0], &self.pattern[1], &self.pattern[2]]
     }
 
     /// Depth slices a subresource of mip `mip` covers: the mip's depth for
     /// 3D textures, else 1 (one array slice).
+    #[inline]
     pub fn subresource_depth(&self, mip: u32) -> u32 {
         self.mips.get(mip as usize).map_or(0, |m| m.depth)
     }
@@ -1249,6 +1261,7 @@ impl DetileParams {
     /// The tiled byte offset of element (`x`, `y`, `z`) of the subresource,
     /// by the arithmetic the shader does, with the tables of
     /// [`Layout::pattern_tables`].
+    #[inline]
     pub fn address(&self, tables: [&[u32]; 3], x: u32, y: u32, z: u32) -> u64 {
         let z = self.first + z;
         let (slice, inner) = (z / self.slab, z % self.slab);
@@ -1322,28 +1335,44 @@ pub struct Format {
     pub stencil: bool,
 }
 
+/// Packed DXGI format table: `bytes` in bits 0..=4, `block == 4` in bit 5,
+/// `stencil` in bit 6; `0` means unsupported.
+const FORMAT_LUT: [u8; 192] = {
+    let mut t = [0u8; 192];
+    let mut i = 0;
+    while i < 192 {
+        t[i] = match i {
+            1..=4 => 16,
+            9..=18 => 8,
+            19..=22 | 44..=47 => 4 | 0x40,
+            23..=43 | 67 | 87..=93 | 116 | 117 | 189 | 191 => 4,
+            48..=59 | 85 | 86 | 115 => 2,
+            118..=120 => 2 | 0x40,
+            60..=65 | 190 => 1,
+            70..=72 | 79..=81 => 8 | 0x20,
+            73..=78 | 82..=84 | 94..=99 => 16 | 0x20,
+            _ => 0,
+        };
+        i += 1;
+    }
+    t
+};
+
 /// By DXGI format number. `None` for 96-bit, 1-bit, packed 4:2:2 and video
 /// formats.
 ///
 /// shortcut: those formats have no layout here; add them when a title uses
 /// one.
+#[inline]
 pub fn format(dxgi: u32) -> Option<Format> {
-    let (bytes, block, stencil) = match dxgi {
-        1..=4 => (16, 1, false),
-        9..=18 => (8, 1, false),
-        19..=22 | 44..=47 => (4, 1, true),
-        23..=43 | 67 | 87..=93 | 116 | 117 | 189 | 191 => (4, 1, false),
-        48..=59 | 85 | 86 | 115 => (2, 1, false),
-        118..=120 => (2, 1, true),
-        60..=65 | 190 => (1, 1, false),
-        70..=72 | 79..=81 => (8, 4, false),
-        73..=78 | 82..=84 | 94..=99 => (16, 4, false),
-        _ => return None,
-    };
+    let packed = *FORMAT_LUT.get(dxgi as usize)?;
+    if packed == 0 {
+        return None;
+    }
     Some(Format {
-        bytes,
-        block,
-        stencil,
+        bytes: u32::from(packed & 0x1F),
+        block: if packed & 0x20 != 0 { 4 } else { 1 },
+        stencil: packed & 0x40 != 0,
     })
 }
 

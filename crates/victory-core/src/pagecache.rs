@@ -30,9 +30,22 @@ static RECLAIMS: AtomicU64 = AtomicU64::new(0);
 static RECLAIM_FAILS: AtomicU64 = AtomicU64::new(0);
 
 /// `VICTORY_DROP_READ_CACHE=0` = nothing is dropped or reclaimed.
+#[inline]
 pub fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_DROP_READ_CACHE").is_ok_and(|v| v.trim() == "0") == false)
+    use std::sync::atomic::AtomicU8;
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => enabled_init(&STATE),
+    }
+}
+
+#[cold]
+fn enabled_init(state: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var("VICTORY_DROP_READ_CACHE").is_ok_and(|v| v.trim() == "0");
+    state.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }
 
 /// Headroom below which [`drop_range_pressed`] drops: `VICTORY_DROP_HEADROOM_MIB` (6144).
