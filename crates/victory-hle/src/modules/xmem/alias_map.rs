@@ -151,6 +151,13 @@ fn notify_remapped(ranges: &[(u64, u64, u64)]) {
     if ranges.is_empty() {
         return;
     }
+    if ranges.len() == 1 {
+        let (to, _, len) = ranges[0];
+        if len != 0 {
+            victory_gpu::remap::memory_remapped(to, len);
+        }
+        return;
+    }
     let mut merged: SmallVec<[(u64, u64); 8]> = SmallVec::new();
     for &(to, _, len) in ranges {
         if len == 0 {
@@ -184,13 +191,14 @@ fn apply_joined_sync(joined: &[(u64, u64, u64)]) -> bool {
 /// address is not page-aligned or a source page is not physical memory (the
 /// pages that are, are mapped all the same, as on Windows).
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
-    if runs_on() && async_on() {
+    let runs = runs_on();
+    if runs && async_on() {
         let mut batch = SmallVec::new();
         batch.push((to, from, len));
         return enqueue_async(batch);
     }
     let (t, f, l) = (to as usize, from as usize, len as usize);
-    let ok = if runs_on() { alias_runs(t, f, l) } else { alias_locked(t, f, l) };
+    let ok = if runs { alias_runs(t, f, l) } else { alias_locked(t, f, l) };
     // Outside the books' lock: the GPU side takes its own.
     victory_gpu::remap::memory_remapped(to, len);
     ok
@@ -218,6 +226,11 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
 /// the sources continue (or both unmap), and the joined source does not reach into the joined
 /// destination (done one after the other, the second would read what the first just mapped).
 pub(in super::super) fn merged(ranges: &[(u64, u64, u64)]) -> AliasBatch {
+    if ranges.len() <= 1 {
+        let mut out = AliasBatch::new();
+        out.extend_from_slice(ranges);
+        return out;
+    }
     let aligned = |r: &(u64, u64, u64)| (r.0 | r.1 | r.2) % PAGE as u64 == 0;
     let mut out: AliasBatch = SmallVec::with_capacity(ranges.len());
     for &r in ranges {

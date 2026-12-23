@@ -83,11 +83,62 @@ fn push_span(spans: &mut Vec<(u64, u64)>, va: u64) {
     }
 }
 
+#[inline]
 fn spans_overlap(spans: &[(u64, u64)], start: u64, len: u64) -> bool {
+    if spans.is_empty() || len == 0 {
+        return false;
+    }
     let Some(end) = start.checked_add(len) else { return false };
-    if len == 0 { return false; }
-    let idx = spans.partition_point(|&(_, hi)| hi <= start);
-    spans.get(idx).is_some_and(|&(lo, _)| lo < end)
+    let (first_lo, first_hi) = spans[0];
+    if end <= first_lo {
+        return false;
+    }
+    if start < first_hi {
+        return true;
+    }
+    let n = spans.len();
+    if n == 1 {
+        return false;
+    }
+    let (last_lo, last_hi) = spans[n - 1];
+    if start >= last_hi {
+        return false;
+    }
+    if end > last_lo {
+        return true;
+    }
+    if n == 2 {
+        return false;
+    }
+    let mid = &spans[1..n - 1];
+    let idx = mid.partition_point(|&(_, hi)| hi <= start);
+    mid.get(idx).is_some_and(|&(lo, _)| lo < end)
+}
+
+#[inline]
+fn span_in(spans: &[(u64, u64)], va: u64) -> Option<(u64, u64)> {
+    if spans.is_empty() {
+        return None;
+    }
+    let (first_lo, first_hi) = spans[0];
+    if va < first_hi {
+        return (va >= first_lo).then_some((first_lo, first_hi));
+    }
+    let n = spans.len();
+    if n == 1 {
+        return None;
+    }
+    let (last_lo, last_hi) = spans[n - 1];
+    if va >= last_lo {
+        return (va < last_hi).then_some((last_lo, last_hi));
+    }
+    if n == 2 {
+        return None;
+    }
+    let mid = &spans[1..n - 1];
+    let idx = mid.partition_point(|&(lo, _)| lo <= va);
+    let &(lo, hi) = idx.checked_sub(1).and_then(|i| mid.get(i))?;
+    if va < hi { Some((lo, hi)) } else { None }
 }
 
 impl TileMap {
@@ -118,30 +169,43 @@ impl TileMap {
 
     /// If `va` starts inside a ready tile span covered by the sparse window, returns the
     /// remaining contiguous byte span `(lo..hi)` from `va` to the end of the coalesced run.
+    #[inline]
     pub fn span_at(&self, va: u64) -> Option<(u64, u64)> {
         let reach = if self.host_spans.is_empty() { &self.spans } else { &self.reach_spans };
-        let idx = reach.partition_point(|&(lo, _)| lo <= va);
-        let &(lo, hi) = idx.checked_sub(1).and_then(|i| reach.get(i))?;
-        if va < hi { Some((lo, hi)) } else { None }
+        span_in(reach, va)
     }
 
     /// Window BDA for `va` when `va` falls inside a ready tile span and the sparse window.
+    #[inline]
     pub fn device_address(&self, va: u64) -> Option<u64> {
-        let _ = self.span_at(va)?;
         let off = va.checked_sub(self.window_origin)?;
-        (off < self.window_size).then(|| self.window_base.wrapping_add(off))
+        if off >= self.window_size {
+            return None;
+        }
+        let _ = self.span_at(va)?;
+        Some(self.window_base.wrapping_add(off))
     }
 
     /// Contiguous readable span length from `va` to the end of the tile run (clamped to window).
+    #[inline]
     pub fn device_room(&self, va: u64) -> Option<u64> {
+        let off = va.checked_sub(self.window_origin)?;
+        if off >= self.window_size {
+            return None;
+        }
         let (_, hi) = self.span_at(va)?;
         let win_end = self.window_origin.saturating_add(self.window_size);
         let end = hi.min(win_end);
-        (va >= self.window_origin && va < end).then_some(end - va)
+        (va < end).then_some(end - va)
     }
 
     /// Single-lookup contiguous tile span `(lo, end, base_device)` covering `[va, va + want)`.
+    #[inline]
     pub fn device_span(&self, va: u64, want: u64) -> Option<(u64, u64, u64)> {
+        let off = va.checked_sub(self.window_origin)?;
+        if off >= self.window_size {
+            return None;
+        }
         let (lo, hi) = self.span_at(va)?;
         let win_end = self.window_origin.saturating_add(self.window_size);
         let start = lo.max(self.window_origin);
@@ -151,34 +215,44 @@ impl TileMap {
     }
 
     /// Whether `[start, end)` overlaps any tile-backed virtual page (ready or pending).
+    #[inline]
     pub fn owns_any(&self, start: u64, len: u64) -> bool {
-        spans_overlap(&self.spans, start, len) || spans_overlap(&self.pending_spans, start, len)
+        spans_overlap(&self.spans, start, len)
+            || (!self.pending_spans.is_empty() && spans_overlap(&self.pending_spans, start, len))
     }
 
     /// Whether `[start, end)` overlaps any ready (uploaded + bound) tile page.
+    #[inline]
     pub fn owns_ready(&self, start: u64, len: u64) -> bool {
         spans_overlap(&self.spans, start, len)
     }
 
     /// Whether `[start, end)` overlaps any `PROT_NONE` tile page.
+    #[inline]
     pub fn owns_prot_none(&self, start: u64, len: u64) -> bool {
         spans_overlap(&self.prot_none_spans, start, len)
     }
 
     /// Clamps readable probe `[start, end)` so it never crosses into a `PROT_NONE` tile page.
     /// `PROT_READ` tiles allow direct CPU reads without trapping and stay readable here.
+    #[inline]
     pub fn readable_end(&self, start: u64, end: u64) -> u64 {
-        if start >= end {
+        if start >= end || self.prot_none_spans.is_empty() {
             return end;
         }
-        let idx = self.prot_none_spans.partition_point(|&(_, hi)| hi <= start);
-        match self.prot_none_spans.get(idx) {
+        let pn = self.prot_none_spans.as_slice();
+        if end <= pn[0].0 || start >= pn[pn.len() - 1].1 {
+            return end;
+        }
+        let idx = pn.partition_point(|&(_, hi)| hi <= start);
+        match pn.get(idx) {
             Some(&(lo, _)) if lo < end => lo.max(start),
             _ => end,
         }
     }
 
     /// Min/max bounds of active `PROT_NONE` tile spans, or `(u64::MAX, 0)` when empty.
+    #[inline]
     pub fn prot_none_bounds(&self) -> (u64, u64) {
         match (self.prot_none_spans.first(), self.prot_none_spans.last()) {
             (Some(&(lo, _)), Some(&(_, hi))) => (lo, hi),
@@ -188,6 +262,7 @@ impl TileMap {
 
     /// Zero-allocation O(log N) lookup of the uncovered sub-interval of `[lo, hi)` containing
     /// `address`, excluding both ready and pending (already mprotected) tile spans.
+    #[inline]
     pub fn gap_for(&self, address: u64, lo: u64, hi: u64) -> Option<(u64, u64)> {
         let (lo, hi) = gap_in_spans(&self.spans, address, lo, hi)?;
         if self.pending_spans.is_empty() {
@@ -651,3 +726,84 @@ mod quarantine;
 #[cfg(test)]
 #[path = "vram_tiles_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+
+    fn naive_overlap(spans: &[(u64, u64)], start: u64, len: u64) -> bool {
+        let Some(end) = start.checked_add(len) else { return false };
+        if len == 0 {
+            return false;
+        }
+        spans.iter().any(|&(lo, hi)| lo < end && start < hi)
+    }
+
+    fn naive_span_in(spans: &[(u64, u64)], va: u64) -> Option<(u64, u64)> {
+        spans.iter().copied().find(|&(lo, hi)| va >= lo && va < hi)
+    }
+
+    fn naive_readable_end(spans: &[(u64, u64)], start: u64, end: u64) -> u64 {
+        if start >= end {
+            return end;
+        }
+        match spans.iter().copied().find(|&(_, hi)| hi > start) {
+            Some((lo, _)) if lo < end => lo.max(start),
+            _ => end,
+        }
+    }
+
+    #[test]
+    fn fast_span_lookups_match_naive_across_sizes_and_edges() {
+        let p = GRANULE;
+        for &count in &[0usize, 1, 2, 3, 5, 16] {
+            let mut spans = Vec::new();
+            let mut base = 0x10_0000_0000u64;
+            for i in 0..count {
+                let len = (1 + (i % 3) as u64) * p;
+                spans.push((base, base + len));
+                base += len + (1 + (i % 2) as u64) * p;
+            }
+            let win_origin = 0x10_0000_0000u64 + p;
+            let win_size = base.saturating_sub(win_origin).saturating_sub(p);
+            let map = TileMap {
+                spans: Arc::new(spans.clone()),
+                pending_spans: empty_spans(),
+                prot_none_spans: Arc::new(spans.clone()),
+                host_spans: empty_spans(),
+                reach_spans: empty_spans(),
+                prot_none_gen: 1,
+                window_base: 0x5e_0000_0000,
+                window_origin: win_origin,
+                window_size: win_size,
+            };
+
+            let mut pts = vec![0u64, 1, p, 0x10_0000_0000 - p, 0x10_0000_0000 - 1, base, base + p, u64::MAX - 1, u64::MAX];
+            for &(lo, hi) in &spans {
+                pts.extend([lo - 1, lo, lo + 1, (lo + hi) / 2, hi - 1, hi, hi + 1]);
+            }
+            let lens = [0u64, 1, 16, p - 1, p, p + 1, 4 * p, 64 * p, u64::MAX];
+            for &s in &pts {
+                assert_eq!(span_in(&spans, s), naive_span_in(&spans, s), "count={count} s={s:#x}");
+                assert_eq!(map.span_at(s), naive_span_in(&spans, s));
+                let naive_room = naive_span_in(&spans, s).and_then(|(_, hi)| {
+                    let win_end = win_origin.saturating_add(win_size);
+                    let end = hi.min(win_end);
+                    (s >= win_origin && s < end).then_some(end - s)
+                });
+                assert_eq!(map.device_room(s), naive_room, "count={count} s={s:#x}");
+                let naive_addr = naive_span_in(&spans, s).and_then(|_| {
+                    let off = s.checked_sub(win_origin)?;
+                    (off < win_size).then(|| 0x5e_0000_0000u64.wrapping_add(off))
+                });
+                assert_eq!(map.device_address(s), naive_addr, "count={count} s={s:#x}");
+                for &l in &lens {
+                    assert_eq!(spans_overlap(&spans, s, l), naive_overlap(&spans, s, l), "count={count} s={s:#x} l={l:#x}");
+                    assert_eq!(map.owns_any(s, l), naive_overlap(&spans, s, l));
+                    let end = s.saturating_add(l);
+                    assert_eq!(map.readable_end(s, end), naive_readable_end(&spans, s, end));
+                }
+            }
+        }
+    }
+}

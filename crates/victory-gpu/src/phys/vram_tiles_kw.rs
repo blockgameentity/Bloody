@@ -23,8 +23,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use super::reglock::{self, Site};
@@ -34,11 +33,23 @@ fn on(var: &str) -> bool {
     std::env::var(var).map_or(true, |v| v.trim() != "0")
 }
 
+#[cold]
+fn init_switch(cell: &AtomicU8, var: &str) -> bool {
+    let val = on(var);
+    cell.store(if val { 2 } else { 1 }, Relaxed);
+    val
+}
+
 macro_rules! switch {
     ($name:ident, $var:literal) => {
+        #[inline]
         pub(super) fn $name() -> bool {
-            static ON: OnceLock<bool> = OnceLock::new();
-            *ON.get_or_init(|| on($var))
+            static ON: AtomicU8 = AtomicU8::new(0);
+            match ON.load(Relaxed) {
+                2 => true,
+                1 => false,
+                _ => init_switch(&ON, $var),
+            }
         }
     };
 }
@@ -108,7 +119,8 @@ pub(super) fn note(count: &AtomicU64, us: &AtomicU64, since: Instant) {
 
 // ---- the per-thread memo and the batched call counters ------------------------------------------------------------------------
 
-const MEMO_WAYS: usize = 256;
+const MEMO_WAYS: usize = 1024;
+const PAGE_MEMO_WAYS: usize = 1024;
 
 #[derive(Clone, Copy, Default)]
 struct Slot {
@@ -117,15 +129,46 @@ struct Slot {
     generation: u64,
 }
 
+#[derive(Clone, Copy, Default)]
+struct PageSlot {
+    page: u64,
+    generation: u64,
+}
+
 thread_local! {
-    static MEMO: RefCell<[Slot; MEMO_WAYS]> = const { RefCell::new([Slot { start: 0, len: 0, generation: 0 }; MEMO_WAYS]) };
+    static MEMO: [Cell<Slot>; MEMO_WAYS] = const { [const { Cell::new(Slot { start: 0, len: 0, generation: 0 }) }; MEMO_WAYS] };
+    static PAGE_MEMO: [Cell<PageSlot>; PAGE_MEMO_WAYS] = const { [const { Cell::new(PageSlot { page: 0, generation: u64::MAX }) }; PAGE_MEMO_WAYS] };
     static BATCH: Cell<[u32; 3]> = const { Cell::new([0; 3]) };
 }
 
 #[inline]
 fn way(start: u64, len: u64) -> usize {
     let h = (start >> 6).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ len.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
-    (h >> 56) as usize % MEMO_WAYS
+    (h >> 54) as usize & (MEMO_WAYS - 1)
+}
+
+#[inline]
+fn page_way(page: u64) -> usize {
+    ((page >> 16).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize & (PAGE_MEMO_WAYS - 1)
+}
+
+/// Whether this thread saw every byte of the 64 KiB page `page` whole at tile-map generation `generation`
+/// (either completely untiled or completely inside one ready tile span within the sparse window).
+#[inline]
+pub(super) fn page_memo_hit(page: u64, generation: u64) -> bool {
+    generation & 1 == 0
+        && PAGE_MEMO.with(|m| {
+            let s = m[page_way(page)].get();
+            s.generation == generation && s.page == page
+        })
+}
+
+/// Remembers a 64 KiB page found whole at even `generation`.
+#[inline]
+pub(super) fn page_memo_put(page: u64, generation: u64) {
+    if generation & 1 == 0 {
+        PAGE_MEMO.with(|m| m[page_way(page)].set(PageSlot { page, generation }));
+    }
 }
 
 /// Whether this thread saw `[start, start + len)` whole at tile-map generation `generation` (the generation moves with every
@@ -134,7 +177,7 @@ fn way(start: u64, len: u64) -> usize {
 pub(super) fn memo_hit(start: u64, len: u64, generation: u64) -> bool {
     generation & 1 == 0
         && MEMO.with(|m| {
-            let s = m.borrow()[way(start, len)];
+            let s = m[way(start, len)].get();
             s.generation == generation && s.start == start && s.len == len && s.len != 0
         })
 }
@@ -143,7 +186,7 @@ pub(super) fn memo_hit(start: u64, len: u64, generation: u64) -> bool {
 #[inline]
 pub(super) fn memo_put(start: u64, len: u64, generation: u64) {
     if generation & 1 == 0 && len != 0 {
-        MEMO.with(|m| m.borrow_mut()[way(start, len)] = Slot { start, len, generation });
+        MEMO.with(|m| m[way(start, len)].set(Slot { start, len, generation }));
     }
 }
 

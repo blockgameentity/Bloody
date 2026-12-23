@@ -137,12 +137,24 @@ pub extern "win64" fn XMemAllocatePhysicalPages(
 }
 
 #[cfg(target_os = "linux")]
+#[inline]
 fn memfd_punch_enabled() -> bool {
     // Opt-in only (`VICTORY_MEMFD_PUNCH=1`): Xbox `XMemFreePhysicalPages` can
     // be called while virtual aliases (`0xf3_XXXX_XXXX`) still map the pages;
     // punching holes in the shared memfd zeroes live title pointers (`world-rel-33..38`).
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMFD_PUNCH").is_some_and(|v| v == "1"))
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init(cell: &AtomicU8) -> bool {
+        let on = std::env::var_os("VICTORY_MEMFD_PUNCH").is_some_and(|v| v == "1");
+        cell.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init(&ON),
+    }
 }
 
 /// O6: Reclaims freed 64 KiB pages inside still-live `memfd` backings by
@@ -210,7 +222,7 @@ pub unsafe extern "win64" fn XMemMapPhysicalPages(
         map_contiguous_runs(address as usize, &single);
         return address;
     }
-    let slices: Vec<Option<PageSlice>> = {
+    let slices: smallvec::SmallVec<[Option<PageSlice>; 8]> = {
         let t = table().read();
         numbers.iter().map(|&num| t.get(num).cloned()).collect()
     };
@@ -221,9 +233,21 @@ pub unsafe extern "win64" fn XMemMapPhysicalPages(
 
 /// `VICTORY_XMEM_SCATTER_RUNS` (on; `=0` = one `mmap` per page, the old way): the unmap form of
 /// `XMemMapPhysicalPagesScatter` is applied to whole runs of consecutive addresses.
+#[inline]
 fn runs_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("VICTORY_XMEM_SCATTER_RUNS").is_ok_and(|v| v.trim() == "0"))
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init(cell: &AtomicU8) -> bool {
+        let on = !std::env::var("VICTORY_XMEM_SCATTER_RUNS").is_ok_and(|v| v.trim() == "0");
+        cell.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init(&ON),
+    }
 }
 
 /// The non-null `addrs` as `(start, length)` runs of consecutive pages, in call order (`merge` off:
@@ -267,7 +291,7 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
         return 1;
     }
     let numbers = unsafe { std::slice::from_raw_parts(pages, n) };
-    let slices: Vec<Option<PageSlice>> = {
+    let slices: smallvec::SmallVec<[Option<PageSlice>; 8]> = {
         let t = table().read();
         numbers.iter().map(|&num| t.get(num).cloned()).collect()
     };
@@ -289,7 +313,7 @@ pub(super) fn map_scattered(addrs: &[*mut c_void], slices: &[Option<PageSlice>])
     let runs = super::map_runs::scatter_runs(addrs, slices, order.as_deref());
     super::map_runs::note_scatter(addrs, slices, order.as_deref(), &runs);
     // Entries whose map was skipped (the range showed that page already): not recorded again.
-    let mut unchanged: Vec<bool> = Vec::new();
+    let mut unchanged: smallvec::SmallVec<[bool; 16]> = smallvec::SmallVec::new();
     for r in &runs {
         let at = |j: usize| order.as_ref().map_or(r.pos + j, |o| o[r.pos + j]);
         let base = addrs[at(0)] as usize;
@@ -501,17 +525,19 @@ fn note_map(what: &'static str, address: usize, numbers: &[usize], slices: &[Opt
     use std::sync::atomic::{AtomicU64, Ordering};
     static CALLS: AtomicU64 = AtomicU64::new(0);
     let n = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
-    let unknown = slices.iter().filter(|s| s.is_none()).count();
-    if n <= 24 || n.is_power_of_two() || unknown > 0 && n <= 200 {
-        tracing::info!(
-            what,
-            calls = n,
-            address = format_args!("{address:#x}"),
-            pages = numbers.len(),
-            unknown,
-            first = format_args!("{:#x?}", &numbers[..numbers.len().min(3)]),
-            "physical pages mapped"
-        );
+    if n <= 200 || n.is_power_of_two() {
+        let unknown = slices.iter().filter(|s| s.is_none()).count();
+        if n <= 24 || n.is_power_of_two() || unknown > 0 {
+            tracing::info!(
+                what,
+                calls = n,
+                address = format_args!("{address:#x}"),
+                pages = numbers.len(),
+                unknown,
+                first = format_args!("{:#x?}", &numbers[..numbers.len().min(3)]),
+                "physical pages mapped"
+            );
+        }
     }
 }
 
