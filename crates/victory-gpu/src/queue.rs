@@ -320,13 +320,36 @@ fn note_plane_color_space(parameters: *const Plane, planes: u32) {
 /// `VICTORY_SLICE_TRACE` is set (read once: it is asked twice a submission, and an environment lookup takes the
 /// process's environment lock and walks every variable).
 fn slice_trace() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SLICE_TRACE").is_some())
+    use std::sync::atomic::AtomicU8;
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_SLICE_TRACE").is_some();
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+fn skin_alloc_on() -> bool {
+    use std::sync::atomic::AtomicU8;
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var("VICTORY_SKIN_ALLOC")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "overlap"));
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 fn measure_offsets(streams: &[victory_vulkan::stream::Stream], now: u32) {
     use victory_vulkan::stream::{Command, handles};
-    use std::sync::atomic::{AtomicU64, Ordering};
     if !slice_trace() {
         return;
     }
@@ -344,20 +367,15 @@ fn measure_offsets(streams: &[victory_vulkan::stream::Stream], now: u32) {
     let mut draws_without_pass = 0usize;
     let mut lists_without_pass = 0usize;
     for stream in streams {
-        let opens = stream.commands().iter().any(|c| {
-            c.name() == "begin_target" || c.name() == "begin_rendering"
-        });
-        if !opens {
-            lists_without_pass += 1;
-            draws_without_pass += stream
-                .commands()
-                .iter()
-                .filter(|c| matches!(c, Command::Draw { .. } | Command::DrawIndexed { .. }))
-                .count();
-        }
+        let mut opens = false;
+        let mut stream_draws = 0usize;
         for command in stream.commands() {
             match command {
-                Command::Draw { .. } | Command::DrawIndexed { .. } => draws += 1,
+                Command::BeginTarget { .. } | Command::BeginRendering { .. } => opens = true,
+                Command::Draw { .. } | Command::DrawIndexed { .. } => {
+                    draws += 1;
+                    stream_draws += 1;
+                }
                 Command::BindDescriptorSets { point, dynamic_offsets, .. } if *point == graphics => {
                     match dynamic_offsets.first() {
                         Some(at) if *at == now => current += 1,
@@ -379,6 +397,10 @@ fn measure_offsets(streams: &[victory_vulkan::stream::Stream], now: u32) {
                 }
                 _ => {}
             }
+        }
+        if !opens {
+            lists_without_pass += 1;
+            draws_without_pass += stream_draws;
         }
     }
     ages.sort_unstable();
@@ -474,7 +496,7 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     // between its `Reset` and now. A list that set none has none (D3D12: a
     // fresh list has no pipeline): its draws are refused at recording and
     // counted (`inject::edges`), never run under another list's pipeline.
-    let nulls: Vec<Vec<std::sync::Arc<crate::pipeline::draw_state::State>>> = lists
+    let nulls: smallvec::SmallVec<[Vec<std::sync::Arc<crate::pipeline::draw_state::State>>; 8]> = lists
         .iter()
         .map(|&list| crate::pipeline::draw_state::take_null_binds(list))
         .collect();
@@ -514,7 +536,12 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
         crate::value_hold::submit(shared, s);
         return;
     }
-    let pending = crate::queue_issue::Pending { streams, queue_kind, lists: lists.len(), slices, enter_us, between_us, planned_us: enter_us.map_or(0, |_| crate::queue_timeline::unix_us()), writes: Vec::new(), skin: lists.iter().flat_map(|&l| crate::skin_order::take(l)).collect(), tile_writes: crate::phys::vram_tiles_wait::of_lists(lists.iter().map(|&l| l as usize)), stamp_ticket: if join_late { stamp_ticket } else { 0 } };
+    let skin = if skin_alloc_on() {
+        lists.iter().flat_map(|&l| crate::skin_order::take(l)).collect()
+    } else {
+        Vec::new()
+    };
+    let pending = crate::queue_issue::Pending { streams, queue_kind, lists: lists.len(), slices, enter_us, between_us, planned_us: enter_us.map_or(0, |_| crate::queue_timeline::unix_us()), writes: Vec::new(), skin, tile_writes: crate::phys::vram_tiles_wait::of_lists(lists.iter().map(|&l| l as usize)), stamp_ticket: if join_late { stamp_ticket } else { 0 } };
     drop(plan_span);
     // Issued now, or held behind a `Wait` whose `Signal` has not come
     // (`crate::record::xqueue`): then the release worker issues it, in order.

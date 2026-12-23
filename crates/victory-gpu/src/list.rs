@@ -1517,15 +1517,36 @@ pub(crate) fn vulkan(this: This) -> Option<parking_lot::MutexGuard<'static, crat
 /// never emptied. A stream is a `Vec` of small commands, so the copy is one
 /// allocation per list per frame.
 pub(crate) fn vulkan_stream(this: This) -> Option<victory_vulkan::stream::Stream> {
-    vulkan(this).map(|list| list.stream().clone())
+    vulkan(this).map(|list| {
+        let src = list.stream();
+        if src.is_empty() {
+            victory_vulkan::stream::Stream::new()
+        } else {
+            src.clone()
+        }
+    })
 }
 
 /// The streams of `lists`, in the order the queue must run them, which is
 /// what [`crate::record::Recorder::execute_streams`] submits.
 pub(crate) fn vulkan_streams(lists: &[This]) -> Option<Vec<victory_vulkan::stream::Stream>> {
+    if lists.iter().any(|l| l.is_null()) {
+        return None;
+    }
     let mut streams = Vec::with_capacity(lists.len());
-    for &list in lists {
-        streams.push(vulkan_stream(list)?);
+    for &this in lists {
+        // SAFETY: verified non-null above; caller holds the lists for this submission.
+        let list = unsafe { &*this.cast::<List>() };
+        if let Some(queue) = list.defer.get() {
+            queue.drain();
+        }
+        let guard = list.vulkan.lock();
+        let src = guard.stream();
+        streams.push(if src.is_empty() {
+            victory_vulkan::stream::Stream::new()
+        } else {
+            src.clone()
+        });
     }
     Some(streams)
 }

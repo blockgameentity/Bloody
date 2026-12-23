@@ -1,6 +1,7 @@
 //! Pipeline preparation can wait on compilation. Keep these workers separate
 //! from Vulkan recording, which runs under the recorder lock.
 //! Snapshot title objects on the caller. Only owned recordings enter Rayon.
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::object::This;
@@ -9,7 +10,21 @@ use crate::pipeline::{
     inject,
 };
 use rayon::prelude::*;
+use smallvec::SmallVec;
 use victory_vulkan::stream::Stream;
+
+fn parallel_prep_enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_PARALLEL_PREP").is_some_and(|v| v == "1");
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
 
 fn workers() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
@@ -28,42 +43,53 @@ fn workers() -> Option<&'static rayon::ThreadPool> {
     .as_ref()
 }
 
-fn one(stream: Stream, own: Draw, nulls: Vec<Arc<State>>) -> Stream {
+fn one(stream: Stream, own: Draw, nulls: &[Arc<State>]) -> Stream {
     if own.bind.is_none() {
         inject::edges::list_without_pipeline(&stream);
-        if nulls.is_empty() {
-            return stream;
-        }
+        return stream;
     }
-    inject::passes(stream, &own, &nulls)
+    inject::passes(stream, &own, nulls)
 }
 
 pub(super) fn inject(
-    streams: Vec<Stream>,
+    mut streams: Vec<Stream>,
     lists: &[This],
-    nulls: Vec<Vec<Arc<State>>>,
+    nulls: SmallVec<[Vec<Arc<State>>; 8]>,
 ) -> Vec<Stream> {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("VICTORY_PARALLEL_PREP").is_some_and(|v| v == "1"))
+    if parallel_prep_enabled()
         && crate::record::parallel::worthwhile(streams.iter().map(Stream::len))
         && let Some(pool) = workers()
     {
-        let draws: Vec<_> = lists.iter().copied().map(draw_state::snapshot).collect();
-        return pool.install(move || parallel(streams, draws, nulls));
+        let draws: Vec<_> = lists
+            .iter()
+            .zip(&streams)
+            .zip(&nulls)
+            .map(|((&list, stream), nulls)| {
+                if stream.is_empty() && nulls.is_empty() {
+                    Draw::default()
+                } else {
+                    draw_state::snapshot(list)
+                }
+            })
+            .collect();
+        let nulls_vec = nulls.into_vec();
+        return pool.install(move || parallel(streams, draws, nulls_vec));
+    }
+    for ((stream, &list), nulls) in streams.iter_mut().zip(lists).zip(&nulls) {
+        if stream.is_empty() && nulls.is_empty() {
+            continue;
+        }
+        let taken = std::mem::take(stream);
+        *stream = one(taken, draw_state::snapshot(list), nulls);
     }
     streams
-        .into_iter()
-        .zip(lists)
-        .zip(nulls)
-        .map(|((stream, &list), nulls)| one(stream, draw_state::snapshot(list), nulls))
-        .collect()
 }
 
 fn parallel(streams: Vec<Stream>, draws: Vec<Draw>, nulls: Vec<Vec<Arc<State>>>) -> Vec<Stream> {
     // All three producers are indexed, so collect preserves submission order.
     (streams, draws, nulls)
         .into_par_iter()
-        .map(|(stream, draw, nulls)| one(stream, draw, nulls))
+        .map(|(stream, draw, nulls)| one(stream, draw, &nulls))
         .collect()
 }
 
@@ -89,5 +115,21 @@ mod tests {
                 matches!(stream.commands(), [Command::Dispatch { x, .. }] if *x == i as u32 + 1)
             );
         }
+    }
+
+    #[test]
+    fn serial_inject_mutates_in_place_and_skips_empty_lists() {
+        let _serial = crate::test_serial::lock();
+        let empty = Stream::new();
+        let cmd_stream = Stream::from_commands(vec![Command::Dispatch { x: 7, y: 1, z: 1 }]);
+        let streams = vec![empty, cmd_stream];
+        let ptr_before = streams.as_ptr();
+        let lists = [std::ptr::null(), std::ptr::null()];
+        let nulls: SmallVec<[Vec<Arc<State>>; 8]> = smallvec::smallvec![Vec::new(), Vec::new()];
+        let out = inject(streams, &lists, nulls);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out.as_ptr(), ptr_before, "serial path reuses outer Vec<Stream>");
+        assert!(out[0].is_empty());
+        assert!(matches!(out[1].commands(), [Command::Dispatch { x: 7, y: 1, z: 1 }]));
     }
 }
