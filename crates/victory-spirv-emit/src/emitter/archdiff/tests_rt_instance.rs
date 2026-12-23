@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use victory_vulkan::accel_passes::{INSTANCES, Instance, patch_instance, transform_usable};
+use victory_vulkan::accel_passes::{INSTANCES, Instance, InstanceStats, MISSED_KEPT, STATS_WORDS, patch_instance, transform_usable};
 
 use crate::emitter::sim::{Val, group, mem::Hooks};
 
@@ -21,6 +21,7 @@ use super::{fake, native, tests_bvh_builder};
 const SRC: u64 = 0x10_0000;
 const DST: u64 = 0x20_0000;
 const TABLE: u64 = 0x30_0000;
+const STATS: u64 = 0x38_0000;
 
 type Record = [u8; 64];
 
@@ -58,7 +59,7 @@ impl Hooks for Pass {
     fn store(&mut self, address: u64, bytes: u32, value: u64) {
         for k in 0..u64::from(bytes) {
             let at = self.bytes.get_mut(&(address + k)).unwrap_or_else(|| panic!("a store outside at {:#x}", address + k));
-            assert!(address >= DST, "a store to an input at {address:#x}");
+            assert!((DST..TABLE).contains(&address) || address >= STATS, "a store to an input at {address:#x}");
             *at = (value >> (8 * k)) as u8;
         }
     }
@@ -70,13 +71,41 @@ impl Hooks for Pass {
     }
 }
 
+/// The pass alone, its counts checked against the rule's on the way.
+fn pass(records: &[Record], table: &[(u64, u64)]) -> Vec<Record> {
+    let (out, stats) = run(records, table);
+    check_stats(&stats, records, &rule(records, table));
+    out
+}
+
+/// The counts the rule gives, and missed addresses of as many distinct keys as
+/// the block has room for (the key is bits 8..40 of the address).
+fn check_stats(stats: &InstanceStats, records: &[Record], rule: &[(Record, Instance)]) {
+    let of = |what: Instance| rule.iter().filter(|r| r.1 == what).count() as u32;
+    assert_eq!(
+        [stats.resolved, stats.missed, stats.degenerate, stats.empty],
+        [of(Instance::Resolved), of(Instance::Missed), of(Instance::Degenerate), of(Instance::Empty)]
+    );
+    let title = |r: &Record| u64::from(word(r, 14)) | u64::from(word(r, 15)) << 32;
+    let key = |t: u64| match (t >> 8) as u32 {
+        0 => u32::MAX,
+        k => k,
+    };
+    let missed: Vec<u64> = records.iter().zip(rule).filter(|p| p.1.1 == Instance::Missed).map(|p| title(p.0)).collect();
+    let keys: std::collections::BTreeSet<u32> = missed.iter().map(|&t| key(t)).collect();
+    let kept: std::collections::BTreeSet<u32> = stats.addresses.iter().map(|&t| key(t)).collect();
+    assert_eq!((stats.addresses.len(), kept.len()), (keys.len().min(MISSED_KEPT), keys.len().min(MISSED_KEPT)));
+    assert!(stats.addresses.iter().all(|t| missed.contains(t)), "{:x?}", stats.addresses);
+}
+
 /// The pass over `records` with `table` (sorted by title): every group the
 /// host dispatches, the destination exactly `records.len() * 64` bytes.
-fn pass(records: &[Record], table: &[(u64, u64)]) -> Vec<Record> {
+fn run(records: &[Record], table: &[(u64, u64)]) -> (Vec<Record>, InstanceStats) {
     let mut bytes = BTreeMap::new();
     let mut put = |at: u64, data: &[u8]| bytes.extend(data.iter().enumerate().map(|(k, &b)| (at + k as u64, b)));
     put(SRC, records.as_flattened());
     put(DST, &vec![0xcd; records.len() * 64]);
+    put(STATS, &[0; 4 * STATS_WORDS]);
     for (i, &(title, host)) in table.iter().enumerate() {
         put(TABLE + 16 * i as u64, &title.to_le_bytes());
         put(TABLE + 16 * i as u64 + 8, &host.to_le_bytes());
@@ -84,7 +113,7 @@ fn pass(records: &[Record], table: &[(u64, u64)]) -> Vec<Record> {
     let at = |a: u64| Val::Phys(a);
     let table_address = if table.is_empty() { 0 } else { TABLE };
     let count = records.len() as u32;
-    let push = Val::Comp(vec![at(SRC), at(DST), at(table_address), Val::Int(count), Val::Int(table.len() as u32)]);
+    let push = Val::Comp(vec![at(SRC), at(DST), at(table_address), Val::Int(count), Val::Int(table.len() as u32), at(STATS)]);
     let mut memory = Pass { bytes, push };
     let module: Vec<u8> = INSTANCES.words.iter().flat_map(|w| w.to_le_bytes()).collect();
     for g in 0..count.div_ceil(64) {
@@ -92,7 +121,9 @@ fn pass(records: &[Record], table: &[(u64, u64)]) -> Vec<Record> {
         let done = group::run_group(&module, &invocations, 32, 1, &mut memory);
         assert!(done.notes.is_empty(), "{:?}", done.notes);
     }
-    (0..records.len()).map(|i| std::array::from_fn(|k| memory.bytes[&(DST + 64 * i as u64 + k as u64)])).collect()
+    let out = (0..records.len()).map(|i| std::array::from_fn(|k| memory.bytes[&(DST + 64 * i as u64 + k as u64)])).collect();
+    let words = std::array::from_fn(|i| u32::from_le_bytes(std::array::from_fn(|k| memory.bytes[&(STATS + 4 * i as u64 + k as u64)])));
+    (out, InstanceStats::parse(&words, count).expect("the pass wrote its count"))
 }
 
 /// The CPU rule on every record.
@@ -170,6 +201,17 @@ fn the_pass_writes_its_count_and_no_more() {
             .collect();
         let want: Vec<Record> = rule(&records, &table).into_iter().map(|r| r.0).collect();
         assert_eq!(pass(&records, &table), want, "count {count}");
+    }
+}
+
+#[test]
+fn the_pass_keeps_eight_distinct_missed_addresses() {
+    for distinct in [1u64, 8, 9, 40] {
+        let records: Vec<Record> = (0..200).map(|i| record(PLACED, 0, 0, 0x7_0000_0000 + 0x100 * (i % distinct))).collect();
+        let stats = run(&records, &[]).1;
+        assert_eq!((stats.resolved, stats.missed), (0, 200));
+        assert_eq!(pass(&records, &[]).len(), 200);
+        assert_eq!(stats.addresses.len(), distinct.min(8) as usize);
     }
 }
 

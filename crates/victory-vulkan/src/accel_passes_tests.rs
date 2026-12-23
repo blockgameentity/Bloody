@@ -54,10 +54,10 @@ fn the_words_are_the_sources() {
 }
 
 #[test]
-fn push_constants_are_32_bytes_in_the_glsl_order() {
+fn push_constants_are_in_the_glsl_order() {
     use std::mem::offset_of;
     for pass in ALL {
-        assert_eq!(pass.push_bytes, 32, "{}", pass.name);
+        assert_eq!(pass.push_bytes, if pass.name == "instances" { 40 } else { 32 }, "{}", pass.name);
     }
     assert_eq!(
         [offset_of!(PackedIndexArgs, src), offset_of!(PackedIndexArgs, dst), offset_of!(PackedIndexArgs, bytes)],
@@ -66,11 +66,12 @@ fn push_constants_are_32_bytes_in_the_glsl_order() {
     assert_eq!([offset_of!(PackedIndexArgs, vertices), offset_of!(PackedIndexArgs, swap)], [24, 28]);
     assert_eq!([offset_of!(QuantisedArgs, dst), offset_of!(QuantisedArgs, vertices)], [16, 24]);
     assert_eq!([offset_of!(InstancesArgs, table), offset_of!(InstancesArgs, entries)], [16, 28]);
+    assert_eq!(offset_of!(InstancesArgs, stats), 32);
     // The GLSL blocks declare the same members in the same order.
     for (pass, members) in [
         (PACKED_INDEX, &["src", "dst", "bytes", "triangles", "vertices", "swap"][..]),
         (QUANTISED, &["header", "src", "dst", "vertices", "stride"][..]),
-        (INSTANCES, &["src", "dst", "table", "count", "entries"][..]),
+        (INSTANCES, &["src", "dst", "table", "count", "entries", "stats"][..]),
     ] {
         let block = pass.source.split("uniform Args {").nth(1).and_then(|s| s.split("} a;").next()).unwrap();
         let names: Vec<&str> = block

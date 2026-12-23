@@ -4,7 +4,7 @@
 mod grt_walk;
 use super::{Gate, glsl, opted_in, say};
 use crate::accel::{self, AccelCommand, Build, Geometry};
-use crate::accel_passes::{Decode, Decoders, InstancesArgs, PackedIndexArgs, QuantisedArgs};
+use crate::accel_passes::{Decode, Decoders, InstancesArgs, PackedIndexArgs, QuantisedArgs, STATS_WORDS};
 use ash::vk;
 
 const QUERY: &str = r#"#version 460
@@ -169,6 +169,7 @@ fn grt_decode_build_trace() {
     let lo = blas.address as u32;
     let hi = (blas.address >> 32) as u32;
     write(448, &[0x1000, 1, lo, hi]);
+    write(3072, &[0; STATS_WORDS]);
     let decoders = Decoders::new(&d).unwrap();
     let pool = d.pool().unwrap();
     let mut decode = pool.buffer().unwrap();
@@ -195,6 +196,7 @@ fn grt_decode_build_trace() {
             table: a + 448,
             count: 2,
             entries: 1,
+            stats: a + 3072,
         }),
     ];
     // SAFETY: disjoint ranges of the live mapping. Retire this batch
@@ -212,6 +214,8 @@ fn grt_decode_build_trace() {
     assert_eq!(read(512, 12), read(320, 12));
     assert_eq!(read(560, 4), [0xff000007, 0, lo, hi]);
     assert_eq!(read(624, 4), [7, 0, 0, 0]);
+    // Two records, one of them missed.
+    assert_eq!(read(3072, 4), [2, 1, 0, 0]);
     let mut cb = pool.buffer().unwrap();
     cb.begin().unwrap();
     for (top, dst, geometry, count) in [

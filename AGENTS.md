@@ -1147,7 +1147,14 @@ revision `05898cf` and `03030e1`.)
   2. `scripts/load --warm rt-host VICTORY_RAYTRACING=on VICTORY_HOST_RT=1`
   3. `scripts/load --warm rt-query VICTORY_RAYTRACING=on VICTORY_HOST_RT=1 VICTORY_BVH_RAY_QUERY=1 -- --dump-at 60,90`
 - Must be 0 in `counters-*.json`: `dxr.over_budget`, `dxr.alloc_failed`, `dxr.unpublished`, `dxr.views_no_cell`,
-  `dxr.views_async_compute`. Never add `VICTORY_BVH_BUILDER=1`.
+  `dxr.views_async_compute`, `dxr.instance_tally_bad`. Never add `VICTORY_BVH_BUILDER=1`.
+- **Is the scene complete?** `report.txt` `dxr` line (`report.json` `dxr`; below the blocker): `dxr  N instances/frame: R resolved,
+  M missed, D degenerate, E empty (F frames, Br of B top levels read) | refused n | MUST BE 0: dxr.x=n`. Averages over the
+  frames that had a top level read back; counted by the host instance pass and read when its submission retired (the last
+  submissions of a run are not read). A complete scene has 0 missed. `run-*.log` names up to 32 missed addresses once each:
+  `dxr: missed instance, no bottom level at 0x...: never built | refused: ... | over budget | released: ...`. `degenerate` = a
+  transform with no inverse (made inactive), `empty` = address 0, `refused` = structures not made (a 0-instance top level
+  counts there). No line = no `dxr.*` counters (host RT off).
 
 ## Commits and README Status
 

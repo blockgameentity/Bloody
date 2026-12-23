@@ -1,6 +1,7 @@
 //! Translate only complete input spans. A short import cannot safely back a
 //! Vulkan build, even if its first byte has a plausible device address.
 use super::storage::{Kind, Pool, Range};
+use super::tally::{self, Tally};
 use super::{BuildPlan, Geometry, GeometryPlan, Job};
 use crate::dxr_vk::{IndexSource, VertexSource};
 use ash::vk;
@@ -70,6 +71,8 @@ pub(super) struct Inputs<'a> {
     pub pool: &'a mut Pool,
     pub resources: &'a mut Resources,
     pub decode: Vec<Decode>,
+    /// The instance pass's counts, for a top level.
+    pub tally: Option<Arc<Tally<Range>>>,
 }
 
 impl Inputs<'_> {
@@ -77,11 +80,15 @@ impl Inputs<'_> {
         let size = u64::from(plan.instances) * 64;
         let src = self.resources.resolve(plan.instance_descs, size, 16)?;
         let dst = self.resources.reserve(self.pool, self.device, size, 16)?;
+        let block = self.pool.take(self.device, Kind::Upload, tally::BYTES as u64, 16)?;
+        let stats = block.address();
+        self.tally = Some(Arc::new(Tally::new(block, plan.instances, crate::frame::current())?));
         self.decode.push(Decode::Instances(InstancesArgs {
             src,
             dst,
             table,
             count: plan.instances,
+            stats,
             entries,
         }));
         Some(vec![Geometry::Instances {

@@ -73,7 +73,7 @@ pub(super) fn replace<T>(objects: &mut BTreeMap<u64, Arc<T>>, changes: BTreeMap<
 }
 
 /// The flights of submissions the card has passed (`done` is its timeline).
-pub(super) fn due<F>(flights: &mut VecDeque<(u64, F)>, done: u64) -> Vec<F> {
+pub(in crate::dxr_record) fn due<F>(flights: &mut VecDeque<(u64, F)>, done: u64) -> Vec<F> {
     let mut gone = Vec::new();
     while flights.front().is_some_and(|(value, _)| *value <= done) {
         gone.extend(flights.pop_front().map(|(_, flight)| flight));

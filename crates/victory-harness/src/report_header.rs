@@ -193,6 +193,9 @@ impl Report {
         if let Some(blocker) = &self.blocker {
             lines.extend(blocker.lines());
         }
+        if let Some(dxr) = self.counters.as_ref().and_then(crate::report_dxr::Dxr::from) {
+            lines.push(dxr.line());
+        }
         // Always present: "hazards: none" is an answer.
         match &self.hazards {
             Some(h) => lines.extend(h.lines()),

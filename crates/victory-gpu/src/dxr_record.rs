@@ -15,6 +15,7 @@
 mod cells;
 mod inputs;
 mod storage;
+mod tally;
 pub(crate) mod submit;
 
 use std::collections::BTreeMap;
@@ -234,6 +235,11 @@ impl Store {
     }
 }
 
+/// Why the call for a structure at `title` asks for none (`tally`).
+pub(crate) fn refused(title: u64, why: impl Into<String>) {
+    tally::REASONS.lock().refused(title, why);
+}
+
 /// Snapshot transforms at the call. Geometry and instance data stay on
 /// the GPU and are resolved when the list is actually issued.
 pub(crate) fn builds(list: usize, jobs: Vec<(u64, Option<Job>)>, elements: &[Element]) {
@@ -252,7 +258,11 @@ pub(crate) fn builds(list: usize, jobs: Vec<(u64, Option<Job>)>, elements: &[Ele
         let size = victory_vulkan::accel::build_sizes(shared.device(), job.plan.top,
             job.plan.flags, &geometry, &counts);
         sizes.insert(dest, size.map_or(0, |s| s.result));
-        requests.push((dest, size.and_then(|s| inputs::Request::capture(job, s))));
+        let request = size.and_then(|s| inputs::Request::capture(job, s));
+        if request.is_none() {
+            refused(dest, if size.is_none() { "the driver gave no build size" } else { "its transforms could not be read" });
+        }
+        requests.push((dest, request));
     }
     if !requests.is_empty() {
         submit::Pending::Builds(requests).enqueue(list);
