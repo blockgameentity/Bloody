@@ -198,24 +198,18 @@ pub(super) fn commit_slice(start: u64, count: u32, step: u64, results: &[Stamped
     }
 }
 
-/// Fast-path re-stamp for a retired/demoted buffer descriptor in the bindless heap.
-/// Returns `true` when the slot was handled (re-stamped or already overwritten/empty), or `false`
-/// when it is non-buffer (e.g. a placed texture) or needs full `heap-publish` retry.
-/// Never touches `PUBLISH`, `HEAP`, texture creation, detiling, or GPU waits.
-pub(super) fn restamp_buffer_slot(slot_addr: u64, heap_index: Option<usize>) -> bool {
+/// The buffer a heap record views: its view, title address, bytes and stride. `Err(true)`: the slot holds no view (nothing to
+/// stamp), `Err(false)`: one that is no buffer, or whose buffer is not known here (the publish's).
+fn buffer_of_slot(slot_addr: u64) -> Result<([u32; 3], crate::descriptor::View, u64, u32, u32), bool> {
     use crate::descriptor::View;
-    let Some(words) = crate::descriptor::record_at(slot_addr) else {
-        return true;
-    };
-    let Some(view) = crate::descriptor::view_of_record(words) else {
-        return true;
-    };
-    let (target_host, mut byte_size, buf_stride) = match view {
+    let words = crate::descriptor::record_at(slot_addr).ok_or(true)?;
+    let view = crate::descriptor::view_of_record(words).ok_or(true)?;
+    let (target, bytes, stride) = match view {
         View::Constant(buf, size) => (buf, size, crate::list::stamp_view::cbv_stride()),
         View::Placed(unordered, res_words, desc) if res_words[0] == 1 => {
             let buf = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
             if buf == 0 {
-                return false;
+                return Err(false);
             }
             let total_sz = u64::from(crate::resource::ResourceDesc::from_words(res_words).buffer_byte_size());
             if desc[1] == 1 {
@@ -225,31 +219,48 @@ pub(super) fn restamp_buffer_slot(slot_addr: u64, heap_index: Option<usize>) -> 
                 (buf, total_sz as u32, 0)
             }
         }
-        View::Shader(res, desc) => match crate::resource::buffer_bytes(res as crate::list::This) {
-            Some((ptr, sz)) => match desc {
-                Some(d) => {
-                    let (off, vsz, stride) = crate::list::stamp_view::buffer_view_window(false, &d, sz);
-                    ((ptr as u64).wrapping_add(off), vsz, stride)
-                }
-                None => (ptr as u64, sz.min(u64::from(u32::MAX)) as u32, 0),
-            },
-            None => return false,
-        },
-        View::Unordered(res, _, desc) => match crate::resource::buffer_bytes(res as crate::list::This) {
-            Some((ptr, sz)) => match desc {
-                Some(d) => {
-                    let (off, vsz, stride) = crate::list::stamp_view::buffer_view_window(true, &d, sz);
-                    ((ptr as u64).wrapping_add(off), vsz, stride)
-                }
-                None => (ptr as u64, sz.min(u64::from(u32::MAX)) as u32, 0),
-            },
-            None => return false,
-        },
-        _ => return false,
+        View::Shader(res, desc) => resource_window(res, desc.as_ref(), false).ok_or(false)?,
+        View::Unordered(res, _, desc) => resource_window(res, desc.as_ref(), true).ok_or(false)?,
+        _ => return Err(false),
     };
-    if target_host < 0x10000 {
-        return false;
+    if target < 0x10000 {
+        return Err(false);
     }
+    Ok((words, view, target, bytes, stride))
+}
+
+/// The window of buffer resource `res` that `desc` views (all of it without one).
+fn resource_window(res: usize, desc: Option<&[u32; 10]>, unordered: bool) -> Option<(u64, u32, u32)> {
+    let (ptr, sz) = crate::resource::buffer_bytes(res as crate::list::This)?;
+    Some(match desc {
+        Some(d) => {
+            let (off, vsz, stride) = crate::list::stamp_view::buffer_view_window(unordered, d, sz);
+            ((ptr as u64).wrapping_add(off), vsz, stride)
+        }
+        None => (ptr as u64, sz.min(u64::from(u32::MAX)) as u32, 0),
+    })
+}
+
+/// Whether [`restamp_buffer_slot`] would find the address in the tables as they are: no import to make, no tile to send home.
+fn restamp_is_ready(slot_addr: u64) -> bool {
+    match buffer_of_slot(slot_addr) {
+        Ok((_, _, target, bytes, _)) => {
+            crate::resource::covered_device_address(target, u64::from(bytes).max(1)).is_some_and(|dev| dev != target)
+        }
+        Err(_) => true,
+    }
+}
+
+/// Fast-path re-stamp for a retired/demoted buffer descriptor in the bindless heap.
+/// Returns `true` when the slot was handled (re-stamped or already overwritten/empty), or `false`
+/// when it is non-buffer (e.g. a placed texture) or needs full `heap-publish` retry.
+/// Never touches `PUBLISH`, `HEAP`, texture creation, detiling, or GPU waits.
+pub(super) fn restamp_buffer_slot(slot_addr: u64, heap_index: Option<usize>) -> bool {
+    use crate::descriptor::View;
+    let (words, view, target_host, mut byte_size, buf_stride) = match buffer_of_slot(slot_addr) {
+        Ok(found) => found,
+        Err(done) => return done,
+    };
     if matches!(view, View::Unordered(..) | View::Placed(true, ..)) {
         crate::phys::vram_tiles_wait::note_view(target_host, u64::from(byte_size).max(1));
         crate::phys::vram_tiles::written::note_range(target_host, u64::from(byte_size).max(1));
@@ -289,8 +300,8 @@ pub(super) fn restamp_buffer_slot(slot_addr: u64, heap_index: Option<usize>) -> 
     true
 }
 
-/// Queues retired/demoted buffer heap slots for immediate lock-free re-stamping before the
-/// next draw/dispatch (via [`flush_urgent`]), without forcing guest threads onto `PUBLISH`.
+/// Queues retired/demoted buffer heap slots for re-stamping by the next draw/dispatch
+/// ([`flush_urgent_ready`]) and at the latest before the next submit ([`flush_urgent`]), without forcing guest threads onto `PUBLISH`.
 pub(crate) fn retry_retired(slots: &[u64]) {
     let (lo, hi) = (RANGE.0.load(Ordering::Relaxed), RANGE.1.load(Ordering::Relaxed));
     let mut inside = slots.iter().copied().filter(|&at| at >= lo && at < hi).peekable();
@@ -321,6 +332,10 @@ pub(super) fn clear_urgent() {
 struct Restamp(Option<(u64, u32, u64)>);
 
 impl urgent::Work for Restamp {
+    fn ready(&self, at: u64) -> bool {
+        restamp_is_ready(at)
+    }
+
     fn stamp(&self, at: u64) -> bool {
         let idx = self.0.and_then(|(start, count, step)| {
             (at >= start && step > 0)
@@ -335,12 +350,30 @@ impl urgent::Work for Restamp {
     }
 }
 
-/// Synchronously re-stamps retired buffer descriptors before the next draw/dispatch, together with the other
+/// Re-stamps every retired buffer descriptor before a submit or a publish, together with the other
 /// threads that ask meanwhile (`heap_urgent`). Holds neither `PUBLISH` nor `HEAP` and never makes a texture.
 #[inline]
 pub(super) fn flush_urgent() {
     URGENT.flush(urgent::help_enabled(), || Restamp(geometry()));
 }
+
+/// [`flush_urgent`] for a thread that records: slots that need a wait stay owed until the submission's own flush
+/// (`VICTORY_URGENT_READY`, `heap_urgent`).
+#[inline]
+pub(super) fn flush_urgent_ready() {
+    if !urgent_pending() {
+        return;
+    }
+    if !urgent::ready_enabled() {
+        flush_urgent();
+    } else if URGENT.flush_ready(|| Restamp(geometry())) && async_publish() && should_wake_worker() {
+        worker_wake();
+    }
+}
+
+#[cfg(test)]
+#[path = "heap_ready_tests.rs"]
+mod ready_tests;
 
 #[cfg(test)]
 mod tests {

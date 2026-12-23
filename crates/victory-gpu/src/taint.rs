@@ -47,6 +47,7 @@ mod notes;
 mod quick;
 mod walk;
 mod walk_memo;
+mod extra_memo;
 #[cfg(test)]
 mod walk_memo_tests;
 #[cfg(test)]
@@ -204,6 +205,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
         out.push((name.to_owned(), v.load(Relaxed)));
     }
     walk_memo::fields(out);
+    extra_memo::fields(out);
     drop_fast::fields(out);
 }
 

@@ -310,6 +310,11 @@ mod room;
 mod room_cache;
 #[path = "resource/span_cache.rs"]
 mod span_cache;
+#[path = "resource/span_memo.rs"]
+mod span_memo;
+#[cfg(test)]
+#[path = "resource/covered_bench.rs"]
+mod covered_bench;
 #[path = "resource/span_fail.rs"]
 mod span_fail;
 #[path = "resource/span_pool.rs"]
@@ -1108,7 +1113,8 @@ static MIRRORS: std::sync::LazyLock<parking_lot::RwLock<rangemap::RangeMap<u64, 
 /// Callers validating lock-free snapshots check `(gen & 1) == 0` and equality across reads.
 static MIRRORS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-struct MirrorsWriteGuard(parking_lot::RwLockWriteGuard<'static, rangemap::RangeMap<u64, (u64, u64)>>);
+/// The guard and the title range its holder changes.
+struct MirrorsWriteGuard(parking_lot::RwLockWriteGuard<'static, rangemap::RangeMap<u64, (u64, u64)>>, (u64, u64));
 
 impl std::ops::Deref for MirrorsWriteGuard {
     type Target = rangemap::RangeMap<u64, (u64, u64)>;
@@ -1125,15 +1131,18 @@ impl std::ops::DerefMut for MirrorsWriteGuard {
 
 impl Drop for MirrorsWriteGuard {
     fn drop(&mut self) {
+        // Descriptor stamps over the range are looked up again; those elsewhere hold (`stamp_memo_retired.rs`).
+        crate::list::stamp_memo::retired::note_ranges(&[self.1]);
         // Bump back to even before releasing the write lock so no writer overlaps an odd gen.
         MIRRORS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 
-fn mirrors_write() -> MirrorsWriteGuard {
+/// To change what the table says of `start..end`, and of nothing else.
+fn mirrors_write(start: u64, end: u64) -> MirrorsWriteGuard {
     let guard = MIRRORS.write();
     MIRRORS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    MirrorsWriteGuard(guard)
+    MirrorsWriteGuard(guard, (start, end))
 }
 
 /// Counts a view whose address is in no mirrored heap, and names the first
@@ -2798,6 +2807,9 @@ pub(crate) fn device_span_for(address: u64, size: u64) -> Option<(u64, u64, u64)
 static MIRRORS_STAT: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("mirrors");
 
 fn device_span_for_inner(address: u64, size: u64) -> Option<(u64, u64, u64)> {
+    if span_memo::enabled() {
+        return span_memo::get_or(address, size, device_span_for_lookup);
+    }
     let gens = span_cache::current_gens();
     if let Some(g) = gens
         && let Some(hit) = span_cache::span_get(g, address, size)
@@ -3043,8 +3055,9 @@ impl Memory {
         };
         let base = ptr.as_ptr() as u64;
         if placement.size > 0 {
-            mirrors_write().insert(
-                base..base.saturating_add(placement.size),
+            let end = base.saturating_add(placement.size);
+            mirrors_write(base, end).insert(
+                base..end,
                 (placement.buffer, placement.device_address),
             );
         }
@@ -3127,8 +3140,9 @@ impl Memory {
             // CPU pointer a title holds and does arithmetic on -- because that
             // is the address a title's `D3D12_VERTEX_BUFFER_VIEW` names.
             let base = ptr.as_ptr() as u64;
-            mirrors_write().insert(
-                base..base.saturating_add(info.size),
+            let end = base.saturating_add(info.size);
+            mirrors_write(base, end).insert(
+                base..end,
                 (device.buffer, device.device_address),
             );
         }
@@ -3146,7 +3160,8 @@ impl Drop for Memory {
             // (a new allocation the allocator put at the same address) named the destroyed
             // buffer, and a frame capture read unmapped memory (cap7: 15 ranges unreadable).
             let base = self.ptr.as_ptr() as u64;
-            mirrors_write().remove(base..base.saturating_add(self.layout.size() as u64));
+            let end = base.saturating_add(self.layout.size() as u64);
+            mirrors_write(base, end).remove(base..end);
             return;
         }
         match (self.attributes, ALLOCATOR.get()) {

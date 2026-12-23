@@ -60,6 +60,23 @@ impl<S: Fn(u64) -> bool + Sync, H: Fn(&[u64]) + Sync> Work for Fns<S, H> {
     }
 }
 
+/// [`Fns`] whose slot `.1` is not ready.
+struct NotReady<W>(W, u64);
+
+impl<W: Work> Work for NotReady<W> {
+    fn ready(&self, slot: u64) -> bool {
+        slot != self.1
+    }
+
+    fn stamp(&self, slot: u64) -> bool {
+        self.0.stamp(slot)
+    }
+
+    fn hand_over(&self, slots: &[u64]) {
+        self.0.hand_over(slots);
+    }
+}
+
 /// Five threads retire slots and flush, as recording threads do: at every return the slots a thread retired before its
 /// call hold at least the version it asked for, whoever stamped them.
 fn retire_and_flush(help: bool) {
@@ -144,6 +161,106 @@ fn a_slow_slot_holds_up_neither_the_other_slots_nor_the_rule() {
     });
     assert!(left.load(Ordering::SeqCst));
     assert_eq!(done.load(Ordering::SeqCst), 100, "each slot once");
+    assert!(!u.pending());
+}
+
+/// A slot another thread is stuck on: a recording thread takes the rest and goes on, a submission's flush still waits for it.
+#[test]
+fn a_recording_flush_waits_for_no_stuck_slot_and_the_submissions_does() {
+    let u = Urgent::new();
+    let (stuck, release, left) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+    let done = AtomicU64::new(0);
+    let work = || {
+        Fns(
+            |slot| {
+                if slot == 0 {
+                    stuck.store(true, Ordering::SeqCst);
+                    while !release.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                }
+                done.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+            |_: &[u64]| {},
+        )
+    };
+    u.enqueue((0..100).map(|i| i * 32));
+    std::thread::scope(|s| {
+        s.spawn(|| u.flush(true, work));
+        while !stuck.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        assert!(u.flush_ready(work), "slot 0 is still owed");
+        assert_eq!(done.load(Ordering::SeqCst), 100 - CLAIM as u64, "all but the claim of slot 0");
+        s.spawn(|| {
+            u.flush(true, work);
+            left.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!left.load(Ordering::SeqCst));
+        release.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(done.load(Ordering::SeqCst), 100, "each slot once");
+    assert!(!u.pending() && !u.flush_ready(|| Fns(|_| panic!("nothing is owed"), |_: &[u64]| {})));
+}
+
+#[test]
+fn a_slot_that_would_wait_is_left_unclaimed_for_the_full_flush() {
+    let u = Urgent::new();
+    let seen = Mutex::new(Vec::new());
+    let work = || Fns(|slot| { seen.lock().push(slot); true }, |_: &[u64]| {});
+    u.enqueue((0..12).map(|i| i * 32));
+    // Slot 5 lies in the second claim: only the first is taken, however often recording comes by.
+    for _ in 0..3 {
+        assert!(u.flush_ready(|| NotReady(work(), 5 * 32)));
+        assert_eq!(*seen.lock(), [0, 32, 64, 96]);
+    }
+    u.flush(true, work);
+    let mut all = seen.lock().clone();
+    all.sort_unstable();
+    assert_eq!(all, (0..12).map(|i| i * 32).collect::<Vec<u64>>());
+    assert!(!u.pending());
+}
+
+/// Recording threads retire and pass by, a submitting thread flushes: at each of its returns every slot retired before
+/// its call holds the version asked for.
+#[test]
+fn a_submission_sees_every_slot_retired_before_it_stamped() {
+    let u = Urgent::new();
+    let mut m = Model::new(64);
+    m.spin = Duration::from_nanos(200);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for t in 0..4u64 {
+            let (u, m, stop) = (&u, &m, &stop);
+            s.spawn(move || {
+                let mut x = t + 1;
+                while !stop.load(Ordering::Relaxed) {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let i = (x >> 40) % 64;
+                    m.want[i as usize].fetch_add(1, Ordering::SeqCst);
+                    u.enqueue(std::iter::once(i * 32));
+                    u.flush_ready(|| NotReady(m, 7 * 32));
+                }
+            });
+        }
+        let mut x = 99u64;
+        for _ in 0..3000 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let i = (x >> 40) % 64;
+            let v = m.want[i as usize].fetch_add(1, Ordering::SeqCst) + 1;
+            u.enqueue(std::iter::once(i * 32));
+            u.flush(true, || &m);
+            let have = m.have[i as usize].load(Ordering::SeqCst);
+            if have < v {
+                stop.store(true, Ordering::Relaxed);
+                panic!("slot {i} holds {have}, retired at {v}");
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    u.flush(true, || &m);
     assert!(!u.pending());
 }
 
@@ -263,7 +380,8 @@ fn bench_urgent_flush() {
     const THREADS: usize = 5;
     const ROUNDS: usize = 300;
     for (name, slow, n) in [("200 slots", None, 200u64), ("200 slots, one 2 ms", Some(Duration::from_millis(2)), 200), ("4 slots", None, 4)] {
-        for help in [false, true, false, true] {
+        // Alone, together, together without waiting (thread 0 is then the publish worker or the submission: it does wait).
+        for (help, ready) in [(false, false), (true, false), (true, true), (false, false), (true, false), (true, true)] {
             let u = Urgent::new();
             let barrier = Barrier::new(THREADS);
             let spin = |d: Duration| {
@@ -285,16 +403,21 @@ fn bench_urgent_flush() {
                                 }
                                 barrier.wait();
                                 let at = Instant::now();
-                                u.flush(help, || {
-                                    Fns(
-                                        |slot| {
-                                            spin(if slot == 0 { slow.unwrap_or(Duration::from_nanos(300)) } else { Duration::from_nanos(300) });
-                                            true
-                                        },
-                                        |_: &[u64]| {},
-                                    )
-                                });
-                                took.push(at.elapsed().as_secs_f64() * 1e6);
+                                let work = || {
+                                    let stamp = |slot| {
+                                        spin(if slot == 0 { slow.unwrap_or(Duration::from_nanos(300)) } else { Duration::from_nanos(300) });
+                                        true
+                                    };
+                                    NotReady(Fns(stamp, |_: &[u64]| {}), if slow.is_some() { 0 } else { u64::MAX })
+                                };
+                                if ready && t != 0 {
+                                    u.flush_ready(work);
+                                } else {
+                                    u.flush(help, work);
+                                }
+                                if t != 0 {
+                                    took.push(at.elapsed().as_secs_f64() * 1e6);
+                                }
                             }
                             took
                         })
@@ -304,7 +427,7 @@ fn bench_urgent_flush() {
             });
             all.sort_by(f64::total_cmp);
             let mean = all.iter().sum::<f64>() / all.len() as f64;
-            println!("{name:<22} help={help:<5} mean {mean:8.1} us  p50 {:8.1}  p99 {:8.1}", all[all.len() / 2], all[all.len() * 99 / 100]);
+            println!("{name:<22} help={help:<5} ready={ready:<5} mean {mean:8.1} us  p50 {:8.1}  p99 {:8.1}", all[all.len() / 2], all[all.len() * 99 / 100]);
         }
     }
     let u = Urgent::new();

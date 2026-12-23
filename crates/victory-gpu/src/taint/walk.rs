@@ -11,10 +11,10 @@ use super::{RAW_SPAN, Roots, buffer_of};
 use crate::descriptor::batch::{CHUNK, Slim, enabled};
 use crate::descriptor::batch_memo::resolve_records_each;
 
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub(super) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// What `buffer_of` says of the resources a slim view names (kept by the view memo).
-fn bufs_of(s: &Slim) -> crate::descriptor::batch_memo::Bufs {
+pub(super) fn bufs_of(s: &Slim) -> crate::descriptor::batch_memo::Bufs {
     match *s {
         Slim::Unordered(res, counter) => [buffer_of(res), buffer_of(counter)],
         Slim::Shader(res) => [buffer_of(res), None],
@@ -246,7 +246,11 @@ fn walk_extra_tail(addr: u64, max_slots: u64, use_blood: bool, out: &mut Vec<(u6
         }
         i += 1;
     };
-    let memo_on = super::walk_memo::enabled();
+    // SAFETY: `addr + first_tag*32 .. addr + max_slots*32` is readable (`readable_end`).
+    if super::extra_memo::enabled() && unsafe { super::extra_memo::walk(addr, first_tag, max_slots, out) } {
+        return;
+    }
+    let memo_on = super::walk_memo::enabled() && !super::extra_memo::enabled();
     let mut extra_buf = [[0u32; 3]; super::walk_memo::EXTRA_MEMO_MAX_WORDS];
     let mut n_extra = 0usize;
     let mut scan_end = first_tag;

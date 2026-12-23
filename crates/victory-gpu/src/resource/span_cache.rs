@@ -210,7 +210,7 @@ mod tests {
 
         // Insert a mirror covering only [base, base + 0x1000).
         {
-            let mut m = mirrors_write();
+            let mut m = mirrors_write(base, base + 0x1000);
             assert_eq!(super::super::MIRRORS_GEN.load(Ordering::Acquire) & 1, 1, "odd while write guard held");
             m.insert(base..base + 0x1000, (999, 0xd000_0000_0000));
         }
@@ -226,7 +226,7 @@ mod tests {
         assert_eq!(device_place_for(base + 0x100, 0x1000), Some((77, 0x100)));
 
         // Remove mirror -> invalidates both snapshot and TLS cache.
-        mirrors_write().remove(base..base + 0x1000);
+        mirrors_write(base, base + 0x1000).remove(base..base + 0x1000);
         assert_eq!(mirrors_lookup(base + 0x100), None);
         assert_eq!(device_span_for(base + 0x100, 0x400), Some((77, 0x100, len - 0x100)));
         assert_eq!(device_place_for(base + 0x100, 0x400), Some((77, 0x100)));
@@ -240,6 +240,8 @@ mod tests {
     #[test]
     fn tls_cache_invalidates_on_tile_generation_and_odd_guard() {
         let _serial = crate::test_serial::lock();
+        // The 8 slots of `VICTORY_SPAN_MEMO=0`.
+        super::super::span_memo::FORCE.store(2, Ordering::Relaxed);
         let base = 0x6c10_0000_0000u64;
         let len = 0x10_0000u64;
         hold_import(base, len, 88, 0xf300_0000_0000);
@@ -261,6 +263,7 @@ mod tests {
         assert_eq!(device_span_for(base + 0x200, 0x400), Some(got));
         assert_eq!(span_get(g1, base + 0x200, 0x400), Some(got));
 
+        super::super::span_memo::FORCE.store(0, Ordering::Relaxed);
         retire_imports(base, base + len);
     }
 

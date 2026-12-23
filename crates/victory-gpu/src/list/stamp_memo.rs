@@ -217,11 +217,13 @@ fn set(words: [u32; 3]) -> usize {
 /// so unrelated import additions do not trigger `Readdress` misses for already-covered views.
 static RETIRED_GEN: AtomicU64 = AtomicU64::new(1);
 
+/// A change with no range: tiles that went home (`phys::vram_tiles`). Every record is looked at again, and only one in the
+/// tile window can have moved; a change of the import or mirror tables names its range ([`retired::note_ranges`]).
 pub(crate) fn note_import_retired() {
     RETIRED_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
-pub(in crate::list) fn gens_now() -> u64 {
+pub(crate) fn gens_now() -> u64 {
     let (mirrors, _) = crate::resource::tables_generation();
     mirrors.wrapping_add(RETIRED_GEN.load(std::sync::atomic::Ordering::Acquire))
 }
@@ -244,6 +246,8 @@ fn l1_put(s: usize, memo: Memo) {
     });
 }
 
+#[path = "stamp_memo_retired.rs"]
+pub(crate) mod retired;
 #[path = "stamp_memo_address.rs"]
 mod address;
 #[cfg(test)]

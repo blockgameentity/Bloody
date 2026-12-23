@@ -38,9 +38,11 @@ pub(super) enum C {
     FrameShared,
     /// Whole stamps of storage textures that were kept (`storage`).
     Storage,
+    /// A fixed address whose generation moved with a change elsewhere: no table was asked (`retired`).
+    RetireScoped,
 }
-pub(in crate::list) const N: usize = 29;
-const NAMES: [&str; N] = ["hit", "unwritten", "fill", "miss_absent", "miss_frame", "miss_key", "readdress", "kind0", "miss_entry", "refused", "kind0_hit", "shared_hit", "frame_refresh", "readdress_unfixed", "heap_hit", "whole_entry", "whole_constant", "whole_placed", "whole_other", "tile_reuse", "tile_proved", "unfixed_tile", "unfixed_missing", "unfixed_other", "host_recovered", "tile_revalidated", "host_revalidated", "frame_shared", "fill_storage"];
+pub(in crate::list) const N: usize = 30;
+const NAMES: [&str; N] = ["hit", "unwritten", "fill", "miss_absent", "miss_frame", "miss_key", "readdress", "kind0", "miss_entry", "refused", "kind0_hit", "shared_hit", "frame_refresh", "readdress_unfixed", "heap_hit", "whole_entry", "whole_constant", "whole_placed", "whole_other", "tile_reuse", "tile_proved", "unfixed_tile", "unfixed_missing", "unfixed_other", "host_recovered", "tile_revalidated", "host_revalidated", "frame_shared", "fill_storage", "retire_scoped"];
 static TOTALS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 thread_local! {

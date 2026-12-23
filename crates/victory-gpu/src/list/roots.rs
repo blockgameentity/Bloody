@@ -238,7 +238,7 @@ fn cached(id: usize, w: usize, pay: bool) -> Option<(u32, u64)> {
 ///
 /// Returns `(published, current_offset)` so [`ensure_published`] avoids a second shard lock when clean.
 fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Option<u32>) {
-    super::heap_roots::flush_urgent();
+    super::heap_roots::flush_urgent_ready();
     let id = list as usize;
     let w = which(compute);
     if let Some((offset, heap)) = cached(id, w, pay)

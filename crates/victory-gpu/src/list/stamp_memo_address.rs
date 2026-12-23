@@ -246,6 +246,16 @@ pub(super) fn revalidate_host(s: usize, w: usize, m: &Memo, gens: u64) -> bool {
     if m.keys[0] == 0 {
         vram_tiles::maybe_request_promote(m.target, len);
     }
+    // Nothing this view lies in changed (`retired`): no table is asked. An alias of a promoted page is named by no range.
+    if super::retired::enabled()
+        && super::retired::unchanged_since(m.target, want, m.gens)
+        && !vram_tiles::is_window_bda(m.dev)
+        && !vram_tiles::owns(m.target, want)
+    {
+        renew(s, w, m, gens);
+        count(C::RetireScoped);
+        return true;
+    }
     // This thread's last import ranges first: no guard, and what `stamp_device_address` answers from as well.
     let span = crate::resource::host_span(m.target, want);
     let runs = RUNS.get().next(m.target, span.is_some());
@@ -263,7 +273,14 @@ pub(super) fn revalidate_host(s: usize, w: usize, m: &Memo, gens: u64) -> bool {
     if dev != Some(m.dev) || vram_tiles::is_window_bda(m.dev) {
         return false;
     }
-    crate::placement::note_stamp(false, len);
+    renew(s, w, m, gens);
+    count(C::HostRevalidated);
+    true
+}
+
+/// The record's address is good at generation `gens`.
+fn renew(s: usize, w: usize, m: &Memo, gens: u64) {
+    crate::placement::note_stamp(false, u64::from(m.size));
     if super::blood::enabled() {
         super::blood::update_gens(w, m.words, gens);
     } else {
@@ -275,8 +292,6 @@ pub(super) fn revalidate_host(s: usize, w: usize, m: &Memo, gens: u64) -> bool {
             }
         });
     }
-    count(C::HostRevalidated);
-    true
 }
 
 #[cfg(test)]

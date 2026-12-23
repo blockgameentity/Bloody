@@ -15,6 +15,13 @@
 //! meanwhile stays queued, because that thread's own flush has to find it.
 //!
 //! `VICTORY_URGENT_HELP=0` = the old single flusher. Counters: `urgent.*`.
+//!
+//! **Recording does not wait** (`VICTORY_URGENT_READY`, default on, `=0` = it does). w240: 6,938 waits for another thread's
+//! slot, 5.7 s, the longest 100 ms, most of them recording threads (`list_record.dispatch.roots in __futex_wait`, 93 ms): one
+//! view over a tile that goes home held up all five. The GPU reads the heap when the list *runs*, and `Shared::execute` runs the
+//! full flush after recording and before `vkQueueSubmit` for every submission, so a slot retired before a draw is recorded
+//! is stamped before the draw can run whoever is late here. A recording thread now takes the slots whose address the tables
+//! hold already ([`Work::ready`]) and leaves the rest, and the slots others are on, to the publish worker and that flush.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -40,6 +47,8 @@ static WAIT_US: AtomicU64 = AtomicU64::new(0);
 static WAIT_MAX_US: AtomicU64 = AtomicU64::new(0);
 static NESTED: AtomicU64 = AtomicU64::new(0);
 static LEFT_OVER: AtomicU64 = AtomicU64::new(0);
+/// Calls of a recording thread that left slots or batches unfinished: each was a wait or a slow stamp before.
+static PASSED: AtomicU64 = AtomicU64::new(0);
 
 fn fields(out: &mut Vec<(String, u64)>) {
     for (name, v) in [
@@ -51,6 +60,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("wait_max_us", &WAIT_MAX_US),
         ("nested", &NESTED),
         ("left_over", &LEFT_OVER),
+        ("passed", &PASSED),
     ] {
         out.push((format!("urgent.{name}"), v.load(Ordering::Relaxed)));
     }
@@ -76,8 +86,27 @@ pub(super) fn help_enabled() -> bool {
     }
 }
 
+/// `VICTORY_URGENT_READY` (default on; `=0` = a recording thread waits until every owed slot is stamped). It needs the shared
+/// batches (`VICTORY_URGENT_HELP`).
+pub(super) fn ready_enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = help_enabled() && std::env::var_os("VICTORY_URGENT_READY").is_none_or(|v| v != "0");
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
 /// What a flush does with a slot, and with those it could not stamp.
 pub(super) trait Work: Sync {
+    /// Stamping the slot waits for nothing (no import to make, no tile to send home).
+    fn ready(&self, _slot: u64) -> bool {
+        true
+    }
     /// Stamps the slot; `false` leaves it to [`Work::hand_over`].
     fn stamp(&self, slot: u64) -> bool;
     fn hand_over(&self, slots: &[u64]);
@@ -267,6 +296,54 @@ impl Urgent {
         self.leave_nested(work);
     }
 
+    /// A recording thread's part of the flush: stamps queued slots that need no wait and waits for nobody. `true` when slots
+    /// are still owed at the end (the publish worker should be awake; the submission's own flush waits for them).
+    #[inline]
+    pub(super) fn flush_ready<W: Work>(&self, work: impl FnOnce() -> W) -> bool {
+        self.pending() && self.take_ready(&work())
+    }
+
+    #[cold]
+    fn take_ready<W: Work>(&self, work: &W) -> bool {
+        if FLUSHING.replace(true) {
+            return true;
+        }
+        let _flushing = Flushing;
+        register();
+        let (batches, own) = self.take();
+        for (i, batch) in batches.iter().rev().enumerate() {
+            let n = self.stamp_ready_claims(batch, work);
+            if !(own && i == 0) {
+                HELPED.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+        let left = self.pending();
+        PASSED.fetch_add(u64::from(left), Ordering::Relaxed);
+        left
+    }
+
+    /// [`Self::stamp_claims`] up to the first claim with a slot that is not ready, or whose stripe another thread is on.
+    fn stamp_ready_claims<W: Work>(&self, batch: &Arc<Batch>, work: &W) -> u64 {
+        let len = batch.slots.len();
+        let mut done = 0;
+        loop {
+            let at = batch.next.load(Ordering::Relaxed);
+            if at >= len {
+                break;
+            }
+            let end = (at + CLAIM).min(len);
+            if !batch.slots[at..end].iter().all(|&slot| !stripe(slot).is_locked() && work.ready(slot)) {
+                break;
+            }
+            if batch.next.compare_exchange(at, end, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                self.stamp_claim(batch, work, at, end);
+                done += (end - at) as u64;
+            }
+        }
+        STAMPED.fetch_add(done, Ordering::Relaxed);
+        done
+    }
+
     /// Stamps still retire slots as fast as they are stamped: the publish takes those, and only those.
     fn leave_nested<W: Work>(&self, work: &W) {
         let batch = {
@@ -312,22 +389,27 @@ impl Urgent {
                 break;
             }
             let end = (at + CLAIM).min(len);
-            let mut claim = Claim { urgent: self, batch, work, at, end, n: end - at };
-            while claim.at < end {
-                let slot = batch.slots[claim.at];
-                let ok = {
-                    let _one = stripe(slot).lock();
-                    work.stamp(slot)
-                };
-                claim.at += 1;
-                if !ok {
-                    batch.refused.lock().push(slot);
-                }
-            }
-            done += claim.n as u64;
+            self.stamp_claim(batch, work, at, end);
+            done += (end - at) as u64;
         }
         STAMPED.fetch_add(done, Ordering::Relaxed);
         done
+    }
+
+    /// Stamps the claimed slots `at..end`.
+    fn stamp_claim<W: Work>(&self, batch: &Arc<Batch>, work: &W, at: usize, end: usize) {
+        let mut claim = Claim { urgent: self, batch, work, at, end, n: end - at };
+        while claim.at < end {
+            let slot = batch.slots[claim.at];
+            let ok = {
+                let _one = stripe(slot).lock();
+                work.stamp(slot)
+            };
+            claim.at += 1;
+            if !ok {
+                batch.refused.lock().push(slot);
+            }
+        }
     }
 
     /// The batch's last slot is done: hands over the refused ones, then lets the waiting threads go.

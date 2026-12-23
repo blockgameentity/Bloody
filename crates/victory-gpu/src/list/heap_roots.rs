@@ -276,7 +276,8 @@ pub(crate) fn start_addr() -> u64 {
 
 /// The import covering title addresses `start..end` was retired or replaced.
 pub(crate) fn on_import_retired(start: u64, end: u64) {
-    super::stamp_memo::note_import_retired();
+    // Before `stamp_index` logs the retire: a stamp that reads the log's epoch after it sees this too.
+    super::stamp_memo::retired::note_ranges(&[(start, end)]);
     let lo = RANGE.0.load(Ordering::Relaxed);
     let hi = RANGE.1.load(Ordering::Relaxed);
     if hi > lo && start < hi && end > lo {
@@ -293,7 +294,7 @@ pub(crate) fn on_imports_retired(ranges: &[(u64, u64)]) {
     if ranges.is_empty() {
         return;
     }
-    super::stamp_memo::note_import_retired();
+    super::stamp_memo::retired::note_ranges(ranges);
     let lo = RANGE.0.load(Ordering::Relaxed);
     let hi = RANGE.1.load(Ordering::Relaxed);
     if hi > lo && ranges.iter().any(|&(s, e)| s < hi && e > lo) {
@@ -462,6 +463,12 @@ pub(crate) use heap_stamp::retry_retired;
 #[inline]
 pub(crate) fn flush_urgent() {
     heap_stamp::flush_urgent();
+}
+
+/// [`flush_urgent`] before a draw or dispatch is *recorded*: stamps what needs no wait and waits for nobody.
+#[inline]
+pub(crate) fn flush_urgent_ready() {
+    heap_stamp::flush_urgent_ready();
 }
 
 /// One descriptor to stamp: its index and the words read.

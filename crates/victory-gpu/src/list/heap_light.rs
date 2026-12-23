@@ -17,8 +17,8 @@
 //!   before the stamp phase, so a stuck stamp job holds nothing the title waits for;
 //! - a title thread that finds the address 0 ([`publish_light`]) imports the heap if the worker has not yet,
 //!   publishes the address, wakes the worker and returns, without gathering or stamping anything. A slot whose
-//!   buffer's import was retired is restamped synchronously by `heap_stamp::flush_urgent`, which every caller runs
-//!   first, as before.
+//!   buffer's import was retired is restamped by `heap_stamp::flush_urgent_ready`, which every caller runs first, or, if that
+//!   would wait, before the submission that reads it (`heap_urgent`).
 //!
 //! The first publish stays serial (the title never sees an unstamped heap), and `=0` keeps the old behaviour.
 
@@ -97,7 +97,7 @@ pub(super) fn early(serial: &mut Option<parking_lot::MutexGuard<'static, ()>>, s
 
 /// A title thread that found the heap's address 0: the import and the address, no stamping.
 pub(super) fn publish_light() -> Option<(u32, u64)> {
-    heap_stamp::flush_urgent();
+    heap_stamp::flush_urgent_ready();
     let _serial = PUBLISH.lock();
     let dev = FAST_DEV_ADDR.load(Ordering::Acquire);
     if dev != 0 {
