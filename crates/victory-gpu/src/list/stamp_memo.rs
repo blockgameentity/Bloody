@@ -234,10 +234,10 @@ fn l1_put(s: usize, memo: Memo) {
         let t = m.get_or_insert_with(|| vec![[EMPTY; 2]; policy::l1_mask() + 1].into_boxed_slice());
         let pair = &mut t[s];
         if pair[0].words != memo.words {
-            if pair[0].words != [0; 3] {
+            if pair[0].words != [0; 2] {
                 prefetch::invalidate_handoff_key(prefetch::pack_key(pair[0].words));
             }
-            if pair[1].words != [0; 3] {
+            if pair[1].words != [0; 2] {
                 prefetch::invalidate_handoff_key(prefetch::pack_key(pair[1].words));
             }
             pair[1] = pair[0];

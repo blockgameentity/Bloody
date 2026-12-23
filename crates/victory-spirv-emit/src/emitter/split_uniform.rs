@@ -31,6 +31,7 @@ type Scope = Option<Value>;
 /// The uniform values of one program.
 #[derive(Debug, Default)]
 pub(crate) struct Uniform {
+    wave64: bool,
     vector: HashMap<Value, Scope>,
     masks: HashMap<Value, Scope>,
 }
@@ -64,7 +65,7 @@ fn join(a: Option<Scope>, b: Option<Scope>) -> Option<Scope> {
 
 impl Uniform {
     pub(crate) fn analyze(ir: &Program, io: &Io) -> Self {
-        let mut u = Uniform::default();
+        let mut u = Uniform { wave64: ir.wave64, ..Uniform::default() };
         for (reg, value) in &ir.inputs {
             match reg {
                 Reg::V(_) => {
@@ -136,8 +137,14 @@ impl Uniform {
 
     /// Scope of operand `op` of `inst` as a lane mask.
     fn operand_mask(&self, inst: &Inst, op: &Operand) -> Option<Scope> {
-        if matches!(op, Operand::Const(_) | Operand::Literal(_)) {
-            return Some(None);
+        match *op {
+            // Only all-zeros (`Const(128)` / `Literal(0)`) and all-ones (`Const(193)`,
+            // or `Literal(u32::MAX)` in wave32 — 32-bit literals zero-extend to 64 bits
+            // in wave64) hold the same bit in every lane.
+            Operand::Const(128 | 193) | Operand::Literal(0) => return Some(None),
+            Operand::Literal(u32::MAX) if !self.wave64 => return Some(None),
+            Operand::Const(_) | Operand::Literal(_) => return None,
+            _ => {}
         }
         let (exec, exec_hi) = (Self::exec(inst), Self::read(inst, Reg::S(EXEC + 1)));
         Self::operand_regs(op).iter().try_fold(None, |acc, r| {
@@ -216,5 +223,41 @@ impl Uniform {
     /// Whether operand `op` of `inst` is the same in every live lane, whatever EXEC is.
     pub(crate) fn is_outright(&self, inst: &Inst, op: &Operand) -> bool {
         self.operand_scope(inst, op) == Some(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use victory_shader::gfx10::{Encoding, Instruction};
+
+    fn dummy_inst() -> Inst {
+        Inst {
+            machine: Instruction { offset: 0, encoding: Encoding::Sopp, opcode: 0, words: Vec::new() },
+            fields: Fields::Sopp { imm: 0 },
+            reads: Vec::new(),
+            writes: Vec::new(),
+            lane_free: false,
+            src_reads: 0,
+        }
+    }
+
+    #[test]
+    fn constant_lane_masks_must_be_all_zeros_or_all_ones() {
+        let inst = dummy_inst();
+        let w32 = Uniform { wave64: false, ..Uniform::default() };
+        let w64 = Uniform { wave64: true, ..Uniform::default() };
+
+        for u in [&w32, &w64] {
+            assert_eq!(u.operand_mask(&inst, &Operand::Const(128)), Some(None));
+            assert_eq!(u.operand_mask(&inst, &Operand::Const(193)), Some(None));
+            assert_eq!(u.operand_mask(&inst, &Operand::Literal(0)), Some(None));
+            assert_eq!(u.operand_mask(&inst, &Operand::Const(129)), None);
+            assert_eq!(u.operand_mask(&inst, &Operand::Const(194)), None);
+            assert_eq!(u.operand_mask(&inst, &Operand::Literal(1)), None);
+            assert_eq!(u.operand_mask(&inst, &Operand::Literal(0x5555_5555)), None);
+        }
+        assert_eq!(w32.operand_mask(&inst, &Operand::Literal(u32::MAX)), Some(None));
+        assert_eq!(w64.operand_mask(&inst, &Operand::Literal(u32::MAX)), None);
     }
 }

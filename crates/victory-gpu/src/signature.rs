@@ -74,6 +74,7 @@ pub(crate) extern "win64" fn create(
 /// the record start. Mesh and draw records need `stride == size` (Vulkan
 /// strides are the structure size here) unless one record runs; a count buffer
 /// is honoured only by draw and mesh kinds.
+#[cfg(test)]
 pub(crate) fn recordable_kind(
     arguments: &[[u32; 4]],
     stride: u32,

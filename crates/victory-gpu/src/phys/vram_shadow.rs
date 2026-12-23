@@ -130,15 +130,18 @@ pub(crate) fn enabled() -> bool {
     match STATE.load(Relaxed) {
         2 => true,
         1 => false,
-        _ => init_enabled(&STATE),
+        s => init_enabled(&STATE, s),
     }
 }
 
 #[cold]
-fn init_enabled(state: &std::sync::atomic::AtomicU8) -> bool {
-    if std::env::var_os("VICTORY_VRAM_SHADOW").is_some_and(|v| v == "0") {
-        state.store(1, Relaxed);
-        return false;
+fn init_enabled(state: &std::sync::atomic::AtomicU8, cur: u8) -> bool {
+    if cur == 0 {
+        if std::env::var_os("VICTORY_VRAM_SHADOW").is_some_and(|v| v == "0") {
+            state.store(1, Relaxed);
+            return false;
+        }
+        state.store(3, Relaxed);
     }
     // Decided once a device exists (`unified_memory` answers false before that).
     if crate::record::shared().is_none() {
