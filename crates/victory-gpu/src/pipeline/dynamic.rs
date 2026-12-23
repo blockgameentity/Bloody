@@ -214,12 +214,12 @@ fn compute_blend_parts(
             _ => state.blend_rest.get(at - 1).and_then(|&control| victory_vulkan::translate::gfx10_blend(control)),
         }
     };
-    let dual = blend.is_some_and(|b| b.equation().reads_src1()) && super::dual_source::supported();
+    let dual = blend_at(0).is_some_and(|b| b.equation().reads_src1()) && super::dual_source::supported();
     let mut enable = SmallVec::<[bool; 8]>::with_capacity(colors);
     let mut equations = SmallVec::<[BlendEquation; 8]>::with_capacity(colors);
     let mut masks = SmallVec::<[ash::vk::ColorComponentFlags; 8]>::with_capacity(colors);
     for at in 0..colors {
-        let b = blend_at(at);
+        let b = if dual && at > 0 { None } else { blend_at(at) };
         enable.push(b.is_some());
         // `SRC1_*` stays only on target 0 of a device with `dualSrcBlend`, where the bound
         // pipeline is the dual-source variant (`super::dual_source`).

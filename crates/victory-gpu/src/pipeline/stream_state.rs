@@ -101,7 +101,8 @@ pub(crate) unsafe fn depth_stencil(data: *const u8) -> [u32; 3] {
     let w: [u32; 4] = unsafe { data.cast::<[u32; 4]>().read_unaligned() };
     let masks: [u8; 2] = unsafe { data.add(16).cast::<[u8; 2]>().read_unaligned() };
     let faces: [u32; 8] = unsafe { data.add(20).cast::<[u32; 8]>().read_unaligned() };
-    let func = |d3d: u32| d3d.saturating_sub(1).min(7);
+    // D3D12 compare func 0 (unstated) defaults to LESS_OR_EQUAL (GFX10 = 3), not NEVER (0).
+    let func = |d3d: u32| if d3d == 0 { 3 } else { (d3d - 1).min(7) };
     let [depth_on, write, depth_func, stencil_on] = w;
     let (front, back) = (&faces[..4], &faces[4..]);
     let control = u32::from(stencil_on != 0)
