@@ -10,6 +10,7 @@
 //! default: its watchdog counts 1 s `Sleep` ticks, so a boost of N shrinks its
 //! 30 s window to 30/N s of real time.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
@@ -50,9 +51,13 @@ struct State {
     clock: RwLock<Clock>,
 }
 
-fn state() -> &'static State {
-    static STATE: std::sync::OnceLock<State> = std::sync::OnceLock::new();
-    STATE.get_or_init(|| {
+/// 0 = uninitialized, 1 = permanently unscaled (`scale == 1.0`, zero offset), 2 = scaled or boosted.
+static MODE: AtomicU8 = AtomicU8::new(0);
+static STATE: std::sync::OnceLock<State> = std::sync::OnceLock::new();
+
+#[cold]
+fn init_state() -> &'static State {
+    let s = STATE.get_or_init(|| {
         let base = positive("VICTORY_SPEED").unwrap_or(1.0);
         if base != 1.0 {
             tracing::info!(speed = base, "the title's clock runs faster than the host's");
@@ -79,19 +84,66 @@ fn state() -> &'static State {
                 .ok();
         }
         state
-    })
+    });
+    // Only publish `MODE` after `STATE` is fully initialized.
+    if MODE.load(Ordering::Acquire) == 0 {
+        let c = s.clock.read();
+        let mode = if c.scale == 1.0 && c.virt0 == 0.0 && c.real0.is_zero() { 1 } else { 2 };
+        MODE.store(mode, Ordering::Release);
+    }
+    s
+}
+
+#[inline]
+fn state() -> &'static State {
+    match STATE.get() {
+        Some(s) => s,
+        None => init_state(),
+    }
+}
+
+/// The title's time since the run began, in nanoseconds.
+#[inline]
+pub fn now_ns() -> u64 {
+    let mode = MODE.load(Ordering::Relaxed);
+    if mode == 1 {
+        // SAFETY/contract: `MODE == 1` is only stored after `STATE` is initialized (Release/Acquire).
+        if let Some(s) = STATE.get() {
+            return s.start.elapsed().as_nanos().min(1_000_000_000_000_000_000) as u64;
+        }
+    }
+    let s = state();
+    if MODE.load(Ordering::Acquire) == 1 {
+        return s.start.elapsed().as_nanos().min(1_000_000_000_000_000_000) as u64;
+    }
+    let virt = s.clock.read().at(s.start.elapsed());
+    (virt.clamp(0.0, 1.0e9) * 1.0e9) as u64
 }
 
 /// The title's time since the run began.
+#[inline]
 pub fn now() -> Duration {
+    let mode = MODE.load(Ordering::Relaxed);
+    if mode == 1
+        && let Some(s) = STATE.get()
+    {
+        return s.start.elapsed();
+    }
     let s = state();
+    if MODE.load(Ordering::Acquire) == 1 {
+        return s.start.elapsed();
+    }
     let virt = s.clock.read().at(s.start.elapsed());
     // Nanoseconds through `f64` lose precision far past any soak; saturate.
     Duration::from_secs_f64(virt.clamp(0.0, 1.0e9))
 }
 
 /// The current rate.
+#[inline]
 pub fn scale() -> f64 {
+    if MODE.load(Ordering::Relaxed) == 1 {
+        return 1.0;
+    }
     state().clock.read().scale
 }
 

@@ -21,11 +21,11 @@
 //! timeout, or a signal stamped before the wait began).
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
+use ahash::AHashMap;
 use parking_lot::Mutex;
 
 /// Words of stack scanned above the hook for the title's return address.
@@ -36,21 +36,41 @@ const MAX_EDGES: usize = 4096;
 const DUMPED: usize = 96;
 
 /// Whether the table runs (`VICTORY_WAIT_SITES=0` = off).
+#[inline]
 pub(super) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_WAIT_SITES").is_ok_and(|v| v.trim() != "0") || std::env::var_os("VICTORY_WAIT_SITES").is_none();
-        if on {
-            victory_gpu::counters::register_provider(fields);
-        }
-        on
-    })
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init(flag: &AtomicU8) -> bool {
+        static INIT_LOCK: parking_lot::Once = parking_lot::Once::new();
+        INIT_LOCK.call_once(|| {
+            let on = std::env::var("VICTORY_WAIT_SITES").is_ok_and(|v| v.trim() != "0")
+                || std::env::var_os("VICTORY_WAIT_SITES").is_none();
+            if on {
+                victory_gpu::counters::register_provider(fields);
+            }
+            flag.store(if on { 1 } else { 2 }, Ordering::Release);
+        });
+        flag.load(Ordering::Acquire) == 1
+    }
+    match ON.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => init(&ON),
+    }
 }
 
 /// Monotonic ns since the first call (the stamp a signal leaves on its object).
+#[inline]
 pub(super) fn now_ns() -> u64 {
+    ns_of(Instant::now())
+}
+
+/// Converts an existing `Instant` into monotonic ns since the first call (avoids a duplicate clock read).
+#[inline]
+pub(super) fn ns_of(now: Instant) -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_nanos() as u64 + 1
+    let start = *START.get_or_init(|| now);
+    now.saturating_duration_since(start).as_nanos() as u64 + 1
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -88,7 +108,7 @@ impl Edge {
     }
 }
 
-static EDGES: Mutex<Option<HashMap<Key, Edge>>> = Mutex::new(None);
+static EDGES: Mutex<Option<AHashMap<Key, Edge>>> = Mutex::new(None);
 static OVERFLOW: AtomicU64 = AtomicU64::new(0);
 static NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -123,16 +143,24 @@ pub(super) fn thread_slot() -> u16 {
     })
 }
 
+#[inline]
 fn image_range() -> Option<(usize, usize)> {
     #[cfg(test)]
     if let Some(range) = *TEST_RANGE.lock() {
         return Some(range);
     }
-    static RANGE: OnceLock<Option<(usize, usize)>> = OnceLock::new();
-    if let Some(r) = RANGE.get() {
-        return *r;
+    // 0 = uninitialized, 1 = Some(base..end), 2 = None
+    static RANGE_STATE: AtomicU8 = AtomicU8::new(0);
+    static RANGE_BASE: AtomicUsize = AtomicUsize::new(0);
+    static RANGE_END: AtomicUsize = AtomicUsize::new(0);
+    match RANGE_STATE.load(Ordering::Acquire) {
+        1 => return Some((RANGE_BASE.load(Ordering::Relaxed), RANGE_END.load(Ordering::Relaxed))),
+        2 => return None,
+        _ => {}
     }
-    let base = crate::runtime::main_image()?;
+    let Some(base) = crate::runtime::main_image() else {
+        return None;
+    };
     // SAFETY: `base` is the title's mapped main image; its DOS and NT headers are the first
     // page, and `e_lfanew` bounds the NT header the size is read from.
     let size = unsafe {
@@ -141,7 +169,14 @@ fn image_range() -> Option<(usize, usize)> {
         std::ptr::read_unaligned((base + lfanew + 24 + 56) as *const u32) as usize
     };
     let range = (size > 0x1000 && size < 0x4000_0000).then_some((base, base + size));
-    let _ = RANGE.set(range);
+    match range {
+        Some((b, e)) => {
+            RANGE_BASE.store(b, Ordering::Relaxed);
+            RANGE_END.store(e, Ordering::Relaxed);
+            RANGE_STATE.store(1, Ordering::Release);
+        }
+        None => RANGE_STATE.store(2, Ordering::Release),
+    }
     range
 }
 
@@ -205,7 +240,7 @@ pub(super) fn record(waiter_site: u64, began_ns: u64, woke_ns: u64, signal: (u64
 
 fn add(key: Key, blocked_us: u64, wake: Option<u64>) {
     let mut guard = EDGES.lock();
-    let map = guard.get_or_insert_with(HashMap::new);
+    let map = guard.get_or_insert_with(AHashMap::new);
     if map.len() >= MAX_EDGES && !map.contains_key(&key) {
         OVERFLOW.fetch_add(1, Ordering::Relaxed);
         return;

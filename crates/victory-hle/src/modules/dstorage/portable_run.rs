@@ -41,6 +41,7 @@ impl ErrorState {
 /// each signal once everything before it completed.
 pub(super) fn run_batch(errors: &ErrorState, cmds: &[Command]) {
     let mut batch_err = S_OK;
+    let mut reads: Vec<Request> = Vec::new();
     let mut i = 0usize;
     while i < cmds.len() {
         let seg_end = cmds[i..]
@@ -48,7 +49,7 @@ pub(super) fn run_batch(errors: &ErrorState, cmds: &[Command]) {
             .position(|c| matches!(c, Command::Signal { .. }))
             .map_or(cmds.len(), |p| i + p);
         if seg_end > i {
-            batch_err = run_segment(errors, &cmds[i..seg_end], batch_err);
+            batch_err = run_segment(errors, &cmds[i..seg_end], batch_err, &mut reads);
         }
         if let Some(&Command::Signal { fence, value }) = cmds.get(seg_end) {
             // The fence is our own D3D12 fence (host code: `victory-gpu`'s
@@ -66,8 +67,7 @@ pub(super) fn run_batch(errors: &ErrorState, cmds: &[Command]) {
 /// plain-memory reads with pairwise disjoint destinations, allowing one fused
 /// parallel + coalesced `execute_all` call while updating statuses in order.
 pub(super) fn can_fuse_across_status(cmds: &[Command]) -> bool {
-    let (mut spans, mut in_span) = (0usize, false);
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let (mut spans, mut read_count, mut in_span) = (0usize, 0usize, false);
     for cmd in cmds {
         match cmd {
             Command::Read(r) => {
@@ -79,17 +79,25 @@ pub(super) fn can_fuse_across_status(cmds: &[Command]) -> bool {
                     return false;
                 }
                 let start = r.destination as usize;
-                let Some(end) = start.checked_add(r.destination_size as usize) else {
+                if start.checked_add(r.destination_size as usize).is_none() {
                     return false;
-                };
-                ranges.push((start, end));
+                }
+                read_count += 1;
             }
             Command::Status { .. } => in_span = false,
             Command::Signal { .. } => return false,
         }
     }
-    if spans < 2 || ranges.len() < 2 {
+    if spans < 2 || read_count < 2 {
         return false;
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(read_count);
+    for cmd in cmds {
+        if let Command::Read(r) = cmd {
+            let start = r.destination as usize;
+            let end = start + r.destination_size as usize;
+            ranges.push((start, end));
+        }
     }
     ranges.sort_unstable_by_key(|&(s, _)| s);
     ranges.windows(2).all(|w| w[0].1 <= w[1].0)
@@ -119,16 +127,21 @@ fn store_status(array: usize, index: u32, batch_err: i32) {
     release_instance(ptr);
 }
 
-fn run_segment(q: &ErrorState, seg: &[Command], mut batch_err: i32) -> i32 {
+fn run_segment(
+    q: &ErrorState,
+    seg: &[Command],
+    mut batch_err: i32,
+    reads: &mut Vec<Request>,
+) -> i32 {
+    reads.clear();
     if can_fuse_across_status(seg) {
-        let reads: Vec<Request> = seg
-            .iter()
-            .filter_map(|c| match *c {
-                Command::Read(r) => Some(r),
-                _ => None,
-            })
-            .collect();
-        let mut results = execute_all(&reads).into_iter();
+        for cmd in seg {
+            if let Command::Read(r) = *cmd {
+                reads.push(r);
+            }
+        }
+        let mut results = execute_all(reads).into_iter();
+        reads.clear();
         for cmd in seg {
             match *cmd {
                 Command::Read(req) => {
@@ -145,19 +158,18 @@ fn run_segment(q: &ErrorState, seg: &[Command], mut batch_err: i32) -> i32 {
         }
         return batch_err;
     }
-    let mut reads: Vec<Request> = Vec::new();
     for cmd in seg {
         match *cmd {
             Command::Read(req) => reads.push(req),
             Command::Status { array, index } => {
-                batch_err = run_reads(q, &mut reads, batch_err);
+                batch_err = run_reads(q, reads, batch_err);
                 store_status(array, index, batch_err);
                 batch_err = S_OK;
             }
             Command::Signal { .. } => {}
         }
     }
-    run_reads(q, &mut reads, batch_err)
+    run_reads(q, reads, batch_err)
 }
 
 /// Runs the reads gathered since the last status or signal -- together, on the

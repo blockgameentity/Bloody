@@ -226,9 +226,22 @@ pub struct QueueState {
 }
 
 /// `VICTORY_DSTORAGE_ASYNC` (default on, `=0` = `Submit` completes before it returns).
+#[inline]
 fn async_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_DSTORAGE_ASYNC").is_some_and(|v| v == "0"))
+    use std::sync::atomic::AtomicU8;
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => init_async_enabled(&ON),
+    }
+}
+
+#[cold]
+fn init_async_enabled(state: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_DSTORAGE_ASYNC").is_some_and(|v| v == "0");
+    state.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+    on
 }
 
 impl QueueState {
@@ -342,21 +355,41 @@ extern "win64" fn enqueue_signal(this: QueueRef, fence: *mut c_void, value: u64)
 extern "win64" fn submit(this: QueueRef) {
     let started = std::time::Instant::now();
     let q = &unsafe { &*this }.state;
+    let cap = usize::from(q.capacity).min(256);
     match q.executor() {
         // The command list is taken and handed over under one lock, so two
         // threads submitting on one queue cannot swap their submissions.
         Some(exec) => {
             let mut pending = q.pending.lock();
-            let cmds = std::mem::take(&mut *pending);
-            super::portable_reads::unsubmitted(-(cmds.len() as i64));
-            if !cmds.is_empty() {
-                exec.push(cmds);
+            if pending.is_empty() {
+                drop(pending);
+                super::portable_reads::submitted(started);
+                return;
             }
+            let fresh = exec.take_vec(cap);
+            let cmds = std::mem::replace(&mut *pending, fresh);
+            super::portable_reads::unsubmitted(-(cmds.len() as i64));
+            drop(pending);
+            exec.push(cmds);
         }
         None => {
-            let cmds = std::mem::take(&mut *q.pending.lock());
-            super::portable_reads::unsubmitted(-(cmds.len() as i64));
+            let mut cmds = {
+                let mut pending = q.pending.lock();
+                if pending.is_empty() {
+                    drop(pending);
+                    super::portable_reads::submitted(started);
+                    return;
+                }
+                let cmds = std::mem::take(&mut *pending);
+                super::portable_reads::unsubmitted(-(cmds.len() as i64));
+                cmds
+            };
             run_batch(&q.errors, &cmds);
+            cmds.clear();
+            let mut pending = q.pending.lock();
+            if pending.is_empty() {
+                *pending = cmds;
+            }
         }
     }
     super::portable_reads::submitted(started);

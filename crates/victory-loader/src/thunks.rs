@@ -257,7 +257,6 @@ movq 0x00(%rsp), %rcx\n\
 movq 0x08(%rsp), %rdx\n\
 movq 0x10(%rsp), %r8\n\
 movq 0x18(%rsp), %r9\n\
-movq 0x20(%rsp), %rax\n\
 movq 0x38(%rsp), %rdi\n\
 movq 0x140(%rsp), %rsi\n\
 addq $0x148, %rsp\n\

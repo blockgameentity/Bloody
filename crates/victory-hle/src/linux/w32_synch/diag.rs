@@ -1,6 +1,8 @@
 //! Diagnostics of the wait objects: which title routine is waiting, and who
 //! signals a handle (`VICTORY_WATCH_HANDLE`).
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use parking_lot::Mutex;
 
 /// The innermost *title* frame on this thread's stack: which of the title's
@@ -17,13 +19,13 @@ enum WatchMode {
     Handles(Box<[usize]>),
 }
 
-/// `VICTORY_WATCH_HANDLE=<hex>[,<hex>...]`: a signal on one of these handles
-/// is logged with the thread and the title frame that sent it (who is meant
-/// to wake a thread that waits forever).
-#[inline]
-pub(super) fn watched(handle: usize, what: &str) {
-    static MODE: std::sync::OnceLock<WatchMode> = std::sync::OnceLock::new();
-    let mode = MODE.get_or_init(|| {
+/// 0 = uninitialized, 1 = off, 2 = active (`All` or `Handles`).
+static WATCH_STATE: AtomicU8 = AtomicU8::new(0);
+static WATCH_MODE: std::sync::OnceLock<WatchMode> = std::sync::OnceLock::new();
+
+#[cold]
+fn init_watch() -> u8 {
+    let mode = WATCH_MODE.get_or_init(|| {
         let Ok(v) = std::env::var("VICTORY_WATCH_HANDLE") else {
             return WatchMode::Off;
         };
@@ -41,6 +43,16 @@ pub(super) fn watched(handle: usize, what: &str) {
             WatchMode::Handles(handles)
         }
     });
+    let state = if matches!(mode, WatchMode::Off) { 1 } else { 2 };
+    WATCH_STATE.store(state, Ordering::Release);
+    state
+}
+
+#[cold]
+fn check_watched(handle: usize, what: &str) {
+    let Some(mode) = WATCH_MODE.get() else {
+        return;
+    };
     match mode {
         WatchMode::Off => {}
         WatchMode::Handles(list) => {
@@ -71,6 +83,21 @@ pub(super) fn watched(handle: usize, what: &str) {
     }
 }
 
+/// `VICTORY_WATCH_HANDLE=<hex>[,<hex>...]`: a signal on one of these handles
+/// is logged with the thread and the title frame that sent it (who is meant
+/// to wake a thread that waits forever).
+#[inline]
+pub(super) fn watched(handle: usize, what: &str) {
+    let state = WATCH_STATE.load(Ordering::Relaxed);
+    if state == 1 {
+        return;
+    }
+    if state == 0 && init_watch() == 1 {
+        return;
+    }
+    check_watched(handle, what);
+}
+
 #[cold]
 fn log_watched(handle: usize, what: &str) {
     let thread = std::thread::current();
@@ -79,6 +106,21 @@ fn log_watched(handle: usize, what: &str) {
         thread.name().unwrap_or("unnamed"),
         title_frame()
     );
+}
+
+fn wait_trace_raw() -> bool {
+    static RAW: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init(flag: &AtomicU8) -> bool {
+        let on = std::env::var("VICTORY_WAIT_TRACE").is_ok_and(|v| v == "raw");
+        flag.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+        on
+    }
+    match RAW.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => init(&RAW),
+    }
 }
 
 pub(super) fn title_frame() -> String {
@@ -110,7 +152,7 @@ pub(super) fn title_frame() -> String {
     }
     let mut raw_tail = String::new();
     // `VICTORY_WAIT_TRACE=raw`: every word of the scan that the image owns, call or not.
-    if std::env::var("VICTORY_WAIT_TRACE").is_ok_and(|v| v == "raw") {
+    if wait_trace_raw() {
         let raw: Vec<String> = words
             .iter()
             .filter(|w| victory_loader::linux::seh::locate(**w).starts_with("game_scarlett"))

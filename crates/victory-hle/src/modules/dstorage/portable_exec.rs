@@ -48,9 +48,22 @@ thread_local! {
     static READS_SINCE_TRIM: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+#[inline]
 fn coalesce_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_DSTORAGE_COALESCE").is_some_and(|v| v == "0"))
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => init_coalesce_enabled(&ON),
+    }
+}
+
+#[cold]
+fn init_coalesce_enabled(state: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_DSTORAGE_COALESCE").is_some_and(|v| v == "0");
+    state.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 /// The workers reads run on: one per core up to 16, named so a stack dump
@@ -132,7 +145,7 @@ fn prefetch_coalesced(reads: &[Request]) -> Vec<Option<Prefetched>> {
     const MAX_GAP: u64 = 64 << 10;
     const MAX_SPAN: u64 = 2 << 20;
 
-    let mut items: Vec<(usize, u64, u64, usize)> = Vec::new();
+    let mut items: Vec<(usize, u64, u64, usize)> = Vec::with_capacity(reads.len());
     for (idx, r) in reads.iter().enumerate() {
         if r.options & MEMORY_SOURCE != 0 || !plausible_object(r.source) {
             continue;
@@ -152,16 +165,16 @@ fn prefetch_coalesced(reads: &[Request]) -> Vec<Option<Prefetched>> {
         file: usize,
         start: u64,
         end: u64,
-        members: Vec<(usize, u64, usize)>,
+        first: usize,
+        count: usize,
     }
     let mut spans: Vec<Span> = Vec::new();
     let mut i = 0;
     while i < items.len() {
-        let (file, start, mut end, idx0) = items[i];
-        let mut members = vec![(idx0, start, (end - start) as usize)];
+        let (file, start, mut end, _) = items[i];
         let mut j = i + 1;
         while j < items.len() {
-            let (f2, s2, e2, idx2) = items[j];
+            let (f2, s2, e2, _) = items[j];
             if f2 != file || s2 > end.saturating_add(MAX_GAP) {
                 break;
             }
@@ -170,11 +183,10 @@ fn prefetch_coalesced(reads: &[Request]) -> Vec<Option<Prefetched>> {
                 break;
             }
             end = new_end;
-            members.push((idx2, s2, (e2 - s2) as usize));
             j += 1;
         }
-        if members.len() >= 2 {
-            spans.push(Span { file, start, end, members });
+        if j - i >= 2 {
+            spans.push(Span { file, start, end, first: i, count: j - i });
         }
         i = j;
     }
@@ -209,11 +221,11 @@ fn prefetch_coalesced(reads: &[Request]) -> Vec<Option<Prefetched>> {
     let mut out: Vec<Option<Prefetched>> = (0..reads.len()).map(|_| None).collect();
     for (span, buf) in spans.into_iter().zip(bufs) {
         let Some(buf) = buf else { continue };
-        for (idx, off, len) in span.members {
+        for &(_, off, end, idx) in &items[span.first..span.first + span.count] {
             out[idx] = Some(Prefetched {
                 buf: std::sync::Arc::clone(&buf),
                 start: (off - span.start) as usize,
-                len,
+                len: (end - off) as usize,
             });
         }
     }
@@ -580,9 +592,22 @@ fn advise_willneed(file: &DStorageFile, offset: u64, len: usize) {
 
 /// Whether a plain-destination read marks the images made from its bytes
 /// (`VICTORY_DSTORAGE_REMAKE=0` = the old behaviour: only page-list reads do).
+#[inline]
 fn remake_on_read() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_REMAKE").is_none_or(|v| v != "0"))
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => init_remake_on_read(&ON),
+    }
+}
+
+#[cold]
+fn init_remake_on_read(state: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_DSTORAGE_REMAKE").is_none_or(|v| v != "0");
+    state.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 #[path = "portable_codec.rs"]

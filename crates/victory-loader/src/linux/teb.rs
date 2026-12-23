@@ -168,6 +168,7 @@ thread_local! {
 }
 
 /// The calling thread's TEB; null if it has none.
+#[inline]
 pub fn current() -> *mut Teb {
     CURRENT.get()
 }
@@ -178,6 +179,7 @@ pub(crate) fn set_current(teb: *mut Teb) {
 }
 
 /// `GetLastError` of the calling thread.
+#[inline]
 pub fn last_error() -> u32 {
     let teb = current();
     if teb.is_null() {
@@ -188,6 +190,7 @@ pub fn last_error() -> u32 {
 }
 
 /// `SetLastError` of the calling thread.
+#[inline]
 pub fn set_last_error(code: u32) {
     let teb = current();
     if teb.is_null() {
@@ -334,6 +337,7 @@ thread_local! {
 
 /// The calling thread's `TlsSlots` (TEB +0x1480): the 64 values behind
 /// `TlsGetValue`, valid for as long as the thread lives.
+#[inline]
 pub fn tls_slots() -> *mut usize {
     let teb = current();
     if teb.is_null() {

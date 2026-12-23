@@ -127,6 +127,7 @@ pub fn tracing() -> bool {
 ///
 /// Never reads the environment, never allocates. Off until [`tracing`] has
 /// answered, which happens before any stub is emitted.
+#[inline]
 fn enabled() -> bool {
     ON.load(std::sync::atomic::Ordering::Relaxed) == 1
         && !REPORTING.load(std::sync::atomic::Ordering::Relaxed)
@@ -243,7 +244,9 @@ pub extern "C" fn trace_enter(
         for (i, word) in [a, b, c, d].into_iter().enumerate() {
             ARGS[at * 4 + i].store(word, std::sync::atomic::Ordering::Relaxed);
         }
-        crate::trace_args::capture(at, site.preview, a, b, c);
+        if site.preview != crate::trace_args::PreviewKind::None {
+            crate::trace_args::capture(at, site.preview, a, b, c);
+        }
     }
     #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
     {

@@ -70,9 +70,19 @@ struct GuestThread {
 /// The handles of the threads this module made, and their state.
 static THREADS: parking_lot::RwLock<Vec<&'static GuestThread>> = parking_lot::RwLock::new(Vec::new());
 
+#[inline]
 fn hle_trace_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HLE_TRACE").is_some())
+    use std::sync::atomic::AtomicU8;
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_HLE_TRACE").is_some();
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 /// The priority every thread of the process runs at, as `SetProcessPriorityBoost`

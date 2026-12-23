@@ -31,6 +31,8 @@ struct Job {
 
 struct Inner {
     jobs: VecDeque<Job>,
+    free: Vec<Vec<Command>>,
+    drain_waiters: u32,
     running: bool,
     closing: bool,
 }
@@ -46,6 +48,8 @@ pub(super) struct Executor {
     thread: Option<JoinHandle<()>>,
 }
 
+const MAX_POOLED_VECS: usize = 8;
+
 impl Executor {
     /// Starts the worker, or says why it could not start.
     pub(super) fn spawn(errors: Arc<ErrorState>) -> std::io::Result<Self> {
@@ -54,6 +58,8 @@ impl Executor {
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner {
                 jobs: VecDeque::new(),
+                free: Vec::new(),
+                drain_waiters: 0,
                 running: false,
                 closing: false,
             }),
@@ -73,16 +79,31 @@ impl Executor {
         })
     }
 
+    /// Pops a recycled empty command buffer, or allocates one sized to `cap`.
+    pub(super) fn take_vec(&self, cap: usize) -> Vec<Command> {
+        self.shared
+            .inner
+            .lock()
+            .free
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(cap))
+    }
+
     /// Queues one submission behind the ones before it.
     pub(super) fn push(&self, cmds: Vec<Command>) {
         let mut inner = self.shared.inner.lock();
+        let was_running = inner.running;
         inner.jobs.push_back(Job {
             cmds,
             queued: Instant::now(),
         });
-        portable_reads::async_depth(inner.jobs.len() + usize::from(inner.running));
+        portable_reads::async_depth(inner.jobs.len() + usize::from(was_running));
         drop(inner);
-        self.shared.work.notify_one();
+        // If `running` is true, the worker will loop back and pop from `jobs`
+        // under `inner` before ever waiting on `work`.
+        if !was_running {
+            self.shared.work.notify_one();
+        }
     }
 
     /// Waits until every submission pushed so far has completed.
@@ -90,8 +111,12 @@ impl Executor {
         let start = Instant::now();
         let mut inner = self.shared.inner.lock();
         let waited = !inner.jobs.is_empty() || inner.running;
-        while !inner.jobs.is_empty() || inner.running {
-            self.shared.idle.wait(&mut inner);
+        if waited {
+            inner.drain_waiters = inner.drain_waiters.saturating_add(1);
+            while !inner.jobs.is_empty() || inner.running {
+                self.shared.idle.wait(&mut inner);
+            }
+            inner.drain_waiters = inner.drain_waiters.saturating_sub(1);
         }
         drop(inner);
         if waited {
@@ -112,7 +137,7 @@ impl Drop for Executor {
 
 fn work(shared: &Shared, errors: &ErrorState) {
     loop {
-        let job = {
+        let mut job = {
             let mut inner = shared.inner.lock();
             loop {
                 if let Some(job) = inner.jobs.pop_front() {
@@ -133,9 +158,16 @@ fn work(shared: &Shared, errors: &ErrorState) {
             tracing::error!("dstorage(portable): a submission panicked on its worker; its statuses stay pending");
         }
         portable_reads::async_job(job.queued, started);
-        let mut inner = shared.inner.lock();
-        inner.running = false;
-        if inner.jobs.is_empty() {
+        job.cmds.clear();
+        let notify_idle = {
+            let mut inner = shared.inner.lock();
+            if inner.free.len() < MAX_POOLED_VECS && job.cmds.capacity() > 0 {
+                inner.free.push(job.cmds);
+            }
+            inner.running = false;
+            inner.jobs.is_empty() && inner.drain_waiters > 0
+        };
+        if notify_idle {
             shared.idle.notify_all();
         }
     }

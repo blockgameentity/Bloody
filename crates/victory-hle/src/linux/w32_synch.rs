@@ -312,11 +312,20 @@ impl Waitable {
 /// Cached wait-diagnostics switch (`VICTORY_HLE_TRACE` or `VICTORY_WAIT_TRACE`).
 #[inline]
 fn wait_trace_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_HLE_TRACE").is_some()
-            || std::env::var_os("VICTORY_WAIT_TRACE").is_some()
-    })
+    use std::sync::atomic::AtomicU8;
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init(flag: &AtomicU8) -> bool {
+        let on = std::env::var_os("VICTORY_HLE_TRACE").is_some()
+            || std::env::var_os("VICTORY_WAIT_TRACE").is_some();
+        flag.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+        on
+    }
+    match ON.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => init(&ON),
+    }
 }
 
 /// A signal that meets a blocked waiter leaves its time, call site and thread on the object, so the
@@ -465,12 +474,22 @@ fn wait_one(handle: usize, milliseconds: u32, marker: usize) -> u32 {
     }
     let crit_begin = victory_core::critpath::wait_begin();
     let _budget = victory_gpu::counters::time(victory_gpu::counters::Stage::GuestWait);
-    let deadline = (milliseconds != INFINITE).then(|| Deadline::after(milliseconds));
+    let sites_on = sites::on();
     let trace = wait_trace_enabled();
-    let began = trace.then(Instant::now);
+    let need_real_now = trace || sites_on || (milliseconds != INFINITE && !locked());
+    let entry_now = need_real_now.then(Instant::now);
+    let deadline = (milliseconds != INFINITE).then(|| {
+        if locked() {
+            Deadline::Locked(titled_ns() + u64::from(milliseconds) * 1_000_000)
+        } else {
+            let now = entry_now.unwrap_or_else(Instant::now);
+            Deadline::Real(now + Duration::from_millis(u64::from(milliseconds)))
+        }
+    });
+    let began = trace.then(|| entry_now.unwrap_or_else(Instant::now));
     let mut said = false;
     // The wait graph (`sites`): this wait's title call site and start, and a count the signallers see.
-    let measured = sites::on().then(|| (sites::call_site(marker), sites::now_ns()));
+    let measured = sites_on.then(|| (sites::call_site(marker), sites::ns_of(entry_now.unwrap_or_else(Instant::now))));
     state.waiters += 1;
     let finish = |mut state: parking_lot::MutexGuard<'_, State>, timed_out: bool| {
         state.waiters -= 1;
@@ -555,7 +574,7 @@ pub extern "win64" fn CreateEventExW(
 /// `SetEvent`: signalled, and a manual-reset event stays so.
 pub extern "win64" fn SetEvent(handle: usize) -> i32 {
     let frame = 0u8;
-    let marker = sites::frame_marker(&frame);
+    let marker = if sites::on() { sites::frame_marker(&frame) } else { 0 };
     watched(handle, "SetEvent");
     victory_core::critpath::signal(handle as u64, 0);
     let Some(object) = object(handle) else {
@@ -574,13 +593,15 @@ pub extern "win64" fn SetEvent(handle: usize) -> i32 {
         let mut state = object.state.lock();
         state.count = 1;
         note_signal(&mut state, marker);
-        if state.manual {
-            object.changed.notify_all();
-        } else {
-            object.changed.notify_one();
+        if state.waiters > 0 {
+            if state.manual {
+                object.changed.notify_all();
+            } else {
+                object.changed.notify_one();
+            }
         }
-        wake_multi();
     }
+    wake_multi();
     1
 }
 
@@ -626,21 +647,30 @@ pub extern "win64" fn CreateMutexExW(
 /// `ReleaseMutex`: one level of ownership, and the last wakes a waiter.
 pub extern "win64" fn ReleaseMutex(handle: usize) -> i32 {
     let frame = 0u8;
-    let marker = sites::frame_marker(&frame);
+    let marker = if sites::on() { sites::frame_marker(&frame) } else { 0 };
     let Some(object) = object(handle) else {
         teb::set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     };
-    let mut state = object.state.lock();
-    if state.owner != thread_id() {
-        // Not this thread's to release: a title bug, and Windows says "no".
-        return 0;
-    }
-    state.recursion = state.recursion.saturating_sub(1);
-    if state.recursion == 0 {
-        state.owner = 0;
-        stamp_for_waiters(&mut state, marker);
-        object.changed.notify_one();
+    let released = {
+        let mut state = object.state.lock();
+        if state.owner != thread_id() {
+            // Not this thread's to release: a title bug, and Windows says "no".
+            return 0;
+        }
+        state.recursion = state.recursion.saturating_sub(1);
+        if state.recursion == 0 {
+            state.owner = 0;
+            stamp_for_waiters(&mut state, marker);
+            if state.waiters > 0 {
+                object.changed.notify_one();
+            }
+            true
+        } else {
+            false
+        }
+    };
+    if released {
         wake_multi();
     }
     1
@@ -685,7 +715,7 @@ pub extern "win64" fn CreateSemaphoreExW(
 /// and reports the count before the release when asked.
 pub extern "win64" fn ReleaseSemaphore(handle: usize, release: i32, previous: *mut i32) -> i32 {
     let frame = 0u8;
-    let marker = sites::frame_marker(&frame);
+    let marker = if sites::on() { sites::frame_marker(&frame) } else { 0 };
     let Some(object) = object(handle) else {
         teb::set_last_error(ERROR_INVALID_HANDLE);
         return 0;
@@ -693,32 +723,43 @@ pub extern "win64" fn ReleaseSemaphore(handle: usize, release: i32, previous: *m
     let release = u32::try_from(release).unwrap_or(0);
     watched(handle, "ReleaseSemaphore");
     victory_core::critpath::signal(handle as u64, 0);
-    let mut state = object.state.lock();
-    if let Some(had) = release
-        .checked_add(state.count)
-        .filter(|sum| *sum <= state.max)
-    {
-        if !previous.is_null() {
-            // SAFETY: the title passes its own out-parameter, or NULL.
-            unsafe { previous.write_unaligned(state.count as i32) };
+    let ok = {
+        let mut state = object.state.lock();
+        if let Some(had) = release
+            .checked_add(state.count)
+            .filter(|sum| *sum <= state.max)
+        {
+            if !previous.is_null() {
+                // SAFETY: the title passes its own out-parameter, or NULL.
+                unsafe { previous.write_unaligned(state.count as i32) };
+            }
+            state.count = had;
+            note_signal(&mut state, marker);
+            if state.waiters > 0 {
+                if release == 1 {
+                    object.changed.notify_one();
+                } else if release > 1 {
+                    object.changed.notify_all();
+                }
+            }
+            true
+        } else {
+            false
         }
-        state.count = had;
-        note_signal(&mut state, marker);
-        if release == 1 {
-            object.changed.notify_one();
-        } else if release > 1 {
-            object.changed.notify_all();
-        }
+    };
+    if ok {
         wake_multi();
-        return 1;
+        1
+    } else {
+        0
     }
-    0
 }
 
 /// `WaitForSingleObject`: the object, or a timeout.
 pub extern "win64" fn WaitForSingleObject(handle: usize, milliseconds: u32) -> u32 {
     let frame = 0u8;
-    wait_one(handle, milliseconds, sites::frame_marker(&frame))
+    let marker = if sites::on() { sites::frame_marker(&frame) } else { 0 };
+    wait_one(handle, milliseconds, marker)
 }
 
 /// `WaitForSingleObjectEx`: there is no alertable state here, so the timeout
@@ -729,7 +770,8 @@ pub extern "win64" fn WaitForSingleObjectEx(
     _alertable: i32,
 ) -> u32 {
     let frame = 0u8;
-    wait_one(handle, milliseconds, sites::frame_marker(&frame))
+    let marker = if sites::on() { sites::frame_marker(&frame) } else { 0 };
+    wait_one(handle, milliseconds, marker)
 }
 
 /// `WaitForMultipleObjects`: any of them, or all of them.

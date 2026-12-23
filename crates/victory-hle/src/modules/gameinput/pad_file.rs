@@ -8,6 +8,7 @@
 //! every 50 ms.
 
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -27,6 +28,32 @@ struct Live {
 }
 
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
+/// 0 = uninitialized, 1 = disabled (`VICTORY_PAD_FILE` unset), 2 = enabled.
+static STATE: AtomicU8 = AtomicU8::new(0);
+
+#[cold]
+fn init_state() -> u8 {
+    let mut guard = LIVE.lock();
+    let cur = STATE.load(Ordering::Acquire);
+    if cur != 0 {
+        return cur;
+    }
+    let Some(path) = std::env::var_os("VICTORY_PAD_FILE") else {
+        STATE.store(1, Ordering::Release);
+        return 1;
+    };
+    tracing::info!(file = %std::path::Path::new(&path).display(), "pad presses are read from a file as it grows (VICTORY_PAD_FILE)");
+    let at = std::fs::metadata(&path).map_or(0, |m| m.len());
+    *guard = Some(Live {
+        path: path.into(),
+        at,
+        rest: String::new(),
+        checked: Instant::now(),
+        held: Vec::new(),
+    });
+    STATE.store(2, Ordering::Release);
+    2
+}
 
 fn button(name: &str) -> Option<u32> {
     use super::{A, B, DOWN, LEFT, LEFT_SHOULDER, MENU, RIGHT, RIGHT_SHOULDER, UP, VIEW, X, Y};
@@ -69,21 +96,14 @@ fn line(text: &str, read: Instant) -> Option<Press> {
 
 /// The buttons the file holds down now (0 when `VICTORY_PAD_FILE` is unset).
 pub(super) fn buttons() -> u32 {
-    let mut guard = LIVE.lock();
-    if guard.is_none() {
-        let Some(path) = std::env::var_os("VICTORY_PAD_FILE") else {
-            return 0;
-        };
-        tracing::info!(file = %std::path::Path::new(&path).display(), "pad presses are read from a file as it grows (VICTORY_PAD_FILE)");
-        let at = std::fs::metadata(&path).map_or(0, |m| m.len());
-        *guard = Some(Live {
-            path: path.into(),
-            at,
-            rest: String::new(),
-            checked: Instant::now(),
-            held: Vec::new(),
-        });
+    let state = STATE.load(Ordering::Relaxed);
+    if state == 1 {
+        return 0;
     }
+    if state == 0 && init_state() == 1 {
+        return 0;
+    }
+    let mut guard = LIVE.lock();
     let Some(live) = guard.as_mut() else { return 0 };
     let now = Instant::now();
     if now.duration_since(live.checked) >= Duration::from_millis(50) {

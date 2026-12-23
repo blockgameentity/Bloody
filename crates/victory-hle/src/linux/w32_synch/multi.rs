@@ -4,8 +4,7 @@
 //! instead of up to 1 ms of `thread::sleep` polling (which also costs the
 //! timer slack). Off until a live A/B: `VICTORY_WAIT_WAKE=1` turns it on (default = the old polling).
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
@@ -20,9 +19,20 @@ static WAITERS: AtomicU32 = AtomicU32::new(0);
 /// (not through the three notify sites) is still seen within this.
 const SAFETY_SLICE: Duration = Duration::from_millis(20);
 
+#[inline]
 pub(super) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_WAIT_WAKE").is_ok_and(|v| v == "1"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init(flag: &AtomicU8) -> bool {
+        let on = std::env::var("VICTORY_WAIT_WAKE").is_ok_and(|v| v == "1");
+        flag.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+        on
+    }
+    match ON.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => init(&ON),
+    }
 }
 
 /// Called by every signaller after it changed an object (state lock may be held).

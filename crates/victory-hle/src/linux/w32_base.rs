@@ -246,6 +246,14 @@ fn monotonic() -> std::time::Duration {
     clock::now()
 }
 
+#[inline]
+fn monotonic_ns() -> u64 {
+    if let Some(ns) = victory_core::frame_clock::now() {
+        return ns;
+    }
+    clock::now_ns()
+}
+
 /// Whether the title's time is the locked clock (`VICTORY_FRAME_STEP`, PLAN
 /// §24 R1): time then moves with presents, not with the host.
 fn locked() -> bool {
@@ -258,11 +266,9 @@ fn locked() -> bool {
 /// so a `Sleep`, a timeout and a timestamp cannot disagree about what time it
 /// is. `QueryPerformanceCounter` and `GetTickCount64` reach the locked clock
 /// through [`monotonic`] instead, because they are the same instant in ns.
+#[inline]
 fn titled_ns() -> u64 {
-    match victory_core::frame_clock::now() {
-        Some(ns) => ns,
-        None => monotonic().as_nanos() as u64,
-    }
+    monotonic_ns()
 }
 
 /// When a wait of the title's time ends.
@@ -307,7 +313,7 @@ pub unsafe extern "win64" fn QueryPerformanceCounter(out: *mut i64) -> c_int {
         return 0;
     }
     // SAFETY: checked non-null; the title passes room for a `LARGE_INTEGER`.
-    unsafe { out.write(monotonic().as_nanos() as i64) };
+    unsafe { out.write(monotonic_ns() as i64) };
     1
 }
 
@@ -453,8 +459,6 @@ pub unsafe extern "win64" fn InitializeSListHead(head: *mut u64) {
 /// and `RawMutex::unlock` are exactly that pair.
 pub struct Lock {
     mutex: parking_lot::RawMutex,
-    /// Windows' `LockCount`: `-1` while free, the recursion count otherwise.
-    held: std::sync::atomic::AtomicI32,
 }
 
 /// `CRITICAL_SECTION`, as the title allocates it: six 8-byte fields.
@@ -490,7 +494,6 @@ unsafe fn initialize(section: *mut CriticalSection, spin: usize) {
     }
     let lock = Box::into_raw(Box::new(Lock {
         mutex: parking_lot::RawMutex::INIT,
-        held: std::sync::atomic::AtomicI32::new(0),
     })) as *const Lock;
     // SAFETY: checked non-null; the title passes its own structure.
     unsafe {
@@ -552,8 +555,6 @@ pub unsafe extern "win64" fn EnterCriticalSection(section: *mut CriticalSection)
     section.recursion_count += 1;
     section.owning_thread = tid;
     section.lock_count = section.recursion_count as i32 - 1;
-    lock.held
-        .store(section.lock_count, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// `LeaveCriticalSection`.
@@ -573,8 +574,6 @@ pub unsafe extern "win64" fn LeaveCriticalSection(section: *mut CriticalSection)
     }
     section.recursion_count -= 1;
     section.lock_count = section.recursion_count as i32 - 1;
-    lock.held
-        .store(section.lock_count, std::sync::atomic::Ordering::Relaxed);
     if section.recursion_count == 0 {
         section.owning_thread = 0;
         // SAFETY: this thread took the lock in `EnterCriticalSection`, and a
@@ -605,8 +604,6 @@ pub unsafe extern "win64" fn TryEnterCriticalSection(section: *mut CriticalSecti
     section.recursion_count += 1;
     section.owning_thread = tid;
     section.lock_count = section.recursion_count as i32 - 1;
-    lock.held
-        .store(section.lock_count, std::sync::atomic::Ordering::Relaxed);
     1
 }
 
@@ -640,7 +637,6 @@ unsafe fn initialize_srw(lock: *mut SrwLock) {
     }
     let made = Box::into_raw(Box::new(Lock {
         mutex: parking_lot::RawMutex::INIT,
-        held: std::sync::atomic::AtomicI32::new(0),
     })) as SrwLock;
     // SAFETY: checked non-null; the title passes its own structure.
     unsafe { lock.write(made) };
@@ -670,14 +666,12 @@ pub unsafe extern "win64" fn AcquireSRWLockExclusive(lock: *mut SrwLock) {
     if let Some(state) = unsafe { srw(lock) } {
         // SAFETY: the raw lock is released by `ReleaseSRWLockExclusive`.
         unsafe { state.mutex.lock() };
-        state.held.store(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 /// `ReleaseSRWLockExclusive`.
 pub unsafe extern "win64" fn ReleaseSRWLockExclusive(lock: *mut SrwLock) {
     if let Some(state) = unsafe { srw(lock) } {
-        state.held.store(0, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: this thread took it in `AcquireSRWLockExclusive`.
         unsafe { state.mutex.unlock() };
     }
@@ -687,14 +681,7 @@ pub unsafe extern "win64" fn ReleaseSRWLockExclusive(lock: *mut SrwLock) {
 pub unsafe extern "win64" fn TryAcquireSRWLockExclusive(lock: *mut SrwLock) -> u8 {
     match unsafe { srw(lock) } {
         // SAFETY: the lock is the title's, initialised before use.
-        Some(state) => {
-            if unsafe { state.mutex.try_lock() } {
-                state.held.store(1, std::sync::atomic::Ordering::Relaxed);
-                1
-            } else {
-                0
-            }
-        }
+        Some(state) => u8::from(unsafe { state.mutex.try_lock() }),
         None => 0,
     }
 }
@@ -723,8 +710,13 @@ pub unsafe extern "win64" fn ReleaseSRWLockShared(lock: *mut SrwLock) {
 /// The wait is the classic pair: a generation counter behind a mutex, taken
 /// *before* the lock is released, so a wake that lands between the release and
 /// the sleep is not lost — it bumps the counter the waiter is about to check.
+struct GenState {
+    seq: u64,
+    waiters: u32,
+}
+
 struct Waiter {
-    generation: parking_lot::Mutex<u64>,
+    generation: parking_lot::Mutex<GenState>,
     woken: parking_lot::Condvar,
     /// The mutex the condition variable was last waited on with.
     /// `parking_lot` panics ("attempted to use a condition variable with more
@@ -740,6 +732,23 @@ struct Waiter {
 /// static one arrives as a null word and is made here on its first use.
 pub type ConditionVariable = *const Waiter;
 
+const WAITER_SHARDS: usize = 16;
+const WAITER_CACHE_LEN: usize = 16;
+
+#[repr(align(64))]
+struct WaiterShard(parking_lot::RwLock<Option<ahash::AHashMap<usize, &'static Waiter>>>);
+
+static WAITER_TABLE: [WaiterShard; WAITER_SHARDS] =
+    [const { WaiterShard(parking_lot::RwLock::new(None)) }; WAITER_SHARDS];
+
+thread_local! {
+    // 16 * 16 = 256 bytes inline (well under the 1 KiB ELF PT_TLS cap).
+    // Safe to cache indefinitely because `Waiter`s are leaked `'static` and
+    // keyed forever by the variable's address.
+    static WAITER_CACHE: std::cell::UnsafeCell<[(usize, *const Waiter); WAITER_CACHE_LEN]> =
+        const { std::cell::UnsafeCell::new([(0, std::ptr::null()); WAITER_CACHE_LEN]) };
+}
+
 /// The `Waiter` a `CONDITION_VARIABLE` names, made on its first use.
 ///
 /// Keyed by the variable's *address*, and deliberately not by writing a host
@@ -749,31 +758,52 @@ pub type ConditionVariable = *const Waiter;
 /// -- the bytes of the string "lName". The title owns those bytes, may reuse
 /// them, and never agreed to hold a number of ours; the table is ours to keep.
 fn waiter(cv: *mut ConditionVariable) -> Option<&'static Waiter> {
-    use std::sync::OnceLock;
     if cv.is_null() {
         return None;
     }
-    static MADE: OnceLock<parking_lot::RwLock<ahash::AHashMap<usize, &'static Waiter>>> =
-        OnceLock::new();
-    let table = MADE.get_or_init(|| parking_lot::RwLock::new(ahash::AHashMap::new()));
     let key = cv as usize;
-    if let Some(&w) = table.read().get(&key) {
-        return Some(w);
+    let cache_slot = ((key >> 4) ^ (key >> 9)) & (WAITER_CACHE_LEN - 1);
+    let cached = WAITER_CACHE.with(|cell| {
+        // SAFETY: thread-local, only accessed briefly without re-entrancy.
+        let entry = unsafe { (*cell.get())[cache_slot] };
+        if entry.0 == key { entry.1 } else { std::ptr::null() }
+    });
+    if !cached.is_null() {
+        // SAFETY: `Waiter` entries are leaked `'static` and never freed.
+        return Some(unsafe { &*cached });
     }
-    let mut table = table.write();
-    if let Some(&w) = table.get(&key) {
-        return Some(w);
-    }
-    // Leaked for the life of the process, like every other object a title
-    // makes here: a waiter can be inside a `wait` when the title discards
-    // the variable.
-    let w: &'static Waiter = Box::leak(Box::new(Waiter {
-        generation: parking_lot::Mutex::new(0),
-        woken: parking_lot::Condvar::new(),
-        paired: std::sync::atomic::AtomicUsize::new(0),
-        crit: parking_lot::Mutex::new(victory_core::critpath::Stamp::default()),
-    }));
-    table.insert(key, w);
+    let shard_idx = ((key >> 4) ^ (key >> 12)) & (WAITER_SHARDS - 1);
+    let shard = &WAITER_TABLE[shard_idx].0;
+    let found = {
+        let table = shard.read();
+        table.as_ref().and_then(|m| m.get(&key).copied())
+    };
+    let w = match found {
+        Some(w) => w,
+        None => {
+            let mut table = shard.write();
+            let map = table.get_or_insert_with(ahash::AHashMap::new);
+            if let Some(&w) = map.get(&key) {
+                w
+            } else {
+                // Leaked for the life of the process, like every other object a title
+                // makes here: a waiter can be inside a `wait` when the title discards
+                // the variable.
+                let w: &'static Waiter = Box::leak(Box::new(Waiter {
+                    generation: parking_lot::Mutex::new(GenState { seq: 0, waiters: 0 }),
+                    woken: parking_lot::Condvar::new(),
+                    paired: std::sync::atomic::AtomicUsize::new(0),
+                    crit: parking_lot::Mutex::new(victory_core::critpath::Stamp::default()),
+                }));
+                map.insert(key, w);
+                w
+            }
+        }
+    };
+    WAITER_CACHE.with(|cell| {
+        // SAFETY: thread-local, only accessed briefly without re-entrancy.
+        unsafe { (*cell.get())[cache_slot] = (key, w as *const Waiter) };
+    });
     Some(w)
 }
 /// `ERROR_TIMEOUT`: what a wait that ran out of time reports.
@@ -800,10 +830,11 @@ unsafe fn cs_leave_all(section: *mut CriticalSection) -> u32 {
 /// Records, and complains about, a wait that brings a second mutex to one
 /// condition variable.
 #[inline]
-fn pair(w: &Waiter, guard: &parking_lot::MutexGuard<'_, u64>) {
+fn pair(w: &Waiter, guard: &parking_lot::MutexGuard<'_, GenState>) {
     use parking_lot::lock_api::MutexGuard as _;
     use std::sync::atomic::Ordering;
-    let mutex = parking_lot::MutexGuard::mutex(guard) as *const parking_lot::Mutex<u64> as usize;
+    let mutex =
+        parking_lot::MutexGuard::mutex(guard) as *const parking_lot::Mutex<GenState> as usize;
     if w.paired.load(Ordering::Relaxed) == mutex {
         return;
     }
@@ -822,22 +853,25 @@ fn pair(w: &Waiter, guard: &parking_lot::MutexGuard<'_, u64>) {
 fn wait_on(w: &Waiter, milliseconds: u32) -> bool {
     let mut generation = w.generation.lock();
     pair(w, &generation);
-    let seen = *generation;
+    let seen = generation.seq;
     let until = (milliseconds != INFINITE).then(|| Deadline::after(milliseconds));
-    loop {
-        if *generation != seen {
-            return true;
+    generation.waiters = generation.waiters.saturating_add(1);
+    let woken = loop {
+        if generation.seq != seen {
+            break true;
         }
         match &until {
             None => w.woken.wait(&mut generation),
             Some(until) => {
                 let Some(left) = until.left() else {
-                    return false;
+                    break false;
                 };
                 w.woken.wait_for(&mut generation, left);
             }
         }
-    }
+    };
+    generation.waiters = generation.waiters.saturating_sub(1);
+    woken
 }
 
 /// Wakes `all` of the waiters (one, if not).
@@ -845,17 +879,20 @@ fn wake(cv: *mut ConditionVariable, all: bool) {
     let Some(w) = waiter(cv) else {
         return;
     };
-    {
+    let has_waiters = {
         let mut generation = w.generation.lock();
-        *generation = generation.wrapping_add(1);
+        generation.seq = generation.seq.wrapping_add(1);
         if victory_core::critpath::on() {
             *w.crit.lock() = victory_core::critpath::stamp();
         }
-    }
-    if all {
-        w.woken.notify_all();
-    } else {
-        w.woken.notify_one();
+        generation.waiters > 0
+    };
+    if has_waiters {
+        if all {
+            w.woken.notify_all();
+        } else {
+            w.woken.notify_one();
+        }
     }
 }
 
@@ -883,11 +920,12 @@ pub unsafe extern "win64" fn SleepConditionVariableCS(
     // released, so a wake cannot slip between the two.
     let mut generation = w.generation.lock();
     pair(w, &generation);
-    let seen = *generation;
+    let seen = generation.seq;
     // SAFETY: the title's own structure, which this thread holds.
     let depth = unsafe { cs_leave_all(section) };
+    generation.waiters = generation.waiters.saturating_add(1);
     let woken = loop {
-        if *generation != seen {
+        if generation.seq != seen {
             break true;
         }
         if milliseconds == INFINITE {
@@ -896,7 +934,7 @@ pub unsafe extern "win64" fn SleepConditionVariableCS(
         }
         let until = Deadline::after(milliseconds);
         let mut woken = true;
-        while *generation == seen {
+        while generation.seq == seen {
             let Some(left) = until.left() else {
                 woken = false;
                 break;
@@ -905,8 +943,11 @@ pub unsafe extern "win64" fn SleepConditionVariableCS(
         }
         break woken;
     };
+    generation.waiters = generation.waiters.saturating_sub(1);
     drop(generation);
-    crit_cv_end(crit_begin, w, woken, std::hint::black_box(&crit_frame) as *const u8 as usize);
+    if crit_begin != 0 {
+        crit_cv_end(crit_begin, w, woken, std::hint::black_box(&crit_frame) as *const u8 as usize);
+    }
     for _ in 0..depth {
         // SAFETY: forwarded; this thread held it that many times.
         unsafe { EnterCriticalSection(section) };
@@ -941,11 +982,12 @@ pub unsafe extern "win64" fn SleepConditionVariableSRW(
     let (crit_begin, crit_frame) = (victory_core::critpath::wait_begin(), 0u8);
     let mut generation = w.generation.lock();
     pair(w, &generation);
-    let seen = *generation;
+    let seen = generation.seq;
     // SAFETY: this thread took the lock in `AcquireSRWLockExclusive`/`Shared`.
     unsafe { state.mutex.unlock() };
+    generation.waiters = generation.waiters.saturating_add(1);
     let woken = loop {
-        if *generation != seen {
+        if generation.seq != seen {
             break true;
         }
         if milliseconds == INFINITE {
@@ -954,7 +996,7 @@ pub unsafe extern "win64" fn SleepConditionVariableSRW(
         }
         let until = Deadline::after(milliseconds);
         let mut woken = true;
-        while *generation == seen {
+        while generation.seq == seen {
             let Some(left) = until.left() else {
                 woken = false;
                 break;
@@ -963,8 +1005,11 @@ pub unsafe extern "win64" fn SleepConditionVariableSRW(
         }
         break woken;
     };
+    generation.waiters = generation.waiters.saturating_sub(1);
     drop(generation);
-    crit_cv_end(crit_begin, w, woken, std::hint::black_box(&crit_frame) as *const u8 as usize);
+    if crit_begin != 0 {
+        crit_cv_end(crit_begin, w, woken, std::hint::black_box(&crit_frame) as *const u8 as usize);
+    }
     // SAFETY: the same lock, re-taken by the thread that released it.
     unsafe { state.mutex.lock() };
     if woken {

@@ -294,9 +294,21 @@ fn merged(a: PadState, b: PadState) -> PadState {
 /// when a pad was switched on, it showed its controller-disconnected screen
 /// until the pad was off again. It also keeps a pad the host lists twice (its
 /// own slot and a remapper's) from being two players.
+#[inline]
 fn one_pad() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ONE_PAD").is_none_or(|v| v != "0"))
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init(flag: &AtomicU8) -> bool {
+        let on = std::env::var_os("VICTORY_ONE_PAD").is_none_or(|v| v != "0");
+        flag.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+        on
+    }
+    match ON.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => init(&ON),
+    }
 }
 
 #[repr(C)]
@@ -1588,6 +1600,23 @@ mod host {
     type GetState = unsafe extern "win64" fn(u32, *mut XINPUT_STATE) -> u32;
     type SetState = unsafe extern "win64" fn(u32, *const XINPUT_VIBRATION) -> u32;
 
+    #[inline]
+    fn gamepad_log_enabled() -> bool {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static ON: AtomicU8 = AtomicU8::new(0);
+        #[cold]
+        fn init(flag: &AtomicU8) -> bool {
+            let on = std::env::var_os("VICTORY_GAMEPAD_LOG").is_some_and(|v| v == "1");
+            flag.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
+        }
+        match ON.load(Ordering::Relaxed) {
+            1 => true,
+            2 => false,
+            _ => init(&ON),
+        }
+    }
+
     fn gameinput_shim() -> Option<(GetState, SetState)> {
         use windows_sys::Win32::Foundation::FreeLibrary;
         use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -1682,7 +1711,7 @@ mod host {
             // `VICTORY_GAMEPAD_LOG=1`: say which path answered each slot, once per slot, so a pad
             // that does not work can be told apart from a pad that is not there. GameInput's own
             // XInput says 1167 for every slot when the system one does not see the pad at all.
-            if std::env::var_os("VICTORY_GAMEPAD_LOG").is_some_and(|v| v == "1") {
+            if gamepad_log_enabled() {
                 use std::sync::atomic::{AtomicU8, Ordering};
                 static SAID: AtomicU8 = AtomicU8::new(0);
                 if SAID.load(Ordering::Relaxed) & (1 << slot) == 0 {
