@@ -61,10 +61,18 @@ pub(crate) struct Book {
     /// This frame: an args-producing kernel was dropped and its writes could not
     /// be resolved, so every indirect mesh/dispatch is suspect.
     wild: Option<String>,
-    /// Dropped dispatches per producer label.
-    drops: HashMap<String, u64>,
+    /// Dropped dispatches per producer label (`base` under lock + optional lock-free sharded counter in `quick`).
+    drops: HashMap<String, DropCount>,
+    /// Next free counter index in `quick.policy_counters`.
+    next_policy_counter: usize,
     /// The lock-free summary of this frame's ranges, for the global book (`VICTORY_TAINT_QUICK`).
     quick: Option<&'static Quick>,
+}
+
+#[derive(Default)]
+struct DropCount {
+    base: u64,
+    sharded: Option<(usize, u64)>,
 }
 
 /// What a dropped dispatch asks of its producer's name, made once per hash.
@@ -122,6 +130,7 @@ impl Book {
             accumulating: Default::default(),
             wild: None,
             drops: HashMap::default(),
+            next_policy_counter: 0,
             quick: None,
         }
     }
@@ -214,6 +223,12 @@ impl Book {
     /// Notes what the old rules would have tainted (see [`Extra`]).
     pub(crate) fn add_extra(&mut self, frame: u64, producer: &str, why: Extra, ranges: &[(u64, u64)]) {
         self.roll(frame);
+        if self.fast && self.extra_len >= MAX_RANGES {
+            if let Some(q) = self.quick {
+                q.note_extra_full();
+            }
+            return;
+        }
         if let Some(q) = self.quick {
             q.note(ranges, why == Extra::Policy);
         }
@@ -283,12 +298,22 @@ impl Book {
             Some(why) => format!("{label} [skipped by policy: {why}]"),
             None => label.to_owned(),
         };
-        *self.drops.entry(key).or_default() += 1;
+        self.drops.entry(key).or_default().base += 1;
     }
 
     /// The `n` most dropped producers.
     pub(crate) fn top_drops(&self, n: usize) -> Vec<(String, u64)> {
-        let mut all: Vec<(String, u64)> = self.drops.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        let mut all: Vec<(String, u64)> = self
+            .drops
+            .iter()
+            .map(|(k, v)| {
+                let extra = match (v.sharded, self.quick) {
+                    (Some((idx, origin)), Some(q)) => q.policy_count(idx).wrapping_sub(origin),
+                    _ => 0,
+                };
+                (k.clone(), v.base + extra)
+            })
+            .collect();
         all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         all.truncate(n);
         all
@@ -371,6 +396,11 @@ impl Book {
                 }
             }
         }
+        if self.extra_len >= MAX_RANGES
+            && let Some(q) = self.quick
+        {
+            q.note_extra_full();
+        }
     }
 
     /// The first `extra` entry (insertion order across both kinds) any of `spans` overlaps.
@@ -438,9 +468,9 @@ impl Book {
             return self.count_drop(&d.label, d.policy);
         }
         match self.drops.get_mut(&*d.key) {
-            Some(n) => *n += 1,
+            Some(n) => n.base += 1,
             None => {
-                self.drops.insert(d.key.to_string(), 1);
+                self.drops.insert(d.key.to_string(), DropCount { base: 1, sharded: None });
             }
         }
     }
@@ -457,6 +487,8 @@ impl Book {
     /// [`Self::dropped_info`] followed by [`Self::count_dropped`], for a book with indexed lists (`None` when the book is the
     /// old linear one: the caller asks the two as before). The label and key `Arc`s stay in the book: every job thread that
     /// dispatches the same pipeline touched their counts twice a call (four contended read-modify-writes).
+    /// For `Bound::Policy` lists, also publishes the drop facts and a sharded counter slot into [`Quick`] so later
+    /// dispatches on any thread need no book lock.
     pub(crate) fn drop_facts(&mut self, list: usize) -> Option<Option<DropFacts>> {
         if !self.fast {
             return None;
@@ -468,12 +500,15 @@ impl Book {
             Bound::Policy(why) => Some(*why),
         };
         let loaded = victory_shaders::names::loaded();
-        if self.infos.get(&**hash).is_none_or(|i| i.loaded != loaded) {
-            let label = victory_shaders::names::label(hash);
-            let args_producer = crate::pipeline::compute::args_producer(Some(&label));
-            self.infos.insert(hash.to_string(), Info { loaded, label: label.into(), args_producer, policy_key: None });
-        }
-        let i = self.infos.get_mut(&**hash)?;
+        let i = match self.infos.get_mut(&**hash) {
+            Some(existing) if existing.loaded == loaded => existing,
+            _ => {
+                let label = victory_shaders::names::label(hash);
+                let args_producer = crate::pipeline::compute::args_producer(Some(&label));
+                self.infos.insert(hash.to_string(), Info { loaded, label: label.into(), args_producer, policy_key: None });
+                self.infos.get_mut(&**hash)?
+            }
+        };
         let key = match policy {
             None => &i.label,
             Some(why) => {
@@ -483,13 +518,42 @@ impl Book {
                 &i.policy_key.as_ref()?.1
             }
         };
-        match self.drops.get_mut(&**key) {
-            Some(n) => *n += 1,
-            None => {
-                self.drops.insert(key.to_string(), 1);
+        let args_producer = i.args_producer;
+        let sharded = match self.drops.get_mut(&**key) {
+            Some(entry) => {
+                entry.base += 1;
+                if policy.is_some()
+                    && entry.sharded.is_none()
+                    && let Some(q) = self.quick
+                    && self.next_policy_counter < super::quick::POLICY_COUNTERS
+                {
+                    let idx = self.next_policy_counter;
+                    self.next_policy_counter += 1;
+                    entry.sharded = Some((idx, q.policy_count(idx)));
+                }
+                entry.sharded
             }
+            None => {
+                let sharded = if policy.is_some()
+                    && let Some(q) = self.quick
+                    && self.next_policy_counter < super::quick::POLICY_COUNTERS
+                {
+                    let idx = self.next_policy_counter;
+                    self.next_policy_counter += 1;
+                    Some((idx, q.policy_count(idx)))
+                } else {
+                    None
+                };
+                self.drops.insert(key.to_string(), DropCount { base: 1, sharded });
+                sharded
+            }
+        };
+        if let (Some(why), Some((idx, _)), Some(q)) = (policy, sharded, self.quick)
+            && let Some(policy_id) = q.policy_str_id(why)
+        {
+            q.set_policy(list, args_producer, loaded, idx, policy_id);
         }
-        Some(Some(DropFacts { args_producer: i.args_producer, policy }))
+        Some(Some(DropFacts { args_producer, policy }))
     }
 
     /// The label of the producer `list` bound, if it is still known.

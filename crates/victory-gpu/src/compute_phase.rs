@@ -12,7 +12,7 @@
 //! path), `handoff`, `placement`, `skin`, and `total` (the whole call: read `sum_us / count` as the live ns per call).
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 /// One call in this many is timed phase by phase.
@@ -46,19 +46,34 @@ const NAMES: [&str; PHASES] = [
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 enum Mode {
-    Off,
-    Sampled,
-    All,
+    Off = 1,
+    Sampled = 2,
+    All = 3,
 }
 
-fn mode() -> Mode {
-    static M: OnceLock<Mode> = OnceLock::new();
-    *M.get_or_init(|| match std::env::var("VICTORY_CH_PHASES").ok().as_deref().map(str::trim) {
+static MODE: AtomicU8 = AtomicU8::new(0);
+
+#[cold]
+fn init_mode() -> Mode {
+    let m = match std::env::var("VICTORY_CH_PHASES").ok().as_deref().map(str::trim) {
         Some("0" | "off" | "false" | "no") => Mode::Off,
         Some("all") => Mode::All,
         _ => Mode::Sampled,
-    })
+    };
+    MODE.store(m as u8, Relaxed);
+    m
+}
+
+#[inline]
+fn mode() -> Mode {
+    match MODE.load(Relaxed) {
+        1 => Mode::Off,
+        2 => Mode::Sampled,
+        3 => Mode::All,
+        _ => init_mode(),
+    }
 }
 
 #[derive(Default)]
@@ -167,7 +182,9 @@ pub(crate) fn begin() -> Call {
             l.last.set(Some(now));
             Call { began: Some(now) }
         } else {
-            l.sampled.set(false);
+            if l.sampled.get() {
+                l.sampled.set(false);
+            }
             Call { began: None }
         }
     })

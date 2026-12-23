@@ -18,20 +18,107 @@
 //! roll to the queried frame, which clears it (a frame it has not met yet holds nothing; an older one is a thread that lags a frame
 //! and gets the same empty answer from a book already on the newer frame).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::OnceLock;
+use std::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+    fence,
+};
 
 /// A range this size or larger (in pages of a level) is held by the next level; past the last it is "huge".
 const MAX_PAGES: u64 = 64;
 const SHIFTS: [u32; 3] = [16, 22, 28];
 const BITS: [u32; 3] = [19, 16, 14];
-/// Direct-mapped cache of lists currently bound to a `Bound::Ready` compute pipeline.
+/// Direct-mapped cache of lists currently bound to a `Bound::Ready` or `Bound::Policy` compute pipeline.
 /// Power of two; `0` means empty/unknown (conservative: caller takes the book lock).
 const READY_BITS: u32 = 10;
 const READY_SLOTS: usize = 1 << READY_BITS;
+/// Max distinct policy-drop keys that receive a lock-free sharded counter.
+pub(crate) const POLICY_COUNTERS: usize = 64;
+/// Max distinct `&'static str` policy reasons cached lock-free.
+const POLICY_STRS: usize = 16;
 
 struct Level {
     words: Box<[AtomicU64]>,
     held: AtomicU32,
+}
+
+/// Tear-free seqlock slot caching a `Bound::Policy` list's drop facts.
+struct PolicySlot {
+    /// `0` = empty, odd = writer active, even non-zero = valid.
+    seq: AtomicU64,
+    list: AtomicU64,
+    /// bit 0: `args_producer`, bit 1: `loaded`, bits 8..16: `counter_idx`, bits 16..24: `policy_id`.
+    meta: AtomicU64,
+}
+
+impl PolicySlot {
+    fn new() -> Self {
+        Self { seq: AtomicU64::new(0), list: AtomicU64::new(0), meta: AtomicU64::new(0) }
+    }
+
+    #[inline]
+    fn pack(args_producer: bool, loaded: bool, counter_idx: u8, policy_id: u8) -> u64 {
+        u64::from(args_producer)
+            | (u64::from(loaded) << 1)
+            | (u64::from(counter_idx) << 8)
+            | (u64::from(policy_id) << 16)
+    }
+
+    fn write(&self, list: u64, meta: u64) {
+        let s = self.seq.load(Relaxed);
+        self.seq.store(s.wrapping_add(1) | 1, Relaxed);
+        fence(Release);
+        self.list.store(list, Relaxed);
+        self.meta.store(meta, Relaxed);
+        self.seq.store((s.wrapping_add(2) & !1).max(2), Release);
+    }
+
+    fn clear_if(&self, list: u64) {
+        if self.list.load(Relaxed) == list && self.seq.load(Relaxed) != 0 {
+            self.write(0, 0);
+        }
+    }
+
+    fn clear(&self) {
+        if self.seq.load(Relaxed) != 0 {
+            self.seq.store(0, Release);
+            self.list.store(0, Relaxed);
+            self.meta.store(0, Relaxed);
+        }
+    }
+
+    #[inline]
+    fn read(&self, list: u64) -> Option<(bool, bool, u8, u8)> {
+        let s1 = self.seq.load(Acquire);
+        if s1 == 0 || (s1 & 1) != 0 {
+            return None;
+        }
+        let l = self.list.load(Relaxed);
+        if l != list {
+            return None;
+        }
+        let meta = self.meta.load(Relaxed);
+        fence(Acquire);
+        if self.seq.load(Relaxed) != s1 {
+            return None;
+        }
+        Some((
+            (meta & 1) != 0,
+            (meta & 2) != 0,
+            ((meta >> 8) & 0xff) as u8,
+            ((meta >> 16) & 0xff) as u8,
+        ))
+    }
+}
+
+/// Lock-free facts returned for a cached `Bound::Policy` compute list.
+#[derive(Clone, Copy)]
+pub(crate) struct PolicyFacts {
+    pub args_producer: bool,
+    pub loaded: bool,
+    pub counter_idx: usize,
+    pub policy: &'static str,
 }
 
 pub(crate) struct Quick {
@@ -47,8 +134,16 @@ pub(crate) struct Quick {
     draws: AtomicBool,
     /// The frame holds actual tainted ranges in `Book::ranges` (what `Book::any` answers).
     has_tainted: AtomicBool,
+    /// The frame's indexed `extra` list reached `MAX_RANGES`, so further `add_extra` calls are no-ops.
+    extra_full: AtomicBool,
     /// Lists known to be bound to `Bound::Ready` (collisions safely fall back to the book lock).
     ready: Box<[AtomicU64]>,
+    /// Lists known to be bound to `Bound::Policy` (collisions safely fall back to the book lock).
+    policy: Box<[PolicySlot]>,
+    /// Deduplicated `'static` policy reasons indexed by `policy_id`.
+    policy_strs: [OnceLock<&'static str>; POLICY_STRS],
+    /// Per-policy-key sharded drop counters (no cross-core bouncing, exact sum on read).
+    policy_counters: Box<[crate::sharded::Sharded]>,
 }
 
 fn slot(page: u64, bits: u32) -> (usize, u64) {
@@ -56,6 +151,7 @@ fn slot(page: u64, bits: u32) -> (usize, u64) {
     ((h >> 6) as usize, 1u64 << (h & 63))
 }
 
+#[inline]
 fn ready_slot(list: usize) -> usize {
     ((list as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - READY_BITS)) as usize
 }
@@ -66,9 +162,20 @@ fn pages(start: u64, len: u64, shift: u32) -> (u64, u64) {
 }
 
 /// Whether the quick path is on (`VICTORY_TAINT_QUICK=0` = off).
+#[inline]
 pub(crate) fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TAINT_QUICK").is_none_or(|v| v != "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = std::env::var_os("VICTORY_TAINT_QUICK").is_none_or(|v| v != "0");
+        ON.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
+    }
 }
 
 impl Quick {
@@ -82,7 +189,11 @@ impl Quick {
             wild: AtomicBool::new(false),
             draws: AtomicBool::new(false),
             has_tainted: AtomicBool::new(false),
+            extra_full: AtomicBool::new(false),
             ready: (0..READY_SLOTS).map(|_| AtomicU64::new(0)).collect(),
+            policy: (0..READY_SLOTS).map(|_| PolicySlot::new()).collect(),
+            policy_strs: [const { OnceLock::new() }; POLICY_STRS],
+            policy_counters: (0..POLICY_COUNTERS).map(|_| crate::sharded::Sharded::new()).collect(),
         }
     }
 
@@ -99,6 +210,7 @@ impl Quick {
         self.wild.store(false, Relaxed);
         self.draws.store(false, Relaxed);
         self.has_tainted.store(false, Relaxed);
+        self.extra_full.store(false, Relaxed);
         self.epoch.fetch_add(1, Relaxed);
         self.frame.store(frame, Release);
     }
@@ -142,6 +254,17 @@ impl Quick {
         self.has_tainted.store(false, Release);
     }
 
+    /// The indexed `extra` list reached `MAX_RANGES` in the current frame (called under the book lock).
+    pub(crate) fn note_extra_full(&self) {
+        self.extra_full.store(true, Release);
+    }
+
+    /// Whether `Book::add_extra` is guaranteed to be a no-op for `frame` because `MAX_RANGES` is reached.
+    #[inline]
+    pub(crate) fn extra_full(&self, frame: u64) -> bool {
+        self.frame.load(Acquire) == frame && self.extra_full.load(Acquire)
+    }
+
     /// Whether `Book::any(frame)` could return `true` (exact for the current frame; false for any other frame,
     /// since rolling to that frame clears `Book::ranges`).
     #[inline]
@@ -150,12 +273,15 @@ impl Quick {
     }
 
     /// Updates the lock-free cache of `Bound::Ready` lists (called under the book lock, before releasing it).
+    /// Also clears any stale `Bound::Policy` cache entry for `list`.
     pub(crate) fn set_ready(&self, list: usize, ready: bool) {
         if list == 0 {
             return;
         }
         let key = list as u64;
-        let slot = &self.ready[ready_slot(list)];
+        let idx = ready_slot(list);
+        self.policy[idx].clear_if(key);
+        let slot = &self.ready[idx];
         if ready {
             if slot.load(Relaxed) != key {
                 slot.store(key, Release);
@@ -165,12 +291,71 @@ impl Quick {
         }
     }
 
-    /// Forgets all cached ready lists (when a new `Book` is attached to this `Quick`).
+    /// Interns a `'static` policy reason string into `policy_strs` (called under the book lock).
+    pub(crate) fn policy_str_id(&self, why: &'static str) -> Option<u8> {
+        for (i, cell) in self.policy_strs.iter().enumerate() {
+            match cell.get() {
+                Some(&s) if s == why => return Some(i as u8),
+                Some(_) => continue,
+                None => {
+                    let _ = cell.set(why);
+                    if cell.get().copied() == Some(why) {
+                        return Some(i as u8);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Caches a `Bound::Policy` list's drop facts lock-free (called under the book lock).
+    pub(crate) fn set_policy(&self, list: usize, args_producer: bool, loaded: bool, counter_idx: usize, policy_id: u8) {
+        if list == 0 || counter_idx >= POLICY_COUNTERS || usize::from(policy_id) >= POLICY_STRS {
+            return;
+        }
+        let idx = ready_slot(list);
+        let meta = PolicySlot::pack(args_producer, loaded, counter_idx as u8, policy_id);
+        self.policy[idx].write(list as u64, meta);
+    }
+
+    /// Lock-free lookup of a `Bound::Policy` list's cached drop facts.
+    #[inline]
+    pub(crate) fn policy_of(&self, list: usize) -> Option<PolicyFacts> {
+        if list == 0 {
+            return None;
+        }
+        let (args_producer, loaded, counter_idx, policy_id) = self.policy[ready_slot(list)].read(list as u64)?;
+        let policy = *self.policy_strs.get(usize::from(policy_id))?.get()?;
+        Some(PolicyFacts {
+            args_producer,
+            loaded,
+            counter_idx: usize::from(counter_idx),
+            policy,
+        })
+    }
+
+    /// Records one drop against a lock-free sharded policy counter.
+    #[inline]
+    pub(crate) fn inc_policy_drop(&self, counter_idx: usize) {
+        if let Some(c) = self.policy_counters.get(counter_idx) {
+            c.add(1);
+        }
+    }
+
+    /// Exact accumulated count of a sharded policy counter.
+    pub(crate) fn policy_count(&self, counter_idx: usize) -> u64 {
+        self.policy_counters.get(counter_idx).map_or(0, crate::sharded::Sharded::get)
+    }
+
+    /// Forgets all cached ready and policy lists (when a new `Book` is attached to this `Quick`).
     pub(crate) fn clear_ready(&self) {
         for slot in self.ready.iter() {
             if slot.load(Relaxed) != 0 {
                 slot.store(0, Release);
             }
+        }
+        for slot in self.policy.iter() {
+            slot.clear();
         }
     }
 
@@ -181,11 +366,13 @@ impl Quick {
     }
 
     /// How many times the summary was reset (read under the book lock to be exact).
+    #[inline]
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Acquire)
     }
 
     /// The frame the summary describes.
+    #[inline]
     pub(crate) fn frame(&self) -> u64 {
         self.frame.load(Acquire)
     }

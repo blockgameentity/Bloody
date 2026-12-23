@@ -28,7 +28,7 @@
 //! wcap-4), no Xid. What the old rules would have skipped on top is counted
 //! (`taint.would_skip_*`) without skipping.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Once, OnceLock};
 
 use parking_lot::Mutex;
@@ -70,9 +70,20 @@ pub(crate) use book::{Book, Bound, Extra};
 pub(crate) use draws::{set_graphics, skip_draw};
 
 /// Whether tainting is on (`VICTORY_TAINT_SKIP=0` is off).
+#[inline]
 pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switch(std::env::var_os("VICTORY_TAINT_SKIP").as_deref()))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = switch(std::env::var_os("VICTORY_TAINT_SKIP").as_deref());
+        ON.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
+    }
 }
 
 fn switch(v: Option<&std::ffi::OsStr>) -> bool {
@@ -81,9 +92,20 @@ fn switch(v: Option<&std::ffi::OsStr>) -> bool {
 
 /// A dispatch skipped by policy taints nothing, by default;
 /// `VICTORY_TAINT_POLICY=taint` treats it like a pending compile (the old rule).
+#[inline]
 fn policy_free() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| free_switch(std::env::var("VICTORY_TAINT_POLICY").ok().as_deref()))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = free_switch(std::env::var("VICTORY_TAINT_POLICY").ok().as_deref());
+        ON.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
+    }
 }
 
 fn free_switch(v: Option<&str>) -> bool {
@@ -91,9 +113,20 @@ fn free_switch(v: Option<&str>) -> bool {
 }
 
 /// `VICTORY_TAINT_RAW=all`: root SRVs and CBVs are tainted like root UAVs (the old rule).
+#[inline]
 fn raw_all() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_TAINT_RAW").is_ok_and(|v| v == "all"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = std::env::var("VICTORY_TAINT_RAW").is_ok_and(|v| v == "all");
+        ON.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
+    }
 }
 
 static BOOK: OnceLock<Mutex<Book>> = OnceLock::new();
@@ -117,16 +150,18 @@ fn book_lock() -> parking_lot::MutexGuard<'static, Book> {
 static QUICK_ANSWERED: AtomicU64 = AtomicU64::new(0);
 
 /// Counted in the thread, added to the shared cell every 256 answers.
+#[inline]
 fn quick_answered() {
     thread_local!(static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
-    let n = N.with(|n| {
-        n.set(n.get() + 1);
-        n.get()
+    N.with(|c| {
+        let n = c.get() + 1;
+        if n >= 256 {
+            c.set(0);
+            QUICK_ANSWERED.fetch_add(u64::from(n), Relaxed);
+        } else {
+            c.set(n);
+        }
     });
-    if n >= 256 {
-        N.with(|n| n.set(0));
-        QUICK_ANSWERED.fetch_add(u64::from(n), Relaxed);
-    }
 }
 
 static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -182,9 +217,20 @@ fn say(n: u64) -> bool {
 }
 
 /// `VICTORY_TAINT_LOG=all` (diagnostic): every cascaded skip is logged, not 8 and powers of two.
+#[inline]
 fn log_all() -> bool {
-    static ALL: OnceLock<bool> = OnceLock::new();
-    *ALL.get_or_init(|| std::env::var("VICTORY_TAINT_LOG").is_ok_and(|v| v == "all"))
+    static ALL: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = std::env::var("VICTORY_TAINT_LOG").is_ok_and(|v| v == "all");
+        ALL.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    match ALL.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
+    }
 }
 
 /// The compute pipeline `list` just bound, ready or why not.
@@ -221,9 +267,20 @@ pub(crate) fn set_pipeline_facts(list: usize, hash: &Arc<str>, accumulates: impl
 
 /// `VICTORY_TAINT_RMW_CLEARS=1`: a ready dispatch clears what it writes even when its program
 /// only adds to it with atomics (the old rule).
+#[inline]
 fn rmw_clears() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_TAINT_RMW_CLEARS").is_ok_and(|v| v == "1"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = std::env::var("VICTORY_TAINT_RMW_CLEARS").is_ok_and(|v| v == "1");
+        ON.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
+    }
 }
 
 /// What the current compute roots name, as (host address, bytes) ranges.
@@ -435,13 +492,30 @@ fn on_dispatch_with(list: usize, tables: &mut walk::Cache) {
         return;
     }
     let frame = crate::frame::current();
-    // Lock-free steady state: a ready pipeline on a frame with no tainted ranges needs no book lock (`VICTORY_TAINT_QUICK=0` = lock).
+    // Lock-free steady state: a ready pipeline on a frame with no tainted ranges, or a cached policy-dropped
+    // pipeline whose drop counts into a sharded counter, needs no book lock (`VICTORY_TAINT_QUICK=0` = lock).
     if quick::enabled() {
         let q = quick_summary();
         if !q.any(frame) && q.is_ready(list) {
             quick_answered();
             mark(P::Book);
             mark(P::Clear);
+            return;
+        }
+        if drop_fast::on(drop_fast::MERGE)
+            && crate::compute_hooks::BOOK_LEAN.on()
+            && let Some(pf) = q.policy_of(list)
+            && pf.loaded == victory_shaders::names::loaded()
+        {
+            q.inc_policy_drop(pf.counter_idx);
+            quick_answered();
+            mark(P::Book);
+            let found = dropped::Found::lean(book::DropFacts {
+                args_producer: pf.args_producer,
+                policy: Some(pf.policy),
+            });
+            dropped::note(list, tables, found, frame);
+            mark(P::Dropped);
             return;
         }
     }

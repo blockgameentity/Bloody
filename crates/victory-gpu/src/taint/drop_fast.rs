@@ -22,8 +22,7 @@
 //!   line shared.
 
 use std::cell::{Cell, RefCell};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 pub(super) const MERGE: u32 = 1;
 pub(super) const MEMO: u32 = 2;
@@ -36,6 +35,7 @@ const ALL: u32 = 15;
 pub(super) static FORCE: AtomicU64 = AtomicU64::new(0);
 
 /// Which parts are on (`VICTORY_TAINT_DROP_FAST=0` = none).
+#[inline]
 pub(super) fn mask() -> u32 {
     if let Some(on) = victory_core::ab::live::get(victory_core::ab::live::Live::TaintDropFast) {
         return if on { ALL } else { 0 };
@@ -47,10 +47,20 @@ pub(super) fn mask() -> u32 {
             return (f & 0xff) as u32;
         }
     }
-    static ON: OnceLock<u32> = OnceLock::new();
-    *ON.get_or_init(|| if std::env::var_os("VICTORY_TAINT_DROP_FAST").is_some_and(|v| v == "0") { 0 } else { ALL })
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> u32 {
+        let m = if std::env::var_os("VICTORY_TAINT_DROP_FAST").is_some_and(|v| v == "0") { 0 } else { ALL };
+        ON.store(0x80 | m as u8, Relaxed);
+        m
+    }
+    match ON.load(Relaxed) {
+        0 => init(),
+        v => u32::from(v & 0x7f),
+    }
 }
 
+#[inline]
 pub(super) fn on(part: u32) -> bool {
     mask() & part != 0
 }
@@ -90,24 +100,30 @@ thread_local! {
 const FLUSH_EVERY: u64 = 256;
 
 /// `t += by`, in the thread when [`BATCH`] is on. Returns the running total as far as this thread can tell (the shared total
-/// plus its own batch), which a log gate uses.
+/// plus its own batch) for [`Tally::Dropped`], or just the local count for the other tallies (avoiding unused shared loads).
+#[inline]
 pub(super) fn bump(t: Tally, by: u64) -> u64 {
     if !on(BATCH) {
         return shared(t).fetch_add(by, Relaxed) + by;
     }
     LOCAL.with(|l| {
         let c = &l[t as usize];
-        c.set(c.get() + by);
-        let total = shared(t).load(Relaxed) + c.get();
-        if t as usize == Tally::Dropped as usize && c.get() >= FLUSH_EVERY {
-            for (i, cell) in l.iter().enumerate() {
-                let v = cell.replace(0);
-                if v != 0 {
-                    shared(ALL_TALLIES[i]).fetch_add(v, Relaxed);
+        let local = c.get() + by;
+        c.set(local);
+        if t as usize == Tally::Dropped as usize {
+            let total = shared(t).load(Relaxed) + local;
+            if local >= FLUSH_EVERY {
+                for (i, cell) in l.iter().enumerate() {
+                    let v = cell.replace(0);
+                    if v != 0 {
+                        shared(ALL_TALLIES[i]).fetch_add(v, Relaxed);
+                    }
                 }
             }
+            total
+        } else {
+            local
         }
-        total
     })
 }
 
@@ -126,47 +142,52 @@ struct Slot {
     inputs: Vec<(u64, u64)>,
 }
 
+struct SeenMemo {
+    slots: Vec<Option<Slot>>,
+    counts: [u32; 2],
+}
+
+impl SeenMemo {
+    #[inline]
+    fn bump_stat(&mut self, hit: bool) {
+        self.counts[usize::from(!hit)] += 1;
+        if self.counts[0] + self.counts[1] >= 256 {
+            HIT.fetch_add(u64::from(self.counts[0]), Relaxed);
+            MISS.fetch_add(u64::from(self.counts[1]), Relaxed);
+            self.counts = [0; 2];
+        }
+    }
+}
+
 thread_local! {
-    static SEEN_MEMO: RefCell<Vec<Option<Slot>>> = const { RefCell::new(Vec::new()) };
+    static SEEN_MEMO: RefCell<SeenMemo> = const { RefCell::new(SeenMemo { slots: Vec::new(), counts: [0; 2] }) };
 }
 
 pub(super) static HIT: AtomicU64 = AtomicU64::new(0);
 pub(super) static MISS: AtomicU64 = AtomicU64::new(0);
 
+#[inline]
 fn slot_of(ranges: &[(u64, u64)], inputs: &[(u64, u64)]) -> usize {
     let mut h = (ranges.len() as u64) << 32 ^ inputs.len() as u64;
     for &(a, b) in ranges.iter().chain(inputs).take(8) {
         h = (h.rotate_left(5) ^ a ^ b.rotate_left(17)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
-    (h >> 40) as usize % SLOTS
+    ((h >> 40) as usize) & (SLOTS - 1)
 }
 
 /// Whether this thread noted exactly these ranges in `frame` and the book has not been reset since (`epoch` is what the
 /// book's summary says now): then `add_extra` of them is already done.
 pub(super) fn seen(frame: u64, epoch: u64, ranges: &[(u64, u64)], inputs: &[(u64, u64)]) -> bool {
-    let hit = SEEN_MEMO.with(|m| {
-        let m = m.borrow();
-        m.get(slot_of(ranges, inputs))
+    SEEN_MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        let hit = m
+            .slots
+            .get(slot_of(ranges, inputs))
             .and_then(Option::as_ref)
-            .is_some_and(|s| s.frame == frame && s.epoch == epoch && s.ranges == ranges && s.inputs == inputs)
-    });
-    bump_stat(hit);
-    hit
-}
-
-/// The thread's own counts of memo answers, added to the shared ones with the drops.
-fn bump_stat(hit: bool) {
-    thread_local!(static N: Cell<[u32; 2]> = const { Cell::new([0; 2]) });
-    N.with(|n| {
-        let mut v = n.get();
-        v[usize::from(!hit)] += 1;
-        if v[0] + v[1] >= 256 {
-            HIT.fetch_add(u64::from(v[0]), Relaxed);
-            MISS.fetch_add(u64::from(v[1]), Relaxed);
-            v = [0; 2];
-        }
-        n.set(v);
-    });
+            .is_some_and(|s| s.frame == frame && s.epoch == epoch && s.ranges == ranges && s.inputs == inputs);
+        m.bump_stat(hit);
+        hit
+    })
 }
 
 /// These ranges were added to the book in `frame` under `epoch` (read under the book lock, after the add).
@@ -177,11 +198,11 @@ pub(super) fn remember(frame: u64, epoch: u64, ranges: &[(u64, u64)], inputs: &[
     }
     SEEN_MEMO.with(|m| {
         let mut m = m.borrow_mut();
-        if m.is_empty() {
-            m.resize_with(SLOTS, || None);
+        if m.slots.is_empty() {
+            m.slots.resize_with(SLOTS, || None);
         }
         let i = slot_of(ranges, inputs);
-        match &mut m[i] {
+        match &mut m.slots[i] {
             Some(s) => {
                 s.frame = frame;
                 s.epoch = epoch;

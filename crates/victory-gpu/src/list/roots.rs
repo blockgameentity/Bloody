@@ -385,6 +385,47 @@ pub(crate) fn parameters_in(list: super::This, compute: bool) -> Vec<(u32, u64)>
     .unwrap_or_default()
 }
 
+/// Zero-alloc counterpart to [`parameters_in`]: clears `out` and fills it with `list`'s root
+/// `(slot, address)` pairs, avoiding a heap allocation on the common <=16-slot path.
+pub(crate) fn parameters_into(
+    list: super::This,
+    compute: bool,
+    out: &mut smallvec::SmallVec<[(u32, u64); 16]>,
+) {
+    static GLOBAL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    #[cold]
+    fn init_global() -> bool {
+        let on = std::env::var_os("VICTORY_ROOTS_GLOBAL").is_some_and(|v| v == "1");
+        GLOBAL.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        on
+    }
+    let global = match GLOBAL.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_global(),
+    };
+    out.clear();
+    if global {
+        let last = store::last(which(compute));
+        out.extend_from_slice(&collect_roots(&last));
+        return;
+    }
+    let w = which(compute);
+    let id = list as usize;
+    with_list(id, |lists| {
+        if let Some(e) = lists.get(&id) {
+            let mut mask = e.addr_mask[w];
+            while mask != 0 {
+                let slot = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if let Root::Address(address) = e.roots[w][slot] {
+                    out.push((slot as u32, address));
+                }
+            }
+        }
+    });
+}
+
 /// Stamps one 32-byte descriptor slot (see `table_cache::stamp_table_slots`).
 pub(crate) use super::stamp::stamp_slot;
 

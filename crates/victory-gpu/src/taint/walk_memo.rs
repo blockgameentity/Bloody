@@ -24,16 +24,17 @@
 //! table that holds no view at all (its answer is a raw root range: `device_span` and the root's kind decide it, not the
 //! words). The record words themselves are read every time: a descriptor the title wrote over is a different key.
 
-use std::cell::{Cell, RefCell};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 use smallvec::SmallVec;
 
 use super::Roots;
+#[cfg(test)]
 use crate::descriptor::batch::Slim;
 
 /// `VICTORY_TABLE_WALK_MEMO` (default on, `=0` = off).
+#[inline]
 pub(super) fn enabled() -> bool {
     #[cfg(test)]
     match FORCE.load(Relaxed) {
@@ -41,40 +42,107 @@ pub(super) fn enabled() -> bool {
         2 => return false,
         _ => {}
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_WALK_MEMO").is_none_or(|v| v != "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = std::env::var_os("VICTORY_TABLE_WALK_MEMO").is_none_or(|v| v != "0");
+        ON.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
+    }
 }
 
 /// Test hook: 0 = the switch decides, 1 = on, 2 = off.
 #[cfg(test)]
 pub(super) static FORCE: AtomicU64 = AtomicU64::new(0);
 
-/// Entries of a thread's memo (a power of two; `VICTORY_TABLE_WALK_MEMO_LOG2`, default 10, 4..=16).
+/// Sets of a thread's 2-way memo (a power of two; `VICTORY_TABLE_WALK_MEMO_LOG2`, default 10, 4..=16).
+#[inline]
 fn log2() -> u32 {
-    static N: OnceLock<u32> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("VICTORY_TABLE_WALK_MEMO_LOG2").ok().and_then(|v| v.parse().ok()).map_or(10, |n: u32| n.clamp(4, 16)))
+    static N: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> u32 {
+        let n = std::env::var("VICTORY_TABLE_WALK_MEMO_LOG2")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(10, |n: u32| n.clamp(4, 16));
+        N.store(n as u8, Relaxed);
+        n
+    }
+    match N.load(Relaxed) {
+        0 => init(),
+        n => u32::from(n),
+    }
 }
 
-/// What one table adds to a walk's [`Roots`].
+/// What one table adds to a walk's [`Roots`]. `uav`, `tables`, and `uav_placed` live contiguously
+/// in `ranges` to cut three heap allocations and pointer chases per hit down to one.
 struct Part {
+    /// Non-zero hash tag (`hash()` always sets bit 0); `0` marks an empty way.
+    hash: u64,
     words: Box<[[u32; 3]]>,
     frees: Box<[(u32, u32)]>,
-    uav: Box<[(u64, u64)]>,
-    tables: Box<[(u64, u64)]>,
-    uav_placed: Box<[(u64, u64)]>,
+    ranges: Box<[(u64, u64)]>,
+    uav_len: u32,
+    tables_len: u32,
     uav_other: usize,
 }
 
-/// A thread's memo: the answers, and per slot the hash of the last table that missed there. A table is learned the second time
-/// it is met, so the one-off tables (the title fills a transient table per draw) cost no allocation.
+/// One 2-way associative set with LRU replacement and a single-hit admission filter (`seen`).
+struct Set {
+    ways: [Option<Part>; 2],
+    seen: u64,
+    mru: u8,
+}
+
+impl Set {
+    fn empty() -> Self {
+        Self { ways: [None, None], seen: 0, mru: 0 }
+    }
+}
+
+/// A thread's memo: 2-way sets and unflushed `[hit, miss, stale]` counters (merged to avoid a
+/// second TLS lookup on every table walk).
 struct Memo {
-    parts: Vec<Option<Part>>,
-    seen: Vec<u64>,
+    sets: Vec<Set>,
+    batch: [u32; 3],
+}
+
+impl Memo {
+    #[inline]
+    fn count_hit(&mut self) {
+        self.batch[0] += 1;
+        if self.batch[0] + self.batch[1] >= 256 {
+            self.flush();
+        }
+    }
+
+    #[inline]
+    fn count_miss(&mut self, stale: bool) {
+        self.batch[1] += 1;
+        if stale {
+            self.batch[2] += 1;
+        }
+        if self.batch[0] + self.batch[1] >= 256 {
+            self.flush();
+        }
+    }
+
+    #[cold]
+    fn flush(&mut self) {
+        HITS.fetch_add(u64::from(self.batch[0]), Relaxed);
+        MISSES.fetch_add(u64::from(self.batch[1]), Relaxed);
+        STALE.fetch_add(u64::from(self.batch[2]), Relaxed);
+        self.batch = [0; 3];
+    }
 }
 
 thread_local! {
-    static MEMO: RefCell<Memo> = const { RefCell::new(Memo { parts: Vec::new(), seen: Vec::new() }) };
-    static BATCH: Cell<[u32; 3]> = const { Cell::new([0; 3]) };
+    static MEMO: RefCell<Memo> = const { RefCell::new(Memo { sets: Vec::new(), batch: [0; 3] }) };
 }
 
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -88,21 +156,7 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
     }
 }
 
-/// Counted in the thread, added to the shared cells every 256 tables.
-fn count(which: usize) {
-    BATCH.with(|b| {
-        let mut v = b.get();
-        v[which] += 1;
-        if v[0] + v[1] >= 256 {
-            HITS.fetch_add(u64::from(v[0]), Relaxed);
-            MISSES.fetch_add(u64::from(v[1]), Relaxed);
-            STALE.fetch_add(u64::from(v[2]), Relaxed);
-            v = [0; 3];
-        }
-        b.set(v);
-    });
-}
-
+#[inline]
 fn hash(words: &[[u32; 3]]) -> u64 {
     let mut h = words.len() as u64;
     for w in words {
@@ -111,6 +165,7 @@ fn hash(words: &[[u32; 3]]) -> u64 {
     h | 1
 }
 
+#[inline]
 fn index(hash: u64, bits: u32) -> usize {
     (hash >> (64 - bits)) as usize
 }
@@ -119,7 +174,7 @@ fn index(hash: u64, bits: u32) -> usize {
 pub(super) enum Walked {
     /// Answered: `out` has what the table adds.
     Hit,
-    /// Not answered; the table was met before (or its answer went stale): walk it and [`store`] the answer under this hash.
+    /// Not answered; the table was met before (or its answer went stale): walk it and [`store_if_valid`] the answer under this hash.
     Learn(u64),
     /// Not answered, met for the first time (or the memo is off): walk it.
     Skip,
@@ -135,34 +190,47 @@ pub(super) fn apply(words: &[[u32; 3]], out: &mut Roots) -> Walked {
     let bits = log2();
     let h = hash(words);
     let at = index(h, bits);
-    let walked = MEMO.with(|m| {
+    MEMO.with(|m| {
         let mut m = m.borrow_mut();
-        if m.parts.is_empty() {
-            m.parts.resize_with(1 << bits, || None);
-            m.seen.resize(1 << bits, 0);
+        if m.sets.is_empty() {
+            m.sets.resize_with(1 << bits, Set::empty);
         }
-        if let Some(part) = m.parts[at].as_ref()
-            && *part.words == *words
-        {
+        let set = &mut m.sets[at];
+        let hit_way = (0..2).find(|&w| {
+            set.ways[w].as_ref().is_some_and(|p| p.hash == h && *p.words == *words)
+        });
+        if let Some(w) = hit_way {
+            let part = set.ways[w].as_ref().expect("found");
             if part.frees.iter().any(|&(i, f)| crate::descriptor::entry_frees(i) != f) {
-                count(2);
+                set.mru = w as u8;
+                m.count_miss(true);
                 return Walked::Learn(h);
             }
-            out.uav.extend_from_slice(&part.uav);
-            out.tables.extend_from_slice(&part.tables);
-            out.uav_placed.extend_from_slice(&part.uav_placed);
+            let u = part.uav_len as usize;
+            let t = part.tables_len as usize;
+            if u != 0 {
+                out.uav.extend_from_slice(&part.ranges[..u]);
+            }
+            if t != 0 {
+                out.tables.extend_from_slice(&part.ranges[u..u + t]);
+            }
+            if u + t < part.ranges.len() {
+                out.uav_placed.extend_from_slice(&part.ranges[u + t..]);
+            }
             out.uav_other += part.uav_other;
+            set.mru = w as u8;
+            m.count_hit();
             return Walked::Hit;
         }
-        if m.seen[at] == h {
+        if set.seen == h {
+            m.count_miss(false);
             Walked::Learn(h)
         } else {
-            m.seen[at] = h;
+            set.seen = h;
+            m.count_miss(false);
             Walked::Skip
         }
-    });
-    count(usize::from(!matches!(walked, Walked::Hit)));
-    walked
+    })
 }
 
 /// The free count of every table entry a kind-0 record of `words` names, read before the records are resolved.
@@ -200,21 +268,45 @@ pub(super) fn store_if_valid(words: &[[u32; 3]], hash: u64, frees: SmallVec<[(u3
     if words.is_empty() || !all_valid {
         return;
     }
+    let uav = &out.uav[marks.0[0]..];
+    let tables = &out.tables[marks.0[1]..];
+    let placed = &out.uav_placed[marks.0[2]..];
+    let total = uav.len() + tables.len() + placed.len();
+    let mut ranges = Vec::with_capacity(total);
+    ranges.extend_from_slice(uav);
+    ranges.extend_from_slice(tables);
+    ranges.extend_from_slice(placed);
+    let part = Part {
+        hash,
+        words: words.into(),
+        frees: frees.as_slice().into(),
+        ranges: ranges.into_boxed_slice(),
+        uav_len: uav.len() as u32,
+        tables_len: tables.len() as u32,
+        uav_other: out.uav_other - marks.0[3],
+    };
     let at = index(hash, log2());
     MEMO.with(|m| {
-        m.borrow_mut().parts[at] = Some(Part {
-            words: words.into(),
-            frees: frees.into_vec().into(),
-            uav: out.uav[marks.0[0]..].into(),
-            tables: out.tables[marks.0[1]..].into(),
-            uav_placed: out.uav_placed[marks.0[2]..].into(),
-            uav_other: out.uav_other - marks.0[3],
-        });
+        let mut m = m.borrow_mut();
+        let set = &mut m.sets[at];
+        let target = if set.ways[0].as_ref().is_some_and(|p| p.hash == hash && *p.words == *words) {
+            0
+        } else if set.ways[1].as_ref().is_some_and(|p| p.hash == hash && *p.words == *words) {
+            1
+        } else if set.ways[0].is_none() {
+            0
+        } else if set.ways[1].is_none() {
+            1
+        } else {
+            (1 - set.mru) as usize
+        };
+        set.ways[target] = Some(part);
+        set.mru = target as u8;
     });
 }
 
 /// Test hook: this thread's unflushed `[hit, miss, stale]`.
 #[cfg(test)]
 pub(super) fn thread_counts() -> [u32; 3] {
-    BATCH.with(Cell::get)
+    MEMO.with(|m| m.borrow().batch)
 }
