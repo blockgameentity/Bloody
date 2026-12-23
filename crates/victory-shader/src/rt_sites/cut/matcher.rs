@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::flow::{Defs, Leaf, constant, scalar_code, source, vector_reg};
+use super::input::Bound;
 use super::{Cut, Flags, Ray, Walk, Word, live};
 use crate::gfx10::{self, Fields, Instruction, Operand};
 use crate::ir::{self, Inst, Reg, Value};
@@ -90,7 +91,7 @@ pub fn program(native: &NativeProgram, views: &[u8], walks: &[Walk]) -> Result<M
 }
 
 /// A VGPR, and four aligned plus two more scalar registers, that no instruction names.
-fn free_registers(p: &ir::Program, native: &NativeProgram) -> Result<(u8, (u8, u8, u8)), String> {
+pub(super) fn free_registers(p: &ir::Program, native: &NativeProgram) -> Result<(u8, (u8, u8, u8)), String> {
     let mut used = BTreeSet::new();
     for i in p.blocks.iter().flat_map(|b| &b.insts) {
         used.extend(i.reads.iter().chain(&i.writes).map(|r| r.0));
@@ -186,10 +187,11 @@ impl<'a> Ctx<'a> {
             lanes,
             table: (base, u32::from(view) * 4),
             ray: Ray {
+                table: None,
                 origin,
                 direction,
-                tmin: site.tmin,
-                tmax: site.tmax,
+                tmin: Bound::Reg(site.tmin),
+                tmax: Bound::Const(site.tmax),
                 flags: walk.flags,
                 mask: walk.mask,
                 slot,
@@ -424,7 +426,9 @@ impl<'a> Ctx<'a> {
         for f in sites.iter() {
             let ray = &f.ray;
             let mut regs: Vec<Reg> = ray.origin.iter().chain(&ray.direction).map(|&v| Reg::V(v)).collect();
-            regs.push(Reg::V(ray.tmin));
+            if let Bound::Reg(r) = ray.tmin {
+                regs.push(Reg::V(r));
+            }
             if let Flags::Reg(r) = ray.flags {
                 regs.push(Reg::V(r));
             }

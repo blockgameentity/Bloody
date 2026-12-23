@@ -23,6 +23,7 @@ pub mod asm;
 mod flow;
 pub mod input;
 mod layout;
+pub mod listed;
 mod live;
 mod matcher;
 
@@ -51,8 +52,10 @@ pub fn wanted(native: &NativeProgram) -> Option<Arc<Cut>> {
     if !crate::emit::bvh_ray_query() || crate::spv_features::features() & crate::spv_features::support::RAY_QUERY == 0 {
         return None;
     }
+    let Some(index) = table(native) else {
+        return listed::wanted(native);
+    };
     static MADE: [OnceLock<Option<Arc<Cut>>>; 20] = [const { OnceLock::new() }; 20];
-    let index = table(native)?;
     MADE[index]
         .get_or_init(|| {
             let name = super::SHADOW32[index].name;
@@ -121,13 +124,16 @@ impl Walk {
 pub struct Ray {
     pub origin: [u8; 3],
     pub direction: [u8; 3],
-    pub tmin: u8,
-    pub tmax: u32,
+    pub tmin: input::Bound,
+    pub tmax: input::Bound,
     pub flags: Flags,
     pub mask: u32,
     /// First of the four SGPRs holding the structure view's slot from +12:
     /// the mark, the device address.
     pub slot: u8,
+    /// Instead of `slot`: the root table (an index of the layout) and the
+    /// view's byte offset in it, read by the lowering itself.
+    pub table: Option<(u16, u32)>,
 }
 
 /// A committed or candidate node field, as the console's node word holds it.
@@ -144,6 +150,8 @@ pub enum Word {
     Geometry,
     /// Triangle +52 or +56.
     Primitive,
+    /// Instance +112.
+    InstanceIndex,
 }
 
 /// What the emitter does at a carrier (or a replaced load).
@@ -151,12 +159,17 @@ pub enum Word {
 pub enum Op {
     Begin(Ray),
     /// Next non-opaque triangle candidate: the destination is 1, else 0.
-    Proceed,
+    /// `capped`: the loop gives up after 0xffff candidates, as a counted walk.
+    Proceed { capped: bool },
     /// The candidate's t.
     CandidateT,
-    /// Commit the candidate (and end the query) where VGPR `decision` is all
-    /// ones.
-    Confirm { decision: u8 },
+    /// The candidate's D3D12 hit kind.
+    CandidateHitKind,
+    /// The candidate's barycentric `0` or `1`.
+    CandidateBary(u8),
+    /// Commit the candidate where VGPR `decision` passes `commit`, and with
+    /// `terminate` end the query there.
+    Confirm { decision: u8, commit: input::Commit, terminate: bool },
     /// A node load of the candidate body.
     Candidate(Word),
     /// `v_readfirstlane_b32` of the body: each lane has its own candidate.

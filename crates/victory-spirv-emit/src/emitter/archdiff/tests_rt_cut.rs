@@ -220,6 +220,7 @@ impl Query {
             Word::Contribution => scene.contribution,
             Word::Geometry => scene.triangles[self.candidate].geometry << 8,
             Word::Primitive => scene.triangles[self.candidate].primitive,
+            Word::InstanceIndex => 0,
             Word::Zero => 0,
         }
     }
@@ -352,9 +353,10 @@ impl<'a> Run<'a> {
                 *query = Query::default();
                 0
             }
-            Op::Proceed => u32::from(query.proceed(scene)),
+            Op::CandidateHitKind | Op::CandidateBary(_) => unreachable!("no shadow walk has one"),
+            Op::Proceed { .. } => u32::from(query.proceed(scene)),
             Op::CandidateT => scene.crossing(query.candidate).expect("candidate").0.to_bits(),
-            Op::Confirm { decision } => {
+            Op::Confirm { decision, .. } => {
                 query.confirm(scene, read(wave, Reg::V(decision)) == u32::MAX);
                 0
             }
@@ -473,3 +475,5 @@ fn rt_cut_notices_an_output_left_out() {
 
 #[path = "tests_rt_sim.rs"]
 mod sim_run;
+#[path = "tests_rt_listed.rs"]
+mod listed_run;

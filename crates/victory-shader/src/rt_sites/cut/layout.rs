@@ -2,6 +2,7 @@
 
 use super::asm::{self, EXEC, VCC};
 use super::matcher::{Found, Matched};
+use super::input::Commit;
 use super::{Cut, Op, SLOT_SIZE_WORD};
 
 /// Instructions being placed at a byte offset, with the carriers among them.
@@ -66,7 +67,7 @@ fn site(f: &Found) -> Result<Loop, String> {
         b.carry(temp, lane, Op::Begin(f.ray.clone()));
         b.push(asm::s_mov(spin, EXEC));
         let top = b.here();
-        b.carry(temp, lane, Op::Proceed);
+        b.carry(temp, lane, Op::Proceed { capped: true });
         b.push(asm::v_cmp_ne_u32(asm::int(0), temp));
         b.push(asm::s_and(EXEC, EXEC, VCC));
         skip(&mut b, out);
@@ -87,7 +88,7 @@ fn site(f: &Found) -> Result<Loop, String> {
     let top = head(at, 0, 0).1;
 
     let mut tail = Block::new(f.body.1);
-    tail.carry(temp, lane, Op::Confirm { decision: f.decision });
+    tail.carry(temp, lane, Op::Confirm { decision: f.decision, commit: Commit::Eq(u32::MAX), terminate: true });
     let next = tail.here() + 4;
     tail.push(asm::s_branch((top as i64 - next as i64) as i32 / 4));
     let out = tail.here();

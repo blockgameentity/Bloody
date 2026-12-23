@@ -3,12 +3,13 @@
 //!
 //! `cargo run -p victory-shaders --example rt_cut -- <shaders.rpf>`
 use victory_shader::rt_sites::{self, cut};
-use victory_shader::{Container, FourCC, native_programs};
+use victory_shader::{Container, FourCC, native_programs, rt_tables};
 use victory_shaders::sources::sources;
 
 fn main() {
     let path = std::env::args().nth(1).expect("shaders.rpf");
     let data = std::fs::read(path).expect("archive");
+    listed(&data);
     let mut found = vec![None; rt_sites::SHADOW32.len()];
     for src in sources(&data) {
         let Some(bytes) = src.bytes() else { continue };
@@ -43,4 +44,26 @@ fn main() {
         }
     }
     println!("wired {wired}/{sites}");
+}
+
+/// Each program of `rt_tables`: its code key, and what the cut wires of it.
+fn listed(data: &[u8]) {
+    for src in sources(data) {
+        let Some(bytes) = src.bytes() else { continue };
+        let ours = u64::from_str_radix(&victory_shaders::names::hash16(&bytes), 16).expect("hex");
+        let Some(entry) = rt_tables::table().iter().find(|e| e.ours == ours) else { continue };
+        let dxil = Container::parse(&bytes).expect("container").part(FourCC::DXIL).expect("DXIL").data.to_vec();
+        let p = native_programs(&dxil).expect("native").remove(0);
+        let (len, fnv) = cut::key(&p.code);
+        println!("listed ({len}, {fnv:#018x}, {ours:#018x}),");
+        match cut::listed::of_listed(&p, ours) {
+            Ok(c) => {
+                println!("{ours:016x} {}: {}/{} wired", entry.name, c.wired.len(), entry.sites.len());
+                for (k, why) in &c.refused {
+                    println!("    site {k}: {why}");
+                }
+            }
+            Err(why) => println!("{ours:016x} {}: refused: {why}", entry.name),
+        }
+    }
 }

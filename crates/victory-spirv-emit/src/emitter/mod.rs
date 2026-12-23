@@ -544,7 +544,7 @@ pub(crate) struct Emitter<'a> {
     /// and the t max of the walk being lowered.
     pub(crate) cut: Option<std::sync::Arc<victory_shader::rt_sites::cut::Cut>>,
     pub(crate) cut_state: Option<crate::rt_steps::State>,
-    pub(crate) cut_tmax: f32,
+    pub(crate) cut_tmax: Option<f32>,
     pub(crate) non_uniform_declared: bool,
     pub(crate) ir: &'a Program,
     pub(crate) st: &'a Structured,
@@ -855,7 +855,7 @@ impl<'a> Emitter<'a> {
             },
             cut: cut_of(program),
             cut_state: None,
-            cut_tmax: 0.0,
+            cut_tmax: None,
             non_uniform_declared: false,
             vars: HashMap::default(),
             regs,

@@ -28,6 +28,8 @@ pub struct State {
     pub contribution: Id,
     pub geometry: Id,
     pub primitive: Id,
+    pub custom: Id,
+    pub instance: Id,
 }
 
 /// A structured `if cond { then }`.
@@ -129,12 +131,14 @@ pub fn proceed(b: &mut Builder, state: &State, cap: u32) -> Id {
 }
 
 /// Commits the pending candidate and ends the query where `decision`.
-pub fn confirm(b: &mut Builder, state: &State, decision: Id) {
+pub fn confirm(b: &mut Builder, state: &State, decision: Id, terminate: bool) {
     let yes = b.constant_bool(true);
     when(b, decision, |b| {
         b.ray_query_confirm(state.query);
-        b.ray_query_terminate(state.query);
-        b.store(state.done, yes);
+        if terminate {
+            b.ray_query_terminate(state.query);
+            b.store(state.done, yes);
+        }
     });
 }
 
@@ -172,8 +176,9 @@ fn on_hit(b: &mut Builder, hit: Id, ty: Id, fallback: Id, read: impl FnOnce(&mut
 }
 
 /// The value of a register of meaning `m` after the walk, as the 32-bit
-/// integer type `int`; `entry` is its value at E, `tmax` the walk's t max.
-pub fn output(b: &mut Builder, state: &State, int: Id, m: Meaning, entry: Id, tmax: f32) -> Id {
+/// integer type `int`; `entry` is its value at E. A miss gives the committed t
+/// as `tmax`, the walk's constant t max, or else the register's value at E.
+pub fn output(b: &mut Builder, state: &State, int: Id, m: Meaning, entry: Id, tmax: Option<f32>) -> Id {
     let (u32_ty, f32_ty) = (b.int(32, false), b.float(32));
     let get = |b: &mut Builder, op: Op, ty: Id| b.ray_query_get(op, ty, state.query, Intersection::Committed);
     match m {
@@ -182,8 +187,9 @@ pub fn output(b: &mut Builder, state: &State, int: Id, m: Meaning, entry: Id, tm
             b.bitcast(int, count)
         }
         Meaning::Scratch => entry,
-        // [`victory_shader::rt_sites::cut::input`] refuses both.
-        Meaning::Zero | Meaning::T => unreachable!("refused by the cut's input"),
+        Meaning::Zero => b.constant_i32(0),
+        // No matcher lists a candidate's t as an output.
+        Meaning::T => unreachable!("refused by both matchers"),
         Meaning::Hit | Meaning::Instance => {
             let hit = hit(b, state);
             let (one, zero) = (b.constant_i32(1), b.constant_i32(0));
@@ -191,7 +197,10 @@ pub fn output(b: &mut Builder, state: &State, int: Id, m: Meaning, entry: Id, tm
         }
         Meaning::CommittedTOrEntry => {
             let hit = hit(b, state);
-            let miss = b.constant_f32(tmax);
+            let miss = match tmax {
+                Some(t) => b.constant_f32(t),
+                None => b.bitcast(f32_ty, entry),
+            };
             let t = on_hit(b, hit, f32_ty, miss, |b| get(b, Op::RayQueryGetIntersectionTKHR, f32_ty));
             b.bitcast(int, t)
         }
@@ -231,6 +240,10 @@ pub fn commit(b: &mut Builder, state: &State) {
         b.store(state.geometry, geometry);
         let primitive = get(b, Op::RayQueryGetIntersectionPrimitiveIndexKHR);
         b.store(state.primitive, primitive);
+        let custom = get(b, Op::RayQueryGetIntersectionInstanceCustomIndexKHR);
+        b.store(state.custom, custom);
+        let instance = get(b, Op::RayQueryGetIntersectionInstanceIdKHR);
+        b.store(state.instance, instance);
     });
 }
 
@@ -241,7 +254,9 @@ pub fn committed(b: &mut Builder, state: &State, word: Word) -> Id {
         Word::Contribution => b.load(u32_ty, state.contribution),
         Word::Geometry => b.load(u32_ty, state.geometry),
         Word::Primitive => b.load(u32_ty, state.primitive),
-        Word::CustomIndex | Word::Zero => b.constant_u32(0),
+        Word::CustomIndex => b.load(u32_ty, state.custom),
+        Word::InstanceIndex => b.load(u32_ty, state.instance),
+        Word::Zero => b.constant_u32(0),
     }
 }
 
@@ -253,6 +268,7 @@ pub fn candidate(b: &mut Builder, state: &State, word: Word) -> Id {
         Word::Contribution => Op::RayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR,
         Word::Geometry => Op::RayQueryGetIntersectionGeometryIndexKHR,
         Word::Primitive => Op::RayQueryGetIntersectionPrimitiveIndexKHR,
+        Word::InstanceIndex => Op::RayQueryGetIntersectionInstanceIdKHR,
         Word::Zero => return b.constant_u32(0),
     };
     let value = b.ray_query_get(op, u32_ty, state.query, Intersection::Candidate);
@@ -262,6 +278,22 @@ pub fn candidate(b: &mut Builder, state: &State, word: Word) -> Id {
     } else {
         value
     }
+}
+
+/// The pending candidate's hit kind, 0xfe front or 0xff back.
+pub fn candidate_kind(b: &mut Builder, state: &State) -> Id {
+    let (bool_ty, u32_ty) = (b.bool(), b.int(32, false));
+    let front = b.ray_query_get(Op::RayQueryGetIntersectionFrontFaceKHR, bool_ty, state.query, Intersection::Candidate);
+    let (fe, ff) = (b.constant_u32(0xfe), b.constant_u32(0xff));
+    b.select(u32_ty, front, fe, ff)
+}
+
+/// The pending candidate's barycentric `n`.
+pub fn candidate_bary(b: &mut Builder, state: &State, n: u8) -> Id {
+    let f32_ty = b.float(32);
+    let v2 = b.vector(f32_ty, 2);
+    let bary = b.ray_query_get(Op::RayQueryGetIntersectionBarycentricsKHR, v2, state.query, Intersection::Candidate);
+    b.composite_extract(f32_ty, bary, u32::from(n))
 }
 
 /// The pending candidate's t.

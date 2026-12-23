@@ -2,7 +2,8 @@
 //! instruction of the program, so the lane guard around it is the usual one.
 
 use victory_shader::ir::{Inst, Reg};
-use victory_shader::rt_sites::cut::{Op as Cut, Ray, STRUCTURE_MARK, Flags};
+use victory_shader::rt_sites::cut::input::{Bound, Commit};
+use victory_shader::rt_sites::cut::{Flags, Op as Cut, Ray, SLOT_SIZE_WORD, STRUCTURE_MARK};
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
 use victory_spirv::ops::{Capability, Op};
@@ -27,13 +28,23 @@ impl Emitter<'_> {
                 rt_steps::begin(b, &state, &walk);
                 Some(b.constant_i32(0))
             }
-            Cut::Proceed => Some(rt_steps::proceed(b, &state, 0xffff)),
+            Cut::Proceed { capped } => Some(rt_steps::proceed(b, &state, if capped { 0xffff } else { u32::MAX })),
+            Cut::CandidateHitKind => Some(rt_steps::candidate_kind(b, &state)),
+            Cut::CandidateBary(n) => Some(rt_steps::candidate_bary(b, &state, n)),
             Cut::CandidateT => Some(rt_steps::candidate_t(b, &state)),
-            Cut::Confirm { decision } => {
+            Cut::Confirm { decision, commit, terminate } => {
                 let v = self.load_reg_i32(b, Reg::V(decision));
-                let all = b.constant_i32(-1);
-                let decided = b.iequal(self.types.bool_, v, all);
-                rt_steps::confirm(b, &state, decided);
+                let decided = match commit {
+                    Commit::Eq(k) => {
+                        let k = b.constant_i32(k as i32);
+                        b.iequal(self.types.bool_, v, k)
+                    }
+                    Commit::Ne(k) => {
+                        let k = b.constant_i32(k as i32);
+                        b.inotequal(self.types.bool_, v, k)
+                    }
+                };
+                rt_steps::confirm(b, &state, decided, terminate);
                 Some(b.constant_i32(0))
             }
             Cut::Candidate(word) => Some(rt_steps::candidate(b, &state, word)),
@@ -58,19 +69,17 @@ impl Emitter<'_> {
 
     fn ray_query_walk(&mut self, b: &mut Builder, ray: &Ray) -> Walk {
         let (u32_ty, f32_ty) = (self.types.u32_, self.types.f32_);
-        let u64_ty = b.int(64, false);
-        let word = |this: &mut Self, b: &mut Builder, at: u8| {
-            let v = this.load_reg_i32(b, Reg::S(ray.slot + at));
-            b.bitcast(u32_ty, v)
+        let (marked, cell) = match ray.table {
+            Some((param, offset)) => self.ray_query_table_slot(b, usize::from(param), offset),
+            None => {
+                let word = |this: &mut Self, b: &mut Builder, at: u8| {
+                    let v = this.load_reg_i32(b, Reg::S(ray.slot + at));
+                    b.bitcast(u32_ty, v)
+                };
+                let (mark, lo, hi) = (word(self, b, 0), word(self, b, 1), word(self, b, 2));
+                self.ray_query_cell(b, mark, lo, hi)
+            }
         };
-        let (mark, lo, hi) = (word(self, b, 0), word(self, b, 1), word(self, b, 2));
-        let expected = b.constant_u32(STRUCTURE_MARK);
-        let marked = b.iequal(self.types.bool_, mark, expected);
-        let lo = b.uconvert(u64_ty, lo);
-        let hi = b.uconvert(u64_ty, hi);
-        let shift = b.constant_u64(32);
-        let hi = b.shift_left(u64_ty, hi, shift);
-        let cell = b.bitwise_or(u64_ty, lo, hi);
         let structure = self.ray_query_structure(b, marked, cell);
         let float = |this: &mut Self, b: &mut Builder, v: u8| {
             let bits = this.load_reg_i32(b, Reg::V(v));
@@ -78,7 +87,10 @@ impl Emitter<'_> {
         };
         let origin = ray.origin.map(|v| float(self, b, v));
         let direction = ray.direction.map(|v| float(self, b, v));
-        let tmin = float(self, b, ray.tmin);
+        let tmin = match ray.tmin {
+            Bound::Reg(r) => float(self, b, r),
+            Bound::Const(bits) => b.constant_f32(f32::from_bits(bits)),
+        };
         let tmin = self.below(b, tmin);
         let flags = match ray.flags {
             Flags::Fixed(flags) => b.constant_u32(flags),
@@ -87,7 +99,11 @@ impl Emitter<'_> {
                 crate::rt_site::register_flags(b, bits)
             }
         };
-        self.cut_tmax = f32::from_bits(ray.tmax);
+        let (tmax, constant) = match ray.tmax {
+            Bound::Reg(r) => (float(self, b, r), None),
+            Bound::Const(bits) => (b.constant_f32(f32::from_bits(bits)), Some(f32::from_bits(bits))),
+        };
+        self.cut_tmax = constant;
         Walk {
             query: self.cut_state.expect("declared").query,
             structure,
@@ -96,10 +112,56 @@ impl Emitter<'_> {
             origin,
             direction,
             tmin,
-            tmax: b.constant_f32(f32::from_bits(ray.tmax)),
+            tmax,
             cap: None,
             accept_first: true,
         }
+    }
+
+    /// Whether the slot words are a structure view's, and its cell's address.
+    fn ray_query_cell(&mut self, b: &mut Builder, mark: Id, lo: Id, hi: Id) -> (Id, Id) {
+        let u64_ty = b.int(64, false);
+        let expected = b.constant_u32(STRUCTURE_MARK);
+        let marked = b.iequal(self.types.bool_, mark, expected);
+        let lo = b.uconvert(u64_ty, lo);
+        let hi = b.uconvert(u64_ty, hi);
+        let shift = b.constant_u64(32);
+        let hi = b.shift_left(u64_ty, hi, shift);
+        (marked, b.bitwise_or(u64_ty, lo, hi))
+    }
+
+    /// [`Self::ray_query_cell`] of the view at `offset` of root table `param`,
+    /// read where the walk's own SGPRs no longer hold the table. A table the
+    /// block does not give is no structure.
+    fn ray_query_table_slot(&mut self, b: &mut Builder, param: usize, offset: u32) -> (Id, Id) {
+        let (u32_ty, u64_ty) = (self.types.u32_, b.int(64, false));
+        let base = match self.parameter_value(b, param) {
+            Ok(base) => base,
+            Err(why) => {
+                self.gap = self.gap.take().or(Some(why));
+                b.constant_u64(0)
+            }
+        };
+        let zero = b.constant_u32(0);
+        let words: [Id; 3] = std::array::from_fn(|_| {
+            let found = self.new_variable(b, u32_ty);
+            b.store(found, zero);
+            found
+        });
+        let null = b.constant_u64(0);
+        let some = b.inotequal(self.types.bool_, base, null);
+        let at = b.constant_u64(u64::from(offset + SLOT_SIZE_WORD));
+        let at = b.iadd(u64_ty, base, at);
+        self.title_step(b, some, |this, b| {
+            for (k, &found) in words.iter().enumerate() {
+                let step = b.constant_u64(4 * k as u64);
+                let at = b.iadd(u64_ty, at, step);
+                let word = this.load_word(b, u32_ty, at, 4);
+                b.store(found, word);
+            }
+        });
+        let [mark, lo, hi] = words.map(|w| b.load(u32_ty, w));
+        self.ray_query_cell(b, mark, lo, hi)
     }
 
     /// The console takes a hit at exactly t min and a ray query does not: the
@@ -151,6 +213,8 @@ impl Emitter<'_> {
             contribution: self.new_variable_init(b, u32_ty, Some(zero)),
             geometry: self.new_variable_init(b, u32_ty, Some(zero)),
             primitive: self.new_variable_init(b, u32_ty, Some(zero)),
+            custom: self.new_variable_init(b, u32_ty, Some(zero)),
+            instance: self.new_variable_init(b, u32_ty, Some(zero)),
         };
         self.cut_state = Some(state);
         state

@@ -1139,6 +1139,16 @@ revision `05898cf` and `03030e1`.)
   hash a *plain* run then loads would have its guard read slot 62, which an
   unchecked run does not write.
 
+## Ray tracing: switches and load order (2026-12-22, CPU-proved only; `docs/status/rt-traversal-2026-12-22.md`)
+
+- Three switches, all off: `VICTORY_RAYTRACING=on`, `VICTORY_HOST_RT=1` (builds; `VICTORY_HOST_RT_BUDGET_MIB`),
+  `VICTORY_BVH_RAY_QUERY=1` (the walks as ray queries). Load in this order, each only after the one before is clean:
+  1. `scripts/load --warm rt-miss VICTORY_RAYTRACING=on -- --dump-at 60,90`
+  2. `scripts/load --warm rt-host VICTORY_RAYTRACING=on VICTORY_HOST_RT=1`
+  3. `scripts/load --warm rt-query VICTORY_RAYTRACING=on VICTORY_HOST_RT=1 VICTORY_BVH_RAY_QUERY=1 -- --dump-at 60,90`
+- Must be 0 in `counters-*.json`: `dxr.over_budget`, `dxr.alloc_failed`, `dxr.unpublished`, `dxr.views_no_cell`,
+  `dxr.views_async_compute`. Never add `VICTORY_BVH_BUILDER=1`.
+
 ## Commits and README Status
 
 **Commit as soon as a change measurably moves a number** the report prints

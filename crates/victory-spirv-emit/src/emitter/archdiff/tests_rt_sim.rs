@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use victory_isa_ref::Wave;
 use victory_shader::ir::Reg;
+use victory_shader::rt_sites::cut::input::Bound;
 use victory_shader::rt_sites::cut::{self, Flags, STRUCTURE_MARK, Word};
 use victory_shader::rt_sites::{Meaning, SHADOW32};
 
@@ -79,7 +80,9 @@ impl Walk {
         for (&reg, value) in self.node[1..].iter().zip(ray) {
             v[usize::from(reg)] = value.to_bits();
         }
-        v[usize::from(self.ray.tmin)] = e.tmin.to_bits();
+        if let Bound::Reg(r) = self.ray.tmin {
+            v[usize::from(r)] = e.tmin.to_bits();
+        }
         if let Flags::Reg(r) = self.ray.flags {
             v[usize::from(r)] = e.flags;
         }
@@ -227,7 +230,7 @@ impl Scene {
 
     /// One opaque triangle in the plane `z = 2`, met at exactly t = `2 - z0` by
     /// a ray along z from `z0`.
-    fn flat(z0: f32) -> Scene {
+    pub(super) fn flat(z0: f32) -> Scene {
         let vertices = [[-1.0, -1.0, 2.0], [0.0, 1.0, 2.0], [1.0, -1.0, 2.0]];
         Scene {
             triangles: vec![Triangle { vertices, opaque: true, geometry: 1, primitive: 0 }],
