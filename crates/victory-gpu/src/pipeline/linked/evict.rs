@@ -17,12 +17,18 @@
 use std::collections::VecDeque;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
-/// `VICTORY_GPL_PART_KEEP`: parts of each shader kind kept, 0 = all (off). Below 8 is raised to 8
-/// so the four parts of the pipeline being linked are never the ones to go.
+/// `VICTORY_GPL_PART_KEEP`: parts of each shader kind kept, 0 = all (off).
+///
+/// Kept off by default because `w122 side 4` (`=400`) died with SIGSEGV in
+/// `libnvidia-glcore+0xe8592f` (fault addr `0x200204b7`) just after 68 fragment
+/// parts were destroyed under live fast-linked pipelines (`docs/status/driver-host-mem-2026-12-19.md`),
+/// and `G20 phase 3` (`VICTORY_G20_DESTROY_PARTS=1`) has not yet cleared that crash class.
+/// Below 8 is raised to 8 so the four parts of the pipeline being linked are never the ones to go.
 #[inline]
 pub(super) fn keep() -> usize {
     static N: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -45,6 +51,67 @@ fn keep_from(value: Option<&str>) -> usize {
         None | Some(0) => 0,
         Some(n) => n.max(8),
     }
+}
+
+/// Optional PSS pressure threshold in MiB (`VICTORY_GPL_PART_EVICT_PSS_MIB`, default `0` = no extra
+/// gate when `VICTORY_GPL_PART_KEEP` is set). When non-zero, eviction only runs once process PSS
+/// reaches this threshold (using a cheap `VmRSS` fast-path before reading `/proc/self/smaps_rollup`).
+#[inline]
+fn evict_pss_mib() -> u64 {
+    static N: AtomicU64 = AtomicU64::new(u64::MAX);
+    let v = N.load(Relaxed);
+    if v != u64::MAX {
+        return v;
+    }
+    init_evict_pss_mib(&N)
+}
+
+#[cold]
+fn init_evict_pss_mib(cell: &AtomicU64) -> u64 {
+    let v = std::env::var("VICTORY_GPL_PART_EVICT_PSS_MIB")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    cell.store(v, Relaxed);
+    v
+}
+
+const PSS_CHECK_COOLDOWN: Duration = Duration::from_millis(500);
+const RSS_MARGIN_MIB: u64 = 64;
+
+fn pss_allows_with(
+    threshold_mib: u64,
+    rss: impl Fn() -> Option<u64>,
+    pss: impl Fn() -> Option<u64>,
+) -> bool {
+    if threshold_mib == 0 {
+        return true;
+    }
+    // `Pss <= VmRSS` (plus small margin for SMP per-task rss_stat drift).
+    if rss().is_some_and(|r| r.saturating_add(RSS_MARGIN_MIB) < threshold_mib) {
+        return false;
+    }
+    pss().is_some_and(|p| p >= threshold_mib)
+}
+
+fn pss_pressure_allows(threshold_mib: u64) -> bool {
+    if threshold_mib == 0 {
+        return true;
+    }
+    static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let mut guard = CACHE.lock();
+    if let Some((at, allowed)) = *guard
+        && at.elapsed() < PSS_CHECK_COOLDOWN
+    {
+        return allowed;
+    }
+    let allowed = pss_allows_with(
+        threshold_mib,
+        || crate::host_os::own_resident_mib().map(|(rss, _)| rss),
+        crate::host_os::own_pss_mib,
+    );
+    *guard = Some((Instant::now(), allowed));
+    allowed
 }
 
 /// Least-recently-used order of keys with lazy deletion: `touch` stamps a key, `over` pops the
@@ -99,19 +166,24 @@ impl<K: Hash + Eq + Clone> Lru<K> {
 static PRE: Mutex<Option<Lru<String>>> = Mutex::new(None);
 static FRAGMENT: Mutex<Option<Lru<String>>> = Mutex::new(None);
 static EVICTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static SKIPPED_IN_USE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static PSS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// glibc bytes in use (`uordblks + hblkhd`) that fell / rose across the evicting `remove` calls, per
 /// kind: what destroying a part gave back of the driver's host memory (other threads' small
 /// allocations add noise; a part another link still holds frees nothing).
 static FREED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// `pipelines.parts.evicted_{pre_raster,fragment}` and `pipelines.parts.linked_{...}` (parts the
-/// eviction is counting).
+/// `pipelines.parts.evicted_{pre_raster,fragment}`, skip counters, and `pipelines.parts.linked_{...}`
+/// (parts the eviction is counting).
 pub(crate) fn counts() -> Vec<(String, u64)> {
     let n = |m: &Mutex<Option<Lru<String>>>| m.lock().as_ref().map_or(0, |l| l.len() as u64);
     vec![
         ("pipelines.parts.evicted_pre_raster".to_owned(), EVICTED[0].load(Relaxed)),
         ("pipelines.parts.evicted_fragment".to_owned(), EVICTED[1].load(Relaxed)),
+        ("pipelines.parts.evict_skipped_in_use_pre_raster".to_owned(), SKIPPED_IN_USE[0].load(Relaxed)),
+        ("pipelines.parts.evict_skipped_in_use_fragment".to_owned(), SKIPPED_IN_USE[1].load(Relaxed)),
+        ("pipelines.parts.evict_pss_skipped".to_owned(), PSS_SKIPPED.load(Relaxed)),
         ("pipelines.parts.evict_freed_kib_pre_raster".to_owned(), FREED[0].load(Relaxed) >> 10),
         ("pipelines.parts.evict_freed_kib_fragment".to_owned(), FREED[1].load(Relaxed) >> 10),
         ("pipelines.parts.evict_grew_kib_pre_raster".to_owned(), GREW[0].load(Relaxed) >> 10),
@@ -123,9 +195,22 @@ pub(crate) fn counts() -> Vec<(String, u64)> {
 
 /// A pipeline was linked from the pre-rasterization part `pre` and the fragment part `fragment`
 /// (their map keys): count them as used, then drop the least recently used ones past
-/// [`keep`] from the part maps.
+/// [`keep`] from the part maps (gated by `VICTORY_GPL_PART_EVICT_PSS_MIB` when non-zero).
 pub(super) fn linked(pre: &str, fragment: &str) {
-    linked_with(keep(), pre, fragment, |kind, key| super::drop_part(kind, key));
+    let limit = keep();
+    if limit == 0 {
+        return;
+    }
+    if !pss_pressure_allows(evict_pss_mib()) {
+        // Still record LRU recency so the oldest parts go first once pressure arrives.
+        for (lru, key) in [(&PRE, pre), (&FRAGMENT, fragment)] {
+            let mut guard = lru.lock();
+            guard.get_or_insert_with(Lru::default).touch(&key.to_owned());
+        }
+        PSS_SKIPPED.fetch_add(1, Relaxed);
+        return;
+    }
+    linked_with(limit, pre, fragment, |kind, key| super::drop_part(kind, key));
 }
 
 /// [`linked`] with the limit and the removal given (tests).
@@ -140,6 +225,7 @@ pub(super) fn linked_with(keep: usize, pre: &str, fragment: &str, mut remove: im
             lru.touch(&key.to_owned());
             lru.over(keep)
         };
+        let mut deferred = Vec::new();
         for victim in victims {
             let around = crate::counters::driver_mem::Around::begin();
             let removed = remove(i, &victim);
@@ -148,6 +234,20 @@ pub(super) fn linked_with(keep: usize, pre: &str, fragment: &str, mut remove: im
                 EVICTED[i].fetch_add(1, Relaxed);
                 FREED[i].fetch_add(freed, Relaxed);
                 GREW[i].fetch_add(grew, Relaxed);
+            } else {
+                SKIPPED_IN_USE[i].fetch_add(1, Relaxed);
+                deferred.push(victim);
+            }
+        }
+        if !deferred.is_empty() {
+            // Re-track skipped in-use victims at the back of the LRU so they are retried
+            // on later links instead of silently leaking out of tracking forever.
+            let mut guard = lru.lock();
+            let lru = guard.get_or_insert_with(Lru::default);
+            for victim in deferred {
+                if !lru.stamp.contains_key(&victim) {
+                    lru.touch(&victim);
+                }
             }
         }
     }
@@ -157,7 +257,8 @@ pub(super) fn linked_with(keep: usize, pre: &str, fragment: &str, mut remove: im
 pub(super) fn reset_for_test() {
     *PRE.lock() = None;
     *FRAGMENT.lock() = None;
-    for e in EVICTED.iter().chain(&FREED).chain(&GREW) {
+    PSS_SKIPPED.store(0, Relaxed);
+    for e in EVICTED.iter().chain(&SKIPPED_IN_USE).chain(&FREED).chain(&GREW) {
         e.store(0, Relaxed);
     }
 }
@@ -252,5 +353,59 @@ mod tests {
         assert_eq!(get("pipelines.parts.evicted_pre_raster"), 1);
         assert!(get("pipelines.parts.evict_freed_kib_pre_raster") >= 32 << 10, "{c:?}");
         reset_for_test();
+    }
+
+    #[test]
+    fn skipped_in_use_victim_stays_tracked_until_removable() {
+        let _s = crate::test_serial::lock();
+        reset_for_test();
+        let allow_v0 = std::cell::Cell::new(false);
+        for i in 0..9 {
+            linked_with(8, &format!("v{i}"), "p", |k, key| {
+                k == 0 && (key != "v0" || allow_v0.get())
+            });
+        }
+        let c = counts();
+        let get = |n: &str| c.iter().find(|(k, _)| k == n).unwrap().1;
+        assert_eq!(get("pipelines.parts.evicted_pre_raster"), 0);
+        assert_eq!(get("pipelines.parts.evict_skipped_in_use_pre_raster"), 1);
+        assert_eq!(get("pipelines.parts.linked_pre_raster"), 9, "v0 must remain tracked");
+
+        // Once v0 is no longer referenced, later overflow retries and evicts it.
+        allow_v0.set(true);
+        for i in 9..18 {
+            linked_with(8, &format!("v{i}"), "p", |k, _| k == 0);
+        }
+        let c = counts();
+        let get = |n: &str| c.iter().find(|(k, _)| k == n).unwrap().1;
+        assert_eq!(get("pipelines.parts.evicted_pre_raster"), 10);
+        assert_eq!(get("pipelines.parts.linked_pre_raster"), 8);
+        reset_for_test();
+    }
+
+    #[test]
+    fn pss_gate_uses_rss_fast_path_and_allows_when_threshold_zero() {
+        use std::cell::Cell;
+        assert!(pss_allows_with(0, || None, || None));
+        let pss_calls = Cell::new(0usize);
+        assert!(!pss_allows_with(
+            13500,
+            || Some(8000),
+            || {
+                pss_calls.set(pss_calls.get() + 1);
+                Some(20000)
+            }
+        ));
+        assert_eq!(pss_calls.get(), 0, "VmRSS well below threshold skips smaps_rollup");
+        assert!(pss_allows_with(
+            13500,
+            || Some(14000),
+            || {
+                pss_calls.set(pss_calls.get() + 1);
+                Some(14000)
+            }
+        ));
+        assert_eq!(pss_calls.get(), 1);
+        assert!(!pss_allows_with(13500, || Some(13500), || Some(12000)));
     }
 }

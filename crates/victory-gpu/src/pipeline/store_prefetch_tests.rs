@@ -188,3 +188,50 @@ fn miss_streak_ends_the_job_only_after_the_limit_and_a_hit_resets_it() {
         assert!(!miss_streak_over(&off, false, 0));
     }
 }
+
+#[test]
+fn rss_fast_path_skips_smaps_rollup_when_well_under_cap() {
+    use std::cell::Cell;
+
+    let pss_reads = Cell::new(0usize);
+    let trims = Cell::new(0usize);
+    // VmRSS 1000 + margin 64 < 1536 => never touches smaps_rollup or trim.
+    let stop = stop_reason_with_rss(
+        6144,
+        1536,
+        || Some((16000, 32000)),
+        || Some(1000),
+        || {
+            pss_reads.set(pss_reads.get() + 1);
+            Some(9999)
+        },
+        || trims.set(trims.get() + 1),
+    );
+    assert_eq!(stop, None);
+    assert_eq!(pss_reads.get(), 0);
+    assert_eq!(trims.get(), 0);
+
+    // Within the margin (1500 + 64 >= 1536) => falls through to exact PSS check.
+    let stop = stop_reason_with_rss(
+        6144,
+        1536,
+        || Some((16000, 32000)),
+        || Some(1500),
+        || {
+            pss_reads.set(pss_reads.get() + 1);
+            Some(1200)
+        },
+        || trims.set(trims.get() + 1),
+    );
+    assert_eq!(stop, None);
+    assert_eq!(pss_reads.get(), 1);
+    assert_eq!(trims.get(), 0);
+
+    // Uncapped (max_pss == 0) skips smaps_rollup even if VmRSS is huge or unreadable.
+    assert!(rss_under_cap(None, 0));
+    assert!(rss_under_cap(Some(u64::MAX), 0));
+    assert!(!rss_under_cap(None, 1536));
+    assert!(!rss_under_cap(Some(1472), 1536));
+    assert!(rss_under_cap(Some(1471), 1536));
+}
+

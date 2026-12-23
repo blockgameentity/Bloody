@@ -286,19 +286,10 @@ pub(crate) fn enhanced_memory_barrier_with(barriers: &[[u32; 4]], drop_cross_r2r
     let mut dst_stage = S::NONE;
     let mut src_access = A::NONE;
     let mut dst_access = A::NONE;
-    let mut all_concrete_r2r = !barriers.is_empty();
-    let mut all_same_scope_r2r = !barriers.is_empty();
+    let mut dropped_any_r2r = false;
     for &[sync_before, sync_after, acc_before, acc_after] in barriers {
         let s_before = d3d12_sync_to_stage(sync_before);
         let s_after = d3d12_sync_to_stage(sync_after);
-        src_stage |= s_before;
-        dst_stage |= s_after;
-        if !s_before.is_empty() {
-            src_access |= d3d12_access_to_vk(acc_before, true);
-        }
-        if !s_after.is_empty() {
-            dst_access |= d3d12_access_to_vk(acc_after, false);
-        }
         // Pure concrete read-to-read: no ALL/SPLIT/unknown sync bits, no COMMON (0),
         // no NO_ACCESS (0x8000_0000), no DS_READ (0x40, which may close a depth pass),
         // and no write access bits on either side.
@@ -313,22 +304,32 @@ pub(crate) fn enhanced_memory_barrier_with(barriers: &[[u32; 4]], drop_cross_r2r
             && (acc_before | acc_after) & 0x40 == 0
             && d3d12_access_to_vk(acc_before, true).is_empty()
             && !d3d12_access_to_vk(acc_after, false).intersects(ALL_WRITES);
-        all_concrete_r2r &= entry_concrete_r2r;
-        if entry_concrete_r2r {
-            let same_scope = matches!(
-                (expand_stages(s_before), expand_stages(s_after)),
-                (Some(eb), Some(ea)) if eb.contains(ea)
-            ) && (acc_before & acc_after == acc_after);
-            all_same_scope_r2r &= same_scope;
-        } else {
-            all_same_scope_r2r = false;
+        let entry_droppable_r2r = entry_concrete_r2r
+            && (drop_cross_r2r
+                || (matches!(
+                    (expand_stages(s_before), expand_stages(s_after)),
+                    (Some(eb), Some(ea)) if eb.contains(ea)
+                ) && (acc_before & acc_after == acc_after)));
+        // Skip droppable read-to-read entries individually so they do not widen a
+        // sibling write barrier (e.g. turning Graphics->Graphics into Mixed->Mixed
+        // and dragging in DRAW_INDIRECT).
+        if entry_droppable_r2r {
+            dropped_any_r2r = true;
+            continue;
+        }
+        src_stage |= s_before;
+        dst_stage |= s_after;
+        if !s_before.is_empty() {
+            src_access |= d3d12_access_to_vk(acc_before, true);
+        }
+        if !s_after.is_empty() {
+            dst_access |= d3d12_access_to_vk(acc_after, false);
         }
     }
     if src_stage.is_empty() || dst_stage.is_empty() {
-        return None;
-    }
-    if all_concrete_r2r && (all_same_scope_r2r || drop_cross_r2r) {
-        crate::barrier_census::note_r2r_dropped();
+        if dropped_any_r2r && src_stage.is_empty() && dst_stage.is_empty() {
+            crate::barrier_census::note_r2r_dropped();
+        }
         return None;
     }
     if src_stage == S::ALL_COMMANDS && dst_stage == S::ALL_COMMANDS {
@@ -710,7 +711,9 @@ impl CommandBuffer<'_> {
             }
         }
         super::reduce::globals(&mut memory);
-        let dropped = super::reduce::same_layout_images(&memory, &mut images);
+        reduce_memory_barriers(&mut memory);
+        let mut dropped = super::reduce::same_layout_images(&memory, &mut images);
+        dropped += dedup_same_layout_images(&mut images);
         if dropped > 0 {
             crate::barrier_census::note_same_layout_dropped(dropped);
         }
@@ -1023,3 +1026,257 @@ impl<'a> CommandBuffer<'a> {
         }
     }
 }
+
+#[inline]
+fn expanded_stage_covers(sup: vk::PipelineStageFlags2, sub: vk::PipelineStageFlags2) -> bool {
+    use crate::frame_graph::stages::expand_stages;
+    sup.contains(sub)
+        || matches!((expand_stages(sup), expand_stages(sub)), (Some(a), Some(b)) if a.contains(b))
+}
+
+#[inline]
+fn expanded_access_covers(sup: vk::AccessFlags2, sub: vk::AccessFlags2) -> bool {
+    use crate::frame_graph::stages::expand_access;
+    sup.contains(sub)
+        || matches!((expand_access(sup), expand_access(sub)), (Some(a), Some(b)) if a.contains(b))
+}
+
+/// Drops pure no-op `MemoryBarrier2` entries, coalesces entries sharing identical
+/// `(src_stage_mask, dst_stage_mask)` (including batches > 16), and drops any entry
+/// covered on all four expanded masks by a single witness.
+fn reduce_memory_barriers(memory: &mut smallvec::SmallVec<[vk::MemoryBarrier2<'_>; 4]>) {
+    if memory.is_empty() {
+        return;
+    }
+    memory.retain(|m| {
+        if !m.p_next.is_null() {
+            return true;
+        }
+        let no_stages = m.src_stage_mask.is_empty() && m.dst_stage_mask.is_empty();
+        let empty_src_only =
+            m.src_stage_mask.is_empty() && m.src_access_mask.is_empty() && m.dst_access_mask.is_empty();
+        let empty_dst_only =
+            m.dst_stage_mask.is_empty() && m.src_access_mask.is_empty() && m.dst_access_mask.is_empty();
+        !(no_stages || empty_src_only || empty_dst_only)
+    });
+    if memory.len() < 2 {
+        return;
+    }
+    // Coalesce entries with identical (src_stage_mask, dst_stage_mask) by OR-ing
+    // their access masks. Execution scope is unchanged and every pair stays covered.
+    let mut i = 0;
+    while i < memory.len() {
+        if !memory[i].p_next.is_null() {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < memory.len() {
+            if memory[j].p_next.is_null()
+                && memory[j].src_stage_mask == memory[i].src_stage_mask
+                && memory[j].dst_stage_mask == memory[i].dst_stage_mask
+            {
+                let src_a = memory[i].src_access_mask | memory[j].src_access_mask;
+                let dst_a = memory[i].dst_access_mask | memory[j].dst_access_mask;
+                memory[i] = memory[i].src_access_mask(src_a).dst_access_mask(dst_a);
+                let _ = memory.remove(j);
+            } else {
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    if !(2..=64).contains(&memory.len()) {
+        return;
+    }
+    let mut k = 0;
+    while k < memory.len() {
+        let sub = &memory[k];
+        if sub.p_next.is_null()
+            && (0..memory.len()).any(|j| {
+                j != k
+                    && memory[j].p_next.is_null()
+                    && expanded_stage_covers(memory[j].src_stage_mask, sub.src_stage_mask)
+                    && expanded_stage_covers(memory[j].dst_stage_mask, sub.dst_stage_mask)
+                    && expanded_access_covers(memory[j].src_access_mask, sub.src_access_mask)
+                    && expanded_access_covers(memory[j].dst_access_mask, sub.dst_access_mask)
+            })
+        {
+            let _ = memory.remove(k);
+        } else {
+            k += 1;
+        }
+    }
+}
+
+#[inline]
+fn same_image_range(a: &vk::ImageMemoryBarrier2<'_>, b: &vk::ImageMemoryBarrier2<'_>) -> bool {
+    a.image == b.image
+        && a.old_layout == b.old_layout
+        && a.src_queue_family_index == b.src_queue_family_index
+        && a.subresource_range.aspect_mask == b.subresource_range.aspect_mask
+        && a.subresource_range.base_mip_level == b.subresource_range.base_mip_level
+        && a.subresource_range.level_count == b.subresource_range.level_count
+        && a.subresource_range.base_array_layer == b.subresource_range.base_array_layer
+        && a.subresource_range.layer_count == b.subresource_range.layer_count
+}
+
+#[inline]
+fn is_plain_same_layout(img: &vk::ImageMemoryBarrier2<'_>) -> bool {
+    img.p_next.is_null()
+        && img.old_layout == img.new_layout
+        && img.src_queue_family_index == img.dst_queue_family_index
+}
+
+/// Coalesces and deduplicates redundant same-layout `ImageMemoryBarrier2` entries
+/// targeting the exact same image, subresource range, layout, and queue family.
+/// Returns the number of entries removed.
+fn dedup_same_layout_images(
+    images: &mut smallvec::SmallVec<[vk::ImageMemoryBarrier2<'_>; 4]>,
+) -> usize {
+    if images.len() < 2 {
+        return 0;
+    }
+    let before = images.len();
+    let mut i = 0;
+    while i < images.len() {
+        if !is_plain_same_layout(&images[i]) {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < images.len() {
+            if is_plain_same_layout(&images[j])
+                && same_image_range(&images[i], &images[j])
+                && images[i].src_stage_mask == images[j].src_stage_mask
+                && images[i].dst_stage_mask == images[j].dst_stage_mask
+            {
+                let src_a = images[i].src_access_mask | images[j].src_access_mask;
+                let dst_a = images[i].dst_access_mask | images[j].dst_access_mask;
+                images[i] = images[i].src_access_mask(src_a).dst_access_mask(dst_a);
+                let _ = images.remove(j);
+            } else {
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    if (2..=64).contains(&images.len()) {
+        let mut k = 0;
+        while k < images.len() {
+            let sub = &images[k];
+            if is_plain_same_layout(sub)
+                && (0..images.len()).any(|j| {
+                    j != k
+                        && is_plain_same_layout(&images[j])
+                        && same_image_range(&images[j], sub)
+                        && expanded_stage_covers(images[j].src_stage_mask, sub.src_stage_mask)
+                        && expanded_stage_covers(images[j].dst_stage_mask, sub.dst_stage_mask)
+                        && expanded_access_covers(images[j].src_access_mask, sub.src_access_mask)
+                        && expanded_access_covers(images[j].dst_access_mask, sub.dst_access_mask)
+                })
+            {
+                let _ = images.remove(k);
+            } else {
+                k += 1;
+            }
+        }
+    }
+    before - images.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vk::{AccessFlags2 as A, Handle, ImageLayout as L, PipelineStageFlags2 as S};
+
+    #[test]
+    fn mixed_r2r_and_write_enhanced_barrier_drops_r2r_without_widening_write() {
+        const SYNC_PIXEL: u32 = 0x10;
+        const SYNC_RENDER_TARGET: u32 = 0x40;
+        const SYNC_COMPUTE: u32 = 0x80;
+        const ACC_RT: u32 = 0x8;
+        const ACC_SRV: u32 = 0x80;
+
+        let Some(Barrier::MemoryScoped { src_stage, dst_stage, src_access, dst_access }) =
+            enhanced_memory_barrier_with(
+                &[
+                    [SYNC_COMPUTE, SYNC_PIXEL, ACC_SRV, ACC_SRV],
+                    [SYNC_RENDER_TARGET, SYNC_RENDER_TARGET, ACC_RT, ACC_RT],
+                ],
+                true,
+            )
+        else {
+            panic!("expected write barrier to remain");
+        };
+        assert_eq!(src_stage, S::COLOR_ATTACHMENT_OUTPUT);
+        assert_eq!(dst_stage, S::COLOR_ATTACHMENT_OUTPUT);
+        assert_eq!(src_access, A::COLOR_ATTACHMENT_WRITE);
+        assert_eq!(dst_access, A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE);
+    }
+
+    #[test]
+    fn reduce_memory_barriers_coalesces_same_stage_and_subsumes_expanded_masks() {
+        let noop = vk::MemoryBarrier2::default();
+        let all = vk::MemoryBarrier2::default()
+            .src_stage_mask(S::ALL_COMMANDS)
+            .dst_stage_mask(S::ALL_COMMANDS)
+            .src_access_mask(A::MEMORY_WRITE)
+            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE);
+        let narrow_compute = vk::MemoryBarrier2::default()
+            .src_stage_mask(S::COMPUTE_SHADER)
+            .dst_stage_mask(S::FRAGMENT_SHADER)
+            .src_access_mask(A::SHADER_WRITE)
+            .dst_access_mask(A::SHADER_READ);
+        let mut batch = smallvec::smallvec![noop, narrow_compute, all];
+        reduce_memory_barriers(&mut batch);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].src_stage_mask, S::ALL_COMMANDS);
+
+        // Same-stage merging works even above 16 entries.
+        let mut large: smallvec::SmallVec<[vk::MemoryBarrier2<'_>; 4]> = smallvec::SmallVec::new();
+        for i in 0..20 {
+            let src_a = if i % 2 == 0 { A::SHADER_WRITE } else { A::TRANSFER_WRITE };
+            let dst_a = if i % 2 == 0 { A::SHADER_READ } else { A::INDIRECT_COMMAND_READ };
+            large.push(
+                vk::MemoryBarrier2::default()
+                    .src_stage_mask(S::COMPUTE_SHADER)
+                    .dst_stage_mask(S::COMPUTE_SHADER | S::DRAW_INDIRECT)
+                    .src_access_mask(src_a)
+                    .dst_access_mask(dst_a),
+            );
+        }
+        reduce_memory_barriers(&mut large);
+        assert_eq!(large.len(), 1);
+        assert_eq!(large[0].src_access_mask, A::SHADER_WRITE | A::TRANSFER_WRITE);
+        assert_eq!(large[0].dst_access_mask, A::SHADER_READ | A::INDIRECT_COMMAND_READ);
+    }
+
+    #[test]
+    fn dedup_same_layout_images_merges_and_subsumes_only_matching_same_layout() {
+        let img = vk::Image::from_raw(1);
+        let other = vk::Image::from_raw(2);
+        let base = |image, old, new, src_s, dst_s, src_a, dst_a| {
+            vk::ImageMemoryBarrier2::default()
+                .image(image)
+                .subresource_range(whole())
+                .old_layout(old)
+                .new_layout(new)
+                .src_stage_mask(src_s)
+                .dst_stage_mask(dst_s)
+                .src_access_mask(src_a)
+                .dst_access_mask(dst_a)
+        };
+        let a = base(img, L::GENERAL, L::GENERAL, S::COMPUTE_SHADER, S::COMPUTE_SHADER, A::SHADER_WRITE, A::SHADER_READ);
+        let b = base(img, L::GENERAL, L::GENERAL, S::COMPUTE_SHADER, S::COMPUTE_SHADER, A::SHADER_WRITE, A::SHADER_WRITE);
+        let covered = base(img, L::GENERAL, L::GENERAL, S::COMPUTE_SHADER, S::COMPUTE_SHADER, A::SHADER_WRITE, A::SHADER_READ);
+        let other_img = base(other, L::GENERAL, L::GENERAL, S::COMPUTE_SHADER, S::COMPUTE_SHADER, A::SHADER_WRITE, A::SHADER_READ);
+        let transition = base(img, L::GENERAL, L::COLOR_ATTACHMENT_OPTIMAL, S::COMPUTE_SHADER, S::COLOR_ATTACHMENT_OUTPUT, A::SHADER_WRITE, A::COLOR_ATTACHMENT_WRITE);
+        let mut images = smallvec::smallvec![a, b, covered, other_img, transition];
+        let dropped = dedup_same_layout_images(&mut images);
+        assert_eq!(dropped, 2);
+        assert_eq!(images.len(), 3);
+        assert_eq!(images[0].dst_access_mask, A::SHADER_READ | A::SHADER_WRITE);
+    }
+}
+

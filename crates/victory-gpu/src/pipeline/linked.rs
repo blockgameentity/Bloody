@@ -65,15 +65,29 @@ fn init_enabled(cell: &std::sync::atomic::AtomicU8) -> bool {
     on
 }
 
-/// Removes a finished part from its map (`evict`): `kind` 0 pre-rasterization, 1 fragment. A part
-/// still being made stays. `true` when it was removed.
+/// Removes a finished, unreferenced part from `map`, dropping it *after* releasing
+/// the map lock so `vkDestroyPipeline` never stalls concurrent lookups or
+/// `parts_ready` checks. Returns `true` when removed.
+fn drop_part_from(map: &Parts, key: &str) -> bool {
+    let removed = {
+        let mut map = map.lock();
+        let can_drop = map.get(key).is_some_and(|slot| {
+            Arc::strong_count(slot) == 1
+                && matches!(slot.get(), Some(Some(part)) if Arc::strong_count(part) == 1)
+        });
+        if can_drop { map.remove(key) } else { None }
+    };
+    let did_remove = removed.is_some();
+    drop(removed);
+    did_remove
+}
+
+/// Removes a finished, unreferenced part from its map (`evict`): `kind` 0
+/// pre-rasterization, 1 fragment. Parts still being made or referenced by a
+/// live `Linked` / `prelink::Ready` / concurrent `gather` stay.
 fn drop_part(kind: usize, key: &str) -> bool {
     let Some(map) = [&PRE, &FRAGMENT][kind].get() else { return false };
-    let mut map = map.lock();
-    if map.get(key).is_some_and(|slot| matches!(slot.get(), Some(Some(_)))) {
-        return map.remove(key).is_some();
-    }
-    false
+    drop_part_from(map, key)
 }
 
 fn slot(parts: &'static OnceLock<Parts>, key: String) -> Slot {
@@ -622,5 +636,22 @@ mod tests {
         slot(&PRE, pre);
         slot(&FRAGMENT, frag);
         assert!(!parts_ready(&other, &plain, &[], false));
+    }
+
+    #[test]
+    fn drop_part_from_leaves_missing_empty_and_refused_slots_alone() {
+        let map: Parts = Default::default();
+        assert!(!drop_part_from(&map, "missing"));
+
+        let empty_slot: Slot = Arc::default();
+        map.lock().insert("empty".to_owned(), empty_slot);
+        assert!(!drop_part_from(&map, "empty"));
+        assert!(map.lock().contains_key("empty"));
+
+        let refused_slot: Slot = Arc::default();
+        let _ = refused_slot.set(None);
+        map.lock().insert("refused".to_owned(), refused_slot);
+        assert!(!drop_part_from(&map, "refused"));
+        assert!(map.lock().contains_key("refused"));
     }
 }
