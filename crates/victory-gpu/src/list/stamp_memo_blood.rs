@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 #[cfg(test)]
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use victory_blood::stamp_memo::{
     BloodStampMemo, CFG_DIRTY_ANY, CFG_DIRTY_FILTER, CFG_KIND0_ON, CFG_LIVE_VULKAN,
@@ -42,22 +43,43 @@ pub(in crate::list) fn enabled() -> bool {
     if let Some(on) = TEST_ON.with(Cell::get) {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BLOOD_STAMP_MEMO").is_some_and(|v| v == "1"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_enabled(&ON),
+    }
 }
 
+#[cold]
+fn init_enabled(slot: &AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_BLOOD_STAMP_MEMO").is_some_and(|v| v == "1");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+#[inline]
 fn max_log2() -> u32 {
     #[cfg(test)]
     if let Some(n) = TEST_MAX_LOG2.with(Cell::get) {
         return n.clamp(6, 18);
     }
-    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("VICTORY_BLOOD_STAMP_MEMO_LOG2")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .map_or(14, |n: u32| n.clamp(6, 18))
-    })
+    static N: AtomicU32 = AtomicU32::new(0);
+    let v = N.load(Ordering::Relaxed);
+    if v != 0 {
+        return v;
+    }
+    init_max_log2(&N)
+}
+
+#[cold]
+fn init_max_log2(slot: &AtomicU32) -> u32 {
+    let v = std::env::var("VICTORY_BLOOD_STAMP_MEMO_LOG2")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(14, |n: u32| n.clamp(6, 18));
+    slot.store(v, Ordering::Relaxed);
+    v
 }
 
 fn new_memo() -> BloodStampMemo {
@@ -151,16 +173,26 @@ fn decode(h: &StampHot, c: &StampCold) -> Memo {
 
 pub(super) fn clear() {
     BLOOD_MEMO.with(|m| *m.borrow_mut() = None);
+    super::prefetch::clear_handoff();
 }
 
 #[inline]
 pub(super) fn put(m: &Memo) {
     let (h, c) = encode(m);
-    BLOOD_MEMO.with(|cell| {
+    let k = h.key;
+    let cleared_or_grew = BLOOD_MEMO.with(|cell| {
         let mut guard = cell.borrow_mut();
         let table = guard.get_or_insert_with(new_memo);
+        let cap_before = table.capacity();
+        let len_before = table.len();
         table.put(&h, &c);
+        table.capacity() != cap_before || table.len() < len_before
     });
+    if cleared_or_grew {
+        super::prefetch::clear_handoff();
+    } else {
+        super::prefetch::invalidate_handoff_key(k);
+    }
 }
 
 #[inline]
@@ -169,14 +201,14 @@ pub(super) fn lookup(key: [u32; 2]) -> Option<(usize, Memo)> {
     BLOOD_MEMO.with(|cell| {
         let guard = cell.borrow();
         let table = guard.as_ref()?;
-        let (slot, h, c) = table.lookup(k)?;
-        Some((slot, decode(&h, &c)))
+        table.lookup_with(k, |slot, h, c| (slot, decode(h, c)))
     })
 }
 
 #[inline]
 pub(super) fn update_frame(slot: usize, words: [u32; 2], frame: u64) {
     let k = record_key(words[0], words[1]);
+    super::prefetch::invalidate_handoff_key(k);
     BLOOD_MEMO.with(|cell| {
         if let Some(table) = cell.borrow_mut().as_mut() {
             if !table.update_frame(slot, k, frame)
@@ -191,16 +223,28 @@ pub(super) fn update_frame(slot: usize, words: [u32; 2], frame: u64) {
 #[inline]
 pub(super) fn update_at(slot: usize, m: &Memo) {
     let (h, c) = encode(m);
-    BLOOD_MEMO.with(|cell| {
-        if let Some(table) = cell.borrow_mut().as_mut() {
-            table.update_at(slot, &h, &c);
-        }
+    let k = h.key;
+    let cleared_or_grew = BLOOD_MEMO.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(table) = guard.as_mut() else {
+            return false;
+        };
+        let cap_before = table.capacity();
+        let len_before = table.len();
+        table.update_at(slot, &h, &c);
+        table.capacity() != cap_before || table.len() < len_before
     });
+    if cleared_or_grew {
+        super::prefetch::clear_handoff();
+    } else {
+        super::prefetch::invalidate_handoff_key(k);
+    }
 }
 
 #[inline]
 pub(super) fn update_tile(slot: usize, words: [u32; 2], tile: address::Tile) {
     let k = record_key(words[0], words[1]);
+    super::prefetch::invalidate_handoff_key(k);
     let (tg, tm) = tile.parts();
     BLOOD_MEMO.with(|cell| {
         if let Some(table) = cell.borrow_mut().as_mut() {

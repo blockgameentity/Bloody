@@ -7,6 +7,7 @@
 //! after a change, and [`full`] is the whole block for the top of a pass.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use smallvec::SmallVec;
 use victory_vulkan::dynamic::{BlendEquation, DynamicState, VertexAttribute, VertexBinding};
@@ -20,19 +21,47 @@ use crate::object::This;
 /// and stencil, blend constants.
 pub(crate) type Block = Arc<[DynamicState]>;
 
+/// Fixed-length 14-slot block kept as `draw_state::Draw::sent` so `dynamic::delta`
+/// can mutate changed slots in place via `Arc::make_mut` without reallocating.
+pub(crate) type Sent = Arc<[DynamicState; 14]>;
+
 /// `VICTORY_DEPTH_TEST=off`: no depth test or write anywhere.
+#[inline]
 fn depth_forced_off() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("VICTORY_DEPTH_TEST").is_some_and(|v| v == "off"))
+    static OFF: AtomicU8 = AtomicU8::new(0);
+    match OFF.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_depth_forced_off(&OFF),
+    }
+}
+
+#[cold]
+fn init_depth_forced_off(slot: &AtomicU8) -> bool {
+    let off = std::env::var_os("VICTORY_DEPTH_TEST").is_some_and(|v| v == "off");
+    slot.store(if off { 2 } else { 1 }, Ordering::Relaxed);
+    off
 }
 
 /// `VICTORY_INTEGER_BLEND=0`: blending stays enabled on an integer (`UINT`/`SINT`) target the
 /// title's blend word names. Default: the console ignores blending on integer targets (the
 /// world enables it on an `R8_UINT` one; vodka's `host_blend`), and Vulkan has no blend for
 /// them (`COLOR_ATTACHMENT_BLEND` is not a feature of integer formats), so it is turned off.
+#[inline]
 fn integer_blend_off() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_INTEGER_BLEND").map_or(true, |v| v != "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_integer_blend_off(&ON),
+    }
+}
+
+#[cold]
+fn init_integer_blend_off(slot: &AtomicU8) -> bool {
+    let off = std::env::var("VICTORY_INTEGER_BLEND").map_or(true, |v| v != "0");
+    slot.store(if off { 2 } else { 1 }, Ordering::Relaxed);
+    off
 }
 
 /// Whether target `at` of the pass `state` last named holds integers. The pass formats are
@@ -83,15 +112,13 @@ pub(super) fn blend_of(state: &State) -> Option<victory_vulkan::pipeline::Blend>
 /// zero stride would read every vertex from one address.
 fn vertex_input(state: &State, shaders: &[Arc<super::Shader>]) -> DynamicState {
     let stride = state.stride.unwrap_or(0);
-    let inputs = shaders.iter().find(|s| s.stage == "vertex").map(|s| s.inputs()).unwrap_or_default();
+    let vs = if stride != 0 { shaders.iter().find(|s| s.stage == "vertex") } else { None };
+    let inputs = vs.map(|s| s.inputs()).unwrap_or_default();
     if stride == 0 || inputs.is_empty() {
         return DynamicState::VertexInput { bindings: Vec::new(), attributes: Vec::new() };
     }
     let fallback_elements = if state.elements.is_empty() {
-        shaders
-            .iter()
-            .find(|s| s.stage == "vertex")
-            .and_then(|s| super::known_input_elements(s.hash()))
+        vs.and_then(|s| super::known_input_elements(s.hash()))
     } else {
         None
     };
@@ -100,15 +127,11 @@ fn vertex_input(state: &State, shaders: &[Arc<super::Shader>]) -> DynamicState {
     {
         use std::collections::HashSet;
         use std::sync::OnceLock;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::AtomicBool;
         static SEEN_FULL: AtomicBool = AtomicBool::new(false);
         if !SEEN_FULL.load(Ordering::Relaxed) {
             static SEEN: OnceLock<parking_lot::Mutex<HashSet<(String, u32, bool)>>> = OnceLock::new();
-            let vs_hash = shaders
-                .iter()
-                .find(|s| s.stage == "vertex")
-                .map(|s| s.hash().to_string())
-                .unwrap_or_default();
+            let vs_hash = vs.map(|s| s.hash().to_string()).unwrap_or_default();
             let key = (vs_hash, stride, !elements.is_empty());
             let mut seen = SEEN.get_or_init(Default::default).lock();
             if seen.len() >= 200 {
@@ -141,49 +164,18 @@ fn vertex_input(state: &State, shaders: &[Arc<super::Shader>]) -> DynamicState {
     }
 }
 
-/// The calls for `state` in a pass of `colors` colour targets, with a depth
-/// attachment or without; `None` while the list has no pipeline to set them for.
-pub(crate) fn block_in(state: &State, colors: usize, has_depth: bool) -> Option<Block> {
-    // A bind that waited for its first pass is remembered as an unbind and made
-    // for real when the pass opens (`inject`): the block is the list's either way.
-    let (_, shaders) = state.bind.as_ref()?;
-    let blend = blend_of(state);
-    // Targets 1..7: the title's own words where its description named them.
-    let blend_at = |at: usize| {
-        if integer_target(state, at) {
-            return None;
-        }
-        match at {
-            0 => blend,
-            _ => state.blend_rest.get(at - 1).and_then(|&control| victory_vulkan::translate::gfx10_blend(control)),
-        }
-    };
-    let mut calls: Vec<DynamicState> = Vec::with_capacity(13);
-    calls.push(DynamicState::topology_of(super::topology::of(state.topology.unwrap_or(super::topology::DEFAULT)).vulkan));
-    calls.push(vertex_input(state, shaders));
-    calls.push(DynamicState::ColorBlendEnable { first: 0, enable: (0..colors).map(|at| blend_at(at).is_some()).collect() });
-    // `SRC1_*` stays only on target 0 of a device with `dualSrcBlend`, where the bound
-    // pipeline is the dual-source variant (`super::dual_source`).
-    calls.push(DynamicState::ColorBlendEquation {
-        first: 0,
-        equations: (0..colors)
-            .map(|at| super::dual_source::equation(at, blend_at(at).map_or_else(BlendEquation::opaque, |b| b.equation())))
-            .collect(),
-    });
-    // Every target's own `RenderTargetWriteMask`, not target 0's repeated: a
-    // pass that writes RGB to target 0 and only alpha to target 1 has two
-    // different masks, and a mask off by one bit paints a channel of a whole
-    // G-buffer. No description, every channel of every target.
-    // A dual-source draw's `mrt1` is target 0's second blend input, not target 1: the
-    // variant's module has no output for targets 1..7, so they are not written.
-    let dual = super::dual_source::wanted(state);
-    calls.push(DynamicState::ColorWriteMask {
-        first: 0,
-        masks: (0..colors)
-            .map(|at| if dual && at > 0 { 0 } else { state.writes.get(at).copied().unwrap_or(0xf) })
-            .map(victory_vulkan::dynamic::color_write_mask)
-            .collect(),
-    });
+#[inline]
+fn topology_state(state: &State) -> DynamicState {
+    DynamicState::topology_of(super::topology::of(state.topology.unwrap_or(super::topology::DEFAULT)).vulkan)
+}
+
+#[inline]
+fn blend_constants_state(state: &State) -> DynamicState {
+    DynamicState::BlendConstants(state.blend_factor.unwrap_or([1.0; 4]))
+}
+
+#[inline]
+fn depth_states(state: &State, has_depth: bool) -> [DynamicState; 8] {
     let own = state.depth_stencil.map(victory_vulkan::depth_stencil::DepthStencil::from_words);
     // `DB_DEPTH_CONTROL` bit 3 is DEPTH_BOUNDS_ENABLE, which the Vulkan state
     // does not carry yet: say which depth words ask for it, once each.
@@ -198,10 +190,78 @@ pub(crate) fn block_in(state: &State, colors: usize, has_depth: bool) -> Option<
     // The console's own default compare: 0 is LESS_OR_EQUAL, which a fragment
     // inside the clip volume passes against a far-plane clear.
     let default_op = victory_vulkan::translate::compare(0).unwrap_or_default();
-    calls.extend(victory_vulkan::dynamic::depth_stencil_states(own, has_depth && !depth_forced_off(), default_op));
-    // D3D12's blend factor is all ones until the title sets one.
-    calls.push(DynamicState::BlendConstants(state.blend_factor.unwrap_or([1.0; 4])));
-    Some(calls.into())
+    victory_vulkan::dynamic::depth_stencil_states(own, has_depth && !depth_forced_off(), default_op)
+}
+
+/// Computes `(enable, equations, masks)` for `colors` targets on the stack
+/// (up to 8 MRTs, zero heap allocations) so unchanged slots never allocate.
+fn compute_blend_parts(
+    state: &State,
+    colors: usize,
+) -> (
+    SmallVec<[bool; 8]>,
+    SmallVec<[BlendEquation; 8]>,
+    SmallVec<[ash::vk::ColorComponentFlags; 8]>,
+) {
+    let blend = blend_of(state);
+    // Targets 1..7: the title's own words where its description named them.
+    let blend_at = |at: usize| {
+        if integer_target(state, at) {
+            return None;
+        }
+        match at {
+            0 => blend,
+            _ => state.blend_rest.get(at - 1).and_then(|&control| victory_vulkan::translate::gfx10_blend(control)),
+        }
+    };
+    let dual = blend.is_some_and(|b| b.equation().reads_src1()) && super::dual_source::supported();
+    let mut enable = SmallVec::<[bool; 8]>::with_capacity(colors);
+    let mut equations = SmallVec::<[BlendEquation; 8]>::with_capacity(colors);
+    let mut masks = SmallVec::<[ash::vk::ColorComponentFlags; 8]>::with_capacity(colors);
+    for at in 0..colors {
+        let b = blend_at(at);
+        enable.push(b.is_some());
+        // `SRC1_*` stays only on target 0 of a device with `dualSrcBlend`, where the bound
+        // pipeline is the dual-source variant (`super::dual_source`).
+        equations.push(super::dual_source::equation(at, b.map_or_else(BlendEquation::opaque, |b| b.equation())));
+        // Every target's own `RenderTargetWriteMask`, not target 0's repeated.
+        // A dual-source draw's `mrt1` is target 0's second blend input, not target 1: the
+        // variant's module has no output for targets 1..7, so they are not written.
+        let raw_mask = if dual && at > 0 { 0 } else { state.writes.get(at).copied().unwrap_or(0xf) };
+        masks.push(victory_vulkan::dynamic::color_write_mask(raw_mask));
+    }
+    (enable, equations, masks)
+}
+
+fn build_block_in(state: &State, colors: usize, has_depth: bool) -> Option<[DynamicState; 14]> {
+    // A bind that waited for its first pass is remembered as an unbind and made
+    // for real when the pass opens (`inject`): the block is the list's either way.
+    let (_, shaders) = state.bind.as_ref()?;
+    let (enable, equations, masks) = compute_blend_parts(state, colors);
+    let [d0, d1, d2, d3, d4, d5, d6, d7] = depth_states(state, has_depth);
+    Some([
+        topology_state(state),
+        vertex_input(state, shaders),
+        DynamicState::ColorBlendEnable { first: 0, enable: enable.into_vec() },
+        DynamicState::ColorBlendEquation { first: 0, equations: equations.into_vec() },
+        DynamicState::ColorWriteMask { first: 0, masks: masks.into_vec() },
+        d0,
+        d1,
+        d2,
+        d3,
+        d4,
+        d5,
+        d6,
+        d7,
+        blend_constants_state(state),
+    ])
+}
+
+/// The calls for `state` in a pass of `colors` colour targets, with a depth
+/// attachment or without; `None` while the list has no pipeline to set them for.
+pub(crate) fn block_in(state: &State, colors: usize, has_depth: bool) -> Option<Block> {
+    let calls = build_block_in(state, colors, has_depth)?;
+    Some(Arc::from(calls))
 }
 
 /// [`block_in`] for the pass `state`'s last `OMSetRenderTargets` named.
@@ -218,17 +278,113 @@ pub(crate) fn delta(this: This) -> SmallVec<[Command; 16]> {
         if d.sent_gen == Some(d.state_gen) && d.sent.is_some() {
             return SmallVec::new();
         }
-        let Some(now) = block(d) else {
+        let Some(formats) = d.formats.as_ref() else {
             return SmallVec::new();
         };
-        let changed = now
-            .iter()
-            .enumerate()
-            .filter(|&(at, call)| d.sent.as_ref().is_none_or(|before| before.get(at) != Some(call)))
-            .map(|(_, call)| Command::Dynamic(call.clone()))
-            .collect();
-        d.sent = Some(now);
-        d.sent_gen = Some(d.state_gen);
+        let Some((_, shaders)) = d.bind.as_ref() else {
+            return SmallVec::new();
+        };
+        let colors = formats.0.len();
+        let has_depth = formats.1.is_some();
+        let mask = d.dirty_mask;
+        let state_gen = d.state_gen;
+
+        if d.sent.is_some() && mask == 0 {
+            d.sent_gen = Some(state_gen);
+            return SmallVec::new();
+        }
+
+        if d.sent.is_none() || mask == draw_state::DIRTY_ALL {
+            let Some(now) = build_block_in(d, colors, has_depth) else {
+                return SmallVec::new();
+            };
+            let mut changed = SmallVec::new();
+            if let Some(prev) = d.sent.as_ref() {
+                for at in 0..14 {
+                    if prev[at] != now[at] {
+                        changed.push(Command::Dynamic(now[at].clone()));
+                    }
+                }
+            } else {
+                for call in &now {
+                    changed.push(Command::Dynamic(call.clone()));
+                }
+            }
+            if d.sent.is_none() || !changed.is_empty() {
+                if let Some(prev) = d.sent.as_mut() {
+                    *Arc::make_mut(prev) = now;
+                } else {
+                    d.sent = Some(Arc::new(now));
+                }
+            }
+            d.dirty_mask = 0;
+            d.sent_gen = Some(state_gen);
+            return changed;
+        }
+
+        // Partial update: recompute and diff only the slot groups marked dirty.
+        let mut changed = SmallVec::new();
+        let prev = d.sent.as_ref().unwrap();
+        let mut updates: SmallVec<[(usize, DynamicState); 14]> = SmallVec::new();
+
+        if mask & draw_state::DIRTY_TOPO != 0 {
+            let topo = topology_state(d);
+            if prev[0] != topo {
+                changed.push(Command::Dynamic(topo.clone()));
+                updates.push((0, topo));
+            }
+        }
+        if mask & draw_state::DIRTY_VERTEX != 0 {
+            let vi = vertex_input(d, shaders);
+            if prev[1] != vi {
+                changed.push(Command::Dynamic(vi.clone()));
+                updates.push((1, vi));
+            }
+        }
+        if mask & draw_state::DIRTY_BLEND != 0 {
+            let (enable, equations, masks) = compute_blend_parts(d, colors);
+            if !matches!(&prev[2], DynamicState::ColorBlendEnable { first: 0, enable: old } if old.as_slice() == enable.as_slice()) {
+                let s = DynamicState::ColorBlendEnable { first: 0, enable: enable.into_vec() };
+                changed.push(Command::Dynamic(s.clone()));
+                updates.push((2, s));
+            }
+            if !matches!(&prev[3], DynamicState::ColorBlendEquation { first: 0, equations: old } if old.as_slice() == equations.as_slice()) {
+                let s = DynamicState::ColorBlendEquation { first: 0, equations: equations.into_vec() };
+                changed.push(Command::Dynamic(s.clone()));
+                updates.push((3, s));
+            }
+            if !matches!(&prev[4], DynamicState::ColorWriteMask { first: 0, masks: old } if old.as_slice() == masks.as_slice()) {
+                let s = DynamicState::ColorWriteMask { first: 0, masks: masks.into_vec() };
+                changed.push(Command::Dynamic(s.clone()));
+                updates.push((4, s));
+            }
+        }
+        if mask & draw_state::DIRTY_DEPTH != 0 {
+            let ds = depth_states(d, has_depth);
+            for (i, s) in ds.into_iter().enumerate() {
+                let at = 5 + i;
+                if prev[at] != s {
+                    changed.push(Command::Dynamic(s.clone()));
+                    updates.push((at, s));
+                }
+            }
+        }
+        if mask & draw_state::DIRTY_BLEND_FACTOR != 0 {
+            let bf = blend_constants_state(d);
+            if prev[13] != bf {
+                changed.push(Command::Dynamic(bf.clone()));
+                updates.push((13, bf));
+            }
+        }
+
+        if !updates.is_empty() {
+            let dst = Arc::make_mut(d.sent.as_mut().unwrap());
+            for (at, s) in updates {
+                dst[at] = s;
+            }
+        }
+        d.dirty_mask = 0;
+        d.sent_gen = Some(state_gen);
         changed
     })
     .unwrap_or_default()
@@ -342,5 +498,152 @@ mod tests {
         let state = State { stride: Some(16), bind: Some((Command::Barrier(Vec::new()), Arc::from([mesh]))), ..State::default() };
         let calls = block_in(&state, 4, true).unwrap();
         assert!(calls.iter().any(|c| matches!(c, DynamicState::ColorBlendEnable { enable, .. } if enable.iter().all(|e| !e))));
+    }
+
+    fn full_diff(before: Option<&Sent>, state: &State) -> Vec<DynamicState> {
+        let now = block(state).expect("bound state with formats");
+        now.iter()
+            .enumerate()
+            .filter(|&(at, call)| before.is_none_or(|b| b.get(at) != Some(call)))
+            .map(|(_, call)| call.clone())
+            .collect()
+    }
+
+    fn unwrap_dynamic(cmds: SmallVec<[Command; 16]>) -> Vec<DynamicState> {
+        cmds.into_iter()
+            .map(|c| match c {
+                Command::Dynamic(d) => d,
+                _ => panic!("expected Command::Dynamic"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn delta_matches_full_block_diff_for_every_single_field_mutation() {
+        let _serial = crate::test_serial::lock();
+        let vs1 = super::super::test_shader_with_hash("vertex", "00000000000000cc");
+        vs1.set_inputs(&[(0, 3), (1, 4)]);
+        let vs2 = super::super::test_shader_with_hash("vertex", "00000000000000dd");
+        vs2.set_inputs(&[(0, 4)]);
+        let shaders1: draw_state::Shaders = Arc::from([vs1]);
+        let shaders2: draw_state::Shaders = Arc::from([vs2]);
+
+        let list = 0x7700usize as This;
+        draw_state::reset(list);
+        draw_state::edit(list, |d| {
+            d.formats = Some(Arc::new((vec![97, 37], Some(126))));
+            d.stride = Some(24);
+        });
+        draw_state::set_bind(list, Command::Barrier(Vec::new()), &shaders1);
+
+        // Initial delta sends full 14-slot block.
+        let before = draw_state::snapshot(list);
+        let expected = full_diff(before.sent.as_ref(), &before);
+        let actual = unwrap_dynamic(delta(list));
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 14);
+        assert_eq!(draw_state::snapshot(list).dirty_mask, 0);
+
+        // Step helper: mutate, assert delta matches fresh full block diff and clears dirty_mask.
+        let check = |label: &str, f: &dyn Fn()| {
+            f();
+            let after = draw_state::snapshot(list);
+            let exp = full_diff(after.sent.as_ref(), &after);
+            let got = unwrap_dynamic(delta(list));
+            assert_eq!(got, exp, "{label}");
+            let post = draw_state::snapshot(list);
+            assert_eq!(post.dirty_mask, 0, "{label}: dirty_mask cleared");
+            assert_eq!(post.sent.as_deref().unwrap().as_slice(), block(&post).unwrap().as_ref(), "{label}: sent matches block");
+        };
+
+        // Non-dynamic edits keep dirty_mask == 0 and produce empty delta.
+        check("set_vertex_cmd", &|| {
+            draw_state::edit(list, |d| d.vertex = Some(Command::Barrier(Vec::new())));
+            assert_eq!(draw_state::snapshot(list).dirty_mask, 0);
+        });
+        check("set_index_cmd", &|| {
+            draw_state::edit(list, |d| d.index = Some(Command::Barrier(Vec::new())));
+            assert_eq!(draw_state::snapshot(list).dirty_mask, 0);
+        });
+        check("set_quad_bits", &|| {
+            draw_state::edit(list, |d| d.quad_bits = Some(0b0101));
+            assert_eq!(draw_state::snapshot(list).dirty_mask, 0);
+        });
+
+        // Single-field dynamic edits.
+        check("set_topology", &|| {
+            draw_state::edit(list, |d| d.topology = Some(5));
+            assert_eq!(draw_state::snapshot(list).dirty_mask, draw_state::DIRTY_TOPO);
+        });
+        check("set_stride_16_enables_fallback_blend", &|| {
+            draw_state::edit(list, |d| d.stride = Some(16));
+            assert_eq!(
+                draw_state::snapshot(list).dirty_mask,
+                draw_state::DIRTY_VERTEX | draw_state::DIRTY_BLEND
+            );
+        });
+        check("set_stride_32_disables_fallback_blend", &|| {
+            draw_state::edit(list, |d| d.stride = Some(32));
+        });
+        check("set_blend_factor", &|| {
+            draw_state::edit(list, |d| d.blend_factor = Some([0.25, 0.5, 0.75, 1.0]));
+            assert_eq!(draw_state::snapshot(list).dirty_mask, draw_state::DIRTY_BLEND_FACTOR);
+        });
+        check("set_blend_factor_same_noop", &|| {
+            draw_state::edit(list, |d| d.blend_factor = Some([0.25, 0.5, 0.75, 1.0]));
+            assert_eq!(draw_state::snapshot(list).dirty_mask, 0);
+        });
+        check("set_blend_control", &|| {
+            draw_state::edit(list, |d| d.blend = Some(0xe5010504));
+            assert_eq!(draw_state::snapshot(list).dirty_mask, draw_state::DIRTY_BLEND);
+        });
+        check("set_blend_rest", &|| {
+            draw_state::edit(list, |d| d.blend_rest = Arc::from([0xe5010504]));
+            assert_eq!(draw_state::snapshot(list).dirty_mask, draw_state::DIRTY_BLEND);
+        });
+        check("set_writes", &|| {
+            draw_state::edit(list, |d| d.writes = Arc::from([0x7u8, 0x8u8]));
+            assert_eq!(draw_state::snapshot(list).dirty_mask, draw_state::DIRTY_BLEND);
+        });
+        check("set_elements", &|| {
+            draw_state::edit(list, |d| d.elements = Arc::from([(2, 0, 0), (2, 16, 0)]));
+            assert_eq!(draw_state::snapshot(list).dirty_mask, draw_state::DIRTY_VERTEX);
+        });
+        check("set_depth_stencil", &|| {
+            draw_state::edit(list, |d| d.depth_stencil = Some([0x2f1, 0, 0x01ffff00]));
+            assert_eq!(draw_state::snapshot(list).dirty_mask, draw_state::DIRTY_DEPTH);
+        });
+        check("set_formats_integer_and_no_depth", &|| {
+            draw_state::edit(list, |d| d.formats = Some(Arc::new((vec![13, 97, 37], None))));
+            assert_eq!(
+                draw_state::snapshot(list).dirty_mask,
+                draw_state::DIRTY_BLEND | draw_state::DIRTY_DEPTH
+            );
+        });
+        check("set_bind_same_shaders_no_dirty", &|| {
+            draw_state::set_bind(list, Command::Barrier(Vec::new()), &shaders1);
+            assert_eq!(draw_state::snapshot(list).dirty_mask, 0);
+        });
+        check("set_bind_new_shaders", &|| {
+            draw_state::set_bind(list, Command::Barrier(Vec::new()), &shaders2);
+            assert_eq!(
+                draw_state::snapshot(list).dirty_mask,
+                draw_state::DIRTY_VERTEX | draw_state::DIRTY_BLEND | draw_state::DIRTY_DEPTH
+            );
+        });
+        check("open_pass_resets_sent_and_sends_all", &|| {
+            draw_state::note_pass_open(list);
+            let snap = draw_state::snapshot(list);
+            assert!(snap.sent.is_none());
+            assert_eq!(snap.dirty_mask, draw_state::DIRTY_ALL);
+        });
+        check("set_formats_and_open_pass_resets_sent_and_sends_all", &|| {
+            draw_state::set_formats_and_open_pass(list, &[97], Some(126));
+            let snap = draw_state::snapshot(list);
+            assert!(snap.sent.is_none());
+            assert_eq!(snap.dirty_mask, draw_state::DIRTY_ALL);
+        });
+
+        draw_state::reset(list);
     }
 }

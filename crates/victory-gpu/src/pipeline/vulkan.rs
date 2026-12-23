@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
@@ -50,8 +50,19 @@ type Made = Arc<Slot>;
 /// locks the global map on every bind.
 #[inline]
 fn made_cache_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PIPELINE_MADE_CACHE").map_or(true, |v| v.trim() != "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_made_cache_enabled(&ON),
+    }
+}
+
+#[cold]
+fn init_made_cache_enabled(slot: &AtomicU8) -> bool {
+    let on = std::env::var("VICTORY_PIPELINE_MADE_CACHE").map_or(true, |v| v.trim() != "0");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
 }
 
 const MADE_CACHE_SLOTS: usize = 512;
@@ -216,10 +227,7 @@ pub(crate) fn compute_refused_count() -> u64 {
 /// list a bind is re-inserted into knows those formats; the remembered command
 /// does not.
 pub(crate) fn remember_bind(this: This, shaders: &super::draw_state::Shaders, command: Command) {
-    super::draw_state::edit(this, |d| {
-        d.bind_topology = Some(d.topology_class());
-        d.bind = Some((command, Arc::clone(shaders)));
-    });
+    super::draw_state::set_bind(this, command, shaders);
 }
 
 /// One warning per distinct refusal: a title that binds a pipeline it cannot
@@ -288,8 +296,13 @@ pub(crate) fn bind_command(draw: &State, shaders: &[Arc<Shader>]) -> Option<Comm
     let Some(formats) = &draw.formats else {
         // Not remembered as a refusal: this one is expected, and the same
         // pipeline is made on the next bind once a pass exists.
-        static SAY: OnceLock<bool> = OnceLock::new();
-        if *SAY.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT").is_some()) {
+        static SAY: AtomicU8 = AtomicU8::new(0);
+        let say = match SAY.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => init_pipeline_wait(&SAY),
+        };
+        if say {
             tracing::info!(shaders = ?shaders, "a pipeline waits for its first pass");
         }
         WITHOUT_FORMATS.fetch_add(1, Ordering::Relaxed);
@@ -297,6 +310,13 @@ pub(crate) fn bind_command(draw: &State, shaders: &[Arc<Shader>]) -> Option<Comm
     };
     let (color, depth) = (&formats.0, formats.1);
     bind_for(draw, shaders, color, depth, draw.topology_class())
+}
+
+#[cold]
+fn init_pipeline_wait(slot: &AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_PIPELINE_WAIT").is_some();
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
 }
 
 /// The stream command that binds the pipeline standing for `shaders` **in a
@@ -325,15 +345,17 @@ pub(crate) fn bind_for(
     // pipeline is made without one and runs in a pass with or without depth
     // (`dynamicRenderingUnusedAttachments`).
     let depth = depth.filter(|_| super::dynamic::uses_depth(draw));
-    let key = key_with_vertex(
+    // Target 0 blends with `SRC1_*`: the dual-source variant (`super::dual_source`), keyed below.
+    let dual = super::dual_source::wanted(draw);
+    let key = graphics_key(
         shaders,
         color,
         depth,
         topology,
-        draw,
+        draw.int_inputs,
+        draw.elements.len(),
+        dual,
     );
-    // Target 0 blends with `SRC1_*`: the dual-source variant (`super::dual_source`), keyed above.
-    let dual = super::dual_source::wanted(draw);
     super::counters::lookup();
     #[cfg(test)]
     if TestReady::on() {

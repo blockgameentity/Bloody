@@ -68,6 +68,95 @@ pub(crate) struct State {
     pub(crate) quad_bits: Option<u8>,
 }
 
+/// Dynamic-state slot-group dirty bits on [`Draw::dirty_mask`].
+pub(crate) const DIRTY_TOPO: u8 = 1 << 0;
+pub(crate) const DIRTY_VERTEX: u8 = 1 << 1;
+pub(crate) const DIRTY_BLEND: u8 = 1 << 2;
+pub(crate) const DIRTY_DEPTH: u8 = 1 << 3;
+pub(crate) const DIRTY_BLEND_FACTOR: u8 = 1 << 4;
+pub(crate) const DIRTY_ALL: u8 =
+    DIRTY_TOPO | DIRTY_VERTEX | DIRTY_BLEND | DIRTY_DEPTH | DIRTY_BLEND_FACTOR;
+
+/// Lightweight snapshot of the `State` fields that feed `dynamic::block`, used
+/// by [`edit`] and [`edit_and_snapshot`] to maintain [`Draw::dirty_mask`]
+/// without cloning `State` or changing external callers.
+struct DynamicMeta {
+    topology: Option<u32>,
+    stride: Option<u32>,
+    blend: Option<u32>,
+    depth_stencil: Option<[u32; 3]>,
+    blend_factor: Option<[f32; 4]>,
+    bind_shaders: (*const Arc<Shader>, usize),
+    elements: (*const (u32, u32, u32), usize),
+    blend_rest: (*const u32, usize),
+    writes: (*const u8, usize),
+    formats: Option<*const Formats>,
+}
+
+#[inline]
+fn slice_id<T>(s: &[T]) -> (*const T, usize) {
+    let len = s.len();
+    (if len == 0 { std::ptr::null() } else { s.as_ptr() }, len)
+}
+
+impl DynamicMeta {
+    #[inline]
+    fn of(s: &State) -> Self {
+        Self {
+            topology: s.topology,
+            stride: s.stride,
+            blend: s.blend,
+            depth_stencil: s.depth_stencil,
+            blend_factor: s.blend_factor,
+            bind_shaders: match s.bind.as_ref() {
+                Some((_, shaders)) => slice_id(shaders),
+                None => (std::ptr::null(), usize::MAX),
+            },
+            elements: slice_id(&s.elements),
+            blend_rest: slice_id(&s.blend_rest),
+            writes: slice_id(&s.writes),
+            formats: s.formats.as_ref().map(Arc::as_ptr),
+        }
+    }
+
+    #[inline]
+    fn diff(&self, after: &State) -> u8 {
+        let mut mask = 0u8;
+        if self.topology != after.topology {
+            mask |= DIRTY_TOPO;
+        }
+        if self.stride != after.stride {
+            mask |= DIRTY_VERTEX | DIRTY_BLEND;
+        }
+        if self.blend != after.blend {
+            mask |= DIRTY_BLEND;
+        }
+        if self.depth_stencil != after.depth_stencil {
+            mask |= DIRTY_DEPTH;
+        }
+        if self.blend_factor != after.blend_factor {
+            mask |= DIRTY_BLEND_FACTOR;
+        }
+        let after_bind = match after.bind.as_ref() {
+            Some((_, shaders)) => slice_id(shaders),
+            None => (std::ptr::null(), usize::MAX),
+        };
+        if self.bind_shaders != after_bind {
+            mask |= DIRTY_VERTEX | DIRTY_BLEND | DIRTY_DEPTH;
+        }
+        if self.elements != slice_id(&after.elements) {
+            mask |= DIRTY_VERTEX;
+        }
+        if self.blend_rest != slice_id(&after.blend_rest) || self.writes != slice_id(&after.writes) {
+            mask |= DIRTY_BLEND;
+        }
+        if self.formats != after.formats.as_ref().map(Arc::as_ptr) {
+            mask |= DIRTY_BLEND | DIRTY_DEPTH;
+        }
+        mask
+    }
+}
+
 /// What one list has set so far: its state now, and its state at each pass it
 /// opened.
 ///
@@ -82,11 +171,13 @@ pub(crate) struct Draw {
     /// The state at each pass this list opened, in order.
     pub(crate) opens: Arc<Vec<Arc<State>>>,
     /// The dynamic-state block this list's stream was last sent (`dynamic::delta`).
-    pub(crate) sent: Option<super::dynamic::Block>,
+    pub(crate) sent: Option<super::dynamic::Sent>,
     /// Monotonic counter bumped on every `edit` of this list's state.
     pub(crate) state_gen: u64,
     /// The `state_gen` that `sent` was built from (`None` after a pass open).
     pub(crate) sent_gen: Option<u64>,
+    /// Bitmask of dynamic-state slot groups modified since `sent` was updated.
+    pub(crate) dirty_mask: u8,
     /// The state at every graphics null bind still present in the stream, in
     /// recording order. The final state cannot repair an earlier pending bind.
     nulls: Arc<Vec<Arc<State>>>,
@@ -97,7 +188,15 @@ impl Draw {
     /// [`Draw::default`] until it first changed them (the null binds: never), so every snapshot
     /// of every list counted up and down on lines all job threads write.
     fn own() -> Draw {
-        Draw { state: Arc::default(), opens: Arc::default(), sent: None, state_gen: 0, sent_gen: None, nulls: Arc::default() }
+        Draw {
+            state: Arc::default(),
+            opens: Arc::default(),
+            sent: None,
+            state_gen: 0,
+            sent_gen: None,
+            dirty_mask: DIRTY_ALL,
+            nulls: Arc::default(),
+        }
     }
 }
 
@@ -105,8 +204,15 @@ impl Draw {
 /// allocates nothing.
 impl Default for Draw {
     fn default() -> Draw {
-        static EMPTY: LazyLock<Draw> =
-            LazyLock::new(|| Draw { state: Arc::default(), opens: Arc::default(), sent: None, state_gen: 0, sent_gen: None, nulls: Arc::default() });
+        static EMPTY: LazyLock<Draw> = LazyLock::new(|| Draw {
+            state: Arc::default(),
+            opens: Arc::default(),
+            sent: None,
+            state_gen: 0,
+            sent_gen: None,
+            dirty_mask: DIRTY_ALL,
+            nulls: Arc::default(),
+        });
         EMPTY.clone()
     }
 }
@@ -128,6 +234,7 @@ pub(crate) fn note_pass_open(this: crate::object::This) {
         // told the next change in full.
         d.sent = None;
         d.sent_gen = None;
+        d.dirty_mask = DIRTY_ALL;
     });
 }
 
@@ -154,6 +261,7 @@ pub(crate) fn set_formats_and_open_pass(
         // told the next change in full.
         d.sent = None;
         d.sent_gen = None;
+        d.dirty_mask = DIRTY_ALL;
     });
 }
 
@@ -200,11 +308,20 @@ pub(crate) fn with_existing<R>(this: crate::object::This, change: impl FnOnce(&m
     lists.as_mut()?.get_mut(&(this as usize)).map(change)
 }
 
-/// Changes list `this`'s state.
+/// Changes list `this`'s state, updating [`Draw::dirty_mask`] for any dynamic-state
+/// field that changed while a `sent` block exists.
 pub(crate) fn edit<R>(this: crate::object::This, change: impl FnOnce(&mut State) -> R) -> R {
     with_list(this, |d| {
         d.state_gen = d.state_gen.wrapping_add(1);
-        change(Arc::make_mut(&mut d.state))
+        let before = d.sent.is_some().then(|| DynamicMeta::of(&d.state));
+        let state = Arc::make_mut(&mut d.state);
+        let out = change(state);
+        if let Some(before) = before {
+            d.dirty_mask |= before.diff(state);
+        } else {
+            d.dirty_mask = DIRTY_ALL;
+        }
+        out
     })
 }
 
@@ -212,17 +329,45 @@ pub(crate) fn edit<R>(this: crate::object::This, change: impl FnOnce(&mut State)
 pub(crate) fn edit_and_snapshot(this: crate::object::This, change: impl FnOnce(&mut State)) -> Draw {
     with_list(this, |d| {
         d.state_gen = d.state_gen.wrapping_add(1);
-        change(Arc::make_mut(&mut d.state));
+        let before = d.sent.is_some().then(|| DynamicMeta::of(&d.state));
+        let state = Arc::make_mut(&mut d.state);
+        change(state);
+        if let Some(before) = before {
+            d.dirty_mask |= before.diff(state);
+        } else {
+            d.dirty_mask = DIRTY_ALL;
+        }
         d.clone()
     })
 }
 
+/// Records list `this`'s graphics pipeline bind and shaders under one shard lock,
+/// reusing the existing `Arc<Shaders>` when the same pipeline is bound again and
+/// setting `DIRTY_VERTEX | DIRTY_BLEND | DIRTY_DEPTH` only when the shaders change.
+pub(crate) fn set_bind(this: crate::object::This, command: Command, shaders: &Shaders) {
+    with_list(this, |d| {
+        d.state_gen = d.state_gen.wrapping_add(1);
+        let state = Arc::make_mut(&mut d.state);
+        let topo = state.topology_class();
+        state.bind_topology = Some(topo);
+        if let Some((old_cmd, old_shaders)) = state.bind.as_mut()
+            && Arc::ptr_eq(old_shaders, shaders)
+        {
+            *old_cmd = command;
+            return;
+        }
+        state.bind = Some((command, Arc::clone(shaders)));
+        d.dirty_mask |= DIRTY_VERTEX | DIRTY_BLEND | DIRTY_DEPTH;
+    });
+}
+
 /// Records what dynamic state list `this`'s stream has been sent.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn set_sent(this: crate::object::This, sent: Option<super::dynamic::Block>) {
+pub(crate) fn set_sent(this: crate::object::This, sent: Option<super::dynamic::Sent>) {
     with_list(this, |d| {
         d.sent = sent;
         d.sent_gen = d.sent.is_some().then_some(d.state_gen);
+        d.dirty_mask = if d.sent.is_some() { 0 } else { DIRTY_ALL };
     });
 }
 

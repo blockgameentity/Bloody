@@ -338,6 +338,13 @@ impl BloodStampMemo {
     /// Returns `Some((slot, hot, cold))` on hit.
     #[inline]
     pub fn lookup(&self, key: u64) -> Option<(usize, StampHot, StampCold)> {
+        self.lookup_with(key, |slot, h, c| (slot, *h, *c))
+    }
+
+    /// Single-slot 16-way AVX2 lookup passing references to the stored `(hot, cold)`
+    /// entries so decoders avoid copying all 112 bytes through the stack.
+    #[inline]
+    pub fn lookup_with<R>(&self, key: u64, f: impl FnOnce(usize, &StampHot, &StampCold) -> R) -> Option<R> {
         let idx = l0_index(key);
         let cached = self.l0[idx].get();
         if cached.slot1 != 0 && cached.key == key {
@@ -345,7 +352,7 @@ impl BloodStampMemo {
             if let Some(h) = self.hot.get(slot)
                 && h.key == key
             {
-                return Some((slot, *h, self.cold[slot]));
+                return Some(f(slot, h, &self.cold[slot]));
             }
         }
         // SAFETY: valid slice pointers and lengths; `victory_blood_stamp_memo_find` returns 0 or `1..=cap`.
@@ -362,7 +369,7 @@ impl BloodStampMemo {
         if slot1 != 0 {
             let slot = (slot1 - 1) as usize;
             self.l0[idx].set(L0Entry { key, slot1 });
-            Some((slot, self.hot[slot], self.cold[slot]))
+            Some(f(slot, &self.hot[slot], &self.cold[slot]))
         } else {
             None
         }

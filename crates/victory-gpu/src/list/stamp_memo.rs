@@ -143,12 +143,15 @@ pub(super) fn enabled() -> bool {
     match ON.load(std::sync::atomic::Ordering::Relaxed) {
         1 => false,
         2 => true,
-        _ => {
-            let on = !std::env::var_os("VICTORY_STAMP_MEMO").is_some_and(|v| v == "0");
-            ON.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-            on
-        }
+        _ => init_enabled(&ON),
     }
+}
+
+#[cold]
+fn init_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_STAMP_MEMO").is_some_and(|v| v == "0");
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 /// Forgets this thread's memo (tests).
@@ -156,6 +159,7 @@ pub(super) fn enabled() -> bool {
 pub(super) fn clear() {
     MEMO.with(|m| *m.borrow_mut() = None);
     blood::clear();
+    prefetch::clear_handoff();
     shared::clear();
     for w in &UNINDEXED {
         w.store(0, Relaxed);
@@ -179,12 +183,15 @@ fn kind0_enabled() -> bool {
     match ON.load(std::sync::atomic::Ordering::Relaxed) {
         1 => false,
         2 => true,
-        _ => {
-            let on = !std::env::var_os("VICTORY_STAMP_MEMO_KIND0").is_some_and(|v| v == "0");
-            ON.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-            on
-        }
+        _ => init_kind0_enabled(&ON),
     }
+}
+
+#[cold]
+fn init_kind0_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_STAMP_MEMO_KIND0").is_some_and(|v| v == "0");
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 /// Whether record `words` names its view whole (constant or placed), or names a table entry
@@ -195,11 +202,6 @@ fn memoable(words: [u32; 3]) -> bool {
         0 => kind0_enabled(),
         _ => false,
     }
-}
-
-/// The entry free count a kind-0 record's stamp is checked against (`0` for other kinds).
-fn frees_of(words: [u32; 3]) -> u32 {
-    if words[2] >> 30 == 0 { crate::descriptor::entry_frees(words[1]) } else { 0 }
 }
 
 fn set(words: [u32; 3]) -> usize {
@@ -226,6 +228,7 @@ fn l1_put(s: usize, memo: Memo) {
         blood::put(&memo);
         return;
     }
+    prefetch::invalidate_handoff_key(prefetch::pack_key(memo.words));
     MEMO.with(|m| {
         let mut m = m.borrow_mut();
         let t = m.get_or_insert_with(|| vec![[EMPTY; 2]; policy::l1_mask() + 1].into_boxed_slice());
@@ -257,17 +260,25 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
     let key = [words[1], words[2]];
     let use_blood = blood::enabled();
     let mut cached_set = usize::MAX;
+    let found = match prefetch::take_handoff(key, use_blood) {
+        Some((s, w, m)) => {
+            if !use_blood {
+                cached_set = s;
+            }
+            Some((w, m))
+        }
+        None if use_blood => blood::lookup(key),
+        None => {
+            let s = set(words);
+            cached_set = s;
+            MEMO.with(|t| t.borrow().as_ref().and_then(|t| t[s].iter().position(|m| m.words == key).map(|w| (w, t[s][w]))))
+        }
+    };
     let mut get_set = || {
         if cached_set == usize::MAX {
             cached_set = set(words);
         }
         cached_set
-    };
-    let found = if use_blood {
-        blood::lookup(key)
-    } else {
-        let s = get_set();
-        MEMO.with(|t| t.borrow().as_ref().and_then(|t| t[s].iter().position(|m| m.words == key).map(|w| (w, t[s][w]))))
     };
     // Another thread's stamp of this record (`stamp_memo_shared`): taken into this thread's level.
     let found = found.or_else(|| {
@@ -287,14 +298,16 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
         count(C::MissEntry);
         return None;
     }
-    if m.keys[0] != 0 {
-        for k in m.keys {
-            if k != 0 && crate::target::is_dirty(k) {
-                count(C::MissKey);
-                return None;
-            }
+    let k0 = m.keys[0];
+    if k0 != 0 {
+        let k1 = m.keys[1];
+        if crate::target::is_dirty(k0) || (k1 != 0 && crate::target::is_dirty(k1)) {
+            count(C::MissKey);
+            return None;
         }
-        if m.keys.iter().zip(m.epochs).any(|(&k, e)| k != 0 && super::table_shared::key_epoch(k) != e) {
+        if super::table_shared::key_epoch(k0) != m.epochs[0]
+            || (k1 != 0 && super::table_shared::key_epoch(k1) != m.epochs[1])
+        {
             count(C::MissKey);
             return None;
         }
@@ -324,10 +337,9 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
             }
             count(C::Refreshed);
         }
-        for k in m.keys {
-            if k != 0 {
-                super::table_shared::note_texture(k, m.volatile);
-            }
+        super::table_shared::note_texture(k0, m.volatile);
+        if k1 != 0 {
+            super::table_shared::note_texture(k1, m.volatile);
         }
     }
     let since = super::stamp_index::epoch();
@@ -452,9 +464,15 @@ pub(super) struct Fill {
 
 impl Fill {
     /// Before the stamp resolves anything: the generations its answers will be checked against.
+    #[inline]
     pub(super) fn begin(words: [u32; 3]) -> Fill {
-        let on = enabled() && memoable(words);
-        count([C::WholeEntry, C::WholeConstant, C::WholePlaced, C::WholeOther][(words[2] >> 30) as usize]);
+        let kind = words[2] >> 30;
+        let on = enabled() && match kind {
+            1 | 2 => true,
+            0 => kind0_enabled(),
+            _ => false,
+        };
+        count([C::WholeEntry, C::WholeConstant, C::WholePlaced, C::WholeOther][kind as usize]);
         Fill {
             on,
             words,
@@ -467,7 +485,7 @@ impl Fill {
             dev: 0,
             keys: [0; 2],
             volatile: false,
-            frees: if on { frees_of(words) } else { 0 },
+            frees: if on && kind == 0 { crate::descriptor::entry_frees(words[1]) } else { 0 },
             refused: false,
             fixed_hint: None,
         }
