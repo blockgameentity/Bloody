@@ -123,6 +123,10 @@ mod tests_compute_opt;
 #[cfg(test)]
 mod tests_compute_opt_calls;
 pub(crate) mod reg_opt;
+pub(crate) mod fn_mem_opt;
+mod fn_mem_opt_dse;
+#[cfg(test)]
+mod tests_fn_mem_opt;
 pub(crate) mod flag_pack;
 #[cfg(test)]
 mod tests_flag_pack;
