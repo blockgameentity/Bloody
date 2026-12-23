@@ -184,15 +184,17 @@ mod tests {
     fn a_sibling_that_is_not_due_unlists_when_it_is_the_last() {
         run(true, || {
             let (m, log) = memory();
-            retire_unlisted(Arc::clone(&m), 1); // retired at issued 0: due 256
-            note_issued(500);
-            retire_unlisted(Arc::clone(&m), 1); // retired at issued 500: due 756
+            let mgn = crate::remap::MARGIN;
+            retire_unlisted(Arc::clone(&m), 1); // retired at issued 0: due MARGIN
+            note_issued(mgn + 244);
+            retire_unlisted(Arc::clone(&m), 1); // retired at issued MARGIN + 244: due 2*MARGIN + 244
             drop(m);
-            release_when(300, u64::MAX, true);
+            release_when(mgn + 44, u64::MAX, true);
             assert!(log.lock().is_empty(), "the first only dropped its count: {:?}", log.lock());
-            release_when(800, u64::MAX, true);
+            let after_second = 2 * mgn + 288;
+            release_when(after_second, u64::MAX, true);
             assert_eq!(*log.lock(), ["unlist"]);
-            release_when(800, u64::MAX, true);
+            release_when(after_second, u64::MAX, true);
             assert_eq!(*log.lock(), ["unlist", "free"]);
         });
     }
