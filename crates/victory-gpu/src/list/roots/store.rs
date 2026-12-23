@@ -332,7 +332,7 @@ pub(super) fn set_last(w: usize, at: usize, root: Root) {
     if last_sharded_enabled() {
         MINE_LAST.with(|t| {
             let stamp = t.next_stamp();
-            t.slots[w][at].write(stamp, kind, value);
+            update_thread_slot(&t.slots[w][at], stamp, kind, value);
         });
         return;
     }
@@ -345,6 +345,22 @@ pub(super) fn set_last(w: usize, at: usize, root: Root) {
     }
 }
 
+/// Updates a single-writer [`ThreadLastSlot`]. When the slot already holds the exact same
+/// `(kind, value)` with a non-zero stamp, only the timestamp is refreshed (Relaxed) — skipping
+/// both `seq` stores, the `Release` fence, and the `kind`/`value` writes while preserving exact
+/// cross-thread last-writer-wins ordering.
+#[inline]
+fn update_thread_slot(slot: &ThreadLastSlot, stamp: u64, kind: u8, value: u64) {
+    if slot.stamp.load(Ordering::Relaxed) != 0
+        && slot.kind.load(Ordering::Relaxed) == kind
+        && slot.value.load(Ordering::Relaxed) == value
+    {
+        slot.stamp.store(stamp, Ordering::Relaxed);
+    } else {
+        slot.write(stamp, kind, value);
+    }
+}
+
 /// `last[w] = roots`.
 pub(super) fn set_last_all(w: usize, roots: &[Root; SLOTS]) {
     if last_sharded_enabled() {
@@ -352,7 +368,7 @@ pub(super) fn set_last_all(w: usize, roots: &[Root; SLOTS]) {
             let stamp = t.next_stamp();
             for (at, &root) in roots.iter().enumerate() {
                 let (kind, value) = encode_root(root);
-                t.slots[w][at].write(stamp, kind, value);
+                update_thread_slot(&t.slots[w][at], stamp, kind, value);
             }
         });
         return;
@@ -360,6 +376,12 @@ pub(super) fn set_last_all(w: usize, roots: &[Root; SLOTS]) {
     for (at, &root) in roots.iter().enumerate() {
         set_last(w, at, root);
     }
+}
+
+/// Tests: current seqlock sequence counter of this thread's `(w, at)` slot.
+#[cfg(test)]
+pub(super) fn last_seq_of(w: usize, at: usize) -> u64 {
+    MINE_LAST.with(|t| t.slots[w][at].seq.load(Ordering::Relaxed))
 }
 
 /// The last root arguments set at `w`, each slot as some thread last wrote it.
@@ -397,7 +419,9 @@ pub(super) fn set_last_constants(w: usize, slot: u8, value: &ConstantSlot) {
     let mut all = LAST_CONSTANTS.lock();
     let list = &mut all.get_or_insert_with(Default::default)[w];
     if let Some((_, existing)) = list.iter_mut().find(|(s, _)| *s == slot) {
-        *existing = *value;
+        if *existing != *value {
+            *existing = *value;
+        }
     } else {
         list.push((slot, *value));
     }

@@ -12,13 +12,19 @@ const CONSTANTS_BASE_SLOT: u32 = 64;
 /// Total `u64` slots in one 1024-byte parameter slice.
 const SLICE_U64_SLOTS: u32 = 128;
 
-pub(super) fn content_of(address: u64) -> u64 {
+#[inline]
+pub(super) fn content_of_with_bounds(address: u64, bounds: Option<(u64, u64)>) -> u64 {
     // A render target or depth view: the resource's bytes rather than the
     // record's. Only read where a record can be (`rtv_ranges`): most root
     // arguments are buffers, often in VRAM tiles a read would trap on.
-    if !crate::rtv_ranges::may_hold_record(address) {
+    if !crate::rtv_ranges::may_hold_record_with_bounds(address, bounds) {
         return address;
     }
+    content_of_slow(address)
+}
+
+#[cold]
+fn content_of_slow(address: u64) -> u64 {
     if let Some(record) = crate::descriptor::rtv_record(address)
         .or_else(|| crate::descriptor::dsv_record(address))
     {
@@ -29,6 +35,10 @@ pub(super) fn content_of(address: u64) -> u64 {
     // Descriptor tables keep their table base address and get their slots'
     // resolved device addresses stamped at +16 per 32-byte slot.
     address
+}
+
+pub(super) fn content_of(address: u64) -> u64 {
+    content_of_with_bounds(address, crate::rtv_ranges::bounds_snapshot())
 }
 
 /// The root arguments in force as the device addresses (and packed 32-bit root
@@ -52,13 +62,12 @@ pub(super) fn device_words_addrs(
     precomputed_heap: Option<Option<(u32, u64)>>,
 ) -> (SmallVec<[(u32, u64); 16]>, u64) {
     let mut words: SmallVec<[(u32, u64); 16]> = SmallVec::with_capacity(addrs.len() + 2);
-    for &(slot, address) in addrs {
-        let at = content_of(address);
-        // `import_at` then `device_address_of`, from this thread's import ranges when it can.
-        let (imported, device) = crate::resource::root_device_address(at);
-        crate::resource::note_published(slot, at, imported.then_some(0));
-        words.push((slot, device));
-    }
+    let rtv_bounds = crate::rtv_ranges::bounds_snapshot();
+    crate::resource::resolve_roots_into(
+        addrs,
+        |address| content_of_with_bounds(address, rtv_bounds),
+        &mut words,
+    );
     finish(words, roots, consts, precomputed_heap)
 }
 

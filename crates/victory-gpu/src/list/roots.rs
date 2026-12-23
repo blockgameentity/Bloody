@@ -50,14 +50,25 @@ fn say_on_this_thread(counter: &'static std::thread::LocalKey<std::cell::Cell<u6
     (n <= first || n.is_power_of_two(), n)
 }
 
+#[cold]
+fn log_root_argument(slot: u32, address: u64, set: u64) {
+    tracing::info!(slot, address = format_args!("{address:#x}"), set, "a root argument");
+}
+
 fn exclude_table_if_needed(address: u64) {
+    // `tiles_requested()` is backed by a `OnceLock<bool>` (no env lookup after first call).
     if !victory_vulkan::sparse_window::tiles_requested() {
         return;
     }
     const TABLE_BYTES: u64 = 8192;
     let pages = crate::phys::vram_tiles::host_pages(address, TABLE_BYTES);
     thread_local! {
+        static FAST: std::cell::Cell<[(u64, u64); 4]> =
+            const { std::cell::Cell::new([(u64::MAX, u64::MAX); 4]) };
         static SEEN: std::cell::RefCell<rustc_hash::FxHashSet<(u64, u64)>> = Default::default();
+    }
+    if FAST.with(|f| f.get().contains(&pages)) {
+        return;
     }
     let fresh = SEEN.with(|s| {
         let mut s = s.borrow_mut();
@@ -65,6 +76,12 @@ fn exclude_table_if_needed(address: u64) {
             s.clear();
         }
         s.insert(pages)
+    });
+    FAST.with(|f| {
+        let mut a = f.get();
+        a.rotate_right(1);
+        a[0] = pages;
+        f.set(a);
     });
     if fresh {
         crate::phys::vram_tiles::exclude_host_range(address, TABLE_BYTES);
@@ -81,8 +98,9 @@ pub(crate) fn set_for(
     is_table: bool,
 ) {
     thread_local! { static SET: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
-    if let (true, n) = say_on_this_thread(&SET, 12) {
-        tracing::info!(slot, address = format_args!("{address:#x}"), set = n, "a root argument");
+    let (say, n) = say_on_this_thread(&SET, 12);
+    if say {
+        log_root_argument(slot, address, n);
     }
     let is_real_table = is_table && address >= 0x10000;
     if is_real_table {
@@ -105,13 +123,17 @@ pub(crate) fn set_for(
         if at < SLOTS {
             let bit = 1u64 << at;
             if is_real_table {
-                entry.table_mask[w] |= bit;
-            } else {
+                if entry.table_mask[w] & bit == 0 {
+                    entry.table_mask[w] |= bit;
+                }
+            } else if entry.table_mask[w] & bit != 0 {
                 entry.table_mask[w] &= !bit;
             }
             if address != 0 {
-                entry.addr_mask[w] |= bit;
-            } else {
+                if entry.addr_mask[w] & bit == 0 {
+                    entry.addr_mask[w] |= bit;
+                }
+            } else if entry.addr_mask[w] & bit != 0 {
                 entry.addr_mask[w] &= !bit;
             }
             if entry.roots[w][at] != root || entry.meta.offset(w).is_none() {
@@ -162,10 +184,16 @@ pub(crate) fn set_constants_for(
     let updated = with_list(id, |lists| {
         let entry = lists.entry(id).or_default();
         let was_const = entry.roots[w][at] == Root::Constants;
-        entry.roots[w][at] = Root::Constants;
+        if !was_const {
+            entry.roots[w][at] = Root::Constants;
+        }
         let bit = 1u64 << at;
-        entry.table_mask[w] &= !bit;
-        entry.addr_mask[w] &= !bit;
+        if entry.table_mask[w] & bit != 0 {
+            entry.table_mask[w] &= !bit;
+        }
+        if entry.addr_mask[w] & bit != 0 {
+            entry.addr_mask[w] &= !bit;
+        }
         let (slot_buf, fresh) = match entry.constants[w].iter_mut().find(|(s, _)| *s == slot_u8) {
             Some((_, buf)) => (buf, false),
             None => {

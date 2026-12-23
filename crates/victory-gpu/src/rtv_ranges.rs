@@ -120,16 +120,35 @@ fn in_bounds(address: u64) -> bool {
     address >= lo && address < hi
 }
 
-/// Whether `address` may hold a render-target or depth view record (always yes with `VICTORY_RTV_RANGES=0`).
+/// Monotonic conservative bounds snapshot: `None` when `VICTORY_RTV_RANGES=0` (every address may
+/// hold a record); `Some((lo, hi))` covers every range ever added (`lo == u64::MAX` when empty).
 #[inline]
-pub(crate) fn may_hold_record(address: u64) -> bool {
+pub(crate) fn bounds_snapshot() -> Option<(u64, u64)> {
     if !on() {
-        return true;
+        return None;
     }
-    if !in_bounds(address) {
+    let lo = BOUNDS_LO.load(std::sync::atomic::Ordering::Acquire);
+    let hi = BOUNDS_HI.load(std::sync::atomic::Ordering::Acquire);
+    Some((lo, hi))
+}
+
+/// Checks whether `address` may hold a render-target or depth view record using a pre-fetched
+/// [`bounds_snapshot`], skipping `RANGES.load()` when outside `[lo, hi)`.
+#[inline]
+pub(crate) fn may_hold_record_with_bounds(address: u64, bounds: Option<(u64, u64)>) -> bool {
+    let Some((lo, hi)) = bounds else {
+        return true;
+    };
+    if address < lo || address >= hi {
         return false;
     }
     contains(&RANGES.load(), address)
+}
+
+/// Whether `address` may hold a render-target or depth view record (always yes with `VICTORY_RTV_RANGES=0`).
+#[inline]
+pub(crate) fn may_hold_record(address: u64) -> bool {
+    may_hold_record_with_bounds(address, bounds_snapshot())
 }
 
 /// `rtv_ranges.{stray,ranges}` in the counters file.
@@ -175,5 +194,25 @@ mod tests {
         let mut list = vec![(0x1000u64, 0x9000u64)];
         cut(&mut list, 0x3000, 0x4000);
         assert_eq!(list, vec![(0x1000, 0x3000), (0x4000, 0x9000)]);
+    }
+
+    #[test]
+    fn bounds_snapshot_matches_may_hold_record() {
+        // Disabled snapshot (`None`) always returns true.
+        assert!(may_hold_record_with_bounds(0x1234, None));
+        // Empty bounds (`lo == u64::MAX, hi == 0`) always reject without touching RANGES.
+        assert!(!may_hold_record_with_bounds(0x1234, Some((u64::MAX, 0))));
+        assert!(!may_hold_record_with_bounds(u64::MAX, Some((u64::MAX, 0))));
+
+        let (heap, bytes) = (0x7900_0000_0000u64, 4096);
+        add_heap(heap, bytes);
+        let snap = bounds_snapshot();
+        for addr in [heap - 1, heap, heap + 256, heap + bytes, 0x7a00_0000_0000] {
+            assert_eq!(may_hold_record_with_bounds(addr, snap), may_hold_record(addr), "{addr:#x}");
+        }
+        remove_heap(heap, bytes);
+        let snap2 = bounds_snapshot();
+        assert!(!may_hold_record_with_bounds(heap + 256, snap2));
+        assert_eq!(may_hold_record_with_bounds(heap + 256, snap2), may_hold_record(heap + 256));
     }
 }

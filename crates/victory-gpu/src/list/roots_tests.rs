@@ -194,6 +194,8 @@ fn published_words_equal_the_uncached_lookups_through_import_changes() {
     crate::resource::ROOT_FAST.with(|c| c.set(0));
     WRITTEN.with(|w| w.borrow_mut().clear());
     RECORDING.with(|r| r.set(true));
+    let saved_last = store::last(0);
+    store::set_last_all(0, &[Root::None; store::SLOTS]);
     let mut expect_last = [Root::None; store::SLOTS];
     for d in 0..300u64 {
         let list = lists[(d % 3) as usize];
@@ -235,6 +237,7 @@ fn published_words_equal_the_uncached_lookups_through_import_changes() {
     assert!(last.iter().any(|&(s, w)| s == 1 && w == b_lo + (299 % 13) * 4096), "{last:x?}");
     assert_eq!(store::last(0), expect_last);
     assert_eq!(parameters(false), store::collect_roots(&expect_last).to_vec());
+    store::set_last_all(0, &saved_last);
     for &l in &lists {
         clear_list(l);
     }
@@ -290,4 +293,91 @@ fn parameters_in_is_per_list_per_bind_point_under_interleaved_recording() {
     assert!(parameters_in(a, true).is_empty());
     assert_eq!(parameters_in(b, true), vec![(0, 0xB000_0000)]);
     clear_list(b);
+}
+
+#[test]
+fn set_last_skips_seqlock_bump_on_identical_root_and_preserves_lww() {
+    let _serial = crate::test_serial::lock();
+    let slot = 17usize;
+    let saved = store::last(0);
+
+    // Distinct write bumps seq by 2; repeating the same root keeps seq unchanged.
+    store::set_last(0, slot, Root::Address(0x1111_0000));
+    let seq1 = store::last_seq_of(0, slot);
+    store::set_last(0, slot, Root::Address(0x1111_0000));
+    assert_eq!(store::last_seq_of(0, slot), seq1, "identical Address must skip seqlock write");
+    assert_eq!(store::last(0)[slot], Root::Address(0x1111_0000));
+
+    // Different address bumps seq by 2.
+    store::set_last(0, slot, Root::Address(0x2222_0000));
+    let seq2 = store::last_seq_of(0, slot);
+    assert_eq!(seq2, seq1 + 2);
+
+    // Cross-thread LWW: another thread overwrites with 0x3333_0000, then this thread re-writes
+    // 0x2222_0000; stamp refresh (without seq bump) must let this thread win again.
+    std::thread::spawn(move || {
+        store::set_last(0, slot, Root::Address(0x3333_0000));
+    })
+    .join()
+    .unwrap();
+    assert_eq!(store::last(0)[slot], Root::Address(0x3333_0000));
+    store::set_last(0, slot, Root::Address(0x2222_0000));
+    assert_eq!(store::last_seq_of(0, slot), seq2, "stamp-only refresh skips seq bump");
+    assert_eq!(store::last(0)[slot], Root::Address(0x2222_0000));
+
+    // Switching to None bumps seq; repeating None skips seq bump.
+    store::set_last(0, slot, Root::None);
+    let seq3 = store::last_seq_of(0, slot);
+    assert_eq!(seq3, seq2 + 2);
+    store::set_last(0, slot, Root::None);
+    assert_eq!(store::last_seq_of(0, slot), seq3, "identical None must skip seqlock write");
+
+    // set_last_all also skips seq bumps on unchanged slots.
+    let mut all = store::last(0);
+    all[slot] = Root::None;
+    store::set_last_all(0, &all);
+    assert_eq!(store::last_seq_of(0, slot), seq3, "set_last_all skips unchanged slot");
+
+    store::set_last_all(0, &saved);
+}
+
+#[test]
+fn set_for_tracks_masks_cleanly_on_redundant_rebinds_and_kind_changes() {
+    let _serial = crate::test_serial::lock();
+    let list = 0x3099 as super::super::This;
+    clear_list(list);
+    let buf = [0u32; 8];
+    let addr = buf.as_ptr() as u64;
+    let bit = 1u64 << 3;
+
+    // Bind non-table address: addr_mask set, table_mask clear.
+    set_for(list, false, 3, addr, false);
+    assert!(flush_if_dirty(list, false).is_some());
+    with_tables(|t| {
+        let e = &t.lists[&(list as usize)];
+        assert_eq!(e.addr_mask[0] & bit, bit);
+        assert_eq!(e.table_mask[0] & bit, 0);
+        assert!(!e.dirty[0]);
+    });
+
+    // Redundant re-bind keeps dirty false and masks identical.
+    set_for(list, false, 3, addr, false);
+    with_tables(|t| {
+        let e = &t.lists[&(list as usize)];
+        assert_eq!(e.addr_mask[0] & bit, bit);
+        assert_eq!(e.table_mask[0] & bit, 0);
+        assert!(!e.dirty[0]);
+    });
+
+    // Switching to constants clears both masks.
+    set_constants_for(list, false, 3, 0, &[42, 43]);
+    with_tables(|t| {
+        let e = &t.lists[&(list as usize)];
+        assert_eq!(e.addr_mask[0] & bit, 0);
+        assert_eq!(e.table_mask[0] & bit, 0);
+        assert_eq!(e.roots[0][3], Root::Constants);
+        assert!(e.dirty[0]);
+    });
+
+    clear_list(list);
 }

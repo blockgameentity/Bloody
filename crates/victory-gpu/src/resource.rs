@@ -327,7 +327,7 @@ mod window_restore;
 #[cfg(test)]
 #[path = "resource/reimport_r2_tests.rs"]
 mod reimport_r2_tests;
-pub(crate) use import_cache::{HostSpan, covered_device_address, host_span, root_device_address, tables_generation};
+pub(crate) use import_cache::{HostSpan, covered_device_address, host_span, resolve_roots_into, root_device_address, tables_generation};
 
 pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> u64 {
     let dev = match crate::phys::vram_tiles::stamp_device_address(address, byte_size) {
