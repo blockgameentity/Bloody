@@ -192,9 +192,9 @@ pub(crate) fn note(ranges: &[(u64, u64)]) -> u64 {
                         newly.push((start, len));
                     }
                 }
-            }
-            if marked_any {
-                PAGES_NONEMPTY.store(true, Release);
+                if marked_any {
+                    PAGES_NONEMPTY.store(true, Release);
+                }
             }
         }
     }
