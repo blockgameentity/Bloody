@@ -104,6 +104,16 @@ unsafe extern "C" {
         cold_entry: *const StampCold,
     ) -> u32;
 
+    fn victory_blood_stamp_memo_find(
+        ctrl: *const u8,
+        ctrl_len: usize,
+        hot: *const StampHot,
+        hot_len: usize,
+        mask: u64,
+        key: u64,
+    ) -> u32;
+
+    #[cfg(test)]
     fn victory_blood_stamp_memo_lookup(
         ctrl: *const u8,
         ctrl_len: usize,
@@ -172,6 +182,21 @@ pub const fn record_key(w1: u32, w2: u32) -> u64 {
     (w1 as u64) | ((w2 as u64) << 32)
 }
 
+const L0_LEN: usize = 16;
+const L0_MASK: usize = L0_LEN - 1;
+
+#[derive(Clone, Copy, Default)]
+struct L0Entry {
+    key: u64,
+    slot1: u32,
+}
+
+#[inline(always)]
+fn l0_index(key: u64) -> usize {
+    // Mix low and high words so sequential `w1` or distinct `w2` spread across all 16 slots.
+    ((key ^ (key >> 32) ^ (key >> 16)) as usize) & L0_MASK
+}
+
 /// Per-thread compact hot/cold 16-way SwissMap owned by Rust, probed and updated by Blood AVX2.
 pub struct BloodStampMemo {
     ctrl: Box<[u8]>,
@@ -180,6 +205,9 @@ pub struct BloodStampMemo {
     mask: u64,
     len: usize,
     max_cap: usize,
+    /// Tiny 16-slot direct-mapped L0 cache (256 B) absorbing repeated lookups of the same
+    /// key within one table scan (`prefetch::deps` -> `stamp_memo::hit` -> `stamp_witness::peek`).
+    l0: [std::cell::Cell<L0Entry>; L0_LEN],
 }
 
 impl BloodStampMemo {
@@ -196,6 +224,14 @@ impl BloodStampMemo {
             mask: (cap - 1) as u64,
             len: 0,
             max_cap: 1usize << max_log2,
+            l0: [const { std::cell::Cell::new(L0Entry { key: 0, slot1: 0 }) }; L0_LEN],
+        }
+    }
+
+    #[inline(always)]
+    fn clear_l0(&self) {
+        for e in &self.l0 {
+            e.set(L0Entry { key: 0, slot1: 0 });
         }
     }
 
@@ -226,6 +262,7 @@ impl BloodStampMemo {
     pub fn clear(&mut self) {
         self.ctrl.fill(CTRL_EMPTY);
         self.len = 0;
+        self.clear_l0();
     }
 
     #[inline]
@@ -271,6 +308,7 @@ impl BloodStampMemo {
         self.hot = new_hot;
         self.cold = new_cold;
         self.mask = new_mask;
+        self.clear_l0();
     }
 
     /// Inserts or updates a record in the SwissMap.
@@ -296,9 +334,43 @@ impl BloodStampMemo {
         }
     }
 
-    /// Single-slot 16-way AVX2 lookup. Returns `Some((slot, hot, cold))` on hit.
+    /// Single-slot 16-way AVX2 lookup with a 16-slot direct-mapped L0 cache.
+    /// Returns `Some((slot, hot, cold))` on hit.
     #[inline]
     pub fn lookup(&self, key: u64) -> Option<(usize, StampHot, StampCold)> {
+        let idx = l0_index(key);
+        let cached = self.l0[idx].get();
+        if cached.slot1 != 0 && cached.key == key {
+            let slot = (cached.slot1 - 1) as usize;
+            if let Some(h) = self.hot.get(slot)
+                && h.key == key
+            {
+                return Some((slot, *h, self.cold[slot]));
+            }
+        }
+        // SAFETY: valid slice pointers and lengths; `victory_blood_stamp_memo_find` returns 0 or `1..=cap`.
+        let slot1 = unsafe {
+            victory_blood_stamp_memo_find(
+                self.ctrl.as_ptr(),
+                self.ctrl.len(),
+                self.hot.as_ptr(),
+                self.hot.len(),
+                self.mask,
+                key,
+            )
+        };
+        if slot1 != 0 {
+            let slot = (slot1 - 1) as usize;
+            self.l0[idx].set(L0Entry { key, slot1 });
+            Some((slot, self.hot[slot], self.cold[slot]))
+        } else {
+            None
+        }
+    }
+
+    /// Direct Blood `victory_blood_stamp_memo_lookup` (bypasses L0 cache; used for parity checks).
+    #[cfg(test)]
+    fn lookup_uncached(&self, key: u64) -> Option<(usize, StampHot, StampCold)> {
         let mut out_hot = StampHot::default();
         let mut out_cold = StampCold::default();
         // SAFETY: valid slice pointers and lengths; `out_hot` and `out_cold` hold 1 element each.
@@ -899,5 +971,53 @@ mod tests {
         .expect("scan ok");
         assert_eq!(stats_s64.hits, 4);
         assert_eq!(&slow[..stats_s64.slow_count], &[1, 3, 5]);
+    }
+
+    #[test]
+    fn l0_cache_and_find_match_lookup_across_zero_key_clear_and_grow() {
+        let mut memo = BloodStampMemo::new(5, 10);
+        // Key 0 must never falsely hit an empty L0 slot.
+        assert!(memo.lookup(0).is_none());
+        assert!(memo.lookup_uncached(0).is_none());
+
+        memo.put(
+            &StampHot { key: 0, dev: 0x1000, size: 64, ..Default::default() },
+            &StampCold { full: 128, ..Default::default() },
+        );
+        // First lookup populates L0; second hits L0; both must match uncached lookup.
+        let r1 = memo.lookup(0).expect("key 0 present");
+        let r2 = memo.lookup(0).expect("key 0 L0 hit");
+        assert_eq!(r1, r2);
+        assert_eq!(Some(r1), memo.lookup_uncached(0));
+
+        // In-place updates must be visible immediately through L0.
+        assert!(memo.update_frame(r1.0, 0, 77));
+        assert_eq!(memo.lookup(0).unwrap().1.frame, 77);
+        assert!(memo.update_tile(r1.0, 0, 99, 5));
+        let updated = memo.lookup(0).unwrap();
+        assert_eq!(updated.2.tile_gen, 99);
+        assert_eq!(updated.2.tile_mirrors, 5);
+        assert_eq!(memo.lookup_uncached(0), Some(updated));
+
+        // Trigger multiple grows while checking parity with uncached lookup.
+        for i in 1..=200u64 {
+            memo.put(
+                &StampHot { key: i, dev: 0x2000 + i * 32, size: 32, ..Default::default() },
+                &StampCold { full: i as u32, ..Default::default() },
+            );
+        }
+        for i in 0..=200u64 {
+            let a = memo.lookup(i);
+            let b = memo.lookup(i);
+            let c = memo.lookup_uncached(i);
+            assert_eq!(a, c, "key {i} mismatch after grow");
+            assert_eq!(b, c, "key {i} L0 mismatch after grow");
+        }
+
+        // Clear invalidates L0 and empties the table.
+        memo.clear();
+        assert!(memo.lookup(0).is_none());
+        assert!(memo.lookup(42).is_none());
+        assert!(memo.lookup_uncached(42).is_none());
     }
 }

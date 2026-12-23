@@ -415,7 +415,7 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
         Clean(u64, Option<u32>),
         Publish {
             addrs: smallvec::SmallVec<[(u32, u64); 16]>,
-            roots: Option<Box<[Root; SLOTS]>>,
+            has_roots: bool,
             consts: ConstantSnapshot,
             table_mask: u64,
             sync_last: bool,
@@ -423,6 +423,9 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
         },
     }
     let mut due = smallvec::SmallVec::<[u64; 8]>::new();
+    // Written only when `has_roots` is true (`needs_full_roots || sync_last`), avoiding both
+    // the 1 KiB `Box::new` heap allocation (`mi_page_malloc_zero`) and untouched stack writes.
+    let mut roots_buf = std::mem::MaybeUninit::<[Root; SLOTS]>::uninit();
     let action = with_list(id, |lists| {
         let Some(entry) = lists.get_mut(&id) else {
             return Action::Clean(0, None);
@@ -436,11 +439,14 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
             let sync_last = entry.last_needs_sync[w];
             entry.last_needs_sync[w] = false;
             let addrs = collect_roots_masked(&entry.roots[w], entry.addr_mask[w]);
-            let roots = (needs_full_roots || sync_last).then(|| Box::new(entry.roots[w]));
+            let has_roots = needs_full_roots || sync_last;
+            if has_roots {
+                roots_buf.write(entry.roots[w]);
+            }
             let consts = snapshot_constants(&entry.constants[w], &entry.roots[w]);
             Action::Publish {
                 addrs,
-                roots,
+                has_roots,
                 consts,
                 table_mask: entry.table_mask[w],
                 sync_last,
@@ -463,27 +469,34 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
                 return (None, offset);
             }
             // Bindless heap base address changed: republish with the new word.
-            let (addrs, roots, consts, table_mask, meta) = with_list(id, |lists| {
+            let (addrs, has_roots, consts, table_mask, meta) = with_list(id, |lists| {
                 let Some(entry) = lists.get(&id) else {
+                    if needs_full_roots {
+                        roots_buf.write([Root::None; SLOTS]);
+                    }
                     return (
                         smallvec::SmallVec::new(),
-                        needs_full_roots.then(|| Box::new([Root::None; SLOTS])),
+                        needs_full_roots,
                         ConstantSnapshot::new(),
                         0,
                         None,
                     );
                 };
                 let addrs = collect_roots_masked(&entry.roots[w], entry.addr_mask[w]);
-                let roots = needs_full_roots.then(|| Box::new(entry.roots[w]));
+                if needs_full_roots {
+                    roots_buf.write(entry.roots[w]);
+                }
                 let consts = snapshot_constants(&entry.constants[w], &entry.roots[w]);
-                (addrs, roots, consts, entry.table_mask[w], Some(Arc::clone(&entry.meta)))
+                (addrs, needs_full_roots, consts, entry.table_mask[w], Some(Arc::clone(&entry.meta)))
             });
+            // SAFETY: `roots_buf` was written above iff `has_roots` is true.
+            let roots = has_roots.then(|| unsafe { roots_buf.assume_init_ref() });
             let at = write_and_record(
                 id,
                 w,
                 compute,
                 &addrs,
-                roots.as_deref(),
+                roots,
                 &consts,
                 table_mask,
                 Some(heap_word),
@@ -491,8 +504,10 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
             );
             (Some(at), Some(at))
         }
-        Action::Publish { addrs, roots, consts, table_mask, sync_last, meta } => {
-            if sync_last && let Some(ref r) = roots {
+        Action::Publish { addrs, has_roots, consts, table_mask, sync_last, meta } => {
+            // SAFETY: `roots_buf` was written above iff `has_roots` is true.
+            let roots = has_roots.then(|| unsafe { roots_buf.assume_init_ref() });
+            if sync_last && let Some(r) = roots {
                 store::set_last_all(w, r);
             }
             let at = write_and_record(
@@ -500,7 +515,7 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
                 w,
                 compute,
                 &addrs,
-                roots.as_deref(),
+                roots,
                 &consts,
                 table_mask,
                 None,

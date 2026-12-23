@@ -60,11 +60,54 @@ pub(crate) fn bump_generation() {
     meaning_log(0, u64::MAX);
 }
 
+const BUMP_BATCH: u32 = 64;
+
+struct BumpBatch {
+    pending: std::cell::Cell<u32>,
+    target: &'static crate::sharded::Sharded,
+}
+
+impl BumpBatch {
+    const fn new(target: &'static crate::sharded::Sharded) -> Self {
+        Self { pending: std::cell::Cell::new(0), target }
+    }
+
+    #[inline]
+    fn add_one(&self) {
+        let next = self.pending.get() + 1;
+        if next >= BUMP_BATCH {
+            self.pending.set(0);
+            self.target.add(u64::from(next));
+        } else {
+            self.pending.set(next);
+        }
+    }
+}
+
+impl Drop for BumpBatch {
+    fn drop(&mut self) {
+        let pending = self.pending.get();
+        if pending != 0 {
+            self.target.add(u64::from(pending));
+        }
+    }
+}
+
+/// Counts one `bump_range` / `bump_meaning_range` call in a thread-local batch so the hot
+/// descriptor-write path avoids a `Sharded` `LOCK XADD` on 63 of every 64 writes.
+#[inline]
+fn count_bump_range() {
+    thread_local! {
+        static PENDING: BumpBatch = const { BumpBatch::new(&BUMPS_RANGE) };
+    }
+    let _ = PENDING.try_with(BumpBatch::add_one);
+}
+
 /// Descriptors at `start..end` were written (a create or a copy): only the
 /// cached tables overlapping that range are stamped again.
 #[inline]
 pub(crate) fn bump_range(start: u64, end: u64) {
-    BUMPS_RANGE.add(1);
+    count_bump_range();
     super::write_gen::bump(start, end);
     log(start, end);
 }
@@ -74,7 +117,7 @@ pub(crate) fn bump_range(start: u64, end: u64) {
 /// per-list caches and the shared one ([`super::table_shared`]) go stale there.
 #[inline]
 pub(crate) fn bump_meaning_range(start: u64, end: u64) {
-    BUMPS_RANGE.add(1);
+    count_bump_range();
     super::write_gen::bump(start, end);
     log(start, end);
     meaning_log(start, end);
@@ -115,16 +158,42 @@ fn register_counters() {
 
 #[inline]
 fn log(start: u64, end: u64) {
-    static REGISTERED: AtomicBool = AtomicBool::new(false);
-    if !REGISTERED.load(Ordering::Relaxed) {
-        register_counters();
-        REGISTERED.store(true, Ordering::Relaxed);
-    }
     // Only the per-list caches read this log. With the shared cache (default) a write took a global
     // RwLock write per descriptor the title creates (b15: 3.3M `bump_range`); `VICTORY_TABLE_LOG=1` keeps it.
-    if super::table_shared::enabled() && !keep_log() {
-        return;
+    #[cfg(not(test))]
+    {
+        // Fused counter-registration + `table_shared::enabled() && !keep_log()` check:
+        // 0 = uninitialized, 1 = registered & skip log, 2 = registered & keep log.
+        static LOG_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        match LOG_MODE.load(Ordering::Relaxed) {
+            1 => return,
+            2 => log_slow(start, end),
+            _ => {
+                register_counters();
+                let skip = super::table_shared::enabled() && !keep_log();
+                LOG_MODE.store(if skip { 1 } else { 2 }, Ordering::Relaxed);
+                if !skip {
+                    log_slow(start, end);
+                }
+            }
+        }
     }
+    #[cfg(test)]
+    {
+        static REGISTERED: AtomicBool = AtomicBool::new(false);
+        if !REGISTERED.load(Ordering::Relaxed) {
+            register_counters();
+            REGISTERED.store(true, Ordering::Relaxed);
+        }
+        if super::table_shared::enabled() && !keep_log() {
+            return;
+        }
+        log_slow(start, end);
+    }
+}
+
+#[cold]
+fn log_slow(start: u64, end: u64) {
     let mut log = LOG_LOCK.write(&LOG);
     let g = TABLE_STAMP_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     if log.len() >= LOG_MOST {
@@ -632,3 +701,23 @@ fn dump_table(table_host: u64, readable_end: u64) {
 #[cfg(test)]
 #[path = "table_cache_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod batch_counter_tests {
+    use super::*;
+
+    #[test]
+    fn bump_range_batch_flushes_exact_total_on_thread_exit() {
+        static TEST_COUNT: crate::sharded::Sharded = crate::sharded::Sharded::new();
+        std::thread::spawn(|| {
+            let batch = BumpBatch::new(&TEST_COUNT);
+            for _ in 0..(BUMP_BATCH + 7) {
+                batch.add_one();
+            }
+            assert_eq!(TEST_COUNT.get(), u64::from(BUMP_BATCH));
+        })
+        .join()
+        .unwrap();
+        assert_eq!(TEST_COUNT.get(), u64::from(BUMP_BATCH + 7));
+    }
+}

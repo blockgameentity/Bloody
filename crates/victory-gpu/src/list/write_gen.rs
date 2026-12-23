@@ -43,10 +43,44 @@ fn fine() -> bool {
 }
 
 /// Descriptors at `start..end` were written; `0..u64::MAX` is everything.
+#[inline]
 pub(super) fn bump(start: u64, end: u64) {
-    bump_as(fine(), start, end);
+    if !fine() {
+        let first = start >> PAGE_SHIFT;
+        if end > start && (end - 1) >> PAGE_SHIFT == first {
+            PAGE_GEN[(first as usize) & (PAGE_BUCKETS - 1)]
+                .0
+                .fetch_add(1, Ordering::Release);
+            return;
+        }
+        bump_slow_pages(start, end);
+        return;
+    }
+    bump_fine(start, end);
 }
 
+#[inline]
+fn bump_fine(start: u64, end: u64) {
+    let first = start >> CHUNK_SHIFT;
+    if end > start && (end - 1) >> CHUNK_SHIFT == first {
+        CHUNK_GEN[(first as usize) & (CHUNK_BUCKETS - 1)]
+            .fetch_add(1, Ordering::Release);
+        return;
+    }
+    bump_slow_fine(start, end);
+}
+
+#[cold]
+fn bump_slow_pages(start: u64, end: u64) {
+    bump_as(false, start, end);
+}
+
+#[cold]
+fn bump_slow_fine(start: u64, end: u64) {
+    bump_as(true, start, end);
+}
+
+#[inline]
 fn bump_as(fine: bool, start: u64, end: u64) {
     if start == 0 && end == u64::MAX {
         ALL_GEN.fetch_add(1, Ordering::Release);
@@ -70,12 +104,14 @@ fn bump_as(fine: bool, start: u64, end: u64) {
     step_padded(&PAGE_GEN, first, last);
 }
 
+#[inline]
 fn step_padded(gens: &[PaddedGen], first: u64, last: u64) {
     for at in first..=last {
         gens[(at as usize) & (gens.len() - 1)].0.fetch_add(1, Ordering::Release);
     }
 }
 
+#[inline]
 fn step(gens: &[AtomicU64], first: u64, last: u64) {
     for at in first..=last {
         gens[(at as usize) & (gens.len() - 1)].fetch_add(1, Ordering::Release);
@@ -164,6 +200,30 @@ mod tests {
             assert!(changed(fine, 0x9000_0000, 0x9000_0000 + pages + 0x1000));
             assert!(changed(fine, 0, u64::MAX));
         }
+    }
+
+    #[test]
+    fn public_bump_handles_single_page_edge_empty_and_full_ranges() {
+        let _serial = crate::test_serial::lock();
+        let aligned = 0x5200_0000u64;
+        // Single-slot write inside one page.
+        let b0 = write_gen_for(aligned, 256);
+        bump(aligned + 32, aligned + 64);
+        assert_ne!(write_gen_for(aligned, 256), b0);
+        // Empty range must not bump.
+        let b1 = write_gen_for(aligned, 256);
+        bump(aligned + 32, aligned + 32);
+        bump(aligned + 64, aligned + 32);
+        assert_eq!(write_gen_for(aligned, 256), b1);
+        // Straddling page boundary.
+        let edge = aligned + (1 << PAGE_SHIFT);
+        let b2 = write_gen_for(edge, 256);
+        bump(edge - 32, edge + 32);
+        assert_ne!(write_gen_for(edge, 256), b2);
+        // Full-space bump.
+        let b3 = write_gen_for(aligned, 256);
+        bump(0, u64::MAX);
+        assert_ne!(write_gen_for(aligned, 256), b3);
     }
 
     #[test]

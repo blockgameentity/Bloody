@@ -133,13 +133,22 @@ thread_local! {
 #[path = "stamp_memo_shared.rs"]
 mod shared;
 
+#[inline]
 pub(super) fn enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_ON.with(Cell::get) {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_STAMP_MEMO").is_some_and(|v| v == "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = !std::env::var_os("VICTORY_STAMP_MEMO").is_some_and(|v| v == "0");
+            ON.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 /// Forgets this thread's memo (tests).
@@ -160,13 +169,22 @@ thread_local! {
 }
 
 /// Whether records of table entries (kind 0) are remembered (`VICTORY_STAMP_MEMO_KIND0`, on).
+#[inline]
 fn kind0_enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_KIND0.with(Cell::get) {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_STAMP_MEMO_KIND0").is_some_and(|v| v == "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = !std::env::var_os("VICTORY_STAMP_MEMO_KIND0").is_some_and(|v| v == "0");
+            ON.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 /// Whether record `words` names its view whole (constant or placed), or names a table entry
@@ -230,21 +248,31 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
     if !enabled() {
         return None;
     }
-    if !memoable(words) {
+    let kind = words[2] >> 30;
+    let kind0 = kind == 0;
+    if !(matches!(kind, 1 | 2) || (kind0 && kind0_enabled())) {
         count(C::Kind0);
         return None;
     }
     let key = [words[1], words[2]];
-    let s = set(words);
     let use_blood = blood::enabled();
+    let mut cached_set = usize::MAX;
+    let mut get_set = || {
+        if cached_set == usize::MAX {
+            cached_set = set(words);
+        }
+        cached_set
+    };
     let found = if use_blood {
         blood::lookup(key)
     } else {
+        let s = get_set();
         MEMO.with(|t| t.borrow().as_ref().and_then(|t| t[s].iter().position(|m| m.words == key).map(|w| (w, t[s][w]))))
     };
     // Another thread's stamp of this record (`stamp_memo_shared`): taken into this thread's level.
     let found = found.or_else(|| {
         let m = if shared::enabled() { shared::get(key)? } else { return None };
+        let s = if use_blood { 0 } else { get_set() };
         l1_put(s, m);
         count(C::Shared);
         Some((0, m))
@@ -255,7 +283,6 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
     };
     // A table entry freed since (its resource released): the record names no view now, or
     // another one; the whole stamp says which.
-    let kind0 = words[2] >> 30 == 0;
     if kind0 && crate::descriptor::entry_frees(words[1]) != m.frees {
         count(C::MissEntry);
         return None;
@@ -283,6 +310,7 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
             if use_blood {
                 blood::update_frame(w, m.words, now);
             } else {
+                let s = get_set();
                 MEMO.with(|t| {
                     if let Some(t) = t.borrow_mut().as_mut()
                         && t[s][w].words == m.words
@@ -297,7 +325,9 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
             count(C::Refreshed);
         }
         for k in m.keys {
-            super::table_shared::note_texture(k, m.volatile);
+            if k != 0 {
+                super::table_shared::note_texture(k, m.volatile);
+            }
         }
     }
     let since = super::stamp_index::epoch();
@@ -309,7 +339,10 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
         m.dev
     } else if m.gens != u64::MAX && m.gens == gens_now() {
         m.dev
-    } else if address::revalidate(s, w, &m) {
+    } else if {
+        let s = if use_blood { 0 } else { get_set() };
+        address::revalidate(s, w, &m)
+    } {
         m.dev
     } else {
         count(C::Readdress);
@@ -326,6 +359,7 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
         let dev = if raw == m.target && super::stamp::live_vulkan() { 0 } else { raw };
         // The tables moved: the range's room may have too (`stamp_room`).
         size = super::stamp_room::stamped_len(Some(m.target), dev, full);
+        let s = if use_blood { 0 } else { get_set() };
         address::settle(s, w, &m, g, dev, size, tile);
         dev
     };
@@ -355,7 +389,7 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
         }
         count(C::Unwritten);
     } else {
-        let addr_word = if m.has_target && m.tex == 0 && !matches!(words[2] >> 30, 1 | 2) {
+        let addr_word = if m.has_target && m.tex == 0 && !matches!(kind, 1 | 2) {
             crate::resource::title_stamp::word(m.target, dev, u64::from(size))
         } else {
             dev

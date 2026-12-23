@@ -78,8 +78,16 @@ pub(crate) fn enabled() -> bool {
             _ => {}
         }
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BLOOD_RANGE_SCAN").is_some_and(|v| v == "1"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_BLOOD_RANGE_SCAN").is_some_and(|v| v == "1");
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 #[cfg(test)]
@@ -139,18 +147,21 @@ fn rebuild_snapshot() -> Arc<Snapshot> {
 }
 
 #[inline]
-fn ensure_span_snap(
+fn with_span_snap<R>(
     slot: &ArcSwap<SpanSnapshot>,
     lock: &Mutex<()>,
     snap_gen_fn: GenFn,
     snap_fn: SnapFn,
-) -> Arc<SpanSnapshot> {
+    f: impl FnOnce(&SpanSnapshot) -> R,
+) -> R {
     let g = snap_gen_fn();
-    let snap = slot.load_full();
-    if snap.snap_gen == g {
-        return snap;
+    let guard = slot.load();
+    if guard.snap_gen == g {
+        return f(&guard);
     }
-    rebuild_span_snap(slot, lock, snap_gen_fn, snap_fn)
+    drop(guard);
+    let rebuilt = rebuild_span_snap(slot, lock, snap_gen_fn, snap_fn);
+    f(&rebuilt)
 }
 
 #[cold]
@@ -197,20 +208,22 @@ pub(crate) fn readable_gens() -> Option<(u64, u64)> {
 
 #[inline]
 fn probe_readable_with(address: u64, prov: &ReadableProviders) -> crate::maps::Probe {
-    let maps = ensure_span_snap(&READABLE_SNAP, &READABLE_REBUILD, prov.maps_snap_gen, prov.maps_snap);
-    let Some(end) = maps.eytz.readable_one(address) else {
+    let Some(end) = with_span_snap(&READABLE_SNAP, &READABLE_REBUILD, prov.maps_snap_gen, prov.maps_snap, |maps| {
+        maps.eytz.readable_one(address)
+    }) else {
         return crate::maps::Probe::Unknown;
     };
-    let holes = ensure_span_snap(&HOLES_SNAP, &HOLES_REBUILD, prov.holes_snap_gen, prov.holes_snap);
-    if holes.eytz.is_empty() {
-        return crate::maps::Probe::Readable(end);
-    }
-    let capped = holes.eytz.cap_one(address, end);
-    if capped <= address {
-        crate::maps::Probe::Unreadable
-    } else {
-        crate::maps::Probe::Readable(capped)
-    }
+    with_span_snap(&HOLES_SNAP, &HOLES_REBUILD, prov.holes_snap_gen, prov.holes_snap, |holes| {
+        if holes.eytz.is_empty() {
+            return crate::maps::Probe::Readable(end);
+        }
+        let capped = holes.eytz.cap_one(address, end);
+        if capped <= address {
+            crate::maps::Probe::Unreadable
+        } else {
+            crate::maps::Probe::Readable(capped)
+        }
+    })
 }
 
 /// Lock-free single-address lookup against the flat Eytzinger import snapshot.
@@ -219,10 +232,17 @@ pub(super) fn lookup_host(address: u64) -> Option<u64> {
     if !enabled() {
         return None;
     }
-    let snap = ensure_snapshot();
-    let dev = snap.eytz.lookup_one(address)?;
     let (mg, ig) = current_gens();
-    (snap.mirrors_gen == mg && snap.imports_gen == ig).then_some(dev)
+    let guard = SNAP.load();
+    let (snap_mg, snap_ig, dev) = if guard.mirrors_gen == mg && guard.imports_gen == ig {
+        (guard.mirrors_gen, guard.imports_gen, guard.eytz.lookup_one(address)?)
+    } else {
+        drop(guard);
+        let snap = rebuild_snapshot();
+        (snap.mirrors_gen, snap.imports_gen, snap.eytz.lookup_one(address)?)
+    };
+    let (mg2, ig2) = current_gens();
+    (snap_mg == mg2 && snap_ig == ig2).then_some(dev)
 }
 
 /// Batch lookup via Blood's zero-`setjmp` 4-way interleaved branchless Eytzinger kernel.

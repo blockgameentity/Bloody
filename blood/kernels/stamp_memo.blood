@@ -166,6 +166,58 @@ pub fn victory_blood_stamp_memo_put(
     }
 }
 
+/// Shared `@inline(always)` 16-way AVX2 SwissMap slot probe.
+/// Returns `slot + 1` (1-based) on hit, or `0` on miss.
+@inline(always) @overflow(wrap)
+fn stamp_find_slot(
+    ctrl: [u8],
+    hot: [StampHot],
+    mask: u64,
+    key: u64,
+) -> u32 {
+    let h = key * STAMP_FX_K
+    let tag = (h >> 57).to_u8()
+    let tag_vec = std.simd.u8x16.splat(tag)
+    let empty_vec = std.simd.u8x16.splat(STAMP_CTRL_EMPTY)
+    let pos = (h >> 26) & mask
+    let step: u64 = 0
+    loop {
+        let g = std.simd.u8x16.load(ctrl, pos)
+        let mm = std.simd.boolx16.bitmask(g == tag_vec)
+        while mm != 0 {
+            let tz = mm.trailing_zeros().to_u64()
+            let slot = (pos + tz) & mask
+            if hot[slot].key == key {
+                return (slot + 1).to_u32()
+            }
+            mm = mm & (mm - 1)
+        }
+        if std.simd.boolx16.bitmask(g == empty_vec) != 0 {
+            return 0
+        }
+        step += 16
+        pos = (pos + step) & mask
+    }
+}
+
+/// Zero-copy 16-way AVX2 slot finder (6 scalar/ptr register args, zero stack args, zero `cold` access).
+/// Returns `slot + 1` (1-based) on hit, or `0` on miss.
+@c_fn("victory_blood_stamp_memo_find", signal_safe: true) @overflow(wrap)
+pub fn victory_blood_stamp_memo_find(
+    ctrl: [u8],
+    hot: [StampHot],
+    mask: u64,
+    key: u64,
+) -> u32 {
+    if mask > 0x0fff_ffff
+        || ctrl.len() < mask + 17
+        || hot.len() < mask + 1
+    {
+        return 0
+    }
+    stamp_find_slot(ctrl, hot, mask, key)
+}
+
 /// Single-slot 16-way AVX2 lookup.
 /// Returns `slot + 1` (1-based) on hit and writes `out_hot[0]` and `out_cold[0]`; returns 0 on miss.
 @c_fn("victory_blood_stamp_memo_lookup", signal_safe: true) @overflow(wrap)
@@ -187,31 +239,13 @@ pub fn victory_blood_stamp_memo_lookup(
     {
         return 0
     }
-    let h = key * STAMP_FX_K
-    let tag = (h >> 57).to_u8()
-    let tag_vec = std.simd.u8x16.splat(tag)
-    let empty_vec = std.simd.u8x16.splat(STAMP_CTRL_EMPTY)
-    let pos = (h >> 26) & mask
-    let step: u64 = 0
-    loop {
-        let g = std.simd.u8x16.load(ctrl, pos)
-        let mm = std.simd.boolx16.bitmask(g == tag_vec)
-        while mm != 0 {
-            let tz = mm.trailing_zeros().to_u64()
-            let slot = (pos + tz) & mask
-            if hot[slot].key == key {
-                out_hot[0] = hot[slot]
-                out_cold[0] = cold[slot]
-                return (slot + 1).to_u32()
-            }
-            mm = mm & (mm - 1)
-        }
-        if std.simd.boolx16.bitmask(g == empty_vec) != 0 {
-            return 0
-        }
-        step += 16
-        pos = (pos + step) & mask
+    let slot1 = stamp_find_slot(ctrl, hot, mask, key)
+    if slot1 != 0 {
+        let slot = (slot1 - 1).to_u64()
+        out_hot[0] = hot[slot]
+        out_cold[0] = cold[slot]
     }
+    slot1
 }
 
 /// Rehashes all occupied entries from old buffers into new buffers.
@@ -443,6 +477,29 @@ pub fn victory_blood_stamp_scan_batch(
                         }
                     }
 
+                    // Check `missing_buffer`: size != 0 && tex == 0 && target >= 0x10000 && (dev == 0 || (dev == target && live_vulkan)).
+                    if valid && e.size != 0 && (fl & STAMP_FLAG_TEX_NZ) == 0 && target >= 0x10000 {
+                        if exp_dev == 0 || (exp_dev == target && live_vulkan) {
+                            valid = false
+                        }
+                    }
+
+                    // Check L1-warm slot already holds (exp_dev, size, word6) under its valid seal
+                    // before touching cold[slot], key_epochs, or dirty_bits for texture entries.
+                    if valid {
+                        let s_size = table_words[off + 3]
+                        let s_dev_lo = table_words[off + 4]
+                        let s_dev_hi = table_words[off + 5]
+                        let s_word6 = table_words[off + 6]
+                        let s_seal = table_words[off + 7]
+                        let s_dev = s_dev_lo.to_u64() | (s_dev_hi.to_u64() << 32)
+                        if s_size != e.size || s_word6 != e.word6 || s_dev != exp_dev {
+                            valid = false
+                        } else if s_seal != stamp_seal_of(w1, w2) {
+                            valid = false
+                        }
+                    }
+
                     // Check texture keys, epochs, dirty bitmap, and frame rule.
                     if valid && (fl & STAMP_FLAG_HAS_KEYS) != 0 {
                         if recording || e.frame != cur_frame {
@@ -473,28 +530,6 @@ pub fn victory_blood_stamp_scan_batch(
                                     }
                                 }
                             }
-                        }
-                    }
-
-                    // Check `missing_buffer`: size != 0 && tex == 0 && target >= 0x10000 && (dev == 0 || (dev == target && live_vulkan)).
-                    if valid && e.size != 0 && (fl & STAMP_FLAG_TEX_NZ) == 0 && target >= 0x10000 {
-                        if exp_dev == 0 || (exp_dev == target && live_vulkan) {
-                            valid = false
-                        }
-                    }
-
-                    // Check slot already holds (exp_dev, size, word6) under its valid seal.
-                    if valid {
-                        let s_size = table_words[off + 3]
-                        let s_dev_lo = table_words[off + 4]
-                        let s_dev_hi = table_words[off + 5]
-                        let s_word6 = table_words[off + 6]
-                        let s_seal = table_words[off + 7]
-                        let s_dev = s_dev_lo.to_u64() | (s_dev_hi.to_u64() << 32)
-                        if s_size != e.size || s_word6 != e.word6 || s_dev != exp_dev {
-                            valid = false
-                        } else if s_seal != stamp_seal_of(w1, w2) {
-                            valid = false
                         }
                     }
 
@@ -548,6 +583,8 @@ pub fn victory_blood_stamp_scan_batch(
 extern service StampMemoSyms {
     @c_symbol("victory_blood_stamp_memo_put")
     fn put() -> std.ffi.CFn<fn(mut [u8], mut [StampHot], mut [StampCold], u64, StampHot, StampCold) -> u32>
+    @c_symbol("victory_blood_stamp_memo_find")
+    fn find() -> std.ffi.CFn<fn([u8], [StampHot], u64, u64) -> u32>
     @c_symbol("victory_blood_stamp_memo_lookup")
     fn lookup() -> std.ffi.CFn<fn([u8], [StampHot], [StampCold], u64, u64, mut [StampHot], mut [StampCold]) -> u32>
     @c_symbol("victory_blood_stamp_memo_rehash")
@@ -556,10 +593,11 @@ extern service StampMemoSyms {
     fn scan_batch() -> std.ffi.CFn<fn([u8], [StampHot], [StampCold], u64, [u32], [u32], [u64], [u64], [u64], [u32], ScanParams, mut [u32], mut [u64]) -> u32>
 }
 
-/// Roots the four `@c_fn(..., signal_safe: true)` symbols in the staticlib.
+/// Roots the five `@c_fn(..., signal_safe: true)` symbols in the staticlib.
 @export("victory_blood_stamp_memo_anchor")
 pub fn victory_blood_stamp_memo_anchor() -> u64 needs { StampMemoSyms } {
     std.ffi.CFn.raw(StampMemoSyms.put())
+        ^ std.ffi.CFn.raw(StampMemoSyms.find())
         ^ std.ffi.CFn.raw(StampMemoSyms.lookup())
         ^ std.ffi.CFn.raw(StampMemoSyms.rehash())
         ^ std.ffi.CFn.raw(StampMemoSyms.scan_batch())
