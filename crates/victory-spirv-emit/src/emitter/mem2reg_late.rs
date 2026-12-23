@@ -7,7 +7,10 @@
 //!
 //! What it is for: smaller modules for the caches, `spirv-val` and the driver front end. **Not** GPU time: the
 //! driver promotes these locals itself. 11 of the top kernels (RTX 4090, `victory shader-stats --cold`,
-//! 2026-12-23) stay within 0.5 % SASS, inside what reordering the declarations alone moves (2 %).
+//! 2026-12-23) stay within 0.5 % SASS, inside what reordering the declarations alone moves (2 %). Timed on
+//! call-free modules ([`super::call_free`]; gate G21, synthetic data, loops capped) five of six stay within 1 %, and
+//! `CS_GenerateShadowMasks_NoHair` takes 11.2 us with it against 13.2 without, although its register count reads
+//! 255 against 168: the driver then spills 7 KiB less to shared memory.
 use victory_spirv::det::HashSet;
 
 use super::mem2reg::run_in;

@@ -146,12 +146,17 @@ impl Emitter<'_> {
                 let nudge = b.constant_f32(1.0 / 512.0);
                 texels = b.fadd(f32_, texels, nudge);
             }
-            let texels = self.glsl(b, f32_, Glsl::Floor, &[texels]);
-            let mut texel = b.convert_f_to_s(i32_, texels);
-            if snap.wrap[k as usize] {
-                texel = b.smod(i32_, texel, extent);
+            let mut texel = self.glsl(b, f32_, Glsl::Floor, &[texels]);
+            // Only the wrap needs the texel as an integer: the floor is already one, exactly, and a coordinate
+            // past the range the conversion saturates at is past the edge the sampler clamps to either way.
+            // (Both conversions run at a quarter of the rate of an add; `CS_TAA2_Resolve` made 200 pairs.)
+            if snap.wrap[k as usize] || !super::image_query_cse::enabled() {
+                let mut whole = b.convert_f_to_s(i32_, texel);
+                if snap.wrap[k as usize] {
+                    whole = b.smod(i32_, whole, extent);
+                }
+                texel = b.convert_s_to_f(f32_, whole);
             }
-            let texel = b.convert_s_to_f(f32_, texel);
             let half = b.constant_f32(0.5);
             let centre = b.fadd(f32_, texel, half);
             if super::image_query_cse::enabled() {
@@ -183,19 +188,21 @@ mod tests {
         (fixed / 256.0).floor() as i64
     }
 
-    /// The emitted arithmetic, in `f32` as the shader runs it.
-    fn snapped(u: f32, size: u32, snap: Snap, axis: usize, use_rcp: bool) -> f32 {
+    /// The emitted arithmetic, in `f32` as the shader runs it; `cheap` is the default form (`image_query_cse`).
+    fn snapped(u: f32, size: u32, snap: Snap, axis: usize, cheap: bool) -> f32 {
         let n = size as f32;
         let mut t = u * n;
         if !snap.truncate {
             t += 1.0 / 512.0;
         }
-        let mut texel = t.floor() as i32;
+        let mut texel = t.floor();
         if snap.wrap[axis] {
-            texel = texel.rem_euclid(size as i32);
+            texel = (texel as i32).rem_euclid(size as i32) as f32;
+        } else if !cheap {
+            texel = texel as i32 as f32;
         }
-        let centre = texel as f32 + 0.5;
-        if use_rcp { centre * (1.0 / n) } else { centre / n }
+        let centre = texel + 0.5;
+        if cheap { centre * (1.0 / n) } else { centre / n }
     }
 
     /// The snapped coordinate puts the console's texel under a linear filter with a weight that
@@ -221,14 +228,24 @@ mod tests {
                                 continue;
                             }
                             let want = if wrap { want.rem_euclid(i64::from(size)) } else { want };
-                            for use_rcp in [false, true] {
-                                let x = f64::from(snapped(u, size, snap, axis, use_rcp)) * f64::from(size) - 0.5;
-                                assert!((x - want as f64).abs() < 1.0 / 512.0, "size {size} u {u} truncate {truncate} wrap {wrap} rcp {use_rcp}: {x} != {want}");
+                            for cheap in [false, true] {
+                                let x = f64::from(snapped(u, size, snap, axis, cheap)) * f64::from(size) - 0.5;
+                                assert!((x - want as f64).abs() < 1.0 / 512.0, "size {size} u {u} truncate {truncate} wrap {wrap} cheap {cheap}: {x} != {want}");
                             }
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// Past the integer range the conversion saturates and the float does not: the same edge texel once clamped.
+    #[test]
+    fn a_far_coordinate_clamps_to_the_same_edge_either_way() {
+        let snap = Snap { wrap: [false; 2], truncate: false, max_level: 0, lod_zero: false };
+        for u in [1e12f32, -1e12, f32::INFINITY, f32::NEG_INFINITY, 1.0, -0.25, 3.0e6] {
+            let [old, new] = [false, true].map(|cheap| snapped(u, 2560, snap, 0, cheap).clamp(0.0, 1.0));
+            assert!((old - new).abs() < 1e-6, "{u}: {old} {new}");
         }
     }
 

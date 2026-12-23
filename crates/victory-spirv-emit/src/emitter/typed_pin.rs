@@ -14,7 +14,8 @@
 //! entry point expands to more than `VICTORY_TYPED_COLD_PIN_MIN_KINSTR` thousand instructions (default 60;
 //! [`super::inline_budget::expanded`]): they keep their `DontInline` control word, the loop pass leaves their
 //! call sites alone, and the budget walk counts a call as one instruction. Only control words and the
-//! presence of copies change; the call and the copy compute the same bits. Smaller modules, pixel and
+//! presence of copies change; the call and the copy compute the same bits. The finished module's calls are handed to
+//! the driver to inline ([`super::call_free`]) when the module still fits its budget. Smaller modules, pixel and
 //! vertex modules (whose per-pixel typed accesses are the work, see `VICTORY_GUARD_INLINE_GFX_BUDGET`) and
 //! mesh modules are untouched.
 

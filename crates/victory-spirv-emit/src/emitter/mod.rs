@@ -30,6 +30,7 @@ pub(crate) mod inline_loops;
 pub(crate) mod typed_pin;
 pub(crate) mod typed_unswitch;
 mod body;
+pub(crate) mod call_free;
 mod emit_census;
 pub(crate) mod private_dead;
 pub(crate) mod prologue_stats;
@@ -804,7 +805,7 @@ impl<'a> Emitter<'a> {
     /// `resolve_*`) are declared. Default (`VICTORY_GUARD_INLINE` unset or `mesh`): `Inline` in mesh
     /// programs, `DontInline` elsewhere; `0`: `DontInline` everywhere (the old form); `1`: `Inline`
     /// everywhere. Keyed in both shader caches.
-    /// Unset is `auto` (`mesh` = the old default above): compute modules up to `VICTORY_GUARD_INLINE_MAX_KIB` (512) are
+    /// Unset is `auto` (`mesh` = the old default above): compute modules up to `VICTORY_GUARD_INLINE_MAX_KIB` (256) are
     /// rewritten to `Inline` once emitted ([`inline_auto`]).
     /// The NVIDIA driver answers a `DontInline` helper call in a mesh program differently per host
     /// subgroup (wrong for subgroups 1-3 of a 128-thread workgroup: `rp-seed1`, fixed `rp-seed2`).

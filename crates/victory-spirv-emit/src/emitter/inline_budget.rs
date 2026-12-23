@@ -1,5 +1,8 @@
-//! `VICTORY_GUARD_INLINE_BUDGET=<kinstr>` (off, keyed): the `auto` inline decision by what the driver
-//! would compile, not by the module's bytes.
+//! `VICTORY_GUARD_INLINE_BUDGET=<kinstr>` (keyed): the `auto` inline decision by what the driver would compile, not
+//! by the module's bytes.
+//!
+//! This is the decision *before* the late passes, made only when a number is given. The same switch also bounds
+//! [`super::call_free`], which decides on the finished module and is on by default (`0`, `off`, `false` = off).
 //!
 //! `auto` ([`super::inline_auto`]) inlines a compute module's helpers up to `VICTORY_GUARD_INLINE_MAX_KIB`
 //! (256) of SPIR-V. Bytes are a poor proxy for the cost of inlining: a module of 286 KiB (`d296ec86`
@@ -13,7 +16,7 @@
 //! kernels) stay above any budget in the tens of thousands.
 //!
 //! Only control words change (as `auto`): the module computes the same, so the only risks are the driver's
-//! compile time and register allocation, which a live A/B reads. Unset or `0` = the byte cap.
+//! compile time and register allocation, which a live A/B reads. Unset, `0` or not a number = the byte cap here.
 
 use std::collections::HashMap;
 

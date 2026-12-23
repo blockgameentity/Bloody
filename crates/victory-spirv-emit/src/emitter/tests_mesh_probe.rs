@@ -317,6 +317,7 @@ fn compute_guard_helpers_inline_under_auto_only_below_the_size_cap() {
     assert!(!c.is_empty() && c.iter().all(|&c| c == INLINE), "small compute module under auto: {c:?}");
     // SAFETY: as above.
     unsafe { std::env::set_var("VICTORY_GUARD_INLINE_MAX_KIB", "0") };
+    super::switch::off_in_this_test("VICTORY_GUARD_INLINE_BUDGET");
     let big = super::tests_ptr::guarded_load_program();
     let c = helper_controls(&big);
     assert!(!c.is_empty() && c.iter().all(|&c| c == DONT_INLINE), "over the cap: {c:?}");

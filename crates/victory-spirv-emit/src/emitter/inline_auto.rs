@@ -1,6 +1,6 @@
 //! `VICTORY_GUARD_INLINE=auto`: mesh programs get `Inline` guard/load helpers
 //! (as the default), compute programs get them only when the module is small
-//! (`VICTORY_GUARD_INLINE_MAX_KIB`, default 512), so the giant culling kernels
+//! (`VICTORY_GUARD_INLINE_MAX_KIB`, default 256), so the giant culling kernels
 //! (1-22 MB) keep `DontInline` and the driver's compile time stays bounded.
 //! Inlining roughly halves the sort/scan kernels on the GPU (replay of
 //! `wcap-10`: `CS_SortRayTiles` 1041 -> 454 ms per bind, frame -38 %).
@@ -61,6 +61,17 @@ pub(crate) fn max_bytes() -> usize {
 /// (the table's binary-search loop; pinned when `VICTORY_GUARD_SPLIT_SEARCH=1` or when unset and
 /// `VICTORY_COMPUTE_OPT=1` on a compute module, unless `VICTORY_GUARD_SPLIT_SEARCH=0`). Found by `OpName`.
 pub(crate) fn pinned_ids(spirv: &[u8]) -> std::collections::HashSet<u32> {
+    // `VICTORY_TYPED_COLD_PIN`: the cold converting bodies of a giant compute module's typed accesses.
+    pinned(spirv, super::typed_pin::applies(spirv))
+}
+
+/// [`pinned_ids`] without the typed bodies: the search loops an opt-in switch pins, which stay calls in the finished
+/// module too ([`super::call_free`]).
+pub(crate) fn pinned_by_switch(spirv: &[u8]) -> std::collections::HashSet<u32> {
+    pinned(spirv, false)
+}
+
+fn pinned(spirv: &[u8], pin_typed: bool) -> std::collections::HashSet<u32> {
     let mut out = std::collections::HashSet::new();
     let pin = match std::env::var("VICTORY_GUARD_SPLIT_SEARCH").as_deref() {
         Ok("1") => true,
@@ -68,8 +79,6 @@ pub(crate) fn pinned_ids(spirv: &[u8]) -> std::collections::HashSet<u32> {
         _ => super::compute_opt::enabled() && super::compute_opt::is_compute(spirv),
     };
     let pin_reach = super::ptr_reach::split_enabled();
-    // `VICTORY_TYPED_COLD_PIN`: the cold converting bodies of a giant compute module's typed accesses.
-    let pin_typed = super::typed_pin::applies(spirv);
     if !pin && !pin_reach && !pin_typed {
         return out;
     }
@@ -96,10 +105,15 @@ pub(crate) fn pinned_ids(spirv: &[u8]) -> std::collections::HashSet<u32> {
     out
 }
 
-/// Rewrites every `DontInline` function of `spirv` to `Inline`; answers how many.
+/// Rewrites every `DontInline` function of `spirv` that is not pinned to `Inline`; answers how many.
 pub(crate) fn inline_helpers(spirv: &mut [u8]) -> usize {
-    let mut n = 0;
     let pinned = pinned_ids(spirv);
+    inline_all_but(spirv, &pinned)
+}
+
+/// Rewrites every `DontInline` function of `spirv` outside `pinned` to `Inline`; answers how many.
+pub(crate) fn inline_all_but(spirv: &mut [u8], pinned: &std::collections::HashSet<u32>) -> usize {
+    let mut n = 0;
     let mut at = 20; // after the header
     while at + 4 <= spirv.len() {
         let word = |i: usize| u32::from_le_bytes(spirv[i..i + 4].try_into().unwrap());
@@ -120,7 +134,8 @@ pub(crate) fn inline_helpers(spirv: &mut [u8]) -> usize {
 /// The `auto` rule for a finished module of `stage`.
 ///
 /// Answers `true` when a compute module stayed above the cap under `auto`: those get the
-/// loop-only inlining of [`super::inline_loops`] (`VICTORY_GUARD_INLINE_ABOVE_LOOPS=0` = off).
+/// loop-only inlining of [`super::inline_loops`] (`VICTORY_GUARD_INLINE_ABOVE_LOOPS=0` = off). The calls that leaves
+/// are taken out of the finished module by [`super::call_free`].
 pub(crate) fn apply(stage: crate::module::Stage, spirv: &mut [u8]) -> bool {
     use crate::module::Stage;
     let fits = match stage {

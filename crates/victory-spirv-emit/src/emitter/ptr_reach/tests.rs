@@ -487,6 +487,8 @@ fn reach_fuse_matches_the_ranges_and_inlines_the_reach() {
         std::env::set_var("VICTORY_REACH_FUSE", "1");
         std::env::set_var("VICTORY_GUARD_INLINE_MAX_KIB", "0");
     }
+    // The calls the cap leaves, not the call-free module `call_free` makes of them at the end.
+    crate::emitter::switch::off_in_this_test("VICTORY_GUARD_INLINE_BUDGET");
     check(false, &[1, 2, 3, 4, 5, 9, 37, 64, 255, 256], |n| n as u32);
     check(true, &[3, 4, 5, 9, 37, 64, 255, 256], |n| n as u32);
     for snapshot in [false, true] {
@@ -501,6 +503,7 @@ fn reach_fuse_matches_the_ranges_and_inlines_the_reach() {
 fn reach_fuse_off_keeps_the_reach_a_call_above_the_cap() {
     // SAFETY: as above.
     unsafe { std::env::set_var("VICTORY_GUARD_INLINE_MAX_KIB", "0") };
+    crate::emitter::switch::off_in_this_test("VICTORY_GUARD_INLINE_BUDGET");
     for snapshot in [false, true] {
         let (module, _) = build(snapshot);
         assert_eq!(control_of(&module, "ptr_check_reach"), Some(DONT_INLINE), "snapshot={snapshot}");
