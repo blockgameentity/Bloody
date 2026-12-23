@@ -374,11 +374,29 @@ fn snapshot_window(
     (wc, wn, tc, tn)
 }
 
+/// Hands the window's log to the `ei-stats` thread: the queue report clones every pipeline slot under its lock and the
+/// lines go through the subscriber, and the caller is a job thread in the middle of recording a list.
 fn maybe_log(frame: u64) {
-    let now = elapsed_ms();
-    if !try_advance_window(&NEXT_LOG_MS, now) {
+    static LOGGER: OnceLock<Option<crossbeam_channel::Sender<u64>>> = OnceLock::new();
+    if !try_advance_window(&NEXT_LOG_MS, elapsed_ms()) {
         return;
     }
+    let logger = LOGGER.get_or_init(|| {
+        let (sender, frames) = crossbeam_channel::bounded(1);
+        std::thread::Builder::new()
+            .name("ei-stats".into())
+            .spawn(move || frames.iter().for_each(log_window))
+            .ok()
+            .map(|_| sender)
+    });
+    match logger {
+        // (Full: the last window is still being written; this one's calls are in the next.)
+        Some(sender) => drop(sender.try_send(frame)),
+        None => log_window(frame),
+    }
+}
+
+fn log_window(frame: u64) {
     let (wc, wn, tc, tn) = snapshot_window(&TOTALS, &LOG_STATE);
     crate::pipeline::log_queue_depth();
     tracing::info!(

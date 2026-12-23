@@ -43,6 +43,17 @@ pub struct HitQuery {
     pub out_digest: u32,
 }
 
+/// What [`BloodTableShared::probe_raw`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// A validated entry: its slot count and write-generation digest.
+    Hit(u16, u32),
+    /// The table has an entry that no longer holds.
+    Stale,
+    /// The table has no entry.
+    Absent,
+}
+
 unsafe extern "C" {
     fn victory_blood_table_shared_put(
         ctrl: *mut u8,
@@ -135,20 +146,20 @@ impl BloodTableShared {
         }
     }
 
-    /// Returns `Some((len, digest))` on a validated same-frame L1 hit.
+    /// Looks `table` up and validates its entry (an entry without textures holds across frames).
     ///
     /// # Safety
     /// `key_epochs_ptr` must point to at least [`KEY_BUCKETS`] (`65536`) live `u32` elements
     /// (atomically updated on texture retires).
     #[inline]
-    pub unsafe fn hit_raw(
+    pub unsafe fn probe_raw(
         &self,
         table: u64,
         cur_fill_hi: u64,
         cur_meaning_gen: u64,
         cur_frame: u64,
         key_epochs_ptr: *const u32,
-    ) -> Option<(u16, u32)> {
+    ) -> Probe {
         let q = HitQuery {
             table,
             cur_fill_hi,
@@ -171,7 +182,11 @@ impl BloodTableShared {
                 &q,
             )
         };
-        (packed != 0).then_some((((packed >> 32) & 0xffff) as u16, packed as u32))
+        match packed {
+            0 => Probe::Absent,
+            p if p >> 63 != 0 => Probe::Hit((p >> 32) as u16, p as u32),
+            _ => Probe::Stale,
+        }
     }
 
     /// Safe wrapper for tests and callers holding a `key_epochs` slice.
@@ -188,7 +203,10 @@ impl BloodTableShared {
             return None;
         }
         // SAFETY: length verified above.
-        unsafe { self.hit_raw(table, cur_fill_hi, cur_meaning_gen, cur_frame, key_epochs.as_ptr()) }
+        match unsafe { self.probe_raw(table, cur_fill_hi, cur_meaning_gen, cur_frame, key_epochs.as_ptr()) } {
+            Probe::Hit(len, digest) => Some((len, digest)),
+            Probe::Stale | Probe::Absent => None,
+        }
     }
 
     #[inline]
@@ -269,6 +287,25 @@ mod tests {
             map.hit(0x2000_0000 + 3999 * 32, 1u64 << 32, 3, 7, &epochs),
             Some((4, 3999))
         );
+    }
+
+    #[test]
+    fn an_entry_without_textures_holds_across_frames_and_stale_is_not_absent() {
+        let mut map = BloodTableShared::with_log2(6);
+        let mut epochs = vec![0u32; KEY_BUCKETS];
+        epochs[7] = 11;
+        let (plain, textured) = (0x4000_0000u64, 0x4000_0040u64);
+        map.put(mk(plain, 5, 1, 9, 100, 12, &[]));
+        map.put(mk(textured, 5, 2, 9, 100, 12, &[(7, 11)]));
+        // SAFETY: `epochs` holds `KEY_BUCKETS` words.
+        let probe = |t: u64, fg: u64, mg: u64, frame: u64| unsafe { map.probe_raw(t, fg << 32, mg, frame, epochs.as_ptr()) };
+        assert_eq!(probe(plain, 5, 9, 100), Probe::Hit(12, 1));
+        assert_eq!(probe(plain, 5, 9, 103), Probe::Hit(12, 1), "nothing to touch in a new frame");
+        assert_eq!(probe(textured, 5, 9, 100), Probe::Hit(12, 2));
+        assert_eq!(probe(textured, 5, 9, 101), Probe::Stale, "its texture is touched once a frame");
+        assert_eq!(probe(plain, 6, 9, 100), Probe::Stale, "filled again");
+        assert_eq!(probe(plain, 5, 10, 100), Probe::Stale, "an import moved");
+        assert_eq!(probe(0x4000_0080, 5, 9, 100), Probe::Absent);
     }
 
     #[test]

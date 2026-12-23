@@ -356,6 +356,11 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
         address::revalidate(s, w, &m)
     } {
         m.dev
+    } else if {
+        let s = if use_blood { 0 } else { get_set() };
+        address::revalidate_host(s, w, &m, gens_now())
+    } {
+        m.dev
     } else {
         count(C::Readdress);
         if m.gens == u64::MAX {
@@ -483,6 +488,9 @@ mod witness_live_bench;
 #[cfg(test)]
 #[path = "stamp_memo_readdress_tests.rs"]
 mod readdress_tests;
+#[cfg(test)]
+#[path = "stamp_memo_host_tests.rs"]
+mod host_tests;
 
 #[cfg(test)]
 #[path = "table_slot_bench.rs"]

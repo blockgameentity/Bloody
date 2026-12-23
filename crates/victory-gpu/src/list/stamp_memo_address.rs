@@ -161,10 +161,142 @@ pub(super) fn revalidate(s: usize, w: usize, m: &Memo) -> bool {
     true
 }
 
+#[cold]
+fn init_host_on(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_STAMP_MEMO_HOST_REVALIDATE").is_none_or(|v| v != "0");
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: `Some(on)` overrides `VICTORY_STAMP_MEMO_HOST_REVALIDATE` on this thread.
+    pub(super) static TEST_HOST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+fn host_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_host_on(&ON),
+    }
+}
+
+/// Two views within 4 MiB are taken for views of one import.
+const WINDOW_SHIFT: u32 = 22;
+
+/// Whether this thread's readdressed views come in runs over one import.
+///
+/// The covered check costs about a third of the resolve but leaves nothing for the next view, while the resolve fills
+/// this thread's import ranges, which answer the views after it without a guard. So single views are better checked
+/// and runs of three or more better resolved.
+#[derive(Clone, Copy)]
+struct Runs {
+    window: u64,
+    near: u8,
+}
+
+impl Runs {
+    const START: Self = Self { window: u64::MAX, near: 0 };
+
+    /// The next view: `answered` = this thread's ranges held it. Runs of three keep the score where it is.
+    #[inline]
+    fn next(self, target: u64, answered: bool) -> Self {
+        let window = target >> WINDOW_SHIFT;
+        let near = if answered || window == self.window { (self.near + 1).min(8) } else { self.near.saturating_sub(2) };
+        Self { window, near }
+    }
+
+    #[inline]
+    fn resolve(self) -> bool {
+        self.near >= 4
+    }
+}
+
+thread_local! {
+    static RUNS: std::cell::Cell<Runs> = const { std::cell::Cell::new(Runs::START) };
+}
+
+/// `VICTORY_STAMP_MEMO_HOST_REVALIDATE` (default on, `=0` = old): a fixed host address asked at an older generation is
+/// kept when the import tables still give the same address for the whole view.
+///
+/// Every retire of any import or tile (`note_import_retired`, which is told no range) expires every fixed record of
+/// every thread, and nearly none of them moved (w237: 7.43 M readdresses, 0.13 M of them unfixed). Each went the whole
+/// resolve: several read guards of the two tables, the room, the entry written whole. 58 of the 61 stalls the stamp
+/// watchdog named in w237's table stamps were in that phase.
+///
+/// `gens` was read before this. The answer is the resolve's own (it leaves a covered view where it is), and what the
+/// resolve does besides is kept: the promotion request of a buffer view, and `keep_whole` (a shadow or tile seam inside
+/// the view goes home first, which moves the address or a generation). A view that was cut, straddles two imports, has
+/// a tile in it or lies in the tile window is the resolve's.
+pub(super) fn revalidate_host(s: usize, w: usize, m: &Memo, gens: u64) -> bool {
+    let full = if m.full == 0 { m.size } else { m.full };
+    if m.gens == u64::MAX || m.tile.is_some() || m.size != full || m.dev == 0 || m.dev == m.target || !host_on() {
+        return false;
+    }
+    let len = u64::from(full);
+    // (A texture view's size is 0: its own address must be covered.)
+    let want = len.max(1);
+    if m.keys[0] == 0 {
+        vram_tiles::maybe_request_promote(m.target, len);
+    }
+    // This thread's last import ranges first: no guard, and what `stamp_device_address` answers from as well.
+    let span = crate::resource::host_span(m.target, want);
+    let runs = RUNS.get().next(m.target, span.is_some());
+    RUNS.set(runs);
+    let dev = match span {
+        None if runs.resolve() => return false,
+        Some(span) => Some(span.device + (m.target - span.start)),
+        None => {
+            vram_tiles::keep_whole(m.target, len);
+            crate::resource::covered_device_address(m.target, want).filter(|_| !vram_tiles::owns(m.target, want))
+        }
+    };
+    if dev != Some(m.dev) || vram_tiles::is_window_bda(m.dev) {
+        return false;
+    }
+    crate::placement::note_stamp(false, len);
+    if super::blood::enabled() {
+        super::blood::update_gens(w, m.words, gens);
+    } else {
+        MEMO.with(|t| {
+            if let Some(t) = t.borrow_mut().as_mut()
+                && t[s][w].words == m.words
+            {
+                t[s][w].gens = gens;
+            }
+        });
+    }
+    count(C::HostRevalidated);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use super::super::EMPTY;
+
+    #[test]
+    fn runs_of_views_are_resolved_and_single_views_are_checked() {
+        let resolved = |run: u64| {
+            let (mut r, mut n) = (Runs::START, 0);
+            for i in 0..600u64 {
+                // A resolve fills the ranges, so the rest of its run is answered.
+                let answered = i % run != 0 && n > 0 && r.resolve();
+                r = r.next((i / run) << WINDOW_SHIFT, answered);
+                n += u32::from(!answered && r.resolve());
+            }
+            n
+        };
+        assert_eq!((resolved(1), resolved(2)), (0, 0));
+        assert!(resolved(8) >= 74, "{} of 75 runs", resolved(8));
+    }
 
     #[test]
     fn tile_proof_expires_on_publish_or_mirror_change() {

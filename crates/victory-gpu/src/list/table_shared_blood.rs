@@ -2,15 +2,22 @@
 //! `table_shared` entries (default on; `VICTORY_BLOOD_TABLE_SHARED=0` disables).
 //!
 //! Caches entries with `fill_gen != 0 && tex.len() <= 4` in a flat 260 KiB/thread
-//! table (`4096 * 64B` entries + `4112B` control bytes). Same-frame hits validate
-//! `fill_gen >> 32`, `meaning_gen`, `frame`, and inline `KEY_EPOCH` buckets inside
-//! Blood and verify `write_gen_for(table, len * 32) == digest` right after, avoiding
+//! table (`4096 * 64B` entries + `4112B` control bytes). A hit validates
+//! `fill_gen >> 32`, `meaning_gen`, `frame` (an entry with textures only: they are touched
+//! once a frame), and inline `KEY_EPOCH` buckets inside Blood and verifies
+//! `write_gen_for(table, len * 32) == digest` right after, avoiding
 //! shared `table_store` cache-line traffic and Rust `SmallVec` cloning.
+//!
+//! **Admission is on proven reuse**: only a table the shared store answered (its second look-up)
+//! is put here. w237 put every stamped table: 7.42M puts for 41k hits, because the title writes
+//! nearly every table once into a ring buffer, binds it once and moves on, and 3,584 such puts
+//! clear the whole table, the reused entries included.
+//! `VICTORY_BLOOD_TABLE_SHARED_ADMIT=first` puts on the first stamp again.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
-use victory_blood::table_shared::{BloodTableShared, DEFAULT_LOG2, SharedEntry};
+use victory_blood::table_shared::{BloodTableShared, DEFAULT_LOG2, Probe, SharedEntry};
 
 use super::table_shared::Tex;
 use crate::sharded::Sharded;
@@ -18,7 +25,10 @@ use crate::sharded::Sharded;
 use std::sync::atomic::AtomicU64;
 
 static L1_HITS: Sharded = Sharded::new();
-static L1_MISSES: Sharded = Sharded::new();
+/// Look-ups of a table that is not here (nearly all: a table seen for the first time)...
+static L1_ABSENT: Sharded = Sharded::new();
+/// ... and of one whose entry no longer holds.
+static L1_STALE: Sharded = Sharded::new();
 static L1_PUTS: Sharded = Sharded::new();
 
 #[cfg(test)]
@@ -66,6 +76,24 @@ pub(super) fn enabled() -> bool {
             on
         }
     }
+}
+
+/// Whether a table is put here when it is first stamped (`VICTORY_BLOOD_TABLE_SHARED_ADMIT=first`, off).
+#[inline]
+pub(super) fn admit_first() -> bool {
+    static FIRST: AtomicU8 = AtomicU8::new(0);
+    match FIRST.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_admit_first(&FIRST),
+    }
+}
+
+#[cold]
+fn init_admit_first(slot: &AtomicU8) -> bool {
+    let first = std::env::var("VICTORY_BLOOD_TABLE_SHARED_ADMIT").is_ok_and(|v| v.trim() == "first");
+    slot.store(if first { 2 } else { 1 }, Ordering::Relaxed);
+    first
 }
 
 #[cfg(test)]
@@ -121,7 +149,7 @@ pub(super) fn on_clear() {
     });
 }
 
-/// Attempts a same-frame L1 hit for `table`. On `true`, caller treats it as a settled
+/// Attempts an L1 hit for `table`. On `true`, caller treats it as a settled
 /// `table_shared` hit (`HITS` and `FILL_HITS` are incremented by caller).
 #[inline]
 pub(super) fn try_hit(table: u64, frame: u64) -> bool {
@@ -133,20 +161,29 @@ pub(super) fn try_hit(table: u64, frame: u64) -> bool {
     };
     let meaning_gen = super::table_cache::meaning_generation();
     let epochs_ptr = super::table_shared::key_epochs_ptr();
-    let hit = L1.with(|c| {
+    let found = L1.with(|c| {
         let mut t = c.borrow_mut();
         t.sync_clear();
         // SAFETY: `key_epochs_ptr()` points to the static `[AtomicU32; 65536]` array.
-        unsafe { t.map.hit_raw(table, fg << 32, meaning_gen, frame, epochs_ptr) }
+        unsafe { t.map.probe_raw(table, fg << 32, meaning_gen, frame, epochs_ptr) }
     });
-    let Some((len, digest)) = hit else {
-        L1_MISSES.add(1);
-        return false;
+    let (len, digest) = match found {
+        Probe::Hit(len, digest) => (len, digest),
+        // A stale entry never holds again (every generation it is checked against only grows); a later
+        // put of the table takes its place.
+        Probe::Stale => {
+            L1_STALE.add(1);
+            return false;
+        }
+        Probe::Absent => {
+            L1_ABSENT.add(1);
+            return false;
+        }
     };
     // Verify descriptor bytes under `table..table + len * 32` were not written since `put`.
     if super::table_cache::write_gen_for(table, u64::from(len) * 32) != digest {
         L1.with(|c| c.borrow_mut().map.invalidate(table));
-        L1_MISSES.add(1);
+        L1_STALE.add(1);
         return false;
     }
     L1_HITS.add(1);
@@ -193,26 +230,14 @@ pub(super) fn put(table: u64, fill_gen: u64, meaning_gen: u64, frame: u64, len: 
     L1_PUTS.add(1);
 }
 
-/// Invalidates `table` in this thread's L1 cache.
-#[inline]
-pub(super) fn invalidate(table: u64) {
-    if !enabled() {
-        return;
-    }
-    L1.with(|c| {
-        let mut t = c.borrow_mut();
-        t.sync_clear();
-        t.map.invalidate(table);
-    });
-}
-
 pub(super) fn fields(out: &mut Vec<(String, u64)>) {
     if !enabled() {
         return;
     }
     let bytes = L1.with(|c| c.borrow().map.allocated_bytes() as u64);
     out.push(("table_shared.blood_l1_hit".into(), L1_HITS.get()));
-    out.push(("table_shared.blood_l1_miss".into(), L1_MISSES.get()));
+    out.push(("table_shared.blood_l1_absent".into(), L1_ABSENT.get()));
+    out.push(("table_shared.blood_l1_stale".into(), L1_STALE.get()));
     out.push(("table_shared.blood_l1_put".into(), L1_PUTS.get()));
     out.push(("table_shared.blood_l1_bytes_per_thread".into(), bytes));
 }
@@ -277,14 +302,21 @@ mod tests {
         super::super::table_fill::note_count(base, 4);
         assert!(super::super::table_fill::fill_gen_at(base).is_some(), "table_fill must track low aligned base");
 
-        // First lookup misses and stamps; populates L1.
+        // First lookup misses and stamps; nothing is put here for a table seen once.
+        let puts = L1_PUTS.get();
         let miss = match super::super::table_shared::lookup(base, frame) {
             super::super::table_shared::Lookup::Stamp(m) => m,
             super::super::table_shared::Lookup::Done => panic!("first lookup must miss"),
         };
         super::super::table_shared::stamp_miss(base, frame, miss);
+        assert_eq!(L1_PUTS.get(), puts, "a table stamped once is not admitted");
 
-        // Same-frame lookup hits L1 directly!
+        // The second look-up is the shared store's hit and admits it; from the third on L1 answers.
+        assert!(matches!(
+            super::super::table_shared::lookup(base, frame),
+            super::super::table_shared::Lookup::Done
+        ));
+        assert_eq!(L1_PUTS.get(), puts + 1);
         let before = L1_HITS.get();
         assert!(matches!(
             super::super::table_shared::lookup(base, frame),
@@ -320,8 +352,12 @@ mod tests {
         super::super::table_cache::bump_meaning_range(0, u64::MAX);
         assert!(!try_hit(base, frame));
 
-        // Re-put, verify frame advance misses L1.
+        // A table without textures has nothing to touch in a new frame: it holds while its fill is fresh.
         let wg2 = super::super::table_cache::write_gen_for(base, 4 * 32);
+        put(base, (fg << 32) | u64::from(wg2), super::super::table_cache::meaning_generation(), frame, 4, &[]);
+        assert!(try_hit(base, frame + 1));
+
+        // Re-put, verify frame advance misses L1 for a table with a texture.
         let mg2 = super::super::table_cache::meaning_generation();
         put(base, (fg << 32) | u64::from(wg2), mg2, frame, 4, &[t2]);
         assert!(try_hit(base, frame));
@@ -332,6 +368,53 @@ mod tests {
         assert!(try_hit(base, frame));
         super::super::table_store::clear();
         assert!(!try_hit(base, frame));
+    }
+
+    /// The title's ring buffer: tables filled, bound once and never seen again leave no trace here, so a table
+    /// that is reused stays however many of them pass.
+    #[test]
+    fn single_use_tables_are_not_put_and_do_not_push_a_reused_one_out() {
+        let _serial = crate::test_serial::lock();
+        let _g = Guard;
+        super::super::table_shared::test_on(true);
+        super::super::table_store::clear();
+        set_test_enabled(Some(true));
+        const TABLES: u64 = 5_000;
+        let base = 0x7a_a000_0000u64;
+        let len = ((TABLES + 1) * 128) as usize;
+        // SAFETY: anonymous mapping at a unique low aligned address, unmapped at the end of the test.
+        let ptr = unsafe {
+            libc::mmap(
+                base as *mut libc::c_void,
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        assert_eq!(ptr as u64, base);
+        let bind = |k: u64, fill: bool| {
+            let table = base + k * 128;
+            if fill {
+                for i in 0..4 {
+                    crate::descriptor::test_record(table + i * 32, View::Constant(0x100 * (i + 1), 0x40));
+                }
+                super::super::table_fill::note_count(table, 4);
+            }
+            super::super::table_shared::ensure(table);
+        };
+        // The reused table has a page of its own, so no neighbour's fill steps its write generation.
+        let reused = TABLES;
+        bind(reused, true);
+        bind(reused, false);
+        let (puts, hits) = (L1_PUTS.get(), L1_HITS.get());
+        (0..TABLES - 64).for_each(|k| bind(k, true));
+        assert_eq!(L1_PUTS.get(), puts, "no put for {TABLES} tables bound once");
+        bind(reused, false);
+        assert_eq!(L1_HITS.get(), hits + 1, "still here after more tables than the level holds");
+        // SAFETY: the mapping made above.
+        unsafe { libc::munmap(ptr, len) };
     }
 
     #[test]

@@ -32,9 +32,11 @@ pub(super) enum C {
     UnfixedOther,
     HostRecovered,
     TileRevalidated,
+    /// A fixed address whose generation moved, found unmoved without the resolve (`address::revalidate_host`).
+    HostRevalidated,
 }
-pub(in crate::list) const N: usize = 26;
-const NAMES: [&str; N] = ["hit", "unwritten", "fill", "miss_absent", "miss_frame", "miss_key", "readdress", "kind0", "miss_entry", "refused", "kind0_hit", "shared_hit", "frame_refresh", "readdress_unfixed", "heap_hit", "whole_entry", "whole_constant", "whole_placed", "whole_other", "tile_reuse", "tile_proved", "unfixed_tile", "unfixed_missing", "unfixed_other", "host_recovered", "tile_revalidated"];
+pub(in crate::list) const N: usize = 27;
+const NAMES: [&str; N] = ["hit", "unwritten", "fill", "miss_absent", "miss_frame", "miss_key", "readdress", "kind0", "miss_entry", "refused", "kind0_hit", "shared_hit", "frame_refresh", "readdress_unfixed", "heap_hit", "whole_entry", "whole_constant", "whole_placed", "whole_other", "tile_reuse", "tile_proved", "unfixed_tile", "unfixed_missing", "unfixed_other", "host_recovered", "tile_revalidated", "host_revalidated"];
 static TOTALS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 thread_local! {

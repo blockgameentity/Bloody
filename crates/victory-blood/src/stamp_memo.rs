@@ -453,6 +453,18 @@ impl BloodStampMemo {
         false
     }
 
+    /// Sets the generation `dev` was resolved at, if `slot` still holds `key` (one hot line; `cold` untouched).
+    #[inline]
+    pub fn update_gens(&mut self, slot: usize, key: u64, gens: u64) -> bool {
+        if let Some(h) = self.hot.get_mut(slot)
+            && h.key == key
+        {
+            h.gens = gens;
+            return true;
+        }
+        false
+    }
+
     /// Updates `(hot, cold)` at `slot` if it still holds `key`; otherwise inserts.
     #[inline]
     pub fn update_at(&mut self, slot: usize, hot: &StampHot, cold: &StampCold) {

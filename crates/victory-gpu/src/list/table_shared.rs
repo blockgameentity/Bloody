@@ -335,6 +335,8 @@ fn check(e: &mut Entry, table: u64, max: u64, frame: u64) -> Result<(), MissKind
 /// (the meaning log), no texture it used retired, and once a frame what a stamp does per texture (a CPU-rewritten
 /// or dirty image is made again, so the table is stamped again; the rest are touched).
 fn validate(e: &mut Entry, table: u64, frame: u64) -> Result<(), MissKind> {
+    // Read before the log is: an event between the two is looked for again next time, not vouched for.
+    let meaning_gen = super::table_cache::meaning_generation();
     if !super::table_cache::meaning_untouched(table, u64::from(e.len) * 32, e.meaning_gen) {
         return Err(MissKind::Meaning);
     }
@@ -350,7 +352,7 @@ fn validate(e: &mut Entry, table: u64, frame: u64) -> Result<(), MissKind> {
         }
         e.frame = frame;
     }
-    e.meaning_gen = super::table_cache::meaning_generation();
+    e.meaning_gen = meaning_gen;
     Ok(())
 }
 
@@ -539,7 +541,6 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
                     prev = PrevState::Reuse(e.tex);
                 }
                 why.counter().add(1);
-                super::table_shared_blood::invalidate(table);
                 super::table_store::remove(table, home);
             }
         }
@@ -670,7 +671,11 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
     {
         super::table_slots::put(table, hash, d);
     }
-    super::table_shared_blood::put(table, fill_gen, entry.meaning_gen, entry.frame, entry.len, &entry.tex);
+    // Not put in the per-thread level: nearly every table is written once, bound once and never seen again
+    // (`table_shared_blood`), and only the store can tell which is.
+    if super::table_shared_blood::admit_first() {
+        super::table_shared_blood::put(table, fill_gen, entry.meaning_gen, entry.frame, entry.len, &entry.tex);
+    }
     super::table_store::put_with_fill(table, entry, fill_gen);
 }
 

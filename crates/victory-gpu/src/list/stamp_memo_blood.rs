@@ -338,6 +338,21 @@ pub(super) fn update_tile(slot: usize, words: [u32; 2], tile: address::Tile) {
     });
 }
 
+/// The address of `words` is good at generation `gens` (`address::revalidate_host`).
+#[inline]
+pub(super) fn update_gens(slot: usize, words: [u32; 2], gens: u64) {
+    let k = record_key(words[0], words[1]);
+    super::prefetch::invalidate_handoff_key(k);
+    BLOOD_MEMO.with(|cell| {
+        if let Some(table) = cell.borrow_mut().as_mut()
+            && !table.update_gens(slot, k, gens)
+            && let Some((s, _)) = table.find_hot(k)
+        {
+            table.update_gens(s, k, gens);
+        }
+    });
+}
+
 #[inline]
 pub(super) fn prefetch_key(words: [u32; 2]) {
     let k = record_key(words[0], words[1]);
