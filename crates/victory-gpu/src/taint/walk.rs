@@ -31,8 +31,39 @@ pub(super) fn roots_of_params(params: &[(u32, u64)], compute: bool) -> Roots {
             continue;
         }
         let Some(end) = crate::resource::readable_end(addr) else { continue };
+        let max_slots = (end.saturating_sub(addr) / 32).min(16);
+        if enabled()
+            && crate::descriptor::batch_memo::enabled()
+            && crate::descriptor::batch_memo_blood::enabled()
+            && (addr & 3) == 0
+        {
+            // SAFETY: `addr..addr + max_slots * 32` is readable (`readable_end`) and 4-byte aligned.
+            if let Some(any_view) = unsafe {
+                crate::descriptor::batch_memo_blood::taint_walk_table(
+                    addr as *const u32,
+                    max_slots as usize,
+                    &mut out.uav,
+                    &mut out.tables,
+                    &mut out.uav_placed,
+                    &mut out.uav_other,
+                )
+            } {
+                if !any_view
+                    && let Some((_, _, room)) = crate::resource::device_span(addr)
+                {
+                    let span = (addr, room.min(RAW_SPAN));
+                    if super::raw_all() || crate::list::root_kinds::is_uav(compute, slot) {
+                        out.raw.push(span);
+                        out.raw_full.push((addr, room));
+                    } else {
+                        out.raw_inputs.push(span);
+                    }
+                }
+                continue;
+            }
+        }
         let mut words: SmallVec<[[u32; 3]; 16]> = SmallVec::new();
-        for i in 0..(end.saturating_sub(addr) / 32).min(16) {
+        for i in 0..max_slots {
             words.extend(crate::descriptor::record_at(addr + i * 32));
         }
         // A table whose records were walked before (`VICTORY_TABLE_WALK_MEMO`) adds what it added then.

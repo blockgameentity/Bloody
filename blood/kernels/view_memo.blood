@@ -483,6 +483,200 @@ pub fn victory_blood_extra_uavs_walk(
     (hits << 32) | uav_n
 }
 
+/// Fused single-call root-table walk for `taint::walk::roots_of_params` (slots 0..max_slots, max 16).
+/// Scans `table_words` (8 u32s per 32-byte slot) directly, skipping invalid slots (`w0 != VIEW_TAG`),
+/// probing the 16-way SIMD SwissTable in-register with live `frees` validation, and appending
+/// directly to `uav_out`, `tables_out`, and `placed_out` matching `roots_of_params` bit-for-bit.
+///
+/// Writes `[uav_len, tables_len, placed_len, uav_other, any_view, hits]` to `out_stats` and
+/// returns `1` on full hit (or `0` on any miss / stale free / buffer overflow so caller falls back).
+@c_fn("victory_blood_taint_walk_table", signal_safe: true) @overflow(wrap)
+pub fn victory_blood_taint_walk_table(
+    ctrl: [u8],
+    buckets: [ViewBucket],
+    mask: u64,
+    frees: [u32],
+    table_words: [u32],
+    mut uav_out: [UavRange],
+    mut tables_out: [UavRange],
+    mut placed_out: [UavRange],
+    mut out_stats: [u64],
+) -> u32 {
+    let n_slots = table_words.len() / 8
+    let uav_cap = uav_out.len()
+    let tbl_cap = tables_out.len()
+    let pl_cap = placed_out.len()
+    if n_slots > 16
+        || out_stats.len() < 6
+        || mask > 0x0fff_ffff
+        || ctrl.len() < mask + 17
+        || buckets.len() < mask + 1
+        || frees.len() != FREES_LEN
+    {
+        return 0
+    }
+    let empty_vec = std.simd.u8x16.splat(CTRL_EMPTY)
+    let uav_n: u64 = 0
+    let tbl_n: u64 = 0
+    let pl_n: u64 = 0
+    let uav_other: u64 = 0
+    let any_view: u64 = 0
+    let hits: u64 = 0
+    let i: u64 = 0
+    let off: u64 = 0
+    while i < n_slots {
+        let w0 = table_words[off]
+        if w0 == VIEW_TAG {
+            let w1 = table_words[off + 1]
+            let w2 = table_words[off + 2]
+            let kind = w2 >> KIND_SHIFT
+            if kind == KIND_ENTRY {
+                let k = (w1.to_u64() << 32) | w2.to_u64()
+                let cur_frees = frees[(w1 & FREES_MASK).to_u64()]
+                let h = k * FX_K
+                let tag = (h >> 57).to_u8()
+                let tag_vec = std.simd.u8x16.splat(tag)
+                let pos = (h >> 26) & mask
+                let step: u64 = 0
+                let found = false
+                loop {
+                    let g = std.simd.u8x16.load(ctrl, pos)
+                    let mm = std.simd.boolx16.bitmask(g == tag_vec)
+                    while mm != 0 {
+                        let tz = mm.trailing_zeros().to_u64()
+                        let slot = (pos + tz) & mask
+                        if buckets[slot].key == k {
+                            if buckets[slot].frees != cur_frees {
+                                return 0
+                            }
+                            hits += 1
+                            found = true
+                            let meta = buckets[slot].meta
+                            let mtag = meta & 15
+                            if mtag == TAG_NONE {
+                                return 0
+                            }
+                            any_view = 1
+                            if mtag == TAG_UNORDERED {
+                                if (meta & FLAG_B0) != 0 {
+                                    if uav_n >= uav_cap || tbl_n >= tbl_cap { return 0 }
+                                    let r0 = UavRange { addr: buckets[slot].b0_addr, len: buckets[slot].b0_len }
+                                    uav_out[uav_n] = r0
+                                    tables_out[tbl_n] = r0
+                                    uav_n += 1
+                                    tbl_n += 1
+                                } else if buckets[slot].res != 0 {
+                                    uav_other += 1
+                                }
+                                if (meta & FLAG_B1) != 0 {
+                                    if uav_n >= uav_cap || tbl_n >= tbl_cap { return 0 }
+                                    let r1 = UavRange { addr: buckets[slot].b1_addr, len: buckets[slot].b1_len }
+                                    uav_out[uav_n] = r1
+                                    tables_out[tbl_n] = r1
+                                    uav_n += 1
+                                    tbl_n += 1
+                                } else if buckets[slot].counter != 0 {
+                                    uav_other += 1
+                                }
+                            } else if mtag == TAG_SHADER {
+                                if (meta & FLAG_B0) != 0 {
+                                    if tbl_n >= tbl_cap { return 0 }
+                                    tables_out[tbl_n] = UavRange { addr: buckets[slot].b0_addr, len: buckets[slot].b0_len }
+                                    tbl_n += 1
+                                }
+                            } else if mtag == TAG_CONSTANT {
+                                if buckets[slot].b0_addr >= 0x10000 {
+                                    if tbl_n >= tbl_cap { return 0 }
+                                    tables_out[tbl_n] = UavRange { addr: buckets[slot].b0_addr, len: buckets[slot].b0_len }
+                                    tbl_n += 1
+                                }
+                            } else if mtag == TAG_PLACED_UAV_SOME {
+                                if pl_n >= pl_cap { return 0 }
+                                placed_out[pl_n] = UavRange { addr: buckets[slot].b0_addr, len: buckets[slot].b0_len }
+                                pl_n += 1
+                            } else if mtag == TAG_PLACED_UAV_NONE {
+                                uav_other += 1
+                            }
+                            break
+                        }
+                        mm = mm & (mm - 1)
+                    }
+                    if found { break }
+                    if std.simd.boolx16.bitmask(g == empty_vec) != 0 { return 0 }
+                    step += 16
+                    pos = (pos + step) & mask
+                }
+            } else if kind == KIND_CONSTANT {
+                any_view = 1
+                let payload = ((w2 & GENERATIONS).to_u64() << 32) | w1.to_u64()
+                let code = (payload >> CONSTANT_ADDRESS_BITS).to_u32()
+                let size = if (code >> 14) == 0 { code } else { (code & 0x3fff) << 8 }
+                let addr = payload & ((1u64 << CONSTANT_ADDRESS_BITS) - 1)
+                if addr >= 0x10000 {
+                    if tbl_n >= tbl_cap { return 0 }
+                    tables_out[tbl_n] = UavRange { addr: addr, len: size.to_u64() }
+                    tbl_n += 1
+                }
+            } else if kind == KIND_PLACED {
+                let payload = ((w2 & GENERATIONS).to_u64() << 32) | w1.to_u64()
+                let addr = payload & ((1u64 << PLACED_ADDRESS_BITS) - 1)
+                let shape_id = payload >> PLACED_ADDRESS_BITS
+                let k = (shape_id << 32) | (KIND_PLACED.to_u64() << KIND_SHIFT.to_u64())
+                let h = k * FX_K
+                let tag = (h >> 57).to_u8()
+                let tag_vec = std.simd.u8x16.splat(tag)
+                let pos = (h >> 26) & mask
+                let step: u64 = 0
+                let found = false
+                loop {
+                    let g = std.simd.u8x16.load(ctrl, pos)
+                    let mm = std.simd.boolx16.bitmask(g == tag_vec)
+                    while mm != 0 {
+                        let tz = mm.trailing_zeros().to_u64()
+                        let slot = (pos + tz) & mask
+                        if buckets[slot].key == k {
+                            found = true
+                            let m = buckets[slot].meta
+                            if m == TAG_NONE {
+                                return 0
+                            }
+                            any_view = 1
+                            if m == TAG_PLACED_UAV_SOME {
+                                if addr >= 0x10000 {
+                                    if pl_n >= pl_cap { return 0 }
+                                    placed_out[pl_n] = UavRange { addr: addr, len: buckets[slot].b0_len }
+                                    pl_n += 1
+                                } else {
+                                    uav_other += 1
+                                }
+                            } else if m == TAG_PLACED_UAV_NONE {
+                                uav_other += 1
+                            } else if m != TAG_OTHER {
+                                return 0
+                            }
+                            break
+                        }
+                        mm = mm & (mm - 1)
+                    }
+                    if found { break }
+                    if std.simd.boolx16.bitmask(g == empty_vec) != 0 { return 0 }
+                    step += 16
+                    pos = (pos + step) & mask
+                }
+            }
+        }
+        i += 1
+        off += 8
+    }
+    out_stats[0] = uav_n
+    out_stats[1] = tbl_n
+    out_stats[2] = pl_n
+    out_stats[3] = uav_other
+    out_stats[4] = any_view
+    out_stats[5] = hits
+    1
+}
+
 extern service ViewMemoSyms {
     @c_symbol("victory_blood_view_memo_insert")
     fn insert() -> std.ffi.CFn<fn(mut [u8], mut [ViewBucket], u64, ViewBucket) -> u32>
@@ -492,13 +686,16 @@ extern service ViewMemoSyms {
     fn resolve_batch() -> std.ffi.CFn<fn([u8], [ViewBucket], u64, [u32], [u32], mut [ResolvedView]) -> u64>
     @c_symbol("victory_blood_extra_uavs_walk")
     fn extra_uavs() -> std.ffi.CFn<fn([u8], [ViewBucket], u64, [u32], [u32], mut [UavRange]) -> u64>
+    @c_symbol("victory_blood_taint_walk_table")
+    fn taint_walk() -> std.ffi.CFn<fn([u8], [ViewBucket], u64, [u32], [u32], mut [UavRange], mut [UavRange], mut [UavRange], mut [u64]) -> u32>
 }
 
-/// Roots the four `@c_fn(..., signal_safe: true)` symbols in the staticlib.
+/// Roots the five `@c_fn(..., signal_safe: true)` symbols in the staticlib.
 @export("victory_blood_view_memo_anchor")
 pub fn victory_blood_view_memo_anchor() -> u64 needs { ViewMemoSyms } {
     std.ffi.CFn.raw(ViewMemoSyms.insert())
         ^ std.ffi.CFn.raw(ViewMemoSyms.rehash())
         ^ std.ffi.CFn.raw(ViewMemoSyms.resolve_batch())
         ^ std.ffi.CFn.raw(ViewMemoSyms.extra_uavs())
+        ^ std.ffi.CFn.raw(ViewMemoSyms.taint_walk())
 }

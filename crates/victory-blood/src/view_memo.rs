@@ -62,6 +62,17 @@ pub struct UavRange {
     pub len: u64,
 }
 
+/// Summary written by `taint_walk_table` on a full hit.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct TaintWalkStats {
+    pub uav_len: usize,
+    pub tables_len: usize,
+    pub placed_len: usize,
+    pub uav_other: usize,
+    pub any_view: bool,
+    pub hits: u64,
+}
+
 const _: () = assert!(std::mem::size_of::<ViewBucket>() == 64);
 const _: () = assert!(std::mem::size_of::<ResolvedView>() == 56);
 const _: () = assert!(std::mem::size_of::<UavRange>() == 16);
@@ -118,6 +129,27 @@ unsafe extern "C" {
         uav_out: *mut UavRange,
         uav_out_len: usize,
     ) -> u64;
+
+    #[allow(clippy::too_many_arguments)]
+    fn victory_blood_taint_walk_table(
+        ctrl: *const u8,
+        ctrl_len: usize,
+        buckets: *const ViewBucket,
+        buckets_len: usize,
+        mask: u64,
+        frees: *const u32,
+        frees_len: usize,
+        table_words: *const u32,
+        table_words_len: usize,
+        uav_out: *mut UavRange,
+        uav_out_len: usize,
+        tables_out: *mut UavRange,
+        tables_out_len: usize,
+        placed_out: *mut UavRange,
+        placed_out_len: usize,
+        out_stats: *mut u64,
+        out_stats_len: usize,
+    ) -> u32;
 }
 
 /// Key for a kind-0 descriptor entry `(w1, w2)`.
@@ -335,6 +367,91 @@ impl BloodViewMemo {
             std::slice::from_raw_parts_mut(uav_out.as_mut_ptr().cast::<MaybeUninit<UavRange>>(), uav_out.len())
         };
         unsafe { self.extra_uavs_walk_uninit(frees_ptr, table_words_ptr, n_slots, out_uninit) }
+    }
+
+    /// Fused root-table walk (slots `0..n_slots`, max 16) for `taint::walk::roots_of_params`.
+    /// On `Some(stats)`, `uav_out[..stats.uav_len]`, `tables_out[..stats.tables_len]`, and
+    /// `placed_out[..stats.placed_len]` are initialized.
+    ///
+    /// # Safety
+    /// - `frees_ptr` must point to at least [`FREES_LEN`] live `u32` elements.
+    /// - `table_words_ptr` must be 4-byte aligned and readable for `n_slots * 8` `u32`s.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn taint_walk_table_uninit(
+        &self,
+        frees_ptr: *const u32,
+        table_words_ptr: *const u32,
+        n_slots: usize,
+        uav_out: &mut [MaybeUninit<UavRange>],
+        tables_out: &mut [MaybeUninit<UavRange>],
+        placed_out: &mut [MaybeUninit<UavRange>],
+    ) -> Option<TaintWalkStats> {
+        if n_slots > 16 {
+            return None;
+        }
+        let mut raw_stats = [0u64; 6];
+        // SAFETY: caller upholds pointer readability and alignment for `frees_ptr` and `table_words_ptr`.
+        let ok = unsafe {
+            victory_blood_taint_walk_table(
+                self.ctrl.as_ptr(),
+                self.ctrl.len(),
+                self.buckets.as_ptr(),
+                self.buckets.len(),
+                self.mask,
+                frees_ptr,
+                FREES_LEN,
+                table_words_ptr,
+                n_slots * 8,
+                uav_out.as_mut_ptr().cast::<UavRange>(),
+                uav_out.len(),
+                tables_out.as_mut_ptr().cast::<UavRange>(),
+                tables_out.len(),
+                placed_out.as_mut_ptr().cast::<UavRange>(),
+                placed_out.len(),
+                raw_stats.as_mut_ptr(),
+                raw_stats.len(),
+            )
+        };
+        if ok != 1 {
+            return None;
+        }
+        Some(TaintWalkStats {
+            uav_len: raw_stats[0] as usize,
+            tables_len: raw_stats[1] as usize,
+            placed_len: raw_stats[2] as usize,
+            uav_other: raw_stats[3] as usize,
+            any_view: raw_stats[4] != 0,
+            hits: raw_stats[5],
+        })
+    }
+
+    /// Safe-output wrapper over [`Self::taint_walk_table_uninit`].
+    ///
+    /// # Safety
+    /// - `frees_ptr` must point to at least [`FREES_LEN`] live `u32` elements.
+    /// - `table_words_ptr` must be 4-byte aligned and readable for `n_slots * 8` `u32`s.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn taint_walk_table(
+        &self,
+        frees_ptr: *const u32,
+        table_words_ptr: *const u32,
+        n_slots: usize,
+        uav_out: &mut [UavRange],
+        tables_out: &mut [UavRange],
+        placed_out: &mut [UavRange],
+    ) -> Option<TaintWalkStats> {
+        let uav_u = unsafe {
+            std::slice::from_raw_parts_mut(uav_out.as_mut_ptr().cast::<MaybeUninit<UavRange>>(), uav_out.len())
+        };
+        let tbl_u = unsafe {
+            std::slice::from_raw_parts_mut(tables_out.as_mut_ptr().cast::<MaybeUninit<UavRange>>(), tables_out.len())
+        };
+        let pl_u = unsafe {
+            std::slice::from_raw_parts_mut(placed_out.as_mut_ptr().cast::<MaybeUninit<UavRange>>(), placed_out.len())
+        };
+        unsafe { self.taint_walk_table_uninit(frees_ptr, table_words_ptr, n_slots, uav_u, tbl_u, pl_u) }
     }
 }
 
@@ -599,5 +716,178 @@ mod tests {
             let el = t0.elapsed();
             eprintln!("extra_uavs_walk {label}: {:.1} ns/call (acc={acc})", el.as_nanos() as f64 / iters as f64);
         }
+    }
+
+    #[test]
+    fn taint_walk_table_covers_all_variants_stale_frees_empty_and_partial_miss() {
+        let mut frees = vec![0u32; FREES_LEN];
+        frees[1] = 2;
+        let mut memo = BloodViewMemo::new(6, 10);
+        // Unordered with b0 + b1
+        memo.insert(&ViewBucket {
+            key: entry_key(1, 1),
+            res: 100,
+            counter: 200,
+            b0_addr: 0x1000_0000,
+            b0_len: 0x100,
+            b1_addr: 0x2000_0000,
+            b1_len: 0x40,
+            frees: 2,
+            meta: TAG_UNORDERED | FLAG_B0 | FLAG_B1,
+        });
+        // Unordered with missing buffers (both res and counter non-zero -> uav_other += 2)
+        memo.insert(&ViewBucket {
+            key: entry_key(2, 1),
+            res: 300,
+            counter: 400,
+            frees: 0,
+            meta: TAG_UNORDERED,
+            ..Default::default()
+        });
+        // Unordered with res=0, counter=0 (no push, no uav_other)
+        memo.insert(&ViewBucket {
+            key: entry_key(3, 1),
+            frees: 0,
+            meta: TAG_UNORDERED,
+            ..Default::default()
+        });
+        // Shader with buffer and without buffer
+        memo.insert(&ViewBucket {
+            key: entry_key(4, 1),
+            res: 500,
+            b0_addr: 0x3000_0000,
+            b0_len: 0x200,
+            frees: 0,
+            meta: TAG_SHADER | FLAG_B0,
+            ..Default::default()
+        });
+        memo.insert(&ViewBucket {
+            key: entry_key(5, 1),
+            res: 600,
+            frees: 0,
+            meta: TAG_SHADER,
+            ..Default::default()
+        });
+        // Entry-kind Constant (above and below 0x10000) and Other
+        memo.insert(&ViewBucket {
+            key: entry_key(6, 1),
+            b0_addr: 0x4000_0000,
+            b0_len: 0x80,
+            frees: 0,
+            meta: TAG_CONSTANT,
+            ..Default::default()
+        });
+        memo.insert(&ViewBucket {
+            key: entry_key(7, 1),
+            b0_addr: 0x2000,
+            b0_len: 0x80,
+            frees: 0,
+            meta: TAG_CONSTANT,
+            ..Default::default()
+        });
+        memo.insert(&ViewBucket {
+            key: entry_key(8, 1),
+            frees: 0,
+            meta: TAG_OTHER,
+            ..Default::default()
+        });
+        // Placed shapes: UAV some, UAV none, Other
+        memo.insert(&ViewBucket {
+            key: placed_shape_key(5),
+            b0_len: 0x800,
+            meta: TAG_PLACED_UAV_SOME,
+            ..Default::default()
+        });
+        memo.insert(&ViewBucket {
+            key: placed_shape_key(6),
+            meta: TAG_PLACED_UAV_NONE,
+            ..Default::default()
+        });
+        memo.insert(&ViewBucket {
+            key: placed_shape_key(7),
+            meta: TAG_OTHER,
+            ..Default::default()
+        });
+
+        let mut table = vec![0u32; 16 * 8];
+        let set_slot = |t: &mut [u32], slot: usize, w: [u32; 3]| {
+            t[slot * 8] = w[0];
+            t[slot * 8 + 1] = w[1];
+            t[slot * 8 + 2] = w[2];
+        };
+        set_slot(&mut table, 0, [VIEW_TAG, 1, 1]);
+        set_slot(&mut table, 1, [VIEW_TAG, 2, 1]);
+        set_slot(&mut table, 2, [VIEW_TAG, 3, 1]);
+        set_slot(&mut table, 3, [VIEW_TAG, 4, 1]);
+        set_slot(&mut table, 4, [VIEW_TAG, 5, 1]);
+        set_slot(&mut table, 5, [VIEW_TAG, 6, 1]);
+        set_slot(&mut table, 6, [VIEW_TAG, 7, 1]);
+        set_slot(&mut table, 7, [VIEW_TAG, 8, 1]);
+        set_slot(&mut table, 8, constant_record(0x9000_0000, 128));
+        set_slot(&mut table, 9, constant_record(0x4000, 128));
+        set_slot(&mut table, 10, placed_record(5, 0x5000_0000));
+        set_slot(&mut table, 11, placed_record(5, 0x8000));
+        set_slot(&mut table, 12, placed_record(6, 0x5000_0000));
+        set_slot(&mut table, 13, placed_record(7, 0x5000_0000));
+        set_slot(&mut table, 14, [0xdead_beef, 1, 2]); // non-tag skipped (NOT stop!)
+        set_slot(&mut table, 15, [VIEW_TAG, 1, 1]); // still visited after foreign slot
+
+        let mut uav = [UavRange::default(); 32];
+        let mut tbl = [UavRange::default(); 32];
+        let mut pl = [UavRange::default(); 16];
+        let st = unsafe { memo.taint_walk_table(frees.as_ptr(), table.as_ptr(), 16, &mut uav, &mut tbl, &mut pl) }
+            .expect("full hit");
+        assert!(st.any_view);
+        assert_eq!(st.hits, 9);
+        assert_eq!(st.uav_other, 4); // 2 (slot 1) + 1 (slot 11) + 1 (slot 12)
+        assert_eq!(
+            &uav[..st.uav_len],
+            &[
+                UavRange { addr: 0x1000_0000, len: 0x100 },
+                UavRange { addr: 0x2000_0000, len: 0x40 },
+                UavRange { addr: 0x1000_0000, len: 0x100 },
+                UavRange { addr: 0x2000_0000, len: 0x40 },
+            ]
+        );
+        assert_eq!(
+            &tbl[..st.tables_len],
+            &[
+                UavRange { addr: 0x1000_0000, len: 0x100 },
+                UavRange { addr: 0x2000_0000, len: 0x40 },
+                UavRange { addr: 0x3000_0000, len: 0x200 },
+                UavRange { addr: 0x4000_0000, len: 0x80 },
+                UavRange { addr: 0x9000_0000, len: 128 },
+                UavRange { addr: 0x1000_0000, len: 0x100 },
+                UavRange { addr: 0x2000_0000, len: 0x40 },
+            ]
+        );
+        assert_eq!(&pl[..st.placed_len], &[UavRange { addr: 0x5000_0000, len: 0x800 }]);
+
+        // Empty / non-table returns Some with any_view=false.
+        let empty_tbl = [0u32; 16 * 8];
+        let st_empty = unsafe { memo.taint_walk_table(frees.as_ptr(), empty_tbl.as_ptr(), 16, &mut uav, &mut tbl, &mut pl) }.unwrap();
+        assert!(!st_empty.any_view);
+        assert_eq!((st_empty.uav_len, st_empty.tables_len, st_empty.placed_len, st_empty.uav_other), (0, 0, 0, 0));
+
+        // Invalid kind=3 record does not set any_view.
+        let mut kind3 = [0u32; 8];
+        kind3[0] = VIEW_TAG;
+        kind3[2] = 3 << KIND_SHIFT;
+        let st_k3 = unsafe { memo.taint_walk_table(frees.as_ptr(), kind3.as_ptr(), 1, &mut uav, &mut tbl, &mut pl) }.unwrap();
+        assert!(!st_k3.any_view);
+
+        // Stale frees forces fallback (None).
+        frees[1] = 3;
+        assert!(unsafe { memo.taint_walk_table(frees.as_ptr(), table.as_ptr(), 16, &mut uav, &mut tbl, &mut pl) }.is_none());
+        frees[1] = 2;
+
+        // Partial miss on placed shape forces fallback.
+        set_slot(&mut table, 13, placed_record(99, 0x5000_0000));
+        assert!(unsafe { memo.taint_walk_table(frees.as_ptr(), table.as_ptr(), 16, &mut uav, &mut tbl, &mut pl) }.is_none());
+        set_slot(&mut table, 13, placed_record(7, 0x5000_0000));
+
+        // Too-small output buffer forces fallback.
+        let mut tiny_uav = [UavRange::default(); 2];
+        assert!(unsafe { memo.taint_walk_table(frees.as_ptr(), table.as_ptr(), 16, &mut tiny_uav, &mut tbl, &mut pl) }.is_none());
     }
 }

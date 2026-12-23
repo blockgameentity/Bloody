@@ -23,9 +23,28 @@ use super::*;
 
 const FLUSH_BATCH: u64 = 256;
 
+#[cfg(test)]
+static TEST_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+pub(crate) fn set_test_enabled(on: Option<bool>) {
+    let v = match on {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    };
+    TEST_MODE.store(v, Ordering::SeqCst);
+}
+
 /// `VICTORY_BLOOD_VIEW_MEMO=1` (default off).
 #[inline]
 pub(crate) fn enabled() -> bool {
+    #[cfg(test)]
+    match TEST_MODE.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BLOOD_VIEW_MEMO").is_some_and(|v| v == "1"))
 }
@@ -259,6 +278,70 @@ pub(crate) fn resolve_records(
     });
     // SAFETY: `written` elements at `dst_ptr..dst_ptr + written` were initialized above.
     unsafe { out.set_len(written) };
+}
+
+/// Fused single-call root-table walk for `taint::walk::roots_of_params` (slots `0..n_slots`, max 16).
+/// Returns `Some(any_view)` on a full hit after appending into the caller's vectors, or `None`
+/// on any miss / stale free / overflow so the caller falls back cleanly without mutating outputs.
+///
+/// # Safety
+/// `table_ptr` must be 4-byte aligned and readable for `n_slots * 32` bytes.
+#[inline]
+pub(crate) unsafe fn taint_walk_table(
+    table_ptr: *const u32,
+    n_slots: usize,
+    uav_out: &mut Vec<(u64, u64)>,
+    tables_out: &mut Vec<(u64, u64)>,
+    placed_out: &mut Vec<(u64, u64)>,
+    uav_other: &mut usize,
+) -> Option<bool> {
+    if n_slots > 16 {
+        return None;
+    }
+    let frees_ptr = FREES.as_ptr().cast::<u32>();
+    MEMO.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let mut uav_buf: [MaybeUninit<UavRange>; 32] = [const { MaybeUninit::uninit() }; 32];
+        let mut tbl_buf: [MaybeUninit<UavRange>; 32] = [const { MaybeUninit::uninit() }; 32];
+        let mut pl_buf: [MaybeUninit<UavRange>; 16] = [const { MaybeUninit::uninit() }; 16];
+        // SAFETY: caller guarantees `table_ptr` readability and alignment; `FREES` is static.
+        let stats = unsafe {
+            st.memo.taint_walk_table_uninit(
+                frees_ptr,
+                table_ptr,
+                n_slots,
+                &mut uav_buf,
+                &mut tbl_buf,
+                &mut pl_buf,
+            )
+        }?;
+        if stats.hits != 0 {
+            st.note_hits(stats.hits);
+        }
+        if stats.uav_len != 0 {
+            uav_out.extend(uav_buf[..stats.uav_len].iter().map(|r| {
+                // SAFETY: Blood initialized `uav_buf[..stats.uav_len]` on full hit.
+                let r = unsafe { r.assume_init_ref() };
+                (r.addr, r.len)
+            }));
+        }
+        if stats.tables_len != 0 {
+            tables_out.extend(tbl_buf[..stats.tables_len].iter().map(|r| {
+                // SAFETY: Blood initialized `tbl_buf[..stats.tables_len]` on full hit.
+                let r = unsafe { r.assume_init_ref() };
+                (r.addr, r.len)
+            }));
+        }
+        if stats.placed_len != 0 {
+            placed_out.extend(pl_buf[..stats.placed_len].iter().map(|r| {
+                // SAFETY: Blood initialized `pl_buf[..stats.placed_len]` on full hit.
+                let r = unsafe { r.assume_init_ref() };
+                (r.addr, r.len)
+            }));
+        }
+        *uav_other += stats.uav_other;
+        Some(stats.any_view)
+    })
 }
 
 /// Fused single-call extra-slot UAV scan for `taint::walk::extra_compute_uavs_params`.

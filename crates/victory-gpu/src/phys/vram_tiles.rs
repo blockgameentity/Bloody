@@ -574,6 +574,10 @@ pub(crate) fn owns(start: u64, len: u64) -> bool { LIVE.load(Relaxed) != 0 && PU
 /// Tests and benches: pretend tiles are live, so `owns` reads the (empty) published map as a run does.
 #[cfg(test)]
 pub(crate) fn test_set_live(n: u64) { LIVE.store(n, Relaxed); }
+#[cfg(test)]
+pub(crate) fn test_begin_publish() { stamp::begin_publish(); }
+#[cfg(test)]
+pub(crate) fn test_end_publish() { stamp::end_publish(); }
 
 pub(crate) fn readable_cap(address: u64, end: Option<u64>) -> Option<u64> {
     let end = end?;

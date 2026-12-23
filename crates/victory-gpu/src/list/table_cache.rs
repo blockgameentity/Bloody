@@ -384,6 +384,7 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
             .map_or(max_slots, |p| p as u64),
     );
     let prefetch = super::stamp_memo::prefetch::enabled() && reach.get() > 2;
+    let blood_on = super::stamp_memo::blood::enabled();
     let ahead = super::stamp_memo::prefetch::AHEAD as u64;
     let mut witness = super::stamp_witness::Scan::begin();
     witness.note_fill(table_host);
@@ -424,7 +425,9 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
     };
     let memo = |(w, digest)| {
         if !witness.on() {
-            super::stamp_memo::prefetch::deps(w);
+            if !blood_on {
+                super::stamp_memo::prefetch::deps(w);
+            }
         } else if !witness.stage_b(digest) {
             super::stamp_memo::prefetch::sets(w);
             return Some(w);
@@ -445,7 +448,9 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
         if prefetch {
             let at = i as usize % DIST;
             hints[at] = if i + ahead < max_slots { start(i + ahead) } else { None };
-            if let Some(w) = next_deps {
+            if let Some(w) = next_deps
+                && !blood_on
+            {
                 super::stamp_memo::prefetch::deps(w);
             }
             next_deps = hints[(at + DIST / 2) % DIST].and_then(memo);
