@@ -6,7 +6,11 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-static LAST_UAV: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// A line of its own for each: every recording thread reads one at each root set.
+#[repr(align(64))]
+struct Line(AtomicU64);
+
+static LAST_UAV: [Line; 2] = [Line(AtomicU64::new(0)), Line(AtomicU64::new(0))];
 
 /// `slot` of the graphics or compute bind point was set; `uav` when as a root UAV.
 pub(crate) fn note(compute: bool, slot: u32, uav: bool) {
@@ -14,7 +18,7 @@ pub(crate) fn note(compute: bool, slot: u32, uav: bool) {
         return;
     }
     let bit = 1u64 << slot;
-    let w = &LAST_UAV[usize::from(compute)];
+    let w = &LAST_UAV[usize::from(compute)].0;
     // A load first: the word is one line every recording thread shares, and almost every set leaves its bit as it is.
     let now = w.load(Relaxed) & bit != 0;
     if uav && !now {
@@ -26,7 +30,7 @@ pub(crate) fn note(compute: bool, slot: u32, uav: bool) {
 
 /// Whether `slot` was last set as a root UAV.
 pub(crate) fn is_uav(compute: bool, slot: u32) -> bool {
-    slot < 64 && LAST_UAV[usize::from(compute)].load(Relaxed) & (1u64 << slot) != 0
+    slot < 64 && LAST_UAV[usize::from(compute)].0.load(Relaxed) & (1u64 << slot) != 0
 }
 
 #[cfg(test)]

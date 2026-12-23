@@ -11,6 +11,9 @@ use std::time::Instant;
 
 use parking_lot::Mutex;
 
+#[path = "indirect_stats_sample.rs"]
+mod sample;
+
 const WINDOW_MS: u64 = 10_000;
 const WINDOW_SECS: u64 = WINDOW_MS / 1000;
 const CLOCK_STRIDE: u32 = 512;
@@ -105,6 +108,8 @@ pub(crate) fn enabled() -> bool {
 
 fn fields(out: &mut Vec<(String, u64)>) {
     const NAMES: [&str; KINDS] = ["mesh", "indexed", "dispatch", "draw"];
+    // `nonzero` and `unread` are estimates from one call in this many (`sample`).
+    out.push(("indirect.sampled_every".into(), u64::from(sample::every())));
     for (i, name) in NAMES.iter().enumerate() {
         out.push((
             format!("indirect.{name}.calls"),
@@ -122,6 +127,17 @@ fn fields(out: &mut Vec<(String, u64)>) {
     }
 }
 
+#[inline]
+fn bucket_of(kind: u32) -> Option<usize> {
+    Some(match kind {
+        10 => KIND_MESH,
+        1 => KIND_INDEXED,
+        2 | 105 => KIND_DISPATCH,
+        0 => KIND_DRAW,
+        _ => return None,
+    })
+}
+
 /// Maps `execute_indirect` signature `kind` and argument words into
 /// `(bucket_index, args_are_non_zero)`.
 pub(crate) fn classify_args(
@@ -129,13 +145,7 @@ pub(crate) fn classify_args(
     words: &[u32],
     count_word: Option<u32>,
 ) -> Option<(usize, bool)> {
-    let bucket = match kind {
-        10 => KIND_MESH,
-        1 => KIND_INDEXED,
-        2 | 105 => KIND_DISPATCH,
-        0 => KIND_DRAW,
-        _ => return None,
-    };
+    let bucket = bucket_of(kind)?;
     if count_word == Some(0) {
         return Some((bucket, false));
     }
@@ -229,7 +239,7 @@ thread_local! {
 
 /// Returns quiescent `(tiles_gen, shadow_seq, maps_gen, holes_gen)` when readable-span caching is sound.
 #[inline]
-fn readable_gens_quiescent() -> Option<(u64, u64, u64, u64)> {
+pub(super) fn readable_gens_quiescent() -> Option<(u64, u64, u64, u64)> {
     let tiles = crate::phys::vram_tiles::generation();
     if tiles & 1 != 0 {
         return None;
@@ -479,16 +489,14 @@ thread_local! {
     static PENDING: Pending = const { Pending::new() };
 }
 
-fn batch(bucket: usize, nonzero: bool, unread: bool) {
+/// One call, and the non-zero and unread calls its reading stands for.
+#[inline]
+fn batch(bucket: usize, nonzero: u32, unread: u32) {
     PENDING.with(|p| {
         let r = &p.rows[bucket];
         r[0].set(r[0].get() + 1);
-        if nonzero {
-            r[1].set(r[1].get() + 1);
-        }
-        if unread {
-            r[2].set(r[2].get() + 1);
-        }
+        r[1].set(r[1].get() + nonzero);
+        r[2].set(r[2].get() + unread);
         let n = p.n.get() + 1;
         if n >= BATCH {
             p.flush();
@@ -509,15 +517,22 @@ pub(crate) fn note(kind: u32, address: u64, counter: Option<u64>) {
     if !enabled() {
         return;
     }
-    let (count_word, words, read) = read_args(kind, address, counter);
-    let Some((bucket, nonzero)) = classify_args(kind, &words, count_word) else {
+    let Some(bucket) = bucket_of(kind) else {
         return;
     };
-    crate::indirect_audit::note_indirect(kind, address, count_word, words, nonzero, !read);
+    let (nonzero, unread) = match sample::due(bucket) {
+        Some(stands_for) => {
+            let (count_word, words, read) = read_args(kind, address, counter);
+            let nonzero = classify_args(kind, &words, count_word).is_some_and(|(_, n)| n);
+            crate::indirect_audit::note_indirect(kind, address, count_word, words, nonzero, !read);
+            (if nonzero { stands_for } else { 0 }, if read { 0 } else { stands_for })
+        }
+        None => (0, 0),
+    };
     if batching() {
-        batch(bucket, nonzero, !read);
+        batch(bucket, nonzero, unread);
     } else {
-        add(bucket, 1, u64::from(nonzero), u64::from(!read));
+        add(bucket, 1, u64::from(nonzero), u64::from(unread));
     }
     let frame = crate::frame::current();
     let poll = CLOCK_GATE.with(|gate| {

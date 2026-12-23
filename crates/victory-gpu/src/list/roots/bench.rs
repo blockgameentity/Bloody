@@ -202,3 +202,14 @@ fn bench_root_constants_threads() {
         println!("set_constants_for, {threads} thread(s): {:.0} ns/call", worst.as_nanos() as f64 / f64::from(CALLS));
     }
 }
+
+/// The calling bench thread stays on performance core `t` of this machine's hybrid CPU (two hardware threads each, first in the
+/// numbering): an efficiency core runs the same code 1.4-1.9 times as long, and which one a thread gets changes from run to run.
+pub(in crate::list) fn pin(t: usize) {
+    // SAFETY: a zeroed set is an empty one, and the call only reads it.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET((t * 2) % 16, &mut set);
+        libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &raw const set);
+    }
+}

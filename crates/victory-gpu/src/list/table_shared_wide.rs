@@ -1,0 +1,229 @@
+//! Per-thread level for the root tables the Blood level (`table_shared_blood`) cannot take (default on;
+//! `VICTORY_TABLE_SHARED_WIDE=0` = the shared store every time): those the title's fill hook does not tell of, and those with
+//! more than four textures.
+//!
+//! These are the tables that really are bound again and again. Of the 731k `table_shared.hit` of w239-vis, 611k were tables
+//! without a fill generation, for which the Blood level (checked against that generation) was never even asked, and 111k had more
+//! textures than its entry holds. 9k were left for it, hence its handful of hits against millions of look-ups (nearly all the
+//! others are ring-buffer tables, filled once and bound once). 693k of the hits came from the store's overflow maps: a map lock, a
+//! copy of the entry with its textures (on the heap over 16), then how far the table is readable, its bytes' hash and every
+//! texture's retire count.
+//!
+//! A hit here makes every check the shared store's hit makes (`table_shared::check`, `check_fast`), on an entry of this thread, no
+//! lock and no copy:
+//! - a table with a fill generation: that and its write generation. Any other:
+//!   - the bytes, by the same Blood AVX2 hash (`hash_avx2_lite`);
+//!   - how far the table is readable: only asked again when one of the generations behind that answer moved;
+//! - the meaning log;
+//! - the textures' retire counts: only read again when any texture was retired since;
+//! - once a frame, whether a texture is CPU-rewritten or dirty, and the residency touch. The first thread to do it for a table
+//!   leaves a word for the others ([`CHECKED`]), as the shared entry's frame does.
+//!
+//! Only a table the shared store answered is put here, so a table bound once leaves no trace.
+
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::{Entry, Tex};
+use crate::sharded::Sharded;
+
+/// Sets of two entries. A frame repeats a few dozen such tables.
+const SETS: usize = 128;
+const WAYS: usize = 2;
+
+static HITS: Sharded = Sharded::new();
+static STALE: Sharded = Sharded::new();
+static PUTS: Sharded = Sharded::new();
+
+/// Per table (hashed): the mix of the table, its bytes and the frame its textures were last looked at and touched in.
+static CHECKED: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+pub(super) fn enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("VICTORY_TABLE_SHARED_WIDE").is_none_or(|v| v != "0"));
+    *ON
+}
+
+type Gens = (u64, u64, u64, u64);
+
+struct Wide {
+    /// `0` = the fill hook knows nothing of the table: its bytes are hashed.
+    fill_gen: u64,
+    hash: u64,
+    len: u16,
+    max: u16,
+    volatile: bool,
+    meaning_gen: u64,
+    /// `KEYS_GEN` before the textures' retire counts were last found unchanged; `u64::MAX` = not looked at here yet.
+    keys_gen: u64,
+    /// The generations `max` was read under.
+    readable: Option<Gens>,
+    frame: u64,
+    tex: Vec<Tex>,
+}
+
+struct Level {
+    /// The table of each entry, apart from the entries: a look-up of a table that is not here reads one line.
+    tags: [u64; SETS * WAYS],
+    entries: Vec<Wide>,
+}
+
+thread_local! {
+    static LEVEL: RefCell<Option<Box<Level>>> = const { RefCell::new(None) };
+}
+
+#[inline]
+fn mix(table: u64) -> u64 {
+    (table >> 5).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+#[inline]
+fn set_of(table: u64) -> usize {
+    (mix(table) >> 57) as usize * WAYS
+}
+
+/// Whether `table` still holds the stamp this thread remembers.
+#[inline]
+pub(super) fn try_hit(table: u64, frame: u64) -> bool {
+    if !enabled() {
+        return false;
+    }
+    LEVEL.with(|level| {
+        let mut level = level.borrow_mut();
+        let Some(level) = level.as_deref_mut() else {
+            return false;
+        };
+        let set = set_of(table);
+        let Some(at) = (set..set + WAYS).find(|&i| level.tags[i] == table) else {
+            return false;
+        };
+        if holds(&mut level.entries[at], table, frame) {
+            HITS.add(1);
+            // The other entry of the set is the one a put replaces.
+            if at != set {
+                level.tags.swap(set, at);
+                level.entries.swap(set, at);
+            }
+            return true;
+        }
+        STALE.add(1);
+        level.tags[at] = 0;
+        false
+    })
+}
+
+fn holds(e: &mut Wide, table: u64, frame: u64) -> bool {
+    let same = if e.fill_gen != 0 {
+        super::current_fill_gen(table, u64::from(e.len)) == e.fill_gen
+    } else {
+        same_bytes(e, table)
+    };
+    same && unmoved(e, table, frame)
+}
+
+fn same_bytes(e: &mut Wide, table: u64) -> bool {
+    let gens = crate::list::indirect_stats::readable_gens_quiescent();
+    if gens.is_none() || gens != e.readable {
+        if crate::list::table_cache::max_slots_at(table) != Some(u64::from(e.max)) {
+            return false;
+        }
+        e.readable = gens.filter(|_| crate::list::indirect_stats::readable_gens_quiescent() == gens);
+    }
+    super::content_hash(table, u64::from(e.len)) == e.hash
+}
+
+/// What neither the bytes nor the fill generation show (`table_shared::validate`).
+fn unmoved(e: &mut Wide, table: u64, frame: u64) -> bool {
+    // Both generations are read before what they stand for, so an event in between is looked for again next time.
+    let meaning_gen = crate::list::table_cache::meaning_generation();
+    if meaning_gen != e.meaning_gen && !crate::list::table_cache::meaning_untouched(table, u64::from(e.len) * 32, e.meaning_gen) {
+        return false;
+    }
+    let keys_gen = super::keys_generation();
+    if keys_gen != e.keys_gen && e.tex.iter().any(|t| super::key_epoch(t.key) != t.epoch) {
+        return false;
+    }
+    if e.frame != frame {
+        // (Never vouched for by another thread: a CPU-rewritten image is stamped again every frame.)
+        if e.volatile {
+            return false;
+        }
+        let checked = &CHECKED[(mix(table) >> 40) as usize % CHECKED.len()];
+        let word = (mix(table) ^ e.hash ^ e.fill_gen).rotate_left(23).wrapping_add(frame).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        if checked.load(Ordering::Acquire) != word {
+            if e.tex.iter().any(|t| crate::target::is_dirty(t.key)) {
+                return false;
+            }
+            for t in &e.tex {
+                crate::target::touch(t.key);
+            }
+            checked.store(word, Ordering::Release);
+        }
+        e.frame = frame;
+    }
+    e.meaning_gen = meaning_gen;
+    e.keys_gen = keys_gen;
+    true
+}
+
+/// Keeps `e`, which the shared store just answered `table` with (its checks passed in `e.frame`).
+pub(super) fn put(table: u64, e: &Entry, fill_gen: u64) {
+    // `hash == 0`: an entry whose bytes were not hashed.
+    if !enabled() || (fill_gen == 0 && e.hash == 0) || e.len == 0 {
+        return;
+    }
+    LEVEL.with(|level| {
+        let mut level = level.borrow_mut();
+        let level = level.get_or_insert_with(|| {
+            let blank = || Wide {
+                fill_gen: 0, hash: 0, len: 0, max: 0, volatile: false, meaning_gen: 0, keys_gen: 0, readable: None, frame: 0,
+                tex: Vec::new(),
+            };
+            Box::new(Level { tags: [0; SETS * WAYS], entries: std::iter::repeat_with(blank).take(SETS * WAYS).collect() })
+        });
+        let set = set_of(table);
+        let at = (set..set + WAYS)
+            .find(|&i| level.tags[i] == table)
+            .or_else(|| (set..set + WAYS).find(|&i| level.tags[i] == 0))
+            .unwrap_or(set + WAYS - 1);
+        level.tags[at] = table;
+        let w = &mut level.entries[at];
+        (w.fill_gen, w.hash, w.len, w.max, w.meaning_gen, w.frame) = (fill_gen, e.hash, e.len, e.max, e.meaning_gen, e.frame);
+        w.volatile = e.tex.iter().any(|t| t.volatile);
+        // Neither was read before the store's checks: the first hit makes them itself.
+        (w.keys_gen, w.readable) = (u64::MAX, None);
+        w.tex.clear();
+        w.tex.extend_from_slice(&e.tex);
+    });
+    PUTS.add(1);
+}
+
+pub(super) fn fields(out: &mut Vec<(String, u64)>) {
+    for (name, v) in [("hit", &HITS), ("stale", &STALE), ("put", &PUTS)] {
+        out.push((format!("table_shared.wide_{name}"), v.get()));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn counts() -> (u64, u64, u64) {
+    (HITS.get(), STALE.get(), PUTS.get())
+}
+
+#[cfg(test)]
+pub(super) fn clear_here() {
+    LEVEL.with(|l| *l.borrow_mut() = None);
+}
+
+#[cfg(test)]
+#[path = "table_shared_wide_tests.rs"]
+mod tests;

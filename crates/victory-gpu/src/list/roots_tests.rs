@@ -389,7 +389,7 @@ fn cached_publish_observes_cross_thread_mutation_and_reset() {
     let list = id as crate::object::This;
     clear_list(list);
     set_constants_for(list, false, 0, 0, &[7]);
-    ensure_published(list, false);
+    flush_if_dirty(list, false);
     assert!(cached(id, 0, false).is_some());
     std::thread::spawn(move || {
         set_constants_for(id as crate::object::This, false, 0, 0, &[8]);
@@ -408,7 +408,7 @@ fn cached_publish_does_not_skip_owed_tables_at_dispatch() {
     let list = id as crate::object::This;
     clear_list(list);
     set_constants_for(list, true, 0, 0, &[7]);
-    ensure_published(list, true);
+    flush_if_dirty(list, true);
     owed::FORCE.store(1, std::sync::atomic::Ordering::Relaxed);
     owed::set_compute_state(list, true);
     with_list(id, |m| assert!(owed::note_set(m.get_mut(&id).unwrap(), 1, 3, true)));

@@ -121,6 +121,23 @@ fn concurrent_window_advance_emits_once_per_window_and_conserves_totals() {
     }
 }
 
+/// This thread reads one call in `n` until dropped.
+struct Every;
+
+impl Every {
+    fn set(n: u32) -> Self {
+        sample::TEST_EVERY.with(|e| e.set(Some(n)));
+        sample::reset_here();
+        Self
+    }
+}
+
+impl Drop for Every {
+    fn drop(&mut self) {
+        sample::TEST_EVERY.with(|e| e.set(None));
+    }
+}
+
 fn sums() -> (u64, u64, u64) {
     let t = |f: fn(&BucketTotals) -> u64| TOTALS.iter().map(f).sum::<u64>();
     (t(|b| b.calls.load(Relaxed)), t(|b| b.nonzero.load(Relaxed)), t(|b| b.unread.load(Relaxed)))
@@ -129,6 +146,7 @@ fn sums() -> (u64, u64, u64) {
 #[test]
 fn batched_counts_add_up_to_the_exact_counts_after_a_flush() {
     let _serial = crate::test_serial::lock();
+    let _every = Every::set(1);
     let before = sums();
     for i in 0..1000usize {
         // An address below 0x10000 is never read: counted unread, zero words.
@@ -225,7 +243,7 @@ fn indirect_stats_bench() {
                 .map(|t| {
                     std::thread::spawn(move || {
                         for i in 0..2_000_000u64 {
-                            let (bucket, nonzero, unread) = (((i + t) % 4) as usize, i % 5 == 0, i % 2 == 0);
+                            let (bucket, nonzero, unread) = (((i + t) % 4) as usize, u32::from(i % 5 == 0), u32::from(i % 2 == 0));
                             if batched {
                                 batch(bucket, nonzero, unread);
                             } else {
@@ -241,5 +259,66 @@ fn indirect_stats_bench() {
             let ns = t0.elapsed().as_nanos() as f64 / 2_000_000.0;
             println!("indirect_stats bench: {threads} thread(s), batched {batched}: {ns:.1} ns per call per thread");
         }
+    }
+}
+
+#[test]
+fn one_call_in_eight_is_read_and_the_counts_stay_whole() {
+    let _serial = crate::test_serial::lock();
+    let _every = Every::set(8);
+    const N: u64 = 40_000;
+    // The words of every fifth call are non-zero, in step with nothing the gap does.
+    let args = [[4u32, 1, 1], [0; 3]];
+    let (mut read, mut nonzero, mut stood) = (0u64, 0u64, 0u64);
+    for i in 0..N {
+        let due = sample::due(KIND_MESH);
+        assert!(i >= u64::from(sample::WHOLE) || due == Some(1), "the first calls are all read");
+        if let Some(n) = due {
+            read += 1;
+            stood += u64::from(n);
+            nonzero += if classify_args(10, &args[usize::from(i % 5 != 0)], None).unwrap().1 { u64::from(n) } else { 0 };
+        }
+        assert!(stood <= i + 1, "a reading stands for calls already made");
+    }
+    assert!(N - stood < 16, "all but the open gap: {stood}");
+    assert!((N / 9..N / 7).contains(&read), "{read}");
+    assert!((N * 18 / 100..N * 22 / 100).contains(&nonzero), "{nonzero}");
+    // Another kind has a gap of its own, and every call is counted whether it is read or not.
+    let before = sums();
+    (0..1000).for_each(|_| note(1, 0x1000, None));
+    flush_here();
+    let after = sums();
+    assert_eq!((after.0 - before.0, after.1 - before.1), (1000, 0));
+    assert!((985..=1000).contains(&(after.2 - before.2)));
+}
+
+/// `note` as the hook calls it: argument slots spread over more memory than the caches hold, as the card leaves them.
+#[test]
+#[ignore = "timing"]
+fn bench_indirect_note() {
+    let _serial = crate::test_serial::lock();
+    const SLOTS: usize = 4_000;
+    const STEP: usize = 16 << 10;
+    let mem = vec![1u8; SLOTS * STEP];
+    let base = mem.as_ptr() as u64;
+    // Readable through the span cache alone, as a settled run finds it (no `/proc/self/maps` here).
+    let gens = readable_gens_quiescent();
+    for every in [1u32, 8, 1, 8] {
+        let _every = Every::set(every);
+        let mut at = 0usize;
+        let mut ns = Vec::new();
+        for _ in 0..30 {
+            let t = Instant::now();
+            for _ in 0..SLOTS {
+                at = (at + 1009) % SLOTS;
+                if let Some(g) = gens {
+                    READABLE_CACHE.with(|c| c.borrow_mut().insert(g, base, base + (SLOTS * STEP) as u64));
+                }
+                note(10, base + (at * STEP) as u64, None);
+            }
+            ns.push(t.elapsed().as_nanos() as f64 / SLOTS as f64);
+        }
+        ns.sort_by(f64::total_cmp);
+        println!("indirect note, 1 in {every} read: {:.1} ns/call (span cache {})", ns[ns.len() / 2], gens.is_some());
     }
 }

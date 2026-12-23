@@ -23,6 +23,7 @@
 use super::table_cache;
 use super::stamp_stall::{self, Phase};
 
+mod bind_lazy;
 mod last_constants;
 pub(crate) mod owed;
 mod store;
@@ -374,12 +375,15 @@ fn flush_slow(id: usize, compute: bool, w: usize, pay: bool) -> (Option<u32>, Op
     }
 }
 
-/// Ensures `list`'s root arguments for `compute`/`graphics` are published and
-/// returns the parameters-ring offset to bind (used by `SetPipelineState` and
-/// topology rebinds, which always emit `BindDescriptorSets` after `BindPipeline`).
+/// The parameters-ring offset a `SetPipelineState` or topology rebind of `list` names (it always emits
+/// `BindDescriptorSets` after `BindPipeline`). Dirty roots stay dirty for the next draw (`bind_lazy`); with that
+/// off they are published here.
 pub(crate) fn ensure_published(list: super::This, compute: bool) -> u32 {
     // Pipeline setup can still carry the previous shader’s tables. Trace only at dispatch.
     let _watch = stamp_stall::enter_roots(list as usize);
+    if bind_lazy::enabled() {
+        return bind_lazy::offset(list, compute, which(compute));
+    }
     let (published, cached) = flush_inner(list, compute, false);
     published.or(cached).unwrap_or_else(|| offset_for(list, compute))
 }
@@ -584,7 +588,7 @@ pub(crate) fn offset_for(list: super::This, compute: bool) -> u32 {
 pub(in crate::list) mod tests;
 
 #[cfg(test)]
-mod bench;
+pub(in crate::list) mod bench;
 pub(crate) mod carry;
 mod mesh;
 

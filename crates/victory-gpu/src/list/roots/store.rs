@@ -163,9 +163,7 @@ pub(super) struct ListRoots {
 impl Drop for ListRoots {
     fn drop(&mut self) {
         // A thread may retain the metadata after Reset or Release, even at a recycled id.
-        for clean in &self.meta.clean {
-            clean.store(false, Ordering::Release);
-        }
+        (0..2).for_each(|w| self.meta.clear_offset(w));
     }
 }
 

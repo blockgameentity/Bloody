@@ -9,19 +9,19 @@ use super::{This, count_dispatch, count_draw, record_call};
 /// comment beside `drawn=0`, because a comment cannot fail when it stops
 /// being true and a counter that rises is a frame that started drawing.
 static PASSES: crate::sharded::Sharded = crate::sharded::Sharded::new();
-static PIPELINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PIPELINES: crate::sharded::Sharded = crate::sharded::Sharded::new();
 
 /// How many times the title *asked* to bind a pipeline, and with how
 /// many render targets. Not what was pushed: with no host GPU nothing is.
 /// The pair is what separates "the title never asked" from "it asked and
 /// the request was dropped", which `pushed()` alone cannot say.
-static ASKED_PIPELINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ASKED_PIPELINES: crate::sharded::Sharded = crate::sharded::Sharded::new();
 static ASKED_TARGETS: crate::sharded::Sharded = crate::sharded::Sharded::new();
 static TARGET_CALLS: crate::sharded::Sharded = crate::sharded::Sharded::new();
 
 /// `SetPipelineState` arrived.
 pub(super) fn saw_pipeline() {
-    ASKED_PIPELINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ASKED_PIPELINES.add(1);
 }
 
 /// `OMSetRenderTargets` arrived with `count` targets.
@@ -36,7 +36,7 @@ pub(crate) fn asked() -> (u64, u64, u64) {
     (
         TARGET_CALLS.get(),
         ASKED_TARGETS.get(),
-        ASKED_PIPELINES.load(std::sync::atomic::Ordering::Relaxed),
+        ASKED_PIPELINES.get(),
     )
 }
 
@@ -48,7 +48,7 @@ pub(crate) fn asked() -> (u64, u64, u64) {
 /// The passes stay at zero because nothing opens one yet; [`asked`] says
 /// whether the title asked for a target set at all.
 pub(super) fn pushed_pipeline() {
-    PIPELINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PIPELINES.add(1);
 }
 
 /// A rendering pass opened on a title's targets ([`targets`]): the other half
@@ -61,7 +61,7 @@ pub(super) fn pushed_pass() {
 /// nothing does yet -- and `PIPELINES` when a title pipeline is bound as a
 /// Vulkan one. [`asked`] says whether the title asked at all.
 pub(crate) fn pushed() -> (u64, u64) {
-    (PASSES.get(), PIPELINES.load(std::sync::atomic::Ordering::Relaxed))
+    (PASSES.get(), PIPELINES.get())
 }
 
 // `draw`, `draw_indexed` and `dispatch` are recorded with their own
@@ -337,7 +337,8 @@ pub(super) fn root(this: This, compute: bool, slot: u32, address: u64, is_table:
     crate::probe!("root");
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_OTHER_ROOT_ARGUMENT);
     if uav && address >= 0x10000 && (crate::phys::vram_tiles::written::tracking() || crate::phys::vram_tiles_wait::ledger_on()) {
-        let len = crate::resource::readable_end(address)
+        // (`maps` directly: the `readable` stage timer costs more than the answer.)
+        let len = crate::maps::readable_end(address)
             .map_or(4096, |e| e.saturating_sub(address).min(16 << 20).max(1));
         crate::phys::vram_tiles_wait::record_list(this as usize, &[(address, len)]);
         crate::phys::vram_tiles::written::note_range(address, len);

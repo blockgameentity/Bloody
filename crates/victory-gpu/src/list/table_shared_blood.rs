@@ -24,6 +24,9 @@ use crate::sharded::Sharded;
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 
+/// Textures an entry of the Blood map holds (`SharedEntry`).
+pub(super) const MOST_TEXTURES: usize = 4;
+
 static L1_HITS: Sharded = Sharded::new();
 /// Look-ups of a table that is not here (nearly all: a table seen for the first time)...
 static L1_ABSENT: Sharded = Sharded::new();
@@ -141,6 +144,7 @@ thread_local! {
 /// Bumps the global clear epoch so every thread drops stale L1 entries after `table_store::clear()`.
 #[cfg(test)]
 pub(super) fn on_clear() {
+    super::table_shared::clear_wide_here();
     CLEAR_EPOCH.fetch_add(1, Ordering::AcqRel);
     L1.with(|c| {
         let mut t = c.borrow_mut();
@@ -193,7 +197,7 @@ pub(super) fn try_hit(table: u64, frame: u64) -> bool {
 /// Inserts a settled entry (`fill_gen != 0 && tex.len() <= 4 && len > 0`) into the thread-local L1.
 #[inline]
 pub(super) fn put(table: u64, fill_gen: u64, meaning_gen: u64, frame: u64, len: u16, tex: &[Tex]) {
-    if !enabled() || fill_gen == 0 || len == 0 || tex.len() > 4 {
+    if !enabled() || fill_gen == 0 || len == 0 || tex.len() > MOST_TEXTURES {
         return;
     }
     let mut e = SharedEntry {

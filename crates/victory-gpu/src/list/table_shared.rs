@@ -31,6 +31,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use smallvec::SmallVec;
 
+#[path = "table_shared_wide.rs"]
+mod wide;
+
 const KEY_BUCKETS: usize = 1 << 16;
 
 /// Whether the shared cache replaces the per-list one.
@@ -135,7 +138,7 @@ pub(super) fn take_tex_buf(need: usize) -> SmallVec<[Tex; 16]> {
     }
     let reused = RECYCLED_TEX.with(|pool| {
         let mut pool = pool.borrow_mut();
-        let pos = pool.iter().position(|b| b.capacity() >= need).or_else(|| (!pool.is_empty()).then_some(pool.len() - 1))?;
+        let pos = pool.iter().position(|b| b.capacity() >= need).or_else(|| pool.len().checked_sub(1))?;
         Some(pool.swap_remove(pos))
     });
     let mut buf = reused.unwrap_or_default();
@@ -224,7 +227,7 @@ fn blood_table_hash_enabled() -> bool {
     }
 }
 
-fn content_hash(table: u64, slots: u64) -> u64 {
+pub(super) fn content_hash(table: u64, slots: u64) -> u64 {
     // SAFETY: `table..table + slots * 32` is readable (`max_slots_at`); the
     // title may write it meanwhile, which only makes the hash a miss.
     let bytes = unsafe { std::slice::from_raw_parts(table as *const u8, (slots * 32) as usize) };
@@ -281,6 +284,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
     super::table_store::fields(out);
     super::table_slots::fields(out);
     super::table_shared_blood::fields(out);
+    wide::fields(out);
     for (name, v) in [
         ("hit", &HITS),
         ("fill_hit", &FILL_HITS),
@@ -484,9 +488,12 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
         register_counters();
         REGISTERED.store(true, Ordering::Relaxed);
     }
-    if super::table_shared_blood::try_hit(table, frame) {
+    let hooked = super::table_fill::fill_gen_at(table).is_some();
+    if hooked && super::table_shared_blood::try_hit(table, frame) || wide::try_hit(table, frame) {
         HITS.add(1);
-        FILL_HITS.add(1);
+        if hooked {
+            FILL_HITS.add(1);
+        }
         return Lookup::Done;
     }
     let mut max_opt: Option<u64> = None;
@@ -513,8 +520,10 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
                 if e.frame != frame_before || e.meaning_gen != gen_before {
                     super::table_store::refresh(table, home, &e);
                 }
-                if fast {
+                if fast && e.tex.len() <= super::table_shared_blood::MOST_TEXTURES {
                     super::table_shared_blood::put(table, fill_gen, e.meaning_gen, e.frame, e.len, &e.tex);
+                } else {
+                    wide::put(table, &e, fill_gen);
                 }
                 recycle_tex_buf(e.tex);
                 return Lookup::Done;
@@ -763,6 +772,12 @@ mod refill_tests;
 #[cfg(test)]
 #[path = "table_slots_tests.rs"]
 mod slot_tests;
+
+/// The store was cleared (tests): this thread remembers nothing either.
+#[cfg(test)]
+pub(super) fn clear_wide_here() {
+    wide::clear_here();
+}
 
 /// Hits, new, content and meaning misses (tests of the store read them).
 #[cfg(test)]
