@@ -13,8 +13,8 @@ fn page(at: usize) -> u64 {
     at as u64
 }
 
-fn stat(a: &AtomicU64) -> u64 {
-    a.load(Ordering::Relaxed)
+fn stat(a: &Sharded) -> u64 {
+    a.get()
 }
 
 fn fill(table: u64, count: u64) {

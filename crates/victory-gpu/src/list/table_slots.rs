@@ -22,7 +22,7 @@
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
 
@@ -34,13 +34,22 @@ thread_local! {
     pub(super) static TEST_ON: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
+#[inline]
 pub(super) fn enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_ON.with(Cell::get) {
         return on;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_SLOT_SKIP").is_some_and(|v| v == "1"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_TABLE_SLOT_SKIP").is_some_and(|v| v == "1");
+            ON.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
 }
 
 #[derive(Default)]

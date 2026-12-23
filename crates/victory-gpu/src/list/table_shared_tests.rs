@@ -58,7 +58,7 @@ impl Tables {
 }
 
 fn counts() -> [u64; 4] {
-    [HITS.load(Ordering::Relaxed), MISS_NEW.load(Ordering::Relaxed), MISS_CONTENT.load(Ordering::Relaxed), MISS_MEANING.load(Ordering::Relaxed)]
+    [HITS.get(), MISS_NEW.get(), MISS_CONTENT.get(), MISS_MEANING.get()]
 }
 
 fn delta(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
@@ -117,14 +117,14 @@ fn a_content_miss_says_why_its_slots_could_not_be_skipped() {
     let t = Tables::new(1, 8);
     let table = t.table(0);
     ensure(table);
-    let (none, invalid) = (SLOT_NO_DIGESTS.load(Ordering::Relaxed), SLOT_INVALID.load(Ordering::Relaxed));
+    let (none, invalid) = (SLOT_NO_DIGESTS.get(), SLOT_INVALID.get());
     t.word(0, 5)[3] = 0;
     let c = counts();
     ensure(table);
     assert_eq!(delta(c, counts()), [0, 0, 1, 0]);
     assert_eq!(t.word(0, 5)[3], 0x45, "stamped whole, as before");
-    assert_eq!(SLOT_NO_DIGESTS.load(Ordering::Relaxed), none + u64::from(super::super::table_slots::enabled()));
-    assert_eq!(SLOT_INVALID.load(Ordering::Relaxed), invalid, "no digests: nothing to validate");
+    assert_eq!(SLOT_NO_DIGESTS.get(), none + u64::from(super::super::table_slots::enabled()));
+    assert_eq!(SLOT_INVALID.get(), invalid, "no digests: nothing to validate");
 }
 
 #[test]
@@ -163,13 +163,13 @@ fn a_retired_texture_key_makes_its_tables_stale_and_no_other() {
     bump_key(other);
     assert!(check(&mut e, table, max, frame).is_ok(), "another texture");
     bump_key(mine);
-    assert!(std::ptr::eq(check(&mut e, table, max, frame).unwrap_err(), &MISS_TEXTURE));
+    assert_eq!(check(&mut e, table, max, frame), Err(MissKind::Texture));
     // A volatile texture is stamped again once a frame.
     let mut v = mk(mine);
     v.tex[0].volatile = true;
     assert!(check(&mut v, table, max, frame).is_ok(), "same frame");
     v.frame = frame.wrapping_sub(1);
-    assert!(std::ptr::eq(check(&mut v, table, max, frame).unwrap_err(), &MISS_FRAME));
+    assert_eq!(check(&mut v, table, max, frame), Err(MissKind::Frame));
 }
 
 #[test]
@@ -318,4 +318,29 @@ fn twelve_texture_entry_stays_inline_and_spilled_buffer_is_reused_on_miss() {
     reused = used_textures(None, Some(spilled));
     assert_eq!(reused.len(), 18);
     assert_eq!(reused.as_ptr(), old_ptr, "spilled buffer must be reused in place without reallocating");
+}
+
+#[test]
+fn sharded_counters_remain_exact_across_threads() {
+    let _serial = crate::test_serial::lock();
+    let t = Tables::new(4, 4);
+    for k in 0..4 {
+        ensure(t.table(k));
+    }
+    let addrs: [u64; 4] = std::array::from_fn(|k| t.table(k));
+    let before = counts();
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                for _ in 0..25 {
+                    for &addr in &addrs {
+                        ensure(addr);
+                    }
+                }
+            });
+        }
+    });
+    let d = delta(before, counts());
+    assert_eq!(d[0], 4 * 25 * 4, "all concurrent lookups hit and summed exactly");
+    assert_eq!((d[1], d[2], d[3]), (0, 0, 0));
 }

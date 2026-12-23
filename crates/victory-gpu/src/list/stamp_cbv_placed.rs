@@ -34,15 +34,17 @@ pub(super) struct Shape {
 
 const SLOTS: usize = 1024;
 
+type ShapeTable = [(u32, Option<Shape>); SLOTS];
+
 thread_local! {
     /// Shape number + 1 (0: empty) and what it came to; direct mapped.
-    static SHAPES: RefCell<Vec<(u32, Option<Shape>)>> = const { RefCell::new(Vec::new()) };
+    static SHAPES: RefCell<Option<Box<ShapeTable>>> = const { RefCell::new(None) };
 }
 
 /// Forgets this thread's shapes (tests).
 #[cfg(test)]
 pub(super) fn clear() {
-    SHAPES.with(|s| s.borrow_mut().clear());
+    SHAPES.with(|s| *s.borrow_mut() = None);
 }
 
 fn compute(id: u32) -> Option<Option<Shape>> {
@@ -59,18 +61,21 @@ fn compute(id: u32) -> Option<Option<Shape>> {
 }
 
 /// The buffer view shape numbered `id`, or `None` for a texture view (or a number no shape has).
+#[inline]
 pub(super) fn shape(id: u32) -> Option<Shape> {
+    let idx = id as usize & (SLOTS - 1);
+    let tag = id.wrapping_add(1);
     SHAPES.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.is_empty() {
-            c.resize(SLOTS, (0, None));
-        }
-        let e = &mut c[id as usize & (SLOTS - 1)];
-        if e.0 == id.wrapping_add(1) {
-            return e.1;
+        if let Some(table) = c.borrow().as_deref() {
+            let e = &table[idx];
+            if e.0 == tag {
+                return e.1;
+            }
         }
         let found = compute(id)?;
-        *e = (id.wrapping_add(1), found);
+        let mut c = c.borrow_mut();
+        let table = c.get_or_insert_with(|| vec![(0, None); SLOTS].into_boxed_slice().try_into().ok().expect("SLOTS shape table"));
+        table[idx] = (tag, found);
         found
     })
 }

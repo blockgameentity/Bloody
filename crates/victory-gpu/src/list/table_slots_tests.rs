@@ -62,9 +62,9 @@ fn a_refill_that_changes_one_slot_stamps_that_slot_and_leaves_the_others() {
     // The per-draw constant buffer view of slot 2 is another one; the title fills the table again.
     crate::descriptor::test_record(table + 64, View::Constant(CB + 0x9000, 0x100));
     fill(table, 6);
-    let (tables, skipped, stamped, content) = (stat(&super::super::table_slots::TABLES), stat(&super::super::table_slots::SKIPPED), stat(&super::super::table_slots::STAMPED), stat(&MISS_CONTENT));
+    let (tables, skipped, stamped, content) = (stat(&super::super::table_slots::TABLES), stat(&super::super::table_slots::SKIPPED), stat(&super::super::table_slots::STAMPED), MISS_CONTENT.get());
     ensure(table);
-    assert_eq!(stat(&MISS_CONTENT), content + 1, "still a content miss");
+    assert_eq!(MISS_CONTENT.get(), content + 1, "still a content miss");
     assert_eq!(stat(&super::super::table_slots::TABLES), tables + 1);
     assert_eq!(stat(&super::super::table_slots::SKIPPED), skipped + 5, "five slots left alone");
     assert_eq!(stat(&super::super::table_slots::STAMPED), stamped + 1, "one stamped");
@@ -75,9 +75,9 @@ fn a_refill_that_changes_one_slot_stamps_that_slot_and_leaves_the_others() {
 
     // The new entry holds: the same bytes and the next fill generation is a hit, and a refill of one slot again
     // takes the new digests.
-    let hits = stat(&HITS);
+    let hits = HITS.get();
     ensure(table);
-    assert_eq!(stat(&HITS), hits + 1);
+    assert_eq!(HITS.get(), hits + 1);
     crate::descriptor::test_record(table + 160, View::Constant(CB + 0xa000, 0x100));
     fill(table, 6);
     let skipped = stat(&super::super::table_slots::SKIPPED);
@@ -166,10 +166,10 @@ fn the_textures_of_the_slots_left_alone_stay_with_the_entry_and_a_retire_of_one_
     bump_key(0xabc_0000);
     crate::descriptor::test_record(table + 96, View::Constant(CB + 0xa000, 0x100));
     fill(table, 6);
-    let (tables, skipped, texture) = (stat(&super::super::table_slots::TABLES), stat(&super::super::table_slots::SKIPPED), stat(&MISS_TEXTURE));
+    let (tables, skipped, texture) = (stat(&super::super::table_slots::TABLES), stat(&super::super::table_slots::SKIPPED), MISS_TEXTURE.get());
     ensure(table);
     assert_eq!((stat(&super::super::table_slots::TABLES), stat(&super::super::table_slots::SKIPPED)), (tables, skipped));
-    assert_eq!(stat(&MISS_TEXTURE), texture, "a content miss: the entry was not asked about its textures a second time");
+    assert_eq!(MISS_TEXTURE.get(), texture, "a content miss: the entry was not asked about its textures a second time");
     assert_eq!(dev_of(table, 3), DEV + 0xa000);
     retire_imports(CB, CB + (1 << 20));
 }

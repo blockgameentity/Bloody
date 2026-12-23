@@ -32,30 +32,30 @@ fn fill_gen_fast_path_hits_without_wc_hash_and_invalidates_on_note_or_page_write
     assert_ne!(fg, 0, "fill_gen recorded");
     assert_ne!(e.hash, 0, "the bytes are hashed too, for a refill to compare with");
 
-    let hits0 = FILL_HITS.load(Ordering::Relaxed);
+    let hits0 = FILL_HITS.get();
     // Write on an unrelated page leaves the fast-path entry hitting.
     super::super::table_cache::bump_range(table + 0x8000, table + 0x8020);
     ensure(table);
-    assert_eq!(FILL_HITS.load(Ordering::Relaxed), hits0 + 1);
+    assert_eq!(FILL_HITS.get(), hits0 + 1);
 
     // A sibling table on the same page only invalidates coarse tracking.
-    let hits = FILL_HITS.load(Ordering::Relaxed);
-    let misses = MISS_CONTENT.load(Ordering::Relaxed);
+    let hits = FILL_HITS.get();
+    let misses = MISS_CONTENT.get();
     super::super::table_cache::bump_range(table + 0x200, table + 0x220);
     ensure(table);
     let fine = std::env::var_os("VICTORY_TABLE_WRITE_FINE").is_some_and(|v| v == "1");
-    assert_eq!(FILL_HITS.load(Ordering::Relaxed), hits + u64::from(fine));
-    assert_eq!(MISS_CONTENT.load(Ordering::Relaxed), misses + u64::from(!fine));
+    assert_eq!(FILL_HITS.get(), hits + u64::from(fine));
+    assert_eq!(MISS_CONTENT.get(), misses + u64::from(!fine));
 
     // New fill_count note invalidates via fill_gen change.
     super::super::table_fill::note_count(table, 4);
-    let miss0 = MISS_CONTENT.load(Ordering::Relaxed);
+    let miss0 = MISS_CONTENT.get();
     ensure(table);
-    assert_eq!(MISS_CONTENT.load(Ordering::Relaxed), miss0 + 1);
+    assert_eq!(MISS_CONTENT.get(), miss0 + 1);
 
     // Descriptor write on table's page invalidates via write_gen_for change.
     super::super::table_cache::bump_range(table, table + 32);
-    let miss1 = MISS_CONTENT.load(Ordering::Relaxed);
+    let miss1 = MISS_CONTENT.get();
     ensure(table);
-    assert_eq!(MISS_CONTENT.load(Ordering::Relaxed), miss1 + 1);
+    assert_eq!(MISS_CONTENT.get(), miss1 + 1);
 }
