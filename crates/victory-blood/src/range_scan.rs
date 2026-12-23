@@ -89,6 +89,27 @@ unsafe extern "C" {
         req_end: u64,
     ) -> u64;
 
+    fn victory_blood_range_eytz_overlaps_one(
+        e_bases: *const u64,
+        e_bases_len: usize,
+        e_ends: *const u64,
+        e_ends_len: usize,
+        n: u64,
+        start: u64,
+        end: u64,
+    ) -> u32;
+
+    fn victory_blood_range_eytz_span_one(
+        e_bases: *const u64,
+        e_bases_len: usize,
+        e_ends: *const u64,
+        e_ends_len: usize,
+        n: u64,
+        addr: u64,
+        out_span: *mut u64,
+        out_span_len: usize,
+    ) -> u32;
+
     fn victory_blood_range_scan_small_batch(
         bases: *const u64,
         bases_len: usize,
@@ -232,9 +253,14 @@ impl EytzRanges {
         Self { e_bases, e_ends, e_devs, n }
     }
 
-    /// Builds from disjoint `(base, end)` spans (`devs` left empty/unused for readable/cap queries).
+    /// Builds from disjoint `(base, end)` spans (`devs` left empty/unused for readable/cap/span queries).
     pub fn from_spans(mut spans: Vec<(u64, u64)>) -> Self {
         spans.sort_unstable_by_key(|r| r.0);
+        Self::from_sorted_spans(&spans)
+    }
+
+    /// Builds directly from already-sorted, disjoint `(base, end)` spans with zero sort or copy.
+    pub fn from_sorted_spans(spans: &[(u64, u64)]) -> Self {
         let n = spans.len();
         let mut e_bases = vec![0u64; n + 1];
         let mut e_ends = vec![0u64; n + 1];
@@ -255,7 +281,7 @@ impl EytzRanges {
             }
         }
         let mut i = 0usize;
-        build(&spans, 1, &mut i, &mut e_bases, &mut e_ends);
+        build(spans, 1, &mut i, &mut e_bases, &mut e_ends);
         debug_assert_eq!(i, n);
         Self { e_bases, e_ends, e_devs: Vec::new(), n }
     }
@@ -415,6 +441,50 @@ impl EytzRanges {
             )
         }
     }
+    /// Single-query branchless interval-overlap test against sorted disjoint spans via Blood.
+    /// Returns `true` iff any span `[lo, hi)` overlaps `[start, end)`.
+    #[inline]
+    pub fn overlaps_one(&self, start: u64, end: u64) -> bool {
+        if self.n == 0 || start >= end {
+            return false;
+        }
+        // SAFETY: all slices are valid and live for the duration of the call.
+        unsafe {
+            victory_blood_range_eytz_overlaps_one(
+                self.e_bases.as_ptr(),
+                self.e_bases.len(),
+                self.e_ends.as_ptr(),
+                self.e_ends.len(),
+                self.n as u64,
+                start,
+                end,
+            ) == 1
+        }
+    }
+
+    /// Single-query branchless containing-span lookup via Blood.
+    /// Returns `Some((lo, hi))` iff `lo <= addr && addr < hi`.
+    #[inline]
+    pub fn span_one(&self, addr: u64) -> Option<(u64, u64)> {
+        if self.n == 0 {
+            return None;
+        }
+        let mut out = [0u64; 2];
+        // SAFETY: all slices are valid and live for the duration of the call.
+        let hit = unsafe {
+            victory_blood_range_eytz_span_one(
+                self.e_bases.as_ptr(),
+                self.e_bases.len(),
+                self.e_ends.as_ptr(),
+                self.e_ends.len(),
+                self.n as u64,
+                addr,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        (hit == 1).then_some((out[0], out[1]))
+    }
 }
 
 /// Scalar `eytz_pred` for single-address fallback when batching isn't available.
@@ -468,6 +538,20 @@ mod tests {
         }
     }
 
+    fn ref_overlaps(sorted: &[(u64, u64)], start: u64, end: u64) -> bool {
+        if start >= end {
+            return false;
+        }
+        let i = sorted.partition_point(|&(_, e)| e <= start);
+        sorted.get(i).is_some_and(|&(lo, _)| lo < end)
+    }
+
+    fn ref_span(sorted: &[(u64, u64)], addr: u64) -> Option<(u64, u64)> {
+        let i = sorted.partition_point(|&(b, _)| b <= addr);
+        let &(lo, hi) = i.checked_sub(1).and_then(|j| sorted.get(j))?;
+        (addr < hi).then_some((lo, hi))
+    }
+
     #[test]
     fn parity_across_sizes_and_edges() {
         for n in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 31, 32, 33, 127, 128, 513] {
@@ -482,6 +566,7 @@ mod tests {
             }
             let flat = FlatRanges::from_tuples(ranges.clone());
             let eytz = EytzRanges::from_tuples(ranges.clone());
+            let eytz_spans = EytzRanges::from_sorted_spans(&spans);
 
             let mut addrs = vec![0u64, 0x5_0000, 0xf_ffff, 0x10_0000, u64::MAX - 1];
             let mut req_ends = vec![0x1_0000, 0x10_0000, 0x20_0000, 0x30_0000, u64::MAX];
@@ -512,6 +597,8 @@ mod tests {
                 assert_eq!(eytz.lookup_one(a).unwrap_or(RANGE_MISS), exp, "lookup_one mismatch n={n} q={q} a={a:#x}");
                 assert_eq!(eytz.readable_one(a).unwrap_or(0), exp_rd, "readable_one mismatch n={n} q={q} a={a:#x}");
                 assert_eq!(eytz.cap_one(a, req_ends[q]), exp_cp, "cap_one mismatch n={n} q={q} a={a:#x}");
+                assert_eq!(eytz_spans.overlaps_one(a, req_ends[q]), ref_overlaps(&spans, a, req_ends[q]), "overlaps_one mismatch n={n} q={q}");
+                assert_eq!(eytz_spans.span_one(a), ref_span(&spans, a), "span_one mismatch n={n} q={q} a={a:#x}");
                 assert_eq!(rust_eytz_lookup(&eytz, a).unwrap_or(RANGE_MISS), exp);
             }
 

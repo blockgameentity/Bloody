@@ -6,10 +6,41 @@
 //! with zero seams and zero memory duplication across aliases.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
+use victory_blood::range_scan::EytzRanges;
+
 use crate::GRANULE;
+
+/// Minimum span count at which a `TileMap` builds a branchless Blood Eytzinger index.
+const BLOOD_EYTZ_MIN_SPANS: usize = 16;
+
+/// `VICTORY_BLOOD_TILE_SCAN` (default on; `=0` uses `slice::partition_point`).
+#[inline]
+pub(super) fn blood_tile_scan_enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = std::env::var_os("VICTORY_BLOOD_TILE_SCAN").is_none_or(|v| v != "0");
+        ON.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init(),
+    }
+}
+
+#[inline]
+pub(super) fn build_eytz(spans: &[(u64, u64)]) -> Option<Arc<EytzRanges>> {
+    if spans.len() >= BLOOD_EYTZ_MIN_SPANS && blood_tile_scan_enabled() {
+        Some(Arc::new(EytzRanges::from_sorted_spans(spans)))
+    } else {
+        None
+    }
+}
 
 /// One physical 64 KiB page: `(backing_id, page_idx)` where `page_idx = backing_offset / GRANULE`.
 pub type PageKey = (u64, u64);
@@ -53,6 +84,14 @@ pub struct TileMap {
     pub host_spans: Arc<Vec<(u64, u64)>>,
     /// `spans` joined with `host_spans` (empty when there are none: `spans` is the reach then).
     pub reach_spans: Arc<Vec<(u64, u64)>>,
+    /// Branchless Blood Eytzinger index for `spans` (built only when `spans.len() >= 16`).
+    pub(super) spans_eytz: Option<Arc<EytzRanges>>,
+    /// Branchless Blood Eytzinger index for `pending_spans`.
+    pub(super) pending_eytz: Option<Arc<EytzRanges>>,
+    /// Branchless Blood Eytzinger index for `prot_none_spans`.
+    pub(super) prot_none_eytz: Option<Arc<EytzRanges>>,
+    /// Branchless Blood Eytzinger index for `reach_spans`.
+    pub(super) reach_eytz: Option<Arc<EytzRanges>>,
     /// Monotonic generation bumped only when `prot_none_spans` changes (or on a full snapshot).
     pub prot_none_gen: u64,
     pub window_base: u64,
@@ -85,6 +124,11 @@ fn push_span(spans: &mut Vec<(u64, u64)>, va: u64) {
 
 #[inline]
 fn spans_overlap(spans: &[(u64, u64)], start: u64, len: u64) -> bool {
+    spans_overlap_with(spans, None, start, len)
+}
+
+#[inline]
+fn spans_overlap_with(spans: &[(u64, u64)], eytz: Option<&EytzRanges>, start: u64, len: u64) -> bool {
     if spans.is_empty() || len == 0 {
         return false;
     }
@@ -110,6 +154,9 @@ fn spans_overlap(spans: &[(u64, u64)], start: u64, len: u64) -> bool {
     if n == 2 {
         return false;
     }
+    if let Some(e) = eytz {
+        return e.overlaps_one(start, end);
+    }
     let mid = &spans[1..n - 1];
     let idx = mid.partition_point(|&(_, hi)| hi <= start);
     mid.get(idx).is_some_and(|&(lo, _)| lo < end)
@@ -117,6 +164,11 @@ fn spans_overlap(spans: &[(u64, u64)], start: u64, len: u64) -> bool {
 
 #[inline]
 fn span_in(spans: &[(u64, u64)], va: u64) -> Option<(u64, u64)> {
+    span_in_with(spans, None, va)
+}
+
+#[inline]
+fn span_in_with(spans: &[(u64, u64)], eytz: Option<&EytzRanges>, va: u64) -> Option<(u64, u64)> {
     if spans.is_empty() {
         return None;
     }
@@ -134,6 +186,9 @@ fn span_in(spans: &[(u64, u64)], va: u64) -> Option<(u64, u64)> {
     }
     if n == 2 {
         return None;
+    }
+    if let Some(e) = eytz {
+        return e.span_one(va);
     }
     let mid = &spans[1..n - 1];
     let idx = mid.partition_point(|&(lo, _)| lo <= va);
@@ -154,12 +209,18 @@ impl TileMap {
             push_span(&mut spans, va);
             if prot_none { push_span(&mut prot_none_spans, va); }
         }
+        let spans_eytz = build_eytz(&spans);
+        let prot_none_eytz = build_eytz(&prot_none_spans);
         Self {
             spans: if spans.is_empty() { empty_spans() } else { Arc::new(spans) },
             pending_spans: empty_spans(),
             prot_none_spans: if prot_none_spans.is_empty() { empty_spans() } else { Arc::new(prot_none_spans) },
             host_spans: empty_spans(),
             reach_spans: empty_spans(),
+            spans_eytz,
+            pending_eytz: None,
+            prot_none_eytz,
+            reach_eytz: None,
             prot_none_gen: next_prot_none_gen(),
             window_base,
             window_origin,
@@ -171,8 +232,11 @@ impl TileMap {
     /// remaining contiguous byte span `(lo..hi)` from `va` to the end of the coalesced run.
     #[inline]
     pub fn span_at(&self, va: u64) -> Option<(u64, u64)> {
-        let reach = if self.host_spans.is_empty() { &self.spans } else { &self.reach_spans };
-        span_in(reach, va)
+        if self.host_spans.is_empty() {
+            span_in_with(&self.spans, self.spans_eytz.as_deref(), va)
+        } else {
+            span_in_with(&self.reach_spans, self.reach_eytz.as_deref(), va)
+        }
     }
 
     /// Window BDA for `va` when `va` falls inside a ready tile span and the sparse window.
@@ -217,20 +281,21 @@ impl TileMap {
     /// Whether `[start, end)` overlaps any tile-backed virtual page (ready or pending).
     #[inline]
     pub fn owns_any(&self, start: u64, len: u64) -> bool {
-        spans_overlap(&self.spans, start, len)
-            || (!self.pending_spans.is_empty() && spans_overlap(&self.pending_spans, start, len))
+        spans_overlap_with(&self.spans, self.spans_eytz.as_deref(), start, len)
+            || (!self.pending_spans.is_empty()
+                && spans_overlap_with(&self.pending_spans, self.pending_eytz.as_deref(), start, len))
     }
 
     /// Whether `[start, end)` overlaps any ready (uploaded + bound) tile page.
     #[inline]
     pub fn owns_ready(&self, start: u64, len: u64) -> bool {
-        spans_overlap(&self.spans, start, len)
+        spans_overlap_with(&self.spans, self.spans_eytz.as_deref(), start, len)
     }
 
     /// Whether `[start, end)` overlaps any `PROT_NONE` tile page.
     #[inline]
     pub fn owns_prot_none(&self, start: u64, len: u64) -> bool {
-        spans_overlap(&self.prot_none_spans, start, len)
+        spans_overlap_with(&self.prot_none_spans, self.prot_none_eytz.as_deref(), start, len)
     }
 
     /// Clamps readable probe `[start, end)` so it never crosses into a `PROT_NONE` tile page.
@@ -243,6 +308,9 @@ impl TileMap {
         let pn = self.prot_none_spans.as_slice();
         if end <= pn[0].0 || start >= pn[pn.len() - 1].1 {
             return end;
+        }
+        if let Some(eytz) = self.prot_none_eytz.as_deref() {
+            return eytz.cap_one(start, end);
         }
         let idx = pn.partition_point(|&(_, hi)| hi <= start);
         match pn.get(idx) {
@@ -756,7 +824,7 @@ mod bounds_tests {
     #[test]
     fn fast_span_lookups_match_naive_across_sizes_and_edges() {
         let p = GRANULE;
-        for &count in &[0usize, 1, 2, 3, 5, 16] {
+        for &count in &[0usize, 1, 2, 3, 5, 16, 32, 64] {
             let mut spans = Vec::new();
             let mut base = 0x10_0000_0000u64;
             for i in 0..count {
@@ -766,12 +834,17 @@ mod bounds_tests {
             }
             let win_origin = 0x10_0000_0000u64 + p;
             let win_size = base.saturating_sub(win_origin).saturating_sub(p);
+            let spans_eytz = build_eytz(&spans);
             let map = TileMap {
                 spans: Arc::new(spans.clone()),
+                spans_eytz: spans_eytz.clone(),
                 pending_spans: empty_spans(),
+                pending_eytz: None,
                 prot_none_spans: Arc::new(spans.clone()),
+                prot_none_eytz: spans_eytz,
                 host_spans: empty_spans(),
                 reach_spans: empty_spans(),
+                reach_eytz: None,
                 prot_none_gen: 1,
                 window_base: 0x5e_0000_0000,
                 window_origin: win_origin,

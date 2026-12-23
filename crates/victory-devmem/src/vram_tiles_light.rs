@@ -156,12 +156,19 @@ impl<T> TileRegistry<T> {
             push_span(if pending { &mut pending_spans } else { &mut spans }, va);
             if prot_none { push_span(&mut prot_none_spans, va); }
         }
+        let spans_eytz = super::build_eytz(&spans);
+        let pending_eytz = super::build_eytz(&pending_spans);
+        let prot_none_eytz = super::build_eytz(&prot_none_spans);
         TileMap {
             spans: if spans.is_empty() { empty_spans() } else { Arc::new(spans) },
             pending_spans: if pending_spans.is_empty() { empty_spans() } else { Arc::new(pending_spans) },
             prot_none_spans: if prot_none_spans.is_empty() { empty_spans() } else { Arc::new(prot_none_spans) },
             host_spans: empty_spans(),
             reach_spans: empty_spans(),
+            spans_eytz,
+            pending_eytz,
+            prot_none_eytz,
+            reach_eytz: None,
             prot_none_gen: 0,
             window_base,
             window_origin,
@@ -185,12 +192,19 @@ impl<T> TileRegistry<T> {
         // From here on the log records every flip until the next structural change.
         self.light_ok.set(true);
         *self.pn_log.borrow_mut() = Log::default();
+        let spans_eytz = super::build_eytz(&spans);
+        let pending_eytz = super::build_eytz(&pending_spans);
+        let prot_none_eytz = super::build_eytz(&prot_none_spans);
         TileMap {
             spans: if spans.is_empty() { empty_spans() } else { Arc::new(spans) },
             pending_spans: if pending_spans.is_empty() { empty_spans() } else { Arc::new(pending_spans) },
             prot_none_spans: if prot_none_spans.is_empty() { empty_spans() } else { Arc::new(prot_none_spans) },
             host_spans: empty_spans(),
             reach_spans: empty_spans(),
+            spans_eytz,
+            pending_eytz,
+            prot_none_eytz,
+            reach_eytz: None,
             prot_none_gen: next_prot_none_gen(),
             window_base,
             window_origin,
@@ -269,12 +283,36 @@ impl<T> TileRegistry<T> {
         } else {
             hostbound::union_arc(&spans, &host_spans)
         };
+        let spans_eytz = if Arc::ptr_eq(&spans, &prev.spans) {
+            prev.spans_eytz.clone()
+        } else {
+            super::build_eytz(&spans)
+        };
+        let pending_eytz = if Arc::ptr_eq(&pending_spans, &prev.pending_spans) {
+            prev.pending_eytz.clone()
+        } else {
+            super::build_eytz(&pending_spans)
+        };
+        let prot_none_eytz = if Arc::ptr_eq(&prot_none_spans, &prev.prot_none_spans) {
+            prev.prot_none_eytz.clone()
+        } else {
+            super::build_eytz(&prot_none_spans)
+        };
+        let reach_eytz = if Arc::ptr_eq(&reach_spans, &prev.reach_spans) {
+            prev.reach_eytz.clone()
+        } else {
+            super::build_eytz(&reach_spans)
+        };
         Some(TileMap {
             spans,
             pending_spans,
             prot_none_spans,
             host_spans,
             reach_spans,
+            spans_eytz,
+            pending_eytz,
+            prot_none_eytz,
+            reach_eytz,
             prot_none_gen,
             window_base: prev.window_base,
             window_origin: prev.window_origin,

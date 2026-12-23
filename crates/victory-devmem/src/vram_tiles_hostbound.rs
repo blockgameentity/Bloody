@@ -23,8 +23,10 @@ impl TileMap {
         if host_spans.is_empty() {
             self.reach_spans = empty_spans();
             self.host_spans = empty_spans();
+            self.reach_eytz = None;
         } else {
             self.reach_spans = union_arc(&self.spans, &host_spans);
+            self.reach_eytz = super::build_eytz(&self.reach_spans);
             self.host_spans = Arc::new(host_spans);
         }
         self
