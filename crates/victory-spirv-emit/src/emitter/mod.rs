@@ -82,6 +82,7 @@ mod dpp;
 mod export;
 mod export_int;
 pub mod finite;
+pub mod finite_flow;
 mod flat;
 mod flow;
 mod guard;
@@ -367,6 +368,8 @@ mod tests_diff8_lane;
 mod tests_diff9_fold;
 #[cfg(test)]
 mod tests_diff10_exec;
+#[cfg(test)]
+mod tests_finite_flow;
 #[cfg(test)]
 mod tests_legacy_lift;
 #[cfg(test)]
