@@ -24,20 +24,32 @@
 //! `|pending`, `|reuse`, `|stale` (first [`LOGGED`] distinct each). `VICTORY_BVH_AUDIT=1` runs the audit with the
 //! kernels left running (`VICTORY_SKIP_BVH_SKINNING=0`): the A/B side that proves "no consumer" with real data.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::Once;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 
 use crate::bvh_audit_table::{Audit, Outcome, Read};
 
 /// Distinct events logged per kind.
 const LOGGED: usize = 24;
 
+/// Cached classification of a compute shader hash.
+const CLASS_CHECK: u8 = 0;
+const CLASS_PRODUCER: u8 = 1;
+const CLASS_EXEMPT: u8 = 2;
+
 static AUDIT: Mutex<Audit> = Mutex::new(Audit::new(true, 1, 2));
 static SAID: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// Set with `Release` inside `AUDIT.lock()` once any `bvh_skinning` producer adds a range.
+/// Non-producers skip `AUDIT.lock()` completely while this is `false`.
+static HAS_PRODUCED: AtomicBool = AtomicBool::new(false);
 static CONSUMED: AtomicBool = AtomicBool::new(false);
 static PRODUCERS: AtomicU64 = AtomicU64::new(0);
 static CONSUMER_DISPATCHES: AtomicU64 = AtomicU64::new(0);
@@ -53,6 +65,8 @@ thread_local! {
     static COMPUTE: Cell<(usize, [u8; 16])> = const { Cell::new((0, [0; 16])) };
     /// `(list, vertex-or-mesh hash, pixel hash)` of the last graphics bind on this thread.
     static GRAPHICS: Cell<(usize, [u8; 16], [u8; 16])> = const { Cell::new((0, [0; 16], [0; 16])) };
+    /// Per-thread cache of compute shader hash -> `CLASS_*` (populated only once names are loaded).
+    static COMPUTE_CLASS: RefCell<FxHashMap<[u8; 16], u8>> = RefCell::new(FxHashMap::default());
 }
 
 fn hash16(hash: &str) -> [u8; 16] {
@@ -251,6 +265,56 @@ fn report(kind: &str, what: &str, frame: u64, out: &Outcome) {
     }
 }
 
+fn classify_name(name: Option<&str>) -> u8 {
+    match name {
+        None => CLASS_EXEMPT,
+        Some(n) if crate::pipeline::pc_graphics::is_bvh_skinning_name(n) => CLASS_PRODUCER,
+        Some(n) if crate::pipeline::pc_graphics::is_skipped_when_rt_off(n) => CLASS_EXEMPT,
+        Some(_) => CLASS_CHECK,
+    }
+}
+
+#[inline]
+fn classify_compute(hash: [u8; 16]) -> u8 {
+    if !victory_shaders::names::loaded() {
+        return classify_name(victory_shaders::names::name_of(hash_str(&hash)).as_deref());
+    }
+    if let Some(class) = COMPUTE_CLASS.with(|c| c.borrow().get(&hash).copied()) {
+        return class;
+    }
+    let class = classify_name(victory_shaders::names::name_of(hash_str(&hash)).as_deref());
+    COMPUTE_CLASS.with(|c| {
+        c.borrow_mut().insert(hash, class);
+    });
+    class
+}
+
+fn dispatch_classified(class: u8, hash: &str, writes: &[(u64, u64)], reads: &[(u64, u64)], frame: u64) {
+    match class {
+        CLASS_PRODUCER => {
+            register();
+            PRODUCERS.fetch_add(1, Relaxed);
+            let mut audit = AUDIT.lock();
+            audit.produce(writes, frame);
+            if !audit.ranges.is_empty() {
+                HAS_PRODUCED.store(true, Release);
+            }
+        }
+        CLASS_EXEMPT => {}
+        _ => {
+            CHECKED.fetch_add(1, Relaxed);
+            if !HAS_PRODUCED.load(Acquire) {
+                return;
+            }
+            let out = AUDIT.lock().dispatch(writes, reads, frame);
+            if out.read != Read::None || out.reuse.is_some() {
+                let name = victory_shaders::names::name_of(hash);
+                report("dispatch", &format!("{hash}({})", name.unwrap_or_default()), frame, &out);
+            }
+        }
+    }
+}
+
 /// A compute dispatch of `list` on a census frame resolved these views.
 pub(crate) fn on_dispatch(list: usize, writes: &[(u64, u64)], reads: &[(u64, u64)]) {
     if !active() {
@@ -260,23 +324,11 @@ pub(crate) fn on_dispatch(list: usize, writes: &[(u64, u64)], reads: &[(u64, u64
     if bound != list {
         return;
     }
-    let hash = hash_str(&hash);
-    let name = victory_shaders::names::name_of(hash);
-    let frame = crate::frame::current();
-    if name.as_deref().is_some_and(crate::pipeline::pc_graphics::is_bvh_skinning_name) {
-        register();
-        PRODUCERS.fetch_add(1, Relaxed);
-        AUDIT.lock().produce(writes, frame);
+    let class = classify_compute(hash);
+    if class == CLASS_EXEMPT {
         return;
     }
-    if exempt(name.as_deref()) {
-        return;
-    }
-    CHECKED.fetch_add(1, Relaxed);
-    let out = AUDIT.lock().dispatch(writes, reads, frame);
-    if out.read != Read::None || out.reuse.is_some() {
-        report("dispatch", &format!("{hash}({})", name.unwrap_or_default()), frame, &out);
-    }
+    dispatch_classified(class, hash_str(&hash), writes, reads, crate::frame::current());
 }
 
 /// A sampled draw of `list` on a census frame resolved these read views.
@@ -285,6 +337,9 @@ pub(crate) fn on_draw(list: usize, reads: &[(u64, u64)]) {
         return;
     }
     CHECKED.fetch_add(1, Relaxed);
+    if !HAS_PRODUCED.load(Acquire) {
+        return;
+    }
     let frame = crate::frame::current();
     let out = AUDIT.lock().draw(reads, frame);
     if out.read != Read::None {
@@ -307,9 +362,63 @@ fn label(h: &[u8; 16]) -> String {
 pub(crate) fn reset_for_test(precise: bool, window: u64, confirm: usize) {
     *AUDIT.lock() = Audit::new(precise, window, confirm);
     *SAID.lock() = None;
+    HAS_PRODUCED.store(false, Release);
     CONSUMED.store(false, Relaxed);
+    COMPUTE_CLASS.with(|c| c.borrow_mut().clear());
 }
 
 #[cfg(test)]
 #[path = "bvh_audit_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn classify_name_distinguishes_producer_exempt_and_check() {
+        assert_eq!(classify_name(None), CLASS_EXEMPT);
+        assert_eq!(classify_name(Some("bvh_skinning:CSComputeSkinningRigidVelocity")), CLASS_PRODUCER);
+        assert_eq!(classify_name(Some("standard_vehicle:CS_RaytracingResolve")), CLASS_EXEMPT);
+        assert_eq!(classify_name(Some("ped_skinning_cs:CS_PedStandardSkinning_0")), CLASS_CHECK);
+    }
+
+    #[test]
+    fn non_producer_skips_audit_lock_until_a_producer_writes() {
+        let _serial = crate::test_serial::lock();
+        reset_for_test(true, 1, 2);
+        let checked_before = CHECKED.load(Relaxed);
+
+        // Hold AUDIT on this thread and verify a non-producer dispatch on another thread completes
+        // without blocking on AUDIT.lock().
+        let (tx, rx) = mpsc::channel();
+        {
+            let _held = AUDIT.lock();
+            std::thread::spawn(move || {
+                dispatch_classified(CLASS_CHECK, "0123456789abcdef", &[(0x2000_0000, 0x100)], &[(0x2000_0000, 0x100)], 1);
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("on_dispatch acquired AUDIT.lock() before any producer wrote");
+        }
+        assert_eq!(CHECKED.load(Relaxed), checked_before + 1);
+        assert!(!HAS_PRODUCED.load(Acquire));
+        assert!(!consumed());
+
+        // Empty/invalid producer writes leave HAS_PRODUCED false.
+        dispatch_classified(CLASS_PRODUCER, "aaaaaaaaaaaaaaaa", &[], &[], 1);
+        assert!(!HAS_PRODUCED.load(Acquire));
+
+        // A valid producer write sets HAS_PRODUCED and enables exact consumer detection across two frames.
+        dispatch_classified(CLASS_PRODUCER, "aaaaaaaaaaaaaaaa", &[(0x2000_0000, 0x100)], &[], 10);
+        assert!(HAS_PRODUCED.load(Acquire));
+        dispatch_classified(CLASS_CHECK, "0123456789abcdef", &[], &[(0x2000_0000, 0x10)], 10);
+        assert!(!consumed(), "single frame sighting stays pending");
+        dispatch_classified(CLASS_CHECK, "0123456789abcdef", &[], &[(0x2000_0000, 0x10)], 11);
+        assert!(consumed(), "second frame confirms consumer");
+
+        reset_for_test(true, 1, 2);
+    }
+}

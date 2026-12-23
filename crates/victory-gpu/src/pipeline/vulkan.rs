@@ -144,6 +144,11 @@ static LAYOUT: OnceLock<Option<Layout>> = OnceLock::new();
 /// having no set bound.
 pub(super) static BOUND: OnceLock<Option<Arc<Bound>>> = OnceLock::new();
 
+/// Compact `Copy` descriptor-bind template populated once when [`BOUND`] is
+/// created against [`LAYOUT`], avoiding repeated `OnceLock`/`Arc` indirections
+/// on the `sets_command_for` hot path.
+static SETS_TEMPLATE: OnceLock<victory_vulkan::pipeline::SetsTemplate> = OnceLock::new();
+
 /// Graphics pipelines made, and refused, since the start: what a report says
 /// instead of leaving a pipeline that never appeared to be guessed at.
 static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -664,21 +669,28 @@ pub(crate) fn sets_command_at(offset: u32) -> Option<Command> {
 
 /// [`sets_command_at`] at either bind point: a dispatch reads its sets from
 /// the compute point, which a graphics bind does not touch.
+#[inline]
 pub(crate) fn sets_command_for(offset: u32, point: Point) -> Option<Command> {
-    let bound = BOUND.get()?.as_ref()?;
-    let layout = LAYOUT.get()?.as_ref()?;
-    if bound.uses_push_descriptor() {
-        Some(Command::PushDescriptorBuffer {
+    if let Some(template) = SETS_TEMPLATE.get() {
+        if let Some(cmd) = template.push_command(offset, point) {
+            return Some(cmd);
+        }
+        let bound = BOUND.get()?.as_ref()?;
+        let layout = LAYOUT.get()?.as_ref()?;
+        return Some(Command::BindDescriptorSets {
             point,
             layout: layout.handle(),
-            set: victory_vulkan::pipeline::PARAMETERS_SET,
-            binding: victory_vulkan::pipeline::PARAMETERS_BINDING,
-            buffer: bound.parameters_buffer(),
-            offset: u64::from(offset),
-            range: victory_vulkan::pipeline::PARAMETERS_SLICE_BYTES,
-            sampled_set: bound.sampled_set(),
-            storage_set: bound.storage_set(),
-        })
+            first_set: bound.first_set(),
+            sets: bound.all().to_vec(),
+            dynamic_offsets: vec![offset],
+        });
+    }
+    let bound = BOUND.get()?.as_ref()?;
+    let layout = LAYOUT.get()?.as_ref()?;
+    let template = victory_vulkan::pipeline::SetsTemplate::new(layout, bound);
+    let _ = SETS_TEMPLATE.set(template);
+    if let Some(cmd) = template.push_command(offset, point) {
+        Some(cmd)
     } else {
         Some(Command::BindDescriptorSets {
             point,
@@ -718,7 +730,7 @@ pub(super) fn layout_with_sets(device: &Device, shaders: &[Arc<Shader>]) -> Opti
 /// layout: two would be two pools and two parameter blocks for the same
 /// shaders. A refusal is remembered the same way a refused pipeline is.
 fn bound(device: &Device, layout: &Layout) -> Option<Arc<Bound>> {
-    BOUND
+    let bound = BOUND
         .get_or_init(|| match Bound::new(device, layout) {
             Ok(bound) => {
                 tracing::info!(
@@ -728,6 +740,7 @@ fn bound(device: &Device, layout: &Layout) -> Option<Arc<Bound>> {
                 );
                 let bound = Arc::new(bound);
                 super::sampler_state::flush(&bound);
+                let _ = SETS_TEMPLATE.set(victory_vulkan::pipeline::SetsTemplate::new(layout, &bound));
                 Some(bound)
             }
             Err(why) => {
@@ -735,7 +748,13 @@ fn bound(device: &Device, layout: &Layout) -> Option<Arc<Bound>> {
                 None
             }
         })
-        .clone()
+        .clone();
+    if let Some(ref b) = bound
+        && SETS_TEMPLATE.get().is_none()
+    {
+        let _ = SETS_TEMPLATE.set(victory_vulkan::pipeline::SetsTemplate::new(layout, b));
+    }
+    bound
 }
 
 /// First graphics stage that Vulkan graphics does not translate yet.
@@ -1177,6 +1196,16 @@ mod tests {
         let arc_m = bench_made("MADE_CACHE (512, Arc::clone)", 1);
         let zc_m = bench_made("MADE_CACHE (512, zero-Arc-bounce)", 2);
         println!("  MADE speedup: Arc={:.2}x, zero-Arc={:.2}x", old_m / arc_m, old_m / zc_m);
+    }
+
+    #[test]
+    fn sets_template_is_copy_and_fits_in_a_cache_line() {
+        fn assert_copy<T: Copy + Send + Sync>() {}
+        assert_copy::<victory_vulkan::pipeline::SetsTemplate>();
+        assert!(std::mem::size_of::<victory_vulkan::pipeline::SetsTemplate>() <= 64);
+        if SETS_TEMPLATE.get().is_none() && BOUND.get().is_none() {
+            assert!(sets_command_for(0, victory_vulkan::stream::handles::graphics()).is_none());
+        }
     }
 }
 

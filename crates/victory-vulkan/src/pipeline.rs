@@ -822,8 +822,13 @@ pub fn parameters_address(offset: u64) -> Option<u64> {
     }
 }
 
-static PARAMETERS_RING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static LAST_PARAM_OFFSET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[repr(align(64))]
+struct CacheAligned<T>(T);
+
+static PARAMETERS_RING: CacheAligned<std::sync::atomic::AtomicU64> =
+    CacheAligned(std::sync::atomic::AtomicU64::new(0));
+static LAST_PARAM_OFFSET: CacheAligned<std::sync::atomic::AtomicU32> =
+    CacheAligned(std::sync::atomic::AtomicU32::new(0));
 
 /// The `u64` of a slice that says *which* slice it is (slot 63, the last of the
 /// 64 a 512-byte slice holds).
@@ -863,13 +868,35 @@ pub const SLICE_SERIAL_SLOT: u32 = 61;
 /// without fighting over a slot only if the stamping keeps to its own two.
 pub const POINTER_CHECK_SLOT: u32 = 62;
 
-static SLICE_STAMPING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+/// Cached env switch encoded as `0` = uninitialized, `1` = false, `2` = true.
+#[inline(always)]
+fn cached_flag(slot: &std::sync::atomic::AtomicU8, init: fn() -> bool) -> bool {
+    match slot.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_cached_flag(slot, init),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn init_cached_flag(slot: &std::sync::atomic::AtomicU8, init: fn() -> bool) -> bool {
+    let on = init();
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Release);
+    on
+}
+
+static SLICE_STAMPING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static SLICE_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static LAST_STAMP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+fn init_stamping() -> bool {
+    std::env::var_os("VICTORY_SLICE_STAMP").is_some_and(|v| v == "1")
+}
+
+#[inline(always)]
 fn stamping() -> bool {
-    *SLICE_STAMPING
-        .get_or_init(|| std::env::var_os("VICTORY_SLICE_STAMP").is_some_and(|v| v == "1"))
+    cached_flag(&SLICE_STAMPING, init_stamping)
 }
 
 /// The stamp the last written slice carries: the number a shader's `slice`
@@ -880,7 +907,7 @@ pub fn last_stamp() -> u32 {
 
 /// Returns the dynamic byte offset of the most recently published parameter slice.
 pub fn last_parameters_offset() -> u32 {
-    LAST_PARAM_OFFSET.load(std::sync::atomic::Ordering::Relaxed)
+    LAST_PARAM_OFFSET.0.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// [`write_parameters`] for a compute dispatch: a slice of its own that does
@@ -956,7 +983,7 @@ pub fn restore_parameters(bytes: &[u8]) -> bool {
 /// parameters ring buffer and returns its dynamic byte offset.
 pub fn write_parameters(words: &[(u32, u64)]) -> u32 {
     let off = write_slice(words);
-    LAST_PARAM_OFFSET.store(off, std::sync::atomic::Ordering::Relaxed);
+    LAST_PARAM_OFFSET.0.store(off, std::sync::atomic::Ordering::Relaxed);
     // The offset a push must name to read this write. Two numbers, one line:
     // a shader that loads zeros while the host wrote an address is either a
     // different slice (these disagree) or the same one (they agree, and the
@@ -970,7 +997,7 @@ pub fn write_parameters(words: &[(u32, u64)]) -> u32 {
         });
         if n <= 8 || n.is_power_of_two() {
             tracing::info!(
-                serial = PUBLISH_SERIAL.load(std::sync::atomic::Ordering::Relaxed),
+                serial = PUBLISH_SERIAL.0.load(std::sync::atomic::Ordering::Relaxed),
                 offset = off,
                 slice = off / PARAMETERS_SLICE_BYTES as u32,
                 stamp = last_stamp(),
@@ -986,15 +1013,23 @@ pub fn write_parameters(words: &[(u32, u64)]) -> u32 {
     off
 }
 
-/// The number of publishes [`write_parameters`] has made: the serial a slice
-/// carries in [`SLICE_SERIAL_SLOT`].
-static PUBLISH_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The number of stamped publishes [`write_slice`] has made: the serial a slice
+/// carries in [`SLICE_SERIAL_SLOT`] when `VICTORY_SLICE_STAMP=1`.
+static PUBLISH_SERIAL: CacheAligned<std::sync::atomic::AtomicU64> =
+    CacheAligned(std::sync::atomic::AtomicU64::new(0));
 
 /// Test hook: 0 = the switch decides, 1 = compose, 2 = in place.
 #[cfg(test)]
 static COMPOSE_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+static SLICE_COMPOSE_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn init_slice_compose() -> bool {
+    std::env::var_os("VICTORY_SLICE_COMPOSE").is_none_or(|v| v != "0")
+}
+
 /// `VICTORY_SLICE_COMPOSE` (default on, `=0` = zero the slice in the ring and patch it in place).
+#[inline(always)]
 fn slice_compose() -> bool {
     #[cfg(test)]
     match COMPOSE_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1002,12 +1037,88 @@ fn slice_compose() -> bool {
         2 => return false,
         _ => {}
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SLICE_COMPOSE").is_none_or(|v| v != "0"))
+    cached_flag(&SLICE_COMPOSE_STATE, init_slice_compose)
+}
+
+static PTR_CHECK_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[inline(always)]
+fn ptr_check_enabled() -> bool {
+    cached_flag(&PTR_CHECK_STATE, crate::command::pointer_check_enabled)
+}
+
+#[inline(always)]
+fn next_publish_serial(is_stamping: bool) -> u64 {
+    if is_stamping {
+        PUBLISH_SERIAL.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    } else {
+        0
+    }
+}
+
+/// Populates `u64_ptr` (pointing to `PARAMETERS_SLICE_BYTES` zeroed bytes).
+///
+/// # Safety
+/// `u64_ptr` must be valid for unaligned writes across `PARAMETERS_SLICE_BYTES` bytes.
+#[inline]
+unsafe fn fill_slice(
+    u64_ptr: *mut u64,
+    words: &[(u32, u64)],
+    seq_index: u64,
+    is_stamping: bool,
+    serial: u64,
+) {
+    unsafe {
+        for &(slot, value) in words {
+            let at = slot as usize * 8;
+            if at + 8 > PARAMETERS_SLICE_BYTES as usize {
+                continue;
+            }
+            u64_ptr.add(slot as usize).write_unaligned(value);
+        }
+        // `VICTORY_PTR_CHECK`: the guard reads the imported-range table's
+        // address from [`POINTER_CHECK_SLOT`], so every slice carries it. Only
+        // when the switch is on — unset, the slot keeps whatever the title
+        // wrote there and the guard's null test refuses every access, so an
+        // unchecked run is unaffected.
+        if ptr_check_enabled()
+            && !words.iter().any(|(slot, _)| *slot == POINTER_CHECK_SLOT)
+            && let Some(address) = crate::sanitize::table_address()
+        {
+            u64_ptr
+                .add(POINTER_CHECK_SLOT as usize)
+                .write_unaligned(address);
+        }
+        if is_stamping
+            && !words
+                .iter()
+                .any(|(slot, _)| *slot == SLICE_STAMP_SLOT || *slot == SLICE_INDEX_SLOT)
+        {
+            let seq = SLICE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            LAST_STAMP.store(seq, std::sync::atomic::Ordering::Relaxed);
+            u64_ptr
+                .add(SLICE_STAMP_SLOT as usize)
+                .write_unaligned(u64::from(seq));
+            u64_ptr
+                .add(SLICE_INDEX_SLOT as usize)
+                .write_unaligned(seq_index);
+        }
+        // `VICTORY_MESH_PROBE`: the counter buffer, in the slot the stamping would take.
+        if !is_stamping
+            && let Some(address) = crate::mesh_probe::address()
+            && !words.iter().any(|(slot, _)| *slot == crate::mesh_probe::SLOT)
+        {
+            u64_ptr.add(crate::mesh_probe::SLOT as usize).write_unaligned(address);
+        }
+        if is_stamping && !words.iter().any(|(slot, _)| *slot == SLICE_SERIAL_SLOT) {
+            u64_ptr
+                .add(SLICE_SERIAL_SLOT as usize)
+                .write_unaligned(serial);
+        }
+    }
 }
 
 fn write_slice(words: &[(u32, u64)]) -> u32 {
-    let serial = PUBLISH_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let Some(base) = PARAMETERS.get() else {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -1019,6 +1130,8 @@ fn write_slice(words: &[(u32, u64)]) -> u32 {
         }
         return 0;
     };
+    let is_stamping = stamping();
+    let serial = next_publish_serial(is_stamping);
     trace_words(words);
     // The GPU must have run everything that carried this slice before it is
     // rewritten: a draw whose root arguments are replaced under it reads
@@ -1029,7 +1142,7 @@ fn write_slice(words: &[(u32, u64)]) -> u32 {
     // number of times (`crate::slice_carry`).
     let mut tries = 0;
     let turn = loop {
-        let turn = PARAMETERS_RING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let turn = PARAMETERS_RING.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tries += 1;
         if crate::stats::claim_slice(turn % PARAMETERS_SLICES, turn / PARAMETERS_SLICES) {
             break turn;
@@ -1050,75 +1163,32 @@ fn write_slice(words: &[(u32, u64)]) -> u32 {
         // `VICTORY_SLICE_COMPOSE` (default on): the slice is built in a stack copy and written to the ring once, line by line.
         // The ring is write-combined memory: zeroing 1 KiB and then patching its lines word by word opens the combining
         // buffers again for lines already pushed out.
-        let mut staged = [0u64; (PARAMETERS_SLICE_BYTES / 8) as usize];
-        let compose = slice_compose();
-        let u64_ptr = if compose {
-            staged.as_mut_ptr()
+        if slice_compose() {
+            let mut staged = [0u64; (PARAMETERS_SLICE_BYTES / 8) as usize];
+            fill_slice(staged.as_mut_ptr(), words, seq_index, is_stamping, serial);
+            std::ptr::copy_nonoverlapping(staged.as_ptr(), slice_ptr.cast::<u64>(), staged.len());
         } else {
             std::ptr::write_bytes(slice_ptr, 0, PARAMETERS_SLICE_BYTES as usize);
-            slice_ptr.cast::<u64>()
-        };
-        for &(slot, value) in words {
-            let at = slot as usize * 8;
-            if at + 8 > PARAMETERS_SLICE_BYTES as usize {
-                continue;
-            }
-            u64_ptr.add(slot as usize).write_unaligned(value);
-        }
-        // `VICTORY_PTR_CHECK`: the guard reads the imported-range table's
-        // address from [`POINTER_CHECK_SLOT`], so every slice carries it. Only
-        // when the switch is on — unset, the slot keeps whatever the title
-        // wrote there and the guard's null test refuses every access, so an
-        // unchecked run is unaffected.
-        static PTR_CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        // Read once: the switch reads the environment (its lock and an allocation) and this runs
-        // for every slice of every recording thread.
-        if *PTR_CHECK.get_or_init(crate::command::pointer_check_enabled)
-            && !words.iter().any(|(slot, _)| *slot == POINTER_CHECK_SLOT)
-            && let Some(address) = crate::sanitize::table_address()
-        {
-            u64_ptr
-                .add(POINTER_CHECK_SLOT as usize)
-                .write_unaligned(address);
-        }
-        if stamping()
-            && !words
-                .iter()
-                .any(|(slot, _)| *slot == SLICE_STAMP_SLOT || *slot == SLICE_INDEX_SLOT)
-        {
-            let seq = SLICE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            LAST_STAMP.store(seq, std::sync::atomic::Ordering::Relaxed);
-            u64_ptr
-                .add(SLICE_STAMP_SLOT as usize)
-                .write_unaligned(u64::from(seq));
-            u64_ptr
-                .add(SLICE_INDEX_SLOT as usize)
-                .write_unaligned(seq_index);
-        }
-        // `VICTORY_MESH_PROBE`: the counter buffer, in the slot the stamping would take.
-        if !stamping()
-            && let Some(address) = crate::mesh_probe::address()
-            && !words.iter().any(|(slot, _)| *slot == crate::mesh_probe::SLOT)
-        {
-            u64_ptr.add(crate::mesh_probe::SLOT as usize).write_unaligned(address);
-        }
-        if stamping() && !words.iter().any(|(slot, _)| *slot == SLICE_SERIAL_SLOT) {
-            u64_ptr
-                .add(SLICE_SERIAL_SLOT as usize)
-                .write_unaligned(serial);
-        }
-        if compose {
-            std::ptr::copy_nonoverlapping(staged.as_ptr(), slice_ptr.cast::<u64>(), staged.len());
+            fill_slice(slice_ptr.cast::<u64>(), words, seq_index, is_stamping, serial);
         }
     }
     byte_offset as u32
 }
 
+#[inline(always)]
 fn trace_words(words: &[(u32, u64)]) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SAID: AtomicU64 = AtomicU64::new(0);
     // Read first: past the first four this is a load of a line nobody writes any more.
-    if SAID.load(Ordering::Relaxed) < 4 && SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+    if SAID.load(Ordering::Relaxed) < 4 {
+        trace_words_cold(&SAID, words);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn trace_words_cold(said: &std::sync::atomic::AtomicU64, words: &[(u32, u64)]) {
+    if said.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::info!(
             words = ?words.iter().take(4).collect::<Vec<_>>(),
             "root arguments written into the block"
@@ -1540,6 +1610,60 @@ impl Bound {
         self.sets
             .as_ref()
             .and_then(|sets| sets.get(PARAMETERS_SET as usize))
+    }
+}
+
+/// Compact `Copy` descriptor-bind metadata cached once alongside [`Layout`] and
+/// [`Bound`] so callers can build `Command::PushDescriptorBuffer` with one load.
+#[derive(Clone, Copy, Debug)]
+pub struct SetsTemplate {
+    uses_push_descriptor: bool,
+    layout: vk::PipelineLayout,
+    buffer: vk::Buffer,
+    sampled_set: Option<vk::DescriptorSet>,
+    storage_set: Option<vk::DescriptorSet>,
+}
+
+impl SetsTemplate {
+    /// Builds the template for a `(layout, bound)` pair.
+    pub fn new(layout: &Layout, bound: &Bound) -> Self {
+        Self {
+            uses_push_descriptor: bound.uses_push_descriptor(),
+            layout: layout.handle(),
+            buffer: bound.parameters_buffer(),
+            sampled_set: bound.sampled_set(),
+            storage_set: bound.storage_set(),
+        }
+    }
+
+    /// Whether set 0 uses Vulkan 1.4 `pushDescriptor`.
+    #[inline(always)]
+    pub fn uses_push_descriptor(self) -> bool {
+        self.uses_push_descriptor
+    }
+
+    /// Builds `Command::PushDescriptorBuffer` directly from this template, or
+    /// `None` when push descriptors are not enabled.
+    #[inline(always)]
+    pub fn push_command(
+        self,
+        offset: u32,
+        point: vk::PipelineBindPoint,
+    ) -> Option<crate::stream::Command> {
+        if !self.uses_push_descriptor {
+            return None;
+        }
+        Some(crate::stream::Command::PushDescriptorBuffer {
+            point,
+            layout: self.layout,
+            set: PARAMETERS_SET,
+            binding: PARAMETERS_BINDING,
+            buffer: self.buffer,
+            offset: u64::from(offset),
+            range: PARAMETERS_SLICE_BYTES,
+            sampled_set: self.sampled_set,
+            storage_set: self.storage_set,
+        })
     }
 }
 
@@ -2180,5 +2304,75 @@ mod tests {
     #[test]
     fn the_entry_point_is_the_name_the_emitter_uses() {
         assert_eq!(ENTRY_POINT.to_str(), Ok("main"));
+    }
+
+    #[test]
+    fn sets_template_builds_push_descriptor_command_only_when_enabled() {
+        use ash::vk::Handle as _;
+        let layout = vk::PipelineLayout::from_raw(0x111);
+        let buffer = vk::Buffer::from_raw(0x222);
+        let sampled = vk::DescriptorSet::from_raw(0x333);
+        let storage = vk::DescriptorSet::from_raw(0x444);
+
+        let push = SetsTemplate {
+            uses_push_descriptor: true,
+            layout,
+            buffer,
+            sampled_set: Some(sampled),
+            storage_set: Some(storage),
+        };
+        assert!(push.uses_push_descriptor());
+        match push.push_command(2048, vk::PipelineBindPoint::COMPUTE) {
+            Some(crate::stream::Command::PushDescriptorBuffer {
+                point,
+                layout: got_layout,
+                set,
+                binding,
+                buffer: got_buffer,
+                offset,
+                range,
+                sampled_set,
+                storage_set,
+            }) => {
+                assert_eq!(point, vk::PipelineBindPoint::COMPUTE);
+                assert_eq!(got_layout, layout);
+                assert_eq!(set, PARAMETERS_SET);
+                assert_eq!(binding, PARAMETERS_BINDING);
+                assert_eq!(got_buffer, buffer);
+                assert_eq!(offset, 2048);
+                assert_eq!(range, PARAMETERS_SLICE_BYTES);
+                assert_eq!(sampled_set, Some(sampled));
+                assert_eq!(storage_set, Some(storage));
+            }
+            _ => panic!("expected PushDescriptorBuffer"),
+        }
+
+        let sets = SetsTemplate {
+            uses_push_descriptor: false,
+            ..push
+        };
+        assert!(!sets.uses_push_descriptor());
+        assert!(sets.push_command(2048, vk::PipelineBindPoint::GRAPHICS).is_none());
+    }
+
+    #[test]
+    fn cached_flag_and_publish_serial_fast_paths() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let off = AtomicU8::new(0);
+        assert!(!cached_flag(&off, || false));
+        assert_eq!(off.load(Ordering::Relaxed), 1);
+        assert!(!cached_flag(&off, || panic!("init must run once")));
+
+        let on = AtomicU8::new(0);
+        assert!(cached_flag(&on, || true));
+        assert_eq!(on.load(Ordering::Relaxed), 2);
+        assert!(cached_flag(&on, || panic!("init must run once")));
+
+        assert!(std::mem::align_of::<CacheAligned<std::sync::atomic::AtomicU64>>() >= 64);
+        assert!(std::mem::align_of::<CacheAligned<std::sync::atomic::AtomicU32>>() >= 64);
+        let before = PUBLISH_SERIAL.0.load(Ordering::Relaxed);
+        assert_eq!(next_publish_serial(false), 0);
+        assert_eq!(PUBLISH_SERIAL.0.load(Ordering::Relaxed), before);
+        assert!(next_publish_serial(true) > before);
     }
 }
