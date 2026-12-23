@@ -8,7 +8,7 @@ use super::{This, count_dispatch, count_draw, record_call};
 /// exactly what this module never pushes. Kept as counters rather than a
 /// comment beside `drawn=0`, because a comment cannot fail when it stops
 /// being true and a counter that rises is a frame that started drawing.
-static PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PASSES: crate::sharded::Sharded = crate::sharded::Sharded::new();
 static PIPELINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How many times the title *asked* to bind a pipeline, and with how
@@ -16,8 +16,8 @@ static PIPELINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// The pair is what separates "the title never asked" from "it asked and
 /// the request was dropped", which `pushed()` alone cannot say.
 static ASKED_PIPELINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static ASKED_TARGETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static TARGET_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ASKED_TARGETS: crate::sharded::Sharded = crate::sharded::Sharded::new();
+static TARGET_CALLS: crate::sharded::Sharded = crate::sharded::Sharded::new();
 
 /// `SetPipelineState` arrived.
 pub(super) fn saw_pipeline() {
@@ -26,18 +26,17 @@ pub(super) fn saw_pipeline() {
 
 /// `OMSetRenderTargets` arrived with `count` targets.
 pub(super) fn saw_targets(count: u32) {
-    TARGET_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    ASKED_TARGETS.fetch_add(u64::from(count), std::sync::atomic::Ordering::Relaxed);
+    TARGET_CALLS.add(1);
+    ASKED_TARGETS.add(u64::from(count));
 }
 
 /// `(calls to OMSetRenderTargets, targets those calls named, calls to
 /// SetPipelineState)` ever.
 pub(crate) fn asked() -> (u64, u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
     (
-        TARGET_CALLS.load(Relaxed),
-        ASKED_TARGETS.load(Relaxed),
-        ASKED_PIPELINES.load(Relaxed),
+        TARGET_CALLS.get(),
+        ASKED_TARGETS.get(),
+        ASKED_PIPELINES.load(std::sync::atomic::Ordering::Relaxed),
     )
 }
 
@@ -55,15 +54,14 @@ pub(super) fn pushed_pipeline() {
 /// A rendering pass opened on a title's targets ([`targets`]): the other half
 /// of `CommandBuffer::can_draw`.
 pub(super) fn pushed_pass() {
-    PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PASSES.add(1);
 }
 
 /// The two counts. `PASSES` rises when a rendering pass is opened -- which
 /// nothing does yet -- and `PIPELINES` when a title pipeline is bound as a
 /// Vulkan one. [`asked`] says whether the title asked at all.
 pub(crate) fn pushed() -> (u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    (PASSES.load(Relaxed), PIPELINES.load(Relaxed))
+    (PASSES.get(), PIPELINES.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 // `draw`, `draw_indexed` and `dispatch` are recorded with their own
@@ -443,7 +441,7 @@ pub(super) extern "win64" fn targets(
     let mut depth_pair: Option<(u64, u64, i32)> = None;
     let mut first_color: Option<crate::object::This> = None;
     let mut first_color_sub = (0u32, 0u32);
-    let mut color_formats: Vec<i32> = Vec::new();
+    let mut color_formats: smallvec::SmallVec<[i32; 8]> = smallvec::SmallVec::new();
     let mut depth_format: Option<i32> = None;
     let mut extent = (0u32, 0u32);
     let last = views.len();
@@ -456,33 +454,36 @@ pub(super) extern "win64" fn targets(
         }
         // A depth view is recorded under its own tag (`descriptor::create_dsv`)
         // and is a target exactly as a colour view is, so both tags answer
-        // here; the first frame reported `vDSV` handles only ever refused.
-        let Some(record) = crate::descriptor::rtv_record(view)
-            .or_else(|| crate::descriptor::dsv_record(view))
-        else {
+        // here; check the matching tag first to avoid missing RTV on depth slots.
+        let is_depth = at >= last;
+        let record = if is_depth {
+            crate::descriptor::dsv_record(view).or_else(|| crate::descriptor::rtv_record(view))
+        } else {
+            crate::descriptor::rtv_record(view).or_else(|| crate::descriptor::dsv_record(view))
+        };
+        let Some(record) = record else {
             crate::target::missed(view);
             continue;
         };
         let Some(desc) = crate::resource::description_of(record.resource) else {
             continue;
         };
-        if crate::target::image(queue.device(), record.resource, &desc).is_none() {
-            continue;
-        }
         // The view the title's RTV/DSV description names: one mip and slice of
         // the resource gets an attachment view of its own, sized as the mip
         // (`target::attach`; `VICTORY_TARGET_SUBVIEWS=0` = the whole-resource view).
         let sub = record
             .desc_words()
             .map_or(crate::target::attach::ViewSub { mip: 0, first: 0, size: 1 }, |w| {
-                crate::target::attach::view_sub(w, at >= last)
+                crate::target::attach::view_sub(w, is_depth)
             });
-        let Some(attached) = crate::target::attach::attachment(queue.device(), record.resource, sub) else {
+        let Some(attached) =
+            crate::target::attach::ensure_and_attach(queue.device(), record.resource, &desc, sub)
+        else {
             continue;
         };
         if attached.mip != 0 || attached.layer != 0 {
             super::rect_clear::note_named_sub_view();
-            note_slice_view(&attached, at >= last);
+            note_slice_view(&attached, is_depth);
         }
         let (image, handle, format, width, height) =
             (attached.image, attached.view, attached.format, attached.width, attached.height);
@@ -491,7 +492,7 @@ pub(super) extern "win64" fn targets(
         }
         // `views` had `count` colour targets, so the handle at `last` is the
         // depth one -- which is how the call itself names it.
-        if at >= last {
+        if is_depth {
             depth_pair = Some((image, handle, format));
             depth_format = Some(format);
         } else {
@@ -510,7 +511,6 @@ pub(super) extern "win64" fn targets(
     if color.is_empty() && depth_pair.is_none() {
         return;
     }
-    crate::pipeline::draw_state::edit(this, |d| d.formats = Some(std::sync::Arc::new((color_formats, depth_format))));
     // The frame's colour target, which is what a `Present` shows: the first of
     // the pass's colour attachments is the one a screenshot reads back.
     if let Some(resource) = first_color {
@@ -520,6 +520,9 @@ pub(super) extern "win64" fn targets(
     // `pipeline::inject::passes` captures the up-to-date descriptor sets.
     let pending_sets = super::roots::flush_if_dirty(this, false)
         .and_then(crate::pipeline::vulkan::sets_command_at);
+    // Update pass formats (reusing the existing Arc when unchanged) and record
+    // pass-open state under one shard lock before locking the list stream.
+    crate::pipeline::draw_state::set_formats_and_open_pass(this, &color_formats, depth_format);
     let Some(mut list) = super::vulkan(this) else {
         return;
     };
@@ -533,7 +536,6 @@ pub(super) extern "win64" fn targets(
     // and vertex buffers, *then* sets the targets and draws, so the state a
     // submission injects at the top of the pass is this one, not the list's
     // final state (`pipeline::inject::passes`).
-    crate::pipeline::draw_state::note_pass_open(this);
     list.stream_mut().push(Command::EndRendering);
     list.stream_mut().push(Command::BeginTarget {
         color: color
@@ -562,7 +564,7 @@ pub(super) extern "win64" fn targets(
     {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Ordering::Relaxed) < 3 {
+        if SAID.load(Ordering::Relaxed) < 3 && SAID.fetch_add(1, Ordering::Relaxed) < 3 {
             tracing::info!(
                 width = extent.0,
                 height = extent.1,
@@ -655,7 +657,7 @@ pub(super) extern "win64" fn viewports(this: This, count: u32, views: *const [f3
     {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+        if SAID.load(Ordering::Relaxed) < 4 && SAID.fetch_add(1, Ordering::Relaxed) < 4 {
             tracing::info!(count, views = ?all, "the title states a viewport");
         }
     }

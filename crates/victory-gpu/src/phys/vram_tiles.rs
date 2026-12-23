@@ -236,7 +236,7 @@ fn store_map(reg: &TileRegistry<Arc<TileState>>, map: TileMap) {
     let blood = crate::resource::range_blood::enabled();
     let update_eytz = blood && PROT_NONE_EYTZ_GEN.load(Relaxed) != pn_gen;
     if update_eytz {
-        let eytz = victory_blood::range_scan::EytzRanges::from_spans(map.prot_none_spans.clone());
+        let eytz = victory_blood::range_scan::EytzRanges::from_spans(map.prot_none_spans.as_ref().clone());
         PROT_NONE_EYTZ.store(Arc::new((pn_gen, eytz)));
         PROT_NONE_EYTZ_REBUILDS.fetch_add(1, Relaxed);
     } else if blood {

@@ -392,7 +392,7 @@ mod tests {
 
         // Also verify TileMap::readable_end parity with cap_one across holes + caps.
         let mut tmap = victory_devmem::vram_tiles::TileMap::default();
-        tmap.prot_none_spans = holes.clone();
+        tmap.prot_none_spans = std::sync::Arc::new(holes.clone());
         for a in probes {
             for len in [0x1000u64, 0x10000, 0x100000] {
                 let end = a.saturating_add(len);

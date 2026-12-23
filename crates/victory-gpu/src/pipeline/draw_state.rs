@@ -119,8 +119,35 @@ impl Deref for Draw {
 }
 
 /// Records list `this`'s state as a pass opens.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn note_pass_open(this: crate::object::This) {
     with_list(this, |d| {
+        let at = Arc::clone(&d.state);
+        Arc::make_mut(&mut d.opens).push(at);
+        // The pass's top re-states the whole block (`inject`), so the list is
+        // told the next change in full.
+        d.sent = None;
+        d.sent_gen = None;
+    });
+}
+
+/// Sets list `this`'s pass formats (reusing the existing `Arc<Formats>` when
+/// unchanged) and records the list's state as a pass opens under one shard lock.
+pub(crate) fn set_formats_and_open_pass(
+    this: crate::object::This,
+    color_formats: &[i32],
+    depth_format: Option<i32>,
+) {
+    with_list(this, |d| {
+        let same = d
+            .formats
+            .as_deref()
+            .is_some_and(|(colors, depth)| colors.as_slice() == color_formats && *depth == depth_format);
+        if !same {
+            d.state_gen = d.state_gen.wrapping_add(1);
+            Arc::make_mut(&mut d.state).formats =
+                Some(Arc::new((color_formats.to_vec(), depth_format)));
+        }
         let at = Arc::clone(&d.state);
         Arc::make_mut(&mut d.opens).push(at);
         // The pass's top re-states the whole block (`inject`), so the list is
@@ -292,6 +319,62 @@ mod tests {
         // An untouched list's empty state is shared, and changing one list
         // leaves it empty for the next.
         assert_eq!(snapshot(list(0x3010)).stride, None);
+        reset(a);
+        reset(b);
+    }
+
+    #[test]
+    fn set_formats_and_open_pass_reuses_unchanged_arc_and_opens_pass() {
+        let _serial = crate::test_serial::lock();
+        let a = list(0x4000);
+        edit(a, |d| d.stride = Some(16));
+        set_sent(a, None);
+
+        // First call allocates and stores formats, records pass open, clears sent.
+        set_formats_and_open_pass(a, &[37, 42], Some(45));
+        let first = snapshot(a);
+        let first_arc = Arc::clone(first.formats.as_ref().expect("formats set"));
+        assert_eq!(first_arc.as_ref(), &(vec![37, 42], Some(45)));
+        assert_eq!(first.opens.len(), 1);
+        assert!(Arc::ptr_eq(first.opens[0].formats.as_ref().unwrap(), &first_arc));
+        assert!(first.sent.is_none());
+        assert!(first.sent_gen.is_none());
+
+        // Second call with identical formats reuses the exact same Arc pointer.
+        let gen_before = first.state_gen;
+        set_formats_and_open_pass(a, &[37, 42], Some(45));
+        let second = snapshot(a);
+        let second_arc = Arc::clone(second.formats.as_ref().expect("formats set"));
+        assert!(Arc::ptr_eq(&first_arc, &second_arc));
+        assert_eq!(second.state_gen, gen_before);
+        assert_eq!(second.opens.len(), 2);
+        assert!(Arc::ptr_eq(second.opens[1].formats.as_ref().unwrap(), &first_arc));
+
+        // Third call with changed formats allocates a new Arc, bumps state_gen, and opens pass.
+        set_formats_and_open_pass(a, &[37], None);
+        let third = snapshot(a);
+        let third_arc = Arc::clone(third.formats.as_ref().expect("formats set"));
+        assert!(!Arc::ptr_eq(&first_arc, &third_arc));
+        assert_eq!(third_arc.as_ref(), &(vec![37], None));
+        assert_eq!(third.state_gen, gen_before.wrapping_add(1));
+        assert_eq!(third.opens.len(), 3);
+        assert!(Arc::ptr_eq(third.opens[0].formats.as_ref().unwrap(), &first_arc));
+        assert!(Arc::ptr_eq(third.opens[2].formats.as_ref().unwrap(), &third_arc));
+        assert_eq!(third.opens[2].stride, Some(16));
+
+        // Parity with edit + note_pass_open on a separate list.
+        let b = list(0x4008);
+        edit(b, |d| {
+            d.stride = Some(16);
+            d.formats = Some(Arc::new((vec![37, 42], Some(45))));
+        });
+        note_pass_open(b);
+        edit(b, |d| d.formats = Some(Arc::new((vec![37], None))));
+        note_pass_open(b);
+        let ref_snap = snapshot(b);
+        assert_eq!(ref_snap.formats.as_deref(), third.formats.as_deref());
+        assert_eq!(ref_snap.opens.last().and_then(|s| s.formats.as_deref()), third.opens.last().and_then(|s| s.formats.as_deref()));
+
         reset(a);
         reset(b);
     }

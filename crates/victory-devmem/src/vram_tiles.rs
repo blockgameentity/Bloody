@@ -48,7 +48,7 @@ pub struct TileMap {
     /// Sorted, disjoint, merged intervals `[lo, hi)` of pending (protected, not yet bound) pages.
     pub pending_spans: Arc<Vec<(u64, u64)>>,
     /// Sorted, disjoint, merged intervals `[lo, hi)` of `PROT_NONE` tiles (ready and pending).
-    pub prot_none_spans: Vec<(u64, u64)>,
+    pub prot_none_spans: Arc<Vec<(u64, u64)>>,
     /// Host-bound pages (`TileRegistry::bind_host_va`): reachable on the device, not tiles.
     pub host_spans: Arc<Vec<(u64, u64)>>,
     /// `spans` joined with `host_spans` (empty when there are none: `spans` is the reach then).
@@ -106,7 +106,7 @@ impl TileMap {
         Self {
             spans: if spans.is_empty() { empty_spans() } else { Arc::new(spans) },
             pending_spans: empty_spans(),
-            prot_none_spans,
+            prot_none_spans: if prot_none_spans.is_empty() { empty_spans() } else { Arc::new(prot_none_spans) },
             host_spans: empty_spans(),
             reach_spans: empty_spans(),
             prot_none_gen: next_prot_none_gen(),

@@ -159,7 +159,7 @@ impl<T> TileRegistry<T> {
         TileMap {
             spans: if spans.is_empty() { empty_spans() } else { Arc::new(spans) },
             pending_spans: if pending_spans.is_empty() { empty_spans() } else { Arc::new(pending_spans) },
-            prot_none_spans,
+            prot_none_spans: if prot_none_spans.is_empty() { empty_spans() } else { Arc::new(prot_none_spans) },
             host_spans: empty_spans(),
             reach_spans: empty_spans(),
             prot_none_gen: 0,
@@ -188,7 +188,7 @@ impl<T> TileRegistry<T> {
         TileMap {
             spans: if spans.is_empty() { empty_spans() } else { Arc::new(spans) },
             pending_spans: if pending_spans.is_empty() { empty_spans() } else { Arc::new(pending_spans) },
-            prot_none_spans,
+            prot_none_spans: if prot_none_spans.is_empty() { empty_spans() } else { Arc::new(prot_none_spans) },
             host_spans: empty_spans(),
             reach_spans: empty_spans(),
             prot_none_gen: next_prot_none_gen(),
@@ -250,9 +250,14 @@ impl<T> TileRegistry<T> {
             }
         };
         let (prot_none_spans, pn_changed) = if pn.is_empty() {
-            (prev.prot_none_spans.clone(), false)
+            (Arc::clone(&prev.prot_none_spans), false)
         } else {
-            apply_flips_tracked(&prev.prot_none_spans, &pn)
+            let (v, changed) = apply_flips_tracked(&prev.prot_none_spans, &pn);
+            if changed {
+                (if v.is_empty() { empty_spans() } else { Arc::new(v) }, true)
+            } else {
+                (Arc::clone(&prev.prot_none_spans), false)
+            }
         };
         let prot_none_gen = if pn_changed { next_prot_none_gen() } else { prev.prot_none_gen };
         let host_spans = Arc::clone(&prev.host_spans);
@@ -673,6 +678,7 @@ mod tests {
         assert_eq!(m_noop.prot_none_gen, gen0);
         assert!(Arc::ptr_eq(&m_noop.spans, &m0.spans));
         assert!(Arc::ptr_eq(&m_noop.pending_spans, &m0.pending_spans));
+        assert!(Arc::ptr_eq(&m_noop.prot_none_spans, &m0.prot_none_spans));
         assert!(Arc::ptr_eq(&m_noop.host_spans, &m0.host_spans));
         assert!(Arc::ptr_eq(&m_noop.reach_spans, &m0.reach_spans));
 
@@ -683,6 +689,7 @@ mod tests {
         assert_eq!(m1.prot_none_gen, gen0);
         assert!(!Arc::ptr_eq(&m1.spans, &m0.spans));
         assert!(!Arc::ptr_eq(&m1.pending_spans, &m0.pending_spans));
+        assert!(Arc::ptr_eq(&m1.prot_none_spans, &m0.prot_none_spans));
         assert!(Arc::ptr_eq(&m1.host_spans, &m0.host_spans));
         assert!(!Arc::ptr_eq(&m1.reach_spans, &m0.reach_spans));
 
@@ -692,16 +699,19 @@ mod tests {
         assert_eq!(m2, reg.snapshot_map_reference(1 << 40, 0, 512 << 30));
         assert_eq!(m2.prot_none_gen, gen0);
         assert!(Arc::ptr_eq(&m2.pending_spans, &m1.pending_spans));
+        assert!(Arc::ptr_eq(&m2.prot_none_spans, &m1.prot_none_spans));
 
         reg.add_alias((1, 2), 0x105 * P);
         let m3 = reg.snapshot_map_light(&m2).expect("light");
         assert_eq!(m3, reg.snapshot_map_reference(1 << 40, 0, 512 << 30));
         assert_eq!(m3.prot_none_gen, gen0);
+        assert!(Arc::ptr_eq(&m3.prot_none_spans, &m2.prot_none_spans));
 
         reg.demote_page((1, 2), false, false);
         let m4 = reg.snapshot_map_light(&m3).expect("light");
         assert_eq!(m4, reg.snapshot_map_reference(1 << 40, 0, 512 << 30));
         assert_eq!(m4.prot_none_gen, gen0);
+        assert!(Arc::ptr_eq(&m4.prot_none_spans, &m3.prot_none_spans));
 
         // Flip prot_none on (1, 1): ready/pending/host/reach stay Arc-shared, prot_none_gen bumps.
         reg.set_prot_none((1, 1), true);
@@ -711,6 +721,7 @@ mod tests {
         let gen5 = m5.prot_none_gen;
         assert!(Arc::ptr_eq(&m5.spans, &m4.spans));
         assert!(Arc::ptr_eq(&m5.pending_spans, &m4.pending_spans));
+        assert!(!Arc::ptr_eq(&m5.prot_none_spans, &m4.prot_none_spans));
         assert!(Arc::ptr_eq(&m5.host_spans, &m4.host_spans));
         assert!(Arc::ptr_eq(&m5.reach_spans, &m4.reach_spans));
 
@@ -720,12 +731,14 @@ mod tests {
         let m6 = reg.snapshot_map_light(&m5).expect("light");
         assert_eq!(m6, reg.snapshot_map_reference(1 << 40, 0, 512 << 30));
         assert_eq!(m6.prot_none_gen, gen5);
+        assert!(Arc::ptr_eq(&m6.prot_none_spans, &m5.prot_none_spans));
 
         // Demoting a PROT_NONE tile bumps prot_none_gen.
         reg.demote_page((1, 1), false, false);
         let m7 = reg.snapshot_map_light(&m6).expect("light");
         assert_eq!(m7, reg.snapshot_map_reference(1 << 40, 0, 512 << 30));
         assert_ne!(m7.prot_none_gen, gen5);
+        assert!(!Arc::ptr_eq(&m7.prot_none_spans, &m6.prot_none_spans));
     }
 
     #[test]
