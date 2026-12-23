@@ -56,6 +56,23 @@ impl Default for Entry {
     }
 }
 
+/// The first register of each buffer descriptor the slice reads and never loads.
+fn unloaded_buffers(list: &[victory_shader::gfx10::Instruction]) -> Vec<usize> {
+    use victory_shader::gfx10::{Fields, Operand};
+    let loaded = |at: u8| {
+        list.iter().any(|i| match i.fields(false) {
+            Fields::Smem { data: Some(Operand::Scalar { code, dwords }), .. } => (code..code + dwords).contains(&at),
+            _ => false,
+        })
+    };
+    list.iter()
+        .filter_map(|i| match i.fields(false) {
+            Fields::Buffer { rsrc: Operand::Scalar { code, .. }, .. } if !loaded(code) => Some(usize::from(code)),
+            _ => None,
+        })
+        .collect()
+}
+
 impl Walk {
     /// `(SGPRs, VGPRs)` at E.
     fn state(&self, scene: &Scene, e: Entry) -> ([u32; 108], [u32; 256]) {
@@ -70,6 +87,12 @@ impl Walk {
             s[usize::from(high)] = (TLAS >> 40) as u32;
         }
         s[usize::from(self.root)] = 1 << 3 | 6;
+        // A buffer descriptor loaded before the slice would hold the lane value,
+        // which the console reads as a bounded view and the translation as a
+        // stamped one: null on both.
+        for reg in unloaded_buffers(&self.slices[0].console) {
+            s[reg..reg + 4].fill(0);
+        }
         // The tables' 32-bit pointers, as user data.
         for (reg, value) in [(4, LOW_BUFFERS), (5, LOW_TABLE), (6, LOW_HEAP)] {
             s[reg] = value as u32;
@@ -212,37 +235,22 @@ impl Walk {
 }
 
 impl Scene {
-    fn ray_triangles(&self) -> Vec<RayTriangle> {
-        self.triangles
-            .iter()
-            .map(|t| RayTriangle {
-                vertices: t.vertices,
-                opaque: t.opaque,
-                geometry: t.geometry,
-                primitive: t.primitive,
-                instance: 0,
-                custom: self.custom,
-                contribution: self.contribution,
-                mask: 0xff,
-            })
-            .collect()
-    }
-
     /// One opaque triangle in the plane `z = 2`, met at exactly t = `2 - z0` by
     /// a ray along z from `z0`.
     pub(super) fn flat(z0: f32) -> Scene {
         let vertices = [[-1.0, -1.0, 2.0], [0.0, 1.0, 2.0], [1.0, -1.0, 2.0]];
         Scene {
-            triangles: vec![Triangle { vertices, opaque: true, geometry: 1, primitive: 0 }],
+            triangles: vec![Triangle { vertices, opaque: true, geometry: 1, primitive: 0, instance: 0 }],
             contribution: 3,
             custom: 5,
             origin: [0.125, -0.25, z0],
             direction: [0.0, 0.0, 1.0],
+            instances: Vec::new(),
         }
     }
 
     fn empty(&self) -> Scene {
-        Scene { triangles: Vec::new(), ..*self }
+        Scene { triangles: Vec::new(), ..self.clone() }
     }
 }
 
@@ -383,7 +391,7 @@ impl Tally {
         for seed in seeds {
             let scene = Scene::random(seed);
             for k in scene.crossed() {
-                let one = Scene { triangles: vec![scene.triangles[k].clone()], ..scene };
+                let one = Scene { triangles: vec![scene.triangles[k].clone()], ..scene.clone() };
                 if one.triangles[0].opaque || w.hits(std::slice::from_ref(&one), e) {
                     continue;
                 }

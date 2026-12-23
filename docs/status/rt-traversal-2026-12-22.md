@@ -170,6 +170,7 @@ interpreter on the same memory. `RT_SIM_SEEDS=8`:
   ray crosses at most one triangle (2,475 runs): accept-first-hit may pick another otherwise.
 - **Not proved:** a driver's traversal order and precision; code before E; loads far after X.
 - Run: `RT_SIM_SEEDS=8 .swarm/slot cargo nextest run -p victory-spirv-emit rt_sim --run-ignored all --no-capture`.
+- At the default 12 seeds: see section 11, harness fault 6.
 
 ## 9. The cut's input for other tables (`victory_shader::rt_sites::cut::input`)
 
@@ -201,7 +202,7 @@ pair, can run between X and the load (control-flow reachability, not code order)
 Not cut: `f5af2ebd` (PPR, wired but no seed reaches any walk, so never compared), `5443919d` and every table not
 proven, and everything `rt_tables` has added since these 14 and `f5af2ebd` (not looked at).
 
-**Comparison** (`rt_listed_walks_match_the_console`, `#[ignore]`): the console runs the program to E, the scene's ray
+**Comparison** (`rt_listed_walks_match_the_console_{used,others}`, `#[ignore]`): the console runs the program to E, the scene's ray
 is put into the listed ray registers (and their copies and reciprocals), and the console and the translated module
 both go on; every listed output and every field load is compared. t min and t max are drawn apart from origin and
 direction, and every console node test must read the injected ray. `rt_listed_programs_translate_whole` translates
@@ -211,12 +212,86 @@ Found by breaking the lowering on purpose: swapped barycentrics (18 walks differ
 t = t min). So the outputs are told apart and **t min: the console takes a hit at exactly t min**, the lowering
 passes the next float below a positive t min.
 
-**Held open in the test, both sides alike:** `b999ee05`'s pixel class guard (0x250), `3e239f11` walk 7's sphere
-guard (0x50bc), the console's iteration cap; earlier walks are branched over or forced to hit.
+**Held equal on both sides:** the console's iteration cap; earlier walks are branched over or forced to hit. The
+guards before some walks, instances and the ray against several triangles are in section 11.
 
-**Not proven:** anything on a device; the driver's traversal order and precision; instance transforms (identity
-only), more than one instance; t and barycentrics where the ray crosses more than one triangle; `Hit` / `Instance`
-beyond zero against non-zero; wave32 only; code before E.
+## 11. The seven programs the game uses, on scenes of instances (`tests_rt_world`, `tests_rt_listed_run`)
 
-Run: `RT_SIM_SEEDS=60 .swarm/slot cargo nextest run --release -p victory-spirv-emit rt_listed --run-ignored all --no-capture`
-(`RT_LISTED`, `RT_WALK`, `RT_SEED`, `RT_DBG`, `RT_WHY`, `RT_SKIP` narrow or explain).
+**Scenes:** 2 to 4 instances with rotation, non-uniform scale, mirroring (negative determinant), translation,
+their own instance id, contribution, mask (some are masked out) and flags (cull disable, flip facing, force
+opaque or non-opaque, never both), placed so that they overlap; several triangles along the ray, opaque and not,
+some wound the other way. The candidate body rejects some candidates.
+
+**Where the expected values come from:** the console runs the program's own walk over a console-format BVH
+(instance nodes with world-to-object matrices, the title's own transform code, `image_bvh` answered by
+`bvh::triangle` / `bvh::intersect` of the reference interpreter). The translated module asks `sim::rayq`, which
+has its own Möller-Trumbore, its own matrix inversion and its own facing, opacity, mask and cull rules.
+**Shared by both sides, so a mistake there stays hidden:** the triangles' vertices, the instance placement and
+attributes, the world ray, t min and t max, and the shader memory. The host's `dxr_vk::patch_instance` (how the
+title's instance records become Vulkan's) is not exercised.
+
+**What may depend on candidate order**, and so is not compared (each run is made with the triangles in the
+scene's order and reversed):
+- closest-hit walks: the nearest triangle that is opaque or confirmed does not depend on the order, so every
+  output and field load is compared; only where two crossings lie at one t may either be committed (D3D12 leaves
+  ties open), and those runs compare hit or miss.
+- `ACCEPT_FIRST_HIT` walks (`b999ee05`, `09db0e75`): any confirmed hit may end the search, so with two or more
+  crossings only hit or miss is compared. That is their one listed output.
+- nothing else a rejected candidate's body writes is seen: the cut refuses a walk with any other walk-written
+  register read after X (`rt_sites::cut::live`).
+
+**Guards before walks** (`rt_world_guards_both_ways`): what each tests is given both ways and the translated
+module must arrive exactly where the console does. `b999ee05`'s pixel class (walks 0, 1, 2) and the sphere of
+`3e239f11` (walks 5, 7) and `f5ee6f5f` (walks 1, 5, 7) are both covered with both outcomes; the other walks of
+the two sphere programs are reached with the guard either way.
+
+**Result** (runs / hits / field loads compared; every difference count is 0):
+
+| program | walks | one instance, 16 seeds a walk | instanced, 100 seeds a walk |
+|---|---|---|---|
+| `7de70a3e` | 5 | 80 / 26 / 20 | 500 / 217 / 380 |
+| `b999ee05` | 3 | 38 / 11 / 0 | 233 / 76 / 0 |
+| `3e239f11` | 8 | 120 / 20 / 19 | 780 / 168 / 328 |
+| `f5ee6f5f` | 8 | 124 / 21 / 24 | 783 / 186 / 410 |
+| `7a724c7f` | 4 | 52 / 6 / 2 | 326 / 72 / 94 |
+| `09db0e75` | 2 | 32 / 19 / 0 | 200 / 93 / 0 |
+| `de0eb520` | 1 | 16 / 2 / 0 | 100 / 44 / 0 |
+
+The other listed programs on one instance: 0 differences; `f5af2ebd` is still reached by no seed.
+
+**The thin walks:** `f5ee6f5f` walk 7 has 20 hits in 100 runs. `7a724c7f` walk 0 is reached by only 26 of 2,000
+draws and forces every triangle to its alpha-test body; with the body's two material words given small values it
+has 5 hits and 13 loads (before: no hit).
+
+**Harness faults found while doing this** (section 10's earlier counts were affected):
+1. the cut's temporary was the harness's output address, so every run that entered a candidate body was lost;
+2. the module was cut off at X, so walks laid out after X never ran;
+3. the stores ran at the first arrival at X even for a lane that had not passed E;
+4. a branched-over walk left the EXEC register that the code after X restores unset;
+5. `7de70a3e`'s iteration limit is a constant buffer word, random here: at 0 the console's walk tested no node,
+   and the code after X took its "out of iterations" path;
+6. `rt_sim` (section 8): a material descriptor loaded before the cut-out slice held the lane value, which the
+   console read as a bounded view (0) and the translation as a stamped one (random memory). At the default 12
+   seeds this showed as 4 differences, on the committed tree too; with a null descriptor on both sides:
+   160 walks, 4,320 runs, 1,572 hits, 1,666 loads, 0 differences.
+
+All are fixed. A lane that does not arrive is now an error, not a skip.
+
+**Harness-only divergence:** at one seed `09db0e75`'s random sphere radius squared to a denormal, which the
+console model flushes and the SPIR-V simulator keeps (before any walk, at 0x308). The program gets a normal
+radius on both sides. The alpha-test bodies also compute with denormals from random memory; whether translated
+compute flushes them on the device is not proven here and is not an RT traversal question.
+
+**No difference between the console and the cut or lowering was found**; no program was taken out of `VERIFIED`
+and nothing outside the tests changed. Check of the check: with the flip-facing instance flag ignored in
+`sim::rayq`, `rt_world_quick` reports 8 differences.
+
+**Not proven:** anything on a device (the driver's traversal order, precision, watertightness, its own instance
+transforms); t and barycentrics beyond 1e-4 relative; which of two hits at one t; AABB or procedural geometry
+(none); more than 4 instances; wave32 only; code before E beyond arriving at it; a load after X that is reached
+only through a later walk, with that walk tracing (its ray is not the harness's); the constants the harness sets
+(sphere radius, loop limit, two material words) at other values.
+
+Run: `.swarm/slot cargo nextest run --release -p victory-spirv-emit rt_world_quick --run-ignored all` (50-80 s);
+`rt_world_guards` (100 s); the sweeps `rt_world_sweep` (one test a program, 1-10 min each). `RT_LISTED`,
+`RT_WALK`, `RT_SEED`, `RT_SIM_SEEDS`, `RT_DBG`, `RT_WHY`, `RT_SKIP` narrow or explain.
