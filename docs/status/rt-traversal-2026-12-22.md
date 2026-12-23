@@ -143,6 +143,8 @@ A structure view never holds a structure's address. Its slot (+16) holds the add
   writes or reads 0. The walk reads the cell through a marked slot only, and traces only a non-zero value.
 - **Free:** a replaced or destroyed generation goes to the replacing submission's flight and is dropped when the
   card has passed it (`submit/life.rs`). A top level holds its bottom levels.
+- **Fail closed:** what a cell names moves only when its write command was recorded (`submit/life.rs`). A pass left
+  open, an unrecorded stream, a lost publish in a joined build or a failed submit keep the named generation alive.
 - **Slots:** none is ever restamped, so copies in root tables and title rings stay right.
 - **Budget:** `VICTORY_HOST_RT_BUDGET_MIB` (default 1536) over structures, scratch and inputs. Past it the structure
   is not made, its cell reads 0 (`dxr.over_budget`).
