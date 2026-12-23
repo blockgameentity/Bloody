@@ -376,7 +376,7 @@ fn label_refs(w: &[u32], insts: &[Inst], bound: usize) -> (Vec<usize>, Vec<u32>,
 /// Pass 1: eliminates empty `OpSelectionMerge %m; OpBranchConditional %c %t %m` diamonds
 /// (including dead guard checks left behind after `dead_calls` / `reg_opt`), and fuses
 /// single-predecessor fallthrough blocks so straight-line guarded load chains become contiguous.
-fn fold_empty_diamonds(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn fold_empty_diamonds(bytes: &[u8]) -> Option<Vec<u8>> {
     let (w, insts) = to_words(bytes)?;
     let bound = (w[3] as usize).max(1) + 1;
     let (label_at, mut refs, protected) = label_refs(&w, &insts, bound);
@@ -501,15 +501,37 @@ pub(super) fn pure_dce(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut def_at = vec![usize::MAX; bound];
     let mut uses = vec![0u32; bound];
     let mut decorated = vec![false; bound];
+    let mut glsl_id = 0u32;
+    let ext_import = Op::ExtInstImport as u32;
     for &i in &insts {
-        if matches!(i.op, OP_NAME | OP_DECORATE | OP_DECORATE_ID | OP_DECORATE_STRING) {
-            if let Some(&id) = ops_of(&w, i).first()
+        let o = ops_of(&w, i);
+        if i.op == ext_import
+            && o.len() == 5
+            && o[1] == u32::from_le_bytes(*b"GLSL")
+            && o[2] == u32::from_le_bytes(*b".std")
+            && o[3] == u32::from_le_bytes(*b".450")
+            && o[4] == 0
+        {
+            glsl_id = o[0];
+        } else if matches!(i.op, OP_NAME | OP_DECORATE | OP_DECORATE_ID | OP_DECORATE_STRING) {
+            if let Some(&id) = o.first()
                 && (id as usize) < bound
             {
                 decorated[id as usize] = true;
             }
         }
     }
+    let is_dead_cand = |i: Inst| -> bool {
+        if pure_dce_op(i.op) {
+            return true;
+        }
+        if i.op == OP_EXT_INST && glsl_id != 0 {
+            let o = ops_of(&w, i);
+            // Exclude Modf (35) and Frexp (51), which write through a pointer operand.
+            return o.len() >= 4 && o[2] == glsl_id && o[3] != 35 && o[3] != 51;
+        }
+        false
+    };
     let mut k = 0;
     while k < insts.len() {
         if insts[k].op != OP_FUNCTION {
@@ -543,7 +565,7 @@ pub(super) fn pure_dce(bytes: &[u8]) -> Option<Vec<u8>> {
         let end = (k..insts.len()).find(|&j| insts[j].op == OP_FUNCTION_END)?;
         for j in k + 1..end {
             let i = insts[j];
-            if pure_dce_op(i.op)
+            if is_dead_cand(i)
                 && let Some(d) = def_id(&w, i)
                 && (d as usize) < bound
                 && uses[d as usize] == 0
@@ -567,7 +589,7 @@ pub(super) fn pure_dce(bytes: &[u8]) -> Option<Vec<u8>> {
                 uses[uu] -= 1;
                 if uses[uu] == 0 && !decorated[uu] {
                     let dj = def_at[uu];
-                    if dj != usize::MAX && !dead[dj] && pure_dce_op(insts[dj].op) {
+                    if dj != usize::MAX && !dead[dj] && is_dead_cand(insts[dj]) {
                         work.push_back(dj);
                     }
                 }

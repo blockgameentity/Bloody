@@ -80,6 +80,7 @@ fn finish(
     super::flag_pack::apply(&mut spirv, protected);
     super::fn_mem_opt::apply_post_flag_pack(&mut spirv);
     super::bitcast_opt::apply(&mut spirv);
+    super::scalar_opt::apply(&mut spirv);
     if interlock {
         match super::interlock::wrap(&spirv) {
             Some(wrapped) => spirv = wrapped,

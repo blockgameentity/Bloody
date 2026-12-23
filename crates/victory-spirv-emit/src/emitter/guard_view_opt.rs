@@ -308,6 +308,56 @@ struct CseKey {
     c: u32,
 }
 
+const GLSL_ROUND_EVEN: u32 = 2;
+const GLSL_TRUNC: u32 = 3;
+const GLSL_FLOOR: u32 = 8;
+const GLSL_CEIL: u32 = 9;
+const GLSL_SMIN: u32 = 39;
+const GLSL_SMAX: u32 = 42;
+const GLSL_PACK_HALF2X16: u32 = 58;
+const GLSL_UNPACK_HALF2X16: u32 = 62;
+const GLSL_FIND_ILSB: u32 = 73;
+const GLSL_FIND_SMSB: u32 = 74;
+const GLSL_FIND_UMSB: u32 = 75;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct VarCseKey {
+    op: u32,
+    ty: u32,
+    args: Vec<u32>,
+}
+
+fn var_cse_key(inst: Inst, o: &[u32], remap: &HashMap<u32, u32>) -> Option<(u32, VarCseKey)> {
+    use victory_spirv::ops::Op;
+    let r = |id: u32| remap.get(&id).copied().unwrap_or(id);
+    match inst.op {
+        op if (op == Op::CompositeConstruct as u32
+            || op == Op::AccessChain as u32
+            || op == Op::InBoundsAccessChain as u32)
+            && o.len() >= 3 =>
+        {
+            let args = o[2..].iter().map(|&id| r(id)).collect();
+            Some((o[1], VarCseKey { op, ty: o[0], args }))
+        }
+        op if op == Op::BitFieldInsert as u32 && o.len() == 6 => {
+            let args = vec![r(o[2]), r(o[3]), r(o[4]), r(o[5])];
+            Some((o[1], VarCseKey { op, ty: o[0], args }))
+        }
+        op if op == Op::VectorShuffle as u32 && o.len() >= 5 => {
+            // Skip undef component selectors (0xFFFFFFFF).
+            if o[4..].contains(&u32::MAX) {
+                return None;
+            }
+            let mut args = Vec::with_capacity(o.len() - 2);
+            args.push(r(o[2]));
+            args.push(r(o[3]));
+            args.extend_from_slice(&o[4..]);
+            Some((o[1], VarCseKey { op, ty: o[0], args }))
+        }
+        _ => None,
+    }
+}
+
 fn cse_key(
     inst: Inst,
     o: &[u32],
@@ -328,9 +378,15 @@ fn cse_key(
     };
     match inst.op {
         OP_EXT_INST if o.len() >= 5 && glsl_id != 0 && o[2] == glsl_id => match o[3] {
-            GLSL_UMIN | GLSL_UMAX if o.len() == 6 => {
+            GLSL_UMIN | GLSL_UMAX | GLSL_SMIN | GLSL_SMAX if o.len() == 6 => {
                 let (a, b) = comm(o[4], o[5]);
                 Some((o[1], CseKey { op: inst.op, ty: o[0], ext_set: o[2], ext_op: o[3], a, b, c: 0 }))
+            }
+            GLSL_ROUND_EVEN | GLSL_TRUNC | GLSL_FLOOR | GLSL_CEIL | GLSL_PACK_HALF2X16
+            | GLSL_UNPACK_HALF2X16 | GLSL_FIND_ILSB | GLSL_FIND_SMSB | GLSL_FIND_UMSB
+                if o.len() == 5 =>
+            {
+                Some((o[1], CseKey { op: inst.op, ty: o[0], ext_set: o[2], ext_op: o[3], a: r(o[4]), b: 0, c: 0 }))
             }
             _ => None,
         },
@@ -350,6 +406,10 @@ fn cse_key(
         op if o.len() == 3
             && (op == Op::LogicalNot as u32
                 || op == Op::Not as u32
+                || op == Op::SNegate as u32
+                || op == Op::BitReverse as u32
+                || op == Op::BitCount as u32
+                || op == Op::ConvertUToPtr as u32
                 || op == Op::UConvert as u32
                 || op == Op::SConvert as u32) =>
         {
@@ -512,6 +572,7 @@ pub(crate) fn cse_pure_dom_mode(bytes: &[u8], preserve_local_idx: bool) -> Optio
         }
         let Some(cfg) = build_cfg(&w, &insts, fstart, fend) else { continue };
         let mut canon: HashMap<CseKey, u32> = HashMap::new();
+        let mut var_canon: HashMap<VarCseKey, u32> = HashMap::new();
         let mut scoped_remap: HashMap<u32, u32> = HashMap::new();
         let mut fn_remap: HashMap<u32, u32> = HashMap::new();
         // Dominating `OpBitcast %T %res %inner` -> `%inner` (undecorated only).
@@ -524,19 +585,24 @@ pub(crate) fn cse_pure_dom_mode(bytes: &[u8], preserve_local_idx: bool) -> Optio
         let mut is_fabs: HashSet<u32> = HashSet::new();
 
         let mut key_undo: Vec<CseKey> = Vec::new();
+        let mut var_key_undo: Vec<VarCseKey> = Vec::new();
         let mut remap_undo: Vec<u32> = Vec::new();
         let mut bc_undo: Vec<u32> = Vec::new();
         let mut neg_undo: Vec<u32> = Vec::new();
         let mut mag_undo: Vec<u32> = Vec::new();
         let mut fabs_undo: Vec<u32> = Vec::new();
-        let mut stack: Vec<(usize, bool, usize, usize, usize, usize, usize, usize)> =
-            vec![(0, false, 0, 0, 0, 0, 0, 0)];
+        let mut stack: Vec<(usize, bool, [usize; 7])> = vec![(0, false, [0; 7])];
 
-        while let Some((bi, exit, k0, r0, b0, n0, m0, f0)) = stack.pop() {
+        while let Some((bi, exit, [k0, vk0, r0, b0, n0, m0, f0])) = stack.pop() {
             if exit {
                 while key_undo.len() > k0 {
                     if let Some(k) = key_undo.pop() {
                         canon.remove(&k);
+                    }
+                }
+                while var_key_undo.len() > vk0 {
+                    if let Some(vk) = var_key_undo.pop() {
+                        var_canon.remove(&vk);
                     }
                 }
                 while remap_undo.len() > r0 {
@@ -566,14 +632,15 @@ pub(crate) fn cse_pure_dom_mode(bytes: &[u8], preserve_local_idx: bool) -> Optio
                 }
                 continue;
             }
-            let (ku, ru, bu, nu, mu, fu) = (
+            let marks = [
                 key_undo.len(),
+                var_key_undo.len(),
                 remap_undo.len(),
                 bc_undo.len(),
                 neg_undo.len(),
                 mag_undo.len(),
                 fabs_undo.len(),
-            );
+            ];
             let (_, bs, be) = cfg.blocks[bi];
             for idx in bs..be {
                 let i = insts[idx];
@@ -719,11 +786,25 @@ pub(crate) fn cse_pure_dom_mode(bytes: &[u8], preserve_local_idx: bool) -> Optio
                         canon.insert(key, res);
                         key_undo.push(key);
                     }
+                    continue;
+                }
+                if let Some((res, vkey)) = var_cse_key(i, o, &scoped_remap)
+                    && !meta.decorated.contains(&res)
+                {
+                    if let Some(&prev) = var_canon.get(&vkey) {
+                        drop_inst.insert(idx);
+                        scoped_remap.insert(res, prev);
+                        remap_undo.push(res);
+                        fn_remap.insert(res, prev);
+                    } else {
+                        var_canon.insert(vkey.clone(), res);
+                        var_key_undo.push(vkey);
+                    }
                 }
             }
-            stack.push((bi, true, ku, ru, bu, nu, mu, fu));
+            stack.push((bi, true, marks));
             for &child in cfg.children[bi].iter().rev() {
-                stack.push((child, false, 0, 0, 0, 0, 0, 0));
+                stack.push((child, false, [0; 7]));
             }
         }
         if fn_remap.is_empty() {
