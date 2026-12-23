@@ -459,7 +459,7 @@ fn fold_empty_diamonds(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Drops dead pure value instructions (excluding loads/calls/side effects) in one O(N) pass.
-fn pure_dce(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn pure_dce(bytes: &[u8]) -> Option<Vec<u8>> {
     let (w, insts) = to_words(bytes)?;
     let bound = (w[3] as usize).max(1) + 1;
     let mut def_at = vec![usize::MAX; bound];

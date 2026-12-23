@@ -543,6 +543,148 @@ fn dyn_base_wraparound_stays_exact() {
 }
 
 #[test]
+fn cse_pure_dom_folds_copy_bitcast_negate_fabs_and_extract() {
+    let mut b = Builder::new();
+    let (void, bool_, u32_, i32_, u64_, arr_u64, sb_var, main_id, glsl) =
+        build_sb_header(&mut b, true);
+    let glsl = glsl.unwrap();
+    let f32_ = b.float(32);
+    let v2f32 = b.vector(f32_, 2);
+    b.entry_point(ExecutionModel::GlCompute, main_id, "main", &[]);
+    b.execution_mode(main_id, ExecutionMode::LocalSize, &[1, 1, 1]);
+    let (f, _) = b.function_with_params_at(main_id, "main", void, &[], 0);
+
+    let x_raw = load_slot(&mut b, u32_, u64_, arr_u64, sb_var, 0);
+    let y_raw = load_slot(&mut b, u32_, u64_, arr_u64, sb_var, 1);
+    let out_base = load_slot(&mut b, u32_, u64_, arr_u64, sb_var, 2);
+    let x_bits = b.uconvert(u32_, x_raw);
+    let y_bits = b.uconvert(u32_, y_raw);
+    let x = b.bitcast(f32_, x_bits);
+    let y = b.bitcast(f32_, y_bits);
+
+    // 1. OpCopyObject %f32 %x -> %x
+    let x_copy = b.copy_object(f32_, x);
+    // 2. Same-type OpBitcast %f32 %x_copy -> %x
+    let x_same_bc = b.bitcast(f32_, x_copy);
+    // 3. 2-step OpBitcast round-trip: f32 -> u32 -> f32 -> %x
+    let x_u = b.bitcast(u32_, x_same_bc);
+    let x_rt2 = b.bitcast(f32_, x_u);
+    // 4. 3-step OpBitcast round-trip: f32 -> u32 -> i32 -> f32 -> %x
+    let x_i = b.bitcast(i32_, x_u);
+    let x_rt3 = b.bitcast(f32_, x_i);
+    // 5. Duplicate OpBitcast CSE
+    let x_u_dup = b.bitcast(u32_, x);
+    // 6. OpBitcast round-trip on an OpConstant (exercises type_of for constants!)
+    let c_f = b.constant_f32(1.5);
+    let c_u = b.bitcast(u32_, c_f);
+    let c_rt = b.bitcast(f32_, c_u);
+    // 7. Double OpFNegate: -(-x) -> x
+    let neg_x = b.fnegate(f32_, x);
+    let neg_neg_x = b.fnegate(f32_, neg_x);
+    // 8. FAbs(FAbs(x)) and FAbs(FNegate(x)) sharing key with dominating FAbs(x)
+    let abs_x = b.ext_inst(f32_, glsl, 4, &[x]);
+    let abs_abs_x = b.ext_inst(f32_, glsl, 4, &[abs_x]);
+    let abs_neg_x = b.ext_inst(f32_, glsl, 4, &[neg_x]);
+    // 9. Single-index OpCompositeExtract CSE across a dominated child block
+    //    (same-block duplicates are already CSE'd by Builder::finish).
+    let vec = b.composite_construct(v2f32, &[x, y]);
+    let ex0 = b.composite_extract(f32_, vec, 0);
+    let child_lbl = b.reserve_label().label;
+    let child = b.at(child_lbl);
+    b.branch(child);
+    b.label(child_lbl);
+    let ex0_dup = b.composite_extract(f32_, vec, 0);
+
+    // 10. Decorated copies/casts must NOT be dropped.
+    let dec_copy = b.copy_object(f32_, y);
+    b.decorate(dec_copy, Decoration::RelaxedPrecision, &[]);
+    let dec_neg = b.fnegate(f32_, y);
+    let dec_neg_neg = b.fnegate(f32_, dec_neg);
+    b.decorate(dec_neg_neg, Decoration::RelaxedPrecision, &[]);
+    let dec_abs = b.ext_inst(f32_, glsl, 4, &[dec_copy]);
+    b.decorate(dec_abs, Decoration::RelaxedPrecision, &[]);
+
+    let outputs = [
+        b.bitcast(u32_, x_rt2),
+        b.bitcast(u32_, x_rt3),
+        x_u_dup,
+        b.bitcast(u32_, c_rt),
+        b.bitcast(u32_, neg_neg_x),
+        b.bitcast(u32_, abs_abs_x),
+        b.bitcast(u32_, abs_neg_x),
+        b.bitcast(u32_, ex0),
+        b.bitcast(u32_, ex0_dup),
+        b.bitcast(u32_, dec_neg_neg),
+        b.bitcast(u32_, dec_abs),
+    ];
+    let p_out = b.pointer(StorageClass::PhysicalStorageBuffer, u32_);
+    for (idx, val) in outputs.into_iter().enumerate() {
+        let a = if idx == 0 {
+            out_base
+        } else {
+            let off = b.constant_u64((idx as u64) * 4);
+            b.iadd(u64_, out_base, off)
+        };
+        let ptr = b.convert_u_to_ptr(p_out, a);
+        b.store_aligned(ptr, val, 4);
+    }
+    let _ = bool_;
+    b.return_void();
+    b.end_function(f);
+
+    let before = b.finish();
+    validate(&before);
+    let before_ext4 = count_ext(&before, 4);
+    let before_neg = count_op(&before, Op::FNegate);
+    let before_ex = count_op(&before, Op::CompositeExtract);
+    let before_copy = count_op(&before, Op::CopyObject);
+
+    let after = cse_pure_dom(&before).expect("should fold and CSE pure chains");
+    validate(&after);
+
+    assert_eq!(before_ext4, 4);
+    assert_eq!(count_ext(&after, 4), 2, "only abs_x and decorated dec_abs survive");
+    assert_eq!(before_neg, 4);
+    assert_eq!(count_op(&after, Op::FNegate), 3, "undecorated neg_neg_x dropped; decorated survives");
+    assert_eq!(before_ex, 2);
+    assert_eq!(count_op(&after, Op::CompositeExtract), 1, "duplicate extract CSE'd");
+    assert_eq!(before_copy, 1, "Builder::finish already folds undecorated OpCopyObject");
+    assert_eq!(count_op(&after, Op::CopyObject), 1, "decorated dec_copy must survive");
+    assert!(count_op(&after, Op::Bitcast) < count_op(&before, Op::Bitcast));
+
+    // Bit-exact verification across IEEE-754 edge values including NaN payloads and ±0.0.
+    let out_addr = 0x2000_0000u64;
+    let edges = [
+        0x0000_0000u32, // +0.0
+        0x8000_0000u32, // -0.0
+        0x0000_0001u32, // +min denormal
+        0x8000_0001u32, // -min denormal
+        0x0040_0000u32, // +denormal
+        0x8040_0000u32, // -denormal
+        0x7f80_0000u32, // +inf
+        0xff80_0000u32, // -inf
+        0x7fc0_1234u32, // +qNaN with payload
+        0xffc0_1234u32, // -qNaN with payload
+        0x7f80_5678u32, // +sNaN with payload
+        0xff80_5678u32, // -sNaN with payload
+        0x3f80_0000u32, // +1.0
+        0xbf80_0000u32, // -1.0
+        0x7f7f_ffffu32, // +MAX
+        0xff7f_ffffu32, // -MAX
+    ];
+    for &x in &edges {
+        let y = x ^ 0x8000_0000;
+        let run = |m: &[u8]| {
+            let mut h = BufHooks::new(vec![u64::from(x), u64::from(y), out_addr]);
+            h.mapped.push((out_addr, out_addr + (outputs.len() as u64) * 4));
+            sim::run_hooked(m, &[], &mut h);
+            h.read_words(out_addr, outputs.len())
+        };
+        assert_eq!(run(&after), run(&before), "mismatch for bits {x:#010x}");
+    }
+}
+
+#[test]
 #[ignore]
 fn sample_guard_view_opt_dump() {
     for name in [

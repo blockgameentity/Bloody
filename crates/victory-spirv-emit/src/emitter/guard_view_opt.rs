@@ -25,9 +25,10 @@ use std::collections::{HashMap, HashSet};
 use victory_spirv::opt::{defined_id_index, rewrite_uses};
 
 use super::guard_spv::{
-    GLSL_FABS, GLSL_UMAX, GLSL_UMIN, Inst, ModMeta, OP_COPY_OBJECT, OP_EXT_INST, OP_FORD_LT,
-    OP_ISUB, OP_LOGICAL_AND, OP_LOGICAL_OR, OP_SELECT, OP_SWITCH, OP_UGT_EQ, OP_ULE, OP_ULT,
-    build_cfg, def_id, encode, find_functions, lca, merge_insert_pos, ops_of, scan_meta, to_bytes,
+    GLSL_FABS, GLSL_UMAX, GLSL_UMIN, Inst, ModMeta, OP_BITCAST, OP_COMPOSITE_EXTRACT,
+    OP_COPY_OBJECT, OP_EXT_INST, OP_FNEGATE, OP_FORD_LT, OP_ISUB, OP_LOGICAL_AND, OP_LOGICAL_OR,
+    OP_SELECT, OP_SWITCH, OP_UGT_EQ, OP_ULE, OP_ULT, build_cfg, def_id, encode, find_functions,
+    lca, merge_insert_pos, ops_of, scan_meta, to_bytes,
     to_words,
 };
 
@@ -310,9 +311,6 @@ fn cse_key(inst: Inst, o: &[u32], glsl_id: u32, remap: &HashMap<u32, u32>) -> Op
     let r = |id: u32| remap.get(&id).copied().unwrap_or(id);
     match inst.op {
         OP_EXT_INST if o.len() >= 5 && glsl_id != 0 && o[2] == glsl_id => match o[3] {
-            GLSL_FABS if o.len() == 5 => {
-                Some((o[1], CseKey { op: inst.op, ty: o[0], ext_set: o[2], ext_op: o[3], a: r(o[4]), b: 0 }))
-            }
             GLSL_UMIN | GLSL_UMAX if o.len() == 6 => {
                 let (mut a, mut b) = (r(o[4]), r(o[5]));
                 if a > b {
@@ -322,6 +320,12 @@ fn cse_key(inst: Inst, o: &[u32], glsl_id: u32, remap: &HashMap<u32, u32>) -> Op
             }
             _ => None,
         },
+        OP_COMPOSITE_EXTRACT if o.len() == 4 => {
+            Some((o[1], CseKey { op: inst.op, ty: o[0], ext_set: 0, ext_op: 0, a: r(o[2]), b: o[3] }))
+        }
+        OP_FNEGATE if o.len() == 3 => {
+            Some((o[1], CseKey { op: inst.op, ty: o[0], ext_set: 0, ext_op: 0, a: r(o[2]), b: 0 }))
+        }
         OP_FORD_LT | OP_ULT | OP_UGT_EQ | OP_ULE | OP_ISUB if o.len() == 4 => {
             Some((o[1], CseKey { op: inst.op, ty: o[0], ext_set: 0, ext_op: 0, a: r(o[2]), b: r(o[3]) }))
         }
@@ -336,13 +340,45 @@ fn cse_key(inst: Inst, o: &[u32], glsl_id: u32, remap: &HashMap<u32, u32>) -> Op
     }
 }
 
-/// Dominator-tree scoped CSE for pure, total, undecorated ops (including `FAbs` + `FOrdLessThan`).
+/// Dominator-tree scoped CSE and bit-exact algebraic folding for pure, total, undecorated ops.
+///
+/// In addition to CSE for `FAbs`, `UMin`/`UMax`, comparisons, `ISub`, `LogicalOr`/`LogicalAnd`,
+/// `OpFNegate`, `OpBitcast`, and single-index `OpCompositeExtract`, this folds:
+/// - `OpCopyObject %T %x -> %x`
+/// - `OpBitcast %T %x -> %x` when `type(%x) == T`
+/// - `OpBitcast %T (OpBitcast %U ... %inner) -> %inner` when `type(%inner) == T`
+/// - `OpFNegate %T (OpFNegate %T %x) -> %x`
+/// - `GLSL FAbs %T (GLSL FAbs %T %x) -> inner`
+/// - `GLSL FAbs %T (OpFNegate %T %x)` shares CSE key with `GLSL FAbs %T %x` (bit-exact for all
+///   IEEE-754 values including `±0`, `±inf`, subnormals, and NaN payloads).
 pub(crate) fn cse_pure_dom(bytes: &[u8]) -> Option<Vec<u8>> {
     let (mut w, insts) = to_words(bytes)?;
     let meta = scan_meta(&w, &insts);
     let fns = find_functions(&insts);
     if fns.is_empty() {
         return None;
+    }
+    let mut type_of: HashMap<u32, u32> = HashMap::new();
+    for &i in &insts {
+        let o = ops_of(&w, i);
+        if o.len() >= 2
+            && (matches!(defined_id_index(i.op as u16), Some(Some(1)))
+                || matches!(
+                    i.op,
+                    x if x == victory_spirv::ops::Op::Constant as u32
+                        || x == victory_spirv::ops::Op::ConstantNull as u32
+                        || x == victory_spirv::ops::Op::ConstantTrue as u32
+                        || x == victory_spirv::ops::Op::ConstantFalse as u32
+                        || x == victory_spirv::ops::Op::ConstantComposite as u32
+                        || x == victory_spirv::ops::Op::SpecConstant as u32
+                        || x == victory_spirv::ops::Op::SpecConstantTrue as u32
+                        || x == victory_spirv::ops::Op::SpecConstantFalse as u32
+                        || x == victory_spirv::ops::Op::SpecConstantComposite as u32
+                        || x == victory_spirv::ops::Op::Undef as u32
+                ))
+        {
+            type_of.insert(o[1], o[0]);
+        }
     }
     let mut drop_inst: HashSet<usize> = HashSet::new();
     let mut any_change = false;
@@ -357,10 +393,25 @@ pub(crate) fn cse_pure_dom(bytes: &[u8]) -> Option<Vec<u8>> {
         let mut canon: HashMap<CseKey, u32> = HashMap::new();
         let mut scoped_remap: HashMap<u32, u32> = HashMap::new();
         let mut fn_remap: HashMap<u32, u32> = HashMap::new();
-        let mut stack: Vec<(usize, bool, usize, usize)> = vec![(0, false, 0, 0)];
+        // Dominating `OpBitcast %T %res %inner` -> `%inner` (undecorated only).
+        let mut bc_inner: HashMap<u32, u32> = HashMap::new();
+        // Dominating `OpFNegate %T %res %inner` -> `%inner` (undecorated only).
+        let mut neg_inner: HashMap<u32, u32> = HashMap::new();
+        // Dominating canonical magnitude operand for `OpFNegate` / `GLSL FAbs`.
+        let mut mag_of: HashMap<u32, u32> = HashMap::new();
+        // Dominating undecorated `GLSL FAbs` result ids.
+        let mut is_fabs: HashSet<u32> = HashSet::new();
+
         let mut key_undo: Vec<CseKey> = Vec::new();
         let mut remap_undo: Vec<u32> = Vec::new();
-        while let Some((bi, exit, k0, r0)) = stack.pop() {
+        let mut bc_undo: Vec<u32> = Vec::new();
+        let mut neg_undo: Vec<u32> = Vec::new();
+        let mut mag_undo: Vec<u32> = Vec::new();
+        let mut fabs_undo: Vec<u32> = Vec::new();
+        let mut stack: Vec<(usize, bool, usize, usize, usize, usize, usize, usize)> =
+            vec![(0, false, 0, 0, 0, 0, 0, 0)];
+
+        while let Some((bi, exit, k0, r0, b0, n0, m0, f0)) = stack.pop() {
             if exit {
                 while key_undo.len() > k0 {
                     if let Some(k) = key_undo.pop() {
@@ -372,13 +423,168 @@ pub(crate) fn cse_pure_dom(bytes: &[u8]) -> Option<Vec<u8>> {
                         scoped_remap.remove(&id);
                     }
                 }
+                while bc_undo.len() > b0 {
+                    if let Some(id) = bc_undo.pop() {
+                        bc_inner.remove(&id);
+                    }
+                }
+                while neg_undo.len() > n0 {
+                    if let Some(id) = neg_undo.pop() {
+                        neg_inner.remove(&id);
+                    }
+                }
+                while mag_undo.len() > m0 {
+                    if let Some(id) = mag_undo.pop() {
+                        mag_of.remove(&id);
+                    }
+                }
+                while fabs_undo.len() > f0 {
+                    if let Some(id) = fabs_undo.pop() {
+                        is_fabs.remove(&id);
+                    }
+                }
                 continue;
             }
-            let (ku, ru) = (key_undo.len(), remap_undo.len());
+            let (ku, ru, bu, nu, mu, fu) = (
+                key_undo.len(),
+                remap_undo.len(),
+                bc_undo.len(),
+                neg_undo.len(),
+                mag_undo.len(),
+                fabs_undo.len(),
+            );
             let (_, bs, be) = cfg.blocks[bi];
             for idx in bs..be {
                 let i = insts[idx];
                 let o = ops_of(&w, i);
+                if i.op == OP_COPY_OBJECT && o.len() == 3 {
+                    let (ty, res, src) = (o[0], o[1], o[2]);
+                    if !meta.decorated.contains(&res) {
+                        let rsrc = scoped_remap.get(&src).copied().unwrap_or(src);
+                        if type_of.get(&rsrc).copied() == Some(ty) {
+                            drop_inst.insert(idx);
+                            scoped_remap.insert(res, rsrc);
+                            remap_undo.push(res);
+                            fn_remap.insert(res, rsrc);
+                        }
+                    }
+                    continue;
+                }
+                if i.op == OP_BITCAST && o.len() == 3 {
+                    let (ty, res, src) = (o[0], o[1], o[2]);
+                    if !meta.decorated.contains(&res) {
+                        let rsrc = scoped_remap.get(&src).copied().unwrap_or(src);
+                        let mut folded = None;
+                        if type_of.get(&rsrc).copied() == Some(ty) {
+                            folded = Some(rsrc);
+                        } else {
+                            let mut cur = rsrc;
+                            for _ in 0..8 {
+                                let Some(&next) = bc_inner.get(&cur) else { break };
+                                if type_of.get(&next).copied() == Some(ty) {
+                                    folded = Some(next);
+                                    break;
+                                }
+                                cur = next;
+                            }
+                        }
+                        if let Some(prev) = folded {
+                            drop_inst.insert(idx);
+                            scoped_remap.insert(res, prev);
+                            remap_undo.push(res);
+                            fn_remap.insert(res, prev);
+                        } else {
+                            let key = CseKey { op: OP_BITCAST, ty, ext_set: 0, ext_op: 0, a: rsrc, b: 0 };
+                            if let Some(&prev) = canon.get(&key) {
+                                drop_inst.insert(idx);
+                                scoped_remap.insert(res, prev);
+                                remap_undo.push(res);
+                                fn_remap.insert(res, prev);
+                            } else {
+                                canon.insert(key, res);
+                                key_undo.push(key);
+                                bc_inner.insert(res, rsrc);
+                                bc_undo.push(res);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if i.op == OP_FNEGATE && o.len() == 3 {
+                    let (ty, res, src) = (o[0], o[1], o[2]);
+                    if !meta.decorated.contains(&res) {
+                        let rsrc = scoped_remap.get(&src).copied().unwrap_or(src);
+                        if let Some(&orig) = neg_inner.get(&rsrc)
+                            && type_of.get(&orig).copied() == Some(ty)
+                        {
+                            drop_inst.insert(idx);
+                            scoped_remap.insert(res, orig);
+                            remap_undo.push(res);
+                            fn_remap.insert(res, orig);
+                        } else {
+                            let key = CseKey { op: OP_FNEGATE, ty, ext_set: 0, ext_op: 0, a: rsrc, b: 0 };
+                            if let Some(&prev) = canon.get(&key) {
+                                drop_inst.insert(idx);
+                                scoped_remap.insert(res, prev);
+                                remap_undo.push(res);
+                                fn_remap.insert(res, prev);
+                            } else {
+                                canon.insert(key, res);
+                                key_undo.push(key);
+                                neg_inner.insert(res, rsrc);
+                                neg_undo.push(res);
+                                let mk = mag_of.get(&rsrc).copied().unwrap_or(rsrc);
+                                if mag_of.insert(res, mk).is_none() {
+                                    mag_undo.push(res);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if i.op == OP_EXT_INST
+                    && o.len() == 5
+                    && meta.glsl_id != 0
+                    && o[2] == meta.glsl_id
+                    && o[3] == GLSL_FABS
+                {
+                    let (ty, res, src) = (o[0], o[1], o[4]);
+                    if !meta.decorated.contains(&res) {
+                        let rsrc = scoped_remap.get(&src).copied().unwrap_or(src);
+                        if is_fabs.contains(&rsrc) && type_of.get(&rsrc).copied() == Some(ty) {
+                            drop_inst.insert(idx);
+                            scoped_remap.insert(res, rsrc);
+                            remap_undo.push(res);
+                            fn_remap.insert(res, rsrc);
+                        } else {
+                            let mk = mag_of.get(&rsrc).copied().unwrap_or(rsrc);
+                            let key = CseKey {
+                                op: OP_EXT_INST,
+                                ty,
+                                ext_set: meta.glsl_id,
+                                ext_op: GLSL_FABS,
+                                a: mk,
+                                b: 0,
+                            };
+                            if let Some(&prev) = canon.get(&key) {
+                                drop_inst.insert(idx);
+                                scoped_remap.insert(res, prev);
+                                remap_undo.push(res);
+                                fn_remap.insert(res, prev);
+                            } else {
+                                canon.insert(key, res);
+                                key_undo.push(key);
+                                if is_fabs.insert(res) {
+                                    fabs_undo.push(res);
+                                }
+                                if mag_of.insert(res, mk).is_none() {
+                                    mag_undo.push(res);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if let Some((res, key)) = cse_key(i, o, meta.glsl_id, &scoped_remap)
                     && !meta.decorated.contains(&res)
                 {
@@ -393,9 +599,9 @@ pub(crate) fn cse_pure_dom(bytes: &[u8]) -> Option<Vec<u8>> {
                     }
                 }
             }
-            stack.push((bi, true, ku, ru));
+            stack.push((bi, true, ku, ru, bu, nu, mu, fu));
             for &child in cfg.children[bi].iter().rev() {
-                stack.push((child, false, 0, 0));
+                stack.push((child, false, 0, 0, 0, 0, 0, 0));
             }
         }
         if fn_remap.is_empty() {
