@@ -64,47 +64,59 @@ pub fn approximate_table() -> &'static [&'static Entry] {
     data::APPROXIMATE
 }
 
+/// The checks of one site, without those of the program as a whole: for transcribing a
+/// table walk by walk. Never a reason to take a program.
+#[doc(hidden)]
+pub fn check_one(entry: &Entry, k: usize, p: &Program) -> Result<(), String> {
+    check_site(entry, k, p).map(|_| ())
+}
+
+fn check_site<'a>(entry: &'a Entry, k: usize, p: &Program) -> Result<flow::Cut<'a>, String> {
+    let site = &entry.sites[k];
+    let at = |why: String| format!("site {k} (E {:#x}): {why}", site.entry);
+    let walk = walk::check_site(site, p).map_err(at)?;
+    body::meanings_check(site).map_err(at)?;
+    view::check(p, site.view, site.roots).map_err(at)?;
+    let e = walk::block_at(p, site.entry).ok_or_else(|| at("no block at E".into()))?;
+    ray_value::check(site, p, &walk, e).map_err(at)?;
+    inverse::check(site, p, &walk, e, &ray_value::before(p, &walk, e)).map_err(at)?;
+    if let Some(m) = site.pair
+        && (m == k || entry.sites.get(m).is_none_or(|o| o.pair != Some(k)))
+    {
+        return Err(at("pair: the other site does not name this one".into()));
+    }
+    let body = match &site.body {
+        Some(b) => Some(body::check_body(site, b, p, &walk).map_err(at)?),
+        None => None,
+    };
+    let (e, x) = (walk::block_at(p, site.entry), walk::block_at(p, site.exit));
+    let (Some(e), Some(x)) = (e, x) else { return Err(at("no block at E or X".into())) };
+    meanings::check(site, p, &walk, x, body.as_ref().map(|b| b.c)).map_err(at)?;
+    if !walk::exec_kept(p, &walk, e, x) {
+        return Err(at("EXEC at X is not EXEC at E".into()));
+    }
+    let insts: Vec<_> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(b, _)| walk[*b])
+        .flat_map(|(b, block)| block.insts.iter().enumerate().map(move |(i, x)| (b, i, x)))
+        .filter(|(b, i, _)| !body.as_ref().is_some_and(|r: &body::Range| r.contains(*b, *i)))
+        .map(|x| x.2)
+        .collect();
+    derive::check(site, p, &walk, &insts, body.as_ref()).map_err(at)?;
+    let found = limits::found(p, &walk);
+    if found != site.limits {
+        return Err(at(format!("limits: the walk has {found:x?}")));
+    }
+    Ok(flow::Cut { site, walk, body })
+}
+
 /// Checks `entry` against the program as decoded.
 pub fn check(entry: &Entry, p: &Program) -> Result<(), String> {
     let mut cuts = Vec::with_capacity(entry.sites.len());
-    for (k, site) in entry.sites.iter().enumerate() {
-        let at = |why: String| format!("site {k} (E {:#x}): {why}", site.entry);
-        let walk = walk::check_site(site, p).map_err(at)?;
-        body::meanings_check(site).map_err(at)?;
-        view::check(p, site.view, site.roots).map_err(at)?;
-        let e = walk::block_at(p, site.entry).ok_or_else(|| at("no block at E".into()))?;
-        ray_value::check(site, p, &walk, e).map_err(at)?;
-        inverse::check(site, p, &walk, e, &ray_value::before(p, &walk, e)).map_err(at)?;
-        if let Some(m) = site.pair
-            && (m == k || entry.sites.get(m).is_none_or(|o| o.pair != Some(k)))
-        {
-            return Err(at("pair: the other site does not name this one".into()));
-        }
-        let body = match &site.body {
-            Some(b) => Some(body::check_body(site, b, p, &walk).map_err(at)?),
-            None => None,
-        };
-        let (e, x) = (walk::block_at(p, site.entry), walk::block_at(p, site.exit));
-        let (Some(e), Some(x)) = (e, x) else { return Err(at("no block at E or X".into())) };
-        meanings::check(site, p, &walk, x, body.as_ref().map(|b| b.c)).map_err(at)?;
-        if !walk::exec_kept(p, &walk, e, x) {
-            return Err(at("EXEC at X is not EXEC at E".into()));
-        }
-        let insts: Vec<_> = p
-            .blocks
-            .iter()
-            .enumerate()
-            .filter(|(b, _)| walk[*b])
-            .flat_map(|(b, block)| block.insts.iter().enumerate().map(move |(i, x)| (b, i, x)))
-            .filter(|(b, i, _)| !body.as_ref().is_some_and(|r: &body::Range| r.contains(*b, *i)))
-            .map(|x| x.2)
-            .collect();
-        derive::check(site, p, &walk, &insts, body.as_ref()).map_err(at)?;
-        let found = limits::found(p, &walk);
-        if found != site.limits {
-            return Err(at(format!("limits: the walk has {found:x?}")));
-        }
-        cuts.push(flow::Cut { site, walk, body });
+    for k in 0..entry.sites.len() {
+        cuts.push(check_site(entry, k, p)?);
     }
     for (a, first) in cuts.iter().enumerate() {
         for (b, second) in cuts.iter().enumerate().skip(a + 1) {
