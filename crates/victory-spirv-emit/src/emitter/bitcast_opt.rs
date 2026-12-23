@@ -505,7 +505,7 @@ fn strip_int_sign_casts(
 }
 
 fn resolve_alias(alias: &HashMap<u32, u32>, mut id: u32) -> u32 {
-    for _ in 0..16 {
+    for _ in 0..alias.len() {
         let Some(&next) = alias.get(&id) else { break };
         if next == id {
             break;

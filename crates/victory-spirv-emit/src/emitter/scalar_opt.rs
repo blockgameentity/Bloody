@@ -870,8 +870,11 @@ fn run_once(bytes: &[u8]) -> Option<Vec<u8>> {
         }
         let mut remap: HashMap<u32, u32> = HashMap::new();
         let resolve = |remap: &HashMap<u32, u32>, mut id: u32| -> u32 {
-            for _ in 0..8 {
+            for _ in 0..remap.len() {
                 let Some(&n) = remap.get(&id) else { break };
+                if n == id {
+                    break;
+                }
                 id = n;
             }
             id
