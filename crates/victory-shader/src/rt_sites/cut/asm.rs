@@ -70,6 +70,11 @@ pub fn v_cmp_ne_u32(src0: u32, src1: u8) -> u32 {
     0x7C00_0000 | 0xc5 << 17 | u32::from(src1) << 9 | src0
 }
 
+/// EXEC = `src0 != src1` of the lanes running: VCC and SCC are kept.
+pub fn v_cmpx_ne_u32(src0: u32, src1: u8) -> u32 {
+    0x7C00_0000 | 0xd5 << 17 | u32::from(src1) << 9 | src0
+}
+
 /// `v_add_nc_u32 dst, literal, src`: the carrier of an operation the emitter
 /// lowers itself. It reads `src` and writes `dst`, and no analysis can fold it
 /// where `src` differs per lane.

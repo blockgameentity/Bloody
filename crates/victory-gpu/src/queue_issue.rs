@@ -217,8 +217,10 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     let release = crate::critspan::ISSUE_RELEASE.span();
     drop(recorder);
     #[cfg(target_arch = "x86_64")]
-    if let (Some(batch), Some(value)) = (scene, issued_at) {
-        batch.finish(value);
+    match (scene, issued_at) {
+        (Some(batch), Some(value)) => batch.finish(value),
+        (Some(batch), None) => batch.abandon(),
+        (None, _) => {}
     }
     #[cfg(target_arch = "x86_64")]
     if !is_compute && crate::dxr_host::enabled() && let Some(done) = completed {
