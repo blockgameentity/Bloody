@@ -146,13 +146,13 @@ fn decode_resolved(r: &ResolvedView) -> Option<(Slim, Bufs)> {
     }
 }
 
-/// Resolves `words` using the per-thread Blood SIMD SwissTable.
-pub(crate) fn resolve_records(
+/// Resolves `words` using the per-thread Blood SIMD SwissTable, streaming each result to `f`
+/// with zero `SmallVec` buffering or push-capacity checks.
+pub(crate) fn resolve_records_each(
     words: &[[u32; 3]],
-    out: &mut SmallVec<[Option<(Slim, Bufs)>; CHUNK]>,
     bufs_of: impl Fn(&Slim) -> Bufs,
+    mut f: impl FnMut(Option<(Slim, Bufs)>),
 ) {
-    out.clear();
     if words.is_empty() {
         return;
     }
@@ -231,10 +231,34 @@ pub(crate) fn resolve_records(
             for slot in &resolved[..chunk.len()] {
                 // SAFETY: every slot was written either by Blood (non-missed) or in the miss loop above.
                 let r = unsafe { slot.assume_init_ref() };
-                out.push(decode_resolved(r));
+                f(decode_resolved(r));
             }
         }
     });
+}
+
+/// Resolves `words` using the per-thread Blood SIMD SwissTable, reserving `out` once up front
+/// to eliminate per-element `SmallVec::push` grow/spill branches in the hot loop.
+pub(crate) fn resolve_records(
+    words: &[[u32; 3]],
+    out: &mut SmallVec<[Option<(Slim, Bufs)>; CHUNK]>,
+    bufs_of: impl Fn(&Slim) -> Bufs,
+) {
+    out.clear();
+    if words.is_empty() {
+        return;
+    }
+    out.reserve(words.len());
+    let dst_ptr = out.as_mut_ptr();
+    let mut written = 0usize;
+    resolve_records_each(words, bufs_of, |item| {
+        // SAFETY: `out.reserve(words.len())` guarantees space for all `words.len()` elements;
+        // `Option<(Slim, Bufs)>` is `Copy` so no drop is skipped if `bufs_of` unwinds.
+        unsafe { dst_ptr.add(written).write(item) };
+        written += 1;
+    });
+    // SAFETY: `written` elements at `dst_ptr..dst_ptr + written` were initialized above.
+    unsafe { out.set_len(written) };
 }
 
 /// Fused single-call extra-slot UAV scan for `taint::walk::extra_compute_uavs_params`.

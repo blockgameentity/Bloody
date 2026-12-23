@@ -189,9 +189,15 @@ impl Marks {
 
 /// Keeps what walking the table of `words` added to `out` after `marks`, under the hash [`apply`] gave; `slim` is how each
 /// record resolved.
+#[cfg(test)]
 pub(super) fn store(words: &[[u32; 3]], hash: u64, frees: SmallVec<[(u32, u32); 16]>, out: &Roots, marks: Marks, slim: &[Option<(Slim, crate::descriptor::batch_memo::Bufs)>]) {
+    let all_valid = slim.len() == words.len() && slim.iter().all(Option::is_some);
+    store_if_valid(words, hash, frees, out, marks, all_valid);
+}
+
+pub(super) fn store_if_valid(words: &[[u32; 3]], hash: u64, frees: SmallVec<[(u32, u32); 16]>, out: &Roots, marks: Marks, all_valid: bool) {
     // A record that names no view (a stale one) is not learned from; neither is a table with no view at all.
-    if words.is_empty() || slim.len() != words.len() || slim.iter().any(Option::is_none) {
+    if words.is_empty() || !all_valid {
         return;
     }
     let at = index(hash, log2());

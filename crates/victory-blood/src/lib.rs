@@ -2,6 +2,7 @@
 //! they are measured against.
 
 pub mod raw;
+pub mod table_hash;
 pub mod tuned;
 pub mod win64;
 pub mod view_memo;
@@ -63,6 +64,27 @@ unsafe extern "C" {
         src_len: usize,
         dst: *mut u8,
         dst_len: usize,
+        row_pitch: u64,
+        depth_pitch: u64,
+    ) -> i32;
+    /// `blood/kernels/raw.blood`. Zero-`setjmp` 100%-safe AVX2/SSE detile.
+    #[allow(clippy::too_many_arguments)]
+    fn victory_blood_detile_fast(
+        g: *const WalkInput,
+        masks: *const u32,
+        masks_len: usize,
+        px: *const u32,
+        px_len: usize,
+        py: *const u32,
+        py_len: usize,
+        pz: *const u32,
+        pz_len: usize,
+        src: *const u8,
+        src_len: usize,
+        dst: *mut u8,
+        dst_len: usize,
+        cols: *mut u64,
+        cols_len: usize,
         row_pitch: u64,
         depth_pitch: u64,
     ) -> i32;
@@ -183,4 +205,56 @@ pub fn detile_raw(
             depth_pitch as u64,
         ) == 1
     }
+}
+
+thread_local! {
+    static COLS_SCRATCH: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(Vec::new());
+}
+
+/// [`Layout::detile`] on this thread via the zero-`setjmp` 100%-safe AVX2/SSE Blood kernel.
+/// False where the layout cannot be detiled by the fast path or a slice is too short.
+pub fn detile_fast(
+    layout: &Layout,
+    tiled: &[u8],
+    mip: u32,
+    slice: u32,
+    linear: &mut [u8],
+    row_pitch: usize,
+    depth_pitch: usize,
+) -> bool {
+    let Some((input, masks)) = layout.walk_input(mip, slice) else {
+        return false;
+    };
+    let [px, py, pz] = layout.pattern_tables();
+    let need_cols = input.width as usize + 1;
+    COLS_SCRATCH.with(|cell| {
+        let mut cols = cell.borrow_mut();
+        if cols.len() < need_cols {
+            cols.resize(need_cols.max(512), 0);
+        }
+        // SAFETY: every pointer is a live slice with its own length, `linear` and `cols` are
+        // exclusive, `WalkInput` is `repr(C)` matching `Geometry`, and Blood validates all
+        // bounds upfront (no `setjmp`, no `std.Unsafe`).
+        unsafe {
+            victory_blood_detile_fast(
+                &input,
+                masks.as_ptr(),
+                masks.len(),
+                px.as_ptr(),
+                px.len(),
+                py.as_ptr(),
+                py.len(),
+                pz.as_ptr(),
+                pz.len(),
+                tiled.as_ptr(),
+                tiled.len(),
+                linear.as_mut_ptr(),
+                linear.len(),
+                cols.as_mut_ptr(),
+                cols.len(),
+                row_pitch as u64,
+                depth_pitch as u64,
+            ) == 1
+        }
+    })
 }

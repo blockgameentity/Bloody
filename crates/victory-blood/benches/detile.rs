@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 use victory_formats::texture::{Desc, Dimension, Layout, PipeConfig, Swizzle};
 
-const NAMES: [&str; 6] = ["rust now", "blood same", "rust tuned", "blood tuned", "rust raw", "blood raw"];
+const NAMES: [&str; 5] = ["rust now", "rust tuned", "rust raw", "blood raw", "blood fast"];
 const ROUNDS: usize = 300;
 
 fn main() {
@@ -14,12 +14,20 @@ fn main() {
 
 fn all() {
     println!("GiB/s, fastest / 25th percentile of {ROUNDS} turns");
-    print!("{:<22}", "");
+    print!("{:<24}", "");
     NAMES.iter().for_each(|n| print!("{n:>16}"));
     println!();
     case("bc7_2048_64kb_d", 2048, 16, 4, Swizzle::SW_64KB_D, false);
+    case("bc7_4096_64kb_d", 4096, 16, 4, Swizzle::SW_64KB_D, false);
+    case("bc7_512_64kb_d", 512, 16, 4, Swizzle::SW_64KB_D, false);
     case("bc1_1024_64kb_s", 1024, 8, 4, Swizzle::SW_64KB_S, false);
+    case("bc1_2048_64kb_d", 2048, 8, 4, Swizzle::SW_64KB_D, false);
+    case("bc3_2048_64kb_d", 2048, 16, 4, Swizzle::SW_64KB_D, false);
+    case("bc4_1024_64kb_d", 1024, 8, 4, Swizzle::SW_64KB_D, false);
+    case("bc5_2048_64kb_s", 2048, 16, 4, Swizzle::SW_64KB_S, false);
+    case("rgba8_256_64kb_d", 256, 4, 1, Swizzle::SW_64KB_D, false);
     case("rgba8_1024_4kb_s", 1024, 4, 1, Swizzle::SW_4KB_S, false);
+    case("rgba8_2048_64kb_s", 2048, 4, 1, Swizzle::SW_64KB_S, false);
     case("rgba8_128_64kb_d", 128, 4, 1, Swizzle::SW_64KB_D, false);
     case("bc7_2048_64kb_d_x", 2048, 16, 4, Swizzle::SW_64KB_D_X, true);
     case("bc7_2048_64kb_s_x", 2048, 16, 4, Swizzle::SW_64KB_S_X, true);
@@ -48,18 +56,17 @@ fn case(name: &str, side: u32, element_bytes: u32, block: u32, swizzle: Swizzle,
     let tiled: Vec<u8> = (0..layout.size as usize).map(|i| (i ^ (i >> 9)) as u8).collect();
     let pitch = layout.mips[0].width as usize * element_bytes as usize;
     let mut out = vec![0u8; pitch * layout.mips[0].height as usize];
-    let mut times: [Vec<Duration>; 6] = [const { Vec::new() }; 6];
+    let mut times: [Vec<Duration>; 5] = [const { Vec::new() }; 5];
     for round in 0..ROUNDS {
-        for turn in 0..6 {
-            let which = (round + turn) % 6;
+        for turn in 0..5 {
+            let which = (round + turn) % 5;
             let start = Instant::now();
             let ok = match which {
                 0 => layout.detile(&tiled, 0, 0, &mut out, pitch, 0).is_ok(),
-                1 => victory_blood::detile(&layout, &tiled, 0, 0, &mut out, pitch, 0),
-                2 => victory_blood::tuned::detile(&layout, &tiled, 0, 0, &mut out, pitch, 0),
-                4 => victory_blood::raw::detile(&layout, &tiled, 0, 0, &mut out, pitch, 0),
-                5 => victory_blood::detile_raw(&layout, &tiled, 0, 0, &mut out, pitch, 0),
-                _ => victory_blood::detile_tuned(&layout, &tiled, 0, 0, &mut out, pitch, 0),
+                1 => victory_blood::tuned::detile(&layout, &tiled, 0, 0, &mut out, pitch, 0),
+                2 => victory_blood::raw::detile(&layout, &tiled, 0, 0, &mut out, pitch, 0),
+                3 => victory_blood::detile_raw(&layout, &tiled, 0, 0, &mut out, pitch, 0),
+                _ => victory_blood::detile_fast(&layout, &tiled, 0, 0, &mut out, pitch, 0),
             };
             let took = start.elapsed();
             assert!(ok, "{name}: {}", NAMES[which]);
@@ -67,7 +74,7 @@ fn case(name: &str, side: u32, element_bytes: u32, block: u32, swizzle: Swizzle,
             times[which].push(took);
         }
     }
-    print!("{name:<22}");
+    print!("{name:<24}");
     for t in &mut times {
         t.sort_unstable();
         let rate = |d: Duration| out.len() as f64 / d.as_secs_f64() / (1u64 << 30) as f64;

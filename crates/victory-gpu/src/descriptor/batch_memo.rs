@@ -63,21 +63,32 @@ pub(crate) fn resolve_records(words: &[[u32; 3]], out: &mut SmallVec<[Option<(Sl
     resolve_records_with(enabled(), words, out, bufs_of);
 }
 
-pub(crate) fn resolve_records_with(
+/// Streaming counterpart to [`resolve_records`]: calls `f` once per record in order without
+/// allocating or filling a `SmallVec<[Option<(Slim, Bufs)>; CHUNK]>`.
+pub(crate) fn resolve_records_each(
+    words: &[[u32; 3]],
+    bufs_of: impl Fn(&Slim) -> Bufs,
+    f: impl FnMut(Option<(Slim, Bufs)>),
+) {
+    resolve_records_each_with(enabled(), words, bufs_of, f);
+}
+
+pub(crate) fn resolve_records_each_with(
     memo: bool,
     words: &[[u32; 3]],
-    out: &mut SmallVec<[Option<(Slim, Bufs)>; CHUNK]>,
     bufs_of: impl Fn(&Slim) -> Bufs,
+    mut f: impl FnMut(Option<(Slim, Bufs)>),
 ) {
-    out.clear();
     if memo && super::batch::enabled() && super::batch_memo_blood::enabled() {
-        super::batch_memo_blood::resolve_records(words, out, bufs_of);
+        super::batch_memo_blood::resolve_records_each(words, bufs_of, f);
         return;
     }
     if !memo || !super::batch::enabled() {
         let mut slim: SmallVec<[Option<Slim>; CHUNK]> = SmallVec::new();
         slim_records(words, &mut slim);
-        out.extend(slim.iter().map(|s| s.map(|s| (s, bufs_of(&s)))));
+        for s in slim {
+            f(s.map(|s| (s, bufs_of(&s))));
+        }
         return;
     }
     let shift = 64 - log2();
@@ -87,7 +98,7 @@ pub(crate) fn resolve_records_with(
         let mut m = m.borrow_mut();
         for w in words {
             let kind = w[2] >> KIND_SHIFT;
-            out.push(if w[0] != VIEW_TAG {
+            f(if w[0] != VIEW_TAG {
                 None
             } else if kind == CONSTANT {
                 let s = slim_of(&constant_of(w[1], w[2]));
@@ -124,6 +135,29 @@ pub(crate) fn resolve_records_with(
     if misses != 0 {
         MISSES.fetch_add(misses, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+pub(crate) fn resolve_records_with(
+    memo: bool,
+    words: &[[u32; 3]],
+    out: &mut SmallVec<[Option<(Slim, Bufs)>; CHUNK]>,
+    bufs_of: impl Fn(&Slim) -> Bufs,
+) {
+    out.clear();
+    if memo && super::batch::enabled() && super::batch_memo_blood::enabled() {
+        super::batch_memo_blood::resolve_records(words, out, bufs_of);
+        return;
+    }
+    out.reserve(words.len());
+    let dst_ptr = out.as_mut_ptr();
+    let mut written = 0usize;
+    resolve_records_each_with(memo, words, bufs_of, |item| {
+        // SAFETY: `out.reserve(words.len())` guarantees capacity; `Option<(Slim, Bufs)>` is `Copy`.
+        unsafe { dst_ptr.add(written).write(item) };
+        written += 1;
+    });
+    // SAFETY: `written` elements were initialized above.
+    unsafe { out.set_len(written) };
 }
 
 #[cfg(test)]

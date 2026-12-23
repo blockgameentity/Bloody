@@ -24,6 +24,33 @@ pub(crate) fn is_uncached_wc(addr: u64) -> bool {
     )
 }
 
+/// Whether `VICTORY_BLOOD_DETILE=1` selects the zero-`setjmp` Blood AVX2/SSE detile kernel.
+#[inline]
+pub(crate) fn blood_detile_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BLOOD_DETILE").is_some_and(|v| v == "1"))
+}
+
+/// Detiles one subresource into `linear`, using `victory_blood::detile_fast` when
+/// `VICTORY_BLOOD_DETILE=1` and falling back to [`victory_formats::texture::Layout::detile`].
+#[inline]
+pub(crate) fn detile_into(
+    layout: &victory_formats::texture::Layout,
+    tiled: &[u8],
+    mip: u32,
+    slice: u32,
+    linear: &mut [u8],
+    row_pitch: usize,
+    depth_pitch: usize,
+) -> Result<(), victory_formats::texture::Error> {
+    if blood_detile_enabled()
+        && victory_blood::detile_fast(layout, tiled, mip, slice, linear, row_pitch, depth_pitch)
+    {
+        return Ok(());
+    }
+    layout.detile(tiled, mip, slice, linear, row_pitch, depth_pitch)
+}
+
 /// Copies `src` (WC / uncached guest memory) into cached `dst` using AVX2
 /// `MOVNTDQA` 32-byte burst loads on `x86_64` (portable scalar fallback elsewhere).
 #[allow(dead_code)]
@@ -182,8 +209,7 @@ pub(super) fn detile_placed_cpu(
 
     let detile_one = |(mip, layer, row, depth_pitch, len): (u32, u32, usize, usize, usize)| {
         let mut rows = vec![0u8; len];
-        layout
-            .detile(tiled_slice, mip, layer, &mut rows, row, depth_pitch)
+        detile_into(layout, tiled_slice, mip, layer, &mut rows, row, depth_pitch)
             .map(|()| ((mip, layer), rows))
     };
 

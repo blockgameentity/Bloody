@@ -7,10 +7,10 @@ use smallvec::SmallVec;
 
 use super::{RAW_SPAN, Roots, buffer_of};
 use crate::descriptor::batch::{CHUNK, Slim, enabled};
-use crate::descriptor::batch_memo::{Bufs, resolve_records};
+use crate::descriptor::batch_memo::resolve_records_each;
 
 /// What `buffer_of` says of the resources a slim view names (kept by the view memo).
-fn bufs_of(s: &Slim) -> Bufs {
+fn bufs_of(s: &Slim) -> crate::descriptor::batch_memo::Bufs {
     match *s {
         Slim::Unordered(res, counter) => [buffer_of(res), buffer_of(counter)],
         Slim::Shader(res) => [buffer_of(res), None],
@@ -26,7 +26,6 @@ pub(super) fn roots_of(list: usize, compute: bool) -> Roots {
 /// [`roots_of`] over the root addresses `params` the caller already has (`parameters_in` of the list).
 pub(super) fn roots_of_params(params: &[(u32, u64)], compute: bool) -> Roots {
     let mut out = pool_take();
-    let mut slim: SmallVec<[Option<(Slim, Bufs)>; CHUNK]> = SmallVec::new();
     for &(slot, addr) in params {
         if addr < 0x10000 {
             continue;
@@ -44,13 +43,17 @@ pub(super) fn roots_of_params(params: &[(u32, u64)], compute: bool) -> Roots {
         };
         let frees = learn.map(|_| super::walk_memo::frees_of(&words));
         let marks = super::walk_memo::Marks::of(&out);
-        resolve_records(&words, &mut slim, bufs_of);
         let mut any_view = false;
-        for (view, bufs) in slim.iter().flatten() {
+        let mut all_valid = true;
+        resolve_records_each(&words, bufs_of, |item| {
+            let Some((view, bufs)) = item else {
+                all_valid = false;
+                return;
+            };
             any_view = true;
-            match *view {
+            match view {
                 Slim::Unordered(res, counter) => {
-                    for (r, buf) in [res, counter].into_iter().zip(*bufs) {
+                    for (r, buf) in [res, counter].into_iter().zip(bufs) {
                         if let Some(b) = buf {
                             out.uav.push(b);
                             out.tables.push(b);
@@ -65,10 +68,10 @@ pub(super) fn roots_of_params(params: &[(u32, u64)], compute: bool) -> Roots {
                 Slim::PlacedUav(None) => out.uav_other += 1,
                 _ => {}
             }
-        }
+        });
         if any_view {
             if let (Some(h), Some(frees)) = (learn, frees) {
-                super::walk_memo::store(&words, h, frees, &out, marks, &slim);
+                super::walk_memo::store_if_valid(&words, h, frees, &out, marks, all_valid);
             }
         } else if let Some((_, _, room)) = crate::resource::device_span(addr) {
             let span = (addr, room.min(RAW_SPAN));
@@ -92,7 +95,6 @@ pub(super) fn extra_compute_uavs(list: usize) -> Vec<(u64, u64)> {
 pub(super) fn extra_compute_uavs_params(params: &[(u32, u64)]) -> Vec<(u64, u64)> {
     let count_first = crate::compute_hooks::EXTRA_COUNT_FIRST.on();
     let mut out = Vec::new();
-    let mut slim: SmallVec<[Option<(Slim, Bufs)>; CHUNK]> = SmallVec::new();
     for &(_, addr) in params {
         if addr < 0x10000 {
             continue;
@@ -140,14 +142,15 @@ pub(super) fn extra_compute_uavs_params(params: &[(u32, u64)]) -> Vec<(u64, u64)
                 }
                 words.push(w);
             }
-            resolve_records(&words, &mut slim, bufs_of);
-            for (view, bufs) in slim.iter().flatten() {
-                match *view {
-                    Slim::Unordered(..) => out.extend(bufs.iter().flatten()),
-                    Slim::PlacedUav(Some(range)) => out.push(range),
-                    _ => {}
+            resolve_records_each(&words, bufs_of, |item| {
+                if let Some((view, bufs)) = item {
+                    match view {
+                        Slim::Unordered(..) => out.extend(bufs.into_iter().flatten()),
+                        Slim::PlacedUav(Some(range)) => out.push(range),
+                        _ => {}
+                    }
                 }
-            }
+            });
         }
     }
     out

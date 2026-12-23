@@ -136,11 +136,20 @@ pub(super) struct Entry {
     pub(super) tex: SmallVec<[Tex; 8]>,
 }
 
+fn blood_table_hash_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BLOOD_TABLE_HASH").is_some_and(|v| v == "1"))
+}
+
 fn content_hash(table: u64, slots: u64) -> u64 {
     // SAFETY: `table..table + slots * 32` is readable (`max_slots_at`); the
     // title may write it meanwhile, which only makes the hash a miss.
     let bytes = unsafe { std::slice::from_raw_parts(table as *const u8, (slots * 32) as usize) };
-    xxhash_rust::xxh3::xxh3_64(bytes)
+    if blood_table_hash_enabled() {
+        victory_blood::table_hash::hash_avx2_lite(bytes)
+    } else {
+        xxhash_rust::xxh3::xxh3_64(bytes)
+    }
 }
 
 static HITS: AtomicU64 = AtomicU64::new(0);
