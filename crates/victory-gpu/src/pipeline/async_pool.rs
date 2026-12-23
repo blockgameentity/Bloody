@@ -32,9 +32,21 @@ pub(super) fn existing(lane: Lane) -> Option<&'static Pool> {
     POOLS[lane.index()].get().copied()
 }
 
+#[inline]
 fn low_latency_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_LOW_LATENCY").is_some_and(|v| v == "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_low_latency(&ON),
+    }
+}
+
+#[cold]
+fn init_low_latency(cell: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_LOW_LATENCY").is_some_and(|v| v == "0");
+    cell.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
 }
 
 pub(super) fn background_should_wait(low_latency: bool) -> bool {

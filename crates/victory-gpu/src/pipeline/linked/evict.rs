@@ -14,17 +14,30 @@
 //! that needs it makes it again (an import from the binary store, ~20 ms). A part made by the boot
 //! prefetch is not counted until a link used it, so the prefetch never evicts itself.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::hash::Hash;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 
 /// `VICTORY_GPL_PART_KEEP`: parts of each shader kind kept, 0 = all (off). Below 8 is raised to 8
 /// so the four parts of the pipeline being linked are never the ones to go.
+#[inline]
 pub(super) fn keep() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| keep_from(std::env::var("VICTORY_GPL_PART_KEEP").ok().as_deref()))
+    static N: AtomicUsize = AtomicUsize::new(usize::MAX);
+    let v = N.load(Relaxed);
+    if v != usize::MAX {
+        return v;
+    }
+    init_keep(&N)
+}
+
+#[cold]
+fn init_keep(cell: &AtomicUsize) -> usize {
+    let v = keep_from(std::env::var("VICTORY_GPL_PART_KEEP").ok().as_deref());
+    cell.store(v, Relaxed);
+    v
 }
 
 fn keep_from(value: Option<&str>) -> usize {
@@ -38,13 +51,13 @@ fn keep_from(value: Option<&str>) -> usize {
 /// oldest while more than `keep` are held.
 pub(super) struct Lru<K: Hash + Eq + Clone> {
     order: VecDeque<(K, u64)>,
-    stamp: HashMap<K, u64>,
+    stamp: FxHashMap<K, u64>,
     seq: u64,
 }
 
 impl<K: Hash + Eq + Clone> Default for Lru<K> {
     fn default() -> Self {
-        Lru { order: VecDeque::new(), stamp: HashMap::new(), seq: 0 }
+        Lru { order: VecDeque::new(), stamp: FxHashMap::default(), seq: 0 }
     }
 }
 

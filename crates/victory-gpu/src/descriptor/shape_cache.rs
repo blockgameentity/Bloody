@@ -29,7 +29,13 @@ fn init_enabled(on_cell: &std::sync::atomic::AtomicU8) -> bool {
     on
 }
 
-type Table = [Option<(Shape, u32)>; SLOTS];
+struct Slot {
+    tag: u64,
+    shape: Shape,
+    id: u32,
+}
+
+type Table = [Option<Slot>; SLOTS];
 
 thread_local! {
     // Only accessed inside `get` and `put`, which perform pure POD reads/writes with no callbacks
@@ -43,7 +49,7 @@ fn alloc_table() -> Box<Table> {
 }
 
 #[inline]
-fn slot_of(shape: &Shape) -> usize {
+fn hash_of(shape: &Shape) -> (usize, u64) {
     const K: u64 = 0x517c_c1b7_2722_0a95;
     let mut h = u64::from(shape.0).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let mut i = 0;
@@ -54,7 +60,8 @@ fn slot_of(shape: &Shape) -> usize {
         h = (h ^ b).rotate_left(5).wrapping_mul(K);
         i += 2;
     }
-    ((h ^ (h >> 29)) as usize) & (SLOTS - 1)
+    let idx = ((h ^ (h >> 29)) as usize) & (SLOTS - 1);
+    (idx, h)
 }
 
 /// The number of `shape` if this thread has met it.
@@ -63,23 +70,21 @@ pub(super) fn get(shape: &Shape) -> Option<u32> {
     MEMO.with(|m| {
         // SAFETY: thread-local, non-reentrant pure POD comparison.
         let table = unsafe { (*m.get()).as_deref() }?;
-        let idx = slot_of(shape);
-        match &table[idx] {
-            Some((s, n)) if s == shape => Some(*n),
-            _ => None,
-        }
+        let (idx, tag) = hash_of(shape);
+        let s = table[idx].as_ref()?;
+        (s.tag == tag && s.shape == *shape).then_some(s.id)
     })
 }
 
 /// Remember `shape` as number `n`.
 #[inline]
 pub(super) fn put(shape: &Shape, n: u32) {
-    let idx = slot_of(shape);
+    let (idx, tag) = hash_of(shape);
     MEMO.with(|m| {
         // SAFETY: thread-local, non-reentrant write; `alloc_table` completes before mutating the slot.
         let slot = unsafe { &mut *m.get() };
         let table = slot.get_or_insert_with(alloc_table);
-        table[idx] = Some((*shape, n));
+        table[idx] = Some(Slot { tag, shape: *shape, id: n });
     });
 }
 

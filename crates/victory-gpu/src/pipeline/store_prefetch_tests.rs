@@ -59,7 +59,10 @@ fn the_pss_cap_stops_the_import_and_zero_means_no_cap() {
 fn a_container_is_found_by_the_hash_a_shader_reports() {
     let bytes = b"DXBC-not-really-but-hashable";
     let shader = super::super::shader("pixel", bytes);
-    assert_eq!(hash16(bytes), shader.hash());
+    let h = hash16(bytes);
+    assert_eq!(h, shader.hash());
+    assert_eq!(parse_hash16(&h), Some(hash16_u64(bytes)));
+    assert_eq!(format!("{:016x}", hash16_u64(bytes)), h);
 }
 
 #[test]

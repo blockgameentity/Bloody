@@ -354,9 +354,21 @@ impl Drop for ComputeHold {
 
 /// Whether compiles run on workers: the default; `VICTORY_ASYNC_PIPELINES=0`
 /// makes the binding thread wait for the compiler, the old way.
+#[inline]
 pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_ASYNC_PIPELINES").is_some_and(|v| v == "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_async_enabled(&ON),
+    }
+}
+
+#[cold]
+fn init_async_enabled(cell: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_ASYNC_PIPELINES").is_some_and(|v| v == "0");
+    cell.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
 }
 
 /// Runs `job` on a graphics worker, in the order jobs arrive.

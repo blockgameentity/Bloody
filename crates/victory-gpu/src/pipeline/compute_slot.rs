@@ -29,6 +29,7 @@ pub(super) struct Slot {
 
 impl Slot {
     /// The bind command of the made pipeline (the frame's A/B arm of it, when it has arms).
+    #[inline]
     pub(super) fn command(&self) -> Option<Command> {
         let base = self.cell.get()?.as_ref()?;
         Some(match self.ab.get() {
@@ -46,6 +47,7 @@ pub(crate) struct SlotHandle(Arc<Slot>);
 impl SlotHandle {
     /// What [`super::bind_command`] answers once the pipeline is made (`Some(None)` = refused), or `None` while
     /// it is not: the caller then asks [`super::bind_command`], which starts the compile.
+    #[inline]
     pub(crate) fn made(&self) -> Option<Option<Command>> {
         self.0.cell.get().map(|_| self.0.command())
     }
@@ -53,13 +55,7 @@ impl SlotHandle {
 
 /// The slot [`super::bind_or_prime`] would use for `shader`.
 pub(crate) fn slot_handle(shader: &Shader) -> SlotHandle {
-    SlotHandle(
-        super::MADE.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
-            .lock()
-            .entry(shader.hash().to_string())
-            .or_default()
-            .clone(),
-    )
+    SlotHandle(super::slot_for_hash(shader.hash()))
 }
 
 /// A second pipeline of the compute shader of `shaders` from another translation of it (`crate::ab`), built as

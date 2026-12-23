@@ -71,6 +71,16 @@ thread_local! {
     static DEC: RefCell<Option<(u64, zstd::bulk::Decompressor<'static>)>> = const { RefCell::new(None) };
 }
 
+/// Drops this thread's cached zstd compressor/decompressor and loaded dictionary tables.
+pub fn clear_thread_cache() {
+    let _ = ENC.try_with(|c| {
+        let _ = c.borrow_mut().take();
+    });
+    let _ = DEC.try_with(|c| {
+        let _ = c.borrow_mut().take();
+    });
+}
+
 /// `raw` (a `VPBIN002` encoding) compressed against `dict`.
 pub fn compress(raw: &[u8], dict: &Dict) -> std::io::Result<Vec<u8>> {
     let frame = ENC.with(|cell| {

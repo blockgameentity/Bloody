@@ -26,8 +26,19 @@ fn enabled_from(val: Option<&std::ffi::OsStr>) -> bool {
 }
 
 pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| enabled_from(std::env::var_os("VICTORY_BG_PRECOMPILE_HOT").as_deref()))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_enabled(&ON),
+    }
+}
+
+#[cold]
+fn init_enabled(cell: &std::sync::atomic::AtomicU8) -> bool {
+    let on = enabled_from(std::env::var_os("VICTORY_BG_PRECOMPILE_HOT").as_deref());
+    cell.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 struct Wanted {

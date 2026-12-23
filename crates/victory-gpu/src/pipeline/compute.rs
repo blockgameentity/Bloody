@@ -10,11 +10,11 @@
 //! bound at the compute point, and made against the same layout and sets as
 //! every graphics pipeline, so its root arguments come out of the same ring.
 
-use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use victory_vulkan::pipeline::Pipeline;
 use victory_vulkan::stream::Command;
 
@@ -23,7 +23,23 @@ use super::Shader;
 mod compute_inline;
 
 /// Every compute pipeline made so far, by shader hash; `None` is one refused.
-static MADE: OnceLock<Mutex<HashMap<String, Made>>> = OnceLock::new();
+static MADE: OnceLock<Mutex<FxHashMap<String, Made>>> = OnceLock::new();
+
+#[inline]
+fn made_map() -> &'static Mutex<FxHashMap<String, Made>> {
+    MADE.get_or_init(|| Mutex::new(FxHashMap::default()))
+}
+
+#[inline]
+fn slot_for_hash(hash: &str) -> Arc<Slot> {
+    let mut map = made_map().lock();
+    if let Some(slot) = map.get(hash) {
+        return Arc::clone(slot);
+    }
+    let slot = Arc::new(Slot::default());
+    map.insert(hash.to_owned(), Arc::clone(&slot));
+    slot
+}
 
 /// One pipeline's slot: the map is locked to find or add it and not while it
 /// is built, so a compile blocks only the lookups of that same pipeline (with
@@ -61,12 +77,7 @@ fn bind_or_prime(shaders: &[Arc<Shader>], bound: bool) -> Option<Command> {
     if super::skipped_among(shaders).is_some() {
         return None;
     }
-    let slot = MADE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .entry(shader.hash().to_string())
-        .or_default()
-        .clone();
+    let slot = slot_for_hash(shader.hash());
     if super::async_make::enabled() {
         // A compute compile stopped the thread that bound it in the driver for
         // seconds (up to 17 s measured), and every other thread binding the

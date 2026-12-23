@@ -187,9 +187,21 @@ pub(super) fn test_shader_with_hash(stage: &'static str, hex16: &str) -> Arc<Sha
 }
 
 /// `VICTORY_BVH_BUILDER=1`.
+#[inline]
 pub(crate) fn builder_allowed() -> bool {
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    *ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+    static ALLOWED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ALLOWED.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_builder_allowed(&ALLOWED),
+    }
+}
+
+#[cold]
+fn init_builder_allowed(cell: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+    cell.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 
@@ -348,9 +360,21 @@ fn skipped_shader(p: &Pipeline) -> Option<String> {
 /// Whether compute pipelines whose container is not in `shaders.rpf` (the exe's and
 /// DLLs' own programs, 0acb18d1) are bound: `VICTORY_BINARY_SHADERS=1` opts in. Off by
 /// default: with them bound, world loads crashed 55-80 s in on corrupted title data.
+#[inline]
 pub(crate) fn binary_shaders_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| binary_opt_in(|name| std::env::var(name).ok()))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_binary_shaders_enabled(&ON),
+    }
+}
+
+#[cold]
+fn init_binary_shaders_enabled(cell: &std::sync::atomic::AtomicU8) -> bool {
+    let on = binary_opt_in(|name| std::env::var(name).ok());
+    cell.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 /// `VICTORY_BINARY_SHADERS=1` or `VICTORY_BVH_BUILDER=1` (the builder's Windows name) opts in.
@@ -393,10 +417,17 @@ pub(crate) fn skipped_among(shaders: &[Arc<Shader>]) -> Option<String> {
             .find(|s| s.stage == "compute")
             .map(|s| s.hash().to_string());
     }
+    static HAS_HASHES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let state = HAS_HASHES.load(std::sync::atomic::Ordering::Relaxed);
+    if state == 1 {
+        return None;
+    }
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
+        let parsed = parse_skip_hashes(&value);
+        HAS_HASHES.store(if parsed.is_empty() { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+        parsed
     });
     if hashes.is_empty() {
         return None;
@@ -487,7 +518,7 @@ fn hand_out(
 /// omit the D3D12 input-layout subobject, so looking up the vertex shader's
 /// previously declared layout restores formats like `DXGI_FORMAT_R16G16B16A16_FLOAT`
 /// (8-byte light volume spheres/cones) instead of falling back to `R32G32_SFLOAT`.
-static KNOWN_INPUT_ELEMENTS: OnceLock<Mutex<HashMap<String, Arc<[(u32, u32, u32)]>>>> =
+static KNOWN_INPUT_ELEMENTS: OnceLock<Mutex<rustc_hash::FxHashMap<String, Arc<[(u32, u32, u32)]>>>> =
     OnceLock::new();
 
 pub(crate) fn known_input_elements(vs_hash: &str) -> Option<Arc<[(u32, u32, u32)]>> {

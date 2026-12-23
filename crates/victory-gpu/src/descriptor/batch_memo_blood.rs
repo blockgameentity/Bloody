@@ -302,6 +302,27 @@ pub(crate) fn resolve_records(
     unsafe { out.set_len(written) };
 }
 
+/// Appends `n` initialized `UavRange`s from `src` into `dst` with a single `reserve`.
+///
+/// # Safety
+/// `src[..n]` must all be initialized.
+#[inline]
+unsafe fn copy_ranges(src: &[MaybeUninit<UavRange>], n: usize, dst: &mut Vec<(u64, u64)>) {
+    if n == 0 {
+        return;
+    }
+    dst.reserve(n);
+    let base = dst.len();
+    let ptr = dst.as_mut_ptr();
+    for (i, slot) in src[..n].iter().enumerate() {
+        // SAFETY: caller guarantees `src[..n]` are initialized; `dst.reserve(n)` guarantees space.
+        let r = unsafe { slot.assume_init_ref() };
+        unsafe { ptr.add(base + i).write((r.addr, r.len)) };
+    }
+    // SAFETY: `n` `Copy` elements were written at `base..base + n`.
+    unsafe { dst.set_len(base + n) };
+}
+
 /// Fused single-call root-table walk for `taint::walk::roots_of_params` (slots `0..n_slots`, max 16).
 /// Returns `Some(any_view)` on a full hit after appending into the caller's vectors, or `None`
 /// on any miss / stale free / overflow so the caller falls back cleanly without mutating outputs.
@@ -340,26 +361,11 @@ pub(crate) unsafe fn taint_walk_table(
         if stats.hits != 0 {
             st.note_hits(stats.hits);
         }
-        if stats.uav_len != 0 {
-            uav_out.extend(uav_buf[..stats.uav_len].iter().map(|r| {
-                // SAFETY: Blood initialized `uav_buf[..stats.uav_len]` on full hit.
-                let r = unsafe { r.assume_init_ref() };
-                (r.addr, r.len)
-            }));
-        }
-        if stats.tables_len != 0 {
-            tables_out.extend(tbl_buf[..stats.tables_len].iter().map(|r| {
-                // SAFETY: Blood initialized `tbl_buf[..stats.tables_len]` on full hit.
-                let r = unsafe { r.assume_init_ref() };
-                (r.addr, r.len)
-            }));
-        }
-        if stats.placed_len != 0 {
-            placed_out.extend(pl_buf[..stats.placed_len].iter().map(|r| {
-                // SAFETY: Blood initialized `pl_buf[..stats.placed_len]` on full hit.
-                let r = unsafe { r.assume_init_ref() };
-                (r.addr, r.len)
-            }));
+        // SAFETY: Blood initialized each slice up to its reported length on full hit.
+        unsafe {
+            copy_ranges(&uav_buf, stats.uav_len, uav_out);
+            copy_ranges(&tbl_buf, stats.tables_len, tables_out);
+            copy_ranges(&pl_buf, stats.placed_len, placed_out);
         }
         *uav_other += stats.uav_other;
         Some(stats.any_view)
@@ -382,11 +388,8 @@ pub(crate) unsafe fn extra_uavs_walk(table_ptr: *const u32, n_slots: usize, out:
                 if hits != 0 {
                     st.note_hits(hits);
                 }
-                out.extend(buf[..n].iter().map(|r| {
-                    // SAFETY: Blood initialized `buf[..n]` when returning `Some((n, _))`.
-                    let r = unsafe { r.assume_init_ref() };
-                    (r.addr, r.len)
-                }));
+                // SAFETY: Blood initialized `buf[..n]` when returning `Some((n, _))`.
+                unsafe { copy_ranges(&buf, n, out) };
                 true
             }
             None => false,

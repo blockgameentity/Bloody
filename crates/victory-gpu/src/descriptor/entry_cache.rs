@@ -37,6 +37,7 @@ pub(super) fn eligible(view: &View) -> bool {
 }
 
 struct Slot {
+    tag: u64,
     view: View,
     words: [u32; 2],
     frees: u32,
@@ -61,7 +62,7 @@ fn mix(h: u64, w: u64) -> u64 {
 }
 
 #[inline]
-fn slot_of(view: &View) -> usize {
+fn hash_of(view: &View) -> (usize, u64) {
     let mut h = 0x243f_6a88_85a3_08d3;
     let desc = |h: u64, d: &Option<[u32; 10]>| match d {
         Some(d) => {
@@ -80,7 +81,8 @@ fn slot_of(view: &View) -> usize {
         View::Unordered(r, c, d) => h = desc(mix(mix(mix(h, 3), *r as u64), *c as u64), d),
         _ => {}
     }
-    ((h ^ (h >> 31)) as usize) & (SLOTS - 1)
+    let idx = ((h ^ (h >> 31)) as usize) & (SLOTS - 1);
+    (idx, h)
 }
 
 /// The words of `view` if this thread has them and the entry was not freed since.
@@ -89,20 +91,20 @@ pub(super) fn get(view: &View) -> Option<[u32; 2]> {
     MEMO.with(|m| {
         // SAFETY: thread-local, non-reentrant pure POD comparison and atomic load.
         let table = unsafe { (*m.get()).as_deref() }?;
-        let idx = slot_of(view);
+        let (idx, tag) = hash_of(view);
         let s = table[idx].as_ref()?;
-        (s.view == *view && super::entry_frees(s.words[0]) == s.frees).then_some(s.words)
+        (s.tag == tag && s.view == *view && super::entry_frees(s.words[0]) == s.frees).then_some(s.words)
     })
 }
 
 /// Remember `view` as `words`, read while `frees` was the entry's count (under the table lock).
 #[inline]
 pub(super) fn put(view: View, words: [u32; 2], frees: u32) {
-    let at = slot_of(&view);
+    let (at, tag) = hash_of(&view);
     MEMO.with(|m| {
         // SAFETY: thread-local, non-reentrant write; `alloc_table` completes before mutating the slot.
         let slot = unsafe { &mut *m.get() };
         let table = slot.get_or_insert_with(alloc_table);
-        table[at] = Some(Slot { view, words, frees });
+        table[at] = Some(Slot { tag, view, words, frees });
     });
 }

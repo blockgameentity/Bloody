@@ -48,9 +48,21 @@ static VERTEX_INPUT: OnceLock<Parts> = OnceLock::new();
 
 /// On by default: `VICTORY_GPL=0` makes every pipeline whole, the old way. A
 /// device without the extension makes them whole anyway (`make`).
+#[inline]
 pub(super) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_GPL").is_some_and(|v| v == "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_enabled(&ON),
+    }
+}
+
+#[cold]
+fn init_enabled(cell: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_GPL").is_some_and(|v| v == "0");
+    cell.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 /// Removes a finished part from its map (`evict`): `kind` 0 pre-rasterization, 1 fragment. A part
@@ -275,14 +287,80 @@ fn shader_part_keys(shaders: &[Arc<Shader>], shape: &super::topology::Topology, 
 /// Whether the pre-rasterization and fragment parts of this pipeline already exist, so building
 /// the pipeline is a link and not a compile or an import (`VICTORY_STORE_FASTPATH`).
 pub(super) fn parts_ready(shaders: &[Arc<Shader>], shape: &super::topology::Topology, elements: &[(u32, u32, u32)], dual: bool) -> bool {
-    let Some((pre, fragment)) = shader_part_keys(shaders, shape, elements, dual) else { return false };
-    let done = |parts: &'static OnceLock<Parts>, key: &str| {
-        parts
-            .get()
-            .and_then(|m| m.lock().get(key).cloned())
+    if shaders.len() != 2 {
+        return false;
+    }
+    let (Some(pre_map), Some(frag_map)) = (PRE.get(), FRAGMENT.get()) else {
+        return false;
+    };
+    let Some(ps) = shaders.iter().find(|s| s.stage == "pixel") else { return false };
+    let mut pre_buf = StackBuf::new();
+    let pre_key = if let Some(ms) = shaders.iter().find(|s| s.stage == "mesh") {
+        use std::fmt::Write;
+        if write!(pre_buf, "mesh|{}", ms.hash()).is_err() {
+            return false;
+        }
+        pre_buf.as_str()
+    } else {
+        let Some(vs) = shaders.iter().find(|s| s.stage == "vertex") else { return false };
+        let ints = super::vertex_layout::integer_inputs(elements);
+        let count = if ints == 0 { 0 } else { elements.len() };
+        use std::fmt::Write;
+        if write!(pre_buf, "{}|{}|{ints:x}|{count}", vs.hash(), shape.rects).is_err() {
+            return false;
+        }
+        pre_buf.as_str()
+    };
+    let done = |map: &Parts, key: &str| {
+        map.lock()
+            .get(key)
             .is_some_and(|slot| matches!(slot.get(), Some(Some(_))))
     };
-    done(&PRE, &pre) && done(&FRAGMENT, &fragment)
+    if !done(pre_map, pre_key) {
+        return false;
+    }
+    let mut frag_buf = StackBuf::new();
+    let frag_key = if dual {
+        use std::fmt::Write;
+        if write!(frag_buf, "{}|dual", ps.hash()).is_err() {
+            return false;
+        }
+        frag_buf.as_str()
+    } else {
+        ps.hash()
+    };
+    done(frag_map, frag_key)
+}
+
+struct StackBuf {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl StackBuf {
+    #[inline]
+    const fn new() -> Self {
+        Self { buf: [0; 64], len: 0 }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        // SAFETY: only written via `fmt::Write::write_str` from valid UTF-8.
+        unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len]) }
+    }
+}
+
+impl std::fmt::Write for StackBuf {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self.len.checked_add(s.len()).ok_or(std::fmt::Error)?;
+        if end > self.buf.len() {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..end].copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
 }
 
 struct Gathered {

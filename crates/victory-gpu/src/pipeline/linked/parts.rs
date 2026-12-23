@@ -40,13 +40,23 @@ pub(crate) use cache;
 /// Whether to retain SPIR-V bytes on cached GPL `Part`s and `Linked` pipelines
 /// (O6): only needed when `VICTORY_FRAME_DUMP` is active or opted out via
 /// `VICTORY_DROP_SHADER_BYTES=0`.
+#[inline]
 fn keep_spirv_bytes() -> bool {
-    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *KEEP.get_or_init(|| {
-        std::env::var_os("VICTORY_FRAME_DUMP").is_some_and(|v| !v.is_empty())
-            || std::env::var_os("VICTORY_CAPTURE").is_some_and(|v| !v.is_empty() && v != "0")
-            || std::env::var_os("VICTORY_DROP_SHADER_BYTES").is_some_and(|v| v == "0")
-    })
+    static KEEP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match KEEP.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_keep_spirv_bytes(&KEEP),
+    }
+}
+
+#[cold]
+fn init_keep_spirv_bytes(cell: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_FRAME_DUMP").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("VICTORY_CAPTURE").is_some_and(|v| !v.is_empty() && v != "0")
+        || std::env::var_os("VICTORY_DROP_SHADER_BYTES").is_some_and(|v| v == "0");
+    cell.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 pub(crate) fn kept_bytes(spirv: &[u8]) -> Spv {

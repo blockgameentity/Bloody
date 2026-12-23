@@ -22,7 +22,6 @@
 //! neither answers `Unsupported` and takes the old path;
 //! `VICTORY_GIANT_PROBE=0` turns the probe off.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_vulkan::pipeline::{Pipeline, Probe};
@@ -37,8 +36,19 @@ static PROBE_US: AtomicU64 = AtomicU64::new(0);
 static HIT_US_MAX: AtomicU64 = AtomicU64::new(0);
 
 fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_GIANT_PROBE").is_some_and(|v| v == "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_enabled(&ON),
+    }
+}
+
+#[cold]
+fn init_enabled(cell: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_GIANT_PROBE").is_some_and(|v| v == "0");
+    cell.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 /// Whether a compile on `lane` (`None`: the binding or warming thread itself)

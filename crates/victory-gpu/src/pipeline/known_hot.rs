@@ -8,15 +8,16 @@
 //! ([`preload`]); until then nothing is cheap, so the title's thread never
 //! reads the file.
 
-use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
+
+use rustc_hash::FxHashSet;
 
 use super::hot_pipelines::{Entry, parse_text};
 
-static SET: OnceLock<HashSet<String>> = OnceLock::new();
+static SET: OnceLock<FxHashSet<String>> = OnceLock::new();
 
 /// The graphics tokens of a book's text, as [`Entry::format`] writes them.
-pub(super) fn parse_tokens(text: &str) -> HashSet<String> {
+pub(super) fn parse_tokens(text: &str) -> FxHashSet<String> {
     parse_text(text)
         .into_iter()
         .filter(|e| matches!(e, Entry::Graphics { .. }))
@@ -66,8 +67,10 @@ pub(super) fn graphics(
     elements: &[(u32, u32, u32)],
     dual: bool,
 ) -> bool {
-    SET.get().is_some_and(|set| !set.is_empty())
-        && contains(&Entry::graphics(
-            shaders, color, depth, topology, elements, dual,
-        ))
+    let Some(set) = SET.get() else { return false };
+    if set.is_empty() {
+        return false;
+    }
+    let token = Entry::graphics(shaders, color, depth, topology, elements, dual).format();
+    set.contains(&token) && !super::slow_list::contains(&token)
 }

@@ -240,6 +240,7 @@ pub(crate) mod tests;
 #[cfg(test)]
 pub(crate) static FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+#[inline]
 fn enabled() -> bool {
     if let Some(on) = victory_core::ab::live::get(victory_core::ab::live::Live::BindFacts) {
         return on;
@@ -250,6 +251,17 @@ fn enabled() -> bool {
         2 => return false,
         _ => {}
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BIND_FACTS").is_none_or(|v| v != "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_enabled(&ON),
+    }
+}
+
+#[cold]
+fn init_enabled(cell: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_BIND_FACTS").is_none_or(|v| v != "0");
+    cell.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }

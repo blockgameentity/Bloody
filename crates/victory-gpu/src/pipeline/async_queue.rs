@@ -72,14 +72,14 @@ impl QueuedJob {
         self.priority >> 24 >= DEFERRED_TIER
     }
 
-    fn score(&self, bound_first: bool, deferred_last: bool) -> (bool, bool, bool, usize, usize, u64) {
+    fn score(&self, bound_first: bool, deferred_last: bool, cheap_first: bool) -> (bool, bool, bool, usize, usize, u64) {
         let tier = self.priority >> 24;
         let size = self.priority & ((1 << 24) - 1);
         let urgency = self
             .urgency
             .as_ref()
             .map_or(0, |b| b.load(Ordering::Relaxed).min(MAX_URGENCY) as usize);
-        (cheap_first() && !self.cheap, deferred_last && self.deferred(), bound_first && self.unwanted(), tier, size / (1 + urgency), self.seq)
+        (cheap_first && !self.cheap, deferred_last && self.deferred(), bound_first && self.unwanted(), tier, size / (1 + urgency), self.seq)
     }
 }
 
@@ -89,18 +89,42 @@ impl QueuedJob {
 /// primed lit-world kernel nobody has bound yet (dl1: 195 bound
 /// `CS_RaytracingResolve` translations held the 3 `BigCompute` workers while
 /// the primed hot set waited for the title to bind it), and aging lifts it.
+#[inline]
 pub(super) fn deferred_last() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DEFERRED_LAST").is_some_and(|v| v == "1"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_deferred_last(&ON),
+    }
+}
+
+#[cold]
+fn init_deferred_last(cell: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_DEFERRED_LAST").is_some_and(|v| v == "1");
+    cell.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
 }
 
 /// Two-level priority inside a lane: cache-hit builds (`cheap`: in the book and
 /// not on the slow list) before cold ones, whatever their tier. `b14`: 901
 /// waited pipelines summed 4342 s of queue vs 405 s of work, ms-long hits behind
 /// 4-18 s cold compiles. `VICTORY_CHEAP_FIRST=0` = scored order only.
+#[inline]
 pub(super) fn cheap_first() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_CHEAP_FIRST").is_some_and(|v| v == "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_cheap_first(&ON),
+    }
+}
+
+#[cold]
+fn init_cheap_first(cell: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_CHEAP_FIRST").is_some_and(|v| v == "0");
+    cell.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
 }
 
 #[derive(Default)]
@@ -171,12 +195,13 @@ impl Queue {
 
     /// The best-scored cheap job (no permit job), for a worker of another lane.
     pub(super) fn pop_cheap(&mut self) -> Option<Job> {
+        let cheap = cheap_first();
         let best = self
             .jobs
             .iter()
             .enumerate()
             .filter(|(_, e)| e.cheap && !e.needs_permit)
-            .min_by_key(|(_, e)| e.score(self.bound_first, self.deferred_last))
+            .min_by_key(|(_, e)| e.score(self.bound_first, self.deferred_last, cheap))
             .map(|(idx, _)| idx)?;
         // Not counted in `pops`: aging measures this lane's own service.
         Some(self.jobs.remove(best).job)
@@ -249,13 +274,15 @@ impl Queue {
             .flatten();
         match oldest_aged {
             Some(idx) => Some(idx),
-            None => self
-                .jobs
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| permitted(e))
-                .min_by_key(|(_, entry)| entry.score(self.bound_first, self.deferred_last))
-                .map(|(idx, _)| idx),
+            None => {
+                let cheap = cheap_first();
+                self.jobs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| permitted(e))
+                    .min_by_key(|(_, entry)| entry.score(self.bound_first, self.deferred_last, cheap))
+                    .map(|(idx, _)| idx)
+            }
         }
     }
 }

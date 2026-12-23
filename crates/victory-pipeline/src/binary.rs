@@ -219,8 +219,20 @@ impl BinaryStore {
         if key.is_empty() || key.len() > crate::binary_entry::MAX_KEY {
             return None;
         }
-        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
-        Some(self.root.join(driver.to_hex()).join(&hex[..2]).join(format!("{hex}.bin")))
+        let mut drv_buf = [0u8; 32];
+        let drv_hex = encode_hex(&driver.0, &mut drv_buf);
+        let mut key_buf = [0u8; crate::binary_entry::MAX_KEY * 2 + 4];
+        let key_hex_len = key.len() * 2;
+        encode_hex(key, &mut key_buf[..key_hex_len]);
+        key_buf[key_hex_len..key_hex_len + 4].copy_from_slice(b".bin");
+        let shard = std::str::from_utf8(&key_buf[..2]).expect("hex is ASCII");
+        let file = std::str::from_utf8(&key_buf[..key_hex_len + 4]).expect("hex is ASCII");
+        let mut path = PathBuf::with_capacity(self.root.as_os_str().len() + 1 + 32 + 1 + 2 + 1 + key_hex_len + 4);
+        path.push(&self.root);
+        path.push(drv_hex);
+        path.push(shard);
+        path.push(file);
+        Some(path)
     }
 
     /// A file that is not a whole entry: logged, deleted, answered as corrupt.
@@ -245,12 +257,13 @@ impl BinaryStore {
         self.path_for(driver, key).is_some_and(|p| p.is_file())
     }
 
-    /// The entry for `key`. A hit refreshes the file's modification time, so
-    /// [`BinaryStore::prune_unused`] keeps what runs still use; a corrupt file
+    /// The entry for `key`. A hit refreshes the file's modification time (when
+    /// stale by over an hour), so [`BinaryStore::prune_unused`] keeps what runs
+    /// still use without opening every hit twice for writing; a corrupt file
     /// is deleted.
     pub fn read(&self, driver: &Driver, key: &[u8]) -> Lookup {
         let Some(path) = self.path_for(driver, key) else { return Lookup::Miss };
-        let Ok(bytes) = read_uncached(&path) else { return Lookup::Miss };
+        let Ok((bytes, modified)) = read_uncached(&path) else { return Lookup::Miss };
         // A compressed file holds the plain encoding inside; the checksum in it is checked the same.
         let (bytes, migrate) = if binary_zstd::is_compressed(&bytes) {
             let unpacked = binary_zstd::dict_id(&bytes)
@@ -269,8 +282,12 @@ impl BinaryStore {
                 if migrate {
                     self.migrate(driver, &path, &entry);
                 }
-                if let Ok(f) = fs::File::options().write(true).open(&path) {
-                    let _ = f.set_modified(SystemTime::now());
+                let now = SystemTime::now();
+                let stale = modified.is_none_or(|m| {
+                    now.duration_since(m).is_ok_and(|age| age >= MTIME_REFRESH_AGE)
+                });
+                if stale && let Ok(f) = fs::File::options().write(true).open(&path) {
+                    let _ = f.set_modified(now);
                 }
                 Lookup::Hit(entry)
             }
@@ -412,14 +429,30 @@ mod tests;
 #[path = "binary_zstd_store_tests.rs"]
 mod zstd_tests;
 
+/// Only refresh a hit's mtime when older than this (avoids a second write-open per read).
+const MTIME_REFRESH_AGE: Duration = Duration::from_secs(3600);
+
+/// Encodes `bytes` as lowercase hex into `out` (which must be `bytes.len() * 2` long).
+fn encode_hex<'a>(bytes: &[u8], out: &'a mut [u8]) -> &'a str {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let dst = &mut out[..bytes.len() * 2];
+    for (i, &b) in bytes.iter().enumerate() {
+        dst[i * 2] = HEX[(b >> 4) as usize];
+        dst[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    std::str::from_utf8(dst).expect("hex is ASCII")
+}
+
 /// Reads a store entry and drops its pages from the page cache: an entry is read once per run and
 /// its bytes go to the driver (b15: 4.15 GB read, charged to the 24 GiB cgroup as file cache).
 /// `VICTORY_DROP_READ_CACHE=0` keeps them.
-fn read_uncached(path: &Path) -> io::Result<Vec<u8>> {
+fn read_uncached(path: &Path) -> io::Result<(Vec<u8>, Option<SystemTime>)> {
     use std::io::Read as _;
     let mut file = fs::File::open(path)?;
-    let mut bytes = Vec::with_capacity(file.metadata().map_or(0, |m| m.len() as usize));
+    let meta = file.metadata().ok();
+    let modified = meta.as_ref().and_then(|m| m.modified().ok());
+    let mut bytes = Vec::with_capacity(meta.map_or(0, |m| m.len() as usize));
     file.read_to_end(&mut bytes)?;
     victory_core::pagecache::drop_file(&file);
-    Ok(bytes)
+    Ok((bytes, modified))
 }

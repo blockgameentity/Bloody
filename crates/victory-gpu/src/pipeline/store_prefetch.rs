@@ -32,31 +32,63 @@
 //! `VICTORY_STORE_PREFETCH_ABSENT=0` scans the archive for every wanted hash (see `store_prefetch_absent`).
 //! Counters: `store_prefetch.{planned,done,imported,prelinked,reused,missed,no_container,front,stopped,ms}`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::hot_pipelines::{Entry, parse_text};
 
+#[inline]
+fn atomic_env_flag(cell: &'static AtomicU8, env: &'static str, default_on: bool) -> bool {
+    match cell.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_atomic_env_flag(cell, env, default_on),
+    }
+}
+
+#[cold]
+fn init_atomic_env_flag(cell: &AtomicU8, env: &str, default_on: bool) -> bool {
+    let on = match std::env::var(env) {
+        Ok(v) if default_on => v.trim() != "0",
+        Ok(v) => v.trim() == "1",
+        Err(_) => default_on,
+    };
+    cell.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 /// Whether binds with ready parts jump the queue (`VICTORY_STORE_FASTPATH=0` = off).
+#[inline]
 pub(super) fn fastpath() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_STORE_FASTPATH").map_or(true, |v| v.trim() != "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    atomic_env_flag(&ON, "VICTORY_STORE_FASTPATH", true)
 }
 
 /// Whether the prefetch runs (`VICTORY_STORE_PREFETCH=0` = off).
+#[inline]
 fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_STORE_PREFETCH").map_or(true, |v| v.trim() != "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    atomic_env_flag(&ON, "VICTORY_STORE_PREFETCH", true)
 }
 
+/// Whether prefetch keeps running once the title draws world-sized frames
+/// (`VICTORY_STORE_PREFETCH_IN_WORLD=1` opts in; default off so background
+/// imports never contend with steady-state gameplay threads).
+#[inline]
+fn in_world_enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    atomic_env_flag(&ON, "VICTORY_STORE_PREFETCH_IN_WORLD", false)
+}
+
+#[inline]
 pub(super) fn prelink_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_STORE_PRELINK").map_or(true, |v| v.trim() != "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    atomic_env_flag(&ON, "VICTORY_STORE_PRELINK", true)
         && !victory_vulkan::pipeline_library::optimized()
         && super::async_make::enabled()
 }
@@ -153,7 +185,7 @@ pub(super) fn plan(waited: &str, hot: &str, max: usize, slow: impl Fn(&str) -> b
 
 /// [`plan`], with the hot book left out unless `with_hot` (the default scope is the waited book only).
 pub(super) fn plan_scope(waited: &str, hot: &str, max: usize, with_hot: bool, slow: impl Fn(&str) -> bool) -> Vec<Entry> {
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut out = Vec::new();
     let hot = if with_hot { parse_text(hot) } else { Vec::new() };
     for entry in parse_text(waited).into_iter().chain(hot) {
@@ -178,7 +210,7 @@ pub(super) fn plan_scope(waited: &str, hot: &str, max: usize, with_hot: bool, sl
 const CORE_HOT_GRAPHICS: usize = 850;
 
 pub(super) fn prioritize_core(entries: &mut [Entry], hot: &str) {
-    let mut rank = HashMap::new();
+    let mut rank = FxHashMap::default();
     for entry in parse_text(hot) {
         if matches!(entry, Entry::Graphics { .. }) {
             let idx = rank.len();
@@ -197,51 +229,101 @@ pub(super) fn prioritize_core(entries: &mut [Entry], hot: &str) {
 }
 
 /// The 16-hex hash of a container, as `Shader::hash`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn hash16(bytes: &[u8]) -> String {
     victory_core::hash::hash(bytes).to_hex()[..16].to_owned()
 }
 
+/// The first 8 bytes of a container's XXH3-128 hash as a big-endian `u64`,
+/// matching [`hash16`] without allocating a `String`.
+#[inline]
+fn hash16_u64(bytes: &[u8]) -> u64 {
+    let h = victory_core::hash::hash(bytes);
+    u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
+#[inline]
+fn parse_hash16(hex: &str) -> Option<u64> {
+    (hex.len() == 16).then(|| u64::from_str_radix(hex, 16).ok()).flatten()
+}
+
+/// A matched shader container: borrowed zero-copy from `native_unpacked` when possible,
+/// or owned when decompressed from `shaders.rpf`.
+enum ContainerBytes {
+    Borrowed(&'static [u8]),
+    Owned(Vec<u8>),
+}
+
 /// Containers of `wanted` hashes: first from what earlier runs kept (a hash of a few thousand
-/// small buffers, no inflating), then the rest from the archive on `threads` threads.
-fn containers(wanted: &HashSet<String>, archive: &std::path::Path, threads: usize) -> (HashMap<String, Vec<u8>>, bool) {
-    let mut found: HashMap<String, Vec<u8>> = HashMap::new();
+/// small buffers, no inflating or copying), then the rest from the archive on `threads` threads.
+fn containers(
+    wanted_hex: &HashSet<String>,
+    archive: &std::path::Path,
+    threads: usize,
+) -> (FxHashMap<u64, ContainerBytes>, bool) {
+    let mut wanted: FxHashSet<u64> = FxHashSet::with_capacity_and_hasher(wanted_hex.len(), Default::default());
+    for h in wanted_hex {
+        if let Some(k) = parse_hash16(h) {
+            wanted.insert(k);
+        }
+    }
+    let mut found: FxHashMap<u64, ContainerBytes> =
+        FxHashMap::with_capacity_and_hasher(wanted.len(), Default::default());
     let deadline = Instant::now() + Duration::from_secs(30);
     while !super::native_unpacked::opened() && Instant::now() < deadline {
+        if !in_world_enabled() && super::bg_world::world_now() {
+            return (found, false);
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
     super::native_unpacked::for_each(|bytes| {
-        let hash = hash16(bytes);
-        if wanted.contains(&hash) {
-            found.entry(hash).or_insert_with(|| bytes.to_vec());
+        let key = hash16_u64(bytes);
+        if wanted.contains(&key) {
+            found.entry(key).or_insert(ContainerBytes::Borrowed(bytes));
         }
     });
-    if found.len() >= wanted.len() {
+    if found.len() >= wanted.len() || (!in_world_enabled() && super::bg_world::world_now()) {
         return (found, false);
     }
     let Ok(file) = std::fs::File::open(archive) else { return (found, false) };
     // SAFETY: `archive` is the title's static `shaders.rpf` asset file.
     let Ok(map) = (unsafe { memmap2::Mmap::map(&file) }) else { return (found, false) };
     let sources = victory_shaders::sources::sources(&map);
+    let missing: FxHashSet<u64> = wanted.into_iter().filter(|k| !found.contains_key(k)).collect();
+    let remaining = AtomicUsize::new(missing.len());
     let next = AtomicUsize::new(0);
     let more = Mutex::new(Vec::new());
+    let allow_world = in_world_enabled();
     std::thread::scope(|s| {
         for n in 0..threads.max(1) {
             let scan = std::thread::Builder::new().name(format!("store-scan-{n}"));
-            let _ = scan.spawn_scoped(s, || {
+            let missing = &missing;
+            let remaining = &remaining;
+            let next = &next;
+            let more = &more;
+            let sources = &sources;
+            let _ = scan.spawn_scoped(s, move || {
                 let _clock = CpuClock;
                 crate::host_os::idle_priority();
-                while let Some(source) = sources.get(next.fetch_add(1, Relaxed)) {
+                let mut seen_calls = 0usize;
+                while remaining.load(Relaxed) != 0 {
+                    if !allow_world && seen_calls % 64 == 0 && super::bg_world::world_now() {
+                        break;
+                    }
+                    seen_calls += 1;
+                    let Some(source) = sources.get(next.fetch_add(1, Relaxed)) else { break };
                     let Some(bytes) = source.bytes() else { continue };
-                    let hash = hash16(&bytes);
-                    if wanted.contains(&hash) {
-                        more.lock().push((hash, bytes.into_owned()));
+                    let key = hash16_u64(&bytes);
+                    if missing.contains(&key) {
+                        more.lock().push((key, bytes.into_owned()));
+                        let _ = remaining.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
                     }
                 }
             });
         }
     });
-    for (hash, bytes) in more.into_inner() {
-        found.entry(hash).or_insert(bytes);
+    for (key, bytes) in more.into_inner() {
+        found.entry(key).or_insert(ContainerBytes::Owned(bytes));
     }
     (found, true)
 }
@@ -315,7 +397,7 @@ fn run(archive: &std::path::Path) {
     let to_scan = absent::left_to_scan(&wanted, &absent_known);
     let (containers, scanned) = containers(&to_scan, archive, threads);
     if let (true, Some(stamp)) = (scanned, stamp.as_deref()) {
-        let found: HashSet<String> = containers.keys().cloned().collect();
+        let found: HashSet<String> = containers.keys().map(|k| format!("{k:016x}")).collect();
         let now_absent = absent::after_scan(&to_scan, &found);
         let mut all = absent_known.clone();
         all.extend(now_absent);
@@ -333,6 +415,7 @@ fn run(archive: &std::path::Path) {
     let idle = std::env::var("VICTORY_STORE_PREFETCH_IDLE").map_or(true, |v| v.trim() != "0");
     let miss_stop = env_num("VICTORY_STORE_PREFETCH_MISS_STOP", 256);
     let ram_wait = Duration::from_secs(env_num("VICTORY_STORE_PREFETCH_RAM_WAIT_S", 20));
+    let allow_world = in_world_enabled();
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for n in 0..threads {
@@ -345,7 +428,13 @@ fn run(archive: &std::path::Path) {
                 while STOPPED.load(Relaxed) == 0 && MISS_STOPPED.load(Relaxed) == 0 {
                     let idx = next.fetch_add(1, Relaxed);
                     let Some(entry) = entries.get(idx) else { break };
-                    if idx % 32 == 0
+                    if !allow_world && super::bg_world::world_now() {
+                        if STOPPED.swap(1, Relaxed) == 0 {
+                            tracing::info!(at_entry = idx, "store prefetch: world frames started, stopping so gameplay threads stay uncontended");
+                        }
+                        break;
+                    }
+                    if idx % 8 == 0
                         && let Some(stop) = check_budget(min_mib, max_pss, ram_wait)
                     {
                         if STOPPED.swap(1, Relaxed) == 0 {
@@ -354,17 +443,21 @@ fn run(archive: &std::path::Path) {
                         }
                         break;
                     }
-                    if let Some(hit) = prefetch_one(entry, containers)
-                        && miss_streak_over(&MISS_STREAK, hit, miss_stop)
-                    {
-                        MISS_STOPPED.store(1, Relaxed);
+                    if let Some(hit) = prefetch_one(entry, containers) {
+                        if miss_streak_over(&MISS_STREAK, hit, miss_stop) {
+                            MISS_STOPPED.store(1, Relaxed);
+                        }
+                        if hit {
+                            victory_core::arena::trim_thread_soon();
+                        }
                     }
-                    victory_core::arena::trim_thread_soon();
                     DONE.fetch_add(1, Relaxed);
                 }
+                victory_pipeline::binary_zstd::clear_thread_cache();
             });
         }
     });
+    drop(containers);
     MS.store(began.elapsed().as_millis() as u64, Relaxed);
     // The imports read ~2 MB binaries through glibc; hand the freed pages back before the world loads.
     victory_core::arena::trim();
@@ -450,13 +543,19 @@ fn check_budget(min_mib: u64, max_pss: u64, ram_wait: Duration) -> Option<Stop> 
 }
 
 /// `Some(imported)` when the store was asked, `None` when it was not (no container, not graphics).
-fn prefetch_one(entry: &Entry, containers: &HashMap<String, Vec<u8>>) -> Option<bool> {
+fn prefetch_one(entry: &Entry, containers: &FxHashMap<u64, ContainerBytes>) -> Option<bool> {
     let Entry::Graphics { color, depth, topology, elements, shaders, dual } = entry else { return None };
     let mut all = Vec::with_capacity(shaders.len());
     for (stage, hash) in shaders {
         let stage = super::record::STAGES.iter().copied().find(|s| *s == stage.as_str());
-        match (stage, containers.get(hash)) {
-            (Some(stage), Some(bytes)) => all.push(super::shader(stage, bytes)),
+        let key = parse_hash16(hash);
+        match (stage, key.and_then(|k| containers.get(&k))) {
+            (Some(stage), Some(ContainerBytes::Borrowed(bytes))) => {
+                all.push(super::archived_shader(stage, bytes));
+            }
+            (Some(stage), Some(ContainerBytes::Owned(bytes))) => {
+                all.push(super::shader(stage, bytes));
+            }
             _ => {
                 NO_CONTAINER.fetch_add(1, Relaxed);
                 return None;

@@ -43,6 +43,14 @@ pub(crate) fn slim_of(view: &View) -> Slim {
     }
 }
 
+#[inline]
+fn slim_constant(i: u32, generation: u32) -> Slim {
+    match constant_of(i, generation) {
+        View::Constant(buf, size) => Slim::Constant(buf, size),
+        _ => Slim::Other,
+    }
+}
+
 impl Views {
     /// [`slim_of`] of the view [`view_at`] would answer, without cloning it.
     pub(super) fn slim_at(&self, i: u32, generation: u32) -> Option<Slim> {
@@ -51,7 +59,7 @@ impl Views {
                 let (view, current) = self.list.get(i as usize)?;
                 (*current == generation).then(|| slim_of(view))
             }
-            CONSTANT => Some(slim_of(&constant_of(i, generation))),
+            CONSTANT => Some(slim_constant(i, generation)),
             PLACED => {
                 let payload = payload(i, generation);
                 let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
@@ -114,7 +122,7 @@ fn slim_records_with(batch: bool, words: &[[u32; 3]], out: &mut smallvec::SmallV
         } else {
             let kind = w[2] >> KIND_SHIFT;
             if kind == CONSTANT {
-                Some(slim_of(&constant_of(w[1], w[2])))
+                Some(slim_constant(w[1], w[2]))
             } else if kind > PLACED {
                 None
             } else {
