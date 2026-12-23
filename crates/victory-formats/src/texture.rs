@@ -34,6 +34,9 @@ use std::sync::OnceLock;
 
 #[path = "texture_xor_walk.rs"]
 mod xor_walk;
+#[path = "texture_walk_input.rs"]
+mod walk_input;
+pub use walk_input::WalkInput;
 
 /// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

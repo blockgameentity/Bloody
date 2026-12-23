@@ -42,7 +42,7 @@ type Run = (usize, u64, u64, usize);
 impl Layout {
     /// Elements per copy run: `2^k` where x bits `0..k` are each exactly one
     /// address bit (`element_log2 + i`) and appear in no other.
-    fn xor_run(&self, pattern: &XorPattern) -> u32 {
+    pub(super) fn xor_run(&self, pattern: &XorPattern) -> u32 {
         let element_log2 = self.desc.element_bytes.trailing_zeros();
         let bits = self.alignment.trailing_zeros() as usize;
         let plain = |i: u32| {
