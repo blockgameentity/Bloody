@@ -3,7 +3,7 @@
 
 use super::{Dimension, Layout, Swizzle};
 
-/// One subresource's geometry. `blood/detile/detile.blood` reads this layout.
+/// One subresource's geometry. `blood/kernels/detile.blood` reads this layout.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalkInput {

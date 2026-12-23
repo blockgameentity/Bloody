@@ -1,10 +1,12 @@
 # Blood trial
 
-A test of [Blood](https://blood-lang.org) 0.0.19 (early pre-alpha) on one real kernel: texture detiling, the console's
-tiled memory into linear rows (`victory_formats::texture::Layout::detile`, one thread).
+A test of [Blood](https://blood-lang.org) 0.0.19 (early pre-alpha) on three questions: a real kernel (texture detiling,
+`victory_formats::texture::Layout::detile`, one thread), calls in the title's Windows convention, and compile time at 50,000 lines.
 
-- `detile/detile.blood`: the Rust walk ported as it is.
-- `detile/tuned.blood`: fixed-size copies in the XOR modes too. `crates/victory-blood/src/tuned.rs` is the same kernel in Rust.
+- `kernels/detile.blood`: the Rust walk ported as it is.
+- `kernels/tuned.blood`: fixed-size copies in the XOR modes too. `crates/victory-blood/src/tuned.rs` is the same kernel in Rust.
+- `kernels/win64.c`, `kernels/win64.blood`: functions the title could call, and a call back into the title.
+- `scale/`: generates the same program in both languages and times it.
 - `crates/victory-blood`: builds the Blood library (`build.rs`), calls it through the C ABI, checks it and times it.
 
 ```sh
@@ -48,6 +50,43 @@ Compile time of the tuned kernel after a one-line edit (Blood's package also hol
 | Blood | 50-86 ms | 360-530 ms |
 | Rust (`rustc` alone) | 28-44 ms | 70-94 ms |
 
-One small file: it says nothing about how either scales to a large project.
+## Calls in the title's convention (Linux)
 
-Not tried: threads, `extern "win64"` callbacks (Blood has one C convention per target), inline assembly, Vulkan.
+Blood has one C convention per target, so on Linux it cannot declare `extern "win64"`. `kernels/win64.c` is a Clang shim for each
+signature, in both directions. It works (`crates/victory-blood/tests/win64.rs`): nine mixed arguments, Blood calling the title
+calling Blood, the registers the title keeps (rbx, rdi, rsi, r12-r14, xmm6-xmm15), 16 threads with 64 KiB stacks and a GS base
+of their own, and `UuidFromStringA`/`W` equal to Rust on 200,000 strings. Fastest of 300 turns, the same in three rounds:
+
+| | Rust | Blood |
+|---|---|---|
+| empty call | 0.73 ns | 2.37 ns |
+| one call back into the title | 0.73 ns | 1.50 ns |
+| `UuidFromStringA` | 38 ns | 62 ns |
+
+**A trap makes an export return 0, and 0 is success to the title (`S_OK`).** Two ways to meet it:
+- An index out of range, an overflow: `or_trap` in `win64.c` asks `blood_last_trap_code()` and answers an error instead.
+- NULL for a plain `std.ffi.Ptr` parameter traps before the function's first line, so its own `is_null()` check never runs
+  (0.0.19, although the docs give `is_null()` for this). `Option<std.ffi.Ptr<T>>` takes NULL.
+
+## Compile time at 50,000 lines (480 modules, one package / one crate)
+
+`scale/gen.py 480 DIR`; both programs print the same number. Milliseconds, machine at load 30-50, so differences under
+about 30 % mean nothing. Edits change one constant in one module; three edits.
+
+| | cold | after an edit |
+|---|---|---|
+| Blood check | 2,310 | 140-310 |
+| Rust check | 4,060 | 650-1,000 |
+| Blood dev build | 5,400 | 780-1,190 |
+| Rust dev build | 10,140 | 920-990 |
+| Blood release build | 8,940 | 820-1,040 |
+| Rust release build, incremental | not timed | 940-1,030 |
+| Rust release build, Cargo's default (this project's setting) | 10,300 | 11,260-16,820 |
+
+The last row's edits were `+ 1 - 1`, which does not matter there: that build compiles the whole crate each time.
+The program runs in 44 ms (Blood) and 69 ms (Rust), but it is mostly hash maps and small strings: Rust's default map uses a slower,
+attack-resistant hash and Blood's does not. Not a language comparison.
+
+Generated code is regular: no macros, no dependencies, few generics.
+
+Not tried: a Windows exception crossing Blood frames, inline assembly (Blood has none), Vulkan.

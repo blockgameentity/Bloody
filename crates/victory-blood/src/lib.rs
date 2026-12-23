@@ -2,11 +2,12 @@
 //! they are measured against.
 
 pub mod tuned;
+pub mod win64;
 
 use victory_formats::texture::{Layout, WalkInput};
 
 unsafe extern "C" {
-    /// `blood/detile/detile.blood`. Slices are a pointer and a length.
+    /// `blood/kernels/detile.blood`. Slices are a pointer and a length.
     #[allow(clippy::too_many_arguments)]
     fn victory_blood_detile(
         g: *const WalkInput,
@@ -25,7 +26,7 @@ unsafe extern "C" {
         row_pitch: u64,
         depth_pitch: u64,
     ) -> i32;
-    /// `blood/detile/tuned.blood`. Slices are a pointer and a length.
+    /// `blood/kernels/tuned.blood`. Slices are a pointer and a length.
     #[allow(clippy::too_many_arguments)]
     fn victory_blood_detile_tuned(
         g: *const WalkInput,

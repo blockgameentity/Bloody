@@ -1,4 +1,4 @@
-//! `blood/detile/tuned.blood` in Rust, line for line: the pair measures the
+//! `blood/kernels/tuned.blood` in Rust, line for line: the pair measures the
 //! languages, not the algorithm.
 
 use victory_formats::texture::{Layout, WalkInput};
