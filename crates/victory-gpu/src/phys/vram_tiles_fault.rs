@@ -28,6 +28,7 @@ use victory_devmem::park::Fault;
 use victory_devmem::vram_tiles::PageKey;
 
 use super::TileState;
+use super::demote::{DemotePolicy, demote_keys_batch};
 use crate::devmem::svc::{self, Phase};
 
 /// Stale snapshots of one tile accepted after this many in a row (`inf` = never).
@@ -252,6 +253,35 @@ pub(super) fn push_stats(out: &mut Vec<(String, u64)>) {
 
 fn kind_name(k: u8) -> String {
     format!("{}_{}_{}", if k & 2 != 0 { "ours" } else { "guest" }, if k & 1 != 0 { "write" } else { "read" }, if k & 4 != 0 { "trapped" } else { "open" })
+}
+
+/// A thread reading its way over trapped tiles: the next few are snapshotted with this one in a single
+/// batch (one GPU wait, one copy, one `mprotect`) instead of one fault each. The tiles are exposed exactly
+/// as a fault on each would have exposed them (the next submission re-traps them).
+pub(super) fn read_ahead(addr: u64, f: Fault) {
+    let n = read_ahead_for(f, addr);
+    if n == 0 {
+        return;
+    }
+    READAHEAD_CALLS.fetch_add(1, Relaxed);
+    let before = super::SNAPSHOT_READS.load(Relaxed);
+    super::sync::snapshot_batch((addr & !(GRANULE - 1)) + GRANULE, u64::from(n) * GRANULE);
+    READAHEAD_TILES.fetch_add(super::SNAPSHOT_READS.load(Relaxed).saturating_sub(before), Relaxed);
+}
+
+/// The same for a thread writing its way over promoted tiles (`VICTORY_VRAM_TILES_READAHEAD_WRITE=1`):
+/// the live tiles ahead are demoted together, one wait and one readback batch.
+pub(super) fn demote_ahead(addr: u64, f: Fault, policy: DemotePolicy) {
+    let n = read_ahead_for(f, addr);
+    if n == 0 {
+        return;
+    }
+    let start = (addr & !(GRANULE - 1)) + GRANULE;
+    let keys = super::REG.lock_for(super::remap_fast::Inflight::None).live_keys_in_va_range(start, u64::from(n) * GRANULE);
+    if !keys.is_empty() {
+        WRITE_AHEAD_TILES.fetch_add(keys.len() as u64, Relaxed);
+        demote_keys_batch(&keys, policy);
+    }
 }
 
 #[cfg(test)]

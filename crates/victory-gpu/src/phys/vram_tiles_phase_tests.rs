@@ -147,3 +147,127 @@ fn sorted_touching_matches_naive_and_scratch_reuse_is_clean() {
     assert!(s.none.is_empty());
     assert_eq!(s.read, vec![(20 * P, P)]);
 }
+
+#[test]
+fn protect_releases_registry_but_serializes_overlapping_remaps() {
+    use super::super::{MAKE, REG};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    let _maker = MAKE.lock();
+    let a = 0x7a00_0000;
+    for _ in 0..32 {
+        let reservation = Protection::begin(vec![a + 3 * P, a]);
+        let (started, waiting) = channel();
+        let (done, completed) = channel();
+        std::thread::scope(|scope| {
+            reservation.publish_then(REG.lock(), false, Held::now(), || {
+                // Exactly the callback that performs merged and fallback protects.
+                assert!(REG.try_lock().is_some());
+                drop(remapping(a + P, 2 * P));
+                scope.spawn(move || {
+                    started.send(()).unwrap();
+                    let _remap = remapping(a + 3 * P - 1, 2);
+                    done.send(()).unwrap();
+                });
+                waiting.recv().unwrap();
+                assert!(completed.recv_timeout(Duration::from_millis(1)).is_err());
+            });
+            completed.recv_timeout(Duration::from_secs(2)).unwrap();
+        });
+    }
+}
+
+#[test]
+fn existing_remap_finishes_before_producer_can_validate_views() {
+    use super::super::{MAKE, REG};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    let _maker = MAKE.lock();
+    let remap = remapping(11 * P + 1, 1);
+    let (done, completed) = channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let _reservation = Protection::begin(vec![11 * P]);
+            done.send(()).unwrap();
+        });
+        let start = Instant::now();
+        while ACTIVE.lock().pages.is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+        assert!(REG.try_lock().is_some());
+        assert!(completed.try_recv().is_err());
+        drop(remap);
+        completed.recv_timeout(Duration::from_secs(2)).unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_protection_wakes_pending_fault_and_exclusion_without_a_live_slot() {
+    use super::super::{MAKE, REG, TileState, sync};
+    use crate::phys::{PhysRun, vram_ready::Ready};
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+    use victory_vulkan::sparse_window::slabs::TileSlot;
+
+    let _maker = MAKE.lock();
+    let file = std::fs::File::open("/dev/null").unwrap();
+    let va = 0x7b00_0000;
+    let key = (0x1234, 0);
+    let run = PhysRun {
+        va, offset: 0, len: P, backing: key.0, fd: file.as_raw_fd(), size: P, keep: Arc::new(()),
+    };
+    let tile = Arc::new(TileState {
+        slot: TileSlot {
+            slab_id: 0, slot_idx: 0, memory: Default::default(), memory_type: 0,
+            memory_offset: 0, buffer: Default::default(),
+        },
+        keep: Arc::downgrade(&run.keep),
+        fd: crate::devmem::backing::Held::of(&run).unwrap(),
+        ready: Ready::pending(), dead: false.into(), gpu_writable: true.into(),
+        upload_failed: false.into(), punched: false.into(), gate: parking_lot::Mutex::new(()),
+        snapshot_started: false.into(), guest_snapshots: 0.into(), born: [0; 2], born_frame: 0,
+    });
+    let protection = Protection::begin(vec![va]);
+    let mut reg = REG.lock();
+    reg.insert_tile(key, tile.clone(), &[va], true);
+    reg.set_pending(key, true);
+    std::thread::scope(|scope| {
+        protection.publish_then(reg, true, Held::now(), || {
+            scope.spawn(move || sync::exclude_host_range(va, P));
+            scope.spawn(move || assert_eq!(sync::on_fault(va, false, Default::default()), Some(true)));
+            let start = Instant::now();
+            // The registry and this thread hold two refs. Both contenders
+            // must have obtained the pending tile before we inject failure.
+            while Arc::strong_count(&tile) < 4 && start.elapsed() < Duration::from_secs(3) {
+                std::thread::yield_now();
+            }
+            let mut reg = REG.lock();
+            let waiting = Arc::strong_count(&tile) >= 4 && reg.is_va_excluded(va) && tile.ready.is_pending();
+            fail_tile(&mut reg, key, &tile, 0, true);
+            super::super::publish_prot(&reg);
+            assert!(waiting);
+        });
+    });
+    assert!(!tile.ready.wait());
+    assert!(tile.dead.load(Relaxed));
+    let mut reg = REG.lock();
+    assert!(reg.owner(va).is_none());
+    reg.drop_views_in(va, va + P);
+}
+
+#[test]
+fn live_alias_edit_defers_rearm_without_blocking_registry_readers() {
+    use super::super::{MAKE, REG};
+
+    let _maker = MAKE.lock();
+    let protection = Protection::reserve(Vec::new(), true);
+    protection.publish_then(REG.lock(), false, Held::now(), || {
+        assert!(REG.try_lock().is_none(), "snapshot rearm must retry");
+        drop(REG.lock_for(super::super::remap_fast::Inflight::None));
+    });
+    assert!(REG.try_lock().is_some());
+}

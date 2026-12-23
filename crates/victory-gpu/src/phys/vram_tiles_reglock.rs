@@ -339,6 +339,7 @@ impl RegLock {
 
     pub(super) fn try_lock(&self) -> Option<RegGuard<'_>> {
         let g = self.0.try_lock()?;
+        if super::phase::adding_aliases() { return None; }
         super::remap_fast::begin_lock(super::remap_fast::Inflight::All);
         Some(if stats_on() {
             let site = current();

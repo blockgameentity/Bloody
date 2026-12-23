@@ -20,8 +20,6 @@
 //!   contiguous ranges (tiles of a run have contiguous aliases: 128 tiles x 2.5 aliases = ~300
 //!   mprotects become a handful). Any failure undoes the batch's protection and falls back to the
 //!   per-tile path, so a refused range demotes exactly the tile it did before.
-//! * `VICTORY_VRAM_PROMOTE_PUBLISH_ONCE` (default on; `=0` old): the publish after binding
-//!   aliases is skipped when the tile-creation publish follows in the same batch.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -217,27 +215,171 @@ pub(super) fn fence_poll() -> bool {
     }
 }
 
-/// Whether the alias publish is folded into the tile-creation publish (default on).
-#[inline]
-pub(super) fn publish_once() -> bool {
-    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    match ON.load(Relaxed) {
-        1 => false,
-        2 => true,
-        _ => init_switch(&ON, "VICTORY_VRAM_PROMOTE_PUBLISH_ONCE"),
+// MAKE admits one producer. A remap reports a mapping already changed by the
+// host. Reserve its range even on the LIVE == 0 and lock-free skip paths so
+// the producer either re-reads the new books or finishes before the callback.
+// Never wait with REG held. Remaps release their reservation before taking gates.
+#[derive(Default)]
+struct Reservations {
+    pages: Vec<u64>,
+    remaps: Vec<(u64, u64)>,
+}
+
+static ACTIVE: parking_lot::Mutex<Reservations> = parking_lot::Mutex::new(Reservations {
+    pages: Vec::new(), remaps: Vec::new(),
+});
+static ALIASES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CHANGE: parking_lot::Condvar = parking_lot::Condvar::new();
+
+fn overlaps(pages: &[u64], lo: u64, hi: u64) -> bool {
+    pages.get(pages.partition_point(|&p| p < lo)).is_some_and(|&p| p < hi)
+}
+
+pub(super) struct Protection;
+
+impl Protection {
+    pub(super) fn begin(pages: Vec<u64>) -> Self {
+        Self::reserve(pages, false)
+    }
+
+    fn reserve(mut pages: Vec<u64>, aliases: bool) -> Self {
+        pages.sort_unstable();
+        let mut state = ACTIVE.lock();
+        debug_assert!(state.pages.is_empty() && !adding_aliases());
+        state.pages = pages;
+        if aliases { ALIASES.store(true, std::sync::atomic::Ordering::Release); }
+        while state.remaps.iter().any(|&(lo, hi)| aliases || overlaps(&state.pages, lo, hi)) {
+            CHANGE.wait(&mut state);
+        }
+        Self
+    }
+
+    /// Consume both guards. The registry is free throughout the syscall and
+    /// any per-tile retries. The VA reservation lasts through failure publish.
+    pub(super) fn publish_then(
+        self, reg: super::reglock::RegGuard<'_>, changed: bool, held: Held, protect: impl FnOnce(),
+    ) {
+        if changed {
+            super::publish_prot(&reg);
+        }
+        held.end();
+        drop(reg);
+        protect();
     }
 }
 
-/// Whether `promote_batch` takes its tile slots and the books' views before `REG` instead of under it (default on,
-/// `VICTORY_VRAM_REG_OUT=0` = under it, the old way; see the comment at the make phase).
-#[inline]
-pub(super) fn reg_out() -> bool {
-    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    match ON.load(Relaxed) {
-        1 => false,
-        2 => true,
-        _ => init_switch(&ON, "VICTORY_VRAM_REG_OUT"),
+impl Drop for Protection {
+    fn drop(&mut self) {
+        let mut state = ACTIVE.lock();
+        state.pages.clear();
+        if adding_aliases() { ALIASES.store(false, std::sync::atomic::Ordering::Release); }
+        CHANGE.notify_all();
     }
+}
+
+pub(super) struct Remap(u64, u64);
+
+pub(super) fn remapping(start: u64, len: u64) -> Remap {
+    let lo = start & !(GRANULE - 1);
+    let hi = start.saturating_add(len);
+    let mut state = ACTIVE.lock();
+    while adding_aliases() || overlaps(&state.pages, lo, hi)
+        || state.remaps.iter().any(|&(a, b)| a < hi && lo < b)
+    {
+        CHANGE.wait(&mut state);
+    }
+    state.remaps.push((lo, hi));
+    Remap(lo, hi)
+}
+
+impl Drop for Remap {
+    fn drop(&mut self) {
+        let mut state = ACTIVE.lock();
+        let i = state.remaps.iter().position(|&r| r == (self.0, self.1)).unwrap();
+        state.remaps.swap_remove(i);
+        CHANGE.notify_all();
+    }
+}
+
+/// The reservation still excludes a new owner. Re-read the current books
+/// outside REG rather than trusting a run saved before the registry edit.
+pub(super) fn reopen_mapped(mut pages: Vec<u64>) {
+    pages.retain(|&va| crate::phys::run_at(va)
+        .is_some_and(|r| r.va <= va && r.va.saturating_add(r.len) >= va + GRANULE));
+    for range in super::fast::coalesce_page_ranges(pages) {
+        if let Err(why) = crate::devmem::backing::protect(&[range], false) {
+            tracing::warn!(why, "failed to reopen remapped tile view");
+        }
+    }
+}
+
+/// A live alias can upgrade every view of its tile. While the private copy
+/// is armed, defer try-lock snapshot rearming (which does not take gates).
+pub(super) fn adding_aliases() -> bool {
+    ALIASES.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Alias additions to already-ready tiles use the same host arming and
+/// sparse bind logic as remaps, on a private copy of just those entries.
+/// Remaps can add another VA to the same key, so this rare case excludes
+/// all remap edits. Gates serialize demotion, eviction and seam writes.
+pub(super) fn add_live_aliases(adds: &[(PageKey, u64)]) {
+    use super::{REG, batch::alias, pin, written};
+    let mut tiles: Vec<_> = {
+        let reg = REG.lock_for(super::remap_fast::Inflight::None);
+        adds.iter().filter_map(|&(key, va)| {
+            let t = &reg.get(key)?.tile;
+            t.ready.is_ready().then(|| (key, va, t.clone()))
+        }).collect()
+    };
+    tiles.sort_unstable_by_key(|t| t.0);
+    // The span walker admits distinct physical keys only.
+    let _gates: Vec<_> = tiles.iter().map(|(_, _, t)| t.gate.lock()).collect();
+    let protection = Protection::reserve(Vec::new(), true);
+    let valid: Vec<_> = tiles.iter().map(|&(key, va, _)| crate::phys::run_at(va).is_some_and(|r|
+        r.backing == key.0 && r.offset + (va - r.va) == key.1 * GRANULE
+            && r.va.saturating_add(r.len) >= va + GRANULE)).collect();
+    let mut staged = TileRegistry::default();
+    let mut added = Vec::new();
+    let mut reg = REG.lock_counting(Some(&REG_WAIT_WALL));
+    let held = Held::now();
+    for ((key, va, tile), valid) in tiles.iter().zip(valid) {
+        if !valid { continue; }
+        let Some(e) = reg.get(*key) else { continue };
+        if !Arc::ptr_eq(tile, &e.tile) || reg.owner(*va).is_some() || reg.is_va_excluded(*va)
+            || pin::overlaps_va(*va) || written::keep_on_host(*va)
+        {
+            continue;
+        }
+        let old: Vec<_> = e.aliases.iter().copied().collect();
+        staged.insert_tile(*key, tile.clone(), &old, e.prot_none);
+        staged.add_alias(*key, *va);
+        reg.add_alias(*key, *va);
+        reg.set_pending(*key, true);
+        added.push((*key, *va));
+    }
+    if added.is_empty() {
+        return;
+    }
+    protection.publish_then(reg, true, held, || {
+        alias::arm_and_bind(&mut staged, &added);
+        let mut reg = REG.lock_counting(Some(&REG_WAIT_WALL));
+        for (key, va) in added {
+            if staged.owner(va).is_none() {
+                let excluded = reg.is_va_excluded(va);
+                reg.drop_views_in(va, va + GRANULE);
+                if excluded {
+                    reg.exclude_va_range(va, GRANULE);
+                }
+            }
+            if reg.set_prot_none(key, staged.get(key).unwrap().prot_none) {
+                let e = reg.get_mut(key).unwrap();
+                e.rearms = e.rearms.wrapping_add(1);
+            }
+            reg.set_pending(key, false);
+        }
+        super::publish_prot(&reg);
+    });
 }
 
 fn plan_protect_into(tiles: &[(&[u64], bool)], s: &mut ProtectScratch) {
@@ -336,6 +478,8 @@ pub(super) fn fail_tile(
     now: u64,
     fast: bool,
 ) {
+    debug_assert!(reg.get(key).is_some_and(|e| Arc::ptr_eq(&e.tile, tile)));
+    tile.dead.store(true, std::sync::atomic::Ordering::SeqCst);
     if fast {
         reg.demote_page_cooldown(key, now, 30, 3, false);
     } else {

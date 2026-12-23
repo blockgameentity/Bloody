@@ -10,7 +10,7 @@ use victory_vulkan::sparse_window::slabs::TILE_SIZE;
 
 use super::super::vram::config;
 use super::super::vram_fault::{place_of, stack_frames, thread_name};
-use super::super::vram_host::{forget, is_hole, reprotect_read};
+use super::super::vram_host::{forget, reprotect_read};
 use super::super::vram_sparse::unbind_mark;
 use super::fault::{self, Outcome};
 use crate::devmem::svc::{self, Phase};
@@ -18,7 +18,7 @@ use super::demote::{DemotePolicy, demote_key, demote_keys_batch};
 use super::readback::{self, readback_tiles_to_fd, write_back};
 use super::{
     LIVE, LOG_FIRST, LOGGED, POOL, READBACK_BYTES, REG, SNAPSHOT_READS, TileLease, TileState, UPLOAD_BYTES,
-    enabled, fast, publish, publish_prot, win_info,
+    enabled, fast, publish_prot, win_info,
 };
 
 pub(super) fn on_remapped(start: u64, len: u64) {
@@ -36,6 +36,7 @@ pub(super) fn on_remapped(start: u64, len: u64) {
     if !enabled() {
         return;
     }
+    let remap = super::phase::remapping(start, len);
     if LIVE.load(Relaxed) == 0 {
         if fast && super::remap_fast::enabled() {
             if super::remap_fast::has_rejected() {
@@ -58,49 +59,42 @@ pub(super) fn on_remapped(start: u64, len: u64) {
     let Some((_, geom, _)) = win_info() else { return };
     let heap_range = crate::list::heap_roots::geometry()
         .map(|(s, c, st)| (s, s.saturating_add(u64::from(c).saturating_mul(st))));
-    let in_heap = |va_p: u64| {
-        heap_range.is_some_and(|(s, e)| va_p < e && va_p.saturating_add(GRANULE) > s)
-    };
+    let in_heap = |va: u64| heap_range.is_some_and(|(s, e)| va < e && va.saturating_add(GRANULE) > s);
 
-    let (dropped_ranges, written_demotes) = {
+    // Read the books without REG. A later overlapping notification waits
+    // on this reservation and will correct the registry in turn.
+    let mut runs = Vec::new();
+    let mut at = lo;
+    while at < hi {
+        let Some(run) = super::super::run_at(at) else {
+            at += GRANULE;
+            continue;
+        };
+        let end = run.va.saturating_add(run.len).min(hi);
+        runs.push((at, end, run));
+        at = (end.saturating_add(GRANULE - 1) & !(GRANULE - 1)).max(at + GRANULE);
+    }
+    let (dropped_ranges, reopen, written_demotes) = {
         let mut reg = REG.lock();
         super::remap_fast::drain_pending_clear_rejected(&mut reg);
         let mark = unbind_mark();
-        // Only the live aliases of the range (a range walk, not one lookup per granule: a
-        // title remap of a GiB arena was 16k lookups, `w36-tiles3`).
         for (va, key) in reg.views_in(lo, hi) {
             if let Some(e) = reg.get(key) {
                 victory_vulkan::sparse_window::enqueue_unbind_after(va, GRANULE, e.tile.slot.memory, mark);
             }
         }
         let dropped = reg.drop_views_in(start, end);
-        // The published snapshot reads only aliases (and their tiles' protection): rebuild it
-        // only when one was dropped or added (it was rebuilt on every title remap, `w36-tiles3`).
         let mut changed = !dropped.is_empty();
-        let dropped_ranges = if !dropped.is_empty() {
-            let r = fast::coalesce_page_ranges(dropped);
-            forget(&r);
-            r
-        } else {
-            Vec::new()
-        };
-        let mut at = lo;
+        let mut reopen = Vec::new();
         if fast {
             reg.clear_rejected_views();
         }
         let mut remapped_adds: Vec<(PageKey, u64)> = Vec::new();
         let mut written_demotes: Vec<PageKey> = Vec::new();
-        while at < hi {
-            let Some(run) = super::super::run_at(at) else {
-                at += GRANULE;
-                continue;
-            };
-            let run_end = run.va.saturating_add(run.len).min(hi);
-            let next = (run_end.saturating_add(GRANULE - 1) & !(GRANULE - 1)).max(at + GRANULE);
+        for &(mut at, run_end, ref run) in &runs {
             let first_page = (run.offset + (at - run.va)) / GRANULE;
             let last_page = (run.offset + (run_end.max(at + 1) - 1 - run.va)) / GRANULE;
             if !reg.has_tiles_in(run.backing, first_page, last_page + 1) {
-                at = next;
                 continue;
             }
             while at < run_end {
@@ -123,7 +117,6 @@ pub(super) fn on_remapped(start: u64, len: u64) {
                 }
                 at += GRANULE;
             }
-            at = next.max(at);
         }
         if !remapped_adds.is_empty() {
             super::batch::alias::arm_and_bind(&mut reg, &remapped_adds);
@@ -131,8 +124,15 @@ pub(super) fn on_remapped(start: u64, len: u64) {
         if changed {
             publish_prot(&reg);
         }
-        (dropped_ranges, written_demotes)
+        // mmap precedes notification. A protect already in flight could
+        // have landed on the replacement. Restore only complete physical
+        // pages that weren't rearmed, never a placeholder or a new owner.
+        reopen.extend(dropped.iter().copied().filter(|&va| reg.owner(va).is_none()));
+        (fast::coalesce_page_ranges(dropped), reopen, written_demotes)
     };
+    super::phase::reopen_mapped(reopen);
+    forget(&dropped_ranges);
+    drop(remap);
     if !written_demotes.is_empty() {
         let d = demote_written_keys(&written_demotes);
         if d != 0 {
@@ -274,7 +274,7 @@ pub(super) fn prepare_cpu_read(start: u64, len: u64) {
     }
 }
 
-fn snapshot_batch(start: u64, len: u64) -> bool {
+pub(super) fn snapshot_batch(start: u64, len: u64) -> bool {
     let _tag = super::reglock::tag(super::reglock::Site::Snapshot);
     let keys: Vec<_> = {
         let reg = REG.lock_for(super::remap_fast::Inflight::None);
@@ -301,7 +301,7 @@ fn snapshot_batch(start: u64, len: u64) -> bool {
             continue;
         }
         let Some(entry) = reg.get(key) else { continue };
-        if !entry.prot_none || !Arc::ptr_eq(&entry.tile, &tile) {
+        if entry.pending || !entry.prot_none || !Arc::ptr_eq(&entry.tile, &tile) {
             continue;
         }
         if entry.rearms != rearms || (crate::devmem::issued() != issued && !fault::stale_accept(key)) {
@@ -455,7 +455,6 @@ pub(super) fn evict_writable_keys(keys: &[PageKey]) -> usize {
     demote_keys_batch(keys, DemotePolicy::NoBan)
 }
 
-
 pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
     let (key, tile, prot_none) = {
         let reg = REG.lock_for(super::remap_fast::Inflight::None);
@@ -489,7 +488,7 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
     if prot_none && !f.write && (ours || tile.guest_snapshots.fetch_add(1, Relaxed) == 0) {
         match snapshot_tile_to_read(key, &tile) {
             Ok(_) => {
-                read_ahead(addr, f);
+                fault::read_ahead(addr, f);
                 return Some(true);
             }
             Err(why) => tracing::warn!(why, address = format_args!("{addr:#x}"), "VICTORY_VRAM_TILES: snapshot-to-read failed; demoting"),
@@ -507,41 +506,10 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
     fault::outcome(Outcome::Demote);
     let demoted = demote_key(key, policy);
     if f.write && !ours && fault::write_ahead() {
-        write_ahead(addr, f, policy);
+        fault::demote_ahead(addr, f, policy);
     }
     Some(demoted)
 }
-
-/// A thread reading its way over trapped tiles: the next few are snapshotted with this one in a single
-/// batch (one GPU wait, one copy, one `mprotect`) instead of one fault each. The tiles are exposed exactly
-/// as a fault on each would have exposed them (the next submission re-traps them).
-fn read_ahead(addr: u64, f: Fault) {
-    let n = fault::read_ahead_for(f, addr);
-    if n == 0 {
-        return;
-    }
-    fault::READAHEAD_CALLS.fetch_add(1, Relaxed);
-    let before = SNAPSHOT_READS.load(Relaxed);
-    snapshot_batch((addr & !(GRANULE - 1)) + GRANULE, u64::from(n) * GRANULE);
-    fault::READAHEAD_TILES.fetch_add(SNAPSHOT_READS.load(Relaxed).saturating_sub(before), Relaxed);
-}
-
-/// The same for a thread writing its way over promoted tiles (`VICTORY_VRAM_TILES_READAHEAD_WRITE=1`):
-/// the live tiles ahead are demoted together, one wait and one readback batch.
-fn write_ahead(addr: u64, f: Fault, policy: DemotePolicy) {
-    let n = fault::read_ahead_for(f, addr);
-    if n == 0 {
-        return;
-    }
-    let start = (addr & !(GRANULE - 1)) + GRANULE;
-    let keys = REG.lock_for(super::remap_fast::Inflight::None).live_keys_in_va_range(start, u64::from(n) * GRANULE);
-    if !keys.is_empty() {
-        fault::WRITE_AHEAD_TILES.fetch_add(keys.len() as u64, Relaxed);
-        demote_keys_batch(&keys, policy);
-    }
-}
-
-use super::punch::punch_tiles;
 
 pub(super) fn tick() {
     super::snapshots::rearm();
@@ -599,7 +567,7 @@ pub(super) fn tick() {
         let ranges: Vec<(u64, u64)> = dead_ranges.into_iter().map(|(va, l)| (va, va + l)).collect();
         crate::list::heap_roots::on_imports_retired(&ranges);
     }
-    punch_tiles(&punch_candidates);
+    super::punch::punch_tiles(&punch_candidates);
     victory_vulkan::budget::refresh();
     if victory_vulkan::budget::current()
         .is_some_and(|s| s.exact && victory_devmem::vram::under_pressure(s.budget, s.usage, cfg.pressure_margin_pct))

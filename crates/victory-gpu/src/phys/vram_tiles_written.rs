@@ -173,28 +173,25 @@ pub(crate) fn note(ranges: &[(u64, u64)]) -> u64 {
                 }
             }
         } else {
-            let mut marked_any = false;
-            {
-                let mut pages = PAGES.write();
-                let set = pages.get_or_insert_with(FxHashSet::default);
-                for &(start, len) in &fresh {
-                    let len = len.min(RANGE_MOST);
-                    let (lo, hi) = pages_of(start, len);
-                    let mut any = false;
-                    for p in lo..=hi {
-                        if set.insert(p) {
-                            MARKED.fetch_add(1, Relaxed);
-                            any = true;
-                            marked_any = true;
-                        }
-                    }
-                    if any || super::owns(start, len) {
-                        newly.push((start, len));
+            let mut pages = PAGES.write();
+            let set = pages.get_or_insert_with(FxHashSet::default);
+            for &(start, len) in &fresh {
+                let len = len.min(RANGE_MOST);
+                let (lo, hi) = pages_of(start, len);
+                let mut any = false;
+                for p in lo..=hi {
+                    if set.insert(p) {
+                        MARKED.fetch_add(1, Relaxed);
+                        any = true;
                     }
                 }
-                if marked_any {
-                    PAGES_NONEMPTY.store(true, Release);
+                if any || super::owns(start, len) {
+                    newly.push((start, len));
                 }
+            }
+            // Publish before unlocking, paired with the reset under the same guard.
+            if !set.is_empty() && !PAGES_NONEMPTY.load(Relaxed) {
+                PAGES_NONEMPTY.store(true, Release);
             }
         }
     }
@@ -235,7 +232,8 @@ fn pages_of(start: u64, len: u64) -> (u64, u64) {
 #[cfg(test)]
 pub(crate) fn test_state(reset: bool) -> (Vec<u64>, [u64; 3]) {
     if reset {
-        *PAGES.write() = None;
+        let mut pages = PAGES.write();
+        *pages = None;
         PAGES_NONEMPTY.store(false, Release);
         for c in [&MARKED, &SKIPPED, &DEMOTED] {
             c.store(0, Relaxed);
