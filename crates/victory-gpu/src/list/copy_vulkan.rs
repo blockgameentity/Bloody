@@ -206,11 +206,23 @@ fn buffer_to_texture(
     Ok(())
 }
 
+#[cold]
+fn init_memory_copies_on(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_COPY_MEMORY").is_some_and(|v| v == "1");
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
+}
+
 /// `VICTORY_COPY_MEMORY=1` turns on the snapshot copies between texture
 /// memory ranges and the reads back. Off by default: 7 of 12 runs with it on
 /// ended on a black frame at 40 s against 0 of 6 with it off (cause not found,
 /// see AGENTS.md), so it is not on until that is understood.
+#[inline]
 pub(super) fn memory_copies_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_MEMORY").is_some_and(|v| v == "1"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_memory_copies_on(&ON),
+    }
 }

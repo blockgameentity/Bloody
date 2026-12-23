@@ -36,10 +36,27 @@ pub(super) enum Mode {
 /// per-view-class array without reaching a real image.
 pub(super) const EXPOSURE_MAX_WIDTH: u32 = 64;
 
+#[cold]
+fn init_mode(slot: &std::sync::atomic::AtomicU8) -> Mode {
+    let m = mode_for(std::env::var_os("VICTORY_UAV_TEX_BUFFER").as_deref());
+    let tag = match m {
+        Mode::Off => 1,
+        Mode::Exposure => 2,
+        Mode::All => 3,
+    };
+    slot.store(tag, std::sync::atomic::Ordering::Relaxed);
+    m
+}
+
+#[inline]
 pub(super) fn mode() -> Mode {
-    // Read once: it was a getenv (a lock and a scan of the environment) per texture-view stamp.
-    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| mode_for(std::env::var_os("VICTORY_UAV_TEX_BUFFER").as_deref()))
+    static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Mode::Off,
+        2 => Mode::Exposure,
+        3 => Mode::All,
+        _ => init_mode(&MODE),
+    }
 }
 
 fn mode_for(value: Option<&std::ffi::OsStr>) -> Mode {

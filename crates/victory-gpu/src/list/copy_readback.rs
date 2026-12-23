@@ -22,12 +22,24 @@ use victory_vulkan::stream::{
 use super::copies::CopyLocation;
 use crate::object::This;
 
+#[cold]
+fn init_readbacks_on(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_COPY_READBACK").is_some_and(|v| v == "0");
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
+}
+
 /// Whether `CopyTextureRegion` GPU-image-to-buffer readbacks are enabled
 /// (default ON so exposure/histogram readbacks reach the title's buffers;
 /// set `VICTORY_COPY_READBACK=0` to disable).
+#[inline]
 fn readbacks_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_COPY_READBACK").is_some_and(|v| v == "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_readbacks_on(&ON),
+    }
 }
 
 /// Records the read back into `list`'s stream, or says why not.

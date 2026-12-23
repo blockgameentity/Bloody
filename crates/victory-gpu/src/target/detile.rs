@@ -24,11 +24,22 @@ pub(crate) fn is_uncached_wc(addr: u64) -> bool {
     )
 }
 
+#[cold]
+fn init_blood_detile(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_BLOOD_DETILE").is_none_or(|v| v != "0");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 /// Whether Blood's zero-`setjmp` AVX2/SSE detile kernel is enabled (`VICTORY_BLOOD_DETILE=0` disables).
 #[inline]
 pub(crate) fn blood_detile_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BLOOD_DETILE").is_none_or(|v| v != "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_blood_detile(&ON),
+    }
 }
 
 /// Detiles one subresource into `linear`, using `victory_blood::detile_fast` by default
@@ -183,7 +194,8 @@ pub(super) fn detile_placed_cpu(
         });
 
     let layers = d.array_layers();
-    let mut specs = Vec::with_capacity((d.mips * layers) as usize);
+    let mut specs: smallvec::SmallVec<[(u32, u32, usize, usize, usize); 16]> =
+        smallvec::SmallVec::with_capacity((d.mips * layers) as usize);
     let mut total_bytes = 0usize;
     for layer in 0..layers {
         for mip in base..orig_mips {
@@ -218,7 +230,7 @@ pub(super) fn detile_placed_cpu(
     let split = specs.len() > 1 && total_bytes >= 256 * 1024 && rayon::current_thread_index().is_none();
     let detiled_all: Result<Vec<_>, _> = if split {
         use rayon::prelude::*;
-        specs.into_par_iter().map(detile_one).collect()
+        specs.par_iter().copied().map(detile_one).collect()
     } else {
         specs.into_iter().map(detile_one).collect()
     };

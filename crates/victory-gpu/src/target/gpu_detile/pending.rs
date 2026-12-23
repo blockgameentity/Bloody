@@ -8,18 +8,49 @@
 //! sleeper asks the owner to flush ([`take_flush_request`], `VICTORY_PENDING_ASK=0` = the old
 //! sleep), which the owner answers after the texture it is making.
 
+use std::cell::Cell;
 use std::collections::hash_map::Entry;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+const BUCKETS: usize = 128;
+
+#[inline]
+fn bucket_of(v: u64) -> usize {
+    (v.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 57) as usize
+}
+
+/// Exact lock-free per-bucket entry counts matching `by_key` / `by_image` 1:1.
+/// Updated under `PENDING.lock()` with `Release`; read with `Acquire` by waiters
+/// so misses skip `PENDING.lock()` completely with zero false negatives.
+static KEY_BUCKETS: [AtomicU32; BUCKETS] = [const { AtomicU32::new(0) }; BUCKETS];
+static IMG_BUCKETS: [AtomicU32; BUCKETS] = [const { AtomicU32::new(0) }; BUCKETS];
+
+thread_local! {
+    static MY_TID: Cell<Option<ThreadId>> = const { Cell::new(None) };
+}
+
+#[inline]
+fn my_tid() -> ThreadId {
+    MY_TID.with(|c| match c.get() {
+        Some(t) => t,
+        None => {
+            let t = std::thread::current().id();
+            c.set(Some(t));
+            t
+        }
+    })
+}
+
 #[derive(Default)]
 struct PendingState {
     by_key: Option<FxHashMap<usize, ThreadId>>,
     by_image: Option<FxHashMap<u64, ThreadId>>,
+    by_thread: Option<FxHashMap<ThreadId, usize>>,
     /// Threads another thread sleeps on (`VICTORY_PENDING_ASK`): flush the batch now.
     asked: Option<FxHashSet<ThreadId>>,
     /// Threads currently waiting on `PENDING_CV`.
@@ -30,6 +61,7 @@ static PENDING_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PENDING: Mutex<PendingState> = Mutex::new(PendingState {
     by_key: None,
     by_image: None,
+    by_thread: None,
     asked: None,
     waiters: 0,
 });
@@ -41,16 +73,56 @@ static ASKS: AtomicU64 = AtomicU64::new(0);
 static ASKS_ANSWERED: AtomicU64 = AtomicU64::new(0);
 static PENDING_CV: Condvar = Condvar::new();
 
+#[inline]
+fn inc_thread(by_thread: &mut Option<FxHashMap<ThreadId, usize>>, tid: ThreadId) {
+    *by_thread.get_or_insert_with(FxHashMap::default).entry(tid).or_insert(0) += 1;
+}
+
+#[inline]
+fn dec_thread(by_thread: &mut Option<FxHashMap<ThreadId, usize>>, tid: ThreadId) {
+    if let Some(m) = by_thread.as_mut()
+        && let Entry::Occupied(mut e) = m.entry(tid)
+    {
+        if *e.get() <= 1 {
+            e.remove();
+        } else {
+            *e.get_mut() -= 1;
+        }
+    }
+}
+
 pub(crate) fn in_batch() -> bool {
     super::enabled() && victory_vulkan::detile::in_batch()
 }
 
 pub(crate) fn mark_pending_owner(key: usize, image_raw: u64) {
-    let tid = std::thread::current().id();
+    let tid = my_tid();
     let mut g = PENDING.lock();
-    g.by_key.get_or_insert_with(FxHashMap::default).insert(key, tid);
+    let prev_k = g.by_key.get_or_insert_with(FxHashMap::default).insert(key, tid);
+    match prev_k {
+        None => {
+            KEY_BUCKETS[bucket_of(key as u64)].fetch_add(1, Release);
+            inc_thread(&mut g.by_thread, tid);
+        }
+        Some(old_tid) if old_tid != tid => {
+            dec_thread(&mut g.by_thread, old_tid);
+            inc_thread(&mut g.by_thread, tid);
+        }
+        Some(_) => {}
+    }
     if image_raw != 0 {
-        g.by_image.get_or_insert_with(FxHashMap::default).insert(image_raw, tid);
+        let prev_i = g.by_image.get_or_insert_with(FxHashMap::default).insert(image_raw, tid);
+        match prev_i {
+            None => {
+                IMG_BUCKETS[bucket_of(image_raw)].fetch_add(1, Release);
+                inc_thread(&mut g.by_thread, tid);
+            }
+            Some(old_tid) if old_tid != tid => {
+                dec_thread(&mut g.by_thread, old_tid);
+                inc_thread(&mut g.by_thread, tid);
+            }
+            Some(_) => {}
+        }
     }
     let len = g.by_key.as_ref().map_or(0, FxHashMap::len) + g.by_image.as_ref().map_or(0, FxHashMap::len);
     PENDING_COUNT.store(len, Release);
@@ -60,30 +132,36 @@ pub(crate) fn unmark_pending_owner(key: usize, image_raw: u64) {
     if PENDING_COUNT.load(Acquire) == 0 {
         return;
     }
-    let tid = std::thread::current().id();
+    let tid = my_tid();
     let mut g = PENDING.lock();
     let mut changed = g.by_key.as_mut().is_some_and(|m| {
         if let Entry::Occupied(e) = m.entry(key)
             && *e.get() == tid
         {
             e.remove();
+            KEY_BUCKETS[bucket_of(key as u64)].fetch_sub(1, Release);
             true
         } else {
             false
         }
     });
+    if changed {
+        dec_thread(&mut g.by_thread, tid);
+    }
     if image_raw != 0
         && g.by_image.as_mut().is_some_and(|m| {
             if let Entry::Occupied(e) = m.entry(image_raw)
                 && *e.get() == tid
             {
                 e.remove();
+                IMG_BUCKETS[bucket_of(image_raw)].fetch_sub(1, Release);
                 true
             } else {
                 false
             }
         })
     {
+        dec_thread(&mut g.by_thread, tid);
         changed = true;
     }
     if changed {
@@ -98,10 +176,13 @@ pub(crate) fn unmark_pending_owner(key: usize, image_raw: u64) {
 
 /// Forgets asks of threads that no longer hold anything pending (their batch ended on its own).
 fn prune_asked(g: &mut PendingState) {
-    let Some(asked) = g.asked.take() else { return };
-    let kept: FxHashSet<ThreadId> = asked.into_iter().filter(|t| thread_has_pending(g, *t)).collect();
-    ASKED_COUNT.store(kept.len(), Release);
-    g.asked = (!kept.is_empty()).then_some(kept);
+    if let Some(asked) = g.asked.as_mut() {
+        if !asked.is_empty() {
+            let by_thread = g.by_thread.as_ref();
+            asked.retain(|t| by_thread.is_some_and(|m| m.get(t).copied().unwrap_or(0) > 0));
+        }
+        ASKED_COUNT.store(asked.len(), Release);
+    }
 }
 
 fn clear_thread_pending(me: ThreadId) -> Vec<usize> {
@@ -111,10 +192,28 @@ fn clear_thread_pending(me: ThreadId) -> Vec<usize> {
     let mut removed = Vec::new();
     let mut g = PENDING.lock();
     if let Some(m) = g.by_key.as_mut() {
-        m.retain(|&k, &mut tid| if tid == me { removed.push(k); false } else { true });
+        m.retain(|&k, &mut tid| {
+            if tid == me {
+                removed.push(k);
+                KEY_BUCKETS[bucket_of(k as u64)].fetch_sub(1, Release);
+                false
+            } else {
+                true
+            }
+        });
     }
     if let Some(m) = g.by_image.as_mut() {
-        m.retain(|_, &mut tid| tid != me);
+        m.retain(|&img, &mut tid| {
+            if tid == me {
+                IMG_BUCKETS[bucket_of(img)].fetch_sub(1, Release);
+                false
+            } else {
+                true
+            }
+        });
+    }
+    if let Some(bt) = g.by_thread.as_mut() {
+        bt.remove(&me);
     }
     let len = g.by_key.as_ref().map_or(0, FxHashMap::len) + g.by_image.as_ref().map_or(0, FxHashMap::len);
     PENDING_COUNT.store(len, Release);
@@ -127,13 +226,13 @@ fn clear_thread_pending(me: ThreadId) -> Vec<usize> {
 
 pub(crate) fn flush_batch_and_clear(device: &victory_vulkan::device::Device) -> Result<(), Vec<usize>> {
     let res = victory_vulkan::detile::flush_batch(device);
-    let cleared = clear_thread_pending(std::thread::current().id());
+    let cleared = clear_thread_pending(my_tid());
     if res.is_ok() { Ok(()) } else { Err(cleared) }
 }
 
+#[inline]
 fn thread_has_pending(g: &PendingState, me: ThreadId) -> bool {
-    g.by_key.as_ref().is_some_and(|m| m.values().any(|&t| t == me))
-        || g.by_image.as_ref().is_some_and(|m| m.values().any(|&t| t == me))
+    g.by_thread.as_ref().is_some_and(|m| m.get(&me).copied().unwrap_or(0) > 0)
 }
 
 fn flush_self_pending(me: ThreadId) {
@@ -156,7 +255,7 @@ fn wait_pending_for(find: impl Fn(&PendingState) -> Option<ThreadId>, bound: Opt
         return true;
     }
     let deadline = bound.map(|b| Instant::now() + b);
-    let me = std::thread::current().id();
+    let me = my_tid();
     let mut g = PENDING.lock();
     while let Some(tid) = find(&g) {
         // Flush our own pending batch before sleeping on another thread's batch
@@ -195,19 +294,25 @@ fn wait_pending_for(find: impl Fn(&PendingState) -> Option<ThreadId>, bound: Opt
     true
 }
 
+#[cold]
+fn init_job_wait_us(slot: &AtomicU64) -> u64 {
+    let us = std::env::var("VICTORY_PENDING_JOB_WAIT_US")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1500);
+    slot.store(us, Relaxed);
+    us
+}
+
 /// How long a job thread (a stamp on a command list's recording) sleeps on another thread's
 /// pending detile batch before it takes the texture as owed instead (`VICTORY_PENDING_JOB_WAIT_US`,
 /// default 1500; `0` = sleep until the owner's batch is submitted, the old way).
 pub(crate) fn job_wait_bound() -> Option<Duration> {
     static US: AtomicU64 = AtomicU64::new(u64::MAX);
-    let mut us = US.load(Relaxed);
-    if us == u64::MAX {
-        us = std::env::var("VICTORY_PENDING_JOB_WAIT_US")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1500);
-        US.store(us, Relaxed);
-    }
+    let us = match US.load(Relaxed) {
+        u64::MAX => init_job_wait_us(&US),
+        v => v,
+    };
     (us != 0).then(|| Duration::from_micros(us))
 }
 
@@ -219,7 +324,7 @@ static JOB_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 /// treats the texture as not made yet (owed to a worker) rather than binding a view of an
 /// image whose upload is not submitted.
 pub(crate) fn wait_if_pending_owner_job(key: usize) -> bool {
-    if PENDING_COUNT.load(Acquire) == 0 {
+    if KEY_BUCKETS[bucket_of(key as u64)].load(Acquire) == 0 {
         return true;
     }
     let Some(bound) = job_wait_bound() else {
@@ -234,6 +339,13 @@ pub(crate) fn wait_if_pending_owner_job(key: usize) -> bool {
     ok
 }
 
+#[cold]
+fn init_ask_enabled(slot: &AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_PENDING_ASK").is_some_and(|v| v == "0");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 /// Whether a thread that finds a texture pending on another's batch asks that thread to flush
 /// it (default; `VICTORY_PENDING_ASK=0` = sleep until the owner's batch ends, the old way).
 fn ask_enabled() -> bool {
@@ -242,11 +354,7 @@ fn ask_enabled() -> bool {
     match ON.load(Relaxed) {
         2 => true,
         1 => false,
-        _ => {
-            let on = !std::env::var_os("VICTORY_PENDING_ASK").is_some_and(|v| v == "0");
-            ON.store(if on { 2 } else { 1 }, Relaxed);
-            on
-        }
+        _ => init_ask_enabled(&ON),
     }
 }
 
@@ -257,7 +365,7 @@ pub(crate) fn take_flush_request() -> bool {
     if ASKED_COUNT.load(Acquire) == 0 {
         return false;
     }
-    let me = std::thread::current().id();
+    let me = my_tid();
     let mut g = PENDING.lock();
     let took = g.asked.as_mut().is_some_and(|a| a.remove(&me)) && thread_has_pending(&g, me);
     prune_asked(&mut g);
@@ -274,12 +382,17 @@ pub(crate) fn pending_fields(out: &mut Vec<(String, u64)>) {
     out.push(("pending.job_fallbacks".into(), JOB_FALLBACKS.load(Relaxed)));
 }
 
+#[inline]
 pub(crate) fn wait_if_pending_owner(key: usize) {
+    if KEY_BUCKETS[bucket_of(key as u64)].load(Acquire) == 0 {
+        return;
+    }
     wait_pending(|g| g.by_key.as_ref().and_then(|m| m.get(&key).copied()));
 }
 
+#[inline]
 pub(crate) fn wait_if_pending_image(image_raw: u64) {
-    if image_raw != 0 {
+    if image_raw != 0 && IMG_BUCKETS[bucket_of(image_raw)].load(Acquire) != 0 {
         wait_pending(|g| g.by_image.as_ref().and_then(|m| m.get(&image_raw).copied()));
     }
 }
@@ -294,14 +407,14 @@ impl BatchScope {
             Some(dev) => victory_vulkan::detile::end_batch(dev),
             None => { victory_vulkan::detile::abort_batch(); Ok(()) }
         };
-        let cleared = clear_thread_pending(std::thread::current().id());
+        let cleared = clear_thread_pending(my_tid());
         if res.is_ok() { Ok(()) } else { Err(cleared) }
     }
 }
 
 impl Drop for BatchScope {
     fn drop(&mut self) {
-        if self.0 { victory_vulkan::detile::abort_batch(); clear_thread_pending(std::thread::current().id()); }
+        if self.0 { victory_vulkan::detile::abort_batch(); clear_thread_pending(my_tid()); }
     }
 }
 
@@ -458,5 +571,46 @@ mod tests {
         mark_pending_owner(0xD000, 0x4004);
         assert!(!take_flush_request(), "the stale ask must not flush the next batch");
         unmark_pending_owner(0xD000, 0x4004);
+    }
+
+    #[test]
+    fn bucket_counters_stay_exact_across_mark_remark_unmark_and_clear() {
+        let _serial = crate::test_serial::lock();
+        let k1 = 0xF1000usize;
+        let i1 = 0xF1001u64;
+        assert_eq!(KEY_BUCKETS[bucket_of(k1 as u64)].load(Acquire), 0);
+        assert_eq!(IMG_BUCKETS[bucket_of(i1)].load(Acquire), 0);
+
+        // Marking twice on the same thread keeps the bucket count at 1.
+        mark_pending_owner(k1, i1);
+        mark_pending_owner(k1, i1);
+        assert_eq!(KEY_BUCKETS[bucket_of(k1 as u64)].load(Acquire), 1);
+        assert_eq!(IMG_BUCKETS[bucket_of(i1)].load(Acquire), 1);
+
+        // Re-marking from another thread transfers ownership without drifting counts.
+        std::thread::spawn(move || {
+            mark_pending_owner(k1, i1);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(KEY_BUCKETS[bucket_of(k1 as u64)].load(Acquire), 1);
+        assert_eq!(IMG_BUCKETS[bucket_of(i1)].load(Acquire), 1);
+        assert!(!thread_has_pending(&PENDING.lock(), my_tid()));
+
+        // Clearing the original thread does not remove the new owner's entry.
+        let cleared = clear_thread_pending(my_tid());
+        assert!(cleared.is_empty());
+        assert_eq!(KEY_BUCKETS[bucket_of(k1 as u64)].load(Acquire), 1);
+
+        // Unmarking by the wrong thread leaves it intact.
+        unmark_pending_owner(k1, i1);
+        assert_eq!(KEY_BUCKETS[bucket_of(k1 as u64)].load(Acquire), 1);
+
+        // Clean up by reclaiming ownership and unmarking.
+        mark_pending_owner(k1, i1);
+        unmark_pending_owner(k1, i1);
+        assert_eq!(KEY_BUCKETS[bucket_of(k1 as u64)].load(Acquire), 0);
+        assert_eq!(IMG_BUCKETS[bucket_of(i1)].load(Acquire), 0);
+        assert_eq!(PENDING_COUNT.load(Acquire), 0);
     }
 }

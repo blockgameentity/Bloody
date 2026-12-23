@@ -35,14 +35,14 @@
 //! Counters: `tex_prep.*` (`made`, `hit`, `stale`, `waits`/`wait_us`, `wait_expired`,
 //! `skipped_*`, `check_us`, `queue_now`).
 
-use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
+use rustc_hash::FxHashMap;
 
 use crate::object::This;
 use crate::resource::ResourceDesc;
@@ -51,33 +51,70 @@ fn env_on(name: &str) -> bool {
     std::env::var_os(name).is_none_or(|v| v != "0")
 }
 
+#[cold]
+fn init_enabled(slot: &AtomicU8) -> bool {
+    let on = claims_on() && env_on("VICTORY_TEX_PREP");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 /// Whether committed textures are made ahead on `tex-prep-N` workers.
+#[inline]
 pub(crate) fn enabled() -> bool {
     // Unit tests write descriptors into buffers they free: no worker may read them later.
     if cfg!(test) {
         return false;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| claims_on() && env_on("VICTORY_TEX_PREP"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_enabled(&ON),
+    }
 }
 
+#[cold]
+fn init_claims_on(slot: &AtomicU8) -> bool {
+    let on = env_on("VICTORY_TEX_CLAIM");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+#[inline]
 fn claims_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_on("VICTORY_TEX_CLAIM"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_claims_on(&ON),
+    }
 }
 
+#[cold]
+fn init_bound_ms(slot: &AtomicU64, var: &str, default: u64) -> u64 {
+    let ms = std::env::var(var).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    slot.store(ms, Relaxed);
+    ms
+}
+
+#[inline]
 fn wait_bound() -> Duration {
-    static MS: OnceLock<u64> = OnceLock::new();
-    Duration::from_millis(*MS.get_or_init(|| {
-        std::env::var("VICTORY_TEX_PREP_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(100)
-    }))
+    static MS: AtomicU64 = AtomicU64::new(u64::MAX);
+    let ms = match MS.load(Relaxed) {
+        u64::MAX => init_bound_ms(&MS, "VICTORY_TEX_PREP_WAIT_MS", 100),
+        v => v,
+    };
+    Duration::from_millis(ms)
 }
 
+#[inline]
 fn dying_bound() -> Duration {
-    static MS: OnceLock<u64> = OnceLock::new();
-    Duration::from_millis(*MS.get_or_init(|| {
-        std::env::var("VICTORY_TEX_DYING_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(250)
-    }))
+    static MS: AtomicU64 = AtomicU64::new(u64::MAX);
+    let ms = match MS.load(Relaxed) {
+        u64::MAX => init_bound_ms(&MS, "VICTORY_TEX_DYING_MS", 250),
+        v => v,
+    };
+    Duration::from_millis(ms)
 }
 
 // ---- claims -------------------------------------------------------------
@@ -88,9 +125,14 @@ enum Hold {
     Dying,
 }
 
+struct ClaimsState<K> {
+    held: FxHashMap<K, Hold>,
+    waiters: usize,
+}
+
 /// Who is making which key's image (pure, unit-tested with threads).
 pub(super) struct Claims<K> {
-    held: Mutex<HashMap<K, Hold>>,
+    state: Mutex<ClaimsState<K>>,
     released: Condvar,
     n: AtomicUsize,
 }
@@ -114,40 +156,45 @@ pub(super) struct Guard<'a, K: Copy + Eq + Hash> {
 
 impl<K: Copy + Eq + Hash> Drop for Guard<'_, K> {
     fn drop(&mut self) {
-        let mut held = self.claims.held.lock();
-        if held.get(&self.key) == Some(&Hold::Making(std::thread::current().id())) {
-            held.remove(&self.key);
-            self.claims.n.store(held.len(), Relaxed);
+        let mut st = self.claims.state.lock();
+        if st.held.get(&self.key) == Some(&Hold::Making(std::thread::current().id())) {
+            st.held.remove(&self.key);
+            self.claims.n.store(st.held.len(), Relaxed);
         }
-        drop(held);
-        self.claims.released.notify_all();
+        if st.waiters > 0 {
+            self.claims.released.notify_all();
+        }
     }
 }
 
 impl<K: Copy + Eq + Hash> Claims<K> {
     pub(super) fn new() -> Self {
-        Claims { held: Mutex::new(HashMap::new()), released: Condvar::new(), n: AtomicUsize::new(0) }
+        Claims {
+            state: Mutex::new(ClaimsState { held: FxHashMap::default(), waiters: 0 }),
+            released: Condvar::new(),
+            n: AtomicUsize::new(0),
+        }
     }
 
-    fn insert(&self, held: &mut HashMap<K, Hold>, key: K, hold: Hold) {
+    fn insert(&self, held: &mut FxHashMap<K, Hold>, key: K, hold: Hold) {
         held.insert(key, hold);
         self.n.store(held.len(), Relaxed);
     }
 
     /// Takes `key` only if nobody holds it (a worker: never waits).
     pub(super) fn try_claim(&self, key: K) -> Option<Guard<'_, K>> {
-        let mut held = self.held.lock();
-        if held.contains_key(&key) {
+        let mut st = self.state.lock();
+        if st.held.contains_key(&key) {
             return None;
         }
-        self.insert(&mut held, key, Hold::Making(std::thread::current().id()));
+        self.insert(&mut st.held, key, Hold::Making(std::thread::current().id()));
         Some(Guard { claims: self, key })
     }
 
     /// Whether another thread is making `key`.
     pub(super) fn held_by_other(&self, key: K) -> bool {
         self.n.load(Relaxed) != 0
-            && matches!(self.held.lock().get(&key), Some(Hold::Making(t)) if *t != std::thread::current().id())
+            && matches!(self.state.lock().held.get(&key), Some(Hold::Making(t)) if *t != std::thread::current().id())
     }
 
     /// Waits until no other thread is making `key`; `Some(waited)`, or `None`
@@ -157,35 +204,39 @@ impl<K: Copy + Eq + Hash> Claims<K> {
             return Some(Duration::ZERO);
         }
         let me = std::thread::current().id();
-        let other = |held: &HashMap<K, Hold>| matches!(held.get(&key), Some(Hold::Making(t)) if *t != me);
-        let mut held = self.held.lock();
-        if !other(&held) {
+        let other = |held: &FxHashMap<K, Hold>| matches!(held.get(&key), Some(Hold::Making(t)) if *t != me);
+        let mut st = self.state.lock();
+        if !other(&st.held) {
             return Some(Duration::ZERO);
         }
         let start = Instant::now();
         let deadline = start + bound;
         let _crit = crate::critspan::WAIT_TEX_CLAIM.span();
-        while other(&held) {
-            if self.released.wait_until(&mut held, deadline).timed_out() && other(&held) {
-                return None;
+        st.waiters += 1;
+        let mut expired = false;
+        while other(&st.held) {
+            if self.released.wait_until(&mut st, deadline).timed_out() && other(&st.held) {
+                expired = true;
+                break;
             }
         }
-        Some(start.elapsed())
+        st.waiters -= 1;
+        if expired { None } else { Some(start.elapsed()) }
     }
 
     /// Takes `key` for this thread, or waits for the thread making it.
     pub(super) fn claim(&self, key: K, bound: Duration) -> Claimed<'_, K> {
         let me = std::thread::current().id();
-        let mut held = self.held.lock();
-        match held.get(&key) {
+        let mut st = self.state.lock();
+        match st.held.get(&key) {
             None => {
-                self.insert(&mut held, key, Hold::Making(me));
+                self.insert(&mut st.held, key, Hold::Making(me));
                 Claimed::Mine(Guard { claims: self, key })
             }
             Some(Hold::Making(t)) if *t == me => Claimed::Unclaimed,
             Some(Hold::Dying) => Claimed::Unclaimed,
             Some(Hold::Making(_)) => {
-                drop(held);
+                drop(st);
                 if self.wait_free(key, bound).is_some() { Claimed::Waited } else { Claimed::Unclaimed }
             }
         }
@@ -197,27 +248,30 @@ impl<K: Copy + Eq + Hash> Claims<K> {
     pub(super) fn dying(&self, key: K, bound: Duration) -> bool {
         let me = std::thread::current().id();
         let deadline = Instant::now() + bound;
-        let mut held = self.held.lock();
+        let mut st = self.state.lock();
         let mut finished = true;
-        while matches!(held.get(&key), Some(Hold::Making(t)) if *t != me) {
-            if self.released.wait_until(&mut held, deadline).timed_out() {
-                finished = !matches!(held.get(&key), Some(Hold::Making(t)) if *t != me);
+        st.waiters += 1;
+        while matches!(st.held.get(&key), Some(Hold::Making(t)) if *t != me) {
+            if self.released.wait_until(&mut st, deadline).timed_out() {
+                finished = !matches!(st.held.get(&key), Some(Hold::Making(t)) if *t != me);
                 break;
             }
         }
-        self.insert(&mut held, key, Hold::Dying);
+        st.waiters -= 1;
+        self.insert(&mut st.held, key, Hold::Dying);
         finished
     }
 
     /// Ends [`Claims::dying`].
     pub(super) fn dead(&self, key: K) {
-        let mut held = self.held.lock();
-        if held.get(&key) == Some(&Hold::Dying) {
-            held.remove(&key);
-            self.n.store(held.len(), Relaxed);
+        let mut st = self.state.lock();
+        if st.held.get(&key) == Some(&Hold::Dying) {
+            st.held.remove(&key);
+            self.n.store(st.held.len(), Relaxed);
         }
-        drop(held);
-        self.released.notify_all();
+        if st.waiters > 0 {
+            self.released.notify_all();
+        }
     }
 }
 
@@ -254,7 +308,7 @@ pub(super) fn hash_of(bytes: &[u8]) -> u64 {
 }
 
 static CLAIMS: LazyLock<Claims<usize>> = LazyLock::new(Claims::new);
-static PREPARED: Mutex<Option<HashMap<usize, Fingerprint>>> = Mutex::new(None);
+static PREPARED: Mutex<Option<FxHashMap<usize, Fingerprint>>> = Mutex::new(None);
 static PREPARED_N: AtomicUsize = AtomicUsize::new(0);
 
 fn take_prepared(key: usize) -> Option<Fingerprint> {

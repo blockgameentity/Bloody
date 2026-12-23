@@ -10,11 +10,13 @@
 mod pending;
 mod shader;
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
+use ash::vk::Handle;
 use rustc_hash::FxHashSet;
+use smallvec::SmallVec;
 use victory_formats::texture::DetileParams;
 
 pub(crate) use pending::{
@@ -29,8 +31,82 @@ const PAGE_BYTES: u64 = 64 * 1024;
 const FLAG_LINEAR: u32 = 1;
 const FLAG_SCATTERED: u32 = 2;
 
+type PinVec<T> = SmallVec<[Arc<T>; 4]>;
+
+const PATTERN_CACHE_SETS: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PatternKey {
+    p0: usize,
+    p1: usize,
+    lens: u64,
+}
+
+impl PatternKey {
+    const EMPTY: Self = Self { p0: 0, p1: 0, lens: 0 };
+
+    #[inline]
+    fn set(self) -> usize {
+        let h = (self.p0 as u64)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (self.p1 as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            ^ self.lens.wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((h ^ (h >> 32)) as usize) & (PATTERN_CACHE_SETS - 1)
+    }
+}
+
+struct PatternBdaCache {
+    device_raw: u64,
+    // 2 ways per 64-byte set (32 total entries, 1 KiB heap-boxed).
+    sets: [[(PatternKey, u64); 2]; PATTERN_CACHE_SETS],
+}
+
+impl PatternBdaCache {
+    fn new(device_raw: u64) -> Self {
+        Self {
+            device_raw,
+            sets: [[(PatternKey::EMPTY, 0); 2]; PATTERN_CACHE_SETS],
+        }
+    }
+
+    #[inline]
+    fn get(&mut self, device_raw: u64, key: PatternKey) -> Option<u64> {
+        if self.device_raw != device_raw {
+            self.device_raw = device_raw;
+            self.sets = [[(PatternKey::EMPTY, 0); 2]; PATTERN_CACHE_SETS];
+            return None;
+        }
+        let s = &mut self.sets[key.set()];
+        if s[0].1 != 0 && s[0].0 == key {
+            return Some(s[0].1);
+        }
+        if s[1].1 != 0 && s[1].0 == key {
+            s.swap(0, 1);
+            return Some(s[0].1);
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, device_raw: u64, key: PatternKey, bda: u64) {
+        if self.device_raw != device_raw {
+            self.device_raw = device_raw;
+            self.sets = [[(PatternKey::EMPTY, 0); 2]; PATTERN_CACHE_SETS];
+        }
+        let s = &mut self.sets[key.set()];
+        if s[0].1 != 0 && s[0].0 == key {
+            s[0].1 = bda;
+            return;
+        }
+        s[1] = s[0];
+        s[0] = (key, bda);
+    }
+}
+
 thread_local! {
     static SCRATCH_PAGE_BDAS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    // Boxed behind OnceCell to keep ELF PT_TLS tiny (8 bytes per thread).
+    static PATTERN_BDA_CACHE: OnceCell<RefCell<Box<PatternBdaCache>>> = const { OnceCell::new() };
 }
 
 /// Thread-local scratch `Vec<u64>` returned to `SCRATCH_PAGE_BDAS` on drop so
@@ -62,20 +138,24 @@ impl Drop for PageBdaScratch {
     }
 }
 
+#[cold]
+fn init_enabled(slot: &AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_TEX_GPU_DETILE").is_some_and(|v| v == "0");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 /// Whether P5(b) GPU detile is enabled (default ON; `VICTORY_TEX_GPU_DETILE=0`
 /// opts out). Automatically falls back to CPU detile when a texture uses an
 /// unsupported format/swizzle or cannot be covered by P3 GPU imports.
+#[inline]
 pub(crate) fn enabled() -> bool {
     // 0 = uninitialized, 1 = disabled, 2 = enabled.
     static ON: AtomicU8 = AtomicU8::new(0);
     match ON.load(Relaxed) {
         2 => true,
         1 => false,
-        _ => {
-            let on = !std::env::var_os("VICTORY_TEX_GPU_DETILE").is_some_and(|v| v == "0");
-            ON.store(if on { 2 } else { 1 }, Relaxed);
-            on
-        }
+        _ => init_enabled(&ON),
     }
 }
 
@@ -93,7 +173,7 @@ enum GpuSource {
     Scattered {
         page_bdas: PageBdaScratch,
         first_offset: u32,
-        pins: Vec<Arc<victory_vulkan::mirror::Held>>,
+        pins: PinVec<victory_vulkan::mirror::Held>,
     },
 }
 
@@ -104,7 +184,7 @@ fn resolve_scattered_pages<T>(
     addr: u64,
     cover_len: u64,
     page_bdas: &mut Vec<u64>,
-    pins: &mut Vec<Arc<T>>,
+    pins: &mut PinVec<T>,
     mut resolve_span: impl FnMut(u64, u64) -> Option<(u64, u64, Option<Arc<T>>)>,
 ) -> Option<u32> {
     let first_offset = (addr & (PAGE_BYTES - 1)) as u32;
@@ -218,7 +298,7 @@ fn resolve_gpu_source(addr: u64, reads: u64, elem_bytes: u32) -> Option<GpuSourc
 
     // Scattered fallback: step through `[addr, addr + cover_len)` by covering span.
     let mut page_bdas = PageBdaScratch::take(0);
-    let mut pins: Vec<Arc<victory_vulkan::mirror::Held>> = Vec::new();
+    let mut pins: PinVec<victory_vulkan::mirror::Held> = PinVec::new();
     let first_offset = resolve_scattered_pages(
         addr,
         cover_len,
@@ -318,6 +398,10 @@ pub(crate) fn try_detile_gpu_in(
     } else {
         texture.size
     };
+    if addr < 0x10000 || reads == 0 {
+        FALLBACK_UNCOVERED.fetch_add(1, Relaxed);
+        return false;
+    }
     let resolving = GPU_SOURCE.time();
     let resolved = crate::phys::vram_tiles::without_promotion(|| {
         resolve_gpu_source(addr, reads, expected_elem)
@@ -330,8 +414,8 @@ pub(crate) fn try_detile_gpu_in(
 
     let tables = layout.pattern_tables();
     let is_linear = layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR;
-    let table_words: smallvec::SmallVec<[u32; 128]> = if is_linear {
-        smallvec::smallvec![0, 0]
+    let pattern_key = if is_linear {
+        PatternKey { p0: 0, p1: 0, lens: u64::MAX }
     } else {
         let bw = layout.block[0].max(1) as usize;
         let bh = layout.block[1].max(1) as usize;
@@ -339,16 +423,45 @@ pub(crate) fn try_detile_gpu_in(
             FALLBACK_PARAMS.fetch_add(1, Relaxed);
             return false;
         }
-        let mut v = smallvec::SmallVec::with_capacity(bw + bh);
-        v.extend_from_slice(&tables[0][..bw]);
-        v.extend_from_slice(&tables[1][..bh]);
-        v
+        // `Layout::pattern` points into immutable `'static` `SwizzlePattern` tables.
+        PatternKey {
+            p0: tables[0].as_ptr() as usize,
+            p1: tables[1].as_ptr() as usize,
+            lens: (bw as u64) | ((bh as u64) << 32),
+        }
     };
     let all_shaders = shaders();
-    let Ok(tables_bda) =
-        victory_vulkan::detile::upload_pattern_table(device, all_shaders, &table_words)
-    else {
-        return false;
+    let device_raw = device.device().handle().as_raw();
+    let cached_bda = PATTERN_BDA_CACHE.with(|cell| {
+        cell.get_or_init(|| RefCell::new(Box::new(PatternBdaCache::new(device_raw))))
+            .borrow_mut()
+            .get(device_raw, pattern_key)
+    });
+    let tables_bda = match cached_bda {
+        Some(bda) => bda,
+        None => {
+            let table_words: SmallVec<[u32; 128]> = if is_linear {
+                smallvec::smallvec![0, 0]
+            } else {
+                let bw = layout.block[0].max(1) as usize;
+                let bh = layout.block[1].max(1) as usize;
+                let mut v = SmallVec::with_capacity(bw + bh);
+                v.extend_from_slice(&tables[0][..bw]);
+                v.extend_from_slice(&tables[1][..bh]);
+                v
+            };
+            let Ok(bda) =
+                victory_vulkan::detile::upload_pattern_table(device, all_shaders, &table_words)
+            else {
+                return false;
+            };
+            PATTERN_BDA_CACHE.with(|cell| {
+                cell.get_or_init(|| RefCell::new(Box::new(PatternBdaCache::new(device_raw))))
+                    .borrow_mut()
+                    .insert(device_raw, pattern_key, bda);
+            });
+            bda
+        }
     };
 
     let (src_bda, scattered, first_offset) = match &source {
@@ -541,8 +654,8 @@ fn keep_pin_one(pin: Arc<victory_vulkan::mirror::Held>) -> Box<dyn Send> {
     }
 }
 
-fn keep_pins(pins: Vec<Arc<victory_vulkan::mirror::Held>>) -> Box<dyn Send> {
-    struct Pins(Vec<Arc<victory_vulkan::mirror::Held>>);
+fn keep_pins(pins: PinVec<victory_vulkan::mirror::Held>) -> Box<dyn Send> {
+    struct Pins(PinVec<victory_vulkan::mirror::Held>);
     impl Drop for Pins {
         fn drop(&mut self) {
             for pin in self.0.drain(..) {

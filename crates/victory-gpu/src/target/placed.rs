@@ -35,9 +35,21 @@ use crate::resource::ResourceDesc;
 /// textures with at least 3 mips so the host `VkImage` skips mip 0 (75% less VRAM, 4x less detile
 /// work). **Off by default**: mip 0 is resident and the world is shown at the title's full
 /// resolution; the clamp halves it for every eligible texture (it was on by default before).
+#[cold]
+fn init_mip_clamp(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = clamp_enabled(std::env::var("VICTORY_MIP_CLAMP").ok().as_deref());
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+#[inline]
 fn mip_clamp_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| clamp_enabled(std::env::var("VICTORY_MIP_CLAMP").ok().as_deref()))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_mip_clamp(&ON),
+    }
 }
 
 fn mip_clamp_shift(desc: &ResourceDesc, has_layout: bool) -> u32 {
@@ -399,7 +411,7 @@ pub(crate) fn sampled_placed_view(
         let detiling = crate::counters::time(crate::counters::Stage::Detile);
         let cpu = super::detile::detile_placed_cpu(addr, desc, img_desc, needed, base, mip_shift);
         detiling.done();
-        let mut levels: Vec<((u32, u32), &[u8])> = Vec::with_capacity(1 + cpu.rest.len());
+        let mut levels: smallvec::SmallVec<[((u32, u32), &[u8]); 16]> = smallvec::SmallVec::with_capacity(1 + cpu.rest.len());
         if let Some(detiled) = &cpu.mip0 {
             if detiled.is_none() {
                 crate::counters::memory::read(crate::counters::memory::Reader::Upload, addr, needed);
@@ -463,15 +475,27 @@ pub(crate) fn sampled_placed_view(
     Some((raw, sro))
 }
 
+#[cold]
+fn init_alias_inherit(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var("VICTORY_ALIAS_INHERIT").map_or(true, |v| v != "0");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
 /// The view format to ask of a GPU-written alias image for a placed SRV whose view format is
 /// `view_dxgi` (`0` = the SRV's own resource format, `resource_dxgi`). "Inherit" means the placed
 /// resource's format, not the alias owner's: a null-desc SRV of a placed `R9G9B9E5_SHAREDEXP` texture
 /// over memory an `R32_UINT` UAV writes must be a cast view (`MUTABLE_FORMAT`, 0e46f07d), or the float
 /// sample of the `R32_UINT` view gives the packed bits in red and 0 in green and blue (red-only lit
 /// target, b13 at-120). `VICTORY_ALIAS_INHERIT=0` = old (the owner's own format).
+#[inline]
 fn alias_inherit_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_ALIAS_INHERIT").map_or(true, |v| v != "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_alias_inherit(&ON),
+    }
 }
 
 /// Lock-free / counter-free version of [`alias_view_dxgi`] for shared read hits.

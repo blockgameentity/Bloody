@@ -17,9 +17,21 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 static KEYS: AtomicU64 = AtomicU64::new(0);
 static SLOTS: AtomicU64 = AtomicU64::new(0);
 
+#[cold]
+fn init_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_REOPEN_DEAD").is_none_or(|v| v != "0");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+#[inline]
 pub(crate) fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_REOPEN_DEAD").is_none_or(|v| v != "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_enabled(&ON),
+    }
 }
 
 /// Asks the heap to stamp again the descriptors of each retired texture in `keys`;

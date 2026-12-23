@@ -63,10 +63,41 @@ fn fits(made: u64, class: u64, budget: u64) -> bool {
     made + class <= budget
 }
 
+#[cold]
+fn init_budget(slot: &AtomicU64) -> u64 {
+    let b = std::env::var("VICTORY_SNAPSHOT_BUDGET_MIB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(BUDGET, |m| m << 20);
+    slot.store(b, Relaxed);
+    b
+}
+
 /// `BUDGET`, or `VICTORY_SNAPSHOT_BUDGET_MIB` (a dump of a lit pass wants 512 MiB beside jobs still waiting to be written).
+#[inline]
 fn budget() -> u64 {
-    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *B.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_BUDGET_MIB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(BUDGET, |m| m << 20))
+    static B: AtomicU64 = AtomicU64::new(u64::MAX);
+    match B.load(Relaxed) {
+        u64::MAX => init_budget(&B),
+        v => v,
+    }
+}
+
+#[cold]
+fn init_tile_on_copy(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_COPY_NO_TILE").is_none();
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+#[inline]
+fn tile_on_copy_enabled() -> bool {
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_tile_on_copy(&ON),
+    }
 }
 
 struct Table {
@@ -280,7 +311,7 @@ fn put_in_place(device: &Device, job: &Job) -> Result<(crate::target::Level, usi
     // texture, which nothing else writes while a copy into it is pending.
     let memory = job.dst_memory as u64;
     let mapped = crate::resource::readable_end(memory).is_some_and(|end| memory.saturating_add(dst.size) <= end)
-        && std::env::var_os("VICTORY_COPY_NO_TILE").is_none();
+        && tile_on_copy_enabled();
     let into = mapped.then(|| {
         // SAFETY: readable for `dst.size` bytes (checked), and the title's
         // own texture memory, written here as the card would have.

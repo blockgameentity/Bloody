@@ -33,10 +33,22 @@ use super::copies::CopyLocation;
 use crate::object::This;
 use crate::target::copied::{self, CopySide};
 
+#[cold]
+fn init_on(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_COPY_PLACED").is_some_and(|v| v == "1");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
 /// `VICTORY_COPY_PLACED=1`: find a copy's source image by its address. Off by default.
+#[inline]
 pub(super) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_PLACED").is_some_and(|v| v == "1"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_on(&ON),
+    }
 }
 
 /// One side of a copy as the title states it: subresource `(mip, layer)` and that mip's size.

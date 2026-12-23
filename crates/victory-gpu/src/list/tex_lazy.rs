@@ -23,6 +23,13 @@ fn workers() -> usize {
 const QUEUE_MOST: usize = (victory_vulkan::pipeline::SAMPLED_COUNT / 2) as usize;
 const RETRY_AFTER: Duration = Duration::from_millis(100);
 
+#[cold]
+fn init_enabled(slot: &AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_TEX_LAZY").is_none_or(|v| v != "0");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 /// Whether images are made on workers (default; `VICTORY_TEX_LAZY=0` is inline).
 #[inline]
 pub(crate) fn enabled() -> bool {
@@ -30,11 +37,7 @@ pub(crate) fn enabled() -> bool {
     match ON.load(Relaxed) {
         2 => true,
         1 => false,
-        _ => {
-            let on = std::env::var_os("VICTORY_TEX_LAZY").is_none_or(|v| v != "0");
-            ON.store(if on { 2 } else { 1 }, Relaxed);
-            on
-        }
+        _ => init_enabled(&ON),
     }
 }
 
@@ -147,12 +150,28 @@ impl Wants {
         Wants { cap, watch: Watch::new(cap.saturating_mul(2).max(64)), ..Wants::default() }
     }
 
+    #[cfg(test)]
     pub(super) fn owe(&mut self, slot: u64, want: Want, now: Instant, dropped: &mut Vec<u64>) -> Owe {
+        let (out, _) = self.owe_inner(slot, want, now, Some(dropped));
+        out
+    }
+
+    pub(super) fn owe_count(&mut self, slot: u64, want: Want, now: Instant) -> (Owe, usize) {
+        self.owe_inner(slot, want, now, None)
+    }
+
+    fn owe_inner(
+        &mut self,
+        slot: u64,
+        want: Want,
+        now: Instant,
+        mut dropped: Option<&mut Vec<u64>>,
+    ) -> (Owe, usize) {
         self.watch.remove(slot);
         let out = match self.entries.get_mut(&slot) {
             Some(e) if e.want == want => match e.phase {
-                Phase::Queued | Phase::Making => return Owe::Pending,
-                Phase::Failed(at) if now.saturating_duration_since(at) < RETRY_AFTER => return Owe::Cooldown,
+                Phase::Queued | Phase::Making => return (Owe::Pending, 0),
+                Phase::Failed(at) if now.saturating_duration_since(at) < RETRY_AFTER => return (Owe::Cooldown, 0),
                 Phase::Failed(_) => {
                     e.phase = Phase::Queued;
                     self.queued += 1;
@@ -176,6 +195,7 @@ impl Wants {
                 Owe::Queued
             }
         };
+        let mut dropped_n = 0usize;
         while self.queued > self.cap || self.order.len() > 2 * self.cap + 16 {
             let Some(old) = self.order.pop_front() else { break };
             if self.entries.get(&old).is_some_and(|e| e.phase == Phase::Queued) {
@@ -183,10 +203,13 @@ impl Wants {
                     self.watch.push(old, evicted.want, now);
                 }
                 self.queued -= 1;
-                dropped.push(old);
+                dropped_n += 1;
+                if let Some(d) = dropped.as_deref_mut() {
+                    d.push(old);
+                }
             }
         }
-        out
+        (out, dropped_n)
     }
 
     pub(super) fn take(&mut self) -> Option<(u64, Want)> {
@@ -404,18 +427,20 @@ pub(super) fn owe(slot: u64, want: Want, dev_addr: u64) -> OweOutcome {
             return OweOutcome::Retry;
         }
     }
+    if slot < 0x10000 {
+        return OweOutcome::Refused;
+    }
     if STARTED_FLAG.load(Relaxed) == 0 {
         ensure_started();
     }
     OWED.add(1);
-    let mut dropped = Vec::new();
-    let result = {
+    let (result, dropped_n) = {
         let mut state = STATE.lock();
         if !slot_readable(slot) || crate::descriptor::record_at(slot) != Some(want.words) {
             return OweOutcome::Refused;
         }
         let wants = state.get_or_insert_with(|| Wants::new(QUEUE_MOST));
-        let result = wants.owe(slot, want, Instant::now(), &mut dropped);
+        let (result, dropped_n) = wants.owe_count(slot, want, Instant::now());
         if result != Owe::Cooldown {
             clear_slot_qword(slot);
         }
@@ -424,14 +449,15 @@ pub(super) fn owe(slot: u64, want: Want, dev_addr: u64) -> OweOutcome {
         if queued > HIGH.load(Relaxed) {
             HIGH.fetch_max(queued, Relaxed);
         }
-        result
+        (result, dropped_n)
     };
     if result == Owe::Queued {
         QUEUED.add(1);
-        WAKE.notify_one();
     }
-    if !dropped.is_empty() {
-        DROPPED.add(dropped.len() as u64);
+    if dropped_n > 0 {
+        DROPPED.add(dropped_n as u64);
+    }
+    if result == Owe::Queued || dropped_n > 0 {
         WAKE.notify_one();
     }
     if result == Owe::Cooldown { OweOutcome::Retry } else { OweOutcome::Owed }

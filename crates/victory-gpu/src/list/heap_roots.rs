@@ -51,18 +51,28 @@ const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
 const MAX_RETRIES: u8 = 40;
 const RETRY_MOST: usize = 8192;
 
+#[cold]
+fn init_fast_scan(slot: &AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_HEAP_SCAN_FAST").is_some_and(|v| v == "0");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
 #[inline]
 fn fast_scan() -> bool {
     static ON: AtomicU8 = AtomicU8::new(0);
     match ON.load(Ordering::Relaxed) {
         1 => false,
         2 => true,
-        _ => {
-            let on = !std::env::var_os("VICTORY_HEAP_SCAN_FAST").is_some_and(|v| v == "0");
-            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-            on
-        }
+        _ => init_fast_scan(&ON),
     }
+}
+
+#[cold]
+fn init_async_publish(slot: &AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_HEAP_ASYNC_PUBLISH").is_some_and(|v| v == "0");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
 }
 
 #[inline]
@@ -71,11 +81,7 @@ fn async_publish() -> bool {
     match ON.load(Ordering::Relaxed) {
         1 => false,
         2 => true,
-        _ => {
-            let on = !std::env::var_os("VICTORY_HEAP_ASYNC_PUBLISH").is_some_and(|v| v == "0");
-            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-            on
-        }
+        _ => init_async_publish(&ON),
     }
 }
 
@@ -229,7 +235,10 @@ fn worker_loop() {
             let until = LAST_PUBLISH_MS.load(Ordering::Relaxed).saturating_add(PUBLISH_COALESCE_MS);
             let now = fast_now_ms();
             if now < until {
-                std::thread::sleep(std::time::Duration::from_millis(until - now));
+                let mut g = WORKER_PENDING.lock();
+                if !heap_stamp::urgent_pending() {
+                    WORKER_CV.wait_for(&mut g, std::time::Duration::from_millis(until - now));
+                }
             }
         }
         *WORKER_PENDING.lock() = false;

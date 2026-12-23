@@ -3,10 +3,10 @@
 //! from, so a remap or a streamed write into that memory makes it again
 //! (`crate::remap`).
 
-use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::phys_cache::{self, PhysKey};
 use super::{TARGETS, UPLOADED};
@@ -73,8 +73,8 @@ struct MadeRecord {
 
 #[derive(Default)]
 struct MadeIndex {
-    by_key: HashMap<usize, MadeRecord>,
-    buckets: HashMap<u64, Vec<(usize, u64, u64)>>,
+    by_key: FxHashMap<usize, MadeRecord>,
+    buckets: FxHashMap<u64, Vec<(usize, u64, u64)>>,
 }
 
 impl MadeIndex {
@@ -147,10 +147,16 @@ impl MadeIndex {
         let b0 = start >> BUCKET_SHIFT;
         let b1 = (end - 1) >> BUCKET_SHIFT;
         let mut hit = Vec::new();
+        let mut seen: Option<FxHashSet<usize>> = (b1 > b0).then(FxHashSet::default);
         for b in b0..=b1 {
             if let Some(list) = self.buckets.get(&b) {
                 for &(key, s, e) in list {
                     if s < end && start < e {
+                        if let Some(set) = seen.as_mut()
+                            && !set.insert(key)
+                        {
+                            continue;
+                        }
                         let rec = self.by_key.get(&key);
                         let phys = rec.and_then(|v| v.phys.clone());
                         let writable = rec.is_some_and(|v| v.writable);
@@ -731,5 +737,15 @@ mod tests {
         // Remap detaches/retires the writable entry cleanly without marking dirty.
         assert_eq!(memory_changed_kind(0x9000_0000, 0x9000_1000, false), 0);
         assert!(made_from().read().by_key.get(&99).is_none());
+    }
+
+    #[test]
+    fn overlapping_deduplicates_multi_bucket_textures() {
+        let mut idx = MadeIndex::default();
+        // Spans 3 consecutive 4 MiB buckets (0x0040_0000..0x00C0_0000).
+        idx.insert(42, 0x0030_0000, 0x00D0_0000, None, true, false, None);
+        let hits = idx.overlapping(0x0020_0000, 0x00E0_0000);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, 42);
     }
 }

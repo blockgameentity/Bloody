@@ -5,8 +5,7 @@
 //! Default ON; `VICTORY_WARM_TEXTURES=0` opts out.
 
 use std::path::Path;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -29,11 +28,23 @@ pub struct WarmEntry {
 
 const ENTRY_BYTES: usize = 24;
 
+#[cold]
+fn init_enabled(slot: &AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_WARM_TEXTURES").is_some_and(|v| v == "0");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
 /// Whether P11.4 warm list recording is enabled (default ON;
 /// `VICTORY_WARM_TEXTURES=0` opts out).
+#[inline]
 pub fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_WARM_TEXTURES").is_some_and(|v| v == "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_enabled(&ON),
+    }
 }
 
 struct Recorder {

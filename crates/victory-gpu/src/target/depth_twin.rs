@@ -103,13 +103,25 @@ fn is_stencil_uav(view_dxgi: u32) -> bool {
     matches!(view_dxgi, 22 | 47 | 62 | 120)
 }
 
+#[cold]
+fn init_stencil_twins(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var("VICTORY_STENCIL_TWIN").map_or(true, |v| v != "0");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
 /// Whether a stencil-plane UAV of `img` gets an `R8_UINT` twin synced into its stencil
 /// (`VICTORY_STENCIL_TWIN=0`: the old drop, no slot). The title's `CS_GenerateMaterialMasks`
 /// writes its material flags there and the tiled-lighting draws stencil-test against them.
+#[inline]
 fn stencil_twins_on(img: &Image) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_STENCIL_TWIN").map_or(true, |v| v != "0"))
-        && img.stencil_twin_spec().is_some()
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let on = match ON.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_stencil_twins(&ON),
+    };
+    on && img.stencil_twin_spec().is_some()
 }
 
 /// Whether `view_dxgi` requests an unsigned-integer UAV view (`R16_UINT` / `R32_UINT`).
@@ -132,9 +144,21 @@ fn full_array(shape: ViewShape, layers: u32, mip: u32, mips: u32, stencil: bool)
         && shape.first_layer == 0 && shape.fits(ImageKind::D2, layers)
 }
 
+#[cold]
+fn init_depth_arrays(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var("VICTORY_DEPTH_ARRAY_TWIN").is_ok_and(|v| v == "1");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+#[inline]
 fn depth_arrays() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_DEPTH_ARRAY_TWIN").is_ok_and(|v| v == "1"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_depth_arrays(&ON),
+    }
 }
 
 /// Lazily creates (if absent) and returns a `STORAGE_IMAGE` `VkImageView` raw

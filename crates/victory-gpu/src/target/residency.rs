@@ -269,14 +269,30 @@ pub(crate) fn parse_evict(pct: Option<&str>, target_mb: Option<&str>) -> EvictSe
     EvictSettings { pct, target_bytes }
 }
 
+#[cold]
+fn init_evict_settings(
+    pct_slot: &std::sync::atomic::AtomicU64,
+    target_slot: &std::sync::atomic::AtomicU64,
+) -> EvictSettings {
+    let s = parse_evict(
+        std::env::var("VICTORY_EVICT_PCT").ok().as_deref(),
+        std::env::var("VICTORY_EVICT_TARGET_MB").ok().as_deref(),
+    );
+    target_slot.store(s.target_bytes.unwrap_or(0), Ordering::Relaxed);
+    pct_slot.store(s.pct, Ordering::Release);
+    s
+}
+
+#[inline]
 fn evict_settings() -> EvictSettings {
-    static S: std::sync::OnceLock<EvictSettings> = std::sync::OnceLock::new();
-    *S.get_or_init(|| {
-        parse_evict(
-            std::env::var("VICTORY_EVICT_PCT").ok().as_deref(),
-            std::env::var("VICTORY_EVICT_TARGET_MB").ok().as_deref(),
-        )
-    })
+    static PCT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static TARGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pct = PCT.load(Ordering::Acquire);
+    if pct == 0 {
+        return init_evict_settings(&PCT, &TARGET);
+    }
+    let target = TARGET.load(Ordering::Relaxed);
+    EvictSettings { pct, target_bytes: (target != 0).then_some(target) }
 }
 
 /// The usage above which eviction starts.

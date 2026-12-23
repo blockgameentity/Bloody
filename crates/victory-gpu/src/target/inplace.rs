@@ -35,15 +35,25 @@ fn enabled_with(var: Option<&str>, async_compute: bool) -> bool {
     var != Some("0") && !async_compute
 }
 
+#[cold]
+fn init_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = enabled_with(
+        std::env::var("VICTORY_REMAKE_IN_PLACE").ok().as_deref(),
+        crate::record::submit2::async_compute_enabled(),
+    );
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 /// On by default unless `VICTORY_REMAKE_IN_PLACE=0` or `VICTORY_ASYNC_COMPUTE=1`.
+#[inline]
 pub(crate) fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        enabled_with(
-            std::env::var("VICTORY_REMAKE_IN_PLACE").ok().as_deref(),
-            crate::record::submit2::async_compute_enabled(),
-        )
-    })
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_enabled(&ON),
+    }
 }
 
 /// Keys whose cached bind found them stale/rewritten and left the image for a

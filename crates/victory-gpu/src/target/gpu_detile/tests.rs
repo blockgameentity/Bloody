@@ -100,7 +100,7 @@ fn scattered_span_stepping_handles_unaligned_first_page_and_multi_page_runs() {
     ];
     let mut calls = Vec::new();
     let mut page_bdas = Vec::new();
-    let mut pins = Vec::new();
+    let mut pins = PinVec::new();
     let first_offset = resolve_scattered_pages(addr, cover_len, &mut page_bdas, &mut pins, |va, min_len| {
         calls.push((va, min_len));
         let (start, end, bda, pin) = spans.iter().find(|(s, e, _, _)| va >= *s && va < *e)?;
@@ -144,7 +144,7 @@ fn scattered_span_stepping_handles_single_page_runs_and_many_deduped_pins() {
     let cover_len = (page_pin_idx.len() as u64) * PAGE_BYTES;
     let mut calls = 0usize;
     let mut page_bdas = Vec::new();
-    let mut pins = Vec::new();
+    let mut pins = PinVec::new();
     let first_offset = resolve_scattered_pages(addr, cover_len, &mut page_bdas, &mut pins, |va, min_len| {
         calls += 1;
         let idx = ((va - addr) / PAGE_BYTES) as usize;
@@ -181,7 +181,7 @@ fn scattered_span_stepping_handles_mixed_spans_and_failure_guards() {
     ];
     let mut calls = 0usize;
     let mut page_bdas = Vec::new();
-    let mut pins = Vec::new();
+    let mut pins = PinVec::new();
     let first_offset = resolve_scattered_pages(addr, cover_len, &mut page_bdas, &mut pins, |va, min_len| {
         calls += 1;
         let (s, e, bda, pin) = spans.iter().find(|(s, e, _, _)| va >= *s && va < *e)?;
@@ -213,5 +213,22 @@ fn scattered_span_stepping_handles_mixed_spans_and_failure_guards() {
         }
     });
     assert!(res.is_none());
+}
+
+#[test]
+fn pattern_bda_cache_hits_and_resets_on_device_change() {
+    let mut cache = PatternBdaCache::new(100);
+    let k1 = PatternKey { p0: 0x1000, p1: 0x2000, lens: 16 | (8 << 32) };
+    let k2 = PatternKey { p0: 0, p1: 0, lens: u64::MAX };
+    assert_eq!(cache.get(100, k1), None);
+    cache.insert(100, k1, 0xDEAD_0000);
+    cache.insert(100, k2, 0xBEEF_0000);
+    assert_eq!(cache.get(100, k1), Some(0xDEAD_0000));
+    assert_eq!(cache.get(100, k2), Some(0xBEEF_0000));
+    // Device change clears stale entries cleanly.
+    assert_eq!(cache.get(200, k1), None);
+    cache.insert(200, k1, 0xCAFE_0000);
+    assert_eq!(cache.get(200, k1), Some(0xCAFE_0000));
+    assert_eq!(cache.get(200, k2), None);
 }
 

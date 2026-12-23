@@ -22,53 +22,66 @@ pub(in crate::list) fn mirror_buffer(i: usize, address: u64, size: u32) -> bool 
 /// Descriptor record magic tag (`descriptor::VIEW_TAG`).
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
+#[cold]
+fn init_skip_non_view(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_HEAP_EMPTY_SKIP").is_some_and(|v| v == "0");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
 /// Whether `publish_once` skips empty/non-record slots instead of sending them
 /// through `stamp_jobs` and re-locking `HEAP` in `commit` (`VICTORY_HEAP_EMPTY_SKIP=0` = off).
+#[inline]
 pub(super) fn skip_non_view() -> bool {
     static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     match ON.load(Ordering::Relaxed) {
         1 => false,
         2 => true,
-        _ => {
-            let on = !std::env::var_os("VICTORY_HEAP_EMPTY_SKIP").is_some_and(|v| v == "0");
-            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-            on
-        }
+        _ => init_skip_non_view(&ON),
     }
 }
 
 /// What stamping one job left: index, the words stamped for, the state, whether to retry later.
 pub(super) type Stamped = (usize, [u32; 3], State, bool);
 
-/// Settles empty/non-record slots (`words[0] != VIEW_TAG`) directly in `seen`
-/// and splits `later` into immediate vs deferred sweep jobs.
+/// Settles transient/empty/non-record slots (`words[0] != VIEW_TAG`) directly in
+/// `seen` in a single pass and splits `later` into immediate vs deferred sweep jobs.
 pub(super) fn prepare_jobs(
     heap: &mut Heap,
     jobs: &mut Vec<Job>,
-    mut later: Vec<Job>,
+    later: Vec<Job>,
     skip_empty: bool,
 ) -> (Vec<Job>, usize) {
+    let transient = heap_transient::enabled();
+    let (start, step) = (heap.start, heap.step.max(1));
+    let mut dropped = 0usize;
     let mut settled = 0usize;
-    if heap_transient::enabled() {
-        let dropped = settle_transient(heap, jobs) + settle_transient(heap, &mut later);
-        heap_transient::jobs_dropped(dropped);
-        settled += dropped;
-    }
-    if skip_empty {
+    if transient || skip_empty {
         jobs.retain(|job| {
-            if job.words[0] != VIEW_TAG {
+            if transient && heap_transient::is(start + job.i as u64 * step) {
+                heap.seen[job.i] = (job.words, State::Done);
+                heap.clear_retry(job.i);
+                dropped += 1;
+                settled += 1;
+                return false;
+            }
+            if skip_empty && job.words[0] != VIEW_TAG {
                 heap.seen[job.i] = (job.words, State::Done);
                 heap.clear_retry(job.i);
                 settled += 1;
-                false
-            } else {
-                true
+                return false;
             }
+            true
         });
     }
     let mut deferred = Vec::new();
     for job in later {
-        if heap_sweep::deferrable(job.words) {
+        if transient && heap_transient::is(start + job.i as u64 * step) {
+            heap.seen[job.i] = (job.words, State::Done);
+            heap.clear_retry(job.i);
+            dropped += 1;
+            settled += 1;
+        } else if heap_sweep::deferrable(job.words) {
             heap.seen[job.i] = (job.words, State::Deferred);
             deferred.push(job);
         } else if skip_empty && job.words[0] != VIEW_TAG {
@@ -79,24 +92,10 @@ pub(super) fn prepare_jobs(
             jobs.push(job);
         }
     }
+    if dropped != 0 {
+        heap_transient::jobs_dropped(dropped);
+    }
     (deferred, settled)
-}
-
-/// Drops the jobs of slots a table fill covered (`heap_transient`): the table path stamps them at their bind, and
-/// the heap scan would stamp each again as a heap descriptor. They are left settled for the words read.
-fn settle_transient(heap: &mut Heap, jobs: &mut Vec<Job>) -> usize {
-    let (start, step) = (heap.start, heap.step.max(1));
-    let before = jobs.len();
-    jobs.retain(|job| {
-        if heap_transient::is(start + job.i as u64 * step) {
-            heap.seen[job.i] = (job.words, State::Done);
-            heap.clear_retry(job.i);
-            false
-        } else {
-            true
-        }
-    });
-    before - jobs.len()
 }
 
 /// Stamps `jobs` (in parallel past a threshold): no lock held.

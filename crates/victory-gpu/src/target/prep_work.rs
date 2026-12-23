@@ -193,10 +193,22 @@ pub(crate) fn wrote(at: u64, count: u32, step: u64) {
     }
 }
 
+#[cold]
+fn init_prefilter_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_TEX_PREP_FILTER").is_none_or(|v| v != "0");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 /// `VICTORY_TEX_PREP_FILTER` (default on, `=0` queues every written slot).
+#[inline]
 fn prefilter_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEX_PREP_FILTER").is_none_or(|v| v != "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_prefilter_enabled(&ON),
+    }
 }
 
 fn workers() -> usize {

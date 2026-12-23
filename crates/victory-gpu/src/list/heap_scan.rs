@@ -87,8 +87,10 @@ pub(super) fn subtract_ranges(from: Vec<(usize, usize)>, cut: &[(usize, usize)])
     out
 }
 
-/// Attempts to merge `(at, count)` into the tail of `dirty` in O(1) when it
-/// overlaps or immediately follows that entry at a `step`-aligned offset.
+/// Attempts to merge `(at, count)` into one of the last 8 entries of `dirty`
+/// in O(1) when it overlaps or immediately follows that entry at a `step`-aligned
+/// offset, preventing interleaved writes from filling `dirty` and triggering a
+/// full-heap rescan.
 pub(super) fn coalesce_dirty_tail(
     dirty: &mut Vec<(u64, u32)>,
     start: u64,
@@ -96,21 +98,23 @@ pub(super) fn coalesce_dirty_tail(
     at: u64,
     count: u32,
 ) -> bool {
-    let Some(last) = dirty.last_mut() else {
-        return false;
-    };
-    if last.0 < start || at < last.0 || !(at - last.0).is_multiple_of(step) {
-        return false;
+    const TAIL_SCAN: usize = 8;
+    let first = dirty.len().saturating_sub(TAIL_SCAN);
+    for entry in dirty[first..].iter_mut().rev() {
+        if entry.0 < start || at < entry.0 || !(at - entry.0).is_multiple_of(step) {
+            continue;
+        }
+        let off = (at - entry.0) / step;
+        if off > u64::from(entry.1) {
+            continue;
+        }
+        let Ok(merged) = u32::try_from(u64::from(entry.1).max(off + u64::from(count))) else {
+            return false;
+        };
+        entry.1 = merged;
+        return true;
     }
-    let off = (at - last.0) / step;
-    if off > u64::from(last.1) {
-        return false;
-    }
-    let Ok(merged) = u32::try_from(u64::from(last.1).max(off + u64::from(count))) else {
-        return false;
-    };
-    last.1 = merged;
-    true
+    false
 }
 
 #[inline]
@@ -333,6 +337,13 @@ mod tests {
         assert!(!coalesce_dirty_tail(&mut dirty, start, step, start + 6 * step, 1));
         assert!(!coalesce_dirty_tail(&mut dirty, start, step, start + 16, 1));
         assert!(!coalesce_dirty_tail(&mut dirty, start, step, start - step, 1));
+
+        // Interleaved writes to two separate regions coalesce instead of appending endlessly.
+        dirty.push((start + 100 * step, 2));
+        assert!(coalesce_dirty_tail(&mut dirty, start, step, start + 5 * step, 3));
+        assert_eq!(dirty, vec![(start, 8), (start + 100 * step, 2)]);
+        assert!(coalesce_dirty_tail(&mut dirty, start, step, start + 102 * step, 4));
+        assert_eq!(dirty, vec![(start, 8), (start + 100 * step, 6)]);
     }
 
     #[test]
