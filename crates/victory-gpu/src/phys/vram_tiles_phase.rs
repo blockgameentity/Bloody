@@ -47,19 +47,87 @@ cells!(
 /// a batch touch one of them: those calls one protect over the whole walk would merge into the previous one.
 static LAST_RANGES: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
 
-/// Counts a batch protect of `ranges` (all of them, `none` and `read`): batches, 4 KiB pages, and
+#[derive(Default)]
+struct ProtectScratch {
+    none_vas: Vec<u64>,
+    read_vas: Vec<u64>,
+    none: Vec<(u64, u64)>,
+    read: Vec<(u64, u64)>,
+    merged: Vec<(u64, u64)>,
+}
+
+thread_local! {
+    static PROTECT_SCRATCH: std::cell::RefCell<ProtectScratch> = const {
+        std::cell::RefCell::new(ProtectScratch {
+            none_vas: Vec::new(),
+            read_vas: Vec::new(),
+            none: Vec::new(),
+            read: Vec::new(),
+            merged: Vec::new(),
+        })
+    };
+}
+
+fn merge_sorted_pair(a: &[(u64, u64)], b: &[(u64, u64)], out: &mut Vec<(u64, u64)>) {
+    out.clear();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i].0 <= b[j].0 {
+            out.push(a[i]);
+            i += 1;
+        } else {
+            out.push(b[j]);
+            j += 1;
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+}
+
+fn count_touching_sorted(cur: &[(u64, u64)], prev: &[(u64, u64)]) -> u64 {
+    let mut touching = 0u64;
+    let mut j = 0usize;
+    for &(a, l) in cur {
+        let a_end = a.saturating_add(l);
+        while j < prev.len() && prev[j].0.saturating_add(prev[j].1) < a {
+            j += 1;
+        }
+        let mut k = j;
+        while k < prev.len() && prev[k].0 <= a_end {
+            let (b, m) = prev[k];
+            if a == b.saturating_add(m) || a_end == b {
+                touching += 1;
+                break;
+            }
+            k += 1;
+        }
+    }
+    touching
+}
+
+/// Counts a batch protect of sorted disjoint `ranges` (`none` and `read`): batches, 4 KiB pages, and
 /// `protect_adjacent`, the ranges that start where a range of the previous batch ended or end where one began.
-fn note_protect(ranges: &[(u64, u64)]) {
+fn note_protect_sorted(ranges: &[(u64, u64)]) {
     if ranges.is_empty() {
         return;
     }
     PROTECT_BATCHES.fetch_add(1, Relaxed);
     PROTECT_PAGES.fetch_add(ranges.iter().map(|r| r.1 / 4096).sum::<u64>(), Relaxed);
     let mut last = LAST_RANGES.lock();
-    let touching = ranges.iter().filter(|&&(a, l)| last.iter().any(|&(b, m)| a == b + m || a + l == b)).count();
-    PROTECT_ADJACENT.fetch_add(touching as u64, Relaxed);
+    let touching = count_touching_sorted(ranges, &last);
+    PROTECT_ADJACENT.fetch_add(touching, Relaxed);
     last.clear();
     last.extend_from_slice(ranges);
+}
+
+#[cfg(test)]
+fn note_protect(ranges: &[(u64, u64)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable();
+    note_protect_sorted(&sorted);
 }
 
 /// A timed stretch: wall and thread CPU added to two counters on [`Self::end`].
@@ -174,64 +242,92 @@ pub(super) fn reg_out() -> bool {
     }
 }
 
+fn plan_protect_into(tiles: &[(&[u64], bool)], s: &mut ProtectScratch) {
+    s.none_vas.clear();
+    s.read_vas.clear();
+    for &(aliases, prot_none) in tiles {
+        if prot_none {
+            s.none_vas.extend_from_slice(aliases);
+        } else {
+            s.read_vas.extend_from_slice(aliases);
+        }
+    }
+    super::fast::coalesce_page_ranges_into(&mut s.none_vas, &mut s.none);
+    super::fast::coalesce_page_ranges_into(&mut s.read_vas, &mut s.read);
+}
+
 /// The alias pages of a batch's tiles as the fewest contiguous ranges: `(PROT_NONE ranges, PROT_READ
 /// ranges)`, each sorted, disjoint and merged. `tiles`: `(alias pages, protect none)` per tile.
+#[cfg(test)]
 pub(super) fn plan_protect(tiles: &[(&[u64], bool)]) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
-    let (mut none, mut read) = (Vec::new(), Vec::new());
-    for &(aliases, prot_none) in tiles {
-        if prot_none { none.extend_from_slice(aliases) } else { read.extend_from_slice(aliases) }
-    }
-    (super::fast::coalesce_page_ranges(none), super::fast::coalesce_page_ranges(read))
+    let mut s = ProtectScratch::default();
+    plan_protect_into(tiles, &mut s);
+    (s.none, s.read)
 }
 
 /// The protection of one tile as it was: `PROT_NONE` (a GPU-written tile) or `PROT_READ` over its alias
 /// pages (`fast`: merged, else one range per page).
 pub(super) fn protect_one(prot_none: bool, added: &[u64], fast: bool) -> Result<(), String> {
-    let ranges: Vec<(u64, u64)> = if fast {
-        super::fast::coalesce_page_ranges(added.to_vec())
-    } else {
-        added.iter().map(|&a| (a, GRANULE)).collect()
+    let run = |ranges: &[(u64, u64)]| {
+        let t = Span::begin();
+        PROTECT_CALLS.fetch_add(ranges.len() as u64, Relaxed);
+        let r = if prot_none { vram_host::protect(ranges) } else { vram_host::protect_read(ranges) };
+        t.end(&PROTECT_WALL, &PROTECT_CPU);
+        r
     };
-    let t = Span::begin();
-    PROTECT_CALLS.fetch_add(ranges.len() as u64, Relaxed);
-    let r = if prot_none { vram_host::protect(&ranges) } else { vram_host::protect_read(&ranges) };
-    t.end(&PROTECT_WALL, &PROTECT_CPU);
-    r
+    if fast {
+        PROTECT_SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            let ProtectScratch { none_vas, none, .. } = &mut *s;
+            none_vas.clear();
+            none_vas.extend_from_slice(added);
+            super::fast::coalesce_page_ranges_into(none_vas, none);
+            run(none)
+        })
+    } else {
+        let mut ranges = smallvec::SmallVec::<[(u64, u64); 8]>::with_capacity(added.len());
+        ranges.extend(added.iter().map(|&a| (a, GRANULE)));
+        run(&ranges)
+    }
 }
 
-/// All tiles of a batch protected with the merged ranges of [`plan_protect`]. `false`: something was
+/// All tiles of a batch protected with the merged ranges of [`plan_protect_into`]. `false`: something was
 /// refused and every range protected here is undone; the caller protects tile by tile.
 pub(super) fn protect_batch(tiles: &[(&[u64], bool)], fast: bool) -> bool {
     let _ = fast;
-    let (none, read) = plan_protect(tiles);
-    if none.is_empty() {
-        note_protect(&read);
-    } else if read.is_empty() {
-        note_protect(&none);
-    } else {
-        let all: Vec<(u64, u64)> = none.iter().chain(&read).copied().collect();
-        note_protect(&all);
-    }
-    let t = Span::begin();
-    let clock = Instant::now();
-    PROTECT_CALLS.fetch_add((none.len() + read.len()) as u64, Relaxed);
-    let ok = (none.is_empty() || vram_host::protect(&none).is_ok()) && {
-        let ok = read.is_empty() || vram_host::protect_read(&read).is_ok();
-        if !ok && !none.is_empty() {
-            vram_host::unprotect(&none);
+    PROTECT_SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        plan_protect_into(tiles, &mut s);
+        if s.none.is_empty() {
+            note_protect_sorted(&s.read);
+        } else if s.read.is_empty() {
+            note_protect_sorted(&s.none);
+        } else {
+            let ProtectScratch { none, read, merged, .. } = &mut *s;
+            merge_sorted_pair(none, read, merged);
+            note_protect_sorted(merged);
+        }
+        let t = Span::begin();
+        let clock = Instant::now();
+        PROTECT_CALLS.fetch_add((s.none.len() + s.read.len()) as u64, Relaxed);
+        let ok = (s.none.is_empty() || vram_host::protect(&s.none).is_ok()) && {
+            let ok = s.read.is_empty() || vram_host::protect_read(&s.read).is_ok();
+            if !ok && !s.none.is_empty() {
+                vram_host::unprotect(&s.none);
+            }
+            ok
+        };
+        t.end(&PROTECT_WALL, &PROTECT_CPU);
+        let us = clock.elapsed().as_micros() as u64;
+        PROTECT_MAX_US.fetch_max(us, Relaxed);
+        if us > 5_000 {
+            PROTECT_OVER_5MS.fetch_add(1, Relaxed);
+        }
+        if !ok {
+            PROTECT_FALLBACKS.fetch_add(1, Relaxed);
         }
         ok
-    };
-    t.end(&PROTECT_WALL, &PROTECT_CPU);
-    let us = clock.elapsed().as_micros() as u64;
-    PROTECT_MAX_US.fetch_max(us, Relaxed);
-    if us > 5_000 {
-        PROTECT_OVER_5MS.fetch_add(1, Relaxed);
-    }
-    if !ok {
-        PROTECT_FALLBACKS.fetch_add(1, Relaxed);
-    }
-    ok
+    })
 }
 
 /// A tile whose protection was refused leaves the registry as it did before batching.

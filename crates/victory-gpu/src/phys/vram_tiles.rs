@@ -113,8 +113,11 @@ impl Drop for TileLease {
 static POOL: OnceLock<Arc<TileSlabPool>> = OnceLock::new();
 static PUBLISHED: LazyLock<ArcSwap<TileMap>> = LazyLock::new(|| ArcSwap::from_pointee(TileMap::default()));
 static PUB_SEQ: AtomicU64 = AtomicU64::new(0);
+static PROT_NONE_EYTZ_GEN: AtomicU64 = AtomicU64::new(u64::MAX);
 static PROT_NONE_EYTZ: LazyLock<ArcSwap<(u64, victory_blood::range_scan::EytzRanges)>> =
     LazyLock::new(|| ArcSwap::from_pointee((u64::MAX, victory_blood::range_scan::EytzRanges::default())));
+static PROT_NONE_EYTZ_REBUILDS: AtomicU64 = AtomicU64::new(0);
+static PROT_NONE_EYTZ_SKIPS: AtomicU64 = AtomicU64::new(0);
 static REG: LazyLock<reglock::RegLock> = LazyLock::new(reglock::RegLock::default);
 static MAKE: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 static TICKING: AtomicBool = AtomicBool::new(false);
@@ -228,10 +231,16 @@ pub(super) fn publish_prot(reg: &TileRegistry<Arc<TileState>>) {
 
 fn store_map(reg: &TileRegistry<Arc<TileState>>, map: TileMap) {
     stamp::begin_publish();
-    let seq = PUB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release).wrapping_add(1);
-    if crate::resource::range_blood::enabled() {
+    let _seq = PUB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release).wrapping_add(1);
+    let pn_gen = map.prot_none_gen;
+    let blood = crate::resource::range_blood::enabled();
+    let update_eytz = blood && PROT_NONE_EYTZ_GEN.load(Relaxed) != pn_gen;
+    if update_eytz {
         let eytz = victory_blood::range_scan::EytzRanges::from_spans(map.prot_none_spans.clone());
-        PROT_NONE_EYTZ.store(Arc::new((seq, eytz)));
+        PROT_NONE_EYTZ.store(Arc::new((pn_gen, eytz)));
+        PROT_NONE_EYTZ_REBUILDS.fetch_add(1, Relaxed);
+    } else if blood {
+        PROT_NONE_EYTZ_SKIPS.fetch_add(1, Relaxed);
     }
     if fast::fast_enabled() {
         let (pn_lo, pn_hi) = map.prot_none_bounds();
@@ -243,6 +252,9 @@ fn store_map(reg: &TileRegistry<Arc<TileState>>, map: TileMap) {
     } else {
         PUBLISHED.store(Arc::new(map));
         LIVE.store(reg.len() as u64, Relaxed);
+    }
+    if update_eytz {
+        PROT_NONE_EYTZ_GEN.store(pn_gen, std::sync::atomic::Ordering::Release);
     }
     stamp::end_publish();
 }
@@ -596,9 +608,9 @@ pub(crate) fn readable_cap(address: u64, end: Option<u64>) -> Option<u64> {
         }
     }
     if crate::resource::range_blood::enabled() {
-        let seq = PUB_SEQ.load(std::sync::atomic::Ordering::Acquire);
+        let pn_gen = PROT_NONE_EYTZ_GEN.load(std::sync::atomic::Ordering::Acquire);
         let snap = PROT_NONE_EYTZ.load();
-        if snap.0 == seq {
+        if pn_gen != u64::MAX && snap.0 == pn_gen {
             return Some(snap.1.cap_one(address, end));
         }
     }
@@ -609,6 +621,8 @@ pub(crate) fn on_fault(addr: u64, held: bool, f: Fault) -> Option<bool> { sync::
 
 fn counts_provider(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.live_tiles".into(), LIVE.load(Relaxed)));
+    out.push(("vram_tiles.eytz_rebuilds".into(), PROT_NONE_EYTZ_REBUILDS.load(Relaxed)));
+    out.push(("vram_tiles.eytz_skips".into(), PROT_NONE_EYTZ_SKIPS.load(Relaxed)));
     whole::counts(out);
     hostbind::counts(out);
     seam::counts(out);

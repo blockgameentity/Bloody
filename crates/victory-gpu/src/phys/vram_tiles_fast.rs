@@ -163,20 +163,26 @@ pub(super) fn pn_may_overlap_live(start: u64, end: u64) -> bool {
     pn_may_overlap(PN_RANGE.load(Acquire), start, end)
 }
 
-/// Sorts and merges `GRANULE`-aligned VA pages into contiguous `(start, len)` spans.
-pub(super) fn coalesce_page_ranges(mut vas: Vec<u64>) -> Vec<(u64, u64)> {
+/// Sorts and merges `GRANULE`-aligned VA pages into contiguous `(start, len)` spans in `out`.
+pub(super) fn coalesce_page_ranges_into(vas: &mut Vec<u64>, out: &mut Vec<(u64, u64)>) {
+    out.clear();
     if vas.is_empty() {
-        return Vec::new();
+        return;
     }
     vas.sort_unstable();
     vas.dedup();
-    let mut out: Vec<(u64, u64)> = Vec::new();
-    for va in vas {
+    for &va in vas.iter() {
         match out.last_mut() {
             Some((s, l)) if *s + *l == va => *l += GRANULE,
             _ => out.push((va, GRANULE)),
         }
     }
+}
+
+/// Sorts and merges `GRANULE`-aligned VA pages into contiguous `(start, len)` spans.
+pub(super) fn coalesce_page_ranges(mut vas: Vec<u64>) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    coalesce_page_ranges_into(&mut vas, &mut out);
     out
 }
 

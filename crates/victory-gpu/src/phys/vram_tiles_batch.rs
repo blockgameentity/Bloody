@@ -73,7 +73,7 @@ struct Candidate {
     page_start: u64,
     prot_none: bool,
     run_idx: usize,
-    alias_vas: Vec<u64>,
+    alias_vas: smallvec::SmallVec<[u64; 4]>,
     fd_ref: Arc<Held>,
 }
 
@@ -96,11 +96,21 @@ pub(super) fn ensure_span(address: u64, byte_size: u64) {
         .saturating_add(want.min(MAX_ENSURE_SPAN))
         .saturating_add(GRANULE - 1)
         & !(GRANULE - 1);
+    let mut snap = super::PUBLISHED.load();
+    if fast
+        && fast::skip_cache_hit(start_page, end_page)
+        && snap.device_room(address).is_none_or(|r| r < want)
+    {
+        if let Some(scope) = async_scope {
+            scope.finish();
+        }
+        return;
+    }
     let mut at = start_page;
     let mut can_cache = fast;
     let mut retries = 0;
     while at < end_page {
-        if let Some(room) = super::PUBLISHED.load().device_room(at) {
+        if let Some(room) = snap.device_room(at) {
             can_cache = false;
             let next = at.saturating_add(room) & !(GRANULE - 1);
             at = next.max(at + GRANULE);
@@ -145,7 +155,6 @@ pub(super) fn ensure_span(address: u64, byte_size: u64) {
         // offsets) so scattered backing runs from one pool memfd share one `protect_batch` (`mprotect`)
         // and one `REG` lock pair instead of stalling `mmap_lock` per run.
         if first_off % GRANULE == 0 {
-            let snap = super::PUBLISHED.load();
             while cursor < end_page && total_tiles < BATCH_TILES && batch_runs.len() < MAX_COALESCED_RUNS {
                 if snap.device_room(cursor).is_some() || !geom.contains_range(cursor, GRANULE) {
                     break;
@@ -183,6 +192,7 @@ pub(super) fn ensure_span(address: u64, byte_size: u64) {
         if !batch_cacheable {
             can_cache = false;
         }
+        snap = super::PUBLISHED.load();
         // 0 = `at` itself was a pending tile, now waited for: look at it again (its alias may
         // still need binding) rather than stepping over it.
         if promoted_or_skipped == 0 && retries < 4 {
@@ -197,7 +207,7 @@ pub(super) fn ensure_span(address: u64, byte_size: u64) {
     }
     // An unmapped gap can end the walk before we inspect later pages.
     // Never use a negative result for a subspan we did not visit.
-    if can_cache && at >= end_page && super::PUBLISHED.load().device_room(address).is_none_or(|r| r < want) {
+    if can_cache && at >= end_page && snap.device_room(address).is_none_or(|r| r < want) {
         fast::skip_cache_insert(start_page, end_page, epoch0);
     }
 }
@@ -240,7 +250,6 @@ fn fast_precheck(
                     return Precheck::Wait(e.tile.clone(), va.saturating_sub(start_va));
                 }
                 if reg.owner(va).is_none()
-                    && geom.contains_range(va, GRANULE)
                     && !in_heap(va)
                     && !reg.is_va_excluded(va)
                     && !super::pin::overlaps_va(va)
@@ -311,8 +320,8 @@ fn promote_batch(batch_runs: &[BatchRun]) -> (u64, bool) {
     let making = phase::timed_lock(&MAKE, &phase::MAKE_WAIT_WALL);
     let mut cands = Vec::new();
     let mut wait_tile: Option<Arc<TileState>> = None;
-    let mut alias_adds: Vec<(PageKey, u64)> = Vec::new();
-    let mut written_demotes: Vec<PageKey> = Vec::new();
+    let mut alias_adds = smallvec::SmallVec::<[(PageKey, u64); 8]>::new();
+    let mut written_demotes = smallvec::SmallVec::<[PageKey; 8]>::new();
     let Ok(fd_ref) = Held::of(first) else { return (GRANULE, false) };
     let mut saw_live = false;
     let mut missing_views = false;
@@ -329,6 +338,12 @@ fn promote_batch(batch_runs: &[BatchRun]) -> (u64, bool) {
     if fast && phase::reg_out() {
         let snap = super::PUBLISHED.load();
         let cap = BATCH_TILES * 2;
+        let est = batch_runs
+            .iter()
+            .map(|s| (s.end_va.saturating_sub(s.start_va) / GRANULE) as usize)
+            .sum::<usize>()
+            .min(cap);
+        pre_views.reserve(est);
         for seg in batch_runs {
             let pages = (seg.end_va.saturating_sub(seg.start_va) / GRANULE) as usize;
             for i in 0..pages {
@@ -340,6 +355,7 @@ fn promote_batch(batch_runs: &[BatchRun]) -> (u64, bool) {
                 pre_views.push(
                     (off % GRANULE == 0
                         && geom.contains_range(page_va, GRANULE)
+                        && !in_heap(page_va)
                         && !snap.owns_any(page_va, GRANULE))
                     .then(|| views_of(seg.run.backing, off, GRANULE)),
                 );
@@ -385,7 +401,6 @@ fn promote_batch(batch_runs: &[BatchRun]) -> (u64, bool) {
                     if super::written::keep_on_host(va) {
                         written_demotes.push(key);
                     } else if reg.owner(va).is_none()
-                        && geom.contains_range(va, GRANULE)
                         && !in_heap(va)
                         && !reg.is_va_excluded(va)
                         && !super::pin::overlaps_va(va)
@@ -424,7 +439,7 @@ fn promote_batch(batch_runs: &[BatchRun]) -> (u64, bool) {
                     va += GRANULE;
                     continue;
                 }
-                let mut alias_vas = Vec::with_capacity(views.len());
+                let mut alias_vas = smallvec::SmallVec::<[u64; 4]>::with_capacity(views.len());
                 let mut all_valid = true;
                 let mut prot_none = false;
                 for &(v_va, v_len, v_off) in &views {
@@ -503,7 +518,7 @@ fn promote_batch(batch_runs: &[BatchRun]) -> (u64, bool) {
     drop(budget_kw);
     budget_span.end(&phase::BUDGET_WALL, &phase::BUDGET_CPU);
     let mut created: Vec<(Candidate, Arc<TileState>, Vec<u64>)> = Vec::with_capacity(cands.len());
-    let mut failed_protect: Vec<Arc<TileState>> = Vec::new();
+    let mut failed_protect = smallvec::SmallVec::<[Arc<TileState>; 4]>::new();
     let batch_protect = phase::batch_protect();
     let make_span = phase::Span::begin();
     let make_kw = super::kw::timed(&super::kw::MAKE_US);
@@ -557,13 +572,12 @@ fn promote_batch(batch_runs: &[BatchRun]) -> (u64, bool) {
         reg.tick = now;
         let fresh_ok = !fresh.is_empty() && fast::skip_epoch() == epoch0;
         for (i, cand) in cands.into_iter().take(room).enumerate() {
-            let blocked = if fast {
-                super::mixedq::cooling(&reg, cand.key, now) || reg.is_view_rejected(cand.key)
-            } else {
-                reg.is_host(cand.key)
-            };
             if reg.get(cand.key).is_some()
-                || blocked
+                || (if fast {
+                    super::mixedq::cooling(&reg, cand.key, now) || reg.is_view_rejected(cand.key)
+                } else {
+                    reg.is_host(cand.key)
+                })
                 || super::written::any_on_host(&cand.alias_vas)
                 || super::coherent::any_defer(&cand.alias_vas)
                 || super::pin::overlaps_any(&cand.alias_vas)
@@ -610,7 +624,8 @@ fn promote_batch(batch_runs: &[BatchRun]) -> (u64, bool) {
         if batch_protect && !created.is_empty() {
             // One protect for the batch; a refusal undoes it and each tile goes the old way.
             let all = std::mem::take(&mut created);
-            let plan: Vec<(&[u64], bool)> = all.iter().map(|(c, _, a)| (a.as_slice(), c.prot_none)).collect();
+            let mut plan = smallvec::SmallVec::<[(&[u64], bool); 32]>::with_capacity(all.len());
+            plan.extend(all.iter().map(|(c, _, a)| (a.as_slice(), c.prot_none)));
             let protected = phase::protect_batch(&plan, fast);
             drop(plan);
             if protected {

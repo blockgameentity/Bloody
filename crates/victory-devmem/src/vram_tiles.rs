@@ -6,11 +6,24 @@
 //! with zero seams and zero memory duplication across aliases.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 
 use crate::GRANULE;
 
 /// One physical 64 KiB page: `(backing_id, page_idx)` where `page_idx = backing_offset / GRANULE`.
 pub type PageKey = (u64, u64);
+
+static NEXT_PN_GEN: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_prot_none_gen() -> u64 {
+    NEXT_PN_GEN.fetch_add(1, Relaxed)
+}
+
+pub(super) fn empty_spans() -> Arc<Vec<(u64, u64)>> {
+    static EMPTY: OnceLock<Arc<Vec<(u64, u64)>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
+}
 
 /// Book entry for a live 64 KiB VRAM tile.
 pub struct TileEntry<T> {
@@ -28,22 +41,39 @@ pub struct TileEntry<T> {
 }
 
 /// Immutable, lock-free snapshot of active protected virtual spans and window geometry.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct TileMap {
     /// Sorted, disjoint, merged intervals `[lo, hi)` of ready (uploaded + bound) tile pages.
-    pub spans: Vec<(u64, u64)>,
+    pub spans: Arc<Vec<(u64, u64)>>,
     /// Sorted, disjoint, merged intervals `[lo, hi)` of pending (protected, not yet bound) pages.
-    pub pending_spans: Vec<(u64, u64)>,
+    pub pending_spans: Arc<Vec<(u64, u64)>>,
     /// Sorted, disjoint, merged intervals `[lo, hi)` of `PROT_NONE` tiles (ready and pending).
     pub prot_none_spans: Vec<(u64, u64)>,
     /// Host-bound pages (`TileRegistry::bind_host_va`): reachable on the device, not tiles.
-    pub host_spans: Vec<(u64, u64)>,
+    pub host_spans: Arc<Vec<(u64, u64)>>,
     /// `spans` joined with `host_spans` (empty when there are none: `spans` is the reach then).
-    pub reach_spans: Vec<(u64, u64)>,
+    pub reach_spans: Arc<Vec<(u64, u64)>>,
+    /// Monotonic generation bumped only when `prot_none_spans` changes (or on a full snapshot).
+    pub prot_none_gen: u64,
     pub window_base: u64,
     pub window_origin: u64,
     pub window_size: u64,
 }
+
+impl PartialEq for TileMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.spans == other.spans
+            && self.pending_spans == other.pending_spans
+            && self.prot_none_spans == other.prot_none_spans
+            && self.host_spans == other.host_spans
+            && self.reach_spans == other.reach_spans
+            && self.window_base == other.window_base
+            && self.window_origin == other.window_origin
+            && self.window_size == other.window_size
+    }
+}
+
+impl Eq for TileMap {}
 
 fn push_span(spans: &mut Vec<(u64, u64)>, va: u64) {
     let end = va.saturating_add(GRANULE);
@@ -73,7 +103,17 @@ impl TileMap {
             push_span(&mut spans, va);
             if prot_none { push_span(&mut prot_none_spans, va); }
         }
-        Self { spans, pending_spans: Vec::new(), prot_none_spans, host_spans: Vec::new(), reach_spans: Vec::new(), window_base, window_origin, window_size }
+        Self {
+            spans: if spans.is_empty() { empty_spans() } else { Arc::new(spans) },
+            pending_spans: empty_spans(),
+            prot_none_spans,
+            host_spans: empty_spans(),
+            reach_spans: empty_spans(),
+            prot_none_gen: next_prot_none_gen(),
+            window_base,
+            window_origin,
+            window_size,
+        }
     }
 
     /// If `va` starts inside a ready tile span covered by the sparse window, returns the
