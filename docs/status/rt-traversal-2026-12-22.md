@@ -111,7 +111,7 @@ Each step needs the one before it to be clean (no Xid, no watchdog, no `D3D12 XD
    `views_no_cell`, `views_async_compute` should be 0). Walkers still miss: this proves builds only.
 3. `scripts/load --warm rt-query VICTORY_RAYTRACING=on VICTORY_HOST_RT=1 VICTORY_BVH_RAY_QUERY=1 -- --dump-at 60,90`,
    against step 2. Read: the `rt_cut:` lines in the log (which programs were cut; none means the title created none of
-   the 20), Xid, the walkers in `gpu-time-all`, and the shadow targets in the dumps.
+   the 20 shadow or 14 listed programs of sections 6 and 10), Xid, the walkers in `gpu-time-all`, and the shadow targets in the dumps.
 
 ## 6. The shadow walks as ray queries (`VICTORY_BVH_RAY_QUERY`, off, keyed in both lists)
 
@@ -174,7 +174,47 @@ interpreter on the same memory. `RT_SIM_SEEDS=8`:
 `Input` is a flat walk: offsets, body, `Commit`, `Bound` t min and t max, flags and mask as values, view byte offset
 and base SGPR, optional `Count`, outputs, candidate registers and field loads. `of_inputs` cuts it.
 
-**Only the counted shadow shape converts.** Refused by name: no pass count, constant t min, t max from a register,
-a commit compare other than `== -1`, meanings `Zero` or `T`, any listed candidate or load, a view offset that is no
-dword, a view not loaded through root parameter 1. So **none of the `rt_tables` walks is lowered**: they need a
-matcher that works from the listed registers and loads (and then the lowering for those values).
+Only the counted shadow shape converts through `Input`. The `rt_tables` walks have their own matcher (section 10).
+
+## 10. The proven tables' walks as ray queries (`rt_sites::cut::listed`, same switch)
+
+`of_listed` cuts a walk from its table's listed registers and loads. It asks `rt_tables` (so `check`) first; wave64 and
+unproven programs are refused by name. New values lowered: constant t min, t max from a register, no pass count,
+`== v` / `!= v` commit compares, `Zero` / `T`, instance ID and index, candidates, field loads after X, and a view
+through any root parameter. A field load after X is taken from the query only if no other keeping walk, outside the
+pair, can run between X and the load (control-flow reachability, not code order).
+
+**Cut by the translator:** the 14 programs of `listed::VERIFIED` (keyed by code length and hash), whole or not at all:
+
+| program | walks | program | walks |
+|---|---|---|---|
+| `de0eb520` laser light shadows | 1 | `c11626a6` irradiance gather | 3 |
+| `b47b61cb` deferred gather, shared | 1 | `3e239f11` irradiance gather, far | 8 |
+| `85ee1ebe` deferred gather, mixed | 1 | `b758a019` irradiance shadow | 1 |
+| `255698e5` screen probe trace | 3 | `09db0e75` irradiance shadow, far | 2 |
+| `7de70a3e` screen probe trace, far | 5 | `00b3ee0f` alpha gather | 2 |
+| `f3a1c3c9` primary gather | 3 | `7a724c7f` alpha gather, far | 4 |
+| `f5ee6f5f` primary gather, far | 8 | `b999ee05` shadows, mixed | 3 |
+
+Not cut: `f5af2ebd` (PPR, wired but no seed reaches any walk, so never compared), `5443919d` and every table not
+proven, and everything `rt_tables` has added since these 14 and `f5af2ebd` (not looked at).
+
+**Comparison** (`rt_listed_walks_match_the_console`, `#[ignore]`): the console runs the program to E, the scene's ray
+is put into the listed ray registers (and their copies and reciprocals), and the console and the translated module
+both go on; every listed output and every field load is compared. t min and t max are drawn apart from origin and
+direction, and every console node test must read the injected ray. `rt_listed_programs_translate_whole` translates
+each of the 14 under the switch and runs `spirv-val`.
+
+Found by breaking the lowering on purpose: swapped barycentrics (18 walks differ), no t-min nudge (`b999ee05` at
+t = t min). So the outputs are told apart and **t min: the console takes a hit at exactly t min**, the lowering
+passes the next float below a positive t min.
+
+**Held open in the test, both sides alike:** `b999ee05`'s pixel class guard (0x250), `3e239f11` walk 7's sphere
+guard (0x50bc), the console's iteration cap; earlier walks are branched over or forced to hit.
+
+**Not proven:** anything on a device; the driver's traversal order and precision; instance transforms (identity
+only), more than one instance; t and barycentrics where the ray crosses more than one triangle; `Hit` / `Instance`
+beyond zero against non-zero; wave32 only; code before E.
+
+Run: `RT_SIM_SEEDS=60 .swarm/slot cargo nextest run --release -p victory-spirv-emit rt_listed --run-ignored all --no-capture`
+(`RT_LISTED`, `RT_WALK`, `RT_SEED`, `RT_DBG`, `RT_WHY`, `RT_SKIP` narrow or explain).

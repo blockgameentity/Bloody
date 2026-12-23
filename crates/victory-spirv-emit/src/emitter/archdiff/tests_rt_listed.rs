@@ -365,6 +365,13 @@ fn alone(p: &Program, k: usize, hit: bool) -> Program {
     }
     // A guard random memory seldom passes is held open (`s_and_saveexec` to
     // `s_mov sD, exec_lo`), on both sides alike.
+    // 3e239f11 comes to its walk 7 only where the ray leaves a sphere short of
+    // its t max (`v_cmpx_lt_f32` at 0x50bc), which random constants seldom give.
+    if k == 7 && p.name.starts_with("3e239") {
+        for code in [&mut native.code, &mut cut.code] {
+            code[0x50bc..0x50c0].copy_from_slice(&0xbf80_0000u32.to_le_bytes());
+        }
+    }
     for &(_, at) in OPENED.iter().filter(|o| p.name.starts_with(o.0)) {
         for code in [&mut native.code, &mut cut.code] {
             let word = u32::from_le_bytes(code[at..at + 4].try_into().expect("a word"));
