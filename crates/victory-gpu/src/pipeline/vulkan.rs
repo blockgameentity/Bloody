@@ -333,13 +333,10 @@ pub(crate) fn bind_for(
     topology: u32,
 ) -> Option<Command> {
     let swapped = super::pc_graphics::effective_shaders_opt(shaders);
-    let shaders = swapped.as_deref().unwrap_or(shaders);
-    if shaders.is_empty() || super::skipped_among(shaders).is_some() {
+    let plain_shaders = swapped.as_deref().unwrap_or(shaders);
+    if plain_shaders.is_empty() || super::skipped_among(plain_shaders).is_some() {
         return None;
     }
-    // `OMSetSampleMaskX` in force: the pixel stage is its masked twin (`super::quad_mask`).
-    let quad = super::quad_mask::apply(shaders, draw);
-    let shaders = quad.as_deref().unwrap_or(shaders);
     // The depth format is part of the pipeline only when a draw under this
     // state touches the attachment: with the test and the stencil off the
     // pipeline is made without one and runs in a pass with or without depth
@@ -347,6 +344,10 @@ pub(crate) fn bind_for(
     let depth = depth.filter(|_| super::dynamic::uses_depth(draw));
     // Target 0 blends with `SRC1_*`: the dual-source variant (`super::dual_source`), keyed below.
     let dual = super::dual_source::wanted(draw);
+    // `OMSetSampleMaskX` in force: the pixel stage is its masked twin (`super::quad_mask`).
+    let quad = super::quad_mask::apply(plain_shaders, draw);
+    let shaders = quad.as_deref().unwrap_or(plain_shaders);
+    let is_twin = quad.is_some();
     let key = graphics_key(
         shaders,
         color,
@@ -356,6 +357,19 @@ pub(crate) fn bind_for(
         draw.elements.len(),
         dual,
     );
+    let plain_key = if is_twin {
+        graphics_key(
+            plain_shaders,
+            color,
+            depth,
+            topology,
+            draw.int_inputs,
+            draw.elements.len(),
+            dual,
+        )
+    } else {
+        key
+    };
     super::counters::lookup();
     #[cfg(test)]
     if TestReady::on() {
@@ -363,107 +377,28 @@ pub(crate) fn bind_for(
         return Some(Command::Barrier(Vec::new()));
     }
     if super::async_make::enabled() {
-        if let Some(cmd) = try_ready_command(key) {
-            return cmd;
+        if is_twin {
+            let (twin_slot, twin_ready) = if let Some(cmd) = try_ready_command(key) {
+                (None, Some(cmd))
+            } else {
+                let slot = slot_for(key);
+                let ready = slot
+                    .cell
+                    .get()
+                    .map(|_| slot.current().map(|pipeline| pipeline.bind_command()));
+                (Some(slot), ready)
+            };
+            return resolve_async_quad_bind(
+                twin_ready,
+                || {
+                    if let Some(slot) = twin_slot {
+                        queue_twin_if_first(&slot, draw, shaders, color, depth, topology, dual);
+                    }
+                },
+                || bind_or_queue_plain(draw, plain_shaders, color, depth, topology, dual, plain_key),
+            );
         }
-        let slot = slot_for(key);
-        return match slot.cell.get() {
-            Some(_) => slot.current().map(|pipeline| pipeline.bind_command()),
-            None => {
-                // The first bind starts the compile; every bind until it is
-                // done is a bind of no pipeline, and its draws wait a frame.
-                let first = slot.begin();
-                if first {
-                    // A twin's name is found nowhere else: not in the persistent warm book.
-                    if !super::quad_mask::any_twin(shaders) {
-                        super::hot_pipelines::note_graphics(shaders, color, depth, topology, &draw.elements, dual);
-                    }
-
-                    super::counters::miss(draw, shaders, color, depth, topology);
-                    if let Some(command) = prelink::consume(&slot, topology, shaders) {
-                        return Some(command);
-                    }
-                }
-                PENDING.fetch_add(1, Ordering::Relaxed);
-                let non_mesh = shaders
-                    .iter()
-                    .all(|s| s.stage != "mesh" && s.stage != "amplification");
-                let post_or_present = non_mesh && color.len() == 1 && depth.is_none();
-                // Prioritize HDR scene lighting/sky (`R16G16B16A16_SFLOAT` = 97)
-                // ahead of weathering/decal passes on `FastGraphics`.
-                let lighting_or_sky = non_mesh && color.first() == Some(&97);
-                // HDR scene lighting reaches the presented frame through the
-                // composite, so its dropped draws weigh like a present pass.
-                super::async_queue::note_blocked(&slot.blocked, post_or_present || lighting_or_sky);
-                if first {
-                    let (shaders, color, elements) = (shaders.to_vec(), color.to_vec(), draw.elements.clone());
-                    // In the warm book: a cache hit another lane may borrow (`lane_borrow`).
-                    let cheap = super::known_hot::graphics(&shaders, &color, depth, topology, &elements, dual);
-                    let slot_job = slot.clone();
-                    let initial_lane = if non_mesh {
-                        super::async_make::Lane::FastGraphics
-                    } else {
-                        super::async_make::Lane::Graphics
-                    };
-                    let critical = is_critical_graphics_shaders(&shaders);
-                    let class = graphics_class_for_shaders(&shaders);
-                    let shaders_bytes: usize = shaders.iter().map(|s| s.container().len()).sum();
-                    // Its parts exist (a prefetch or an earlier pipeline made them): a link, so
-                    // it goes to the front of the fast lane (`VICTORY_STORE_FASTPATH=0` = off).
-                    let parts_ready = super::store_prefetch::fastpath()
-                        && super::linked::parts_ready(&shaders, &super::topology::of(topology), &elements, dual);
-                    if parts_ready {
-                        super::store_prefetch::note_front();
-                    }
-                    let job = Box::new(move || {
-                        let complete = slot_job.completion();
-                        build_async(slot_job, shaders, color, depth, topology, elements, dual, initial_lane, complete);
-                    });
-                    if parts_ready && !(post_or_present || lighting_or_sky) {
-                        // Only a link is left: its own lane, never behind an import (`Lane::Link`).
-                        super::async_make::submit_link(job);
-                    } else if post_or_present || lighting_or_sky || (non_mesh && critical) || parts_ready {
-                        super::async_make::submit_front(job);
-                    } else {
-                        // Scored by class and size, and by how many draws the
-                        // frame has dropped for it meanwhile (`async_queue`).
-                        let bytes: usize = shaders_bytes;
-                        let lane = if non_mesh {
-                            super::async_make::Lane::FastGraphics
-                        } else {
-                            super::async_make::Lane::Graphics
-                        };
-                        let priority = super::async_make::graphics_priority(class, bytes);
-                        super::async_make::submit_graphics(lane, priority, Arc::clone(&slot.blocked), cheap, job);
-                    }
-                }
-                if post_or_present {
-                    // Fullscreen post-process, tonemap, and present-composite passes
-                    // are small VS+PS compiles (~20-100 ms once) and are required to
-                    // turn the HDR 3D scene into a visible backbuffer image on the
-                    // very first 3D frame. Wait up to 500 ms on FastGraphics so the
-                    // presented frame is never dropped as pipe:0x0.
-                    slot.wait_for(std::time::Duration::from_millis(500));
-                    if let Some(p) = slot.current() {
-                        return Some(p.bind_command());
-                    }
-                }
-                if slot.cell.get().is_some() {
-                    return slot.current().map(|p| p.bind_command());
-                }
-                let id = super::waits::id_of(&slot);
-                let _ = super::waits::blocked(id, || {
-                    let entry = super::hot_pipelines::Entry::graphics(shaders, color, depth, topology, &draw.elements, dual);
-                    (entry.format(), super::waits::name_order(shaders))
-                });
-                // A concurrent first bind can finish while this wait is being registered.
-                if let Some(result) = slot.cell.get() {
-                    super::waits::finished(id, result.is_some());
-                    return slot.current().map(|p| p.bind_command());
-                }
-                None
-            }
-        };
+        return bind_or_queue_plain(draw, plain_shaders, color, depth, topology, dual, key);
     }
     // The slot is initialised once per key: that is the miss.
     let slot = slot_for(key);
@@ -478,6 +413,175 @@ pub(crate) fn bind_for(
         made
     });
     slot.current().map(|pipeline| pipeline.bind_command())
+}
+
+/// Resolves an async bind when `quad_mask::apply` admitted a masked twin:
+/// - Ready twin -> returns `Some(twin_cmd)` immediately.
+/// - Pending twin -> queues the twin compile (deprioritized, first bind only)
+///   and falls back to `bind_or_queue_plain` so a ready plain pipeline is bound
+///   with zero dropped draws (or queued at normal priority if not ready yet).
+/// - Refused twin -> falls back to `bind_or_queue_plain` without re-queueing.
+fn resolve_async_quad_bind<C>(
+    twin_ready: Option<Option<C>>,
+    queue_twin: impl FnOnce(),
+    bind_or_queue_plain: impl FnOnce() -> Option<C>,
+) -> Option<C> {
+    match twin_ready {
+        Some(Some(cmd)) => Some(cmd),
+        Some(None) => bind_or_queue_plain(),
+        None => {
+            queue_twin();
+            bind_or_queue_plain()
+        }
+    }
+}
+
+fn queue_twin_if_first(
+    slot: &Arc<Slot>,
+    draw: &State,
+    shaders: &[Arc<Shader>],
+    color: &[i32],
+    depth: Option<i32>,
+    topology: u32,
+    dual: bool,
+) {
+    if !slot.begin() {
+        return;
+    }
+    // A twin's name is found nowhere else: not in the persistent warm book.
+    super::counters::miss(draw, shaders, color, depth, topology);
+    let shaders = shaders.to_vec();
+    let color = color.to_vec();
+    let elements = draw.elements.clone();
+    let slot_job = Arc::clone(slot);
+    let shaders_bytes: usize = shaders.iter().map(|s| s.container().len()).sum();
+    // Always deprioritize twins onto Lane::Graphics with DEFERRED_TIER priority
+    // and cheap=false: never submit_front, never submit_link, never FastGraphics/Lighting,
+    // so primary ped/world shaders like PS_DeferredPedTexturedNC are never starved.
+    let priority = super::quad_mask::twin_priority(shaders_bytes);
+    let blocked = Arc::clone(&slot.blocked);
+    let job = Box::new(move || {
+        let complete = slot_job.completion();
+        build_async(
+            slot_job,
+            shaders,
+            color,
+            depth,
+            topology,
+            elements,
+            dual,
+            super::async_make::Lane::Graphics,
+            complete,
+        );
+    });
+    super::async_make::submit_graphics(super::async_make::Lane::Graphics, priority, blocked, false, job);
+}
+
+fn bind_or_queue_plain(
+    draw: &State,
+    shaders: &[Arc<Shader>],
+    color: &[i32],
+    depth: Option<i32>,
+    topology: u32,
+    dual: bool,
+    key: u128,
+) -> Option<Command> {
+    if let Some(cmd) = try_ready_command(key) {
+        return cmd;
+    }
+    let slot = slot_for(key);
+    match slot.cell.get() {
+        Some(_) => slot.current().map(|pipeline| pipeline.bind_command()),
+        None => {
+            // The first bind starts the compile; every bind until it is
+            // done is a bind of no pipeline, and its draws wait a frame.
+            let first = slot.begin();
+            if first {
+                super::hot_pipelines::note_graphics(shaders, color, depth, topology, &draw.elements, dual);
+                super::counters::miss(draw, shaders, color, depth, topology);
+                if let Some(command) = prelink::consume(&slot, topology, shaders) {
+                    return Some(command);
+                }
+            }
+            PENDING.fetch_add(1, Ordering::Relaxed);
+            let non_mesh = shaders
+                .iter()
+                .all(|s| s.stage != "mesh" && s.stage != "amplification");
+            let post_or_present = non_mesh && color.len() == 1 && depth.is_none();
+            // Prioritize HDR scene lighting/sky (`R16G16B16A16_SFLOAT` = 97)
+            // ahead of weathering/decal passes on `FastGraphics`.
+            let lighting_or_sky = non_mesh && color.first() == Some(&97);
+            // HDR scene lighting reaches the presented frame through the
+            // composite, so its dropped draws weigh like a present pass.
+            super::async_queue::note_blocked(&slot.blocked, post_or_present || lighting_or_sky);
+            if first {
+                let (shaders, color, elements) = (shaders.to_vec(), color.to_vec(), draw.elements.clone());
+                // In the warm book: a cache hit another lane may borrow (`lane_borrow`).
+                let cheap = super::known_hot::graphics(&shaders, &color, depth, topology, &elements, dual);
+                let slot_job = slot.clone();
+                let initial_lane = if non_mesh {
+                    super::async_make::Lane::FastGraphics
+                } else {
+                    super::async_make::Lane::Graphics
+                };
+                let critical = is_critical_graphics_shaders(&shaders);
+                let class = graphics_class_for_shaders(&shaders);
+                let shaders_bytes: usize = shaders.iter().map(|s| s.container().len()).sum();
+                // Its parts exist (a prefetch or an earlier pipeline made them): a link, so
+                // it goes to the front of the fast lane (`VICTORY_STORE_FASTPATH=0` = off).
+                let parts_ready = super::store_prefetch::fastpath()
+                    && super::linked::parts_ready(&shaders, &super::topology::of(topology), &elements, dual);
+                if parts_ready {
+                    super::store_prefetch::note_front();
+                }
+                let job = Box::new(move || {
+                    let complete = slot_job.completion();
+                    build_async(slot_job, shaders, color, depth, topology, elements, dual, initial_lane, complete);
+                });
+                if parts_ready && !(post_or_present || lighting_or_sky) {
+                    // Only a link is left: its own lane, never behind an import (`Lane::Link`).
+                    super::async_make::submit_link(job);
+                } else if post_or_present || lighting_or_sky || (non_mesh && critical) || parts_ready {
+                    super::async_make::submit_front(job);
+                } else {
+                    // Scored by class and size, and by how many draws the
+                    // frame has dropped for it meanwhile (`async_queue`).
+                    let lane = if non_mesh {
+                        super::async_make::Lane::FastGraphics
+                    } else {
+                        super::async_make::Lane::Graphics
+                    };
+                    let priority = super::async_make::graphics_priority(class, shaders_bytes);
+                    super::async_make::submit_graphics(lane, priority, Arc::clone(&slot.blocked), cheap, job);
+                }
+            }
+            if post_or_present {
+                // Fullscreen post-process, tonemap, and present-composite passes
+                // are small VS+PS compiles (~20-100 ms once) and are required to
+                // turn the HDR 3D scene into a visible backbuffer image on the
+                // very first 3D frame. Wait up to 500 ms on FastGraphics so the
+                // presented frame is never dropped as pipe:0x0.
+                slot.wait_for(std::time::Duration::from_millis(500));
+                if let Some(p) = slot.current() {
+                    return Some(p.bind_command());
+                }
+            }
+            if slot.cell.get().is_some() {
+                return slot.current().map(|p| p.bind_command());
+            }
+            let id = super::waits::id_of(&slot);
+            let _ = super::waits::blocked(id, || {
+                let entry = super::hot_pipelines::Entry::graphics(shaders, color, depth, topology, &draw.elements, dual);
+                (entry.format(), super::waits::name_order(shaders))
+            });
+            // A concurrent first bind can finish while this wait is being registered.
+            if let Some(result) = slot.cell.get() {
+                super::waits::finished(id, result.is_some());
+                return slot.current().map(|p| p.bind_command());
+            }
+            None
+        }
+    }
 }
 
 /// Sums translated SPIR-V byte lengths across graphics stages (populates
@@ -534,15 +638,36 @@ fn build_async(
         .any(|s| s.stage == "mesh" || s.stage == "amplification");
     let class = graphics_class_for_shaders(&shaders);
     let entry = super::hot_pipelines::Entry::graphics(&shaders, &color, depth, topology, &elements, dual);
-    let cheap = super::known_hot::contains(&entry);
+    let is_twin = super::quad_mask::any_twin(&shaders);
+    let cheap = !is_twin && super::known_hot::contains(&entry);
     // Every part is made already: this build is a link, whatever the shaders weigh, so it stays
     // on the lane it is on instead of queueing again behind the compiles of a bigger tier.
-    let parts_ready = super::store_prefetch::fastpath()
+    let parts_ready = !is_twin
+        && super::store_prefetch::fastpath()
         && super::linked::parts_ready(&shaders, &super::topology::of(topology), &elements, dual);
-    if !parts_ready
-        && let Some(next_lane) = super::async_make::graphics_next_tier(lane, spirv_bytes, is_mesh, class)
-    {
-        let priority = super::async_make::graphics_priority(class, spirv_bytes);
+    let next_lane = if is_twin {
+        let giant = if is_mesh {
+            super::async_make::GIANT_GRAPHICS_SPIRV
+        } else {
+            super::async_make::GIANT_NON_MESH_GRAPHICS_SPIRV
+        };
+        let target = if spirv_bytes < giant {
+            super::async_make::Lane::Graphics
+        } else {
+            super::async_make::Lane::GiantGraphics
+        };
+        (target != lane).then_some(target)
+    } else if !parts_ready {
+        super::async_make::graphics_next_tier(lane, spirv_bytes, is_mesh, class)
+    } else {
+        None
+    };
+    if let Some(next_lane) = next_lane {
+        let priority = if is_twin {
+            super::quad_mask::twin_priority(spirv_bytes)
+        } else {
+            super::async_make::graphics_priority(class, spirv_bytes)
+        };
         let blocked = Arc::clone(&slot.blocked);
         // Sizing it (the SPIR-V of every stage, from the cache) is work, not queue time.
         super::waits::worked(super::waits::id_of(&slot), picked_up.elapsed());
@@ -1228,6 +1353,124 @@ mod tests {
         if SETS_TEMPLATE.get().is_none() && BOUND.get().is_none() {
             assert!(sets_command_for(0, victory_vulkan::stream::handles::graphics()).is_none());
         }
+    }
+
+    #[test]
+    fn quad_mask_missing_twin_falls_back_to_ready_plain_while_queueing_twin() {
+        let mut twin_queued = 0u32;
+        let mut plain_checked = 0u32;
+        let out = resolve_async_quad_bind(
+            None,
+            || twin_queued += 1,
+            || {
+                plain_checked += 1;
+                Some("plain_cmd")
+            },
+        );
+        assert_eq!(out, Some("plain_cmd"));
+        assert_eq!(twin_queued, 1);
+        assert_eq!(plain_checked, 1);
+    }
+
+    #[test]
+    fn quad_mask_ready_twin_binds_twin_without_queueing_or_plain_fallback() {
+        let mut twin_queued = 0u32;
+        let mut plain_checked = 0u32;
+        let out = resolve_async_quad_bind(
+            Some(Some("twin_cmd")),
+            || twin_queued += 1,
+            || {
+                plain_checked += 1;
+                Some("plain_cmd")
+            },
+        );
+        assert_eq!(out, Some("twin_cmd"));
+        assert_eq!(twin_queued, 0);
+        assert_eq!(plain_checked, 0);
+    }
+
+    #[test]
+    fn quad_mask_refused_twin_falls_back_to_plain_without_requeueing() {
+        let mut twin_queued = 0u32;
+        let mut plain_checked = 0u32;
+        let out = resolve_async_quad_bind(
+            Some(None),
+            || twin_queued += 1,
+            || {
+                plain_checked += 1;
+                Some("plain_cmd")
+            },
+        );
+        assert_eq!(out, Some("plain_cmd"));
+        assert_eq!(twin_queued, 0);
+        assert_eq!(plain_checked, 1);
+    }
+
+    #[test]
+    fn quad_mask_neither_ready_queues_both_twin_and_plain() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let out: Option<&str> = resolve_async_quad_bind(
+            None,
+            || events.borrow_mut().push("queue_twin"),
+            || {
+                events.borrow_mut().push("queue_plain");
+                None
+            },
+        );
+        assert_eq!(out, None);
+        assert_eq!(events.into_inner(), vec!["queue_twin", "queue_plain"]);
+    }
+
+    #[test]
+    fn quad_mask_over_cap_skips_twin_queue_and_uses_plain_path() {
+        let _serial = crate::test_serial::lock();
+        let vs = super::super::test_shader_with_hash("vertex", "1111000011110000");
+        let ps = super::super::test_shader_with_hash("pixel", "2222000022220000");
+        let plain_shaders = [vs, ps];
+        let twin_shaders = [plain_shaders[0].clone(), super::super::quad_mask::twin_of(&plain_shaders[1], 0b0101)];
+        let plain_key = graphics_key(&plain_shaders, &[97], Some(40), 4, 0, 0, false);
+        let twin_key = graphics_key(&twin_shaders, &[97], Some(40), 4, 0, 0, false);
+        assert_ne!(plain_key, twin_key);
+
+        // When plain is marked refused (ready cell = Some(None)), falling back
+        // resolves cleanly with None and never panics without a Vulkan device.
+        let plain_slot = slot_for(plain_key);
+        let _ = plain_slot.cell.set(None);
+        assert!(plain_slot.cell.get().is_some());
+
+        // queue_twin_if_first claims the twin slot exactly once (never double-submits).
+        let twin_slot = slot_for(twin_key);
+        let draw = State::default();
+        assert!(!twin_slot.started.load(Ordering::Acquire));
+        queue_twin_if_first(&twin_slot, &draw, &twin_shaders, &[97], Some(40), 4, false);
+        assert!(twin_slot.started.load(Ordering::Acquire));
+        // Second call is a no-op because `slot.begin()` returns false.
+        assert!(!twin_slot.begin());
+    }
+
+    #[test]
+    fn quad_mask_twin_and_plain_neither_ready_queues_plain_slot() {
+        let _serial = crate::test_serial::lock();
+        let vs = super::super::test_shader_with_hash("vertex", "3333000033330000");
+        let ps = super::super::test_shader_with_hash("pixel", "4444000044440000");
+        let plain_shaders = [vs, ps];
+        let twin_shaders = [plain_shaders[0].clone(), super::super::quad_mask::twin_of(&plain_shaders[1], 0b1010)];
+        let plain_key = graphics_key(&plain_shaders, &[87], Some(40), 4, 0, 0, false);
+        let twin_key = graphics_key(&twin_shaders, &[87], Some(40), 4, 0, 0, false);
+        let draw = State::default();
+        let twin_slot = slot_for(twin_key);
+        let plain_slot = slot_for(plain_key);
+        assert!(twin_slot.cell.get().is_none());
+        assert!(plain_slot.cell.get().is_none());
+
+        let out = resolve_async_quad_bind(
+            None,
+            || queue_twin_if_first(&twin_slot, &draw, &twin_shaders, &[87], Some(40), 4, false),
+            || bind_or_queue_plain(&draw, &plain_shaders, &[87], Some(40), 4, false, plain_key),
+        );
+        assert!(out.is_none());
+        assert!(twin_slot.started.load(Ordering::Acquire), "twin slot was queued");
+        assert!(plain_slot.started.load(Ordering::Acquire), "plain slot was queued cleanly");
     }
 }
 

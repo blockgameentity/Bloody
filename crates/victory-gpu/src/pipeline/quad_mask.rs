@@ -11,8 +11,8 @@
 //! (`State::set_quad_mask`, `quad_class`, `quad_pipeline`): the mask is reset to
 //! none by every `SetPipelineState`; a draw under a mask that leaves pixels out
 //! takes a pipeline variant whose pixel stage kills those pixels
-//! ([`super::quad_mask_spirv`]); until that variant is made the list keeps the
-//! plain pipeline (a miss draws whole, as before).
+//! ([`super::quad_mask_spirv`]); until that variant is made the bind falls back
+//! to the plain pipeline (a miss draws whole, as before).
 //!
 //! The variant is a **twin shader**: the pixel [`Shader`] under another name
 //! (`<hash>` mixed with the kept set) that shares the container and is
@@ -20,9 +20,12 @@
 //! graphics-library part keys and the async slots need no new field. Twins are
 //! not entered in the persistent warm book (a name nothing else can find).
 //!
-//! `VICTORY_QUAD_MASK=1` turns it on (default off: CPU-proved only, no GPU run);
-//! it is a translation-time key, so a warm made without it does not contain the
-//! variants (they compile on first use).
+//! `VICTORY_QUAD_MASK=1` turns it on (default off); it is a translation-time
+//! key, so a warm made without it does not contain the variants (they compile
+//! on first use at `DEFERRED_TIER` priority so primary pipelines are never
+//! starved). `VICTORY_QUAD_MASK_MAX_TWINS` caps distinct admitted twins
+//! (default `96`, `0` = unlimited); over-cap binds keep the plain pipeline and
+//! increment `quad_mask.capped`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,6 +36,9 @@ use parking_lot::Mutex;
 use super::Shader;
 use super::draw_state::State;
 
+/// Default cap on distinct admitted masked twin variants (`0` = unlimited).
+pub(crate) const DEFAULT_MAX_TWINS: usize = 96;
+
 /// Binds that took a masked twin.
 static MASKED_BINDS: AtomicU64 = AtomicU64::new(0);
 /// Masks that leave pixels out, seen by `OMSetSampleMaskX` (switch on or off).
@@ -42,6 +48,10 @@ static REWRITTEN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 /// Masked binds of a pipeline with no pixel stage (drawn whole).
 static NO_PIXEL_STAGE: AtomicU64 = AtomicU64::new(0);
+/// Masked binds that stayed on the plain pipeline because the twin budget was full.
+static CAPPED: AtomicU64 = AtomicU64::new(0);
+/// Distinct twin variants admitted so far.
+static TWINS_ACTIVE: AtomicU64 = AtomicU64::new(0);
 
 fn count(counter: &AtomicU64) -> u64 {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -56,6 +66,8 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("rewritten", &REWRITTEN),
         ("refused", &REFUSED),
         ("no_pixel_stage", &NO_PIXEL_STAGE),
+        ("capped", &CAPPED),
+        ("twins", &TWINS_ACTIVE),
     ] {
         out.push((format!("quad_mask.{name}"), counter.load(Ordering::Relaxed)));
     }
@@ -65,6 +77,86 @@ fn fields(out: &mut Vec<(String, u64)>) {
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_MASK").is_some_and(|v| v == "1"))
+}
+
+fn parse_max_twins(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(DEFAULT_MAX_TWINS)
+}
+
+/// `VICTORY_QUAD_MASK_MAX_TWINS` (default [`DEFAULT_MAX_TWINS`], `0` = unlimited).
+pub(crate) fn max_twins() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let val = std::env::var("VICTORY_QUAD_MASK_MAX_TWINS").ok();
+        parse_max_twins(val.as_deref())
+    })
+}
+
+/// Number of masked binds kept plain because the twin budget was full.
+#[cfg(test)]
+pub(crate) fn capped_count() -> u64 {
+    CAPPED.load(Ordering::Relaxed)
+}
+
+/// Queue priority for a masked twin compile: placed in `DEFERRED_TIER` so
+/// primary world, ped, and lighting pipelines are never starved behind twins.
+pub(crate) fn twin_priority(spirv_bytes: usize) -> usize {
+    let size = spirv_bytes.min((1 << 24) - 1);
+    (super::async_queue::DEFERRED_TIER << 24) | size
+}
+
+/// Tracks distinct admitted `(source_hash, kept_pixels)` twin variants.
+#[derive(Default)]
+struct TwinBudget {
+    /// Kept-pixel bitmask (`1 << (pixels & 0xf)`) of admitted twins per source hash.
+    admitted: HashMap<String, u16>,
+    count: usize,
+}
+
+impl TwinBudget {
+    fn try_admit(&mut self, plain_hash: &str, pixels: u8, limit: usize) -> bool {
+        let bit = 1u16 << (pixels & 0xf);
+        if let Some(bits) = self.admitted.get_mut(plain_hash) {
+            if *bits & bit != 0 {
+                return true;
+            }
+            if limit != 0 && self.count >= limit {
+                return false;
+            }
+            *bits |= bit;
+            self.count += 1;
+            return true;
+        }
+        if limit != 0 && self.count >= limit {
+            return false;
+        }
+        self.admitted.insert(plain_hash.to_owned(), bit);
+        self.count += 1;
+        true
+    }
+}
+
+fn try_admit_global(plain_hash: &str, pixels: u8, limit: usize) -> bool {
+    static BUDGET: Mutex<Option<TwinBudget>> = Mutex::new(None);
+    let mut guard = BUDGET.lock();
+    let budget = guard.get_or_insert_with(TwinBudget::default);
+    let ok = budget.try_admit(plain_hash, pixels, limit);
+    if ok {
+        TWINS_ACTIVE.store(budget.count as u64, Ordering::Relaxed);
+    } else {
+        let n = count(&CAPPED);
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(
+                hash = plain_hash,
+                pixels = format_args!("{:04b}", pixels & 0xf),
+                limit,
+                active = budget.count,
+                capped = n,
+                "quad mask: twin budget reached, falling back to plain pipeline"
+            );
+        }
+    }
+    ok
 }
 
 /// The pixels (bit `(x & 1) | (y & 1) << 1`) a sample mask keeps, by each
@@ -207,17 +299,37 @@ pub(crate) fn discard_only_twin(pixels: u8) -> Arc<Shader> {
 
 /// `shaders` with the pixel stage swapped for its twin under the mask in force,
 /// or a discard-only pixel stage appended for depth-only pipelines. Returns
-/// `None` only when the switch is off or the mask keeps all four pixels.
+/// `None` when the switch is off, the mask keeps all four pixels, or the twin
+/// budget (`VICTORY_QUAD_MASK_MAX_TWINS`) is full for a previously unseen twin
+/// (incrementing `quad_mask.capped` so the caller stays on the plain pipeline).
 pub(crate) fn apply(shaders: &[Arc<Shader>], draw: &State) -> Option<Vec<Arc<Shader>>> {
-    let pixels = draw.quad_bits.filter(|_| enabled())?;
-    let has_pixel = shaders.iter().any(|s| s.stage == "pixel");
-    let n = count(&MASKED_BINDS);
-    if has_pixel {
+    apply_inner(shaders, draw, enabled(), max_twins(), try_admit_global)
+}
+
+fn apply_inner(
+    shaders: &[Arc<Shader>],
+    draw: &State,
+    is_enabled: bool,
+    limit: usize,
+    admit: impl FnOnce(&str, u8, usize) -> bool,
+) -> Option<Vec<Arc<Shader>>> {
+    let pixels = draw.quad_bits.filter(|_| is_enabled)?;
+    let pixel_source = shaders.iter().find(|s| s.stage == "pixel");
+    if let Some(ps) = pixel_source {
+        if !admit(ps.source_hash(), pixels, limit) {
+            return None;
+        }
+        let n = count(&MASKED_BINDS);
         if n <= 8 || n.is_power_of_two() {
             tracing::info!(pixels = format_args!("{pixels:04b}"), n, "quad mask: a bind takes the masked pixel shader");
         }
         Some(shaders.iter().map(|s| if s.stage == "pixel" { twin_of(s, pixels) } else { Arc::clone(s) }).collect())
     } else {
+        let discard = discard_only_twin(pixels);
+        if !admit(discard.source_hash(), pixels, limit) {
+            return None;
+        }
+        let _ = count(&MASKED_BINDS);
         let depth_only = count(&NO_PIXEL_STAGE);
         if depth_only <= 8 || depth_only.is_power_of_two() {
             tracing::info!(
@@ -228,7 +340,7 @@ pub(crate) fn apply(shaders: &[Arc<Shader>], draw: &State) -> Option<Vec<Arc<Sha
         }
         let mut out = Vec::with_capacity(shaders.len() + 1);
         out.extend(shaders.iter().cloned());
-        out.push(discard_only_twin(pixels));
+        out.push(discard);
         Some(out)
     }
 }
@@ -393,5 +505,108 @@ mod discard_only_tests {
         let expected = victory_core::hash::hash(discard_only_container()).to_hex()[..16].to_owned();
         assert_eq!(twin.source_hash(), expected);
         assert_eq!(twin.container(), discard_only_container());
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn max_twins_env_parsing_supports_default_override_and_unlimited() {
+        assert_eq!(parse_max_twins(None), DEFAULT_MAX_TWINS);
+        assert_eq!(parse_max_twins(Some("")), DEFAULT_MAX_TWINS);
+        assert_eq!(parse_max_twins(Some("bogus")), DEFAULT_MAX_TWINS);
+        assert_eq!(parse_max_twins(Some("0")), 0);
+        assert_eq!(parse_max_twins(Some(" 64 ")), 64);
+    }
+
+    #[test]
+    fn budget_caps_new_twins_but_keeps_admitted_ones_alive() {
+        let mut budget = TwinBudget::default();
+        assert!(budget.try_admit("aaaa000000000001", 0b0001, 2));
+        assert!(budget.try_admit("aaaa000000000001", 0b0010, 2));
+        assert_eq!(budget.count, 2);
+
+        // Already-admitted twins remain usable even when the budget is full.
+        assert!(budget.try_admit("aaaa000000000001", 0b0001, 2));
+        assert!(budget.try_admit("aaaa000000000001", 0b0010, 2));
+        assert_eq!(budget.count, 2);
+
+        // New mask for the same shader or a new shader is rejected once full.
+        assert!(!budget.try_admit("aaaa000000000001", 0b0100, 2));
+        assert!(!budget.try_admit("bbbb000000000002", 0b0001, 2));
+        assert_eq!(budget.count, 2);
+
+        // Limit 0 means unlimited.
+        assert!(budget.try_admit("bbbb000000000002", 0b0001, 0));
+        assert!(budget.try_admit("cccc000000000003", 0b1110, 0));
+        assert_eq!(budget.count, 4);
+    }
+
+    #[test]
+    fn apply_over_cap_returns_none_and_increments_capped_counter() {
+        let _serial = crate::test_serial::lock();
+        let vs = crate::pipeline::test_shader_with_hash("vertex", "1111222233334444");
+        let ps1 = crate::pipeline::test_shader_with_hash("pixel", "aaaa111122223333");
+        let ps2 = crate::pipeline::test_shader_with_hash("pixel", "bbbb111122223333");
+        let mut draw = State::default();
+        draw.quad_bits = Some(0b0101);
+
+        let mut budget = TwinBudget::default();
+        let capped_before = capped_count();
+        fn admit_with(budget: &mut TwinBudget, hash: &str, pixels: u8, limit: usize) -> bool {
+            let ok = budget.try_admit(hash, pixels, limit);
+            if !ok {
+                let _ = count(&CAPPED);
+            }
+            ok
+        }
+
+        // First twin admitted under cap 1.
+        let first = apply_inner(&[vs.clone(), ps1.clone()], &draw, true, 1, |h, p, l| admit_with(&mut budget, h, p, l));
+        assert!(first.is_some());
+        assert!(any_twin(first.as_deref().unwrap()));
+        assert_eq!(capped_count(), capped_before);
+
+        // Re-binding the already-admitted twin still succeeds at cap 1.
+        let repeat = apply_inner(&[vs.clone(), ps1], &draw, true, 1, |h, p, l| admit_with(&mut budget, h, p, l));
+        assert!(repeat.is_some());
+        assert_eq!(capped_count(), capped_before);
+
+        // Second distinct twin exceeds cap 1 -> returns None (plain fallback) and counts capped.
+        let over = apply_inner(&[vs.clone(), ps2], &draw, true, 1, |h, p, l| admit_with(&mut budget, h, p, l));
+        assert!(over.is_none());
+        assert_eq!(capped_count(), capped_before + 1);
+
+        // Depth-only discard twin also respects the same budget.
+        let depth_over = apply_inner(&[vs], &draw, true, 1, |h, p, l| admit_with(&mut budget, h, p, l));
+        assert!(depth_over.is_none());
+        assert_eq!(capped_count(), capped_before + 2);
+    }
+
+    #[test]
+    fn twin_priority_sorts_strictly_after_all_primary_graphics_classes() {
+        use crate::pipeline::async_make::{GraphicsClass, graphics_priority};
+        use crate::pipeline::async_queue::DEFERRED_TIER;
+
+        let tiny_twin = twin_priority(16);
+        let huge_twin = twin_priority(10 * 1024 * 1024);
+        assert_eq!(tiny_twin >> 24, DEFERRED_TIER);
+        assert_eq!(huge_twin >> 24, DEFERRED_TIER);
+
+        for primary in [
+            graphics_priority(GraphicsClass::Lighting(0), 2 * 1024 * 1024),
+            graphics_priority(GraphicsClass::Lighting(2), 2 * 1024 * 1024),
+            graphics_priority(GraphicsClass::GBuffer, 2 * 1024 * 1024),
+            graphics_priority(GraphicsClass::Secondary, 2 * 1024 * 1024),
+        ] {
+            assert!(
+                (primary >> 24) < (tiny_twin >> 24),
+                "primary tier {} must beat twin tier {}",
+                primary >> 24,
+                tiny_twin >> 24
+            );
+        }
     }
 }
