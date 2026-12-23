@@ -8,15 +8,18 @@
 //! shared `table_store` cache-line traffic and Rust `SmallVec` cloning.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use victory_blood::table_shared::{BloodTableShared, DEFAULT_LOG2, SharedEntry};
 
 use super::table_shared::Tex;
+use crate::sharded::Sharded;
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 
-static L1_HITS: AtomicU64 = AtomicU64::new(0);
-static L1_MISSES: AtomicU64 = AtomicU64::new(0);
-static L1_PUTS: AtomicU64 = AtomicU64::new(0);
+static L1_HITS: Sharded = Sharded::new();
+static L1_MISSES: Sharded = Sharded::new();
+static L1_PUTS: Sharded = Sharded::new();
 
 #[cfg(test)]
 static CLEAR_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -137,16 +140,16 @@ pub(super) fn try_hit(table: u64, frame: u64) -> bool {
         unsafe { t.map.hit_raw(table, fg << 32, meaning_gen, frame, epochs_ptr) }
     });
     let Some((len, digest)) = hit else {
-        L1_MISSES.fetch_add(1, Ordering::Relaxed);
+        L1_MISSES.add(1);
         return false;
     };
     // Verify descriptor bytes under `table..table + len * 32` were not written since `put`.
     if super::table_cache::write_gen_for(table, u64::from(len) * 32) != digest {
         L1.with(|c| c.borrow_mut().map.invalidate(table));
-        L1_MISSES.fetch_add(1, Ordering::Relaxed);
+        L1_MISSES.add(1);
         return false;
     }
-    L1_HITS.fetch_add(1, Ordering::Relaxed);
+    L1_HITS.add(1);
     true
 }
 
@@ -187,7 +190,7 @@ pub(super) fn put(table: u64, fill_gen: u64, meaning_gen: u64, frame: u64, len: 
         t.sync_clear();
         t.map.put(e);
     });
-    L1_PUTS.fetch_add(1, Ordering::Relaxed);
+    L1_PUTS.add(1);
 }
 
 /// Invalidates `table` in this thread's L1 cache.
@@ -208,9 +211,9 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
         return;
     }
     let bytes = L1.with(|c| c.borrow().map.allocated_bytes() as u64);
-    out.push(("table_shared.blood_l1_hit".into(), L1_HITS.load(Ordering::Relaxed)));
-    out.push(("table_shared.blood_l1_miss".into(), L1_MISSES.load(Ordering::Relaxed)));
-    out.push(("table_shared.blood_l1_put".into(), L1_PUTS.load(Ordering::Relaxed)));
+    out.push(("table_shared.blood_l1_hit".into(), L1_HITS.get()));
+    out.push(("table_shared.blood_l1_miss".into(), L1_MISSES.get()));
+    out.push(("table_shared.blood_l1_put".into(), L1_PUTS.get()));
     out.push(("table_shared.blood_l1_bytes_per_thread".into(), bytes));
 }
 
@@ -282,12 +285,12 @@ mod tests {
         super::super::table_shared::stamp_miss(base, frame, miss);
 
         // Same-frame lookup hits L1 directly!
-        let before = L1_HITS.load(Ordering::Relaxed);
+        let before = L1_HITS.get();
         assert!(matches!(
             super::super::table_shared::lookup(base, frame),
             super::super::table_shared::Lookup::Done
         ));
-        assert!(L1_HITS.load(Ordering::Relaxed) > before, "expected Blood L1 hit");
+        assert!(L1_HITS.get() > before, "expected Blood L1 hit");
 
         // Descriptor write invalidates L1 via write_gen_for check.
         super::super::table_cache::bump_range(base, base + 32);

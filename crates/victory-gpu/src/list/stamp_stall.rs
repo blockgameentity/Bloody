@@ -40,12 +40,13 @@ pub(crate) enum Kind {
     ExecSubmit = 8,
     /// `table_cache::stamp_table_with` on a job thread (`VICTORY_TABLE_STALL_WATCH`, own limit `VICTORY_TABLE_STALL_MS`).
     JobTable = 9,
+    JobRoots = 10,
 }
 
 /// First kind that is a submit-path step (its log line says so).
 const FIRST_EXEC: u32 = Kind::ExecRecord as u32;
 
-const KINDS: [&str; 10] = [
+const KINDS: [&str; 11] = [
     "idle",
     "heap stamp",
     "heap import",
@@ -56,6 +57,7 @@ const KINDS: [&str; 10] = [
     "exec pre-submit sparse flush",
     "exec vkQueueSubmit",
     "job table stamp",
+    "job pipeline roots",
 ];
 
 #[repr(align(64))]
@@ -64,6 +66,8 @@ struct Entry {
     addr: AtomicU64,
     tid: AtomicU32,
     kind: AtomicU32,
+    phase: AtomicU32,
+    subject: AtomicU64,
     reported: AtomicU64,
 }
 
@@ -73,6 +77,8 @@ static TABLE: [Entry; SLOTS] = [const {
         addr: AtomicU64::new(0),
         tid: AtomicU32::new(0),
         kind: AtomicU32::new(0),
+        phase: AtomicU32::new(0),
+        subject: AtomicU64::new(0),
         reported: AtomicU64::new(0),
     }
 }; SLOTS];
@@ -151,13 +157,71 @@ fn table_watch_on() -> bool {
 }
 
 fn limit_of(kind: u32) -> u64 {
-    if kind == Kind::JobTable as u32 { table_threshold_ms() } else { threshold_ms() }
+    if kind >= Kind::JobTable as u32 { table_threshold_ms() } else { threshold_ms() }
 }
 
 /// [`enter`] for one table stamp of a job thread: a no-op with `VICTORY_TABLE_STALL_WATCH=0`.
 #[inline]
 pub(crate) fn enter_table(table: u64) -> Guard {
     if table_watch_on() { enter(Kind::JobTable, table) } else { Guard(None) }
+}
+
+/// Opt in to timing every pipeline bind. Keep the two clock reads off ordinary binds.
+#[inline]
+pub(super) fn enter_roots(id: usize) -> Guard {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_STALL_WATCH").is_some_and(|s| s == "1")) {
+        enter(Kind::JobRoots, id as u64)
+    } else {
+        Guard(None)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Phase {
+    Entry, List, Words, Slice, Carry, MemoAddress, BufferAddress, Lean, Texture,
+}
+
+const PHASES: [&str; 9] = [
+    "entry", "list and heap", "resolve words", "ring write", "carry",
+    "memo readdress", "buffer address", "lean stamp", "texture binding",
+];
+
+pub(super) struct TablePhase(Option<&'static Entry>);
+
+impl Drop for TablePhase {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(e) = self.0 {
+            e.phase.store(Phase::Entry as u32, Relaxed);
+            e.subject.store(0, Relaxed);
+        }
+    }
+}
+
+#[inline]
+pub(super) fn table_phase(stage: Phase, subject: u64) -> TablePhase {
+    TablePhase(annotate(Kind::JobTable, stage, subject))
+}
+
+#[inline]
+pub(super) fn root_phase(stage: Phase) {
+    let _ = annotate(Kind::JobRoots, stage, 0);
+}
+
+/// Only annotate a live watch. No clock, allocation, or registration on this path.
+#[inline]
+fn annotate(kind: Kind, phase: Phase, subject: u64) -> Option<&'static Entry> {
+    if let Some(i) = MINE.with(std::cell::Cell::get)
+        && let Some(e) = TABLE.get(i)
+        && e.kind.load(Relaxed) == kind as u32
+        && e.start_ms.load(Relaxed) != 0
+    {
+        e.subject.store(subject, Relaxed);
+        e.phase.store(phase as u32, Relaxed);
+        return Some(e);
+    }
+    None
 }
 
 fn now_ms() -> u64 {
@@ -207,6 +271,8 @@ pub(crate) fn enter(kind: Kind, addr: u64) -> Guard {
     if e.start_ms.load(Relaxed) != 0 {
         return Guard(None);
     }
+    e.phase.store(0, Relaxed);
+    e.subject.store(0, Relaxed);
     e.addr.store(addr, Relaxed);
     e.kind.store(kind as u32, Relaxed);
     e.start_ms.store(now_ms(), Relaxed);
@@ -278,10 +344,17 @@ fn watch() {
             let kind = KINDS[(kind_id as usize).min(KINDS.len() - 1)];
             let tid = e.tid.load(Relaxed);
             let mem = memory_note();
-            if kind_id == Kind::JobTable as u32 {
+            let phase = PHASES[e.phase.load(Relaxed) as usize];
+            let subject = e.subject.load(Relaxed);
+            if kind_id == Kind::JobRoots as u32 {
+                tracing::warn!(
+                    list = format_args!("{:#x}", e.addr.load(Relaxed)), phase, tid, wall_ms = now - start,
+                    thread = %thread_state(tid), memory = %mem, "a pipeline root bind has run past the stall limit"
+                );
+            } else if kind_id == Kind::JobTable as u32 {
                 // `syscall` ends in the stack pointer and user pc: with the thread's wchan, who a stuck table stamp waits on.
                 tracing::warn!(
-                    table = format_args!("{:#x}", e.addr.load(Relaxed)), tid, wall_ms = now - start,
+                    phase, subject = format_args!("{subject:#x}"), table = format_args!("{:#x}", e.addr.load(Relaxed)), tid, wall_ms = now - start,
                     thread = %thread_state(tid), "a table stamp has run past the table stall limit"
                 );
             } else if kind_id >= FIRST_EXEC {
@@ -351,6 +424,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn phases_apply_only_to_their_own_watch() {
+        let _watch = enter(Kind::JobTable, 42);
+        let entry = _watch.0.unwrap();
+        {
+            let _phase = table_phase(Phase::MemoAddress, 0x1234);
+            root_phase(Phase::Slice);
+            assert_eq!(entry.phase.load(Relaxed), Phase::MemoAddress as u32);
+            assert_eq!(entry.subject.load(Relaxed), 0x1234);
+        }
+        assert_eq!(entry.phase.load(Relaxed), Phase::Entry as u32);
+        drop(_watch);
+        let _roots = enter(Kind::JobRoots, 7);
+        root_phase(Phase::Slice);
+        assert_eq!(entry.phase.load(Relaxed), Phase::Slice as u32);
+    }
+
+    #[test]
     fn a_running_entry_is_overdue_until_its_guard_drops() {
         let _serial = crate::test_serial::lock();
         let addr = 0xABCD_0000_u64 + u64::from(tid());
@@ -404,7 +494,8 @@ mod tests {
             assert!(!overdue(0).iter().any(|(_, a)| *a == value), "{name} left its entry behind");
         }
         // Every kind has a name and the submit steps are the ones the exec log line picks out.
-        assert_eq!(KINDS.len(), Kind::JobTable as usize + 1);
+        assert_eq!(KINDS.len(), Kind::JobRoots as usize + 1);
+        assert_eq!(KINDS[Kind::JobRoots as usize], "job pipeline roots");
         assert_eq!(FIRST_EXEC, 4);
     }
 

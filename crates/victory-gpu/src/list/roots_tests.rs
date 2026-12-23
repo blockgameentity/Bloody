@@ -381,3 +381,42 @@ fn set_for_tracks_masks_cleanly_on_redundant_rebinds_and_kind_changes() {
 
     clear_list(list);
 }
+
+#[test]
+fn cached_publish_observes_cross_thread_mutation_and_reset() {
+    let _serial = crate::test_serial::lock();
+    let id = 0xead0_7700usize;
+    let list = id as crate::object::This;
+    clear_list(list);
+    set_constants_for(list, false, 0, 0, &[7]);
+    ensure_published(list, false);
+    assert!(cached(id, 0, false).is_some());
+    std::thread::spawn(move || {
+        set_constants_for(id as crate::object::This, false, 0, 0, &[8]);
+    }).join().unwrap();
+    assert!(cached(id, 0, false).is_none());
+    assert!(flush_if_dirty(list, false).is_some());
+    assert!(cached(id, 0, false).is_some());
+    std::thread::spawn(move || clear_list(id as crate::object::This)).join().unwrap();
+    assert!(cached(id, 0, false).is_none());
+}
+
+#[test]
+fn cached_publish_does_not_skip_owed_tables_at_dispatch() {
+    let _serial = crate::test_serial::lock();
+    let id = 0xead0_7710usize;
+    let list = id as crate::object::This;
+    clear_list(list);
+    set_constants_for(list, true, 0, 0, &[7]);
+    ensure_published(list, true);
+    owed::FORCE.store(1, std::sync::atomic::Ordering::Relaxed);
+    owed::set_compute_state(list, true);
+    with_list(id, |m| assert!(owed::note_set(m.get_mut(&id).unwrap(), 1, 3, true)));
+    owed::set_compute_state(list, false);
+    assert!(cached(id, 1, false).is_some());
+    assert!(cached(id, 1, true).is_none());
+    flush_if_dirty(list, true);
+    assert!(cached(id, 1, true).is_some());
+    owed::FORCE.store(0, std::sync::atomic::Ordering::Relaxed);
+    clear_list(list);
+}

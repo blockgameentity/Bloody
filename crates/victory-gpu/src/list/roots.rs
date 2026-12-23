@@ -21,6 +21,7 @@
 //!   import ranges when they still hold (`resource::root_device_address`).
 
 use super::table_cache;
+use super::stamp_stall::{self, Phase};
 
 mod last_constants;
 pub(crate) mod owed;
@@ -38,249 +39,10 @@ fn which(compute: bool) -> usize {
     usize::from(compute)
 }
 
-/// Log rate limit counted per thread (a shared counter was a contended line every recording
-/// thread wrote on every call): `true` for this thread's calls `1..=first` and its powers of two.
-#[inline]
-fn say_on_this_thread(counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>, first: u64) -> (bool, u64) {
-    let n = counter.with(|c| {
-        let n = c.get() + 1;
-        c.set(n);
-        n
-    });
-    (n <= first || n.is_power_of_two(), n)
-}
-
-#[cold]
-fn log_root_argument(slot: u32, address: u64, set: u64) {
-    tracing::info!(slot, address = format_args!("{address:#x}"), set, "a root argument");
-}
-
-fn exclude_table_if_needed(address: u64) {
-    // `tiles_requested()` is backed by a `OnceLock<bool>` (no env lookup after first call).
-    if !victory_vulkan::sparse_window::tiles_requested() {
-        return;
-    }
-    const TABLE_BYTES: u64 = 8192;
-    let pages = crate::phys::vram_tiles::host_pages(address, TABLE_BYTES);
-    thread_local! {
-        static FAST: std::cell::RefCell<[(u64, u64); 4]> =
-            const { std::cell::RefCell::new([(u64::MAX, u64::MAX); 4]) };
-        static SEEN: std::cell::RefCell<rustc_hash::FxHashSet<(u64, u64)>> = Default::default();
-    }
-    if FAST.with(|f| f.borrow().contains(&pages)) {
-        return;
-    }
-    let fresh = SEEN.with(|s| {
-        let mut s = s.borrow_mut();
-        if s.len() >= 4096 {
-            s.clear();
-        }
-        s.insert(pages)
-    });
-    FAST.with(|f| {
-        let mut a = f.borrow_mut();
-        a.rotate_right(1);
-        a[0] = pages;
-    });
-    if fresh {
-        crate::phys::vram_tiles::exclude_host_range(address, TABLE_BYTES);
-    }
-}
-
-/// Records `address` at `slot` for `list` (`is_table` only for
-/// `Set*RootDescriptorTable`), refusing a slot past the block.
-pub(crate) fn set_for(
-    list: super::This,
-    compute: bool,
-    slot: u32,
-    address: u64,
-    is_table: bool,
-) {
-    thread_local! { static SET: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
-    let (say, n) = say_on_this_thread(&SET, 12);
-    if say {
-        log_root_argument(slot, address, n);
-    }
-    let is_real_table = is_table && address >= 0x10000;
-    if is_real_table {
-        exclude_table_if_needed(address);
-    }
-    let at = slot as usize;
-    let id = list as usize;
-    let w = which(compute);
-    let table_shared = if is_real_table || compute { super::table_shared::enabled() } else { false };
-    let check_table = is_real_table && !table_shared;
-    let cur_gen = if check_table { table_cache::generation() } else { 0 };
-    let root = if address == 0 {
-        Root::None
-    } else {
-        Root::Address(address)
-    };
-    let mut deferred = false;
-    let needs_stamp = with_list(id, |lists| {
-        let entry = lists.entry(id).or_default();
-        if at < SLOTS {
-            let bit = 1u64 << at;
-            if is_real_table {
-                if entry.table_mask[w] & bit == 0 {
-                    entry.table_mask[w] |= bit;
-                }
-            } else if entry.table_mask[w] & bit != 0 {
-                entry.table_mask[w] &= !bit;
-            }
-            if address != 0 {
-                if entry.addr_mask[w] & bit == 0 {
-                    entry.addr_mask[w] |= bit;
-                }
-            } else if entry.addr_mask[w] & bit != 0 {
-                entry.addr_mask[w] &= !bit;
-            }
-            if entry.roots[w][at] != root || entry.meta.offset(w).is_none() {
-                entry.roots[w][at] = root;
-                entry.dirty[w] = true;
-            }
-            // A compute table set while the bind point binds nothing is owed, not stamped (`owed`).
-            deferred = owed::note_set(entry, w, at, is_real_table && table_shared);
-        }
-        check_table && !entry.table_cache.contains(address, cur_gen)
-    });
-    if at < SLOTS {
-        store::set_last(w, at, root);
-    }
-    if is_real_table && table_shared && !deferred {
-        owed::stamp(address);
-    }
-    if needs_stamp && table_cache::stamp_table_slots(address) {
-        with_list(id, |lists| {
-            if let Some(entry) = lists.get_mut(&id) {
-                entry.table_cache.insert(address, cur_gen);
-            }
-        });
-    }
-}
-
-/// Records `address` at `slot` (legacy/test wrapper without a list handle).
-#[allow(dead_code)]
-pub(crate) fn set(compute: bool, slot: u32, address: u64) {
-    set_for(std::ptr::null(), compute, slot, address, false);
-}
-
-/// Records inline 32-bit root constants at `(slot, offset..)` for `list`.
-pub(crate) fn set_constants_for(
-    list: super::This,
-    compute: bool,
-    slot: u32,
-    offset: u32,
-    values: &[u32],
-) {
-    let at = slot as usize;
-    if at >= SLOTS || values.is_empty() {
-        return;
-    }
-    let id = list as usize;
-    let w = which(compute);
-    let slot_u8 = slot as u8;
-    let updated: smallvec::SmallVec<[u32; 16]> = with_list(id, |lists| {
-        let entry = lists.entry(id).or_default();
-        let was_const = entry.roots[w][at] == Root::Constants;
-        if !was_const {
-            entry.roots[w][at] = Root::Constants;
-        }
-        let bit = 1u64 << at;
-        if entry.table_mask[w] & bit != 0 {
-            entry.table_mask[w] &= !bit;
-        }
-        if entry.addr_mask[w] & bit != 0 {
-            entry.addr_mask[w] &= !bit;
-        }
-        let (slot_buf, fresh) = match entry.constants[w].iter_mut().find(|(s, _)| *s == slot_u8) {
-            Some((_, buf)) => (buf, false),
-            None => {
-                entry.constants[w].push((slot_u8, ([0u32; MAX_CONSTANTS], 0)));
-                (&mut entry.constants[w].last_mut().expect("just pushed").1, true)
-            }
-        };
-        let mut changed = !was_const || entry.meta.offset(w).is_none();
-        if !was_const && !fresh {
-            slot_buf.0[..usize::from(slot_buf.1).min(MAX_CONSTANTS)].fill(0);
-            slot_buf.1 = 0;
-        }
-        let start = offset as usize;
-        for (i, &v) in values.iter().enumerate() {
-            let idx = start.saturating_add(i);
-            if idx >= MAX_CONSTANTS {
-                break;
-            }
-            if slot_buf.0[idx] != v {
-                slot_buf.0[idx] = v;
-                changed = true;
-            }
-            let new_len = slot_buf.1.max((idx + 1) as u8);
-            if new_len != slot_buf.1 {
-                slot_buf.1 = new_len;
-                changed = true;
-            }
-        }
-        if changed {
-            entry.dirty[w] = true;
-        }
-        let len = usize::from(slot_buf.1).min(MAX_CONSTANTS);
-        smallvec::SmallVec::from_slice(&slot_buf.0[..len])
-    });
-    store::set_last(w, at, Root::Constants);
-    store::set_last_constants_slice(w, slot_u8, &updated);
-}
-
-/// Invalidates cached stamped root tables for `list` (called on barriers,
-/// syncs, and copies that could modify descriptors in GPU memory).
-pub(crate) fn invalidate_tables_for(list: super::This) {
-    let id = list as usize;
-    with_list(id, |lists| {
-        if let Some(entry) = lists.get_mut(&id) {
-            entry.table_cache.invalidate();
-        }
-    });
-}
-
-/// Marks compute roots dirty and re-stamps bound compute descriptor tables on `list`
-/// after `taint::on_dispatch` demotes VRAM tiles, before the dispatch flushes its roots.
-pub(crate) fn refresh_compute_roots(list: super::This) {
-    let id = list as usize;
-    let mut tables = smallvec::SmallVec::<[u64; 8]>::new();
-    with_list(id, |lists| {
-        let Some(entry) = lists.get_mut(&id) else {
-            return;
-        };
-        entry.dirty[1] = true;
-        entry.table_cache.invalidate();
-        let mut mask = entry.table_mask[1];
-        while mask != 0 {
-            let slot = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            if let Root::Address(addr) = entry.roots[1][slot]
-                && addr >= 0x10000
-            {
-                tables.push(addr);
-            }
-        }
-    });
-    if super::table_shared::enabled() {
-        for addr in tables {
-            super::stamp_defer::ensure(addr);
-        }
-    } else {
-        let cur_gen = table_cache::generation();
-        for addr in tables {
-            if table_cache::stamp_table_slots(addr) {
-                with_list(id, |lists| {
-                    if let Some(entry) = lists.get_mut(&id) {
-                        entry.table_cache.insert(addr, cur_gen);
-                    }
-                });
-            }
-        }
-    }
-}
+mod set;
+pub(crate) use set::{invalidate_tables_for, refresh_compute_roots, set_constants_for, set_for};
+#[allow(unused_imports)]
+pub(crate) use set::set;
 
 /// Clears all root arguments for `list` (called on `Reset`).
 pub(crate) fn clear_list(list: super::This) {
@@ -288,7 +50,6 @@ pub(crate) fn clear_list(list: super::This) {
     with_list(id, |lists| {
         lists.remove(&id);
     });
-    carry::forget(id);
     crate::indirect_audit::clear_compute_list(id);
 }
 
@@ -316,6 +77,7 @@ pub(super) fn set_root_signature(list: super::This, compute: bool, sig: super::T
 }
 
 /// Clears the graphics or compute root arguments for `list` (root-sig change).
+#[cfg(test)]
 pub(crate) fn clear_kind(list: super::This, compute: bool) {
     let id = list as usize;
     let w = which(compute);
@@ -426,9 +188,6 @@ pub(crate) fn parameters_into(
     });
 }
 
-/// Stamps one 32-byte descriptor slot (see `table_cache::stamp_table_slots`).
-pub(crate) use super::stamp::stamp_slot;
-
 pub(crate) fn publish() -> u32 {
     let roots = store::last(0);
     let consts = store::last_constants(0, &roots);
@@ -452,6 +211,27 @@ pub(crate) fn flush_if_dirty(list: super::This, compute: bool) -> Option<u32> {
 pub(crate) mod stamp_trace;
 mod scratch_audit;
 
+// One recording thread at a time owns a given list. Cache only the small shared metadata,
+// never a pointer into the movable shard map. Other recording threads can invalidate it.
+thread_local! {
+    static LAST_LIST: std::cell::RefCell<Option<(usize, Arc<ListMeta>)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[inline]
+fn cached(id: usize, w: usize, pay: bool) -> Option<(u32, u64)> {
+    use std::sync::atomic::Ordering::Acquire;
+    LAST_LIST.with(|last| {
+        let last = last.borrow();
+        let (key, meta) = last.as_ref()?;
+        if *key != id || !meta.clean[w].load(Acquire)
+            || (pay && w == 1 && meta.owes_tables.load(Acquire))
+        {
+            return None;
+        }
+        Some((meta.offset(w)?, meta.heap_dev(w)))
+    })
+}
+
 /// `pay`: a dispatch is about to read the roots, so the compute tables owed to it are stamped now
 /// (`owed`); a pipeline bind's publish passes `false`: the tables it still names are about to be set again.
 ///
@@ -460,6 +240,16 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
     super::heap_roots::flush_urgent();
     let id = list as usize;
     let w = which(compute);
+    if let Some((offset, heap)) = cached(id, w, pay)
+        && !super::heap_roots::needs_publish(heap)
+    {
+        super::ei_phase::mark(super::ei_phase::Phase::FlushLists);
+        return (None, Some(offset));
+    }
+    flush_slow(id, compute, w, pay)
+}
+
+fn flush_slow(id: usize, compute: bool, w: usize, pay: bool) -> (Option<u32>, Option<u32>) {
     enum Action {
         Clean(u64, Option<u32>),
         Publish {
@@ -475,6 +265,7 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
     // Written only when `has_roots` is true (`needs_full_roots || sync_last`), avoiding both
     // the 1 KiB `Box::new` heap allocation (`mi_page_malloc_zero`) and untouched stack writes.
     let mut roots_buf = std::mem::MaybeUninit::<[Root; SLOTS]>::uninit();
+    if !pay { stamp_stall::root_phase(Phase::List); }
     let action = with_list(id, |lists| {
         let Some(entry) = lists.get_mut(&id) else {
             return Action::Clean(0, None);
@@ -557,7 +348,7 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
                 &consts,
                 table_mask,
                 Some(heap_word),
-                meta.as_deref(),
+                meta,
             );
             (Some(at), Some(at))
         }
@@ -576,7 +367,7 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
                 &consts,
                 table_mask,
                 None,
-                Some(&meta),
+                Some(meta),
             );
             (Some(at), Some(at))
         }
@@ -588,6 +379,7 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
 /// topology rebinds, which always emit `BindDescriptorSets` after `BindPipeline`).
 pub(crate) fn ensure_published(list: super::This, compute: bool) -> u32 {
     // Pipeline setup can still carry the previous shader’s tables. Trace only at dispatch.
+    let _watch = stamp_stall::enter_roots(list as usize);
     let (published, cached) = flush_inner(list, compute, false);
     published.or(cached).unwrap_or_else(|| offset_for(list, compute))
 }
@@ -609,7 +401,7 @@ pub(crate) fn publish_for(list: super::This, compute: bool) -> u32 {
         None => (smallvec::SmallVec::new(), [Root::None; SLOTS], ConstantSnapshot::new(), 0, None),
     });
     store::set_last_all(w, &roots);
-    write_and_record(id, w, compute, &addrs, Some(&roots), &consts, table_mask, None, meta.as_deref())
+    write_and_record(id, w, compute, &addrs, Some(&roots), &consts, table_mask, None, meta)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -622,8 +414,9 @@ fn write_and_record(
     consts: &ConstantSnapshot,
     table_mask: u64,
     precomputed_heap: Option<Option<(u32, u64)>>,
-    meta: Option<&ListMeta>,
+    meta: Option<Arc<ListMeta>>,
 ) -> u32 {
+    stamp_stall::root_phase(Phase::Words);
     let (words, heap_dev) = device_words_addrs(addrs, roots, consts, precomputed_heap);
     super::ei_phase::mark(super::ei_phase::Phase::FlushWords);
     #[cfg(test)]
@@ -639,6 +432,7 @@ fn write_and_record(
         let uncached = words::device_words_uncached(check_roots, consts, precomputed_heap).0.to_vec();
         tests::WRITTEN.with(|w| w.borrow_mut().push((compute, words.to_vec(), uncached)));
     }
+    stamp_stall::root_phase(Phase::Slice);
     let at = if compute {
         let at = victory_vulkan::pipeline::write_compute_parameters(&words);
         COMPUTE_OFFSET.store(at, std::sync::atomic::Ordering::Relaxed);
@@ -655,10 +449,13 @@ fn write_and_record(
         publish_graphics_addrs(addrs, &words)
     };
     super::ei_phase::mark(super::ei_phase::Phase::FlushSlice);
+    stamp_stall::root_phase(Phase::Carry);
     if let Some(meta) = meta {
-        carry::note_cached(id, at, meta);
+        carry::note_cached(at, &meta);
         meta.set_offset(w, at);
         meta.set_heap_dev(w, heap_dev);
+        meta.clean[w].store(true, std::sync::atomic::Ordering::Release);
+        LAST_LIST.with(|last| *last.borrow_mut() = Some((id, meta)));
     } else {
         carry::note(id, at);
         with_list(id, |lists| {

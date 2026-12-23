@@ -92,21 +92,24 @@ pub(crate) enum Root {
 }
 
 /// Per-list published slice metadata shared by `Arc` so `write_and_record` can update
-/// `offsets`/`heap_dev` and skip redundant `carry::note` locks without re-locking `SHARD`.
+/// `offsets`, `heap_dev` and slice history without re-locking `SHARD`.
 pub(super) struct ListMeta {
     /// `0` = `None`, `offset + 1` = `Some(offset)` (lossless for all `u32` values).
     offsets: [AtomicU64; 2],
+    pub(super) clean: [std::sync::atomic::AtomicBool; 2],
+    pub(super) owes_tables: std::sync::atomic::AtomicBool,
     heap_dev: [AtomicU64; 2],
-    /// Packed `(lap << 24) | slice_idx` of the last slice recorded in `carry` (`u64::MAX` = none).
-    last_carry: AtomicU64,
+    pub(super) history: super::carry::History,
 }
 
 impl ListMeta {
     pub(super) fn new() -> Self {
         Self {
             offsets: [AtomicU64::new(0), AtomicU64::new(0)],
+            clean: [const { std::sync::atomic::AtomicBool::new(false) }; 2],
+            owes_tables: std::sync::atomic::AtomicBool::new(false),
             heap_dev: [AtomicU64::new(0), AtomicU64::new(0)],
-            last_carry: AtomicU64::new(u64::MAX),
+            history: super::carry::History::new(),
         }
     }
 
@@ -123,6 +126,7 @@ impl ListMeta {
 
     #[inline]
     pub(super) fn clear_offset(&self, w: usize) {
+        self.clean[w].store(false, Ordering::Release);
         self.offsets[w].store(0, Ordering::Relaxed);
     }
 
@@ -134,16 +138,6 @@ impl ListMeta {
     #[inline]
     pub(super) fn set_heap_dev(&self, w: usize, dev: u64) {
         self.heap_dev[w].store(dev, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub(super) fn last_carry(&self) -> u64 {
-        self.last_carry.load(Ordering::Relaxed)
-    }
-
-    #[inline]
-    pub(super) fn set_last_carry(&self, packed: u64) {
-        self.last_carry.store(packed, Ordering::Relaxed);
     }
 }
 
@@ -164,6 +158,15 @@ pub(super) struct ListRoots {
     pub(super) compute_dead: bool,
     /// Compute slots whose table was set while the bind point was dead and not stamped yet.
     pub(super) owed: u64,
+}
+
+impl Drop for ListRoots {
+    fn drop(&mut self) {
+        // A thread may retain the metadata after Reset or Release, even at a recycled id.
+        for clean in &self.meta.clean {
+            clean.store(false, Ordering::Release);
+        }
+    }
 }
 
 impl Default for ListRoots {

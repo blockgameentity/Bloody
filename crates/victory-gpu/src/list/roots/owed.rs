@@ -107,14 +107,16 @@ pub(super) fn note_set(entry: &mut ListRoots, w: usize, at: usize, table: bool) 
         if entry.owed & bit != 0 {
             bump(1);
         }
+        entry.meta.owes_tables.store(true, std::sync::atomic::Ordering::Release);
         entry.owed |= bit;
         bump(0);
         true
     } else {
         if entry.owed & bit != 0 {
             bump(1);
+            entry.owed &= !bit;
+            entry.meta.owes_tables.store(entry.owed != 0, std::sync::atomic::Ordering::Release);
         }
-        entry.owed &= !bit;
         false
     }
 }
@@ -133,6 +135,7 @@ pub(super) fn take_due(entry: &mut ListRoots, due: &mut smallvec::SmallVec<[u64;
     }
     let mut mask = entry.owed & entry.table_mask[1];
     entry.owed = 0;
+    entry.meta.owes_tables.store(false, std::sync::atomic::Ordering::Release);
     while mask != 0 {
         let slot = mask.trailing_zeros() as usize;
         mask &= mask - 1;
@@ -167,6 +170,7 @@ pub(super) fn forget(entry: &mut ListRoots, w: usize) {
     if w == 1 {
         FORGOTTEN.fetch_add(u64::from(entry.owed.count_ones()), Relaxed);
         entry.owed = 0;
+        entry.meta.owes_tables.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 

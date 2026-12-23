@@ -122,7 +122,7 @@ fn bench_root_pieces() {
     run("carry::note", |a, k| carry::note(0x7000 + ((a & 63) / 8) as usize * 16, (k % 64) as u32 * 1024));
     super::super::heap_roots::test_published(0);
     for i in 0..5 {
-        carry::forget(0x7000 + i * 16);
+        clear_list((0x7000 + i * 16) as super::super::This);
     }
     retire_imports(base, base + (64 << 20));
     drop(mem);

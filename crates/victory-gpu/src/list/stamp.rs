@@ -9,8 +9,6 @@
 //! (render target read as data) is never deferred: a stand-in there froze the
 //! GPU (`hr-rf6`).
 
-use parking_lot::Mutex;
-
 use victory_vulkan::view_shape::{self, Fallback, ImageKind, ViewShape};
 
 use super::stamp_cas;
@@ -62,7 +60,7 @@ pub(crate) fn seal(slot: u64) {
     unsafe { ((slot + 28) as *mut u32).write_unaligned(seal_for(slot)) };
 }
 
-/// What [`stamp_slot`] left in a slot.
+/// What [`stamp_slot_with`] left in a slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Stamp {
     /// Not a view, or one with no usable address.
@@ -243,6 +241,7 @@ fn array_shape(
 }
 
 /// Stamps one 32-byte descriptor slot (see `roots::stamp_table_slots`).
+#[cfg(test)]
 pub(crate) fn stamp_slot(slot_addr: u64) -> Stamp {
     stamp_slot_with(slot_addr, None)
 }
@@ -268,6 +267,7 @@ pub(super) fn stamp_heap(slot: u64, words: [u32; 3], index: usize) -> Stamp {
 
 fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usize>) -> Stamp {
     use crate::descriptor::View;
+    use super::stamp_stall::{table_phase, Phase};
     crate::counters::stamp_called();
     let words = match expected {
         Some(exp) if exp[0] == 0x4549_5676 => exp,
@@ -299,8 +299,11 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
         return stamp;
     }
     // A constant view the memo has not seen: the lean path (`stamp_cbv`), or the whole stamp below.
-    if is_lean_kind && let Some(stamp) = super::stamp_cbv::stamp(slot_addr, words, heap) {
-        return stamp;
+    if is_lean_kind {
+        let _phase = table_phase(Phase::Lean, slot_addr);
+        if let Some(stamp) = super::stamp_cbv::stamp(slot_addr, words, heap) {
+            return stamp;
+        }
     }
     struct InvalidateScan;
     impl Drop for InvalidateScan {
@@ -358,6 +361,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
     let since = super::stamp_index::epoch();
     let dev_addr = match target_host {
         Some(buf) if buf >= 0x10000 => {
+            let _phase = table_phase(Phase::BufferAddress, buf);
             if matches!(view, View::Unordered(..) | View::Placed(true, ..)) {
                 crate::phys::vram_tiles_wait::note_view(buf, u64::from(byte_size).max(1));
                 crate::phys::vram_tiles::written::note_range(buf, u64::from(byte_size).max(1));
@@ -388,6 +392,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
     let mut retry_binding = false;
     let mut placed_owner = None;
     let mut texbuf_width = 0u32;
+    let phase = table_phase(Phase::Texture, slot_addr);
     let tex_slot = match view {
         View::Shader(res, srv_desc) if res != 0 && target_host.is_none() => {
             let view_dxgi = srv_desc.map_or(0, |d| d[0]);
@@ -481,6 +486,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
         }
         _ => 0,
     };
+    drop(phase);
     if texbuf_width != 0 && dev_addr == 0 {
         byte_size = texbuf_width;
     }

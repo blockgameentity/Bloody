@@ -198,6 +198,7 @@ fn decode(h: &StampHot, c: &StampCold) -> Memo {
     }
 }
 
+#[cfg(test)]
 pub(super) fn clear() {
     BLOOD_MEMO.with(|m| *m.borrow_mut() = None);
     super::prefetch::clear_handoff();
@@ -405,7 +406,12 @@ fn build_scan_ctx(table_host: u64, n_slots: usize, recording: bool) -> ScanCtx {
     if overlaps && super::super::heap_transient::enabled() {
         cfg |= CFG_TRANS_ON;
     }
+    // Take the retire epoch before sampling any address proof.
+    let since = super::super::stamp_index::epoch();
+    let (tile_gen, tile_mirrors) = address::Tile::begin().map_or((u64::MAX, 0), |t| t.parts());
     let params = ScanParams {
+        tile_gen,
+        tile_mirrors,
         cur_gens: super::gens_now(),
         cur_frame: crate::frame::current(),
         win_base,
@@ -417,7 +423,6 @@ fn build_scan_ctx(table_host: u64, n_slots: usize, recording: bool) -> ScanCtx {
         cfg_flags: cfg,
         pad: 0,
     };
-    let since = super::super::stamp_index::epoch();
     let (tb_ptr, tb_len) = if overlaps {
         (super::super::heap_transient::bits_ptr(), super::super::heap_transient::BITS_WORDS)
     } else {
@@ -436,7 +441,9 @@ fn build_scan_ctx(table_host: u64, n_slots: usize, recording: bool) -> ScanCtx {
 
 #[inline]
 fn scan_raced(ctx: &ScanCtx) -> bool {
-    super::super::stamp_index::epoch() != ctx.since
+    (ctx.params.tile_gen != u64::MAX
+        && !address::Tile::from_parts(ctx.params.tile_gen, ctx.params.tile_mirrors).current())
+        || super::super::stamp_index::epoch() != ctx.since
         || super::super::heap_transient::epoch() != ctx.trans_epoch
         || super::super::heap_roots::heap_bounds() != ctx.heap_bounds
 }
@@ -449,6 +456,7 @@ fn scan_raced(ctx: &ScanCtx) -> bool {
 /// # Safety
 /// `table_host..table_host + n_slots * 32` must be readable and 4-byte aligned.
 #[inline]
+#[cfg(test)]
 pub(in crate::list) unsafe fn scan_table(
     table_host: u64,
     n_slots: usize,

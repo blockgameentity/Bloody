@@ -130,6 +130,18 @@ pub(super) fn take_handoff(key: [u32; 2], use_blood: bool) -> Option<(usize, usi
 /// Removes any prefetched entry for `packed` after an insert or in-place update.
 #[inline]
 pub(super) fn invalidate_handoff_key(packed: u64) {
+    invalidate_matching(|h, i| h.keys[i] == packed);
+}
+
+/// Both ways may move. Blood stores IS_BLOOD instead of a set number.
+#[inline]
+pub(super) fn invalidate_rust_set(s: usize) {
+    debug_assert!(s < IS_BLOOD as usize);
+    invalidate_matching(|h, i| h.meta[i].set_or_flag == s as u32);
+}
+
+#[inline]
+fn invalidate_matching(matches: impl Fn(&PrefetchHandoff, usize) -> bool) {
     let valid = HANDOFF_VALID.with(Cell::get);
     if valid == 0 {
         return;
@@ -140,7 +152,7 @@ pub(super) fn invalidate_handoff_key(packed: u64) {
         let mut rem = valid;
         while rem != 0 {
             let i = rem.trailing_zeros() as usize;
-            if h.keys[i] == packed {
+            if matches(&h, i) {
                 next &= !(1u8 << i);
             }
             rem &= rem - 1;
@@ -295,6 +307,24 @@ mod tests {
 
     fn sample_memo(w1: u32, w2: u32, word6: u32) -> Memo {
         Memo { words: [w1, w2], word6, size: 64, dev: 0x1000, has_target: true, ..EMPTY }
+    }
+
+    #[test]
+    fn rust_insert_invalidates_both_ways_only_in_the_changed_set() {
+        let _serial = crate::test_serial::lock();
+        super::super::blood::TEST_ON.with(|t| t.set(Some(false)));
+        super::super::clear();
+        for (key, set, way, blood) in [(1, 0, 0, false), (2, 0, 1, false), (3, 1, 0, false), (4, 0, 0, true)] {
+            let m = sample_memo(key, 1, 7);
+            push_handoff(pack_key(m.words), set, way, blood, m);
+        }
+        super::super::l1_put(0, sample_memo(5, 1, 7));
+        assert!(take_handoff([1, 1], false).is_none());
+        assert!(take_handoff([2, 1], false).is_none());
+        assert!(take_handoff([3, 1], false).is_some());
+        assert!(take_handoff([4, 1], true).is_some());
+        super::super::blood::TEST_ON.with(|t| t.set(None));
+        super::super::clear();
     }
 
     #[test]

@@ -5,23 +5,66 @@
 //! for on the timeline that actually runs it before the ring reuses a slice.
 
 use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
-
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Release, Relaxed}};
 use victory_vulkan::pipeline::PARAMETERS_SLICE_BYTES;
 
-#[repr(align(64))]
-struct SliceShard(Mutex<Option<FxHashMap<usize, Vec<(u32, u64)>>>>);
+use super::store::{ListMeta, with_list};
 
-impl SliceShard {
-    const fn new() -> Self {
-        Self(Mutex::new(None))
-    }
+// The recording thread appends. Submission reads only after Close, using a clone
+// of the metadata so even a concurrent Reset cannot invalidate the storage.
+// Keep short lists entirely in the existing metadata allocation. Longer lists
+// overflow to their own vector, never a shard shared by other recording jobs.
+const INLINE: usize = 32;
+
+pub(super) struct History {
+    len: AtomicUsize,
+    prefix: [AtomicU64; INLINE],
+    overflow: Mutex<Vec<(u32, u64)>>,
 }
 
-/// By list, in the root store's shards (one map behind one mutex was a lock every recording
-/// thread took on every publish).
-static SLICES: [SliceShard; super::store::SHARDS] =
-    [const { SliceShard::new() }; super::store::SHARDS];
+impl History {
+    pub(super) fn new() -> Self {
+        Self {
+            len: AtomicUsize::new(0),
+            prefix: [const { AtomicU64::new(0) }; INLINE],
+            overflow: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn push(&self, at: (u32, u64)) {
+        let n = self.len.load(Relaxed);
+        if n <= INLINE && let Some(p) = pack(at) {
+            if n != 0 && self.prefix[n - 1].load(Relaxed) == p {
+                return;
+            }
+            if n < INLINE {
+                self.prefix[n].store(p, Relaxed);
+                self.len.store(n + 1, Release);
+                return;
+            }
+        }
+        // Stay on the overflow path even for a non-packable lap before the prefix fills.
+        let mut tail = self.overflow.lock();
+        if tail.last() != Some(&at) {
+            tail.push(at);
+        }
+        if n <= INLINE {
+            self.len.store(INLINE + 1 + n, Release);
+        }
+    }
+
+    fn extend(&self, out: &mut Vec<(u32, u64)>) {
+        let n = self.len.load(Acquire);
+        let prefix = if n > INLINE { n - INLINE - 1 } else { n };
+        out.extend(self.prefix[..prefix].iter().map(|slot| {
+            let p = slot.load(Relaxed);
+            ((p & 0xff_ffff) as u32, p >> 24)
+        }));
+        if n > INLINE {
+            out.extend_from_slice(&self.overflow.lock());
+        }
+    }
+}
 
 /// `(slice index, lap)` of the slice at ring byte offset `offset`, as written now.
 pub(crate) fn slice_at(offset: u32) -> (u32, u64) {
@@ -40,50 +83,24 @@ fn pack(at: (u32, u64)) -> Option<u64> {
     }
 }
 
-fn note_inner(list: usize, at: (u32, u64)) {
-    let mut m = SLICES[super::store::shard_of(list)].0.lock();
-    let v = m.get_or_insert_with(FxHashMap::default).entry(list).or_default();
-    // A republish of the same words lands on the same slice (the offset cache).
-    if v.last() != Some(&at) {
-        v.push(at);
-    }
-}
-
-/// `list` wrote the slice at `offset`.
+/// Mesh fallback or a publish without a pre-existing list entry.
 pub(crate) fn note(list: usize, offset: u32) {
-    note_inner(list, slice_at(offset));
+    let meta = with_list(list, |m| m.entry(list).or_default().meta.clone());
+    note_cached(offset, &meta);
 }
 
-/// [`note`] skipping the shard lock when `meta` already recorded this exact `(slice, lap)` last.
-pub(super) fn note_cached(list: usize, offset: u32, meta: &super::store::ListMeta) {
-    let at = slice_at(offset);
-    let packed = pack(at);
-    if let Some(p) = packed
-        && meta.last_carry() == p
-    {
-        return;
-    }
-    note_inner(list, at);
-    if let Some(p) = packed {
-        meta.set_last_carry(p);
-    }
+#[inline]
+pub(super) fn note_cached(offset: u32, meta: &ListMeta) {
+    meta.history.push(slice_at(offset));
 }
 
-/// `list` was reset: its slices go with its recording.
-pub(crate) fn forget(list: usize) {
-    if let Some(m) = SLICES[super::store::shard_of(list)].0.lock().as_mut() {
-        m.remove(&list);
-    }
-}
-
-/// Every slice `lists` wrote since their resets (a list executed twice is
-/// carried twice).
+/// Every slice since Reset. A list executed twice is carried twice.
 pub(crate) fn of(lists: &[crate::object::This]) -> Vec<(u32, u64)> {
     let mut out = Vec::new();
-    for l in lists {
-        let id = *l as usize;
-        if let Some(v) = SLICES[super::store::shard_of(id)].0.lock().as_ref().and_then(|m| m.get(&id)) {
-            out.extend_from_slice(v);
+    for &list in lists {
+        let id = list as usize;
+        if let Some(meta) = with_list(id, |m| m.get(&id).map(|e| e.meta.clone())) {
+            meta.history.extend(&mut out);
         }
     }
     out
@@ -95,17 +112,35 @@ mod tests {
 
     #[test]
     fn note_cached_matches_note_across_repeats_and_switches() {
-        let list = 0xDEAD_BEEF_0042usize;
-        let meta = super::super::store::ListMeta::new();
+        let _serial = crate::test_serial::lock();
+        let id = 0xDEAD_BEEF_0042usize;
+        let list = id as crate::object::This;
+        let meta = with_list(id, |m| m.entry(id).or_default().meta.clone());
         let step = PARAMETERS_SLICE_BYTES as u32;
-        forget(list);
-        note_cached(list, 0, &meta);
-        note_cached(list, 0, &meta);
-        note_cached(list, step, &meta);
-        note_cached(list, step, &meta);
-        note_cached(list, 0, &meta);
-        let got = of(&[list as crate::object::This]);
-        assert_eq!(got, vec![slice_at(0), slice_at(step), slice_at(0)]);
-        forget(list);
+        for at in [0, 0, step, step, 0] {
+            note_cached(at, &meta);
+        }
+        assert_eq!(of(&[list]), vec![slice_at(0), slice_at(step), slice_at(0)]);
+        note(id, step);
+        assert_eq!(of(&[list, list]).len(), 8);
+        super::super::clear_list(list);
+        assert!(of(&[list]).is_empty());
+    }
+
+    #[test]
+    fn overflow_preserves_order_and_wide_laps() {
+        for before in [0, 7, INLINE, INLINE + 1] {
+            let history = History::new();
+            let mut expected = Vec::new();
+            for i in 0..(INLINE + 5) {
+                let at = (i as u32, if i == before { 1 << 40 } else { 42 });
+                history.push(at);
+                history.push(at);
+                expected.push(at);
+            }
+            let mut got = Vec::new();
+            history.extend(&mut got);
+            assert_eq!(got, expected);
+        }
     }
 }
