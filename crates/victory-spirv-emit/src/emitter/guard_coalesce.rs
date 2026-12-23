@@ -1261,8 +1261,15 @@ fn propagate_copies(words: &[u32], alias: &HashMap<u32, u32>) -> Vec<u32> {
         let len = (words[at] >> 16) as usize;
         let op = words[at] & 0xffff;
         let ops = &words[at + 1..at + len];
-        // Drop the redundant OpCopyObject definitions we inserted for aliased ids.
+        // Drop the redundant OpCopyObject definitions we inserted for aliased ids,
+        // and any OpName/OpDecorate* targeting those removed ids.
         if op == OP_COPY_OBJECT && ops.len() == 3 && alias.contains_key(&ops[1]) {
+            at += len;
+            continue;
+        }
+        if matches!(op, OP_NAME | OP_DECORATE | OP_DECORATE_ID | OP_DECORATE_STRING)
+            && ops.first().is_some_and(|id| alias.contains_key(id))
+        {
             at += len;
             continue;
         }
