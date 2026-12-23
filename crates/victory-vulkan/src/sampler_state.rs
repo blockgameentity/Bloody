@@ -130,7 +130,7 @@ pub fn default_info(compare: bool, caps: Caps) -> vk::SamplerCreateInfo<'static>
 }
 
 // Comparison samplers require weighted averaging. Unsupported devices keep that default too.
-fn reduction_mode(w: [u32; 4], compare: bool, caps: Caps) -> Option<vk::SamplerReductionMode> {
+pub fn reduction_mode(w: [u32; 4], compare: bool, caps: Caps) -> Option<vk::SamplerReductionMode> {
     if compare || !caps.filter_minmax {
         return None;
     }

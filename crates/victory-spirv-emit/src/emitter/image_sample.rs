@@ -158,7 +158,7 @@ impl<'a> Emitter<'a> {
         // 1. `_o`: 1 dword packed signed 6-bit offsets (never `a16`-packed).
         //    Advance past it so `(u, v[, w])` are read from the right VGPRs.
         if mods.offset {
-            if gather || (mods.compare && !super::sampler_pick::sampler_state_on()) {
+            if gather || (mods.compare && (heap || !super::sampler_pick::sampler_state_on())) {
                 gather_offset = self.image_addr_word(b, inst, addr, cursor);
             }
             cursor += 1;
@@ -179,25 +179,31 @@ impl<'a> Emitter<'a> {
         //    (`victory-vulkan/src/image/view.rs`), so without `VICTORY_SAMPLER_STATE`
         //    the value is skipped and the depth is returned as a plain sample. With
         //    it, the S# picks a comparison sampler and `OpImageSampleDref*` runs.
-        let want_dref = mods.compare && !mods.gather && super::sampler_pick::sampler_state_on();
+        let want_dref = mods.compare && !mods.gather && !heap && super::sampler_pick::sampler_state_on();
         // No comparison sampler: the comparison and the filter are made here (`pcf`), over a
         // gather of the footprint, for the base-level `_c` forms.
+        let valid_sampler_sgpr = matches!(*sampler, Some(Operand::Scalar { code, .. }) if code < 100);
         let pcf = mods.compare
             && !mods.gather
             && !want_dref
-            && !heap
             && !mods.derivs
             && !mods.lod
             && super::pcf::on()
             && super::gather::fits(img_dim)
-            && matches!(*sampler, Some(Operand::Scalar { .. }));
+            && valid_sampler_sgpr;
+        let heap_compare_sample = heap
+            && mods.compare
+            && !mods.gather
+            && !pcf
+            && valid_sampler_sgpr
+            && (super::pcf::on() || super::sampler_pick::sampler_state_on());
         let dref = if want_dref {
             let v = self.image_addr_f32(b, inst, addr, cursor);
             cursor += 1;
             Some(v)
         } else {
             if mods.compare {
-                if gather || pcf {
+                if gather || pcf || heap_compare_sample {
                     gather_dref = Some(self.image_addr_f32(b, inst, addr, cursor));
                 }
                 cursor += 1;
@@ -336,7 +342,23 @@ impl<'a> Emitter<'a> {
         self.pcf_arm(split);
         let texel = if heap {
             let sampled = self.heap_sampled(b, img_dim, hslot)?;
-            self.emit_sample_with(b, sampled, coordinate, lod, None)
+            if let Some(g) = self.pending_gather.take() {
+                let image_ty = self.types.sampled_binding(img_dim, false).image;
+                self.gather_with(b, image_ty, sampled, img_dim, coordinate, g)
+            } else {
+                let raw = self.emit_sample_with(b, sampled, coordinate, lod, None);
+                if heap_compare_sample && let Some(dref) = gather_dref {
+                    let func = self.gather_compare_func(b, inst, *sampler);
+                    let x = b.composite_extract(self.types.f32_, raw, 0);
+                    let pass = self.compare_by_func(b, dref, x, func);
+                    let one = b.constant_f32(1.0);
+                    let zero = b.constant_f32(0.0);
+                    let v = b.select(self.types.f32_, pass, one, zero);
+                    b.composite_construct(self.types.f32_4, &[v, v, v, v])
+                } else {
+                    raw
+                }
+            }
         } else if slot.is_some() {
             // The alias branch checked the slot and dimension. A depth
             // comparison still has to select the correct sampler below.

@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{Inst, Value};
-use victory_shader::sampler_state::{BUCKET_BITS, COMPARE_HALF, HashOps, hash_with};
+use victory_shader::sampler_state::{BUCKET_BITS, COMPARE_FUNC, COMPARE_HALF, HashOps, KEEP, hash_with};
 use victory_spirv::Id;
 use victory_spirv::builder::Builder;
 use victory_spirv::enums::StorageClass;
@@ -163,7 +163,7 @@ impl Emitter<'_> {
         let ty = self.types.i32_;
         let mut words = [Id(0); 4];
         for (k, word) in words.iter_mut().enumerate() {
-            *word = self.bits_of(b, inst, Operand::Scalar { code: code + k as u8, dwords: 1 });
+            *word = self.bits_of(b, inst, Operand::Scalar { code: code.wrapping_add(k as u8), dwords: 1 });
         }
         let mut index = fallback;
         for w in choices {
@@ -247,10 +247,10 @@ impl Emitter<'_> {
     /// (`| COMPARE_HALF` for a comparison sample).
     fn runtime_hash(&mut self, b: &mut Builder, inst: &Inst, code: u8, compare: bool) -> Id {
         let ty = self.types.i32_;
-        let keep = [0x6000_0FFFu32 | if compare { 0x7000 } else { 0 }, 0x00FF_FFFF, 0x0CF0_3FFF, 0xC000_0000];
+        let keep = [KEEP[0] | if compare { COMPARE_FUNC } else { 0 }, KEEP[1], KEEP[2], KEEP[3]];
         let mut words = [Id(0); 4];
         for (k, word) in words.iter_mut().enumerate() {
-            let raw = self.bits_of(b, inst, Operand::Scalar { code: code + k as u8, dwords: 1 });
+            let raw = self.bits_of(b, inst, Operand::Scalar { code: code.wrapping_add(k as u8), dwords: 1 });
             let mask = b.constant_i32(keep[k] as i32);
             *word = b.bitwise_and(ty, raw, mask);
         }

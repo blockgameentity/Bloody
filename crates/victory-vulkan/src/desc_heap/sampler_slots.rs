@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use victory_shader::emit::{SAMPLER_FIRST_HASHED, SAMPLER_HASHED_SLOTS};
 use victory_shader::sampler_state::{canonical, dense_index, index};
 
-use crate::sampler_state::{Caps, create_info};
+use crate::sampler_state::{Caps, create_info, reduction_mode};
 
 static CAPS: std::sync::OnceLock<Caps> = std::sync::OnceLock::new();
 static LITERAL: parking_lot::Mutex<Option<HashMap<u32, [u32; 4]>>> = parking_lot::Mutex::new(None);
@@ -44,7 +44,12 @@ pub fn hashed_slot(bucket: u32) -> u32 {
 }
 
 fn write(slot: u32, w: [u32; 4], caps: Caps) -> bool {
-    let info: vk::SamplerCreateInfo<'static> = create_info(w, false, caps);
+    let mut info: vk::SamplerCreateInfo<'static> = create_info(w, false, caps);
+    let mut reduction = vk::SamplerReductionModeCreateInfo::default();
+    if let Some(mode) = reduction_mode(w, false, caps) {
+        reduction.reduction_mode = mode;
+        info.p_next = std::ptr::from_ref(&reduction).cast();
+    }
     super::with(|m| match m.write_sampler(slot, &info) {
         Ok(()) => true,
         Err(e) => {

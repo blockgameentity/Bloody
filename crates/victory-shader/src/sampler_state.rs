@@ -13,7 +13,7 @@
 //! | 0 | 15 | `FORCE_UNNORMALIZED` |
 //! | 0 | 29-30 | `FILTER_MODE` (0 weighted average, 1 minimum, 2 maximum) |
 //! | 1 | 0-11, 12-23 | `MIN_LOD`, `MAX_LOD` (unsigned 4.8 fixed point) |
-//! | 2 | 0-13 | `LOD_BIAS` (signed 5.8 fixed point) |
+//! | 2 | 0-13 | `LOD_BIAS` (signed 6.8 fixed point) |
 //! | 2 | 20-21, 22-23, 24-25, 26-27 | `XY_MAG_FILTER`, `XY_MIN_FILTER`, `Z_FILTER` (0 point, 1 bilinear, 2 aniso point, 3 aniso bilinear), `MIP_FILTER` (0 none, 1 point, 2 linear) |
 //! | 3 | 30-31 | `BORDER_COLOR_TYPE` (0 transparent black, 1 opaque black, 2 opaque white, 3 custom table entry) |
 //!
@@ -35,9 +35,9 @@ pub const COMPARE_HALF: u32 = 1 << (BUCKET_BITS + 1);
 /// The bits of each word that change a sampler (the rest never matter to a
 /// host sampler: anisotropy threshold/bias, truncation, degamma, border
 /// table index, perf hints, secondary LOD bias, ...).
-const KEEP: [u32; 4] = [0x6000_0FFF, 0x00FF_FFFF, 0x0CF0_3FFF, 0xC000_0000];
+pub const KEEP: [u32; 4] = [0x6000_0FFF, 0x00FF_FFFF, 0x0CF0_3FFF, 0xC000_0000];
 /// `DEPTH_COMPARE_FUNC`, kept only for a comparison sample.
-const COMPARE_FUNC: u32 = 0x7 << 12;
+pub const COMPARE_FUNC: u32 = 0x7 << 12;
 
 /// The words that name a sampler, the rest masked off. `compare` keeps the
 /// comparison function (a plain sample's S# may carry any, D3D's default

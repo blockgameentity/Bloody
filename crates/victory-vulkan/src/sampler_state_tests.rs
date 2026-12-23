@@ -120,3 +120,16 @@ fn device_creates_reduction_and_comparison_samplers() {
         assert_eq!(slots, [index(w, false), index(w, true)]);
     }
 }
+
+#[test]
+fn lod_bias_signed_6_8_range_and_clamping() {
+    // -1/256 (0x3FFF), -32.0 (0x2000), +31.99609375 (0x1FFF), 0.0 (0x0000).
+    let tiny_neg = create_info([0x92, 0, 0x3FFF, 0], false, CAPS);
+    assert!((tiny_neg.mip_lod_bias - (-1.0 / 256.0)).abs() < 1e-6);
+    let min_neg = create_info([0x92, 0, 0x2000, 0], false, CAPS);
+    assert_eq!(min_neg.mip_lod_bias, -CAPS.max_lod_bias);
+    let max_pos = create_info([0x92, 0, 0x1FFF, 0], false, CAPS);
+    assert_eq!(max_pos.mip_lod_bias, CAPS.max_lod_bias);
+    let zero = create_info([0x92, 0, 0, 0], false, CAPS);
+    assert_eq!(zero.mip_lod_bias, 0.0);
+}

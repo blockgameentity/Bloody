@@ -104,20 +104,133 @@ pub(crate) fn twin_of(source: &Arc<Shader>, pixels: u8) -> Arc<Shader> {
         .clone()
 }
 
+/// A minimal valid DXBC pixel-shader container containing only `s_endpgm`.
+/// Both GPL (`linked.rs`) and monolithic (`whole.rs`) paths translate this into
+/// an empty fragment SPIR-V module, and [`pixel`] then splices the 2x2 quad
+/// mask test (`OpDemoteToHelperInvocation` / `OpKill`) with no outputs and no
+/// early fragment tests, matching vodka's discard-only pixel stage for
+/// depth-only pipelines under `OMSetSampleMaskX`.
+pub(crate) fn discard_only_container() -> &'static [u8] {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTES.get_or_init(|| {
+        const STAGE_DATA: usize = 0x14c + 8 * (4 + 10 * 10 * 4);
+        let mut stage_data = vec![0u8; STAGE_DATA];
+        for mrt in 0..8 {
+            let at = 0x14c + mrt * (4 + 10 * 10 * 4);
+            stage_data[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+        let code = 0xBF81_0000u32.to_le_bytes(); // s_endpgm
+        let mut payload = 6u64.to_le_bytes().to_vec(); // GRAPHICS_SLOT_COUNT
+        payload.resize(0x60 + 8, 0);
+        for at in [0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48, 0x60] {
+            payload[at..at + 8].copy_from_slice(&0xDEAD_BEEF_DEAD_BEEFu64.to_le_bytes());
+        }
+        let record = payload.len() as u64;
+        payload[0x30..0x38].copy_from_slice(&record.to_le_bytes()); // HwStage::Ps
+        let code_at = record + 0x54 + STAGE_DATA as u64;
+        payload.extend_from_slice(&code_at.to_le_bytes());
+        payload.extend_from_slice(&(code.len() as u64).to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&(1u32 << 5).to_le_bytes()); // FLAG_WAVE32
+        payload.resize(record as usize + 0x50, 0);
+        payload[record as usize + 0x44] = 0xc0; // FloatMode::D3D
+        payload.extend_from_slice(&(28u32 | (31u32 << 20)).to_le_bytes());
+        payload.extend_from_slice(&stage_data);
+        payload.extend_from_slice(&code);
+
+        let mut fssm = b"FSSM".to_vec();
+        fssm.extend_from_slice(&0x101u32.to_le_bytes()); // FSSM_VERSION
+        fssm.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        fssm.extend_from_slice(&payload);
+
+        // RFC 1950 zlib stream with one uncompressed stored deflate block (zero deps).
+        debug_assert!(fssm.len() <= u16::MAX as usize);
+        let len = fssm.len() as u16;
+        let mut zlib = Vec::with_capacity(2 + 5 + fssm.len() + 4);
+        zlib.extend_from_slice(&[0x78, 0x01, 0x01]);
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&fssm);
+        let (mut s1, mut s2) = (1u32, 0u32);
+        for &b in &fssm {
+            s1 = (s1 + u32::from(b)) % 65_521;
+            s2 = (s2 + s1) % 65_521;
+        }
+        zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+        let mut xbch = b"XBCH".to_vec();
+        xbch.extend_from_slice(&3u32.to_le_bytes()); // XBCH_VERSION
+        xbch.extend_from_slice(&(zlib.len() as u64).to_le_bytes());
+        xbch.extend_from_slice(&(fssm.len() as u64).to_le_bytes());
+        xbch.extend_from_slice(&zlib);
+
+        let mut dxil = vec![0u8; 0x18]; // XDAT_OFFSET
+        dxil.extend_from_slice(b"XDAT");
+        dxil.extend_from_slice(&1u32.to_le_bytes());
+        dxil.extend_from_slice(&0x24u32.to_le_bytes());
+        let xbch_offset = (dxil.len() + 12) as u32;
+        for v in [0x0du32, xbch_offset, xbch.len() as u32] {
+            dxil.extend_from_slice(&v.to_le_bytes());
+        }
+        dxil.extend_from_slice(&xbch);
+
+        let total = 0x20 + 4 + 8 + dxil.len();
+        let mut dxbc = Vec::with_capacity(total);
+        dxbc.extend_from_slice(b"DXBC");
+        dxbc.extend_from_slice(&[0u8; 16]);
+        dxbc.extend_from_slice(&1u16.to_le_bytes());
+        dxbc.extend_from_slice(&0u16.to_le_bytes());
+        dxbc.extend_from_slice(&(total as u32).to_le_bytes());
+        dxbc.extend_from_slice(&1u32.to_le_bytes());
+        dxbc.extend_from_slice(&0x24u32.to_le_bytes());
+        dxbc.extend_from_slice(b"DXIL");
+        dxbc.extend_from_slice(&(dxil.len() as u32).to_le_bytes());
+        dxbc.extend_from_slice(&dxil);
+        dxbc
+    })
+}
+
+/// The synthetic discard-only pixel [`Shader`] keeping `pixels`, made once per kept set.
+pub(crate) fn discard_only_twin(pixels: u8) -> Arc<Shader> {
+    static SOURCE: OnceLock<Arc<Shader>> = OnceLock::new();
+    let source = SOURCE.get_or_init(|| {
+        Arc::new(Shader {
+            stage: "pixel",
+            hash: OnceLock::new(),
+            container: std::borrow::Cow::Borrowed(discard_only_container()),
+            inputs: OnceLock::new(),
+            twin: None,
+        })
+    });
+    twin_of(source, pixels & 0xf)
+}
+
 /// `shaders` with the pixel stage swapped for its twin under the mask in force,
-/// or `None` for the plain pipeline: switch off, no mask that leaves pixels
-/// out, or no pixel stage to discard in.
+/// or a discard-only pixel stage appended for depth-only pipelines. Returns
+/// `None` only when the switch is off or the mask keeps all four pixels.
 pub(crate) fn apply(shaders: &[Arc<Shader>], draw: &State) -> Option<Vec<Arc<Shader>>> {
     let pixels = draw.quad_bits.filter(|_| enabled())?;
-    if !shaders.iter().any(|s| s.stage == "pixel") {
-        count(&NO_PIXEL_STAGE);
-        return None;
-    }
+    let has_pixel = shaders.iter().any(|s| s.stage == "pixel");
     let n = count(&MASKED_BINDS);
-    if n <= 8 || n.is_power_of_two() {
-        tracing::info!(pixels = format_args!("{pixels:04b}"), n, "quad mask: a bind takes the masked pixel shader");
+    if has_pixel {
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(pixels = format_args!("{pixels:04b}"), n, "quad mask: a bind takes the masked pixel shader");
+        }
+        Some(shaders.iter().map(|s| if s.stage == "pixel" { twin_of(s, pixels) } else { Arc::clone(s) }).collect())
+    } else {
+        let depth_only = count(&NO_PIXEL_STAGE);
+        if depth_only <= 8 || depth_only.is_power_of_two() {
+            tracing::info!(
+                pixels = format_args!("{pixels:04b}"),
+                depth_only,
+                "quad mask: depth-only bind gets discard-only pixel stage"
+            );
+        }
+        let mut out = Vec::with_capacity(shaders.len() + 1);
+        out.extend(shaders.iter().cloned());
+        out.push(discard_only_twin(pixels));
+        Some(out)
     }
-    Some(shaders.iter().map(|s| if s.stage == "pixel" { twin_of(s, pixels) } else { Arc::clone(s) }).collect())
 }
 
 /// Whether any shader of a bind is a twin (it stays out of the warm book).
@@ -181,3 +294,104 @@ pub(crate) fn set(this: crate::object::This, mask: u64) -> bool {
 #[cfg(test)]
 #[path = "quad_mask_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod discard_only_tests {
+    use super::*;
+    use victory_spirv_emit::disasm::disassemble_spv;
+
+    fn validate_vulkan13(spirv: &[u8]) {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let Ok(mut child) = Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.3", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        else {
+            panic!("spirv-val not available in PATH");
+        };
+        child.stdin.take().unwrap().write_all(spirv).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "spirv-val --target-env vulkan1.3 failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stderr),
+            disassemble_spv(spirv).unwrap_or_default()
+        );
+    }
+
+    #[test]
+    fn discard_only_container_translates_and_validates_with_demote_and_kill() {
+        let t = victory_spirv_emit::translate(discard_only_container()).expect("empty PS container translates");
+        assert_eq!(t.stage, victory_shader::native::HwStage::Ps);
+        assert!(t.vertex_inputs.is_empty());
+        assert!(t.vertex_outputs.is_empty());
+        validate_vulkan13(&t.spirv);
+
+        for demote in [true, false] {
+            for pixels in [0u8, 0b0001, 0b0101, 0b1010, 0b1110] {
+                let m = super::super::quad_mask_spirv::masked(&t.spirv, pixels, demote)
+                    .expect("rewrite ok")
+                    .expect("fragment module rewritten");
+                validate_vulkan13(&m);
+                let text = disassemble_spv(&m).expect("disassembles");
+                assert!(text.contains("BuiltIn FragCoord"), "{text}");
+                assert!(!text.contains("EarlyFragmentTests"), "{text}");
+                assert!(!text.contains("Output"), "discard-only stage has no color outputs: {text}");
+                if demote {
+                    assert!(text.contains("OpDemoteToHelperInvocation"), "{text}");
+                    assert!(!text.contains("OpKill"), "{text}");
+                } else {
+                    assert!(text.contains("OpKill"), "{text}");
+                    assert!(!text.contains("OpDemoteToHelperInvocation"), "{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn discard_only_twin_is_shared_and_distinct_per_mask() {
+        let a = discard_only_twin(0b0101);
+        let b = discard_only_twin(0b0101);
+        let c = discard_only_twin(0b1010);
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_ne!(a.hash(), c.hash());
+        assert_eq!(a.stage, "pixel");
+        assert_eq!(a.quad_pixels(), Some(0b0101));
+        assert_eq!(a.source_hash(), c.source_hash());
+        assert!(any_twin(&[a]));
+    }
+
+    #[test]
+    fn apply_attaches_discard_only_stage_for_depth_only_binds() {
+        let vs = crate::pipeline::test_shader_with_hash("vertex", "1122334455667788");
+        let ms = crate::pipeline::test_shader_with_hash("mesh", "8877665544332211");
+        let mut draw = State::default();
+        draw.quad_bits = Some(0b0101);
+        if enabled() {
+            let v = apply(&[vs.clone()], &draw).expect("depth-only VS gets discard-only PS");
+            assert_eq!(v.len(), 2);
+            assert!(Arc::ptr_eq(&v[0], &vs));
+            assert_eq!(v[1].stage, "pixel");
+            assert_eq!(v[1].quad_pixels(), Some(0b0101));
+
+            let m = apply(&[ms.clone()], &draw).expect("depth-only MS gets discard-only PS");
+            assert_eq!(m.len(), 2);
+            assert!(Arc::ptr_eq(&m[0], &ms));
+            assert_eq!(m[1].stage, "pixel");
+            assert_eq!(m[1].quad_pixels(), Some(0b0101));
+        } else {
+            assert!(apply(&[vs], &draw).is_none());
+        }
+    }
+
+    #[test]
+    fn discard_only_container_matches_its_source_hash() {
+        let twin = discard_only_twin(0b0011);
+        let expected = victory_core::hash::hash(discard_only_container()).to_hex()[..16].to_owned();
+        assert_eq!(twin.source_hash(), expected);
+        assert_eq!(twin.container(), discard_only_container());
+    }
+}

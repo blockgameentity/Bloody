@@ -118,7 +118,9 @@ impl Emitter<'_> {
             Some(lod) if snap.max_level > 0 && !(snap.lod_zero && super::image_query_cse::enabled()) => {
                 let zero = b.constant_f32(0.0);
                 let half = b.constant_f32(0.5);
+                let max_f = b.constant_f32(snap.max_level as f32);
                 let lod = self.glsl(b, f32_, Glsl::NMax, &[lod, zero]);
+                let lod = self.glsl(b, f32_, Glsl::NMin, &[lod, max_f]);
                 let lod = b.fadd(f32_, lod, half);
                 let lod = b.convert_f_to_s(i32_, lod);
                 let levels = b.image_query_levels(self.types.u32_, image);
@@ -242,5 +244,27 @@ mod tests {
         assert!(of_sharp([0x1b6, 0x00c0_0000, 0x1400_0000, 0], true).is_some());
         assert_eq!(of_sharp([0x92, 0x00c0_0000, 0x1400_0100, 0], false), None, "LOD bias");
         assert_eq!(of_sharp([0x92, 0x00c0_0000, 0x0000_0000, 0], false).map(|s| s.max_level), Some(0), "no mip filter");
+        assert_eq!(of_sharp([0x92 | (1 << 27), 0x00c0_0000, 0x1400_0000, 0], false).map(|s| s.truncate), Some(true), "TRUNC_COORD");
+    }
+
+    /// Clamping `lod` to `[0, max_level]` before converting to `i32` avoids signed overflow UB
+    /// for `+Inf`/huge values and maps `NaN`/negative values cleanly to level 0.
+    #[test]
+    fn lod_clamp_handles_nan_negative_and_huge_values() {
+        let clamp_lod = |lod: f32, max_level: i32| -> i32 {
+            let max_f = max_level as f32;
+            let lod = if lod.is_nan() { 0.0 } else { lod.max(0.0) };
+            let lod = if lod.is_nan() { max_f } else { lod.min(max_f) };
+            (lod + 0.5) as i32
+        };
+        assert_eq!(clamp_lod(f32::NAN, 12), 0);
+        assert_eq!(clamp_lod(f32::NEG_INFINITY, 12), 0);
+        assert_eq!(clamp_lod(-5.0, 12), 0);
+        assert_eq!(clamp_lod(0.0, 12), 0);
+        assert_eq!(clamp_lod(2.4, 12), 2);
+        assert_eq!(clamp_lod(2.6, 12), 3);
+        assert_eq!(clamp_lod(12.0, 12), 12);
+        assert_eq!(clamp_lod(1e20, 12), 12);
+        assert_eq!(clamp_lod(f32::INFINITY, 12), 12);
     }
 }

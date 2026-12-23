@@ -254,3 +254,23 @@ fn image_query_cse_skips_levels_for_lz_and_cse_repeats() {
     let fdivs = o.iter().filter(|&&op| op == Op::FDiv as u32).count();
     assert!(fdivs <= 4, "expected <= 4 OpFDiv (2 axes x 2 alias arms), got {fdivs}");
 }
+
+#[test]
+fn point_snap_explicit_lod_clamps_before_convert_f_to_s() {
+    // SAFETY: this test owns its process (nextest).
+    unsafe {
+        std::env::remove_var("VICTORY_SAMPLER_STATE");
+        std::env::remove_var("VICTORY_POINT_SNAP_SKIP_OWN");
+        std::env::remove_var("VICTORY_POINT_SNAP");
+    }
+    let sample_l = mimg_dim(1, 0x24, 10, 0, 0xF, false, false);
+    let point = [0x92, 0x00c0_0000, 0x1400_0000, 0];
+    let t = translate(&sample_l, Some(point));
+    let insts = parse(&t.spirv).expect("parses");
+    let first_f_to_s = insts.iter().position(|i| i.op == Op::ConvertFToS as u32).expect("ConvertFToS");
+    // GLSL.std.450 NMin = opcode 79.
+    let nmin = insts[..first_f_to_s].iter().any(|i| {
+        i.op == Op::ExtInst as u32 && i.operands.get(3) == Some(&79)
+    });
+    assert!(nmin, "LOD must be clamped with NMin before OpConvertFToS");
+}
