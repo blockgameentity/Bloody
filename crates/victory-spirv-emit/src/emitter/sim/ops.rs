@@ -448,6 +448,19 @@ pub(super) fn exec(
             (a, b) => int(a.u() & b.u()),
         }),
         200 => out(int(!v(2).u())),
+        203 => {
+            let base = v(2).u();
+            let offset = v(3).u();
+            let count = v(4).u();
+            let val = if count == 0 || offset >= 32 {
+                0
+            } else if count >= 32 || offset + count >= 32 {
+                base >> offset
+            } else {
+                (base >> offset) & ((1u32 << count) - 1)
+            };
+            out(int(val))
+        }
         204 => out(int(v(2).u().reverse_bits())),
         205 => out(int(v(2).u().count_ones())),
         // Atomics on one invocation are plain read-modify-writes.

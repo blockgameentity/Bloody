@@ -1486,17 +1486,17 @@ fn match_guard_cond(
 }
 
 /// Parses the `then` block of a guarded load diamond: expects only optional `OpIAdd base + const`,
-/// `OpConvertUToPtr`, one aligned `PhysicalStorageBuffer` `OpLoad`, and `OpBranch merge`.
+/// `OpConvertUToPtr`, one or more aligned `PhysicalStorageBuffer` `OpLoad`s, and `OpBranch merge`.
 #[allow(clippy::type_complexity)]
-fn match_then_load(
+fn match_then_loads(
     then_bs: usize,
     then_be: usize,
     merge_lbl: u32,
     w: &[u32],
     insts: &[Inst],
     info: &ModInfo,
-) -> Option<(u32, u32, u32, u32, u32, u32, u32, bool)> {
-    // returns (base_u64, byte_off, val_ty, ptr_ty, align, load_res, uses_offset?)
+) -> Option<Vec<(u32, u32, u32, u32, u32, u32, u32, bool)>> {
+    // returns Vec<(base_u64, byte_off, val_ty, ptr_ty, align, load_res, width, uses_offset?)>
     if then_be < then_bs + 3 {
         return None;
     }
@@ -1506,7 +1506,8 @@ fn match_then_load(
     }
     let mut base_add: HashMap<u32, (u32, u32)> = HashMap::new();
     let mut ptr_to_addr: HashMap<u32, (u32, u32, u32, bool)> = HashMap::new();
-    let mut found = None;
+    let mut found = Vec::new();
+    let mut seen_res = HashSet::new();
     for &i in &insts[then_bs + 1..then_be - 1] {
         let o = ops_of(w, i);
         match i.op {
@@ -1534,10 +1535,10 @@ fn match_then_load(
                 }
             }
             OP_LOAD if o.len() >= 3 => {
-                if found.is_some() {
+                let (val_ty, res, ptr) = (o[0], o[1], o[2]);
+                if !seen_res.insert(res) {
                     return None;
                 }
-                let (val_ty, res, ptr) = (o[0], o[1], o[2]);
                 let &(base, off, ptr_ty, uses_off) = ptr_to_addr.get(&ptr)?;
                 let mut align = 4u32;
                 if o.len() >= 4 {
@@ -1553,12 +1554,12 @@ fn match_then_load(
                     return None;
                 }
                 let (width, _elem, _lanes) = info.type_bytes(val_ty)?;
-                found = Some((base, off, val_ty, ptr_ty, align, res, width, uses_off));
+                found.push((base, off, val_ty, ptr_ty, align, res, width, uses_off));
             }
             _ => return None,
         }
     }
-    found
+    (!found.is_empty()).then_some(found)
 }
 
 /// Pass 3: coalesces contiguous/pure-separated chains of guarded loads sharing the same `GuardKey`.
@@ -1618,8 +1619,8 @@ fn coalesce_chains(bytes: &[u8]) -> Option<Vec<u8>> {
         let lbl_to_bi: HashMap<u32, usize> =
             blocks.iter().enumerate().map(|(bi, b)| (b.0, bi)).collect();
 
-        // Try to match each block header as the start of a guarded load diamond.
-        let try_diamond = |bi: usize, info: &ModInfo| -> Option<GuardedLoad> {
+        // Try to match each block header as the start of a guarded load diamond (1 or more loads).
+        let try_diamond = |bi: usize, info: &ModInfo| -> Option<Vec<GuardedLoad>> {
             let (hdr_lbl, bs, be) = blocks[bi];
             if be < bs + 3 {
                 return None;
@@ -1639,7 +1640,7 @@ fn coalesce_chains(bytes: &[u8]) -> Option<Vec<u8>> {
                 || (merge_lbl as usize) >= bound
                 || refs[then_lbl as usize] != 1 + phi_refs[then_lbl as usize]
                 || pinned[then_lbl as usize]
-                || protected[then_lbl as usize] && phi_refs[then_lbl as usize] != 1
+                || protected[then_lbl as usize] && phi_refs[then_lbl as usize] == 0
             {
                 return None;
             }
@@ -1648,52 +1649,73 @@ fn coalesce_chains(bytes: &[u8]) -> Option<Vec<u8>> {
             let (_, tbs, tbe) = blocks[then_bi];
             let (_, mbs, mbe) = blocks[merge_bi];
             let (key, len0_need, reach_need) = match_guard_cond(cond, &w, &def_inst, info)?;
-            let (base_u64, byte_off, val_ty, ptr_ty, align, load_res, width, uses_offset) =
-                match_then_load(tbs, tbe, merge_lbl, &w, &insts, info)?;
-            let (_, elem_ty, lanes) = info.type_bytes(val_ty)?;
-            // Merge block must start with EXACTLY one OpPhi matching (load_res, then_lbl), (zero, hdr_lbl).
-            if mbs + 1 >= mbe || insts[mbs + 1].op != OP_PHI {
+            let raw_loads = match_then_loads(tbs, tbe, merge_lbl, &w, &insts, info)?;
+            let k_loads = raw_loads.len();
+            if phi_refs[then_lbl as usize] != k_loads as u32 {
                 return None;
             }
-            if mbs + 2 < mbe && insts[mbs + 2].op == OP_PHI {
+            // Merge block must start with EXACTLY `k_loads` OpPhis matching the `then` loads.
+            if mbs + k_loads >= mbe {
                 return None;
             }
-            let po = ops_of(&w, insts[mbs + 1]);
-            if po.len() != 6 || po[0] != val_ty {
+            if mbs + 1 + k_loads < mbe && insts[mbs + 1 + k_loads].op == OP_PHI {
                 return None;
             }
-            let phi_id = po[1];
-            let zero_val = if po[3] == then_lbl && po[2] == load_res && po[5] == hdr_lbl {
-                po[4]
-            } else if po[5] == then_lbl && po[4] == load_res && po[3] == hdr_lbl {
-                po[2]
-            } else {
-                return None;
-            };
-            if !info.is_zero.contains(&zero_val) {
+            let mut by_res: HashMap<u32, (u32, u32, u32, u32, u32, u32, u32, bool)> =
+                raw_loads.into_iter().map(|rl| (rl.5, rl)).collect();
+            let mut out_loads = Vec::with_capacity(k_loads);
+            for p_idx in 0..k_loads {
+                let phi_inst = insts[mbs + 1 + p_idx];
+                if phi_inst.op != OP_PHI {
+                    return None;
+                }
+                let po = ops_of(&w, phi_inst);
+                if po.len() != 6 {
+                    return None;
+                }
+                let phi_id = po[1];
+                let (load_res, zero_val) = if po[3] == then_lbl && po[5] == hdr_lbl {
+                    (po[2], po[4])
+                } else if po[5] == then_lbl && po[3] == hdr_lbl {
+                    (po[4], po[2])
+                } else {
+                    return None;
+                };
+                if !info.is_zero.contains(&zero_val) {
+                    return None;
+                }
+                let (base_u64, byte_off, val_ty, ptr_ty, align, _, width, uses_offset) =
+                    by_res.remove(&load_res)?;
+                if po[0] != val_ty {
+                    return None;
+                }
+                let (_, elem_ty, lanes) = info.type_bytes(val_ty)?;
+                out_loads.push(GuardedLoad {
+                    key,
+                    len0_need,
+                    reach_need,
+                    base_u64,
+                    byte_off,
+                    val_ty,
+                    ptr_ty,
+                    elem_ty,
+                    lanes,
+                    width,
+                    align,
+                    phi_id,
+                    then_lbl,
+                    merge_lbl,
+                    tail_masks: Vec::new(),
+                    extracts: HashMap::new(),
+                    uses_offset,
+                    zero_val,
+                });
+            }
+            if !by_res.is_empty() {
                 return None;
             }
             let _ = label_at[hdr_lbl as usize];
-            Some(GuardedLoad {
-                key,
-                len0_need,
-                reach_need,
-                base_u64,
-                byte_off,
-                val_ty,
-                ptr_ty,
-                elem_ty,
-                lanes,
-                width,
-                align,
-                phi_id,
-                then_lbl,
-                merge_lbl,
-                tail_masks: Vec::new(),
-                extracts: HashMap::new(),
-                uses_offset,
-                zero_val,
-            })
+            Some(out_loads)
         };
 
         // Copy function preamble (everything before first OpLabel).
@@ -1708,7 +1730,7 @@ fn coalesce_chains(bytes: &[u8]) -> Option<Vec<u8>> {
                 bi += 1;
                 continue;
             }
-            let Some(first) = try_diamond(bi, &info) else {
+            let Some(first_loads) = try_diamond(bi, &info) else {
                 let (_, bs, be) = blocks[bi];
                 for &i in &insts[bs..be] {
                     out_funcs.extend_from_slice(&w[i.at..i.at + i.len]);
@@ -1718,28 +1740,34 @@ fn coalesce_chains(bytes: &[u8]) -> Option<Vec<u8>> {
             };
             // Extend straight-line chain of contiguous guarded load diamonds sharing the same GuardKey
             // (with only pure non-memory instructions between them).
-            let mut chain: Vec<GuardedLoad> = vec![first];
+            let mut diamond_meta: Vec<(u32, u32, usize)> = vec![(
+                first_loads[0].then_lbl,
+                first_loads[0].merge_lbl,
+                first_loads.len(),
+            )];
+            let mut chain: Vec<GuardedLoad> = first_loads;
             let mut pure_between: Vec<Vec<usize>> = Vec::new();
             let mut visited_bis: Vec<usize> = vec![bi];
             loop {
                 let last_m_lbl = chain.last().unwrap().merge_lbl;
+                let prev_phi_cnt = diamond_meta.last().unwrap().2;
                 let Some(&m_bi) = lbl_to_bi.get(&last_m_lbl) else {
                     break;
                 };
                 if consumed[m_bi] || pinned[last_m_lbl as usize] {
                     break;
                 }
-                let Some(next) = try_diamond(m_bi, &info) else {
+                let Some(next_loads) = try_diamond(m_bi, &info) else {
                     break;
                 };
-                if next.key != chain[0].key {
+                if next_loads[0].key != chain[0].key {
                     break;
                 }
-                // Verify all instructions in `m_bi` between its single OpPhi and its SelectionMerge are pure.
+                // Verify all instructions in `m_bi` between its `prev_phi_cnt` OpPhis and its SelectionMerge are pure.
                 let (_, mbs, mbe) = blocks[m_bi];
                 let mut pure_ok = true;
                 let mut mid = Vec::new();
-                for j in mbs + 2..mbe - 2 {
+                for j in mbs + 1 + prev_phi_cnt..mbe - 2 {
                     if !pure_value_op(insts[j].op, ops_of(&w, insts[j])) {
                         pure_ok = false;
                         break;
@@ -1749,7 +1777,7 @@ fn coalesce_chains(bytes: &[u8]) -> Option<Vec<u8>> {
                 if !pure_ok {
                     break;
                 }
-                // Ensure `next`'s guard/address does not depend on any earlier diamond's phi or mid values.
+                // Ensure `next`'s guard/addresses do not depend on any earlier diamond's phis or mid values.
                 let mut chain_defs: HashSet<u32> = chain.iter().map(|g| g.phi_id).collect();
                 for pvec in &pure_between {
                     for &pj in pvec {
@@ -1763,8 +1791,8 @@ fn coalesce_chains(bytes: &[u8]) -> Option<Vec<u8>> {
                         chain_defs.insert(d);
                     }
                 }
-                let mut bad_dep = chain_defs.contains(&next.base_u64);
-                match next.key {
+                let mut bad_dep = next_loads.iter().any(|nl| chain_defs.contains(&nl.base_u64));
+                match next_loads[0].key {
                     GuardKey::View { view_len, reach } => {
                         bad_dep |= chain_defs.contains(&view_len) || chain_defs.contains(&reach);
                     }
@@ -1776,16 +1804,22 @@ fn coalesce_chains(bytes: &[u8]) -> Option<Vec<u8>> {
                     break;
                 }
                 // Intermediate merge block `last_m_lbl` must have ONLY:
-                // SelectionMerge + BranchConditional + then Branch (3) + next's OpPhi (1) = 4.
-                if refs[last_m_lbl as usize] != 4 || phi_refs[last_m_lbl as usize] != 1 {
+                // SelectionMerge + BranchConditional + then Branch (3) + next's `prev_phi_cnt` OpPhis.
+                let pc = prev_phi_cnt as u32;
+                if refs[last_m_lbl as usize] != 3 + pc || phi_refs[last_m_lbl as usize] != pc {
                     break;
                 }
+                diamond_meta.push((
+                    next_loads[0].then_lbl,
+                    next_loads[0].merge_lbl,
+                    next_loads.len(),
+                ));
                 pure_between.push(mid);
                 visited_bis.push(m_bi);
-                chain.push(next);
+                chain.extend(next_loads);
             }
 
-            if chain.len() < 2 {
+            if diamond_meta.len() < 2 {
                 let (_, bs, be) = blocks[bi];
                 for &i in &insts[bs..be] {
                     out_funcs.extend_from_slice(&w[i.at..i.at + i.len]);
@@ -1796,13 +1830,14 @@ fn coalesce_chains(bytes: &[u8]) -> Option<Vec<u8>> {
 
             // Detect per-dword tail masks for `GuardKey::View` inside `pure_between` AND the last merge block.
             let last_m_bi = *lbl_to_bi.get(&chain.last().unwrap().merge_lbl).unwrap();
+            let last_phi_cnt = diamond_meta.last().unwrap().2;
             let (_, lmbs, lmbe) = blocks[last_m_bi];
             let mut tail_select_insts: HashSet<usize> = HashSet::new();
             let mut pure_check_ranges: Vec<usize> = Vec::new();
             for pvec in &pure_between {
                 pure_check_ranges.extend(pvec.iter().copied());
             }
-            for j in lmbs + 2..lmbe {
+            for j in lmbs + 1 + last_phi_cnt..lmbe {
                 if insts[j].op == OP_SELECT || insts[j].op == OP_COMPOSITE_EXTRACT {
                     pure_check_ranges.push(j);
                 }
@@ -1855,26 +1890,23 @@ fn coalesce_chains(bytes: &[u8]) -> Option<Vec<u8>> {
                 }
             }
 
-            // Compute whether a pure instruction in `pure_between` can be placed after `%merge`:
-            // since no `next` diamond depends on any `pure_between` instruction (verified above, and
-            // we also verify here that no `pre` instruction depends on `post`), wait: verify that
-            // no `mid` instruction is used by any `next`'s `base_u64`/`key` — already verified above!
             let all_mid_insts: Vec<usize> = pure_between.iter().flatten().copied().collect();
 
-            // Check that no `all_uses` of any `then` load_res escapes its own merge phi.
+            // Check that no `all_uses` of any `then` instruction escapes its own merge OpPhis.
             let mut safe = true;
-            for gl in &chain {
-                let &tbi = lbl_to_bi.get(&gl.then_lbl).unwrap();
+            for &(t_lbl, m_lbl, phi_cnt) in &diamond_meta {
+                let &tbi = lbl_to_bi.get(&t_lbl).unwrap();
                 let (_, tbs, tbe) = blocks[tbi];
+                let phi_lo = blocks[*lbl_to_bi.get(&m_lbl).unwrap()].1 + 1;
+                let phi_hi = phi_lo + phi_cnt;
                 for j in tbs + 1..tbe - 1 {
-                    if let Some(d) = def_id(&w, insts[j]) {
-                        let phi_j = blocks[*lbl_to_bi.get(&gl.merge_lbl).unwrap()].1 + 1;
-                        if let Some(ul) = all_uses.get(&d) {
-                            for &u_j in ul {
-                                if !(u_j >= tbs && u_j < tbe) && u_j != phi_j {
-                                    safe = false;
-                                    break;
-                                }
+                    if let Some(d) = def_id(&w, insts[j])
+                        && let Some(ul) = all_uses.get(&d)
+                    {
+                        for &u_j in ul {
+                            if !(u_j >= tbs && u_j < tbe) && !(u_j >= phi_lo && u_j < phi_hi) {
+                                safe = false;
+                                break;
                             }
                         }
                     }
@@ -1922,9 +1954,9 @@ fn coalesce_chains(bytes: &[u8]) -> Option<Vec<u8>> {
                                 && chain[a].base_u64 == g.base_u64)
                     })
             });
-            // Skip chains where no load is guaranteed OOB when `!all_ok` and either `k == 2`
+            // Skip chains where no load is guaranteed OOB when `!all_ok` and either only 2 diamonds
             // or there is no safe anchor (duplicating all loads plus adding a branch strictly bloats).
-            if guaranteed_oob_cnt == 0 && (chain.len() == 2 || anchor_idx.is_none()) {
+            if guaranteed_oob_cnt == 0 && (diamond_meta.len() == 2 || anchor_idx.is_none()) {
                 let (_, bs, be) = blocks[bi];
                 for &i in &insts[bs..be] {
                     out_funcs.extend_from_slice(&w[i.at..i.at + i.len]);
@@ -1940,8 +1972,6 @@ fn coalesce_chains(bytes: &[u8]) -> Option<Vec<u8>> {
             for gl in &chain {
                 consumed[*lbl_to_bi.get(&gl.then_lbl).unwrap()] = true;
             }
-            // Note: `last_m_bi` is NOT consumed yet; we emit `%merge` using `last_m_lbl` directly
-            // and consume `last_m_bi` so its original OpPhi isn't re-emitted.
             consumed[last_m_bi] = true;
 
             changed = true;
@@ -1950,6 +1980,7 @@ fn coalesce_chains(bytes: &[u8]) -> Option<Vec<u8>> {
                 &insts,
                 blocks[bi],
                 blocks[last_m_bi],
+                last_phi_cnt,
                 &chain,
                 &all_mid_insts,
                 &tail_select_insts,
@@ -1985,6 +2016,7 @@ fn emit_coalesced_group(
     insts: &[Inst],
     first_blk: (u32, usize, usize),
     last_merge_blk: (u32, usize, usize),
+    last_phi_cnt: usize,
     chain: &[GuardedLoad],
     all_mid_insts: &[usize],
     tail_select_insts: &HashSet<usize>,
@@ -2088,6 +2120,7 @@ fn emit_coalesced_group(
             anchor.base_u64
         };
         let mut partial_vals = Vec::with_capacity(chain.len());
+        let mut ok_cache: HashMap<(u32, u32), u32> = HashMap::new();
         let zero_u32 = info.ensure_u32_const(0).unwrap();
         for (idx, gl) in chain.iter().enumerate() {
             if is_guaranteed_oob(gl) {
@@ -2107,7 +2140,9 @@ fn emit_coalesced_group(
             let (ok_i, safe_addr) = if is_covered {
                 (None, raw_addr)
             } else {
-                let ok_i = emit_guard_check(key, gl.len0_need, gl.reach_need, info, out);
+                let ok_i = *ok_cache
+                    .entry((gl.len0_need, gl.reach_need))
+                    .or_insert_with(|| emit_guard_check(key, gl.len0_need, gl.reach_need, info, out));
                 let sel = info.alloc();
                 enc(OP_SELECT, &[u64_ty, sel, ok_i, raw_addr, anchor_addr], out);
                 (Some(ok_i), sel)
@@ -2210,74 +2245,94 @@ fn emit_coalesced_group(
         enc(OP_BRANCH, &[merge_lbl], out);
         (slow_merge_lbl, s_phis)
     } else {
-        // Mixed-width exact fallback: emit each non-skipped load as its own guarded diamond inside `%slow`.
+        // Mixed-width exact fallback: group non-skipped loads with identical `(len0_need, reach_need)`
+        // into one guarded diamond inside `%slow` (so multi-load diamonds keep a single check).
         let mut cur_lbl = slow_lbl;
-        let mut s_vals = Vec::with_capacity(chain.len());
-        for gl in chain {
+        let mut s_vals = vec![0u32; chain.len()];
+        let mut groups: Vec<(u32, u32, Vec<usize>)> = Vec::new();
+        let mut group_idx: HashMap<(u32, u32), usize> = HashMap::new();
+        for (idx, gl) in chain.iter().enumerate() {
             if is_guaranteed_oob(gl) {
-                s_vals.push(gl.zero_val);
+                s_vals[idx] = gl.zero_val;
                 continue;
             }
-            let ok_i = emit_guard_check(key, gl.len0_need, gl.reach_need, info, out);
+            let gk = (gl.len0_need, gl.reach_need);
+            if let Some(&gi) = group_idx.get(&gk) {
+                groups[gi].2.push(idx);
+            } else {
+                group_idx.insert(gk, groups.len());
+                groups.push((gl.len0_need, gl.reach_need, vec![idx]));
+            }
+        }
+        for (len_need, reach_need, idxs) in groups {
+            let ok_i = emit_guard_check(key, len_need, reach_need, info, out);
             let t_lbl = info.alloc();
             let m_lbl = info.alloc();
             enc(OP_SELECTION_MERGE, &[m_lbl, 0], out);
             enc(OP_BRANCH_CONDITIONAL, &[ok_i, t_lbl, m_lbl], out);
             enc(OP_LABEL, &[t_lbl], out);
-            let addr_id = if gl.uses_offset {
-                let off_c = info.ensure_u64_const(u64::from(gl.byte_off)).unwrap();
-                let sum = info.alloc();
-                enc(OP_IADD, &[u64_ty, sum, gl.base_u64, off_c], out);
-                sum
-            } else {
-                gl.base_u64
-            };
-            let ptr_id = info.alloc();
-            enc(OP_CONVERT_U_TO_PTR, &[gl.ptr_ty, ptr_id, addr_id], out);
-            let raw_val = info.alloc();
-            enc(
-                OP_LOAD,
-                &[gl.val_ty, raw_val, ptr_id, memory_access::ALIGNED, gl.align],
-                out,
-            );
-            let masked_val = if gl.tail_masks.is_empty() {
-                raw_val
-            } else {
-                let zero_elem = info.ensure_zero(gl.elem_ty);
-                let mut comps = Vec::with_capacity(gl.lanes as usize);
-                for lane in 0..gl.lanes {
-                    let ext = info.alloc();
-                    enc(OP_COMPOSITE_EXTRACT, &[gl.elem_ty, ext, raw_val, lane], out);
-                    let lv = if let GuardKey::View { view_len, .. } = key
-                        && let Some(&(_, thresh, _)) =
-                            gl.tail_masks.iter().find(|&&(l, _, _)| l == lane)
-                    {
-                        let tc = info.ensure_u32_const(thresh).unwrap();
-                        let t_ok = info.alloc();
-                        enc(OP_ULE, &[bool_ty, t_ok, tc, view_len], out);
-                        let s = info.alloc();
-                        enc(OP_SELECT, &[gl.elem_ty, s, t_ok, ext, zero_elem], out);
-                        s
-                    } else {
-                        ext
-                    };
-                    comps.push(lv);
-                }
-                let cons = info.alloc();
-                let mut ops = vec![gl.val_ty, cons];
-                ops.extend(comps);
-                enc(OP_COMPOSITE_CONSTRUCT, &ops, out);
-                cons
-            };
+            let mut loaded_vals = Vec::with_capacity(idxs.len());
+            for &idx in &idxs {
+                let gl = &chain[idx];
+                let addr_id = if gl.uses_offset {
+                    let off_c = info.ensure_u64_const(u64::from(gl.byte_off)).unwrap();
+                    let sum = info.alloc();
+                    enc(OP_IADD, &[u64_ty, sum, gl.base_u64, off_c], out);
+                    sum
+                } else {
+                    gl.base_u64
+                };
+                let ptr_id = info.alloc();
+                enc(OP_CONVERT_U_TO_PTR, &[gl.ptr_ty, ptr_id, addr_id], out);
+                let raw_val = info.alloc();
+                enc(
+                    OP_LOAD,
+                    &[gl.val_ty, raw_val, ptr_id, memory_access::ALIGNED, gl.align],
+                    out,
+                );
+                let masked_val = if gl.tail_masks.is_empty() {
+                    raw_val
+                } else {
+                    let zero_elem = info.ensure_zero(gl.elem_ty);
+                    let mut comps = Vec::with_capacity(gl.lanes as usize);
+                    for lane in 0..gl.lanes {
+                        let ext = info.alloc();
+                        enc(OP_COMPOSITE_EXTRACT, &[gl.elem_ty, ext, raw_val, lane], out);
+                        let lv = if let GuardKey::View { view_len, .. } = key
+                            && let Some(&(_, thresh, _)) =
+                                gl.tail_masks.iter().find(|&&(l, _, _)| l == lane)
+                        {
+                            let tc = info.ensure_u32_const(thresh).unwrap();
+                            let t_ok = info.alloc();
+                            enc(OP_ULE, &[bool_ty, t_ok, tc, view_len], out);
+                            let s = info.alloc();
+                            enc(OP_SELECT, &[gl.elem_ty, s, t_ok, ext, zero_elem], out);
+                            s
+                        } else {
+                            ext
+                        };
+                        comps.push(lv);
+                    }
+                    let cons = info.alloc();
+                    let mut ops = vec![gl.val_ty, cons];
+                    ops.extend(comps);
+                    enc(OP_COMPOSITE_CONSTRUCT, &ops, out);
+                    cons
+                };
+                loaded_vals.push(masked_val);
+            }
             enc(OP_BRANCH, &[m_lbl], out);
             enc(OP_LABEL, &[m_lbl], out);
-            let sphi = info.alloc();
-            enc(
-                OP_PHI,
-                &[gl.val_ty, sphi, masked_val, t_lbl, gl.zero_val, cur_lbl],
-                out,
-            );
-            s_vals.push(sphi);
+            for (&idx, mval) in idxs.iter().zip(loaded_vals) {
+                let gl = &chain[idx];
+                let sphi = info.alloc();
+                enc(
+                    OP_PHI,
+                    &[gl.val_ty, sphi, mval, t_lbl, gl.zero_val, cur_lbl],
+                    out,
+                );
+                s_vals[idx] = sphi;
+            }
             cur_lbl = m_lbl;
         }
         enc(OP_BRANCH, &[merge_lbl], out);
@@ -2313,9 +2368,9 @@ fn emit_coalesced_group(
         }
         out.extend_from_slice(&w[insts[j].at..insts[j].at + insts[j].len]);
     }
-    // Emit the tail of `last_merge_blk` (after its single OpPhi).
+    // Emit the tail of `last_merge_blk` (after its `last_phi_cnt` OpPhis).
     let (_, lmbs, lmbe) = last_merge_blk;
-    for j in lmbs + 2..lmbe {
+    for j in lmbs + 1 + last_phi_cnt..lmbe {
         if tail_select_insts.contains(&j) {
             let o = ops_of(w, insts[j]);
             if let Some(&ext_id) = mask_repl.get(&o[1]) {

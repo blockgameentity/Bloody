@@ -55,7 +55,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut pointers = HashMap::default();
     for i in &m.types_global_values {
         match i.class.opcode {
-            Op::TypeInt | Op::TypeBool | Op::TypeFloat | Op::TypeVector => {
+            Op::TypeInt | Op::TypeBool | Op::TypeFloat | Op::TypeVector | Op::TypeStruct => {
                 types.insert(i.result_id?);
             }
             Op::TypePointer if types.contains(&i.operands.get(1)?.id_ref_any()?) => {
@@ -66,10 +66,18 @@ pub(super) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
     }
     let mut removed = HashSet::default();
     for f in &mut m.functions {
-        let Some(preds) = predecessors(f) else {
+        let Some((preds, reachable)) = predecessors(f) else {
             continue;
         };
-        promote(f, &preds, &pointers, &protected, &mut removed, &mut bound)?;
+        promote(
+            f,
+            &preds,
+            &reachable,
+            &pointers,
+            &protected,
+            &mut removed,
+            &mut bound,
+        )?;
         sweep(f, &protected, &mut removed);
     }
     if removed.is_empty() {
@@ -84,7 +92,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn predecessors(f: &Function) -> Option<Vec<Vec<usize>>> {
+fn predecessors(f: &Function) -> Option<(Vec<Vec<usize>>, Vec<bool>)> {
     let mut labels = HashMap::default();
     for (b, block) in f.blocks.iter().enumerate() {
         labels.insert(block.label.as_ref()?.result_id?, b);
@@ -106,7 +114,7 @@ fn predecessors(f: &Function) -> Option<Vec<Vec<usize>>> {
             }
         }
     }
-    seen.into_iter().all(|v| v).then_some(preds)
+    Some((preds, seen))
 }
 
 #[derive(Default)]
@@ -119,6 +127,7 @@ struct Local {
 fn promote(
     f: &mut Function,
     preds: &[Vec<usize>],
+    reachable: &[bool],
     pointers: &HashMap<u32, u32>,
     protected: &HashSet<u32>,
     removed: &mut HashSet<u32>,
@@ -152,6 +161,14 @@ fn promote(
                 let Some(local) = locals.get_mut(&id) else {
                     continue;
                 };
+                if !reachable[b] {
+                    // Dead stores to a promoted local are dropped below; any other use in an
+                    // unreachable block would become a dangling reference, so keep the local.
+                    if !(i.class.opcode == Op::Store && n == 0 && i.operands.len() == 2) {
+                        locals.remove(&id);
+                    }
+                    continue;
+                }
                 match (i.class.opcode, n, i.operands.len()) {
                     (Op::Load, 0, 1) if !protected.contains(&i.result_id?) => {
                         local
@@ -175,18 +192,23 @@ fn promote(
             continue;
         };
         let mut next = *bound;
+        let write_count = local.writes.len();
         let Some((loads, joins)) = incoming(local, preds, &mut next) else {
             continue;
         };
         if next > 0x3fffff {
             return None;
         }
-        *bound = next;
-        removed.insert(var);
-        for (id, value) in loads {
-            removed.insert(id);
-            alias.insert(id, value);
+        // Reject variables whose naive phi web costs more than the memory ops they replace.
+        let mem_words = 4 + 4 * loads.len() + 3 * write_count;
+        let phi_words: usize = joins.iter().map(|(_, _, _, v)| 3 + 2 * v.len()).sum();
+        if joins.len() > 8 || phi_words > mem_words {
+            continue;
         }
+        // Keep highly connected state-machine joins in memory form.
+        let mut staged = Vec::with_capacity(joins.len());
+        let mut phi_added: HashMap<usize, usize> = HashMap::default();
+        let mut ok = true;
         for (b, ty, id, values) in joins {
             let mut args = vec![];
             for (&p, value) in preds[b].iter().zip(values) {
@@ -194,13 +216,28 @@ fn promote(
                 args.push(Operand::IdRef(f.blocks[p].label.as_ref()?.result_id?));
             }
             if args.len() + 3 > u16::MAX as usize {
-                return None;
+                ok = false;
+                break;
             }
-            // Keep highly connected state-machine joins in memory form.
-            if phis[b].len() >= 64 {
-                return None;
+            let count = phi_added.entry(b).or_insert(0);
+            *count += 1;
+            if phis[b].len() + *count > 64 {
+                ok = false;
+                break;
             }
-            phis[b].push(Instruction::new(Op::Phi, Some(ty), Some(id), args));
+            staged.push((b, Instruction::new(Op::Phi, Some(ty), Some(id), args)));
+        }
+        if !ok {
+            continue;
+        }
+        *bound = next;
+        removed.insert(var);
+        for (id, value) in loads {
+            removed.insert(id);
+            alias.insert(id, value);
+        }
+        for (b, phi) in staged {
+            phis[b].push(phi);
         }
     }
     for (block, new) in f.blocks.iter_mut().zip(phis) {

@@ -174,3 +174,123 @@ fn loop_keeps_live_recurrence_and_sweeps_dead_cycle() {
             .any(|i| matches!(i.class.opcode, Op::Variable | Op::Load | Op::IMul))
     );
 }
+
+#[test]
+fn struct_local_promotes_to_phi() {
+    let Fixture {
+        mut b,
+        ty,
+        sink,
+        one,
+        two,
+        yes,
+        entry,
+        ..
+    } = fixture();
+    let st = b.type_struct([ty, ty]);
+    let st_ptr = b.type_pointer(None, StorageClass::Function, st);
+    let local = b.variable(st_ptr, None, StorageClass::Function, None);
+    let init = b.composite_construct(st, None, [one, two]).unwrap();
+    let updated = b.composite_construct(st, None, [two, one]).unwrap();
+    b.store(local, init, None, []).unwrap();
+    let arm = b.id();
+    let merge = b.id();
+    b.selection_merge(merge, SelectionControl::NONE).unwrap();
+    b.branch_conditional(yes, arm, merge, []).unwrap();
+    b.begin_block(Some(arm)).unwrap();
+    b.store(local, updated, None, []).unwrap();
+    b.branch(merge).unwrap();
+    b.begin_block(Some(merge)).unwrap();
+    let loaded = b.load(st, None, local, None, []).unwrap();
+    let first = b.composite_extract(ty, None, loaded, [0]).unwrap();
+    b.store(sink, first, None, []).unwrap();
+
+    let m = finish(b);
+    let f = &m.functions[0];
+    let phi = &f.blocks[2].instructions[0];
+    assert_eq!(phi.class.opcode, Op::Phi);
+    assert_eq!(phi.result_type, Some(st));
+    assert_eq!(
+        phi.operands,
+        [IdRef(init), IdRef(entry), IdRef(updated), IdRef(arm)]
+    );
+    assert!(
+        !f.all_inst_iter()
+            .any(|i| matches!(i.class.opcode, Op::Variable | Op::Load))
+    );
+}
+
+#[test]
+fn unreachable_block_keeps_loaded_local_and_drops_dead_store() {
+    let Fixture {
+        mut b,
+        ty,
+        ptr,
+        sink,
+        one,
+        two,
+        yes,
+        entry,
+    } = fixture();
+    let dead_store_var = b.variable(ptr, None, StorageClass::Function, Some(one));
+    let dead_load_var = b.variable(ptr, None, StorageClass::Function, Some(one));
+    let arm = b.id();
+    let merge = b.id();
+    let dead = b.id();
+    b.selection_merge(merge, SelectionControl::NONE).unwrap();
+    b.branch_conditional(yes, arm, merge, []).unwrap();
+    b.begin_block(Some(arm)).unwrap();
+    b.store(dead_store_var, two, None, []).unwrap();
+    b.store(dead_load_var, two, None, []).unwrap();
+    b.branch(merge).unwrap();
+    b.begin_block(Some(merge)).unwrap();
+    let v1 = b.load(ty, None, dead_store_var, None, []).unwrap();
+    let v2 = b.load(ty, None, dead_load_var, None, []).unwrap();
+    let sum = b.i_add(ty, None, v1, v2).unwrap();
+    b.store(sink, sum, None, []).unwrap();
+    b.ret().unwrap();
+    // Unreachable block with a dead store to dead_store_var and a load of dead_load_var.
+    b.begin_block(Some(dead)).unwrap();
+    b.store(dead_store_var, one, None, []).unwrap();
+    let _dead_v = b.load(ty, None, dead_load_var, None, []).unwrap();
+    b.unreachable().unwrap();
+    b.end_function().unwrap();
+
+    // Assemble directly because finish() appends an extra OpReturn.
+    let bytes: Vec<_> = b
+        .module()
+        .assemble()
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert_eq!(validate(&bytes), None);
+    let out = run(&bytes).expect("optimized");
+    assert_eq!(validate(&out), None);
+    let m = load_bytes(out).unwrap();
+    let f = &m.functions[0];
+    // Only dead_load_var survives; dead_store_var is promoted (and its unreachable store dropped).
+    assert_eq!(
+        f.blocks[0]
+            .instructions
+            .iter()
+            .filter(|i| i.class.opcode == Op::Variable)
+            .count(),
+        1
+    );
+    assert_eq!(
+        f.blocks[2].instructions[0].class.opcode,
+        Op::Phi,
+        "merge block should receive phi for promoted local"
+    );
+    assert_eq!(
+        f.blocks[2].instructions[0].operands,
+        [IdRef(one), IdRef(entry), IdRef(two), IdRef(arm)]
+    );
+    assert!(
+        !f.blocks[3]
+            .instructions
+            .iter()
+            .any(|i| i.class.opcode == Op::Store)
+    );
+}
+

@@ -112,6 +112,8 @@ mod tests_compute_opt;
 mod tests_compute_opt_calls;
 pub(crate) mod reg_opt;
 pub(crate) mod flag_pack;
+#[cfg(test)]
+mod tests_flag_pack;
 mod reg_opt_cfg;
 mod reg_opt_meta;
 pub(crate) mod licm;
