@@ -7,7 +7,6 @@ use victory_spirv::det::{HashMap, HashSet};
 use victory_spirv::ops::Op;
 use victory_spirv::opt::defined_id_index;
 
-pub(super) const OP_NAME: u32 = Op::Name as u32;
 pub(super) const OP_TYPE_INT: u32 = Op::TypeInt as u32;
 pub(super) const OP_TYPE_POINTER: u32 = Op::TypePointer as u32;
 pub(super) const OP_CONSTANT: u32 = Op::Constant as u32;
@@ -17,8 +16,6 @@ pub(super) const OP_FUNCTION_CALL: u32 = Op::FunctionCall as u32;
 pub(super) const OP_VARIABLE: u32 = Op::Variable as u32;
 pub(super) const OP_LOAD: u32 = Op::Load as u32;
 pub(super) const OP_STORE: u32 = Op::Store as u32;
-pub(super) const OP_DECORATE: u32 = Op::Decorate as u32;
-pub(super) const OP_DECORATE_ID: u32 = Op::DecorateId as u32;
 pub(super) const OP_BITCAST: u32 = Op::Bitcast as u32;
 pub(super) const OP_IEQUAL: u32 = Op::IEqual as u32;
 pub(super) const OP_INOT_EQUAL: u32 = Op::INotEqual as u32;
@@ -38,11 +35,6 @@ pub(super) const OP_RETURN: u32 = Op::Return as u32;
 pub(super) const OP_RETURN_VALUE: u32 = Op::ReturnValue as u32;
 pub(super) const OP_UNREACHABLE: u32 = Op::Unreachable as u32;
 pub(super) const OP_TERMINATE_INVOCATION: u32 = 4416;
-pub(super) const OP_PHI: u32 = Op::Phi as u32;
-pub(super) const OP_COMPOSITE_EXTRACT: u32 = Op::CompositeExtract as u32;
-pub(super) const OP_EXT_INST: u32 = Op::ExtInst as u32;
-pub(super) const OP_IMAGE_WRITE: u32 = Op::ImageWrite as u32;
-pub(super) const OP_DECORATE_STRING: u32 = 5632;
 
 pub(super) const SC_FUNCTION: u32 = 7;
 
@@ -389,54 +381,34 @@ pub(super) fn compute_dirty_words(
     (preds, loop_headers, dirty_by_label)
 }
 
-pub(super) fn rewrite_aliases(insts: &mut [Inst], alias: &HashMap<u32, u32>) {
-    if alias.is_empty() {
-        return;
-    }
-    let resolve = |id: u32| alias.get(&id).copied().unwrap_or(id);
-    for inst in insts.iter_mut() {
-        let op = inst.op;
-        let o = &mut inst.ops;
-        match op {
-            OP_BRANCH_CONDITIONAL | OP_SWITCH if !o.is_empty() => o[0] = resolve(o[0]),
-            OP_PHI if o.len() >= 2 => {
-                for p in o[2..].chunks_exact_mut(2) {
-                    p[0] = resolve(p[0]);
-                }
-            }
-            OP_STORE if o.len() >= 2 => {
-                o[0] = resolve(o[0]);
-                o[1] = resolve(o[1]);
-            }
-            OP_LOAD if o.len() >= 3 => o[2] = resolve(o[2]),
-            OP_COMPOSITE_EXTRACT if o.len() >= 3 => o[2] = resolve(o[2]),
-            OP_EXT_INST if o.len() >= 4 => {
-                for x in &mut o[4..] {
-                    *x = resolve(*x);
-                }
-            }
-            OP_FUNCTION_CALL if o.len() >= 3 => {
-                for x in &mut o[3..] {
-                    *x = resolve(*x);
-                }
-            }
-            OP_NAME | OP_DECORATE | OP_DECORATE_ID | OP_DECORATE_STRING | OP_LABEL
-            | OP_BRANCH | OP_LOOP_MERGE | OP_SELECTION_MERGE => {}
-            _ if op == OP_RETURN_VALUE && !o.is_empty() => o[0] = resolve(o[0]),
-            _ if op == OP_IMAGE_WRITE && o.len() >= 3 => {
-                for x in &mut o[0..3] {
-                    *x = resolve(*x);
-                }
-            }
-            _ => {
-                if let Some(Some(1)) = defined_id_index(op as u16)
-                    && o.len() >= 3
-                {
-                    for x in &mut o[2..] {
-                        *x = resolve(*x);
-                    }
-                }
+pub(super) fn rewrite_aliases(insts: &mut [Inst], alias: &HashMap<u32, u32>) -> Option<()> {
+    if !alias.is_empty() {
+        for inst in insts {
+            let resolve = |id: u32| alias.get(&id).copied().unwrap_or(id);
+            if !super::super::guard_spv::rewrite_values(inst.op, &mut inst.ops, resolve) {
+                return None;
             }
         }
     }
+    Some(())
+}
+
+pub(super) fn excluded_flags(insts: &[Inst], protected: &HashSet<u32>) -> Option<HashSet<u32>> {
+    // A Volatile/RelaxedPrecision decoration on a variable or a load must
+    // survive. Do not pack such a flag or forward its loads.
+    let mut excluded = protected.clone();
+    for i in insts {
+        if matches!(i.op, 74 | 75) {
+            return None;
+        }
+        if super::super::guard_spv::is_id_annotation(i.op) && i.op != Op::Name as u32 {
+            excluded.insert(i.ops[0]);
+        }
+    }
+    for i in insts {
+        if i.op == OP_LOAD && excluded.contains(&i.ops[1]) {
+            excluded.insert(i.ops[2]);
+        }
+    }
+    Some(excluded)
 }

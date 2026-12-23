@@ -77,6 +77,8 @@ fn run_emitted_regs(parts: &[Vec<u32>], extra_vreg: Option<u8>) -> (u32, u32) {
         };
         match outcome.vars.get(&id) {
             Some(Val::Int(v)) => *v,
+            // As in archdiff::wg, a retyped register still holds the same raw dword.
+            Some(Val::Float(f)) => f.to_bits(),
             Some(Val::Bool(b)) => u32::from(*b),
             other => panic!("{reg:?} holds {other:?}"),
         }

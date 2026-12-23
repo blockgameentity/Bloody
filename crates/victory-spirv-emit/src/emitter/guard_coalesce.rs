@@ -253,7 +253,8 @@ fn pure_value_op(op: u32, ops: &[u32]) -> bool {
         | OP_BRANCH_CONDITIONAL | OP_SWITCH | OP_SELECTION_MERGE | OP_LOOP_MERGE | OP_LABEL => {
             false
         }
-        OP_EXT_INST => ops.len() >= 4,
+        // GLSL Modf and Frexp write through an output pointer.
+        OP_EXT_INST => ops.len() >= 4 && !matches!(ops[3], 35 | 51),
         _ => (65..=67).contains(&op)
             || (77..=84).contains(&op)
             || (109..=124).contains(&op)
@@ -935,6 +936,15 @@ fn propagate_dom_bounds(bytes: &[u8]) -> Option<Vec<u8>> {
             } else if term.op == OP_BRANCH_CONDITIONAL && o.len() >= 3 {
                 push(o[1], &mut succ, &mut preds);
                 push(o[2], &mut succ, &mut preds);
+            } else if term.op == OP_SWITCH {
+                // Ignoring case edges can turn a join into a single-predecessor
+                // block and incorrectly prove a bound on every incoming path.
+                let ty = info.res_ty.get(&o[0])?;
+                let stride = if info.int_info.get(ty)?.0 > 32 { 3 } else { 2 };
+                push(o[1], &mut succ, &mut preds);
+                for case in o[2..].chunks_exact(stride) {
+                    push(case[stride - 1], &mut succ, &mut preds);
+                }
             }
         }
         let mut reach = vec![false; nb];
@@ -982,7 +992,8 @@ fn propagate_dom_bounds(bytes: &[u8]) -> Option<Vec<u8>> {
         while let Some(frame) = stack.pop() {
             let bi = frame.bi;
             if frame.exit {
-                for (id, prev) in frame.saved_ge32 {
+                // A conjunction may strengthen one bound twice. Undo in stack order.
+                for (id, prev) in frame.saved_ge32.into_iter().rev() {
                     match prev {
                         Some(v) => {
                             ge32.insert(id, v);
@@ -992,7 +1003,7 @@ fn propagate_dom_bounds(bytes: &[u8]) -> Option<Vec<u8>> {
                         }
                     }
                 }
-                for (id, prev) in frame.saved_ge64 {
+                for (id, prev) in frame.saved_ge64.into_iter().rev() {
                     match prev {
                         Some(v) => {
                             ge64.insert(id, v);
@@ -1042,7 +1053,7 @@ fn propagate_dom_bounds(bytes: &[u8]) -> Option<Vec<u8>> {
                 let o = ops_of(&w, i);
                 let resolve = |id: u32| -> u32 {
                     let mut cur = id;
-                    for _ in 0..8 {
+                    for _ in 0..alias.len() {
                         match alias.get(&cur) {
                             Some(&n) if n != cur => cur = n,
                             _ => break,
@@ -1268,7 +1279,7 @@ fn propagate_copies(words: &[u32], alias: &HashMap<u32, u32>) -> Vec<u32> {
         return words.to_vec();
     }
     let resolve = |mut id: u32| -> u32 {
-        for _ in 0..8 {
+        for _ in 0..alias.len() {
             match alias.get(&id) {
                 Some(&n) if n != id => id = n,
                 _ => break,
@@ -1279,6 +1290,7 @@ fn propagate_copies(words: &[u32], alias: &HashMap<u32, u32>) -> Vec<u32> {
     let mut out = Vec::with_capacity(words.len());
     out.extend_from_slice(&words[..5]);
     let mut at = 5usize;
+    let mut in_function = false;
     while at < words.len() {
         let len = (words[at] >> 16) as usize;
         let op = words[at] & 0xffff;
@@ -1295,59 +1307,19 @@ fn propagate_copies(words: &[u32], alias: &HashMap<u32, u32>) -> Vec<u32> {
             at += len;
             continue;
         }
-        let mut buf: Vec<u32> = Vec::with_capacity(len);
-        buf.push(words[at]);
-        buf.extend_from_slice(ops);
-        match op {
-            OP_BRANCH_CONDITIONAL | OP_SWITCH if buf.len() >= 2 => {
-                buf[1] = resolve(buf[1]);
-            }
-            OP_PHI if buf.len() >= 3 => {
-                for p in buf[3..].chunks_exact_mut(2) {
-                    p[0] = resolve(p[0]);
-                }
-            }
-            OP_STORE if buf.len() >= 3 => {
-                buf[1] = resolve(buf[1]);
-                buf[2] = resolve(buf[2]);
-            }
-            OP_LOAD if buf.len() >= 4 => {
-                buf[3] = resolve(buf[3]);
-            }
-            OP_COMPOSITE_EXTRACT if buf.len() >= 4 => {
-                buf[3] = resolve(buf[3]);
-            }
-            OP_EXT_INST if buf.len() >= 5 => {
-                for x in &mut buf[5..] {
-                    *x = resolve(*x);
-                }
-            }
-            OP_FUNCTION_CALL if buf.len() >= 4 => {
-                for x in &mut buf[4..] {
-                    *x = resolve(*x);
-                }
-            }
-            OP_LABEL | OP_BRANCH | OP_LOOP_MERGE | OP_SELECTION_MERGE => {}
-            _ if super::guard_spv::is_id_annotation(op) => {}
-            _ if op == Op::ReturnValue as u32 && buf.len() >= 2 => {
-                buf[1] = resolve(buf[1]);
-            }
-            _ if op == Op::ImageWrite as u32 && buf.len() >= 4 => {
-                for x in &mut buf[1..4] {
-                    *x = resolve(*x);
-                }
-            }
-            _ => {
-                if let Some(Some(1)) = defined_id_index(op as u16)
-                    && buf.len() >= 4
-                {
-                    for x in &mut buf[3..] {
-                        *x = resolve(*x);
-                    }
-                }
+        let start = out.len();
+        out.extend_from_slice(&words[at..at + len]);
+        if op == OP_FUNCTION {
+            in_function = true;
+        } else if op == OP_FUNCTION_END {
+            in_function = false;
+        } else if in_function && op != OP_LABEL {
+            // In particular, never substitute a coincident literal (shuffle lanes,
+            // image operand masks, etc.) or a word in a global constant.
+            if !super::guard_spv::rewrite_values(op, &mut out[start + 1..], resolve) {
+                return words.to_vec(); // retain the valid OpCopyObject definitions
             }
         }
-        out.extend_from_slice(&buf);
         at += len;
     }
     out
@@ -1632,15 +1604,15 @@ fn match_then_loads(
                     return None;
                 }
                 let &(base, off, ptr_ty, uses_off) = ptr_to_addr.get(&ptr)?;
-                let mut align = 4u32;
-                if o.len() >= 4 {
-                    let mask = o[3];
-                    if mask & memory_access::VOLATILE != 0 {
-                        return None;
-                    }
-                    if mask & memory_access::ALIGNED != 0 && o.len() >= 5 {
-                        align = o[4];
-                    }
+                // Re-emission retains only Aligned. Never discard memory semantics.
+                if o.len() != 5 || o[3] != memory_access::ALIGNED {
+                    return None;
+                }
+                let align = o[4];
+                // The original then-block disappears, including intermediate sums
+                // and loads. An address depending on one would become undefined.
+                if base_add.contains_key(&base) || seen_res.contains(&base) {
+                    return None;
                 }
                 if align < 4 {
                     return None;
@@ -1966,7 +1938,12 @@ fn coalesce_chains(bytes: &[u8]) -> Option<Vec<u8>> {
                             continue;
                         };
                         for gl in &mut chain {
-                            if o[0] != gl.elem_ty {
+                            // Folding a tail select changes the vector itself on
+                            // the slow path. Require unique extracts for every use,
+                            // excluding duplicate lanes and raw vector consumers.
+                            if o[0] != gl.elem_ty
+                                || all_uses.get(&gl.phi_id).map(Vec::len) != Some(gl.extracts.len())
+                            {
                                 continue;
                             }
                             if let Some((&lane, &ext_id)) =

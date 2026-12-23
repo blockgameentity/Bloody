@@ -23,12 +23,12 @@ use std::collections::{HashMap, HashSet};
 
 use victory_spirv::enums::StorageClass;
 use victory_spirv::ops::Op;
-use victory_spirv::opt::{defined_id_index, rewrite_uses};
+use victory_spirv::opt::defined_id_index;
 
 use super::guard_spv::{
     Inst, OP_BITCAST, OP_CONSTANT, OP_DECORATE, OP_DECORATE_ID, OP_DECORATE_STRING, OP_FUNCTION,
-    OP_LABEL, OP_LOOP_MERGE, OP_SELECT, OP_SELECTION_MERGE, OP_SWITCH, OP_TYPE_INT, def_id, encode,
-    find_functions, ops_of, to_bytes, to_words,
+    OP_LABEL, OP_LOOP_MERGE, OP_SELECT, OP_SELECTION_MERGE, OP_TYPE_INT, def_id, encode,
+    find_functions, ops_of, rewrite_values as rewrite_uses_sw, to_bytes, to_words,
 };
 
 const OP_TYPE_FLOAT: u32 = Op::TypeFloat as u32;
@@ -279,42 +279,15 @@ struct FInst {
 }
 
 fn inst_uses_sw(op: u32, ops: &[u32]) -> Option<Vec<u32>> {
-    if op == OP_SWITCH {
-        if ops.len() < 2 || !(ops.len() - 2).is_multiple_of(2) {
-            return None;
-        }
-        let mut out = Vec::with_capacity(2 + (ops.len() - 2) / 2);
-        out.push(ops[0]);
-        out.push(ops[1]);
-        for pair in ops[2..].chunks_exact(2) {
-            out.push(pair[1]);
-        }
-        return Some(out);
-    }
     let mut copy = ops.to_vec();
     let mut out = Vec::with_capacity(ops.len());
-    if !rewrite_uses(op as u16, &mut copy, |id| {
+    if !rewrite_uses_sw(op, &mut copy, |id| {
         out.push(id);
         id
     }) {
         return None;
     }
     Some(out)
-}
-
-fn rewrite_uses_sw(op: u32, ops: &mut [u32], mut f: impl FnMut(u32) -> u32) -> bool {
-    if op == OP_SWITCH {
-        if ops.len() < 2 || !(ops.len() - 2).is_multiple_of(2) {
-            return false;
-        }
-        ops[0] = f(ops[0]);
-        ops[1] = f(ops[1]);
-        for pair in ops[2..].chunks_exact_mut(2) {
-            pair[1] = f(pair[1]);
-        }
-        return true;
-    }
-    rewrite_uses(op as u16, ops, f)
 }
 
 struct FnIndex {
@@ -419,7 +392,7 @@ fn is_int_eq_op(op: u32, len: usize) -> bool {
     matches!(op, OP_IEQUAL | OP_INOT_EQUAL) && len == 4
 }
 
-fn is_int_sign_ignoring_consumer(op: u32) -> bool {
+pub(super) fn is_int_sign_ignoring_consumer(op: u32) -> bool {
     matches!(
         op,
         OP_IADD

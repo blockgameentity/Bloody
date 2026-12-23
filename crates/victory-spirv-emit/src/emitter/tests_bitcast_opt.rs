@@ -334,6 +334,10 @@ fn strips_int_sign_bitcasts_only_for_sign_ignoring_ops() {
 
     let spv = finish_compute(b, ctx);
     let (opt, stats) = assert_opt_equiv(&spv, &[0xffff_fff0, 3], 2);
+    let narrow = super::cast_join::run(&spv).unwrap();
+    validate(&narrow);
+    assert_eq!(count_op(&spv, Op::Bitcast) - count_op(&narrow, Op::Bitcast), 2);
+    assert_eq!(run_spv(&narrow, &[0xffff_fff0, 3], 2), run_spv(&spv, &[0xffff_fff0, 3], 2));
     assert!(
         stats.retyped_int_ops >= 1 || stats.stripped_sign_bc >= 1,
         "expected int sign cleanup, got {stats:?}"
@@ -457,4 +461,52 @@ fn loop_back_edge_phi_retypes_and_validates() {
     let (opt, stats) = assert_opt_equiv(&spv, &[1.0f32.to_bits(), 0.5f32.to_bits()], 1);
     assert!(stats.retyped_phis >= 1, "expected loop phi retype, got {stats:?}");
     assert!(count_op(&opt, Op::Bitcast) < count_op(&spv, Op::Bitcast));
+}
+
+#[test]
+fn closed_cast_joins_route_raw_float_bits() {
+    let mut b = Builder::new();
+    let ctx = begin_compute(&mut b);
+    let x = load_slot(&mut b, &ctx, 0);
+    let y = load_slot(&mut b, &ctx, 1);
+    let flag = load_slot(&mut b, &ctx, 2);
+    let base = load_out_base(&mut b, &ctx, 3);
+    let zero = b.constant_u32(0);
+    let cond = raw(&mut b, Op::INotEqual, ctx.bool_, &[flag, zero]);
+    let a = raw(&mut b, Op::Bitcast, ctx.f32_, &[x]);
+    let c = raw(&mut b, Op::Bitcast, ctx.f32_, &[y]);
+    let ai = raw(&mut b, Op::Bitcast, ctx.i32_, &[a]);
+    let ci = raw(&mut b, Op::Bitcast, ctx.i32_, &[c]);
+    let sel = raw(&mut b, Op::Select, ctx.i32_, &[cond, ai, ci]);
+    let sf = raw(&mut b, Op::Bitcast, ctx.f32_, &[sel]);
+    let su = raw(&mut b, Op::Bitcast, ctx.u32_, &[sf]);
+    store_out(&mut b, &ctx, base, 0, su);
+
+    let left = b.reserve_label();
+    let right = b.reserve_label();
+    let merge = b.reserve_label();
+    b.selection_merge(merge, 0);
+    b.branch_conditional(cond, left, right);
+    b.label(left.label);
+    let li = raw(&mut b, Op::Bitcast, ctx.i32_, &[a]);
+    b.branch(merge);
+    b.label(right.label);
+    let ri = raw(&mut b, Op::Bitcast, ctx.i32_, &[c]);
+    b.branch(merge);
+    b.label(merge.label);
+    let p = raw(&mut b, Op::Phi, ctx.i32_, &[li, left.label, ri, right.label]);
+    let pf = raw(&mut b, Op::Bitcast, ctx.f32_, &[p]);
+    let pu = raw(&mut b, Op::Bitcast, ctx.u32_, &[pf]);
+    store_out(&mut b, &ctx, base, 1, pu);
+    let orig = finish_compute(b, ctx);
+    let out = super::cast_join::run(&orig).unwrap();
+    validate(&orig);
+    validate(&out);
+    assert_eq!(count_op(&orig, Op::Bitcast) - count_op(&out, Op::Bitcast), 6);
+    for bits in [0x8000_0000, 0x7fc0_1234, 0xff80_1234, 1, 0x7f80_0000] {
+        for input in [[bits, 0, 1], [0, bits, 0]] {
+            assert_eq!(run_spv(&orig, &input, 2), [bits; 2]);
+            assert_eq!(run_spv(&out, &input, 2), [bits; 2]);
+        }
+    }
 }

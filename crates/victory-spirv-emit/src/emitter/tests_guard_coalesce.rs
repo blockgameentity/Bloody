@@ -317,6 +317,9 @@ fn dominating_bound_eliminates_nested_check() {
     let outer_cmp = b.ule(bool_, c32, len);
     let outer_avail = b.select(u32_, outer_cmp, reach, z);
     let outer_ok = b.uge(bool_, outer_avail, c64);
+    // Two facts on len in one frame must both unwind at the merge.
+    let weak = b.uge(bool_, len, c16);
+    let outer_ok = b.logical_and(bool_, weak, outer_ok);
     let outer_t = b.reserve_label().label;
     let outer_m = b.reserve_label().label;
     let (otb, omb) = (b.at(outer_t), b.at(outer_m));
@@ -343,6 +346,11 @@ fn dominating_bound_eliminates_nested_check() {
     b.branch(omb);
 
     b.label(outer_m);
+    let c8 = b.constant_u32(8);
+    let after_guard = b.uge(bool_, len, c8);
+    let marker = b.select(u32_, after_guard, c16, z);
+    let dst = b.convert_u_to_ptr(p_u32, base);
+    b.store_aligned(dst, marker, 4);
     b.return_void();
     b.end_function(f);
     let before = b.finish();
@@ -353,14 +361,15 @@ fn dominating_bound_eliminates_nested_check() {
     validate(&after);
     assert_eq!(count_op(&after, Op::BranchConditional), 1, "inner branch must disappear");
     assert_eq!(count_op(&after, Op::ULessThanEqual), 1, "inner ULE must disappear");
-    assert_eq!(count_op(&after, Op::UGreaterThanEqual), 1, "inner UGE must disappear");
-    assert_eq!(count_op(&after, Op::Select), 1, "inner Select must disappear");
+    assert_eq!(count_op(&after, Op::UGreaterThanEqual), 3, "inner UGE must disappear");
+    assert_eq!(count_op(&after, Op::Select), 2, "inner Select must disappear");
 
     // Verify semantics on boundary inputs: len=32, reach=64 writes; len=31 or reach=63 does not!
     let base = 0x1000_0000u64;
-    for (len, reach, expect_write) in [(32, 64, true), (31, 64, false), (32, 63, false), (100, 100, true)] {
+    for (len, reach, expect_write) in [(0, 64, false), (32, 64, true), (31, 64, false), (32, 63, false), (100, 100, true)] {
         let mut mem = StrictMem::new(base, &[0], reach, len, &[]);
         sim::run_hooked(&after, &[], &mut mem);
+        assert_eq!(mem.stores.pop(), Some((base, if len >= 8 { 16 } else { 0 })));
         assert_eq!(!mem.stores.is_empty(), expect_write, "len={len} reach={reach}");
     }
 }

@@ -106,6 +106,7 @@ pub(crate) fn run(spirv: &[u8]) -> Option<(Vec<u8>, Stats)> {
 /// Bit-packs eligible constant-only `Function` `int` flag variables, skipping IDs in `protected`.
 pub(crate) fn run_excluding(spirv: &[u8], protected: &HashSet<u32>) -> Option<(Vec<u8>, Stats)> {
     let (header, mut insts) = parse_module(spirv)?;
+    let excluded = cfg::excluded_flags(&insts, protected)?;
     let mut bool_ty = 0;
     let mut i32_ty = 0;
     let mut u32_ty = 0;
@@ -173,7 +174,7 @@ pub(crate) fn run_excluding(spirv: &[u8], protected: &HashSet<u32>) -> Option<(V
     let mut stats = Stats::default();
     let mut removed_vars: HashSet<u32> = HashSet::default();
     for &(fs, fe) in funcs.iter().rev() {
-        if let Some((new_body, fn_removed)) = pack_function(&insts[fs + 1..fe], &mut ctx, protected, &mut stats) {
+        if let Some((new_body, fn_removed)) = pack_function(&insts[fs + 1..fe], &mut ctx, &excluded, &mut stats) {
             removed_vars.extend(fn_removed);
             insts.splice(fs + 1..fe, new_body);
         }
@@ -558,7 +559,7 @@ fn pack_function(body: &[Inst], ctx: &mut Ctx, protected: &HashSet<u32>, stats: 
         out.push(i.clone());
     }
     flush_all(&mut word_state, &mut word_pending_cnt, ctx, &mut out, stats);
-    rewrite_aliases(&mut out, &copy_alias);
+    rewrite_aliases(&mut out, &copy_alias)?;
 
     stats.vars_packed += slots.len();
     stats.pack_words += bins.len();

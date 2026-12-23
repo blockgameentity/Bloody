@@ -349,3 +349,15 @@ pub(super) fn merge_insert_pos(insts: &[Inst], bs: usize, be: usize) -> usize {
     }
     pos
 }
+
+/// Rewrite value uses only. A switch's only value is the selector, independently
+/// of the literal width. Fail closed if the opcode's operand layout is unknown.
+pub(super) fn rewrite_values(op: u32, ops: &mut [u32], mut map: impl FnMut(u32) -> u32) -> bool {
+    if op == OP_SWITCH {
+        let Some(selector) = ops.first_mut() else { return false };
+        *selector = map(*selector);
+        true
+    } else {
+        victory_spirv::opt::rewrite_uses(op as u16, ops, map)
+    }
+}

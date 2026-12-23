@@ -374,7 +374,7 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
         let mut fn_remap: HashMap<u32, u32> = HashMap::new();
         let resolve_b = |id: u32, remap: &HashMap<u32, u32>| -> u32 {
             let mut cur = id;
-            for _ in 0..8 {
+            for _ in 0..remap.len() {
                 if let Some(&n) = remap.get(&cur) {
                     cur = n;
                 } else {

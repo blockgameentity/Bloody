@@ -132,6 +132,7 @@ mod fn_mem_opt_dse;
 #[cfg(test)]
 mod tests_fn_mem_opt;
 pub(crate) mod bitcast_opt;
+mod cast_join;
 pub(crate) mod scalar_opt;
 pub(crate) mod flag_pack;
 #[cfg(test)]

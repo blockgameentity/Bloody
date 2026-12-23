@@ -19,7 +19,7 @@
 //! every surviving barrier advances `xphase` by exactly 1.
 
 use victory_spirv::det::{HashMap, HashSet};
-use victory_spirv::opt::{defined_id_index, rewrite_uses};
+use victory_spirv::opt::defined_id_index;
 
 const OP_CAPABILITY: u32 = 17;
 const OP_TYPE_BOOL: u32 = 20;
@@ -38,8 +38,6 @@ const OP_BITCAST: u32 = 124;
 const OP_IADD: u32 = 128;
 const OP_ISUB: u32 = 130;
 const OP_IMUL: u32 = 132;
-const OP_FADD: u32 = 129;
-const OP_FMUL: u32 = 133;
 const OP_SELECT: u32 = 169;
 const OP_IEQUAL: u32 = 170;
 const OP_BITWISE_OR: u32 = 197;
@@ -445,7 +443,7 @@ fn classify_read_idx(
         if ctx.is_const(off, 0) {
             return ReadKind::Lane0;
         }
-        if ctx.const_val.contains_key(&off) {
+        if ctx.const_val.get(&off).is_some_and(|&v| v < 64) {
             return ReadKind::UniformLane { lane: off, lane_is_masked63: true };
         }
         if let Some(oi) = defs.get(&off)
@@ -455,9 +453,6 @@ fn classify_read_idx(
             && uniform_ids.contains(&oi.ops[2])
         {
             return ReadKind::UniformLane { lane: oi.ops[2], lane_is_masked63: false };
-        }
-        if uniform_ids.contains(&off) {
-            return ReadKind::UniformLane { lane: off, lane_is_masked63: false };
         }
     }
     ReadKind::Other
@@ -489,52 +484,17 @@ fn is_subgroup_uniform(val: u32, defs: &HashMap<u32, &Inst>, ctx: &ModuleCtx, de
     match i.op {
         OP_GROUP_IADD | OP_GROUP_FADD | OP_GROUP_SMIN | OP_GROUP_UMIN | OP_GROUP_FMIN
         | OP_GROUP_SMAX | OP_GROUP_UMAX | OP_GROUP_FMAX | OP_GROUP_OR | OP_GROUP_AND
-        | OP_GROUP_XOR => i.ops.len() >= 4 && ctx.is_const(i.ops[2], 3),
+        | OP_GROUP_XOR => {
+            // Only GroupOperation Reduce. Scans and clustered reductions vary by lane.
+            i.ops.len() == 5 && ctx.is_const(i.ops[2], 3) && i.ops[3] == 0
+        }
         OP_BITCAST | OP_COPY_OBJECT if i.ops.len() == 3 => {
             is_subgroup_uniform(i.ops[2], defs, ctx, depth - 1)
         }
-        // Butterfly reductions from wave_reduce / console code:
-        // The last step combines `OpGroupNonUniformShuffle(prev, 16..)` (or `ShuffleXor`)
-        // with `prev` via NMin/NMax/FAdd/IAdd/Bitwise*. For our specific pattern check, we recognize
-        // any 5-stage butterfly ending in a shuffle with XOR 16/offset 16 (covers 16-lane pairs).
-        OP_EXT_INST if i.ops.len() == 6 => {
-            // NMin/NMax/FMin/FMax (GLSL.std.450 37/40/79/80)
-            is_butterfly_final_pair(i.ops[4], i.ops[5], defs, ctx)
-                || is_butterfly_final_pair(i.ops[5], i.ops[4], defs, ctx)
-        }
-        OP_FADD | OP_IADD | OP_FMUL | OP_BITWISE_OR | OP_BITWISE_AND | OP_BITWISE_XOR
-            if i.ops.len() == 4 =>
-        {
-            is_butterfly_final_pair(i.ops[2], i.ops[3], defs, ctx)
-                || is_butterfly_final_pair(i.ops[3], i.ops[2], defs, ctx)
-        }
+        // A shuffle combined with its input only proves pairwise agreement
+        // at best. It does not establish a complete reduction over 32 lanes.
         _ => false,
     }
-}
-
-fn is_butterfly_final_pair(a: u32, b: u32, defs: &HashMap<u32, &Inst>, ctx: &ModuleCtx) -> bool {
-    let unwrap = |mut x: u32| -> u32 {
-        for _ in 0..3 {
-            match defs.get(&x) {
-                Some(i) if matches!(i.op, OP_BITCAST | OP_COPY_OBJECT) && i.ops.len() == 3 => {
-                    x = i.ops[2];
-                }
-                _ => break,
-            }
-        }
-        x
-    };
-    let a = unwrap(a);
-    let b = unwrap(b);
-    let Some(ai) = defs.get(&a) else { return false };
-    if matches!(ai.op, OP_GROUP_SHUFFLE | OP_GROUP_SHUFFLE_XOR)
-        && ai.ops.len() == 5
-        && ctx.is_const(ai.ops[2], 3)
-        && unwrap(ai.ops[3]) == b
-    {
-        return true;
-    }
-    false
 }
 
 /// Pure, side-effect-free instruction allowed inside a reduction combine chain (rule 2) or hoisted
@@ -647,11 +607,11 @@ pub(crate) fn run(spirv: &[u8]) -> Option<(Vec<u8>, Stats)> {
                     .first()
                     .is_some_and(|id| replacements.contains_key(id) && !live_defs.contains(id)))
         });
-        for i in &mut insts {
-            if super::guard_spv::is_id_annotation(i.op) {
-                continue;
+        let start = insts.iter().position(|i| i.op == OP_FUNCTION)?;
+        for i in &mut insts[start..] {
+            if !super::guard_spv::rewrite_values(i.op, &mut i.ops, |id| resolve_rep(id, &replacements)) {
+                return None;
             }
-            rewrite_uses(i.op as u16, &mut i.ops, |id| resolve_rep(id, &replacements));
         }
     }
 
@@ -713,7 +673,7 @@ fn optimize_function(
             *fn_uses.entry(op_id).or_default() += 1;
         }
     }
-    let uniform_ids = compute_uniform_ids(body, &fn_defs, ctx);
+    let uniform_ids = compute_uniform_ids(body, ctx);
 
     let mut out: Vec<Inst> = Vec::new();
     let mut changed = false;
@@ -754,30 +714,10 @@ fn optimize_function(
 /// Identifies SSA IDs whose value is guaranteed wave-uniform (same across all 64 lanes of a console
 /// wave), such as constants, `FindILsb`/`BitCount` of exchanged ballots, or results derived purely
 /// from wave-uniform inputs.
-fn compute_uniform_ids(body: &[Inst], defs: &HashMap<u32, &Inst>, ctx: &ModuleCtx) -> HashSet<u32> {
+fn compute_uniform_ids(body: &[Inst], ctx: &ModuleCtx) -> HashSet<u32> {
     let mut u: HashSet<u32> = ctx.all_consts.clone();
-    // Exchange results that read `idx ^ 32` combine own ballot + partner ballot -> symmetric = uniform.
-    let mut partner_exchanges: HashSet<u32> = HashSet::default();
-    for i in body {
-        if i.op == OP_LOAD
-            && i.ops.len() >= 3
-            && let Some(ac) = defs.get(&i.ops[2])
-            && ac.op == OP_ACCESS_CHAIN
-            && ac.ops.len() == 4
-            && ac.ops[2] == ctx.wg_array
-            && let Some(slot) = defs.get(&ac.ops[3])
-            && slot.op == OP_IADD
-            && slot.ops.len() == 4
-            && let Some(off) = defs.get(&slot.ops[3])
-            && off.op == OP_BITWISE_XOR
-            && off.ops.len() == 4
-            && is_local_idx_load(off.ops[2], defs, ctx.local_idx_var)
-            && ctx.is_const(off.ops[3], 32)
-        {
-            partner_exchanges.insert(i.ops[1]);
-        }
-    }
-    // Propagate wave-uniformity forward across pure ops and ballot-combine selects.
+    // A partner-slot load alone does not establish that the other half
+    // published the same ballot. Only propagate from proven uniform operands.
     for _ in 0..16 {
         let before = u.len();
         for i in body {
@@ -787,24 +727,7 @@ fn compute_uniform_ids(body: &[Inst], defs: &HashMap<u32, &Inst>, ctx: &ModuleCt
             }
             if i.op == OP_SELECT && i.ops.len() == 5 {
                 let (cond, a, b) = (i.ops[2], i.ops[3], i.ops[4]);
-                // Select of `(own_ballot, other_ballot)` by `half == 0` produces uniform lo/hi words!
-                let is_half_select = defs.get(&cond).is_some_and(|ci| {
-                    ci.op == OP_IEQUAL
-                        && ci.ops.len() == 4
-                        && ctx.is_const(ci.ops[3], 0)
-                        && defs.get(&ci.ops[2]).is_some_and(|hi| {
-                            hi.op == OP_BITWISE_AND
-                                && hi.ops.len() == 4
-                                && is_local_idx_load(hi.ops[2], defs, ctx.local_idx_var)
-                                && ctx.is_const(hi.ops[3], 32)
-                        })
-                });
-                let is_ballot_pair = (partner_exchanges.contains(&a)
-                    && ballot_cond_of(b, defs, ctx).is_some())
-                    || (partner_exchanges.contains(&b) && ballot_cond_of(a, defs, ctx).is_some());
-                if (is_half_select && is_ballot_pair)
-                    || (u.contains(&cond) && u.contains(&a) && u.contains(&b))
-                {
+                if u.contains(&cond) && u.contains(&a) && u.contains(&b) {
                     u.insert(def);
                 }
             } else if i.op == OP_EXT_INST && i.ops.len() >= 5 {
@@ -1937,6 +1860,28 @@ mod tests {
         assert_eq!(stats.barriers_after, 1);
         assert_eq!(stats.dup_ballots, 1);
         assert_eq!(stats.batched_merges, 1);
+    }
+
+    #[test]
+    fn only_full_reductions_prove_subgroup_uniformity() {
+        let header = [victory_spirv::MAGIC, victory_spirv::VERSION, 0, 100, 0];
+        let mut insts = base_header_and_types();
+        let mut id = 70;
+        push_exchange(&mut insts, &mut id, 20, 21, 20, false);
+        let ctx = detect_context(&header, &insts).unwrap();
+        let body = [
+            i(OP_GROUP_IADD, vec![3, 50, 23, 0, 21]),
+            i(OP_GROUP_IADD, vec![3, 51, 23, 1, 21]),
+            i(OP_GROUP_IADD, vec![3, 52, 23, 2, 21]),
+            i(OP_GROUP_IADD, vec![3, 53, 23, 3, 21, 22]),
+            i(OP_GROUP_SHUFFLE_XOR, vec![3, 54, 23, 51, 21]),
+            i(OP_IADD, vec![3, 55, 54, 51]),
+        ];
+        let defs = body.iter().map(|ins| (ins.ops[1], ins)).collect();
+        assert!(is_subgroup_uniform(50, &defs, &ctx, 4));
+        for id in 51..=55 {
+            assert!(!is_subgroup_uniform(id, &defs, &ctx, 4));
+        }
     }
 
     #[test]

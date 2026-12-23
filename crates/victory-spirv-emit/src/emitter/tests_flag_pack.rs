@@ -287,3 +287,15 @@ fn sample_flag_pack_dump() {
     }
     let _ = flag_pack::enabled();
 }
+
+#[test]
+fn decorated_locals_and_loads_stay_unpacked() {
+    let (header, mut insts) = parse_module(&sample_module(None, None)).unwrap();
+    // Excluding two of the three flags leaves no pair to pack.
+    for id in [30, 41] {
+        insts.insert(4, i(Op::Decorate as u32, vec![id, 0])); // RelaxedPrecision
+    }
+    let bytes = encode(header[3], &insts);
+    validate(&bytes);
+    assert!(run(&bytes).is_none());
+}

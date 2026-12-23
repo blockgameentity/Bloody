@@ -3,7 +3,6 @@
 use std::collections::{HashMap, HashSet};
 
 use victory_spirv::enums::memory_access;
-use victory_spirv::opt::rewrite_uses;
 
 use super::guard_dyn_match::{
     DynLoad, ExtraMeta, OP_BITCAST, OP_BITWISE_AND, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT,
@@ -11,7 +10,7 @@ use super::guard_dyn_match::{
 };
 use super::guard_spv::{
     GLSL_UMAX, GLSL_UMIN, Inst, ModMeta, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_EXT_INST, OP_ISUB,
-    OP_LABEL, OP_SELECT, OP_SELECTION_MERGE, OP_SWITCH, OP_UGT_EQ, OP_ULT, encode,
+    OP_LABEL, OP_SELECT, OP_SELECTION_MERGE, OP_UGT_EQ, OP_ULT, encode, rewrite_values,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -186,7 +185,6 @@ pub(super) fn emit_chain(
     let skip_set: HashSet<usize> = hoisted_seps.iter().copied().collect();
     let slow_start_idx = chain[0].sm_idx;
     let slow_end_idx = last.after_unpack_idx;
-    let last_merge_end = last.merge_range.1;
     let first_hdr_lbl = chain[0].hdr_lbl;
     let first_merge_phi_idx = chain[0].merge_range.0 + 1;
     let remap_id = |id: u32| {
@@ -231,9 +229,9 @@ pub(super) fn emit_chain(
                     pair[1] = slow_lbl;
                 }
             }
-        } else if idx >= slow_end_idx && idx < last_merge_end {
-            let _ = rewrite_uses(ins.op as u16, &mut words[1..], remap_id);
-        } else if idx >= fstart && idx <= fend && (idx < slow_start_idx || idx >= last_merge_end) {
+        } else if idx >= fstart && idx <= fend && (idx < slow_start_idx || idx >= slow_end_idx) {
+            // The final merge tail can itself dispatch on a loaded value.
+            // Rewrite its switch selector just like users in later blocks.
             if ins.op == OP_PHI {
                 for pair in words[3..].chunks_exact_mut(2) {
                     if pair[1] == last_merge_lbl {
@@ -241,10 +239,8 @@ pub(super) fn emit_chain(
                     }
                     pair[0] = remap_id(pair[0]);
                 }
-            } else if ins.op == OP_SWITCH && words.len() >= 2 {
-                words[1] = remap_id(words[1]);
-            } else {
-                let _ = rewrite_uses(ins.op as u16, &mut words[1..], remap_id);
+            } else if !rewrite_values(ins.op, &mut words[1..], remap_id) {
+                return None;
             }
         }
         fn_out.extend_from_slice(&words);

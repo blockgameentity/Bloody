@@ -557,9 +557,13 @@ fn cse(spirv: &[u8]) -> Option<Vec<u8>> {
                         }
                         (o[1], o[0], Key::Pure(i.op, o[0], vec![num_vn, den_vn]), false, true)
                     } else if is_pure_key_op(i.op, o, &glsl_sets) {
-                        let ops: Vec<u32> = o[2..].iter().map(|&w| map_vn(&vn, w)).collect();
+                        // OpExtInst has an import ID and a literal instruction number.
+                        // A coincident SSA number must never change Floor into Fract, etc.
+                        let first_arg = if i.op == Op::ExtInst as u32 { 4 } else { 2 };
+                        let mut ops = o[2..first_arg].to_vec();
+                        ops.extend(o[first_arg..].iter().map(|&w| map_vn(&vn, w)));
                         let qd = (i.op == Op::Bitcast as u32 || i.op == Op::ISub as u32 || i.op == Op::ExtInst as u32)
-                            && ops.iter().any(|w| from_query.contains(w));
+                            && ops[first_arg - 2..].iter().any(|w| from_query.contains(w));
                         (o[1], o[0], Key::Pure(i.op, o[0], ops), false, qd)
                     } else {
                         continue;
