@@ -6,13 +6,15 @@
 //! entries through `Watch` so early stalls never starve later streamed textures.
 //! `VICTORY_TEX_LAZY=0` makes images inline again.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
+use rustc_hash::FxHashMap;
 
 use crate::resource::ResourceDesc;
+use crate::sharded::Sharded;
 
 fn workers() -> usize {
     (std::thread::available_parallelism().map_or(4, |n| n.get()) / 3).clamp(3, 8)
@@ -22,9 +24,18 @@ const QUEUE_MOST: usize = (victory_vulkan::pipeline::SAMPLED_COUNT / 2) as usize
 const RETRY_AFTER: Duration = Duration::from_millis(100);
 
 /// Whether images are made on workers (default; `VICTORY_TEX_LAZY=0` is inline).
+#[inline]
 pub(crate) fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEX_LAZY").is_none_or(|v| v != "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let on = std::env::var_os("VICTORY_TEX_LAZY").is_none_or(|v| v != "0");
+            ON.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
 }
 
 /// What a descriptor slot wants: the texture at `addr` matching `words`.
@@ -59,14 +70,14 @@ pub(super) enum Finish { Write, Superseded, Failed }
 /// stalls never starve later streamed textures.
 #[derive(Default)]
 struct Watch {
-    entries: HashMap<u64, (Want, Instant)>,
+    entries: FxHashMap<u64, (Want, Instant)>,
     ring: VecDeque<u64>,
     cap: usize,
 }
 
 impl Watch {
     fn new(cap: usize) -> Self {
-        Self { entries: HashMap::new(), ring: VecDeque::new(), cap }
+        Self { entries: FxHashMap::default(), ring: VecDeque::new(), cap }
     }
 
     fn push(&mut self, slot: u64, want: Want, due: Instant) {
@@ -83,10 +94,16 @@ impl Watch {
         self.ring.push_back(slot);
     }
 
-    fn remove(&mut self, slot: u64) { self.entries.remove(&slot); }
+    #[inline]
+    fn remove(&mut self, slot: u64) {
+        if !self.entries.is_empty() {
+            self.entries.remove(&slot);
+        }
+    }
     fn is_empty(&self) -> bool { self.entries.is_empty() }
 
     fn retire_range(&mut self, start: u64, end: u64) {
+        if self.entries.is_empty() { return; }
         self.entries.retain(|&slot, _| slot < start || slot >= end);
         if self.entries.is_empty() { self.ring.clear(); }
     }
@@ -118,7 +135,7 @@ impl Watch {
 /// The queue: pure data, unit-tested without a device.
 #[derive(Default)]
 pub(super) struct Wants {
-    entries: HashMap<u64, Entry>,
+    entries: FxHashMap<u64, Entry>,
     order: VecDeque<u64>,
     queued: usize,
     cap: usize,
@@ -201,16 +218,17 @@ impl Wants {
         None
     }
 
-    pub(super) fn take_batch(
+    pub(super) fn take_batch_into(
         &mut self,
+        out: &mut Vec<(u64, Want)>,
         max: usize,
         now: Instant,
         watch_turn: bool,
         max_scan: usize,
         slot_live: impl Fn(u64, &[u32; 3]) -> bool,
         addr_ready: impl Fn(u64) -> bool,
-    ) -> Vec<(u64, Want)> {
-        let mut out = Vec::with_capacity(max);
+    ) {
+        out.clear();
         if watch_turn {
             while out.len() < max {
                 let Some(job) = self.take_watch(now, max_scan, &slot_live, &addr_ready) else { break };
@@ -227,7 +245,6 @@ impl Wants {
                 out.push(job);
             }
         }
-        out
     }
 
     pub(super) fn finish(&mut self, slot: u64, want: &Want, made: bool, now: Instant) -> Finish {
@@ -247,13 +264,15 @@ impl Wants {
     pub(super) fn queued(&self) -> usize { self.queued }
 
     pub(super) fn retire_range(&mut self, start: u64, end: u64) {
-        self.entries.retain(|&slot, e| {
-            let keep = slot < start || slot >= end;
-            if !keep && e.phase == Phase::Queued {
-                self.queued = self.queued.saturating_sub(1);
-            }
-            keep
-        });
+        if !self.entries.is_empty() {
+            self.entries.retain(|&slot, e| {
+                let keep = slot < start || slot >= end;
+                if !keep && e.phase == Phase::Queued {
+                    self.queued = self.queued.saturating_sub(1);
+                }
+                keep
+            });
+        }
         self.watch.retire_range(start, end);
         if self.entries.is_empty() {
             self.order.clear();
@@ -265,33 +284,45 @@ impl Wants {
 static STATE: Mutex<Option<Wants>> = Mutex::new(None);
 static WAKE: Condvar = Condvar::new();
 static STARTED: std::sync::Once = std::sync::Once::new();
+static STARTED_FLAG: AtomicU8 = AtomicU8::new(0);
 
-static OWED: AtomicU64 = AtomicU64::new(0);
-static QUEUED: AtomicU64 = AtomicU64::new(0);
-static NO_ADDRESS: AtomicU64 = AtomicU64::new(0);
-static DROPPED: AtomicU64 = AtomicU64::new(0);
-static MADE: AtomicU64 = AtomicU64::new(0);
-static FAILED: AtomicU64 = AtomicU64::new(0);
-static BUDGET_REFUSED: AtomicU64 = AtomicU64::new(0);
-static SUPERSEDED: AtomicU64 = AtomicU64::new(0);
+/// Sharded counter with `#[cfg(test)] load()` compatibility for `tex_lazy_tests.rs`.
+struct ShardedCount(Sharded);
+impl ShardedCount {
+    const fn new() -> Self { Self(Sharded::new()) }
+    #[inline] fn add(&self, n: u64) { self.0.add(n); }
+    #[inline] fn get(&self) -> u64 { self.0.get() }
+    #[cfg(test)]
+    fn load(&self, _order: std::sync::atomic::Ordering) -> u64 { self.0.get() }
+}
+
+static OWED: Sharded = Sharded::new();
+static QUEUED: Sharded = Sharded::new();
+static NO_ADDRESS: ShardedCount = ShardedCount::new();
+static DROPPED: Sharded = Sharded::new();
+static MADE: Sharded = Sharded::new();
+static FAILED: Sharded = Sharded::new();
+static BUDGET_REFUSED: Sharded = Sharded::new();
+static SUPERSEDED: Sharded = Sharded::new();
 static HIGH: AtomicU64 = AtomicU64::new(0);
 static NOW: AtomicU64 = AtomicU64::new(0);
-static ZERO_ADDRESS: AtomicU64 = AtomicU64::new(0);
+static ZERO_ADDRESS: Sharded = Sharded::new();
 
 #[cfg(test)]
-pub(super) fn refused_no_address() -> u64 { NO_ADDRESS.load(Relaxed) }
+pub(super) fn refused_no_address() -> u64 { NO_ADDRESS.get() }
 
 #[cfg(test)]
 pub(super) fn queued_now() -> usize { STATE.lock().as_ref().map_or(0, Wants::queued) }
 
 fn fields(out: &mut Vec<(String, u64)>) {
     for (name, v) in [
-        ("owed", &OWED), ("queued", &QUEUED), ("refused_no_address", &NO_ADDRESS),
-        ("dropped", &DROPPED), ("made", &MADE), ("failed", &FAILED),
-        ("budget_refused", &BUDGET_REFUSED), ("superseded", &SUPERSEDED),
-        ("queue_high", &HIGH), ("queue_now", &NOW), ("stored_zero_address", &ZERO_ADDRESS),
+        ("owed", OWED.get()), ("queued", QUEUED.get()), ("refused_no_address", NO_ADDRESS.get()),
+        ("dropped", DROPPED.get()), ("made", MADE.get()), ("failed", FAILED.get()),
+        ("budget_refused", BUDGET_REFUSED.get()), ("superseded", SUPERSEDED.get()),
+        ("queue_high", HIGH.load(Relaxed)), ("queue_now", NOW.load(Relaxed)),
+        ("stored_zero_address", ZERO_ADDRESS.get()),
     ] {
-        out.push((format!("lazy.{name}"), v.load(Relaxed)));
+        out.push((format!("lazy.{name}"), v));
     }
     out.push(("stamp.odd_old".to_owned(), super::stamp_cas::odd_count()));
 }
@@ -347,17 +378,8 @@ pub(super) fn host_addr_readable(addr: u64) -> bool {
     addr >= 0x10000 && crate::resource::readable_end(addr).is_some()
 }
 
-pub(super) fn owe(slot: u64, want: Want, dev_addr: u64) -> OweOutcome {
-    if dev_addr == 0 {
-        if want.addr < 0x10000 {
-            NO_ADDRESS.fetch_add(1, Relaxed);
-            return OweOutcome::Refused;
-        }
-        if !host_addr_readable(want.addr) {
-            NO_ADDRESS.fetch_add(1, Relaxed);
-            return OweOutcome::Retry;
-        }
-    }
+#[cold]
+fn ensure_started() {
     STARTED.call_once(|| {
         crate::counters::register_provider(fields);
         let count = workers();
@@ -367,8 +389,25 @@ pub(super) fn owe(slot: u64, want: Want, dev_addr: u64) -> OweOutcome {
                 tracing::warn!(%why, "a texture making thread did not start");
             }
         }
+        STARTED_FLAG.store(1, Relaxed);
     });
-    OWED.fetch_add(1, Relaxed);
+}
+
+pub(super) fn owe(slot: u64, want: Want, dev_addr: u64) -> OweOutcome {
+    if dev_addr == 0 {
+        if want.addr < 0x10000 {
+            NO_ADDRESS.add(1);
+            return OweOutcome::Refused;
+        }
+        if !host_addr_readable(want.addr) {
+            NO_ADDRESS.add(1);
+            return OweOutcome::Retry;
+        }
+    }
+    if STARTED_FLAG.load(Relaxed) == 0 {
+        ensure_started();
+    }
+    OWED.add(1);
     let mut dropped = Vec::new();
     let result = {
         let mut state = STATE.lock();
@@ -382,15 +421,17 @@ pub(super) fn owe(slot: u64, want: Want, dev_addr: u64) -> OweOutcome {
         }
         let queued = wants.queued() as u64;
         NOW.store(queued, Relaxed);
-        HIGH.fetch_max(queued, Relaxed);
+        if queued > HIGH.load(Relaxed) {
+            HIGH.fetch_max(queued, Relaxed);
+        }
         result
     };
     if result == Owe::Queued {
-        QUEUED.fetch_add(1, Relaxed);
+        QUEUED.add(1);
         WAKE.notify_one();
     }
     if !dropped.is_empty() {
-        DROPPED.fetch_add(dropped.len() as u64, Relaxed);
+        DROPPED.add(dropped.len() as u64);
         WAKE.notify_one();
     }
     if result == Owe::Cooldown { OweOutcome::Retry } else { OweOutcome::Owed }
@@ -399,36 +440,42 @@ pub(super) fn owe(slot: u64, want: Want, dev_addr: u64) -> OweOutcome {
 fn run() {
     victory_core::topology::pin_background_worker();
     let _producer = victory_vulkan::detile::ProducerGuard::enter();
-    static TURN: AtomicU32 = AtomicU32::new(0);
     const WATCH_SCAN: usize = 64;
     const BATCH_MAX: usize = 16;
+    let mut turn = 0u32;
+    let mut batch: Vec<(u64, Want)> = Vec::with_capacity(BATCH_MAX);
+    let mut built: Vec<(u64, Want, u32, u32)> = Vec::with_capacity(BATCH_MAX);
     loop {
-        let batch = {
+        {
             let mut state = STATE.lock();
             loop {
-                let watch_turn = (TURN.fetch_add(1, Relaxed) & 7) == 0;
-                let now = Instant::now();
                 if let Some(wants) = state.as_mut() {
-                    let jobs = wants.take_batch(
-                        BATCH_MAX,
-                        now,
-                        watch_turn,
-                        WATCH_SCAN,
-                        |s, w| slot_readable(s) && crate::descriptor::record_at(s) == Some(*w),
-                        host_addr_readable,
-                    );
-                    if !jobs.is_empty() {
-                        break jobs;
-                    }
-                    if !wants.watch.is_empty() {
-                        WAKE.wait_for(&mut state, RETRY_AFTER / 2);
-                        continue;
+                    if wants.queued() > 0 || !wants.watch.is_empty() {
+                        let watch_turn = (turn & 7) == 0;
+                        turn = turn.wrapping_add(1);
+                        let now = Instant::now();
+                        wants.take_batch_into(
+                            &mut batch,
+                            BATCH_MAX,
+                            now,
+                            watch_turn,
+                            WATCH_SCAN,
+                            |s, w| slot_readable(s) && crate::descriptor::record_at(s) == Some(*w),
+                            host_addr_readable,
+                        );
+                        if !batch.is_empty() {
+                            break;
+                        }
+                        if !wants.watch.is_empty() {
+                            WAKE.wait_for(&mut state, RETRY_AFTER / 2);
+                            continue;
+                        }
                     }
                 }
                 WAKE.wait(&mut state);
             }
-        };
-        make_batch(batch);
+        }
+        make_batch(&mut batch, &mut built);
     }
 }
 
@@ -447,27 +494,28 @@ fn fits_budget(sampled: bool, desc: &ResourceDesc) -> bool {
 
 /// A detile batch that failed to submit: the images whose pixels were in it are not made (all of
 /// `built` when the batch names none).
-fn retire_failed(built: &mut [(u64, Want, u32)], failed_keys: &[usize]) {
-    for (_, want, tex) in built {
+fn retire_failed(built: &mut [(u64, Want, u32, u32)], failed_keys: &[usize]) {
+    for (_, want, tex, encoded) in built {
         if *tex != 0 && (failed_keys.is_empty() || failed_keys.contains(&(want.addr as usize))) {
             crate::target::retire(want.addr as usize);
             *tex = 0;
+            *encoded = 0;
         }
     }
 }
 
 /// Makes the images of a batch of wants under one GPU detile submission and
 /// exposes their descriptor slots only after the detile batch is submitted.
-fn make_batch(batch: Vec<(u64, Want)>) {
+fn make_batch(batch: &mut Vec<(u64, Want)>, built: &mut Vec<(u64, Want, u32, u32)>) {
     let scope = crate::target::gpu_detile::BatchScope::begin();
-    let mut built: Vec<(u64, Want, u32)> = Vec::with_capacity(batch.len());
+    built.clear();
     // Entries before this index went out in an early flush (another thread was waiting on them).
     let mut flushed = 0usize;
-    for (slot, want) in batch {
+    for (slot, want) in batch.drain(..) {
         let current = slot_readable(slot) && crate::descriptor::record_at(slot) == Some(want.words);
         let fits = fits_budget(current, &want.desc);
         if current && !fits {
-            BUDGET_REFUSED.fetch_add(1, Relaxed);
+            BUDGET_REFUSED.add(1);
         }
         let tex = if current && fits {
             crate::pipeline::vulkan::bind_placed_texture(
@@ -476,7 +524,12 @@ fn make_batch(batch: Vec<(u64, Want)>) {
         } else {
             0
         };
-        built.push((slot, want, tex));
+        let encoded = if tex != 0 {
+            super::stamp::encode_tex_slot(tex, Some(&want.desc), want.plane, want.view_dxgi, want.shape)
+        } else {
+            0
+        };
+        built.push((slot, want, tex, encoded));
         // A thread asleep on one of our pending textures (`gpu_detile::wait_pending`) is a
         // `heap-publish` or title thread: submit what we have now, not after the other 15.
         if crate::target::gpu_detile::take_flush_request() {
@@ -492,12 +545,12 @@ fn make_batch(batch: Vec<(u64, Want)>) {
     if let Err(failed_keys) = scope.finish(dev.as_ref().map(|r| r.device())) {
         retire_failed(&mut built[flushed..], &failed_keys);
     }
-    let (mut made_n, mut superseded_n, mut failed_n) = (0u64, 0u64, 0u64);
+    let (mut made_n, mut superseded_n, mut failed_n, mut zero_addr_n) = (0u64, 0u64, 0u64, 0u64);
     {
         let mut state = STATE.lock();
-        let Some(wants) = state.as_mut() else { return };
+        let Some(wants) = state.as_mut() else { built.clear(); return };
         let now = Instant::now();
-        for (slot, want, tex) in built {
+        for (slot, want, tex, encoded) in built.drain(..) {
             let outcome = wants.finish(slot, &want, tex != 0, now);
             let final_outcome = if outcome == Finish::Write {
                 if !slot_readable(slot) || crate::descriptor::record_at(slot) != Some(want.words) {
@@ -506,12 +559,9 @@ fn make_batch(batch: Vec<(u64, Want)>) {
                     // SAFETY: the descriptor slot, 8 bytes at `+16`.
                     let address = unsafe { ((slot + 16) as *const u64).read_unaligned() };
                     if want.expect_dev_addr && address == 0 {
-                        ZERO_ADDRESS.fetch_add(1, Relaxed);
+                        zero_addr_n += 1;
                         tracing::warn!(slot = format_args!("{slot:#x}"), "a texture's slot stored in a descriptor with no address");
                     }
-                    let encoded = super::stamp::encode_tex_slot(
-                        tex, Some(&want.desc), want.plane, want.view_dxgi, want.shape,
-                    );
                     if cas_slot_from_owed(slot, encoded) { Finish::Write } else { Finish::Superseded }
                 }
             } else {
@@ -525,9 +575,10 @@ fn make_batch(batch: Vec<(u64, Want)>) {
         }
         NOW.store(wants.queued() as u64, Relaxed);
     }
-    if made_n > 0 { MADE.fetch_add(made_n, Relaxed); }
-    if superseded_n > 0 { SUPERSEDED.fetch_add(superseded_n, Relaxed); }
-    if failed_n > 0 { FAILED.fetch_add(failed_n, Relaxed); }
+    if zero_addr_n > 0 { ZERO_ADDRESS.add(zero_addr_n); }
+    if made_n > 0 { MADE.add(made_n); }
+    if superseded_n > 0 { SUPERSEDED.add(superseded_n); }
+    if failed_n > 0 { FAILED.add(failed_n); }
 }
 
 #[cfg(test)]
@@ -582,5 +633,24 @@ mod watch_tests {
         assert!(w.take_watch(t0, 8, |_, _| true, |_| true).is_none());
         let (s3, _) = w.take_watch(t0 + RETRY_AFTER, 8, |_, _| true, |_| true).unwrap();
         assert_eq!(s3, 32);
+    }
+
+    #[test]
+    fn take_batch_into_reuses_buffer_and_enabled_is_cached() {
+        let mut w = Wants::new(8);
+        let t0 = Instant::now();
+        let mut dropped = vec![];
+        for i in 1..=3u64 {
+            w.owe(i * 32, mk_want(i), t0, &mut dropped);
+        }
+        let mut buf = Vec::with_capacity(4);
+        let cap = buf.capacity();
+        w.take_batch_into(&mut buf, 2, t0, false, 8, |_, _| true, |_| true);
+        assert_eq!(buf.iter().map(|&(s, _)| s).collect::<Vec<_>>(), [96, 64]);
+        assert_eq!(buf.capacity(), cap);
+        w.take_batch_into(&mut buf, 2, t0, false, 8, |_, _| true, |_| true);
+        assert_eq!(buf.iter().map(|&(s, _)| s).collect::<Vec<_>>(), [32]);
+        assert_eq!(buf.capacity(), cap);
+        assert_eq!(enabled(), enabled());
     }
 }

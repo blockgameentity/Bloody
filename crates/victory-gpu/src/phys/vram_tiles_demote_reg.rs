@@ -16,15 +16,24 @@
 //!    instead of two. With readback the guard is let go for the GPU wait and the copy, as before.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use victory_devmem::vram_tiles::PageKey;
 
 use super::kw;
 
+#[inline]
 pub(in crate::phys) fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_DEMOTE_REG_MERGE").map_or(true, |v| v.trim() != "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let on = std::env::var("VICTORY_DEMOTE_REG_MERGE").map_or(true, |v| v.trim() != "0");
+            ON.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
 }
 
 /// A hint sorted by key (`from_hint` binary-searches it).
