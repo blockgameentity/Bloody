@@ -1,5 +1,7 @@
 import sys,os
 n=int(sys.argv[1]); root=sys.argv[2]
+# `fast`: Rust with the hash and allocator this project uses, instead of std's.
+fast=len(sys.argv)>3 and sys.argv[3]=='fast'
 B='''namespace big.m@I
 
 @derive(Copy, Eq)
@@ -213,10 +215,11 @@ pub fn answer(count: u64) -> u64 {
 '''
 def w(p,s):
     os.makedirs(os.path.dirname(p),exist_ok=True); open(p,'w').write(s)
+if fast: R=R.replace('use std::collections::HashMap;','use rustc_hash::FxHashMap as HashMap;').replace('HashMap::new()','HashMap::default()')
 def f(t,i): return t.replace('@I',str(i)).replace('@K',str(3+i%5)).replace('@S',str(88172645463325252+i*7919))
 for i in range(n):
     w(f'{root}/bl/m{i}.blood',f(B,i)); w(f'{root}/rs/src/m{i}.rs',f(R,i))
 w(f'{root}/bl/package.blood','Package { name: "big", entry: "big.main.main" }\n')
 w(f'{root}/bl/main.blood','namespace big.main\n\n@overflow(wrap)\npub fn main() -> u8 needs { std.sys.Stdio } {\n    let sum: u64 = 0\n'+''.join(f'    sum += big.m{i}.answer(2000)\n' for i in range(n))+'    std.sys.Stdio.eprintln("$sum")\n    0\n}\n')
-w(f'{root}/rs/src/main.rs',''.join(f'mod m{i};\n' for i in range(n))+'fn main() {\n    let mut sum: u64 = 0;\n'+''.join(f'    sum = sum.wrapping_add(m{i}::answer(2000));\n' for i in range(n))+'    println!("{sum}");\n}\n')
-w(f'{root}/rs/Cargo.toml','[package]\nname = "big"\nversion = "0.1.0"\nedition = "2024"\n[workspace]\n')
+w(f'{root}/rs/src/main.rs',''.join(f'mod m{i};\n' for i in range(n))+('#[global_allocator]\nstatic GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;\n' if fast else '')+'fn main() {\n    let mut sum: u64 = 0;\n'+''.join(f'    sum = sum.wrapping_add(m{i}::answer(2000));\n' for i in range(n))+'    println!("{sum}");\n}\n')
+w(f'{root}/rs/Cargo.toml','[package]\nname = "big"\nversion = "0.1.0"\nedition = "2024"\n[workspace]\n'+('[dependencies]\nmimalloc = "0.1"\nrustc-hash = "2"\n' if fast else ''))

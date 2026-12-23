@@ -7,7 +7,7 @@ fn main() {
     println!("cargo::rerun-if-env-changed=BLOOD");
     println!("cargo::rerun-if-env-changed=BLOOD_CPU");
     let package = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../blood/kernels");
-    for file in ["package.blood", "detile.blood", "tuned.blood", "win64.blood", "win64.c"] {
+    for file in ["package.blood", "detile.blood", "tuned.blood", "raw.blood", "win64.blood", "win64.c"] {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());

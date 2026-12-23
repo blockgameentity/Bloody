@@ -6,6 +6,8 @@ A test of [Blood](https://blood-lang.org) 0.0.19 (early pre-alpha) on three ques
 - `kernels/detile.blood`: the Rust walk ported as it is.
 - `kernels/tuned.blood`: fixed-size copies in the XOR modes too. `crates/victory-blood/src/tuned.rs` is the same kernel in Rust.
 - `kernels/win64.c`, `kernels/win64.blood`: functions the title could call, and a call back into the title.
+- `kernels/raw.blood`: one bounds check a row, then raw copies.
+- `hot/`: maps, vectors and names, the shapes of our record hooks, in both languages.
 - `scale/`: generates the same program in both languages and times it.
 - `crates/victory-blood`: builds the Blood library (`build.rs`), calls it through the C ABI, checks it and times it.
 
@@ -22,6 +24,7 @@ on NixOS set `BLOOD_CC` to a wrapped one.
 
 Output: 2,490 subresources byte-equal to Rust (every mode, mip, array slice, 3D); a slice too short is refused, not read past.
 
+`Rust now` is from before the tuned copies went into `victory-formats` (main); it now equals `Rust tuned` in the XOR modes.
 GiB/s, fastest of 400 turns, the four taking turns, Rust built for x86-64-v3 as Blood is (round 1):
 
 | texture | Rust now | Blood, same algorithm | Rust tuned | Blood tuned |
@@ -84,9 +87,32 @@ about 30 % mean nothing. Edits change one constant in one module; three edits.
 | Rust release build, Cargo's default (this project's setting) | 10,300 | 11,260-16,820 |
 
 The last row's edits were `+ 1 - 1`, which does not matter there: that build compiles the whole crate each time.
-The program runs in 44 ms (Blood) and 69 ms (Rust), but it is mostly hash maps and small strings: Rust's default map uses a slower,
-attack-resistant hash and Blood's does not. Not a language comparison.
+The program runs in 42 ms (Blood), 66 ms (Rust) and 56 ms (Rust with FxHash and mimalloc, as this project has:
+`gen.py 480 DIR fast`). The next section takes that apart.
 
 Generated code is regular: no macros, no dependencies, few generics.
+
+## Code shaped like our record hooks (`hot/`), Rust with FxHash and mimalloc, both x86-64-v3
+
+Milliseconds, fastest of 15-40 runs, two rounds, same answers from both:
+
+| | Blood | Rust | |
+|---|---|---|---|
+| find a record by address, compare, update (4,000 records) | 10.7-10.9 | 6.8-7.0 | Rust 1.6x |
+| the same, 200,000 records | 24.1-31.6 | 14.8-15.2 | Rust 1.6-2.1x |
+| find only, 4,000 | 3.4 | 2.2-2.3 | Rust 1.5x |
+| find only, 200,000 | 12.7-18.4 | 7.6-10.4 | Rust 1.7-1.8x |
+| many short vectors | 9.7-10.8 | 12.4-13.1 | Blood 1.2x |
+| names built and looked up | 2.8-3.0 | 9.3-9.5 | Blood 3.2x (6.2 for Rust with inline names) |
+| a number put in a string | 4.9 | 10.7-10.9 | Blood 2.2x (4.9 for Rust without `format!`) |
+
+Our hooks are the first four rows, not the last two. The default maps of both languages were used; Blood's was not tuned.
+
+## Why the texture kernel trailed
+
+Blood does four bounds checks a copy (two for the load, two for the store), Rust two; the load and store are the same instructions.
+`kernels/raw.blood` checks once a row and copies through raw pointers; `src/raw.rs` is the same in Rust. Blood raw is
+1.0-1.6x Blood tuned and beats checked Rust nowhere by more than noise; Rust raw is 1.03-1.4x Blood raw.
+Reading `Ptr<simd<u8, 16>>` compiles to an aligned load and faults on an odd row pitch, which the docs do not say: use `[u8; N]`.
 
 Not tried: a Windows exception crossing Blood frames, inline assembly (Blood has none), Vulkan.

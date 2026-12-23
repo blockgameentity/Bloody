@@ -3,7 +3,7 @@
 
 use victory_formats::texture::{Layout, WalkInput};
 
-fn xor_offset(masks: &[u32; 48], bits: u32, x: u32, y: u32, z: u32) -> u64 {
+pub(crate) fn xor_offset(masks: &[u32; 48], bits: u32, x: u32, y: u32, z: u32) -> u64 {
     let mut out = 0;
     for (i, m) in masks.as_chunks::<3>().0[..bits as usize].iter().enumerate() {
         let parity = (x & m[0]) ^ (y & m[1]) ^ (z & m[2]);
@@ -20,7 +20,7 @@ fn row_of<const N: usize>(src: &[u8], out: &mut [u8], columns: &[u64], from: u64
 }
 
 /// `(column, bytes)` of each copy run of a row.
-fn runs(g: &WalkInput, masks: &[u32; 48], px: &[u32]) -> Vec<(u64, usize)> {
+pub(crate) fn runs(g: &WalkInput, masks: &[u32; 48], px: &[u32]) -> Vec<(u64, usize)> {
     let n = g.element_bytes as usize;
     let mut out: Vec<(u64, usize)> = Vec::new();
     let mut x = 0;

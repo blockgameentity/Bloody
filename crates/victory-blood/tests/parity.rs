@@ -19,6 +19,7 @@ fn every_mode_mip_and_slice_matches_rust() {
     ];
     let mut checked = [0usize; 3];
     let mut in_rust = 0;
+    let mut raw = 0;
     for (swizzle, xor) in modes {
         for (dimension, width, height, depth) in
             [(Dimension::Tex2d, 300, 77, 3), (Dimension::Tex2d, 512, 512, 1), (Dimension::Tex3d, 37, 21, 9)]
@@ -53,6 +54,14 @@ fn every_mode_mip_and_slice_matches_rust() {
                             assert!(rust == tuned, "tuned rust {swizzle:?} {dimension:?} bpe {element_bytes} mip {mip} slice {slice}");
                             in_rust += 1;
                         }
+                        tuned.fill(0xa5);
+                        if victory_blood::raw::detile(&layout, &tiled, mip as u32, slice, &mut tuned, row, plane) {
+                            assert!(rust == tuned, "raw rust {swizzle:?} {dimension:?} bpe {element_bytes} mip {mip} slice {slice}");
+                            tuned.fill(0xa5);
+                            assert!(victory_blood::detile_raw(&layout, &tiled, mip as u32, slice, &mut tuned, row, plane));
+                            assert!(rust == tuned, "raw blood {swizzle:?} {dimension:?} bpe {element_bytes} mip {mip} slice {slice}");
+                            raw += 1;
+                        }
                         assert!(rust == blood, "{swizzle:?} {dimension:?} bpe {element_bytes} mip {mip} slice {slice}");
                         checked[layout.walk_input(mip as u32, slice).unwrap().0.kind as usize] += 1;
                     }
@@ -61,6 +70,8 @@ fn every_mode_mip_and_slice_matches_rust() {
         }
     }
     println!("linear, pattern, xor subresources: {checked:?}, tuned Rust {in_rust}");
+    println!("raw {raw}");
+    assert!(raw > 100);
     assert!(in_rust > 500 && checked.iter().all(|&n| n > 100), "{checked:?}");
 }
 

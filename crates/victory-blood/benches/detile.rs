@@ -1,11 +1,11 @@
 //! The same detile in Rust and in Blood, one thread each, on the texture mix
-//! of `victory-formats/benches/detile.rs`. The four take turns, so a busy
+//! of `victory-formats/benches/detile.rs`. They take turns, so a busy
 //! machine slows them alike; compare the fastest and the 25th percentile.
 use std::time::{Duration, Instant};
 use victory_formats::texture::{Desc, Dimension, Layout, PipeConfig, Swizzle};
 
-const NAMES: [&str; 4] = ["rust now", "blood same", "rust tuned", "blood tuned"];
-const ROUNDS: usize = 400;
+const NAMES: [&str; 6] = ["rust now", "blood same", "rust tuned", "blood tuned", "rust raw", "blood raw"];
+const ROUNDS: usize = 300;
 
 fn main() {
     // `Layout::detile` stays on one thread when it is called from a rayon worker.
@@ -48,15 +48,17 @@ fn case(name: &str, side: u32, element_bytes: u32, block: u32, swizzle: Swizzle,
     let tiled: Vec<u8> = (0..layout.size as usize).map(|i| (i ^ (i >> 9)) as u8).collect();
     let pitch = layout.mips[0].width as usize * element_bytes as usize;
     let mut out = vec![0u8; pitch * layout.mips[0].height as usize];
-    let mut times: [Vec<Duration>; 4] = [const { Vec::new() }; 4];
+    let mut times: [Vec<Duration>; 6] = [const { Vec::new() }; 6];
     for round in 0..ROUNDS {
-        for turn in 0..4 {
-            let which = (round + turn) % 4;
+        for turn in 0..6 {
+            let which = (round + turn) % 6;
             let start = Instant::now();
             let ok = match which {
                 0 => layout.detile(&tiled, 0, 0, &mut out, pitch, 0).is_ok(),
                 1 => victory_blood::detile(&layout, &tiled, 0, 0, &mut out, pitch, 0),
                 2 => victory_blood::tuned::detile(&layout, &tiled, 0, 0, &mut out, pitch, 0),
+                4 => victory_blood::raw::detile(&layout, &tiled, 0, 0, &mut out, pitch, 0),
+                5 => victory_blood::detile_raw(&layout, &tiled, 0, 0, &mut out, pitch, 0),
                 _ => victory_blood::detile_tuned(&layout, &tiled, 0, 0, &mut out, pitch, 0),
             };
             let took = start.elapsed();
