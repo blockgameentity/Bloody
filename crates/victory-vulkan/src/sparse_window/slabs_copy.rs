@@ -206,10 +206,11 @@ pub(super) unsafe fn record_grouped_copies(
     src_buf: vk::Buffer,
     copies: &[(vk::Buffer, vk::BufferCopy)],
 ) {
+    let mut regions = Vec::with_capacity(copies.len().min(64));
     let mut start = 0usize;
     while start < copies.len() {
         let dst = copies[start].0;
-        let mut regions = Vec::with_capacity(16);
+        regions.clear();
         let mut i = start;
         while i < copies.len() && copies[i].0 == dst {
             regions.push(copies[i].1);
@@ -272,6 +273,20 @@ impl CopyCommands {
     }
 }
 
+/// Preferred queue family for tile copies (mirrors [`lock_copy_queue`]'s fast path).
+pub(super) fn copy_queue_family(device: &Device) -> u32 {
+    if let Some((family, _, _)) = device.tile_copy_lane() {
+        family
+    } else {
+        device.transfer_family()
+    }
+}
+
+/// Whether a pre-recorded command buffer of `recorded_family` can be submitted to `queue_family`.
+pub(super) fn family_matches(recorded_family: u32, queue_family: u32) -> bool {
+    recorded_family == queue_family
+}
+
 /// The queue a tile copy goes to and its lock: the tile-copy queue (its own channel of the transfer family,
 /// `device/tile_queue.rs`) when the device has one, else the shared transfer queue, else the main queue.
 pub(super) fn lock_copy_queue(device: &Device) -> (u32, vk::Queue, parking_lot::MutexGuard<'_, ()>) {
@@ -283,6 +298,33 @@ pub(super) fn lock_copy_queue(device: &Device) -> (u32, vk::Queue, parking_lot::
     match device.try_transfer_access_for(TRANSFER_LOCK_WAIT) {
         Some(guard) => (device.transfer_family(), device.transfer_queue(), guard),
         None => (device.queue_family(), device.queue(), device.queue_access()),
+    }
+}
+
+/// Records `record` between two full barriers into `cb` (no queue lock required).
+///
+/// # Safety
+///
+/// `cb` is an idle command buffer belonging to a pool of the target queue family.
+unsafe fn record_only(
+    d: &ash::Device,
+    cb: vk::CommandBuffer,
+    record: impl FnOnce(&ash::Device, vk::CommandBuffer),
+) -> Result<(), String> {
+    // SAFETY: the caller's contract above.
+    unsafe {
+        d.begin_command_buffer(
+            cb,
+            &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+        ).map_err(|e| e.to_string())?;
+        let full = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+        let all = vk::PipelineStageFlags::ALL_COMMANDS;
+        d.cmd_pipeline_barrier(cb, all, all, vk::DependencyFlags::empty(), &[full], &[], &[]);
+        record(d, cb);
+        d.cmd_pipeline_barrier(cb, all, all, vk::DependencyFlags::empty(), &[full], &[], &[]);
+        d.end_command_buffer(cb).map_err(|e| e.to_string())
     }
 }
 
@@ -300,43 +342,72 @@ pub(super) unsafe fn record_and_submit(
 ) -> Result<(), String> {
     // SAFETY: the caller's contract above.
     unsafe {
-        d.begin_command_buffer(
-            cb,
-            &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-        ).map_err(|e| e.to_string())?;
-        let full = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-        let all = vk::PipelineStageFlags::ALL_COMMANDS;
-        d.cmd_pipeline_barrier(cb, all, all, vk::DependencyFlags::empty(), &[full], &[], &[]);
-        record(d, cb);
-        d.cmd_pipeline_barrier(cb, all, all, vk::DependencyFlags::empty(), &[full], &[], &[]);
-        d.end_command_buffer(cb).map_err(|e| e.to_string())?;
+        record_only(d, cb, record)?;
         let cbs = [cb];
         d.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence)
             .map_err(|e| e.to_string())
     }
 }
 
+fn prepare_copy_slot(
+    cache: &CopyCache,
+    d: &ash::Device,
+    family: u32,
+) -> Result<CopyCommands, String> {
+    let idle = cache.0.lock().take();
+    match idle {
+        Some(slot) if slot.family == family => slot.reset(),
+        _ => CopyCommands::new(d, family),
+    }
+    .map_err(|e| e.to_string())
+}
+
 pub(super) fn submit_copy(
     cache: &CopyCache,
     device: &Device,
-    record: impl FnOnce(&ash::Device, vk::CommandBuffer),
+    mut record: impl FnMut(&ash::Device, vk::CommandBuffer),
 ) -> Result<(), String> {
     let d = device.device();
+    // Prepare and record completely outside `queue_access` / transfer queue locks so
+    // pool resets, allocations, barrier recording, and copy grouping never stall other queues.
+    let target_family = copy_queue_family(device);
+    let mut slot = prepare_copy_slot(cache, d, target_family)?;
+    // SAFETY: exclusive command pool, idle command buffer.
+    unsafe { record_only(d, slot.cb, &mut record)? };
+
     let (family, queue, queue_guard) = lock_copy_queue(device);
-    let idle = cache.0.lock().take();
-    let slot = match idle {
-        Some(slot) if slot.family == family => slot.reset(),
-        _ => CopyCommands::new(d, family),
-    }.map_err(|e| e.to_string())?;
-    let cb = slot.cb;
-    // SAFETY: exclusive command pool, matching queue family, queue locked
-    // through submission. A pending slot cannot be reset or destroyed.
-    unsafe {
-        record_and_submit(d, cb, slot.fence, queue, record)?;
+    if family_matches(slot.family, family) {
+        let cbs = [slot.cb];
+        // SAFETY: matching queue family, queue locked strictly for vkQueueSubmit.
+        let res = unsafe {
+            d.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], slot.fence)
+        };
         drop(queue_guard);
-        let waited = if RELAXED_WAIT.with(|c| c.get()) {
+        res.map_err(|e| e.to_string())?;
+    } else {
+        // Rare fallback: transfer queue lock timed out and fell back to the primary queue
+        // on a different family. Drop the guard while re-recording for `device.queue_family()`.
+        drop(queue_guard);
+        slot = prepare_copy_slot(cache, d, family)?;
+        // SAFETY: exclusive command pool, idle command buffer.
+        unsafe { record_only(d, slot.cb, &mut record)? };
+        let cbs = [slot.cb];
+        let queue_guard = device.queue_access();
+        // SAFETY: primary queue family, locked strictly for vkQueueSubmit.
+        let res = unsafe {
+            d.queue_submit(
+                device.queue(),
+                &[vk::SubmitInfo::default().command_buffers(&cbs)],
+                slot.fence,
+            )
+        };
+        drop(queue_guard);
+        res.map_err(|e| e.to_string())?;
+    }
+
+    // SAFETY: fence was submitted above and queue lock is already released.
+    let waited = unsafe {
+        if RELAXED_WAIT.with(|c| c.get()) {
             let t0 = std::time::Instant::now();
             match poll_until(
                 || d.get_fence_status(slot.fence),
@@ -350,12 +421,12 @@ pub(super) fn submit_copy(
             }
         } else {
             d.wait_for_fences(&[slot.fence], true, FENCE_WAIT_NS)
-        };
-        if let Err(e) = waited {
-            // As with the one-shot path, the driver may still use these objects.
-            std::mem::forget(slot);
-            return Err(format!("tile copy wait: {e}"));
         }
+    };
+    if let Err(e) = waited {
+        // As with the one-shot path, the driver may still use these objects.
+        std::mem::forget(slot);
+        return Err(format!("tile copy wait: {e}"));
     }
     let previous = cache.0.lock().replace(slot);
     drop(previous);
@@ -498,5 +569,11 @@ mod poll_tests {
         assert_eq!(r, Ok(Err(())));
         let r = poll_until(|| Err::<bool, _>("lost"), Duration::from_millis(2), |_| {}, || Duration::ZERO);
         assert_eq!(r, Err("lost"));
+    }
+
+    #[test]
+    fn family_matches_requires_exact_queue_family() {
+        assert!(family_matches(1, 1));
+        assert!(!family_matches(1, 0));
     }
 }

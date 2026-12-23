@@ -1918,20 +1918,15 @@ impl Command {
                 sampled_set,
                 storage_set,
             } => {
-                {
-                    use std::sync::atomic::{AtomicU64, Ordering};
-                    static SAID: AtomicU64 = AtomicU64::new(0);
-                    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n <= 8 || n.is_power_of_two() {
-                        tracing::info!(
-                            set,
-                            binding,
-                            offset = *offset,
-                            range = *range,
-                            buffer = format_args!("{:?}", *buffer),
-                            "a parameter block is pushed"
-                        );
-                    }
+                if should_log_push_descriptor() && tracing::enabled!(tracing::Level::INFO) {
+                    tracing::info!(
+                        set,
+                        binding,
+                        offset = *offset,
+                        range = *range,
+                        buffer = format_args!("{:?}", *buffer),
+                        "a parameter block is pushed"
+                    );
                 }
                 commands.push_descriptor_buffer(
                     *point, *layout, *set, *binding, *buffer, *offset, *range,
@@ -2193,6 +2188,37 @@ pub(crate) fn name_of(command: &Command) -> &'static str {
         Command::WriteTimestamp { .. } => "write_timestamp",
         Command::CopyQueryResults { .. } => "copy_query_results",
     }
+}
+
+#[inline]
+fn should_log_push_descriptor_with(
+    local: &mut u64,
+    first_global: &std::sync::atomic::AtomicU64,
+) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = *local + 1;
+    *local = n;
+    if n <= 8 {
+        first_global.load(Relaxed) < 8 && first_global.fetch_add(1, Relaxed) < 8
+    } else {
+        n.is_power_of_two()
+    }
+}
+
+#[inline]
+fn should_log_push_descriptor() -> bool {
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicU64;
+    static FIRST_GLOBAL: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static LOCAL: Cell<u64> = const { Cell::new(0) };
+    }
+    LOCAL.with(|cell| {
+        let mut local = cell.get();
+        let log = should_log_push_descriptor_with(&mut local, &FIRST_GLOBAL);
+        cell.set(local);
+        log
+    })
 }
 
 #[cfg(test)]
@@ -2567,5 +2593,24 @@ mod tests {
             vk::ImageLayout::UNDEFINED,
             "planning alone does not mutate global layout state"
         );
+    }
+
+    #[test]
+    fn push_descriptor_log_stops_touching_global_after_first_eight() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let first_global = AtomicU64::new(0);
+        let mut t0 = 0u64;
+        let logged_t0: Vec<u64> = (1..=32)
+            .filter(|_| should_log_push_descriptor_with(&mut t0, &first_global))
+            .collect();
+        assert_eq!(logged_t0, vec![1, 2, 3, 4, 5, 6, 7, 8, 16, 32]);
+        assert_eq!(first_global.load(Relaxed), 8);
+
+        let mut t1 = 0u64;
+        let logged_t1: Vec<u64> = (1..=32)
+            .filter(|_| should_log_push_descriptor_with(&mut t1, &first_global))
+            .collect();
+        assert_eq!(logged_t1, vec![16, 32]);
+        assert_eq!(first_global.load(Relaxed), 8);
     }
 }

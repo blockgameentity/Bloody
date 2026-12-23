@@ -407,7 +407,7 @@ impl Views {
 /// table is looked up here, on several recording threads at once in the
 /// world. Readers share it; only a view not seen before (a new table entry
 /// or shape) and a released resource take it alone.
-static VIEWS: parking_lot::RwLock<Option<Views>> = parking_lot::RwLock::new(None);
+static VIEWS: std::sync::OnceLock<parking_lot::RwLock<Views>> = std::sync::OnceLock::new();
 
 /// How many table entries of views without a resource are kept
 /// ([`Views::ownerless`]). Once the shapes of placed views are full (the
@@ -608,8 +608,7 @@ impl Views {
     /// without a resource (0: all).
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
         let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
-        let fresh = !self.index.contains_key(&view);
-        let words = self.entry_made(view);
+        let (words, fresh) = self.entry_made(view);
         if ownerless && fresh {
             self.ownerless.push_back((words[0], words[1]));
             while cap != 0 && self.ownerless.len() > cap {
@@ -623,47 +622,62 @@ impl Views {
     /// Frees entry `i` if it still holds the view it had at `generation`
     /// (it may have been freed and made again for another view since).
     fn free_ownerless(&mut self, i: u32, generation: u32) {
-        let Some((view, current)) = self.list.get(i as usize).cloned() else {
+        let Views { list, index, free, .. } = self;
+        let Some((view, current)) = list.get_mut(i as usize) else {
             return;
         };
-        if current != generation || self.index.get(&view) != Some(&i) {
+        if *current != generation || index.get(view) != Some(&i) {
             return;
         }
-        self.index.remove(&view);
-        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        index.remove(view);
+        *current = ((generation + 1) & GENERATIONS).max(1);
         note_freed(i);
-        self.free.push(i);
+        free.push(i);
     }
 
-    fn entry_made(&mut self, view: View) -> [u32; 2] {
-        let i = match self.index.get(&view) {
-            Some(&i) => i,
-            None => {
-                let i = match self.free.pop() {
-                    Some(i) => {
-                        self.list[i as usize].0 = view.clone();
-                        i
-                    }
-                    None => {
-                        self.list.push((view.clone(), 1));
-                        self.list.len() as u32 - 1
-                    }
-                };
-                for r in view.resources().into_iter().filter(|&r| r != 0) {
-                    self.by_resource.entry(r).or_default().push(i);
-                }
-                self.index.insert(view, i);
+    fn entry_made(&mut self, view: View) -> ([u32; 2], bool) {
+        if let Some(&i) = self.index.get(&view) {
+            return ([i, self.list[i as usize].1], false);
+        }
+        let i = match self.free.pop() {
+            Some(i) => {
+                self.list[i as usize].0 = view.clone();
                 i
             }
+            None => {
+                self.list.push((view.clone(), 1));
+                self.list.len() as u32 - 1
+            }
         };
-        [i, self.list[i as usize].1]
+        for r in view.resources().into_iter().filter(|&r| r != 0) {
+            self.by_resource.entry(r).or_default().push(i);
+        }
+        self.index.insert(view, i);
+        ([i, self.list[i as usize].1], true)
+    }
+}
+
+/// Returns the shape number for `shape`, consulting the thread-local cache
+/// before taking `VIEWS`.
+#[inline]
+fn shape_id(shape: Shape) -> Option<u32> {
+    if shape_cache::enabled() {
+        if let Some(n) = shape_cache::get(&shape) {
+            return Some(n);
+        }
+        let known = views_read().shape_index.get(&shape).copied();
+        let n = known.or_else(|| views_write().shape(shape))?;
+        shape_cache::put(&shape, n);
+        Some(n)
+    } else {
+        let known = views_read().shape_index.get(&shape).copied();
+        known.or_else(|| views_write().shape(shape))
     }
 }
 
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(view: View) -> [u32; 2] {
-    use std::sync::atomic::Ordering::Relaxed;
     if inline() {
         match &view {
             View::Constant(address, size) => {
@@ -674,23 +688,11 @@ fn words_for(view: View) -> [u32; 2] {
             }
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
-                if address >> PLACED_ADDRESS_BITS == 0 {
-                    // Nearly every placed view has a shape seen before.
-                    let shape = if shape_cache::enabled() {
-                        shape_cache::get(&shape).or_else(|| {
-                            let known = views_read().shape_index.get(&shape).copied();
-                            let n = known.or_else(|| views_write().shape(shape))?;
-                            shape_cache::put(&shape, n);
-                            Some(n)
-                        })
-                    } else {
-                        let known = views_read().shape_index.get(&shape).copied();
-                        known.or_else(|| views_write().shape(shape))
-                    };
-                    if let Some(shape) = shape {
-                        NAMED_WHOLE[1].add(1);
-                        return placed_words(shape, address);
-                    }
+                if address >> PLACED_ADDRESS_BITS == 0
+                    && let Some(shape) = shape_id(shape)
+                {
+                    NAMED_WHOLE[1].add(1);
+                    return placed_words(shape, address);
                 }
             }
             _ => {}
@@ -723,48 +725,38 @@ fn words_for(view: View) -> [u32; 2] {
     views_write().entry(view)
 }
 
-fn views_read() -> parking_lot::MappedRwLockReadGuard<'static, Views> {
-    // `parking_lot` has no poisoning to recover from: `try_read` answers
-    // `None` when a writer holds it, and the blocking read below is the wait.
-    let guard = match VIEWS.try_read() {
-        Some(views) => views,
-        None => {
-            let started = std::time::Instant::now();
-            let views = VIEWS.read();
-            waited(1, started);
-            views
-        }
-    };
-    if guard.is_some() {
-        return parking_lot::RwLockReadGuard::map(guard, |v| v.as_ref().unwrap());
-    }
-    drop(guard);
-    {
-        let _ = views_write();
-    }
-    let guard = match VIEWS.try_read() {
-        Some(views) => views,
-        None => {
-            let started = std::time::Instant::now();
-            let views = VIEWS.read();
-            waited(1, started);
-            views
-        }
-    };
-    parking_lot::RwLockReadGuard::map(guard, |v| v.as_ref().unwrap())
+#[inline]
+fn views_lock() -> &'static parking_lot::RwLock<Views> {
+    VIEWS.get_or_init(|| parking_lot::RwLock::new(Views::new()))
 }
 
-fn views_write() -> parking_lot::MappedRwLockWriteGuard<'static, Views> {
-    let guard = match VIEWS.try_write() {
+#[inline]
+fn views_read() -> parking_lot::MappedRwLockReadGuard<'static, Views> {
+    let lock = views_lock();
+    let guard = match lock.try_read() {
         Some(views) => views,
         None => {
             let started = std::time::Instant::now();
-            let views = VIEWS.write();
+            let views = lock.read();
             waited(1, started);
             views
         }
     };
-    parking_lot::RwLockWriteGuard::map(guard, |v| v.get_or_insert_with(Views::new))
+    parking_lot::RwLockReadGuard::map(guard, |v| v)
+}
+
+#[inline]
+fn views_write() -> parking_lot::RwLockWriteGuard<'static, Views> {
+    let lock = views_lock();
+    match lock.try_write() {
+        Some(views) => views,
+        None => {
+            let started = std::time::Instant::now();
+            let views = lock.write();
+            waited(1, started);
+            views
+        }
+    }
 }
 
 
@@ -794,19 +786,7 @@ fn placed_words_for(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> 
     if address >> PLACED_ADDRESS_BITS != 0 {
         return None;
     }
-    // Nearly every placed view has a shape seen before.
-    let shape_id = if shape_cache::enabled() {
-        shape_cache::get(&shape).or_else(|| {
-            let known = views_read().shape_index.get(&shape).copied();
-            let n = known.or_else(|| views_write().shape(shape))?;
-            shape_cache::put(&shape, n);
-            Some(n)
-        })
-    } else {
-        let known = views_read().shape_index.get(&shape).copied();
-        known.or_else(|| views_write().shape(shape))
-    };
-    shape_id.map(|id| {
+    shape_id(shape).map(|id| {
         NAMED_WHOLE[1].add(1);
         placed_words(id, address)
     })
@@ -865,25 +845,30 @@ fn record(handle: u64, view: View) {
 
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
-    let mut views = views_write();
-    let Some(entries) = views.by_resource.remove(&resource) else {
-        return;
-    };
-    for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
-        // Entries freed through a view's other resource may hold another
-        // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
-            continue;
+    let entries = {
+        let mut views = views_write();
+        let Some(entries) = views.by_resource.remove(&resource) else {
+            return;
+        };
+        let Views { list, index, free, .. } = &mut *views;
+        for &i in &entries {
+            let (view, generation) = &mut list[i as usize];
+            // Entries freed through a view's other resource may hold another
+            // view by now.
+            if index.get(view) != Some(&i) || !view.resources().contains(&resource) {
+                continue;
+            }
+            index.remove(view);
+            // (Below the bits that say a record is no table entry.)
+            *generation = ((*generation + 1) & GENERATIONS).max(1);
+            note_freed(i);
+            // The view's other resource (a counter) keeps a stale entry, which
+            // `forget` of that resource skips.
+            free.push(i);
         }
-        views.index.remove(&view);
-        // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        note_freed(i);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
-        views.free.push(i);
-    }
+        entries
+    };
+    drop(entries);
 }
 
 /// Times each table entry (folded by `i`) was freed: a stamp remembered for a
@@ -1845,6 +1830,46 @@ mod tests {
         copy(null, 2, d2.as_ptr(), std::ptr::null(), 2, s2.as_ptr(), std::ptr::null(), VIEWS_KIND);
         assert_eq!(view(base_d2), Some(View::Constant(0x7000_0100, 256)));
         assert_eq!(view(base_d2 + 32), Some(View::Constant(0x7000_0400, 256)));
+    }
+
+    #[test]
+    fn views_shape_and_forget_reuse_entries() {
+        let mut views = Views::new();
+        let s: Shape = (false, [3; 14], [4; 14]);
+        let id = views.shape(s).expect("shape id");
+        assert_eq!(views.shape(s), Some(id));
+        match views.placed_of_shape(id, 0x1000) {
+            Some(View::Placed(false, res, _)) => assert_eq!(res, [3; 14]),
+            other => panic!("unexpected view: {other:?}"),
+        }
+
+        let res = 0xfeed_0001usize;
+        let words = views_write().entry(View::Shader(res, None));
+        assert_eq!(views_read().entry_of(&View::Shader(res, None)), Some(words));
+        forget(res);
+        assert_eq!(views_read().entry_of(&View::Shader(res, None)), None);
+    }
+
+    #[test]
+    fn entry_kept_and_free_ownerless_reuse_slots() {
+        let mut views = Views::new();
+        let v0 = View::Constant(0x1000, 64);
+        let v1 = View::Constant(0x2000, 64);
+        let v2 = View::Constant(0x3000, 64);
+
+        let w0 = views.entry_kept(v0.clone(), 2);
+        assert_eq!(views.entry_kept(v0.clone(), 2), w0);
+        let w1 = views.entry_kept(v1.clone(), 2);
+        assert_ne!(w0[0], w1[0]);
+        let w2 = views.entry_kept(v2.clone(), 2);
+        // Cap of 2 evicted v0.
+        assert_eq!(views.entry_of(&v0), None);
+        assert_eq!(views.entry_of(&v1), Some(w1));
+        assert_eq!(views.entry_of(&v2), Some(w2));
+        // Re-inserting v0 reuses the freed slot with a bumped generation.
+        let w0_new = views.entry_kept(v0, 2);
+        assert_eq!(w0_new[0], w0[0]);
+        assert!(w0_new[1] > w0[1]);
     }
 }
 

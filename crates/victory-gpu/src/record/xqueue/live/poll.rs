@@ -41,17 +41,20 @@ impl<P: Send + 'static> Live<P> {
     fn poller(&'static self, every: Duration) {
         let mut st = self.st();
         loop {
-            if st.model.holds().is_empty() {
+            if !st.model.has_holds() {
                 st.since.clear();
                 self.poll_wake.wait(&mut st);
                 continue;
             }
             MutexGuard::unlocked(&mut st, || std::thread::sleep(every));
-            if st.model.holds().is_empty() {
+            if !st.model.has_holds() {
                 continue;
             }
             let before = HOLDING.load(Relaxed);
-            self.poll(&mut st);
+            let space_may_open = self.poll(&mut st);
+            if space_may_open {
+                self.space.notify_all();
+            }
             if HOLDING.load(Relaxed) < before {
                 self.wake.notify_one();
             }
@@ -59,11 +62,13 @@ impl<P: Send + 'static> Live<P> {
     }
 
     /// Reads every held fence (outside the lock) and ends the holds it can.
-    pub(super) fn poll(&self, st: &mut MutexGuard<'_, State<P>>) {
+    /// Answers whether a hold was force-released (possibly freeing waiting state).
+    pub(super) fn poll(&self, st: &mut MutexGuard<'_, State<P>>) -> bool {
         let holds = st.model.holds();
         let read: Vec<(QueueId, FenceId, u64, Option<u64>)> =
             MutexGuard::unlocked(st, || holds.into_iter().map(|(q, f, v)| (q, f, v, crate::list::label_value(f).or_else(|| crate::fence::value_if_live(f)))).collect());
         let now = Instant::now();
+        let mut forced = false;
         for (q, f, v, cur) in read {
             let since = *st.since.entry(q).or_insert(now);
             let age = now.saturating_duration_since(since);
@@ -78,18 +83,21 @@ impl<P: Send + 'static> Live<P> {
                     }
                 }
                 None => {
-                    st.model.force_release(q);
+                    forced |= st.model.force_release(q);
                     tracing::warn!(fence = f, value = v, "xqueue: a held queue's fence was released; the hold ends");
                 }
                 Some(c) if age > hold_limit() => {
-                    st.model.force_release(q);
+                    forced |= st.model.force_release(q);
                     tracing::warn!(fence = f, value = v, now = c, held_ms = age.as_millis() as u64, "xqueue: a hold outlived its limit; the queue runs on out of order");
                 }
                 Some(_) => {}
             }
         }
-        let held: Vec<QueueId> = st.model.holds().iter().map(|h| h.0).collect();
-        st.since.retain(|q, _| held.contains(q));
+        let State { model, since } = &mut **st;
+        if !since.is_empty() {
+            since.retain(|&q, _| model.is_held(q));
+        }
         self.publish(st);
+        forced
     }
 }

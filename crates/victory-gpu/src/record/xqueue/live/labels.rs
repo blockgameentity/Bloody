@@ -44,16 +44,57 @@ pub(super) static LABEL_WRITES: AtomicU64 = AtomicU64::new(0);
 pub(super) static LABEL_WRITES_W32: AtomicU64 = AtomicU64::new(0);
 pub(super) static LABEL_CROSS_RELEASED: AtomicU64 = AtomicU64::new(0);
 pub(super) static LABEL_CROSS_POINTS: AtomicU64 = AtomicU64::new(0);
-pub(super) static LSTATS: Mutex<super::super::model::LabelStats> = Mutex::new(super::super::model::LabelStats {
-    gpu_waits: 0,
-    holds_wide: 0,
-    holds_fence: 0,
-    holds_off: 0,
-    holds_no_writer: 0,
-    holds_value_pending: 0,
-    resolved_at_wait: 0,
-    evicted: 0,
-});
+pub(super) struct AtomicLabelStats {
+    gpu_waits: AtomicU64,
+    holds_wide: AtomicU64,
+    holds_fence: AtomicU64,
+    holds_off: AtomicU64,
+    holds_no_writer: AtomicU64,
+    holds_value_pending: AtomicU64,
+    resolved_at_wait: AtomicU64,
+    evicted: AtomicU64,
+}
+
+impl AtomicLabelStats {
+    pub(super) const fn new() -> Self {
+        Self {
+            gpu_waits: AtomicU64::new(0),
+            holds_wide: AtomicU64::new(0),
+            holds_fence: AtomicU64::new(0),
+            holds_off: AtomicU64::new(0),
+            holds_no_writer: AtomicU64::new(0),
+            holds_value_pending: AtomicU64::new(0),
+            resolved_at_wait: AtomicU64::new(0),
+            evicted: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn store(&self, s: super::super::model::LabelStats) {
+        self.gpu_waits.store(s.gpu_waits, Relaxed);
+        self.holds_wide.store(s.holds_wide, Relaxed);
+        self.holds_fence.store(s.holds_fence, Relaxed);
+        self.holds_off.store(s.holds_off, Relaxed);
+        self.holds_no_writer.store(s.holds_no_writer, Relaxed);
+        self.holds_value_pending.store(s.holds_value_pending, Relaxed);
+        self.resolved_at_wait.store(s.resolved_at_wait, Relaxed);
+        self.evicted.store(s.evicted, Relaxed);
+    }
+
+    pub(super) fn load(&self) -> super::super::model::LabelStats {
+        super::super::model::LabelStats {
+            gpu_waits: self.gpu_waits.load(Relaxed),
+            holds_wide: self.holds_wide.load(Relaxed),
+            holds_fence: self.holds_fence.load(Relaxed),
+            holds_off: self.holds_off.load(Relaxed),
+            holds_no_writer: self.holds_no_writer.load(Relaxed),
+            holds_value_pending: self.holds_value_pending.load(Relaxed),
+            resolved_at_wait: self.resolved_at_wait.load(Relaxed),
+            evicted: self.evicted.load(Relaxed),
+        }
+    }
+}
+
+pub(super) static LSTATS: AtomicLabelStats = AtomicLabelStats::new();
 
 /// Submissions between making their label values visible (memory, or `fence_async::note_in_flight`)
 /// and [`Live::label_written`] recording the point that carried them.
@@ -140,7 +181,7 @@ impl<P: Send + 'static> Live<P> {
 
 /// `xqueue.label_*`.
 pub(super) fn counts() -> Vec<(&'static str, u64)> {
-    let s = *LSTATS.lock();
+    let s = LSTATS.load();
     vec![
         ("label_writes", LABEL_WRITES.load(Relaxed)),
         ("label_writes_w32", LABEL_WRITES_W32.load(Relaxed)),

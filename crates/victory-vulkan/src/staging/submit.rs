@@ -149,15 +149,18 @@ impl Uploads {
                     }
                     None => &[],
                 };
-                let _queue = device.queue_access();
-                submit2::submit_on(
-                    device,
-                    device.queue(),
-                    &[cb],
-                    wait_slice,
-                    &[Sem::timeline(self.timeline.handle(), value)],
-                    vk::Fence::null(),
-                )?;
+                let res = {
+                    let _queue = device.queue_access();
+                    submit2::submit_on(
+                        device,
+                        device.queue(),
+                        &[cb],
+                        wait_slice,
+                        &[Sem::timeline(self.timeline.handle(), value)],
+                        vk::Fence::null(),
+                    )
+                };
+                res?;
                 if let Some(v) = transfer_wait {
                     device.mark_transfer_waited(v);
                 }
@@ -244,15 +247,18 @@ impl Uploads {
                 }
                 None => &[],
             };
-            let _queue = device.queue_access();
-            submit2::submit_on(
-                device,
-                device.queue(),
-                &[cb],
-                wait_slice,
-                &[Sem::timeline(self.timeline.handle(), value)],
-                vk::Fence::null(),
-            )?;
+            let res = {
+                let _queue = device.queue_access();
+                submit2::submit_on(
+                    device,
+                    device.queue(),
+                    &[cb],
+                    wait_slice,
+                    &[Sem::timeline(self.timeline.handle(), value)],
+                    vk::Fence::null(),
+                )
+            };
+            res?;
             if let Some(v) = transfer_wait {
                 device.mark_transfer_waited(v);
             }
