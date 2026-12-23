@@ -196,6 +196,12 @@ pub(super) fn node_ray(i: &Instruction, wave: &Wave, scene: &Scene, t_max: Optio
             read.iter().zip(o.iter().chain(&d)).all(|(a, b)| (f32::from_bits(*a) - b).abs() <= 1e-4 * b.abs().max(1.0))
         });
     }
+    // In the space of an instance without an inverse there is no ray: all zero,
+    // or an origin that is no number.
+    if !same && t_max.is_none() && scene.instances.iter().any(|placed| placed.lost != 0) {
+        let read = read.iter().map(|&w| f32::from_bits(w));
+        same = read.clone().all(|v| v == 0.0) || read.take(3).all(f32::is_nan);
+    }
     if !same {
         return Err(format!("node test at {:#x} ({:?}) reads {read:x?}, the ray is {want:x?}", i.offset, &regs[tail + 1..tail + 7]));
     }

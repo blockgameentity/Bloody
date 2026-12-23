@@ -14,6 +14,7 @@ pub(crate) const INPUT: u32 = 1;
 pub(crate) const OUTPUT: u32 = 3;
 pub(crate) const WORKGROUP: u32 = 4;
 pub(crate) const STORAGE_BUFFER: u32 = 12;
+pub(crate) const PUSH_CONSTANT: u32 = 9;
 
 pub(crate) struct Prep<'m> {
     pub insts: Vec<Instruction<'m>>,
@@ -151,11 +152,12 @@ pub(crate) fn prepare<'m>(module: &'m [u8], hooks: &mut dyn Hooks) -> Prep<'m> {
             59 if body.is_none() => {
                 let Ty::Pointer(pointee) = types[&o[0]].clone() else { panic!("variable of a non-pointer") };
                 var_types.insert(o[1], pointee);
-                if o.get(3).is_some() || o[2] == INPUT || o[2] == OUTPUT || slots.contains_key(&o[1]) {
+                if o.get(3).is_some() || o[2] == INPUT || o[2] == OUTPUT || o[2] == PUSH_CONSTANT || slots.contains_key(&o[1]) {
                     defined.insert(o[1]);
                 }
                 let init = match o.get(3) {
                     Some(c) => vals[c].clone(),
+                    None if o[2] == PUSH_CONSTANT => hooks.push_constants().unwrap_or_else(|| zero_of(&types, pointee)),
                     None => zero_of(&types, pointee),
                 };
                 // A `StorageBuffer` the fake memory serves (the root block).

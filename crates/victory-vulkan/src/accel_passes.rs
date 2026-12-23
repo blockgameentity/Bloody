@@ -20,7 +20,10 @@ mod packed_index_spv;
 mod quantised_spv;
 #[path = "accel_passes/decode.rs"]
 mod decode;
+#[path = "accel_passes/instance.rs"]
+mod instance;
 pub use decode::{Decode, Decoders};
+pub use instance::{Instance, patch_instance, transform_usable};
 
 /// Invocations per group of every pass.
 pub const GROUP: u32 = 64;

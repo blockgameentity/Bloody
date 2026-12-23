@@ -72,6 +72,8 @@ mod tests_hang_ab;
 mod tests_rt_cut;
 mod tests_rt_loops;
 mod tests_rt_header;
+#[cfg(test)]
+mod tests_rt_instance;
 mod tests_heat_haze;
 mod tests_hair_blur;
 mod tests_hair_shadow;

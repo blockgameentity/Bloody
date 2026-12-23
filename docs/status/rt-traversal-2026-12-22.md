@@ -227,7 +227,7 @@ some wound the other way. The candidate body rejects some candidates.
 `bvh::triangle` / `bvh::intersect` of the reference interpreter). The translated module asks `sim::rayq`, which
 has its own Möller-Trumbore, its own matrix inversion and its own facing, opacity, mask and cull rules.
 **Shared by both sides, so a mistake there stays hidden:** the triangles' vertices, the instance placement and
-attributes, the world ray, t min and t max, and the shader memory. The host's `dxr_vk::patch_instance` (how the
+attributes, the world ray, t min and t max, and the shader memory. The host's `patch_instance` (section 12; how the
 title's instance records become Vulkan's) is not exercised.
 
 **What may depend on candidate order**, and so is not compared (each run is made with the triangles in the
@@ -295,3 +295,61 @@ only through a later walk, with that walk tracing (its ray is not the harness's)
 Run: `.swarm/slot cargo nextest run --release -p victory-spirv-emit rt_world_quick --run-ignored all` (50-80 s);
 `rt_world_guards` (100 s); the sweeps `rt_world_sweep` (one test a program, 1-10 min each). `RT_LISTED`,
 `RT_WALK`, `RT_SEED`, `RT_SIM_SEEDS`, `RT_DBG`, `RT_WHY`, `RT_SKIP` narrow or explain.
+
+## 12. The title's instance records made Vulkan's (`accel_passes/instances.comp`, `accel_passes::patch_instance`)
+
+The production path is the compute pass; `patch_instance` (moved from `dxr_vk` to
+`victory-vulkan::accel_passes`, beside the pass) is its CPU rule and is used by tests.
+`dxr_vk::patch_instance` is that same function re-exported. All of this runs only with `VICTORY_HOST_RT` on.
+
+**The defect, fixed.** Both passed any transform to the TLAS build. A singular one (zero scale is the usual way
+a game hides an instance) breaks VUID-VkTransformMatrixKHR-matrix-03799, "The first three columns of matrix
+must define an invertible 3x3 matrix", and NaN or infinity is no usable build input. Now a transform whose 12
+values are not all finite, or whose 3x3 determinant is not a normal f32, becomes an inactive instance: identity
+transform, mask 0, structure reference 0; index, id, contribution and flags stay.
+`a_transform_vulkan_does_not_take_is_an_inactive_instance` fails on the old SPIR-V and passes now. This is by
+reading the rule, not from an observed fault; whether the title passes such a transform is not measured.
+
+**Pass = rule** (`tests_rt_instance`, the real SPIR-V in the simulator, memory holding only the records, the
+destination and the table; any other access panics): tables of 0, 1, 2, 7 and 64 entries; address 0, 1, all
+ones, every entry (first and last included), absent neighbours, addresses differing from a present one only in
+the high dword; record counts 0, 1, 63, 64, 65, 128, 129; ten degenerate transforms. Same 64 bytes everywhere.
+The simulator needed push constants and a member access on a physical pointer (`sim::{mem,prep,step}`).
+
+**Console meaning** (`the_builders_node_means_the_vulkan_record`, `#[ignore]`, `XboxBvhBuilder.dll`). Program
+`b6bd4986` writes the 128-byte node the walks read, from a 96-byte record of the builder's own:
+
+| node | from | Vulkan record |
+|---|---|---|
+| +0..47 | object-to-world 3x4, verbatim | same bytes |
+| +48 | id and mask word; mask cleared when the structure address is 0 | same word; inactive by reference 0 |
+| +52 | contribution and flags word, verbatim | contribution whole, flags' low four bits |
+| +56, +60 | the bottom level's root, identity bit 31, address >> 8 | host structure address |
+| +64..111 | the inverse (translation, then 3x3); all zero if the determinant is 0 or NaN | the driver inverts |
+
+* **Not derived from title code:** the step from the title's 64-byte record to the builder's 96-byte one
+  (none of the 52 programs was found doing it). That desc +48/+52/+56 are the id/mask, contribution/flags and
+  address words rests on the public D3D12 layout.
+* **Flags above the four:** the builder keeps them in the node; Vulkan's record has them cleared. The seven
+  walks the game uses, on instanced scenes with 0x40/0x80/0xc0/0xf0 set, match the ray query without them
+  (`rt_world_flag_bits`, 12 scenes a walk, no difference). Other walks: not checked.
+* **Degenerate on the console:** zero inverse (determinant 0, NaN or overflowed), NaN translation (NaN or
+  infinite translation), or infinite basis with NaN translation (denormal determinant). `rt_world_lost_instances`
+  writes those three forms over two thirds of the instances: the walks enter them, read a zero or NaN ray and
+  report no hit there, as the ray query with the instance inactive (24 scenes a walk, no difference). NaN and
+  zero-direction behaviour is the reference model's, not the hardware's. A transform with a non-finite value
+  only in the translation is deactivated too.
+
+**A missed instance** (address not in the table) keeps its place: mask 0, reference 0, so later indices do not
+move. Vulkan spec, "Inactive Primitives and Instances": "An _inactive_ instance is one whose acceleration
+structure reference is `0`"; it is "invisible to all rays"; "Inactive objects are counted in the auto-generated
+index sequences which are provided to shaders via InstanceId and PrimitiveId". The valid usage for the build
+allows `accelerationStructureReference` 0 beside live addresses. Updates may not change active to inactive or
+back; top levels are always built, never updated (`submit.rs`). Mask 0 alone never hits either ("only be hit
+if `Cull Mask & instance.mask != 0`"). The console's builder clears the mask only for address 0.
+
+**Also seen, not changed:** a build of 0 instances is refused (`resolve` of 0 bytes), so the cell publishes 0
+and rays miss, which is also what an empty structure gives.
+
+On a device later: `scripts/load --warm rt-host VICTORY_RAYTRACING=on VICTORY_HOST_RT=1`, `dxr.*` failure
+counters 0 and no Xid.

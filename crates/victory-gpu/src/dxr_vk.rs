@@ -43,9 +43,6 @@ const D3D12_BUILD_FLAGS: u32 = 0x3f;
 pub const MOST_GEOMETRIES: usize = 1 << 16;
 /// Bytes of the quantised-position header before the vertex buffer.
 pub const QUANTISED_HEADER: u64 = 32;
-/// An instance's dword whose top byte is the flags: the title may set 0xC0
-/// there (`rt_instance_flags_to_d3d12`), which no API defines.
-const INSTANCE_FLAGS_DWORD: usize = 13;
 /// A coordinate's magnitude bits past 1e10: a quantised vertex that far out
 /// is made a NaN, D3D12's (and Vulkan's) inactive triangle.
 const FAR: u32 = 0x5015_02f9;
@@ -385,43 +382,7 @@ pub fn update_compatible(prev: &BuildPlan, next: &BuildPlan) -> bool {
         && same_geometry
 }
 
-/// What [`patch_instance`] did to one instance record.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Instance {
-    /// It names no bottom level (address 0): left so.
-    Empty,
-    /// Its bottom level's title address became the host structure's.
-    Resolved,
-    /// No host structure there: mask 0 and no structure, so the record stays
-    /// in its place and instance indices do not move.
-    Missed,
-}
-
-/// One title instance record (`D3D12_RAYTRACING_INSTANCE_DESC`, 64 bytes) made
-/// a `VkAccelerationStructureInstanceKHR` in place: the flags byte cut to the
-/// four API flags and the bottom level's title address (+56) replaced by
-/// `host(title)`, the device address of the host structure built there.
-pub fn patch_instance(record: &mut [u8; 64], host: impl Fn(u64) -> Option<u64>) -> Instance {
-    let word = |r: &[u8; 64], i: usize| u32::from_le_bytes(r[4 * i..4 * i + 4].try_into().unwrap());
-    let flags = word(record, INSTANCE_FLAGS_DWORD) & 0x0fff_ffff;
-    record[4 * INSTANCE_FLAGS_DWORD..4 * INSTANCE_FLAGS_DWORD + 4].copy_from_slice(&flags.to_le_bytes());
-    let title = u64::from_le_bytes(record[56..64].try_into().unwrap());
-    if title == 0 {
-        return Instance::Empty;
-    }
-    match host(title) {
-        Some(address) => {
-            record[56..64].copy_from_slice(&address.to_le_bytes());
-            Instance::Resolved
-        }
-        None => {
-            let id = word(record, 12) & 0x00ff_ffff;
-            record[48..52].copy_from_slice(&id.to_le_bytes());
-            record[56..64].fill(0);
-            Instance::Missed
-        }
-    }
-}
+pub use victory_vulkan::accel_passes::{Instance, patch_instance};
 
 /// One quantised vertex (dwords `d0`, `d1`) with its geometry's header (8
 /// dwords: offset xyz, mode, scale xyz, unused): the components are

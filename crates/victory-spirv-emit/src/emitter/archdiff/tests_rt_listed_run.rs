@@ -30,6 +30,10 @@ enum World {
     /// The shadow walks' scenes: one instance, moved by a translation.
     Single,
     Instanced,
+    /// Instanced, with flag bits above the interface's four.
+    HighFlags,
+    /// Instanced, with some instances whose transform has no inverse.
+    Lost,
 }
 
 #[derive(Clone, Copy)]
@@ -252,10 +256,18 @@ fn alone(p: &Program, k: usize, hit: bool, open: bool, seed: u64) -> Program {
 /// cull or refuse the front ones.
 fn scene_of(world: World, seed: u64) -> Scene {
     let mut scene = match world {
-        World::Instanced => Scene::instanced(seed),
+        World::Instanced | World::HighFlags | World::Lost => Scene::instanced(seed),
         World::Single if seed % 9 == 8 => Scene::flat(-1.0),
         World::Single => Scene::random(seed),
     };
+    for (n, i) in scene.instances.iter_mut().enumerate() {
+        let n = seed as usize + n;
+        match world {
+            World::HighFlags => i.flags |= [0x40, 0x80, 0xc0, 0xf0][n % 4],
+            World::Lost if n % 3 != 0 => i.lost = 1 + (n / 3 % 3) as u8,
+            _ => {}
+        }
+    }
     for (n, t) in scene.triangles.iter_mut().enumerate() {
         if seed >> (n % 3) & 1 == 1 {
             t.vertices.swap(1, 2);
@@ -436,6 +448,18 @@ fn rt_listed_walks_match_the_console_others() {
 #[ignore = "reads the title's shaders.rpf"]
 fn rt_world_quick() {
     check(&USED, World::Instanced, 4);
+}
+
+#[test]
+#[ignore = "reads the title's shaders.rpf"]
+fn rt_world_flag_bits() {
+    check(&USED, World::HighFlags, 12);
+}
+
+#[test]
+#[ignore = "reads the title's shaders.rpf"]
+fn rt_world_lost_instances() {
+    check(&USED, World::Lost, 24);
 }
 
 /// The long sweeps, a test a program so that they run side by side.

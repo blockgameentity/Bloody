@@ -275,8 +275,13 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
         65 | 66 if matches!(inv.get(o[2]), Val::Phys(_)) => {
             let Val::Phys(address) = inv.get(o[2]) else { unreachable!() };
             let Ty::Pointer(pointee) = p.types[&o[0]].clone() else { panic!("a pointer type") };
-            assert_eq!(o.len(), 4, "a physical chain with one index");
-            let index = u64::from(inv.get(o[3]).u());
+            // One index, or a block's first member and then one.
+            let last = match o.len() {
+                4 => o[3],
+                5 if inv.get(o[3]).u() == 0 => o[4],
+                _ => panic!("a physical chain of {:?}", &o[3..]),
+            };
+            let index = u64::from(inv.get(last).u());
             let at = address.wrapping_add(index * u64::from(size_of_ty(&p.types, pointee)));
             inv.vals.insert(o[1], Val::Phys(at));
         }

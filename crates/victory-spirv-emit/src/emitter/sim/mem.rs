@@ -52,6 +52,11 @@ pub trait Hooks {
     fn preset(&self, _variable: u32) -> Option<super::Val> {
         None
     }
+    /// The push-constant block, a member each (buffer references as
+    /// `Val::Phys`); a module with one panics without it.
+    fn push_constants(&mut self) -> Option<super::Val> {
+        None
+    }
     /// The triangles of the acceleration structure at `address`.
     fn ray_scene(&mut self, _address: u64) -> Option<Vec<super::rayq::RayTriangle>> {
         None
