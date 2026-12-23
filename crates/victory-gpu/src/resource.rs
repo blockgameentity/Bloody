@@ -1681,28 +1681,40 @@ pub(crate) fn device_address_covered(
     None
 }
 
+/// Like [`device_address_pinned`], also returning how many contiguous bytes
+/// remain from `address` to the end of the covering mirror or import range
+/// (`avail_bytes >= min_size`).
+pub(crate) fn device_address_pinned_span(
+    address: u64,
+    min_size: u64,
+) -> Option<(u64, u64, Option<std::sync::Arc<victory_vulkan::mirror::Held>>)> {
+    if min_size == 0 {
+        return None;
+    }
+    if let Some((range, &(_, device))) = MIRRORS.read().get_key_value(&address) {
+        let avail = range.end.saturating_sub(address);
+        if avail >= min_size {
+            return Some((device + (address - range.start), avail, None));
+        }
+    }
+    let imports = IMPORTS.read();
+    if let Some((range, &(_, device, _))) = imports.get_key_value(&address) {
+        let avail = range.end.saturating_sub(address);
+        if avail >= min_size {
+            let held = IMPORT_HELD.read().get(&range.start).cloned();
+            return Some((device + (address - range.start), avail, held));
+        }
+    }
+    None
+}
+
 /// Like [`device_address_covered`], but excludes transient unpinned `vram_tiles` sparse-window
 /// mappings so asynchronous GPU detile dispatches always hold an `Arc<Held>` pin (or mirror).
 pub(crate) fn device_address_pinned(
     address: u64,
     size: u64,
 ) -> Option<(u64, Option<std::sync::Arc<victory_vulkan::mirror::Held>>)> {
-    if size == 0 {
-        return None;
-    }
-    if let Some((range, &(_, device))) = MIRRORS.read().get_key_value(&address)
-        && range.end.saturating_sub(address) >= size
-    {
-        return Some((device + (address - range.start), None));
-    }
-    let imports = IMPORTS.read();
-    if let Some((range, &(_, device, _))) = imports.get_key_value(&address)
-        && range.end.saturating_sub(address) >= size
-    {
-        let held = IMPORT_HELD.read().get(&range.start).cloned();
-        return Some((device + (address - range.start), held));
-    }
-    None
+    device_address_pinned_span(address, size).map(|(bda, _, pin)| (bda, pin))
 }
 
 /// Whether an imported range covers `address .. address + size`, and by how

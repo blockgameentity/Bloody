@@ -10,9 +10,11 @@
 mod pending;
 mod shader;
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
+use rustc_hash::FxHashSet;
 use victory_formats::texture::DetileParams;
 
 pub(crate) use pending::{
@@ -27,13 +29,54 @@ const PAGE_BYTES: u64 = 64 * 1024;
 const FLAG_LINEAR: u32 = 1;
 const FLAG_SCATTERED: u32 = 2;
 
+thread_local! {
+    static SCRATCH_PAGE_BDAS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Thread-local scratch `Vec<u64>` returned to `SCRATCH_PAGE_BDAS` on drop so
+/// scattered textures reuse page-table capacity without per-texture heap allocs.
+struct PageBdaScratch(Vec<u64>);
+
+impl PageBdaScratch {
+    fn take(cap: usize) -> Self {
+        let mut v = SCRATCH_PAGE_BDAS.with(|c| {
+            let mut v = c.take();
+            v.clear();
+            v
+        });
+        if v.capacity() < cap {
+            v.reserve(cap - v.len());
+        }
+        Self(v)
+    }
+}
+
+impl Drop for PageBdaScratch {
+    fn drop(&mut self) {
+        let v = std::mem::take(&mut self.0);
+        SCRATCH_PAGE_BDAS.with(|c| {
+            if c.borrow().capacity() < v.capacity() {
+                c.replace(v);
+            }
+        });
+    }
+}
 
 /// Whether P5(b) GPU detile is enabled (default ON; `VICTORY_TEX_GPU_DETILE=0`
 /// opts out). Automatically falls back to CPU detile when a texture uses an
 /// unsupported format/swizzle or cannot be covered by P3 GPU imports.
 pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_TEX_GPU_DETILE").is_some_and(|v| v == "0"))
+    // 0 = uninitialized, 1 = disabled, 2 = enabled.
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let on = !std::env::var_os("VICTORY_TEX_GPU_DETILE").is_some_and(|v| v == "0");
+            ON.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
 }
 
 fn shaders() -> victory_vulkan::detile::DetileShaders<'static> {
@@ -48,10 +91,91 @@ enum GpuSource {
         pin: Option<Arc<victory_vulkan::mirror::Held>>,
     },
     Scattered {
-        page_bdas: Vec<u64>,
+        page_bdas: PageBdaScratch,
         first_offset: u32,
         pins: Vec<Arc<victory_vulkan::mirror::Held>>,
     },
+}
+
+/// Steps across `[addr, addr + cover_len)` in 64 KiB pages, advancing over
+/// every consecutive page covered by a single `resolve_span` result with zero
+/// extra lock acquisitions or `Arc::clone`s.
+fn resolve_scattered_pages<T>(
+    addr: u64,
+    cover_len: u64,
+    page_bdas: &mut Vec<u64>,
+    pins: &mut Vec<Arc<T>>,
+    mut resolve_span: impl FnMut(u64, u64) -> Option<(u64, u64, Option<Arc<T>>)>,
+) -> Option<u32> {
+    let first_offset = (addr & (PAGE_BYTES - 1)) as u32;
+    let total_rel = u64::from(first_offset).checked_add(cover_len)?;
+    if total_rel > u64::from(u32::MAX) {
+        return None;
+    }
+    let num_pages = total_rel.div_ceil(PAGE_BYTES) as usize;
+    if num_pages <= 1 || num_pages > 65_536 {
+        return None;
+    }
+    let end_va = addr.checked_add(cover_len)?;
+    let base_page_va = addr & !(PAGE_BYTES - 1);
+    page_bdas.clear();
+    if page_bdas.capacity() < num_pages {
+        page_bdas.reserve(num_pages - page_bdas.len());
+    }
+    pins.clear();
+    let mut last_pin_ptr: usize = 0;
+    let mut pin_set: Option<FxHashSet<usize>> = None;
+    let mut k = 0usize;
+    while k < num_pages {
+        let (seg_va, seg_len) = if k == 0 {
+            (addr, (PAGE_BYTES - u64::from(first_offset)).min(cover_len))
+        } else {
+            let va = base_page_va + (k as u64) * PAGE_BYTES;
+            (va, (end_va - va).min(PAGE_BYTES))
+        };
+        let (seg_bda, avail, seg_pin) = resolve_span(seg_va, seg_len)?;
+        let covered_end_va = seg_va.saturating_add(avail);
+        let page_base = if k == 0 {
+            seg_bda.checked_sub(u64::from(first_offset))?
+        } else {
+            seg_bda
+        };
+        page_bdas.push(page_base);
+        k += 1;
+        while k < num_pages {
+            let next_va = base_page_va + (k as u64) * PAGE_BYTES;
+            let next_seg_len = (end_va - next_va).min(PAGE_BYTES);
+            if next_va >= covered_end_va || covered_end_va - next_va < next_seg_len {
+                break;
+            }
+            page_bdas.push(seg_bda.checked_add(next_va - seg_va)?);
+            k += 1;
+        }
+        if let Some(arc) = seg_pin {
+            let ptr = Arc::as_ptr(&arc) as usize;
+            if ptr != last_pin_ptr {
+                last_pin_ptr = ptr;
+                if let Some(set) = pin_set.as_mut() {
+                    if set.insert(ptr) {
+                        pins.push(arc);
+                    }
+                } else if !pins.iter().any(|existing| Arc::ptr_eq(existing, &arc)) {
+                    pins.push(arc);
+                    if pins.len() >= 8 {
+                        let mut set = FxHashSet::with_capacity_and_hasher(
+                            pins.len() * 2,
+                            Default::default(),
+                        );
+                        for p in pins.iter() {
+                            set.insert(Arc::as_ptr(p) as usize);
+                        }
+                        pin_set = Some(set);
+                    }
+                }
+            }
+        }
+    }
+    Some(first_offset)
 }
 
 /// Resolves `[addr, addr + reads)` into either a single contiguous GPU device
@@ -74,6 +198,9 @@ fn resolve_gpu_source(addr: u64, reads: u64, elem_bytes: u32) -> Option<GpuSourc
     // an unpinned `vram_tiles` sparse-window BDA can race with tile demotion and read zeros.
     // Demote any overlapping tiles (e.g. partial boundary pages or `inplace::remake`) first so
     // the source resolves strictly to pinned `MIRRORS`/`IMPORTS` backing memory.
+    // Holding `_pin` blocks any concurrent promotion across the whole `[addr, addr + cover_len)`
+    // range (re-checked under `REG` in `vram_tiles_batch`), so the scattered fallback below does
+    // not need to re-pin, re-check `owns`, or demote per 64 KiB page.
     let _pin = crate::phys::vram_tiles::pin_host_import(addr, cover_len);
     if crate::phys::vram_tiles::owns(addr, cover_len) {
         let _ = crate::phys::vram_tiles::demote_for_texture(addr, cover_len);
@@ -89,53 +216,22 @@ fn resolve_gpu_source(addr: u64, reads: u64, elem_bytes: u32) -> Option<GpuSourc
         return Some(GpuSource::Contiguous { bda, pin });
     }
 
-    // Scattered fallback: resolve each 64 KiB virtual page separately.
-    let first_offset = (addr & (PAGE_BYTES - 1)) as u32;
-    let total_rel = u64::from(first_offset).checked_add(cover_len)?;
-    if total_rel > u64::from(u32::MAX) {
-        return None;
-    }
-    let num_pages = total_rel.div_ceil(PAGE_BYTES) as usize;
-    if num_pages <= 1 || num_pages > 65_536 {
-        return None;
-    }
-    let end_va = addr.checked_add(cover_len)?;
-    let base_page_va = addr & !(PAGE_BYTES - 1);
-    let mut page_bdas = Vec::with_capacity(num_pages);
+    // Scattered fallback: step through `[addr, addr + cover_len)` by covering span.
+    let mut page_bdas = PageBdaScratch::take(0);
     let mut pins: Vec<Arc<victory_vulkan::mirror::Held>> = Vec::new();
-    for k in 0..num_pages {
-        let (seg_va, seg_len) = if k == 0 {
-            (addr, (PAGE_BYTES - u64::from(first_offset)).min(cover_len))
-        } else {
-            let va = base_page_va + (k as u64) * PAGE_BYTES;
-            (va, (end_va - va).min(PAGE_BYTES))
-        };
-        let (seg_bda, seg_pin) = match crate::resource::device_address_pinned(seg_va, seg_len) {
-            Some(pair) => pair,
+    let first_offset = resolve_scattered_pages(
+        addr,
+        cover_len,
+        &mut page_bdas.0,
+        &mut pins,
+        |seg_va, seg_len| match crate::resource::device_address_pinned_span(seg_va, seg_len) {
+            Some(span) => Some(span),
             None => {
-                let _seg_pin = crate::phys::vram_tiles::pin_host_import(seg_va, seg_len);
-                if crate::phys::vram_tiles::owns(seg_va, seg_len) {
-                    let _ = crate::phys::vram_tiles::demote_for_texture(seg_va, seg_len);
-                    if crate::phys::vram_tiles::owns(seg_va, seg_len) {
-                        return None;
-                    }
-                }
                 crate::resource::import_at(seg_va);
-                crate::resource::device_address_pinned(seg_va, seg_len)?
+                crate::resource::device_address_pinned_span(seg_va, seg_len)
             }
-        };
-        let page_base = if k == 0 {
-            seg_bda.checked_sub(u64::from(first_offset))?
-        } else {
-            seg_bda
-        };
-        page_bdas.push(page_base);
-        if let Some(arc) = seg_pin
-            && !pins.iter().any(|existing| Arc::ptr_eq(existing, &arc))
-        {
-            pins.push(arc);
-        }
-    }
+        },
+    )?;
     Some(GpuSource::Scattered {
         page_bdas,
         first_offset,
@@ -262,7 +358,7 @@ pub(crate) fn try_detile_gpu_in(
 
     let orig_mips = d.mips + mip_shift;
     let count = orig_mips.saturating_sub(base) as usize * d.layers as usize;
-    let mut dispatches = smallvec::SmallVec::<[victory_vulkan::detile::DetileDispatch; 8]>::with_capacity(count);
+    let mut dispatches = smallvec::SmallVec::<[victory_vulkan::detile::DetileDispatch; 16]>::with_capacity(count);
     for layer in 0..d.layers {
         for mip in base..orig_mips {
             let Some(p) = layout.detile_params(mip, layer) else {
@@ -294,18 +390,20 @@ pub(crate) fn try_detile_gpu_in(
     if dispatches.is_empty() {
         return false;
     }
-    let (page_bdas, keep_alive): (&[u64], Option<Box<dyn Send>>) = match &source {
-        GpuSource::Contiguous { pin, .. } => (
-            &[],
-            pin.as_ref().map(|arc| keep_pins(vec![Arc::clone(arc)])),
-        ),
+    let (page_bdas_guard, keep_alive): (Option<PageBdaScratch>, Option<Box<dyn Send>>) = match source {
+        GpuSource::Contiguous { pin, .. } => (None, pin.map(keep_pin_one)),
         GpuSource::Scattered {
             page_bdas, pins, ..
-        } => (
-            page_bdas.as_slice(),
-            (!pins.is_empty()).then(|| keep_pins(pins.clone())),
-        ),
+        } => {
+            let keep = match pins.len() {
+                0 => None,
+                1 => pins.into_iter().next().map(keep_pin_one),
+                _ => Some(keep_pins(pins)),
+            };
+            (Some(page_bdas), keep)
+        }
     };
+    let page_bdas: &[u64] = page_bdas_guard.as_ref().map_or(&[], |s| s.0.as_slice());
     let running = crate::counters::time(crate::counters::Stage::DetileRun);
     let run = if in_place {
         victory_vulkan::detile::run_detile_in_place
@@ -427,6 +525,22 @@ mod tests;
 /// with the guard table that admits it on the GPU and the submissions since the retire still running. Given back to
 /// the retired list instead, the last owner leaves the table and is freed after the same waits as any retire
 /// (`VICTORY_RETIRE_GROUP=0` = dropped here).
+fn keep_pin_one(pin: Arc<victory_vulkan::mirror::Held>) -> Box<dyn Send> {
+    struct SinglePin(Option<Arc<victory_vulkan::mirror::Held>>);
+    impl Drop for SinglePin {
+        fn drop(&mut self) {
+            if let Some(pin) = self.0.take() {
+                crate::remap::retire_unlisted(pin, 0);
+            }
+        }
+    }
+    if crate::remap::group_enabled() {
+        Box::new(SinglePin(Some(pin)))
+    } else {
+        Box::new(pin)
+    }
+}
+
 fn keep_pins(pins: Vec<Arc<victory_vulkan::mirror::Held>>) -> Box<dyn Send> {
     struct Pins(Vec<Arc<victory_vulkan::mirror::Held>>);
     impl Drop for Pins {

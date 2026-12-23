@@ -4,10 +4,33 @@
 //! where the descriptor sets come from is the caller's business.
 
 use ash::vk;
+use smallvec::SmallVec;
 
 use super::DetileDispatch;
 use crate::device::Device;
 use crate::image::{Image, ImageView};
+
+/// Allocates `count` descriptor sets with `set_layout` from `pool` directly into
+/// `out` in a single `vkAllocateDescriptorSets` call with no intermediate `Vec`.
+pub(super) fn alloc_sets_from_pool(
+    dev: &ash::Device,
+    pool: vk::DescriptorPool,
+    set_layout: vk::DescriptorSetLayout,
+    count: usize,
+    out: &mut SmallVec<[vk::DescriptorSet; 16]>,
+    err_ctx: &str,
+) -> Result<(), String> {
+    let layouts: SmallVec<[vk::DescriptorSetLayout; 16]> = smallvec::smallvec![set_layout; count];
+    let info = vk::DescriptorSetAllocateInfo::default()
+        .descriptor_pool(pool)
+        .set_layouts(&layouts);
+    out.clear();
+    out.resize(count, vk::DescriptorSet::null());
+    // SAFETY: caller exclusively owns `pool`, `set_layout` is live, and `out` has `count` slots.
+    unsafe { (dev.fp_v1_0().allocate_descriptor_sets)(dev.handle(), &info, out.as_mut_ptr()) }
+        .result()
+        .map_err(|e| format!("vkAllocateDescriptorSets ({err_ctx}): {e}"))
+}
 
 /// What recording needs of the runner, borrowed (no lock is held by this type).
 pub(super) struct Ctx<'a> {
@@ -19,9 +42,10 @@ pub(super) struct Ctx<'a> {
     pub in_place: bool,
 }
 
-/// Records `dispatches` into `cb` (not begun yet). Every view and set made is
-/// pushed to `views` / `sets` as it is made, so the caller can release them
-/// on an `Err` or keep them until the GPU is done.
+/// Records `dispatches` into `cb` (not begun yet). Every view and (when
+/// `sets` is `Some`) every allocated descriptor set is pushed to `views` /
+/// `sets`, so the caller can release them on an `Err` or keep them until the
+/// GPU is done.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record(
     c: &Ctx<'_>,
@@ -31,9 +55,9 @@ pub(super) fn record(
     view_format: vk::Format,
     dispatches: &[DetileDispatch],
     page_table_bda: Option<u64>,
-    alloc_set: &mut dyn FnMut() -> Result<vk::DescriptorSet, String>,
+    alloc_sets: &mut dyn FnMut(usize, &mut SmallVec<[vk::DescriptorSet; 16]>) -> Result<(), String>,
     views: &mut Vec<ImageView>,
-    sets: &mut Vec<vk::DescriptorSet>,
+    mut sets: Option<&mut Vec<vk::DescriptorSet>>,
 ) -> Result<(), String> {
     let begin =
         vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
@@ -60,6 +84,8 @@ pub(super) fn record(
             .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, c.pipe);
     }
 
+    let n = dispatches.len();
+    let base_views = views.len();
     for d in dispatches {
         let sub = vk::ImageSubresourceRange::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -74,24 +100,46 @@ pub(super) fn record(
             view_format,
             vk::ImageUsageFlags::STORAGE,
         )?;
-        let set = alloc_set()?;
-        sets.push(set);
-        let img_info = [vk::DescriptorImageInfo::default()
-            .image_view(view.handle())
-            .image_layout(vk::ImageLayout::GENERAL)];
-        let write = [vk::WriteDescriptorSet::default()
-            .dst_set(set)
-            .dst_binding(0)
-            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-            .image_info(&img_info)];
+        views.push(view);
+    }
+
+    let mut set_buf: SmallVec<[vk::DescriptorSet; 16]> = SmallVec::new();
+    alloc_sets(n, &mut set_buf)?;
+    if let Some(out) = sets.as_deref_mut() {
+        out.extend_from_slice(&set_buf);
+    }
+
+    let mut img_infos: SmallVec<[vk::DescriptorImageInfo; 16]> = SmallVec::with_capacity(n);
+    for view in &views[base_views..] {
+        img_infos.push(
+            vk::DescriptorImageInfo::default()
+                .image_view(view.handle())
+                .image_layout(vk::ImageLayout::GENERAL),
+        );
+    }
+    let mut writes: SmallVec<[vk::WriteDescriptorSet<'_>; 16]> = SmallVec::with_capacity(n);
+    for i in 0..n {
+        writes.push(
+            vk::WriteDescriptorSet::default()
+                .dst_set(set_buf[i])
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(&img_infos[i..=i]),
+        );
+    }
+    // SAFETY: every set in `set_buf` and view in `views` is live; the caller keeps
+    // `views` alive until the GPU finishes.
+    unsafe {
+        c.dev.update_descriptor_sets(&writes, &[]);
+    }
+
+    for (d, &set) in dispatches.iter().zip(set_buf.iter()) {
         let mut push = d.push_bytes;
         if let Some(pt_bda) = page_table_bda {
             push[..8].copy_from_slice(&pt_bda.to_ne_bytes());
         }
-        // SAFETY: `set` and `view` are live; the caller keeps `view` alive
-        // until the GPU finishes.
+        // SAFETY: `cb` is recording, `set` was just updated, and `pipe_layout` matches.
         unsafe {
-            c.dev.update_descriptor_sets(&write, &[]);
             c.dev.cmd_bind_descriptor_sets(
                 cb,
                 vk::PipelineBindPoint::COMPUTE,
@@ -114,7 +162,6 @@ pub(super) fn record(
                 1,
             );
         }
-        views.push(view);
     }
 
     let to_sampled = [vk::ImageMemoryBarrier2::default()
