@@ -53,16 +53,12 @@ fn scan() -> Ledger {
     if entries.is_empty() {
         return l;
     }
-    let uploaded = UPLOADED.lock();
-    let descs = DESCRIPTIONS.lock();
     for (key, vram_bytes) in entries {
-        let up = uploaded.as_ref().is_some_and(|u| u.contains(&key));
-        let writable = descs
-            .as_ref()
-            .and_then(|d| d.get(&key))
-            .is_some_and(|d| d.gpu_writable());
+        let up = UPLOADED.contains(key);
+        let desc = DESCRIPTIONS.get(key);
+        let writable = desc.is_some_and(|d| d.gpu_writable());
         add(&mut l, up, writable, vram_bytes);
-        if up && !writable && descs.as_ref().and_then(|d| d.get(&key)).is_some_and(|d| d.mip_clamp_eligible()) {
+        if up && !writable && desc.is_some_and(|d| d.mip_clamp_eligible()) {
             l.o14_eligible_n += 1;
             l.o14_eligible_bytes += vram_bytes;
         }
@@ -73,6 +69,7 @@ fn scan() -> Ledger {
 fn fields(out: &mut Vec<(String, u64)>) {
     let l = scan();
     super::feedback::fields(out);
+    super::readonly_cap::fields(out);
     for (name, v) in [
         ("textures_n", l.textures_n),
         ("textures_bytes", l.textures_bytes),

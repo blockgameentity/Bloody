@@ -200,6 +200,13 @@ impl MadeIndex {
         ((start_idx + take) % len, out)
     }
 
+    fn placed_readonly_keys(&self) -> Vec<usize> {
+        self.by_key
+            .iter()
+            .filter_map(|(&key, rec)| (rec.is_placed && !rec.writable).then_some(key))
+            .collect()
+    }
+
     fn shrink(&mut self) {
         if self.by_key.capacity() > self.by_key.len().saturating_mul(4).max(4096) {
             self.by_key
@@ -241,10 +248,7 @@ pub(super) fn uploaded_with_phys(
     phys: Option<PhysKey>,
     is_placed: bool,
 ) {
-    UPLOADED
-        .lock()
-        .get_or_insert_with(Default::default)
-        .insert(key);
+    UPLOADED.insert(key);
     super::dirty::note_made(key);
     // A texture the GPU writes is the GPU's: its memory is not what it
     // shows, and making it again from there would undo what was drawn (an
@@ -425,6 +429,11 @@ pub(super) fn sample_made_window(cursor: usize, limit: usize) -> (usize, Vec<(us
     made_from().read().sample_window(cursor, limit)
 }
 
+/// Returns all placed read-only keys tracked in `MADE_FROM`.
+pub(super) fn placed_readonly_keys() -> Vec<usize> {
+    made_from().read().placed_readonly_keys()
+}
+
 /// Shrinks `MADE_FROM` backing maps if their capacity far exceeds live entries.
 pub(super) fn shrink() {
     made_from().write().shrink();
@@ -520,14 +529,12 @@ pub(crate) fn retire(key: usize) {
     super::gpu_detile::wait_if_pending_owner(key);
     crate::hazard::forget(key);
     super::depth_twin::unregister_depth_uav_twin(key);
-    UPLOADED.lock().as_mut().map(|set| set.remove(&key));
+    UPLOADED.remove(key);
     if let Some(pk) = made_from().write().remove(key) {
         phys_cache::detach_va(&pk, key, false);
     }
     super::dirty::forget(key);
-    if let Some(descriptions) = super::DESCRIPTIONS.lock().as_mut() {
-        descriptions.remove(&key);
-    }
+    super::DESCRIPTIONS.remove(key);
     super::mapped::forget_shadow(key);
     let target = TARGETS.remove(key);
     if let Some(target) = target {

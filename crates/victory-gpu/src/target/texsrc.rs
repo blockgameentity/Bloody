@@ -23,21 +23,15 @@ pub(crate) struct Source {
 
 /// Up to `max` uploaded read-only textures not in `seen`.
 pub(crate) fn sources(seen: &HashSet<usize>, max: usize) -> Vec<Source> {
-    let candidates: Vec<(usize, ResourceDesc)> = {
-        let uploaded = UPLOADED.lock();
-        let descs = DESCRIPTIONS.lock();
-        let (Some(uploaded), Some(descs)) = (uploaded.as_ref(), descs.as_ref()) else {
-            return Vec::new();
-        };
-        uploaded
-            .iter()
-            .filter(|&&key| !seen.contains(&key))
-            .filter_map(|&key| {
-                let &desc = descs.get(&key)?;
-                (!desc.gpu_writable()).then_some((key, desc))
-            })
-            .collect()
-    };
+    let candidates: Vec<(usize, ResourceDesc)> = UPLOADED
+        .snapshot()
+        .into_iter()
+        .filter(|key| !seen.contains(key))
+        .filter_map(|key| {
+            let desc = DESCRIPTIONS.get(key)?;
+            (!desc.gpu_writable()).then_some((key, desc))
+        })
+        .collect();
     let mut out = Vec::new();
     for (key, desc) in candidates {
         if out.len() >= max {

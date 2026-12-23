@@ -195,8 +195,7 @@ pub(crate) fn prepare_committed_storage_bind(addr: u64, storage_key: usize) -> b
         return false;
     }
     let placed_key = addr as usize;
-    let has_placed = TARGETS.contains(placed_key)
-        || super::DESCRIPTIONS.lock().as_ref().is_some_and(|d| d.contains_key(&placed_key));
+    let has_placed = TARGETS.contains(placed_key) || super::DESCRIPTIONS.contains(placed_key);
     if !has_placed || crate::hazard::gpu_written(placed_key) {
         return false;
     }
@@ -275,9 +274,54 @@ pub(crate) fn storage_view(
     resolve_storage_view(device, key, frame, first, view_dxgi, shape)
 }
 
+pub(super) fn parse_placed_uav_phys_cache(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_none_or(|v| v != "0")
+}
+
+#[inline]
+fn placed_uav_phys_cache_enabled() -> bool {
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Acquire) {
+        2 => true,
+        1 => false,
+        _ => {
+            let on = parse_placed_uav_phys_cache(
+                std::env::var("VICTORY_PHYS_CACHE_PLACED_UAV").ok().as_deref(),
+            );
+            ON.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Release);
+            on
+        }
+    }
+}
+
+fn placed_uav_phys_info(
+    addr: u64,
+    desc: &ResourceDesc,
+) -> Option<(u64, u64, super::phys_cache::PhysKey)> {
+    if !desc.gpu_writable() || !placed_uav_phys_cache_enabled() {
+        return None;
+    }
+    let mip0_bytes = desc
+        .vulkan_image()
+        .ok()
+        .and_then(|d| victory_vulkan::upload::byte_size_3d(d.format, d.width, d.height, d.depth))
+        .unwrap_or(0);
+    let span_bytes = super::span(desc, mip0_bytes);
+    let backing = crate::phys::backing_of(addr, span_bytes)?;
+    Some((
+        addr,
+        span_bytes,
+        super::phys_cache::PhysKey {
+            backing,
+            desc: super::phys_cache::PhysDescKey::from_desc(desc),
+        },
+    ))
+}
+
 /// Returns a `STORAGE_IMAGE` `VkImageView` raw handle in `GENERAL` layout for
 /// a placed 2D texture at `addr` (`View::Placed(true, ...)`) viewed with DXGI
-/// format `view_dxgi`, avoiding read-only `phys_cache` aliasing.
+/// format `view_dxgi`, avoiding read-only `phys_cache` aliasing while allowing
+/// compatible `gpu_writable` physical-backing deduplication.
 pub(crate) fn storage_placed_view(
     device: &Device,
     addr: u64,
@@ -298,9 +342,10 @@ pub(crate) fn storage_placed_view(
     let img = if let Some(img) = existing {
         img
     } else {
-        // `image()` uses `want_read_only = Some(false)`, avoiding read-only
-        // `phys_cache` aliasing and O14 mip shifts.
-        image(device, key as This, desc)?;
+        let phys_info = placed_uav_phys_info(addr, desc);
+        // `want_read_only = Some(false)` keeps writable UAVs strictly separated
+        // from read-only SRV entries in `phys_cache` and skips O14 mip shifts.
+        super::image_placed(device, addr, desc, phys_info, Some(false), 0, 0, true)?;
         TARGETS.with_ref(key, |t| std::sync::Arc::clone(&t.image))?
     };
     if !img.supports_storage() {
@@ -360,8 +405,6 @@ pub(crate) fn storage_read_view(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
     use crate::hazard::{Side, gpu_written, note_bind, written_alias};
 
@@ -373,6 +416,15 @@ mod tests {
     }
 
     #[test]
+    fn placed_uav_phys_cache_defaults_on_and_disables_with_zero() {
+        assert!(parse_placed_uav_phys_cache(None));
+        assert!(parse_placed_uav_phys_cache(Some("")));
+        assert!(parse_placed_uav_phys_cache(Some("1")));
+        assert!(!parse_placed_uav_phys_cache(Some("0")));
+        assert!(!parse_placed_uav_phys_cache(Some(" 0 ")));
+    }
+
+    #[test]
     fn placed_srv_is_retired_and_reopened_before_committed_uav_bind() {
         let _serial = crate::test_serial::lock();
         let addr = 0xf3_892f_0000u64;
@@ -380,21 +432,13 @@ mod tests {
         let committed_key = 0x200_0106_a800usize;
         let desc = ResourceDesc::sampled(42, 2560, 1440).with_mips_and_flags(1, 0x30_0005);
 
-        super::super::DESCRIPTIONS
-            .lock()
-            .get_or_insert_with(HashMap::new)
-            .insert(placed_key, desc);
+        super::super::DESCRIPTIONS.insert(placed_key, desc);
         note_bind(Side::Sampled, placed_key, addr, &desc, "srv_placed");
         crate::list::heap_owners::note(0x9000_1000, addr);
 
         let before = counter("hazard.stale_image_read.uav_after_srv");
         assert!(prepare_committed_storage_bind(addr, committed_key));
-        assert!(
-            super::super::DESCRIPTIONS
-                .lock()
-                .as_ref()
-                .is_none_or(|d| !d.contains_key(&placed_key))
-        );
+        assert!(!super::super::DESCRIPTIONS.contains(placed_key));
         assert_eq!(
             crate::list::heap_owners::reopen_for(addr),
             0,
@@ -417,21 +461,13 @@ mod tests {
         let committed_key = 0x200_0106_b000usize;
         let desc = ResourceDesc::sampled(42, 128, 128).with_mips_and_flags(1, 0x30_0004);
 
-        super::super::DESCRIPTIONS
-            .lock()
-            .get_or_insert_with(HashMap::new)
-            .insert(placed_key, desc);
+        super::super::DESCRIPTIONS.insert(placed_key, desc);
         note_bind(Side::Storage, placed_key, addr, &desc, "uav_placed");
         crate::list::heap_owners::note(0x9000_2000, addr);
 
         assert!(!prepare_committed_storage_bind(addr, committed_key));
         assert!(gpu_written(placed_key));
-        assert!(
-            super::super::DESCRIPTIONS
-                .lock()
-                .as_ref()
-                .is_some_and(|d| d.contains_key(&placed_key))
-        );
+        assert!(super::super::DESCRIPTIONS.contains(placed_key));
 
         super::super::made::retire(placed_key);
         let _ = crate::list::heap_owners::reopen_for(addr);

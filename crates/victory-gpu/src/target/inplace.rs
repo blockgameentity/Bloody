@@ -150,7 +150,7 @@ pub(crate) fn remake(
         prep::Claim::Unclaimed => None,
         prep::Claim::Waited => return refuse(4),
     };
-    if DESCRIPTIONS.lock().as_ref().and_then(|d| d.get(&key)) != Some(desc) {
+    if DESCRIPTIONS.get(key).as_ref() != Some(desc) {
         return refuse(1);
     }
     let Some(target_res) = TARGETS.with_ref(key, |target| {

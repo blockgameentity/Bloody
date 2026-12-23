@@ -10,10 +10,10 @@
 //! (`victory_vulkan::translate::Content`), against the device the recording
 //! already has.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use parking_lot::Mutex;
+use parking_lot::RwLock;
+use rustc_hash::FxHashSet;
 
 use victory_vulkan::device::Device;
 use victory_vulkan::image::{Image, ImageView};
@@ -25,6 +25,7 @@ pub(crate) mod attach;
 pub(crate) mod counted;
 pub(crate) mod detile;
 pub(crate) mod gpu_detile;
+mod meta_shards;
 mod shards;
 
 /// One title resource's image on this device, and its whole-resource view.
@@ -86,24 +87,25 @@ pub(super) fn touch_frame_atomic(slot: &AtomicU64, frame: u64) {
     }
 }
 
-/// The images made so far, by the title resource they stand for (64-shard map).
+/// The images made so far, by the title resource they stand for (256-shard map).
 static TARGETS: shards::ShardedTargets = shards::ShardedTargets::new("targets");
 
-/// The description each image was made for. A resource handle can be reused
-/// for another texture: answering with the old image then binds the wrong
-/// shape and leaves the new one leaking on every bind.
-static DESCRIPTIONS: Mutex<Option<HashMap<usize, ResourceDesc>>> = Mutex::new(None);
+/// The description each image was made for (64-shard RwLock map). A resource
+/// handle can be reused for another texture: answering with the old image then
+/// binds the wrong shape and leaves the new one leaking on every bind.
+static DESCRIPTIONS: meta_shards::ShardedDescs = meta_shards::ShardedDescs::new("descs");
 
 /// Descriptions Vulkan cannot express, by resource. These cannot become
 /// valid on a later call, and retrying millions of them dominated world-load
 /// CPU and memory growth.
-static UNSUPPORTED: Mutex<Option<std::collections::HashSet<ResourceDesc>>> = Mutex::new(None);
+static UNSUPPORTED: RwLock<Option<FxHashSet<ResourceDesc>>> = RwLock::new(None);
 
 /// The images whose content came from title memory ([`sampled_view`],
-/// [`sampled_placed_view`]), by the same key: only these may be refreshed
-/// from it ([`refresh`]). A render target's content is the GPU's, and copying
-/// memory over it would undo what was drawn.
-static UPLOADED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+/// [`sampled_placed_view`]), by the same key (64-shard RwLock set): only these
+/// may be refreshed from it ([`refresh`]) or evicted as read-only textures. A
+/// render target's content is the GPU's, and copying memory over it would undo
+/// what was drawn.
+static UPLOADED: meta_shards::ShardedKeys = meta_shards::ShardedKeys::new("uploaded");
 
 pub(crate) mod copied;
 mod describe;
@@ -145,6 +147,7 @@ mod made;
 mod mapped;
 mod phys_cache;
 mod placed;
+mod readonly_cap;
 pub(crate) mod reopen_dead;
 pub(crate) mod prep;
 mod sampled;
@@ -223,6 +226,8 @@ fn insert_reused_target(
     desc: &ResourceDesc,
     tracked: &std::sync::Arc<phys_cache::TrackedImage>,
     frame: u64,
+    from: u32,
+    mip_shift: u32,
 ) -> Option<bool> {
     let img_desc = tracked.image.description();
     let view = ImageView::with_range(device, &tracked.image, tracked.image.whole(), img_desc.format).ok()?;
@@ -237,8 +242,8 @@ fn insert_reused_target(
         format_views: Vec::new(),
         shaped: Vec::new(),
         attach: Vec::new(),
-        from: 0,
-        mip_shift: 0,
+        from,
+        mip_shift,
         last_used_frame: AtomicU64::new(frame),
         vram_bytes: tracked.vram_bytes,
         bound_slots: Vec::new(),
@@ -250,10 +255,7 @@ fn insert_reused_target(
         drop(loser);
         return Some(false);
     }
-    DESCRIPTIONS
-        .lock()
-        .get_or_insert_with(HashMap::new)
-        .insert(key, *desc);
+    DESCRIPTIONS.insert(key, *desc);
     Some(true)
 }
 
@@ -264,24 +266,72 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
     image_or_reuse(device, resource, desc, Some(false)).map(|_| ())
 }
 
+/// Creates (or reuses from `phys_cache`) an image for a `View::Placed` texture
+/// keyed directly by its GPU virtual address `addr`. Unlike [`image`], this
+/// never treats `addr` as a `Box<Resource>` pointer.
+pub(super) fn image_placed(
+    device: &Device,
+    addr: u64,
+    desc: &ResourceDesc,
+    phys_info: Option<(u64, u64, phys_cache::PhysKey)>,
+    want_read_only: Option<bool>,
+    from: u32,
+    mip_shift: u32,
+    check_existing_desc: bool,
+) -> Option<()> {
+    create_or_reuse_image(
+        device,
+        addr as usize,
+        desc,
+        want_read_only,
+        phys_info,
+        from,
+        mip_shift,
+        check_existing_desc,
+    )
+    .map(|_| ())
+}
+
 fn image_or_reuse(
     device: &Device,
     resource: This,
     desc: &ResourceDesc,
     want_read_only: Option<bool>,
 ) -> Option<(bool, bool, Option<(u64, u64, phys_cache::PhysKey)>)> {
-    use std::sync::atomic::Ordering::Relaxed;
     let key = resource as usize;
     if key == 0 {
         return None;
     }
-    let current = TARGETS.contains(key);
-    if current {
-        let same = DESCRIPTIONS
-            .lock()
-            .as_ref()
-            .and_then(|descriptions| descriptions.get(&key))
-            == Some(desc);
+    let phys_info = if !TARGETS.contains(key) && crate::resource::at_title_address(resource) {
+        let mip0_bytes = desc
+            .vulkan_image()
+            .ok()
+            .and_then(|d| victory_vulkan::upload::byte_size_3d(d.format, d.width, d.height, d.depth))
+            .unwrap_or(0);
+        resolve_phys_key(resource, desc, mip0_bytes)
+    } else {
+        None
+    };
+    create_or_reuse_image(device, key, desc, want_read_only, phys_info, 0, 0, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_or_reuse_image(
+    device: &Device,
+    key: usize,
+    desc: &ResourceDesc,
+    want_read_only: Option<bool>,
+    phys_info: Option<(u64, u64, phys_cache::PhysKey)>,
+    from: u32,
+    mip_shift: u32,
+    check_existing_desc: bool,
+) -> Option<(bool, bool, Option<(u64, u64, phys_cache::PhysKey)>)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if key == 0 {
+        return None;
+    }
+    if check_existing_desc && TARGETS.contains(key) {
+        let same = DESCRIPTIONS.get(key).as_ref() == Some(desc);
         if same {
             touch(key);
             return Some((true, false, None));
@@ -290,7 +340,7 @@ fn image_or_reuse(
         made::retire(key);
     }
     if UNSUPPORTED
-        .lock()
+        .read()
         .as_ref()
         .is_some_and(|refused| refused.contains(desc))
     {
@@ -300,8 +350,8 @@ fn image_or_reuse(
         Ok(description) => description,
         Err(why) => {
             UNSUPPORTED
-                .lock()
-                .get_or_insert_with(Default::default)
+                .write()
+                .get_or_insert_with(FxHashSet::default)
                 .insert(*desc);
             let refused = COUNTS[1].fetch_add(1, Relaxed) + 1;
             if refused::first_time(&format!("{desc:?}")) {
@@ -318,18 +368,22 @@ fn image_or_reuse(
     )
     .unwrap_or(0);
     let frame = crate::frame::current();
-    let phys_info = resolve_phys_key(resource, desc, mip0_bytes);
     if let Some((ptr, span_bytes, ref pk)) = phys_info
-        && let Some((tracked, _, _, sro)) = phys_cache::lookup(pk, 0, want_read_only, key)
-        && let Some(won) = insert_reused_target(device, key, desc, &tracked, frame)
+        && let Some((tracked, cached_from, cached_shift, sro)) =
+            phys_cache::lookup(pk, from, want_read_only, key)
     {
-        if won {
-            phys_cache::note_hit(false, &tracked, pk);
-            if desc.gpu_writable() {
-                track_writable_phys(key, ptr, span_bytes, pk.clone());
+        gpu_detile::wait_if_pending_image(tracked.image.raw());
+        if let Some(won) =
+            insert_reused_target(device, key, desc, &tracked, frame, cached_from, cached_shift)
+        {
+            if won {
+                phys_cache::note_hit(false, &tracked, pk);
+                if desc.gpu_writable() {
+                    track_writable_phys(key, ptr, span_bytes, pk.clone());
+                }
             }
+            return Some((true, sro, phys_info));
         }
-        return Some((true, sro, phys_info));
     }
     if !desc.gpu_writable()
         && description.is_2d()
@@ -392,8 +446,8 @@ fn image_or_reuse(
             format_views: Vec::new(),
             shaped: Vec::new(),
             attach: Vec::new(),
-            from: 0,
-            mip_shift: 0,
+            from,
+            mip_shift,
             last_used_frame: AtomicU64::new(frame),
             vram_bytes,
             bound_slots: Vec::new(),
@@ -404,10 +458,7 @@ fn image_or_reuse(
     ) {
         drop(target);
     } else {
-        DESCRIPTIONS
-            .lock()
-            .get_or_insert_with(HashMap::new)
-            .insert(key, *desc);
+        DESCRIPTIONS.insert(key, *desc);
         if desc.gpu_writable()
             && want_read_only == Some(false)
             && let Some((ptr, span_bytes, ref pk)) = phys_info
@@ -469,12 +520,7 @@ pub(crate) unsafe fn refresh(
     mip0: *const u8,
     rect: (u32, u32, u32, u32),
 ) -> Option<Result<(), String>> {
-    let uploaded = UPLOADED.lock();
-    let key = keys
-        .iter()
-        .copied()
-        .find(|k| uploaded.as_ref().is_some_and(|set| set.contains(k)))?;
-    drop(uploaded);
+    let key = keys.iter().copied().find(|&k| UPLOADED.contains(k))?;
     let image = TARGETS.with_ref(key, |target| {
         (target.mip_shift == 0).then(|| std::sync::Arc::clone(&target.image))
     })??;
@@ -486,8 +532,5 @@ pub(crate) unsafe fn refresh(
 /// sampled bind did): its content is a copy of what the memory held, not what
 /// the GPU drew.
 pub(crate) fn made_from_memory(resource: This) -> bool {
-    UPLOADED
-        .lock()
-        .as_ref()
-        .is_some_and(|set| set.contains(&(resource as usize)))
+    UPLOADED.contains(resource as usize)
 }

@@ -37,15 +37,8 @@ pub(crate) fn refresh(
     (mip, layer): (u32, u32),
     rows: &[u8],
 ) -> Level {
-    let key = {
-        let uploaded = UPLOADED.lock();
-        let Some(set) = uploaded.as_ref() else {
-            return Level::NoImage;
-        };
-        match keys.iter().copied().find(|k| set.contains(k)) {
-            Some(key) => key,
-            None => return Level::NoImage,
-        }
+    let Some(key) = keys.iter().copied().find(|&k| UPLOADED.contains(k)) else {
+        return Level::NoImage;
     };
     let Ok(wanted) = desc.vulkan_image() else {
         return Level::NoImage;

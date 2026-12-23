@@ -243,13 +243,7 @@ pub(crate) fn ensure_and_attach(
     ensure_and_attach_with(
         key,
         || TARGETS.with_ref(key, |target| resolve_read(target, sub)),
-        || {
-            super::DESCRIPTIONS
-                .lock()
-                .as_ref()
-                .and_then(|descriptions| descriptions.get(&key))
-                == Some(desc)
-        },
+        || super::DESCRIPTIONS.get(key).as_ref() == Some(desc),
         |kind| record_hit(kind, sub),
         || attachment_write(device, resource, sub),
         || {

@@ -88,7 +88,7 @@ fn cached_view(
     let Some((raw, is_general)) = hit else {
         return Some(None);
     };
-    let sro = !is_general && UPLOADED.lock().as_ref().is_some_and(|u| u.contains(&key));
+    let sro = !is_general && UPLOADED.contains(key);
     Some(Some((raw, sro)))
 }
 

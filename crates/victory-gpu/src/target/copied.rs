@@ -99,7 +99,7 @@ pub(crate) fn side(key: usize) -> Option<CopySide> {
 /// it). It stays in `MADE_FROM`, so a real change of that memory (the title
 /// streams another texture into it) still makes it again.
 pub(crate) fn written_by_copy(key: usize) {
-    let was = UPLOADED.lock().as_mut().is_some_and(|set| set.remove(&key));
+    let was = UPLOADED.remove(key);
     if was {
         super::mapped::forget_shadow(key);
     }

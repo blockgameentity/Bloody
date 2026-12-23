@@ -18,7 +18,6 @@
 //! with `base > 0`, the `VkImage` itself starts at mip `base` so unmapped
 //! higher mips take zero VRAM.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_vulkan::device::Device;
@@ -28,7 +27,7 @@ use victory_vulkan::view_shape::ViewShape;
 use super::made::uploaded_with_phys;
 use super::phys_cache::{self, PhysDescKey, PhysKey};
 use super::plane::{Plane, plane_views};
-use super::{DESCRIPTIONS, TARGETS, Target, This, image};
+use super::{DESCRIPTIONS, TARGETS, Target};
 use crate::resource::ResourceDesc;
 
 use super::detile::{TextureLayout, fast_mip_range, mip_range, mip_shift_for};
@@ -76,10 +75,7 @@ fn insert_aliased_target(
     if let Some(loser) = loser {
         drop(loser);
     } else {
-        DESCRIPTIONS
-            .lock()
-            .get_or_insert_with(HashMap::new)
-            .insert(key, *desc);
+        DESCRIPTIONS.insert(key, *desc);
     }
     let probed = TARGETS.with_ref(key, |target| {
         target.touch_frame(frame);
@@ -288,7 +284,6 @@ pub(crate) fn sampled_placed_view(
     if !source.can_try_gpu(reads) {
         return None;
     }
-    super::residency::maintain(frame);
     let phys_key = (!desc.gpu_writable())
         .then(|| crate::phys::backing_of(addr, span))
         .flatten()
@@ -320,9 +315,10 @@ pub(crate) fn sampled_placed_view(
         }
     }
     drop(prelude);
+    super::residency::maintain(frame);
     let alloc_desc = desc.mip_shifted(mip_shift);
     let made_image = PLACED_IMAGE.time();
-    image(device, key as This, &alloc_desc)?;
+    super::image_placed(device, addr, &alloc_desc, None, Some(true), base, mip_shift, true)?;
     drop(made_image);
     let (tracked, img_desc) = TARGETS.with_ref(key, |t| {
         (std::sync::Arc::clone(&t._tracked), t.image.description())
@@ -385,14 +381,25 @@ pub(crate) fn sampled_placed_view(
         let _ = victory_vulkan::upload::transition_to_general(device, &tracked.image);
     }
     let _post = PLACED_POST.time();
-    let (raw, sro) = TARGETS
-        .with_mut(key, |target| {
-            target.from = base;
-            target.mip_shift = mip_shift;
-            let sro = !target.image.is_general();
-            view_from(device, target, view_first, plane, view_dxgi, shape).map(|raw| (raw, sro))
-        })
-        .flatten()?;
+    let probed = TARGETS.with_ref(key, |target| {
+        if target.from > base || target.mip_shift != mip_shift {
+            return None;
+        }
+        let sro = !target.image.is_general();
+        cached_view_from(target, view_first, plane, view_dxgi, shape)
+            .map(|opt| opt.map(|raw| (raw, sro)))
+    })?;
+    let (raw, sro) = match probed {
+        Some(res) => res?,
+        None => TARGETS
+            .with_mut(key, |target| {
+                target.from = base;
+                target.mip_shift = mip_shift;
+                let sro = !target.image.is_general();
+                view_from(device, target, view_first, plane, view_dxgi, shape).map(|raw| (raw, sro))
+            })
+            .flatten()?,
+    };
     if let Some(ref pk) = phys_key {
         phys_cache::record(pk.clone(), &tracked, base, mip_shift, key, true, span);
     }

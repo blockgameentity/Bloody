@@ -99,6 +99,10 @@ pub(crate) fn reopened_slots() -> u64 {
     REOPENED_SLOTS.load(Ordering::Relaxed)
 }
 
+pub(super) fn add_reopened_slots(n: u64) {
+    REOPENED_SLOTS.fetch_add(n, Ordering::Relaxed);
+}
+
 /// Least recently used first, until `need_free` bytes are covered (`(last_used, bytes, key)` in,
 /// `(key, bytes)` out; the oldest `last_used` goes first, ties by key for determinism).
 pub(crate) fn pick_victims(mut candidates: Vec<(u64, u64, usize)>, need_free: u64, pinned: &dyn Fn(usize) -> bool) -> Vec<(usize, u64)> {
@@ -128,7 +132,8 @@ pub fn reclaimed_dead_total() -> u64 {
 
 static LAST_MAINTAIN_FRAME: AtomicU64 = AtomicU64::new(0);
 
-/// Runs periodic dead-texture reclamation and P6 VRAM budget LRU eviction.
+/// Runs periodic dead-texture reclamation, cold read-only VRAM cap eviction,
+/// and P6 driver-budget LRU eviction.
 pub(crate) fn maintain(current_frame: u64) {
     super::footprint::register();
     if current_frame != 0 {
@@ -147,6 +152,7 @@ pub(crate) fn maintain(current_frame: u64) {
     crate::phys::clip::maintain();
     super::feedback::pump(current_frame);
     reclaim_dead_targets(current_frame);
+    super::readonly_cap::maintain(current_frame);
     evict_lru_if_over_budget(current_frame);
 }
 
@@ -231,18 +237,10 @@ pub(crate) fn reclaim_dead_targets(current_frame: u64) -> u64 {
     retired
 }
 
-fn shrink_maps() {
+pub(super) fn shrink_maps() {
     TARGETS.shrink();
-    if let Some(uploaded) = UPLOADED.lock().as_mut()
-        && uploaded.capacity() > uploaded.len().saturating_mul(4).max(4096)
-    {
-        uploaded.shrink_to(uploaded.len().saturating_mul(2).max(2048));
-    }
-    if let Some(descs) = DESCRIPTIONS.lock().as_mut()
-        && descs.capacity() > descs.len().saturating_mul(4).max(4096)
-    {
-        descs.shrink_to(descs.len().saturating_mul(2).max(2048));
-    }
+    UPLOADED.shrink();
+    DESCRIPTIONS.shrink();
     super::made::shrink();
     super::phys_cache::prune_dead();
 }
@@ -334,42 +332,44 @@ pub(crate) fn evict_lru_if_over_budget(current_frame: u64) -> (u64, u64) {
         .saturating_add(EVICT_HEADROOM_BYTES);
     let min_frame = current_frame.saturating_sub(EVICT_MIN_AGE_FRAMES);
 
-    // Collect candidate keys under UPLOADED/DESCRIPTIONS first, drop both locks,
-    // then inspect each target shard individually so lock ordering stays acyclic.
-    let candidate_keys: Vec<usize> = {
-        let uploaded = UPLOADED.lock();
-        let descs = DESCRIPTIONS.lock();
-        let Some(uploaded) = uploaded.as_ref() else {
-            return (0, 0);
-        };
-        let descs = descs.as_ref();
-        uploaded
-            .iter()
-            .copied()
-            .filter(|&key| {
-                !descs
-                    .and_then(|d| d.get(&key))
-                    .is_some_and(|desc| desc.gpu_writable())
-            })
-            .collect()
-    };
+    let candidate_keys: Vec<usize> = UPLOADED
+        .snapshot()
+        .into_iter()
+        .filter(|&key| !DESCRIPTIONS.get(key).is_some_and(|desc| desc.gpu_writable()))
+        .collect();
     let candidates: Vec<(u64, u64, usize)> = candidate_keys
         .into_iter()
         .filter_map(|key| {
             // Release after migrate: a texture whose source pages are released has its only
             // copy of the texels in VRAM (design 4.3): evicting the image would lose them.
-            if super::made::span_of(key).is_some_and(|(s, e)| crate::devmem::released_overlaps(s, e)) {
-                return None;
-            }
-            TARGETS
-                .with_ref(key, |t| {
-                    let last_used = super::feedback::effective_last_used(
-                        t.last_used_frame.load(Ordering::Relaxed),
-                        &t.bound_slots,
-                    );
-                    (last_used <= min_frame).then_some((last_used, t.vram_bytes.max(4096), key))
-                })
-                .flatten()
+            let released = super::made::span_of(key)
+                .is_some_and(|(s, e)| crate::devmem::released_overlaps(s, e));
+            let info = TARGETS.with_ref(key, |t| {
+                let last_used = super::feedback::effective_last_used(
+                    t.last_used_frame.load(Ordering::Relaxed),
+                    &t.bound_slots,
+                );
+                (
+                    last_used,
+                    t.vram_bytes.max(4096),
+                    t.image.is_general(),
+                    t.image.description().usage.as_raw(),
+                )
+            })?;
+            let (last_used, vram_bytes, is_general, usage_flags) = info;
+            super::readonly_cap::is_evictable_readonly(
+                true,
+                false,
+                crate::hazard::gpu_written(key),
+                is_general,
+                usage_flags,
+                super::mapped::is_mapped(key),
+                super::prep::quiet(key),
+                released,
+                last_used,
+                min_frame,
+            )
+            .then_some((last_used, vram_bytes, key))
         })
         .collect();
 
@@ -379,6 +379,12 @@ pub(crate) fn evict_lru_if_over_budget(current_frame: u64) -> (u64, u64) {
     let mut freed = 0u64;
     let mut count = 0u64;
     for (key, bytes) in pick_victims(candidates, need_free, &|k| super::feedback::pinned(k, current_frame)) {
+        if crate::hazard::gpu_written(key)
+            || DESCRIPTIONS.get(key).is_some_and(|desc| desc.gpu_writable())
+            || !UPLOADED.contains(key)
+        {
+            continue;
+        }
         super::feedback::note_evicted(key, current_frame);
         super::made::retire(key);
         // Bindless descriptors stamped for it would stay on the stand-in for good: stamp them again.
