@@ -31,6 +31,10 @@ pub(super) struct Instance {
     pub contribution: u32,
     pub mask: u8,
     pub flags: u8,
+    /// The inverse of a transform that has none, as the builder writes it:
+    /// 1 all zero, 2 a NaN translation, 3 an infinite basis and a NaN
+    /// translation. 0 is an instance with its inverse.
+    pub lost: u8,
 }
 
 impl Instance {
@@ -92,6 +96,7 @@ impl Instance {
             mask: MASKS[r.next() as usize % MASKS.len()],
             // Force opaque and force non-opaque together are not a valid instance.
             flags: if r.next() % 2 == 0 { 0 } else { one_force((r.next() % 16) as u8) },
+            lost: 0,
         }
     }
 }
@@ -137,9 +142,11 @@ impl Scene {
                     instance: t.instance as u32,
                     custom: placed.map_or(self.custom, |i| i.custom),
                     contribution: placed.map_or(self.contribution, |i| i.contribution),
-                    mask: placed.map_or(0xff, |i| i.mask),
+                    // Such an instance is inactive for the ray query.
+                    mask: placed.map_or(0xff, |i| if i.lost == 0 { i.mask } else { 0 }),
                     transform: placed.map_or(IDENTITY, |i| i.object_to_world),
-                    flags: placed.map_or(0, |i| i.flags),
+                    // The host takes the four the interface has.
+                    flags: placed.map_or(0, |i| i.flags & 0xf),
                 }
             })
             .collect()
@@ -176,6 +183,19 @@ impl Scene {
                 for c in 0..3 {
                     word(at + 76 + 4 * (3 * r + c) as u64, instance.world_to_object[r][c].to_bits());
                 }
+            }
+            if instance.lost != 0 {
+                // `tests_rt_instance` reads these from the builder itself.
+                let poison = [f32::NAN, f32::NAN, f32::NAN];
+                for r in 0..3 {
+                    word(at + 64 + 4 * r as u64, if instance.lost == 1 { 0 } else { poison[r].to_bits() });
+                    for c in 0..3 {
+                        let on = instance.lost == 3 && r == c || instance.lost == 2 && [[0.0, 2.0, 0.0], [-0.5, 0.0, 0.0], [0.0, 0.0, -0.3]][r][c] != 0.0;
+                        let value = if !on { 0.0 } else if instance.lost == 3 { f32::INFINITY } else { [2.0, -0.5, -0.3][r] };
+                        word(at + 76 + 4 * (3 * r + c) as u64, value.to_bits());
+                    }
+                }
+                word(at + 56, 1 << 3 | 5);
             }
             word(at + 112, i as u32);
             let node = bottom + 64;
