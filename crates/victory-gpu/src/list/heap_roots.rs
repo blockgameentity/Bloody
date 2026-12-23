@@ -25,7 +25,7 @@
 //! given back through [`retry`].
 
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 #[path = "heap_light.rs"]
 mod light;
@@ -36,7 +36,7 @@ pub(super) mod heap_stamp;
 #[path = "heap_sweep.rs"]
 mod heap_sweep;
 
-use heap_stamp::{commit, stamp_jobs};
+use heap_stamp::{commit_slice, stamp_jobs_into};
 #[cfg(test)]
 use super::stamp::{Stamp, stamp_slot_with};
 pub(crate) use victory_shader::emit::RESOURCE_HEAP_SLOT;
@@ -51,14 +51,32 @@ const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
 const MAX_RETRIES: u8 = 40;
 const RETRY_MOST: usize = 8192;
 
+#[inline]
 fn fast_scan() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_HEAP_SCAN_FAST").is_some_and(|v| v == "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = !std::env::var_os("VICTORY_HEAP_SCAN_FAST").is_some_and(|v| v == "0");
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
 }
 
+#[inline]
 fn async_publish() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_HEAP_ASYNC_PUBLISH").is_some_and(|v| v == "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = !std::env::var_os("VICTORY_HEAP_ASYNC_PUBLISH").is_some_and(|v| v == "0");
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 /// Dirty ranges kept before the next publish rescans the whole heap instead.
@@ -148,6 +166,19 @@ static FAST_NEXT_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_PUBLISH_MS: AtomicU64 = AtomicU64::new(0);
 static IMPORTED_START: AtomicU64 = AtomicU64::new(0);
 static IMPORTED_COUNT: AtomicU32 = AtomicU32::new(0);
+/// Leaf lock guarding invalidation of `IMPORTED_START`/`IMPORTED_COUNT` so an
+/// `import_span` running outside `HEAP` cannot overwrite a concurrent retire/set.
+/// Lock ordering: always `HEAP` -> `IMPORT_EPOCH_LOCK`, never held across `import_span`.
+static IMPORT_EPOCH_LOCK: Mutex<u64> = Mutex::new(0);
+#[cfg(test)]
+pub(super) static IMPORT_GATE: Mutex<()> = Mutex::new(());
+
+fn invalidate_import() {
+    let mut ep = IMPORT_EPOCH_LOCK.lock();
+    *ep = ep.wrapping_add(1);
+    IMPORTED_START.store(0, Ordering::Release);
+    IMPORTED_COUNT.store(0, Ordering::Relaxed);
+}
 
 static WORKER_WOKEN: AtomicBool = AtomicBool::new(false);
 static WORKER_PENDING: Mutex<bool> = Mutex::new(false);
@@ -219,8 +250,8 @@ fn fast_now_ms() -> u64 {
     EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
-// Publication imports the heap while holding HEAP. Tile promotion and
-// remapping need its bounds during that import, so never re-enter HEAP.
+// Tile promotion and remapping need the heap's bounds during imports (and
+// `heap_light` still imports while holding HEAP), so never re-enter HEAP here.
 // Writers hold HEAP, readers only copy the tuple before doing other work.
 static GEOMETRY: parking_lot::RwLock<Option<(u64, u32, u64)>> = parking_lot::RwLock::new(None);
 
@@ -240,7 +271,7 @@ pub(crate) fn on_import_retired(start: u64, end: u64) {
     let lo = RANGE.0.load(Ordering::Relaxed);
     let hi = RANGE.1.load(Ordering::Relaxed);
     if hi > lo && start < hi && end > lo {
-        IMPORTED_START.store(0, Ordering::Release);
+        invalidate_import();
         FAST_DEV_ADDR.store(0, Ordering::Release);
         FAST_NEEDS_WORK.store(true, Ordering::Release);
     }
@@ -257,7 +288,7 @@ pub(crate) fn on_imports_retired(ranges: &[(u64, u64)]) {
     let lo = RANGE.0.load(Ordering::Relaxed);
     let hi = RANGE.1.load(Ordering::Relaxed);
     if hi > lo && ranges.iter().any(|&(s, e)| s < hi && e > lo) {
-        IMPORTED_START.store(0, Ordering::Release);
+        invalidate_import();
         FAST_DEV_ADDR.store(0, Ordering::Release);
         FAST_NEEDS_WORK.store(true, Ordering::Release);
     }
@@ -290,7 +321,7 @@ pub(crate) fn set(heaps: &[crate::object::This]) {
     if heap.start == start && heap.count == count {
         return;
     }
-    IMPORTED_START.store(0, Ordering::Release);
+    invalidate_import();
     FAST_DEV_ADDR.store(0, Ordering::SeqCst);
     tracing::info!(start = format_args!("{start:#x}"), count, step, "the resource heap a bindless shader indexes");
     crate::counters::heap_set(start, count);
@@ -314,7 +345,7 @@ pub(crate) fn retire(start: u64, count: u32) {
     super::stamp_index::forget_slots(start, start.saturating_add(u64::from(count) * 32));
     let mut heap = HEAP.lock();
     if heap.start == start && heap.count == count.min(MOST) {
-        IMPORTED_START.store(0, Ordering::Release);
+        invalidate_import();
         FAST_DEV_ADDR.store(0, Ordering::SeqCst);
         *heap = Heap::empty(0, 0, 32, false);
         *GEOMETRY.write() = None;
@@ -443,27 +474,26 @@ impl Heap {
     }
 
     fn drain_pending(&mut self) {
-        let (dirty, high, rescan) = {
-            let mut p = DIRTY_PENDING.lock();
-            if p.dirty.is_empty() && !p.rescan && p.high_written == 0 {
-                return;
-            }
-            (
-                std::mem::take(&mut p.dirty),
-                std::mem::replace(&mut p.high_written, 0),
-                std::mem::replace(&mut p.rescan, false),
-            )
-        };
+        let mut p = DIRTY_PENDING.lock();
+        if p.dirty.is_empty() && !p.rescan && p.high_written == 0 {
+            return;
+        }
+        let high = std::mem::replace(&mut p.high_written, 0);
+        let rescan = std::mem::replace(&mut p.rescan, false);
         self.high_written = self.high_written.max(high);
         if rescan {
             self.rescan = true;
             self.dirty.clear();
+            p.dirty.clear();
         } else if !self.rescan {
             if self.dirty.is_empty() {
-                self.dirty = dirty;
+                std::mem::swap(&mut self.dirty, &mut p.dirty);
             } else {
-                self.dirty.extend(dirty);
+                self.dirty.extend_from_slice(&p.dirty);
+                p.dirty.clear();
             }
+        } else {
+            p.dirty.clear();
         }
     }
 
@@ -471,6 +501,16 @@ impl Heap {
     /// unannounced writes for the background worker. A zero record has no view,
     /// so new slots can start settled until their first change.
     fn gather_inner(&mut self, now: std::time::Instant, split: bool, init_done: bool) -> (Vec<Job>, Vec<Job>, usize) {
+        struct GatherScratch {
+            ranges: Vec<(usize, usize)>,
+            sweep: Vec<(usize, usize)>,
+            retry: Vec<u64>,
+        }
+        thread_local! {
+            static GATHER_SCRATCH: std::cell::RefCell<GatherScratch> = const {
+                std::cell::RefCell::new(GatherScratch { ranges: Vec::new(), sweep: Vec::new(), retry: Vec::new() })
+            };
+        }
         let _gather = crate::counters::time(crate::counters::Stage::Gather);
         let count = self.count as usize;
         if count == 0 || self.start == 0 { return (Vec::new(), Vec::new(), 0); }
@@ -482,21 +522,39 @@ impl Heap {
         if self.seen.len() != count {
             self.seen = vec![([0; 3], if init_done { State::Done } else { State::Open }); count];
         }
-        let retry_slots = std::mem::take(&mut *RETRY.lock());
-        let reopened = self.reopen(retry_slots, readable);
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
-        let mut sweep: Vec<(usize, usize)> = Vec::new();
+        let (mut ranges, mut sweep, mut retry_slots) = GATHER_SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            s.ranges.clear();
+            s.sweep.clear();
+            s.retry.clear();
+            (std::mem::take(&mut s.ranges), std::mem::take(&mut s.sweep), std::mem::take(&mut s.retry))
+        });
+        {
+            let mut q = RETRY.lock();
+            if !q.is_empty() {
+                std::mem::swap(&mut retry_slots, &mut *q);
+            }
+        }
         if std::mem::take(&mut self.rescan) {
             self.dirty.clear();
+            self.reopen_into(&retry_slots, readable, &mut ranges);
+            ranges.clear();
             ranges.push((0, readable));
         } else {
-            for (at, len) in std::mem::take(&mut self.dirty) {
-                let first = (at.saturating_sub(self.start) / self.step.max(1)) as usize;
-                let end = first.saturating_add(len as usize).min(readable);
-                if first < end { ranges.push((first, end)); }
+            let step = self.step.max(1);
+            if !self.dirty.is_empty() {
+                ranges.reserve(self.dirty.len());
+                for &(at, len) in &self.dirty {
+                    let first = (at.saturating_sub(self.start) / step) as usize;
+                    let end = first.saturating_add(len as usize).min(readable);
+                    if first < end { ranges.push((first, end)); }
+                }
+                self.dirty.clear();
             }
-            for i in reopened { ranges.push((i, i + 1)); }
-            if let Some(retries) = self.retries.as_ref() {
+            if !retry_slots.is_empty() {
+                self.reopen_into(&retry_slots, readable, &mut ranges);
+            }
+            if let Some(retries) = self.retries.as_ref() && !retries.is_empty() {
                 for (&i, &(_, _, due)) in retries {
                     if i < readable && due <= now {
                         self.seen[i].1 = State::Open;
@@ -517,12 +575,21 @@ impl Heap {
                 push_wrapped_window(if split { &mut sweep } else { &mut ranges }, &mut self.cursor, readable, WINDOW);
             }
         }
-        let ranges = heap_scan::merge_ranges(ranges);
-        let sweep = heap_scan::subtract_ranges(heap_scan::merge_ranges(sweep), &ranges);
+        retry_slots.clear();
+        let mut ranges = heap_scan::merge_ranges(ranges);
+        let mut sweep = heap_scan::subtract_ranges(heap_scan::merge_ranges(sweep), &ranges);
         let (jobs, high, looked) =
             heap_scan::scan_ranges(&self.seen, self.start, self.step, &ranges, |i, words| Job { i, words });
         let (later, high_later, looked_later) =
             heap_scan::scan_ranges(&self.seen, self.start, self.step, &sweep, |i, words| Job { i, words });
+        ranges.clear();
+        sweep.clear();
+        GATHER_SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            s.ranges = ranges;
+            s.sweep = sweep;
+            s.retry = retry_slots;
+        });
         let (high, looked) = (high.max(high_later), looked + looked_later);
         self.high_written = self.high_written.max(high);
         crate::counters::heap_nonzero(high as u64);
@@ -530,19 +597,27 @@ impl Heap {
         (jobs, later, looked)
     }
 
+    /// Marks the descriptors at `slots` (addresses) as not stamped and appends
+    /// their in-bounds `(i, i + 1)` ranges to `out`.
+    fn reopen_into(&mut self, slots: &[u64], readable: usize, out: &mut Vec<(usize, usize)>) {
+        let step = self.step.max(1);
+        for &at in slots {
+            let i = (at.saturating_sub(self.start) / step) as usize;
+            if at >= self.start && i < readable && let Some(seen) = self.seen.get_mut(i) {
+                seen.1 = State::Open;
+                out.push((i, i + 1));
+            }
+        }
+    }
+
     /// Marks the descriptors at `slots` (addresses) as not stamped and returns
     /// their in-bounds indices so the next scan visits them immediately instead
     /// of waiting for the round-robin cursor to wrap.
+    #[cfg(test)]
     fn reopen(&mut self, slots: Vec<u64>, readable: usize) -> Vec<usize> {
-        let mut out = Vec::new();
-        for at in slots {
-            let i = (at.saturating_sub(self.start) / self.step) as usize;
-            if at >= self.start && i < readable && let Some(seen) = self.seen.get_mut(i) {
-                seen.1 = State::Open;
-                out.push(i);
-            }
-        }
-        out
+        let mut ranges = Vec::new();
+        self.reopen_into(&slots, readable, &mut ranges);
+        ranges.into_iter().map(|(i, _)| i).collect()
     }
 
     /// Schedules a bounded delayed retry for slot `i` carrying `words`.
@@ -624,6 +699,27 @@ pub(crate) fn word() -> Option<(u32, u64)> {
     publish_once(fast_scan() && async_publish())
 }
 
+thread_local! {
+    static STAMP_RESULTS: std::cell::RefCell<Vec<heap_stamp::Stamped>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn ensure_imported(start: u64, count: u32, step: u64, epoch: u64) -> Option<u64> {
+    let got = {
+        let _watch = super::stamp_stall::enter(super::stamp_stall::Kind::Import, start);
+        #[cfg(test)]
+        drop(IMPORT_GATE.lock());
+        crate::resource::import_span(start, u64::from(count).saturating_mul(step))
+    };
+    if got.is_some() {
+        let ep = IMPORT_EPOCH_LOCK.lock();
+        if *ep == epoch {
+            IMPORTED_COUNT.store(count, Ordering::Relaxed);
+            IMPORTED_START.store(start, Ordering::Release);
+        }
+    }
+    got
+}
+
 fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
     heap_stamp::flush_urgent();
     let mut serial = Some(PUBLISH_LOCK.lock(&PUBLISH));
@@ -633,31 +729,35 @@ fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
     }
     let began = std::time::Instant::now();
     let _publish = crate::counters::time(crate::counters::Stage::Publish);
-    let (start, count, step, mut jobs, deferred, settled, looked, imported) = {
+    let mut imported = None;
+    let mut tried_import_for: Option<(u64, u32)> = None;
+    let (start, count, step, mut jobs, deferred, settled, looked) = loop {
         let mut heap = HEAP_LOCK.lock(&HEAP);
         if heap.start == 0 || heap.count == 0 {
             FAST_NEEDS_WORK.store(false, Ordering::Release);
             return None;
         }
-        FAST_NEEDS_WORK.store(false, Ordering::SeqCst);
+        if tried_import_for.is_none() {
+            FAST_NEEDS_WORK.store(false, Ordering::SeqCst);
+        }
         let already = IMPORTED_START.load(Ordering::Acquire) == heap.start
             && IMPORTED_COUNT.load(Ordering::Acquire) == heap.count;
-        let imported = (!already).then(|| {
-            let _watch = super::stamp_stall::enter(super::stamp_stall::Kind::Import, heap.start);
-            let got = crate::resource::import_span(heap.start, u64::from(heap.count).saturating_mul(heap.step));
-            if got.is_some() {
-                IMPORTED_COUNT.store(heap.count, Ordering::Relaxed);
-                IMPORTED_START.store(heap.start, Ordering::Release);
-            }
-            got
-        }).flatten();
+        let key = (heap.start, heap.count);
+        if !already && tried_import_for != Some(key) {
+            let step = heap.step;
+            let epoch = *IMPORT_EPOCH_LOCK.lock();
+            drop(heap);
+            tried_import_for = Some(key);
+            imported = ensure_imported(key.0, key.1, step, epoch);
+            continue;
+        }
         let skip_empty = heap_stamp::skip_non_view();
         let (mut jobs, later, looked) = heap.gather_inner(std::time::Instant::now(), heap_sweep::enabled(), skip_empty);
         let (deferred, settled) = heap_stamp::prepare_jobs(&mut heap, &mut jobs, later, skip_empty);
-        (heap.start, heap.count, heap.step, jobs, deferred, settled, looked, imported)
+        break (heap.start, heap.count, heap.step, jobs, deferred, settled, looked);
     };
     let deferred_n = deferred.len();
-    if let Err(back) = heap_sweep::submit(start, count, step, deferred) {
+    if deferred_n > 0 && let Err(back) = heap_sweep::submit(start, count, step, deferred) {
         let mut heap = HEAP_LOCK.lock(&HEAP);
         if heap.start == start && heap.seen.len() == count as usize {
             for job in &back { heap.seen[job.i].1 = State::Open; }
@@ -668,10 +768,23 @@ fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
     let gather_us = began.elapsed().as_micros() as u64;
     light::early(&mut serial, start, allow_cached);
     let _watch = super::stamp_stall::enter(super::stamp_stall::Kind::Publish, start);
-    let results = stamp_jobs(start, step, &jobs);
-    let owed = results.iter().filter(|r| r.2 == State::Deferred).count();
-    let stamped = settled + results.iter().filter(|r| r.2 != State::Open).count();
-    commit(start, count, step, results, false);
+    let (owed, stamped) = if jobs.is_empty() {
+        (0, settled)
+    } else {
+        STAMP_RESULTS.with(|cell| {
+            let mut results = cell.borrow_mut();
+            results.clear();
+            stamp_jobs_into(start, step, &jobs, &mut results);
+            let (mut owed, mut stamped) = (0usize, settled);
+            for r in results.iter() {
+                if r.2 == State::Deferred { owed += 1; }
+                if r.2 != State::Open { stamped += 1; }
+            }
+            commit_slice(start, count, step, &results, false);
+            results.clear();
+            (owed, stamped)
+        })
+    };
     light::log_publish(began, [count.into(), looked as u64, stamped as u64, jobs.len() as u64, owed as u64, deferred_n as u64, gather_us, imported.is_some().into()]);
     drop(_watch);
     let now_ms = fast_now_ms();

@@ -9,7 +9,7 @@
 
 use std::cell::RefCell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use victory_blood::table_shared::{BloodTableShared, DEFAULT_LOG2, SharedEntry};
 
@@ -23,7 +23,7 @@ static L1_PUTS: AtomicU64 = AtomicU64::new(0);
 static CLEAR_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
-static TEST_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static TEST_MODE: AtomicU8 = AtomicU8::new(0);
 
 fn log2_cap() -> u32 {
     static L: OnceLock<u32> = OnceLock::new();
@@ -44,8 +44,16 @@ pub(super) fn enabled() -> bool {
         2 => return false,
         _ => {}
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BLOOD_TABLE_SHARED").is_some_and(|v| v == "1"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_BLOOD_TABLE_SHARED").is_some_and(|v| v == "1");
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 #[cfg(test)]

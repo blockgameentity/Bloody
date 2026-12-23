@@ -210,11 +210,6 @@ pub(crate) fn block(state: &State) -> Option<Block> {
     block_in(state, formats.0.len(), formats.1.is_some())
 }
 
-/// Every call of `block`, as stream commands.
-pub(crate) fn commands(block: &Block) -> SmallVec<[Command; 16]> {
-    block.iter().cloned().map(Command::Dynamic).collect()
-}
-
 /// What list `this`'s stream still needs after a change of state: the calls of
 /// its block that differ from what it was last sent, and the block is then
 /// what it was sent.

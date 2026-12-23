@@ -10,7 +10,6 @@ use crate::pipeline::{
     inject,
 };
 use rayon::prelude::*;
-use smallvec::SmallVec;
 use victory_vulkan::stream::Stream;
 
 fn parallel_prep_enabled() -> bool {
@@ -51,36 +50,31 @@ fn one(stream: Stream, own: Draw, nulls: &[Arc<State>]) -> Stream {
     inject::passes(stream, &own, nulls)
 }
 
-pub(super) fn inject(
-    mut streams: Vec<Stream>,
-    lists: &[This],
-    nulls: SmallVec<[Vec<Arc<State>>; 8]>,
-) -> Vec<Stream> {
+pub(super) fn inject(mut streams: Vec<Stream>, lists: &[This]) -> Vec<Stream> {
     if parallel_prep_enabled()
         && crate::record::parallel::worthwhile(streams.iter().map(Stream::len))
         && let Some(pool) = workers()
     {
-        let draws: Vec<_> = lists
-            .iter()
-            .zip(&streams)
-            .zip(&nulls)
-            .map(|((&list, stream), nulls)| {
-                if stream.is_empty() && nulls.is_empty() {
-                    Draw::default()
-                } else {
-                    draw_state::snapshot(list)
-                }
-            })
-            .collect();
-        let nulls_vec = nulls.into_vec();
-        return pool.install(move || parallel(streams, draws, nulls_vec));
+        let mut draws = Vec::with_capacity(lists.len());
+        let mut nulls = Vec::with_capacity(lists.len());
+        for (&list, stream) in lists.iter().zip(&streams) {
+            let (d, n) = draw_state::snapshot_and_take_null_binds(list);
+            if stream.is_empty() && n.is_empty() {
+                draws.push(Draw::default());
+            } else {
+                draws.push(d);
+            }
+            nulls.push(n);
+        }
+        return pool.install(move || parallel(streams, draws, nulls));
     }
-    for ((stream, &list), nulls) in streams.iter_mut().zip(lists).zip(&nulls) {
+    for (stream, &list) in streams.iter_mut().zip(lists) {
+        let (own, nulls) = draw_state::snapshot_and_take_null_binds(list);
         if stream.is_empty() && nulls.is_empty() {
             continue;
         }
         let taken = std::mem::take(stream);
-        *stream = one(taken, draw_state::snapshot(list), nulls);
+        *stream = one(taken, own, &nulls);
     }
     streams
 }
@@ -125,11 +119,23 @@ mod tests {
         let streams = vec![empty, cmd_stream];
         let ptr_before = streams.as_ptr();
         let lists = [std::ptr::null(), std::ptr::null()];
-        let nulls: SmallVec<[Vec<Arc<State>>; 8]> = smallvec::smallvec![Vec::new(), Vec::new()];
-        let out = inject(streams, &lists, nulls);
+        let out = inject(streams, &lists);
         assert_eq!(out.len(), 2);
         assert_eq!(out.as_ptr(), ptr_before, "serial path reuses outer Vec<Stream>");
         assert!(out[0].is_empty());
         assert!(matches!(out[1].commands(), [Command::Dispatch { x: 7, y: 1, z: 1 }]));
+    }
+
+    #[test]
+    fn empty_stream_still_drains_null_binds() {
+        let _serial = crate::test_serial::lock();
+        let l = 0x7000usize as This;
+        draw_state::edit(l, |d| d.topology = Some(4));
+        draw_state::note_null_bind(l);
+        let out = inject(vec![Stream::new()], &[l]);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].is_empty());
+        assert!(draw_state::take_null_binds(l).is_empty());
+        draw_state::reset(l);
     }
 }

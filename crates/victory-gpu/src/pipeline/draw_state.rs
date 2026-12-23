@@ -237,8 +237,31 @@ pub(crate) fn note_null_bind(this: crate::object::This) {
 /// with stale state.
 pub(crate) fn take_null_binds(this: crate::object::This) -> Vec<Arc<State>> {
     lists_of(this).lock().as_mut().and_then(|m| m.get_mut(&(this as usize))).map_or_else(Vec::new, |d| {
-        std::mem::take(Arc::make_mut(&mut d.nulls))
+        if d.nulls.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(Arc::make_mut(&mut d.nulls))
+        }
     })
+}
+
+/// Atomically snapshots list `this`'s draw state and drains its pending null
+/// binds under a single shard lock.
+///
+/// Matches calling [`take_null_binds`] followed by [`snapshot`], returning the
+/// shared [`Draw`] handle after clearing `nulls` so no extra `Arc` reference
+/// retains the drained entries.
+pub(crate) fn snapshot_and_take_null_binds(this: crate::object::This) -> (Draw, Vec<Arc<State>>) {
+    let mut lists = lists_of(this).lock();
+    let Some(d) = lists.as_mut().and_then(|m| m.get_mut(&(this as usize))) else {
+        return (Draw::default(), Vec::new());
+    };
+    let nulls = if d.nulls.is_empty() {
+        Vec::new()
+    } else {
+        std::mem::take(Arc::make_mut(&mut d.nulls))
+    };
+    (d.clone(), nulls)
 }
 
 /// List `this`'s state, shared: no copy of any field.
@@ -374,6 +397,54 @@ mod tests {
         let ref_snap = snapshot(b);
         assert_eq!(ref_snap.formats.as_deref(), third.formats.as_deref());
         assert_eq!(ref_snap.opens.last().and_then(|s| s.formats.as_deref()), third.opens.last().and_then(|s| s.formats.as_deref()));
+
+        reset(a);
+        reset(b);
+    }
+
+    #[test]
+    fn snapshot_and_take_null_binds_matches_separate_calls_and_clears_nulls() {
+        let _serial = crate::test_serial::lock();
+        let a = list(0x5000);
+        let b = list(0x5008);
+        // Missing list returns default Draw and empty nulls.
+        let (missing_draw, missing_nulls) = snapshot_and_take_null_binds(list(0x5010));
+        assert!(missing_draw.bind.is_none() && missing_draw.stride.is_none() && missing_nulls.is_empty());
+
+        for l in [a, b] {
+            edit(l, |d| {
+                d.topology = Some(4);
+                d.stride = Some(16);
+            });
+            note_null_bind(l);
+            edit(l, |d| {
+                d.topology = Some(17);
+                d.stride = Some(32);
+            });
+            note_null_bind(l);
+            note_pass_open(l);
+            edit(l, |d| d.stride = Some(48));
+        }
+
+        let (draw_a, nulls_a) = snapshot_and_take_null_binds(a);
+        let nulls_b = take_null_binds(b);
+        let draw_b = snapshot(b);
+
+        assert_eq!(draw_a.topology, draw_b.topology);
+        assert_eq!(draw_a.stride, draw_b.stride);
+        assert_eq!(draw_a.state_gen, draw_b.state_gen);
+        assert_eq!(draw_a.opens.len(), draw_b.opens.len());
+        assert_eq!(draw_a.opens[0].stride, draw_b.opens[0].stride);
+        assert_eq!(
+            nulls_a.iter().map(|s| (s.topology, s.stride)).collect::<Vec<_>>(),
+            nulls_b.iter().map(|s| (s.topology, s.stride)).collect::<Vec<_>>(),
+        );
+        assert!(draw_a.nulls.is_empty(), "snapshot returned after draining nulls");
+
+        // Second call sees no remaining nulls and preserves current state.
+        let (draw_a2, nulls_a2) = snapshot_and_take_null_binds(a);
+        assert!(nulls_a2.is_empty());
+        assert_eq!(draw_a2.stride, Some(48));
 
         reset(a);
         reset(b);

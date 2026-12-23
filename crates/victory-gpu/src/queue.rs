@@ -496,11 +496,7 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     // between its `Reset` and now. A list that set none has none (D3D12: a
     // fresh list has no pipeline): its draws are refused at recording and
     // counted (`inject::edges`), never run under another list's pipeline.
-    let nulls: smallvec::SmallVec<[Vec<std::sync::Arc<crate::pipeline::draw_state::State>>; 8]> = lists
-        .iter()
-        .map(|&list| crate::pipeline::draw_state::take_null_binds(list))
-        .collect();
-    let mut streams = prepare::inject(streams, lists, nulls);
+    let mut streams = prepare::inject(streams, lists);
     crate::list::map_readback::append(&mut streams);
     drop(inject_span);
     head.lap(2);

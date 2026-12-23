@@ -25,8 +25,16 @@ const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 /// Whether `publish_once` skips empty/non-record slots instead of sending them
 /// through `stamp_jobs` and re-locking `HEAP` in `commit` (`VICTORY_HEAP_EMPTY_SKIP=0` = off).
 pub(super) fn skip_non_view() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_HEAP_EMPTY_SKIP").is_some_and(|v| v == "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = !std::env::var_os("VICTORY_HEAP_EMPTY_SKIP").is_some_and(|v| v == "0");
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 /// What stamping one job left: index, the words stamped for, the state, whether to retry later.
@@ -96,31 +104,59 @@ fn settle_transient(heap: &mut Heap, jobs: &mut Vec<Job>) -> usize {
 #[cfg(test)]
 pub(super) static STAMP_GATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-pub(super) fn stamp_jobs(start: u64, step: u64, jobs: &[Job]) -> Vec<Stamped> {
+#[inline]
+fn stamp_one(start: u64, step: u64, job: &Job) -> Stamped {
+    let slot = start + job.i as u64 * step;
+    let _watch = crate::list::stamp_stall::enter(crate::list::stamp_stall::Kind::Stamp, slot);
+    let stamp = if victory_vulkan::desc_heap::ready() {
+        crate::list::stamp::stamp_heap(slot, job.words, job.i)
+    } else {
+        stamp_slot_with(slot, Some(job.words))
+    };
+    let (state, retry) = match stamp {
+        Stamp::Nothing => (State::Open, false),
+        Stamp::Done => (State::Done, false),
+        Stamp::Owed => (State::Deferred, false),
+        Stamp::Retry => (State::Open, true),
+    };
+    (job.i, job.words, state, retry)
+}
+
+/// Stamps `jobs` into `out`, reusing `out`'s allocation on the serial path and
+/// hoisting `(stamp_index::epoch(), Keys::now())` via [`crate::list::stamp_cbv::ScanGuard`].
+pub(super) fn stamp_jobs_into(start: u64, step: u64, jobs: &[Job], out: &mut Vec<Stamped>) {
+    if jobs.is_empty() {
+        out.clear();
+        return;
+    }
     #[cfg(test)]
     drop(STAMP_GATE.lock());
-    heap_scan::map_jobs(jobs, |job| {
-        let slot = start + job.i as u64 * step;
-        let _watch = crate::list::stamp_stall::enter(crate::list::stamp_stall::Kind::Stamp, slot);
-        let stamp = if victory_vulkan::desc_heap::ready() {
-            crate::list::stamp::stamp_heap(slot, job.words, job.i)
-        } else {
-            stamp_slot_with(slot, Some(job.words))
-        };
-        let (state, retry) = match stamp {
-            Stamp::Nothing => (State::Open, false),
-            Stamp::Done => (State::Done, false),
-            Stamp::Owed => (State::Deferred, false),
-            Stamp::Retry => (State::Open, true),
-        };
-        (job.i, job.words, state, retry)
-    })
+    let _scan = crate::list::stamp_cbv::ScanGuard::enter();
+    if jobs.len() < heap_scan::PARALLEL_STAMP_MIN {
+        out.clear();
+        out.reserve(jobs.len());
+        for job in jobs {
+            out.push(stamp_one(start, step, job));
+        }
+    } else {
+        *out = heap_scan::map_jobs(jobs, |job| stamp_one(start, step, job));
+    }
+}
+
+pub(super) fn stamp_jobs(start: u64, step: u64, jobs: &[Job]) -> Vec<Stamped> {
+    let mut out = Vec::new();
+    stamp_jobs_into(start, step, jobs, &mut out);
+    out
 }
 
 /// Records what [`stamp_jobs`] left in `seen`. `deferred_only`: the results of the `heap-sweep`
 /// thread, which write a slot only while it is still marked `Deferred` for the words stamped (a
 /// publish that found newer words owns the slot since).
 pub(super) fn commit(start: u64, count: u32, step: u64, results: Vec<Stamped>, deferred_only: bool) {
+    commit_slice(start, count, step, &results, deferred_only);
+}
+
+pub(super) fn commit_slice(start: u64, count: u32, step: u64, results: &[Stamped], deferred_only: bool) {
     if results.is_empty() {
         return;
     }
@@ -131,7 +167,7 @@ pub(super) fn commit(start: u64, count: u32, step: u64, results: Vec<Stamped>, d
     let mut readable: Option<usize> = None;
     let mut now: Option<std::time::Instant> = None;
     let step_safe = step.max(1);
-    for (i, words, state, retry) in results {
+    for &(i, words, state, retry) in results {
         if deferred_only && heap.seen[i] != (words, State::Deferred) {
             continue;
         }
