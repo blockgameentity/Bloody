@@ -274,6 +274,15 @@ impl Default for RegLock {
 }
 
 impl RegLock {
+    /// The process's `REG`: the one registry the lock-free filters mirror.
+    pub(super) fn global() -> Self {
+        let mut reg = Registry::default();
+        if let Some(f) = super::remap_fast::filter::filters() {
+            reg.attach_filters(f);
+        }
+        Self(Mutex::new(reg))
+    }
+
     pub(super) fn lock(&self) -> RegGuard<'_> {
         self.lock_counting_for(None, super::remap_fast::Inflight::All)
     }

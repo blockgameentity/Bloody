@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use victory_devmem::vram_tiles::TileMap;
 
-use super::{LIVE, MAX_ENSURE_SPAN, PUBLISHED, batch, cause, demote_overlapping_held, hostbind, kw, mixedq, promotion_off, seam, whole_views};
+use super::{LIVE, MAX_ENSURE_SPAN, PUBLISHED, batch, blocker, cause, demote_overlapping_held, hostbind, kw, mixedq, promotion_off, seam, whole_views};
 
 pub(super) fn mixed(map: &TileMap, start: u64, len: u64) -> bool {
     map.owns_any(start, len) && map.device_room(start).is_none_or(|room| room < len)
@@ -22,6 +22,7 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.mixed_held".into(), MIXED_HELD.load(Relaxed)));
     mixedq::counts(out);
     super::backoff::counts(out);
+    blocker::counts(out);
 }
 
 fn whole_now(start: u64, len: u64) -> bool {
@@ -115,7 +116,7 @@ pub(crate) fn keep_whole(start: u64, len: u64) {
 /// The view is mixed: promote its gap, host-bind its boundary, or demote its tiles (`keep_whole`).
 fn make_whole(start: u64, len: u64) {
     let range = [(start, start.saturating_add(len))];
-    if !promotion_off() {
+    if !promotion_off() && !blocker::gap_cannot_close(start, len) {
         batch::ensure_span(start, len);
         if whole_now(start, len) {
             GAP_PROMOTED.fetch_add(1, Relaxed);

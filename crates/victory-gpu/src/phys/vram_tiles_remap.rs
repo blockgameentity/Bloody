@@ -78,6 +78,41 @@ impl RemapIndex {
     }
 }
 
+#[path = "vram_tiles_filter.rs"]
+pub(super) mod filter;
+
+/// Where the proof of [`try_skip_remap`] reads the tile keys and exclusions.
+enum Books<'a> {
+    /// Kept in step with every change (`vram_tiles_filter.rs`).
+    Filter(&'a victory_devmem::vram_tiles::LiveFilters),
+    /// Rebuilt at each release of `REG` after a change (`VICTORY_VRAM_PAGE_FILTER=0`).
+    Index(arc_swap::Guard<Arc<RemapIndex>>),
+}
+
+impl Books<'_> {
+    fn excluded(&self, lo: u64, hi: u64) -> bool {
+        match self {
+            Books::Filter(f) => f.may_exclude(lo, hi),
+            Books::Index(i) => i.overlaps_excluded(lo, hi),
+        }
+    }
+
+    fn tiles(&self, backing: u64, first: u64, end: u64) -> bool {
+        match self {
+            Books::Filter(f) => f.may_hold_tiles(backing, first, end),
+            Books::Index(i) => i.has_backing_pages(backing, first, end),
+        }
+    }
+
+    fn no_tiles(&self) -> bool {
+        matches!(self, Books::Index(i) if i.backing_ranges.is_empty())
+    }
+}
+
+fn books() -> Books<'static> {
+    filter::filters().map_or_else(|| Books::Index(REMAP_INDEX.load()), Books::Filter)
+}
+
 static REMAP_INDEX: LazyLock<ArcSwap<RemapIndex>> =
     LazyLock::new(|| ArcSwap::from_pointee(RemapIndex::default()));
 
@@ -158,7 +193,7 @@ pub(super) fn begin_lock(inflight: Inflight) {
 pub(super) fn end_lock(reg: &mut Registry) {
     sync_has_rejected(reg.has_rejected_views());
     let (tiles_dirty, excluded_dirty) = reg.take_remap_dirty();
-    if tiles_dirty || excluded_dirty {
+    if (tiles_dirty || excluded_dirty) && filter::filters().is_none() {
         let prev = REMAP_INDEX.load();
         let excluded_spans = if excluded_dirty {
             Arc::from(reg.excluded_spans())
@@ -203,6 +238,15 @@ pub(super) fn try_skip_remap(
     hi: u64,
     run_at: impl Fn(u64) -> Option<super::super::PhysRun>,
 ) -> bool {
+    try_skip_with(lo, hi, run_at, books)
+}
+
+fn try_skip_with<'a>(
+    lo: u64,
+    hi: u64,
+    run_at: impl Fn(u64) -> Option<super::super::PhysRun>,
+    books: impl Fn() -> Books<'a>,
+) -> bool {
     if lo >= hi || !enabled() {
         return false;
     }
@@ -223,12 +267,12 @@ pub(super) fn try_skip_remap(
             FALLBACKS.fetch_add(1, Relaxed);
             return false;
         }
-        let idx = REMAP_INDEX.load();
-        if idx.overlaps_excluded(lo, hi) {
+        let books = books();
+        if books.excluded(lo, hi) {
             FALLBACKS.fetch_add(1, Relaxed);
             return false;
         }
-        if !idx.backing_ranges.is_empty() || (locked && inflight_backing != NO_BACKING) {
+        if !books.no_tiles() || (locked && inflight_backing != NO_BACKING) {
             let mut at = lo;
             while at < hi {
                 let Some(run) = run_at(at) else {
@@ -241,7 +285,7 @@ pub(super) fn try_skip_remap(
                 let first_page = (run.offset + (at - run.va)) / GRANULE;
                 let last_page = (run.offset + (run_end.max(at + 1) - 1 - run.va)) / GRANULE;
                 if (locked && inflight_backing != NO_BACKING && run.backing == inflight_backing)
-                    || idx.has_backing_pages(run.backing, first_page, last_page.saturating_add(1))
+                    || books.tiles(run.backing, first_page, last_page.saturating_add(1))
                 {
                     FALLBACKS.fetch_add(1, Relaxed);
                     return false;
@@ -249,7 +293,7 @@ pub(super) fn try_skip_remap(
                 at = next.max(at.saturating_add(GRANULE));
             }
         }
-        drop(idx);
+        drop(books);
         defer_clear_rejected();
         if REG_SEQ.load(Acquire) == seq0 {
             SKIPPED.fetch_add(1, Relaxed);
@@ -264,6 +308,7 @@ pub(super) fn push_stats(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.remap.fast_skipped".into(), SKIPPED.load(Relaxed)));
     out.push(("vram_tiles.remap.fast_fallbacks".into(), FALLBACKS.load(Relaxed)));
     out.push(("vram_tiles.remap.zero_live_skips".into(), ZERO_LIVE_SKIPS.load(Relaxed)));
+    filter::push_stats(out);
 }
 
 #[cfg(test)]
@@ -282,6 +327,10 @@ mod tests {
         PhysRun { va, offset, len, backing, fd: -1, size: len + offset, keep: Arc::new(()) }
     }
 
+    fn via_index(lo: u64, hi: u64, run_at: impl Fn(u64) -> Option<PhysRun>) -> bool {
+        try_skip_with(lo, hi, run_at, || Books::Index(REMAP_INDEX.load()))
+    }
+
     #[test]
     fn try_skip_respects_inflight_scopes_and_remap_index() {
         let _serial = crate::test_serial::lock();
@@ -296,27 +345,27 @@ mod tests {
             backing_ranges: Arc::from([(7u64, 10u64, 14u64)]),
         }));
         let no_run = |_| None;
-        assert!(!try_skip_remap(base + 2 * GRANULE, base + 3 * GRANULE, no_run));
-        assert!(try_skip_remap(base + 4 * GRANULE, base + 6 * GRANULE, no_run));
+        assert!(!via_index(base + 2 * GRANULE, base + 3 * GRANULE, no_run));
+        assert!(via_index(base + 4 * GRANULE, base + 6 * GRANULE, no_run));
 
         // Backing range hit blocks remap even without VA overlap.
-        assert!(!try_skip_remap(base, base + GRANULE, |at| {
+        assert!(!via_index(base, base + GRANULE, |at| {
             Some(run(at, 7, 11 * GRANULE, GRANULE))
         }));
-        assert!(try_skip_remap(base, base + GRANULE, |at| {
+        assert!(via_index(base, base + GRANULE, |at| {
             Some(run(at, 7, 14 * GRANULE, GRANULE))
         }));
-        assert!(try_skip_remap(base, base + GRANULE, |at| {
+        assert!(via_index(base, base + GRANULE, |at| {
             Some(run(at, 8, 11 * GRANULE, GRANULE))
         }));
 
         // Simulate held REG lock across All, None, and Range scopes.
         begin_lock(Inflight::All);
-        assert!(!try_skip_remap(base + 8 * GRANULE, base + 9 * GRANULE, no_run));
+        assert!(!via_index(base + 8 * GRANULE, base + 9 * GRANULE, no_run));
         REG_SEQ.fetch_add(1, Release);
 
         begin_lock(Inflight::None);
-        assert!(try_skip_remap(base + 8 * GRANULE, base + 9 * GRANULE, no_run));
+        assert!(via_index(base + 8 * GRANULE, base + 9 * GRANULE, no_run));
         REG_SEQ.fetch_add(1, Release);
 
         begin_lock(Inflight::Range {
@@ -324,11 +373,11 @@ mod tests {
             va_hi: base + 12 * GRANULE,
             backing: 99,
         });
-        assert!(!try_skip_remap(base + 11 * GRANULE, base + 13 * GRANULE, no_run));
-        assert!(!try_skip_remap(base + 20 * GRANULE, base + 21 * GRANULE, |at| {
+        assert!(!via_index(base + 11 * GRANULE, base + 13 * GRANULE, no_run));
+        assert!(!via_index(base + 20 * GRANULE, base + 21 * GRANULE, |at| {
             Some(run(at, 99, 0, GRANULE))
         }));
-        assert!(try_skip_remap(base + 20 * GRANULE, base + 21 * GRANULE, |at| {
+        assert!(via_index(base + 20 * GRANULE, base + 21 * GRANULE, |at| {
             Some(run(at, 100, 0, GRANULE))
         }));
         REG_SEQ.fetch_add(1, Release);

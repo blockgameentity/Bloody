@@ -59,7 +59,7 @@ pub(crate) fn exclusion_with(start: u64, len: u64, edge_ok: bool, mut banned: im
 /// [`exclusion_with`] over the live books: a granule is banned when its backing page is in `host_pages`.
 pub(crate) fn range_exclusion(start: u64, len: u64, edge_ok: bool) -> Exclusion {
     let _tag = super::reglock::tag(super::reglock::Site::Cause);
-    let reg = REG.lock();
+    let reg = REG.lock_for(super::remap_fast::Inflight::None);
     exclusion_with(start, len, edge_ok, |va| {
         super::super::run_at(va).is_some_and(|run| reg.is_host((run.backing, (run.offset + (va - run.va)) / GRANULE)))
     })
@@ -85,7 +85,7 @@ pub(crate) fn cpu_census(start: u64, len: u64) -> (u64, u64, u64, u64) {
     let hi = start.saturating_add(len).saturating_add(GRANULE - 1) & !(GRANULE - 1);
     let now = crate::frame::current();
     let struck_only = struck_only();
-    let reg = REG.lock();
+    let reg = REG.lock_for(super::remap_fast::Inflight::None);
     let (mut granules, mut excluded, mut hostile, mut collateral) = (0, 0, 0, 0);
     let mut va = lo;
     while va < hi {
@@ -110,7 +110,7 @@ pub(crate) fn granule_census(start: u64, len: u64) -> [u64; 4] {
     let _tag = super::reglock::tag(super::reglock::Site::Cause);
     let hi = start.saturating_add(len).saturating_add(GRANULE - 1) & !(GRANULE - 1);
     let now = crate::frame::current();
-    let reg = REG.lock();
+    let reg = REG.lock_for(super::remap_fast::Inflight::None);
     let mut out = [0; 4];
     let mut va = start & !(GRANULE - 1);
     while va < hi {
@@ -174,7 +174,7 @@ pub(super) fn of_view(start: u64, len: u64) -> Cause {
     let lo = start & !(GRANULE - 1);
     let hi = start.saturating_add(len).saturating_add(GRANULE - 1) & !(GRANULE - 1);
     let now = crate::frame::current();
-    let reg = REG.lock();
+    let reg = REG.lock_for(super::remap_fast::Inflight::None);
     let mut cause = Cause::Other;
     let mut va = lo;
     while va < hi {

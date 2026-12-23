@@ -67,7 +67,10 @@ impl<T> TileRegistry<T> {
         }
         self.light_ok.set(false);
         self.host_bound.insert(va, key);
-        self.excluded_vas.insert(va);
+        if self.excluded_vas.insert(va) && let Some(f) = self.filters {
+            f.set_excluded(va);
+        }
+        self.excluded_dirty = true;
         self.freed_vas.remove(&va);
         self.lost_vas.remove(&va);
         true
@@ -99,7 +102,10 @@ impl<T> TileRegistry<T> {
         }
         for &(va, _) in &gone {
             self.host_bound.remove(&va);
-            self.excluded_vas.remove(&va);
+            if self.excluded_vas.remove(&va) && let Some(f) = self.filters {
+                f.clear_excluded(va);
+            }
+            self.excluded_dirty = true;
             self.freed_vas.insert(va);
         }
         gone

@@ -155,6 +155,9 @@ pub(super) fn on_backing_written(backing: u64, offset: u64, len: u64) {
     if !enabled() || LIVE.load(Relaxed) == 0 {
         return;
     }
+    if super::remap_fast::filter::skip_backing_write(backing, offset, len) {
+        return;
+    }
     let Some(q) = crate::record::shared() else { return };
     let Some(pool) = POOL.get() else { return };
     loop {
@@ -387,11 +390,14 @@ fn read_tiles_batched(keys: Vec<(PageKey, Arc<TileState>, u32)>) -> Read {
 
 pub(super) fn exclude_host_range(start: u64, len: u64) {
     let _tag = super::reglock::tag(super::reglock::Site::Exclude);
+    let lo = start & !(GRANULE - 1);
+    let hi = start.saturating_add(len.min(64 << 20)).saturating_add(GRANULE - 1) & !(GRANULE - 1);
+    if super::remap_fast::filter::skip_exclude(lo, hi) {
+        return;
+    }
     if fast::fast_enabled() {
         fast::bump_skip_epoch();
     }
-    let lo = start & !(GRANULE - 1);
-    let hi = start.saturating_add(len.min(64 << 20)).saturating_add(GRANULE - 1) & !(GRANULE - 1);
     let live_keys = REG
         .lock_for(super::remap_fast::Inflight::Range {
             va_lo: lo,
@@ -508,7 +514,7 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
     fault::outcome(Outcome::Demote);
     let demoted = demote_key(key, policy);
     if f.write && !ours && fault::write_ahead() {
-        fault::demote_ahead(addr, f, policy);
+        fault::demote_ahead(addr, f);
     }
     Some(demoted)
 }

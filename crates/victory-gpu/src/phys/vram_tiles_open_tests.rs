@@ -275,3 +275,64 @@ fn whoever_is_told_a_tile_is_gone_can_write_its_page() {
     assert!(!PUBLISHED.load().owns_any(va, 2 * N * P));
     assert!(ACTIVE.lock().opens.is_empty());
 }
+
+/// A thread writing its way over `N` clean tiles: every page it is told about is writable, each contiguous stretch opens in one
+/// call, and what a scan never takes along (a page the GPU may have written, one under another thread's gate) stays a tile.
+#[test]
+fn a_write_scan_opens_the_tiles_ahead_together_and_leaves_the_ones_it_must_not_take() {
+    use super::super::super::fault::{WRITE_AHEAD_CALLS, WRITE_AHEAD_TILES};
+    use std::sync::atomic::Ordering::Relaxed;
+    let _serial = MAKE.lock();
+    window();
+    const N: u64 = 40;
+    let pages = Pages::new(N);
+    let zero = std::fs::File::open("/dev/zero").unwrap();
+    let at = |i: u64| pages.va + i * P;
+    let tiles: Vec<_> = (0..N).map(|_| tile()).collect();
+    for i in 0..N {
+        pages.close(i);
+        insert((0x9200, i), &tiles[i as usize], &[at(i)]);
+    }
+    tiles[35].gpu_writable.store(true, SeqCst);
+    let busy = tiles[36].gate.lock();
+    let write = victory_devmem::park::Fault { write: true, tid: 77, ..Default::default() };
+    let calls = OPENS.load(Relaxed);
+    let mut faults = 0;
+    for i in 0..35 {
+        if !writable(&zero, at(i)) {
+            faults += 1;
+            assert_eq!(sync::on_fault(at(i), false, write), Some(true));
+            assert!(writable(&zero, at(i)), "page {i}");
+        }
+    }
+    // Page 0 alone, 1 with 4 more, 6 with 8, 15 with 16, 32 with the rest it may take: 5 faults for 35 pages, not 35.
+    assert_eq!((faults, WRITE_AHEAD_CALLS.load(Relaxed)), (5, 4));
+    assert_eq!(OPENS.load(Relaxed) - calls, 9, "one opening a fault and one a stretch ahead");
+    assert_eq!(WRITE_AHEAD_TILES.load(Relaxed), 4 + 8 + 16 + 2 + 3);
+    let now = crate::frame::current();
+    {
+        let reg = REG.lock();
+        assert!(reg.owner(at(35)).is_some() && reg.owner(at(36)).is_some(), "GPU-written and busy tiles are left alone");
+        assert!((37..40).all(|i| reg.owner(at(i)).is_none()));
+        // The page that faulted is the CPU's; one taken along only cools.
+        assert!(reg.is_struck_at((0x9200, 1), now) && !reg.is_struck_at((0x9200, 2), now));
+        assert!(reg.is_host_or_cooling((0x9200, 2), now) && !reg.is_host((0x9200, 2)));
+    }
+    assert!(!writable(&zero, at(35)) && !writable(&zero, at(36)));
+    drop(busy);
+    let mut reg = REG.lock();
+    for i in [35, 36] {
+        reg.demote_page((0x9200, i), false, false);
+    }
+    publish_prot(&reg);
+}
+
+/// `demote` opens what it is given in as few calls as there are contiguous stretches: neighbours merge, a page named twice is
+/// opened once, and a gap is not touched.
+#[test]
+fn contiguous_pages_open_in_one_range_and_a_gap_stays_closed() {
+    let ranges = |v: &[u64]| crate::phys::vram_tiles::fast::coalesce_page_ranges(v.iter().map(|p| p * P).collect());
+    assert_eq!(ranges(&[7, 5, 6, 5]), [(5 * P, 3 * P)]);
+    assert_eq!(ranges(&[1, 2, 4, 5, 9]), [(P, 2 * P), (4 * P, 2 * P), (9 * P, P)]);
+    assert!(ranges(&[]).is_empty());
+}

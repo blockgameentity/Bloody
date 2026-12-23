@@ -33,6 +33,7 @@ mod sync;
 mod demote;
 #[path = "vram_tiles_cause.rs"]
 mod cause;
+#[path = "vram_tiles_blocker.rs"] mod blocker;
 #[path = "vram_tiles_readback.rs"] mod readback;
 #[path = "vram_tiles_whole.rs"]
 mod whole;
@@ -119,7 +120,7 @@ static PROT_NONE_EYTZ: LazyLock<ArcSwap<(u64, victory_blood::range_scan::EytzRan
     LazyLock::new(|| ArcSwap::from_pointee((u64::MAX, victory_blood::range_scan::EytzRanges::default())));
 static PROT_NONE_EYTZ_REBUILDS: AtomicU64 = AtomicU64::new(0);
 static PROT_NONE_EYTZ_SKIPS: AtomicU64 = AtomicU64::new(0);
-static REG: LazyLock<reglock::RegLock> = LazyLock::new(reglock::RegLock::default);
+static REG: LazyLock<reglock::RegLock> = LazyLock::new(reglock::RegLock::global);
 static MAKE: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 static TICKING: AtomicBool = AtomicBool::new(false);
 static LIVE: AtomicU64 = AtomicU64::new(0);
@@ -584,7 +585,12 @@ pub(crate) fn uncovered_reason(start: u64, len: u64) -> &'static str {
 
 /// [`uncovered_reason`] with the first page that caused it.
 pub(crate) fn uncovered_reason_at(start: u64, len: u64) -> (&'static str, u64) {
-    batch::first_uncovered_reason(start, len)
+    let found = batch::first_uncovered_reason(start, len);
+    if found.0 == "cooling" {
+        let _site = reglock::scope(reglock::Site::Census);
+        blocker::note_cooling(start, len);
+    }
+    found
 }
 
 /// Inclusive first and last pages for a nonempty host-only range.
