@@ -271,3 +271,51 @@ fn a_table_slot_stamped_with_a_title_pointer_is_stamped_again_once_imported() {
     assert_eq!(addr(t.word(0, 1)), 0x9000_0040, "the window's device address");
     retire_imports(a, a + 8192);
 }
+
+#[test]
+fn twelve_texture_entry_stays_inline_and_spilled_buffer_is_reused_on_miss() {
+    let _serial = crate::test_serial::lock();
+    let tex_of = |n: usize| -> SmallVec<[Tex; 16]> {
+        (0..n).map(|i| Tex { key: 0x2000 + i * 0x40, epoch: key_epoch(0x2000 + i * 0x40), volatile: false }).collect()
+    };
+
+    // 12 textures stay completely inline (no heap spill).
+    USED.with(|u| {
+        let mut u = u.borrow_mut();
+        u.clear();
+        u.extend_from_slice(&tex_of(12));
+    });
+    let tex12 = used_textures(None, None);
+    assert_eq!(tex12.len(), 12);
+    assert!(!tex12.spilled(), "12 textures must fit inline in SmallVec<[Tex; 16]>");
+
+    let entry = Entry { hash: 0xdead_beef, len: 12, max: 16, meaning_gen: 0, frame: 1, tex: tex12 };
+    super::super::table_store::put_with_fill(0x7c00_1000, entry, 0);
+    let (loaded, _, _) = super::super::table_store::get_with_fill(0x7c00_1000).expect("stored 12-tex entry");
+    assert_eq!(loaded.tex.len(), 12);
+    assert!(!loaded.tex.spilled(), "loaded 12-tex entry must remain inline");
+
+    // Simulate a content-miss update: clearing and refilling stays inline with zero spill.
+    let mut reused = loaded.tex;
+    USED.with(|u| {
+        let mut u = u.borrow_mut();
+        u.clear();
+        u.extend_from_slice(&tex_of(12));
+    });
+    let updated = used_textures(None, Some(reused));
+    assert_eq!(updated.len(), 12);
+    assert!(!updated.spilled(), "updated 12-tex entry must stay inline");
+
+    // A >16-texture spilled buffer passed back through `reuse` keeps its exact allocation pointer.
+    let spilled = tex_of(20);
+    assert!(spilled.spilled(), "20 textures spill past inline capacity 16");
+    let old_ptr = spilled.as_ptr();
+    USED.with(|u| {
+        let mut u = u.borrow_mut();
+        u.clear();
+        u.extend_from_slice(&tex_of(18));
+    });
+    reused = used_textures(None, Some(spilled));
+    assert_eq!(reused.len(), 18);
+    assert_eq!(reused.as_ptr(), old_ptr, "spilled buffer must be reused in place without reallocating");
+}

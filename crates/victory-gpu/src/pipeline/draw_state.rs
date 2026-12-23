@@ -181,6 +181,15 @@ pub(crate) fn edit<R>(this: crate::object::This, change: impl FnOnce(&mut State)
     })
 }
 
+/// Changes list `this`'s state and returns the updated snapshot under the same shard lock.
+pub(crate) fn edit_and_snapshot(this: crate::object::This, change: impl FnOnce(&mut State)) -> Draw {
+    with_list(this, |d| {
+        d.state_gen = d.state_gen.wrapping_add(1);
+        change(Arc::make_mut(&mut d.state));
+        d.clone()
+    })
+}
+
 /// Records what dynamic state list `this`'s stream has been sent.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn set_sent(this: crate::object::This, sent: Option<super::dynamic::Block>) {

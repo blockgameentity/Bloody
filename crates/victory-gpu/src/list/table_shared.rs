@@ -148,7 +148,7 @@ pub(super) struct Entry {
     pub(super) max: u16,
     pub(super) meaning_gen: u64,
     pub(super) frame: u64,
-    pub(super) tex: SmallVec<[Tex; 8]>,
+    pub(super) tex: SmallVec<[Tex; 16]>,
 }
 
 fn blood_table_hash_enabled() -> bool {
@@ -345,10 +345,19 @@ pub(super) enum Lookup {
     Stamp(Miss),
 }
 
-/// What a missed lookup hands to [`stamp_miss`]: the slot count it read and the old entry's digests.
+/// What a missed lookup carries to [`stamp_miss`].
+enum PrevState {
+    None,
+    /// A spilled `Entry::tex` buffer kept across a miss so `stamp_miss` can clear and reuse it in place.
+    Reuse(SmallVec<[Tex; 16]>),
+    /// The digests and textures of a content miss whose old entry passed [`validate`] (`table_slots`).
+    Partial(Prev),
+}
+
+/// What a missed lookup hands to [`stamp_miss`]: the slot count it read and the old entry's digests or buffer.
 pub(super) struct Miss {
     max_opt: Option<u64>,
-    prev: Option<Prev>,
+    prev: PrevState,
     /// Stamped later than it was looked up (`stamp_defer`): the old entry's digests are checked again first.
     late: bool,
 }
@@ -370,7 +379,7 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
         return Lookup::Done;
     }
     let mut max_opt: Option<u64> = None;
-    let mut prev: Option<Prev> = None;
+    let mut prev = PrevState::None;
     if let Some((mut e, fill_gen, home)) = super::table_store::get_with_fill(table) {
         let (frame_before, gen_before) = (e.frame, e.meaning_gen);
         let fast = fill_gen != 0;
@@ -408,8 +417,13 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
                     }
                     REFILL_DIFF.fetch_add(1, Ordering::Relaxed);
                 }
-                if std::ptr::eq(why, &MISS_CONTENT) && super::table_slots::enabled() {
-                    prev = partial(&mut e, table, frame);
+                if std::ptr::eq(why, &MISS_CONTENT) && super::table_slots::enabled()
+                    && let Some(p) = partial(&mut e, table, frame)
+                {
+                    prev = PrevState::Partial(p);
+                }
+                if matches!(prev, PrevState::None) && e.tex.spilled() {
+                    prev = PrevState::Reuse(e.tex);
                 }
                 why.fetch_add(1, Ordering::Relaxed);
                 super::table_shared_blood::invalidate(table);
@@ -429,12 +443,19 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
     // A stamp that waited in a queue (`stamp_defer`) neither uses nor leaves slot digests: the title may fill the table
     // while it runs, and a digest read from a slot that is not stamped yet (a write whose bump has not come) would
     // make a later stamp leave that slot alone (found by `stamp_defer_tests`: 8 of 25 streams).
-    let prev = if late && prev.is_some() {
-        SLOT_LATE.fetch_add(1, Ordering::Relaxed);
-        None
-    } else {
-        prev
+    let prev = match prev {
+        PrevState::Partial(p) if late => {
+            SLOT_LATE.fetch_add(1, Ordering::Relaxed);
+            if p.tex.spilled() { PrevState::Reuse(p.tex) } else { PrevState::None }
+        }
+        other => other,
     };
+    let (partial_prev, reuse_tex) = match prev {
+        PrevState::Partial(p) => (Some(p), None),
+        PrevState::Reuse(t) => (None, Some(t)),
+        PrevState::None => (None, None),
+    };
+    let had_prev = partial_prev.is_some();
     let max = match max_opt {
         Some(m) => m,
         None => match super::table_cache::max_slots_at(table) {
@@ -443,7 +464,7 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
         },
     };
     // Read before the old entry was validated, when there is one: what it vouches for, it vouches for up to there.
-    let meaning_gen = prev.as_ref().map_or_else(super::table_cache::meaning_generation, |p| p.meaning_gen);
+    let meaning_gen = partial_prev.as_ref().map_or_else(super::table_cache::meaning_generation, |p| p.meaning_gen);
     let keys_gen = KEYS_GEN.load(Ordering::Acquire);
     let fg_before = super::table_fill::fill_gen_at(table);
     let eff_max = if fg_before.is_some() {
@@ -454,10 +475,10 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
     let wg_before = fg_before.map(|_| super::table_cache::write_gen_for(table, eff_max * 32));
     USED.with(|u| u.borrow_mut().clear());
     RECORDING.with(|r| r.set(true));
-    let scanned = super::table_cache::stamp_table_with(table, max, prev.as_ref().map(|p| &p.digests[..]));
+    let scanned = super::table_cache::stamp_table_with(table, max, partial_prev.as_ref().map(|p| &p.digests[..]));
     RECORDING.with(|r| r.set(false));
-    let tex = used_textures(prev.as_ref());
-    if prev.is_some() {
+    let tex = used_textures(partial_prev, reuse_tex);
+    if had_prev {
         super::table_slots::TABLES.fetch_add(1, Ordering::Relaxed);
         super::table_slots::SKIPPED.fetch_add(scanned.skipped, Ordering::Relaxed);
         super::table_slots::STAMPED.fetch_add(scanned.len.saturating_sub(scanned.skipped), Ordering::Relaxed);
@@ -513,7 +534,7 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
 /// What a stamp that leaves some slots alone keeps of the entry it found.
 struct Prev {
     digests: Vec<u64>,
-    tex: SmallVec<[Tex; 8]>,
+    tex: SmallVec<[Tex; 16]>,
     meaning_gen: u64,
 }
 
@@ -530,21 +551,30 @@ fn partial(e: &mut Entry, table: u64, frame: u64) -> Option<Prev> {
         SLOT_INVALID.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    Some(Prev { digests, tex: e.tex.clone(), meaning_gen })
+    Some(Prev { digests, tex: std::mem::take(&mut e.tex), meaning_gen })
 }
 
 /// The textures the slots of this stamp used, after those of the slots it left alone (their epochs are the old
 /// entry's, which `validate` just found current: a retire since still shows at the next hit).
-fn used_textures(prev: Option<&Prev>) -> SmallVec<[Tex; 8]> {
+fn used_textures(prev: Option<Prev>, reuse: Option<SmallVec<[Tex; 16]>>) -> SmallVec<[Tex; 16]> {
     USED.with(|u| {
         let mut u = u.borrow_mut();
-        let Some(p) = prev else { return u.drain(..).collect() };
-        let mut all = p.tex.clone();
-        for t in u.drain(..) {
+        let mut all = match prev {
+            Some(p) => p.tex,
+            None => {
+                let mut buf = reuse.unwrap_or_default();
+                buf.clear();
+                buf.extend_from_slice(&u);
+                u.clear();
+                return buf;
+            }
+        };
+        for t in u.iter().copied() {
             if !all.iter().any(|o| o.key == t.key) {
                 all.push(t);
             }
         }
+        u.clear();
         all
     })
 }

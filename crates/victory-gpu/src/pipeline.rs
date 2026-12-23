@@ -217,8 +217,8 @@ struct Pipeline {
     /// same block (`description::depth_stencil`); `None` where nothing
     /// described them.
     depth: Option<[u32; 3]>,
-    /// What a compute bind reads once (`bind_facts`).
-    facts: std::sync::OnceLock<Option<bind_facts::Compute>>,
+    /// What a compute or graphics bind reads once (`bind_facts`).
+    facts: std::sync::OnceLock<Option<bind_facts::Facts>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
