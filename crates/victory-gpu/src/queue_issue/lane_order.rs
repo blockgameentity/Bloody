@@ -40,6 +40,7 @@ impl Stall {
 
 struct State {
     active: u64,
+    waiters: usize,
     holder: Option<(Thread, Instant)>,
 }
 
@@ -61,6 +62,7 @@ impl LaneOrder {
             next: AtomicU64::new(0),
             state: Mutex::new(State {
                 active: 0,
+                waiters: 0,
                 holder: None,
             }),
             cv: Condvar::new(),
@@ -81,6 +83,7 @@ impl LaneOrder {
             let _crit = self.fam.span();
             let began = Instant::now();
             let mut report = Some(report);
+            state.waiters += 1;
             while state.active != ticket {
                 if report.is_none() {
                     self.cv.wait(&mut state);
@@ -107,6 +110,7 @@ impl LaneOrder {
                     }
                 }
             }
+            state.waiters -= 1;
         }
         state.holder = Some((me, Instant::now()));
         TurnGuard {
@@ -127,7 +131,9 @@ impl Drop for TurnGuard<'_> {
         debug_assert_eq!(state.active, self.ticket);
         state.active = self.ticket + 1;
         state.holder = None;
-        self.order.cv.notify_all();
+        if state.waiters > 0 {
+            self.order.cv.notify_all();
+        }
     }
 }
 

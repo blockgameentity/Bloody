@@ -12,17 +12,39 @@
 use super::*;
 
 /// `VICTORY_XQUEUE_POLL_THREAD` (default on).
+#[inline]
 pub(super) fn thread_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("VICTORY_XQUEUE_POLL_THREAD").is_ok_and(|v| v.trim() == "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_thread_on(&ON),
+    }
+}
+
+#[cold]
+fn init_thread_on(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var("VICTORY_XQUEUE_POLL_THREAD").is_ok_and(|v| v.trim() == "0");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }
 
 /// `VICTORY_XQUEUE_POLL_US` (default 250, 20..=5000): the poller's period.
+#[inline]
 pub(super) fn period() -> Duration {
-    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    Duration::from_micros(*US.get_or_init(|| {
-        std::env::var("VICTORY_XQUEUE_POLL_US").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(250, |v| v.clamp(20, 5000))
-    }))
+    static US: AtomicU64 = AtomicU64::new(0);
+    let us = US.load(Relaxed);
+    Duration::from_micros(if us != 0 { us } else { init_period(&US) })
+}
+
+#[cold]
+fn init_period(slot: &AtomicU64) -> u64 {
+    let us = std::env::var("VICTORY_XQUEUE_POLL_US")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(250, |v| v.clamp(20, 5000));
+    slot.store(us, Relaxed);
+    us
 }
 
 impl<P: Send + 'static> Live<P> {
@@ -52,7 +74,7 @@ impl<P: Send + 'static> Live<P> {
             }
             let before = HOLDING.load(Relaxed);
             let space_may_open = self.poll(&mut st);
-            if space_may_open {
+            if space_may_open && st.space_waiters > 0 {
                 self.space.notify_all();
             }
             if HOLDING.load(Relaxed) < before {
@@ -93,7 +115,7 @@ impl<P: Send + 'static> Live<P> {
                 Some(_) => {}
             }
         }
-        let State { model, since } = &mut **st;
+        let State { model, since, .. } = &mut **st;
         if !since.is_empty() {
             since.retain(|&q, _| model.is_held(q));
         }

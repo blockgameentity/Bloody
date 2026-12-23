@@ -28,9 +28,21 @@ static DEFERRED: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 /// `VICTORY_PRESENT_DEFER` (default on, `=0` off).
+#[inline]
 pub(in crate::record) fn defer_wanted() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("VICTORY_PRESENT_DEFER").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_defer_wanted(&ON),
+    }
+}
+
+#[cold]
+fn init_defer_wanted(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var("VICTORY_PRESENT_DEFER").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }
 
 /// Whether a present may ride the queue now: the switch, and nothing that reads state at the call.
@@ -74,12 +86,14 @@ impl<P: Send + 'static> Live<P> {
             };
             let deadline = Instant::now() + present_wait();
             let began = Instant::now();
+            st.drained_waiters += 1;
             while st.model.busy(queue) {
                 if self.drained.wait_until(&mut st, deadline).timed_out() {
                     PRESENT_TIMEOUTS.fetch_add(1, Relaxed);
                     break;
                 }
             }
+            st.drained_waiters -= 1;
             let waited = began.elapsed().as_micros() as u64;
             PRESENT_WAIT_US.fetch_add(waited, Relaxed);
             PRESENT_WAIT_MAX_US.fetch_max(waited, Relaxed);

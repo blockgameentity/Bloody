@@ -226,6 +226,15 @@ pub(crate) fn is_generic_memory_barrier(barrier: &Barrier) -> bool {
     }
 }
 
+/// Finds the highest enabled `BeginConditional` index in `commands`, scanning
+/// from the end once so callers avoid an O(N) tail scan per generic barrier.
+pub fn last_conditional_index(commands: &[Command]) -> Option<usize> {
+    commands.iter().enumerate().rev().find_map(|(i, cmd)| {
+        (matches!(cmd, Command::BeginConditional { .. }) && crate::bisect::enabled(cmd, i))
+            .then_some(i)
+    })
+}
+
 /// Scans forward from `barrier_idx` to check whether conditional rendering
 /// follows (requiring `ALL_COMMANDS` / `MEMORY_READ | MEMORY_WRITE`); otherwise
 /// returns `WorkStages::ALL` so writes made available by a producer-narrowed
@@ -242,17 +251,25 @@ pub fn lookahead_consumer_stages(commands: &[Command], barrier_idx: usize) -> Wo
     WorkStages::ALL
 }
 
-/// Narrows any generic `Barrier::Memory` entries in `barriers` using the actual
-/// producer stages (`dirty`) and lookahead consumer stages in `commands`.
-/// Drops redundant generic memory barriers when zero GPU work ran since the
-/// previous full barrier.
-pub fn narrow_barriers(
-    barriers: &[Barrier],
+/// Zero-allocation narrowing when `barriers` contains no generic full-memory
+/// barrier, using a precomputed `has_conditional_after` flag to avoid O(N^2)
+/// lookahead scans across the command stream.
+pub fn narrow_barriers_cow<'a>(
+    barriers: &'a [Barrier],
     dirty: &mut WorkStages,
-    commands: &[Command],
-    barrier_idx: usize,
+    mut has_conditional_after: impl FnMut() -> bool,
     has_deferred_copies: bool,
-) -> Vec<Barrier> {
+) -> std::borrow::Cow<'a, [Barrier]> {
+    if !barriers.iter().any(is_generic_memory_barrier) {
+        for &b in barriers {
+            if let Barrier::Memory { src_access, .. } = b
+                && src_access.contains(vk::AccessFlags2::MEMORY_WRITE)
+            {
+                *dirty = WorkStages::EMPTY;
+            }
+        }
+        return std::borrow::Cow::Borrowed(barriers);
+    }
     let mut out = Vec::new();
     let mut consumers: Option<WorkStages> = None;
     for &b in barriers {
@@ -265,8 +282,13 @@ pub fn narrow_barriers(
             if src_work.is_empty() {
                 continue;
             }
-            let dst_work =
-                *consumers.get_or_insert_with(|| lookahead_consumer_stages(commands, barrier_idx));
+            let dst_work = *consumers.get_or_insert_with(|| {
+                if has_conditional_after() {
+                    WorkStages::CONDITIONAL
+                } else {
+                    WorkStages::ALL
+                }
+            });
             let (src_stage, src_access) = src_work.src_scope();
             let (dst_stage, dst_access) = dst_work.dst_scope();
             if out.is_empty() {
@@ -291,7 +313,34 @@ pub fn narrow_barriers(
             out.push(b);
         }
     }
-    out
+    if out.is_empty() {
+        std::borrow::Cow::Borrowed(&[])
+    } else {
+        std::borrow::Cow::Owned(out)
+    }
+}
+
+/// Narrows any generic `Barrier::Memory` entries in `barriers` using the actual
+/// producer stages (`dirty`) and lookahead consumer stages in `commands`.
+/// Drops redundant generic memory barriers when zero GPU work ran since the
+/// previous full barrier.
+pub fn narrow_barriers(
+    barriers: &[Barrier],
+    dirty: &mut WorkStages,
+    commands: &[Command],
+    barrier_idx: usize,
+    has_deferred_copies: bool,
+) -> Vec<Barrier> {
+    match narrow_barriers_cow(
+        barriers,
+        dirty,
+        || lookahead_consumer_stages(commands, barrier_idx) == WorkStages::CONDITIONAL,
+        has_deferred_copies,
+    ) {
+        std::borrow::Cow::Owned(v) => v,
+        std::borrow::Cow::Borrowed(s) if s.is_empty() => Vec::new(),
+        std::borrow::Cow::Borrowed(s) => s.to_vec(),
+    }
 }
 
 /// Returns whether memory barrier `a` completely subsumes `b` (covering all of

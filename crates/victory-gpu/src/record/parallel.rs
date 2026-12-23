@@ -1,14 +1,24 @@
 //! Shared break-even point for per-list CPU preparation and Vulkan recording.
 //! A lower threshold opts smaller submissions into the existing per-slot workers.
+#[inline]
 pub(crate) fn worthwhile(lengths: impl Iterator<Item = usize>) -> bool {
-    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let min = *MIN.get_or_init(|| {
-        std::env::var("VICTORY_PARALLEL_RECORD_MIN_CMDS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(64)
-    });
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static MIN: AtomicUsize = AtomicUsize::new(usize::MAX);
+    let min = MIN.load(Relaxed);
+    let min = if min != usize::MAX { min } else { init_min(&MIN) };
     reaches(lengths, min)
+}
+
+#[cold]
+fn init_min(slot: &std::sync::atomic::AtomicUsize) -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    let min = std::env::var("VICTORY_PARALLEL_RECORD_MIN_CMDS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(64usize)
+        .min(usize::MAX - 1);
+    slot.store(min, Relaxed);
+    min
 }
 
 pub(super) fn reaches(lengths: impl Iterator<Item = usize>, min: usize) -> bool {

@@ -250,11 +250,24 @@ pub fn d3d12_access_to_vk(access: u32, is_src: bool) -> vk::AccessFlags2 {
     }
 }
 
-/// Opt-in switch (`VICTORY_BARRIER_DROP_R2R=1`, off by default) to also drop
-/// cross-stage concrete read-to-read enhanced barriers.
+/// Switch to drop cross-stage concrete read-to-read enhanced barriers
+/// (default ON; `VICTORY_BARRIER_DROP_R2R=0|off|false` opts out).
+#[inline]
 pub fn drop_r2r_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_BARRIER_DROP_R2R").is_ok_and(|v| v.trim() == "1"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_drop_r2r(&ON),
+    }
+}
+
+#[cold]
+fn init_drop_r2r(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var("VICTORY_BARRIER_DROP_R2R")
+        .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 /// Builds a scoped [`Barrier`] from aggregated D3D12 Enhanced Barrier masks,

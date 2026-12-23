@@ -30,10 +30,22 @@ use super::stages::{ALL_MODELLED, Scope, expand_stages, logically_earlier, logic
 use crate::command::Barrier;
 use crate::stream::Command;
 
-/// Whether the switch is on (`VICTORY_BARRIER_ELIDE=1`; off by default).
+/// Whether the switch is on (default ON; `VICTORY_BARRIER_ELIDE=0|off|false` opts out).
+#[inline]
 pub fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_BARRIER_ELIDE").is_ok_and(|v| v.trim() == "1"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_enabled(&ON),
+    }
+}
+
+#[cold]
+fn init_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var("VICTORY_BARRIER_ELIDE").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -74,6 +86,28 @@ impl Plan {
     /// The entries of `barriers` (command `command`) this plan keeps.
     pub fn filter(&self, command: usize, barriers: &[Barrier]) -> Vec<Barrier> {
         barriers.iter().enumerate().filter(|(i, _)| self.keeps(command, *i)).map(|(_, b)| *b).collect()
+    }
+
+    /// Borrows `barriers` directly when this plan drops none of its entries,
+    /// avoiding a `Vec` allocation on kept barrier commands.
+    pub fn filter_cow<'a>(&self, command: usize, barriers: &'a [Barrier]) -> std::borrow::Cow<'a, [Barrier]> {
+        let start = self.dropped.partition_point(|&(c, _)| c < command);
+        if start >= self.dropped.len() || self.dropped[start].0 != command {
+            return std::borrow::Cow::Borrowed(barriers);
+        }
+        let mut cur = start;
+        let mut out = Vec::with_capacity(barriers.len().saturating_sub(1));
+        for (i, &b) in barriers.iter().enumerate() {
+            while cur < self.dropped.len() && self.dropped[cur].0 == command && self.dropped[cur].1 < i {
+                cur += 1;
+            }
+            if cur < self.dropped.len() && self.dropped[cur] == (command, i) {
+                cur += 1;
+                continue;
+            }
+            out.push(b);
+        }
+        std::borrow::Cow::Owned(out)
     }
 }
 
@@ -142,7 +176,7 @@ pub(super) fn events_with_clamp(
     starts_batch: impl Fn(usize) -> bool,
 ) -> Vec<Event> {
     let store = work_stages(&Command::EndRendering);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(commands.len());
     // Track both open passes and lazily-reopenable passes so open/close transitions
     // are modelled in exact correspondence with `Stream::record`.
     let mut pass_open = false;
@@ -290,8 +324,12 @@ pub fn plan_with_clamp(
 ) -> Plan {
     let ev = events_with_clamp(commands, enabled, starts_batch);
     let mut plan = Plan::default();
-    let mut dropped = vec![false; ev.len()];
-    let mut relied = vec![false; ev.len()];
+    if ev.is_empty() {
+        return plan;
+    }
+    const DROPPED: u8 = 1;
+    const RELIED: u8 = 2;
+    let mut flags = vec![0u8; ev.len()];
     // Covered before: the last kept global barrier and the stages worked or produced
     // by a dependency barrier since.
     let mut prev: Option<(usize, Scope)> = None;
@@ -307,8 +345,8 @@ pub fn plan_with_clamp(
                     (Some((k, p)), Some(s), Some((src_exec, _)))
                         if !must_keep && p.covers(&s) && !since.intersects(src_exec) =>
                     {
-                        dropped[i] = true;
-                        relied[k] = true;
+                        flags[i] |= DROPPED;
+                        flags[k] |= RELIED;
                     }
                     _ => {
                         prev = scope.map(|s| (i, s));
@@ -322,21 +360,24 @@ pub fn plan_with_clamp(
     // or consumed by a dependency barrier before it.
     let mut next: Option<Scope> = None;
     let mut until = S::empty();
+    let mut drop_count = 0usize;
     for (i, e) in ev.iter().enumerate().rev() {
         match *e {
             Event::Work(s) => until |= s,
             Event::Dep { src_exec, .. } => until |= src_exec,
             Event::Forget => next = None,
             Event::Global { scope, exec, must_keep, .. } => {
-                if dropped[i] {
+                if flags[i] & DROPPED != 0 {
+                    drop_count += 1;
                     continue;
                 }
                 match (next, scope, exec) {
                     (Some(n), Some(s), Some((_, dst_exec)))
-                        if !must_keep && !relied[i] && n.covers(&s) && !until.intersects(dst_exec) =>
+                        if !must_keep && (flags[i] & RELIED == 0) && n.covers(&s) && !until.intersects(dst_exec) =>
                     {
-                        dropped[i] = true;
+                        flags[i] |= DROPPED;
                         plan.by_later += 1;
+                        drop_count += 1;
                     }
                     _ => {
                         next = scope;
@@ -346,15 +387,15 @@ pub fn plan_with_clamp(
             }
         }
     }
-    plan.dropped = ev
-        .iter()
-        .zip(&dropped)
-        .filter_map(|(e, d)| match (*d, e) {
-            (true, Event::Global { command, entry, .. }) => Some((*command, *entry)),
-            _ => None,
-        })
-        .collect();
-    plan.dropped.sort_unstable();
+    if drop_count > 0 {
+        plan.dropped = Vec::with_capacity(drop_count);
+        for (e, &f) in ev.iter().zip(&flags) {
+            if let (true, Event::Global { command, entry, .. }) = (f & DROPPED != 0, e) {
+                plan.dropped.push((*command, *entry));
+            }
+        }
+        debug_assert!(plan.dropped.windows(2).all(|w| w[0] <= w[1]));
+    }
     plan
 }
 

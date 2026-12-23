@@ -338,7 +338,7 @@ fn only_begin_halves_with_a_sure_end_are_dropped() {
     assert!(!legacy_begin_only(std::iter::empty::<u32>()));
 }
 
-// ---- The elision plan (`VICTORY_BARRIER_ELIDE`, off by default) ----
+// ---- The elision plan (`VICTORY_BARRIER_ELIDE`, on by default) ----
 
 /// Previously, the elision plan dropped barrier 4 even though it continued a
 /// chain through the image transition recorded after the covering barrier.
@@ -469,8 +469,8 @@ fn enhanced_barrier_read_to_read_and_indirect_guard() {
     assert!(emb(&[[SYNC_COMPUTE, SYNC_COMPUTE, ACC_SRV, ACC_SRV]], false).is_none());
     assert!(emb(&[[SYNC_ALL_SHADING, SYNC_COMPUTE, ACC_SRV, ACC_SRV]], false).is_none());
 
-    // Cross-stage concrete read-to-read is kept by default without DRAW_INDIRECT inflation,
-    // and dropped when VICTORY_BARRIER_DROP_R2R=1.
+    // Cross-stage concrete read-to-read is kept when drop_cross_r2r=false (VICTORY_BARRIER_DROP_R2R=0)
+    // without DRAW_INDIRECT inflation, and dropped when drop_cross_r2r=true (default).
     let Some(Barrier::MemoryScoped { src_stage, dst_stage, src_access, dst_access }) =
         emb(&[[SYNC_COMPUTE, SYNC_PIXEL, ACC_SRV, ACC_SRV]], false)
     else {

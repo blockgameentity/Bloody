@@ -24,10 +24,23 @@ use crate::command::Barrier;
 use crate::frame_graph::stages::{GRAPHICS, TRANSFER, expand_access, expand_stages, work_stages};
 use crate::stream::Command;
 
-/// Whether `VICTORY_CLAMP_PRE=scoped` is set.
+/// Whether `VICTORY_CLAMP_PRE` is scoped (default `"scoped"`; `=full|0|off|false` restores the full drain).
+#[inline]
 pub fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_CLAMP_PRE").is_ok_and(|v| v.trim() == "scoped"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_enabled(&ON),
+    }
+}
+
+#[cold]
+fn init_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var("VICTORY_CLAMP_PRE")
+        .is_ok_and(|v| matches!(v.trim(), "full" | "0" | "off" | "false"));
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 /// Stage bits no buffer write happens in (fixed-function reads, attachment output, and stages

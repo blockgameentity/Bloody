@@ -77,7 +77,7 @@ struct Resources {
     draw_total: u64,
     ring: Heap,
     stats: Heap,
-    cursor: Mutex<u64>,
+    cursor: AtomicU64,
     slot: AtomicU64,
     mesh: Limits,
     dispatch: Limits,
@@ -169,7 +169,7 @@ fn build(device: &Device) -> Result<Resources, String> {
         draw_total,
         ring,
         stats,
-        cursor: Mutex::new(0),
+        cursor: AtomicU64::new(0),
         slot: AtomicU64::new(0),
         mesh,
         dispatch,
@@ -204,14 +204,23 @@ impl Resources {
         if bytes > RING_BYTES / 2 {
             return None;
         }
-        let mut cur = self.cursor.lock();
-        let wrapped = *cur + bytes > RING_BYTES;
-        if wrapped {
-            *cur = 0;
+        let mut cur = self.cursor.load(Relaxed);
+        loop {
+            let (at, next, wrapped) = if cur + bytes > RING_BYTES {
+                (0, bytes, true)
+            } else {
+                (cur, cur + bytes, false)
+            };
+            match self.cursor.compare_exchange_weak(
+                cur,
+                next,
+                std::sync::atomic::Ordering::AcqRel,
+                Relaxed,
+            ) {
+                Ok(_) => return Some((at, wrapped)),
+                Err(actual) => cur = actual,
+            }
         }
-        let at = *cur;
-        *cur += bytes;
-        Some((at, wrapped))
     }
 }
 
@@ -279,6 +288,12 @@ pub struct Replay<'p> {
     writers: Vec<u64>,
     /// Whether the last title memory barrier made writes visible to a compute storage read.
     covered: bool,
+    /// Cached `VICTORY_CLAMP_PRE` scoped toggle for this stream recording.
+    scope_enabled: bool,
+    /// Cached device clamp resources for this stream recording (avoids locking `RES` per batch).
+    cached_res: Option<(u64, Option<Arc<Resources>>)>,
+    /// Per-stream buffer device address cache (buffers stay live for the recording).
+    addr_cache: std::collections::HashMap<vk::Buffer, u64>,
     /// The stages with work no recorded title barrier ordered before a compute read yet
     /// (`VICTORY_CLAMP_PRE=scoped`, [`super::scope`]) and the commands already noted into it.
     since: super::scope::Since,
@@ -291,31 +306,38 @@ impl<'p> Replay<'p> {
         super::log::SKIPPED_NULL.fetch_add(u64::from(plan.skipped_null), Relaxed);
         Replay {
             plan,
-            bases: vec![None; plan.batches.len()],
+            bases: if plan.batches.is_empty() { Vec::new() } else { vec![None; plan.batches.len()] },
             ring: vk::Buffer::null(),
             writers: Vec::new(),
             covered: false,
+            scope_enabled: super::scope::enabled(),
+            cached_res: None,
+            addr_cache: std::collections::HashMap::new(),
             since: super::scope::Since::new(),
             noted: 0,
         }
     }
 
     /// Notes the commands before `upto` as work (once each), for the scoped drain.
+    #[inline]
     pub fn note_work_upto(&mut self, commands: &[Command], upto: usize) {
-        if !super::scope::enabled() {
+        if !self.scope_enabled || self.plan.batches.is_empty() {
             return;
         }
-        while self.noted < upto.min(commands.len()) {
-            if crate::bisect::enabled(&commands[self.noted], self.noted) {
-                self.since.work(&commands[self.noted]);
+        let end = upto.min(commands.len());
+        while self.noted < end {
+            let cmd = &commands[self.noted];
+            if crate::bisect::enabled(cmd, self.noted) {
+                self.since.work(cmd);
             }
             self.noted += 1;
         }
     }
 
     /// Notes barriers as recorded (after elision and narrowing), for the scoped drain.
+    #[inline]
     pub fn note_recorded(&mut self, barriers: &[Barrier]) {
-        if super::scope::enabled() && crate::bisect::barriers_enabled() {
+        if self.scope_enabled && !self.plan.batches.is_empty() && crate::bisect::barriers_enabled() {
             barriers.iter().for_each(|b| self.since.barrier(b));
         }
     }
@@ -334,15 +356,15 @@ impl<'p> Replay<'p> {
     /// leans on it for the clamp's own read of the records, which only a barrier whose consumer
     /// side includes a compute shader storage read provides ([`super::covers_clamp_read`]).
     pub fn note_barriers(&mut self, barriers: &[Barrier]) {
-        let memory = |b: &&Barrier| !matches!(b, Barrier::Image { .. });
         if barriers.iter().any(super::covers_clamp_read) {
             self.covered = true;
-        } else if barriers.iter().filter(memory).next().is_some() {
+        } else if barriers.iter().any(|b| !matches!(b, Barrier::Image { .. })) {
             self.covered = false;
         }
     }
 
     /// Whether the plan has a batch in front of command `index`.
+    #[inline]
     pub fn starts_batch(&self, index: usize) -> bool {
         self.plan.batch_at(index).is_some()
     }
@@ -367,7 +389,16 @@ impl<'p> Replay<'p> {
             return false;
         }
         let device = commands.backend_device();
-        let Some(res) = resources(device) else {
+        let dev_raw = device.device().handle().as_raw();
+        let res = match &self.cached_res {
+            Some((cached_dev, res)) if *cached_dev == dev_raw => res.as_ref(),
+            _ => {
+                let loaded = resources(device);
+                self.cached_res = Some((dev_raw, loaded));
+                self.cached_res.as_ref().and_then(|(_, r)| r.as_ref())
+            }
+        };
+        let Some(res) = res else {
             SKIPPED.fetch_add(1, Relaxed);
             return false;
         };
@@ -383,7 +414,18 @@ impl<'p> Replay<'p> {
             return false;
         };
         self.ring = ring_buffer;
-        record(commands, device, &res, batch, (base, wrapped), &self.writers, (dirty, self.covered), &self.since);
+        record(
+            commands,
+            device,
+            res,
+            batch,
+            (base, wrapped),
+            &self.writers,
+            (dirty, self.covered),
+            self.scope_enabled,
+            &self.since,
+            &mut self.addr_cache,
+        );
         self.bases[b] = Some(base);
         true
     }
@@ -467,6 +509,7 @@ pub(crate) fn address(device: &Device, buffer: vk::Buffer) -> u64 {
     unsafe { device.device().get_buffer_device_address(&info) }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record(
     commands: &CommandBuffer<'_>,
     device: &Device,
@@ -475,7 +518,9 @@ fn record(
     (base, wrapped): (u64, bool),
     writers: &[u64],
     (dirty, covered): (WorkStages, bool),
+    scope_enabled: bool,
     since: &super::scope::Since,
+    addr_cache: &mut std::collections::HashMap<vk::Buffer, u64>,
 ) {
     use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
     let (limits, plain) = match batch.kind {
@@ -485,7 +530,12 @@ fn record(
         Kind::Draw => (res.dispatch, res.draw_pipeline.unwrap_or(res.pipeline)),
     };
     let (layout, pipeline) = res.table.unwrap_or((res.layout, plain));
-    let mut addr = Addresses::new(|buffer| address(device, buffer));
+    let mut addr = Addresses::new(|buffer| {
+        if buffer == vk::Buffer::null() {
+            return 0;
+        }
+        *addr_cache.entry(buffer).or_insert_with(|| address(device, buffer))
+    });
     let slot = res.slot.fetch_add(1, Relaxed) as usize % SLOTS;
     // The slot may be reused: remember what it already holds.
     let mut seen = [0u32; 4];
@@ -508,7 +558,7 @@ fn record(
     let stats_addr = res.stats.address().unwrap_or(0) + slot as u64 * SLOT_BYTES;
     // Everything before (the culling kernels that wrote the records, the
     // draws that read the ring's last contents) is ordered before the clamp.
-    let pre = if super::scope::enabled() {
+    let pre = if scope_enabled {
         since.barrier_for_batch(wrapped)
     } else {
         pre_barrier(super::barriers(), wrapped, dirty, covered)

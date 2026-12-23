@@ -522,8 +522,8 @@ impl Recorder {
         } else {
             streams
         };
-        let sanitized: Vec<std::borrow::Cow<'_, Stream>>;
-        let active_streams: Vec<&Stream> = if is_compute {
+        let sanitized: smallvec::SmallVec<[std::borrow::Cow<'_, Stream>; 4]>;
+        let active_streams: smallvec::SmallVec<[&Stream; 8]> = if is_compute {
             sanitized = base_streams
                 .iter()
                 .map(sanitize_stream_for_compute)
@@ -553,8 +553,10 @@ impl Recorder {
         let base = range.start;
         // `VICTORY_BREADCRUMBS`: each list's marker slot, armed for this value (the slot wait
         // above made the GPU done with them).
-        let writers: Vec<Option<victory_vulkan::breadcrumbs::Writer>> =
-            (0..n).map(|i| self.crumbs.as_ref().and_then(|c| c.arm(base + i, value))).collect();
+        let writers: Vec<Option<victory_vulkan::breadcrumbs::Writer>> = match self.crumbs.as_ref() {
+            Some(c) => (0..n).map(|i| c.arm(base + i, value)).collect(),
+            None => Vec::new(),
+        };
         if should_parallel_record_refs(&active_streams) {
             struct RecordTask<'a> {
                 stream: &'a victory_vulkan::stream::Stream,
@@ -652,9 +654,10 @@ impl Recorder {
         let sparse_wait = victory_vulkan::sparse_window::flush_for_submit(self.ring.device());
         laps.sub(exec_phase::Phase::Sparse);
         drop(step);
-        let all_waits_buf;
+        let mut all_waits_buf = smallvec::SmallVec::<[Sem; 2]>::new();
         let all_waits = if let Some((sem, s_val)) = sparse_wait {
-            all_waits_buf = [waits, &[Sem::timeline(sem, s_val)]].concat();
+            all_waits_buf.extend_from_slice(waits);
+            all_waits_buf.push(Sem::timeline(sem, s_val));
             &all_waits_buf[..]
         } else {
             waits

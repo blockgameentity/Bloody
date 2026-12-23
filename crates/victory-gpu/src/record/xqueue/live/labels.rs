@@ -21,23 +21,44 @@ use crate::list::{label_fence, label_value};
 /// `VICTORY_LABEL_JOIN` (default on, `=0` = the old CPU-poll release; the older `VICTORY_LABEL_POINTS=0`
 /// does the same): label writes record the point of the submission that carried them, and waits on a
 /// label join it instead of following everything the other lane issued.
+#[inline]
 pub fn label_join_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let flag = |name: &str| std::env::var(name).ok().map(|v| !matches!(v.trim(), "0" | "off" | "false"));
-        let on = flag("VICTORY_LABEL_JOIN").or_else(|| flag("VICTORY_LABEL_POINTS")).unwrap_or(true);
-        if !on {
-            tracing::info!("VICTORY_LABEL_JOIN=0: a hold on a label ends by the CPU (issue of the writer or the poll), with no GPU wait on the writer");
-        }
-        on
-    })
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_label_join_on(&ON),
+    }
+}
+
+#[cold]
+fn init_label_join_on(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let flag = |name: &str| std::env::var(name).ok().map(|v| !matches!(v.trim(), "0" | "off" | "false"));
+    let on = flag("VICTORY_LABEL_JOIN").or_else(|| flag("VICTORY_LABEL_POINTS")).unwrap_or(true);
+    if !on {
+        tracing::info!("VICTORY_LABEL_JOIN=0: a hold on a label ends by the CPU (issue of the writer or the poll), with no GPU wait on the writer");
+    }
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }
 
 /// `VICTORY_LABEL_JOIN_WAIT` (default on, `=0` off): a label wait whose writer ran on the waiter's own
 /// lane carries a GPU timeline wait on the writer's value too.
+#[inline]
 pub fn label_wait_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("VICTORY_LABEL_JOIN_WAIT").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_label_wait_on(&ON),
+    }
+}
+
+#[cold]
+fn init_label_wait_on(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var("VICTORY_LABEL_JOIN_WAIT").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }
 
 pub(super) static LABEL_WRITES: AtomicU64 = AtomicU64::new(0);

@@ -637,9 +637,32 @@ impl Command {
 
 /// Whether O11 adjacent-barrier coalescing is on (default on;
 /// `VICTORY_BARRIER_COALESCE=0` opts out).
+#[inline]
 fn barrier_coalesce_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_BARRIER_COALESCE").is_some_and(|v| v == "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_barrier_coalesce(&ON),
+    }
+}
+
+#[cold]
+fn init_barrier_coalesce(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_BARRIER_COALESCE").is_some_and(|v| v == "0");
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
+}
+
+#[cold]
+fn init_draw_limit(slot: &std::sync::atomic::AtomicUsize) -> usize {
+    let lim = std::env::var("VICTORY_DRAW_LIMIT")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v < usize::MAX - 1)
+        .unwrap_or(usize::MAX);
+    slot.store(lim, std::sync::atomic::Ordering::Relaxed);
+    lim
 }
 
 /// Returns `true` when `next` can be merged into a preceding `Command::Barrier`
@@ -809,12 +832,13 @@ impl Stream {
         let mut last_cbind: Option<&Command> = None;
         let mut last_cpush: Vec<&Command> = Vec::new();
         let draw_limit: Option<usize> = {
-            static LIMIT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-            *LIMIT.get_or_init(|| {
-                std::env::var("VICTORY_DRAW_LIMIT")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-            })
+            static LIMIT: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(usize::MAX - 1);
+            let raw = match LIMIT.load(std::sync::atomic::Ordering::Relaxed) {
+                v if v == usize::MAX - 1 => init_draw_limit(&LIMIT),
+                v => v,
+            };
+            (raw != usize::MAX).then_some(raw)
         };
         let mut draws_in_pass: usize = 0;
         let mut stencil_reference = 0u32;
@@ -824,6 +848,7 @@ impl Stream {
         let mut skipped_clears: Vec<usize> = Vec::new();
         let mut early_clamps: Vec<usize> = Vec::new();
         let mut skip_cursor: usize = 0;
+        let mut last_cond: Option<Option<usize>> = None;
         let coalesce = barrier_coalesce_enabled();
         let reopen_dispatch = dispatch_reopen_enabled();
         let mut desc_state = crate::descriptor::bound::CommandBindState::default();
@@ -831,7 +856,7 @@ impl Stream {
         // `VICTORY_BARRIER_RANGES`: title barriers between dispatches whose buffer ranges do not conflict.
         // Planned first: the elision below then sees the stream without them.
         let ranged = crate::barrier_ranges::plan_for(&self.commands, crate::bisect::enabled);
-        // `VICTORY_BARRIER_ELIDE=1`: title barriers an earlier or later one already provides.
+        // `VICTORY_BARRIER_ELIDE`: title barriers an earlier or later one already provides.
         let elide = crate::frame_graph::elide::enabled().then(|| {
             crate::frame_graph::elide::plan_with_clamp(
                 &self.commands,
@@ -957,7 +982,7 @@ impl Stream {
                 flush_copies(commands, &mut run, &mut pending, &mut dirty);
             }
             if let Command::Barrier(barriers) = command {
-                use crate::title_barrier::{kept, narrowed};
+                use crate::title_barrier::{kept, narrowed_cow};
                 let Some(barriers) = kept(command_index, barriers, ranged.as_ref(), elide.as_ref()) else {
                     continue;
                 };
@@ -976,14 +1001,25 @@ impl Stream {
                         continue;
                     }
                 }
-                let narrowed = narrowed(&self.commands, command_index, &barriers, &mut dirty, &mut clamp);
-                pending.push(commands, narrowed, coalesce);
+                let narrowed = narrowed_cow(
+                    &barriers,
+                    &mut dirty,
+                    || {
+                        last_cond
+                            .get_or_insert_with(|| crate::stream_opt::last_conditional_index(&self.commands))
+                            .is_some_and(|last| last > command_index)
+                    },
+                    &mut clamp,
+                );
+                pending.push_slice(commands, &narrowed, coalesce);
                 continue;
             }
             // GPU-side clamp of indirect group counts (`indirect_clamp`): the
             // batch runs outside a pass, so one that is open is closed first
             // (the layout trace closes it at the same command).
-            if clamp.starts_batch(command_index) && !early_clamps.contains(&command_index) {
+            if clamp.starts_batch(command_index)
+                && (early_clamps.is_empty() || !early_clamps.contains(&command_index))
+            {
                 if commands.pass_is_open() && last_begin.is_some() {
                     commands.end_rendering();
                     // In front of a `BeginTarget` (`indirect_clamp::hoist`) that pass ends anyway.
@@ -1065,15 +1101,26 @@ impl Stream {
                     crate::title_barrier::before_draws_with_clamp(&self.commands, command_index, |i| clamp.starts_batch(i));
                 let mut front = Vec::new();
                 for &index in &early {
-                    use crate::title_barrier::{kept, narrowed};
+                    use crate::title_barrier::{kept, narrowed_cow};
                     let Command::Barrier(barriers) = &self.commands[index] else { continue };
                     if let Some(barriers) = kept(index, barriers, ranged.as_ref(), elide.as_ref()) {
                         clamp.note_barriers(&barriers);
-                        let narrowed = narrowed(&self.commands, index, &barriers, &mut dirty, &mut clamp);
+                        let narrowed = narrowed_cow(
+                            &barriers,
+                            &mut dirty,
+                            || {
+                                last_cond
+                                    .get_or_insert_with(|| crate::stream_opt::last_conditional_index(&self.commands))
+                                    .is_some_and(|last| last > index)
+                            },
+                            &mut clamp,
+                        );
                         if front.is_empty() {
                             front.push(crate::title_barrier::empty_close_order(command));
                         }
-                        crate::stream_opt::coalesce_barriers(&mut front, narrowed);
+                        for &b in narrowed.iter() {
+                            crate::stream_opt::coalesce_one(&mut front, b);
+                        }
                     }
                 }
                 if let Some(batch_idx) = early_clamp {

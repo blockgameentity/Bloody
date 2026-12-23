@@ -87,13 +87,41 @@ impl PendingBarriers {
         });
     }
 
+    /// Pushes `next` slice into the pending batch without requiring an owned `Vec`.
+    pub fn push_slice(&mut self, commands: &CommandBuffer<'_>, next: &[Barrier], enabled: bool) {
+        if next.is_empty() {
+            return;
+        }
+        if !enabled {
+            self.flush(commands);
+            if crate::bisect::barriers_enabled() {
+                commands.barrier(next);
+            }
+            return;
+        }
+        self.push_slice_with_flusher(next, |batch| {
+            if crate::bisect::barriers_enabled() {
+                commands.barrier(batch);
+            }
+        });
+    }
+
     /// Pure core of [`Self::push`], testable without a Vulkan device.
     pub(crate) fn push_with_flusher(
         &mut self,
         next: Vec<Barrier>,
+        on_flush: impl FnMut(&[Barrier]),
+    ) {
+        self.push_slice_with_flusher(&next, on_flush);
+    }
+
+    /// Pure slice-based core of [`Self::push_slice`], testable without a Vulkan device.
+    pub(crate) fn push_slice_with_flusher(
+        &mut self,
+        next: &[Barrier],
         mut on_flush: impl FnMut(&[Barrier]),
     ) {
-        for b in next {
+        for &b in next {
             if let Barrier::Image {
                 image,
                 aspect,

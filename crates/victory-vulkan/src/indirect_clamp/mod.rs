@@ -95,9 +95,21 @@ pub const MAX_RECORDS: u32 = 1 << 22;
 const MERGE_GAP: u64 = 0;
 
 /// Whether the clamp is on (`VICTORY_INDIRECT_CLAMP=0` turns it off).
+#[inline]
 pub fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_CLAMP").is_none_or(|v| v != "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_enabled(&ON),
+    }
+}
+
+#[cold]
+fn init_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_INDIRECT_CLAMP").is_none_or(|v| v != "0");
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 /// How the clamp orders itself against the title's own work (`VICTORY_DISPATCH_BARRIERS`).
@@ -135,9 +147,29 @@ pub enum Barriers {
 /// some dispatch inside a span feeds a later one; `precise` ends a span exactly there (a write set that
 /// overlaps the later record, or an unresolved write set) and is `exact` for a dispatch without a hint.
 /// `=all` restores the old drain.
+#[inline]
 pub fn barriers() -> Barriers {
-    static MODE: std::sync::OnceLock<Barriers> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| parse_barriers(std::env::var("VICTORY_DISPATCH_BARRIERS").ok().as_deref()))
+    static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Barriers::All,
+        2 => Barriers::Title,
+        3 => Barriers::Exact,
+        4 => Barriers::Precise,
+        _ => init_barriers(&MODE),
+    }
+}
+
+#[cold]
+fn init_barriers(slot: &std::sync::atomic::AtomicU8) -> Barriers {
+    let mode = parse_barriers(std::env::var("VICTORY_DISPATCH_BARRIERS").ok().as_deref());
+    let code = match mode {
+        Barriers::All => 1,
+        Barriers::Title => 2,
+        Barriers::Exact => 3,
+        Barriers::Precise => 4,
+    };
+    slot.store(code, std::sync::atomic::Ordering::Relaxed);
+    mode
 }
 
 /// [`barriers`] of one `VICTORY_DISPATCH_BARRIERS` value (`None` = unset).
@@ -151,9 +183,21 @@ pub(crate) fn parse_barriers(value: Option<&str>) -> Barriers {
 }
 
 /// Whether vertex draws are clamped too (`VICTORY_INDIRECT_CLAMP_DRAWS=0` leaves them out).
+#[inline]
 pub fn draws_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_CLAMP_DRAWS").is_none_or(|v| v != "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_draws_enabled(&ON),
+    }
+}
+
+#[cold]
+fn init_draws_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_INDIRECT_CLAMP_DRAWS").is_none_or(|v| v != "0");
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 /// What kind of record a group holds.

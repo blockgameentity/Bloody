@@ -40,9 +40,23 @@ pub(crate) struct Submission<'a> {
     pub between_us: u64,
 }
 
+#[inline]
 fn skip_empty_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("VICTORY_EMPTY_SUBMIT_SKIP").is_ok_and(|v| v.trim() == "0"))
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_skip_empty(&ON),
+    }
+}
+
+#[cold]
+fn init_skip_empty(slot: &std::sync::atomic::AtomicU8) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let on = !std::env::var("VICTORY_EMPTY_SUBMIT_SKIP").is_ok_and(|v| v.trim() == "0");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }
 
 /// True when `stream` contains only command-buffer-local state commands and no

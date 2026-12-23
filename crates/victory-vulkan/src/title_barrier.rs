@@ -12,7 +12,6 @@
 //!   contract does not ask for and the end half does not give; hence off.
 
 use std::borrow::Cow;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use ash::vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
@@ -38,16 +37,41 @@ static BEFORE_PASS_CLAMP: AtomicU64 = AtomicU64::new(0);
 static SPLIT_DROPPED: AtomicU64 = AtomicU64::new(0);
 static GRAPHICS_FREE: AtomicU64 = AtomicU64::new(0);
 
-/// Whether a barrier in front of a pass's first draw is recorded before the pass.
+/// Whether a barrier in front of a pass's first draw is recorded before the pass
+/// (default ON; `VICTORY_BARRIER_EARLY=0|off|false` opts out).
+#[inline]
 pub fn early_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BARRIER_EARLY").is_some_and(|v| v == "1"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_early(&ON),
+    }
 }
 
-/// Whether split begin halves are left out.
+#[cold]
+fn init_early(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var("VICTORY_BARRIER_EARLY").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+/// Whether split begin halves are left out (`VICTORY_SPLIT_BEGIN_DROP=1`, default off).
+#[inline]
 pub fn split_begin_drop() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SPLIT_BEGIN_DROP").is_some_and(|v| v == "1"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_split_begin_drop(&ON),
+    }
+}
+
+#[cold]
+fn init_split_begin_drop(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_SPLIT_BEGIN_DROP").is_some_and(|v| v == "1");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }
 
 /// Whether the enhanced barrier `[sync_before, sync_after, access_before, access_after]` is a begin
@@ -179,9 +203,11 @@ pub(crate) fn kept<'a>(
     }
     let barriers = match elide {
         Some(plan) if !plan.dropped.is_empty() => {
-            let left = plan.filter(index, barriers);
-            crate::frame_graph::elide::note_dropped(barriers.len() - left.len());
-            Cow::Owned(left)
+            let left = plan.filter_cow(index, barriers);
+            if let Cow::Owned(ref v) = left {
+                crate::frame_graph::elide::note_dropped(barriers.len() - v.len());
+            }
+            left
         }
         _ => Cow::Borrowed(barriers),
     };
@@ -193,14 +219,15 @@ pub(crate) fn kept<'a>(
 }
 
 /// `barriers` narrowed to the work since the last barrier, noted with the clamp and the census.
-pub(crate) fn narrowed(
-    commands: &[Command],
-    index: usize,
-    barriers: &[Barrier],
+/// Borrows `barriers` directly when no generic barrier entry requires narrowing.
+pub(crate) fn narrowed_cow<'a>(
+    barriers: &'a [Barrier],
     dirty: &mut WorkStages,
+    has_conditional_after: impl FnMut() -> bool,
     clamp: &mut crate::indirect_clamp::gpu::Replay<'_>,
-) -> Vec<Barrier> {
-    let narrowed = crate::stream_opt::narrow_barriers(barriers, dirty, commands, index, false);
+) -> Cow<'a, [Barrier]> {
+    let narrowed =
+        crate::stream_opt::narrow_barriers_cow(barriers, dirty, has_conditional_after, false);
     clamp.note_recorded(&narrowed);
     barrier_census::title(if narrowed.is_empty() { Fate::Narrowed } else { Fate::Recorded });
     narrowed

@@ -46,9 +46,23 @@ static SUM_US: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static MAX_US: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static SLOW: AtomicU64 = AtomicU64::new(0);
 
+#[inline]
 fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_EXEC_PHASE").map_or(true, |v| v != "0"))
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_on(&ON),
+    }
+}
+
+#[cold]
+fn init_on(slot: &std::sync::atomic::AtomicU8) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let on = std::env::var("VICTORY_EXEC_PHASE").map_or(true, |v| v != "0");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }
 
 /// Laps of one `execute`.

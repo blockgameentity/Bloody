@@ -26,11 +26,22 @@ const POLL: Duration = Duration::from_millis(1);
 /// A hold older than this is ended without its fence (a fence moved by a path
 /// nothing tells, or a title that would deadlock on the console): the run goes
 /// on, out of order, and says so (`xqueue.resolved_by_force`).
+#[inline]
 fn hold_limit() -> Duration {
-    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    Duration::from_millis(*MS.get_or_init(|| {
-        std::env::var("VICTORY_QUEUE_HOLD_MAX_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2000)
-    }))
+    static MS: AtomicU64 = AtomicU64::new(u64::MAX);
+    let ms = MS.load(Relaxed);
+    Duration::from_millis(if ms != u64::MAX { ms } else { init_hold_limit(&MS) })
+}
+
+#[cold]
+fn init_hold_limit(slot: &AtomicU64) -> u64 {
+    let ms = std::env::var("VICTORY_QUEUE_HOLD_MAX_MS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(2000u64)
+        .min(u64::MAX - 1);
+    slot.store(ms, Relaxed);
+    ms
 }
 
 /// How long a present waits for its queue's backlog (then presents anyway).
@@ -142,6 +153,8 @@ static STATS: AtomicStats = AtomicStats::new();
 struct State<P> {
     model: Model<P>,
     since: HashMap<QueueId, Instant>,
+    space_waiters: usize,
+    drained_waiters: usize,
 }
 
 /// See the module doc. `issue` runs a ticket (and must call [`Live::issued`]);
@@ -174,7 +187,17 @@ impl<P: Send + 'static> Live<P> {
 
     pub fn new(holds: bool, issue: fn(Ticket<P>), tell: fn(FenceId, u64, Point)) -> Self {
         Live {
-            state: Mutex::new(State { model: { let mut m = Model::new(); m.set_precise(label_points_on()); m.set_label_wait(label_wait_on()); m }, since: HashMap::new() }),
+            state: Mutex::new(State {
+                model: {
+                    let mut m = Model::new();
+                    m.set_precise(label_points_on());
+                    m.set_label_wait(label_wait_on());
+                    m
+                },
+                since: HashMap::new(),
+                space_waiters: 0,
+                drained_waiters: 0,
+            }),
             wake: Condvar::new(),
             poll_wake: Condvar::new(),
             poller_started: std::sync::Once::new(),
@@ -299,12 +322,14 @@ impl<P: Send + 'static> Live<P> {
         // would lift the hold (a label it writes): wait only briefly then, and go over the cap.
         let limit = if !st.model.has_holds() { Duration::from_millis(2000) } else { Duration::from_millis(20) };
         let deadline = began + limit;
+        st.space_waiters += 1;
         while st.model.over_cap(weight, max_subs, max_weight) {
             if self.space.wait_until(st, deadline).timed_out() {
                 ASYNC_TIMEOUTS.fetch_add(1, Relaxed);
                 break;
             }
         }
+        st.space_waiters -= 1;
         ASYNC_BLOCK_US.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     }
 
@@ -312,7 +337,9 @@ impl<P: Send + 'static> Live<P> {
     pub fn issued(&'static self, queue: QueueId, lane: QueueLane, epoch: u64, waits: Point, value: Option<u64>) {
         let mut st = self.st();
         st.model.issued(queue, lane, epoch, waits, value);
-        self.space.notify_all();
+        if st.space_waiters > 0 {
+            self.space.notify_all();
+        }
         self.kick(&st);
     }
 
@@ -370,7 +397,9 @@ impl<P: Send + 'static> Live<P> {
             tracing::warn!(dropped, "xqueue: a queue was released with work held behind a wait; it never runs");
         }
         self.publish(&st);
-        self.space.notify_all();
+        if st.space_waiters > 0 {
+            self.space.notify_all();
+        }
     }
 
     pub fn forget_fence(&'static self, fence: FenceId) {
@@ -389,7 +418,9 @@ impl<P: Send + 'static> Live<P> {
                         picked_up();
                         break n;
                     }
-                    self.drained.notify_all();
+                    if st.drained_waiters > 0 {
+                        self.drained.notify_all();
+                    }
                     if !st.model.has_holds() {
                         st.since.clear();
                         self.wake.wait(&mut st);
@@ -403,7 +434,7 @@ impl<P: Send + 'static> Live<P> {
                         self.wake.wait_for(&mut st, Duration::from_millis(20));
                     } else {
                         self.wake.wait_for(&mut st, POLL);
-                        if self.poll(&mut st) {
+                        if self.poll(&mut st) && st.space_waiters > 0 {
                             self.space.notify_all();
                         }
                     }
@@ -496,36 +527,82 @@ pub fn counts() -> Vec<(&'static str, u64)> {
     .collect()
 }
 
-/// `VICTORY_SUBMIT_ASYNC=1` (off): the title's `ExecuteCommandLists` queues the submission and
-/// returns; the release worker issues it, in order, so the title's own work overlaps the slot wait
-/// instead of standing in it. Off whenever a diagnostic reads state at the call (frame capture and
-/// dump, the isolator, serial fences).
+/// `VICTORY_SUBMIT_ASYNC` (default ON; `=0|off|false` opts out): the title's `ExecuteCommandLists`
+/// queues the submission and returns; the release worker issues it, in order, so the title's own
+/// work overlaps the slot wait instead of standing in it. Off whenever a diagnostic reads state at
+/// the call (frame capture and dump, the isolator, serial fences).
+#[inline]
 pub fn async_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_SUBMIT_ASYNC").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let enabled = match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_async_on(&ON),
+    };
+    enabled
         && !crate::framecap::armed()
         && !crate::frame_dump::enabled()
         && !crate::isolator::active()
         && !crate::fence_serial::on()
 }
 
-/// `VICTORY_SUBMIT_ASYNC_PRESENT=0` keeps a present synchronous with `VICTORY_SUBMIT_ASYNC=1`: it then
+#[cold]
+fn init_async_on(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var("VICTORY_SUBMIT_ASYNC").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+/// `VICTORY_SUBMIT_ASYNC_PRESENT=0` keeps a present synchronous with `VICTORY_SUBMIT_ASYNC`: it then
 /// waits for its queue's backlog to be issued (at the GPU's pace), which puts the presenting thread back
 /// in the wait the async submit removed. Default on with the async submit.
+#[inline]
 pub fn async_present_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    async_on() && *ON.get_or_init(|| std::env::var("VICTORY_SUBMIT_ASYNC_PRESENT").map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false")))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let enabled = match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_async_present_on(&ON),
+    };
+    enabled && async_on()
+}
+
+#[cold]
+fn init_async_present_on(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var("VICTORY_SUBMIT_ASYNC_PRESENT").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }
 
 /// Caps on what the title may run ahead by: `(unissued submissions, their root-parameter slices)`.
 /// Slices are a quarter of the 65,536-slice ring by default; submissions stay under the
 /// `remap` margin for unbinds (`MARGIN / 2`).
+#[inline]
 fn async_caps() -> (u64, u64) {
-    static CAPS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
-    *CAPS.get_or_init(|| {
-        let var = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).filter(|&v| v > 0).unwrap_or(default);
-        (var("VICTORY_SUBMIT_ASYNC_MAX_SUBS", 64).min(100), var("VICTORY_SUBMIT_ASYNC_MAX_SLICES", 16384))
-    })
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    static MAX_SUBS: AtomicU64 = AtomicU64::new(64);
+    static MAX_SLICES: AtomicU64 = AtomicU64::new(16384);
+    if STATE.load(std::sync::atomic::Ordering::Acquire) != 1 {
+        return init_async_caps(&STATE, &MAX_SUBS, &MAX_SLICES);
+    }
+    (MAX_SUBS.load(Relaxed), MAX_SLICES.load(Relaxed))
+}
+
+#[cold]
+fn init_async_caps(
+    state: &std::sync::atomic::AtomicU8,
+    max_subs: &AtomicU64,
+    max_slices: &AtomicU64,
+) -> (u64, u64) {
+    let var = |name: &str, default: u64| {
+        std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).filter(|&v| v > 0).unwrap_or(default)
+    };
+    let subs = var("VICTORY_SUBMIT_ASYNC_MAX_SUBS", 64).min(100);
+    let slices = var("VICTORY_SUBMIT_ASYNC_MAX_SLICES", 16384);
+    max_subs.store(subs, Relaxed);
+    max_slices.store(slices, Relaxed);
+    state.store(1, std::sync::atomic::Ordering::Release);
+    (subs, slices)
 }
 
 /// What `submit_pending` may do with a new submission besides issuing it: the process's switches,

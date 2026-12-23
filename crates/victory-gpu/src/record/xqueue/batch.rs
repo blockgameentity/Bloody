@@ -23,27 +23,68 @@ use victory_vulkan::{
     stream::{Command, Stream},
 };
 
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
+
+#[inline]
 pub(super) fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_COALESCE").is_some_and(|v| v == "1"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    let enabled = match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_enabled(&ON),
+    };
+    enabled
         && !crate::framecap::armed()
         && !crate::frame_dump::enabled()
         && !crate::isolator::active()
+}
+
+#[cold]
+fn init_enabled(slot: &AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_SUBMIT_COALESCE").is_some_and(|v| v == "1");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }
 
 /// `VICTORY_SUBMIT_MERGE=1` (default off): see the module doc.
+#[inline]
 pub(super) fn merge_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_SUBMIT_MERGE").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    let enabled = match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_merge_enabled(&ON),
+    };
+    enabled
         && !crate::framecap::armed()
         && !crate::frame_dump::enabled()
         && !crate::isolator::active()
 }
 
+#[cold]
+fn init_merge_enabled(slot: &AtomicU8) -> bool {
+    let on = std::env::var("VICTORY_SUBMIT_MERGE").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 /// The most lists one merged submission holds (`VICTORY_SUBMIT_MERGE_MAX_LISTS`, default 24).
+#[inline]
 pub(super) fn merge_max_lists() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("VICTORY_SUBMIT_MERGE_MAX_LISTS").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(24))
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.load(Relaxed);
+    if n != 0 { n } else { init_merge_max_lists(&N) }
+}
+
+#[cold]
+fn init_merge_max_lists(slot: &AtomicUsize) -> usize {
+    let n = std::env::var("VICTORY_SUBMIT_MERGE_MAX_LISTS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(24);
+    slot.store(n, Relaxed);
+    n
 }
 
 /// Whether `next` may join the unissued submission `prev` (see the module doc).

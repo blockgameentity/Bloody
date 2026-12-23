@@ -169,6 +169,8 @@ pub struct Model<P> {
     precise: bool,
     /// `VICTORY_LABEL_JOIN_WAIT`: a joined label's point is also a GPU wait on its own lane.
     label_wait: bool,
+    /// Number of queues with `hold.is_some()` (kept in sync at every hold transition).
+    held_count: usize,
     /// What the label path did (`labels`).
     pub labels: labels::LabelStats,
 }
@@ -187,6 +189,7 @@ impl<P> Default for Model<P> {
             unissued: (0, 0),
             precise: false,
             label_wait: false,
+            held_count: 0,
             labels: Default::default(),
         }
     }
@@ -322,6 +325,7 @@ impl<P> Model<P> {
                 self.stats.holds += 1;
                 self.note_hold(fence);
                 self.queues.entry(queue).or_default().hold = Some((fence, value));
+                self.held_count += 1;
                 true
             }
         }
@@ -379,12 +383,17 @@ impl<P> Model<P> {
         if q.hold.take().is_none() {
             return false;
         }
+        self.held_count -= 1;
         self.requeue(queue);
         true
     }
 
     fn release_where(&mut self, held: impl Fn((FenceId, u64)) -> bool, point: Option<Point>) -> u64 {
+        if self.held_count == 0 {
+            return 0;
+        }
         let ids: Vec<QueueId> = self.queues.iter().filter(|(_, q)| q.hold.is_some_and(&held)).map(|(id, _)| *id).collect();
+        self.held_count -= ids.len();
         for &id in &ids {
             let q = self.queues.get_mut(&id).expect("listed queue");
             let fence = q.hold.take().map_or(0, |h| h.0);
@@ -434,6 +443,7 @@ impl<P> Model<P> {
                         self.note_hold(fence);
                         let q = self.queues.get_mut(&id).expect("ready queue");
                         q.hold = Some((fence, value));
+                        self.held_count += 1;
                         q.ready = false;
                         self.ready.pop_front();
                     }
@@ -486,14 +496,15 @@ impl<P> Model<P> {
         !self.ready.is_empty()
     }
 
-    /// Number of queues currently held (zero allocation).
+    /// Number of queues currently held (O(1), zero allocation).
     pub fn hold_count(&self) -> usize {
-        self.queues.values().filter(|q| q.hold.is_some()).count()
+        debug_assert_eq!(self.held_count, self.queues.values().filter(|q| q.hold.is_some()).count());
+        self.held_count
     }
 
-    /// Whether any queue is currently held (zero allocation).
+    /// Whether any queue is currently held (O(1), zero allocation).
     pub fn has_holds(&self) -> bool {
-        self.queues.values().any(|q| q.hold.is_some())
+        self.held_count > 0
     }
 
     /// Whether `queue` is currently held (zero allocation).
@@ -550,6 +561,9 @@ impl<P> Model<P> {
     /// Answers how many items went.
     pub fn forget_queue(&mut self, queue: QueueId) -> usize {
         let Some(q) = self.queues.remove(&queue) else { return 0 };
+        if q.hold.is_some() {
+            self.held_count -= 1;
+        }
         for item in &q.backlog {
             if let Item::Submit { epoch, .. } = item {
                 self.outstanding.remove(epoch);

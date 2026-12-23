@@ -94,14 +94,24 @@ pub(super) fn write_word(out: &mut String, command: &Command) {
 /// Walks `streams` once.
 pub(super) fn collect(streams: &[Stream]) -> Summary {
     let mut s = Summary { lists: streams.len(), ..Summary::default() };
+    let mut last_kind: (*const u8, usize) = (std::ptr::null(), 0);
+    let mut pipe_map: Option<std::collections::HashMap<u64, usize>> = None;
     for (at, stream) in streams.iter().enumerate() {
         let commands = stream.commands();
         let mut current: Option<usize> = None;
+        let mut last_pipe: (u64, usize) = (0, 0);
         for command in commands {
             let kind = command.name();
-            match s.kinds.iter_mut().find(|(k, _)| std::ptr::eq(*k, kind) || *k == kind) {
-                Some((_, n)) => *n += 1,
-                None => s.kinds.push((kind, 1)),
+            let kptr = kind.as_ptr();
+            if last_kind.0 == kptr {
+                s.kinds[last_kind.1].1 += 1;
+            } else if let Some(pos) = s.kinds.iter().position(|(k, _)| std::ptr::eq(*k, kind) || *k == kind) {
+                s.kinds[pos].1 += 1;
+                last_kind = (kptr, pos);
+            } else {
+                let pos = s.kinds.len();
+                s.kinds.push((kind, 1));
+                last_kind = (kptr, pos);
             }
             if let Command::BindPipeline { pipeline, .. } = command {
                 let raw = handles::pipeline_raw(*pipeline);
@@ -109,22 +119,42 @@ pub(super) fn collect(streams: &[Stream]) -> Summary {
                     current = None;
                     continue;
                 }
-                current = Some(match s.entries.iter().position(|e| e.raw == raw) {
-                    Some(i) => i,
-                    None => {
+                if last_pipe.0 == raw {
+                    current = Some(last_pipe.1);
+                    continue;
+                }
+                let idx = if let Some(map) = pipe_map.as_mut() {
+                    *map.entry(raw).or_insert_with(|| {
+                        let i = s.entries.len();
                         s.entries.push(Entry { raw, first_list: at, ..Entry::default() });
-                        s.entries.len() - 1
+                        i
+                    })
+                } else if let Some(i) = s.entries.iter().position(|e| e.raw == raw) {
+                    i
+                } else {
+                    let i = s.entries.len();
+                    s.entries.push(Entry { raw, first_list: at, ..Entry::default() });
+                    if s.entries.len() == 8 {
+                        let mut map = std::collections::HashMap::with_capacity(32);
+                        for (ei, e) in s.entries.iter().enumerate() {
+                            map.insert(e.raw, ei);
+                        }
+                        pipe_map = Some(map);
                     }
-                });
+                    i
+                };
+                last_pipe = (raw, idx);
+                current = Some(idx);
                 continue;
             }
             work(&mut s, current, command);
         }
     }
     // The last [`TAILS`] non-empty lists only (this runs for every submission).
+    s.tails.reserve(TAILS);
     for (at, stream) in streams.iter().enumerate().rev().filter(|(_, s)| !s.commands().is_empty()).take(TAILS) {
         let commands = stream.commands();
-        let mut tail = String::new();
+        let mut tail = String::with_capacity(64);
         for (i, c) in commands[commands.len().saturating_sub(4)..].iter().enumerate() {
             if i > 0 {
                 tail.push(' ');

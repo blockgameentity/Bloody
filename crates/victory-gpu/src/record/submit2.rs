@@ -11,7 +11,7 @@
 //! `Wait` before its `Signal`, fences, ring reuse, layouts) is
 //! [`super::xqueue`]'s.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use victory_vulkan::command::streams_are_compute_eligible;
 use victory_vulkan::stream::{Command, Stream};
@@ -21,9 +21,21 @@ pub const D3D12_COMMAND_LIST_TYPE_COMPUTE: u32 = 2;
 
 /// Whether async compute queue routing is asked for (`VICTORY_ASYNC_COMPUTE=1`;
 /// off by default until a live A/B has run clean).
+#[inline]
 pub fn async_compute_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_COMPUTE").is_some_and(|v| v == "1"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_async_compute(&ON),
+    }
+}
+
+#[cold]
+fn init_async_compute(slot: &AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_ASYNC_COMPUTE").is_some_and(|v| v == "1");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }
 
 /// Which Vulkan submission lane executes a D3D12 submission.

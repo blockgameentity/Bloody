@@ -13,7 +13,21 @@
 //!   (`VICTORY_COPY_MEMORY` is off by default): the scan can find nothing then.
 
 /// Whether the issue path does the above.
+#[inline]
 pub(super) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("VICTORY_ISSUE_UNLOCKED").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")))
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_on(&ON),
+    }
+}
+
+#[cold]
+fn init_on(slot: &std::sync::atomic::AtomicU8) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let on = !std::env::var("VICTORY_ISSUE_UNLOCKED").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }

@@ -32,9 +32,21 @@ pub(crate) const TABLE_PUSH_BYTES: u32 = (HEADER + SLOTS * 16) as u32;
 const MAX_GROUPS: u32 = 65_535;
 
 /// Whether the table form is on (`VICTORY_CLAMP_TABLE=0` turns it off).
+#[inline]
 pub(crate) fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_TABLE").is_none_or(|v| v != "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_enabled(&ON),
+    }
+}
+
+#[cold]
+fn init_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_CLAMP_TABLE").is_none_or(|v| v != "0");
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 /// Buffer device addresses, asking the driver once per run of one buffer (a batch's ranges are

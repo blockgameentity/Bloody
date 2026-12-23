@@ -103,12 +103,16 @@ impl<P> Model<P> {
     /// Ends the holds `fence >= value` meets on the CPU, each with the point its own wanted value
     /// resolves to (a recorded write, else the fence's floor).
     pub(super) fn release_resolved(&mut self, fence: usize, value: u64) -> u64 {
+        if self.held_count == 0 {
+            return 0;
+        }
         let ids: Vec<(QueueId, Point)> = self
             .queues
             .iter()
             .filter_map(|(id, q)| q.hold.filter(|h| h.0 == fence && h.1 <= value).map(|h| (*id, h)))
             .map(|(id, h)| (id, self.resolve(h.0, h.1).unwrap_or([0, 0])))
             .collect();
+        self.held_count -= ids.len();
         for &(id, p) in &ids {
             let q = self.queues.get_mut(&id).expect("listed queue");
             q.hold = None;
