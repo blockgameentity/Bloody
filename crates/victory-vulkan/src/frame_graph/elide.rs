@@ -49,6 +49,27 @@ fn init_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
 }
 
 static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SAME_LAYOUT_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether same-layout `Barrier::Image` entries covered by a kept global barrier
+/// are elided (default ON; `VICTORY_BARRIER_ELIDE_SAME_LAYOUT=0|off|false` opts out).
+#[inline]
+pub fn same_layout_enabled() -> bool {
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_same_layout_enabled(&ON),
+    }
+}
+
+#[cold]
+fn init_same_layout_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var("VICTORY_BARRIER_ELIDE_SAME_LAYOUT")
+        .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
+}
 
 /// Counts barrier entries the recorder left out; the first one is logged.
 pub fn note_dropped(n: usize) {
@@ -64,6 +85,11 @@ pub fn note_dropped(n: usize) {
 /// Barrier entries left out so far in this process.
 pub fn dropped_total() -> u64 {
     DROPPED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Same-layout image barrier entries planned for elision so far in this process.
+pub fn same_layout_elided_total() -> u64 {
+    SAME_LAYOUT_DROPPED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Which barrier entries of a stream to leave out.
@@ -129,6 +155,16 @@ pub(super) enum Event {
         entry: usize,
         scope: Option<Scope>,
         exec: Option<(S, S)>,
+        must_keep: bool,
+    },
+    /// A same-layout `Barrier::Image` entry whose memory and global execution
+    /// dependencies are both modelled. May be dropped when covered by a kept
+    /// global barrier, never relied on to cover another barrier.
+    SameLayoutImage {
+        command: usize,
+        entry: usize,
+        scope: Scope,
+        exec: (S, S),
         must_keep: bool,
     },
     /// Something whose effect on ordering is not modelled: nothing is relied on across it.
@@ -278,8 +314,13 @@ pub(super) fn events_with_clamp(
         let needs_pass_anchor = closing_pass
             && (!window_enabled()
                 || crate::title_barrier::has_draw_after_in_pass(commands, index, &enabled, &starts_batch));
+        let elide_same_layout = same_layout_enabled();
         let has_anchor = barriers.iter().any(|b| match *b {
-            Barrier::Image { .. } => true,
+            Barrier::Image { from, to, src, dst, src_access, dst_access, .. } => {
+                !elide_same_layout
+                    || from != to
+                    || Scope::new(src, dst, src_access, dst_access).is_none()
+            }
             Barrier::Memory { .. } => true,
             b if crate::stream_opt::is_generic_memory_barrier(&b) => true,
             Barrier::MemoryScoped { src_stage, dst_stage, src_access, dst_access } => {
@@ -289,7 +330,23 @@ pub(super) fn events_with_clamp(
         let mut pinned_one = !needs_pass_anchor || has_anchor;
         for (entry, b) in barriers.iter().enumerate() {
             match *b {
-                Barrier::Image { src, dst, .. } => out.push(image_dep(src, dst)),
+                Barrier::Image { from, to, src, dst, src_access, dst_access, .. } => {
+                    if elide_same_layout
+                        && from == to
+                        && let Some(scope) = Scope::new(src, dst, src_access, dst_access)
+                    {
+                        let exec = (logically_earlier(scope.src_stage), logically_later(scope.dst_stage));
+                        let must_keep = if !pinned_one {
+                            pinned_one = true;
+                            true
+                        } else {
+                            false
+                        };
+                        out.push(Event::SameLayoutImage { command: index, entry, scope, exec, must_keep });
+                    } else {
+                        out.push(image_dep(src, dst));
+                    }
+                }
                 Barrier::Memory { .. } => out.push(Event::Forget),
                 b if crate::stream_opt::is_generic_memory_barrier(&b) => out.push(Event::Forget),
                 Barrier::MemoryScoped { src_stage, dst_stage, src_access, dst_access } => {
@@ -396,6 +453,24 @@ pub fn plan_with_clamp(
                     prev.clear();
                 }
             }
+            Event::SameLayoutImage { scope, exec: (src_exec, dst_exec), must_keep, .. } => {
+                let cover = (!must_keep)
+                    .then(|| {
+                        prev.iter()
+                            .rev()
+                            .find(|(_, p, since)| p.covers(&scope) && !since.intersects(src_exec))
+                            .map(|&(k, _, _)| k)
+                    })
+                    .flatten();
+                if let Some(k) = cover {
+                    flags[i] |= DROPPED;
+                    flags[k] |= RELIED;
+                } else {
+                    for (_, _, since) in &mut prev {
+                        *since |= dst_exec;
+                    }
+                }
+            }
         }
     }
     // Covered after, from the end: recent kept global barriers and the stages worked
@@ -444,14 +519,46 @@ pub fn plan_with_clamp(
                     next.clear();
                 }
             }
+            Event::SameLayoutImage { scope, exec: (src_exec, dst_exec), must_keep, .. } => {
+                if flags[i] & DROPPED != 0 {
+                    drop_count += 1;
+                    continue;
+                }
+                let covered = !must_keep
+                    && next
+                        .iter()
+                        .rev()
+                        .any(|(n, until)| n.covers(&scope) && !until.intersects(dst_exec));
+                if covered {
+                    flags[i] |= DROPPED;
+                    plan.by_later += 1;
+                    drop_count += 1;
+                } else {
+                    for (_, until) in &mut next {
+                        *until |= src_exec;
+                    }
+                }
+            }
         }
     }
     if drop_count > 0 {
         plan.dropped = Vec::with_capacity(drop_count);
+        let mut same_layout_elided = 0u64;
         for (e, &f) in ev.iter().zip(&flags) {
-            if let (true, Event::Global { command, entry, .. }) = (f & DROPPED != 0, e) {
-                plan.dropped.push((*command, *entry));
+            if f & DROPPED == 0 {
+                continue;
             }
+            match e {
+                Event::Global { command, entry, .. } => plan.dropped.push((*command, *entry)),
+                Event::SameLayoutImage { command, entry, .. } => {
+                    plan.dropped.push((*command, *entry));
+                    same_layout_elided += 1;
+                }
+                _ => {}
+            }
+        }
+        if same_layout_elided > 0 {
+            SAME_LAYOUT_DROPPED.fetch_add(same_layout_elided, std::sync::atomic::Ordering::Relaxed);
         }
         debug_assert!(plan.dropped.windows(2).all(|w| w[0] <= w[1]));
     }

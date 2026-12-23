@@ -311,7 +311,7 @@ fn narrow_dst_uses_covering_barrier_without_widening_it() {
         narrowed,
         Some(Barrier::MemoryScoped {
             src_stage: S::COMPUTE_SHADER,
-            dst_stage: S::COMPUTE_SHADER,
+            dst_stage: S::COMPUTE_SHADER | S::DRAW_INDIRECT,
             src_access: A::SHADER_STORAGE_WRITE,
             dst_access: A::SHADER_SAMPLED_READ | A::SHADER_STORAGE_READ,
         }),
@@ -629,5 +629,380 @@ fn hb_elide_window_loses_no_orderings() {
             "case {case}: elide lost orderings {dropped:?} (len {})",
             commands.len()
         );
+    }
+}
+
+#[test]
+fn image_barrier_does_not_poison_domain_state_with_other() {
+    let compute_ws = crate::stream_opt::WorkStages::COMPUTE.union(crate::stream_opt::WorkStages::INDIRECT);
+    let mut domains = DomainState::EMPTY;
+    domains.note_command(&Command::Dispatch { x: 1, y: 1, z: 1 });
+    assert_eq!(domains.to_work_stages(), compute_ws);
+
+    // A modelled image barrier must NOT set DomainState::OTHER.
+    let img = img_barrier(
+        ATTACHMENT + 50,
+        vk::ImageLayout::GENERAL,
+        vk::ImageLayout::GENERAL,
+        S::COMPUTE_SHADER,
+        S::ALL_TRANSFER,
+    );
+    domains.note_barrier_with(&img, false, true);
+    assert_eq!(
+        domains.to_work_stages(),
+        compute_ws,
+        "image barrier must not inflate generic barrier dirty work or poison with OTHER"
+    );
+    // Subsequent partial MemoryScoped naming ALL_SHADING narrows to COMPUTE.
+    let all_shading = Barrier::MemoryScoped {
+        src_stage: S::ALL_GRAPHICS | S::COMPUTE_SHADER,
+        dst_stage: S::FRAGMENT_SHADER,
+        src_access: A::SHADER_STORAGE_WRITE,
+        dst_access: A::SHADER_SAMPLED_READ,
+    };
+    assert_opt_barrier_eq(
+        narrow_src(all_shading, domains, false, true),
+        Some(Barrier::MemoryScoped {
+            src_stage: S::COMPUTE_SHADER | S::DRAW_INDIRECT,
+            dst_stage: S::FRAGMENT_SHADER,
+            src_access: A::SHADER_STORAGE_WRITE,
+            dst_access: A::SHADER_SAMPLED_READ,
+        }),
+    );
+    // Meanwhile TRANSFER (from the image barrier's dst) is kept in `chain` for partial barriers!
+    let chain_vis = Barrier::MemoryScoped {
+        src_stage: S::ALL_TRANSFER,
+        dst_stage: S::FRAGMENT_SHADER,
+        src_access: A::MEMORY_WRITE,
+        dst_access: A::SHADER_SAMPLED_READ,
+    };
+    assert!(
+        narrow_src(chain_vis, domains, false, true).is_some(),
+        "chain dst from modelled image barrier must remain active for partial visibility barrier"
+    );
+
+    // Unmodelled / ALL_COMMANDS / RT image barriers conservatively fall back to ALL.
+    for bad in [S::TOP_OF_PIPE, S::ALL_COMMANDS, S::RAY_TRACING_SHADER_KHR] {
+        let mut d = DomainState::EMPTY;
+        d.note_command(&Command::Dispatch { x: 1, y: 1, z: 1 });
+        let b = img_barrier(ATTACHMENT + 50, vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL, bad, S::FRAGMENT_SHADER);
+        d.note_barrier_with(&b, false, true);
+        assert_eq!(d, DomainState::ALL, "stage {bad:?} must fall back to DomainState::ALL");
+    }
+}
+
+#[test]
+fn partial_barrier_separates_dirty_from_chain_and_clears_when_dirty_empties() {
+    let compute_ws = crate::stream_opt::WorkStages::COMPUTE.union(crate::stream_opt::WorkStages::INDIRECT);
+    let mut domains = DomainState::EMPTY;
+    domains.note_command(&Command::Dispatch { x: 1, y: 1, z: 1 });
+    // Clamp post-barrier: COMPUTE_SHADER -> DRAW_INDIRECT.
+    let post = Barrier::MemoryScoped {
+        src_stage: S::COMPUTE_SHADER,
+        dst_stage: S::DRAW_INDIRECT,
+        src_access: A::SHADER_STORAGE_WRITE,
+        dst_access: A::INDIRECT_COMMAND_READ,
+    };
+    domains.note_barrier(&post, false);
+    // Generic Memory barrier narrowing sees only executed COMPUTE|INDIRECT work, NOT GRAPHICS!
+    assert_eq!(domains.to_work_stages(), compute_ws);
+    // Partial visibility barrier naming ALL_GRAPHICS still sees chain from DRAW_INDIRECT.
+    let gfx_vis = Barrier::MemoryScoped {
+        src_stage: S::ALL_GRAPHICS,
+        dst_stage: S::ALL_TRANSFER,
+        src_access: A::MEMORY_WRITE,
+        dst_access: A::TRANSFER_READ,
+    };
+    assert!(narrow_src(gfx_vis, domains, false, true).is_some());
+    // Full flush of COMPUTE empties dirty, which also clears chain.
+    let flush = Barrier::MemoryScoped {
+        src_stage: S::COMPUTE_SHADER | S::DRAW_INDIRECT,
+        dst_stage: S::ALL_GRAPHICS | S::COMPUTE_SHADER | S::ALL_TRANSFER | S::DRAW_INDIRECT,
+        src_access: A::SHADER_STORAGE_WRITE,
+        dst_access: A::MEMORY_READ | A::MEMORY_WRITE,
+    };
+    domains.note_barrier(&flush, false);
+    assert_eq!(domains, DomainState::EMPTY);
+}
+
+#[test]
+fn covering_dst_stages_skips_state_and_non_chaining_image_and_allows_total_drop() {
+    let b = Barrier::MemoryScoped {
+        src_stage: S::COMPUTE_SHADER,
+        dst_stage: S::ALL_TRANSFER,
+        src_access: A::SHADER_STORAGE_WRITE,
+        dst_access: A::TRANSFER_READ,
+    };
+    let k = Barrier::MemoryScoped {
+        src_stage: S::COMPUTE_SHADER,
+        dst_stage: S::ALL_GRAPHICS | S::COMPUTE_SHADER | S::ALL_TRANSFER,
+        src_access: A::SHADER_STORAGE_WRITE,
+        dst_access: A::MEMORY_READ | A::MEMORY_WRITE,
+    };
+    // 80 pure state commands between b and k must not exceed MAX_DST_LOOKAHEAD.
+    let mut cmds = vec![Command::Dispatch { x: 1, y: 1, z: 1 }, Command::Barrier(vec![b])];
+    cmds.extend((0..80).map(|i| Command::SetStencilReference(i % 4)));
+    cmds.push(Command::Barrier(vec![k]));
+    let used = super::narrow::covering_dst_stages_for(&cmds, 1, &b, true, |_, _| true, |_| false, None)
+        .expect("covered past 80 pure state commands");
+    let (dropped_b, was_narrowed) = narrow_dst(b, used, true);
+    assert!(was_narrowed);
+    assert_opt_barrier_eq(dropped_b, None);
+
+    // A non-chaining modelled image barrier (COMPUTE -> FRAGMENT while b.dst is TRANSFER)
+    // must not block covering_dst_stages_for; a chaining one (TRANSFER -> FRAGMENT) must block.
+    let non_chain = img_barrier(ATTACHMENT + 50, vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL, S::COMPUTE_SHADER, S::FRAGMENT_SHADER);
+    let chaining = img_barrier(ATTACHMENT + 50, vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL, S::ALL_TRANSFER, S::FRAGMENT_SHADER);
+    let ok_cmds = vec![
+        Command::Dispatch { x: 1, y: 1, z: 1 },
+        Command::Barrier(vec![b]),
+        Command::Barrier(vec![non_chain]),
+        Command::Barrier(vec![k]),
+    ];
+    assert!(super::narrow::covering_dst_stages_for(&ok_cmds, 1, &b, true, |_, _| true, |_| false, None).is_some());
+    let blocked_cmds = vec![
+        Command::Dispatch { x: 1, y: 1, z: 1 },
+        Command::Barrier(vec![b]),
+        Command::Barrier(vec![chaining]),
+        Command::Barrier(vec![k]),
+    ];
+    assert!(super::narrow::covering_dst_stages_for(&blocked_cmds, 1, &b, true, |_, _| true, |_| false, None).is_none());
+
+    // An intermediate non-covering barrier clearing b's source domain prevents total drop.
+    let clear_compute = Barrier::MemoryScoped {
+        src_stage: S::COMPUTE_SHADER,
+        dst_stage: S::ALL_GRAPHICS | S::COMPUTE_SHADER | S::ALL_TRANSFER | S::DRAW_INDIRECT,
+        src_access: A::SHADER_STORAGE_WRITE,
+        dst_access: A::MEMORY_READ | A::MEMORY_WRITE,
+    };
+    let b_wide = Barrier::MemoryScoped {
+        src_stage: S::COMPUTE_SHADER | S::ALL_TRANSFER,
+        dst_stage: S::FRAGMENT_SHADER,
+        src_access: A::MEMORY_WRITE,
+        dst_access: A::SHADER_SAMPLED_READ,
+    };
+    let k_wide = Barrier::MemoryScoped {
+        src_stage: S::COMPUTE_SHADER | S::ALL_TRANSFER,
+        dst_stage: S::ALL_GRAPHICS | S::COMPUTE_SHADER | S::ALL_TRANSFER,
+        src_access: A::MEMORY_WRITE,
+        dst_access: A::MEMORY_READ | A::MEMORY_WRITE,
+    };
+    let clears_src_cmds = vec![
+        Command::Barrier(vec![b_wide]),
+        Command::Barrier(vec![clear_compute]),
+        Command::Barrier(vec![k_wide]),
+    ];
+    assert!(super::narrow::covering_dst_stages_for(&clears_src_cmds, 0, &b_wide, true, |_, _| true, |_| false, None).is_none());
+}
+
+#[test]
+fn elide_drops_same_layout_image_covered_by_global_barrier() {
+    let global = Barrier::MemoryScoped {
+        src_stage: S::COMPUTE_SHADER,
+        dst_stage: S::FRAGMENT_SHADER,
+        src_access: A::MEMORY_WRITE,
+        dst_access: A::MEMORY_READ,
+    };
+    let same_img = img_barrier(
+        ATTACHMENT + 50,
+        vk::ImageLayout::GENERAL,
+        vk::ImageLayout::GENERAL,
+        S::COMPUTE_SHADER,
+        S::FRAGMENT_SHADER,
+    );
+    let diff_img = img_barrier(
+        ATTACHMENT + 50,
+        vk::ImageLayout::GENERAL,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        S::COMPUTE_SHADER,
+        S::FRAGMENT_SHADER,
+    );
+    // Covered before: same_img dropped; diff_img kept.
+    let cmds = vec![
+        Command::Dispatch { x: 1, y: 1, z: 1 },
+        Command::Barrier(vec![global]),
+        Command::Barrier(vec![same_img]),
+        Command::Barrier(vec![diff_img]),
+    ];
+    let plan = crate::frame_graph::elide::plan(&cmds);
+    assert!(plan.keeps(1, 0), "covering global barrier must stay");
+    assert!(!plan.keeps(2, 0), "same-layout image covered before must be dropped");
+    assert!(plan.keeps(3, 0), "layout-transition image must stay");
+
+    // Covered after: same_img dropped, covering global kept.
+    let after_cmds = vec![
+        Command::Dispatch { x: 1, y: 1, z: 1 },
+        Command::Barrier(vec![same_img]),
+        Command::Barrier(vec![global]),
+    ];
+    let after_plan = crate::frame_graph::elide::plan(&after_cmds);
+    assert!(!after_plan.keeps(1, 0), "same-layout image covered after must be dropped");
+    assert!(after_plan.keeps(2, 0), "later covering global barrier must stay");
+
+    // Pass-closing barrier with draw after it pins the same-layout image as anchor.
+    let pass_cmds = vec![
+        begin(ATTACHMENT, None),
+        draw(),
+        Command::Barrier(vec![same_img]),
+        draw(),
+        Command::EndRendering,
+        Command::Barrier(vec![global]),
+    ];
+    let pass_plan = crate::frame_graph::elide::plan(&pass_cmds);
+    assert!(pass_plan.keeps(2, 0), "pass-closing barrier with following draw must keep anchor");
+}
+
+#[test]
+fn hb_wave18d_stress_fuzz_with_images_and_state() {
+    let mut rng = Rng(0x18d0_dead_beef_77);
+    let stages = [
+        S::NONE,
+        S::COMPUTE_SHADER,
+        S::ALL_GRAPHICS,
+        S::FRAGMENT_SHADER,
+        S::VERTEX_SHADER,
+        S::ALL_TRANSFER,
+        S::DRAW_INDIRECT,
+        S::ALL_GRAPHICS | S::COMPUTE_SHADER,
+        S::ALL_TRANSFER | S::COMPUTE_SHADER,
+        S::ALL_COMMANDS,
+    ];
+    let img_id = ATTACHMENT + 50;
+    for case in 0..10_000u64 {
+        let mut commands = Vec::new();
+        let mut accesses = Accesses::new();
+        let mut targeted = false;
+        for _ in 0..10 + rng.below(26) {
+            let at = commands.len();
+            match rng.below(13) {
+                0 => {
+                    commands.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+                    let res = if rng.below(3) == 0 { img_id } else { rng.below(3) };
+                    let write = rng.below(2) == 0;
+                    accesses.insert(
+                        at,
+                        vec![Access {
+                            res,
+                            write,
+                            stage: S::COMPUTE_SHADER,
+                            access: if write { A::SHADER_STORAGE_WRITE } else { A::SHADER_STORAGE_READ },
+                        }],
+                    );
+                }
+                1 => {
+                    commands.push(Command::EndRendering);
+                    commands.push(begin(ATTACHMENT + rng.below(2), None));
+                    targeted = true;
+                }
+                2 if targeted => {
+                    commands.push(draw());
+                    let res = if rng.below(3) == 0 { img_id } else { rng.below(3) };
+                    let write = rng.below(2) == 0;
+                    accesses.insert(
+                        at,
+                        vec![Access {
+                            res,
+                            write,
+                            stage: S::FRAGMENT_SHADER,
+                            access: if write { A::SHADER_STORAGE_WRITE } else { A::SHADER_SAMPLED_READ },
+                        }],
+                    );
+                }
+                3 if targeted => {
+                    commands.push(draw_indirect());
+                    accesses.insert(
+                        at,
+                        vec![Access {
+                            res: rng.below(3),
+                            write: false,
+                            stage: S::DRAW_INDIRECT,
+                            access: A::INDIRECT_COMMAND_READ,
+                        }],
+                    );
+                }
+                4 => {
+                    commands.push(copy_buf());
+                    let res = if rng.below(3) == 0 { img_id } else { rng.below(3) };
+                    let write = rng.below(2) == 0;
+                    accesses.insert(
+                        at,
+                        vec![Access {
+                            res,
+                            write,
+                            stage: S::ALL_TRANSFER,
+                            access: if write { A::TRANSFER_WRITE } else { A::TRANSFER_READ },
+                        }],
+                    );
+                }
+                5 => {
+                    commands.push(Command::EndRendering);
+                    targeted = false;
+                }
+                6 => {
+                    // Burst of pure state commands to exercise MAX_DST_LOOKAHEAD.
+                    for s in 0..1 + rng.below(5) {
+                        commands.push(Command::SetStencilReference(s as u32));
+                    }
+                }
+                7 | 8 => {
+                    let to = if rng.below(4) == 0 {
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                    } else {
+                        vk::ImageLayout::GENERAL
+                    };
+                    let img = img_barrier(
+                        img_id,
+                        vk::ImageLayout::GENERAL,
+                        to,
+                        rng.pick(&stages),
+                        rng.pick(&stages),
+                    );
+                    if rng.below(3) == 0 {
+                        let mem = Barrier::MemoryScoped {
+                            src_stage: rng.pick(&stages),
+                            dst_stage: rng.pick(&stages),
+                            src_access: rng.pick(&[A::MEMORY_WRITE, A::SHADER_STORAGE_WRITE, A::TRANSFER_WRITE, A::NONE]),
+                            dst_access: rng.pick(&[A::MEMORY_READ | A::MEMORY_WRITE, A::SHADER_READ, A::INDIRECT_COMMAND_READ, A::NONE]),
+                        };
+                        commands.push(Command::Barrier(vec![img, mem]));
+                    } else {
+                        commands.push(Command::Barrier(vec![img]));
+                    }
+                }
+                _ => {
+                    let b = if rng.below(5) == 0 {
+                        Barrier::Memory {
+                            src_access: crate::command::ALL_WRITES,
+                            dst_access: crate::command::ALL_READS | crate::command::ALL_WRITES,
+                        }
+                    } else {
+                        Barrier::MemoryScoped {
+                            src_stage: rng.pick(&stages),
+                            dst_stage: rng.pick(&stages),
+                            src_access: rng.pick(&[A::MEMORY_WRITE, A::SHADER_STORAGE_WRITE, A::TRANSFER_WRITE]),
+                            dst_access: rng.pick(&[
+                                A::MEMORY_READ | A::MEMORY_WRITE,
+                                A::SHADER_READ | A::SHADER_WRITE,
+                                A::SHADER_READ,
+                                A::INDIRECT_COMMAND_READ,
+                            ]),
+                        }
+                    };
+                    commands.push(Command::Barrier(vec![b]));
+                }
+            }
+        }
+        let baseline = issue(&commands, false);
+        let opt = super::hb::issue_narrowed_strict(&commands, true, true, true, true, false);
+        let dropped = lost(&baseline, &opt, &accesses);
+        if !dropped.is_empty() {
+            let dump: String = commands
+                .iter()
+                .enumerate()
+                .map(|(i, c)| format!("{i}: {}", fmt_cmd(c)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("Wave 18-D fuzz case {case}: lost {dropped:?}\n{dump}");
+        }
     }
 }

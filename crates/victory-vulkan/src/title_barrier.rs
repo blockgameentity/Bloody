@@ -444,10 +444,11 @@ pub(crate) fn narrowed_full_cow<'a>(
             continue;
         };
         let (after_dst, dst_narrowed) = if dst_on && !cond {
-            if let Some(used) = narrow::covering_dst_stages(
+            if let Some(used) = narrow::covering_dst_stages_for(
                 ctx.commands,
                 ctx.index,
                 &cur,
+                ctx.allow_drop,
                 crate::bisect::enabled,
                 ctx.starts_batch,
                 ctx.elide,
@@ -543,5 +544,9 @@ pub fn fields() -> Vec<(String, u64)> {
     .map(|(n, c)| (n.to_string(), c.load(Relaxed)))
     .collect();
     out.extend(narrow::fields());
+    out.push((
+        "barrier_title_same_layout_elided".to_string(),
+        crate::frame_graph::elide::same_layout_elided_total(),
+    ));
     out
 }

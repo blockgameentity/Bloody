@@ -41,17 +41,50 @@ fn slice() -> u64 {
 }
 
 const DEFAULT_SLICE: u64 = 2 << 20;
-/// Finest slice the adaptive policy goes down to.
+/// Finest slice the legacy adaptive policy (`VICTORY_PREFAULT_COOP=0`) goes down to.
 const MIN_SLICE: u64 = 128 << 10;
-/// A slice slower than this halves the next one (microseconds); one faster than a fifth of it doubles it back.
+/// A slice slower than this halves the next one in legacy adaptive mode (microseconds).
 const SLOW_US: u64 = 1500;
+/// Finest slice the cooperative policy goes down to (one 4 KiB page under severe stalls).
+const COOP_MIN_SLICE: u64 = 4 << 10;
+/// Target max single-call `madvise` hold time under the cooperative policy (microseconds).
+const COOP_SLOW_US: u64 = 750;
+/// Severe stall threshold (4x `COOP_SLOW_US` = 3 ms): quarter slice and briefly back off.
+const COOP_SEVERE_US: u64 = COOP_SLOW_US * 4;
+const DEFAULT_BACKOFF_US: u64 = 100;
+const MAX_BACKOFF_US: u64 = 2000;
 
 fn adaptive() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !matches!(std::env::var("VICTORY_PREFAULT_ADAPT").ok().as_deref(), Some("0" | "off")))
 }
 
-/// The slice after one of `cur` bytes took `took_us`, never above `base` or below [`MIN_SLICE`].
+/// Whether the cooperative `mmap_lock`-friendly adaptive policy is enabled
+/// (default ON; `VICTORY_PREFAULT_COOP=0|off|false` rolls back to 128 KiB / 1.5 ms, no yield).
+fn coop() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("VICTORY_PREFAULT_COOP").ok().as_deref(),
+            Some("0" | "off" | "false")
+        )
+    })
+}
+
+/// Cooperative sleep duration after a severe (`> 3 ms`) slice (`VICTORY_PREFAULT_BACKOFF_US`,
+/// default 100 us; `0` = yield only).
+fn backoff_us() -> u64 {
+    static US: OnceLock<u64> = OnceLock::new();
+    *US.get_or_init(|| {
+        std::env::var("VICTORY_PREFAULT_BACKOFF_US")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(DEFAULT_BACKOFF_US, |v| v.min(MAX_BACKOFF_US))
+    })
+}
+
+/// The slice after one of `cur` bytes took `took_us` under the legacy policy,
+/// never above `base` or below [`MIN_SLICE`].
 pub(crate) fn next_slice(cur: u64, took_us: u64, base: u64) -> u64 {
     let floor = MIN_SLICE.min(base);
     if took_us > SLOW_US {
@@ -63,25 +96,53 @@ pub(crate) fn next_slice(cur: u64, took_us: u64, base: u64) -> u64 {
     }
 }
 
+/// Cooperative step: halves above [`COOP_SLOW_US`], quarters above [`COOP_SEVERE_US`]
+/// down to [`COOP_MIN_SLICE`] (one page), and doubles back below `COOP_SLOW_US / 5`.
+pub(crate) fn next_slice_coop(cur: u64, took_us: u64, base: u64) -> u64 {
+    let floor = COOP_MIN_SLICE.min(base);
+    if took_us > COOP_SEVERE_US {
+        (cur / 4).max(floor)
+    } else if took_us > COOP_SLOW_US {
+        (cur / 2).max(floor)
+    } else if took_us < COOP_SLOW_US / 5 {
+        (cur * 2).min(base)
+    } else {
+        cur
+    }
+}
+
 static SLICE_US: AtomicU64 = AtomicU64::new(0);
 static SLICE_MAX_US: AtomicU64 = AtomicU64::new(0);
 static SLICE_OVER_1MS: AtomicU64 = AtomicU64::new(0);
 static SLICE_OVER_5MS: AtomicU64 = AtomicU64::new(0);
+static YIELDS: AtomicU64 = AtomicU64::new(0);
+static BACKOFFS: AtomicU64 = AtomicU64::new(0);
+static SLICE_MIN_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
+static SLICE_LAST_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Persisted adaptive slice size across `before_import` calls when `coop()` is on.
+static LAST_SLICE: AtomicU64 = AtomicU64::new(0);
 
-/// `(name, value)` for the counters dump (`import.prefault_slice_*`): one `madvise` is one hold of the lock (read side,
+/// `(name, value)` for the counters dump (`import.prefault_*`): one `madvise` is one hold of the lock (read side,
 /// but a queued writer makes every later reader wait for it too), so its time is what a waiter can wait.
-pub fn fields() -> [(&'static str, u64); 4] {
+pub fn fields() -> [(&'static str, u64); 8] {
+    let min = SLICE_MIN_BYTES.load(Relaxed);
     [
         ("import.prefault_slice_us", SLICE_US.load(Relaxed)),
         ("import.prefault_slice_max_us", SLICE_MAX_US.load(Relaxed)),
         ("import.prefault_slice_over_1ms", SLICE_OVER_1MS.load(Relaxed)),
         ("import.prefault_slice_over_5ms", SLICE_OVER_5MS.load(Relaxed)),
+        ("import.prefault_yields", YIELDS.load(Relaxed)),
+        ("import.prefault_backoffs", BACKOFFS.load(Relaxed)),
+        ("import.prefault_slice_min_bytes", if min == u64::MAX { 0 } else { min }),
+        ("import.prefault_slice_last_bytes", SLICE_LAST_BYTES.load(Relaxed)),
     ]
 }
 
-fn note_slice(us: u64) {
+fn note_slice(us: u64, bytes: u64) {
     SLICE_US.fetch_add(us, Relaxed);
     SLICE_MAX_US.fetch_max(us, Relaxed);
+    SLICE_MIN_BYTES.fetch_min(bytes, Relaxed);
+    SLICE_LAST_BYTES.store(bytes, Relaxed);
     if us >= 1000 {
         SLICE_OVER_1MS.fetch_add(1, Relaxed);
         if us >= 5000 {
@@ -101,14 +162,36 @@ pub(crate) fn populate_sliced(ptr: usize, len: u64, slice: u64) -> u64 {
 
 /// [`populate_sliced`], with the slice following [`next_slice`] when `adapt`.
 #[cfg(target_os = "linux")]
+#[cfg_attr(not(test), allow(dead_code))]
 fn populate_with(ptr: usize, len: u64, slice: u64, adapt: bool) -> u64 {
+    populate_with_policy(ptr, len, slice, adapt, false, 0, None)
+}
+
+#[cfg(target_os = "linux")]
+fn populate_with_policy(
+    ptr: usize,
+    len: u64,
+    slice: u64,
+    adapt: bool,
+    use_coop: bool,
+    sleep_us: u64,
+    persist: Option<&AtomicU64>,
+) -> u64 {
     let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::Prefault);
     const PAGE: u64 = 4096;
     if slice == 0 || len == 0 {
         return 0;
     }
     let base = slice.max(PAGE) & !(PAGE - 1);
-    let mut slice = base;
+    let floor = if use_coop { COOP_MIN_SLICE.min(base) } else { MIN_SLICE.min(base) };
+    let mut slice = if adapt && use_coop {
+        match persist.map(|p| p.load(Relaxed)).filter(|&v| v != 0) {
+            Some(prev) => prev.clamp(floor, base) & !(PAGE - 1),
+            None => base,
+        }
+    } else {
+        base
+    };
     let start = ptr as u64 & !(PAGE - 1);
     let end = (ptr as u64 + len + PAGE - 1) & !(PAGE - 1);
     let mut at = start;
@@ -119,24 +202,49 @@ fn populate_with(ptr: usize, len: u64, slice: u64, adapt: bool) -> u64 {
         let began = std::time::Instant::now();
         // SAFETY: `madvise` over the caller's mapping; populate never changes contents.
         let r = unsafe { libc::madvise(at as *mut libc::c_void, n as usize, advice) };
-        let took = began.elapsed().as_micros() as u64;
-        note_slice(took);
-        if adapt {
-            slice = next_slice(slice, took, base) & !(PAGE - 1);
-        }
+        let mut took = began.elapsed().as_micros() as u64;
+        note_slice(took, n);
         if r != 0 {
             // A read-only mapping refuses the write form: try the read form once.
             if advice == libc::MADV_POPULATE_WRITE
                 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EFAULT)
-                && unsafe { libc::madvise(at as *mut libc::c_void, n as usize, libc::MADV_POPULATE_READ) } == 0
             {
-                advice = libc::MADV_POPULATE_READ;
+                let rbegan = std::time::Instant::now();
+                // SAFETY: `madvise` over the caller's mapping; populate never changes contents.
+                let rr = unsafe { libc::madvise(at as *mut libc::c_void, n as usize, libc::MADV_POPULATE_READ) };
+                let rtook = rbegan.elapsed().as_micros() as u64;
+                note_slice(rtook, n);
+                took = took.saturating_add(rtook);
+                if rr == 0 {
+                    advice = libc::MADV_POPULATE_READ;
+                } else {
+                    break;
+                }
             } else {
                 break;
             }
         }
         done += 1;
         at += n;
+        if adapt {
+            slice = if use_coop {
+                next_slice_coop(slice, took, base)
+            } else {
+                next_slice(slice, took, base)
+            } & !(PAGE - 1);
+            if use_coop && at < end {
+                if took > COOP_SEVERE_US && sleep_us > 0 {
+                    BACKOFFS.fetch_add(1, Relaxed);
+                    std::thread::sleep(std::time::Duration::from_micros(sleep_us));
+                } else if took > COOP_SLOW_US {
+                    YIELDS.fetch_add(1, Relaxed);
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+    if adapt && use_coop && let Some(p) = persist {
+        p.store(slice, Relaxed);
     }
     done
 }
@@ -153,7 +261,13 @@ pub(crate) fn before_import(ptr: usize, len: u64) {
         return;
     }
     #[cfg(target_os = "linux")]
-    let n = populate_with(ptr, len, s, adaptive());
+    let n = {
+        let adapt = adaptive();
+        let use_coop = adapt && coop();
+        let sleep_us = if use_coop { backoff_us() } else { 0 };
+        let persist = use_coop.then_some(&LAST_SLICE);
+        populate_with_policy(ptr, len, s, adapt, use_coop, sleep_us, persist)
+    };
     #[cfg(not(target_os = "linux"))]
     let n = populate_sliced(ptr, len, s);
     if n > 0 {
@@ -217,6 +331,48 @@ mod tests {
         assert!(populate_with(b + 100, len as u64 - 200, 1 << 20, true) >= 8);
         assert_eq!(resident(a, len), resident(b, len));
         assert_eq!(resident(b, len), len / 4096);
+    }
+
+    #[test]
+    fn coop_policy_quarters_on_severe_stall_and_reaches_page_floor() {
+        let base = 2 << 20;
+        // Moderate stall (> 750 us, <= 3 ms) halves.
+        assert_eq!(next_slice_coop(base, 1_000, base), 1 << 20);
+        assert_eq!(next_slice_coop(128 << 10, 1_000, base), 64 << 10);
+        // Severe stall (> 3 ms) quarters all the way to 4 KiB (1 page).
+        assert_eq!(next_slice_coop(base, 5_000, base), 512 << 10);
+        assert_eq!(next_slice_coop(128 << 10, 5_000, base), 32 << 10);
+        assert_eq!(next_slice_coop(32 << 10, 5_000, base), 8 << 10);
+        assert_eq!(next_slice_coop(8 << 10, 5_000, base), COOP_MIN_SLICE);
+        assert_eq!(next_slice_coop(COOP_MIN_SLICE, 50_000, base), COOP_MIN_SLICE);
+        // Fast (< 150 us) doubles back cleanly to base.
+        assert_eq!(next_slice_coop(COOP_MIN_SLICE, 50, base), 8 << 10);
+        assert_eq!(next_slice_coop(1 << 20, 50, base), base);
+        assert_eq!(next_slice_coop(base, 50, base), base);
+        // In between: unchanged.
+        assert_eq!(next_slice_coop(128 << 10, 400, base), 128 << 10);
+    }
+
+    #[test]
+    fn coop_policy_persists_adapted_slice_and_populates_every_page() {
+        let len = 4 << 20;
+        let p = map(len);
+        let persist = AtomicU64::new(COOP_MIN_SLICE);
+        // Starting from the persisted 4 KiB floor, fast slices double back cleanly
+        // and leave every single page resident.
+        let calls = populate_with_policy(p, len as u64, 2 << 20, true, true, 50, Some(&persist));
+        assert!(calls >= 2, "must populate in slices from persisted floor");
+        assert_eq!(resident(p, len), len / 4096);
+        assert!(persist.load(Relaxed) >= COOP_MIN_SLICE);
+        assert!(persist.load(Relaxed) <= 2 << 20);
+        let f = fields();
+        assert_eq!(f.len(), 8);
+        assert!(f.iter().any(|(k, _)| *k == "import.prefault_yields"));
+        assert!(f.iter().any(|(k, _)| *k == "import.prefault_backoffs"));
+        assert!(f.iter().any(|(k, _)| *k == "import.prefault_slice_min_bytes"));
+        assert!(f.iter().any(|(k, _)| *k == "import.prefault_slice_last_bytes"));
+        // SAFETY: unmap what we mapped.
+        unsafe { libc::munmap(p as *mut _, len) };
     }
 
     #[test]

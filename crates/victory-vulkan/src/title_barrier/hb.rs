@@ -285,7 +285,32 @@ pub fn issue_narrowed(
     use_elide: bool,
     early_clear: bool,
 ) -> Issued {
-    use super::narrow::{DomainState, covering_dst_stages, narrow_dst, narrow_src};
+    issue_narrowed_inner(commands, use_src, use_dst, defer_trailing, use_elide, early_clear, true)
+}
+
+/// Like [`issue_narrowed`], except barriers inside an open empty pass are never
+/// dropped (so accidental `r.open -> r.close` execution chains from `issue` stay intact).
+pub fn issue_narrowed_strict(
+    commands: &[Command],
+    use_src: bool,
+    use_dst: bool,
+    defer_trailing: bool,
+    use_elide: bool,
+    early_clear: bool,
+) -> Issued {
+    issue_narrowed_inner(commands, use_src, use_dst, defer_trailing, use_elide, early_clear, false)
+}
+
+fn issue_narrowed_inner(
+    commands: &[Command],
+    use_src: bool,
+    use_dst: bool,
+    defer_trailing: bool,
+    use_elide: bool,
+    early_clear: bool,
+    allow_empty_pass_drop: bool,
+) -> Issued {
+    use super::narrow::{DomainState, covering_dst_stages_for, narrow_dst, narrow_src};
     use super::{before_draws_with_fused_of, is_noop_barrier, is_trailing_in_pass};
     use ash::vk::Handle;
 
@@ -330,10 +355,11 @@ pub fn issue_narrowed(
                 continue;
             };
             let (after_dst, dst_narrowed) = if use_dst && allow_dst && !cond {
-                if let Some(used) = covering_dst_stages(
+                if let Some(used) = covering_dst_stages_for(
                     commands,
                     index,
                     &cur,
+                    allow_drop,
                     |_, _| true,
                     |_| false,
                     elide.as_ref(),
@@ -377,8 +403,9 @@ pub fn issue_narrowed(
                 }
                 let in_pass = open_pass.is_some();
                 let allow_drop = if in_pass {
-                    !(has_draw_in_pass
-                        && super::has_draw_after_in_pass(commands, index, |_, _| true, |_| false))
+                    allow_empty_pass_drop
+                        && !(has_draw_in_pass
+                            && super::has_draw_after_in_pass(commands, index, |_, _| true, |_| false))
                 } else {
                     true
                 };
@@ -435,7 +462,7 @@ pub fn issue_narrowed(
                     if left.is_empty() {
                         continue;
                     }
-                    let narrowed = run_narrow(at, &left, true, true, &mut domains, &mut r.dirty);
+                    let narrowed = run_narrow(at, &left, allow_empty_pass_drop, allow_empty_pass_drop, &mut domains, &mut r.dirty);
                     if !narrowed.is_empty() {
                         if front.is_empty() {
                             front.push(super::empty_close_order(command));
