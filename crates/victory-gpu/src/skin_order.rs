@@ -51,12 +51,19 @@ struct Dead {
     by_hash: [u8; 8],
 }
 
+const LATE_WINDOW: u64 = 64;
+
 #[derive(Default)]
 struct Model {
     live: BTreeMap<u64, Live>,
     dead: HashMap<u64, Dead>,
-    /// Reads that found nothing, by start: the submission that read.
+    /// Reads that found nothing, by start: the monotonic `issue_seq` that read.
     missed: HashMap<u64, u64>,
+    /// Maximum byte length among allocations inserted into `live` so overlap checks never miss
+    /// an older large range buried behind more than 64 smaller allocations.
+    max_len: u64,
+    /// Last `issue_seq` used for periodic pruning of stale `missed` entries.
+    last_prune: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -69,23 +76,30 @@ enum Verdict {
 }
 
 impl Model {
-    fn write(&mut self, start: u64, now: Live, hash: [u8; 8]) -> bool {
-        let late = self.missed.remove(&start).is_some_and(|sub| now.sub.saturating_sub(sub) <= 64);
-        // Ranges that begin before `start` reach over it only if they are live: at most a few.
-        let hit: Vec<u64> = self.live.range(..now.end).rev().take(64).filter(|(s, l)| **s >= start || l.end > start).map(|(s, _)| *s).collect();
+    fn write(&mut self, start: u64, now: Live, hash: [u8; 8], issue_seq: u64) -> bool {
+        let late = self.missed.remove(&start).is_some_and(|seq| issue_seq.saturating_sub(seq) <= LATE_WINDOW);
+        let lo = start.saturating_sub(self.max_len).min(now.end);
+        let hit: Vec<u64> = self
+            .live
+            .range(lo..now.end)
+            .filter(|&(&s, l)| s >= start || l.end > start)
+            .map(|(&s, _)| s)
+            .collect();
         for s in hit {
-            if let Some(was) = self.live.remove(&s) {
-                if s != start {
-                    self.dead.insert(s, Dead { was, by: now, by_start: start, by_hash: hash });
-                }
+            if let Some(was) = self.live.remove(&s)
+                && s != start
+            {
+                self.dead.insert(s, Dead { was, by: now, by_start: start, by_hash: hash });
             }
         }
         self.dead.remove(&start);
+        self.max_len = self.max_len.max(now.end.saturating_sub(start));
         self.live.insert(start, now);
+        self.prune_missed(issue_seq);
         late
     }
 
-    fn read(&mut self, start: u64, present: u64, sub: u64) -> Verdict {
+    fn read(&mut self, start: u64, present: u64, issue_seq: u64) -> Verdict {
         if let Some(l) = self.live.get(&start) {
             return match () {
                 () if !l.ran => Verdict::Unrun,
@@ -96,13 +110,28 @@ impl Model {
         if self.dead.contains_key(&start) {
             return Verdict::Clobbered;
         }
-        self.missed.insert(start, sub);
+        self.missed.insert(start, issue_seq);
+        self.prune_missed(issue_seq);
         Verdict::Missing
+    }
+
+    /// Returns a live allocation strictly containing `start`, exposing misaligned selector reads.
+    fn containing(&self, start: u64) -> Option<(u64, Live)> {
+        let lo = start.saturating_sub(self.max_len);
+        self.live.range(lo..start).rev().find(|&(_, l)| l.end > start).map(|(&s, &l)| (s, l))
+    }
+
+    fn prune_missed(&mut self, issue_seq: u64) {
+        if self.missed.len() > 256 && issue_seq.saturating_sub(self.last_prune) >= LATE_WINDOW {
+            self.last_prune = issue_seq;
+            self.missed.retain(|_, &mut seq| issue_seq.saturating_sub(seq) <= LATE_WINDOW);
+        }
     }
 }
 
 static EVENTS: Mutex<Option<HashMap<usize, Vec<Event>>>> = Mutex::new(None);
 static MODEL: Mutex<Option<Model>> = Mutex::new(None);
+static ISSUE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 static OK: AtomicU64 = AtomicU64::new(0);
 static STALE: AtomicU64 = AtomicU64::new(0);
@@ -225,6 +254,7 @@ pub(crate) fn issued(events: Vec<Event>, sub: u64) {
     if events.is_empty() {
         return;
     }
+    let issue_seq = ISSUE_SEQ.fetch_add(1, Relaxed) + 1;
     let mut guard = MODEL.lock();
     let model = guard.get_or_insert_with(Model::default);
     let mut bad: Vec<String> = Vec::new();
@@ -234,17 +264,38 @@ pub(crate) fn issued(events: Vec<Event>, sub: u64) {
         match e {
             Event::Write { start, end, count, hash, present, ran } => {
                 writes += 1;
-                late += u32::from(model.write(start, Live { end, count, present, sub, ran }, hash));
+                late += u32::from(model.write(start, Live { end, count, present, sub, ran }, hash, issue_seq));
             }
             Event::Read { start, present } => {
-                let v = model.read(start, present, sub);
+                let v = model.read(start, present, issue_seq);
                 *tally.entry(v).or_default() += 1;
                 if v != Verdict::Ok && bad.len() < 4 {
-                    bad.push(match model.dead.get(&start) {
-                        Some(d) if v == Verdict::Clobbered => format!(
-                            "{start:#x} read@p{present}: was n={} p{} s{}, written over by {} {:#x} n={} p{} s{}",
-                            d.was.count, d.was.present, d.was.sub, String::from_utf8_lossy(&d.by_hash), d.by_start, d.by.count, d.by.present, d.by.sub
-                        ),
+                    bad.push(match v {
+                        Verdict::Clobbered => match model.dead.get(&start) {
+                            Some(d) => format!(
+                                "{start:#x} read@p{present}: was n={} p{} s{}, written over by {} {:#x} n={} p{} s{}",
+                                d.was.count,
+                                d.was.present,
+                                d.was.sub,
+                                String::from_utf8_lossy(&d.by_hash),
+                                d.by_start,
+                                d.by.count,
+                                d.by.present,
+                                d.by.sub
+                            ),
+                            None => format!("{start:#x} read@p{present}: {v:?}"),
+                        },
+                        Verdict::Missing => match model.containing(start) {
+                            Some((s, l)) => format!(
+                                "{start:#x} read@p{present}: Missing (inside [{s:#x}, {:#x}) +{:#x} n={} p{} s{})",
+                                l.end,
+                                start - s,
+                                l.count,
+                                l.present,
+                                l.sub
+                            ),
+                            None => format!("{start:#x} read@p{present}: Missing"),
+                        },
                         _ => format!("{start:#x} read@p{present}: {v:?} {:?}", model.live.get(&start)),
                     });
                 }
@@ -261,7 +312,7 @@ pub(crate) fn issued(events: Vec<Event>, sub: u64) {
     if !bad.is_empty() || late > 0 {
         let n = BAD_SUBS.fetch_add(1, Relaxed) + 1;
         if n <= 200 {
-            tracing::info!(sub, writes, late, ?tally, bad = ?bad, "skin order");
+            tracing::info!(sub, issue_seq, writes, late, ?tally, bad = ?bad, "skin order");
         }
     }
 }
@@ -277,25 +328,62 @@ mod tests {
     #[test]
     fn reads_are_judged_in_issue_order() {
         let mut m = Model::default();
-        m.write(0x100, live(0x200, 5, 1), [0; 8]);
+        m.write(0x100, live(0x200, 5, 1), [0; 8], 1);
         assert_eq!(m.read(0x100, 5, 2), Verdict::Ok);
         assert_eq!(m.read(0x100, 7, 2), Verdict::Stale);
         // A later allocation that begins inside it.
-        m.write(0x180, live(0x280, 6, 3), [0; 8]);
+        m.write(0x180, live(0x280, 6, 3), [0; 8], 3);
         assert_eq!(m.read(0x100, 5, 4), Verdict::Clobbered);
         assert_eq!(m.read(0x180, 6, 4), Verdict::Ok);
         // One that begins before and reaches over it.
-        m.write(0x100, live(0x190, 7, 5), [0; 8]);
+        m.write(0x100, live(0x190, 7, 5), [0; 8], 5);
         assert_eq!(m.read(0x180, 6, 6), Verdict::Clobbered);
         assert_eq!(m.read(0x100, 7, 6), Verdict::Ok);
     }
 
     #[test]
-    fn a_dispatch_issued_after_its_draw_is_late() {
+    fn overlap_detection_catches_older_ranges_beyond_64_entries() {
         let mut m = Model::default();
+        // Large allocation at 0x1000..0x9000 with 80 higher-start live entries sitting before
+        // `now.end` so a reverse `take(64)` scan would miss it.
+        m.max_len = 0x8000;
+        m.live.insert(0x1000, live(0x9000, 1, 1));
+        for i in 0..80u64 {
+            let s = 0x9100 + i * 0x10;
+            m.live.insert(s, live(s + 0x10, 1, 2));
+        }
+        // New write overlaps only 0x1000..0x9000, while 80 newer-start entries sit before now.end.
+        m.write(0x8800, live(0xa000, 2, 3), *b"clobber!", 3);
+        assert_eq!(m.read(0x1000, 1, 4), Verdict::Clobbered);
+        assert_eq!(m.read(0x8800, 2, 4), Verdict::Ok);
+    }
+
+    #[test]
+    fn a_dispatch_issued_after_its_draw_is_late_across_lanes() {
+        let mut m = Model::default();
+        // Graphics lane `sub = 500`, compute lane `sub = 2`, but monotonic `issue_seq` is 10 -> 12.
         assert_eq!(m.read(0x40, 1, 10), Verdict::Missing);
-        assert!(m.write(0x40, live(0x80, 1, 12), [0; 8]));
-        assert!(!m.write(0x40, live(0x80, 2, 20), [0; 8]));
+        assert!(m.write(0x40, live(0x80, 1, 2), [0; 8], 12));
+        assert!(!m.write(0x40, live(0x80, 2, 3), [0; 8], 20));
+        // Outside LATE_WINDOW.
+        assert_eq!(m.read(0x100, 1, 100), Verdict::Missing);
+        assert!(!m.write(0x100, live(0x140, 1, 4), [0; 8], 100 + LATE_WINDOW + 1));
+    }
+
+    #[test]
+    fn stale_missed_entries_are_pruned_and_containing_exposes_misaligned_reads() {
+        let mut m = Model::default();
+        for i in 0..300u64 {
+            assert_eq!(m.read(0x1000 + i * 0x10, 1, 1), Verdict::Missing);
+        }
+        assert!(m.missed.len() >= 300);
+        assert_eq!(m.read(0x9000, 2, 200), Verdict::Missing);
+        assert!(m.missed.len() <= 2, "stale missed entries pruned: {}", m.missed.len());
+
+        m.write(0x2000, live(0x2400, 2, 10), [0; 8], 201);
+        assert_eq!(m.read(0x2100, 2, 202), Verdict::Missing);
+        assert_eq!(m.containing(0x2100).map(|(s, l)| (s, l.end)), Some((0x2000, 0x2400)));
+        assert!(m.containing(0x2400).is_none());
     }
 
     #[test]
@@ -313,7 +401,7 @@ mod tests {
     #[test]
     fn a_dispatch_with_no_pipeline_is_unrun() {
         let mut m = Model::default();
-        m.write(0x40, Live { ran: false, ..live(0x80, 1, 1) }, [0; 8]);
+        m.write(0x40, Live { ran: false, ..live(0x80, 1, 1) }, [0; 8], 1);
         assert_eq!(m.read(0x40, 1, 2), Verdict::Unrun);
     }
 }

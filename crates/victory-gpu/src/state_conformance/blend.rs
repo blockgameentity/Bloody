@@ -351,3 +351,124 @@ fn a_separate_alpha_blend_that_keeps_the_destination_alpha_reaches_every_path() 
     assert_eq!((eqs[0].src_alpha, eqs[0].dst_alpha, eqs[0].alpha_op), want);
     assert_eq!((eqs[0].src_color, eqs[0].dst_color), (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE_MINUS_SRC_ALPHA));
 }
+
+#[test]
+fn all_four_src1_factors_are_detected_and_rewritten_to_src_twins() {
+    let _serial = crate::test_serial::lock();
+    use victory_vulkan::dynamic::BlendEquation;
+    use vk::BlendFactor as F;
+    let pairs = [
+        (F::SRC1_COLOR, F::SRC_COLOR),
+        (F::ONE_MINUS_SRC1_COLOR, F::ONE_MINUS_SRC_COLOR),
+        (F::SRC1_ALPHA, F::SRC_ALPHA),
+        (F::ONE_MINUS_SRC1_ALPHA, F::ONE_MINUS_SRC_ALPHA),
+    ];
+    let base = BlendEquation::opaque();
+    assert!(!base.reads_src1());
+    for (src1, twin) in pairs {
+        for eq in [
+            BlendEquation { src_color: src1, ..base },
+            BlendEquation { dst_color: src1, ..base },
+            BlendEquation { src_alpha: src1, ..base },
+            BlendEquation { dst_alpha: src1, ..base },
+        ] {
+            assert!(eq.reads_src1(), "{eq:?}");
+            let safe = eq.without_src1();
+            assert!(!safe.reads_src1(), "{safe:?}");
+            assert!(
+                [safe.src_color, safe.dst_color, safe.src_alpha, safe.dst_alpha].contains(&twin),
+                "{src1:?} -> {twin:?}: {safe:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn integer_render_targets_disable_blend_while_unorm_srgb_and_float_keep_it() {
+    let _serial = crate::test_serial::lock();
+    use vk::Format as F;
+    let formats = vec![
+        F::R8_UINT.as_raw(),
+        F::R8_SINT.as_raw(),
+        F::R16_UINT.as_raw(),
+        F::R16G16_SINT.as_raw(),
+        F::R32_UINT.as_raw(),
+        F::R32G32B32A32_UINT.as_raw(),
+        F::A2B10G10R10_UNORM_PACK32.as_raw(),
+        F::R8G8B8A8_SRGB.as_raw(),
+    ];
+    let enabled = control(1);
+    let state = State {
+        blend: Some(enabled),
+        blend_rest: Arc::from([enabled; 7]),
+        formats: Some(Arc::new((formats, None))),
+        ..bound()
+    };
+    let block = block_in(&state, 8, false).expect("a bound list");
+    let flags = block
+        .iter()
+        .find_map(|c| match c {
+            DynamicState::ColorBlendEnable { enable, .. } => Some(enable.clone()),
+            _ => None,
+        })
+        .expect("blend enable call");
+    assert_eq!(flags, [false, false, false, false, false, false, true, true]);
+
+    let float_formats = vec![F::B10G11R11_UFLOAT_PACK32.as_raw(), F::R16G16B16A16_SFLOAT.as_raw(), F::R32G32B32A32_SFLOAT.as_raw()];
+    let state = State {
+        blend: Some(enabled),
+        blend_rest: Arc::from([enabled; 2]),
+        formats: Some(Arc::new((float_formats, None))),
+        ..bound()
+    };
+    let block = block_in(&state, 3, false).expect("a bound list");
+    let flags = block.iter().find_map(|c| match c {
+        DynamicState::ColorBlendEnable { enable, .. } => Some(enable.clone()),
+        _ => None,
+    });
+    assert_eq!(flags, Some(vec![true, true, true]));
+}
+
+#[test]
+fn dual_source_blend_keeps_src1_on_target_zero_and_zeroes_other_write_masks() {
+    let _serial = crate::test_serial::lock();
+    if !crate::pipeline::dual_source::supported() {
+        return;
+    }
+    // Target 0: SRC1_COLOR (hw 15) * src + ONE * dst.
+    let state = State {
+        blend: Some(control(15)),
+        writes: Arc::from([0xfu8, 0xf, 0xf]),
+        ..bound()
+    };
+    let block = block_in(&state, 3, false).expect("a bound list");
+    let eqs = block
+        .iter()
+        .find_map(|c| match c {
+            DynamicState::ColorBlendEquation { equations, .. } => Some(equations.clone()),
+            _ => None,
+        })
+        .expect("blend equations");
+    assert_eq!(eqs[0].src_color, vk::BlendFactor::SRC1_COLOR);
+    let masks = block
+        .iter()
+        .find_map(|c| match c {
+            DynamicState::ColorWriteMask { masks, .. } => Some(masks.clone()),
+            _ => None,
+        })
+        .expect("color write masks");
+    assert_eq!(
+        masks,
+        [vk::ColorComponentFlags::RGBA, vk::ColorComponentFlags::empty(), vk::ColorComponentFlags::empty()]
+    );
+}
+
+#[test]
+fn disabled_and_unassigned_gfx10_blend_words_return_none() {
+    let _serial = crate::test_serial::lock();
+    assert!(translate::gfx10_blend(0x8000_0000 | 1 | 1 << 8).is_none(), "ENABLE=0 disables blend");
+    assert!(translate::gfx10_blend(control(12)).is_none(), "hw factor 12 is unassigned");
+    assert!(translate::gfx10_blend(control(21)).is_none(), "hw factor 21 is unassigned");
+    assert!(translate::gfx10_blend(control(1) | 5 << 5).is_none(), "hw op 5 is unassigned");
+    assert!(translate::gfx10_blend(control(1) | 7 << 5).is_none(), "hw op 7 is unassigned");
+}

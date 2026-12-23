@@ -43,6 +43,9 @@ fn contains(list: &[(u64, u64)], address: u64) -> bool {
 }
 
 fn insert(list: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
     let (mut start, mut end) = (start, end);
     // Merge every range that touches or overlaps [start, end).
     list.retain(|&(s, e)| {
@@ -83,11 +86,17 @@ pub(crate) fn add_heap(start: u64, bytes: u64) {
 /// The heap made by [`add_heap`] at `start` is gone. Stray granules inside it are dropped with it: a record
 /// written there later adds its granule again.
 pub(crate) fn remove_heap(start: u64, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
     update(|list| cut(list, start, start.saturating_add(bytes)));
 }
 
 /// Keeps the parts of each range outside [start, end).
 fn cut(list: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
     let mut kept = Vec::with_capacity(list.len() + 1);
     for &(s, e) in list.iter() {
         if s < start {
@@ -100,15 +109,22 @@ fn cut(list: &mut Vec<(u64, u64)>, start: u64, end: u64) {
     *list = kept;
 }
 
+/// The half-open granule range covering a record of at most 112 bytes written at `handle`.
+fn stray_granules(handle: u64) -> (u64, u64) {
+    let start = handle & !(GRANULE - 1);
+    // A record is 112 bytes at most and may cross into the next granule; saturate near u64::MAX.
+    let raw_end = handle.saturating_add(112).saturating_add(GRANULE - 1);
+    let end = if raw_end == u64::MAX { u64::MAX } else { raw_end & !(GRANULE - 1) };
+    (start, end)
+}
+
 /// A record was just written at `handle`: make sure [`may_hold_record`] says yes for it.
 pub(crate) fn note_record(handle: u64) {
     if !on() || (in_bounds(handle) && contains(&RANGES.load(), handle)) {
         return;
     }
     STRAY.fetch_add(1, Relaxed);
-    let start = handle & !(GRANULE - 1);
-    // A record is 112 bytes at most and may cross into the next granule.
-    let end = (handle.saturating_add(112) + GRANULE - 1) & !(GRANULE - 1);
+    let (start, end) = stray_granules(handle);
     widen_bounds(start, end);
     update(|list| insert(list, start, end));
 }
@@ -214,5 +230,20 @@ mod tests {
         let snap2 = bounds_snapshot();
         assert!(!may_hold_record_with_bounds(heap + 256, snap2));
         assert_eq!(may_hold_record_with_bounds(heap + 256, snap2), may_hold_record(heap + 256));
+    }
+
+    #[test]
+    fn empty_ranges_do_not_insert_or_split_and_stray_granules_saturate() {
+        let mut list = vec![(0x1000u64, 0x9000u64)];
+        insert(&mut list, 0x5000, 0x5000);
+        insert(&mut list, 0x6000, 0x5000);
+        assert_eq!(list, vec![(0x1000, 0x9000)]);
+        cut(&mut list, 0x3000, 0x3000);
+        cut(&mut list, 0x5000, 0x4000);
+        assert_eq!(list, vec![(0x1000, 0x9000)]);
+
+        let (start, end) = stray_granules(u64::MAX - 32);
+        assert!(start < end);
+        assert_eq!(end, u64::MAX);
     }
 }

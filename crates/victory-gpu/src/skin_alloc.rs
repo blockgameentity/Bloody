@@ -164,6 +164,15 @@ fn strides(job: u32) -> (u64, u64) {
     (position, if job & 0x4000_0000 != 0 { position + 4 } else { 0 })
 }
 
+/// First 8 ASCII bytes of a shader hash, zero-padded if shorter.
+fn tag_of_hash(hash: &str) -> [u8; 8] {
+    let mut tag = [0u8; 8];
+    let bytes = hash.as_bytes();
+    let n = bytes.len().min(tag.len());
+    tag[..n].copy_from_slice(&bytes[..n]);
+    tag
+}
+
 /// A dispatch is being recorded on `list`.
 pub(crate) fn on_dispatch(list: usize) {
     if hashes().is_none() {
@@ -198,16 +207,25 @@ pub(crate) fn on_dispatch(list: usize) {
         return;
     };
     let (stride, attributes) = strides(job);
-    let start = base + u64::from(job << 4 & 0x0fff_fff0);
-    let end = start + 32 + u64::from(count) * (stride + attributes);
+    let start = base.saturating_add(u64::from(job << 4 & 0x0fff_fff0));
+    let end = start.saturating_add(32).saturating_add(u64::from(count).saturating_mul(stride + attributes));
     let present = PRESENTS.load(Relaxed);
-    let mut tag = [0u8; 8];
-    tag.copy_from_slice(&hash.as_bytes()[..8]);
+    let tag = tag_of_hash(&hash);
     if let Some(host) = host {
-        let at = host + (start - base);
-        crate::skin_order::record(list, crate::skin_order::Event::Write { start: at, end: at + (end - start), count, hash: tag, present, ran });
+        let at = host.saturating_add(start - base);
+        crate::skin_order::record(
+            list,
+            crate::skin_order::Event::Write {
+                start: at,
+                end: at.saturating_add(end - start),
+                count,
+                hash: tag,
+                present,
+                ran,
+            },
+        );
     }
-    let me = Range { host: host.map_or(0, |h| h + (start - base)), inputs, stride, buffer: buffer.clone(), start, end, seq, present, list, hash: tag, job, count };
+    let me = Range { host: host.map_or(0, |h| h.saturating_add(start - base)), inputs, stride, buffer: buffer.clone(), start, end, seq, present, list, hash: tag, job, count };
     if seq <= 24 {
         tracing::info!(seq, hash, buffer, job = format_args!("{job:#010x}"), count, start = format_args!("{start:#x}"), end = format_args!("{end:#x}"), "skin alloc");
     }
@@ -331,5 +349,13 @@ mod tests {
         assert_eq!(super::strides(0x4001_b0c1), (8, 12));
         assert_eq!(super::strides(0x5000_0000), (4, 8));
         assert_eq!(super::strides(0x0101_b904), (8, 0));
+    }
+
+    #[test]
+    fn short_and_long_hashes_are_tagged_without_panicking() {
+        assert_eq!(&super::tag_of_hash(""), b"\0\0\0\0\0\0\0\0");
+        assert_eq!(&super::tag_of_hash("abc"), b"abc\0\0\0\0\0");
+        assert_eq!(&super::tag_of_hash("01234567"), b"01234567");
+        assert_eq!(&super::tag_of_hash("043bea6cf0fba4c9"), b"043bea6c");
     }
 }

@@ -93,3 +93,79 @@ fn a_titles_viewport_keeps_its_reversed_depth_range() {
     assert_eq!(raster::depth_range(1.0, -0.5), None);
     assert_eq!(raster::depth_range(f32::NAN, 0.0), None);
 }
+
+#[test]
+fn db_depth_control_decodes_all_compare_ops_and_gates_depth_write_on_test() {
+    let _serial = crate::test_serial::lock();
+    use victory_vulkan::depth_stencil::DepthStencil;
+    use vk::CompareOp as O;
+    let ops = [O::NEVER, O::LESS, O::EQUAL, O::LESS_OR_EQUAL, O::GREATER, O::NOT_EQUAL, O::GREATER_OR_EQUAL, O::ALWAYS];
+    for (code, want) in ops.into_iter().enumerate() {
+        // bit 1 = Z_ENABLE, bit 2 = Z_WRITE_ENABLE, bits 4..=6 = ZFUNC.
+        let s = DepthStencil::from_words([0b110 | (code as u32) << 4, 0, 0]).state();
+        assert_eq!(s.depth_test_enable, 1, "code {code}");
+        assert_eq!(s.depth_write_enable, 1, "code {code}");
+        assert_eq!(s.depth_compare_op, want, "code {code}");
+    }
+    // Depth write without depth test enabled stays off.
+    let write_only = DepthStencil::from_words([0b100 | 3 << 4, 0, 0]);
+    let s = write_only.state();
+    assert_eq!((s.depth_test_enable, s.depth_write_enable), (0, 0));
+    assert!(!write_only.uses_attachment());
+    // Depth test without write keeps writes off while still using the attachment.
+    let test_only = DepthStencil::from_words([0b010 | 4 << 4, 0, 0]);
+    let s = test_only.state();
+    assert_eq!((s.depth_test_enable, s.depth_write_enable), (1, 0));
+    assert!(test_only.uses_attachment());
+}
+
+#[test]
+fn raster_bias_translates_unorm_and_float_formats_and_rejects_color() {
+    let _serial = crate::test_serial::lock();
+    use raster::bias::{Exactness, Representation, Support, translate};
+    use vk::Format as F;
+    let bias = DepthBias::from_d3d12(4.0, 0.0, 1.5);
+    let exact = Support { control: true, exact: true };
+    for unorm in [F::D16_UNORM, F::D16_UNORM_S8_UINT, F::X8_D24_UNORM_PACK32, F::D24_UNORM_S8_UINT] {
+        let t = translate(bias, unorm.as_raw(), 0, exact).unwrap();
+        assert_eq!(t.constant_factor, 4.0, "{unorm:?}");
+        assert_eq!(t.slope_factor, 1.5, "{unorm:?}");
+        assert_eq!(t.clamp, None, "{unorm:?}");
+        assert_eq!(t.representation, Representation::Format, "{unorm:?}");
+        assert_eq!(t.exactness, Exactness::Exact, "{unorm:?}");
+        assert!(t.enabled, "{unorm:?}");
+    }
+    for float in [F::D32_SFLOAT, F::D32_SFLOAT_S8_UINT] {
+        let te = translate(bias, float.as_raw(), 0, exact).unwrap();
+        assert_eq!(te.constant_factor, 4.0 * 2f32.powi(-23), "{float:?}");
+        assert_eq!(te.representation, Representation::Float, "{float:?}");
+        assert_eq!(te.exactness, Exactness::ExponentAssumed, "{float:?}");
+
+        let tf = translate(bias, float.as_raw(), 0, Support::NONE).unwrap();
+        assert_eq!(tf.constant_factor, 8.0, "{float:?} fallback scales by 2^24 * 2^-23 = 2");
+        assert_eq!(tf.representation, Representation::Format, "{float:?}");
+        assert_eq!(tf.exactness, Exactness::UnormUnitAssumed, "{float:?}");
+    }
+    assert!(translate(bias, F::R8G8B8A8_UNORM.as_raw(), 0, exact).is_err());
+    assert!(translate(DepthBias::from_d3d12(0.0, 0.0, 0.0), F::D32_SFLOAT.as_raw(), 0, exact).is_ok());
+    assert!(!translate(DepthBias::from_d3d12(0.0, 0.0, 0.0), F::D32_SFLOAT.as_raw(), 0, exact).unwrap().enabled);
+}
+
+#[test]
+fn depth_compare_truth_table_handles_ordering_and_nan() {
+    let _serial = crate::test_serial::lock();
+    use raster::bias::passes;
+    use vk::CompareOp as O;
+    assert!(!passes(O::NEVER, 0.5, 0.5));
+    assert!(passes(O::LESS, 0.4, 0.5) && !passes(O::LESS, 0.5, 0.5));
+    assert!(passes(O::EQUAL, 0.5, 0.5) && !passes(O::EQUAL, 0.4, 0.5));
+    assert!(passes(O::LESS_OR_EQUAL, 0.5, 0.5) && !passes(O::LESS_OR_EQUAL, 0.6, 0.5));
+    assert!(passes(O::GREATER, 0.6, 0.5) && !passes(O::GREATER, 0.5, 0.5));
+    assert!(passes(O::NOT_EQUAL, 0.4, 0.5) && !passes(O::NOT_EQUAL, 0.5, 0.5));
+    assert!(passes(O::GREATER_OR_EQUAL, 0.5, 0.5) && !passes(O::GREATER_OR_EQUAL, 0.4, 0.5));
+    assert!(passes(O::ALWAYS, 0.0, 1.0));
+    assert!(passes(O::ALWAYS, f32::NAN, 0.5));
+    assert!(!passes(O::LESS, f32::NAN, 0.5));
+    assert!(!passes(O::EQUAL, f32::NAN, f32::NAN));
+    assert!(passes(O::NOT_EQUAL, f32::NAN, f32::NAN));
+}

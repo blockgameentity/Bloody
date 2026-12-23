@@ -189,3 +189,74 @@ fn the_rasterizer_state_vulkan_cannot_hold_is_refused_by_name() {
     assert!(!raster::depth_clamp(true), "a clipped pipeline does not clamp");
     assert!(raster::depth_clamp(false), "a title that asked to clip off clamps instead");
 }
+
+#[test]
+fn two_sided_stencil_uses_backface_only_when_backface_enable_is_set() {
+    let _serial = crate::test_serial::lock();
+    use vk::{CompareOp as O, StencilOp as V};
+    // Front ops: fail=ZERO(1), pass=INCR_WRAP(8), dfail=INVERT(7); func=EQUAL(2).
+    // Back ops:  fail=KEEP(0), pass=DECR_WRAP(9), dfail=REPLACE(2); func=GREATER(4).
+    let ops = 1 | (8 << 4) | (7 << 8) | (0 << 12) | (9 << 16) | (2 << 20);
+    let depth_base = 1 | (2 << 8) | (4 << 20);
+    let one_sided = DepthStencil::from_words([depth_base, ops, 0x01ab_cd00]).state();
+    assert_eq!(one_sided.front.pass_op, V::INCREMENT_AND_WRAP);
+    assert_eq!(one_sided.back.pass_op, V::INCREMENT_AND_WRAP);
+    assert_eq!(one_sided.back.compare_op, O::EQUAL);
+
+    let two_sided = DepthStencil::from_words([depth_base | (1 << 7), ops, 0x01ab_cd00]).state();
+    assert_eq!(
+        (two_sided.front.fail_op, two_sided.front.pass_op, two_sided.front.depth_fail_op, two_sided.front.compare_op),
+        (V::ZERO, V::INCREMENT_AND_WRAP, V::INVERT, O::EQUAL)
+    );
+    assert_eq!(
+        (two_sided.back.fail_op, two_sided.back.pass_op, two_sided.back.depth_fail_op, two_sided.back.compare_op),
+        (V::KEEP, V::DECREMENT_AND_WRAP, V::REPLACE, O::GREATER)
+    );
+    assert_eq!((two_sided.front.compare_mask, two_sided.front.write_mask), (0xcd, 0xab));
+    assert_eq!((two_sided.back.compare_mask, two_sided.back.write_mask), (0xcd, 0xab));
+}
+
+#[test]
+fn every_hardware_stencil_op_code_0_through_15_maps_predictably() {
+    let _serial = crate::test_serial::lock();
+    use vk::StencilOp as V;
+    let want = [
+        V::KEEP,                // 0: KEEP
+        V::ZERO,                // 1: ZERO
+        V::REPLACE,             // 2: ONES
+        V::REPLACE,             // 3: REPLACE_TEST
+        V::REPLACE,             // 4: REPLACE_OP
+        V::INCREMENT_AND_CLAMP, // 5: ADD
+        V::DECREMENT_AND_CLAMP, // 6: SUB
+        V::INVERT,              // 7: INVERT
+        V::INCREMENT_AND_WRAP,  // 8: ADD_WRAP
+        V::DECREMENT_AND_WRAP,  // 9: SUB_WRAP
+        V::KEEP,                // 10..=15: unused -> KEEP
+        V::KEEP,
+        V::KEEP,
+        V::KEEP,
+        V::KEEP,
+        V::KEEP,
+    ];
+    for (code, op) in want.into_iter().enumerate() {
+        let s = DepthStencil::from_words([1, (code as u32) << 4, 0x01ff_ff00]).state();
+        assert_eq!(s.front.pass_op, op, "hardware stencil op {code}");
+    }
+}
+
+#[test]
+fn uses_attachment_matrix_matches_depth_and_stencil_enable_bits() {
+    let _serial = crate::test_serial::lock();
+    for stencil in [false, true] {
+        for depth in [false, true] {
+            for write in [false, true] {
+                let word = u32::from(stencil) | (u32::from(depth) << 1) | (u32::from(write) << 2);
+                assert_eq!(
+                    DepthStencil::from_words([word, 0, 0]).uses_attachment(),
+                    stencil || depth,
+                    "stencil={stencil} depth={depth} write={write}"
+                );
+            }
+        }
+    }
+}
