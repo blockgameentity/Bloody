@@ -111,7 +111,19 @@ pub(crate) fn classify(container: &[u8]) -> Info {
 }
 
 static CLASSES: Mutex<Option<HashMap<String, Info>>> = Mutex::new(None);
-static BOUND: Mutex<Option<HashMap<usize, (Info, Arc<str>, crate::dispatch_access::Prog)>>> = Mutex::new(None);
+type BoundMap = HashMap<usize, (Info, Arc<str>, crate::dispatch_access::Prog)>;
+const BOUND_SHARDS: usize = 64;
+
+#[repr(align(128))]
+struct BoundShard(Mutex<Option<BoundMap>>);
+
+static BOUND: [BoundShard; BOUND_SHARDS] = [const { BoundShard(Mutex::new(None)) }; BOUND_SHARDS];
+
+#[inline]
+fn bound_of(list: usize) -> &'static Mutex<Option<BoundMap>> {
+    let idx = ((list as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - BOUND_SHARDS.trailing_zeros())) as usize;
+    &BOUND[idx].0
+}
 /// Per program hash: `[heap_bounded, heap_unknown, unresolved_bounded, unresolved_unknown]`.
 static BY_HASH: Mutex<Option<HashMap<Arc<str>, [u64; 4]>>> = Mutex::new(None);
 /// Hashes listed in the counters (the programs with the most unknown write sets).
@@ -179,7 +191,7 @@ pub(crate) fn bind_parts(hash: &Arc<str>, container: &[u8]) -> Option<Bound> {
 
 /// [`set_pipeline`] with [`bind_parts`] already made: one map insert, no allocation.
 pub(crate) fn set_bound(list: usize, parts: &Bound) {
-    BOUND.lock().get_or_insert_with(Default::default).insert(list, parts.clone());
+    bound_of(list).lock().get_or_insert_with(Default::default).insert(list, parts.clone());
 }
 
 /// A compute pipeline was bound on `list`.
@@ -199,7 +211,7 @@ pub(crate) fn set_pipeline(list: usize, hash: &str, container: &[u8]) {
     } else {
         crate::dispatch_access::program(hash, container)
     };
-    BOUND.lock().get_or_insert_with(Default::default).insert(list, (info, hash.into(), prog));
+    bound_of(list).lock().get_or_insert_with(Default::default).insert(list, (info, hash.into(), prog));
 }
 
 /// The hint for the dispatch `list` is about to record; `args` is an indirect record's address.
@@ -207,7 +219,7 @@ pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
     if !wanted() {
         return None;
     }
-    let (info, hash, prog) = BOUND
+    let (info, hash, prog) = bound_of(list)
         .lock()
         .as_ref()
         .and_then(|m| m.get(&list).cloned())

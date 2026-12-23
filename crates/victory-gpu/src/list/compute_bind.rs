@@ -43,7 +43,7 @@ pub(super) fn bind(this: This, pipeline: This, f: &Compute) {
         crate::dispatch_hint::set_bound(list, parts);
     }
     crate::skin_alloc::set_pipeline(list, &f.hash, command.is_some());
-    crate::indirect_audit::note_compute_pipeline(list, &f.hash, command.is_some());
+    crate::indirect_audit::note_compute_pipeline_arc(list, &f.hash, command.is_some());
     victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_BOOKS);
     let sets = command
         .as_ref()

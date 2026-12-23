@@ -40,7 +40,7 @@ pub(super) fn finish_batch(
     UPLOAD_BYTES.fetch_add(copied_bytes, Relaxed);
     let mut punch_list = Vec::new();
     {
-        let mut reg = REG.lock_counting(Some(&phase::REG_WAIT_WALL));
+        let mut reg = REG.lock_counting_for(Some(&phase::REG_WAIT_WALL), super::remap_fast::Inflight::None);
         let held = phase::Held::now();
         let mut batch_binds = if fast { Vec::with_capacity(made.len()) } else { Vec::new() };
         for m in &made {
@@ -91,7 +91,7 @@ pub(super) fn finish_batch(
 fn roll_back(made: Vec<Made>, pool: &TileSlabPool, now: u64, fast: bool) {
     let mut to_free = Vec::with_capacity(made.len());
     {
-        let mut reg = REG.lock();
+        let mut reg = REG.lock_for(super::remap_fast::Inflight::None);
         let mut demoted_vas = Vec::new();
         for m in made {
             let demoted = if fast {

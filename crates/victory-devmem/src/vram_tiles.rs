@@ -199,6 +199,8 @@ pub struct TileRegistry<T> {
     excluded_vas: BTreeSet<u64>,
     freed_vas: BTreeSet<u64>,
     lost_vas: BTreeSet<u64>,
+    tiles_dirty: bool,
+    excluded_dirty: bool,
     pub tick: u64,
     pub placed_tiles: u64,
     pub cpu_demotions: u32,
@@ -213,6 +215,7 @@ impl<T> Default for TileRegistry<T> {
             next_cooldown_frame: u64::MAX, exposed: BTreeSet::new(),
             pn_log: std::cell::RefCell::default(), light_ok: std::cell::Cell::new(false),
             excluded_vas: BTreeSet::new(), freed_vas: BTreeSet::new(), lost_vas: BTreeSet::new(),
+            tiles_dirty: false, excluded_dirty: false,
             tick: 0, placed_tiles: 0, cpu_demotions: 0,
         }
     }
@@ -265,7 +268,9 @@ impl<T> TileRegistry<T> {
         let mut live = BTreeSet::new();
         let mut va = lo;
         while va < hi {
-            self.excluded_vas.insert(va);
+            if self.excluded_vas.insert(va) {
+                self.excluded_dirty = true;
+            }
             if let Some(&key) = self.va_to_page.get(&va) {
                 live.insert(key);
             }
@@ -402,6 +407,7 @@ impl<T> TileRegistry<T> {
         let added: Vec<u64> = aliases.iter().copied().collect();
         let tick = self.tick;
         self.tiles.insert(key, TileEntry { tile, aliases, prot_none, pending: false, rearms: 0, last_use: tick });
+        self.tiles_dirty = true;
         self.placed_tiles = self.tiles.len() as u64;
         added
     }
@@ -435,7 +441,10 @@ impl<T> TileRegistry<T> {
         }
         if !self.excluded_vas.is_empty() {
             let stale: Vec<u64> = self.excluded_vas.range(lo..hi).copied().collect();
-            for va in stale { self.excluded_vas.remove(&va); }
+            if !stale.is_empty() {
+                self.excluded_dirty = true;
+                for va in stale { self.excluded_vas.remove(&va); }
+            }
         }
         let gone: Vec<(u64, PageKey)> = self
             .va_to_page
@@ -463,6 +472,7 @@ impl<T> TileRegistry<T> {
         &mut self, key: PageKey, mark_host: bool, lost: bool,
     ) -> Option<(TileEntry<T>, Vec<u64>)> {
         let entry = self.tiles.remove(&key)?;
+        self.tiles_dirty = true;
         let light = self.light_ok.get() && light::demote_enabled() && (!entry.pending || light::insert_enabled());
         self.light_ok.set(light);
         self.exposed.remove(&key);
@@ -553,6 +563,39 @@ impl<T> TileRegistry<T> {
             }
         }
         hits
+    }
+
+    /// Returns and clears `(tiles_dirty, excluded_dirty)` since the last sync of `RemapIndex`.
+    pub fn take_remap_dirty(&mut self) -> (bool, bool) {
+        let out = (self.tiles_dirty, self.excluded_dirty);
+        self.tiles_dirty = false;
+        self.excluded_dirty = false;
+        out
+    }
+
+    /// Sorted, merged `(backing, start_page, end_page_excl)` runs covering all live tiles.
+    /// Adjacent/nearby pages within 64 granules are merged so the index stays tiny.
+    pub fn backing_ranges(&self) -> Vec<(u64, u64, u64)> {
+        const GAP: u64 = 64;
+        let mut out: Vec<(u64, u64, u64)> = Vec::new();
+        for &(backing, page) in self.tiles.keys() {
+            match out.last_mut() {
+                Some((b, _, hi)) if *b == backing && page <= hi.saturating_add(GAP) => {
+                    *hi = (*hi).max(page.saturating_add(1));
+                }
+                _ => out.push((backing, page, page.saturating_add(1))),
+            }
+        }
+        out
+    }
+
+    /// Sorted, disjoint, merged `[lo, hi)` byte spans of all excluded VA pages.
+    pub fn excluded_spans(&self) -> Vec<(u64, u64)> {
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for &va in &self.excluded_vas {
+            push_span(&mut out, va);
+        }
+        out
     }
 }
 

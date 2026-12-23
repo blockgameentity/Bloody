@@ -50,6 +50,7 @@ pub(crate) mod coherent;
 #[path = "vram_tiles_hot.rs"] pub(crate) mod hot;
 #[path = "vram_tiles_mixedq.rs"] mod mixedq;
 #[path = "vram_tiles_reglock.rs"] mod reglock;
+#[path = "vram_tiles_remap.rs"] mod remap_fast;
 #[path = "vram_tiles_phase.rs"] mod phase;
 #[path = "vram_tiles_pipe.rs"] mod pipe;
 #[path = "vram_tiles_finish.rs"] mod finish;
@@ -594,7 +595,7 @@ fn counts_provider(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.readback_bytes".into(), READBACK_BYTES.load(Relaxed)));
     out.push(("vram_tiles.punched_bytes".into(), PUNCHED_BYTES.load(Relaxed)));
     out.push(("vram_tiles.punch_calls".into(), PUNCH_CALLS.load(Relaxed)));
-    readback::counts(out); super::vram_tiles_wait::counts(out); reglock::push(out); kw::push(out);
+    readback::counts(out); super::vram_tiles_wait::counts(out); reglock::push(out); remap_fast::push_stats(out); kw::push(out);
     fault::push_stats(out);
     if let Some(pool) = POOL.get() {
         let (slabs, tiles, bytes, made, freed) = pool.stats();

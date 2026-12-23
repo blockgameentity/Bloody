@@ -245,14 +245,28 @@ impl Default for RegLock {
 
 impl RegLock {
     pub(super) fn lock(&self) -> RegGuard<'_> {
-        self.lock_counting(None)
+        self.lock_counting_for(None, super::remap_fast::Inflight::All)
+    }
+
+    pub(super) fn lock_for(&self, inflight: super::remap_fast::Inflight) -> RegGuard<'_> {
+        self.lock_counting_for(None, inflight)
     }
 
     /// [`Self::lock`], the wait also added to `extra` (the promoter's `reg_wait_us`).
     pub(super) fn lock_counting(&self, extra: Option<&AtomicU64>) -> RegGuard<'_> {
+        self.lock_counting_for(extra, super::remap_fast::Inflight::All)
+    }
+
+    /// [`Self::lock_counting`] with an explicit [`super::remap_fast::Inflight`] scope.
+    pub(super) fn lock_counting_for(
+        &self,
+        extra: Option<&AtomicU64>,
+        inflight: super::remap_fast::Inflight,
+    ) -> RegGuard<'_> {
         if !stats_on() {
             let t = extra.map(|_| Instant::now());
             let g = self.0.lock();
+            super::remap_fast::begin_lock(inflight);
             if let (Some(t), Some(e)) = (t, extra) {
                 e.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
             }
@@ -260,6 +274,7 @@ impl RegLock {
         }
         let site = current();
         if let Some(g) = self.0.try_lock() {
+            super::remap_fast::begin_lock(inflight);
             HOLDER.store(site as u8, Relaxed);
             return RegGuard { g, site, since: Some(Instant::now()) };
         }
@@ -268,6 +283,7 @@ impl RegLock {
         let t = Instant::now();
         let g = self.0.lock();
         let us = t.elapsed().as_micros() as u64;
+        super::remap_fast::begin_lock(inflight);
         HOLDER.store(site as u8, Relaxed);
         if let Some(cell) = WAIT_ON[site as usize].get(holder as usize) {
             cell.fetch_add(us, Relaxed);
@@ -287,6 +303,7 @@ impl RegLock {
 
     pub(super) fn try_lock(&self) -> Option<RegGuard<'_>> {
         let g = self.0.try_lock()?;
+        super::remap_fast::begin_lock(super::remap_fast::Inflight::All);
         Some(if stats_on() {
             let site = current();
             HOLDER.store(site as u8, Relaxed);
@@ -312,6 +329,7 @@ impl std::ops::DerefMut for RegGuard<'_> {
 
 impl Drop for RegGuard<'_> {
     fn drop(&mut self) {
+        super::remap_fast::end_lock(&mut self.g);
         let Some(t) = self.since else { return };
         // Before the mutex guard field drops: the next acquirer stores its own site after this.
         HOLDER.store(NO_HOLDER, Relaxed);

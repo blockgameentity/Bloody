@@ -103,9 +103,26 @@ impl AuditTracker {
 
     pub(crate) fn note_compute_dispatch_addrs(&mut self, list_id: usize, frame: u64, addrs: &[(u64, u64)]) {
         let Some((hash, label, compiled)) = self.list_shaders.get(&list_id).cloned() else { return };
+        self.note_compute_dispatch_addrs_with(&hash, &label, compiled, frame, addrs);
+    }
+
+    fn note_compute_dispatch_addrs_with(
+        &mut self,
+        hash: &str,
+        label: &str,
+        compiled: bool,
+        frame: u64,
+        addrs: &[(u64, u64)],
+    ) {
         if addrs.is_empty() { return; }
         self.dispatch_seq = self.dispatch_seq.wrapping_add(1);
-        let info = ProducerInfo { shader_hash: hash, shader_name: label, compiled, frame, seq: self.dispatch_seq };
+        let info = ProducerInfo {
+            shader_hash: hash.to_owned(),
+            shader_name: label.to_owned(),
+            compiled,
+            frame,
+            seq: self.dispatch_seq,
+        };
         if self.page_producers.len() >= MAX_PAGE_BUCKETS {
             self.page_producers.clear();
         }
@@ -180,6 +197,19 @@ impl AuditTracker {
     }
 }
 
+const LIST_SHARDS: usize = 64;
+
+#[repr(align(128))]
+struct ListShaderShard(Mutex<Option<rustc_hash::FxHashMap<usize, (std::sync::Arc<str>, bool)>>>);
+
+static LIST_SHADERS: [ListShaderShard; LIST_SHARDS] = [const { ListShaderShard(Mutex::new(None)) }; LIST_SHARDS];
+
+#[inline]
+fn list_shard(list_id: usize) -> &'static Mutex<Option<rustc_hash::FxHashMap<usize, (std::sync::Arc<str>, bool)>>> {
+    let idx = ((list_id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize % LIST_SHARDS;
+    &LIST_SHADERS[idx].0
+}
+
 static TRACKER: OnceLock<Mutex<AuditTracker>> = OnceLock::new();
 fn tracker() -> &'static Mutex<AuditTracker> { TRACKER.get_or_init(|| Mutex::new(AuditTracker::default())) }
 fn active() -> bool {
@@ -190,20 +220,48 @@ fn active() -> bool {
 
 pub(crate) fn note_compute_pipeline(list_id: usize, shader_hash: &str, compiled: bool) {
     if shader_hash.is_empty() || (!active() && !crate::list::roots::stamp_trace::enabled() && !crate::phys::vram_shadow::scratch::enabled()) { return; }
-    let label = victory_shaders::names::label(shader_hash);
-    tracker().lock().set_list_shader(list_id, shader_hash, &label, compiled);
+    let mut g = list_shard(list_id).lock();
+    let map = g.get_or_insert_with(Default::default);
+    if map.len() >= MAX_LIST_SHADERS && !map.contains_key(&list_id) {
+        map.clear();
+    }
+    if let Some((cur, cur_c)) = map.get_mut(&list_id)
+        && cur.as_ref() == shader_hash
+    {
+        *cur_c = compiled;
+        return;
+    }
+    map.insert(list_id, (std::sync::Arc::from(shader_hash), compiled));
+}
+
+pub(crate) fn note_compute_pipeline_arc(list_id: usize, shader_hash: &std::sync::Arc<str>, compiled: bool) {
+    if shader_hash.is_empty() || (!active() && !crate::list::roots::stamp_trace::enabled() && !crate::phys::vram_shadow::scratch::enabled()) { return; }
+    let mut g = list_shard(list_id).lock();
+    let map = g.get_or_insert_with(Default::default);
+    if map.len() >= MAX_LIST_SHADERS && !map.contains_key(&list_id) {
+        map.clear();
+    }
+    if let Some((cur, cur_c)) = map.get_mut(&list_id)
+        && (std::sync::Arc::ptr_eq(cur, shader_hash) || cur.as_ref() == shader_hash.as_ref())
+    {
+        *cur_c = compiled;
+        return;
+    }
+    map.insert(list_id, (std::sync::Arc::clone(shader_hash), compiled));
 }
 
 pub(crate) fn current_compute_shader(list_id: usize) -> Option<(String, String, bool)> {
-    tracker().lock().list_shaders.get(&list_id).cloned()
+    let (hash, compiled) = list_shard(list_id).lock().as_ref()?.get(&list_id).cloned()?;
+    let label = victory_shaders::names::label(&hash);
+    Some((hash.to_string(), label, compiled))
 }
 
 /// Avoid cloning the shader name and label on every unrelated dispatch.
 pub(crate) fn matching_compute(list_id: usize, kernels: &[String], trace: bool) -> Option<(String, bool)> {
-    let audit = tracker().lock();
-    let (hash, _, compiled) = audit.list_shaders.get(&list_id)?;
+    let g = list_shard(list_id).lock();
+    let (hash, compiled) = g.as_ref()?.get(&list_id)?;
     kernels.iter().any(|k| hash.starts_with(k)).then(|| {
-        (if trace { hash.clone() } else { String::new() }, *compiled)
+        (if trace { hash.to_string() } else { String::new() }, *compiled)
     })
 }
 
@@ -245,18 +303,20 @@ pub(crate) fn note_compute_dispatch(list_id: usize) {
 fn record_dispatch(list_id: usize, dump: bool, trace: bool, roots: impl FnOnce() -> Vec<(u32, u64)>) {
     if !dump && !trace { return; }
     let params = roots();
-    if trace && let Some((_, label, _)) = current_compute_shader(list_id) {
-        crate::args_snap::trace::dispatch(&label, &params);
-        crate::args_snap::tex_trace::dispatch(&label, &params);
+    let cur = current_compute_shader(list_id);
+    if trace && let Some((_, ref label, _)) = cur {
+        crate::args_snap::trace::dispatch(label, &params);
+        crate::args_snap::tex_trace::dispatch(label, &params);
     }
     if !dump { return; }
+    let Some((hash, label, compiled)) = cur else { return };
     let mut addrs = Vec::with_capacity(params.len() * 2);
     for (_slot, addr) in params {
         if addr < 0x10000 { continue; }
         addrs.push((addr, 64 * 1024));
         push_table_addrs(addr, &mut addrs);
     }
-    tracker().lock().note_compute_dispatch_addrs(list_id, crate::frame::current(), &addrs);
+    tracker().lock().note_compute_dispatch_addrs_with(&hash, &label, compiled, crate::frame::current(), &addrs);
 }
 
 /// The title address an indirect call read its arguments from, for the buffer and
@@ -320,7 +380,7 @@ mod tests {
         let id = usize::MAX;
         let addr = 0x7d_1111_0000;
         record_dispatch(id, false, false, || panic!("ordinary dispatch collected roots"));
-        tracker().lock().set_list_shader(id, "abc", "test", true);
+        list_shard(id).lock().get_or_insert_with(Default::default).insert(id, (std::sync::Arc::from("abc"), true));
         let mut collected = false;
         record_dispatch(id, false, true, || {
             collected = true;
@@ -331,7 +391,9 @@ mod tests {
         record_dispatch(id, true, false, || vec![(1, addr)]);
         let mut audit = tracker().lock();
         assert_eq!(audit.lookup_producer(addr).unwrap().shader_hash, "abc");
-        audit.list_shaders.remove(&id);
+        if let Some(m) = list_shard(id).lock().as_mut() {
+            m.remove(&id);
+        }
         audit.page_producers.remove(&(addr >> PAGE_SHIFT));
     }
 

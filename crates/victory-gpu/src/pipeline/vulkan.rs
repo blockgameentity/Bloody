@@ -46,6 +46,85 @@ static MADE: OnceLock<Mutex<HashMap<u128, Made, BuildHasherDefault<FxHasher>>>> 
 /// is built, so a compile blocks only the lookups of that same pipeline.
 type Made = Arc<Slot>;
 
+/// `VICTORY_PIPELINE_MADE_CACHE=0` disables the per-thread `MADE` cache and
+/// locks the global map on every bind.
+#[inline]
+fn made_cache_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PIPELINE_MADE_CACHE").map_or(true, |v| v.trim() != "0"))
+}
+
+const MADE_CACHE_SLOTS: usize = 512;
+
+thread_local! {
+    /// Per-thread direct-mapped cache of append-only `MADE` slots (`(key, slot)`).
+    static MADE_CACHE: std::cell::RefCell<Box<[Option<(u128, Made)>; MADE_CACHE_SLOTS]>> =
+        std::cell::RefCell::new(Box::new([const { None }; MADE_CACHE_SLOTS]));
+}
+
+#[inline]
+fn made_cache_idx(key: u128) -> usize {
+    let h = (key as u64) ^ ((key >> 64) as u64);
+    (h.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - MADE_CACHE_SLOTS.trailing_zeros())) as usize
+}
+
+/// Returns the append-only `Slot` for `key`, hitting the per-thread cache before locking `MADE`.
+fn slot_for(key: u128) -> Made {
+    if !made_cache_enabled() {
+        return MADE.get_or_init(|| Mutex::new(HashMap::default())).lock().entry(key).or_default().clone();
+    }
+    let idx = made_cache_idx(key);
+    if let Some(slot) = MADE_CACHE.with(|c| {
+        c.borrow()[idx].as_ref().and_then(|(k, s)| (*k == key).then(|| Arc::clone(s)))
+    }) {
+        return slot;
+    }
+    let slot = MADE.get_or_init(|| Mutex::new(HashMap::default())).lock().entry(key).or_default().clone();
+    MADE_CACHE.with(|c| {
+        c.borrow_mut()[idx] = Some((key, Arc::clone(&slot)));
+    });
+    slot
+}
+
+/// Returns the existing `Slot` for `key` without inserting, hitting the per-thread cache first.
+fn existing_slot_for(key: u128) -> Option<Made> {
+    if made_cache_enabled() {
+        let idx = made_cache_idx(key);
+        if let Some(slot) = MADE_CACHE.with(|c| {
+            c.borrow()[idx].as_ref().and_then(|(k, s)| (*k == key).then(|| Arc::clone(s)))
+        }) {
+            return Some(slot);
+        }
+    }
+    let slot = MADE.get()?.lock().get(&key).cloned()?;
+    if made_cache_enabled() {
+        let idx = made_cache_idx(key);
+        MADE_CACHE.with(|c| {
+            c.borrow_mut()[idx] = Some((key, Arc::clone(&slot)));
+        });
+    }
+    Some(slot)
+}
+
+/// Returns the ready bind command directly from the thread-local cache without
+/// cloning `Arc<Slot>` or locking `MADE`. Returns `None` on cache miss or while
+/// the pipeline is still compiling.
+#[inline]
+fn try_ready_command(key: u128) -> Option<Option<Command>> {
+    if !made_cache_enabled() {
+        return None;
+    }
+    let idx = made_cache_idx(key);
+    MADE_CACHE.with(|c| {
+        let borrow = c.borrow();
+        let (k, slot) = borrow[idx].as_ref()?;
+        if *k != key || slot.cell.get().is_none() {
+            return None;
+        }
+        Some(slot.current().map(|pipeline| pipeline.bind_command()))
+    })
+}
+
 mod made;
 pub(crate) mod superseded;
 pub(crate) use made::stranded;
@@ -251,12 +330,16 @@ pub(crate) fn bind_for(
     // Target 0 blends with `SRC1_*`: the dual-source variant (`super::dual_source`), keyed above.
     let dual = super::dual_source::wanted(draw);
     super::counters::lookup();
-    let slot = MADE.get_or_init(|| Mutex::new(HashMap::default())).lock().entry(key).or_default().clone();
     #[cfg(test)]
     if TestReady::on() {
+        let _ = slot_for(key);
         return Some(Command::Barrier(Vec::new()));
     }
     if super::async_make::enabled() {
+        if let Some(cmd) = try_ready_command(key) {
+            return cmd;
+        }
+        let slot = slot_for(key);
         return match slot.cell.get() {
             Some(_) => slot.current().map(|pipeline| pipeline.bind_command()),
             None => {
@@ -356,6 +439,7 @@ pub(crate) fn bind_for(
         };
     }
     // The slot is initialised once per key: that is the miss.
+    let slot = slot_for(key);
     slot.cell.get_or_init(|| {
         super::counters::miss(draw, shaders, color, depth, topology);
         let spirv_bytes = combined_spirv_len(shaders);
@@ -546,7 +630,7 @@ fn pipeline_slot(
     }
     let depth = depth.filter(|_| super::dynamic::uses_depth(draw));
     let key = key_with_vertex(shaders, color, depth, topology, draw);
-    MADE.get()?.lock().get(&key).cloned()
+    existing_slot_for(key)
 }
 
 /// The command that binds the descriptor sets every pipeline here uses, or
@@ -765,6 +849,73 @@ fn graphics_key(
     shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>, topology: u32,
     int_inputs: u32, element_count: usize, dual: bool,
 ) -> u128 {
+    let mut buf = [0u8; 512];
+    let mut len = 0usize;
+    let push_bytes = |buf: &mut [u8; 512], len: &mut usize, src: &[u8]| -> bool {
+        let Some(end) = len.checked_add(src.len()) else { return false };
+        if end > buf.len() {
+            return false;
+        }
+        buf[*len..end].copy_from_slice(src);
+        *len = end;
+        true
+    };
+    let ok = (|| -> bool {
+        if !push_bytes(&mut buf, &mut len, &(shaders.len() as u32).to_le_bytes()) {
+            return false;
+        }
+        for shader in shaders {
+            if !push_bytes(&mut buf, &mut len, shader.stage.as_bytes())
+                || !push_bytes(&mut buf, &mut len, &[0])
+                || !push_bytes(&mut buf, &mut len, shader.hash().as_bytes())
+                || !push_bytes(&mut buf, &mut len, &[0])
+            {
+                return false;
+            }
+        }
+        if !push_bytes(&mut buf, &mut len, &(color.len() as u32).to_le_bytes()) {
+            return false;
+        }
+        for &bits in color {
+            if !push_bytes(&mut buf, &mut len, &(bits as u32).to_le_bytes()) {
+                return false;
+            }
+        }
+        let tail = [
+            u32::from(depth.is_some()),
+            depth.unwrap_or(0) as u32,
+            topology,
+            // A module retyped for integer vertex inputs (`make`, `integer_inputs`):
+            // two layouts that differ in which inputs are integers are two modules,
+            // and the retype happens only when the layout has as many elements as the
+            // shader has inputs, so with integers in it the count is part of it too.
+            int_inputs,
+            if int_inputs == 0 { 0 } else { element_count as u32 },
+        ];
+        let mut tail_bytes = [0u8; 20];
+        for (i, w) in tail.into_iter().enumerate() {
+            tail_bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        if !push_bytes(&mut buf, &mut len, &tail_bytes) {
+            return false;
+        }
+        // The dual-source variant (`super::dual_source`) is another pixel module. Only it streams
+        // a word, so every other key is the digest it was before.
+        if dual && !push_bytes(&mut buf, &mut len, b"dual-source") {
+            return false;
+        }
+        true
+    })();
+    if ok {
+        return xxhash_rust::xxh3::xxh3_128(&buf[..len]);
+    }
+    graphics_key_stream(shaders, color, depth, topology, int_inputs, element_count, dual)
+}
+
+fn graphics_key_stream(
+    shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>, topology: u32,
+    int_inputs: u32, element_count: usize, dual: bool,
+) -> u128 {
     use xxhash_rust::xxh3::Xxh3;
     let mut h = Xxh3::new();
     let word = |h: &mut Xxh3, w: u32| h.update(&w.to_le_bytes());
@@ -784,14 +935,8 @@ fn graphics_key(
     word(&mut h, u32::from(depth.is_some()));
     word(&mut h, depth.unwrap_or(0) as u32);
     word(&mut h, topology);
-    // A module retyped for integer vertex inputs (`make`, `integer_inputs`):
-    // two layouts that differ in which inputs are integers are two modules,
-    // and the retype happens only when the layout has as many elements as the
-    // shader has inputs, so with integers in it the count is part of it too.
     word(&mut h, int_inputs);
     word(&mut h, if int_inputs == 0 { 0 } else { element_count as u32 });
-    // The dual-source variant (`super::dual_source`) is another pixel module. Only it streams
-    // a word, so every other key is the digest it was before.
     if dual {
         h.update(b"dual-source");
     }
@@ -907,6 +1052,131 @@ mod tests {
         assert_eq!(unsupported_graphics_stage(&[ms.clone()], false), Some("mesh"));
         assert_eq!(unsupported_graphics_stage(&[ms.clone(), ps], true), None);
         assert_eq!(unsupported_graphics_stage(&[ms], true), None);
+    }
+
+    #[test]
+    fn graphics_key_matches_streaming_xxh3() {
+        let _serial = crate::test_serial::lock();
+        let vs = super::super::shader("vertex", b"vs-bytes-1");
+        let ps = super::super::shader("pixel", b"ps-bytes-2");
+        let shaders = [vs.clone(), ps.clone()];
+        let colors = [97, 10, 28, 42];
+        for dual in [false, true] {
+            for depth in [None, Some(40)] {
+                for ints in [0u32, 0b101] {
+                    assert_eq!(
+                        graphics_key(&shaders, &colors, depth, 4, ints, 5, dual),
+                        graphics_key_stream(&shaders, &colors, depth, 4, ints, 5, dual),
+                    );
+                }
+            }
+        }
+        // Fallback path (> 512 bytes) matches streaming digest too.
+        let many: Vec<Arc<Shader>> = (0..12).map(|i| super::super::shader("vertex", &[i; 8])).collect();
+        assert_eq!(
+            graphics_key(&many, &colors, Some(40), 4, 0, 0, true),
+            graphics_key_stream(&many, &colors, Some(40), 4, 0, 0, true),
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_pipeline_key_and_made_cache() {
+        use std::time::Instant;
+        let _serial = crate::test_serial::lock();
+        let vs = super::super::shader("vertex", b"vs-bench-shader");
+        let ps = super::super::shader("pixel", b"ps-bench-shader");
+        let shaders = [vs, ps];
+        let colors = [97, 10, 28];
+        let iters = 200_000usize;
+
+        // Warm up both.
+        let mut sink = 0u128;
+        for i in 0..1000u32 {
+            sink ^= graphics_key_stream(&shaders, &colors, Some(40), i % 4, 0, 4, false);
+            sink ^= graphics_key(&shaders, &colors, Some(40), i % 4, 0, 4, false);
+        }
+        std::hint::black_box(sink);
+
+        let t0 = Instant::now();
+        let mut s0 = 0u128;
+        for i in 0..iters {
+            s0 ^= graphics_key_stream(&shaders, &colors, Some(40), (i & 3) as u32, 0, 4, false);
+        }
+        let stream_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+        std::hint::black_box(s0);
+
+        let t1 = Instant::now();
+        let mut s1 = 0u128;
+        for i in 0..iters {
+            s1 ^= graphics_key(&shaders, &colors, Some(40), (i & 3) as u32, 0, 4, false);
+        }
+        let flat_ns = t1.elapsed().as_nanos() as f64 / iters as f64;
+        std::hint::black_box(s1);
+        println!("graphics_key: stream={stream_ns:.1} ns/call, stack_xxh3={flat_ns:.1} ns/call ({:.2}x)", stream_ns / flat_ns);
+
+        // Multi-threaded MADE.lock() vs MADE_CACHE.
+        let keys: Vec<u128> = (0..64u128).map(|i| graphics_key(&shaders, &colors, Some(40), i as u32, 0, 4, false)).collect();
+        for &k in &keys {
+            let _ = MADE.get_or_init(|| Mutex::new(HashMap::default())).lock().entry(k).or_default().clone();
+        }
+        let bench_made = |label: &str, mode: u8| -> f64 {
+            let threads = 5usize;
+            let per = 100_000usize;
+            let start = std::sync::Barrier::new(threads);
+            let total_ns: f64 = std::thread::scope(|s| {
+                let hs: Vec<_> = (0..threads)
+                    .map(|_| {
+                        let start = &start;
+                        let keys = &keys;
+                        s.spawn(move || {
+                            if mode > 0 {
+                                for &k in keys {
+                                    let _ = slot_for(k);
+                                }
+                            }
+                            start.wait();
+                            let t = Instant::now();
+                            for i in 0..per {
+                                let k = keys[i & 63];
+                                match mode {
+                                    0 => {
+                                        let slot = MADE.get_or_init(|| Mutex::new(HashMap::default())).lock().entry(k).or_default().clone();
+                                        std::hint::black_box(slot);
+                                    }
+                                    1 => {
+                                        let slot = slot_for(k);
+                                        std::hint::black_box(slot);
+                                    }
+                                    _ => {
+                                        // Zero-Arc-bounce ready probe (mirrors try_ready_command).
+                                        let idx = made_cache_idx(k);
+                                        let hit = MADE_CACHE.with(|c| {
+                                            let borrow = c.borrow();
+                                            let (ek, slot) = borrow[idx].as_ref()?;
+                                            if *ek != k {
+                                                return None;
+                                            }
+                                            Some(slot.cell.get().is_some())
+                                        });
+                                        std::hint::black_box(hit);
+                                    }
+                                }
+                            }
+                            t.elapsed().as_nanos() as f64 / per as f64
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap()).sum()
+            });
+            let mean = total_ns / threads as f64;
+            println!("{label} (5 threads, 64 keys): {mean:.1} ns/call");
+            mean
+        };
+        let old_m = bench_made("MADE.lock()", 0);
+        let arc_m = bench_made("MADE_CACHE (512, Arc::clone)", 1);
+        let zc_m = bench_made("MADE_CACHE (512, zero-Arc-bounce)", 2);
+        println!("  MADE speedup: Arc={:.2}x, zero-Arc={:.2}x", old_m / arc_m, old_m / zc_m);
     }
 }
 

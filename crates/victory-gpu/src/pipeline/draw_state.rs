@@ -83,6 +83,10 @@ pub(crate) struct Draw {
     pub(crate) opens: Arc<Vec<Arc<State>>>,
     /// The dynamic-state block this list's stream was last sent (`dynamic::delta`).
     pub(crate) sent: Option<super::dynamic::Block>,
+    /// Monotonic counter bumped on every `edit` of this list's state.
+    pub(crate) state_gen: u64,
+    /// The `state_gen` that `sent` was built from (`None` after a pass open).
+    pub(crate) sent_gen: Option<u64>,
     /// The state at every graphics null bind still present in the stream, in
     /// recording order. The final state cannot repair an earlier pending bind.
     nulls: Arc<Vec<Arc<State>>>,
@@ -93,7 +97,7 @@ impl Draw {
     /// [`Draw::default`] until it first changed them (the null binds: never), so every snapshot
     /// of every list counted up and down on lines all job threads write.
     fn own() -> Draw {
-        Draw { state: Arc::default(), opens: Arc::default(), sent: None, nulls: Arc::default() }
+        Draw { state: Arc::default(), opens: Arc::default(), sent: None, state_gen: 0, sent_gen: None, nulls: Arc::default() }
     }
 }
 
@@ -102,7 +106,7 @@ impl Draw {
 impl Default for Draw {
     fn default() -> Draw {
         static EMPTY: LazyLock<Draw> =
-            LazyLock::new(|| Draw { state: Arc::default(), opens: Arc::default(), sent: None, nulls: Arc::default() });
+            LazyLock::new(|| Draw { state: Arc::default(), opens: Arc::default(), sent: None, state_gen: 0, sent_gen: None, nulls: Arc::default() });
         EMPTY.clone()
     }
 }
@@ -122,6 +126,7 @@ pub(crate) fn note_pass_open(this: crate::object::This) {
         // The pass's top re-states the whole block (`inject`), so the list is
         // told the next change in full.
         d.sent = None;
+        d.sent_gen = None;
     });
 }
 
@@ -162,14 +167,27 @@ fn with_list<R>(this: crate::object::This, change: impl FnOnce(&mut Draw) -> R) 
     change(lists.get_or_insert_with(Lists::default).entry(this as usize).or_insert_with(fresh))
 }
 
+/// Runs `change` on `this`'s `Draw` entry under a single shard lock (or returns `None` if absent).
+pub(crate) fn with_existing<R>(this: crate::object::This, change: impl FnOnce(&mut Draw) -> R) -> Option<R> {
+    let mut lists = lists_of(this).lock();
+    lists.as_mut()?.get_mut(&(this as usize)).map(change)
+}
+
 /// Changes list `this`'s state.
 pub(crate) fn edit<R>(this: crate::object::This, change: impl FnOnce(&mut State) -> R) -> R {
-    with_list(this, |d| change(Arc::make_mut(&mut d.state)))
+    with_list(this, |d| {
+        d.state_gen = d.state_gen.wrapping_add(1);
+        change(Arc::make_mut(&mut d.state))
+    })
 }
 
 /// Records what dynamic state list `this`'s stream has been sent.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn set_sent(this: crate::object::This, sent: Option<super::dynamic::Block>) {
-    with_list(this, |d| d.sent = sent);
+    with_list(this, |d| {
+        d.sent = sent;
+        d.sent_gen = d.sent.is_some().then_some(d.state_gen);
+    });
 }
 
 /// Remembers the complete state associated with a graphics null bind just

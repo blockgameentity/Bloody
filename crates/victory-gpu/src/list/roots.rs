@@ -337,7 +337,7 @@ pub(crate) fn publish() -> u32 {
 /// was written and should be bound, or `None` when the previously bound slice
 /// is still current.
 pub(crate) fn flush_if_dirty(list: super::This, compute: bool) -> Option<u32> {
-    let result = flush_inner(list, compute, true);
+    let (result, _) = flush_inner(list, compute, true);
     if compute {
         stamp_trace::after_flush(list as usize, result.is_some());
         scratch_audit::after_flush(list as usize);
@@ -350,18 +350,20 @@ mod scratch_audit;
 
 /// `pay`: a dispatch is about to read the roots, so the compute tables owed to it are stamped now
 /// (`owed`); a pipeline bind's publish passes `false`: the tables it still names are about to be set again.
-fn flush_inner(list: super::This, compute: bool, pay: bool) -> Option<u32> {
+///
+/// Returns `(published, current_offset)` so [`ensure_published`] avoids a second shard lock when clean.
+fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Option<u32>) {
     super::heap_roots::flush_urgent();
     let id = list as usize;
     let w = which(compute);
     enum Action {
-        Clean(u64),
+        Clean(u64, Option<u32>),
         Publish([Root; SLOTS], ConstantSnapshot),
     }
     let mut due = smallvec::SmallVec::<[u64; 8]>::new();
     let action = with_list(id, |lists| {
         let Some(entry) = lists.get_mut(&id) else {
-            return Action::Clean(0);
+            return Action::Clean(0, None);
         };
         if pay && compute {
             owed::take_due(entry, &mut due);
@@ -372,20 +374,20 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> Option<u32> {
             let consts = snapshot_constants(&entry.constants[w], &roots);
             Action::Publish(roots, consts)
         } else {
-            Action::Clean(entry.heap_dev[w])
+            Action::Clean(entry.heap_dev[w], entry.offsets[w])
         }
     });
     owed::pay(due);
     super::ei_phase::mark(super::ei_phase::Phase::FlushLists);
     match action {
-        Action::Clean(last_heap) => {
+        Action::Clean(last_heap, offset) => {
             if !super::heap_roots::needs_publish(last_heap) {
-                return None;
+                return (None, offset);
             }
             let heap_word = super::heap_roots::word();
             let cur_heap = heap_word.map_or(0, |(_, dev)| dev);
             if cur_heap == last_heap {
-                return None;
+                return (None, offset);
             }
             // Bindless heap base address changed: republish with the new word.
             let (roots, consts) = with_list(id, |lists| {
@@ -396,11 +398,13 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> Option<u32> {
                 let consts = snapshot_constants(&entry.constants[w], &roots);
                 (roots, consts)
             });
-            Some(write_and_record(id, w, compute, &roots, &consts, Some(heap_word)))
+            let at = write_and_record(id, w, compute, &roots, &consts, Some(heap_word));
+            (Some(at), Some(at))
         }
         Action::Publish(roots, consts) => {
             store::set_last_all(w, &roots);
-            Some(write_and_record(id, w, compute, &roots, &consts, None))
+            let at = write_and_record(id, w, compute, &roots, &consts, None);
+            (Some(at), Some(at))
         }
     }
 }
@@ -410,7 +414,8 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> Option<u32> {
 /// topology rebinds, which always emit `BindDescriptorSets` after `BindPipeline`).
 pub(crate) fn ensure_published(list: super::This, compute: bool) -> u32 {
     // Pipeline setup can still carry the previous shader’s tables. Trace only at dispatch.
-    flush_inner(list, compute, false).unwrap_or_else(|| offset_for(list, compute))
+    let (published, cached) = flush_inner(list, compute, false);
+    published.or(cached).unwrap_or_else(|| offset_for(list, compute))
 }
 
 /// [`publish`] for `list` and `compute` root arguments.

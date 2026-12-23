@@ -156,7 +156,7 @@ fn ready_tile(key: PageKey) -> Option<Arc<TileState>> {
     loop {
         reg_merge::count_scope();
         kw::DEMOTE_READY_LOCKS.fetch_add(1, Relaxed);
-        let t = REG.lock().get(key)?.tile.clone();
+        let t = REG.lock_for(super::remap_fast::Inflight::None).get(key)?.tile.clone();
         if t.ready.is_pending() {
             let _span = crate::critspan::WAIT_TILE_READY.span();
             let _ = t.ready.wait();
@@ -204,7 +204,7 @@ fn ready_tiles(keys: &[PageKey], hint: &[(PageKey, Arc<TileState>)]) -> Vec<Opti
         if !missing.is_empty() {
             kw::DEMOTE_READY_LOCKS.fetch_add(1, Relaxed);
             reg_merge::count_scope();
-            let reg = REG.lock();
+            let reg = REG.lock_for(super::remap_fast::Inflight::None);
             for &i in &missing {
                 found[i] = reg.get(keys[i]).map(|e| e.tile.clone());
             }
@@ -222,7 +222,7 @@ fn ready_tiles(keys: &[PageKey], hint: &[(PageKey, Arc<TileState>)]) -> Vec<Opti
     ready_many(
         keys,
         |keys| {
-            let reg = REG.lock();
+            let reg = REG.lock_for(super::remap_fast::Inflight::None);
             keys.iter().map(|&k| reg.get(k).map(|e| e.tile.clone())).collect()
         },
         |t| t.ready.is_pending(),
@@ -244,7 +244,7 @@ fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch
     // restored. A concurrent remap can change the alias set during the wait.
     let mut restored = false;
     let ranges = loop {
-        let mut reg = REG.lock();
+        let mut reg = REG.lock_for(super::remap_fast::Inflight::None);
         let Some(e) = reg.get(key) else { return true };
         if !Arc::ptr_eq(&tile, &e.tile) || tile.dead.load(SeqCst) {
             return true;
@@ -372,7 +372,7 @@ fn demote_group(
     let mut live: Vec<(PageKey, &Arc<TileState>)> = Vec::with_capacity(tiles.len());
     let mut read_idx: Vec<usize> = Vec::new();
     // One guard for the validation and, when nothing needs the GPU's bytes, the demoting scope too (`vram_tiles_demote_reg.rs`).
-    let mut held = Some(REG.lock());
+    let mut held = Some(REG.lock_for(super::remap_fast::Inflight::None));
     reg_merge::count_scope();
     {
         let reg = held.as_ref().expect("just taken");
@@ -430,7 +430,7 @@ fn demote_group(
             }
             None => {
                 reg_merge::count_scope();
-                REG.lock()
+                REG.lock_for(super::remap_fast::Inflight::None)
             }
         };
         let mut was_read = vec![false; live.len()];

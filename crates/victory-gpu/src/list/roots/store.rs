@@ -79,8 +79,11 @@ impl Default for ListRoots {
 /// Lists' entries, by list address.
 pub(super) type Lists = FxHashMap<usize, ListRoots>;
 
+#[repr(align(128))]
+struct Shard(Mutex<Option<Lists>>);
+
 pub(super) const SHARDS: usize = 64;
-static SHARD: [Mutex<Option<Lists>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
+static SHARD: [Shard; SHARDS] = [const { Shard(Mutex::new(None)) }; SHARDS];
 /// Waits for a list shard (the submit thread reading lists a job thread is recording): `lock.roots_shard.*`.
 static SHARD_LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("roots_shard");
 
@@ -91,7 +94,7 @@ pub(super) fn shard_of(id: usize) -> usize {
 
 /// The map holding `id`'s entry (and some other lists'), locked for `f`.
 pub(super) fn with_list<R>(id: usize, f: impl FnOnce(&mut Lists) -> R) -> R {
-    let mut guard = SHARD_LOCK.lock(&SHARD[shard_of(id)]);
+    let mut guard = SHARD_LOCK.lock(&SHARD[shard_of(id)].0);
     f(guard.get_or_insert_with(FxHashMap::default))
 }
 
@@ -194,7 +197,7 @@ pub(super) fn snapshot_constants(consts: &ConstantList, roots: &[Root; SLOTS]) -
 pub(super) fn take_all() -> Lists {
     let mut all = Lists::default();
     for shard in &SHARD {
-        if let Some(m) = shard.lock().as_mut() {
+        if let Some(m) = shard.0.lock().as_mut() {
             all.extend(m.drain());
         }
     }

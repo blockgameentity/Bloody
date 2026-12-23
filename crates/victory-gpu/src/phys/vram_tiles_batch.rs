@@ -134,7 +134,8 @@ fn fast_precheck(
     end_va: u64,
     now: u64,
 ) -> Precheck {
-    let mut reg = REG.lock();
+    let mut reg = REG.lock_for(super::remap_fast::Inflight::None);
+    super::remap_fast::drain_pending_clear_rejected(&mut reg);
     let mut va = start_va;
     let mut saw_live = false;
     while va < end_va {
@@ -240,7 +241,15 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
             .collect();
     }
     {
-        let mut reg = REG.lock_counting(Some(&phase::REG_WAIT_WALL));
+        let mut reg = REG.lock_counting_for(
+            Some(&phase::REG_WAIT_WALL),
+            super::remap_fast::Inflight::Range {
+                va_lo: start_va,
+                va_hi: end_va,
+                backing: run.backing,
+            },
+        );
+        super::remap_fast::drain_pending_clear_rejected(&mut reg);
         let held = phase::Held::now();
         let pre_fresh = !pre_views.is_empty() && fast::skip_epoch() == epoch_scan;
         while va < end_va && cands.len() < BATCH_TILES {
@@ -408,8 +417,22 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
             }
         }
     }
+    let (make_lo, make_hi) = cands
+        .iter()
+        .take(room)
+        .flat_map(|c| c.alias_vas.iter().copied())
+        .fold((u64::MAX, 0u64), |(lo, hi), v| {
+            let p = v & !(GRANULE - 1);
+            (lo.min(p), hi.max(p.saturating_add(GRANULE)))
+        });
+    let make_inflight = if make_lo < make_hi {
+        super::remap_fast::Inflight::Range { va_lo: make_lo, va_hi: make_hi, backing: run.backing }
+    } else {
+        super::remap_fast::Inflight::None
+    };
     {
-        let mut reg = REG.lock_counting(Some(&phase::REG_WAIT_WALL));
+        let mut reg = REG.lock_counting_for(Some(&phase::REG_WAIT_WALL), make_inflight);
+        super::remap_fast::drain_pending_clear_rejected(&mut reg);
         let held = phase::Held::now();
         reg.tick = now;
         let fresh_ok = !fresh.is_empty() && fast::skip_epoch() == epoch0;

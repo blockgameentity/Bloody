@@ -100,23 +100,29 @@ fn vertex_input(state: &State, shaders: &[Arc<super::Shader>]) -> DynamicState {
     {
         use std::collections::HashSet;
         use std::sync::OnceLock;
-        static SEEN: OnceLock<parking_lot::Mutex<HashSet<(String, u32, bool)>>> = OnceLock::new();
-        let vs_hash = shaders
-            .iter()
-            .find(|s| s.stage == "vertex")
-            .map(|s| s.hash().to_string())
-            .unwrap_or_default();
-        let key = (vs_hash, stride, !elements.is_empty());
-        let mut seen = SEEN.get_or_init(Default::default).lock();
-        if seen.len() < 200 && seen.insert(key) {
-            tracing::warn!(
-                stages = ?shaders,
-                stride,
-                from_pso = !elements.is_empty(),
-                pso_elements = ?elements,
-                described = ?described,
-                "the vertex input a list sets"
-            );
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static SEEN_FULL: AtomicBool = AtomicBool::new(false);
+        if !SEEN_FULL.load(Ordering::Relaxed) {
+            static SEEN: OnceLock<parking_lot::Mutex<HashSet<(String, u32, bool)>>> = OnceLock::new();
+            let vs_hash = shaders
+                .iter()
+                .find(|s| s.stage == "vertex")
+                .map(|s| s.hash().to_string())
+                .unwrap_or_default();
+            let key = (vs_hash, stride, !elements.is_empty());
+            let mut seen = SEEN.get_or_init(Default::default).lock();
+            if seen.len() >= 200 {
+                SEEN_FULL.store(true, Ordering::Relaxed);
+            } else if seen.insert(key) {
+                tracing::warn!(
+                    stages = ?shaders,
+                    stride,
+                    from_pso = !elements.is_empty(),
+                    pso_elements = ?elements,
+                    described = ?described,
+                    "the vertex input a list sets"
+                );
+            }
         }
     }
     DynamicState::VertexInput {
@@ -213,20 +219,24 @@ pub(crate) fn commands(block: &Block) -> SmallVec<[Command; 16]> {
 /// its block that differ from what it was last sent, and the block is then
 /// what it was sent.
 pub(crate) fn delta(this: This) -> SmallVec<[Command; 16]> {
-    let draw = draw_state::snapshot(this);
-    let Some(now) = block(&draw) else {
-        return SmallVec::new();
-    };
-    let sent = draw.sent.clone();
-    drop(draw);
-    let changed = now
-        .iter()
-        .enumerate()
-        .filter(|&(at, call)| sent.as_ref().is_none_or(|before| before.get(at) != Some(call)))
-        .map(|(_, call)| Command::Dynamic(call.clone()))
-        .collect();
-    draw_state::set_sent(this, Some(now));
-    changed
+    draw_state::with_existing(this, |d| {
+        if d.sent_gen == Some(d.state_gen) && d.sent.is_some() {
+            return SmallVec::new();
+        }
+        let Some(now) = block(d) else {
+            return SmallVec::new();
+        };
+        let changed = now
+            .iter()
+            .enumerate()
+            .filter(|&(at, call)| d.sent.as_ref().is_none_or(|before| before.get(at) != Some(call)))
+            .map(|(_, call)| Command::Dynamic(call.clone()))
+            .collect();
+        d.sent = Some(now);
+        d.sent_gen = Some(d.state_gen);
+        changed
+    })
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
