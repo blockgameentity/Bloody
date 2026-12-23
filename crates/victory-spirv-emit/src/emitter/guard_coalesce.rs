@@ -135,6 +135,33 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
         }
         any = true;
     }
+    let mut dyn_any = false;
+    for _ in 0..64 {
+        if let Some(next) = super::guard_dyn_coalesce::coalesce_dynamic_base(&cur) {
+            cur = next;
+            dyn_any = true;
+            any = true;
+        } else {
+            break;
+        }
+    }
+    if dyn_any
+        && let Some(next) = fold_empty_diamonds(&cur)
+    {
+        cur = next;
+    }
+    if let Some(next) = super::guard_view_opt::simplify_view_guards(&cur) {
+        cur = next;
+        any = true;
+    }
+    if let Some(next) = super::guard_view_opt::cse_pure_dom(&cur) {
+        cur = next;
+        any = true;
+    }
+    if let Some(next) = pure_dce(&cur) {
+        cur = next;
+        any = true;
+    }
     any.then_some(cur)
 }
 

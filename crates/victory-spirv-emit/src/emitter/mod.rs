@@ -87,8 +87,15 @@ mod flat;
 mod flow;
 mod guard;
 pub(crate) mod guard_coalesce;
+mod guard_dyn_emit;
+mod guard_dyn_match;
+pub(crate) mod guard_dyn_coalesce;
+mod guard_spv;
+pub(crate) mod guard_view_opt;
 #[cfg(test)]
 mod tests_guard_coalesce;
+#[cfg(test)]
+mod tests_guard_view_opt;
 mod const_branches;
 mod dead_branches;
 pub(crate) mod dead_calls;
