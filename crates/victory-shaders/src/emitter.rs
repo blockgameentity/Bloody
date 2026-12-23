@@ -104,6 +104,8 @@ const KEYED: &[&str] = &[
     "VICTORY_FINITE_FLOW",
     "VICTORY_PTR_FORM",
     "VICTORY_GUARD_TABLE_REGS",
+    // `1`: buffer guard / range-check coalescing (`emitter/guard_coalesce.rs`).
+    "VICTORY_GUARD_COALESCE",
     "VICTORY_PTR_PAGEDIR",
     "VICTORY_VIEW_BOUNDED_LOADS",
     "VICTORY_VIEW_DIRECT",

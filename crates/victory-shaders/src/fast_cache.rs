@@ -261,6 +261,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_COMPUTE_OPT",
     // `1`: guarded `_root` resolves of sibling arms hoisted onto their dominator (`emitter/compute_opt.rs`).
     "VICTORY_RESOLVE_SPECULATE",
+    // `1`: buffer guard / range-check coalescing (`emitter/guard_coalesce.rs`).
+    "VICTORY_GUARD_COALESCE",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.

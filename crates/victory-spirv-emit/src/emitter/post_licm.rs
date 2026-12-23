@@ -73,6 +73,7 @@ fn finish(
     {
         spirv = folded;
     }
+    super::guard_coalesce::apply(&mut spirv);
     super::lane_batch::apply(&mut spirv);
     super::flag_pack::apply(&mut spirv, protected);
     if interlock {
