@@ -185,6 +185,16 @@ pub(crate) fn probe_readable(address: u64) -> Option<crate::maps::Probe> {
     Some(probe_readable_with(address, prov))
 }
 
+/// Snapshot generations `(maps_snap_gen, holes_snap_gen)` when Blood readable probing is active.
+#[inline]
+pub(crate) fn readable_gens() -> Option<(u64, u64)> {
+    if !enabled() {
+        return None;
+    }
+    let prov = READABLE_PROVIDERS.get()?;
+    Some(((prov.maps_snap_gen)(), (prov.holes_snap_gen)()))
+}
+
 #[inline]
 fn probe_readable_with(address: u64, prov: &ReadableProviders) -> crate::maps::Probe {
     let maps = ensure_span_snap(&READABLE_SNAP, &READABLE_REBUILD, prov.maps_snap_gen, prov.maps_snap);

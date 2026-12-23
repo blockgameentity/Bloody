@@ -14,7 +14,7 @@
 //! A range is entered only while both are active (`tracking()` and `args::active()`), so a module that was off when it first met a
 //! range never gets skipped later.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 
 use rustc_hash::FxHashSet;
@@ -25,8 +25,19 @@ fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_EI_NOTES").is_none_or(|v| v != "0"))
 }
 
+const FAST_SLOTS: usize = 16;
+
 thread_local! {
     static DONE: RefCell<FxHashSet<(u64, u64)>> = RefCell::new(FxHashSet::default());
+    /// Direct-mapped cache of `(start, len, tiles_gen)` confirmed in `DONE` with `!owns(start, len)`
+    /// across an even (quiescent) `tiles_gen`. `start == 0` is the empty sentinel.
+    static FAST_MISS: [Cell<(u64, u64, u64)>; FAST_SLOTS] = const { [const { Cell::new((0, 0, 0)) }; FAST_SLOTS] };
+}
+
+#[inline]
+fn fast_slot(start: u64, len: u64) -> usize {
+    let h = start.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ len.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    (h >> 60) as usize
 }
 
 /// Most ranges a thread remembers (a frame names a few thousand argument slots).
@@ -51,11 +62,60 @@ fn note_one(start: u64, len: u64) {
         return;
     }
     let active = crate::phys::vram_tiles::written::tracking() && crate::phys::vram_tiles::written::args::active();
-    memoised(start, len, active, both, crate::phys::vram_tiles::owns);
+    memoised_gen(start, len, active, both, crate::phys::vram_tiles::owns, crate::phys::vram_tiles::generation);
 }
 
-/// The memo, with the two notes and the tile query passed in (tests and the bench drive it with their own).
+/// The memo, with the two notes and the tile query passed in (no generation cache: odd gen).
+#[cfg(test)]
 pub(crate) fn memoised(start: u64, len: u64, active: bool, full: impl FnOnce(u64, u64), owns: impl Fn(u64, u64) -> bool) {
+    memoised_gen(start, len, active, full, owns, || 1);
+}
+
+/// The memo with a generation-keyed 16-entry TLS fast path: skips both `DONE` and `owns()` while
+/// `tiles_gen` is even and unchanged.
+pub(crate) fn memoised_gen(
+    start: u64,
+    len: u64,
+    active: bool,
+    full: impl FnOnce(u64, u64),
+    owns: impl Fn(u64, u64) -> bool,
+    tiles_gen: impl Fn() -> u64,
+) {
+    if active && start != 0 {
+        let gen_before = tiles_gen();
+        if gen_before & 1 == 0 {
+            let slot = fast_slot(start, len);
+            if FAST_MISS.with(|c| c[slot].get()) == (start, len, gen_before) {
+                return;
+            }
+        }
+        if DONE.with(|d| d.borrow().contains(&(start, len))) {
+            let g_owns = if gen_before & 1 == 0 { gen_before } else { tiles_gen() };
+            if !owns(start, len) {
+                if g_owns & 1 == 0 && tiles_gen() == g_owns {
+                    let slot = fast_slot(start, len);
+                    FAST_MISS.with(|c| c[slot].set((start, len, g_owns)));
+                }
+                return;
+            }
+        }
+        full(start, len);
+        let g_after = tiles_gen();
+        if !owns(start, len) {
+            DONE.with(|d| {
+                let mut d = d.borrow_mut();
+                if d.len() >= MOST {
+                    d.clear();
+                }
+                d.insert((start, len));
+            });
+            if g_after & 1 == 0 && tiles_gen() == g_after {
+                let slot = fast_slot(start, len);
+                FAST_MISS.with(|c| c[slot].set((start, len, g_after)));
+            }
+        }
+        return;
+    }
     if active && DONE.with(|d| d.borrow().contains(&(start, len))) && !owns(start, len) {
         return;
     }
@@ -74,6 +134,11 @@ pub(crate) fn memoised(start: u64, len: u64, active: bool, full: impl FnOnce(u64
 #[cfg(test)]
 pub(crate) fn forget_here() {
     DONE.with(|d| d.borrow_mut().clear());
+    FAST_MISS.with(|c| {
+        for slot in c {
+            slot.set((0, 0, 0));
+        }
+    });
 }
 
 #[cfg(test)]

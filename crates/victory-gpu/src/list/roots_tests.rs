@@ -111,7 +111,7 @@ fn dirty_tracking_coalesces_root_sets_and_skips_unchanged_rebinds() {
     assert!(flush_if_dirty(list, false).is_some());
     with_tables(|t| {
         assert!(!t.lists[&(list as usize)].dirty[0]);
-        assert!(t.lists[&(list as usize)].offsets[0].is_some());
+        assert!(t.lists[&(list as usize)].meta.offset(0).is_some());
     });
 
     // Re-setting identical values does NOT re-dirty the bind point.

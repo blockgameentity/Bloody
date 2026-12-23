@@ -265,10 +265,23 @@ static REG: LazyLock<Mutex<Reg>> = LazyLock::new(Default::default);
 /// The ranges of `REG`, for lock-free lookups. Written under `REG`.
 static PUBLISHED: LazyLock<ArcSwap<Snapshot>> = LazyLock::new(|| ArcSwap::from_pointee(Snapshot::default()));
 static PUB_SEQ: AtomicU64 = AtomicU64::new(0);
+static PUB_DONE_SEQ: AtomicU64 = AtomicU64::new(0);
 static TRAPPED_EYTZ: LazyLock<ArcSwap<(u64, victory_blood::range_scan::EytzRanges)>> =
     LazyLock::new(|| ArcSwap::from_pointee((u64::MAX, victory_blood::range_scan::EytzRanges::default())));
 static LIVE: AtomicU64 = AtomicU64::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Generation counter started before a shadow snapshot publish (matches `pub_done_seq()` when quiescent).
+#[inline]
+pub(crate) fn pub_seq() -> u64 {
+    PUB_SEQ.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Generation counter stored after `PUBLISHED` finishes updating.
+#[inline]
+pub(crate) fn pub_done_seq() -> u64 {
+    PUB_DONE_SEQ.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// Replaces the published snapshot (the caller holds `REG`).
 fn publish(snap: Snapshot) {
@@ -279,6 +292,7 @@ fn publish(snap: Snapshot) {
     }
     LIVE.store(snap.len() as u64, Relaxed);
     PUBLISHED.store(Arc::new(snap));
+    PUB_DONE_SEQ.store(seq, std::sync::atomic::Ordering::Release);
 }
 
 // ---- counters ----

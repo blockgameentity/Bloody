@@ -98,11 +98,47 @@ impl Heap {
     }
 }
 
+struct DirtyPending {
+    dirty: Vec<(u64, u32)>,
+    high_written: usize,
+    rescan: bool,
+}
+
+impl DirtyPending {
+    const fn empty() -> Self {
+        Self { dirty: Vec::new(), high_written: 0, rescan: false }
+    }
+
+    fn clear(&mut self) {
+        self.dirty.clear();
+        self.high_written = 0;
+        self.rescan = false;
+    }
+
+    fn note_wrote(&mut self, start: u64, step: u64, at: u64, count: u32) -> u64 {
+        let step_nz = step.max(1);
+        let end = at.saturating_sub(start) / step_nz + u64::from(count);
+        self.high_written = self.high_written.max(end as usize);
+        if !self.rescan && !heap_scan::coalesce_dirty_tail(&mut self.dirty, start, step_nz, at, count) {
+            if self.dirty.len() >= DIRTY_MOST {
+                self.rescan = true;
+            } else {
+                self.dirty.push((at, count));
+            }
+        }
+        end
+    }
+}
+
 static HEAP_LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("heap_roots");
 static HEAP: Mutex<Heap> = Mutex::new(Heap::empty(0, 0, 32, false));
+/// Lightweight queue for [`wrote`] so recording threads never stall behind `gather_inner`.
+/// Lock ordering: always `HEAP` -> `DIRTY_PENDING`, never `DIRTY_PENDING` -> `HEAP`.
+static DIRTY_PENDING: Mutex<DirtyPending> = Mutex::new(DirtyPending::empty());
 
-/// The heap's address range, for the cheap test in [`wrote`].
+/// The heap's address range and descriptor stride, for the cheap test in [`wrote`] and [`start_addr`].
 static RANGE: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
+static STEP: AtomicU64 = AtomicU64::new(32);
 /// Serializes [`word`] / worker publishes so two threads never race on the same slots.
 static PUBLISH: Mutex<()> = Mutex::new(());
 static PUBLISH_LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("heap_publish");
@@ -195,7 +231,7 @@ pub(crate) fn geometry() -> Option<(u64, u32, u64)> {
 
 /// Returns the guest virtual base address of the active resource descriptor heap, or `0`.
 pub(crate) fn start_addr() -> u64 {
-    HEAP.lock().start
+    RANGE.0.load(Ordering::Relaxed)
 }
 
 /// The import covering title addresses `start..end` was retired or replaced.
@@ -261,8 +297,13 @@ pub(crate) fn set(heaps: &[crate::object::This]) {
     *heap = Heap::empty(start, count, step, true);
     *GEOMETRY.write() = (start != 0).then_some((start, count, step));
     super::heap_transient::reset();
-    RANGE.0.store(start, Ordering::Relaxed);
-    RANGE.1.store(start + u64::from(count) * step, Ordering::Release);
+    {
+        let mut pending = DIRTY_PENDING.lock();
+        pending.clear();
+        STEP.store(step, Ordering::Relaxed);
+        RANGE.0.store(start, Ordering::Relaxed);
+        RANGE.1.store(start + u64::from(count) * step, Ordering::Release);
+    }
     FAST_NEEDS_WORK.store(true, Ordering::Release);
     crate::phys::vram_tiles::note_heap_changed();
 }
@@ -278,8 +319,13 @@ pub(crate) fn retire(start: u64, count: u32) {
         *heap = Heap::empty(0, 0, 32, false);
         *GEOMETRY.write() = None;
         super::heap_transient::reset();
-        RANGE.0.store(0, Ordering::Relaxed);
-        RANGE.1.store(0, Ordering::Release);
+        {
+            let mut pending = DIRTY_PENDING.lock();
+            pending.clear();
+            STEP.store(32, Ordering::Relaxed);
+            RANGE.0.store(0, Ordering::Relaxed);
+            RANGE.1.store(0, Ordering::Release);
+        }
         FAST_NEEDS_WORK.store(true, Ordering::Release);
         heap_stamp::clear_urgent();
         crate::phys::vram_tiles::note_heap_changed();
@@ -322,17 +368,30 @@ pub(super) fn test_range(start: u64, end: u64) {
 /// The title wrote `count` descriptors at `at` (a create call or a copy).
 pub(crate) fn wrote(at: u64, count: u32) {
     super::table_cache::bump_range(at, at.saturating_add(u64::from(count.max(1)) * 32));
-    if at < RANGE.0.load(Ordering::Relaxed) || at >= RANGE.1.load(Ordering::Relaxed) {
+    let hi = RANGE.1.load(Ordering::Acquire);
+    let lo = RANGE.0.load(Ordering::Relaxed);
+    if at < lo || at >= hi {
         return;
     }
-    let (end, step) = {
-        let mut heap = HEAP_LOCK.lock(&HEAP);
-        let out = heap.note_wrote(at, count);
-        // Cleared only under this lock (`publish`), so a read here is exact: no store, no line bounce, when set.
-        if !FAST_NEEDS_WORK.load(Ordering::Relaxed) {
-            FAST_NEEDS_WORK.store(true, Ordering::Release);
+    let Some((end, step)) = ({
+        let mut pending = DIRTY_PENDING.lock();
+        // `set()`/`retire()` update `STEP`/`RANGE` while holding `DIRTY_PENDING`, so re-checking
+        // here prevents recording a write against a replaced or retired heap.
+        let (start, cur_hi) = (RANGE.0.load(Ordering::Relaxed), RANGE.1.load(Ordering::Relaxed));
+        if at < start || at >= cur_hi {
+            None
+        } else {
+            let step = STEP.load(Ordering::Relaxed);
+            let end = pending.note_wrote(start, step, at, count);
+            // `publish_once` clears `FAST_NEEDS_WORK` before draining `DIRTY_PENDING`, so the mutex
+            // orders that store before this read: no lost wake-up and no extra store when already set.
+            if !FAST_NEEDS_WORK.load(Ordering::Relaxed) {
+                FAST_NEEDS_WORK.store(true, Ordering::Release);
+            }
+            Some((end, step))
         }
-        out
+    }) else {
+        return;
     };
     crate::counters::heap_written(end);
     crate::target::prep::wrote(at, count, step);
@@ -372,6 +431,7 @@ struct Job {
 }
 
 impl Heap {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn note_wrote(&mut self, at: u64, count: u32) -> (u64, u64) {
         let step = self.step.max(1);
         let end = at.saturating_sub(self.start) / step + u64::from(count);
@@ -380,6 +440,31 @@ impl Heap {
             if self.dirty.len() >= DIRTY_MOST { self.rescan = true; } else { self.dirty.push((at, count)); }
         }
         (end, self.step)
+    }
+
+    fn drain_pending(&mut self) {
+        let (dirty, high, rescan) = {
+            let mut p = DIRTY_PENDING.lock();
+            if p.dirty.is_empty() && !p.rescan && p.high_written == 0 {
+                return;
+            }
+            (
+                std::mem::take(&mut p.dirty),
+                std::mem::replace(&mut p.high_written, 0),
+                std::mem::replace(&mut p.rescan, false),
+            )
+        };
+        self.high_written = self.high_written.max(high);
+        if rescan {
+            self.rescan = true;
+            self.dirty.clear();
+        } else if !self.rescan {
+            if self.dirty.is_empty() {
+                self.dirty = dirty;
+            } else {
+                self.dirty.extend(dirty);
+            }
+        }
     }
 
     /// Compare the first 12 bytes per slot. The optional separate sweep finds
@@ -393,6 +478,7 @@ impl Heap {
             .map_or(0, |end| (end.saturating_sub(self.start) / self.step.max(1)) as usize)
             .min(count);
         if readable == 0 { return (Vec::new(), Vec::new(), 0); }
+        self.drain_pending();
         if self.seen.len() != count {
             self.seen = vec![([0; 3], if init_done { State::Done } else { State::Open }); count];
         }

@@ -378,6 +378,56 @@ mod async_publish_tests {
         FAST_NEEDS_WORK.store(false, Ordering::Release);
         drop(held);
     }
+
+    #[test]
+    fn wrote_and_start_addr_do_not_block_while_heap_lock_is_held() {
+        let _serial = crate::test_serial::lock();
+        crate::counters::reset_heap_marks_for_test();
+        let mut mem = vec![[0u32; 8]; 8];
+        let start = mem.as_ptr() as u64;
+        let _guard = TestRangeGuard::new(start, start + 8 * 32);
+        let prev_step = STEP.swap(32, Ordering::Relaxed);
+        DIRTY_PENDING.lock().clear();
+        FAST_NEEDS_WORK.store(false, Ordering::Release);
+
+        let held = HEAP.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            assert_eq!(start_addr(), start);
+            wrote(start + 2 * 32, 2);
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("wrote()/start_addr() must not block on HEAP");
+        h.join().unwrap();
+        drop(held);
+
+        assert!(FAST_NEEDS_WORK.load(Ordering::Acquire));
+        let mut heap = heap_over(&mem);
+        let (jobs, _) = heap.gather();
+        for j in &jobs {
+            heap.seen[j.i] = (j.words, State::Done);
+        }
+        mem[3][1] = 0x1234;
+        wrote(start + 2 * 32, 2);
+        let (jobs, _) = heap.gather();
+        assert_eq!(jobs.iter().map(|j| j.i).collect::<Vec<_>>(), [3]);
+
+        // Overflowing DIRTY_MOST sets rescan on drain.
+        let mut p = DIRTY_PENDING.lock();
+        p.clear();
+        for i in 0..=DIRTY_MOST {
+            p.note_wrote(start, 32, start + (i as u64 * 2) * 32, 1);
+        }
+        assert!(p.rescan);
+        drop(p);
+        heap.rescan = false;
+        heap.drain_pending();
+        assert!(heap.rescan && heap.dirty.is_empty());
+
+        DIRTY_PENDING.lock().clear();
+        STEP.store(prev_step, Ordering::Relaxed);
+    }
 }
 
 /// w144-ab: a publish that is stuck in its stamp phase must not hold the title's threads. The test stands in for

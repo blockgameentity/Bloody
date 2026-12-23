@@ -29,14 +29,43 @@ pub(crate) fn slice_at(offset: u32) -> (u32, u64) {
     (idx, victory_vulkan::slice_carry::lap_of(idx as usize))
 }
 
-/// `list` wrote the slice at `offset`.
-pub(crate) fn note(list: usize, offset: u32) {
-    let at = slice_at(offset);
+#[inline]
+fn pack(at: (u32, u64)) -> Option<u64> {
+    let (idx, lap) = at;
+    if idx < (1 << 24) && lap < (1 << 40) {
+        let p = (lap << 24) | u64::from(idx);
+        (p != u64::MAX).then_some(p)
+    } else {
+        None
+    }
+}
+
+fn note_inner(list: usize, at: (u32, u64)) {
     let mut m = SLICES[super::store::shard_of(list)].0.lock();
     let v = m.get_or_insert_with(FxHashMap::default).entry(list).or_default();
     // A republish of the same words lands on the same slice (the offset cache).
     if v.last() != Some(&at) {
         v.push(at);
+    }
+}
+
+/// `list` wrote the slice at `offset`.
+pub(crate) fn note(list: usize, offset: u32) {
+    note_inner(list, slice_at(offset));
+}
+
+/// [`note`] skipping the shard lock when `meta` already recorded this exact `(slice, lap)` last.
+pub(super) fn note_cached(list: usize, offset: u32, meta: &super::store::ListMeta) {
+    let at = slice_at(offset);
+    let packed = pack(at);
+    if let Some(p) = packed
+        && meta.last_carry() == p
+    {
+        return;
+    }
+    note_inner(list, at);
+    if let Some(p) = packed {
+        meta.set_last_carry(p);
     }
 }
 
@@ -58,4 +87,25 @@ pub(crate) fn of(lists: &[crate::object::This]) -> Vec<(u32, u64)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn note_cached_matches_note_across_repeats_and_switches() {
+        let list = 0xDEAD_BEEF_0042usize;
+        let meta = super::super::store::ListMeta::new();
+        let step = PARAMETERS_SLICE_BYTES as u32;
+        forget(list);
+        note_cached(list, 0, &meta);
+        note_cached(list, 0, &meta);
+        note_cached(list, step, &meta);
+        note_cached(list, step, &meta);
+        note_cached(list, 0, &meta);
+        let got = of(&[list as crate::object::This]);
+        assert_eq!(got, vec![slice_at(0), slice_at(step), slice_at(0)]);
+        forget(list);
+    }
 }

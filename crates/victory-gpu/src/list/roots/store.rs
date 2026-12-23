@@ -46,17 +46,72 @@ pub(crate) enum Root {
     Constants,
 }
 
+/// Per-list published slice metadata shared by `Arc` so `write_and_record` can update
+/// `offsets`/`heap_dev` and skip redundant `carry::note` locks without re-locking `SHARD`.
+pub(super) struct ListMeta {
+    /// `0` = `None`, `offset + 1` = `Some(offset)` (lossless for all `u32` values).
+    offsets: [AtomicU64; 2],
+    heap_dev: [AtomicU64; 2],
+    /// Packed `(lap << 24) | slice_idx` of the last slice recorded in `carry` (`u64::MAX` = none).
+    last_carry: AtomicU64,
+}
+
+impl ListMeta {
+    pub(super) fn new() -> Self {
+        Self {
+            offsets: [AtomicU64::new(0), AtomicU64::new(0)],
+            heap_dev: [AtomicU64::new(0), AtomicU64::new(0)],
+            last_carry: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    #[inline]
+    pub(super) fn offset(&self, w: usize) -> Option<u32> {
+        let v = self.offsets[w].load(Ordering::Relaxed);
+        (v != 0).then(|| (v - 1) as u32)
+    }
+
+    #[inline]
+    pub(super) fn set_offset(&self, w: usize, at: u32) {
+        self.offsets[w].store(u64::from(at) + 1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn clear_offset(&self, w: usize) {
+        self.offsets[w].store(0, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn heap_dev(&self, w: usize) -> u64 {
+        self.heap_dev[w].load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn set_heap_dev(&self, w: usize, dev: u64) {
+        self.heap_dev[w].store(dev, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn last_carry(&self) -> u64 {
+        self.last_carry.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn set_last_carry(&self, packed: u64) {
+        self.last_carry.store(packed, Ordering::Relaxed);
+    }
+}
+
 /// Consolidated per-command-list root state (`[0]` graphics, `[1]` compute).
 pub(super) struct ListRoots {
     pub(super) roots: [[Root; SLOTS]; 2],
     /// Bit `slot` is set iff `roots[w][slot]` is `Root::Address(_)`.
     pub(super) addr_mask: [u64; 2],
     pub(super) constants: [ConstantList; 2],
-    pub(super) offsets: [Option<u32>; 2],
+    pub(super) meta: Arc<ListMeta>,
     pub(super) dirty: [bool; 2],
     /// Set when a root signature change / `clear_kind` cleared slots without calling `set_last`.
     pub(super) last_needs_sync: [bool; 2],
-    pub(super) heap_dev: [u64; 2],
     pub(super) sigs: [usize; 2],
     pub(super) table_mask: [u64; 2],
     pub(super) table_cache: TableStampCache,
@@ -72,10 +127,9 @@ impl Default for ListRoots {
             roots: [[Root::None; SLOTS]; 2],
             addr_mask: [0, 0],
             constants: [ConstantList::new(), ConstantList::new()],
-            offsets: [None, None],
+            meta: Arc::new(ListMeta::new()),
             dirty: [false, false],
             last_needs_sync: [false, false],
-            heap_dev: [0, 0],
             sigs: [0, 0],
             table_mask: [0, 0],
             table_cache: TableStampCache::default(),

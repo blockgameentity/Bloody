@@ -27,7 +27,9 @@ pub(crate) mod owed;
 mod store;
 mod words;
 pub(crate) use store::Root;
-use store::{ConstantSnapshot, MAX_CONSTANTS, SLOTS, collect_roots, collect_roots_masked, snapshot_constants, with_list};
+use std::sync::Arc;
+
+use store::{ConstantSnapshot, ListMeta, MAX_CONSTANTS, SLOTS, collect_roots, collect_roots_masked, snapshot_constants, with_list};
 use words::{content_of, device_words, device_words_addrs};
 
 /// Which array a call names.
@@ -112,7 +114,7 @@ pub(crate) fn set_for(
             } else {
                 entry.addr_mask[w] &= !bit;
             }
-            if entry.roots[w][at] != root || entry.offsets[w].is_none() {
+            if entry.roots[w][at] != root || entry.meta.offset(w).is_none() {
                 entry.roots[w][at] = root;
                 entry.dirty[w] = true;
             }
@@ -171,7 +173,7 @@ pub(crate) fn set_constants_for(
                 (&mut entry.constants[w].last_mut().expect("just pushed").1, true)
             }
         };
-        let mut changed = !was_const || entry.offsets[w].is_none();
+        let mut changed = !was_const || entry.meta.offset(w).is_none();
         if !was_const && !fresh {
             slot_buf.0[..usize::from(slot_buf.1).min(MAX_CONSTANTS)].fill(0);
             slot_buf.1 = 0;
@@ -275,7 +277,7 @@ pub(super) fn set_root_signature(list: super::This, compute: bool, sig: super::T
             entry.sigs[w] = sig_id;
             entry.roots[w] = [Root::None; SLOTS];
             entry.addr_mask[w] = 0;
-            entry.offsets[w] = None;
+            entry.meta.clear_offset(w);
             entry.dirty[w] = false;
             entry.last_needs_sync[w] = true;
             entry.table_mask[w] = 0;
@@ -293,7 +295,7 @@ pub(crate) fn clear_kind(list: super::This, compute: bool) {
         if let Some(entry) = lists.get_mut(&id) {
             entry.roots[w] = [Root::None; SLOTS];
             entry.addr_mask[w] = 0;
-            entry.offsets[w] = None;
+            entry.meta.clear_offset(w);
             entry.dirty[w] = false;
             entry.last_needs_sync[w] = true;
             entry.table_mask[w] = 0;
@@ -389,6 +391,7 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
             consts: ConstantSnapshot,
             table_mask: u64,
             sync_last: bool,
+            meta: Arc<ListMeta>,
         },
     }
     let mut due = smallvec::SmallVec::<[u64; 8]>::new();
@@ -399,7 +402,8 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
         if pay && compute {
             owed::take_due(entry, &mut due);
         }
-        if entry.dirty[w] || entry.offsets[w].is_none() {
+        let offset = entry.meta.offset(w);
+        if entry.dirty[w] || offset.is_none() {
             entry.dirty[w] = false;
             let sync_last = entry.last_needs_sync[w];
             entry.last_needs_sync[w] = false;
@@ -412,9 +416,10 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
                 consts,
                 table_mask: entry.table_mask[w],
                 sync_last,
+                meta: Arc::clone(&entry.meta),
             }
         } else {
-            Action::Clean(entry.heap_dev[w], entry.offsets[w])
+            Action::Clean(entry.meta.heap_dev(w), offset)
         }
     });
     owed::pay(due);
@@ -430,19 +435,20 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
                 return (None, offset);
             }
             // Bindless heap base address changed: republish with the new word.
-            let (addrs, roots, consts, table_mask) = with_list(id, |lists| {
+            let (addrs, roots, consts, table_mask, meta) = with_list(id, |lists| {
                 let Some(entry) = lists.get(&id) else {
                     return (
                         smallvec::SmallVec::new(),
                         needs_full_roots.then(|| Box::new([Root::None; SLOTS])),
                         ConstantSnapshot::new(),
                         0,
+                        None,
                     );
                 };
                 let addrs = collect_roots_masked(&entry.roots[w], entry.addr_mask[w]);
                 let roots = needs_full_roots.then(|| Box::new(entry.roots[w]));
                 let consts = snapshot_constants(&entry.constants[w], &entry.roots[w]);
-                (addrs, roots, consts, entry.table_mask[w])
+                (addrs, roots, consts, entry.table_mask[w], Some(Arc::clone(&entry.meta)))
             });
             let at = write_and_record(
                 id,
@@ -453,10 +459,11 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
                 &consts,
                 table_mask,
                 Some(heap_word),
+                meta.as_deref(),
             );
             (Some(at), Some(at))
         }
-        Action::Publish { addrs, roots, consts, table_mask, sync_last } => {
+        Action::Publish { addrs, roots, consts, table_mask, sync_last, meta } => {
             if sync_last && let Some(ref r) = roots {
                 store::set_last_all(w, r);
             }
@@ -469,6 +476,7 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
                 &consts,
                 table_mask,
                 None,
+                Some(&meta),
             );
             (Some(at), Some(at))
         }
@@ -489,19 +497,19 @@ pub(crate) fn ensure_published(list: super::This, compute: bool) -> u32 {
 pub(crate) fn publish_for(list: super::This, compute: bool) -> u32 {
     let id = list as usize;
     let w = which(compute);
-    let (addrs, roots, consts, table_mask) = with_list(id, |lists| match lists.get_mut(&id) {
+    let (addrs, roots, consts, table_mask, meta) = with_list(id, |lists| match lists.get_mut(&id) {
         Some(entry) => {
             entry.dirty[w] = false;
             entry.last_needs_sync[w] = false;
             let addrs = collect_roots_masked(&entry.roots[w], entry.addr_mask[w]);
             let roots = entry.roots[w];
             let consts = snapshot_constants(&entry.constants[w], &roots);
-            (addrs, roots, consts, entry.table_mask[w])
+            (addrs, roots, consts, entry.table_mask[w], Some(Arc::clone(&entry.meta)))
         }
-        None => (smallvec::SmallVec::new(), [Root::None; SLOTS], ConstantSnapshot::new(), 0),
+        None => (smallvec::SmallVec::new(), [Root::None; SLOTS], ConstantSnapshot::new(), 0, None),
     });
     store::set_last_all(w, &roots);
-    write_and_record(id, w, compute, &addrs, Some(&roots), &consts, table_mask, None)
+    write_and_record(id, w, compute, &addrs, Some(&roots), &consts, table_mask, None, meta.as_deref())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -514,6 +522,7 @@ fn write_and_record(
     consts: &ConstantSnapshot,
     table_mask: u64,
     precomputed_heap: Option<Option<(u32, u64)>>,
+    meta: Option<&ListMeta>,
 ) -> u32 {
     let (words, heap_dev) = device_words_addrs(addrs, roots, consts, precomputed_heap);
     super::ei_phase::mark(super::ei_phase::Phase::FlushWords);
@@ -548,12 +557,18 @@ fn write_and_record(
         publish_graphics_addrs(addrs, &words)
     };
     super::ei_phase::mark(super::ei_phase::Phase::FlushSlice);
-    carry::note(id, at);
-    with_list(id, |lists| {
-        let entry = lists.entry(id).or_default();
-        entry.offsets[w] = Some(at);
-        entry.heap_dev[w] = heap_dev;
-    });
+    if let Some(meta) = meta {
+        carry::note_cached(id, at, meta);
+        meta.set_offset(w, at);
+        meta.set_heap_dev(w, heap_dev);
+    } else {
+        carry::note(id, at);
+        with_list(id, |lists| {
+            let entry = lists.entry(id).or_default();
+            entry.meta.set_offset(w, at);
+            entry.meta.set_heap_dev(w, heap_dev);
+        });
+    }
     if super::table_mirror::active() && let Some(roots) = roots {
         mirror_tables(at, roots, table_mask);
     }
@@ -659,7 +674,7 @@ pub(crate) fn compute_offset() -> u32 {
 /// falling back to the global offset only if `list` has not published yet.
 pub(crate) fn offset_for(list: super::This, compute: bool) -> u32 {
     let id = list as usize;
-    let found = with_list(id, |lists| lists.get(&id).and_then(|e| e.offsets[which(compute)]));
+    let found = with_list(id, |lists| lists.get(&id).and_then(|e| e.meta.offset(which(compute))));
     found.unwrap_or_else(|| {
         if compute {
             COMPUTE_OFFSET.load(std::sync::atomic::Ordering::Relaxed)

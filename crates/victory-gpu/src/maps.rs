@@ -135,6 +135,15 @@ pub(crate) fn readable_end(address: u64) -> Option<u64> {
     crate::phys::vram::readable_cap(address, readable_end_raw(address))
 }
 
+/// Generations `(maps_gen, holes_gen)` when `readable_end_raw` is purely governed by them.
+#[inline]
+pub(crate) fn readable_gens() -> Option<(u64, u64)> {
+    if mode() != Mode::On {
+        return None;
+    }
+    crate::resource::range_blood::readable_gens()
+}
+
 fn readable_end_raw(address: u64) -> Option<u64> {
     let probe = match mode() {
         Mode::Off => Probe::Unknown,
