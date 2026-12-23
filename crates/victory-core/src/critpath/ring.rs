@@ -49,8 +49,9 @@ impl Ring {
     pub fn push(&self, ev: &Event) {
         let h = self.head.load(Relaxed);
         let slot = &self.slots[(h & self.mask) as usize];
-        for (cell, w) in slot.0.iter().zip(ev.words()) {
-            cell.store(w, Relaxed);
+        let w = ev.words();
+        for i in 0..8 {
+            slot.0[i].store(w[i], Relaxed);
         }
         self.head.store(h + 1, Release);
     }

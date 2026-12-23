@@ -40,7 +40,7 @@ thread_local! {
 }
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
@@ -59,7 +59,7 @@ const TABLE_BUMPS_MOST: usize = 64;
 #[derive(Default)]
 struct Shard {
     /// Title address a slot was stamped from -> the slots.
-    by_target: BTreeMap<u64, SmallVec<[u64; 2]>>,
+    by_target: BTreeMap<u64, SmallVec<[u64; 4]>>,
     /// Slot -> `(title address, tracked in stamp_spans)`.
     by_slot: FxHashMap<u64, (u64, bool)>,
 }
@@ -87,7 +87,6 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 /// `(epoch after it, start, end)` of the latest retires, oldest first.
 static LOG: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
-static SLOTS: AtomicU64 = AtomicU64::new(0);
 static RETIRES: AtomicU64 = AtomicU64::new(0);
 static REOPENED: AtomicU64 = AtomicU64::new(0);
 static RACED: AtomicU64 = AtomicU64::new(0);
@@ -98,24 +97,42 @@ static VISITED: AtomicU64 = AtomicU64::new(0);
 static US_MAX: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
-pub(super) static OFF_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(super) static OFF_TEST: AtomicBool = AtomicBool::new(false);
 
+static ON_STATE: AtomicU8 = AtomicU8::new(0);
+static REGISTERED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
 pub(super) fn enabled() -> bool {
     #[cfg(test)]
     if OFF_TEST.load(Ordering::Relaxed) {
         return false;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_STAMP_INDEX").is_some_and(|v| v == "0"))
+    match ON_STATE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => enabled_cold(),
+    }
+}
+
+#[cold]
+fn enabled_cold() -> bool {
+    let on = !std::env::var_os("VICTORY_STAMP_INDEX").is_some_and(|v| v == "0");
+    ON_STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
 }
 
 fn shard_of(slot: u64) -> &'static Mutex<Option<Shard>> {
     &INDEX[((slot >> 5) as usize) & (SHARDS - 1)]
 }
 
+fn total_slots() -> u64 {
+    INDEX.iter().filter_map(|cell| cell.lock().as_ref().map(|s| s.by_slot.len() as u64)).sum()
+}
+
 fn fields(out: &mut Vec<(String, u64)>) {
+    out.push(("stamp_index.slots".to_owned(), total_slots()));
     for (name, v) in [
-        ("slots", &SLOTS),
         ("retires", &RETIRES),
         ("reopened", &REOPENED),
         ("raced", &RACED),
@@ -128,9 +145,20 @@ fn fields(out: &mut Vec<(String, u64)>) {
     }
 }
 
+#[inline]
 fn register() {
+    if !REGISTERED.load(Ordering::Relaxed) {
+        register_cold();
+    }
+}
+
+#[cold]
+fn register_cold() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| crate::counters::register_provider(fields));
+    ONCE.call_once(|| {
+        crate::counters::register_provider(fields);
+        REGISTERED.store(true, Ordering::Relaxed);
+    });
 }
 
 /// The retire epoch; a stamp reads it before it asks for a device address.
@@ -153,8 +181,7 @@ pub(super) fn note_dev(slot: u64, target: u64, dev: u64, byte_size: u32, since: 
     if !enabled() {
         return;
     }
-    register();
-    let sparse_span = (target != 0 && crate::phys::vram_tiles::is_window_bda(dev))
+    let sparse_span = (target != 0 && byte_size > 1 && crate::phys::vram_tiles::is_window_bda(dev))
         .then(|| stamp_spans::multi_tile_span(target, u64::from(byte_size)))
         .flatten();
     let recent_val = match sparse_span {
@@ -163,8 +190,8 @@ pub(super) fn note_dev(slot: u64, target: u64, dev: u64, byte_size: u32, since: 
     };
     let bucket = (slot >> 5) as usize;
     if !RECENT.with(|r| VERSIONS.seen(r, bucket, slot, recent_val)) {
+        register();
         let mut had_sparse = false;
-        let mut remembered = false;
         {
             let mut guard = shard_of(slot).lock();
             if target == 0 {
@@ -173,40 +200,42 @@ pub(super) fn note_dev(slot: u64, target: u64, dev: u64, byte_size: u32, since: 
                 {
                     VERSIONS.invalidate(bucket);
                     shard.unlink(slot, old);
-                    SLOTS.fetch_sub(1, Ordering::Relaxed);
                     had_sparse = was_sparse;
                 }
+                // Remember under the shard lock so the version matches the state we observed.
+                RECENT.with(|r| VERSIONS.remember(r, bucket, slot, 0));
             } else {
+                use std::collections::hash_map::Entry as HashEntry;
                 let shard = guard.get_or_insert_with(Shard::default);
                 let is_sparse = sparse_span.is_some();
-                match shard.by_slot.get(&slot).copied() {
-                    Some((old, was_sparse)) if old == target => {
+                let at_cap = shard.by_slot.len() >= PER_SHARD;
+                match shard.by_slot.entry(slot) {
+                    HashEntry::Occupied(mut e) => {
+                        let (old, was_sparse) = *e.get();
                         had_sparse = was_sparse;
-                        if was_sparse != is_sparse {
-                            shard.by_slot.insert(slot, (target, is_sparse));
+                        if old == target {
+                            if was_sparse != is_sparse {
+                                e.get_mut().1 = is_sparse;
+                            }
+                        } else {
+                            VERSIONS.invalidate(bucket);
+                            e.insert((target, is_sparse));
+                            shard.unlink(slot, old);
+                            shard.by_target.entry(target).or_default().push(slot);
                         }
-                        remembered = true;
                     }
-                    Some((old, was_sparse)) => {
-                        had_sparse = was_sparse;
+                    HashEntry::Vacant(e) => {
+                        if at_cap {
+                            DROPPED.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
                         VERSIONS.invalidate(bucket);
-                        shard.unlink(slot, old);
-                        shard.by_slot.insert(slot, (target, is_sparse));
+                        e.insert((target, is_sparse));
                         shard.by_target.entry(target).or_default().push(slot);
-                        remembered = true;
-                    }
-                    None if shard.by_slot.len() >= PER_SHARD => {
-                        DROPPED.fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                    None => {
-                        VERSIONS.invalidate(bucket);
-                        shard.by_slot.insert(slot, (target, is_sparse));
-                        shard.by_target.entry(target).or_default().push(slot);
-                        SLOTS.fetch_add(1, Ordering::Relaxed);
-                        remembered = true;
                     }
                 }
+                // Remember under the shard lock so the version cannot be bumped out from under us.
+                RECENT.with(|r| VERSIONS.remember(r, bucket, slot, recent_val));
             }
         }
         if let Some(span) = sparse_span {
@@ -217,9 +246,8 @@ pub(super) fn note_dev(slot: u64, target: u64, dev: u64, byte_size: u32, since: 
         if target == 0 {
             return;
         }
-        if remembered {
-            RECENT.with(|r| VERSIONS.remember(r, bucket, slot, recent_val));
-        }
+    } else if target == 0 {
+        return;
     }
     let len = u64::from(byte_size).max(1);
     if retired_since(since, target, len) && crate::resource::device_address_for(target, u64::from(byte_size)) != dev {
@@ -324,17 +352,20 @@ fn take_range(start: u64, end: u64) -> Vec<u64> {
     for cell in &INDEX {
         let mut guard = cell.lock();
         let Some(shard) = guard.as_mut() else { continue };
+        if shard.by_target.is_empty() {
+            continue;
+        }
         let keys: SmallVec<[u64; 8]> = shard.by_target.range(start..end).map(|(k, _)| *k).collect();
         for k in keys {
             visited += 1;
             let Some(slots) = shard.by_target.remove(&k) else { continue };
             for s in slots {
-                if let Some(&(t, was_sparse)) = shard.by_slot.get(&s)
-                    && t == k
+                use std::collections::hash_map::Entry as HashEntry;
+                if let HashEntry::Occupied(e) = shard.by_slot.entry(s)
+                    && e.get().0 == k
                 {
+                    let (_, was_sparse) = e.remove();
                     VERSIONS.invalidate((s >> 5) as usize);
-                    shard.by_slot.remove(&s);
-                    SLOTS.fetch_sub(1, Ordering::Relaxed);
                     if was_sparse {
                         sparse_unlink.push(s);
                     }
@@ -353,7 +384,6 @@ fn take_range(start: u64, end: u64) -> Vec<u64> {
         {
             VERSIONS.invalidate((s >> 5) as usize);
             shard.unlink(s, t);
-            SLOTS.fetch_sub(1, Ordering::Relaxed);
         }
         out.push(s);
     }
@@ -391,17 +421,21 @@ pub(crate) fn forget_slots(start: u64, end: u64) {
     for cell in &INDEX {
         let mut guard = cell.lock();
         let Some(shard) = guard.as_mut() else { continue };
-        let gone: Vec<(u64, u64)> = shard
-            .by_slot
-            .iter()
-            .filter(|(s, _)| (start..end).contains(*s))
-            .map(|(s, &(t, _))| (*s, t))
-            .collect();
+        if shard.by_slot.is_empty() {
+            continue;
+        }
+        let mut gone: SmallVec<[(u64, u64); 16]> = SmallVec::new();
+        shard.by_slot.retain(|&s, &mut (t, _)| {
+            if (start..end).contains(&s) {
+                gone.push((s, t));
+                false
+            } else {
+                true
+            }
+        });
         for (s, t) in gone {
             VERSIONS.invalidate((s >> 5) as usize);
-            shard.by_slot.remove(&s);
             shard.unlink(s, t);
-            SLOTS.fetch_sub(1, Ordering::Relaxed);
         }
     }
     stamp_spans::forget_slots(start, end);

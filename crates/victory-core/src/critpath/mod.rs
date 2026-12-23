@@ -22,7 +22,7 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 
@@ -62,18 +62,53 @@ pub(crate) const DUMP_EVERY_MS: u64 = 200;
 pub(crate) static STATE: AtomicU8 = AtomicU8::new(0);
 pub(crate) static SIGNALS: AtomicU8 = AtomicU8::new(0);
 static ORIGIN: OnceLock<(Instant, u64)> = OnceLock::new();
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+static ORIGIN_NS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[inline]
+fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid writable `timespec` for `CLOCK_MONOTONIC`.
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+    }
+    (ts.tv_sec as u64).wrapping_mul(1_000_000_000).wrapping_add(ts.tv_nsec as u64)
+}
 
 pub(crate) fn origin() -> &'static (Instant, u64) {
     ORIGIN.get_or_init(|| {
         let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
-        (Instant::now(), unix)
+        let inst = Instant::now();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        ORIGIN_NS.store(monotonic_ns().max(1), Relaxed);
+        (inst, unix)
     })
 }
 
 /// ns on the recorder's clock, never 0.
 #[inline]
 pub fn now_ns() -> u64 {
-    origin().0.elapsed().as_nanos() as u64 + 1
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let base = ORIGIN_NS.load(Relaxed);
+        if base != 0 {
+            return monotonic_ns().saturating_sub(base).saturating_add(1);
+        }
+        now_ns_cold()
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        origin().0.elapsed().as_nanos() as u64 + 1
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cold]
+#[inline(never)]
+fn now_ns_cold() -> u64 {
+    let _ = origin();
+    monotonic_ns().saturating_sub(ORIGIN_NS.load(Relaxed)).saturating_add(1)
 }
 
 /// Whether the recorder runs. One relaxed load once decided.
@@ -202,79 +237,124 @@ pub fn thread_id() -> u32 {
     .unwrap_or(NO_THREAD)
 }
 
-fn push(mut ev: Event) {
-    let _ = LOCAL.try_with(|l| {
-        if l.tid.get() == NO_RING {
-            register(l);
-        }
-        if let Some(ring) = l.ring.get() {
-            ev.tid = l.tid.get();
-            ring.push(&ev);
-        }
-    });
+#[inline]
+fn push_local(l: &Local, mut ev: Event) {
+    let mut tid = l.tid.get();
+    if tid == NO_RING {
+        register(l);
+        tid = l.tid.get();
+    }
+    if let Some(ring) = l.ring.get() {
+        ev.tid = tid;
+        ring.push(&ev);
+    }
+}
+
+fn push(ev: Event) {
+    let _ = LOCAL.try_with(|l| push_local(l, ev));
+}
+
+#[inline]
+fn emit_burst(l: &Local, b: Burst) {
+    let mut ev = Event::new(Kind::Span, b.last);
+    (ev.a, ev.b, ev.c, ev.d, ev.flags) = (b.first, u64::from(b.family), b.count, b.busy, span_flags::APPORTION);
+    push_local(l, ev);
 }
 
 fn flush_slot(l: &Local, i: usize) {
     let b = l.bursts[i].replace(Burst::EMPTY);
     l.live.set(l.live.get() & !(1 << i));
     if b.count > 0 {
-        let mut ev = Event::new(Kind::Span, b.last);
-        (ev.a, ev.b, ev.c, ev.d, ev.flags) = (b.first, u64::from(b.family), b.count, b.busy, span_flags::APPORTION);
-        push(ev);
+        emit_burst(l, b);
     }
+}
+
+#[inline]
+fn flush_bursts_only_local(l: &Local) {
+    let mut live = l.live.get();
+    while live != 0 {
+        flush_slot(l, live.trailing_zeros() as usize);
+        live &= live - 1;
+    }
+    hle::flush(l);
 }
 
 /// Writes out every pending burst of this thread. Called before any exact event, so a burst never spans a
 /// wait. It also ends the thread's run of `Sleep(0)` calls (`spin`).
 fn flush_bursts() {
-    flush_bursts_only();
-    let _ = LOCAL.try_with(spin::flush);
+    let _ = LOCAL.try_with(|l| {
+        flush_bursts_only_local(l);
+        spin::flush(l);
+    });
 }
 
 /// [`flush_bursts`] without ending the spin run: for an HLE call, which a spin run is made of.
 fn flush_bursts_only() {
-    let _ = LOCAL.try_with(|l| {
-        let mut live = l.live.get();
-        while live != 0 {
-            flush_slot(l, live.trailing_zeros() as usize);
-            live &= live - 1;
-        }
-        hle::flush(l);
-    });
+    let _ = LOCAL.try_with(flush_bursts_only_local);
 }
 
 /// The slot `family`'s burst is in, or is to be put in (flushing what it evicts).
+#[inline]
 fn slot_of(l: &Local, family: u16) -> usize {
     let own = usize::from(family.wrapping_sub(event::FAMILY_OWN));
     if own < OWN_SLOTS {
         return own;
     }
-    let held = |i: usize| l.bursts[i].get();
-    if let Some(i) = (OWN_SLOTS..NB).find(|&i| held(i).count > 0 && held(i).family == family) {
-        return i;
-    }
-    (OWN_SLOTS..NB).find(|&i| held(i).count == 0).unwrap_or_else(|| {
-        flush_slot(l, OWN_SLOTS);
-        OWN_SLOTS
-    })
+    slot_of_other(l, family)
 }
 
-fn burst_add(family: u16, begin: u64, end: u64, busy: u64) {
-    let _ = LOCAL.try_with(|l| {
-        let i = slot_of(l, family);
-        if l.bursts[i].get().count > 0 && begin.saturating_sub(l.bursts[i].get().last) > BURST_GAP_NS {
-            flush_slot(l, i);
+#[inline]
+fn slot_of_other(l: &Local, family: u16) -> usize {
+    let live = l.live.get();
+    let mut m = live >> OWN_SLOTS;
+    while m != 0 {
+        let i = OWN_SLOTS + m.trailing_zeros() as usize;
+        // SAFETY: `Local` is thread-local and no other reference to `bursts[i]` is active.
+        let b = unsafe { &*l.bursts[i].as_ptr() };
+        if b.count > 0 && b.family == family {
+            return i;
         }
-        let mut b = l.bursts[i].get();
-        if b.count == 0 {
-            b = Burst { family, count: 0, first: begin, last: end, busy: 0 };
+        m &= m - 1;
+    }
+    let free = (!live) >> OWN_SLOTS;
+    if free != 0 {
+        let i = OWN_SLOTS + free.trailing_zeros() as usize;
+        if i < NB {
+            return i;
         }
-        b.count += 1;
-        b.last = b.last.max(end);
-        b.busy += busy;
-        l.bursts[i].set(b);
-        l.live.set(l.live.get() | 1 << i);
-    });
+    }
+    flush_slot(l, OWN_SLOTS);
+    OWN_SLOTS
+}
+
+#[inline]
+pub(super) fn burst_add_local(l: &Local, family: u16, begin: u64, end: u64, busy: u64) {
+    let i = slot_of(l, family);
+    let flushed = {
+        // SAFETY: `Local` is thread-local, `bursts[i]` has no other active reference,
+        // and no recorder code runs while `b` is borrowed.
+        let b = unsafe { &mut *l.bursts[i].as_ptr() };
+        if b.count > 0 {
+            if begin.saturating_sub(b.last) <= BURST_GAP_NS {
+                b.count += 1;
+                if end > b.last {
+                    b.last = end;
+                }
+                b.busy += busy;
+                return;
+            }
+            let old = *b;
+            *b = Burst { family, count: 1, first: begin, last: end, busy };
+            Some(old)
+        } else {
+            *b = Burst { family, count: 1, first: begin, last: end, busy };
+            l.live.set(l.live.get() | (1u64 << i));
+            None
+        }
+    };
+    if let Some(old) = flushed {
+        emit_burst(l, old);
+    }
 }
 
 /// How a stage span is written.
@@ -320,32 +400,31 @@ pub fn stage_end(family: u16, begin: u64, mode: StageMode) {
         return;
     }
     let end = now_ns();
-    let started = LOCAL
-        .try_with(|l| {
-            let d = l.depth.get().saturating_sub(1);
-            l.depth.set(d);
-            if d == 0 {
-                l.nested.set(l.nested.get() + end.saturating_sub(begin));
-            }
-            l.sched.get(d as usize).and_then(Cell::take)
-        })
-        .unwrap_or(None);
-    match mode {
-        StageMode::Burst => burst_add(family, begin, end, end.saturating_sub(begin)),
-        StageMode::Exact => {
-            flush_bursts();
-            let mut ev = Event::new(Kind::Span, end);
-            (ev.a, ev.b, ev.c, ev.d) = (begin, u64::from(family), 1, end.saturating_sub(begin));
-            if let Some(from) = started
-                && let Some(to) = sched::thread_sched()
-            {
-                let ran = from.since(to);
-                (ev.c, ev.d) = (from.cpu_ns, from.delay_ns);
-                (ev.e, ev.f, ev.flags) = (ran.cpu_ns, ran.delay_ns, span_flags::CPU | span_flags::CUM);
-            }
-            push(ev);
+    let _ = LOCAL.try_with(|l| {
+        let d = l.depth.get().saturating_sub(1);
+        l.depth.set(d);
+        if d == 0 {
+            l.nested.set(l.nested.get() + end.saturating_sub(begin));
         }
-    }
+        let started = l.sched.get(d as usize).and_then(Cell::take);
+        match mode {
+            StageMode::Burst => burst_add_local(l, family, begin, end, end.saturating_sub(begin)),
+            StageMode::Exact => {
+                flush_bursts_only_local(l);
+                spin::flush(l);
+                let mut ev = Event::new(Kind::Span, end);
+                (ev.a, ev.b, ev.c, ev.d) = (begin, u64::from(family), 1, end.saturating_sub(begin));
+                if let Some(from) = started
+                    && let Some(to) = sched::thread_sched()
+                {
+                    let ran = from.since(to);
+                    (ev.c, ev.d) = (from.cpu_ns, from.delay_ns);
+                    (ev.e, ev.f, ev.flags) = (ran.cpu_ns, ran.delay_ns, span_flags::CPU | span_flags::CUM);
+                }
+                push_local(l, ev);
+            }
+        }
+    });
 }
 
 /// An exact span of `family` from now to its drop (cheap no-op while the recorder is off): for a stage of our own

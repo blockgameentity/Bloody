@@ -12,7 +12,7 @@
 use std::cell::Cell;
 
 use super::event::{self, FAM_RECORD_OTHER};
-use super::{LOCAL, burst_add, flush_bursts, now_ns, on};
+use super::{LOCAL, burst_add_local, flush_bursts, now_ns, on};
 
 /// Parts one hook call can name; a further one stays in the hook's own time.
 const PARTS: usize = 8;
@@ -53,12 +53,13 @@ fn open(family: u16) -> RecGuard {
     let begin = now_ns();
     let (nested0, holds) = LOCAL
         .try_with(|l| {
+            let nested = l.nested.get();
             let holds = l.hook.mark.get().0 == 0;
             if holds {
-                l.hook.mark.set((begin, l.nested.get()));
+                l.hook.mark.set((begin, nested));
                 l.hook.used.set(0);
             }
-            (l.nested.get(), holds)
+            (nested, holds)
         })
         .unwrap_or((0, false));
     let family = if family < event::FAMILY_OWN { FAM_RECORD_OTHER } else { family };
@@ -102,20 +103,21 @@ impl Drop for RecGuard {
     fn drop(&mut self) {
         if self.begin != 0 {
             let end = now_ns();
-            let inner = LOCAL
-                .try_with(|l| {
-                    if self.holds {
-                        l.hook.mark.set((0, 0));
-                        for p in &l.hook.parts[..l.hook.used.replace(0)] {
+            let _ = LOCAL.try_with(|l| {
+                if self.holds {
+                    l.hook.mark.set((0, 0));
+                    let used = l.hook.used.get();
+                    if used != 0 {
+                        l.hook.used.set(0);
+                        for p in &l.hook.parts[..used] {
                             let (part, ns) = p.get();
-                            burst_add(part, self.begin, end, ns);
+                            burst_add_local(l, part, self.begin, end, ns);
                         }
                     }
-                    l.nested.get()
-                })
-                .unwrap_or(0)
-                .saturating_sub(self.nested0);
-            burst_add(self.family, self.begin, end, end.saturating_sub(self.begin).saturating_sub(inner));
+                }
+                let inner = l.nested.get().saturating_sub(self.nested0);
+                burst_add_local(l, self.family, self.begin, end, end.saturating_sub(self.begin).saturating_sub(inner));
+            });
         }
     }
 }

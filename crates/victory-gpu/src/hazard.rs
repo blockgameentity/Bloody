@@ -19,8 +19,11 @@
 //! The first few of each are logged with `hazard:` so the soak report lists
 //! them; the counters go to the counters file through a provider.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 use crate::resource::ResourceDesc;
 
@@ -58,8 +61,8 @@ pub(crate) struct Found {
 /// `starts` finds a key's entry again.
 #[derive(Default)]
 pub(crate) struct Tracker {
-    by_start: BTreeMap<u64, Vec<Entry>>,
-    starts: HashMap<usize, u64>,
+    by_start: BTreeMap<u64, SmallVec<[Entry; 2]>>,
+    starts: FxHashMap<usize, u64>,
     // High-water mark, including retired images. An overestimate only
     // widens the search. No deletion needs to rescan the interval map.
     max_span: u64,
@@ -69,9 +72,15 @@ impl Tracker {
     /// Records a bind; returns images of other keys that overlap the range and
     /// make this bind a hazard (`Sampled`: they were GPU-written; `Storage`:
     /// they exist at all, so something may read them while this one writes).
-    pub(crate) fn bind(&mut self, side: Side, key: usize, start: u64, size: u64, shape: Shape, frame: u64) -> Vec<Found> {
+    #[cfg(test)]
+    pub(crate) fn bind(&mut self, side: Side, key: usize, start: u64, size: u64, shape: Shape, frame: u64) -> SmallVec<[Found; 2]> {
+        self.bind_inner(side, key, start, size, shape, frame).0
+    }
+
+    /// [`Self::bind`], also returning `(prev_written, now_written)` so `note_bind` avoids two extra lookups.
+    fn bind_inner(&mut self, side: Side, key: usize, start: u64, size: u64, shape: Shape, frame: u64) -> (SmallVec<[Found; 2]>, bool, bool) {
         let end = start.saturating_add(size.max(1));
-        let mut found = Vec::new();
+        let mut found: SmallVec<[Found; 2]> = SmallVec::new();
         // An earlier image overlaps only if s + span > start. Bound both
         // ends before walking the tree under the shared tracker lock.
         let lower = start.saturating_sub(self.max_span.saturating_sub(1));
@@ -89,28 +98,34 @@ impl Tracker {
                 }
             }
         }
-        let mut written = false;
-        let mut last = 0;
-        if let Some(old) = self.starts.get(&key).copied()
+        let old_start = self.starts.get(&key).copied();
+        if old_start == Some(start)
+            && let Some(list) = self.by_start.get_mut(&start)
+            && let Some(e) = list.iter_mut().find(|e| e.key == key)
+        {
+            let prev_written = e.written;
+            e.end = end;
+            e.shape = shape;
+            if side == Side::Storage {
+                e.written = true;
+                e.last_storage_frame = frame;
+            }
+            return (found, prev_written, e.written);
+        }
+        let mut prev_written = false;
+        if let Some(old) = old_start
             && let Some(list) = self.by_start.get_mut(&old)
             && let Some(i) = list.iter().position(|e| e.key == key)
         {
-            let e = list.swap_remove(i);
-            if old == start {
-                written = e.written;
-                last = e.last_storage_frame;
-            }
+            prev_written = list.swap_remove(i).written;
             if list.is_empty() {
                 self.by_start.remove(&old);
             }
         }
-        if side == Side::Storage {
-            written = true;
-            last = frame;
-        }
+        let (written, last) = if side == Side::Storage { (true, frame) } else { (false, 0) };
         self.by_start.entry(start).or_default().push(Entry { key, end, shape, written, last_storage_frame: last });
         self.starts.insert(key, start);
-        found
+        (found, prev_written, written)
     }
 
     /// Forgets `key`; returns whether it was GPU-written, with its range.
@@ -196,14 +211,28 @@ fn texels_alike(a: u32, b: u32) -> bool {
         }
 }
 
+static ALIAS_FORMAT_STATE: AtomicU8 = AtomicU8::new(0);
+static REGISTERED: AtomicBool = AtomicBool::new(false);
+
 /// `VICTORY_ALIAS_FORMAT=0` takes a written alias of any texel size (the old pick).
+#[inline]
 fn alias_format() -> bool {
     #[cfg(test)]
     if let Some(on) = ALIAS_FORMAT_TEST.with(std::cell::Cell::get) {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_FORMAT").is_none_or(|v| v != "0"))
+    match ALIAS_FORMAT_STATE.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => alias_format_cold(),
+    }
+}
+
+#[cold]
+fn alias_format_cold() -> bool {
+    let on = std::env::var_os("VICTORY_ALIAS_FORMAT").is_none_or(|v| v != "0");
+    ALIAS_FORMAT_STATE.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }
 
 #[cfg(test)]
@@ -219,7 +248,22 @@ static ALIASED: AtomicU64 = AtomicU64::new(0);
 static ALIAS_REFUSED: AtomicU64 = AtomicU64::new(0);
 static SUPERSEDED: AtomicU64 = AtomicU64::new(0);
 static BINDS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-static ONCE: std::sync::Once = std::sync::Once::new();
+
+#[inline]
+fn register() {
+    if !REGISTERED.load(Relaxed) {
+        register_cold();
+    }
+}
+
+#[cold]
+fn register_cold() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        crate::counters::register_provider(fields);
+        REGISTERED.store(true, Relaxed);
+    });
+}
 
 /// Why a GPU-written image was retired.
 #[derive(Clone, Copy, Debug)]
@@ -292,7 +336,7 @@ fn maybe_written(v: u64) -> bool {
 /// storage view). `key` is the target key, `addr` the title memory it shows.
 pub(crate) fn note_bind(side: Side, key: usize, addr: u64, desc: &ResourceDesc, via: &str) {
     if addr < 0x10000 { return; }
-    ONCE.call_once(|| crate::counters::register_provider(fields));
+    register();
     BINDS[side as usize].fetch_add(1, Relaxed);
     let (size, frame, shape) = (span(desc), crate::frame::current(), desc.shape_summary());
     let end = addr.saturating_add(size.max(1));
@@ -302,9 +346,8 @@ pub(crate) fn note_bind(side: Side, key: usize, addr: u64, desc: &ResourceDesc, 
     let found = {
         let mut g = TRACKER.write();
         let t = g.get_or_insert_with(Tracker::default);
-        let prev = t.is_written(key);
-        let found = t.bind(side, key, addr, size, shape, frame);
-        if t.is_written(key) {
+        let (found, prev, now_written) = t.bind_inner(side, key, addr, size, shape, frame);
+        if now_written {
             bloom_insert(addr);
             bloom_insert(key as u64);
             if !prev { WRITTEN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release); }
@@ -354,7 +397,7 @@ pub(crate) fn written_alias(addr: u64, desc: &ResourceDesc) -> Option<usize> {
         });
         (key, refused.map(|e| (e.key, e.shape.1)))
     };
-    ONCE.call_once(|| crate::counters::register_provider(fields));
+    register();
     if let Some((other, format)) = refused {
         let n = ALIAS_REFUSED.fetch_add(1, Relaxed) + 1;
         if n <= LOG_FIRST || n.is_power_of_two() {
@@ -401,7 +444,7 @@ pub(crate) fn retiring(key: usize, reason: Reason) {
     if !maybe_written(key as u64) { return; }
     let (written, shape) = TRACKER.read().as_ref().and_then(|t| t.entry(key)).map_or((false, None), |e| (e.written, Some(e.shape)));
     if !written { return; }
-    ONCE.call_once(|| crate::counters::register_provider(fields));
+    register();
     let n = RETIRED[reason as usize].fetch_add(1, Relaxed);
     if n < LOG_FIRST {
         tracing::warn!("hazard: gpu_written_retired reason={} key={key:#x} frame={} shape={shape:?}", reason.name(), crate::frame::current());
@@ -448,8 +491,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("hazard.binds.sampled".into(), BINDS[0].load(Relaxed)));
     out.push(("hazard.binds.storage".into(), BINDS[1].load(Relaxed)));
     let (images, written) = TRACKER.read().as_ref().map_or((0, 0), |t| {
-        let all: Vec<&Entry> = t.by_start.values().flatten().collect();
-        (all.len() as u64, all.iter().filter(|e| e.written).count() as u64)
+        t.by_start.values().flatten().fold((0u64, 0u64), |(n, w), e| (n + 1, w + u64::from(e.written)))
     });
     out.push(("hazard.images".into(), images));
     out.push(("hazard.images_gpu_written".into(), written));
