@@ -29,6 +29,8 @@
 //!   window cut), so a view is not promoted half by one drain (a half-tiled view is `mixed`);
 //! * a CPU fault or a texture-maker demotion quarantines its 1 MiB windows (`vram_tiles_hot_quarantine.rs`).
 //!
+//! Since 2026-12-24 the default is `vram_tiles_hot_order.rs` (`VICTORY_PROMOTE_ORDER`): the same heat orders the drains, nothing is dropped.
+//!
 //! Needs the census (`VICTORY_PLACEMENT_STATS` not `0`): without it nothing would ever be hot. Counters
 //! `vram_tiles.hot.*`; `vram_tiles.demoted_by.*` splits the demotions by cause (the churn the probe brought).
 
@@ -46,6 +48,8 @@ use super::demote::DemotePolicy;
 
 #[path = "vram_tiles_hot_quarantine.rs"]
 pub(super) mod quarantine;
+#[path = "vram_tiles_hot_order.rs"]
+pub(super) mod order;
 
 /// Most windows a single census sighting touches (a 512 MiB view marks the first 64 windows).
 const NOTE_WINDOWS_MAX: u64 = 64;
@@ -148,7 +152,7 @@ static NOTES: AtomicU64 = AtomicU64::new(0);
 /// The census saw a view `[address, address + len)` read or written from host memory although nothing
 /// prevents a tile: its windows get hotter.
 pub(crate) fn note_host_view(address: u64, len: u64) {
-    if !enabled() || len == 0 {
+    if len == 0 || !(enabled() || order::enabled()) {
         return;
     }
     NOTES.fetch_add(1, Relaxed);
@@ -306,6 +310,11 @@ pub(super) fn pick(ranges: Vec<(u64, u64)>) -> (Vec<(u64, u64)>, Vec<(u64, u64)>
 pub(super) static DEMOTED_BY: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 const DEMOTED_NAMES: [&str; 7] = ["no_ban", "written", "mark_host", "fault", "mixed", "mixed_hold", "texture"];
 
+/// Tiles demoted because the CPU touched them: each stopped a thread of the title in the fault service.
+pub(super) fn fault_demotions() -> u64 {
+    DEMOTED_BY[DemotePolicy::FaultCooldown.slot()].load(Relaxed)
+}
+
 pub(super) fn note_demote(policy: DemotePolicy, aliases: &[u64]) {
     DEMOTED_BY[policy.slot()].fetch_add(1, Relaxed);
     quarantine::note(policy, aliases);
@@ -329,6 +338,7 @@ pub(super) fn push(out: &mut Vec<(String, u64)>) {
         out.push((format!("vram_tiles.demoted_by.{name}"), cell.load(Relaxed)));
     }
     quarantine::push(out);
+    order::push(out);
 }
 
 #[cfg(test)]

@@ -25,7 +25,8 @@
 //! probe on, 3.5x the tiles promoted, CPU texture maker faulting, 8.0 -> 4.5 fps). So when the probe is not
 //! switched on (`VICTORY_HOLE_PROBE`, hot-first), the promote worker **sleeps outside the lock** what the walk
 //! cost: `VICTORY_SEEK_PACE_US` per 64 KiB tile of the window (default 2000 ~ w116's 2.3 ms and the hot-first
-//! cold meter's 512 tiles/s; `0` = unpaced, i.e. the probe's rate).
+//! cold meter's 512 tiles/s; `0` = unpaced, i.e. the probe's rate). Since 2026-12-24 that is the price of a tile the GPU was not seen
+//! reading from host memory, and the most any tile costs (`vram_tiles_govern`: `VICTORY_PROMOTE_GOVERN`, `VICTORY_PROMOTE_ORDER`).
 
 use std::sync::OnceLock;
 

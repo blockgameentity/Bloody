@@ -275,6 +275,7 @@ fn pace_decision(pace: Duration) -> Duration {
             Duration::ZERO
         }
         Pace::Owe => {
+            let pace = super::pace::govern::charge(pace);
             OWED.with(|o| o.set(o.get() + pace));
             PACE_OWED_US.fetch_add(pace.as_micros() as u64, Relaxed);
             Duration::ZERO
@@ -303,12 +304,17 @@ fn decide(pace: Duration, worker: bool, nopace: bool, after: bool) -> Pace {
     }
 }
 
-/// Sleeps what this thread owes for its last batches (the promote worker, after its batch went to the pipe).
-pub(super) fn pay_pace() {
+/// Sleeps what this thread owes for its last batch (the promote worker, after the batch went to the pipe), less the `work` the batch took
+/// (`vram_tiles_govern`, which adds the relief after a contended `mprotect`).
+pub(super) fn pay_pace(work: Duration) {
+    if !WORKER.with(Cell::get) {
+        return;
+    }
     let owed = OWED.with(|o| o.replace(Duration::ZERO));
-    if !owed.is_zero() {
-        std::thread::sleep(owed);
-        PACE_PAID_US.fetch_add(owed.as_micros() as u64, Relaxed);
+    let sleep = super::pace::govern::settle(owed, work);
+    if !sleep.is_zero() {
+        std::thread::sleep(sleep);
+        PACE_PAID_US.fetch_add(sleep.as_micros() as u64, Relaxed);
     }
 }
 

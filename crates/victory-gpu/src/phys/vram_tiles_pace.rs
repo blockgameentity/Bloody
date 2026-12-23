@@ -9,6 +9,9 @@
 //! delayed. `VICTORY_VRAM_PROMOTE_PACE=0` = old (no sleep), `VICTORY_VRAM_PROMOTE_DUTY_PCT=<1..99>`
 //! (default 33), `VICTORY_VRAM_PROMOTE_PACE_MAX_MS` (default 100) bounds one sleep.
 
+#[path = "vram_tiles_govern.rs"]
+pub(super) mod govern;
+
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
@@ -86,6 +89,7 @@ pub(super) fn push(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.async.pace_slept_us".into(), SLEPT_US.load(Relaxed)));
     out.push(("vram_tiles.async.pace_fruitful_sleeps".into(), FRUITFUL_SLEEPS.load(Relaxed)));
     out.push(("vram_tiles.async.pace_fruitful_slept_us".into(), FRUITFUL_SLEPT_US.load(Relaxed)));
+    govern::push(out);
 }
 
 #[cfg(test)]

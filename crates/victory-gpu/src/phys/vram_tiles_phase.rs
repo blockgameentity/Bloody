@@ -465,6 +465,7 @@ pub(super) fn protect_batch(tiles: &[(&[u64], bool)], fast: bool) -> bool {
         };
         t.end(&PROTECT_WALL, &PROTECT_CPU);
         let us = clock.elapsed().as_micros() as u64;
+        super::pace::govern::note_protect(us);
         PROTECT_MAX_US.fetch_max(us, Relaxed);
         if us > 5_000 {
             PROTECT_OVER_5MS.fetch_add(1, Relaxed);

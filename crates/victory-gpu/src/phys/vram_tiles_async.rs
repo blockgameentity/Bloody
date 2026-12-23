@@ -207,6 +207,39 @@ impl Queue {
         batch
     }
 
+    /// Moves the parts of the pending ranges that `choose` answers in flight, in its order; the rest stays pending as it is.
+    fn take_chosen(&mut self, choose: impl FnOnce(&BTreeMap<u64, u64>) -> Vec<super::hot::Piece>) -> Vec<super::hot::Piece> {
+        let mut chosen = choose(&self.pending);
+        chosen.retain(|p| {
+            let Some((&start, &end)) = self.pending.range(..=p.lo).next_back().filter(|&(_, &end)| end >= p.hi) else {
+                debug_assert!(false, "{p:x?} is no part of a pending range");
+                return false;
+            };
+            self.pending.remove(&start);
+            if start < p.lo {
+                self.pending.insert(start, p.lo);
+            }
+            if end > p.hi {
+                self.pending.insert(p.hi, end);
+            }
+            self.forget(p.lo, p.hi);
+            self.held.insert(p.lo, (p.hi, None));
+            true
+        });
+        chosen
+    }
+
+    /// Puts ranges a drain took and did not walk back into the queue. Returns how many a full queue refused.
+    fn give_back(&mut self, batch: &[(u64, u64)]) -> u64 {
+        let mut refused = 0;
+        for &(address, span) in batch {
+            let hi = address.saturating_add(span);
+            self.forget(address, hi);
+            refused += u64::from(self.join(address, hi).is_none());
+        }
+        refused
+    }
+
     /// Where the page at `at` stands in the queue (what the placement census says about a view that is
     /// not promoted yet): waiting for the worker, being walked, answered lately, or never asked.
     fn state_at(&self, at: u64, now: Instant) -> AskState {
@@ -441,6 +474,9 @@ fn worker() {
         victory_vulkan::sparse_window::slabs::relax_fence_wait(true);
     }
     loop {
+        // Which pieces of the batch are hot (`hot::order`; empty without it).
+        let mut heat = Vec::new();
+        let ordered = !super::hot::enabled() && super::hot::order::enabled();
         let batch: Vec<(u64, u64)> = {
             let mut q = QUEUE.lock();
             while q.as_ref().is_none_or(|q| q.pending.is_empty()) {
@@ -448,6 +484,10 @@ fn worker() {
             }
             if super::hot::enabled() {
                 q.as_mut().map(|q| q.take_with(super::hot::pick)).unwrap_or_default()
+            } else if ordered {
+                let taken = q.as_mut().map(|q| q.take_chosen(super::hot::order::pick)).unwrap_or_default();
+                heat.extend(taken.iter().map(|p| p.heat > 0));
+                taken.iter().map(|p| (p.lo, p.hi - p.lo)).collect()
             } else {
                 q.as_mut().map(Queue::take).unwrap_or_default()
             }
@@ -463,7 +503,11 @@ fn worker() {
         let drain = stats::Drain::begin();
         let mut promoted = Vec::new();
         let mut fruitless = Vec::with_capacity(batch.len());
-        for &(address, span) in &batch {
+        for (i, &(address, span)) in batch.iter().enumerate() {
+            if ordered && i != 0 && super::hot::order::overdue(busy_since.elapsed()) {
+                break;
+            }
+            super::pace::govern::set_hot(heat.get(i).copied().unwrap_or(false));
             let before = super::PROMOTED.load(Relaxed) + super::ALIAS_BINDS.load(Relaxed) + super::pipe::submitted_tiles();
             let walk = stats::Drain::begin();
             super::batch::ensure_span(address, span);
@@ -474,11 +518,18 @@ fn worker() {
             }
             fruitless.push(!did);
         }
+        // What an overdue drain did not begin goes back to the queue (nothing without `ordered`).
+        let (batch, unwalked) = batch.split_at(fruitless.len());
         stats::note_drain(batch.len(), promoted.len());
-        QUEUE
-            .lock()
-            .get_or_insert_with(Queue::default)
-            .finish_with(&batch, &fruitless, Instant::now(), backoff_cap());
+        {
+            let mut q = QUEUE.lock();
+            let q = q.get_or_insert_with(Queue::default);
+            q.finish_with(batch, &fruitless, Instant::now(), backoff_cap());
+            DROPPED.fetch_add(q.give_back(unwalked), Relaxed);
+        }
+        if ordered {
+            super::hot::order::note_drain(busy_since.elapsed(), unwalked);
+        }
         if !promoted.is_empty() {
             // The imports of these ranges are retired only once their tiles are bound (pipelined uploads).
             super::pipe::barrier();
@@ -514,3 +565,7 @@ mod tests;
 #[cfg(test)]
 #[path = "vram_tiles_hot_queue_tests.rs"]
 mod hot_tests;
+
+#[cfg(test)]
+#[path = "vram_tiles_hot_order_tests.rs"]
+mod order_tests;

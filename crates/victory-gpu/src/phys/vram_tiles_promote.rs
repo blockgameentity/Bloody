@@ -149,8 +149,9 @@ pub(in super::super) fn ensure_span(address: u64, byte_size: u64) {
         }
         let batch_clock = std::time::Instant::now();
         let (promoted_or_skipped, batch_cacheable) = promote_batch(&batch_runs);
-        super::super::reglock::note_batch(batch_clock.elapsed().as_micros() as u64);
-        super::super::kw::pay_pace();
+        let took = batch_clock.elapsed();
+        super::super::reglock::note_batch(took.as_micros() as u64);
+        super::super::kw::pay_pace(took);
         if !batch_cacheable {
             can_cache = false;
         }

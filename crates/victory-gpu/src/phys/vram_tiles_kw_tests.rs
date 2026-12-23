@@ -78,10 +78,10 @@ fn a_paced_worker_owes_the_sleep_and_pays_the_sum_once() {
         assert_eq!(paced_sleep_now(a), Duration::ZERO);
         assert_eq!(paced_sleep_now(b), Duration::ZERO);
         let t = Instant::now();
-        pay_pace();
-        assert!(t.elapsed() >= Duration::from_millis(8), "paid the 3 + 5 ms it owed");
+        pay_pace(Duration::from_millis(2));
+        assert!(t.elapsed() >= Duration::from_millis(6), "paid the 3 + 5 ms it owed, less the 2 ms the batch took");
         let t = Instant::now();
-        pay_pace();
+        pay_pace(Duration::ZERO);
         assert!(t.elapsed() < Duration::from_millis(3), "nothing owed twice");
     })
     .join()
@@ -89,7 +89,7 @@ fn a_paced_worker_owes_the_sleep_and_pays_the_sum_once() {
     std::thread::spawn(|| {
         assert_eq!(paced_sleep_now(Duration::from_millis(9)), Duration::ZERO, "a job thread is not paced");
         let t = Instant::now();
-        pay_pace();
+        pay_pace(Duration::ZERO);
         assert!(t.elapsed() < Duration::from_millis(3));
     })
     .join()
