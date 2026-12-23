@@ -39,6 +39,44 @@ fn runs(width: u32, tail_x: u32, run: u32) -> Vec<(u32, u32)> {
 /// column xor bits, bytes)`.
 type Run = (usize, u64, u64, usize);
 
+/// A row's runs as chunks of one size, each a single load and store: the column
+/// address parts (`block | xor`), and the row's copy. The last run may be shorter
+/// and is then left out (`columns` ends before it).
+struct Fixed {
+    columns: Vec<u64>,
+    copy: fn(&[u8], &mut [u8], &[u64], u64, u64),
+    bytes: usize,
+}
+
+impl Fixed {
+    /// `None` where the runs differ in size.
+    fn new(runs: &[Run]) -> Option<Self> {
+        let (&(.., last), body) = runs.split_last()?;
+        let bytes = body.first().map_or(last, |r| r.3);
+        if last > bytes || body.iter().any(|r| r.3 != bytes) {
+            return None;
+        }
+        let copy = match bytes {
+            4 => copy_fixed::<4>,
+            8 => copy_fixed::<8>,
+            16 => copy_fixed::<16>,
+            32 => copy_fixed::<32>,
+            64 => copy_fixed::<64>,
+            _ => return None,
+        };
+        let whole = if last == bytes { runs } else { body };
+        Some(Self { columns: whole.iter().map(|r| r.1 | r.2).collect(), copy, bytes })
+    }
+}
+
+/// `row_xor` only has bits below the block's, so it flips a column's address inside its block.
+fn copy_fixed<const N: usize>(src: &[u8], out: &mut [u8], columns: &[u64], base: u64, row_xor: u64) {
+    for (out, &column) in out.as_chunks_mut::<N>().0.iter_mut().zip(columns) {
+        let at = (base + (column ^ row_xor)) as usize;
+        out.copy_from_slice(&src[at..at + N]);
+    }
+}
+
 impl Layout {
     /// Elements per copy run: `2^k` where x bits `0..k` are each exactly one
     /// address bit (`element_log2 + i`) and appear in no other.
@@ -105,9 +143,16 @@ impl Layout {
         depth_pitch: usize,
     ) {
         let columns = self.xor_columns(pattern, m);
+        let fixed = if DETILE { Fixed::new(&columns) } else { None };
         let copy_row = |dst: &mut [u8], y: u32, z: u32, linear_row: usize| {
             let (base, row_xor) = self.xor_row(pattern, m, y, first + z);
-            for &(at, block, xor, len) in &columns {
+            let mut done = 0;
+            if let Some(f) = &fixed {
+                done = f.columns.len();
+                let out = &mut dst[linear_row..][..done * f.bytes];
+                (f.copy)(src, out, &f.columns, base, row_xor);
+            }
+            for &(at, block, xor, len) in &columns[done..] {
                 let tiled = (base + block + (xor ^ row_xor)) as usize;
                 copy_run::<DETILE>(src, dst, tiled, linear_row + at, len);
             }
