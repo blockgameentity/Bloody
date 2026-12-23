@@ -440,8 +440,7 @@ pub fn of_listed(native: &NativeProgram, ours: u64) -> Result<Cut, String> {
 /// hash in [`rt_tables`]: `rt_tables::check` proves them, every walk is wired,
 /// and every walk matched the console in the simulator with hits, in every
 /// output register and field load (`archdiff/tests_rt_listed.rs`). Not here:
-/// `f5ee6f5f` and `3e239f11` (two walks each share a field load), `f5af2ebd`
-/// (no walk reached in the simulator), and what [`rt_tables`] does not prove.
+/// `f5af2ebd` (no walk reached in the simulator), and what [`rt_tables`] does not prove.
 #[rustfmt::skip]
 pub static VERIFIED: &[(usize, u64, u64)] = &[
     (3520, 0x0487af5cd93b33bd, 0xde0eb52020a91f2c), // laser light shadows
