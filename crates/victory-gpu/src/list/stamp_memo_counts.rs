@@ -50,9 +50,16 @@ fn fields(out: &mut Vec<(String, u64)>) {
 /// Counted per thread and added in batches (a shared counter per stamp is a
 /// cache line every stamping thread writes).
 pub(super) fn count(c: C) {
+    count_add(c, 1);
+}
+
+pub(super) fn count_add(c: C, delta: u32) {
+    if delta == 0 {
+        return;
+    }
     let i = c as usize;
     HERE.with(|h| {
-        let n = h[i].get() + 1;
+        let n = h[i].get() + delta;
         if n < 256 {
             h[i].set(n);
         } else {

@@ -332,6 +332,12 @@ pub(crate) fn is_dirty(key: usize) -> bool {
     super::dirty::is_dirty(key)
 }
 
+/// Snapshot of the lock-free dirty filter for read-only Blood SIMD checks: `(any, filter_on, bits_ptr)`.
+#[inline]
+pub(crate) fn dirty_snapshot() -> (bool, bool, *const u64) {
+    super::dirty::snapshot()
+}
+
 /// Pulls in the filter word [`is_dirty`] reads for `key` (a table scan's prefetch).
 #[inline]
 pub(crate) fn prefetch_dirty(key: usize) {

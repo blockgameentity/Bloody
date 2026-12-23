@@ -1,0 +1,317 @@
+//! Blood AVX2 compact hot/cold 16-way SwissMap backend for [`super`] and
+//! `table_cache::stamp_table_with`.
+//!
+//! Opt-in via `VICTORY_BLOOD_STAMP_MEMO=1` (default off so A/B runs use the same binary).
+
+use std::cell::RefCell;
+#[cfg(test)]
+use std::cell::Cell;
+
+use victory_blood::stamp_memo::{
+    BloodStampMemo, CFG_DIRTY_ANY, CFG_DIRTY_FILTER, CFG_KIND0_ON, CFG_LIVE_VULKAN,
+    CFG_RECORDING, CFG_TABLE_ALIGNED, CFG_TRACK_UNINDEXED, FLAG_HAS_KEY1, FLAG_HAS_KEYS,
+    FLAG_HAS_OWNER, FLAG_HAS_TARGET, FLAG_HAS_TILE, FLAG_KIND0, FLAG_TEX_NZ, FLAG_VOLATILE,
+    ScanParams, ScanStats, StampCold, StampHot, record_key,
+};
+
+use super::{Memo, address};
+
+#[cfg(test)]
+thread_local! {
+    /// Tests and benches: `Some(on)` overrides `VICTORY_BLOOD_STAMP_MEMO` on this thread.
+    pub(in crate::list) static TEST_ON: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Tests and benches: `Some(false)` disables the batch scanner while keeping Blood lookup/put on.
+    pub(in crate::list) static TEST_BATCH: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Tests and benches: overrides `max_log2` on this thread.
+    pub(in crate::list) static TEST_MAX_LOG2: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+#[inline]
+pub(in crate::list) fn batch_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BATCH.with(Cell::get) {
+        return on;
+    }
+    true
+}
+
+/// Whether the Blood stamp memo backend is enabled (`VICTORY_BLOOD_STAMP_MEMO=1`, default off).
+#[inline]
+pub(in crate::list) fn enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ON.with(Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BLOOD_STAMP_MEMO").is_some_and(|v| v == "1"))
+}
+
+fn max_log2() -> u32 {
+    #[cfg(test)]
+    if let Some(n) = TEST_MAX_LOG2.with(Cell::get) {
+        return n.clamp(6, 18);
+    }
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_BLOOD_STAMP_MEMO_LOG2")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(14, |n: u32| n.clamp(6, 18))
+    })
+}
+
+fn new_memo() -> BloodStampMemo {
+    let max = max_log2();
+    let init = max.min(12);
+    BloodStampMemo::new(init, max)
+}
+
+thread_local! {
+    static BLOOD_MEMO: RefCell<Option<BloodStampMemo>> = const { RefCell::new(None) };
+}
+
+#[inline]
+fn encode(m: &Memo) -> (StampHot, StampCold) {
+    let mut flags = 0u32;
+    if m.has_target {
+        flags |= FLAG_HAS_TARGET;
+    }
+    if m.volatile {
+        flags |= FLAG_VOLATILE;
+    }
+    if m.keys[0] != 0 {
+        flags |= FLAG_HAS_KEYS;
+    }
+    if m.keys[1] != 0 {
+        flags |= FLAG_HAS_KEY1;
+    }
+    if m.tex != 0 {
+        flags |= FLAG_TEX_NZ;
+    }
+    if m.owner_note != 0 {
+        flags |= FLAG_HAS_OWNER;
+    }
+    if (m.words[1] >> 30) == 0 {
+        flags |= FLAG_KIND0;
+    }
+    let (tile_gen, tile_mirrors) = match m.tile {
+        Some(t) => {
+            flags |= FLAG_HAS_TILE;
+            t.parts()
+        }
+        None => (0, 0),
+    };
+    let hot = StampHot {
+        key: record_key(m.words[0], m.words[1]),
+        dev: m.dev,
+        target: m.target,
+        gens: m.gens,
+        frame: m.frame,
+        size: m.size,
+        word6: m.word6,
+        frees: m.frees,
+        flags,
+        epoch0: m.epochs[0],
+        epoch1: m.epochs[1],
+    };
+    let cold = StampCold {
+        key0: m.keys[0] as u64,
+        key1: m.keys[1] as u64,
+        owner_note: m.owner_note,
+        tile_gen,
+        tile_mirrors,
+        full: m.full,
+        tex: m.tex,
+    };
+    (hot, cold)
+}
+
+#[inline]
+fn decode(h: &StampHot, c: &StampCold) -> Memo {
+    let fl = h.flags;
+    Memo {
+        words: [h.key as u32, (h.key >> 32) as u32],
+        frees: h.frees,
+        has_target: (fl & FLAG_HAS_TARGET) != 0,
+        volatile: (fl & FLAG_VOLATILE) != 0,
+        keys: [c.key0 as usize, c.key1 as usize],
+        epochs: [h.epoch0, h.epoch1],
+        frame: h.frame,
+        gens: h.gens,
+        target: h.target,
+        dev: h.dev,
+        owner_note: c.owner_note,
+        size: h.size,
+        full: c.full,
+        word6: h.word6,
+        tile: ((fl & FLAG_HAS_TILE) != 0).then(|| address::Tile::from_parts(c.tile_gen, c.tile_mirrors)),
+        tex: c.tex,
+    }
+}
+
+pub(super) fn clear() {
+    BLOOD_MEMO.with(|m| *m.borrow_mut() = None);
+}
+
+#[inline]
+pub(super) fn put(m: &Memo) {
+    let (h, c) = encode(m);
+    BLOOD_MEMO.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let table = guard.get_or_insert_with(new_memo);
+        table.put(&h, &c);
+    });
+}
+
+#[inline]
+pub(super) fn lookup(key: [u32; 2]) -> Option<(usize, Memo)> {
+    let k = record_key(key[0], key[1]);
+    BLOOD_MEMO.with(|cell| {
+        let guard = cell.borrow();
+        let table = guard.as_ref()?;
+        let (slot, h, c) = table.lookup(k)?;
+        Some((slot, decode(&h, &c)))
+    })
+}
+
+#[inline]
+pub(super) fn update_frame(slot: usize, words: [u32; 2], frame: u64) {
+    let k = record_key(words[0], words[1]);
+    BLOOD_MEMO.with(|cell| {
+        if let Some(table) = cell.borrow_mut().as_mut() {
+            if !table.update_frame(slot, k, frame)
+                && let Some((s, _, _)) = table.lookup(k)
+            {
+                table.update_frame(s, k, frame);
+            }
+        }
+    });
+}
+
+#[inline]
+pub(super) fn update_at(slot: usize, m: &Memo) {
+    let (h, c) = encode(m);
+    BLOOD_MEMO.with(|cell| {
+        if let Some(table) = cell.borrow_mut().as_mut() {
+            table.update_at(slot, &h, &c);
+        }
+    });
+}
+
+#[inline]
+pub(super) fn update_tile(slot: usize, words: [u32; 2], tile: address::Tile) {
+    let k = record_key(words[0], words[1]);
+    let (tg, tm) = tile.parts();
+    BLOOD_MEMO.with(|cell| {
+        if let Some(table) = cell.borrow_mut().as_mut() {
+            if !table.update_tile(slot, k, tg, tm)
+                && let Some((s, _, _)) = table.lookup(k)
+            {
+                table.update_tile(s, k, tg, tm);
+            }
+        }
+    });
+}
+
+#[inline]
+pub(super) fn prefetch_key(words: [u32; 2]) {
+    let k = record_key(words[0], words[1]);
+    BLOOD_MEMO.with(|cell| {
+        if let Some(table) = cell.borrow().as_ref() {
+            table.prefetch_key(k);
+        }
+    });
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(in crate::list) fn memory_stats() -> (usize, usize, usize, usize) {
+    BLOOD_MEMO.with(|cell| match cell.borrow().as_ref() {
+        Some(t) => (t.capacity(), t.len(), t.allocated_bytes(), t.hot_bytes()),
+        None => (0, 0, 0, 0),
+    })
+}
+
+/// Scans `n_slots` of `table_host` in a single zero-`setjmp` Blood AVX2 pass.
+/// Returns `Some(stats)` with `out_slow[..stats.slow_count]` holding slot indices that
+/// require Rust slow-path handling, or `None` if no table is initialized yet or an import
+/// retire raced the scan.
+///
+/// # Safety
+/// `table_host..table_host + n_slots * 32` must be readable and 4-byte aligned.
+#[inline]
+pub(in crate::list) unsafe fn scan_table(
+    table_host: u64,
+    n_slots: usize,
+    out_slow: &mut [u32],
+) -> Option<ScanStats> {
+    if n_slots == 0 || n_slots > 256 || out_slow.len() < n_slots {
+        return None;
+    }
+    let (dirty_any, dirty_filter, dirty_bits_ptr) = crate::target::dirty_snapshot();
+    let (win_base, win_size) = crate::phys::vram_tiles::window_bounds();
+    let mut cfg = 0u32;
+    if dirty_any {
+        cfg |= CFG_DIRTY_ANY;
+    }
+    if dirty_filter {
+        cfg |= CFG_DIRTY_FILTER;
+    }
+    if super::kind0_enabled() {
+        cfg |= CFG_KIND0_ON;
+    }
+    if super::super::stamp::live_vulkan() {
+        cfg |= CFG_LIVE_VULKAN;
+    }
+    if super::super::table_shared::recording() {
+        cfg |= CFG_RECORDING;
+    }
+    if table_host.is_multiple_of(8) {
+        cfg |= CFG_TABLE_ALIGNED;
+    }
+    if super::super::stamp_index::enabled() {
+        cfg |= CFG_TRACK_UNINDEXED;
+    }
+    let params = ScanParams {
+        cur_gens: super::gens_now(),
+        cur_frame: crate::frame::current(),
+        win_base,
+        win_size,
+        cfg_flags: cfg,
+        pad: 0,
+    };
+    let since = super::super::stamp_index::epoch();
+    let stats = BLOOD_MEMO.with(|cell| {
+        let guard = cell.borrow();
+        let table = guard.as_ref()?;
+        // SAFETY: static global arrays match exact constants; caller guarantees `table_host` readability.
+        unsafe {
+            table.scan_batch(
+                crate::descriptor::frees_ptr(),
+                super::super::table_shared::key_epochs_ptr(),
+                dirty_bits_ptr,
+                super::unindexed::unindexed_bits_ptr(),
+                table_host as *const u32,
+                n_slots,
+                &params,
+                out_slow,
+            )
+        }
+    })?;
+    if super::super::stamp_index::epoch() != since {
+        // An import retired mid-scan: fall back to per-slot path so RACED handling runs verbatim.
+        return None;
+    }
+    Some(stats)
+}
+
+#[inline]
+pub(in crate::list) fn note_batch_hits(hits: u64, kind0_hits: u64) {
+    if hits != 0 {
+        super::count_add(super::C::Unwritten, hits as u32);
+        super::count_add(super::C::Hit, hits as u32);
+    }
+    if kind0_hits != 0 {
+        super::count_add(super::C::Kind0Hit, kind0_hits as u32);
+    }
+}

@@ -63,6 +63,10 @@ pub(in crate::list) fn sets(words: [u32; 3]) {
     if !memoable(words) {
         return;
     }
+    if super::blood::enabled() {
+        super::blood::prefetch_key([words[1], words[2]]);
+        return;
+    }
     let s = set(words);
     MEMO.with(|m| {
         if let Some(t) = m.borrow().as_ref() {
@@ -82,12 +86,16 @@ pub(in crate::list) fn deps(words: [u32; 3]) {
         return;
     }
     let key = [words[1], words[2]];
-    let seen = MEMO.with(|m| {
-        let m = m.borrow();
-        let t = m.as_ref()?;
-        let e = t[set(words)].iter().find(|e| e.words == key)?;
-        Some(e.keys)
-    });
+    let seen = if super::blood::enabled() {
+        super::blood::lookup(key).map(|(_, e)| e.keys)
+    } else {
+        MEMO.with(|m| {
+            let m = m.borrow();
+            let t = m.as_ref()?;
+            let e = t[set(words)].iter().find(|e| e.words == key)?;
+            Some(e.keys)
+        })
+    };
     match seen {
         Some(keys) => {
             if words[2] >> 30 == 0 {

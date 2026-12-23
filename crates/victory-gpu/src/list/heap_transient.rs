@@ -118,6 +118,40 @@ pub(super) fn indexed(at: u64) -> bool {
     super::heap_roots::in_heap(at) && !is(at)
 }
 
+/// Whether every slot in `table..table + count * 32` is guaranteed unindexed (`!indexed(slot)`).
+#[inline]
+pub(super) fn all_unindexed(table: u64, count: u64) -> bool {
+    if count == 0 {
+        return true;
+    }
+    if !super::heap_roots::overlaps_heap(table, count.saturating_mul(32)) {
+        return true;
+    }
+    if !enabled() {
+        return false;
+    }
+    let Some(first) = index(table) else { return false };
+    let last_slot = table.saturating_add(count.saturating_mul(32).saturating_sub(1));
+    if !super::heap_roots::in_heap(last_slot) {
+        return false;
+    }
+    let last = first + count as usize;
+    if last > MAX_SLOTS {
+        return false;
+    }
+    let mut i = first;
+    while i < last {
+        let (w, b) = (i >> 6, i & 63);
+        let take = (64 - b).min(last - i);
+        let mask = if take == 64 { !0 } else { ((1u64 << take) - 1) << b };
+        if BITS[w].load(Relaxed) & mask != mask {
+            return false;
+        }
+        i += take;
+    }
+    true
+}
+
 /// The heap scan dropped `n` jobs for transient slots.
 pub(super) fn jobs_dropped(n: usize) {
     if n != 0 {

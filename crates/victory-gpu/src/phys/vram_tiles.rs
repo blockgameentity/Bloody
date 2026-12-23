@@ -291,6 +291,18 @@ pub(crate) fn is_window_bda(dev_addr: u64) -> bool {
             .is_some_and(|(base, geom, _)| dev_addr >= base && dev_addr.saturating_sub(base) < geom.size)
 }
 
+/// Returns `(base, size)` of the active sparse window, or `(0, 0)` when disabled.
+#[inline]
+pub(crate) fn window_bounds() -> (u64, u64) {
+    if !enabled() {
+        return (0, 0);
+    }
+    match win_info() {
+        Some((base, geom, _)) => (base, geom.size),
+        None => (0, 0),
+    }
+}
+
 /// Window BDA lookup requiring contiguous tile coverage of `[address, address + size)`.
 pub(crate) fn device_address_for(address: u64, size: u64) -> Option<u64> {
     if !enabled() || (size == 0 && !written::allowed()) {

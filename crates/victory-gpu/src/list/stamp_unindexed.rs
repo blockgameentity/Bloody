@@ -12,6 +12,12 @@ pub(in crate::list) static UNINDEXED: [AtomicU64; 1024] = [const { AtomicU64::ne
 pub(super) const GRANULE: u32 = 12;
 pub(super) const GRANULES: u64 = 65521;
 
+/// Raw pointer to `UNINDEXED` (`1024` `u64`s) for read-only Blood SIMD checks.
+#[inline]
+pub(super) fn unindexed_bits_ptr() -> *const u64 {
+    UNINDEXED.as_ptr().cast::<u64>()
+}
+
 pub(in crate::list) fn note_unindexed(target: u64) {
     let g = (target >> GRANULE) % GRANULES;
     let (word, bit) = (&UNINDEXED[(g >> 6) as usize], 1u64 << (g & 63));

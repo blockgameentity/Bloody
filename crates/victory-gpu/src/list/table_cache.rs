@@ -309,6 +309,45 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
     let ahead = super::stamp_memo::prefetch::AHEAD as u64;
     let mut witness = super::stamp_witness::Scan::begin();
     witness.note_fill(table_host);
+    // Blood AVX2 batch root-table fast path (`VICTORY_BLOOD_STAMP_MEMO=1`): scans all slots in
+    // one zero-`setjmp` call, completes all pure `Unwritten` hits directly, and returns only the
+    // compact list of slots needing Rust slow-path work.
+    if super::stamp_memo::blood::enabled()
+        && super::stamp_memo::blood::batch_enabled()
+        && super::stamp_memo::enabled()
+        && prev.is_none()
+        && !witness.on()
+        && max_slots <= 256
+        && !crate::desc_trace::enabled()
+        && !crate::phys::vram_tiles::coherent::observing()
+        && super::heap_transient::all_unindexed(table_host, max_slots)
+    {
+        let mut slow = [0u32; 256];
+        // SAFETY: `table_host..table_host + max_slots * 32` is readable (`max_slots_at`).
+        if let Some(stats) = unsafe { super::stamp_memo::blood::scan_table(table_host, max_slots as usize, &mut slow[..max_slots as usize]) } {
+            let mut settled = true;
+            for &idx in &slow[..stats.slow_count] {
+                let slot_addr = table_host + u64::from(idx) * 32;
+                // SAFETY: `idx < stats.scanned_len <= max_slots`.
+                let words = unsafe { (slot_addr as *const [u32; 3]).read_unaligned() };
+                if super::stamp::stamp_slot_with(slot_addr, Some(words)) == Stamp::Retry {
+                    settled = false;
+                }
+            }
+            super::stamp_memo::blood::note_batch_hits(stats.hits, stats.kind0_hits);
+            if stats.zeros != 0 {
+                UNTAGGED_ZERO.fetch_add(stats.zeros, Ordering::Relaxed);
+            }
+            if stats.stopped_foreign {
+                UNTAGGED_FOREIGN.fetch_add(1, Ordering::Relaxed);
+            }
+            let len = stats.scanned_len as u64;
+            if super::table_census::enabled() {
+                super::table_census::note(table_host, len.min(max_slots));
+            }
+            return Scanned { settled, len, skipped: 0 };
+        }
+    }
     let words_at = |j: u64| -> Option<[u32; 3]> {
         if j >= reach.get() {
             return None;

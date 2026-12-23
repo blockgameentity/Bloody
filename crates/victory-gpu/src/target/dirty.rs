@@ -171,6 +171,12 @@ pub(super) fn is_dirty(key: usize) -> bool {
         && LOCK.lock(&DIRTY).as_ref().is_some_and(|s| s.contains_key(&key))
 }
 
+/// Snapshot of the lock-free dirty filter for read-only Blood SIMD checks: `(any, filter_on, bits_ptr)`.
+#[inline]
+pub(super) fn snapshot() -> (bool, bool, *const u64) {
+    (ANY.load(Acquire), filter_enabled(), BITS.as_ptr().cast::<u64>())
+}
+
 /// Pulls in the filter word `key` is asked through (the table scan prefetches what its slots will ask).
 #[inline]
 pub(super) fn prefetch(key: usize) {

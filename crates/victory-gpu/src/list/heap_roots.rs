@@ -296,6 +296,14 @@ pub(super) fn in_heap(at: u64) -> bool {
 #[inline]
 pub(super) fn heap_start() -> u64 { RANGE.0.load(Ordering::Relaxed) }
 
+/// Whether `[start, start + len_bytes)` overlaps the published heap range.
+#[inline]
+pub(super) fn overlaps_heap(start: u64, len_bytes: u64) -> bool {
+    let lo = RANGE.0.load(Ordering::Relaxed);
+    let hi = RANGE.1.load(Ordering::Relaxed);
+    start < hi && start.saturating_add(len_bytes) > lo
+}
+
 /// Tests and benches: the heap covers `start..end` (the title's root tables lie inside it).
 #[cfg(test)]
 pub(super) fn test_range(start: u64, end: u64) {

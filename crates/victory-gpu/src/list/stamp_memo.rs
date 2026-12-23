@@ -48,9 +48,12 @@ use super::stamp::Stamp;
 
 #[path = "stamp_memo_counts.rs"]
 mod counts;
-use counts::{C, count};
+use counts::{C, count, count_add};
 #[cfg(test)]
 pub(super) use counts::{N, totals};
+
+#[path = "stamp_memo_blood.rs"]
+pub(in crate::list) mod blood;
 
 // Sets of two: `policy::l1_mask() + 1` of them (default 8192: 16k records a thread, ~1.5 MiB).
 
@@ -143,6 +146,7 @@ pub(super) fn enabled() -> bool {
 #[cfg(test)]
 pub(super) fn clear() {
     MEMO.with(|m| *m.borrow_mut() = None);
+    blood::clear();
     shared::clear();
     for w in &UNINDEXED {
         w.store(0, Relaxed);
@@ -200,6 +204,10 @@ pub(in crate::list) fn gens_now() -> u64 {
 
 /// Puts `memo` first in set `s` of this thread's level (newest first; the same record replaces itself).
 fn l1_put(s: usize, memo: Memo) {
+    if blood::enabled() {
+        blood::put(&memo);
+        return;
+    }
     MEMO.with(|m| {
         let mut m = m.borrow_mut();
         let t = m.get_or_insert_with(|| vec![[EMPTY; 2]; policy::l1_mask() + 1].into_boxed_slice());
@@ -228,7 +236,12 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
     }
     let key = [words[1], words[2]];
     let s = set(words);
-    let found = MEMO.with(|t| t.borrow().as_ref().and_then(|t| t[s].iter().position(|m| m.words == key).map(|w| (w, t[s][w]))));
+    let use_blood = blood::enabled();
+    let found = if use_blood {
+        blood::lookup(key)
+    } else {
+        MEMO.with(|t| t.borrow().as_ref().and_then(|t| t[s].iter().position(|m| m.words == key).map(|w| (w, t[s][w]))))
+    };
     // Another thread's stamp of this record (`stamp_memo_shared`): taken into this thread's level.
     let found = found.or_else(|| {
         let m = if shared::enabled() { shared::get(key)? } else { return None };
@@ -267,13 +280,17 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
                 return None;
             }
             m.frame = now;
-            MEMO.with(|t| {
-                if let Some(t) = t.borrow_mut().as_mut()
-                    && t[s][w].words == m.words
-                {
-                    t[s][w].frame = now;
-                }
-            });
+            if use_blood {
+                blood::update_frame(w, m.words, now);
+            } else {
+                MEMO.with(|t| {
+                    if let Some(t) = t.borrow_mut().as_mut()
+                        && t[s][w].words == m.words
+                    {
+                        t[s][w].frame = now;
+                    }
+                });
+            }
             if shared::enabled() {
                 shared::put(&m);
             }
@@ -582,3 +599,7 @@ mod defer_bench;
 #[cfg(test)]
 #[path = "stamp_memo_stale_tests.rs"]
 mod stale_tests;
+
+#[cfg(test)]
+#[path = "stamp_memo_blood_bench.rs"]
+mod blood_bench;

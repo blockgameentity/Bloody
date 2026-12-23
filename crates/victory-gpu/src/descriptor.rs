@@ -824,6 +824,12 @@ pub(crate) fn entry_frees(i: u32) -> u32 {
     FREES[i as usize & ((1 << 18) - 1)].load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Raw pointer to the `FREES` table (`1 << 18` `u32`s) for read-only Blood SIMD checks.
+#[inline]
+pub(crate) fn frees_ptr() -> *const u32 {
+    FREES.as_ptr().cast::<u32>()
+}
+
 /// Pulls in the free count of table entry `i` (a table scan's prefetch of what a kind-0 hit reads).
 #[inline]
 pub(crate) fn prefetch_frees(i: u32) {

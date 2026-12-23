@@ -6,6 +6,7 @@ pub mod table_hash;
 pub mod tuned;
 pub mod win64;
 pub mod view_memo;
+pub mod stamp_memo;
 
 use victory_formats::texture::{Layout, WalkInput};
 

@@ -78,6 +78,12 @@ pub(super) fn key_epoch(key: usize) -> u32 {
     KEY_EPOCH[bucket(key)].load(Ordering::Acquire)
 }
 
+/// Raw pointer to `KEY_EPOCH` (`65536` `u32`s) for read-only Blood SIMD checks.
+#[inline]
+pub(super) fn key_epochs_ptr() -> *const u32 {
+    KEY_EPOCH.as_ptr().cast::<u32>()
+}
+
 /// Pulls in the retire count of texture `key`'s bucket (a table scan's prefetch).
 #[inline]
 pub(super) fn prefetch_epoch(key: usize) {

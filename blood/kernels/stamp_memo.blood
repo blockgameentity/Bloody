@@ -1,0 +1,523 @@
+/// Per-thread compact hot/cold 16-way AVX2 SIMD SwissMap stamp memo for
+/// `victory_gpu::list::stamp_memo` and `victory_gpu::list::table_cache::stamp_table_with`.
+///
+/// 100% safe Blood (no `std.Unsafe`), zero heap allocation, zero bounds checks and zero
+/// null checks in hot loops: upfront capacity guards let LLVM elide every slice check on
+/// `ctrl`, `hot`, `cold`, `frees`, `key_epochs`, `dirty_bits`, `unindexed_bits`,
+/// `table_words`, and output buffers. Exported via `@c_fn(..., signal_safe: true)` so calls
+/// enter the AVX2 kernel directly with zero `setjmp`/TLS wrapper overhead.
+namespace kernels
+
+const STAMP_VIEW_TAG: u32 = 0x4549_5676
+const STAMP_KIND_SHIFT: u32 = 30
+const STAMP_CTRL_EMPTY: u8 = 0xff
+const STAMP_FX_K: u64 = 0xf1357aea2e62a9c5
+const STAMP_FREES_LEN: u64 = 262144
+const STAMP_FREES_MASK: u32 = 0x3_ffff
+const STAMP_EPOCH_LEN: u64 = 65536
+const STAMP_EPOCH_MASK: u64 = 0xffff
+const STAMP_DIRTY_WORDS: u64 = 16384
+const STAMP_DIRTY_MASK: u64 = 0x0f_ffff
+const STAMP_UNINDEXED_WORDS: u64 = 1024
+const STAMP_UNINDEXED_GRANULES: u64 = 65521
+
+const SLOT_MARK: u32 = 0x4d54_5376
+
+pub const STAMP_FLAG_HAS_TARGET: u32 = 1
+pub const STAMP_FLAG_VOLATILE: u32 = 2
+pub const STAMP_FLAG_HAS_KEYS: u32 = 4
+pub const STAMP_FLAG_HAS_TILE: u32 = 8
+pub const STAMP_FLAG_TEX_NZ: u32 = 16
+pub const STAMP_FLAG_HAS_OWNER: u32 = 32
+pub const STAMP_FLAG_HAS_KEY1: u32 = 64
+pub const STAMP_FLAG_KIND0: u32 = 128
+
+pub const STAMP_CFG_DIRTY_ANY: u32 = 1
+pub const STAMP_CFG_DIRTY_FILTER: u32 = 2
+pub const STAMP_CFG_KIND0_ON: u32 = 4
+pub const STAMP_CFG_LIVE_VULKAN: u32 = 8
+pub const STAMP_CFG_RECORDING: u32 = 16
+pub const STAMP_CFG_TABLE_ALIGNED: u32 = 32
+pub const STAMP_CFG_TRACK_UNINDEXED: u32 = 64
+
+const U64_MAX: u64 = 0xffff_ffff_ffff_ffff
+
+/// 64-byte single-cache-line hot validation and stamp record.
+/// Shared `#[repr(C)]` layout with `victory_blood::stamp_memo::StampHot`.
+@repr(C) @derive(Copy)
+pub struct StampHot {
+    key: u64
+    dev: u64
+    target: u64
+    gens: u64
+    frame: u64
+    size: u32
+    word6: u32
+    frees: u32
+    flags: u32
+    epoch0: u32
+    epoch1: u32
+}
+
+/// 48-byte cold fields touched only for texture hits, refills, or slow paths.
+/// Shared `#[repr(C)]` layout with `victory_blood::stamp_memo::StampCold`.
+@repr(C) @derive(Copy)
+pub struct StampCold {
+    key0: u64
+    key1: u64
+    owner_note: u64
+    tile_gen: u64
+    tile_mirrors: u64
+    full: u32
+    tex: u32
+}
+
+/// Parameters for `victory_blood_stamp_scan_batch`.
+/// Shared `#[repr(C)]` layout with `victory_blood::stamp_memo::ScanParams`.
+@repr(C) @derive(Copy)
+pub struct ScanParams {
+    cur_gens: u64
+    cur_frame: u64
+    win_base: u64
+    win_size: u64
+    cfg_flags: u32
+    pad: u32
+}
+
+@inline(always) @overflow(wrap)
+fn stamp_seal_of(i: u32, generation: u32) -> u32 {
+    SLOT_MARK ^ (i * 0x9e37_79b1u32) ^ (((generation << 13) | (generation >> 19)) * 0x85eb_ca6bu32)
+}
+
+@inline(always) @overflow(wrap)
+fn stamp_epoch_bucket(key: u64) -> u64 {
+    ((key * 0x9e37_79b9_7f4a_7c15u64) >> 48) & STAMP_EPOCH_MASK
+}
+
+@inline(always) @overflow(wrap)
+fn stamp_dirty_bucket(key: u64) -> u64 {
+    let x = key >> 4
+    x = x ^ (x >> 33)
+    x = x * 0xff51_afd7_ed55_8ccdu64
+    x = x ^ (x >> 33)
+    x = x * 0xc4ce_b9fe_1a85_ec53u64
+    (x >> 32) & STAMP_DIRTY_MASK
+}
+
+/// Inserts or updates `(hot_entry, cold_entry)` in a power-of-two SwissMap.
+/// Returns 1 if a new slot was occupied, 0 if an existing key was updated, 2 on error.
+@c_fn("victory_blood_stamp_memo_put", signal_safe: true) @overflow(wrap)
+pub fn victory_blood_stamp_memo_put(
+    mut ctrl: [u8],
+    mut hot: [StampHot],
+    mut cold: [StampCold],
+    mask: u64,
+    hot_entry: StampHot,
+    cold_entry: StampCold,
+) -> u32 {
+    if mask > 0x0fff_ffff
+        || ctrl.len() < mask + 17
+        || hot.len() < mask + 1
+        || cold.len() < mask + 1
+    {
+        return 2
+    }
+    let he = hot_entry
+    let ce = cold_entry
+    let k = he.key
+    let h = k * STAMP_FX_K
+    let tag = (h >> 57).to_u8()
+    let tag_vec = std.simd.u8x16.splat(tag)
+    let empty_vec = std.simd.u8x16.splat(STAMP_CTRL_EMPTY)
+    let pos = (h >> 26) & mask
+    let step: u64 = 0
+    let cap = mask + 1
+    loop {
+        let g = std.simd.u8x16.load(ctrl, pos)
+        let mm = std.simd.boolx16.bitmask(g == tag_vec)
+        while mm != 0 {
+            let tz = mm.trailing_zeros().to_u64()
+            let slot = (pos + tz) & mask
+            if hot[slot].key == k {
+                hot[slot] = he
+                cold[slot] = ce
+                return 0
+            }
+            mm = mm & (mm - 1)
+        }
+        let em = std.simd.boolx16.bitmask(g == empty_vec)
+        if em != 0 {
+            let slot = (pos + em.trailing_zeros().to_u64()) & mask
+            ctrl[slot] = tag
+            if slot < 16 {
+                ctrl[slot + cap] = tag
+            }
+            hot[slot] = he
+            cold[slot] = ce
+            return 1
+        }
+        step += 16
+        pos = (pos + step) & mask
+    }
+}
+
+/// Single-slot 16-way AVX2 lookup.
+/// Returns `slot + 1` (1-based) on hit and writes `out_hot[0]` and `out_cold[0]`; returns 0 on miss.
+@c_fn("victory_blood_stamp_memo_lookup", signal_safe: true) @overflow(wrap)
+pub fn victory_blood_stamp_memo_lookup(
+    ctrl: [u8],
+    hot: [StampHot],
+    cold: [StampCold],
+    mask: u64,
+    key: u64,
+    mut out_hot: [StampHot],
+    mut out_cold: [StampCold],
+) -> u32 {
+    if mask > 0x0fff_ffff
+        || ctrl.len() < mask + 17
+        || hot.len() < mask + 1
+        || cold.len() < mask + 1
+        || out_hot.len() < 1
+        || out_cold.len() < 1
+    {
+        return 0
+    }
+    let h = key * STAMP_FX_K
+    let tag = (h >> 57).to_u8()
+    let tag_vec = std.simd.u8x16.splat(tag)
+    let empty_vec = std.simd.u8x16.splat(STAMP_CTRL_EMPTY)
+    let pos = (h >> 26) & mask
+    let step: u64 = 0
+    loop {
+        let g = std.simd.u8x16.load(ctrl, pos)
+        let mm = std.simd.boolx16.bitmask(g == tag_vec)
+        while mm != 0 {
+            let tz = mm.trailing_zeros().to_u64()
+            let slot = (pos + tz) & mask
+            if hot[slot].key == key {
+                out_hot[0] = hot[slot]
+                out_cold[0] = cold[slot]
+                return (slot + 1).to_u32()
+            }
+            mm = mm & (mm - 1)
+        }
+        if std.simd.boolx16.bitmask(g == empty_vec) != 0 {
+            return 0
+        }
+        step += 16
+        pos = (pos + step) & mask
+    }
+}
+
+/// Rehashes all occupied entries from old buffers into new buffers.
+/// Returns 1 on success, 0 on invalid arguments.
+@c_fn("victory_blood_stamp_memo_rehash", signal_safe: true) @overflow(wrap)
+pub fn victory_blood_stamp_memo_rehash(
+    old_ctrl: [u8],
+    old_hot: [StampHot],
+    old_cold: [StampCold],
+    old_cap: u64,
+    mut new_ctrl: [u8],
+    mut new_hot: [StampHot],
+    mut new_cold: [StampCold],
+    new_mask: u64,
+) -> u32 {
+    if new_mask > 0x0fff_ffff
+        || old_ctrl.len() < old_cap
+        || old_hot.len() < old_cap
+        || old_cold.len() < old_cap
+        || new_ctrl.len() < new_mask + 17
+        || new_hot.len() < new_mask + 1
+        || new_cold.len() < new_mask + 1
+    {
+        return 0
+    }
+    let new_cap = new_mask + 1
+    let empty_vec = std.simd.u8x16.splat(STAMP_CTRL_EMPTY)
+    let i: u64 = 0
+    while i < old_cap {
+        if old_ctrl[i] < 128 {
+            let he = old_hot[i]
+            let ce = old_cold[i]
+            let h = he.key * STAMP_FX_K
+            let tag = (h >> 57).to_u8()
+            let pos = (h >> 26) & new_mask
+            let step: u64 = 0
+            loop {
+                let g = std.simd.u8x16.load(new_ctrl, pos)
+                let em = std.simd.boolx16.bitmask(g == empty_vec)
+                if em != 0 {
+                    let slot = (pos + em.trailing_zeros().to_u64()) & new_mask
+                    new_ctrl[slot] = tag
+                    if slot < 16 {
+                        new_ctrl[slot + new_cap] = tag
+                    }
+                    new_hot[slot] = he
+                    new_cold[slot] = ce
+                    break
+                }
+                step += 16
+                pos = (pos + step) & new_mask
+            }
+        }
+        i += 1
+    }
+    1
+}
+
+/// Scans up to N 32-byte descriptor slots (`table_words` len = N * 8) in one Blood AVX2 pass.
+///
+/// For each slot:
+/// - skips `[0, 0, 0]` zero slots
+/// - stops at the first non-zero non-`VIEW_TAG` foreign slot
+/// - probes the 16-way compact `StampHot` SwissMap
+/// - validates `kind0` / `frees`, `keys` (`dirty_bits`, `key_epochs`, `frame`), and `gens`
+/// - verifies the slot already holds `(exp_dev, size, word6)` under its valid `seal_of(w1, w2)`
+/// - checks `missing_buffer` and `UNINDEXED` page bit (when `CFG_TRACK_UNINDEXED` is set)
+///
+/// Any record slot that cannot complete on the pure `Unwritten` fast path is appended to
+/// `out_slow` for Rust to handle.
+///
+/// `out_stats` (len >= 6):
+/// - `[0]`: `scanned_len` (slots processed; `stop_idx + 1` if foreign stop, else `n_slots`)
+/// - `[1]`: `slow_count`
+/// - `[2]`: `hits` (completed pure `Unwritten` hits)
+/// - `[3]`: `kind0_hits`
+/// - `[4]`: `zeros`
+/// - `[5]`: `stopped_foreign` (0 or 1)
+///
+/// Returns 1 on success, 0 on invalid arguments (caller falls back to Rust loop).
+@c_fn("victory_blood_stamp_scan_batch", signal_safe: true) @overflow(wrap)
+pub fn victory_blood_stamp_scan_batch(
+    ctrl: [u8],
+    hot: [StampHot],
+    cold: [StampCold],
+    mask: u64,
+    frees: [u32],
+    key_epochs: [u32],
+    dirty_bits: [u64],
+    unindexed_bits: [u64],
+    table_words: [u32],
+    params: ScanParams,
+    mut out_slow: [u32],
+    mut out_stats: [u64],
+) -> u32 {
+    let n_slots = table_words.len() / 8
+    if mask > 0x0fff_ffff
+        || ctrl.len() < mask + 17
+        || hot.len() < mask + 1
+        || cold.len() < mask + 1
+        || frees.len() != STAMP_FREES_LEN
+        || key_epochs.len() != STAMP_EPOCH_LEN
+        || dirty_bits.len() != STAMP_DIRTY_WORDS
+        || unindexed_bits.len() != STAMP_UNINDEXED_WORDS
+        || out_slow.len() < n_slots
+        || out_stats.len() < 6
+    {
+        return 0
+    }
+    let p = params
+    let cfg = p.cfg_flags
+    let dirty_any = (cfg & STAMP_CFG_DIRTY_ANY) != 0
+    let dirty_filter = (cfg & STAMP_CFG_DIRTY_FILTER) != 0
+    let kind0_on = (cfg & STAMP_CFG_KIND0_ON) != 0
+    let live_vulkan = (cfg & STAMP_CFG_LIVE_VULKAN) != 0
+    let recording = (cfg & STAMP_CFG_RECORDING) != 0
+    let aligned = (cfg & STAMP_CFG_TABLE_ALIGNED) != 0
+    let track_unindexed = (cfg & STAMP_CFG_TRACK_UNINDEXED) != 0
+    let cur_gens = p.cur_gens
+    let cur_frame = p.cur_frame
+    let win_base = p.win_base
+    let win_size = p.win_size
+    let empty_vec = std.simd.u8x16.splat(STAMP_CTRL_EMPTY)
+
+    let scanned_len = n_slots
+    let slow_count: u64 = 0
+    let hits: u64 = 0
+    let kind0_hits: u64 = 0
+    let zeros: u64 = 0
+    let stopped_foreign: u64 = 0
+
+    let i: u64 = 0
+    while i < n_slots {
+        let off = i * 8
+        let w0 = table_words[off]
+        let w1 = table_words[off + 1]
+        let w2 = table_words[off + 2]
+        if w0 != STAMP_VIEW_TAG {
+            if w0 == 0 && w1 == 0 && w2 == 0 {
+                zeros += 1
+                i += 1
+                continue
+            }
+            scanned_len = i + 1
+            stopped_foreign = 1
+            break
+        }
+        let kind = w2 >> STAMP_KIND_SHIFT
+        let is_kind0 = kind == 0
+        if !aligned || (kind != 1 && kind != 2 && !(is_kind0 && kind0_on)) {
+            out_slow[slow_count] = i.to_u32()
+            slow_count += 1
+            i += 1
+            continue
+        }
+
+        let k = w1.to_u64() | (w2.to_u64() << 32)
+        let h = k * STAMP_FX_K
+        let tag = (h >> 57).to_u8()
+        let tag_vec = std.simd.u8x16.splat(tag)
+        let pos = (h >> 26) & mask
+        let step: u64 = 0
+        let found = false
+        let ok = false
+
+        loop {
+            let g = std.simd.u8x16.load(ctrl, pos)
+            let mm = std.simd.boolx16.bitmask(g == tag_vec)
+            while mm != 0 {
+                let tz = mm.trailing_zeros().to_u64()
+                let slot = (pos + tz) & mask
+                let e = hot[slot]
+                if e.key == k {
+                    found = true
+                    let fl = e.flags
+                    let valid = true
+
+                    // Check kind-0 entry free count.
+                    if is_kind0 && frees[(w1 & STAMP_FREES_MASK).to_u64()] != e.frees {
+                        valid = false
+                    }
+
+                    // Check target/device address generation.
+                    let target = e.target
+                    let exp_dev: u64 = 0
+                    if valid && target >= 0x10000 {
+                        if e.gens != U64_MAX && e.gens == cur_gens {
+                            exp_dev = e.dev
+                        } else {
+                            valid = false
+                        }
+                    }
+
+                    // Check texture keys, epochs, dirty bitmap, and frame rule.
+                    if valid && (fl & STAMP_FLAG_HAS_KEYS) != 0 {
+                        if recording || e.frame != cur_frame {
+                            valid = false
+                        } else if dirty_any && !dirty_filter {
+                            valid = false
+                        } else {
+                            let c = cold[slot]
+                            let k0 = c.key0
+                            let b0 = stamp_epoch_bucket(k0)
+                            if key_epochs[b0] != e.epoch0 {
+                                valid = false
+                            } else if dirty_any {
+                                let d0 = stamp_dirty_bucket(k0)
+                                if (dirty_bits[d0 >> 6] & (1u64 << (d0 & 63))) != 0 {
+                                    valid = false
+                                }
+                            }
+                            if valid && (fl & STAMP_FLAG_HAS_KEY1) != 0 {
+                                let k1 = c.key1
+                                let b1 = stamp_epoch_bucket(k1)
+                                if key_epochs[b1] != e.epoch1 {
+                                    valid = false
+                                } else if dirty_any {
+                                    let d1 = stamp_dirty_bucket(k1)
+                                    if (dirty_bits[d1 >> 6] & (1u64 << (d1 & 63))) != 0 {
+                                        valid = false
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Check `missing_buffer`: size != 0 && tex == 0 && target >= 0x10000 && (dev == 0 || (dev == target && live_vulkan)).
+                    if valid && e.size != 0 && (fl & STAMP_FLAG_TEX_NZ) == 0 && target >= 0x10000 {
+                        if exp_dev == 0 || (exp_dev == target && live_vulkan) {
+                            valid = false
+                        }
+                    }
+
+                    // Check slot already holds (exp_dev, size, word6) under its valid seal.
+                    if valid {
+                        let s_size = table_words[off + 3]
+                        let s_dev_lo = table_words[off + 4]
+                        let s_dev_hi = table_words[off + 5]
+                        let s_word6 = table_words[off + 6]
+                        let s_seal = table_words[off + 7]
+                        let s_dev = s_dev_lo.to_u64() | (s_dev_hi.to_u64() << 32)
+                        if s_size != e.size || s_word6 != e.word6 || s_dev != exp_dev {
+                            valid = false
+                        } else if s_seal != stamp_seal_of(w1, w2) {
+                            valid = false
+                        }
+                    }
+
+                    // Check `UNINDEXED` mark is already set (and not inside sparse tile window).
+                    if valid && track_unindexed && target >= 0x10000 {
+                        if win_size != 0 && exp_dev >= win_base && (exp_dev - win_base) < win_size && e.size > 1 {
+                            valid = false
+                        } else {
+                            let gr = (target >> 12) % STAMP_UNINDEXED_GRANULES
+                            let uw = unindexed_bits[gr >> 6]
+                            if (uw & (1u64 << (gr & 63))) == 0 {
+                                valid = false
+                            }
+                        }
+                    }
+
+                    if valid {
+                        ok = true
+                    }
+                    break
+                }
+                mm = mm & (mm - 1)
+            }
+            if found { break }
+            if std.simd.boolx16.bitmask(g == empty_vec) != 0 { break }
+            step += 16
+            pos = (pos + step) & mask
+        }
+
+        if ok {
+            hits += 1
+            if is_kind0 {
+                kind0_hits += 1
+            }
+        } else {
+            out_slow[slow_count] = i.to_u32()
+            slow_count += 1
+        }
+        i += 1
+    }
+
+    out_stats[0] = scanned_len
+    out_stats[1] = slow_count
+    out_stats[2] = hits
+    out_stats[3] = kind0_hits
+    out_stats[4] = zeros
+    out_stats[5] = stopped_foreign
+    1
+}
+
+extern service StampMemoSyms {
+    @c_symbol("victory_blood_stamp_memo_put")
+    fn put() -> std.ffi.CFn<fn(mut [u8], mut [StampHot], mut [StampCold], u64, StampHot, StampCold) -> u32>
+    @c_symbol("victory_blood_stamp_memo_lookup")
+    fn lookup() -> std.ffi.CFn<fn([u8], [StampHot], [StampCold], u64, u64, mut [StampHot], mut [StampCold]) -> u32>
+    @c_symbol("victory_blood_stamp_memo_rehash")
+    fn rehash() -> std.ffi.CFn<fn([u8], [StampHot], [StampCold], u64, mut [u8], mut [StampHot], mut [StampCold], u64) -> u32>
+    @c_symbol("victory_blood_stamp_scan_batch")
+    fn scan_batch() -> std.ffi.CFn<fn([u8], [StampHot], [StampCold], u64, [u32], [u32], [u64], [u64], [u32], ScanParams, mut [u32], mut [u64]) -> u32>
+}
+
+/// Roots the four `@c_fn(..., signal_safe: true)` symbols in the staticlib.
+@export("victory_blood_stamp_memo_anchor")
+pub fn victory_blood_stamp_memo_anchor() -> u64 needs { StampMemoSyms } {
+    std.ffi.CFn.raw(StampMemoSyms.put())
+        ^ std.ffi.CFn.raw(StampMemoSyms.lookup())
+        ^ std.ffi.CFn.raw(StampMemoSyms.rehash())
+        ^ std.ffi.CFn.raw(StampMemoSyms.scan_batch())
+}
