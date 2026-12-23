@@ -157,7 +157,9 @@ pub unsafe extern "win64" fn CreateThread(
     let stack = if stack_size == 0 {
         2 << 20
     } else {
-        stack_size.max(256 << 10)
+        // glibc carves static PT_TLS out of pthread stack_size; a 256 KiB floor leaves <160 KiB
+        // usable and causes guest threads with 128 KiB __chkstk frames to hit STATUS_STACK_OVERFLOW.
+        stack_size.max(512 << 10)
     };
     let exit = std::thread::Builder::new()
         .name(format!("guest-{started}"))

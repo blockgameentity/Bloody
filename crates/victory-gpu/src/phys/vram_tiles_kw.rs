@@ -21,7 +21,7 @@
 //! Now the common exit takes none of that: a per-thread memo of `(start, len)` answered "whole" at a tile-map generation, then
 //! the map lookup, and the scope only for a call that has work. Its counters are batched in the thread (`calls`, `memo_hit`, `fast`).
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -135,9 +135,31 @@ struct PageSlot {
     generation: u64,
 }
 
+struct KwMemo {
+    slots: Box<[Cell<Slot>; MEMO_WAYS]>,
+    pages: Box<[Cell<PageSlot>; PAGE_MEMO_WAYS]>,
+}
+
+impl KwMemo {
+    #[cold]
+    fn new() -> Self {
+        let slots: Box<[Cell<Slot>; MEMO_WAYS]> = vec![Cell::new(Slot { start: 0, len: 0, generation: 0 }); MEMO_WAYS]
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .unwrap();
+        let pages: Box<[Cell<PageSlot>; PAGE_MEMO_WAYS]> =
+            vec![Cell::new(PageSlot { page: 0, generation: u64::MAX }); PAGE_MEMO_WAYS]
+                .into_boxed_slice()
+                .try_into()
+                .ok()
+                .unwrap();
+        Self { slots, pages }
+    }
+}
+
 thread_local! {
-    static MEMO: [Cell<Slot>; MEMO_WAYS] = const { [const { Cell::new(Slot { start: 0, len: 0, generation: 0 }) }; MEMO_WAYS] };
-    static PAGE_MEMO: [Cell<PageSlot>; PAGE_MEMO_WAYS] = const { [const { Cell::new(PageSlot { page: 0, generation: u64::MAX }) }; PAGE_MEMO_WAYS] };
+    static KW_MEMO: OnceCell<KwMemo> = const { OnceCell::new() };
     static BATCH: Cell<[u32; 3]> = const { Cell::new([0; 3]) };
 }
 
@@ -157,8 +179,9 @@ fn page_way(page: u64) -> usize {
 #[inline]
 pub(super) fn page_memo_hit(page: u64, generation: u64) -> bool {
     generation & 1 == 0
-        && PAGE_MEMO.with(|m| {
-            let s = m[page_way(page)].get();
+        && KW_MEMO.with(|c| {
+            let Some(m) = c.get() else { return false };
+            let s = m.pages[page_way(page)].get();
             s.generation == generation && s.page == page
         })
 }
@@ -167,7 +190,7 @@ pub(super) fn page_memo_hit(page: u64, generation: u64) -> bool {
 #[inline]
 pub(super) fn page_memo_put(page: u64, generation: u64) {
     if generation & 1 == 0 {
-        PAGE_MEMO.with(|m| m[page_way(page)].set(PageSlot { page, generation }));
+        KW_MEMO.with(|c| c.get_or_init(KwMemo::new).pages[page_way(page)].set(PageSlot { page, generation }));
     }
 }
 
@@ -176,8 +199,9 @@ pub(super) fn page_memo_put(page: u64, generation: u64) {
 #[inline]
 pub(super) fn memo_hit(start: u64, len: u64, generation: u64) -> bool {
     generation & 1 == 0
-        && MEMO.with(|m| {
-            let s = m[way(start, len)].get();
+        && KW_MEMO.with(|c| {
+            let Some(m) = c.get() else { return false };
+            let s = m.slots[way(start, len)].get();
             s.generation == generation && s.start == start && s.len == len && s.len != 0
         })
 }
@@ -186,7 +210,7 @@ pub(super) fn memo_hit(start: u64, len: u64, generation: u64) -> bool {
 #[inline]
 pub(super) fn memo_put(start: u64, len: u64, generation: u64) {
     if generation & 1 == 0 && len != 0 {
-        MEMO.with(|m| m[way(start, len)].set(Slot { start, len, generation }));
+        KW_MEMO.with(|c| c.get_or_init(KwMemo::new).slots[way(start, len)].set(Slot { start, len, generation }));
     }
 }
 
