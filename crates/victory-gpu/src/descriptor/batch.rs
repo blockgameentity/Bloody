@@ -71,9 +71,21 @@ impl Views {
 }
 
 /// Whether tables are walked in batches (default on, `VICTORY_VIEW_BATCH=0` = a lookup per slot).
+#[inline]
 pub(crate) fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_BATCH").is_none_or(|v| v != "0"))
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match STATE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_enabled(&STATE),
+    }
+}
+
+#[cold]
+fn init_enabled(state: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_VIEW_BATCH").is_none_or(|v| v != "0");
+    state.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 /// Records, resolved at most this many at a time (a table walk stops and asks again past it).
@@ -86,22 +98,28 @@ pub(crate) fn slim_records(words: &[[u32; 3]], out: &mut smallvec::SmallVec<[Opt
 
 fn slim_records_with(batch: bool, words: &[[u32; 3]], out: &mut smallvec::SmallVec<[Option<Slim>; CHUNK]>) {
     out.clear();
+    if words.is_empty() {
+        return;
+    }
     if !batch {
         out.extend(words.iter().map(|&w| view_of_record(w).as_ref().map(slim_of)));
         return;
     }
     // The lock is taken on the first record that needs the table and held to the end: nothing
     // in the loop takes another lock.
-    let mut views: Option<parking_lot::RwLockReadGuard<'static, Views>> = None;
+    let mut views: Option<parking_lot::MappedRwLockReadGuard<'static, Views>> = None;
     for w in words {
         out.push(if w[0] != VIEW_TAG {
             None
-        } else if w[2] >> KIND_SHIFT == CONSTANT {
-            Some(slim_of(&constant_of(w[1], w[2])))
-        } else if w[2] >> KIND_SHIFT > PLACED {
-            None
         } else {
-            views.get_or_insert_with(views_read).slim_at(w[1], w[2])
+            let kind = w[2] >> KIND_SHIFT;
+            if kind == CONSTANT {
+                Some(slim_of(&constant_of(w[1], w[2])))
+            } else if kind > PLACED {
+                None
+            } else {
+                views.get_or_insert_with(views_read).slim_at(w[1], w[2])
+            }
         });
     }
 }

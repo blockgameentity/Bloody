@@ -47,6 +47,7 @@ mod gather_level;
 mod pcf;
 mod pcf_share;
 mod point_snap;
+mod image_query_cse;
 mod image_cs_grad;
 mod buffer_atomic;
 mod built_stride;
@@ -81,9 +82,27 @@ mod dpp;
 mod export;
 mod export_int;
 pub mod finite;
+pub mod finite_flow;
+mod finite_flow_int;
+pub(crate) mod finite_flow_spv;
 mod flat;
 mod flow;
 mod guard;
+mod bool_select_opt;
+pub(crate) mod guard_coalesce;
+mod guard_dyn_emit;
+mod guard_dyn_match;
+pub(crate) mod guard_dyn_coalesce;
+mod guard_spv;
+pub(crate) mod guard_view_opt;
+#[cfg(test)]
+mod tests_guard_coalesce;
+#[cfg(test)]
+mod tests_guard_view_opt;
+#[cfg(test)]
+mod tests_bitcast_opt;
+#[cfg(test)]
+mod tests_bool_select_opt;
 mod const_branches;
 mod dead_branches;
 pub(crate) mod dead_calls;
@@ -106,6 +125,14 @@ mod tests_compute_opt;
 #[cfg(test)]
 mod tests_compute_opt_calls;
 pub(crate) mod reg_opt;
+pub(crate) mod fn_mem_opt;
+mod fn_mem_opt_dse;
+#[cfg(test)]
+mod tests_fn_mem_opt;
+pub(crate) mod bitcast_opt;
+pub(crate) mod flag_pack;
+#[cfg(test)]
+mod tests_flag_pack;
 mod reg_opt_cfg;
 mod reg_opt_meta;
 pub(crate) mod licm;
@@ -167,6 +194,7 @@ pub(crate) use lane_exact::exact_wanted as lane_exact_wanted;
 pub(crate) use exact_regions::exact_structure;
 pub(crate) use lane_exact::retrying as lane_exact_retrying;
 mod lane_xchg;
+pub(crate) mod lane_batch;
 mod wave_reduce;
 pub mod whole_wave;
 pub mod split_hazard;
@@ -366,6 +394,8 @@ mod tests_diff8_lane;
 mod tests_diff9_fold;
 #[cfg(test)]
 mod tests_diff10_exec;
+#[cfg(test)]
+mod tests_finite_flow;
 #[cfg(test)]
 mod tests_legacy_lift;
 #[cfg(test)]

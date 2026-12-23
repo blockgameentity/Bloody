@@ -27,13 +27,35 @@ fn whole_now(start: u64, len: u64) -> bool {
     !mixed(&PUBLISHED.load(), start, len) || crate::resource::device_room(start).is_some_and(|room| room >= len)
 }
 
+const PAGE_MASK: u64 = !(victory_devmem::GRANULE - 1);
+
+#[inline]
+fn single_page_base(start: u64, len: u64) -> Option<u64> {
+    if len == 0 || len > victory_devmem::GRANULE {
+        return None;
+    }
+    let page = start & PAGE_MASK;
+    start.checked_add(len - 1).is_some_and(|last| (last & PAGE_MASK) == page).then_some(page)
+}
+
 /// `whole_now`, and whether the answer came from the tile map alone (no tile of the view in the map, or the view inside
 /// one span) so it holds for as long as the map does: the memo keeps those.
-fn whole_now_memoable(start: u64, len: u64) -> (bool, bool) {
-    if !mixed(&PUBLISHED.load(), start, len) {
-        return (true, true);
+/// Returns `(whole, memoable, page_memoable)`.
+fn whole_now_memoable(start: u64, len: u64, page: Option<u64>) -> (bool, bool, bool) {
+    let map = PUBLISHED.load();
+    let owns = map.owns_any(start, len);
+    if !owns {
+        return (true, true, page.is_some());
     }
-    (crate::resource::device_room(start).is_some_and(|room| room >= len), false)
+    if map.device_room(start).is_some_and(|room| room >= len) {
+        let page_ok = page.is_some_and(|p| {
+            let win_end = map.window_origin.saturating_add(map.window_size);
+            p >= map.window_origin && p.saturating_add(victory_devmem::GRANULE) <= win_end
+        });
+        return (true, true, page_ok);
+    }
+    drop(map);
+    (crate::resource::device_room(start).is_some_and(|room| room >= len), false, false)
 }
 
 /// Keep a mixed view whole: first try eagerly promoting missing gap pages into VRAM tiles; then bind a
@@ -58,14 +80,27 @@ pub(crate) fn keep_whole(start: u64, len: u64) {
     }
     let generation = super::stamp::generation();
     let memo = kw::memo_enabled();
-    if memo && kw::memo_hit(start, len, generation) {
-        kw::count_exit(kw::Exit::Memo);
-        return;
+    let page = if memo { single_page_base(start, len) } else { None };
+    if memo {
+        let hit = match page {
+            Some(p) => kw::page_memo_hit(p, generation) || kw::memo_hit(start, len, generation),
+            None => kw::memo_hit(start, len, generation),
+        };
+        if hit {
+            kw::count_exit(kw::Exit::Memo);
+            return;
+        }
     }
-    let (whole, memoable) = whole_now_memoable(start, len);
+    let (whole, memoable, page_memoable) = whole_now_memoable(start, len, page);
     if whole {
         if memo && memoable && super::stamp::generation() == generation {
-            kw::memo_put(start, len, generation);
+            if page_memoable {
+                if let Some(p) = page {
+                    kw::page_memo_put(p, generation);
+                }
+            } else {
+                kw::memo_put(start, len, generation);
+            }
         }
         kw::count_exit(kw::Exit::Fast);
         return;
@@ -170,5 +205,31 @@ mod tests {
         assert_eq!(kw::FALLBACK_REPEAT_VIEWS.load(Relaxed), before + 1);
         note_cause(cause::Cause::Other, s + 0x1000, l);
         assert_eq!(kw::FALLBACK_REPEAT_VIEWS.load(Relaxed), before + 1, "another start is another view");
+    }
+
+    #[test]
+    fn single_page_base_matches_granule_boundaries() {
+        let g = victory_devmem::GRANULE;
+        let p = 0x10_0000_0000u64;
+        assert_eq!(single_page_base(p, 0), None);
+        assert_eq!(single_page_base(p, 1), Some(p));
+        assert_eq!(single_page_base(p + 0x200, 0x100), Some(p));
+        assert_eq!(single_page_base(p, g), Some(p));
+        assert_eq!(single_page_base(p + 1, g), None);
+        assert_eq!(single_page_base(p + g - 1, 2), None);
+        assert_eq!(single_page_base(p, g + 1), None);
+        assert_eq!(single_page_base(u64::MAX - 3, 8), None);
+    }
+
+    #[test]
+    fn page_memo_only_hits_matching_page_and_even_generation() {
+        let p = 0x30_0000_0000u64;
+        assert!(!kw::page_memo_hit(p, 40));
+        kw::page_memo_put(p, 40);
+        assert!(kw::page_memo_hit(p, 40));
+        assert!(!kw::page_memo_hit(p, 42));
+        assert!(!kw::page_memo_hit(p + victory_devmem::GRANULE, 40));
+        kw::page_memo_put(p, 41);
+        assert!(!kw::page_memo_hit(p, 41));
     }
 }

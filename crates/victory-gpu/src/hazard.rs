@@ -22,8 +22,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use parking_lot::Mutex;
-
 use crate::resource::ResourceDesc;
 
 /// Examples logged per class.
@@ -135,6 +133,33 @@ impl Tracker {
         self.entry(key).is_some_and(|e| e.written)
     }
 
+    /// True when `bind(side, key, start, end - start, shape, frame)` would leave the tracker
+    /// unchanged and return no overlap hazards.
+    fn bind_is_noop(&self, side: Side, key: usize, start: u64, end: u64, shape: Shape, frame: u64) -> bool {
+        let Some(&old_start) = self.starts.get(&key) else { return false; };
+        if old_start != start {
+            return false;
+        }
+        let Some(e) = self.by_start.get(&start).and_then(|list| list.iter().find(|e| e.key == key)) else {
+            return false;
+        };
+        if e.end != end || e.shape != shape {
+            return false;
+        }
+        if side == Side::Storage && (!e.written || e.last_storage_frame != frame) {
+            return false;
+        }
+        let lower = start.saturating_sub(self.max_span.saturating_sub(1));
+        for list in self.by_start.range(lower..end).map(|(_, list)| list) {
+            for other in list {
+                if other.key != key && other.end > start && (side == Side::Storage || other.written) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// The GPU-written image of another key that starts exactly at `addr` with
     /// the same dimension and mip-0 size: the image a placed view of that
     /// memory must show (the title's texels are the GPU's, not memory's).
@@ -186,7 +211,7 @@ thread_local! {
     static ALIAS_FORMAT_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-static TRACKER: crate::target::counted::Counted<Option<Tracker>> = crate::target::counted::Counted::new(None, "hazard");
+static TRACKER: crate::target::counted::CountedRwLock<Option<Tracker>> = crate::target::counted::CountedRwLock::new(None, "hazard");
 static STALE_READ: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static KEPT: AtomicU64 = AtomicU64::new(0);
@@ -270,8 +295,12 @@ pub(crate) fn note_bind(side: Side, key: usize, addr: u64, desc: &ResourceDesc, 
     ONCE.call_once(|| crate::counters::register_provider(fields));
     BINDS[side as usize].fetch_add(1, Relaxed);
     let (size, frame, shape) = (span(desc), crate::frame::current(), desc.shape_summary());
+    let end = addr.saturating_add(size.max(1));
+    if TRACKER.read().as_ref().is_some_and(|t| t.bind_is_noop(side, key, addr, end, shape, frame)) {
+        return;
+    }
     let found = {
-        let mut g = TRACKER.lock();
+        let mut g = TRACKER.write();
         let t = g.get_or_insert_with(Tracker::default);
         let prev = t.is_written(key);
         let found = t.bind(side, key, addr, size, shape, frame);
@@ -315,7 +344,7 @@ pub(crate) fn written_alias(addr: u64, desc: &ResourceDesc) -> Option<usize> {
     if !maybe_written(addr) { return None; }
     let shape = desc.shape_summary();
     let (key, refused) = {
-        let tracker = TRACKER.lock();
+        let tracker = TRACKER.read();
         let t = tracker.as_ref()?;
         let key = t.written_alias(addr, shape);
         let refused = t.by_start.get(&addr).filter(|_| alias_format()).and_then(|list| {
@@ -344,7 +373,7 @@ pub(crate) fn written_alias(addr: u64, desc: &ResourceDesc) -> Option<usize> {
 /// The key whose image backs a placed view at `addr` (an alias, or `addr`), without counting.
 pub(crate) fn placed_owner(addr: u64, desc: &ResourceDesc) -> usize {
     if !maybe_written(addr) { return addr as usize; }
-    TRACKER.lock().as_ref().and_then(|t| t.written_alias(addr, desc.shape_summary())).unwrap_or(addr as usize)
+    TRACKER.read().as_ref().and_then(|t| t.written_alias(addr, desc.shape_summary())).unwrap_or(addr as usize)
 }
 
 /// [`placed_owner`] and whether `addr`'s own image was written through a
@@ -352,7 +381,7 @@ pub(crate) fn placed_owner(addr: u64, desc: &ResourceDesc) -> usize {
 /// asked the tracker three times, from every recording thread.
 pub(crate) fn placed_owner_written(addr: u64, desc: &ResourceDesc) -> (usize, bool) {
     if !maybe_written(addr) { return (addr as usize, false); }
-    let tracker = TRACKER.lock();
+    let tracker = TRACKER.read();
     let Some(t) = tracker.as_ref() else { return (addr as usize, false); };
     (t.written_alias(addr, desc.shape_summary()).unwrap_or(addr as usize), t.is_written(addr as usize))
 }
@@ -370,7 +399,7 @@ fn supersede(found: &[Found]) {
 /// when the image was GPU-written. The caller still retires.
 pub(crate) fn retiring(key: usize, reason: Reason) {
     if !maybe_written(key as u64) { return; }
-    let (written, shape) = TRACKER.lock().as_ref().and_then(|t| t.entry(key)).map_or((false, None), |e| (e.written, Some(e.shape)));
+    let (written, shape) = TRACKER.read().as_ref().and_then(|t| t.entry(key)).map_or((false, None), |e| (e.written, Some(e.shape)));
     if !written { return; }
     ONCE.call_once(|| crate::counters::register_provider(fields));
     let n = RETIRED[reason as usize].fetch_add(1, Relaxed);
@@ -381,7 +410,7 @@ pub(crate) fn retiring(key: usize, reason: Reason) {
 
 /// `key` has no image any more.
 pub(crate) fn forget(key: usize) {
-    if let Some(t) = TRACKER.lock().as_mut() && let Some((true, _, _)) = t.forget(key) {
+    if let Some(t) = TRACKER.write().as_mut() && let Some((true, _, _)) = t.forget(key) {
         rebuild_written_bloom(t);
     }
 }
@@ -400,7 +429,7 @@ pub(crate) fn stale(key: usize) -> bool {
 
 /// Whether `key`'s image was written through a storage bind.
 pub(crate) fn gpu_written(key: usize) -> bool {
-    maybe_written(key as u64) && TRACKER.lock().as_ref().is_some_and(|t| t.is_written(key))
+    maybe_written(key as u64) && TRACKER.read().as_ref().is_some_and(|t| t.is_written(key))
 }
 
 fn fields(out: &mut Vec<(String, u64)>) {
@@ -418,7 +447,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("hazard.placed_image_superseded".into(), SUPERSEDED.load(Relaxed)));
     out.push(("hazard.binds.sampled".into(), BINDS[0].load(Relaxed)));
     out.push(("hazard.binds.storage".into(), BINDS[1].load(Relaxed)));
-    let (images, written) = TRACKER.lock().as_ref().map_or((0, 0), |t| {
+    let (images, written) = TRACKER.read().as_ref().map_or((0, 0), |t| {
         let all: Vec<&Entry> = t.by_start.values().flatten().collect();
         (all.len() as u64, all.iter().filter(|e| e.written).count() as u64)
     });
@@ -592,5 +621,88 @@ mod tests {
         forget(ro_key);
         assert!(!gpu_written(rw_key) && !maybe_written(addr));
         assert_eq!(placed_owner_written(addr, &desc), (addr as usize, false));
+    }
+
+    #[test]
+    fn bind_is_noop_matches_bind_semantics_for_sampled_and_storage() {
+        let mut t = Tracker::default();
+        let start = 0xf4_2000_0000;
+        let size = 0x4000;
+        let end = start + size;
+        // Absent key is never a no-op.
+        assert!(!t.bind_is_noop(Side::Sampled, 1, start, end, SH, 1));
+        assert!(t.bind(Side::Sampled, 1, start, size, SH, 1).is_empty());
+        // Same sampled bind with no overlapping writer is a no-op.
+        assert!(t.bind_is_noop(Side::Sampled, 1, start, end, SH, 2));
+        // Changed shape/start/end is not a no-op.
+        assert!(!t.bind_is_noop(Side::Sampled, 1, start, end + 1, SH, 2));
+        assert!(!t.bind_is_noop(Side::Sampled, 1, start + 1, end + 1, SH, 2));
+        assert!(!t.bind_is_noop(Side::Sampled, 1, start, end, (3, 41, 64, 64, 1, 0x4), 2));
+        // Promoting sampled -> storage is not a no-op.
+        assert!(!t.bind_is_noop(Side::Storage, 1, start, end, SH, 2));
+        assert!(t.bind(Side::Storage, 1, start, size, SH, 2).is_empty());
+        // Same storage bind in the same frame is a no-op; next frame updates last_storage_frame.
+        assert!(t.bind_is_noop(Side::Storage, 1, start, end, SH, 2));
+        assert!(!t.bind_is_noop(Side::Storage, 1, start, end, SH, 3));
+        // Sampled repeat on a written key keeps written=true and is a no-op when no other writer overlaps.
+        assert!(t.bind_is_noop(Side::Sampled, 1, start, end, SH, 3));
+        // Disjoint other image does not block the no-op.
+        assert!(t.bind(Side::Sampled, 2, end, size, SH, 3).is_empty());
+        assert!(t.bind_is_noop(Side::Storage, 1, start, end, SH, 2));
+        // Overlapping sampled image blocks Storage no-op, not Sampled no-op.
+        assert_eq!(t.bind(Side::Sampled, 3, start + 0x1000, size, SH, 3).len(), 1);
+        assert!(t.bind_is_noop(Side::Sampled, 1, start, end, SH, 3));
+        assert!(!t.bind_is_noop(Side::Storage, 1, start, end, SH, 2));
+        // Overlapping written image (overlaps both key 1 and key 2) blocks Sampled no-op too.
+        assert_eq!(t.bind(Side::Storage, 3, start + 0x1000, size, SH, 3).len(), 2);
+        assert!(!t.bind_is_noop(Side::Sampled, 1, start, end, SH, 3));
+    }
+
+    #[test]
+    fn concurrent_rwlock_reads_and_noop_binds_preserve_hazard_and_bloom_state() {
+        let _serial = crate::test_serial::lock();
+        let desc = ResourceDesc::sampled(42, 64, 64);
+        let base = 0xf4_3000_0000u64;
+        let stride = 0x10_0000u64;
+        let rw_key = 0x2000_1001usize;
+        let ro_key = 0x2000_1002usize;
+        let frame = crate::frame::current();
+        note_bind(Side::Storage, rw_key, base, &desc, "rw-init");
+        note_bind(Side::Sampled, ro_key, base + stride, &desc, "ro-init");
+
+        std::thread::scope(|s| {
+            for t in 0..4usize {
+                s.spawn(move || {
+                    for i in 0..2000usize {
+                        assert_eq!(placed_owner_written(base, &desc), (rw_key, false));
+                        assert_eq!(placed_owner(base, &desc), rw_key);
+                        assert!(gpu_written(rw_key));
+                        assert!(!gpu_written(ro_key));
+                        if (t + i) % 3 == 0 {
+                            // Repeat binds hit the read-lock fast path while frame is unchanged.
+                            note_bind(Side::Sampled, ro_key, base + stride, &desc, "ro-rep");
+                            if crate::frame::current() == frame {
+                                note_bind(Side::Storage, rw_key, base, &desc, "rw-rep");
+                            }
+                        }
+                    }
+                });
+            }
+            s.spawn(|| {
+                for k in 0..200usize {
+                    let temp = 0x2000_2000 + k;
+                    let addr = base + (2 + (k as u64 % 4)) * stride;
+                    note_bind(Side::Storage, temp, addr, &desc, "temp");
+                    assert!(gpu_written(temp));
+                    forget(temp);
+                }
+            });
+        });
+
+        assert!(maybe_written(base) && gpu_written(rw_key));
+        assert_eq!(placed_owner_written(base, &desc), (rw_key, false));
+        forget(rw_key);
+        forget(ro_key);
+        assert!(!gpu_written(rw_key) && !maybe_written(base));
     }
 }

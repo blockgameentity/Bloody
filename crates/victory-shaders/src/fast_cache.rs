@@ -95,7 +95,7 @@ const PROBE_VARS: &[&str] = &[
     // `0`: `v_med3_f32` with a NaN operand is the plain median, not `v_min3_f32` (`trans.rs`).
     // `0`: `v_interp_p2_f16` writes a full f32 instead of a half in op_sel[3]'s half (`interp.rs`).
     "VICTORY_INTERP_F16",
-    "VICTORY_GATHER", "VICTORY_INFNAN_PRESERVE", "VICTORY_GATHER_LEVEL", "VICTORY_CS_SAMPLE_GRAD", "VICTORY_A16_BIAS", "VICTORY_CUBE_FACE_COORD", "VICTORY_SAMPLE_C_PCF", "VICTORY_SHARP_ALU", "VICTORY_POINT_SNAP", "VICTORY_PCF_SHARED_TAIL", "VICTORY_FOLD_CONST_BRANCHES", "VICTORY_COMPARE_MASK",
+    "VICTORY_GATHER", "VICTORY_INFNAN_PRESERVE", "VICTORY_GATHER_LEVEL", "VICTORY_CS_SAMPLE_GRAD", "VICTORY_A16_BIAS", "VICTORY_CUBE_FACE_COORD", "VICTORY_SAMPLE_C_PCF", "VICTORY_SHARP_ALU", "VICTORY_POINT_SNAP", "VICTORY_POINT_SNAP_SKIP_OWN", "VICTORY_IMAGE_QUERY_CSE", "VICTORY_HW_PCF", "VICTORY_PCF_SHARED_TAIL", "VICTORY_FOLD_CONST_BRANCHES", "VICTORY_COMPARE_MASK",
     // `0`: a primitive-ordered pixel program (DB_SHADER_CONTROL bit 16) is not wrapped in the fragment shader interlock
     // (`emitter/interlock.rs`); the device bit itself is the `-il` folder suffix (`form_suffix`).
     "VICTORY_INTERLOCK",
@@ -134,6 +134,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_LIFT_LEGACY_WIDE",
     "VICTORY_LEGACY_ASSUME_FINITE",
     "VICTORY_LEGACY_MUL_FACTS",
+    "VICTORY_FINITE_FLOW",
     "VICTORY_PTR_FORM",
     "VICTORY_GUARD_TABLE_REGS",
     "VICTORY_DESC_HEAP",
@@ -167,7 +168,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_RESOLVE_LICM",
     "VICTORY_RESOLVE_WRITE",
     "VICTORY_LICM_SMEM", "VICTORY_LICM_REGS", "VICTORY_LICM_DEDUP", "VICTORY_LICM_LITERALS", "VICTORY_LICM_MIN_SITES", "VICTORY_LICM_VARS", "VICTORY_DEAD_CALLS", "VICTORY_EXEC_SSA",
-    "VICTORY_PRIVATE_DEAD", "VICTORY_DEAD_BRANCHES_ALL", "VICTORY_DEAD_SUBGROUP", "VICTORY_ROOT_NONWRITABLE",
+    "VICTORY_PRIVATE_DEAD", "VICTORY_DEAD_BRANCHES_ALL", "VICTORY_DEAD_SUBGROUP", "VICTORY_LANE_BATCH", "VICTORY_FLAG_PACK", "VICTORY_ROOT_NONWRITABLE",
     "VICTORY_FRAG_DEPTH_EXPORT",
     // `0`: a depth-writing pixel program gets no `DepthLess`/`DepthGreater` from `CONSERVATIVE_Z_EXPORT` (`victory_shader::depth_mode`).
     "VICTORY_CONSERVATIVE_DEPTH",
@@ -260,6 +261,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_COMPUTE_OPT",
     // `1`: guarded `_root` resolves of sibling arms hoisted onto their dominator (`emitter/compute_opt.rs`).
     "VICTORY_RESOLVE_SPECULATE",
+    // `1`: buffer guard / range-check coalescing (`emitter/guard_coalesce.rs`).
+    "VICTORY_GUARD_COALESCE",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.

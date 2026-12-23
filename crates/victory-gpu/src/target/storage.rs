@@ -22,6 +22,100 @@ fn uav_format(target: &Target, requested: u32) -> u32 {
     }
 }
 
+/// Read-only probe for a cached view on `target` matching [`cast_or_default_view`].
+///
+/// Returns:
+/// - `Some(Some(raw))` on a guaranteed cache/default hit under a shared read lock.
+/// - `Some(None)` when the mutating path is guaranteed to return `None` without side effects.
+/// - `None` when the caller must fall back to `TARGETS.with_mut(...)` to create or cast a view.
+pub(super) fn cached_cast_or_default_view(
+    target: &Target,
+    rel_mip: u32,
+    view_dxgi: u32,
+    storage: bool,
+    shape: ViewShape,
+) -> Option<Option<u64>> {
+    let d = target.image.description();
+    let default_view = target.view.raw();
+    let default_sampled_view = target.view_for_plane(Plane::Default);
+    cached_cast_probe(
+        |dxgi| victory_vulkan::format::from_console(dxgi) == Some(d.format),
+        d.mips,
+        target.image.supports_storage(),
+        d.linear_uav_dxgi(),
+        default_view,
+        default_sampled_view,
+        target.firsts.iter().map(|(m, p, v)| (*m, *p, v.raw())),
+        target.format_views.iter().map(|(m, s, f, v)| (*m, *s, *f, v.raw())),
+        target.shaped.iter().map(|(k, v)| (*k, v.raw())),
+        rel_mip,
+        view_dxgi,
+        storage,
+        shape,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cached_cast_probe(
+    is_same_dxgi: impl Fn(u32) -> bool,
+    mips: u32,
+    supports_storage: bool,
+    linear_uav_dxgi: Option<u32>,
+    default_view: u64,
+    default_sampled_view: u64,
+    firsts: impl Iterator<Item = (u32, Plane, u64)>,
+    mut format_views: impl Iterator<Item = (u32, bool, u32, u64)>,
+    shaped: impl Iterator<Item = (super::shaped::ShapedKey, u64)>,
+    rel_mip: u32,
+    view_dxgi: u32,
+    storage: bool,
+    shape: ViewShape,
+) -> Option<Option<u64>> {
+    let shape = if storage { shape.with_swizzle(0) } else { shape };
+    let view_dxgi = if storage {
+        if view_dxgi == 0 || is_same_dxgi(view_dxgi) {
+            linear_uav_dxgi.unwrap_or(view_dxgi)
+        } else {
+            view_dxgi
+        }
+    } else {
+        view_dxgi
+    };
+    if shape.own_view() {
+        let key = super::shaped::shaped_key(
+            rel_mip,
+            Plane::Default,
+            storage,
+            view_dxgi,
+            shape,
+        );
+        return super::shaped::cached_shaped_lookup(shaped, key).map(Some);
+    }
+    if storage && !supports_storage {
+        return Some(None);
+    }
+    if view_dxgi != 0 {
+        if let Some((_, _, _, raw)) =
+            format_views.find(|(m, s, f, _)| *m == rel_mip && *s == storage && *f == view_dxgi)
+        {
+            return Some(Some(raw));
+        }
+        if !is_same_dxgi(view_dxgi) || (storage && linear_uav_dxgi.is_some()) {
+            return None;
+        }
+        // `ImageView::cast_for_dxgi` returns `None` and `refused_cast` is a no-op
+        // when `view_dxgi` equals the image's own format: fall through to default.
+    }
+    if rel_mip == 0 {
+        return Some(Some(if storage {
+            default_view
+        } else {
+            default_sampled_view
+        }));
+    }
+    super::placed::cached_view_from_rel_iter(mips, default_sampled_view, firsts, rel_mip, Plane::Default)
+}
+
 /// Returns a `VkImageView` raw handle for `target` at relative mip `rel_mip`,
 /// creating and caching a format-cast view when `view_dxgi` differs from the
 /// image's own format and is legally compatible.
@@ -111,6 +205,32 @@ pub(crate) fn prepare_committed_storage_bind(addr: u64, storage_key: usize) -> b
     true
 }
 
+/// Read-first helper shared by [`storage_view`] and [`storage_placed_view`].
+fn resolve_storage_view(
+    device: &Device,
+    key: usize,
+    frame: u64,
+    first: u32,
+    view_dxgi: u32,
+    shape: ViewShape,
+) -> Option<u64> {
+    let probed = TARGETS.with_ref(key, |target| {
+        target.touch_frame(frame);
+        let rel = first.saturating_sub(target.mip_shift);
+        cached_cast_or_default_view(target, rel, view_dxgi, true, shape)
+    })?;
+    if let Some(hit) = probed {
+        return hit;
+    }
+    TARGETS
+        .with_mut(key, |target| {
+            target.touch_frame(frame);
+            let rel = first.saturating_sub(target.mip_shift);
+            cast_or_default_view(device, target, rel, view_dxgi, true, shape)
+        })
+        .flatten()
+}
+
 /// Returns a `STORAGE_IMAGE` `VkImageView` raw handle in `GENERAL` layout for
 /// a committed/reserved resource `resource` viewed with DXGI format `view_dxgi`
 /// (`0` = inherit the resource's format).
@@ -127,7 +247,7 @@ pub(crate) fn storage_view(
     }
     let frame = crate::frame::current();
     let existing = TARGETS.with_ref(key, |target| {
-        target.last_used_frame.store(frame, Ordering::Relaxed);
+        target.touch_frame(frame);
         std::sync::Arc::clone(&target.image)
     });
     let img = if let Some(img) = existing {
@@ -152,13 +272,7 @@ pub(crate) fn storage_view(
         );
         return None;
     }
-    TARGETS
-        .with_mut(key, |target| {
-            target.last_used_frame.store(frame, Ordering::Relaxed);
-            let rel = first.saturating_sub(target.mip_shift);
-            cast_or_default_view(device, target, rel, view_dxgi, true, shape)
-        })
-        .flatten()
+    resolve_storage_view(device, key, frame, first, view_dxgi, shape)
 }
 
 /// Returns a `STORAGE_IMAGE` `VkImageView` raw handle in `GENERAL` layout for
@@ -178,7 +292,7 @@ pub(crate) fn storage_placed_view(
     let key = addr as usize;
     let frame = crate::frame::current();
     let existing = TARGETS.with_ref(key, |target| {
-        target.last_used_frame.store(frame, Ordering::Relaxed);
+        target.touch_frame(frame);
         std::sync::Arc::clone(&target.image)
     });
     let img = if let Some(img) = existing {
@@ -201,13 +315,7 @@ pub(crate) fn storage_placed_view(
         );
         return None;
     }
-    TARGETS
-        .with_mut(key, |target| {
-            target.last_used_frame.store(frame, Ordering::Relaxed);
-            let rel = first.saturating_sub(target.mip_shift);
-            cast_or_default_view(device, target, rel, view_dxgi, true, shape)
-        })
-        .flatten()
+    resolve_storage_view(device, key, frame, first, view_dxgi, shape)
 }
 
 /// Resolve a sampled alias on the exact image used for a storage operation.
@@ -221,6 +329,20 @@ pub(crate) fn storage_read_view(
     shape: ViewShape,
     storage: u64,
 ) -> Option<u64> {
+    let probed = TARGETS.with_ref(key, |target| {
+        if !target.owns_view(storage) {
+            return Some(None);
+        }
+        if !target.image.supports_storage() {
+            return Some(Some(storage));
+        }
+        let rel = first.saturating_sub(target.mip_shift);
+        let view_dxgi = uav_format(target, view_dxgi);
+        cached_cast_or_default_view(target, rel, view_dxgi, false, shape.with_swizzle(0))
+    })?;
+    if let Some(hit) = probed {
+        return hit;
+    }
     TARGETS
         .with_mut(key, |target| {
             if !target.owns_view(storage) {

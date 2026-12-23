@@ -87,6 +87,8 @@ fn glsl(which: u32, a: &[Val]) -> Val {
         } else {
             f(0).min(f(1))
         }),
+        38 => int(a[0].u().min(a[1].u())),
+        41 => int(a[0].u().max(a[1].u())),
         40 | 80 => float(if f(0).is_nan() {
             f(1)
         } else if f(1).is_nan() {
@@ -448,6 +450,19 @@ pub(super) fn exec(
             (a, b) => int(a.u() & b.u()),
         }),
         200 => out(int(!v(2).u())),
+        203 => {
+            let base = v(2).u();
+            let offset = v(3).u();
+            let count = v(4).u();
+            let val = if count == 0 || offset >= 32 {
+                0
+            } else if count >= 32 || offset + count >= 32 {
+                base >> offset
+            } else {
+                (base >> offset) & ((1u32 << count) - 1)
+            };
+            out(int(val))
+        }
         204 => out(int(v(2).u().reverse_bits())),
         205 => out(int(v(2).u().count_ones())),
         // Atomics on one invocation are plain read-modify-writes.

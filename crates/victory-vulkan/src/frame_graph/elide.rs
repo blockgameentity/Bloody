@@ -26,7 +26,7 @@
 
 use ash::vk::PipelineStageFlags2 as S;
 
-use super::stages::{Scope, work_stages};
+use super::stages::{ALL_MODELLED, Scope, expand_stages, logically_earlier, logically_later, work_stages};
 use crate::command::Barrier;
 use crate::stream::Command;
 
@@ -82,22 +82,94 @@ impl Plan {
 pub(super) enum Event {
     /// Work in these (expanded) stages.
     Work(S),
+    /// A dependency barrier the planner never drops (image barrier, pass open/close
+    /// transition, indirect clamp pre/post barrier) whose global execution dependency
+    /// can link dependency chains in either direction.
+    Dep { src_exec: S, dst_exec: S },
     /// A global barrier entry; `None` scope = not modelled (kept, relied on by nothing).
-    Global { command: usize, entry: usize, scope: Option<Scope> },
+    /// `must_keep` preserves at least one entry in a `Command::Barrier` that closes an
+    /// open pass (or would be moved by `VICTORY_BARRIER_EARLY`), so the pass-close
+    /// ordering recorded in the un-elided stream is never lost.
+    Global {
+        command: usize,
+        entry: usize,
+        scope: Option<Scope>,
+        exec: Option<(S, S)>,
+        must_keep: bool,
+    },
     /// Something whose effect on ordering is not modelled: nothing is relied on across it.
     Forget,
 }
 
+/// Conservative execution dependency of a pass close transition (`open_pass::close_barrier`,
+/// covering both colour and depth/stencil attachments).
+fn close_dep() -> Event {
+    let src = S::COLOR_ATTACHMENT_OUTPUT | S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS;
+    let dst = S::ALL_GRAPHICS | S::COMPUTE_SHADER | S::ALL_TRANSFER;
+    Event::Dep {
+        src_exec: logically_earlier(expand_stages(src).unwrap_or(ALL_MODELLED)),
+        dst_exec: logically_later(expand_stages(dst).unwrap_or(ALL_MODELLED)),
+    }
+}
+
+/// Conservative execution dependency of a pass open transition (`begin_target_barriers`).
+/// Its source writer may be any stage recorded since the attachment was last closed.
+fn open_dep() -> Event {
+    let dst = S::COLOR_ATTACHMENT_OUTPUT | S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS;
+    Event::Dep {
+        src_exec: ALL_MODELLED,
+        dst_exec: logically_later(expand_stages(dst).unwrap_or(ALL_MODELLED)),
+    }
+}
+
+/// Execution dependency emitted by a non-dropped `Barrier::Image`.
+fn image_dep(src: S, dst: S) -> Event {
+    match (expand_stages(src), expand_stages(dst)) {
+        (Some(s), Some(d)) => Event::Dep {
+            src_exec: logically_earlier(s),
+            dst_exec: logically_later(d),
+        },
+        _ => Event::Forget,
+    }
+}
+
 /// `commands` as events; `enabled(command, index)` says whether the recorder
-/// records a command at all (`crate::bisect`).
-pub(super) fn events(commands: &[Command], enabled: impl Fn(&Command, usize) -> bool) -> Vec<Event> {
+/// records a command at all (`crate::bisect`), and `starts_batch(index)` says
+/// whether the indirect clamp records a batch in front of command `index`.
+pub(super) fn events_with_clamp(
+    commands: &[Command],
+    enabled: impl Fn(&Command, usize) -> bool,
+    starts_batch: impl Fn(usize) -> bool,
+) -> Vec<Event> {
     let store = work_stages(&Command::EndRendering);
     let mut out = Vec::new();
-    // Whether a title pass may be open: a barrier or other work then closes it (store ops).
+    // Track both open passes and lazily-reopenable passes so open/close transitions
+    // are modelled in exact correspondence with `Stream::record`.
     let mut pass_open = false;
+    let mut reopen_pending = false;
+    let mut last_is_title = false;
     for (index, command) in commands.iter().enumerate() {
         if !enabled(command, index) {
             continue;
+        }
+        if starts_batch(index) {
+            if pass_open && last_is_title {
+                out.push(Event::Work(store));
+                out.push(close_dep());
+                pass_open = false;
+                reopen_pending = true;
+            }
+            // Clamp pre-barrier (up to ALL_COMMANDS -> COMPUTE_SHADER), clamp compute
+            // dispatch, and post-barrier (COMPUTE_SHADER -> DRAW_INDIRECT).
+            out.push(Event::Dep {
+                src_exec: ALL_MODELLED,
+                dst_exec: logically_later(S::COMPUTE_SHADER),
+            });
+            out.push(Event::Work(S::COMPUTE_SHADER));
+            out.push(Event::Dep {
+                src_exec: logically_earlier(S::COMPUTE_SHADER),
+                dst_exec: logically_later(S::DRAW_INDIRECT),
+            });
         }
         let Command::Barrier(barriers) = command else {
             let stages = work_stages(command);
@@ -105,15 +177,52 @@ pub(super) fn events(commands: &[Command], enabled: impl Fn(&Command, usize) -> 
                 continue;
             }
             match command {
-                Command::BeginTarget { .. } | Command::BeginRendering { .. } => pass_open = true,
-                Command::EndRendering => pass_open = false,
-                // A draw after a close reopens the pass (load ops: graphics, in its stages).
-                _ if crate::stream_opt::is_draw(command) => pass_open = true,
+                Command::BeginTarget { .. } => {
+                    if pass_open {
+                        out.push(Event::Work(store));
+                        out.push(close_dep());
+                    }
+                    out.push(open_dep());
+                    pass_open = true;
+                    reopen_pending = false;
+                    last_is_title = true;
+                }
+                Command::BeginRendering { .. } => {
+                    pass_open = true;
+                    reopen_pending = false;
+                    last_is_title = false;
+                }
+                Command::EndRendering => {
+                    if pass_open {
+                        out.push(Event::Work(store));
+                        out.push(close_dep());
+                    }
+                    pass_open = false;
+                    reopen_pending = false;
+                    last_is_title = false;
+                }
+                // A draw (or query/conditional) after a close reopens the pass.
+                _ if crate::stream_opt::is_draw(command) => {
+                    if !pass_open && reopen_pending {
+                        out.push(open_dep());
+                        pass_open = true;
+                        reopen_pending = false;
+                    }
+                }
+                Command::BeginQuery { .. } | Command::BeginConditional { .. } => {
+                    if !pass_open && reopen_pending {
+                        out.push(open_dep());
+                        pass_open = true;
+                        reopen_pending = false;
+                    }
+                }
                 _ => {
                     if pass_open {
                         out.push(Event::Work(store));
+                        out.push(close_dep());
+                        pass_open = false;
+                        reopen_pending = last_is_title;
                     }
-                    pass_open = false;
                 }
             }
             out.push(Event::Work(stages));
@@ -122,41 +231,82 @@ pub(super) fn events(commands: &[Command], enabled: impl Fn(&Command, usize) -> 
             }
             continue;
         };
-        if pass_open && !barriers.is_empty() {
+        let closing_pass = pass_open && !barriers.is_empty();
+        if closing_pass {
             out.push(Event::Work(store));
+            out.push(close_dep());
             pass_open = false;
+            reopen_pending = last_is_title;
         }
+        // If this command closes a pass and has no entry guaranteed to survive elision
+        // (image, generic, or unmodelled barrier), keep its first scoped entry so the
+        // recorder still closes the pass exactly where the un-elided stream did.
+        let has_anchor = barriers.iter().any(|b| match *b {
+            Barrier::Image { .. } => true,
+            Barrier::Memory { .. } => true,
+            b if crate::stream_opt::is_generic_memory_barrier(&b) => true,
+            Barrier::MemoryScoped { src_stage, dst_stage, src_access, dst_access } => {
+                Scope::new(src_stage, dst_stage, src_access, dst_access).is_none()
+            }
+        });
+        let mut pinned_one = !closing_pass || has_anchor;
         for (entry, b) in barriers.iter().enumerate() {
             match *b {
-                Barrier::Image { .. } => {}
+                Barrier::Image { src, dst, .. } => out.push(image_dep(src, dst)),
                 Barrier::Memory { .. } => out.push(Event::Forget),
+                b if crate::stream_opt::is_generic_memory_barrier(&b) => out.push(Event::Forget),
                 Barrier::MemoryScoped { src_stage, dst_stage, src_access, dst_access } => {
                     let scope = Scope::new(src_stage, dst_stage, src_access, dst_access);
-                    out.push(Event::Global { command: index, entry, scope });
+                    let exec = scope.map(|s| (logically_earlier(s.src_stage), logically_later(s.dst_stage)));
+                    let must_keep = if !pinned_one {
+                        pinned_one = true;
+                        true
+                    } else {
+                        false
+                    };
+                    out.push(Event::Global { command: index, entry, scope, exec, must_keep });
                 }
             }
         }
     }
+    if pass_open {
+        out.push(Event::Work(store));
+        out.push(close_dep());
+    }
     out
 }
 
-/// The plan for `commands`; `enabled` as for [`events`].
-pub fn plan_with(commands: &[Command], enabled: impl Fn(&Command, usize) -> bool) -> Plan {
-    let ev = events(commands, enabled);
+/// `commands` as events (without clamp batch hints).
+pub(super) fn events(commands: &[Command], enabled: impl Fn(&Command, usize) -> bool) -> Vec<Event> {
+    events_with_clamp(commands, enabled, |_| false)
+}
+
+/// The plan for `commands`; `enabled` as for [`events_with_clamp`], `starts_batch`
+/// tells whether the indirect clamp runs a batch before command `index`.
+pub fn plan_with_clamp(
+    commands: &[Command],
+    enabled: impl Fn(&Command, usize) -> bool,
+    starts_batch: impl Fn(usize) -> bool,
+) -> Plan {
+    let ev = events_with_clamp(commands, enabled, starts_batch);
     let mut plan = Plan::default();
     let mut dropped = vec![false; ev.len()];
     let mut relied = vec![false; ev.len()];
-    // Covered before: the last kept global barrier and the stages worked since.
+    // Covered before: the last kept global barrier and the stages worked or produced
+    // by a dependency barrier since.
     let mut prev: Option<(usize, Scope)> = None;
     let mut since = S::empty();
     for (i, e) in ev.iter().enumerate() {
         match *e {
             Event::Work(s) => since |= s,
+            Event::Dep { dst_exec, .. } => since |= dst_exec,
             Event::Forget => prev = None,
-            Event::Global { scope, .. } => {
+            Event::Global { scope, exec, must_keep, .. } => {
                 plan.judged += 1;
-                match (prev, scope) {
-                    (Some((k, p)), Some(s)) if p.covers(&s) && !since.intersects(s.src_stage) => {
+                match (prev, scope, exec) {
+                    (Some((k, p)), Some(s), Some((src_exec, _)))
+                        if !must_keep && p.covers(&s) && !since.intersects(src_exec) =>
+                    {
                         dropped[i] = true;
                         relied[k] = true;
                     }
@@ -168,19 +318,23 @@ pub fn plan_with(commands: &[Command], enabled: impl Fn(&Command, usize) -> bool
             }
         }
     }
-    // Covered after, from the end: the next kept global barrier and the stages worked before it.
+    // Covered after, from the end: the next kept global barrier and the stages worked
+    // or consumed by a dependency barrier before it.
     let mut next: Option<Scope> = None;
     let mut until = S::empty();
     for (i, e) in ev.iter().enumerate().rev() {
         match *e {
             Event::Work(s) => until |= s,
+            Event::Dep { src_exec, .. } => until |= src_exec,
             Event::Forget => next = None,
-            Event::Global { scope, .. } => {
+            Event::Global { scope, exec, must_keep, .. } => {
                 if dropped[i] {
                     continue;
                 }
-                match (next, scope) {
-                    (Some(n), Some(s)) if !relied[i] && n.covers(&s) && !until.intersects(s.dst_stage) => {
+                match (next, scope, exec) {
+                    (Some(n), Some(s), Some((_, dst_exec)))
+                        if !must_keep && !relied[i] && n.covers(&s) && !until.intersects(dst_exec) =>
+                    {
                         dropped[i] = true;
                         plan.by_later += 1;
                     }
@@ -202,6 +356,11 @@ pub fn plan_with(commands: &[Command], enabled: impl Fn(&Command, usize) -> bool
         .collect();
     plan.dropped.sort_unstable();
     plan
+}
+
+/// The plan for `commands`; `enabled` as for [`plan_with_clamp`].
+pub fn plan_with(commands: &[Command], enabled: impl Fn(&Command, usize) -> bool) -> Plan {
+    plan_with_clamp(commands, enabled, |_| false)
 }
 
 /// [`plan_with`] over every command.

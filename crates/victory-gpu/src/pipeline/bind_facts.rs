@@ -1,24 +1,35 @@
-//! What a title compute pipeline's bind asks again and again and the pipeline itself fixes
+//! What a title pipeline's bind asks again and again and the pipeline itself fixes
 //! (`VICTORY_BIND_FACTS`, default on, `=0` = every bind asks as before).
 //!
 //! A compute `SetPipelineState` used to take the `MADE` map's lock and copy the hash, run
 //! `skipped_among` (name-table lookups and a `String` of the name) three times, copy the hash into a
 //! `String` five more times (`target`, `taint`, `dispatch_hint` twice, `skin_alloc`), take the
 //! `taint::accumulates` and `dispatch_hint::CLASSES` maps' locks and build three `String`s for the
-//! books. All of it is a function of the pipeline's container, so it is read once and kept here, in
-//! the `Pipeline` object, where a bind finds it by one load.
+//! books. A graphics `SetPipelineState` cloned `Arc<[Arc<Shader>]>`, ran `effective_shaders`,
+//! allocated `writes: Arc<[u8]>`, fetched five separate `pipeline::*_of` fields, recomputed
+//! `vertex_layout::integer_inputs`, scanned for mesh hashes, and binary-searched `screen` tables.
+//! All of it is a function of the pipeline's container and description, so it is read once and kept
+//! here, in the `Pipeline` object, where a bind finds it by one load.
 //!
-//! What is not fixed by the container is keyed, not guessed: whether the pipeline is skipped depends
-//! on the ray-tracing gate and whether the name table has loaded. The facts hold a
-//! `skipped` answer per ray-tracing gate and are only used with the name table
-//! loaded (before it, a bind asks as before). A bind that finds its pipeline not made yet
-//! (`SlotHandle::made` is `None`) takes the old path from `bind_command` on, so a compile is started
-//! exactly as it was.
+//! What is not fixed by the container is keyed, not guessed: whether a compute pipeline is skipped
+//! depends on the ray-tracing gate; whether a graphics pipeline is skipped depends on the
+//! skip-all-movies gate; effective graphics shaders depend on the vignette gate; and pending native
+//! write masks resolve once the write-mask census decides their layout. Facts are only used with
+//! the name table loaded (before it, a bind asks as before). A compute bind that finds its pipeline
+//! not made yet (`SlotHandle::made` is `None`) takes the old path from `bind_command` on, so a
+//! compile is started exactly as it was.
 
 use std::sync::{Arc, OnceLock};
 
-use super::{Pipeline, Shader, compute};
+use super::{Pipeline, Shader, compute, draw_state};
 use crate::object::This;
+
+/// Cached bind facts for a pipeline.
+pub(crate) enum Facts {
+    Compute(Compute),
+    /// Boxed so the ~59k created-but-never-bound pipelines do not pay for graphics facts inline.
+    Graphics(Box<Graphics>),
+}
 
 /// The key-independent facts of one compute pipeline.
 pub(crate) struct Compute {
@@ -50,9 +61,98 @@ impl Compute {
     }
 }
 
-/// Facts of the compute pipeline `this`, or `None` (not a compute pipeline of the plain kind, the
-/// switch is off, or the name table has not loaded: ask as before).
-pub(crate) fn compute<'a>(this: This) -> Option<&'a Compute> {
+/// The key-independent facts of one graphics pipeline.
+pub(crate) struct Graphics {
+    /// The pipeline's original shaders (used whenever vignette is on).
+    shaders: draw_state::Shaders,
+    /// `(effective_shaders, screen_bits)` when vignette is off.
+    vignette_off: OnceLock<(draw_state::Shaders, u8)>,
+    /// `screen::bits_of` ORed over every pixel shader in `shaders`.
+    screen_bits: u8,
+    /// The pipeline's resolved input layout: `(dxgi_format, offset, slot)`.
+    pub(crate) elements: Arc<[(u32, u32, u32)]>,
+    /// The pipeline's `CB_BLEND0_CONTROL`.
+    pub(crate) blend: Option<u32>,
+    /// Targets 1..7's `CB_BLENDn_CONTROL`.
+    pub(crate) blend_rest: Arc<[u32]>,
+    /// The pipeline's depth and stencil words.
+    pub(crate) depth_stencil: Option<[u32; 3]>,
+    /// Precomputed `vertex_layout::integer_inputs(&elements)`.
+    pub(crate) int_inputs: u32,
+    /// Cached write mask once known (fixed at creation or resolved by the write-mask census).
+    writes_resolved: OnceLock<Arc<[u8]>>,
+    /// Fallback write mask while a native pipeline's state block awaits the write-mask census.
+    writes_fallback: Arc<[u8]>,
+    /// Shared mesh shader hash if present, so `mesh_probe` avoids scanning and `to_string()`.
+    pub(crate) mesh_hash: Option<Arc<str>>,
+    /// `(skipped, why)` by whether `settled_movie::skip_all_movies()` is enabled.
+    skip: [OnceLock<(bool, Option<&'static str>)>; 2],
+}
+
+fn writes_arc(masks: [u8; 8]) -> Arc<[u8]> {
+    if masks == [0xf; 8] {
+        static ALL_F: OnceLock<Arc<[u8]>> = OnceLock::new();
+        return Arc::clone(ALL_F.get_or_init(|| Arc::from([0xfu8; 8])));
+    }
+    Arc::from(masks)
+}
+
+fn screen_bits_of(shaders: &[Arc<Shader>]) -> u8 {
+    let mut bits = 0u8;
+    for s in shaders {
+        if s.stage == "pixel" {
+            bits |= crate::screen::bits_of(s.hash());
+        }
+    }
+    bits
+}
+
+impl Graphics {
+    /// Effective shaders and precomputed `screen` bits under the current vignette toggle.
+    pub(crate) fn shaders_and_screen_bits(&self) -> (&draw_state::Shaders, u8) {
+        if super::pc_graphics::vignette_enabled() {
+            (&self.shaders, self.screen_bits)
+        } else {
+            let (shaders, bits) = self.vignette_off.get_or_init(|| {
+                let eff = super::pc_graphics::effective_shaders(&self.shaders);
+                let bits = if Arc::ptr_eq(&eff, &self.shaders) {
+                    self.screen_bits
+                } else {
+                    screen_bits_of(&eff)
+                };
+                (eff, bits)
+            });
+            (shaders, *bits)
+        }
+    }
+
+    /// Every target's write mask, shared without allocating per bind.
+    pub(crate) fn writes(&self, this: This) -> Arc<[u8]> {
+        if let Some(w) = self.writes_resolved.get() {
+            return Arc::clone(w);
+        }
+        let p = super::pipeline(this);
+        if let Some(pending) = p.writes.pending.as_ref() {
+            if let Some(masks) = pending.resolve() {
+                return Arc::clone(self.writes_resolved.get_or_init(|| writes_arc(masks)));
+            }
+            return Arc::clone(&self.writes_fallback);
+        }
+        Arc::clone(self.writes_resolved.get_or_init(|| writes_arc(p.writes.now)))
+    }
+
+    /// Whether the policy skips this pipeline, and the reason a list's book names, under the current movie gate.
+    pub(crate) fn skipped(&self, this: This) -> (bool, Option<&'static str>) {
+        let key = usize::from(crate::settled_movie::skip_all_movies());
+        *self.skip[key].get_or_init(|| {
+            let skipped = super::is_skipped(this);
+            (skipped, if skipped { super::skip_reason(this) } else { None })
+        })
+    }
+}
+
+/// Facts of pipeline `this`, or `None` (mixed/empty pipeline, switch off, or name table not loaded).
+pub(crate) fn get<'a>(this: This) -> Option<&'a Facts> {
     if this.is_null() || !enabled() || !victory_shaders::names::loaded() {
         return None;
     }
@@ -60,21 +160,75 @@ pub(crate) fn compute<'a>(this: This) -> Option<&'a Compute> {
     p.facts.get_or_init(|| build(p)).as_ref()
 }
 
-fn build(p: &Pipeline) -> Option<Compute> {
-    // A pipeline with a mesh stage is bound by the mesh-fallback rule of `bind_or_prime`: not this path.
-    if p.shaders.iter().any(|s| s.stage == "mesh" || s.stage == "pixel" || s.stage == "vertex") {
+/// Facts of the compute pipeline `this`, or `None` (not a plain compute pipeline, the
+/// switch is off, or the name table has not loaded: ask as before).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn compute<'a>(this: This) -> Option<&'a Compute> {
+    match get(this)? {
+        Facts::Compute(c) => Some(c),
+        Facts::Graphics(_) => None,
+    }
+}
+
+/// Facts of the graphics pipeline `this`, or `None` (not a plain graphics pipeline, the
+/// switch is off, or the name table has not loaded: ask as before).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn graphics<'a>(this: This) -> Option<&'a Graphics> {
+    match get(this)? {
+        Facts::Graphics(g) => Some(g),
+        Facts::Compute(_) => None,
+    }
+}
+
+fn build(p: &Pipeline) -> Option<Facts> {
+    if p.shaders.is_empty() {
         return None;
+    }
+    let has_compute = compute::is_compute(&p.shaders);
+    let has_gfx = p.shaders.iter().any(|s| s.stage == "mesh" || s.stage == "pixel" || s.stage == "vertex");
+    if has_compute && has_gfx {
+        // A pipeline with both compute and graphics stages takes the old path.
+        return None;
+    }
+    if !has_compute {
+        return Some(Facts::Graphics(Box::new(build_graphics(p))));
     }
     let shader = Arc::clone(p.shaders.iter().find(|s| s.stage == "compute")?);
     let hash: Arc<str> = shader.hash().into();
-    Some(Compute {
+    Some(Facts::Compute(Compute {
         slot: compute::slot_handle(&shader),
         hint: crate::dispatch_hint::bind_parts(&hash, shader.container()),
         hash,
         shader,
         accumulates: OnceLock::new(),
         skip: Default::default(),
-    })
+    }))
+}
+
+fn build_graphics(p: &Pipeline) -> Graphics {
+    let elements = Arc::clone(&p.input_elements);
+    let int_inputs = super::vertex_layout::integer_inputs(&elements);
+    let writes_fallback = writes_arc(p.writes.now);
+    let writes_resolved = OnceLock::new();
+    if p.writes.pending.is_none() {
+        let _ = writes_resolved.set(Arc::clone(&writes_fallback));
+    }
+    let mesh_hash = p.shaders.iter().find(|s| s.stage == "mesh").map(|ms| Arc::from(ms.hash()));
+    let screen_bits = screen_bits_of(&p.shaders);
+    Graphics {
+        shaders: Arc::clone(&p.shaders),
+        vignette_off: OnceLock::new(),
+        screen_bits,
+        elements,
+        blend: p.blend,
+        blend_rest: Arc::clone(&p.blend_rest),
+        depth_stencil: p.depth,
+        int_inputs,
+        writes_resolved,
+        writes_fallback,
+        mesh_hash,
+        skip: Default::default(),
+    }
 }
 
 #[cfg(test)]

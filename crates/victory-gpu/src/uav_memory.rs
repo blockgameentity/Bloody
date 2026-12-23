@@ -90,6 +90,7 @@ fn range_of(view: &View) -> smallvec::SmallVec<[(u64, u64); 2]> {
 }
 
 /// A descriptor was made: remember the buffer memory a UAV names (only in `precise` mode).
+#[inline]
 pub(crate) fn note(view: &View) {
     if !crate::dispatch_hint::enabled() {
         return;
@@ -130,9 +131,18 @@ pub(crate) fn covers(start: u64, len: u64) -> bool {
 }
 
 /// `VICTORY_UAV_MEMO=0`: every descriptor and every dispatch asks the global set (the old way).
+#[inline]
 fn memo_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_UAV_MEMO").is_none_or(|v| v != "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_UAV_MEMO").is_none_or(|v| v != "0");
+            ON.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
 }
 
 mod memo {

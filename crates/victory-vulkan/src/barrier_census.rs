@@ -63,6 +63,8 @@ static MEM_PAIRS: [AtomicU64; CLASSES * CLASSES] = [const { AtomicU64::new(0) };
 static IMG_TO_GENERAL: AtomicU64 = AtomicU64::new(0);
 static IMG_TO_ATTACHMENT: AtomicU64 = AtomicU64::new(0);
 static IMG_SAME_LAYOUT: AtomicU64 = AtomicU64::new(0);
+static IMG_SAME_LAYOUT_DROPPED: AtomicU64 = AtomicU64::new(0);
+static R2R_DROPPED: AtomicU64 = AtomicU64::new(0);
 static IMG_OTHER: AtomicU64 = AtomicU64::new(0);
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 static FRAME_NOW: AtomicU64 = AtomicU64::new(0);
@@ -190,6 +192,16 @@ pub fn frame() {
     FRAME_MAX.fetch_max(n, Relaxed);
 }
 
+/// Counts same-layout image barriers dropped because they were no-ops or covered by a memory barrier.
+pub fn note_same_layout_dropped(n: usize) {
+    IMG_SAME_LAYOUT_DROPPED.fetch_add(n as u64, Relaxed);
+}
+
+/// Counts enhanced memory barriers dropped as redundant pure read-to-read barriers.
+pub fn note_r2r_dropped() {
+    R2R_DROPPED.fetch_add(1, Relaxed);
+}
+
 /// The counters as `(name, value)` fields of the stats file.
 pub fn fields() -> Vec<(String, u64)> {
     let mut out: Vec<(String, u64)> = [
@@ -204,6 +216,8 @@ pub fn fields() -> Vec<(String, u64)> {
         ("barrier_image_to_general", &IMG_TO_GENERAL),
         ("barrier_image_to_attachment", &IMG_TO_ATTACHMENT),
         ("barrier_image_same_layout", &IMG_SAME_LAYOUT),
+        ("barrier_image_same_layout_dropped", &IMG_SAME_LAYOUT_DROPPED),
+        ("barrier_r2r_dropped", &R2R_DROPPED),
         ("barrier_image_other", &IMG_OTHER),
         ("barrier_clamp_pre_full", &CLAMP_PRE_FULL),
         ("barrier_clamp_pre_scoped", &CLAMP_PRE_SCOPED),

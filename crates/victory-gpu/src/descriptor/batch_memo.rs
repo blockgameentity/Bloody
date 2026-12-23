@@ -23,16 +23,42 @@ use super::*;
 /// for an SRV, none for anything else.
 pub(crate) type Bufs = [Option<(u64, u64)>; 2];
 
+const FLUSH_BATCH: u64 = 256;
+
 /// `VICTORY_VIEW_MEMO` (default on, `=0` = no memo).
+#[inline]
 pub(crate) fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_MEMO").is_none_or(|v| v != "0"))
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match STATE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_enabled(&STATE),
+    }
+}
+
+#[cold]
+fn init_enabled(state: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_VIEW_MEMO").is_none_or(|v| v != "0");
+    state.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 /// Entries of a thread's memo (a power of two; `VICTORY_VIEW_MEMO_LOG2`, default 10).
+#[inline]
 fn log2() -> u32 {
-    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("VICTORY_VIEW_MEMO_LOG2").ok().and_then(|v| v.parse().ok()).map_or(10, |n: u32| n.clamp(4, 16)))
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.load(std::sync::atomic::Ordering::Relaxed);
+    if n != 0 { n } else { init_log2(&N) }
+}
+
+#[cold]
+fn init_log2(slot: &std::sync::atomic::AtomicU32) -> u32 {
+    let n = std::env::var("VICTORY_VIEW_MEMO_LOG2")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(10, |n: u32| n.clamp(4, 16));
+    slot.store(n, std::sync::atomic::Ordering::Relaxed);
+    n
 }
 
 #[derive(Clone, Copy)]
@@ -43,8 +69,63 @@ struct Entry {
     bufs: Bufs,
 }
 
+struct ThreadMemo {
+    entries: Box<[Option<Entry>]>,
+    shift: u32,
+    mask: usize,
+    pending_hits: u64,
+    pending_misses: u64,
+}
+
+impl ThreadMemo {
+    fn new() -> Self {
+        let bits = log2();
+        let len = 1usize << bits;
+        Self {
+            entries: vec![None; len].into_boxed_slice(),
+            shift: 64 - bits,
+            mask: len - 1,
+            pending_hits: 0,
+            pending_misses: 0,
+        }
+    }
+
+    #[inline]
+    fn note_hits(&mut self, n: u64) {
+        self.pending_hits += n;
+        if self.pending_hits >= FLUSH_BATCH {
+            flush_counter(&HITS, &mut self.pending_hits);
+        }
+    }
+
+    #[inline]
+    fn note_misses(&mut self, n: u64) {
+        self.pending_misses += n;
+        if self.pending_misses >= FLUSH_BATCH {
+            flush_counter(&MISSES, &mut self.pending_misses);
+        }
+    }
+}
+
+#[cold]
+fn flush_counter(counter: &std::sync::atomic::AtomicU64, pending: &mut u64) {
+    counter.fetch_add(*pending, std::sync::atomic::Ordering::Relaxed);
+    *pending = 0;
+}
+
+impl Drop for ThreadMemo {
+    fn drop(&mut self) {
+        if self.pending_hits != 0 {
+            HITS.fetch_add(self.pending_hits, std::sync::atomic::Ordering::Relaxed);
+        }
+        if self.pending_misses != 0 {
+            MISSES.fetch_add(self.pending_misses, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 thread_local! {
-    static MEMO: RefCell<Vec<Option<Entry>>> = RefCell::new(vec![None; 1 << log2()]);
+    static MEMO: RefCell<ThreadMemo> = RefCell::new(ThreadMemo::new());
 }
 
 /// Memo hits and misses of this process (`view_memo.{hit,miss}`).
@@ -63,40 +144,42 @@ pub(crate) fn resolve_records(words: &[[u32; 3]], out: &mut SmallVec<[Option<(Sl
     resolve_records_with(enabled(), words, out, bufs_of);
 }
 
-pub(crate) fn resolve_records_with(
-    memo: bool,
+/// Streaming counterpart to [`resolve_records`]: calls `f` once per record in order without
+/// allocating or filling a `SmallVec<[Option<(Slim, Bufs)>; CHUNK]>`.
+pub(crate) fn resolve_records_each(
     words: &[[u32; 3]],
-    out: &mut SmallVec<[Option<(Slim, Bufs)>; CHUNK]>,
     bufs_of: impl Fn(&Slim) -> Bufs,
+    f: impl FnMut(Option<(Slim, Bufs)>),
 ) {
-    out.clear();
-    if !memo || !super::batch::enabled() {
-        let mut slim: SmallVec<[Option<Slim>; CHUNK]> = SmallVec::new();
-        slim_records(words, &mut slim);
-        out.extend(slim.iter().map(|s| s.map(|s| (s, bufs_of(&s)))));
+    resolve_records_each_with(enabled(), words, bufs_of, f);
+}
+
+fn resolve_records_each_plain(
+    words: &[[u32; 3]],
+    bufs_of: impl Fn(&Slim) -> Bufs,
+    mut f: impl FnMut(Option<(Slim, Bufs)>),
+) {
+    if words.is_empty() {
         return;
     }
-    let shift = 64 - log2();
     let (mut hits, mut misses) = (0u64, 0u64);
-    let mut views: Option<parking_lot::RwLockReadGuard<'static, Views>> = None;
+    let mut views: Option<parking_lot::MappedRwLockReadGuard<'static, Views>> = None;
     MEMO.with(|m| {
-        let mut m = m.borrow_mut();
+        let mut st = m.borrow_mut();
+        let shift = st.shift;
+        let mask = st.mask;
+        let entries = &mut *st.entries;
         for w in words {
+            if w[0] != VIEW_TAG {
+                f(None);
+                continue;
+            }
             let kind = w[2] >> KIND_SHIFT;
-            out.push(if w[0] != VIEW_TAG {
-                None
-            } else if kind == CONSTANT {
-                let s = slim_of(&constant_of(w[1], w[2]));
-                Some((s, bufs_of(&s)))
-            } else if kind > PLACED {
-                None
-            } else if kind == PLACED {
-                views.get_or_insert_with(views_read).slim_at(w[1], w[2]).map(|s| (s, bufs_of(&s)))
-            } else {
+            f(if kind == 0 {
                 let key = u64::from(w[1]) << 32 | u64::from(w[2]);
-                let at = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift) as usize;
+                let at = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift) as usize & mask;
                 let frees = entry_frees(w[1]);
-                match m[at] {
+                match entries[at] {
                     Some(e) if e.key == key && e.frees == frees => {
                         hits += 1;
                         Some((e.slim, e.bufs))
@@ -106,20 +189,83 @@ pub(crate) fn resolve_records_with(
                         let s = views.get_or_insert_with(views_read).slim_at(w[1], w[2]);
                         s.map(|slim| {
                             let bufs = bufs_of(&slim);
-                            m[at] = Some(Entry { key, frees, slim, bufs });
+                            entries[at] = Some(Entry { key, frees, slim, bufs });
                             (slim, bufs)
                         })
                     }
                 }
+            } else if kind == CONSTANT {
+                let s = slim_of(&constant_of(w[1], w[2]));
+                Some((s, bufs_of(&s)))
+            } else if kind == PLACED {
+                views.get_or_insert_with(views_read).slim_at(w[1], w[2]).map(|s| (s, bufs_of(&s)))
+            } else {
+                None
             });
         }
+        if hits != 0 {
+            st.note_hits(hits);
+        }
+        if misses != 0 {
+            st.note_misses(misses);
+        }
     });
-    if hits != 0 {
-        HITS.fetch_add(hits, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn resolve_records_each_with(
+    memo: bool,
+    words: &[[u32; 3]],
+    bufs_of: impl Fn(&Slim) -> Bufs,
+    mut f: impl FnMut(Option<(Slim, Bufs)>),
+) {
+    if words.is_empty() {
+        return;
     }
-    if misses != 0 {
-        MISSES.fetch_add(misses, std::sync::atomic::Ordering::Relaxed);
+    if !memo || !super::batch::enabled() {
+        let mut slim: SmallVec<[Option<Slim>; CHUNK]> = SmallVec::new();
+        slim_records(words, &mut slim);
+        for s in slim {
+            f(s.map(|s| (s, bufs_of(&s))));
+        }
+        return;
     }
+    if super::batch_memo_blood::enabled() {
+        super::batch_memo_blood::resolve_records_each(words, bufs_of, f);
+        return;
+    }
+    resolve_records_each_plain(words, bufs_of, f);
+}
+
+pub(crate) fn resolve_records_with(
+    memo: bool,
+    words: &[[u32; 3]],
+    out: &mut SmallVec<[Option<(Slim, Bufs)>; CHUNK]>,
+    bufs_of: impl Fn(&Slim) -> Bufs,
+) {
+    out.clear();
+    if words.is_empty() {
+        return;
+    }
+    if !memo || !super::batch::enabled() {
+        let mut slim: SmallVec<[Option<Slim>; CHUNK]> = SmallVec::new();
+        slim_records(words, &mut slim);
+        out.extend(slim.into_iter().map(|s| s.map(|s| (s, bufs_of(&s)))));
+        return;
+    }
+    if super::batch_memo_blood::enabled() {
+        super::batch_memo_blood::resolve_records(words, out, bufs_of);
+        return;
+    }
+    out.reserve(words.len());
+    let dst_ptr = out.as_mut_ptr();
+    let mut written = 0usize;
+    resolve_records_each_plain(words, bufs_of, |item| {
+        // SAFETY: `out.reserve(words.len())` guarantees capacity; `Option<(Slim, Bufs)>` is `Copy`.
+        unsafe { dst_ptr.add(written).write(item) };
+        written += 1;
+    });
+    // SAFETY: `written` elements were initialized above.
+    unsafe { out.set_len(written) };
 }
 
 #[cfg(test)]

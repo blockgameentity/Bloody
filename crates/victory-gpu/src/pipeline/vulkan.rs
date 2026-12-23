@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
@@ -46,6 +46,96 @@ static MADE: OnceLock<Mutex<HashMap<u128, Made, BuildHasherDefault<FxHasher>>>> 
 /// is built, so a compile blocks only the lookups of that same pipeline.
 type Made = Arc<Slot>;
 
+/// `VICTORY_PIPELINE_MADE_CACHE=0` disables the per-thread `MADE` cache and
+/// locks the global map on every bind.
+#[inline]
+fn made_cache_enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_made_cache_enabled(&ON),
+    }
+}
+
+#[cold]
+fn init_made_cache_enabled(slot: &AtomicU8) -> bool {
+    let on = std::env::var("VICTORY_PIPELINE_MADE_CACHE").map_or(true, |v| v.trim() != "0");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+const MADE_CACHE_SLOTS: usize = 512;
+
+thread_local! {
+    /// Per-thread direct-mapped cache of append-only `MADE` slots (`(key, slot)`).
+    static MADE_CACHE: std::cell::RefCell<Box<[Option<(u128, Made)>; MADE_CACHE_SLOTS]>> =
+        std::cell::RefCell::new(Box::new([const { None }; MADE_CACHE_SLOTS]));
+}
+
+#[inline]
+fn made_cache_idx(key: u128) -> usize {
+    let h = (key as u64) ^ ((key >> 64) as u64);
+    (h.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - MADE_CACHE_SLOTS.trailing_zeros())) as usize
+}
+
+/// Returns the append-only `Slot` for `key`, hitting the per-thread cache before locking `MADE`.
+fn slot_for(key: u128) -> Made {
+    if !made_cache_enabled() {
+        return MADE.get_or_init(|| Mutex::new(HashMap::default())).lock().entry(key).or_default().clone();
+    }
+    let idx = made_cache_idx(key);
+    if let Some(slot) = MADE_CACHE.with(|c| {
+        c.borrow()[idx].as_ref().and_then(|(k, s)| (*k == key).then(|| Arc::clone(s)))
+    }) {
+        return slot;
+    }
+    let slot = MADE.get_or_init(|| Mutex::new(HashMap::default())).lock().entry(key).or_default().clone();
+    MADE_CACHE.with(|c| {
+        c.borrow_mut()[idx] = Some((key, Arc::clone(&slot)));
+    });
+    slot
+}
+
+/// Returns the existing `Slot` for `key` without inserting, hitting the per-thread cache first.
+fn existing_slot_for(key: u128) -> Option<Made> {
+    if made_cache_enabled() {
+        let idx = made_cache_idx(key);
+        if let Some(slot) = MADE_CACHE.with(|c| {
+            c.borrow()[idx].as_ref().and_then(|(k, s)| (*k == key).then(|| Arc::clone(s)))
+        }) {
+            return Some(slot);
+        }
+    }
+    let slot = MADE.get()?.lock().get(&key).cloned()?;
+    if made_cache_enabled() {
+        let idx = made_cache_idx(key);
+        MADE_CACHE.with(|c| {
+            c.borrow_mut()[idx] = Some((key, Arc::clone(&slot)));
+        });
+    }
+    Some(slot)
+}
+
+/// Returns the ready bind command directly from the thread-local cache without
+/// cloning `Arc<Slot>` or locking `MADE`. Returns `None` on cache miss or while
+/// the pipeline is still compiling.
+#[inline]
+fn try_ready_command(key: u128) -> Option<Option<Command>> {
+    if !made_cache_enabled() {
+        return None;
+    }
+    let idx = made_cache_idx(key);
+    MADE_CACHE.with(|c| {
+        let borrow = c.borrow();
+        let (k, slot) = borrow[idx].as_ref()?;
+        if *k != key || slot.cell.get().is_none() {
+            return None;
+        }
+        Some(slot.current().map(|pipeline| pipeline.bind_command()))
+    })
+}
+
 mod made;
 pub(crate) mod superseded;
 pub(crate) use made::stranded;
@@ -64,6 +154,11 @@ static LAYOUT: OnceLock<Option<Layout>> = OnceLock::new();
 /// is the whole of what this change claims: the draw is no longer refused for
 /// having no set bound.
 pub(super) static BOUND: OnceLock<Option<Arc<Bound>>> = OnceLock::new();
+
+/// Compact `Copy` descriptor-bind template populated once when [`BOUND`] is
+/// created against [`LAYOUT`], avoiding repeated `OnceLock`/`Arc` indirections
+/// on the `sets_command_for` hot path.
+static SETS_TEMPLATE: OnceLock<victory_vulkan::pipeline::SetsTemplate> = OnceLock::new();
 
 /// Graphics pipelines made, and refused, since the start: what a report says
 /// instead of leaving a pipeline that never appeared to be guessed at.
@@ -132,10 +227,7 @@ pub(crate) fn compute_refused_count() -> u64 {
 /// list a bind is re-inserted into knows those formats; the remembered command
 /// does not.
 pub(crate) fn remember_bind(this: This, shaders: &super::draw_state::Shaders, command: Command) {
-    super::draw_state::edit(this, |d| {
-        d.bind_topology = Some(d.topology_class());
-        d.bind = Some((command, Arc::clone(shaders)));
-    });
+    super::draw_state::set_bind(this, command, shaders);
 }
 
 /// One warning per distinct refusal: a title that binds a pipeline it cannot
@@ -204,8 +296,13 @@ pub(crate) fn bind_command(draw: &State, shaders: &[Arc<Shader>]) -> Option<Comm
     let Some(formats) = &draw.formats else {
         // Not remembered as a refusal: this one is expected, and the same
         // pipeline is made on the next bind once a pass exists.
-        static SAY: OnceLock<bool> = OnceLock::new();
-        if *SAY.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT").is_some()) {
+        static SAY: AtomicU8 = AtomicU8::new(0);
+        let say = match SAY.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => init_pipeline_wait(&SAY),
+        };
+        if say {
             tracing::info!(shaders = ?shaders, "a pipeline waits for its first pass");
         }
         WITHOUT_FORMATS.fetch_add(1, Ordering::Relaxed);
@@ -213,6 +310,13 @@ pub(crate) fn bind_command(draw: &State, shaders: &[Arc<Shader>]) -> Option<Comm
     };
     let (color, depth) = (&formats.0, formats.1);
     bind_for(draw, shaders, color, depth, draw.topology_class())
+}
+
+#[cold]
+fn init_pipeline_wait(slot: &AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_PIPELINE_WAIT").is_some();
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
 }
 
 /// The stream command that binds the pipeline standing for `shaders` **in a
@@ -241,22 +345,28 @@ pub(crate) fn bind_for(
     // pipeline is made without one and runs in a pass with or without depth
     // (`dynamicRenderingUnusedAttachments`).
     let depth = depth.filter(|_| super::dynamic::uses_depth(draw));
-    let key = key_with_vertex(
+    // Target 0 blends with `SRC1_*`: the dual-source variant (`super::dual_source`), keyed below.
+    let dual = super::dual_source::wanted(draw);
+    let key = graphics_key(
         shaders,
         color,
         depth,
         topology,
-        draw,
+        draw.int_inputs,
+        draw.elements.len(),
+        dual,
     );
-    // Target 0 blends with `SRC1_*`: the dual-source variant (`super::dual_source`), keyed above.
-    let dual = super::dual_source::wanted(draw);
     super::counters::lookup();
-    let slot = MADE.get_or_init(|| Mutex::new(HashMap::default())).lock().entry(key).or_default().clone();
     #[cfg(test)]
     if TestReady::on() {
+        let _ = slot_for(key);
         return Some(Command::Barrier(Vec::new()));
     }
     if super::async_make::enabled() {
+        if let Some(cmd) = try_ready_command(key) {
+            return cmd;
+        }
+        let slot = slot_for(key);
         return match slot.cell.get() {
             Some(_) => slot.current().map(|pipeline| pipeline.bind_command()),
             None => {
@@ -356,6 +466,7 @@ pub(crate) fn bind_for(
         };
     }
     // The slot is initialised once per key: that is the miss.
+    let slot = slot_for(key);
     slot.cell.get_or_init(|| {
         super::counters::miss(draw, shaders, color, depth, topology);
         let spirv_bytes = combined_spirv_len(shaders);
@@ -546,7 +657,7 @@ fn pipeline_slot(
     }
     let depth = depth.filter(|_| super::dynamic::uses_depth(draw));
     let key = key_with_vertex(shaders, color, depth, topology, draw);
-    MADE.get()?.lock().get(&key).cloned()
+    existing_slot_for(key)
 }
 
 /// The command that binds the descriptor sets every pipeline here uses, or
@@ -580,21 +691,28 @@ pub(crate) fn sets_command_at(offset: u32) -> Option<Command> {
 
 /// [`sets_command_at`] at either bind point: a dispatch reads its sets from
 /// the compute point, which a graphics bind does not touch.
+#[inline]
 pub(crate) fn sets_command_for(offset: u32, point: Point) -> Option<Command> {
-    let bound = BOUND.get()?.as_ref()?;
-    let layout = LAYOUT.get()?.as_ref()?;
-    if bound.uses_push_descriptor() {
-        Some(Command::PushDescriptorBuffer {
+    if let Some(template) = SETS_TEMPLATE.get() {
+        if let Some(cmd) = template.push_command(offset, point) {
+            return Some(cmd);
+        }
+        let bound = BOUND.get()?.as_ref()?;
+        let layout = LAYOUT.get()?.as_ref()?;
+        return Some(Command::BindDescriptorSets {
             point,
             layout: layout.handle(),
-            set: victory_vulkan::pipeline::PARAMETERS_SET,
-            binding: victory_vulkan::pipeline::PARAMETERS_BINDING,
-            buffer: bound.parameters_buffer(),
-            offset: u64::from(offset),
-            range: victory_vulkan::pipeline::PARAMETERS_SLICE_BYTES,
-            sampled_set: bound.sampled_set(),
-            storage_set: bound.storage_set(),
-        })
+            first_set: bound.first_set(),
+            sets: bound.all().to_vec(),
+            dynamic_offsets: vec![offset],
+        });
+    }
+    let bound = BOUND.get()?.as_ref()?;
+    let layout = LAYOUT.get()?.as_ref()?;
+    let template = victory_vulkan::pipeline::SetsTemplate::new(layout, bound);
+    let _ = SETS_TEMPLATE.set(template);
+    if let Some(cmd) = template.push_command(offset, point) {
+        Some(cmd)
     } else {
         Some(Command::BindDescriptorSets {
             point,
@@ -634,7 +752,7 @@ pub(super) fn layout_with_sets(device: &Device, shaders: &[Arc<Shader>]) -> Opti
 /// layout: two would be two pools and two parameter blocks for the same
 /// shaders. A refusal is remembered the same way a refused pipeline is.
 fn bound(device: &Device, layout: &Layout) -> Option<Arc<Bound>> {
-    BOUND
+    let bound = BOUND
         .get_or_init(|| match Bound::new(device, layout) {
             Ok(bound) => {
                 tracing::info!(
@@ -644,6 +762,7 @@ fn bound(device: &Device, layout: &Layout) -> Option<Arc<Bound>> {
                 );
                 let bound = Arc::new(bound);
                 super::sampler_state::flush(&bound);
+                let _ = SETS_TEMPLATE.set(victory_vulkan::pipeline::SetsTemplate::new(layout, &bound));
                 Some(bound)
             }
             Err(why) => {
@@ -651,7 +770,13 @@ fn bound(device: &Device, layout: &Layout) -> Option<Arc<Bound>> {
                 None
             }
         })
-        .clone()
+        .clone();
+    if let Some(ref b) = bound
+        && SETS_TEMPLATE.get().is_none()
+    {
+        let _ = SETS_TEMPLATE.set(victory_vulkan::pipeline::SetsTemplate::new(layout, b));
+    }
+    bound
 }
 
 /// First graphics stage that Vulkan graphics does not translate yet.
@@ -765,6 +890,73 @@ fn graphics_key(
     shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>, topology: u32,
     int_inputs: u32, element_count: usize, dual: bool,
 ) -> u128 {
+    let mut buf = [0u8; 512];
+    let mut len = 0usize;
+    let push_bytes = |buf: &mut [u8; 512], len: &mut usize, src: &[u8]| -> bool {
+        let Some(end) = len.checked_add(src.len()) else { return false };
+        if end > buf.len() {
+            return false;
+        }
+        buf[*len..end].copy_from_slice(src);
+        *len = end;
+        true
+    };
+    let ok = (|| -> bool {
+        if !push_bytes(&mut buf, &mut len, &(shaders.len() as u32).to_le_bytes()) {
+            return false;
+        }
+        for shader in shaders {
+            if !push_bytes(&mut buf, &mut len, shader.stage.as_bytes())
+                || !push_bytes(&mut buf, &mut len, &[0])
+                || !push_bytes(&mut buf, &mut len, shader.hash().as_bytes())
+                || !push_bytes(&mut buf, &mut len, &[0])
+            {
+                return false;
+            }
+        }
+        if !push_bytes(&mut buf, &mut len, &(color.len() as u32).to_le_bytes()) {
+            return false;
+        }
+        for &bits in color {
+            if !push_bytes(&mut buf, &mut len, &(bits as u32).to_le_bytes()) {
+                return false;
+            }
+        }
+        let tail = [
+            u32::from(depth.is_some()),
+            depth.unwrap_or(0) as u32,
+            topology,
+            // A module retyped for integer vertex inputs (`make`, `integer_inputs`):
+            // two layouts that differ in which inputs are integers are two modules,
+            // and the retype happens only when the layout has as many elements as the
+            // shader has inputs, so with integers in it the count is part of it too.
+            int_inputs,
+            if int_inputs == 0 { 0 } else { element_count as u32 },
+        ];
+        let mut tail_bytes = [0u8; 20];
+        for (i, w) in tail.into_iter().enumerate() {
+            tail_bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        if !push_bytes(&mut buf, &mut len, &tail_bytes) {
+            return false;
+        }
+        // The dual-source variant (`super::dual_source`) is another pixel module. Only it streams
+        // a word, so every other key is the digest it was before.
+        if dual && !push_bytes(&mut buf, &mut len, b"dual-source") {
+            return false;
+        }
+        true
+    })();
+    if ok {
+        return xxhash_rust::xxh3::xxh3_128(&buf[..len]);
+    }
+    graphics_key_stream(shaders, color, depth, topology, int_inputs, element_count, dual)
+}
+
+fn graphics_key_stream(
+    shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>, topology: u32,
+    int_inputs: u32, element_count: usize, dual: bool,
+) -> u128 {
     use xxhash_rust::xxh3::Xxh3;
     let mut h = Xxh3::new();
     let word = |h: &mut Xxh3, w: u32| h.update(&w.to_le_bytes());
@@ -784,14 +976,8 @@ fn graphics_key(
     word(&mut h, u32::from(depth.is_some()));
     word(&mut h, depth.unwrap_or(0) as u32);
     word(&mut h, topology);
-    // A module retyped for integer vertex inputs (`make`, `integer_inputs`):
-    // two layouts that differ in which inputs are integers are two modules,
-    // and the retype happens only when the layout has as many elements as the
-    // shader has inputs, so with integers in it the count is part of it too.
     word(&mut h, int_inputs);
     word(&mut h, if int_inputs == 0 { 0 } else { element_count as u32 });
-    // The dual-source variant (`super::dual_source`) is another pixel module. Only it streams
-    // a word, so every other key is the digest it was before.
     if dual {
         h.update(b"dual-source");
     }
@@ -907,6 +1093,141 @@ mod tests {
         assert_eq!(unsupported_graphics_stage(&[ms.clone()], false), Some("mesh"));
         assert_eq!(unsupported_graphics_stage(&[ms.clone(), ps], true), None);
         assert_eq!(unsupported_graphics_stage(&[ms], true), None);
+    }
+
+    #[test]
+    fn graphics_key_matches_streaming_xxh3() {
+        let _serial = crate::test_serial::lock();
+        let vs = super::super::shader("vertex", b"vs-bytes-1");
+        let ps = super::super::shader("pixel", b"ps-bytes-2");
+        let shaders = [vs.clone(), ps.clone()];
+        let colors = [97, 10, 28, 42];
+        for dual in [false, true] {
+            for depth in [None, Some(40)] {
+                for ints in [0u32, 0b101] {
+                    assert_eq!(
+                        graphics_key(&shaders, &colors, depth, 4, ints, 5, dual),
+                        graphics_key_stream(&shaders, &colors, depth, 4, ints, 5, dual),
+                    );
+                }
+            }
+        }
+        // Fallback path (> 512 bytes) matches streaming digest too.
+        let many: Vec<Arc<Shader>> = (0..12).map(|i| super::super::shader("vertex", &[i; 8])).collect();
+        assert_eq!(
+            graphics_key(&many, &colors, Some(40), 4, 0, 0, true),
+            graphics_key_stream(&many, &colors, Some(40), 4, 0, 0, true),
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_pipeline_key_and_made_cache() {
+        use std::time::Instant;
+        let _serial = crate::test_serial::lock();
+        let vs = super::super::shader("vertex", b"vs-bench-shader");
+        let ps = super::super::shader("pixel", b"ps-bench-shader");
+        let shaders = [vs, ps];
+        let colors = [97, 10, 28];
+        let iters = 200_000usize;
+
+        // Warm up both.
+        let mut sink = 0u128;
+        for i in 0..1000u32 {
+            sink ^= graphics_key_stream(&shaders, &colors, Some(40), i % 4, 0, 4, false);
+            sink ^= graphics_key(&shaders, &colors, Some(40), i % 4, 0, 4, false);
+        }
+        std::hint::black_box(sink);
+
+        let t0 = Instant::now();
+        let mut s0 = 0u128;
+        for i in 0..iters {
+            s0 ^= graphics_key_stream(&shaders, &colors, Some(40), (i & 3) as u32, 0, 4, false);
+        }
+        let stream_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+        std::hint::black_box(s0);
+
+        let t1 = Instant::now();
+        let mut s1 = 0u128;
+        for i in 0..iters {
+            s1 ^= graphics_key(&shaders, &colors, Some(40), (i & 3) as u32, 0, 4, false);
+        }
+        let flat_ns = t1.elapsed().as_nanos() as f64 / iters as f64;
+        std::hint::black_box(s1);
+        println!("graphics_key: stream={stream_ns:.1} ns/call, stack_xxh3={flat_ns:.1} ns/call ({:.2}x)", stream_ns / flat_ns);
+
+        // Multi-threaded MADE.lock() vs MADE_CACHE.
+        let keys: Vec<u128> = (0..64u128).map(|i| graphics_key(&shaders, &colors, Some(40), i as u32, 0, 4, false)).collect();
+        for &k in &keys {
+            let _ = MADE.get_or_init(|| Mutex::new(HashMap::default())).lock().entry(k).or_default().clone();
+        }
+        let bench_made = |label: &str, mode: u8| -> f64 {
+            let threads = 5usize;
+            let per = 100_000usize;
+            let start = std::sync::Barrier::new(threads);
+            let total_ns: f64 = std::thread::scope(|s| {
+                let hs: Vec<_> = (0..threads)
+                    .map(|_| {
+                        let start = &start;
+                        let keys = &keys;
+                        s.spawn(move || {
+                            if mode > 0 {
+                                for &k in keys {
+                                    let _ = slot_for(k);
+                                }
+                            }
+                            start.wait();
+                            let t = Instant::now();
+                            for i in 0..per {
+                                let k = keys[i & 63];
+                                match mode {
+                                    0 => {
+                                        let slot = MADE.get_or_init(|| Mutex::new(HashMap::default())).lock().entry(k).or_default().clone();
+                                        std::hint::black_box(slot);
+                                    }
+                                    1 => {
+                                        let slot = slot_for(k);
+                                        std::hint::black_box(slot);
+                                    }
+                                    _ => {
+                                        // Zero-Arc-bounce ready probe (mirrors try_ready_command).
+                                        let idx = made_cache_idx(k);
+                                        let hit = MADE_CACHE.with(|c| {
+                                            let borrow = c.borrow();
+                                            let (ek, slot) = borrow[idx].as_ref()?;
+                                            if *ek != k {
+                                                return None;
+                                            }
+                                            Some(slot.cell.get().is_some())
+                                        });
+                                        std::hint::black_box(hit);
+                                    }
+                                }
+                            }
+                            t.elapsed().as_nanos() as f64 / per as f64
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap()).sum()
+            });
+            let mean = total_ns / threads as f64;
+            println!("{label} (5 threads, 64 keys): {mean:.1} ns/call");
+            mean
+        };
+        let old_m = bench_made("MADE.lock()", 0);
+        let arc_m = bench_made("MADE_CACHE (512, Arc::clone)", 1);
+        let zc_m = bench_made("MADE_CACHE (512, zero-Arc-bounce)", 2);
+        println!("  MADE speedup: Arc={:.2}x, zero-Arc={:.2}x", old_m / arc_m, old_m / zc_m);
+    }
+
+    #[test]
+    fn sets_template_is_copy_and_fits_in_a_cache_line() {
+        fn assert_copy<T: Copy + Send + Sync>() {}
+        assert_copy::<victory_vulkan::pipeline::SetsTemplate>();
+        assert!(std::mem::size_of::<victory_vulkan::pipeline::SetsTemplate>() <= 64);
+        if SETS_TEMPLATE.get().is_none() && BOUND.get().is_none() {
+            assert!(sets_command_for(0, victory_vulkan::stream::handles::graphics()).is_none());
+        }
     }
 }
 

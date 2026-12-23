@@ -33,6 +33,57 @@ pub(super) fn globals(memory: &mut smallvec::SmallVec<[MemoryBarrier2<'_>; 4]>) 
     }
 }
 
+/// Drops any `ImageMemoryBarrier2` with `old_layout == new_layout` (and no queue
+/// ownership transfer or `p_next` chain) that is either a total no-op or already
+/// covered by a single `MemoryBarrier2` in the same `vkCmdPipelineBarrier2` call.
+/// Returns how many entries were removed.
+pub(super) fn same_layout_images(
+    memory: &[MemoryBarrier2<'_>],
+    images: &mut smallvec::SmallVec<[ash::vk::ImageMemoryBarrier2<'_>; 4]>,
+) -> usize {
+    use crate::frame_graph::stages::{expand_access, expand_stages};
+    if images.is_empty() {
+        return 0;
+    }
+    let stage_covers = |sup: ash::vk::PipelineStageFlags2, sub: ash::vk::PipelineStageFlags2| {
+        if sup.contains(sub) {
+            return true;
+        }
+        matches!((expand_stages(sup), expand_stages(sub)), (Some(a), Some(b)) if a.contains(b))
+    };
+    let access_covers = |sup: ash::vk::AccessFlags2, sub: ash::vk::AccessFlags2| {
+        if sup.contains(sub) {
+            return true;
+        }
+        matches!((expand_access(sup), expand_access(sub)), (Some(a), Some(b)) if a.contains(b))
+    };
+    let before = images.len();
+    images.retain(|img| {
+        if !img.p_next.is_null()
+            || img.old_layout != img.new_layout
+            || img.src_queue_family_index != img.dst_queue_family_index
+        {
+            return true;
+        }
+        if img.src_stage_mask.is_empty()
+            && img.dst_stage_mask.is_empty()
+            && img.src_access_mask.is_empty()
+            && img.dst_access_mask.is_empty()
+        {
+            return false;
+        }
+        let covered = memory.iter().any(|m| {
+            m.p_next.is_null()
+                && stage_covers(m.src_stage_mask, img.src_stage_mask)
+                && stage_covers(m.dst_stage_mask, img.dst_stage_mask)
+                && access_covers(m.src_access_mask, img.src_access_mask)
+                && access_covers(m.dst_access_mask, img.dst_access_mask)
+        });
+        !covered
+    });
+    before - images.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,5 +156,81 @@ mod tests {
         let mut batch = smallvec::smallvec![compute(); 17];
         globals(&mut batch);
         assert_eq!(batch.len(), 17);
+    }
+
+    #[test]
+    fn same_layout_images_drop_only_noops_and_covered_entries() {
+        use ash::vk::{ImageLayout as L, ImageMemoryBarrier2};
+        let img = |old, new, src_s, dst_s, src_a, dst_a| {
+            ImageMemoryBarrier2::default()
+                .old_layout(old)
+                .new_layout(new)
+                .src_stage_mask(src_s)
+                .dst_stage_mask(dst_s)
+                .src_access_mask(src_a)
+                .dst_access_mask(dst_a)
+        };
+        let mem = [MemoryBarrier2::default()
+            .src_stage_mask(S::ALL_GRAPHICS | S::COMPUTE_SHADER)
+            .dst_stage_mask(S::ALL_GRAPHICS | S::COMPUTE_SHADER)
+            .src_access_mask(A::MEMORY_WRITE)
+            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)];
+        let noop = img(L::GENERAL, L::GENERAL, S::NONE, S::NONE, A::NONE, A::NONE);
+        let covered = img(
+            L::COLOR_ATTACHMENT_OPTIMAL,
+            L::COLOR_ATTACHMENT_OPTIMAL,
+            S::FRAGMENT_SHADER,
+            S::COMPUTE_SHADER,
+            A::SHADER_WRITE,
+            A::SHADER_READ,
+        );
+        let layout_change = img(
+            L::COLOR_ATTACHMENT_OPTIMAL,
+            L::GENERAL,
+            S::FRAGMENT_SHADER,
+            S::COMPUTE_SHADER,
+            A::SHADER_WRITE,
+            A::SHADER_READ,
+        );
+        let uncovered_stage = img(
+            L::GENERAL,
+            L::GENERAL,
+            S::ALL_TRANSFER,
+            S::COMPUTE_SHADER,
+            A::TRANSFER_WRITE,
+            A::SHADER_READ,
+        );
+        let queue_transfer = img(
+            L::GENERAL,
+            L::GENERAL,
+            S::COMPUTE_SHADER,
+            S::COMPUTE_SHADER,
+            A::SHADER_WRITE,
+            A::SHADER_READ,
+        )
+        .src_queue_family_index(0)
+        .dst_queue_family_index(1);
+        let marker = 0u32;
+        let mut with_p_next = img(
+            L::GENERAL,
+            L::GENERAL,
+            S::COMPUTE_SHADER,
+            S::COMPUTE_SHADER,
+            A::SHADER_WRITE,
+            A::SHADER_READ,
+        );
+        with_p_next.p_next = (&marker as *const u32).cast();
+
+        let mut images = smallvec::smallvec![
+            noop,
+            covered,
+            layout_change,
+            uncovered_stage,
+            queue_transfer,
+            with_p_next,
+        ];
+        let dropped = same_layout_images(&mem, &mut images);
+        assert_eq!(dropped, 2);
+        assert_eq!(images.len(), 4);
     }
 }

@@ -227,6 +227,68 @@ fn view_direct_keeps_every_bounded_answer() {
     crate::emitter::load_bounds::force(None);
 }
 
+/// `VICTORY_GUARD_COALESCE` keeps every answer of `view_direct` and of the default,
+/// including multi-load `s_buffer_load_dword` chains where the view ends halfway between
+/// two coalesced offsets (partial out-of-bounds).
+#[test]
+fn guard_coalesce_keeps_every_bounded_answer() {
+    for (on, smem) in [(false, SmemMode::Whole), (true, SmemMode::Exact), (false, SmemMode::Off)] {
+        crate::emitter::guard_coalesce::force(Some(false));
+        let (agreed_off, failures_off) = sweep_with(on, smem);
+        crate::emitter::guard_coalesce::force(Some(true));
+        let (agreed_on, failures_on) = sweep_with(on, smem);
+        crate::emitter::guard_coalesce::force(None);
+        println!("guard_coalesce load bounds {on} smem {smem:?}: off {agreed_off} agreed, on {agreed_on}");
+        assert_eq!(failures_off, failures_on, "load bounds {on} smem {smem:?}");
+        assert_eq!(agreed_off, agreed_on);
+    }
+}
+
+/// 4-load `s_buffer_load_dword` chain at byte offsets 0, 8, 16, 24 where the view
+/// ends halfway between two coalesced offsets (partial out-of-bounds).
+#[test]
+fn s_buffer_chain_coalesces_exact_partial_oob_boundaries() {
+    let mut body = Vec::new();
+    for (i, imm) in [0u32, 8, 16, 24].into_iter().enumerate() {
+        let sdst = 16 + i as u32;
+        body.push(0xF400_0004 | (8 << 18) | (sdst << 6));
+        body.push((125 << 25) | imm);
+    }
+    body.extend_from_slice(&[
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E08_0210, // v_mov_b32 v4..v7, s16..s19
+        0x7E0A_0211,
+        0x7E0C_0212,
+        0x7E0E_0213,
+    ]);
+    let p = program(&body);
+    PATTERN.with(|pat| pat.set(Some(&DATA)));
+    for smem in [SmemMode::Whole, SmemMode::Exact] {
+        crate::emitter::load_bounds::force(Some(false));
+        crate::emitter::smem_bounds::force(Some(smem));
+        let mut fail_off = Vec::new();
+        let mut fail_on = Vec::new();
+        crate::emitter::guard_coalesce::force(Some(false));
+        let mut agreed_off = 0;
+        for len in [0u32, 3, 4, 7, 8, 11, 12, 16, 19, 20, 24, 27, 28, 64] {
+            agreed_off += check(&format!("s_buffer chain smem {smem:?} len {len}"), &p, raw(len), &[0], &mut fail_off);
+        }
+        crate::emitter::guard_coalesce::force(Some(true));
+        let mut agreed_on = 0;
+        for len in [0u32, 3, 4, 7, 8, 11, 12, 16, 19, 20, 24, 27, 28, 64] {
+            agreed_on += check(&format!("s_buffer chain smem {smem:?} len {len}"), &p, raw(len), &[0], &mut fail_on);
+        }
+        crate::emitter::guard_coalesce::force(None);
+        crate::emitter::smem_bounds::force(None);
+        crate::emitter::load_bounds::force(None);
+        assert_eq!(fail_off, fail_on, "s_buffer chain smem {smem:?}: off {agreed_off} on {agreed_on}");
+        assert_eq!(agreed_off, agreed_on);
+        let unexpected: Vec<_> = fail_on.iter().filter(|f| !f.contains(" len 0 ")).collect();
+        assert!(unexpected.is_empty(), "s_buffer chain smem {smem:?} ({agreed_on} agreed): {unexpected:#?}");
+    }
+    PATTERN.with(|pat| pat.set(None));
+}
+
 #[test]
 fn out_of_range_loads_agree_with_the_reference() {
     let listing = victory_shader::gfx10::decode(&mubuf(14, 2, false, 6, 0x84).code).unwrap();

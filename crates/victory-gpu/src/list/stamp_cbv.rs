@@ -31,8 +31,8 @@
 //! old stamp's `t.stamp.*` no longer includes constant views; a run hit has no timer: it is ~100 ns, a clock pair
 //! a third of that).
 
-use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use super::stamp::{self, Stamp};
 use super::stamp_cbv_placed as placed;
@@ -55,6 +55,29 @@ thread_local! {
     pub(super) static TEST_PLACED: Cell<Option<Mode>> = const { Cell::new(None) };
 }
 
+#[cfg_attr(test, allow(dead_code))]
+#[inline]
+fn decode_mode(cache: &AtomicU8, env: &str) -> Mode {
+    match cache.load(Relaxed) {
+        1 => Mode::Off,
+        2 => Mode::Memo,
+        3 => Mode::Front,
+        _ => {
+            let m = mode_of(std::env::var(env).ok().as_deref());
+            cache.store(
+                match m {
+                    Mode::Off => 1,
+                    Mode::Memo => 2,
+                    Mode::Front => 3,
+                },
+                Relaxed,
+            );
+            m
+        }
+    }
+}
+
+#[inline]
 pub(super) fn mode() -> Mode {
     #[cfg(test)]
     if let Some(m) = TEST_MODE.with(Cell::get) {
@@ -68,9 +91,10 @@ pub(super) fn mode() -> Mode {
 }
 
 #[cfg_attr(test, allow(dead_code))]
+#[inline]
 fn mode_from_env() -> Mode {
-    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| mode_of(std::env::var("VICTORY_CBV_FAST").ok().as_deref()))
+    static MODE: AtomicU8 = AtomicU8::new(0);
+    decode_mode(&MODE, "VICTORY_CBV_FAST")
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -83,6 +107,7 @@ fn mode_of(v: Option<&str>) -> Mode {
 }
 
 /// `VICTORY_PLACED_FAST` (unset = on, `=0` off, `=memo`): the lean stamp of placed buffer views.
+#[inline]
 fn placed_mode() -> Mode {
     #[cfg(test)]
     if let Some(m) = TEST_PLACED.with(Cell::get) {
@@ -92,10 +117,42 @@ fn placed_mode() -> Mode {
     return Mode::Off;
     #[cfg(not(test))]
     {
-        static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-        *MODE.get_or_init(|| mode_of(std::env::var("VICTORY_PLACED_FAST").ok().as_deref()))
+        static MODE: AtomicU8 = AtomicU8::new(0);
+        decode_mode(&MODE, "VICTORY_PLACED_FAST")
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn dxr_host_enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = crate::dxr_host::enabled();
+            ON.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
+}
+
+#[inline]
+fn component_mapping_enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = victory_vulkan::component_mapping::enabled();
+            ON.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
+}
+
+const KEY_TILES_ON: u8 = 1;
+const KEY_LIVE: u8 = 2;
 
 /// What a run's answers hold under: all of it unchanged since the run was found.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -103,13 +160,19 @@ struct Keys {
     /// Mirror table generation plus the import retire generation (`stamp_memo::gens_now`).
     gens: u64,
     imports: u64,
-    tiles_on: bool,
     tiles_gen: u64,
-    live: bool,
+    /// Bit 0: `tiles_on`, bit 1: `live`.
+    flags: u8,
 }
 
 impl Keys {
+    #[inline]
+    fn tiles_on(self) -> bool {
+        self.flags & KEY_TILES_ON != 0
+    }
+
     /// `None` while a tile map is being published or a coherence observer wants every stamp (the old path).
+    #[inline]
     fn now() -> Option<Keys> {
         if crate::phys::vram_tiles::coherent::observing() {
             return None;
@@ -120,34 +183,153 @@ impl Keys {
             return None;
         }
         let (_, imports) = crate::resource::tables_generation();
-        Some(Keys { gens: stamp_memo::gens_now(), imports, tiles_on, tiles_gen, live: tiles_on && crate::phys::vram_tiles::live() })
+        let mut flags = 0;
+        if tiles_on {
+            flags |= KEY_TILES_ON;
+            if crate::phys::vram_tiles::live() {
+                flags |= KEY_LIVE;
+            }
+        }
+        Some(Keys { gens: stamp_memo::gens_now(), imports, tiles_gen, flags })
     }
+}
+
+#[derive(Clone, Copy)]
+enum ScanKeys {
+    /// Outside a table scan: compute `(since, Keys)` fresh on every lean stamp.
+    Outside,
+    /// Inside a table scan, not yet populated (or invalidated after a slow path).
+    Empty,
+    /// Matched `(keys, since)` snapshot captured during this table scan (`since` read before `keys`).
+    Valid(Keys, u64),
+}
+
+thread_local! {
+    static SCAN_KEYS: Cell<ScanKeys> = const { Cell::new(ScanKeys::Outside) };
+}
+
+/// Scopes a cached `(since, Keys)` snapshot for the duration of a single root-table scan.
+pub(super) struct ScanGuard(ScanKeys);
+
+impl ScanGuard {
+    #[inline]
+    pub(super) fn enter() -> Self {
+        Self(SCAN_KEYS.with(|s| s.replace(ScanKeys::Empty)))
+    }
+}
+
+impl Drop for ScanGuard {
+    #[inline]
+    fn drop(&mut self) {
+        let prev = self.0;
+        SCAN_KEYS.with(|s| s.set(prev));
+    }
+}
+
+/// Invalidates the cached table-scan `(since, Keys)` after a slow path that may mutate imports,
+/// mirrors, or tile state.
+#[inline]
+pub(super) fn invalidate_scan_keys() {
+    SCAN_KEYS.with(|s| {
+        if !matches!(s.get(), ScanKeys::Outside) {
+            s.set(ScanKeys::Empty);
+        }
+    });
+}
+
+#[inline]
+fn scan_keys_and_epoch() -> Option<(Keys, u64)> {
+    SCAN_KEYS.with(|s| match s.get() {
+        ScanKeys::Valid(k, since) => Some((k, since)),
+        ScanKeys::Empty => {
+            let since = super::stamp_index::epoch();
+            let k = Keys::now()?;
+            s.set(ScanKeys::Valid(k, since));
+            Some((k, since))
+        }
+        ScanKeys::Outside => {
+            let since = super::stamp_index::epoch();
+            let k = Keys::now()?;
+            Some((k, since))
+        }
+    })
 }
 
 /// Title addresses `lo..hi` map to `device + (address - lo)` and have `hi - address` bytes of room, under `keys`.
 #[derive(Clone, Copy)]
 struct Run {
-    keys: Keys,
     lo: u64,
     hi: u64,
     device: u64,
+    keys: Keys,
 }
 
-const RUNS: usize = 4;
+const EMPTY_RUN: Run = Run { lo: 0, hi: 0, device: 0, keys: Keys { gens: 0, imports: 0, tiles_gen: 0, flags: 0 } };
+const RUNS: usize = 8;
 const TALLIES: usize = 13;
+const FLUSH_AT: u32 = 512;
+
+struct RunCache {
+    runs: [Run; RUNS],
+    len: usize,
+}
+
+impl RunCache {
+    const fn new() -> Self {
+        Self { runs: [EMPTY_RUN; RUNS], len: 0 }
+    }
+}
+
+struct Tally {
+    counts: [Cell<u32>; TALLIES],
+}
+
+impl Tally {
+    const fn new() -> Self {
+        Self { counts: [const { Cell::new(0) }; TALLIES] }
+    }
+
+    #[cfg(test)]
+    fn flush_to(&mut self, totals: &[crate::sharded::Sharded; TALLIES]) {
+        for (i, c) in self.counts.iter().enumerate() {
+            let n = c.get();
+            if n != 0 {
+                totals[i].add(u64::from(n));
+                c.set(0);
+            }
+        }
+    }
+}
+
+impl Drop for Tally {
+    fn drop(&mut self) {
+        let mut any = false;
+        for (i, c) in self.counts.iter().enumerate() {
+            let n = c.get();
+            if n != 0 {
+                if !any {
+                    register_counters();
+                    any = true;
+                }
+                TOTALS[i].add(u64::from(n));
+                c.set(0);
+            }
+        }
+    }
+}
 
 thread_local! {
-    static RUNS_HERE: Cell<([Option<Run>; RUNS], usize)> = const { Cell::new(([None; RUNS], 0)) };
-    static TALLY: Cell<[u32; TALLIES]> = const { Cell::new([0; TALLIES]) };
+    static RUNS_HERE: RefCell<RunCache> = const { RefCell::new(RunCache::new()) };
+    static TALLY: Tally = const { Tally::new() };
 }
 
 /// Forgets this thread's runs (tests).
 #[cfg(test)]
 pub(super) fn clear() {
-    RUNS_HERE.with(|r| r.set(([None; RUNS], 0)));
+    RUNS_HERE.with(|r| *r.borrow_mut() = RunCache::new());
 }
 
-static TOTALS: [AtomicU64; TALLIES] = [const { AtomicU64::new(0) }; TALLIES];
+static TOTALS: [crate::sharded::Sharded; TALLIES] = [const { crate::sharded::Sharded::new() }; TALLIES];
 const NAMES: [&str; TALLIES] = [
     "run_hit",
     "run_built",
@@ -174,24 +356,33 @@ const WHOLE_PLACED: usize = 10;
 
 fn fields(out: &mut Vec<(String, u64)>) {
     for (name, v) in NAMES.iter().zip(&TOTALS) {
-        out.push((format!("cbv_fast.{name}"), v.load(Relaxed)));
+        out.push((format!("cbv_fast.{name}"), v.get()));
     }
 }
 
-/// Counted in this thread and added to the shared row every 256 (as `stamp_memo::count`).
+#[cold]
+fn register_counters() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| crate::counters::register_provider(fields));
+}
+
+#[cold]
+fn flush_tally(i: usize, n: u32) {
+    register_counters();
+    TOTALS[i].add(u64::from(n));
+}
+
+/// Counted in this thread and flushed into the sharded counter every `FLUSH_AT` or on thread exit.
+#[inline]
 fn count(i: usize) {
-    TALLY.with(|t| {
-        let mut a = t.get();
-        a[i] += 1;
-        if a[i] < 256 {
-            t.set(a);
+    let _ = TALLY.try_with(|t| {
+        let n = t.counts[i].get() + 1;
+        if n < FLUSH_AT {
+            t.counts[i].set(n);
             return;
         }
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| crate::counters::register_provider(fields));
-        TOTALS[i].fetch_add(u64::from(a[i]), Relaxed);
-        a[i] = 0;
-        t.set(a);
+        t.counts[i].set(0);
+        flush_tally(i, n);
     });
 }
 
@@ -211,14 +402,32 @@ pub(super) fn note_whole_placed(view: &crate::descriptor::View) {
 /// The counters so far, this thread's unflushed counts included (tests, bench).
 #[cfg(test)]
 pub(super) fn totals() -> [u64; TALLIES] {
-    let here = TALLY.with(Cell::get);
-    std::array::from_fn(|i| TOTALS[i].load(Relaxed) + u64::from(here[i]))
+    TALLY.with(|t| std::array::from_fn(|i| TOTALS[i].get() + u64::from(t.counts[i].get())))
 }
 
 /// The device address of `buf` when a run of this thread holds `buf..buf + size` under `keys`.
+#[inline]
 fn lookup(keys: &Keys, buf: u64, size: u32) -> Option<u64> {
     let end = buf.checked_add(u64::from(size.max(1)))?;
-    RUNS_HERE.with(|r| r.get().0.iter().flatten().find(|r| r.lo <= buf && end <= r.hi && r.keys == *keys).map(|r| r.device + (buf - r.lo)))
+    RUNS_HERE.with(|cell| {
+        let hit = {
+            let c = cell.borrow();
+            let mut found = None;
+            for i in 0..c.len {
+                let r = &c.runs[i];
+                if r.lo <= buf && end <= r.hi && r.keys == *keys {
+                    found = Some((i, r.device + (buf - r.lo)));
+                    break;
+                }
+            }
+            found
+        };
+        let (i, dev) = hit?;
+        if i > 0 {
+            cell.borrow_mut().runs.swap(0, i);
+        }
+        Some(dev)
+    })
 }
 
 /// Starts a run from the answers the tables just gave for `buf..buf + size` (`dev`), when `keys` still hold.
@@ -235,12 +444,27 @@ fn build(keys: Keys, buf: u64, size: u32, dev: u64, placed: bool) {
     if hi <= buf || Keys::now() != Some(keys) {
         return;
     }
-    RUNS_HERE.with(|r| {
-        let (mut runs, next) = r.get();
-        // The same range again replaces itself; else the oldest slot goes.
-        let at = runs.iter().position(|e| e.is_none_or(|e| e.lo == span.start)).unwrap_or(next);
-        runs[at] = Some(Run { keys, lo: span.start, hi, device: span.device });
-        r.set((runs, if runs.iter().all(Option::is_some) { (at + 1) % RUNS } else { next }));
+    RUNS_HERE.with(|cell| {
+        let mut c = cell.borrow_mut();
+        let entry = Run { lo: span.start, hi, device: span.device, keys };
+        let len = c.len;
+        if let Some(at) = (0..len).find(|&i| c.runs[i].lo == span.start) {
+            c.runs[at] = entry;
+            if at > 0 {
+                c.runs.swap(0, at);
+            }
+        } else if len < RUNS {
+            c.runs[len] = entry;
+            if len > 0 {
+                c.runs.swap(0, len);
+            }
+            c.len = len + 1;
+        } else {
+            // Prefer replacing a stale run from an older key generation; otherwise evict the tail.
+            let victim = (0..RUNS).rev().find(|&i| c.runs[i].keys != keys).unwrap_or(RUNS - 1);
+            c.runs[victim] = entry;
+            c.runs[..=victim].rotate_right(1);
+        }
     });
     count(if placed { PLACED + RUN_BUILT } else { RUN_BUILT });
 }
@@ -274,9 +498,10 @@ impl Lean {
 }
 
 /// The view `words` names, when the lean path takes it at all, and the mode that governs it.
+#[inline]
 fn view(words: [u32; 3]) -> Option<(Lean, Mode)> {
     #[cfg(target_arch = "x86_64")]
-    if crate::dxr_host::enabled() {
+    if dxr_host_enabled() {
         return None;
     }
     match words[2] >> 30 {
@@ -299,7 +524,7 @@ fn view(words: [u32; 3]) -> Option<(Lean, Mode)> {
             }
             let shape = placed::shape(id)?;
             // A mapped SRV swizzle is counted by the whole stamp's `resolved_shape`.
-            if !shape.unordered && victory_vulkan::component_mapping::enabled() {
+            if !shape.unordered && component_mapping_enabled() {
                 return None;
             }
             let buf = addr.wrapping_add(shape.off);
@@ -356,14 +581,13 @@ pub(super) fn run_stamp(slot: u64, words: [u32; 3], heap: Option<usize>) -> Opti
     if mode != Mode::Front {
         return None;
     }
-    let keys = Keys::now()?;
-    let since = super::stamp_index::epoch();
+    let (keys, since) = scan_keys_and_epoch()?;
     let dev = lookup(&keys, lean.buf, lean.size)?;
     // What the tables' answers did besides answering (`resource::stamp_device_address`).
     lean.note_unordered();
     let size64 = u64::from(lean.size);
     crate::placement::note_stamp(false, size64);
-    if keys.tiles_on {
+    if keys.tiles_on() {
         crate::phys::vram_tiles::maybe_request_promote(lean.buf, size64);
     }
     count(lean.counter(RUN_HIT));
@@ -383,13 +607,15 @@ pub(super) fn stamp(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<S
     let (buf, size) = (lean.buf, lean.size);
     let mut memo = Fill::begin(words);
     lean.note_unordered();
-    let keys = Keys::now();
-    let since = super::stamp_index::epoch();
+    let (keys, since) = match scan_keys_and_epoch() {
+        Some((k, since)) => (Some(k), since),
+        None => (None, super::stamp_index::epoch()),
+    };
     let size64 = u64::from(size);
     let (dev, len) = match keys.and_then(|k| lookup(&k, buf, size)) {
         Some(dev) => {
             crate::placement::note_stamp(false, size64);
-            if keys.is_some_and(|k| k.tiles_on) {
+            if keys.is_some_and(Keys::tiles_on) {
                 crate::phys::vram_tiles::maybe_request_promote(buf, size64);
             }
             memo.fixed(true);
@@ -407,6 +633,7 @@ pub(super) fn stamp(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<S
             if let (Some(k), true) = (keys, len == size) {
                 build(k, buf, size, dev, lean.placed.is_some());
             }
+            invalidate_scan_keys();
             (dev, len)
         }
     };

@@ -100,7 +100,7 @@ static US_MAX: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 pub(super) static OFF_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn enabled() -> bool {
+pub(super) fn enabled() -> bool {
     #[cfg(test)]
     if OFF_TEST.load(Ordering::Relaxed) {
         return false;

@@ -2,11 +2,10 @@
 //! slot of its own when the texture at a key is another one (another
 //! description, or memory a remap or streamed read changed: `crate::target`).
 
-use std::collections::HashMap;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use parking_lot::Mutex;
+use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::vulkan::BOUND;
@@ -26,7 +25,7 @@ pub(super) mod slots;
 const PLACED_BASE: u32 = victory_vulkan::pipeline::SAMPLED_COUNT / 2;
 
 type SlotEntries = SmallVec<[(Plane, u64, u32, Option<(usize, crate::resource::ResourceDesc)>); 2]>;
-static SLOTS: Mutex<Option<HashMap<usize, SlotEntries>>> = Mutex::new(None);
+static SLOTS: RwLock<Option<FxHashMap<usize, SlotEntries>>> = RwLock::new(None);
 
 /// By address: `(first_mip, plane, view_dxgi, set1_slot, desc)` pairs cached for
 /// `addr`, so multiple mip-shifted, plane, or typed views share one `VkImage`.
@@ -40,34 +39,34 @@ struct PlacedBinding {
 }
 
 impl PlacedBinding {
+    #[inline]
     fn current(self, owner: usize) -> bool {
         self.owner == owner && slot_views().get(self.slot as usize)
             .is_some_and(|cell| cell.load(Ordering::Acquire) == self.view)
     }
 }
 
-type PlacedMap = Mutex<Option<HashMap<u64, PlacedEntries>>>;
+#[repr(align(64))]
+struct PlacedShard(RwLock<Option<FxHashMap<u64, PlacedEntries>>>);
 
-// A stale check can hash the backing bytes under this lock. Serialize all
-// views of one address, without stalling workers looking up other textures.
-fn placed_slots(addr: u64) -> &'static PlacedMap {
-    static SHARDS: [PlacedMap; 64] = [const { Mutex::new(None) }; 64];
+// 64 cache-line-aligned RwLock shards: concurrent hits share read locks without
+// false sharing or stalls across `tex-make` and recording threads.
+fn placed_slots(addr: u64) -> &'static RwLock<Option<FxHashMap<u64, PlacedEntries>>> {
+    static SHARDS: [PlacedShard; 64] = [const { PlacedShard(RwLock::new(None)) }; 64];
     // Mix high bits too, since title addresses are often 64 KiB aligned.
-    &SHARDS[(addr.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize]
+    &SHARDS[(addr.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize].0
 }
 
 /// Raw `VkImageView` currently stored in each Set 1 slot (`1..SAMPLED_COUNT`).
 /// Checked before resetting a retired slot back to the stand-in so a reused
-/// ring slot is never clobbered.
-static SLOT_VIEWS: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+/// ring slot is never clobbered. Kept as a direct `.bss` array to skip `OnceLock`
+/// and heap indirection on every `placed_cache` hit.
+static SLOT_VIEWS: [AtomicU64; victory_vulkan::pipeline::SAMPLED_COUNT as usize] =
+    [const { AtomicU64::new(0) }; victory_vulkan::pipeline::SAMPLED_COUNT as usize];
 
+#[inline]
 fn slot_views() -> &'static [AtomicU64] {
-    SLOT_VIEWS.get_or_init(|| {
-        (0..victory_vulkan::pipeline::SAMPLED_COUNT)
-            .map(|_| AtomicU64::new(0))
-            .collect::<Vec<_>>()
-            .into_boxed_slice()
-    })
+    &SLOT_VIEWS
 }
 
 fn record_slot_view(slot: u32, view_raw: u64) {
@@ -85,10 +84,7 @@ pub(crate) fn clear_sampled_slot_if(slot: u32, view_raw: u64) {
     if slot == 0 || view_raw == 0 {
         return;
     }
-    let Some(views) = SLOT_VIEWS.get() else {
-        return;
-    };
-    let Some(cell) = views.get(slot as usize) else {
+    let Some(cell) = SLOT_VIEWS.get(slot as usize) else {
         return;
     };
     if cell
@@ -104,10 +100,15 @@ pub(crate) fn clear_sampled_slot_if(slot: u32, view_raw: u64) {
 /// Removes cached Set 1 and Set 2 slot mappings for `key` (ordinary and placed)
 /// so retired or evicted textures are never handed out again.
 pub(crate) fn forget_texture_slots(key: usize) {
-    if let Some(m) = SLOTS.lock().as_mut() {
+    if SLOTS.read().as_ref().is_some_and(|m| m.contains_key(&key))
+        && let Some(m) = SLOTS.write().as_mut()
+    {
         m.remove(&key);
     }
-    if let Some(m) = placed_slots(key as u64).lock().as_mut() {
+    let shard = placed_slots(key as u64);
+    if shard.read().as_ref().is_some_and(|m| m.contains_key(&(key as u64)))
+        && let Some(m) = shard.write().as_mut()
+    {
         m.remove(&(key as u64));
     }
     super::storage_textures::forget_storage_slots(key);
@@ -126,7 +127,7 @@ pub(crate) fn bind_sampled_texture(resource: usize, first: u32, plane: Plane, vi
     let now = crate::resource::texture_memory(resource as crate::object::This)
         .map(|(ptr, desc)| (ptr as usize, desc));
     {
-        let mut guard = SLOTS.lock();
+        let guard = SLOTS.read();
         if let Some(entries) = guard.as_ref().and_then(|m| m.get(&resource)) {
             let mem_matches = entries.iter().all(|(_, _, _, then)| *then == now);
             let stale = mem_matches && crate::hazard::stale(resource);
@@ -148,17 +149,17 @@ pub(crate) fn bind_sampled_texture(resource: usize, first: u32, plane: Plane, vi
                         return slot;
                     }
                 } else {
-                    if let Some(m) = SLOTS.lock().as_mut() {
+                    if let Some(m) = SLOTS.write().as_mut() {
                         m.remove(&resource);
                     }
                     crate::hazard::retiring(resource, crate::hazard::Reason::Stale);
                     crate::target::retire(resource);
                 }
             } else if !mem_matches || stale {
-                if let Some(m) = guard.as_mut() {
+                drop(guard);
+                if let Some(m) = SLOTS.write().as_mut() {
                     m.remove(&resource);
                 }
-                drop(guard);
                 crate::hazard::retiring(resource, if mem_matches { crate::hazard::Reason::Stale } else { crate::hazard::Reason::DescChanged });
                 crate::target::retire(resource);
             } else if let Some(&(_, _, slot, _)) =
@@ -208,8 +209,8 @@ pub(crate) fn bind_sampled_texture(resource: usize, first: u32, plane: Plane, vi
         return 0;
     }
     {
-        let mut guard = SLOTS.lock();
-        let entries = guard.get_or_insert_with(HashMap::new).entry(resource).or_default();
+        let mut guard = SLOTS.write();
+        let entries = guard.get_or_insert_with(FxHashMap::default).entry(resource).or_default();
         if let Some(existing) = entries
             .iter_mut()
             .find(|(p, f, _, _)| *p == plane && *f == view_key)
@@ -291,16 +292,16 @@ fn placed_texture_lookup(
     }
     let cache_dxgi = if plane == Plane::Default { view_dxgi } else { 0 };
     let view_key = shape.key(cache_dxgi);
-    let mut map = placed_slots(addr).lock();
-    let entries = map.as_mut().and_then(|m| m.get_mut(&addr));
-    let Some(entries) = entries else {
+    let map = placed_slots(addr).read();
+    let Some(entries) = map.as_ref().and_then(|m| m.get(&addr)) else {
         cache_miss(&MISS_ABSENT);
         return None;
     };
-    let desc_matches = entries.iter().all(|(_, _, _, _, then)| then.phys_signature() == desc.phys_signature());
+    let phys_sig = desc.phys_signature();
+    let desc_matches = entries.iter().all(|(_, _, _, _, then)| then.phys_signature() == phys_sig);
     // A small texture the CPU rewrote in place since its image was made (the CPU
     // occlusion buffer, `placed_volatile`) is stale too; one the GPU wrote never is.
-    let stale = crate::hazard::stale(addr as usize);
+    let stale = desc_matches && crate::hazard::stale(addr as usize);
     let (owner, written) =
         if desc_matches && !stale { crate::hazard::placed_owner_written(addr, desc) } else { (addr as usize, false) };
     let pending_remake = desc_matches && !stale && crate::target::is_remake_pending(addr as usize);
@@ -320,17 +321,24 @@ fn placed_texture_lookup(
         return None;
     }
     if !desc_matches || stale || dirty_volatile || pending_remake {
-        cache_miss(if !desc_matches { &MISS_DESC } else if stale || pending_remake { &MISS_STALE } else { &MISS_REWRITTEN });
-        super::placed_volatile::forget(addr);
-        if let Some(m) = map.as_mut() {
-            m.remove(&addr);
-        }
+        let sentinel = entries.first().map(|e| (e.3.slot, e.3.owner, e.3.view));
         drop(map);
-        crate::hazard::retiring(addr as usize, if desc_matches { crate::hazard::Reason::Stale } else { crate::hazard::Reason::DescChanged });
-        crate::target::retire(addr as usize);
-        // Retiring set every Set 1 slot of the old image to the stand-in: the texture's
-        // other descriptors are stamped again too (this one is making its own).
-        crate::target::reopen_dead::reopen(&[addr as usize]);
+        let removed = {
+            let mut write = placed_slots(addr).write();
+            write.as_mut().is_some_and(|m| {
+                m.get(&addr).is_some_and(|e| e.first().map(|x| (x.3.slot, x.3.owner, x.3.view)) == sentinel)
+                    && m.remove(&addr).is_some()
+            })
+        };
+        if removed {
+            cache_miss(if !desc_matches { &MISS_DESC } else if stale || pending_remake { &MISS_STALE } else { &MISS_REWRITTEN });
+            super::placed_volatile::forget(addr);
+            crate::hazard::retiring(addr as usize, if desc_matches { crate::hazard::Reason::Stale } else { crate::hazard::Reason::DescChanged });
+            crate::target::retire(addr as usize);
+            // Retiring set every Set 1 slot of the old image to the stand-in: the texture's
+            // other descriptors are stamped again too (this one is making its own).
+            crate::target::reopen_dead::reopen(&[addr as usize]);
+        }
         return None;
     }
     if let Some(&(_, _, _, binding, _)) = entries.iter().find(|&&(f, p, v, _, _)| f == first && p == plane && v == view_key) {
@@ -372,7 +380,7 @@ fn placed_texture_lookup(
         record_slot_view(slot, view_raw);
         bound.update_sampled_raw(slot, view_raw, sro);
         if crate::target::note_bound_slot(owner, slot, view_raw) {
-            let mut map = placed_slots(addr).lock();
+            let mut map = placed_slots(addr).write();
             if let Some(entries) = map.as_mut().and_then(|m| m.get_mut(&addr)) {
                 if let Some(&(_, _, _, existing, _)) = entries.iter().find(|&&(f, p, v, _, _)| f == first && p == plane && v == view_key) {
                     drop(map);
@@ -441,7 +449,7 @@ pub(crate) fn make_placed_texture(
         let remade = crate::target::remake_in_place(recorder.device(), addr as usize, addr, desc, 0, 0, true);
         if remade {
             super::placed_volatile::made(addr, desc);
-            let slot_now = placed_slots(addr).lock().as_ref().and_then(|m| m.get(&addr)).and_then(|entries| {
+            let slot_now = placed_slots(addr).read().as_ref().and_then(|m| m.get(&addr)).and_then(|entries| {
                 entries.iter().find(|&&(f, p, v, _, _)| f == first && p == plane && v == view_key).map(|e| e.3).filter(|b| b.current(addr as usize)).map(|b| b.slot)
             });
             if let Some(slot) = slot_now {
@@ -452,7 +460,7 @@ pub(crate) fn make_placed_texture(
         } else {
             if in_batch { crate::target::gpu_detile::unmark_pending_owner(addr as usize, 0); }
             super::placed_volatile::forget(addr);
-            if let Some(m) = placed_slots(addr).lock().as_mut() {
+            if let Some(m) = placed_slots(addr).write().as_mut() {
                 m.remove(&addr);
             }
             crate::hazard::retiring(addr as usize, crate::hazard::Reason::Stale);
@@ -482,8 +490,8 @@ pub(crate) fn make_placed_texture(
     let binding = PlacedBinding { slot, owner, view: view_raw };
     let _map_timer = crate::counters::time(crate::counters::Stage::PlacedMap);
     {
-        let mut guard = placed_slots(addr).lock();
-        let entries = guard.get_or_insert_with(HashMap::new).entry(addr).or_default();
+        let mut guard = placed_slots(addr).write();
+        let entries = guard.get_or_insert_with(FxHashMap::default).entry(addr).or_default();
         if let Some(existing) = entries.iter_mut().find(|(f, p, v, _, _)| *f == first && *p == plane && *v == view_key) {
             *existing = (first, plane, view_key, binding, *desc);
         } else {
@@ -512,8 +520,8 @@ pub(crate) fn test_seed_sampled_slot_with(
     slot: u32,
     mem_key: Option<(usize, crate::resource::ResourceDesc)>,
 ) {
-    let mut guard = SLOTS.lock();
-    guard.get_or_insert_with(HashMap::new).entry(resource).or_default().push((plane, u64::from(view_dxgi), slot, mem_key));
+    let mut guard = SLOTS.write();
+    guard.get_or_insert_with(FxHashMap::default).entry(resource).or_default().push((plane, u64::from(view_dxgi), slot, mem_key));
 }
 
 /// Seeds a placed texture's cached slot (what [`make_placed_texture`] leaves), for benches.
@@ -521,8 +529,8 @@ pub(crate) fn test_seed_sampled_slot_with(
 pub(crate) fn test_seed_placed_slot(addr: u64, desc: &crate::resource::ResourceDesc, first: u32, view_dxgi: u32, slot: u32) {
     let view_key = ViewShape::PLAIN.key(view_dxgi);
     let binding = PlacedBinding { slot, owner: addr as usize, view: slot_views()[slot as usize].load(Ordering::Acquire) };
-    let mut guard = placed_slots(addr).lock();
-    guard.get_or_insert_with(HashMap::new).entry(addr).or_default().push((first, Plane::Default, view_key, binding, *desc));
+    let mut guard = placed_slots(addr).write();
+    guard.get_or_insert_with(FxHashMap::default).entry(addr).or_default().push((first, Plane::Default, view_key, binding, *desc));
 }
 
 #[cfg(test)]
@@ -560,18 +568,18 @@ mod tests {
         let addr = 0x4000_0000u64;
         let desc = crate::resource::ResourceDesc::sampled(71, 256, 256);
         {
-            let mut guard = placed_slots(addr).lock();
-            let entries = guard.get_or_insert_with(HashMap::new).entry(addr).or_default();
+            let mut guard = placed_slots(addr).write();
+            let entries = guard.get_or_insert_with(FxHashMap::default).entry(addr).or_default();
             entries.push((0, Plane::Default, 0, PlacedBinding { slot: PLACED_BASE + 1, owner: addr as usize, view: 0 }, desc));
             entries.push((2, Plane::Default, 0, PlacedBinding { slot: PLACED_BASE + 2, owner: addr as usize, view: 0 }, desc));
         }
-        let guard = placed_slots(addr).lock();
+        let guard = placed_slots(addr).read();
         let entries = guard.as_ref().unwrap().get(&addr).unwrap();
         assert_eq!(entries.len(), 2);
         drop(guard);
 
         forget_texture_slots(addr as usize);
-        assert!(placed_slots(addr).lock().as_ref().is_none_or(|m| !m.contains_key(&addr)));
+        assert!(placed_slots(addr).read().as_ref().is_none_or(|m| !m.contains_key(&addr)));
     }
 
     #[test]
@@ -579,15 +587,15 @@ mod tests {
         let _serial = crate::test_serial::lock();
         let res = 0x5555_0000usize;
         {
-            let mut guard = SLOTS.lock();
-            let entries = guard.get_or_insert_with(HashMap::new).entry(res).or_default();
+            let mut guard = SLOTS.write();
+            let entries = guard.get_or_insert_with(FxHashMap::default).entry(res).or_default();
             entries.push((Plane::Depth, 0, 11, None));
             entries.push((Plane::Stencil, 0, 12, None));
             entries.push((Plane::Default, 42, 13, None));
             entries.push((Plane::Default, 41, 14, None));
         }
         {
-            let guard = SLOTS.lock();
+            let guard = SLOTS.read();
             let entries = guard.as_ref().unwrap().get(&res).unwrap();
             assert_eq!(entries.iter().find(|e| e.0 == Plane::Depth).map(|e| e.2), Some(11));
             assert_eq!(entries.iter().find(|e| e.0 == Plane::Stencil).map(|e| e.2), Some(12));
@@ -595,6 +603,35 @@ mod tests {
             assert_eq!(entries.iter().find(|e| e.0 == Plane::Default && e.1 == 41).map(|e| e.2), Some(14));
         }
         forget_texture_slots(res);
-        assert!(SLOTS.lock().as_ref().is_none_or(|m| !m.contains_key(&res)));
+        assert!(SLOTS.read().as_ref().is_none_or(|m| !m.contains_key(&res)));
+    }
+
+    #[test]
+    fn placed_cache_concurrent_hits_and_sharded_counters_agree() {
+        let _serial = crate::test_serial::lock();
+        let addr = 0x6000_0000u64;
+        let slot = PLACED_BASE + 33;
+        let desc = crate::resource::ResourceDesc::sampled(71, 128, 128);
+        record_slot_view(slot, 0xABCD_EF01);
+        test_seed_placed_slot(addr, &desc, 0, 0, slot);
+        let hits_before = HITS.get();
+        let absent_before = MISS_ABSENT.get();
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    for _ in 0..64 {
+                        assert_eq!(placed_texture_cached(addr, &desc, 0, Plane::Default, 0, ViewShape::PLAIN), Some(slot));
+                    }
+                    assert_eq!(placed_texture_cached(addr + 0x10000, &desc, 0, Plane::Default, 0, ViewShape::PLAIN), None);
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(HITS.get() - hits_before, 4 * 64);
+        assert_eq!(MISS_ABSENT.get() - absent_before, 4);
+        forget_texture_slots(addr as usize);
+        clear_sampled_slot_if(slot, 0xABCD_EF01);
     }
 }

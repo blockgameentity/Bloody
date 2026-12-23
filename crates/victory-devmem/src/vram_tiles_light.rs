@@ -9,9 +9,9 @@
 //! light map clears them from the ready and `PROT_NONE` spans (w208: 16k full publishes of ~0.6 ms under the registry lock
 //! against 483 light ones, most after a fault demotion).
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-use super::{PageKey, TileMap, TileRegistry, push_span};
+use super::{PageKey, TileMap, TileRegistry, empty_spans, hostbound, next_prot_none_gen, push_span};
 use crate::GRANULE;
 
 /// A page's state in the map: `None` = absent, else `(pending, prot_none)`.
@@ -156,8 +156,18 @@ impl<T> TileRegistry<T> {
             push_span(if pending { &mut pending_spans } else { &mut spans }, va);
             if prot_none { push_span(&mut prot_none_spans, va); }
         }
-        TileMap { spans, pending_spans, prot_none_spans, host_spans: Vec::new(), reach_spans: Vec::new(), window_base, window_origin, window_size }
-            .with_host(self.host_spans())
+        TileMap {
+            spans: if spans.is_empty() { empty_spans() } else { Arc::new(spans) },
+            pending_spans: if pending_spans.is_empty() { empty_spans() } else { Arc::new(pending_spans) },
+            prot_none_spans: if prot_none_spans.is_empty() { empty_spans() } else { Arc::new(prot_none_spans) },
+            host_spans: empty_spans(),
+            reach_spans: empty_spans(),
+            prot_none_gen: 0,
+            window_base,
+            window_origin,
+            window_size,
+        }
+        .with_host(self.host_spans())
     }
 
     pub fn snapshot_map(&self, window_base: u64, window_origin: u64, window_size: u64) -> TileMap {
@@ -175,8 +185,18 @@ impl<T> TileRegistry<T> {
         // From here on the log records every flip until the next structural change.
         self.light_ok.set(true);
         *self.pn_log.borrow_mut() = Log::default();
-        TileMap { spans, pending_spans, prot_none_spans, host_spans: Vec::new(), reach_spans: Vec::new(), window_base, window_origin, window_size }
-            .with_host(self.host_spans())
+        TileMap {
+            spans: if spans.is_empty() { empty_spans() } else { Arc::new(spans) },
+            pending_spans: if pending_spans.is_empty() { empty_spans() } else { Arc::new(pending_spans) },
+            prot_none_spans: if prot_none_spans.is_empty() { empty_spans() } else { Arc::new(prot_none_spans) },
+            host_spans: empty_spans(),
+            reach_spans: empty_spans(),
+            prot_none_gen: next_prot_none_gen(),
+            window_base,
+            window_origin,
+            window_size,
+        }
+        .with_host(self.host_spans())
     }
 
     /// The map after only `prot_none` flips since `prev` was built from this registry by
@@ -187,6 +207,9 @@ impl<T> TileRegistry<T> {
             return None;
         }
         let Log { mut pages } = std::mem::take(&mut *self.pn_log.borrow_mut());
+        if pages.is_empty() {
+            return Some(prev.clone());
+        }
         // The final state of every touched page (a stable sort keeps the order of one page's entries).
         pages.sort_by_key(|p| p.0);
         let (mut ready, mut pending, mut pn): (Vec<(u64, bool)>, Vec<(u64, bool)>, Vec<(u64, bool)>) = Default::default();
@@ -206,31 +229,72 @@ impl<T> TileRegistry<T> {
                 pn.push((va, matches!(page, Some((_, true)))));
             }
         }
-        let map = TileMap {
-            spans: apply_flips(&prev.spans, &ready),
-            pending_spans: apply_flips(&prev.pending_spans, &pending),
-            prot_none_spans: apply_flips(&prev.prot_none_spans, &pn),
-            host_spans: prev.host_spans.clone(),
-            reach_spans: prev.reach_spans.clone(),
+        let spans = if ready.is_empty() {
+            Arc::clone(&prev.spans)
+        } else {
+            let (v, changed) = apply_flips_tracked(&prev.spans, &ready);
+            if changed {
+                if v.is_empty() { empty_spans() } else { Arc::new(v) }
+            } else {
+                Arc::clone(&prev.spans)
+            }
+        };
+        let pending_spans = if pending.is_empty() {
+            Arc::clone(&prev.pending_spans)
+        } else {
+            let (v, changed) = apply_flips_tracked(&prev.pending_spans, &pending);
+            if changed {
+                if v.is_empty() { empty_spans() } else { Arc::new(v) }
+            } else {
+                Arc::clone(&prev.pending_spans)
+            }
+        };
+        let (prot_none_spans, pn_changed) = if pn.is_empty() {
+            (Arc::clone(&prev.prot_none_spans), false)
+        } else {
+            let (v, changed) = apply_flips_tracked(&prev.prot_none_spans, &pn);
+            if changed {
+                (if v.is_empty() { empty_spans() } else { Arc::new(v) }, true)
+            } else {
+                (Arc::clone(&prev.prot_none_spans), false)
+            }
+        };
+        let prot_none_gen = if pn_changed { next_prot_none_gen() } else { prev.prot_none_gen };
+        let host_spans = Arc::clone(&prev.host_spans);
+        // The reach joins `spans` with the host-bound pages: only a real span change can move it.
+        let reach_spans = if Arc::ptr_eq(&spans, &prev.spans) {
+            Arc::clone(&prev.reach_spans)
+        } else if host_spans.is_empty() {
+            empty_spans()
+        } else {
+            hostbound::union_arc(&spans, &host_spans)
+        };
+        Some(TileMap {
+            spans,
+            pending_spans,
+            prot_none_spans,
+            host_spans,
+            reach_spans,
+            prot_none_gen,
             window_base: prev.window_base,
             window_origin: prev.window_origin,
             window_size: prev.window_size,
-        };
-        // The reach joins `spans` with the host-bound pages: only a span change can move it.
-        Some(if ready.is_empty() { map } else { let host = map.host_spans.clone(); map.with_host(host) })
+        })
     }
 }
 
-/// Flips up to this many go through [`apply_few`] (a copy and a few edits, no rebuild pass over every span).
+/// Flips up to this many go through [`apply_few_tracked`] (a copy and a few edits, no rebuild pass over every span).
 const FEW_FLIPS: usize = 32;
 
-/// [`apply_flips`] for a few flips: clones the spans (one memcpy) and edits them in place, one binary search per page.
-fn apply_few(spans: &[(u64, u64)], flips: &[(u64, bool)]) -> Vec<(u64, u64)> {
+/// [`apply_flips_tracked`] for a few flips: clones the spans (one memcpy) and edits them in place, one binary search per page.
+fn apply_few_tracked(spans: &[(u64, u64)], flips: &[(u64, bool)]) -> (Vec<(u64, u64)>, bool) {
     let mut out = spans.to_vec();
+    let mut changed = false;
     for &(va, on) in flips {
         let i = out.partition_point(|s| s.1 <= va);
         let inside = out.get(i).is_some_and(|s| s.0 <= va);
         if on && !inside {
+            changed = true;
             let joins_prev = i > 0 && out[i - 1].1 == va;
             let joins_next = out.get(i).is_some_and(|s| s.0 == va + GRANULE);
             match (joins_prev, joins_next) {
@@ -240,6 +304,7 @@ fn apply_few(spans: &[(u64, u64)], flips: &[(u64, bool)]) -> Vec<(u64, u64)> {
                 (false, false) => out.insert(i, (va, va + GRANULE)),
             }
         } else if !on && inside {
+            changed = true;
             let (lo, hi) = out[i];
             match (lo == va, hi == va + GRANULE) {
                 (true, true) => { out.remove(i); },
@@ -249,7 +314,20 @@ fn apply_few(spans: &[(u64, u64)], flips: &[(u64, bool)]) -> Vec<(u64, u64)> {
             }
         }
     }
-    out
+    (out, changed)
+}
+
+/// [`apply_flips`], also reporting whether the resulting spans differ from `spans`.
+fn apply_flips_tracked(spans: &[(u64, u64)], flips: &[(u64, bool)]) -> (Vec<(u64, u64)>, bool) {
+    if flips.is_empty() {
+        return (spans.to_vec(), false);
+    }
+    if flips.len() <= FEW_FLIPS {
+        return apply_few_tracked(spans, flips);
+    }
+    let out = apply_flips(spans, flips);
+    let changed = out.as_slice() != spans;
+    (out, changed)
 }
 
 /// `spans` (sorted, disjoint, merged `[lo, hi)`) with every page of `flips` set (`true`) or cleared
@@ -259,7 +337,7 @@ fn apply_flips(spans: &[(u64, u64)], flips: &[(u64, bool)]) -> Vec<(u64, u64)> {
         return spans.to_vec();
     }
     if flips.len() <= FEW_FLIPS {
-        return apply_few(spans, flips);
+        return apply_few_tracked(spans, flips).0;
     }
     let cleared: Vec<u64> = flips.iter().filter(|&&(_, on)| !on).map(|&(va, _)| va).collect();
     // Clear: split every span around the cleared pages inside it.
@@ -582,5 +660,104 @@ mod tests {
         assert!(reg.has_expired_cooldown(50));
         assert_eq!(reg.cooldown_until((1, 0)), None, "the strike-free hold is gone");
         assert!(reg.cooldown_until((1, 1)).is_some(), "the striked page keeps its count");
+    }
+
+    #[test]
+    fn light_snapshot_shares_unchanged_spans_and_keeps_prot_none_gen() {
+        let mut reg: TileRegistry<u32> = TileRegistry::default();
+        reg.insert_tile((1, 0), 0, &[0x100 * P], true);
+        reg.insert_tile((1, 1), 1, &[0x101 * P], false);
+        assert!(reg.bind_host_va(0x102 * P, (2, 0)));
+        let m0 = map_of(&reg);
+        let gen0 = m0.prot_none_gen;
+        assert_ne!(gen0, 0);
+
+        // No mutations at all: every Arc is shared and prot_none_gen stays put.
+        let m_noop = reg.snapshot_map_light(&m0).expect("light");
+        assert_eq!(m_noop, m0);
+        assert_eq!(m_noop.prot_none_gen, gen0);
+        assert!(Arc::ptr_eq(&m_noop.spans, &m0.spans));
+        assert!(Arc::ptr_eq(&m_noop.pending_spans, &m0.pending_spans));
+        assert!(Arc::ptr_eq(&m_noop.prot_none_spans, &m0.prot_none_spans));
+        assert!(Arc::ptr_eq(&m_noop.host_spans, &m0.host_spans));
+        assert!(Arc::ptr_eq(&m_noop.reach_spans, &m0.reach_spans));
+
+        // Flip pending on a tile: spans/pending change, prot_none_spans and host_spans do not.
+        reg.set_pending((1, 0), true);
+        let m1 = reg.snapshot_map_light(&m0).expect("light");
+        assert_eq!(m1, reg.snapshot_map_reference(1 << 40, 0, 512 << 30));
+        assert_eq!(m1.prot_none_gen, gen0);
+        assert!(!Arc::ptr_eq(&m1.spans, &m0.spans));
+        assert!(!Arc::ptr_eq(&m1.pending_spans, &m0.pending_spans));
+        assert!(Arc::ptr_eq(&m1.prot_none_spans, &m0.prot_none_spans));
+        assert!(Arc::ptr_eq(&m1.host_spans, &m0.host_spans));
+        assert!(!Arc::ptr_eq(&m1.reach_spans, &m0.reach_spans));
+
+        // Insert, alias, and demote PROT_READ tiles: prot_none_gen MUST NOT bump.
+        reg.insert_tile((1, 2), 2, &[0x104 * P], false);
+        let m2 = reg.snapshot_map_light(&m1).expect("light");
+        assert_eq!(m2, reg.snapshot_map_reference(1 << 40, 0, 512 << 30));
+        assert_eq!(m2.prot_none_gen, gen0);
+        assert!(Arc::ptr_eq(&m2.pending_spans, &m1.pending_spans));
+        assert!(Arc::ptr_eq(&m2.prot_none_spans, &m1.prot_none_spans));
+
+        reg.add_alias((1, 2), 0x105 * P);
+        let m3 = reg.snapshot_map_light(&m2).expect("light");
+        assert_eq!(m3, reg.snapshot_map_reference(1 << 40, 0, 512 << 30));
+        assert_eq!(m3.prot_none_gen, gen0);
+        assert!(Arc::ptr_eq(&m3.prot_none_spans, &m2.prot_none_spans));
+
+        reg.demote_page((1, 2), false, false);
+        let m4 = reg.snapshot_map_light(&m3).expect("light");
+        assert_eq!(m4, reg.snapshot_map_reference(1 << 40, 0, 512 << 30));
+        assert_eq!(m4.prot_none_gen, gen0);
+        assert!(Arc::ptr_eq(&m4.prot_none_spans, &m3.prot_none_spans));
+
+        // Flip prot_none on (1, 1): ready/pending/host/reach stay Arc-shared, prot_none_gen bumps.
+        reg.set_prot_none((1, 1), true);
+        let m5 = reg.snapshot_map_light(&m4).expect("light");
+        assert_eq!(m5, reg.snapshot_map_reference(1 << 40, 0, 512 << 30));
+        assert_ne!(m5.prot_none_gen, gen0);
+        let gen5 = m5.prot_none_gen;
+        assert!(Arc::ptr_eq(&m5.spans, &m4.spans));
+        assert!(Arc::ptr_eq(&m5.pending_spans, &m4.pending_spans));
+        assert!(!Arc::ptr_eq(&m5.prot_none_spans, &m4.prot_none_spans));
+        assert!(Arc::ptr_eq(&m5.host_spans, &m4.host_spans));
+        assert!(Arc::ptr_eq(&m5.reach_spans, &m4.reach_spans));
+
+        // Flip (1, 1) true -> false -> true inside one cycle: spans unchanged, prot_none_gen stays put.
+        reg.set_prot_none((1, 1), false);
+        reg.set_prot_none((1, 1), true);
+        let m6 = reg.snapshot_map_light(&m5).expect("light");
+        assert_eq!(m6, reg.snapshot_map_reference(1 << 40, 0, 512 << 30));
+        assert_eq!(m6.prot_none_gen, gen5);
+        assert!(Arc::ptr_eq(&m6.prot_none_spans, &m5.prot_none_spans));
+
+        // Demoting a PROT_NONE tile bumps prot_none_gen.
+        reg.demote_page((1, 1), false, false);
+        let m7 = reg.snapshot_map_light(&m6).expect("light");
+        assert_eq!(m7, reg.snapshot_map_reference(1 << 40, 0, 512 << 30));
+        assert_ne!(m7.prot_none_gen, gen5);
+        assert!(!Arc::ptr_eq(&m7.prot_none_spans, &m6.prot_none_spans));
+    }
+
+    #[test]
+    fn apply_flips_tracked_reports_real_changes_only() {
+        let base: Vec<(u64, u64)> = (0..64u64).step_by(2).map(|i| (i * P, (i + 1) * P)).collect();
+        // Small no-op flip (<= FEW_FLIPS).
+        let (out, changed) = apply_flips_tracked(&base, &[(0, true), (P, false), (2 * P, true)]);
+        assert!(!changed);
+        assert_eq!(out, base);
+        // Large no-op flip (> FEW_FLIPS).
+        let many_noop: Vec<(u64, bool)> = (0..64u64).map(|i| (i * P, i % 2 == 0)).collect();
+        let (out, changed) = apply_flips_tracked(&base, &many_noop);
+        assert!(!changed);
+        assert_eq!(out, base);
+        // Large real flip (> FEW_FLIPS).
+        let mut many_change = many_noop;
+        many_change[1].1 = true;
+        let (out, changed) = apply_flips_tracked(&base, &many_change);
+        assert!(changed);
+        assert_eq!(out, apply_flips(&base, &many_change));
     }
 }

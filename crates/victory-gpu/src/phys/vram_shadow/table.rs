@@ -94,6 +94,11 @@ impl Snapshot {
             None => end,
         }
     }
+
+    /// Sorted disjoint `(lo, hi)` trapped page spans for the Blood Eytzinger cap snapshot.
+    pub(super) fn trapped_spans(&self) -> Vec<(u64, u64)> {
+        self.items.iter().filter(|(p, _)| p.lo < p.hi).map(|(p, _)| (p.lo, p.hi)).collect()
+    }
 }
 
 #[cfg(test)]

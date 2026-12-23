@@ -27,16 +27,20 @@ use parking_lot::Mutex;
 use crate::pipeline::PARAMETERS_SLICES;
 use crate::sync::Timeline;
 
-static ISSUED: AtomicU64 = AtomicU64::new(0);
-static DONE: AtomicU64 = AtomicU64::new(0);
+#[repr(align(64))]
+struct CacheAligned<T>(T);
+
+static ISSUED: CacheAligned<AtomicU64> = CacheAligned(AtomicU64::new(0));
+static DONE: CacheAligned<AtomicU64> = CacheAligned(AtomicU64::new(0));
 static TIMELINE: Mutex<Option<Weak<Timeline>>> = Mutex::new(None);
 /// The async compute lane's timeline and its cached completed value.
 static COMPUTE_TIMELINE: Mutex<Option<Weak<Timeline>>> = Mutex::new(None);
-static COMPUTE_DONE: AtomicU64 = AtomicU64::new(0);
+static COMPUTE_DONE: CacheAligned<AtomicU64> = CacheAligned(AtomicU64::new(0));
 
 static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
 
 /// Per-submission accumulator: the total, and the largest single submission.
+#[repr(align(64))]
 struct Gauge {
     now: AtomicU64,
     max: AtomicU64,
@@ -93,26 +97,26 @@ pub fn watch_compute(timeline: Arc<Timeline>) {
 
 /// The value a draw recorded now is carried by.
 fn carrier() -> u64 {
-    ISSUED.load(Relaxed) + 1
+    ISSUED.0.load(Relaxed) + 1
 }
 
 /// Whether the GPU has reached `value`, reading the timeline only when the
 /// cached answer says no.
 fn reached(value: u64) -> bool {
-    if value <= DONE.load(Relaxed) {
+    if value <= DONE.0.load(Relaxed) {
         return true;
     }
     let now = TIMELINE.lock().as_ref().and_then(Weak::upgrade).and_then(|t| t.value().ok());
     if let Some(now) = now {
-        DONE.fetch_max(now, Relaxed);
+        return value <= DONE.0.fetch_max(now, Relaxed).max(now);
     }
-    value <= DONE.load(Relaxed)
+    value <= DONE.0.load(Relaxed)
 }
 
 /// A submission with timeline `value` went to the queue: closes the
 /// per-submission gauges and, at most every 200 ms, rewrites the file.
 pub fn issued(value: u64) {
-    ISSUED.fetch_max(value, Relaxed);
+    ISSUED.0.fetch_max(value, Relaxed);
     SUBMISSIONS.fetch_add(1, Relaxed);
     for gauge in [&SLICES, &BINDS, &BARRIERS, &PASSES] {
         gauge.close();
@@ -133,12 +137,18 @@ pub fn issued(value: u64) {
 /// issue with their own lane and value, so a list on the async compute lane or
 /// held behind a title `Wait` is waited for on the timeline that runs it.
 pub fn claim_slice(idx: u64, lap: u64) -> bool {
-    use crate::slice_carry::{ABANDONED, Claim, SKIPS, claim, stamps};
+    use crate::slice_carry::{ABANDONED, Claim, PENDING, SKIPS, claim, stamps};
     if lap == 0 {
         return true;
     }
     let stamps = stamps(idx as usize);
-    match claim(stamps, lap, [done_on(0, stamps[0]), done_on(1, stamps[1])]) {
+    let done = if stamps[0] & PENDING != 0 {
+        // Pending slices ignore completed timeline values in `claim()`.
+        [0, 0]
+    } else {
+        [done_on(0, stamps[0]), done_on(1, stamps[1])]
+    };
+    match claim(stamps, lap, done) {
         Claim::Free => true,
         Claim::Abandoned => {
             ABANDONED.fetch_add(1, Relaxed);
@@ -160,19 +170,28 @@ pub fn claim_slice(idx: u64, lap: u64) -> bool {
     }
 }
 
+#[inline(always)]
+fn should_query_done(want: u64, cached: u64) -> bool {
+    want != 0 && want & crate::slice_carry::PENDING == 0 && want > cached
+}
+
 /// The value `lane` (0 graphics, 1 compute) has completed, read from its
-/// timeline only when the cached answer is below `want`.
+/// timeline only when `want` is carried and above the cached answer.
+#[inline]
 fn done_on(lane: usize, want: u64) -> u64 {
-    let cache = if lane == 0 { &DONE } else { &COMPUTE_DONE };
+    if want == 0 || want & crate::slice_carry::PENDING != 0 {
+        return 0;
+    }
+    let cache = if lane == 0 { &DONE.0 } else { &COMPUTE_DONE.0 };
     let cached = cache.load(Relaxed);
-    if want <= cached || want & crate::slice_carry::PENDING != 0 {
+    if !should_query_done(want, cached) {
         return cached;
     }
     let source = if lane == 0 { &TIMELINE } else { &COMPUTE_TIMELINE };
     if let Some(now) = source.lock().as_ref().and_then(Weak::upgrade).and_then(|t| t.value().ok()) {
-        cache.fetch_max(now, Relaxed);
+        return cache.fetch_max(now, Relaxed).max(now);
     }
-    cache.load(Relaxed)
+    cached
 }
 
 /// Waits (bounded by `deadline`) until `lane` reaches `then`.
@@ -181,7 +200,7 @@ fn wait_lane(lane: usize, then: u64, deadline: Instant) {
     let Some(timeline) = source.lock().as_ref().and_then(Weak::upgrade) else {
         return;
     };
-    let cache = if lane == 0 { &DONE } else { &COMPUTE_DONE };
+    let cache = if lane == 0 { &DONE.0 } else { &COMPUTE_DONE.0 };
     loop {
         SLICE_WAITS.fetch_add(1, Relaxed);
         let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
@@ -208,10 +227,12 @@ static SLICE_WAITS: AtomicU64 = AtomicU64::new(0);
 /// stamps it pending until a submission carries it.
 pub fn slice_written(idx: u64, lap: u64) {
     SLICES.add(1);
-    let [g, c] = crate::slice_carry::stamps(idx as usize);
-    let carried = g & crate::slice_carry::PENDING == 0;
-    if carried && ((g != 0 && done_on(0, g) < g) || (c != 0 && done_on(1, c) < c)) {
-        SLICE_OVERWRITES_INFLIGHT.fetch_add(1, Relaxed);
+    if lap != 0 {
+        let [g, c] = crate::slice_carry::stamps(idx as usize);
+        let carried = g & crate::slice_carry::PENDING == 0;
+        if carried && ((g != 0 && done_on(0, g) < g) || (c != 0 && done_on(1, c) < c)) {
+            SLICE_OVERWRITES_INFLIGHT.fetch_add(1, Relaxed);
+        }
     }
     crate::slice_carry::written(idx as usize, lap);
 }
@@ -331,7 +352,7 @@ fn json() -> String {
         ),
         ("host_copies", HOST_COPIES.load(Relaxed)),
         ("host_copy_bytes", HOST_COPY_BYTES.load(Relaxed)),
-        ("issued", ISSUED.load(Relaxed)),
+        ("issued", ISSUED.0.load(Relaxed)),
     ];
     fields.extend(crate::budget::fields());
     fields.extend(crate::indirect_clamp::fields());
@@ -381,5 +402,38 @@ mod tests {
         g.close();
         assert_eq!(g.max.load(Relaxed), 3);
         assert_eq!(g.total.load(Relaxed), 5);
+    }
+
+    #[test]
+    fn hot_atomics_and_gauges_are_cache_line_aligned() {
+        assert!(std::mem::align_of::<CacheAligned<AtomicU64>>() >= 64);
+        assert!(std::mem::align_of::<Gauge>() >= 64);
+    }
+
+    #[test]
+    fn done_on_skips_zero_and_pending_and_already_reached() {
+        let pending = crate::slice_carry::pending(2);
+        assert!(!should_query_done(0, 0));
+        assert!(!should_query_done(pending, 0));
+        assert!(!should_query_done(5, 5));
+        assert!(!should_query_done(4, 5));
+        assert!(should_query_done(6, 5));
+        assert_eq!(done_on(0, 0), 0);
+        assert_eq!(done_on(1, 0), 0);
+        assert_eq!(done_on(0, pending), 0);
+        assert_eq!(done_on(1, pending), 0);
+    }
+
+    #[test]
+    fn claim_slice_skips_timeline_on_pending_and_slice_written_handles_lap_zero() {
+        let idx = (PARAMETERS_SLICES - 1) as usize;
+        crate::slice_carry::written(idx, 1);
+        assert!(!claim_slice(idx as u64, 2), "pending from previous lap is skipped");
+        assert!(claim_slice(idx as u64, 3), "pending from older lap is abandoned");
+
+        let before = SLICES.total.load(Relaxed);
+        slice_written(0, 0);
+        assert_eq!(SLICES.total.load(Relaxed), before + 1);
+        assert_eq!(crate::slice_carry::stamps(0)[0], crate::slice_carry::pending(0));
     }
 }

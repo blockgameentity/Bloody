@@ -822,6 +822,7 @@ impl Stream {
         let mut pending = crate::stream_opt::PendingBarriers::default();
         let mut dirty = crate::stream_opt::WorkStages::ALL;
         let mut skipped_clears: Vec<usize> = Vec::new();
+        let mut early_clamps: Vec<usize> = Vec::new();
         let mut skip_cursor: usize = 0;
         let coalesce = barrier_coalesce_enabled();
         let reopen_dispatch = dispatch_reopen_enabled();
@@ -830,11 +831,13 @@ impl Stream {
         // `VICTORY_BARRIER_RANGES`: title barriers between dispatches whose buffer ranges do not conflict.
         // Planned first: the elision below then sees the stream without them.
         let ranged = crate::barrier_ranges::plan_for(&self.commands, crate::bisect::enabled);
-        // `VICTORY_BARRIER_ELIDE=1`: title barriers an earlier one already provides.
+        // `VICTORY_BARRIER_ELIDE=1`: title barriers an earlier or later one already provides.
         let elide = crate::frame_graph::elide::enabled().then(|| {
-            crate::frame_graph::elide::plan_with(&self.commands, |c, i| {
-                crate::bisect::enabled(c, i) && !ranged.as_ref().is_some_and(|r| r.drops(i))
-            })
+            crate::frame_graph::elide::plan_with_clamp(
+                &self.commands,
+                |c, i| crate::bisect::enabled(c, i) && !ranged.as_ref().is_some_and(|r| r.drops(i)),
+                |i| clamp_plan.batch_at(i).is_some(),
+            )
         });
 
         let flush_copies = |commands: &CommandBuffer<'_>,
@@ -980,7 +983,7 @@ impl Stream {
             // GPU-side clamp of indirect group counts (`indirect_clamp`): the
             // batch runs outside a pass, so one that is open is closed first
             // (the layout trace closes it at the same command).
-            if clamp.starts_batch(command_index) {
+            if clamp.starts_batch(command_index) && !early_clamps.contains(&command_index) {
                 if commands.pass_is_open() && last_begin.is_some() {
                     commands.end_rendering();
                     // In front of a `BeginTarget` (`indirect_clamp::hoist`) that pass ends anyway.
@@ -1056,8 +1059,10 @@ impl Stream {
                 }
                 flush_copies(commands, &mut run, &mut pending, &mut dirty);
                 let pass_cmp = pass_depth_compare(&self.commands, command_index);
-                // Title barriers in front of the first draw go before the pass (`title_barrier`).
-                let early = crate::title_barrier::before_draws(&self.commands, command_index, |i| clamp.starts_batch(i));
+                // Title barriers (and a following graphics indirect clamp batch) in front of the
+                // first draw go before the pass (`title_barrier`).
+                let (early, early_clamp) =
+                    crate::title_barrier::before_draws_with_clamp(&self.commands, command_index, |i| clamp.starts_batch(i));
                 let mut front = Vec::new();
                 for &index in &early {
                     use crate::title_barrier::{kept, narrowed};
@@ -1071,7 +1076,11 @@ impl Stream {
                         crate::stream_opt::coalesce_barriers(&mut front, narrowed);
                     }
                 }
-                skipped_clears = record_begin_target(
+                if let Some(batch_idx) = early_clamp {
+                    early_clamps.push(batch_idx);
+                    crate::title_barrier::note_before_pass_clamp();
+                }
+                skipped_clears = record_begin_target_with(
                     command,
                     commands,
                     &self.commands,
@@ -1083,7 +1092,18 @@ impl Stream {
                     &mut pending,
                     coalesce,
                     front,
-                );
+                    |commands| {
+                        if let Some(batch_idx) = early_clamp
+                            && clamp.run(commands, batch_idx, dirty)
+                        {
+                            for again in last_cbind.into_iter().chain(last_cpush.iter().copied()) {
+                                again.record_with_desc_state(commands, &mut desc_state)?;
+                            }
+                            dirty = dirty.union(crate::stream_opt::WorkStages::COMPUTE);
+                        }
+                        Ok(())
+                    },
+                )?;
                 crate::title_barrier::merge_skips(&mut skipped_clears, &early);
                 skip_cursor = 0;
                 last_begin = Some(command);
@@ -1303,6 +1323,7 @@ impl Stream {
         let mut last_begin: Option<&Command> = None;
         let mut reopen_pending: Option<&Command> = None;
         let mut skipped_clears: Vec<usize> = Vec::new();
+        let mut early_clamps: Vec<usize> = Vec::new();
         let mut skip_cursor: usize = 0;
         let clamp_plan = crate::indirect_clamp::plan(&self.commands);
         let reopen_dispatch = dispatch_reopen_enabled();
@@ -1428,7 +1449,11 @@ impl Stream {
                 }
                 continue;
             }
-            if clamp_plan.batch_at(command_index).is_some() && pass_open && last_begin.is_some() {
+            if clamp_plan.batch_at(command_index).is_some()
+                && !early_clamps.contains(&command_index)
+                && pass_open
+                && last_begin.is_some()
+            {
                 pass_open = false;
                 close_pass(&mut open, &mut seed, snapshot);
                 reopen_pending = last_begin;
@@ -1477,9 +1502,14 @@ impl Stream {
                         true,
                     )
                     .skipped_indices;
-                    // As the replay: barriers recorded before the pass do not end it.
+                    // As the replay: barriers (and a following clamp batch) recorded before the pass do not end it.
                     let batch = |i| clamp_plan.batch_at(i).is_some();
-                    skipped_clears.extend_from_slice(&crate::title_barrier::before_draws(&self.commands, command_index, batch));
+                    let (early, early_clamp) =
+                        crate::title_barrier::before_draws_with_clamp(&self.commands, command_index, batch);
+                    skipped_clears.extend_from_slice(&early);
+                    if let Some(batch_idx) = early_clamp {
+                        early_clamps.push(batch_idx);
+                    }
                     skipped_clears.sort_unstable();
                     skip_cursor = 0;
                     open_begin(command, &mut open, &mut seed, snapshot);
@@ -1592,6 +1622,41 @@ pub(crate) fn record_begin_target(
     // Title barriers recorded after the attachment transitions, before the pass begins.
     front: Vec<crate::command::Barrier>,
 ) -> Vec<usize> {
+    record_begin_target_with(
+        command,
+        commands,
+        stream_cmds,
+        begin_idx,
+        depth_compare,
+        reopen_clear,
+        allow_fuse,
+        open,
+        pending,
+        coalesce,
+        front,
+        |_| Ok(()),
+    )
+    .unwrap_or_default()
+}
+
+/// Like [`record_begin_target`], running `before_begin` after attachment and `front`
+/// barriers have been flushed and before `vkCmdBeginRendering` opens the pass (so an
+/// indirect clamp batch hoisted behind a moved title barrier runs outside any pass).
+#[allow(clippy::too_many_arguments)]
+fn record_begin_target_with(
+    command: &Command,
+    commands: &CommandBuffer<'_>,
+    stream_cmds: &[Command],
+    begin_idx: usize,
+    depth_compare: Option<vk::CompareOp>,
+    reopen_clear: Option<(vk::Image, vk::Format, ClearValue, Option<&crate::clear_area::ClearArea>)>,
+    allow_fuse: bool,
+    open: &mut crate::target_layout::OpenPass,
+    pending: &mut crate::stream_opt::PendingBarriers,
+    coalesce: bool,
+    front: Vec<crate::command::Barrier>,
+    mut before_begin: impl FnMut(&CommandBuffer<'_>) -> Result<(), String>,
+) -> Result<Vec<usize>, String> {
     let Command::BeginTarget {
         color,
         depth,
@@ -1599,7 +1664,7 @@ pub(crate) fn record_begin_target(
         clear,
     } = command
     else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let (barriers, color_from, depth_from) =
         crate::stream_opt::begin_target_barriers(color, *depth);
@@ -1652,6 +1717,7 @@ pub(crate) fn record_begin_target(
         pending.push(commands, front, coalesce);
         pending.flush(commands);
     }
+    before_begin(commands)?;
     for (image, _, _) in color {
         crate::target_layout::set_writer(
             *image,
@@ -1684,7 +1750,7 @@ pub(crate) fn record_begin_target(
         },
     );
     commands.begin_rendering_loads_split(&views, depth_view, *extent, &clears);
-    fused.skipped_indices
+    Ok(fused.skipped_indices)
 }
 
 impl Command {
@@ -1852,20 +1918,15 @@ impl Command {
                 sampled_set,
                 storage_set,
             } => {
-                {
-                    use std::sync::atomic::{AtomicU64, Ordering};
-                    static SAID: AtomicU64 = AtomicU64::new(0);
-                    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n <= 8 || n.is_power_of_two() {
-                        tracing::info!(
-                            set,
-                            binding,
-                            offset = *offset,
-                            range = *range,
-                            buffer = format_args!("{:?}", *buffer),
-                            "a parameter block is pushed"
-                        );
-                    }
+                if should_log_push_descriptor() && tracing::enabled!(tracing::Level::INFO) {
+                    tracing::info!(
+                        set,
+                        binding,
+                        offset = *offset,
+                        range = *range,
+                        buffer = format_args!("{:?}", *buffer),
+                        "a parameter block is pushed"
+                    );
                 }
                 commands.push_descriptor_buffer(
                     *point, *layout, *set, *binding, *buffer, *offset, *range,
@@ -2127,6 +2188,37 @@ pub(crate) fn name_of(command: &Command) -> &'static str {
         Command::WriteTimestamp { .. } => "write_timestamp",
         Command::CopyQueryResults { .. } => "copy_query_results",
     }
+}
+
+#[inline]
+fn should_log_push_descriptor_with(
+    local: &mut u64,
+    first_global: &std::sync::atomic::AtomicU64,
+) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = *local + 1;
+    *local = n;
+    if n <= 8 {
+        first_global.load(Relaxed) < 8 && first_global.fetch_add(1, Relaxed) < 8
+    } else {
+        n.is_power_of_two()
+    }
+}
+
+#[inline]
+fn should_log_push_descriptor() -> bool {
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicU64;
+    static FIRST_GLOBAL: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static LOCAL: Cell<u64> = const { Cell::new(0) };
+    }
+    LOCAL.with(|cell| {
+        let mut local = cell.get();
+        let log = should_log_push_descriptor_with(&mut local, &FIRST_GLOBAL);
+        cell.set(local);
+        log
+    })
 }
 
 #[cfg(test)]
@@ -2501,5 +2593,24 @@ mod tests {
             vk::ImageLayout::UNDEFINED,
             "planning alone does not mutate global layout state"
         );
+    }
+
+    #[test]
+    fn push_descriptor_log_stops_touching_global_after_first_eight() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let first_global = AtomicU64::new(0);
+        let mut t0 = 0u64;
+        let logged_t0: Vec<u64> = (1..=32)
+            .filter(|_| should_log_push_descriptor_with(&mut t0, &first_global))
+            .collect();
+        assert_eq!(logged_t0, vec![1, 2, 3, 4, 5, 6, 7, 8, 16, 32]);
+        assert_eq!(first_global.load(Relaxed), 8);
+
+        let mut t1 = 0u64;
+        let logged_t1: Vec<u64> = (1..=32)
+            .filter(|_| should_log_push_descriptor_with(&mut t1, &first_global))
+            .collect();
+        assert_eq!(logged_t1, vec![16, 32]);
+        assert_eq!(first_global.load(Relaxed), 8);
     }
 }

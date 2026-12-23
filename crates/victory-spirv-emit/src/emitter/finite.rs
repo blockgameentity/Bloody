@@ -99,6 +99,12 @@ impl Facts {
         if !enabled() {
             return Facts::default();
         }
+        if super::finite_flow::enabled() {
+            return match super::finite_flow::analyze(ir) {
+                Some(map) => Facts { on: true, map },
+                None => Facts::default(),
+            };
+        }
         let mut facts = Facts { on: true, map: HashMap::default() };
         for block in &ir.blocks {
             for phi in &block.phis {

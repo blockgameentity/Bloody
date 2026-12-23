@@ -58,7 +58,7 @@ impl Tables {
 }
 
 fn counts() -> [u64; 4] {
-    [HITS.load(Ordering::Relaxed), MISS_NEW.load(Ordering::Relaxed), MISS_CONTENT.load(Ordering::Relaxed), MISS_MEANING.load(Ordering::Relaxed)]
+    [HITS.get(), MISS_NEW.get(), MISS_CONTENT.get(), MISS_MEANING.get()]
 }
 
 fn delta(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
@@ -117,14 +117,14 @@ fn a_content_miss_says_why_its_slots_could_not_be_skipped() {
     let t = Tables::new(1, 8);
     let table = t.table(0);
     ensure(table);
-    let (none, invalid) = (SLOT_NO_DIGESTS.load(Ordering::Relaxed), SLOT_INVALID.load(Ordering::Relaxed));
+    let (none, invalid) = (SLOT_NO_DIGESTS.get(), SLOT_INVALID.get());
     t.word(0, 5)[3] = 0;
     let c = counts();
     ensure(table);
     assert_eq!(delta(c, counts()), [0, 0, 1, 0]);
     assert_eq!(t.word(0, 5)[3], 0x45, "stamped whole, as before");
-    assert_eq!(SLOT_NO_DIGESTS.load(Ordering::Relaxed), none + u64::from(super::super::table_slots::enabled()));
-    assert_eq!(SLOT_INVALID.load(Ordering::Relaxed), invalid, "no digests: nothing to validate");
+    assert_eq!(SLOT_NO_DIGESTS.get(), none + u64::from(super::super::table_slots::enabled()));
+    assert_eq!(SLOT_INVALID.get(), invalid, "no digests: nothing to validate");
 }
 
 #[test]
@@ -163,13 +163,13 @@ fn a_retired_texture_key_makes_its_tables_stale_and_no_other() {
     bump_key(other);
     assert!(check(&mut e, table, max, frame).is_ok(), "another texture");
     bump_key(mine);
-    assert!(std::ptr::eq(check(&mut e, table, max, frame).unwrap_err(), &MISS_TEXTURE));
+    assert_eq!(check(&mut e, table, max, frame), Err(MissKind::Texture));
     // A volatile texture is stamped again once a frame.
     let mut v = mk(mine);
     v.tex[0].volatile = true;
     assert!(check(&mut v, table, max, frame).is_ok(), "same frame");
     v.frame = frame.wrapping_sub(1);
-    assert!(std::ptr::eq(check(&mut v, table, max, frame).unwrap_err(), &MISS_FRAME));
+    assert_eq!(check(&mut v, table, max, frame), Err(MissKind::Frame));
 }
 
 #[test]
@@ -270,4 +270,77 @@ fn a_table_slot_stamped_with_a_title_pointer_is_stamped_again_once_imported() {
     assert_eq!(delta(c2, counts()), [0, 0, 0, 1], "stale by meaning, not by bytes");
     assert_eq!(addr(t.word(0, 1)), 0x9000_0040, "the window's device address");
     retire_imports(a, a + 8192);
+}
+
+#[test]
+fn twelve_texture_entry_stays_inline_and_spilled_buffer_is_reused_on_miss() {
+    let _serial = crate::test_serial::lock();
+    let tex_of = |n: usize| -> SmallVec<[Tex; 16]> {
+        (0..n).map(|i| Tex { key: 0x2000 + i * 0x40, epoch: key_epoch(0x2000 + i * 0x40), volatile: false }).collect()
+    };
+
+    // 12 textures stay completely inline (no heap spill).
+    USED.with(|u| {
+        let mut u = u.borrow_mut();
+        u.clear();
+        u.extend_from_slice(&tex_of(12));
+    });
+    let tex12 = used_textures(None, None);
+    assert_eq!(tex12.len(), 12);
+    assert!(!tex12.spilled(), "12 textures must fit inline in SmallVec<[Tex; 16]>");
+
+    let entry = Entry { hash: 0xdead_beef, len: 12, max: 16, meaning_gen: 0, frame: 1, tex: tex12 };
+    super::super::table_store::put_with_fill(0x7c00_1000, entry, 0);
+    let (loaded, _, _) = super::super::table_store::get_with_fill(0x7c00_1000).expect("stored 12-tex entry");
+    assert_eq!(loaded.tex.len(), 12);
+    assert!(!loaded.tex.spilled(), "loaded 12-tex entry must remain inline");
+
+    // Simulate a content-miss update: clearing and refilling stays inline with zero spill.
+    let mut reused = loaded.tex;
+    USED.with(|u| {
+        let mut u = u.borrow_mut();
+        u.clear();
+        u.extend_from_slice(&tex_of(12));
+    });
+    let updated = used_textures(None, Some(reused));
+    assert_eq!(updated.len(), 12);
+    assert!(!updated.spilled(), "updated 12-tex entry must stay inline");
+
+    // A >16-texture spilled buffer passed back through `reuse` keeps its exact allocation pointer.
+    let spilled = tex_of(20);
+    assert!(spilled.spilled(), "20 textures spill past inline capacity 16");
+    let old_ptr = spilled.as_ptr();
+    USED.with(|u| {
+        let mut u = u.borrow_mut();
+        u.clear();
+        u.extend_from_slice(&tex_of(18));
+    });
+    reused = used_textures(None, Some(spilled));
+    assert_eq!(reused.len(), 18);
+    assert_eq!(reused.as_ptr(), old_ptr, "spilled buffer must be reused in place without reallocating");
+}
+
+#[test]
+fn sharded_counters_remain_exact_across_threads() {
+    let _serial = crate::test_serial::lock();
+    let t = Tables::new(4, 4);
+    for k in 0..4 {
+        ensure(t.table(k));
+    }
+    let addrs: [u64; 4] = std::array::from_fn(|k| t.table(k));
+    let before = counts();
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                for _ in 0..25 {
+                    for &addr in &addrs {
+                        ensure(addr);
+                    }
+                }
+            });
+        }
+    });
+    let d = delta(before, counts());
+    assert_eq!(d[0], 4 * 25 * 4, "all concurrent lookups hit and summed exactly");
+    assert_eq!((d[1], d[2], d[3]), (0, 0, 0));
 }

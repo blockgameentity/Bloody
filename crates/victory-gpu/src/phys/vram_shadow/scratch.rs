@@ -38,11 +38,12 @@
 //! reads those edge bytes through the shadow in the tick before they are adopted sees the previous frame's mask (the first ~29 and last ~10
 //! clusters of the grid, one tick at most).
 
-use std::collections::HashSet;
+use std::cell::RefCell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 use parking_lot::RwLock;
+use rustc_hash::FxHashSet;
 
 use crate::phys::note_repeat::Repeat;
 
@@ -95,13 +96,36 @@ pub(super) fn limits_with(scratch: bool, cap: u64, runs: usize, scratch_limits: 
     if scratch { (cap.max(scratch_limits.0), runs.max(scratch_limits.1)) } else { (cap, runs) }
 }
 
-static MARKS: RwLock<Option<HashSet<(u64, u64)>>> = RwLock::new(None);
+static MARKS: RwLock<Option<FxHashSet<(u64, u64)>>> = RwLock::new(None);
 static C_MARKED: AtomicU64 = AtomicU64::new(0);
 static C_SHADOWS: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    /// Per-thread snapshot of `MARKS` (`(C_MARKED gen, marks)`): `MARKS` is append-only and capped at `MARKS_MAX`.
+    static LOCAL_MARKS: RefCell<(u64, FxHashSet<(u64, u64)>)> = RefCell::new((0, FxHashSet::default()));
+}
+
+/// Runs `f` with this thread's up-to-date snapshot of `MARKS` without touching the global `RwLock` once synced.
+fn with_marks<R>(mark_gen: u64, f: impl FnOnce(&FxHashSet<(u64, u64)>) -> R) -> R {
+    LOCAL_MARKS.with(|lm| {
+        let mut lm = lm.borrow_mut();
+        if lm.0 != mark_gen {
+            let g = MARKS.read();
+            let new_gen = C_MARKED.load(Acquire);
+            lm.1.clear();
+            if let Some(m) = g.as_ref() {
+                lm.1.extend(m.iter().copied());
+            }
+            lm.0 = new_gen;
+        }
+        f(&lm.1)
+    })
+}
+
 /// Whether `(start, len)` was marked as a scratch range.
 pub(crate) fn is_marked(start: u64, len: u64) -> bool {
-    MARKS.read().as_ref().is_some_and(|m| m.contains(&(start, len)))
+    let mark_gen = C_MARKED.load(Acquire);
+    mark_gen != 0 && with_marks(mark_gen, |m| m.contains(&(start, len)))
 }
 
 /// Whether a shadow made now over `(start, len)` is scratch (counted once per shadow).
@@ -115,11 +139,11 @@ pub(super) fn claim(start: u64, len: u64) -> bool {
 
 pub(super) fn mark(start: u64, len: u64) -> bool {
     let mut g = MARKS.write();
-    let m = g.get_or_insert_with(HashSet::new);
+    let m = g.get_or_insert_with(FxHashSet::default);
     if m.len() >= MARKS_MAX || !m.insert((start, len)) {
         return false;
     }
-    C_MARKED.fetch_add(1, Relaxed);
+    C_MARKED.fetch_add(1, Release);
     true
 }
 
@@ -136,17 +160,47 @@ thread_local! {
 
 /// A dispatch of `list` writes `ranges`: when its program is a scratch writer, every shadow-sized range of it is marked.
 pub(crate) fn note(list: usize, ranges: &[(u64, u64)]) {
-    if !enabled() {
+    if ranges.is_empty() || !enabled() {
         return;
     }
-    let (lo, hi) = (super::min_bytes(), super::max_bytes());
+    let cfg = super::range_cfg();
+    note_with(list, ranges, cfg.min_bytes, cfg.max_bytes);
+}
+
+/// [`note`] with caller-loaded `enabled` check and `(lo, hi)` bounds.
+pub(super) fn note_with(list: usize, ranges: &[(u64, u64)], lo: u64, hi: u64) {
+    if ranges.is_empty() || !enabled() {
+        return;
+    }
+    let filter = kernels();
+    if filter.is_empty() {
+        return;
+    }
+    let mark_gen = C_MARKED.load(Acquire);
     let mut todo = [(0u64, 0u64); 8];
     let mut n = 0;
-    for &(start, len) in ranges {
-        if n < todo.len() && start >= 0x10000 && (lo..=hi).contains(&len) && !is_marked(start, len) {
-            todo[n] = (start, len);
-            n += 1;
+    if mark_gen == 0 {
+        for &(start, len) in ranges {
+            if start >= 0x10000 && len >= lo && len <= hi {
+                todo[n] = (start, len);
+                n += 1;
+                if n == todo.len() {
+                    break;
+                }
+            }
         }
+    } else if ranges.iter().any(|&(start, len)| start >= 0x10000 && len >= lo && len <= hi) {
+        with_marks(mark_gen, |m| {
+            for &(start, len) in ranges {
+                if start >= 0x10000 && len >= lo && len <= hi && !m.contains(&(start, len)) {
+                    todo[n] = (start, len);
+                    n += 1;
+                    if n == todo.len() {
+                        break;
+                    }
+                }
+            }
+        });
     }
     if n == 0 {
         return;
@@ -157,7 +211,7 @@ pub(crate) fn note(list: usize, ranges: &[(u64, u64)]) {
     if OTHER.with(|r| r.seen(key, epoch)) {
         return;
     }
-    if crate::indirect_audit::matching_compute(list, kernels(), false).is_none() {
+    if crate::indirect_audit::matching_compute(list, filter, false).is_none() {
         OTHER.with(|r| r.remember(key, epoch));
         return;
     }
@@ -239,6 +293,26 @@ mod tests_note {
         let (big, tiny) = (0x7e10_0000_0000u64, 0x7e10_1000_0000u64);
         note(list, &[(tiny, 4096), (big, 1 << 40), (0x8000, 5_990_400)]);
         assert!(!is_marked(tiny, 4096) && !is_marked(big, 1 << 40) && !is_marked(0x8000, 5_990_400));
+    }
+
+    #[test]
+    fn cross_thread_marks_become_visible_via_local_cache() {
+        let base = 0x7e20_0000_0000u64;
+        assert!(!is_marked(base, 1 << 20));
+        // Mark from another thread and verify our already-initialized LOCAL_MARKS picks it up.
+        let (target, inserted) = std::thread::spawn(move || {
+            if mark(base, 1 << 20) {
+                ((base, 1 << 20), true)
+            } else {
+                // Another test already filled MARKS to MARKS_MAX: verify sync against an existing entry.
+                let existing = *MARKS.read().as_ref().unwrap().iter().next().unwrap();
+                (existing, false)
+            }
+        })
+        .join()
+        .unwrap();
+        assert!(is_marked(target.0, target.1), "inserted={inserted}");
+        assert!(!is_marked(base + 4096, 1 << 20));
     }
 }
 

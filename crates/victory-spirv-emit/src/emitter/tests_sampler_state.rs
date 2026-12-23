@@ -202,3 +202,55 @@ fn a_point_sharp_samples_the_texel_centre_under_the_stand_in() {
     unsafe { std::env::set_var("VICTORY_POINT_SNAP", "0") };
     assert!(!ops(&translate(&lz, Some(point)).spirv).contains(&(Op::ImageQuerySizeLod as u32)));
 }
+
+#[test]
+fn hw_pcf_drops_gather_fallback_under_sampler_state() {
+    // SAFETY: this test owns its process (nextest).
+    unsafe {
+        std::env::set_var("VICTORY_SAMPLER_STATE", "1");
+        std::env::set_var("VICTORY_HW_PCF", "1");
+    }
+    let c_lz = mimg_dim(1, 0x2f, 10, 0, 0x1, false, false);
+    let sharp_c = [0x92 | 3 << 12, 0x00c0_0000, 0x1450_0000, 0];
+    let o = ops(&translate(&c_lz, Some(sharp_c)).spirv);
+    assert!(o.contains(&(Op::ImageSampleDrefExplicitLod as u32)), "depth arm uses hardware dref");
+    assert!(!o.contains(&(Op::ImageGather as u32)), "non-depth fallback drops software gather PCF");
+    assert!(!o.contains(&(Op::ImageQuerySizeLod as u32)), "no PCF size query left");
+    assert!(o.contains(&(Op::ImageSampleExplicitLod as u32)), "non-depth fallback uses plain sample + compare");
+}
+
+#[test]
+fn skip_own_bypasses_point_snap_under_sampler_state() {
+    // SAFETY: this test owns its process (nextest).
+    unsafe {
+        std::env::set_var("VICTORY_SAMPLER_STATE", "1");
+        std::env::set_var("VICTORY_POINT_SNAP_SKIP_OWN", "1");
+    }
+    let lz = mimg_dim(1, 0x27, 10, 0, 0xF, false, false);
+    let point = [0x92, 0x00c0_0000, 0x1400_0000, 0];
+    let o = ops(&translate(&lz, Some(point)).spirv);
+    assert!(o.contains(&(Op::ImageSampleExplicitLod as u32)));
+    assert!(!o.contains(&(Op::ImageQuerySizeLod as u32)), "skip-own bypasses snapping");
+    assert!(!o.contains(&(Op::ImageQueryLevels as u32)));
+}
+
+#[test]
+fn image_query_cse_skips_levels_for_lz_and_cse_repeats() {
+    // SAFETY: this test owns its process (nextest).
+    unsafe {
+        std::env::remove_var("VICTORY_SAMPLER_STATE");
+        std::env::remove_var("VICTORY_POINT_SNAP_SKIP_OWN");
+        std::env::set_var("VICTORY_IMAGE_QUERY_CSE", "1");
+    }
+    let mut body = mimg_dim(1, 0x27, 10, 0, 0xF, false, false).to_vec();
+    body.extend(mimg_dim(1, 0x27, 10, 0, 0xF, false, false));
+    let point = [0x92, 0x00c0_0000, 0x1400_0000, 0];
+    let t = translate(&body, Some(point));
+    let o = ops(&t.spirv);
+    assert!(!o.contains(&(Op::ImageQueryLevels as u32)), "image_sample_lz skips OpImageQueryLevels");
+    // Two alias arms (2DArray + 2D) each query once across BOTH repeated samples.
+    let size_queries = o.iter().filter(|&&op| op == Op::ImageQuerySizeLod as u32).count();
+    assert!(size_queries <= 2, "expected <= 2 OpImageQuerySizeLod (one per alias arm), got {size_queries}");
+    let fdivs = o.iter().filter(|&&op| op == Op::FDiv as u32).count();
+    assert!(fdivs <= 4, "expected <= 4 OpFDiv (2 axes x 2 alias arms), got {fdivs}");
+}

@@ -7,51 +7,79 @@
 //! shapes it met answers a repeat with one hash and one compare, no lock and no tree walk.
 
 use super::Shape;
-use std::cell::RefCell;
+use std::cell::UnsafeCell;
 
 const SLOTS: usize = 256;
 
 /// Whether the memo is used.
+#[inline]
 pub(super) fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHAPE_CACHE").is_none_or(|v| v != "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_enabled(&ON),
+    }
 }
 
-struct Memo {
-    slots: Vec<Option<(Shape, u32)>>,
+#[cold]
+fn init_enabled(on_cell: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_SHAPE_CACHE").is_none_or(|v| v != "0");
+    on_cell.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
+
+type Table = [Option<(Shape, u32)>; SLOTS];
 
 thread_local! {
-    static MEMO: RefCell<Memo> = const { RefCell::new(Memo { slots: Vec::new() }) };
+    // Only accessed inside `get` and `put`, which perform pure POD reads/writes with no callbacks
+    // or re-entrancy.
+    static MEMO: UnsafeCell<Option<Box<Table>>> = const { UnsafeCell::new(None) };
 }
 
+#[cold]
+fn alloc_table() -> Box<Table> {
+    Box::new([const { None }; SLOTS])
+}
+
+#[inline]
 fn slot_of(shape: &Shape) -> usize {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
     let mut h = u64::from(shape.0).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    for &w in shape.1.iter().chain(shape.2.iter()) {
-        h = (h ^ u64::from(w)).wrapping_mul(0x0100_0000_01b3_u64 | 1).rotate_left(23);
+    let mut i = 0;
+    while i < 14 {
+        let a = u64::from(shape.1[i]) | (u64::from(shape.1[i + 1]) << 32);
+        let b = u64::from(shape.2[i]) | (u64::from(shape.2[i + 1]) << 32);
+        h = (h ^ a).rotate_left(5).wrapping_mul(K);
+        h = (h ^ b).rotate_left(5).wrapping_mul(K);
+        i += 2;
     }
-    (h ^ h >> 29) as usize % SLOTS
+    ((h ^ (h >> 29)) as usize) & (SLOTS - 1)
 }
 
 /// The number of `shape` if this thread has met it.
+#[inline]
 pub(super) fn get(shape: &Shape) -> Option<u32> {
     MEMO.with(|m| {
-        let m = m.borrow();
-        match m.slots.get(slot_of(shape)) {
-            Some(Some((s, n))) if s == shape => Some(*n),
+        // SAFETY: thread-local, non-reentrant pure POD comparison.
+        let table = unsafe { (*m.get()).as_deref() }?;
+        let idx = slot_of(shape);
+        match &table[idx] {
+            Some((s, n)) if s == shape => Some(*n),
             _ => None,
         }
     })
 }
 
 /// Remember `shape` as number `n`.
+#[inline]
 pub(super) fn put(shape: &Shape, n: u32) {
+    let idx = slot_of(shape);
     MEMO.with(|m| {
-        let mut m = m.borrow_mut();
-        if m.slots.is_empty() {
-            m.slots.resize(SLOTS, None);
-        }
-        m.slots[slot_of(shape)] = Some((*shape, n));
+        // SAFETY: thread-local, non-reentrant write; `alloc_table` completes before mutating the slot.
+        let slot = unsafe { &mut *m.get() };
+        let table = slot.get_or_insert_with(alloc_table);
+        table[idx] = Some((*shape, n));
     });
 }
 

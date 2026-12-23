@@ -75,6 +75,23 @@ fn bench_descriptor_hooks() {
         res[4] = 0x1000;
         create_placed_uav(std::ptr::null(), &res, &desc, slot(mem, k));
     });
+    run("copy (4 ranges)", |_, mem, k| {
+        let base = (mem.as_mut_ptr() as u64 + 31) & !31;
+        let off = u64::from(k % 2000) * 32;
+        let dst = [base + off, base + off + 64, base + off + 128, base + off + 192];
+        let src = [base + 4000 * 32, base + 4001 * 32, base + 4002 * 32, base + 4003 * 32];
+        let sizes = [1u32, 1, 1, 1];
+        copy(
+            std::ptr::null(),
+            4,
+            dst.as_ptr(),
+            sizes.as_ptr(),
+            4,
+            src.as_ptr(),
+            sizes.as_ptr(),
+            VIEWS_KIND,
+        );
+    });
 }
 
 #[test]

@@ -53,9 +53,16 @@ impl TexPlan<'_> {
         let mut out = Vec::new();
         for (mip, slice) in self.levels() {
             let mut rows = vec![0u8; self.rows_bytes(mip)];
-            self.layout
-                .detile(memory, mip, slice, &mut rows, self.row(mip), self.depth_pitch(mip))
-                .map_err(|_| "detile refused a level")?;
+            crate::target::detile::detile_into(
+                self.layout,
+                memory,
+                mip,
+                slice,
+                &mut rows,
+                self.row(mip),
+                self.depth_pitch(mip),
+            )
+            .map_err(|_| "detile refused a level")?;
             out.push(((mip, slice), rows));
         }
         Ok(out)

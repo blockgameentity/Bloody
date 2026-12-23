@@ -2,23 +2,88 @@
 //! [`compute_phase`](crate::compute_phase) (`t.ch.*`). The order is the order the two call sites had: audit, device-memory ledger
 //! (direct only), taint, placement census (after the taint hook: it reuses its walk), skin alloc.
 
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
 use victory_core::ab::live::Live;
 
 use crate::compute_phase::{self as phase, Phase};
 
+/// Lazily initialized `bool` backed by a single relaxed atomic load on the hot path.
+struct CachedFlag(AtomicU8);
+
+impl CachedFlag {
+    const fn new() -> Self {
+        Self(AtomicU8::new(0))
+    }
+
+    #[inline]
+    fn get(&self, init: impl FnOnce() -> bool) -> bool {
+        match self.0.load(Relaxed) {
+            1 => false,
+            2 => true,
+            _ => self.init(init),
+        }
+    }
+
+    #[cold]
+    fn init(&self, init: impl FnOnce() -> bool) -> bool {
+        let on = init();
+        self.0.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+}
+
+static AUDIT_ACTIVE: CachedFlag = CachedFlag::new();
+static PLACEMENT_ACTIVE: CachedFlag = CachedFlag::new();
+static SKIN_ACTIVE: CachedFlag = CachedFlag::new();
+static TEX_TRACE_ACTIVE: CachedFlag = CachedFlag::new();
+
+#[inline]
+fn audit_active() -> bool {
+    AUDIT_ACTIVE.get(|| {
+        crate::frame_dump::enabled()
+            || crate::args_snap::enabled()
+            || crate::args_snap::tex_trace::active()
+    })
+}
+
+#[inline]
+fn placement_active() -> bool {
+    PLACEMENT_ACTIVE.get(crate::placement::census_enabled)
+}
+
+#[inline]
+fn skin_active() -> bool {
+    SKIN_ACTIVE.get(|| {
+        std::env::var("VICTORY_SKIN_ALLOC").is_ok_and(|v| matches!(v.trim(), "1" | "overlap"))
+    })
+}
+
+/// Whether `VICTORY_TEX_TRACE` is set (single relaxed atomic load after init).
+#[inline]
+pub(crate) fn tex_trace_active() -> bool {
+    TEX_TRACE_ACTIVE.get(crate::args_snap::tex_trace::active)
+}
+
 /// The hooks of a compute dispatch recorded on `list`; `direct` = the title's `Dispatch` (the indirect path never took the ledger).
 pub(crate) fn run(list: usize, direct: bool) {
     let _call = phase::begin();
-    crate::indirect_audit::note_compute_dispatch(list);
+    if audit_active() {
+        crate::indirect_audit::note_compute_dispatch(list);
+    }
     phase::mark(Phase::Audit);
     if direct {
         crate::devmem::on_dispatch(list, true);
         phase::mark(Phase::Devmem);
     }
     crate::taint::on_dispatch(list);
-    crate::placement::on_dispatch(list);
+    if placement_active() {
+        crate::placement::on_dispatch(list);
+    }
     phase::mark(Phase::Placement);
-    crate::skin_alloc::on_dispatch(list);
+    if skin_active() {
+        crate::skin_alloc::on_dispatch(list);
+    }
     phase::mark(Phase::Skin);
 }
 
@@ -27,9 +92,9 @@ pub(crate) struct Switch {
     var: &'static str,
     /// Its in-run A/B override (`victory_core::ab::live`).
     live: Option<Live>,
-    on: std::sync::OnceLock<bool>,
+    on: CachedFlag,
     #[cfg(test)]
-    force: std::sync::atomic::AtomicU8,
+    force: AtomicU8,
 }
 
 impl Switch {
@@ -37,9 +102,9 @@ impl Switch {
         Self {
             var,
             live,
-            on: std::sync::OnceLock::new(),
+            on: CachedFlag::new(),
             #[cfg(test)]
-            force: std::sync::atomic::AtomicU8::new(0),
+            force: AtomicU8::new(0),
         }
     }
 
@@ -50,7 +115,7 @@ impl Switch {
     #[inline]
     pub(crate) fn on(&self) -> bool {
         #[cfg(test)]
-        match self.force.load(std::sync::atomic::Ordering::Relaxed) {
+        match self.force.load(Relaxed) {
             1 => return true,
             2 => return false,
             _ => {}
@@ -58,13 +123,13 @@ impl Switch {
         if let Some(on) = self.live.and_then(victory_core::ab::live::get) {
             return on;
         }
-        *self.on.get_or_init(|| std::env::var_os(self.var).is_none_or(|v| v != "0"))
+        self.on.get(|| std::env::var_os(self.var).is_none_or(|v| v != "0"))
     }
 
     /// Tests and benches: `Some(on)` overrides the switch, `None` gives it back.
     #[cfg(test)]
     pub(crate) fn force(&self, on: Option<bool>) {
-        self.force.store(on.map_or(0, |b| 1 + u8::from(!b)), std::sync::atomic::Ordering::Relaxed);
+        self.force.store(on.map_or(0, |b| 1 + u8::from(!b)), Relaxed);
     }
 }
 

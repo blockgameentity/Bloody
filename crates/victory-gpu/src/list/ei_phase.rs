@@ -22,7 +22,7 @@
 //! per-list record). w219: `flush` 11.7 s with a tail to 84 ms and no phase named inside it; a run with these rows names it.
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 /// One call in this many is timed phase by phase.
@@ -60,15 +60,30 @@ const NAMES: [&str; PHASES] = [
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 enum Mode {
-    Off,
-    Sampled,
-    All,
+    Off = 1,
+    Sampled = 2,
+    All = 3,
 }
 
+static MODE: AtomicU8 = AtomicU8::new(0);
+
+#[cold]
+fn init_mode() -> Mode {
+    let m = parse(std::env::var("VICTORY_EI_PHASES").ok().as_deref());
+    MODE.store(m as u8, Relaxed);
+    m
+}
+
+#[inline]
 fn mode() -> Mode {
-    static M: OnceLock<Mode> = OnceLock::new();
-    *M.get_or_init(|| parse(std::env::var("VICTORY_EI_PHASES").ok().as_deref()))
+    match MODE.load(Relaxed) {
+        1 => Mode::Off,
+        2 => Mode::Sampled,
+        3 => Mode::All,
+        _ => init_mode(),
+    }
 }
 
 fn parse(v: Option<&str>) -> Mode {
@@ -181,12 +196,15 @@ impl Local {
         }
         let h = &s.hook;
         h.calls.fetch_add(self.calls.replace(0), Relaxed);
-        h.sum_ns.fetch_add(self.hook_ns.replace(0), Relaxed);
+        let hook_ns = self.hook_ns.replace(0);
+        if hook_ns != 0 {
+            h.sum_ns.fetch_add(hook_ns * weight, Relaxed);
+        }
         h.max_ns.fetch_max(self.hook_max.replace(0), Relaxed);
         for (cell, shared) in self.over.iter().zip([&h.over_1ms, &h.over_10ms, &h.over_100ms]) {
             let v = cell.replace(0);
             if v != 0 {
-                shared.fetch_add(v, Relaxed);
+                shared.fetch_add(v * weight, Relaxed);
             }
         }
     }
@@ -206,71 +224,109 @@ impl Local {
 
 thread_local! {
     static LOCAL: Local = const { Local::new() };
+    #[cfg(test)]
+    static CLOCK_READS: Cell<u64> = const { Cell::new(0) };
+}
+
+#[inline]
+fn now() -> Instant {
+    #[cfg(test)]
+    CLOCK_READS.with(|c| c.set(c.get() + 1));
+    Instant::now()
+}
+
+#[derive(Clone, Copy)]
+enum CallState {
+    Off,
+    Unsampled,
+    Sampled(Instant),
 }
 
 /// The whole hook call, timed until the guard drops.
 pub(crate) struct Call {
-    began: Option<Instant>,
+    state: CallState,
 }
 
 /// Starts timing one hook call (nothing at all under `VICTORY_EI_PHASES=0`).
+/// Under `Sampled`, only one call in [`SAMPLE`] reads the clock; unsampled calls still count in `calls`.
 #[inline]
 pub(crate) fn begin() -> Call {
     let mode = mode();
     if mode == Mode::Off {
-        return Call { began: None };
+        return Call { state: CallState::Off };
     }
-    let now = Instant::now();
-    LOCAL.with(|l| {
+    let state = LOCAL.with(|l| {
         let n = l.n.get().wrapping_add(1);
         l.n.set(n);
         let sampled = mode == Mode::All || n % SAMPLE == 0;
         l.sampled.set(sampled);
-        l.last.set(sampled.then_some(now));
+        if sampled {
+            let t = now();
+            l.last.set(Some(t));
+            CallState::Sampled(t)
+        } else {
+            l.last.set(None);
+            CallState::Unsampled
+        }
     });
-    Call { began: Some(now) }
+    Call { state }
 }
 
 /// Charges the time since the previous mark (or the start of the call) to `phase`, on a sampled call.
 #[inline]
 pub(crate) fn mark(phase: Phase) {
+    if mode() == Mode::Off {
+        return;
+    }
     let _ = LOCAL.try_with(|l| {
         if !l.sampled.get() {
             return;
         }
-        let now = Instant::now();
-        if let Some(prev) = l.last.replace(Some(now)) {
-            l.charge(phase, now.saturating_duration_since(prev).as_nanos() as u64);
+        let t = now();
+        if let Some(prev) = l.last.replace(Some(t)) {
+            l.charge(phase, t.saturating_duration_since(prev).as_nanos() as u64);
         }
     });
 }
 
 impl Drop for Call {
     fn drop(&mut self) {
-        let Some(began) = self.began else { return };
-        let end = Instant::now();
-        let ns = end.saturating_duration_since(began).as_nanos() as u64;
-        let _ = LOCAL.try_with(|l| {
-            if l.sampled.get()
-                && let Some(prev) = l.last.replace(None)
-            {
-                l.charge(Phase::After, end.saturating_duration_since(prev).as_nanos() as u64);
+        match self.state {
+            CallState::Off => {}
+            CallState::Unsampled => {
+                let _ = LOCAL.try_with(|l| {
+                    l.calls.set(l.calls.get() + 1);
+                    if l.n.get() % FLUSH_EVERY == 0 {
+                        l.flush(if mode() == Mode::All { 1 } else { u64::from(SAMPLE) });
+                    }
+                });
             }
-            l.sampled.set(false);
-            l.calls.set(l.calls.get() + 1);
-            l.hook_ns.set(l.hook_ns.get() + ns);
-            if ns > l.hook_max.get() {
-                l.hook_max.set(ns);
+            CallState::Sampled(began) => {
+                let end = now();
+                let ns = end.saturating_duration_since(began).as_nanos() as u64;
+                let _ = LOCAL.try_with(|l| {
+                    if l.sampled.get()
+                        && let Some(prev) = l.last.replace(None)
+                    {
+                        l.charge(Phase::After, end.saturating_duration_since(prev).as_nanos() as u64);
+                    }
+                    l.sampled.set(false);
+                    l.calls.set(l.calls.get() + 1);
+                    l.hook_ns.set(l.hook_ns.get() + ns);
+                    if ns > l.hook_max.get() {
+                        l.hook_max.set(ns);
+                    }
+                    for (cell, floor) in l.over.iter().zip([1_000_000u64, 10_000_000, 100_000_000]) {
+                        if ns >= floor {
+                            cell.set(cell.get() + 1);
+                        }
+                    }
+                    if l.n.get() % FLUSH_EVERY == 0 {
+                        l.flush(if mode() == Mode::All { 1 } else { u64::from(SAMPLE) });
+                    }
+                });
             }
-            for (cell, floor) in l.over.iter().zip([1_000_000u64, 10_000_000, 100_000_000]) {
-                if ns >= floor {
-                    cell.set(cell.get() + 1);
-                }
-            }
-            if l.n.get() % FLUSH_EVERY == 0 {
-                l.flush(if mode() == Mode::All { 1 } else { u64::from(SAMPLE) });
-            }
-        });
+        }
     }
 }
 

@@ -92,8 +92,8 @@ pub use compute::{
 pub use indirect::{MultiDraw, MultiDrawIndexed};
 pub use owned::{Ring, RingQueue};
 #[cfg(test)]
-pub(crate) use record::next_bind_state;
-pub use record::{Barrier, CommandBuffer, Pool, d3d12_access_to_vk, d3d12_sync_to_stage, enhanced_memory_barrier, whole};
+pub(crate) use record::{enhanced_memory_barrier_with, next_bind_state};
+pub use record::{Barrier, CommandBuffer, Pool, d3d12_access_to_vk, d3d12_sync_to_stage, drop_r2r_enabled, enhanced_memory_barrier, whole};
 pub use render::{attachment, render_area};
 pub use transfer::{buffer_image_copy, whole_image};
 

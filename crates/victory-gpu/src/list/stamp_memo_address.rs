@@ -11,6 +11,16 @@ pub(super) struct Tile {
 }
 
 impl Tile {
+    #[inline]
+    pub(super) fn parts(self) -> (u64, u64) {
+        (self.generation, self.mirrors)
+    }
+
+    #[inline]
+    pub(super) fn from_parts(generation: u64, mirrors: u64) -> Self {
+        Self { generation, mirrors }
+    }
+
     #[cfg(test)]
     pub(super) fn for_test() -> Self {
         Self { generation: 42, mirrors: 3 }
@@ -79,13 +89,17 @@ pub(super) fn settle(s: usize, w: usize, m: &Memo, g: u64, dev: u64, size: u32, 
         && crate::resource::covered_device_address(m.target, u64::from(size.max(1))) == Some(dev))));
     let mut now = moved(m, dev, size, if fixed { g } else { u64::MAX });
     now.tile = proof;
-    MEMO.with(|t| {
-        if let Some(t) = t.borrow_mut().as_mut()
-            && t[s][w].words == m.words
-        {
-            t[s][w] = now;
-        }
-    });
+    if super::blood::enabled() {
+        super::blood::update_at(w, &now);
+    } else {
+        MEMO.with(|t| {
+            if let Some(t) = t.borrow_mut().as_mut()
+                && t[s][w].words == m.words
+            {
+                t[s][w] = now;
+            }
+        });
+    }
     if was_fixed && !same && shared::enabled() {
         shared::put(&now);
     }
@@ -110,13 +124,17 @@ pub(super) fn revalidate(s: usize, w: usize, m: &Memo) -> bool {
     if now.mirrors != old.mirrors || vram_tiles::device_address_for(m.target, u64::from(full)) != Some(m.dev) || !now.current() {
         return false;
     }
-    MEMO.with(|t| {
-        if let Some(t) = t.borrow_mut().as_mut()
-            && t[s][w].words == m.words
-        {
-            t[s][w].tile = Some(now);
-        }
-    });
+    if super::blood::enabled() {
+        super::blood::update_tile(w, m.words, now);
+    } else {
+        MEMO.with(|t| {
+            if let Some(t) = t.borrow_mut().as_mut()
+                && t[s][w].words == m.words
+            {
+                t[s][w].tile = Some(now);
+            }
+        });
+    }
     count(C::TileRevalidated);
     true
 }
@@ -147,7 +165,13 @@ mod tests {
         let m = Memo { target: base, words: [3, 5], size: 64, ..EMPTY };
         super::super::l1_put(0, m);
         let tile = Tile { generation: vram_tiles::generation(), mirrors: crate::resource::tables_generation().0 };
-        let cached = || MEMO.with(|t| t.borrow().as_ref().unwrap()[0][0]);
+        let cached = || {
+            if super::super::blood::enabled() {
+                super::super::blood::lookup(m.words).unwrap().1
+            } else {
+                MEMO.with(|t| t.borrow().as_ref().unwrap()[0][0])
+            }
+        };
         for (addr, len) in [(dev, 32), (dev + 1, 64), (0, 64), (base, 64)] {
             settle(0, 0, &m, 12, addr, len, Some(tile));
             assert_eq!(cached().gens, u64::MAX);

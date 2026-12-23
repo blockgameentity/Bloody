@@ -12,14 +12,21 @@
 //! - the span map counts it for device reach (`device_room`, `device_address`) but not as a tile
 //!   (`owns_*`, `prot_none_spans`): the CPU path never treats it as protected.
 
-use super::{PageKey, TileMap, TileRegistry, push_span};
+use std::sync::Arc;
+
+use super::{PageKey, TileMap, TileRegistry, empty_spans, push_span};
 use crate::GRANULE;
 
 impl TileMap {
     /// This map with `host_spans` (sorted, merged, disjoint from `spans`) joining its device reach.
     pub fn with_host(mut self, host_spans: Vec<(u64, u64)>) -> Self {
-        self.reach_spans = if host_spans.is_empty() { Vec::new() } else { union(&self.spans, &host_spans) };
-        self.host_spans = host_spans;
+        if host_spans.is_empty() {
+            self.reach_spans = empty_spans();
+            self.host_spans = empty_spans();
+        } else {
+            self.reach_spans = union_arc(&self.spans, &host_spans);
+            self.host_spans = Arc::new(host_spans);
+        }
         self
     }
 
@@ -28,6 +35,10 @@ impl TileMap {
         let i = self.host_spans.partition_point(|&(_, hi)| hi <= va);
         self.host_spans.get(i).is_some_and(|&(lo, _)| lo <= va)
     }
+}
+
+pub(super) fn union_arc(a: &[(u64, u64)], b: &[(u64, u64)]) -> Arc<Vec<(u64, u64)>> {
+    Arc::new(union(a, b))
 }
 
 /// Merged union of two sorted, merged interval lists.

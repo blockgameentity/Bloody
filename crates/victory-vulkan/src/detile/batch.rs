@@ -20,11 +20,12 @@
 //! the GPU passed the batch, the queue is only touched under `queue_access`.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use ash::vk;
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 
 use super::combine::{Combiner, Submitter};
 use super::gens::{Alloc, Gens, Graveyard};
@@ -44,8 +45,17 @@ const MAX_BATCH_SETS: u32 = 1024;
 
 /// `VICTORY_DETILE_BATCH=0` turns the batched path off (default on).
 pub(super) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| enabled_with(std::env::var("VICTORY_DETILE_BATCH").ok().as_deref()))
+    // 0 = uninitialized, 1 = disabled, 2 = enabled.
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let on = enabled_with(std::env::var("VICTORY_DETILE_BATCH").ok().as_deref());
+            ON.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
 }
 
 pub(super) fn enabled_with(val: Option<&str>) -> bool {
@@ -53,6 +63,7 @@ pub(super) fn enabled_with(val: Option<&str>) -> bool {
 }
 
 static GRAVE: Mutex<Graveyard<Orphan>> = Mutex::new(Graveyard::new());
+static GRAVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static WAITED_US: AtomicU64 = AtomicU64::new(0);
 static TOTAL_BATCHES: AtomicU64 = AtomicU64::new(0);
 static TOTAL_TEXTURES: AtomicU64 = AtomicU64::new(0);
@@ -122,6 +133,7 @@ struct PendingCb {
 struct BatchBuf {
     depth: u32,
     pending_sets: u32,
+    pending_pages: u32,
     items: Vec<PendingCb>,
 }
 
@@ -175,12 +187,13 @@ impl Drop for ThreadCtx {
             _used: std::mem::take(&mut self.used),
         };
         GRAVE.lock().bury(value, orphan);
+        GRAVE_COUNT.fetch_add(1, Relaxed);
     }
 }
 
 thread_local! {
     static CTX: RefCell<Option<ThreadCtx>> = const { RefCell::new(None) };
-    static BATCH: RefCell<BatchBuf> = const { RefCell::new(BatchBuf { depth: 0, pending_sets: 0, items: Vec::new() }) };
+    static BATCH: RefCell<BatchBuf> = const { RefCell::new(BatchBuf { depth: 0, pending_sets: 0, pending_pages: 0, items: Vec::new() }) };
 }
 
 pub fn begin_batch() {
@@ -210,6 +223,7 @@ pub fn abort_batch() {
         b.depth = b.depth.saturating_sub(1);
         if b.depth == 0 && !b.items.is_empty() {
             b.pending_sets = 0;
+            b.pending_pages = 0;
             (true, std::mem::take(&mut b.items))
         } else {
             (false, Vec::new())
@@ -224,6 +238,7 @@ pub fn flush_batch(device: &Device) -> Result<(), String> {
     let items = BATCH.with(|b| {
         let mut b = b.borrow_mut();
         b.pending_sets = 0;
+        b.pending_pages = 0;
         std::mem::take(&mut b.items)
     });
     if items.is_empty() {
@@ -231,7 +246,7 @@ pub fn flush_batch(device: &Device) -> Result<(), String> {
     }
     let tl_handle = items[0].timeline.handle();
     let combiner = Arc::clone(&items[0].combiner);
-    let cbs: Vec<vk::CommandBuffer> = items.iter().map(|i| i.cb).collect();
+    let cbs: SmallVec<[vk::CommandBuffer; MAX_BATCH_CBS]> = items.iter().map(|i| i.cb).collect();
     let submitter = QueueSubmitter {
         device,
         timeline: tl_handle,
@@ -248,32 +263,40 @@ pub fn flush_batch(device: &Device) -> Result<(), String> {
     }
 }
 
+fn release_item(ctx_slot: &mut Option<ThreadCtx>, item: PendingCb, submitted_value: Option<u64>) {
+    if let Some(value) = submitted_value {
+        crate::target_layout::set(
+            item.image_handle,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        );
+        page::seal_slot(item.page_slot, value);
+        if let Some(ctx) = ctx_slot.as_mut().filter(|x| x.device_raw == item.device_raw) {
+            ctx.gens.stamp(item.idx, item.n_sets, value);
+            ctx.used.push(Used {
+                value,
+                cb: item.cb,
+                _views: item.views,
+                _keep_alive: item.keep_alive,
+            });
+        }
+    } else {
+        page::seal_slot(item.page_slot, 0);
+        if let Some(ctx) = ctx_slot.as_mut().filter(|x| x.device_raw == item.device_raw) {
+            ctx.gens.abort(item.idx, item.n_sets);
+            ctx.free_cbs.push(item.cb);
+        }
+    }
+}
+
+fn release_one(item: PendingCb, submitted_value: Option<u64>) {
+    CTX.with(|c| release_item(&mut c.borrow_mut(), item, submitted_value));
+}
+
 fn release_pending(items: Vec<PendingCb>, submitted_value: Option<u64>) {
     CTX.with(|c| {
         let mut c = c.borrow_mut();
         for item in items {
-            if let Some(value) = submitted_value {
-                crate::target_layout::set(
-                    item.image_handle,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                );
-                page::seal_slot(item.page_slot, value);
-                if let Some(ctx) = c.as_mut().filter(|x| x.device_raw == item.device_raw) {
-                    ctx.gens.stamp(item.idx, item.n_sets, value);
-                    ctx.used.push(Used {
-                        value,
-                        cb: item.cb,
-                        _views: item.views,
-                        _keep_alive: item.keep_alive,
-                    });
-                }
-            } else {
-                page::seal_slot(item.page_slot, 0);
-                if let Some(ctx) = c.as_mut().filter(|x| x.device_raw == item.device_raw) {
-                    ctx.gens.abort(item.idx, item.n_sets);
-                    ctx.free_cbs.push(item.cb);
-                }
-            }
+            release_item(&mut c, item, submitted_value);
         }
     });
 }
@@ -332,9 +355,13 @@ impl ThreadCtx {
 
     /// Reserves `n` descriptor sets in one pool; waits on the timeline (only
     /// this thread) when all its pools are busy.
-    fn reserve_sets(&mut self, n: u32, timeline: &Timeline) -> Result<usize, String> {
+    fn reserve_sets_with(
+        &mut self,
+        n: u32,
+        mut done: u64,
+        timeline: &Timeline,
+    ) -> Result<usize, String> {
         loop {
-            let done = timeline.value().unwrap_or(0);
             match self.gens.alloc(n, done) {
                 Alloc::Use { idx, resets } => {
                     for r in resets {
@@ -381,6 +408,7 @@ impl ThreadCtx {
                     return Err("P5(b) detile batch: too many mips for one descriptor pool".to_owned());
                 }
             }
+            done = timeline.value().unwrap_or(0);
         }
     }
 }
@@ -410,8 +438,7 @@ pub(super) fn run(
             && (b.items.len() >= MAX_BATCH_CBS
                 || b.pending_sets + n > MAX_BATCH_SETS
                 || b.items[0].device_raw != st.device_raw
-                || (!page_bdas.is_empty()
-                    && b.items.iter().filter(|i| i.page_slot.is_some()).count() >= 8))
+                || (!page_bdas.is_empty() && b.pending_pages >= 8))
     });
     if need_flush {
         flush_batch(device)?;
@@ -442,6 +469,7 @@ pub(super) fn run(
             return Err(e);
         }
     };
+    let has_page = page_slot.is_some();
     let pending = PendingCb {
         device_raw: st.device_raw,
         timeline: Arc::clone(&st.timeline),
@@ -454,25 +482,32 @@ pub(super) fn run(
         page_slot,
         image_handle: image.handle(),
     };
-    if in_batch() {
-        BATCH.with(|b| {
-            let mut b = b.borrow_mut();
+    let Some(pending) = BATCH.with(|b| {
+        let mut b = b.borrow_mut();
+        if b.depth > 0 {
             b.pending_sets += n;
+            if has_page {
+                b.pending_pages += 1;
+            }
             b.items.push(pending);
-        });
+            None
+        } else {
+            Some(pending)
+        }
+    }) else {
         return Ok(());
-    }
+    };
     let submitter = QueueSubmitter {
         device,
         timeline: st.timeline.handle(),
     };
     match st.combiner.submit(&submitter, cb) {
         Ok(value) => {
-            release_pending(vec![pending], Some(value));
+            release_one(pending, Some(value));
             Ok(())
         }
         Err(e) => {
-            release_pending(vec![pending], None);
+            release_one(pending, None);
             Err(e)
         }
     }
@@ -490,15 +525,20 @@ fn record_one(
     page_table_bda: Option<u64>,
     in_place: bool,
 ) -> Result<(usize, vk::CommandBuffer, Vec<ImageView>), String> {
-    if !GRAVE.lock().is_empty() {
-        let reaped = GRAVE
-            .lock()
-            .reap_if(|v, o| o.timeline.value().unwrap_or(0) >= v);
+    if GRAVE_COUNT.load(Relaxed) != 0 {
+        let reaped = {
+            let mut g = GRAVE.lock();
+            g.reap_if(|v, o| o.timeline.value().unwrap_or(0) >= v)
+        };
+        if !reaped.is_empty() {
+            GRAVE_COUNT.fetch_sub(reaped.len(), Relaxed);
+        }
         drop(reaped);
     }
-    ctx.reclaim(st.timeline.value().unwrap_or(0));
+    let done = st.timeline.value().unwrap_or(0);
+    ctx.reclaim(done);
     let n = dispatches.len() as u32;
-    let idx = ctx.reserve_sets(n, &st.timeline)?;
+    let idx = ctx.reserve_sets_with(n, done, &st.timeline)?;
     let cb = match ctx.acquire_cb() {
         Ok(cb) => cb,
         Err(e) => {
@@ -506,26 +546,17 @@ fn record_one(
             return Err(e);
         }
     };
-    let pool = ctx.gens.pool(idx);
-    let layouts = [st.set_layout];
-    let dev = ctx.dev.clone();
-    let mut alloc_set = || -> Result<vk::DescriptorSet, String> {
-        let info = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(pool)
-            .set_layouts(&layouts);
-        // SAFETY: the pool is this thread's and `Gens` reserved room for `n`.
-        unsafe { dev.allocate_descriptor_sets(&info) }
-            .map(|v| v[0])
-            .map_err(|e| format!("vkAllocateDescriptorSets (detile batch): {e}"))
+    let (dev, pool, set_layout) = (&ctx.dev, ctx.gens.pool(idx), st.set_layout);
+    let mut alloc_sets = |count: usize, out: &mut SmallVec<[vk::DescriptorSet; 16]>| {
+        record::alloc_sets_from_pool(dev, pool, set_layout, count, out, "detile batch")
     };
     let rctx = Ctx {
-        dev: &ctx.dev,
+        dev,
         pipe_layout: st.pipe_layout,
         pipe,
         in_place,
     };
     let mut views = Vec::with_capacity(dispatches.len());
-    let mut sets = Vec::with_capacity(dispatches.len());
     let rec = record::record(
         &rctx,
         device,
@@ -534,9 +565,9 @@ fn record_one(
         view_format,
         dispatches,
         page_table_bda,
-        &mut alloc_set,
+        &mut alloc_sets,
         &mut views,
-        &mut sets,
+        None,
     );
     if let Err(e) = rec {
         ctx.gens.abort(idx, n);

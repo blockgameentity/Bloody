@@ -18,7 +18,7 @@ pub(super) fn ensure_budget_for(want: usize, pool: &victory_vulkan::sparse_windo
     let room = pool.available_tiles(tiles_budget(), pressure);
     if room < want {
         // Do not repeatedly evict a batch for the same outstanding leases.
-        let retiring = pool.stats().1.saturating_sub(REG.lock().len());
+        let retiring = pool.stats().1.saturating_sub(REG.lock_for(super::remap_fast::Inflight::None).len());
         if retiring < want - room {
             evict_coldest(want - room - retiring);
         }
@@ -30,7 +30,7 @@ pub(super) fn ensure_budget_for(want: usize, pool: &victory_vulkan::sparse_windo
 pub(super) fn evict_coldest(count: usize) {
     let Some(pool) = POOL.get().cloned() else { return };
     let fast = fast::fast_enabled();
-    let mut reg = REG.lock();
+    let mut reg = REG.lock_for(super::remap_fast::Inflight::None);
     // Only discard clean host-backed copies. Pool tiles can hold unique GPU
     // writes even after a snapshot or removal of every alias.
     let keys = reg.coldest_n(count, &|t| t.ready.is_ready() && !t.gpu_writable.load(SeqCst));
@@ -98,7 +98,7 @@ pub(super) fn first_uncovered_reason(start: u64, len: u64) -> (&'static str, u64
     let lo = start & !(GRANULE - 1);
     let hi = start.saturating_add(len).saturating_add(GRANULE - 1) & !(GRANULE - 1);
     let now = crate::frame::current();
-    let reg = REG.lock();
+    let reg = REG.lock_for(super::remap_fast::Inflight::None);
     let mut va = lo;
     while va < hi {
         if reg.owner(va).is_some() { va += GRANULE; continue; }

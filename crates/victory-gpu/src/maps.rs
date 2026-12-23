@@ -40,6 +40,17 @@ pub fn set_title_memory_readable(probe: fn(u64) -> Probe) {
     let _ = PROBE.set(probe);
 }
 
+/// Registers snapshot providers for the Blood Eytzinger `readable_end` path
+/// (`VICTORY_BLOOD_RANGE_SCAN=1`).
+pub fn set_title_memory_readable_snapshots(
+    maps_gen: fn() -> u64,
+    maps_snap: fn() -> (u64, Vec<(u64, u64)>),
+    holes_gen: fn() -> u64,
+    holes_snap: fn() -> (u64, Vec<(u64, u64)>),
+) {
+    crate::resource::range_blood::set_readable_snapshot_providers(maps_gen, maps_snap, holes_gen, holes_snap);
+}
+
 /// Questions answered by the probe, by the file, and (in `check` mode) the
 /// probe against the file: it saw less readable memory (harmless: a texture
 /// is made on a later bind), more (a bug: a host read there would fault),
@@ -124,10 +135,22 @@ pub(crate) fn readable_end(address: u64) -> Option<u64> {
     crate::phys::vram::readable_cap(address, readable_end_raw(address))
 }
 
+/// Generations `(maps_gen, holes_gen)` when `readable_end_raw` is purely governed by them.
+#[inline]
+pub(crate) fn readable_gens() -> Option<(u64, u64)> {
+    if mode() != Mode::On {
+        return None;
+    }
+    crate::resource::range_blood::readable_gens()
+}
+
 fn readable_end_raw(address: u64) -> Option<u64> {
-    let probe = match (mode(), PROBE.get()) {
-        (Mode::Off, _) | (_, None) => Probe::Unknown,
-        (_, Some(ask)) => ask(address),
+    let probe = match mode() {
+        Mode::Off => Probe::Unknown,
+        _ => match crate::resource::range_blood::probe_readable(address) {
+            Some(p) => p,
+            None => PROBE.get().map_or(Probe::Unknown, |ask| ask(address)),
+        },
     };
     if probe == Probe::Unknown {
         return file_end(address);

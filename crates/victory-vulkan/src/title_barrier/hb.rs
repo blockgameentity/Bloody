@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use ash::vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
 
 use crate::command::Barrier;
-use crate::frame_graph::stages::{expand_access, expand_stages};
+use crate::frame_graph::stages::{expand_access, expand_stages, logically_earlier, logically_later};
 use crate::stream::Command;
 use crate::stream_opt::{WorkStages, coalesce_barriers, command_work_stages, narrow_barriers};
 
@@ -43,40 +43,6 @@ struct Dep {
     dst_access: A,
     /// `Some` for an image barrier: the image its memory scopes are limited to.
     image: Option<u64>,
-}
-
-/// The graphics stages in pipeline order; `DRAW_INDIRECT` also comes before compute.
-const ORDER: [S; 8] = [
-    S::DRAW_INDIRECT,
-    S::INDEX_INPUT,
-    S::VERTEX_ATTRIBUTE_INPUT,
-    S::VERTEX_SHADER,
-    S::EARLY_FRAGMENT_TESTS,
-    S::FRAGMENT_SHADER,
-    S::LATE_FRAGMENT_TESTS,
-    S::COLOR_ATTACHMENT_OUTPUT,
-];
-
-fn logically_earlier(stages: S) -> S {
-    let mut out = stages;
-    if let Some(last) = ORDER.iter().rposition(|&s| stages.contains(s)) {
-        ORDER[..last].iter().for_each(|&s| out |= s);
-    }
-    if stages.contains(S::COMPUTE_SHADER) {
-        out |= S::DRAW_INDIRECT;
-    }
-    out
-}
-
-fn logically_later(stages: S) -> S {
-    let mut out = stages;
-    if let Some(first) = ORDER.iter().position(|&s| stages.contains(s)) {
-        ORDER[first..].iter().for_each(|&s| out |= s);
-    }
-    if stages.contains(S::DRAW_INDIRECT) {
-        out |= S::COMPUTE_SHADER;
-    }
-    out
 }
 
 enum Item {
@@ -184,23 +150,61 @@ impl Recorder<'_> {
 
 /// `commands` as `Stream::record` issues them; `early` turns the before-the-draws rule on.
 pub fn issue(commands: &[Command], early: bool) -> Issued {
+    issue_with_opts(commands, early, |_| false, None)
+}
+
+/// `commands` as `Stream::record` issues them, with optional `early` barrier
+/// hoisting, indirect clamp batch positions (`starts_batch`), and an elision plan.
+pub fn issue_with_opts(
+    commands: &[Command],
+    early: bool,
+    starts_batch: impl Fn(usize) -> bool,
+    elide: Option<&crate::frame_graph::elide::Plan>,
+) -> Issued {
     use ash::vk::Handle;
     let mut r = Recorder { items: Vec::new(), pending: Vec::new(), commands, dirty: WorkStages::ALL, writers: HashMap::new() };
     // The open title pass's attachment, and the one to reopen with.
     let mut open_pass: Option<u64> = None;
     let mut reopen: Option<u64> = None;
     let mut skip: Vec<usize> = Vec::new();
+    let mut ran_clamp: Vec<usize> = Vec::new();
+    let filter_elide = |index: usize, barriers: &[Barrier]| -> Vec<Barrier> {
+        match elide {
+            Some(plan) => plan.filter(index, barriers),
+            None => barriers.to_vec(),
+        }
+    };
+    let run_clamp = |r: &mut Recorder<'_>| {
+        // Clamp pre-barrier (conservative ALL_COMMANDS -> COMPUTE_SHADER), clamp dispatch,
+        // and post-barrier (COMPUTE_SHADER -> DRAW_INDIRECT).
+        r.flush();
+        r.pending.push(dep(S::ALL_COMMANDS, S::COMPUTE_SHADER, A::MEMORY_WRITE, A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE, None));
+        r.flush();
+        r.pending.push(dep(S::COMPUTE_SHADER, S::DRAW_INDIRECT, A::SHADER_STORAGE_WRITE, A::INDIRECT_COMMAND_READ, None));
+        r.flush();
+    };
     for (index, command) in commands.iter().enumerate() {
         if skip.contains(&index) {
             continue;
         }
+        if starts_batch(index) && !ran_clamp.contains(&index) {
+            if let Some(image) = open_pass.take() {
+                r.close(image);
+                reopen = Some(image);
+            }
+            run_clamp(&mut r);
+        }
         match command {
             Command::Barrier(barriers) => {
+                let left = filter_elide(index, barriers);
+                if left.is_empty() {
+                    continue;
+                }
                 if let Some(image) = open_pass.take() {
                     r.close(image);
                     reopen = Some(image);
                 }
-                let narrowed = r.title(index, barriers);
+                let narrowed = r.title(index, &left);
                 r.pending.extend(narrowed.iter().map(lower_barrier));
             }
             Command::BeginTarget { color, .. } => {
@@ -209,21 +213,31 @@ pub fn issue(commands: &[Command], early: bool) -> Issued {
                 }
                 let image = color[0].0.as_raw();
                 let mut front = Vec::new();
+                let mut early_clamp = None;
                 if early {
-                    let found = super::before_draws_of(commands, index, |_| false, |_, _| true);
+                    let (found, clamp_at) = super::before_draws_with_clamp_of(commands, index, &starts_batch, |_, _| true);
                     for &at in &found {
                         let Command::Barrier(b) = &commands[at] else { unreachable!() };
-                        let narrowed = r.title(at, b);
+                        let left = filter_elide(at, b);
+                        if left.is_empty() {
+                            continue;
+                        }
+                        let narrowed = r.title(at, &left);
                         if front.is_empty() {
                             front.push(super::empty_close_order(command));
                         }
                         coalesce_barriers(&mut front, narrowed);
                     }
                     skip.extend_from_slice(&found);
+                    early_clamp = clamp_at;
                 }
                 r.open(image);
                 r.flush();
                 r.pending.extend(front.iter().map(lower_barrier));
+                if let Some(batch_at) = early_clamp {
+                    run_clamp(&mut r);
+                    ran_clamp.push(batch_at);
+                }
                 r.work(index, command);
                 open_pass = Some(image);
                 reopen = None;

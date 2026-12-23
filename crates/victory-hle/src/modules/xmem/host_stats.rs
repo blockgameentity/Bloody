@@ -68,8 +68,23 @@ fn on() -> bool {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_CALLS: [std::cell::Cell<u64>; 6] = const { [const { std::cell::Cell::new(0) }; 6] };
+}
+
+#[cfg(test)]
+pub(super) fn thread_calls(kind: Kind) -> u64 {
+    TEST_CALLS.with(|cells| cells[kind as usize].get())
+}
+
 /// Runs `f` (a call that maps `pages` pages) and counts it under `kind`.
 pub(super) fn timed<T>(kind: Kind, pages: usize, f: impl FnOnce() -> T) -> T {
+    #[cfg(test)]
+    TEST_CALLS.with(|cells| {
+        let c = &cells[kind as usize];
+        c.set(c.get() + 1);
+    });
     let _census = victory_core::mmap_census::enter_if_none(kind.op());
     if !on() {
         return f();

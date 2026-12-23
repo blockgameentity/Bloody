@@ -37,12 +37,18 @@ pub(super) fn note(list: usize, tables: &mut walk::Cache, found: Found, frame: u
         drop_fast::bump(Tally::Policy, 1);
     }
     let (how, ranges) = resolve(&r, || args_producer);
-    // A free policy skip adds notes only (the old rules' counts): the same ranges again in the same frame add nothing.
-    let use_memo = free && drop_fast::on(drop_fast::MEMO) && super::quick::enabled();
-    let repeat = use_memo && {
-        let q = super::quick_summary();
-        q.frame() == frame && drop_fast::seen(frame, q.epoch(), ranges, &r.raw_inputs)
-    };
+    // A free policy skip adds notes only (the old rules' counts): when the frame's `extra` list is already full,
+    // both range lists are empty, or the same ranges were already noted in this epoch, `add_extra` is a no-op.
+    let q = super::quick::enabled().then(super::quick_summary);
+    let full = free && q.is_some_and(|q| q.extra_full(frame));
+    let empty = free && ranges.is_empty() && r.raw_inputs.is_empty() && q.is_some_and(|q| q.frame() == frame);
+    let use_memo = free && !full && !empty && drop_fast::on(drop_fast::MEMO) && q.is_some();
+    let repeat = full
+        || empty
+        || (use_memo && {
+            let q = q.expect("checked");
+            q.frame() == frame && drop_fast::seen(frame, q.epoch(), ranges, &r.raw_inputs)
+        });
     if !repeat || found.full.is_some() {
         let mut b = book_lock();
         if let Some(d) = &found.full {

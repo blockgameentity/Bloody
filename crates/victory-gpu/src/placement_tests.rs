@@ -70,6 +70,13 @@ fn census_frames_follow_the_switches() {
     assert!(due(32, 16) && !due(33, 16));
     assert!(due(7, 1));
     assert!(!due(0, 0), "0 = off, not every frame");
+    for e in [1u64, 2, 3, 10, 16, 17, 64] {
+        let mask = if e.is_power_of_two() { e - 1 } else { u64::MAX };
+        for f in 0..100u64 {
+            let fast = if mask != u64::MAX { f & mask == 0 } else { f % e == 0 };
+            assert_eq!(fast, due(f, e), "frame {f}, every {e}");
+        }
+    }
 }
 
 #[test]

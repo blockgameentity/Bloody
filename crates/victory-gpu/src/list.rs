@@ -52,6 +52,7 @@ pub(crate) use stamp::stamp_slot_with as restamp_slot;
 pub(crate) mod table_cache;
 pub(crate) mod table_mirror;
 pub(crate) mod table_shared;
+mod table_shared_blood;
 pub(crate) mod stamp_defer;
 mod table_slots;
 mod stamp_witness;
@@ -773,11 +774,14 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
     crate::probe!("set_pipeline");
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_PIPELINE);
     crate::pipeline::bound(pipeline);
-    // A compute pipeline's facts (`pipeline::bind_facts`): the same bind without what its container fixed.
+    // A compute or graphics pipeline's facts (`pipeline::bind_facts`): the same bind without what its container fixed.
     if !victory_vulkan::mesh_probe::loop_limit_count()
-        && let Some(facts) = crate::pipeline::bind_facts::compute(pipeline)
+        && let Some(facts) = crate::pipeline::bind_facts::get(pipeline)
     {
-        compute_bind::bind(this, pipeline, facts);
+        match facts {
+            crate::pipeline::bind_facts::Facts::Compute(c) => compute_bind::bind(this, pipeline, c),
+            crate::pipeline::bind_facts::Facts::Graphics(g) => graphics_bind(this, pipeline, g),
+        }
         return;
     }
     // Counted before it is dropped: with no host there is no `vk::Pipeline`
@@ -871,7 +875,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
         }
         let writes: std::sync::Arc<[u8]> = crate::pipeline::writes_of(pipeline).into();
         victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_ALLOC);
-        crate::pipeline::draw_state::edit(this, |d| {
+        let draw = crate::pipeline::draw_state::edit_and_snapshot(this, |d| {
             d.elements = crate::pipeline::input_elements_of(pipeline);
             d.blend = crate::pipeline::blend_of(pipeline);
             d.blend_rest = crate::pipeline::blend_rest_of(pipeline);
@@ -881,65 +885,105 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
             d.quad_bits = None;
             d.int_inputs = crate::pipeline::vertex_layout::integer_inputs(&d.elements);
         });
-        let draw = crate::pipeline::draw_state::snapshot(this);
-        victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_STATE);
-        let command = crate::pipeline::vulkan::bind_command(&draw, &shaders).filter(|_| !skipped);
-        victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_KEY);
-        if let Some(command) = command {
-            // Our snapshot is let go before the list's state changes: a state
-            // still shared is copied whole by the change.
-            drop(draw);
-            // Kept as the list's state as well: its submission re-emits it
-            // into each pass.
-            crate::pipeline::vulkan::remember_bind(this, &shaders, command.clone());
-            victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_STATE);
-            // What the pipeline no longer bakes, for this list's stream.
-            let state = crate::pipeline::dynamic::delta(this);
-            victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_DELTA);
-            let offset = roots::ensure_published(this, false);
-            let sets = crate::pipeline::vulkan::sets_command_at(offset);
-            victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_ROOTS);
-            if let Some(mut list) = vulkan(this) {
-                list.stream_mut().push(command);
-                // The sets its shaders read, right after the bind: a draw with
-                // a pipeline and no descriptor set is `-08600`.
-                if let Some(sets) = sets {
-                    list.stream_mut().push(sets);
-                }
-                list.stream_mut().extend(state);
-            }
-            state::pushed_pipeline();
-        } else {
-            // A pipeline this target could not make: none is bound from here,
-            // so the draws after it are refused rather than run through the
-            // pipeline before it. Measured: with the previous pipeline left
-            // bound, every draw of a refused pipeline (the title binds
-            // thousands it describes without a container) painted the target
-            // with the last blit's shaders.
-            let none = victory_vulkan::stream::Command::unbind(
-                victory_vulkan::stream::handles::graphics(),
-            );
-            // A pipeline bound before this list's first `OMSetRenderTargets`
-            // is not refused, it is waiting for a pass to be built for
-            // (`vulkan::bind_command`): the list has no pass open, so no draw
-            // can run through an earlier pipeline, and submission puts the
-            // real bind in at the top of each pass (`inject::passes`). A null
-            // bind pushed here only made the recorder warn on every bind
-            // (thousands a run, one pipeline). A pipeline that is refused
-            // for another reason still unbinds, and is named.
-            let waiting = !skipped && !shaders.is_empty() && draw.formats.is_none();
-            if !waiting {
-                crate::pipeline::unbound::note("set_pipeline", &draw, &shaders, skipped);
-            }
-            drop(draw);
-            crate::pipeline::vulkan::remember_bind(this, &shaders, none.clone());
-            if !waiting && let Some(mut list) = vulkan(this) {
-                list.stream_mut().push(none);
-                crate::pipeline::draw_state::note_null_bind(this);
-            }
-        }
-        state::saw_pipeline();
+        finish_graphics_bind(this, &shaders, skipped, draw);
     }
+}
+
+fn graphics_bind(this: This, pipeline: This, gfx: &crate::pipeline::bind_facts::Graphics) {
+    let (shaders, screen_bits) = gfx.shaders_and_screen_bits();
+    let (skipped, _) = gfx.skipped(pipeline);
+    if crate::screen::log_enabled() {
+        crate::screen::note_bind(shaders.iter().map(|s| (s.stage, s.hash())));
+    } else {
+        crate::screen::note_bind_bits(screen_bits);
+    }
+    crate::settled_movie::note_bind_for_movie(shaders.iter().map(|s| (s.stage, s.hash())));
+    crate::taint::set_graphics(this as usize, shaders.iter().map(|s| (s.stage, s.hash().to_string())));
+    crate::bvh_audit::note_graphics_bind(this as usize, shaders.iter().map(|s| (s.stage, s.hash())));
+    if victory_vulkan::mesh_probe::enabled()
+        && let Some(hash) = gfx.mesh_hash.as_deref()
+    {
+        victory_vulkan::mesh_probe::note(hash, &victory_shaders::names::label(hash));
+    }
+    victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_BOOKS);
+    let writes = gfx.writes(pipeline);
+    victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_ALLOC);
+    let draw = crate::pipeline::draw_state::edit_and_snapshot(this, |d| {
+        d.elements = std::sync::Arc::clone(&gfx.elements);
+        d.blend = gfx.blend;
+        d.blend_rest = std::sync::Arc::clone(&gfx.blend_rest);
+        d.writes = writes;
+        d.depth_stencil = gfx.depth_stencil;
+        // The console resets the quad sample mask at every SetPipelineState.
+        d.quad_bits = None;
+        d.int_inputs = gfx.int_inputs;
+    });
+    finish_graphics_bind(this, shaders, skipped, draw);
+}
+
+fn finish_graphics_bind(
+    this: This,
+    shaders: &crate::pipeline::draw_state::Shaders,
+    skipped: bool,
+    draw: crate::pipeline::draw_state::Draw,
+) {
+    victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_STATE);
+    let command = crate::pipeline::vulkan::bind_command(&draw, shaders).filter(|_| !skipped);
+    victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_KEY);
+    if let Some(command) = command {
+        // Our snapshot is let go before the list's state changes: a state
+        // still shared is copied whole by the change.
+        drop(draw);
+        // Kept as the list's state as well: its submission re-emits it
+        // into each pass.
+        crate::pipeline::vulkan::remember_bind(this, shaders, command.clone());
+        victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_STATE);
+        // What the pipeline no longer bakes, for this list's stream.
+        let state = crate::pipeline::dynamic::delta(this);
+        victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_DELTA);
+        let offset = roots::ensure_published(this, false);
+        let sets = crate::pipeline::vulkan::sets_command_at(offset);
+        victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_ROOTS);
+        if let Some(mut list) = vulkan(this) {
+            list.stream_mut().push(command);
+            // The sets its shaders read, right after the bind: a draw with
+            // a pipeline and no descriptor set is `-08600`.
+            if let Some(sets) = sets {
+                list.stream_mut().push(sets);
+            }
+            list.stream_mut().extend(state);
+        }
+        state::pushed_pipeline();
+    } else {
+        // A pipeline this target could not make: none is bound from here,
+        // so the draws after it are refused rather than run through the
+        // pipeline before it. Measured: with the previous pipeline left
+        // bound, every draw of a refused pipeline (the title binds
+        // thousands it describes without a container) painted the target
+        // with the last blit's shaders.
+        let none = victory_vulkan::stream::Command::unbind(
+            victory_vulkan::stream::handles::graphics(),
+        );
+        // A pipeline bound before this list's first `OMSetRenderTargets`
+        // is not refused, it is waiting for a pass to be built for
+        // (`vulkan::bind_command`): the list has no pass open, so no draw
+        // can run through an earlier pipeline, and submission puts the
+        // real bind in at the top of each pass (`inject::passes`). A null
+        // bind pushed here only made the recorder warn on every bind
+        // (thousands a run, one pipeline). A pipeline that is refused
+        // for another reason still unbinds, and is named.
+        let waiting = !skipped && !shaders.is_empty() && draw.formats.is_none();
+        if !waiting {
+            crate::pipeline::unbound::note("set_pipeline", &draw, shaders, skipped);
+        }
+        drop(draw);
+        crate::pipeline::vulkan::remember_bind(this, shaders, none.clone());
+        if !waiting && let Some(mut list) = vulkan(this) {
+            list.stream_mut().push(none);
+            crate::pipeline::draw_state::note_null_bind(this);
+        }
+    }
+    state::saw_pipeline();
 }
 
 /// Pipeline syncs: waits for earlier work and cache flushes, at the top or
@@ -1234,6 +1278,7 @@ mod record_call {
                 .saturating_mul(u64::from(stride))
                 .saturating_add(min_bytes)
         };
+        // Must run even when `!vram_tiles::owns`: `keep_whole` calls `vram_shadow::check_view` first.
         crate::phys::vram_tiles::keep_whole(address, needed);
         super::ei_phase::mark(super::ei_phase::Phase::KeepWhole);
         let Some(args) = crate::resource::device_span_for(address, needed) else {
@@ -1473,15 +1518,36 @@ pub(crate) fn vulkan(this: This) -> Option<parking_lot::MutexGuard<'static, crat
 /// never emptied. A stream is a `Vec` of small commands, so the copy is one
 /// allocation per list per frame.
 pub(crate) fn vulkan_stream(this: This) -> Option<victory_vulkan::stream::Stream> {
-    vulkan(this).map(|list| list.stream().clone())
+    vulkan(this).map(|list| {
+        let src = list.stream();
+        if src.is_empty() {
+            victory_vulkan::stream::Stream::new()
+        } else {
+            src.clone()
+        }
+    })
 }
 
 /// The streams of `lists`, in the order the queue must run them, which is
 /// what [`crate::record::Recorder::execute_streams`] submits.
 pub(crate) fn vulkan_streams(lists: &[This]) -> Option<Vec<victory_vulkan::stream::Stream>> {
+    if lists.iter().any(|l| l.is_null()) {
+        return None;
+    }
     let mut streams = Vec::with_capacity(lists.len());
-    for &list in lists {
-        streams.push(vulkan_stream(list)?);
+    for &this in lists {
+        // SAFETY: verified non-null above; caller holds the lists for this submission.
+        let list = unsafe { &*this.cast::<List>() };
+        if let Some(queue) = list.defer.get() {
+            queue.drain();
+        }
+        let guard = list.vulkan.lock();
+        let src = guard.stream();
+        streams.push(if src.is_empty() {
+            victory_vulkan::stream::Stream::new()
+        } else {
+            src.clone()
+        });
     }
     Some(streams)
 }
@@ -1514,7 +1580,11 @@ extern "win64" fn execute_indirect(
         return;
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    let counter = if count.is_null() {
+        None
+    } else {
+        crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset)
+    };
     ei_phase::mark(ei_phase::Phase::Sig);
     let mut ran = false;
     if let ([[kind, ..]], Some(address)) = (args, address)
@@ -1559,7 +1629,7 @@ extern "win64" fn execute_indirect(
         ei_phase::mark(ei_phase::Phase::Stats);
         if *kind == 2 || *kind == 105 {
             crate::compute_hooks::run(this as usize, false);
-        } else {
+        } else if crate::compute_hooks::tex_trace_active() {
             crate::args_snap::tex_trace::draw(this);
         }
         ei_phase::mark(ei_phase::Phase::ComputeHooks);

@@ -67,7 +67,7 @@ pub(super) fn after_flush(id: usize, published: bool) {
     let Some((roots, mask, offset)) = with_list(id, |lists| {
         lists
             .get(&id)
-            .map(|e| (e.roots[w], e.table_mask[w], e.offsets[w]))
+            .map(|e| (e.roots[w], e.table_mask[w], e.meta.offset(w)))
     }) else {
         return;
     };

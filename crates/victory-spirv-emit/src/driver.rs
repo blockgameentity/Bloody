@@ -452,7 +452,20 @@ fn assemble<'a>(
     let mut spirv = crate::emitter::gvn::run(spirv, &roles);
     t.tick("gvn");
     crate::emitter::compute_opt::apply_lca(emitter.stage(), &mut spirv, &roles);
-    let spirv = crate::emitter::post_licm::finish_all(emitter.stage(), spirv, &roles, interlock, crate::emitter::licm::enabled(), |name| t.tick(name));
+    let protected: victory_spirv::det::HashSet<u32> = if crate::emitter::flag_pack::enabled() {
+        emitter.vars.values().map(|id| id.0).collect()
+    } else {
+        victory_spirv::det::HashSet::default()
+    };
+    let spirv = crate::emitter::post_licm::finish_all(
+        emitter.stage(),
+        spirv,
+        &roles,
+        &protected,
+        interlock,
+        crate::emitter::licm::enabled(),
+        |name| t.tick(name),
+    );
     t.tick("inline");
     (spirv, emitter)
 }

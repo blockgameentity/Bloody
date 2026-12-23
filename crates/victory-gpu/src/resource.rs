@@ -303,9 +303,13 @@ pub(crate) struct AllocationInfo {
 mod snapshot;
 #[path = "resource/import_cache.rs"]
 mod import_cache;
+#[path = "resource/range_blood.rs"]
+pub(crate) mod range_blood;
 mod room;
 #[path = "resource/room_cache.rs"]
 mod room_cache;
+#[path = "resource/span_cache.rs"]
+mod span_cache;
 #[path = "resource/span_fail.rs"]
 mod span_fail;
 #[path = "resource/span_pool.rs"]
@@ -323,7 +327,7 @@ mod window_restore;
 #[cfg(test)]
 #[path = "resource/reimport_r2_tests.rs"]
 mod reimport_r2_tests;
-pub(crate) use import_cache::{HostSpan, covered_device_address, host_span, root_device_address, tables_generation};
+pub(crate) use import_cache::{HostSpan, covered_device_address, host_span, resolve_roots_into, root_device_address, tables_generation};
 
 pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> u64 {
     let dev = match crate::phys::vram_tiles::stamp_device_address(address, byte_size) {
@@ -1091,14 +1095,36 @@ fn place<'a>(
 static MIRRORS: std::sync::LazyLock<parking_lot::RwLock<rangemap::RangeMap<u64, (u64, u64)>>> =
     std::sync::LazyLock::new(|| parking_lot::RwLock::new(rangemap::RangeMap::new()));
 
-/// One step per write guard of [`MIRRORS`], taken as it is acquired (see
-/// `crate::held::TrackedRw::generation`; `import_cache` keys on both).
+/// One step on write acquire (odd: write in flight) and one step on release (even: settled).
+/// Callers validating lock-free snapshots check `(gen & 1) == 0` and equality across reads.
 static MIRRORS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn mirrors_write() -> parking_lot::RwLockWriteGuard<'static, rangemap::RangeMap<u64, (u64, u64)>> {
+struct MirrorsWriteGuard(parking_lot::RwLockWriteGuard<'static, rangemap::RangeMap<u64, (u64, u64)>>);
+
+impl std::ops::Deref for MirrorsWriteGuard {
+    type Target = rangemap::RangeMap<u64, (u64, u64)>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for MirrorsWriteGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for MirrorsWriteGuard {
+    fn drop(&mut self) {
+        // Bump back to even before releasing the write lock so no writer overlaps an odd gen.
+        MIRRORS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn mirrors_write() -> MirrorsWriteGuard {
     let guard = MIRRORS.write();
     MIRRORS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    guard
+    MirrorsWriteGuard(guard)
 }
 
 /// Counts a view whose address is in no mirrored heap, and names the first
@@ -1655,28 +1681,40 @@ pub(crate) fn device_address_covered(
     None
 }
 
+/// Like [`device_address_pinned`], also returning how many contiguous bytes
+/// remain from `address` to the end of the covering mirror or import range
+/// (`avail_bytes >= min_size`).
+pub(crate) fn device_address_pinned_span(
+    address: u64,
+    min_size: u64,
+) -> Option<(u64, u64, Option<std::sync::Arc<victory_vulkan::mirror::Held>>)> {
+    if min_size == 0 {
+        return None;
+    }
+    if let Some((range, &(_, device))) = MIRRORS.read().get_key_value(&address) {
+        let avail = range.end.saturating_sub(address);
+        if avail >= min_size {
+            return Some((device + (address - range.start), avail, None));
+        }
+    }
+    let imports = IMPORTS.read();
+    if let Some((range, &(_, device, _))) = imports.get_key_value(&address) {
+        let avail = range.end.saturating_sub(address);
+        if avail >= min_size {
+            let held = IMPORT_HELD.read().get(&range.start).cloned();
+            return Some((device + (address - range.start), avail, held));
+        }
+    }
+    None
+}
+
 /// Like [`device_address_covered`], but excludes transient unpinned `vram_tiles` sparse-window
 /// mappings so asynchronous GPU detile dispatches always hold an `Arc<Held>` pin (or mirror).
 pub(crate) fn device_address_pinned(
     address: u64,
     size: u64,
 ) -> Option<(u64, Option<std::sync::Arc<victory_vulkan::mirror::Held>>)> {
-    if size == 0 {
-        return None;
-    }
-    if let Some((range, &(_, device))) = MIRRORS.read().get_key_value(&address)
-        && range.end.saturating_sub(address) >= size
-    {
-        return Some((device + (address - range.start), None));
-    }
-    let imports = IMPORTS.read();
-    if let Some((range, &(_, device, _))) = imports.get_key_value(&address)
-        && range.end.saturating_sub(address) >= size
-    {
-        let held = IMPORT_HELD.read().get(&range.start).cloned();
-        return Some((device + (address - range.start), held));
-    }
-    None
+    device_address_pinned_span(address, size).map(|(bda, _, pin)| (bda, pin))
 }
 
 /// Whether an imported range covers `address .. address + size`, and by how
@@ -2628,15 +2666,27 @@ fn device_place_for_inner(address: u64, size: u64) -> Option<(u64, u64)> {
     if size == 0 {
         return device_place(address);
     }
-    if let Some((range, &(buffer, _))) = MIRRORS.read().get_key_value(&address)
-        && range.end.saturating_sub(address) >= size
+    let gens = span_cache::current_gens();
+    if let Some(g) = gens
+        && let Some(hit) = span_cache::place_get(g, address, size)
     {
-        return Some((buffer, address - range.start));
+        return Some(hit);
     }
-    if let Some(place) = crate::phys::vram_tiles::sparse_place_for(address, size) {
-        return Some(place);
+    let found = if let Some((buffer, off, room)) = span_cache::mirrors_lookup(address)
+        && room >= size
+    {
+        Some((buffer, off))
+    } else if let Some(place) = crate::phys::vram_tiles::sparse_place_for(address, size) {
+        Some(place)
+    } else {
+        host_import_covers(address, size).map(|(buffer, offset, _)| (buffer, offset))
+    };
+    if let (Some(g), Some(val)) = (gens, found)
+        && span_cache::current_gens() == Some(g)
+    {
+        span_cache::place_put(g, address, size, val);
     }
-    host_import_covers(address, size).map(|(buffer, offset, _)| (buffer, offset))
+    found
 }
 
 /// [`device_place`] with the room left: the buffer a console address is in,
@@ -2654,8 +2704,8 @@ pub(crate) fn device_span(address: u64) -> Option<(u64, u64, u64)> {
 }
 
 fn device_span_inner(address: u64) -> Option<(u64, u64, u64)> {
-    if let Some((range, &(buffer, _))) = MIRRORS.read().get_key_value(&address) {
-        return Some((buffer, address - range.start, range.end - address));
+    if let Some(found) = span_cache::mirrors_lookup(address) {
+        return Some(found);
     }
     if crate::phys::vram_tiles::sparse_place(address).is_none()
         && imported_place(address).is_none()
@@ -2686,6 +2736,51 @@ pub(crate) fn device_span_for(address: u64, size: u64) -> Option<(u64, u64, u64)
 static MIRRORS_STAT: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("mirrors");
 
 fn device_span_for_inner(address: u64, size: u64) -> Option<(u64, u64, u64)> {
+    let gens = span_cache::current_gens();
+    if let Some(g) = gens
+        && let Some(hit) = span_cache::span_get(g, address, size)
+    {
+        return Some(hit);
+    }
+    let found = device_span_for_lookup(address, size);
+    if let (Some(g), Some(val)) = (gens, found)
+        && span_cache::current_gens() == Some(g)
+    {
+        span_cache::span_put(g, address, size, val);
+    }
+    found
+}
+
+fn device_span_for_lookup(address: u64, size: u64) -> Option<(u64, u64, u64)> {
+    if let Some(found) = span_cache::mirrors_lookup(address) {
+        return Some(found);
+    }
+    if let Some((sparse_buf, off)) = crate::phys::vram_tiles::sparse_place_for(address, size) {
+        let room = crate::phys::vram_tiles::device_room(address).unwrap_or(0);
+        if room >= size {
+            return Some((sparse_buf, off, room));
+        }
+    }
+    if let Some(found) = host_import_covers(address, size) {
+        return Some(found);
+    }
+    if size > 0 {
+        let _ = import_span(address, size);
+        if let Some((sparse_buf, off)) = crate::phys::vram_tiles::sparse_place_for(address, size) {
+            let room = crate::phys::vram_tiles::device_room(address).unwrap_or(0);
+            if room >= size {
+                return Some((sparse_buf, off, room));
+            }
+        }
+        if let Some(found) = host_import_covers(address, size) {
+            return Some(found);
+        }
+    }
+    device_span(address)
+}
+
+#[cfg(test)]
+fn device_span_for_uncached_bench(address: u64, size: u64) -> Option<(u64, u64, u64)> {
     if let Some((range, &(buffer, _))) = MIRRORS_STAT.read(&MIRRORS).get_key_value(&address) {
         return Some((buffer, address - range.start, range.end - address));
     }
@@ -2767,6 +2862,23 @@ pub(crate) fn many_page_mapper() -> Option<ManyPageMapper> {
 
 pub(crate) fn page_mapper() -> Option<PageMapper> {
     PAGE_MAPPER.get().copied()
+}
+
+/// Optional flush hook for queued async alias mappings (`VICTORY_XMEM_ALIAS_ASYNC=1`).
+static ALIAS_FLUSH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn use_alias_flush(flush: fn()) {
+    ALIAS_FLUSH.store(flush as *const () as usize, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn flush_aliases() {
+    let f = ALIAS_FLUSH.load(std::sync::atomic::Ordering::Relaxed);
+    if f != 0 {
+        // SAFETY: stored exclusively by `use_alias_flush` from a `fn()`.
+        let flush: fn() = unsafe { std::mem::transmute(f) };
+        flush();
+    }
 }
 
 /// Allocation attributes for resource memory: allocator id, page size

@@ -6,7 +6,7 @@
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 use parking_lot::Mutex;
@@ -80,17 +80,27 @@ thread_local! {
     static CLOCK_GATE: Cell<ClockGate> = const { Cell::new(ClockGate::new()) };
 }
 
+static ENABLED: AtomicU8 = AtomicU8::new(0);
+
+#[cold]
+fn init_enabled() -> bool {
+    let on = !std::env::var_os("VICTORY_INDIRECT_STATS").is_some_and(|v| v == "0");
+    if on {
+        crate::counters::register_provider(fields);
+    }
+    ENABLED.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 /// Whether periodic `execute_indirect` telemetry is enabled (default ON;
 /// `VICTORY_INDIRECT_STATS=0` disables).
+#[inline]
 pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var_os("VICTORY_INDIRECT_STATS").is_some_and(|v| v == "0");
-        if on {
-            crate::counters::register_provider(fields);
-        }
-        on
-    })
+    match ENABLED.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_enabled(),
+    }
 }
 
 fn fields(out: &mut Vec<(String, u64)>) {
@@ -139,30 +149,178 @@ pub(crate) fn classify_args(
     Some((bucket, args_nonzero))
 }
 
+const READABLE_SLOTS: usize = 32;
+
+#[derive(Clone, Copy)]
+struct ReadableCache {
+    gens: (u64, u64, u64, u64),
+    len: usize,
+    next: usize,
+    spans: [(u64, u64); READABLE_SLOTS],
+}
+
+impl ReadableCache {
+    const fn empty() -> Self {
+        Self { gens: (0, 0, 0, 0), len: 0, next: 0, spans: [(0, 0); READABLE_SLOTS] }
+    }
+
+    #[inline]
+    fn contains(&mut self, gens: (u64, u64, u64, u64), addr: u64, end_need: u64) -> bool {
+        if self.gens != gens {
+            *self = Self { gens, ..Self::empty() };
+            return false;
+        }
+        for i in 0..self.len {
+            let (s, e) = self.spans[i];
+            if addr >= s && end_need <= e {
+                if i != 0 {
+                    self.spans.swap(0, i);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn insert(&mut self, gens: (u64, u64, u64, u64), start: u64, end: u64) {
+        if self.gens != gens {
+            *self = Self { gens, ..Self::empty() };
+        }
+        if end <= start {
+            return;
+        }
+        for i in 0..self.len {
+            let (s, e) = self.spans[i];
+            if start >= s && end <= e {
+                return;
+            }
+            // `readable_end(start) == e` proves `[start, e)` is contiguous, so merging down is sound.
+            if e == end && start < s {
+                self.spans[i].0 = start;
+                if i != 0 {
+                    self.spans.swap(0, i);
+                }
+                return;
+            }
+        }
+        let idx = if self.len < READABLE_SLOTS {
+            let i = self.len;
+            self.len += 1;
+            i
+        } else {
+            let i = self.next;
+            self.next = (i + 1) % READABLE_SLOTS;
+            i
+        };
+        self.spans[idx] = (start, end);
+    }
+}
+
+thread_local! {
+    static READABLE_CACHE: std::cell::RefCell<ReadableCache> = const { std::cell::RefCell::new(ReadableCache::empty()) };
+}
+
+/// Returns quiescent `(tiles_gen, shadow_seq, maps_gen, holes_gen)` when readable-span caching is sound.
+#[inline]
+fn readable_gens_quiescent() -> Option<(u64, u64, u64, u64)> {
+    let tiles = crate::phys::vram_tiles::generation();
+    if tiles & 1 != 0 {
+        return None;
+    }
+    let shadow_start = crate::phys::vram_shadow::pub_seq();
+    let shadow_done = crate::phys::vram_shadow::pub_done_seq();
+    if shadow_start != shadow_done {
+        return None;
+    }
+    let (maps_g, holes_g) = crate::maps::readable_gens()?;
+    Some((tiles, shadow_done, maps_g, holes_g))
+}
+
+#[inline]
+fn span_readable_with_gens(
+    addr: u64,
+    need: u64,
+    gens_before: &mut Option<(u64, u64, u64, u64)>,
+    host_ok: impl FnOnce(u64, u64) -> bool,
+    gens_fn: impl Fn() -> Option<(u64, u64, u64, u64)>,
+    readable_end_fn: impl FnOnce(u64) -> Option<u64>,
+) -> bool {
+    if addr < 0x10000 {
+        return false;
+    }
+    let Some(end_need) = addr.checked_add(need) else {
+        return false;
+    };
+    if !host_ok(addr, need) {
+        return false;
+    }
+    if let Some(g) = *gens_before
+        && READABLE_CACHE.with(|c| c.borrow_mut().contains(g, addr, end_need))
+    {
+        return true;
+    }
+    let Some(end) = readable_end_fn(addr) else {
+        return false;
+    };
+    if let Some(g) = *gens_before {
+        let g_after = gens_fn();
+        if g_after == Some(g) {
+            READABLE_CACHE.with(|c| c.borrow_mut().insert(g, addr, end));
+        } else {
+            *gens_before = g_after;
+        }
+    }
+    end_need <= end
+}
+
+#[cfg(test)]
+#[inline]
+fn span_readable_with(
+    addr: u64,
+    need: u64,
+    host_ok: impl FnOnce(u64, u64) -> bool,
+    gens_fn: impl Fn() -> Option<(u64, u64, u64, u64)>,
+    readable_end_fn: impl FnOnce(u64) -> Option<u64>,
+) -> bool {
+    let mut gens = gens_fn();
+    span_readable_with_gens(addr, need, &mut gens, host_ok, gens_fn, readable_end_fn)
+}
+
+#[inline]
+fn span_readable_cached(addr: u64, need: u64, gens: &mut Option<(u64, u64, u64, u64)>) -> bool {
+    // A promoted (VRAM) granule is not read: the read would demote it (`devmem::host_may_read`).
+    // Call `maps::readable_end` directly to avoid `Stage::Readable` timer overhead per indirect call.
+    span_readable_with_gens(
+        addr,
+        need,
+        gens,
+        crate::devmem::host_may_read,
+        readable_gens_quiescent,
+        crate::maps::readable_end,
+    )
+}
+
 fn read_args(kind: u32, address: u64, counter: Option<u64>) -> (Option<u32>, [u32; 3], bool) {
+    let need = match kind {
+        2 | 10 | 105 => 12u64,
+        0 | 1 => 8u64,
+        _ => return (None, [0u32; 3], true),
+    };
+    let mut gens = if address >= 0x10000 || counter.is_some_and(|c| c >= 0x10000) {
+        readable_gens_quiescent()
+    } else {
+        None
+    };
     let count_word = counter.and_then(|c| {
-        (c >= 0x10000
-            && crate::devmem::host_may_read(c, 4)
-            && crate::resource::readable_end(c)
-                .is_some_and(|e| c.checked_add(4).is_some_and(|end| end <= e)))
-        .then(|| {
+        span_readable_cached(c, 4, &mut gens).then(|| {
             // SAFETY: checked `c..c+4` lies in readable memory.
             unsafe { (c as *const u32).read_unaligned() }
         })
     });
     let mut words = [0u32; 3];
     let mut read = false;
-    let need = match kind {
-        2 | 10 | 105 => 12u64,
-        0 | 1 => 8u64,
-        _ => return (count_word, words, true),
-    };
-    // A promoted (VRAM) granule is not read: the read would demote it (`devmem::host_may_read`).
-    if address >= 0x10000
-        && crate::devmem::host_may_read(address, need)
-        && crate::resource::readable_end(address)
-            .is_some_and(|e| address.checked_add(need).is_some_and(|end| end <= e))
-    {
+    if span_readable_cached(address, need, &mut gens) {
         read = true;
         if need == 12 {
             // SAFETY: checked `address..address+12` lies in readable memory.
@@ -243,12 +401,25 @@ fn add(bucket: usize, calls: u64, nonzero: u64, unread: u64) {
     }
 }
 
+static BATCHING: AtomicU8 = AtomicU8::new(0);
+
+#[cold]
+fn init_batching() -> bool {
+    let on = std::env::var_os("VICTORY_INDIRECT_STATS_BATCH").is_none_or(|v| v != "0");
+    BATCHING.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 /// `VICTORY_INDIRECT_STATS_BATCH` (default on, `=0` = three shared `fetch_add`s a call): the counts are kept in the calling thread and
 /// added to the shared totals every [`BATCH`] calls. w218: 3.84 M calls in 123 s over five job threads, every one a write to the
 /// same cache line (the kinds are 64-byte aligned, the threads are not apart); the totals lag by under `BATCH` per thread.
+#[inline]
 fn batching() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_STATS_BATCH").is_none_or(|v| v != "0"))
+    match BATCHING.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_batching(),
+    }
 }
 
 const BATCH: u32 = 256;
@@ -470,6 +641,70 @@ mod tests {
         add(KIND_MESH, 1, 1, 0);
         assert_eq!(sums().0 - before.0, 1);
         assert_eq!(sums().1 - before.1, 1);
+    }
+
+    #[test]
+    fn readable_cache_hits_within_span_and_invalidates_on_gen_change() {
+        READABLE_CACHE.with(|c| *c.borrow_mut() = ReadableCache::empty());
+        let probes = Cell::new(0u32);
+        let gens = Cell::new(Some((2u64, 1u64, 5u64, 3u64)));
+        let host_ok = Cell::new(true);
+        let check = |addr: u64, need: u64, end: u64| {
+            span_readable_with(
+                addr,
+                need,
+                |_, _| host_ok.get(),
+                || gens.get(),
+                |_| {
+                    probes.set(probes.get() + 1);
+                    Some(end)
+                },
+            )
+        };
+        assert!(check(0x10_0000, 12, 0x11_0000));
+        assert_eq!(probes.get(), 1);
+        // Any sub-range inside the cached span skips readable_end at the same gens.
+        assert!(check(0x10_0000, 12, 0x11_0000));
+        assert!(check(0x10_fffc, 4, 0x11_0000));
+        assert_eq!(probes.get(), 1);
+        // Past the span end misses and probes again.
+        assert!(!check(0x10_fffe, 4, 0x11_0000));
+        assert_eq!(probes.get(), 2);
+        // host_may_read=false always blocks even on a cached span.
+        host_ok.set(false);
+        assert!(!check(0x10_0000, 12, 0x11_0000));
+        host_ok.set(true);
+        // Generation bump invalidates the cache.
+        gens.set(Some((4, 1, 5, 3)));
+        assert!(check(0x10_0000, 12, 0x11_0000));
+        assert_eq!(probes.get(), 3);
+        // Non-quiescent (None) bypasses the cache.
+        gens.set(None);
+        assert!(check(0x10_0000, 12, 0x11_0000));
+        assert_eq!(probes.get(), 4);
+    }
+
+    #[test]
+    fn readable_cache_merges_down_and_holds_32_spans() {
+        let mut cache = ReadableCache::empty();
+        let g = (2, 1, 5, 3);
+        cache.insert(g, 0x20_0000, 0x21_0000);
+        // Same end, lower start merges into the existing slot instead of adding a second.
+        cache.insert(g, 0x1f_8000, 0x21_0000);
+        assert_eq!(cache.len, 1);
+        assert!(cache.contains(g, 0x1f_c000, 0x1f_c010));
+        // Duplicate contained span does not consume another slot.
+        cache.insert(g, 0x20_1000, 0x20_8000);
+        assert_eq!(cache.len, 1);
+        // 31 more disjoint spans fit without evicting the first (old limit was 8).
+        for i in 1..32u64 {
+            let base = 0x30_0000 + i * 0x10_0000;
+            cache.insert(g, base, base + 0x1000);
+        }
+        assert_eq!(cache.len, READABLE_SLOTS);
+        assert_eq!(READABLE_SLOTS, 32);
+        assert!(cache.contains(g, 0x1f_8000, 0x1f_800c));
+        assert!(cache.contains(g, 0x30_0000 + 31 * 0x10_0000, 0x30_0000 + 31 * 0x10_0000 + 12));
     }
 
     /// The counting step alone, five threads, shared `fetch_add`s against the thread batch.

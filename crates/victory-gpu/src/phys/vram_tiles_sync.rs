@@ -33,10 +33,28 @@ pub(super) fn on_remapped(start: u64, len: u64) {
         crate::list::heap_roots::on_imports_retired(&rebound);
     }
     // A view can be rejected before the first successful tile promotion.
-    if !enabled() || (LIVE.load(Relaxed) == 0 && !(fast && REG.lock().has_rejected_views())) {
+    if !enabled() {
         return;
     }
+    if LIVE.load(Relaxed) == 0 {
+        if fast && super::remap_fast::enabled() {
+            if super::remap_fast::has_rejected() {
+                super::remap_fast::defer_clear_rejected();
+            }
+            super::remap_fast::ZERO_LIVE_SKIPS.fetch_add(1, Relaxed);
+            return;
+        }
+        if !REG.lock_for(super::remap_fast::Inflight::None).has_rejected_views() {
+            return;
+        }
+    }
     let end = start.saturating_add(len);
+    let lo = start & !(GRANULE - 1);
+    let hi = end.saturating_add(GRANULE - 1) & !(GRANULE - 1);
+    if fast && super::remap_fast::try_skip_remap(lo, hi, super::super::run_at) {
+        fast::bump_skip_epoch();
+        return;
+    }
     let Some((_, geom, _)) = win_info() else { return };
     let heap_range = crate::list::heap_roots::geometry()
         .map(|(s, c, st)| (s, s.saturating_add(u64::from(c).saturating_mul(st))));
@@ -46,8 +64,7 @@ pub(super) fn on_remapped(start: u64, len: u64) {
 
     let (dropped_ranges, written_demotes) = {
         let mut reg = REG.lock();
-        let lo = start & !(GRANULE - 1);
-        let hi = end.saturating_add(GRANULE - 1) & !(GRANULE - 1);
+        super::remap_fast::drain_pending_clear_rejected(&mut reg);
         let mark = unbind_mark();
         // Only the live aliases of the range (a range walk, not one lookup per granule: a
         // title remap of a GiB arena was 16k lookups, `w36-tiles3`).
@@ -140,7 +157,7 @@ pub(super) fn on_backing_written(backing: u64, offset: u64, len: u64) {
     let Some(pool) = POOL.get() else { return };
     loop {
         let hits: Vec<(PageKey, u64, u64, Arc<TileState>)> = {
-            let reg = REG.lock();
+            let reg = REG.lock_for(super::remap_fast::Inflight::None);
             reg.overlapping(backing, offset, len)
                 .into_iter()
                 .filter_map(|(k, off, n)| reg.get(k).map(|e| (k, off, n, e.tile.clone())))
@@ -186,7 +203,7 @@ pub(super) fn on_backing_written(backing: u64, offset: u64, len: u64) {
 pub(super) fn wait_for_tiles(items: &[(PageKey, &Arc<TileState>)]) {
     use super::super::vram_tiles_wait::{Tile, wait_tiles};
     let owned: Vec<(super::super::vram_tiles_wait::Lanes, Vec<u64>)> = {
-        let reg = REG.lock();
+        let reg = REG.lock_for(super::remap_fast::Inflight::None);
         items.iter().map(|(k, t)| (t.born, reg.get(*k).map(|e| e.aliases.iter().copied().collect()).unwrap_or_default())).collect()
     };
     let tiles: Vec<Tile<'_>> = owned.iter().map(|(born, vas)| Tile { born: *born, vas }).collect();
@@ -205,7 +222,7 @@ pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Resu
     if tile.dead.load(SeqCst) {
         return Ok(false);
     }
-    let rearms = REG.lock().get(key).map(|e| e.rearms);
+    let rearms = REG.lock_for(super::remap_fast::Inflight::None).get(key).map(|e| e.rearms);
     let issued = crate::devmem::issued();
     wait_for_tiles(&[(key, tile)]);
     svc::phase(Phase::Readback);
@@ -214,7 +231,7 @@ pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Resu
     let written = written?;
     READBACK_BYTES.fetch_add(written, Relaxed);
     tile.punched.store(false, SeqCst);
-    let mut reg = REG.lock();
+    let mut reg = REG.lock_for(super::remap_fast::Inflight::None);
     if tile.dead.load(SeqCst) {
         return Ok(false);
     }
@@ -260,7 +277,7 @@ pub(super) fn prepare_cpu_read(start: u64, len: u64) {
 fn snapshot_batch(start: u64, len: u64) -> bool {
     let _tag = super::reglock::tag(super::reglock::Site::Snapshot);
     let keys: Vec<_> = {
-        let reg = REG.lock();
+        let reg = REG.lock_for(super::remap_fast::Inflight::None);
         reg.prot_none_keys_in(start, len)
             .into_iter()
             .filter_map(|k| reg.get(k).map(|e| (k, e.tile.clone(), e.rearms)))
@@ -275,7 +292,7 @@ fn snapshot_batch(start: u64, len: u64) -> bool {
     let issued = crate::devmem::issued();
     wait_for_tiles(&keys.iter().map(|(k, t, _)| (*k, t)).collect::<Vec<_>>());
     let read = if readback::batching() { read_tiles_batched(keys) } else { read_tiles_each(keys) };
-    let mut reg = REG.lock();
+    let mut reg = REG.lock_for(super::remap_fast::Inflight::None);
     let mut vas = Vec::new();
     let mut flip = Vec::new();
     let mut stale = false;
@@ -371,7 +388,15 @@ pub(super) fn exclude_host_range(start: u64, len: u64) {
     if fast::fast_enabled() {
         fast::bump_skip_epoch();
     }
-    let live_keys = REG.lock().exclude_va_range(start, len);
+    let lo = start & !(GRANULE - 1);
+    let hi = start.saturating_add(len.min(64 << 20)).saturating_add(GRANULE - 1) & !(GRANULE - 1);
+    let live_keys = REG
+        .lock_for(super::remap_fast::Inflight::Range {
+            va_lo: lo,
+            va_hi: hi,
+            backing: super::remap_fast::NO_BACKING,
+        })
+        .exclude_va_range(start, len);
     if !live_keys.is_empty() {
         let _ = demote_keys_batch(&live_keys, DemotePolicy::NoBan);
     }
@@ -380,7 +405,7 @@ pub(super) fn exclude_host_range(start: u64, len: u64) {
 /// Demotes any live or pending tiles overlapping a newly-marked GPU-written VA range.
 pub(super) fn demote_written_range(start: u64, len: u64) -> u64 {
     let _tag = super::reglock::tag(super::reglock::Site::Demote);
-    let live_keys = REG.lock().live_keys_in_va_range(start, len);
+    let live_keys = REG.lock_for(super::remap_fast::Inflight::None).live_keys_in_va_range(start, len);
     demote_written_keys(&live_keys)
 }
 
@@ -404,7 +429,7 @@ pub(super) fn demote_mixed_range(start: u64, len: u64, hold: Option<u64>, q: Opt
     // The tiles are cloned in the same scope as the key lookup: the batched demotion answers its tile lookups from them instead
     // of taking `REG` again (`VICTORY_DEMOTE_REG_MERGE`, `vram_tiles_demote_reg.rs`).
     let (live_keys, hint) = {
-        let mut reg = REG.lock();
+        let mut reg = REG.lock_for(super::remap_fast::Inflight::None);
         if let Some(q) = q {
             super::mixedq::record(&mut reg, q); // in the lookup scope: no extra `REG` wait
         }
@@ -433,7 +458,7 @@ pub(super) fn evict_writable_keys(keys: &[PageKey]) -> usize {
 
 pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
     let (key, tile, prot_none) = {
-        let reg = REG.lock();
+        let reg = REG.lock_for(super::remap_fast::Inflight::None);
         let Some(key) = reg.owner(addr) else {
             return if reg.was_freed(addr) { Some(true) } else { reg.is_lost(addr).then_some(false) };
         };
@@ -449,7 +474,7 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
     let (ours, at) = if f.rip != 0 { place_of(f.rip) } else { (false, None) };
     fault::note_fault(f, ours, prot_none);
     // A seam page (`vram_tiles_seam.rs`): the tile stays, the CPU's write goes to VRAM at the next flush.
-    if f.write && REG.lock().is_seam(key) {
+    if f.write && REG.lock_for(super::remap_fast::Inflight::None).is_seam(key) {
         let trapped = if prot_none { snapshot_tile_to_read(key, &tile).is_ok() } else { true };
         if trapped && super::seam::enter_dirty(key, &tile) {
             fault::outcome(Outcome::SeamDirty);
@@ -509,7 +534,7 @@ fn write_ahead(addr: u64, f: Fault, policy: DemotePolicy) {
         return;
     }
     let start = (addr & !(GRANULE - 1)) + GRANULE;
-    let keys = REG.lock().live_keys_in_va_range(start, u64::from(n) * GRANULE);
+    let keys = REG.lock_for(super::remap_fast::Inflight::None).live_keys_in_va_range(start, u64::from(n) * GRANULE);
     if !keys.is_empty() {
         fault::WRITE_AHEAD_TILES.fetch_add(keys.len() as u64, Relaxed);
         demote_keys_batch(&keys, policy);
@@ -526,7 +551,7 @@ pub(super) fn tick() {
     let fast = fast::fast_enabled();
     let mut punch_candidates = Vec::new();
     let (changed, expired, dead_ranges) = {
-        let mut reg = REG.lock();
+        let mut reg = REG.lock_for(super::remap_fast::Inflight::None);
         let dead = reg.dead(&|t| t.keep.strong_count() == 0 && !t.ready.is_pending());
         let changed = !dead.is_empty();
         let mark = unbind_mark();

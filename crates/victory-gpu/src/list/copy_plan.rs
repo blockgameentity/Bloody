@@ -70,7 +70,7 @@ pub(crate) fn retile(
     let row = m.width as usize * src.desc.element_bytes as usize;
     let mut rows = vec![0u8; row * m.height as usize];
     let whole = rows.len();
-    src.detile(snapshot, src_sub.0, src_sub.1, &mut rows, row, whole)
+    crate::target::detile::detile_into(src, snapshot, src_sub.0, src_sub.1, &mut rows, row, whole)
         .map_err(|_| "the source layout refused the walk")?;
     if let Some(memory) = dst_memory {
         dst.tile(memory, dst_sub.0, dst_sub.1, &rows, row, whole)

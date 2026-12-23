@@ -481,6 +481,26 @@ impl<P> Model<P> {
         self.queues.values().any(|q| q.hold.is_some() || !q.backlog.is_empty())
     }
 
+    /// Whether any queue is ready for [`Model::next`] (zero allocation).
+    pub fn has_ready(&self) -> bool {
+        !self.ready.is_empty()
+    }
+
+    /// Number of queues currently held (zero allocation).
+    pub fn hold_count(&self) -> usize {
+        self.queues.values().filter(|q| q.hold.is_some()).count()
+    }
+
+    /// Whether any queue is currently held (zero allocation).
+    pub fn has_holds(&self) -> bool {
+        self.queues.values().any(|q| q.hold.is_some())
+    }
+
+    /// Whether `queue` is currently held (zero allocation).
+    pub fn is_held(&self, queue: QueueId) -> bool {
+        self.queues.get(&queue).is_some_and(|q| q.hold.is_some())
+    }
+
     /// The point `queue`'s next work follows.
     pub fn pos(&self, queue: QueueId) -> Point {
         self.queues.get(&queue).map_or([0, 0], |q| q.pos)

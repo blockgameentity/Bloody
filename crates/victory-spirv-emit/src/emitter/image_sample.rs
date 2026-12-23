@@ -284,7 +284,10 @@ impl<'a> Emitter<'a> {
             && (*dim & 7) != super::image_ext::DIM_CUBE
             && matches!(img_dim, ImageDim::TwoD | ImageDim::TwoDArray)
         {
-            self.point_snap(inst, *sampler, mods.offset)
+            self.point_snap(inst, *sampler, mods.offset).map(|mut s| {
+                s.lod_zero = mods.lod_zero;
+                s
+            })
         } else {
             None
         };
@@ -306,6 +309,7 @@ impl<'a> Emitter<'a> {
             && !mods.lod
             && !mods.offset
             && super::pcf::on()
+            && !super::pcf::hw_pcf_on()
             && super::gather::fits(img_dim)
         {
             guard.pcf = self.sampler_is_point(b, inst, sampler);

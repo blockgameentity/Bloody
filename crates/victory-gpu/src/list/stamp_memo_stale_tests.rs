@@ -18,7 +18,11 @@ fn stamped(base: u64, dev: u64) -> (Box<[[u64; 4]; 2]>, u64, [u32; 3]) {
 fn entry(words: [u32; 3]) -> (usize, Memo) {
     let key = [words[1], words[2]];
     let s = set(words);
-    let m = MEMO.with(|t| t.borrow().as_ref().and_then(|t| t[s].iter().find(|m| m.words == key).copied()));
+    let m = if blood::enabled() {
+        blood::lookup(key).map(|(_, m)| m)
+    } else {
+        MEMO.with(|t| t.borrow().as_ref().and_then(|t| t[s].iter().find(|m| m.words == key).copied()))
+    };
     (s, m.expect("a memo entry"))
 }
 

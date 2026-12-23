@@ -101,8 +101,11 @@ const KEYED: &[&str] = &[
     "VICTORY_LIFT_LEGACY_WIDE",
     "VICTORY_LEGACY_ASSUME_FINITE",
     "VICTORY_LEGACY_MUL_FACTS",
+    "VICTORY_FINITE_FLOW",
     "VICTORY_PTR_FORM",
     "VICTORY_GUARD_TABLE_REGS",
+    // `1`: buffer guard / range-check coalescing (`emitter/guard_coalesce.rs`).
+    "VICTORY_GUARD_COALESCE",
     "VICTORY_PTR_PAGEDIR",
     "VICTORY_VIEW_BOUNDED_LOADS",
     "VICTORY_VIEW_DIRECT",
@@ -143,6 +146,10 @@ const KEYED: &[&str] = &[
     "VICTORY_DEAD_BRANCHES_ALL",
     // `0`: an unused subgroup vote / ballot stays (`emitter/dead_calls.rs`).
     "VICTORY_DEAD_SUBGROUP",
+    // `1`: batch wave64 cross-half exact exchanges and fold reduction broadcasts (`emitter/lane_batch.rs`).
+    "VICTORY_LANE_BATCH",
+    // `1`: bit-pack constant-only structured-CFG Function int flag variables into uint32 words (`emitter/flag_pack.rs`).
+    "VICTORY_FLAG_PACK",
     // `0`: the parameter block is not declared `NonWritable` (`module.rs`).
     "VICTORY_ROOT_NONWRITABLE",
     // `0`: an `exp mrtz` depth export is not stored to `gl_FragDepth` (`interface.rs`, the old behaviour).
@@ -263,7 +270,7 @@ const KEYED: &[&str] = &[
     // `0`: `v_med3_f32` with a NaN operand is the plain median, not `v_min3_f32` (`trans.rs`).
     // `0`: `v_interp_p2_f16` writes a full f32 instead of a half in op_sel[3]'s half (`interp.rs`).
     "VICTORY_INTERP_F16",
-    "VICTORY_GATHER", "VICTORY_INFNAN_PRESERVE", "VICTORY_GATHER_LEVEL", "VICTORY_CS_SAMPLE_GRAD", "VICTORY_A16_BIAS", "VICTORY_CUBE_FACE_COORD", "VICTORY_SAMPLE_C_PCF", "VICTORY_SHARP_ALU", "VICTORY_POINT_SNAP", "VICTORY_PCF_SHARED_TAIL", "VICTORY_FOLD_CONST_BRANCHES", "VICTORY_COMPARE_MASK",
+    "VICTORY_GATHER", "VICTORY_INFNAN_PRESERVE", "VICTORY_GATHER_LEVEL", "VICTORY_CS_SAMPLE_GRAD", "VICTORY_A16_BIAS", "VICTORY_CUBE_FACE_COORD", "VICTORY_SAMPLE_C_PCF", "VICTORY_SHARP_ALU", "VICTORY_POINT_SNAP", "VICTORY_POINT_SNAP_SKIP_OWN", "VICTORY_IMAGE_QUERY_CSE", "VICTORY_HW_PCF", "VICTORY_PCF_SHARED_TAIL", "VICTORY_FOLD_CONST_BRANCHES", "VICTORY_COMPARE_MASK",
     // `0`: a primitive-ordered pixel program (DB_SHADER_CONTROL bit 16) is not wrapped in the fragment shader interlock
     // (`emitter/interlock.rs`); the device bit itself is the `-il` folder suffix (`form_suffix`).
     "VICTORY_INTERLOCK",

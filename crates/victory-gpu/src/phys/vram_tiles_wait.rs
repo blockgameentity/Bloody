@@ -22,8 +22,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
@@ -40,9 +39,29 @@ pub(crate) enum Mode {
     Check,
 }
 
+#[inline]
 pub(crate) fn mode() -> Mode {
-    static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| mode_for(std::env::var("VICTORY_VRAM_TILES_WAIT_EXACT").ok().as_deref()))
+    static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match MODE.load(Relaxed) {
+        1 => Mode::Off,
+        2 => Mode::Bound,
+        3 => Mode::Ledger,
+        4 => Mode::Check,
+        _ => init_mode(&MODE),
+    }
+}
+
+#[cold]
+fn init_mode(slot: &std::sync::atomic::AtomicU8) -> Mode {
+    let m = mode_for(std::env::var("VICTORY_VRAM_TILES_WAIT_EXACT").ok().as_deref());
+    let code = match m {
+        Mode::Off => 1,
+        Mode::Bound => 2,
+        Mode::Ledger => 3,
+        Mode::Check => 4,
+    };
+    slot.store(code, Relaxed);
+    m
 }
 
 fn mode_for(v: Option<&str>) -> Mode {
@@ -55,6 +74,7 @@ fn mode_for(v: Option<&str>) -> Mode {
 }
 
 /// Whether lists must report their writes and submissions carry them.
+#[inline]
 pub(crate) fn ledger_on() -> bool {
     matches!(mode(), Mode::Ledger | Mode::Check)
 }
@@ -133,7 +153,8 @@ impl Ledger {
         }
         let (mut s, mut e) = (start, start.saturating_add(len));
         // Merge with whatever it touches.
-        let touching: Vec<u64> = self.views.range(..=e).rev().take_while(|&(_, &ve)| ve >= s).map(|(&vs, _)| vs).collect();
+        let touching: smallvec::SmallVec<[u64; 8]> =
+            self.views.range(..=e).rev().take_while(|&(_, &ve)| ve >= s).map(|(&vs, _)| vs).collect();
         for vs in touching {
             let ve = self.views.remove(&vs).unwrap_or(vs);
             s = s.min(vs);
@@ -188,15 +209,17 @@ struct ListWrites {
 }
 
 static LISTS: Mutex<Option<FxHashMap<usize, ListWrites>>> = Mutex::new(None);
+static LISTS_NONEMPTY: AtomicBool = AtomicBool::new(false);
 
 /// A list recorded writes to these title ranges (a dispatch's UAVs, a copy destination, indirect
 /// arguments, a deferred write). Kept until the list resets: a bundle submitted twice carries them twice.
 pub(crate) fn record_list(list: usize, ranges: &[(u64, u64)]) {
-    if !ledger_on() || ranges.is_empty() {
+    if !ledger_on() || ranges.is_empty() || ranges.iter().all(|r| r.1 == 0) {
         return;
     }
     let mut g = LISTS.lock();
     let w = g.get_or_insert_with(FxHashMap::default).entry(list).or_default();
+    LISTS_NONEMPTY.store(true, Release);
     if w.opaque {
         return;
     }
@@ -214,9 +237,13 @@ pub(crate) fn record_list(list: usize, ranges: &[(u64, u64)]) {
 /// The list was reset: its declarations go with the recording.
 pub(crate) fn forget_list(list: usize) {
     if ledger_on()
+        && LISTS_NONEMPTY.load(Acquire)
         && let Some(m) = LISTS.lock().as_mut()
     {
         m.remove(&list);
+        if m.is_empty() {
+            LISTS_NONEMPTY.store(false, Release);
+        }
     }
 }
 
@@ -224,6 +251,9 @@ pub(crate) fn forget_list(list: usize) {
 pub(crate) fn of_lists(lists: impl Iterator<Item = usize>) -> Option<Writes> {
     if !ledger_on() {
         return None;
+    }
+    if !LISTS_NONEMPTY.load(Acquire) {
+        return Some(Writes::Ranges(Vec::new()));
     }
     let mut all = Vec::new();
     let g = LISTS.lock();
@@ -355,9 +385,22 @@ fn wait_lanes(t: Lanes) {
 
 static FAULT_WAIT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
+#[inline]
 fn fault_wait_limit() -> std::time::Duration {
-    static MS: OnceLock<u64> = OnceLock::new();
-    std::time::Duration::from_millis(*MS.get_or_init(|| std::env::var("VICTORY_VRAM_TILES_FAULT_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000)))
+    static MS: AtomicU64 = AtomicU64::new(u64::MAX);
+    let ms = MS.load(Relaxed);
+    let ms = if ms != u64::MAX { ms } else { init_fault_wait_ms(&MS) };
+    std::time::Duration::from_millis(ms)
+}
+
+#[cold]
+fn init_fault_wait_ms(slot: &AtomicU64) -> u64 {
+    let ms = std::env::var("VICTORY_VRAM_TILES_FAULT_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4000);
+    slot.store(ms, Relaxed);
+    ms
 }
 
 /// Waits until the GPU has finished every submission that may have written one of `tiles`.

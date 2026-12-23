@@ -158,7 +158,7 @@ pub(crate) struct Pending {
 impl Pending {
     /// The masks once the layout is decided (cached from then on); `None`
     /// before.
-    fn resolve(&self) -> Option<[u8; 8]> {
+    pub(crate) fn resolve(&self) -> Option<[u8; 8]> {
         if let Some(&masks) = self.resolved.get() {
             return Some(masks);
         }

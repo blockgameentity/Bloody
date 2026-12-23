@@ -117,3 +117,33 @@ fn the_batches_of_one_walk_touch_and_would_merge_into_one_protect_per_view() {
     // The first batch has no predecessor; each of the 13 after it has both its ranges touching the one before.
     assert_eq!(PROTECT_ADJACENT.load(Relaxed), 26, "26 of the 28 calls would have been merged into the previous batch's");
 }
+
+#[test]
+fn sorted_touching_matches_naive_and_scratch_reuse_is_clean() {
+    let prev = [(1 * P, 2 * P), (5 * P, 1 * P), (10 * P, 3 * P)];
+    let cur = [(3 * P, 1 * P), (4 * P, 1 * P), (8 * P, 1 * P), (9 * P, 1 * P), (13 * P, 2 * P)];
+    let naive = cur
+        .iter()
+        .filter(|&&(a, l)| prev.iter().any(|&(b, m)| a == b + m || a + l == b))
+        .count() as u64;
+    assert_eq!(count_touching_sorted(&cur, &prev), naive);
+    assert_eq!(count_touching_sorted(&[], &prev), 0);
+    assert_eq!(count_touching_sorted(&cur, &[]), 0);
+
+    let a = [(1 * P, P), (5 * P, 2 * P)];
+    let b = [(3 * P, P), (10 * P, P)];
+    let mut merged = Vec::new();
+    merge_sorted_pair(&a, &b, &mut merged);
+    assert_eq!(merged, vec![(1 * P, P), (3 * P, P), (5 * P, 2 * P), (10 * P, P)]);
+
+    let mut s = ProtectScratch::default();
+    let t1_vas = [2 * P, 3 * P, 10 * P];
+    let t2_vas = [4 * P];
+    plan_protect_into(&[(&t1_vas, true), (&t2_vas, false)], &mut s);
+    assert_eq!((s.none.clone(), s.read.clone()), plan_protect(&[(&t1_vas, true), (&t2_vas, false)]));
+    // Reuse scratch with disjoint smaller input to verify full clear.
+    let t3_vas = [20 * P];
+    plan_protect_into(&[(&t3_vas, false)], &mut s);
+    assert!(s.none.is_empty());
+    assert_eq!(s.read, vec![(20 * P, P)]);
+}

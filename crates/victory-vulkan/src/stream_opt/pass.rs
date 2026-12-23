@@ -7,26 +7,46 @@ use crate::command::{Barrier, CommandBuffer};
 use crate::stream::Command;
 use crate::target_layout::ClearValue;
 
-use super::{coalesce_barriers, is_pure_state};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use super::{coalesce_one, is_pure_state};
 
 /// Whether `LOAD_OP_CLEAR` fusion is enabled (default on; `VICTORY_CLEAR_FUSE=0`
 /// opts out for A/B verification).
 pub(crate) fn clear_fuse_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_CLEAR_FUSE").is_some_and(|v| v == "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = !std::env::var_os("VICTORY_CLEAR_FUSE").is_some_and(|v| v == "0");
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 /// Cached `VICTORY_CLEAR_TEST=r,g,b,a` override, parsed once per process.
 pub(crate) fn clear_test_override() -> Option<[f32; 4]> {
-    static OVERRIDE: std::sync::OnceLock<Option<[f32; 4]>> = std::sync::OnceLock::new();
-    *OVERRIDE.get_or_init(|| {
-        let v = std::env::var("VICTORY_CLEAR_TEST").ok()?;
-        let parts: Vec<f32> = v
-            .split(',')
-            .filter_map(|p| p.trim().parse::<f32>().ok())
-            .collect();
-        (parts.len() == 4).then(|| [parts[0], parts[1], parts[2], parts[3]])
-    })
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    static VALUE: std::sync::OnceLock<[f32; 4]> = std::sync::OnceLock::new();
+    match STATE.load(Ordering::Acquire) {
+        1 => return None,
+        2 => return VALUE.get().copied(),
+        _ => {}
+    }
+    let parsed = std::env::var("VICTORY_CLEAR_TEST").ok().and_then(|v| {
+        let mut iter = v.split(',').filter_map(|p| p.trim().parse::<f32>().ok());
+        let arr = [iter.next()?, iter.next()?, iter.next()?, iter.next()?];
+        iter.next().is_none().then_some(arr)
+    });
+    if let Some(arr) = parsed {
+        let _ = VALUE.set(arr);
+        STATE.store(2, Ordering::Release);
+    } else {
+        STATE.store(1, Ordering::Relaxed);
+    }
+    parsed
 }
 
 /// Record-time barrier accumulator that batches back-to-back barriers (including
@@ -85,10 +105,11 @@ impl PendingBarriers {
                 dst_access,
             } = b
             {
-                if let Some(pos) = self
-                    .barriers
-                    .iter()
-                    .position(|p| matches!(p, Barrier::Image { image: pi, .. } if *pi == image))
+                if !self.barriers.is_empty()
+                    && let Some(pos) = self
+                        .barriers
+                        .iter()
+                        .position(|p| matches!(p, Barrier::Image { image: pi, .. } if *pi == image))
                 {
                     let collapsible = matches!(
                         self.barriers[pos],
@@ -116,10 +137,8 @@ impl PendingBarriers {
                         }
                         continue;
                     }
-                    if !self.barriers.is_empty() {
-                        let batch = std::mem::take(&mut self.barriers);
-                        on_flush(&batch);
-                    }
+                    on_flush(&self.barriers);
+                    self.barriers.clear();
                 }
                 self.barriers.push(Barrier::Image {
                     image,
@@ -132,7 +151,7 @@ impl PendingBarriers {
                     dst_access,
                 });
             } else {
-                coalesce_barriers(&mut self.barriers, vec![b]);
+                coalesce_one(&mut self.barriers, b);
             }
         }
     }
@@ -142,15 +161,20 @@ impl PendingBarriers {
         if self.barriers.is_empty() {
             return;
         }
-        let batch = std::mem::take(&mut self.barriers);
         if crate::bisect::barriers_enabled() {
-            commands.barrier(&batch);
+            commands.barrier(&self.barriers);
         }
+        self.barriers.clear();
     }
 
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> &[Barrier] {
         &self.barriers
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.barriers.capacity()
     }
 }
 
@@ -348,4 +372,60 @@ pub fn plan_fused_clears(
         }
     }
     fused
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::Handle as _;
+
+    #[test]
+    fn pending_barriers_reuses_capacity_across_flush_and_coalesces_memory_barriers() {
+        use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
+        let img = vk::Image::from_raw(0xC001);
+        let mut pending = PendingBarriers::default();
+        let mut flushed_lens = Vec::new();
+
+        pending.push_with_flusher(
+            vec![
+                Barrier::Image {
+                    image: img,
+                    aspect: vk::ImageAspectFlags::COLOR,
+                    from: L::UNDEFINED,
+                    to: L::COLOR_ATTACHMENT_OPTIMAL,
+                    src: S::NONE,
+                    dst: S::COLOR_ATTACHMENT_OUTPUT,
+                    src_access: A::NONE,
+                    dst_access: A::COLOR_ATTACHMENT_WRITE,
+                },
+                Barrier::MemoryScoped {
+                    src_stage: S::COMPUTE_SHADER,
+                    dst_stage: S::DRAW_INDIRECT,
+                    src_access: A::SHADER_WRITE,
+                    dst_access: A::INDIRECT_COMMAND_READ,
+                },
+            ],
+            |batch| flushed_lens.push(batch.len()),
+        );
+        let cap_before = pending.capacity();
+        assert!(cap_before >= 2);
+
+        // Incompatible transition on same image flushes the batch while keeping capacity.
+        pending.push_with_flusher(
+            vec![Barrier::Image {
+                image: img,
+                aspect: vk::ImageAspectFlags::COLOR,
+                from: L::GENERAL,
+                to: L::TRANSFER_SRC_OPTIMAL,
+                src: S::ALL_COMMANDS,
+                dst: S::ALL_TRANSFER,
+                src_access: A::MEMORY_WRITE,
+                dst_access: A::TRANSFER_READ,
+            }],
+            |batch| flushed_lens.push(batch.len()),
+        );
+        assert_eq!(flushed_lens, vec![2]);
+        assert_eq!(pending.snapshot().len(), 1);
+        assert_eq!(pending.capacity(), cap_before, "flush retains backing buffer");
+    }
 }

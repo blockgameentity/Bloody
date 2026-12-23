@@ -74,7 +74,7 @@ struct Log {
     last: String,
 }
 
-fn log_enabled() -> bool {
+pub(crate) fn log_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_SCREEN_LOG").is_ok_and(|v| v != "0"))
 }
@@ -118,13 +118,22 @@ pub fn note_confirm() {
     CONFIRMS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Records precomputed pixel-shader flag bits for this frame without iterating shaders
+/// or writing the shared atomic once all bits are already set.
+#[inline]
+pub(crate) fn note_bind_bits(bits: u8) {
+    if bits != 0 && (THIS_FRAME.load(Ordering::Relaxed) & bits) != bits {
+        THIS_FRAME.fetch_or(bits, Ordering::Relaxed);
+    }
+}
+
 /// A graphics pipeline with these (stage, hash) shaders was bound.
 pub fn note_bind<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>) {
     let log = log_enabled();
     for (stage, hash) in shaders {
         match stage {
             "pixel" => {
-                THIS_FRAME.fetch_or(bits_of(hash), Ordering::Relaxed);
+                note_bind_bits(bits_of(hash));
                 if log {
                     LOG.lock().get_or_insert_with(Log::default).ps.insert(hash.to_owned());
                 }

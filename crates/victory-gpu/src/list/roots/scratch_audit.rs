@@ -12,8 +12,13 @@ use crate::phys::vram_shadow::scratch::{self, live_device};
 
 /// Also feeds `vram_shadow.audit.*` for every kernel `VICTORY_PLACEMENT_KERNELS` names (each view, not only marked ranges).
 pub(super) fn after_flush(id: usize) {
-    let scratch_on = scratch::enabled() && scratch::any_marked() && crate::indirect_audit::matching_compute(id, scratch::kernels(), false).is_some();
-    let named = crate::placement_kernels::named_label(id);
+    let may_scratch = scratch::any_marked() && crate::indirect_audit::any_scratch_bound() && scratch::enabled();
+    let may_named = crate::placement_kernels::has_kernels();
+    if !may_scratch && !may_named {
+        return;
+    }
+    let scratch_on = may_scratch && crate::indirect_audit::matching_compute(id, scratch::kernels(), false).is_some();
+    let named = if may_named { crate::placement_kernels::named_label(id) } else { None };
     if !scratch_on && named.is_none() {
         return;
     }

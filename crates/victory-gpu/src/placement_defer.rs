@@ -52,29 +52,47 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static MINE: OnceCell<Arc<Mutex<Pending>>> = const { OnceCell::new() };
+    static NOTED_BATCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn flush_noted() {
+    let n = NOTED_BATCH.replace(0);
+    if n != 0 {
+        NOTED.fetch_add(n, Relaxed);
+    }
 }
 
 /// Adds one dispatch's (or a sampled draw's) views to this thread's frame, `weight` times each.
 pub(crate) fn note(frame: u64, writes: &[(u64, u64)], reads: &[(u64, u64)], weight: u64) {
-    start_worker();
-    note_raw(frame, writes, reads, weight, 0);
+    note_raw_body(frame, writes, reads, weight, 0, true);
 }
 
 /// [`note`] for a dispatch that never runs (weight 1, `Tally::add_skipped`).
 pub(crate) fn note_skipped(frame: u64, writes: &[(u64, u64)], reads: &[(u64, u64)]) {
-    start_worker();
-    note_raw(frame, writes, reads, 1, 2);
+    note_raw_body(frame, writes, reads, 1, 2, true);
 }
 
+#[cfg(test)]
 fn note_raw(frame: u64, writes: &[(u64, u64)], reads: &[(u64, u64)], weight: u64, row: usize) {
+    note_raw_body(frame, writes, reads, weight, row, false);
+}
+
+fn note_raw_body(frame: u64, writes: &[(u64, u64)], reads: &[(u64, u64)], weight: u64, row: usize, worker: bool) {
+    if writes.is_empty() && reads.is_empty() {
+        return;
+    }
     MINE.with(|cell| {
         let mine = cell.get_or_init(|| {
+            if worker {
+                start_worker();
+            }
             let p = Arc::new(Mutex::new(Pending { frame: u64::MAX, ..Pending::default() }));
             REGISTRY.lock().push(Arc::clone(&p));
             p
         });
         let mut p = mine.lock();
         if p.frame != frame {
+            flush_noted();
             if !p.map.is_empty() {
                 let old = (p.frame, std::mem::take(&mut p.map));
                 if p.done.len() < MAX_DONE {
@@ -85,20 +103,31 @@ fn note_raw(frame: u64, writes: &[(u64, u64)], reads: &[(u64, u64)], weight: u64
             }
             p.frame = frame;
         }
+        let mut full = p.map.len() >= MAX_RANGES;
         for (list, access) in [(writes, Access::Write), (reads, Access::Read)] {
+            let idx = row + access as usize;
             for &(a, n) in list {
                 if n == 0 || a < 0x10000 {
                     continue;
                 }
-                if p.map.len() >= MAX_RANGES && !p.map.contains_key(&(a, n)) {
+                if !full {
+                    p.map.entry((a, n)).or_default()[idx] += weight;
+                    full = p.map.len() >= MAX_RANGES;
+                } else if let Some(w) = p.map.get_mut(&(a, n)) {
+                    w[idx] += weight;
+                } else {
                     DROPPED.fetch_add(1, Relaxed);
-                    continue;
                 }
-                p.map.entry((a, n)).or_default()[row + access as usize] += weight;
             }
         }
     });
-    NOTED.fetch_add(1, Relaxed);
+    let n = NOTED_BATCH.get() + 1;
+    if n >= 64 {
+        NOTED_BATCH.set(0);
+        NOTED.fetch_add(n, Relaxed);
+    } else {
+        NOTED_BATCH.set(n);
+    }
 }
 
 /// The totals `census` would have made for these maps: every distinct range classified once, in ascending
@@ -196,6 +225,7 @@ fn start_worker() {
 }
 
 pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
+    flush_noted();
     drain(true);
     out.push(("placement.defer.noted".into(), NOTED.load(Relaxed)));
     out.push(("placement.defer.frames".into(), FRAMES.load(Relaxed)));

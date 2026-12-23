@@ -39,6 +39,7 @@ pub(super) fn take_slot(
         return Err("P5(b) scattered page table exceeds ring capacity".to_owned());
     }
     let raw = device.device().handle().as_raw();
+    let mut done = timeline.value().unwrap_or(0);
     for _ in 0..20_000 {
         let wait_on = {
             let mut g = POOL.lock();
@@ -50,7 +51,7 @@ pub(super) fn take_slot(
                 });
             }
             let p = g.as_mut().expect("just initialized");
-            p.ring.retire(timeline.value().unwrap_or(0));
+            p.ring.retire(done);
             if let Some(slot) = p.ring.alloc(bytes, 8) {
                 // SAFETY: `page.ptr` is persistently mapped for `PAGE_RING_BYTES`
                 // and `slot` owns `slot.offset .. slot.offset + bytes` exclusively.
@@ -76,6 +77,7 @@ pub(super) fn take_slot(
             timeline.wait(v)?;
             CV.notify_all();
         }
+        done = timeline.value().unwrap_or(0);
     }
     Err("P5(b) scattered page table ring stayed full".to_owned())
 }

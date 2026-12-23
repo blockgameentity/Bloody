@@ -51,8 +51,7 @@ pub(super) fn linear_mip0(ptr: *const u8, desc: &ResourceDesc, needed: u64) -> O
     // Pull WC/UC source sequentially via AVX2 MOVNTDQA before random tiled reads.
     let tiled = super::detile::pull_if_wc(ptr as u64, raw_tiled);
     let mut linear = vec![0u8; total];
-    layout
-        .detile(tiled.as_ref(), 0, 0, &mut linear, row, depth_pitch)
+    super::detile::detile_into(layout, tiled.as_ref(), 0, 0, &mut linear, row, depth_pitch)
         .inspect_err(|_| super::tex_modes::detile_failed(desc))
         .ok()?;
     Some(linear)
@@ -333,6 +332,12 @@ pub(crate) fn is_dirty(key: usize) -> bool {
     super::dirty::is_dirty(key)
 }
 
+/// Snapshot of the lock-free dirty filter for read-only Blood SIMD checks: `(any, filter_on, bits_ptr)`.
+#[inline]
+pub(crate) fn dirty_snapshot() -> (bool, bool, *const u64) {
+    super::dirty::snapshot()
+}
+
 /// Pulls in the filter word [`is_dirty`] reads for `key` (a table scan's prefetch).
 #[inline]
 pub(crate) fn prefetch_dirty(key: usize) {
@@ -530,11 +535,10 @@ pub(crate) fn retire(key: usize) {
 /// Updates `last_used_frame` on `key` when a cached descriptor or image is reused.
 /// Returns whether `key` still has an image.
 pub(crate) fn touch(key: usize) -> bool {
+    let frame = crate::frame::current();
     TARGETS
         .with_ref(key, |target| {
-            target
-                .last_used_frame
-                .store(crate::frame::current(), Ordering::Relaxed);
+            target.touch_frame(frame);
         })
         .is_some()
 }
@@ -542,6 +546,19 @@ pub(crate) fn touch(key: usize) -> bool {
 /// Records that Set 1 `slot` now holds `view_raw` belonging to `key`.
 /// Returns `false` if `key` was already retired or replaced before binding.
 pub(crate) fn note_bound_slot(key: usize, slot: u32, view_raw: u64) -> bool {
+    match TARGETS.with_ref(key, |target| {
+        if !target.owns_view(view_raw) {
+            Some(false)
+        } else if target.bound_slots.contains(&slot) {
+            Some(true)
+        } else {
+            None
+        }
+    }) {
+        Some(Some(res)) => return res,
+        None => return false,
+        Some(None) => {}
+    }
     TARGETS
         .with_mut(key, |target| {
             if !target.owns_view(view_raw) {
@@ -558,6 +575,19 @@ pub(crate) fn note_bound_slot(key: usize, slot: u32, view_raw: u64) -> bool {
 /// Records that Set 2 `slot` now holds storage `view_raw` belonging to `key`.
 /// Returns `false` if `key` was already retired or replaced before binding.
 pub(crate) fn note_bound_storage_slot(key: usize, slot: u32, view_raw: u64) -> bool {
+    match TARGETS.with_ref(key, |target| {
+        if !target.owns_view(view_raw) {
+            Some(false)
+        } else if target.bound_storage_slots.contains(&slot) {
+            Some(true)
+        } else {
+            None
+        }
+    }) {
+        Some(Some(res)) => return res,
+        None => return false,
+        Some(None) => {}
+    }
     TARGETS
         .with_mut(key, |target| {
             if !target.owns_view(view_raw) {

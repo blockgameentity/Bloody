@@ -1,6 +1,7 @@
 //! A submitted list's own draw state, put in force at the top of each of its
 //! passes.
 
+#[cfg(test)]
 use smallvec::SmallVec;
 use victory_vulkan::stream::{Command, Stream};
 
@@ -26,7 +27,13 @@ pub(crate) fn passes(stream: Stream, draw: &Draw, nulls: &[std::sync::Arc<State>
         return stream;
     }
     let openings = stream.commands().iter().filter(|c| opens_pass(c)).count();
-    if openings == 0 && nulls.is_empty() {
+    let has_nulls = !nulls.is_empty();
+    if openings == 0 {
+        // Without a pass opening `current_opening` stays `None`, so no null
+        // bind can be replaced; preserve only the unmatched edge counter.
+        if has_nulls && !draw.opens.is_empty() {
+            edges::unmatched();
+        }
         return stream;
     }
     // The state at each opening, when this list recorded one per opening: a
@@ -42,43 +49,43 @@ pub(crate) fn passes(stream: Stream, draw: &Draw, nulls: &[std::sync::Arc<State>
     let per_open = draw.opens.len() == openings;
     if !per_open {
         edges::unmatched();
+    } else if !has_nulls && draw.opens.iter().all(|s| s.bind.is_none()) {
+        edges::openings_without_pipeline(openings as u64);
+        return stream;
     }
     let mut opened = 0usize;
     let mut null = 0usize;
-    let mut last_graphics_sets: Option<Command> = None;
+    // Track indices inside `with` instead of cloning commands on every draw /
+    // pass opening: descriptor-set and begin-target commands own heap `Vec`s.
+    let mut last_graphics_sets_idx: Option<usize> = None;
+    let mut current_opening_idx: Option<usize> = None;
     let graphics_point = victory_vulkan::stream::handles::graphics();
-    // The formats of the pass a recorded null bind belongs to. A title often
-    // binds after `BeginTarget`, so the following command is not the opening.
-    let mut current_opening: Option<Command> = None;
     let commands = stream.into_commands();
     // Up to sixteen commands follow each opening: bind, sets, the dynamic block, vertex, index.
     let mut with = Vec::with_capacity(commands.len() + openings * 16);
     for command in commands {
-        match &command {
+        let is_gfx_sets = match &command {
             Command::PushDescriptorBuffer { point, .. }
-            | Command::BindDescriptorSets { point, .. }
-                if *point == graphics_point =>
-            {
-                last_graphics_sets = Some(command.clone());
-            }
-            _ => {}
-        }
-        let put: SmallVec<[Command; 16]> = if opens_pass(&command) {
+            | Command::BindDescriptorSets { point, .. } => *point == graphics_point,
+            _ => false,
+        };
+        let is_opening = opens_pass(&command);
+        let inject_state = if is_opening {
             let at = if per_open { &*draw.opens[opened] } else { &**draw };
             opened += 1;
             if at.bind.is_none() {
                 edges::opening_without_pipeline();
-                SmallVec::new()
+                None
             } else {
-                at_opening(at, &command, true, last_graphics_sets.as_ref())
+                Some(at)
             }
         } else {
-            SmallVec::new()
+            None
         };
-        let replace = if null_bind(&command) {
+        let replace = if has_nulls && null < nulls.len() && null_bind(&command, graphics_point) {
             let original = nulls.get(null).and_then(|state| {
                 let (_, shaders) = state.bind.as_ref()?;
-                let opening = current_opening.as_ref()?;
+                let opening = current_opening_idx.map(|i| &with[i])?;
                 super::vulkan::bind_in_at_submission(state, shaders, opening)
             });
             null += 1;
@@ -86,38 +93,49 @@ pub(crate) fn passes(stream: Stream, draw: &Draw, nulls: &[std::sync::Arc<State>
         } else {
             None
         };
-        if opens_pass(&command) {
-            current_opening = Some(command.clone());
-        } else if matches!(command, Command::EndRendering) {
-            current_opening = None;
-        }
+        let pushed_idx = with.len();
+        let is_end_rendering = has_nulls && matches!(command, Command::EndRendering);
         with.push(replace.unwrap_or(command));
-        with.extend(put);
+        if is_gfx_sets {
+            last_graphics_sets_idx = Some(pushed_idx);
+        }
+        if is_opening {
+            if let Some(at) = inject_state {
+                let sets_cmd = last_graphics_sets_idx.map(|i| with[i].clone());
+                append_at_opening(&mut with, pushed_idx, at, true, sets_cmd);
+            }
+            if has_nulls {
+                current_opening_idx = Some(pushed_idx);
+            }
+        } else if is_end_rendering {
+            current_opening_idx = None;
+        }
     }
     Stream::from_commands(with)
 }
 
-fn null_bind(command: &Command) -> bool {
+fn null_bind(command: &Command, graphics_point: ash::vk::PipelineBindPoint) -> bool {
     matches!(
         command,
         Command::BindPipeline { point, pipeline, .. }
-            if *point == victory_vulkan::stream::handles::graphics()
+            if *point == graphics_point
                 && victory_vulkan::stream::handles::pipeline_raw(*pipeline) == 0
     )
 }
 
-/// What goes in after the command `opening`, which opens a pass, for the list
-/// state `draw` held there.
-fn at_opening(
+/// Appends what goes in after the pass-opening command at `out[opening_idx]`
+/// for the list state `draw` held there.
+fn append_at_opening(
+    out: &mut Vec<Command>,
+    opening_idx: usize,
     draw: &State,
-    opening: &Command,
     submission: bool,
-    stream_sets: Option<&Command>,
-) -> SmallVec<[Command; 16]> {
-    let mut put = SmallVec::new();
+    stream_sets: Option<Command>,
+) {
     let Some((bind, shaders)) = &draw.bind else {
-        return put;
+        return;
     };
+    let opening = &out[opening_idx];
     // The pipeline is fixed to the attachment formats of the pass it
     // was made for, so the bind this list needs is the one for *this*
     // pass -- the remembered command is right only when the formats
@@ -133,21 +151,27 @@ fn at_opening(
     {
         super::unbound::note("pass_open", draw, shaders, false);
     }
+    let waiting = matches!(opening, Command::BeginTarget { .. });
+    let block = match opening {
+        Command::BeginTarget { color, depth, .. } => {
+            super::dynamic::block_in(draw, color.len(), depth.is_some())
+        }
+        _ => super::dynamic::block(draw),
+    };
     // P1 (`VICTORY_DESC_HEAP=1`): the title's descriptor heap, bound once per
     // pass. Vulkan's heap binding is command-buffer state like a pipeline, so
     // it has to be re-bound wherever the buffer's state is re-established —
     // which is exactly here. `bind_command` answers `None` unless the run
     // opened a mirror, so today's path emits nothing.
     if let Some(heaps) = victory_vulkan::desc_heap::bind_command() {
-        put.push(heaps);
+        out.push(heaps);
     }
     // With async compilation, `made` is also `None` while this pass's
     // pipeline is still being made. The remembered bind may have been made
     // for another pass's attachment formats, and submitting it here would
     // draw through that incompatible pipeline. As with a pending bind, use
     // no pipeline and let the next submission retry the pass-correct one.
-    let waiting = matches!(opening, Command::BeginTarget { .. });
-    put.push(made.unwrap_or_else(|| {
+    out.push(made.unwrap_or_else(|| {
         if waiting {
             Command::unbind(victory_vulkan::stream::handles::graphics())
         } else {
@@ -157,28 +181,38 @@ fn at_opening(
     // And the descriptor sets that bind belongs with: a pipeline
     // without them is `-08600`. Prefer this stream's own last graphics sets
     // so we never stomp them with another concurrently-recording list's slice.
-    if let Some(sets) = stream_sets.cloned().or_else(super::vulkan::sets_command) {
-        put.push(sets);
+    if let Some(sets) = stream_sets.or_else(super::vulkan::sets_command) {
+        out.push(sets);
     }
     // The dynamic state the pipeline leaves to the list, for *this* pass:
     // topology, vertex input, blend, depth and stencil. The whole block, not
     // a change: whatever the stream set before is not this pass's to assume.
-    let block = match opening {
-        Command::BeginTarget { color, depth, .. } => super::dynamic::block_in(draw, color.len(), depth.is_some()),
-        _ => super::dynamic::block(draw),
-    };
     if let Some(block) = block {
-        put.extend(super::dynamic::commands(&block));
+        out.extend(block.iter().cloned().map(Command::Dynamic));
     }
     // Without the vertex and index binds the list that draws is
     // `VUID-vkCmdDraw-None-04007`.
     if let Some(vertex) = &draw.vertex {
-        put.push(vertex.clone());
+        out.push(vertex.clone());
     }
     if let Some(index) = &draw.index {
-        put.push(index.clone());
+        out.push(index.clone());
     }
-    put
+}
+
+/// What goes in after the command `opening`, which opens a pass, for the list
+/// state `draw` held there.
+#[cfg(test)]
+fn at_opening(
+    draw: &State,
+    opening: &Command,
+    submission: bool,
+    stream_sets: Option<&Command>,
+) -> SmallVec<[Command; 16]> {
+    let mut out = Vec::with_capacity(17);
+    out.push(opening.clone());
+    append_at_opening(&mut out, 0, draw, submission, stream_sets.cloned());
+    out.into_iter().skip(1).collect()
 }
 
 /// What the submission found where a list's own draw state was missing.
@@ -237,6 +271,22 @@ pub(crate) mod edges {
     /// A pass opened with no pipeline set on its list at that moment.
     pub(crate) fn opening_without_pipeline() {
         say(&OPENINGS, "a pass opened with no pipeline set: it starts without one");
+    }
+
+    /// Multiple pass openings on a list whose openings all had no pipeline set.
+    pub(crate) fn openings_without_pipeline(count: u64) {
+        if count == 0 {
+            return;
+        }
+        let prev = OPENINGS.fetch_add(count, Ordering::Relaxed);
+        let next = prev + count;
+        if prev < 8 || next.is_power_of_two() || prev.leading_zeros() != next.leading_zeros() {
+            tracing::warn!(
+                n = next,
+                totals = ?totals(),
+                "a pass opened with no pipeline set: it starts without one"
+            );
+        }
     }
 
     /// A list whose pass-open records and stream openings differ in number.
@@ -304,5 +354,144 @@ mod tests {
         let _serial = crate::test_serial::lock();
         let stream = Stream::from_commands(vec![draw()]);
         assert_eq!(passes(stream, &Draw::default(), &[]).len(), 1);
+    }
+
+    #[test]
+    fn stream_without_pass_openings_is_noop_even_with_nulls() {
+        let _serial = crate::test_serial::lock();
+        use std::sync::Arc;
+        use ash::vk::Handle as _;
+        use victory_vulkan::stream::handles::graphics;
+
+        let null_bind = Command::BindPipeline {
+            point: graphics(),
+            pipeline: ash::vk::Pipeline::from_raw(0),
+            layout: Default::default(),
+        };
+        let state = State {
+            bind: Some((
+                Command::BindPipeline {
+                    point: graphics(),
+                    pipeline: ash::vk::Pipeline::from_raw(1),
+                    layout: Default::default(),
+                },
+                Arc::default(),
+            )),
+            ..State::default()
+        };
+        // Seed list state with a bound pipeline using draw_state helpers.
+        let fake_list = 0x5500usize as crate::object::This;
+        crate::pipeline::draw_state::edit(fake_list, |s| *s = state.clone());
+        let draw_state = crate::pipeline::draw_state::snapshot(fake_list);
+        crate::pipeline::draw_state::reset(fake_list);
+
+        let before_unmatched = edges::totals()[3];
+        let stream = Stream::from_commands(vec![draw(), null_bind]);
+        let ptr_before = stream.commands().as_ptr();
+        let out = passes(stream, &draw_state, &[Arc::new(state)]);
+        assert_eq!(out.commands().as_ptr(), ptr_before, "zero-copy no-op");
+        assert_eq!(out.len(), 2);
+        assert_eq!(edges::totals()[3], before_unmatched);
+    }
+
+    #[test]
+    fn all_empty_openings_fast_path_counts_and_skips_copy() {
+        let _serial = crate::test_serial::lock();
+        use std::sync::Arc;
+        use ash::vk::Handle as _;
+        use victory_vulkan::stream::handles::graphics;
+
+        let fake_list = 0x5508usize as crate::object::This;
+        // Two openings with no pipeline set, then bind a pipeline at end.
+        crate::pipeline::draw_state::note_pass_open(fake_list);
+        crate::pipeline::draw_state::note_pass_open(fake_list);
+        crate::pipeline::draw_state::edit(fake_list, |s| {
+            s.bind = Some((
+                Command::BindPipeline {
+                    point: graphics(),
+                    pipeline: ash::vk::Pipeline::from_raw(1),
+                    layout: Default::default(),
+                },
+                Arc::default(),
+            ));
+        });
+        let draw_state = crate::pipeline::draw_state::snapshot(fake_list);
+        crate::pipeline::draw_state::reset(fake_list);
+
+        let before_openings = edges::totals()[2];
+        let stream = Stream::from_commands(vec![target(), Command::EndRendering, target()]);
+        let ptr_before = stream.commands().as_ptr();
+        let out = passes(stream, &draw_state, &[]);
+        assert_eq!(out.commands().as_ptr(), ptr_before, "zero-copy no-op");
+        assert_eq!(out.len(), 3);
+        assert_eq!(edges::totals()[2], before_openings + 2);
+    }
+
+    #[test]
+    fn passes_reinjects_latest_graphics_sets_at_each_opening_without_compute_pollution() {
+        let _serial = crate::test_serial::lock();
+        use std::sync::Arc;
+        use ash::vk::Handle as _;
+        use victory_vulkan::stream::handles::{compute, graphics};
+
+        let fake_list = 0x5510usize as crate::object::This;
+        let bind_cmd = Command::BindPipeline {
+            point: graphics(),
+            pipeline: ash::vk::Pipeline::from_raw(1),
+            layout: Default::default(),
+        };
+        crate::pipeline::draw_state::edit(fake_list, |s| {
+            s.bind = Some((bind_cmd.clone(), Arc::default()));
+        });
+        crate::pipeline::draw_state::note_pass_open(fake_list);
+        crate::pipeline::draw_state::note_pass_open(fake_list);
+        let draw_state = crate::pipeline::draw_state::snapshot(fake_list);
+        crate::pipeline::draw_state::reset(fake_list);
+
+        let gfx_sets_1 = Command::BindDescriptorSets {
+            point: graphics(),
+            layout: Default::default(),
+            first_set: 0,
+            sets: vec![],
+            dynamic_offsets: vec![512],
+        };
+        let gfx_sets_2 = Command::BindDescriptorSets {
+            point: graphics(),
+            layout: Default::default(),
+            first_set: 0,
+            sets: vec![],
+            dynamic_offsets: vec![1024],
+        };
+        let cmp_sets = Command::BindDescriptorSets {
+            point: compute(),
+            layout: Default::default(),
+            first_set: 0,
+            sets: vec![],
+            dynamic_offsets: vec![9999],
+        };
+        let stream = Stream::from_commands(vec![
+            gfx_sets_1,
+            gfx_sets_2,
+            cmp_sets,
+            target(),
+            draw(),
+            Command::EndRendering,
+            target(),
+        ]);
+        let out = passes(stream, &draw_state, &[]);
+        let injected_offsets: Vec<u32> = out
+            .commands()
+            .iter()
+            .skip(3) // skip original gfx_sets_1, gfx_sets_2, cmp_sets
+            .filter_map(|c| match c {
+                Command::BindDescriptorSets { point, dynamic_offsets, .. }
+                    if *point == graphics() =>
+                {
+                    dynamic_offsets.first().copied()
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(injected_offsets, vec![1024, 1024]);
     }
 }

@@ -173,8 +173,14 @@ fn the_rule_takes_barriers_in_front_of_a_first_draw_only() {
     assert_eq!(found(&[begin(100), bar.clone(), Command::EndRendering]), [] as [usize; 0]);
     assert_eq!(found(&[begin(100), bar.clone()]), [] as [usize; 0]);
     assert_eq!(found(&[begin(100), Command::Barrier(vec![link(&mut Rng(1))]), draw.clone()]), [] as [usize; 0]);
-    // A clamp batch in front of a command ends the search.
-    assert!(before_draws_of(&[begin(100), bar.clone(), draw], 0, |i| i == 2, |_, _| true).is_empty());
+    // A clamp batch in front of the first draw is hoisted together with the barriers before it.
+    let (found_clamp, clamp_at) = super::before_draws_with_clamp_of(&[begin(100), bar.clone(), draw.clone()], 0, |i| i == 2, |_, _| true);
+    assert_eq!(found_clamp.as_slice(), [1]);
+    assert_eq!(clamp_at, Some(2));
+    // A clamp batch in front of a non-draw command still ends the search.
+    let (found_mid, clamp_mid) = super::before_draws_with_clamp_of(&[begin(100), bar.clone(), state, draw], 0, |i| i == 2, |_, _| true);
+    assert!(found_mid.is_empty());
+    assert_eq!(clamp_mid, None);
 }
 
 // ---- Split barriers ----
@@ -334,12 +340,11 @@ fn only_begin_halves_with_a_sure_end_are_dropped() {
 
 // ---- The elision plan (`VICTORY_BARRIER_ELIDE`, off by default) ----
 
-/// The plan drops a barrier an earlier one covers when no work since ran in its source stages, but
-/// the dropped one may have continued a chain through a transition recorded after the cover: here
-/// from a copy's read, through an image barrier, to a later draw's write. Random streams find the
-/// same through the pass's own transitions, which the plan never sees.
+/// Previously, the elision plan dropped barrier 4 even though it continued a
+/// chain through the image transition recorded after the covering barrier.
+/// With transitions modelled as `Event::Dep`, the plan now keeps barrier 4.
 #[test]
-fn the_elision_plan_can_lose_a_chain_through_a_transition() {
+fn the_elision_plan_keeps_a_chain_through_a_transition() {
     let scoped = |src_stage, dst_stage| {
         Command::Barrier(vec![Barrier::MemoryScoped {
             src_stage,
@@ -370,15 +375,127 @@ fn the_elision_plan_can_lose_a_chain_through_a_transition() {
     let read = Access { res: 0, write: false, stage: S::COPY, access: A::TRANSFER_READ };
     let write = Access { res: 0, write: true, stage: S::FRAGMENT_SHADER, access: A::SHADER_STORAGE_WRITE };
     let plan = crate::frame_graph::elide::plan(&commands);
-    assert_eq!(plan.dropped, [(4, 0)]);
-    let thinned: Vec<Command> = commands
-        .iter()
-        .enumerate()
-        .filter(|(at, _)| *at != 4)
-        .map(|(_, c)| c.clone())
-        .collect();
-    assert!(issue(&commands, false).orders(1, read, 5, write));
-    assert!(!issue(&thinned, false).orders(1, read, 4, write));
+    assert!(plan.dropped.is_empty(), "transition must preserve barrier 4: {:?}", plan.dropped);
+    let old = issue(&commands, false);
+    let new = super::hb::issue_with_opts(&commands, false, |_| false, Some(&plan));
+    assert!(old.orders(1, read, 5, write));
+    assert!(new.orders(1, read, 5, write));
+}
+
+#[test]
+fn the_elision_plan_loses_no_ordering() {
+    let mut rng = Rng(0xd1b5_4a32_d192_ed03);
+    let mut elided = 0usize;
+    let mut ordered = 0usize;
+    for seed in 0..STREAMS {
+        let (commands, accesses) = stream(&mut rng, seed % 2 == 0);
+        let has_clamp = seed % 3 == 0;
+        let clamp_at: Vec<usize> = if has_clamp {
+            commands
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| crate::stream_opt::is_draw(c))
+                .filter(|(i, _)| (*i + seed as usize) % 2 == 0)
+                .map(|(i, _)| i)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let starts_batch = |i: usize| clamp_at.contains(&i);
+        let plan = crate::frame_graph::elide::plan_with_clamp(&commands, |_, _| true, starts_batch);
+        elided += plan.dropped.len();
+        for early in [false, true] {
+            let old = super::hb::issue_with_opts(&commands, early, starts_batch, None);
+            let new = super::hb::issue_with_opts(&commands, early, starts_batch, Some(&plan));
+            assert_eq!(
+                lost(&old, &new, &accesses),
+                [],
+                "stream {seed} early={early} clamp={clamp_at:?} dropped={:?}{}",
+                plan.dropped,
+                show(&commands)
+            );
+            ordered += Issued::pairs(&accesses).filter(|&(i, a, j, b)| old.orders(i, a, j, b)).count();
+        }
+    }
+    assert!(elided > 500 && ordered > 10_000, "elided {elided}, ordered {ordered}");
+}
+
+#[test]
+fn early_barriers_with_clamp_lose_no_ordering() {
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let mut hoisted_clamps = 0usize;
+    let mut ordered = 0usize;
+    for seed in 0..STREAMS {
+        let (commands, accesses) = stream(&mut rng, seed % 2 == 0);
+        let clamp_at: Vec<usize> = commands
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| crate::stream_opt::is_draw(c))
+            .filter(|(i, _)| (*i + seed as usize) % 2 == 0)
+            .map(|(i, _)| i)
+            .collect();
+        let starts_batch = |i: usize| clamp_at.contains(&i);
+        hoisted_clamps += commands
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| matches!(c, Command::BeginTarget { .. }))
+            .filter(|(at, _)| super::before_draws_with_clamp_of(&commands, *at, starts_batch, |_, _| true).1.is_some())
+            .count();
+        let old = super::hb::issue_with_opts(&commands, false, starts_batch, None);
+        let new = super::hb::issue_with_opts(&commands, true, starts_batch, None);
+        assert_eq!(
+            lost(&old, &new, &accesses),
+            [],
+            "stream {seed} clamp={clamp_at:?}{}",
+            show(&commands)
+        );
+        ordered += Issued::pairs(&accesses).filter(|&(i, a, j, b)| old.orders(i, a, j, b)).count();
+    }
+    assert!(hoisted_clamps > 100 && ordered > 10_000, "hoisted_clamps {hoisted_clamps}, ordered {ordered}");
+}
+
+#[test]
+fn enhanced_barrier_read_to_read_and_indirect_guard() {
+    use crate::command::enhanced_memory_barrier_with as emb;
+    const SYNC_COMPUTE: u32 = 0x80;
+    const SYNC_PIXEL: u32 = 0x10;
+    const SYNC_ALL_SHADING: u32 = 0x1000;
+    const ACC_UAV: u32 = 0x10;
+    const ACC_DS_READ: u32 = 0x40;
+    const ACC_SRV: u32 = 0x80;
+    const ACC_NO_ACCESS: u32 = 0x8000_0000;
+
+    // Same-scope concrete read-to-read is dropped even with drop_cross_r2r = false.
+    assert!(emb(&[[SYNC_COMPUTE, SYNC_COMPUTE, ACC_SRV, ACC_SRV]], false).is_none());
+    assert!(emb(&[[SYNC_ALL_SHADING, SYNC_COMPUTE, ACC_SRV, ACC_SRV]], false).is_none());
+
+    // Cross-stage concrete read-to-read is kept by default without DRAW_INDIRECT inflation,
+    // and dropped when VICTORY_BARRIER_DROP_R2R=1.
+    let Some(Barrier::MemoryScoped { src_stage, dst_stage, src_access, dst_access }) =
+        emb(&[[SYNC_COMPUTE, SYNC_PIXEL, ACC_SRV, ACC_SRV]], false)
+    else {
+        panic!("expected cross-stage read-to-read to stay when drop_cross_r2r=false");
+    };
+    assert_eq!(src_stage, S::COMPUTE_SHADER);
+    assert_eq!(dst_stage, S::FRAGMENT_SHADER);
+    assert!(src_access.is_empty());
+    assert_eq!(dst_access, A::SHADER_READ);
+    assert!(emb(&[[SYNC_COMPUTE, SYNC_PIXEL, ACC_SRV, ACC_SRV]], true).is_none());
+
+    // COMMON (0), DS_READ (0x40), SPLIT, and NO_ACCESS with sync are preserved.
+    assert!(emb(&[[SYNC_COMPUTE, SYNC_COMPUTE, 0, 0]], true).is_some());
+    assert!(emb(&[[SYNC_PIXEL, SYNC_PIXEL, ACC_DS_READ, ACC_DS_READ]], true).is_some());
+    assert!(emb(&[[SYNC_COMPUTE, SYNC_SPLIT, ACC_SRV, ACC_SRV]], true).is_some());
+    assert!(emb(&[[SYNC_COMPUTE, SYNC_COMPUTE, ACC_NO_ACCESS, ACC_NO_ACCESS]], true).is_some());
+
+    // Mixed read-to-read + write keeps the write barrier.
+    let Some(Barrier::MemoryScoped { src_access, dst_stage, .. }) =
+        emb(&[[SYNC_COMPUTE, SYNC_COMPUTE, ACC_SRV, ACC_SRV], [SYNC_COMPUTE, SYNC_COMPUTE, ACC_UAV, ACC_UAV]], true)
+    else {
+        panic!("expected mixed barrier to stay");
+    };
+    assert_eq!(src_access, A::SHADER_WRITE);
+    assert!(dst_stage.contains(S::DRAW_INDIRECT));
 }
 
 /// A stream as text, for a failure message.

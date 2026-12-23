@@ -124,24 +124,30 @@ use table::Snapshot;
 
 
 /// Whether the switch is on and a discrete GPU can serve shadows.
+#[inline]
 pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_SHADOW").is_none_or(|v| v != "0")) {
-        return false;
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match STATE.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_enabled(&STATE),
     }
-    static READY: OnceLock<bool> = OnceLock::new();
-    if let Some(&r) = READY.get() {
-        return r;
+}
+
+#[cold]
+fn init_enabled(state: &std::sync::atomic::AtomicU8) -> bool {
+    if std::env::var_os("VICTORY_VRAM_SHADOW").is_some_and(|v| v == "0") {
+        state.store(1, Relaxed);
+        return false;
     }
     // Decided once a device exists (`unified_memory` answers false before that).
     if crate::record::shared().is_none() {
         return false;
     }
-    *READY.get_or_init(|| {
-        let ok = !crate::devmem::unified_memory();
-        tracing::info!(on = ok, "VICTORY_VRAM_SHADOW: GPU-written byte ranges are served from device-local shadows");
-        ok
-    })
+    let ok = !crate::devmem::unified_memory();
+    tracing::info!(on = ok, "VICTORY_VRAM_SHADOW: GPU-written byte ranges are served from device-local shadows");
+    state.store(if ok { 2 } else { 1 }, Relaxed);
+    ok
 }
 
 fn knob(name: &str, default: u64) -> u64 {
@@ -264,13 +270,56 @@ struct Reg {
 static REG: LazyLock<Mutex<Reg>> = LazyLock::new(Default::default);
 /// The ranges of `REG`, for lock-free lookups. Written under `REG`.
 static PUBLISHED: LazyLock<ArcSwap<Snapshot>> = LazyLock::new(|| ArcSwap::from_pointee(Snapshot::default()));
+static PUB_SEQ: AtomicU64 = AtomicU64::new(0);
+static PUB_DONE_SEQ: AtomicU64 = AtomicU64::new(0);
+static TRAPPED_EYTZ: LazyLock<ArcSwap<(u64, victory_blood::range_scan::EytzRanges)>> =
+    LazyLock::new(|| ArcSwap::from_pointee((u64::MAX, victory_blood::range_scan::EytzRanges::default())));
 static LIVE: AtomicU64 = AtomicU64::new(0);
+static SHADOW_MIN_VA: AtomicU64 = AtomicU64::new(u64::MAX);
+static SHADOW_MAX_VA: AtomicU64 = AtomicU64::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Generation counter started before a shadow snapshot publish (matches `pub_done_seq()` when quiescent).
+#[inline]
+pub(crate) fn pub_seq() -> u64 {
+    PUB_SEQ.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Generation counter stored after `PUBLISHED` finishes updating.
+#[inline]
+pub(crate) fn pub_done_seq() -> u64 {
+    PUB_DONE_SEQ.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[inline]
+fn may_overlap(start: u64, len: u64) -> bool {
+    if LIVE.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
+    let end = start.saturating_add(len.max(1));
+    let min_va = SHADOW_MIN_VA.load(std::sync::atomic::Ordering::Acquire);
+    let max_va = SHADOW_MAX_VA.load(std::sync::atomic::Ordering::Acquire);
+    end > min_va && start < max_va
+}
 
 /// Replaces the published snapshot (the caller holds `REG`).
 fn publish(snap: Snapshot) {
-    LIVE.store(snap.len() as u64, Relaxed);
+    use std::sync::atomic::Ordering::{AcqRel, Release};
+    let all = snap.overlapping(0, u64::MAX);
+    let new_min = all.first().map_or(u64::MAX, |(p, _)| p.start);
+    let new_max = all.iter().map(|(p, _)| p.end).max().unwrap_or(0);
+    let seq = PUB_SEQ.fetch_add(1, AcqRel).wrapping_add(1);
+    SHADOW_MIN_VA.fetch_min(new_min, Release);
+    SHADOW_MAX_VA.fetch_max(new_max, Release);
+    if crate::resource::range_blood::enabled() {
+        let eytz = victory_blood::range_scan::EytzRanges::from_spans(snap.trapped_spans());
+        TRAPPED_EYTZ.store(Arc::new((seq, eytz)));
+    }
+    LIVE.store(snap.len() as u64, Release);
     PUBLISHED.store(Arc::new(snap));
+    SHADOW_MIN_VA.store(new_min, Release);
+    SHADOW_MAX_VA.store(new_max, Release);
+    PUB_DONE_SEQ.store(seq, Release);
 }
 
 // ---- counters ----
@@ -381,16 +430,76 @@ fn hits_by_frame() -> bool {
     *V.get_or_init(|| !std::env::var("VICTORY_VRAM_SHADOW_HITS").is_ok_and(|v| v == "thread"))
 }
 
-/// A dispatch's UAV buffer extents `(address, bytes)` (`taint::on_dispatch`).
-pub(crate) fn note_ranges(list: usize, ranges: &[(u64, u64)]) {
-    if !enabled() {
+/// Cached immutable range-filtering config read once per dispatch (`note_dispatch` / `note_ranges`).
+#[derive(Clone, Copy)]
+pub(super) struct RangeCfg {
+    pub(super) hits_by_frame: bool,
+    pub(super) min_bytes: u64,
+    pub(super) max_bytes: u64,
+    pub(super) small_enabled: bool,
+    pub(super) small_only: bool,
+    pub(super) small_min: u64,
+    pub(super) small_max: u64,
+    pub(super) medium_enabled: bool,
+    pub(super) small_kernels_empty: bool,
+}
+
+impl RangeCfg {
+    #[inline]
+    fn is_small_or_medium(&self, len: u64) -> bool {
+        (self.small_enabled && len >= self.small_min && len <= self.small_max && len < self.min_bytes)
+            || (self.medium_enabled && len > self.small_max && len < self.min_bytes && len >= MIN_PAGES * 4096)
+    }
+
+    #[inline]
+    fn is_candidate_len(&self, len: u64) -> bool {
+        len <= self.max_bytes && (self.is_small_or_medium(len) || (len >= self.min_bytes && !self.small_only))
+    }
+
+    #[inline]
+    fn kernel_filter_matters(&self, ranges: &[(u64, u64)]) -> bool {
+        !self.small_kernels_empty && ranges.iter().any(|&(_, len)| self.is_small_or_medium(len))
+    }
+}
+
+pub(super) fn range_cfg() -> &'static RangeCfg {
+    static CFG: OnceLock<RangeCfg> = OnceLock::new();
+    CFG.get_or_init(|| {
+        let small_enabled = small_enabled();
+        let small_kernels_empty = small_kernels().is_empty();
+        RangeCfg {
+            hits_by_frame: hits_by_frame(),
+            min_bytes: min_bytes(),
+            max_bytes: max_bytes(),
+            small_enabled,
+            small_only: small_only(),
+            small_min: small_min(),
+            small_max: small_max(),
+            medium_enabled: small_enabled && !small_kernels_empty && raybin::var("VICTORY_VRAM_SHADOW_MEDIUM").is_none_or(|v| v != "0"),
+            small_kernels_empty,
+        }
+    })
+}
+
+/// Combined dispatch hook for `taint::notes` (caller already checked `enabled()`).
+pub(crate) fn note_dispatch(list: usize, ranges: &[(u64, u64)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let cfg = range_cfg();
+    scratch::note_with(list, ranges, cfg.min_bytes, cfg.max_bytes);
+    note_ranges_with(list, ranges, cfg);
+}
+
+fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg) {
+    if ranges.is_empty() || !ranges.iter().any(|&(s, l)| s >= 0x10000 && cfg.is_candidate_len(l)) {
         return;
     }
     let mut kernel_ok = None;
-    let frame = if hits_by_frame() { crate::frame::current() } else { u64::MAX };
+    let frame = if cfg.hits_by_frame { crate::frame::current() } else { u64::MAX };
     // A list this thread already noted in this frame, every range of it known: nothing to do (`VICTORY_NOTE_REPEAT`; the
     // kernel filter reads the list's shader, which the list of ranges does not say).
-    let repeat = (super::note_repeat::enabled() && !kernel_filter_matters(ranges)).then(|| {
+    let repeat = (super::note_repeat::enabled() && !cfg.kernel_filter_matters(ranges)).then(|| {
         (super::note_repeat::Repeat::key(ranges), frame.wrapping_add(SEEN_CLEARS.with(std::cell::Cell::get) << 40))
     });
     if let Some((key, epoch)) = repeat
@@ -399,11 +508,13 @@ pub(crate) fn note_ranges(list: usize, ranges: &[(u64, u64)]) {
         return;
     }
     let mut pure = true;
+    let mut fresh_buf: smallvec::SmallVec<[(u64, u64); 8]> = smallvec::SmallVec::new();
+    let mut any_cand = false;
     for &(start, len) in ranges {
-        if start < 0x10000 || len > max_bytes() {
+        if start < 0x10000 || len > cfg.max_bytes {
             continue;
         }
-        if is_small_len(len) || is_medium_len(len) {
+        if cfg.is_small_or_medium(len) {
             let ok = *kernel_ok.get_or_insert_with(|| {
                 let filter = small_kernels();
                 filter.is_empty() || crate::indirect_audit::current_compute_shader(list).is_some_and(|(h, _, _)| kernel_allowed(filter, &h))
@@ -411,32 +522,50 @@ pub(crate) fn note_ranges(list: usize, ranges: &[(u64, u64)]) {
             if !ok {
                 continue;
             }
-        } else if len < min_bytes() || small_only() {
+        } else if len < cfg.min_bytes || cfg.small_only {
             continue;
         }
-        let fresh = SEEN.with(|s| {
+        any_cand = true;
+        fresh_buf.push((start, len));
+    }
+    if any_cand {
+        SEEN.with(|s| {
             let mut s = s.borrow_mut();
-            if s.len() > 1 << 14 {
-                s.clear();
-                SEEN_CLEARS.with(|c| c.set(c.get() + 1));
+            for &(start, len) in &fresh_buf {
+                if s.len() > 1 << 14 {
+                    s.clear();
+                    SEEN_CLEARS.with(|c| c.set(c.get() + 1));
+                }
+                let fresh = match s.entry((start, len)) {
+                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                        if *e.get() == frame {
+                            false
+                        } else {
+                            e.insert(frame);
+                            true
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(frame);
+                        true
+                    }
+                };
+                if !fresh {
+                    continue;
+                }
+                pure = false;
+                life::start_worker();
+                let mut c = CANDS.lock();
+                if c.seen.len() > 4096 {
+                    continue;
+                }
+                let e = c.seen.entry((start, len)).or_insert_with(|| {
+                    C_CANDIDATES.fetch_add(1, Relaxed);
+                    Cand { hits: 0, first: std::time::Instant::now(), frame: u64::MAX - 1, said: false }
+                });
+                e.hit(frame);
             }
-            // By thread (`frame == MAX`): once per thread. By frame: once per thread and frame.
-            s.insert((start, len), frame) != Some(frame)
         });
-        if !fresh {
-            continue;
-        }
-        pure = false;
-        life::start_worker();
-        let mut c = CANDS.lock();
-        if c.seen.len() > 4096 {
-            continue;
-        }
-        let e = c.seen.entry((start, len)).or_insert_with(|| {
-            C_CANDIDATES.fetch_add(1, Relaxed);
-            Cand { hits: 0, first: std::time::Instant::now(), frame: u64::MAX - 1, said: false }
-        });
-        e.hit(frame);
     }
     if pure
         && let Some((key, _)) = repeat
@@ -448,10 +577,9 @@ pub(crate) fn note_ranges(list: usize, ranges: &[(u64, u64)]) {
     }
 }
 
-/// Whether the small-kernel filter decides anything for a list with these ranges: only a range of small or medium size is
-/// proposed by kernel, so a list without one is the same whichever program the list holds (`note_repeat` may skip it).
+#[cfg(test)]
 fn kernel_filter_matters(ranges: &[(u64, u64)]) -> bool {
-    !small_kernels().is_empty() && ranges.iter().any(|&(_, len)| is_small_len(len) || is_medium_len(len))
+    range_cfg().kernel_filter_matters(ranges)
 }
 
 /// The candidates ripe for a shadow now, removed from the list. One that has waited long without the hits is
@@ -473,13 +601,16 @@ fn ripe() -> Vec<(u64, u64)> {
 
 /// Whether the 64 KiB page at `va` must stay off the tile promoter: a shadow's bytes touch its granule (a tile
 /// of an edge granule would answer the view's edge bytes before the shadow's window does).
+#[inline]
 pub(crate) fn keep_off_tiles(va: u64) -> bool {
-    LIVE.load(Relaxed) != 0 && PUBLISHED.load().owns_granule(va / GRANULE, GRANULE)
+    let g = va / GRANULE;
+    may_overlap(g * GRANULE, GRANULE) && PUBLISHED.load().owns_granule(g, GRANULE)
 }
 
 /// Whether a live shadow serves every byte of `[start, start + len)` (the placement census: VRAM).
+#[inline]
 pub(crate) fn serves(start: u64, len: u64) -> bool {
-    LIVE.load(Relaxed) != 0 && PUBLISHED.load().cover(start, len).0 == Cover::Inside
+    may_overlap(start, len) && PUBLISHED.load().cover(start, len).0 == Cover::Inside
 }
 
 /// The shadow `id`, with `REG` released before the caller goes on. Never write `if let Some(sh) =
@@ -491,16 +622,54 @@ fn shadow(id: u64) -> Option<Arc<Shadow>> {
     reg.by_id.get(&id).cloned()
 }
 
-/// A view or root `[start, start + len)` is about to be resolved (`keep_whole`): one that has bytes both
-/// inside and outside a shadow has no single address, the shadow goes home first.
-pub(crate) fn check_view(start: u64, len: u64) {
-    if LIVE.load(Relaxed) == 0 {
-        return;
+struct LocalCheck {
+    seq: u64,
+    spans: Vec<(u64, u64)>,
+}
+
+thread_local! {
+    static LOCAL_CHECK: std::cell::RefCell<LocalCheck> = const {
+        std::cell::RefCell::new(LocalCheck { seq: u64::MAX, spans: Vec::new() })
+    };
+}
+
+/// Equivalent to `Snapshot::cover(start, len).0 == Cover::Straddles` over sorted disjoint `(start, end)` spans.
+#[inline]
+fn straddles_any(spans: &[(u64, u64)], start: u64, len: u64) -> bool {
+    let end = start.saturating_add(len.max(1));
+    let i = spans.partition_point(|&(_, p_end)| p_end <= start);
+    match spans.get(i) {
+        Some(&(p_start, p_end)) if p_start < end => !(start >= p_start && end <= p_end),
+        _ => false,
     }
-    let (cover, hit) = PUBLISHED.load().cover(start, len);
-    if cover != Cover::Straddles || hit.is_none() {
-        return;
+}
+
+#[cold]
+fn check_view_miss(start: u64, len: u64, seq: u64) {
+    use std::sync::atomic::Ordering::Acquire;
+    let done = PUB_DONE_SEQ.load(Acquire);
+    let snap = PUBLISHED.load();
+    let straddles = if done == seq && PUB_SEQ.load(Acquire) == seq {
+        let all = snap.overlapping(0, u64::MAX);
+        LOCAL_CHECK.with(|lc| {
+            let mut lc = lc.borrow_mut();
+            lc.spans.clear();
+            lc.spans.extend(all.iter().map(|(p, _)| (p.start, p.end)));
+            lc.seq = seq;
+            straddles_any(&lc.spans, start, len)
+        })
+    } else {
+        let (cover, hit) = snap.cover(start, len);
+        cover == Cover::Straddles && hit.is_some()
+    };
+    drop(snap);
+    if straddles {
+        demote_straddling(start, len);
     }
+}
+
+#[cold]
+fn demote_straddling(start: u64, len: u64) {
     for (_, id) in PUBLISHED.load().overlapping(start, len) {
         if let Some(sh) = shadow(id) {
             // w137 side 2: 30 straddles and no line (the demotion log stops at 32): which view undid which shadow?
@@ -518,16 +687,44 @@ pub(crate) fn check_view(start: u64, len: u64) {
     }
 }
 
+/// A view or root `[start, start + len)` is about to be resolved (`keep_whole`): one that has bytes both
+/// inside and outside a shadow has no single address, the shadow goes home first.
+#[inline]
+pub(crate) fn check_view(start: u64, len: u64) {
+    if !may_overlap(start, len) {
+        return;
+    }
+    let seq = PUB_SEQ.load(std::sync::atomic::Ordering::Acquire);
+    let cached = LOCAL_CHECK.with(|lc| {
+        let lc = lc.borrow();
+        (lc.seq == seq).then(|| straddles_any(&lc.spans, start, len))
+    });
+    match cached {
+        Some(false) => {}
+        Some(true) => demote_straddling(start, len),
+        None => check_view_miss(start, len, seq),
+    }
+}
+
 /// Whether a writer of ours must write `[start, start + len)` through its backing (a trapped page).
+#[inline]
 pub(crate) fn owns(start: u64, len: u64) -> bool {
-    LIVE.load(Relaxed) != 0 && PUBLISHED.load().traps_any(start, len)
+    may_overlap(start, len) && PUBLISHED.load().traps_any(start, len)
 }
 
 /// `maps::readable_end` for a span: cut before the first trapped page (a host import over one fails).
+#[inline]
 pub(crate) fn readable_cap(address: u64, end: Option<u64>) -> Option<u64> {
     let end = end?;
-    if LIVE.load(Relaxed) == 0 {
+    if !may_overlap(address, end.saturating_sub(address)) {
         return Some(end);
+    }
+    if crate::resource::range_blood::enabled() {
+        let seq = PUB_SEQ.load(std::sync::atomic::Ordering::Acquire);
+        let snap = TRAPPED_EYTZ.load();
+        if snap.0 == seq {
+            return Some(snap.1.cap_one(address, end));
+        }
     }
     Some(PUBLISHED.load().readable_end(address, end))
 }
@@ -589,4 +786,51 @@ pub(crate) fn small_device(start: u64, len: u64) -> Option<u64> {
     }
     let sh = shadow(id)?;
     sh.life.is_live().then(|| sh.buf.first())
+}
+
+#[cfg(test)]
+mod check_view_cache_tests {
+    use super::*;
+
+    #[test]
+    fn straddles_any_matches_snapshot_cover() {
+        let p1 = plan::Plan::of(0x10_0500, 0x4_0000, 4096, 1 << 30, 1).unwrap();
+        let p2 = plan::Plan::of(0x14_0500, 0x2_0000, 4096, 1 << 30, 1).unwrap();
+        let p3 = plan::Plan::small(0x30_0000, 0x2000, 1024, 32 << 10).unwrap();
+        let snap = Snapshot::default()
+            .with(p1, 1)
+            .unwrap()
+            .with(p2, 2)
+            .unwrap()
+            .with(p3, 3)
+            .unwrap();
+        let spans: Vec<(u64, u64)> = snap.overlapping(0, u64::MAX).into_iter().map(|(p, _)| (p.start, p.end)).collect();
+
+        let pts = [
+            0u64,
+            0x10_0000,
+            0x10_04ff,
+            0x10_0500,
+            0x10_0600,
+            0x14_04ff,
+            0x14_0500,
+            0x16_04ff,
+            0x16_0500,
+            0x20_0000,
+            0x2f_ffff,
+            0x30_0000,
+            0x30_1fff,
+            0x30_2000,
+        ];
+        let lens = [0u64, 1, 2, 0x100, 0x2000, 0x4_0000, 0x20_0000, u64::MAX];
+        for &s in &pts {
+            for &l in &lens {
+                let want = {
+                    let (cover, hit) = snap.cover(s, l);
+                    cover == Cover::Straddles && hit.is_some()
+                };
+                assert_eq!(straddles_any(&spans, s, l), want, "s={s:#x} l={l:#x}");
+            }
+        }
+    }
 }

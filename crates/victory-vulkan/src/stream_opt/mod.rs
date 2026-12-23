@@ -233,12 +233,9 @@ pub(crate) fn is_generic_memory_barrier(barrier: &Barrier) -> bool {
 /// `Compute -> Barrier -> Draw -> Barrier -> Compute`).
 pub fn lookahead_consumer_stages(commands: &[Command], barrier_idx: usize) -> WorkStages {
     for (offset, cmd) in commands[barrier_idx + 1..].iter().enumerate() {
-        let idx = barrier_idx + 1 + offset;
-        if !crate::bisect::enabled(cmd, idx) {
-            continue;
-        }
-        let work = command_work_stages(cmd);
-        if work.contains(WorkStages::CONDITIONAL) {
+        if matches!(cmd, Command::BeginConditional { .. })
+            && crate::bisect::enabled(cmd, barrier_idx + 1 + offset)
+        {
             return WorkStages::CONDITIONAL;
         }
     }
@@ -256,7 +253,7 @@ pub fn narrow_barriers(
     barrier_idx: usize,
     has_deferred_copies: bool,
 ) -> Vec<Barrier> {
-    let mut out = Vec::with_capacity(barriers.len());
+    let mut out = Vec::new();
     let mut consumers: Option<WorkStages> = None;
     for &b in barriers {
         if is_generic_memory_barrier(&b) {
@@ -272,6 +269,9 @@ pub fn narrow_barriers(
                 *consumers.get_or_insert_with(|| lookahead_consumer_stages(commands, barrier_idx));
             let (src_stage, src_access) = src_work.src_scope();
             let (dst_stage, dst_access) = dst_work.dst_scope();
+            if out.is_empty() {
+                out.reserve(barriers.len());
+            }
             out.push(Barrier::MemoryScoped {
                 src_stage,
                 dst_stage,
@@ -284,6 +284,9 @@ pub fn narrow_barriers(
                 && src_access.contains(vk::AccessFlags2::MEMORY_WRITE)
             {
                 *dirty = WorkStages::EMPTY;
+            }
+            if out.is_empty() {
+                out.reserve(barriers.len());
             }
             out.push(b);
         }
@@ -334,6 +337,83 @@ fn memory_subsumes(a: &Barrier, b: &Barrier) -> bool {
         && access_covers(ab, bb, false)
 }
 
+/// Merges a single barrier `b` into `prev` without allocating a wrapper `Vec`.
+pub fn coalesce_one(prev: &mut Vec<Barrier>, b: Barrier) {
+    match b {
+        Barrier::Memory {
+            src_access,
+            dst_access,
+        } => {
+            if let Some(Barrier::Memory {
+                src_access: ps,
+                dst_access: pd,
+            }) = prev.iter_mut().find(|p| matches!(p, Barrier::Memory { .. }))
+            {
+                *ps |= src_access;
+                *pd |= dst_access;
+                let merged = Barrier::Memory {
+                    src_access: *ps,
+                    dst_access: *pd,
+                };
+                prev.retain(|p| {
+                    matches!(p, Barrier::Memory { .. }) || !memory_subsumes(&merged, p)
+                });
+            } else {
+                prev.retain(|p| !memory_subsumes(&b, p));
+                prev.push(b);
+            }
+        }
+        Barrier::MemoryScoped {
+            src_stage,
+            dst_stage,
+            src_access,
+            dst_access,
+        } => {
+            if prev.iter().any(|p| memory_subsumes(p, &b)) {
+                return;
+            }
+            if let Some(Barrier::MemoryScoped {
+                src_access: pa,
+                dst_access: pb,
+                ..
+            }) = prev.iter_mut().find(|p| {
+                matches!(
+                    p,
+                    Barrier::MemoryScoped { src_stage: ps, dst_stage: pd, .. }
+                        if *ps == src_stage && *pd == dst_stage
+                )
+            }) {
+                *pa |= src_access;
+                *pb |= dst_access;
+                let merged = Barrier::MemoryScoped {
+                    src_stage,
+                    dst_stage,
+                    src_access: *pa,
+                    dst_access: *pb,
+                };
+                let mut kept_self = false;
+                prev.retain(|p| {
+                    let is_self = matches!(
+                        p,
+                        Barrier::MemoryScoped { src_stage: ps, dst_stage: pd, .. }
+                            if *ps == src_stage && *pd == dst_stage
+                    );
+                    if is_self && !kept_self {
+                        kept_self = true;
+                        true
+                    } else {
+                        !memory_subsumes(&merged, p)
+                    }
+                });
+            } else {
+                prev.retain(|p| !memory_subsumes(&b, p));
+                prev.push(b);
+            }
+        }
+        Barrier::Image { .. } => prev.push(b),
+    }
+}
+
 /// Merges `next` into `prev`:
 /// - `Barrier::Memory` merges into any existing `Barrier::Memory` and drops
 ///   subsumed `Barrier::MemoryScoped` entries.
@@ -343,78 +423,84 @@ fn memory_subsumes(a: &Barrier, b: &Barrier) -> bool {
 /// - `Barrier::Image` entries are appended directly.
 pub fn coalesce_barriers(prev: &mut Vec<Barrier>, next: Vec<Barrier>) {
     for b in next {
-        match b {
-            Barrier::Memory {
-                src_access,
-                dst_access,
-            } => {
-                if let Some(Barrier::Memory {
-                    src_access: ps,
-                    dst_access: pd,
-                }) = prev.iter_mut().find(|p| matches!(p, Barrier::Memory { .. }))
-                {
-                    *ps |= src_access;
-                    *pd |= dst_access;
-                    let merged = Barrier::Memory {
-                        src_access: *ps,
-                        dst_access: *pd,
-                    };
-                    prev.retain(|p| {
-                        matches!(p, Barrier::Memory { .. }) || !memory_subsumes(&merged, p)
-                    });
-                } else {
-                    prev.retain(|p| !memory_subsumes(&b, p));
-                    prev.push(b);
-                }
-            }
+        coalesce_one(prev, b);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::Handle as _;
+
+    #[test]
+    fn narrow_barriers_dropped_allocates_nothing_and_conditional_is_detected() {
+        let full = Barrier::Memory {
+            src_access: vk::AccessFlags2::MEMORY_WRITE,
+            dst_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+        };
+        let cmds = vec![
+            Command::Dispatch { x: 1, y: 1, z: 1 },
+            Command::Barrier(vec![full]),
+            Command::Draw {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+        ];
+        let mut dirty = WorkStages::EMPTY;
+        let out = narrow_barriers(&[full], &mut dirty, &cmds, 1, false);
+        assert!(out.is_empty());
+        assert_eq!(out.capacity(), 0, "fully dropped barrier batch allocates nothing");
+        assert_eq!(lookahead_consumer_stages(&cmds, 1), WorkStages::ALL);
+
+        let cond_cmds = vec![
+            Command::Barrier(vec![full]),
+            Command::BeginConditional {
+                buffer: vk::Buffer::from_raw(1),
+                offset: 0,
+                inverted: false,
+            },
+            Command::EndConditional,
+        ];
+        assert_eq!(lookahead_consumer_stages(&cond_cmds, 0), WorkStages::CONDITIONAL);
+    }
+
+    #[test]
+    fn coalesce_one_matches_coalesce_barriers_for_scoped_and_full_memory() {
+        use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+        let items = [
             Barrier::MemoryScoped {
-                src_stage,
-                dst_stage,
-                src_access,
-                dst_access,
-            } => {
-                if prev.iter().any(|p| memory_subsumes(p, &b)) {
-                    continue;
-                }
-                if let Some(Barrier::MemoryScoped {
-                    src_access: pa,
-                    dst_access: pb,
-                    ..
-                }) = prev.iter_mut().find(|p| {
-                    matches!(
-                        p,
-                        Barrier::MemoryScoped { src_stage: ps, dst_stage: pd, .. }
-                            if *ps == src_stage && *pd == dst_stage
-                    )
-                }) {
-                    *pa |= src_access;
-                    *pb |= dst_access;
-                    let merged = Barrier::MemoryScoped {
-                        src_stage,
-                        dst_stage,
-                        src_access: *pa,
-                        dst_access: *pb,
-                    };
-                    let mut kept_self = false;
-                    prev.retain(|p| {
-                        let is_self = matches!(
-                            p,
-                            Barrier::MemoryScoped { src_stage: ps, dst_stage: pd, .. }
-                                if *ps == src_stage && *pd == dst_stage
-                        );
-                        if is_self && !kept_self {
-                            kept_self = true;
-                            true
-                        } else {
-                            !memory_subsumes(&merged, p)
-                        }
-                    });
-                } else {
-                    prev.retain(|p| !memory_subsumes(&b, p));
-                    prev.push(b);
-                }
-            }
-            Barrier::Image { .. } => prev.push(b),
+                src_stage: S::COMPUTE_SHADER,
+                dst_stage: S::DRAW_INDIRECT,
+                src_access: A::SHADER_WRITE,
+                dst_access: A::INDIRECT_COMMAND_READ,
+            },
+            Barrier::MemoryScoped {
+                src_stage: S::COMPUTE_SHADER,
+                dst_stage: S::DRAW_INDIRECT,
+                src_access: A::SHADER_WRITE,
+                dst_access: A::SHADER_READ,
+            },
+            Barrier::MemoryScoped {
+                src_stage: S::COLOR_ATTACHMENT_OUTPUT,
+                dst_stage: S::FRAGMENT_SHADER,
+                src_access: A::COLOR_ATTACHMENT_WRITE,
+                dst_access: A::SHADER_SAMPLED_READ,
+            },
+            Barrier::Memory {
+                src_access: A::MEMORY_WRITE,
+                dst_access: A::MEMORY_READ | A::MEMORY_WRITE,
+            },
+        ];
+        let mut by_one = Vec::new();
+        for b in items {
+            coalesce_one(&mut by_one, b);
         }
+        let mut by_vec = Vec::new();
+        coalesce_barriers(&mut by_vec, items.to_vec());
+        assert_eq!(by_one.len(), 1);
+        assert_eq!(by_vec.len(), 1);
+        assert!(matches!(by_one[0], Barrier::Memory { .. }));
     }
 }

@@ -88,8 +88,7 @@ fn new_show(w: &World, page: usize, b: usize, i: usize, run: usize) {
 }
 
 fn new_zero(w: &World, page: usize, run: usize) {
-    let was = alias::shows_any(w.at(page), run * PAGE);
-    alias::forget(w.at(page), run * PAGE);
+    let was = alias::forget(w.at(page), run * PAGE);
     zero(w.at(page), run * PAGE, Some(was));
 }
 
@@ -502,3 +501,5 @@ fn bench_alias_contended() {
 mod alias_review;
 #[path = "alias_race_tests.rs"]
 mod alias_race;
+#[path = "zero_run_tests.rs"]
+mod zero_run;

@@ -290,3 +290,140 @@ fn bench_census_walk() {
         run("census takes the hook's walk", true);
     }
 }
+
+#[test]
+fn blood_taint_walk_table_matches_rust_across_all_variants_and_fallbacks() {
+    let _serial = crate::test_serial::lock();
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            crate::descriptor::batch_memo_blood::set_test_enabled(None);
+            super::walk_memo::FORCE.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let _g = Guard;
+
+    // 1. Mixed table covering all Slim variants, zero slots, and a foreign non-tag slot.
+    let t = table(0x7800, 16, Some(10));
+    let params = [(0u32, t.base)];
+    let each = roots_of_each(t.list, true);
+
+    // Rust baseline (Blood off)
+    crate::descriptor::batch_memo_blood::set_test_enabled(Some(false));
+    let rust_r = walk::roots_of_params(&params, true);
+    assert!(same(&rust_r, &each), "rust baseline matches roots_of_each");
+
+    // Blood first pass (cold -> fallback populates BloodViewMemo)
+    crate::descriptor::batch_memo_blood::set_test_enabled(Some(true));
+    super::walk_memo::FORCE.store(2, std::sync::atomic::Ordering::Relaxed); // ensure we test Blood directly, not walk_memo
+    let blood_cold = walk::roots_of_params(&params, true);
+    assert!(same(&blood_cold, &each), "blood cold fallback matches roots_of_each");
+
+    // Blood second pass (warm -> full hit inside Blood kernel!)
+    let blood_warm = walk::roots_of_params(&params, true);
+    assert!(same(&blood_warm, &each), "blood warm hit matches roots_of_each");
+
+    // 2. Empty / non-table buffer -> any_view == false -> raw span fallback parity.
+    let mut raw_mem = vec![0u8; 20 * 32];
+    let raw_base = (raw_mem.as_mut_ptr() as u64 + 31) & !31;
+    // Put a non-tag word at slot 0 so it's clearly not a descriptor table.
+    unsafe { (raw_base as *mut [u32; 3]).write_unaligned([0xdead_beef, 1, 2]) };
+    crate::list::roots::set_for(0x7810 as crate::object::This, true, 1, raw_base, true);
+    let raw_params = [(1u32, raw_base)];
+    crate::descriptor::batch_memo_blood::set_test_enabled(Some(false));
+    let rust_raw = walk::roots_of_params(&raw_params, true);
+    crate::descriptor::batch_memo_blood::set_test_enabled(Some(true));
+    let blood_raw = walk::roots_of_params(&raw_params, true);
+    assert!(same(&blood_raw, &rust_raw), "raw non-table fallback matches");
+
+    // 3. Stale frees / rewritten slot -> partial miss falls back cleanly to Rust.
+    let mut stale_mem = vec![0u8; 16 * 32];
+    let stale_base = (stale_mem.as_mut_ptr() as u64 + 31) & !31;
+    let b1 = crate::resource::test_buffer(0x1000) as usize;
+    let b2 = crate::resource::test_buffer(0x2000) as usize;
+    test_record(stale_base, View::Unordered(b1, 0, None));
+    test_record(stale_base + 32, View::Shader(b2, None));
+    let sp = [(0u32, stale_base)];
+    let _ = walk::roots_of_params(&sp, true); // populate Blood
+    let warm_ok = walk::roots_of_params(&sp, true);
+    assert_eq!(warm_ok.uav.len(), 1);
+    assert_eq!(warm_ok.tables.len(), 2);
+    // Replace slot 1 with a brand-new unseen view (partial miss on slot 1 after slot 0 hit).
+    let b3 = crate::resource::test_buffer(0x3000) as usize;
+    test_record(stale_base + 32, View::Shader(b3, None));
+    crate::descriptor::batch_memo_blood::set_test_enabled(Some(false));
+    let want_after = walk::roots_of_params(&sp, true);
+    crate::descriptor::batch_memo_blood::set_test_enabled(Some(true));
+    let got_after = walk::roots_of_params(&sp, true);
+    assert!(same(&got_after, &want_after), "partial miss must fall back cleanly without duplicating slot 0");
+    assert_eq!(got_after.uav.len(), 1);
+    assert_eq!(got_after.tables.len(), 2);
+
+    crate::list::roots::clear_list(t.list as crate::object::This);
+    crate::list::roots::clear_list(0x7810 as crate::object::This);
+}
+
+#[test]
+#[ignore = "timing: taint::walk::roots_of_params Rust walk_memo vs Blood taint_walk_table"]
+fn bench_taint_walk_table() {
+    let _serial = crate::test_serial::lock();
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            crate::descriptor::batch_memo_blood::set_test_enabled(None);
+            super::walk_memo::FORCE.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let _g = Guard;
+
+    // Simulate 16 distinct 16-slot tables (mimics 31.5% walk_memo miss rate on direct-mapped table).
+    let buffers: Vec<_> = (0..16).map(|k| crate::resource::test_buffer(0x1000 * (k + 1)) as usize).collect();
+    let mut shape = [0u32; 14];
+    shape[0] = 1;
+    shape[4] = 0x800;
+    let mut placed = [0u32; 16];
+    let n_tables = 64usize;
+    let mut mems = Vec::with_capacity(n_tables);
+    let mut addrs = Vec::with_capacity(n_tables);
+    for t_idx in 0..n_tables {
+        let mut mem = vec![0u8; 18 * 32];
+        let base = (mem.as_mut_ptr() as u64 + 31) & !31;
+        for i in 0..16usize {
+            let at = base + (i as u64) * 32;
+            let b = buffers[(i + t_idx) % buffers.len()];
+            placed[10] = 0x5000_0000 + ((i + t_idx * 17) as u32) * 0x1000;
+            match (i + t_idx) % 5 {
+                0 => test_record(at, View::Unordered(b, 0, None)),
+                1 => test_record(at, View::Shader(b, None)),
+                2 => test_record(at, View::Constant(0x6000_0000 + (i as u64) * 256, 256)),
+                3 => test_record(at, View::Placed(true, shape, placed)),
+                _ => {} // zero slot
+            }
+        }
+        addrs.push(base);
+        mems.push(mem);
+    }
+
+    let iters = 100_000usize;
+    for (label, use_blood, wm_force) in [
+        ("Rust (view_memo, walk_memo off)", false, 2),
+        ("Rust (view_memo + walk_memo on)", false, 1),
+        ("Blood taint_walk_table (fused)", true, 2),
+    ] {
+        crate::descriptor::batch_memo_blood::set_test_enabled(Some(use_blood));
+        super::walk_memo::FORCE.store(wm_force, std::sync::atomic::Ordering::Relaxed);
+        // Warmup.
+        for &base in &addrs {
+            let _ = std::hint::black_box(walk::roots_of_params(&[(0, base)], true));
+        }
+        let t0 = std::time::Instant::now();
+        let mut acc = 0usize;
+        for i in 0..iters {
+            let r = walk::roots_of_params(&[(0, addrs[i % n_tables])], true);
+            acc += r.uav.len() + r.tables.len() + r.uav_placed.len();
+            walk::pool_give(r);
+        }
+        let el = t0.elapsed();
+        eprintln!("{label:<34}: {:6.1} ns/table (acc={acc})", el.as_nanos() as f64 / iters as f64);
+    }
+}

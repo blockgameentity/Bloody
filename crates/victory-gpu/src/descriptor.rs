@@ -45,6 +45,7 @@ pub(crate) fn waited(which: usize, started: std::time::Instant) -> u64 {
 
 pub(crate) mod batch;
 pub(crate) mod batch_memo;
+pub(crate) mod batch_memo_blood;
 mod shape_cache;
 mod entry_cache;
 #[cfg(test)]
@@ -327,7 +328,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -374,13 +375,13 @@ impl View {
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: rustc_hash::FxHashMap<View, u32>,
     /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+    by_resource: rustc_hash::FxHashMap<usize, Vec<u32>>,
     free: Vec<u32>,
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
+    shape_index: rustc_hash::FxHashMap<Shape, u32>,
     /// Entries of views that no resource releases (constant buffer views
     /// and views of placed memory that did not fit a record), oldest first,
     /// with the generation each was made at: past [`ownerless_cap`] the
@@ -388,19 +389,25 @@ struct Views {
     ownerless: std::collections::VecDeque<(u32, u32)>,
 }
 
+impl Views {
+    fn new() -> Self {
+        Self {
+            list: Vec::new(),
+            index: rustc_hash::FxHashMap::default(),
+            by_resource: rustc_hash::FxHashMap::default(),
+            free: Vec::new(),
+            shapes: Vec::new(),
+            shape_index: rustc_hash::FxHashMap::default(),
+            ownerless: std::collections::VecDeque::new(),
+        }
+    }
+}
+
 /// Read far more often than written: every slot a draw reads through a
 /// table is looked up here, on several recording threads at once in the
 /// world. Readers share it; only a view not seen before (a new table entry
 /// or shape) and a released resource take it alone.
-static VIEWS: parking_lot::RwLock<Views> = parking_lot::RwLock::new(Views {
-    list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
-    free: Vec::new(),
-    shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
-    ownerless: std::collections::VecDeque::new(),
-});
+static VIEWS: std::sync::OnceLock<parking_lot::RwLock<Views>> = std::sync::OnceLock::new();
 
 /// How many table entries of views without a resource are kept
 /// ([`Views::ownerless`]). Once the shapes of placed views are full (the
@@ -448,9 +455,18 @@ type Shape = (bool, [u32; 14], [u32; 14]);
 /// Whether constant buffer views and views of placed memory are named whole
 /// in their records ([`Views`]). On by default; `VICTORY_VIEW_INLINE=0`
 /// makes every view a table entry, as before.
+#[inline]
 fn inline() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_INLINE").is_none_or(|v| v != "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_VIEW_INLINE").is_none_or(|v| v != "0");
+            ON.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 /// Views named whole in their records since the start: constant buffer
@@ -592,8 +608,7 @@ impl Views {
     /// without a resource (0: all).
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
         let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
-        let fresh = !self.index.contains_key(&view);
-        let words = self.entry_made(view);
+        let (words, fresh) = self.entry_made(view);
         if ownerless && fresh {
             self.ownerless.push_back((words[0], words[1]));
             while cap != 0 && self.ownerless.len() > cap {
@@ -607,47 +622,62 @@ impl Views {
     /// Frees entry `i` if it still holds the view it had at `generation`
     /// (it may have been freed and made again for another view since).
     fn free_ownerless(&mut self, i: u32, generation: u32) {
-        let Some((view, current)) = self.list.get(i as usize).cloned() else {
+        let Views { list, index, free, .. } = self;
+        let Some((view, current)) = list.get_mut(i as usize) else {
             return;
         };
-        if current != generation || self.index.get(&view) != Some(&i) {
+        if *current != generation || index.get(view) != Some(&i) {
             return;
         }
-        self.index.remove(&view);
-        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        index.remove(view);
+        *current = ((generation + 1) & GENERATIONS).max(1);
         note_freed(i);
-        self.free.push(i);
+        free.push(i);
     }
 
-    fn entry_made(&mut self, view: View) -> [u32; 2] {
-        let i = match self.index.get(&view) {
-            Some(&i) => i,
-            None => {
-                let i = match self.free.pop() {
-                    Some(i) => {
-                        self.list[i as usize].0 = view.clone();
-                        i
-                    }
-                    None => {
-                        self.list.push((view.clone(), 1));
-                        self.list.len() as u32 - 1
-                    }
-                };
-                for r in view.resources().into_iter().filter(|&r| r != 0) {
-                    self.by_resource.entry(r).or_default().push(i);
-                }
-                self.index.insert(view, i);
+    fn entry_made(&mut self, view: View) -> ([u32; 2], bool) {
+        if let Some(&i) = self.index.get(&view) {
+            return ([i, self.list[i as usize].1], false);
+        }
+        let i = match self.free.pop() {
+            Some(i) => {
+                self.list[i as usize].0 = view.clone();
                 i
             }
+            None => {
+                self.list.push((view.clone(), 1));
+                self.list.len() as u32 - 1
+            }
         };
-        [i, self.list[i as usize].1]
+        for r in view.resources().into_iter().filter(|&r| r != 0) {
+            self.by_resource.entry(r).or_default().push(i);
+        }
+        self.index.insert(view, i);
+        ([i, self.list[i as usize].1], true)
+    }
+}
+
+/// Returns the shape number for `shape`, consulting the thread-local cache
+/// before taking `VIEWS`.
+#[inline]
+fn shape_id(shape: Shape) -> Option<u32> {
+    if shape_cache::enabled() {
+        if let Some(n) = shape_cache::get(&shape) {
+            return Some(n);
+        }
+        let known = views_read().shape_index.get(&shape).copied();
+        let n = known.or_else(|| views_write().shape(shape))?;
+        shape_cache::put(&shape, n);
+        Some(n)
+    } else {
+        let known = views_read().shape_index.get(&shape).copied();
+        known.or_else(|| views_write().shape(shape))
     }
 }
 
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(view: View) -> [u32; 2] {
-    use std::sync::atomic::Ordering::Relaxed;
     if inline() {
         match &view {
             View::Constant(address, size) => {
@@ -658,23 +688,11 @@ fn words_for(view: View) -> [u32; 2] {
             }
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
-                if address >> PLACED_ADDRESS_BITS == 0 {
-                    // Nearly every placed view has a shape seen before.
-                    let shape = if shape_cache::enabled() {
-                        shape_cache::get(&shape).or_else(|| {
-                            let known = views_read().shape_index.get(&shape).copied();
-                            let n = known.or_else(|| views_write().shape(shape))?;
-                            shape_cache::put(&shape, n);
-                            Some(n)
-                        })
-                    } else {
-                        let known = views_read().shape_index.get(&shape).copied();
-                        known.or_else(|| views_write().shape(shape))
-                    };
-                    if let Some(shape) = shape {
-                        NAMED_WHOLE[1].add(1);
-                        return placed_words(shape, address);
-                    }
+                if address >> PLACED_ADDRESS_BITS == 0
+                    && let Some(shape) = shape_id(shape)
+                {
+                    NAMED_WHOLE[1].add(1);
+                    return placed_words(shape, address);
                 }
             }
             _ => {}
@@ -707,26 +725,34 @@ fn words_for(view: View) -> [u32; 2] {
     views_write().entry(view)
 }
 
-fn views_read() -> parking_lot::RwLockReadGuard<'static, Views> {
-    // `parking_lot` has no poisoning to recover from: `try_read` answers
-    // `None` when a writer holds it, and the blocking read below is the wait.
-    match VIEWS.try_read() {
+#[inline]
+fn views_lock() -> &'static parking_lot::RwLock<Views> {
+    VIEWS.get_or_init(|| parking_lot::RwLock::new(Views::new()))
+}
+
+#[inline]
+fn views_read() -> parking_lot::MappedRwLockReadGuard<'static, Views> {
+    let lock = views_lock();
+    let guard = match lock.try_read() {
         Some(views) => views,
         None => {
             let started = std::time::Instant::now();
-            let views = VIEWS.read();
+            let views = lock.read();
             waited(1, started);
             views
         }
-    }
+    };
+    parking_lot::RwLockReadGuard::map(guard, |v| v)
 }
 
+#[inline]
 fn views_write() -> parking_lot::RwLockWriteGuard<'static, Views> {
-    match VIEWS.try_write() {
+    let lock = views_lock();
+    match lock.try_write() {
         Some(views) => views,
         None => {
             let started = std::time::Instant::now();
-            let views = VIEWS.write();
+            let views = lock.write();
             waited(1, started);
             views
         }
@@ -754,8 +780,49 @@ impl View {
 // Slot eviction (`VICTORY_SLOT_EVICT=1`, `crate::resource::slot_evict`): memory stack by
 // skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0), patch 06 and its base.
 
+#[inline]
+fn placed_words_for(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> Option<[u32; 2]> {
+    let (shape, address) = shape_of(unordered, resource, desc);
+    if address >> PLACED_ADDRESS_BITS != 0 {
+        return None;
+    }
+    shape_id(shape).map(|id| {
+        NAMED_WHOLE[1].add(1);
+        placed_words(id, address)
+    })
+}
 
+#[inline]
+fn write_record_slot(handle: u64, name: &'static str, words: [u32; 2], resource_slot: bool) {
+    let [i, generation] = words;
+    if crate::desc_trace::enabled() {
+        crate::desc_trace::note_create(handle, name, [i, generation]);
+    }
+    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    if resource_slot {
+        // SAFETY: a CBV/SRV/UAV slot is 32 bytes; the title just handed all of
+        // it to this view, so the stamp words past `+12` are ours to claim.
+        unsafe { ((handle + 28) as *mut u32).write_unaligned(crate::list::seal_of(i, generation)) };
+    }
+    crate::list::heap_roots::wrote(handle, 1);
+}
 
+#[inline]
+fn record_non_uav(handle: u64, view: View) {
+    if handle == 0 {
+        return;
+    }
+    let resource_slot = !matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
+    let name = match &view {
+        View::Shader(..) => "srv",
+        View::Placed(false, ..) => "placed_srv",
+        View::Constant(..) => "cbv",
+        _ => "other",
+    };
+    let words = words_for(view);
+    write_record_slot(handle, name, words, resource_slot);
+}
 
 fn record(handle: u64, view: View) {
     if handle == 0 {
@@ -772,39 +839,36 @@ fn record(handle: u64, view: View) {
         View::Constant(..) => "cbv",
         _ => "other",
     };
-    let [i, generation] = words_for(view);
-    crate::desc_trace::note_create(handle, name, [i, generation]);
-    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
-    if resource_slot {
-        // SAFETY: a CBV/SRV/UAV slot is 32 bytes; the title just handed all of
-        // it to this view, so the stamp words past `+12` are ours to claim.
-        unsafe { ((handle + 28) as *mut u32).write_unaligned(crate::list::seal_of(i, generation)) };
-    }
-    crate::list::heap_roots::wrote(handle, 1);
+    let words = words_for(view);
+    write_record_slot(handle, name, words, resource_slot);
 }
 
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
-    let mut views = views_write();
-    let Some(entries) = views.by_resource.remove(&resource) else {
-        return;
-    };
-    for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
-        // Entries freed through a view's other resource may hold another
-        // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
-            continue;
+    let entries = {
+        let mut views = views_write();
+        let Some(entries) = views.by_resource.remove(&resource) else {
+            return;
+        };
+        let Views { list, index, free, .. } = &mut *views;
+        for &i in &entries {
+            let (view, generation) = &mut list[i as usize];
+            // Entries freed through a view's other resource may hold another
+            // view by now.
+            if index.get(view) != Some(&i) || !view.resources().contains(&resource) {
+                continue;
+            }
+            index.remove(view);
+            // (Below the bits that say a record is no table entry.)
+            *generation = ((*generation + 1) & GENERATIONS).max(1);
+            note_freed(i);
+            // The view's other resource (a counter) keeps a stale entry, which
+            // `forget` of that resource skips.
+            free.push(i);
         }
-        views.index.remove(&view);
-        // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        note_freed(i);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
-        views.free.push(i);
-    }
+        entries
+    };
+    drop(entries);
 }
 
 /// Times each table entry (folded by `i`) was freed: a stamp remembered for a
@@ -821,6 +885,12 @@ fn note_freed(i: u32) {
 /// the view of a record of kind 0 is looked up.
 pub(crate) fn entry_frees(i: u32) -> u32 {
     FREES[i as usize & ((1 << 18) - 1)].load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Raw pointer to the `FREES` table (`1 << 18` `u32`s) for read-only Blood SIMD checks.
+#[inline]
+pub(crate) fn frees_ptr() -> *const u32 {
+    FREES.as_ptr().cast::<u32>()
 }
 
 /// Pulls in the free count of table entry `i` (a table scan's prefetch of what a kind-0 hit reads).
@@ -872,10 +942,20 @@ pub(crate) fn test_record(handle: u64, view: View) {
 /// Whether `handle` holds a record of a live view, without taking the table of views for the kinds
 /// that name their view whole (constant, placed): the table scan asks up to four slots per table, on
 /// every recording thread (`VICTORY_RECORD_PROBE=view` = look the view up as before).
+#[inline]
 pub(crate) fn is_view(handle: u64) -> bool {
-    static LOOKUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static LOOKUP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     let Some(words) = record_at(handle) else { return false };
-    if !*LOOKUP.get_or_init(|| std::env::var("VICTORY_RECORD_PROBE").is_ok_and(|v| v == "view")) && inline() {
+    let lookup = match LOOKUP.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let v = std::env::var("VICTORY_RECORD_PROBE").is_ok_and(|v| v == "view");
+            LOOKUP.store(if v { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            v
+        }
+    };
+    if !lookup && inline() {
         let kind = words[2] >> KIND_SHIFT;
         if kind == CONSTANT || kind == PLACED {
             return true;
@@ -898,6 +978,7 @@ pub(crate) fn view(handle: u64) -> Option<View> {
 }
 
 /// A description of `N` words, if the title passes one.
+#[inline]
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.
     (!desc.is_null()).then(|| unsafe { desc.read_unaligned() })
@@ -905,9 +986,19 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 
 /// Device method.
 pub(crate) extern "win64" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
+    if handle == 0 {
+        return;
+    }
     if let Some([lo, hi, size, _]) = words(desc) {
         let address = u64::from(lo) | u64::from(hi) << 32;
-        record(handle, View::Constant(address, size));
+        if inline()
+            && let Some(w) = constant_words(address, size)
+        {
+            NAMED_WHOLE[0].add(1);
+            write_record_slot(handle, "cbv", w, true);
+            return;
+        }
+        record_non_uav(handle, View::Constant(address, size));
     }
 }
 
@@ -918,11 +1009,14 @@ pub(crate) extern "win64" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    if handle == 0 {
+        return;
+    }
     let desc = words(desc);
     if let Some(d) = &desc {
         victory_vulkan::component_mapping::note_srv(d[0], d[1], d[2]);
     }
-    record(handle, View::Shader(resource as usize, desc));
+    record_non_uav(handle, View::Shader(resource as usize, desc));
 }
 
 /// Device method.
@@ -933,6 +1027,9 @@ pub(crate) extern "win64" fn create_uav(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    if handle == 0 {
+        return;
+    }
     let view = View::Unordered(resource as usize, counter as usize, words(desc));
     if crate::phys::vram_tiles::written::tracking() || crate::phys::vram_tiles_wait::ledger_on() {
         for r in [resource, counter] {
@@ -956,10 +1053,19 @@ pub(crate) extern "win64" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    if handle == 0 {
+        return;
+    }
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         victory_vulkan::component_mapping::note_srv(desc[0], desc[1], desc[2]);
         let (resource, desc) = normal_placed(false, resource, desc);
-        record(handle, View::Placed(false, resource, desc));
+        if inline()
+            && let Some(w) = placed_words_for(false, &resource, &desc)
+        {
+            write_record_slot(handle, "placed_srv", w, true);
+            return;
+        }
+        record_non_uav(handle, View::Placed(false, resource, desc));
     }
 }
 
@@ -969,19 +1075,24 @@ pub(crate) extern "win64" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    if handle == 0 {
+        return;
+    }
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let (resource, desc) = normal_placed(true, resource, desc);
-        let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-        if base >= 0x10000 {
-            let rdesc = crate::resource::ResourceDesc::from_words(resource);
-            let len = if resource[0] == 1 {
-                u64::from(resource[4]) | (u64::from(resource[5]) << 32)
-            } else {
-                crate::resource::texture_layout(&rdesc)
-                    .map_or_else(|| u64::from(rdesc.buffer_byte_size()), |t| t.size)
-            };
-            crate::phys::vram_tiles_wait::note_view(base, len.max(1));
-            crate::phys::vram_tiles::written::note_range(base, len.max(1));
+        if crate::phys::vram_tiles::written::tracking() || crate::phys::vram_tiles_wait::ledger_on() {
+            let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            if base >= 0x10000 {
+                let len = if resource[0] == 1 {
+                    u64::from(resource[4]) | (u64::from(resource[5]) << 32)
+                } else {
+                    let rdesc = crate::resource::ResourceDesc::from_words(resource);
+                    crate::resource::texture_layout(&rdesc)
+                        .map_or_else(|| u64::from(rdesc.buffer_byte_size()), |t| t.size)
+                };
+                crate::phys::vram_tiles_wait::note_view(base, len.max(1));
+                crate::phys::vram_tiles::written::note_range(base, len.max(1));
+            }
         }
         record(handle, View::Placed(true, resource, desc));
     }
@@ -1003,14 +1114,33 @@ pub(crate) extern "win64" fn create_placed_uav(
 /// `VICTORY_PLACED_NORMAL=0`: kept as the title gave them, as before.
 /// `VICTORY_PLACED_FOLD=1`: [`normal_placed`] also folds a buffer view's
 /// first element into its address.
+#[inline]
 fn placed_fold() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_FOLD").is_some_and(|v| v == "1"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_PLACED_FOLD").is_some_and(|v| v == "1");
+            ON.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
 }
 
+#[inline]
 fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_NORMAL").is_none_or(|v| v != "0")) {
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let enabled = match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_PLACED_NORMAL").is_none_or(|v| v != "0");
+            ON.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    };
+    if !enabled {
         return (resource, desc);
     }
     resource[1] = 0;
@@ -1098,7 +1228,7 @@ pub(crate) extern "win64" fn create_sampler(_: This, desc: *const [u32; 13], han
         if sharp_slot(handle, victory_shader::sampler_state::Desc::from_d3d12(&desc)) {
             return;
         }
-        record(handle, View::Sampler(desc));
+        record_non_uav(handle, View::Sampler(desc));
     }
 }
 
@@ -1108,7 +1238,7 @@ pub(crate) extern "win64" fn create_sampler_x(_: This, desc: *const [u32; 27], h
         if sharp_slot(handle, victory_shader::sampler_state::Desc::from_console(&desc)) {
             return;
         }
-        record(handle, View::ConsoleSampler(desc));
+        record_non_uav(handle, View::ConsoleSampler(desc));
     }
 }
 
@@ -1118,7 +1248,7 @@ pub(crate) extern "win64" fn copy_simple(_: This, count: u32, dst: u64, src: u64
         return;
     };
     let len = u64::from(count) * step;
-    if src != 0 {
+    if src != 0 && crate::desc_trace::enabled() {
         crate::desc_trace::note_copy(dst, src, count, step);
     }
     if dst != 0 && src != 0 {
@@ -1149,36 +1279,38 @@ pub(crate) extern "win64" fn copy(
     let Some(step) = increment(kind) else {
         return;
     };
-    // Each range as (start, count); a null size array means one descriptor
-    // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
-    };
-    if dst_starts.is_null() || src_starts.is_null() {
+    if dst_starts.is_null() || src_starts.is_null() || dst_ranges == 0 || src_ranges == 0 {
         return;
     }
-    let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
-    let (mut to, mut room) = dst.next().unwrap_or((0, 0));
-    for (mut from, mut left) in src {
+    let step64 = u64::from(step);
+    let mut di = 0usize;
+    let d_len = dst_ranges as usize;
+    // SAFETY: checked non-null and d_len > 0; title passes `dst_ranges` entries.
+    let (mut to, mut room) = unsafe {
+        (*dst_starts.add(0), if dst_sizes.is_null() { 1 } else { *dst_sizes.add(0) })
+    };
+    di += 1;
+    let s_len = src_ranges as usize;
+    for si in 0..s_len {
+        // SAFETY: title passes `src_ranges` starts and sizes (or null sizes).
+        let (mut from, mut left) = unsafe {
+            (*src_starts.add(si), if src_sizes.is_null() { 1 } else { *src_sizes.add(si) })
+        };
         while left > 0 {
             while room == 0 {
-                let Some(next) = dst.next() else { return };
-                (to, room) = next;
+                if di >= d_len {
+                    return;
+                }
+                // SAFETY: title passes `dst_ranges` starts and sizes (or null sizes).
+                unsafe {
+                    to = *dst_starts.add(di);
+                    room = if dst_sizes.is_null() { 1 } else { *dst_sizes.add(di) };
+                }
+                di += 1;
             }
             let n = left.min(room);
             copy_simple(std::ptr::null(), n, to, from, kind);
-            let bytes = u64::from(n) * u64::from(step);
+            let bytes = u64::from(n) * step64;
             (to, from, room, left) = (to + bytes, from + bytes, room - n, left - n);
         }
     }
@@ -1466,11 +1598,11 @@ mod tests {
         let _serial = crate::test_serial::lock();
         let mut views = Views {
             list: Vec::new(),
-            index: std::collections::BTreeMap::new(),
-            by_resource: std::collections::BTreeMap::new(),
+            index: rustc_hash::FxHashMap::default(),
+            by_resource: rustc_hash::FxHashMap::default(),
             free: Vec::new(),
             shapes: Vec::new(),
-            shape_index: std::collections::BTreeMap::new(),
+            shape_index: rustc_hash::FxHashMap::default(),
             ownerless: std::collections::VecDeque::new(),
         };
         let placed = |n: u32| View::Placed(false, [n; 14], [n; 16]);
@@ -1566,8 +1698,8 @@ mod tests {
             View::Placed(_, r, _) => *r == kept,
             _ => false,
         };
-        let entries = || VIEWS.read().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.read().shapes.iter().filter(|s| s.1 == kept).count();
+        let entries = || views_read().list.iter().filter(|(v, _)| mine(v)).count();
+        let shapes = || views_read().shapes.iter().filter(|s| s.1 == kept).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
@@ -1653,6 +1785,91 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "win64" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    #[test]
+    fn copy_gather_scatter_edge_cases() {
+        let _serial = crate::test_serial::lock();
+        let null = std::ptr::null();
+        let mut src = vec![0u64; 4 * 5];
+        let mut dst = vec![0u64; 4 * 5];
+        let base_s = src.as_mut_ptr() as u64;
+        let base_d = dst.as_mut_ptr() as u64;
+        // Write 5 distinct CBVs into src slots 0..5.
+        for i in 0..5u64 {
+            let addr = 0x7000_0000 + i * 0x100;
+            create_cbv(null, &[addr as u32, (addr >> 32) as u32, 256, 0], base_s + i * 32);
+        }
+        // Multi-range gather/scatter with zero-sized ranges and dst shorter than src.
+        let src_starts = [base_s, base_s + 32, base_s + 2 * 32];
+        let src_sizes = [1u32, 0, 3];
+        let dst_starts = [base_d, base_d + 32, base_d + 3 * 32];
+        let dst_sizes = [0u32, 2, 1];
+        copy(
+            null,
+            dst_starts.len() as u32,
+            dst_starts.as_ptr(),
+            dst_sizes.as_ptr(),
+            src_starts.len() as u32,
+            src_starts.as_ptr(),
+            src_sizes.as_ptr(),
+            VIEWS_KIND,
+        );
+        // dst[0] skipped (size 0), dst[1] <= src[0], dst[2] <= src[2], dst[3] <= src[3], dst[4] untouched.
+        assert_eq!(view(base_d), None);
+        assert_eq!(view(base_d + 32), Some(View::Constant(0x7000_0000, 256)));
+        assert_eq!(view(base_d + 2 * 32), Some(View::Constant(0x7000_0200, 256)));
+        assert_eq!(view(base_d + 3 * 32), Some(View::Constant(0x7000_0300, 256)));
+        assert_eq!(view(base_d + 4 * 32), None);
+
+        // Null sizes copy exactly 1 descriptor per range.
+        let mut dst2 = vec![0u64; 4 * 2];
+        let base_d2 = dst2.as_mut_ptr() as u64;
+        let s2 = [base_s + 32, base_s + 4 * 32];
+        let d2 = [base_d2, base_d2 + 32];
+        copy(null, 2, d2.as_ptr(), std::ptr::null(), 2, s2.as_ptr(), std::ptr::null(), VIEWS_KIND);
+        assert_eq!(view(base_d2), Some(View::Constant(0x7000_0100, 256)));
+        assert_eq!(view(base_d2 + 32), Some(View::Constant(0x7000_0400, 256)));
+    }
+
+    #[test]
+    fn views_shape_and_forget_reuse_entries() {
+        let mut views = Views::new();
+        let s: Shape = (false, [3; 14], [4; 14]);
+        let id = views.shape(s).expect("shape id");
+        assert_eq!(views.shape(s), Some(id));
+        match views.placed_of_shape(id, 0x1000) {
+            Some(View::Placed(false, res, _)) => assert_eq!(res, [3; 14]),
+            other => panic!("unexpected view: {other:?}"),
+        }
+
+        let res = 0xfeed_0001usize;
+        let words = views_write().entry(View::Shader(res, None));
+        assert_eq!(views_read().entry_of(&View::Shader(res, None)), Some(words));
+        forget(res);
+        assert_eq!(views_read().entry_of(&View::Shader(res, None)), None);
+    }
+
+    #[test]
+    fn entry_kept_and_free_ownerless_reuse_slots() {
+        let mut views = Views::new();
+        let v0 = View::Constant(0x1000, 64);
+        let v1 = View::Constant(0x2000, 64);
+        let v2 = View::Constant(0x3000, 64);
+
+        let w0 = views.entry_kept(v0.clone(), 2);
+        assert_eq!(views.entry_kept(v0.clone(), 2), w0);
+        let w1 = views.entry_kept(v1.clone(), 2);
+        assert_ne!(w0[0], w1[0]);
+        let w2 = views.entry_kept(v2.clone(), 2);
+        // Cap of 2 evicted v0.
+        assert_eq!(views.entry_of(&v0), None);
+        assert_eq!(views.entry_of(&v1), Some(w1));
+        assert_eq!(views.entry_of(&v2), Some(w2));
+        // Re-inserting v0 reuses the freed slot with a bumped generation.
+        let w0_new = views.entry_kept(v0, 2);
+        assert_eq!(w0_new[0], w0[0]);
+        assert!(w0_new[1] > w0[1]);
     }
 }
 

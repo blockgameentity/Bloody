@@ -168,3 +168,159 @@ fn quick_bench() {
         }
     }
 }
+
+#[test]
+fn any_tracks_only_tainted_ranges_and_clears_when_empty() {
+    let (mut b, q) = attached();
+    assert!(!q.any(1));
+    assert!(!b.any(1));
+
+    // Policy writes and wild taint do not make Book::any(frame) true.
+    b.add_extra(1, "pol", Extra::Policy, &[(0x20_0000, 0x100)]);
+    b.add_extra(1, "in", Extra::RootInputs, &[(0x30_0000, 0x100)]);
+    b.add_wild(1, "w");
+    assert!(!b.any(1));
+    assert!(!q.any(1));
+
+    // Empty add leaves any false.
+    b.add(1, "empty", &[]);
+    assert!(!b.any(1));
+    assert!(!q.any(1));
+
+    // Real tainted range flips both to true.
+    b.add(1, "p", &[(0x10_0000, 0x1000)]);
+    assert!(b.any(1));
+    assert!(q.any(1));
+    assert!(!q.any(2), "another frame is clean");
+
+    // Partial clear keeps any true.
+    b.clear(1, &[(0x10_0000, 0x400)]);
+    assert!(b.any(1));
+    assert!(q.any(1));
+
+    // Full clear returns both to false.
+    b.clear(1, &[(0x10_0400, 0xc00)]);
+    assert!(!b.any(1));
+    assert!(!q.any(1));
+
+    // Frame roll clears tainted state.
+    b.add(1, "p", &[(0x10_0000, 0x1000)]);
+    assert!(q.any(1));
+    assert!(!b.any(2));
+    assert!(!q.any(2));
+    assert!(!q.any(1));
+}
+
+#[test]
+fn ready_cache_tracks_transitions_collisions_and_book_attachment() {
+    use super::book::Bound;
+    let (mut b, q) = attached();
+    assert!(!q.is_ready(0), "list 0 is never cached");
+    assert!(!q.is_ready(0x1000), "unbound list is not ready");
+
+    b.set_pipeline(0x1000, "h1", Bound::Ready);
+    assert!(q.is_ready(0x1000));
+    b.set_pipeline(0x1000, "h2", Bound::Pending);
+    assert!(!q.is_ready(0x1000));
+    b.set_pipeline(0x1000, "h3", Bound::Ready);
+    assert!(q.is_ready(0x1000));
+    b.set_pipeline(0x1000, "h4", Bound::Policy("ray tracing off"));
+    assert!(!q.is_ready(0x1000));
+
+    // Zero list stays uncached even if bound Ready.
+    b.set_pipeline(0, "h0", Bound::Ready);
+    assert!(!q.is_ready(0));
+
+    // Pre-populated book attached via with_quick seeds Ready lists and drops stale ones.
+    let mut b2 = Book::default();
+    b2.set_pipeline(0x2000, "r", Bound::Ready);
+    b2.set_pipeline(0x3000, "p", Bound::Pending);
+    b.set_pipeline(0x4000, "old", Bound::Ready);
+    let _b2 = b2.with_quick(q);
+    assert!(q.is_ready(0x2000));
+    assert!(!q.is_ready(0x3000));
+    assert!(!q.is_ready(0x4000), "stale entry from previous book cleared");
+
+    // Colliding lists never report a false positive for a Pending/Policy list.
+    let mut b3 = Book::default().with_quick(q);
+    let a = 0x5000usize;
+    let mut collided = 0usize;
+    for cand in (a + 1)..(a + 20_000) {
+        b3.set_pipeline(a, "r", Bound::Ready);
+        b3.set_pipeline(cand, "p", Bound::Pending);
+        if q.is_ready(a) {
+            // Either no collision (still ready) — wait until a Ready insert evicts `a`.
+            b3.set_pipeline(cand, "r2", Bound::Ready);
+            if !q.is_ready(a) {
+                collided = cand;
+                break;
+            }
+        }
+    }
+    assert_ne!(collided, 0, "expected a direct-mapped slot collision");
+    assert!(q.is_ready(collided));
+    b3.set_pipeline(a, "p", Bound::Pending);
+    assert!(!q.is_ready(a), "pending list never reports ready");
+    assert!(q.is_ready(collided), "evicting unrelated slot stays safe");
+    b3.set_pipeline(collided, "pol", Bound::Policy("skip"));
+    assert!(!q.is_ready(collided));
+}
+
+#[test]
+fn quick_any_and_ready_stay_consistent_under_concurrent_threads() {
+    use super::book::Bound;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    let quick: &'static Quick = Box::leak(Box::new(Quick::new()));
+    let book = Arc::new(parking_lot::Mutex::new(Book::default().with_quick(quick)));
+    let lists: Vec<usize> = (1..=32).map(|i| 0x80_0000 + i * 0x10).collect();
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let mut handles = Vec::new();
+    for t in 0..4u64 {
+        let (book, lists, stop) = (Arc::clone(&book), lists.clone(), Arc::clone(&stop));
+        handles.push(std::thread::spawn(move || {
+            let mut rng = Rng(0xfeed_0000 + t);
+            for round in 0..4000u64 {
+                if stop.load(Relaxed) {
+                    break;
+                }
+                let frame = 1 + round / 250;
+                let list = lists[rng.below(lists.len() as u64) as usize];
+                match rng.below(5) {
+                    0 => {
+                        let bound = match rng.below(3) {
+                            0 => Bound::Ready,
+                            1 => Bound::Pending,
+                            _ => Bound::Policy("skip"),
+                        };
+                        book.lock().set_pipeline(list, "h", bound);
+                    }
+                    1 => {
+                        book.lock().add(frame, "p", &[(0x10_0000 + rng.below(8) * 0x1000, 0x800)]);
+                    }
+                    2 => {
+                        book.lock().clear(frame, &[(0x10_0000 + rng.below(8) * 0x1000, 0x1000)]);
+                    }
+                    _ => {
+                        // Whenever the lock-free fast-path says (!any && is_ready), taking the lock right now
+                        // can only disagree if another thread mutated concurrently. To assert zero stale state
+                        // after synchronization, check under the lock!
+                        let mut b = book.lock();
+                        if !quick.any(frame) {
+                            assert!(!b.any(frame), "quick.any returned false while book.any was true under lock");
+                        }
+                        if quick.is_ready(list) {
+                            assert!(b.dropped(list).is_none(), "quick.is_ready returned true for a dropped list under lock");
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    stop.store(true, Relaxed);
+}

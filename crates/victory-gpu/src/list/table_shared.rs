@@ -34,15 +34,24 @@ use smallvec::SmallVec;
 const KEY_BUCKETS: usize = 1 << 16;
 
 /// Whether the shared cache replaces the per-list one.
+#[inline]
 pub(crate) fn enabled() -> bool {
     #[cfg(test)]
     if TEST_ON.with(Cell::get) {
         return true;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Default on (0eb80eda said so, the `== "1"` test had become `!= "0"` on an unset variable: off). Unit tests
-    // keep the per-list cache unless they ask (`TEST_ON`).
-    *ON.get_or_init(|| std::env::var("VICTORY_TABLE_SHARED").map_or(!cfg!(test), |v| v != "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            // Default on (0eb80eda said so, the `== "1"` test had become `!= "0"` on an unset variable: off). Unit tests
+            // keep the per-list cache unless they ask (`TEST_ON`).
+            let on = std::env::var("VICTORY_TABLE_SHARED").map_or(!cfg!(test), |v| v != "0");
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 #[cfg(test)]
@@ -61,7 +70,7 @@ static KEY_EPOCH: [AtomicU32; KEY_BUCKETS] = [const { AtomicU32::new(0) }; KEY_B
 /// One step per retire of any key: a stamp that saw one is not cached.
 static KEYS_GEN: AtomicU64 = AtomicU64::new(0);
 
-fn bucket(key: usize) -> usize {
+pub(super) fn bucket(key: usize) -> usize {
     (((key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 48) as usize & (KEY_BUCKETS - 1)
 }
 
@@ -76,6 +85,12 @@ pub(crate) fn bump_key(key: usize) {
 #[inline]
 pub(super) fn key_epoch(key: usize) -> u32 {
     KEY_EPOCH[bucket(key)].load(Ordering::Acquire)
+}
+
+/// Raw pointer to `KEY_EPOCH` (`65536` `u32`s) for read-only Blood SIMD checks.
+#[inline]
+pub(super) fn key_epochs_ptr() -> *const u32 {
+    KEY_EPOCH.as_ptr().cast::<u32>()
 }
 
 /// Pulls in the retire count of texture `key`'s bucket (a table scan's prefetch).
@@ -117,10 +132,10 @@ pub(super) fn note_texture(key: usize, volatile: bool) {
     if key == 0 || !RECORDING.with(Cell::get) {
         return;
     }
-    let epoch = KEY_EPOCH[bucket(key)].load(Ordering::Acquire);
     USED.with(|u| {
         let mut u = u.borrow_mut();
         if !u.iter().any(|t| t.key == key) {
+            let epoch = KEY_EPOCH[bucket(key)].load(Ordering::Acquire);
             u.push(Tex { key, epoch, volatile });
         }
     });
@@ -133,39 +148,80 @@ pub(super) struct Entry {
     pub(super) max: u16,
     pub(super) meaning_gen: u64,
     pub(super) frame: u64,
-    pub(super) tex: SmallVec<[Tex; 8]>,
+    pub(super) tex: SmallVec<[Tex; 16]>,
+}
+
+#[inline]
+fn blood_table_hash_enabled() -> bool {
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_BLOOD_TABLE_HASH").is_some_and(|v| v == "1");
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 fn content_hash(table: u64, slots: u64) -> u64 {
     // SAFETY: `table..table + slots * 32` is readable (`max_slots_at`); the
     // title may write it meanwhile, which only makes the hash a miss.
     let bytes = unsafe { std::slice::from_raw_parts(table as *const u8, (slots * 32) as usize) };
-    xxhash_rust::xxh3::xxh3_64(bytes)
+    if blood_table_hash_enabled() {
+        victory_blood::table_hash::hash_avx2_lite(bytes)
+    } else {
+        xxhash_rust::xxh3::xxh3_64(bytes)
+    }
 }
 
-static HITS: AtomicU64 = AtomicU64::new(0);
-static FILL_HITS: AtomicU64 = AtomicU64::new(0);
-static MISS_NEW: AtomicU64 = AtomicU64::new(0);
-static MISS_CONTENT: AtomicU64 = AtomicU64::new(0);
-static MISS_MEANING: AtomicU64 = AtomicU64::new(0);
-static MISS_TEXTURE: AtomicU64 = AtomicU64::new(0);
-static MISS_FRAME: AtomicU64 = AtomicU64::new(0);
-static UNCACHED: AtomicU64 = AtomicU64::new(0);
+use crate::sharded::Sharded;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MissKind {
+    Content,
+    Meaning,
+    Texture,
+    Frame,
+}
+
+impl MissKind {
+    #[inline]
+    fn counter(self) -> &'static Sharded {
+        match self {
+            Self::Content => &MISS_CONTENT,
+            Self::Meaning => &MISS_MEANING,
+            Self::Texture => &MISS_TEXTURE,
+            Self::Frame => &MISS_FRAME,
+        }
+    }
+}
+
+static HITS: Sharded = Sharded::new();
+static FILL_HITS: Sharded = Sharded::new();
+static MISS_NEW: Sharded = Sharded::new();
+static MISS_CONTENT: Sharded = Sharded::new();
+static MISS_MEANING: Sharded = Sharded::new();
+static MISS_TEXTURE: Sharded = Sharded::new();
+static MISS_FRAME: Sharded = Sharded::new();
+static UNCACHED: Sharded = Sharded::new();
 /// A table the title filled again: its bytes were the stamped ones (a hit) or not.
-static REFILL_SAME: AtomicU64 = AtomicU64::new(0);
-static REFILL_DIFF: AtomicU64 = AtomicU64::new(0);
+static REFILL_SAME: Sharded = Sharded::new();
+static REFILL_DIFF: Sharded = Sharded::new();
 /// A content miss that asked for its old entry's slot digests ([`partial`]) and got none: the digest store held
 /// another table or hash (`table_slots`' direct-mapped array thrashing against the entry store), or never had them
 /// (a table the fill hook does not tell of). w181: 1.07M content misses, 22.8k slot-skipping stamps.
-static SLOT_NO_DIGESTS: AtomicU64 = AtomicU64::new(0);
+static SLOT_NO_DIGESTS: Sharded = Sharded::new();
 /// ... and one that got them but whose entry failed [`validate`] (meaning log, texture epoch, once-a-frame rule).
-static SLOT_INVALID: AtomicU64 = AtomicU64::new(0);
+static SLOT_INVALID: Sharded = Sharded::new();
 /// ... and a deferred stamp that dropped its old entry's digests (`stamp_defer`): stamped whole.
-static SLOT_LATE: AtomicU64 = AtomicU64::new(0);
+static SLOT_LATE: Sharded = Sharded::new();
 
 fn fields(out: &mut Vec<(String, u64)>) {
     super::table_store::fields(out);
     super::table_slots::fields(out);
+    super::table_shared_blood::fields(out);
     for (name, v) in [
         ("hit", &HITS),
         ("fill_hit", &FILL_HITS),
@@ -181,8 +237,14 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("slot_invalid", &SLOT_INVALID),
         ("slot_late", &SLOT_LATE),
     ] {
-        out.push((format!("table_shared.{name}"), v.load(Ordering::Relaxed)));
+        out.push((format!("table_shared.{name}"), v.get()));
     }
+}
+
+#[cold]
+fn register_counters() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| crate::counters::register_provider(fields));
 }
 
 #[inline]
@@ -194,17 +256,18 @@ fn current_fill_gen(table: u64, len: u64) -> u64 {
 }
 
 /// Fast O(1) check when `fill_gen` is known: avoids `max_slots_at` and WC `content_hash`.
-fn check_fast(e: &mut Entry, fill_gen: u64, table: u64, frame: u64) -> Result<(), &'static AtomicU64> {
+#[inline]
+fn check_fast(e: &mut Entry, fill_gen: u64, table: u64, frame: u64) -> Result<(), MissKind> {
     if current_fill_gen(table, u64::from(e.len)) != fill_gen {
-        return Err(&MISS_CONTENT);
+        return Err(MissKind::Content);
     }
     validate(e, table, frame)
 }
 
 /// What a cached entry says about the table now (WC `content_hash` fallback).
-fn check(e: &mut Entry, table: u64, max: u64, frame: u64) -> Result<(), &'static AtomicU64> {
+fn check(e: &mut Entry, table: u64, max: u64, frame: u64) -> Result<(), MissKind> {
     if u64::from(e.max) != max || content_hash(table, u64::from(e.len)) != e.hash {
-        return Err(&MISS_CONTENT);
+        return Err(MissKind::Content);
     }
     validate(e, table, frame)
 }
@@ -212,16 +275,16 @@ fn check(e: &mut Entry, table: u64, max: u64, frame: u64) -> Result<(), &'static
 /// What the bytes do not show, for every way an entry is found again: no import under the table retired or moved
 /// (the meaning log), no texture it used retired, and once a frame what a stamp does per texture (a CPU-rewritten
 /// or dirty image is made again, so the table is stamped again; the rest are touched).
-fn validate(e: &mut Entry, table: u64, frame: u64) -> Result<(), &'static AtomicU64> {
+fn validate(e: &mut Entry, table: u64, frame: u64) -> Result<(), MissKind> {
     if !super::table_cache::meaning_untouched(table, u64::from(e.len) * 32, e.meaning_gen) {
-        return Err(&MISS_MEANING);
+        return Err(MissKind::Meaning);
     }
     if e.tex.iter().any(|t| KEY_EPOCH[bucket(t.key)].load(Ordering::Acquire) != t.epoch) {
-        return Err(&MISS_TEXTURE);
+        return Err(MissKind::Texture);
     }
     if e.frame != frame {
         if e.tex.iter().any(|t| t.volatile || crate::target::is_dirty(t.key)) {
-            return Err(&MISS_FRAME);
+            return Err(MissKind::Frame);
         }
         for t in &e.tex {
             crate::target::touch(t.key);
@@ -240,13 +303,22 @@ thread_local! {
 
 /// Whether a table the title filled again is compared with what was stamped, whole (`VICTORY_TABLE_REFILL_SAME=1`).
 /// Off since w116: 63 `refill_same` against 921k `refill_diff` in 70 s. `table_slots` compares slot by slot instead.
+#[inline]
 fn refill_enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_REFILL.with(Cell::get) {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_REFILL_SAME").is_some_and(|v| v == "1"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_TABLE_REFILL_SAME").is_some_and(|v| v == "1");
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 /// The title filled the table again (a new fill generation, or a descriptor write over it), which is every
@@ -320,10 +392,19 @@ pub(super) enum Lookup {
     Stamp(Miss),
 }
 
-/// What a missed lookup hands to [`stamp_miss`]: the slot count it read and the old entry's digests.
+/// What a missed lookup carries to [`stamp_miss`].
+enum PrevState {
+    None,
+    /// A spilled `Entry::tex` buffer kept across a miss so `stamp_miss` can clear and reuse it in place.
+    Reuse(SmallVec<[Tex; 16]>),
+    /// The digests and textures of a content miss whose old entry passed [`validate`] (`table_slots`).
+    Partial(Prev),
+}
+
+/// What a missed lookup hands to [`stamp_miss`]: the slot count it read and the old entry's digests or buffer.
 pub(super) struct Miss {
     max_opt: Option<u64>,
-    prev: Option<Prev>,
+    prev: PrevState,
     /// Stamped later than it was looked up (`stamp_defer`): the old entry's digests are checked again first.
     late: bool,
 }
@@ -337,10 +418,18 @@ impl Miss {
 
 /// The cache half of [`ensure`]: a hit is answered here, a miss returns what the stamp needs.
 pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| crate::counters::register_provider(fields));
+    static REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !REGISTERED.load(Ordering::Relaxed) {
+        register_counters();
+        REGISTERED.store(true, Ordering::Relaxed);
+    }
+    if super::table_shared_blood::try_hit(table, frame) {
+        HITS.add(1);
+        FILL_HITS.add(1);
+        return Lookup::Done;
+    }
     let mut max_opt: Option<u64> = None;
-    let mut prev: Option<Prev> = None;
+    let mut prev = PrevState::None;
     if let Some((mut e, fill_gen, home)) = super::table_store::get_with_fill(table) {
         let (frame_before, gen_before) = (e.frame, e.meaning_gen);
         let fast = fill_gen != 0;
@@ -355,37 +444,68 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
         };
         match res {
             Ok(()) => {
-                HITS.fetch_add(1, Ordering::Relaxed);
+                HITS.add(1);
                 if fast {
-                    FILL_HITS.fetch_add(1, Ordering::Relaxed);
+                    FILL_HITS.add(1);
                 }
                 if e.frame != frame_before || e.meaning_gen != gen_before {
                     super::table_store::refresh(table, home, &e);
                 }
+                if fast {
+                    super::table_shared_blood::put(table, fill_gen, e.meaning_gen, e.frame, e.len, &e.tex);
+                }
                 return Lookup::Done;
             }
             Err(why) => {
-                if fast && std::ptr::eq(why, &MISS_CONTENT) && refill_enabled() {
-                    if let Some(new_fill) = refill_same(&mut e, table, frame) {
-                        REFILL_SAME.fetch_add(1, Ordering::Relaxed);
-                        HITS.fetch_add(1, Ordering::Relaxed);
-                        FILL_HITS.fetch_add(1, Ordering::Relaxed);
-                        super::table_store::put_with_fill(table, e, new_fill);
-                        return Lookup::Done;
+                if why == MissKind::Content {
+                    if fast && refill_enabled() {
+                        if let Some(new_fill) = refill_same(&mut e, table, frame) {
+                            REFILL_SAME.add(1);
+                            HITS.add(1);
+                            FILL_HITS.add(1);
+                            super::table_store::put_with_fill(table, e, new_fill);
+                            return Lookup::Done;
+                        }
+                        REFILL_DIFF.add(1);
                     }
-                    REFILL_DIFF.fetch_add(1, Ordering::Relaxed);
+                    if super::table_slots::enabled()
+                        && let Some(p) = partial(&mut e, table, frame)
+                    {
+                        prev = PrevState::Partial(p);
+                    }
                 }
-                if std::ptr::eq(why, &MISS_CONTENT) && super::table_slots::enabled() {
-                    prev = partial(&mut e, table, frame);
+                if matches!(prev, PrevState::None) && e.tex.spilled() {
+                    prev = PrevState::Reuse(e.tex);
                 }
-                why.fetch_add(1, Ordering::Relaxed);
+                why.counter().add(1);
+                super::table_shared_blood::invalidate(table);
                 super::table_store::remove(table, home);
             }
         }
     } else {
-        MISS_NEW.fetch_add(1, Ordering::Relaxed);
+        MISS_NEW.add(1);
     }
     Lookup::Stamp(Miss { max_opt, prev, late: false })
+}
+
+struct RecordGuard;
+
+impl RecordGuard {
+    #[inline]
+    fn enter() -> Self {
+        RECORDING.with(|r| r.set(true));
+        Self
+    }
+}
+
+impl Drop for RecordGuard {
+    #[inline]
+    fn drop(&mut self) {
+        RECORDING.with(|r| r.set(false));
+        if std::thread::panicking() {
+            USED.with(|u| u.borrow_mut().clear());
+        }
+    }
 }
 
 /// The stamp half of [`ensure`]: stamps the table a [`lookup`] missed and keeps the entry. Reads the table's bytes
@@ -395,12 +515,19 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
     // A stamp that waited in a queue (`stamp_defer`) neither uses nor leaves slot digests: the title may fill the table
     // while it runs, and a digest read from a slot that is not stamped yet (a write whose bump has not come) would
     // make a later stamp leave that slot alone (found by `stamp_defer_tests`: 8 of 25 streams).
-    let prev = if late && prev.is_some() {
-        SLOT_LATE.fetch_add(1, Ordering::Relaxed);
-        None
-    } else {
-        prev
+    let prev = match prev {
+        PrevState::Partial(p) if late => {
+            SLOT_LATE.add(1);
+            if p.tex.spilled() { PrevState::Reuse(p.tex) } else { PrevState::None }
+        }
+        other => other,
     };
+    let (partial_prev, reuse_tex) = match prev {
+        PrevState::Partial(p) => (Some(p), None),
+        PrevState::Reuse(t) => (None, Some(t)),
+        PrevState::None => (None, None),
+    };
+    let had_prev = partial_prev.is_some();
     let max = match max_opt {
         Some(m) => m,
         None => match super::table_cache::max_slots_at(table) {
@@ -409,7 +536,7 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
         },
     };
     // Read before the old entry was validated, when there is one: what it vouches for, it vouches for up to there.
-    let meaning_gen = prev.as_ref().map_or_else(super::table_cache::meaning_generation, |p| p.meaning_gen);
+    let meaning_gen = partial_prev.as_ref().map_or_else(super::table_cache::meaning_generation, |p| p.meaning_gen);
     let keys_gen = KEYS_GEN.load(Ordering::Acquire);
     let fg_before = super::table_fill::fill_gen_at(table);
     let eff_max = if fg_before.is_some() {
@@ -418,12 +545,13 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
         max
     };
     let wg_before = fg_before.map(|_| super::table_cache::write_gen_for(table, eff_max * 32));
-    USED.with(|u| u.borrow_mut().clear());
-    RECORDING.with(|r| r.set(true));
-    let scanned = super::table_cache::stamp_table_with(table, max, prev.as_ref().map(|p| &p.digests[..]));
-    RECORDING.with(|r| r.set(false));
-    let tex = used_textures(prev.as_ref());
-    if prev.is_some() {
+    let scanned = {
+        let _rec = RecordGuard::enter();
+        let _scan = super::stamp_cbv::ScanGuard::enter();
+        super::table_cache::stamp_table_with(table, max, partial_prev.as_ref().map(|p| &p.digests[..]))
+    };
+    let tex = used_textures(partial_prev, reuse_tex);
+    if had_prev {
         super::table_slots::TABLES.fetch_add(1, Ordering::Relaxed);
         super::table_slots::SKIPPED.fetch_add(scanned.skipped, Ordering::Relaxed);
         super::table_slots::STAMPED.fetch_add(scanned.len.saturating_sub(scanned.skipped), Ordering::Relaxed);
@@ -436,7 +564,7 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
     // A retire during the stamp may have come between a slot's lookup and its
     // epoch's read: such a stamp is used once and not kept.
     if !scanned.settled || KEYS_GEN.load(Ordering::Acquire) != keys_gen {
-        UNCACHED.fetch_add(1, Ordering::Relaxed);
+        UNCACHED.add(1);
         return;
     }
     let fill_gen = if let (Some(fg), Some(wb)) = (fg_before, wg_before) {
@@ -452,7 +580,7 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
         if scanned.len > eff_max || super::table_fill::fill_gen_at(table) != Some(fg)
             || super::table_cache::write_gen_for(table, eff_max * 32) != wb
         {
-            UNCACHED.fetch_add(1, Ordering::Relaxed);
+            UNCACHED.add(1);
             return;
         }
         (fg << 32) | u64::from(digest)
@@ -472,13 +600,14 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
     {
         super::table_slots::put(table, hash, d);
     }
+    super::table_shared_blood::put(table, fill_gen, entry.meaning_gen, entry.frame, entry.len, &entry.tex);
     super::table_store::put_with_fill(table, entry, fill_gen);
 }
 
 /// What a stamp that leaves some slots alone keeps of the entry it found.
 struct Prev {
     digests: Vec<u64>,
-    tex: SmallVec<[Tex; 8]>,
+    tex: SmallVec<[Tex; 16]>,
     meaning_gen: u64,
 }
 
@@ -487,29 +616,38 @@ struct Prev {
 /// are those of its stamp (`table_slots`).
 fn partial(e: &mut Entry, table: u64, frame: u64) -> Option<Prev> {
     let Some(digests) = super::table_slots::take(table, e.hash, usize::from(e.len)) else {
-        SLOT_NO_DIGESTS.fetch_add(1, Ordering::Relaxed);
+        SLOT_NO_DIGESTS.add(1);
         return None;
     };
     let meaning_gen = super::table_cache::meaning_generation();
     if validate(e, table, frame).is_err() {
-        SLOT_INVALID.fetch_add(1, Ordering::Relaxed);
+        SLOT_INVALID.add(1);
         return None;
     }
-    Some(Prev { digests, tex: e.tex.clone(), meaning_gen })
+    Some(Prev { digests, tex: std::mem::take(&mut e.tex), meaning_gen })
 }
 
 /// The textures the slots of this stamp used, after those of the slots it left alone (their epochs are the old
 /// entry's, which `validate` just found current: a retire since still shows at the next hit).
-fn used_textures(prev: Option<&Prev>) -> SmallVec<[Tex; 8]> {
+fn used_textures(prev: Option<Prev>, reuse: Option<SmallVec<[Tex; 16]>>) -> SmallVec<[Tex; 16]> {
     USED.with(|u| {
         let mut u = u.borrow_mut();
-        let Some(p) = prev else { return u.drain(..).collect() };
-        let mut all = p.tex.clone();
-        for t in u.drain(..) {
+        let mut all = match prev {
+            Some(p) => p.tex,
+            None => {
+                let mut buf = reuse.unwrap_or_default();
+                buf.clear();
+                buf.extend_from_slice(&u);
+                u.clear();
+                return buf;
+            }
+        };
+        for t in u.iter().copied() {
             if !all.iter().any(|o| o.key == t.key) {
                 all.push(t);
             }
         }
+        u.clear();
         all
     })
 }
@@ -533,5 +671,5 @@ mod slot_tests;
 /// Hits, new, content and meaning misses (tests of the store read them).
 #[cfg(test)]
 pub(super) fn counts_for_tests() -> [u64; 4] {
-    [HITS.load(Ordering::Relaxed), MISS_NEW.load(Ordering::Relaxed), MISS_CONTENT.load(Ordering::Relaxed), MISS_MEANING.load(Ordering::Relaxed)]
+    [HITS.get(), MISS_NEW.get(), MISS_CONTENT.get(), MISS_MEANING.get()]
 }

@@ -23,7 +23,7 @@
 
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -308,15 +308,36 @@ fn reads_at_call() -> bool {
     })
 }
 
+/// 0 = uninitialized, 1 = disabled, 2 = enabled.
+static ENABLED_STATE: AtomicU8 = AtomicU8::new(0);
+
+#[inline(always)]
+fn decode_enabled_state(state: u8) -> Option<bool> {
+    match state {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn init_enabled() -> bool {
+    let on = std::env::var("VICTORY_DEFER_RECORD").is_ok_and(|v| v.trim() == "1") && workers() > 0 && !reads_at_call();
+    ENABLED_STATE.store(if on { 2 } else { 1 }, Release);
+    on
+}
+
+#[inline(always)]
 pub(super) fn enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_ON.get() {
         return on;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VICTORY_DEFER_RECORD").is_ok_and(|v| v.trim() == "1") && workers() > 0 && !reads_at_call()
-    })
+    match decode_enabled_state(ENABLED_STATE.load(Relaxed)) {
+        Some(on) => on,
+        None => init_enabled(),
+    }
 }
 
 #[cfg(test)]
@@ -348,6 +369,9 @@ pub(super) fn take(this: This, make: impl FnOnce() -> Op) -> bool {
 /// anything reads the list's recording.
 #[inline]
 pub(super) fn drain(this: This) {
+    if !enabled() {
+        return;
+    }
     if let Some(q) = super::queue_if_any(this) {
         q.drain();
     }
@@ -368,3 +392,31 @@ fn fields(out: &mut Vec<(String, u64)>) {
 #[cfg(test)]
 #[path = "defer_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+
+    #[test]
+    fn enabled_state_decodes_zero_one_and_two() {
+        assert_eq!(decode_enabled_state(0), None);
+        assert_eq!(decode_enabled_state(1), Some(false));
+        assert_eq!(decode_enabled_state(2), Some(true));
+        assert_eq!(decode_enabled_state(3), None);
+    }
+
+    #[test]
+    fn disabled_take_skips_closure_and_drain_skips_null_list() {
+        let _serial = crate::test_serial::lock();
+        let prev = TEST_ON.replace(Some(false));
+        let mut called = false;
+        let queued = take(std::ptr::null(), || {
+            called = true;
+            Op::MemoryBarrier
+        });
+        assert!(!queued);
+        assert!(!called);
+        drain(std::ptr::null());
+        TEST_ON.set(prev);
+    }
+}

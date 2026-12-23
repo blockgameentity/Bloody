@@ -101,9 +101,13 @@ pub(in crate::list) fn peek(words: [u32; 3], frame: u64, world: u64) -> Result<P
         return Err(NoPeek::NoMemo);
     }
     let key = [words[1], words[2]];
-    let s = super::set(words);
-    let m = super::MEMO.with(|t| t.borrow().as_ref().and_then(|t| t[s].iter().find(|m| m.words == key).copied()))
-        .ok_or(NoPeek::NoMemo)?;
+    let m = if super::blood::enabled() {
+        super::blood::lookup(key).map(|(_, m)| m)
+    } else {
+        let s = super::set(words);
+        super::MEMO.with(|t| t.borrow().as_ref().and_then(|t| t[s].iter().find(|m| m.words == key).copied()))
+    }
+    .ok_or(NoPeek::NoMemo)?;
     // (A record with no texture key has no frame rule: the memo's hit checks none.)
     if m.keys[0] != 0 && m.frame != frame {
         return Err(NoPeek::Stale(Stale::Frame));

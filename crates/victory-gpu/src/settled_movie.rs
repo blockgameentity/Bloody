@@ -20,6 +20,11 @@ pub fn set_skip_all_movies(all: bool) {
     SKIP_ALL_MOVIES.store(all, Ordering::Relaxed);
 }
 
+/// Whether the process-wide skip-all-movies policy is enabled.
+pub(crate) fn skip_all_movies() -> bool {
+    SKIP_ALL_MOVIES.load(Ordering::Relaxed)
+}
+
 fn skip_conversion(all: bool, stage: &str, name: Option<&str>) -> bool {
     all && stage == "pixel" && name.is_some_and(|s| name_kind(s).0)
 }

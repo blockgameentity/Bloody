@@ -6,26 +6,44 @@ use super::licm::Hoisted;
 use crate::module::Stage;
 
 /// The hoist and the rest of the pipeline, to the finished module. `licm` is whether the hoist is on.
-pub(crate) fn finish_all(stage: Stage, spirv: Vec<u8>, roles: &Roles, interlock: bool, licm: bool, mut tick: impl FnMut(&str)) -> Vec<u8> {
+pub(crate) fn finish_all(
+    stage: Stage,
+    spirv: Vec<u8>,
+    roles: &Roles,
+    protected: &victory_spirv::det::HashSet<u32>,
+    interlock: bool,
+    licm: bool,
+    mut tick: impl FnMut(&str),
+) -> Vec<u8> {
     if !licm {
         tick("licm");
-        return finish(stage, spirv, roles, interlock, false);
+        return finish(stage, spirv, roles, protected, interlock, false);
     }
     let hoisted = super::licm::variants(spirv, roles);
     tick("licm");
     match hoisted {
-        Hoisted::One(m) => finish(stage, m, roles, interlock, true),
+        Hoisted::One(m) => finish(stage, m, roles, protected, interlock, true),
         // `VICTORY_LICM_VARS=auto`: both builds finish, and the finished modules are compared (a resolve
         // call becomes its loads only once the guard helpers are inlined).
         Hoisted::Two { plain, vars } => {
-            let (plain, vars) = (finish(stage, plain, roles, interlock, true), finish(stage, vars, roles, interlock, true));
+            let (plain, vars) = (
+                finish(stage, plain, roles, protected, interlock, true),
+                finish(stage, vars, roles, protected, interlock, true),
+            );
             super::licm_cost::pick(plain, vars)
         }
     }
 }
 
 /// The passes after the hoist; `hoisted`: the hoist ran, so the lane-condition pass runs again.
-fn finish(stage: Stage, mut spirv: Vec<u8>, roles: &Roles, interlock: bool, hoisted: bool) -> Vec<u8> {
+fn finish(
+    stage: Stage,
+    mut spirv: Vec<u8>,
+    roles: &Roles,
+    protected: &victory_spirv::det::HashSet<u32>,
+    interlock: bool,
+    hoisted: bool,
+) -> Vec<u8> {
     if hoisted {
         super::compute_opt::apply_lca(stage, &mut spirv, roles);
     }
@@ -41,12 +59,27 @@ fn finish(stage: Stage, mut spirv: Vec<u8>, roles: &Roles, interlock: bool, hois
     super::reg_opt::apply(&mut spirv);
     super::const_branches::settle(&mut spirv);
     super::mem2reg::apply(&mut spirv);
+    if super::image_query_cse::enabled() {
+        spirv = super::image_query_cse::run(spirv);
+    }
     if super::gvn::late_enabled() {
         spirv = super::gvn::run(spirv, roles);
     }
     super::compute_opt::apply_post(stage, &mut spirv);
     super::compute_opt::apply_speculate(stage, &mut spirv, roles);
     super::compute_opt::apply_calls(stage, &mut spirv, roles);
+    if super::dead_calls::fold_all()
+        && let Some(folded) = super::dead_branches::fold(&spirv)
+    {
+        spirv = folded;
+    }
+    super::guard_coalesce::apply(&mut spirv);
+    super::finite_flow_spv::apply(&mut spirv);
+    super::lane_batch::apply(&mut spirv);
+    super::guard_coalesce::apply_post_lane_batch(&mut spirv);
+    super::flag_pack::apply(&mut spirv, protected);
+    super::fn_mem_opt::apply_post_flag_pack(&mut spirv);
+    super::bitcast_opt::apply(&mut spirv);
     if interlock {
         match super::interlock::wrap(&spirv) {
             Some(wrapped) => spirv = wrapped,

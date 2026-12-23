@@ -17,15 +17,16 @@
 //! `coalesced` (a mark on a key that was already dirty), `deferred`, `taken`, `made_again` (a
 //! texture made at an address that already had an image made earlier in the run).
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::time::Instant;
 
 use parking_lot::Mutex;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// A texture rewritten again and again is remade anyway after this long since its first write.
 const MAX_DEFER_MS: u64 = 400;
 const DEFAULT_QUIET_MS: u64 = 40;
+const SHARDS: usize = 64;
 
 #[derive(Clone, Copy)]
 struct Mark {
@@ -37,21 +38,25 @@ struct Mark {
     seq: u64,
 }
 
-static DIRTY: Mutex<Option<HashMap<usize, Mark>>> = Mutex::new(None);
-/// Whether [`DIRTY`] may hold anything: the bind path asks every time.
-static ANY: AtomicBool = AtomicBool::new(false);
+#[repr(align(64))]
+struct DirtyShard(Mutex<Option<FxHashMap<usize, Mark>>>);
+
+static DIRTY: [DirtyShard; SHARDS] = [const { DirtyShard(Mutex::new(None)) }; SHARDS];
+/// Exact live mark count across all [`DIRTY`] shards: the bind path asks every time.
+static DIRTY_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// How many marked keys hash to each bucket: a lock-free "no" in front of [`DIRTY`] for
 /// [`is_dirty`], which every memoised stamp of a texture slot asks (b15: 59M memo hits over five
 /// recording threads, all through the one mutex while any mark existed).
 ///
 /// 2^20 buckets (b15 had ~40k live marks: 2^16 buckets answered "maybe" for a third of the keys, each
-/// then taking the mutex). The counts are only touched under the [`DIRTY`] lock; readers ask the
-/// bitmap (128 KiB, cache-resident) that the 0 <-> 1 transitions keep.
+/// then taking the mutex). Because `shard_idx(key) = bucket(key) & 63`, all keys mapping to a given
+/// `FILTER[b]` live in the same shard (serializing 0 <-> 1 transitions), while distinct shards sharing
+/// a `BITS[b >> 6]` word own disjoint bits updated atomically.
 const FILTER_BUCKETS: usize = 1 << 20;
 static FILTER: [AtomicU16; FILTER_BUCKETS] = [const { AtomicU16::new(0) }; FILTER_BUCKETS];
 static BITS: [AtomicU64; FILTER_BUCKETS / 64] = [const { AtomicU64::new(0) }; FILTER_BUCKETS / 64];
 static LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("dirty");
-static MADE: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static MADE: Mutex<Option<FxHashSet<usize>>> = Mutex::new(None);
 static MARKS: AtomicU64 = AtomicU64::new(0);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static COALESCED: AtomicU64 = AtomicU64::new(0);
@@ -87,6 +92,16 @@ fn bucket(key: usize) -> usize {
     x ^= x >> 33;
     x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
     (x >> 32) as usize & (FILTER_BUCKETS - 1)
+}
+
+#[inline]
+fn shard_idx(key: usize) -> usize {
+    bucket(key) & (SHARDS - 1)
+}
+
+#[inline]
+fn any_dirty() -> bool {
+    DIRTY_COUNT.load(Acquire) != 0
 }
 
 /// Benches: 0 = the switch, 1 = no filter (every ask locks), 2 = the filter, 3 = the 2^16-bucket filter of
@@ -142,10 +157,10 @@ fn register() {
 /// The memory of each of `keys` was written (at `frame`, `now` ms).
 pub(super) fn mark_at(keys: impl IntoIterator<Item = usize>, frame: u64, now: u64) -> u64 {
     register();
-    let mut guard = LOCK.lock(&DIRTY);
-    let map = guard.get_or_insert_with(Default::default);
-    let before = map.len();
+    let mut added = 0u64;
     for key in keys {
+        let mut guard = LOCK.lock(&DIRTY[shard_idx(key)].0);
+        let map = guard.get_or_insert_with(FxHashMap::default);
         MARKS.fetch_add(1, Relaxed);
         match map.entry(key) {
             std::collections::hash_map::Entry::Occupied(mut e) => {
@@ -157,18 +172,34 @@ pub(super) fn mark_at(keys: impl IntoIterator<Item = usize>, frame: u64, now: u6
             }
             std::collections::hash_map::Entry::Vacant(e) => {
                 filter_add(key);
-                e.insert(Mark { first_ms: now, last_ms: now, first_frame: frame, last_frame: frame, seq: SEQ.fetch_add(1, Relaxed) });
+                e.insert(Mark {
+                    first_ms: now,
+                    last_ms: now,
+                    first_frame: frame,
+                    last_frame: frame,
+                    seq: SEQ.fetch_add(1, Relaxed),
+                });
+                DIRTY_COUNT.fetch_add(1, Release);
+                added += 1;
             }
         }
     }
-    ANY.store(true, Release);
-    (map.len() - before) as u64
+    added
 }
 
 pub(super) fn is_dirty(key: usize) -> bool {
-    ANY.load(Acquire)
+    any_dirty()
         && (!filter_enabled() || maybe(key))
-        && LOCK.lock(&DIRTY).as_ref().is_some_and(|s| s.contains_key(&key))
+        && LOCK
+            .lock(&DIRTY[shard_idx(key)].0)
+            .as_ref()
+            .is_some_and(|s| s.contains_key(&key))
+}
+
+/// Snapshot of the lock-free dirty filter for read-only Blood SIMD checks: `(any, filter_on, bits_ptr)`.
+#[inline]
+pub(super) fn snapshot() -> (bool, bool, *const u64) {
+    (any_dirty(), filter_enabled(), BITS.as_ptr().cast::<u64>())
 }
 
 /// Pulls in the filter word `key` is asked through (the table scan prefetches what its slots will ask).
@@ -194,10 +225,10 @@ fn maybe(key: usize) -> bool {
 /// Whether the image for `key` has to be made again; yes clears the mark. A mark whose memory was
 /// written within the quiet time (and not for `MAX_DEFER_MS` yet) answers no and stays.
 pub(super) fn take_at(key: usize, now: u64) -> bool {
-    if !ANY.load(Acquire) {
+    if !any_dirty() {
         return false;
     }
-    let mut guard = LOCK.lock(&DIRTY);
+    let mut guard = LOCK.lock(&DIRTY[shard_idx(key)].0);
     let Some(map) = guard.as_mut() else { return false };
     let Some(m) = map.get(&key).copied() else { return false };
     let q = quiet_ms();
@@ -207,9 +238,7 @@ pub(super) fn take_at(key: usize, now: u64) -> bool {
     }
     if map.remove(&key).is_some() {
         filter_sub(key);
-    }
-    if map.is_empty() {
-        ANY.store(false, Release);
+        DIRTY_COUNT.fetch_sub(1, Release);
     }
     TAKEN.fetch_add(1, Relaxed);
     true
@@ -218,59 +247,68 @@ pub(super) fn take_at(key: usize, now: u64) -> bool {
 /// Marks settled enough to give up on: untouched for `age_frames` frames (the first write counts
 /// when the quiet rule is off).
 pub(super) fn abandoned(max_frame: u64) -> Vec<usize> {
-    if !ANY.load(Acquire) {
+    if !any_dirty() {
         return Vec::new();
     }
-    let guard = LOCK.lock(&DIRTY);
-    let Some(map) = guard.as_ref() else { return Vec::new() };
     let by_last = quiet_frames_enabled();
-    map.iter()
-        .filter(|(_, m)| if by_last { m.last_frame } else { m.first_frame } <= max_frame)
-        .map(|(&k, _)| k)
-        .collect()
+    let mut out = Vec::new();
+    for shard in &DIRTY {
+        let guard = LOCK.lock(&shard.0);
+        if let Some(map) = guard.as_ref() {
+            for (&k, m) in map {
+                if (if by_last { m.last_frame } else { m.first_frame }) <= max_frame {
+                    out.push(k);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// [`abandoned`] with each mark's last write frame and sequence number.
 pub(super) fn abandoned_marks(max_frame: u64) -> Vec<(usize, u64, u64)> {
-    if !ANY.load(Acquire) {
+    if !any_dirty() {
         return Vec::new();
     }
-    let guard = DIRTY.lock();
-    let Some(map) = guard.as_ref() else { return Vec::new() };
     let by_last = quiet_frames_enabled();
-    map.iter()
-        .filter(|(_, m)| if by_last { m.last_frame } else { m.first_frame } <= max_frame)
-        .map(|(&k, m)| (k, m.last_frame, m.seq))
-        .collect()
+    let mut out = Vec::new();
+    for shard in &DIRTY {
+        let guard = LOCK.lock(&shard.0);
+        if let Some(map) = guard.as_ref() {
+            for (&k, m) in map {
+                if (if by_last { m.last_frame } else { m.first_frame }) <= max_frame {
+                    out.push((k, m.last_frame, m.seq));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Drops the mark of `key` if no write marked it again since `seq` was read.
 pub(super) fn forget_if_quiet(key: usize, seq: u64) -> bool {
-    if !ANY.load(Acquire) {
+    if !any_dirty() {
         return false;
     }
-    let mut guard = DIRTY.lock();
+    let mut guard = LOCK.lock(&DIRTY[shard_idx(key)].0);
     let Some(map) = guard.as_mut() else { return false };
     if map.get(&key).is_none_or(|m| m.seq != seq) {
         return false;
     }
-    map.remove(&key);
-    filter_sub(key);
-    if map.is_empty() {
-        ANY.store(false, Release);
+    if map.remove(&key).is_some() {
+        filter_sub(key);
+        DIRTY_COUNT.fetch_sub(1, Release);
     }
     true
 }
 
 pub(super) fn forget(key: usize) {
-    if ANY.load(Acquire)
-        && let Some(map) = LOCK.lock(&DIRTY).as_mut()
+    if any_dirty()
+        && let Some(map) = LOCK.lock(&DIRTY[shard_idx(key)].0).as_mut()
     {
         if map.remove(&key).is_some() {
             filter_sub(key);
-        }
-        if map.is_empty() {
-            ANY.store(false, Release);
+            DIRTY_COUNT.fetch_sub(1, Release);
         }
     }
 }
@@ -288,8 +326,10 @@ mod tests {
     use super::*;
 
     fn clear() {
-        *DIRTY.lock() = None;
-        ANY.store(false, Release);
+        for shard in &DIRTY {
+            *shard.0.lock() = None;
+        }
+        DIRTY_COUNT.store(0, Release);
         for c in &FILTER {
             c.store(0, Relaxed);
         }
@@ -382,6 +422,61 @@ mod tests {
         forget(1);
         forget(2);
         assert!(!is_dirty(2));
-        assert!(!ANY.load(Acquire));
+        assert!(!any_dirty());
+    }
+
+    #[test]
+    fn shards_are_cache_line_aligned() {
+        assert_eq!(std::mem::align_of::<DirtyShard>(), 64);
+        assert_eq!(std::mem::size_of::<DirtyShard>() % 64, 0);
+    }
+
+    #[test]
+    fn concurrent_marks_across_shards_keep_count_and_bits_exact() {
+        let _serial = crate::test_serial::lock();
+        clear();
+        let threads = 4usize;
+        let per_thread = 1024usize;
+        let base = 0x5000_0000usize;
+        let total = threads * per_thread;
+
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                s.spawn(move || {
+                    let start = base + t * per_thread * 0x1000;
+                    let keys = (0..per_thread).map(|i| start + i * 0x1000);
+                    mark_at(keys, 10 + t as u64, 500);
+                    // Re-mark overlapping range to exercise coalescing under contention.
+                    let dup = (0..per_thread / 4).map(|i| start + i * 0x1000);
+                    mark_at(dup, 20 + t as u64, 510);
+                });
+            }
+        });
+
+        assert_eq!(DIRTY_COUNT.load(Acquire), total);
+        assert!(any_dirty());
+        let ab = abandoned(100);
+        assert_eq!(ab.len(), total);
+
+        // Concurrent forget across disjoint ranges plus take_at past defer cap.
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                s.spawn(move || {
+                    let start = base + t * per_thread * 0x1000;
+                    for i in 0..per_thread {
+                        let k = start + i * 0x1000;
+                        if i % 2 == 0 {
+                            forget(k);
+                        } else {
+                            assert!(take_at(k, 510 + MAX_DEFER_MS + quiet_ms()));
+                        }
+                    }
+                });
+            }
+        });
+
+        assert_eq!(DIRTY_COUNT.load(Acquire), 0);
+        assert!(!any_dirty());
+        assert!(BITS.iter().all(|b| b.load(Relaxed) == 0));
     }
 }

@@ -27,8 +27,10 @@ pub(crate) mod owed;
 mod store;
 mod words;
 pub(crate) use store::Root;
-use store::{ConstantSnapshot, MAX_CONSTANTS, SLOTS, collect_roots, snapshot_constants, with_list};
-use words::{content_of, device_words};
+use std::sync::Arc;
+
+use store::{ConstantSnapshot, ListMeta, MAX_CONSTANTS, SLOTS, collect_roots, collect_roots_masked, snapshot_constants, with_list};
+use words::{content_of, device_words, device_words_addrs};
 
 /// Which array a call names.
 #[inline]
@@ -38,6 +40,7 @@ fn which(compute: bool) -> usize {
 
 /// Log rate limit counted per thread (a shared counter was a contended line every recording
 /// thread wrote on every call): `true` for this thread's calls `1..=first` and its powers of two.
+#[inline]
 fn say_on_this_thread(counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>, first: u64) -> (bool, u64) {
     let n = counter.with(|c| {
         let n = c.get() + 1;
@@ -47,14 +50,25 @@ fn say_on_this_thread(counter: &'static std::thread::LocalKey<std::cell::Cell<u6
     (n <= first || n.is_power_of_two(), n)
 }
 
+#[cold]
+fn log_root_argument(slot: u32, address: u64, set: u64) {
+    tracing::info!(slot, address = format_args!("{address:#x}"), set, "a root argument");
+}
+
 fn exclude_table_if_needed(address: u64) {
+    // `tiles_requested()` is backed by a `OnceLock<bool>` (no env lookup after first call).
     if !victory_vulkan::sparse_window::tiles_requested() {
         return;
     }
     const TABLE_BYTES: u64 = 8192;
     let pages = crate::phys::vram_tiles::host_pages(address, TABLE_BYTES);
     thread_local! {
+        static FAST: std::cell::Cell<[(u64, u64); 4]> =
+            const { std::cell::Cell::new([(u64::MAX, u64::MAX); 4]) };
         static SEEN: std::cell::RefCell<rustc_hash::FxHashSet<(u64, u64)>> = Default::default();
+    }
+    if FAST.with(|f| f.get().contains(&pages)) {
+        return;
     }
     let fresh = SEEN.with(|s| {
         let mut s = s.borrow_mut();
@@ -62,6 +76,12 @@ fn exclude_table_if_needed(address: u64) {
             s.clear();
         }
         s.insert(pages)
+    });
+    FAST.with(|f| {
+        let mut a = f.get();
+        a.rotate_right(1);
+        a[0] = pages;
+        f.set(a);
     });
     if fresh {
         crate::phys::vram_tiles::exclude_host_range(address, TABLE_BYTES);
@@ -78,16 +98,19 @@ pub(crate) fn set_for(
     is_table: bool,
 ) {
     thread_local! { static SET: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
-    if let (true, n) = say_on_this_thread(&SET, 12) {
-        tracing::info!(slot, address = format_args!("{address:#x}"), set = n, "a root argument");
+    let (say, n) = say_on_this_thread(&SET, 12);
+    if say {
+        log_root_argument(slot, address, n);
     }
-    if is_table && address >= 0x10000 {
+    let is_real_table = is_table && address >= 0x10000;
+    if is_real_table {
         exclude_table_if_needed(address);
     }
     let at = slot as usize;
     let id = list as usize;
     let w = which(compute);
-    let check_table = is_table && address >= 0x10000 && !super::table_shared::enabled();
+    let table_shared = if is_real_table || compute { super::table_shared::enabled() } else { false };
+    let check_table = is_real_table && !table_shared;
     let cur_gen = if check_table { table_cache::generation() } else { 0 };
     let root = if address == 0 {
         Root::None
@@ -98,25 +121,34 @@ pub(crate) fn set_for(
     let needs_stamp = with_list(id, |lists| {
         let entry = lists.entry(id).or_default();
         if at < SLOTS {
-            let table = is_table && address >= 0x10000;
-            if table {
-                entry.table_mask[w] |= 1u64 << at;
-            } else {
-                entry.table_mask[w] &= !(1u64 << at);
+            let bit = 1u64 << at;
+            if is_real_table {
+                if entry.table_mask[w] & bit == 0 {
+                    entry.table_mask[w] |= bit;
+                }
+            } else if entry.table_mask[w] & bit != 0 {
+                entry.table_mask[w] &= !bit;
             }
-            if entry.roots[w][at] != root || entry.offsets[w].is_none() {
+            if address != 0 {
+                if entry.addr_mask[w] & bit == 0 {
+                    entry.addr_mask[w] |= bit;
+                }
+            } else if entry.addr_mask[w] & bit != 0 {
+                entry.addr_mask[w] &= !bit;
+            }
+            if entry.roots[w][at] != root || entry.meta.offset(w).is_none() {
                 entry.roots[w][at] = root;
                 entry.dirty[w] = true;
             }
             // A compute table set while the bind point binds nothing is owed, not stamped (`owed`).
-            deferred = owed::note_set(entry, w, at, table && super::table_shared::enabled());
+            deferred = owed::note_set(entry, w, at, is_real_table && table_shared);
         }
         check_table && !entry.table_cache.contains(address, cur_gen)
     });
     if at < SLOTS {
         store::set_last(w, at, root);
     }
-    if is_table && address >= 0x10000 && super::table_shared::enabled() && !deferred {
+    if is_real_table && table_shared && !deferred {
         owed::stamp(address);
     }
     if needs_stamp && table_cache::stamp_table_slots(address) {
@@ -152,18 +184,27 @@ pub(crate) fn set_constants_for(
     let updated = with_list(id, |lists| {
         let entry = lists.entry(id).or_default();
         let was_const = entry.roots[w][at] == Root::Constants;
-        entry.roots[w][at] = Root::Constants;
-        entry.table_mask[w] &= !(1u64 << at);
-        let slot_buf = match entry.constants[w].iter_mut().find(|(s, _)| *s == slot_u8) {
-            Some((_, buf)) => buf,
+        if !was_const {
+            entry.roots[w][at] = Root::Constants;
+        }
+        let bit = 1u64 << at;
+        if entry.table_mask[w] & bit != 0 {
+            entry.table_mask[w] &= !bit;
+        }
+        if entry.addr_mask[w] & bit != 0 {
+            entry.addr_mask[w] &= !bit;
+        }
+        let (slot_buf, fresh) = match entry.constants[w].iter_mut().find(|(s, _)| *s == slot_u8) {
+            Some((_, buf)) => (buf, false),
             None => {
                 entry.constants[w].push((slot_u8, ([0u32; MAX_CONSTANTS], 0)));
-                &mut entry.constants[w].last_mut().expect("just pushed").1
+                (&mut entry.constants[w].last_mut().expect("just pushed").1, true)
             }
         };
-        let mut changed = !was_const || entry.offsets[w].is_none();
-        if !was_const {
-            *slot_buf = ([0u32; MAX_CONSTANTS], 0);
+        let mut changed = !was_const || entry.meta.offset(w).is_none();
+        if !was_const && !fresh {
+            slot_buf.0[..usize::from(slot_buf.1).min(MAX_CONSTANTS)].fill(0);
+            slot_buf.1 = 0;
         }
         let start = offset as usize;
         for (i, &v) in values.iter().enumerate() {
@@ -187,7 +228,7 @@ pub(crate) fn set_constants_for(
         *slot_buf
     });
     store::set_last(w, at, Root::Constants);
-    store::set_last_constants(w, slot_u8, updated);
+    store::set_last_constants(w, slot_u8, &updated);
 }
 
 /// Invalidates cached stamped root tables for `list` (called on barriers,
@@ -248,6 +289,7 @@ pub(crate) fn clear_list(list: super::This) {
         lists.remove(&id);
     });
     carry::forget(id);
+    crate::indirect_audit::clear_compute_list(id);
 }
 
 /// Binds `sig` as the graphics or compute root signature on `list`.
@@ -262,8 +304,10 @@ pub(super) fn set_root_signature(list: super::This, compute: bool, sig: super::T
         if entry.sigs[w] != sig_id {
             entry.sigs[w] = sig_id;
             entry.roots[w] = [Root::None; SLOTS];
-            entry.offsets[w] = None;
+            entry.addr_mask[w] = 0;
+            entry.meta.clear_offset(w);
             entry.dirty[w] = false;
+            entry.last_needs_sync[w] = true;
             entry.table_mask[w] = 0;
             entry.constants[w].clear();
             owed::forget(entry, w);
@@ -278,8 +322,10 @@ pub(crate) fn clear_kind(list: super::This, compute: bool) {
     with_list(id, |lists| {
         if let Some(entry) = lists.get_mut(&id) {
             entry.roots[w] = [Root::None; SLOTS];
-            entry.offsets[w] = None;
+            entry.addr_mask[w] = 0;
+            entry.meta.clear_offset(w);
             entry.dirty[w] = false;
+            entry.last_needs_sync[w] = true;
             entry.table_mask[w] = 0;
             entry.constants[w].clear();
             owed::forget(entry, w);
@@ -302,7 +348,10 @@ pub(crate) fn parameters(compute: bool) -> Vec<(u32, u64)> {
 pub(crate) fn parameters_of(list: super::This, compute: bool) -> Vec<(u32, u64)> {
     let w = which(compute);
     let id = list as usize;
-    let own = with_list(id, |lists| lists.get(&id).map(|e| collect_roots(&e.roots[w]).to_vec())).unwrap_or_default();
+    let own = with_list(id, |lists| {
+        lists.get(&id).map(|e| collect_roots_masked(&e.roots[w], e.addr_mask[w]).to_vec())
+    })
+    .unwrap_or_default();
     if own.is_empty() { parameters(compute) } else { own }
 }
 
@@ -313,13 +362,68 @@ pub(crate) fn parameters_of(list: super::This, compute: bool) -> Vec<(u32, u64)>
 /// recording side by side it named another list's tables. `VICTORY_ROOTS_GLOBAL=1` restores
 /// the old global snapshot.
 pub(crate) fn parameters_in(list: super::This, compute: bool) -> Vec<(u32, u64)> {
-    static GLOBAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *GLOBAL.get_or_init(|| std::env::var_os("VICTORY_ROOTS_GLOBAL").is_some_and(|v| v == "1")) {
+    static GLOBAL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    #[cold]
+    fn init_global() -> bool {
+        let on = std::env::var_os("VICTORY_ROOTS_GLOBAL").is_some_and(|v| v == "1");
+        GLOBAL.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        on
+    }
+    let global = match GLOBAL.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_global(),
+    };
+    if global {
         return parameters(compute);
     }
     let w = which(compute);
     let id = list as usize;
-    with_list(id, |lists| lists.get(&id).map(|e| collect_roots(&e.roots[w]).to_vec())).unwrap_or_default()
+    with_list(id, |lists| {
+        lists.get(&id).map(|e| collect_roots_masked(&e.roots[w], e.addr_mask[w]).to_vec())
+    })
+    .unwrap_or_default()
+}
+
+/// Zero-alloc counterpart to [`parameters_in`]: clears `out` and fills it with `list`'s root
+/// `(slot, address)` pairs, avoiding a heap allocation on the common <=16-slot path.
+pub(crate) fn parameters_into(
+    list: super::This,
+    compute: bool,
+    out: &mut smallvec::SmallVec<[(u32, u64); 16]>,
+) {
+    static GLOBAL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    #[cold]
+    fn init_global() -> bool {
+        let on = std::env::var_os("VICTORY_ROOTS_GLOBAL").is_some_and(|v| v == "1");
+        GLOBAL.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        on
+    }
+    let global = match GLOBAL.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_global(),
+    };
+    out.clear();
+    if global {
+        let last = store::last(which(compute));
+        out.extend_from_slice(&collect_roots(&last));
+        return;
+    }
+    let w = which(compute);
+    let id = list as usize;
+    with_list(id, |lists| {
+        if let Some(e) = lists.get(&id) {
+            let mut mask = e.addr_mask[w];
+            while mask != 0 {
+                let slot = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if let Root::Address(address) = e.roots[w][slot] {
+                    out.push((slot as u32, address));
+                }
+            }
+        }
+    });
 }
 
 /// Stamps one 32-byte descriptor slot (see `table_cache::stamp_table_slots`).
@@ -337,7 +441,7 @@ pub(crate) fn publish() -> u32 {
 /// was written and should be bound, or `None` when the previously bound slice
 /// is still current.
 pub(crate) fn flush_if_dirty(list: super::This, compute: bool) -> Option<u32> {
-    let result = flush_inner(list, compute, true);
+    let (result, _) = flush_inner(list, compute, true);
     if compute {
         stamp_trace::after_flush(list as usize, result.is_some());
         scratch_audit::after_flush(list as usize);
@@ -350,57 +454,131 @@ mod scratch_audit;
 
 /// `pay`: a dispatch is about to read the roots, so the compute tables owed to it are stamped now
 /// (`owed`); a pipeline bind's publish passes `false`: the tables it still names are about to be set again.
-fn flush_inner(list: super::This, compute: bool, pay: bool) -> Option<u32> {
+///
+/// Returns `(published, current_offset)` so [`ensure_published`] avoids a second shard lock when clean.
+fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Option<u32>) {
     super::heap_roots::flush_urgent();
     let id = list as usize;
     let w = which(compute);
     enum Action {
-        Clean(u64),
-        Publish([Root; SLOTS], ConstantSnapshot),
+        Clean(u64, Option<u32>),
+        Publish {
+            addrs: smallvec::SmallVec<[(u32, u64); 16]>,
+            has_roots: bool,
+            consts: ConstantSnapshot,
+            table_mask: u64,
+            sync_last: bool,
+            meta: Arc<ListMeta>,
+        },
     }
     let mut due = smallvec::SmallVec::<[u64; 8]>::new();
+    // Written only when `has_roots` is true (`needs_full_roots || sync_last`), avoiding both
+    // the 1 KiB `Box::new` heap allocation (`mi_page_malloc_zero`) and untouched stack writes.
+    let mut roots_buf = std::mem::MaybeUninit::<[Root; SLOTS]>::uninit();
     let action = with_list(id, |lists| {
         let Some(entry) = lists.get_mut(&id) else {
-            return Action::Clean(0);
+            return Action::Clean(0, None);
         };
         if pay && compute {
             owed::take_due(entry, &mut due);
         }
-        if entry.dirty[w] || entry.offsets[w].is_none() {
+        let offset = entry.meta.offset(w);
+        if entry.dirty[w] || offset.is_none() {
             entry.dirty[w] = false;
-            let roots = entry.roots[w];
-            let consts = snapshot_constants(&entry.constants[w], &roots);
-            Action::Publish(roots, consts)
+            let sync_last = entry.last_needs_sync[w];
+            entry.last_needs_sync[w] = false;
+            let addrs = collect_roots_masked(&entry.roots[w], entry.addr_mask[w]);
+            let has_roots = sync_last
+                || victory_vulkan::desc_heap::asked_once()
+                || crate::frame_dump::active()
+                || super::table_mirror::active();
+            if has_roots {
+                roots_buf.write(entry.roots[w]);
+            }
+            let consts = snapshot_constants(&entry.constants[w], &entry.roots[w]);
+            Action::Publish {
+                addrs,
+                has_roots,
+                consts,
+                table_mask: entry.table_mask[w],
+                sync_last,
+                meta: Arc::clone(&entry.meta),
+            }
         } else {
-            Action::Clean(entry.heap_dev[w])
+            Action::Clean(entry.meta.heap_dev(w), offset)
         }
     });
-    owed::pay(due);
+    if !due.is_empty() {
+        owed::pay(due);
+    }
     super::ei_phase::mark(super::ei_phase::Phase::FlushLists);
     match action {
-        Action::Clean(last_heap) => {
+        Action::Clean(last_heap, offset) => {
             if !super::heap_roots::needs_publish(last_heap) {
-                return None;
+                return (None, offset);
             }
             let heap_word = super::heap_roots::word();
             let cur_heap = heap_word.map_or(0, |(_, dev)| dev);
             if cur_heap == last_heap {
-                return None;
+                return (None, offset);
             }
             // Bindless heap base address changed: republish with the new word.
-            let (roots, consts) = with_list(id, |lists| {
+            let needs_full_roots = victory_vulkan::desc_heap::asked_once()
+                || crate::frame_dump::active()
+                || super::table_mirror::active();
+            let (addrs, has_roots, consts, table_mask, meta) = with_list(id, |lists| {
                 let Some(entry) = lists.get(&id) else {
-                    return ([Root::None; SLOTS], ConstantSnapshot::new());
+                    if needs_full_roots {
+                        roots_buf.write([Root::None; SLOTS]);
+                    }
+                    return (
+                        smallvec::SmallVec::new(),
+                        needs_full_roots,
+                        ConstantSnapshot::new(),
+                        0,
+                        None,
+                    );
                 };
-                let roots = entry.roots[w];
-                let consts = snapshot_constants(&entry.constants[w], &roots);
-                (roots, consts)
+                let addrs = collect_roots_masked(&entry.roots[w], entry.addr_mask[w]);
+                if needs_full_roots {
+                    roots_buf.write(entry.roots[w]);
+                }
+                let consts = snapshot_constants(&entry.constants[w], &entry.roots[w]);
+                (addrs, needs_full_roots, consts, entry.table_mask[w], Some(Arc::clone(&entry.meta)))
             });
-            Some(write_and_record(id, w, compute, &roots, &consts, Some(heap_word)))
+            // SAFETY: `roots_buf` was written above iff `has_roots` is true.
+            let roots = has_roots.then(|| unsafe { roots_buf.assume_init_ref() });
+            let at = write_and_record(
+                id,
+                w,
+                compute,
+                &addrs,
+                roots,
+                &consts,
+                table_mask,
+                Some(heap_word),
+                meta.as_deref(),
+            );
+            (Some(at), Some(at))
         }
-        Action::Publish(roots, consts) => {
-            store::set_last_all(w, &roots);
-            Some(write_and_record(id, w, compute, &roots, &consts, None))
+        Action::Publish { addrs, has_roots, consts, table_mask, sync_last, meta } => {
+            // SAFETY: `roots_buf` was written above iff `has_roots` is true.
+            let roots = has_roots.then(|| unsafe { roots_buf.assume_init_ref() });
+            if sync_last && let Some(r) = roots {
+                store::set_last_all(w, r);
+            }
+            let at = write_and_record(
+                id,
+                w,
+                compute,
+                &addrs,
+                roots,
+                &consts,
+                table_mask,
+                None,
+                Some(&meta),
+            );
+            (Some(at), Some(at))
         }
     }
 }
@@ -410,7 +588,8 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> Option<u32> {
 /// topology rebinds, which always emit `BindDescriptorSets` after `BindPipeline`).
 pub(crate) fn ensure_published(list: super::This, compute: bool) -> u32 {
     // Pipeline setup can still carry the previous shader’s tables. Trace only at dispatch.
-    flush_inner(list, compute, false).unwrap_or_else(|| offset_for(list, compute))
+    let (published, cached) = flush_inner(list, compute, false);
+    published.or(cached).unwrap_or_else(|| offset_for(list, compute))
 }
 
 /// [`publish`] for `list` and `compute` root arguments.
@@ -418,32 +597,46 @@ pub(crate) fn ensure_published(list: super::This, compute: bool) -> u32 {
 pub(crate) fn publish_for(list: super::This, compute: bool) -> u32 {
     let id = list as usize;
     let w = which(compute);
-    let (roots, consts) = with_list(id, |lists| match lists.get_mut(&id) {
+    let (addrs, roots, consts, table_mask, meta) = with_list(id, |lists| match lists.get_mut(&id) {
         Some(entry) => {
             entry.dirty[w] = false;
+            entry.last_needs_sync[w] = false;
+            let addrs = collect_roots_masked(&entry.roots[w], entry.addr_mask[w]);
             let roots = entry.roots[w];
             let consts = snapshot_constants(&entry.constants[w], &roots);
-            (roots, consts)
+            (addrs, roots, consts, entry.table_mask[w], Some(Arc::clone(&entry.meta)))
         }
-        None => ([Root::None; SLOTS], ConstantSnapshot::new()),
+        None => (smallvec::SmallVec::new(), [Root::None; SLOTS], ConstantSnapshot::new(), 0, None),
     });
     store::set_last_all(w, &roots);
-    write_and_record(id, w, compute, &roots, &consts, None)
+    write_and_record(id, w, compute, &addrs, Some(&roots), &consts, table_mask, None, meta.as_deref())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_and_record(
     id: usize,
     w: usize,
     compute: bool,
-    roots: &[Root; SLOTS],
+    addrs: &[(u32, u64)],
+    roots: Option<&[Root; SLOTS]>,
     consts: &ConstantSnapshot,
+    table_mask: u64,
     precomputed_heap: Option<Option<(u32, u64)>>,
+    meta: Option<&ListMeta>,
 ) -> u32 {
-    let (words, heap_dev) = device_words(roots, consts, precomputed_heap);
+    let (words, heap_dev) = device_words_addrs(addrs, roots, consts, precomputed_heap);
     super::ei_phase::mark(super::ei_phase::Phase::FlushWords);
     #[cfg(test)]
     if tests::RECORDING.with(std::cell::Cell::get) {
-        let uncached = words::device_words_uncached(roots, consts, precomputed_heap).0.to_vec();
+        let fallback_roots;
+        let check_roots = match roots {
+            Some(r) => r,
+            None => {
+                fallback_roots = with_list(id, |lists| lists.get(&id).map_or([Root::None; SLOTS], |e| e.roots[w]));
+                &fallback_roots
+            }
+        };
+        let uncached = words::device_words_uncached(check_roots, consts, precomputed_heap).0.to_vec();
         tests::WRITTEN.with(|w| w.borrow_mut().push((compute, words.to_vec(), uncached)));
     }
     let at = if compute {
@@ -451,26 +644,33 @@ fn write_and_record(
         COMPUTE_OFFSET.store(at, std::sync::atomic::Ordering::Relaxed);
         // A dispatch's `[VIEWS]` used to read the entry a *graphics* publish left at this ring offset a
         // lap earlier (b16: CS_GenerateMaterialMasks "slot 110 = BC4 8x4" was another table's slot).
-        if crate::frame_dump::active() {
+        if crate::frame_dump::active() && let Some(roots) = roots {
             crate::frame_dump::record_root_tables(at, frame_dump_tables(roots, consts));
             let slot1 = consts.iter().find(|(slot, _, _)| *slot == 1)
                 .map(|(_, words, len)| &words[..usize::from(*len).min(words.len())]);
             crate::frame_dump::dispatches::record_constants(at, slot1);
         }
         at
-    } else {
+    } else if let Some(roots) = roots {
         publish_graphics_words(roots, consts, &words)
+    } else {
+        publish_graphics_addrs(addrs, &words)
     };
     super::ei_phase::mark(super::ei_phase::Phase::FlushSlice);
-    carry::note(id, at);
-    let mask = with_list(id, |lists| {
-        let entry = lists.entry(id).or_default();
-        entry.offsets[w] = Some(at);
-        entry.heap_dev[w] = heap_dev;
-        entry.table_mask[w]
-    });
-    if super::table_mirror::active() {
-        mirror_tables(at, roots, mask);
+    if let Some(meta) = meta {
+        carry::note_cached(id, at, meta);
+        meta.set_offset(w, at);
+        meta.set_heap_dev(w, heap_dev);
+    } else {
+        carry::note(id, at);
+        with_list(id, |lists| {
+            let entry = lists.entry(id).or_default();
+            entry.meta.set_offset(w, at);
+            entry.meta.set_heap_dev(w, heap_dev);
+        });
+    }
+    if super::table_mirror::active() && let Some(roots) = roots {
+        mirror_tables(at, roots, table_mask);
     }
     at
 }
@@ -506,11 +706,7 @@ fn frame_dump_tables(roots: &[Root; SLOTS], consts: &ConstantSnapshot) -> [u64; 
     ]
 }
 
-fn publish_graphics_words(
-    roots: &[Root; SLOTS],
-    consts: &ConstantSnapshot,
-    words: &[(u32, u64)],
-) -> u32 {
+fn log_graphics_publish(addrs: &[(u32, u64)]) {
     thread_local! { static SAID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
     let n = SAID.with(|c| {
         let n = c.get() + 1;
@@ -518,17 +714,28 @@ fn publish_graphics_words(
         n
     });
     if n <= 3 || n == 8 || n == 32 {
-        let all = collect_roots(roots);
-        let resolved: Vec<(u32, String)> = all
+        let resolved: Vec<(u32, String)> = addrs
             .iter()
             .map(|(slot, at)| (*slot, format!("{:#x} -> {:#x}", at, content_of(*at))))
             .collect();
         tracing::warn!(publish = n, resolved = ?resolved, "root parameters at publish");
     }
     if n <= 4 || n.is_power_of_two() {
-        let all = collect_roots(roots);
-        tracing::info!(publishes = n, words = ?all, "the block a frame reads");
+        tracing::info!(publishes = n, words = ?addrs, "the block a frame reads");
     }
+}
+
+fn publish_graphics_addrs(addrs: &[(u32, u64)], words: &[(u32, u64)]) -> u32 {
+    log_graphics_publish(addrs);
+    victory_vulkan::pipeline::write_parameters(words)
+}
+
+fn publish_graphics_words(
+    roots: &[Root; SLOTS],
+    consts: &ConstantSnapshot,
+    words: &[(u32, u64)],
+) -> u32 {
+    log_graphics_publish(&collect_roots(roots));
     let at = victory_vulkan::pipeline::write_parameters(words);
     if crate::frame_dump::active() {
         crate::frame_dump::record_root_tables(at, frame_dump_tables(roots, consts));
@@ -567,7 +774,7 @@ pub(crate) fn compute_offset() -> u32 {
 /// falling back to the global offset only if `list` has not published yet.
 pub(crate) fn offset_for(list: super::This, compute: bool) -> u32 {
     let id = list as usize;
-    let found = with_list(id, |lists| lists.get(&id).and_then(|e| e.offsets[which(compute)]));
+    let found = with_list(id, |lists| lists.get(&id).and_then(|e| e.meta.offset(which(compute))));
     found.unwrap_or_else(|| {
         if compute {
             COMPUTE_OFFSET.load(std::sync::atomic::Ordering::Relaxed)

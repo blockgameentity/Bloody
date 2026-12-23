@@ -76,14 +76,105 @@ pub(crate) struct Attach {
     pub(crate) layer: u32,
 }
 
-static SUBVIEWS: AtomicU64 = AtomicU64::new(0);
-static BASE: AtomicU64 = AtomicU64::new(0);
+static SUBVIEWS: crate::sharded::Sharded = crate::sharded::Sharded::new();
+static BASE: crate::sharded::Sharded = crate::sharded::Sharded::new();
 static FALLBACK: AtomicU64 = AtomicU64::new(0);
 
 /// Counts for `counters-*.json`-style reports: `(sub-views made or reused for
 /// a pass, base views, ranges that fell back to the whole view)`.
 pub(crate) fn counts() -> (u64, u64, u64) {
-    (SUBVIEWS.load(Ordering::Relaxed), BASE.load(Ordering::Relaxed), FALLBACK.load(Ordering::Relaxed))
+    (SUBVIEWS.get(), BASE.get(), FALLBACK.load(Ordering::Relaxed))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttachHit {
+    /// Whole-resource view returned quietly (`VICTORY_TARGET_SUBVIEWS=0` on a base subrange).
+    QuietBase,
+    /// Whole-resource view returned for a base subrange.
+    Base,
+    /// Cached non-base sub-view hit.
+    SubView,
+    /// `VICTORY_TARGET_SUBVIEWS=0` on a non-base subrange.
+    FallbackDisabled,
+    /// Subrange lies outside image mip/layer bounds.
+    FallbackOutOfRange,
+    /// Non-base sub-view must be created under the shard write lock.
+    MissingSubView,
+}
+
+#[inline]
+fn touch_frame(target: &super::Target) {
+    let frame = crate::frame::current();
+    if target.last_used_frame.load(Ordering::Relaxed) != frame {
+        target.last_used_frame.store(frame, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn base_attach(target: &super::Target) -> Attach {
+    let d = target.image.description();
+    Attach {
+        image: target.image.raw(),
+        view: target.view.raw(),
+        format: target.image.format_bits(),
+        width: d.width,
+        height: d.height,
+        mip: 0,
+        layer: 0,
+    }
+}
+
+fn record_hit(kind: AttachHit, sub: ViewSub) {
+    match kind {
+        AttachHit::QuietBase | AttachHit::MissingSubView => {}
+        AttachHit::Base => BASE.add(1),
+        AttachHit::SubView => SUBVIEWS.add(1),
+        AttachHit::FallbackDisabled => {
+            let n = FALLBACK.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 4 || n.is_power_of_two() {
+                tracing::warn!(?sub, n, "a pass target names a mip or array slice of its resource: drawn into the whole-resource view (VICTORY_TARGET_SUBVIEWS=0)");
+            }
+        }
+        AttachHit::FallbackOutOfRange => {
+            FALLBACK.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn resolve_read(target: &super::Target, sub: ViewSub) -> (Option<Attach>, AttachHit) {
+    touch_frame(target);
+    let d = target.image.description();
+    if !victory_vulkan::clear_area::subviews_enabled() {
+        let kind = if sub.is_base(d.array_layers()) {
+            AttachHit::QuietBase
+        } else {
+            AttachHit::FallbackDisabled
+        };
+        return (Some(base_attach(target)), kind);
+    }
+    if sub.is_base(d.array_layers()) {
+        return (Some(base_attach(target)), AttachHit::Base);
+    }
+    let Some((mip, layer)) = sub.resolve(d.mip_levels(), d.array_layers()) else {
+        return (Some(base_attach(target)), AttachHit::FallbackOutOfRange);
+    };
+    let key = (mip, layer, false);
+    let Some((_, _, _, v)) = target.attach.iter().find(|(m, l, p, _)| (*m, *l, *p) == key) else {
+        return (None, AttachHit::MissingSubView);
+    };
+    let extent = mip_extent(d.width, d.height, mip);
+    (
+        Some(Attach {
+            image: target.image.raw(),
+            view: v.raw(),
+            format: target.image.format_bits(),
+            width: extent.width,
+            height: extent.height,
+            mip,
+            layer,
+        }),
+        AttachHit::SubView,
+    )
 }
 
 /// The raw view of one mip and slice of `target`, made once and kept: the pass attachment
@@ -111,54 +202,105 @@ pub(super) fn sub_view(
     Some(raw)
 }
 
+/// Shared control flow for [`ensure_and_attach`]: checks the read-locked fast
+/// path first, validates `desc` after dropping the shard lock, and falls back
+/// only on a missing sub-view (write lock) or missing/replaced image.
+#[inline]
+fn ensure_and_attach_with<T>(
+    key: usize,
+    read_attach: impl FnOnce() -> Option<(Option<T>, AttachHit)>,
+    verify_desc: impl FnOnce() -> bool,
+    on_hit: impl FnOnce(AttachHit),
+    attach_miss: impl FnOnce() -> Option<T>,
+    ensure_then_attach: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if key == 0 {
+        return None;
+    }
+    if let Some((attached, kind)) = read_attach()
+        && verify_desc()
+    {
+        if let Some(attach) = attached {
+            on_hit(kind);
+            return Some(attach);
+        }
+        return attach_miss();
+    }
+    ensure_then_attach()
+}
+
+/// Ensures `resource` has an image matching `desc` and resolves its attachment
+/// view for `sub`. On the hit path (base view or cached sub-view), locks the
+/// `TARGETS` shard once for reading instead of calling `target::image` and then
+/// write-locking `TARGETS` in [`attachment`].
+pub(crate) fn ensure_and_attach(
+    device: &Device,
+    resource: This,
+    desc: &crate::resource::ResourceDesc,
+    sub: ViewSub,
+) -> Option<Attach> {
+    let key = resource as usize;
+    ensure_and_attach_with(
+        key,
+        || TARGETS.with_ref(key, |target| resolve_read(target, sub)),
+        || {
+            super::DESCRIPTIONS
+                .lock()
+                .as_ref()
+                .and_then(|descriptions| descriptions.get(&key))
+                == Some(desc)
+        },
+        |kind| record_hit(kind, sub),
+        || attachment_write(device, resource, sub),
+        || {
+            super::image(device, resource, desc)?;
+            attachment(device, resource, sub)
+        },
+    )
+}
+
 /// The attachment view of `resource` for `sub` (made once per `(mip, slice)`
 /// and kept, like `firsts`), with its size and subresource. With
 /// `VICTORY_TARGET_SUBVIEWS=0`, or a base range, the whole-resource view
 /// (`super::handles`).
 pub(crate) fn attachment(device: &Device, resource: This, sub: ViewSub) -> Option<Attach> {
+    let (attached, kind) = TARGETS.with_ref(resource as usize, |target| resolve_read(target, sub))?;
+    if let Some(attach) = attached {
+        record_hit(kind, sub);
+        return Some(attach);
+    }
+    attachment_write(device, resource, sub)
+}
+
+fn attachment_write(device: &Device, resource: This, sub: ViewSub) -> Option<Attach> {
     TARGETS
         .with_mut(resource as usize, |target| {
-            target
-                .last_used_frame
-                .store(crate::frame::current(), Ordering::Relaxed);
-            let image = std::sync::Arc::clone(&target.image);
-            let d = image.description();
-            let base = |target: &super::Target| Attach {
-                image: image.raw(),
-                view: target.view.raw(),
-                format: image.format_bits(),
-                width: d.width,
-                height: d.height,
-                mip: 0,
-                layer: 0,
-            };
+            touch_frame(target);
+            let d = target.image.description();
             if !victory_vulkan::clear_area::subviews_enabled() {
                 if !sub.is_base(d.array_layers()) {
-                    let n = FALLBACK.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n <= 4 || n.is_power_of_two() {
-                        tracing::warn!(?sub, n, "a pass target names a mip or array slice of its resource: drawn into the whole-resource view (VICTORY_TARGET_SUBVIEWS=0)");
-                    }
+                    record_hit(AttachHit::FallbackDisabled, sub);
                 }
-                return base(target);
+                return base_attach(target);
             }
             if sub.is_base(d.array_layers()) {
-                BASE.fetch_add(1, Ordering::Relaxed);
-                return base(target);
+                BASE.add(1);
+                return base_attach(target);
             }
             let Some((mip, layer)) = sub.resolve(d.mip_levels(), d.array_layers()) else {
                 FALLBACK.fetch_add(1, Ordering::Relaxed);
-                return base(target);
+                return base_attach(target);
             };
             let Some(view) = sub_view(device, target, mip, layer, false) else {
                 FALLBACK.fetch_add(1, Ordering::Relaxed);
-                return base(target);
+                return base_attach(target);
             };
-            SUBVIEWS.fetch_add(1, Ordering::Relaxed);
+            SUBVIEWS.add(1);
             let extent = mip_extent(d.width, d.height, mip);
             Attach {
-                image: image.raw(),
+                image: target.image.raw(),
                 view,
-                format: image.format_bits(),
+                format: target.image.format_bits(),
                 width: extent.width,
                 height: extent.height,
                 mip,
@@ -208,5 +350,65 @@ mod tests {
         assert_eq!(s.resolve(4, 6), Some((2, 3)));
         assert_eq!(s.resolve(2, 6), None);
         assert_eq!(s.resolve(4, 3), None);
+    }
+
+    #[test]
+    fn ensure_and_attach_matches_image_then_attachment_across_all_paths() {
+        // 1. Key 0 returns None immediately without touching any lock or fallback.
+        let zero: Option<u64> = ensure_and_attach_with(
+            0,
+            || panic!("must not read key 0"),
+            || panic!("must not verify key 0"),
+            |_| panic!("must not count key 0"),
+            || panic!("must not write-attach key 0"),
+            || panic!("must not ensure key 0"),
+        );
+        assert_eq!(zero, None);
+
+        // 2. Hit path (base or cached sub-view): single read + desc verify, no write or ensure.
+        let mut hit_kind = None;
+        let hit = ensure_and_attach_with(
+            0x1000,
+            || Some((Some(42u64), AttachHit::Base)),
+            || true,
+            |k| hit_kind = Some(k),
+            || panic!("must not write-attach on hit"),
+            || panic!("must not ensure on hit"),
+        );
+        assert_eq!(hit, Some(42));
+        assert_eq!(hit_kind, Some(AttachHit::Base));
+
+        // 3. Matching image, missing sub-view: falls back to write-locked attachment, skips image().
+        let sub_miss = ensure_and_attach_with(
+            0x1000,
+            || Some((None, AttachHit::MissingSubView)),
+            || true,
+            |_| panic!("must not record hit on missing sub-view"),
+            || Some(77u64),
+            || panic!("must not recreate image when desc matches"),
+        );
+        assert_eq!(sub_miss, Some(77));
+
+        // 4. Description mismatch: rejects read result without bumping counters, calls ensure+attach.
+        let replaced = ensure_and_attach_with(
+            0x1000,
+            || Some((Some(42u64), AttachHit::Base)),
+            || false,
+            |_| panic!("must not record hit when desc changed"),
+            || panic!("must not call attach_miss when desc changed"),
+            || Some(99u64),
+        );
+        assert_eq!(replaced, Some(99));
+
+        // 5. Missing target: skips desc verify and calls ensure+attach.
+        let created = ensure_and_attach_with(
+            0x1000,
+            || None,
+            || panic!("must not verify desc when target is absent"),
+            |_| panic!("must not record hit when target is absent"),
+            || panic!("must not call attach_miss when target is absent"),
+            || Some(123u64),
+        );
+        assert_eq!(created, Some(123));
     }
 }

@@ -378,6 +378,56 @@ mod async_publish_tests {
         FAST_NEEDS_WORK.store(false, Ordering::Release);
         drop(held);
     }
+
+    #[test]
+    fn wrote_and_start_addr_do_not_block_while_heap_lock_is_held() {
+        let _serial = crate::test_serial::lock();
+        crate::counters::reset_heap_marks_for_test();
+        let mut mem = vec![[0u32; 8]; 8];
+        let start = mem.as_ptr() as u64;
+        let _guard = TestRangeGuard::new(start, start + 8 * 32);
+        let prev_step = STEP.swap(32, Ordering::Relaxed);
+        DIRTY_PENDING.lock().clear();
+        FAST_NEEDS_WORK.store(false, Ordering::Release);
+
+        let held = HEAP.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            assert_eq!(start_addr(), start);
+            wrote(start + 2 * 32, 2);
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("wrote()/start_addr() must not block on HEAP");
+        h.join().unwrap();
+        drop(held);
+
+        assert!(FAST_NEEDS_WORK.load(Ordering::Acquire));
+        let mut heap = heap_over(&mem);
+        let (jobs, _) = heap.gather();
+        for j in &jobs {
+            heap.seen[j.i] = (j.words, State::Done);
+        }
+        mem[3][1] = 0x1234;
+        wrote(start + 2 * 32, 2);
+        let (jobs, _) = heap.gather();
+        assert_eq!(jobs.iter().map(|j| j.i).collect::<Vec<_>>(), [3]);
+
+        // Overflowing DIRTY_MOST sets rescan on drain.
+        let mut p = DIRTY_PENDING.lock();
+        p.clear();
+        for i in 0..=DIRTY_MOST {
+            p.note_wrote(start, 32, start + (i as u64 * 2) * 32, 1);
+        }
+        assert!(p.rescan);
+        drop(p);
+        heap.rescan = false;
+        heap.drain_pending();
+        assert!(heap.rescan && heap.dirty.is_empty());
+
+        DIRTY_PENDING.lock().clear();
+        STEP.store(prev_step, Ordering::Relaxed);
+    }
 }
 
 /// w144-ab: a publish that is stuck in its stamp phase must not hold the title's threads. The test stands in for
@@ -396,8 +446,14 @@ mod light_publish_tests {
     }
 
     fn setup() -> Setup {
-        let mem = vec![0u8; 3 * 4096];
+        let mut mem = vec![0u8; 3 * 4096];
         let start = (mem.as_ptr() as u64 + 4095) & !4095;
+        let off = (start - mem.as_ptr() as u64) as usize;
+        // Put one VIEW_TAG slot in the heap so `publish_once` enters `stamp_jobs`
+        // rather than skipping straight past the stamp phase on the empty-jobs fast path.
+        mem[off..off + 4].copy_from_slice(b"vVIE");
+        mem[off + 4..off + 8].copy_from_slice(&1u32.to_le_bytes());
+        mem[off + 8..off + 12].copy_from_slice(&1u32.to_le_bytes());
         crate::resource::hold_import(start, 4096, 0xE1, DEV);
         {
             let mut heap = HEAP.lock();
@@ -522,5 +578,118 @@ mod light_publish_tests {
         assert_eq!(answer, Some(Some((RESOURCE_HEAP_SLOT, DEV))));
         h.join().unwrap();
         assert!(light::active());
+    }
+}
+
+mod wave10_heap_publish_tests {
+    use super::*;
+    use std::time::Duration;
+
+    const DEV: u64 = 0x7100_0000;
+
+    struct Setup {
+        _mem: Vec<u8>,
+        start: u64,
+    }
+
+    impl Setup {
+        fn new(init_done: bool) -> Self {
+            let mem = vec![0u8; 3 * 4096];
+            let start = (mem.as_ptr() as u64 + 4095) & !4095;
+            crate::resource::hold_import(start, 4096, 0xF1, DEV);
+            {
+                let mut heap = HEAP.lock();
+                *heap = Heap::empty(start, 4, 32, false);
+                heap.seen = vec![([0; 3], if init_done { State::Done } else { State::Open }); 4];
+                heap.last_sweep = Some(std::time::Instant::now());
+            }
+            RANGE.0.store(start, Ordering::Relaxed);
+            RANGE.1.store(start + 4 * 32, Ordering::Release);
+            invalidate_import();
+            FAST_DEV_ADDR.store(0, Ordering::Release);
+            FAST_NEEDS_WORK.store(true, Ordering::Release);
+            Self { _mem: mem, start }
+        }
+    }
+
+    impl Drop for Setup {
+        fn drop(&mut self) {
+            crate::resource::retire_imports(self.start, self.start + 4096);
+            *HEAP.lock() = Heap::empty(0, 0, 32, false);
+            RANGE.0.store(0, Ordering::Relaxed);
+            RANGE.1.store(0, Ordering::Relaxed);
+            invalidate_import();
+            test_published(0);
+            FAST_NEEDS_WORK.store(false, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn import_span_runs_outside_heap_lock_and_respects_concurrent_retire() {
+        let _serial = crate::test_serial::lock();
+        let s = Setup::new(true);
+
+        // 1. Prove `publish_once` does NOT hold `HEAP_LOCK` while importing.
+        let gate = IMPORT_GATE.lock();
+        let worker = std::thread::spawn(|| publish_once(false));
+        let t0 = std::time::Instant::now();
+        while PUBLISH.try_lock().is_some() {
+            assert!(t0.elapsed() < Duration::from_secs(5), "worker never entered publish_once");
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            HEAP.try_lock().is_some(),
+            "HEAP_LOCK must NOT be held while publish_once runs import_span"
+        );
+        // Retire while import_span is in flight: worker keeps FAST_NEEDS_WORK = true.
+        on_import_retired(s.start, s.start + 4096);
+        assert_eq!(IMPORTED_START.load(Ordering::Acquire), 0);
+        assert!(FAST_NEEDS_WORK.load(Ordering::Acquire));
+        drop(gate);
+        assert_eq!(worker.join().unwrap(), Some((RESOURCE_HEAP_SLOT, DEV)));
+
+        // 2. Deterministically prove a stale import epoch cannot overwrite `IMPORTED_START = 0`
+        // (hold `PUBLISH` so the background `heap-publish` worker cannot re-import before we assert).
+        {
+            let _pub = PUBLISH.lock();
+            invalidate_import();
+            let stale_epoch = *IMPORT_EPOCH_LOCK.lock();
+            on_import_retired(s.start, s.start + 4096);
+            assert!(ensure_imported(s.start, 4, 32, stale_epoch).is_some());
+            assert_eq!(
+                IMPORTED_START.load(Ordering::Acquire),
+                0,
+                "stale import must not overwrite concurrent invalidation"
+            );
+            assert!(
+                FAST_NEEDS_WORK.load(Ordering::Acquire),
+                "FAST_NEEDS_WORK set by concurrent retire must stay true"
+            );
+        }
+
+        // 3. Next publish without concurrent retire records IMPORTED_START and IMPORTED_COUNT.
+        let got = publish_once(false);
+        assert_eq!(got, Some((RESOURCE_HEAP_SLOT, DEV)));
+        assert_eq!(IMPORTED_START.load(Ordering::Acquire), s.start);
+        assert_eq!(IMPORTED_COUNT.load(Ordering::Acquire), 4);
+    }
+
+    #[test]
+    fn publish_once_empty_jobs_fast_path_skips_stamp_and_updates_dev_addr() {
+        let _serial = crate::test_serial::lock();
+        let s = Setup::new(true);
+        // Pre-mark imported so publish_once goes straight to gather (0 jobs).
+        IMPORTED_COUNT.store(4, Ordering::Relaxed);
+        IMPORTED_START.store(s.start, Ordering::Release);
+        // Hold STAMP_GATE: if publish_once entered stamp_jobs despite 0 jobs, it would deadlock here.
+        let _stamp_gate = heap_stamp::STAMP_GATE.lock();
+        let got = publish_once(false);
+        assert_eq!(got, Some((RESOURCE_HEAP_SLOT, DEV)));
+        assert_eq!(FAST_DEV_ADDR.load(Ordering::Acquire), DEV);
+        // Also verify stamp_jobs_into empty input fast path does not touch STAMP_GATE.
+        let mut out = vec![(0usize, [0u32; 3], State::Done, false)];
+        heap_stamp::stamp_jobs_into(s.start, 32, &[], &mut out);
+        assert!(out.is_empty());
     }
 }

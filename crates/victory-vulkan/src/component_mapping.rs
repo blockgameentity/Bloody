@@ -73,8 +73,16 @@ pub fn parts(m: vk::ComponentMapping) -> [vk::ComponentSwizzle; 4] {
 }
 
 /// Whether `mapping` is the identity (R, G, B, A).
+#[inline]
 pub fn is_identity(mapping: u32) -> bool {
-    parts(decode(mapping)) == parts(vk::ComponentMapping::default())
+    if mapping == DEFAULT || mapping & 0x1000 == 0 {
+        return true;
+    }
+    let r = mapping & 7;
+    let g = (mapping >> 3) & 7;
+    let b = (mapping >> 6) & 7;
+    let a = (mapping >> 9) & 7;
+    (r == 0 || r >= 6) && (g == 1 || g >= 6) && (b == 2 || b >= 6) && (a == 3 || a >= 6)
 }
 
 static NOT_IDENTITY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

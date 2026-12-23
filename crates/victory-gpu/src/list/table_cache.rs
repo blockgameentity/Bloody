@@ -60,11 +60,54 @@ pub(crate) fn bump_generation() {
     meaning_log(0, u64::MAX);
 }
 
+const BUMP_BATCH: u32 = 64;
+
+struct BumpBatch {
+    pending: std::cell::Cell<u32>,
+    target: &'static crate::sharded::Sharded,
+}
+
+impl BumpBatch {
+    const fn new(target: &'static crate::sharded::Sharded) -> Self {
+        Self { pending: std::cell::Cell::new(0), target }
+    }
+
+    #[inline]
+    fn add_one(&self) {
+        let next = self.pending.get() + 1;
+        if next >= BUMP_BATCH {
+            self.pending.set(0);
+            self.target.add(u64::from(next));
+        } else {
+            self.pending.set(next);
+        }
+    }
+}
+
+impl Drop for BumpBatch {
+    fn drop(&mut self) {
+        let pending = self.pending.get();
+        if pending != 0 {
+            self.target.add(u64::from(pending));
+        }
+    }
+}
+
+/// Counts one `bump_range` / `bump_meaning_range` call in a thread-local batch so the hot
+/// descriptor-write path avoids a `Sharded` `LOCK XADD` on 63 of every 64 writes.
+#[inline]
+fn count_bump_range() {
+    thread_local! {
+        static PENDING: BumpBatch = const { BumpBatch::new(&BUMPS_RANGE) };
+    }
+    let _ = PENDING.try_with(BumpBatch::add_one);
+}
+
 /// Descriptors at `start..end` were written (a create or a copy): only the
 /// cached tables overlapping that range are stamped again.
 #[inline]
 pub(crate) fn bump_range(start: u64, end: u64) {
-    BUMPS_RANGE.add(1);
+    count_bump_range();
     super::write_gen::bump(start, end);
     log(start, end);
 }
@@ -74,7 +117,7 @@ pub(crate) fn bump_range(start: u64, end: u64) {
 /// per-list caches and the shared one ([`super::table_shared`]) go stale there.
 #[inline]
 pub(crate) fn bump_meaning_range(start: u64, end: u64) {
-    BUMPS_RANGE.add(1);
+    count_bump_range();
     super::write_gen::bump(start, end);
     log(start, end);
     meaning_log(start, end);
@@ -93,19 +136,64 @@ pub(crate) fn bump_texture(key: usize) {
 
 static LOG_LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("table_log");
 
+#[inline]
 fn keep_log() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_LOG").is_some_and(|v| v == "1"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_TABLE_LOG").is_some_and(|v| v == "1");
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
 }
 
-fn log(start: u64, end: u64) {
+#[cold]
+fn register_counters() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
+}
+
+#[inline]
+fn log(start: u64, end: u64) {
     // Only the per-list caches read this log. With the shared cache (default) a write took a global
     // RwLock write per descriptor the title creates (b15: 3.3M `bump_range`); `VICTORY_TABLE_LOG=1` keeps it.
-    if super::table_shared::enabled() && !keep_log() {
-        return;
+    #[cfg(not(test))]
+    {
+        // Fused counter-registration + `table_shared::enabled() && !keep_log()` check:
+        // 0 = uninitialized, 1 = registered & skip log, 2 = registered & keep log.
+        static LOG_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        match LOG_MODE.load(Ordering::Relaxed) {
+            1 => return,
+            2 => log_slow(start, end),
+            _ => {
+                register_counters();
+                let skip = super::table_shared::enabled() && !keep_log();
+                LOG_MODE.store(if skip { 1 } else { 2 }, Ordering::Relaxed);
+                if !skip {
+                    log_slow(start, end);
+                }
+            }
+        }
     }
+    #[cfg(test)]
+    {
+        static REGISTERED: AtomicBool = AtomicBool::new(false);
+        if !REGISTERED.load(Ordering::Relaxed) {
+            register_counters();
+            REGISTERED.store(true, Ordering::Relaxed);
+        }
+        if super::table_shared::enabled() && !keep_log() {
+            return;
+        }
+        log_slow(start, end);
+    }
+}
+
+#[cold]
+fn log_slow(start: u64, end: u64) {
     let mut log = LOG_LOCK.write(&LOG);
     let g = TABLE_STAMP_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     if log.len() >= LOG_MOST {
@@ -266,15 +354,74 @@ pub(crate) fn stamp_table(table_host: u64, max_slots: u64) -> Scanned {
 /// what a stamp left in them still holds when the caller has validated the entry that made `prev` (`table_slots`).
 pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u64]>) -> Scanned {
     let _t = crate::counters::time(crate::counters::Stage::TableStamp);
-    let _stall = super::stamp_stall::enter_table(table_host);
     // The title's own fill said how many slots the table has (`table_fill`).
     let max_slots = if super::table_fill::hooked() {
         super::table_fill::count_at(table_host).map_or(max_slots, |n| n.min(max_slots))
     } else {
         max_slots
     };
-    // Read slots 0..probe once and reuse them in the scan loop below.
     let probe = max_slots.min(4) as usize;
+    #[cfg(test)]
+    let witness_forced = super::stamp_witness::TEST_ON.with(std::cell::Cell::get) == Some(true);
+    #[cfg(not(test))]
+    let witness_forced = false;
+    // Blood AVX2 batch root-table fast path (`VICTORY_BLOOD_STAMP_MEMO=1`): runs BEFORE the
+    // probe `view_of_record`, `reach`, `prefetch`, `stamp_witness`, and `stamp_stall` wrapper work.
+    // Scans all slots in one zero-`setjmp` call, completes all pure `Unwritten` hits directly,
+    // and falls back to Rust only for slow-path slots.
+    if super::stamp_memo::blood::enabled()
+        && super::stamp_memo::blood::batch_enabled()
+        && super::stamp_memo::enabled()
+        && prev.is_none()
+        && !witness_forced
+        && max_slots <= 256
+        && !crate::desc_trace::enabled()
+        && !crate::phys::vram_tiles::coherent::observing()
+    {
+        let mut slow = std::mem::MaybeUninit::<[u32; 256]>::uninit();
+        let slow_ptr = slow.as_mut_ptr().cast::<u32>();
+        // SAFETY: `table_host..table_host + max_slots * 32` is readable (`max_slots_at`);
+        // `scan_table_raw` writes only `0..stats.slow_count`.
+        if let Some(stats) = unsafe { super::stamp_memo::blood::scan_table_raw(table_host, max_slots as usize, slow_ptr, 256) } {
+            dump_table(table_host, table_host + max_slots * 32);
+            // If `hits > 0 && zeros < 4` and no slot in `0..4` went to `slow_idx`, at least one
+            // of the first 4 slots was a valid memoized record, so `is_table` is guaranteed true.
+            // SAFETY: `slow_ptr[0]` is initialized when `stats.slow_count != 0`.
+            let no_early_slow = stats.slow_count == 0 || unsafe { *slow_ptr } >= 4;
+            let guaranteed_table = stats.hits > 0 && stats.zeros < 4 && no_early_slow;
+            if !guaranteed_table && !probe_is_table(table_host, probe) {
+                return Scanned { settled: true, len: probe as u64, skipped: 0 };
+            }
+            let mut settled = true;
+            if stats.slow_count != 0 {
+                let _stall = super::stamp_stall::enter_table(table_host);
+                // SAFETY: `stats.slow_count <= max_slots <= 256` entries were initialized by `scan_table_raw`.
+                let slow_slice = unsafe { std::slice::from_raw_parts(slow_ptr, stats.slow_count) };
+                for &idx in slow_slice {
+                    let slot_addr = table_host + u64::from(idx) * 32;
+                    // SAFETY: `idx < stats.scanned_len <= max_slots`.
+                    let words = unsafe { (slot_addr as *const [u32; 3]).read_unaligned() };
+                    if super::stamp::stamp_slot_with(slot_addr, Some(words)) == Stamp::Retry {
+                        settled = false;
+                    }
+                }
+            }
+            super::stamp_memo::blood::note_batch_hits(stats.hits, stats.kind0_hits);
+            if stats.zeros != 0 {
+                UNTAGGED_ZERO.fetch_add(stats.zeros, Ordering::Relaxed);
+            }
+            if stats.stopped_foreign {
+                UNTAGGED_FOREIGN.fetch_add(1, Ordering::Relaxed);
+            }
+            let len = stats.scanned_len as u64;
+            if super::table_census::enabled() {
+                super::table_census::note(table_host, len.min(max_slots));
+            }
+            return Scanned { settled, len, skipped: 0 };
+        }
+    }
+    let _stall = super::stamp_stall::enter_table(table_host);
+    // Read slots 0..probe once and reuse them in the scan loop below.
     let mut head = [[0u32; 3]; 4];
     for (i, dst) in head[..probe].iter_mut().enumerate() {
         // SAFETY: `table_host + i * 32..+32` is readable (`max_slots_at`).
@@ -306,6 +453,7 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
             .map_or(max_slots, |p| p as u64),
     );
     let prefetch = super::stamp_memo::prefetch::enabled() && reach.get() > 2;
+    let blood_on = super::stamp_memo::blood::enabled();
     let ahead = super::stamp_memo::prefetch::AHEAD as u64;
     let mut witness = super::stamp_witness::Scan::begin();
     witness.note_fill(table_host);
@@ -346,7 +494,9 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
     };
     let memo = |(w, digest)| {
         if !witness.on() {
-            super::stamp_memo::prefetch::deps(w);
+            if !blood_on {
+                super::stamp_memo::prefetch::deps(w);
+            }
         } else if !witness.stage_b(digest) {
             super::stamp_memo::prefetch::sets(w);
             return Some(w);
@@ -367,7 +517,9 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
         if prefetch {
             let at = i as usize % DIST;
             hints[at] = if i + ahead < max_slots { start(i + ahead) } else { None };
-            if let Some(w) = next_deps {
+            if let Some(w) = next_deps
+                && !blood_on
+            {
                 super::stamp_memo::prefetch::deps(w);
             }
             next_deps = hints[(at + DIST / 2) % DIST].and_then(memo);
@@ -416,9 +568,33 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
     Scanned { settled, len, skipped }
 }
 
+/// Checks whether any of the first `probe` slots is a valid view record (matching the
+/// `is_table` rule of [`stamp_table_with`]).
+#[cold]
+fn probe_is_table(table_host: u64, probe: usize) -> bool {
+    for i in 0..probe {
+        // SAFETY: `table_host + i * 32..+32` is readable (`max_slots_at`).
+        let w = unsafe { ((table_host + (i as u64) * 32) as *const [u32; 3]).read_unaligned() };
+        if w[0] == 0x4549_5676
+            && (matches!(w[2] >> 30, 1 | 2) || crate::descriptor::view_of_record(w).is_some())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn dump_bloom_mask(addr: u64) -> u64 {
+    let b0 = (addr >> 5) & 63;
+    let b1 = ((addr >> 11) ^ (addr >> 17)) & 63;
+    (1u64 << b0) | (1u64 << b1)
+}
+
 /// One line per distinct table (the first 24): its first four slots, which
 /// are view records, and what each constant-buffer view holds -- the values
 /// a blit pass multiplies by, read when the root argument is set.
+#[inline]
 fn dump_table(table_host: u64, readable_end: u64) {
     if table_host.saturating_add(128) > readable_end {
         return;
@@ -432,9 +608,16 @@ fn dump_table(table_host: u64, readable_end: u64) {
     // Once 24 tables are listed, the list is fixed: a table not in it (nearly every
     // publish of a frame, on every recording thread) is told so without the lock.
     static LISTED: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
+    static LISTED_BLOOM: AtomicU64 = AtomicU64::new(0);
     static FULL: AtomicBool = AtomicBool::new(false);
-    if FULL.load(Ordering::Acquire) && !LISTED.iter().any(|a| a.load(Ordering::Relaxed) == table_host) {
-        return;
+    if FULL.load(Ordering::Acquire) {
+        let mask = dump_bloom_mask(table_host);
+        if (LISTED_BLOOM.load(Ordering::Relaxed) & mask) != mask {
+            return;
+        }
+        if !LISTED.iter().any(|a| a.load(Ordering::Relaxed) == table_host) {
+            return;
+        }
     }
     let times = {
         let mut seen = SEEN.lock();
@@ -449,6 +632,7 @@ fn dump_table(table_host: u64, readable_end: u64) {
             }
             None => {
                 LISTED[seen.len()].store(table_host, Ordering::Relaxed);
+                LISTED_BLOOM.fetch_or(dump_bloom_mask(table_host), Ordering::Release);
                 seen.push((table_host, 1));
                 1
             }
@@ -517,3 +701,23 @@ fn dump_table(table_host: u64, readable_end: u64) {
 #[cfg(test)]
 #[path = "table_cache_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod batch_counter_tests {
+    use super::*;
+
+    #[test]
+    fn bump_range_batch_flushes_exact_total_on_thread_exit() {
+        static TEST_COUNT: crate::sharded::Sharded = crate::sharded::Sharded::new();
+        std::thread::spawn(|| {
+            let batch = BumpBatch::new(&TEST_COUNT);
+            for _ in 0..(BUMP_BATCH + 7) {
+                batch.add_one();
+            }
+            assert_eq!(TEST_COUNT.get(), u64::from(BUMP_BATCH));
+        })
+        .join()
+        .unwrap();
+        assert_eq!(TEST_COUNT.get(), u64::from(BUMP_BATCH + 7));
+    }
+}

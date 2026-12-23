@@ -15,6 +15,7 @@
 //! loads. Reuse of an address may bring unrelated views into the log.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{LazyLock, OnceLock};
 
 use parking_lot::Mutex;
@@ -22,20 +23,46 @@ use victory_devmem::GRANULE;
 
 use crate::placement::{Access, Class};
 
+/// 0 = uninitialized, 1 = empty, 2 = non-empty.
+static HAS_KERNELS: AtomicU8 = AtomicU8::new(0);
+/// 0 = uninitialized, 1 = hash-prefix filters only, 2 = contains at least one `name:` filter.
+static HAS_NAME_FILTERS: AtomicU8 = AtomicU8::new(0);
+
 fn kernels() -> &'static [String] {
     static V: OnceLock<Vec<String>> = OnceLock::new();
-    V.get_or_init(|| parse(std::env::var("VICTORY_PLACEMENT_KERNELS").ok().as_deref()))
+    V.get_or_init(|| {
+        let parsed = parse(std::env::var("VICTORY_PLACEMENT_KERNELS").ok().as_deref());
+        let has_name = parsed.iter().any(|p| p.starts_with("name:"));
+        HAS_NAME_FILTERS.store(if has_name { 2 } else { 1 }, Ordering::Relaxed);
+        HAS_KERNELS.store(if parsed.is_empty() { 1 } else { 2 }, Ordering::Relaxed);
+        parsed
+    })
 }
 
 fn parse(v: Option<&str>) -> Vec<String> {
     v.map(|s| s.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect()).unwrap_or_default()
 }
 
+/// Zero-allocation case-insensitive ASCII substring search (`needle_lower` is already ASCII-lowercased).
+#[inline]
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return false;
+    }
+    let h = haystack.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 /// Whether a filter entry names this program: a hash prefix, or `name:<text>` for a substring of its shader name
 /// (`name:smh_sim` = the whole hair-simulation family, whose hashes differ per kernel and per sim width).
+#[inline]
 fn filter_matches(entry: &str, hash: &str, label: &str) -> bool {
     match entry.strip_prefix("name:") {
-        Some(text) => !text.is_empty() && label.to_ascii_lowercase().contains(text),
+        Some(text) => contains_ascii_ignore_case(label, text),
         None => hash.starts_with(entry),
     }
 }
@@ -95,11 +122,26 @@ fn learn(spans: &mut Vec<(u64, u64)>, writes: &[(u64, u64)], max: u64) {
     }
 }
 
+/// Whether `VICTORY_PLACEMENT_KERNELS` names any kernel (one `Relaxed` atomic load).
+#[inline]
+pub(crate) fn has_kernels() -> bool {
+    match HAS_KERNELS.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => !kernels().is_empty(),
+    }
+}
+
 /// The label (`hash(name)`) of the compute program bound on `list` when `VICTORY_PLACEMENT_KERNELS` names it (`vram_shadow/audit.rs`).
 pub(crate) fn named_label(list: usize) -> Option<String> {
-    let filter = kernels();
-    if filter.is_empty() {
+    if !has_kernels() {
         return None;
+    }
+    let filter = kernels();
+    if HAS_NAME_FILTERS.load(Ordering::Relaxed) == 1 {
+        // Hash-prefix filters only: avoid cloning shader hash or building `label` on non-matches.
+        let (hash, _) = crate::indirect_audit::matching_compute(list, filter, true)?;
+        return Some(victory_shaders::names::label(&hash));
     }
     let (hash, label, _) = crate::indirect_audit::current_compute_shader(list)?;
     filter.iter().any(|p| filter_matches(p, &hash, &label)).then_some(label)
@@ -280,5 +322,16 @@ mod tests {
         assert!(page_mates(&views, 0).is_empty());
         let views = vec![(Access::Write, 3 * g + 1, g), (Access::Read, 4 * g, 4)];
         assert_eq!(page_mates(&views, 0).len(), 1);
+    }
+
+    #[test]
+    fn contains_ascii_ignore_case_handles_edges() {
+        assert!(contains_ascii_ignore_case("4105abc0(SMH_Sim_3:CS_Solve)", "smh_sim"));
+        assert!(contains_ascii_ignore_case("ABC", "abc"));
+        assert!(contains_ascii_ignore_case("xABC", "abc"));
+        assert!(contains_ascii_ignore_case("ABCx", "abc"));
+        assert!(!contains_ascii_ignore_case("ab", "abc"));
+        assert!(!contains_ascii_ignore_case("ABC", ""));
+        assert!(!contains_ascii_ignore_case("deferred_tiled", "smh_sim"));
     }
 }

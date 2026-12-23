@@ -67,21 +67,77 @@ static POLL_AGE_US: AtomicU64 = AtomicU64::new(0);
 static PRESENT_WAIT_US: AtomicU64 = AtomicU64::new(0);
 static PRESENT_WAIT_MAX_US: AtomicU64 = AtomicU64::new(0);
 
-static STATS: Mutex<Stats> = Mutex::new(Stats {
-    signals: 0,
-    waits: 0,
-    wait_before_signal: 0,
-    holds: 0,
-    held_items: 0,
-    resolved_by_signal: 0,
-    resolved_by_cpu: 0,
-    resolved_by_force: 0,
-    unheld_waits: 0,
-    cross_waits: 0,
-    waits_elided: 0,
-    value_waits: 0,
-    dropped_items: 0,
-});
+struct AtomicStats {
+    signals: AtomicU64,
+    waits: AtomicU64,
+    wait_before_signal: AtomicU64,
+    holds: AtomicU64,
+    held_items: AtomicU64,
+    resolved_by_signal: AtomicU64,
+    resolved_by_cpu: AtomicU64,
+    resolved_by_force: AtomicU64,
+    unheld_waits: AtomicU64,
+    cross_waits: AtomicU64,
+    waits_elided: AtomicU64,
+    value_waits: AtomicU64,
+    dropped_items: AtomicU64,
+}
+
+impl AtomicStats {
+    const fn new() -> Self {
+        Self {
+            signals: AtomicU64::new(0),
+            waits: AtomicU64::new(0),
+            wait_before_signal: AtomicU64::new(0),
+            holds: AtomicU64::new(0),
+            held_items: AtomicU64::new(0),
+            resolved_by_signal: AtomicU64::new(0),
+            resolved_by_cpu: AtomicU64::new(0),
+            resolved_by_force: AtomicU64::new(0),
+            unheld_waits: AtomicU64::new(0),
+            cross_waits: AtomicU64::new(0),
+            waits_elided: AtomicU64::new(0),
+            value_waits: AtomicU64::new(0),
+            dropped_items: AtomicU64::new(0),
+        }
+    }
+
+    fn store(&self, s: Stats) {
+        self.signals.store(s.signals, Relaxed);
+        self.waits.store(s.waits, Relaxed);
+        self.wait_before_signal.store(s.wait_before_signal, Relaxed);
+        self.holds.store(s.holds, Relaxed);
+        self.held_items.store(s.held_items, Relaxed);
+        self.resolved_by_signal.store(s.resolved_by_signal, Relaxed);
+        self.resolved_by_cpu.store(s.resolved_by_cpu, Relaxed);
+        self.resolved_by_force.store(s.resolved_by_force, Relaxed);
+        self.unheld_waits.store(s.unheld_waits, Relaxed);
+        self.cross_waits.store(s.cross_waits, Relaxed);
+        self.waits_elided.store(s.waits_elided, Relaxed);
+        self.value_waits.store(s.value_waits, Relaxed);
+        self.dropped_items.store(s.dropped_items, Relaxed);
+    }
+
+    fn load(&self) -> Stats {
+        Stats {
+            signals: self.signals.load(Relaxed),
+            waits: self.waits.load(Relaxed),
+            wait_before_signal: self.wait_before_signal.load(Relaxed),
+            holds: self.holds.load(Relaxed),
+            held_items: self.held_items.load(Relaxed),
+            resolved_by_signal: self.resolved_by_signal.load(Relaxed),
+            resolved_by_cpu: self.resolved_by_cpu.load(Relaxed),
+            resolved_by_force: self.resolved_by_force.load(Relaxed),
+            unheld_waits: self.unheld_waits.load(Relaxed),
+            cross_waits: self.cross_waits.load(Relaxed),
+            waits_elided: self.waits_elided.load(Relaxed),
+            value_waits: self.value_waits.load(Relaxed),
+            dropped_items: self.dropped_items.load(Relaxed),
+        }
+    }
+}
+
+static STATS: AtomicStats = AtomicStats::new();
 
 struct State<P> {
     model: Model<P>,
@@ -159,23 +215,33 @@ impl<P: Send + 'static> Live<P> {
     }
 
 
-    fn publish(&self, st: &MutexGuard<'_, State<P>>) {
-        HOLDING.store(st.model.holds().len() as u64, Relaxed);
-        GATE.store(st.model.gate(), Relaxed);
-        OLDEST.store(st.model.oldest_outstanding(), Relaxed);
-        *STATS.lock() = st.model.stats;
-        *labels::LSTATS.lock() = st.model.labels;
+    fn publish(&self, st: &MutexGuard<'_, State<P>>) -> (u64, u64) {
+        let prev_holding = HOLDING.load(Relaxed);
+        let holding = st.model.hold_count() as u64;
+        if holding != prev_holding {
+            HOLDING.store(holding, Relaxed);
+        }
+        let gate = st.model.gate();
+        if GATE.load(Relaxed) != gate {
+            GATE.store(gate, Relaxed);
+        }
+        let oldest = st.model.oldest_outstanding();
+        if OLDEST.load(Relaxed) != oldest {
+            OLDEST.store(oldest, Relaxed);
+        }
+        STATS.store(st.model.stats);
+        labels::LSTATS.store(st.model.labels);
+        (prev_holding, holding)
     }
 
     fn kick(&'static self, st: &MutexGuard<'_, State<P>>) {
-        self.publish(st);
-        if HOLDING.load(Relaxed) > 0 && poll::thread_on() {
+        let (prev_holding, holding) = self.publish(st);
+        if holding > 0 && poll::thread_on() && (prev_holding == 0 || holding > prev_holding) {
             // Started with the first hold, not at the worker's next idle: the worker may be inside a submission.
             self.start_poller();
             self.poll_wake.notify_one();
         }
-        self.space.notify_all();
-        if st.model.any_backlog() {
+        if st.model.has_ready() || (!poll::thread_on() && holding > 0) {
             self.start();
             self.wake.notify_one();
         }
@@ -231,7 +297,7 @@ impl<P: Send + 'static> Live<P> {
         let began = Instant::now();
         // A held queue's backlog is what is in the way when a *later* submission of this very thread
         // would lift the hold (a label it writes): wait only briefly then, and go over the cap.
-        let limit = if st.model.holds().is_empty() { Duration::from_millis(2000) } else { Duration::from_millis(20) };
+        let limit = if !st.model.has_holds() { Duration::from_millis(2000) } else { Duration::from_millis(20) };
         let deadline = began + limit;
         while st.model.over_cap(weight, max_subs, max_weight) {
             if self.space.wait_until(st, deadline).timed_out() {
@@ -246,6 +312,7 @@ impl<P: Send + 'static> Live<P> {
     pub fn issued(&'static self, queue: QueueId, lane: QueueLane, epoch: u64, waits: Point, value: Option<u64>) {
         let mut st = self.st();
         st.model.issued(queue, lane, epoch, waits, value);
+        self.space.notify_all();
         self.kick(&st);
     }
 
@@ -323,7 +390,7 @@ impl<P: Send + 'static> Live<P> {
                         break n;
                     }
                     self.drained.notify_all();
-                    if st.model.holds().is_empty() {
+                    if !st.model.has_holds() {
                         st.since.clear();
                         self.wake.wait(&mut st);
                         continue;
@@ -336,7 +403,9 @@ impl<P: Send + 'static> Live<P> {
                         self.wake.wait_for(&mut st, Duration::from_millis(20));
                     } else {
                         self.wake.wait_for(&mut st, POLL);
-                        self.poll(&mut st);
+                        if self.poll(&mut st) {
+                            self.space.notify_all();
+                        }
                     }
                 }
             };
@@ -383,7 +452,7 @@ pub fn holding() -> u64 {
 
 /// The counters (`xqueue.*` in `counters-*.json`).
 pub fn counts() -> Vec<(&'static str, u64)> {
-    let s = *STATS.lock();
+    let s = STATS.load();
     vec![
         ("signals", s.signals),
         ("waits", s.waits),
@@ -568,4 +637,80 @@ pub fn label_points_on() -> bool {
 /// A wait already met on the CPU was joined to its label's point instead of being skipped.
 pub(crate) fn note_label_joined() {
     LABEL_JOINED.fetch_add(1, Relaxed);
+}
+
+#[cfg(test)]
+mod atomic_stats_tests {
+    use super::*;
+
+    #[test]
+    fn atomic_stats_roundtrip_all_fields() {
+        let s = Stats {
+            signals: 1,
+            waits: 2,
+            wait_before_signal: 3,
+            holds: 4,
+            held_items: 5,
+            resolved_by_signal: 6,
+            resolved_by_cpu: 7,
+            resolved_by_force: 8,
+            unheld_waits: 9,
+            cross_waits: 10,
+            waits_elided: 11,
+            value_waits: 12,
+            dropped_items: 13,
+        };
+        let a = AtomicStats::new();
+        a.store(s);
+        assert_eq!(a.load(), s);
+    }
+
+    #[test]
+    fn atomic_label_stats_roundtrip_all_fields() {
+        let s = super::super::model::LabelStats {
+            gpu_waits: 1,
+            holds_wide: 2,
+            holds_fence: 3,
+            holds_off: 4,
+            holds_no_writer: 5,
+            holds_value_pending: 6,
+            resolved_at_wait: 7,
+            evicted: 8,
+        };
+        let a = labels::AtomicLabelStats::new();
+        a.store(s);
+        let got = a.load();
+        assert_eq!(got.gpu_waits, 1);
+        assert_eq!(got.holds_wide, 2);
+        assert_eq!(got.holds_fence, 3);
+        assert_eq!(got.holds_off, 4);
+        assert_eq!(got.holds_no_writer, 5);
+        assert_eq!(got.holds_value_pending, 6);
+        assert_eq!(got.resolved_at_wait, 7);
+        assert_eq!(got.evicted, 8);
+    }
+
+    #[test]
+    fn model_hold_and_ready_helpers_match_holds_vec() {
+        let mut m: Model<u8> = Model::new();
+        assert!(!m.has_holds());
+        assert_eq!(m.hold_count(), 0);
+        assert!(!m.is_held(1));
+        assert!(!m.has_ready());
+
+        assert!(m.wait(1, 100, 5, 0, true));
+        assert!(m.has_holds());
+        assert_eq!(m.hold_count(), 1);
+        assert!(m.is_held(1));
+        assert!(!m.is_held(2));
+        assert_eq!(m.holds().len(), 1);
+
+        assert!(matches!(m.submit(1, QueueLane::Graphics, false, 7), Admit::Held));
+        assert!(!m.has_ready());
+        assert_eq!(m.cpu_reached(100, 5), 1);
+        assert!(!m.has_holds());
+        assert_eq!(m.hold_count(), 0);
+        assert!(!m.is_held(1));
+        assert!(m.has_ready());
+    }
 }

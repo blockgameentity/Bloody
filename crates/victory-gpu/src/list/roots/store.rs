@@ -6,12 +6,15 @@
 //! its entry sits in one of [`SHARDS`] maps by its address and two lists rarely share a lock.
 //!
 //! The "last set anywhere" view ([`last`], what `parameters` and the submission's `publish`
-//! read) is a per-slot atomic: one store when a slot changes, no lock. Readers get each slot as
-//! some thread last wrote it, which is what the shared table gave too (its order between threads
-//! was the lock's); a single thread's sequence reads back exactly as before. Its constants keep
-//! a mutex of their own: their order of first use decides where they pack in a slice.
+//! read) is written to each thread's own wait-free seqlock table stamped with `_rdtsc()` on
+//! x86_64 (fallback: shared atomic counter), eliminating cross-core cache-line ping-pong on
+//! `Set*Root*` (`VICTORY_LAST_ROOTS_SHARDED=0` restores the old global atomic array). Readers
+//! merge the per-thread tables picking the highest stamp per slot, which matches last-writer-wins;
+//! a single thread's sequence reads back exactly as before. Its constants keep a sharded table
+//! of their own (`last_constants`): their order of first use decides where they pack in a slice.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering, fence};
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
@@ -43,13 +46,72 @@ pub(crate) enum Root {
     Constants,
 }
 
+/// Per-list published slice metadata shared by `Arc` so `write_and_record` can update
+/// `offsets`/`heap_dev` and skip redundant `carry::note` locks without re-locking `SHARD`.
+pub(super) struct ListMeta {
+    /// `0` = `None`, `offset + 1` = `Some(offset)` (lossless for all `u32` values).
+    offsets: [AtomicU64; 2],
+    heap_dev: [AtomicU64; 2],
+    /// Packed `(lap << 24) | slice_idx` of the last slice recorded in `carry` (`u64::MAX` = none).
+    last_carry: AtomicU64,
+}
+
+impl ListMeta {
+    pub(super) fn new() -> Self {
+        Self {
+            offsets: [AtomicU64::new(0), AtomicU64::new(0)],
+            heap_dev: [AtomicU64::new(0), AtomicU64::new(0)],
+            last_carry: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    #[inline]
+    pub(super) fn offset(&self, w: usize) -> Option<u32> {
+        let v = self.offsets[w].load(Ordering::Relaxed);
+        (v != 0).then(|| (v - 1) as u32)
+    }
+
+    #[inline]
+    pub(super) fn set_offset(&self, w: usize, at: u32) {
+        self.offsets[w].store(u64::from(at) + 1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn clear_offset(&self, w: usize) {
+        self.offsets[w].store(0, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn heap_dev(&self, w: usize) -> u64 {
+        self.heap_dev[w].load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn set_heap_dev(&self, w: usize, dev: u64) {
+        self.heap_dev[w].store(dev, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn last_carry(&self) -> u64 {
+        self.last_carry.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn set_last_carry(&self, packed: u64) {
+        self.last_carry.store(packed, Ordering::Relaxed);
+    }
+}
+
 /// Consolidated per-command-list root state (`[0]` graphics, `[1]` compute).
 pub(super) struct ListRoots {
     pub(super) roots: [[Root; SLOTS]; 2],
+    /// Bit `slot` is set iff `roots[w][slot]` is `Root::Address(_)`.
+    pub(super) addr_mask: [u64; 2],
     pub(super) constants: [ConstantList; 2],
-    pub(super) offsets: [Option<u32>; 2],
+    pub(super) meta: Arc<ListMeta>,
     pub(super) dirty: [bool; 2],
-    pub(super) heap_dev: [u64; 2],
+    /// Set when a root signature change / `clear_kind` cleared slots without calling `set_last`.
+    pub(super) last_needs_sync: [bool; 2],
     pub(super) sigs: [usize; 2],
     pub(super) table_mask: [u64; 2],
     pub(super) table_cache: TableStampCache,
@@ -63,10 +125,11 @@ impl Default for ListRoots {
     fn default() -> Self {
         Self {
             roots: [[Root::None; SLOTS]; 2],
+            addr_mask: [0, 0],
             constants: [ConstantList::new(), ConstantList::new()],
-            offsets: [None, None],
+            meta: Arc::new(ListMeta::new()),
             dirty: [false, false],
-            heap_dev: [0, 0],
+            last_needs_sync: [false, false],
             sigs: [0, 0],
             table_mask: [0, 0],
             table_cache: TableStampCache::default(),
@@ -79,19 +142,30 @@ impl Default for ListRoots {
 /// Lists' entries, by list address.
 pub(super) type Lists = FxHashMap<usize, ListRoots>;
 
+#[repr(align(128))]
+struct Shard(Mutex<Option<Lists>>);
+
+impl Shard {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
 pub(super) const SHARDS: usize = 64;
-static SHARD: [Mutex<Option<Lists>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
+static SHARD: [Shard; SHARDS] = [const { Shard::new() }; SHARDS];
 /// Waits for a list shard (the submit thread reading lists a job thread is recording): `lock.roots_shard.*`.
 static SHARD_LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("roots_shard");
 
+#[inline]
 pub(super) fn shard_of(id: usize) -> usize {
     // List objects are heap allocations a few hundred bytes apart: mix before taking bits.
     ((id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize % SHARDS
 }
 
 /// The map holding `id`'s entry (and some other lists'), locked for `f`.
+#[inline]
 pub(super) fn with_list<R>(id: usize, f: impl FnOnce(&mut Lists) -> R) -> R {
-    let mut guard = SHARD_LOCK.lock(&SHARD[shard_of(id)]);
+    let mut guard = SHARD_LOCK.lock(&SHARD[shard_of(id)].0);
     f(guard.get_or_insert_with(FxHashMap::default))
 }
 
@@ -100,61 +174,256 @@ const NONE: u8 = 0;
 const ADDRESS: u8 = 1;
 const CONSTANTS: u8 = 2;
 
-struct Last {
-    kind: [[AtomicU8; SLOTS]; 2],
-    value: [[AtomicU64; SLOTS]; 2],
+/// Whether the per-thread seqlock `last` table is enabled (`VICTORY_LAST_ROOTS_SHARDED=0` = global `LAST`).
+#[inline]
+fn last_sharded_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAST_ROOTS_SHARDED").is_none_or(|v| v != "0"))
 }
 
-static LAST: Last = Last {
-    kind: [const { [const { AtomicU8::new(NONE) }; SLOTS] }; 2],
-    value: [const { [const { AtomicU64::new(0) }; SLOTS] }; 2],
+#[repr(align(128))]
+struct GlobalLastSlot {
+    kind: AtomicU8,
+    value: AtomicU64,
+}
+
+impl GlobalLastSlot {
+    const fn new() -> Self {
+        Self {
+            kind: AtomicU8::new(NONE),
+            value: AtomicU64::new(0),
+        }
+    }
+}
+
+struct GlobalLast {
+    slots: [[GlobalLastSlot; SLOTS]; 2],
+}
+
+static GLOBAL_LAST: GlobalLast = GlobalLast {
+    slots: [const { [const { GlobalLastSlot::new() }; SLOTS] }; 2],
 };
+
+/// Single-writer, lock-free seqlock slot owned by one thread.
+struct ThreadLastSlot {
+    seq: AtomicU64,
+    stamp: AtomicU64,
+    value: AtomicU64,
+    kind: AtomicU8,
+}
+
+impl ThreadLastSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            stamp: AtomicU64::new(0),
+            value: AtomicU64::new(0),
+            kind: AtomicU8::new(NONE),
+        }
+    }
+
+    #[inline]
+    fn write(&self, stamp: u64, kind: u8, value: u64) {
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        self.value.store(value, Ordering::Relaxed);
+        self.kind.store(kind, Ordering::Relaxed);
+        self.stamp.store(stamp, Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    #[inline]
+    fn read(&self) -> (u64, u8, u64) {
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let stamp = self.stamp.load(Ordering::Relaxed);
+            let kind = self.kind.load(Ordering::Relaxed);
+            let value = self.value.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Relaxed) == s1 {
+                return (stamp, kind, value);
+            }
+        }
+    }
+}
+
+/// One thread's private last-set root slots: never written by another thread.
+struct ThreadLast {
+    slots: [[ThreadLastSlot; SLOTS]; 2],
+    last_stamp: std::cell::Cell<u64>,
+}
+
+// SAFETY: `last_stamp` is only touched by the owning thread (`MINE`), while readers only
+// inspect `slots` through the atomic seqlock protocol.
+unsafe impl Sync for ThreadLast {}
+
+impl ThreadLast {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| std::array::from_fn(|_| ThreadLastSlot::new())),
+            last_stamp: std::cell::Cell::new(0),
+        }
+    }
+
+    #[inline]
+    fn next_stamp(&self) -> u64 {
+        let raw = global_stamp();
+        let next = raw.max(self.last_stamp.get().wrapping_add(1));
+        self.last_stamp.set(next);
+        next
+    }
+}
+
+static LAST_STAMP: AtomicU64 = AtomicU64::new(1);
+static LAST_TABLES: Mutex<Vec<Arc<ThreadLast>>> = Mutex::new(Vec::new());
+
+#[inline]
+fn global_stamp() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let _ = &LAST_STAMP;
+        // SAFETY: reads the time-stamp counter; no memory is touched.
+        unsafe { core::arch::x86_64::_rdtsc() }.max(1)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        LAST_STAMP.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+thread_local! {
+    static MINE_LAST: Arc<ThreadLast> = {
+        let t = Arc::new(ThreadLast::new());
+        LAST_TABLES.lock().push(Arc::clone(&t));
+        t
+    };
+}
 
 /// Most recent graphics/compute constants, in the order their slots were first set.
 static LAST_CONSTANTS: Mutex<Option<[ConstantList; 2]>> = Mutex::new(None);
 
-/// `last[w][at] = root`, storing only what changes (an unchanged slot is a read of a shared line).
-pub(super) fn set_last(w: usize, at: usize, root: Root) {
-    let (kind, value) = match root {
+#[inline]
+fn encode_root(root: Root) -> (u8, u64) {
+    match root {
         Root::None => (NONE, 0),
         Root::Address(a) => (ADDRESS, a),
         Root::Constants => (CONSTANTS, 0),
-    };
-    if kind == ADDRESS && LAST.value[w][at].load(Ordering::Relaxed) != value {
-        LAST.value[w][at].store(value, Ordering::Relaxed);
     }
-    if LAST.kind[w][at].load(Ordering::Relaxed) != kind {
-        LAST.kind[w][at].store(kind, Ordering::Release);
+}
+
+#[inline]
+fn decode_root(kind: u8, value: u64) -> Root {
+    match kind {
+        ADDRESS => Root::Address(value),
+        CONSTANTS => Root::Constants,
+        _ => Root::None,
+    }
+}
+
+/// `last[w][at] = root`, storing into this thread's own cache line by default.
+#[inline]
+pub(super) fn set_last(w: usize, at: usize, root: Root) {
+    let (kind, value) = encode_root(root);
+    if last_sharded_enabled() {
+        MINE_LAST.with(|t| {
+            let stamp = t.next_stamp();
+            update_thread_slot(&t.slots[w][at], stamp, kind, value);
+        });
+        return;
+    }
+    let slot = &GLOBAL_LAST.slots[w][at];
+    if kind == ADDRESS && slot.value.load(Ordering::Relaxed) != value {
+        slot.value.store(value, Ordering::Relaxed);
+    }
+    if slot.kind.load(Ordering::Relaxed) != kind {
+        slot.kind.store(kind, Ordering::Release);
+    }
+}
+
+/// Updates a single-writer [`ThreadLastSlot`]. When the slot already holds the exact same
+/// `(kind, value)` with a non-zero stamp, only the timestamp is refreshed (Relaxed) — skipping
+/// both `seq` stores, the `Release` fence, and the `kind`/`value` writes while preserving exact
+/// cross-thread last-writer-wins ordering.
+#[inline]
+fn update_thread_slot(slot: &ThreadLastSlot, stamp: u64, kind: u8, value: u64) {
+    if slot.stamp.load(Ordering::Relaxed) != 0
+        && slot.kind.load(Ordering::Relaxed) == kind
+        && slot.value.load(Ordering::Relaxed) == value
+    {
+        slot.stamp.store(stamp, Ordering::Relaxed);
+    } else {
+        slot.write(stamp, kind, value);
     }
 }
 
 /// `last[w] = roots`.
 pub(super) fn set_last_all(w: usize, roots: &[Root; SLOTS]) {
+    if last_sharded_enabled() {
+        MINE_LAST.with(|t| {
+            let stamp = t.next_stamp();
+            for (at, &root) in roots.iter().enumerate() {
+                let (kind, value) = encode_root(root);
+                update_thread_slot(&t.slots[w][at], stamp, kind, value);
+            }
+        });
+        return;
+    }
     for (at, &root) in roots.iter().enumerate() {
         set_last(w, at, root);
     }
 }
 
+/// Tests: current seqlock sequence counter of this thread's `(w, at)` slot.
+#[cfg(test)]
+pub(super) fn last_seq_of(w: usize, at: usize) -> u64 {
+    MINE_LAST.with(|t| t.slots[w][at].seq.load(Ordering::Relaxed))
+}
+
 /// The last root arguments set at `w`, each slot as some thread last wrote it.
 pub(super) fn last(w: usize) -> [Root; SLOTS] {
-    std::array::from_fn(|at| match LAST.kind[w][at].load(Ordering::Acquire) {
-        ADDRESS => Root::Address(LAST.value[w][at].load(Ordering::Relaxed)),
-        CONSTANTS => Root::Constants,
-        _ => Root::None,
+    if last_sharded_enabled() {
+        let mut best_stamp = [0u64; SLOTS];
+        let mut out = [Root::None; SLOTS];
+        let tables = LAST_TABLES.lock();
+        for t in tables.iter() {
+            for at in 0..SLOTS {
+                let (stamp, kind, value) = t.slots[w][at].read();
+                if stamp != 0 && stamp >= best_stamp[at] {
+                    best_stamp[at] = stamp;
+                    out[at] = decode_root(kind, value);
+                }
+            }
+        }
+        return out;
+    }
+    std::array::from_fn(|at| {
+        let slot = &GLOBAL_LAST.slots[w][at];
+        match slot.kind.load(Ordering::Acquire) {
+            ADDRESS => Root::Address(slot.value.load(Ordering::Relaxed)),
+            CONSTANTS => Root::Constants,
+            _ => Root::None,
+        }
     })
 }
 
 /// Upserts `slot`'s constants into the last-set view.
-pub(super) fn set_last_constants(w: usize, slot: u8, value: ConstantSlot) {
+pub(super) fn set_last_constants(w: usize, slot: u8, value: &ConstantSlot) {
     if super::last_constants::enabled() {
         return super::last_constants::set(w, slot, value);
     }
     let mut all = LAST_CONSTANTS.lock();
     let list = &mut all.get_or_insert_with(Default::default)[w];
     if let Some((_, existing)) = list.iter_mut().find(|(s, _)| *s == slot) {
-        *existing = value;
+        if *existing != *value {
+            *existing = *value;
+        }
     } else {
-        list.push((slot, value));
+        list.push((slot, *value));
     }
 }
 
@@ -166,16 +435,35 @@ pub(super) fn last_constants(w: usize, roots: &[Root; SLOTS]) -> ConstantSnapsho
     LAST_CONSTANTS.lock().as_ref().map_or_else(ConstantSnapshot::new, |all| snapshot_constants(&all[w], roots))
 }
 
+/// Every address slot of `roots` named by `mask`, as `(slot, address)`, without a heap allocation.
+#[inline]
+pub(super) fn collect_roots_masked(roots: &[Root; SLOTS], mut mask: u64) -> SmallVec<[(u32, u64); 16]> {
+    let mut out = SmallVec::new();
+    while mask != 0 {
+        let slot = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        if let Root::Address(address) = roots[slot] {
+            out.push((slot as u32, address));
+        }
+    }
+    out
+}
+
+/// Bitmask of slots holding `Root::Address(_)` in `roots`.
+#[inline]
+pub(super) fn address_mask(roots: &[Root; SLOTS]) -> u64 {
+    let mut mask = 0u64;
+    for (slot, root) in roots.iter().enumerate() {
+        if matches!(root, Root::Address(_)) {
+            mask |= 1u64 << slot;
+        }
+    }
+    mask
+}
+
 /// Every address slot of `roots`, as `(slot, address)`, without a heap allocation.
 pub(super) fn collect_roots(roots: &[Root; SLOTS]) -> SmallVec<[(u32, u64); 16]> {
-    roots
-        .iter()
-        .enumerate()
-        .filter_map(|(slot, root)| match root {
-            Root::None | Root::Constants => None,
-            Root::Address(address) => Some((slot as u32, *address)),
-        })
-        .collect()
+    collect_roots_masked(roots, address_mask(roots))
 }
 
 /// The constants of `consts` whose slot `roots` names as constants, in their order.
@@ -194,7 +482,7 @@ pub(super) fn snapshot_constants(consts: &ConstantList, roots: &[Root; SLOTS]) -
 pub(super) fn take_all() -> Lists {
     let mut all = Lists::default();
     for shard in &SHARD {
-        if let Some(m) = shard.lock().as_mut() {
+        if let Some(m) = shard.0.lock().as_mut() {
             all.extend(m.drain());
         }
     }

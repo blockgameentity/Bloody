@@ -22,8 +22,8 @@ pub fn verify(commands: &[Command], plan: &Plan) -> Result<(), String> {
         let at = i + 1;
         match e {
             Event::Work(s) => work.push((at, s)),
-            Event::Global { command, entry, scope: Some(s) } => globals.push((at, s, plan.keeps(command, entry), command, entry)),
-            Event::Global { command, entry, scope: None } if !plan.keeps(command, entry) => {
+            Event::Global { command, entry, scope: Some(s), .. } => globals.push((at, s, plan.keeps(command, entry), command, entry)),
+            Event::Global { command, entry, scope: None, .. } if !plan.keeps(command, entry) => {
                 return Err(format!("command {command} entry {entry}: an unmodelled barrier was dropped"));
             }
             _ => {}

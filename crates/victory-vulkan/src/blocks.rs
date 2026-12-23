@@ -284,7 +284,13 @@ static POOL_WAIT: crate::waitstat::Stat = crate::waitstat::Stat::lock_named("blo
 static GATE_WAIT: crate::waitstat::Stat = crate::waitstat::Stat::lock_named("block_create_gate");
 /// `vkAllocateMemory` of a whole new image block (`dur.block_alloc.*`).
 static BLOCK_ALLOC: crate::waitstat::Stat = crate::waitstat::Stat::dur_named("block_alloc");
-static CREATE_GATE: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static CREATE_GATES: [Mutex<()>; vk::MAX_MEMORY_TYPES as usize] =
+    [const { Mutex::new(()) }; vk::MAX_MEMORY_TYPES as usize];
+
+fn create_gate_for(memory_type: u32) -> &'static Mutex<()> {
+    let idx = (memory_type as usize).min(CREATE_GATES.len() - 1);
+    &CREATE_GATES[idx]
+}
 
 #[derive(Default)]
 struct Pool {
@@ -325,6 +331,7 @@ pub fn stats() -> Stats {
 /// The blocks of `memory_type` with a hole big enough for `want` bytes, the
 /// block with the least room left first: PLAN §10's best fit, which fills a
 /// block before opening another and so keeps the holes that are left whole.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn best_fit(blocks: &BTreeMap<Key, Block>, memory_type: u32, want: u64) -> Vec<Key> {
     let mut order: Vec<(u64, Key)> = blocks
         .iter()
@@ -340,7 +347,31 @@ pub(crate) fn best_fit(blocks: &BTreeMap<Key, Block>, memory_type: u32, want: u6
 }
 
 fn try_place_existing(pool: &mut Pool, memory_type: u32, want: u64, request: &Request) -> Option<Placed> {
+    // Fast path: find and try the single tightest-fitting block with zero allocations.
+    let best = pool
+        .blocks
+        .iter()
+        .filter(|(key, block)| {
+            key.memory_type == memory_type && block.allocation.largest_free() >= want
+        })
+        .map(|(key, block)| (block.allocation.largest_free(), *key))
+        .min()?;
+    let first_key = best.1;
+    if let Some(block) = pool.blocks.get_mut(&first_key)
+        && let Some(offset) = block.place(request)
+    {
+        return Some(Placed {
+            key: first_key,
+            memory: block.memory,
+            offset,
+            size: want,
+        });
+    }
+    // Slow path: tightest block was blocked by `bufferImageGranularity`; try remaining candidates.
     for key in best_fit(&pool.blocks, memory_type, want) {
+        if key == first_key {
+            continue;
+        }
         if let Some(block) = pool.blocks.get_mut(&key)
             && let Some(offset) = block.place(request)
         {
@@ -370,7 +401,7 @@ pub fn place(device: &ash::Device, memory_type: u32, request: &Request) -> Resul
             return Ok(placed);
         }
     }
-    let _creating = GATE_WAIT.lock(&CREATE_GATE);
+    let creating = GATE_WAIT.lock(create_gate_for(memory_type));
     {
         let mut pool = POOL_WAIT.lock(&POOL);
         if let Some(placed) = try_place_existing(&mut pool, memory_type, want, request) {
@@ -389,6 +420,8 @@ pub fn place(device: &ash::Device, memory_type: u32, request: &Request) -> Resul
     };
     let mut block = Block::new(memory, size);
     let Some(offset) = block.place(request) else {
+        // Release the per-type gate before freeing the rejected driver allocation.
+        drop(creating);
         // A block that cannot hold its own first request would be a leak.
         // SAFETY: the allocation was made just above and is bound to nothing.
         unsafe { device.free_memory(memory, None) };
@@ -466,4 +499,49 @@ fn create(device: &ash::Device, memory_type: u32, size: u64) -> Result<vk::Devic
     // descriptor and a hint that outlive the call.
     unsafe { device.allocate_memory(&info, None) }
         .map_err(|e| format!("vkAllocateMemory ({size} byte image block, type {memory_type}): {e}"))
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use ash::vk::Handle as _;
+
+    #[test]
+    fn create_gates_are_independent_per_memory_type() {
+        let g0 = create_gate_for(0);
+        let g1 = create_gate_for(1);
+        assert!(!std::ptr::eq(g0, g1));
+        assert!(std::ptr::eq(g0, create_gate_for(0)));
+        assert!(std::ptr::eq(
+            create_gate_for(vk::MAX_MEMORY_TYPES as u32 + 4),
+            create_gate_for(vk::MAX_MEMORY_TYPES as u32 - 1)
+        ));
+    }
+
+    #[test]
+    fn try_place_existing_picks_tightest_fit_and_skips_other_types() {
+        let mut pool = Pool::default();
+        let k_big = Key { memory_type: 1, id: 0 };
+        let k_tight = Key { memory_type: 1, id: 1 };
+        let k_other = Key { memory_type: 2, id: 2 };
+        let mut big = Block::new(vk::DeviceMemory::from_raw(1), 8 * CLASS);
+        let mut tight = Block::new(vk::DeviceMemory::from_raw(2), 4 * CLASS);
+        let other = Block::new(vk::DeviceMemory::from_raw(3), 2 * CLASS);
+        let req = Request {
+            size: CLASS,
+            alignment: 1,
+            granularity: 1,
+            kind: Kind::Optimal,
+            dedicated_allocation: false,
+            prefers_dedicated: false,
+        };
+        assert!(big.place(&req).is_some());
+        assert!(tight.place(&req).is_some());
+        pool.blocks.insert(k_big, big);
+        pool.blocks.insert(k_tight, tight);
+        pool.blocks.insert(k_other, other);
+
+        let placed = try_place_existing(&mut pool, 1, CLASS, &req).expect("placed");
+        assert_eq!(placed.key, k_tight);
+    }
 }

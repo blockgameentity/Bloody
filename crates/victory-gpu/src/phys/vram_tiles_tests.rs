@@ -71,3 +71,59 @@ fn memfd_punch_and_repopulate_preserves_nonzero_readback() {
     assert!(!super::super::vram_host::is_hole(fd, 0, GRANULE));
     unsafe { libc::close(fd) };
 }
+
+#[test]
+fn store_map_skips_eytz_rebuild_when_prot_none_gen_unchanged() {
+    static EYTZ_TEST_LOCK: Mutex<()> = Mutex::new(());
+    struct Guard {
+        prev_map: Arc<TileMap>,
+        prev_live: u64,
+        prev_eytz: Arc<(u64, victory_blood::range_scan::EytzRanges)>,
+        prev_eytz_gen: u64,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            PROT_NONE_EYTZ.store(Arc::clone(&self.prev_eytz));
+            PROT_NONE_EYTZ_GEN.store(self.prev_eytz_gen, std::sync::atomic::Ordering::Release);
+            PUBLISHED.store(Arc::clone(&self.prev_map));
+            LIVE.store(self.prev_live, Relaxed);
+            crate::resource::range_blood::set_test_enabled(None);
+        }
+    }
+    let _lock = EYTZ_TEST_LOCK.lock();
+    let _guard = Guard {
+        prev_map: PUBLISHED.load_full(),
+        prev_live: LIVE.load(Relaxed),
+        prev_eytz: PROT_NONE_EYTZ.load_full(),
+        prev_eytz_gen: PROT_NONE_EYTZ_GEN.load(std::sync::atomic::Ordering::Acquire),
+    };
+    crate::resource::range_blood::set_test_enabled(Some(true));
+    PROT_NONE_EYTZ_GEN.store(u64::MAX, std::sync::atomic::Ordering::Release);
+
+    let p = GRANULE;
+    let reg: TileRegistry<Arc<TileState>> = TileRegistry::default();
+    let m0 = reg.snapshot_map(0, 0, 16 * p);
+    let r0 = PROT_NONE_EYTZ_REBUILDS.load(Relaxed);
+    let s0 = PROT_NONE_EYTZ_SKIPS.load(Relaxed);
+    store_map(&reg, m0.clone());
+    assert_eq!(PROT_NONE_EYTZ_REBUILDS.load(Relaxed), r0 + 1);
+    assert_eq!(PROT_NONE_EYTZ_SKIPS.load(Relaxed), s0);
+    let eytz_ptr0 = Arc::as_ptr(&PROT_NONE_EYTZ.load_full());
+
+    // Same prot_none_gen: skip rebuild and keep identical Arc.
+    store_map(&reg, m0);
+    assert_eq!(PROT_NONE_EYTZ_REBUILDS.load(Relaxed), r0 + 1);
+    assert_eq!(PROT_NONE_EYTZ_SKIPS.load(Relaxed), s0 + 1);
+    assert_eq!(Arc::as_ptr(&PROT_NONE_EYTZ.load_full()), eytz_ptr0);
+
+    // Changed prot_none_gen: rebuild EytzRanges and readable_cap sees the new range.
+    let m1 = TileMap::build([(0x100 * p, true)].into_iter(), 0, 0, 0x200 * p);
+    assert_ne!(m1.prot_none_gen, PROT_NONE_EYTZ_GEN.load(Relaxed));
+    store_map(&reg, m1);
+    assert_eq!(PROT_NONE_EYTZ_REBUILDS.load(Relaxed), r0 + 2);
+    assert_eq!(PROT_NONE_EYTZ_SKIPS.load(Relaxed), s0 + 1);
+    assert_ne!(Arc::as_ptr(&PROT_NONE_EYTZ.load_full()), eytz_ptr0);
+    LIVE.store(1, Relaxed);
+    assert_eq!(readable_cap(0x0ff * p, Some(0x102 * p)), Some(0x100 * p));
+    assert_eq!(readable_cap(0x101 * p, Some(0x102 * p)), Some(0x102 * p));
+}

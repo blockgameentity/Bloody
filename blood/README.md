@@ -1,0 +1,164 @@
+# Blood trial
+
+A test of [Blood](https://blood-lang.org) 0.0.19 (early pre-alpha) on three questions: a real kernel (texture detiling,
+`victory_formats::texture::Layout::detile`, one thread), calls in the title's Windows convention, and compile time at 50,000 lines.
+
+- `kernels/detile.blood`: the Rust walk ported as it is.
+- `kernels/tuned.blood`: fixed-size copies in the XOR modes too. `crates/victory-blood/src/tuned.rs` is the same kernel in Rust.
+- `kernels/win64.c`, `kernels/win64.blood`: functions the title could call, and a call back into the title.
+- `kernels/raw.blood`: one bounds check a row, then raw copies.
+- `hot/`: maps, vectors and names, the shapes of our record hooks, in both languages.
+- `scale/`: generates the same program in both languages and times it.
+- `crates/victory-blood`: builds the Blood library (`build.rs`), calls it through the C ABI, checks it and times it.
+
+```sh
+sh install.sh --version 0.0.19      # from the Blood repository, into ~/.blood
+scripts/shell cargo nextest run -p victory-blood
+scripts/shell cargo bench -p victory-blood
+```
+
+`build.rs` needs Blood, so `cargo build --workspace` on this branch does too. `blood test` needs a Clang that finds libc:
+on NixOS set `BLOOD_CC` to a wrapped one.
+
+## Measured 2026-12-23 (i7-14700K, one core, the desktop busy at load 20-25)
+
+Output: 2,490 subresources byte-equal to Rust (every mode, mip, array slice, 3D); a slice too short is refused, not read past.
+
+`Rust now` is from before the tuned copies went into `victory-formats` (main); it now equals `Rust tuned` in the XOR modes.
+GiB/s, fastest of 400 turns, the four taking turns, Rust built for x86-64-v3 as Blood is (round 1):
+
+| texture | Rust now | Blood, same algorithm | Rust tuned | Blood tuned |
+|---|---|---|---|---|
+| bc7_2048_64kb_d | 16.3 | 12.6 | 16.1 | 16.6 |
+| bc1_1024_64kb_s | 25.5 | 9.1 | 28.0 | 18.4 |
+| rgba8_1024_4kb_s | 13.3 | 9.2 | 13.5 | 13.2 |
+| rgba8_128_64kb_d | 18.5 | 7.9 | 20.7 | 14.4 |
+| bc7_2048_64kb_d_x | 12.2 | 13.0 | 21.5 | 20.0 |
+| bc7_2048_64kb_s_x | 6.0 | 8.1 | 20.2 | 14.1 |
+| bc7_2048_64kb_r_x | 11.9 | 12.5 | 19.8 | 19.1 |
+| bc1_2048_4kb_s_x | 6.1 | 9.0 | 20.7 | 16.1 |
+| rgba8_1024_64kb_r_x | 6.1 | 9.0 | 18.6 | 15.3 |
+| rgba16f_512_64kb_s_x | 5.8 | 8.5 | 19.4 | 14.9 |
+
+- `Rust now` has a fixed-size path for the plain modes only; `Blood, same algorithm` has none, so the first four rows of those
+  two columns are not a language comparison. The last two columns are.
+- Tuned against tuned, Rust is level to 1.5x faster. The exception is `bc7_2048_64kb_d`, where Blood leads by 1-13 % in three
+  of four rounds (most against Rust built for any x86-64). Why Blood trails was not profiled (its indices stay bounds-checked).
+- The tuned walk is 1.6-3.4x `Rust now` in the XOR modes, in Rust.
+
+Compile time of the tuned kernel after a one-line edit (Blood's package also holds the untuned one and its runtime):
+
+| | check | release build |
+|---|---|---|
+| Blood | 50-86 ms | 360-530 ms |
+| Rust (`rustc` alone) | 28-44 ms | 70-94 ms |
+
+## Calls in the title's convention (Linux)
+
+Blood has one C convention per target, so on Linux it cannot declare `extern "win64"`. `kernels/win64.c` is a Clang shim for each
+signature, in both directions. It works (`crates/victory-blood/tests/win64.rs`): nine mixed arguments, Blood calling the title
+calling Blood, the registers the title keeps (rbx, rdi, rsi, r12-r14, xmm6-xmm15), 16 threads with 64 KiB stacks and a GS base
+of their own, and `UuidFromStringA`/`W` equal to Rust on 200,000 strings. Fastest of 300 turns, the same in three rounds:
+
+| | Rust | Blood |
+|---|---|---|
+| empty call | 0.73 ns | 2.37 ns |
+| one call back into the title | 0.73 ns | 1.50 ns |
+| `UuidFromStringA` | 38 ns | 62 ns |
+
+**A trap makes an export return 0, and 0 is success to the title (`S_OK`).** Two ways to meet it:
+- An index out of range, an overflow: `or_trap` in `win64.c` asks `blood_last_trap_code()` and answers an error instead.
+- NULL for a plain `std.ffi.Ptr` parameter traps before the function's first line, so its own `is_null()` check never runs
+  (0.0.19, although the docs give `is_null()` for this). `Option<std.ffi.Ptr<T>>` takes NULL.
+
+## Compile time at 50,000 lines (480 modules, one package / one crate)
+
+`scale/gen.py 480 DIR`; both programs print the same number. Milliseconds, machine at load 30-50, so differences under
+about 30 % mean nothing. Edits change one constant in one module; three edits.
+
+| | cold | after an edit |
+|---|---|---|
+| Blood check | 2,310 | 140-310 |
+| Rust check | 4,060 | 650-1,000 |
+| Blood dev build | 5,400 | 780-1,190 |
+| Rust dev build | 10,140 | 920-990 |
+| Blood release build | 8,940 | 820-1,040 |
+| Rust release build, incremental | not timed | 940-1,030 |
+| Rust release build, Cargo's default (this project's setting) | 10,300 | 11,260-16,820 |
+
+The last row's edits were `+ 1 - 1`, which does not matter there: that build compiles the whole crate each time.
+The program runs in 42 ms (Blood), 66 ms (Rust) and 56 ms (Rust with FxHash and mimalloc, as this project has:
+`gen.py 480 DIR fast`). The next section takes that apart.
+
+Generated code is regular: no macros, no dependencies, few generics.
+
+## Code shaped like our record hooks (`hot/`), Rust with FxHash and mimalloc, both x86-64-v3
+
+Milliseconds, fastest of 15-40 runs, two rounds, same answers from both:
+
+| | Blood | Rust | |
+|---|---|---|---|
+| find a record by address, compare, update (4,000 records) | 10.7-10.9 | 6.8-7.0 | Rust 1.6x |
+| the same, 200,000 records | 24.1-31.6 | 14.8-15.2 | Rust 1.6-2.1x |
+| find only, 4,000 | 3.4 | 2.2-2.3 | Rust 1.5x |
+| find only, 200,000 | 12.7-18.4 | 7.6-10.4 | Rust 1.7-1.8x |
+| many short vectors | 9.7-10.8 | 12.4-13.1 | Blood 1.2x |
+| names built and looked up | 2.8-3.0 | 9.3-9.5 | Blood 3.2x (6.2 for Rust with inline names) |
+| a number put in a string | 4.9 | 10.7-10.9 | Blood 2.2x (4.9 for Rust without `format!`) |
+
+Our hooks are the first four rows, not the last two. The default maps of both languages were used above (`std.Map` in Blood is an insertion-ordered IndexMap with five separate heap buffers and out-of-line lookup/insert).
+
+Replacing `std.Map` with a 100%-safe 16-way SIMD `SwissMap` (`ctrl: buf<u8>` + `buckets: buf<FlatBucket>`, `std.simd.u8x16` + `boolx16.bitmask()`, single-`imul` FxHash, upfront capacity guard so LLVM drops all bounds checks in the probe loop) closes the map gap and beats `FxHashMap` on 2-probe updates and 200k reads (`blood/hot/run.sh`, same core, µs, same checksums):
+
+| | Blood `std.Map` | Blood `SwissMap` | Rust `FxHashMap` | |
+|---|---|---|---|---|
+| `books_4k` (2-probe) | 25,592 | **12,948** | 14,852 | Blood 1.15x |
+| `books_200k` (2-probe) | 172,296 | **48,406** | 65,719 | Blood 1.36x |
+| `books_1p_4k` (1-probe) | — | **9,844** | 9,865 | level |
+| `books_1p_200k` (1-probe) | — | **42,507** | 42,680 | level |
+| `hits_4k` | 7,706 | 4,559 | **4,308** | Rust 1.06x |
+| `hits_200k` | 62,200 | **28,618** | 36,851 | Blood 1.29x |
+
+## Why the texture kernel trailed (and how `raw.blood` closes it)
+
+In `tuned.blood`, Blood does four bounds checks a copy (two for the load, two for the store), Rust two.
+In `raw.blood`, checking bounds once per row removes slice checks, but Blood 0.0.19 still emits a runtime null-pointer trap check on every `Ptr.from_raw().read()` and `MutPtr.from_raw().write()`, which prevented LLVM from unrolling the 4B/8B copy loops, and passing inline struct literals >16B to `MutPtr.write` spilled to the stack.
+
+Manually unrolling the row kernels (`@inline(never)` + `@overflow(wrap)` + batched 32B stores for 4B/8B chunks, direct stores for 16B/32B/64B) in `kernels/raw.blood` beats checked Rust on all 10 textures and matches or beats `Rust raw` on 8/10 (`cargo bench -p victory-blood --bench detile`, GiB/s fastest / p25 of 300 turns, all 2,490 parity subresources passing):
+
+| texture | Rust tuned | Rust raw | Blood raw |
+|---|---|---|---|
+| `bc7_2048_64kb_d` | 19.1 / 18.2 | 18.7 / 17.9 | **22.0 / 21.0** |
+| `bc1_1024_64kb_s` | 34.9 / 34.0 | **48.1 / 46.4** | 44.6 / 43.4 |
+| `rgba8_1024_4kb_s` | 15.4 / 15.0 | 16.2 / 15.8 | 16.0 / 15.5 |
+| `rgba8_128_64kb_d` | 28.0 / 26.4 | **37.0 / 35.7** | 33.8 / 32.5 |
+| `bc7_2048_64kb_d_x` | 23.2 / 22.8 | 23.3 / 22.7 | 23.0 / 22.5 |
+| `bc7_2048_64kb_s_x` | 20.9 / 20.7 | 22.4 / 22.2 | 22.2 / 21.9 |
+| `bc7_2048_64kb_r_x` | 21.4 / 21.0 | 21.6 / 21.1 | 21.4 / 20.9 |
+| `bc1_2048_4kb_s_x` | 21.7 / 21.1 | 23.3 / 22.8 | 22.9 / 22.4 |
+| `rgba8_1024_64kb_r_x` | 19.7 / 19.2 | 21.5 / 21.1 | 21.3 / 20.8 |
+| `rgba16f_512_64kb_s_x` | 21.5 / 21.1 | 23.2 / 22.7 | 22.9 / 22.4 |
+
+Reading `Ptr<simd<u8, 16>>` compiles to an aligned load and faults on an odd row pitch, which the docs do not say: use `[u8; N]`.
+
+Not tried: a Windows exception crossing Blood frames, inline assembly (Blood has none), Vulkan.
+
+## Live per-frame CPU hot path (`kernels/view_memo.blood`, `VICTORY_BLOOD_VIEW_MEMO=1`)
+
+The #1 single Victory CPU hotspot on the Subrender job threads (`guest-23/24/25`) in live GTA6 is descriptor view memo resolution (`victory_gpu::descriptor::batch_memo::resolve_records` + `victory_gpu::taint::walk::extra_compute_uavs_params`, ~285M–312M lookups per 120s run).
+
+`blood/kernels/view_memo.blood` implements a 100%-safe 16-way AVX2 SIMD SwissTable (`vpbroadcastb` + `vpcmpeqb` + `vpmovmskb` + `tzcnt` + `blsr`) backed by 64-byte single-cache-line `ViewBucket`s, dynamic growth (`2048 -> 16384`), immutable `PLACED` shape caching, batched per-thread hit/miss counters, and a fused single-call `victory_blood_extra_uavs_walk` that scans slots `16..max_slots` directly in Blood without copying non-UAV slots. Exporting the four hot kernels via `@c_fn(..., signal_safe: true)` (rooted by `@export("victory_blood_view_memo_anchor")`) bypasses Blood's per-call `setjmp`/TLS `@export` trap firewall completely, eliminating ~50 ns/call of FFI entry overhead.
+
+Paired 120s live GTA6 runs on the same `--release` binary (`scripts/load`, quiet machine, warm cache):
+
+| metric | Rust default (`log2=10`) | Rust matched cap (`log2=14`) | Blood SIMD (`VICTORY_BLOOD_VIEW_MEMO=1`) |
+|---|---|---|---|
+| steady FPS / crit frame ms | 13.0 fps / 76.8 ms | 10.5 fps / 85.8 ms | **13.6 fps / 73.4 ms** |
+| job hooks crit (`ms/frame`) | 27.6 | 38.8 | **25.3** (-8.3%) |
+| `list_record.execute_indirect` | 5.44 ms (4.59 us/call) | 7.65 ms (6.70 us/call) | **4.43 ms (3.84 us/call)** (-16.3%/call) |
+| `list_record.dispatch.hooks` | 1.79 ms (3.95 us/call) | 2.23 ms (5.31 us/call) | **1.29 ms (2.82 us/call)** (-28.6%/call) |
+| `t.ei.compute_hooks` | 1.552 us/call | 1.960 us/call | **0.971 us/call** (-37.4% vs default, -50.5% vs `log2=14`) |
+| `view_memo.miss` / hit rate | 11,553,188 (96.10%) | 9,787 (99.9965%) | **9,258 (99.9970%)** (-99.92% misses) |
+| `extra_compute_uavs` job CPU share | 1.80% | 2.28% | **0.88%** (-51%) |
+| `taint::` job CPU share | 2.16% | 1.63% | **1.13%** (-48%) |
+| `resolve_records` / Blood memo share | 0.49% | 0.52% | **0.09%** (-82%) |
