@@ -179,6 +179,20 @@ fn on(var: &str) -> bool {
     std::env::var(var).map_or(true, |v| v.trim() != "0")
 }
 
+#[cold]
+fn init_switch(cell: &std::sync::atomic::AtomicU8, var: &str) -> bool {
+    let v = on(var);
+    cell.store(if v { 2 } else { 1 }, Relaxed);
+    v
+}
+
+#[cold]
+fn init_switch_eq1(cell: &std::sync::atomic::AtomicU8, var: &str) -> bool {
+    let v = std::env::var(var).is_ok_and(|v| v.trim() == "1");
+    cell.store(if v { 2 } else { 1 }, Relaxed);
+    v
+}
+
 /// Whether a batch's tiles are protected in one go (default on).
 #[inline]
 pub(super) fn batch_protect() -> bool {
@@ -186,11 +200,7 @@ pub(super) fn batch_protect() -> bool {
     match ON.load(Relaxed) {
         1 => false,
         2 => true,
-        _ => {
-            let v = on("VICTORY_VRAM_PROMOTE_BATCH_PROTECT");
-            ON.store(if v { 2 } else { 1 }, Relaxed);
-            v
-        }
+        _ => init_switch(&ON, "VICTORY_VRAM_PROMOTE_BATCH_PROTECT"),
     }
 }
 
@@ -203,11 +213,7 @@ pub(super) fn fence_poll() -> bool {
     match ON.load(Relaxed) {
         1 => false,
         2 => true,
-        _ => {
-            let v = std::env::var("VICTORY_VRAM_PROMOTE_FENCE_POLL").is_ok_and(|v| v.trim() == "1");
-            ON.store(if v { 2 } else { 1 }, Relaxed);
-            v
-        }
+        _ => init_switch_eq1(&ON, "VICTORY_VRAM_PROMOTE_FENCE_POLL"),
     }
 }
 
@@ -218,11 +224,7 @@ pub(super) fn publish_once() -> bool {
     match ON.load(Relaxed) {
         1 => false,
         2 => true,
-        _ => {
-            let v = on("VICTORY_VRAM_PROMOTE_PUBLISH_ONCE");
-            ON.store(if v { 2 } else { 1 }, Relaxed);
-            v
-        }
+        _ => init_switch(&ON, "VICTORY_VRAM_PROMOTE_PUBLISH_ONCE"),
     }
 }
 
@@ -234,11 +236,7 @@ pub(super) fn reg_out() -> bool {
     match ON.load(Relaxed) {
         1 => false,
         2 => true,
-        _ => {
-            let v = on("VICTORY_VRAM_REG_OUT");
-            ON.store(if v { 2 } else { 1 }, Relaxed);
-            v
-        }
+        _ => init_switch(&ON, "VICTORY_VRAM_REG_OUT"),
     }
 }
 

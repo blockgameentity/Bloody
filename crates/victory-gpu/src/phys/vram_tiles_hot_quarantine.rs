@@ -28,8 +28,7 @@
 //! (default on, `=0` = only with HOT, the old rule) bans a page the CPU faults within the fast-ban age whatever chose its tile.
 //! The quarantine stays HOT-only.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 
 use parking_lot::Mutex;
 use victory_devmem::GRANULE;
@@ -49,31 +48,81 @@ static WINDOWS: AtomicU64 = AtomicU64::new(0);
 static HELD: AtomicU64 = AtomicU64::new(0);
 static FAST_BANNED: AtomicU64 = AtomicU64::new(0);
 
+#[cold]
+fn init_frames(cell: &AtomicU64) -> u64 {
+    let v = std::env::var("VICTORY_VRAM_PROMOTE_QUARANTINE_FRAMES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(1200)
+        .min(u64::MAX - 1);
+    cell.store(v, Relaxed);
+    v
+}
+
 /// How long a quarantine lasts (frames); `0` = no quarantine.
+#[inline]
 pub(super) fn frames() -> u64 {
-    static N: OnceLock<u64> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("VICTORY_VRAM_PROMOTE_QUARANTINE_FRAMES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1200))
+    static N: AtomicU64 = AtomicU64::new(u64::MAX);
+    match N.load(Relaxed) {
+        u64::MAX => init_frames(&N),
+        v => v,
+    }
+}
+
+#[cold]
+fn init_window_bytes(cell: &AtomicU64) -> u64 {
+    let kib = std::env::var("VICTORY_VRAM_PROMOTE_QUARANTINE_KIB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(1024);
+    let v = (kib.saturating_mul(1024) / GRANULE).max(1) * GRANULE;
+    cell.store(v, Relaxed);
+    v
 }
 
 /// Window size in bytes (a whole number of granules, at least one).
+#[inline]
 pub(super) fn window_bytes() -> u64 {
-    static N: OnceLock<u64> = OnceLock::new();
-    *N.get_or_init(|| {
-        let kib = std::env::var("VICTORY_VRAM_PROMOTE_QUARANTINE_KIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024);
-        (kib.saturating_mul(1024) / GRANULE).max(1) * GRANULE
-    })
+    static N: AtomicU64 = AtomicU64::new(0);
+    match N.load(Relaxed) {
+        0 => init_window_bytes(&N),
+        v => v,
+    }
 }
 
+#[inline]
 pub(super) fn enabled() -> bool {
     frames() != 0 && super::enabled()
+}
+
+#[cold]
+fn init_fast_ban_frames(cell: &AtomicU64) -> u64 {
+    let v = std::env::var("VICTORY_VRAM_PROMOTE_FAST_BAN_FRAMES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(8)
+        .min(u64::MAX - 1);
+    cell.store(v, Relaxed);
+    v
 }
 
 /// A tile the CPU faulted on at most this many frames after it was made is a page the title writes as it goes (a ring, a
 /// constant buffer): it is banned from tiles at its first fault, not at its fourth (`VICTORY_VRAM_PROMOTE_FAST_BAN_FRAMES`,
 /// default 8, `0` = off). A page the title writes once in a while outlives this and keeps the strikes.
+#[inline]
 fn fast_ban_frames() -> u64 {
-    static N: OnceLock<u64> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("VICTORY_VRAM_PROMOTE_FAST_BAN_FRAMES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8))
+    static N: AtomicU64 = AtomicU64::new(u64::MAX);
+    match N.load(Relaxed) {
+        u64::MAX => init_fast_ban_frames(&N),
+        v => v,
+    }
+}
+
+#[cold]
+fn init_ban_without_hot(cell: &AtomicU8) -> bool {
+    let v = std::env::var("VICTORY_VRAM_FAULT_FAST_BAN").map_or(true, |v| v.trim() != "0");
+    cell.store(if v { 2 } else { 1 }, Relaxed);
+    v
 }
 
 /// Whether the fast ban acts without hot-first promotion (`VICTORY_VRAM_FAULT_FAST_BAN`, default on, `=0` = only with
@@ -83,9 +132,14 @@ fn fast_ban_frames() -> u64 {
 /// (`docs/status/fault-path-2026-12-20.md`), `promoted` 29.9k against `demoted` 12.5k. The fast ban is a rule about the
 /// *fault* (the CPU wrote a page of ours within a few frames of its making), not about how the tile was chosen, so it
 /// needs neither the heat census nor the quarantine.
+#[inline]
 fn ban_without_hot() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VRAM_FAULT_FAST_BAN").map_or(true, |v| v.trim() != "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_ban_without_hot(&ON),
+    }
 }
 
 /// Whether a CPU fault on a tile of this age (frames) bans its page for good.

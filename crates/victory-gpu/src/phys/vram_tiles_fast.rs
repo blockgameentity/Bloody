@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{
-    AtomicU64,
+    AtomicU64, AtomicU8,
     Ordering::{Acquire, Relaxed, Release},
 };
 
@@ -14,7 +14,7 @@ use victory_devmem::GRANULE;
 const PN_SHIFT: u32 = 24;
 const PN_UNIT: u64 = 1u64 << PN_SHIFT;
 const EMPTY_PN_RANGE: u64 = (u32::MAX as u64) << 32;
-const SKIP_SLOTS: usize = 16;
+const SKIP_SLOTS: usize = 32;
 
 static SKIP_EPOCH: AtomicU64 = AtomicU64::new(1);
 static PN_RANGE: AtomicU64 = AtomicU64::new(EMPTY_PN_RANGE);
@@ -28,18 +28,21 @@ thread_local! {
 struct SkipEntry {
     lo: u64,
     hi: u64,
-    epoch: u64,
 }
 
 struct SkipRing {
     entries: [SkipEntry; SKIP_SLOTS],
+    epoch: u64,
+    len: usize,
     next: usize,
 }
 
 impl SkipRing {
     const fn new() -> Self {
         Self {
-            entries: [SkipEntry { lo: 0, hi: 0, epoch: 0 }; SKIP_SLOTS],
+            entries: [SkipEntry { lo: 0, hi: 0 }; SKIP_SLOTS],
+            epoch: 0,
+            len: 0,
             next: 0,
         }
     }
@@ -49,13 +52,25 @@ thread_local! {
     static SKIP_CACHE: RefCell<SkipRing> = const { RefCell::new(SkipRing::new()) };
 }
 
+#[cold]
+fn init_fast_enabled(cell: &AtomicU8) -> bool {
+    let v = victory_vulkan::sparse_window::tiles_fast_requested();
+    cell.store(if v { 2 } else { 1 }, Relaxed);
+    v
+}
+
 #[inline]
 pub(super) fn fast_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_FAST.get() {
         return v;
     }
-    victory_vulkan::sparse_window::tiles_fast_requested()
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_fast_enabled(&ON),
+    }
 }
 
 #[inline]
@@ -76,9 +91,12 @@ pub(super) fn skip_cache_hit(start_page: u64, end_page: u64) -> bool {
     let epoch = SKIP_EPOCH.load(Acquire);
     SKIP_CACHE.with(|ring| {
         let r = ring.borrow();
-        r.entries
+        if r.epoch != epoch {
+            return false;
+        }
+        r.entries[..r.len]
             .iter()
-            .any(|e| e.epoch == epoch && start_page >= e.lo && end_page <= e.hi)
+            .any(|e| start_page >= e.lo && end_page <= e.hi)
     })
 }
 
@@ -88,18 +106,32 @@ pub(super) fn skip_cache_insert(lo: u64, hi: u64, epoch: u64) {
     }
     SKIP_CACHE.with(|ring| {
         let mut r = ring.borrow_mut();
-        for e in &mut r.entries {
-            if e.epoch == epoch && lo >= e.lo && hi <= e.hi {
+        if epoch < r.epoch {
+            return;
+        }
+        if epoch > r.epoch {
+            r.epoch = epoch;
+            r.len = 0;
+            r.next = 0;
+        }
+        let len = r.len;
+        for e in &mut r.entries[..len] {
+            if lo >= e.lo && hi <= e.hi {
                 return;
             }
-            if e.epoch == epoch && e.lo >= lo && e.hi <= hi {
-                *e = SkipEntry { lo, hi, epoch };
+            if e.lo >= lo && e.hi <= hi {
+                *e = SkipEntry { lo, hi };
                 return;
             }
         }
-        let idx = r.next % SKIP_SLOTS;
-        r.entries[idx] = SkipEntry { lo, hi, epoch };
-        r.next = r.next.wrapping_add(1);
+        if len < SKIP_SLOTS {
+            r.entries[len] = SkipEntry { lo, hi };
+            r.len = len + 1;
+        } else {
+            let idx = r.next % SKIP_SLOTS;
+            r.entries[idx] = SkipEntry { lo, hi };
+            r.next = r.next.wrapping_add(1);
+        }
     });
 }
 

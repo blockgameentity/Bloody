@@ -17,7 +17,6 @@
 //! no clocks and everything is `other` (the lock is then the bare mutex).
 
 use std::cell::Cell;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
@@ -69,18 +68,17 @@ const SITES: [(Site, &str); 12] = [
     (Site::Other, "other"),
 ];
 
-#[derive(Default)]
 struct Stats {
     waits: AtomicU64,
     wait_us: AtomicU64,
     wait_max_us: AtomicU64,
     wait_over_5ms: AtomicU64,
-    scopes: AtomicU64,
-    held_us: AtomicU64,
+    scopes: crate::sharded::Sharded,
+    held_us: crate::sharded::Sharded,
     held_max_us: AtomicU64,
     held_over_5ms: AtomicU64,
-    ops: AtomicU64,
-    op_us: AtomicU64,
+    ops: crate::sharded::Sharded,
+    op_us: crate::sharded::Sharded,
     op_max_us: AtomicU64,
     op_over_20ms: AtomicU64,
     batches: AtomicU64,
@@ -119,16 +117,28 @@ impl Stats {
     const fn new() -> Self {
         Self {
             waits: AtomicU64::new(0), wait_us: AtomicU64::new(0), wait_max_us: AtomicU64::new(0), wait_over_5ms: AtomicU64::new(0),
-            scopes: AtomicU64::new(0), held_us: AtomicU64::new(0), held_max_us: AtomicU64::new(0), held_over_5ms: AtomicU64::new(0),
-            ops: AtomicU64::new(0), op_us: AtomicU64::new(0), op_max_us: AtomicU64::new(0), op_over_20ms: AtomicU64::new(0),
+            scopes: crate::sharded::Sharded::new(), held_us: crate::sharded::Sharded::new(), held_max_us: AtomicU64::new(0), held_over_5ms: AtomicU64::new(0),
+            ops: crate::sharded::Sharded::new(), op_us: crate::sharded::Sharded::new(), op_max_us: AtomicU64::new(0), op_over_20ms: AtomicU64::new(0),
             batches: AtomicU64::new(0), batch_us: AtomicU64::new(0), batch_max_us: AtomicU64::new(0), batch_over_20ms: AtomicU64::new(0),
         }
     }
 }
 
+#[cold]
+fn init_stats_on(cell: &AtomicU8) -> bool {
+    let v = std::env::var("VICTORY_VRAM_REG_STATS").map_or(true, |v| v.trim() != "0");
+    cell.store(if v { 2 } else { 1 }, Relaxed);
+    v
+}
+
+#[inline]
 fn stats_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VRAM_REG_STATS").map_or(true, |v| v.trim() != "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_stats_on(&ON),
+    }
 }
 
 thread_local! {
@@ -136,24 +146,30 @@ thread_local! {
     static SCOPED: Cell<Option<Site>> = const { Cell::new(None) };
 }
 
+#[cold]
+fn init_site_of_thread() -> Site {
+    let t = std::thread::current();
+    let site = match t.name().unwrap_or("") {
+        "vram-promote" => Site::Promoter,
+        n if n.starts_with("vram-finish") => Site::Finish,
+        n if n.starts_with("devmem-svc") => Site::Fault,
+        "placement-census" => Site::Census,
+        _ => Site::Other,
+    };
+    BASE.with(|b| b.set(Some(site)));
+    site
+}
+
+#[inline]
 fn site_of_thread() -> Site {
-    BASE.with(|b| {
-        b.get().unwrap_or_else(|| {
-            let t = std::thread::current();
-            let site = match t.name().unwrap_or("") {
-                "vram-promote" => Site::Promoter,
-                n if n.starts_with("vram-finish") => Site::Finish,
-                n if n.starts_with("devmem-svc") => Site::Fault,
-                "placement-census" => Site::Census,
-                _ => Site::Other,
-            };
-            b.set(Some(site));
-            site
-        })
-    })
+    match BASE.with(Cell::get) {
+        Some(site) => site,
+        None => init_site_of_thread(),
+    }
 }
 
 /// The site `REG` acquisitions on this thread are charged to now.
+#[inline]
 pub(super) fn current() -> Site {
     if !stats_on() {
         return Site::Other;
@@ -169,30 +185,36 @@ pub(super) struct Scope {
 
 /// Charges every `REG` acquisition of this thread to `site` until the returned guard drops. A thread that is already
 /// the promoter, the finisher or a fault server keeps its own site (their threads are named for what they do).
+#[inline]
 pub(super) fn scope(site: Site) -> Scope {
     if !stats_on() {
         return Scope { prev: None, own: None };
     }
-    let prev = SCOPED.with(Cell::get);
-    if prev.is_some() || site_of_thread() != Site::Other {
-        return Scope { prev, own: None };
-    }
-    SCOPED.with(|s| s.set(Some(site)));
-    Scope { prev, own: Some((site, Some(Instant::now()))) }
+    SCOPED.with(|s| {
+        let prev = s.get();
+        if prev.is_some() || site_of_thread() != Site::Other {
+            return Scope { prev, own: None };
+        }
+        s.set(Some(site));
+        Scope { prev, own: Some((site, Some(Instant::now()))) }
+    })
 }
 
 /// [`scope`] without the operation clock (no `Instant`, no shared counters on drop): for call sites that run
 /// hundreds of thousands of times a run and only need their `REG` waits and holds named.
+#[inline]
 pub(super) fn tag(site: Site) -> Scope {
     if !stats_on() {
         return Scope { prev: None, own: None };
     }
-    let prev = SCOPED.with(Cell::get);
-    if prev.is_some() || site_of_thread() != Site::Other {
-        return Scope { prev, own: None };
-    }
-    SCOPED.with(|s| s.set(Some(site)));
-    Scope { prev, own: Some((site, None)) }
+    SCOPED.with(|s| {
+        let prev = s.get();
+        if prev.is_some() || site_of_thread() != Site::Other {
+            return Scope { prev, own: None };
+        }
+        s.set(Some(site));
+        Scope { prev, own: Some((site, None)) }
+    })
 }
 
 impl Drop for Scope {
@@ -202,11 +224,15 @@ impl Drop for Scope {
             let Some(t) = t else { return };
             let us = t.elapsed().as_micros() as u64;
             let st = &STATS[site as usize];
-            st.ops.fetch_add(1, Relaxed);
-            st.op_us.fetch_add(us, Relaxed);
-            st.op_max_us.fetch_max(us, Relaxed);
-            if us > 20_000 {
-                st.op_over_20ms.fetch_add(1, Relaxed);
+            st.ops.add(1);
+            if us != 0 {
+                st.op_us.add(us);
+                if us > st.op_max_us.load(Relaxed) {
+                    st.op_max_us.fetch_max(us, Relaxed);
+                }
+                if us > 20_000 {
+                    st.op_over_20ms.fetch_add(1, Relaxed);
+                }
             }
         }
     }
@@ -219,10 +245,14 @@ pub(super) fn note_batch(us: u64) {
     }
     let st = &STATS[current() as usize];
     st.batches.fetch_add(1, Relaxed);
-    st.batch_us.fetch_add(us, Relaxed);
-    st.batch_max_us.fetch_max(us, Relaxed);
-    if us > 20_000 {
-        st.batch_over_20ms.fetch_add(1, Relaxed);
+    if us != 0 {
+        st.batch_us.fetch_add(us, Relaxed);
+        if us > st.batch_max_us.load(Relaxed) {
+            st.batch_max_us.fetch_max(us, Relaxed);
+        }
+        if us > 20_000 {
+            st.batch_over_20ms.fetch_add(1, Relaxed);
+        }
     }
 }
 
@@ -285,18 +315,24 @@ impl RegLock {
         let us = t.elapsed().as_micros() as u64;
         super::remap_fast::begin_lock(inflight);
         HOLDER.store(site as u8, Relaxed);
-        if let Some(cell) = WAIT_ON[site as usize].get(holder as usize) {
-            cell.fetch_add(us, Relaxed);
+        if us != 0 {
+            if let Some(cell) = WAIT_ON[site as usize].get(holder as usize) {
+                cell.fetch_add(us, Relaxed);
+            }
         }
         let st = &STATS[site as usize];
         st.waits.fetch_add(1, Relaxed);
-        st.wait_us.fetch_add(us, Relaxed);
-        st.wait_max_us.fetch_max(us, Relaxed);
-        if us > 5_000 {
-            st.wait_over_5ms.fetch_add(1, Relaxed);
-        }
-        if let Some(e) = extra {
-            e.fetch_add(us, Relaxed);
+        if us != 0 {
+            st.wait_us.fetch_add(us, Relaxed);
+            if us > st.wait_max_us.load(Relaxed) {
+                st.wait_max_us.fetch_max(us, Relaxed);
+            }
+            if us > 5_000 {
+                st.wait_over_5ms.fetch_add(1, Relaxed);
+            }
+            if let Some(e) = extra {
+                e.fetch_add(us, Relaxed);
+            }
         }
         RegGuard { g, site, since: Some(Instant::now()) }
     }
@@ -335,11 +371,15 @@ impl Drop for RegGuard<'_> {
         HOLDER.store(NO_HOLDER, Relaxed);
         let us = t.elapsed().as_micros() as u64;
         let st = &STATS[self.site as usize];
-        st.scopes.fetch_add(1, Relaxed);
-        st.held_us.fetch_add(us, Relaxed);
-        st.held_max_us.fetch_max(us, Relaxed);
-        if us > 5_000 {
-            st.held_over_5ms.fetch_add(1, Relaxed);
+        st.scopes.add(1);
+        if us != 0 {
+            st.held_us.add(us);
+            if us > st.held_max_us.load(Relaxed) {
+                st.held_max_us.fetch_max(us, Relaxed);
+            }
+            if us > 5_000 {
+                st.held_over_5ms.fetch_add(1, Relaxed);
+            }
         }
     }
 }
@@ -347,14 +387,25 @@ impl Drop for RegGuard<'_> {
 pub(crate) fn push(out: &mut Vec<(String, u64)>) {
     for &(site, name) in &SITES {
         let st = &STATS[site as usize];
-        for (what, cell) in [
-            ("waits", &st.waits), ("wait_us", &st.wait_us), ("wait_max_us", &st.wait_max_us), ("wait_over_5ms", &st.wait_over_5ms),
-            ("scopes", &st.scopes), ("held_us", &st.held_us), ("held_max_us", &st.held_max_us), ("held_over_5ms", &st.held_over_5ms),
-            ("ops", &st.ops), ("op_us", &st.op_us), ("op_max_us", &st.op_max_us), ("op_over_20ms", &st.op_over_20ms),
-            ("batches", &st.batches), ("batch_us", &st.batch_us), ("batch_max_us", &st.batch_max_us),
-            ("batch_over_20ms", &st.batch_over_20ms),
+        for (what, val) in [
+            ("waits", st.waits.load(Relaxed)),
+            ("wait_us", st.wait_us.load(Relaxed)),
+            ("wait_max_us", st.wait_max_us.load(Relaxed)),
+            ("wait_over_5ms", st.wait_over_5ms.load(Relaxed)),
+            ("scopes", st.scopes.get()),
+            ("held_us", st.held_us.get()),
+            ("held_max_us", st.held_max_us.load(Relaxed)),
+            ("held_over_5ms", st.held_over_5ms.load(Relaxed)),
+            ("ops", st.ops.get()),
+            ("op_us", st.op_us.get()),
+            ("op_max_us", st.op_max_us.load(Relaxed)),
+            ("op_over_20ms", st.op_over_20ms.load(Relaxed)),
+            ("batches", st.batches.load(Relaxed)),
+            ("batch_us", st.batch_us.load(Relaxed)),
+            ("batch_max_us", st.batch_max_us.load(Relaxed)),
+            ("batch_over_20ms", st.batch_over_20ms.load(Relaxed)),
         ] {
-            out.push((format!("vram_tiles.reg.{name}.{what}"), cell.load(Relaxed)));
+            out.push((format!("vram_tiles.reg.{name}.{what}"), val));
         }
         // Waits by the site that held the lock when the wait began (`vram_tiles.reg.<waiter>.on_<holder>_us`; only non-zero cells).
         for &(holder, holder_name) in &SITES {

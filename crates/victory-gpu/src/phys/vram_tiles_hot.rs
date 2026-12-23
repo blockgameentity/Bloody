@@ -56,10 +56,22 @@ fn var_u64(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
 }
 
+#[cold]
+fn init_enabled(cell: &std::sync::atomic::AtomicU8) -> bool {
+    let v = std::env::var("VICTORY_VRAM_PROMOTE_HOT").is_ok_and(|v| v.trim() == "1") && crate::placement::census_enabled();
+    cell.store(if v { 2 } else { 1 }, Relaxed);
+    v
+}
+
 /// Whether promotion is hot-first (`VICTORY_VRAM_PROMOTE_HOT=1`, needs the placement census).
+#[inline]
 pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VRAM_PROMOTE_HOT").is_ok_and(|v| v.trim() == "1") && crate::placement::census_enabled())
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_enabled(&ON),
+    }
 }
 
 #[derive(Clone, Copy)]

@@ -15,9 +15,9 @@ pub(super) static FRUITLESS_DRAINS: AtomicU64 = AtomicU64::new(0);
 pub(super) static RANGES: AtomicU64 = AtomicU64::new(0);
 pub(super) static PROMOTING_RANGES: AtomicU64 = AtomicU64::new(0);
 /// Requests that found their bytes queued, in flight or cooling (no wake-up, no walk).
-pub(super) static COVERED: AtomicU64 = AtomicU64::new(0);
+pub(super) static COVERED: crate::sharded::Sharded = crate::sharded::Sharded::new();
 /// Requests answered by the calling thread's own ring (no queue lock).
-pub(super) static RING_HITS: AtomicU64 = AtomicU64::new(0);
+pub(super) static RING_HITS: crate::sharded::Sharded = crate::sharded::Sharded::new();
 pub(super) static DRAIN_WALL_US: AtomicU64 = AtomicU64::new(0);
 pub(super) static DRAIN_CPU_US: AtomicU64 = AtomicU64::new(0);
 pub(super) static ENSURE_WALL_US: AtomicU64 = AtomicU64::new(0);
@@ -59,8 +59,6 @@ pub(crate) fn push(out: &mut Vec<(String, u64)>) {
         ("drains_fruitless", &FRUITLESS_DRAINS),
         ("ranges", &RANGES),
         ("ranges_promoting", &PROMOTING_RANGES),
-        ("requests_covered", &COVERED),
-        ("requests_ring_hit", &RING_HITS),
         ("drain_wall_us", &DRAIN_WALL_US),
         ("drain_cpu_us", &DRAIN_CPU_US),
         ("ensure_wall_us", &ENSURE_WALL_US),
@@ -70,6 +68,8 @@ pub(crate) fn push(out: &mut Vec<(String, u64)>) {
     ] {
         out.push((format!("vram_tiles.async.{name}"), cell.load(Relaxed)));
     }
+    out.push(("vram_tiles.async.requests_covered".into(), COVERED.get()));
+    out.push(("vram_tiles.async.requests_ring_hit".into(), RING_HITS.get()));
     super::super::hot::push(out);
     super::super::walk::push(out);
     super::super::pace::push(out);

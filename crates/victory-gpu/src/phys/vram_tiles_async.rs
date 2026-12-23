@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
@@ -70,6 +70,7 @@ struct Asked {
 }
 
 /// The pages of `[address, address + span)`, capped and rounded as `ensure_span` does it.
+#[inline]
 fn pages(address: u64, span: u64) -> (u64, u64) {
     let end = address.saturating_add(span.clamp(1, super::MAX_ENSURE_SPAN));
     let mask = !(super::GRANULE - 1);
@@ -134,7 +135,7 @@ impl Queue {
         {
             return Some(false);
         }
-        let joined: Vec<u64> = self
+        let joined: smallvec::SmallVec<[u64; 8]> = self
             .pending
             .range(..=hi)
             .rev()
@@ -224,7 +225,7 @@ impl Queue {
 
     /// Cuts `[lo, hi)` (expired ranges at most) out of `held`.
     fn forget(&mut self, lo: u64, hi: u64) {
-        let cut: Vec<_> = self
+        let cut: smallvec::SmallVec<[(u64, (u64, Option<Instant>)); 8]> = self
             .held
             .range(..hi)
             .rev()
@@ -284,7 +285,7 @@ impl Queue {
 
     /// Records `strikes` for `[lo, hi)` (0 forgets it), cutting what it overlaps.
     fn set_strikes(&mut self, lo: u64, hi: u64, strikes: u8) {
-        let cut: Vec<_> = self
+        let cut: smallvec::SmallVec<[(u64, (u64, u8)); 8]> = self
             .strikes
             .range(..hi)
             .rev()
@@ -313,29 +314,51 @@ fn backoff(strikes: u8, cap: Duration) -> Duration {
     (RETRY_AFTER * (1u32 << shift)).min(cap.max(RETRY_AFTER))
 }
 
+#[cold]
+fn init_backoff_cap(cell: &AtomicU64) -> Duration {
+    let secs = if std::env::var("VICTORY_VRAM_PROMOTE_BACKOFF").is_ok_and(|v| v.trim() == "0") {
+        0
+    } else {
+        std::env::var("VICTORY_VRAM_PROMOTE_BACKOFF_MAX_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(8)
+            .max(2)
+            .min(u64::MAX - 1)
+    };
+    cell.store(secs, Relaxed);
+    Duration::from_secs(secs)
+}
+
 /// Longest quiet time of a range that promotes nothing (`VICTORY_VRAM_PROMOTE_BACKOFF_MAX_S`, default
 /// 8; `VICTORY_VRAM_PROMOTE_BACKOFF=0` = `RETRY_AFTER` always, as before). Asking again is a full
 /// walk of the range: w92 queued 7,030 ranges and only 69 drains promoted anything.
+#[inline]
 fn backoff_cap() -> Duration {
-    static CAP: OnceLock<Duration> = OnceLock::new();
-    *CAP.get_or_init(|| {
-        if std::env::var("VICTORY_VRAM_PROMOTE_BACKOFF").is_ok_and(|v| v.trim() == "0") {
-            return Duration::ZERO;
-        }
-        let secs = std::env::var("VICTORY_VRAM_PROMOTE_BACKOFF_MAX_S")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(8);
-        Duration::from_secs(secs.max(2))
-    })
+    static CAP_SECS: AtomicU64 = AtomicU64::new(u64::MAX);
+    match CAP_SECS.load(Relaxed) {
+        u64::MAX => init_backoff_cap(&CAP_SECS),
+        secs => Duration::from_secs(secs),
+    }
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
 static WAKE: Condvar = Condvar::new();
-static STARTED: OnceLock<()> = OnceLock::new();
+static STARTED_FAST: AtomicBool = AtomicBool::new(false);
 pub(super) static REQUESTED: AtomicU64 = AtomicU64::new(0);
 pub(super) static DROPPED: AtomicU64 = AtomicU64::new(0);
 pub(super) static RETIRES: AtomicU64 = AtomicU64::new(0);
+
+#[cold]
+fn ensure_started() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("vram-promote".into())
+            .spawn(worker);
+    });
+    STARTED_FAST.store(true, Relaxed);
+}
 
 thread_local! {
     static RECENT: std::cell::RefCell<front::Front> = const { std::cell::RefCell::new(front::Front::new()) };
@@ -345,28 +368,44 @@ thread_local! {
 
 /// Counts one skipped request, added to the shared row every 256 (it was one atomic add each, on a line every stamping
 /// thread writes).
+#[inline]
 fn ring_hit() {
     let n = HITS.get() + 1;
     if n < 256 {
         HITS.set(n);
     } else {
         HITS.set(0);
-        stats::RING_HITS.fetch_add(u64::from(n), Relaxed);
+        stats::RING_HITS.add(u64::from(n));
     }
 }
 
+#[cold]
+fn init_enabled(cell: &AtomicU8) -> bool {
+    let v = std::env::var("VICTORY_VRAM_TILES_ASYNC").map_or(true, |v| v != "0");
+    cell.store(if v { 2 } else { 1 }, Relaxed);
+    v
+}
+
 /// Whether promotion is asynchronous (default on; `VICTORY_VRAM_TILES_ASYNC=0` = synchronous).
+#[inline]
 pub(super) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VRAM_TILES_ASYNC").map_or(true, |v| v != "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_enabled(&ON),
+    }
 }
 
 /// Queues `[address, address + span)` for promotion; never waits.
 pub(super) fn request(address: u64, span: u64) {
     let (lo, hi) = pages(address, span);
     let epoch = super::fast::skip_epoch();
-    // The clock is read only when an entry holds the request (`front`).
     let held = RECENT.with(|r| r.borrow().until(lo, hi, epoch));
+    if held != 0 && front::definitely_before(held) {
+        ring_hit();
+        return;
+    }
     let now = Instant::now();
     if held != 0 && front::ns(now) < held {
         ring_hit();
@@ -381,18 +420,17 @@ pub(super) fn request(address: u64, span: u64) {
     }
     // Remember even already-queued/cooling ranges so this thread skips QUEUE.lock() until `quiet`.
     if !asked.dropped {
-        RECENT.with(|r| r.borrow_mut().remember(lo, hi, epoch, front::ns(quiet), front::table_enabled()));
+        let table = front::table_enabled();
+        RECENT.with(|r| r.borrow_mut().remember(lo, hi, epoch, front::ns(quiet), table));
     }
     if !asked.added {
-        stats::COVERED.fetch_add(1, Relaxed);
+        stats::COVERED.add(1);
         return;
     }
     REQUESTED.fetch_add(1, Relaxed);
-    STARTED.get_or_init(|| {
-        let _ = std::thread::Builder::new()
-            .name("vram-promote".into())
-            .spawn(worker);
-    });
+    if !STARTED_FAST.load(Relaxed) {
+        ensure_started();
+    }
     WAKE.notify_one();
 }
 
