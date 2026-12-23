@@ -1,0 +1,491 @@
+/// Per-thread 16-way SIMD SwissTable view memo for `victory_gpu::descriptor::batch_memo`
+/// and `victory_gpu::taint::walk::extra_compute_uavs_params`.
+///
+/// 100% safe Blood (no `std.Unsafe`), zero bounds checks and zero null checks in hot loops:
+/// upfront capacity guards let LLVM elide every slice check on `ctrl`, `buckets`, `frees`,
+/// `words`, and output buffers. Exported via `@c_fn(..., signal_safe: true)` so calls enter
+/// the AVX2 kernel directly with zero `setjmp`/TLS wrapper overhead.
+namespace kernels
+
+const VIEW_TAG: u32 = 0x4549_5676
+const KIND_SHIFT: u32 = 30
+const GENERATIONS: u32 = 0x3fff_ffff
+const KIND_ENTRY: u32 = 0
+const KIND_CONSTANT: u32 = 1
+const KIND_PLACED: u32 = 2
+const CONSTANT_ADDRESS_BITS: u64 = 47
+const PLACED_ADDRESS_BITS: u64 = 40
+
+const CTRL_EMPTY: u8 = 0xff
+const FX_K: u64 = 0xf1357aea2e62a9c5
+const FREES_LEN: u64 = 262144
+const FREES_MASK: u32 = 0x3_ffff
+
+const TAG_NONE: u32 = 0
+const TAG_UNORDERED: u32 = 1
+const TAG_SHADER: u32 = 2
+const TAG_CONSTANT: u32 = 3
+const TAG_PLACED_UAV_SOME: u32 = 4
+const TAG_PLACED_UAV_NONE: u32 = 5
+const TAG_OTHER: u32 = 6
+
+const FLAG_B0: u32 = 16
+const FLAG_B1: u32 = 32
+
+/// 64-byte cache-line-aligned bucket stored in the SIMD SwissTable.
+/// Shared `#[repr(C)]` layout with `victory_blood::view_memo::ViewBucket`.
+@repr(C) @derive(Copy)
+pub struct ViewBucket {
+    key: u64
+    res: u64
+    counter: u64
+    b0_addr: u64
+    b0_len: u64
+    b1_addr: u64
+    b1_len: u64
+    frees: u32
+    meta: u32
+}
+
+/// 56-byte flat resolved record returned from `resolve_batch`.
+/// Shared `#[repr(C)]` layout with `victory_blood::view_memo::ResolvedView`.
+@repr(C) @derive(Copy)
+pub struct ResolvedView {
+    res: u64
+    counter: u64
+    b0_addr: u64
+    b0_len: u64
+    b1_addr: u64
+    b1_len: u64
+    meta: u32
+    pad: u32
+}
+
+/// 16-byte `(addr, len)` pair for `extra_uavs_walk`.
+@repr(C) @derive(Copy)
+pub struct UavRange {
+    addr: u64
+    len: u64
+}
+
+@inline(always)
+fn empty_resolved() -> ResolvedView {
+    ResolvedView { res: 0, counter: 0, b0_addr: 0, b0_len: 0, b1_addr: 0, b1_len: 0, meta: TAG_NONE, pad: 0 }
+}
+
+@inline(always) @overflow(wrap)
+fn decode_constant(w1: u32, w2: u32) -> ResolvedView {
+    let payload = ((w2 & GENERATIONS).to_u64() << 32) | w1.to_u64()
+    let code = (payload >> CONSTANT_ADDRESS_BITS).to_u32()
+    let size = if (code >> 14) == 0 { code } else { (code & 0x3fff) << 8 }
+    let addr = payload & ((1u64 << CONSTANT_ADDRESS_BITS) - 1)
+    ResolvedView {
+        res: 0,
+        counter: 0,
+        b0_addr: addr,
+        b0_len: size.to_u64(),
+        b1_addr: 0,
+        b1_len: 0,
+        meta: TAG_CONSTANT,
+        pad: 0,
+    }
+}
+
+/// Inserts or updates `entry` in a power-of-two SwissTable (`ctrl.len() >= mask + 17`,
+/// `buckets.len() >= mask + 1`). Returns 1 if a new slot was occupied, 0 if updated, 2 on error.
+@c_fn("victory_blood_view_memo_insert", signal_safe: true) @overflow(wrap)
+pub fn victory_blood_view_memo_insert(
+    mut ctrl: [u8],
+    mut buckets: [ViewBucket],
+    mask: u64,
+    entry: ViewBucket,
+) -> u32 {
+    if mask > 0x0fff_ffff || ctrl.len() < mask + 17 || buckets.len() < mask + 1 { return 2 }
+    let e = entry
+    let k = e.key
+    let h = k * FX_K
+    let tag = (h >> 57).to_u8()
+    let tag_vec = std.simd.u8x16.splat(tag)
+    let empty_vec = std.simd.u8x16.splat(CTRL_EMPTY)
+    let pos = (h >> 26) & mask
+    let step: u64 = 0
+    let cap = mask + 1
+    loop {
+        let g = std.simd.u8x16.load(ctrl, pos)
+        let mm = std.simd.boolx16.bitmask(g == tag_vec)
+        while mm != 0 {
+            let tz = mm.trailing_zeros().to_u64()
+            let slot = (pos + tz) & mask
+            if buckets[slot].key == k {
+                buckets[slot] = e
+                return 0
+            }
+            mm = mm & (mm - 1)
+        }
+        let em = std.simd.boolx16.bitmask(g == empty_vec)
+        if em != 0 {
+            let slot = (pos + em.trailing_zeros().to_u64()) & mask
+            ctrl[slot] = tag
+            if slot < 16 {
+                ctrl[slot + cap] = tag
+            }
+            buckets[slot] = e
+            return 1
+        }
+        step += 16
+        pos = (pos + step) & mask
+    }
+}
+
+/// Rehashes all occupied entries from `old_ctrl`/`old_buckets` into `new_ctrl`/`new_buckets`.
+@c_fn("victory_blood_view_memo_rehash", signal_safe: true) @overflow(wrap)
+pub fn victory_blood_view_memo_rehash(
+    old_ctrl: [u8],
+    old_buckets: [ViewBucket],
+    old_cap: u64,
+    mut new_ctrl: [u8],
+    mut new_buckets: [ViewBucket],
+    new_mask: u64,
+) -> u32 {
+    if new_mask > 0x0fff_ffff
+        || old_ctrl.len() < old_cap
+        || old_buckets.len() < old_cap
+        || new_ctrl.len() < new_mask + 17
+        || new_buckets.len() < new_mask + 1
+    {
+        return 0
+    }
+    let new_cap = new_mask + 1
+    let empty_vec = std.simd.u8x16.splat(CTRL_EMPTY)
+    let i: u64 = 0
+    while i < old_cap {
+        if old_ctrl[i] < 128 {
+            let b = old_buckets[i]
+            let h = b.key * FX_K
+            let tag = (h >> 57).to_u8()
+            let pos = (h >> 26) & new_mask
+            let step: u64 = 0
+            loop {
+                let g = std.simd.u8x16.load(new_ctrl, pos)
+                let em = std.simd.boolx16.bitmask(g == empty_vec)
+                if em != 0 {
+                    let slot = (pos + em.trailing_zeros().to_u64()) & new_mask
+                    new_ctrl[slot] = tag
+                    if slot < 16 {
+                        new_ctrl[slot + new_cap] = tag
+                    }
+                    new_buckets[slot] = b
+                    break
+                }
+                step += 16
+                pos = (pos + step) & new_mask
+            }
+        }
+        i += 1
+    }
+    1
+}
+
+/// Resolves up to 32 `[u32; 3]` descriptor records in a single call.
+/// Returns `(hits << 32) | miss_mask` (low 32 bits = miss bitmask, high 32 bits = kind-0 hit count).
+@c_fn("victory_blood_view_memo_resolve_batch", signal_safe: true) @overflow(wrap)
+pub fn victory_blood_view_memo_resolve_batch(
+    ctrl: [u8],
+    buckets: [ViewBucket],
+    mask: u64,
+    frees: [u32],
+    words: [u32],
+    mut out: [ResolvedView],
+) -> u64 {
+    let count = words.len() / 3
+    if count == 0
+        || count > 32
+        || out.len() < count
+        || mask > 0x0fff_ffff
+        || ctrl.len() < mask + 17
+        || buckets.len() < mask + 1
+        || frees.len() != FREES_LEN
+    {
+        return 0xffff_ffffu64
+    }
+    let empty_vec = std.simd.u8x16.splat(CTRL_EMPTY)
+    let miss_mask: u32 = 0
+    let hits: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let base = i * 3
+        let w0 = words[base]
+        if w0 != VIEW_TAG {
+            out[i] = empty_resolved()
+        } else {
+            let w1 = words[base + 1]
+            let w2 = words[base + 2]
+            let kind = w2 >> KIND_SHIFT
+            if kind == KIND_ENTRY {
+                let k = (w1.to_u64() << 32) | w2.to_u64()
+                let cur_frees = frees[(w1 & FREES_MASK).to_u64()]
+                let h = k * FX_K
+                let tag = (h >> 57).to_u8()
+                let tag_vec = std.simd.u8x16.splat(tag)
+                let pos = (h >> 26) & mask
+                let step: u64 = 0
+                let found = false
+                loop {
+                    let g = std.simd.u8x16.load(ctrl, pos)
+                    let mm = std.simd.boolx16.bitmask(g == tag_vec)
+                    while mm != 0 {
+                        let tz = mm.trailing_zeros().to_u64()
+                        let slot = (pos + tz) & mask
+                        let e = buckets[slot]
+                        if e.key == k {
+                            if e.frees == cur_frees {
+                                out[i] = ResolvedView {
+                                    res: e.res,
+                                    counter: e.counter,
+                                    b0_addr: e.b0_addr,
+                                    b0_len: e.b0_len,
+                                    b1_addr: e.b1_addr,
+                                    b1_len: e.b1_len,
+                                    meta: e.meta,
+                                    pad: 0,
+                                }
+                                hits += 1
+                                found = true
+                            }
+                            mm = 0
+                            step = 0xffff_ffff
+                            break
+                        }
+                        mm = mm & (mm - 1)
+                    }
+                    if found || step == 0xffff_ffff { break }
+                    if std.simd.boolx16.bitmask(g == empty_vec) != 0 { break }
+                    step += 16
+                    pos = (pos + step) & mask
+                }
+                if !found {
+                    miss_mask = miss_mask | (1u32 << i.to_u32())
+                }
+            } else if kind == KIND_CONSTANT {
+                out[i] = decode_constant(w1, w2)
+            } else if kind == KIND_PLACED {
+                let payload = ((w2 & GENERATIONS).to_u64() << 32) | w1.to_u64()
+                let addr = payload & ((1u64 << PLACED_ADDRESS_BITS) - 1)
+                let shape_id = payload >> PLACED_ADDRESS_BITS
+                let k = (shape_id << 32) | (KIND_PLACED.to_u64() << KIND_SHIFT.to_u64())
+                let h = k * FX_K
+                let tag = (h >> 57).to_u8()
+                let tag_vec = std.simd.u8x16.splat(tag)
+                let pos = (h >> 26) & mask
+                let step: u64 = 0
+                let found = false
+                loop {
+                    let g = std.simd.u8x16.load(ctrl, pos)
+                    let mm = std.simd.boolx16.bitmask(g == tag_vec)
+                    while mm != 0 {
+                        let tz = mm.trailing_zeros().to_u64()
+                        let slot = (pos + tz) & mask
+                        let e = buckets[slot]
+                        if e.key == k {
+                            let m = e.meta
+                            if m == TAG_PLACED_UAV_SOME {
+                                if addr >= 0x10000 {
+                                    out[i] = ResolvedView {
+                                        res: 0,
+                                        counter: 0,
+                                        b0_addr: addr,
+                                        b0_len: e.b0_len,
+                                        b1_addr: 0,
+                                        b1_len: 0,
+                                        meta: TAG_PLACED_UAV_SOME,
+                                        pad: 0,
+                                    }
+                                } else {
+                                    out[i] = ResolvedView {
+                                        res: 0,
+                                        counter: 0,
+                                        b0_addr: 0,
+                                        b0_len: 0,
+                                        b1_addr: 0,
+                                        b1_len: 0,
+                                        meta: TAG_PLACED_UAV_NONE,
+                                        pad: 0,
+                                    }
+                                }
+                            } else {
+                                out[i] = ResolvedView {
+                                    res: 0,
+                                    counter: 0,
+                                    b0_addr: 0,
+                                    b0_len: 0,
+                                    b1_addr: 0,
+                                    b1_len: 0,
+                                    meta: m,
+                                    pad: 0,
+                                }
+                            }
+                            found = true
+                            break
+                        }
+                        mm = mm & (mm - 1)
+                    }
+                    if found { break }
+                    if std.simd.boolx16.bitmask(g == empty_vec) != 0 { break }
+                    step += 16
+                    pos = (pos + step) & mask
+                }
+                if !found {
+                    miss_mask = miss_mask | (1u32 << i.to_u32())
+                }
+            } else {
+                out[i] = empty_resolved()
+            }
+        }
+        i += 1
+    }
+    (hits << 32) | miss_mask.to_u64()
+}
+
+/// Fused single-call table scan for `taint::walk::extra_compute_uavs_params` (slots 16..max_slots).
+/// Walks `table_words` (8 u32s per 32-byte slot), skips zeros/constants/non-UAVs with zero writes,
+/// and writes UAV `(addr, len)` pairs straight to `uav_out`.
+///
+/// Returns `(hits << 32) | uav_n` if every slot resolved cleanly, or `0xffff_ffff_ffff_ffff` on
+/// first miss / overflow (caller falls back to ordered chunked `resolve_records` loop).
+@c_fn("victory_blood_extra_uavs_walk", signal_safe: true) @overflow(wrap)
+pub fn victory_blood_extra_uavs_walk(
+    ctrl: [u8],
+    buckets: [ViewBucket],
+    mask: u64,
+    frees: [u32],
+    table_words: [u32],
+    mut uav_out: [UavRange],
+) -> u64 {
+    let n_slots = table_words.len() / 8
+    let uav_cap = uav_out.len()
+    if mask > 0x0fff_ffff
+        || ctrl.len() < mask + 17
+        || buckets.len() < mask + 1
+        || frees.len() != FREES_LEN
+    {
+        return 0xffff_ffff_ffff_ffffu64
+    }
+    let empty_vec = std.simd.u8x16.splat(CTRL_EMPTY)
+    let uav_n: u64 = 0
+    let hits: u64 = 0
+    let i: u64 = 0
+    while i < n_slots {
+        let off = i * 8
+        let w0 = table_words[off]
+        let w1 = table_words[off + 1]
+        let w2 = table_words[off + 2]
+        if w0 != VIEW_TAG {
+            if w0 == 0 && w1 == 0 && w2 == 0 {
+                i += 1
+                continue
+            }
+            break
+        }
+        let kind = w2 >> KIND_SHIFT
+        if kind == KIND_ENTRY {
+            let k = (w1.to_u64() << 32) | w2.to_u64()
+            let cur_frees = frees[(w1 & FREES_MASK).to_u64()]
+            let h = k * FX_K
+            let tag = (h >> 57).to_u8()
+            let tag_vec = std.simd.u8x16.splat(tag)
+            let pos = (h >> 26) & mask
+            let step: u64 = 0
+            let found = false
+            loop {
+                let g = std.simd.u8x16.load(ctrl, pos)
+                let mm = std.simd.boolx16.bitmask(g == tag_vec)
+                while mm != 0 {
+                    let tz = mm.trailing_zeros().to_u64()
+                    let slot = (pos + tz) & mask
+                    let e = buckets[slot]
+                    if e.key == k {
+                        if e.frees != cur_frees {
+                            return 0xffff_ffff_ffff_ffffu64
+                        }
+                        hits += 1
+                        found = true
+                        if (e.meta & 15) == TAG_UNORDERED {
+                            if (e.meta & FLAG_B0) != 0 {
+                                if uav_n >= uav_cap { return 0xffff_ffff_ffff_ffffu64 }
+                                uav_out[uav_n] = UavRange { addr: e.b0_addr, len: e.b0_len }
+                                uav_n += 1
+                            }
+                            if (e.meta & FLAG_B1) != 0 {
+                                if uav_n >= uav_cap { return 0xffff_ffff_ffff_ffffu64 }
+                                uav_out[uav_n] = UavRange { addr: e.b1_addr, len: e.b1_len }
+                                uav_n += 1
+                            }
+                        }
+                        break
+                    }
+                    mm = mm & (mm - 1)
+                }
+                if found { break }
+                if std.simd.boolx16.bitmask(g == empty_vec) != 0 { return 0xffff_ffff_ffff_ffffu64 }
+                step += 16
+                pos = (pos + step) & mask
+            }
+        } else if kind == KIND_PLACED {
+            let payload = ((w2 & GENERATIONS).to_u64() << 32) | w1.to_u64()
+            let addr = payload & ((1u64 << PLACED_ADDRESS_BITS) - 1)
+            let shape_id = payload >> PLACED_ADDRESS_BITS
+            let k = (shape_id << 32) | (KIND_PLACED.to_u64() << KIND_SHIFT.to_u64())
+            let h = k * FX_K
+            let tag = (h >> 57).to_u8()
+            let tag_vec = std.simd.u8x16.splat(tag)
+            let pos = (h >> 26) & mask
+            let step: u64 = 0
+            let found = false
+            loop {
+                let g = std.simd.u8x16.load(ctrl, pos)
+                let mm = std.simd.boolx16.bitmask(g == tag_vec)
+                while mm != 0 {
+                    let tz = mm.trailing_zeros().to_u64()
+                    let slot = (pos + tz) & mask
+                    let e = buckets[slot]
+                    if e.key == k {
+                        found = true
+                        if e.meta == TAG_PLACED_UAV_SOME && addr >= 0x10000 {
+                            if uav_n >= uav_cap { return 0xffff_ffff_ffff_ffffu64 }
+                            uav_out[uav_n] = UavRange { addr: addr, len: e.b0_len }
+                            uav_n += 1
+                        }
+                        break
+                    }
+                    mm = mm & (mm - 1)
+                }
+                if found { break }
+                if std.simd.boolx16.bitmask(g == empty_vec) != 0 { return 0xffff_ffff_ffff_ffffu64 }
+                step += 16
+                pos = (pos + step) & mask
+            }
+        }
+        i += 1
+    }
+    (hits << 32) | uav_n
+}
+
+extern service ViewMemoSyms {
+    @c_symbol("victory_blood_view_memo_insert")
+    fn insert() -> std.ffi.CFn<fn(mut [u8], mut [ViewBucket], u64, ViewBucket) -> u32>
+    @c_symbol("victory_blood_view_memo_rehash")
+    fn rehash() -> std.ffi.CFn<fn([u8], [ViewBucket], u64, mut [u8], mut [ViewBucket], u64) -> u32>
+    @c_symbol("victory_blood_view_memo_resolve_batch")
+    fn resolve_batch() -> std.ffi.CFn<fn([u8], [ViewBucket], u64, [u32], [u32], mut [ResolvedView]) -> u64>
+    @c_symbol("victory_blood_extra_uavs_walk")
+    fn extra_uavs() -> std.ffi.CFn<fn([u8], [ViewBucket], u64, [u32], [u32], mut [UavRange]) -> u64>
+}
+
+/// Roots the four `@c_fn(..., signal_safe: true)` symbols in the staticlib.
+@export("victory_blood_view_memo_anchor")
+pub fn victory_blood_view_memo_anchor() -> u64 needs { ViewMemoSyms } {
+    std.ffi.CFn.raw(ViewMemoSyms.insert())
+        ^ std.ffi.CFn.raw(ViewMemoSyms.rehash())
+        ^ std.ffi.CFn.raw(ViewMemoSyms.resolve_batch())
+        ^ std.ffi.CFn.raw(ViewMemoSyms.extra_uavs())
+}

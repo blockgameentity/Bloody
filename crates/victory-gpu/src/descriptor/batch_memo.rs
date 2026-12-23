@@ -70,6 +70,10 @@ pub(crate) fn resolve_records_with(
     bufs_of: impl Fn(&Slim) -> Bufs,
 ) {
     out.clear();
+    if memo && super::batch::enabled() && super::batch_memo_blood::enabled() {
+        super::batch_memo_blood::resolve_records(words, out, bufs_of);
+        return;
+    }
     if !memo || !super::batch::enabled() {
         let mut slim: SmallVec<[Option<Slim>; CHUNK]> = SmallVec::new();
         slim_records(words, &mut slim);

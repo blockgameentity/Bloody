@@ -45,6 +45,7 @@ pub(crate) fn waited(which: usize, started: std::time::Instant) -> u64 {
 
 pub(crate) mod batch;
 pub(crate) mod batch_memo;
+pub(crate) mod batch_memo_blood;
 mod shape_cache;
 mod entry_cache;
 #[cfg(test)]

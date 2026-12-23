@@ -115,6 +115,13 @@ pub(super) fn extra_compute_uavs_params(params: &[(u32, u64)]) -> Vec<(u64, u64)
         if !is_table {
             continue;
         }
+        if enabled() && crate::descriptor::batch_memo::enabled() && crate::descriptor::batch_memo_blood::enabled() && (addr & 3) == 0 {
+            let base_ptr = (addr + 16 * 32) as *const u32;
+            // SAFETY: `addr + 16*32 .. addr + max_slots*32` is readable (`readable_end`) and 4-byte aligned.
+            if unsafe { crate::descriptor::batch_memo_blood::extra_uavs_walk(base_ptr, (max_slots - 16) as usize, &mut out) } {
+                continue;
+            }
+        }
         let mut i = 16;
         let mut stop = false;
         while i < max_slots && !stop {

@@ -4,6 +4,7 @@
 pub mod raw;
 pub mod tuned;
 pub mod win64;
+pub mod view_memo;
 
 use victory_formats::texture::{Layout, WalkInput};
 

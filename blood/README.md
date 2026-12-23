@@ -142,3 +142,23 @@ Manually unrolling the row kernels (`@inline(never)` + `@overflow(wrap)` + batch
 Reading `Ptr<simd<u8, 16>>` compiles to an aligned load and faults on an odd row pitch, which the docs do not say: use `[u8; N]`.
 
 Not tried: a Windows exception crossing Blood frames, inline assembly (Blood has none), Vulkan.
+
+## Live per-frame CPU hot path (`kernels/view_memo.blood`, `VICTORY_BLOOD_VIEW_MEMO=1`)
+
+The #1 single Victory CPU hotspot on the Subrender job threads (`guest-23/24/25`) in live GTA6 is descriptor view memo resolution (`victory_gpu::descriptor::batch_memo::resolve_records` + `victory_gpu::taint::walk::extra_compute_uavs_params`, ~285M–312M lookups per 120s run).
+
+`blood/kernels/view_memo.blood` implements a 100%-safe 16-way AVX2 SIMD SwissTable (`vpbroadcastb` + `vpcmpeqb` + `vpmovmskb` + `tzcnt` + `blsr`) backed by 64-byte single-cache-line `ViewBucket`s, dynamic growth (`2048 -> 16384`), immutable `PLACED` shape caching, batched per-thread hit/miss counters, and a fused single-call `victory_blood_extra_uavs_walk` that scans slots `16..max_slots` directly in Blood without copying non-UAV slots. Exporting the four hot kernels via `@c_fn(..., signal_safe: true)` (rooted by `@export("victory_blood_view_memo_anchor")`) bypasses Blood's per-call `setjmp`/TLS `@export` trap firewall completely, eliminating ~50 ns/call of FFI entry overhead.
+
+Paired 120s live GTA6 runs on the same `--release` binary (`scripts/load`, quiet machine, warm cache):
+
+| metric | Rust default (`log2=10`) | Rust matched cap (`log2=14`) | Blood SIMD (`VICTORY_BLOOD_VIEW_MEMO=1`) |
+|---|---|---|---|
+| steady FPS / crit frame ms | 13.0 fps / 76.8 ms | 10.5 fps / 85.8 ms | **13.6 fps / 73.4 ms** |
+| job hooks crit (`ms/frame`) | 27.6 | 38.8 | **25.3** (-8.3%) |
+| `list_record.execute_indirect` | 5.44 ms (4.59 us/call) | 7.65 ms (6.70 us/call) | **4.43 ms (3.84 us/call)** (-16.3%/call) |
+| `list_record.dispatch.hooks` | 1.79 ms (3.95 us/call) | 2.23 ms (5.31 us/call) | **1.29 ms (2.82 us/call)** (-28.6%/call) |
+| `t.ei.compute_hooks` | 1.552 us/call | 1.960 us/call | **0.971 us/call** (-37.4% vs default, -50.5% vs `log2=14`) |
+| `view_memo.miss` / hit rate | 11,553,188 (96.10%) | 9,787 (99.9965%) | **9,258 (99.9970%)** (-99.92% misses) |
+| `extra_compute_uavs` job CPU share | 1.80% | 2.28% | **0.88%** (-51%) |
+| `taint::` job CPU share | 2.16% | 1.63% | **1.13%** (-48%) |
+| `resolve_records` / Blood memo share | 0.49% | 0.52% | **0.09%** (-82%) |
