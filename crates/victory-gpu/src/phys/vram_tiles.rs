@@ -49,6 +49,7 @@ pub(crate) mod coherent;
 #[path = "vram_tiles_pace.rs"] mod pace;
 #[path = "vram_tiles_hot.rs"] pub(crate) mod hot;
 #[path = "vram_tiles_mixedq.rs"] mod mixedq;
+#[path = "vram_tiles_backoff.rs"] mod backoff;
 #[path = "vram_tiles_reglock.rs"] mod reglock;
 #[path = "vram_tiles_remap.rs"] mod remap_fast;
 #[path = "vram_tiles_phase.rs"] mod phase;

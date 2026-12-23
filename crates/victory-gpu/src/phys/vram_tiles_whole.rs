@@ -21,6 +21,7 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.gap_promoted".into(), GAP_PROMOTED.load(Relaxed)));
     out.push(("vram_tiles.mixed_held".into(), MIXED_HELD.load(Relaxed)));
     mixedq::counts(out);
+    super::backoff::counts(out);
 }
 
 fn whole_now(start: u64, len: u64) -> bool {
@@ -150,15 +151,15 @@ fn make_whole(start: u64, len: u64) {
         );
     }
     let clock = std::time::Instant::now();
-    let hold = if cause::hold_enabled() {
+    let (cause, hold) = if cause::hold_enabled() {
         let cause = cause::of_view(start, len);
         note_cause(cause, start, len);
         MIXED_HELD.fetch_add(u64::from(cause != cause::Cause::Other), Relaxed);
-        cause::hold_until(cause, crate::frame::current())
+        (cause, cause::hold_until(cause, crate::frame::current()))
     } else {
-        None
+        (cause::Cause::Other, None)
     };
-    let quarantine = mixedq::admit(start, len, hold, crate::frame::current());
+    let quarantine = mixedq::admit(start, len, cause, hold, crate::frame::current());
     let hold = mixedq::hold(hold, quarantine.as_ref());
     kw::FALLBACK_CAUSE_US.fetch_add(clock.elapsed().as_micros() as u64, Relaxed);
     let clock = std::time::Instant::now();
@@ -181,7 +182,7 @@ fn view_hash(start: u64, len: u64) -> u64 {
 /// Counts the cause of a fallback demotion and whether this view was demoted before.
 fn note_cause(cause: cause::Cause, start: u64, len: u64) {
     let cell = match cause {
-        cause::Cause::Until(_) => &kw::FALLBACK_CAUSE_UNTIL,
+        cause::Cause::Until(_) | cause::Cause::Collateral(_) => &kw::FALLBACK_CAUSE_UNTIL,
         cause::Cause::Permanent => &kw::FALLBACK_CAUSE_PERMANENT,
         cause::Cause::Other => &kw::FALLBACK_CAUSE_OTHER,
     };

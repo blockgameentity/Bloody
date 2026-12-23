@@ -92,7 +92,8 @@ impl<T> TileRegistry<T> {
         if self.cpu_struck.len() > 1 << 20 {
             self.cpu_struck.clear();
         }
-        self.cpu_struck.insert(key);
+        let until = self.host_cooldowns.get(&key).map_or(0, |&(until, _)| until);
+        self.cpu_struck.insert(key, until);
     }
 
     /// Whether the CPU is the reason `key` is off the tiles at `now_frame`: host-banned, or cooling after a
@@ -102,7 +103,7 @@ impl<T> TileRegistry<T> {
     pub fn is_cpu_hostile(&self, key: PageKey, now_frame: u64) -> bool {
         !self.seam_keys.contains(&key)
             && (self.host_pages.contains(&key)
-                || (self.cpu_struck.contains(&key) && self.host_cooldowns.get(&key).is_some_and(|&(until, _)| now_frame < until)))
+                || (self.cpu_struck.contains_key(&key) && self.host_cooldowns.get(&key).is_some_and(|&(until, _)| now_frame < until)))
     }
 
     /// When `key`'s cooldown ends (`None`: not cooling).

@@ -215,6 +215,9 @@ pub(super) fn fence_poll() -> bool {
     }
 }
 
+#[path = "vram_tiles_open.rs"]
+pub(super) mod open;
+
 // MAKE admits one producer. A remap reports a mapping already changed by the
 // host. Reserve its range even on the LIVE == 0 and lock-free skip paths so
 // the producer either re-reads the new books or finishes before the callback.
@@ -223,10 +226,12 @@ pub(super) fn fence_poll() -> bool {
 struct Reservations {
     pages: Vec<u64>,
     remaps: Vec<(u64, u64)>,
+    /// Views a demotion is opening (`vram_tiles_open.rs`): only remaps look at them.
+    opens: Vec<open::Booked>,
 }
 
 static ACTIVE: parking_lot::Mutex<Reservations> = parking_lot::Mutex::new(Reservations {
-    pages: Vec::new(), remaps: Vec::new(),
+    pages: Vec::new(), remaps: Vec::new(), opens: Vec::new(),
 });
 static ALIASES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static CHANGE: parking_lot::Condvar = parking_lot::Condvar::new();
@@ -285,6 +290,7 @@ pub(super) fn remapping(start: u64, len: u64) -> Remap {
     let mut state = ACTIVE.lock();
     while adding_aliases() || overlaps(&state.pages, lo, hi)
         || state.remaps.iter().any(|&(a, b)| a < hi && lo < b)
+        || state.opens.iter().any(|o| o.overlaps(lo, hi))
     {
         CHANGE.wait(&mut state);
     }
@@ -489,6 +495,7 @@ pub(super) fn fail_tile(
 }
 
 pub(crate) fn push(out: &mut Vec<(String, u64)>) {
+    open::push(out);
     for (name, cell) in [
         ("scan_wall_us", &SCAN_WALL), ("scan_cpu_us", &SCAN_CPU),
         ("make_wall_us", &MAKE_WALL), ("make_cpu_us", &MAKE_CPU),

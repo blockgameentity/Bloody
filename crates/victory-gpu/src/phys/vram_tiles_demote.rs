@@ -26,6 +26,8 @@ use victory_vulkan::sparse_window::slabs::READBACK_BATCH;
 use super::super::vram_host::unprotect;
 use super::super::vram_sparse::unbind_mark;
 use super::readback::{self, readback_tiles_to_fd};
+use super::phase::open;
+use super::reglock::RegGuard;
 use super::sync::readback_tile_to_fd;
 use super::{DEMOTED, POOL, READBACK_BYTES, REG, TileLease, TileState, fast, kw, publish_prot};
 
@@ -193,14 +195,19 @@ fn demote_entry(
             let (base, strikes) = super::fault::fault_cooldown();
             let now = crate::frame::current();
             let age = now.saturating_sub(born_frame);
-            let strikes = if super::hot::quarantine::fast_ban(age) { 0 } else { strikes };
-            let out = reg.demote_page_cooldown(key, now, base, strikes, false);
+            let fast_ban = super::hot::quarantine::fast_ban(age);
+            let out = if super::backoff::enabled() {
+                super::backoff::cpu_touch(reg, key, born_frame, now, fast_ban, (base, strikes))
+            } else {
+                reg.demote_page_cooldown(key, now, base, if fast_ban { 0 } else { strikes }, false)
+            };
             if out.is_some() {
                 // The CPU touched this page: a shadow screen (`vram_shadow/screen.rs`) counts it, not collateral cooling.
                 reg.mark_cpu_struck(key);
             }
             out
         },
+        DemotePolicy::MixedCooldown if super::backoff::enabled() => super::backoff::importer(reg, key, born_frame, crate::frame::current()),
         DemotePolicy::MixedCooldown => reg.demote_page_cooldown(key, crate::frame::current(), 30, u32::MAX, false),
         DemotePolicy::MixedHold(until) => reg.demote_page_hold(key, until),
         DemotePolicy::TextureCooldown(n) => reg.demote_page_cooldown(key, crate::frame::current(), super::texhyg::COOLDOWN_BASE, n, false),
@@ -351,7 +358,7 @@ fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch
     // Keep ownership, protections and the lease intact until every byte is
     // restored. A concurrent remap can change the alias set during the wait.
     let mut restored = false;
-    let (ranges, dropped_aliases) = loop {
+    let ranges = loop {
         let mut reg = REG.lock_for(super::remap_fast::Inflight::None);
         let Some(e) = reg.get(key) else { return true };
         if !Arc::ptr_eq(&tile, &e.tile) || tile.dead.load(SeqCst) {
@@ -379,27 +386,37 @@ fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch
             restored = true;
             continue;
         }
+        let mut ranges: SmallVec<[(u64, u64); 8]> = SmallVec::new();
+        if fast {
+            let mut aliases: SmallVec<[u64; 8]> = e.aliases.iter().copied().collect();
+            coalesce_aliases_small(&mut aliases, &mut ranges);
+        } else {
+            ranges.extend(e.aliases.iter().map(|&va| (va, GRANULE)));
+        }
+        // The syscall runs with `REG` free, the tile registered and dead until it is done (`vram_tiles_open.rs`).
+        let opening = if open::enabled() {
+            let Some(opening) = open::try_open(&ranges) else {
+                drop(reg);
+                open::wait_remaps(&ranges);
+                continue;
+            };
+            Some(opening)
+        } else {
+            None
+        };
         tile.dead.store(true, SeqCst);
-        let Some((_, mut aliases)) = demote_entry(&mut reg, key, born_frame, policy) else { return true };
+        reg = open_pages(opening.as_ref(), reg, &ranges);
+        let Some((_, aliases)) = demote_entry(&mut reg, key, born_frame, policy) else { return true };
+        debug_assert_eq!(aliases.len() as u64 * GRANULE, ranges.iter().map(|r| r.1).sum::<u64>(), "a view came or went while opening");
         let mark = unbind_mark();
         for &va in &aliases {
             victory_vulkan::sparse_window::demote_tile(va, GRANULE, tile.slot.memory, mark);
         }
-        let mut ranges: SmallVec<[(u64, u64); 8]> = SmallVec::new();
-        if fast {
-            coalesce_aliases_small(&mut aliases, &mut ranges);
-        } else {
-            ranges.reserve(aliases.len());
-            for &va in &aliases {
-                ranges.push((va, GRANULE));
-            }
-        }
-        unprotect(&ranges);
         publish_prot(&reg);
         crate::list::stamp_memo::note_import_retired();
-        break (ranges, aliases);
+        drop(reg);
+        break ranges;
     };
-    drop(dropped_aliases);
     drop(_gate);
     if fast {
         fast::bump_skip_epoch();
@@ -418,6 +435,19 @@ fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch
     }
     DEMOTED.fetch_add(1, Relaxed);
     true
+}
+
+/// Opens `ranges` for the CPU: with `REG` free under a booking, else under `reg` (`VICTORY_DEMOTE_OPEN_OUTSIDE=0`). The guard it
+/// answers is the scope that takes the tiles out of the registry.
+fn open_pages<'a>(opening: Option<&open::Opening>, reg: RegGuard<'a>, ranges: &[(u64, u64)]) -> RegGuard<'a> {
+    let Some(opening) = opening else {
+        unprotect(ranges);
+        return reg;
+    };
+    opening.run(reg, || unprotect(ranges), || {
+        reg_merge::count_scope();
+        REG.lock_for(super::remap_fast::Inflight::None)
+    })
 }
 
 /// The gate of `tile`; a wait for another thread's hold (an upload, a finish, a fault) is a `wait.tile_gate` span.
@@ -571,11 +601,8 @@ fn demote_group(
         }
     }
 
-    scratch.gone_idx.clear();
-    scratch.aliases_all.clear();
-    scratch.ranges.clear();
-    {
-        let mut reg = match held.take() {
+    let (gone, opening, reg) = loop {
+        let reg = match held.take() {
             Some(guard) => {
                 kw::DEMOTE_REG_MERGED.fetch_add(1, Relaxed);
                 guard
@@ -585,47 +612,43 @@ fn demote_group(
                 REG.lock_for(super::remap_fast::Inflight::None)
             }
         };
+        let gone = pick_live(&reg, &live, policy, fast, scratch);
+        if scratch.gone_idx.is_empty() || !open::enabled() {
+            break (gone, None, reg);
+        }
+        match open::try_open(&scratch.ranges) {
+            Some(opening) => break (gone, Some(opening), reg),
+            None => {
+                drop(reg);
+                open::wait_remaps(&scratch.ranges);
+            }
+        }
+    };
+    done += gone;
+    if scratch.gone_idx.is_empty() {
+        drop(reg);
+    } else {
+        for &i in &scratch.gone_idx {
+            live[i].1.dead.store(true, SeqCst);
+        }
+        // One pass over the group's pages with `REG` free, its tiles registered and dead until it is done (`vram_tiles_open.rs`).
+        let mut reg = open_pages(opening.as_ref(), reg, &scratch.ranges);
         let mark = unbind_mark();
-        let has_reads = !scratch.was_read.is_empty();
-        for (i, &(key, tile)) in live.iter().enumerate() {
-            let tile_was_read = has_reads && scratch.was_read[i];
-            if tile_was_read && !scratch.read_ok[i] {
-                continue; // readback failed: the tile stays in VRAM, not counted
-            }
-            let Some(e) = reg.get(key) else { done += 1; continue };
-            if !Arc::ptr_eq(tile, &e.tile) || tile.dead.load(SeqCst) {
-                done += 1;
-                continue;
-            }
-            let born_frame = e.tile.born_frame;
-            // A tile read back (or not) above may have become one that needs it while `REG` was free.
-            if !tile_was_read && must_readback(policy, tile, e) {
-                scratch.again.push(key);
-                continue;
-            }
-            tile.dead.store(true, SeqCst);
-            let Some((_, aliases)) = demote_entry(&mut reg, key, born_frame, policy) else { done += 1; continue };
+        scratch.gone_idx.retain(|&i| {
+            let (key, tile) = live[i];
+            // The gates are held, so nobody else can have taken it out; its lease is retired only by who did.
+            let Some((_, aliases)) = demote_entry(&mut reg, key, tile.born_frame, policy) else { return false };
             for &va in &aliases {
                 victory_vulkan::sparse_window::demote_tile(va, GRANULE, tile.slot.memory, mark);
             }
-            scratch.aliases_all.extend(aliases.iter().copied());
-            scratch.gone_idx.push(i);
-        }
-        if !scratch.gone_idx.is_empty() {
-            if fast {
-                fast::coalesce_page_ranges_into(&mut scratch.aliases_all, &mut scratch.ranges);
-            } else {
-                scratch.ranges.reserve(scratch.aliases_all.len());
-                for &va in &scratch.aliases_all {
-                    scratch.ranges.push((va, GRANULE));
-                }
-            }
-            unprotect(&scratch.ranges);
-            publish_prot(&reg);
-            crate::list::stamp_memo::note_import_retired();
-            scratch.retired.extend(scratch.ranges.iter().map(|&(va, l)| (va, va + l)));
-        }
+            true
+        });
+        publish_prot(&reg);
+        crate::list::stamp_memo::note_import_retired();
+        drop(reg);
+        scratch.retired.extend(scratch.ranges.iter().map(|&(va, l)| (va, va + l)));
     }
+    drop(opening);
     drop(_gates);
     if fast && !scratch.gone_idx.is_empty() {
         fast::bump_skip_epoch();
@@ -647,111 +670,47 @@ fn demote_group(
     done + gone_n
 }
 
-#[cfg(test)]
-mod ready_tests {
-    use super::*;
-    use std::cell::Cell;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    struct Fake {
-        pending: AtomicBool,
-    }
-
-    fn keys(n: u64) -> Vec<PageKey> {
-        (0..n).map(|i| (7, i)).collect()
-    }
-
-    fn fake(pending: bool) -> Arc<Fake> {
-        Arc::new(Fake { pending: AtomicBool::new(pending) })
-    }
-
-    #[test]
-    fn coalesce_aliases_small_sorts_dedups_and_merges_runs() {
-        let mut aliases = vec![
-            0x3000_0000 + 2 * GRANULE,
-            0x1000_0000,
-            0x3000_0000 + GRANULE,
-            0x1000_0000,
-            0x3000_0000,
-            0x5000_0000,
-        ];
-        let mut out = SmallVec::new();
-        coalesce_aliases_small(&mut aliases, &mut out);
-        assert_eq!(out.as_slice(), &[(0x1000_0000, GRANULE), (0x3000_0000, 3 * GRANULE), (0x5000_0000, GRANULE)]);
-        aliases.clear();
-        coalesce_aliases_small(&mut aliases, &mut out);
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn scratch_guard_reuses_capacity_and_is_reentrant() {
-        let mut outer = ScratchGuard::take();
-        outer.aliases_all.reserve(64);
-        let ptr = outer.aliases_all.as_ptr();
-        {
-            let mut inner = ScratchGuard::take();
-            inner.aliases_all.push(0x1000);
+/// Which of `live` this scope may demote, into `scratch.gone_idx` with their pages in `scratch.ranges` (coalesced over the group when
+/// `fast`), and `scratch.again` for the ones that need the GPU's bytes after all. Answers how many were gone already. Changes nothing in
+/// the registry: it runs again after a wait for a remap.
+fn pick_live(
+    reg: &super::reglock::Registry,
+    live: &[(PageKey, &Arc<TileState>)],
+    policy: DemotePolicy,
+    fast: bool,
+    scratch: &mut DemoteScratch,
+) -> usize {
+    scratch.gone_idx.clear();
+    scratch.aliases_all.clear();
+    scratch.ranges.clear();
+    scratch.again.clear();
+    let mut gone = 0;
+    let has_reads = !scratch.was_read.is_empty();
+    for (i, &(key, tile)) in live.iter().enumerate() {
+        let tile_was_read = has_reads && scratch.was_read[i];
+        if tile_was_read && !scratch.read_ok[i] {
+            continue; // readback failed: the tile stays in VRAM, not counted
         }
-        drop(outer);
-        let again = ScratchGuard::take();
-        assert_eq!(again.aliases_all.as_ptr(), ptr);
-    }
-
-    #[test]
-    fn one_lookup_answers_every_ready_key_and_none_goes_alone() {
-        let ks = keys(5);
-        let tiles: Vec<Option<Arc<Fake>>> = vec![Some(fake(false)), None, Some(fake(false)), Some(fake(false)), None];
-        let lookups = Cell::new(0);
-        let singles = Cell::new(0);
-        let out = ready_many(
-            &ks,
-            |_| {
-                lookups.set(lookups.get() + 1);
-                tiles.clone()
-            },
-            |t| t.pending.load(Ordering::Relaxed),
-            |_| {
-                singles.set(singles.get() + 1);
-                None
-            },
-        );
-        assert_eq!(lookups.get(), 1);
-        assert_eq!(singles.get(), 0, "a ready or gone key needs no second look");
-        let shape: Vec<bool> = out.iter().map(Option::is_some).collect();
-        assert_eq!(shape, [true, false, true, true, false]);
-        assert!(Arc::ptr_eq(out[0].as_ref().unwrap(), tiles[0].as_ref().unwrap()));
-    }
-
-    #[test]
-    fn a_pending_tile_is_looked_up_again_alone_as_the_per_key_path_does() {
-        let ks = keys(3);
-        let ready_later = fake(false);
-        let tiles = vec![Some(fake(false)), Some(fake(true)), Some(fake(true))];
-        let asked = std::cell::RefCell::new(Vec::new());
-        let out = ready_many(
-            &ks,
-            |_| tiles.clone(),
-            |t| t.pending.load(Ordering::Relaxed),
-            |k| {
-                asked.borrow_mut().push(k);
-                // Key 1 became ready, key 2 vanished while it was waited for.
-                (k == ks[1]).then(|| ready_later.clone())
-            },
-        );
-        assert_eq!(*asked.borrow(), vec![ks[1], ks[2]]);
-        assert!(Arc::ptr_eq(out[0].as_ref().unwrap(), tiles[0].as_ref().unwrap()));
-        assert!(Arc::ptr_eq(out[1].as_ref().unwrap(), &ready_later));
-        assert!(out[2].is_none());
-    }
-
-    #[test]
-    fn the_answer_has_one_entry_per_key_in_order() {
-        let ks = keys(64);
-        let tiles: Vec<Option<Arc<Fake>>> = ks.iter().map(|k| (k.1 % 3 != 0).then(|| fake(false))).collect();
-        let out = ready_many(&ks, |_| tiles.clone(), |t| t.pending.load(Ordering::Relaxed), |_| unreachable!());
-        assert_eq!(out.len(), ks.len());
-        for (a, b) in out.iter().zip(&tiles) {
-            assert_eq!(a.is_some(), b.is_some());
+        let Some(e) = reg.get(key).filter(|e| Arc::ptr_eq(tile, &e.tile) && !tile.dead.load(SeqCst)) else {
+            gone += 1;
+            continue;
+        };
+        // A tile read back (or not) above may have become one that needs it while `REG` was free.
+        if !tile_was_read && must_readback(policy, tile, e) {
+            scratch.again.push(key);
+            continue;
         }
+        scratch.aliases_all.extend(e.aliases.iter().copied());
+        scratch.gone_idx.push(i);
     }
+    if fast {
+        fast::coalesce_page_ranges_into(&mut scratch.aliases_all, &mut scratch.ranges);
+    } else {
+        scratch.ranges.extend(scratch.aliases_all.iter().map(|&va| (va, GRANULE)));
+    }
+    gone
 }
+
+#[cfg(test)]
+#[path = "vram_tiles_demote_tests.rs"]
+mod tests;

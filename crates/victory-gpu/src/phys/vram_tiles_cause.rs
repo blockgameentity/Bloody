@@ -16,6 +16,7 @@
 use std::sync::OnceLock;
 
 use victory_devmem::GRANULE;
+use victory_devmem::vram_tiles::{PageKey, TileRegistry};
 
 use super::REG;
 
@@ -144,8 +145,27 @@ pub(super) enum Cause {
     Other,
     /// Cooling pages only; the last one ends at this frame.
     Until(u64),
+    /// The same, and the CPU is behind none of them: they cool for another view's sake or an importer's (`vram_tiles_backoff.rs`).
+    Collateral(u64),
     /// At least one page is banned for good.
     Permanent,
+}
+
+/// `cause` and what keeps the uncovered page `key` off the tiles. `split`: tell collateral from the CPU (else all of it is `Until`).
+pub(super) fn fold<T>(cause: Cause, reg: &TileRegistry<T>, key: PageKey, now: u64, split: bool) -> Cause {
+    if reg.is_host(key) {
+        return Cause::Permanent;
+    }
+    let Some(until) = reg.cooldown_until(key).filter(|&u| now < u) else { return cause };
+    let collateral = split && !reg.is_struck_at(key, now);
+    match cause {
+        Cause::Permanent => cause,
+        Cause::Until(u) => Cause::Until(u.max(until)),
+        Cause::Collateral(u) if collateral => Cause::Collateral(u.max(until)),
+        Cause::Collateral(u) => Cause::Until(u.max(until)),
+        Cause::Other if collateral => Cause::Collateral(until),
+        Cause::Other => Cause::Until(until),
+    }
 }
 
 /// The cause of every uncovered page of `[start, start + len)` folded into one.
@@ -163,14 +183,9 @@ pub(super) fn of_view(start: u64, len: u64) -> Cause {
                 return Cause::Other;
             };
             let key = (run.backing, (run.offset + (va - run.va)) / GRANULE);
-            if reg.is_host(key) {
-                return Cause::Permanent;
-            }
-            if let Some(until) = reg.cooldown_until(key).filter(|&u| now < u) {
-                cause = match cause {
-                    Cause::Until(u) => Cause::Until(u.max(until)),
-                    _ => Cause::Until(until),
-                };
+            cause = fold(cause, &reg, key, now, super::backoff::enabled());
+            if cause == Cause::Permanent {
+                return cause;
             }
         }
         va += GRANULE;
@@ -182,7 +197,7 @@ pub(super) fn of_view(start: u64, len: u64) -> Cause {
 pub(super) fn hold_until(cause: Cause, now: u64) -> Option<u64> {
     match cause {
         Cause::Other => None,
-        Cause::Until(u) => Some(u),
+        Cause::Until(u) | Cause::Collateral(u) => Some(u),
         Cause::Permanent => Some(now.saturating_add(PERMANENT_HOLD_FRAMES)),
     }
 }
@@ -200,6 +215,32 @@ mod tests {
         // An unaligned view touches one granule more at each end.
         assert_eq!(cpu_census(base + 0x100, 8 * GRANULE), (9, 3, 0, 0));
         assert_eq!(cpu_census(base, 0), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn a_page_the_cpu_struck_is_told_from_one_that_cools_for_another() {
+        let mut reg: TileRegistry<u32> = TileRegistry::default();
+        let (struck, held, banned, free) = ((1, 0), (1, 1), (1, 2), (1, 3));
+        for (k, va) in [(struck, 0x10_0000), (held, 0x20_0000), (banned, 0x30_0000)] {
+            reg.insert_tile(k, 0, &[va], false);
+        }
+        reg.demote_page_cooldown(struck, 10, 30, 3, false);
+        reg.mark_cpu_struck(struck); // as `demote_entry` does after a CPU touch
+        reg.demote_page_hold(held, 500);
+        reg.demote_page_cooldown(banned, 10, 30, 0, false);
+        let of = |keys: &[PageKey], now, split| keys.iter().fold(Cause::Other, |c, &k| fold(c, &reg, k, now, split));
+        assert_eq!(of(&[held], 20, true), Cause::Collateral(500));
+        assert_eq!(of(&[struck], 20, true), Cause::Until(40));
+        // One page of the CPU's makes the view the CPU's, in either order, and the longest hold counts.
+        assert_eq!(of(&[held, struck], 20, true), Cause::Until(500));
+        assert_eq!(of(&[struck, held], 20, true), Cause::Until(500));
+        // The strike is over, the page is held on for a view: nobody writes it now.
+        assert_eq!(of(&[struck, held], 60, true), Cause::Collateral(500));
+        assert_eq!(of(&[held, banned], 20, true), Cause::Permanent);
+        assert_eq!(of(&[free], 20, true), Cause::Other);
+        // Without the split everything that cools is `Until`, as before.
+        assert_eq!(of(&[held], 20, false), Cause::Until(500));
+        assert_eq!(hold_until(Cause::Collateral(500), 20), Some(500));
     }
 
     #[test]

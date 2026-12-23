@@ -15,6 +15,11 @@
 //! a hold until then (`MixedHold`, no strike) and its other pages get the same cooldown, **all expiring together**: a cause page that cooled
 //! shorter than the rest would be promoted alone and make the view mixed again. Every promotion path already refuses a cooling page.
 //!
+//! **Since 2026-12-23 that is the rule of `VICTORY_COOLING_BACKOFF=0` only.** By default `vram_tiles_backoff.rs` plans the hold: a first one is
+//! 60 frames, only a relapse doubles it, and a view that is mixed for another view's sake waits for that one and is not remembered. In
+//! w237 these holds were most of the 235 MB a frame of `cooling` reads: 910 views held 600 frames or more, 153 of them ever mixed again.
+//! `VICTORY_MIXED_QUARANTINE_FRAMES` / `_MAX_FRAMES` set the first hold and the cap of either rule.
+//!
 //! **What does not change.** What the GPU reads: a quarantined page is a host page, which is what the demotion made it. The view is the unit:
 //! pages of a view never demoted by the fallback are never held (a test proves a never-mixed view loses no promotion). Memory is bounded: a
 //! direct-mapped table of [`SLOTS`] views here, at most `VICTORY_MIXED_QUARANTINE_PAGES` (32768) pages in the registry (a page over the cap is
@@ -27,11 +32,13 @@ use parking_lot::Mutex;
 use victory_devmem::GRANULE;
 use victory_devmem::vram_tiles::PageKey;
 
+use super::backoff::{self, Episode};
+use super::cause::Cause;
 use super::reglock::Registry;
 
 /// Views remembered (direct-mapped by hash: a collision forgets the older view).
 pub(super) const SLOTS: usize = 1024;
-const GRID_FRAMES: u64 = 64;
+use super::backoff::GRID_FRAMES;
 /// The most a hold doubles: `base << 4`.
 const MAX_SHIFT: u32 = 4;
 
@@ -53,9 +60,13 @@ pub(super) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_MIXED_QUARANTINE").map_or(true, |v| v.trim() != "0"))
 }
 
+/// The first hold with the backoff, and the first hold of a view that can never be whole (and of every view without it).
+const FIRST_HOLD: u64 = 60;
+const LONG_HOLD: u64 = 600;
+
 fn base_frames() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
-    *N.get_or_init(|| env_u64("VICTORY_MIXED_QUARANTINE_FRAMES", 600))
+    *N.get_or_init(|| env_u64("VICTORY_MIXED_QUARANTINE_FRAMES", if backoff::enabled() { FIRST_HOLD } else { LONG_HOLD }))
 }
 
 fn max_frames() -> u64 {
@@ -98,6 +109,17 @@ pub(super) fn plan(prev: Option<Seen>, now: u64, base: u64, max: u64) -> (u64, u
     (now.saturating_add(hold).checked_next_multiple_of(GRID_FRAMES).unwrap_or(u64::MAX), repeats)
 }
 
+/// [`plan`] with the backoff: the view's entry after a fallback at `now`. `permanent`: a page of it is banned, so it will be mixed
+/// again whenever its other pages are tiles; it starts at [`LONG_HOLD`].
+pub(super) fn plan_backoff(prev: Option<Seen>, now: u64, base: u64, max: u64, permanent: bool) -> (u64, u64, u32) {
+    let prev = prev.map(|p| Episode { last: p.last, until: p.until, repeats: p.repeats });
+    if prev.is_some_and(|p| p.repeats != 0) && backoff::next(prev, now, base, max).repeats == 0 {
+        backoff::VIEW_RESETS.fetch_add(1, Relaxed);
+    }
+    let e = backoff::next(prev, now, if permanent { base.max(LONG_HOLD) } else { base }, max);
+    (e.last, e.until, e.repeats)
+}
+
 /// `VICTORY_MIXED_QUARANTINE_REPEAT_ONLY=1` (default off): a view's first fallback is only remembered; its pages are held from the
 /// second on. 149 of w232's 607 fallbacks repeated a view, and every first hold lasts `base` frames whether the view comes back or not.
 fn repeat_only() -> bool {
@@ -106,16 +128,24 @@ fn repeat_only() -> bool {
 }
 
 /// Books a fallback of the view `hash` at `now` in its slot: the view's previous entry and, unless the view is only to be
-/// remembered (`repeat_only` and not seen), the frame its quarantine ends.
-fn book(slot: &mut Seen, hash: u64, now: u64, base: u64, max: u64, cause_hold: Option<u64>, repeat_only: bool) -> (Option<Seen>, Option<u64>) {
+/// remembered (`repeat_only` and not seen), the frame its quarantine ends. `cause`: with the backoff, else `None`.
+fn book(
+    slot: &mut Seen, hash: u64, now: u64, (base, max): (u64, u64), cause_hold: Option<u64>, repeat_only: bool, cause: Option<Cause>,
+) -> (Option<Seen>, Option<u64>) {
     let prev = (slot.hash == hash).then_some(*slot);
     if repeat_only && prev.is_none() {
         *slot = Seen { hash, last: now, repeats: 0, until: 0 };
         return (None, None);
     }
-    let (until, repeats) = plan(prev, now, base, max);
+    let (last, until, repeats) = match cause {
+        Some(cause) => plan_backoff(prev, now, base, max, cause == Cause::Permanent),
+        None => {
+            let (until, repeats) = plan(prev, now, base, max);
+            (now, until, repeats)
+        }
+    };
     let until = until.max(cause_hold.unwrap_or(0));
-    *slot = Seen { hash, last: now, repeats, until };
+    *slot = Seen { hash, last, repeats, until };
     (prev, Some(until))
 }
 
@@ -138,21 +168,34 @@ pub(super) fn keys_of(start: u64, len: u64, key_of: impl Fn(u64) -> Option<PageK
 
 /// The fallback demotion of `[start, start + len)` at `now`, whose tiles would otherwise hold until `cause_hold`: records the view and
 /// returns its quarantine (`None`: off, a view too big for the book, or a first fallback under `REPEAT_ONLY`).
-pub(super) fn admit(start: u64, len: u64, cause_hold: Option<u64>, now: u64) -> Option<Quarantine> {
+pub(super) fn admit(start: u64, len: u64, cause: Cause, cause_hold: Option<u64>, now: u64) -> Option<Quarantine> {
     if !enabled() || !super::fast::fast_enabled() || len == 0 || len / GRANULE + 2 > max_pages() as u64 {
         if enabled() && super::fast::fast_enabled() && len != 0 {
             TOO_LARGE.fetch_add(1, Relaxed);
         }
         return None;
     }
-    let hash = view_hash(start, len);
-    let (prev, until) = book(&mut TABLE.lock()[slot_of(hash)], hash, now, base_frames(), max_frames(), cause_hold, repeat_only());
-    let until = until?;
-    VIEWS.fetch_add(1, Relaxed);
-    if let Some(p) = prev {
-        let cell = if p.until > now { &RELAPSE_ACTIVE } else { &RELAPSE_EXPIRED };
-        cell.fetch_add(1, Relaxed);
-    }
+    let until = match cause {
+        // Mixed only while a page cools for somebody else: it waits for that page, all its pages together, and is not a view that
+        // relapses. A hold of its own would make the next view over its pages mixed, and that one the next.
+        Cause::Collateral(until) if backoff::enabled() => {
+            backoff::COLLATERAL_VIEWS.fetch_add(1, Relaxed);
+            until
+        }
+        _ => {
+            let hash = view_hash(start, len);
+            let split = backoff::enabled().then_some(cause);
+            let (prev, until) =
+                book(&mut TABLE.lock()[slot_of(hash)], hash, now, (base_frames(), max_frames()), cause_hold, repeat_only(), split);
+            let until = until?;
+            VIEWS.fetch_add(1, Relaxed);
+            if let Some(p) = prev {
+                let cell = if p.until > now { &RELAPSE_ACTIVE } else { &RELAPSE_EXPIRED };
+                cell.fetch_add(1, Relaxed);
+            }
+            until
+        }
+    };
     let keys = keys_of(start, len, |va| {
         let run = super::super::run_at(va).filter(|r| r.fd >= 0 && r.va <= va && r.va + r.len >= va + GRANULE)?;
         Some((run.backing, (run.offset + (va - run.va)) / GRANULE))

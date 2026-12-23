@@ -20,14 +20,22 @@
 //! `3 x frames` instead of 210 frames, unless the page is banned at once (below). The holds are applied on the promoter thread, off the title's fault path:
 //! the fault only queues the window.
 //!
+//! **A first quarantine is short (2026-12-23, `VICTORY_COOLING_BACKOFF`).** 1200 frames are 80 s at 15 fps, most of a run, for a window in
+//! which the CPU may have touched one page once. Unless `..._QUARANTINE_FRAMES` is set (then every quarantine lasts exactly that), a window's
+//! first one lasts [`FIRST_FRAMES`] and doubles up to 1200 only while the window relapses (`vram_tiles_backoff.rs`: `next`).
+//!
 //! **Fast ban.** A tile the CPU faults on within `VICTORY_VRAM_PROMOTE_FAST_BAN_FRAMES` (8) frames of its making is
 //! a page the title writes as it goes: `FaultCooldown` bans it at that first fault (zero strikes allowed) instead of
-//! after the fourth. The title's thread stalls for the fault service once per such page, not four times.
+//! after the fourth. The title's thread stalls for the fault service once per such page, not four times. With
+//! `VICTORY_COOLING_BACKOFF` (default) the first such fault is a probation and the second the ban: an initialisation that was
+//! still running when the page became a tile looks the same once, a ring does it again (`fast_banned` counts both faults).
 //!
 //! **Without hot-first (2026-12-20).** The fast ban alone no longer needs `VICTORY_VRAM_PROMOTE_HOT=1`: `VICTORY_VRAM_FAULT_FAST_BAN`
 //! (default on, `=0` = only with HOT, the old rule) bans a page the CPU faults within the fast-ban age whatever chose its tile.
 //! The quarantine stays HOT-only.
 
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 
 use parking_lot::Mutex;
@@ -35,12 +43,15 @@ use victory_devmem::GRANULE;
 use victory_devmem::vram_tiles::PageKey;
 
 use super::super::REG;
+use super::super::backoff::{self, Episode, GRID_FRAMES};
 use super::super::demote::DemotePolicy;
 
 /// Windows queued at most between two drains; past it a fault is only counted.
 const QUEUE_MAX: usize = 4096;
-/// Hold ends are rounded up to this many frames so that many holds expire together (one skip-epoch bump).
-const GRID_FRAMES: u64 = 64;
+/// A window's first quarantine when `VICTORY_VRAM_PROMOTE_QUARANTINE_FRAMES` does not say.
+const FIRST_FRAMES: u64 = 120;
+/// Windows remembered; a full book starts over (every window is then new: a short quarantine, never a longer one).
+const WINDOWS_MAX: usize = 16_384;
 
 static NOTED: AtomicU64 = AtomicU64::new(0);
 static OVERFLOW: AtomicU64 = AtomicU64::new(0);
@@ -88,6 +99,15 @@ pub(super) fn window_bytes() -> u64 {
         0 => init_window_bytes(&N),
         v => v,
     }
+}
+
+/// How long a window's first quarantine lasts: all of [`frames`] when the variable names it or the backoff is off.
+fn first_frames() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        let fixed = !backoff::enabled() || std::env::var_os("VICTORY_VRAM_PROMOTE_QUARANTINE_FRAMES").is_some();
+        if fixed { frames() } else { FIRST_FRAMES.min(frames()) }
+    })
 }
 
 #[inline]
@@ -184,6 +204,25 @@ pub(super) fn keys_of(windows: &[u64], window: u64, key_of: impl Fn(u64) -> Opti
     keys
 }
 
+/// The windows of one drain by the frame their quarantine ends (`first == max`: a fixed length, nothing to remember).
+pub(super) fn plan(book: &mut BTreeMap<u64, Episode>, windows: &[u64], now: u64, first: u64, max: u64) -> BTreeMap<u64, Vec<u64>> {
+    let mut ends: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    if first >= max {
+        ends.insert(until(now, max), windows.to_vec());
+        return ends;
+    }
+    if book.len() + windows.len() > WINDOWS_MAX {
+        book.clear();
+    }
+    for &w in windows {
+        let e = backoff::next(book.get(&w).copied(), now, first, max);
+        book.insert(w, e);
+        ends.entry(e.until).or_default().push(w);
+    }
+    ends
+}
+
+static BOOK: Mutex<BTreeMap<u64, Episode>> = Mutex::new(BTreeMap::new());
 static QUEUE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 /// A tile was demoted by `policy`; `aliases` are its granule addresses. Called with the registry locked: only queues.
@@ -212,11 +251,17 @@ pub(crate) fn apply() {
         return;
     }
     let window = window_bytes();
-    let keys = keys_of(&windows, window, |va| {
-        let run = super::super::super::run_at(va).filter(|r| r.fd >= 0 && r.va + r.len >= va + GRANULE)?;
-        Some((run.backing, (run.offset + (va - run.va)) / GRANULE))
-    });
-    let held = REG.lock().hold_pages(&keys, until(crate::frame::current(), frames()));
+    let ends = plan(&mut BOOK.lock(), &windows, crate::frame::current(), first_frames(), frames());
+    let held: usize = ends
+        .into_iter()
+        .map(|(end, windows)| {
+            let keys = keys_of(&windows, window, |va| {
+                let run = super::super::super::run_at(va).filter(|r| r.fd >= 0 && r.va + r.len >= va + GRANULE)?;
+                Some((run.backing, (run.offset + (va - run.va)) / GRANULE))
+            });
+            REG.lock().hold_pages(&keys, end)
+        })
+        .sum();
     WINDOWS.fetch_add(windows.len() as u64, Relaxed);
     HELD.fetch_add(held as u64, Relaxed);
 }

@@ -3,7 +3,7 @@ use victory_devmem::vram_tiles::TileRegistry;
 
 const P: u64 = GRANULE;
 const BASE: u64 = 1200;
-/// The shipped default (`VICTORY_MIXED_QUARANTINE_FRAMES`), used by the model.
+/// The first hold without the backoff (`VICTORY_COOLING_BACKOFF=0`), used by the model.
 const DEFAULT_BASE: u64 = 600;
 const MAX: u64 = 19_200;
 
@@ -84,8 +84,21 @@ fn a_refusal_the_quarantine_explains_is_counted_once_and_a_plain_cooldown_is_not
     assert_eq!(WITHHELD.load(Relaxed), before);
 }
 
+/// Which rule holds a mixed view's pages in the model.
+#[derive(Clone, Copy, PartialEq)]
+enum Rule {
+    /// The cause's own hold only.
+    Off,
+    /// `plan`: 600 frames at once.
+    Fixed,
+    /// `plan_backoff`, and the seam's strikes under `backoff::cpu_touch`.
+    Backoff,
+}
+
 /// What one run of the model saw.
 struct Out {
+    /// Frames times pages of V that were neither tiles nor the seam: what the GPU reads over PCIe for no CPU's sake.
+    cooled: u64,
     fallbacks: u64,
     promoted: u64,
     withheld: u64,
@@ -102,12 +115,13 @@ fn va(k: PageKey) -> u64 {
 /// `note_withheld` does in `mixedq::cooling`), the CPU's write (a fault demotes the seam tile with the real cooldown: 30 frames, 3 strikes, then a ban), then
 /// `keep_whole`'s check of V: tiles and a blocked page = mixed = the fallback, which demotes V's tiles with a hold (the cause's: the seam's
 /// cooldown, or 240 frames for a banned seam; with the quarantine also `plan`'s) and quarantines V's pages.
-fn model(quarantine: bool, frames: u64, write_period: u64) -> Out {
+fn model(rule: Rule, frames: u64, write_period: u64) -> Out {
     let mut reg: TileRegistry<u32> = TileRegistry::default();
     let v: Vec<PageKey> = (0..8).map(|p| (1, p)).collect();
     let u: Vec<PageKey> = (0..8).map(|p| (2, p)).collect();
     let seam = (1, 7);
-    let (mut fallbacks, mut promoted, mut withheld, mut peak) = (0, 0, 0, 0);
+    let (mut fallbacks, mut promoted, mut withheld, mut peak, mut cooled) = (0, 0, 0, 0, 0);
+    let mut seam_born = 0;
     let mut last: Option<Seen> = None;
     for now in 1..=frames {
         reg.sweep_quarantine(now);
@@ -122,11 +136,19 @@ fn model(quarantine: bool, frames: u64, write_period: u64) -> Out {
             }
             reg.insert_tile(k, 0, &[va(k)], false);
             promoted += 1;
+            if k == seam {
+                seam_born = now;
+            }
         }
         if now % write_period == 0 && reg.get(seam).is_some() {
-            reg.demote_page_cooldown(seam, now, 30, 3, false);
+            if rule == Rule::Backoff {
+                backoff::cpu_touch(&mut reg, seam, seam_born, now, now - seam_born < 8, (30, 3));
+            } else {
+                reg.demote_page_cooldown(seam, now, 30, 3, false);
+            }
         }
         let live: Vec<PageKey> = v.iter().copied().filter(|&k| reg.get(k).is_some()).collect();
+        cooled += v.iter().filter(|&&k| k != seam && reg.get(k).is_none()).count() as u64;
         if live.is_empty() || !v.iter().any(|&k| reg.is_host_or_cooling(k, now)) {
             continue;
         }
@@ -137,11 +159,16 @@ fn model(quarantine: bool, frames: u64, write_period: u64) -> Out {
             v.iter().filter(|&&k| reg.get(k).is_none()).filter_map(|&k| reg.cooldown_until(k)).filter(|&u| u > now).max()
         };
         let mut until = cause;
-        if quarantine {
-            let (end, repeats) = plan(last, now, DEFAULT_BASE, MAX);
+        if rule != Rule::Off {
+            let (began, end, repeats) = if rule == Rule::Backoff {
+                plan_backoff(last, now, FIRST_HOLD, MAX, v.iter().any(|&k| reg.is_host(k)))
+            } else {
+                let (end, repeats) = plan(last, now, DEFAULT_BASE, MAX);
+                (now, end, repeats)
+            };
             let end = end.max(cause.unwrap_or(0));
             reg.quarantine_pages(&v, end, cause.unwrap_or(now), now, 64);
-            last = Some(Seen { hash: 1, last: now, repeats, until: end });
+            last = Some(Seen { hash: 1, last: began, repeats, until: end });
             until = Some(end);
         }
         for k in live {
@@ -151,12 +178,12 @@ fn model(quarantine: bool, frames: u64, write_period: u64) -> Out {
         }
         peak = peak.max(reg.quarantine_len());
     }
-    Out { fallbacks, promoted, withheld, peak_quarantined: peak, reg }
+    Out { cooled, fallbacks, promoted, withheld, peak_quarantined: peak, reg }
 }
 
 #[test]
 fn the_quarantine_cuts_the_fallbacks_of_a_view_whose_seam_the_cpu_keeps_writing() {
-    let (off, on) = (model(false, 30_000, 900), model(true, 30_000, 900));
+    let (off, on) = (model(Rule::Off, 30_000, 900), model(Rule::Fixed, 30_000, 900));
     eprintln!(
         "model, 30k frames, a seam write every 900: fallbacks {} -> {}, promoted {} -> {}, withheld {} -> {}",
         off.fallbacks, on.fallbacks, off.promoted, on.promoted, off.withheld, on.withheld
@@ -171,12 +198,12 @@ fn the_quarantine_cuts_the_fallbacks_of_a_view_whose_seam_the_cpu_keeps_writing(
 #[test]
 fn a_view_that_was_never_mixed_loses_no_promotion() {
     // No CPU write: nothing is ever mixed, so nothing is quarantined and every page of both views is promoted exactly once.
-    let o = model(true, 5000, u64::MAX);
+    let o = model(Rule::Fixed, 5000, u64::MAX);
     assert_eq!((o.fallbacks, o.peak_quarantined, o.withheld), (0, 0, 0));
     assert_eq!(o.promoted, 16);
     assert_eq!(o.reg.quarantine_len(), 0);
     // With the writer, only V's pages are ever in the book: U, which shares no page with V, is promoted once and never held.
-    let w = model(true, 30_000, 900);
+    let w = model(Rule::Fixed, 30_000, 900);
     assert!((0..8).all(|p| !w.reg.is_quarantined((2, p), 29_999) && w.reg.get((2, p)).is_some()), "U stays whole and tiled");
     assert!(w.peak_quarantined <= 8, "bounded by the view: {}", w.peak_quarantined);
 }
@@ -209,7 +236,7 @@ fn a_quarantine_ends_on_time_and_the_pages_are_promoted_again() {
 #[test]
 fn the_quarantine_never_makes_the_fallbacks_of_a_view_more_and_covers_every_period() {
     for period in [100u64, 300, 900, 3000, 10_300] {
-        let (off, on) = (model(false, 60_000, period), model(true, 60_000, period));
+        let (off, on) = (model(Rule::Off, 60_000, period), model(Rule::Fixed, 60_000, period));
         eprintln!("model, 60k frames, a seam write every {period}: fallbacks {} -> {}, promoted {} -> {}, withheld {}", off.fallbacks, on.fallbacks, off.promoted, on.promoted, on.withheld);
         assert!(on.fallbacks <= off.fallbacks && on.promoted <= off.promoted, "period {period}");
     }
@@ -218,14 +245,106 @@ fn the_quarantine_never_makes_the_fallbacks_of_a_view_more_and_covers_every_peri
 #[test]
 fn repeat_only_remembers_the_first_fallback_and_holds_from_the_second() {
     let mut slot = Seen { hash: 0, last: 0, repeats: 0, until: 0 };
-    assert_eq!(book(&mut slot, 7, 100, 600, 19_200, None, true), (None, None));
+    assert_eq!(book(&mut slot, 7, 100, (600, 19_200), None, true, None), (None, None));
     assert_eq!((slot.hash, slot.last, slot.until), (7, 100, 0), "remembered, nothing held");
-    let (prev, until) = book(&mut slot, 7, 400, 600, 19_200, None, true);
+    let (prev, until) = book(&mut slot, 7, 400, (600, 19_200), None, true, None);
     assert_eq!(prev.map(|p| p.last), Some(100));
     assert!(until.is_some_and(|u| u >= 400 + 1200), "a repeat is held, doubled: {until:?}");
     // Another view in the slot is a first sighting again (a collision forgets: the old behaviour for it, never a longer hold).
-    assert_eq!(book(&mut slot, 9, 500, 600, 19_200, None, true), (None, None));
+    assert_eq!(book(&mut slot, 9, 500, (600, 19_200), None, true, None), (None, None));
     // Without the switch the first fallback is held, as before, and never shorter than its cause.
-    let (prev, until) = book(&mut slot, 11, 100, 600, 19_200, Some(5000), false);
+    let (prev, until) = book(&mut slot, 11, 100, (600, 19_200), Some(5000), false, None);
     assert_eq!((prev, until), (None, Some(5000)));
+}
+
+#[test]
+fn the_backoff_holds_a_view_for_less_and_makes_it_mixed_no_more_often_than_no_quarantine() {
+    for period in [100u64, 300, 900, 3000, 10_300] {
+        let [off, fixed, new] = [Rule::Off, Rule::Fixed, Rule::Backoff].map(|r| model(r, 60_000, period));
+        eprintln!(
+            "model, 60k frames, a seam write every {period} (off / fixed / backoff): fallbacks {} / {} / {}, promoted {} / {} / {}, \
+             cooled page-frames {} / {} / {}",
+            off.fallbacks, fixed.fallbacks, new.fallbacks, off.promoted, fixed.promoted, new.promoted, off.cooled, fixed.cooled, new.cooled
+        );
+        assert!(new.fallbacks <= off.fallbacks && new.promoted <= off.promoted, "period {period}: no thrash");
+        // A seam written this often is banned either way, and the view then relapses to the cap either way.
+        let slack = if period <= 300 { fixed.cooled / 10 } else { 0 };
+        assert!(new.cooled <= fixed.cooled + slack, "period {period}: {} against {}", new.cooled, fixed.cooled);
+    }
+}
+
+#[test]
+fn one_write_costs_a_view_one_short_hold() {
+    let (fixed, new) = (model(Rule::Fixed, 5000, 4000), model(Rule::Backoff, 5000, 4000));
+    assert_eq!((fixed.fallbacks, new.fallbacks), (1, 1));
+    assert!(fixed.cooled >= 7 * 600, "{}", fixed.cooled);
+    assert!(new.cooled <= 7 * (FIRST_HOLD + GRID_FRAMES), "{}", new.cooled);
+}
+
+/// Views that overlap in one page each (0..2, 1..3, 2..4, ...): the first is made mixed by a CPU write, the others by the page they
+/// share with the one before. Returns the frame every page is free again.
+fn chain(split: bool) -> u64 {
+    const N: u64 = 12;
+    let mut reg: TileRegistry<u32> = TileRegistry::default();
+    for p in 0..=N {
+        reg.insert_tile((5, p), 0, &[va((5, p))], false);
+    }
+    reg.demote_page_cooldown((5, 0), 1000, 30, 3, false);
+    reg.mark_cpu_struck((5, 0));
+    // Each view is bound 20 frames after the one before it.
+    for i in 0..N {
+        let now = 1000 + i * 20;
+        let keys = [(5, i), (5, i + 1)];
+        let missing = keys.iter().copied().filter(|&k| reg.get(k).is_none());
+        let cause = missing.fold(Cause::Other, |c, k| super::super::cause::fold(c, &reg, k, now, split));
+        let hold = match cause {
+            Cause::Other => continue,
+            Cause::Collateral(u) => u,
+            _ if split => plan_backoff(None, now, FIRST_HOLD, MAX, false).1,
+            _ => plan(None, now, DEFAULT_BASE, MAX).0,
+        };
+        for k in keys {
+            if reg.get(k).is_some() {
+                reg.demote_page_hold(k, hold);
+            }
+        }
+    }
+    (0..=N).filter_map(|p| reg.cooldown_until((5, p))).max().unwrap()
+}
+
+#[test]
+fn a_chain_of_overlapping_views_ends_with_the_view_the_cpu_wrote() {
+    let (old, new) = (chain(false), chain(true));
+    eprintln!("chain of 12 views, a write at 1000: all pages free at {old} -> {new}");
+    assert!(old >= 1000 + 11 * 20 + 600, "each link began 600 frames of its own: {old}");
+    assert!(new <= 1000 + FIRST_HOLD + GRID_FRAMES, "all of them end with the first: {new}");
+}
+
+#[test]
+fn a_banned_page_starts_long_and_a_fallback_inside_a_hold_is_not_a_relapse() {
+    let (last, until, repeats) = plan_backoff(None, 100, FIRST_HOLD, MAX, true);
+    assert_eq!((last, repeats), (100, 0));
+    assert!(until >= 100 + LONG_HOLD);
+    // Mixed again while it is still held: the same episode, nothing doubled.
+    assert_eq!(plan_backoff(Some(seen(last, repeats, until)), 300, FIRST_HOLD, MAX, false), (last, until, repeats));
+    // The cause's hold is never cut short, and the book keeps the beginning of the episode.
+    let mut slot = Seen { hash: 0, last: 0, repeats: 0, until: 0 };
+    let cpu = Some(Cause::Until(900));
+    assert_eq!(book(&mut slot, 3, 100, (FIRST_HOLD, MAX), Some(900), false, cpu).1, Some(900));
+    assert_eq!(book(&mut slot, 3, 200, (FIRST_HOLD, MAX), Some(230), false, cpu).1, Some(900));
+    assert_eq!((slot.last, slot.repeats), (100, 0));
+}
+
+#[test]
+fn a_collateral_view_waits_for_its_cause_and_leaves_no_history() {
+    if !enabled() || !backoff::enabled() || !super::super::fast::fast_enabled() {
+        return;
+    }
+    let (start, len) = (0x7cd0_0000_0000u64, 3 * P);
+    let slot = slot_of(view_hash(start, len));
+    let q = admit(start, len, Cause::Collateral(777), Some(777), 700).expect("held");
+    assert_eq!((q.until, q.base), (777, 777));
+    assert_ne!(TABLE.lock()[slot].hash, view_hash(start, len), "not booked");
+    admit(start, len, Cause::Until(730), Some(730), 700).expect("held");
+    assert_eq!(TABLE.lock()[slot].hash, view_hash(start, len), "the CPU's is");
 }

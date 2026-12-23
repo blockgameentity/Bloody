@@ -22,7 +22,10 @@ pub(crate) fn rearm() {
     }
     let Some(mut reg) = REG.try_lock() else { return };
     EXPOSED.store(false, Release);
-    let exposed = |tile: &Arc<TileState>| tile.snapshot_started.load(SeqCst) && tile.gpu_writable.load(SeqCst);
+    // A dead tile is being opened by its demotion with `REG` free (`vram_tiles_open.rs`): trapping it again would close it for good.
+    let exposed = |tile: &Arc<TileState>| {
+        tile.snapshot_started.load(SeqCst) && tile.gpu_writable.load(SeqCst) && !tile.dead.load(SeqCst)
+    };
     let batched = readback::batching();
     let change = if batched {
         rearm_exposed(&mut reg, exposed, vram_host::rearm, vram_host::reprotect_read)

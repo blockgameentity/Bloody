@@ -170,3 +170,35 @@ fn the_fast_ban_needs_no_hot_first_promotion() {
     assert!(!fast_ban(fast_ban_frames()) && !fast_ban(5000), "a page written once in a while keeps its strikes");
     assert_eq!(FAST_BANNED.load(Relaxed), before + 2);
 }
+
+#[test]
+fn a_fixed_length_holds_every_window_alike_and_remembers_none() {
+    let mut book = BTreeMap::new();
+    assert_eq!(plan(&mut book, &[WIN, 3 * WIN], 100, 1200, 1200), BTreeMap::from([(1344, vec![WIN, 3 * WIN])]));
+    assert!(book.is_empty());
+}
+
+#[test]
+fn a_window_starts_short_and_only_one_that_relapses_reaches_the_full_length() {
+    let mut book = BTreeMap::new();
+    let first = plan(&mut book, &[WIN, 3 * WIN], 100, FIRST_FRAMES, 1200);
+    assert_eq!(first, BTreeMap::from([(until(100, FIRST_FRAMES), vec![WIN, 3 * WIN])]));
+    // WIN faults again as soon as it is free, over and over; the other window never does.
+    let mut now = until(100, FIRST_FRAMES);
+    for _ in 0..6 {
+        now = *plan(&mut book, &[WIN], now + 1, FIRST_FRAMES, 1200).first_key_value().unwrap().0;
+    }
+    let ends = plan(&mut book, &[WIN, 3 * WIN], now + 1, FIRST_FRAMES, 1200);
+    let end_of = |w| *ends.iter().find(|(_, ws)| ws.contains(&w)).unwrap().0;
+    assert_eq!(end_of(WIN), until(now + 1, 1200), "the old length");
+    assert_eq!(end_of(3 * WIN), until(now + 1, FIRST_FRAMES), "well for long: a first quarantine again");
+}
+
+#[test]
+fn a_full_book_forgets_and_never_holds_longer() {
+    let mut book: BTreeMap<u64, Episode> =
+        (0..WINDOWS_MAX as u64).map(|w| (w * WIN, Episode { last: 0, until: 50, repeats: 9 })).collect();
+    let ends = plan(&mut book, &[WIN], 100, FIRST_FRAMES, 1200);
+    assert_eq!(ends.keys().copied().collect::<Vec<_>>(), vec![until(100, FIRST_FRAMES)]);
+    assert_eq!(book.len(), 1);
+}

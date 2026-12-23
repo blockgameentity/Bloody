@@ -369,7 +369,10 @@ pub struct TileRegistry<T> {
     host_bound: BTreeMap<u64, PageKey>,
     host_cooldowns: BTreeMap<PageKey, (u64, u32)>,
     /// Pages a CPU touch demoted, not collateral of a mixed view (`vram_tiles_light.rs`: `is_cpu_hostile`).
-    cpu_struck: BTreeSet<PageKey>,
+    /// The value is the frame the cooldown of that touch ends (`vram_tiles_backoff.rs`: `is_struck_at`).
+    cpu_struck: BTreeMap<PageKey, u64>,
+    /// Demotions no CPU write caused, `(cooldown end, strikes)` (`vram_tiles_backoff.rs`: `demote_page_soft`).
+    soft_strikes: BTreeMap<PageKey, (u64, u32)>,
     view_rejected: BTreeSet<PageKey>,
     seam_keys: BTreeSet<PageKey>, // seam pages: never cooling or banned (`vram_tiles_light.rs`)
     quarantine: quarantine::Book, // mixed-view quarantine records (`vram_tiles_quarantine.rs`)
@@ -394,7 +397,7 @@ impl<T> Default for TileRegistry<T> {
         Self {
             tiles: BTreeMap::new(), va_to_page: BTreeMap::new(), pn_vas: BTreeSet::new(),
             pending_vas: BTreeSet::new(), host_pages: BTreeSet::new(), host_bound: BTreeMap::new(),
-            host_cooldowns: BTreeMap::new(), cpu_struck: BTreeSet::new(), view_rejected: BTreeSet::new(), seam_keys: BTreeSet::new(), quarantine: quarantine::Book::new(),
+            host_cooldowns: BTreeMap::new(), cpu_struck: BTreeMap::new(), soft_strikes: BTreeMap::new(), view_rejected: BTreeSet::new(), seam_keys: BTreeSet::new(), quarantine: quarantine::Book::new(),
             next_cooldown_frame: u64::MAX, exposed: BTreeSet::new(),
             pn_log: std::cell::RefCell::default(), light_ok: std::cell::Cell::new(false),
             excluded_vas: BTreeSet::new(), freed_vas: BTreeSet::new(), lost_vas: BTreeSet::new(),
@@ -790,6 +793,9 @@ mod lru;
 mod hostbound;
 #[path = "vram_tiles_quarantine.rs"]
 mod quarantine;
+#[path = "vram_tiles_backoff.rs"]
+mod backoff;
+pub use backoff::Backoff;
 
 #[cfg(test)]
 #[path = "vram_tiles_tests.rs"]

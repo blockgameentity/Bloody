@@ -109,6 +109,8 @@ pub(super) fn on_remapped(start: u64, len: u64) {
                         && !reg.is_va_excluded(at)
                         && !super::pin::overlaps_va(at)
                         && tile.ready.is_ready()
+                        // Going home: its pages open with `REG` free, and nobody would open a view added now.
+                        && !tile.dead.load(SeqCst)
                         && reg.add_alias(key, at)
                     {
                         changed = true;
