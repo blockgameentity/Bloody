@@ -22,6 +22,11 @@ const GRANULE: u64 = 64 << 10;
 
 static RANGES: std::sync::LazyLock<ArcSwap<Vec<(u64, u64)>>> =
     std::sync::LazyLock::new(|| ArcSwap::from_pointee(Vec::new()));
+/// Conservative monotonic bounds covering every range ever added (never shrunk, so readers
+/// can reject addresses outside `[BOUNDS_LO, BOUNDS_HI)` with two atomic loads and no ArcSwap
+/// debt slot; removed ranges fall through to `RANGES` for the exact answer).
+static BOUNDS_LO: AtomicU64 = AtomicU64::new(u64::MAX);
+static BOUNDS_HI: AtomicU64 = AtomicU64::new(0);
 /// Serialises writers (a copy-on-write list must not lose a concurrent insert).
 static WRITE: Mutex<()> = Mutex::new(());
 static STRAY: AtomicU64 = AtomicU64::new(0);
@@ -52,6 +57,11 @@ fn insert(list: &mut Vec<(u64, u64)>, start: u64, end: u64) {
     list.insert(at, (start, end));
 }
 
+fn widen_bounds(start: u64, end: u64) {
+    BOUNDS_LO.fetch_min(start, std::sync::atomic::Ordering::AcqRel);
+    BOUNDS_HI.fetch_max(end, std::sync::atomic::Ordering::AcqRel);
+}
+
 fn update(change: impl FnOnce(&mut Vec<(u64, u64)>)) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
@@ -64,7 +74,9 @@ fn update(change: impl FnOnce(&mut Vec<(u64, u64)>)) {
 /// A render-target or depth heap of `bytes` at `start` was made.
 pub(crate) fn add_heap(start: u64, bytes: u64) {
     if bytes != 0 {
-        update(|list| insert(list, start, start.saturating_add(bytes)));
+        let end = start.saturating_add(bytes);
+        widen_bounds(start, end);
+        update(|list| insert(list, start, end));
     }
 }
 
@@ -90,20 +102,32 @@ fn cut(list: &mut Vec<(u64, u64)>, start: u64, end: u64) {
 
 /// A record was just written at `handle`: make sure [`may_hold_record`] says yes for it.
 pub(crate) fn note_record(handle: u64) {
-    if !on() || contains(&RANGES.load(), handle) {
+    if !on() || (in_bounds(handle) && contains(&RANGES.load(), handle)) {
         return;
     }
     STRAY.fetch_add(1, Relaxed);
     let start = handle & !(GRANULE - 1);
     // A record is 112 bytes at most and may cross into the next granule.
     let end = (handle.saturating_add(112) + GRANULE - 1) & !(GRANULE - 1);
+    widen_bounds(start, end);
     update(|list| insert(list, start, end));
 }
 
+#[inline]
+fn in_bounds(address: u64) -> bool {
+    let lo = BOUNDS_LO.load(std::sync::atomic::Ordering::Acquire);
+    let hi = BOUNDS_HI.load(std::sync::atomic::Ordering::Acquire);
+    address >= lo && address < hi
+}
+
 /// Whether `address` may hold a render-target or depth view record (always yes with `VICTORY_RTV_RANGES=0`).
+#[inline]
 pub(crate) fn may_hold_record(address: u64) -> bool {
     if !on() {
         return true;
+    }
+    if !in_bounds(address) {
+        return false;
     }
     contains(&RANGES.load(), address)
 }

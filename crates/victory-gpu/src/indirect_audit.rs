@@ -88,17 +88,75 @@ pub(crate) struct AuditTracker {
     gate: SteadyStateGate,
     dispatch_seq: u64,
     list_shaders: HashMap<usize, (String, String, bool)>,
+    list_scratch: rustc_hash::FxHashSet<usize>,
     page_producers: HashMap<u64, ProducerInfo>,
     indirect_samples: HashMap<(Buffer, u64), IndirectSample>,
     steady_passes: BTreeMap<(usize, &'static str), PassIndirectSummary>,
+}
+
+static SCRATCH_LISTS_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+pub(crate) fn any_scratch_bound() -> bool {
+    SCRATCH_LISTS_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+fn note_scratch_bind(list_id: usize, shader_hash: &str) {
+    if !crate::phys::vram_shadow::scratch::enabled() { return; }
+    let is_scratch = crate::phys::vram_shadow::scratch::kernels()
+        .iter()
+        .any(|k| shader_hash.starts_with(k));
+    if is_scratch || any_scratch_bound() {
+        let mut t = tracker().lock();
+        if is_scratch {
+            if t.list_scratch.insert(list_id) {
+                SCRATCH_LISTS_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        } else if t.list_scratch.remove(&list_id) {
+            SCRATCH_LISTS_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) fn clear_compute_list(list_id: usize) {
+    if !any_scratch_bound() { return; }
+    if let Some(map) = list_shard(list_id).lock().as_mut() {
+        map.remove(&list_id);
+    }
+    if let Some(t) = TRACKER.get() {
+        t.lock().clear_list_shader(list_id);
+    }
 }
 
 impl AuditTracker {
     pub(crate) fn set_list_shader(&mut self, list_id: usize, hash: &str, label: &str, compiled: bool) {
         if self.list_shaders.len() >= MAX_LIST_SHADERS && !self.list_shaders.contains_key(&list_id) {
             self.list_shaders.clear();
+            let cleared = self.list_scratch.len();
+            self.list_scratch.clear();
+            if cleared != 0 {
+                SCRATCH_LISTS_ACTIVE.fetch_sub(cleared, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         self.list_shaders.insert(list_id, (hash.to_owned(), label.to_owned(), compiled));
+        let is_scratch = crate::phys::vram_shadow::scratch::enabled()
+            && crate::phys::vram_shadow::scratch::kernels()
+                .iter()
+                .any(|k| hash.starts_with(k));
+        if is_scratch {
+            if self.list_scratch.insert(list_id) {
+                SCRATCH_LISTS_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        } else if self.list_scratch.remove(&list_id) {
+            SCRATCH_LISTS_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn clear_list_shader(&mut self, list_id: usize) {
+        self.list_shaders.remove(&list_id);
+        if self.list_scratch.remove(&list_id) {
+            SCRATCH_LISTS_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn note_compute_dispatch_addrs(&mut self, list_id: usize, frame: u64, addrs: &[(u64, u64)]) {
@@ -232,6 +290,8 @@ pub(crate) fn note_compute_pipeline(list_id: usize, shader_hash: &str, compiled:
         return;
     }
     map.insert(list_id, (std::sync::Arc::from(shader_hash), compiled));
+    drop(g);
+    note_scratch_bind(list_id, shader_hash);
 }
 
 pub(crate) fn note_compute_pipeline_arc(list_id: usize, shader_hash: &std::sync::Arc<str>, compiled: bool) {
@@ -248,6 +308,8 @@ pub(crate) fn note_compute_pipeline_arc(list_id: usize, shader_hash: &std::sync:
         return;
     }
     map.insert(list_id, (std::sync::Arc::clone(shader_hash), compiled));
+    drop(g);
+    note_scratch_bind(list_id, shader_hash);
 }
 
 pub(crate) fn current_compute_shader(list_id: usize) -> Option<(String, String, bool)> {
@@ -289,10 +351,21 @@ fn push_table_addrs(table_host: u64, out: &mut Vec<(u64, u64)>) {
     }
 }
 
+#[inline]
+fn dispatch_hooks_active() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::frame_dump::enabled()
+            || crate::args_snap::enabled()
+            || crate::args_snap::tex_trace::active()
+    })
+}
+
 pub(crate) fn note_compute_dispatch(list_id: usize) {
     // Periodic counts don't consume the producer map. Building it walks up to
     // 16 descriptors per root and clones labels under the shared tracker lock.
     // Only frame dumps read that map. Texture tracing also works on its own.
+    if !dispatch_hooks_active() { return; }
     let dump = crate::frame_dump::enabled();
     let trace = crate::args_snap::enabled() || crate::args_snap::tex_trace::active();
     record_dispatch(list_id, dump, trace, || {

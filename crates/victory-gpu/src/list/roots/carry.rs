@@ -9,10 +9,19 @@ use rustc_hash::FxHashMap;
 
 use victory_vulkan::pipeline::PARAMETERS_SLICE_BYTES;
 
+#[repr(align(64))]
+struct SliceShard(Mutex<Option<FxHashMap<usize, Vec<(u32, u64)>>>>);
+
+impl SliceShard {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
 /// By list, in the root store's shards (one map behind one mutex was a lock every recording
 /// thread took on every publish).
-static SLICES: [Mutex<Option<FxHashMap<usize, Vec<(u32, u64)>>>>; super::store::SHARDS] =
-    [const { Mutex::new(None) }; super::store::SHARDS];
+static SLICES: [SliceShard; super::store::SHARDS] =
+    [const { SliceShard::new() }; super::store::SHARDS];
 
 /// `(slice index, lap)` of the slice at ring byte offset `offset`, as written now.
 pub(crate) fn slice_at(offset: u32) -> (u32, u64) {
@@ -23,7 +32,7 @@ pub(crate) fn slice_at(offset: u32) -> (u32, u64) {
 /// `list` wrote the slice at `offset`.
 pub(crate) fn note(list: usize, offset: u32) {
     let at = slice_at(offset);
-    let mut m = SLICES[super::store::shard_of(list)].lock();
+    let mut m = SLICES[super::store::shard_of(list)].0.lock();
     let v = m.get_or_insert_with(FxHashMap::default).entry(list).or_default();
     // A republish of the same words lands on the same slice (the offset cache).
     if v.last() != Some(&at) {
@@ -33,7 +42,7 @@ pub(crate) fn note(list: usize, offset: u32) {
 
 /// `list` was reset: its slices go with its recording.
 pub(crate) fn forget(list: usize) {
-    if let Some(m) = SLICES[super::store::shard_of(list)].lock().as_mut() {
+    if let Some(m) = SLICES[super::store::shard_of(list)].0.lock().as_mut() {
         m.remove(&list);
     }
 }
@@ -44,7 +53,7 @@ pub(crate) fn of(lists: &[crate::object::This]) -> Vec<(u32, u64)> {
     let mut out = Vec::new();
     for l in lists {
         let id = *l as usize;
-        if let Some(v) = SLICES[super::store::shard_of(id)].lock().as_ref().and_then(|m| m.get(&id)) {
+        if let Some(v) = SLICES[super::store::shard_of(id)].0.lock().as_ref().and_then(|m| m.get(&id)) {
             out.extend_from_slice(v);
         }
     }

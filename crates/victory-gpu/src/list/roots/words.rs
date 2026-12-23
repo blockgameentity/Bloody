@@ -39,17 +39,27 @@ pub(super) fn device_words(
     consts: &ConstantSnapshot,
     precomputed_heap: Option<Option<(u32, u64)>>,
 ) -> (SmallVec<[(u32, u64); 16]>, u64) {
-    let mut words: SmallVec<[(u32, u64); 16]> = collect_roots(roots)
-        .into_iter()
-        .map(|(slot, address)| {
-            let at = content_of(address);
-            // `import_at` then `device_address_of`, from this thread's import ranges when it can.
-            let (imported, device) = crate::resource::root_device_address(at);
-            crate::resource::note_published(slot, at, imported.then_some(0));
-            (slot, device)
-        })
-        .collect();
-    finish(&mut words, roots, consts, precomputed_heap)
+    let addrs = collect_roots(roots);
+    device_words_addrs(&addrs, Some(roots), consts, precomputed_heap)
+}
+
+/// [`device_words`] over the already-collected active `(slot, address)` pairs (no 64-slot scan,
+/// no intermediate `SmallVec`). `roots` is only consulted when `desc_heap` is active.
+pub(super) fn device_words_addrs(
+    addrs: &[(u32, u64)],
+    roots: Option<&[Root; SLOTS]>,
+    consts: &ConstantSnapshot,
+    precomputed_heap: Option<Option<(u32, u64)>>,
+) -> (SmallVec<[(u32, u64); 16]>, u64) {
+    let mut words: SmallVec<[(u32, u64); 16]> = SmallVec::with_capacity(addrs.len() + 2);
+    for &(slot, address) in addrs {
+        let at = content_of(address);
+        // `import_at` then `device_address_of`, from this thread's import ranges when it can.
+        let (imported, device) = crate::resource::root_device_address(at);
+        crate::resource::note_published(slot, at, imported.then_some(0));
+        words.push((slot, device));
+    }
+    finish(words, roots, consts, precomputed_heap)
 }
 
 /// [`device_words`] the way it was before the per-thread ranges: both table lookups per slot.
@@ -59,7 +69,7 @@ pub(super) fn device_words_uncached(
     consts: &ConstantSnapshot,
     precomputed_heap: Option<Option<(u32, u64)>>,
 ) -> (SmallVec<[(u32, u64); 16]>, u64) {
-    let mut words: SmallVec<[(u32, u64); 16]> = collect_roots(roots)
+    let words: SmallVec<[(u32, u64); 16]> = collect_roots(roots)
         .into_iter()
         .map(|(slot, address)| (slot, content_of(address)))
         .map(|(slot, at)| {
@@ -68,21 +78,25 @@ pub(super) fn device_words_uncached(
             (slot, crate::resource::device_address_of(at))
         })
         .collect();
-    finish(&mut words, roots, consts, precomputed_heap)
+    finish(words, Some(roots), consts, precomputed_heap)
 }
 
 fn finish(
-    words: &mut SmallVec<[(u32, u64); 16]>,
-    roots: &[Root; SLOTS],
+    mut words: SmallVec<[(u32, u64); 16]>,
+    roots: Option<&[Root; SLOTS]>,
     consts: &ConstantSnapshot,
     precomputed_heap: Option<Option<(u32, u64)>>,
 ) -> (SmallVec<[(u32, u64); 16]>, u64) {
-    pack_constants(consts, words);
+    pack_constants(consts, &mut words);
     let heap = precomputed_heap.unwrap_or_else(super::super::heap_roots::word);
     let heap_dev = heap.map_or(0, |(_, dev)| dev);
     words.extend(heap);
-    words.extend(super::super::heap_index::for_publish(roots));
-    (std::mem::take(words), heap_dev)
+    if let Some(roots) = roots {
+        if victory_vulkan::desc_heap::asked_once() {
+            words.extend(super::super::heap_index::for_publish(roots));
+        }
+    }
+    (words, heap_dev)
 }
 
 /// Packs inline 32-bit root constants into `u64` slots `64..128` of the

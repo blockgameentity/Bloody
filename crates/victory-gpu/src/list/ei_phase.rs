@@ -234,6 +234,9 @@ pub(crate) fn begin() -> Call {
 /// Charges the time since the previous mark (or the start of the call) to `phase`, on a sampled call.
 #[inline]
 pub(crate) fn mark(phase: Phase) {
+    if mode() == Mode::Off {
+        return;
+    }
     let _ = LOCAL.try_with(|l| {
         if !l.sampled.get() {
             return;

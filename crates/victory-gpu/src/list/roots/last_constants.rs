@@ -70,15 +70,18 @@ impl Registry {
     }
 
     /// Upserts `slot`'s constants at `w` in `table` (the calling thread's).
-    pub(super) fn set(&self, table: &Table, w: usize, slot: u8, value: ConstantSlot) {
+    pub(super) fn set(&self, table: &Table, w: usize, slot: u8, value: &ConstantSlot) {
         let mut t = table.0.lock();
         // Never behind this table's own latest stamp, so one thread's sequence reads back exactly.
         let at = self.next_stamp().max(t.last + 1);
         t.last = at;
         let list = &mut t.lists[w];
         match list.iter_mut().find(|e| e.slot == slot) {
-            Some(e) => (e.at, e.value) = (at, value),
-            None => list.push(Entry { slot, first: at, at, value }),
+            Some(e) => {
+                e.at = at;
+                e.value = *value;
+            }
+            None => list.push(Entry { slot, first: at, at, value: *value }),
         }
     }
 
@@ -111,7 +114,7 @@ thread_local! {
     static MINE: Arc<Table> = REGISTRY.new_table();
 }
 
-pub(super) fn set(w: usize, slot: u8, value: ConstantSlot) {
+pub(super) fn set(w: usize, slot: u8, value: &ConstantSlot) {
     MINE.with(|t| REGISTRY.set(t, w, slot, value));
 }
 
@@ -158,7 +161,7 @@ mod tests {
                 for v in &mut value.0[..8] {
                     *v = (rng(&mut s) % 4) as u32;
                 }
-                reg.set(&tables[t], w, slot, value);
+                reg.set(&tables[t], w, slot, &value);
                 old.set(w, slot, value);
                 if step % 7 == 0 {
                     let mut roots = [Root::None; SLOTS];

@@ -18,12 +18,12 @@
 //! heap parameter a heap program (paranoid setting); `VICTORY_PRECISE_BOUND=0` makes heap
 //! programs unknown again (the first `precise`).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Once, OnceLock};
+use std::sync::{LazyLock, Once, OnceLock};
 
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use victory_vulkan::indirect_clamp::precise::{DispatchHint, WriteSet};
 use victory_vulkan::stream::Command;
 
@@ -110,22 +110,23 @@ pub(crate) fn classify(container: &[u8]) -> Info {
     Info { class: if any { Class::Roots } else { Class::None }, root_uav }
 }
 
-static CLASSES: Mutex<Option<HashMap<String, Info>>> = Mutex::new(None);
-type BoundMap = HashMap<usize, (Info, Arc<str>, crate::dispatch_access::Prog)>;
 const BOUND_SHARDS: usize = 64;
 
 #[repr(align(128))]
-struct BoundShard(Mutex<Option<BoundMap>>);
+struct BoundShard(Mutex<Option<FxHashMap<usize, Bound>>>);
 
+static CLASSES: Mutex<Option<FxHashMap<String, Info>>> = Mutex::new(None);
 static BOUND: [BoundShard; BOUND_SHARDS] = [const { BoundShard(Mutex::new(None)) }; BOUND_SHARDS];
+/// Per program hash: `[heap_bounded, heap_unknown, unresolved_bounded, unresolved_unknown]`.
+static BY_HASH: Mutex<Option<FxHashMap<Arc<str>, [u64; 4]>>> = Mutex::new(None);
+static UNKNOWN_HASH: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("?"));
 
 #[inline]
-fn bound_of(list: usize) -> &'static Mutex<Option<BoundMap>> {
-    let idx = ((list as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - BOUND_SHARDS.trailing_zeros())) as usize;
-    &BOUND[idx].0
+fn bound_shard(list: usize) -> &'static Mutex<Option<FxHashMap<usize, Bound>>> {
+    let h = (list as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    &BOUND[(h >> 58) as usize].0
 }
-/// Per program hash: `[heap_bounded, heap_unknown, unresolved_bounded, unresolved_unknown]`.
-static BY_HASH: Mutex<Option<HashMap<Arc<str>, [u64; 4]>>> = Mutex::new(None);
+
 /// Hashes listed in the counters (the programs with the most unknown write sets).
 const TOP: usize = 24;
 
@@ -191,7 +192,7 @@ pub(crate) fn bind_parts(hash: &Arc<str>, container: &[u8]) -> Option<Bound> {
 
 /// [`set_pipeline`] with [`bind_parts`] already made: one map insert, no allocation.
 pub(crate) fn set_bound(list: usize, parts: &Bound) {
-    bound_of(list).lock().get_or_insert_with(Default::default).insert(list, parts.clone());
+    bound_shard(list).lock().get_or_insert_with(Default::default).insert(list, parts.clone());
 }
 
 /// A compute pipeline was bound on `list`.
@@ -211,7 +212,7 @@ pub(crate) fn set_pipeline(list: usize, hash: &str, container: &[u8]) {
     } else {
         crate::dispatch_access::program(hash, container)
     };
-    bound_of(list).lock().get_or_insert_with(Default::default).insert(list, (info, hash.into(), prog));
+    bound_shard(list).lock().get_or_insert_with(Default::default).insert(list, (info, hash.into(), prog));
 }
 
 /// The hint for the dispatch `list` is about to record; `args` is an indirect record's address.
@@ -219,11 +220,11 @@ pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
     if !wanted() {
         return None;
     }
-    let (info, hash, prog) = bound_of(list)
+    let (info, hash, prog) = bound_shard(list)
         .lock()
         .as_ref()
         .and_then(|m| m.get(&list).cloned())
-        .unwrap_or((Info { class: Class::Heap, root_uav: true }, "?".into(), crate::dispatch_access::Prog { ok: false, root_uav: true }));
+        .unwrap_or_else(|| (Info { class: Class::Heap, root_uav: true }, Arc::clone(&UNKNOWN_HASH), crate::dispatch_access::Prog { ok: false, root_uav: true }));
     // `VICTORY_BARRIER_RANGES` alone (the clamp is not in `precise`): nobody reads the write set.
     let access = (victory_vulkan::barrier_ranges::mode() != victory_vulkan::barrier_ranges::Mode::Off)
         .then(|| crate::dispatch_access::access(list, prog, args))

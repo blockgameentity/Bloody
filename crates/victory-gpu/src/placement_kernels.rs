@@ -95,6 +95,12 @@ fn learn(spans: &mut Vec<(u64, u64)>, writes: &[(u64, u64)], max: u64) {
     }
 }
 
+/// Whether `VICTORY_PLACEMENT_KERNELS` names any kernel (one `OnceLock` check).
+#[inline]
+pub(crate) fn has_kernels() -> bool {
+    !kernels().is_empty()
+}
+
 /// The label (`hash(name)`) of the compute program bound on `list` when `VICTORY_PLACEMENT_KERNELS` names it (`vram_shadow/audit.rs`).
 pub(crate) fn named_label(list: usize) -> Option<String> {
     let filter = kernels();
