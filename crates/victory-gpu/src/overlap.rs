@@ -1,4 +1,4 @@
-//! `VICTORY_QUEUE_OVERLAP=<n>|auto` (default 8 since w135; `=3` = the old default, `=1` or `=0` rolls back to 1; `auto` grows from 3 to 8 while the ring runs the GPU dry):
+//! `VICTORY_QUEUE_OVERLAP=<n>|auto` (default 16, `=8` restores the previous depth, `auto` grows from 3 to 16):
 //! the title's CPU work and the GPU overlap, because the queue keeps `n`
 //! submissions in flight instead of one.
 //!
@@ -20,20 +20,25 @@
 //!
 //! `VICTORY_RING_DEPTH=<n>` alone gets the same coupling (it was unsafe alone).
 //! When either or both are explicitly set, the highest of the set switches wins
-//! (clamped to `1..=MAX_DEPTH` = 8, so `VICTORY_QUEUE_OVERLAP=1` or `=0` rolls back to
-//! single-submission behaviour); when both are unset, default is `8` (w135: depth 8 9.55 fps vs plain 7.75/8.50, GPU idle 35 -> 21 ms/frame; the w132 collapse was the fault-path backlog stall, cut by `VICTORY_DEVMEM_BACKLOG_STALL_MS`).
+//! (clamped to `1..=MAX_DEPTH` = 16, so `VICTORY_QUEUE_OVERLAP=1` or `=0` rolls back to
+//! single-submission behaviour); when both are unset, default is `16` (w135: depth 8 9.55 fps vs plain 7.75/8.50, GPU idle 35 -> 21 ms/frame; the w132 collapse was the fault-path backlog stall, cut by `VICTORY_DEVMEM_BACKLOG_STALL_MS`).
 
 use std::sync::OnceLock;
 
-/// Default queue overlap depth (w135: 8 banks in flight; 3 before).
-pub(crate) const DEFAULT_DEPTH: usize = 8;
+/// Use the full fixed ring unless a switch selects a smaller or adaptive one.
+pub(crate) const DEFAULT_DEPTH: usize = MAX_DEPTH;
 
 /// The deepest ring a switch may ask for. The rings sized by it: the guard table's generations
 /// (`sanitize_publish::GENERATIONS` >= 8 per bank) and the retire margin (`remap::MARGIN` >= 32 per
-/// bank) are exactly full at 8, and `banks::tests` fails if either stops covering it. Counted in
+/// bank) are exactly full at 16, and `banks::tests` fails if either stops covering it. Counted in
 /// *submissions*: w108 had 29 a frame, 15 of them one list, so 3 banks cover little GPU time and the
 /// title's thread stands in the slot wait while the GPU is not yet dry (replay: K=3 208 ms, K=8 181).
-pub(crate) const MAX_DEPTH: usize = 8;
+pub(crate) const MAX_DEPTH: usize = 16;
+
+const _: () = {
+    assert!(victory_vulkan::sanitize_publish::GENERATIONS >= 8 * MAX_DEPTH);
+    assert!(crate::remap::MARGIN >= 32 * MAX_DEPTH as u64);
+};
 
 /// What the queue does, decided once from the environment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,10 +106,10 @@ mod tests {
     use crate::record::xqueue::model::{Admit, Model};
 
     #[test]
-    fn default_enables_three_bank_overlap_with_honest_fences() {
+    fn default_enables_sixteen_bank_overlap_with_honest_fences() {
         let p = decide(None, None, None);
         assert_eq!((p.depth, p.fence_async, p.hold_writes), (DEFAULT_DEPTH, true, true));
-        assert_eq!(p.depth, 8);
+        assert_eq!(p.depth, 16);
     }
 
     #[test]
@@ -158,7 +163,11 @@ mod tests {
         assert_eq!(decide(Some(3), Some(1), None).depth, 3);
         assert_eq!(decide(Some(1), Some(4), None).depth, 4);
         assert_eq!(decide(Some(1), Some(6), None).depth, 6);
-        assert_eq!(decide(Some(9), Some(2), None).depth, 8);
+        assert_eq!(decide(Some(9), Some(2), None).depth, 9);
+        for n in 1..=17 {
+            assert_eq!(decide(Some(n), None, None).depth, n.min(16));
+            assert_eq!(decide(None, Some(n), None).depth, n.min(16));
+        }
         assert_eq!(decide(None, None, None).depth, DEFAULT_DEPTH, "the default is unchanged");
     }
 

@@ -33,8 +33,8 @@ pub(crate) use free_thread::fields as free_fields;
 
 /// Submissions a retired thing outlives the last one issued when it was
 /// retired: lists recorded before a remap may sit through bursts of compute or
-/// copy submissions before `ExecuteCommandLists`, so keep a 256-submission margin.
-pub(crate) const MARGIN: u64 = 256;
+/// copy submissions before `ExecuteCommandLists`, so keep a 512-submission margin.
+pub(crate) const MARGIN: u64 = 512;
 
 /// The last timeline value the primary graphics queue issued ([`note_issued`]).
 static ISSUED: AtomicU64 = AtomicU64::new(0);
@@ -298,20 +298,26 @@ pub(crate) fn release_with_compute(graphics_done: u64, compute_done: u64) {
     release_when(graphics_done, compute_done, table_published());
 }
 
-/// What [`take_due_with_compute`] left to free: dropping it later (see [`Gone::free`]) is what releases the memory.
+/// What [`take_due_with_compute`] left to free: dropping it later (see [`Gone::free_later`]) is what releases the memory.
 /// Dropping an import is a driver call (`vkFreeMemory`, an unmap), too long for a thread that holds the queue lock.
 #[must_use = "the retired things are only freed by `free()`"]
 pub(crate) struct Gone(Vec<Entry>);
 
 impl Gone {
     /// Frees what was taken (counted as [`release_with_compute`] counts it).
+    #[cfg(test)]
     pub(crate) fn free(self) {
         finish(self.0);
     }
 
-    /// [`Self::free`] off this thread (`VICTORY_RETIRE_FREE_THREAD`), for the submission path.
+    /// Frees off this thread (`VICTORY_RETIRE_FREE_THREAD`), for the submission path.
     pub(crate) fn free_later(self) {
-        let (shared, rest): (Vec<Entry>, Vec<Entry>) = self.0.into_iter().partition(|e| matches!(e.thing, Deferred::Shared(_)));
+        let mut rest = self.0;
+        if rest.is_empty() {
+            return;
+        }
+        // Keep the original allocation for the free worker. Only shared owners must drop here.
+        let shared = rest.extract_if(.., |e| matches!(e.thing, Deferred::Shared(_))).collect();
         finish(shared);
         free_thread::free_later(rest);
     }
@@ -343,12 +349,20 @@ fn take_due(graphics_done: u64, compute_done: u64, published: bool) -> Vec<Entry
         let issued_compute = COMPUTE_ISSUED.load(Relaxed);
         // A thing retired while submissions were held behind a queue `Wait`
         // waits until they are issued, then for what they were issued as.
-        for e in retired.iter_mut().filter(|e| e.gate != 0 && crate::record::xqueue::passed(e.gate)) {
-            e.gate = 0;
-            e.due_gfx = e.due_gfx.max(issued_gfx + MARGIN);
-            e.due_compute = e.due_compute.max(issued_compute);
-        }
         let is_due = |e: &Entry| e.gate == 0 && e.due_gfx <= graphics_done && e.due_compute <= compute_done;
+        let mut any_due = false;
+        for e in retired.iter_mut() {
+            if e.gate != 0 && crate::record::xqueue::passed(e.gate) {
+                e.gate = 0;
+                e.due_gfx = e.due_gfx.max(issued_gfx + MARGIN);
+                e.due_compute = e.due_compute.max(issued_compute);
+            }
+            any_due |= is_due(e) && (published || !matches!(e.thing, Deferred::Unlisted(_)));
+        }
+        // Avoid rebuilding the owner map and copying every retained entry on idle ticks.
+        if !any_due {
+            return Vec::new();
+        }
         // Entries naming one memory (a window-cut import retired in pieces) leave the guard table together.
         let groups = group::plan(&retired, is_due);
         let mut due = Vec::new();
@@ -430,3 +444,37 @@ pub fn counts() -> (u64, u64, u64) {
 #[cfg(test)]
 #[path = "remap_tests.rs"]
 mod tests;
+
+#[test]
+fn staggered_pieces_wait_for_the_last_margin_and_republish() {
+    let _serial = crate::test_serial::lock();
+    reset_for_test();
+    // Two pieces of one import, with no live owner beyond the retirement list.
+    use std::sync::Arc;
+    struct Piece(Arc<()>);
+    impl Unlist for Piece {
+        fn owners(&self) -> (usize, usize) {
+            (Arc::as_ptr(&self.0) as usize, Arc::strong_count(&self.0))
+        }
+        fn unlist(&self) -> bool {
+            Arc::strong_count(&self.0) == 1
+        }
+    }
+
+    let memory = Arc::new(());
+    retire_unlisted(Piece(memory.clone()), 1);
+    note_issued(500);
+    retire_unlisted(Piece(memory), 1);
+    release_when(MARGIN - 1, u64::MAX, true);
+    assert_eq!(deferred().0, 2);
+    release_when(MARGIN, u64::MAX, true);
+    assert_eq!(deferred().0, 1, "only the first piece can give up its count");
+    release_when(500 + MARGIN - 1, u64::MAX, true);
+    assert!(matches!(RETIRED.lock()[0].thing, Deferred::PendingUnlist(_)));
+    release_when(500 + MARGIN, u64::MAX, true);
+    assert!(matches!(RETIRED.lock()[0].thing, Deferred::Unlisted(_)));
+    release_when(500 + MARGIN, u64::MAX, false);
+    assert_eq!(deferred().0, 1);
+    release_when(500 + MARGIN, u64::MAX, true);
+    assert_eq!(deferred().0, 0);
+}

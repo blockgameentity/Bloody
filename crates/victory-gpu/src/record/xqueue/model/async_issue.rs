@@ -45,8 +45,7 @@ impl<P> Model<P> {
     pub fn submit_deferred(&mut self, queue: QueueId, lane: QueueLane, value_wait: bool, payload: P, weight: u64) {
         self.next_epoch += 1;
         let epoch = self.next_epoch;
-        self.outstanding.insert(epoch);
-        self.weights.insert(epoch, weight);
+        self.outstanding.insert(epoch, Some(weight));
         self.unissued.0 += 1;
         self.unissued.1 += weight;
         self.queues.entry(queue).or_default().backlog.push_back(Item::Submit { lane, value_wait, payload, epoch });
@@ -66,8 +65,17 @@ impl<P> Model<P> {
         n > 0 && (n >= max_subs || w.saturating_add(weight) > max_weight)
     }
 
-    pub(super) fn settle_weight(&mut self, epoch: u64) {
-        if let Some(w) = self.weights.remove(&epoch) {
+    /// One ticket and epoch, but every appended submission still owns its slices.
+    /// Unweighted synchronous backlogs stay unweighted.
+    pub(in crate::record::xqueue) fn charge_merge(&mut self, epoch: u64, weight: u64) {
+        if let Some(Some(total)) = self.outstanding.get_mut(&epoch) {
+            *total += weight;
+            self.unissued.1 += weight;
+        }
+    }
+
+    pub(super) fn settle_epoch(&mut self, epoch: u64) {
+        if let Some(Some(w)) = self.outstanding.remove(&epoch) {
             self.unissued.0 = self.unissued.0.saturating_sub(1);
             self.unissued.1 = self.unissued.1.saturating_sub(w);
         }
@@ -91,7 +99,8 @@ impl<P> Model<P> {
 mod tests {
     use super::super::{Model, Next};
     use super::{Callback, QueueLane::Graphics};
-    use std::sync::{Arc, Mutex};
+    use parking_lot::Mutex;
+    use std::sync::Arc;
 
     #[test]
     fn a_deferred_submission_is_issued_by_next_not_at_the_call() {
@@ -172,7 +181,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let cb = |tag: &'static str, seen: &Arc<Mutex<Vec<(&'static str, [u64; 2])>>>| {
             let seen = Arc::clone(seen);
-            Callback::new(move |p| seen.lock().unwrap().push((tag, p)))
+            Callback::new(move |p| seen.lock().push((tag, p)))
         };
         // Idle queue: handed back to run now.
         let back = m.run_after(1, cb("now", &seen)).expect("idle");
@@ -184,6 +193,6 @@ mod tests {
         m.issued(t.queue, t.lane, t.epoch, t.waits, Some(4));
         let Some(Next::Run(c, point)) = m.next() else { panic!("run") };
         c.call(point);
-        assert_eq!(*seen.lock().unwrap(), vec![("now", [0, 0]), ("after", [4, 0])]);
+        assert_eq!(*seen.lock(), vec![("now", [0, 0]), ("after", [4, 0])]);
     }
 }

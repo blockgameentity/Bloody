@@ -31,7 +31,7 @@
 use crate::sanitize::TABLE_BYTES;
 
 /// Table slots kept in rotation.
-pub const GENERATIONS: usize = 64;
+pub const GENERATIONS: usize = 128;
 
 /// Bytes ahead of the first slot: the header.
 pub const HEADER_BYTES: usize = 256;

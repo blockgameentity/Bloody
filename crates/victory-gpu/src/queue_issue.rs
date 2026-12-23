@@ -111,11 +111,11 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     };
     // Our own work between the call and the wait for a ring slot (publish, streams, injection).
     let prep_us = enter_us.map_or(0, |e| crate::queue_timeline::unix_us().saturating_sub(e));
-    let waited_at = std::time::Instant::now();
+    let waited_at = enter_us.map(|_| std::time::Instant::now());
     let slot_result = pending.map(|p| p.wait());
     let blocked = slot_result.is_some();
     slot_wait.done();
-    let wait_us = waited_at.elapsed().as_micros() as u64;
+    let wait_us = waited_at.map_or(0, |t| t.elapsed().as_micros() as u64);
     if let Some(Err(e)) = slot_result {
         tracing::warn!(%e, ?lane, "a slot wait outside the queue lock failed; the submission waits under it");
     }
@@ -160,13 +160,13 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     let mut issued_at = None;
     // Retired imports and buffers the GPU is past: decided under the locks, dropped (a driver call each) after them.
     let mut retired_gone = None;
-    let exec_at = std::time::Instant::now();
+    let exec_at = enter_us.map(|_| std::time::Instant::now());
     let executing = crate::counters::time(crate::counters::Stage::Execute);
     crate::phys::vram_tiles_wait::carry(tile_writes);
     let executed = recorder.execute_streams_with_waits(&streams, &sems);
     crate::phys::vram_tiles_wait::carry(None);
     executing.done();
-    let exec_us = exec_at.elapsed().as_micros() as u64;
+    let exec_us = exec_at.map_or(0, |t| t.elapsed().as_micros() as u64);
     let after = crate::critspan::ISSUE_AFTER_EXECUTE.span();
     match executed {
         Ok(value) => {
@@ -239,20 +239,33 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     // (`VICTORY_FENCE_ASYNC`), when the card has passed this submission: it recycles memory by them.
     let later = issued_at.filter(|_| !writes.is_empty() && crate::fence_async::wanted());
     let _publishing = (!writes.is_empty()).then(crate::record::xqueue::Publishing::begin);
+    let point = issued_at.map(|value| if is_compute { [0, value] } else { [value, 0] });
+    let label = |at, bytes, v| {
+        crate::list::value_wait_diag::wrote(at, v);
+        xq.label_written(at, bytes, v, point);
+    };
     if let Some(value) = later {
-        crate::fence_async::note_in_flight(&writes);
-        crate::fence_async::write_after(if is_compute { [0, value] } else { [value, 0] }, writes.clone());
-    }
-    for (at, what, bytes) in writes {
-        if later.is_none() {
-            what.write(at as *mut u8, bytes);
+        // Keep only the label notifications locally. Publish their points after handing
+        // the original writes to the fence engine, in the same order as the writes.
+        let mut labels = smallvec::SmallVec::<[(u64, usize, u64); 4]>::new();
+        for &(at, what, bytes) in &writes {
+            if let crate::queue::Written::Value(v) = what {
+                labels.push((at, bytes, v));
+            }
         }
-        if let crate::queue::Written::Value(v) = what {
-            crate::list::value_wait_diag::wrote(at, v);
-            // The write's point with it (`VICTORY_LABEL_JOIN`): a hold it meets ends carrying it, for a
-            // waiter of either width.
-            let point = issued_at.map(|value| if is_compute { [0, value] } else { [value, 0] });
-            xq.label_written(at, bytes, v, point);
+        if !labels.is_empty() {
+            crate::fence_async::note_in_flight(&writes);
+        }
+        crate::fence_async::write_after(if is_compute { [0, value] } else { [value, 0] }, writes);
+        for (at, bytes, v) in labels {
+            label(at, bytes, v);
+        }
+    } else {
+        for (at, what, bytes) in writes {
+            what.write(at as *mut u8, bytes);
+            if let crate::queue::Written::Value(v) = what {
+                label(at, bytes, v);
+            }
         }
     }
     if let Some(done) = completed {

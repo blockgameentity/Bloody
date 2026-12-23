@@ -1,7 +1,7 @@
 //! Pair adjacent backlogged submits without delaying a ready ticket.
 //!
 //! Two modes. `VICTORY_SUBMIT_COALESCE=1` (off): buffer-copy-only submits, with a transfer
-//! dependency between them. `VICTORY_SUBMIT_MERGE=1` (off): any two adjacent unissued submissions
+//! dependency between them. `VICTORY_SUBMIT_MERGE` (default on): any two adjacent unissued submissions
 //! of one queue and lane, when nothing sits between them in the backlog (no `Wait`, `Signal` or
 //! callback: the tail of the queue's backlog is the earlier submission itself) and the earlier one
 //! carries no label/value writes: the later one's lists are appended to the earlier's ticket, which
@@ -46,7 +46,7 @@ fn init_enabled(slot: &AtomicU8) -> bool {
     on
 }
 
-/// `VICTORY_SUBMIT_MERGE=1` (default off): see the module doc.
+/// `VICTORY_SUBMIT_MERGE=0|off|false` disables merging: see the module doc.
 #[inline]
 pub(super) fn merge_enabled() -> bool {
     static ON: AtomicU8 = AtomicU8::new(0);
@@ -63,9 +63,13 @@ pub(super) fn merge_enabled() -> bool {
 
 #[cold]
 fn init_merge_enabled(slot: &AtomicU8) -> bool {
-    let on = std::env::var("VICTORY_SUBMIT_MERGE").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+    let on = merge_setting(std::env::var("VICTORY_SUBMIT_MERGE").ok().as_deref());
     slot.store(if on { 2 } else { 1 }, Relaxed);
     on
+}
+
+fn merge_setting(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0" | "off" | "false"))
 }
 
 /// The most lists one merged submission holds (`VICTORY_SUBMIT_MERGE_MAX_LISTS`, default 24).
@@ -112,6 +116,7 @@ pub(super) fn eligible(p: &Pending) -> bool {
     p.enter_us.is_none()
         && p.writes.is_empty()
         && p.skin.is_empty()
+        && p.tile_writes.is_none()
         && p.streams.len() == 1
         && p.lists == 1
         && (1..=64).contains(&p.streams[0].len())
@@ -143,6 +148,15 @@ pub(super) fn append(prev: &mut Pending, mut next: Pending) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_defaults_on_with_explicit_rollback() {
+        assert!(merge_setting(None));
+        assert!(merge_setting(Some("1")));
+        for off in ["0", " off ", "false"] {
+            assert!(!merge_setting(Some(off)));
+        }
+    }
 
     fn copy(offset: u64) -> Pending {
         let command = Command::CopyBuffer {
@@ -235,6 +249,9 @@ mod tests {
         p.writes.push((0, crate::queue::Written::Value(1), 8));
         assert!(!eligible(&p));
         p.writes.clear();
+        p.tile_writes = Some(crate::phys::vram_tiles_wait::Writes::Opaque);
+        assert!(!eligible(&p));
+        p.tile_writes = None;
         p.enter_us = Some(1);
         assert!(!eligible(&p));
         p.enter_us = None;

@@ -1,4 +1,4 @@
-//! `VICTORY_RING_DEPTH=<n>` (1..=4, default 1): banks of ring slots, so the
+//! `VICTORY_RING_DEPTH=<n>` (1..=16, default 16): banks of ring slots, so the
 //! next submission records while the previous one still runs on the GPU.
 //!
 //! Every submission recorded its `n` lists into slots `0..n` and so waited,
@@ -22,14 +22,11 @@
 //! indirect clamp's 8 MiB landing ring wraps without a wait but takes ~30 KB/s
 //! on a world load (a wrap needs minutes, a submission in flight milliseconds);
 //! the mesh fallback's one scratch region is fenced by barriers, which order
-//! across submissions on one queue. The rotating-slot experiment of
-//! 2026-12-11 (`rr1` side 1, uncommitted) ran unbounded depth and ended in a
-//! `GPU TIMELINE FROZEN` whose cause was not found: keep this off by default
-//! until an A/B (`VICTORY_RING_DEPTH=2` against plain) has run clean.
+//! across submissions on one queue.
 
 use super::Recorder;
 
-/// Banks wanted (`VICTORY_RING_DEPTH` / `VICTORY_QUEUE_OVERLAP`, `crate::overlap`), 1..=4.
+/// Banks wanted (`VICTORY_RING_DEPTH` / `VICTORY_QUEUE_OVERLAP`, `crate::overlap`), 1..=16.
 pub(super) fn depth_from_env() -> usize {
     crate::overlap::policy().depth
 }
@@ -304,7 +301,7 @@ mod tests {
         // `VICTORY_QUEUE_OVERLAP` and `VICTORY_RING_DEPTH` clamp at `overlap::MAX_DEPTH`.
         let deepest = crate::overlap::decide(Some(99), Some(99), None).depth;
         assert_eq!(deepest, crate::overlap::MAX_DEPTH);
-        assert_eq!(deepest, 8);
+        assert_eq!(deepest, 16);
         // The guard table's generations: one publish per submission at most, a slot comes back
         // only this many publishes later, far past any dispatch that read its pointer.
         assert!(victory_vulkan::sanitize_publish::GENERATIONS >= 8 * deepest);

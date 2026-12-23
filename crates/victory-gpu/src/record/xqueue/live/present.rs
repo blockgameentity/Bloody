@@ -122,7 +122,7 @@ impl<P: Send + 'static> Live<P> {
         if !st.model.busy(queue) {
             return false;
         }
-        let (max_subs, max_weight) = async_caps();
+        let (max_subs, max_weight) = super::submit::async_caps();
         if st.model.over_cap(1, max_subs, max_weight) {
             REFUSED.fetch_add(1, Relaxed);
             return false;

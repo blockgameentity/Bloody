@@ -19,6 +19,11 @@ mod labels;
 mod poll;
 mod present;
 mod release;
+mod submit;
+
+pub use submit::{async_on, async_present_on};
+#[cfg(test)]
+pub(super) use submit::Mode;
 
 /// How often held fences are read while a queue is held.
 const POLL: Duration = Duration::from_millis(1);
@@ -181,7 +186,7 @@ static STATE_LOCK: crate::counters::lockstat::LockStat = crate::counters::lockst
 
 impl<P: Send + 'static> Live<P> {
     /// The model, locked.
-    pub(super) fn st(&self) -> MutexGuard<'_, State<P>> {
+    fn st(&self) -> MutexGuard<'_, State<P>> {
         STATE_LOCK.lock(&self.state)
     }
 
@@ -304,33 +309,6 @@ impl<P: Send + 'static> Live<P> {
             }
             None => self.kick(&st),
         }
-    }
-
-    /// Waits (bounded) until an async submission of `weight` slices fits under the caps, so the
-    /// title cannot run so far ahead of the issue that it laps the root-parameter ring.
-    fn admit(&self, st: &mut MutexGuard<'_, State<P>>, weight: u64) {
-        let (max_subs, max_weight) = async_caps();
-        let (n, w) = st.model.unissued();
-        ASYNC_MAX_UNISSUED.fetch_max(n + 1, Relaxed);
-        ASYNC_MAX_WEIGHT.fetch_max(w.saturating_add(weight), Relaxed);
-        if !st.model.over_cap(weight, max_subs, max_weight) {
-            return;
-        }
-        ASYNC_BLOCKS.fetch_add(1, Relaxed);
-        let began = Instant::now();
-        // A held queue's backlog is what is in the way when a *later* submission of this very thread
-        // would lift the hold (a label it writes): wait only briefly then, and go over the cap.
-        let limit = if !st.model.has_holds() { Duration::from_millis(2000) } else { Duration::from_millis(20) };
-        let deadline = began + limit;
-        st.space_waiters += 1;
-        while st.model.over_cap(weight, max_subs, max_weight) {
-            if self.space.wait_until(st, deadline).timed_out() {
-                ASYNC_TIMEOUTS.fetch_add(1, Relaxed);
-                break;
-            }
-        }
-        st.space_waiters -= 1;
-        ASYNC_BLOCK_US.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     }
 
     /// A ticket's submission went out as `value` (`None`: it failed).
@@ -525,184 +503,6 @@ pub fn counts() -> Vec<(&'static str, u64)> {
     .chain(labels::counts())
     .chain(release::counts())
     .collect()
-}
-
-/// `VICTORY_SUBMIT_ASYNC` (default ON; `=0|off|false` opts out): the title's `ExecuteCommandLists`
-/// queues the submission and returns; the release worker issues it, in order, so the title's own
-/// work overlaps the slot wait instead of standing in it. Off whenever a diagnostic reads state at
-/// the call (frame capture and dump, the isolator, serial fences).
-#[inline]
-pub fn async_on() -> bool {
-    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    let enabled = match ON.load(Relaxed) {
-        2 => true,
-        1 => false,
-        _ => init_async_on(&ON),
-    };
-    enabled
-        && !crate::framecap::armed()
-        && !crate::frame_dump::enabled()
-        && !crate::isolator::active()
-        && !crate::fence_serial::on()
-}
-
-#[cold]
-fn init_async_on(slot: &std::sync::atomic::AtomicU8) -> bool {
-    let on = !std::env::var("VICTORY_SUBMIT_ASYNC").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
-    slot.store(if on { 2 } else { 1 }, Relaxed);
-    on
-}
-
-/// `VICTORY_SUBMIT_ASYNC_PRESENT=0` keeps a present synchronous with `VICTORY_SUBMIT_ASYNC`: it then
-/// waits for its queue's backlog to be issued (at the GPU's pace), which puts the presenting thread back
-/// in the wait the async submit removed. Default on with the async submit.
-#[inline]
-pub fn async_present_on() -> bool {
-    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    let enabled = match ON.load(Relaxed) {
-        2 => true,
-        1 => false,
-        _ => init_async_present_on(&ON),
-    };
-    enabled && async_on()
-}
-
-#[cold]
-fn init_async_present_on(slot: &std::sync::atomic::AtomicU8) -> bool {
-    let on = !std::env::var("VICTORY_SUBMIT_ASYNC_PRESENT").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
-    slot.store(if on { 2 } else { 1 }, Relaxed);
-    on
-}
-
-/// Caps on what the title may run ahead by: `(unissued submissions, their root-parameter slices)`.
-/// Slices are a quarter of the 65,536-slice ring by default; submissions stay under the
-/// `remap` margin for unbinds (`MARGIN / 2`).
-#[inline]
-fn async_caps() -> (u64, u64) {
-    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    static MAX_SUBS: AtomicU64 = AtomicU64::new(64);
-    static MAX_SLICES: AtomicU64 = AtomicU64::new(16384);
-    if STATE.load(std::sync::atomic::Ordering::Acquire) != 1 {
-        return init_async_caps(&STATE, &MAX_SUBS, &MAX_SLICES);
-    }
-    (MAX_SUBS.load(Relaxed), MAX_SLICES.load(Relaxed))
-}
-
-#[cold]
-fn init_async_caps(
-    state: &std::sync::atomic::AtomicU8,
-    max_subs: &AtomicU64,
-    max_slices: &AtomicU64,
-) -> (u64, u64) {
-    let var = |name: &str, default: u64| {
-        std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).filter(|&v| v > 0).unwrap_or(default)
-    };
-    let subs = var("VICTORY_SUBMIT_ASYNC_MAX_SUBS", 64).min(100);
-    let slices = var("VICTORY_SUBMIT_ASYNC_MAX_SLICES", 16384);
-    max_subs.store(subs, Relaxed);
-    max_slices.store(slices, Relaxed);
-    state.store(1, std::sync::atomic::Ordering::Release);
-    (subs, slices)
-}
-
-/// What `submit_pending` may do with a new submission besides issuing it: the process's switches,
-/// or a test's.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Mode {
-    /// `VICTORY_SUBMIT_ASYNC`: queue every submission for the release worker.
-    pub asynchronous: bool,
-    /// `VICTORY_SUBMIT_COALESCE`: pair adjacent copy-only submissions.
-    pub copy_coalesce: bool,
-    /// `VICTORY_SUBMIT_MERGE`: join adjacent unissued submissions of a queue.
-    pub merge: bool,
-    /// The most lists a merged submission holds.
-    pub max_lists: usize,
-}
-
-impl Mode {
-    fn process() -> Mode {
-        Mode {
-            asynchronous: async_on(),
-            copy_coalesce: super::batch::enabled(),
-            merge: super::batch::merge_enabled(),
-            max_lists: super::batch::merge_max_lists(),
-        }
-    }
-}
-
-impl Live<crate::queue_issue::Pending> {
-    /// `Some` = issue it now on this thread; `None` = queued (behind a hold, a backlog, merged into
-    /// the tail's ticket, or, with [`async_on`], always).
-    pub(crate) fn submit_pending(
-        &'static self,
-        queue: QueueId,
-        lane: QueueLane,
-        value_wait: bool,
-        payload: crate::queue_issue::Pending,
-    ) -> Option<Ticket<crate::queue_issue::Pending>> {
-        self.submit_pending_in(Mode::process(), queue, lane, value_wait, payload)
-    }
-
-    /// [`submit_pending`](Self::submit_pending) under an explicit `mode` (the process's, or a test's).
-    pub(super) fn submit_pending_in(
-        &'static self,
-        mode: Mode,
-        queue: QueueId,
-        lane: QueueLane,
-        value_wait: bool,
-        payload: crate::queue_issue::Pending,
-    ) -> Option<Ticket<crate::queue_issue::Pending>> {
-        let Mode { asynchronous, copy_coalesce, merge, max_lists } = mode;
-        let copies = copy_coalesce && !value_wait && super::batch::eligible(&payload);
-        let merging = merge && !value_wait;
-        let mergeable = copies || merging;
-        if !asynchronous && !mergeable {
-            return self.submit(queue, lane, value_wait, payload);
-        }
-        let weight = payload.slices.len() as u64 + 1;
-        let mut st = self.st();
-        if asynchronous {
-            self.admit(&mut st, weight);
-        }
-        if mergeable
-            && let Some(prev) = st.model.merge_tail(queue, lane, value_wait)
-        {
-            // Already queued and kicked. No new epoch is needed: the old one
-            // remains outstanding until the single combined ticket issues.
-            if copies && super::batch::eligible(prev) && prev.queue_kind == payload.queue_kind {
-                super::batch::append(prev, payload);
-                COALESCED.fetch_add(1, Relaxed);
-                return None;
-            }
-            if merging && super::batch::mergeable(prev, &payload, max_lists) {
-                MERGED.fetch_add(1, Relaxed);
-                MERGED_LISTS.fetch_add(payload.streams.len() as u64, Relaxed);
-                super::batch::append_merged(prev, payload);
-                return None;
-            }
-        }
-        if asynchronous {
-            ASYNC_SUBMITS.fetch_add(1, Relaxed);
-            st.model.submit_deferred(queue, lane, value_wait, payload, weight);
-            self.kick(&st);
-            return None;
-        }
-        let admit = st.model.submit_weighted(queue, lane, value_wait, payload, if present::defer_wanted() { weight } else { 0 });
-        self.kick(&st);
-        match admit {
-            Admit::Now(t) => Some(t),
-            Admit::Held => None,
-        }
-    }
-}
-
-#[cfg(test)]
-impl<P: Send + 'static> Live<P> {
-    /// The tail submission of `queue`'s backlog, read through `f` (tests).
-    pub(super) fn with_tail<R>(&self, queue: QueueId, lane: QueueLane, f: impl FnOnce(&mut P) -> R) -> Option<R> {
-        let mut st = self.st();
-        st.model.merge_tail(queue, lane, false).map(f)
-    }
 }
 
 /// Whether label points are on (`VICTORY_LABEL_JOIN`, default on; see `model::labels`): a title value wait

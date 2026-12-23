@@ -27,7 +27,7 @@
 //! say when everything queued up to a moment has been issued (what
 //! `crate::remap` needs before it frees a buffer a held list names).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use super::super::submit2::QueueLane;
 
@@ -159,11 +159,11 @@ pub struct Model<P> {
     queues: HashMap<QueueId, Queue<P>>,
     fences: HashMap<FenceId, Fence>,
     ready: VecDeque<QueueId>,
-    outstanding: BTreeSet<u64>,
+    /// One ordered index for retirement gates and admission. None denotes an unweighted epoch.
+    outstanding: BTreeMap<u64, Option<u64>>,
     next_epoch: u64,
     pub stats: Stats,
-    /// Weight of each outstanding backlog epoch, and the sums (`async_issue`).
-    weights: std::collections::HashMap<u64, u64>,
+    /// Count and total weight of charged epochs (`async_issue`).
     unissued: (u64, u64),
     /// `VICTORY_LABEL_POINTS`: a value wait follows the points of the labels it waits for (see `labels`).
     precise: bool,
@@ -182,10 +182,9 @@ impl<P> Default for Model<P> {
             queues: HashMap::new(),
             fences: HashMap::new(),
             ready: VecDeque::new(),
-            outstanding: BTreeSet::new(),
+            outstanding: BTreeMap::new(),
             next_epoch: 0,
             stats: Stats::default(),
-            weights: Default::default(),
             unissued: (0, 0),
             precise: false,
             label_wait: false,
@@ -197,10 +196,10 @@ impl<P> Default for Model<P> {
 
 impl<P> Model<P> {
     /// Only the immediate tail can share its existing retirement epoch.
-    pub(super) fn merge_tail(&mut self, queue: QueueId, lane: QueueLane, value_wait: bool) -> Option<&mut P> {
+    pub(super) fn merge_tail(&mut self, queue: QueueId, lane: QueueLane, value_wait: bool) -> Option<(&mut P, u64)> {
         if value_wait { return None; }
         match self.queues.get_mut(&queue)?.backlog.back_mut()? {
-            Item::Submit { lane: prev, value_wait: false, payload, .. } if *prev == lane => Some(payload),
+            Item::Submit { lane: prev, value_wait: false, payload, epoch } if *prev == lane => Some((payload, *epoch)),
             _ => None,
         }
     }
@@ -222,9 +221,8 @@ impl<P> Model<P> {
         if q.busy() {
             self.next_epoch += 1;
             let epoch = self.next_epoch;
-            self.outstanding.insert(epoch);
+            self.outstanding.insert(epoch, (weight > 0).then_some(weight));
             if weight > 0 {
-                self.weights.insert(epoch, weight);
                 self.unissued.0 += 1;
                 self.unissued.1 += weight;
             }
@@ -261,7 +259,6 @@ impl<P> Model<P> {
     /// The ticket's submission went to `lane` as `value` (`None`: it failed and
     /// nothing will run, so the queue's position stays).
     pub fn issued(&mut self, queue: QueueId, lane: QueueLane, epoch: u64, waits: Point, value: Option<u64>) {
-        self.settle_weight(epoch);
         let (l, o) = (lane.index(), lane.other().index());
         if let Some(v) = value {
             self.lanes[l].issued = self.lanes[l].issued.max(v);
@@ -269,7 +266,7 @@ impl<P> Model<P> {
             self.label_note_issued(lane, waits);
         }
         if epoch != 0 {
-            self.outstanding.remove(&epoch);
+            self.settle_epoch(epoch);
         }
         let q = self.queues.entry(queue).or_default();
         if let Some(v) = value {
@@ -549,12 +546,12 @@ impl<P> Model<P> {
 
     /// Whether every backlog submission up to `gate` has been issued.
     pub fn passed(&self, gate: u64) -> bool {
-        self.outstanding.first().is_none_or(|&e| e > gate)
+        self.outstanding.first_key_value().is_none_or(|(&e, _)| e > gate)
     }
 
     /// The oldest backlog epoch not yet issued (`u64::MAX` = none).
     pub fn oldest_outstanding(&self) -> u64 {
-        self.outstanding.first().copied().unwrap_or(u64::MAX)
+        self.outstanding.first_key_value().map_or(u64::MAX, |(&e, _)| e)
     }
 
     /// A title queue is gone: its backlog is dropped (nothing of it will run).
@@ -566,8 +563,7 @@ impl<P> Model<P> {
         }
         for item in &q.backlog {
             if let Item::Submit { epoch, .. } = item {
-                self.outstanding.remove(epoch);
-                self.settle_weight(*epoch);
+                self.settle_epoch(*epoch);
             }
         }
         self.ready.retain(|id| *id != queue);

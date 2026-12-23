@@ -16,7 +16,7 @@
 //! (honest fences, held writes, the slot values, the guard table and retire margins) is already
 //! sized for [`MAX_DEPTH`](crate::overlap::MAX_DEPTH). Counters: `ring.eff_depth`, `ring.grown`.
 
-/// The depth `auto` starts at (the fixed default).
+/// The depth `auto` starts at.
 pub(crate) const START: usize = 3;
 /// Submissions looked at before a decision.
 const WINDOW: u32 = 64;
@@ -68,6 +68,7 @@ impl Adapt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overlap::MAX_DEPTH;
 
     fn run(a: &mut Adapt, subs: u32, mut f: impl FnMut(u32) -> (bool, u64)) -> Vec<usize> {
         (0..subs)
@@ -80,20 +81,20 @@ mod tests {
 
     #[test]
     fn a_ring_that_runs_the_gpu_dry_grows_one_bank_a_window_up_to_the_maximum() {
-        let mut a = Adapt::new(START, 8);
-        let grown = run(&mut a, WINDOW * 10, |_| (true, 0));
+        let mut a = Adapt::new(START, MAX_DEPTH);
+        let grown = run(&mut a, WINDOW * MAX_DEPTH as u32, |_| (true, 0));
         assert_eq!(
             grown,
-            vec![4, 5, 6, 7, 8],
+            (START + 1..=MAX_DEPTH).collect::<Vec<_>>(),
             "one bank per window, then it stops"
         );
-        assert_eq!(a.eff(), 8);
+        assert_eq!(a.eff(), MAX_DEPTH);
     }
 
     #[test]
     fn a_late_title_never_grows_it() {
         // Dry but never blocked: nothing waited for a slot, so the ring was not the limit.
-        let mut a = Adapt::new(START, 8);
+        let mut a = Adapt::new(START, MAX_DEPTH);
         assert!(run(&mut a, WINDOW * 20, |_| (false, 0)).is_empty());
         // Blocked but the GPU still has work queued: the ring is doing its job.
         assert!(run(&mut a, WINDOW * 20, |_| (true, 2)).is_empty());
@@ -102,7 +103,7 @@ mod tests {
 
     #[test]
     fn a_few_dry_submissions_are_noise() {
-        let mut a = Adapt::new(START, 8);
+        let mut a = Adapt::new(START, MAX_DEPTH);
         assert!(
             run(&mut a, WINDOW * 20, |i| (
                 true,

@@ -95,3 +95,21 @@ fn a_value_wait_submission_never_merges_either_way() {
     assert_eq!(l.with_tail(Q, QueueLane::Graphics, |_| ()), None, "a value-wait tail is no merge target");
     l.submit_pending_in(m, Q, QueueLane::Graphics, false, pending(1, 4));
 }
+
+#[test]
+fn async_merge_charges_every_slice_and_stops_at_callbacks() {
+    let l = live();
+    let lane = QueueLane::Graphics;
+    // Keep the worker off this queue while we inspect its backlog.
+    assert!(l.submit_pending_in(mode(false, 24), Q, lane, false, pending(1, 0)).is_some());
+    let m = Mode { asynchronous: true, ..mode(true, 24) };
+    for i in 1..=3 {
+        l.submit_pending_in(m, Q, lane, false, pending(1, i));
+    }
+    assert_eq!(tail(l), Some((3, 3, 3)));
+    assert_eq!(l.unissued(), (1, 6), "one slice plus one per call");
+    l.run_after(Q, |_| {});
+    l.submit_pending_in(m, Q, lane, false, pending(1, 4));
+    assert_eq!(tail(l), Some((1, 1, 1)));
+    assert_eq!(l.unissued(), (2, 8));
+}
