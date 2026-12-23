@@ -292,3 +292,11 @@ fn graphics_and_transfer_consts_are_what_the_mapping_assumes() {
     let t = expand_stages(S::ALL_TRANSFER).unwrap();
     assert!(t.contains(S::COPY | S::CLEAR | S::BLIT | S::RESOLVE));
 }
+
+#[test]
+fn all_shading_uav_barrier_clears_all_graphics_and_compute_stages() {
+    let mut s = after(ordered(), &[compute(), draw()]);
+    let b = crate::command::enhanced_memory_barrier(&[[0x1000, 0x1000, 0x10, 0x10]]).unwrap();
+    s.barrier(&b);
+    assert_eq!(s.pre(), None, "ALL_SHADING covers all enabled graphics and compute stages");
+}

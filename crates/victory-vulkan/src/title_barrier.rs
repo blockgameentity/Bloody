@@ -34,6 +34,7 @@ pub const SYNC_SPLIT: u32 = 0x8000_0000;
 const NO_ACCESS: u32 = 0x8000_0000;
 
 static BEFORE_PASS: AtomicU64 = AtomicU64::new(0);
+static BEFORE_PASS_CLAMP: AtomicU64 = AtomicU64::new(0);
 static SPLIT_DROPPED: AtomicU64 = AtomicU64::new(0);
 static GRAPHICS_FREE: AtomicU64 = AtomicU64::new(0);
 
@@ -75,39 +76,59 @@ pub fn legacy_begin_only(flags: impl ExactSizeIterator<Item = u32>) -> bool {
     all
 }
 
-/// The title barrier commands between the `BeginTarget` at `begin` and the pass's first draw, when
-/// only state and memory barriers stand between the two; empty otherwise, and with the switch off.
-/// `batch` says whether the indirect clamp records a batch in front of a command.
-pub(crate) fn before_draws(commands: &[Command], begin: usize, batch: impl Fn(usize) -> bool) -> SmallVec<[usize; 2]> {
+/// Returns the title barrier commands between the `BeginTarget` at `begin` and the pass's first
+/// draw, when only state and memory barriers stand between the two; empty otherwise, and with the
+/// switch off. `batch` says whether the indirect clamp records a batch in front of a command.
+/// When the first draw carries an indirect clamp batch right behind those barriers, also returns
+/// that draw's index so the recorder can run the barriers and clamp batch together before
+/// `vkCmdBeginRendering` (avoiding an empty pass open and close).
+pub(crate) fn before_draws_with_clamp(
+    commands: &[Command],
+    begin: usize,
+    batch: impl Fn(usize) -> bool,
+) -> (SmallVec<[usize; 2]>, Option<usize>) {
     if !early_enabled() {
-        return SmallVec::new();
+        return (SmallVec::new(), None);
     }
-    before_draws_of(commands, begin, batch, crate::bisect::enabled)
+    before_draws_with_clamp_of(commands, begin, batch, crate::bisect::enabled)
 }
 
+#[cfg(test)]
 pub(crate) fn before_draws_of(
     commands: &[Command],
     begin: usize,
     batch: impl Fn(usize) -> bool,
     enabled: impl Fn(&Command, usize) -> bool,
 ) -> SmallVec<[usize; 2]> {
+    before_draws_with_clamp_of(commands, begin, batch, enabled).0
+}
+
+pub(crate) fn before_draws_with_clamp_of(
+    commands: &[Command],
+    begin: usize,
+    batch: impl Fn(usize) -> bool,
+    enabled: impl Fn(&Command, usize) -> bool,
+) -> (SmallVec<[usize; 2]>, Option<usize>) {
     let mut found = SmallVec::new();
     for (index, command) in commands.iter().enumerate().skip(begin + 1) {
-        if batch(index) {
-            break;
-        }
         if !enabled(command, index) {
             continue;
+        }
+        if batch(index) {
+            if !found.is_empty() && crate::stream_opt::is_draw(command) {
+                return (found, Some(index));
+            }
+            break;
         }
         match command {
             // An image barrier may move an attachment of this very pass.
             Command::Barrier(b) if b.iter().all(|b| !matches!(b, Barrier::Image { .. })) => found.push(index),
             c if crate::stream_opt::is_pure_state(c) => {}
-            c if crate::stream_opt::is_draw(c) => return found,
+            c if crate::stream_opt::is_draw(c) => return (found, None),
             _ => break,
         }
     }
-    SmallVec::new()
+    (SmallVec::new(), None)
 }
 
 /// What closing the empty pass of `begin` ordered besides its attachments: the graphics work before
@@ -199,10 +220,16 @@ pub(crate) fn note_pass_end(barriers: &[Barrier]) {
     }
 }
 
+/// Counts a graphics indirect clamp batch hoisted alongside a title barrier before `BeginTarget`.
+pub(crate) fn note_before_pass_clamp() {
+    BEFORE_PASS_CLAMP.fetch_add(1, Relaxed);
+}
+
 /// The counters as fields of the stats file.
 pub fn fields() -> Vec<(String, u64)> {
     [
         ("barrier_title_before_pass", &BEFORE_PASS),
+        ("barrier_title_before_pass_clamp", &BEFORE_PASS_CLAMP),
         ("barrier_title_split_begin_dropped", &SPLIT_DROPPED),
         ("barrier_title_pass_end_graphics_free", &GRAPHICS_FREE),
     ]

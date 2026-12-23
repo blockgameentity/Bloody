@@ -30,8 +30,9 @@ pub fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_CLAMP_PRE").is_ok_and(|v| v.trim() == "scoped"))
 }
 
-/// Stage bits no buffer write happens in (fixed-function reads and attachment output) and the meta
-/// bits that only stand for others ([`expand_stages`] puts the members in).
+/// Stage bits no buffer write happens in (fixed-function reads, attachment output, and stages
+/// Victory does not enable on the device) and the meta bits that only stand for others
+/// ([`expand_stages`] puts the members in).
 const NO_BUFFER_WRITES: S = S::from_raw(
     S::DRAW_INDIRECT.as_raw()
         | S::VERTEX_INPUT.as_raw()
@@ -42,6 +43,9 @@ const NO_BUFFER_WRITES: S = S::from_raw(
         | S::COLOR_ATTACHMENT_OUTPUT.as_raw()
         | S::CONDITIONAL_RENDERING_EXT.as_raw()
         | S::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR.as_raw()
+        | S::TRANSFORM_FEEDBACK_EXT.as_raw()
+        | S::TESSELLATION_CONTROL_SHADER.as_raw()
+        | S::TESSELLATION_EVALUATION_SHADER.as_raw()
         | S::ALL_GRAPHICS.as_raw()
         | S::PRE_RASTERIZATION_SHADERS.as_raw()
         | S::ALL_TRANSFER.as_raw(),

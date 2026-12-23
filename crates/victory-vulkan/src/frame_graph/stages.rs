@@ -136,6 +136,47 @@ pub fn expand_access(access: A) -> Option<A> {
     Some(out)
 }
 
+/// The graphics stages in pipeline order; `DRAW_INDIRECT` also comes before compute.
+const ORDER: [S; 8] = [
+    S::DRAW_INDIRECT,
+    S::INDEX_INPUT,
+    S::VERTEX_ATTRIBUTE_INPUT,
+    S::VERTEX_SHADER,
+    S::EARLY_FRAGMENT_TESTS,
+    S::FRAGMENT_SHADER,
+    S::LATE_FRAGMENT_TESTS,
+    S::COLOR_ATTACHMENT_OUTPUT,
+];
+
+/// `stages` together with every stage logically earlier in pipeline order
+/// (Vulkan Synchronization2 execution dependency source scope).
+pub(crate) fn logically_earlier(stages: S) -> S {
+    let mut out = stages;
+    if let Some(last) = ORDER.iter().rposition(|&s| stages.contains(s)) {
+        ORDER[..last].iter().for_each(|&s| out |= s);
+    }
+    if stages.contains(S::COMPUTE_SHADER) {
+        out |= S::DRAW_INDIRECT;
+    }
+    out
+}
+
+/// `stages` together with every stage logically later in pipeline order
+/// (Vulkan Synchronization2 execution dependency destination scope).
+pub(crate) fn logically_later(stages: S) -> S {
+    let mut out = stages;
+    if let Some(first) = ORDER.iter().position(|&s| stages.contains(s)) {
+        ORDER[first..].iter().for_each(|&s| out |= s);
+    }
+    if stages.contains(S::DRAW_INDIRECT) {
+        out |= S::COMPUTE_SHADER;
+    }
+    out
+}
+
+/// Every stage bit a stage mask in [`Scope`] may name, expanded.
+pub(crate) const ALL_MODELLED: S = EVERYTHING;
+
 /// One global memory dependency, every mask expanded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scope {
@@ -172,7 +213,7 @@ impl Scope {
 /// indirect-clamp batch (`indirect_clamp`) on the GPU before them.
 pub fn work_stages(command: &Command) -> S {
     use Command as C;
-    let graphics = GRAPHICS;
+    let graphics = GRAPHICS & !S::DRAW_INDIRECT;
     let compute = S::COMPUTE_SHADER | S::DRAW_INDIRECT;
     match command {
         C::Barrier(_) => S::empty(),
@@ -183,7 +224,7 @@ pub fn work_stages(command: &Command) -> S {
         | C::DrawIndirectCount { .. }
         | C::DrawIndexedIndirectCount { .. }
         | C::DrawMeshTasksIndirect { .. }
-        | C::DrawMeshTasksIndirectCount { .. } => graphics | compute,
+        | C::DrawMeshTasksIndirectCount { .. } => GRAPHICS | compute,
         // Load and store operations of the pass.
         C::BeginTarget { .. } | C::BeginRendering { .. } | C::EndRendering => graphics,
         C::Dispatch { .. } | C::DispatchIndirect { .. } => compute,

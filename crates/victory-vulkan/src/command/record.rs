@@ -136,10 +136,7 @@ pub fn d3d12_sync_to_stage(sync: u32) -> vk::PipelineStageFlags2 {
         out |= S::INDEX_INPUT;
     }
     if sync & 0x8 != 0 {
-        out |= S::VERTEX_ATTRIBUTE_INPUT
-            | S::VERTEX_SHADER
-            | S::MESH_SHADER_EXT
-            | S::TASK_SHADER_EXT;
+        out |= S::VERTEX_ATTRIBUTE_INPUT | S::PRE_RASTERIZATION_SHADERS;
     }
     if sync & 0x10 != 0 {
         out |= S::FRAGMENT_SHADER;
@@ -161,17 +158,13 @@ pub fn d3d12_sync_to_stage(sync: u32) -> vk::PipelineStageFlags2 {
     }
     if sync & 0x1000 != 0 {
         out |= S::VERTEX_ATTRIBUTE_INPUT
-            | S::VERTEX_SHADER
-            | S::MESH_SHADER_EXT
-            | S::TASK_SHADER_EXT
+            | S::PRE_RASTERIZATION_SHADERS
             | S::FRAGMENT_SHADER
             | S::COMPUTE_SHADER;
     }
     if sync & 0x2000 != 0 {
         out |= S::VERTEX_ATTRIBUTE_INPUT
-            | S::VERTEX_SHADER
-            | S::MESH_SHADER_EXT
-            | S::TASK_SHADER_EXT
+            | S::PRE_RASTERIZATION_SHADERS
             | S::COMPUTE_SHADER;
     }
     out
@@ -257,16 +250,31 @@ pub fn d3d12_access_to_vk(access: u32, is_src: bool) -> vk::AccessFlags2 {
     }
 }
 
+/// Opt-in switch (`VICTORY_BARRIER_DROP_R2R=1`, off by default) to also drop
+/// cross-stage concrete read-to-read enhanced barriers.
+pub fn drop_r2r_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BARRIER_DROP_R2R").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Builds a scoped [`Barrier`] from aggregated D3D12 Enhanced Barrier masks,
 /// returning `None` for pure no-sync barriers and falling back to `Barrier::Memory`
 /// when both stages are `ALL_COMMANDS`.
 pub fn enhanced_memory_barrier(barriers: &[[u32; 4]]) -> Option<Barrier> {
+    enhanced_memory_barrier_with(barriers, drop_r2r_enabled())
+}
+
+/// Inner form of [`enhanced_memory_barrier`] taking the `VICTORY_BARRIER_DROP_R2R` flag.
+pub(crate) fn enhanced_memory_barrier_with(barriers: &[[u32; 4]], drop_cross_r2r: bool) -> Option<Barrier> {
     use super::{ALL_READS, ALL_WRITES};
+    use crate::frame_graph::stages::expand_stages;
     use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
     let mut src_stage = S::NONE;
     let mut dst_stage = S::NONE;
     let mut src_access = A::NONE;
     let mut dst_access = A::NONE;
+    let mut all_concrete_r2r = !barriers.is_empty();
+    let mut all_same_scope_r2r = !barriers.is_empty();
     for &[sync_before, sync_after, acc_before, acc_after] in barriers {
         let s_before = d3d12_sync_to_stage(sync_before);
         let s_after = d3d12_sync_to_stage(sync_after);
@@ -278,8 +286,36 @@ pub fn enhanced_memory_barrier(barriers: &[[u32; 4]]) -> Option<Barrier> {
         if !s_after.is_empty() {
             dst_access |= d3d12_access_to_vk(acc_after, false);
         }
+        // Pure concrete read-to-read: no ALL/SPLIT/unknown sync bits, no COMMON (0),
+        // no NO_ACCESS (0x8000_0000), no DS_READ (0x40, which may close a depth pass),
+        // and no write access bits on either side.
+        let entry_concrete_r2r = sync_before != 0
+            && sync_after != 0
+            && s_before != S::ALL_COMMANDS
+            && s_after != S::ALL_COMMANDS
+            && acc_before != 0
+            && acc_after != 0
+            && acc_before != 0x8000_0000
+            && acc_after != 0x8000_0000
+            && (acc_before | acc_after) & 0x40 == 0
+            && d3d12_access_to_vk(acc_before, true).is_empty()
+            && !d3d12_access_to_vk(acc_after, false).intersects(ALL_WRITES);
+        all_concrete_r2r &= entry_concrete_r2r;
+        if entry_concrete_r2r {
+            let same_scope = matches!(
+                (expand_stages(s_before), expand_stages(s_after)),
+                (Some(eb), Some(ea)) if eb.contains(ea)
+            ) && (acc_before & acc_after == acc_after);
+            all_same_scope_r2r &= same_scope;
+        } else {
+            all_same_scope_r2r = false;
+        }
     }
     if src_stage.is_empty() || dst_stage.is_empty() {
+        return None;
+    }
+    if all_concrete_r2r && (all_same_scope_r2r || drop_cross_r2r) {
+        crate::barrier_census::note_r2r_dropped();
         return None;
     }
     if src_stage == S::ALL_COMMANDS && dst_stage == S::ALL_COMMANDS {
@@ -290,10 +326,12 @@ pub fn enhanced_memory_barrier(barriers: &[[u32; 4]]) -> Option<Barrier> {
     }
     // Always guard `DRAW_INDIRECT` (`vkCmdDispatchIndirect` /
     // `vkCmdDrawMeshTasksIndirectEXT`) when compute or graphics shader stages
-    // participate, so indirect argument writes from compute never race with
-    // the indirect draw/dispatch consumer.
-    if dst_stage.intersects(S::COMPUTE_SHADER | S::ALL_GRAPHICS | S::VERTEX_SHADER)
-        || src_stage.intersects(S::COMPUTE_SHADER)
+    // participate in a write barrier, so indirect argument writes from compute
+    // never race with the indirect draw/dispatch consumer. Pure read-to-read
+    // barriers carry no writes to make visible to indirect command fetch.
+    if (!src_access.is_empty()
+        && (dst_stage.intersects(S::COMPUTE_SHADER | S::ALL_GRAPHICS | S::VERTEX_SHADER)
+            || src_stage.intersects(S::COMPUTE_SHADER)))
         || dst_access.contains(A::INDIRECT_COMMAND_READ)
     {
         dst_stage |= S::DRAW_INDIRECT;
@@ -659,6 +697,13 @@ impl CommandBuffer<'_> {
             }
         }
         super::reduce::globals(&mut memory);
+        let dropped = super::reduce::same_layout_images(&memory, &mut images);
+        if dropped > 0 {
+            crate::barrier_census::note_same_layout_dropped(dropped);
+        }
+        if memory.is_empty() && images.is_empty() {
+            return;
+        }
         crate::barrier_census::call(&memory, &images);
         let dependency = vk::DependencyInfo::default()
             .memory_barriers(&memory)
