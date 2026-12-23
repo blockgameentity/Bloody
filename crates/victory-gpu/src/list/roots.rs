@@ -362,8 +362,19 @@ pub(crate) fn parameters_of(list: super::This, compute: bool) -> Vec<(u32, u64)>
 /// recording side by side it named another list's tables. `VICTORY_ROOTS_GLOBAL=1` restores
 /// the old global snapshot.
 pub(crate) fn parameters_in(list: super::This, compute: bool) -> Vec<(u32, u64)> {
-    static GLOBAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *GLOBAL.get_or_init(|| std::env::var_os("VICTORY_ROOTS_GLOBAL").is_some_and(|v| v == "1")) {
+    static GLOBAL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    #[cold]
+    fn init_global() -> bool {
+        let on = std::env::var_os("VICTORY_ROOTS_GLOBAL").is_some_and(|v| v == "1");
+        GLOBAL.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        on
+    }
+    let global = match GLOBAL.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_global(),
+    };
+    if global {
         return parameters(compute);
     }
     let w = which(compute);
@@ -408,9 +419,6 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
     super::heap_roots::flush_urgent();
     let id = list as usize;
     let w = which(compute);
-    let needs_full_roots = victory_vulkan::desc_heap::asked_once()
-        || crate::frame_dump::active()
-        || super::table_mirror::active();
     enum Action {
         Clean(u64, Option<u32>),
         Publish {
@@ -439,7 +447,10 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
             let sync_last = entry.last_needs_sync[w];
             entry.last_needs_sync[w] = false;
             let addrs = collect_roots_masked(&entry.roots[w], entry.addr_mask[w]);
-            let has_roots = needs_full_roots || sync_last;
+            let has_roots = sync_last
+                || victory_vulkan::desc_heap::asked_once()
+                || crate::frame_dump::active()
+                || super::table_mirror::active();
             if has_roots {
                 roots_buf.write(entry.roots[w]);
             }
@@ -456,7 +467,9 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
             Action::Clean(entry.meta.heap_dev(w), offset)
         }
     });
-    owed::pay(due);
+    if !due.is_empty() {
+        owed::pay(due);
+    }
     super::ei_phase::mark(super::ei_phase::Phase::FlushLists);
     match action {
         Action::Clean(last_heap, offset) => {
@@ -469,6 +482,9 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
                 return (None, offset);
             }
             // Bindless heap base address changed: republish with the new word.
+            let needs_full_roots = victory_vulkan::desc_heap::asked_once()
+                || crate::frame_dump::active()
+                || super::table_mirror::active();
             let (addrs, has_roots, consts, table_mask, meta) = with_list(id, |lists| {
                 let Some(entry) = lists.get(&id) else {
                     if needs_full_roots {

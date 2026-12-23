@@ -61,7 +61,16 @@ pub(super) fn device_words_addrs(
     consts: &ConstantSnapshot,
     precomputed_heap: Option<Option<(u32, u64)>>,
 ) -> (SmallVec<[(u32, u64); 16]>, u64) {
-    let mut words: SmallVec<[(u32, u64); 16]> = SmallVec::with_capacity(addrs.len() + 2);
+    let const_slots: usize = if consts.is_empty() {
+        0
+    } else {
+        consts
+            .iter()
+            .map(|&(_, _, len)| usize::from(len).min(MAX_CONSTANTS).div_ceil(2) + 1)
+            .sum()
+    };
+    let mut words: SmallVec<[(u32, u64); 16]> =
+        SmallVec::with_capacity(addrs.len() + const_slots + 2);
     let rtv_bounds = crate::rtv_ranges::bounds_snapshot();
     crate::resource::resolve_roots_into(
         addrs,
@@ -99,7 +108,9 @@ fn finish(
     pack_constants(consts, &mut words);
     let heap = precomputed_heap.unwrap_or_else(super::super::heap_roots::word);
     let heap_dev = heap.map_or(0, |(_, dev)| dev);
-    words.extend(heap);
+    if let Some(h) = heap {
+        words.push(h);
+    }
     if let Some(roots) = roots {
         if victory_vulkan::desc_heap::asked_once() {
             words.extend(super::super::heap_index::for_publish(roots));

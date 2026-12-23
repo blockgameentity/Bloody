@@ -116,6 +116,16 @@ fn fast_cache_skips_owns_until_generation_changes_and_ignores_odd_gen() {
     go(0, 64, true);
     go(0, 64, true);
     assert!(owns_calls.get() > before);
+
+    // Widened 128-entry table stays in bounds and avoids thrashing across distinct slots.
+    assert_eq!(FAST_SLOTS, 128);
+    let mut distinct = std::collections::HashSet::new();
+    for i in 0..64u64 {
+        let slot = fast_slot(0x7f00_0000 + i * 0x40, 16);
+        assert!(slot < FAST_SLOTS);
+        distinct.insert(slot);
+    }
+    assert!(distinct.len() > 16, "128-slot hash spreads addresses well beyond old 16 slots");
 }
 
 /// 300 distinct argument slots, each noted 40 times: 12,000 calls.

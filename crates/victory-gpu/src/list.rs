@@ -1278,6 +1278,7 @@ mod record_call {
                 .saturating_mul(u64::from(stride))
                 .saturating_add(min_bytes)
         };
+        // Must run even when `!vram_tiles::owns`: `keep_whole` calls `vram_shadow::check_view` first.
         crate::phys::vram_tiles::keep_whole(address, needed);
         super::ei_phase::mark(super::ei_phase::Phase::KeepWhole);
         let Some(args) = crate::resource::device_span_for(address, needed) else {
@@ -1579,7 +1580,11 @@ extern "win64" fn execute_indirect(
         return;
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    let counter = if count.is_null() {
+        None
+    } else {
+        crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset)
+    };
     ei_phase::mark(ei_phase::Phase::Sig);
     let mut ran = false;
     if let ([[kind, ..]], Some(address)) = (args, address)
@@ -1624,7 +1629,7 @@ extern "win64" fn execute_indirect(
         ei_phase::mark(ei_phase::Phase::Stats);
         if *kind == 2 || *kind == 105 {
             crate::compute_hooks::run(this as usize, false);
-        } else {
+        } else if crate::compute_hooks::tex_trace_active() {
             crate::args_snap::tex_trace::draw(this);
         }
         ei_phase::mark(ei_phase::Phase::ComputeHooks);

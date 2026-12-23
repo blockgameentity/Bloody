@@ -34,13 +34,26 @@ thread_local! {
     pub(super) static TEST_ON: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+static ENABLED: AtomicU8 = AtomicU8::new(0);
+
+#[cold]
+fn init_enabled() -> bool {
+    let on = std::env::var_os("VICTORY_HEAP_LIGHT_PUBLISH").is_none_or(|v| v != "0");
+    ENABLED.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+#[inline]
 pub(super) fn enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_ON.with(std::cell::Cell::get) {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_LIGHT_PUBLISH").is_none_or(|v| v != "0"))
+    match ENABLED.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_enabled(),
+    }
 }
 
 /// The light path applies: on, and the first publish stamped the heap.
@@ -90,22 +103,24 @@ pub(super) fn publish_light() -> Option<(u32, u64)> {
     if dev != 0 {
         return Some((RESOURCE_HEAP_SLOT, dev));
     }
-    let start = {
+    let mut tried_import_for: Option<(u64, u32)> = None;
+    let start = loop {
         let heap = HEAP_LOCK.lock(&HEAP);
         if heap.start == 0 || heap.count == 0 {
             return None;
         }
         let already = IMPORTED_START.load(Ordering::Acquire) == heap.start
             && IMPORTED_COUNT.load(Ordering::Acquire) == heap.count;
-        if !already {
-            let _watch = super::super::stamp_stall::enter(super::super::stamp_stall::Kind::Import, heap.start);
-            let span = u64::from(heap.count).saturating_mul(heap.step);
-            if crate::resource::import_span(heap.start, span).is_some() {
-                IMPORTED_COUNT.store(heap.count, Ordering::Relaxed);
-                IMPORTED_START.store(heap.start, Ordering::Release);
-            }
+        let key = (heap.start, heap.count);
+        if !already && tried_import_for != Some(key) {
+            let step = heap.step;
+            let epoch = *IMPORT_EPOCH_LOCK.lock();
+            drop(heap);
+            tried_import_for = Some(key);
+            let _ = ensure_imported(key.0, key.1, step, epoch);
+            continue;
         }
-        heap.start
+        break heap.start;
     };
     let dev = crate::resource::device_address_of(start);
     LIGHT_CALLER.fetch_add(1, Ordering::Relaxed);

@@ -607,8 +607,10 @@ pub(super) fn stamp(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<S
     let (buf, size) = (lean.buf, lean.size);
     let mut memo = Fill::begin(words);
     lean.note_unordered();
-    let since = super::stamp_index::epoch();
-    let keys = Keys::now();
+    let (keys, since) = match scan_keys_and_epoch() {
+        Some((k, since)) => (Some(k), since),
+        None => (None, super::stamp_index::epoch()),
+    };
     let size64 = u64::from(size);
     let (dev, len) = match keys.and_then(|k| lookup(&k, buf, size)) {
         Some(dev) => {
