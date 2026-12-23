@@ -59,6 +59,21 @@ pub(super) fn linear_mip0(ptr: *const u8, desc: &ResourceDesc, needed: u64) -> O
 
 /// 4 MiB address buckets for O(1) overlap queries in [`memory_changed`].
 const BUCKET_SHIFT: u32 = 22;
+const KEY_SHARDS: usize = 64;
+const BUCKET_SHARDS: usize = 64;
+
+#[inline]
+fn key_shard_idx(key: usize) -> usize {
+    let mut x = key as u64 >> 4;
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    ((x ^ (x >> 33)) as usize) & (KEY_SHARDS - 1)
+}
+
+#[inline]
+fn bucket_shard_idx(bucket: u64) -> usize {
+    (bucket.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize & (BUCKET_SHARDS - 1)
+}
 
 #[derive(Clone)]
 struct MadeRecord {
@@ -71,24 +86,105 @@ struct MadeRecord {
     hash: Option<u64>,
 }
 
-#[derive(Default)]
-struct MadeIndex {
-    by_key: FxHashMap<usize, MadeRecord>,
-    buckets: FxHashMap<u64, Vec<(usize, u64, u64)>>,
+#[repr(align(64))]
+struct KeyShard {
+    map: RwLock<Option<FxHashMap<usize, MadeRecord>>>,
+    count: std::sync::atomic::AtomicUsize,
 }
 
-impl MadeIndex {
-    fn insert(
-        &mut self,
-        key: usize,
-        start: u64,
-        end: u64,
-        phys: Option<PhysKey>,
-        is_placed: bool,
-        writable: bool,
-        hash: Option<u64>,
-    ) {
-        if let Some(old) = self.by_key.insert(
+impl KeyShard {
+    const fn new() -> Self {
+        Self {
+            map: RwLock::new(None),
+            count: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+#[repr(align(64))]
+struct BucketShard {
+    map: RwLock<Option<FxHashMap<u64, Vec<(usize, u64, u64)>>>>,
+    count: std::sync::atomic::AtomicUsize,
+}
+
+impl BucketShard {
+    const fn new() -> Self {
+        Self {
+            map: RwLock::new(None),
+            count: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+/// The title memory each image in [`UPLOADED`] was made from, split into 64
+/// key shards and 64 4-MiB-bucket shards so concurrent `tex-make` uploads,
+/// `retire` calls, and `memory_changed` queries never contend on one global
+/// write lock or nest `MADE_FROM` -> `PHYS_IMAGES` locks.
+static BY_KEY: [KeyShard; KEY_SHARDS] = [const { KeyShard::new() }; KEY_SHARDS];
+static BUCKETS: [BucketShard; BUCKET_SHARDS] = [const { BucketShard::new() }; BUCKET_SHARDS];
+
+/// Lock-free bounding box of all ranges in [`BY_KEY`] / [`BUCKETS`].
+static MADE_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static MADE_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn add_to_buckets(key: usize, start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    let b0 = start >> BUCKET_SHIFT;
+    let b1 = (end - 1) >> BUCKET_SHIFT;
+    for b in b0..=b1 {
+        let shard = &BUCKETS[bucket_shard_idx(b)];
+        let mut guard = shard.map.write();
+        let map = guard.get_or_insert_with(FxHashMap::default);
+        let list = map.entry(b).or_default();
+        list.push((key, start, end));
+        shard.count.store(map.len(), Ordering::Release);
+    }
+}
+
+fn remove_exact_from_buckets(key: usize, start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    let b0 = start >> BUCKET_SHIFT;
+    let b1 = (end - 1) >> BUCKET_SHIFT;
+    for b in b0..=b1 {
+        let shard = &BUCKETS[bucket_shard_idx(b)];
+        if shard.count.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        let mut guard = shard.map.write();
+        if let Some(map) = guard.as_mut()
+            && let Some(list) = map.get_mut(&b)
+        {
+            list.retain(|&(k, s, e)| !(k == key && s == start && e == end));
+            if list.is_empty() {
+                map.remove(&b);
+                shard.count.store(map.len(), Ordering::Release);
+            }
+        }
+    }
+}
+
+fn insert_made(
+    key: usize,
+    start: u64,
+    end: u64,
+    phys: Option<PhysKey>,
+    is_placed: bool,
+    writable: bool,
+    hash: Option<u64>,
+) {
+    // Update the lock-free bounding box before publishing into `BY_KEY`/`BUCKETS`
+    // so concurrent `memory_changed` queries never skip a newly inserted span.
+    MADE_MIN.fetch_min(start, Ordering::Release);
+    MADE_MAX.fetch_max(end, Ordering::Release);
+    let detach_old = {
+        let shard = &BY_KEY[key_shard_idx(key)];
+        let mut guard = shard.map.write();
+        let map = guard.get_or_insert_with(FxHashMap::default);
+        let prev = map.insert(
             key,
             MadeRecord {
                 start,
@@ -98,139 +194,114 @@ impl MadeIndex {
                 writable,
                 hash,
             },
-        ) {
-            self.remove_from_buckets(key, old.start, old.end);
-            if let Some(old_pk) = old.phys
-                && Some(&old_pk) != phys.as_ref()
-            {
-                phys_cache::detach_va(&old_pk, key, false);
+        );
+        if prev.is_none() {
+            shard.count.fetch_add(1, Ordering::Release);
+        }
+        // Strict lock order: `BY_KEY[key]` -> `BUCKETS[bucket]`.
+        // Holding `BY_KEY` across bucket updates prevents races where a
+        // concurrent `remove_made` runs between `BY_KEY` and `BUCKETS` updates.
+        if let Some(old_rec) = prev {
+            if old_rec.start != start || old_rec.end != end {
+                remove_exact_from_buckets(key, old_rec.start, old_rec.end);
+                add_to_buckets(key, start, end);
             }
+            old_rec.phys.filter(|old_pk| Some(old_pk) != phys.as_ref())
+        } else {
+            add_to_buckets(key, start, end);
+            None
         }
-        if end <= start {
-            return;
-        }
-        let b0 = start >> BUCKET_SHIFT;
-        let b1 = (end - 1) >> BUCKET_SHIFT;
-        for b in b0..=b1 {
-            self.buckets.entry(b).or_default().push((key, start, end));
-        }
+    };
+    // Always detach outside `BY_KEY` and `BUCKETS` locks.
+    if let Some(old_pk) = detach_old {
+        phys_cache::detach_va(&old_pk, key, false);
     }
+}
 
-    fn remove(&mut self, key: usize) -> Option<PhysKey> {
-        if let Some(old) = self.by_key.remove(&key) {
-            self.remove_from_buckets(key, old.start, old.end);
-            return old.phys;
-        }
-        None
+fn remove_made(key: usize) -> Option<PhysKey> {
+    let shard = &BY_KEY[key_shard_idx(key)];
+    if shard.count.load(Ordering::Acquire) == 0 {
+        return None;
     }
+    let old = {
+        let mut guard = shard.map.write();
+        let prev = guard.as_mut().and_then(|m| m.remove(&key))?;
+        shard.count.fetch_sub(1, Ordering::Release);
+        // Strict lock order: `BY_KEY[key]` -> `BUCKETS[bucket]`.
+        remove_exact_from_buckets(key, prev.start, prev.end);
+        prev
+    };
+    old.phys
+}
 
-    fn remove_from_buckets(&mut self, key: usize, start: u64, end: u64) {
-        if end <= start {
-            return;
-        }
-        let b0 = start >> BUCKET_SHIFT;
-        let b1 = (end - 1) >> BUCKET_SHIFT;
-        for b in b0..=b1 {
-            if let Some(list) = self.buckets.get_mut(&b) {
-                list.retain(|&(k, _, _)| k != key);
-                if list.is_empty() {
-                    self.buckets.remove(&b);
-                }
-            }
-        }
+fn overlapping_made(start: u64, end: u64) -> Vec<(usize, Option<PhysKey>, bool, u64, u64)> {
+    if end <= start {
+        return Vec::new();
     }
-
-    fn overlapping(&self, start: u64, end: u64) -> Vec<(usize, Option<PhysKey>, bool, u64, u64)> {
-        if end <= start {
-            return Vec::new();
+    let b0 = start >> BUCKET_SHIFT;
+    let b1 = (end - 1) >> BUCKET_SHIFT;
+    let mut candidates = Vec::new();
+    let mut seen: Option<FxHashSet<usize>> = (b1 > b0).then(FxHashSet::default);
+    for b in b0..=b1 {
+        let shard = &BUCKETS[bucket_shard_idx(b)];
+        if shard.count.load(Ordering::Acquire) == 0 {
+            continue;
         }
-        let b0 = start >> BUCKET_SHIFT;
-        let b1 = (end - 1) >> BUCKET_SHIFT;
-        let mut hit = Vec::new();
-        let mut seen: Option<FxHashSet<usize>> = (b1 > b0).then(FxHashSet::default);
-        for b in b0..=b1 {
-            if let Some(list) = self.buckets.get(&b) {
-                for &(key, s, e) in list {
-                    if s < end && start < e {
-                        if let Some(set) = seen.as_mut()
-                            && !set.insert(key)
-                        {
-                            continue;
-                        }
-                        let rec = self.by_key.get(&key);
-                        let phys = rec.and_then(|v| v.phys.clone());
-                        let writable = rec.is_some_and(|v| v.writable);
-                        hit.push((key, phys, writable, s, e));
+        let guard = shard.map.read();
+        if let Some(list) = guard.as_ref().and_then(|m| m.get(&b)) {
+            for &(key, s, e) in list {
+                if s < end && start < e {
+                    if let Some(set) = seen.as_mut()
+                        && !set.insert(key)
+                    {
+                        continue;
                     }
+                    candidates.push(key);
                 }
             }
         }
-        hit
     }
-
-    fn hash_of(&self, key: usize) -> Option<(u64, u64, Option<u64>)> {
-        self.by_key.get(&key).map(|r| (r.start, r.end, r.hash))
-    }
-
-    fn span_of(&self, key: usize) -> Option<(u64, u64)> {
-        self.by_key.get(&key).map(|r| (r.start, r.end))
-    }
-
-    fn sample_window(&self, cursor: usize, limit: usize) -> (usize, Vec<(usize, u64, u64)>) {
-        let len = self.by_key.len();
-        if len == 0 || limit == 0 {
-            return (0, Vec::new());
+    // All `BUCKETS` guards are dropped before acquiring any `BY_KEY` guard.
+    let mut hit = Vec::with_capacity(candidates.len());
+    for key in candidates {
+        let shard = &BY_KEY[key_shard_idx(key)];
+        if shard.count.load(Ordering::Acquire) == 0 {
+            continue;
         }
-        let start_idx = cursor % len;
-        let take = limit.min(len);
-        let mut out = Vec::with_capacity(take);
-        for (&key, rec) in self.by_key.iter().skip(start_idx).take(take) {
-            if rec.is_placed {
-                out.push((key, rec.start, rec.end));
-            }
-        }
-        if start_idx + take > len {
-            let wrap = (start_idx + take) - len;
-            for (&key, rec) in self.by_key.iter().take(wrap) {
-                if rec.is_placed {
-                    out.push((key, rec.start, rec.end));
-                }
-            }
-        }
-        ((start_idx + take) % len, out)
-    }
-
-    fn placed_readonly_keys(&self) -> Vec<usize> {
-        self.by_key
-            .iter()
-            .filter_map(|(&key, rec)| (rec.is_placed && !rec.writable).then_some(key))
-            .collect()
-    }
-
-    fn shrink(&mut self) {
-        if self.by_key.capacity() > self.by_key.len().saturating_mul(4).max(4096) {
-            self.by_key
-                .shrink_to(self.by_key.len().saturating_mul(2).max(2048));
-        }
-        if self.buckets.capacity() > self.buckets.len().saturating_mul(4).max(1024) {
-            self.buckets
-                .shrink_to(self.buckets.len().saturating_mul(2).max(512));
+        let guard = shard.map.read();
+        let Some(rec) = guard.as_ref().and_then(|m| m.get(&key)) else {
+            continue;
+        };
+        if rec.start < end && start < rec.end {
+            hit.push((key, rec.phys.clone(), rec.writable, rec.start, rec.end));
         }
     }
+    hit
 }
 
-/// The title memory each image in [`UPLOADED`] was made from, indexed by 4 MiB
-/// buckets behind an `RwLock` so concurrent DirectStorage workers never
-/// contend or O(N)-scan 40k textures in [`memory_changed`].
-static MADE_FROM: std::sync::OnceLock<RwLock<MadeIndex>> = std::sync::OnceLock::new();
-
-fn made_from() -> &'static RwLock<MadeIndex> {
-    MADE_FROM.get_or_init(|| RwLock::new(MadeIndex::default()))
+fn hash_of_made(key: usize) -> Option<(u64, u64, Option<u64>)> {
+    let shard = &BY_KEY[key_shard_idx(key)];
+    if shard.count.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    shard
+        .map
+        .read()
+        .as_ref()
+        .and_then(|m| m.get(&key).map(|r| (r.start, r.end, r.hash)))
 }
 
-/// Lock-free bounding box of all ranges in [`MADE_FROM`].
-static MADE_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
-static MADE_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn span_of_made(key: usize) -> Option<(u64, u64)> {
+    let shard = &BY_KEY[key_shard_idx(key)];
+    if shard.count.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    shard
+        .map
+        .read()
+        .as_ref()
+        .and_then(|m| m.get(&key).map(|r| (r.start, r.end)))
+}
 
 /// Notes that the image for `key` was just filled from `start..start + len`.
 #[cfg(test)]
@@ -259,25 +330,17 @@ pub(super) fn uploaded_with_phys(
     super::mapped::keep_shadow(key, start, len);
     let end = start.saturating_add(len);
     let hash = super::content_hash::of(start, end);
-    made_from()
-        .write()
-        .insert(key, start, end, phys, is_placed, false, hash);
-    MADE_MIN.fetch_min(start, Ordering::Release);
-    MADE_MAX.fetch_max(end, Ordering::Release);
+    insert_made(key, start, end, phys, is_placed, false, hash);
 }
 
 /// Tracks a `gpu_writable` title-address resource (`0x2000...` RT/UAV/DSV) in
-/// [`MADE_FROM`] solely for VA-remap detachment of its `PhysCache` entry and
-/// `Target` retirement (never marks it `DIRTY` for CPU re-upload).
+/// [`BY_KEY`] / [`BUCKETS`] solely for VA-remap detachment of its `PhysCache`
+/// entry and `Target` retirement (never marks it `DIRTY` for CPU re-upload).
 pub(super) fn track_writable_phys(key: usize, start: u64, len: u64, phys: PhysKey) {
     let end = start.saturating_add(len);
     #[cfg(target_os = "linux")]
     crate::phys::clip::rt_backed(start, len);
-    made_from()
-        .write()
-        .insert(key, start, end, Some(phys), false, true, None);
-    MADE_MIN.fetch_min(start, Ordering::Release);
-    MADE_MAX.fetch_max(end, Ordering::Release);
+    insert_made(key, start, end, Some(phys), false, true, None);
 }
 
 /// The bytes a texture's image is read from: its whole layout when it is
@@ -298,7 +361,7 @@ pub(crate) fn memory_changed_kind(start: u64, end: u64, content_changed: bool) -
     if end <= MADE_MIN.load(Ordering::Acquire) || start >= MADE_MAX.load(Ordering::Acquire) {
         return 0;
     }
-    let hit = made_from().read().overlapping(start, end);
+    let hit = overlapping_made(start, end);
     if hit.is_empty() {
         return 0;
     }
@@ -367,7 +430,7 @@ fn same_content(key: usize) -> bool {
     if !ch::enabled() {
         return false;
     }
-    let Some((s, e, h)) = made_from().read().hash_of(key) else { return false };
+    let Some((s, e, h)) = hash_of_made(key) else { return false };
     let same = ch::unchanged(s, e, h);
     match same {
         Some(true) => ch::SAME.fetch_add(1, Ordering::Relaxed),
@@ -398,7 +461,7 @@ pub(super) fn sweep_abandoned(abandoned: Vec<(usize, u64, u64)>, frame: u64) -> 
             }
             continue;
         }
-        let rec = made_from().read().hash_of(key);
+        let rec = hash_of_made(key);
         match rec.and_then(|(s, e, h)| ch::unchanged(s, e, h)) {
             Some(true) => {
                 if !super::dirty::forget_if_quiet(key, seq) {
@@ -423,20 +486,82 @@ pub(super) fn abandoned_dirty(max_dirty_frame: u64) -> Vec<(usize, u64, u64)> {
     super::dirty::abandoned_marks(max_dirty_frame)
 }
 
-/// Samples up to `limit` placed entries in `MADE_FROM` starting at `cursor`
-/// and returns `(next_cursor, entries)` for unmapped-memory reclamation.
+/// Samples placed entries across `BY_KEY` shards starting at `cursor` until
+/// at least `limit` entries are visited (or all shards are walked), returning
+/// `(next_cursor, entries)` for unmapped-memory reclamation.
 pub(super) fn sample_made_window(cursor: usize, limit: usize) -> (usize, Vec<(usize, u64, u64)>) {
-    made_from().read().sample_window(cursor, limit)
+    if limit == 0 {
+        return (cursor % KEY_SHARDS, Vec::new());
+    }
+    let start_shard = cursor % KEY_SHARDS;
+    let mut visited = 0usize;
+    let mut out = Vec::with_capacity(limit.min(2048));
+    let mut next_shard = start_shard;
+    for step in 0..KEY_SHARDS {
+        let idx = (start_shard + step) % KEY_SHARDS;
+        next_shard = (idx + 1) % KEY_SHARDS;
+        let shard = &BY_KEY[idx];
+        if shard.count.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        let guard = shard.map.read();
+        if let Some(map) = guard.as_ref() {
+            visited = visited.saturating_add(map.len());
+            for (&key, rec) in map {
+                if rec.is_placed {
+                    out.push((key, rec.start, rec.end));
+                }
+            }
+        }
+        if visited >= limit {
+            break;
+        }
+    }
+    (next_shard, out)
 }
 
-/// Returns all placed read-only keys tracked in `MADE_FROM`.
+/// Returns all placed read-only keys tracked in `BY_KEY`.
 pub(super) fn placed_readonly_keys() -> Vec<usize> {
-    made_from().read().placed_readonly_keys()
+    let mut out = Vec::new();
+    for shard in &BY_KEY {
+        if shard.count.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        let guard = shard.map.read();
+        if let Some(map) = guard.as_ref() {
+            out.reserve(map.len());
+            for (&key, rec) in map {
+                if rec.is_placed && !rec.writable {
+                    out.push(key);
+                }
+            }
+        }
+    }
+    out
 }
 
-/// Shrinks `MADE_FROM` backing maps if their capacity far exceeds live entries.
+/// Shrinks `BY_KEY` and `BUCKETS` shard backing maps if capacity far exceeds live entries.
 pub(super) fn shrink() {
-    made_from().write().shrink();
+    for shard in &BY_KEY {
+        if shard.count.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        if let Some(map) = shard.map.write().as_mut()
+            && map.capacity() > map.len().saturating_mul(4).max(64)
+        {
+            map.shrink_to(map.len().saturating_mul(2).max(32));
+        }
+    }
+    for shard in &BUCKETS {
+        if shard.count.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        if let Some(map) = shard.map.write().as_mut()
+            && map.capacity() > map.len().saturating_mul(4).max(16)
+        {
+            map.shrink_to(map.len().saturating_mul(2).max(8));
+        }
+    }
 }
 
 static MISSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -522,7 +647,7 @@ impl Drop for RetiredTarget {
 /// memory as it is now. The old image may still be named by a list in flight,
 /// so it is handed to `crate::remap` and freed once the GPU is past it.
 pub(crate) fn span_of(key: usize) -> Option<(u64, u64)> {
-    made_from().read().span_of(key)
+    span_of_made(key)
 }
 
 pub(crate) fn retire(key: usize) {
@@ -530,7 +655,7 @@ pub(crate) fn retire(key: usize) {
     crate::hazard::forget(key);
     super::depth_twin::unregister_depth_uav_twin(key);
     UPLOADED.remove(key);
-    if let Some(pk) = made_from().write().remove(key) {
+    if let Some(pk) = remove_made(key) {
         phys_cache::detach_va(&pk, key, false);
     }
     super::dirty::forget(key);
@@ -682,7 +807,7 @@ mod tests {
         let desc = ResourceDesc::sampled(41, 64, 64);
         let key = 0xC0DE_0001usize;
         uploaded(key, start, 0x4000, &desc);
-        made_from().write().insert(key, start, end, None, true, false, Some(hash));
+        insert_made(key, start, end, None, true, false, Some(hash));
         assert_eq!(memory_changed(start, start + 0x100), 1);
         std::thread::sleep(std::time::Duration::from_millis(60));
         assert!(!stale(key), "same bytes: the image stays");
@@ -702,8 +827,8 @@ mod tests {
         let end = start + 0x2000;
         let Some(hash) = crate::target::content_hash::of(start, end) else { return };
         let (same, diff) = (0xC0DE_0002usize, 0xC0DE_0003usize);
-        made_from().write().insert(same, start, end, None, true, false, Some(hash));
-        made_from().write().insert(diff, start, end, None, true, false, Some(hash ^ 1));
+        insert_made(same, start, end, None, true, false, Some(hash));
+        insert_made(diff, start, end, None, true, false, Some(hash ^ 1));
         crate::target::dirty::mark_at([same, diff], 1, 1);
         let marks = abandoned_dirty(1);
         // A sweep spends a bounded time and leaves the rest of the marks for the next one, so on a loaded
@@ -743,16 +868,25 @@ mod tests {
         assert!(!stale(99));
         // Remap detaches/retires the writable entry cleanly without marking dirty.
         assert_eq!(memory_changed_kind(0x9000_0000, 0x9000_1000, false), 0);
-        assert!(made_from().read().by_key.get(&99).is_none());
+        assert!(span_of_made(99).is_none());
     }
 
     #[test]
     fn overlapping_deduplicates_multi_bucket_textures() {
-        let mut idx = MadeIndex::default();
+        let _serial = crate::test_serial::lock();
+        let key = 0xBEEF_0042usize;
         // Spans 3 consecutive 4 MiB buckets (0x0040_0000..0x00C0_0000).
-        idx.insert(42, 0x0030_0000, 0x00D0_0000, None, true, false, None);
-        let hits = idx.overlapping(0x0020_0000, 0x00E0_0000);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].0, 42);
+        insert_made(key, 0x0030_0000, 0x00D0_0000, None, true, false, None);
+        // Re-inserting the exact same span must not duplicate bucket entries.
+        insert_made(key, 0x0030_0000, 0x00D0_0000, None, true, false, Some(7));
+        let hits = overlapping_made(0x0020_0000, 0x00E0_0000);
+        assert_eq!(hits.iter().filter(|h| h.0 == key).count(), 1);
+        assert_eq!(hash_of_made(key), Some((0x0030_0000, 0x00D0_0000, Some(7))));
+        // Moving the span removes the old bucket entries cleanly.
+        insert_made(key, 0x0130_0000, 0x0140_0000, None, true, false, Some(8));
+        assert!(overlapping_made(0x0020_0000, 0x00E0_0000).iter().all(|h| h.0 != key));
+        assert_eq!(overlapping_made(0x0130_0000, 0x0140_0000).iter().filter(|h| h.0 == key).count(), 1);
+        retire(key);
+        assert!(overlapping_made(0x0130_0000, 0x0140_0000).iter().all(|h| h.0 != key));
     }
 }

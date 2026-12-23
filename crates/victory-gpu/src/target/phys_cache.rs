@@ -157,27 +157,67 @@ impl<T> PhysCache<T> {
         });
     }
 
-    fn remove_entry(&mut self, key: &PhysKey) -> bool {
-        let Some((stored, old)) = self.entries.remove_entry(key) else {
-            return false;
-        };
+    fn remove_entry(&mut self, key: &PhysKey) -> Option<bool> {
+        let (stored, old) = self.entries.remove_entry(key)?;
         self.unindex_key(&stored, old.span);
-        true
+        Some(old.shader_read_only)
     }
 
     // Ok(None) is the common miss. Only a dead weak reference needs a writer.
+    #[cfg(test)]
     fn probe(
         &self,
         key: &PhysKey,
         base: u32,
         want_read_only: Option<bool>,
     ) -> Result<Option<(Arc<T>, u32, u32, bool)>, ()> {
-        let Some(entry) = self.entries.get(key) else { return Ok(None) };
-        if entry.from > base || want_read_only.is_some_and(|w| w != entry.shader_read_only) {
-            return Ok(None);
+        match self.probe_detailed(key, base, want_read_only) {
+            ProbeResult::Hit(h) => Ok(Some(h)),
+            ProbeResult::Dead => Err(()),
+            ProbeResult::Absent | ProbeResult::RoMismatch | ProbeResult::FromTooHigh => Ok(None),
         }
-        let item = entry.item.upgrade().ok_or(())?;
-        Ok(Some((item, entry.from, entry.mip_shift, entry.shader_read_only)))
+    }
+
+    fn probe_detailed(
+        &self,
+        key: &PhysKey,
+        base: u32,
+        want_read_only: Option<bool>,
+    ) -> ProbeResult<T> {
+        let Some(entry) = self.entries.get(key) else {
+            return ProbeResult::Absent;
+        };
+        if want_read_only.is_some_and(|w| w != entry.shader_read_only) {
+            return ProbeResult::RoMismatch;
+        }
+        if entry.from > base {
+            return ProbeResult::FromTooHigh;
+        }
+        match entry.item.upgrade() {
+            Some(item) => ProbeResult::Hit((item, entry.from, entry.mip_shift, entry.shader_read_only)),
+            None => ProbeResult::Dead,
+        }
+    }
+
+    #[inline]
+    fn would_skip_record(&self, key: &PhysKey, from: u32, shader_read_only: bool) -> bool {
+        self.entries.get(key).is_some_and(|existing| {
+            existing.from <= from
+                && existing.shader_read_only == shader_read_only
+                && existing.item.strong_count() > 0
+        })
+    }
+
+    #[inline]
+    fn would_detach(&self, key: &PhysKey, content_changed: bool) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|e| content_changed || e.item.strong_count() == 0)
+    }
+
+    #[inline]
+    fn has_any_page(&self, pages: &[(u64, u64)]) -> bool {
+        pages.iter().any(|p| self.by_page.contains_key(p))
     }
 
     pub(crate) fn record(
@@ -190,11 +230,7 @@ impl<T> PhysCache<T> {
         shader_read_only: bool,
         span: u64,
     ) {
-        if let Some(existing) = self.entries.get(&key)
-            && existing.from <= from
-            && existing.shader_read_only == shader_read_only
-            && existing.item.strong_count() > 0
-        {
+        if self.would_skip_record(&key, from, shader_read_only) {
             return;
         }
         self.remove_entry(&key);
@@ -213,23 +249,30 @@ impl<T> PhysCache<T> {
     }
 
     pub(crate) fn detach_va(&mut self, key: &PhysKey, _va_key: usize, content_changed: bool) {
-        if content_changed || self.entries.get(key).is_some_and(|e| e.item.strong_count() == 0) {
-            self.remove_entry(key);
+        if self.would_detach(key, content_changed) {
+            let _ = self.remove_entry(key);
         }
     }
 
-    pub(crate) fn invalidate_pages(&mut self, pages: &[(u64, u64)]) -> u64 {
+    pub(crate) fn invalidate_pages(&mut self, pages: &[(u64, u64)]) -> (u64, u64) {
         // Drain each page once. Removing an entry unlinks it from all
         // remaining pages, including aliases later in this same write.
-        let mut removed = 0;
+        let mut removed_ro = 0u64;
+        let mut removed_rw = 0u64;
         for page in pages {
             if let Some(keys) = self.by_page.remove(page) {
                 for key in keys {
-                    removed += u64::from(self.remove_entry(&key));
+                    if let Some(is_ro) = self.remove_entry(&key) {
+                        if is_ro {
+                            removed_ro += 1;
+                        } else {
+                            removed_rw += 1;
+                        }
+                    }
                 }
             }
         }
-        removed
+        (removed_ro, removed_rw)
     }
 
     pub(crate) fn prune_dead(&mut self) {
@@ -240,7 +283,7 @@ impl<T> PhysCache<T> {
             .map(|(k, _)| k.clone())
             .collect();
         for k in dead {
-            self.remove_entry(&k);
+            let _ = self.remove_entry(&k);
         }
         if self.entries.capacity() > self.entries.len().saturating_mul(4).max(1024) {
             self.entries
@@ -257,14 +300,52 @@ impl<T> PhysCache<T> {
     }
 }
 
+enum ProbeResult<T> {
+    Hit((Arc<T>, u32, u32, bool)),
+    Absent,
+    RoMismatch,
+    FromTooHigh,
+    Dead,
+}
+
 static PHYS_IMAGES: RwLock<Option<PhysCache<TrackedImage>>> = RwLock::new(None);
 static HAS_ENTRIES: AtomicBool = AtomicBool::new(false);
-static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 const ST_HITS_PLACED: usize = 0;
 const ST_HITS_TARGET: usize = 1;
 const ST_SAVED_MIP0: usize = 2;
 const ST_SAVED_VRAM: usize = 3;
 const ST_WRITTEN_EVICTS: usize = 4;
+const ST_LOOKUPS_PLACED: usize = 5;
+const ST_LOOKUPS_TARGET: usize = 6;
+const ST_MISS_ABSENT_TARGET: usize = 7;
+const ST_MISS_RO_TARGET: usize = 8;
+const ST_MISS_FROM_TARGET: usize = 9;
+const ST_MISS_DEAD_TARGET: usize = 10;
+const ST_RECORDS_RO: usize = 11;
+const ST_RECORDS_RW: usize = 12;
+const ST_WRITTEN_EVICTS_RO: usize = 13;
+const ST_WRITTEN_EVICTS_RW: usize = 14;
+
+#[cold]
+fn init_fast_write(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_PHYS_CACHE_FAST_WRITE").is_none_or(|v| v != "0");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+/// Whether `record`, `detach_va`, and `invalidate_written_range` probe under
+/// `PHYS_IMAGES.read()` before taking the global write lock (default ON;
+/// `VICTORY_PHYS_CACHE_FAST_WRITE=0` disables).
+#[inline]
+fn fast_write_enabled() -> bool {
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_fast_write(&ON),
+    }
+}
 
 fn register_counters() {
     static REGISTERED: Once = Once::new();
@@ -278,22 +359,68 @@ fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("phys_cache.saved_mip0_bytes".into(), STATS[ST_SAVED_MIP0].load(Relaxed)));
     out.push(("phys_cache.saved_vram_bytes".into(), STATS[ST_SAVED_VRAM].load(Relaxed)));
     out.push(("phys_cache.written_evicts".into(), STATS[ST_WRITTEN_EVICTS].load(Relaxed)));
+    out.push(("phys_cache.written_evicts_ro".into(), STATS[ST_WRITTEN_EVICTS_RO].load(Relaxed)));
+    out.push(("phys_cache.written_evicts_rw".into(), STATS[ST_WRITTEN_EVICTS_RW].load(Relaxed)));
+    out.push(("phys_cache.lookups_placed".into(), STATS[ST_LOOKUPS_PLACED].load(Relaxed)));
+    out.push(("phys_cache.lookups_target".into(), STATS[ST_LOOKUPS_TARGET].load(Relaxed)));
+    out.push(("phys_cache.miss_absent_target".into(), STATS[ST_MISS_ABSENT_TARGET].load(Relaxed)));
+    out.push(("phys_cache.miss_ro_target".into(), STATS[ST_MISS_RO_TARGET].load(Relaxed)));
+    out.push(("phys_cache.miss_from_target".into(), STATS[ST_MISS_FROM_TARGET].load(Relaxed)));
+    out.push(("phys_cache.miss_dead_target".into(), STATS[ST_MISS_DEAD_TARGET].load(Relaxed)));
+    out.push(("phys_cache.records_ro".into(), STATS[ST_RECORDS_RO].load(Relaxed)));
+    out.push(("phys_cache.records_rw".into(), STATS[ST_RECORDS_RW].load(Relaxed)));
     out.push(("phys_cache.entries".into(), entries));
 }
 
-pub(crate) fn lookup(
+pub(crate) fn lookup_for(
     key: &PhysKey,
     base: u32,
     want_read_only: Option<bool>,
     va_key: usize,
+    is_placed: bool,
 ) -> Option<(Arc<TrackedImage>, u32, u32, bool)> {
+    register_counters();
+    STATS[if is_placed { ST_LOOKUPS_PLACED } else { ST_LOOKUPS_TARGET }].fetch_add(1, Relaxed);
     if !HAS_ENTRIES.load(Relaxed) {
+        if !is_placed {
+            STATS[ST_MISS_ABSENT_TARGET].fetch_add(1, Relaxed);
+        }
         return None;
     }
-    let probe = PHYS_IMAGES.read().as_ref()?.probe(key, base, want_read_only);
+    let probe = {
+        let guard = PHYS_IMAGES.read();
+        let Some(cache) = guard.as_ref() else {
+            if !is_placed {
+                STATS[ST_MISS_ABSENT_TARGET].fetch_add(1, Relaxed);
+            }
+            return None;
+        };
+        cache.probe_detailed(key, base, want_read_only)
+    };
     match probe {
-        Ok(hit) => hit,
-        Err(()) => {
+        ProbeResult::Hit(hit) => Some(hit),
+        ProbeResult::Absent => {
+            if !is_placed {
+                STATS[ST_MISS_ABSENT_TARGET].fetch_add(1, Relaxed);
+            }
+            None
+        }
+        ProbeResult::RoMismatch => {
+            if !is_placed {
+                STATS[ST_MISS_RO_TARGET].fetch_add(1, Relaxed);
+            }
+            None
+        }
+        ProbeResult::FromTooHigh => {
+            if !is_placed {
+                STATS[ST_MISS_FROM_TARGET].fetch_add(1, Relaxed);
+            }
+            None
+        }
+        ProbeResult::Dead => {
+            if !is_placed {
+                STATS[ST_MISS_DEAD_TARGET].fetch_add(1, Relaxed);
+            }
             // Recheck liveness under the write lock: a concurrent upload
             // may have replaced this expired entry since the read.
             detach_va(key, va_key, false);
@@ -333,6 +460,16 @@ pub(crate) fn record(
     span: u64,
 ) {
     register_counters();
+    STATS[if shader_read_only { ST_RECORDS_RO } else { ST_RECORDS_RW }].fetch_add(1, Relaxed);
+    if fast_write_enabled()
+        && HAS_ENTRIES.load(Relaxed)
+        && PHYS_IMAGES
+            .read()
+            .as_ref()
+            .is_some_and(|c| c.would_skip_record(&key, from, shader_read_only))
+    {
+        return;
+    }
     let mut guard = PHYS_IMAGES.write();
     let cache = guard.get_or_insert_with(PhysCache::default);
     cache.record(key, tracked, from, mip_shift, va_key, shader_read_only, span);
@@ -341,6 +478,14 @@ pub(crate) fn record(
 
 pub(crate) fn detach_va(key: &PhysKey, va_key: usize, content_changed: bool) {
     if !HAS_ENTRIES.load(Relaxed) {
+        return;
+    }
+    if fast_write_enabled()
+        && !PHYS_IMAGES
+            .read()
+            .as_ref()
+            .is_some_and(|c| c.would_detach(key, content_changed))
+    {
         return;
     }
     let mut guard = PHYS_IMAGES.write();
@@ -358,11 +503,26 @@ pub(crate) fn invalidate_written_range(start: u64, end: u64) {
     if pages.is_empty() {
         return;
     }
+    if fast_write_enabled()
+        && !PHYS_IMAGES
+            .read()
+            .as_ref()
+            .is_some_and(|c| c.has_any_page(&pages))
+    {
+        return;
+    }
     let mut guard = PHYS_IMAGES.write();
     if let Some(cache) = guard.as_mut() {
-        let removed = cache.invalidate_pages(&pages);
+        let (removed_ro, removed_rw) = cache.invalidate_pages(&pages);
+        let removed = removed_ro + removed_rw;
         if removed > 0 {
             STATS[ST_WRITTEN_EVICTS].fetch_add(removed, Relaxed);
+            if removed_ro > 0 {
+                STATS[ST_WRITTEN_EVICTS_RO].fetch_add(removed_ro, Relaxed);
+            }
+            if removed_rw > 0 {
+                STATS[ST_WRITTEN_EVICTS_RW].fetch_add(removed_rw, Relaxed);
+            }
         }
         HAS_ENTRIES.store(!cache.entries.is_empty(), Relaxed);
     }
@@ -435,7 +595,7 @@ mod tests {
             assert_eq!(*cache.probe(&k, 0, Some(true)).unwrap().unwrap().0, 2);
             cache.detach_va(&k, va, false);
         }
-        assert_eq!(cache.invalidate_pages(&[(1, 65536)]), 1);
+        assert_eq!(cache.invalidate_pages(&[(1, 65536)]), (1, 0));
         assert!(cache.by_page.is_empty());
     }
 
@@ -446,7 +606,9 @@ mod tests {
         for page in 1..=4 {
             cache.record(key(page << 16), &image, 0, 0, page as usize, true, 2 << 16);
         }
-        assert_eq!(cache.invalidate_pages(&[(1, 2 << 16), (1, 3 << 16), (1, 2 << 16)]), 3);
+        assert!(!cache.has_any_page(&[(1, 99 << 16)]));
+        assert!(cache.has_any_page(&[(1, 2 << 16)]));
+        assert_eq!(cache.invalidate_pages(&[(1, 2 << 16), (1, 3 << 16), (1, 2 << 16)]), (3, 0));
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.by_page.len(), 2);
         assert!(cache.probe(&key(4 << 16), 0, Some(true)).unwrap().is_some());
@@ -460,6 +622,12 @@ mod tests {
         let k = key(0x10000);
         cache.record(k.clone(), &img, 1, 1, 0xA000, true, 64 << 10);
 
+        assert!(cache.would_skip_record(&k, 1, true));
+        assert!(!cache.would_skip_record(&k, 0, true));
+        assert!(!cache.would_skip_record(&k, 1, false));
+        assert!(!cache.would_detach(&k, false));
+        assert!(cache.would_detach(&k, true));
+
         // Alias with same or higher base hits.
         let (got, from, shift, sro) = cache.probe(&k, 2, Some(true)).unwrap().expect("alias hit");
         assert_eq!((*got, from, shift, sro), (42, 1, 1, true));
@@ -467,10 +635,10 @@ mod tests {
         drop(got);
 
         // Layout-mismatched lookup (wanting GENERAL when cached is SHADER_READ_ONLY_OPTIMAL) misses.
-        assert!(cache.probe(&k, 1, Some(false)).unwrap().is_none());
+        assert!(matches!(cache.probe_detailed(&k, 1, Some(false)), ProbeResult::RoMismatch));
 
         // Higher-detail request (`base = 0 < from = 1`) misses.
-        assert!(cache.probe(&k, 0, Some(true)).unwrap().is_none());
+        assert!(matches!(cache.probe_detailed(&k, 0, Some(true)), ProbeResult::FromTooHigh));
 
         // Unmapping both VAs (`content_changed = false`) retains the entry while `img` lives.
         cache.detach_va(&k, 0xA000, false);
@@ -478,9 +646,9 @@ mod tests {
         assert!(cache.probe(&k, 1, Some(true)).unwrap().is_some());
 
         // Physical page write invalidates even after VAs were unmapped.
-        assert_eq!(cache.invalidate_pages(&[(1, 0x10000)]), 1);
+        assert_eq!(cache.invalidate_pages(&[(1, 0x10000)]), (1, 0));
         assert_eq!(cache.len(), 0);
-        assert!(cache.probe(&k, 1, Some(true)).unwrap().is_none());
+        assert!(matches!(cache.probe_detailed(&k, 1, Some(true)), ProbeResult::Absent));
 
         // Content overwrite (`content_changed = true`) evicts immediately even with live VAs.
         cache.record(k.clone(), &img, 0, 0, 0xA000, true, 64 << 10);

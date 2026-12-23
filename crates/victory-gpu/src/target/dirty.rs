@@ -41,11 +41,19 @@ struct Mark {
 #[repr(align(64))]
 struct DirtyShard {
     map: Mutex<Option<FxHashMap<usize, Mark>>>,
+    /// Addresses previously made in this shard (sharded so `note_made` never takes a global mutex).
+    made: Mutex<Option<FxHashSet<usize>>>,
     /// Exact entry count of this shard so empty shards skip taking `map` after a filter false positive or during scans.
     count: AtomicUsize,
 }
 
-static DIRTY: [DirtyShard; SHARDS] = [const { DirtyShard { map: Mutex::new(None), count: AtomicUsize::new(0) } }; SHARDS];
+static DIRTY: [DirtyShard; SHARDS] = [const {
+    DirtyShard {
+        map: Mutex::new(None),
+        made: Mutex::new(None),
+        count: AtomicUsize::new(0),
+    }
+}; SHARDS];
 /// Exact live mark count across all [`DIRTY`] shards: the bind path asks every time.
 static DIRTY_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// How many marked keys hash to each bucket: a lock-free "no" in front of [`DIRTY`] for
@@ -59,7 +67,6 @@ const FILTER_BUCKETS: usize = 1 << 20;
 static FILTER: [AtomicU16; FILTER_BUCKETS] = [const { AtomicU16::new(0) }; FILTER_BUCKETS];
 static BITS: [AtomicU64; FILTER_BUCKETS / 64] = [const { AtomicU64::new(0) }; FILTER_BUCKETS / 64];
 static LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("dirty");
-static MADE: Mutex<Option<FxHashSet<usize>>> = Mutex::new(None);
 static MARKS: AtomicU64 = AtomicU64::new(0);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static COALESCED: AtomicU64 = AtomicU64::new(0);
@@ -411,7 +418,8 @@ pub(super) fn forget(key: usize) {
 /// An image was made for `key`: counts a make at an address that had one before.
 pub(super) fn note_made(key: usize) {
     register();
-    if !MADE.lock().get_or_insert_with(Default::default).insert(key) {
+    let shard = &DIRTY[shard_idx(key)];
+    if !shard.made.lock().get_or_insert_with(Default::default).insert(key) {
         MADE_AGAIN.fetch_add(1, Relaxed);
     }
 }

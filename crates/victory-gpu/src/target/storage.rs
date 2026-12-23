@@ -297,25 +297,31 @@ fn placed_uav_phys_cache_enabled() -> bool {
 fn placed_uav_phys_info(
     addr: u64,
     desc: &ResourceDesc,
-) -> Option<(u64, u64, super::phys_cache::PhysKey)> {
+) -> (
+    Option<(u64, u64, super::phys_cache::PhysKey)>,
+    Option<(victory_vulkan::image::Description, u64)>,
+) {
     if !desc.gpu_writable() || !placed_uav_phys_cache_enabled() {
-        return None;
+        return (None, None);
     }
-    let mip0_bytes = desc
-        .vulkan_image()
-        .ok()
-        .and_then(|d| victory_vulkan::upload::byte_size_3d(d.format, d.width, d.height, d.depth))
-        .unwrap_or(0);
+    let precomputed = desc.vulkan_image().ok().map(|d| {
+        let mip0_bytes =
+            victory_vulkan::upload::byte_size_3d(d.format, d.width, d.height, d.depth).unwrap_or(0);
+        (d, mip0_bytes)
+    });
+    let mip0_bytes = precomputed.as_ref().map(|(_, b)| *b).unwrap_or(0);
     let span_bytes = super::span(desc, mip0_bytes);
-    let backing = crate::phys::backing_of(addr, span_bytes)?;
-    Some((
-        addr,
-        span_bytes,
-        super::phys_cache::PhysKey {
-            backing,
-            desc: super::phys_cache::PhysDescKey::from_desc(desc),
-        },
-    ))
+    let phys_info = crate::phys::backing_of(addr, span_bytes).map(|backing| {
+        (
+            addr,
+            span_bytes,
+            super::phys_cache::PhysKey {
+                backing,
+                desc: super::phys_cache::PhysDescKey::from_desc(desc),
+            },
+        )
+    });
+    (phys_info, precomputed)
 }
 
 /// Returns a `STORAGE_IMAGE` `VkImageView` raw handle in `GENERAL` layout for
@@ -342,11 +348,24 @@ pub(crate) fn storage_placed_view(
     let img = if let Some(img) = existing {
         img
     } else {
-        let phys_info = placed_uav_phys_info(addr, desc);
+        let (phys_info, precomputed) = placed_uav_phys_info(addr, desc);
         // `want_read_only = Some(false)` keeps writable UAVs strictly separated
         // from read-only SRV entries in `phys_cache` and skips O14 mip shifts.
-        super::image_placed(device, addr, desc, phys_info, Some(false), 0, 0, true)?;
-        TARGETS.with_ref(key, |t| std::sync::Arc::clone(&t.image))?
+        let created = super::image_placed(
+            device,
+            addr,
+            desc,
+            phys_info,
+            precomputed,
+            Some(false),
+            0,
+            0,
+            true,
+        )?;
+        match created {
+            Some(c) => std::sync::Arc::clone(&c.tracked.image),
+            None => TARGETS.with_ref(key, |t| std::sync::Arc::clone(&t.image))?,
+        }
     };
     if !img.supports_storage() {
         return super::depth_twin::storage_view_for_depth(device, key, &img, view_dxgi, first, shape);

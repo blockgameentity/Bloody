@@ -259,6 +259,14 @@ fn insert_reused_target(
     Some(true)
 }
 
+/// Newly inserted target handles returned to `placed::sampled_placed_view` so it
+/// can skip redundant `TARGETS.with_ref` lookups immediately after creation.
+pub(super) struct CreatedTarget {
+    pub(super) tracked: std::sync::Arc<phys_cache::TrackedImage>,
+    pub(super) img_desc: victory_vulkan::image::Description,
+    pub(super) view_raw: u64,
+}
+
 /// The image standing in for `resource`, made on `device` (or reused from
 /// `phys_cache` when an aliased `at_title_address` backing matches) if it is not
 /// there yet.
@@ -269,27 +277,30 @@ pub(crate) fn image(device: &Device, resource: This, desc: &ResourceDesc) -> Opt
 /// Creates (or reuses from `phys_cache`) an image for a `View::Placed` texture
 /// keyed directly by its GPU virtual address `addr`. Unlike [`image`], this
 /// never treats `addr` as a `Box<Resource>` pointer.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn image_placed(
     device: &Device,
     addr: u64,
     desc: &ResourceDesc,
     phys_info: Option<(u64, u64, phys_cache::PhysKey)>,
+    precomputed: Option<(victory_vulkan::image::Description, u64)>,
     want_read_only: Option<bool>,
     from: u32,
     mip_shift: u32,
     check_existing_desc: bool,
-) -> Option<()> {
+) -> Option<Option<CreatedTarget>> {
     create_or_reuse_image(
         device,
         addr as usize,
         desc,
         want_read_only,
         phys_info,
+        precomputed,
         from,
         mip_shift,
         check_existing_desc,
     )
-    .map(|_| ())
+    .map(|(_, _, _, created)| created)
 }
 
 fn image_or_reuse(
@@ -302,17 +313,21 @@ fn image_or_reuse(
     if key == 0 {
         return None;
     }
-    let phys_info = if !TARGETS.contains(key) && crate::resource::at_title_address(resource) {
-        let mip0_bytes = desc
-            .vulkan_image()
-            .ok()
-            .and_then(|d| victory_vulkan::upload::byte_size_3d(d.format, d.width, d.height, d.depth))
-            .unwrap_or(0);
-        resolve_phys_key(resource, desc, mip0_bytes)
+    let (phys_info, precomputed) = if !TARGETS.contains(key) && crate::resource::at_title_address(resource) {
+        let pre = desc.vulkan_image().ok().map(|d| {
+            let mip0 = victory_vulkan::upload::byte_size_3d(d.format, d.width, d.height, d.depth)
+                .unwrap_or(0);
+            (d, mip0)
+        });
+        let info = pre
+            .as_ref()
+            .and_then(|(_, mip0)| resolve_phys_key(resource, desc, *mip0));
+        (info, pre)
     } else {
-        None
+        (None, None)
     };
-    create_or_reuse_image(device, key, desc, want_read_only, phys_info, 0, 0, true)
+    create_or_reuse_image(device, key, desc, want_read_only, phys_info, precomputed, 0, 0, true)
+        .map(|(reused, sro, info, _)| (reused, sro, info))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -322,10 +337,11 @@ fn create_or_reuse_image(
     desc: &ResourceDesc,
     want_read_only: Option<bool>,
     phys_info: Option<(u64, u64, phys_cache::PhysKey)>,
+    precomputed: Option<(victory_vulkan::image::Description, u64)>,
     from: u32,
     mip_shift: u32,
     check_existing_desc: bool,
-) -> Option<(bool, bool, Option<(u64, u64, phys_cache::PhysKey)>)> {
+) -> Option<(bool, bool, Option<(u64, u64, phys_cache::PhysKey)>, Option<CreatedTarget>)> {
     use std::sync::atomic::Ordering::Relaxed;
     if key == 0 {
         return None;
@@ -334,7 +350,7 @@ fn create_or_reuse_image(
         let same = DESCRIPTIONS.get(key).as_ref() == Some(desc);
         if same {
             touch(key);
-            return Some((true, false, None));
+            return Some((true, false, None, None));
         }
         crate::hazard::retiring(key, crate::hazard::Reason::DescChanged);
         made::retire(key);
@@ -346,31 +362,36 @@ fn create_or_reuse_image(
     {
         return None;
     }
-    let mut description = match desc.vulkan_image() {
-        Ok(description) => description,
-        Err(why) => {
-            UNSUPPORTED
-                .write()
-                .get_or_insert_with(FxHashSet::default)
-                .insert(*desc);
-            let refused = COUNTS[1].fetch_add(1, Relaxed) + 1;
-            if refused::first_time(&format!("{desc:?}")) {
-                tracing::warn!(%why, shape = ?desc, refused, "a title texture has no Vulkan image");
+    let (mut description, mip0_bytes) = match precomputed {
+        Some(pair) => pair,
+        None => match desc.vulkan_image() {
+            Ok(description) => {
+                let mip0 = victory_vulkan::upload::byte_size_3d(
+                    description.format,
+                    description.width,
+                    description.height,
+                    description.depth,
+                )
+                .unwrap_or(0);
+                (description, mip0)
             }
-            return None;
-        }
+            Err(why) => {
+                UNSUPPORTED
+                    .write()
+                    .get_or_insert_with(FxHashSet::default)
+                    .insert(*desc);
+                let refused = COUNTS[1].fetch_add(1, Relaxed) + 1;
+                if refused::first_time(&format!("{desc:?}")) {
+                    tracing::warn!(%why, shape = ?desc, refused, "a title texture has no Vulkan image");
+                }
+                return None;
+            }
+        },
     };
-    let mip0_bytes = victory_vulkan::upload::byte_size_3d(
-        description.format,
-        description.width,
-        description.height,
-        description.depth,
-    )
-    .unwrap_or(0);
     let frame = crate::frame::current();
     if let Some((ptr, span_bytes, ref pk)) = phys_info
         && let Some((tracked, cached_from, cached_shift, sro)) =
-            phys_cache::lookup(pk, from, want_read_only, key)
+            phys_cache::lookup_for(pk, from, want_read_only, key, false)
     {
         gpu_detile::wait_if_pending_image(tracked.image.raw());
         if let Some(won) =
@@ -382,7 +403,7 @@ fn create_or_reuse_image(
                     track_writable_phys(key, ptr, span_bytes, pk.clone());
                 }
             }
-            return Some((true, sro, phys_info));
+            return Some((true, sro, phys_info, None));
         }
     }
     if !desc.gpu_writable()
@@ -419,7 +440,9 @@ fn create_or_reuse_image(
             return None;
         }
     };
+    let img_desc = image.description();
     let (depth_view, stencil_view) = plane::plane_views(device, &image);
+    let view_raw = depth_view.as_ref().unwrap_or(&view).raw();
     let made = COUNTS[0].fetch_add(1, Relaxed) + 1;
     let tracked = phys_cache::TrackedImage::new(image, mip0_bytes);
     let vram_bytes = tracked.vram_bytes;
@@ -434,7 +457,7 @@ fn create_or_reuse_image(
             "a title texture is now a Vulkan image"
         );
     }
-    if let Some(target) = TARGETS.insert_first(
+    let created = if let Some(target) = TARGETS.insert_first(
         key,
         Target {
             image: std::sync::Arc::clone(&tracked.image),
@@ -457,6 +480,7 @@ fn create_or_reuse_image(
         },
     ) {
         drop(target);
+        None
     } else {
         DESCRIPTIONS.insert(key, *desc);
         if desc.gpu_writable()
@@ -466,8 +490,13 @@ fn create_or_reuse_image(
             phys_cache::record(pk.clone(), &tracked, 0, 0, key, false, span_bytes);
             track_writable_phys(key, ptr, span_bytes, pk.clone());
         }
-    }
-    Some((false, true, phys_info))
+        Some(CreatedTarget {
+            tracked,
+            img_desc,
+            view_raw,
+        })
+    };
+    Some((false, true, phys_info, created))
 }
 
 /// Returns `(view_raw, true)` for a `View::Placed` 2D texture at `addr`,

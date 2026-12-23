@@ -293,7 +293,7 @@ pub(crate) fn sampled_placed_view(
         });
     if let Some(ref pk) = phys_key
         && let Some((tracked, cached_from, cached_shift, _)) =
-            phys_cache::lookup(pk, base, Some(true), key)
+            phys_cache::lookup_for(pk, base, Some(true), key, true)
     {
         super::gpu_detile::wait_if_pending_image(tracked.image.raw());
         if let Some(raw) = insert_aliased_target(
@@ -317,12 +317,19 @@ pub(crate) fn sampled_placed_view(
     drop(prelude);
     super::residency::maintain(frame);
     let alloc_desc = desc.mip_shifted(mip_shift);
+    let precomputed = (mip_shift == 0).then_some((vk_desc, needed));
     let made_image = PLACED_IMAGE.time();
-    super::image_placed(device, addr, &alloc_desc, None, Some(true), base, mip_shift, true)?;
+    let created = super::image_placed(device, addr, &alloc_desc, None, precomputed, Some(true), base, mip_shift, true)?;
     drop(made_image);
-    let (tracked, img_desc) = TARGETS.with_ref(key, |t| {
-        (std::sync::Arc::clone(&t._tracked), t.image.description())
-    })?;
+    let (tracked, img_desc, created_view_raw) = match created {
+        Some(c) => (c.tracked, c.img_desc, Some(c.view_raw)),
+        None => {
+            let (t, d) = TARGETS.with_ref(key, |t| {
+                (std::sync::Arc::clone(&t._tracked), t.image.description())
+            })?;
+            (t, d, None)
+        }
+    };
     let batching = super::gpu_detile::in_batch();
     let image_raw = tracked.image.raw();
     if batching {
@@ -381,24 +388,33 @@ pub(crate) fn sampled_placed_view(
         let _ = victory_vulkan::upload::transition_to_general(device, &tracked.image);
     }
     let _post = PLACED_POST.time();
-    let probed = TARGETS.with_ref(key, |target| {
-        if target.from > base || target.mip_shift != mip_shift {
-            return None;
+    let (raw, sro) = if let Some(raw) = created_view_raw
+        && view_first.saturating_sub(mip_shift) == 0
+        && plane == Plane::Default
+        && view_dxgi == 0
+        && !shape.own_view()
+    {
+        (raw, !tracked.image.is_general())
+    } else {
+        let probed = TARGETS.with_ref(key, |target| {
+            if target.from > base || target.mip_shift != mip_shift {
+                return None;
+            }
+            let sro = !target.image.is_general();
+            cached_view_from(target, view_first, plane, view_dxgi, shape)
+                .map(|opt| opt.map(|raw| (raw, sro)))
+        })?;
+        match probed {
+            Some(res) => res?,
+            None => TARGETS
+                .with_mut(key, |target| {
+                    target.from = base;
+                    target.mip_shift = mip_shift;
+                    let sro = !target.image.is_general();
+                    view_from(device, target, view_first, plane, view_dxgi, shape).map(|raw| (raw, sro))
+                })
+                .flatten()?,
         }
-        let sro = !target.image.is_general();
-        cached_view_from(target, view_first, plane, view_dxgi, shape)
-            .map(|opt| opt.map(|raw| (raw, sro)))
-    })?;
-    let (raw, sro) = match probed {
-        Some(res) => res?,
-        None => TARGETS
-            .with_mut(key, |target| {
-                target.from = base;
-                target.mip_shift = mip_shift;
-                let sro = !target.image.is_general();
-                view_from(device, target, view_first, plane, view_dxgi, shape).map(|raw| (raw, sro))
-            })
-            .flatten()?,
     };
     if let Some(ref pk) = phys_key {
         phys_cache::record(pk.clone(), &tracked, base, mip_shift, key, true, span);
