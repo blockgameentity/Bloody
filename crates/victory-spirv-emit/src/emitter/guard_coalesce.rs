@@ -91,13 +91,42 @@ pub(crate) fn apply(spirv: &mut Vec<u8>) {
     if !enabled() {
         return;
     }
-    if let Some(out) = run(spirv) {
+    let preserve = super::lane_batch::enabled() && super::guard_view_opt::has_control_barrier(spirv);
+    if let Some(out) = run_mode(spirv, preserve) {
+        *spirv = out;
+    }
+}
+
+/// Finishes `LocalInvocationIndex` load/mask CSE after `lane_batch` has merged barriers.
+pub(crate) fn apply_post_lane_batch(spirv: &mut Vec<u8>) {
+    if !enabled() || !super::lane_batch::enabled() || !super::guard_view_opt::has_control_barrier(spirv) {
+        return;
+    }
+    let mut cur = spirv.as_slice();
+    let mut owned: Option<Vec<u8>> = None;
+    if let Some(next) = super::guard_view_opt::cse_pure_dom(cur) {
+        owned = Some(next);
+        cur = owned.as_deref().unwrap();
+    }
+    if let Some(next) = super::bool_select_opt::run(cur) {
+        owned = Some(next);
+        cur = owned.as_deref().unwrap();
+    }
+    if let Some(next) = pure_dce(cur) {
+        owned = Some(next);
+    }
+    if let Some(out) = owned {
         *spirv = out;
     }
 }
 
 /// Runs the guard coalescing pass on raw SPIR-V bytes. Returns `Some(new_bytes)` if modified.
+#[cfg(test)]
 pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
+    run_mode(bytes, false)
+}
+
+fn run_mode(bytes: &[u8], preserve_local_idx: bool) -> Option<Vec<u8>> {
     if bytes.len() < 24 || bytes.len() % 4 != 0 {
         return None;
     }
@@ -136,7 +165,7 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
         any = true;
     }
     let mut dyn_any = false;
-    for _ in 0..64 {
+    for _ in 0..256 {
         if let Some(next) = super::guard_dyn_coalesce::coalesce_dynamic_base(&cur) {
             cur = next;
             dyn_any = true;
@@ -154,9 +183,16 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
         cur = next;
         any = true;
     }
-    if let Some(next) = super::guard_view_opt::cse_pure_dom(&cur) {
+    if let Some(next) = super::bool_select_opt::run(&cur) {
         cur = next;
         any = true;
+    }
+    if let Some(next) = super::guard_view_opt::cse_pure_dom_mode(&cur, preserve_local_idx) {
+        cur = next;
+        any = true;
+        if let Some(next2) = super::bool_select_opt::run(&cur) {
+            cur = next2;
+        }
     }
     if let Some(next) = pure_dce(&cur) {
         cur = next;

@@ -26,9 +26,9 @@ use victory_spirv::opt::defined_id_index;
 
 use super::guard_dyn_emit::emit_chain;
 use super::guard_dyn_match::{
-    ChainKey, DynLoad, OP_COMPOSITE_EXTRACT, OP_CONVERT_U_TO_PTR, OP_IADD, OP_LOAD, OP_PHI,
-    OP_UCONVERT, is_hoistable_sep, is_tail_mask_for, match_dyn_cond, peel_base, scan_extra,
-    type_layout,
+    ChainKey, DynLoad, OP_BITWISE_AND, OP_COMPOSITE_EXTRACT, OP_CONVERT_U_TO_PTR, OP_IADD,
+    OP_LOAD, OP_PHI, OP_UCONVERT, is_hoistable_sep, is_tail_mask_for, match_dyn_cond, peel_base,
+    scan_extra, type_layout,
 };
 use super::guard_spv::{
     Inst, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_EXT_INST, OP_LABEL, OP_LOOP_MERGE, OP_SELECT,
@@ -161,10 +161,11 @@ pub(crate) fn coalesce_dynamic_base(bytes: &[u8]) -> Option<Vec<u8>> {
             if fbe < fbs + 5 || insts[fbe - 1].op != OP_BRANCH || ops_of(&w, insts[fbe - 1])[0] != done_lbl {
                 return None;
             }
-            if insts[fbs + 1].op != OP_UCONVERT || insts[fbs + 2].op != OP_IADD {
+            let fi = if insts[fbs + 1].op == OP_BITWISE_AND { fbs + 2 } else { fbs + 1 };
+            if fi + 2 >= fbe || insts[fi].op != OP_UCONVERT || insts[fi + 1].op != OP_IADD {
                 return None;
             }
-            if !matches!(insts[fbs + 3].op, OP_IADD | OP_CONVERT_U_TO_PTR) {
+            if !matches!(insts[fi + 2].op, OP_IADD | OP_CONVERT_U_TO_PTR) {
                 return None;
             }
             let &done_bi = lbl_to_bi.get(&done_lbl)?;
@@ -212,10 +213,30 @@ pub(crate) fn coalesce_dynamic_base(bytes: &[u8]) -> Option<Vec<u8>> {
                 if refs.get(&merge_lbl).copied().unwrap_or(0) != 3 + phi_refs.get(&merge_lbl).copied().unwrap_or(0) {
                     return None;
                 }
-                if tbe - tbs != 6 {
+                let (align_mask, load_off_id, ti) = if tbe - tbs == 6 {
+                    (None, off_id, tbs + 1)
+                } else if tbe - tbs == 7 && insts[tbs + 1].op == OP_BITWISE_AND {
+                    let ao = ops_of(&w, insts[tbs + 1]);
+                    if ao.len() != 4 || ao[0] != meta.u32_ty {
+                        return None;
+                    }
+                    let m_id = if ao[2] == off_id {
+                        ao[3]
+                    } else if ao[3] == off_id {
+                        ao[2]
+                    } else {
+                        return None;
+                    };
+                    let &mask = meta.const_u32.get(&m_id)?;
+                    let align = (!mask).checked_add(1)?;
+                    if align < 2 || !align.is_power_of_two() {
+                        return None;
+                    }
+                    (Some(mask), ao[1], tbs + 2)
+                } else {
                     return None;
-                }
-                let (iu, ia, ip, il, ib) = (insts[tbs + 1], insts[tbs + 2], insts[tbs + 3], insts[tbs + 4], insts[tbs + 5]);
+                };
+                let (iu, ia, ip, il, ib) = (insts[ti], insts[ti + 1], insts[ti + 2], insts[ti + 3], insts[ti + 4]);
                 if iu.op != OP_UCONVERT || ia.op != OP_IADD || ip.op != OP_CONVERT_U_TO_PTR || il.op != OP_LOAD || ib.op != OP_BRANCH {
                     return None;
                 }
@@ -223,7 +244,7 @@ pub(crate) fn coalesce_dynamic_base(bytes: &[u8]) -> Option<Vec<u8>> {
                     return None;
                 }
                 let (uo, ao, po, lo) = (ops_of(&w, iu), ops_of(&w, ia), ops_of(&w, ip), ops_of(&w, il));
-                if uo[0] != meta.u64_ty || uo[2] != off_id || ao[0] != meta.u64_ty {
+                if uo[0] != meta.u64_ty || uo[2] != load_off_id || ao[0] != meta.u64_ty {
                     return None;
                 }
                 let base_u64 = if ao[3] == uo[1] {
@@ -263,6 +284,11 @@ pub(crate) fn coalesce_dynamic_base(bytes: &[u8]) -> Option<Vec<u8>> {
                 let phi_id = phio[1];
                 let (base_id, coff) = peel_base(off_id, &w, &def_inst, &meta);
                 if u64::from(coff) + u64::from(width) > u64::from(u32::MAX) {
+                    return None;
+                }
+                if let Some(mask) = align_mask
+                    && (coff & !mask) != 0
+                {
                     return None;
                 }
                 let mut lane_out: Vec<(Option<u32>, Option<u32>)> = vec![(None, None); lanes as usize];
@@ -313,7 +339,7 @@ pub(crate) fn coalesce_dynamic_base(bytes: &[u8]) -> Option<Vec<u8>> {
                     }
                 }
                 Some(DynLoad {
-                    key: ChainKey { base_u64, len_id, reach_id, base_id },
+                    key: ChainKey { base_u64, len_id, reach_id, base_id, align_mask },
                     coff,
                     width,
                     val_ty,

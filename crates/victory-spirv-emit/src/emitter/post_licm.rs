@@ -76,6 +76,7 @@ fn finish(
     super::guard_coalesce::apply(&mut spirv);
     super::finite_flow_spv::apply(&mut spirv);
     super::lane_batch::apply(&mut spirv);
+    super::guard_coalesce::apply_post_lane_batch(&mut spirv);
     super::flag_pack::apply(&mut spirv, protected);
     if interlock {
         match super::interlock::wrap(&spirv) {

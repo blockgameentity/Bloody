@@ -305,45 +305,122 @@ struct CseKey {
     ext_op: u32,
     a: u32,
     b: u32,
+    c: u32,
 }
 
-fn cse_key(inst: Inst, o: &[u32], glsl_id: u32, remap: &HashMap<u32, u32>) -> Option<(u32, CseKey)> {
+fn cse_key(
+    inst: Inst,
+    o: &[u32],
+    glsl_id: u32,
+    input_vars: &HashSet<u32>,
+    skip_local_ids: &HashSet<u32>,
+    remap: &HashMap<u32, u32>,
+) -> Option<(u32, CseKey)> {
+    use victory_spirv::enums::memory_access;
+    use victory_spirv::ops::Op;
     let r = |id: u32| remap.get(&id).copied().unwrap_or(id);
+    let comm = |x: u32, y: u32| {
+        let (mut a, mut b) = (r(x), r(y));
+        if a > b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        (a, b)
+    };
     match inst.op {
         OP_EXT_INST if o.len() >= 5 && glsl_id != 0 && o[2] == glsl_id => match o[3] {
             GLSL_UMIN | GLSL_UMAX if o.len() == 6 => {
-                let (mut a, mut b) = (r(o[4]), r(o[5]));
-                if a > b {
-                    std::mem::swap(&mut a, &mut b);
-                }
-                Some((o[1], CseKey { op: inst.op, ty: o[0], ext_set: o[2], ext_op: o[3], a, b }))
+                let (a, b) = comm(o[4], o[5]);
+                Some((o[1], CseKey { op: inst.op, ty: o[0], ext_set: o[2], ext_op: o[3], a, b, c: 0 }))
             }
             _ => None,
         },
         OP_COMPOSITE_EXTRACT if o.len() == 4 => {
-            Some((o[1], CseKey { op: inst.op, ty: o[0], ext_set: 0, ext_op: 0, a: r(o[2]), b: o[3] }))
+            Some((o[1], CseKey { op: inst.op, ty: o[0], ext_set: 0, ext_op: 0, a: r(o[2]), b: o[3], c: 0 }))
         }
         OP_FNEGATE if o.len() == 3 => {
-            Some((o[1], CseKey { op: inst.op, ty: o[0], ext_set: 0, ext_op: 0, a: r(o[2]), b: 0 }))
+            Some((o[1], CseKey { op: inst.op, ty: o[0], ext_set: 0, ext_op: 0, a: r(o[2]), b: 0, c: 0 }))
         }
         OP_FORD_LT | OP_ULT | OP_UGT_EQ | OP_ULE | OP_ISUB if o.len() == 4 => {
-            Some((o[1], CseKey { op: inst.op, ty: o[0], ext_set: 0, ext_op: 0, a: r(o[2]), b: r(o[3]) }))
+            Some((o[1], CseKey { op: inst.op, ty: o[0], ext_set: 0, ext_op: 0, a: r(o[2]), b: r(o[3]), c: 0 }))
         }
         OP_LOGICAL_OR | OP_LOGICAL_AND if o.len() == 4 => {
-            let (mut a, mut b) = (r(o[2]), r(o[3]));
-            if a > b {
-                std::mem::swap(&mut a, &mut b);
+            let (a, b) = comm(o[2], o[3]);
+            Some((o[1], CseKey { op: inst.op, ty: o[0], ext_set: 0, ext_op: 0, a, b, c: 0 }))
+        }
+        op if o.len() == 3
+            && (op == Op::LogicalNot as u32
+                || op == Op::Not as u32
+                || op == Op::UConvert as u32
+                || op == Op::SConvert as u32) =>
+        {
+            Some((o[1], CseKey { op, ty: o[0], ext_set: 0, ext_op: 0, a: r(o[2]), b: 0, c: 0 }))
+        }
+        op if o.len() == 4
+            && (op == Op::IAdd as u32
+                || op == Op::IMul as u32
+                || op == Op::BitwiseAnd as u32
+                || op == Op::BitwiseOr as u32
+                || op == Op::BitwiseXor as u32
+                || op == Op::IEqual as u32
+                || op == Op::INotEqual as u32) =>
+        {
+            if (op == Op::BitwiseAnd as u32
+                || op == Op::BitwiseXor as u32
+                || op == Op::IEqual as u32)
+                && (skip_local_ids.contains(&o[2]) || skip_local_ids.contains(&o[3]))
+            {
+                return None;
             }
-            Some((o[1], CseKey { op: inst.op, ty: o[0], ext_set: 0, ext_op: 0, a, b }))
+            let (a, b) = comm(o[2], o[3]);
+            Some((o[1], CseKey { op, ty: o[0], ext_set: 0, ext_op: 0, a, b, c: 0 }))
+        }
+        op if o.len() == 4
+            && (op == Op::ShiftLeftLogical as u32
+                || op == Op::ShiftRightLogical as u32
+                || op == Op::ShiftRightArithmetic as u32
+                || op == Op::UGreaterThan as u32
+                || op == Op::SGreaterThan as u32
+                || op == Op::SLessThan as u32
+                || op == Op::SGreaterThanEqual as u32
+                || op == Op::SLessThanEqual as u32) =>
+        {
+            Some((o[1], CseKey { op, ty: o[0], ext_set: 0, ext_op: 0, a: r(o[2]), b: r(o[3]), c: 0 }))
+        }
+        OP_SELECT if o.len() == 5 => {
+            Some((o[1], CseKey { op: OP_SELECT, ty: o[0], ext_set: 0, ext_op: 0, a: r(o[2]), b: r(o[3]), c: r(o[4]) }))
+        }
+        op if o.len() == 5
+            && (op == Op::BitFieldUExtract as u32 || op == Op::BitFieldSExtract as u32) =>
+        {
+            Some((o[1], CseKey { op, ty: o[0], ext_set: 0, ext_op: 0, a: r(o[2]), b: r(o[3]), c: r(o[4]) }))
+        }
+        op if op == Op::Load as u32
+            && o.len() >= 3
+            && input_vars.contains(&r(o[2]))
+            && !skip_local_ids.contains(&r(o[2]))
+            && (o.len() == 3 || (o[3] & memory_access::VOLATILE) == 0) =>
+        {
+            Some((o[1], CseKey { op, ty: o[0], ext_set: 0, ext_op: 0, a: r(o[2]), b: 0, c: 0 }))
         }
         _ => None,
     }
 }
 
+/// Returns whether a raw SPIR-V module contains any `OpControlBarrier` instruction.
+pub(crate) fn has_control_barrier(bytes: &[u8]) -> bool {
+    let Some((_, insts)) = to_words(bytes) else {
+        return false;
+    };
+    let bar = victory_spirv::ops::Op::ControlBarrier as u32;
+    insts.iter().any(|i| i.op == bar)
+}
+
 /// Dominator-tree scoped CSE and bit-exact algebraic folding for pure, total, undecorated ops.
 ///
-/// In addition to CSE for `FAbs`, `UMin`/`UMax`, comparisons, `ISub`, `LogicalOr`/`LogicalAnd`,
-/// `OpFNegate`, `OpBitcast`, and single-index `OpCompositeExtract`, this folds:
+/// In addition to CSE for `FAbs`, `UMin`/`UMax`, comparisons, `ISub`, `IAdd`, `IMul`, bitwise
+/// ops, shifts, `LogicalNot`/`LogicalOr`/`LogicalAnd`, `Select`, `BitField*Extract`,
+/// `UConvert`/`SConvert`, immutable `Input` loads, `OpFNegate`, `OpBitcast`, and single-index
+/// `OpCompositeExtract`, this folds:
 /// - `OpCopyObject %T %x -> %x`
 /// - `OpBitcast %T %x -> %x` when `type(%x) == T`
 /// - `OpBitcast %T (OpBitcast %U ... %inner) -> %inner` when `type(%inner) == T`
@@ -352,11 +429,55 @@ fn cse_key(inst: Inst, o: &[u32], glsl_id: u32, remap: &HashMap<u32, u32>) -> Op
 /// - `GLSL FAbs %T (OpFNegate %T %x)` shares CSE key with `GLSL FAbs %T %x` (bit-exact for all
 ///   IEEE-754 values including `±0`, `±inf`, subnormals, and NaN payloads).
 pub(crate) fn cse_pure_dom(bytes: &[u8]) -> Option<Vec<u8>> {
+    cse_pure_dom_mode(bytes, false)
+}
+
+/// [`cse_pure_dom`], optionally leaving `BuiltIn LocalInvocationIndex` loads and their direct
+/// `BitwiseAnd`/`BitwiseXor`/`IEqual` ops un-CSE'd until after `lane_batch` runs.
+pub(crate) fn cse_pure_dom_mode(bytes: &[u8], preserve_local_idx: bool) -> Option<Vec<u8>> {
+    use victory_spirv::ops::Op;
     let (mut w, insts) = to_words(bytes)?;
     let meta = scan_meta(&w, &insts);
     let fns = find_functions(&insts);
     if fns.is_empty() {
         return None;
+    }
+    let mut input_vars: HashSet<u32> = HashSet::new();
+    let mut skip_local_ids: HashSet<u32> = HashSet::new();
+    for &i in &insts {
+        let o = ops_of(&w, i);
+        if i.op == Op::Variable as u32 && o.len() >= 3 && o[2] == 1 {
+            input_vars.insert(o[1]);
+        }
+        if preserve_local_idx
+            && i.op == Op::Decorate as u32
+            && o.len() >= 3
+            && o[1] == victory_spirv::enums::Decoration::BuiltIn as u32
+            && o[2] == 29
+        {
+            skip_local_ids.insert(o[0]);
+        }
+    }
+    if preserve_local_idx && !skip_local_ids.is_empty() {
+        let mut local_loads: HashSet<u32> = HashSet::new();
+        for &i in &insts {
+            let o = ops_of(&w, i);
+            if i.op == Op::Load as u32 && o.len() >= 3 && skip_local_ids.contains(&o[2]) {
+                local_loads.insert(o[1]);
+            }
+        }
+        skip_local_ids.extend(local_loads.iter().copied());
+        let mut local_masks: HashSet<u32> = HashSet::new();
+        for &i in &insts {
+            let o = ops_of(&w, i);
+            if (i.op == Op::BitwiseAnd as u32 || i.op == Op::BitwiseXor as u32)
+                && o.len() == 4
+                && (local_loads.contains(&o[2]) || local_loads.contains(&o[3]))
+            {
+                local_masks.insert(o[1]);
+            }
+        }
+        skip_local_ids.extend(local_masks);
     }
     let mut type_of: HashMap<u32, u32> = HashMap::new();
     for &i in &insts {
@@ -494,7 +615,7 @@ pub(crate) fn cse_pure_dom(bytes: &[u8]) -> Option<Vec<u8>> {
                             remap_undo.push(res);
                             fn_remap.insert(res, prev);
                         } else {
-                            let key = CseKey { op: OP_BITCAST, ty, ext_set: 0, ext_op: 0, a: rsrc, b: 0 };
+                            let key = CseKey { op: OP_BITCAST, ty, ext_set: 0, ext_op: 0, a: rsrc, b: 0, c: 0 };
                             if let Some(&prev) = canon.get(&key) {
                                 drop_inst.insert(idx);
                                 scoped_remap.insert(res, prev);
@@ -522,7 +643,7 @@ pub(crate) fn cse_pure_dom(bytes: &[u8]) -> Option<Vec<u8>> {
                             remap_undo.push(res);
                             fn_remap.insert(res, orig);
                         } else {
-                            let key = CseKey { op: OP_FNEGATE, ty, ext_set: 0, ext_op: 0, a: rsrc, b: 0 };
+                            let key = CseKey { op: OP_FNEGATE, ty, ext_set: 0, ext_op: 0, a: rsrc, b: 0, c: 0 };
                             if let Some(&prev) = canon.get(&key) {
                                 drop_inst.insert(idx);
                                 scoped_remap.insert(res, prev);
@@ -565,6 +686,7 @@ pub(crate) fn cse_pure_dom(bytes: &[u8]) -> Option<Vec<u8>> {
                                 ext_op: GLSL_FABS,
                                 a: mk,
                                 b: 0,
+                                c: 0,
                             };
                             if let Some(&prev) = canon.get(&key) {
                                 drop_inst.insert(idx);
@@ -585,7 +707,7 @@ pub(crate) fn cse_pure_dom(bytes: &[u8]) -> Option<Vec<u8>> {
                     }
                     continue;
                 }
-                if let Some((res, key)) = cse_key(i, o, meta.glsl_id, &scoped_remap)
+                if let Some((res, key)) = cse_key(i, o, meta.glsl_id, &input_vars, &skip_local_ids, &scoped_remap)
                     && !meta.decorated.contains(&res)
                 {
                     if let Some(&prev) = canon.get(&key) {

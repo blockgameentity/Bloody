@@ -6,7 +6,7 @@ use victory_spirv::enums::memory_access;
 use victory_spirv::opt::rewrite_uses;
 
 use super::guard_dyn_match::{
-    DynLoad, ExtraMeta, OP_BITCAST, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT,
+    DynLoad, ExtraMeta, OP_BITCAST, OP_BITWISE_AND, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT,
     OP_CONVERT_U_TO_PTR, OP_IADD, OP_LOAD, OP_PHI, OP_UCONVERT,
 };
 use super::guard_spv::{
@@ -90,9 +90,18 @@ pub(super) fn emit_chain(
 
     // Fast block: single base pointer + straight-line loads.
     let mut fast: Vec<Vec<u32>> = vec![encode(OP_LABEL, &[fast_lbl])];
+    let fast_off = if let Some(mask) = key.align_mask {
+        let mask_id = meta.u32_const(mask, bound, new_consts);
+        let aligned = *bound;
+        *bound += 1;
+        fast.push(encode(OP_BITWISE_AND, &[meta.u32_ty, aligned, base_u32, mask_id]));
+        aligned
+    } else {
+        base_u32
+    };
     let (base_u64_ext, ptr_base) = (*bound, *bound + 1);
     *bound += 2;
-    fast.push(encode(OP_UCONVERT, &[meta.u64_ty, base_u64_ext, base_u32]));
+    fast.push(encode(OP_UCONVERT, &[meta.u64_ty, base_u64_ext, fast_off]));
     fast.push(encode(OP_IADD, &[meta.u64_ty, ptr_base, key.base_u64, base_u64_ext]));
     let mut fast_res = Vec::with_capacity(chain.len());
     for d in chain {

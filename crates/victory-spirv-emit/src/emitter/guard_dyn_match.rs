@@ -16,6 +16,7 @@ pub(super) const OP_LOAD: u32 = Op::Load as u32;
 pub(super) const OP_PHI: u32 = Op::Phi as u32;
 pub(super) const OP_IADD: u32 = Op::IAdd as u32;
 pub(super) const OP_BITWISE_OR: u32 = Op::BitwiseOr as u32;
+pub(super) const OP_BITWISE_AND: u32 = Op::BitwiseAnd as u32;
 pub(super) const OP_SHIFT_LEFT: u32 = Op::ShiftLeftLogical as u32;
 pub(super) const OP_BITCAST: u32 = Op::Bitcast as u32;
 pub(super) const OP_UCONVERT: u32 = Op::UConvert as u32;
@@ -150,6 +151,7 @@ pub(super) struct ChainKey {
     pub(super) len_id: u32,
     pub(super) reach_id: u32,
     pub(super) base_id: u32,
+    pub(super) align_mask: Option<u32>,
 }
 
 pub(super) struct DynLoad {
@@ -257,6 +259,7 @@ pub(super) fn is_hoistable_sep(op: u32) -> bool {
         op,
         OP_IADD
             | OP_ISUB
+            | OP_BITWISE_AND
             | OP_BITWISE_OR
             | OP_SHIFT_LEFT
             | OP_BITCAST

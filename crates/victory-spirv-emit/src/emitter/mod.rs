@@ -88,6 +88,7 @@ pub(crate) mod finite_flow_spv;
 mod flat;
 mod flow;
 mod guard;
+mod bool_select_opt;
 pub(crate) mod guard_coalesce;
 mod guard_dyn_emit;
 mod guard_dyn_match;
@@ -98,6 +99,8 @@ pub(crate) mod guard_view_opt;
 mod tests_guard_coalesce;
 #[cfg(test)]
 mod tests_guard_view_opt;
+#[cfg(test)]
+mod tests_bool_select_opt;
 mod const_branches;
 mod dead_branches;
 pub(crate) mod dead_calls;
