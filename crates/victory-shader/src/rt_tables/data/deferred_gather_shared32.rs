@@ -1,6 +1,7 @@
 //! `indirect_diffuse_lighting:CS_DeferredGather_Shared_Wave32_93b27ba0`: the site of vodka's HLSL replacement's header comment (GPL-3.0).
 use super::super::Entry;
-use super::super::types::{Field, Meaning, Site, Tmin};
+use super::super::Limit;
+use super::super::types::{Ends, Field, Meaning, Site, Tmin};
 use super::super::flags::{CULL_BACK_FACING_TRIANGLES, FORCE_OPAQUE};
 
 #[rustfmt::skip]
@@ -25,6 +26,8 @@ pub static ENTRY: Entry = Entry {
             loads: &[(0x1334, Field::Base), (0x1364, Field::Geometry), (0x13ac, Field::InstanceIndex), (0x13d0, Field::Base), (0x1420, Field::Primitive)],
             body: None,
             pair: None,
+            ends: Ends::Proven,
+            limits: &[Limit::Depth(0x818), Limit::Depth(0x870), Limit::Depth(0x8c8)],
         },
     ],
 };

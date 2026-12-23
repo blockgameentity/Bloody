@@ -1,6 +1,6 @@
 //! `indirect_diffuse_lighting:CS_PPR_Raytrace_20903719`: the site tables of vodka's HLSL header (be59cd593738e557, GPL-3.0), read by script.
 use super::super::Entry;
-use super::super::types::{Body, Commit, Field, Meaning, Site, Tmin};
+use super::super::types::{Ends, Body, Commit, Field, Meaning, Site, Tmin};
 use super::super::flags::{CULL_BACK_FACING_TRIANGLES};
 
 #[rustfmt::skip]
@@ -47,6 +47,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: None,
+            ends: Ends::Proven,
+            limits: &[],
         },
         Site {
             entry: 0x1728,
@@ -86,6 +88,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: Some(2),
+            ends: Ends::Proven,
+            limits: &[],
         },
         Site {
             entry: 0x2108,
@@ -123,6 +127,8 @@ pub static ENTRY: Entry = Entry {
                 ],
             }),
             pair: Some(1),
+            ends: Ends::Proven,
+            limits: &[],
         },
     ],
 };

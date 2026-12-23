@@ -2,7 +2,8 @@
 //! (`shaders/replace/5f13c9550dc4ab39.compute.hlsl`, GPL-3.0).
 
 use super::super::flags::*;
-use super::super::types::{Meaning, Site, Tmin};
+use super::super::Limit;
+use super::super::types::{Ends, Meaning, Site, Tmin};
 
 pub static ENTRY: super::super::Entry = super::super::Entry {
     ours: 0xb758a019905d347c,
@@ -29,6 +30,8 @@ pub static ENTRY: super::super::Entry = super::super::Entry {
             loads: &[],
             body: None,
             pair: None,
+            ends: Ends::Proven,
+            limits: &[Limit::Passes(0x58c)],
         },
     ],
 };

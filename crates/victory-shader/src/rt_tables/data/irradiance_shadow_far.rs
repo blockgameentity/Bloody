@@ -1,6 +1,7 @@
 //! `indirect_light_probes:CS_IrradianceCache_ShadowTrace_WithFar_ad5ad774`: vodka's site table, ported from `emit/sites/table.rs` (GPL-3.0).
 use super::super::Entry;
-use super::super::types::{Meaning, Site, Tmin};
+use super::super::Limit;
+use super::super::types::{Ends, Meaning, Site, Tmin};
 use super::super::flags::{FORCE_OPAQUE, ACCEPT_FIRST_HIT_AND_END_SEARCH, CULL_FRONT_FACING_TRIANGLES};
 
 // IrradianceCache_ShadowTrace_WithFar (wave32, 64-bit node test). Per thread a shadow
@@ -39,6 +40,8 @@ pub static ENTRY: Entry = Entry {
             loads: &[],
             body: None,
             pair: None,
+            ends: Ends::Proven,
+            limits: &[Limit::Passes(0x5fc)],
         },
         // Far: structure view at table +0x60 (s[0:3], loaded at 0xb58); the root pointer
         // loaded at 0xbc4. Entered at 0xc30 (from 0xc24); 0xc28 only by the back edge
@@ -61,6 +64,8 @@ pub static ENTRY: Entry = Entry {
             loads: &[],
             body: None,
             pair: None,
+            ends: Ends::Proven,
+            limits: &[Limit::Passes(0xdf4)],
         },
     ],
 };

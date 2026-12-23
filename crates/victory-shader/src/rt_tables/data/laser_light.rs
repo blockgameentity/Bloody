@@ -1,6 +1,7 @@
 //! `deferred_tiled:CS_LaserLightShadowRaytracing_c3ab3042`: vodka's site table, ported from `emit/sites/table.rs` (GPL-3.0).
 use super::super::Entry;
-use super::super::types::{Meaning, Site, Tmin};
+use super::super::Limit;
+use super::super::types::{Ends, Meaning, Site, Tmin};
 use super::super::flags::{FORCE_OPAQUE, CULL_BACK_FACING_TRIANGLES};
 
 // LaserLightShadowRaytracing (wave32, 32-bit node tests: the top level walked by the
@@ -42,6 +43,8 @@ pub static ENTRY: Entry = Entry {
             loads: &[],
             body: None,
             pair: None,
+            ends: Ends::Proven,
+            limits: &[Limit::Depth(0x290), Limit::Depth(0x2e8), Limit::Depth(0x340)],
         },
     ],
 };

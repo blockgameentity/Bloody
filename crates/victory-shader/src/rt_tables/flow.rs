@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::body::{Range, constant};
 use super::first_lane;
-use super::lanes::{Conditions, per_lane};
+use super::lanes::{Conditions, per_lane, whole_mask};
 use super::types::{Field, Site};
 use super::walk::{block_at, inst_at, old_reads, reads_of, regs_of, status_test};
 use crate::gfx10::{Fields, Operand};
@@ -92,11 +92,11 @@ struct Flow<'a> {
 /// Whether bit L of each scalar `inst` writes comes only from lane L's values: a compare's
 /// or a carry's mask, or bitwise work on masks. A scalar value that is the same for every
 /// lane has its hazard in every lane already, and so keeps it through these.
-fn lane_bits(inst: &Inst) -> bool {
+pub(super) fn lane_bits(wave64: bool, inst: &Inst) -> bool {
     let name = inst.name();
     match &inst.fields {
         Fields::Valu(v) => name.starts_with("v_cmp") || v.carry.is_some(),
-        Fields::Sop { .. } => {
+        Fields::Sop { .. } if whole_mask(wave64, name) => {
             ["s_mov_b", "s_and_b", "s_or_b", "s_xor_b", "s_not_b", "s_andn2_b", "s_orn2_b"]
                 .iter()
                 .any(|p| name.starts_with(p))
@@ -104,6 +104,15 @@ fn lane_bits(inst: &Inst) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether `r` is a dword of EXEC (in wave32 `exec_hi` is a register like any other).
+fn is_exec(wave64: bool, r: Reg) -> bool {
+    r == Reg::S(EXEC) || wave64 && r == Reg::S(EXEC + 1)
+}
+
+fn touches_exec(wave64: bool, inst: &Inst) -> bool {
+    inst.reads.iter().chain(&inst.writes).any(|x| is_exec(wave64, x.0))
 }
 
 /// Whether `inst` runs only in the lanes of EXEC.
@@ -156,7 +165,7 @@ impl Flow<'_> {
         let site = self.cuts[k].site;
         let (entry, exact) = self.entry[k];
         for &(r, _) in &inst.writes {
-            if r == Reg::S(EXEC) {
+            if is_exec(self.p.wave64, r) {
                 continue;
             }
             let born = if per_lane(r) { entry } else { Bool::TRUE };
@@ -196,7 +205,7 @@ impl Flow<'_> {
         let Some(body) = &cuts[k].site.body else { return };
         // EXEC as the body begins (not known where the block sets it before reading it).
         let insts = &self.p.blocks[b].insts[i..];
-        let first = insts.iter().find(|i| i.read(Reg::S(EXEC)).is_some() || i.write(Reg::S(EXEC)).is_some());
+        let first = insts.iter().find(|i| touches_exec(self.p.wave64, i));
         let Some(lanes) = first.and_then(|i| self.lanes.exec(i)) else { return };
         for &(r, m) in body.candidates {
             let r = Reg::V(r);
@@ -243,7 +252,7 @@ impl Flow<'_> {
         let dead_store = self.lds_write_only && matches!(inst.fields, Fields::Ds { .. });
         let mut address = Bool::FALSE;
         for r in reads_of(inst) {
-            if r == Reg::S(EXEC) {
+            if is_exec(self.p.wave64, r) {
                 continue;
             }
             if check && cross_lane(inst) && self.walk_vgprs.contains(&r) {
@@ -291,7 +300,7 @@ impl Flow<'_> {
         }
         let keeps = old_reads(inst);
         for &(r, _) in &inst.writes {
-            if r == Reg::S(EXEC) {
+            if is_exec(self.p.wave64, r) {
                 continue;
             }
             // Lanes that do not run it keep a VGPR's old value, and some writes keep part.
@@ -304,7 +313,7 @@ impl Flow<'_> {
             if per_lane(r) && !keeps.contains(&r) {
                 self.end(&mut t, sure);
             }
-            let own = per_lane(r) || lane_bits(inst);
+            let own = per_lane(r) || lane_bits(self.p.wave64, inst);
             let wave = |c: Bool| if own || c == Bool::FALSE { c } else { Bool::TRUE };
             self.add(&mut t, Kind::Address, wave(gives_address));
             if gives_unknown != 0 {
@@ -382,13 +391,22 @@ impl Flow<'_> {
         let block = &p.blocks[e];
         let masks: Vec<Option<Bool>> = match block.phis.iter().find(|ph| ph.reg == Reg::S(EXEC)) {
             Some(ph) => {
-                let outside = block.preds.iter().zip(&ph.args).filter(|(q, _)| !c.walk[**q]);
-                outside.map(|(_, &v)| self.lanes.mask(v)).collect()
+                let high = match p.wave64 {
+                    true => block.phis.iter().find(|h| h.reg == Reg::S(EXEC + 1)),
+                    false => Some(ph),
+                };
+                let of = |(n, &v): (usize, &Value)| self.lanes.mask(v, high?.args[n]);
+                let outside = block.preds.iter().zip(ph.args.iter().enumerate()).filter(|(q, _)| !c.walk[**q]);
+                outside.map(|(_, a)| of(a)).collect()
             }
             None => {
                 // EXEC as it comes in: not what an instruction reads after the block has
                 // set it anew.
-                let first = block.insts.iter().find(|i| i.read(Reg::S(EXEC)).is_some() || i.write(Reg::S(EXEC)).is_some());
+                // (a wave64 block that joins the high dword alone: not known)
+                if p.wave64 && block.phis.iter().any(|h| h.reg == Reg::S(EXEC + 1)) {
+                    return (Bool::TRUE, false);
+                }
+                let first = block.insts.iter().find(|i| touches_exec(p.wave64, i));
                 vec![first.and_then(|i| self.lanes.exec(i))]
             }
         };

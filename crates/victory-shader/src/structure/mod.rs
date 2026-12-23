@@ -242,6 +242,9 @@ struct Lanes<'a> {
     phis: Map<Value, (usize, usize)>,
     /// Masks that are another value ([`same::same_masks`]); filled for [`wave`] only.
     same: Map<Value, Value>,
+    /// For [`wave`] only: note in `apart` a wave64 mask whose dwords were not made together.
+    strict: bool,
+    apart: bool,
     /// Mask joins found wrong when resolved to a constant: atoms instead.
     unresolved: HashSet<Value>,
     b: Bools,

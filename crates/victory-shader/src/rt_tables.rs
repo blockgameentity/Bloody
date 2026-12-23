@@ -12,17 +12,25 @@
 mod body;
 mod data;
 mod derive;
+mod entry_values;
+mod exits;
 mod first_lane;
 mod flow;
+mod goes_on;
+mod inverse;
 mod lanes;
+mod limits;
 mod lowering;
+mod meanings;
+mod ray_value;
 mod stop;
 mod types;
 mod view;
 mod walk;
 
-pub use lowering::{Walk, walks};
-pub use types::{Body, Commit, Field, Meaning, Site, Tmin};
+pub use limits::Limit;
+pub use lowering::{Walk, approximate_walks, walks};
+pub use types::{Body, Commit, Ends, Field, HitRead, Meaning, Site, Tmin};
 
 use crate::ir::Program;
 
@@ -46,22 +54,27 @@ pub struct Entry {
     pub sites: &'static [Site],
 }
 
-/// Every tabled program, proven or not.
+/// Every tabled program whose sites all end as proven ([`Ends::Proven`]), checked or not.
 pub fn table() -> &'static [&'static Entry] {
     data::TABLE
 }
 
+/// Every tabled program with an [`Ends::Approximate`] site.
+pub fn approximate_table() -> &'static [&'static Entry] {
+    data::APPROXIMATE
+}
+
 /// Checks `entry` against the program as decoded.
 pub fn check(entry: &Entry, p: &Program) -> Result<(), String> {
-    if p.wave64 {
-        return Err("a wave64 program (the sites are read for wave32)".into());
-    }
     let mut cuts = Vec::with_capacity(entry.sites.len());
     for (k, site) in entry.sites.iter().enumerate() {
         let at = |why: String| format!("site {k} (E {:#x}): {why}", site.entry);
         let walk = walk::check_site(site, p).map_err(at)?;
         body::meanings_check(site).map_err(at)?;
         view::check(p, site.view, site.roots).map_err(at)?;
+        let e = walk::block_at(p, site.entry).ok_or_else(|| at("no block at E".into()))?;
+        ray_value::check(site, p, &walk, e).map_err(at)?;
+        inverse::check(site, p, &walk, e, &ray_value::before(p, &walk, e)).map_err(at)?;
         if let Some(m) = site.pair
             && (m == k || entry.sites.get(m).is_none_or(|o| o.pair != Some(k)))
         {
@@ -73,6 +86,7 @@ pub fn check(entry: &Entry, p: &Program) -> Result<(), String> {
         };
         let (e, x) = (walk::block_at(p, site.entry), walk::block_at(p, site.exit));
         let (Some(e), Some(x)) = (e, x) else { return Err(at("no block at E or X".into())) };
+        meanings::check(site, p, &walk, x, body.as_ref().map(|b| b.c)).map_err(at)?;
         if !walk::exec_kept(p, &walk, e, x) {
             return Err(at("EXEC at X is not EXEC at E".into()));
         }
@@ -85,7 +99,11 @@ pub fn check(entry: &Entry, p: &Program) -> Result<(), String> {
             .filter(|(b, i, _)| !body.as_ref().is_some_and(|r: &body::Range| r.contains(*b, *i)))
             .map(|x| x.2)
             .collect();
-        derive::check(site, p, &walk, &insts).map_err(at)?;
+        derive::check(site, p, &walk, &insts, body.as_ref()).map_err(at)?;
+        let found = limits::found(p, &walk);
+        if found != site.limits {
+            return Err(at(format!("limits: the walk has {found:x?}")));
+        }
         cuts.push(flow::Cut { site, walk, body });
     }
     for (a, first) in cuts.iter().enumerate() {
@@ -103,9 +121,18 @@ pub fn check(entry: &Entry, p: &Program) -> Result<(), String> {
     flow::check(p, &cuts)
 }
 
-/// The entry for the program with our hash `ours`, only where [`check`] holds on `p`.
+/// The entry for the program with our hash `ours`, only where [`check`] holds on `p` and
+/// every site's end is proven.
 pub fn proven(ours: u64, p: &Program) -> Option<&'static Entry> {
     let entry = data::TABLE.iter().copied().find(|e| e.ours == ours)?;
+    let ends = entry.sites.iter().all(|s| s.ends == Ends::Proven);
+    (ends && check(entry, p).is_ok()).then_some(entry)
+}
+
+/// The entry of the [`Ends::Approximate`] class for `ours`, where [`check`] holds on `p`.
+/// Only for that class's own opt-in.
+pub fn approximate(ours: u64, p: &Program) -> Option<&'static Entry> {
+    let entry = data::APPROXIMATE.iter().copied().find(|e| e.ours == ours)?;
     check(entry, p).ok().map(|()| entry)
 }
 
@@ -117,6 +144,12 @@ mod tests {
     fn each_program_is_tabled_once_and_not_by_the_shadow_table_too() {
         let mut seen = std::collections::BTreeSet::new();
         for e in table() {
+            assert!(e.sites.iter().all(|s| s.ends == Ends::Proven), "{}", e.name);
+        }
+        for e in approximate_table() {
+            assert!(e.sites.iter().any(|s| s.ends != Ends::Proven), "{}", e.name);
+        }
+        for e in table().iter().chain(approximate_table()) {
             assert!(seen.insert(e.ours), "{} twice", e.name);
             assert!(crate::rt_sites::of(e.ours).is_none(), "{} is a shadow program", e.name);
             for site in e.sites {
@@ -127,8 +160,23 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "rt_tables/goes_on_tests.rs"]
+mod goes_on_tests;
+#[cfg(test)]
 #[path = "rt_tables/lane_tests.rs"]
 mod lane_tests;
+#[cfg(test)]
+#[path = "rt_tables/exits_tests.rs"]
+mod exits_tests;
+#[cfg(test)]
+#[path = "rt_tables/inverse_tests.rs"]
+mod inverse_tests;
+#[cfg(test)]
+#[path = "rt_tables/meanings_tests.rs"]
+mod meanings_tests;
+#[cfg(test)]
+#[path = "rt_tables/ray_value_tests.rs"]
+mod ray_value_tests;
 #[cfg(test)]
 #[path = "rt_tables/stop_tests.rs"]
 mod stop_tests;

@@ -1,6 +1,7 @@
 //! `sr_tracing:CS_RaytraceShadows_Mixed_22f3acbc`: vodka's site table, ported from `emit/sites/table.rs` (GPL-3.0).
 use super::super::Entry;
-use super::super::types::{Meaning, Site, Tmin};
+use super::super::Limit;
+use super::super::types::{Ends, Meaning, Site, Tmin};
 use super::super::flags::{FORCE_OPAQUE, ACCEPT_FIRST_HIT_AND_END_SEARCH, CULL_BACK_FACING_TRIANGLES};
 
 // CS_RaytraceShadows_Mixed (wave32, 64-bit node test). Per thread a shadow ray from the
@@ -45,6 +46,8 @@ pub static ENTRY: Entry = Entry {
             loads: &[],
             body: None,
             pair: None,
+            ends: Ends::Proven,
+            limits: &[Limit::Passes(0x8a4)],
         },
         // Second structure, alone: view at table +0x20 (s[4:7], loaded at 0x5dc); the
         // root pointer loaded at 0xec0. Entered at 0xf30 (from 0xf24); 0xf28 only by the
@@ -67,6 +70,8 @@ pub static ENTRY: Entry = Entry {
             loads: &[],
             body: None,
             pair: None,
+            ends: Ends::Proven,
+            limits: &[Limit::Passes(0x10f4)],
         },
         // Second structure after the first: the same view load as the site before; the
         // root pointer loaded at 0xe30. Entered at 0x1660 (from 0xe8c); 0x1658 only by
@@ -90,6 +95,8 @@ pub static ENTRY: Entry = Entry {
             loads: &[],
             body: None,
             pair: None,
+            ends: Ends::Proven,
+            limits: &[Limit::Passes(0x1824)],
         },
     ],
 };
