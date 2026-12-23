@@ -28,10 +28,13 @@ impl Tile {
 
     #[inline]
     pub(super) fn begin() -> Option<Self> {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_STAMP_MEMO_TILE").is_none_or(|v| v != "0"))
-            || !vram_tiles::enabled()
-        {
+        static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        let on = match ON.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => init_tile_on(&ON),
+        };
+        if !on || !vram_tiles::enabled() {
             return None;
         }
         let generation = vram_tiles::generation();
@@ -105,15 +108,34 @@ pub(super) fn settle(s: usize, w: usize, m: &Memo, g: u64, dev: u64, size: u32, 
     }
 }
 
+#[cold]
+fn init_tile_on(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_STAMP_MEMO_TILE").is_none_or(|v| v != "0");
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
+}
+
+#[cold]
+fn init_revalidate_on(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_STAMP_MEMO_TILE_REVALIDATE").is_none_or(|v| v != "0");
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
+}
+
 /// `VICTORY_STAMP_MEMO_TILE_REVALIDATE` (default on, `=0` = old): an expired tile proof whose view still lies whole in
 /// the same tile run is renewed from the tile map alone. A tile-map publish (~12 a frame) expires every proof, and
 /// each expired hit asked the whole resolve chain again (`readdress_unfixed`, `unfixed_tile` 1.94 M in w219).
 /// Same trust as the proof: a full-extent view (`size == full`), the same device address from the tile map, the
 /// mirror/import tables unchanged since the proof, an even tile generation before and after the lookup.
 pub(super) fn revalidate(s: usize, w: usize, m: &Memo) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     let Some(old) = m.tile else { return false };
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_STAMP_MEMO_TILE_REVALIDATE").is_none_or(|v| v != "0")) {
+    let on = match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_revalidate_on(&ON),
+    };
+    if !on {
         return false;
     }
     let full = if m.full == 0 { m.size } else { m.full };

@@ -41,9 +41,27 @@ fn first_time(host: u64, byte_size: u32) -> bool {
     set.len() < 4096 && set.insert((host, byte_size))
 }
 
+#[inline]
 fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_STAMP_ROOM").is_some_and(|v| v == "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_enabled(&ON),
+    }
+}
+
+#[cold]
+fn init_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_STAMP_ROOM").is_some_and(|v| v == "0");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+#[cold]
+fn register_counters() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| crate::counters::register_provider(fields));
 }
 
 fn fields(out: &mut Vec<(String, u64)>) {
@@ -96,8 +114,11 @@ pub(crate) fn stamped_len(host: Option<u64>, dev_addr: u64, byte_size: u32) -> u
     if dev_addr == 0 || byte_size == 0 || !enabled() {
         return byte_size;
     }
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| crate::counters::register_provider(fields));
+    static REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !REGISTERED.load(Ordering::Relaxed) {
+        register_counters();
+        REGISTERED.store(true, Ordering::Relaxed);
+    }
     checked();
     let (len, room) = clamp(byte_size, crate::resource::device_room_for(host, dev_addr));
     match room {

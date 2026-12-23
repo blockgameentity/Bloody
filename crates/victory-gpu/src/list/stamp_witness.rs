@@ -51,11 +51,22 @@ pub(super) use counts::{N as COUNTERS, local_all, totals, totals_all};
 
 /// Sets of the per-thread table (`VICTORY_SLOT_WITNESS_LOG2`, default 13 = 8192 sets of two, 1 MiB a thread). w132: 12.5k
 /// slots a thread a frame against 16k entries, so a frame's records meet each other's evictions.
+#[cold]
+fn init_sets(slot: &std::sync::atomic::AtomicUsize) -> usize {
+    let n = 1usize
+        << std::env::var("VICTORY_SLOT_WITNESS_LOG2")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(13, |n| n.clamp(6, 20));
+    slot.store(n, std::sync::atomic::Ordering::Relaxed);
+    n
+}
+
+#[inline]
 fn sets() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        1usize << std::env::var("VICTORY_SLOT_WITNESS_LOG2").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(13, |n| n.clamp(6, 20))
-    })
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.load(std::sync::atomic::Ordering::Relaxed);
+    if n != 0 { n } else { init_sets(&N) }
 }
 
 const VOLATILE: u32 = 1;
@@ -97,14 +108,26 @@ thread_local! {
 #[cfg(test)]
 pub(super) use addr::{TEST_INDEXED, TEST_REFRESH as TEST_WITNESS_REFRESH};
 
+#[cold]
+fn init_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_SLOT_WITNESS").is_some_and(|v| v == "0");
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
+}
+
 /// Whether table scans use witnesses (`VICTORY_SLOT_WITNESS`, on; `=0` off).
+#[inline]
 pub(super) fn enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_ON.with(Cell::get) {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_SLOT_WITNESS").is_some_and(|v| v == "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_enabled(&ON),
+    }
 }
 
 /// Forgets this thread's witnesses (tests).

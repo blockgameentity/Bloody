@@ -3,7 +3,7 @@
 //!
 //! Enabled by default (`VICTORY_BLOOD_STAMP_MEMO=0` disables for A/B runs).
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 #[cfg(test)]
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
@@ -12,7 +12,7 @@ use victory_blood::stamp_memo::{
     BloodStampMemo, CFG_DIRTY_ANY, CFG_DIRTY_FILTER, CFG_KIND0_ON, CFG_LIVE_VULKAN,
     CFG_RECORDING, CFG_TABLE_ALIGNED, CFG_TRACK_UNINDEXED, CFG_TRANS_ON, FLAG_HAS_KEY1,
     FLAG_HAS_KEYS, FLAG_HAS_OWNER, FLAG_HAS_TARGET, FLAG_HAS_TILE, FLAG_KIND0, FLAG_TEX_NZ,
-    FLAG_VOLATILE, ScanParams, ScanStats, StampCold, StampHot, record_key,
+    FLAG_VOLATILE, RecordedTex, ScanParams, ScanStats, StampCold, StampHot, record_key,
 };
 
 use super::{Memo, address};
@@ -34,6 +34,25 @@ pub(in crate::list) fn batch_enabled() -> bool {
         return on;
     }
     true
+}
+
+/// Whether the recording-aware batch scanner is enabled (default on;
+/// `VICTORY_BLOOD_STAMP_RECORD_BATCH=0` disables).
+#[inline]
+pub(in crate::list) fn record_batch_enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_record_batch_enabled(&ON),
+    }
+}
+
+#[cold]
+fn init_record_batch_enabled(slot: &AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_BLOOD_STAMP_RECORD_BATCH").is_none_or(|v| v != "0");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
 }
 
 /// Whether the Blood stamp memo backend is enabled (default on; `VICTORY_BLOOD_STAMP_MEMO=0` disables).
@@ -88,8 +107,16 @@ fn new_memo() -> BloodStampMemo {
     BloodStampMemo::new(init, max)
 }
 
+const TEX_SCRATCH_LEN: usize = 512;
+
+fn alloc_tex_scratch() -> RefCell<Box<[RecordedTex]>> {
+    RefCell::new(vec![RecordedTex::default(); TEX_SCRATCH_LEN].into_boxed_slice())
+}
+
 thread_local! {
     static BLOOD_MEMO: RefCell<Option<BloodStampMemo>> = const { RefCell::new(None) };
+    /// Heap-boxed 8 KiB scratch buffer for `scan_batch_record_raw` (tiny in `PT_TLS`).
+    static TEX_SCRATCH: OnceCell<RefCell<Box<[RecordedTex]>>> = const { OnceCell::new() };
 }
 
 #[inline]
@@ -201,8 +228,61 @@ pub(super) fn lookup(key: [u32; 2]) -> Option<(usize, Memo)> {
     BLOOD_MEMO.with(|cell| {
         let guard = cell.borrow();
         let table = guard.as_ref()?;
-        table.lookup_with(k, |slot, h, c| (slot, decode(h, c)))
+        let (slot, h, c) = table.find_ref(k)?;
+        Some((slot, decode(h, c)))
     })
+}
+
+/// Zero-decode witness peek over the Blood memo table.
+#[inline]
+pub(super) fn peek_raw(
+    words: [u32; 3],
+    frame: u64,
+    world: u64,
+) -> Result<super::policy::Peek, super::policy::NoPeek> {
+    use super::policy::{NoPeek, Peek, Stale};
+    let k = record_key(words[1], words[2]);
+    let (keys, epochs, volatile, frees, target, dev, size, word6, tex, gens, memo_frame) =
+        BLOOD_MEMO.with(|cell| {
+            let guard = cell.borrow();
+            let table = guard.as_ref()?;
+            let (_, h, c) = table.find_ref(k)?;
+            Some((
+                [c.key0 as usize, c.key1 as usize],
+                [h.epoch0, h.epoch1],
+                (h.flags & FLAG_VOLATILE) != 0,
+                h.frees,
+                h.target,
+                h.dev,
+                h.size,
+                h.word6,
+                c.tex,
+                h.gens,
+                h.frame,
+            ))
+        })
+        .ok_or(NoPeek::NoMemo)?;
+    if keys[0] != 0 && memo_frame != frame {
+        return Err(NoPeek::Stale(Stale::Frame));
+    }
+    if target >= 0x10000 && gens != world {
+        return Err(NoPeek::Stale(if gens == u64::MAX { Stale::Unfixed } else { Stale::World }));
+    }
+    if keys
+        .iter()
+        .zip(epochs)
+        .any(|(&key, e)| key != 0 && super::super::table_shared::key_epoch(key) != e)
+    {
+        return Err(NoPeek::Stale(Stale::Other));
+    }
+    if words[2] >> 30 == 0 && crate::descriptor::entry_frees(words[1]) != frees {
+        return Err(NoPeek::Stale(Stale::Other));
+    }
+    let dev = if target < 0x10000 { 0 } else { dev };
+    if super::super::stamp::missing_buffer(target, dev, size, tex) {
+        return Err(NoPeek::Stale(Stale::Other));
+    }
+    Ok(Peek { keys, epochs, volatile, frees, dev, size, word6 })
 }
 
 #[inline]
@@ -212,7 +292,7 @@ pub(super) fn update_frame(slot: usize, words: [u32; 2], frame: u64) {
     BLOOD_MEMO.with(|cell| {
         if let Some(table) = cell.borrow_mut().as_mut() {
             if !table.update_frame(slot, k, frame)
-                && let Some((s, _, _)) = table.lookup(k)
+                && let Some((s, _)) = table.find_hot(k)
             {
                 table.update_frame(s, k, frame);
             }
@@ -249,7 +329,7 @@ pub(super) fn update_tile(slot: usize, words: [u32; 2], tile: address::Tile) {
     BLOOD_MEMO.with(|cell| {
         if let Some(table) = cell.borrow_mut().as_mut() {
             if !table.update_tile(slot, k, tg, tm)
-                && let Some((s, _, _)) = table.lookup(k)
+                && let Some((s, _)) = table.find_hot(k)
             {
                 table.update_tile(s, k, tg, tm);
             }
@@ -276,39 +356,18 @@ pub(in crate::list) fn memory_stats() -> (usize, usize, usize, usize) {
     })
 }
 
-/// Scans `n_slots` of `table_host` in a single zero-`setjmp` Blood AVX2 pass.
-/// Returns `Some(stats)` with `out_slow[..stats.slow_count]` holding slot indices that
-/// require Rust slow-path handling, or `None` if no table is initialized yet or an import
-/// retire raced the scan.
-///
-/// # Safety
-/// `table_host..table_host + n_slots * 32` must be readable and 4-byte aligned.
-#[inline]
-pub(in crate::list) unsafe fn scan_table(
-    table_host: u64,
-    n_slots: usize,
-    out_slow: &mut [u32],
-) -> Option<ScanStats> {
-    unsafe {
-        scan_table_raw(table_host, n_slots, out_slow.as_mut_ptr(), out_slow.len())
-    }
+struct ScanCtx {
+    params: ScanParams,
+    dirty_bits_ptr: *const u64,
+    tb_ptr: *const u64,
+    tb_len: usize,
+    since: u64,
+    trans_epoch: u32,
+    heap_bounds: (u64, u64),
 }
 
-/// Scans `n_slots` of `table_host` into a possibly uninitialized `out_slow_ptr`.
-///
-/// # Safety
-/// `table_host..table_host + n_slots * 32` must be readable and 4-byte aligned, and
-/// `out_slow_ptr` must be valid for writes of at least `out_slow_cap` `u32` elements.
 #[inline]
-pub(in crate::list) unsafe fn scan_table_raw(
-    table_host: u64,
-    n_slots: usize,
-    out_slow_ptr: *mut u32,
-    out_slow_cap: usize,
-) -> Option<ScanStats> {
-    if n_slots == 0 || n_slots > 256 || out_slow_cap < n_slots {
-        return None;
-    }
+fn build_scan_ctx(table_host: u64, n_slots: usize, recording: bool) -> ScanCtx {
     let (dirty_any, dirty_filter, dirty_bits_ptr) = crate::target::dirty_snapshot();
     let (win_base, win_size) = crate::phys::vram_tiles::window_bounds();
     let mut cfg = 0u32;
@@ -324,7 +383,7 @@ pub(in crate::list) unsafe fn scan_table_raw(
     if super::super::stamp::live_vulkan() {
         cfg |= CFG_LIVE_VULKAN;
     }
-    if super::super::table_shared::recording() {
+    if recording {
         cfg |= CFG_RECORDING;
     }
     if table_host.is_multiple_of(8) {
@@ -364,6 +423,58 @@ pub(in crate::list) unsafe fn scan_table_raw(
     } else {
         (std::ptr::null(), 0)
     };
+    ScanCtx {
+        params,
+        dirty_bits_ptr,
+        tb_ptr,
+        tb_len,
+        since,
+        trans_epoch,
+        heap_bounds: (heap_lo, heap_hi),
+    }
+}
+
+#[inline]
+fn scan_raced(ctx: &ScanCtx) -> bool {
+    super::super::stamp_index::epoch() != ctx.since
+        || super::super::heap_transient::epoch() != ctx.trans_epoch
+        || super::super::heap_roots::heap_bounds() != ctx.heap_bounds
+}
+
+/// Scans `n_slots` of `table_host` in a single zero-`setjmp` Blood AVX2 pass.
+/// Returns `Some(stats)` with `out_slow[..stats.slow_count]` holding slot indices that
+/// require Rust slow-path handling, or `None` if no table is initialized yet or an import
+/// retire raced the scan.
+///
+/// # Safety
+/// `table_host..table_host + n_slots * 32` must be readable and 4-byte aligned.
+#[inline]
+pub(in crate::list) unsafe fn scan_table(
+    table_host: u64,
+    n_slots: usize,
+    out_slow: &mut [u32],
+) -> Option<ScanStats> {
+    unsafe {
+        scan_table_raw(table_host, n_slots, out_slow.as_mut_ptr(), out_slow.len())
+    }
+}
+
+/// Scans `n_slots` of `table_host` into a possibly uninitialized `out_slow_ptr`.
+///
+/// # Safety
+/// `table_host..table_host + n_slots * 32` must be readable and 4-byte aligned, and
+/// `out_slow_ptr` must be valid for writes of at least `out_slow_cap` `u32` elements.
+#[inline]
+pub(in crate::list) unsafe fn scan_table_raw(
+    table_host: u64,
+    n_slots: usize,
+    out_slow_ptr: *mut u32,
+    out_slow_cap: usize,
+) -> Option<ScanStats> {
+    if n_slots == 0 || n_slots > 256 || out_slow_cap < n_slots {
+        return None;
+    }
+    let ctx = build_scan_ctx(table_host, n_slots, super::super::table_shared::recording());
     let stats = BLOOD_MEMO.with(|cell| {
         let guard = cell.borrow();
         let table = guard.as_ref()?;
@@ -372,24 +483,76 @@ pub(in crate::list) unsafe fn scan_table_raw(
             table.scan_batch_raw(
                 crate::descriptor::frees_ptr(),
                 super::super::table_shared::key_epochs_ptr(),
-                dirty_bits_ptr,
+                ctx.dirty_bits_ptr,
                 super::unindexed::unindexed_bits_ptr(),
-                tb_ptr,
-                tb_len,
+                ctx.tb_ptr,
+                ctx.tb_len,
                 table_host as *const u32,
                 n_slots,
-                &params,
+                &ctx.params,
                 out_slow_ptr,
                 out_slow_cap,
             )
         }
     })?;
-    if super::super::stamp_index::epoch() != since
-        || super::super::heap_transient::epoch() != trans_epoch
-        || super::super::heap_roots::heap_bounds() != (heap_lo, heap_hi)
-    {
+    if scan_raced(&ctx) {
         // An import retired or the heap changed mid-scan: fall back to per-slot path verbatim.
         return None;
+    }
+    Some(stats)
+}
+
+/// Recording-aware batch scanner: validates texture hits inside the single SIMD pass and
+/// appends their `(key, epoch, volatile)` records to `table_shared::USED` in one borrow
+/// (only if the scan did not race an import/heap change).
+///
+/// # Safety
+/// `table_host..table_host + n_slots * 32` must be readable and 4-byte aligned, and
+/// `out_slow_ptr` must be valid for writes of at least `out_slow_cap` `u32` elements.
+#[inline]
+pub(in crate::list) unsafe fn scan_table_record_raw(
+    table_host: u64,
+    n_slots: usize,
+    out_slow_ptr: *mut u32,
+    out_slow_cap: usize,
+) -> Option<ScanStats> {
+    if n_slots == 0 || n_slots > 256 || out_slow_cap < n_slots {
+        return None;
+    }
+    let ctx = build_scan_ctx(table_host, n_slots, true);
+    let stats = BLOOD_MEMO.with(|cell| {
+        let guard = cell.borrow();
+        let table = guard.as_ref()?;
+        TEX_SCRATCH.with(|s| {
+            let mut tex_buf = s.get_or_init(alloc_tex_scratch).borrow_mut();
+            // SAFETY: static global arrays match exact constants; caller guarantees `table_host` readability.
+            unsafe {
+                table.scan_batch_record_raw(
+                    crate::descriptor::frees_ptr(),
+                    super::super::table_shared::key_epochs_ptr(),
+                    ctx.dirty_bits_ptr,
+                    super::unindexed::unindexed_bits_ptr(),
+                    ctx.tb_ptr,
+                    ctx.tb_len,
+                    table_host as *const u32,
+                    n_slots,
+                    &ctx.params,
+                    out_slow_ptr,
+                    out_slow_cap,
+                    tex_buf.as_mut_ptr(),
+                    tex_buf.len(),
+                )
+            }
+        })
+    })?;
+    if scan_raced(&ctx) {
+        return None;
+    }
+    if stats.tex_count != 0 {
+        TEX_SCRATCH.with(|s| {
+            let tex_buf = s.get_or_init(alloc_tex_scratch).borrow();
+            super::super::table_shared::note_texture_batch(&tex_buf[..stats.tex_count]);
+        });
     }
     Some(stats)
 }

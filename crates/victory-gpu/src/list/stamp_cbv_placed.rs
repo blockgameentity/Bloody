@@ -13,7 +13,8 @@
 //! (`vram_tiles_wait::note_view`, `written::note_range`), then it takes the run. A buffer SRV also tells the table
 //! cache its texture keys, as the whole stamp does (a buffer's key is never volatile), and the heap owner note.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
+use std::mem::MaybeUninit;
 
 use crate::resource::ResourceDesc;
 
@@ -32,19 +33,74 @@ pub(super) struct Shape {
     pub desc: ResourceDesc,
 }
 
-const SLOTS: usize = 1024;
+/// Compact 24-byte view of a buffer shape for `stamp_cbv` (avoids copying the 56-byte `ResourceDesc`).
+#[derive(Clone, Copy)]
+pub(super) struct LeanShape {
+    pub unordered: bool,
+    pub volatile: bool,
+    pub off: u64,
+    pub size: u32,
+    pub word6: u32,
+}
 
-type ShapeTable = [(u32, Option<Shape>); SLOTS];
+const SLOTS: usize = 1024;
+const BIT_WORDS: usize = SLOTS / 64;
+
+/// SoA shape cache: texture hits touch only `tags` (4 KiB) and `is_buf` (128 B) and never read the 80-byte `Shape`.
+struct ShapeTable {
+    /// Shape number + 1 (`0` = empty).
+    tags: [u32; SLOTS],
+    /// Bit `idx` is 1 when `tags[idx]` holds a buffer [`Shape`] in `shapes[idx]`.
+    is_buf: [u64; BIT_WORDS],
+    shapes: [MaybeUninit<Shape>; SLOTS],
+}
+
+impl ShapeTable {
+    fn new() -> Box<Self> {
+        let layout = std::alloc::Layout::new::<Self>();
+        // SAFETY: all-zero `tags` and `is_buf` mark every slot empty; `shapes` entries are `MaybeUninit`
+        // and only read when `tags[idx] == id + 1` and bit `idx` of `is_buf` is 1.
+        unsafe {
+            let p = std::alloc::alloc_zeroed(layout).cast::<Self>();
+            if p.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            Box::from_raw(p)
+        }
+    }
+
+    #[inline(always)]
+    fn buf_bit(&self, idx: usize) -> bool {
+        (self.is_buf[idx >> 6] >> (idx & 63)) & 1 != 0
+    }
+
+    #[inline(always)]
+    fn set_buf_bit(&mut self, idx: usize, on: bool) {
+        let word = &mut self.is_buf[idx >> 6];
+        let mask = 1u64 << (idx & 63);
+        if on {
+            *word |= mask;
+        } else {
+            *word &= !mask;
+        }
+    }
+}
 
 thread_local! {
-    /// Shape number + 1 (0: empty) and what it came to; direct mapped.
-    static SHAPES: RefCell<Option<Box<ShapeTable>>> = const { RefCell::new(None) };
+    /// Shape number + 1 (0: empty) and what it came to; direct mapped, heap-boxed (tiny `PT_TLS`).
+    static SHAPES: OnceCell<RefCell<Box<ShapeTable>>> = const { OnceCell::new() };
 }
 
 /// Forgets this thread's shapes (tests).
 #[cfg(test)]
 pub(super) fn clear() {
-    SHAPES.with(|s| *s.borrow_mut() = None);
+    SHAPES.with(|s| {
+        if let Some(cell) = s.get() {
+            let mut t = cell.borrow_mut();
+            t.tags = [0; SLOTS];
+            t.is_buf = [0; BIT_WORDS];
+        }
+    });
 }
 
 fn compute(id: u32) -> Option<Option<Shape>> {
@@ -60,22 +116,102 @@ fn compute(id: u32) -> Option<Option<Shape>> {
     Some(Some(Shape { unordered, off, size, word6, volatile, desc: rd }))
 }
 
-/// The buffer view shape numbered `id`, or `None` for a texture view (or a number no shape has).
+/// Compact buffer view shape for `id`, or `None` for a texture view (or unknown id).
+/// Texture hits return without copying `ResourceDesc` or touching `shapes`.
 #[inline]
-pub(super) fn shape(id: u32) -> Option<Shape> {
+pub(super) fn lookup(id: u32) -> Option<LeanShape> {
     let idx = id as usize & (SLOTS - 1);
     let tag = id.wrapping_add(1);
-    SHAPES.with(|c| {
-        if let Some(table) = c.borrow().as_deref() {
-            let e = &table[idx];
-            if e.0 == tag {
-                return e.1;
+    SHAPES.with(|once| {
+        let cell = once.get_or_init(|| RefCell::new(ShapeTable::new()));
+        {
+            let t = cell.borrow();
+            if t.tags[idx] == tag {
+                if !t.buf_bit(idx) {
+                    return None;
+                }
+                // SAFETY: `tags[idx] == tag` and `buf_bit(idx)` guarantees `shapes[idx]` is initialized.
+                let s = unsafe { t.shapes[idx].assume_init_ref() };
+                return Some(LeanShape {
+                    unordered: s.unordered,
+                    volatile: s.volatile,
+                    off: s.off,
+                    size: s.size,
+                    word6: s.word6,
+                });
             }
         }
         let found = compute(id)?;
-        let mut c = c.borrow_mut();
-        let table = c.get_or_insert_with(|| vec![(0, None); SLOTS].into_boxed_slice().try_into().ok().expect("SLOTS shape table"));
-        table[idx] = (tag, found);
-        found
+        let mut t = cell.borrow_mut();
+        t.tags[idx] = tag;
+        match found {
+            Some(s) => {
+                t.shapes[idx].write(s);
+                t.set_buf_bit(idx, true);
+                Some(LeanShape {
+                    unordered: s.unordered,
+                    volatile: s.volatile,
+                    off: s.off,
+                    size: s.size,
+                    word6: s.word6,
+                })
+            }
+            None => {
+                t.set_buf_bit(idx, false);
+                None
+            }
+        }
+    })
+}
+
+/// Calls `f` with the cached `ResourceDesc` of buffer shape `id` without copying it by value.
+#[inline]
+pub(super) fn with_desc<R>(id: u32, f: impl FnOnce(&ResourceDesc) -> R) -> Option<R> {
+    let idx = id as usize & (SLOTS - 1);
+    let tag = id.wrapping_add(1);
+    SHAPES.with(|once| {
+        let cell = once.get()?;
+        let t = cell.borrow();
+        if t.tags[idx] == tag && t.buf_bit(idx) {
+            // SAFETY: `tags[idx] == tag` and `buf_bit(idx)` guarantees `shapes[idx]` is initialized.
+            let s = unsafe { t.shapes[idx].assume_init_ref() };
+            return Some(f(&s.desc));
+        }
+        None
+    })
+}
+
+/// The buffer view shape numbered `id`, or `None` for a texture view (or a number no shape has).
+#[cfg(test)]
+pub(super) fn shape(id: u32) -> Option<Shape> {
+    let idx = id as usize & (SLOTS - 1);
+    let tag = id.wrapping_add(1);
+    SHAPES.with(|once| {
+        let cell = once.get_or_init(|| RefCell::new(ShapeTable::new()));
+        {
+            let t = cell.borrow();
+            if t.tags[idx] == tag {
+                return if t.buf_bit(idx) {
+                    // SAFETY: `tags[idx] == tag` and `buf_bit(idx)` guarantees initialization.
+                    Some(unsafe { t.shapes[idx].assume_init() })
+                } else {
+                    None
+                };
+            }
+        }
+        let found = compute(id)?;
+        let mut t = cell.borrow_mut();
+        t.tags[idx] = tag;
+        match found {
+            Some(s) => {
+                t.shapes[idx].write(s);
+                t.set_buf_bit(idx, true);
+                Some(s)
+            }
+            None => {
+                t.set_buf_bit(idx, false);
+                None
+            }
+        }
     })
 }

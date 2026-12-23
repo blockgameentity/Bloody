@@ -3,6 +3,7 @@
 
 #[cfg(test)]
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use super::Memo;
 #[cfg(test)]
@@ -17,6 +18,13 @@ pub(super) fn refresh_frame(m: &Memo) -> bool {
     refresh_keys(m.volatile, m.keys)
 }
 
+#[cold]
+fn init_refresh(slot: &AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_STAMP_MEMO_REFRESH").is_some_and(|v| v == "0");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
 /// [`refresh_frame`] for a record whose texture keys are known (the memo entry, or a slot witness of an earlier frame):
 /// whether touching the texture answers the first stamp of the frame.
 pub(in crate::list) fn refresh_keys(volatile: bool, keys: [usize; 2]) -> bool {
@@ -24,8 +32,13 @@ pub(in crate::list) fn refresh_keys(volatile: bool, keys: [usize; 2]) -> bool {
     if TEST_REFRESH.with(Cell::get) == Some(false) {
         return false;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| !std::env::var_os("VICTORY_STAMP_MEMO_REFRESH").is_some_and(|v| v == "0")) {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    let on = match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_refresh(&ON),
+    };
+    if !on {
         return false;
     }
     if volatile || keys.iter().any(|&k| k != 0 && crate::target::is_remake_pending(k)) {
@@ -38,15 +51,27 @@ pub(in crate::list) fn refresh_keys(volatile: bool, keys: [usize; 2]) -> bool {
     touch(owner)
 }
 
+#[cold]
+fn init_heap(slot: &AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_STAMP_MEMO_HEAP").is_some_and(|v| v == "1");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
 /// Whether the heap scan's stamps (`stamp_heap`) may be answered from the memo too (`VICTORY_STAMP_MEMO_HEAP=1`, off).
 /// A heap slot a copy of an earlier record, or stamped again after a retire, then skips the whole stamp.
+#[inline]
 pub(in crate::list) fn heap_enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_HEAP.with(Cell::get) {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STAMP_MEMO_HEAP").is_some_and(|v| v == "1"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_heap(&ON),
+    }
 }
 
 /// `target::touch`; tests answer for it (no image is made there): `Some(answer)`, touches counted.
@@ -100,14 +125,14 @@ pub(in crate::list) fn peek(words: [u32; 3], frame: u64, world: u64) -> Result<P
     if !super::memoable(words) {
         return Err(NoPeek::NoMemo);
     }
-    let key = [words[1], words[2]];
-    let m = if super::blood::enabled() {
-        super::blood::lookup(key).map(|(_, m)| m)
-    } else {
-        let s = super::set(words);
-        super::MEMO.with(|t| t.borrow().as_ref().and_then(|t| t[s].iter().find(|m| m.words == key).copied()))
+    if super::blood::enabled() {
+        return super::blood::peek_raw(words, frame, world);
     }
-    .ok_or(NoPeek::NoMemo)?;
+    let key = [words[1], words[2]];
+    let s = super::set(words);
+    let m = super::MEMO
+        .with(|t| t.borrow().as_ref().and_then(|t| t[s].iter().find(|m| m.words == key).copied()))
+        .ok_or(NoPeek::NoMemo)?;
     // (A record with no texture key has no frame rule: the memo's hit checks none.)
     if m.keys[0] != 0 && m.frame != frame {
         return Err(NoPeek::Stale(Stale::Frame));
@@ -128,15 +153,27 @@ pub(in crate::list) fn peek(words: [u32; 3], frame: u64, world: u64) -> Result<P
     Ok(Peek { keys: m.keys, epochs: m.epochs, volatile: m.volatile, frees: m.frees, dev, size: m.size, word6: m.word6 })
 }
 
+#[cold]
+fn init_l1_mask(slot: &AtomicUsize) -> usize {
+    let log2 = std::env::var("VICTORY_STAMP_MEMO_L1_LOG2")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(13, |n| n.clamp(6, 18));
+    let mask = (1usize << log2) - 1;
+    slot.store(mask, Ordering::Relaxed);
+    mask
+}
+
 /// The mask of a thread's memo set index: the table has `mask + 1` sets of two (`VICTORY_STAMP_MEMO_L1_LOG2`, default 13 =
 /// 8192 sets, 16k records, 2 MiB a thread). w123: `miss_absent` 2.47M of 26M lookups against a shared level of 131k records
 /// (`VICTORY_STAMP_MEMO_SHARED_LOG2`): a world frame names more records than a thread's table holds, so a record meets the
 /// next one's eviction before its own next copy. Each step up doubles the memory of every thread that stamps.
 #[inline]
 pub(super) fn l1_mask() -> usize {
-    static MASK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MASK.get_or_init(|| {
-        let log2 = std::env::var("VICTORY_STAMP_MEMO_L1_LOG2").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(13, |n| n.clamp(6, 18));
-        (1usize << log2) - 1
-    })
+    static MASK: AtomicUsize = AtomicUsize::new(0);
+    let m = MASK.load(Ordering::Relaxed);
+    if m != 0 {
+        return m;
+    }
+    init_l1_mask(&MASK)
 }

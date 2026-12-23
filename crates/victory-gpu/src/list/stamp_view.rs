@@ -5,15 +5,28 @@
 /// A committed resource's view mip (`MipSlice` for a UAV, `MostDetailedMip` for an SRV), or 0
 /// where `VICTORY_VIEW_MIP` turns it off: `0` both (the old rule: every committed view showed mip
 /// 0, so a depth pyramid's four UAVs of mips 0..3 all wrote mip 0), `uav` / `srv` only that side.
+#[inline]
 pub(super) fn committed_mip(mip: u32, unordered: bool) -> u32 {
-    static MODE: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
-    let (uav, srv) = *MODE.get_or_init(|| match std::env::var("VICTORY_VIEW_MIP").as_deref() {
-        Ok("0") => (false, false),
-        Ok("uav") => (true, false),
-        Ok("srv") => (false, true),
-        _ => (true, true),
-    });
-    if (unordered && uav) || (!unordered && srv) { mip } else { 0 }
+    // bit 0 = uav, bit 1 = srv, bit 2 = initialized
+    static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let m = {
+        let v = MODE.load(std::sync::atomic::Ordering::Relaxed);
+        if v != 0 { v } else { init_committed_mip(&MODE) }
+    };
+    let on = if unordered { m & 1 != 0 } else { m & 2 != 0 };
+    if on { mip } else { 0 }
+}
+
+#[cold]
+fn init_committed_mip(slot: &std::sync::atomic::AtomicU8) -> u8 {
+    let v = match std::env::var("VICTORY_VIEW_MIP").as_deref() {
+        Ok("0") => 4,
+        Ok("uav") => 4 | 1,
+        Ok("srv") => 4 | 2,
+        _ => 4 | 3,
+    };
+    slot.store(v, std::sync::atomic::Ordering::Relaxed);
+    v
 }
 
 /// Extracts `MipSlice` from a `D3D12_UNORDERED_ACCESS_VIEW_DESC` (`TEXTURE2D` = 4,
@@ -97,7 +110,19 @@ fn note_typed_format(unordered: bool, dxgi: u32) {
 /// table: element `3 * class + 2`, `offset:4`, 48 bytes per class) scales the index by that stride.
 /// With 0 the emitter fell back to the access width (4 bytes for a dword load), so every class read
 /// the wrong dword (b18: the 768-byte table at `+0x16a0` showed `stride=0`).
+#[inline]
 pub(crate) fn cbv_stride() -> u32 {
-    static STRIDE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *STRIDE.get_or_init(|| std::env::var("VICTORY_CBV_STRIDE").ok().and_then(|v| v.parse().ok()).unwrap_or(16))
+    static STRIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+    let v = STRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    if v != u32::MAX {
+        return v;
+    }
+    init_cbv_stride(&STRIDE)
+}
+
+#[cold]
+fn init_cbv_stride(slot: &std::sync::atomic::AtomicU32) -> u32 {
+    let v = std::env::var("VICTORY_CBV_STRIDE").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+    slot.store(v, std::sync::atomic::Ordering::Relaxed);
+    v
 }

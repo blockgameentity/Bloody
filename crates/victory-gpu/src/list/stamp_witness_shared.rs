@@ -43,9 +43,22 @@ struct Table {
     mask: usize,
 }
 
+static TABLE_STORE: OnceLock<Table> = OnceLock::new();
+static TABLE_PTR: std::sync::atomic::AtomicPtr<Table> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+#[inline]
 fn table() -> &'static Table {
-    static T: OnceLock<Table> = OnceLock::new();
-    T.get_or_init(|| {
+    let p = TABLE_PTR.load(Acquire);
+    if !p.is_null() {
+        // SAFETY: `TABLE_STORE` lives forever and is initialized before `TABLE_PTR` is released.
+        return unsafe { &*p };
+    }
+    init_table()
+}
+
+#[cold]
+fn init_table() -> &'static Table {
+    let t = TABLE_STORE.get_or_init(|| {
         let log2 = std::env::var("VICTORY_WITNESS_SHARED_LOG2")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
@@ -54,7 +67,9 @@ fn table() -> &'static Table {
         let mut sets = Vec::with_capacity(n);
         sets.resize_with(n, || [Entry::new(), Entry::new()]);
         Table { sets: sets.into_boxed_slice(), mask: n - 1 }
-    })
+    });
+    TABLE_PTR.store((t as *const Table).cast_mut(), Release);
+    t
 }
 
 thread_local! {
@@ -70,6 +85,13 @@ pub(in crate::list) fn mark_pool_worker() {
     POOL_WORKER.with(|w| w.set(true));
 }
 
+#[cold]
+fn init_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_WITNESS_SHARED").is_some_and(|v| v == "1");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 /// Whether the shared level is used.
 #[inline]
 pub(super) fn enabled() -> bool {
@@ -77,18 +99,34 @@ pub(super) fn enabled() -> bool {
     if let Some(on) = super::TEST_SHARED.with(std::cell::Cell::get) {
         return on;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WITNESS_SHARED").is_some_and(|v| v == "1"))
-        || (POOL_WORKER.with(std::cell::Cell::get) && workers_shared())
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let on = match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_enabled(&ON),
+    };
+    on || (POOL_WORKER.with(std::cell::Cell::get) && workers_shared())
 }
 
+#[cold]
+fn init_workers_shared(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_STAMP_DEFER_WITNESS_SHARED").is_some_and(|v| v == "0");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+#[inline]
 fn workers_shared() -> bool {
     #[cfg(test)]
     if WORKER_SHARED.load(Relaxed) != 2 {
         return WORKER_SHARED.load(Relaxed) == 1;
     }
-    static WORKERS: OnceLock<bool> = OnceLock::new();
-    *WORKERS.get_or_init(|| !std::env::var_os("VICTORY_STAMP_DEFER_WITNESS_SHARED").is_some_and(|v| v == "0"))
+    static WORKERS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match WORKERS.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_workers_shared(&WORKERS),
+    }
 }
 
 /// Tests (bench): whether pool workers use the shared level (`2`: as configured).

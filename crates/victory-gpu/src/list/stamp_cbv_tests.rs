@@ -230,15 +230,15 @@ fn eight_runs_stay_resident_and_scan_guard_invalidates_on_slow_path() {
         for i in 0..RUNS {
             assert_eq!(stamp_at(RUNS + i, base + i as u64 * stride + 0x200), Stamp::Done);
         }
-        assert!(matches!(SCAN_KEYS.with(Cell::get), ScanKeys::Valid(..)), "ScanGuard populated");
+        assert_eq!(SCAN_CACHE.with(|c| c.state.get()), SCAN_VALID, "ScanGuard populated");
         // Calling invalidate_scan_keys() clears the cached snapshot while staying inside the scan.
         invalidate_scan_keys();
-        assert!(matches!(SCAN_KEYS.with(Cell::get), ScanKeys::Empty));
+        assert_eq!(SCAN_CACHE.with(|c| c.state.get()), SCAN_EMPTY);
         // Re-populates on the next run hit.
         assert_eq!(stamp_at(RUNS * 2, base + 0x300), Stamp::Done);
-        assert!(matches!(SCAN_KEYS.with(Cell::get), ScanKeys::Valid(..)));
+        assert_eq!(SCAN_CACHE.with(|c| c.state.get()), SCAN_VALID);
     }
-    assert!(matches!(SCAN_KEYS.with(Cell::get), ScanKeys::Outside), "ScanGuard restored Outside on drop");
+    assert_eq!(SCAN_CACHE.with(|c| c.state.get()), SCAN_OUTSIDE, "ScanGuard restored Outside on drop");
     let now = local_counts();
     assert_eq!(now[RUN_BUILT] - before[RUN_BUILT], 0, "all 8 runs stayed resident without eviction");
     assert_eq!(now[RUN_HIT] - before[RUN_HIT], (RUNS + 1) as u64);

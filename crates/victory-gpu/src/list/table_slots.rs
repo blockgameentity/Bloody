@@ -22,7 +22,7 @@
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::{self, Relaxed}};
 
 use parking_lot::Mutex;
 
@@ -60,12 +60,33 @@ struct Side {
     digests: Vec<u64>,
 }
 
+static STORE: OnceLock<Box<[Mutex<Side>]>> = OnceLock::new();
+static STORE_PTR: std::sync::atomic::AtomicPtr<Mutex<Side>> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static STORE_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
 fn store() -> &'static [Mutex<Side>] {
-    static S: OnceLock<Box<[Mutex<Side>]>> = OnceLock::new();
-    S.get_or_init(|| {
-        let log2 = std::env::var("VICTORY_TABLE_SLOT_LOG2").ok().and_then(|v| v.trim().parse().ok()).map_or(DEFAULT_LOG2, |n: u32| n.clamp(8, 22));
+    let p = STORE_PTR.load(Ordering::Acquire);
+    if !p.is_null() {
+        let len = STORE_LEN.load(Ordering::Relaxed);
+        // SAFETY: `STORE` lives forever and is initialized before `STORE_PTR` is released.
+        return unsafe { std::slice::from_raw_parts(p, len) };
+    }
+    init_store()
+}
+
+#[cold]
+fn init_store() -> &'static [Mutex<Side>] {
+    let arr = STORE.get_or_init(|| {
+        let log2 = std::env::var("VICTORY_TABLE_SLOT_LOG2")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .map_or(DEFAULT_LOG2, |n: u32| n.clamp(8, 22));
         (0..1usize << log2).map(|_| Mutex::new(Side::default())).collect()
-    })
+    });
+    STORE_LEN.store(arr.len(), Ordering::Relaxed);
+    STORE_PTR.store(arr.as_ptr().cast_mut(), Ordering::Release);
+    arr
 }
 
 fn index(table: u64, n: usize) -> usize {

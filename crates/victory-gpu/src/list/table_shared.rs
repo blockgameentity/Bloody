@@ -114,10 +114,51 @@ pub(super) struct Tex {
     pub(super) volatile: bool,
 }
 
+const RECYCLE_MAX: usize = 16;
+const RECYCLE_CAP_MAX: usize = 256;
+
 thread_local! {
     /// While a table is stamped for this cache: the textures its slots used.
     static RECORDING: Cell<bool> = const { Cell::new(false) };
-    static USED: RefCell<SmallVec<[Tex; 16]>> = RefCell::new(SmallVec::new());
+    /// Heap-backed scratch vector (24 bytes in TLS; zero `PT_TLS` array bloat).
+    static USED: RefCell<Vec<Tex>> = const { RefCell::new(Vec::new()) };
+    /// Bounded pool of spilled `SmallVec<[Tex; 16]>` buffers recycled across misses/hits.
+    static RECYCLED_TEX: RefCell<Vec<SmallVec<[Tex; 16]>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Takes a `SmallVec<[Tex; 16]>` sized for `need` entries without heap allocation on the
+/// inline path (`<= 16`) and without `try_grow` when a recycled heap buffer fits.
+#[inline]
+pub(super) fn take_tex_buf(need: usize) -> SmallVec<[Tex; 16]> {
+    if need <= 16 {
+        return SmallVec::new();
+    }
+    let reused = RECYCLED_TEX.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        let pos = pool.iter().position(|b| b.capacity() >= need).or_else(|| (!pool.is_empty()).then_some(pool.len() - 1))?;
+        Some(pool.swap_remove(pos))
+    });
+    let mut buf = reused.unwrap_or_default();
+    buf.clear();
+    if buf.capacity() < need {
+        buf.reserve(need - buf.len());
+    }
+    buf
+}
+
+/// Returns a spilled `SmallVec<[Tex; 16]>` to the thread-local recycle pool.
+#[inline]
+pub(super) fn recycle_tex_buf(mut buf: SmallVec<[Tex; 16]>) {
+    if !buf.spilled() || buf.capacity() > RECYCLE_CAP_MAX {
+        return;
+    }
+    buf.clear();
+    let _ = RECYCLED_TEX.try_with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < RECYCLE_MAX {
+            pool.push(buf);
+        }
+    });
 }
 
 /// Whether a table is being stamped for this cache on this thread.
@@ -137,6 +178,24 @@ pub(super) fn note_texture(key: usize, volatile: bool) {
         if !u.iter().any(|t| t.key == key) {
             let epoch = KEY_EPOCH[bucket(key)].load(Ordering::Acquire);
             u.push(Tex { key, epoch, volatile });
+        }
+    });
+}
+
+/// Appends a batch of already-validated texture dependencies emitted by `scan_batch_record_raw`
+/// under a single TLS borrow of `USED`.
+#[inline]
+pub(super) fn note_texture_batch(items: &[victory_blood::stamp_memo::RecordedTex]) {
+    if items.is_empty() {
+        return;
+    }
+    USED.with(|u| {
+        let mut u = u.borrow_mut();
+        for item in items {
+            let key = item.key as usize;
+            if key != 0 && !u.iter().any(|t| t.key == key) {
+                u.push(Tex { key, epoch: item.epoch, volatile: item.volatile != 0 });
+            }
         }
     });
 }
@@ -437,6 +496,7 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
             check_fast(&mut e, fill_gen, table, frame)
         } else {
             let Some(max) = super::table_cache::max_slots_at(table) else {
+                recycle_tex_buf(e.tex);
                 return Lookup::Done;
             };
             max_opt = Some(max);
@@ -454,6 +514,7 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
                 if fast {
                     super::table_shared_blood::put(table, fill_gen, e.meaning_gen, e.frame, e.len, &e.tex);
                 }
+                recycle_tex_buf(e.tex);
                 return Lookup::Done;
             }
             Err(why) => {
@@ -532,7 +593,15 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
         Some(m) => m,
         None => match super::table_cache::max_slots_at(table) {
             Some(m) => m,
-            None => return,
+            None => {
+                if let Some(p) = partial_prev {
+                    recycle_tex_buf(p.tex);
+                }
+                if let Some(t) = reuse_tex {
+                    recycle_tex_buf(t);
+                }
+                return;
+            }
         },
     };
     // Read before the old entry was validated, when there is one: what it vouches for, it vouches for up to there.
@@ -547,7 +616,6 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
     let wg_before = fg_before.map(|_| super::table_cache::write_gen_for(table, eff_max * 32));
     let scanned = {
         let _rec = RecordGuard::enter();
-        let _scan = super::stamp_cbv::ScanGuard::enter();
         super::table_cache::stamp_table_with(table, max, partial_prev.as_ref().map(|p| &p.digests[..]))
     };
     let tex = used_textures(partial_prev, reuse_tex);
@@ -565,6 +633,7 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
     // epoch's read: such a stamp is used once and not kept.
     if !scanned.settled || KEYS_GEN.load(Ordering::Acquire) != keys_gen {
         UNCACHED.add(1);
+        recycle_tex_buf(tex);
         return;
     }
     let fill_gen = if let (Some(fg), Some(wb)) = (fg_before, wg_before) {
@@ -581,6 +650,7 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
             || super::table_cache::write_gen_for(table, eff_max * 32) != wb
         {
             UNCACHED.add(1);
+            recycle_tex_buf(tex);
             return;
         }
         (fg << 32) | u64::from(digest)
@@ -635,13 +705,21 @@ fn used_textures(prev: Option<Prev>, reuse: Option<SmallVec<[Tex; 16]>>) -> Smal
         let mut all = match prev {
             Some(p) => p.tex,
             None => {
-                let mut buf = reuse.unwrap_or_default();
-                buf.clear();
+                let mut buf = match reuse {
+                    Some(mut b) => {
+                        b.clear();
+                        b
+                    }
+                    None => take_tex_buf(u.len()),
+                };
                 buf.extend_from_slice(&u);
                 u.clear();
                 return buf;
             }
         };
+        if all.capacity() < all.len() + u.len() {
+            all.reserve(u.len());
+        }
         for t in u.iter().copied() {
             if !all.iter().any(|o| o.key == t.key) {
                 all.push(t);

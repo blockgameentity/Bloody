@@ -35,24 +35,48 @@ thread_local! {
     pub(in crate::list) static TEST_REFRESH: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
+#[cold]
+fn init_indexed(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_WITNESS_INDEXED").is_some_and(|v| v == "1");
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
+}
+
 /// Whether indexed heap slots get address-keyed witnesses.
+#[inline]
 pub(super) fn indexed_enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_INDEXED.with(Cell::get) {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WITNESS_INDEXED").is_some_and(|v| v == "1"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_indexed(&ON),
+    }
+}
+
+#[cold]
+fn init_refresh(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_WITNESS_REFRESH").is_some_and(|v| v == "0");
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 /// Whether a texture witness of an earlier frame is answered by touching the texture.
+#[inline]
 pub(super) fn refresh_enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_REFRESH.with(Cell::get) {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_WITNESS_REFRESH").is_some_and(|v| v == "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_refresh(&ON),
+    }
 }
 
 /// The digest of the indexed slot at `slot` holding bytes of digest `bytes`: both in one 64-bit mix.

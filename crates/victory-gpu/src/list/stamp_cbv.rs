@@ -194,35 +194,64 @@ impl Keys {
     }
 }
 
-#[derive(Clone, Copy)]
-enum ScanKeys {
-    /// Outside a table scan: compute `(since, Keys)` fresh on every lean stamp.
-    Outside,
-    /// Inside a table scan, not yet populated (or invalidated after a slow path).
-    Empty,
-    /// Matched `(keys, since)` snapshot captured during this table scan (`since` read before `keys`).
-    Valid(Keys, u64),
+const SCAN_OUTSIDE: u8 = 0;
+const SCAN_EMPTY: u8 = 1;
+const SCAN_VALID: u8 = 2;
+
+const EMPTY_KEYS: Keys = Keys { gens: 0, imports: 0, tiles_gen: 0, flags: 0 };
+
+struct ScanCache {
+    state: Cell<u8>,
+    since: Cell<u64>,
+    keys: Cell<Keys>,
+}
+
+impl ScanCache {
+    const fn new() -> Self {
+        Self { state: Cell::new(SCAN_OUTSIDE), since: Cell::new(0), keys: Cell::new(EMPTY_KEYS) }
+    }
 }
 
 thread_local! {
-    static SCAN_KEYS: Cell<ScanKeys> = const { Cell::new(ScanKeys::Outside) };
+    static SCAN_CACHE: ScanCache = const { ScanCache::new() };
 }
 
 /// Scopes a cached `(since, Keys)` snapshot for the duration of a single root-table scan.
-pub(super) struct ScanGuard(ScanKeys);
+/// Avoids copying 48-byte `Keys` on enter/drop in the common non-nested case.
+pub(super) struct ScanGuard {
+    prev_state: u8,
+    prev_since: u64,
+    prev_keys: Keys,
+}
 
 impl ScanGuard {
     #[inline]
     pub(super) fn enter() -> Self {
-        Self(SCAN_KEYS.with(|s| s.replace(ScanKeys::Empty)))
+        SCAN_CACHE.with(|c| {
+            let prev_state = c.state.get();
+            c.state.set(SCAN_EMPTY);
+            if prev_state == SCAN_VALID {
+                Self { prev_state, prev_since: c.since.get(), prev_keys: c.keys.get() }
+            } else {
+                Self { prev_state, prev_since: 0, prev_keys: EMPTY_KEYS }
+            }
+        })
     }
 }
 
 impl Drop for ScanGuard {
     #[inline]
     fn drop(&mut self) {
-        let prev = self.0;
-        SCAN_KEYS.with(|s| s.set(prev));
+        let prev_state = self.prev_state;
+        let prev_since = self.prev_since;
+        let prev_keys = self.prev_keys;
+        SCAN_CACHE.with(|c| {
+            if prev_state == SCAN_VALID {
+                c.since.set(prev_since);
+                c.keys.set(prev_keys);
+            }
+            c.state.set(prev_state);
+        });
     }
 }
 
@@ -230,24 +259,26 @@ impl Drop for ScanGuard {
 /// mirrors, or tile state.
 #[inline]
 pub(super) fn invalidate_scan_keys() {
-    SCAN_KEYS.with(|s| {
-        if !matches!(s.get(), ScanKeys::Outside) {
-            s.set(ScanKeys::Empty);
+    SCAN_CACHE.with(|c| {
+        if c.state.get() == SCAN_VALID {
+            c.state.set(SCAN_EMPTY);
         }
     });
 }
 
 #[inline]
 fn scan_keys_and_epoch() -> Option<(Keys, u64)> {
-    SCAN_KEYS.with(|s| match s.get() {
-        ScanKeys::Valid(k, since) => Some((k, since)),
-        ScanKeys::Empty => {
+    SCAN_CACHE.with(|c| match c.state.get() {
+        SCAN_VALID => Some((c.keys.get(), c.since.get())),
+        SCAN_EMPTY => {
             let since = super::stamp_index::epoch();
             let k = Keys::now()?;
-            s.set(ScanKeys::Valid(k, since));
+            c.keys.set(k);
+            c.since.set(since);
+            c.state.set(SCAN_VALID);
             Some((k, since))
         }
-        ScanKeys::Outside => {
+        _ => {
             let since = super::stamp_index::epoch();
             let k = Keys::now()?;
             Some((k, since))
@@ -469,27 +500,42 @@ fn build(keys: Keys, buf: u64, size: u32, dev: u64, placed: bool) {
     count(if placed { PLACED + RUN_BUILT } else { RUN_BUILT });
 }
 
-/// What a lean stamp needs of the view a record names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeanKind {
+    Constant = 0,
+    PlacedSrv = 1,
+    PlacedUav = 2,
+}
+
+/// What a lean stamp needs of the view a record names (32 bytes; no 56-byte `ResourceDesc`).
 #[derive(Clone, Copy)]
 struct Lean {
     buf: u64,
+    /// A placed buffer view's own address (the heap owner note, its table cache key).
+    owner: u64,
     size: u32,
     /// Word 6 of the slot: a constant view's stride, a buffer view's element stride.
     word6: u32,
-    /// A placed buffer view: its shape (its own address is `owner`), `None` for a constant view.
-    placed: Option<placed::Shape>,
-    /// A placed buffer view's own address (the heap owner note, its table cache key).
-    owner: u64,
+    shape_id: u32,
+    kind: LeanKind,
+    volatile: bool,
 }
 
 impl Lean {
+    #[inline]
+    fn is_placed(&self) -> bool {
+        self.kind != LeanKind::Constant
+    }
+
+    #[inline]
     fn counter(&self, i: usize) -> usize {
-        if self.placed.is_some() { PLACED + i } else { i }
+        if self.is_placed() { PLACED + i } else { i }
     }
 
     /// What the whole stamp does for a buffer UAV before it asks the tables: tells the tile map the range is written.
+    #[inline]
     fn note_unordered(&self) {
-        if self.placed.is_some_and(|s| s.unordered) {
+        if self.kind == LeanKind::PlacedUav {
             let len = u64::from(self.size).max(1);
             crate::phys::vram_tiles_wait::note_view(self.buf, len);
             crate::phys::vram_tiles::written::note_range(self.buf, len);
@@ -511,7 +557,20 @@ fn view(words: [u32; 3]) -> Option<(Lean, Mode)> {
                 return None;
             }
             let (buf, size) = crate::descriptor::constant_view(words)?;
-            (buf >= 0x10000).then(|| (Lean { buf, size, word6: super::stamp_view::cbv_stride(), placed: None, owner: 0 }, mode))
+            (buf >= 0x10000).then(|| {
+                (
+                    Lean {
+                        buf,
+                        owner: 0,
+                        size,
+                        word6: super::stamp_view::cbv_stride(),
+                        shape_id: 0,
+                        kind: LeanKind::Constant,
+                        volatile: false,
+                    },
+                    mode,
+                )
+            })
         }
         2 => {
             let mode = placed_mode();
@@ -522,13 +581,27 @@ fn view(words: [u32; 3]) -> Option<(Lean, Mode)> {
             if addr == 0 {
                 return None;
             }
-            let shape = placed::shape(id)?;
+            let shape = placed::lookup(id)?;
             // A mapped SRV swizzle is counted by the whole stamp's `resolved_shape`.
             if !shape.unordered && component_mapping_enabled() {
                 return None;
             }
             let buf = addr.wrapping_add(shape.off);
-            (buf >= 0x10000).then(|| (Lean { buf, size: shape.size, word6: shape.word6, placed: Some(shape), owner: addr }, mode))
+            let kind = if shape.unordered { LeanKind::PlacedUav } else { LeanKind::PlacedSrv };
+            (buf >= 0x10000).then(|| {
+                (
+                    Lean {
+                        buf,
+                        owner: addr,
+                        size: shape.size,
+                        word6: shape.word6,
+                        shape_id: id,
+                        kind,
+                        volatile: shape.volatile,
+                    },
+                    mode,
+                )
+            })
         }
         _ => None,
     }
@@ -538,20 +611,21 @@ fn view(words: [u32; 3]) -> Option<(Lean, Mode)> {
 fn finish(slot: u64, words: [u32; 3], heap: Option<usize>, lean: &Lean, at: (u64, u64, u32), since: u64, memo: Option<Fill>) -> Stamp {
     let (buf, dev, len) = at;
     let word6 = lean.word6;
-    let srv_shape = lean.placed.filter(|s| !s.unordered);
+    let is_srv = lean.kind == LeanKind::PlacedSrv;
     // The table cache's keys of a buffer SRV: its address and the owner of the image it is not (as the whole stamp).
-    if let Some(s) = srv_shape
-        && super::table_shared::recording()
-    {
-        super::table_shared::note_texture(lean.owner as usize, s.volatile);
-        super::table_shared::note_texture(crate::hazard::placed_owner(lean.owner, &s.desc), s.volatile);
+    if is_srv && super::table_shared::recording() {
+        super::table_shared::note_texture(lean.owner as usize, lean.volatile);
+        let owner_key = placed::with_desc(lean.shape_id, |desc| crate::hazard::placed_owner(lean.owner, desc));
+        if let Some(key) = owner_key {
+            super::table_shared::note_texture(key, lean.volatile);
+        }
     }
     let retry_binding = stamp::missing_buffer(buf, dev, len, 0);
     // The title may have rewritten the slot meanwhile (as the whole stamp checks).
     if crate::descriptor::record_at(slot) != Some(words) {
         return Stamp::Nothing;
     }
-    if srv_shape.is_some() && !super::heap_transient::is(slot) {
+    if is_srv && !super::heap_transient::is(slot) {
         super::heap_owners::note(slot, lean.owner);
     }
     if !stamp::write_words(slot, dev, len, word6) {
@@ -561,7 +635,7 @@ fn finish(slot: u64, words: [u32; 3], heap: Option<usize>, lean: &Lean, at: (u64
     if let Some(memo) = memo
         && !retry_binding
     {
-        memo.keep(word6, 0, srv_shape.map(|_| lean.owner));
+        memo.keep(word6, 0, is_srv.then_some(lean.owner));
     }
     stamp::note_stamped(slot, dev, len, Some(buf), since);
     let mirror_failed = heap.is_some_and(|i| !retry_binding && buf != dev && !super::heap_roots::heap_stamp::mirror_buffer(i, dev, len));
@@ -631,7 +705,7 @@ pub(super) fn stamp(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<S
                 memo.unclamped(size);
             }
             if let (Some(k), true) = (keys, len == size) {
-                build(k, buf, size, dev, lean.placed.is_some());
+                build(k, buf, size, dev, lean.is_placed());
             }
             invalidate_scan_keys();
             (dev, len)

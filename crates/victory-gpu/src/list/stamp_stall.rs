@@ -18,7 +18,7 @@
 //! store and a clock read at its end (~50 ns against a stamp of 4-40 us).
 
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{self, Relaxed}};
 
 const SLOTS: usize = 64;
 
@@ -87,27 +87,67 @@ static WATCHER: Mutex<Option<()>> = Mutex::new(None);
 /// Smallest cgroup headroom the watcher saw (sampled every 500 ms), KiB.
 static HEADROOM_MIN_KB: AtomicU64 = AtomicU64::new(u64::MAX);
 
-pub(crate) fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STAMP_STALL_WATCH").is_none_or(|v| v != "0"))
+#[cold]
+fn init_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_STAMP_STALL_WATCH").is_none_or(|v| v != "0");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
 }
 
+#[inline]
+pub(crate) fn enabled() -> bool {
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_enabled(&ON),
+    }
+}
+
+#[cold]
+fn init_threshold_ms(slot: &AtomicU64) -> u64 {
+    let ms = std::env::var("VICTORY_STAMP_STALL_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(300).max(1);
+    slot.store(ms, Ordering::Relaxed);
+    ms
+}
+
+#[inline]
 fn threshold_ms() -> u64 {
-    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| {
-        std::env::var("VICTORY_STAMP_STALL_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(300).max(1)
-    })
+    static MS: AtomicU64 = AtomicU64::new(0);
+    let v = MS.load(Ordering::Relaxed);
+    if v != 0 { v } else { init_threshold_ms(&MS) }
+}
+
+#[cold]
+fn init_table_threshold_ms(slot: &AtomicU64) -> u64 {
+    let ms = std::env::var("VICTORY_TABLE_STALL_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(20).max(1);
+    slot.store(ms, Ordering::Relaxed);
+    ms
 }
 
 /// A table stamp that has run this long (default 20 ms; a table is ~10 us) is a stall to name while it is stuck.
+#[inline]
 fn table_threshold_ms() -> u64 {
-    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| std::env::var("VICTORY_TABLE_STALL_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(20).max(1))
+    static MS: AtomicU64 = AtomicU64::new(0);
+    let v = MS.load(Ordering::Relaxed);
+    if v != 0 { v } else { init_table_threshold_ms(&MS) }
 }
 
+#[cold]
+fn init_table_watch_on(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = enabled() && std::env::var_os("VICTORY_TABLE_STALL_WATCH").is_none_or(|v| v != "0");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+#[inline]
 fn table_watch_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| enabled() && std::env::var_os("VICTORY_TABLE_STALL_WATCH").is_none_or(|v| v != "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_table_watch_on(&ON),
+    }
 }
 
 fn limit_of(kind: u32) -> u64 {

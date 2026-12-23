@@ -8,8 +8,7 @@
 //! shared `table_store` cache-line traffic and Rust `SmallVec` cloning.
 
 use std::cell::RefCell;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use victory_blood::table_shared::{BloodTableShared, DEFAULT_LOG2, SharedEntry};
 
@@ -25,14 +24,24 @@ static CLEAR_EPOCH: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static TEST_MODE: AtomicU8 = AtomicU8::new(0);
 
+#[inline]
 fn log2_cap() -> u32 {
-    static L: OnceLock<u32> = OnceLock::new();
-    *L.get_or_init(|| {
-        std::env::var("VICTORY_BLOOD_TABLE_SHARED_LOG2")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .map_or(DEFAULT_LOG2, |n: u32| n.clamp(6, 16))
-    })
+    static L: AtomicU32 = AtomicU32::new(0);
+    let v = L.load(Ordering::Relaxed);
+    if v != 0 {
+        return v;
+    }
+    init_log2_cap(&L)
+}
+
+#[cold]
+fn init_log2_cap(slot: &AtomicU32) -> u32 {
+    let v = std::env::var("VICTORY_BLOOD_TABLE_SHARED_LOG2")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .map_or(DEFAULT_LOG2, |n: u32| n.clamp(6, 16));
+    slot.store(v, Ordering::Relaxed);
+    v
 }
 
 /// Whether the Blood per-thread L1 cache is enabled (default on; `VICTORY_BLOOD_TABLE_SHARED=0` disables).

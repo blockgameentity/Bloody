@@ -380,9 +380,16 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
     {
         let mut slow = std::mem::MaybeUninit::<[u32; 256]>::uninit();
         let slow_ptr = slow.as_mut_ptr().cast::<u32>();
-        // SAFETY: `table_host..table_host + max_slots * 32` is readable (`max_slots_at`);
-        // `scan_table_raw` writes only `0..stats.slow_count`.
-        if let Some(stats) = unsafe { super::stamp_memo::blood::scan_table_raw(table_host, max_slots as usize, slow_ptr, 256) } {
+        let scan_res = if super::table_shared::recording() && super::stamp_memo::blood::record_batch_enabled() {
+            // SAFETY: `table_host..table_host + max_slots * 32` is readable (`max_slots_at`);
+            // `scan_table_record_raw` writes only `0..stats.slow_count`.
+            unsafe { super::stamp_memo::blood::scan_table_record_raw(table_host, max_slots as usize, slow_ptr, 256) }
+        } else {
+            // SAFETY: `table_host..table_host + max_slots * 32` is readable (`max_slots_at`);
+            // `scan_table_raw` writes only `0..stats.slow_count`.
+            unsafe { super::stamp_memo::blood::scan_table_raw(table_host, max_slots as usize, slow_ptr, 256) }
+        };
+        if let Some(stats) = scan_res {
             dump_table(table_host, table_host + max_slots * 32);
             // If `hits > 0 && zeros < 4` and no slot in `0..4` went to `slow_idx`, at least one
             // of the first 4 slots was a valid memoized record, so `is_table` is guaranteed true.
@@ -394,6 +401,7 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
             }
             let mut settled = true;
             if stats.slow_count != 0 {
+                let _scan = super::stamp_cbv::ScanGuard::enter();
                 let _stall = super::stamp_stall::enter_table(table_host);
                 // SAFETY: `stats.slow_count <= max_slots <= 256` entries were initialized by `scan_table_raw`.
                 let slow_slice = unsafe { std::slice::from_raw_parts(slow_ptr, stats.slow_count) };
@@ -420,6 +428,7 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
             return Scanned { settled, len, skipped: 0 };
         }
     }
+    let _scan = super::stamp_cbv::ScanGuard::enter();
     let _stall = super::stamp_stall::enter_table(table_host);
     // Read slots 0..probe once and reuse them in the scan loop below.
     let mut head = [[0u32; 3]; 4];

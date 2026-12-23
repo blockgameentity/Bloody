@@ -36,7 +36,7 @@
 //! with the critical path), and their number comes from the host topology, not `available_parallelism` of that
 //! pinned thread. Counters: `stamp_defer.*` in `counters-*.json`.
 
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, Ordering::{Relaxed, SeqCst}};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -46,18 +46,28 @@ use super::table_shared::{self, Miss};
 mod pool;
 pub(super) use pool::Pool;
 
+#[cold]
+fn init_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var("VICTORY_STAMP_DEFER").is_ok_and(|v| v.trim() == "1")
+        && table_shared::enabled()
+        && !reads_stamps();
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 /// Whether misses are stamped on the pool (`VICTORY_STAMP_DEFER=1`; `=0` or unset: on the recording thread).
+#[inline]
 pub(crate) fn enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_ON.with(std::cell::Cell::get) {
         return on;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VICTORY_STAMP_DEFER").is_ok_and(|v| v.trim() == "1")
-            && table_shared::enabled()
-            && !reads_stamps()
-    })
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_enabled(&ON),
+    }
 }
 
 #[cfg(test)]
@@ -185,17 +195,27 @@ fn flag(var: &str, default: bool) -> bool {
     std::env::var(var).ok().map_or(default, |v| !matches!(v.trim(), "0" | "off" | "false"))
 }
 
+#[cold]
+fn init_on_e_cores(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let mode = std::env::var("VICTORY_STAMP_DEFER_CPUS").ok();
+    let on = !matches!(mode.as_deref().map(str::trim), Some("inherit" | "p" | "0"));
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 /// Workers on the E cores (`VICTORY_STAMP_DEFER_CPUS=e`, default) or where the thread that made the pool ran.
+#[inline]
 fn on_e_cores() -> bool {
     #[cfg(test)]
     if E_MODE.load(SeqCst) != 2 {
         return E_MODE.load(SeqCst) == 1;
     }
-    static E: OnceLock<bool> = OnceLock::new();
-    *E.get_or_init(|| {
-        let mode = std::env::var("VICTORY_STAMP_DEFER_CPUS").ok();
-        !matches!(mode.as_deref().map(str::trim), Some("inherit" | "p" | "0"))
-    })
+    static E: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match E.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_on_e_cores(&E),
+    }
 }
 
 /// Pins the calling worker (the title's threads are pinned to the P cores and a thread inherits that).
@@ -221,29 +241,53 @@ fn threads() -> usize {
     }
 }
 
+#[cold]
+fn init_join_bound_ms(slot: &AtomicU64) -> u64 {
+    let ms = std::env::var("VICTORY_STAMP_DEFER_JOIN_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3000);
+    slot.store(ms, Relaxed);
+    ms
+}
+
+#[inline]
 fn join_bound() -> Duration {
     #[cfg(test)]
     if JOIN_BOUND_MS.load(SeqCst) != 0 {
         return Duration::from_millis(JOIN_BOUND_MS.load(SeqCst));
     }
-    static MS: OnceLock<u64> = OnceLock::new();
-    Duration::from_millis(*MS.get_or_init(|| {
-        std::env::var("VICTORY_STAMP_DEFER_JOIN_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3000)
-    }))
+    static MS: AtomicU64 = AtomicU64::new(u64::MAX);
+    let v = MS.load(Relaxed);
+    Duration::from_millis(if v != u64::MAX { v } else { init_join_bound_ms(&MS) })
 }
 
+#[cold]
+fn init_flag(slot: &std::sync::atomic::AtomicU8, var: &str, default: bool) -> bool {
+    let on = flag(var, default);
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+#[inline]
 fn help_now() -> bool {
     #[cfg(test)]
     if HELP_NOW.load(SeqCst) != 2 {
         return HELP_NOW.load(SeqCst) == 1;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| flag("VICTORY_STAMP_DEFER_HELP", true))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_flag(&ON, "VICTORY_STAMP_DEFER_HELP", true),
+    }
 }
 
+#[inline]
 fn list_join() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| flag("VICTORY_STAMP_DEFER_LIST_JOIN", true))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_flag(&ON, "VICTORY_STAMP_DEFER_LIST_JOIN", true),
+    }
 }
 
 static POOL: OnceLock<&'static Pool> = OnceLock::new();
@@ -336,10 +380,22 @@ pub(crate) fn join() {
     join_upto(ticket());
 }
 
+#[cold]
+fn init_join_at_issue(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var("VICTORY_STAMP_DEFER_JOIN_AT").is_ok_and(|v| v.trim() == "call");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 /// Whether a submission's wait moves to the thread that issues it (with `VICTORY_SUBMIT_ASYNC`).
+#[inline]
 pub(crate) fn join_at_issue() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("VICTORY_STAMP_DEFER_JOIN_AT").is_ok_and(|v| v.trim() == "call"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_join_at_issue(&ON),
+    }
 }
 
 /// Counts a wait made at the issue.

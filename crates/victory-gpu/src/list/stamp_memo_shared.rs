@@ -20,7 +20,7 @@
 
 use std::sync::OnceLock;
 use std::sync::atomic::{
-    AtomicU64, fence,
+    AtomicU64, Ordering, fence,
     Ordering::{Acquire, Relaxed, Release},
 };
 
@@ -54,24 +54,51 @@ fn log2_sets() -> u32 {
         .map_or(DEFAULT_LOG2, |n| n.clamp(4, 22))
 }
 
+static TABLE_STORE: OnceLock<Table> = OnceLock::new();
+static TABLE_PTR: std::sync::atomic::AtomicPtr<Table> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+#[inline]
 fn table() -> &'static Table {
-    static T: OnceLock<Table> = OnceLock::new();
-    T.get_or_init(|| {
+    let p = TABLE_PTR.load(Ordering::Acquire);
+    if !p.is_null() {
+        // SAFETY: `TABLE_STORE` lives forever and is initialized before `TABLE_PTR` is released.
+        return unsafe { &*p };
+    }
+    init_table()
+}
+
+#[cold]
+fn init_table() -> &'static Table {
+    let t = TABLE_STORE.get_or_init(|| {
         let n = 1usize << log2_sets();
         let mut sets = Vec::with_capacity(n);
         sets.resize_with(n, || [Entry::new(), Entry::new()]);
         Table { sets: sets.into_boxed_slice(), mask: n - 1 }
-    })
+    });
+    TABLE_PTR.store((t as *const Table).cast_mut(), Ordering::Release);
+    t
+}
+
+#[cold]
+fn init_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_STAMP_MEMO_SHARED").is_some_and(|v| v == "0");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
 }
 
 /// Whether the shared level is used.
+#[inline]
 pub(super) fn enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = super::TEST_SHARED.with(std::cell::Cell::get) {
         return on;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_STAMP_MEMO_SHARED").is_some_and(|v| v == "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_enabled(&ON),
+    }
 }
 
 fn hash(key: [u32; 2]) -> u64 {

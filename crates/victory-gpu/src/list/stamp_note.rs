@@ -7,9 +7,21 @@ use super::owned;
 
 /// Checks once per `(slot, addr)` pair that the stamped tag and address
 /// survived (`VICTORY_STAMP_VERIFY=1`).
+#[inline]
 fn verify_stamps() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STAMP_VERIFY").is_some_and(|v| v == "1"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_verify_stamps(&ON),
+    }
+}
+
+#[cold]
+fn init_verify_stamps(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_STAMP_VERIFY").is_some_and(|v| v == "1");
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
 pub(in crate::list) fn note_stamped(slot_addr: u64, dev_addr: u64, byte_size: u32, target_host: Option<u64>, since: u64) {

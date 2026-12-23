@@ -15,14 +15,31 @@ fn flag(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| v != "0")
 }
 
-pub(super) fn run_probe() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| flag("VICTORY_WITNESS_RUN_PROBE"))
+#[cold]
+fn init_flag(slot: &std::sync::atomic::AtomicU8, name: &str) -> bool {
+    let on = flag(name);
+    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
 }
 
+#[inline]
+pub(super) fn run_probe() -> bool {
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_flag(&ON, "VICTORY_WITNESS_RUN_PROBE"),
+    }
+}
+
+#[inline]
 pub(super) fn census() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| flag("VICTORY_WITNESS_CENSUS"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_flag(&ON, "VICTORY_WITNESS_CENSUS"),
+    }
 }
 
 const TAGS: usize = 4096;

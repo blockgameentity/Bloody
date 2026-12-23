@@ -8,7 +8,7 @@
 //! hit). Writers take an empty, matching, or oldest-frame slot in the 4-way set
 //! by making the sequence odd with a compare-exchange.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*, fence};
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*, fence};
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
@@ -19,9 +19,24 @@ use super::table_shared::{Entry, Tex};
 const WAYS: usize = 4;
 const DEFAULT_LOG2: u32 = 19;
 
+#[inline]
 fn log2_slots() -> u32 {
-    static L: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *L.get_or_init(|| std::env::var("VICTORY_TABLE_STORE_LOG2").ok().and_then(|v| v.trim().parse().ok()).map_or(DEFAULT_LOG2, |n: u32| n.clamp(8, 22)))
+    static L: AtomicU32 = AtomicU32::new(0);
+    let v = L.load(Relaxed);
+    if v != 0 {
+        return v;
+    }
+    init_log2_slots(&L)
+}
+
+#[cold]
+fn init_log2_slots(slot: &AtomicU32) -> u32 {
+    let v = std::env::var("VICTORY_TABLE_STORE_LOG2")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .map_or(DEFAULT_LOG2, |n: u32| n.clamp(8, 22));
+    slot.store(v, Relaxed);
+    v
 }
 
 /// Slots replaced by another table, and map shards started over.
@@ -75,9 +90,28 @@ impl Ghost {
     }
 }
 
+static GHOST_STATE: AtomicU8 = AtomicU8::new(0);
+static GHOST_DATA: std::sync::OnceLock<Ghost> = std::sync::OnceLock::new();
+
+#[inline]
 fn ghost() -> Option<&'static Ghost> {
-    static G: std::sync::OnceLock<Option<Ghost>> = std::sync::OnceLock::new();
-    G.get_or_init(|| std::env::var("VICTORY_TABLE_STORE_GHOST").is_ok_and(|v| v.trim() == "1").then(Ghost::new)).as_ref()
+    match GHOST_STATE.load(Acquire) {
+        1 => None,
+        2 => GHOST_DATA.get(),
+        _ => init_ghost(),
+    }
+}
+
+#[cold]
+fn init_ghost() -> Option<&'static Ghost> {
+    if std::env::var("VICTORY_TABLE_STORE_GHOST").is_ok_and(|v| v.trim() == "1") {
+        let g = GHOST_DATA.get_or_init(Ghost::new);
+        GHOST_STATE.store(2, Release);
+        Some(g)
+    } else {
+        GHOST_STATE.store(1, Release);
+        None
+    }
 }
 /// Textures a slot holds.
 pub(super) const INLINE_TEX: usize = 8;
@@ -152,9 +186,26 @@ impl Slot {
 }
 
 static SLOT_ARRAY: std::sync::OnceLock<Box<[Slot]>> = std::sync::OnceLock::new();
+static SLOT_PTR: AtomicPtr<Slot> = AtomicPtr::new(std::ptr::null_mut());
+static SLOT_LEN: AtomicUsize = AtomicUsize::new(0);
 
+#[inline]
 fn slots() -> &'static [Slot] {
-    SLOT_ARRAY.get_or_init(|| zeroed_slots(1usize << log2_slots()))
+    let p = SLOT_PTR.load(Acquire);
+    if !p.is_null() {
+        let len = SLOT_LEN.load(Relaxed);
+        // SAFETY: `SLOT_ARRAY` lives forever and is initialized before `SLOT_PTR` is released.
+        return unsafe { std::slice::from_raw_parts(p, len) };
+    }
+    init_slots()
+}
+
+#[cold]
+fn init_slots() -> &'static [Slot] {
+    let arr = SLOT_ARRAY.get_or_init(|| zeroed_slots(1usize << log2_slots()));
+    SLOT_LEN.store(arr.len(), Relaxed);
+    SLOT_PTR.store(arr.as_ptr().cast_mut(), Release);
+    arr
 }
 
 /// `n` empty slots from the allocator's zeroed pages. Building them one by one wrote all 96 MiB at the first
@@ -233,7 +284,22 @@ pub(super) fn get_with_fill(table: u64) -> Option<(Entry, u64, Home)> {
         }
     }
     if SHARD_LEN[shard(table)].load(Relaxed) != 0 {
-        let found = map(table).lock().as_ref().and_then(|m| m.get(&table)).map(|(e, fg)| (e.clone(), *fg, Home::Map));
+        let found = map(table).lock().as_ref().and_then(|m| m.get(&table)).map(|(e, fg)| {
+            let mut tex = super::table_shared::take_tex_buf(e.tex.len());
+            tex.extend_from_slice(&e.tex);
+            (
+                Entry {
+                    hash: e.hash,
+                    len: e.len,
+                    max: e.max,
+                    meaning_gen: e.meaning_gen,
+                    frame: e.frame,
+                    tex,
+                },
+                *fg,
+                Home::Map,
+            )
+        });
         if found.is_some() {
             MAP_HITS.fetch_add(1, Relaxed);
             return found;

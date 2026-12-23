@@ -76,7 +76,16 @@ pub struct ScanParams {
     pub pad: u32,
 }
 
-/// Summary returned by [`BloodStampMemo::scan_batch`].
+/// Validated texture dependency emitted by [`BloodStampMemo::scan_batch_record`].
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct RecordedTex {
+    pub key: u64,
+    pub epoch: u32,
+    pub volatile: u32,
+}
+
+/// Summary returned by [`BloodStampMemo::scan_batch`] and [`BloodStampMemo::scan_batch_record`].
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct ScanStats {
     pub scanned_len: usize,
@@ -85,6 +94,7 @@ pub struct ScanStats {
     pub kind0_hits: u64,
     pub zeros: u64,
     pub stopped_foreign: bool,
+    pub tex_count: usize,
 }
 
 const _: () = assert!(std::mem::size_of::<StampHot>() == 64);
@@ -345,6 +355,30 @@ impl BloodStampMemo {
     /// entries so decoders avoid copying all 112 bytes through the stack.
     #[inline]
     pub fn lookup_with<R>(&self, key: u64, f: impl FnOnce(usize, &StampHot, &StampCold) -> R) -> Option<R> {
+        let (slot, h, c) = self.find_ref(key)?;
+        Some(f(slot, h, c))
+    }
+
+    /// Zero-closure single-slot 16-way AVX2 lookup returning references to the stored
+    /// `(slot, hot, cold)`. Uses the 16-slot L0 cache before calling the Blood SIMD probe.
+    #[inline]
+    pub fn find_ref(&self, key: u64) -> Option<(usize, &StampHot, &StampCold)> {
+        let slot = self.find_slot(key)?;
+        // SAFETY: `find_slot` only returns indices `< self.hot.len() == self.cold.len()`.
+        unsafe { Some((slot, self.hot.get_unchecked(slot), self.cold.get_unchecked(slot))) }
+    }
+
+    /// Zero-closure single-slot 16-way AVX2 lookup returning only `(slot, hot)` without
+    /// touching `cold`.
+    #[inline]
+    pub fn find_hot(&self, key: u64) -> Option<(usize, &StampHot)> {
+        let slot = self.find_slot(key)?;
+        // SAFETY: `find_slot` only returns indices `< self.hot.len()`.
+        unsafe { Some((slot, self.hot.get_unchecked(slot))) }
+    }
+
+    #[inline]
+    fn find_slot(&self, key: u64) -> Option<usize> {
         let idx = l0_index(key);
         let cached = self.l0[idx].get();
         if cached.slot1 != 0 && cached.key == key {
@@ -352,7 +386,7 @@ impl BloodStampMemo {
             if let Some(h) = self.hot.get(slot)
                 && h.key == key
             {
-                return Some(f(slot, h, &self.cold[slot]));
+                return Some(slot);
             }
         }
         // SAFETY: valid slice pointers and lengths; `victory_blood_stamp_memo_find` returns 0 or `1..=cap`.
@@ -369,7 +403,7 @@ impl BloodStampMemo {
         if slot1 != 0 {
             let slot = (slot1 - 1) as usize;
             self.l0[idx].set(L0Entry { key, slot1 });
-            Some(f(slot, &self.hot[slot], &self.cold[slot]))
+            Some(slot)
         } else {
             None
         }
@@ -613,10 +647,393 @@ impl BloodStampMemo {
                 kind0_hits: stats[3],
                 zeros: stats[4],
                 stopped_foreign: stats[5] != 0,
+                tex_count: 0,
             })
         } else {
             None
         }
+    }
+
+    /// Single-pass SIMD batch scanner matching `victory_blood_stamp_scan_batch` semantics while
+    /// also validating texture hits when `CFG_RECORDING` is set and emitting their
+    /// `(key, epoch, volatile)` dependencies into `out_tex_ptr[..stats.tex_count]`.
+    ///
+    /// Eliminates the `CFG_RECORDING` bailout that otherwise routes every texture slot through
+    /// Rust `stamp_slot_with` -> `lookup_with` -> `victory_blood_stamp_memo_find` per slot.
+    ///
+    /// # Safety
+    /// Same as [`Self::scan_batch_raw`], plus `out_tex_ptr` must be valid for writes of at least
+    /// `out_tex_cap` [`RecordedTex`] elements (when `out_tex_cap != 0`).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn scan_batch_record_raw(
+        &self,
+        frees_ptr: *const u32,
+        key_epochs_ptr: *const u32,
+        dirty_bits_ptr: *const u64,
+        unindexed_bits_ptr: *const u64,
+        trans_bits_ptr: *const u64,
+        trans_bits_len: usize,
+        table_words_ptr: *const u32,
+        n_slots: usize,
+        params: &ScanParams,
+        out_slow_ptr: *mut u32,
+        out_slow_cap: usize,
+        out_tex_ptr: *mut RecordedTex,
+        out_tex_cap: usize,
+    ) -> Option<ScanStats> {
+        const FX_K: u64 = 0xf135_7aea_2e62_a9c5;
+        const SLOT_MARK: u32 = 0x4d54_5376;
+        const FREES_MASK: u32 = 0x3_ffff;
+        const EPOCH_MASK: u64 = 0xffff;
+        const DIRTY_MASK: u64 = 0x0f_ffff;
+        const UNINDEXED_GRANULES: u64 = 65521;
+
+        #[inline(always)]
+        fn seal_of(i: u32, generation: u32) -> u32 {
+            SLOT_MARK
+                ^ i.wrapping_mul(0x9e37_79b1)
+                ^ generation.rotate_left(13).wrapping_mul(0x85eb_ca6b)
+        }
+        #[inline(always)]
+        fn epoch_bucket(key: u64) -> usize {
+            ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 48) as usize & EPOCH_MASK as usize
+        }
+        #[inline(always)]
+        fn dirty_bucket(key: u64) -> usize {
+            let mut x = key >> 4;
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+            ((x >> 32) & DIRTY_MASK) as usize
+        }
+
+        let mask = self.mask;
+        let cap = (mask + 1) as usize;
+        if mask > 0x0fff_ffff
+            || self.ctrl.len() < cap + 16
+            || self.hot.len() < cap
+            || self.cold.len() < cap
+            || out_slow_cap < n_slots
+            || frees_ptr.is_null()
+            || key_epochs_ptr.is_null()
+            || dirty_bits_ptr.is_null()
+            || unindexed_bits_ptr.is_null()
+            || table_words_ptr.is_null()
+        {
+            return None;
+        }
+
+        let ctrl_ptr = self.ctrl.as_ptr();
+        let hot_ptr = self.hot.as_ptr();
+        let cold_ptr = self.cold.as_ptr();
+        let cfg = params.cfg_flags;
+        let dirty_any = (cfg & CFG_DIRTY_ANY) != 0;
+        let dirty_filter = (cfg & CFG_DIRTY_FILTER) != 0;
+        let kind0_on = (cfg & CFG_KIND0_ON) != 0;
+        let live_vulkan = (cfg & CFG_LIVE_VULKAN) != 0;
+        let recording = (cfg & CFG_RECORDING) != 0;
+        let aligned = (cfg & CFG_TABLE_ALIGNED) != 0;
+        let track_unindexed = (cfg & CFG_TRACK_UNINDEXED) != 0;
+        let trans_on = (cfg & CFG_TRANS_ON) != 0;
+        let cur_gens = params.cur_gens;
+        let cur_frame = params.cur_frame;
+        let win_base = params.win_base;
+        let win_size = params.win_size;
+        let table_addr = params.table_addr;
+        let heap_start = params.heap_start;
+        let heap_end = params.heap_end;
+        let heap_stride = params.heap_stride;
+        let heap_active = heap_start != heap_end;
+        let trans_active = trans_on && !trans_bits_ptr.is_null() && trans_bits_len != 0;
+
+        let mut scanned_len = n_slots;
+        let mut slow_count = 0usize;
+        let mut hits = 0u64;
+        let mut kind0_hits = 0u64;
+        let mut zeros = 0u64;
+        let mut stopped_foreign = false;
+        let mut tex_count = 0usize;
+
+        #[cfg(target_arch = "x86_64")]
+        let empty_splat = unsafe { std::arch::x86_64::_mm_set1_epi8(CTRL_EMPTY as i8) };
+
+        let mut i = 0usize;
+        while i < n_slots {
+            let off = i * 8;
+            // SAFETY: caller guarantees `table_words_ptr` is readable for `n_slots * 8` u32s.
+            let w0 = unsafe { *table_words_ptr.add(off) };
+            if w0 != VIEW_TAG {
+                if w0 == 0
+                    && unsafe { *table_words_ptr.add(off + 1) } == 0
+                    && unsafe { *table_words_ptr.add(off + 2) } == 0
+                {
+                    if i + 4 <= n_slots {
+                        let z = unsafe {
+                            *table_words_ptr.add(off + 8)
+                                | *table_words_ptr.add(off + 9)
+                                | *table_words_ptr.add(off + 10)
+                                | *table_words_ptr.add(off + 16)
+                                | *table_words_ptr.add(off + 17)
+                                | *table_words_ptr.add(off + 18)
+                                | *table_words_ptr.add(off + 24)
+                                | *table_words_ptr.add(off + 25)
+                                | *table_words_ptr.add(off + 26)
+                        };
+                        if z == 0 {
+                            zeros += 4;
+                            i += 4;
+                            continue;
+                        }
+                    }
+                    zeros += 1;
+                    i += 1;
+                    continue;
+                }
+                scanned_len = i + 1;
+                stopped_foreign = true;
+                break;
+            }
+            let w1 = unsafe { *table_words_ptr.add(off + 1) };
+            let w2 = unsafe { *table_words_ptr.add(off + 2) };
+            let kind = w2 >> 30;
+            let is_kind0 = kind == 0;
+            if !aligned || (kind != 1 && kind != 2 && !(is_kind0 && kind0_on)) {
+                unsafe { *out_slow_ptr.add(slow_count) = i as u32 };
+                slow_count += 1;
+                i += 1;
+                continue;
+            }
+            if heap_active {
+                let slot_addr = table_addr.wrapping_add((i as u64) << 5);
+                if slot_addr >= heap_start && slot_addr < heap_end {
+                    let mut is_trans = false;
+                    if trans_active {
+                        let delta = slot_addr - heap_start;
+                        let idx_opt = if heap_stride == 32 {
+                            ((delta & 31) == 0).then_some(delta >> 5)
+                        } else if heap_stride != 0 && (delta % heap_stride) == 0 {
+                            Some(delta / heap_stride)
+                        } else {
+                            None
+                        };
+                        if let Some(idx) = idx_opt {
+                            let w_idx = (idx >> 6) as usize;
+                            if w_idx < trans_bits_len
+                                && (unsafe { *trans_bits_ptr.add(w_idx) } >> (idx & 63)) & 1 != 0
+                            {
+                                is_trans = true;
+                            }
+                        }
+                    }
+                    if !is_trans {
+                        unsafe { *out_slow_ptr.add(slow_count) = i as u32 };
+                        slow_count += 1;
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+
+            let k = record_key(w1, w2);
+            let h = k.wrapping_mul(FX_K);
+            let tag = (h >> 57) as u8;
+            let mut pos = ((h >> 26) & mask) as usize;
+            let mut step = 0usize;
+            let mut found = false;
+            let mut ok = false;
+
+            #[cfg(target_arch = "x86_64")]
+            let tag_splat = unsafe { std::arch::x86_64::_mm_set1_epi8(tag as i8) };
+
+            loop {
+                #[cfg(target_arch = "x86_64")]
+                let (mut mm, em) = unsafe {
+                    use std::arch::x86_64::*;
+                    let g = _mm_loadu_si128(ctrl_ptr.add(pos).cast());
+                    (
+                        _mm_movemask_epi8(_mm_cmpeq_epi8(g, tag_splat)) as u32,
+                        _mm_movemask_epi8(_mm_cmpeq_epi8(g, empty_splat)) as u32,
+                    )
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let (mut mm, em) = {
+                    let mut m = 0u32;
+                    let mut e = 0u32;
+                    for b in 0..16usize {
+                        let cb = unsafe { *ctrl_ptr.add(pos + b) };
+                        if cb == tag {
+                            m |= 1u32 << b;
+                        }
+                        if cb == CTRL_EMPTY {
+                            e |= 1u32 << b;
+                        }
+                    }
+                    (m, e)
+                };
+
+                while mm != 0 {
+                    let tz = mm.trailing_zeros() as usize;
+                    let slot = (pos + tz) & (mask as usize);
+                    let e = unsafe { &*hot_ptr.add(slot) };
+                    if e.key == k {
+                        found = true;
+                        let fl = e.flags;
+                        let mut valid = true;
+
+                        if is_kind0 && unsafe { *frees_ptr.add((w1 & FREES_MASK) as usize) } != e.frees {
+                            valid = false;
+                        }
+
+                        let target = e.target;
+                        let mut exp_dev = 0u64;
+                        if valid && target >= 0x10000 {
+                            if e.gens != u64::MAX && e.gens == cur_gens {
+                                exp_dev = e.dev;
+                            } else {
+                                valid = false;
+                            }
+                        }
+
+                        if valid
+                            && e.size != 0
+                            && (fl & FLAG_TEX_NZ) == 0
+                            && target >= 0x10000
+                            && (exp_dev == 0 || (exp_dev == target && live_vulkan))
+                        {
+                            valid = false;
+                        }
+
+                        if valid {
+                            let s_size = unsafe { *table_words_ptr.add(off + 3) };
+                            let s_dev_lo = unsafe { *table_words_ptr.add(off + 4) };
+                            let s_dev_hi = unsafe { *table_words_ptr.add(off + 5) };
+                            let s_word6 = unsafe { *table_words_ptr.add(off + 6) };
+                            let s_seal = unsafe { *table_words_ptr.add(off + 7) };
+                            let s_dev = u64::from(s_dev_lo) | (u64::from(s_dev_hi) << 32);
+                            if s_size != e.size
+                                || s_word6 != e.word6
+                                || s_dev != exp_dev
+                                || s_seal != seal_of(w1, w2)
+                            {
+                                valid = false;
+                            }
+                        }
+
+                        let mut emit_k0 = 0u64;
+                        let mut emit_k1 = 0u64;
+                        let mut emit_cnt = 0usize;
+                        if valid && (fl & FLAG_HAS_KEYS) != 0 {
+                            let has_k1 = (fl & FLAG_HAS_KEY1) != 0;
+                            let need_tex = if recording { 1 + usize::from(has_k1) } else { 0 };
+                            if e.frame != cur_frame
+                                || (dirty_any && !dirty_filter)
+                                || (recording && (out_tex_ptr.is_null() || tex_count + need_tex > out_tex_cap))
+                            {
+                                valid = false;
+                            } else {
+                                let c = unsafe { &*cold_ptr.add(slot) };
+                                let k0 = c.key0;
+                                let b0 = epoch_bucket(k0);
+                                if unsafe { *key_epochs_ptr.add(b0) } != e.epoch0 {
+                                    valid = false;
+                                } else if dirty_any {
+                                    let d0 = dirty_bucket(k0);
+                                    if (unsafe { *dirty_bits_ptr.add(d0 >> 6) } & (1u64 << (d0 & 63))) != 0 {
+                                        valid = false;
+                                    }
+                                }
+                                if valid && has_k1 {
+                                    let k1 = c.key1;
+                                    let b1 = epoch_bucket(k1);
+                                    if unsafe { *key_epochs_ptr.add(b1) } != e.epoch1 {
+                                        valid = false;
+                                    } else if dirty_any {
+                                        let d1 = dirty_bucket(k1);
+                                        if (unsafe { *dirty_bits_ptr.add(d1 >> 6) } & (1u64 << (d1 & 63))) != 0 {
+                                            valid = false;
+                                        }
+                                    }
+                                    emit_k1 = k1;
+                                }
+                                if valid && recording {
+                                    emit_k0 = k0;
+                                    emit_cnt = need_tex;
+                                }
+                            }
+                        }
+
+                        if valid && track_unindexed && target >= 0x10000 {
+                            if win_size != 0
+                                && exp_dev >= win_base
+                                && (exp_dev - win_base) < win_size
+                                && e.size > 1
+                            {
+                                valid = false;
+                            } else {
+                                let gr = (target >> 12) % UNINDEXED_GRANULES;
+                                let uw = unsafe { *unindexed_bits_ptr.add((gr >> 6) as usize) };
+                                if (uw & (1u64 << (gr & 63))) == 0 {
+                                    valid = false;
+                                }
+                            }
+                        }
+
+                        if valid {
+                            if emit_cnt != 0 {
+                                let volatile = u32::from((fl & FLAG_VOLATILE) != 0);
+                                unsafe {
+                                    *out_tex_ptr.add(tex_count) = RecordedTex {
+                                        key: emit_k0,
+                                        epoch: e.epoch0,
+                                        volatile,
+                                    };
+                                    tex_count += 1;
+                                    if emit_cnt == 2 {
+                                        *out_tex_ptr.add(tex_count) = RecordedTex {
+                                            key: emit_k1,
+                                            epoch: e.epoch1,
+                                            volatile,
+                                        };
+                                        tex_count += 1;
+                                    }
+                                }
+                            }
+                            ok = true;
+                        }
+                        break;
+                    }
+                    mm &= mm - 1;
+                }
+                if found || em != 0 {
+                    break;
+                }
+                step += 16;
+                pos = (pos + step) & (mask as usize);
+            }
+
+            if ok {
+                hits += 1;
+                if is_kind0 {
+                    kind0_hits += 1;
+                }
+            } else {
+                unsafe { *out_slow_ptr.add(slow_count) = i as u32 };
+                slow_count += 1;
+            }
+            i += 1;
+        }
+
+        Some(ScanStats {
+            scanned_len,
+            slow_count,
+            hits,
+            kind0_hits,
+            zeros,
+            stopped_foreign,
+            tex_count,
+        })
     }
 }
 
@@ -1026,5 +1443,254 @@ mod tests {
         assert!(memo.lookup(0).is_none());
         assert!(memo.lookup(42).is_none());
         assert!(memo.lookup_uncached(42).is_none());
+        assert!(memo.find_ref(0).is_none());
+        assert!(memo.find_hot(42).is_none());
+    }
+
+    #[test]
+    fn find_ref_and_find_hot_match_lookup() {
+        let mut memo = BloodStampMemo::new(5, 10);
+        for i in 0..100u64 {
+            memo.put(
+                &StampHot { key: i * 17, dev: 0x3000 + i * 16, size: 128, ..Default::default() },
+                &StampCold { key0: 0x8000 + i, full: i as u32, ..Default::default() },
+            );
+        }
+        for i in 0..100u64 {
+            let k = i * 17;
+            let expected = memo.lookup(k).expect("present");
+            let (s1, h1, c1) = memo.find_ref(k).expect("find_ref");
+            assert_eq!((s1, *h1, *c1), expected);
+            let (s2, h2) = memo.find_hot(k).expect("find_hot");
+            assert_eq!((s2, *h2), (expected.0, expected.1));
+        }
+        assert!(memo.find_ref(999_999).is_none());
+        assert!(memo.find_hot(999_999).is_none());
+    }
+
+    #[test]
+    fn scan_batch_record_matches_scan_batch_and_emits_tex_keys() {
+        let mut frees = vec![0u32; FREES_LEN];
+        let mut epochs = vec![0u32; EPOCH_LEN];
+        let mut dirty = vec![0u64; DIRTY_WORDS];
+        let unindexed = vec![!0u64; UNINDEXED_WORDS];
+        let mut memo = BloodStampMemo::new(6, 10);
+
+        let eb = |key: u64| ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 48) as usize & 0xffff;
+        let db = |key: u64| {
+            let mut x = key >> 4;
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+            ((x >> 32) as usize) & 0x0f_ffff
+        };
+
+        // Slot 0: CBV hit
+        let k0 = record_key(10, (1u32 << 30) | 1);
+        memo.put(
+            &StampHot {
+                key: k0,
+                dev: 0xd000_0100,
+                target: 0x6000_0100,
+                gens: 5,
+                size: 256,
+                word6: 16,
+                flags: FLAG_HAS_TARGET,
+                ..Default::default()
+            },
+            &StampCold::default(),
+        );
+        // Slot 1: single-key placed texture hit (volatile)
+        let tk1 = 0x70_0001_0000u64;
+        epochs[eb(tk1)] = 4;
+        let k1 = record_key(20, (2u32 << 30) | 2);
+        memo.put(
+            &StampHot {
+                key: k1,
+                frame: 12,
+                word6: 0x1111,
+                flags: FLAG_HAS_KEYS | FLAG_TEX_NZ | FLAG_VOLATILE,
+                epoch0: 4,
+                ..Default::default()
+            },
+            &StampCold { key0: tk1, tex: 0x1111, ..Default::default() },
+        );
+        // Slot 2: dual-key placed texture hit (non-volatile)
+        let tk2a = 0x70_0002_0000u64;
+        let tk2b = 0x70_0003_0000u64;
+        epochs[eb(tk2a)] = 7;
+        epochs[eb(tk2b)] = 8;
+        let k2 = record_key(30, (2u32 << 30) | 3);
+        memo.put(
+            &StampHot {
+                key: k2,
+                frame: 12,
+                word6: 0x2222,
+                flags: FLAG_HAS_KEYS | FLAG_HAS_KEY1 | FLAG_TEX_NZ,
+                epoch0: 7,
+                epoch1: 8,
+                ..Default::default()
+            },
+            &StampCold { key0: tk2a, key1: tk2b, tex: 0x2222, ..Default::default() },
+        );
+        // Slot 3: kind0 texture hit with stale frame -> slow
+        let tk3 = 0x70_0004_0000u64;
+        epochs[eb(tk3)] = 1;
+        frees[40] = 2;
+        let k3 = record_key(40, 4);
+        memo.put(
+            &StampHot {
+                key: k3,
+                frame: 11,
+                frees: 2,
+                word6: 0x3333,
+                flags: FLAG_HAS_KEYS | FLAG_TEX_NZ | FLAG_KIND0,
+                epoch0: 1,
+                ..Default::default()
+            },
+            &StampCold { key0: tk3, tex: 0x3333, ..Default::default() },
+        );
+        // Slot 4: texture with dirty bit set -> slow
+        let tk4 = 0x70_0005_0000u64;
+        epochs[eb(tk4)] = 3;
+        let d4 = db(tk4);
+        dirty[d4 >> 6] |= 1u64 << (d4 & 63);
+        let k4 = record_key(50, (2u32 << 30) | 5);
+        memo.put(
+            &StampHot {
+                key: k4,
+                frame: 12,
+                word6: 0x4444,
+                flags: FLAG_HAS_KEYS | FLAG_TEX_NZ,
+                epoch0: 3,
+                ..Default::default()
+            },
+            &StampCold { key0: tk4, tex: 0x4444, ..Default::default() },
+        );
+
+        let mut table = vec![0u32; 8 * 8];
+        write_slot(&mut table, 0, 10, (1u32 << 30) | 1, 256, 0xd000_0100, 16);
+        write_slot(&mut table, 1, 20, (2u32 << 30) | 2, 0, 0, 0x1111);
+        write_slot(&mut table, 2, 30, (2u32 << 30) | 3, 0, 0, 0x2222);
+        write_slot(&mut table, 3, 40, 4, 0, 0, 0x3333);
+        write_slot(&mut table, 4, 50, (2u32 << 30) | 5, 0, 0, 0x4444);
+        // Slot 5: zero
+        // Slot 6: foreign terminator
+        table[6 * 8] = 0x9999_1111;
+
+        let base_params = ScanParams {
+            cur_gens: 5,
+            cur_frame: 12,
+            win_base: 0,
+            win_size: 0,
+            table_addr: 0,
+            heap_start: 0,
+            heap_end: 0,
+            heap_stride: 32,
+            cfg_flags: CFG_DIRTY_ANY
+                | CFG_DIRTY_FILTER
+                | CFG_KIND0_ON
+                | CFG_TABLE_ALIGNED
+                | CFG_TRACK_UNINDEXED,
+            pad: 0,
+        };
+
+        // 1. Parity with Blood kernel when CFG_RECORDING is clear.
+        let mut slow_b = [0u32; 16];
+        let mut slow_r = [0u32; 16];
+        let mut tex_r = [RecordedTex::default(); 16];
+        let sb = unsafe {
+            memo.scan_batch(
+                frees.as_ptr(),
+                epochs.as_ptr(),
+                dirty.as_ptr(),
+                unindexed.as_ptr(),
+                table.as_ptr(),
+                8,
+                &base_params,
+                &mut slow_b,
+            )
+        }
+        .expect("blood scan");
+        let sr = unsafe {
+            memo.scan_batch_record_raw(
+                frees.as_ptr(),
+                epochs.as_ptr(),
+                dirty.as_ptr(),
+                unindexed.as_ptr(),
+                std::ptr::null(),
+                0,
+                table.as_ptr(),
+                8,
+                &base_params,
+                slow_r.as_mut_ptr(),
+                slow_r.len(),
+                tex_r.as_mut_ptr(),
+                tex_r.len(),
+            )
+        }
+        .expect("record scan");
+        assert_eq!(sb, sr);
+        assert_eq!(&slow_b[..sb.slow_count], &slow_r[..sr.slow_count]);
+
+        // 2. With CFG_RECORDING set, texture hits complete in-batch and emit RecordedTex.
+        let mut rec_params = base_params;
+        rec_params.cfg_flags |= CFG_RECORDING;
+        let sr_rec = unsafe {
+            memo.scan_batch_record_raw(
+                frees.as_ptr(),
+                epochs.as_ptr(),
+                dirty.as_ptr(),
+                unindexed.as_ptr(),
+                std::ptr::null(),
+                0,
+                table.as_ptr(),
+                8,
+                &rec_params,
+                slow_r.as_mut_ptr(),
+                slow_r.len(),
+                tex_r.as_mut_ptr(),
+                tex_r.len(),
+            )
+        }
+        .expect("rec scan");
+        assert_eq!(sr_rec.scanned_len, 7);
+        assert!(sr_rec.stopped_foreign);
+        assert_eq!(sr_rec.zeros, 1);
+        assert_eq!(sr_rec.hits, 3);
+        assert_eq!(&slow_r[..sr_rec.slow_count], &[3, 4]);
+        assert_eq!(
+            &tex_r[..sr_rec.tex_count],
+            &[
+                RecordedTex { key: tk1, epoch: 4, volatile: 1 },
+                RecordedTex { key: tk2a, epoch: 7, volatile: 0 },
+                RecordedTex { key: tk2b, epoch: 8, volatile: 0 },
+            ]
+        );
+
+        // 3. When out_tex_cap is too small for slot 2's 2 keys, slot 2 falls to out_slow.
+        let sr_cap = unsafe {
+            memo.scan_batch_record_raw(
+                frees.as_ptr(),
+                epochs.as_ptr(),
+                dirty.as_ptr(),
+                unindexed.as_ptr(),
+                std::ptr::null(),
+                0,
+                table.as_ptr(),
+                8,
+                &rec_params,
+                slow_r.as_mut_ptr(),
+                slow_r.len(),
+                tex_r.as_mut_ptr(),
+                2,
+            )
+        }
+        .expect("cap scan");
+        assert_eq!(sr_cap.hits, 2);
+        assert_eq!(&slow_r[..sr_cap.slow_count], &[2, 3, 4]);
+        assert_eq!(sr_cap.tex_count, 1);
+        assert_eq!(tex_r[0], RecordedTex { key: tk1, epoch: 4, volatile: 1 });
     }
 }
