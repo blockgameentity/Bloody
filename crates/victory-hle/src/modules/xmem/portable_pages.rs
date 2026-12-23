@@ -313,11 +313,15 @@ pub(super) fn map_contiguous_runs(base: usize, slices: &[Option<PageSlice>]) {
     let mut i = 0usize;
     while i < slices.len() {
         let Some(first) = &slices[i] else {
+            let mut run = 1usize;
+            while i + run < slices.len() && slices[i + run].is_none() {
+                run += 1;
+            }
             let addr = base + i * PAGE;
-            let was_shown = super::alias::shows_any(addr, PAGE);
-            super::alias::forget(addr, PAGE);
-            super::map_runs::zero(addr, PAGE, Some(was_shown));
-            i += 1;
+            let len = run * PAGE;
+            let was_shown = super::alias::forget(addr, len);
+            super::map_runs::zero(addr, len, Some(was_shown));
+            i += run;
             continue;
         };
         let mut run = 1usize;

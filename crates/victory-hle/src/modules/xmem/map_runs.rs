@@ -223,15 +223,17 @@ pub(super) fn show(addr: usize, first: &PageSlice, run: usize) -> Applied {
 /// before this call (`None`: ask now, the books are not updated yet).
 pub(super) fn zero(addr: usize, len: usize, was_shown: Option<bool>) -> bool {
     let pages = len / PAGE;
+    let shown = (classes_on() || madvise_on())
+        && was_shown.unwrap_or_else(|| alias::shows_any(addr, len));
     if classes_on() {
-        if was_shown.unwrap_or_else(|| alias::shows_any(addr, len)) {
+        if shown {
             C.zero_over_shown.add(pages);
         } else {
             C.zero_over_unshown.add(pages);
         }
         unstamp_pages(addr, pages);
     }
-    if madvise_on() && host::zero_in_place(addr, len) {
+    if madvise_on() && !shown && host::zero_in_place(addr, len) {
         if classes_on() {
             C.zero_in_place.add(pages);
         }

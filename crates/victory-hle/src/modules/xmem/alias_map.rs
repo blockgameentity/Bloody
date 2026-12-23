@@ -264,8 +264,7 @@ fn run_at(slices: &[Option<PageSlice>], k: usize) -> usize {
 
 /// Fresh zero pages at `[at, at + len)`, the books told first.
 fn unmap(at: usize, len: usize) -> bool {
-    let was_shown = super::shows_any(at, len);
-    books().forget(at, len);
+    let was_shown = books().forget(at, len);
     map_runs::zero(at, len, Some(was_shown))
 }
 

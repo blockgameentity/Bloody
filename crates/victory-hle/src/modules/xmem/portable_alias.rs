@@ -207,8 +207,9 @@ impl Books {
     }
 
     /// Cuts `[start, start + len)` out of the runs, keeping what is either
-    /// side; only the pages cut leave [`Books::shown`].
-    fn forget(&mut self, start: usize, len: usize) {
+    /// side; only the pages cut leave [`Books::shown`]. Returns whether any
+    /// physical page overlapped `[start, start + len)`.
+    fn forget(&mut self, start: usize, len: usize) -> bool {
         // Whatever is mapped over the range next is readable memory (or a hole
         // said again by the caller after this).
         super::readable::backed(start, len);
@@ -217,7 +218,7 @@ impl Books {
         // fresh mappings), skip allocating `hit`.
         match self.views.range(..end).next_back() {
             Some((&s, run)) if s + run.pages * PAGE > start => {}
-            _ => return,
+            _ => return false,
         }
         let hit: Vec<usize> = self
             .views
@@ -269,6 +270,7 @@ impl Books {
                 );
             }
         }
+        true
     }
 
     /// The run of consecutive pages of one backing that shows `address`, grown over
@@ -387,10 +389,24 @@ pub(super) fn shows_any(start: usize, len: usize) -> bool {
     b.views.range(..start + len).next_back().is_some_and(|(&s, run)| s + run.pages * PAGE > start)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_FORGET_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn thread_forget_calls() -> u64 {
+    TEST_FORGET_CALLS.get()
+}
+
 /// Notes that nothing physical is shown at `[start, start + len)` any more.
-pub(super) fn forget(start: usize, len: usize) {
-    books().forget(start, len);
+/// Returns whether any physical page overlapped `[start, start + len)`.
+pub(super) fn forget(start: usize, len: usize) -> bool {
+    #[cfg(test)]
+    TEST_FORGET_CALLS.with(|c| c.set(c.get() + 1));
+    let was_shown = books().forget(start, len);
     victory_gpu::remap::memory_remapped(start as u64, len as u64);
+    was_shown
 }
 
 /// The physical pages shown at title range `[start, start + len)`, one per 64 KiB page; `None`
