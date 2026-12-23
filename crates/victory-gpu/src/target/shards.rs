@@ -7,6 +7,8 @@
 //! before touching any other table (`UPLOADED`, `DESCRIPTIONS`, or another
 //! shard), preserving deadlock-free lock ordering.
 
+use std::sync::atomic::{AtomicUsize, Ordering::{Acquire, Release}};
+
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use rustc_hash::FxHashMap;
 
@@ -14,12 +16,15 @@ use crate::counters::lockstat::LockStat;
 
 use super::Target;
 
-pub(crate) const SHARDS: usize = 64;
+pub(crate) const SHARDS: usize = 256;
 
 type ShardMap = Option<FxHashMap<usize, Target>>;
 
 #[repr(align(64))]
-struct Shard(RwLock<ShardMap>);
+struct Shard {
+    map: RwLock<ShardMap>,
+    count: AtomicUsize,
+}
 
 pub(crate) struct ShardedTargets {
     shards: [Shard; SHARDS],
@@ -29,36 +34,45 @@ pub(crate) struct ShardedTargets {
 impl ShardedTargets {
     pub(crate) const fn new(name: &'static str) -> Self {
         Self {
-            shards: [const { Shard(RwLock::new(None)) }; SHARDS],
+            shards: [const { Shard { map: RwLock::new(None), count: AtomicUsize::new(0) } }; SHARDS],
             stat: LockStat::new(name),
         }
     }
 
     #[inline]
     pub(crate) const fn shard_idx(key: usize) -> usize {
-        ((key as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize
+        ((key as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize
     }
 
     #[inline]
     pub(crate) fn read_shard(&'static self, key: usize) -> RwLockReadGuard<'static, ShardMap> {
-        self.stat.read(&self.shards[Self::shard_idx(key)].0)
+        self.stat.read(&self.shards[Self::shard_idx(key)].map)
     }
 
     #[inline]
     pub(crate) fn write_shard(&'static self, key: usize) -> RwLockWriteGuard<'static, ShardMap> {
-        self.stat.write(&self.shards[Self::shard_idx(key)].0)
+        self.stat.write(&self.shards[Self::shard_idx(key)].map)
     }
 
     #[inline]
     pub(crate) fn contains(&'static self, key: usize) -> bool {
-        self.read_shard(key)
+        let shard = &self.shards[Self::shard_idx(key)];
+        if shard.count.load(Acquire) == 0 {
+            return false;
+        }
+        self.stat
+            .read(&shard.map)
             .as_ref()
             .is_some_and(|map| map.contains_key(&key))
     }
 
     #[inline]
     pub(crate) fn with_ref<R>(&'static self, key: usize, f: impl FnOnce(&Target) -> R) -> Option<R> {
-        let guard = self.read_shard(key);
+        let shard = &self.shards[Self::shard_idx(key)];
+        if shard.count.load(Acquire) == 0 {
+            return None;
+        }
+        let guard = self.stat.read(&shard.map);
         let target = guard.as_ref()?.get(&key)?;
         Some(f(target))
     }
@@ -69,7 +83,11 @@ impl ShardedTargets {
         key: usize,
         f: impl FnOnce(&mut Target) -> R,
     ) -> Option<R> {
-        let mut guard = self.write_shard(key);
+        let shard = &self.shards[Self::shard_idx(key)];
+        if shard.count.load(Acquire) == 0 {
+            return None;
+        }
+        let mut guard = self.stat.write(&shard.map);
         let target = guard.as_mut()?.get_mut(&key)?;
         Some(f(target))
     }
@@ -77,13 +95,28 @@ impl ShardedTargets {
     /// Inserts `candidate` at `key` unless already present; never replaces.
     /// Returns `Some(candidate)` if it lost the race.
     pub(crate) fn insert_first(&'static self, key: usize, candidate: Target) -> Option<Target> {
-        let mut guard = self.write_shard(key);
-        super::keep::keep_first(guard.get_or_insert_with(FxHashMap::default), key, candidate)
+        let shard = &self.shards[Self::shard_idx(key)];
+        let mut guard = self.stat.write(&shard.map);
+        let map = guard.get_or_insert_with(FxHashMap::default);
+        let lost = super::keep::keep_first(map, key, candidate);
+        if lost.is_none() {
+            shard.count.store(map.len(), Release);
+        }
+        lost
     }
 
     pub(crate) fn remove(&'static self, key: usize) -> Option<Target> {
-        let mut guard = self.write_shard(key);
-        guard.as_mut()?.remove(&key)
+        let shard = &self.shards[Self::shard_idx(key)];
+        if shard.count.load(Acquire) == 0 {
+            return None;
+        }
+        let mut guard = self.stat.write(&shard.map);
+        let map = guard.as_mut()?;
+        let removed = map.remove(&key);
+        if removed.is_some() {
+            shard.count.store(map.len(), Release);
+        }
+        removed
     }
 
     /// Visits every live `(key, &Target)` across all shards, locking one shard
@@ -91,7 +124,10 @@ impl ShardedTargets {
     /// shard inside `f`.
     pub(crate) fn for_each(&'static self, mut f: impl FnMut(usize, &Target)) {
         for shard in &self.shards {
-            let guard = self.stat.read(&shard.0);
+            if shard.count.load(Acquire) == 0 {
+                continue;
+            }
+            let guard = self.stat.read(&shard.map);
             if let Some(map) = guard.as_ref() {
                 for (&key, target) in map {
                     f(key, target);
@@ -103,7 +139,10 @@ impl ShardedTargets {
     /// Finds the first `Some(r)` across all shards, locking one shard at a time.
     pub(crate) fn find_map<R>(&'static self, mut f: impl FnMut(usize, &Target) -> Option<R>) -> Option<R> {
         for shard in &self.shards {
-            let guard = self.stat.read(&shard.0);
+            if shard.count.load(Acquire) == 0 {
+                continue;
+            }
+            let guard = self.stat.read(&shard.map);
             if let Some(map) = guard.as_ref() {
                 for (&key, target) in map {
                     if let Some(found) = f(key, target) {
@@ -117,7 +156,10 @@ impl ShardedTargets {
 
     pub(crate) fn shrink(&'static self) {
         for shard in &self.shards {
-            let mut guard = self.stat.write(&shard.0);
+            if shard.count.load(Acquire) == 0 {
+                continue;
+            }
+            let mut guard = self.stat.write(&shard.map);
             if let Some(map) = guard.as_mut()
                 && map.capacity() > map.len().saturating_mul(4).max(64)
             {
@@ -140,10 +182,10 @@ mod tests {
     }
 
     #[test]
-    fn sharding_distributes_strided_addresses_across_all_64_shards() {
+    fn sharding_distributes_strided_addresses_across_all_256_shards() {
         let mut hit = [false; SHARDS];
         // 4 KiB and 64 KiB strided console addresses should hit every shard.
-        for i in 0..512usize {
+        for i in 0..1024usize {
             let addr = 0x2000_0000_0000usize + i * 0x1_0000;
             hit[ShardedTargets::shard_idx(addr)] = true;
         }
@@ -162,7 +204,7 @@ mod tests {
         // Holding k0's shard exclusively must allow try_write on k1's shard.
         let _g0 = super::super::TARGETS.write_shard(k0);
         let idx1 = ShardedTargets::shard_idx(k1);
-        let g1 = super::super::TARGETS.shards[idx1].0.try_write();
+        let g1 = super::super::TARGETS.shards[idx1].map.try_write();
         assert!(g1.is_some(), "disjoint shard must remain unlocked while another shard is held");
     }
 
@@ -180,7 +222,7 @@ mod tests {
                     let g = super::super::TARGETS.read_shard(key);
                     barrier.wait();
                     assert!(
-                        super::super::TARGETS.shards[idx].0.try_write().is_none(),
+                        super::super::TARGETS.shards[idx].map.try_write().is_none(),
                         "writer must wait while readers hold the shard"
                     );
                     drop(g);
@@ -191,7 +233,7 @@ mod tests {
             }
         });
 
-        let w = super::super::TARGETS.shards[idx].0.try_write();
+        let w = super::super::TARGETS.shards[idx].map.try_write();
         assert!(w.is_some(), "writer must acquire once readers finish");
     }
 

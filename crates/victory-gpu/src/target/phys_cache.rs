@@ -7,12 +7,12 @@
 //! dispatches, and staging uploads for both `View::Placed` and `Resource`
 //! textures.
 
-use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Once, Weak};
 
 use parking_lot::Mutex;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use victory_vulkan::image::{Image, Memory};
 
 use crate::resource::ResourceDesc;
@@ -127,8 +127,8 @@ pub(crate) struct PhysCache<T> {
 impl<T> Default for PhysCache<T> {
     fn default() -> Self {
         Self {
-            entries: HashMap::new(),
-            by_page: HashMap::new(),
+            entries: HashMap::default(),
+            by_page: HashMap::default(),
         }
     }
 }
@@ -200,7 +200,7 @@ impl<T> PhysCache<T> {
             return;
         }
         self.remove_entry(&key);
-        let mut vas = HashSet::new();
+        let mut vas = HashSet::default();
         vas.insert(va_key);
         self.entries.insert(
             key.clone(),

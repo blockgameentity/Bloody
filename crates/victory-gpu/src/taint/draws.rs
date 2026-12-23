@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
 
@@ -35,9 +35,28 @@ pub(crate) fn parse(v: Option<&str>) -> Mode {
     }
 }
 
+#[inline]
 pub(crate) fn mode() -> Mode {
-    static ON: OnceLock<Mode> = OnceLock::new();
-    *ON.get_or_init(|| parse(std::env::var("VICTORY_TAINT_DRAWS").ok().as_deref()))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> Mode {
+        let m = parse(std::env::var("VICTORY_TAINT_DRAWS").ok().as_deref());
+        let code = match m {
+            Mode::Off => 1,
+            Mode::Count => 2,
+            Mode::Pending => 3,
+            Mode::All => 4,
+        };
+        ON.store(code, Relaxed);
+        m
+    }
+    match ON.load(Relaxed) {
+        1 => Mode::Off,
+        2 => Mode::Count,
+        3 => Mode::Pending,
+        4 => Mode::All,
+        _ => init(),
+    }
 }
 
 /// Whether a draw that hit pending taint (`pending`) or a policy skip's writes (`policy`) is skipped.

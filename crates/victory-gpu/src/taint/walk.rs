@@ -31,7 +31,11 @@ pub(super) fn roots_of(list: usize, compute: bool) -> Roots {
 
 /// [`roots_of`] over the root addresses `params` the caller already has (`parameters_into` of the list).
 pub(super) fn roots_of_params(params: &[(u32, u64)], compute: bool) -> Roots {
-    let mut out = pool_take();
+    *roots_of_params_box(params, compute)
+}
+
+fn roots_of_params_box(params: &[(u32, u64)], compute: bool) -> Box<Roots> {
+    let mut out = pool_take_box();
     walk_params_into(params, compute, &mut out, None);
     out
 }
@@ -84,7 +88,8 @@ fn walk_params_into(
                     break 'roots;
                 }
             }
-            let mut words: SmallVec<[[u32; 3]; 16]> = SmallVec::new();
+            let mut words_buf = [[0u32; 3]; 16];
+            let mut n_words = 0usize;
             let mut is_head = false;
             if max_slots != 0 {
                 crate::counters::memory::read_sampled(
@@ -99,10 +104,12 @@ fn walk_params_into(
                         if i < 4 {
                             is_head = true;
                         }
-                        words.push(w);
+                        words_buf[n_words] = w;
+                        n_words += 1;
                     }
                 }
             }
+            let words = &words_buf[..n_words];
             head_is_table = Some(is_head);
             if words.is_empty() {
                 if let Some((_, _, room)) = crate::resource::device_span(addr) {
@@ -116,9 +123,9 @@ fn walk_params_into(
                 }
                 break 'roots;
             }
-            // A table whose records were walked before (`VICTORY_TABLE_WALK_MEMO`, backed by Blood
-            // `walk_memo.blood`) adds what it added then in one SIMD probe.
-            let learn = match super::walk_memo::apply(&words, out) {
+            // A table whose records were walked before (`VICTORY_TABLE_WALK_MEMO`, backed by L0 + Blood
+            // `walk_memo.blood`) adds what it added then in one probe.
+            let learn = match super::walk_memo::apply_at(addr, words, out) {
                 super::walk_memo::Walked::Hit => break 'roots,
                 super::walk_memo::Walked::Learn(h) => Some(h),
                 super::walk_memo::Walked::Skip => {
@@ -152,11 +159,11 @@ fn walk_params_into(
                     None
                 }
             };
-            let frees = learn.map(|_| super::walk_memo::frees_of(&words));
+            let frees = learn.map(|_| super::walk_memo::frees_of(words));
             let marks = super::walk_memo::Marks::of(out);
             let mut any_view = false;
             let mut all_valid = true;
-            resolve_records_each(&words, bufs_of, |item| {
+            resolve_records_each(words, bufs_of, |item| {
                 let Some((view, bufs)) = item else {
                     all_valid = false;
                     return;
@@ -182,7 +189,7 @@ fn walk_params_into(
             });
             if any_view {
                 if let (Some(h), Some(frees)) = (learn, frees) {
-                    super::walk_memo::store_if_valid(&words, h, frees, out, marks, all_valid);
+                    super::walk_memo::store_if_valid_at(addr, words, h, frees, out, marks, all_valid);
                 }
             } else if let Some((_, _, room)) = crate::resource::device_span(addr) {
                 let span = (addr, room.min(RAW_SPAN));
@@ -223,20 +230,95 @@ fn walk_params_into(
 /// Scans descriptor slots `16..max_slots` of a verified-readable table for UAVs.
 #[inline]
 fn walk_extra_tail(addr: u64, max_slots: u64, use_blood: bool, out: &mut Vec<(u64, u64)>) {
-    if use_blood && (addr & 3) == 0 {
-        let base_ptr = (addr + 16 * 32) as *const u32;
-        // SAFETY: `addr + 16*32 .. addr + max_slots*32` is readable (`readable_end`) and 4-byte aligned.
-        if unsafe { crate::descriptor::batch_memo_blood::extra_uavs_walk(base_ptr, (max_slots - 16) as usize, out) } {
+    // Skip leading zero slots without entering TLS or calling Blood; empty/terminated tails return immediately.
+    let mut i = 16;
+    let first_tag = loop {
+        if i >= max_slots {
+            return;
+        }
+        // SAFETY: `addr + i*32 .. addr + i*32 + 12` is readable (`readable_end`).
+        let w = unsafe { ((addr + i * 32) as *const [u32; 3]).read_unaligned() };
+        if w[0] == VIEW_TAG {
+            break i;
+        }
+        if w != [0; 3] {
+            return;
+        }
+        i += 1;
+    };
+    let memo_on = super::walk_memo::enabled();
+    let mut extra_buf = [[0u32; 3]; super::walk_memo::EXTRA_MEMO_MAX_WORDS];
+    let mut n_extra = 0usize;
+    let mut scan_end = first_tag;
+    let mut overflow = false;
+    if memo_on {
+        let mut j = first_tag;
+        while j < max_slots {
+            // SAFETY: `addr + j*32 .. addr + j*32 + 12` is readable (`readable_end`).
+            let w = unsafe { ((addr + j * 32) as *const [u32; 3]).read_unaligned() };
+            if w[0] != VIEW_TAG {
+                if w == [0; 3] {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            if n_extra == super::walk_memo::EXTRA_MEMO_MAX_WORDS {
+                overflow = true;
+                break;
+            }
+            extra_buf[n_extra] = w;
+            n_extra += 1;
+            j += 1;
+            scan_end = j;
+        }
+        if !overflow {
+            let extra_words = &extra_buf[..n_extra];
+            if super::walk_memo::extra_memo_apply(addr, extra_words, out) {
+                return;
+            }
+            let frees = super::walk_memo::frees_of(extra_words);
+            let before = out.len();
+            if use_blood && (addr & 3) == 0 {
+                let base_ptr = (addr + first_tag * 32) as *const u32;
+                // SAFETY: `addr + first_tag*32 .. addr + scan_end*32` is readable and 4-byte aligned.
+                if unsafe { crate::descriptor::batch_memo_blood::extra_uavs_walk(base_ptr, (scan_end - first_tag) as usize, out) } {
+                    super::walk_memo::extra_memo_store(addr, extra_words, &frees, &out[before..]);
+                    return;
+                }
+            }
+            let mut all_valid = true;
+            resolve_records_each(extra_words, bufs_of, |item| {
+                let Some((view, bufs)) = item else {
+                    all_valid = false;
+                    return;
+                };
+                match view {
+                    Slim::Unordered(..) => out.extend(bufs.into_iter().flatten()),
+                    Slim::PlacedUav(Some(range)) => out.push(range),
+                    _ => {}
+                }
+            });
+            if all_valid {
+                super::walk_memo::extra_memo_store(addr, extra_words, &frees, &out[before..]);
+            }
             return;
         }
     }
-    let mut i = 16;
+    if use_blood && (addr & 3) == 0 {
+        let base_ptr = (addr + first_tag * 32) as *const u32;
+        // SAFETY: `addr + first_tag*32 .. addr + max_slots*32` is readable (`readable_end`) and 4-byte aligned.
+        if unsafe { crate::descriptor::batch_memo_blood::extra_uavs_walk(base_ptr, (max_slots - first_tag) as usize, out) } {
+            return;
+        }
+    }
+    let mut k = first_tag;
     let mut stop = false;
-    while i < max_slots && !stop {
+    while k < max_slots && !stop {
         let mut words: SmallVec<[[u32; 3]; CHUNK]> = SmallVec::new();
-        while i < max_slots && words.len() < CHUNK {
-            let slot_addr = addr + i * 32;
-            i += 1;
+        while k < max_slots && words.len() < CHUNK {
+            let slot_addr = addr + k * 32;
+            k += 1;
             // SAFETY: `slot_addr..slot_addr + 32` is readable (`readable_end`).
             let w = unsafe { (slot_addr as *const [u32; 3]).read_unaligned() };
             if w[0] != VIEW_TAG {
@@ -309,24 +391,89 @@ fn extra_compute_uavs_into(params: &[(u32, u64)], out: &mut Vec<(u64, u64)>) {
     }
 }
 
-thread_local! {
-    /// Walk results this thread is done with, their vectors kept (`VICTORY_CH_ROOTS_POOL`).
-    static POOL: std::cell::RefCell<Vec<Roots>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// Extra-UAV buffers this thread is done with, kept alongside `POOL` (`VICTORY_CH_ROOTS_POOL`).
-    static EXTRA_POOL: std::cell::RefCell<Vec<Vec<(u64, u64)>>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
 /// Most walk results a thread keeps.
 const POOL_MAX: usize = 4;
 
-/// An empty [`Roots`], with the capacity of an earlier one when the pool has it.
-fn pool_take() -> Roots {
+struct RootsPool {
+    items: [Option<Box<Roots>>; POOL_MAX],
+    len: usize,
+}
+
+impl RootsPool {
+    const fn new() -> Self {
+        Self { items: [const { None }; POOL_MAX], len: 0 }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<Box<Roots>> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        self.items[self.len].take()
+    }
+
+    #[inline]
+    fn push(&mut self, r: Box<Roots>) {
+        if self.len < POOL_MAX {
+            self.items[self.len] = Some(r);
+            self.len += 1;
+        }
+    }
+}
+
+struct ExtraPool {
+    items: [Option<Vec<(u64, u64)>>; POOL_MAX],
+    len: usize,
+}
+
+impl ExtraPool {
+    const fn new() -> Self {
+        Self { items: [const { None }; POOL_MAX], len: 0 }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<Vec<(u64, u64)>> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        self.items[self.len].take()
+    }
+
+    #[inline]
+    fn push(&mut self, v: Vec<(u64, u64)>) {
+        if self.len < POOL_MAX {
+            self.items[self.len] = Some(v);
+            self.len += 1;
+        }
+    }
+}
+
+thread_local! {
+    /// Walk results this thread is done with, their vectors kept (`VICTORY_CH_ROOTS_POOL`).
+    static POOL: std::cell::RefCell<RootsPool> = const { std::cell::RefCell::new(RootsPool::new()) };
+    /// Extra-UAV buffers this thread is done with, kept alongside `POOL` (`VICTORY_CH_ROOTS_POOL`).
+    static EXTRA_POOL: std::cell::RefCell<ExtraPool> = const { std::cell::RefCell::new(ExtraPool::new()) };
+}
+
+/// An empty boxed [`Roots`], with the capacity of an earlier one when the pool has it.
+fn pool_take_box() -> Box<Roots> {
     if crate::compute_hooks::ROOTS_POOL.on() {
         if let Some(r) = POOL.with(|p| p.borrow_mut().pop()) {
             return r;
         }
     }
-    Roots::default()
+    Box::new(Roots::default())
+}
+
+/// Gives `r` back: cleared, its vectors and box kept.
+pub(super) fn pool_give_box(mut r: Box<Roots>) {
+    if !crate::compute_hooks::ROOTS_POOL.on() {
+        return;
+    }
+    r.clear();
+    POOL.with(|p| p.borrow_mut().push(r));
 }
 
 /// Gives `r` back: cleared, its vectors kept.
@@ -337,8 +484,8 @@ pub(super) fn pool_give(mut r: Roots) {
     r.clear();
     POOL.with(|p| {
         let mut p = p.borrow_mut();
-        if p.len() < POOL_MAX {
-            p.push(r);
+        if p.len < POOL_MAX {
+            p.push(Box::new(r));
         }
     });
 }
@@ -357,12 +504,7 @@ fn extra_pool_give(mut v: Vec<(u64, u64)>) {
         return;
     }
     v.clear();
-    EXTRA_POOL.with(|p| {
-        let mut p = p.borrow_mut();
-        if p.len() < POOL_MAX {
-            p.push(v);
-        }
-    });
+    EXTRA_POOL.with(|p| p.borrow_mut().push(v));
 }
 
 /// What one dispatch hook asked of its list's tables, kept for the hook's later questions
@@ -370,7 +512,7 @@ fn extra_pool_give(mut v: Vec<(u64, u64)>) {
 pub(super) struct Cache {
     list: usize,
     keep: bool,
-    roots: Option<Roots>,
+    roots: Option<Box<Roots>>,
     extra: Option<Vec<(u64, u64)>>,
     /// The list's compute root addresses, read once for both walks (`VICTORY_CH_PARAMS_ONCE`).
     params: SmallVec<[(u32, u64); 16]>,
@@ -386,33 +528,33 @@ impl Cache {
         if !self.keep || self.roots.is_none() {
             let r = if self.once() {
                 self.ensure_params();
-                roots_of_params(&self.params, true)
+                roots_of_params_box(&self.params, true)
             } else {
-                super::roots(self.list)
+                Box::new(super::roots(self.list))
             };
             if let Some(old) = self.roots.replace(r) {
-                pool_give(old);
+                pool_give_box(old);
             }
             crate::compute_phase::mark(crate::compute_phase::Phase::WalkRoots);
         }
-        self.roots.as_ref().expect("just made")
+        self.roots.as_deref().expect("just made")
     }
 
     pub(super) fn both(&mut self) -> (&Roots, &[(u64, u64)]) {
         if self.keep && self.roots.is_none() && self.extra.is_none() && self.once() {
             self.ensure_params();
-            let mut r = pool_take();
+            let mut r = pool_take_box();
             let mut e = extra_pool_take();
             walk_params_into(&self.params, true, &mut r, Some(&mut e));
             self.roots = Some(r);
             self.extra = Some(e);
             crate::compute_phase::mark(crate::compute_phase::Phase::WalkRoots);
             crate::compute_phase::mark(crate::compute_phase::Phase::WalkExtra);
-            return (self.roots.as_ref().expect("made"), self.extra.as_deref().expect("made"));
+            return (self.roots.as_deref().expect("made"), self.extra.as_deref().expect("made"));
         }
         self.roots();
         self.extra();
-        (self.roots.as_ref().expect("made"), self.extra.as_deref().expect("made"))
+        (self.roots.as_deref().expect("made"), self.extra.as_deref().expect("made"))
     }
 
     pub(super) fn extra(&mut self) -> &[(u64, u64)] {
@@ -449,7 +591,7 @@ impl Cache {
     /// The tables may read differently now (tiles were demoted: the readable ends moved).
     pub(super) fn forget(&mut self) {
         if let Some(r) = self.roots.take() {
-            pool_give(r);
+            pool_give_box(r);
         }
         if let Some(e) = self.extra.take() {
             extra_pool_give(e);
@@ -462,7 +604,7 @@ impl Cache {
 impl Drop for Cache {
     fn drop(&mut self) {
         if let Some(r) = self.roots.take() {
-            pool_give(r);
+            pool_give_box(r);
         }
         if let Some(e) = self.extra.take() {
             extra_pool_give(e);
@@ -490,7 +632,7 @@ pub(super) fn handoff_enabled() -> bool {
 
 thread_local! {
     /// The roots `on_dispatch` of this thread last walked, and the list they are of.
-    static HANDOFF: std::cell::RefCell<Option<(usize, Roots)>> = const { std::cell::RefCell::new(None) };
+    static HANDOFF: std::cell::RefCell<Option<(usize, Box<Roots>)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Keeps the roots `tables` walked for the hint of this dispatch. A cache that was forgotten (the tiles
@@ -502,12 +644,12 @@ pub(super) fn hand_off(list: usize, mut tables: Cache) {
     }
     let roots = tables.roots.take().map(|r| (list, r));
     if let Some((_, old)) = HANDOFF.with(|h| std::mem::replace(&mut *h.borrow_mut(), roots)) {
-        pool_give(old);
+        pool_give_box(old);
     }
 }
 
-/// The roots of the dispatch `on_dispatch` just walked for `list`, once; `None` for any other call.
-pub(super) fn take_handoff(list: usize) -> Option<Roots> {
+/// The boxed roots of the dispatch `on_dispatch` just walked for `list`, once; `None` for any other call.
+pub(super) fn take_handoff_box(list: usize) -> Option<Box<Roots>> {
     HANDOFF.with(|h| {
         let mut h = h.borrow_mut();
         match h.take() {
@@ -518,6 +660,12 @@ pub(super) fn take_handoff(list: usize) -> Option<Roots> {
             }
         }
     })
+}
+
+/// The roots of the dispatch `on_dispatch` just walked for `list`, once; `None` for any other call.
+#[cfg(test)]
+pub(super) fn take_handoff(list: usize) -> Option<Roots> {
+    take_handoff_box(list).map(|r| *r)
 }
 
 /// Runs `f` on the roots `on_dispatch` of this thread just walked for `list`, leaving them for the hint

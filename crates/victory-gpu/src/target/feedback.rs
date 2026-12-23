@@ -7,11 +7,11 @@
 //! mark per slot) and [`effective_last_used`] folds that into the eviction order. [`Thrash`] is the hysteresis:
 //! a texture evicted is pinned against eviction for a while, doubling each time it comes back and is evicted again.
 
-use std::collections::HashMap;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use victory_shader::emit::SAMPLED_MARK_BITS;
 
 /// Frames between bitmap flips.
@@ -74,7 +74,7 @@ pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
 /// Eviction hysteresis: key -> (frame of the last eviction, how many times).
 #[derive(Default)]
 pub(crate) struct Thrash {
-    evicted: HashMap<usize, (u64, u32)>,
+    evicted: FxHashMap<usize, (u64, u32)>,
 }
 
 impl Thrash {
@@ -102,13 +102,21 @@ impl Thrash {
 }
 
 pub(crate) static THRASH: Mutex<Option<Thrash>> = Mutex::new(None);
+static HAS_THRASH: AtomicBool = AtomicBool::new(false);
 
+#[inline]
 pub(crate) fn pinned(key: usize, frame: u64) -> bool {
+    if !HAS_THRASH.load(Acquire) {
+        return false;
+    }
     THRASH.lock().as_ref().is_some_and(|t| t.pinned(key, frame))
 }
 
 pub(crate) fn note_evicted(key: usize, frame: u64) {
-    THRASH.lock().get_or_insert_with(Thrash::default).record(key, frame);
+    let mut guard = THRASH.lock();
+    let thrash = guard.get_or_insert_with(Thrash::default);
+    thrash.record(key, frame);
+    HAS_THRASH.store(!thrash.evicted.is_empty(), Release);
 }
 
 #[cfg(test)]

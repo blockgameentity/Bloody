@@ -37,9 +37,21 @@ pub(crate) fn written_and_read(list: usize, compute: bool) -> (Vec<(u64, u64)>, 
 }
 
 /// `VICTORY_CENSUS_HANDOFF` (default on, `=0` = walk the tables again).
+#[inline]
 fn handoff_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CENSUS_HANDOFF").is_none_or(|v| v != "0"))
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = std::env::var_os("VICTORY_CENSUS_HANDOFF").is_none_or(|v| v != "0");
+        ON.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
+    }
 }
 
 /// [`written_and_read`] of the compute roots of a dispatch whose [`super::on_dispatch`] has run: the walk

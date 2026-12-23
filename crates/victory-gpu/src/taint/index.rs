@@ -10,7 +10,7 @@
 //! found, since duplicates of a `(start, end)` overlap exactly when their first copy does.
 
 use rustc_hash::FxHashSet;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 /// Queries the page filters answered "no overlap" / queries that needed an exact scan of the entries.
 pub(super) static FILTERED: AtomicU64 = AtomicU64::new(0);
@@ -24,9 +24,20 @@ const BITS: [u32; 4] = [20, 16, 12, 12];
 const MAX_PAGES: u64 = 64;
 
 /// Whether the indexed lists are on (`VICTORY_TAINT_FAST=0` is the old linear scans).
+#[inline]
 pub(crate) fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TAINT_FAST").is_none_or(|v| v != "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = std::env::var_os("VICTORY_TAINT_FAST").is_none_or(|v| v != "0");
+        ON.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
+    }
 }
 
 pub(super) struct Entry {

@@ -17,7 +17,7 @@
 //! `coalesced` (a mark on a key that was already dirty), `deferred`, `taken`, `made_again` (a
 //! texture made at an address that already had an image made earlier in the run).
 
-use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::time::Instant;
 
 use parking_lot::Mutex;
@@ -39,14 +39,17 @@ struct Mark {
 }
 
 #[repr(align(64))]
-struct DirtyShard(Mutex<Option<FxHashMap<usize, Mark>>>);
+struct DirtyShard {
+    map: Mutex<Option<FxHashMap<usize, Mark>>>,
+    /// Exact entry count of this shard so empty shards skip taking `map` after a filter false positive or during scans.
+    count: AtomicUsize,
+}
 
-static DIRTY: [DirtyShard; SHARDS] = [const { DirtyShard(Mutex::new(None)) }; SHARDS];
+static DIRTY: [DirtyShard; SHARDS] = [const { DirtyShard { map: Mutex::new(None), count: AtomicUsize::new(0) } }; SHARDS];
 /// Exact live mark count across all [`DIRTY`] shards: the bind path asks every time.
 static DIRTY_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// How many marked keys hash to each bucket: a lock-free "no" in front of [`DIRTY`] for
-/// [`is_dirty`], which every memoised stamp of a texture slot asks (b15: 59M memo hits over five
-/// recording threads, all through the one mutex while any mark existed).
+/// [`is_dirty`], [`take_at`], [`forget_if_quiet`], and [`forget`].
 ///
 /// 2^20 buckets (b15 had ~40k live marks: 2^16 buckets answered "maybe" for a third of the keys, each
 /// then taking the mutex). Because `shard_idx(key) = bucket(key) & 63`, all keys mapping to a given
@@ -65,18 +68,38 @@ static TAKEN: AtomicU64 = AtomicU64::new(0);
 static MADE_AGAIN: AtomicU64 = AtomicU64::new(0);
 
 /// The quiet time, ms (0 = old behaviour).
+#[inline]
 fn quiet_ms() -> u64 {
-    static Q: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *Q.get_or_init(|| match std::env::var("VICTORY_DIRTY_QUIET_MS") {
-        Ok(v) => v.trim().parse().unwrap_or(DEFAULT_QUIET_MS),
-        Err(_) if std::env::var_os("VICTORY_DIRTY_QUIET").is_some_and(|v| v == "0") => 0,
-        Err(_) => DEFAULT_QUIET_MS,
-    })
+    static Q: AtomicU64 = AtomicU64::new(u64::MAX);
+    #[cold]
+    fn init() -> u64 {
+        let v = match std::env::var("VICTORY_DIRTY_QUIET_MS") {
+            Ok(v) => v.trim().parse().unwrap_or(DEFAULT_QUIET_MS),
+            Err(_) if std::env::var_os("VICTORY_DIRTY_QUIET").is_some_and(|v| v == "0") => 0,
+            Err(_) => DEFAULT_QUIET_MS,
+        };
+        let clamped = if v == u64::MAX { u64::MAX - 1 } else { v };
+        Q.store(clamped, Relaxed);
+        clamped
+    }
+    let v = Q.load(Relaxed);
+    if v != u64::MAX { v } else { init() }
 }
 
+#[inline]
 fn quiet_frames_enabled() -> bool {
-    static Q: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *Q.get_or_init(|| !std::env::var_os("VICTORY_DIRTY_QUIET").is_some_and(|v| v == "0"))
+    static Q: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = !std::env::var_os("VICTORY_DIRTY_QUIET").is_some_and(|v| v == "0");
+        Q.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    match Q.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
+    }
 }
 
 pub(super) fn now_ms() -> u64 {
@@ -84,6 +107,7 @@ pub(super) fn now_ms() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+#[inline]
 fn bucket(key: usize) -> usize {
     // A full avalanche (strided texture addresses are Weyl sequences under a single multiply: 27% collisions at 20k keys).
     let mut x = key as u64 >> 4;
@@ -104,12 +128,18 @@ fn any_dirty() -> bool {
     DIRTY_COUNT.load(Acquire) != 0
 }
 
+#[inline]
+fn may_be_dirty(key: usize) -> bool {
+    any_dirty() && (!filter_enabled() || maybe(key))
+}
+
 /// Benches: 0 = the switch, 1 = no filter (every ask locks), 2 = the filter, 3 = the 2^16-bucket filter of
 /// `f01dc2c4` (a bucket answers yes when any of the 16 exact buckets folded onto it does).
 #[cfg(test)]
 pub(crate) static TEST_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// `VICTORY_DIRTY_FILTER=0`: every [`is_dirty`] takes the lock (the old behaviour).
+#[inline]
 fn filter_enabled() -> bool {
     #[cfg(test)]
     match TEST_MODE.load(Relaxed) {
@@ -117,23 +147,41 @@ fn filter_enabled() -> bool {
         2 | 3 => return true,
         _ => {}
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_DIRTY_FILTER").is_some_and(|v| v == "0"))
-}
-
-/// Called with the [`DIRTY`] lock held (the transitions of a bucket are serial).
-fn filter_add(key: usize) {
-    let b = bucket(key);
-    if let Ok(0) = FILTER[b].fetch_update(Release, Relaxed, |n| n.checked_add(1)) {
-        BITS[b >> 6].fetch_or(1 << (b & 63), Release);
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = !std::env::var_os("VICTORY_DIRTY_FILTER").is_some_and(|v| v == "0");
+        ON.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
     }
 }
 
-/// Called with the [`DIRTY`] lock held.
-fn filter_sub(key: usize) {
-    let b = bucket(key);
-    if let Ok(1) = FILTER[b].fetch_update(Release, Relaxed, |n| n.checked_sub(1)) {
-        BITS[b >> 6].fetch_and(!(1 << (b & 63)), Release);
+/// Called with the [`DIRTY`] shard lock held (all keys mapping to `FILTER[b]` live in the same shard).
+#[inline]
+fn filter_add(b: usize) {
+    let prev = FILTER[b].load(Relaxed);
+    if let Some(next) = prev.checked_add(1) {
+        FILTER[b].store(next, Release);
+        if prev == 0 {
+            BITS[b >> 6].fetch_or(1 << (b & 63), Release);
+        }
+    }
+}
+
+/// Called with the [`DIRTY`] shard lock held.
+#[inline]
+fn filter_sub(b: usize) {
+    let prev = FILTER[b].load(Relaxed);
+    if let Some(next) = prev.checked_sub(1) {
+        FILTER[b].store(next, Release);
+        if prev == 1 {
+            BITS[b >> 6].fetch_and(!(1 << (b & 63)), Release);
+        }
     }
 }
 
@@ -158,20 +206,30 @@ fn register() {
 pub(super) fn mark_at(keys: impl IntoIterator<Item = usize>, frame: u64, now: u64) -> u64 {
     register();
     let mut added = 0u64;
+    let mut marks = 0u64;
+    let mut coalesced = 0u64;
+    let mut cur: Option<(usize, parking_lot::MutexGuard<'static, Option<FxHashMap<usize, Mark>>>)> = None;
     for key in keys {
-        let mut guard = LOCK.lock(&DIRTY[shard_idx(key)].0);
+        let b = bucket(key);
+        let idx = b & (SHARDS - 1);
+        if !matches!(&cur, Some((i, _)) if *i == idx) {
+            // Release the previous shard before locking the next to avoid holding two locks at once.
+            drop(cur.take());
+            cur = Some((idx, LOCK.lock(&DIRTY[idx].map)));
+        }
+        let guard = &mut cur.as_mut().expect("locked").1;
         let map = guard.get_or_insert_with(FxHashMap::default);
-        MARKS.fetch_add(1, Relaxed);
+        marks += 1;
         match map.entry(key) {
             std::collections::hash_map::Entry::Occupied(mut e) => {
-                COALESCED.fetch_add(1, Relaxed);
+                coalesced += 1;
                 let m = e.get_mut();
                 m.last_ms = now;
                 m.last_frame = frame;
                 m.seq = SEQ.fetch_add(1, Relaxed);
             }
             std::collections::hash_map::Entry::Vacant(e) => {
-                filter_add(key);
+                filter_add(b);
                 e.insert(Mark {
                     first_ms: now,
                     last_ms: now,
@@ -179,21 +237,32 @@ pub(super) fn mark_at(keys: impl IntoIterator<Item = usize>, frame: u64, now: u6
                     last_frame: frame,
                     seq: SEQ.fetch_add(1, Relaxed),
                 });
+                DIRTY[idx].count.fetch_add(1, Release);
                 DIRTY_COUNT.fetch_add(1, Release);
                 added += 1;
             }
         }
     }
+    drop(cur);
+    if marks != 0 {
+        MARKS.fetch_add(marks, Relaxed);
+    }
+    if coalesced != 0 {
+        COALESCED.fetch_add(coalesced, Relaxed);
+    }
     added
 }
 
+#[inline]
 pub(super) fn is_dirty(key: usize) -> bool {
-    any_dirty()
-        && (!filter_enabled() || maybe(key))
-        && LOCK
-            .lock(&DIRTY[shard_idx(key)].0)
-            .as_ref()
-            .is_some_and(|s| s.contains_key(&key))
+    if !may_be_dirty(key) {
+        return false;
+    }
+    let shard = &DIRTY[shard_idx(key)];
+    if shard.count.load(Acquire) == 0 {
+        return false;
+    }
+    LOCK.lock(&shard.map).as_ref().is_some_and(|s| s.contains_key(&key))
 }
 
 /// Snapshot of the lock-free dirty filter for read-only Blood SIMD checks: `(any, filter_on, bits_ptr)`.
@@ -225,10 +294,15 @@ fn maybe(key: usize) -> bool {
 /// Whether the image for `key` has to be made again; yes clears the mark. A mark whose memory was
 /// written within the quiet time (and not for `MAX_DEFER_MS` yet) answers no and stays.
 pub(super) fn take_at(key: usize, now: u64) -> bool {
-    if !any_dirty() {
+    if !may_be_dirty(key) {
         return false;
     }
-    let mut guard = LOCK.lock(&DIRTY[shard_idx(key)].0);
+    let b = bucket(key);
+    let shard = &DIRTY[b & (SHARDS - 1)];
+    if shard.count.load(Acquire) == 0 {
+        return false;
+    }
+    let mut guard = LOCK.lock(&shard.map);
     let Some(map) = guard.as_mut() else { return false };
     let Some(m) = map.get(&key).copied() else { return false };
     let q = quiet_ms();
@@ -237,7 +311,8 @@ pub(super) fn take_at(key: usize, now: u64) -> bool {
         return false;
     }
     if map.remove(&key).is_some() {
-        filter_sub(key);
+        filter_sub(b);
+        shard.count.fetch_sub(1, Release);
         DIRTY_COUNT.fetch_sub(1, Release);
     }
     TAKEN.fetch_add(1, Relaxed);
@@ -253,7 +328,10 @@ pub(super) fn abandoned(max_frame: u64) -> Vec<usize> {
     let by_last = quiet_frames_enabled();
     let mut out = Vec::new();
     for shard in &DIRTY {
-        let guard = LOCK.lock(&shard.0);
+        if shard.count.load(Acquire) == 0 {
+            continue;
+        }
+        let guard = LOCK.lock(&shard.map);
         if let Some(map) = guard.as_ref() {
             for (&k, m) in map {
                 if (if by_last { m.last_frame } else { m.first_frame }) <= max_frame {
@@ -273,7 +351,10 @@ pub(super) fn abandoned_marks(max_frame: u64) -> Vec<(usize, u64, u64)> {
     let by_last = quiet_frames_enabled();
     let mut out = Vec::new();
     for shard in &DIRTY {
-        let guard = LOCK.lock(&shard.0);
+        if shard.count.load(Acquire) == 0 {
+            continue;
+        }
+        let guard = LOCK.lock(&shard.map);
         if let Some(map) = guard.as_ref() {
             for (&k, m) in map {
                 if (if by_last { m.last_frame } else { m.first_frame }) <= max_frame {
@@ -287,29 +368,43 @@ pub(super) fn abandoned_marks(max_frame: u64) -> Vec<(usize, u64, u64)> {
 
 /// Drops the mark of `key` if no write marked it again since `seq` was read.
 pub(super) fn forget_if_quiet(key: usize, seq: u64) -> bool {
-    if !any_dirty() {
+    if !may_be_dirty(key) {
         return false;
     }
-    let mut guard = LOCK.lock(&DIRTY[shard_idx(key)].0);
+    let b = bucket(key);
+    let shard = &DIRTY[b & (SHARDS - 1)];
+    if shard.count.load(Acquire) == 0 {
+        return false;
+    }
+    let mut guard = LOCK.lock(&shard.map);
     let Some(map) = guard.as_mut() else { return false };
     if map.get(&key).is_none_or(|m| m.seq != seq) {
         return false;
     }
     if map.remove(&key).is_some() {
-        filter_sub(key);
+        filter_sub(b);
+        shard.count.fetch_sub(1, Release);
         DIRTY_COUNT.fetch_sub(1, Release);
     }
     true
 }
 
+#[inline]
 pub(super) fn forget(key: usize) {
-    if any_dirty()
-        && let Some(map) = LOCK.lock(&DIRTY[shard_idx(key)].0).as_mut()
+    if !may_be_dirty(key) {
+        return;
+    }
+    let b = bucket(key);
+    let shard = &DIRTY[b & (SHARDS - 1)];
+    if shard.count.load(Acquire) == 0 {
+        return;
+    }
+    if let Some(map) = LOCK.lock(&shard.map).as_mut()
+        && map.remove(&key).is_some()
     {
-        if map.remove(&key).is_some() {
-            filter_sub(key);
-            DIRTY_COUNT.fetch_sub(1, Release);
-        }
+        filter_sub(b);
+        shard.count.fetch_sub(1, Release);
+        DIRTY_COUNT.fetch_sub(1, Release);
     }
 }
 
@@ -327,7 +422,8 @@ mod tests {
 
     fn clear() {
         for shard in &DIRTY {
-            *shard.0.lock() = None;
+            *shard.map.lock() = None;
+            shard.count.store(0, Release);
         }
         DIRTY_COUNT.store(0, Release);
         for c in &FILTER {

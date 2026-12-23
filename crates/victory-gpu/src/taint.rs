@@ -655,14 +655,23 @@ pub(crate) fn skip_indirect(
 /// (`VICTORY_DISPATCH_BARRIERS=precise`): the buffers of its table UAVs and the import windows
 /// of its root UAVs. `None` when nothing could be resolved (the caller says "unknown").
 pub(crate) fn dispatch_writes(list: usize) -> Option<Vec<(u64, u64)>> {
-    let r = walk::take_handoff(list).unwrap_or_else(|| roots(list));
-    let mut r = r;
-    let mut out = std::mem::take(&mut r.uav);
-    out.extend_from_slice(&r.raw_full);
-    out.extend_from_slice(&r.uav_placed);
+    let mut r = walk::take_handoff_box(list).unwrap_or_else(|| Box::new(roots(list)));
+    let total = r.uav.len() + r.raw_full.len() + r.uav_placed.len();
     let other = r.uav_other;
-    walk::pool_give(r);
-    (!out.is_empty() || other > 0).then_some(out)
+    let out = if total == 0 {
+        (other > 0).then(Vec::new)
+    } else if r.raw_full.is_empty() && r.uav_placed.is_empty() {
+        Some(std::mem::take(&mut r.uav))
+    } else {
+        // Keep `r.uav`'s allocation warm in the pool instead of stealing and reallocating it.
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&r.uav);
+        out.extend_from_slice(&r.raw_full);
+        out.extend_from_slice(&r.uav_placed);
+        Some(out)
+    };
+    walk::pool_give_box(r);
+    out
 }
 
 mod census;

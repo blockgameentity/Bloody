@@ -1,52 +1,90 @@
 //! In-place row refresh for CPU-mapped textures (such as Scaleform's glyph
 //! cache) that the title writes directly without a remap call.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::TARGETS;
 
 /// Textures the title has `Map`ped: the CPU may write them at any time
 /// without a call saying so (Scaleform rasterises each new glyph straight
 /// into its glyph cache).
-static MAPPED: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static MAPPED: Mutex<Option<FxHashSet<usize>>> = Mutex::new(None);
+/// Lock-free live count of [`MAPPED`].
+static MAPPED_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// When [`MAPPED_COUNT`] is 1, holds that sole key so [`is_mapped`] and [`keep_shadow`] skip the lock.
+static MAPPED_SINGLE: AtomicUsize = AtomicUsize::new(0);
 
 /// What a mapped texture's image was made from: `(start, bytes, when last
 /// compared)`.
-static SHADOWS: Mutex<Option<HashMap<usize, (u64, Vec<u8>, std::time::Instant)>>> =
+static SHADOWS: Mutex<Option<FxHashMap<usize, (u64, Vec<u8>, std::time::Instant)>>> =
     Mutex::new(None);
+/// Lock-free live count of [`SHADOWS`].
+static SHADOWS_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Notes that the title mapped the texture `key`.
 pub(crate) fn note_mapped(key: usize) {
-    MAPPED.lock().get_or_insert_with(Default::default).insert(key);
+    let mut guard = MAPPED.lock();
+    let set = guard.get_or_insert_with(FxHashSet::default);
+    if set.insert(key) {
+        let len = set.len();
+        MAPPED_SINGLE.store(if len == 1 { key } else { 0 }, Ordering::Release);
+        MAPPED_COUNT.store(len, Ordering::Release);
+    }
 }
 
 /// Whether the title has mapped the texture `key` (its image is refreshed from
 /// the CPU's writes at binds, so a cache that skips a bind must not hold it).
+#[inline]
 pub(crate) fn is_mapped(key: usize) -> bool {
+    let count = MAPPED_COUNT.load(Ordering::Acquire);
+    if count == 0 {
+        return false;
+    }
+    if count == 1 {
+        let single = MAPPED_SINGLE.load(Ordering::Acquire);
+        if single != 0 {
+            return single == key;
+        }
+    }
     MAPPED.lock().as_ref().is_some_and(|m| m.contains(&key))
 }
 
 /// Drops the shadow snapshot for a retired target so its bytes can be freed,
 /// or for an image the GPU now owns ([`crate::list::map_readback`]).
+#[inline]
 pub(crate) fn forget_shadow(key: usize) {
-    if let Some(shadows) = SHADOWS.lock().as_mut() {
-        shadows.remove(&key);
+    if SHADOWS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if let Some(shadows) = SHADOWS.lock().as_mut()
+        && shadows.remove(&key).is_some()
+    {
+        SHADOWS_COUNT.store(shadows.len(), Ordering::Release);
     }
 }
 
 /// Drops mapped-texture tracking when the owning `Resource` is dropped.
+#[inline]
 pub(super) fn forget_mapped(key: usize) {
-    if let Some(mapped) = MAPPED.lock().as_mut() {
-        mapped.remove(&key);
+    if MAPPED_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if let Some(mapped) = MAPPED.lock().as_mut()
+        && mapped.remove(&key)
+    {
+        let len = mapped.len();
+        let single = if len == 1 { mapped.iter().copied().next().unwrap_or(0) } else { 0 };
+        MAPPED_SINGLE.store(single, Ordering::Release);
+        MAPPED_COUNT.store(len, Ordering::Release);
     }
 }
 
 /// Keeps the bytes a mapped texture's image was just made from.
 pub(super) fn keep_shadow(key: usize, start: u64, len: u64) {
-    if !MAPPED.lock().as_ref().is_some_and(|m| m.contains(&key)) {
+    if !is_mapped(key) {
         return;
     }
     // SAFETY: the image was just uploaded from these bytes, so they are
@@ -54,10 +92,11 @@ pub(super) fn keep_shadow(key: usize, start: u64, len: u64) {
     let raw = unsafe { std::slice::from_raw_parts(start as *const u8, len as usize) };
     let bytes = super::detile::pull_if_wc(start, raw).into_owned();
     crate::counters::memory::read(crate::counters::memory::Reader::MappedCompare, start, len);
-    SHADOWS
-        .lock()
-        .get_or_insert_with(HashMap::new)
-        .insert(key, (start, bytes, std::time::Instant::now()));
+    let mut guard = SHADOWS.lock();
+    let map = guard.get_or_insert_with(FxHashMap::default);
+    if map.insert(key, (start, bytes, std::time::Instant::now())).is_none() {
+        SHADOWS_COUNT.store(map.len(), Ordering::Release);
+    }
 }
 
 /// The first and last byte at which `now` and `then` differ, or `None` if
@@ -95,6 +134,38 @@ fn changed_span(now: &[u8], then: &[u8]) -> Option<(usize, usize)> {
     Some((first, last))
 }
 
+#[inline]
+fn refresh_enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = std::env::var_os("VICTORY_GLYPH_REFRESH").is_none_or(|v| v != "0");
+        ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
+    }
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
+    }
+}
+
+#[inline]
+fn check_every_bind() -> bool {
+    static EVERY: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = std::env::var_os("VICTORY_GLYPH_EVERY").is_some();
+        EVERY.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
+    }
+    match EVERY.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
+    }
+}
+
 /// Brings the image of a mapped texture up to date with what the CPU wrote
 /// into its memory since: compared at most every 4 ms (a `memcmp` of the
 /// texture, 0.2 ms for a 2048x2048 glyph cache), and the band of rows that
@@ -116,8 +187,7 @@ fn changed_span(now: &[u8], then: &[u8]) -> Option<(usize, usize)> {
 /// Takes [`SHADOWS`] and [`TARGETS`] one after the other, never together:
 /// [`super::sampled_view`] takes the second inside the first.
 pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_GLYPH_REFRESH").is_none_or(|v| v != "0")) {
+    if SHADOWS_COUNT.load(Ordering::Acquire) == 0 || !refresh_enabled() {
         return;
     }
     let (snapshot, first, last) = {
@@ -130,10 +200,7 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
         // per frame was a quarter of the run's CPU. A title at 60 Hz still
         // gets one per frame.
         const CHECK_EVERY: std::time::Duration = std::time::Duration::from_millis(4);
-        static EVERY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if checked.elapsed() < CHECK_EVERY
-            && !*EVERY.get_or_init(|| std::env::var_os("VICTORY_GLYPH_EVERY").is_some())
-        {
+        if checked.elapsed() < CHECK_EVERY && !check_every_bind() {
             return;
         }
         *checked = std::time::Instant::now();

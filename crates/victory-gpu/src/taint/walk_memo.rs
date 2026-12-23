@@ -87,7 +87,7 @@ pub(super) static FORCE: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 pub(super) static BLOOD_FORCE: AtomicU8 = AtomicU8::new(0);
 
-/// Sets of a thread's 2-way memo (a power of two; `VICTORY_TABLE_WALK_MEMO_LOG2`, default 10, 4..=16).
+/// Sets of a thread's 2-way memo (a power of two; `VICTORY_TABLE_WALK_MEMO_LOG2`, default 12, 4..=16).
 #[inline]
 fn log2() -> u32 {
     static N: AtomicU8 = AtomicU8::new(0);
@@ -96,7 +96,7 @@ fn log2() -> u32 {
         let n = std::env::var("VICTORY_TABLE_WALK_MEMO_LOG2")
             .ok()
             .and_then(|v| v.parse().ok())
-            .map_or(10, |n: u32| n.clamp(4, 16));
+            .map_or(12, |n: u32| n.clamp(4, 16));
         N.store(n as u8, Relaxed);
         n
     }
@@ -104,6 +104,73 @@ fn log2() -> u32 {
         0 => init(),
         n => u32::from(n),
     }
+}
+
+/// Direct-mapped L0 cache in front of the Blood SwissMap, keyed by table host address with exact
+/// word + kind-0 `entry_frees` validation. Heap-boxed lazily inside `Memo` to keep TLS tiny.
+const L0_SLOTS: usize = 256;
+
+struct L0Slot {
+    addr: u64,
+    words_len: u8,
+    frees_len: u8,
+    uav_len: u16,
+    tables_len: u16,
+    placed_len: u16,
+    uav_other: usize,
+    words: [[u32; 3]; 16],
+    frees: [(u32, u32); 16],
+    ranges: Box<[(u64, u64)]>,
+}
+
+impl L0Slot {
+    fn empty() -> Self {
+        Self {
+            addr: 0,
+            words_len: 0,
+            frees_len: 0,
+            uav_len: 0,
+            tables_len: 0,
+            placed_len: 0,
+            uav_other: 0,
+            words: [[0; 3]; 16],
+            frees: [(0, 0); 16],
+            ranges: Box::new([]),
+        }
+    }
+}
+
+#[inline]
+fn l0_idx(addr: u64) -> usize {
+    ((addr >> 5).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize
+}
+
+/// Direct-mapped cache for extra descriptor-table slots (`16..256`), keyed by table host address
+/// with exact word + kind-0 `entry_frees` validation. Heap-boxed lazily inside `Memo`.
+const EXTRA_MEMO_SLOTS: usize = 64;
+pub(super) const EXTRA_MEMO_MAX_WORDS: usize = 32;
+
+struct ExtraSlot {
+    addr: u64,
+    words: Box<[[u32; 3]]>,
+    frees: Box<[(u32, u32)]>,
+    ranges: Box<[(u64, u64)]>,
+}
+
+impl ExtraSlot {
+    fn empty() -> Self {
+        Self {
+            addr: 0,
+            words: Box::new([]),
+            frees: Box::new([]),
+            ranges: Box::new([]),
+        }
+    }
+}
+
+#[inline]
+fn extra_idx(addr: u64) -> usize {
+    ((addr >> 5).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
 }
 
 /// What one table adds to a walk's [`Roots`]. `uav`, `tables`, and `uav_placed` live contiguously
@@ -132,9 +199,11 @@ impl Set {
     }
 }
 
-/// A thread's memo: Blood 16-way SIMD SwissMap (default on) or Rust 2-way sets, plus unflushed
-/// `[hit, miss, stale]` counters (merged to avoid a second TLS lookup on every table walk).
+/// A thread's memo: lazy heap-boxed L0 addr cache + Blood 16-way SIMD SwissMap (default on) or
+/// Rust 2-way sets + lazy heap-boxed ExtraMemo + unflushed `[hit, miss, stale]` counters.
 struct Memo {
+    l0: Option<Box<[L0Slot]>>,
+    extra: Option<Box<[ExtraSlot]>>,
     blood: Option<victory_blood::walk_memo::BloodWalkMemo>,
     sets: Vec<Set>,
     batch: [u32; 3],
@@ -170,7 +239,9 @@ impl Memo {
 }
 
 thread_local! {
-    static MEMO: RefCell<Memo> = const { RefCell::new(Memo { blood: None, sets: Vec::new(), batch: [0; 3] }) };
+    static MEMO: RefCell<Memo> = const {
+        RefCell::new(Memo { l0: None, extra: None, blood: None, sets: Vec::new(), batch: [0; 3] })
+    };
 }
 
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -208,22 +279,59 @@ pub(super) enum Walked {
     Skip,
 }
 
+#[inline]
+fn frees_match(frees: &[(u32, u32)], frees_ptr: *const u32) -> bool {
+    // SAFETY: `frees_ptr` points to `1 << 18` readable `u32`s and kind-0 entry indices are masked to `< 1 << 18`.
+    frees.iter().all(|&(i, f)| unsafe { *frees_ptr.add((i as usize) & ((1 << 18) - 1)) } == f)
+}
+
 /// Adds what the memo knows of the table whose records are `words` to `out` ([`Walked::Hit`]); otherwise `out` is untouched.
-/// A table is learned the second time it is met: the first miss only leaves its hash, so a table seen once (the title fills
-/// a transient table per draw) costs a hash and a store, and no free counts, marks or allocation.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn apply(words: &[[u32; 3]], out: &mut Roots) -> Walked {
+    apply_at(0, words, out)
+}
+
+/// Like [`apply`], with an optional table host address `addr` for the L0 direct-mapped fast path.
+pub(super) fn apply_at(addr: u64, words: &[[u32; 3]], out: &mut Roots) -> Walked {
     if !enabled() || words.is_empty() {
         return Walked::Skip;
     }
     let bits = log2();
+    let frees_ptr = crate::descriptor::frees_ptr();
     if blood_enabled() {
         return MEMO.with(|m| {
             let mut m = m.borrow_mut();
+            if addr != 0 && words.len() <= 16
+                && let Some(l0) = m.l0.as_mut()
+            {
+                let slot = &mut l0[l0_idx(addr)];
+                if slot.addr == addr && usize::from(slot.words_len) == words.len() && &slot.words[..words.len()] == words {
+                    if frees_match(&slot.frees[..usize::from(slot.frees_len)], frees_ptr) {
+                        let u = usize::from(slot.uav_len);
+                        let t = usize::from(slot.tables_len);
+                        if u != 0 {
+                            out.uav.extend_from_slice(&slot.ranges[..u]);
+                        }
+                        if t != 0 {
+                            out.tables.extend_from_slice(&slot.ranges[u..u + t]);
+                        }
+                        if u + t < slot.ranges.len() {
+                            out.uav_placed.extend_from_slice(&slot.ranges[u + t..]);
+                        }
+                        out.uav_other += slot.uav_other;
+                        m.count_hit();
+                        return Walked::Hit;
+                    }
+                    // Stale: drop L0 slot and fall through so Blood reports Stale and updates counts.
+                    slot.addr = 0;
+                }
+            }
             let blood = m
                 .blood
                 .get_or_insert_with(|| victory_blood::walk_memo::BloodWalkMemo::with_log2(bits + 1));
-            // SAFETY: `crate::descriptor::frees_ptr()` points to `1 << 18` readable `u32`s.
-            let outcome = unsafe { blood.probe(words, crate::descriptor::frees_ptr()) };
+            // SAFETY: `frees_ptr` points to `1 << 18` readable `u32`s.
+            let outcome = unsafe { blood.probe(words, frees_ptr) };
             match outcome {
                 victory_blood::walk_memo::ProbeOutcome::Hit { uav, tables, placed, uav_other } => {
                     if !uav.is_empty() {
@@ -267,7 +375,7 @@ pub(super) fn apply(words: &[[u32; 3]], out: &mut Roots) -> Walked {
         });
         if let Some(w) = hit_way {
             let part = set.ways[w].as_ref().expect("found");
-            if part.frees.iter().any(|&(i, f)| crate::descriptor::entry_frees(i) != f) {
+            if !frees_match(&part.frees, frees_ptr) {
                 set.mru = w as u8;
                 m.count_miss(true);
                 return Walked::Learn(h);
@@ -299,6 +407,52 @@ pub(super) fn apply(words: &[[u32; 3]], out: &mut Roots) -> Walked {
     })
 }
 
+/// Probes the per-thread `ExtraMemo` cache for extra descriptor-table slots (`16..256`).
+/// Returns `true` and appends cached UAV ranges to `out` on an exact word + `frees` hit.
+#[inline]
+pub(super) fn extra_memo_apply(addr: u64, words: &[[u32; 3]], out: &mut Vec<(u64, u64)>) -> bool {
+    if !enabled() || addr == 0 || words.is_empty() || words.len() > EXTRA_MEMO_MAX_WORDS {
+        return false;
+    }
+    let frees_ptr = crate::descriptor::frees_ptr();
+    MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        let Some(extra) = m.extra.as_mut() else {
+            return false;
+        };
+        let slot = &mut extra[extra_idx(addr)];
+        if slot.addr == addr && *slot.words == *words {
+            if frees_match(&slot.frees, frees_ptr) {
+                if !slot.ranges.is_empty() {
+                    out.extend_from_slice(&slot.ranges);
+                }
+                return true;
+            }
+            slot.addr = 0;
+        }
+        false
+    })
+}
+
+/// Stores the resolved extra-slot UAV ranges for `addr` into the per-thread `ExtraMemo` cache.
+/// `frees` must have been read *before* resolving `words`.
+pub(super) fn extra_memo_store(addr: u64, words: &[[u32; 3]], frees: &[(u32, u32)], ranges: &[(u64, u64)]) {
+    if !enabled() || addr == 0 || words.is_empty() || words.len() > EXTRA_MEMO_MAX_WORDS {
+        return;
+    }
+    MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        let extra = m
+            .extra
+            .get_or_insert_with(|| (0..EXTRA_MEMO_SLOTS).map(|_| ExtraSlot::empty()).collect());
+        let slot = &mut extra[extra_idx(addr)];
+        slot.addr = addr;
+        slot.words = words.into();
+        slot.frees = frees.into();
+        slot.ranges = ranges.into();
+    });
+}
+
 /// The free count of every table entry a kind-0 record of `words` names, read before the records are resolved.
 pub(super) fn frees_of(words: &[[u32; 3]]) -> SmallVec<[(u32, u32); 16]> {
     if !enabled() {
@@ -326,10 +480,16 @@ impl Marks {
 #[cfg(test)]
 pub(super) fn store(words: &[[u32; 3]], hash: u64, frees: SmallVec<[(u32, u32); 16]>, out: &Roots, marks: Marks, slim: &[Option<(Slim, crate::descriptor::batch_memo::Bufs)>]) {
     let all_valid = slim.len() == words.len() && slim.iter().all(Option::is_some);
-    store_if_valid(words, hash, frees, out, marks, all_valid);
+    store_if_valid_at(0, words, hash, frees, out, marks, all_valid);
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn store_if_valid(words: &[[u32; 3]], hash: u64, frees: SmallVec<[(u32, u32); 16]>, out: &Roots, marks: Marks, all_valid: bool) {
+    store_if_valid_at(0, words, hash, frees, out, marks, all_valid);
+}
+
+pub(super) fn store_if_valid_at(addr: u64, words: &[[u32; 3]], hash: u64, frees: SmallVec<[(u32, u32); 16]>, out: &Roots, marks: Marks, all_valid: bool) {
     // A record that names no view (a stale one) is not learned from; neither is a table with no view at all.
     if words.is_empty() || !all_valid {
         return;
@@ -346,6 +506,35 @@ pub(super) fn store_if_valid(words: &[[u32; 3]], hash: u64, frees: SmallVec<[(u3
                 .blood
                 .get_or_insert_with(|| victory_blood::walk_memo::BloodWalkMemo::with_log2(bits + 1));
             blood.put(hash, words, &frees, uav, tables, placed, uav_other);
+            if addr != 0
+                && words.len() <= 16
+                && frees.len() <= 16
+                && let (Ok(uav_len), Ok(tables_len), Ok(placed_len)) = (
+                    u16::try_from(uav.len()),
+                    u16::try_from(tables.len()),
+                    u16::try_from(placed.len()),
+                )
+            {
+                let l0 = m
+                    .l0
+                    .get_or_insert_with(|| (0..L0_SLOTS).map(|_| L0Slot::empty()).collect());
+                let slot = &mut l0[l0_idx(addr)];
+                slot.addr = addr;
+                slot.words_len = words.len() as u8;
+                slot.frees_len = frees.len() as u8;
+                slot.uav_len = uav_len;
+                slot.tables_len = tables_len;
+                slot.placed_len = placed_len;
+                slot.uav_other = uav_other;
+                slot.words[..words.len()].copy_from_slice(words);
+                slot.frees[..frees.len()].copy_from_slice(&frees);
+                let total = uav.len() + tables.len() + placed.len();
+                let mut ranges = Vec::with_capacity(total);
+                ranges.extend_from_slice(uav);
+                ranges.extend_from_slice(tables);
+                ranges.extend_from_slice(placed);
+                slot.ranges = ranges.into_boxed_slice();
+            }
         });
         return;
     }
