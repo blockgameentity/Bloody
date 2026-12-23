@@ -74,12 +74,13 @@ pub(crate) fn keep_whole(start: u64, len: u64) {
         return make_whole(start, len);
     }
     super::super::vram_shadow::check_view(start, len);
-    if !whole_views() || len == 0 || len > MAX_ENSURE_SPAN || LIVE.load(Relaxed) == 0 {
+    if len == 0 || len > MAX_ENSURE_SPAN || !whole_views() || LIVE.load(Relaxed) == 0 {
         kw::count_exit(kw::Exit::Fast);
         return;
     }
     let generation = super::stamp::generation();
-    let memo = kw::memo_enabled();
+    let gen_even = generation & 1 == 0;
+    let memo = gen_even && kw::memo_enabled();
     let page = if memo { single_page_base(start, len) } else { None };
     if memo {
         let hit = match page {

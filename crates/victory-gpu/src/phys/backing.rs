@@ -35,9 +35,11 @@ pub(super) fn backing_of_with(lookup: RunLookup, address: u64, len: u64) -> Opti
             offset: first_run.offset + (address - first_run.va),
         });
     }
-    let mut pages = Vec::new();
+    let first_page = address & !(PAGE - 1);
+    let est_pages = (end.saturating_sub(first_page).div_ceil(PAGE) as usize).min(1024);
+    let mut pages = Vec::with_capacity(est_pages);
     let first_offset = (address & (PAGE - 1)) as u32;
-    let mut cur = address & !(PAGE - 1);
+    let mut cur = first_page;
     let mut current: Option<PhysRun> = Some(first_run);
     while cur < end {
         let r = match current.take() {
@@ -116,6 +118,8 @@ pub(super) fn pages_in_range_with(lookup: RunLookup, address: u64, end: u64) -> 
             continue;
         }
         let limit = r_end.min(end);
+        let run_pages = (limit.saturating_sub(cur).div_ceil(PAGE) as usize).min(4096);
+        out.reserve(run_pages);
         while cur < limit {
             out.push((r.backing, (r.offset + (cur - r.va)) & !(PAGE - 1)));
             match cur.checked_add(PAGE) {
@@ -127,12 +131,31 @@ pub(super) fn pages_in_range_with(lookup: RunLookup, address: u64, end: u64) -> 
     out
 }
 
+#[inline]
+fn lookup_fn() -> Option<RunLookup> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static CACHED: AtomicUsize = AtomicUsize::new(0);
+    let ptr = CACHED.load(Relaxed);
+    if ptr != 0 {
+        // SAFETY: `CACHED` is only ever written with a valid `RunLookup` function pointer cast to `usize`.
+        return Some(unsafe { std::mem::transmute::<usize, RunLookup>(ptr) });
+    }
+    init_lookup_fn(&CACHED)
+}
+
+#[cold]
+fn init_lookup_fn(cached: &std::sync::atomic::AtomicUsize) -> Option<RunLookup> {
+    let f = *LOOKUP.get()?;
+    cached.store(f as usize, std::sync::atomic::Ordering::Relaxed);
+    Some(f)
+}
+
 /// Returns every backed 64 KiB `(backing, page_aligned_offset)` overlapping `[start, end)`.
 pub(crate) fn pages_in_range(start: u64, end: u64) -> Vec<(u64, u64)> {
-    let Some(lookup) = LOOKUP.get() else {
+    let Some(lookup) = lookup_fn() else {
         return Vec::new();
     };
-    pages_in_range_with(*lookup, start, end)
+    pages_in_range_with(lookup, start, end)
 }
 
 /// Returns the `(backing, page_aligned_offset)` of the single 64 KiB physical
@@ -150,6 +173,7 @@ pub(super) fn page_at_with(lookup: RunLookup, address: u64) -> Option<(u64, u64)
 
 /// Returns the physical backing identity of `[address, address + len)` if all
 /// of its pages are backed in the title's XMem books.
+#[inline]
 pub(crate) fn backing_of(address: u64, len: u64) -> Option<PhysBacking> {
-    backing_of_with(*LOOKUP.get()?, address, len)
+    backing_of_with(lookup_fn()?, address, len)
 }

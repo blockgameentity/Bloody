@@ -1,6 +1,7 @@
 //! Stamp-time tile lookups: the publish generation thread caches validate against, a batched
 //! fast-hit counter, and the span lookup (with lazy promotion) that `import_cache` asks.
 
+use std::cell::{OnceCell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 
 use victory_devmem::GRANULE;
@@ -8,8 +9,158 @@ use victory_devmem::GRANULE;
 use super::{FAST_HITS, MAX_ENSURE_SPAN, PUBLISHED, batch, enabled, fast, promote, promotion_off, written};
 
 static TILES_GEN: AtomicU64 = AtomicU64::new(0);
+
+const TILE_SLOTS: usize = 8;
+const MISS_SLOTS: usize = 64;
+const REQUESTED_BIT: u64 = 1 << 63;
+
+#[derive(Clone, Copy)]
+struct TileEntry {
+    tiles_gen: u64,
+    lo: u64,
+    end: u64, // 0 = empty sentinel
+    base_dev: u64,
+}
+
+impl TileEntry {
+    const EMPTY: Self = Self { tiles_gen: u64::MAX, lo: 0, end: 0, base_dev: 0 };
+}
+
+#[derive(Clone, Copy)]
+struct MissEntry {
+    page: u64,
+    tiles_gen: u64, // u64::MAX = empty sentinel
+    frame_tagged: u64, // bit 63 = skip_cached / promote::request already ran in this frame
+    skip_epoch: u64, // 0 = promote::request ran; nonzero = skip_cache_hit matched at this epoch
+}
+
+impl MissEntry {
+    const EMPTY: Self = Self { page: 0, tiles_gen: u64::MAX, frame_tagged: 0, skip_epoch: 0 };
+}
+
+#[derive(Clone, Copy)]
+struct LastMiss {
+    address: u64,
+    want: u64,
+    tiles_gen: u64, // u64::MAX = empty sentinel
+    frame_tagged: u64,
+    skip_epoch: u64,
+}
+
+impl LastMiss {
+    const EMPTY: Self = Self { address: 0, want: 0, tiles_gen: u64::MAX, frame_tagged: 0, skip_epoch: 0 };
+}
+
+/// Boxed per-thread stamp cache (only 8 bytes inline in `PT_TLS`).
+struct StampCache {
+    tiles: [TileEntry; TILE_SLOTS],
+    tile_next: usize,
+    misses: [MissEntry; MISS_SLOTS],
+    last_miss: LastMiss,
+}
+
+impl StampCache {
+    #[cold]
+    fn new() -> Box<RefCell<Self>> {
+        Box::new(RefCell::new(Self {
+            tiles: [TileEntry::EMPTY; TILE_SLOTS],
+            tile_next: 0,
+            misses: [MissEntry::EMPTY; MISS_SLOTS],
+            last_miss: LastMiss::EMPTY,
+        }))
+    }
+
+    #[inline]
+    fn find_tile(&mut self, tiles_gen: u64, address: u64, addr_end: u64) -> Option<(u64, u64, u64)> {
+        for i in 0..TILE_SLOTS {
+            let e = self.tiles[i];
+            if e.tiles_gen == tiles_gen && e.lo <= address && addr_end <= e.end {
+                if i > 0 {
+                    self.tiles.swap(i, i - 1);
+                }
+                return Some((e.lo, e.end, e.base_dev));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn insert_tile(&mut self, tiles_gen: u64, lo: u64, end: u64, base_dev: u64) {
+        if let Some(slot) = self.tiles.iter_mut().find(|e| e.end == 0 || (e.tiles_gen == tiles_gen && e.lo == lo)) {
+            *slot = TileEntry { tiles_gen, lo, end, base_dev };
+            return;
+        }
+        let at = self.tile_next;
+        self.tiles[at] = TileEntry { tiles_gen, lo, end, base_dev };
+        self.tile_next = (at + 1) & (TILE_SLOTS - 1);
+    }
+
+    #[inline]
+    fn miss_hit_page(&self, page: u64, tiles_gen: u64, promo_off: bool, frame: u64) -> bool {
+        let e = self.misses[miss_slot(page)];
+        if e.page != page || e.tiles_gen != tiles_gen {
+            return false;
+        }
+        if promo_off {
+            return true;
+        }
+        if e.frame_tagged != (frame | REQUESTED_BIT) {
+            return false;
+        }
+        e.skip_epoch == 0 || (fast::fast_enabled() && e.skip_epoch == fast::skip_epoch())
+    }
+
+    #[inline]
+    fn miss_hit_last(&self, address: u64, want: u64, tiles_gen: u64, promo_off: bool, frame: u64) -> bool {
+        let l = self.last_miss;
+        if l.address != address || l.want != want || l.tiles_gen != tiles_gen {
+            return false;
+        }
+        if promo_off {
+            return true;
+        }
+        if l.frame_tagged != (frame | REQUESTED_BIT) {
+            return false;
+        }
+        l.skip_epoch == 0 || (fast::fast_enabled() && l.skip_epoch == fast::skip_epoch())
+    }
+
+    #[inline]
+    fn record_miss(
+        &mut self,
+        address: u64,
+        want: u64,
+        tiles_gen: u64,
+        single_page: bool,
+        page: u64,
+        frame_tagged: u64,
+        skip_epoch: u64,
+    ) {
+        self.last_miss = LastMiss { address, want, tiles_gen, frame_tagged, skip_epoch };
+        if single_page {
+            let slot = &mut self.misses[miss_slot(page)];
+            // Never downgrade a requested entry for the same `(page, tiles_gen, frame)` to unrequested.
+            if slot.page == page
+                && slot.tiles_gen == tiles_gen
+                && (slot.frame_tagged & REQUESTED_BIT) != 0
+                && (frame_tagged & REQUESTED_BIT) == 0
+                && (slot.frame_tagged & !REQUESTED_BIT) == frame_tagged
+            {
+                return;
+            }
+            *slot = MissEntry { page, tiles_gen, frame_tagged, skip_epoch };
+        }
+    }
+}
+
+#[inline]
+fn miss_slot(page: u64) -> usize {
+    (((page >> 16).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 58) as usize
+}
+
 thread_local! {
     static FAST_HIT_BATCH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static STAMP_CACHE: OnceCell<Box<RefCell<StampCache>>> = const { OnceCell::new() };
 }
 
 /// Even while no snapshot is being published; bumped twice per `publish()`.
@@ -38,14 +189,19 @@ pub(super) fn end_publish() {
     TILES_GEN.fetch_add(1, Release);
 }
 
-/// True when the per-thread negative cache says `[address, address + want)` is not promotable now.
-fn skip_cached(address: u64, want: u64) -> bool {
+/// Returns `Some(skip_epoch)` when the per-thread negative cache says `[address, address + want)` is not promotable now.
+#[inline]
+fn skip_cached_epoch(address: u64, want: u64) -> Option<u64> {
     if !fast::fast_enabled() {
-        return false;
+        return None;
     }
     let start_page = address & !(GRANULE - 1);
     let end_page = address.saturating_add(want.min(MAX_ENSURE_SPAN)).saturating_add(GRANULE - 1) & !(GRANULE - 1);
-    fast::skip_cache_hit(start_page, end_page)
+    if fast::skip_cache_hit(start_page, end_page) {
+        Some(fast::skip_epoch())
+    } else {
+        None
+    }
 }
 
 /// Records one fast tile BDA hit into this thread's local batch.
@@ -61,10 +217,43 @@ pub(crate) fn maybe_request_promote(address: u64, byte_size: u64) {
         return;
     }
     let want = byte_size.max(1);
-    if skip_cached(address, want) {
-        return;
+    let tiles_gen = TILES_GEN.load(Acquire);
+    let tiles_even = tiles_gen & 1 == 0;
+    let start_page = address & !(GRANULE - 1);
+    let single_page = address
+        .checked_add(want)
+        .is_some_and(|end| (end.saturating_sub(1) & !(GRANULE - 1)) == start_page);
+    let frame = crate::frame::current();
+    if tiles_even {
+        let already = STAMP_CACHE.with(|c| {
+            let Some(cell) = c.get() else { return false };
+            let cache = cell.borrow();
+            (single_page && cache.miss_hit_page(start_page, tiles_gen, false, frame))
+                || cache.miss_hit_last(address, want, tiles_gen, false, frame)
+        });
+        if already {
+            return;
+        }
     }
-    promote::request(address, want);
+    let skip_epoch = if let Some(epoch) = skip_cached_epoch(address, want) {
+        epoch
+    } else {
+        promote::request(address, want);
+        0
+    };
+    if tiles_even && generation() == tiles_gen {
+        STAMP_CACHE.with(|c| {
+            c.get_or_init(StampCache::new).borrow_mut().record_miss(
+                address,
+                want,
+                tiles_gen,
+                single_page,
+                start_page,
+                frame | REQUESTED_BIT,
+                skip_epoch,
+            );
+        });
+    }
 }
 
 /// Single-lookup tile span `(lo, end, base_device)` covering `[address, address + byte_size)`.
@@ -73,22 +262,104 @@ pub(crate) fn stamp_device_span(address: u64, byte_size: u64) -> Option<(u64, u6
         return None;
     }
     let want = byte_size.max(1);
+    let tiles_gen = TILES_GEN.load(Acquire);
+    let tiles_even = tiles_gen & 1 == 0;
+    let addr_end = address.checked_add(want);
+    let start_page = address & !(GRANULE - 1);
+    let single_page = addr_end.is_some_and(|end| (end.saturating_sub(1) & !(GRANULE - 1)) == start_page);
+    let promo_off = promotion_off();
+    let promote_async = !promo_off && promote::enabled();
+    let frame = if tiles_even && promote_async { crate::frame::current() } else { 0 };
+
+    if tiles_even {
+        let fast_ans = STAMP_CACHE.with(|c| {
+            let Some(cell) = c.get() else { return None };
+            let mut cache = cell.borrow_mut();
+            if let Some(end) = addr_end
+                && let Some(span) = cache.find_tile(tiles_gen, address, end)
+            {
+                return Some(Some(span));
+            }
+            if (promo_off || promote_async)
+                && ((single_page && cache.miss_hit_page(start_page, tiles_gen, promo_off, frame))
+                    || cache.miss_hit_last(address, want, tiles_gen, promo_off, frame))
+            {
+                return Some(None);
+            }
+            None
+        });
+        if let Some(ans) = fast_ans {
+            if ans.is_some() {
+                record_fast_hit();
+            }
+            return ans;
+        }
+    }
+
     let snap = PUBLISHED.load();
     if let Some(span) = snap.device_span(address, want) {
+        if tiles_even && generation() == tiles_gen {
+            STAMP_CACHE.with(|c| {
+                c.get_or_init(StampCache::new).borrow_mut().insert_tile(tiles_gen, span.0, span.1, span.2);
+            });
+        }
         record_fast_hit();
         return Some(span);
     }
     drop(snap);
-    if skip_cached(address, want) {
+
+    if promo_off {
+        if tiles_even && generation() == tiles_gen {
+            STAMP_CACHE.with(|c| {
+                c.get_or_init(StampCache::new).borrow_mut().record_miss(
+                    address,
+                    want,
+                    tiles_gen,
+                    single_page,
+                    start_page,
+                    frame,
+                    0,
+                );
+            });
+        }
         return None;
     }
-    if promotion_off() {
+
+    if let Some(epoch) = skip_cached_epoch(address, want) {
+        if tiles_even && generation() == tiles_gen {
+            STAMP_CACHE.with(|c| {
+                c.get_or_init(StampCache::new).borrow_mut().record_miss(
+                    address,
+                    want,
+                    tiles_gen,
+                    single_page,
+                    start_page,
+                    frame | REQUESTED_BIT,
+                    epoch,
+                );
+            });
+        }
         return None;
     }
-    if promote::enabled() {
+
+    if promote_async {
         promote::request(address, want);
+        if tiles_even && generation() == tiles_gen {
+            STAMP_CACHE.with(|c| {
+                c.get_or_init(StampCache::new).borrow_mut().record_miss(
+                    address,
+                    want,
+                    tiles_gen,
+                    single_page,
+                    start_page,
+                    frame | REQUESTED_BIT,
+                    0,
+                );
+            });
+        }
         return None;
     }
+
     batch::ensure_span(address, want);
     let snap = PUBLISHED.load();
     snap.device_span(address, want)
@@ -96,7 +367,44 @@ pub(crate) fn stamp_device_span(address: u64, byte_size: u64) -> Option<(u64, u6
 
 /// Fast-path BDA lookup + lazy promotion for `[address, address + byte_size)` across any eligible
 /// `< 512 GiB` physical run. Returns `Some` only when the entire requested span is covered.
+#[inline]
 pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> Option<u64> {
     stamp_device_span(address, byte_size).map(|(lo, _, base_dev)| base_dev + (address - lo))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stamp_cache_tile_and_miss_validate_gen_frame_and_no_downgrade() {
+        let cell = StampCache::new();
+        let mut c = cell.borrow_mut();
+
+        c.insert_tile(4, 0x10_0000, 0x12_0000, 0xD0_0000);
+        c.insert_tile(4, 0x20_0000, 0x21_0000, 0xE0_0000);
+        assert_eq!(c.find_tile(4, 0x20_0100, 0x20_0200), Some((0x20_0000, 0x21_0000, 0xE0_0000)));
+        assert_eq!(c.tiles[0].lo, 0x20_0000, "MTF transpose toward slot 0");
+        assert_eq!(c.find_tile(6, 0x20_0100, 0x20_0200), None, "gen bump invalidates tile cache");
+        assert_eq!(c.find_tile(4, 0x20_0f00, 0x21_0001), None, "span past end misses");
+
+        // Record requested miss for single page in frame 7 at gen 4.
+        let page = 0x30_0000u64;
+        c.record_miss(page + 0x100, 64, 4, true, page, 7 | REQUESTED_BIT, 0);
+        assert!(c.miss_hit_page(page, 4, false, 7));
+        assert!(c.miss_hit_page(page, 4, true, 7));
+        assert!(!c.miss_hit_page(page, 4, false, 8), "new frame must re-check promote::request");
+        assert!(!c.miss_hit_page(page, 6, false, 7), "new tiles_gen must invalidate");
+
+        // An unrequested (promo_off) miss must not downgrade an existing requested miss.
+        c.record_miss(page + 0x200, 32, 4, true, page, 7, 0);
+        assert!(c.miss_hit_page(page, 4, false, 7));
+
+        // Multi-page last_miss hit matches exact span only.
+        let multi = 0x40_0000u64;
+        c.record_miss(multi, 0x2_0000, 4, false, multi, 7 | REQUESTED_BIT, 0);
+        assert!(c.miss_hit_last(multi, 0x2_0000, 4, false, 7));
+        assert!(!c.miss_hit_last(multi, 0x3_0000, 4, false, 7));
+    }
 }
 

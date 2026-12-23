@@ -30,8 +30,7 @@
 //! page, e.g. a whole-buffer view that stayed on the host and a 12-byte argument read that found
 //! its page tiled). The first few are logged with the addresses.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicU8, Ordering::{Acquire, Relaxed, Release}};
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
@@ -57,40 +56,78 @@ fn flag(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| v == "1")
 }
 
+#[cold]
+fn init_flag(cell: &AtomicU8, name: &str) -> bool {
+    let on = flag(name);
+    cell.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 /// `VICTORY_VRAM_TILES_COHERENT=1`: the promotion gate.
+#[inline]
 pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| flag("VICTORY_VRAM_TILES_COHERENT"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_flag(&ON, "VICTORY_VRAM_TILES_COHERENT"),
+    }
 }
 
 /// Whether dispatches must classify the pages they write (the gate needs it; so does the check, to
 /// tell a split of a written page from a harmless one).
+#[inline]
 pub(crate) fn wants_marks() -> bool {
     enabled() || check_on()
 }
 
+#[inline]
 fn check_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| flag("VICTORY_VRAM_TILES_CHECK"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_flag(&ON, "VICTORY_VRAM_TILES_CHECK"),
+    }
+}
+
+#[cold]
+fn init_quiet(cell: &AtomicU64) -> u64 {
+    let n = std::env::var("VICTORY_VRAM_TILES_COHERENT_QUIET")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(8)
+        .min(u64::MAX - 1);
+    cell.store(n, Relaxed);
+    n
 }
 
 /// Frames a host reference keeps a written page on the host.
+#[inline]
 fn quiet() -> u64 {
-    static N: OnceLock<u64> = OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("VICTORY_VRAM_TILES_COHERENT_QUIET")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(8)
-    })
+    static N: AtomicU64 = AtomicU64::new(u64::MAX);
+    let n = N.load(Relaxed);
+    if n != u64::MAX { n } else { init_quiet(&N) }
+}
+
+#[cold]
+fn init_observing(cell: &AtomicU8) -> bool {
+    let on = enabled() || check_on();
+    cell.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }
 
 /// Whether resolutions must be reported here (gate or check on, tiles live). One relaxed load
 /// when both are off.
 #[inline]
 pub(crate) fn observing() -> bool {
-    static ANY: OnceLock<bool> = OnceLock::new();
-    (*ANY.get_or_init(|| enabled() || check_on())) && super::enabled()
+    static ANY: AtomicU8 = AtomicU8::new(0);
+    let any = match ANY.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_observing(&ANY),
+    };
+    any && super::enabled()
 }
 
 /// Host references: the frame each page, or each big range, was last answered from the host.
@@ -160,9 +197,31 @@ impl Refs {
     }
 }
 
-static REFS: OnceLock<Refs> = OnceLock::new();
+static REFS: AtomicPtr<Refs> = AtomicPtr::new(std::ptr::null_mut());
+
+#[inline]
 fn refs() -> &'static Refs {
-    REFS.get_or_init(Refs::new)
+    let ptr = REFS.load(Acquire);
+    if !ptr.is_null() {
+        // SAFETY: `REFS` is only ever initialized once with a leaked `Box<Refs>` and never freed.
+        return unsafe { &*ptr };
+    }
+    init_refs()
+}
+
+#[cold]
+fn init_refs() -> &'static Refs {
+    let boxed = Box::into_raw(Box::new(Refs::new()));
+    match REFS.compare_exchange(std::ptr::null_mut(), boxed, Release, Acquire) {
+        // SAFETY: `boxed` is now published in `REFS` for the lifetime of the process.
+        Ok(_) => unsafe { &*boxed },
+        Err(existing) => {
+            // SAFETY: we lost the race so nobody else has a reference to `boxed`.
+            unsafe { drop(Box::from_raw(boxed)) };
+            // SAFETY: `existing` is non-null and published with Release ordering.
+            unsafe { &*existing }
+        }
+    }
 }
 
 static NOTED: AtomicU64 = AtomicU64::new(0);
@@ -205,14 +264,24 @@ pub(crate) fn observe_span(address: u64, len: u64, buffer: u64) {
     observe(address, len.max(1), if tile { Side::Tile } else { Side::Host });
 }
 
+#[inline]
 fn window_buffer() -> Option<u64> {
-    static B: OnceLock<u64> = OnceLock::new();
-    if let Some(&b) = B.get() {
+    static B: AtomicU64 = AtomicU64::new(0);
+    let b = B.load(Relaxed);
+    if b != 0 {
         return Some(b);
     }
+    init_window_buffer(&B)
+}
+
+#[cold]
+fn init_window_buffer(cell: &AtomicU64) -> Option<u64> {
     let q = crate::record::shared()?;
     let (buf, _, _, _) = victory_vulkan::sparse_window::buffer_info(q.device())?;
-    Some(*B.get_or_init(|| buf))
+    if buf != 0 {
+        cell.store(buf, Relaxed);
+    }
+    Some(buf)
 }
 
 fn observe(address: u64, len: u64, copy: Side) {
@@ -276,8 +345,8 @@ pub(super) fn sweep() {
 }
 
 /// What each page last resolved to: `(tile, frame, tile-map generation)`.
-type Ledger = Mutex<FxHashMap<u64, (bool, u64, u64)>>;
-static LEDGER: OnceLock<Ledger> = OnceLock::new();
+type Ledger = Mutex<Option<FxHashMap<u64, (bool, u64, u64)>>>;
+static LEDGER: Ledger = Mutex::new(None);
 
 /// The pages a check looks at of one span: all of a short one, the ends of a long one.
 fn check_pages(lo: u64, hi: u64) -> Vec<u64> {
@@ -301,7 +370,8 @@ fn check(lo: u64, hi: u64, copy: Side, frame: u64) {
     CHECKED.fetch_add(1, Relaxed);
     let tile = copy == Side::Tile;
     let gen_now = super::generation();
-    let mut ledger = LEDGER.get_or_init(|| Mutex::new(FxHashMap::default())).lock();
+    let mut guard = LEDGER.lock();
+    let ledger = guard.get_or_insert_with(FxHashMap::default);
     if ledger.len() > 1 << 20 {
         ledger.retain(|_, v| v.1 + FLIGHT >= frame);
     }

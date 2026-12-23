@@ -6,7 +6,7 @@
 //! against `(MIRRORS_GEN, IMPORTS.generation(), vram_tiles::generation())` with an odd/in-flight
 //! generation guard so mutations never serve stale or torn answers.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 
@@ -30,10 +30,9 @@ static MIRRORS_REBUILD: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 #[derive(Clone, Copy)]
 struct CacheEntry {
-    valid: bool,
     mirrors_gen: u64,
     imports_gen: u64,
-    tiles_gen: u64,
+    tiles_gen: u64, // u64::MAX = empty sentinel (live generations are always even)
     address: u64,
     size: u64,
     value: (u64, u64, u64),
@@ -41,10 +40,9 @@ struct CacheEntry {
 
 impl CacheEntry {
     const EMPTY: Self = Self {
-        valid: false,
         mirrors_gen: 0,
         imports_gen: 0,
-        tiles_gen: 0,
+        tiles_gen: u64::MAX,
         address: 0,
         size: 0,
         value: (0, 0, 0),
@@ -52,8 +50,8 @@ impl CacheEntry {
 }
 
 thread_local! {
-    static SPAN_CACHE: Cell<[CacheEntry; SLOTS]> = const { Cell::new([CacheEntry::EMPTY; SLOTS]) };
-    static PLACE_CACHE: Cell<[CacheEntry; SLOTS]> = const { Cell::new([CacheEntry::EMPTY; SLOTS]) };
+    static SPAN_CACHE: RefCell<[CacheEntry; SLOTS]> = const { RefCell::new([CacheEntry::EMPTY; SLOTS]) };
+    static PLACE_CACHE: RefCell<[CacheEntry; SLOTS]> = const { RefCell::new([CacheEntry::EMPTY; SLOTS]) };
 }
 
 #[inline]
@@ -132,18 +130,17 @@ pub(super) fn mirrors_lookup(address: u64) -> Option<(u64, u64, u64)> {
 
 #[inline]
 fn cache_get(
-    cache: &'static std::thread::LocalKey<Cell<[CacheEntry; SLOTS]>>,
+    cache: &'static std::thread::LocalKey<RefCell<[CacheEntry; SLOTS]>>,
     gens: (u64, u64, u64),
     address: u64,
     size: u64,
 ) -> Option<(u64, u64, u64)> {
     let idx = slot_of(address);
     cache.with(|c| {
-        let e = c.get()[idx];
-        (e.valid
+        let e = c.borrow()[idx];
+        (e.tiles_gen == gens.2
             && e.mirrors_gen == gens.0
             && e.imports_gen == gens.1
-            && e.tiles_gen == gens.2
             && e.address == address
             && e.size == size)
             .then_some(e.value)
@@ -152,7 +149,7 @@ fn cache_get(
 
 #[inline]
 fn cache_put(
-    cache: &'static std::thread::LocalKey<Cell<[CacheEntry; SLOTS]>>,
+    cache: &'static std::thread::LocalKey<RefCell<[CacheEntry; SLOTS]>>,
     gens: (u64, u64, u64),
     address: u64,
     size: u64,
@@ -160,9 +157,7 @@ fn cache_put(
 ) {
     let idx = slot_of(address);
     cache.with(|c| {
-        let mut entries = c.get();
-        entries[idx] = CacheEntry {
-            valid: true,
+        c.borrow_mut()[idx] = CacheEntry {
             mirrors_gen: gens.0,
             imports_gen: gens.1,
             tiles_gen: gens.2,
@@ -170,7 +165,6 @@ fn cache_put(
             size,
             value,
         };
-        c.set(entries);
     });
 }
 

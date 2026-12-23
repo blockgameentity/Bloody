@@ -11,35 +11,52 @@
 //! while the map's generation is the one it was found at. Not kept: a run no mirror may cut (any mirror overlapping
 //! it was left out of the walk), a walk that stopped at its segment cap, a tile map in flux.
 
-use std::cell::Cell;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use rangemap::RangeMap;
+
+const MIRROR_TAG: u64 = 1 << 63;
+const NO_TILES_TAG: u64 = 1 << 62;
 
 #[derive(Clone, Copy)]
 struct Run {
     mirrors_gen: u64,
     imports_gen: u64,
-    /// Whether the answer used the tile map, and its generation then.
-    with_tiles: bool,
-    tiles_gen: u64,
-    /// A mirror's range (any address in it answers with the mirror's end) rather than an import run.
-    mirror: bool,
+    /// `MIRROR_TAG` = mirror range, `NO_TILES_TAG` = host run without tile map, else even `tiles_gen`.
+    tiles_tag: u64,
     lo: u64,
-    hi: u64,
+    hi: u64, // 0 = empty sentinel
 }
 
-const RUNS: usize = 4;
+impl Run {
+    const EMPTY: Self = Self { mirrors_gen: 0, imports_gen: 0, tiles_tag: NO_TILES_TAG, lo: 0, hi: 0 };
+}
+
+const RUNS: usize = 8;
 
 thread_local! {
-    static LAST: Cell<([Option<Run>; RUNS], usize)> = const { Cell::new(([None; RUNS], 0)) };
+    static LAST: RefCell<([Run; RUNS], usize)> = const { RefCell::new(([Run::EMPTY; RUNS], 0)) };
 }
 
+#[cold]
+fn init_enabled(cell: &AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_ROOM_CACHE").is_some_and(|v| v == "0");
+    cell.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+#[inline]
 fn enabled() -> bool {
     if let Some(on) = victory_core::ab::live::get(victory_core::ab::live::Live::RoomCache) {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_ROOM_CACHE").is_some_and(|v| v == "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_enabled(&ON),
+    }
 }
 
 /// What decides whether a cached run answers a call: the tables' write generations, whether the tile map counts for
@@ -47,6 +64,7 @@ fn enabled() -> bool {
 struct Keys {
     with_tiles: bool,
     tiles_gen: u64,
+    tiles_tag: u64,
     mirrors_gen: u64,
     imports_gen: u64,
     /// The tile map is not being published (always true when it does not count).
@@ -54,22 +72,49 @@ struct Keys {
 }
 
 impl Keys {
+    #[inline]
     fn now(tiles: Option<&std::sync::Arc<victory_devmem::vram_tiles::TileMap>>, address: u64, dev_addr: u64) -> Keys {
         let with_tiles = tiles.is_some_and(|map| crate::phys::vram_tiles::written::allowed() || map.device_address(address) == Some(dev_addr));
         let tiles_gen = if with_tiles { crate::phys::vram_tiles::generation() } else { 0 };
+        let tiles_tag = if with_tiles { tiles_gen } else { NO_TILES_TAG };
         let (mirrors_gen, imports_gen) = super::tables_generation();
-        Keys { with_tiles, tiles_gen, mirrors_gen, imports_gen, current: tiles_gen & 1 == 0 }
+        Keys { with_tiles, tiles_gen, tiles_tag, mirrors_gen, imports_gen, current: tiles_gen & 1 == 0 }
     }
 
-    /// The end of the cached run that holds `address` under these keys.
+    #[inline]
+    fn now_fast(address: u64, dev_addr: u64) -> Keys {
+        if !crate::phys::vram_tiles::enabled() {
+            let (mirrors_gen, imports_gen) = super::tables_generation();
+            return Keys { with_tiles: false, tiles_gen: 0, tiles_tag: NO_TILES_TAG, mirrors_gen, imports_gen, current: true };
+        }
+        if !crate::phys::vram_tiles::written::allowed() && !crate::phys::vram_tiles::is_window_bda(dev_addr) {
+            let (mirrors_gen, imports_gen) = super::tables_generation();
+            return Keys { with_tiles: false, tiles_gen: 0, tiles_tag: NO_TILES_TAG, mirrors_gen, imports_gen, current: true };
+        }
+        let tiles = crate::phys::vram_tiles::snapshot();
+        Self::now(tiles.as_deref(), address, dev_addr)
+    }
+
+    /// The end of the cached run that holds `address` under these keys (transposes hit one step forward).
+    #[inline]
     fn find(&self, address: u64) -> Option<u64> {
         LAST.with(|l| {
-            l.get()
-                .0
-                .iter()
-                .flatten()
-                .find(|r| r.lo <= address && address < r.hi && r.mirrors_gen == self.mirrors_gen && (r.mirror || (r.imports_gen == self.imports_gen && r.with_tiles == self.with_tiles && r.tiles_gen == self.tiles_gen)))
-                .map(|r| r.hi)
+            let mut guard = l.borrow_mut();
+            let runs = &mut guard.0;
+            for i in 0..RUNS {
+                let r = runs[i];
+                if r.lo <= address
+                    && address < r.hi
+                    && r.mirrors_gen == self.mirrors_gen
+                    && (r.tiles_tag == MIRROR_TAG || (r.imports_gen == self.imports_gen && r.tiles_tag == self.tiles_tag))
+                {
+                    if i > 0 {
+                        runs.swap(i, i - 1);
+                    }
+                    return Some(r.hi);
+                }
+            }
+            None
         })
     }
 }
@@ -81,8 +126,7 @@ pub(super) fn cached_end(address: u64, dev_addr: u64) -> Option<u64> {
     if !enabled() {
         return None;
     }
-    let tiles = crate::phys::vram_tiles::snapshot();
-    let k = Keys::now(tiles.as_deref(), address, dev_addr);
+    let k = Keys::now_fast(address, dev_addr);
     if k.current { k.find(address) } else { None }
 }
 
@@ -90,25 +134,25 @@ pub(super) fn device_room_for(address: u64, dev_addr: u64) -> Option<u64> {
     if !enabled() {
         return super::device_room_for_tables(address, dev_addr);
     }
-    // Which answer the tables would give: the tile map counts only where it names this very backing.
-    let tiles = crate::phys::vram_tiles::snapshot();
-    let k = Keys::now(tiles.as_deref(), address, dev_addr);
-    let (with_tiles, tiles_gen, mirrors_gen, imports_gen, current) = (k.with_tiles, k.tiles_gen, k.mirrors_gen, k.imports_gen, k.current);
-    if current && let Some(end) = k.find(address) {
+    let k = Keys::now_fast(address, dev_addr);
+    if k.current && let Some(end) = k.find(address) {
         return Some(end - address);
     }
+    let (with_tiles, tiles_gen, tiles_tag, mirrors_gen, imports_gen, current) =
+        (k.with_tiles, k.tiles_gen, k.tiles_tag, k.mirrors_gen, k.imports_gen, k.current);
+    let tiles = if with_tiles { crate::phys::vram_tiles::snapshot() } else { None };
     let mut run = None;
     let room = {
         let mirrors = super::MIRRORS.read();
         if let Some((range, _)) = mirrors.get_key_value(&address) {
-            run = Some(Run { mirrors_gen, imports_gen, with_tiles: false, tiles_gen: 0, mirror: true, lo: range.start, hi: range.end });
+            run = Some(Run { mirrors_gen, imports_gen, tiles_tag: MIRROR_TAG, lo: range.start, hi: range.end });
             Some(range.end - address)
         } else {
             let imports = super::IMPORTS.read();
             let tiles_ref = if with_tiles { tiles.as_deref().map(|map| map.as_ref()) } else { None };
             let (room, capped) = super::room::contiguous_capped(address, &imports, tiles_ref);
             if let Some(r) = room.filter(|&r| r != 0 && !capped && !overlaps_any(&mirrors, address, address.saturating_add(r))) {
-                run = Some(Run { mirrors_gen, imports_gen, with_tiles, tiles_gen, mirror: false, lo: address, hi: address + r });
+                run = Some(Run { mirrors_gen, imports_gen, tiles_tag, lo: address, hi: address + r });
             }
             room
         }
@@ -120,9 +164,10 @@ pub(super) fn device_room_for(address: u64, dev_addr: u64) -> Option<u64> {
         && (!with_tiles || crate::phys::vram_tiles::generation() == tiles_gen)
     {
         LAST.with(|l| {
-            let (mut runs, next) = l.get();
-            runs[next] = Some(run);
-            l.set((runs, (next + 1) % RUNS));
+            let mut guard = l.borrow_mut();
+            let (runs, next) = &mut *guard;
+            runs[*next] = run;
+            *next = (*next + 1) % RUNS;
         });
     }
     room

@@ -19,16 +19,28 @@
 //! lost to this path.
 
 use std::cell::RefCell;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 
 /// Largest read answered through the scratch buffer; a bigger one maps (a chunk window is not a tile).
 const SCRATCH_MAX: u64 = 16 << 20;
 
+#[cold]
+fn init_enabled(cell: &AtomicU8) -> bool {
+    let on = cfg!(target_os = "linux")
+        && !matches!(std::env::var("VICTORY_BACKING_IO").ok().as_deref(), Some("0" | "off"));
+    cell.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 /// Whether `pread` / `pwrite` replace the mappings (`VICTORY_BACKING_IO`, default on, `0`/`off` = mappings).
+#[inline]
 pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| cfg!(target_os = "linux") && !matches!(std::env::var("VICTORY_BACKING_IO").ok().as_deref(), Some("0" | "off")))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_enabled(&ON),
+    }
 }
 
 static READS: AtomicU64 = AtomicU64::new(0);

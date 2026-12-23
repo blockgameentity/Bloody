@@ -26,9 +26,10 @@ pub(super) fn contiguous_capped(
     for _ in 0..256 {
         steps += 1;
         if let Some(map) = tiles
-            && let Some(tile_room) = map.device_room(at)
-            && let Some(tile_dev) = map.device_address(at)
+            && let Some((lo, end, base_dev)) = map.device_span(at, 1)
         {
+            let tile_room = end - at;
+            let tile_dev = base_dev.wrapping_add(at - lo);
             if tile_room == 0 {
                 break;
             }
@@ -40,7 +41,7 @@ pub(super) fn contiguous_capped(
             seen_any = true;
             dev_at = Some(tile_dev.wrapping_add(tile_room));
             prev_buf = None;
-            at = at.saturating_add(tile_room);
+            at = end;
             continue;
         }
         if let Some((next, &(b, d, _))) = all.get_key_value(&at) {
@@ -72,14 +73,26 @@ pub(super) fn contiguous_capped(
     (seen_any.then(|| at - address), steps == 256)
 }
 
+#[cold]
+fn init_room_join_buffers(cell: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_ROOM_JOIN").is_some_and(|v| v == "0");
+    cell.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
+}
+
 /// `VICTORY_ROOM_JOIN=0`: only windows of one buffer join (the old rule). Default: windows of
 /// *different* buffers whose device addresses continue join too. The guard table merges device
 /// ranges whatever buffer they name (`sanitize::ImportTable`) and the device address space is
 /// flat, so such a seam is no seam: under `VICTORY_SPARSE_WINDOW` every window is `K + va - origin`
 /// and consecutive title ranges are device-contiguous across chunk buffers too.
+#[inline]
 fn room_join_buffers() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("VICTORY_ROOM_JOIN").is_some_and(|v| v == "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_room_join_buffers(&ON),
+    }
 }
 
 #[cfg(test)]

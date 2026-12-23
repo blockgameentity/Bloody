@@ -7,8 +7,7 @@
 //! 83 % of a core). The books know where the next run starts, so a hole is crossed in one ask
 //! (`VICTORY_VRAM_HOLE_SKIP=0` = the old granule steps).
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 
 use victory_devmem::GRANULE;
 
@@ -21,10 +20,22 @@ static JUMPED_GRANULES: AtomicU64 = AtomicU64::new(0);
 /// Granule steps taken one by one: no hook, or the switch is off.
 static STEPS: AtomicU64 = AtomicU64::new(0);
 
+#[cold]
+fn init_enabled(cell: &AtomicU8) -> bool {
+    let on = std::env::var("VICTORY_VRAM_HOLE_SKIP").map_or(true, |v| v.trim() != "0");
+    cell.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 /// Whether holes are crossed in one jump (default on; `VICTORY_VRAM_HOLE_SKIP=0` = old).
+#[inline]
 fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VRAM_HOLE_SKIP").map_or(true, |v| v.trim() != "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_enabled(&ON),
+    }
 }
 
 /// The granule the walk resumes at when `at` is not a promotable run.

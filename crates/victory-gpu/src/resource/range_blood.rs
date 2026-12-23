@@ -6,12 +6,15 @@
 //! are lock-free via `ArcSwap`; rebuilds run under `parking_lot::Mutex` only when
 //! `IMPORTS` or `MIRRORS` changes.
 
-use std::sync::{Arc, LazyLock, OnceLock};
-use std::sync::atomic::Ordering;
+use std::cell::{OnceCell, RefCell};
+use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
-use victory_blood::range_scan::{EytzRanges, RANGE_MISS};
+use victory_blood::range_scan::EytzRanges;
+#[cfg(test)]
+use victory_blood::range_scan::RANGE_MISS;
 
 struct Snapshot {
     mirrors_gen: u64,
@@ -21,7 +24,7 @@ struct Snapshot {
 
 struct SpanSnapshot {
     snap_gen: u64,
-    eytz: EytzRanges,
+    spans: Box<[(u64, u64)]>, // sorted disjoint (lo, hi)
 }
 
 type GenFn = fn() -> u64;
@@ -34,6 +37,82 @@ struct ReadableProviders {
     holes_snap: SnapFn,
 }
 
+const READABLE_SLOTS: usize = 16;
+const KIND_EMPTY: u8 = 0;
+const KIND_READABLE: u8 = 1;
+const KIND_UNREADABLE: u8 = 2;
+const KIND_UNKNOWN: u8 = 3;
+
+#[derive(Clone, Copy)]
+struct ReadableEntry {
+    maps_gen: u64,
+    holes_gen: u64,
+    lo: u64,
+    hi: u64,
+    kind: u8,
+}
+
+impl ReadableEntry {
+    const EMPTY: Self = Self { maps_gen: 0, holes_gen: 0, lo: 0, hi: 0, kind: KIND_EMPTY };
+}
+
+struct ReadableCache {
+    entries: [ReadableEntry; READABLE_SLOTS],
+    next: usize,
+}
+
+impl ReadableCache {
+    #[cold]
+    fn new() -> Box<RefCell<Self>> {
+        Box::new(RefCell::new(Self { entries: [ReadableEntry::EMPTY; READABLE_SLOTS], next: 0 }))
+    }
+
+    #[inline]
+    fn get(&mut self, maps_gen: u64, holes_gen: u64, address: u64) -> Option<crate::maps::Probe> {
+        for i in 0..READABLE_SLOTS {
+            let e = self.entries[i];
+            if e.kind != KIND_EMPTY
+                && e.maps_gen == maps_gen
+                && e.holes_gen == holes_gen
+                && e.lo <= address
+                && address < e.hi
+            {
+                if i > 0 {
+                    self.entries.swap(i, i - 1);
+                }
+                return Some(match e.kind {
+                    KIND_READABLE => crate::maps::Probe::Readable(e.hi),
+                    KIND_UNREADABLE => crate::maps::Probe::Unreadable,
+                    _ => crate::maps::Probe::Unknown,
+                });
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, entry: ReadableEntry) {
+        if entry.lo >= entry.hi {
+            return;
+        }
+        if let Some(slot) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.kind == KIND_EMPTY || (e.lo == entry.lo && e.hi == entry.hi))
+        {
+            *slot = entry;
+            return;
+        }
+        let at = self.next;
+        self.entries[at] = entry;
+        self.next = (at + 1) & (READABLE_SLOTS - 1);
+    }
+}
+
+thread_local! {
+    static READABLE_CACHE: OnceCell<Box<RefCell<ReadableCache>>> = const { OnceCell::new() };
+}
+
 static SNAP: LazyLock<ArcSwap<Snapshot>> = LazyLock::new(|| {
     ArcSwap::from_pointee(Snapshot {
         mirrors_gen: u64::MAX,
@@ -43,18 +122,29 @@ static SNAP: LazyLock<ArcSwap<Snapshot>> = LazyLock::new(|| {
 });
 static REBUILD: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
-static READABLE_PROVIDERS: OnceLock<ReadableProviders> = OnceLock::new();
+static READABLE_PROVIDERS: AtomicPtr<ReadableProviders> = AtomicPtr::new(std::ptr::null_mut());
 static READABLE_SNAP: LazyLock<ArcSwap<SpanSnapshot>> = LazyLock::new(|| {
-    ArcSwap::from_pointee(SpanSnapshot { snap_gen: u64::MAX, eytz: EytzRanges::default() })
+    ArcSwap::from_pointee(SpanSnapshot { snap_gen: u64::MAX, spans: Box::new([]) })
 });
 static READABLE_REBUILD: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 static HOLES_SNAP: LazyLock<ArcSwap<SpanSnapshot>> = LazyLock::new(|| {
-    ArcSwap::from_pointee(SpanSnapshot { snap_gen: u64::MAX, eytz: EytzRanges::default() })
+    ArcSwap::from_pointee(SpanSnapshot { snap_gen: u64::MAX, spans: Box::new([]) })
 });
 static HOLES_REBUILD: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 #[cfg(test)]
 static TEST_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[inline]
+fn readable_providers() -> Option<&'static ReadableProviders> {
+    let ptr = READABLE_PROVIDERS.load(Ordering::Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        // SAFETY: `READABLE_PROVIDERS` is only ever set once via `compare_exchange` to a leaked `Box`.
+        Some(unsafe { &*ptr })
+    }
+}
 
 /// Registers snapshot providers for title-memory readable arenas and unreadable holes
 /// (used by `maps::readable_end` under `VICTORY_BLOOD_RANGE_SCAN=1`).
@@ -64,7 +154,14 @@ pub fn set_readable_snapshot_providers(
     holes_snap_gen: GenFn,
     holes_snap: SnapFn,
 ) {
-    let _ = READABLE_PROVIDERS.set(ReadableProviders { maps_snap_gen, maps_snap, holes_snap_gen, holes_snap });
+    let boxed = Box::into_raw(Box::new(ReadableProviders { maps_snap_gen, maps_snap, holes_snap_gen, holes_snap }));
+    if READABLE_PROVIDERS
+        .compare_exchange(std::ptr::null_mut(), boxed, Ordering::Release, Ordering::Acquire)
+        .is_err()
+    {
+        // SAFETY: first registration wins; we own the rejected allocation.
+        unsafe { drop(Box::from_raw(boxed)) };
+    }
 }
 
 /// Whether the Blood Eytzinger range-scan path is enabled (default on; `VICTORY_BLOOD_RANGE_SCAN=0` disables).
@@ -82,12 +179,15 @@ pub(crate) fn enabled() -> bool {
     match ON.load(Ordering::Relaxed) {
         1 => false,
         2 => true,
-        _ => {
-            let on = std::env::var_os("VICTORY_BLOOD_RANGE_SCAN").is_none_or(|v| v != "0");
-            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-            on
-        }
+        _ => init_enabled(&ON),
     }
+}
+
+#[cold]
+fn init_enabled(on_cell: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_BLOOD_RANGE_SCAN").is_none_or(|v| v != "0");
+    on_cell.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
 }
 
 #[cfg(test)]
@@ -152,11 +252,11 @@ fn with_span_snap<R>(
     lock: &Mutex<()>,
     snap_gen_fn: GenFn,
     snap_fn: SnapFn,
+    known_gen: u64,
     f: impl FnOnce(&SpanSnapshot) -> R,
 ) -> R {
-    let g = snap_gen_fn();
     let guard = slot.load();
-    if guard.snap_gen == g {
+    if guard.snap_gen == known_gen {
         return f(&guard);
     }
     drop(guard);
@@ -178,21 +278,47 @@ fn rebuild_span_snap(
         return snap;
     }
     let (built_snap_gen, spans) = snap_fn();
-    let built = Arc::new(SpanSnapshot { snap_gen: built_snap_gen, eytz: EytzRanges::from_spans(spans) });
+    let built = Arc::new(SpanSnapshot { snap_gen: built_snap_gen, spans: spans.into_boxed_slice() });
     if snap_gen_fn() == built_snap_gen {
         slot.store(Arc::clone(&built));
     }
     built
 }
 
-/// Lock-free title-memory `readable_end` probe via Blood single-query Eytzinger kernels.
+/// Computes the widest enclosing `(lo, hi, kind)` for `address` against sorted disjoint `maps` and `holes`.
+#[inline]
+fn compute_readable_span(maps: &[(u64, u64)], holes: &[(u64, u64)], address: u64) -> (u64, u64, u8) {
+    let m_idx = maps.partition_point(|&(_, hi)| hi <= address);
+    let Some(&(map_lo, map_hi)) = maps.get(m_idx) else {
+        let lo = m_idx.checked_sub(1).map_or(0, |i| maps[i].1);
+        return (lo, u64::MAX, KIND_UNKNOWN);
+    };
+    if address < map_lo {
+        let lo = m_idx.checked_sub(1).map_or(0, |i| maps[i].1);
+        return (lo, map_lo, KIND_UNKNOWN);
+    }
+    if holes.is_empty() {
+        return (map_lo, map_hi, KIND_READABLE);
+    }
+    let h_idx = holes.partition_point(|&(_, he)| he <= address);
+    if let Some(&(hs, he)) = holes.get(h_idx)
+        && hs <= address
+    {
+        return (hs.max(map_lo), he.min(map_hi), KIND_UNREADABLE);
+    }
+    let lo = h_idx.checked_sub(1).map_or(map_lo, |i| holes[i].1.max(map_lo));
+    let hi = holes.get(h_idx).map_or(map_hi, |&(hs, _)| hs.min(map_hi));
+    (lo, hi, KIND_READABLE)
+}
+
+/// Lock-free title-memory `readable_end` probe via cached spans backed by snapshot providers.
 /// Returns `None` when disabled or snapshot providers are not registered (caller uses Rust probe).
 #[inline]
 pub(crate) fn probe_readable(address: u64) -> Option<crate::maps::Probe> {
     if !enabled() {
         return None;
     }
-    let prov = READABLE_PROVIDERS.get()?;
+    let prov = readable_providers()?;
     Some(probe_readable_with(address, prov))
 }
 
@@ -202,47 +328,88 @@ pub(crate) fn readable_gens() -> Option<(u64, u64)> {
     if !enabled() {
         return None;
     }
-    let prov = READABLE_PROVIDERS.get()?;
+    let prov = readable_providers()?;
     Some(((prov.maps_snap_gen)(), (prov.holes_snap_gen)()))
 }
 
 #[inline]
 fn probe_readable_with(address: u64, prov: &ReadableProviders) -> crate::maps::Probe {
-    let Some(end) = with_span_snap(&READABLE_SNAP, &READABLE_REBUILD, prov.maps_snap_gen, prov.maps_snap, |maps| {
-        maps.eytz.readable_one(address)
-    }) else {
-        return crate::maps::Probe::Unknown;
-    };
-    with_span_snap(&HOLES_SNAP, &HOLES_REBUILD, prov.holes_snap_gen, prov.holes_snap, |holes| {
-        if holes.eytz.is_empty() {
-            return crate::maps::Probe::Readable(end);
-        }
-        let capped = holes.eytz.cap_one(address, end);
-        if capped <= address {
-            crate::maps::Probe::Unreadable
-        } else {
-            crate::maps::Probe::Readable(capped)
-        }
-    })
+    let mg = (prov.maps_snap_gen)();
+    let hg = (prov.holes_snap_gen)();
+    let cached = READABLE_CACHE.with(|c| {
+        c.get().and_then(|cell| cell.borrow_mut().get(mg, hg, address))
+    });
+    if let Some(p) = cached {
+        return p;
+    }
+    let (lo, hi, kind, snap_mg, snap_hg) = with_span_snap(
+        &READABLE_SNAP,
+        &READABLE_REBUILD,
+        prov.maps_snap_gen,
+        prov.maps_snap,
+        mg,
+        |maps| {
+            with_span_snap(
+                &HOLES_SNAP,
+                &HOLES_REBUILD,
+                prov.holes_snap_gen,
+                prov.holes_snap,
+                hg,
+                |holes| {
+                    let (lo, hi, kind) = compute_readable_span(&maps.spans, &holes.spans, address);
+                    (lo, hi, kind, maps.snap_gen, holes.snap_gen)
+                },
+            )
+        },
+    );
+    if snap_mg == mg && snap_hg == hg && (prov.maps_snap_gen)() == mg && (prov.holes_snap_gen)() == hg {
+        READABLE_CACHE.with(|c| {
+            c.get_or_init(ReadableCache::new)
+                .borrow_mut()
+                .insert(ReadableEntry { maps_gen: mg, holes_gen: hg, lo, hi, kind });
+        });
+    }
+    match kind {
+        KIND_READABLE => crate::maps::Probe::Readable(hi),
+        KIND_UNREADABLE => crate::maps::Probe::Unreadable,
+        _ => crate::maps::Probe::Unknown,
+    }
 }
 
-/// Lock-free single-address lookup against the flat Eytzinger import snapshot.
+pub(super) struct HostImportSpan {
+    pub start: u64,
+    pub end: u64,
+    pub device: u64,
+    pub mirrors_gen: u64,
+    pub imports_gen: u64,
+}
+
+/// Lock-free single-address lookup against the flat Eytzinger import snapshot, returning the
+/// full non-mirror import span and validated generations so callers can populate `ROOT_LAST`.
 #[inline]
-pub(super) fn lookup_host(address: u64) -> Option<u64> {
+pub(super) fn lookup_host_span(address: u64) -> Option<HostImportSpan> {
     if !enabled() {
         return None;
     }
     let (mg, ig) = current_gens();
     let guard = SNAP.load();
-    let (snap_mg, snap_ig, dev) = if guard.mirrors_gen == mg && guard.imports_gen == ig {
-        (guard.mirrors_gen, guard.imports_gen, guard.eytz.lookup_one(address)?)
+    let (snap_mg, snap_ig, dev, lo, hi) = if guard.mirrors_gen == mg && guard.imports_gen == ig {
+        let dev = guard.eytz.lookup_one(address)?;
+        let (lo, hi) = guard.eytz.span_one(address)?;
+        (guard.mirrors_gen, guard.imports_gen, dev, lo, hi)
     } else {
         drop(guard);
         let snap = rebuild_snapshot();
-        (snap.mirrors_gen, snap.imports_gen, snap.eytz.lookup_one(address)?)
+        let dev = snap.eytz.lookup_one(address)?;
+        let (lo, hi) = snap.eytz.span_one(address)?;
+        (snap.mirrors_gen, snap.imports_gen, dev, lo, hi)
     };
     let (mg2, ig2) = current_gens();
-    (snap_mg == mg2 && snap_ig == ig2).then_some(dev)
+    if snap_mg != mg2 || snap_ig != ig2 || !(lo <= address && address < hi) {
+        return None;
+    }
+    let base_dev = dev.checked_sub(address - lo)?;
+    Some(HostImportSpan { start: lo, end: hi, device: base_dev, mirrors_gen: snap_mg, imports_gen: snap_ig })
 }
 
 /// Batch lookup via Blood's zero-`setjmp` 4-way interleaved branchless Eytzinger kernel.
@@ -481,5 +648,75 @@ mod tests {
             rust_ns / blood_ns,
             maps_eytz.allocated_bytes() + holes_eytz.allocated_bytes(),
         );
+    }
+
+    #[test]
+    fn readable_cache_and_span_match_rust_and_invalidate_on_gen_bump() {
+        let maps: &[(u64, u64)] = &[
+            (0x1000_0000, 0x1003_0000),
+            (0x1005_0000, 0x1008_0000),
+            (0x2000_0000, 0x2010_0000),
+        ];
+        let holes: &[(u64, u64)] = &[
+            (0x1001_4000, 0x1001_8000),
+            (0x1006_0000, 0x1008_0000),
+            (0x2000_0000, 0x2000_2000),
+        ];
+        let rust_probe = |at: u64| -> crate::maps::Probe {
+            let Some(&(_, hi)) = maps.iter().find(|&&(s, e)| at >= s && at < e) else {
+                return crate::maps::Probe::Unknown;
+            };
+            let mut end = hi;
+            if let Some(&(hs, _)) = holes.iter().find(|&&(_s, e)| e > at) {
+                if hs <= at {
+                    return crate::maps::Probe::Unreadable;
+                }
+                end = end.min(hs);
+            }
+            crate::maps::Probe::Readable(end)
+        };
+        let probes = [
+            0u64,
+            0x0fff_ffff,
+            0x1000_0000,
+            0x1001_3fff,
+            0x1001_4000,
+            0x1001_7fff,
+            0x1001_8000,
+            0x1002_ffff,
+            0x1003_0000,
+            0x1004_ffff,
+            0x1005_0000,
+            0x1005_ffff,
+            0x1006_0000,
+            0x1007_ffff,
+            0x1008_0000,
+            0x1fff_ffff,
+            0x2000_0000,
+            0x2000_1fff,
+            0x2000_2000,
+            0x200f_ffff,
+            0x2010_0000,
+        ];
+        let cache = ReadableCache::new();
+        let mut cache = cache.borrow_mut();
+        for &a in &probes {
+            let (lo, hi, kind) = compute_readable_span(maps, holes, a);
+            let p = match kind {
+                KIND_READABLE => crate::maps::Probe::Readable(hi),
+                KIND_UNREADABLE => crate::maps::Probe::Unreadable,
+                _ => crate::maps::Probe::Unknown,
+            };
+            assert_eq!(p, rust_probe(a), "span mismatch at {a:#x}");
+            cache.insert(ReadableEntry { maps_gen: 1, holes_gen: 2, lo, hi, kind });
+            assert_eq!(cache.get(1, 2, a), Some(p), "cache hit mismatch at {a:#x}");
+            assert_eq!(cache.get(2, 2, a), None, "maps_gen bump must invalidate");
+            assert_eq!(cache.get(1, 3, a), None, "holes_gen bump must invalidate");
+        }
+        // Adjacent probe inside the same arena/gap hits the cached span in either direction.
+        assert_eq!(cache.get(1, 2, 0x1000_0100), Some(crate::maps::Probe::Readable(0x1001_4000)));
+        assert_eq!(cache.get(1, 2, 0x1001_9000), Some(crate::maps::Probe::Readable(0x1003_0000)));
+        assert_eq!(cache.get(1, 2, 0x1001_5000), Some(crate::maps::Probe::Unreadable));
+        assert_eq!(cache.get(1, 2, 0x1004_0000), Some(crate::maps::Probe::Unknown));
     }
 }
