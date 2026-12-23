@@ -50,8 +50,16 @@ pub(super) fn enabled() -> bool {
     if let Some(on) = TEST_ON.with(std::cell::Cell::get) {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_TRANSIENT").is_none_or(|v| v != "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_TABLE_TRANSIENT").is_none_or(|v| v != "0");
+            ON.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
 }
 
 fn fields(out: &mut Vec<(String, u64)>) {
@@ -60,9 +68,14 @@ fn fields(out: &mut Vec<(String, u64)>) {
     }
 }
 
+#[inline]
 fn register() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| crate::counters::register_provider(fields));
+    static REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !REGISTERED.load(Relaxed) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| crate::counters::register_provider(fields));
+        REGISTERED.store(true, Relaxed);
+    }
 }
 
 /// The heap index of `at`, when it lies in the published heap and below the map's reach.

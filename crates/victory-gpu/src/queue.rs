@@ -149,6 +149,7 @@ extern "win64" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    crate::resource::flush_aliases();
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
     let queue_kind = if this.is_null() { 0 } else { queue(this).kind };
     // No host D3D12 on this target: the Vulkan recording of the lists *is*
@@ -547,6 +548,7 @@ extern "win64" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
+    crate::resource::flush_aliases();
     let _called = crate::timeline::span("the title's queue Signal");
     crate::fence::note_signalled(fence, value);
     // The fence is told after the work the queue was given before it: at once
@@ -938,7 +940,7 @@ extern "win64" fn copy_page_mappings(
     // submission returned). No lock of ours is held here.
     let mut ok = true;
     let many = crate::resource::many_page_mapper();
-    let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
+    let mut gathered: smallvec::SmallVec<[(u64, u64, u64); 8]> = smallvec::SmallVec::new();
     let mut map = |to: u64, from: u64, len: u64| match many {
         Some(_) => {
             gathered.push((to, from, len));

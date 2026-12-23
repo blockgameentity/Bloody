@@ -23,9 +23,18 @@ static PAGE_GEN: [AtomicU64; PAGE_BUCKETS] = [const { AtomicU64::new(0) }; PAGE_
 static CHUNK_GEN: [AtomicU64; CHUNK_BUCKETS] = [const { AtomicU64::new(0) }; CHUNK_BUCKETS];
 static ALL_GEN: AtomicU64 = AtomicU64::new(1);
 
+#[inline]
 fn fine() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_WRITE_FINE").is_some_and(|v| v == "1"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_TABLE_WRITE_FINE").is_some_and(|v| v == "1");
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 /// Descriptors at `start..end` were written; `0..u64::MAX` is everything.

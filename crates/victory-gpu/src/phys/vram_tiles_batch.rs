@@ -26,10 +26,53 @@ use super::evict::ensure_budget_for;
 /// Maximum tiles uploaded in one GPU command buffer submit (`128 * 64 KiB = 8 MiB`).
 const BATCH_TILES: usize = 128;
 
+/// Maximum consecutive same-backing runs coalesced into one `promote_batch`.
+const MAX_COALESCED_RUNS: usize = 32;
+
+struct BatchRun {
+    run: super::super::PhysRun,
+    start_va: u64,
+    end_va: u64,
+}
+
+/// Returns how many additional granules from `(backing, fd, off_start, avail_bytes)` may join
+/// the current batch (0 when incompatible, overlapping an earlier run's backing range, or full).
+fn coalesce_budget(
+    existing: &[(u64, i32, u64, u64)],
+    backing: u64,
+    fd: i32,
+    off_start: u64,
+    avail_bytes: u64,
+    tiles_so_far: usize,
+) -> usize {
+    if tiles_so_far >= BATCH_TILES || avail_bytes < GRANULE || off_start % GRANULE != 0 {
+        return 0;
+    }
+    let Some(&(b0, fd0, _, _)) = existing.first() else {
+        return ((avail_bytes / GRANULE) as usize).min(BATCH_TILES - tiles_so_far);
+    };
+    if backing != b0 || fd != fd0 || existing.len() >= MAX_COALESCED_RUNS {
+        return 0;
+    }
+    // Every `PageKey` in a batch must be unique: reject/trim against earlier backing offset ranges.
+    let mut max_bytes = (avail_bytes / GRANULE) * GRANULE;
+    for &(_, _, es, el) in existing {
+        let ee = es.saturating_add(el);
+        if off_start >= es && off_start < ee {
+            return 0;
+        }
+        if es > off_start && es < off_start.saturating_add(max_bytes) {
+            max_bytes = es - off_start;
+        }
+    }
+    ((max_bytes / GRANULE) as usize).min(BATCH_TILES - tiles_so_far)
+}
+
 struct Candidate {
     key: PageKey,
     page_start: u64,
     prot_none: bool,
+    run_idx: usize,
     alias_vas: Vec<u64>,
     fd_ref: Arc<Held>,
 }
@@ -90,8 +133,51 @@ pub(super) fn ensure_span(address: u64, byte_size: u64) {
         if batch_end <= at {
             break;
         }
+        let mut batch_runs = smallvec::SmallVec::<[BatchRun; 4]>::new();
+        let mut seen_ranges = smallvec::SmallVec::<[(u64, i32, u64, u64); 4]>::new();
+        let first_off = run.offset + (at - run.va);
+        let first_len = batch_end - at;
+        seen_ranges.push((run.backing, run.fd, first_off, first_len));
+        let mut total_tiles = (first_len / GRANULE) as usize;
+        batch_runs.push(BatchRun { run, start_va: at, end_va: batch_end });
+        let mut cursor = batch_end;
+        // Coalesce consecutive contiguous-VA runs sharing the same backing and fd (non-overlapping
+        // offsets) so scattered backing runs from one pool memfd share one `protect_batch` (`mprotect`)
+        // and one `REG` lock pair instead of stalling `mmap_lock` per run.
+        if first_off % GRANULE == 0 {
+            let snap = super::PUBLISHED.load();
+            while cursor < end_page && total_tiles < BATCH_TILES && batch_runs.len() < MAX_COALESCED_RUNS {
+                if snap.device_room(cursor).is_some() || !geom.contains_range(cursor, GRANULE) {
+                    break;
+                }
+                let Some(next) = super::super::run_at(cursor) else { break };
+                let next_end = next.va.saturating_add(next.len) & !(GRANULE - 1);
+                if next.fd < 0 || next_end < cursor + GRANULE {
+                    break;
+                }
+                let next_off = next.offset + (cursor - next.va);
+                let avail = end_page.min(next_end) - cursor;
+                let take_tiles = coalesce_budget(
+                    &seen_ranges,
+                    next.backing,
+                    next.fd,
+                    next_off,
+                    avail,
+                    total_tiles,
+                );
+                if take_tiles == 0 {
+                    break;
+                }
+                let take_len = (take_tiles as u64) * GRANULE;
+                seen_ranges.push((next.backing, next.fd, next_off, take_len));
+                total_tiles += take_tiles;
+                let seg_end = cursor + take_len;
+                batch_runs.push(BatchRun { run: next, start_va: cursor, end_va: seg_end });
+                cursor = seg_end;
+            }
+        }
         let batch_clock = std::time::Instant::now();
-        let (promoted_or_skipped, batch_cacheable) = promote_batch(&run, at, batch_end);
+        let (promoted_or_skipped, batch_cacheable) = promote_batch(&batch_runs);
         super::reglock::note_batch(batch_clock.elapsed().as_micros() as u64);
         super::kw::pay_pace();
         if !batch_cacheable {
@@ -127,66 +213,76 @@ fn wait_pending(t: &TileState) {
 }
 
 fn fast_precheck(
-    run: &super::super::PhysRun,
+    batch_runs: &[BatchRun],
     geom: &victory_vulkan::sparse_window::Geometry,
     in_heap: &impl Fn(u64) -> bool,
-    start_va: u64,
-    end_va: u64,
     now: u64,
 ) -> Precheck {
     let mut reg = REG.lock_for(super::remap_fast::Inflight::None);
     super::remap_fast::drain_pending_clear_rejected(&mut reg);
-    let mut va = start_va;
+    let start_va = batch_runs[0].start_va;
     let mut saw_live = false;
-    while va < end_va {
-        let off = run.offset + (va - run.va);
-        if off % GRANULE != 0 || !geom.contains_range(va, GRANULE) {
+    let mut walked = 0u64;
+    let mut all_full = true;
+    for seg in batch_runs {
+        let mut va = seg.start_va;
+        while va < seg.end_va {
+            let off = seg.run.offset + (va - seg.run.va);
+            if off % GRANULE != 0 || !geom.contains_range(va, GRANULE) {
+                all_full = false;
+                break;
+            }
+            let key: PageKey = (seg.run.backing, off / GRANULE);
+            if let Some(e) = reg.get_mut(key) {
+                saw_live = true;
+                e.last_use = now;
+                if e.tile.ready.is_pending() {
+                    return Precheck::Wait(e.tile.clone(), va.saturating_sub(start_va));
+                }
+                if reg.owner(va).is_none()
+                    && geom.contains_range(va, GRANULE)
+                    && !in_heap(va)
+                    && !reg.is_va_excluded(va)
+                    && !super::pin::overlaps_va(va)
+                {
+                    return Precheck::NeedsMake;
+                }
+                va += GRANULE;
+                continue;
+            }
+            if super::pin::overlaps_va(va) {
+                saw_live = true;
+                va += GRANULE;
+                continue;
+            }
+            if super::mixedq::cooling(&reg, key, now)
+                || reg.is_view_rejected(key)
+                || reg.is_va_excluded(va)
+                || in_heap(va)
+                || super::written::keep_on_host(va)
+            {
+                va += GRANULE;
+                continue;
+            }
+            if super::coherent::defer_new(va) {
+                // Temporary, so never a negative-cache entry: `saw_live` keeps the walk uncacheable.
+                saw_live = true;
+                va += GRANULE;
+                continue;
+            }
+            return Precheck::NeedsMake;
+        }
+        walked = va.saturating_sub(start_va);
+        if !all_full {
             break;
         }
-        let key: PageKey = (run.backing, off / GRANULE);
-        if let Some(e) = reg.get_mut(key) {
-            saw_live = true;
-            e.last_use = now;
-            if e.tile.ready.is_pending() {
-                return Precheck::Wait(e.tile.clone(), va.saturating_sub(start_va));
-            }
-            if reg.owner(va).is_none()
-                && geom.contains_range(va, GRANULE)
-                && !in_heap(va)
-                && !reg.is_va_excluded(va)
-                && !super::pin::overlaps_va(va)
-            {
-                return Precheck::NeedsMake;
-            }
-            va += GRANULE;
-            continue;
-        }
-        if super::pin::overlaps_va(va) {
-            saw_live = true;
-            va += GRANULE;
-            continue;
-        }
-        if super::mixedq::cooling(&reg, key, now)
-            || reg.is_view_rejected(key)
-            || reg.is_va_excluded(va)
-            || in_heap(va)
-            || super::written::keep_on_host(va)
-        {
-            va += GRANULE;
-            continue;
-        }
-        if super::coherent::defer_new(va) {
-            // Temporary, so never a negative-cache entry: `saw_live` keeps the walk uncacheable.
-            saw_live = true;
-            va += GRANULE;
-            continue;
-        }
-        return Precheck::NeedsMake;
     }
-    Precheck::Skip(va.saturating_sub(start_va).max(GRANULE), !saw_live && va == end_va)
+    Precheck::Skip(walked.max(GRANULE), !saw_live && all_full)
 }
 
-fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u64, bool) {
+fn promote_batch(batch_runs: &[BatchRun]) -> (u64, bool) {
+    let first = &batch_runs[0].run;
+    let start_va = batch_runs[0].start_va;
     let Some(q) = crate::record::shared() else { return (GRANULE, false) };
     let Some((_, geom, type_bits)) = win_info() else { return (GRANULE, false) };
     let Some(pool) = slab_pool() else { return (GRANULE, false) };
@@ -198,7 +294,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
     let now = crate::frame::current();
     let scan = phase::Span::begin();
     if fast {
-        match fast_precheck(run, &geom, &in_heap, start_va, end_va, now) {
+        match fast_precheck(batch_runs, &geom, &in_heap, now) {
             Precheck::NeedsMake => {}
             Precheck::Wait(t, advanced) => {
                 scan.end(&phase::SCAN_WALL, &phase::SCAN_CPU);
@@ -217,10 +313,11 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
     let mut wait_tile: Option<Arc<TileState>> = None;
     let mut alias_adds: Vec<(PageKey, u64)> = Vec::new();
     let mut written_demotes: Vec<PageKey> = Vec::new();
-    let mut va = start_va;
-    let Ok(fd_ref) = Held::of(run) else { return (GRANULE, false) };
+    let Ok(fd_ref) = Held::of(first) else { return (GRANULE, false) };
     let mut saw_live = false;
     let mut missing_views = false;
+    let mut walked = 0u64;
+    let mut all_full = true;
     // The alias publish is left to the tile-creation publish when candidates follow (`phase`).
     let mut alias_publish_owed = false;
     // The books' views of the pages that are not tiles yet, asked before `REG` (`VICTORY_VRAM_REG_OUT`; the make phase has
@@ -231,124 +328,147 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
     let mut pre_views: Vec<Option<Vec<(u64, u64, u64)>>> = Vec::new();
     if fast && phase::reg_out() {
         let snap = super::PUBLISHED.load();
-        pre_views = (0..(end_va.saturating_sub(start_va) / GRANULE).min(BATCH_TILES as u64 * 2))
-            .map(|i| {
-                let page_va = start_va + i * GRANULE;
-                let off = run.offset + (page_va - run.va);
-                (off % GRANULE == 0 && geom.contains_range(page_va, GRANULE) && !snap.owns_any(page_va, GRANULE))
-                    .then(|| views_of(run.backing, off, GRANULE))
-            })
-            .collect();
+        let cap = BATCH_TILES * 2;
+        for seg in batch_runs {
+            let pages = (seg.end_va.saturating_sub(seg.start_va) / GRANULE) as usize;
+            for i in 0..pages {
+                if pre_views.len() >= cap {
+                    break;
+                }
+                let page_va = seg.start_va + (i as u64) * GRANULE;
+                let off = seg.run.offset + (page_va - seg.run.va);
+                pre_views.push(
+                    (off % GRANULE == 0
+                        && geom.contains_range(page_va, GRANULE)
+                        && !snap.owns_any(page_va, GRANULE))
+                    .then(|| views_of(seg.run.backing, off, GRANULE)),
+                );
+            }
+        }
     }
     {
         let mut reg = REG.lock_counting_for(
             Some(&phase::REG_WAIT_WALL),
             super::remap_fast::Inflight::Range {
                 va_lo: start_va,
-                va_hi: end_va,
-                backing: run.backing,
+                va_hi: batch_runs.last().map_or(start_va, |r| r.end_va),
+                backing: first.backing,
             },
         );
         super::remap_fast::drain_pending_clear_rejected(&mut reg);
         let held = phase::Held::now();
         let pre_fresh = !pre_views.is_empty() && fast::skip_epoch() == epoch_scan;
-        while va < end_va && cands.len() < BATCH_TILES {
-            let off = run.offset + (va - run.va);
-            if off % GRANULE != 0 || !geom.contains_range(va, GRANULE) {
-                break;
-            }
-            let page_start = off;
-            let key: PageKey = (run.backing, page_start / GRANULE);
-            if let Some(e) = reg.get_mut(key) {
-                saw_live = true;
-                e.last_use = now;
-                let existing = e.tile.clone();
-                if existing.ready.is_pending() {
-                    wait_tile = Some(existing);
-                    break;
+        let mut page_idx = 0usize;
+        'runs: for (run_idx, seg) in batch_runs.iter().enumerate() {
+            let mut va = seg.start_va;
+            while va < seg.end_va && cands.len() < BATCH_TILES {
+                let off = seg.run.offset + (va - seg.run.va);
+                if off % GRANULE != 0 || !geom.contains_range(va, GRANULE) {
+                    all_full = false;
+                    walked = va.saturating_sub(start_va);
+                    break 'runs;
                 }
-                if super::written::keep_on_host(va) {
-                    written_demotes.push(key);
-                } else if reg.owner(va).is_none()
-                    && geom.contains_range(va, GRANULE)
-                    && !in_heap(va)
-                    && !reg.is_va_excluded(va)
-                    && !super::pin::overlaps_va(va)
-                    && reg.add_alias(key, va)
-                {
-                    alias_adds.push((key, va));
+                let page_start = off;
+                let key: PageKey = (seg.run.backing, page_start / GRANULE);
+                let idx = page_idx;
+                page_idx += 1;
+                if let Some(e) = reg.get_mut(key) {
+                    saw_live = true;
+                    e.last_use = now;
+                    let existing = e.tile.clone();
+                    if existing.ready.is_pending() {
+                        wait_tile = Some(existing);
+                        all_full = false;
+                        walked = va.saturating_sub(start_va);
+                        break 'runs;
+                    }
+                    if super::written::keep_on_host(va) {
+                        written_demotes.push(key);
+                    } else if reg.owner(va).is_none()
+                        && geom.contains_range(va, GRANULE)
+                        && !in_heap(va)
+                        && !reg.is_va_excluded(va)
+                        && !super::pin::overlaps_va(va)
+                        && reg.add_alias(key, va)
+                    {
+                        alias_adds.push((key, va));
+                    }
+                    va += GRANULE;
+                    continue;
                 }
-                va += GRANULE;
-                continue;
-            }
-            let blocked = if fast {
-                super::mixedq::cooling(&reg, key, now) || reg.is_view_rejected(key)
-            } else {
-                reg.is_host(key)
-            };
-            if super::pin::overlaps_va(va) {
-                missing_views = true;
-                va += GRANULE;
-                continue;
-            }
-            if blocked || reg.is_va_excluded(va) || in_heap(va) || super::written::keep_on_host(va) {
-                va += GRANULE;
-                continue;
-            }
-            if super::coherent::defer_new(va) {
-                missing_views = true;
-                va += GRANULE;
-                continue;
-            }
-            let idx = ((va - start_va) / GRANULE) as usize;
-            let views = match pre_views.get_mut(idx).and_then(Option::take) {
-                Some(v) if pre_fresh => v,
-                _ => views_of(run.backing, page_start, GRANULE),
-            };
-            if views.is_empty() {
-                missing_views = true;
-                va += GRANULE;
-                continue;
-            }
-            let mut alias_vas = Vec::with_capacity(views.len());
-            let mut all_valid = true;
-            let mut prot_none = false;
-            for &(v_va, v_len, v_off) in &views {
-                let va_p = v_va & !(GRANULE - 1);
-                if v_len != GRANULE || v_va != va_p || v_off != page_start
-                    || !geom.contains_range(va_p, GRANULE)
-                    || in_heap(va_p)
-                    || reg.is_va_excluded(va_p)
-                {
-                    all_valid = false;
-                    break;
+                let blocked = if fast {
+                    super::mixedq::cooling(&reg, key, now) || reg.is_view_rejected(key)
+                } else {
+                    reg.is_host(key)
+                };
+                if super::pin::overlaps_va(va) {
+                    missing_views = true;
+                    va += GRANULE;
+                    continue;
                 }
-                if crate::devmem::pool::is_gpu_writable(v_va) {
-                    prot_none = true;
+                if blocked || reg.is_va_excluded(va) || in_heap(va) || super::written::keep_on_host(va) {
+                    va += GRANULE;
+                    continue;
                 }
-                alias_vas.push(va_p);
-            }
-            if !all_valid || !alias_vas.contains(&va) {
-                reg.mark_view_rejected(key);
+                if super::coherent::defer_new(va) {
+                    missing_views = true;
+                    va += GRANULE;
+                    continue;
+                }
+                let views = match pre_views.get_mut(idx).and_then(Option::take) {
+                    Some(v) if pre_fresh => v,
+                    _ => views_of(seg.run.backing, page_start, GRANULE),
+                };
+                if views.is_empty() {
+                    missing_views = true;
+                    va += GRANULE;
+                    continue;
+                }
+                let mut alias_vas = Vec::with_capacity(views.len());
+                let mut all_valid = true;
+                let mut prot_none = false;
+                for &(v_va, v_len, v_off) in &views {
+                    let va_p = v_va & !(GRANULE - 1);
+                    if v_len != GRANULE || v_va != va_p || v_off != page_start
+                        || !geom.contains_range(va_p, GRANULE)
+                        || in_heap(va_p)
+                        || reg.is_va_excluded(va_p)
+                    {
+                        all_valid = false;
+                        break;
+                    }
+                    if crate::devmem::pool::is_gpu_writable(v_va) {
+                        prot_none = true;
+                    }
+                    alias_vas.push(va_p);
+                }
+                if !all_valid || !alias_vas.contains(&va) {
+                    reg.mark_view_rejected(key);
+                    va += GRANULE;
+                    continue;
+                }
+                if super::pin::overlaps_any(&alias_vas) {
+                    missing_views = true;
+                    va += GRANULE;
+                    continue;
+                }
+                if super::written::any_on_host(&alias_vas) {
+                    va += GRANULE;
+                    continue;
+                }
+                if super::coherent::any_defer(&alias_vas) {
+                    missing_views = true;
+                    va += GRANULE;
+                    continue;
+                }
+                cands.push(Candidate { key, page_start, prot_none, run_idx, alias_vas, fd_ref: fd_ref.clone() });
                 va += GRANULE;
-                continue;
             }
-            if super::pin::overlaps_any(&alias_vas) {
-                missing_views = true;
-                va += GRANULE;
-                continue;
+            walked = va.saturating_sub(start_va);
+            if va < seg.end_va {
+                all_full = false;
+                break 'runs;
             }
-            if super::written::any_on_host(&alias_vas) {
-                va += GRANULE;
-                continue;
-            }
-            if super::coherent::any_defer(&alias_vas) {
-                missing_views = true;
-                va += GRANULE;
-                continue;
-            }
-            cands.push(Candidate { key, page_start, prot_none, alias_vas, fd_ref: fd_ref.clone() });
-            va += GRANULE;
         }
         if !alias_adds.is_empty() {
             alias::arm_and_bind(&mut reg, &alias_adds);
@@ -370,11 +490,11 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
     if let Some(t) = wait_tile {
         drop(making);
         wait_pending(&t);
-        return (va.saturating_sub(start_va), false);
+        return (walked, false);
     }
-    let walked = va.saturating_sub(start_va).max(GRANULE);
+    let walked = walked.max(GRANULE);
     if cands.is_empty() {
-        return (walked, fast && !saw_live && !missing_views && va == end_va);
+        return (walked, fast && !saw_live && !missing_views && all_full);
     }
 
     let budget_span = phase::Span::begin();
@@ -404,7 +524,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
     let out_of_reg = phase::reg_out();
     let epoch0 = if fast && out_of_reg { fast::skip_epoch() } else { 0 };
     let mut fresh: Vec<Vec<(u64, u64, u64)>> = if fast && out_of_reg {
-        cands.iter().take(room).map(|c| views_of(run.backing, c.page_start, GRANULE)).collect()
+        cands.iter().take(room).map(|c| views_of(c.key.0, c.page_start, GRANULE)).collect()
     } else {
         Vec::new()
     };
@@ -426,7 +546,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
             (lo.min(p), hi.max(p.saturating_add(GRANULE)))
         });
     let make_inflight = if make_lo < make_hi {
-        super::remap_fast::Inflight::Range { va_lo: make_lo, va_hi: make_hi, backing: run.backing }
+        super::remap_fast::Inflight::Range { va_lo: make_lo, va_hi: make_hi, backing: first.backing }
     } else {
         super::remap_fast::Inflight::None
     };
@@ -449,7 +569,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
                 || super::pin::overlaps_any(&cand.alias_vas)
                 || cand.alias_vas.iter().any(|&v| reg.is_va_excluded(v) || reg.owner(v).is_some())
                 || !alias::views_match(
-                    &if fresh_ok { std::mem::take(&mut fresh[i]) } else { views_of(run.backing, cand.page_start, GRANULE) },
+                    &if fresh_ok { std::mem::take(&mut fresh[i]) } else { views_of(cand.key.0, cand.page_start, GRANULE) },
                     cand.page_start,
                     &cand.alias_vas,
                 )
@@ -467,7 +587,7 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
             };
             let tile = Arc::new(TileState {
                 slot,
-                keep: Arc::downgrade(&run.keep),
+                keep: Arc::downgrade(&batch_runs[cand.run_idx].run.keep),
                 fd: cand.fd_ref.clone(),
                 ready: super::super::vram_ready::Ready::pending(),
                 dead: AtomicBool::new(false),
@@ -547,7 +667,10 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
     if fast && pipe::active() {
         // Pipelined: submit the copies to the tile-copy queue and go on; `vram-finish` binds the tiles
         // once the fence signalled (`vram_tiles_pipe`). The bytes are in staging before this returns.
-        let items: Vec<_> = created.iter().map(|(c, t, _)| (c.page_start, t.slot)).collect();
+        let mut items: Vec<_> = created.iter().map(|(c, t, _)| (c.page_start, t.slot)).collect();
+        if batch_runs.len() > 1 {
+            items.sort_unstable_by_key(|&(ps, _)| ps);
+        }
         let sent = upload::upload_and_init_batch_with(device, pool, fd_raw, &items, |dev, uploads| {
             pool.submit_tiles_async(dev, uploads)
         });
@@ -572,7 +695,10 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
         return (walked, false);
     }
     let (uploaded, copied_bytes) = if fast {
-        let items: Vec<_> = created.iter().map(|(c, t, _)| (c.page_start, t.slot)).collect();
+        let mut items: Vec<_> = created.iter().map(|(c, t, _)| (c.page_start, t.slot)).collect();
+        if batch_runs.len() > 1 {
+            items.sort_unstable_by_key(|&(ps, _)| ps);
+        }
         match upload::upload_and_init_batch(device, pool, fd_raw, &items) {
             Some(bytes) => (true, bytes),
             None => (false, 0),
@@ -614,4 +740,29 @@ fn promote_batch(run: &super::super::PhysRun, start_va: u64, end_va: u64) -> (u6
     finish_batch(made, uploaded, copied_bytes, pool, device, now, fast);
     drop(finish_kw);
     (walked, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesce_budget_merges_disjoint_same_backing_and_rejects_overlap() {
+        let g = GRANULE;
+        let base = vec![(1u64, 7i32, 4 * g, 2 * g)];
+        // Different backing or fd cannot merge.
+        assert_eq!(coalesce_budget(&base, 2, 7, 10 * g, 4 * g, 2), 0);
+        assert_eq!(coalesce_budget(&base, 1, 8, 10 * g, 4 * g, 2), 0);
+        // Unaligned offset or sub-granule length cannot merge.
+        assert_eq!(coalesce_budget(&base, 1, 7, 10 * g + 4096, 4 * g, 2), 0);
+        assert_eq!(coalesce_budget(&base, 1, 7, 10 * g, g - 1, 2), 0);
+        // Disjoint later range merges in full (capped by remaining BATCH_TILES).
+        assert_eq!(coalesce_budget(&base, 1, 7, 10 * g, 4 * g, 2), 4);
+        assert_eq!(coalesce_budget(&base, 1, 7, 10 * g, 4 * g, BATCH_TILES - 2), 2);
+        // Start inside existing range rejected; earlier range running into existing is trimmed.
+        assert_eq!(coalesce_budget(&base, 1, 7, 5 * g, 4 * g, 2), 0);
+        assert_eq!(coalesce_budget(&base, 1, 7, 2 * g, 5 * g, 2), 2);
+        // Full batch stops coalescing.
+        assert_eq!(coalesce_budget(&base, 1, 7, 10 * g, g, BATCH_TILES), 0);
+    }
 }

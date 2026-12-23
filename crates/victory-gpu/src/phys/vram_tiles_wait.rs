@@ -40,9 +40,26 @@ pub(crate) enum Mode {
     Check,
 }
 
+#[inline]
 pub(crate) fn mode() -> Mode {
-    static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| mode_for(std::env::var("VICTORY_VRAM_TILES_WAIT_EXACT").ok().as_deref()))
+    static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match MODE.load(Relaxed) {
+        1 => Mode::Off,
+        2 => Mode::Bound,
+        3 => Mode::Ledger,
+        4 => Mode::Check,
+        _ => {
+            let m = mode_for(std::env::var("VICTORY_VRAM_TILES_WAIT_EXACT").ok().as_deref());
+            let code = match m {
+                Mode::Off => 1,
+                Mode::Bound => 2,
+                Mode::Ledger => 3,
+                Mode::Check => 4,
+            };
+            MODE.store(code, Relaxed);
+            m
+        }
+    }
 }
 
 fn mode_for(v: Option<&str>) -> Mode {
@@ -55,6 +72,7 @@ fn mode_for(v: Option<&str>) -> Mode {
 }
 
 /// Whether lists must report their writes and submissions carry them.
+#[inline]
 pub(crate) fn ledger_on() -> bool {
     matches!(mode(), Mode::Ledger | Mode::Check)
 }
@@ -133,7 +151,8 @@ impl Ledger {
         }
         let (mut s, mut e) = (start, start.saturating_add(len));
         // Merge with whatever it touches.
-        let touching: Vec<u64> = self.views.range(..=e).rev().take_while(|&(_, &ve)| ve >= s).map(|(&vs, _)| vs).collect();
+        let touching: smallvec::SmallVec<[u64; 8]> =
+            self.views.range(..=e).rev().take_while(|&(_, &ve)| ve >= s).map(|(&vs, _)| vs).collect();
         for vs in touching {
             let ve = self.views.remove(&vs).unwrap_or(vs);
             s = s.min(vs);

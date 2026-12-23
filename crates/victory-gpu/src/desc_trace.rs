@@ -20,16 +20,23 @@ const MAX_SLOTS: usize = 1 << 18;
 /// Slots of one copy that are noted (a heap-wide copy would flood the map).
 const COPY_NOTE_MAX: u32 = 4096;
 
+#[inline]
 pub(crate) fn enabled() -> bool {
     #[cfg(test)]
     if TEST_ON.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let set = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty() && v != "0");
-        set("VICTORY_DUMP_VIEWS") || set("VICTORY_DESC_TRACE")
-    })
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let set = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty() && v != "0");
+            let on = set("VICTORY_DUMP_VIEWS") || set("VICTORY_DESC_TRACE");
+            ON.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 #[cfg(test)]

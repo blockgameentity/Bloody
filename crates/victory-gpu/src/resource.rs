@@ -2771,6 +2771,23 @@ pub(crate) fn page_mapper() -> Option<PageMapper> {
     PAGE_MAPPER.get().copied()
 }
 
+/// Optional flush hook for queued async alias mappings (`VICTORY_XMEM_ALIAS_ASYNC=1`).
+static ALIAS_FLUSH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn use_alias_flush(flush: fn()) {
+    ALIAS_FLUSH.store(flush as *const () as usize, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn flush_aliases() {
+    let f = ALIAS_FLUSH.load(std::sync::atomic::Ordering::Relaxed);
+    if f != 0 {
+        // SAFETY: stored exclusively by `use_alias_flush` from a `fn()`.
+        let flush: fn() = unsafe { std::mem::transmute(f) };
+        flush();
+    }
+}
+
 /// Allocation attributes for resource memory: allocator id, page size
 /// (bits 14-15: 2 MiB pages from 2 MiB up, else 64 KiB), alignment as log2
 /// (bits 24-28) and memory type (bits 29-32: write-combined for GPU-only

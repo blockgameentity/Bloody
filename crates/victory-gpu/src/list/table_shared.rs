@@ -34,15 +34,24 @@ use smallvec::SmallVec;
 const KEY_BUCKETS: usize = 1 << 16;
 
 /// Whether the shared cache replaces the per-list one.
+#[inline]
 pub(crate) fn enabled() -> bool {
     #[cfg(test)]
     if TEST_ON.with(Cell::get) {
         return true;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Default on (0eb80eda said so, the `== "1"` test had become `!= "0"` on an unset variable: off). Unit tests
-    // keep the per-list cache unless they ask (`TEST_ON`).
-    *ON.get_or_init(|| std::env::var("VICTORY_TABLE_SHARED").map_or(!cfg!(test), |v| v != "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            // Default on (0eb80eda said so, the `== "1"` test had become `!= "0"` on an unset variable: off). Unit tests
+            // keep the per-list cache unless they ask (`TEST_ON`).
+            let on = std::env::var("VICTORY_TABLE_SHARED").map_or(!cfg!(test), |v| v != "0");
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 #[cfg(test)]

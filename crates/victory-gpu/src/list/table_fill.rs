@@ -27,9 +27,18 @@ const GEN_MASK: u64 = 0x1fff_ffff;
 const SET_LOCK: u64 = 1 << 63;
 
 /// Whether `table_fill` hook tracking is active (default ON; `VICTORY_TABLE_FILL_HOOK=0` disables).
+#[inline]
 pub(crate) fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("VICTORY_TABLE_FILL_HOOK").is_ok_and(|v| v.trim() == "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = !std::env::var("VICTORY_TABLE_FILL_HOOK").is_ok_and(|v| v.trim() == "0");
+            ON.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
 }
 
 #[repr(C)]
@@ -105,21 +114,26 @@ fn next_even_gen(cur_even: u64) -> u64 {
 #[inline]
 fn lock_set(set: &Set) -> u64 {
     let mut spins = 0u32;
+    let mut g0 = set.slots[0].gen_seq.load(Relaxed);
     loop {
-        let g0 = set.slots[0].gen_seq.load(Relaxed);
-        if g0 & SET_LOCK == 0
-            && set.slots[0]
+        if g0 & SET_LOCK == 0 {
+            match set.slots[0]
                 .gen_seq
                 .compare_exchange_weak(g0, g0 | SET_LOCK, Acquire, Relaxed)
-                .is_ok()
-        {
-            return g0;
-        }
-        spins += 1;
-        if spins < 16 {
-            std::hint::spin_loop();
+            {
+                Ok(_) => return g0,
+                Err(cur) => {
+                    g0 = cur;
+                }
+            }
         } else {
-            std::thread::yield_now();
+            spins += 1;
+            if spins < 16 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+            g0 = set.slots[0].gen_seq.load(Relaxed);
         }
     }
 }
@@ -183,7 +197,7 @@ pub extern "win64" fn note(_block: u64, layout: u64, table: u64) {
     }
     // SAFETY: the layout the title's fill is about to read, title data.
     let count = u64::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
-    note_count(table, count);
+    note_count_inner(table, count);
 }
 
 #[inline]
@@ -191,6 +205,11 @@ pub(super) fn note_count(table: u64, count: u64) {
     if !enabled() {
         return;
     }
+    note_count_inner(table, count);
+}
+
+#[inline]
+fn note_count_inner(table: u64, count: u64) {
     super::heap_transient::mark(table, count);
     let frame = crate::frame::current();
     match pack(table, count, frame) {

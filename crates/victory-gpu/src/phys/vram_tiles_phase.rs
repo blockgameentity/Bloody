@@ -112,30 +112,66 @@ fn on(var: &str) -> bool {
 }
 
 /// Whether a batch's tiles are protected in one go (default on).
+#[inline]
 pub(super) fn batch_protect() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on("VICTORY_VRAM_PROMOTE_BATCH_PROTECT"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let v = on("VICTORY_VRAM_PROMOTE_BATCH_PROTECT");
+            ON.store(if v { 2 } else { 1 }, Relaxed);
+            v
+        }
+    }
 }
 
 /// Whether the worker waits for its copy fences by polling with sleeps instead of blocking in the
 /// driver (`VICTORY_VRAM_PROMOTE_FENCE_POLL=1`; default off: not shown to cost CPU yet, read
 /// `phase.upload_cpu_us` against `upload_wall_us` first).
+#[inline]
 pub(super) fn fence_poll() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VRAM_PROMOTE_FENCE_POLL").is_ok_and(|v| v.trim() == "1"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let v = std::env::var("VICTORY_VRAM_PROMOTE_FENCE_POLL").is_ok_and(|v| v.trim() == "1");
+            ON.store(if v { 2 } else { 1 }, Relaxed);
+            v
+        }
+    }
 }
 
 /// Whether the alias publish is folded into the tile-creation publish (default on).
+#[inline]
 pub(super) fn publish_once() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on("VICTORY_VRAM_PROMOTE_PUBLISH_ONCE"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let v = on("VICTORY_VRAM_PROMOTE_PUBLISH_ONCE");
+            ON.store(if v { 2 } else { 1 }, Relaxed);
+            v
+        }
+    }
 }
 
 /// Whether `promote_batch` takes its tile slots and the books' views before `REG` instead of under it (default on,
 /// `VICTORY_VRAM_REG_OUT=0` = under it, the old way; see the comment at the make phase).
+#[inline]
 pub(super) fn reg_out() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on("VICTORY_VRAM_REG_OUT"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let v = on("VICTORY_VRAM_REG_OUT");
+            ON.store(if v { 2 } else { 1 }, Relaxed);
+            v
+        }
+    }
 }
 
 /// The alias pages of a batch's tiles as the fewest contiguous ranges: `(PROT_NONE ranges, PROT_READ
@@ -168,8 +204,14 @@ pub(super) fn protect_one(prot_none: bool, added: &[u64], fast: bool) -> Result<
 pub(super) fn protect_batch(tiles: &[(&[u64], bool)], fast: bool) -> bool {
     let _ = fast;
     let (none, read) = plan_protect(tiles);
-    let all: Vec<(u64, u64)> = none.iter().chain(&read).copied().collect();
-    note_protect(&all);
+    if none.is_empty() {
+        note_protect(&read);
+    } else if read.is_empty() {
+        note_protect(&none);
+    } else {
+        let all: Vec<(u64, u64)> = none.iter().chain(&read).copied().collect();
+        note_protect(&all);
+    }
     let t = Span::begin();
     let clock = Instant::now();
     PROTECT_CALLS.fetch_add((none.len() + read.len()) as u64, Relaxed);

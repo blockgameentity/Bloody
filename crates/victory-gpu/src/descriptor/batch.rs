@@ -92,7 +92,7 @@ fn slim_records_with(batch: bool, words: &[[u32; 3]], out: &mut smallvec::SmallV
     }
     // The lock is taken on the first record that needs the table and held to the end: nothing
     // in the loop takes another lock.
-    let mut views: Option<parking_lot::RwLockReadGuard<'static, Views>> = None;
+    let mut views: Option<parking_lot::MappedRwLockReadGuard<'static, Views>> = None;
     for w in words {
         out.push(if w[0] != VIEW_TAG {
             None

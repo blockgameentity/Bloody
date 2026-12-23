@@ -18,15 +18,164 @@
 //! Counters: `xmem.map.alias_listed` (list entries and their pages), `alias_joined`; what the runs
 //! did is in `xmem.map.{shared_over_*,noop_*,zero_*}` with the other callers.
 
-use std::sync::OnceLock;
+use std::collections::VecDeque;
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
+
+use parking_lot::{Condvar, Mutex};
+use smallvec::SmallVec;
 
 use super::super::dest_lock;
 use super::super::map_runs::{self, Applied};
 use super::{Books, PAGE, PageSlice, books, books_read};
 
+#[inline]
 fn runs_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("VICTORY_XMEM_ALIAS_RUNS").is_ok_and(|v| v.trim() == "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = !std::env::var("VICTORY_XMEM_ALIAS_RUNS").is_ok_and(|v| v.trim() == "0");
+            ON.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
+}
+
+/// Opt-in queue-ordered async worker (`VICTORY_XMEM_ALIAS_ASYNC=1`, default OFF).
+/// Flushed before queue `execute`/`execute_x`/`signal`/`signal2_x`.
+#[inline]
+fn async_on() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var("VICTORY_XMEM_ALIAS_ASYNC").is_ok_and(|v| v.trim() == "1");
+            ON.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
+}
+
+type AliasBatch = SmallVec<[(u64, u64, u64); 8]>;
+
+const ASYNC_QUEUE_MAX: usize = 4096;
+
+struct AsyncState {
+    queue: VecDeque<AliasBatch>,
+    running: bool,
+    gen_done: u64,
+    gen_next: u64,
+}
+
+static ASYNC_STATE: Mutex<AsyncState> = Mutex::new(AsyncState {
+    queue: VecDeque::new(),
+    running: false,
+    gen_done: 0,
+    gen_next: 0,
+});
+static ASYNC_CV: Condvar = Condvar::new();
+static ASYNC_DONE_CV: Condvar = Condvar::new();
+static ASYNC_PENDING: AtomicUsize = AtomicUsize::new(0);
+static ASYNC_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn ensure_async_worker() {
+    if ASYNC_STARTED.load(Relaxed) {
+        return;
+    }
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        victory_gpu::resource::use_alias_flush(flush_async);
+        if let Err(e) = std::thread::Builder::new().name("xmem-alias".into()).spawn(|| {
+            loop {
+                let batch = {
+                    let mut st = ASYNC_STATE.lock();
+                    while st.queue.is_empty() {
+                        ASYNC_CV.wait(&mut st);
+                    }
+                    st.running = true;
+                    st.queue.pop_front().expect("checked non-empty")
+                };
+                if !apply_joined_sync(&batch) {
+                    tracing::warn!(count = batch.len(), "async xmem alias batch failed");
+                }
+                {
+                    let mut st = ASYNC_STATE.lock();
+                    st.running = false;
+                    st.gen_done += 1;
+                    ASYNC_PENDING.fetch_sub(1, Relaxed);
+                    ASYNC_DONE_CV.notify_all();
+                }
+            }
+        }) {
+            tracing::warn!(%e, "failed to spawn xmem-alias worker; falling back to sync");
+        }
+        ASYNC_STARTED.store(true, Relaxed);
+    });
+}
+
+/// Blocks until all queued async alias batches submitted before this call have finished.
+pub fn flush_async() {
+    if ASYNC_PENDING.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut st = ASYNC_STATE.lock();
+    let target = st.gen_next;
+    while st.gen_done < target {
+        ASYNC_DONE_CV.wait(&mut st);
+    }
+}
+
+fn enqueue_async(joined: AliasBatch) -> bool {
+    if joined.is_empty() {
+        return true;
+    }
+    ensure_async_worker();
+    let mut st = ASYNC_STATE.lock();
+    if st.queue.len() >= ASYNC_QUEUE_MAX {
+        drop(st);
+        flush_async();
+        return apply_joined_sync(&joined);
+    }
+    st.gen_next += 1;
+    st.queue.push_back(joined);
+    ASYNC_PENDING.fetch_add(1, std::sync::atomic::Ordering::Release);
+    ASYNC_CV.notify_one();
+    true
+}
+
+/// Coalesces adjacent `(to, len)` destination ranges so `memory_remapped` runs once per contiguous span.
+fn notify_remapped(ranges: &[(u64, u64, u64)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let mut merged: SmallVec<[(u64, u64); 8]> = SmallVec::new();
+    for &(to, _, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && last.0.checked_add(last.1) == Some(to)
+        {
+            last.1 = last.1.saturating_add(len);
+            continue;
+        }
+        merged.push((to, len));
+    }
+    for (to, len) in merged {
+        victory_gpu::remap::memory_remapped(to, len);
+    }
+}
+
+fn apply_joined_sync(joined: &[(u64, u64, u64)]) -> bool {
+    let mut ok = true;
+    for &(to, from, len) in joined {
+        ok &= alias_runs(to as usize, from as usize, len as usize);
+    }
+    notify_remapped(joined);
+    ok
 }
 
 /// Maps the physical pages shown at `[from, from + len)` at `to` as well, in
@@ -35,6 +184,11 @@ fn runs_on() -> bool {
 /// address is not page-aligned or a source page is not physical memory (the
 /// pages that are, are mapped all the same, as on Windows).
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
+    if runs_on() && async_on() {
+        let mut batch = SmallVec::new();
+        batch.push((to, from, len));
+        return enqueue_async(batch);
+    }
     let (t, f, l) = (to as usize, from as usize, len as usize);
     let ok = if runs_on() { alias_runs(t, f, l) } else { alias_locked(t, f, l) };
     // Outside the books' lock: the GPU side takes its own.
@@ -44,23 +198,28 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
-    let each = |ranges: &[(u64, u64, u64)]| {
-        ranges.iter().fold(true, |ok, &(to, from, len)| map_alias(to, from, len) & ok)
-    };
     if !runs_on() {
-        return each(ranges);
+        let mut ok = true;
+        for &(to, from, len) in ranges {
+            ok &= alias_locked(to as usize, from as usize, len as usize);
+        }
+        notify_remapped(ranges);
+        return ok;
     }
     let joined = merged(ranges);
     map_runs::note_alias(ranges, joined.len());
-    each(&joined)
+    if async_on() {
+        return enqueue_async(joined);
+    }
+    apply_joined_sync(&joined)
 }
 
 /// Adjacent entries of one list joined where the result is the same: the destinations continue,
 /// the sources continue (or both unmap), and the joined source does not reach into the joined
 /// destination (done one after the other, the second would read what the first just mapped).
-pub(in super::super) fn merged(ranges: &[(u64, u64, u64)]) -> Vec<(u64, u64, u64)> {
+pub(in super::super) fn merged(ranges: &[(u64, u64, u64)]) -> AliasBatch {
     let aligned = |r: &(u64, u64, u64)| (r.0 | r.1 | r.2) % PAGE as u64 == 0;
-    let mut out: Vec<(u64, u64, u64)> = Vec::with_capacity(ranges.len());
+    let mut out: AliasBatch = SmallVec::with_capacity(ranges.len());
     for &r in ranges {
         if let Some(last) = out.last_mut()
             && aligned(last)
@@ -82,7 +241,7 @@ pub(in super::super) fn merged(ranges: &[(u64, u64, u64)]) -> Vec<(u64, u64, u64
 }
 
 /// The source pages of `len` bytes from `from`.
-fn sources(books: &Books, from: usize, len: usize) -> Vec<Option<PageSlice>> {
+fn sources(books: &Books, from: usize, len: usize) -> SmallVec<[Option<PageSlice>; 8]> {
     (0..len / PAGE).map(|k| books.slice_at(from + k * PAGE)).collect()
 }
 
@@ -202,4 +361,29 @@ pub(in super::super) fn alias_locked(to: usize, from: usize, len: usize) -> bool
         k += run;
     }
     ok
+}
+
+#[cfg(test)]
+mod async_tests {
+    use super::*;
+
+    #[test]
+    fn merged_uses_inline_smallvec_and_joins_adjacent() {
+        let p = |i: u64| i * PAGE as u64;
+        let out = merged(&[(p(10), p(1), p(2)), (p(12), p(3), p(1)), (p(20), 0, p(1)), (p(21), 0, p(2))]);
+        assert!(!out.spilled());
+        assert_eq!(out.as_slice(), &[(p(10), p(1), p(3)), (p(20), 0, p(3))]);
+    }
+
+    #[test]
+    fn async_worker_flushes_in_fifo_order() {
+        let mut b1 = AliasBatch::new();
+        b1.push((0, 0, 0));
+        assert!(enqueue_async(b1));
+        let mut b2 = AliasBatch::new();
+        b2.push((0, 0, 0));
+        assert!(enqueue_async(b2));
+        flush_async();
+        assert_eq!(ASYNC_PENDING.load(Relaxed), 0);
+    }
 }

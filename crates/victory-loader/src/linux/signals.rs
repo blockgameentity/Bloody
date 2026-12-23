@@ -7,7 +7,7 @@
 //! the default action).
 
 use std::sync::Once;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use super::asm;
 use super::context::*;
@@ -21,6 +21,7 @@ const SIGNALS: [i32; 5] = [
     libc::SIGTRAP,
 ];
 static INSTALL: Once = Once::new();
+static INSTALLED: AtomicBool = AtomicBool::new(false);
 /// The actions before ours, by index in [`SIGNALS`].
 static mut PREVIOUS: [std::mem::MaybeUninit<libc::sigaction>; 5] =
     [const { std::mem::MaybeUninit::uninit() }; 5];
@@ -75,6 +76,7 @@ pub fn install() {
                 libc::sigaction(signal, &ours(), (*previous)[i].as_mut_ptr());
             }
         }
+        INSTALLED.store(true, Ordering::Release);
     });
     set_guard_page_hook(super::vm::take_guard);
     attach_thread();
@@ -96,7 +98,7 @@ fn ours() -> libc::sigaction {
 /// fault in title code, or write to a block the GPU side guards, ended the
 /// process. What was there before ours stays the fallback.
 pub fn reclaim() {
-    if !INSTALL.is_completed() {
+    if !INSTALLED.load(Ordering::Relaxed) {
         return;
     }
     for &signal in &SIGNALS {

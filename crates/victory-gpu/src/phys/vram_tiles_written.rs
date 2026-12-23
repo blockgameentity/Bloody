@@ -19,9 +19,18 @@ use victory_devmem::GRANULE;
 pub(crate) mod args;
 
 /// Whether GPU-written pages may become tiles (default off: safe; `=1` opts into the old behaviour).
+#[inline]
 pub(crate) fn allowed() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| allowed_for(std::env::var_os("VICTORY_VRAM_TILES_GPU_WRITTEN").as_deref()))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = allowed_for(std::env::var_os("VICTORY_VRAM_TILES_GPU_WRITTEN").as_deref());
+            ON.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
 }
 
 fn allowed_for(value: Option<&std::ffi::OsStr>) -> bool {
@@ -29,6 +38,7 @@ fn allowed_for(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 /// Whether dispatches must report their writes.
+#[inline]
 pub(crate) fn tracking() -> bool {
     #[cfg(test)]
     if TEST_TRACKING.load(Relaxed) {
@@ -70,8 +80,8 @@ pub(crate) fn note(ranges: &[(u64, u64)]) -> u64 {
     {
         return 0;
     }
-    let mut fresh = Vec::new();
-    let mut still_live = Vec::new();
+    let mut fresh: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
+    let mut still_live: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
     // Every range known and confirmed not tile-owned at `tiles_gen`: nothing in this call needs doing again.
     let mut settled = true;
     SEEN.with(|s| {
@@ -109,8 +119,12 @@ pub(crate) fn note(ranges: &[(u64, u64)]) -> u64 {
         && let Some(key) = repeat
         && super::generation() == tiles_gen
     {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| crate::counters::register_provider(super::super::note_repeat::fields));
+        static REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !REGISTERED.load(Relaxed) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| crate::counters::register_provider(super::super::note_repeat::fields));
+            REGISTERED.store(true, Relaxed);
+        }
         REPEAT.with(|r| r.remember(key, tiles_gen));
     }
     let mut newly = still_live;

@@ -157,7 +157,7 @@ pub(crate) fn resolve_records_each(
         return;
     }
     let frees_ptr = FREES.as_ptr().cast::<u32>();
-    let mut views: Option<parking_lot::RwLockReadGuard<'static, Views>> = None;
+    let mut views: Option<parking_lot::MappedRwLockReadGuard<'static, Views>> = None;
     MEMO.with(|cell| {
         let mut st = cell.borrow_mut();
         let mut resolved: [MaybeUninit<ResolvedView>; CHUNK] = [const { MaybeUninit::uninit() }; CHUNK];

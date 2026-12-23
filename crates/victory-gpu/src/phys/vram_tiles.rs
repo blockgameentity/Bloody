@@ -152,11 +152,28 @@ static PUNCHED_BYTES: AtomicU64 = AtomicU64::new(0);
 static PUNCH_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether tile-backed sparse VRAM is active on this discrete GPU. Bypasses completely on UMA.
+#[inline]
 pub(crate) fn enabled() -> bool {
-    if !victory_vulkan::sparse_window::tiles_requested() || crate::devmem::unified_memory() {
-        return false;
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match STATE.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            if !victory_vulkan::sparse_window::tiles_requested()
+                || crate::devmem::unified_memory()
+                || config().is_err()
+            {
+                STATE.store(1, Relaxed);
+                return false;
+            }
+            if win_info().is_some() {
+                STATE.store(2, Relaxed);
+                true
+            } else {
+                false
+            }
+        }
     }
-    config().is_ok() && win_info().is_some()
 }
 
 pub(super) fn tiles_budget() -> u64 {

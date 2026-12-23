@@ -93,7 +93,7 @@ pub(crate) fn resolve_records_each_with(
     }
     let shift = 64 - log2();
     let (mut hits, mut misses) = (0u64, 0u64);
-    let mut views: Option<parking_lot::RwLockReadGuard<'static, Views>> = None;
+    let mut views: Option<parking_lot::MappedRwLockReadGuard<'static, Views>> = None;
     MEMO.with(|m| {
         let mut m = m.borrow_mut();
         for w in words {

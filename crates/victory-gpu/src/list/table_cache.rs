@@ -93,14 +93,33 @@ pub(crate) fn bump_texture(key: usize) {
 
 static LOG_LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("table_log");
 
+#[inline]
 fn keep_log() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_LOG").is_some_and(|v| v == "1"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_TABLE_LOG").is_some_and(|v| v == "1");
+            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
 }
 
-fn log(start: u64, end: u64) {
+#[cold]
+fn register_counters() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
+}
+
+#[inline]
+fn log(start: u64, end: u64) {
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    if !REGISTERED.load(Ordering::Relaxed) {
+        register_counters();
+        REGISTERED.store(true, Ordering::Relaxed);
+    }
     // Only the per-list caches read this log. With the shared cache (default) a write took a global
     // RwLock write per descriptor the title creates (b15: 3.3M `bump_range`); `VICTORY_TABLE_LOG=1` keeps it.
     if super::table_shared::enabled() && !keep_log() {

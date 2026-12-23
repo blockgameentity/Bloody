@@ -50,12 +50,19 @@ pub(crate) struct Info {
 const SCAN_VIEWS: u32 = 16;
 
 /// Whether hints are recorded for the clamp planner (the mode is `precise` and the clamp is on).
+#[inline]
 pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        victory_vulkan::indirect_clamp::enabled()
-            && victory_vulkan::indirect_clamp::barriers() == victory_vulkan::indirect_clamp::Barriers::Precise
-    })
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = victory_vulkan::indirect_clamp::enabled()
+                && victory_vulkan::indirect_clamp::barriers() == victory_vulkan::indirect_clamp::Barriers::Precise;
+            ON.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 /// Whether a hint is recorded at all: the clamp planner wants it, or `VICTORY_BARRIER_RANGES` does.
