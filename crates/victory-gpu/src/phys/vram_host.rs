@@ -257,13 +257,49 @@ pub(super) fn forget(ranges: &[(u64, u64)]) {
     }
 }
 
+/// Merges overlapping or adjacent `(addr, len)` ranges into sorted disjoint spans.
+/// Returns `None` when the input is already sorted, non-empty, and disjoint (zero allocations).
+fn coalesce_ranges(ranges: &[(u64, u64)]) -> Option<Vec<(u64, u64)>> {
+    if ranges.len() <= 1 {
+        return ranges.iter().any(|&(_, l)| l == 0).then(Vec::new);
+    }
+    let mut already_clean = true;
+    let mut prev_end = 0u64;
+    for (i, &(a, l)) in ranges.iter().enumerate() {
+        if l == 0 || (i > 0 && a <= prev_end) {
+            already_clean = false;
+            break;
+        }
+        prev_end = a.saturating_add(l);
+    }
+    if already_clean {
+        return None;
+    }
+    let mut sorted: Vec<(u64, u64)> = ranges.iter().copied().filter(|&(_, l)| l > 0).collect();
+    sorted.sort_unstable_by_key(|&(a, _)| a);
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(sorted.len());
+    for (a, l) in sorted {
+        let end = a.saturating_add(l);
+        match out.last_mut() {
+            Some(last) if a <= last.0.saturating_add(last.1) => {
+                let last_end = last.0.saturating_add(last.1).max(end);
+                last.1 = last_end - last.0;
+            }
+            _ => out.push((a, l)),
+        }
+    }
+    Some(out)
+}
+
 /// `PROT_READ` (`read`) or `PROT_NONE` on title ranges whose trap counts stay as they are.
 fn reprotect(ranges: &[(u64, u64)], read: bool) -> Result<(), String> {
     #[cfg(unix)]
     {
         let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::TileProtect);
         let prot = if read { libc::PROT_READ } else { libc::PROT_NONE };
-        for &(a, l) in ranges {
+        let coalesced = coalesce_ranges(ranges);
+        let target = coalesced.as_deref().unwrap_or(ranges);
+        for &(a, l) in target {
             crate::devmem::orphan::note_range(a, l);
             // SAFETY: protected title views of a VRAM chunk (the book's lock is held: no remap
             // races it); a protection change only.
@@ -427,5 +463,17 @@ mod tests {
         assert_eq!(data_ranges(fd, 2 * mib, 2 * mib), vec![], "clipped to the asked range");
         // SAFETY: our own descriptor.
         unsafe { libc::close(fd) };
+    }
+
+    #[test]
+    fn coalesce_ranges_merges_adjacent_and_overlapping_and_skips_clean_input() {
+        assert_eq!(coalesce_ranges(&[]), None);
+        assert_eq!(coalesce_ranges(&[(0x1000, 0x1000)]), None);
+        assert_eq!(coalesce_ranges(&[(0x1000, 0)]), Some(vec![]));
+        assert_eq!(coalesce_ranges(&[(0x1000, 0x1000), (0x4000, 0x1000)]), None);
+        assert_eq!(
+            coalesce_ranges(&[(0x4000, 0x2000), (0x1000, 0x1000), (0x2000, 0x1000), (0x5000, 0x3000), (0x9000, 0)]),
+            Some(vec![(0x1000, 0x2000), (0x4000, 0x4000)])
+        );
     }
 }

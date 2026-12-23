@@ -213,6 +213,19 @@ pub(super) fn made(cause: Cause, base: u64, end: u64, buffer: u64, over: &[(u64,
     }
 }
 
+/// Drops retired buffer handles that no live range names anymore so `TAGS` stays bounded.
+pub(super) fn forget_buffers(buffers: &[u64]) {
+    if buffers.is_empty() {
+        return;
+    }
+    let mut tags = TAGS.lock();
+    if let Some(map) = tags.as_mut() {
+        for b in buffers {
+            map.remove(b);
+        }
+    }
+}
+
 /// Imports made over growth headroom, live as `(base, end)`: bounded by [`grow_live_cap`].
 static GROWN_LIVE: parking_lot::Mutex<BTreeMap<u64, u64>> = parking_lot::Mutex::new(BTreeMap::new());
 
@@ -299,8 +312,16 @@ pub(super) fn grow(address: u64, existing: Option<(u64, u64)>, target_end: u64, 
     }
     let Some((es, ee)) = existing else { return target_end };
     register();
-    let next_start = super::next_import_start(ee, ee.saturating_add(grow_max().saturating_mul(2)));
-    let live = grown_live(|b, e| super::import_range(b) == Some((b, e)));
+    let next_limit = ee.saturating_add(grow_max().saturating_mul(2));
+    let (next_start, live) = super::with_imports(|imports| {
+        let next_start = imports
+            .overlapping(&(ee..next_limit.max(ee + 1)))
+            .map(|(r, _)| r.start.max(ee))
+            .min()
+            .unwrap_or(u64::MAX);
+        let live = grown_live(|b, e| imports.get_key_value(&b).is_some_and(|(r, _)| r.start == b && r.end == e));
+        (next_start, live)
+    });
     let _ = address;
     let plan = Grow {
         existing: (es, ee),

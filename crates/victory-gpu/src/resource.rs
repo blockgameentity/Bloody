@@ -552,16 +552,25 @@ pub(crate) fn texture_mode(desc: &ResourceDesc) -> Option<(texture::Dimension, t
 /// `layout_cache.{hit,miss}`).
 pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<std::sync::Arc<texture::Texture>> {
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
     use std::sync::{Arc, OnceLock};
     type Key = (ResourceDesc, bool);
     type Cache = parking_lot::RwLock<HashMap<Key, Option<Arc<texture::Texture>>>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: AtomicU8 = AtomicU8::new(0);
     static HIT: AtomicU64 = AtomicU64::new(0);
     static MISS: AtomicU64 = AtomicU64::new(0);
     const MAX_ENTRIES: usize = 16_384;
-    if !*ON.get_or_init(|| !std::env::var_os("VICTORY_LAYOUT_CACHE").is_some_and(|v| v == "0")) {
+    let enabled = match ON.load(Relaxed) {
+        0 => {
+            let v = !std::env::var_os("VICTORY_LAYOUT_CACHE").is_some_and(|v| v == "0");
+            ON.store(if v { 2 } else { 1 }, Relaxed);
+            v
+        }
+        2 => true,
+        _ => false,
+    };
+    if !enabled {
         return build_texture_layout(desc).map(Arc::new);
     }
     let key = (*desc, crate::console::current() == crate::console::Console::SeriesS);
@@ -1174,6 +1183,7 @@ pub(crate) fn apply_deferred_retracts() {
         std::mem::take(&mut *q)
     };
     for &(va, len) in &list {
+        import_heal::note_cut(&all, va, va + len);
         overlay::remove(&mut all, va, va + len);
     }
     drop(all);
@@ -1268,7 +1278,7 @@ pub(crate) fn retire_imports(start: u64, end: u64) -> u64 {
     let (ranges, retired) = if partial {
         retire_window(&mut all, &mut held, start, end, heal)
     } else {
-        import_heal::retire_range(&mut all, &mut held, retire_start, retire_end, |h| h.buffer_id(), heal)
+        import_heal::retire_range_tracked(&mut all, &mut held, retire_start, retire_end, |h| h.buffer_id(), heal)
     };
     if ranges.is_empty() {
         return 0;
@@ -1277,12 +1287,17 @@ pub(crate) fn retire_imports(start: u64, end: u64) -> u64 {
         reimport::retired(r.start, r.end, r.end.min(end).saturating_sub(r.start.max(start)));
     }
     let retired_held = retired.len() as u64;
+    let mut dead_bufs = Vec::new();
     for r in retired {
         let len = r.range.end - r.range.start;
+        if r.found.survivors == 0 {
+            dead_bufs.push(r.buffer);
+        }
         import_heal::note((r.range.start, r.range.end), r.device, r.buffer, r.found, heal);
         crate::counters::import_gone(len);
         crate::remap::retire_unlisted(r.owner, len);
     }
+    reimport::forget_buffers(&dead_bufs);
     drop(held);
     drop(all);
     if retired_held > 0 || retire_start < start || retire_end > end || partial {
@@ -1307,6 +1322,11 @@ fn retire_window(
 ) -> (Vec<std::ops::Range<u64>>, Vec<import_heal::Retired<std::sync::Arc<victory_vulkan::mirror::Held>>>) {
     let before: Vec<(std::ops::Range<u64>, u64, u64)> =
         all.overlapping(&(lo..hi)).map(|(r, &(b, d, _))| (r.clone(), d, b)).collect();
+    for (r, _, b) in &before {
+        if r.start < lo || r.end > hi {
+            import_heal::mark_split(*b);
+        }
+    }
     let kept: u64 = before
         .iter()
         .map(|(r, _, _)| (r.end - r.start).saturating_sub(r.end.min(hi).saturating_sub(r.start.max(lo))))
@@ -1316,7 +1336,15 @@ fn retire_window(
     for (owner, _len) in orphans {
         let buffer = owner.buffer_id();
         let Some((range, device, _)) = before.iter().find(|(_, _, b)| *b == buffer).cloned() else { continue };
-        let found = import_heal::rekey_survivors(all, held, buffer, &owner, heal);
+        let found = if !import_heal::is_split(buffer) {
+            import_heal::Found { survivors: 0, added: 0 }
+        } else {
+            let f = import_heal::rekey_survivors(all, held, buffer, &owner, heal);
+            if f.survivors == 0 {
+                import_heal::clear_split(buffer);
+            }
+            f
+        };
         gone.push(import_heal::Retired { owner, range, device, buffer, found });
     }
     if kept > 0 {
@@ -1362,6 +1390,9 @@ fn register_import(
         reimport::made(cause, base, end, buffer, &over);
         let mut suffix: Option<(std::ops::Range<u64>, (u64, u64, u64))> = None;
         for (r, (old_buf, old_dev, old_into)) in overlaps {
+            if r.start < base || r.end > end {
+                import_heal::mark_split(old_buf);
+            }
             if r.end > end {
                 let delta = end - r.start;
                 suffix = Some((end..r.end, (old_buf, old_dev + delta, old_into + delta)));
@@ -1436,7 +1467,11 @@ pub(crate) fn hold_import_at(base: u64, bytes: u64, buffer: u64, device: u64, in
         return;
     }
     let end = base.saturating_add(bytes);
-    let (moved, _) = overlay::insert::<()>(&mut IMPORTS.write(), None, base, end, (buffer, device, into));
+    let (moved, _) = {
+        let mut all = IMPORTS.write();
+        import_heal::note_cut(&all, base, end);
+        overlay::insert::<()>(&mut all, None, base, end, (buffer, device, into))
+    };
     IMPORT_MIN.fetch_min(base, std::sync::atomic::Ordering::Release);
     IMPORT_MAX.fetch_max(end, std::sync::atomic::Ordering::Release);
     overlay::report(moved);
@@ -1474,6 +1509,7 @@ pub(crate) fn hold_chunk(place: &crate::phys::Place) {
         let mut all = IMPORTS.write();
         let mut held = IMPORT_HELD.write();
         let value = (place.buffer, place.device, place.into);
+        import_heal::note_cut(&all, place.va_lo, place.va_hi);
         overlay::insert(&mut all, Some(&mut *held), place.va_lo, place.va_hi, value)
     };
     IMPORT_MIN.fetch_min(place.va_lo, std::sync::atomic::Ordering::Release);
@@ -1513,6 +1549,11 @@ pub(super) fn imported_overlaps(base: u64, end: u64) -> Vec<(u64, u64)> {
 /// The `IMPORTS` range holding `address`, as `(start, end)`.
 pub(crate) fn import_range(address: u64) -> Option<(u64, u64)> {
     IMPORTS.read().get_key_value(&address).map(|(r, _)| (r.start, r.end))
+}
+
+/// Runs `f` with a single read guard over `IMPORTS`.
+pub(super) fn with_imports<R>(f: impl FnOnce(&overlay::Map) -> R) -> R {
+    f(&IMPORTS.read())
 }
 
 /// Bytes from `address` to the end of the mirror or import that [`device_address_of`] answers it
@@ -2049,15 +2090,30 @@ fn import_host_memory(
     base: u64,
     span: u64,
 ) -> Result<(victory_vulkan::mirror::Import, ash::vk::DeviceMemory, ash::vk::Buffer), String> {
+    import_host_memory_with_pin(device, base, span, false)
+}
+
+fn import_host_memory_with_pin(
+    device: &victory_vulkan::Device,
+    base: u64,
+    span: u64,
+    already_pinned: bool,
+) -> Result<(victory_vulkan::mirror::Import, ash::vk::DeviceMemory, ash::vk::Buffer), String> {
     use victory_core::mmap_census::{Op, enter};
-    let clock = crate::import_phases::start();
-    let tag = enter(Op::ImportPin);
-    let _pin = crate::phys::vram_tiles::pin_host_import(base, span);
-    if _pin.is_some() {
-        let _ = crate::phys::vram_tiles::demote_overlapping(base, span);
-    }
-    drop(tag);
-    crate::import_phases::pinned(clock);
+    let _pin = if already_pinned {
+        None
+    } else {
+        let clock = crate::import_phases::start();
+        let tag = enter(Op::ImportPin);
+        let p = crate::phys::vram_tiles::pin_host_import(base, span);
+        if p.is_some() {
+            let _ = crate::phys::vram_tiles::demote_overlapping(base, span);
+        }
+        drop(tag);
+        crate::import_phases::pinned(clock);
+        p
+    };
+    let pinned = already_pinned || _pin.is_some();
     let clock = crate::import_phases::start();
     let tag = enter(Op::ImportPrefault);
     crate::prefault::before_import(base as usize, span);
@@ -2068,12 +2124,12 @@ fn import_host_memory(
     let first = victory_vulkan::mirror::import(device, base as usize, span);
     drop(tag);
     crate::import_phases::allocated(clock, span);
-    if first.is_ok() || _pin.is_none() {
+    if first.is_ok() || !pinned {
         return first;
     }
     // A concurrent `promote_batch` or `demote_key_waited` may have been inside `REG.lock()`
-    // when `_pin` was acquired. Calling `demote_overlapping` acquires `REG.lock()`, drains any
-    // in-flight protection/unprotection in `[base, base + span)`, and `_pin` blocks new ones.
+    // when the pin was acquired. Calling `demote_overlapping` acquires `REG.lock()`, drains any
+    // in-flight protection/unprotection in `[base, base + span)`, and the pin blocks new ones.
     let _ = crate::phys::vram_tiles::demote_overlapping(base, span);
     let _tag = enter(Op::ImportAlloc);
     crate::prefault::before_import(base as usize, span);
@@ -2113,14 +2169,16 @@ fn import_span_impl(address: u64, byte_size: u64, single_buffer: bool) -> Option
         }
     }
     let mut fill = None;
+    let mut recheck_covered = false;
     if byte_size < MIN_SPAN_IMPORT {
+        recheck_covered = true;
         match stamp_fill::wants(address, byte_size) {
             stamp_fill::Fill::Done(buffer) => return Some(buffer),
             stamp_fill::Fill::Span(lo, hi) => fill = Some((lo, hi)),
             stamp_fill::Fill::No => {}
         }
     }
-    let got = import_span_in(address, byte_size, fill, single_buffer);
+    let got = import_span_in(address, byte_size, fill, single_buffer, recheck_covered);
     if fill.is_some() {
         stamp_fill::after(address, byte_size);
     }
@@ -2132,6 +2190,7 @@ fn import_span_in(
     byte_size: u64,
     fill: Option<(u64, u64)>,
     single_buffer: bool,
+    recheck_covered: bool,
 ) -> Option<u64> {
     #[cfg(test)]
     if NO_IMPORT_TEST.with(std::cell::Cell::get) {
@@ -2140,16 +2199,18 @@ fn import_span_in(
     if crate::phys::clip::excluded_va(address) {
         return None;
     }
-    let covered = if single_buffer {
-        device_place_for(address, byte_size).map(|(buffer, _)| buffer)
-    } else {
-        device_room(address)
-            .is_some_and(|r| r >= byte_size)
-            .then(|| device_place(address).map(|(buffer, _)| buffer))
-            .flatten()
-    };
-    if let Some(buffer) = covered {
-        return Some(buffer);
+    if recheck_covered {
+        let covered = if single_buffer {
+            device_place_for(address, byte_size).map(|(buffer, _)| buffer)
+        } else {
+            device_room(address)
+                .is_some_and(|r| r >= byte_size)
+                .then(|| device_place(address).map(|(buffer, _)| buffer))
+                .flatten()
+        };
+        if let Some(buffer) = covered {
+            return Some(buffer);
+        }
     }
     if !single_buffer
         && let Some(tile_room) = crate::phys::vram_tiles::device_room(address)
@@ -2158,7 +2219,7 @@ fn import_span_in(
     {
         let gap = address.saturating_add(tile_room);
         if !crate::phys::vram_tiles::owns(gap, 1) {
-            let _ = import_span_in(gap, byte_size - tile_room, None, false);
+            let _ = import_span_in(gap, byte_size - tile_room, None, false, true);
             if device_room(address).is_some_and(|r| r >= byte_size) {
                 return device_place(address).map(|(buffer, _)| buffer);
             }
@@ -2375,7 +2436,8 @@ fn import_span_in(
     }
 
     let vulkan = crate::counters::time(crate::counters::Stage::ImportVulkan);
-    let imported = import_host_memory(queue.device(), import_base, span);
+    let already_pinned = _view_pin.is_some() && import_base == address && span == byte_size;
+    let imported = import_host_memory_with_pin(queue.device(), import_base, span, already_pinned);
     vulkan.done();
     let (import, memory, buffer) = match imported {
         Ok(imported) => imported,
@@ -4258,6 +4320,7 @@ pub(crate) fn devmem_publish(va: u64, len: u64, buffer: u64, device: u64, into: 
             let mut all = IMPORTS.write();
             let mut held = IMPORT_HELD.write();
             window_restore::capture(&all, va, va + len);
+            import_heal::note_cut(&all, va, va + len);
             overlay::insert(&mut all, Some(&mut *held), va, va + len, (buffer, device, into)).1
         };
         for h in orphans {
@@ -4266,6 +4329,7 @@ pub(crate) fn devmem_publish(va: u64, len: u64, buffer: u64, device: u64, into: 
     } else {
         let mut all = IMPORTS.write();
         window_restore::capture(&all, va, va + len);
+        import_heal::note_cut(&all, va, va + len);
         let _ = overlay::insert::<()>(&mut all, None, va, va + len, (buffer, device, into));
     }
     crate::list::heap_roots::on_import_retired(va, va + len);
@@ -4280,13 +4344,16 @@ pub(crate) fn devmem_republish(va: u64, len: u64, buffer: u64, device: u64, into
         let orphans = {
             let mut all = IMPORTS.write();
             let mut held = IMPORT_HELD.write();
+            import_heal::note_cut(&all, va, va + len);
             overlay::insert(&mut all, Some(&mut *held), va, va + len, (buffer, device, into)).1
         };
         for h in orphans {
             crate::remap::retire_unlisted(h, 0);
         }
     } else {
-        let _ = overlay::insert::<()>(&mut IMPORTS.write(), None, va, va + len, (buffer, device, into));
+        let mut all = IMPORTS.write();
+        import_heal::note_cut(&all, va, va + len);
+        let _ = overlay::insert::<()>(&mut all, None, va, va + len, (buffer, device, into));
     }
     crate::list::heap_roots::on_import_retired(va, va + len);
 }
@@ -4307,6 +4374,7 @@ fn window_keeps_held() -> bool {
 pub(crate) fn devmem_retract_for(va: u64, len: u64, limit: std::time::Duration) -> bool {
     title_stamp::window(va, len, false);
     let done = if let Some(mut all) = IMPORTS.try_write_for(limit) {
+        import_heal::note_cut(&all, va, va + len);
         overlay::remove(&mut all, va, va + len);
         true
     } else {
@@ -4322,8 +4390,11 @@ pub(crate) fn devmem_retract_for(va: u64, len: u64, limit: std::time::Duration) 
 pub(crate) fn devmem_retract(va: u64, len: u64, may_wait: bool) {
     title_stamp::window(va, len, false);
     if may_wait {
-        overlay::remove(&mut IMPORTS.write(), va, va + len);
+        let mut all = IMPORTS.write();
+        import_heal::note_cut(&all, va, va + len);
+        overlay::remove(&mut all, va, va + len);
     } else if let Some(mut all) = IMPORTS.try_write() {
+        import_heal::note_cut(&all, va, va + len);
         overlay::remove(&mut all, va, va + len);
     } else {
         let mut q = DEFERRED_RETRACTS.lock();

@@ -34,6 +34,26 @@ pub fn fold(va: u64, views: &[(u64, u64)], dirty: impl IntoIterator<Item = (usiz
     out
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn insert_interval(armed: &mut std::collections::BTreeMap<u64, u64>, s: u64, e: u64) {
+    if e <= s {
+        return;
+    }
+    let (mut ns, mut ne) = (s, e);
+    if let Some((&ps, &pe)) = armed.range(..=s).next_back()
+        && pe >= s
+    {
+        ns = ps;
+        ne = ne.max(pe);
+        armed.remove(&ps);
+    }
+    while let Some((&fs, &fe)) = armed.range(ns..=ne).next() {
+        ne = ne.max(fe);
+        armed.remove(&fs);
+    }
+    armed.insert(ns, ne);
+}
+
 #[cfg(target_os = "linux")]
 pub use linux::Dirty;
 #[cfg(windows)]
@@ -141,8 +161,14 @@ mod linux {
         /// except what is armed already. A failure (a hole, a non-shmem VMA) is reported
         /// and the range simply stays unwatched.
         pub fn arm(&mut self, addr: u64, len: u64) -> Result<(), String> {
+            if len == 0 {
+                return Ok(());
+            }
             let start = addr & !(PAGE - 1);
-            let end = (addr + len).next_multiple_of(PAGE);
+            let end = addr.saturating_add(len).next_multiple_of(PAGE);
+            if end <= start {
+                return Ok(());
+            }
             let mut at = start;
             // Pieces not yet armed.
             let mut todo = Vec::new();
@@ -163,7 +189,7 @@ mod linux {
             }
             for (s, e) in todo {
                 self.arm_piece(s, e - s)?;
-                self.armed.insert(s, e);
+                super::insert_interval(&mut self.armed, s, e);
             }
             Ok(())
         }
@@ -285,6 +311,21 @@ mod tests {
     fn dirty_pages_outside_the_view_are_ignored() {
         let g = fold(V, &[(V, GRANULE)], [(0, V + 2 * GRANULE, V + 3 * GRANULE), (9, V, V + 1)]);
         assert!(g.is_empty());
+    }
+
+    #[test]
+    fn insert_interval_merges_adjacent_and_overlapping_spans() {
+        let mut armed = std::collections::BTreeMap::new();
+        insert_interval(&mut armed, 0x2000, 0x3000);
+        insert_interval(&mut armed, 0x4000, 0x5000);
+        insert_interval(&mut armed, 0x1000, 0x2000); // adjacent left
+        assert_eq!(armed.iter().map(|(&s, &e)| (s, e)).collect::<Vec<_>>(), vec![(0x1000, 0x3000), (0x4000, 0x5000)]);
+        insert_interval(&mut armed, 0x3000, 0x4000); // bridge both
+        assert_eq!(armed.iter().map(|(&s, &e)| (s, e)).collect::<Vec<_>>(), vec![(0x1000, 0x5000)]);
+        insert_interval(&mut armed, 0x2000, 0x6000); // overlap right
+        assert_eq!(armed.iter().map(|(&s, &e)| (s, e)).collect::<Vec<_>>(), vec![(0x1000, 0x6000)]);
+        insert_interval(&mut armed, 0x7000, 0x7000); // empty ignored
+        assert_eq!(armed.iter().map(|(&s, &e)| (s, e)).collect::<Vec<_>>(), vec![(0x1000, 0x6000)]);
     }
 }
 

@@ -84,36 +84,61 @@ impl Ledger {
     /// Page-aligned chunk ranges that are safe to punch: re-armed, and covered by no snapshot whose
     /// view is still readable.
     pub(super) fn punchable(&self) -> Vec<(u64, u64)> {
-        let live: Vec<(u64, u64)> = self.entries.iter().filter(|e| e.2 != State::Rearmed).map(|e| (e.0, e.1)).collect();
+        let mut live: Vec<(u64, u64)> = Vec::new();
+        for &(off, len, state) in &self.entries {
+            if state != State::Rearmed {
+                live.push((off, len));
+            }
+        }
         let mut out: Vec<(u64, u64)> = Vec::new();
-        for e in self.entries.iter().filter(|e| e.2 == State::Rearmed) {
-            let mut pieces = vec![(e.0, e.0 + e.1)];
+        let mut pieces: Vec<(u64, u64)> = Vec::new();
+        let mut next: Vec<(u64, u64)> = Vec::new();
+        for &(off, len, state) in &self.entries {
+            if state != State::Rearmed {
+                continue;
+            }
+            if live.is_empty() {
+                // Inward to whole pages: a partial page may hold bytes of someone else.
+                let (a, b) = (off.div_ceil(PAGE) * PAGE, (off + len) / PAGE * PAGE);
+                if b > a {
+                    out.push((a, b - a));
+                }
+                continue;
+            }
+            pieces.clear();
+            pieces.push((off, off + len));
             for &(lo, n) in &live {
-                pieces = pieces
-                    .into_iter()
-                    .flat_map(|(a, b)| {
-                        if !overlap((a, b - a), (lo, n)) {
-                            return vec![(a, b)];
-                        }
-                        let mut v = Vec::new();
-                        if a < lo {
-                            v.push((a, lo));
-                        }
-                        if b > lo + n {
-                            v.push((lo + n, b));
-                        }
-                        v
-                    })
-                    .collect();
+                if pieces.is_empty() {
+                    break;
+                }
+                next.clear();
+                for &(a, b) in &pieces {
+                    if !overlap((a, b - a), (lo, n)) {
+                        next.push((a, b));
+                        continue;
+                    }
+                    if a < lo {
+                        next.push((a, lo));
+                    }
+                    if b > lo + n {
+                        next.push((lo + n, b));
+                    }
+                }
+                std::mem::swap(&mut pieces, &mut next);
             }
             // Inward to whole pages: a partial page may hold bytes of someone else.
-            out.extend(pieces.into_iter().filter_map(|(a, b)| {
+            for &(a, b) in &pieces {
                 let (a, b) = (a.div_ceil(PAGE) * PAGE, b / PAGE * PAGE);
-                (b > a).then_some((a, b - a))
-            }));
+                if b > a {
+                    out.push((a, b - a));
+                }
+            }
+        }
+        if out.len() <= 1 {
+            return out;
         }
         out.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::new();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(out.len());
         for (a, n) in out {
             match merged.last_mut() {
                 Some(l) if a <= l.0 + l.1 => l.1 = l.1.max(a + n - l.0),

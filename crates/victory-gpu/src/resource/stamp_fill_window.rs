@@ -69,8 +69,10 @@ pub(super) fn window_with(
     if lo < lo_exact && !readable(lo).is_some_and(|e| e >= end) {
         lo = lo_exact;
     }
+    let mut addr_end: Option<Option<u64>> = None;
+    let mut read_addr = || *addr_end.get_or_insert_with(|| readable(address));
     // Up: never past the readable run (which the caller's own `target_end` clip also enforces).
-    hi = match readable(address) {
+    hi = match read_addr() {
         Some(e) => hi.min(e & page).max(end),
         None => end,
     };
@@ -82,7 +84,7 @@ pub(super) fn window_with(
         && e >= lo_exact
     {
         let doubled = b.saturating_add((e - b).saturating_mul(tune.factor.max(2)));
-        let cap = readable(address).map_or(end, |r| r & page);
+        let cap = read_addr().map_or(end, |r| r & page);
         hi = hi.max(doubled.min(cap).min(b.saturating_add(MAX_GROW)));
     }
     // Never swallow the import that starts where the view ends: that is the re-pin the headroom exists to avoid.

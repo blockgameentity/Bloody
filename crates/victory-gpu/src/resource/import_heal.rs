@@ -35,6 +35,37 @@ pub(super) struct Found {
     pub added: usize,
 }
 
+/// Buffers that have had a range split or partially overwritten in `IMPORTS`.
+/// Strict lock order: always acquire under `IMPORTS` (or outside it without acquiring `IMPORTS`).
+static SPLIT_BUFFERS: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
+
+/// Records that `buffer` may now be referenced by multiple ranges in `IMPORTS`.
+pub(super) fn mark_split(buffer: u64) {
+    SPLIT_BUFFERS.lock().get_or_insert_with(Default::default).insert(buffer);
+}
+
+/// Records every buffer in `all` whose range would be partially cut by `lo..hi`.
+pub(super) fn note_cut(all: &Map, lo: u64, hi: u64) {
+    if hi <= lo {
+        return;
+    }
+    for (r, &(buf, _, _)) in all.overlapping(&(lo..hi)) {
+        if r.start < lo || r.end > hi {
+            mark_split(buf);
+        }
+    }
+}
+
+pub(super) fn is_split(buffer: u64) -> bool {
+    SPLIT_BUFFERS.lock().as_ref().is_some_and(|s| s.contains(&buffer))
+}
+
+pub(super) fn clear_split(buffer: u64) {
+    if let Some(s) = SPLIT_BUFFERS.lock().as_mut() {
+        s.remove(&buffer);
+    }
+}
+
 /// Every range of `all` that names `buffer` gets a key in `held` for `owner` (a clone), unless it has one.
 pub(super) fn rekey_survivors<H: Clone>(all: &Map, held: &mut Keyed<H>, buffer: u64, owner: &H, heal: bool) -> Found {
     let mut found = Found { survivors: 0, added: 0 };
@@ -65,6 +96,7 @@ pub(super) struct Retired<H> {
 /// Removes every range of `all` over `lo..hi` (a retire takes the whole range, not the part asked for) and answers the
 /// ranges and what was keyed under their starts; every owner removed is given a key at each range still naming its buffer
 /// (`heal`), so a range cut by a window cannot outlive its memory.
+#[cfg(test)]
 pub(super) fn retire_range<H: Clone>(
     all: &mut Map,
     held: &mut Keyed<H>,
@@ -72,6 +104,31 @@ pub(super) fn retire_range<H: Clone>(
     hi: u64,
     buffer_of: impl Fn(&H) -> u64,
     heal: bool,
+) -> (Vec<std::ops::Range<u64>>, Vec<Retired<H>>) {
+    retire_range_inner(all, held, lo, hi, buffer_of, heal, false)
+}
+
+/// Like [`retire_range`], skipping the full `all.iter()` scan for buffers that [`note_cut`] /
+/// [`mark_split`] never saw split across multiple ranges.
+pub(super) fn retire_range_tracked<H: Clone>(
+    all: &mut Map,
+    held: &mut Keyed<H>,
+    lo: u64,
+    hi: u64,
+    buffer_of: impl Fn(&H) -> u64,
+    heal: bool,
+) -> (Vec<std::ops::Range<u64>>, Vec<Retired<H>>) {
+    retire_range_inner(all, held, lo, hi, buffer_of, heal, true)
+}
+
+fn retire_range_inner<H: Clone>(
+    all: &mut Map,
+    held: &mut Keyed<H>,
+    lo: u64,
+    hi: u64,
+    buffer_of: impl Fn(&H) -> u64,
+    heal: bool,
+    tracked: bool,
 ) -> (Vec<std::ops::Range<u64>>, Vec<Retired<H>>) {
     let ranges: Vec<(std::ops::Range<u64>, u64)> = all.overlapping(&(lo..hi)).map(|(r, &(_, device, _))| (r.clone(), device)).collect();
     for (r, _) in &ranges {
@@ -82,7 +139,15 @@ pub(super) fn retire_range<H: Clone>(
     for (r, device) in &ranges {
         if let Some(owner) = held.remove(&r.start) {
             let buffer = buffer_of(&owner);
-            let found = rekey_survivors(all, held, buffer, &owner, heal);
+            let found = if tracked && !is_split(buffer) {
+                Found { survivors: 0, added: 0 }
+            } else {
+                let f = rekey_survivors(all, held, buffer, &owner, heal);
+                if tracked && f.survivors == 0 {
+                    clear_split(buffer);
+                }
+                f
+            };
             gone.push(Retired { owner, range: r.clone(), device: *device, buffer, found });
         }
     }
@@ -159,3 +224,35 @@ pub(super) fn register() {
 #[cfg(test)]
 #[path = "import_heal_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod tracked_tests {
+    use super::*;
+
+    #[test]
+    fn retire_range_tracked_rekeys_split_buffer_and_clears_when_gone() {
+        let _serial = crate::test_serial::lock();
+        let buf = 0xdead_beef_0001u64;
+        clear_split(buf);
+        let mut all = Map::new();
+        let mut held: Keyed<u64> = Keyed::new();
+        all.insert(0x1000..0x9000, (buf, 0x20_0000, 0));
+        held.insert(0x1000, buf);
+        // Cut a hole in the middle so head and tail share `buf`.
+        note_cut(&all, 0x3000, 0x5000);
+        assert!(is_split(buf));
+        all.remove(0x3000..0x5000);
+        all.insert(0x5000..0x9000, (buf, 0x20_4000, 0x4000));
+        // Retire the head: tail must be rekeyed and `buf` stays marked split until tail goes.
+        let (_, gone) = retire_range_tracked(&mut all, &mut held, 0x1000, 0x3000, |&h| h, true);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].found, Found { survivors: 1, added: 1 });
+        assert_eq!(held.get(&0x5000), Some(&buf));
+        assert!(is_split(buf));
+        // Retire the tail: zero survivors clears split tracking.
+        let (_, gone) = retire_range_tracked(&mut all, &mut held, 0x5000, 0x9000, |&h| h, true);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].found, Found { survivors: 0, added: 0 });
+        assert!(!is_split(buf));
+    }
+}

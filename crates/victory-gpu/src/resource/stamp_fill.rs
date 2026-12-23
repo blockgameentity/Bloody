@@ -165,15 +165,32 @@ pub(super) fn wants(address: u64, size: u64) -> Fill {
         }
     }
     // Step 2: one host import of the view rounded out to a grid cell (`stamp_fill_window`).
-    let live = || super::stamp_fill_window::live_bytes(|b, e| super::import_range(b) == Some((b, e)));
-    let existing = super::import_range(address)
-        .or_else(|| super::import_range((address & !4095).saturating_sub(1)))
-        .filter(|&(_, e)| e >= address & !4095);
     let end = (address + size + 4095) & !4095;
-    let next = super::next_import_start(end, end.saturating_add(512 << 20));
+    let prev = (address & !4095).saturating_sub(1);
+    let next_limit = end.saturating_add(512 << 20);
+    let (existing, next, live) = super::with_imports(|imports| {
+        let range = |a: u64| imports.get_key_value(&a).map(|(r, _)| (r.start, r.end));
+        let existing = range(address)
+            .or_else(|| range(prev))
+            .filter(|&(_, e)| e >= address & !4095);
+        let next = imports
+            .overlapping(&(end..next_limit.max(end + 1)))
+            .map(|(r, _)| r.start.max(end))
+            .min()
+            .unwrap_or(u64::MAX);
+        let live = super::stamp_fill_window::live_bytes(|b, e| range(b) == Some((b, e)));
+        (existing, next, live)
+    });
     let (grid, tune) = super::stamp_fill_window::adapted(address, existing.map(|(b, _)| b), next);
-    let (lo, hi) = super::stamp_fill_window::window_with(address, size, grid, existing, super::readable_end, tune);
-    if live().saturating_add(hi - lo) > cap_bytes() {
+    let (lo, hi) = super::stamp_fill_window::window_with(
+        address,
+        size,
+        grid,
+        existing,
+        |a| if a == address { readable } else { super::readable_end(a) },
+        tune,
+    );
+    if live.saturating_add(hi - lo) > cap_bytes() {
         SKIP_CAP.fetch_add(1, Relaxed);
         return Fill::No;
     }

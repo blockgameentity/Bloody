@@ -159,6 +159,7 @@ pub(super) fn apply<H: Clone>(all: &mut Map, held: &mut overlay::Keyed<H>, cut: 
             let tail = all.get_key_value(&b).filter(|(n, v)| n.start == b && v.0 == *buffer && v.1 == device + (b - a));
             let Some(owner_key) = head.or(tail).map(|(n, _)| n.start) else { continue };
             let owner = held.get(&owner_key).cloned();
+            super::import_heal::mark_split(*buffer);
             all.insert(a..b, (*buffer, device, into));
             if let Some(h) = owner {
                 held.entry(a).or_insert(h);
