@@ -76,12 +76,13 @@ pub(crate) fn set_graphics<'a>(list: usize, shaders: impl Iterator<Item = (&'a s
     if mode() == Mode::Off {
         return;
     }
+    use std::fmt::Write as _;
     let mut name = String::new();
     for (stage, hash) in shaders.filter(|(s, _)| matches!(*s, "mesh" | "vertex" | "pixel")) {
         if !name.is_empty() {
             name.push('+');
         }
-        name.push_str(&format!("{stage}:{}", victory_shaders::names::label(&hash)));
+        let _ = write!(name, "{stage}:{}", victory_shaders::names::label(&hash));
     }
     graphics().lock().insert(list, name);
 }

@@ -403,16 +403,79 @@ fn hits_by_frame() -> bool {
     *V.get_or_init(|| !std::env::var("VICTORY_VRAM_SHADOW_HITS").is_ok_and(|v| v == "thread"))
 }
 
-/// A dispatch's UAV buffer extents `(address, bytes)` (`taint::on_dispatch`).
-pub(crate) fn note_ranges(list: usize, ranges: &[(u64, u64)]) {
-    if !enabled() {
+/// Cached immutable range-filtering config read once per dispatch (`note_dispatch` / `note_ranges`).
+#[derive(Clone, Copy)]
+pub(super) struct RangeCfg {
+    pub(super) hits_by_frame: bool,
+    pub(super) min_bytes: u64,
+    pub(super) max_bytes: u64,
+    pub(super) small_enabled: bool,
+    pub(super) small_only: bool,
+    pub(super) small_min: u64,
+    pub(super) small_max: u64,
+    pub(super) medium_enabled: bool,
+    pub(super) small_kernels_empty: bool,
+}
+
+impl RangeCfg {
+    #[inline]
+    fn is_small_or_medium(&self, len: u64) -> bool {
+        (self.small_enabled && len >= self.small_min && len <= self.small_max && len < self.min_bytes)
+            || (self.medium_enabled && len > self.small_max && len < self.min_bytes && len >= MIN_PAGES * 4096)
+    }
+
+    #[inline]
+    fn is_candidate_len(&self, len: u64) -> bool {
+        len <= self.max_bytes && (self.is_small_or_medium(len) || (len >= self.min_bytes && !self.small_only))
+    }
+
+    #[inline]
+    fn kernel_filter_matters(&self, ranges: &[(u64, u64)]) -> bool {
+        !self.small_kernels_empty && ranges.iter().any(|&(_, len)| self.is_small_or_medium(len))
+    }
+}
+
+pub(super) fn range_cfg() -> &'static RangeCfg {
+    static CFG: OnceLock<RangeCfg> = OnceLock::new();
+    CFG.get_or_init(|| {
+        let small_enabled = small_enabled();
+        let small_kernels_empty = small_kernels().is_empty();
+        RangeCfg {
+            hits_by_frame: hits_by_frame(),
+            min_bytes: min_bytes(),
+            max_bytes: max_bytes(),
+            small_enabled,
+            small_only: small_only(),
+            small_min: small_min(),
+            small_max: small_max(),
+            medium_enabled: small_enabled && !small_kernels_empty && raybin::var("VICTORY_VRAM_SHADOW_MEDIUM").is_none_or(|v| v != "0"),
+            small_kernels_empty,
+        }
+    })
+}
+
+/// Combined dispatch hook for `taint::notes` (caller already checked `enabled()`).
+pub(crate) fn note_dispatch(list: usize, ranges: &[(u64, u64)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let cfg = range_cfg();
+    scratch::note_with(list, ranges, cfg.min_bytes, cfg.max_bytes);
+    note_ranges_with(list, ranges, cfg);
+}
+
+fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg) {
+    if ranges.is_empty() {
+        return;
+    }
+    if ranges.len() <= 4 && !ranges.iter().any(|&(s, l)| s >= 0x10000 && cfg.is_candidate_len(l)) {
         return;
     }
     let mut kernel_ok = None;
-    let frame = if hits_by_frame() { crate::frame::current() } else { u64::MAX };
+    let frame = if cfg.hits_by_frame { crate::frame::current() } else { u64::MAX };
     // A list this thread already noted in this frame, every range of it known: nothing to do (`VICTORY_NOTE_REPEAT`; the
     // kernel filter reads the list's shader, which the list of ranges does not say).
-    let repeat = (super::note_repeat::enabled() && !kernel_filter_matters(ranges)).then(|| {
+    let repeat = (super::note_repeat::enabled() && !cfg.kernel_filter_matters(ranges)).then(|| {
         (super::note_repeat::Repeat::key(ranges), frame.wrapping_add(SEEN_CLEARS.with(std::cell::Cell::get) << 40))
     });
     if let Some((key, epoch)) = repeat
@@ -421,11 +484,13 @@ pub(crate) fn note_ranges(list: usize, ranges: &[(u64, u64)]) {
         return;
     }
     let mut pure = true;
+    let mut fresh_buf: smallvec::SmallVec<[(u64, u64); 8]> = smallvec::SmallVec::new();
+    let mut any_cand = false;
     for &(start, len) in ranges {
-        if start < 0x10000 || len > max_bytes() {
+        if start < 0x10000 || len > cfg.max_bytes {
             continue;
         }
-        if is_small_len(len) || is_medium_len(len) {
+        if cfg.is_small_or_medium(len) {
             let ok = *kernel_ok.get_or_insert_with(|| {
                 let filter = small_kernels();
                 filter.is_empty() || crate::indirect_audit::current_compute_shader(list).is_some_and(|(h, _, _)| kernel_allowed(filter, &h))
@@ -433,32 +498,50 @@ pub(crate) fn note_ranges(list: usize, ranges: &[(u64, u64)]) {
             if !ok {
                 continue;
             }
-        } else if len < min_bytes() || small_only() {
+        } else if len < cfg.min_bytes || cfg.small_only {
             continue;
         }
-        let fresh = SEEN.with(|s| {
+        any_cand = true;
+        fresh_buf.push((start, len));
+    }
+    if any_cand {
+        SEEN.with(|s| {
             let mut s = s.borrow_mut();
-            if s.len() > 1 << 14 {
-                s.clear();
-                SEEN_CLEARS.with(|c| c.set(c.get() + 1));
+            for &(start, len) in &fresh_buf {
+                if s.len() > 1 << 14 {
+                    s.clear();
+                    SEEN_CLEARS.with(|c| c.set(c.get() + 1));
+                }
+                let fresh = match s.entry((start, len)) {
+                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                        if *e.get() == frame {
+                            false
+                        } else {
+                            e.insert(frame);
+                            true
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(frame);
+                        true
+                    }
+                };
+                if !fresh {
+                    continue;
+                }
+                pure = false;
+                life::start_worker();
+                let mut c = CANDS.lock();
+                if c.seen.len() > 4096 {
+                    continue;
+                }
+                let e = c.seen.entry((start, len)).or_insert_with(|| {
+                    C_CANDIDATES.fetch_add(1, Relaxed);
+                    Cand { hits: 0, first: std::time::Instant::now(), frame: u64::MAX - 1, said: false }
+                });
+                e.hit(frame);
             }
-            // By thread (`frame == MAX`): once per thread. By frame: once per thread and frame.
-            s.insert((start, len), frame) != Some(frame)
         });
-        if !fresh {
-            continue;
-        }
-        pure = false;
-        life::start_worker();
-        let mut c = CANDS.lock();
-        if c.seen.len() > 4096 {
-            continue;
-        }
-        let e = c.seen.entry((start, len)).or_insert_with(|| {
-            C_CANDIDATES.fetch_add(1, Relaxed);
-            Cand { hits: 0, first: std::time::Instant::now(), frame: u64::MAX - 1, said: false }
-        });
-        e.hit(frame);
     }
     if pure
         && let Some((key, _)) = repeat
@@ -470,10 +553,9 @@ pub(crate) fn note_ranges(list: usize, ranges: &[(u64, u64)]) {
     }
 }
 
-/// Whether the small-kernel filter decides anything for a list with these ranges: only a range of small or medium size is
-/// proposed by kernel, so a list without one is the same whichever program the list holds (`note_repeat` may skip it).
+#[cfg(test)]
 fn kernel_filter_matters(ranges: &[(u64, u64)]) -> bool {
-    !small_kernels().is_empty() && ranges.iter().any(|&(_, len)| is_small_len(len) || is_medium_len(len))
+    range_cfg().kernel_filter_matters(ranges)
 }
 
 /// The candidates ripe for a shadow now, removed from the list. One that has waited long without the hits is

@@ -218,10 +218,19 @@ pub(crate) fn flush(t: &Tally) {
     }
 }
 
-/// `(every, on)` from `VICTORY_PLACEMENT_STATS` / `VICTORY_PLACEMENT_EVERY`.
+/// `(every, mask)` from `VICTORY_PLACEMENT_STATS` / `VICTORY_PLACEMENT_EVERY`.
+/// `mask` is `every - 1` when `every` is a power of two, else `u64::MAX` (fall back to `%`).
+fn every_cfg() -> (u64, u64) {
+    static E: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *E.get_or_init(|| {
+        let e = every_from(std::env::var("VICTORY_PLACEMENT_STATS").ok().as_deref(), std::env::var("VICTORY_PLACEMENT_EVERY").ok().as_deref());
+        let mask = if e.is_power_of_two() { e - 1 } else { u64::MAX };
+        (e, mask)
+    })
+}
+
 fn every() -> u64 {
-    static E: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *E.get_or_init(|| every_from(std::env::var("VICTORY_PLACEMENT_STATS").ok().as_deref(), std::env::var("VICTORY_PLACEMENT_EVERY").ok().as_deref()))
+    every_cfg().0
 }
 
 fn every_from(stats: Option<&str>, every: Option<&str>) -> u64 {
@@ -241,10 +250,15 @@ pub(crate) fn census_enabled() -> bool {
     every() != 0
 }
 
+#[inline]
 fn census_frame() -> Option<u64> {
-    let e = every();
+    let (e, mask) = every_cfg();
+    if e == 0 {
+        return None;
+    }
     let f = crate::frame::current();
-    due(f, e).then_some(f)
+    let hit = if mask != u64::MAX { f & mask == 0 } else { f % e == 0 };
+    hit.then_some(f)
 }
 
 thread_local! {
@@ -252,6 +266,22 @@ thread_local! {
     static MEMO: RefCell<(u64, FxHashMap<(u64, u64), Class>)> = RefCell::new((u64::MAX, FxHashMap::default()));
     static DRAW_N: Cell<u64> = const { Cell::new(0) };
     static STAMP_BATCH: Cell<[u64; 4]> = const { Cell::new([0; 4]) };
+    static LAST_SEEN_FRAME: Cell<u64> = const { Cell::new(u64::MAX) };
+    static DISPATCH_BATCH: Cell<u64> = const { Cell::new(0) };
+    static UNRESOLVED_BATCH: Cell<u64> = const { Cell::new(0) };
+    /// Reusable `(writes, reads)` scratch buffers for `on_dispatch`.
+    static DISPATCH_SCRATCH: RefCell<(Vec<(u64, u64)>, Vec<(u64, u64)>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+}
+
+fn flush_local_counts() {
+    let d = DISPATCH_BATCH.replace(0);
+    if d != 0 {
+        DISPATCHES.fetch_add(d, Relaxed);
+    }
+    let u = UNRESOLVED_BATCH.replace(0);
+    if u != 0 {
+        UNRESOLVED.fetch_add(u, Relaxed);
+    }
 }
 
 /// Where `[address, address + len)` lives now.
@@ -298,7 +328,14 @@ fn register() {
     ONCE.call_once(|| crate::counters::register_provider(fields));
 }
 
+#[inline]
 fn note_frame(frame: u64) {
+    if LAST_SEEN_FRAME.get() == frame {
+        return;
+    }
+    LAST_SEEN_FRAME.set(frame);
+    register();
+    flush_local_counts();
     // A load first: every census-frame dispatch of every thread comes here, and the swap writes a shared line.
     if LAST_FRAME.load(Relaxed) != frame && LAST_FRAME.swap(frame, Relaxed) != frame {
         FRAMES.fetch_add(1, Relaxed);
@@ -327,38 +364,52 @@ fn skipped_apart() -> bool {
 /// A compute dispatch of `list` is being recorded.
 pub(crate) fn on_dispatch(list: usize) {
     let Some(frame) = census_frame() else { return };
-    register();
     note_frame(frame);
+    let d = DISPATCH_BATCH.get() + 1;
+    if d >= 64 {
+        DISPATCH_BATCH.set(0);
+        DISPATCHES.fetch_add(d, Relaxed);
+        let u = UNRESOLVED_BATCH.replace(0);
+        if u != 0 {
+            UNRESOLVED.fetch_add(u, Relaxed);
+        }
+    } else {
+        DISPATCH_BATCH.set(d);
+    }
     // `taint::on_dispatch` ran first: its walk of this dispatch's tables answers (`VICTORY_CENSUS_HANDOFF`).
-    let (writes, reads) = crate::taint::written_and_read_after_hook(list);
-    crate::bvh_audit::on_dispatch(list, &writes, &reads);
-    DISPATCHES.fetch_add(1, Relaxed);
-    if writes.is_empty() && reads.is_empty() {
-        UNRESOLVED.fetch_add(1, Relaxed);
-        return;
-    }
-    let skipped = skipped_apart() && crate::taint::policy_skipped(list);
-    crate::placement_kernels::on_dispatch(list, &writes, &reads, skipped, |a, n| memo_classify(frame, a, n));
-    if defer::enabled() {
-        if skipped {
-            defer::note_skipped(frame, &writes, &reads);
-        } else {
-            defer::note(frame, &writes, &reads, 1);
-        }
-        return;
-    }
-    if skipped {
-        let mut t = Tally::default();
-        for (list, access) in [(&writes, Access::Write), (&reads, Access::Read)] {
-            for &(a, n) in list.iter().filter(|v| v.1 != 0 && v.0 >= 0x10000) {
-                t.add_skipped(access, memo_classify(frame, a, n), n, 1);
+    DISPATCH_SCRATCH.with(|scratch| {
+        let mut s = scratch.borrow_mut();
+        let (writes, reads) = &mut *s;
+        crate::taint::with_written_and_read_after_hook(list, writes, reads, |writes, reads| {
+            crate::bvh_audit::on_dispatch(list, writes, reads);
+            if writes.is_empty() && reads.is_empty() {
+                UNRESOLVED_BATCH.set(UNRESOLVED_BATCH.get() + 1);
+                return;
             }
-        }
-        flush(&t);
-        return;
-    }
-    flush(&census(&writes, &reads, 1, &mut |a, n| memo_classify(frame, a, n)));
-    crate::placement_np::count(&writes, &reads, 1);
+            let skipped = skipped_apart() && crate::taint::policy_skipped(list);
+            crate::placement_kernels::on_dispatch(list, writes, reads, skipped, |a, n| memo_classify(frame, a, n));
+            if defer::enabled() {
+                if skipped {
+                    defer::note_skipped(frame, writes, reads);
+                } else {
+                    defer::note(frame, writes, reads, 1);
+                }
+                return;
+            }
+            if skipped {
+                let mut t = Tally::default();
+                for (list, access) in [(writes, Access::Write), (reads, Access::Read)] {
+                    for &(a, n) in list.iter().filter(|v| v.1 != 0 && v.0 >= 0x10000) {
+                        t.add_skipped(access, memo_classify(frame, a, n), n, 1);
+                    }
+                }
+                flush(&t);
+                return;
+            }
+            flush(&census(writes, reads, 1, &mut |a, n| memo_classify(frame, a, n)));
+            crate::placement_np::count(writes, reads, 1);
+        });
+    });
 }
 
 /// A draw of `list` is being recorded: one in [`DRAW_SAMPLE`] is resolved (reads only: a draw's
@@ -370,7 +421,6 @@ pub(crate) fn on_draw(list: usize) {
     if n % DRAW_SAMPLE != 0 {
         return;
     }
-    register();
     note_frame(frame);
     let (_, reads) = crate::taint::written_and_read(list, false);
     crate::bvh_audit::on_draw(list, &reads);
@@ -401,6 +451,7 @@ pub(crate) fn note_stamp(tile: bool, bytes: u64) {
 }
 
 fn fields(out: &mut Vec<(String, u64)>) {
+    flush_local_counts();
     out.push(("placement.frames".into(), FRAMES.load(Relaxed)));
     out.push(("placement.every".into(), every()));
     out.push(("placement.dispatches".into(), DISPATCHES.load(Relaxed)));

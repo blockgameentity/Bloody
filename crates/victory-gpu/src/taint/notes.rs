@@ -27,8 +27,7 @@ pub(super) fn run(list: usize, tables: &mut walk::Cache) {
             // The exact extents of the buffers a dispatch writes (`VICTORY_VRAM_SHADOW`).
             for ranges in [&r.uav, &r.uav_placed, extra] {
                 if some(ranges) {
-                    crate::phys::vram_shadow::scratch::note(list, ranges);
-                    crate::phys::vram_shadow::note_ranges(list, ranges);
+                    crate::phys::vram_shadow::note_dispatch(list, ranges);
                 }
             }
             mark(P::Shadow);

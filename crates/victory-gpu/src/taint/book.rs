@@ -129,6 +129,12 @@ impl Book {
     /// Keeps `quick` in step with this book from now on (it describes this book's current frame).
     pub(crate) fn with_quick(mut self, quick: &'static Quick) -> Self {
         quick.reset(self.frame);
+        quick.clear_ready();
+        for (&list, &(_, bound)) in &self.pipelines {
+            if bound == Bound::Ready {
+                quick.set_ready(list, true);
+            }
+        }
         self.quick = Some(quick);
         self
     }
@@ -151,6 +157,9 @@ impl Book {
     pub(crate) fn set_pipeline(&mut self, list: usize, hash: impl Into<Arc<str>>, bound: Bound) {
         self.pipelines.insert(list, (hash.into(), bound));
         self.accumulating.remove(&list);
+        if let Some(q) = self.quick {
+            q.set_ready(list, bound == Bound::Ready);
+        }
     }
 
     /// The program `list` bound updates memory with atomics (see [`super::accumulates`]).
@@ -195,6 +204,9 @@ impl Book {
         self.roll(frame);
         if let Some(q) = self.quick {
             q.note(ranges, true);
+            if !ranges.is_empty() {
+                q.note_tainted();
+            }
         }
         push(&mut self.ranges, producer, ranges);
     }
@@ -256,6 +268,11 @@ impl Book {
                 }
             }
             self.ranges = out;
+        }
+        if self.ranges.is_empty()
+            && let Some(q) = self.quick
+        {
+            q.clear_tainted();
         }
         changed
     }

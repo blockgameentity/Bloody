@@ -24,6 +24,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Re
 const MAX_PAGES: u64 = 64;
 const SHIFTS: [u32; 3] = [16, 22, 28];
 const BITS: [u32; 3] = [19, 16, 14];
+/// Direct-mapped cache of lists currently bound to a `Bound::Ready` compute pipeline.
+/// Power of two; `0` means empty/unknown (conservative: caller takes the book lock).
+const READY_BITS: u32 = 10;
+const READY_SLOTS: usize = 1 << READY_BITS;
 
 struct Level {
     words: Box<[AtomicU64]>,
@@ -41,11 +45,19 @@ pub(crate) struct Quick {
     wild: AtomicBool,
     /// The frame holds tainted ranges or policy writes (what `any_for_draws` answers).
     draws: AtomicBool,
+    /// The frame holds actual tainted ranges in `Book::ranges` (what `Book::any` answers).
+    has_tainted: AtomicBool,
+    /// Lists known to be bound to `Bound::Ready` (collisions safely fall back to the book lock).
+    ready: Box<[AtomicU64]>,
 }
 
 fn slot(page: u64, bits: u32) -> (usize, u64) {
     let h = page.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - bits);
     ((h >> 6) as usize, 1u64 << (h & 63))
+}
+
+fn ready_slot(list: usize) -> usize {
+    ((list as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - READY_BITS)) as usize
 }
 
 fn pages(start: u64, len: u64, shift: u32) -> (u64, u64) {
@@ -69,6 +81,8 @@ impl Quick {
             huge: AtomicBool::new(false),
             wild: AtomicBool::new(false),
             draws: AtomicBool::new(false),
+            has_tainted: AtomicBool::new(false),
+            ready: (0..READY_SLOTS).map(|_| AtomicU64::new(0)).collect(),
         }
     }
 
@@ -84,6 +98,7 @@ impl Quick {
         self.huge.store(false, Relaxed);
         self.wild.store(false, Relaxed);
         self.draws.store(false, Relaxed);
+        self.has_tainted.store(false, Relaxed);
         self.epoch.fetch_add(1, Relaxed);
         self.frame.store(frame, Release);
     }
@@ -115,6 +130,54 @@ impl Quick {
         if draws && !ranges.is_empty() {
             self.draws.store(true, Relaxed);
         }
+    }
+
+    /// `Book::ranges` received a non-empty entry in the current frame (called under the book lock).
+    pub(crate) fn note_tainted(&self) {
+        self.has_tainted.store(true, Release);
+    }
+
+    /// `Book::ranges` became empty after a clear (called under the book lock).
+    pub(crate) fn clear_tainted(&self) {
+        self.has_tainted.store(false, Release);
+    }
+
+    /// Whether `Book::any(frame)` could return `true` (exact for the current frame; false for any other frame,
+    /// since rolling to that frame clears `Book::ranges`).
+    #[inline]
+    pub(crate) fn any(&self, frame: u64) -> bool {
+        self.frame.load(Acquire) == frame && self.has_tainted.load(Acquire)
+    }
+
+    /// Updates the lock-free cache of `Bound::Ready` lists (called under the book lock, before releasing it).
+    pub(crate) fn set_ready(&self, list: usize, ready: bool) {
+        if list == 0 {
+            return;
+        }
+        let key = list as u64;
+        let slot = &self.ready[ready_slot(list)];
+        if ready {
+            if slot.load(Relaxed) != key {
+                slot.store(key, Release);
+            }
+        } else if slot.load(Relaxed) == key {
+            slot.store(0, Release);
+        }
+    }
+
+    /// Forgets all cached ready lists (when a new `Book` is attached to this `Quick`).
+    pub(crate) fn clear_ready(&self) {
+        for slot in self.ready.iter() {
+            if slot.load(Relaxed) != 0 {
+                slot.store(0, Release);
+            }
+        }
+    }
+
+    /// Whether `list` is guaranteed to be bound to `Bound::Ready` (false negatives safely fall back to the book lock).
+    #[inline]
+    pub(crate) fn is_ready(&self, list: usize) -> bool {
+        list != 0 && self.ready[ready_slot(list)].load(Acquire) == list as u64
     }
 
     /// How many times the summary was reset (read under the book lock to be exact).

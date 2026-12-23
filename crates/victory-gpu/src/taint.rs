@@ -435,6 +435,16 @@ fn on_dispatch_with(list: usize, tables: &mut walk::Cache) {
         return;
     }
     let frame = crate::frame::current();
+    // Lock-free steady state: a ready pipeline on a frame with no tainted ranges needs no book lock (`VICTORY_TAINT_QUICK=0` = lock).
+    if quick::enabled() {
+        let q = quick_summary();
+        if !q.any(frame) && q.is_ready(list) {
+            quick_answered();
+            mark(P::Book);
+            mark(P::Clear);
+            return;
+        }
+    }
     let (dropped, any, clears) = {
         let mut b = book_lock();
         // One lock for the lookup and the count, and no `Arc` clone (`VICTORY_TAINT_DROP_FAST`): a policy drop took the book twice.
@@ -582,4 +592,4 @@ pub(crate) fn dispatch_writes(list: usize) -> Option<Vec<(u64, u64)>> {
 }
 
 mod census;
-pub(crate) use census::{policy_skipped, written_and_read, written_and_read_after_hook};
+pub(crate) use census::{policy_skipped, with_written_and_read_after_hook, written_and_read, written_and_read_after_hook};
