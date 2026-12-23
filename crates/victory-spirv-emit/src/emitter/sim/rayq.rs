@@ -12,7 +12,6 @@
 use super::mem::Hooks;
 use super::step::Inv;
 use super::Val;
-use victory_shader::bvh;
 
 /// One triangle of the scene a structure holds, in world space.
 #[derive(Clone, Copy, Debug)]
@@ -25,7 +24,16 @@ pub struct RayTriangle {
     pub custom: u32,
     pub contribution: u32,
     pub mask: u8,
+    /// Object to world, as an instance record gives it; `vertices` are object
+    /// space.
+    pub transform: [[f32; 4]; 3],
+    /// The D3D12 instance flags: cull disable 1, flip facing 2, force opaque
+    /// 4, force non-opaque 8.
+    pub flags: u8,
 }
+
+/// The transform of an instance that moves nothing.
+pub const IDENTITY: [[f32; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
 
 #[derive(Clone, Copy, Debug)]
 struct Hit {
@@ -59,27 +67,65 @@ const CULL_OPAQUE: u32 = 0x40;
 const CULL_NON_OPAQUE: u32 = 0x80;
 const SKIP_TRIANGLES: u32 = 0x100;
 
+const CULL_DISABLE: u8 = 1;
+const FLIP_FACING: u8 = 2;
+const INSTANCE_OPAQUE: u8 = 4;
+const INSTANCE_NON_OPAQUE: u8 = 8;
+
+/// `(t, [u, v], clockwise)` where the ray meets the triangle, by Möller and
+/// Trumbore in double precision: a routine of its own, sharing nothing with
+/// the node test the console side runs (`bvh::triangle`).
+fn meet(vertices: &[[f32; 3]; 3], origin: [f64; 3], direction: [f64; 3]) -> Option<(f64, [f64; 2], bool)> {
+    let sub = |p: [f64; 3], q: [f64; 3]| [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+    let cross = |p: [f64; 3], q: [f64; 3]| [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]];
+    let dot = |p: [f64; 3], q: [f64; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let [a, b, c] = vertices.map(|v| v.map(f64::from));
+    let (e1, e2) = (sub(b, a), sub(c, a));
+    let p = cross(direction, e2);
+    let det = dot(e1, p);
+    if det == 0.0 || !det.is_finite() {
+        return None;
+    }
+    let s = sub(origin, a);
+    let q = cross(s, e1);
+    let (u, v, t) = (dot(s, p) / det, dot(direction, q) / det, dot(e2, q) / det);
+    // `det` is minus the normal along the ray: positive for a triangle seen
+    // clockwise, the front.
+    (u >= 0.0 && v >= 0.0 && u + v <= 1.0).then_some((t, [u, v], det > 0.0))
+}
+
+/// The ray in the space of an instance placed by `m`: the adjugate inverse.
+fn object_ray(m: &[[f32; 4]; 3], origin: [f32; 3], direction: [f32; 3]) -> ([f64; 3], [f64; 3]) {
+    let a = |r: usize, c: usize| f64::from(m[r][c]);
+    let cofactor = |r: usize, c: usize| {
+        let (r1, r2, c1, c2) = ((r + 1) % 3, (r + 2) % 3, (c + 1) % 3, (c + 2) % 3);
+        a(r1, c1) * a(r2, c2) - a(r1, c2) * a(r2, c1)
+    };
+    let det: f64 = (0..3).map(|c| a(0, c) * cofactor(0, c)).sum();
+    let inverse = |v: [f64; 3]| [0, 1, 2].map(|r| (0..3).map(|c| cofactor(c, r) * v[c]).sum::<f64>() / det);
+    let moved = [0, 1, 2].map(|r| f64::from(origin[r]) - a(r, 3));
+    (inverse(moved), inverse(direction.map(f64::from)))
+}
+
 impl Query {
     fn crossing(&self, k: usize) -> Option<Hit> {
         let tri = &self.scene[k];
         if u32::from(tri.mask) & self.mask == 0 || self.flags & SKIP_TRIANGLES != 0 {
             return None;
         }
-        let ray = bvh::Ray::new(self.origin, self.direction, self.tmax);
-        let [n, d, i, j] = bvh::triangle(&tri.vertices, &ray);
-        let t = n / d;
+        let (origin, direction) = object_ray(&tri.transform, self.origin, self.direction);
+        let (t, bary, clockwise) = meet(&tri.vertices, origin, direction)?;
+        let t = t as f32;
         let limit = self.committed.map_or(self.tmax, |c| c.t);
         if !(t.is_finite() && t > self.tmin && t < limit) {
             return None;
         }
-        let [a, b, c] = tri.vertices;
-        let e = |p: [f32; 3]| [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
-        let (u, v) = (e(b), e(c));
-        let normal = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-        // Clockwise seen from the origin is the front (DXR's default, Vulkan's too).
-        let front = normal.iter().zip(self.direction).map(|(n, d)| n * d).sum::<f32>() < 0.0;
+        // Facing is the object space winding (clockwise is the front), so a
+        // mirroring transform leaves it; the instance may turn it over.
+        let front = clockwise != (tri.flags & FLIP_FACING != 0);
         let culled = if front { CULL_FRONT } else { CULL_BACK };
-        (self.flags & culled == 0).then_some(Hit { triangle: k, t, bary: [i / d, j / d], front })
+        let kept = tri.flags & CULL_DISABLE != 0 || self.flags & culled == 0;
+        kept.then_some(Hit { triangle: k, t, bary: bary.map(|x| x as f32), front })
     }
 
     fn proceed(&mut self) -> bool {
@@ -88,7 +134,15 @@ impl Query {
             let k = self.next;
             self.next += 1;
             let Some(hit) = self.crossing(k) else { continue };
-            let opaque = self.flags & FORCE_OPAQUE != 0 || (self.flags & FORCE_NON_OPAQUE == 0 && self.scene[k].opaque);
+            // The ray's force flags go before the instance's, those before the
+            // geometry's bit.
+            let tri = self.scene[k];
+            let instance = match tri.flags {
+                f if f & INSTANCE_OPAQUE != 0 => true,
+                f if f & INSTANCE_NON_OPAQUE != 0 => false,
+                _ => tri.opaque,
+            };
+            let opaque = self.flags & FORCE_OPAQUE != 0 || (self.flags & FORCE_NON_OPAQUE == 0 && instance);
             if self.flags & (if opaque { CULL_OPAQUE } else { CULL_NON_OPAQUE }) != 0 {
                 continue;
             }

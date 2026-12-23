@@ -90,7 +90,7 @@ pub(super) fn run_to_entry(p: &Program, k: usize, scene: &Scene, seed: u64, tabl
 pub(super) fn extent(scene: &Scene, seed: u64) -> (f32, f32) {
     // The exact bounds, on the one triangle a ray meets at exactly t = 3: t min
     // on it, one step past it, and t max on it.
-    if seed % 9 == 8 {
+    if seed % 9 == 8 && scene.instances.is_empty() {
         return [(3.0, T_MAX), (3.0f32.next_up(), T_MAX), (T_MIN, 3.0)][(seed / 9 % 3) as usize];
     }
     let mut t: Vec<f32> = scene.crossed().iter().filter_map(|&n| scene.crossing(n)).map(|c| c.0).collect();
@@ -171,8 +171,9 @@ pub(super) fn follow(tags: &mut [u32], next: &mut u32, i: &Instruction, writes: 
 pub(super) const SKIPPED: &str = "the walk did not reach ";
 
 /// Every node test reads the ray the query is given, whatever registers the walk
-/// took it through after E: the scene's instance moves nothing, and the first
-/// test's extent is the ray's t max.
+/// took it through after E: the world ray, or below an instance the ray as that
+/// instance moves it. The first test is the top level's: the world ray, its
+/// extent the ray's t max.
 pub(super) fn node_ray(i: &Instruction, wave: &Wave, scene: &Scene, t_max: Option<f32>) -> Result<(), String> {
     let gfx10::Fields::Image { addr, .. } = i.fields(false) else { return Err("no node test".into()) };
     let regs: Vec<u8> = addr
@@ -188,7 +189,13 @@ pub(super) fn node_ray(i: &Instruction, wave: &Wave, scene: &Scene, t_max: Optio
     let held = |r: u8| wave.vgpr[usize::from(r)][0];
     let read: Vec<u32> = regs[tail + 1..tail + 7].iter().map(|&r| held(r)).collect();
     // (-0 moved through an instance is +0.)
-    let same = read.iter().zip(&want).all(|(a, b)| f32::from_bits(*a) == f32::from_bits(*b));
+    let mut same = read.iter().zip(&want).all(|(a, b)| f32::from_bits(*a) == f32::from_bits(*b));
+    if !same && t_max.is_none() {
+        same = scene.instances.iter().any(|placed| {
+            let (o, d) = placed.ray(scene.origin, scene.direction);
+            read.iter().zip(o.iter().chain(&d)).all(|(a, b)| (f32::from_bits(*a) - b).abs() <= 1e-4 * b.abs().max(1.0))
+        });
+    }
     if !same {
         return Err(format!("node test at {:#x} ({:?}) reads {read:x?}, the ray is {want:x?}", i.offset, &regs[tail + 1..tail + 7]));
     }

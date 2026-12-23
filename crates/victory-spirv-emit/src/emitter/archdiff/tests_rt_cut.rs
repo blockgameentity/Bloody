@@ -64,6 +64,8 @@ struct Triangle {
     opaque: bool,
     geometry: u32,
     primitive: u32,
+    /// Its instance in [`Scene::instances`].
+    instance: usize,
 }
 
 #[derive(Clone)]
@@ -73,6 +75,9 @@ struct Scene {
     custom: u32,
     origin: [f32; 3],
     direction: [f32; 3],
+    /// Placed instances; none: one instance of every triangle, unmoved, with
+    /// `contribution` and `custom`.
+    instances: Vec<world::Instance>,
 }
 
 impl Scene {
@@ -89,6 +94,7 @@ impl Scene {
                     opaque: r.next() % 2 == 0,
                     geometry: r.next() % 3,
                     primitive: k * 2,
+                    instance: 0,
                 }
             })
             .collect();
@@ -98,12 +104,15 @@ impl Scene {
             custom: r.next() % 48,
             origin: [r.within(-0.5, 0.5), r.within(-0.5, 0.5), -1.0],
             direction: [r.within(-0.2, 0.2), r.within(-0.2, 0.2), 1.0],
+            instances: Vec::new(),
         }
     }
 
     /// `(t, i, j)` where the ray crosses the triangle's front or back.
     fn crossing(&self, k: usize) -> Option<(f32, f32, f32)> {
-        let ray = Ray::new(self.origin, self.direction, T_MAX);
+        let placed = self.instances.get(self.triangles[k].instance);
+        let (origin, direction) = placed.map_or((self.origin, self.direction), |i| i.ray(self.origin, self.direction));
+        let ray = Ray::new(origin, direction, T_MAX);
         let [n, d, i, j] = bvh::triangle(&self.triangles[k].vertices, &ray);
         let t = n / d;
         (t.is_finite() && (T_MIN..T_MAX).contains(&t)).then(|| (t, i / d, j / d))
@@ -116,6 +125,9 @@ impl Scene {
     /// Lays the two levels out: top header and instance, bottom box node and
     /// one single-triangle node per triangle.
     fn write(&self, mem: &mut Mem) {
+        if !self.instances.is_empty() {
+            return self.write_instances(mem);
+        }
         let mut word = |at: u64, v: u32| mem.poke(at, 4, u64::from(v));
         for at in (0..0x400).step_by(4) {
             word(TLAS + at, 0);
@@ -473,6 +485,8 @@ fn rt_cut_notices_an_output_left_out() {
     }
 }
 
+#[path = "tests_rt_world.rs"]
+mod world;
 #[path = "tests_rt_sim.rs"]
 mod sim_run;
 #[path = "tests_rt_listed.rs"]
