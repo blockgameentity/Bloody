@@ -744,12 +744,28 @@ pub(crate) fn cse_pure_dom_mode(bytes: &[u8], preserve_local_idx: bool) -> Optio
     if !any_change {
         return None;
     }
+    const OP_NAME: u32 = 5;
+    const OP_DECORATE: u32 = 71;
+    const OP_DECORATE_ID: u32 = 332;
+    const OP_DECORATE_STRING: u32 = 5632;
+    let mut dropped_ids: HashSet<u32> = HashSet::with_capacity(drop_inst.len());
+    for &idx in &drop_inst {
+        if let Some(id) = def_id(&w, insts[idx]) {
+            dropped_ids.insert(id);
+        }
+    }
     let mut out = Vec::with_capacity(w.len());
     out.extend_from_slice(&w[..5]);
     for (idx, &i) in insts.iter().enumerate() {
-        if !drop_inst.contains(&idx) {
-            out.extend_from_slice(&w[i.at..i.at + i.len]);
+        if drop_inst.contains(&idx) {
+            continue;
         }
+        if matches!(i.op, OP_NAME | OP_DECORATE | OP_DECORATE_ID | OP_DECORATE_STRING)
+            && ops_of(&w, i).first().is_some_and(|id| dropped_ids.contains(id))
+        {
+            continue;
+        }
+        out.extend_from_slice(&w[i.at..i.at + i.len]);
     }
     Some(to_bytes(&out))
 }
