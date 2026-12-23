@@ -1,4 +1,4 @@
-//! `VICTORY_FINITE_FLOW=1` (default off; keyed in both shader caches): an exact
+//! `VICTORY_FINITE_FLOW` (default on, `=0` off; keyed in both shader caches): an exact
 //! inter-block forward dataflow pass over the IR's SSA values that computes
 //! sound outward-rounded `f32` intervals plus `NaN` / `-0.0` / zero-or-denormal
 //! flags, then projects them into the [`super::finite`] fact bits.
@@ -33,9 +33,9 @@ use super::finite_flow_int::{
 };
 use super::operands::{const_value, register_of};
 
-/// Whether `VICTORY_FINITE_FLOW=1` is enabled (default off).
+/// Whether `VICTORY_FINITE_FLOW` is on (the default; `0`, `off`, `false` = off).
 pub fn enabled() -> bool {
-    std::env::var_os("VICTORY_FINITE_FLOW").is_some_and(|v| v == "1")
+    super::switch::default_on("VICTORY_FINITE_FLOW")
 }
 
 /// Abstract domain for a 32-bit float value.

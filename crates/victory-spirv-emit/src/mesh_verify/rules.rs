@@ -13,11 +13,11 @@ const UMIN: u32 = 38;
 /// Loop bounds above this are not bounds (the default is 65,535).
 const MAX_BOUND: u32 = 1 << 20;
 
-fn def<'a>(m: &Module<'a>, id: u32) -> Option<Instruction<'a>> {
+pub(super) fn def<'a>(m: &Module<'a>, id: u32) -> Option<Instruction<'a>> {
     m.def.get(&id).copied()
 }
 
-fn const_of(m: &Module, id: u32) -> Option<u32> {
+pub(super) fn const_of(m: &Module, id: u32) -> Option<u32> {
     m.consts.get(&id).copied()
 }
 
@@ -329,12 +329,12 @@ fn loop_bounded(m: &Module, f: &Func, h: usize) -> bool {
         if add.op != Op::IAdd as u32 {
             continue;
         }
-        let Some(ld) = [a[2], a[3]].iter().find_map(|&l| def(m, l).filter(|l| is(l, Op::Load))) else {
-            continue;
+        let ld = [a[2], a[3]].iter().find_map(|&l| def(m, l).filter(|l| is(l, Op::Load)));
+        let var = ld.map(|l| l.operands()[2]);
+        let stored = |v: u32| {
+            f.ins.iter().any(|i| is(i, Op::Store) && i.operands()[0] == v && i.operands()[1] == c[2])
         };
-        let var = ld.operands()[2];
-        let stored = f.ins.iter().any(|i| is(i, Op::Store) && i.operands()[0] == var && i.operands()[1] == c[2]);
-        if !stored {
+        if !var.map_or_else(|| super::phi_counter::counts(m, f, h, &in_loop, c[2]), stored) {
             continue;
         }
         // No cycle through `h` avoids this test.
@@ -353,12 +353,12 @@ fn loop_bounded(m: &Module, f: &Func, h: usize) -> bool {
         if x == h {
             cyc = false;
         }
-        // The counter is zeroed outside the loop.
-        let zeroed = f.blocks.iter().enumerate().any(|(b, blk)| {
+        // The counter is zeroed outside the loop (`phi_counter` checked its own).
+        let zeroed = var.is_none() || f.blocks.iter().enumerate().any(|(b, blk)| {
             !in_loop[b]
                 && f.ins[blk.first..blk.end]
                     .iter()
-                    .any(|i| is(i, Op::Store) && i.operands()[0] == var && const_of(m, i.operands()[1]) == Some(0))
+                    .any(|i| is(i, Op::Store) && Some(i.operands()[0]) == var && const_of(m, i.operands()[1]) == Some(0))
         });
         if !cyc && zeroed {
             return true;

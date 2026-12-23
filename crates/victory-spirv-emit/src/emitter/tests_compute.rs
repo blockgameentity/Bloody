@@ -51,6 +51,7 @@ fn run(words: &[u32], thread: [u32; 3], group: [u32; 3], regs: &[Reg]) -> Vec<u3
             };
             match outcome.vars.get(&id) {
                 Some(Val::Int(v)) => *v,
+                Some(Val::Float(v)) => v.to_bits(),
                 other => panic!("{reg:?} holds {other:?}"),
             }
         })

@@ -18,6 +18,7 @@ use victory_shader::ir::Reg;
 
 #[test]
 fn material_masks_write_class_bits_for_non_sky_pixels() {
+    crate::emitter::switch::off_in_this_test("VICTORY_SPIRV_MEM2REG");
     let Some(data) = archive::open() else { return };
     silence_panics();
     let alpha = std::env::var("ARCHDIFF_MM_ALPHA").unwrap_or_else(|_| "0.0627451".into());

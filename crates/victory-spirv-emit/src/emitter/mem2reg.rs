@@ -1,9 +1,14 @@
-//! Pruned SSA (`DF+ ∩ live_in`) with trivial-phi folding for scalar/vector/struct
-//! `Function` locals under `VICTORY_SPIRV_MEM2REG=1`.
+//! Pruned SSA (`DF+ ∩ live_in`) with trivial-phi folding for scalar/vector/struct `Function` locals.
+//!
+//! `VICTORY_SPIRV_MEM2REG` (keyed in both shader caches): unset = only the bounded pass at the end of the
+//! pipeline ([`super::mem2reg_late`]); `1` = also this pass, unbounded, right after `reg_opt`; `0`, `off`,
+//! `false` = neither.
 use rspirv::binary::Assemble;
 use rspirv::dr::{Function, Instruction, Operand, load_bytes};
 use rspirv::spirv::{Op, StorageClass};
 use victory_spirv::det::{HashMap, HashSet};
+
+use super::mem2reg_cfg::{Cfg, build_cfg};
 
 pub(crate) fn apply(bytes: &mut Vec<u8>) {
     if std::env::var_os("VICTORY_SPIRV_MEM2REG").is_some_and(|v| v == "1")
@@ -15,11 +20,16 @@ pub(crate) fn apply(bytes: &mut Vec<u8>) {
     }
 }
 
-fn refs(i: &Instruction) -> impl Iterator<Item = u32> + '_ {
+pub(super) fn refs(i: &Instruction) -> impl Iterator<Item = u32> + '_ {
     i.operands.iter().filter_map(Operand::id_ref_any)
 }
 
 pub(super) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
+    run_in(bytes, None)
+}
+
+/// [`run`] over the functions whose ids are in `only` (`None`: every function).
+pub(super) fn run_in(bytes: &[u8], only: Option<&HashSet<u32>>) -> Option<Vec<u8>> {
     // The pinned grammar predates maximal reconvergence and quad control.
     // Preserve the logical-layout prefix verbatim. It cannot refer to locals.
     let mut start = 20;
@@ -57,6 +67,11 @@ pub(super) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
     }
     let mut removed = HashSet::default();
     for f in &mut m.functions {
+        if let Some(only) = only
+            && !f.def.as_ref().and_then(|d| d.result_id).is_some_and(|id| only.contains(&id))
+        {
+            continue;
+        }
         let Some(cfg) = build_cfg(f) else {
             continue;
         };
@@ -73,103 +88,6 @@ pub(super) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
     out[12..16].copy_from_slice(&bound.to_le_bytes());
     out.extend(m.assemble().into_iter().flat_map(u32::to_le_bytes));
     Some(out)
-}
-
-struct Cfg {
-    succs: Vec<Vec<usize>>,
-    preds: Vec<Vec<usize>>,
-    reachable: Vec<bool>,
-    rpo: Vec<usize>,
-    idom: Vec<usize>,
-    dom_children: Vec<Vec<usize>>,
-    df: Vec<Vec<usize>>,
-}
-
-fn build_cfg(f: &Function) -> Option<Cfg> {
-    let nb = f.blocks.len();
-    if nb == 0 { return None; }
-    let mut labels = HashMap::default();
-    for (b, block) in f.blocks.iter().enumerate() {
-        labels.insert(block.label.as_ref()?.result_id?, b);
-    }
-    let (mut succs, mut preds, mut reachable, mut work) =
-        (vec![vec![]; nb], vec![vec![]; nb], vec![false; nb], vec![0usize]);
-    while let Some(b) = work.pop() {
-        if reachable[b] { continue; }
-        reachable[b] = true;
-        let term = f.blocks[b].instructions.last()?;
-        // Typed references exclude switch case literals, even for 64-bit selectors.
-        for t in refs(term).filter_map(|id| labels.get(&id).copied()) {
-            if !succs[b].contains(&t) {
-                succs[b].push(t);
-                preds[t].push(b);
-                if !reachable[t] { work.push(t); }
-            }
-        }
-    }
-    // Reverse post-order + Cooper-Harvey-Kennedy idoms.
-    let (mut vis, mut rpo, mut stack) = (vec![false; nb], Vec::with_capacity(nb), vec![(0usize, 0usize)]);
-    while let Some((u, ci)) = stack.last_mut() {
-        let node = *u;
-        if *ci == 0 {
-            if vis[node] { stack.pop(); continue; }
-            vis[node] = true;
-        }
-        if *ci < succs[node].len() {
-            let nxt = succs[node][*ci];
-            *ci += 1;
-            if !vis[nxt] { stack.push((nxt, 0)); }
-        } else {
-            rpo.push(node);
-            stack.pop();
-        }
-    }
-    rpo.reverse();
-    let mut rpo_pos = vec![usize::MAX; nb];
-    for (pos, &b) in rpo.iter().enumerate() { rpo_pos[b] = pos; }
-    let mut idom = vec![usize::MAX; nb];
-    idom[0] = 0;
-    let intersect = |mut a: usize, mut b: usize, idom: &[usize]| {
-        while a != b {
-            while rpo_pos[a] > rpo_pos[b] { a = idom[a]; }
-            while rpo_pos[b] > rpo_pos[a] { b = idom[b]; }
-        }
-        a
-    };
-    let mut chg = true;
-    while chg {
-        chg = false;
-        for &b in rpo.iter().skip(1) {
-            let mut ni = usize::MAX;
-            for &p in &preds[b] {
-                if idom[p] != usize::MAX {
-                    ni = if ni == usize::MAX { p } else { intersect(p, ni, &idom) };
-                }
-            }
-            if ni != usize::MAX && idom[b] != ni {
-                idom[b] = ni;
-                chg = true;
-            }
-        }
-    }
-    let mut dom_children = vec![vec![]; nb];
-    for &b in rpo.iter().skip(1) {
-        if idom[b] != usize::MAX { dom_children[idom[b]].push(b); }
-    }
-    let mut df = vec![vec![]; nb];
-    for &b in &rpo {
-        if preds[b].len() < 2 { continue; }
-        for &p in &preds[b] {
-            if idom[p] == usize::MAX { continue; }
-            let mut runner = p;
-            while runner != idom[b] {
-                if !df[runner].contains(&b) { df[runner].push(b); }
-                if runner == idom[runner] { break; }
-                runner = idom[runner];
-            }
-        }
-    }
-    Some(Cfg { succs, preds, reachable, rpo, idom, dom_children, df })
 }
 
 struct Local {
@@ -279,6 +197,10 @@ fn promote(
         if joins.len() > 64 || phi_words > mem_words {
             continue;
         }
+        // A phi must name every predecessor, and an unreachable one has no value to give.
+        if joins.iter().any(|(b, _)| cfg.unreachable_pred[*b]) {
+            continue;
+        }
         if next_bound as usize + joins.len() > 0x3fffff {
             return None;
         }
@@ -330,7 +252,9 @@ fn promote(
                 && !(i.class.opcode == Op::Store
                     && refs(i).next().is_some_and(|id| removed.contains(&id)))
         });
-        block.instructions.splice(0..0, new);
+        // After the block's own phis: ahead of them the driver compiled `7de70a3e` 14 % slower.
+        let at = block.instructions.iter().take_while(|i| i.class.opcode == Op::Phi).count();
+        block.instructions.splice(at..at, new);
     }
     for i in f.all_inst_iter_mut() {
         for id in i.operands.iter_mut().filter_map(Operand::id_ref_any_mut) {
@@ -406,6 +330,7 @@ fn pruned_ssa(local: &Local, cfg: &Cfg, live_in: &[bool]) -> Option<(Vec<(u32, V
     let mut phi_idx_at = vec![usize::MAX; nb];
     let mut phi_blks: Vec<usize> = Vec::new();
     let mut work: Vec<usize> = local.def_blks.iter().copied().collect();
+    work.sort_unstable();
     let mut in_work = vec![false; nb];
     for &b in &work {
         in_work[b] = true;

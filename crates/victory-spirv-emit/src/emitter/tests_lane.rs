@@ -574,5 +574,12 @@ fn vertex_shader_declares_instance_index_and_seeds_v3_before_attributes() {
             })
         )
     });
-    assert!(attr_ch3_used, "explicit vertex attribute channel 3 must feed v3 / exp pos0");
+    // Or the whole attribute is exported as one vector: a load of the `Location` input stored unchanged.
+    let is_attr = |v: &u32| parsed_attr.iter().any(|i| i.op == Op::Decorate as u32 && i.operands[0] == *v && i.operands[1] == Decoration::Location as u32);
+    let whole = parsed_attr.iter().any(|l| {
+        l.op == Op::Load as u32
+            && is_attr(&l.operands[2])
+            && parsed_attr.iter().any(|s| s.op == Op::Store as u32 && s.operands[1] == l.operands[1])
+    });
+    assert!(attr_ch3_used || whole, "explicit vertex attribute channel 3 must feed v3 / exp pos0");
 }

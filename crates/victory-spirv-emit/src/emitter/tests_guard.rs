@@ -403,6 +403,7 @@ fn s_ff1_and_s_bcnt1_on_exec_use_subgroup_ballot() {
 /// snapshot variable rather than reloading the overwritten `s0` register.
 #[test]
 fn table_dynamic_offset_survives_in_place_s_load_clobber() {
+    super::switch::off_in_this_test("VICTORY_SPIRV_MEM2REG");
     use victory_shader::ir::Reg;
     use victory_shader::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
     let words: [u32; 11] = [

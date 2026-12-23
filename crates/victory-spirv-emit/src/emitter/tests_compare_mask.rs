@@ -78,9 +78,9 @@ fn check(fold: bool) {
                 let mut hooks = Taps { bytes: bytes.clone(), texel };
                 let out = sim::run_hooked(&module, &[], &mut hooks);
                 for (reg, id) in &regs {
-                    if let (Reg::V(k @ 10..=13), Some(Val::Int(bits))) = (reg, out.vars.get(id)) {
+                    if let (Reg::V(k @ 10..=13), Some(bits)) = (reg, out.vars.get(id).and_then(Val::bits)) {
                         let want = if model(func, dref, texel) { 1.0f32 } else { 0.0 };
-                        assert_eq!(f32::from_bits(*bits), want, "v{k}: func {func}, dref {dref:?}, texel {texel:?}");
+                        assert_eq!(f32::from_bits(bits), want, "v{k}: func {func}, dref {dref:?}, texel {texel:?}");
                         checked += 1;
                     }
                 }

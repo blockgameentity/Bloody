@@ -2,7 +2,7 @@
 //! reassociation, and `OpCompositeExtract` / `OpCompositeConstruct` / `OpVectorShuffle`
 //! forwarding, followed by the post-`bitcast_opt` cleanup cascade.
 //!
-//! Runs after `bitcast_opt::apply` under `VICTORY_GUARD_COALESCE=1`. Every rule is
+//! Runs after `bitcast_opt::apply` under `VICTORY_GUARD_COALESCE`. Every rule is
 //! bit-for-bit exact on scalar `bool`, 32/64-bit integer, and composite element types,
 //! never touches floating-point arithmetic or NaN payloads, never introduces `OpPhi`,
 //! and skips decorated result IDs.
@@ -990,7 +990,7 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
     any.then_some(cur)
 }
 
-/// Post-`bitcast_opt` exact cleanup cascade under `VICTORY_GUARD_COALESCE=1`.
+/// Post-`bitcast_opt` exact cleanup cascade under `VICTORY_GUARD_COALESCE`.
 pub(crate) fn apply(spirv: &mut Vec<u8>) {
     if !super::guard_coalesce::enabled() {
         return;

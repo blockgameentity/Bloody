@@ -1,6 +1,6 @@
 //! Exact dynamic view-guard simplification and dominating pure-ALU CSE.
 //!
-//! Runs inside `guard_coalesce::run` under `VICTORY_GUARD_COALESCE=1`:
+//! Runs inside `guard_coalesce::run` under `VICTORY_GUARD_COALESCE`:
 //! 1. **Dynamic view-guard simplification (`simplify_view_guards`)**: rewrites
 //!    ```spirv
 //!    %c2  = OpULessThanEqual %bool %off %eff
@@ -28,7 +28,7 @@ use super::guard_spv::{
     GLSL_FABS, GLSL_UMAX, GLSL_UMIN, Inst, ModMeta, OP_BITCAST, OP_COMPOSITE_EXTRACT,
     OP_COPY_OBJECT, OP_EXT_INST, OP_FNEGATE, OP_FORD_LT, OP_ISUB, OP_LOGICAL_AND, OP_LOGICAL_OR,
     OP_SELECT, OP_SWITCH, OP_UGT_EQ, OP_ULE, OP_ULT, build_cfg, def_id, encode, find_functions,
-    lca, merge_insert_pos, ops_of, scan_meta, to_bytes,
+    in_order, lca, merge_insert_pos, ops_of, scan_meta, to_bytes,
     to_words,
 };
 
@@ -181,7 +181,7 @@ pub(crate) fn simplify_view_guards(bytes: &[u8]) -> Option<Vec<u8>> {
         };
 
         let mut rlim_id_map: HashMap<(u32, u32), u32> = HashMap::new();
-        for (&(reach_id, width), uses) in &rlim_uses {
+        for (&(reach_id, width), uses) in in_order(&rlim_uses) {
             // Skip single-use 4-inst guard if GLSL.std.450 is absent (select fallback is 3+1=4).
             if meta.glsl_id == 0 && uses.len() == 1 && !m_uses.keys().any(|&(_, r, wd)| r == reach_id && wd == width) {
                 continue;
@@ -215,7 +215,7 @@ pub(crate) fn simplify_view_guards(bytes: &[u8]) -> Option<Vec<u8>> {
         }
 
         let mut m_id_map: HashMap<(u32, u32, u32), u32> = HashMap::new();
-        for (&(len_id, reach_id, width), uses) in &m_uses {
+        for (&(len_id, reach_id, width), uses) in in_order(&m_uses) {
             let r_lim = if width == 1 {
                 reach_id
             } else {

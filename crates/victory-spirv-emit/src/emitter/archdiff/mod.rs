@@ -6,7 +6,7 @@
 //! Test-only (the simulator is). `ARCHDIFF_FILTER=<name substring>` and
 //! `ARCHDIFF_LIMIT=<n>` select programs; see `tests.rs`.
 
-mod archive;
+pub(super) mod archive;
 mod float_env;
 mod tests_float_mode;
 mod tests_vodka_semantics;

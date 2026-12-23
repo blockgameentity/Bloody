@@ -17,9 +17,8 @@ use victory_spirv::opt::defined_id_index;
 const PHI: u32 = Op::Phi as u32;
 
 pub(super) fn apply(bytes: &mut Vec<u8>) {
-    // Both caches already key the explicit 0 separately from unset. 1 additionally
-    // enables the experimental guard/variable/ALU pipeline upstream.
-    if std::env::var_os("VICTORY_GUARD_COALESCE").is_some_and(|v| v == "0") {
+    // Keyed with the guard/variable/ALU pipeline it finishes.
+    if !super::guard_coalesce::enabled() {
         return;
     }
     if let Some(out) = run(bytes) {

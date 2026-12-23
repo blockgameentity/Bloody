@@ -31,7 +31,7 @@ use super::desc_census::{Census, census};
 use super::wg::WgVerdict;
 use super::wg_ab::{compare_sides, run_stats};
 use crate::emitter::tests::validate;
-use crate::emitter::{compute_opt, compute_opt_calls};
+use crate::emitter::{compute_opt, compute_opt_calls, guard_coalesce};
 
 const SKINNING: &str = "d296ec86f929151f,fbbc5d5f246a65de,b5cb7235fd7c0d20";
 
@@ -65,6 +65,8 @@ struct Row {
     name: String,
     modules: [Vec<u8>; 3],
     censuses: [Census; 3],
+    /// `default` without `VICTORY_GUARD_COALESCE`: what the first `gvn` left.
+    gvn: Census,
 }
 
 fn rows() -> Option<Vec<Row>> {
@@ -78,7 +80,10 @@ fn rows() -> Option<Vec<Row>> {
     for e in archive::compute(&data, "", 16) {
         let modules = [translate(&e.program, &e.hash, false, false), translate(&e.program, &e.hash, true, false), translate(&e.program, &e.hash, true, true)];
         let censuses = [0, 1, 2].map(|k| census(&modules[k]).unwrap_or_else(|| panic!("{}: census", e.hash)));
-        out.push(Row { hash: e.hash, name: e.name, modules, censuses });
+        guard_coalesce::force(Some(false));
+        let gvn = census(&translate(&e.program, &e.hash, false, false)).expect("census");
+        guard_coalesce::force(None);
+        out.push(Row { hash: e.hash, name: e.name, modules, censuses, gvn });
     }
     Some(out)
 }
@@ -97,7 +102,7 @@ fn skinning_descriptor_reuse_census() {
                 panic!("{} {}: spirv-val: {why}", r.hash, LABELS[k].trim());
             }
         }
-        let [d, o, c] = &r.censuses;
+        let [_, o, c] = &r.censuses;
         // Regression gates. The shipped pass leaves no repeat a dominating call could serve, never
         // grows the module or the calls, and does not touch the helpers (guard semantics).
         assert_eq!(c.dominated, 0, "{}: a dominated repeat is left after opt+calls", r.hash);
@@ -105,8 +110,10 @@ fn skinning_descriptor_reuse_census() {
         assert!(c.sites <= o.sites && c.keys <= o.keys, "{}: more calls than opt", r.hash);
         assert!(helper_words_equal(o, c), "{}: opt+calls changed a helper function ({} vs {} words)", r.hash, o.helper_words, c.helper_words);
         assert!(c.worst_path <= o.worst_path, "{}: a path got more helper calls", r.hash);
-        // The default module has no dominated repeat: the first `gvn` numbered them.
-        assert_eq!(d.dominated, 0, "{}: default module has a dominated repeat", r.hash);
+        // The first `gvn` leaves no dominated repeat. `guard_coalesce` later joins blocks, after which
+        // some repeats of sibling arms do dominate each other (the calls are the same ones, no more).
+        assert_eq!(r.gvn.dominated, 0, "{}: the first gvn left a dominated repeat", r.hash);
+        assert!(r.censuses[0].sites <= r.gvn.sites, "{}: coalescing added calls", r.hash);
     }
 }
 

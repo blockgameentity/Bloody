@@ -120,8 +120,12 @@ mod compute_opt_fold;
 mod compute_opt_lca;
 mod compute_opt_ssa;
 pub(crate) mod mem2reg;
+mod mem2reg_cfg;
+pub(crate) mod mem2reg_late;
 #[cfg(test)]
 mod tests_mem2reg;
+#[cfg(test)]
+mod tests_mem2reg_late;
 #[cfg(test)]
 mod tests_compute_opt;
 #[cfg(test)]
@@ -133,6 +137,7 @@ mod fn_mem_opt_dse;
 mod tests_fn_mem_opt;
 pub(crate) mod bitcast_opt;
 mod cast_join;
+pub(crate) mod switch;
 pub(crate) mod scalar_opt;
 pub(crate) mod flag_pack;
 #[cfg(test)]

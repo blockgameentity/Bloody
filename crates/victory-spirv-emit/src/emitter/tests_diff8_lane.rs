@@ -122,6 +122,10 @@ fn eval_wave32(parts: &[Vec<u32>], target: Reg) -> [u32; 32] {
                         let (c, t, f) = (consts[&o[2]], consts[&o[3]], consts[&o[4]]);
                         std::array::from_fn(|l| if c[l] != 0 { t[l] } else { f[l] })
                     }
+                    op if op == Op::BitFieldUExtract as u32 => {
+                        let (v, at, n) = (consts[&o[2]], consts[&o[3]], consts[&o[4]]);
+                        std::array::from_fn(|l| ((u64::from(v[l]) >> at[l]) & ((1u64 << n[l]) - 1)) as u32)
+                    }
                     op if op == Op::GroupNonUniformShuffle as u32 => {
                         let (val, idx) = (consts[&o[3]], consts[&o[4]]);
                         std::array::from_fn(|l| val[(idx[l] & 31) as usize])

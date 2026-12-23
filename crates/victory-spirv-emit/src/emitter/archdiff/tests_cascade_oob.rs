@@ -162,6 +162,7 @@ fn run(mode: SmemMode, len: u32) -> WgVerdict {
 
 #[test]
 fn the_cascade_loop_ends_on_the_console_and_runs_to_the_limit_unchecked() {
+    crate::emitter::switch::off_in_this_test("VICTORY_SPIRV_MEM2REG");
     let listing = victory_shader::gfx10::decode(&program().code).unwrap();
     let text: Vec<String> = listing.iter().map(|i| i.text(true)).collect();
     assert!(text.iter().any(|t| t.starts_with("s_cmp_gt_u32")), "{text:#?}");

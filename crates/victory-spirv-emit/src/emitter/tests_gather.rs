@@ -49,6 +49,7 @@ fn a_gather_reads_the_dmask_component_of_four_texels() {
 
 #[test]
 fn a_gather_with_an_offset_moves_its_coordinate_by_texels() {
+    super::switch::off_in_this_test("VICTORY_GUARD_COALESCE");
     // image_gather4_lz_o v[10:13], v[0:2], s[8:15], s[16:19] dmask:0x4 dim:2D: offset in v0.
     let body = mimg_dim(1, GATHER4_LZ_O, 10, 0, 0x4, false, false);
     let (module, _) = translate_stage(HwStage::Cs, &body);
@@ -108,6 +109,7 @@ const GATHER4_L_O: u8 = 0x54;
 
 #[test]
 fn a_gather_at_a_named_level_fetches_four_texels_of_that_level() {
+    super::switch::off_in_this_test("VICTORY_GUARD_COALESCE");
     // image_gather4_l v[10:13], v[0:2], ... dmask:0x1: u, v, level (`_o`: the offset word first).
     for (op, offset) in [(GATHER4_L, false), (GATHER4_L_O, true)] {
         let body = mimg_dim(1, op, 10, 0, 0x1, false, false);

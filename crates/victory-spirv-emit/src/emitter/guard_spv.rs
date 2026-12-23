@@ -361,3 +361,11 @@ pub(super) fn rewrite_values(op: u32, ops: &mut [u32], mut map: impl FnMut(u32) 
         victory_spirv::opt::rewrite_uses(op as u16, ops, map)
     }
 }
+
+/// The entries of `map` by key: new ids are handed out in this order, and one
+/// program must give the same module every time (pipeline caches key on it).
+pub(super) fn in_order<K: Ord, V>(map: &HashMap<K, V>) -> Vec<(&K, &V)> {
+    let mut v: Vec<(&K, &V)> = map.iter().collect();
+    v.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    v
+}

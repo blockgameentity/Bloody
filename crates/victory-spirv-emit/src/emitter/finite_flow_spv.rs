@@ -1,5 +1,5 @@
 //! Post-`guard_coalesce` SSA finite/nonzero-normal simplification pass
-//! (gated by `VICTORY_FINITE_FLOW=1`).
+//! (gated by `VICTORY_FINITE_FLOW`).
 //!
 //! Runs after inlining, `mem2reg`, `dead_branches`, and `guard_view_opt::cse_pure_dom`
 //! so it sees resolved `OpPhi`s (e.g. `NMax(0.001, x)` whose other branch was pruned),
@@ -80,7 +80,7 @@ const GLSL_NCLAMP: u32 = 81;
 const MAX_ITERS: usize = 24;
 const WIDEN_AFTER: u8 = 4;
 
-/// Runs the post-`guard_coalesce` finite/NZN folding pass when `VICTORY_FINITE_FLOW=1`.
+/// Runs the post-`guard_coalesce` finite/NZN folding pass unless `VICTORY_FINITE_FLOW=0`.
 pub(crate) fn apply(spirv: &mut Vec<u8>) {
     if !super::finite_flow::enabled() {
         return;

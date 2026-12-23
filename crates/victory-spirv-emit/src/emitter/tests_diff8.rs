@@ -59,6 +59,7 @@ pub(super) fn run_reg(parts: &[Vec<u32>], reg: Reg) -> u32 {
     };
     match outcome.vars.get(&id) {
         Some(Val::Int(v)) => *v,
+        Some(Val::Float(v)) => v.to_bits(),
         Some(Val::Bool(b)) => u32::from(*b),
         other => panic!("{reg:?} holds {other:?}"),
     }

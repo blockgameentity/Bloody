@@ -1,6 +1,6 @@
 //! Exact, zero-`OpPhi` `OpBitcast` elimination and 32-bit scalar type propagation.
 //!
-//! Runs after `fn_mem_opt::apply_post_flag_pack` under `VICTORY_GUARD_COALESCE=1`.
+//! Runs after `fn_mem_opt::apply_post_flag_pack` under `VICTORY_GUARD_COALESCE`.
 //! The emitter models every register dword as an `i32` `Function` `OpVariable`, which
 //! introduces thousands of `f32 <-> i32` and `u32 <-> i32` `OpBitcast`s around loads,
 //! stores, `OpSelect`, `OpPhi`, and two's-complement integer arithmetic.
@@ -1644,7 +1644,7 @@ fn apply_edits(
     *body = out;
 }
 
-/// Applies [`run`] in place under `VICTORY_GUARD_COALESCE=1`, then runs pure SSA cleanup.
+/// Applies [`run`] in place under `VICTORY_GUARD_COALESCE`, then runs pure SSA cleanup.
 pub(crate) fn apply(spirv: &mut Vec<u8>) {
     if !super::guard_coalesce::enabled() {
         return;

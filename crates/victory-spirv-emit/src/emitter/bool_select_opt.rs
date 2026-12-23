@@ -1,6 +1,6 @@
 //! Exact boolean, `OpSelect`, and scalar integer/bit algebraic simplification.
 //!
-//! Runs inside `guard_coalesce::run` under `VICTORY_GUARD_COALESCE=1`. Every rule is
+//! Runs inside `guard_coalesce::run` under `VICTORY_GUARD_COALESCE`. Every rule is
 //! bit-for-bit exact on all scalar `bool` and 32-bit integer values (including `0`,
 //! `u32::MAX`, and wraparound), skips decorated result IDs, and never touches float ops:
 //!

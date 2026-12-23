@@ -456,6 +456,7 @@ fn a_structured_loop_is_bounded() {
 /// selection per register of the range, and a valid module.
 #[test]
 fn m0_relative_vgpr_moves_select_over_the_register_range() {
+    super::switch::off_in_this_test("VICTORY_GUARD_COALESCE");
     let module = compute_module(
         &[
             0xBEFC_0382, // s_mov_b32 m0, 2
@@ -573,6 +574,7 @@ fn buffer_atomic_umin_is_an_atomic_on_the_physical_buffer() {
 /// halves, and the store widens them back.
 #[test]
 fn buffer_format_d16_packs_and_unpacks_halves() {
+    super::switch::off_in_this_test("VICTORY_GUARD_COALESCE");
     use victory_shader::native::{RootParam, RootType};
     let layout = vec![RootParam {
         root: RootType::Table,

@@ -82,6 +82,7 @@ fn finish(
     super::bitcast_opt::apply(&mut spirv);
     super::scalar_opt::apply(&mut spirv);
     super::cast_join::apply(&mut spirv);
+    super::mem2reg_late::apply(&mut spirv);
     if interlock {
         match super::interlock::wrap(&spirv) {
             Some(wrapped) => spirv = wrapped,

@@ -20,6 +20,7 @@
 //! is reported as `machine` and exempt from the once/every-path rules.
 
 mod graph;
+mod phi_counter;
 mod rules;
 mod taint;
 #[cfg(test)]

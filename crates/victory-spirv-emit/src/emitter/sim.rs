@@ -27,6 +27,14 @@ pub enum Val {
 }
 
 impl Val {
+    /// The dword a register local holds: an optimised one may be typed `f32`, its bits are the register.
+    pub fn bits(&self) -> Option<u32> {
+        match self {
+            Val::Int(v) => Some(*v),
+            Val::Float(v) => Some(v.to_bits()),
+            _ => None,
+        }
+    }
     fn h(&self) -> u16 {
         match self {
             Val::Half(v) => *v,

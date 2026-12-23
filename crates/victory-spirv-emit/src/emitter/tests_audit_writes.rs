@@ -77,6 +77,7 @@ fn run(parts: &[Vec<u32>]) -> Result<BTreeMap<Reg, u32>, &'static str> {
         regs.into_iter()
             .filter_map(|(r, id)| match outcome.vars.get(&id)? {
                 Val::Int(v) => Some((r, *v)),
+                Val::Float(v) => Some((r, v.to_bits())),
                 Val::Bool(b) => Some((r, u32::from(*b))),
                 _ => None,
             })

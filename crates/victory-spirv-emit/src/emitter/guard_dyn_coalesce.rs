@@ -1,6 +1,6 @@
 //! Exact dynamic `base + c_i` straight-line guarded buffer-load coalescing.
 //!
-//! Runs inside `guard_coalesce::run` under `VICTORY_GUARD_COALESCE=1`, immediately after
+//! Runs inside `guard_coalesce::run` under `VICTORY_GUARD_COALESCE`, immediately after
 //! constant-offset `coalesce_chains` and before `guard_view_opt::simplify_view_guards`.
 //!
 //! Groups `k >= 2` consecutive guarded `PhysicalStorageBuffer` load diamonds sharing

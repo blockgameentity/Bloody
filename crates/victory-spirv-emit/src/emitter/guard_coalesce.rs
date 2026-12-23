@@ -1,4 +1,4 @@
-//! `VICTORY_GUARD_COALESCE=1` (off by default, keyed in both shader caches):
+//! `VICTORY_GUARD_COALESCE` (default on, `=0` off; keyed in both shader caches):
 //! buffer guard and range-check coalescing across all shader stages (compute, mesh, pixel, ...).
 //!
 //! Three exact, semantics-preserving transformations run after `mem2reg`, `reg_opt`,
@@ -79,11 +79,11 @@ pub(crate) fn force(on: Option<bool>) {
     FORCE.with(|c| c.set(on));
 }
 
-/// Whether `VICTORY_GUARD_COALESCE=1` is enabled.
+/// Whether `VICTORY_GUARD_COALESCE` is on (the default; `0`, `off`, `false` = off).
 pub(crate) fn enabled() -> bool {
     FORCE
         .with(std::cell::Cell::get)
-        .unwrap_or_else(|| std::env::var_os("VICTORY_GUARD_COALESCE").is_some_and(|v| v == "1"))
+        .unwrap_or_else(|| super::switch::default_on("VICTORY_GUARD_COALESCE"))
 }
 
 /// Applies the coalescing pipeline if enabled.
@@ -454,7 +454,7 @@ pub(super) fn fold_empty_diamonds(bytes: &[u8]) -> Option<Vec<u8>> {
     }
 
     // Also fuse rewritten `to_branch` directly if its merge block immediately follows and is unshared.
-    for (&k, &merge) in &to_branch {
+    for (&k, &merge) in super::guard_spv::in_order(&to_branch) {
         let mut mid_skip = true;
         let dest = label_at[merge as usize];
         if dest != usize::MAX && dest > k + 1 && dest + 1 < insts.len() {

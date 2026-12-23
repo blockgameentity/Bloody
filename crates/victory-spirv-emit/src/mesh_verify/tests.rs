@@ -289,6 +289,59 @@ fn loops_need_the_counter_bound() {
     assert!(rules(&bad).contains(&"loop_unbounded"));
 }
 
+/// The same counter as a phi: bounded only when the back edge carries this
+/// trip's sum and the count starts at 0.
+#[test]
+fn a_phi_counter_bounds_a_loop_only_when_every_trip_counts() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Shape {
+        Direct,
+        ThroughJoin,
+        JoinKeepsOld,
+        StartsHigh,
+        NoStep,
+    }
+    let looped = |shape: Shape| {
+        module(move |a, i| {
+            let (entry, head, body, cont, merge) = (a.id(), a.id(), a.id(), a.id(), a.id());
+            let (then, latch, n, n1, joined) = (a.id(), a.id(), a.id(), a.id(), a.id());
+            let start = if shape == Shape::StartsHigh { i.c1000 } else { i.c0 };
+            let step = if shape == Shape::NoStep { i.c0 } else { i.c1 };
+            let back = if matches!(shape, Shape::ThroughJoin | Shape::JoinKeepsOld) { joined } else { n1 };
+            let other = if shape == Shape::JoinKeepsOld { n } else { n1 };
+            a.label(entry);
+            a.b(5295, &[i.c8, i.c8]);
+            a.b(249, &[head]);
+            a.label(head);
+            a.b(245, &[i.u32_ty, n, start, entry, back, cont]);
+            a.b(246, &[merge, cont, 0]);
+            a.b(249, &[body]);
+            a.label(body);
+            a.b(128, &[i.u32_ty, n1, n, step]);
+            let out = a.val(172, i.bool_ty, &[n1, i.c100]);
+            a.b(250, &[out, merge, latch]);
+            a.label(latch);
+            let li = a.val(61, i.u32_ty, &[i.idx]);
+            let lane = a.val(172, i.bool_ty, &[li, i.c1000]);
+            a.b(247, &[cont, 0]);
+            a.b(250, &[lane, then, cont]);
+            a.label(then);
+            a.b(249, &[cont]);
+            a.label(cont);
+            a.b(245, &[i.u32_ty, joined, n1, latch, other, then]);
+            a.b(249, &[head]);
+            a.label(merge);
+            a.b(253, &[]);
+        })
+    };
+    for shape in [Shape::Direct, Shape::ThroughJoin] {
+        assert_eq!(rules(&looped(shape)), Vec::<&str>::new());
+    }
+    for shape in [Shape::JoinKeepsOld, Shape::StartsHigh, Shape::NoStep] {
+        assert!(rules(&looped(shape)).contains(&"loop_unbounded"));
+    }
+}
+
 /// The title's mesh programs as translated now. A sample by default (every
 /// 40th, and every `Fire` program: `MS_VS_TransformFire` and friends are the
 /// ones the structured loop-exit retry took off the state machine);

@@ -53,6 +53,7 @@ fn run(words: &[u32], attr: f32, regs: &[Reg]) -> Vec<u32> {
             let Some(id) = registers.iter().find(|(r, _)| *r == reg).map(|(_, id)| *id) else { return 0 };
             match outcome.vars.get(&id) {
                 Some(Val::Int(v)) => *v,
+                Some(Val::Float(v)) => v.to_bits(),
                 other => panic!("{reg:?} holds {other:?}"),
             }
         })

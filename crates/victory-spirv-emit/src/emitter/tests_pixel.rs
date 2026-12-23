@@ -54,6 +54,7 @@ fn run_pixel(
             };
             match outcome.vars.get(&id) {
                 Some(Val::Int(v)) => *v,
+                Some(Val::Float(v)) => v.to_bits(),
                 other => panic!("{reg:?} holds {other:?}"),
             }
         })

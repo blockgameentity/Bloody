@@ -50,6 +50,7 @@ fn run_with(vars: &[(&str, &str)], parts: &[Vec<u32>]) -> u32 {
     let id = registers.iter().find(|(r, _)| *r == Reg::V(DST as u8)).map(|(_, id)| *id).expect("dst register");
     match outcome.vars.get(&id) {
         Some(Val::Int(v)) => *v,
+        Some(Val::Float(v)) => v.to_bits(),
         other => panic!("v{DST} holds {other:?}"),
     }
 }

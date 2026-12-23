@@ -1,4 +1,4 @@
-//! Bit-packing for structured-CFG constant-only `Function` flag variables (`VICTORY_FLAG_PACK=1`, keyed).
+//! Bit-packing for structured-CFG constant-only `Function` flag variables (`VICTORY_FLAG_PACK`, default on, `=0` off; keyed).
 //!
 //! `structure.rs` emits one `OpVariable %_ptr_Function_int Function` per deferred jump/exit flag.
 //! On large multi-exit compute shaders like `CS_ScreenProbes_ActivateRays` (`19f092b5`), ~400 such
@@ -56,12 +56,12 @@ pub(crate) struct Stats {
     pub(crate) mask_cmp_loads: usize,
 }
 
-/// Whether `VICTORY_FLAG_PACK=1` is enabled (opt-in, keyed).
+/// Whether `VICTORY_FLAG_PACK` is on (the default; `0`, `off`, `false` = off).
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("VICTORY_FLAG_PACK").is_some_and(|v| v == "1")
+    super::switch::default_on("VICTORY_FLAG_PACK")
 }
 
-/// Applies `flag_pack` in place to `spirv` when `VICTORY_FLAG_PACK=1`.
+/// Applies `flag_pack` in place to `spirv` unless `VICTORY_FLAG_PACK=0`.
 /// Variables in `protected` (e.g. guest register variables tracked by `Emitter::vars`) are never packed.
 pub(crate) fn apply(spirv: &mut Vec<u8>, protected: &HashSet<u32>) {
     if !enabled() {

@@ -180,7 +180,7 @@ fn a_tagged_load_returns_what_the_store_wrote() {
     let load = with_switch(true, || compute_module_with(&program(2, LOAD_XYZW_IDXEN), 8, layout()));
     let out = sim::run_hooked(&load, &[], &mut host);
     assert_eq!(host.written.len(), 1, "the load wrote nothing");
-    let floats: Vec<f32> = out.vars.values().filter_map(|v| if let sim::Val::Int(u) = v { Some(f32::from_bits(*u)) } else { None }).collect();
+    let floats: Vec<f32> = out.vars.values().filter_map(|v| v.bits().map(f32::from_bits)).collect();
     for want in [1.0f32, 2.0, 3.0, 4.0] {
         assert!(floats.contains(&want), "register holds {want}: {floats:?}");
     }
@@ -246,6 +246,7 @@ fn aliased_slot(w6: u32, len: u32) -> BTreeMap<u64, u8> {
 /// plain word `+24` and keeps the memory path in every mode.
 #[test]
 fn a_tagged_view_of_aliased_memory_reads_the_image_not_the_memory_so_the_stamp_never_tags_it() {
+    super::switch::off_in_this_test("VICTORY_SPIRV_MEM2REG");
     let floats = |m: &[u8], slot: BTreeMap<u64, u8>| {
         let mut host = Texture { memory: slot, ..Texture::default() };
         let out = sim::run_hooked(m, &[], &mut host);

@@ -1,5 +1,5 @@
 //! Dominator- and sibling-guard-scoped CSE for `OpImageQuery*` and their derived reciprocals
-//! (`VICTORY_IMAGE_QUERY_CSE=1`, default off; translation-keyed).
+//! (`VICTORY_IMAGE_QUERY_CSE`, default on, `=0` off; translation-keyed).
 //!
 //! Because `image_ext::two_armed` puts every 2D/2DArray sample inside its own `if (exact)`
 //! diamond, repeated point samples (`point_snap`), shadow PCF taps (`pcf`), and mip gathers
@@ -33,9 +33,9 @@ use super::cfg_dom::{dom_children, dominators_with_idom};
 const STORAGE_UNIFORM_CONSTANT: u32 = 0;
 const STORAGE_FUNCTION: u32 = 7;
 
-/// Whether `VICTORY_IMAGE_QUERY_CSE=1` is enabled (read per call so tests/archdiff can toggle it).
+/// Whether `VICTORY_IMAGE_QUERY_CSE` is on (the default; `0`, `off`, `false` = off).
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("VICTORY_IMAGE_QUERY_CSE").is_some_and(|v| v == "1")
+    super::switch::default_on("VICTORY_IMAGE_QUERY_CSE")
 }
 
 /// Semantic key for pure value numbering and image queries.

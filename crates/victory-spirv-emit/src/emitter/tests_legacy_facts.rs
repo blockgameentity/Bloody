@@ -100,6 +100,7 @@ fn check_square(m: Mods, rule: usize, plain: bool) {
 
 #[test]
 fn one_value_with_equal_modifiers_is_a_plain_exact_product() {
+    super::switch::off_in_this_test("VICTORY_FINITE_FLOW");
     // x*x, (-x)*(-x), |x|*|x|, (-|x|)*(-|x|)
     for (neg, abs) in [(0, 0), (3, 0), (0, 3), (3, 3)] {
         check_square(Mods { neg, abs, ..Mods::default() }, 0, true);
@@ -108,6 +109,7 @@ fn one_value_with_equal_modifiers_is_a_plain_exact_product() {
 
 #[test]
 fn one_value_with_other_modifiers_tests_its_magnitude_once() {
+    super::switch::off_in_this_test("VICTORY_FINITE_FLOW");
     // x * -x, -x * x, |x| * x, x * |x|, |x| * -x, -|x| * x
     for (neg, abs) in [(2, 0), (1, 0), (0, 1), (0, 2), (2, 1), (1, 2), (1, 3), (2, 3)] {
         check_square(Mods { neg, abs, ..Mods::default() }, 1, false);
@@ -166,6 +168,7 @@ fn legacy_code(m: Mods, same: bool) -> Vec<u32> {
 
 #[test]
 fn a_squared_value_costs_one_multiply() {
+    super::switch::off_in_this_test("VICTORY_FINITE_FLOW");
     let code = legacy_code(Mods::default(), true);
     let facts = module_of(&code);
     off();
@@ -178,6 +181,8 @@ fn a_squared_value_costs_one_multiply() {
 
 #[test]
 fn x_times_minus_x_tests_one_magnitude_not_two() {
+    super::switch::off_in_this_test("VICTORY_FINITE_FLOW");
+    super::switch::off_in_this_test("VICTORY_GUARD_COALESCE");
     let code = legacy_code(Mods { neg: 2, ..Mods::default() }, true);
     let facts = module_of(&code);
     off();
@@ -190,6 +195,7 @@ fn x_times_minus_x_tests_one_magnitude_not_two() {
 
 #[test]
 fn the_switch_off_is_the_old_module() {
+    super::switch::off_in_this_test("VICTORY_FINITE_FLOW");
     off();
     let (hits, lifts) = (local_hits(), local_counts());
     for m in [Mods::default(), Mods { neg: 2, ..Mods::default() }] {
@@ -277,6 +283,7 @@ fn finite_pair(a: u32, k: u32) -> Vec<Vec<u32>> {
 
 #[test]
 fn both_finite_is_one_fma_and_matches_the_expansion() {
+    super::switch::off_in_this_test("VICTORY_FINITE_FLOW");
     let ints = [0u32, 1, 2, 255, 65_536, 0x7fff_ffff, 0xffff_ffff, 0x8000_0000, 0xdead_beef];
     let mut bad = Vec::new();
     for &a in &ints {

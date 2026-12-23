@@ -1,4 +1,4 @@
-//! Wave64 exact barrier batching (`VICTORY_LANE_BATCH=1`, keyed).
+//! Wave64 exact barrier batching (`VICTORY_LANE_BATCH`, default on, `=0` off; keyed).
 //!
 //! Eliminates and merges redundant workgroup barriers inside basic blocks that use the banked
 //! exact exchange array (`lane_exact.rs`, `OpControlBarrier %2 %2 %264`):
@@ -89,12 +89,12 @@ pub(crate) struct Stats {
     pub(crate) batched_merges: usize,
 }
 
-/// Whether `VICTORY_LANE_BATCH=1` is enabled (opt-in, keyed).
+/// Whether `VICTORY_LANE_BATCH` is on (the default; `0`, `off`, `false` = off).
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("VICTORY_LANE_BATCH").is_some_and(|v| v == "1")
+    super::switch::default_on("VICTORY_LANE_BATCH")
 }
 
-/// Applies `lane_batch` in place to `spirv` when `VICTORY_LANE_BATCH=1`.
+/// Applies `lane_batch` in place to `spirv` unless `VICTORY_LANE_BATCH=0`.
 pub(crate) fn apply(spirv: &mut Vec<u8>) {
     if !enabled() {
         return;

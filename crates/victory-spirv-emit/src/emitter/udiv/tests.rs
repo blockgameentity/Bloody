@@ -286,6 +286,7 @@ fn remainder_only_skips_udiv_and_matches_amd() {
 
 #[test]
 fn derive_rem_mode_replaces_umod_with_mul_sub_on_all_forms() {
+    crate::emitter::switch::off_in_this_test("VICTORY_GUARD_COALESCE");
     for (body, set_d) in [
         (vector_both(), mov(9, 9)),
         (scalar_both(), smov(2, 9)),

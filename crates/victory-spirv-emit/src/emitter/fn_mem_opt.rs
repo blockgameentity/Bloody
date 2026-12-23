@@ -1,5 +1,5 @@
 //! Zero-`OpPhi` `Function`-storage memory optimization run after `flag_pack` under
-//! `VICTORY_GUARD_COALESCE=1`.
+//! `VICTORY_GUARD_COALESCE`.
 //!
 //! `flag_pack` runs late in `post_licm` and emits fresh packed-word `OpVariable`s with
 //! cross-block RMW patterns, while `const_branches`, `dead_branches`, `guard_coalesce`,

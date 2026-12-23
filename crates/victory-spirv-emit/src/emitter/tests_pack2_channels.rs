@@ -180,8 +180,8 @@ fn link(stage: HwStage, rows: &[u8], attrs: &[(u8, u8)], elements: &[PsvElement]
             for h in 0..2 {
                 let reg = Reg::V(register(n, k, h));
                 let id = registers.iter().find(|r| r.0 == reg).expect("register").1;
-                let want = Val::Int(value(param, k, h).to_bits());
-                assert_eq!(read.vars[&id], want, "{stage:?} attr{n} row {row} dword {k} half {h}");
+                let want = Some(value(param, k, h).to_bits());
+                assert_eq!(read.vars[&id].bits(), want, "{stage:?} attr{n} row {row} dword {k} half {h}");
             }
         }
     }

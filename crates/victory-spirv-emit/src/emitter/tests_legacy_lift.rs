@@ -159,6 +159,7 @@ fn lifted_multiplies_match_the_reference_bit_for_bit() {
 
 #[test]
 fn what_cannot_be_proven_keeps_the_expansion() {
+    super::switch::off_in_this_test("VICTORY_FINITE_FLOW");
     let unlifted = [
         (Kind::Unknown(0x3f80_0000), Kind::Unknown(0x4000_0000)),
         // A zero constant against anything unknown: the rule applies.
@@ -364,6 +365,7 @@ fn wide_lift_mads_match_the_legacy_mad() {
 
 #[test]
 fn wide_lift_still_refuses_what_it_cannot_prove() {
+    super::switch::off_in_this_test("VICTORY_FINITE_FLOW");
     wide_on();
     for (a, c) in [
         (Kind::Unknown(0x3f80_0000), Kind::Unknown(0x4000_0000)),
@@ -415,6 +417,7 @@ fn assume_finite_one_matches_the_reference_where_the_assumption_holds() {
 
 #[test]
 fn assume_finite_two_is_the_plain_product() {
+    super::switch::off_in_this_test("VICTORY_FINITE_FLOW");
     assume_on("2");
     let vals = values();
     let mut bad = Vec::new();

@@ -90,6 +90,7 @@ impl Regs {
     pub fn get(&self, reg: Reg) -> u32 {
         match self.values.get(&reg) {
             Some(Val::Int(v)) => *v,
+            Some(Val::Float(v)) => v.to_bits(),
             Some(Val::Bool(b)) => u32::from(*b),
             other => panic!("{reg:?} holds {other:?}"),
         }
