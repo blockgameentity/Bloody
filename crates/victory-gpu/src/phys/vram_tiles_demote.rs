@@ -146,7 +146,7 @@ pub(super) fn sorted_hint(hint: Vec<(PageKey, Arc<TileState>)>) -> Vec<(PageKey,
     reg_merge::sorted(hint)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum DemotePolicy {
     NoBan,
     Written,
@@ -177,15 +177,46 @@ impl DemotePolicy {
     }
 }
 
-/// Whether the host copy of `tile` may be older than VRAM: it can hold GPU-written bytes.
-fn must_readback(policy: DemotePolicy, tile: &TileState, e: &TileEntry<Arc<TileState>>) -> bool {
-    policy == DemotePolicy::Written
+/// Evaluates whether `tile` requires GPU->host readback (`(needs_readback, skipped_unsubmitted)`).
+fn must_readback_with(
+    policy: DemotePolicy,
+    tile: &TileState,
+    e: &TileEntry<Arc<TileState>>,
+    issued_opt: Option<[u64; 2]>,
+    seam_dirty: bool,
+) -> (bool, bool) {
+    if policy == DemotePolicy::Written
         // Its backing page was given back: VRAM holds the only copy.
         || tile.punched.load(SeqCst)
-        || policy != DemotePolicy::HostViewed
-            && (tile.gpu_writable.load(SeqCst)
-                || e.prot_none
-                || e.aliases.iter().any(|&va| crate::devmem::pool::is_gpu_writable(va)))
+        || tile.wrote.load(SeqCst)
+        || tile.upload_failed.load(SeqCst)
+        || seam_dirty
+    {
+        return (true, false);
+    }
+    if policy == DemotePolicy::HostViewed {
+        return (false, false);
+    }
+    let writable = tile.gpu_writable.load(SeqCst)
+        || e.prot_none
+        || e.aliases.iter().any(|&va| crate::devmem::pool::is_gpu_writable(va));
+    if !writable {
+        return (false, false);
+    }
+    if issued_opt.is_some_and(|issued| tile.born != [0, 0] && issued == tile.born) {
+        return (false, true);
+    }
+    (true, false)
+}
+
+/// Whether the host copy of `tile` may be older than VRAM: it can hold GPU-written bytes.
+fn must_readback(policy: DemotePolicy, key: PageKey, tile: &TileState, e: &TileEntry<Arc<TileState>>) -> bool {
+    let issued_opt = crate::record::shared().is_some().then(crate::devmem::issued);
+    let (read, skipped) = must_readback_with(policy, tile, e, issued_opt, super::seam::is_dirty(key));
+    if skipped {
+        kw::DEMOTE_UNSUBMITTED_SKIPS.fetch_add(1, Relaxed);
+    }
+    read
 }
 
 fn demote_entry(
@@ -371,7 +402,7 @@ fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch
             return true;
         }
         let born_frame = e.tile.born_frame;
-        if !restored && must_readback(policy, &tile, e) {
+        if !restored && must_readback(policy, key, &tile, e) {
             drop(reg);
             if !batch.waited || super::super::vram_tiles_wait::mode() != super::super::vram_tiles_wait::Mode::Off {
                 let gpu = kw::timed_in(&kw::DEMOTE_GPU_US, &crate::critspan::WAIT_TILE_GPU);
@@ -560,7 +591,7 @@ fn demote_group(
         for (key, tile) in &tiles {
             match reg.get(*key) {
                 Some(e) if Arc::ptr_eq(tile, &e.tile) && !tile.dead.load(SeqCst) => {
-                    if must_readback(policy, tile, e) {
+                    if must_readback(policy, *key, tile, e) {
                         scratch.read_idx.push(live.len());
                     }
                     live.push((*key, tile));
@@ -702,7 +733,7 @@ fn pick_live(
             continue;
         };
         // A tile read back (or not) above may have become one that needs it while `REG` was free.
-        if !tile_was_read && must_readback(policy, tile, e) {
+        if !tile_was_read && must_readback(policy, key, tile, e) {
             scratch.again.push(key);
             continue;
         }

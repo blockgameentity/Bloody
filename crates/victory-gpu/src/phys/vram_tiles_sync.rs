@@ -214,6 +214,17 @@ pub(super) fn wait_for_tiles(items: &[(PageKey, &Arc<TileState>)]) {
     wait_tiles(&tiles);
 }
 
+pub(super) fn can_skip_unsubmitted_snapshot(
+    born: super::super::vram_tiles_wait::Lanes,
+    issued: super::super::vram_tiles_wait::Lanes,
+    punched: bool,
+    wrote: bool,
+    upload_failed: bool,
+    has_device: bool,
+) -> bool {
+    has_device && born != [0, 0] && issued == born && !punched && !wrote && !upload_failed
+}
+
 /// Snapshots a `PROT_NONE` tile back to host memfd and downgrades all live views to `PROT_READ`
 /// so future CPU reads succeed without trapping (keeping the tile in VRAM until CPU write).
 /// Lock order: `tile.gate` -> `REG`.
@@ -226,15 +237,35 @@ pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Resu
     if tile.dead.load(SeqCst) {
         return Ok(false);
     }
-    let rearms = REG.lock_for(super::remap_fast::Inflight::None).get(key).map(|e| e.rearms);
+    let (rearms, was_punched, wrote, upload_failed) = {
+        let reg = REG.lock_for(super::remap_fast::Inflight::None);
+        (
+            reg.get(key).map(|e| e.rearms),
+            tile.punched.load(SeqCst),
+            tile.wrote.load(SeqCst),
+            tile.upload_failed.load(SeqCst),
+        )
+    };
     let issued = crate::devmem::issued();
-    wait_for_tiles(&[(key, tile)]);
-    svc::phase(Phase::Readback);
-    let written = readback_tile_to_fd(key, tile);
-    svc::phase(Phase::Answer);
-    let written = written?;
-    READBACK_BYTES.fetch_add(written, Relaxed);
-    tile.punched.store(false, SeqCst);
+    let skip_readback = can_skip_unsubmitted_snapshot(
+        tile.born,
+        issued,
+        was_punched,
+        wrote,
+        upload_failed,
+        crate::record::shared().is_some(),
+    );
+    if skip_readback {
+        super::kw::SNAPSHOT_UNSUBMITTED_SKIPS.fetch_add(1, Relaxed);
+    } else {
+        wait_for_tiles(&[(key, tile)]);
+        svc::phase(Phase::Readback);
+        let written = readback_tile_to_fd(key, tile);
+        svc::phase(Phase::Answer);
+        let written = written?;
+        READBACK_BYTES.fetch_add(written, Relaxed);
+        tile.punched.store(false, SeqCst);
+    }
     let mut reg = REG.lock_for(super::remap_fast::Inflight::None);
     if tile.dead.load(SeqCst) {
         return Ok(false);
@@ -243,8 +274,12 @@ pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Resu
         return Ok(false);
     };
     // Rearmed meanwhile: stay trapped, the faulting read retries with a new snapshot. A submission issued
-    // meanwhile makes it stale (`vram_tiles_fault.rs`), unless this tile has gone stale too often in a row.
-    if entry.prot_none && Some(entry.rearms) == rearms && (crate::devmem::issued() == issued || fault::stale_accept(key)) {
+    // meanwhile makes it stale (`vram_tiles_fault.rs`), unless this tile has gone stale too often in a row
+    // (never accept stale when readback was skipped for being unsubmitted).
+    if entry.prot_none
+        && Some(entry.rearms) == rearms
+        && (crate::devmem::issued() == issued || (!skip_readback && fault::stale_accept(key)))
+    {
         fault::exposed(key);
         fault::outcome(Outcome::Snapshot);
         let ranges: Vec<(u64, u64)> = if fast::fast_enabled() {
@@ -427,9 +462,25 @@ pub(super) fn demote_written_keys(keys: &[PageKey]) -> u64 {
     demote_keys_batch(keys, DemotePolicy::Written) as u64
 }
 
-/// Demotes live tiles inside `[start, start + len)` with cooldown without permanently excluding
-/// the VA range or permanently host-banning pure-GPU tiles when a boundary page is cooling.
-pub(super) fn demote_mixed_range(start: u64, len: u64, hold: Option<u64>, q: Option<&super::mixedq::Quarantine>) -> usize {
+pub(super) fn mixed_policy(hold: Option<u64>, fast: bool, cool: bool) -> DemotePolicy {
+    if !cool {
+        return DemotePolicy::NoBan;
+    }
+    match hold {
+        Some(until) if fast => DemotePolicy::MixedHold(until),
+        _ if fast => DemotePolicy::MixedCooldown,
+        _ => DemotePolicy::NoBan,
+    }
+}
+
+/// Demotes live tiles inside `[start, start + len)`, applying cooldown/hold only when `cool` is true.
+pub(super) fn demote_mixed_range(
+    start: u64,
+    len: u64,
+    hold: Option<u64>,
+    q: Option<&super::mixedq::Quarantine>,
+    cool: bool,
+) -> usize {
     let _tag = super::reglock::tag(super::reglock::Site::Demote);
     if fast::fast_enabled() {
         fast::bump_skip_epoch();
@@ -451,11 +502,10 @@ pub(super) fn demote_mixed_range(start: u64, len: u64, hold: Option<u64>, q: Opt
         };
         (keys, hint)
     };
-    let policy = match hold {
-        Some(until) if fast::fast_enabled() => DemotePolicy::MixedHold(until),
-        _ if fast::fast_enabled() => DemotePolicy::MixedCooldown,
-        _ => DemotePolicy::NoBan,
-    };
+    let policy = mixed_policy(hold, fast::fast_enabled(), cool);
+    if !cool && !live_keys.is_empty() {
+        super::kw::OVERLAP_NO_BAN.fetch_add(live_keys.len() as u64, Relaxed);
+    }
     super::demote::demote_keys_batch_hinted(&live_keys, &hint, policy)
 }
 
@@ -488,6 +538,7 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
             fault::outcome(Outcome::SeamDirty);
             return Some(true);
         }
+        REG.lock_for(super::remap_fast::Inflight::None).unmark_seam(key);
     }
     if !prot_none && !f.write {
         fault::outcome(Outcome::Passed);

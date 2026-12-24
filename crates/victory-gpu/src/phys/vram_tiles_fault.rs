@@ -275,9 +275,10 @@ pub(super) fn read_ahead(addr: u64, f: Fault) {
 /// readback for a page the CPU may never reach) and that nobody works on.
 pub(super) fn clean_ahead(reg: &super::reglock::Registry, start: u64, len: u64) -> Vec<PageKey> {
     let clean = |key: &PageKey| {
-        reg.get(*key).is_some_and(|e| {
-            !e.prot_none && !e.pending && !e.tile.gpu_writable.load(SeqCst) && e.tile.ready.is_ready() && e.tile.gate.try_lock().is_some()
-        })
+        !reg.is_seam(*key)
+            && reg.get(*key).is_some_and(|e| {
+                !e.prot_none && !e.pending && !e.tile.gpu_writable.load(SeqCst) && e.tile.ready.is_ready() && e.tile.gate.try_lock().is_some()
+            })
     };
     reg.live_keys_in_va_range(start, len).into_iter().filter(clean).collect()
 }

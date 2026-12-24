@@ -1,4 +1,4 @@
-//! `VICTORY_VRAM_TILES_SEAM_WT=1` (default off): a view's seam pages stay VRAM tiles, and the CPU writes
+//! `VICTORY_VRAM_TILES_SEAM_WT=0` disables (default on): a view's seam pages stay VRAM tiles, and the CPU writes
 //! to them through a write-through protocol instead of demoting them.
 //!
 //! **The case** (w90/w92: 346 and 327 `keep_whole` mixed views, 23 of the 24 logged in w90 and 24 of 24
@@ -36,9 +36,13 @@ use super::super::vram_host::{rearm as protect_none, reprotect_read};
 use super::seam_model::SeamPage;
 use super::{POOL, REG, TileState, fast, hostbind, publish_prot};
 
+pub(super) fn enabled_for(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| v != "0")
+}
+
 pub(super) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_TILES_SEAM_WT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| enabled_for(std::env::var_os("VICTORY_VRAM_TILES_SEAM_WT").as_deref()))
 }
 
 fn cap() -> usize {
@@ -46,14 +50,25 @@ fn cap() -> usize {
     *CAP.get_or_init(|| std::env::var("VICTORY_VRAM_TILES_SEAM_WT_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(4096))
 }
 
+pub(super) fn cap_limit() -> usize {
+    cap()
+}
+
+/// Whether `key` currently holds un-flushed CPU deltas in the seam shadow map.
+pub(super) fn is_dirty(key: PageKey) -> bool {
+    DIRTY.load(Relaxed) != 0 && SEAMS.lock().get(&key).is_some_and(SeamPage::is_dirty)
+}
+
 static SEAMS: Mutex<BTreeMap<PageKey, SeamPage>> = Mutex::new(BTreeMap::new());
 static DIRTY: AtomicUsize = AtomicUsize::new(0);
 static VIEWS: AtomicU64 = AtomicU64::new(0);
 static MARKED: AtomicU64 = AtomicU64::new(0);
+static UNMARKED: AtomicU64 = AtomicU64::new(0);
 static NO_PLAN: AtomicU64 = AtomicU64::new(0);
 static WRITE_FAULTS: AtomicU64 = AtomicU64::new(0);
 static FLUSHES: AtomicU64 = AtomicU64::new(0);
 static FLUSH_TILES: AtomicU64 = AtomicU64::new(0);
+static EMPTY_CLEANED: AtomicU64 = AtomicU64::new(0);
 static DELTA_BYTES: AtomicU64 = AtomicU64::new(0);
 static DELTA_RANGES: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
@@ -62,8 +77,8 @@ static MERGES: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     for (n, v) in [
-        ("views_whole", &VIEWS), ("pages_marked", &MARKED), ("no_plan", &NO_PLAN), ("write_faults", &WRITE_FAULTS),
-        ("flushes", &FLUSHES), ("flush_tiles", &FLUSH_TILES), ("delta_bytes", &DELTA_BYTES), ("delta_ranges", &DELTA_RANGES),
+        ("views_whole", &VIEWS), ("pages_marked", &MARKED), ("unmarked_unpromoted", &UNMARKED), ("no_plan", &NO_PLAN), ("write_faults", &WRITE_FAULTS),
+        ("flushes", &FLUSHES), ("flush_tiles", &FLUSH_TILES), ("empty_cleaned", &EMPTY_CLEANED), ("delta_bytes", &DELTA_BYTES), ("delta_ranges", &DELTA_RANGES),
         ("flush_skipped", &SKIPPED), ("upload_failed", &UPLOAD_FAILED), ("readback_merges", &MERGES),
     ] {
         out.push((format!("vram_tiles.seam_{n}"), v.load(Relaxed)));
@@ -145,17 +160,24 @@ pub(super) fn flush_dirty() {
     }
     let (Some(q), Some(pool)) = (crate::record::shared(), POOL.get()) else { return };
     let keys: Vec<PageKey> = SEAMS.lock().iter().filter(|(_, p)| p.is_dirty()).map(|(k, _)| *k).collect();
-    let mut tiles: Vec<(PageKey, Arc<TileState>)> = Vec::with_capacity(keys.len());
-    for key in keys {
-        let tile = REG.lock().get(key).map(|e| e.tile.clone());
-        match tile {
-            Some(t) => tiles.push((key, t)),
-            None => {
-                let mut m = SEAMS.lock();
-                m.remove(&key);
-                recount(&m);
+    let (tiles, gone) = {
+        let reg = REG.lock();
+        let mut tiles = Vec::with_capacity(keys.len());
+        let mut gone = Vec::new();
+        for key in keys {
+            match reg.get(key).map(|e| e.tile.clone()) {
+                Some(t) => tiles.push((key, t)),
+                None => gone.push(key),
             }
         }
+        (tiles, gone)
+    };
+    if !gone.is_empty() {
+        let mut m = SEAMS.lock();
+        for key in gone {
+            m.remove(&key);
+        }
+        recount(&m);
     }
     // Declared after `tiles`: the guards drop first.
     let mut held = Vec::with_capacity(tiles.len());
@@ -203,6 +225,14 @@ pub(super) fn flush_dirty() {
             SKIPPED.fetch_add(1, Relaxed);
             continue;
         };
+        if cut.is_empty() {
+            let mut m = SEAMS.lock();
+            if m.remove(key).is_some() {
+                recount(&m);
+                EMPTY_CLEANED.fetch_add(1, Relaxed);
+            }
+            continue;
+        }
         held.push(gate);
         keys_done.push(*key);
         slots.push(tile.slot);
@@ -266,53 +296,105 @@ pub(super) fn resync(key: PageKey, off: u64, bytes: &[u8]) {
     }
 }
 
+pub(super) fn coverable_edge(
+    start: u64,
+    len: u64,
+    va: u64,
+    off_aligned: bool,
+    in_heap: bool,
+    excluded: bool,
+    view_rejected: bool,
+    elsewhere_blocked: bool,
+) -> bool {
+    hostbind::is_seam(start, len, va) && off_aligned && !in_heap && !excluded && !view_rejected && !elsewhere_blocked
+}
+
+/// Whether an uncovered `va` (`key`) may be kept as a write-through seam page for `[start, start + len)`.
+pub(super) fn is_coverable_edge<T>(
+    reg: &victory_devmem::vram_tiles::TileRegistry<T>,
+    start: u64,
+    len: u64,
+    va: u64,
+    key: PageKey,
+    off_aligned: bool,
+    in_heap: bool,
+) -> bool {
+    let elsewhere = super::pin::overlaps_va(va)
+        || super::written::reason(va).is_some()
+        || super::super::vram_shadow::keep_off_tiles(va)
+        || super::coherent::defer_new(va);
+    coverable_edge(start, len, va, off_aligned, in_heap, reg.is_va_excluded(va), reg.is_view_rejected(key), elsewhere)
+}
+
 /// Makes `[start, start + len)` whole by keeping its seam pages as tiles. `true` = the caller re-checks
 /// that the view is device-contiguous now; `false` = nothing was tried (a page that is not a seam page
 /// is uncovered, or no room for more seam pages).
 pub(super) fn cover_view(start: u64, len: u64) -> bool {
-    if !enabled() || len == 0 || len > super::MAX_ENSURE_SPAN {
+    if !enabled() || super::promotion_off() || len == 0 || len > super::MAX_ENSURE_SPAN {
         return false;
     }
     let lo = start & !(GRANULE - 1);
     let hi = start.saturating_add(len).saturating_add(GRANULE - 1) & !(GRANULE - 1);
+    let total_pages = ((hi - lo) / GRANULE) as usize;
     let heap = crate::list::heap_roots::geometry().map(|(s, c, st)| (s, s.saturating_add(u64::from(c).saturating_mul(st))));
-    let mut mark = Vec::new();
+    let mut mark: Vec<(u64, PageKey)> = Vec::new();
+    let mut newly_marked: Vec<PageKey> = Vec::new();
     {
-        let reg = REG.lock();
+        let mut reg = REG.lock();
         let mut va = lo;
         while va < hi {
             if reg.owner(va).is_none() {
-                let run = super::super::run_at(va).filter(|r| r.fd >= 0 && r.va <= va && r.va.saturating_add(r.len) >= va + GRANULE);
-                let in_heap = heap.is_some_and(|(s, e)| va < e && va.saturating_add(GRANULE) > s);
-                let Some(run) = run.filter(|_| hostbind::is_seam(start, len, va) && !in_heap) else {
+                if !hostbind::is_seam(start, len, va) {
+                    NO_PLAN.fetch_add(1, Relaxed);
+                    return false;
+                }
+                let Some(run) = super::super::run_at(va).filter(|r| r.fd >= 0 && r.va <= va && r.va.saturating_add(r.len) >= va + GRANULE) else {
                     NO_PLAN.fetch_add(1, Relaxed);
                     return false;
                 };
                 let off = run.offset + (va - run.va);
-                if off % GRANULE != 0 || reg.is_va_excluded(va) || super::pin::overlaps_va(va) {
+                let key = (run.backing, off / GRANULE);
+                let in_heap = heap.is_some_and(|(s, e)| va < e && va.saturating_add(GRANULE) > s);
+                if !is_coverable_edge(&reg, start, len, va, key, off % GRANULE == 0, in_heap) {
                     NO_PLAN.fetch_add(1, Relaxed);
                     return false;
                 }
-                mark.push((va, (run.backing, off / GRANULE)));
+                mark.push((va, key));
             }
             va += GRANULE;
         }
-    }
-    if mark.is_empty() {
-        return false;
-    }
-    {
-        let mut reg = REG.lock();
-        if reg.seam_keys().len() + mark.len() > cap() {
+        if mark.is_empty() || total_pages <= mark.len() {
+            return false;
+        }
+        let new_marks = mark.iter().filter(|&&(_, k)| !reg.is_seam(k)).count();
+        if reg.seam_keys().len() + new_marks > cap() {
             NO_PLAN.fetch_add(1, Relaxed);
             return false;
         }
         for &(_, key) in &mark {
-            MARKED.fetch_add(u64::from(reg.mark_seam(key)), Relaxed);
+            if reg.mark_seam(key) {
+                MARKED.fetch_add(1, Relaxed);
+                newly_marked.push(key);
+            }
         }
+    }
+    if fast::fast_enabled() {
+        fast::bump_skip_epoch();
     }
     for &(va, _) in &mark {
         super::batch::ensure_span(va, GRANULE);
+    }
+    if !newly_marked.is_empty() {
+        let mut reg = REG.lock();
+        let mut un = 0u64;
+        for key in newly_marked {
+            if reg.get(key).is_none() && reg.unmark_seam(key) {
+                un += 1;
+            }
+        }
+        if un != 0 {
+            UNMARKED.fetch_add(un, Relaxed);
+        }
     }
     VIEWS.fetch_add(1, Relaxed);
     true
@@ -334,3 +416,7 @@ pub(super) fn tick() {
     m.retain(|k, _| reg.get(*k).is_some());
     recount(&m);
 }
+
+#[cfg(test)]
+#[path = "vram_tiles_seam_tests.rs"]
+mod tests;

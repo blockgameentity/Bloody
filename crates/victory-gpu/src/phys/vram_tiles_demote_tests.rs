@@ -103,3 +103,81 @@ fn the_answer_has_one_entry_per_key_in_order() {
         assert_eq!(a.is_some(), b.is_some());
     }
 }
+
+fn test_tile(born: [u64; 2], gpu_writable: bool, wrote: bool, punched: bool, upload_failed: bool) -> Arc<TileState> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::open("/dev/null").unwrap();
+    let run = crate::phys::PhysRun {
+        va: 0,
+        offset: 0,
+        len: GRANULE,
+        backing: 1,
+        fd: file.as_raw_fd(),
+        size: GRANULE,
+        keep: Arc::new(()),
+    };
+    let ready = crate::phys::vram_ready::Ready::pending();
+    ready.set(true);
+    Arc::new(TileState {
+        slot: victory_vulkan::sparse_window::slabs::TileSlot {
+            slab_id: 0,
+            slot_idx: 0,
+            memory: Default::default(),
+            memory_type: 0,
+            memory_offset: 0,
+            buffer: Default::default(),
+        },
+        keep: Arc::downgrade(&run.keep),
+        fd: crate::devmem::backing::Held::of(&run).unwrap(),
+        ready,
+        dead: false.into(),
+        gpu_writable: gpu_writable.into(),
+        wrote: wrote.into(),
+        upload_failed: upload_failed.into(),
+        punched: punched.into(),
+        gate: parking_lot::Mutex::new(()),
+        snapshot_started: false.into(),
+        guest_snapshots: 0.into(),
+        born,
+        born_frame: 10,
+    })
+}
+
+#[test]
+fn must_readback_skips_clean_and_unsubmitted_but_preserves_dirty_tiles() {
+    let key: PageKey = (1, 0);
+    let mut reg: victory_devmem::vram_tiles::TileRegistry<Arc<TileState>> = Default::default();
+    let clean_ro = test_tile([5, 2], false, false, false, false);
+    reg.insert_tile(key, clean_ro.clone(), &[0x40_0000_0000], false);
+    let e_ro = reg.get(key).unwrap();
+    assert_eq!(must_readback_with(DemotePolicy::NoBan, &clean_ro, e_ro, Some([9, 9]), false), (false, false));
+
+    // GPU-writable / prot_none with NO submissions since born: skip readback safely.
+    let unsubmitted = test_tile([5, 2], true, false, false, false);
+    let mut reg_pn: victory_devmem::vram_tiles::TileRegistry<Arc<TileState>> = Default::default();
+    reg_pn.insert_tile(key, unsubmitted.clone(), &[0x40_0000_0000], true);
+    let e_pn = reg_pn.get(key).unwrap();
+    assert_eq!(must_readback_with(DemotePolicy::FaultCooldown, &unsubmitted, e_pn, Some([5, 2]), false), (false, true));
+
+    // Once a submission was issued after born, readback IS required.
+    assert_eq!(must_readback_with(DemotePolicy::FaultCooldown, &unsubmitted, e_pn, Some([6, 2]), false), (true, false));
+
+    // Unknown device (None) or zero born falls back conservatively to readback.
+    assert_eq!(must_readback_with(DemotePolicy::FaultCooldown, &unsubmitted, e_pn, None, false), (true, false));
+    let zero_born = test_tile([0, 0], true, false, false, false);
+    assert_eq!(must_readback_with(DemotePolicy::FaultCooldown, &zero_born, e_pn, Some([0, 0]), false), (true, false));
+
+    // Dirty / punched / wrote / upload_failed / Written / seam-dirty ALWAYS read back even if issued == born.
+    let punched = test_tile([5, 2], true, false, true, false);
+    assert_eq!(must_readback_with(DemotePolicy::HostViewed, &punched, e_pn, Some([5, 2]), false), (true, false));
+    let wrote = test_tile([5, 2], true, true, false, false);
+    assert_eq!(must_readback_with(DemotePolicy::HostViewed, &wrote, e_pn, Some([5, 2]), false), (true, false));
+    let failed = test_tile([5, 2], true, false, false, true);
+    assert_eq!(must_readback_with(DemotePolicy::NoBan, &failed, e_pn, Some([5, 2]), false), (true, false));
+    assert_eq!(must_readback_with(DemotePolicy::Written, &clean_ro, e_ro, Some([5, 2]), false), (true, false));
+    assert_eq!(must_readback_with(DemotePolicy::NoBan, &clean_ro, e_ro, Some([5, 2]), true), (true, false));
+
+    // HostViewed clean tile skips readback even with later submissions.
+    assert_eq!(must_readback_with(DemotePolicy::HostViewed, &unsubmitted, e_pn, Some([9, 9]), false), (false, false));
+}
+

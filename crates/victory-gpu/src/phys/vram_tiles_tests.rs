@@ -127,3 +127,24 @@ fn store_map_skips_eytz_rebuild_when_prot_none_gen_unchanged() {
     assert_eq!(readable_cap(0x0ff * p, Some(0x102 * p)), Some(0x100 * p));
     assert_eq!(readable_cap(0x101 * p, Some(0x102 * p)), Some(0x102 * p));
 }
+
+#[test]
+fn overlapping_demotes_avoid_cooldown_when_not_cooling_quarantine() {
+    assert_eq!(sync::mixed_policy(None, true, false), demote::DemotePolicy::NoBan);
+    assert_eq!(sync::mixed_policy(Some(42), true, false), demote::DemotePolicy::NoBan);
+    assert_eq!(sync::mixed_policy(None, true, true), demote::DemotePolicy::MixedCooldown);
+    assert_eq!(sync::mixed_policy(Some(42), true, true), demote::DemotePolicy::MixedHold(42));
+    assert_eq!(sync::mixed_policy(Some(42), false, true), demote::DemotePolicy::NoBan);
+}
+
+#[test]
+fn snapshot_unsubmitted_skip_requires_matching_nonzero_born_and_clean_backing() {
+    assert!(sync::can_skip_unsubmitted_snapshot([3, 1], [3, 1], false, false, false, true));
+    assert!(!sync::can_skip_unsubmitted_snapshot([3, 1], [4, 1], false, false, false, true));
+    assert!(!sync::can_skip_unsubmitted_snapshot([0, 0], [0, 0], false, false, false, true));
+    assert!(!sync::can_skip_unsubmitted_snapshot([3, 1], [3, 1], true, false, false, true));
+    assert!(!sync::can_skip_unsubmitted_snapshot([3, 1], [3, 1], false, true, false, true));
+    assert!(!sync::can_skip_unsubmitted_snapshot([3, 1], [3, 1], false, false, true, true));
+    assert!(!sync::can_skip_unsubmitted_snapshot([3, 1], [3, 1], false, false, false, false));
+}
+
