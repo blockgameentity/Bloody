@@ -1282,14 +1282,18 @@ mod record_call {
         max: u32,
     ) {
         use victory_vulkan::stream::handles::buffer;
+        let off_of = |i: u32| u64::from(i) * u64::from(stride);
+        // Before the lock: a hint walks the root tables, under locks of its own.
+        let hints: smallvec::SmallVec<[Option<Command>; 4]> =
+            (0..max).map(|i| crate::dispatch_hint::hint(this as usize, Some(address + off_of(i)))).collect();
         if let Some(mut list) = super::vulkan(this) {
             let stream = list.stream_mut();
             if let Some(sets) = sets {
                 stream.push(sets);
             }
-            for i in 0..max {
-                let off = u64::from(i) * u64::from(stride);
-                if let Some(hint) = crate::dispatch_hint::hint(this as usize, Some(address + off)) {
+            for (i, hint) in (0..max).zip(hints) {
+                let off = off_of(i);
+                if let Some(hint) = hint {
                     stream.push(hint);
                 }
                 stream.push(Command::DispatchIndirect {
