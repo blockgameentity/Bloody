@@ -12,7 +12,9 @@
 //! records a draw over a slot that is still owed. A slot can be in two batches at once (retired again meanwhile), and a stamp
 //! resolved earlier must not land after one resolved later, so a slot's resolve and write run under a lock of its own stripe.
 //! Only slots that a stamp itself retired are ever left to the publish (after [`ROUNDS`]): what another thread retired
-//! meanwhile stays queued, because that thread's own flush has to find it.
+//! meanwhile stays queued, because that thread's own flush has to find it. The rounds after the first therefore take and
+//! wait for only the batches that hold such stamp-retired slots: what others retired after this call began is not owed by it
+//! (w250: the submitting thread stood 3.0 s of the run in these waits, the longest 273 ms).
 //!
 //! `VICTORY_URGENT_HELP=0` = the old single flusher. Counters: `urgent.*`.
 //!
@@ -125,6 +127,8 @@ struct Batch {
     finished: AtomicBool,
     gate: Mutex<()>,
     woken: Condvar,
+    /// Holds (or hands over) slots a stamp itself retired: the later rounds of a flush wait for these only.
+    nested: AtomicBool,
 }
 
 /// The claimed slots `at..end`: accounted for when dropped, so a stamp that panics does not leave the others waiting.
@@ -169,6 +173,7 @@ impl Batch {
             finished: AtomicBool::new(false),
             gate: Mutex::new(()),
             woken: Condvar::new(),
+            nested: AtomicBool::new(false),
         })
     }
 
@@ -277,8 +282,8 @@ impl Urgent {
         register();
         // Batches made by a thread that flushes alone are finished before it lets the next one in.
         let _serial = (!help).then(|| self.serial.lock());
-        for _ in 0..ROUNDS {
-            let (batches, own) = self.take();
+        for round in 0..ROUNDS {
+            let (batches, own) = self.take(round > 0);
             if batches.is_empty() {
                 return;
             }
@@ -313,7 +318,7 @@ impl Urgent {
         }
         let _flushing = Flushing;
         register();
-        let (batches, own) = self.take();
+        let (batches, own) = self.take(false);
         for (i, batch) in batches.iter().rev().enumerate() {
             let n = self.stamp_ready_claims(batch, work);
             if !(own && i == 0) {
@@ -360,26 +365,31 @@ impl Urgent {
             q.slots.retain(|slot| rest.binary_search(slot).is_err());
             LEFT_OVER.fetch_add(rest.len() as u64, Ordering::Relaxed);
             let batch = Batch::hand_over_only(rest);
+            batch.nested.store(true, Ordering::Relaxed);
             q.active.push(batch.clone());
             batch
         };
         self.finish(&batch, work);
     }
 
-    /// The unfinished batches, the queued slots among them as a new one at the end (`true` then).
-    fn take(&self) -> (smallvec::SmallVec<[Arc<Batch>; 4]>, bool) {
+    /// The unfinished batches, the queued slots among them as a new one at the end (`true` then). `nested_only`: only the
+    /// batches that hold slots a stamp retired; queued slots without any such stay queued.
+    fn take(&self, nested_only: bool) -> (smallvec::SmallVec<[Arc<Batch>; 4]>, bool) {
         let mut q = self.queue.lock();
-        let own = !q.slots.is_empty();
+        let own = !q.slots.is_empty() && !(nested_only && q.nested.is_empty());
         if own {
+            let nested = !q.nested.is_empty();
             q.nested.clear();
             let batch = Batch::new(std::mem::take(&mut q.slots));
+            batch.nested.store(nested, Ordering::Relaxed);
             BATCHES.fetch_add(1, Ordering::Relaxed);
             q.active.push(batch);
         }
-        if q.active.is_empty() {
+        if q.active.is_empty() && q.slots.is_empty() {
             self.pending.store(false, Ordering::Release);
         }
-        (q.active.iter().cloned().collect(), own)
+        let batches = q.active.iter().filter(|b| !nested_only || b.nested.load(Ordering::Relaxed)).cloned().collect();
+        (batches, own)
     }
 
     /// Stamps slots of `batch` until all are claimed; answers how many this thread did.

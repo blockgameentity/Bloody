@@ -292,10 +292,10 @@ fn a_stamp_that_panics_leaves_its_slots_to_the_publish_and_nobody_waiting() {
     assert!(!u.pending());
 }
 
-/// Another thread retires a slot during every stamp, so the rounds run out with one of them queued: it is not given to the
-/// publish (its thread would find nothing to wait for), the next flush stamps it.
+/// Another thread retires a slot during the stamp: the flush does not take it up (nor give it to the publish, its thread
+/// would find nothing to wait for), the next flush stamps it.
 #[test]
-fn slots_other_threads_retire_meanwhile_stay_queued_when_the_rounds_run_out() {
+fn slots_other_threads_retire_meanwhile_stay_queued_for_their_own_flush() {
     let u = Urgent::new();
     let seen = Mutex::new(Vec::new());
     u.enqueue(std::iter::once(0));
@@ -311,10 +311,10 @@ fn slots_other_threads_retire_meanwhile_stay_queued_when_the_rounds_run_out() {
             |_: &[u64]| panic!("another thread's slot went to the publish"),
         )
     });
-    assert_eq!(seen.lock().len(), ROUNDS);
+    assert_eq!(*seen.lock(), [0], "what another thread retired during the call is not owed by it");
     assert!(u.pending());
     u.flush(true, || Fns(|slot| { seen.lock().push(slot); true }, |_: &[u64]| {}));
-    assert_eq!(seen.lock().last(), Some(&(ROUNDS as u64 * 32)));
+    assert_eq!(*seen.lock(), [0, 32]);
     assert!(!u.pending());
 }
 
@@ -359,6 +359,30 @@ fn slots_a_stamp_retires_are_stamped_too_and_an_endless_run_goes_to_the_publish(
     });
     assert_eq!(n.load(Ordering::SeqCst), ROUNDS as u64);
     assert_eq!(*handed.lock(), [ROUNDS as u64 * 32]);
+    assert!(!u.pending());
+}
+
+/// A slot a stamp retired is still waited for when another thread has taken it into a batch of its own, and a batch with no
+/// such slot is not.
+#[test]
+fn later_rounds_wait_for_batches_of_stamp_retired_slots_only() {
+    let u = Urgent::new();
+    u.enqueue(std::iter::once(0));
+    let (first, own) = u.take(false);
+    assert!(own && first.len() == 1);
+    // As a stamp does: retired while the thread is flushing.
+    FLUSHING.set(true);
+    u.enqueue(std::iter::once(32));
+    FLUSHING.set(false);
+    let (mixed, own) = u.take(true);
+    assert!(own, "the stamp-retired slot is taken");
+    assert_eq!(mixed.iter().map(|b| b.slots.to_vec()).collect::<Vec<_>>(), [vec![32]]);
+    u.enqueue(std::iter::once(64));
+    let (mixed, own) = u.take(true);
+    assert!(!own, "a slot no stamp retired stays queued");
+    assert_eq!(mixed.len(), 1);
+    assert!(u.pending());
+    u.flush(true, || Fns(|_| true, |_: &[u64]| {}));
     assert!(!u.pending());
 }
 
