@@ -598,6 +598,8 @@ Only static `victory inspect|config|census|descriptions` are fine without it.
   `spirv-tools`), and nextest isolates a panicking test. Same for `build`,
   `clippy`, `bench`, and `cargo xtask …` (alias for `cargo run -p xtask --`).
 - `-p victory-vulkan` / `-p victory-gpu` tests skip cleanly without a driver.
+  **Run CPU suites with `VK_ICD_FILENAMES=/nonexistent`**: with a driver, `vram-promote` opens the device while a
+  short test process exits, and tests that passed end as SIGSEGV/SIGABRT or hang (2026-12-24: 8 of 5441).
 - `cargo xtask shaders --strict` is the shader gate: fails on any refused
   container *and* on finding none. **It now runs once per host subgroup width
   (`--wave 32`, `--wave 64`, default both, 32 first, each in its own process
