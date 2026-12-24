@@ -27,9 +27,14 @@
 //! say when everything queued up to a moment has been issued (what
 //! `crate::remap` needs before it frees a buffer a held list names).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
+
+use rustc_hash::FxHashMap;
 
 use super::super::submit2::QueueLane;
+
+/// Every hold, `(queue, fence, value)`: inline, the poll thread reads it every 250 us.
+pub type Holds = smallvec::SmallVec<[(QueueId, FenceId, u64); 8]>;
 
 /// One timeline value per lane: `[graphics, compute]`.
 pub type Point = [u64; 2];
@@ -156,8 +161,8 @@ struct Fence {
 /// See the module doc.
 pub struct Model<P> {
     lanes: [Lane; 2],
-    queues: HashMap<QueueId, Queue<P>>,
-    fences: HashMap<FenceId, Fence>,
+    queues: FxHashMap<QueueId, Queue<P>>,
+    fences: FxHashMap<FenceId, Fence>,
     ready: VecDeque<QueueId>,
     /// One ordered index for retirement gates and admission. None denotes an unweighted epoch.
     outstanding: BTreeMap<u64, Option<u64>>,
@@ -179,8 +184,8 @@ impl<P> Default for Model<P> {
     fn default() -> Self {
         Model {
             lanes: [Lane::default(), Lane::default()],
-            queues: HashMap::new(),
-            fences: HashMap::new(),
+            queues: FxHashMap::default(),
+            fences: FxHashMap::default(),
             ready: VecDeque::new(),
             outstanding: BTreeMap::new(),
             next_epoch: 0,
@@ -515,7 +520,7 @@ impl<P> Model<P> {
     }
 
     /// Every hold: `(queue, fence, value)`.
-    pub fn holds(&self) -> Vec<(QueueId, FenceId, u64)> {
+    pub fn holds(&self) -> Holds {
         self.queues.iter().filter_map(|(id, q)| q.hold.map(|(f, v)| (*id, f, v))).collect()
     }
 

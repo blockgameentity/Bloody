@@ -19,6 +19,7 @@
 
 use std::fmt::Write;
 
+use rustc_hash::FxHashMap;
 use victory_vulkan::stream::{Command, Stream, handles};
 
 use crate::shader_traits::Traits;
@@ -91,11 +92,18 @@ pub(super) fn write_word(out: &mut String, command: &Command) {
     };
 }
 
+/// Where `kind` is counted. By address first: one kind is one literal, and streams alternate kinds,
+/// so a string compare per earlier entry would be paid on most commands.
+fn kind_at(kinds: &[(&'static str, usize)], kind: &'static str) -> Option<usize> {
+    let ptr = kind.as_ptr();
+    kinds.iter().position(|(k, _)| std::ptr::eq(k.as_ptr(), ptr)).or_else(|| kinds.iter().position(|(k, _)| *k == kind))
+}
+
 /// Walks `streams` once.
 pub(super) fn collect(streams: &[Stream]) -> Summary {
     let mut s = Summary { lists: streams.len(), ..Summary::default() };
     let mut last_kind: (*const u8, usize) = (std::ptr::null(), 0);
-    let mut pipe_map: Option<std::collections::HashMap<u64, usize>> = None;
+    let mut pipe_map: Option<FxHashMap<u64, usize>> = None;
     for (at, stream) in streams.iter().enumerate() {
         let commands = stream.commands();
         let mut current: Option<usize> = None;
@@ -105,7 +113,7 @@ pub(super) fn collect(streams: &[Stream]) -> Summary {
             let kptr = kind.as_ptr();
             if last_kind.0 == kptr {
                 s.kinds[last_kind.1].1 += 1;
-            } else if let Some(pos) = s.kinds.iter().position(|(k, _)| std::ptr::eq(*k, kind) || *k == kind) {
+            } else if let Some(pos) = kind_at(&s.kinds, kind) {
                 s.kinds[pos].1 += 1;
                 last_kind = (kptr, pos);
             } else {
@@ -135,7 +143,7 @@ pub(super) fn collect(streams: &[Stream]) -> Summary {
                     let i = s.entries.len();
                     s.entries.push(Entry { raw, first_list: at, ..Entry::default() });
                     if s.entries.len() == 8 {
-                        let mut map = std::collections::HashMap::with_capacity(32);
+                        let mut map = FxHashMap::with_capacity_and_hasher(32, Default::default());
                         for (ei, e) in s.entries.iter().enumerate() {
                             map.insert(e.raw, ei);
                         }
@@ -429,5 +437,47 @@ mod tests {
         let out = render(&collect(&[many]));
         assert!(out.contains("pipelines=40 ["), "{out}");
         assert!(out.contains("...+16"), "{out}");
+    }
+
+    #[test]
+    fn a_kind_is_found_by_address_or_by_name() {
+        let copy: &'static str = String::from("draw").leak();
+        let kinds = [("dispatch", 1), ("draw", 2)];
+        assert_eq!(kind_at(&kinds, kinds[1].0), Some(1));
+        assert_eq!(kind_at(&kinds, copy), Some(1));
+        assert_eq!(kind_at(&kinds, "barrier"), None);
+    }
+
+    /// The cost of the walk every submission pays. Run with `--release --run-ignored all --no-capture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_collect_per_submission() {
+        let _serial = crate::test_serial::lock();
+        // 4 lists of 40 pipelines x (bind, 8 x (root block, dispatch), barrier): 2,880 commands.
+        let streams: Vec<Stream> = (0..4)
+            .map(|list| {
+                let mut s = Stream::new();
+                for p in 0..40u64 {
+                    s.push(bind(0x1000 + list * 100 + p));
+                    for _ in 0..8 {
+                        s.push(Command::Draw { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 });
+                        s.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+                    }
+                    s.barrier(Vec::new());
+                }
+                s
+            })
+            .collect();
+        let commands: usize = streams.iter().map(Stream::len).sum();
+        // Best of many: other work shares the machine.
+        let best = (0..2000)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                std::hint::black_box(collect(std::hint::black_box(&streams)));
+                started.elapsed()
+            })
+            .min()
+            .unwrap_or_default();
+        println!("collect: {commands} commands in {best:?} = {:.2} ns/command", best.as_nanos() as f64 / commands as f64);
     }
 }

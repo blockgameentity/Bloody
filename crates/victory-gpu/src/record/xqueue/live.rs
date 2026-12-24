@@ -6,7 +6,7 @@
 //! Lock order: the model's lock is a leaf. Nothing else is taken under it; a
 //! ticket is issued, and a fence told, with it let go.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -157,7 +157,7 @@ static STATS: AtomicStats = AtomicStats::new();
 
 struct State<P> {
     model: Model<P>,
-    since: HashMap<QueueId, Instant>,
+    since: FxHashMap<QueueId, Instant>,
     space_waiters: usize,
     drained_waiters: usize,
 }
@@ -199,7 +199,7 @@ impl<P: Send + 'static> Live<P> {
                     m.set_label_wait(label_wait_on());
                     m
                 },
-                since: HashMap::new(),
+                since: FxHashMap::default(),
                 space_waiters: 0,
                 drained_waiters: 0,
             }),
