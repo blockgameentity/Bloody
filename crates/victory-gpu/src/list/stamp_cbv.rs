@@ -512,7 +512,7 @@ enum LeanKind {
 
 /// What a lean stamp needs of the view a record names (32 bytes; no 56-byte `ResourceDesc`).
 #[derive(Clone, Copy)]
-struct Lean {
+pub(super) struct Lean {
     buf: u64,
     /// A placed buffer view's own address (the heap owner note, its table cache key).
     owner: u64,
@@ -618,9 +618,12 @@ fn finish(slot: u64, words: [u32; 3], heap: Option<usize>, lean: &Lean, at: (u64
     let is_srv = lean.kind == LeanKind::PlacedSrv;
     // The table cache's keys of a buffer SRV: its address and the owner of the image it is not (as the whole stamp).
     if is_srv && super::table_shared::recording() {
-        super::table_shared::note_texture(lean.owner as usize, lean.volatile);
+        let owner = lean.owner as usize;
+        super::table_shared::note_texture(owner, lean.volatile);
         let owner_key = placed::with_desc(lean.shape_id, |desc| crate::hazard::placed_owner(lean.owner, desc));
-        if let Some(key) = owner_key {
+        if let Some(key) = owner_key
+            && key != owner
+        {
             super::table_shared::note_texture(key, lean.volatile);
         }
     }
@@ -653,15 +656,26 @@ fn finish(slot: u64, words: [u32; 3], heap: Option<usize>, lean: &Lean, at: (u64
     }
 }
 
-/// `Mode::Front`: the view `words` names, from a run of this thread, before the memo is asked. `None`: no
-/// run holds it (the memo, then [`stamp`]).
-pub(super) fn run_stamp(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Stamp> {
-    let (lean, mode) = view(words)?;
+/// `Mode::Front`: tries a run hit and returns the parsed `Lean` on miss so `stamp_slot_inner`
+/// never calls `view(words)` (or `placed::lookup`) twice for the same slot.
+#[inline]
+pub(super) fn run_stamp_or_parse(
+    slot: u64,
+    words: [u32; 3],
+    heap: Option<usize>,
+) -> Result<Stamp, Option<Lean>> {
+    let Some((lean, mode)) = view(words) else {
+        return Err(None);
+    };
     if mode != Mode::Front {
-        return None;
+        return Err(Some(lean));
     }
-    let (keys, since) = scan_keys_and_epoch()?;
-    let dev = lookup(&keys, lean.buf, lean.size)?;
+    let Some((keys, since)) = scan_keys_and_epoch() else {
+        return Err(Some(lean));
+    };
+    let Some(dev) = lookup(&keys, lean.buf, lean.size) else {
+        return Err(Some(lean));
+    };
     // What the tables' answers did besides answering (`resource::stamp_device_address`).
     lean.note_unordered();
     let size64 = u64::from(lean.size);
@@ -670,18 +684,30 @@ pub(super) fn run_stamp(slot: u64, words: [u32; 3], heap: Option<usize>) -> Opti
         crate::phys::vram_tiles::maybe_request_promote(lean.buf, size64);
     }
     count(lean.counter(RUN_HIT));
-    Some(finish(slot, words, heap, &lean, (lean.buf, dev, lean.size), since, None))
+    Ok(finish(slot, words, heap, &lean, (lean.buf, dev, lean.size), since, None))
 }
 
-/// Stamps the view `words` names into `slot` from the tables (the memo missed), or `None` to leave it to the whole
-/// stamp.
-pub(super) fn stamp(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Stamp> {
-    let Some((lean, _)) = view(words) else {
+/// `Mode::Front`: the view `words` names, from a run of this thread, before the memo is asked. `None`: no
+/// run holds it (the memo, then [`stamp`]).
+#[cfg(test)]
+pub(super) fn run_stamp(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Stamp> {
+    run_stamp_or_parse(slot, words, heap).ok()
+}
+
+/// Stamps an already-parsed lean view (or records `DECLINED` when `parsed` is `None`).
+pub(super) fn stamp_parsed(
+    slot: u64,
+    words: [u32; 3],
+    heap: Option<usize>,
+    parsed: Option<Lean>,
+) -> Option<Stamp> {
+    let Some(lean) = parsed else {
         if words[2] >> 30 == 1 && mode() != Mode::Off {
             count(DECLINED);
         }
         return None;
     };
+    let _phase = super::stamp_stall::table_phase(super::stamp_stall::Phase::Lean, slot);
     let _t = crate::counters::time(crate::counters::Stage::StampCbv);
     let (buf, size) = (lean.buf, lean.size);
     let mut memo = Fill::begin(words);
@@ -722,6 +748,13 @@ pub(super) fn stamp(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<S
     };
     memo.buffer(Some(buf), len, dev);
     Some(finish(slot, words, heap, &lean, (buf, dev, len), since, Some(memo)))
+}
+
+/// Stamps the view `words` names into `slot` from the tables (the memo missed), or `None` to leave it to the whole
+/// stamp.
+#[cfg(test)]
+pub(super) fn stamp(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Stamp> {
+    stamp_parsed(slot, words, heap, view(words).map(|(lean, _)| lean))
 }
 
 #[cfg(test)]

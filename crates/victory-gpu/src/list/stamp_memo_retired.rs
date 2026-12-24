@@ -91,7 +91,11 @@ pub(crate) fn note_ranges(ranges: &[(u64, u64)]) {
 /// the generation it renews the record with before this.
 #[inline]
 pub(crate) fn unchanged_since(start: u64, len: u64, since: u64) -> bool {
-    let (first, last) = (start >> AREA_SHIFT, start.saturating_add(len.max(1) - 1) >> AREA_SHIFT);
+    let first = start >> AREA_SHIFT;
+    let last = start.saturating_add(len.max(1) - 1) >> AREA_SHIFT;
+    if first == last {
+        return entry(first).load(Acquire) <= since;
+    }
     last - first < VIEW_AREAS && (first..=last).all(|a| entry(a).load(Acquire) <= since)
 }
 

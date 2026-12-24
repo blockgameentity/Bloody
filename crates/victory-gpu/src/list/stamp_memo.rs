@@ -165,6 +165,7 @@ pub(super) fn clear() {
     blood::clear();
     prefetch::clear_handoff();
     shared::clear();
+    address::clear_unowned_cache();
     for w in &UNINDEXED {
         w.store(0, Relaxed);
     }
@@ -360,21 +361,25 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
     }
     let since = super::stamp_index::epoch();
     let mut size = m.size;
+    let mut gens = 0u64;
     let dev = if m.target < 0x10000 {
         0
     } else if m.tile.is_some_and(address::Tile::current) {
         count(C::TileReuse);
         m.dev
-    } else if m.gens != u64::MAX && m.gens == gens_now() {
+    } else if m.gens != u64::MAX && {
+        gens = gens_now();
+        m.gens == gens
+    } {
         m.dev
     } else if {
         let s = if use_blood { 0 } else { get_set() };
         address::revalidate(s, w, &m)
     } {
         m.dev
-    } else if {
+    } else if m.gens != u64::MAX && {
         let s = if use_blood { 0 } else { get_set() };
-        address::revalidate_host(s, w, &m, gens_now())
+        address::revalidate_host(s, w, &m, gens)
     } {
         m.dev
     } else {

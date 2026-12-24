@@ -176,13 +176,13 @@ fn a_retired_texture_key_makes_its_tables_stale_and_no_other() {
 fn a_texture_noted_while_recording_is_kept_with_its_epoch() {
     let _serial = crate::test_serial::lock();
     note_texture(0x1234_0000, false);
-    assert!(USED.with(|u| u.borrow().is_empty()), "not recording: nothing kept");
+    assert!(USED.with(|u| u.borrow().items.is_empty()), "not recording: nothing kept");
     RECORDING.with(|r| r.set(true));
     note_texture(0x1234_0000, false);
     note_texture(0x1234_0000, false);
     note_texture(0, false);
     RECORDING.with(|r| r.set(false));
-    let used: Vec<usize> = USED.with(|u| u.borrow_mut().drain(..).map(|t| t.key).collect());
+    let used: Vec<usize> = USED.with(|u| u.borrow_mut().items.drain(..).map(|t| t.key).collect());
     assert_eq!(used, vec![0x1234_0000], "once, and never key 0");
 }
 
@@ -283,7 +283,7 @@ fn twelve_texture_entry_stays_inline_and_spilled_buffer_is_reused_on_miss() {
     USED.with(|u| {
         let mut u = u.borrow_mut();
         u.clear();
-        u.extend_from_slice(&tex_of(12));
+        u.items.extend_from_slice(&tex_of(12));
     });
     let tex12 = used_textures(None, None);
     assert_eq!(tex12.len(), 12);
@@ -300,7 +300,7 @@ fn twelve_texture_entry_stays_inline_and_spilled_buffer_is_reused_on_miss() {
     USED.with(|u| {
         let mut u = u.borrow_mut();
         u.clear();
-        u.extend_from_slice(&tex_of(12));
+        u.items.extend_from_slice(&tex_of(12));
     });
     let updated = used_textures(None, Some(reused));
     assert_eq!(updated.len(), 12);
@@ -313,7 +313,7 @@ fn twelve_texture_entry_stays_inline_and_spilled_buffer_is_reused_on_miss() {
     USED.with(|u| {
         let mut u = u.borrow_mut();
         u.clear();
-        u.extend_from_slice(&tex_of(18));
+        u.items.extend_from_slice(&tex_of(18));
     });
     reused = used_textures(None, Some(spilled));
     assert_eq!(reused.len(), 18);

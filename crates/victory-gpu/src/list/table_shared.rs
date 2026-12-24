@@ -120,11 +120,54 @@ pub(super) struct Tex {
 const RECYCLE_MAX: usize = 16;
 const RECYCLE_CAP_MAX: usize = 256;
 
+/// Thread-local scratch buffer for texture dependencies of the table being stamped.
+/// Uses linear scan while `items.len() < BLOOM_AT` and activates a stack 1024-bit Bloom filter
+/// beyond that to avoid O(N*M) scans on wide tables.
+const BLOOM_AT: usize = 16;
+
+struct UsedBuf {
+    items: Vec<Tex>,
+    bloom: TexBloom,
+    bloom_active: bool,
+}
+
+impl UsedBuf {
+    const fn new() -> Self {
+        Self { items: Vec::new(), bloom: TexBloom([0; 16]), bloom_active: false }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.items.clear();
+        self.bloom_active = false;
+    }
+
+    #[inline]
+    fn ensure_bloom(&mut self) {
+        if !self.bloom_active {
+            self.bloom = TexBloom::new();
+            for t in &self.items {
+                self.bloom.insert(t.key);
+            }
+            self.bloom_active = true;
+        }
+    }
+
+    #[inline]
+    fn is_new(&mut self, key: usize) -> bool {
+        if self.items.len() < BLOOM_AT {
+            return !self.items.iter().any(|t| t.key == key);
+        }
+        self.ensure_bloom();
+        self.bloom.should_push(&self.items, key)
+    }
+}
+
 thread_local! {
     /// While a table is stamped for this cache: the textures its slots used.
     static RECORDING: Cell<bool> = const { Cell::new(false) };
-    /// Heap-backed scratch vector (24 bytes in TLS; zero `PT_TLS` array bloat).
-    static USED: RefCell<Vec<Tex>> = const { RefCell::new(Vec::new()) };
+    /// Heap-backed scratch vector with lazy Bloom dedup (tiny `PT_TLS`).
+    static USED: RefCell<UsedBuf> = const { RefCell::new(UsedBuf::new()) };
     /// Bounded pool of spilled `SmallVec<[Tex; 16]>` buffers recycled across misses/hits.
     static RECYCLED_TEX: RefCell<Vec<SmallVec<[Tex; 16]>>> = const { RefCell::new(Vec::new()) };
 }
@@ -178,9 +221,9 @@ pub(super) fn note_texture(key: usize, volatile: bool) {
     }
     USED.with(|u| {
         let mut u = u.borrow_mut();
-        if !u.iter().any(|t| t.key == key) {
+        if u.is_new(key) {
             let epoch = KEY_EPOCH[bucket(key)].load(Ordering::Acquire);
-            u.push(Tex { key, epoch, volatile });
+            u.items.push(Tex { key, epoch, volatile });
         }
     });
 }
@@ -238,23 +281,21 @@ pub(super) fn note_texture_batch(items: &[victory_blood::stamp_memo::RecordedTex
     }
     USED.with(|u| {
         let mut u = u.borrow_mut();
-        if u.len() + items.len() <= 8 {
+        if u.items.len() + items.len() <= 8 {
             for item in items {
                 let key = item.key as usize;
-                if key != 0 && !u.iter().any(|t| t.key == key) {
-                    u.push(Tex { key, epoch: item.epoch, volatile: item.volatile != 0 });
+                if key != 0 && !u.items.iter().any(|t| t.key == key) {
+                    u.items.push(Tex { key, epoch: item.epoch, volatile: item.volatile != 0 });
                 }
             }
             return;
         }
-        let mut bloom = TexBloom::new();
-        for t in u.iter() {
-            bloom.insert(t.key);
-        }
+        u.ensure_bloom();
+        let UsedBuf { items: u_items, bloom, .. } = &mut *u;
         for item in items {
             let key = item.key as usize;
-            if key != 0 && bloom.should_push(&u, key) {
-                u.push(Tex { key, epoch: item.epoch, volatile: item.volatile != 0 });
+            if key != 0 && bloom.should_push(u_items, key) {
+                u_items.push(Tex { key, epoch: item.epoch, volatile: item.volatile != 0 });
             }
         }
     });
@@ -552,7 +593,7 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
     }
     let fg = super::table_fill::fill_gen_at(table);
     let hooked = fg.is_some();
-    if fg.is_some_and(|fg| super::table_shared_blood::try_hit_with_fill(table, fg, frame)) || wide::try_hit(table, frame) {
+    if wide::try_hit(table, frame) || fg.is_some_and(|fg| super::table_shared_blood::try_hit_with_fill(table, fg, frame)) {
         HITS.add(1);
         if hooked {
             FILL_HITS.add(1);
@@ -793,25 +834,38 @@ fn used_textures(prev: Option<Prev>, reuse: Option<SmallVec<[Tex; 16]>>) -> Smal
     USED.with(|u| {
         let mut u = u.borrow_mut();
         let mut all = match prev {
-            Some(p) => p.tex,
+            Some(p) => {
+                if u.items.is_empty() {
+                    u.bloom_active = false;
+                    return p.tex;
+                }
+                p.tex
+            }
             None => {
+                if u.items.is_empty() {
+                    u.bloom_active = false;
+                    return reuse.map(|mut b| {
+                        b.clear();
+                        b
+                    }).unwrap_or_default();
+                }
                 let mut buf = match reuse {
                     Some(mut b) => {
                         b.clear();
                         b
                     }
-                    None => take_tex_buf(u.len()),
+                    None => take_tex_buf(u.items.len()),
                 };
-                buf.extend_from_slice(&u);
+                buf.extend_from_slice(&u.items);
                 u.clear();
                 return buf;
             }
         };
-        if all.capacity() < all.len() + u.len() {
-            all.reserve(u.len());
+        if all.capacity() < all.len() + u.items.len() {
+            all.reserve(u.items.len());
         }
-        if all.len() + u.len() <= 8 {
-            for t in u.iter().copied() {
+        if all.len() + u.items.len() <= 8 {
+            for t in u.items.iter().copied() {
                 if !all.iter().any(|o| o.key == t.key) {
                     all.push(t);
                 }
@@ -821,7 +875,7 @@ fn used_textures(prev: Option<Prev>, reuse: Option<SmallVec<[Tex; 16]>>) -> Smal
             for o in all.iter() {
                 bloom.insert(o.key);
             }
-            for t in u.iter().copied() {
+            for t in u.items.iter().copied() {
                 if bloom.should_push(&all, t.key) {
                     all.push(t);
                 }
@@ -844,7 +898,7 @@ fn note_texture_batch_dedups_small_and_large_batches() {
     ];
     note_texture_batch(&small);
     let after_small: Vec<(usize, u32, bool)> =
-        USED.with(|u| u.borrow().iter().map(|t| (t.key, t.epoch, t.volatile)).collect());
+        USED.with(|u| u.borrow().items.iter().map(|t| (t.key, t.epoch, t.volatile)).collect());
     assert_eq!(after_small, vec![(10, 2, false), (20, 3, true)]);
 
     // Wide batch (>8) with zeros, existing keys, internal duplicates, and 150 distinct keys.
@@ -859,7 +913,7 @@ fn note_texture_batch_dedups_small_and_large_batches() {
     }
     note_texture_batch(&large);
     let got: Vec<(usize, u32, bool)> =
-        USED.with(|u| u.borrow().iter().map(|t| (t.key, t.epoch, t.volatile)).collect());
+        USED.with(|u| u.borrow().items.iter().map(|t| (t.key, t.epoch, t.volatile)).collect());
     assert_eq!(got.len(), 2 + 150);
     assert_eq!(got[0], (10, 2, false));
     assert_eq!(got[1], (20, 3, true));
@@ -867,6 +921,38 @@ fn note_texture_batch_dedups_small_and_large_batches() {
         assert_eq!(got[2 + i], (k, k as u32, (k & 1) != 0));
     }
     USED.with(|u| u.borrow_mut().clear());
+}
+
+#[test]
+fn note_texture_bloom_dedups_and_empty_used_textures_resets() {
+    let _serial = crate::test_serial::lock();
+    USED.with(|u| u.borrow_mut().clear());
+
+    // Empty fast path returns empty SmallVec and clears bloom_active.
+    USED.with(|u| u.borrow_mut().bloom_active = true);
+    let empty = used_textures(None, None);
+    assert!(empty.is_empty());
+    assert!(!USED.with(|u| u.borrow().bloom_active));
+
+    // Push past BLOOM_AT (16) via note_texture and verify duplicates are rejected.
+    RECORDING.with(|r| r.set(true));
+    for i in 0..40usize {
+        note_texture(0x4000_0000 + i * 0x40, (i & 1) != 0);
+    }
+    for i in 0..40usize {
+        note_texture(0x4000_0000 + i * 0x40, false);
+    }
+    RECORDING.with(|r| r.set(false));
+    assert!(USED.with(|u| u.borrow().bloom_active));
+
+    let collected = used_textures(None, None);
+    assert_eq!(collected.len(), 40);
+    for (i, t) in collected.iter().enumerate() {
+        assert_eq!(t.key, 0x4000_0000 + i * 0x40);
+        assert_eq!(t.volatile, (i & 1) != 0);
+    }
+    assert!(!USED.with(|u| u.borrow().bloom_active));
+    assert!(USED.with(|u| u.borrow().items.is_empty()));
 }
 
 #[cfg(test)]

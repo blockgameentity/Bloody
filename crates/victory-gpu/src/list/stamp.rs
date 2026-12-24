@@ -305,9 +305,14 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
     let kind = words[2] >> 30;
     let is_lean_kind = matches!(kind, 1 | 2);
     // A constant view inside a run this thread has mapped (`stamp_cbv`): no memo, no table.
-    if is_lean_kind && let Some(stamp) = super::stamp_cbv::run_stamp(slot_addr, words, heap) {
-        return stamp;
-    }
+    let lean_view = if is_lean_kind {
+        match super::stamp_cbv::run_stamp_or_parse(slot_addr, words, heap) {
+            Ok(stamp) => return stamp,
+            Err(parsed) => parsed,
+        }
+    } else {
+        None
+    };
     // A record stamped before on this thread (`stamp_memo`); the `stamp`
     // timer counts the stamps that go the whole way, `table_stamp` all of a table's.
     if (heap.is_none() || super::stamp_memo::heap_enabled()) && let Some(stamp) = super::stamp_memo::hit(slot_addr, words, heap) {
@@ -320,11 +325,8 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
         return stamp;
     }
     // A constant view the memo has not seen: the lean path (`stamp_cbv`), or the whole stamp below.
-    if is_lean_kind {
-        let _phase = table_phase(Phase::Lean, slot_addr);
-        if let Some(stamp) = super::stamp_cbv::stamp(slot_addr, words, heap) {
-            return stamp;
-        }
+    if is_lean_kind && let Some(stamp) = super::stamp_cbv::stamp_parsed(slot_addr, words, heap, lean_view) {
+        return stamp;
     }
     struct InvalidateScan;
     impl Drop for InvalidateScan {

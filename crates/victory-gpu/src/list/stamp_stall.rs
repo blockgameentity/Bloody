@@ -64,24 +64,27 @@ const KINDS: [&str; 11] = [
 struct Entry {
     start_ms: AtomicU64,
     addr: AtomicU64,
+    subject: AtomicU64,
+    reported: AtomicU64,
     tid: AtomicU32,
     kind: AtomicU32,
     phase: AtomicU32,
-    subject: AtomicU64,
-    reported: AtomicU64,
+    seq: AtomicU32,
 }
 
 static TABLE: [Entry; SLOTS] = [const {
     Entry {
         start_ms: AtomicU64::new(0),
         addr: AtomicU64::new(0),
+        subject: AtomicU64::new(0),
+        reported: AtomicU64::new(0),
         tid: AtomicU32::new(0),
         kind: AtomicU32::new(0),
         phase: AtomicU32::new(0),
-        subject: AtomicU64::new(0),
-        reported: AtomicU64::new(0),
+        seq: AtomicU32::new(0),
     }
 }; SLOTS];
+static TICK_MS: AtomicU64 = AtomicU64::new(0);
 static NEXT: AtomicU32 = AtomicU32::new(0);
 static STUCK: AtomicU64 = AtomicU64::new(0);
 static MAX_MS: AtomicU64 = AtomicU64::new(0);
@@ -163,7 +166,7 @@ fn limit_of(kind: u32) -> u64 {
 /// [`enter`] for one table stamp of a job thread: a no-op with `VICTORY_TABLE_STALL_WATCH=0`.
 #[inline]
 pub(crate) fn enter_table(table: u64) -> Guard {
-    if table_watch_on() { enter(Kind::JobTable, table) } else { Guard(None) }
+    if table_watch_on() { enter_fast(Kind::JobTable, table) } else { Guard(None) }
 }
 
 /// Opt in to timing every pipeline bind. Keep the two clock reads off ordinary binds.
@@ -230,8 +233,27 @@ fn now_ms() -> u64 {
     EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
 }
 
+#[inline]
+fn tick_ms() -> u64 {
+    let t = TICK_MS.load(Relaxed);
+    if t != 0 { t } else { now_ms() }
+}
+
 thread_local! {
     static MINE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static LOCAL_SEQ: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn next_seq() -> u32 {
+    LOCAL_SEQ.with(|s| {
+        let mut n = s.get().wrapping_add(1);
+        if n == 0 {
+            n = 1;
+        }
+        s.set(n);
+        n
+    })
 }
 
 fn tid() -> u32 {
@@ -262,10 +284,32 @@ fn my_entry() -> Option<&'static Entry> {
 /// registration stays, the inner one is a no-op).
 pub(crate) struct Guard(Option<&'static Entry>);
 
+/// Zero-syscall registration for high-frequency stamp guards (`JobTable`, `Stamp`): reads the
+/// watcher-updated `TICK_MS` and tags the entry with a thread-local sequence number so `watch()`
+/// only flags entries continuously held across polls for at least `limit_ms` (zero false positives).
+#[inline]
+fn enter_fast(kind: Kind, addr: u64) -> Guard {
+    let Some(e) = my_entry() else { return Guard(None) };
+    if e.start_ms.load(Relaxed) != 0 {
+        return Guard(None);
+    }
+    ensure_watcher();
+    e.phase.store(0, Relaxed);
+    e.subject.store(0, Relaxed);
+    e.addr.store(addr, Relaxed);
+    e.kind.store(kind as u32, Relaxed);
+    e.seq.store(next_seq(), Relaxed);
+    e.start_ms.store(tick_ms(), Ordering::Release);
+    Guard(Some(e))
+}
+
 #[inline]
 pub(crate) fn enter(kind: Kind, addr: u64) -> Guard {
     if !enabled() {
         return Guard(None);
+    }
+    if matches!(kind, Kind::Stamp | Kind::JobTable) {
+        return enter_fast(kind, addr);
     }
     let Some(e) = my_entry() else { return Guard(None) };
     if e.start_ms.load(Relaxed) != 0 {
@@ -275,7 +319,8 @@ pub(crate) fn enter(kind: Kind, addr: u64) -> Guard {
     e.subject.store(0, Relaxed);
     e.addr.store(addr, Relaxed);
     e.kind.store(kind as u32, Relaxed);
-    e.start_ms.store(now_ms(), Relaxed);
+    e.seq.store(0, Relaxed);
+    e.start_ms.store(now_ms(), Ordering::Release);
     ensure_watcher();
     Guard(Some(e))
 }
@@ -284,8 +329,12 @@ impl Drop for Guard {
     #[inline]
     fn drop(&mut self) {
         let Some(e) = self.0 else { return };
+        if e.seq.load(Relaxed) != 0 {
+            e.start_ms.store(0, Ordering::Release);
+            return;
+        }
         let ms = now_ms().saturating_sub(e.start_ms.load(Relaxed));
-        e.start_ms.store(0, Relaxed);
+        e.start_ms.store(0, Ordering::Release);
         if ms >= limit_of(e.kind.load(Relaxed)) {
             STUCK.fetch_add(1, Relaxed);
             MAX_MS.fetch_max(ms, Relaxed);
@@ -310,6 +359,7 @@ fn ensure_watcher_slow() {
         return;
     }
     *w = Some(());
+    TICK_MS.store(now_ms(), Relaxed);
     WATCHER_STARTED.store(true, std::sync::atomic::Ordering::Release);
     victory_core::pagecache::psi_baseline();
     crate::counters::register_provider(fields);
@@ -320,6 +370,8 @@ fn ensure_watcher_slow() {
 
 fn watch() {
     let mut round = 0u32;
+    // Watcher-private state for fast (`seq != 0`) entries: `(start_ms, seq, first_seen_ms, reported)`.
+    let mut seen = [(0u64, 0u32, 0u64, false); SLOTS];
     loop {
         std::thread::sleep(std::time::Duration::from_millis(25));
         round = round.wrapping_add(1);
@@ -329,18 +381,42 @@ fn watch() {
             HEADROOM_MIN_KB.fetch_min(m, Relaxed);
         }
         let now = now_ms();
-        for e in &TABLE {
-            let start = e.start_ms.load(Relaxed);
-            let limit = limit_of(e.kind.load(Relaxed));
-            if start == 0 || now.saturating_sub(start) < limit || e.reported.load(Relaxed) == start {
+        TICK_MS.store(now, Relaxed);
+        for (slot, e) in TABLE.iter().enumerate() {
+            let start = e.start_ms.load(Ordering::Acquire);
+            if start == 0 {
+                seen[slot] = (0, 0, 0, false);
                 continue;
             }
-            e.reported.store(start, Relaxed);
-            if e.kind.load(Relaxed) == Kind::JobTable as u32 && TABLE_LINES.fetch_add(1, Relaxed) >= 400 {
+            let seq = e.seq.load(Relaxed);
+            let kind_id = e.kind.load(Relaxed);
+            let limit = limit_of(kind_id);
+            let wall_ms = if seq != 0 {
+                let s = &mut seen[slot];
+                if s.0 != start || s.1 != seq {
+                    *s = (start, seq, now, false);
+                    continue;
+                }
+                let elapsed = now.saturating_sub(s.2);
+                if elapsed < limit || s.3 {
+                    continue;
+                }
+                s.3 = true;
+                STUCK.fetch_add(1, Relaxed);
+                MAX_MS.fetch_max(elapsed, Relaxed);
+                elapsed
+            } else {
+                let elapsed = now.saturating_sub(start);
+                if elapsed < limit || e.reported.load(Relaxed) == start {
+                    continue;
+                }
+                e.reported.store(start, Relaxed);
+                elapsed
+            };
+            if kind_id == Kind::JobTable as u32 && TABLE_LINES.fetch_add(1, Relaxed) >= 400 {
                 continue;
             }
             REPORTED.fetch_add(1, Relaxed);
-            let kind_id = e.kind.load(Relaxed);
             let kind = KINDS[(kind_id as usize).min(KINDS.len() - 1)];
             let tid = e.tid.load(Relaxed);
             let mem = memory_note();
@@ -348,23 +424,23 @@ fn watch() {
             let subject = e.subject.load(Relaxed);
             if kind_id == Kind::JobRoots as u32 {
                 tracing::warn!(
-                    list = format_args!("{:#x}", e.addr.load(Relaxed)), phase, tid, wall_ms = now - start,
+                    list = format_args!("{:#x}", e.addr.load(Relaxed)), phase, tid, wall_ms,
                     thread = %thread_state(tid), memory = %mem, "a pipeline root bind has run past the stall limit"
                 );
             } else if kind_id == Kind::JobTable as u32 {
                 // `syscall` ends in the stack pointer and user pc: with the thread's wchan, who a stuck table stamp waits on.
                 tracing::warn!(
-                    phase, subject = format_args!("{subject:#x}"), table = format_args!("{:#x}", e.addr.load(Relaxed)), tid, wall_ms = now - start,
+                    phase, subject = format_args!("{subject:#x}"), table = format_args!("{:#x}", e.addr.load(Relaxed)), tid, wall_ms,
                     thread = %thread_state(tid), "a table stamp has run past the table stall limit"
                 );
             } else if kind_id >= FIRST_EXEC {
                 tracing::warn!(
-                    kind, value = e.addr.load(Relaxed), tid, wall_ms = now - start,
+                    kind, value = e.addr.load(Relaxed), tid, wall_ms,
                     thread = %thread_state(tid), memory = %mem, "a submission step has run past the stall limit"
                 );
             } else {
                 tracing::warn!(
-                    kind, slot = format_args!("{:#x}", e.addr.load(Relaxed)), tid, wall_ms = now - start,
+                    kind, slot = format_args!("{:#x}", e.addr.load(Relaxed)), tid, wall_ms,
                     thread = %thread_state(tid), memory = %mem, "a heap stamp job has run past the stall limit"
                 );
             }

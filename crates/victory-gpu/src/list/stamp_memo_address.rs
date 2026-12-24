@@ -221,6 +221,69 @@ impl Runs {
 
 thread_local! {
     static RUNS: std::cell::Cell<Runs> = const { std::cell::Cell::new(Runs::START) };
+    /// Lazily boxed negative cache of `(target, want)` proven unowned under an even `tiles_gen`.
+    static UNOWNED: std::cell::RefCell<Option<Box<[Unowned]>>> = const { std::cell::RefCell::new(None) };
+}
+
+const UNOWNED_BITS: u32 = 10;
+const UNOWNED_LEN: usize = 1 << UNOWNED_BITS;
+
+#[derive(Clone, Copy)]
+struct Unowned {
+    target: u64,
+    want: u64,
+    tiles_gen: u64,
+}
+
+impl Unowned {
+    const EMPTY: Self = Self { target: 0, want: 0, tiles_gen: u64::MAX };
+}
+
+#[inline]
+fn unowned_idx(target: u64, want: u64) -> usize {
+    let h = target.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ want.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    (h >> (64 - UNOWNED_BITS)) as usize
+}
+
+/// Forgets this thread's negative `vram_tiles::owns` cache (tests).
+#[cfg(test)]
+pub(super) fn clear_unowned_cache() {
+    UNOWNED.with(|c| *c.borrow_mut() = None);
+}
+
+/// Returns `true` iff `[target, target + want)` is not owned by any live VRAM tile.
+/// Caches negative answers per `(target, want, tiles_gen)` while `tiles_gen` is even,
+/// avoiding `arc_swap` + `EytzRanges::overlaps_one` on repeated `revalidate_host` calls.
+#[inline]
+fn owns_none_cached(target: u64, want: u64) -> bool {
+    if want == 0 || !vram_tiles::enabled() {
+        return true;
+    }
+    let g_before = vram_tiles::generation();
+    if g_before & 1 != 0 {
+        return !vram_tiles::owns(target, want);
+    }
+    let idx = unowned_idx(target, want);
+    let hit = UNOWNED.with(|c| {
+        let guard = c.borrow();
+        let Some(tab) = guard.as_deref() else { return false };
+        let e = tab[idx];
+        e.tiles_gen == g_before && e.target == target && e.want == want
+    });
+    if hit {
+        return true;
+    }
+    if vram_tiles::owns(target, want) {
+        return false;
+    }
+    if vram_tiles::generation() == g_before {
+        UNOWNED.with(|c| {
+            let mut guard = c.borrow_mut();
+            let tab = guard.get_or_insert_with(|| vec![Unowned::EMPTY; UNOWNED_LEN].into_boxed_slice());
+            tab[idx] = Unowned { target, want, tiles_gen: g_before };
+        });
+    }
+    true
 }
 
 /// `VICTORY_STAMP_MEMO_HOST_REVALIDATE` (default on, `=0` = old): a fixed host address asked at an older generation is
@@ -250,7 +313,7 @@ pub(super) fn revalidate_host(s: usize, w: usize, m: &Memo, gens: u64) -> bool {
     if super::retired::enabled()
         && super::retired::unchanged_since(m.target, want, m.gens)
         && !vram_tiles::is_window_bda(m.dev)
-        && !vram_tiles::owns(m.target, want)
+        && owns_none_cached(m.target, want)
     {
         renew(s, w, m, gens);
         count(C::RetireScoped);
@@ -267,7 +330,7 @@ pub(super) fn revalidate_host(s: usize, w: usize, m: &Memo, gens: u64) -> bool {
             use super::super::stamp_stall::{Phase, table_phase};
             let _phase = table_phase(Phase::Revalidate, m.target);
             vram_tiles::keep_whole(m.target, len);
-            crate::resource::covered_device_address(m.target, want).filter(|_| !vram_tiles::owns(m.target, want))
+            crate::resource::covered_device_address(m.target, want).filter(|_| owns_none_cached(m.target, want))
         }
     };
     if dev != Some(m.dev) || vram_tiles::is_window_bda(m.dev) {
@@ -362,5 +425,46 @@ mod tests {
         let m = Memo { tile: Some(t), ..EMPTY };
         assert!(moved(&m, 123, 32, 7).tile.is_none());
         assert_eq!(std::mem::size_of::<Memo>(), 128);
+    }
+
+    #[test]
+    fn unowned_cache_hits_same_gen_and_invalidates_on_publish() {
+        let _serial = crate::test_serial::lock();
+        clear_unowned_cache();
+        let addr = 0x7c00_0000_0000u64;
+        let want = 4096u64;
+        if !vram_tiles::enabled() {
+            assert!(owns_none_cached(addr, want));
+            return;
+        }
+        let g0 = vram_tiles::generation();
+        assert_eq!(g0 & 1, 0);
+        assert!(owns_none_cached(addr, want));
+        // Cached entry matches exact (addr, want, g0).
+        let idx = unowned_idx(addr, want);
+        UNOWNED.with(|c| {
+            let guard = c.borrow();
+            let e = guard.as_deref().expect("cached")[idx];
+            assert_eq!((e.target, e.want, e.tiles_gen), (addr, want, g0));
+        });
+        // An in-flight publish (odd generation) must not match or overwrite the entry.
+        vram_tiles::test_begin_publish();
+        assert!(owns_none_cached(addr + 0x1000, want));
+        UNOWNED.with(|c| {
+            let guard = c.borrow();
+            let tab = guard.as_deref().expect("table");
+            assert_ne!(tab[unowned_idx(addr + 0x1000, want)].tiles_gen, g0 + 1);
+        });
+        // Completing the publish advances tiles_gen, expiring the old entry.
+        vram_tiles::test_end_publish();
+        let g1 = vram_tiles::generation();
+        assert!(g1 > g0 && g1 & 1 == 0);
+        assert!(owns_none_cached(addr, want));
+        UNOWNED.with(|c| {
+            let guard = c.borrow();
+            let e = guard.as_deref().expect("cached")[idx];
+            assert_eq!((e.target, e.want, e.tiles_gen), (addr, want, g1));
+        });
+        clear_unowned_cache();
     }
 }
