@@ -444,7 +444,7 @@ fn queue_twin_if_first(
     if !slot.begin() {
         return;
     }
-    // A twin's name is found nowhere else: not in the persistent warm book.
+    // Its warm-book line is logged by `Entry::graphics` when the build starts.
     super::counters::miss(draw, shaders, color, depth, topology);
     let shaders = shaders.to_vec();
     let color = color.to_vec();

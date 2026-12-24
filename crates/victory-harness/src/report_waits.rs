@@ -263,16 +263,21 @@ impl Waits {
     }
 }
 
-/// `c:<hash>` / `g:<stage:hash,...>` for a report line.
+/// `compute:<hash>` / `<stage:hash,...>` for a report line, then the variant tags
+/// (`dual`, `quad:<kept pixels>`) that end the token of a graphics variant.
 fn short(token: &str) -> String {
-    match token.strip_prefix("hot-pipeline|c|") {
-        Some(h) => format!("compute:{h}"),
-        // A dual-source variant's token ends `|dual` after its stages.
-        None => match token.strip_suffix("|dual") {
-            Some(t) => format!("{} dual", t.rsplit('|').next().unwrap_or(t)),
-            None => token.rsplit('|').next().unwrap_or(token).to_owned(),
-        },
+    if let Some(h) = token.strip_prefix("hot-pipeline|c|") {
+        return format!("compute:{h}");
     }
+    let mut kept = Vec::new();
+    for field in token.rsplit('|') {
+        kept.push(field);
+        if field != "dual" && !field.starts_with("quad:") {
+            break;
+        }
+    }
+    kept.reverse();
+    kept.join(" ")
 }
 
 /// This run's tokens first, then the book's; duplicates dropped, capped.
