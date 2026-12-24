@@ -17,11 +17,12 @@
 //! The variant is a **twin shader**: the pixel [`Shader`] under another name
 //! (`<hash>` mixed with the kept set) that shares the container and is
 //! translated as its source (`Shader::source_hash`), so pipeline keys, the
-//! graphics-library part keys and the async slots need no new field. Twins are
-//! not entered in the persistent warm book (a name nothing else can find).
+//! graphics-library part keys and the async slots need no new field. The warm
+//! book names a twin by its source hash and kept set (`|quad:`,
+//! `hot_pipelines`), so `translate --warm-pipelines` builds it ahead.
 //!
-//! On by default (`VICTORY_QUAD_MASK=0` off). Variants are not warmed: they
-//! compile on first use at `DEFERRED_TIER` priority so primary pipelines are
+//! On by default (`VICTORY_QUAD_MASK=0` off). A twin the book does not hold
+//! compiles on first use at `DEFERRED_TIER` priority so primary pipelines are
 //! never starved. `VICTORY_QUAD_MASK_MAX_TWINS` caps distinct admitted pixel
 //! twins (default [`DEFAULT_MAX_TWINS`], `0` = unlimited); over-cap binds keep
 //! the plain pipeline and increment `quad_mask.capped`, and
@@ -44,10 +45,10 @@ use super::draw_state::State;
 ///
 /// 96 was full within a second of the first masked draw (w248: 41,581 binds
 /// capped against 25,397 masked), so every later cross-fade drew both LODs
-/// whole. A twin costs about 2.5 MiB of driver memory (w248's footprint model:
-/// 1.4 MiB a library part, 1.1 MiB a link), so 384 is at most ~0.7 GiB more.
-/// Not measured: `quad_mask.twins_wanted` of the next load.
-pub(crate) const DEFAULT_MAX_TWINS: usize = 384;
+/// whole; w250 wanted 559 against 384 (5,759 capped). A twin costs about
+/// 2.5 MiB of driver memory (w248's footprint model: 1.4 MiB a library part,
+/// 1.1 MiB a link), so 640 is at most ~1.6 GiB.
+pub(crate) const DEFAULT_MAX_TWINS: usize = 640;
 
 /// Binds that took a masked twin.
 static MASKED_BINDS: AtomicU64 = AtomicU64::new(0);

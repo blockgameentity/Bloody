@@ -210,3 +210,148 @@ fn heap_form_needs_the_device_extension() {
     assert!(ok(true, true));
     assert!(ok(true, false));
 }
+
+const TABLE: u64 = 0x1_0000_0000;
+/// Never, less, ... the S#'s compare function, word 0 bits 12-14: less-equal.
+const LEQUAL: u32 = 3 << 12;
+
+/// `v0` = dref, `v1`, `v2` = u, v; then each MIMG opcode of `ops`, the `k`th into `v<8+k>`.
+/// The S# is table words (at 0x40) or, with `literal`, constants.
+fn compare_program(literal: bool, at: [f32; 3], ops: &[u8]) -> NativeProgram {
+    let mut words: Vec<u32> = vec![0xBE84_0300, 0xBE85_0380, 0xF40C_0202, 0xFA00_0020];
+    if literal {
+        words.extend([0xBE90_03FF, 0x92 | LEQUAL, 0xBE91_03FF, 0xC0_0000, 0xBE92_03FF, 0x1450_0000, 0xBE93_0380]);
+    } else {
+        words.extend([0xF408_0402, 0xFA00_0040]);
+    }
+    words.push(0xBF8C_C07F);
+    for (k, x) in at.iter().enumerate() {
+        words.extend([0x7E00_02FF | (k as u32) << 17, x.to_bits()]);
+    }
+    for (k, op) in ops.iter().enumerate() {
+        words.extend(mimg_dim(1, *op, 8 + k as u8, 0, 0x1, false, false));
+    }
+    words.push(0xBF81_0000);
+    let mut p = program(1);
+    p.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    p
+}
+
+/// A table holding the S# at 0x40, a 7x5 image whose gathers answer `texels`.
+struct Footprint {
+    texels: [f32; 4],
+    reads: usize,
+}
+
+impl super::sim::mem::Hooks for Footprint {
+    fn storage(&mut self, _: u32, _: u32) -> Option<Vec<u64>> {
+        Some(vec![TABLE; 64])
+    }
+    fn load(&mut self, address: u64, bytes: u32) -> u64 {
+        (0..u64::from(bytes)).fold(0, |v, k| {
+            let at = address.wrapping_add(k).wrapping_sub(TABLE);
+            let word: u32 = match at / 4 {
+                16 => 0x92 | LEQUAL,
+                17 => 0xC0_0000,
+                18 => 0x1450_0000,
+                _ => 0,
+            };
+            v | u64::from((word >> (8 * (at % 4))) & 0xFF) << (8 * k)
+        })
+    }
+    fn store(&mut self, _: u64, _: u32, _: u64) {}
+    fn lane(&self) -> u32 {
+        0
+    }
+    fn texel_at(&mut self, op: u32, _: u32, _: &[u32]) -> Option<f32> {
+        (op == Op::ImageGather as u32).then(|| {
+            self.reads += 1;
+            self.texels[(self.reads - 1) % 4]
+        })
+    }
+    fn image_query(&mut self, _: u32) -> Option<[u32; 3]> {
+        Some([7, 5, 1])
+    }
+}
+
+/// The module without its heap handle loads: the interpreter has no untyped chains,
+/// and no image instruction it runs reads a handle.
+fn without_heap_handles(spirv: &[u8]) -> Vec<u8> {
+    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let mut out = words[..5].to_vec();
+    let mut chains = std::collections::HashSet::new();
+    let mut at = 5;
+    while at < words.len() {
+        let inst = &words[at..at + (words[at] >> 16) as usize];
+        at += inst.len();
+        let op = inst[0] & 0xffff;
+        if op == Op::UntypedAccessChainKHR as u32 {
+            chains.insert(inst[2]);
+        } else if !(op == Op::Load as u32 && chains.contains(&inst[3])) {
+            out.extend_from_slice(inst);
+        }
+    }
+    out.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// Translates under the switches (validated) and runs one lookup over `texels`.
+fn compared(literal: bool, sampler_state: bool, dref: f32, uv: [f32; 2], texels: [f32; 4]) -> f32 {
+    // SAFETY: nextest runs one test per process.
+    unsafe {
+        std::env::set_var("VICTORY_DESC_HEAP", "1");
+        std::env::set_var("VICTORY_SAMPLER_STATE", if sampler_state { "1" } else { "0" });
+        std::env::set_var("VICTORY_PTR_CHECK", "0");
+    }
+    let p = compare_program(literal, [dref, uv[0], uv[1]], &[0x2f]);
+    let (spirv, registers) = crate::driver::translate_with_registers(&p).expect("translates");
+    assert_eq!(validate(&spirv), None);
+    assert!(module_uses_descriptor_heap(&spirv), "a level-0 comparison is converted");
+    assert_eq!(count(&spirv, Op::ImageGather), 1);
+    assert_eq!(count(&spirv, Op::ImageSampleExplicitLod), 0, "no filtered depth");
+    let mut host = Footprint { texels, reads: 0 };
+    let out = super::sim::run_hooked(&without_heap_handles(&spirv), &[], &mut host);
+    assert_eq!(host.reads % 4, 0);
+    let var = registers.iter().find(|(reg, _)| *reg == victory_shader::ir::Reg::V(8)).expect("result").1;
+    f32::from_bits(out.vars[&var].bits().expect("a word"))
+}
+
+/// A heap-image comparison answers the filtered comparison, never the depth: all pass 1,
+/// all fail 0, and between them the bilinear blend of the four results.
+#[test]
+fn a_heap_comparison_filters_the_four_results() {
+    let uv = [0.3f32, 0.7];
+    let (fx, fy) = ((uv[0] * 7.0 - 0.5).fract(), (uv[1] * 5.0 - 0.5).fract());
+    for (literal, sampler_state) in [(true, false), (false, false), (true, true), (false, true)] {
+        let run = |texels| compared(literal, sampler_state, 0.5, uv, texels);
+        let case = format!("literal {literal} sampler state {sampler_state}");
+        assert_eq!(run([0.9, 0.8, 0.7, 0.6]), 1.0, "{case}");
+        assert_eq!(run([0.1, 0.2, 0.3, 0.4]), 0.0, "{case}");
+        // Gather order (u0,v1) (u1,v1) (u1,v0) (u0,v0): the results are 1, 0, 1, 0.
+        let p = [1.0f32, 0.0, 1.0, 0.0];
+        let top = p[3] + (p[2] - p[3]) * fx;
+        let bottom = p[0] + (p[1] - p[0]) * fx;
+        let want = top + (bottom - top) * fy;
+        let got = run([0.9, 0.1, 0.9, 0.1]);
+        assert!((got - want).abs() < 1e-5 && want > 0.0 && want < 1.0, "{case}: {got} != {want}");
+    }
+}
+
+/// Under `VICTORY_SAMPLER_STATE` a sample left on Set 1 has no sampler array and would
+/// compare nothing: a comparison with a named level keeps the whole module legacy.
+#[test]
+fn a_comparison_with_no_footprint_keeps_the_module_legacy() {
+    // SAFETY: nextest runs one test per process.
+    unsafe { std::env::set_var("VICTORY_DESC_HEAP", "1") };
+    // image_sample_lz, then image_sample_c_l.
+    let mixed = compare_program(true, [0.5, 0.3, 0.7], &[0x27, 0x2c]);
+    for (sampler_state, heap) in [("1", false), ("0", true)] {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_SAMPLER_STATE", sampler_state) };
+        let t = crate::driver::translate_program(&mixed).expect("translates");
+        assert_eq!(validate(&t.spirv), None);
+        assert_eq!(module_uses_descriptor_heap(&t.spirv), heap, "VICTORY_SAMPLER_STATE={sampler_state}");
+        if !heap {
+            assert!(count(&t.spirv, Op::ImageSampleDrefExplicitLod) > 0, "compared on Set 1");
+        }
+    }
+}

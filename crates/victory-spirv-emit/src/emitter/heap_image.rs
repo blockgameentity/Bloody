@@ -40,6 +40,7 @@ use victory_spirv::Id;
 use victory_spirv::builder::Builder;
 use victory_spirv::enums::{BuiltIn, StorageClass};
 
+use super::image_sample::parse_sample_mods;
 use super::{Emitter, ImageDim, ImageOp};
 use crate::Error;
 
@@ -47,19 +48,10 @@ use crate::Error;
 /// slot` must stay below the heap-base slots (59, 60).
 const MAX_TABLE_SLOT: u8 = 20;
 
-/// Whether the heap form can carry the S# of a sample: it cannot yet. The
-/// legacy path with `VICTORY_SAMPLER_STATE=1` (branch `sampler`) turns each
-/// literal S# into a sampler index by a specialization constant; the heap
-/// form must use that index into the *sampler heap* (heap slot = the S#'s
-/// dense index, filled by the host from the same words). Until that branch is
-/// merged and this const is flipped, heap form ignores the S# (one shared
-/// sampler at heap slot 0), which loses the console's filtering, wrap/border
-/// and shadow compare: so heap form is **not default-eligible**, and a run that
-/// asks for both switches gets the legacy form (the S# wins).
-///
-/// Hook: in `heap_sampled` replace the fixed `0` with the sampler branch's
-/// `sampler_index` (an `i32` spec-constant id) bitcast to `u32`. That branch
-/// must also add `VICTORY_SAMPLER_STATE` to the three cache-key lists.
+/// Whether the heap form carries the S# of a sample: under
+/// `VICTORY_SAMPLER_STATE` each sample takes its sampler from the sampler heap
+/// ([`Emitter::heap_sampler_slot`]). Without it, heap form uses one shared
+/// sampler at heap slot 0.
 pub const SAMPLER_STATE_IN_HEAP_FORM: bool = true;
 
 /// Whether `VICTORY_SAMPLER_STATE` (default on; `0`/`off`/`false` disables) asked for the S# to be honoured.
@@ -72,8 +64,6 @@ pub fn form_allowed(heap: bool, sampler_state: bool) -> bool {
     heap && (!sampler_state || SAMPLER_STATE_IN_HEAP_FORM)
 }
 
-/// Whether `VICTORY_DESC_HEAP=1` asked for heap descriptors (and the S# need
-/// not be honoured, see [`SAMPLER_STATE_IN_HEAP_FORM`]).
 /// Whether a program of `stage` may take the heap form. Compute always (with
 /// `VICTORY_DESC_HEAP=1`); pixel, vertex and mesh stages only with
 /// `VICTORY_DESC_HEAP_GFX=1`, which is **static analysis only** until the graphics host
@@ -84,6 +74,7 @@ pub(crate) fn enabled_for(stage: victory_shader::native::HwStage) -> bool {
             || std::env::var_os("VICTORY_DESC_HEAP_GFX").is_some_and(|v| v == "1"))
 }
 
+/// Whether `VICTORY_DESC_HEAP=1` asked for heap descriptors ([`form_allowed`]).
 pub(crate) fn enabled() -> bool {
     form_allowed(
         std::env::var_os("VICTORY_DESC_HEAP").is_some_and(|v| v == "1"),
@@ -151,6 +142,8 @@ struct Cbv {
 pub(crate) struct HeapPlan {
     samples: HashMap<Site, Sample>,
     buffers: HashMap<Site, Cbv>,
+    /// Converted samples that still read their S# words, with its first SGPR.
+    sharp_read: HashMap<Site, u16>,
     /// `s_load`s nothing but converted accesses reads: not emitted.
     skip: HashSet<Site>,
     /// The immediate samplers, `s<n>` at position `n`.
@@ -235,15 +228,28 @@ impl HeapPlan {
                     continue;
                 };
                 let name = inst.name();
-                // A comparison sample is not emitted as one today; leave it.
-                let plain = name.starts_with("image_sample")
-                    && !name.split('_').any(|t| t == "c" || t == "cl");
-                let (Operand::Scalar { .. }, Some(Operand::Scalar { dwords: 4, .. }), true) =
-                    (*rsrc, sampler.as_ref(), plain)
+                if !name.starts_with("image_sample") {
+                    continue;
+                }
+                let mods = parse_sample_mods(name);
+                let (Operand::Scalar { .. }, Some(Operand::Scalar { code, dwords: 4 }), false) =
+                    (*rsrc, sampler.as_ref(), mods.clamp)
                 else {
                     continue;
                 };
-                if ImageDim::for_op(*dim, ImageOp::Sample).is_ms() {
+                let img_dim = ImageDim::for_op(*dim, ImageOp::Sample);
+                if img_dim.is_ms() {
+                    continue;
+                }
+                // A comparison converts only where `image_sample` compares every texel and
+                // filters the results (`pcf`): a level-0 footprint that can be gathered. One
+                // filtered depth compared afterwards is no filter, so the rest keep Set 1.
+                let footprint = mods.lod_zero
+                    && !(mods.derivs || mods.lod || mods.bias)
+                    && super::gather::fits(img_dim)
+                    && super::pcf::on()
+                    && *code < 100;
+                if mods.compare && !footprint {
                     continue;
                 }
                 let site = (b, i);
@@ -283,37 +289,41 @@ impl HeapPlan {
                         if sbytes % 16 != 0 || sbytes / 16 >= victory_shader::emit::SAMPLER_USER_SLOTS {
                             continue;
                         }
-                        loads.insert(sload);
+                        // A comparison reads the S#'s function and filter from its SGPRs.
+                        if !mods.compare {
+                            loads.insert(sload);
+                        }
                         Samp::Table { slot: sslot, offset: sbytes / 16 }
                     }
                 } };
                 loads.insert(load);
+                if ss || mods.compare {
+                    plan.sharp_read.insert(site, u16::from(*code));
+                }
                 plan.samples.insert(site, Sample { slot, offset: bytes / 32, sampler });
             }
         }
-        if ss && (plan.is_empty() || Self::has_unhonourable_sample(ir)) {
-            // A sample the heap sampler cannot carry (compare needs the depth guard of
-            // the T# stamp; gather and `_cl` are not emitted here) would need the S# array
-            // (set 1 binding 1), which a heap pipeline does not map: the module stays legacy.
+        if ss && (plan.is_empty() || plan.leaves_a_sample(ir)) {
+            // A sample left on Set 1 would need the S# array (set 1 binding 1), which a
+            // heap pipeline does not map (a comparison would return raw depth): the module
+            // stays legacy.
             return HeapPlan::default();
         }
         plan.skip = Self::dead_loads(ir, &plan, &loads);
         plan
     }
 
-    /// Whether some sample or gather cannot take its S# from the sampler heap: anything
-    /// but a plain `image_sample*` whose sampler operand is four SGPRs.
-    fn has_unhonourable_sample(ir: &Program) -> bool {
-        ir.blocks.iter().flat_map(|blk| &blk.insts).any(|i| {
-            let Fields::Image { sampler, .. } = &i.fields else {
-                return false;
-            };
-            let n = i.name();
-            if super::bvh::is_node_test(n) || !(n.starts_with("image_sample") || n.starts_with("image_gather4")) {
-                return false;
-            }
-            let plain = n.starts_with("image_sample") && !n.split('_').any(|t| t == "c" || t == "cl");
-            !(plain && matches!(sampler, Some(Operand::Scalar { code, dwords: 4 }) if *code < 100))
+    /// Whether some sample or gather does not take its S# from the sampler heap: one
+    /// that is not converted, or whose sampler operand is not four SGPRs.
+    fn leaves_a_sample(&self, ir: &Program) -> bool {
+        ir.blocks.iter().enumerate().any(|(b, blk)| {
+            blk.insts.iter().enumerate().any(|(i, inst)| {
+                let n = inst.name();
+                matches!(inst.fields, Fields::Image { .. })
+                    && !super::bvh::is_node_test(n)
+                    && (n.starts_with("image_sample") || n.starts_with("image_gather4"))
+                    && !self.sharp_read.get(&(b, i)).is_some_and(|code| *code < 100)
+            })
         })
     }
 
@@ -336,11 +346,15 @@ impl HeapPlan {
                 }
             }
             for (i, inst) in block.insts.iter().enumerate() {
-                if plan.converts((b, i)) {
-                    continue;
-                }
-                for &(_, v) in &inst.reads {
-                    live.extend(written.get(&v));
+                // A converted sample still reads its S#'s four SGPRs when it compares or
+                // picks its sampler; its other reads are what the heap replaces.
+                let sharp = plan.sharp_read.get(&(b, i));
+                for &(reg, v) in &inst.reads {
+                    let kept = !plan.converts((b, i))
+                        || matches!((reg, sharp), (Reg::S(r), Some(&code)) if (code..code + 4).contains(&u16::from(r)));
+                    if kept {
+                        live.extend(written.get(&v));
+                    }
                 }
             }
         }

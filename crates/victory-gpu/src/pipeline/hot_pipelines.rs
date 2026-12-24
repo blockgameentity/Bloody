@@ -15,8 +15,10 @@
 //!
 //! `g|<colour formats>|<depth format or ->|<topology class>|<input elements as
 //! format:offset:slot>|<stage:hash,...>`, then `|dual` for the
-//! dual-source variant only (`dual_source`). Rect-list variants are a topology
-//! class and need no field of their own. [`build`] runs the same `make` a
+//! dual-source variant only (`dual_source`), then `|quad:<kept pixels, hex>` for
+//! a quad-masked twin (`quad_mask`): its pixel hash on the line is the plain
+//! shader's, in memory `<hash>@q<bits>` ([`split_quad`]). Rect-list variants are a
+//! topology class and need no field of their own. [`build`] runs the same `make` a
 //! bind runs (same device, layout and caches), so what it compiles is what
 //! the run's async compile would have, and the driver's cache is hit.
 
@@ -55,8 +57,9 @@ impl Entry {
             Entry::Compute { hash } => format!("{MARK}c|{hash}"),
             Entry::Graphics { color, depth, topology, elements, shaders, dual } => {
                 let join = |it: Vec<String>, sep: &str| it.join(sep);
+                let quad = shaders.iter().find_map(|(_, h)| split_quad(h).1);
                 format!(
-                    "{MARK}g|{}|{}|{topology}|{}|{}{}",
+                    "{MARK}g|{}|{}|{topology}|{}|{}{}{}",
                     join(color.iter().map(i32::to_string).collect(), ","),
                     depth.map_or("-".to_owned(), |d| d.to_string()),
                     if elements.is_empty() {
@@ -64,20 +67,44 @@ impl Entry {
                     } else {
                         join(elements.iter().map(|(f, o, s)| format!("{f}:{o}:{s}")).collect(), ";")
                     },
-                    join(shaders.iter().map(|(s, h)| format!("{s}:{h}")).collect(), ","),
+                    join(shaders.iter().map(|(s, h)| format!("{s}:{}", split_quad(h).0)).collect(), ","),
                     if *dual { "|dual" } else { "" },
+                    quad.map_or_else(String::new, |bits| format!("|quad:{bits:x}")),
                 )
             }
         }
     }
 
-    /// Every shader hash this entry is built from.
+    /// Every shader hash this entry needs a container for: a twin's source, and
+    /// not the discard-only stage, whose container is built in.
     pub fn hashes(&self) -> Vec<&str> {
         match self {
             Entry::Compute { hash } => vec![hash.as_str()],
-            Entry::Graphics { shaders, .. } => shaders.iter().map(|(_, h)| h.as_str()).collect(),
+            Entry::Graphics { shaders, .. } => shaders
+                .iter()
+                .map(|(_, h)| split_quad(h).0)
+                .filter(|h| *h != discard_source())
+                .collect(),
         }
     }
+}
+
+/// `<hash>@q<bits>` (a quad-masked twin) into the hash and the kept pixels.
+pub(super) fn split_quad(hash: &str) -> (&str, Option<u8>) {
+    match hash.split_once("@q") {
+        Some((source, bits)) => (source, u8::from_str_radix(bits, 16).ok().filter(|b| *b < 0xf)),
+        None => (hash, None),
+    }
+}
+
+fn quad_name(source: &str, pixels: u8) -> String {
+    format!("{source}@q{pixels:x}")
+}
+
+/// The source hash of `quad_mask`'s discard-only stage.
+pub(super) fn discard_source() -> &'static str {
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| super::quad_mask::discard_only_twin(0).source_hash().to_owned())
 }
 
 fn is_hash(s: &str) -> bool {
@@ -126,11 +153,17 @@ pub fn parse_line(line: &str) -> Option<Entry> {
                         .then(|| (stage.to_owned(), hash.to_ascii_lowercase()))
                 })
                 .collect::<Option<Vec<_>>>()?;
-            let dual = match f.next() {
-                None => false,
-                Some("dual") => true,
-                Some(_) => return None,
-            };
+            let mut tail = f.next();
+            let dual = tail == Some("dual");
+            if dual {
+                tail = f.next();
+            }
+            let mut shaders = shaders;
+            if let Some(tag) = tail {
+                let bits = u8::from_str_radix(tag.strip_prefix("quad:")?, 16).ok().filter(|b| *b < 0xf)?;
+                let (_, hash) = shaders.iter_mut().find(|(stage, _)| stage == "pixel")?;
+                *hash = quad_name(hash, bits);
+            }
             (!shaders.is_empty() && f.next().is_none()).then_some(Entry::Graphics {
                 color,
                 depth,
@@ -171,7 +204,8 @@ pub fn missing_lines(entries: &[Entry], containers: &HashMap<String, Vec<u8>>) -
                     .collect(),
                 Entry::Graphics { shaders, .. } => shaders
                     .iter()
-                    .filter(|(_, h)| !containers.contains_key(h))
+                    .map(|(s, h)| (s, split_quad(h).0))
+                    .filter(|(_, h)| *h != discard_source() && !containers.contains_key(*h))
                     .map(|(s, h)| format!("{s}:{h}"))
                     .collect(),
             };
@@ -192,8 +226,18 @@ pub(crate) fn note_graphics(
     tracing::info!("{}", Entry::graphics(shaders, color, depth, topology, elements, dual).format());
 }
 
+/// Logs a quad-masked twin's line, once. `vulkan.rs` notes only plain binds, and
+/// every twin's build makes its [`Entry::graphics`] on the worker that compiles it.
+fn note_twin(entry: &Entry) {
+    static NOTED: parking_lot::Mutex<Option<HashSet<Entry>>> = parking_lot::Mutex::new(None);
+    if NOTED.lock().get_or_insert_with(HashSet::new).insert(entry.clone()) {
+        tracing::info!("{}", entry.format());
+    }
+}
+
 impl Entry {
-    /// The graphics entry a bind of `shaders` in this state stands for.
+    /// The graphics entry a bind of `shaders` in this state stands for. A bind
+    /// with a quad-masked twin is also logged, for the next run's warm.
     pub(crate) fn graphics(
         shaders: &[Arc<Shader>],
         color: &[i32],
@@ -202,14 +246,21 @@ impl Entry {
         elements: &[(u32, u32, u32)],
         dual: bool,
     ) -> Entry {
-        Entry::Graphics {
+        let name = |s: &Shader| {
+            s.quad_pixels().map_or_else(|| s.hash().to_owned(), |bits| quad_name(s.source_hash(), bits))
+        };
+        let entry = Entry::Graphics {
             color: color.to_vec(),
             depth,
             topology,
             elements: elements.to_vec(),
-            shaders: shaders.iter().map(|s| (s.stage.to_owned(), s.hash().to_owned())).collect(),
+            shaders: shaders.iter().map(|s| (s.stage.to_owned(), name(s))).collect(),
             dual,
+        };
+        if super::quad_mask::any_twin(shaders) {
+            note_twin(&entry);
         }
+        entry
     }
 }
 
@@ -279,6 +330,39 @@ mod tests {
             "hot-pipeline|c|short",
             "hot-pipeline|x|1",
             "nothing here",
+        ] {
+            assert_eq!(parse_line(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_quad_twin_is_a_trailing_tag_and_old_lines_read_as_before() {
+        let _serial = crate::test_serial::lock();
+        let vs = super::super::shader("vertex", b"hot quad vs");
+        let ps = super::super::shader("pixel", b"hot quad ps");
+        for dual in [false, true] {
+            let twin = super::super::quad_mask::twin_of(&ps, 0b0101);
+            let e = Entry::graphics(&[vs.clone(), twin], &[97], None, 4, &[], dual);
+            let line = e.format();
+            let tail = if dual { "|dual|quad:5" } else { "|quad:5" };
+            assert!(line.ends_with(&format!("pixel:{}{tail}", ps.hash())), "{line}");
+            assert_eq!(parse_line(&line), Some(e.clone()));
+            let plain = Entry::graphics(&[vs.clone(), ps.clone()], &[97], None, 4, &[], dual);
+            assert_ne!(plain, e);
+            assert_eq!(parse_line(&plain.format()), Some(plain.clone()));
+            assert!(!plain.format().contains("quad"));
+            assert_eq!(e.hashes(), plain.hashes(), "a twin needs its source's container");
+        }
+        let discard = super::super::quad_mask::discard_only_twin(0b1010);
+        let e = Entry::graphics(&[vs.clone(), discard], &[], Some(130), 4, &[], false);
+        assert_eq!(parse_line(&e.format()), Some(e.clone()));
+        assert_eq!(e.hashes(), vec![vs.hash()]);
+        assert!(missing_lines(&[e], &HashMap::from([(vs.hash().to_owned(), vec![])])).is_empty());
+        for bad in [
+            "hot-pipeline|g|97|-|3|-|pixel:5fdfc8d9993a7b3b|quad:f",
+            "hot-pipeline|g|97|-|3|-|pixel:5fdfc8d9993a7b3b|quad:zz",
+            "hot-pipeline|g|97|-|3|-|vertex:5fdfc8d9993a7b3b|quad:5",
+            "hot-pipeline|g|97|-|3|-|pixel:5fdfc8d9993a7b3b|quad:5|dual",
         ] {
             assert_eq!(parse_line(bad), None, "{bad}");
         }

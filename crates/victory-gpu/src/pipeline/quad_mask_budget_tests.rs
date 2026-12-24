@@ -98,7 +98,6 @@ fn discard_only_container_matches_its_source_hash() {
     assert_eq!(twin.container(), discard_only_container());
 }
 
-
 #[test]
 fn max_twins_env_parsing_supports_default_override_and_unlimited() {
     assert_eq!(parse_max_twins(None), DEFAULT_MAX_TWINS);
@@ -173,6 +172,15 @@ fn apply_over_cap_returns_none_and_increments_capped_counter() {
     // Both pixel twins were wanted, one of them twice.
     assert!(!budget.try_admit("bbbb111122223333", 0b0101, 1));
     assert_eq!(budget.wanted(), 2);
+}
+
+#[test]
+fn the_default_cap_holds_the_demand_of_a_load() {
+    // w250: 559 distinct twins asked for.
+    let mut budget = TwinBudget::default();
+    for n in 0..559u32 {
+        assert!(budget.try_admit(&format!("{n:016x}"), 0b0101, DEFAULT_MAX_TWINS), "twin {n}");
+    }
 }
 
 #[test]
