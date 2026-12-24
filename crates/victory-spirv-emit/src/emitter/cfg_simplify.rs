@@ -37,6 +37,8 @@ pub(crate) fn apply(spirv: &mut Vec<u8>) {
     if let Some(out) = run(spirv) {
         *spirv = out;
     }
+    // Last: shorten live ranges in modules that are over the register cliff.
+    super::reg_opt::remat::apply(spirv);
 }
 
 /// Simplifies structured CFGs across all functions; returns `None` if nothing changed.

@@ -15,6 +15,9 @@ use victory_spirv::det::HashMap;
 use victory_spirv::enums::memory_access;
 use victory_spirv::opt::{defined_id_index, rewrite_uses};
 
+#[path = "reg_opt_remat.rs"]
+pub(super) mod remat;
+
 use super::reg_opt_meta::{
     Meta, OP_BITCAST, OP_CONTROL_BARRIER, OP_COPY_OBJECT, OP_DECORATE, OP_DECORATE_ID, OP_FUNCTION,
     OP_FUNCTION_END, OP_FUNCTION_PARAMETER, OP_LABEL, OP_LOAD, OP_MEMORY_BARRIER, OP_NAME, OP_SELECT,
