@@ -234,18 +234,31 @@ pub fn admits_for_frame(frame: u64, bytes: u64) -> bool {
     reserve(worker.sample, &mut worker.reserved, bytes)
 }
 
-/// `(name, bytes)` for the counters file: empty when no budget is available.
+/// The shared image blocks (`crate::blocks`) beside the driver's usage figure: what they reserve,
+/// what images hold of it, and the difference, which no per-image ledger sees.
+fn block_fields(stats: crate::blocks::Stats) -> [(&'static str, u64); 4] {
+    [
+        ("image_block_count", stats.blocks as u64),
+        ("image_block_bytes", stats.bytes),
+        ("image_block_used_bytes", stats.used),
+        ("image_block_slack_bytes", stats.bytes.saturating_sub(stats.used)),
+    ]
+}
+
+/// `(name, value)` for the counters file: empty when no budget is available.
 pub fn fields() -> Vec<(&'static str, u64)> {
     refresh();
     if BUDGET.load(Relaxed) == 0 {
         return Vec::new();
     }
-    vec![
+    let mut fields = vec![
         ("budget_device_bytes", BUDGET.load(Relaxed)),
         ("usage_device_bytes", USAGE.load(Relaxed)),
         ("budget_peak_usage_bytes", PEAK.load(Relaxed)),
         ("budget_usage_exact", u64::from(EXACT.load(Relaxed))),
-    ]
+    ];
+    fields.extend(block_fields(crate::blocks::stats()));
+    fields
 }
 
 /// The priorities this backend gives allocations: what the driver keeps
@@ -281,6 +294,13 @@ impl Hint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_slack_is_what_is_reserved_and_not_held() {
+        let fields = block_fields(crate::blocks::Stats { blocks: 2, bytes: 512 << 20, used: 300 << 20 });
+        assert_eq!(fields[0], ("image_block_count", 2));
+        assert_eq!(fields[3], ("image_block_slack_bytes", 212 << 20));
+    }
 
     #[test]
     fn a_disabled_hint_chains_nothing() {

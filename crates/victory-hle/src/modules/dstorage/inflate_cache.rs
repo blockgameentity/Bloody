@@ -8,8 +8,12 @@
 //!
 //! Writes happen atomically (`<hash>.tmp.<pid>.<seq>` -> `<hash>.zinf`) on a
 //! bounded background writer thread so DirectStorage workers never stall on disk
-//! writes and killed runs never leave partial entries. `VICTORY_DSTORAGE_CACHE=0`
-//! disables the cache cleanly.
+//! writes and killed runs never leave partial entries.
+//!
+//! **Off by default** (`VICTORY_DSTORAGE_CACHE=1` turns it on): every chunk pays a
+//! source hash and CRC, then a file read or write, so it needs a hit rate of about
+//! 70 % to pay and game loads measured below that. A directory an earlier run
+//! filled (up to 4 GiB) is left alone while it is off.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -299,10 +303,10 @@ pub(super) fn inflate_zlib_with_cache(
     kind: Out,
 ) -> Result<usize, i32> {
     let Some(cache) = cache else {
-        return inflate_zlib(source, out);
+        return inflate_to(source, out, kind, |_| {});
     };
     if source.len() < cache.min_src_bytes() || cache.max_bytes() == 0 {
-        return inflate_zlib(source, out);
+        return inflate_to(source, out, kind, |_| {});
     }
     let src_hash = *victory_core::hash::hash(source).as_bytes();
     let src_crc32 = zlib_rs::crc32::crc32(0, source);
@@ -320,12 +324,18 @@ pub(super) fn inflate_zlib_with_cache(
             cache.enqueue(src_hash, src_len, src_crc32, decoded.to_vec());
         }
     };
+    inflate_to(source, out, kind, keep)
+}
+
+/// Inflates into `out` and shows `keep` the decoded bytes. Title memory may be write-combined, so
+/// it is decoded in cached thread-local RAM first (zlib reads its own output back for matches) and
+/// written once, sequentially.
+fn inflate_to(source: &[u8], out: &mut [u8], kind: Out, keep: impl FnOnce(&[u8])) -> Result<usize, i32> {
     if kind == Out::Scratch {
         let written = inflate_zlib(source, out)?;
         keep(&out[..written]);
         return Ok(written);
     }
-    // Inflate into cached thread-local RAM first so `out` is only written sequentially.
     MISS_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         if scratch.len() < out.len() {
@@ -346,7 +356,7 @@ pub(super) fn inflate_zlib_cached(source: &[u8], out: &mut [u8], kind: Out) -> R
 }
 
 pub(super) fn cache_enabled_value(val: Option<&str>) -> bool {
-    val.is_none_or(|v| v.trim() != "0")
+    val.is_some_and(|v| v.trim() == "1")
 }
 
 pub(super) fn resolve_store_dir(
@@ -372,7 +382,7 @@ fn global_cache() -> Option<&'static InflateCache> {
             let enabled = std::env::var("VICTORY_DSTORAGE_CACHE").ok();
             let env_dir = std::env::var("VICTORY_CACHE_DIR").ok();
             let Some(dir) = resolve_store_dir(enabled.as_deref(), env_dir.as_deref()) else {
-                tracing::info!("dstorage: persistent inflate cache disabled (VICTORY_DSTORAGE_CACHE=0)");
+                tracing::info!("dstorage: persistent inflate cache off (VICTORY_DSTORAGE_CACHE=1 turns it on)");
                 return None;
             };
             let max_bytes = std::env::var("VICTORY_DSTORAGE_CACHE_MB")

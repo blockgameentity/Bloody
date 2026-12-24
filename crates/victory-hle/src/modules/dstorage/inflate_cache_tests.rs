@@ -199,12 +199,15 @@ fn atomic_writes_leave_no_temp_files_and_reconcile_cleans_debris() {
 fn env_disable_and_cache_dir_resolution_work_cleanly() {
     assert!(!cache_enabled_value(Some("0")));
     assert!(!cache_enabled_value(Some(" 0 ")));
-    assert!(cache_enabled_value(None));
+    assert!(!cache_enabled_value(None), "off unless asked for");
+    assert!(!cache_enabled_value(Some("")));
     assert!(cache_enabled_value(Some("1")));
+    assert!(cache_enabled_value(Some(" 1 ")));
 
     assert_eq!(resolve_store_dir(Some("0"), Some("/tmp/unused")), None);
+    assert_eq!(resolve_store_dir(None, Some("/tmp/unused")), None);
     assert_eq!(
-        resolve_store_dir(None, Some("/tmp/victory-custom-cache")),
+        resolve_store_dir(Some("1"), Some("/tmp/victory-custom-cache")),
         Some(PathBuf::from("/tmp/victory-custom-cache").join("dstorage-inflate"))
     );
 
