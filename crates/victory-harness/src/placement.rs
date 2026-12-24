@@ -81,6 +81,8 @@ pub struct Runtime {
     pub stamps: [u64; 4],
     /// `(access, state, bytes)` of the `not_promoted` host views by promotion-queue state (`placement.np.*`).
     pub np: Vec<(String, String, u64)>,
+    /// Host bytes `[read, written]` that are only the 16 MiB given to raw pointers of unknown size (`None`: the run predates the counter).
+    pub unsized_host: Option<[u64; 2]>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

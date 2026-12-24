@@ -152,6 +152,9 @@ pub(crate) struct Tally {
     /// `wc`|`uc`|`cached`|`other`) and where they are (`[0]` = VRAM, `[1]` = a host import). `wc` outside the pool is
     /// the title's write-combined heaps.
     pub mem: [[[u64; 2]; memory::CLASSES]; 2],
+    /// Host bytes of dispatches that run, by access, that are only the length given to a raw pointer of unknown size
+    /// ([`crate::taint::RAW_SPAN`]): an upper bound no shader need come near, not PCIe traffic (w250: 83 % of the sampled `cooling` view bytes).
+    pub unsized_host: [u64; 2],
 }
 
 impl Tally {
@@ -176,6 +179,10 @@ impl Tally {
         self.add(access, class, bytes, weight);
         let m = &mut self.mem[access as usize][memory::classify(address).index()][usize::from(matches!(class, Class::Host(_)))];
         *m = m.saturating_add(bytes.saturating_mul(weight));
+        if bytes == crate::taint::RAW_SPAN && matches!(class, Class::Host(_)) {
+            let u = &mut self.unsized_host[access as usize];
+            *u = u.saturating_add(bytes.saturating_mul(weight));
+        }
     }
 
     /// Bytes of `access` over PCIe (every host cell).
@@ -191,6 +198,7 @@ impl Tally {
 static BYTES: [[AtomicU64; CELLS]; ROWS] = [const { [const { AtomicU64::new(0) }; CELLS] }; ROWS];
 static VIEWS: [[AtomicU64; CELLS]; ROWS] = [const { [const { AtomicU64::new(0) }; CELLS] }; ROWS];
 static MEM: [[[AtomicU64; 2]; memory::CLASSES]; 2] = [const { [const { [const { AtomicU64::new(0) }; 2] }; memory::CLASSES] }; 2];
+static UNSIZED_HOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 static DISPATCHES: AtomicU64 = AtomicU64::new(0);
@@ -205,6 +213,11 @@ pub(crate) fn flush(t: &Tally) {
                 BYTES[a][c].fetch_add(t.bytes[a][c], Relaxed);
                 VIEWS[a][c].fetch_add(t.views[a][c], Relaxed);
             }
+        }
+    }
+    for (cell, &n) in UNSIZED_HOST.iter().zip(&t.unsized_host) {
+        if n != 0 {
+            cell.fetch_add(n, Relaxed);
         }
     }
     for (a, classes) in t.mem.iter().enumerate() {
@@ -477,6 +490,9 @@ fn fields(out: &mut Vec<(String, u64)>) {
                 }
             }
         }
+    }
+    for (name, cell) in ACCESS.iter().zip(&UNSIZED_HOST) {
+        out.push((format!("placement.unsized.{name}.host_bytes"), cell.load(Relaxed)));
     }
     crate::placement_np::fields(out);
     defer::fields(out);

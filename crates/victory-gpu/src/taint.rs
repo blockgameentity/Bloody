@@ -320,7 +320,7 @@ impl Roots {
 }
 
 /// Most bytes tainted behind a raw root address.
-const RAW_SPAN: u64 = 16 << 20;
+pub(crate) const RAW_SPAN: u64 = 16 << 20;
 
 fn buffer_of(r: usize) -> Option<(u64, u64)> {
     (r != 0).then(|| crate::resource::buffer_bytes(r as _)).flatten().map(|(d, s)| (d as u64, s))

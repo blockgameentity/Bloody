@@ -181,6 +181,13 @@ fn the_runtime_counters_become_per_frame_lines() {
     assert!(text.contains("not_promoted write per frame by queue state (pending = waiting for the promoter): quiet 5.0 MB"), "{text}");
     assert!(!text.contains("VRAM read 110"), "np cells are not VRAM: {text}");
     assert!(text.contains("dropped by policy (the GPU never runs them; not in the figures above): host read 20.0 MB, written 0.0 MB"), "{text}");
+    assert!(!text.contains("known size"), "a run from before the counter does not claim its totals are clean: {text}");
+    let mut c = c;
+    c.fields.push(f("placement.unsized.read.host_bytes", 360_000_000));
+    c.fields.push(f("placement.unsized.write.host_bytes", 0));
+    let text = Runtime::from_counters(&c).unwrap().lines().join("\n");
+    assert!(text.contains("host (PCIe) read 100.0 MB, written 12.0 MB"), "the totals stay: {text}");
+    assert!(text.contains("host bytes of known size: read 10.0 MB, written 12.0 MB"), "{text}");
     assert!(Runtime::from_counters(&Counters { fields: vec![f("placement.frames", 0)] }).is_none(), "no census frame, no line");
 }
 

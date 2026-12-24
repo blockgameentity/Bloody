@@ -47,7 +47,10 @@ impl Runtime {
             }
         }
         let stamps = ["tile_stamps", "tile_stamp_bytes", "host_stamps", "host_stamp_bytes"].map(|k| c.get(&format!("placement.stamp.{k}")));
-        Some(Runtime { frames, every: c.get("placement.every"), cells, stamps, np })
+        // `None`: a run from before the counter, whose totals hold an unknown share of raw pointers.
+        let known = c.fields.iter().any(|(n, _)| n.starts_with("placement.unsized."));
+        let unsized_host = known.then(|| ["read", "write"].map(|a| c.get(&format!("placement.unsized.{a}.host_bytes"))));
+        Some(Runtime { frames, every: c.get("placement.every"), cells, stamps, np, unsized_host })
     }
 
     fn per_frame(&self, bytes: u64) -> f64 {
@@ -78,6 +81,16 @@ impl Runtime {
                 self.per_frame(sw),
             ));
         }
+        if let Some([ur, uw]) = self.unsized_host {
+            let sized = |access: &str, u: u64| self.per_frame(self.sum(access, true).saturating_sub(u));
+            out.push(format!(
+                "placement rt  host bytes of known size: read {:.1} MB, written {:.1} MB; the rest is raw pointers counted at 16 MiB each (read {:.1} MB, written {:.1} MB), not traffic",
+                sized("read", ur),
+                sized("write", uw),
+                self.per_frame(ur),
+                self.per_frame(uw),
+            ));
+        }
         for access in ["write", "read"] {
             let mut why: Vec<(&str, u64)> = self.cells.iter().filter(|(a, c, _)| a == access && c.starts_with("host.")).map(|(_, c, b)| (&c[5..], *b)).collect();
             why.sort_by_key(|w| std::cmp::Reverse(w.1));
@@ -101,7 +114,7 @@ impl Runtime {
         serde_json::json!({
             "frames": self.frames, "every": self.every,
             "cells": self.cells.iter().map(|(a, c, b)| serde_json::json!({"access": a, "cell": c, "bytes": b})).collect::<Vec<_>>(),
-            "stamps": self.stamps,
+            "stamps": self.stamps, "unsized_host": self.unsized_host,
         })
     }
 }

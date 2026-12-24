@@ -141,3 +141,15 @@ fn bytes_are_split_by_the_title_memory_class_of_the_address() {
     assert_eq!(t.mem[Access::Read as usize][wc], [0, 2000]);
     assert_eq!(t.mem[Access::Read as usize][other], [0, 14]);
 }
+
+#[test]
+fn a_raw_pointer_of_unknown_size_is_told_from_real_host_bytes() {
+    let span = crate::taint::RAW_SPAN;
+    let at = 0x7_2234_0000_0000u64;
+    let t = census(&[(at, span)], &[(at + 8, span), (at + 16, 4096), (at + 24, span)], 2, &mut |a, _| {
+        if a == at + 24 { Class::Tile } else { Class::Host(Why::Cooling) }
+    });
+    assert_eq!(t.unsized_host[Access::Write as usize], 2 * span);
+    assert_eq!(t.unsized_host[Access::Read as usize], 2 * span, "the VRAM pointer and the sized view are not in it");
+    assert_eq!(t.host_bytes(Access::Read), 2 * (span + 4096), "the totals stay what they were");
+}
