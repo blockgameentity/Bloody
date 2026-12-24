@@ -152,6 +152,11 @@ const KEYED: &[&str] = &[
     "VICTORY_FLAG_PACK",
     // `0`: the parameter block is not declared `NonWritable` (`module.rs`).
     "VICTORY_ROOT_NONWRITABLE",
+    "VICTORY_SAMPLER_HOIST",
+    "VICTORY_CONST_FOLD_LATE",
+    "VICTORY_PRIVATE_PROMOTE",
+    "VICTORY_LATE_GVN",
+    "VICTORY_CFG_SIMPLIFY",
     // `0`: an `exp mrtz` depth export is not stored to `gl_FragDepth` (`interface.rs`, the old behaviour).
     "VICTORY_FRAG_DEPTH_EXPORT",
     // `0`: a depth-writing pixel program gets no `DepthLess`/`DepthGreater` from `CONSERVATIVE_Z_EXPORT` (`victory_shader::depth_mode`).
