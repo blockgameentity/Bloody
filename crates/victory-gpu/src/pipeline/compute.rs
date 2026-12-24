@@ -128,7 +128,7 @@ fn bind_or_prime(shaders: &[Arc<Shader>], bound: bool) -> Option<Command> {
             }
             return None;
         }
-        return slot.command();
+        return if bound { slot.command() } else { None };
     }
     slot.get_or_init_command(|| match make(shaders, shader, None) {
         Built::Done(made, store_backed) => (made, store_backed),
@@ -583,27 +583,26 @@ fn made(
     Built::Done(Some(Arc::new(pipeline)), store_backed)
 }
 
-/// Cold-evicts binary-store-backed compute pipelines that have stayed unbound
-/// for at least `max_idle_frames` and `min_idle_ms`, retiring their handles
-/// through [`crate::remap::retire`].
-pub(super) fn evict_cold(
-    now_frame: u64,
-    max_idle_frames: u64,
-    now_ms: u64,
-    min_idle_ms: u64,
-) -> u64 {
+/// Cold-evicts binary-store-backed compute pipelines that meet `policy`,
+/// retiring their handles through [`crate::remap::retire`].
+pub(super) fn evict_cold(policy: super::cold_evict::Policy) -> u64 {
     let Some(map) = MADE.get() else {
         return 0;
     };
     let slots: Vec<Arc<Slot>> = map.lock().values().cloned().collect();
     let mut evicted = 0u64;
+    let mut never_bound = 0u64;
     for slot in slots {
-        if let Some(old) = slot.evict_if_cold(now_frame, max_idle_frames, now_ms, min_idle_ms) {
+        if let Some((old, was_never_bound)) = slot.evict_if_cold(policy) {
             super::cold_evict::retire_pipeline(old);
             evicted += 1;
+            if was_never_bound {
+                never_bound += 1;
+            }
         }
     }
     super::cold_evict::note_evicted_compute(evicted);
+    super::cold_evict::note_evicted_never_bound(never_bound);
     evicted
 }
 

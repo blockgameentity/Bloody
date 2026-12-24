@@ -10,17 +10,43 @@ enum Source {
     Whole(whole::Stages),
 }
 
-pub(super) struct Ready(
-    Pipeline,
-    Source,
-    std::time::Duration,
-    Option<Arc<[(u32, u8)]>>,
-    bool,
-);
+pub(super) struct Ready {
+    pipeline: Pipeline,
+    source: Source,
+    elapsed: std::time::Duration,
+    inputs: Option<Arc<[(u32, u8)]>>,
+    store_backed: bool,
+    created_frame: u64,
+    created_ms: u64,
+}
+
+/// Removes a cold never-bound prelinked pipeline from `slot.ready` so driver
+/// host memory is reclaimed even if the title never binds the pipeline.
+pub(super) fn take_if_cold(
+    slot: &Slot,
+    policy: crate::pipeline::cold_evict::Policy,
+) -> Option<Arc<Pipeline>> {
+    let mut ready = slot.ready.try_lock()?;
+    let entry = ready.as_deref()?;
+    if !entry.store_backed
+        || !policy.is_cold_for(entry.created_frame, entry.created_ms, false)
+    {
+        return None;
+    }
+    let taken = ready.take()?;
+    Some(Arc::new(taken.pipeline))
+}
 
 // Only the first real bind publishes diagnostics and schedules an optimized relink.
 pub(super) fn consume(slot: &Made, topology: u32, shaders: &[Arc<Shader>]) -> Option<Command> {
-    let Ready(pipeline, source, elapsed, inputs, store_backed) = *slot.ready.lock().take()?;
+    let Ready {
+        pipeline,
+        source,
+        elapsed,
+        inputs,
+        store_backed,
+        ..
+    } = *slot.ready.lock().take()?;
     // Archive-backed shaders and the book's owned containers can be separate objects.
     if let Some(inputs) = inputs
         && let Some(vs) = shaders.iter().find(|s| s.stage == "vertex")
@@ -146,7 +172,15 @@ pub(in crate::pipeline) fn prefetch(
                 .iter()
                 .find(|s| s.stage == "vertex")
                 .map(|s| s.inputs());
-            *ready = Some(Box::new(Ready(pipeline, parts, began.elapsed(), inputs, store_backed)));
+            *ready = Some(Box::new(Ready {
+                pipeline,
+                source: parts,
+                elapsed: began.elapsed(),
+                inputs,
+                store_backed,
+                created_frame: crate::frame::current(),
+                created_ms: crate::pipeline::cold_evict::now_ms(),
+            }));
             store_prefetch::PRELINKED.fetch_add(1, Ordering::Relaxed);
         }
     }

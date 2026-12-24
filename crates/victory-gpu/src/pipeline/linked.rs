@@ -601,7 +601,8 @@ fn link_parts(
         .chain(&parts[frag_idx].stages)
         .cloned()
         .collect();
-    let store_backed = parts[pre_idx].store_backed && parts[frag_idx].store_backed;
+    let store_backed = (parts[pre_idx].store_backed && parts[frag_idx].store_backed)
+        || (evict::keep() == 0 && super::cold_evict::binary_store_active());
     Some((
         pipeline,
         Linked {

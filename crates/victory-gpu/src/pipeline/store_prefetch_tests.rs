@@ -235,3 +235,12 @@ fn rss_fast_path_skips_smaps_rollup_when_well_under_cap() {
     assert!(rss_under_cap(Some(1471), 1536));
 }
 
+#[test]
+fn max_entries_defaults_to_1024_and_allows_override() {
+    assert_eq!(DEFAULT_MAX_ENTRIES, 1024);
+    assert_eq!(max_entries_from(None), 1024);
+    assert_eq!(max_entries_from(Some("")), 1024);
+    assert_eq!(max_entries_from(Some("bogus")), 1024);
+    assert_eq!(max_entries_from(Some("0")), 0);
+    assert_eq!(max_entries_from(Some(" 3000 ")), 3000);
+}

@@ -292,6 +292,41 @@ fn skip_rt_enabled() -> bool {
     })
 }
 
+fn in_world_enabled_from(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true")
+    )
+}
+
+/// `VICTORY_WARM_BOOK_IN_WORLD` (default OFF; `1`/`on`/`true` keeps warming during gameplay).
+fn in_world_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("VICTORY_WARM_BOOK_IN_WORLD").ok();
+        in_world_enabled_from(raw.as_deref())
+    })
+}
+
+const DEFAULT_MAX_CONTAINER_KIB: usize = 256;
+
+fn max_container_bytes_from(raw: Option<&str>) -> usize {
+    let kib = match raw.map(str::trim) {
+        None | Some("") => DEFAULT_MAX_CONTAINER_KIB,
+        Some(v) => v.parse::<usize>().unwrap_or(DEFAULT_MAX_CONTAINER_KIB),
+    };
+    kib.saturating_mul(1024)
+}
+
+/// `VICTORY_WARM_BOOK_MAX_CONTAINER_KIB` (default `256` KiB; `0` = no limit).
+fn max_container_bytes() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let raw = std::env::var("VICTORY_WARM_BOOK_MAX_CONTAINER_KIB").ok();
+        max_container_bytes_from(raw.as_deref())
+    })
+}
+
 fn should_skip_rt_shader(stage: u8, hex16: &str, rt_enabled: bool, skip_rt: bool) -> bool {
     if stage != 5 || rt_enabled || !skip_rt {
         return false;
@@ -300,7 +335,21 @@ fn should_skip_rt_shader(stage: u8, hex16: &str, rt_enabled: bool, skip_rt: bool
         .is_some_and(|name| super::pc_graphics::is_skipped_when_rt_off(&name))
 }
 
+fn should_skip_large(len: usize, max_bytes: usize) -> bool {
+    max_bytes != 0 && len > max_bytes
+}
+
 pub(crate) fn warm_book_blocking(book_dir: &Path) {
+    // Ensure lowest scheduling priority even if SCHED_IDLE is refused by the host.
+    crate::host_os::idle_priority();
+    crate::host_os::lowest_priority();
+
+    let allow_world = in_world_enabled();
+    if !allow_world && super::bg_world::world_now() {
+        tracing::info!("warm book skipped: in-world gameplay already active (VICTORY_WARM_BOOK_IN_WORLD=1 keeps running)");
+        publish_status(WarmStatus::default());
+        return;
+    }
 
     let mut book = Book::open(book_dir);
     let mut entries = Vec::new();
@@ -327,18 +376,26 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
     let mut shader_file = book.open_shaders();
     let mut seen_shaders = rustc_hash::FxHashSet::<[u8; 32]>::default();
     let skip_rt = skip_rt_enabled();
+    let max_bytes = max_container_bytes();
     let mut skipped_rt = 0usize;
+    let mut skipped_large = 0usize;
+    let mut stopped_in_world = false;
     let mut done = 0usize;
     let mut refused = 0usize;
     let mut last_status_publish = Instant::now();
-    for rec in entries {
-        // `Lane::Warm` runs SCHED_IDLE, so it only takes CPU nobody else
-        // wants; it yields to graphics compiles only (what a draw waits on).
-        // Waiting on `foreground_busy` / the frame-time p99 too froze the
-        // badge at "495 of 2,324 · < 1 min" for minutes: a world load keeps
-        // ~200 giant compute compiles queued and presents ~1 frame/s.
+    'entries: for rec in entries {
+        if !allow_world && super::bg_world::world_now() {
+            stopped_in_world = true;
+            break;
+        }
+        // `Lane::Warm` runs SCHED_IDLE / nice 19, yielding to graphics compiles
+        // and stopping cleanly once in-world gameplay starts.
         let mut republished = Instant::now();
         while async_make::graphics_busy() {
+            if !allow_world && super::bg_world::world_now() {
+                stopped_in_world = true;
+                break 'entries;
+            }
             std::thread::sleep(Duration::from_millis(25));
             if republished.elapsed() >= Duration::from_secs(1) {
                 republished = Instant::now();
@@ -352,7 +409,11 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
             }
         }
         // `VICTORY_BG_PRECOMPILE_HOT=1`: what a bind waits for goes before the book.
-        while super::hot_translate::serve_one() {}
+        while (allow_world || !super::bg_world::world_now()) && super::hot_translate::serve_one() {}
+        if !allow_world && super::bg_world::world_now() {
+            stopped_in_world = true;
+            break;
+        }
         if refused_set().lock().contains(&rec.key) {
             done += 1;
             continue;
@@ -360,12 +421,20 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
         let rt_enabled = super::pc_graphics::raytracing_enabled();
         let mut failed = false;
         for &(stage, ref hash) in &rec.shaders {
+            if !allow_world && super::bg_world::world_now() {
+                stopped_in_world = true;
+                break 'entries;
+            }
             if !seen_shaders.insert(*hash) {
                 continue;
             }
             let hex16 = hash16_hex(hash);
             if should_skip_rt_shader(stage, &hex16, rt_enabled, skip_rt) {
                 skipped_rt += 1;
+                continue;
+            }
+            if book.container_len(hash).is_some_and(|len| should_skip_large(len, max_bytes)) {
+                skipped_large += 1;
                 continue;
             }
             if victory_shaders::fast_cache::is_cached(&hex16) {
@@ -381,6 +450,10 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
                 failed = true;
                 break;
             };
+            if should_skip_large(bytes.len(), max_bytes) {
+                skipped_large += 1;
+                continue;
+            }
             match victory_shaders::fast_cache::precompile_container(&bytes) {
                 Ok(hit) => {
                     warm_tally::note(hit);
@@ -418,6 +491,17 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
     tally.refused = refused;
     if skipped_rt > 0 {
         tracing::info!(skipped_rt, "warm book skipped RT-policy compute shaders (VICTORY_RAYTRACING=off)");
+    }
+    if skipped_large > 0 {
+        tracing::info!(skipped_large, max_kib = max_bytes / 1024, "warm book skipped giant shader containers during live warm");
+    }
+    if stopped_in_world {
+        tracing::info!(
+            done,
+            total,
+            ms = began.elapsed().as_millis() as u64,
+            "warm book stopped: in-world gameplay started (VICTORY_WARM_BOOK_IN_WORLD=1 keeps running)"
+        );
     }
     tracing::info!("warm book finished {}", tally.describe(began.elapsed().as_millis() as u64));
     publish_status(WarmStatus {
@@ -542,5 +626,26 @@ mod tests {
         assert!(!should_skip_rt_shader(0, "0123456789abcdef", false, true));
         assert!(!should_skip_rt_shader(5, "0123456789abcdef", true, true));
         assert!(!should_skip_rt_shader(5, "0123456789abcdef", false, false));
+    }
+
+    #[test]
+    fn in_world_and_max_container_toggles() {
+        assert!(!in_world_enabled_from(None));
+        assert!(!in_world_enabled_from(Some("")));
+        assert!(!in_world_enabled_from(Some("0")));
+        assert!(!in_world_enabled_from(Some("false")));
+        assert!(in_world_enabled_from(Some("1")));
+        assert!(in_world_enabled_from(Some(" on ")));
+        assert!(in_world_enabled_from(Some("TRUE")));
+
+        assert_eq!(max_container_bytes_from(None), 256 * 1024);
+        assert_eq!(max_container_bytes_from(Some("")), 256 * 1024);
+        assert_eq!(max_container_bytes_from(Some("bogus")), 256 * 1024);
+        assert_eq!(max_container_bytes_from(Some("0")), 0);
+        assert_eq!(max_container_bytes_from(Some(" 512 ")), 512 * 1024);
+
+        assert!(!should_skip_large(1024 * 1024, 0), "0 disables cap");
+        assert!(!should_skip_large(256 * 1024, 256 * 1024), "exact limit allowed");
+        assert!(should_skip_large(256 * 1024 + 1, 256 * 1024), "over limit skipped");
     }
 }

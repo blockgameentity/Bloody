@@ -210,24 +210,63 @@ fn prime_compute() -> bool {
     *ON.get_or_init(|| !std::env::var_os("VICTORY_PRIME_COMPUTE").is_some_and(|v| v == "0"))
 }
 
-/// Queues the Vulkan pipeline of every hot compute program among `jobs`
-/// (`compute::prime`): a compute pipeline needs nothing but its shader, so
-/// queuing costs nothing here and the compute lanes translate and compile by
-/// priority while the loading screens run. Not gated by the 3D-ramp stop: a
-/// world frame whose producer dispatches are dropped for want of a pipeline
-/// feeds its consumers stale buffers (world-rel-169: the gated warmer stopped
-/// after 0.8 s having primed 8).
-fn prime_hot_compute(jobs: &[victory_shaders::sources::Source<'_>], wanted: &FxHashSet<String>) {
+/// Default cap on compute pipelines eagerly primed at boot (`VICTORY_PRIME_COMPUTE_MAX`;
+/// `0` = uncapped, restoring old behaviour; `VICTORY_PRIME_COMPUTE=0` disables priming).
+const DEFAULT_PRIME_COMPUTE_MAX: usize = 256;
+
+fn prime_compute_max_from(raw: Option<&str>) -> usize {
+    match raw.map(str::trim) {
+        None | Some("") => DEFAULT_PRIME_COMPUTE_MAX,
+        Some(v) => v.parse::<usize>().unwrap_or(DEFAULT_PRIME_COMPUTE_MAX),
+    }
+}
+
+fn prime_compute_max() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let raw = std::env::var("VICTORY_PRIME_COMPUTE_MAX").ok();
+        prime_compute_max_from(raw.as_deref())
+    })
+}
+
+/// Rank for selecting which hot compute pipelines to prime first:
+/// `(waited_book_missing, waited_rank, hot_order)`.
+fn prime_rank(
+    hash: &str,
+    waited: &std::collections::HashMap<String, usize>,
+    hot_order: &rustc_hash::FxHashMap<String, usize>,
+) -> (bool, usize, usize) {
+    match waited.get(hash) {
+        Some(&w) => (false, w, hot_order.get(hash).copied().unwrap_or(usize::MAX)),
+        None => (true, usize::MAX, hot_order.get(hash).copied().unwrap_or(usize::MAX)),
+    }
+}
+
+/// Queues the Vulkan pipeline of the hottest compute programs among `jobs`
+/// (`compute::prime`), ranked by `waited-pipelines.txt` then `hot-shaders.txt`
+/// order and bounded by `VICTORY_PRIME_COMPUTE_MAX` (default 256; `0` = uncapped)
+/// so unused compute pipelines do not fill driver host memory at boot.
+fn prime_hot_compute(
+    jobs: &[victory_shaders::sources::Source<'_>],
+    wanted: &FxHashSet<String>,
+    hot_order: &rustc_hash::FxHashMap<String, usize>,
+) {
     if !prime_compute() {
         return;
     }
+    let waited = victory_core::Config::load()
+        .ok()
+        .and_then(|cfg| std::fs::read_to_string(cfg.cache_dir.join(super::waited_book::FILE)).ok())
+        .map(|text| super::waited_book::parse_compute(&text))
+        .unwrap_or_default();
+    let max_prime = prime_compute_max();
     // Complete the queues before any worker pops, so priority decides the order.
     let _hold = super::async_make::hold_compute();
     let began = Instant::now();
     let mut seen = FxHashSet::default();
-    let mut primed = 0usize;
     let rt_enabled = super::pc_graphics::raytracing_enabled();
-    for job in jobs {
+    let mut candidates: Vec<((bool, usize, usize), usize)> = Vec::new();
+    for (idx, job) in jobs.iter().enumerate() {
         let Some(bytes) = job.bytes() else { continue };
         let hash = victory_core::hash::hash(&bytes).to_hex()[..16].to_owned();
         if wanted.contains(&hash)
@@ -236,12 +275,28 @@ fn prime_hot_compute(jobs: &[victory_shaders::sources::Source<'_>], wanted: &FxH
                 || !victory_shaders::names::name_of(&hash)
                     .is_some_and(|name| super::pc_graphics::is_skipped_when_rt_off(&name)))
             && super::compute::is_compute_container(&bytes)
+        {
+            candidates.push((prime_rank(&hash, &waited, hot_order), idx));
+        }
+    }
+    candidates.sort_unstable_by_key(|&(rank, idx)| (rank, idx));
+    let total_candidates = candidates.len();
+    let limit = if max_prime == 0 { total_candidates } else { max_prime.min(total_candidates) };
+    let mut primed = 0usize;
+    for &(_, idx) in candidates.iter().take(limit) {
+        if let Some(bytes) = jobs[idx].bytes()
             && super::compute::prime(&bytes)
         {
             primed += 1;
         }
     }
-    tracing::info!(primed, ms = began.elapsed().as_millis() as u64, "boot warmer queued the hot compute pipelines");
+    tracing::info!(
+        primed,
+        candidates = total_candidates,
+        max_prime,
+        ms = began.elapsed().as_millis() as u64,
+        "boot warmer queued the hot compute pipelines"
+    );
 }
 
 /// The device publishes its wave width after the float controls and SPIR-V
@@ -265,7 +320,13 @@ fn run_warm(archive: PathBuf) {
     let Ok(text) = std::fs::read_to_string(&hot_path) else {
         return;
     };
-    let wanted: FxHashSet<String> = parse_hot_hashes(&text).into_iter().collect();
+    let hot_list = parse_hot_hashes(&text);
+    let hot_order: rustc_hash::FxHashMap<String, usize> = hot_list
+        .iter()
+        .enumerate()
+        .map(|(i, h)| (h.clone(), i))
+        .collect();
+    let wanted: FxHashSet<String> = hot_list.into_iter().collect();
     if wanted.is_empty() || !wait_for_device_settings() {
         return;
     }
@@ -284,7 +345,7 @@ fn run_warm(archive: PathBuf) {
     if jobs.is_empty() {
         return;
     }
-    prime_hot_compute(&jobs, &wanted);
+    prime_hot_compute(&jobs, &wanted, &hot_order);
     let threads = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
         .clamp(4, 8)
@@ -402,5 +463,26 @@ mod tests {
         assert!(!should_stop(Duration::ZERO, max));
         assert!(!should_stop(Duration::from_secs(89), max));
         assert!(should_stop(max, max));
+    }
+
+    #[test]
+    fn prime_compute_cap_and_rank_order() {
+        assert_eq!(prime_compute_max_from(None), DEFAULT_PRIME_COMPUTE_MAX);
+        assert_eq!(prime_compute_max_from(Some("")), DEFAULT_PRIME_COMPUTE_MAX);
+        assert_eq!(prime_compute_max_from(Some("bogus")), DEFAULT_PRIME_COMPUTE_MAX);
+        assert_eq!(prime_compute_max_from(Some("0")), 0);
+        assert_eq!(prime_compute_max_from(Some(" 512 ")), 512);
+
+        let mut waited = std::collections::HashMap::new();
+        waited.insert("w1".to_owned(), 1);
+        waited.insert("w0".to_owned(), 0);
+        let mut hot = rustc_hash::FxHashMap::default();
+        hot.insert("h0".to_owned(), 0);
+        hot.insert("h1".to_owned(), 1);
+        hot.insert("w1".to_owned(), 99);
+
+        let mut items = ["h1", "w1", "h0", "w0"];
+        items.sort_by_key(|h| prime_rank(h, &waited, &hot));
+        assert_eq!(items, ["w0", "w1", "h0", "h1"]);
     }
 }

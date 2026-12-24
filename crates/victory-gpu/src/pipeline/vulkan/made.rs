@@ -30,6 +30,8 @@ pub(super) struct Slot {
     store_backed: AtomicBool,
     /// `true` after cold eviction until reloaded (`pipeline.cold_reloaded`).
     evicted: AtomicBool,
+    /// `true` once this slot has been actually bound since creation or eviction.
+    ever_bound: AtomicBool,
     pub(super) started: AtomicBool,
     /// Weighted count of binds that found this pipeline not made
     /// (`async_queue::note_blocked`): what its compile job is scored by.
@@ -83,6 +85,7 @@ impl Slot {
 
     #[inline]
     fn touch_frame(&self) {
+        self.ever_bound.store(true, Ordering::Relaxed);
         let now = crate::frame::current();
         if self.last_used_frame.load(Ordering::Relaxed) != now {
             self.last_used_frame.store(now, Ordering::Relaxed);
@@ -174,21 +177,25 @@ impl Slot {
     }
 
     /// Cold-evicts this graphics pipeline if it is binary-store-backed, has no
-    /// optimised relink, and has been unbound for at least `max_idle_frames`
-    /// and `min_idle_ms`.
+    /// optimised relink, and meets `policy`. Also evicts cold never-bound
+    /// prelinked pipelines waiting in `self.ready`.
+    /// Returns `(pipeline, was_never_bound)`.
     pub(super) fn evict_if_cold(
         &self,
-        now_frame: u64,
-        max_idle_frames: u64,
-        now_ms: u64,
-        min_idle_ms: u64,
-    ) -> Option<Arc<Pipeline>> {
+        policy: super::super::cold_evict::Policy,
+    ) -> Option<(Arc<Pipeline>, bool)> {
+        if self.state.load(Ordering::Acquire) == STATE_EMPTY
+            && !self.started.load(Ordering::Acquire)
+        {
+            return super::prelink::take_if_cold(self, policy).map(|p| (p, true));
+        }
         if !self.store_backed.load(Ordering::Acquire) || self.better.get().is_some() {
             return None;
         }
         let last_frame = self.last_used_frame.load(Ordering::Acquire);
         let last_ms = self.last_used_ms.load(Ordering::Acquire);
-        if !super::super::cold_evict::is_cold(now_frame, last_frame, max_idle_frames, now_ms, last_ms, min_idle_ms) {
+        let ever_bound = self.ever_bound.load(Ordering::Acquire);
+        if !policy.is_cold_for(last_frame, last_ms, ever_bound) {
             return None;
         }
         self.state
@@ -196,7 +203,8 @@ impl Slot {
             .ok()?;
         let last_frame = self.last_used_frame.load(Ordering::Acquire);
         let last_ms = self.last_used_ms.load(Ordering::Acquire);
-        if !super::super::cold_evict::is_cold(now_frame, last_frame, max_idle_frames, now_ms, last_ms, min_idle_ms) {
+        let ever_bound = self.ever_bound.load(Ordering::Acquire);
+        if !policy.is_cold_for(last_frame, last_ms, ever_bound) {
             self.state.store(STATE_READY, Ordering::Release);
             return None;
         }
@@ -204,6 +212,7 @@ impl Slot {
             self.state.store(STATE_EMPTY, Ordering::Release);
             return None;
         };
+        self.ever_bound.store(false, Ordering::Release);
         self.gave_up.store(false, Ordering::Release);
         self.running.store(false, Ordering::Release);
         self.skipped_queued.store(false, Ordering::Release);
@@ -211,7 +220,7 @@ impl Slot {
         self.evicted.store(true, Ordering::Release);
         self.started.store(false, Ordering::Release);
         self.state.store(STATE_EMPTY, Ordering::Release);
-        Some(old)
+        Some((old, !ever_bound))
     }
 
     /// Claims the compile for the caller: `true` once per build, and never

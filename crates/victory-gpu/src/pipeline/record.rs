@@ -247,6 +247,11 @@ impl Book {
         n
     }
 
+    /// Byte length of one shader's container, by content hash (without reading it).
+    pub fn container_len(&self, hash: &[u8; 32]) -> Option<usize> {
+        self.places.get(hash).map(|&(_, _, len)| len as usize)
+    }
+
     /// One shader's container bytes, by content hash.
     pub fn container(&self, hash: &[u8; 32]) -> Option<Vec<u8>> {
         let &(_, at, len) = self.places.get(hash)?;

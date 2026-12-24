@@ -331,6 +331,52 @@ fn containers(
     (found, !aborted.load(Relaxed))
 }
 
+/// Default entry cap for store prefetch (`VICTORY_STORE_PREFETCH_MAX` overrides; `3000` restores old).
+/// `prioritize_core` puts the `< 850` core hot graphics entries first, so `1024` covers them plus
+/// top waited entries without importing the long cold tail of permanently retained GPL parts.
+const DEFAULT_MAX_ENTRIES: u64 = 1024;
+
+#[inline]
+fn max_entries_from(raw: Option<&str>) -> usize {
+    match raw.map(str::trim) {
+        None | Some("") => DEFAULT_MAX_ENTRIES as usize,
+        Some(v) => v.parse::<usize>().unwrap_or(DEFAULT_MAX_ENTRIES as usize),
+    }
+}
+
+/// Temporarily renames the calling thread on Linux so any driver worker thread
+/// spawned via `clone()` without calling `pthread_setname_np` gets a distinct name.
+struct ScopedThreadName {
+    #[cfg(target_os = "linux")]
+    restore: &'static std::ffi::CStr,
+}
+
+impl ScopedThreadName {
+    fn enter(temp: &std::ffi::CStr, restore: &'static std::ffi::CStr) -> Self {
+        #[cfg(target_os = "linux")]
+        // SAFETY: `temp` is a valid NUL-terminated C string <= 15 bytes.
+        unsafe {
+            libc::pthread_setname_np(libc::pthread_self(), temp.as_ptr());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (temp, restore);
+        Self {
+            #[cfg(target_os = "linux")]
+            restore,
+        }
+    }
+}
+
+impl Drop for ScopedThreadName {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        // SAFETY: `self.restore` is a valid NUL-terminated C string <= 15 bytes.
+        unsafe {
+            libc::pthread_setname_np(libc::pthread_self(), self.restore.as_ptr());
+        }
+    }
+}
+
 /// Starts the prefetch thread once, for the title's shader `archive`.
 pub(super) fn start(archive: PathBuf) {
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -341,9 +387,12 @@ pub(super) fn start(archive: PathBuf) {
         crate::counters::register_provider(fields);
         let _ = std::thread::Builder::new().name("store-prefetch".into()).spawn(move || {
             let _clock = CpuClock;
+            crate::host_os::idle_priority();
+            crate::host_os::lowest_priority();
             run(&archive);
             // The coordinator is done: a thread still named `store-prefetch` after this is not it.
             EXITED.store(1, Relaxed);
+            tracing::info!("store prefetch coordinator exited");
         });
     });
 }
@@ -368,7 +417,14 @@ fn run(archive: &std::path::Path) {
         std::thread::sleep(Duration::from_millis(50));
     };
     let device = queue.device();
-    if !victory_vulkan::pipeline_binary::active(device) {
+    let binary_active = {
+        // Any Vulkan driver worker cloned inside `pipeline_binary::active` ->
+        // `get_physical_device_properties2` will show as `store-pf-drv` in perf/mmap_census
+        // instead of masquerading as `store-prefetch`.
+        let _name = ScopedThreadName::enter(c"store-pf-drv", c"store-prefetch");
+        victory_vulkan::pipeline_binary::active(device)
+    };
+    if !binary_active {
         tracing::info!("store prefetch: the binary store is not active (VICTORY_PIPELINE_STORE=binary), nothing to import");
         return;
     }
@@ -378,7 +434,7 @@ fn run(archive: &std::path::Path) {
     let ram_wait = Duration::from_secs(env_num("VICTORY_STORE_PREFETCH_RAM_WAIT_S", 20));
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
     super::slow_list::load();
-    let max = env_num("VICTORY_STORE_PREFETCH_MAX", 3000) as usize;
+    let max = max_entries_from(std::env::var("VICTORY_STORE_PREFETCH_MAX").ok().as_deref());
     // Scope (b18): the book of every pipeline an earlier run bound imported 1972 libraries of which
     // 724 were bound, and the driver keeps each imported library in host memory (~+1.2 GiB PSS).
     let with_hot = std::env::var("VICTORY_STORE_PREFETCH_SCOPE").is_ok_and(|v| v.trim() == "hot");

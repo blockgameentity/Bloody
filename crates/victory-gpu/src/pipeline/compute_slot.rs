@@ -24,6 +24,8 @@ pub(super) struct Slot {
     store_backed: AtomicBool,
     /// `true` after cold eviction until reloaded (drives `pipeline.cold_reloaded`).
     evicted: AtomicBool,
+    /// `true` once a real dispatch has bound this pipeline (primed-only stays `false`).
+    ever_bound: AtomicBool,
     /// A worker has been started for it (`super::async_make`).
     pub(super) started: AtomicBool,
     /// How many times a draw/dispatch asked for this pipeline while uncompiled.
@@ -53,6 +55,9 @@ impl Slot {
 
     #[inline]
     fn touch_frame(&self) {
+        if !self.ever_bound.load(Ordering::Relaxed) {
+            self.ever_bound.store(true, Ordering::Relaxed);
+        }
         let now = crate::frame::current();
         if self.last_used_frame.load(Ordering::Relaxed) != now {
             self.last_used_frame.store(now, Ordering::Relaxed);
@@ -113,30 +118,29 @@ impl Slot {
     }
 
     /// Evicts this compute pipeline to the deferred retire queue if it is
-    /// binary-store-backed, has no active A/B test, and has been idle for at
-    /// least `max_idle_frames` and `min_idle_ms`.
+    /// binary-store-backed, has no active A/B test, and is cold under `policy`.
+    /// Returns `(pipeline, never_bound)`.
     pub(super) fn evict_if_cold(
         &self,
-        now_frame: u64,
-        max_idle_frames: u64,
-        now_ms: u64,
-        min_idle_ms: u64,
-    ) -> Option<Arc<Pipeline>> {
+        policy: super::super::cold_evict::Policy,
+    ) -> Option<(Arc<Pipeline>, bool)> {
         if !self.store_backed.load(Ordering::Acquire) || self.ab.get().is_some() {
             return None;
         }
+        let ever_bound = self.ever_bound.load(Ordering::Acquire);
         let last_frame = self.last_used_frame.load(Ordering::Acquire);
         let last_ms = self.last_used_ms.load(Ordering::Acquire);
-        if !super::super::cold_evict::is_cold(now_frame, last_frame, max_idle_frames, now_ms, last_ms, min_idle_ms) {
+        if !policy.is_cold_for(last_frame, last_ms, ever_bound) {
             return None;
         }
         self.state
             .compare_exchange(STATE_READY, STATE_EVICTING, Ordering::AcqRel, Ordering::Relaxed)
             .ok()?;
-        // Re-check after transition in case a bind updated `last_used_frame` concurrently.
+        // Re-check after transition in case a bind updated `ever_bound` / `last_used_frame` concurrently.
+        let ever_bound = self.ever_bound.load(Ordering::Acquire);
         let last_frame = self.last_used_frame.load(Ordering::Acquire);
         let last_ms = self.last_used_ms.load(Ordering::Acquire);
-        if !super::super::cold_evict::is_cold(now_frame, last_frame, max_idle_frames, now_ms, last_ms, min_idle_ms) {
+        if !policy.is_cold_for(last_frame, last_ms, ever_bound) {
             self.state.store(STATE_READY, Ordering::Release);
             return None;
         }
@@ -144,11 +148,12 @@ impl Slot {
             self.state.store(STATE_EMPTY, Ordering::Release);
             return None;
         };
+        self.ever_bound.store(false, Ordering::Release);
         self.evicted.store(true, Ordering::Release);
         self.waited.store(false, Ordering::Release);
         self.started.store(false, Ordering::Release);
         self.state.store(STATE_EMPTY, Ordering::Release);
-        Some(old)
+        Some((old, !ever_bound))
     }
 
     /// The bind command of the made pipeline (the frame's A/B arm of it, when it has arms).

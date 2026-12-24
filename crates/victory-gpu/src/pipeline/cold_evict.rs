@@ -25,15 +25,24 @@ pub(super) const STATE_REFUSED: u8 = 2;
 pub(super) const STATE_EVICTING: u8 = 3;
 
 /// Default frame idle threshold before a binary-store-backed pipeline is evicted.
-pub(super) const DEFAULT_EVICT_FRAMES: u64 = 600;
-/// Minimum wall-clock idle duration (ms) so fast 800 FPS boot/loading screens
-/// (~20-25 s) never evict primed gameplay pipelines right before world entry.
+pub(super) const DEFAULT_EVICT_FRAMES: u64 = 300;
+/// Minimum wall-clock idle duration (ms) during boot so fast 800 FPS splash/loading
+/// screens (~20-25 s) never evict primed gameplay pipelines right before world entry.
 pub(super) const MIN_IDLE_MS: u64 = 30_000;
+/// Default minimum wall-clock idle duration (ms) once in steady-state gameplay.
+pub(super) const DEFAULT_STEADY_IDLE_MS: u64 = 15_000;
+/// Default monotonic uptime (ms) after which steady-state idle thresholds apply
+/// even before `bg_world::world_now()` flips.
+pub(super) const DEFAULT_STEADY_AFTER_MS: u64 = 40_000;
+/// Never-bound primed/prelinked pipelines use a tighter cap in steady state.
+const NEVER_BOUND_MAX_FRAMES: u64 = 150;
+const NEVER_BOUND_MAX_MS: u64 = 10_000;
 /// Minimum frame gap between global eviction sweeps.
-const SWEEP_EVERY_FRAMES: u64 = 60;
+const SWEEP_EVERY_FRAMES: u64 = 30;
 
 static EVICTED_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static EVICTED_GRAPHICS: AtomicU64 = AtomicU64::new(0);
+static EVICTED_NEVER_BOUND: AtomicU64 = AtomicU64::new(0);
 static PARTS_EVICTED: AtomicU64 = AtomicU64::new(0);
 static RELOADED: AtomicU64 = AtomicU64::new(0);
 static DESTROYED: AtomicU64 = AtomicU64::new(0);
@@ -48,6 +57,7 @@ fn register_counters() {
 fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("pipeline.cold_evicted_compute".to_owned(), EVICTED_COMPUTE.load(Relaxed)));
     out.push(("pipeline.cold_evicted_graphics".to_owned(), EVICTED_GRAPHICS.load(Relaxed)));
+    out.push(("pipeline.cold_evicted_never_bound".to_owned(), EVICTED_NEVER_BOUND.load(Relaxed)));
     out.push(("pipeline.parts_evicted".to_owned(), PARTS_EVICTED.load(Relaxed)));
     out.push(("pipeline.cold_reloaded".to_owned(), RELOADED.load(Relaxed)));
     out.push(("pipeline.cold_destroyed".to_owned(), DESTROYED.load(Relaxed)));
@@ -61,7 +71,15 @@ pub(super) fn evict_frames_from(raw: Option<&str>) -> u64 {
     }
 }
 
-/// `VICTORY_PIPELINE_COLD_EVICT_FRAMES` (default `600`, `0` disables).
+#[inline]
+fn env_u64_from(raw: Option<&str>, default: u64) -> u64 {
+    match raw.map(str::trim) {
+        None | Some("") => default,
+        Some(v) => v.parse::<u64>().unwrap_or(default),
+    }
+}
+
+/// `VICTORY_PIPELINE_COLD_EVICT_FRAMES` (default `300`, `0` disables).
 #[inline]
 pub(super) fn evict_frames() -> u64 {
     static N: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -79,6 +97,24 @@ fn init_evict_frames(cell: &AtomicU64) -> u64 {
     let v = evict_frames_from(raw.as_deref());
     cell.store(v, Relaxed);
     v
+}
+
+/// `VICTORY_PIPELINE_COLD_EVICT_STEADY_IDLE_MS` (default `15_000`).
+fn steady_idle_ms() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        let raw = std::env::var("VICTORY_PIPELINE_COLD_EVICT_STEADY_IDLE_MS").ok();
+        env_u64_from(raw.as_deref(), DEFAULT_STEADY_IDLE_MS)
+    })
+}
+
+/// `VICTORY_PIPELINE_COLD_EVICT_STEADY_AFTER_MS` (default `40_000`).
+fn steady_after_ms() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        let raw = std::env::var("VICTORY_PIPELINE_COLD_EVICT_STEADY_AFTER_MS").ok();
+        env_u64_from(raw.as_deref(), DEFAULT_STEADY_AFTER_MS)
+    })
 }
 
 /// Monotonic milliseconds since first call, plus 1 (0 means "never stamped").
@@ -103,6 +139,72 @@ pub(super) fn is_cold(
         && now_ms.saturating_sub(last_ms) >= min_idle_ms
 }
 
+/// Sweep parameters computed once per global eviction pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Policy {
+    pub(super) now_frame: u64,
+    pub(super) max_idle_frames: u64,
+    pub(super) now_ms: u64,
+    pub(super) min_idle_ms: u64,
+    pub(super) never_bound_frames: u64,
+    pub(super) never_bound_ms: u64,
+}
+
+impl Policy {
+    pub(super) fn build(
+        now_frame: u64,
+        max_idle_frames: u64,
+        now_ms: u64,
+        in_world: bool,
+        steady_after_ms: u64,
+        steady_idle_ms: u64,
+    ) -> Self {
+        let steady = in_world || now_ms > steady_after_ms;
+        if steady {
+            Self {
+                now_frame,
+                max_idle_frames,
+                now_ms,
+                min_idle_ms: steady_idle_ms,
+                never_bound_frames: max_idle_frames.min(NEVER_BOUND_MAX_FRAMES),
+                never_bound_ms: steady_idle_ms.min(NEVER_BOUND_MAX_MS),
+            }
+        } else {
+            Self {
+                now_frame,
+                max_idle_frames,
+                now_ms,
+                min_idle_ms: MIN_IDLE_MS,
+                never_bound_frames: max_idle_frames,
+                never_bound_ms: MIN_IDLE_MS,
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_cold_for(self, last_frame: u64, last_ms: u64, ever_bound: bool) -> bool {
+        if ever_bound {
+            is_cold(
+                self.now_frame,
+                last_frame,
+                self.max_idle_frames,
+                self.now_ms,
+                last_ms,
+                self.min_idle_ms,
+            )
+        } else {
+            is_cold(
+                self.now_frame,
+                last_frame,
+                self.never_bound_frames,
+                self.now_ms,
+                last_ms,
+                self.never_bound_ms,
+            )
+        }
+    }
+}
+
 /// Records that a compute pipeline was cold-evicted and retired.
 #[inline]
 pub(super) fn note_evicted_compute(n: u64) {
@@ -118,6 +220,15 @@ pub(super) fn note_evicted_graphics(n: u64) {
     register_counters();
     if n > 0 {
         EVICTED_GRAPHICS.fetch_add(n, Relaxed);
+    }
+}
+
+/// Records how many evicted pipelines had never been bound before eviction.
+#[inline]
+pub(super) fn note_evicted_never_bound(n: u64) {
+    register_counters();
+    if n > 0 {
+        EVICTED_NEVER_BOUND.fetch_add(n, Relaxed);
     }
 }
 
@@ -169,11 +280,11 @@ pub(super) fn binary_store_active() -> bool {
 }
 
 /// Called from hot bind paths when `frame` advances; at most one thread sweeps
-/// every [`SWEEP_EVERY_FRAMES`] frames once `now_frame >= max_idle`.
+/// every [`SWEEP_EVERY_FRAMES`] frames once `now_frame >= max_idle.min(NEVER_BOUND_MAX_FRAMES)`.
 #[inline]
 pub(super) fn maybe_sweep(now_frame: u64) {
     let max_idle = evict_frames();
-    if max_idle == 0 || now_frame < max_idle {
+    if max_idle == 0 || now_frame < max_idle.min(NEVER_BOUND_MAX_FRAMES) {
         return;
     }
     let next = NEXT_SWEEP_FRAME.load(Relaxed);
@@ -196,16 +307,28 @@ fn sweep_cold(now_frame: u64, observed_next: u64, max_idle: u64) {
         return;
     }
     let ms = now_ms();
-    let compute = super::compute::evict_cold(now_frame, max_idle, ms, MIN_IDLE_MS);
-    let graphics = super::vulkan::evict_cold(now_frame, max_idle, ms, MIN_IDLE_MS);
+    let policy = Policy::build(
+        now_frame,
+        max_idle,
+        ms,
+        super::bg_world::world_now(),
+        steady_after_ms(),
+        steady_idle_ms(),
+    );
+    let compute = super::compute::evict_cold(policy);
+    let graphics = super::vulkan::evict_cold(policy);
     if compute > 0 || graphics > 0 {
         tracing::info!(
             frame = now_frame,
             compute,
             graphics,
             max_idle,
+            min_idle_ms = policy.min_idle_ms,
+            never_bound_frames = policy.never_bound_frames,
+            never_bound_ms = policy.never_bound_ms,
             total_compute = EVICTED_COMPUTE.load(Relaxed),
             total_graphics = EVICTED_GRAPHICS.load(Relaxed),
+            total_never_bound = EVICTED_NEVER_BOUND.load(Relaxed),
             reloaded = RELOADED.load(Relaxed),
             "cold-evicted binary-store-backed pipelines to deferred retire queue"
         );
@@ -217,12 +340,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn evict_frames_defaults_to_600_and_zero_disables() {
+    fn evict_frames_defaults_to_300_and_zero_disables() {
+        assert_eq!(DEFAULT_EVICT_FRAMES, 300);
         assert_eq!(evict_frames_from(None), DEFAULT_EVICT_FRAMES);
         assert_eq!(evict_frames_from(Some("")), DEFAULT_EVICT_FRAMES);
         assert_eq!(evict_frames_from(Some("bogus")), DEFAULT_EVICT_FRAMES);
         assert_eq!(evict_frames_from(Some("0")), 0);
-        assert_eq!(evict_frames_from(Some(" 1200 ")), 1200);
+        assert_eq!(evict_frames_from(Some(" 600 ")), 600);
     }
 
     #[test]
@@ -235,12 +359,36 @@ mod tests {
     }
 
     #[test]
+    fn policy_keeps_boot_guard_and_tightens_in_steady_state() {
+        let boot = Policy::build(1000, 300, 25_000, false, 40_000, 15_000);
+        assert_eq!(boot.min_idle_ms, MIN_IDLE_MS);
+        assert_eq!(boot.never_bound_ms, MIN_IDLE_MS);
+        assert!(!boot.is_cold_for(100, 5_000, false), "boot splash never evicts primed pipelines");
+
+        let steady = Policy::build(1000, 300, 60_000, true, 40_000, 15_000);
+        assert_eq!(steady.min_idle_ms, 15_000);
+        assert_eq!(steady.never_bound_frames, 150);
+        assert_eq!(steady.never_bound_ms, 10_000);
+        // Idle 180 frames / 12 s: bound stays warm, never-bound is evicted.
+        assert!(!steady.is_cold_for(820, 48_000, true));
+        assert!(steady.is_cold_for(820, 48_000, false));
+        // Idle 300 frames / 15 s: bound is evicted too.
+        assert!(steady.is_cold_for(700, 45_000, true));
+
+        // After steady_after_ms even if in_world flag is false.
+        let uptime = Policy::build(1000, 300, 40_001, false, 40_000, 15_000);
+        assert_eq!(uptime.min_idle_ms, 15_000);
+        assert_eq!(uptime.never_bound_ms, 10_000);
+    }
+
+    #[test]
     fn counters_report_expected_names() {
         let mut out = Vec::new();
         fields(&mut out);
         let names: Vec<&str> = out.iter().map(|(k, _)| k.as_str()).collect();
         assert!(names.contains(&"pipeline.cold_evicted_compute"));
         assert!(names.contains(&"pipeline.cold_evicted_graphics"));
+        assert!(names.contains(&"pipeline.cold_evicted_never_bound"));
         assert!(names.contains(&"pipeline.parts_evicted"));
         assert!(names.contains(&"pipeline.cold_reloaded"));
     }
