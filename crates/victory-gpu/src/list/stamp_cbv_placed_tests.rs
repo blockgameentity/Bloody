@@ -157,3 +157,31 @@ fn a_texture_shape_is_left_to_the_whole_stamp_and_a_buffer_shape_is_read_once() 
     assert_eq!(s.size, 1024);
     placed::clear();
 }
+
+#[test]
+fn only_a_heap_slot_is_remembered_as_an_owner() {
+    use crate::list::heap_roots::tests::TestRangeGuard;
+    let _serial = crate::test_serial::lock();
+    const CB: u64 = PBASE + 0x4000_0000;
+    crate::resource::hold_import(CB, 1 << 20, 11, 0xd800_0000_0000);
+    let mem = vec![[0u64; 4]; 9];
+    let first = (mem.as_ptr() as u64 + 31) & !31;
+    TEST_MODE.with(|m| m.set(Some(Mode::Front)));
+    TEST_PLACED.with(|m| m.set(Some(Mode::Front)));
+    let stamp = |i: u64, addr: u64| {
+        let slot = first + i * 32;
+        let view = buffer_view(false, addr, 0, 64, 16, false);
+        crate::descriptor::test_record(slot, View::Placed(false, buffer_res(1 << 16), view));
+        assert_eq!(stamp_slot(slot), Stamp::Done);
+        slot
+    };
+    // Slots 0..4 are the heap; 4.. are a table outside it.
+    let _range = TestRangeGuard::new(first, first + 4 * 32);
+    let inside = stamp(0, CB);
+    assert_eq!(crate::list::heap_owners::take(CB), [inside]);
+    stamp(5, CB + 0x1_0000);
+    assert!(crate::list::heap_owners::take(CB + 0x1_0000).is_empty());
+    TEST_MODE.with(|m| m.set(None));
+    TEST_PLACED.with(|m| m.set(None));
+    retire_imports(CB, CB + (1 << 20));
+}

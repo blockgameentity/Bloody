@@ -629,7 +629,8 @@ fn finish(slot: u64, words: [u32; 3], heap: Option<usize>, lean: &Lean, at: (u64
     if crate::descriptor::record_at(slot) != Some(words) {
         return Stamp::Nothing;
     }
-    if is_srv && !super::heap_transient::is(slot) {
+    // As the memo hit and the batch scan: only a slot of the heap is ever stamped again (`heap_roots::retry` drops the rest).
+    if is_srv && super::heap_transient::indexed(slot) {
         super::heap_owners::note(slot, lean.owner);
     }
     if !stamp::write_words(slot, dev, len, word6) {
