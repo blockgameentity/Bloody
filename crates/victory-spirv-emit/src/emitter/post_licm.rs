@@ -67,6 +67,7 @@ fn finish(
     }
     super::compute_opt::apply_post(stage, &mut spirv);
     super::compute_opt::apply_speculate(stage, &mut spirv, roles);
+    super::licm_cluster::apply(stage, &mut spirv, roles);
     super::compute_opt::apply_calls(stage, &mut spirv, roles);
     if super::dead_calls::fold_all()
         && let Some(folded) = super::dead_branches::fold(&spirv)

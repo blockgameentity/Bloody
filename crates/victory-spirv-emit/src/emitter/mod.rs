@@ -157,6 +157,7 @@ mod reg_opt_cfg;
 mod reg_opt_meta;
 pub(crate) mod licm;
 mod licm_budget;
+mod licm_cluster;
 mod licm_dedup;
 mod licm_pressure;
 pub(crate) mod licm_cost;
@@ -168,6 +169,8 @@ mod tests_licm;
 mod tests_licm_regs;
 #[cfg(test)]
 mod tests_licm_dedup;
+#[cfg(test)]
+mod tests_licm_cluster;
 #[cfg(test)]
 mod tests_licm_sites;
 #[cfg(test)]
