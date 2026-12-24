@@ -1,20 +1,30 @@
-//! Records detile work into a command buffer. A texture is prepared (views, descriptor sets)
-//! when it is queued and becomes a [`Job`]; [`record_jobs`] later records every job of a batch
-//! into one command buffer: one barrier `-> GENERAL` for all their images, every dispatch
-//! (grouped by pipeline), one barrier `-> SHADER_READ_ONLY_OPTIMAL`. The jobs write distinct
-//! images from read-only memory, so nothing orders them against each other and the GPU may run
-//! their dispatches together; a barrier pair per texture made each wait for the one before.
-//! Shared by the serial runner (`run_detile`, one job) and the batched one (`batch`); where the
-//! descriptor sets come from is the caller's business.
+//! Records detile work into a command buffer. A texture is prepared when it is queued and
+//! becomes a [`Job`]; [`record_jobs`] later records every job of a batch into one command
+//! buffer: one barrier for all their images, every dispatch (grouped by pipeline), then the
+//! copies, then one barrier `-> SHADER_READ_ONLY_OPTIMAL`. The jobs write distinct images and
+//! distinct scratch ranges from read-only memory, so nothing orders them against each other and
+//! the GPU may run their dispatches together; a barrier pair per texture made each wait for the
+//! one before. Shared by the serial runner (`serial`, one job) and the batched one (`batch`);
+//! where the descriptor sets come from is the caller's business.
+//!
+//! A job is one of two kinds. Buffered ([`prepare_buffered`]): the shader writes linear rows to
+//! scratch by device address and `vkCmdCopyBufferToImage` moves them into the image. Viewed
+//! ([`prepare`]): the shader writes the image through one storage view and descriptor set per
+//! mip/layer.
 
 use std::ops::Range;
 
 use ash::vk;
 use smallvec::SmallVec;
 
+use super::plan::Region;
+use super::scratch::Reservation;
 use super::{DetileDispatch, PUSH_BYTES};
 use crate::device::Device;
 use crate::image::{Image, ImageView};
+
+/// Push constants of the buffer shaders: `PushParams`, the scratch address, the row pitch.
+pub(super) const BUF_PUSH_BYTES: usize = PUSH_BYTES + 12;
 
 /// Allocates `count` descriptor sets with `set_layout` from `pool` directly into
 /// `out` in a single `vkAllocateDescriptorSets` call with no intermediate `Vec`.
@@ -41,8 +51,9 @@ pub(super) fn alloc_sets_from_pool(
 /// One recorded compute dispatch: a mip/layer of one texture.
 #[derive(Clone, Copy)]
 pub(super) struct Dispatch {
+    /// Null for a buffered job: its pipeline has no descriptors.
     set: vk::DescriptorSet,
-    push: [u8; PUSH_BYTES],
+    push: [u8; BUF_PUSH_BYTES],
     x: u32,
     y: u32,
 }
@@ -52,17 +63,29 @@ pub(super) struct Job {
     pub image: vk::Image,
     range: vk::ImageSubresourceRange,
     pipe: vk::Pipeline,
+    layout: vk::PipelineLayout,
     /// The image already holds texels (`SHADER_READ_ONLY_OPTIMAL`) that earlier
     /// submissions may still sample: wait for them, then overwrite in place.
     in_place: bool,
     /// Its range in the batch's dispatch list.
     dispatches: Range<usize>,
+    /// The scratch buffer it is copied out of; null for a viewed job.
+    scratch: vk::Buffer,
+    /// Its range in the batch's copy list.
+    copies: Range<usize>,
+}
+
+impl Job {
+    fn buffered(&self) -> bool {
+        self.scratch != vk::Buffer::null()
+    }
 }
 
 /// What preparing needs of the runner, borrowed (no lock is held by this type).
 pub(super) struct Ctx<'a> {
     pub dev: &'a ash::Device,
     pub pipe: vk::Pipeline,
+    pub layout: vk::PipelineLayout,
     pub in_place: bool,
 }
 
@@ -133,25 +156,76 @@ pub(super) fn prepare(
     }
 
     let first = out.len();
-    out.extend(dispatches.iter().zip(set_buf.iter()).map(|(d, &set)| {
-        let mut push = d.push_bytes;
-        if let Some(pt_bda) = page_table_bda {
-            push[..8].copy_from_slice(&pt_bda.to_ne_bytes());
-        }
-        Dispatch {
-            set,
-            push,
-            x: d.width_blocks.div_ceil(8),
-            y: d.height_blocks.div_ceil(8),
-        }
+    out.extend(dispatches.iter().zip(set_buf.iter()).map(|(d, &set)| Dispatch {
+        set,
+        push: push_of(d, page_table_bda),
+        x: d.width_blocks.div_ceil(8),
+        y: d.height_blocks.div_ceil(8),
     }));
     Ok(Job {
         image: image.handle(),
         range: image.whole(),
         pipe: c.pipe,
+        layout: c.layout,
         in_place: c.in_place,
         dispatches: first..out.len(),
+        scratch: vk::Buffer::null(),
+        copies: 0..0,
     })
+}
+
+fn push_of(d: &DetileDispatch, page_table_bda: Option<u64>) -> [u8; BUF_PUSH_BYTES] {
+    let mut push = [0u8; BUF_PUSH_BYTES];
+    push[..PUSH_BYTES].copy_from_slice(&d.push_bytes);
+    if let Some(pt_bda) = page_table_bda {
+        push[..8].copy_from_slice(&pt_bda.to_ne_bytes());
+    }
+    push
+}
+
+/// The dispatches and copies of one texture detiled through `scratch`, laid out as
+/// `regions` says (one per dispatch). Makes no Vulkan object.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_buffered(
+    c: &Ctx<'_>,
+    image: &Image,
+    dispatches: &[DetileDispatch],
+    page_table_bda: Option<u64>,
+    regions: &[Region],
+    scratch: &Reservation,
+    out: &mut Vec<Dispatch>,
+    copies: &mut Vec<vk::BufferImageCopy>,
+) -> Job {
+    let (first, first_copy) = (out.len(), copies.len());
+    for (d, r) in dispatches.iter().zip(regions) {
+        let mut push = push_of(d, page_table_bda);
+        push[PUSH_BYTES..PUSH_BYTES + 8].copy_from_slice(&(scratch.bda + r.offset).to_ne_bytes());
+        push[PUSH_BYTES + 8..].copy_from_slice(&r.row_bytes.to_ne_bytes());
+        out.push(Dispatch { set: vk::DescriptorSet::null(), push, x: r.groups.0, y: r.groups.1 });
+        copies.push(
+            vk::BufferImageCopy::default()
+                .buffer_offset(scratch.offset + r.offset)
+                .buffer_row_length(r.row_texels)
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .mip_level(r.mip)
+                        .base_array_layer(r.layer)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D { width: r.extent.0, height: r.extent.1, depth: 1 }),
+        );
+    }
+    Job {
+        image: image.handle(),
+        range: image.whole(),
+        pipe: c.pipe,
+        layout: c.layout,
+        in_place: c.in_place,
+        dispatches: first..out.len(),
+        scratch: scratch.buffer,
+        copies: first_copy..copies.len(),
+    }
 }
 
 /// The job indices with those of one pipeline next to each other (otherwise in queue order).
@@ -162,17 +236,35 @@ fn by_pipeline(jobs: &[Job]) -> SmallVec<[usize; 16]> {
     order
 }
 
+/// Who writes a job's image, in which layout.
+fn writer(j: &Job) -> (vk::PipelineStageFlags2, vk::AccessFlags2, vk::ImageLayout) {
+    if j.buffered() {
+        (
+            vk::PipelineStageFlags2::COPY,
+            vk::AccessFlags2::TRANSFER_WRITE,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        )
+    } else {
+        (
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            vk::ImageLayout::GENERAL,
+        )
+    }
+}
+
 fn barriers_in(jobs: &[Job]) -> SmallVec<[vk::ImageMemoryBarrier2<'static>; 16]> {
     jobs.iter()
         .map(|j| {
             let (src_stage, src_access, old_layout) = barrier_in(j.in_place);
+            let (stage, access, layout) = writer(j);
             vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(src_stage)
                 .src_access_mask(src_access)
-                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                .dst_stage_mask(stage)
+                .dst_access_mask(access)
                 .old_layout(old_layout)
-                .new_layout(vk::ImageLayout::GENERAL)
+                .new_layout(layout)
                 .image(j.image)
                 .subresource_range(j.range)
         })
@@ -182,14 +274,15 @@ fn barriers_in(jobs: &[Job]) -> SmallVec<[vk::ImageMemoryBarrier2<'static>; 16]>
 fn barriers_out(jobs: &[Job]) -> SmallVec<[vk::ImageMemoryBarrier2<'static>; 16]> {
     jobs.iter()
         .map(|j| {
+            let (stage, access, layout) = writer(j);
             vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                .src_stage_mask(stage)
+                .src_access_mask(access)
                 .dst_stage_mask(
                     vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::COMPUTE_SHADER,
                 )
                 .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
-                .old_layout(vk::ImageLayout::GENERAL)
+                .old_layout(layout)
                 .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
                 .image(j.image)
                 .subresource_range(j.range)
@@ -197,14 +290,23 @@ fn barriers_out(jobs: &[Job]) -> SmallVec<[vk::ImageMemoryBarrier2<'static>; 16]
         .collect()
 }
 
-/// Records `jobs` (distinct images; their ranges index `dispatches`) into `cb`, not begun yet.
-/// `merge` = one barrier pair around all of them, else one pair per job.
+/// Between the dispatches that fill the scratch ranges and the copies that read them.
+fn scratch_written() -> vk::MemoryBarrier2<'static> {
+    vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+        .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+}
+
+/// Records `jobs` (distinct images; their ranges index `dispatches` and `copies`) into `cb`,
+/// not begun yet. `merge` = one barrier pair around all of them, else one pair per job.
 pub(super) fn record_jobs(
     dev: &ash::Device,
     cb: vk::CommandBuffer,
-    pipe_layout: vk::PipelineLayout,
     jobs: &[Job],
     dispatches: &[Dispatch],
+    copies: &[vk::BufferImageCopy],
     merge: bool,
 ) -> Result<(), String> {
     let begin =
@@ -226,26 +328,50 @@ pub(super) fn record_jobs(
                 // SAFETY: `cb` is recording and the pipeline is the runner's.
                 unsafe { dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, bound) };
             }
+            let len = if job.buffered() { BUF_PUSH_BYTES } else { PUSH_BYTES };
             for d in &dispatches[job.dispatches.clone()] {
-                // SAFETY: `cb` is recording, `d.set` was updated in `prepare`, and
-                // `pipe_layout` matches.
+                // SAFETY: `cb` is recording, a non-null `d.set` was updated in `prepare`,
+                // and `job.layout` is the layout of the pipeline bound above, with `len`
+                // bytes of push constants.
                 unsafe {
-                    dev.cmd_bind_descriptor_sets(
-                        cb,
-                        vk::PipelineBindPoint::COMPUTE,
-                        pipe_layout,
-                        0,
-                        &[d.set],
-                        &[],
-                    );
+                    if d.set != vk::DescriptorSet::null() {
+                        dev.cmd_bind_descriptor_sets(
+                            cb,
+                            vk::PipelineBindPoint::COMPUTE,
+                            job.layout,
+                            0,
+                            &[d.set],
+                            &[],
+                        );
+                    }
                     dev.cmd_push_constants(
                         cb,
-                        pipe_layout,
+                        job.layout,
                         vk::ShaderStageFlags::COMPUTE,
                         0,
-                        &d.push,
+                        &d.push[..len],
                     );
                     dev.cmd_dispatch(cb, d.x, d.y, 1);
+                }
+            }
+        }
+        if group.iter().any(Job::buffered) {
+            let memory = [scratch_written()];
+            let dep = vk::DependencyInfo::default().memory_barriers(&memory);
+            // SAFETY: `cb` is recording.
+            unsafe { dev.cmd_pipeline_barrier2(cb, &dep) };
+            for job in group.iter().filter(|j| j.buffered()) {
+                // SAFETY: the image is in TRANSFER_DST_OPTIMAL (first barrier), every
+                // region lies in the job's scratch range, which stays its own until
+                // this submission's timeline value passed.
+                unsafe {
+                    dev.cmd_copy_buffer_to_image(
+                        cb,
+                        job.scratch,
+                        job.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &copies[job.copies.clone()],
+                    );
                 }
             }
         }
@@ -263,7 +389,7 @@ pub(super) fn record_jobs(
 /// texels earlier submissions (and ones recorded before this) still sample: the
 /// barrier takes every earlier command in submission order as its source (write
 /// after read), and the old layout is the one the last detile left, so the
-/// texels are kept until the dispatches overwrite them (they all do).
+/// texels are kept until they are overwritten (every one of them is).
 pub(super) fn barrier_in(
     in_place: bool,
 ) -> (vk::PipelineStageFlags2, vk::AccessFlags2, vk::ImageLayout) {
@@ -294,8 +420,11 @@ mod tests {
                 .level_count(1)
                 .layer_count(1),
             pipe: vk::Pipeline::from_raw(pipe),
+            layout: vk::PipelineLayout::null(),
             in_place,
             dispatches: 0..0,
+            scratch: vk::Buffer::null(),
+            copies: 0..0,
         }
     }
 
@@ -331,6 +460,21 @@ mod tests {
             assert_eq!(b.old_layout, vk::ImageLayout::GENERAL);
             assert_eq!(b.new_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         }
+    }
+
+    #[test]
+    fn a_buffered_job_writes_its_image_by_copy_and_a_viewed_one_by_shader() {
+        let mut jobs = [job(1, 7, false), job(2, 9, true)];
+        jobs[1].scratch = vk::Buffer::from_raw(5);
+        let into = barriers_in(&jobs);
+        let out = barriers_out(&jobs);
+        assert_eq!(into[0].new_layout, vk::ImageLayout::GENERAL);
+        assert_eq!(into[1].new_layout, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        assert_eq!(into[1].dst_stage_mask, vk::PipelineStageFlags2::COPY);
+        assert_eq!(into[1].old_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        assert_eq!(out[0].src_stage_mask, vk::PipelineStageFlags2::COMPUTE_SHADER);
+        assert_eq!(out[1].src_stage_mask, vk::PipelineStageFlags2::COPY);
+        assert_eq!(out[1].old_layout, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
     }
 
     #[test]

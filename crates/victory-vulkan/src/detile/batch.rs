@@ -31,6 +31,7 @@ use smallvec::SmallVec;
 
 use super::combine::Submitter;
 use super::page;
+use super::scratch;
 use ctx::{ThreadCtx, Used};
 use super::record::{self, Ctx, Dispatch, Job};
 use super::{DetileDispatch, DetileShaders, DetileStatic, get_static};
@@ -116,10 +117,17 @@ impl Submitter<vk::CommandBuffer> for QueueSubmitter<'_> {
     }
 }
 
+/// What a queued texture's job writes through, held until its batch is submitted.
+enum Held {
+    /// `(pool, sets)` of its storage views.
+    Sets(usize, u32),
+    /// Its range of the scratch buffer.
+    Scratch(scratch::Buffered),
+}
+
 /// What a queued texture holds until its batch is submitted.
 struct PendingItem {
-    idx: usize,
-    n_sets: u32,
+    held: Held,
     keep_alive: Option<Box<dyn Send>>,
     page_slot: Option<(u64, u64)>,
 }
@@ -130,6 +138,7 @@ struct Work {
     items: Vec<PendingItem>,
     jobs: Vec<Job>,
     dispatches: Vec<Dispatch>,
+    copies: Vec<vk::BufferImageCopy>,
     views: Vec<ImageView>,
     /// The device the jobs were prepared on (set with the first one).
     st: Option<Arc<DetileStatic>>,
@@ -205,9 +214,9 @@ pub fn flush_batch(device: &Device) -> Result<(), String> {
         match record::record_jobs(
             &ctx.dev,
             cb,
-            st.pipe_layout,
             &work.jobs,
             &work.dispatches,
+            &work.copies,
             merge_barriers(),
         ) {
             Ok(()) => Ok(cb),
@@ -267,10 +276,20 @@ fn release(mut work: Work, cb: Option<vk::CommandBuffer>, value: Option<u64>) {
         let mut keep_alive = Vec::new();
         for item in work.items.drain(..) {
             page::seal_slot(item.page_slot, value.unwrap_or(0));
-            if let Some(ctx) = ctx.as_deref_mut() {
-                match value {
-                    Some(v) => ctx.gens.stamp(item.idx, item.n_sets, v),
-                    None => ctx.gens.abort(item.idx, item.n_sets),
+            match item.held {
+                Held::Sets(idx, n) => {
+                    if let Some(ctx) = ctx.as_deref_mut() {
+                        match value {
+                            Some(v) => ctx.gens.stamp(idx, n, v),
+                            None => ctx.gens.abort(idx, n),
+                        }
+                    }
+                }
+                // Dropped unsealed, the range is free again.
+                Held::Scratch(b) => {
+                    if let Some(v) = value {
+                        b.submitted(v);
+                    }
                 }
             }
             if value.is_some() {
@@ -295,6 +314,7 @@ fn release(mut work: Work, cb: Option<vk::CommandBuffer>, value: Option<u64>) {
     });
     work.jobs.clear();
     work.dispatches.clear();
+    work.copies.clear();
     work.st = None;
     BATCH.with(|b| {
         let mut b = b.borrow_mut();
@@ -320,7 +340,6 @@ pub(super) fn run(
         return Ok(());
     }
     let st = get_static(device, shaders)?;
-    let pipe = st.pipe_for(view_format)?;
     let n = dispatches.len() as u32;
     // Jobs of one command buffer are not ordered against each other: an image already queued
     // goes out first.
@@ -353,18 +372,16 @@ pub(super) fn run(
             &mut work,
             device,
             &st,
-            pipe,
             image,
             view_format,
             dispatches,
             page_slot.map(|(_, bda)| bda),
             in_place,
         )
-        .map(|idx| {
+        .map(|held| {
             work.st = Some(Arc::clone(&st));
             work.items.push(PendingItem {
-                idx,
-                n_sets: n,
+                held,
                 keep_alive,
                 page_slot,
             });
@@ -388,20 +405,20 @@ pub(super) fn run(
     }
 }
 
-/// Reserves sets and prepares one texture's job onto `work`; returns its pool generation.
+/// Prepares one texture's job onto `work`: through the scratch buffer, else
+/// through descriptor sets reserved for storage views. Returns what it holds.
 #[allow(clippy::too_many_arguments)]
 fn prepare_one(
     ctx: &mut ThreadCtx,
     work: &mut Work,
     device: &Device,
     st: &DetileStatic,
-    pipe: vk::Pipeline,
     image: &Image,
     view_format: vk::Format,
     dispatches: &[DetileDispatch],
     page_table_bda: Option<u64>,
     in_place: bool,
-) -> Result<usize, String> {
+) -> Result<Held, String> {
     ctx::reap_grave();
     // Only the first texture of a local batch needs to poll and reclaim.
     // Pool exhaustion still waits and refreshes the timeline independently.
@@ -413,6 +430,27 @@ fn prepare_one(
             work.views = views;
         }
     }
+    let now = || st.timeline.value().unwrap_or(0);
+    if let Some(b) = scratch::try_buffered(device, st, image, view_format, dispatches, now) {
+        let rctx = Ctx {
+            dev: &ctx.dev,
+            pipe: b.pipe,
+            layout: b.layout,
+            in_place,
+        };
+        work.jobs.push(record::prepare_buffered(
+            &rctx,
+            image,
+            dispatches,
+            page_table_bda,
+            &b.regions,
+            &b.scratch,
+            &mut work.dispatches,
+            &mut work.copies,
+        ));
+        return Ok(Held::Scratch(b));
+    }
+    let pipe = st.pipe_for(view_format)?;
     let n = dispatches.len() as u32;
     let idx = ctx.reserve_sets_with(n, done, &st.timeline)?;
     let (dev, pool, set_layout) = (&ctx.dev, ctx.gens.pool(idx), st.set_layout);
@@ -425,6 +463,7 @@ fn prepare_one(
     let rctx = Ctx {
         dev,
         pipe,
+        layout: st.pipe_layout,
         in_place,
     };
     let base_views = work.views.len();
@@ -442,7 +481,7 @@ fn prepare_one(
     ) {
         Ok(job) => {
             work.jobs.push(job);
-            Ok(idx)
+            Ok(Held::Sets(idx, n))
         }
         Err(e) => {
             ctx.gens.abort(idx, n);

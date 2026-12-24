@@ -1,37 +1,43 @@
 //! P5(b) GPU texture detile compute runner.
 //!
-//! Runs the `victory-spirv`-generated detile compute shaders directly against
-//! BC1..BC7 (`BLOCK_TEXEL_VIEW_COMPATIBLE | MUTABLE_FORMAT | EXTENDED_USAGE`)
-//! and uncompressed color (`MUTABLE_FORMAT | EXTENDED_USAGE`) images through
-//! integer storage views (`R8_UINT`, `R16_UINT`, `R32_UINT`, `R32G32_UINT`,
-//! `R32G32B32A32_UINT`), reading tiled or linear bytes directly from P3 64-bit
-//! BDA source addresses (contiguous or scattered 64 KiB page tables) with zero
-//! CPU detiling and zero staging buffer copies.
+//! Runs the `victory-spirv`-generated detile compute shaders on BC1..BC7 and
+//! uncompressed color images, reading tiled or linear bytes directly from P3
+//! 64-bit BDA source addresses (contiguous or scattered 64 KiB page tables)
+//! with zero CPU detiling.
+//!
+//! The shaders write linear rows into a device-local scratch buffer and
+//! `vkCmdCopyBufferToImage` moves them into the image (`scratch`, default;
+//! `VICTORY_DETILE_BUFFER=0` goes back). The other path, also taken when the
+//! scratch ring is full, writes through one integer storage view (`R8_UINT`,
+//! `R16_UINT`, `R32_UINT`, `R32G32_UINT`, `R32G32B32A32_UINT`) per mip/layer of
+//! a `BLOCK_TEXEL_VIEW_COMPATIBLE | MUTABLE_FORMAT | EXTENDED_USAGE` image.
 
 mod batch;
 mod buffers;
 mod combine;
 mod gens;
 mod page;
+mod plan;
 mod record;
+mod scratch;
+mod serial;
 mod tables;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Release}};
 
 use ash::vk;
 use ash::vk::Handle as _;
 use parking_lot::{Mutex, RwLock};
-use smallvec::SmallVec;
 
 use crate::device::Device;
-use crate::image::{Image, ImageView};
-use crate::submit2::{self, Sem};
+use crate::image::Image;
 use crate::sync::Timeline;
 
-use buffers::{BdaBuffer, alloc_bda_buffer, make_compute_pipeline};
+use serial::{DetileRunner, get_or_init};
+
+pub use scratch::{BufferStats, buffer_path_enabled, buffer_stats, set_buffer_path};
 
 /// Push-constant payload size (matches `PushParams` in `victory-gpu`: 72 bytes).
 pub const PUSH_BYTES: usize = 72;
@@ -43,11 +49,16 @@ const MAX_DESC_SETS: u32 = 4096;
 /// SPIR-V compute shaders for each element byte width (1, 2, 4, 8, 16 bytes).
 #[derive(Clone, Copy)]
 pub struct DetileShaders<'a> {
+    /// Write a storage image at set 0, binding 0.
     pub b1: &'a [u8],
     pub b2: &'a [u8],
     pub b4: &'a [u8],
     pub b8: &'a [u8],
     pub b16: &'a [u8],
+    /// Write a buffer by device address, in the same order of widths: push
+    /// constants are `PushParams`, then the address at byte 72 and the row
+    /// pitch in bytes at byte 80.
+    pub to_buffer: [&'a [u8]; 5],
 }
 
 /// One 2D mip/layer detile compute dispatch.
@@ -60,12 +71,11 @@ pub struct DetileDispatch {
     pub push_bytes: [u8; PUSH_BYTES],
 }
 
-struct InFlight {
-    value: u64,
-    cb: vk::CommandBuffer,
-    _views: Vec<ImageView>,
-    sets: Vec<vk::DescriptorSet>,
-    _keep_alive: Option<Box<dyn Send>>,
+/// The pipelines of the buffer path: push constants only, no descriptors.
+pub(in crate::detile) struct BufferPipes {
+    pub(in crate::detile) layout: vk::PipelineLayout,
+    /// By element width: 1, 2, 4, 8, 16 bytes.
+    pub(in crate::detile) pipes: [vk::Pipeline; 5],
 }
 
 /// Immutable per-device pipelines, layouts, timeline and batch combiner,
@@ -80,6 +90,7 @@ pub(in crate::detile) struct DetileStatic {
     pub(in crate::detile) pipe_4b: vk::Pipeline,
     pub(in crate::detile) pipe_8b: vk::Pipeline,
     pub(in crate::detile) pipe_16b: vk::Pipeline,
+    pub(in crate::detile) to_buffer: Option<BufferPipes>,
     pub(in crate::detile) timeline: Arc<Timeline>,
     pub(in crate::detile) combiner: Arc<combine::Combiner<vk::CommandBuffer>>,
 }
@@ -95,20 +106,6 @@ impl DetileStatic {
             other => return Err(format!("unsupported P5(b) detile view format {other:?}")),
         })
     }
-}
-
-struct DetileRunner {
-    shared: Arc<DetileStatic>,
-    cmd_pool: vk::CommandPool,
-    desc_pool: vk::DescriptorPool,
-    next: u64,
-    free_cbs: Vec<vk::CommandBuffer>,
-    in_flight: Vec<InFlight>,
-    in_flight_sets: usize,
-    // Persistent 1 MiB host-visible BDA buffer for cached pattern tables.
-    table: BdaBuffer,
-    table_cursor: u64,
-    tables: HashMap<Vec<u32>, u64>,
 }
 
 static STATIC: RwLock<Option<Arc<DetileStatic>>> = RwLock::new(None);
@@ -215,252 +212,7 @@ fn run_inner(
     if batch::enabled() {
         return batch::run(device, image, view_format, shaders, dispatches, page_bdas, keep_alive, in_place);
     }
-    let mut guard = RUNNER_WAIT.lock(&RUNNER);
-    let runner = get_or_init(&mut guard, device, shaders)?;
-    let pipe = runner.shared.pipe_for(view_format)?;
-    if !runner.in_flight.is_empty() {
-        runner.reclaim();
-    }
-    while runner.in_flight_sets + dispatches.len() > (MAX_DESC_SETS as usize - 64) {
-        let Some(oldest) = runner.in_flight.first().map(|f| f.value) else {
-            return Err("P5(b) detile batch exceeds descriptor pool".to_owned());
-        };
-        runner.shared.timeline.wait(oldest)?;
-        runner.reclaim();
-    }
-
-    let page_slot = page::take_slot(device, &runner.shared.timeline, page_bdas)?;
-
-    let cb = match runner.acquire_cb() {
-        Ok(cb) => cb,
-        Err(e) => {
-            page::seal_slot(page_slot, 0);
-            return Err(e);
-        }
-    };
-    let mut views = Vec::with_capacity(dispatches.len());
-    let mut sets = Vec::with_capacity(dispatches.len());
-
-    let rctx = record::Ctx {
-        dev: &runner.shared.device,
-        pipe,
-        in_place,
-    };
-    let (dev, pool, set_layout) = (
-        &runner.shared.device,
-        runner.desc_pool,
-        runner.shared.set_layout,
-    );
-    let mut alloc_sets = |count: usize, out: &mut SmallVec<[vk::DescriptorSet; 16]>| {
-        record::alloc_sets_from_pool(dev, pool, set_layout, count, out, "detile")
-    };
-    let mut recorded = Vec::with_capacity(dispatches.len());
-    let record_res = record::prepare(
-        &rctx,
-        device,
-        image,
-        view_format,
-        dispatches,
-        page_slot.map(|(_, bda)| bda),
-        &mut alloc_sets,
-        &mut views,
-        Some(&mut sets),
-        &mut recorded,
-    )
-    .and_then(|job| {
-        let layout = runner.shared.pipe_layout;
-        record::record_jobs(dev, cb, layout, &[job], &recorded, true)
-    });
-
-    if let Err(e) = record_res {
-        if !sets.is_empty() {
-            // SAFETY: never submitted, safe to free immediately.
-            let _ = unsafe { runner.shared.device.free_descriptor_sets(runner.desc_pool, &sets) };
-        }
-        page::seal_slot(page_slot, 0);
-        runner.free_cbs.push(cb);
-        return Err(e);
-    }
-
-    let value = runner.next + 1;
-    let sparse_wait = crate::sparse_window::flush_for_submit(device);
-    let waits_buf;
-    let waits: &[Sem] = if let Some((sem, s_val)) = sparse_wait {
-        waits_buf = [Sem::timeline(sem, s_val)];
-        &waits_buf
-    } else {
-        &[]
-    };
-    let sent = {
-        let _queue = device.queue_access();
-        submit2::submit(
-            device,
-            &[cb],
-            waits,
-            &[Sem::timeline(runner.shared.timeline.handle(), value)],
-            vk::Fence::null(),
-        )
-    };
-    match sent {
-        Ok(()) => {
-            crate::target_layout::set(image.handle(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-            page::seal_slot(page_slot, value);
-            runner.next = value;
-            runner.in_flight_sets += sets.len();
-            runner.in_flight.push(InFlight {
-                value,
-                cb,
-                _views: views,
-                sets,
-                _keep_alive: keep_alive,
-            });
-            Ok(())
-        }
-        Err(e) => {
-            if !sets.is_empty() {
-                // SAFETY: submission failed, sets are not in use.
-                let _ = unsafe { runner.shared.device.free_descriptor_sets(runner.desc_pool, &sets) };
-            }
-            page::seal_slot(page_slot, 0);
-            runner.free_cbs.push(cb);
-            Err(e)
-        }
-    }
-}
-
-impl DetileRunner {
-    fn reclaim(&mut self) {
-        let done = self.shared.timeline.value().unwrap_or(0);
-        let mut i = 0;
-        while i < self.in_flight.len() {
-            if self.in_flight[i].value <= done {
-                let item = self.in_flight.swap_remove(i);
-                self.in_flight_sets = self.in_flight_sets.saturating_sub(item.sets.len());
-                if !item.sets.is_empty() {
-                    // SAFETY: GPU passed `item.value`, sets are idle.
-                    let _ = unsafe {
-                        self.shared
-                            .device
-                            .free_descriptor_sets(self.desc_pool, &item.sets)
-                    };
-                }
-                self.free_cbs.push(item.cb);
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    fn acquire_cb(&mut self) -> Result<vk::CommandBuffer, String> {
-        if let Some(cb) = self.free_cbs.pop() {
-            // SAFETY: `cb` is idle and `cmd_pool` is locked by `RUNNER`.
-            unsafe {
-                self.shared
-                    .device
-                    .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
-            }
-            .map_err(|e| format!("vkResetCommandBuffer (detile): {e}"))?;
-            return Ok(cb);
-        }
-        let info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(self.cmd_pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        // SAFETY: `cmd_pool` is ours and locked.
-        let cbs = unsafe { self.shared.device.allocate_command_buffers(&info) }
-            .map_err(|e| format!("vkAllocateCommandBuffers (detile): {e}"))?;
-        Ok(cbs[0])
-    }
-}
-
-fn get_or_init<'a>(
-    slot: &'a mut Option<DetileRunner>,
-    device: &Device,
-    shaders: DetileShaders<'_>,
-) -> Result<&'a mut DetileRunner, String> {
-    let raw = device.device().handle().as_raw();
-    if slot.as_ref().is_none_or(|r| r.shared.device_raw != raw) {
-        *slot = Some(create_runner(device, shaders)?);
-    }
-    Ok(slot.as_mut().expect("just initialized"))
-}
-
-fn create_runner(device: &Device, shaders: DetileShaders<'_>) -> Result<DetileRunner, String> {
-    let dev = device.device().clone();
-    let binding = [vk::DescriptorSetLayoutBinding::default()
-        .binding(0)
-        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-        .descriptor_count(1)
-        .stage_flags(vk::ShaderStageFlags::COMPUTE)];
-    let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding);
-    // SAFETY: valid create info on live device.
-    let set_layout = unsafe { dev.create_descriptor_set_layout(&dsl_info, None) }
-        .map_err(|e| format!("vkCreateDescriptorSetLayout (detile): {e}"))?;
-
-    let pc_range = [vk::PushConstantRange::default()
-        .stage_flags(vk::ShaderStageFlags::COMPUTE)
-        .offset(0)
-        .size(PUSH_BYTES as u32)];
-    let set_layouts = [set_layout];
-    let pl_info = vk::PipelineLayoutCreateInfo::default()
-        .set_layouts(&set_layouts)
-        .push_constant_ranges(&pc_range);
-    // SAFETY: valid create info on live device.
-    let pipe_layout = unsafe { dev.create_pipeline_layout(&pl_info, None) }
-        .map_err(|e| format!("vkCreatePipelineLayout (detile): {e}"))?;
-
-    let pipe_1b = make_compute_pipeline(&dev, pipe_layout, shaders.b1)?;
-    let pipe_2b = make_compute_pipeline(&dev, pipe_layout, shaders.b2)?;
-    let pipe_4b = make_compute_pipeline(&dev, pipe_layout, shaders.b4)?;
-    let pipe_8b = make_compute_pipeline(&dev, pipe_layout, shaders.b8)?;
-    let pipe_16b = make_compute_pipeline(&dev, pipe_layout, shaders.b16)?;
-
-    let cp_info = vk::CommandPoolCreateInfo::default()
-        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
-        .queue_family_index(device.queue_family());
-    // SAFETY: valid create info on live device.
-    let cmd_pool = unsafe { dev.create_command_pool(&cp_info, None) }
-        .map_err(|e| format!("vkCreateCommandPool (detile): {e}"))?;
-
-    let pool_sizes = [vk::DescriptorPoolSize::default()
-        .ty(vk::DescriptorType::STORAGE_IMAGE)
-        .descriptor_count(MAX_DESC_SETS)];
-    let dp_info = vk::DescriptorPoolCreateInfo::default()
-        .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
-        .max_sets(MAX_DESC_SETS)
-        .pool_sizes(&pool_sizes);
-    // SAFETY: valid create info on live device.
-    let desc_pool = unsafe { dev.create_descriptor_pool(&dp_info, None) }
-        .map_err(|e| format!("vkCreateDescriptorPool (detile): {e}"))?;
-
-    let timeline = Timeline::new(device)?;
-    let table = alloc_bda_buffer(device, TABLE_BUF_BYTES, "detile tables")?;
-    let shared = Arc::new(DetileStatic {
-        device_raw: dev.handle().as_raw(),
-        device: dev,
-        set_layout,
-        pipe_layout,
-        pipe_1b,
-        pipe_2b,
-        pipe_4b,
-        pipe_8b,
-        pipe_16b,
-        timeline: Arc::new(timeline),
-        combiner: Arc::new(combine::Combiner::new()),
-    });
-
-    Ok(DetileRunner {
-        shared,
-        cmd_pool,
-        desc_pool,
-        next: 0,
-        free_cbs: Vec::new(),
-        in_flight: Vec::new(),
-        in_flight_sets: 0,
-        table,
-        table_cursor: 0,
-        tables: HashMap::new(),
-    })
+    serial::run(device, image, view_format, shaders, dispatches, page_bdas, keep_alive, in_place)
 }
 
 #[cfg(test)]

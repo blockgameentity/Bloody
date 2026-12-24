@@ -22,6 +22,16 @@ fn detile_spirv_all_widths_and_retile_pass_spirv_val() {
             }
         }
     }
+    for elem_bytes in [1u32, 2, 4, 8, 16] {
+        let spv = shader::detile_to_buffer_spirv_bytes(elem_bytes);
+        match victory_spirv_emit::validate::validate(&spv) {
+            victory_spirv_emit::validate::Validity::Valid
+            | victory_spirv_emit::validate::Validity::Unavailable => {}
+            victory_spirv_emit::validate::Validity::Invalid(why) => {
+                panic!("detile-to-buffer SPIR-V ({elem_bytes}B) failed spirv-val: {why}");
+            }
+        }
+    }
     for view in [BlockView::R32G32, BlockView::R32G32B32A32] {
         for (kind, spv) in [("detile", detile_spirv(view)), ("retile", retile_spirv(view))] {
             assert_eq!(spv.len() % 4, 0);
