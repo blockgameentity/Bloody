@@ -24,6 +24,8 @@ pub(super) struct Slot {
     store_backed: AtomicBool,
     /// `true` after cold eviction until reloaded (drives `pipeline.cold_reloaded`).
     evicted: AtomicBool,
+    /// Number of times this slot has been reloaded after cold eviction (exponential backoff, pins at `MAX_RELOADS_BEFORE_PIN`).
+    reload_count: AtomicU8,
     /// `true` once a real dispatch has bound this pipeline (primed-only stays `false`).
     ever_bound: AtomicBool,
     /// A worker has been started for it (`super::async_make`).
@@ -76,7 +78,7 @@ impl Slot {
                 self.live.store(Some(pipeline));
                 self.state.store(STATE_READY, Ordering::Release);
                 if self.evicted.swap(false, Ordering::AcqRel) {
-                    super::super::cold_evict::note_reloaded();
+                    super::super::cold_evict::note_slot_reloaded(&self.reload_count);
                 }
             }
             None => {
@@ -127,20 +129,22 @@ impl Slot {
         if !self.store_backed.load(Ordering::Acquire) || self.ab.get().is_some() {
             return None;
         }
+        let reload_count = self.reload_count.load(Ordering::Acquire);
         let ever_bound = self.ever_bound.load(Ordering::Acquire);
         let last_frame = self.last_used_frame.load(Ordering::Acquire);
         let last_ms = self.last_used_ms.load(Ordering::Acquire);
-        if !policy.is_cold_for(last_frame, last_ms, ever_bound) {
+        if !policy.is_cold_with_backoff(last_frame, last_ms, ever_bound, reload_count) {
             return None;
         }
         self.state
             .compare_exchange(STATE_READY, STATE_EVICTING, Ordering::AcqRel, Ordering::Relaxed)
             .ok()?;
         // Re-check after transition in case a bind updated `ever_bound` / `last_used_frame` concurrently.
+        let reload_count = self.reload_count.load(Ordering::Acquire);
         let ever_bound = self.ever_bound.load(Ordering::Acquire);
         let last_frame = self.last_used_frame.load(Ordering::Acquire);
         let last_ms = self.last_used_ms.load(Ordering::Acquire);
-        if !policy.is_cold_for(last_frame, last_ms, ever_bound) {
+        if !policy.is_cold_with_backoff(last_frame, last_ms, ever_bound, reload_count) {
             self.state.store(STATE_READY, Ordering::Release);
             return None;
         }

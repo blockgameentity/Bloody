@@ -24,27 +24,34 @@ pub(super) const STATE_READY: u8 = 1;
 pub(super) const STATE_REFUSED: u8 = 2;
 pub(super) const STATE_EVICTING: u8 = 3;
 
-/// Default frame idle threshold before a binary-store-backed pipeline is evicted.
-pub(super) const DEFAULT_EVICT_FRAMES: u64 = 300;
+/// Default frame idle threshold before a previously-bound binary-store-backed
+/// pipeline is evicted (`w242` proved `300` doubled reloads `132 -> 288`; `600`
+/// matches `w241` while never-bound pipelines still evict aggressively at `150`).
+pub(super) const DEFAULT_EVICT_FRAMES: u64 = 600;
 /// Minimum wall-clock idle duration (ms) during boot so fast 800 FPS splash/loading
 /// screens (~20-25 s) never evict primed gameplay pipelines right before world entry.
 pub(super) const MIN_IDLE_MS: u64 = 30_000;
-/// Default minimum wall-clock idle duration (ms) once in steady-state gameplay.
-pub(super) const DEFAULT_STEADY_IDLE_MS: u64 = 15_000;
+/// Default minimum wall-clock idle duration (ms) for previously-bound pipelines
+/// once in steady-state gameplay (`30 s` avoids the `15 s` active-scene thrash seen in `w242`).
+pub(super) const DEFAULT_STEADY_IDLE_MS: u64 = 30_000;
 /// Default monotonic uptime (ms) after which steady-state idle thresholds apply
 /// even before `bg_world::world_now()` flips.
 pub(super) const DEFAULT_STEADY_AFTER_MS: u64 = 40_000;
-/// Never-bound primed/prelinked pipelines use a tighter cap in steady state.
+/// Never-bound primed/prelinked pipelines keep an aggressive cap in steady state.
 const NEVER_BOUND_MAX_FRAMES: u64 = 150;
 const NEVER_BOUND_MAX_MS: u64 = 10_000;
 /// Minimum frame gap between global eviction sweeps.
 const SWEEP_EVERY_FRAMES: u64 = 30;
+/// After this many cold-evict reloads on the same slot, pin it for the run so
+/// scene-active pipelines never thrash-reload (`0 -> 1x`, `1 -> 2x`, `2 -> 4x`, `3 -> pinned`).
+pub(super) const MAX_RELOADS_BEFORE_PIN: u8 = 3;
 
 static EVICTED_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static EVICTED_GRAPHICS: AtomicU64 = AtomicU64::new(0);
 static EVICTED_NEVER_BOUND: AtomicU64 = AtomicU64::new(0);
 static PARTS_EVICTED: AtomicU64 = AtomicU64::new(0);
 static RELOADED: AtomicU64 = AtomicU64::new(0);
+static PINNED: AtomicU64 = AtomicU64::new(0);
 static DESTROYED: AtomicU64 = AtomicU64::new(0);
 
 static NEXT_SWEEP_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -60,6 +67,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("pipeline.cold_evicted_never_bound".to_owned(), EVICTED_NEVER_BOUND.load(Relaxed)));
     out.push(("pipeline.parts_evicted".to_owned(), PARTS_EVICTED.load(Relaxed)));
     out.push(("pipeline.cold_reloaded".to_owned(), RELOADED.load(Relaxed)));
+    out.push(("pipeline.cold_evict_pinned".to_owned(), PINNED.load(Relaxed)));
     out.push(("pipeline.cold_destroyed".to_owned(), DESTROYED.load(Relaxed)));
 }
 
@@ -79,7 +87,7 @@ fn env_u64_from(raw: Option<&str>, default: u64) -> u64 {
     }
 }
 
-/// `VICTORY_PIPELINE_COLD_EVICT_FRAMES` (default `300`, `0` disables).
+/// `VICTORY_PIPELINE_COLD_EVICT_FRAMES` (default `600`, `0` disables; `300` restores Wave 20-D).
 #[inline]
 pub(super) fn evict_frames() -> u64 {
     static N: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -99,7 +107,7 @@ fn init_evict_frames(cell: &AtomicU64) -> u64 {
     v
 }
 
-/// `VICTORY_PIPELINE_COLD_EVICT_STEADY_IDLE_MS` (default `15_000`).
+/// `VICTORY_PIPELINE_COLD_EVICT_STEADY_IDLE_MS` (default `30_000`; `15_000` restores Wave 20-D).
 fn steady_idle_ms() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| {
@@ -183,23 +191,41 @@ impl Policy {
 
     #[inline]
     pub(super) fn is_cold_for(self, last_frame: u64, last_ms: u64, ever_bound: bool) -> bool {
+        self.is_cold_with_backoff(last_frame, last_ms, ever_bound, 0)
+    }
+
+    /// Checks whether a slot is cold, applying exponential idle-threshold backoff
+    /// (`1x`, `2x`, `4x`) after previous reloads and pinning once
+    /// `reload_count >= MAX_RELOADS_BEFORE_PIN`.
+    #[inline]
+    pub(super) fn is_cold_with_backoff(
+        self,
+        last_frame: u64,
+        last_ms: u64,
+        ever_bound: bool,
+        reload_count: u8,
+    ) -> bool {
+        if reload_count >= MAX_RELOADS_BEFORE_PIN {
+            return false;
+        }
+        let mult = 1u64 << reload_count;
         if ever_bound {
             is_cold(
                 self.now_frame,
                 last_frame,
-                self.max_idle_frames,
+                self.max_idle_frames.saturating_mul(mult),
                 self.now_ms,
                 last_ms,
-                self.min_idle_ms,
+                self.min_idle_ms.saturating_mul(mult),
             )
         } else {
             is_cold(
                 self.now_frame,
                 last_frame,
-                self.never_bound_frames,
+                self.never_bound_frames.saturating_mul(mult),
                 self.now_ms,
                 last_ms,
-                self.never_bound_ms,
+                self.never_bound_ms.saturating_mul(mult),
             )
         }
     }
@@ -239,11 +265,22 @@ pub(super) fn note_part_evicted() {
     PARTS_EVICTED.fetch_add(1, Relaxed);
 }
 
-/// Records that a cold-evicted pipeline was reloaded upon re-bind.
+/// Records that a cold-evicted pipeline was reloaded upon re-bind, and bumps the
+/// slot's saturating reload counter (returning whether the slot just became pinned).
 #[inline]
-pub(super) fn note_reloaded() {
+pub(super) fn note_slot_reloaded(reload_count: &std::sync::atomic::AtomicU8) -> bool {
     register_counters();
     RELOADED.fetch_add(1, Relaxed);
+    let prev = reload_count
+        .try_update(std::sync::atomic::Ordering::AcqRel, Relaxed, |c| {
+            Some(c.saturating_add(1))
+        })
+        .unwrap_or(MAX_RELOADS_BEFORE_PIN);
+    let newly_pinned = prev < MAX_RELOADS_BEFORE_PIN && prev.saturating_add(1) >= MAX_RELOADS_BEFORE_PIN;
+    if newly_pinned {
+        PINNED.fetch_add(1, Relaxed);
+    }
+    newly_pinned
 }
 
 /// Deferred destructor wrapper sent to [`crate::remap::retire`].
@@ -269,7 +306,7 @@ pub(super) fn binary_store_active() -> bool {
         1 => false,
         2 => true,
         _ => {
-            let Some(queue) = crate::record::shared() else {
+            let Some(queue) = crate::record::shared_if_open() else {
                 return false;
             };
             let on = victory_vulkan::pipeline_binary::active(queue.device());
@@ -330,6 +367,7 @@ fn sweep_cold(now_frame: u64, observed_next: u64, max_idle: u64) {
             total_graphics = EVICTED_GRAPHICS.load(Relaxed),
             total_never_bound = EVICTED_NEVER_BOUND.load(Relaxed),
             reloaded = RELOADED.load(Relaxed),
+            pinned = PINNED.load(Relaxed),
             "cold-evicted binary-store-backed pipelines to deferred retire queue"
         );
     }
@@ -340,13 +378,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn evict_frames_defaults_to_300_and_zero_disables() {
-        assert_eq!(DEFAULT_EVICT_FRAMES, 300);
+    fn evict_frames_defaults_to_600_and_zero_disables() {
+        assert_eq!(DEFAULT_EVICT_FRAMES, 600);
+        assert_eq!(DEFAULT_STEADY_IDLE_MS, 30_000);
         assert_eq!(evict_frames_from(None), DEFAULT_EVICT_FRAMES);
         assert_eq!(evict_frames_from(Some("")), DEFAULT_EVICT_FRAMES);
         assert_eq!(evict_frames_from(Some("bogus")), DEFAULT_EVICT_FRAMES);
         assert_eq!(evict_frames_from(Some("0")), 0);
-        assert_eq!(evict_frames_from(Some(" 600 ")), 600);
+        assert_eq!(evict_frames_from(Some(" 300 ")), 300);
     }
 
     #[test]
@@ -359,26 +398,60 @@ mod tests {
     }
 
     #[test]
-    fn policy_keeps_boot_guard_and_tightens_in_steady_state() {
-        let boot = Policy::build(1000, 300, 25_000, false, 40_000, 15_000);
+    fn policy_distinguishes_boot_never_bound_and_ever_bound_thresholds() {
+        let boot = Policy::build(1000, 600, 25_000, false, 40_000, 30_000);
         assert_eq!(boot.min_idle_ms, MIN_IDLE_MS);
         assert_eq!(boot.never_bound_ms, MIN_IDLE_MS);
         assert!(!boot.is_cold_for(100, 5_000, false), "boot splash never evicts primed pipelines");
 
-        let steady = Policy::build(1000, 300, 60_000, true, 40_000, 15_000);
-        assert_eq!(steady.min_idle_ms, 15_000);
+        let steady = Policy::build(2000, 600, 100_000, true, 40_000, 30_000);
+        assert_eq!(steady.min_idle_ms, 30_000);
         assert_eq!(steady.never_bound_frames, 150);
         assert_eq!(steady.never_bound_ms, 10_000);
         // Idle 180 frames / 12 s: bound stays warm, never-bound is evicted.
-        assert!(!steady.is_cold_for(820, 48_000, true));
-        assert!(steady.is_cold_for(820, 48_000, false));
-        // Idle 300 frames / 15 s: bound is evicted too.
-        assert!(steady.is_cold_for(700, 45_000, true));
+        assert!(!steady.is_cold_for(1820, 88_000, true));
+        assert!(steady.is_cold_for(1820, 88_000, false));
+        // Idle 350 frames / 20 s: still warm for ever-bound (w242 thrashed at 300/15s).
+        assert!(!steady.is_cold_for(1650, 80_000, true));
+        // Idle 600 frames / 30 s: ever-bound is eligible for eviction.
+        assert!(steady.is_cold_for(1400, 70_000, true));
 
         // After steady_after_ms even if in_world flag is false.
-        let uptime = Policy::build(1000, 300, 40_001, false, 40_000, 15_000);
-        assert_eq!(uptime.min_idle_ms, 15_000);
+        let uptime = Policy::build(2000, 600, 40_001, false, 40_000, 30_000);
+        assert_eq!(uptime.min_idle_ms, 30_000);
         assert_eq!(uptime.never_bound_ms, 10_000);
+    }
+
+    #[test]
+    fn reload_backoff_doubles_thresholds_and_pins_after_max_reloads() {
+        let policy = Policy::build(5000, 600, 300_000, true, 40_000, 30_000);
+        // reload_count = 0 -> 600f / 30s
+        assert!(policy.is_cold_with_backoff(4400, 270_000, true, 0));
+        // reload_count = 1 -> 1200f / 60s (NOT re-evicted at base 600f / 30s)
+        assert!(!policy.is_cold_with_backoff(4400, 270_000, true, 1));
+        assert!(!policy.is_cold_with_backoff(3801, 240_000, true, 1));
+        assert!(!policy.is_cold_with_backoff(3800, 240_001, true, 1));
+        assert!(policy.is_cold_with_backoff(3800, 240_000, true, 1));
+        // reload_count = 2 -> 2400f / 120s
+        assert!(!policy.is_cold_with_backoff(3800, 240_000, true, 2));
+        assert!(policy.is_cold_with_backoff(2600, 180_000, true, 2));
+        // reload_count >= 3 -> pinned forever
+        assert!(!policy.is_cold_with_backoff(0, 0, true, MAX_RELOADS_BEFORE_PIN));
+        assert!(!policy.is_cold_with_backoff(0, 0, false, MAX_RELOADS_BEFORE_PIN));
+    }
+
+    #[test]
+    fn note_slot_reloaded_increments_and_pins_once() {
+        let _serial = crate::test_serial::lock();
+        let count = std::sync::atomic::AtomicU8::new(0);
+        assert!(!note_slot_reloaded(&count));
+        assert_eq!(count.load(Relaxed), 1);
+        assert!(!note_slot_reloaded(&count));
+        assert_eq!(count.load(Relaxed), 2);
+        assert!(note_slot_reloaded(&count), "3rd reload pins the slot");
+        assert_eq!(count.load(Relaxed), 3);
+        assert!(!note_slot_reloaded(&count), "already pinned, counted only once");
+        assert_eq!(count.load(Relaxed), 4);
     }
 
     #[test]
@@ -391,5 +464,6 @@ mod tests {
         assert!(names.contains(&"pipeline.cold_evicted_never_bound"));
         assert!(names.contains(&"pipeline.parts_evicted"));
         assert!(names.contains(&"pipeline.cold_reloaded"));
+        assert!(names.contains(&"pipeline.cold_evict_pinned"));
     }
 }

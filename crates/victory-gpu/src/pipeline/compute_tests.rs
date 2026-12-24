@@ -104,3 +104,12 @@ fn translation_and_creation_have_one_call_site() {
     assert_eq!(code.matches("Pipeline::compute(").count(), 1);
     assert_eq!(code.matches("build_inputs(").count(), 2, "definition and `make`");
 }
+
+#[test]
+fn compute_store_backed_tracks_store_hits_and_excludes_heap_form() {
+    assert!(compute_store_backed(false, true, true, true));
+    assert!(!compute_store_backed(true, true, true, true));
+    assert!(!compute_store_backed(false, false, true, true));
+    assert!(!compute_store_backed(false, true, false, true));
+    assert!(!compute_store_backed(false, true, true, false));
+}

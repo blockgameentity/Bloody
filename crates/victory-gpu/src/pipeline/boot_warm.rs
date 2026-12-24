@@ -211,13 +211,27 @@ fn prime_compute() -> bool {
 }
 
 /// Default cap on compute pipelines eagerly primed at boot (`VICTORY_PRIME_COMPUTE_MAX`;
-/// `0` = uncapped, restoring old behaviour; `VICTORY_PRIME_COMPUTE=0` disables priming).
-const DEFAULT_PRIME_COMPUTE_MAX: usize = 256;
+/// `0` = uncapped; `256` restores Wave 20-D; `VICTORY_PRIME_COMPUTE=0` disables priming).
+///
+/// `w242` showed that capping at `256` against `706` hot candidates caused compute waits to
+/// jump from `40` (`w241`, uncapped) to `407` (`325` during boot before cold eviction even
+/// ran) while saving only 6 live compute pipelines (`650 -> 644`). Unused primed computes
+/// are evicted automatically by `cold_evict`'s never-bound policy (`150` frames / `10 s`).
+const DEFAULT_PRIME_COMPUTE_MAX: usize = 1024;
 
 fn prime_compute_max_from(raw: Option<&str>) -> usize {
     match raw.map(str::trim) {
         None | Some("") => DEFAULT_PRIME_COMPUTE_MAX,
         Some(v) => v.parse::<usize>().unwrap_or(DEFAULT_PRIME_COMPUTE_MAX),
+    }
+}
+
+#[inline]
+fn prime_compute_limit(candidates: usize, max_prime: usize) -> usize {
+    if max_prime == 0 {
+        candidates
+    } else {
+        max_prime.min(candidates)
     }
 }
 
@@ -244,7 +258,7 @@ fn prime_rank(
 
 /// Queues the Vulkan pipeline of the hottest compute programs among `jobs`
 /// (`compute::prime`), ranked by `waited-pipelines.txt` then `hot-shaders.txt`
-/// order and bounded by `VICTORY_PRIME_COMPUTE_MAX` (default 256; `0` = uncapped)
+/// order and bounded by `VICTORY_PRIME_COMPUTE_MAX` (default 1024; `0` = uncapped)
 /// so unused compute pipelines do not fill driver host memory at boot.
 fn prime_hot_compute(
     jobs: &[victory_shaders::sources::Source<'_>],
@@ -281,7 +295,7 @@ fn prime_hot_compute(
     }
     candidates.sort_unstable_by_key(|&(rank, idx)| (rank, idx));
     let total_candidates = candidates.len();
-    let limit = if max_prime == 0 { total_candidates } else { max_prime.min(total_candidates) };
+    let limit = prime_compute_limit(total_candidates, max_prime);
     let mut primed = 0usize;
     for &(_, idx) in candidates.iter().take(limit) {
         if let Some(bytes) = jobs[idx].bytes()
@@ -467,11 +481,16 @@ mod tests {
 
     #[test]
     fn prime_compute_cap_and_rank_order() {
+        assert_eq!(DEFAULT_PRIME_COMPUTE_MAX, 1024);
         assert_eq!(prime_compute_max_from(None), DEFAULT_PRIME_COMPUTE_MAX);
         assert_eq!(prime_compute_max_from(Some("")), DEFAULT_PRIME_COMPUTE_MAX);
         assert_eq!(prime_compute_max_from(Some("bogus")), DEFAULT_PRIME_COMPUTE_MAX);
         assert_eq!(prime_compute_max_from(Some("0")), 0);
         assert_eq!(prime_compute_max_from(Some(" 512 ")), 512);
+        assert_eq!(prime_compute_limit(706, 1024), 706);
+        assert_eq!(prime_compute_limit(1500, 1024), 1024);
+        assert_eq!(prime_compute_limit(1500, 0), 1500);
+        assert_eq!(prime_compute_limit(706, 256), 256);
 
         let mut waited = std::collections::HashMap::new();
         waited.insert("w1".to_owned(), 1);

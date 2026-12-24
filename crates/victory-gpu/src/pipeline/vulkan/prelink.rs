@@ -20,6 +20,16 @@ pub(super) struct Ready {
     created_ms: u64,
 }
 
+#[inline]
+fn is_ready_cold(
+    store_backed: bool,
+    created_frame: u64,
+    created_ms: u64,
+    policy: crate::pipeline::cold_evict::Policy,
+) -> bool {
+    store_backed && policy.is_cold_for(created_frame, created_ms, false)
+}
+
 /// Removes a cold never-bound prelinked pipeline from `slot.ready` so driver
 /// host memory is reclaimed even if the title never binds the pipeline.
 pub(super) fn take_if_cold(
@@ -28,9 +38,7 @@ pub(super) fn take_if_cold(
 ) -> Option<Arc<Pipeline>> {
     let mut ready = slot.ready.try_lock()?;
     let entry = ready.as_deref()?;
-    if !entry.store_backed
-        || !policy.is_cold_for(entry.created_frame, entry.created_ms, false)
-    {
+    if !is_ready_cold(entry.store_backed, entry.created_frame, entry.created_ms, policy) {
         return None;
     }
     let taken = ready.take()?;
@@ -90,9 +98,12 @@ pub(in crate::pipeline) fn prefetch(
     elements: &[(u32, u32, u32)],
     dual: bool,
 ) -> bool {
-    let Some(queue) = crate::record::shared() else {
+    let Some(queue) = crate::record::shared_if_open() else {
         return false;
     };
+    // Ensure any driver background thread cloned inside Vulkan pipeline/binary calls
+    // does not inherit `store-pf-*` or `store-prefetch`.
+    let _name = crate::pipeline::thread_name::ScopedThreadName::enter(c"vk-drv-pf");
     let device = queue.device();
     if !linked::enabled() {
         return false;
@@ -228,5 +239,15 @@ mod tests {
         assert!(consume(&slot, 4, &[]).is_none());
         assert!(slot.is_empty());
         assert!(!slot.begin());
+    }
+
+    #[test]
+    fn ready_eviction_requires_store_backed_and_never_bound_policy() {
+        let policy = crate::pipeline::cold_evict::Policy::build(1000, 600, 60_000, true, 40_000, 30_000);
+        // Never-bound uses 150 frames / 10_000 ms in steady state.
+        assert!(!is_ready_cold(false, 800, 40_000, policy), "non-store-backed is never evicted");
+        assert!(!is_ready_cold(true, 900, 40_000, policy), "too few frames");
+        assert!(!is_ready_cold(true, 800, 55_000, policy), "too little wall time");
+        assert!(is_ready_cold(true, 800, 40_000, policy), "store-backed never-bound evicts aggressively");
     }
 }

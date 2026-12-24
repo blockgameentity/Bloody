@@ -480,7 +480,7 @@ fn make(
         let ask = || Pipeline::compute_cached(device, layout, &module, cache);
         let hit = super::giant_probe::try_cached(ask, &hash.to_string(), spirv_bytes);
         if let Some(pipeline) = hit {
-            let store_backed = victory_vulkan::pipeline_binary::active(device);
+            let store_backed = compute_store_backed(false, true, victory_vulkan::pipeline_binary::active(device), true);
             super::compute_fold::attach(device, layout, cache, &hash.to_string(), &spirv, &pipeline);
             victory_core::arena::trim_soon();
             return made(device, shader, &spirv, pipeline, began, true, store_backed);
@@ -514,10 +514,12 @@ fn make(
     } else {
         Pipeline::compute(device, layout, &module, cache)
     };
-    let store_backed = !heap_form
-        && result.is_ok()
-        && victory_vulkan::pipeline_binary::active(device)
-        && victory_vulkan::pipeline_binary::last_create_was_store_hit();
+    let store_backed = compute_store_backed(
+        heap_form,
+        result.is_ok(),
+        victory_vulkan::pipeline_binary::active(device),
+        victory_vulkan::pipeline_binary::last_create_was_store_hit(),
+    );
     let compile_ms = compiling.elapsed().as_secs_f64() * 1e3;
     drop(_flight);
     drop(_big_guard);
@@ -619,6 +621,11 @@ pub(super) fn dump_refused(shaders: &[Arc<Shader>]) {
         let path = dir.join(format!("{}-{}.dxbc", shader.stage, shader.hash()));
         let _ = std::fs::write(path, shader.container());
     }
+}
+
+#[inline]
+fn compute_store_backed(heap_form: bool, ok: bool, binary_active: bool, store_hit: bool) -> bool {
+    !heap_form && ok && binary_active && store_hit
 }
 
 #[cfg(test)]

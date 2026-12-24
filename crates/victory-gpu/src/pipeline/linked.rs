@@ -601,8 +601,12 @@ fn link_parts(
         .chain(&parts[frag_idx].stages)
         .cloned()
         .collect();
-    let store_backed = (parts[pre_idx].store_backed && parts[frag_idx].store_backed)
-        || (evict::keep() == 0 && super::cold_evict::binary_store_active());
+    let store_backed = linked_store_backed(
+        parts[pre_idx].store_backed,
+        parts[frag_idx].store_backed,
+        evict::keep(),
+        super::cold_evict::binary_store_active(),
+    );
     Some((
         pipeline,
         Linked {
@@ -612,6 +616,11 @@ fn link_parts(
             store_backed,
         },
     ))
+}
+
+#[inline]
+fn linked_store_backed(pre: bool, frag: bool, keep: usize, binary_active: bool) -> bool {
+    (pre && frag) || (keep == 0 && binary_active)
 }
 
 /// Whether a fast-linked pipeline is linked again with link-time optimisation
@@ -709,5 +718,19 @@ mod tests {
         assert!(!drop_part_from_with(1, &map, "refused", |r| retired.push(r)));
         assert!(retired.is_empty());
         assert!(map.lock().contains_key("refused"));
+    }
+
+    #[test]
+    fn linked_store_backed_requires_parts_or_pinned_binary_store() {
+        assert!(linked_store_backed(true, true, 128, false));
+        assert!(linked_store_backed(true, true, 0, false));
+        assert!(!linked_store_backed(true, false, 128, true));
+        assert!(!linked_store_backed(false, true, 128, true));
+        assert!(!linked_store_backed(false, false, 0, false));
+        // When GPL parts are kept (default keep == 0) and binary store is active,
+        // the linked pipeline is fast-relinkable from live parts / store.
+        assert!(linked_store_backed(true, false, 0, true));
+        assert!(linked_store_backed(false, true, 0, true));
+        assert!(linked_store_backed(false, false, 0, true));
     }
 }

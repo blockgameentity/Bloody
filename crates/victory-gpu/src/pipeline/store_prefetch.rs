@@ -344,38 +344,7 @@ fn max_entries_from(raw: Option<&str>) -> usize {
     }
 }
 
-/// Temporarily renames the calling thread on Linux so any driver worker thread
-/// spawned via `clone()` without calling `pthread_setname_np` gets a distinct name.
-struct ScopedThreadName {
-    #[cfg(target_os = "linux")]
-    restore: &'static std::ffi::CStr,
-}
-
-impl ScopedThreadName {
-    fn enter(temp: &std::ffi::CStr, restore: &'static std::ffi::CStr) -> Self {
-        #[cfg(target_os = "linux")]
-        // SAFETY: `temp` is a valid NUL-terminated C string <= 15 bytes.
-        unsafe {
-            libc::pthread_setname_np(libc::pthread_self(), temp.as_ptr());
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (temp, restore);
-        Self {
-            #[cfg(target_os = "linux")]
-            restore,
-        }
-    }
-}
-
-impl Drop for ScopedThreadName {
-    fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
-        // SAFETY: `self.restore` is a valid NUL-terminated C string <= 15 bytes.
-        unsafe {
-            libc::pthread_setname_np(libc::pthread_self(), self.restore.as_ptr());
-        }
-    }
-}
+use super::thread_name::ScopedThreadName;
 
 /// Starts the prefetch thread once, for the title's shader `archive`.
 pub(super) fn start(archive: PathBuf) {
@@ -405,7 +374,7 @@ fn run(archive: &std::path::Path) {
         if !allow_world && super::bg_world::world_now() {
             return;
         }
-        if let Some(q) = crate::record::shared()
+        if let Some(q) = crate::record::shared_if_open()
             && victory_shader::emit::host_max_wave() != 0
             && victory_shader::float_mode::float_controls_stated()
         {
@@ -419,9 +388,9 @@ fn run(archive: &std::path::Path) {
     let device = queue.device();
     let binary_active = {
         // Any Vulkan driver worker cloned inside `pipeline_binary::active` ->
-        // `get_physical_device_properties2` will show as `store-pf-drv` in perf/mmap_census
-        // instead of masquerading as `store-prefetch`.
-        let _name = ScopedThreadName::enter(c"store-pf-drv", c"store-prefetch");
+        // `get_physical_device_properties2` / `Shared::open` will show as `vk-drv-pf`
+        // in perf/mmap_census instead of masquerading as `store-prefetch`.
+        let _name = ScopedThreadName::enter(c"vk-drv-pf");
         victory_vulkan::pipeline_binary::active(device)
     };
     if !binary_active {
@@ -725,7 +694,10 @@ fn prefetch_one(entry: &Entry, containers: &FxHashMap<u64, ContainerBytes>) -> O
             }
         }
     }
-    let hit = super::vulkan::prefetch(&all, color, *depth, *topology, elements, *dual);
+    let hit = {
+        let _name = ScopedThreadName::enter(c"vk-drv-pf");
+        super::vulkan::prefetch(&all, color, *depth, *topology, elements, *dual)
+    };
     if hit {
         IMPORTED.fetch_add(1, Relaxed);
     } else {
