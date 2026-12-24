@@ -194,12 +194,12 @@ fn a_table_put_twice_keeps_one_way() {
     let _serial = crate::test_serial::lock();
     clear();
     let t = 0x7c00_0000_0040;
-    let before = EVICTED.load(Relaxed);
+    let before = EVICTED.get();
     for ver in 1..=5u64 {
         let (e, fg) = entry_of(t, ver, 2);
         put_with_fill(t, e, fg);
     }
-    assert_eq!(EVICTED.load(Relaxed), before);
+    assert_eq!(EVICTED.get(), before);
     let base = set_index(t) * WAYS;
     assert_eq!(
         slots()[base..base + WAYS]
@@ -252,10 +252,10 @@ fn map_shard_counts_follow_the_maps() {
         (2, 0),
         "an overwrite is not a second entry"
     );
-    let hits = MAP_HITS.load(Relaxed);
+    let hits = MAP_HITS.get();
     let (e, fg, home) = get_with_fill(a[0]).expect("in its shard");
     assert_eq!((e.tex.len(), fg), (INLINE_TEX + 4, 10));
-    assert_eq!(MAP_HITS.load(Relaxed), hits + 1);
+    assert_eq!(MAP_HITS.get(), hits + 1);
     assert!(
         other.iter().all(|&t| get_with_fill(t).is_none()),
         "another shard's entries do not answer"
@@ -285,14 +285,14 @@ fn a_full_map_shard_starts_over() {
     let _serial = crate::test_serial::lock();
     clear();
     let tables = same_shard(0x7900_0000_0020, 6, MAP_MOST + 2);
-    let cleared = MAP_CLEARED.load(Relaxed);
+    let cleared = MAP_CLEARED.get();
     for &t in &tables[..MAP_MOST] {
         put_with_fill(t, big(INLINE_TEX + 1), 1);
     }
     assert_eq!(SHARDS[6].len.load(Relaxed) as usize, MAP_MOST);
-    assert_eq!(MAP_CLEARED.load(Relaxed), cleared);
+    assert_eq!(MAP_CLEARED.get(), cleared);
     put_with_fill(tables[MAP_MOST], big(INLINE_TEX + 1), 1);
-    assert_eq!(MAP_CLEARED.load(Relaxed), cleared + 1);
+    assert_eq!(MAP_CLEARED.get(), cleared + 1);
     assert_eq!(SHARDS[6].len.load(Relaxed), 1);
     assert!(get_with_fill(tables[0]).is_none() && get_with_fill(tables[MAP_MOST]).is_some());
     put_with_fill(tables[MAP_MOST + 1], big(INLINE_TEX + 1), 1);
@@ -317,9 +317,9 @@ fn the_oldest_frame_is_evicted_and_refresh_makes_one_younger() {
     let (mut e, _, home) = get_with_fill(ts[1]).unwrap();
     e.frame = 50;
     refresh(ts[1], home, &e);
-    let before = EVICTED.load(Relaxed);
+    let before = EVICTED.get();
     put_at(ts[4], 60);
-    assert_eq!(EVICTED.load(Relaxed), before + 1);
+    assert_eq!(EVICTED.get(), before + 1);
     assert!(
         get_with_fill(ts[2]).is_none(),
         "frame 20 was the oldest after the refresh moved frame 10 to 50"

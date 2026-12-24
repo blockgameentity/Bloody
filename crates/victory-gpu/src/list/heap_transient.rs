@@ -34,7 +34,7 @@ static BITS: [AtomicU64; WORDS] = [const { AtomicU64::new(0) }; WORDS];
 
 static MARKED: AtomicU64 = AtomicU64::new(0);
 /// Bumped by every [`reset`]: a witness of an indexed heap slot (`stamp_witness`, keyed by the slot's address) is of one heap.
-static EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static EPOCH: crate::padded::Padded<std::sync::atomic::AtomicU32> = crate::padded::Padded(std::sync::atomic::AtomicU32::new(0));
 static JOBS_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]

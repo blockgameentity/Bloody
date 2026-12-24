@@ -26,7 +26,15 @@ struct PaddedGen(AtomicU64);
 /// adjacent descriptor heap pages never bounce each other's cache lines.
 static PAGE_GEN: [PaddedGen; PAGE_BUCKETS] = [const { PaddedGen(AtomicU64::new(0)) }; PAGE_BUCKETS];
 static CHUNK_GEN: [AtomicU64; CHUNK_BUCKETS] = [const { AtomicU64::new(0) }; CHUNK_BUCKETS];
-static ALL_GEN: AtomicU64 = AtomicU64::new(1);
+impl std::ops::Deref for PaddedGen {
+    type Target = AtomicU64;
+    #[inline]
+    fn deref(&self) -> &AtomicU64 {
+        &self.0
+    }
+}
+
+static ALL_GEN: PaddedGen = PaddedGen(AtomicU64::new(1));
 
 #[inline]
 fn fine() -> bool {

@@ -199,6 +199,34 @@ mod tests {
             t[64..68].copy_from_slice(&(i.wrapping_mul(3) ^ 0x55aa_1234).to_le_bytes());
             assert!(quad_seen.insert(f(&t)), "{name}: 4-slot collision at {i}");
         }
+
+        // 9. 256-slot (8192B) zero-tail table sensitivity across early and late slots
+        let big = make_table(256, 0x1319_8a2e_0370_7344);
+        let bh0 = f(&big);
+        let mut big2 = big.clone();
+        big2[320 + 4] ^= 3;
+        big2[320 + 8] ^= 1;
+        assert_ne!(bh0, f(&big2), "{name}: 256-slot slot-10 mutation collided!");
+        let all_zero = vec![0u8; 256 * 32];
+        let zero_h = f(&all_zero);
+        let mut zero_tail_seen = HashSet::new();
+        zero_tail_seen.insert(zero_h);
+        for slot in [0usize, 1, 2, 3, 10, 63, 128, 255] {
+            let mut t = all_zero.clone();
+            let o = slot * 32;
+            t[o..o + 32].copy_from_slice(&[
+                118, 86, 73, 69, 0, 112, 2, 0, 0, 100, 128, 64, 0, 1, 0, 0,
+                0, 112, 2, 0, 0, 200, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0,
+            ]);
+            assert!(zero_tail_seen.insert(f(&t)), "{name}: 256-slot zero-tail collision at slot {slot} (cbv)");
+            let mut t2 = all_zero.clone();
+            t2[o..o + 32].copy_from_slice(&[
+                118, 86, 73, 69, 3, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0,
+                0, 112, 2, 0, 0, 200, 0, 0, 16, 0, 0, 0, 101, 94, 191, 238,
+            ]);
+            assert!(zero_tail_seen.insert(f(&t2)), "{name}: 256-slot zero-tail collision at slot {slot} (placed)");
+        }
+        println!("{name}: 256-slot zero-tail check OK ({} distinct)", zero_tail_seen.len());
     }
 
     #[test]

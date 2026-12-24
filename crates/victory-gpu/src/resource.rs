@@ -1111,7 +1111,7 @@ static MIRRORS: std::sync::LazyLock<parking_lot::RwLock<rangemap::RangeMap<u64, 
 
 /// One step on write acquire (odd: write in flight) and one step on release (even: settled).
 /// Callers validating lock-free snapshots check `(gen & 1) == 0` and equality across reads.
-static MIRRORS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MIRRORS_GEN: crate::padded::Padded<std::sync::atomic::AtomicU64> = crate::padded::Padded(std::sync::atomic::AtomicU64::new(0));
 
 /// The guard and the title range its holder changes.
 struct MirrorsWriteGuard(parking_lot::RwLockWriteGuard<'static, rangemap::RangeMap<u64, (u64, u64)>>, (u64, u64));
