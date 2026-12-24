@@ -38,19 +38,37 @@ fn enabled() -> bool {
     }
 }
 
-const FAST_SLOTS: usize = 128;
+const FAST_SLOTS: usize = 1024;
+const FAST_SHIFT: u32 = 64 - 10;
 
 thread_local! {
     static DONE: RefCell<FxHashSet<(u64, u64)>> = RefCell::new(FxHashSet::default());
-    /// Direct-mapped cache of `(start, len, tiles_gen)` confirmed in `DONE` with `!owns(start, len)`
-    /// across an even (quiescent) `tiles_gen`. `start == 0` is the empty sentinel.
-    static FAST_MISS: [Cell<(u64, u64, u64)>; FAST_SLOTS] = const { [const { Cell::new((0, 0, 0)) }; FAST_SLOTS] };
+    /// Heap-boxed direct-mapped cache (8 bytes in `PT_TLS`, vs 3 KiB inline previously) of
+    /// `(start, len, tiles_gen)` confirmed in `DONE` with `!owns(start, len)` across an even
+    /// (quiescent) `tiles_gen`. `start == 0` is the empty sentinel.
+    static FAST_MISS: RefCell<Option<Box<[(u64, u64, u64); FAST_SLOTS]>>> = const { RefCell::new(None) };
 }
 
 #[inline]
 fn fast_slot(start: u64, len: u64) -> usize {
     let h = start.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ len.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    (h >> 57) as usize
+    (h >> FAST_SHIFT) as usize
+}
+
+#[inline]
+fn fast_get(slot: usize) -> (u64, u64, u64) {
+    FAST_MISS.with(|c| {
+        c.borrow().as_deref().map_or((0, 0, 0), |a| a[slot])
+    })
+}
+
+#[inline]
+fn fast_set(slot: usize, entry: (u64, u64, u64)) {
+    FAST_MISS.with(|c| {
+        let mut guard = c.borrow_mut();
+        let a = guard.get_or_insert_with(|| Box::new([(0, 0, 0); FAST_SLOTS]));
+        a[slot] = entry;
+    });
 }
 
 /// Most ranges a thread remembers (a frame names a few thousand argument slots).
@@ -66,9 +84,56 @@ pub(crate) fn note(address: u64, bytes: u64, counter: Option<u64>) {
         return;
     }
     let active = crate::phys::vram_tiles::written::tracking() && crate::phys::vram_tiles::written::args::active();
-    memoised_gen(address, bytes, active, both, crate::phys::vram_tiles::owns, crate::phys::vram_tiles::generation);
-    if let Some(c) = counter {
-        memoised_gen(c, 4, active, both, crate::phys::vram_tiles::owns, crate::phys::vram_tiles::generation);
+    if !active {
+        both(address, bytes);
+        if let Some(c) = counter {
+            both(c, 4);
+        }
+        return;
+    }
+    let gen_before = crate::phys::vram_tiles::generation();
+    let (addr_hit, ctr_hit) = if gen_before & 1 == 0 && address != 0 {
+        let s_addr = fast_slot(address, bytes);
+        FAST_MISS.with(|c| {
+            let guard = c.borrow();
+            let Some(a) = guard.as_deref() else {
+                return (false, false);
+            };
+            let ah = a[s_addr] == (address, bytes, gen_before);
+            let ch = match counter {
+                Some(ctr) if ctr != 0 => a[fast_slot(ctr, 4)] == (ctr, 4, gen_before),
+                Some(_) => false,
+                None => true,
+            };
+            (ah, ch)
+        })
+    } else {
+        (false, counter.is_none())
+    };
+    if addr_hit && ctr_hit {
+        return;
+    }
+    if !addr_hit {
+        memoised_gen_with(
+            address,
+            bytes,
+            true,
+            gen_before,
+            both,
+            crate::phys::vram_tiles::owns,
+            crate::phys::vram_tiles::generation,
+        );
+    }
+    if !ctr_hit && let Some(c) = counter {
+        memoised_gen_with(
+            c,
+            4,
+            true,
+            gen_before,
+            both,
+            crate::phys::vram_tiles::owns,
+            crate::phys::vram_tiles::generation,
+        );
     }
 }
 
@@ -83,8 +148,8 @@ pub(crate) fn memoised(start: u64, len: u64, active: bool, full: impl FnOnce(u64
     memoised_gen(start, len, active, full, owns, || 1);
 }
 
-/// The memo with a generation-keyed 128-entry TLS fast path: skips both `DONE` and `owns()` while
-/// `tiles_gen` is even and unchanged.
+/// The memo with a generation-keyed 1024-entry heap-boxed TLS fast path: skips both `DONE` and
+/// `owns()` while `tiles_gen` is even and unchanged.
 pub(crate) fn memoised_gen(
     start: u64,
     len: u64,
@@ -95,18 +160,31 @@ pub(crate) fn memoised_gen(
 ) {
     if active && start != 0 {
         let gen_before = tiles_gen();
-        if gen_before & 1 == 0 {
-            let slot = fast_slot(start, len);
-            if FAST_MISS.with(|c| c[slot].get()) == (start, len, gen_before) {
-                return;
-            }
+        if gen_before & 1 == 0 && fast_get(fast_slot(start, len)) == (start, len, gen_before) {
+            return;
         }
+        memoised_gen_with(start, len, active, gen_before, full, owns, tiles_gen);
+        return;
+    }
+    memoised_gen_with(start, len, active, 1, full, owns, tiles_gen);
+}
+
+#[inline]
+fn memoised_gen_with(
+    start: u64,
+    len: u64,
+    active: bool,
+    gen_before: u64,
+    full: impl FnOnce(u64, u64),
+    owns: impl Fn(u64, u64) -> bool,
+    tiles_gen: impl Fn() -> u64,
+) {
+    if active && start != 0 {
         if DONE.with(|d| d.borrow().contains(&(start, len))) {
             let g_owns = if gen_before & 1 == 0 { gen_before } else { tiles_gen() };
             if !owns(start, len) {
                 if g_owns & 1 == 0 && tiles_gen() == g_owns {
-                    let slot = fast_slot(start, len);
-                    FAST_MISS.with(|c| c[slot].set((start, len, g_owns)));
+                    fast_set(fast_slot(start, len), (start, len, g_owns));
                 }
                 return;
             }
@@ -122,8 +200,7 @@ pub(crate) fn memoised_gen(
                 d.insert((start, len));
             });
             if g_after & 1 == 0 && tiles_gen() == g_after {
-                let slot = fast_slot(start, len);
-                FAST_MISS.with(|c| c[slot].set((start, len, g_after)));
+                fast_set(fast_slot(start, len), (start, len, g_after));
             }
         }
         return;
@@ -147,8 +224,8 @@ pub(crate) fn memoised_gen(
 pub(crate) fn forget_here() {
     DONE.with(|d| d.borrow_mut().clear());
     FAST_MISS.with(|c| {
-        for slot in c {
-            slot.set((0, 0, 0));
+        if let Some(a) = c.borrow_mut().as_deref_mut() {
+            a.fill((0, 0, 0));
         }
     });
 }

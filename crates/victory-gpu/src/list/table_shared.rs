@@ -488,8 +488,9 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
         register_counters();
         REGISTERED.store(true, Ordering::Relaxed);
     }
-    let hooked = super::table_fill::fill_gen_at(table).is_some();
-    if hooked && super::table_shared_blood::try_hit(table, frame) || wide::try_hit(table, frame) {
+    let fg = super::table_fill::fill_gen_at(table);
+    let hooked = fg.is_some();
+    if fg.is_some_and(|fg| super::table_shared_blood::try_hit_with_fill(table, fg, frame)) || wide::try_hit(table, frame) {
         HITS.add(1);
         if hooked {
             FILL_HITS.add(1);

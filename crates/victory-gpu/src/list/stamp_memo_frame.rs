@@ -63,3 +63,46 @@ pub(super) fn adopt(m: &Memo, now: u64) -> Option<Memo> {
     }
     Some(theirs)
 }
+
+/// Returns `true` when another thread's stamp for this frame matches every stamped field of a
+/// Blood memo slot, allowing inline frame renewal without decoding or replacing the slot.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn matches_shared_raw(
+    words: [u32; 2],
+    now: u64,
+    frees: u32,
+    keys: [usize; 2],
+    epochs: [u32; 2],
+    has_target: bool,
+    target: u64,
+    dev: u64,
+    gens: u64,
+    size: u32,
+    word6: u32,
+    volatile: bool,
+    tex: u32,
+    owner_note: u64,
+    full: u32,
+) -> bool {
+    if !enabled() || !shared::enabled() {
+        return false;
+    }
+    let Some(theirs) = shared::get(words) else {
+        return false;
+    };
+    theirs.frame == now
+        && theirs.frees == frees
+        && theirs.keys == keys
+        && theirs.epochs == epochs
+        && theirs.has_target == has_target
+        && theirs.target == target
+        && theirs.dev == dev
+        && (theirs.gens == u64::MAX || theirs.gens == gens)
+        && theirs.size == size
+        && theirs.word6 == word6
+        && theirs.volatile == volatile
+        && theirs.tex == tex
+        && theirs.owner_note == owner_note
+        && theirs.full == full
+}

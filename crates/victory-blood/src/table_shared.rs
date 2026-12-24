@@ -119,6 +119,16 @@ impl BloodTableShared {
     }
 
     #[inline]
+    pub fn occupied(&self) -> usize {
+        self.occupied
+    }
+
+    #[inline]
+    pub fn would_clear_on_put(&self) -> bool {
+        self.occupied >= self.limit
+    }
+
+    #[inline]
     pub fn clear(&mut self) {
         self.ctrl.fill(CTRL_EMPTY);
         self.occupied = 0;

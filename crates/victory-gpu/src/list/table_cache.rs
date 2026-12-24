@@ -414,7 +414,13 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
                     }
                 }
             }
-            super::stamp_memo::blood::note_batch_hits(stats.hits, stats.kind0_hits, stats.tile_revalidated);
+            super::stamp_memo::blood::note_batch_hits(
+                stats.hits,
+                stats.kind0_hits,
+                stats.tile_revalidated,
+                stats.frame_refreshed,
+                stats.frame_shared,
+            );
             if stats.zeros != 0 {
                 UNTAGGED_ZERO.fetch_add(stats.zeros, Ordering::Relaxed);
             }

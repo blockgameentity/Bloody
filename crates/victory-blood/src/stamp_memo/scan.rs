@@ -151,7 +151,10 @@ impl BloodStampMemo {
                 zeros: stats[4],
                 stopped_foreign: stats[5] != 0,
                 tex_count: 0,
+                renew_count: 0,
                 tile_revalidated: 0,
+                frame_refreshed: 0,
+                frame_shared: 0,
             })
         } else {
             None
@@ -187,7 +190,7 @@ impl BloodStampMemo {
         out_tex_cap: usize,
     ) -> Option<ScanStats> {
         unsafe {
-            self.scan_batch_record_reval_raw(
+            self.scan_batch_record_inner::<false, false, false, _, _>(
                 frees_ptr,
                 key_epochs_ptr,
                 dirty_bits_ptr,
@@ -203,13 +206,15 @@ impl BloodStampMemo {
                 out_tex_cap,
                 std::ptr::null_mut(),
                 0,
-                None,
+                |_, _, _| false,
+                |_, _, _| FrameRenewal::None,
             )
         }
     }
 
     /// Updates `cold[slot].tile_gen` for a slot index returned in `out_renew_ptr` by
-    /// [`Self::scan_batch_record_reval_raw`], strictly after the caller verified no race occurred.
+    /// [`Self::scan_batch_record_reval_raw`] or [`Self::scan_batch_record_fast_raw`],
+    /// strictly after the caller verified no race occurred.
     #[inline]
     pub fn set_cold_tile_gen(&mut self, slot: usize, tile_gen: u64) {
         if let Some(c) = self.cold.get_mut(slot) {
@@ -217,14 +222,24 @@ impl BloodStampMemo {
         }
     }
 
+    /// Updates `hot[slot].frame` for a slot index returned in `out_renew_ptr` by
+    /// [`Self::scan_batch_record_fast_raw`], strictly after the caller verified no race occurred.
+    #[inline]
+    pub fn set_hot_frame(&mut self, slot: usize, frame: u64) {
+        if let Some(h) = self.hot.get_mut(slot) {
+            h.frame = frame;
+        }
+    }
+
+    /// Borrows `(hot, cold)` for `slot` directly (no key hash lookup).
+    #[inline]
+    pub fn get_hot_cold(&self, slot: usize) -> Option<(&StampHot, &StampCold)> {
+        Some((self.hot.get(slot)?, self.cold.get(slot)?))
+    }
+
     /// [`Self::scan_batch_record_raw`] with optional inline revalidation of expired tile proofs.
     ///
-    /// When `reval_tile` is `Some(f)`, any `FLAG_HAS_TILE` entry whose `tile_gen != params.tile_gen`
-    /// (with matching `tile_mirrors`, even `params.tile_gen`, full extent, and non-zero `dev`)
-    /// is checked with `f(target, size, dev)` only after all other slot checks pass. On `true`,
-    /// the slot counts as a batch hit and its Blood table index is appended to `out_renew_ptr`
-    /// so the caller can commit `cold[idx].tile_gen = params.tile_gen` once it confirms no
-    /// publish/retire raced the scan.
+    /// Keeps untagged slot indices in `out_renew_ptr[..stats.tile_revalidated]` for compatibility.
     ///
     /// # Safety
     /// Same as [`Self::scan_batch_record_raw`], plus `out_renew_ptr` (if non-null) must be valid
@@ -248,8 +263,149 @@ impl BloodStampMemo {
         out_tex_cap: usize,
         out_renew_ptr: *mut u32,
         out_renew_cap: usize,
-        mut reval_tile: Option<&mut dyn FnMut(u64, u64, u64) -> bool>,
+        reval_tile: Option<&mut dyn FnMut(u64, u64, u64) -> bool>,
     ) -> Option<ScanStats> {
+        match reval_tile {
+            Some(f) => unsafe {
+                self.scan_batch_record_inner::<true, false, false, _, _>(
+                    frees_ptr,
+                    key_epochs_ptr,
+                    dirty_bits_ptr,
+                    unindexed_bits_ptr,
+                    trans_bits_ptr,
+                    trans_bits_len,
+                    table_words_ptr,
+                    n_slots,
+                    params,
+                    out_slow_ptr,
+                    out_slow_cap,
+                    out_tex_ptr,
+                    out_tex_cap,
+                    out_renew_ptr,
+                    out_renew_cap,
+                    |t, s, d| f(t, s, d),
+                    |_, _, _| FrameRenewal::None,
+                )
+            },
+            None => unsafe {
+                self.scan_batch_record_raw(
+                    frees_ptr,
+                    key_epochs_ptr,
+                    dirty_bits_ptr,
+                    unindexed_bits_ptr,
+                    trans_bits_ptr,
+                    trans_bits_len,
+                    table_words_ptr,
+                    n_slots,
+                    params,
+                    out_slow_ptr,
+                    out_slow_cap,
+                    out_tex_ptr,
+                    out_tex_cap,
+                )
+            },
+        }
+    }
+
+    /// Monomorphized single-pass batch scanner with zero-vtable optional inline tile proof
+    /// revalidation (`reval_on`) and inline frame renewal (`frame_on`).
+    ///
+    /// Writes tagged `(slot | RENEW_*)` actions into `out_renew_ptr[..stats.renew_count]`.
+    /// Callers must commit those actions only after confirming no publish/retire raced the scan.
+    ///
+    /// # Safety
+    /// Same as [`Self::scan_batch_record_raw`], plus `out_renew_ptr` (if non-null) must be valid
+    /// for writes of at least `out_renew_cap` `u32` elements.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn scan_batch_record_fast_raw<F, G>(
+        &self,
+        frees_ptr: *const u32,
+        key_epochs_ptr: *const u32,
+        dirty_bits_ptr: *const u64,
+        unindexed_bits_ptr: *const u64,
+        trans_bits_ptr: *const u64,
+        trans_bits_len: usize,
+        table_words_ptr: *const u32,
+        n_slots: usize,
+        params: &ScanParams,
+        out_slow_ptr: *mut u32,
+        out_slow_cap: usize,
+        out_tex_ptr: *mut RecordedTex,
+        out_tex_cap: usize,
+        out_renew_ptr: *mut u32,
+        out_renew_cap: usize,
+        reval_on: bool,
+        reval_tile: F,
+        frame_on: bool,
+        renew_frame: G,
+    ) -> Option<ScanStats>
+    where
+        F: FnMut(u64, u64, u64) -> bool,
+        G: FnMut(&StampHot, &StampCold, u64) -> FrameRenewal,
+    {
+        match (reval_on, frame_on) {
+            (false, false) => unsafe {
+                self.scan_batch_record_inner::<false, false, true, _, _>(
+                    frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
+                    trans_bits_ptr, trans_bits_len, table_words_ptr, n_slots, params,
+                    out_slow_ptr, out_slow_cap, out_tex_ptr, out_tex_cap,
+                    out_renew_ptr, out_renew_cap, reval_tile, renew_frame,
+                )
+            },
+            (true, false) => unsafe {
+                self.scan_batch_record_inner::<true, false, true, _, _>(
+                    frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
+                    trans_bits_ptr, trans_bits_len, table_words_ptr, n_slots, params,
+                    out_slow_ptr, out_slow_cap, out_tex_ptr, out_tex_cap,
+                    out_renew_ptr, out_renew_cap, reval_tile, renew_frame,
+                )
+            },
+            (false, true) => unsafe {
+                self.scan_batch_record_inner::<false, true, true, _, _>(
+                    frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
+                    trans_bits_ptr, trans_bits_len, table_words_ptr, n_slots, params,
+                    out_slow_ptr, out_slow_cap, out_tex_ptr, out_tex_cap,
+                    out_renew_ptr, out_renew_cap, reval_tile, renew_frame,
+                )
+            },
+            (true, true) => unsafe {
+                self.scan_batch_record_inner::<true, true, true, _, _>(
+                    frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
+                    trans_bits_ptr, trans_bits_len, table_words_ptr, n_slots, params,
+                    out_slow_ptr, out_slow_cap, out_tex_ptr, out_tex_cap,
+                    out_renew_ptr, out_renew_cap, reval_tile, renew_frame,
+                )
+            },
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn scan_batch_record_inner<const REVAL: bool, const FRAME: bool, const TAG_RENEW: bool, F, G>(
+        &self,
+        frees_ptr: *const u32,
+        key_epochs_ptr: *const u32,
+        dirty_bits_ptr: *const u64,
+        unindexed_bits_ptr: *const u64,
+        trans_bits_ptr: *const u64,
+        trans_bits_len: usize,
+        table_words_ptr: *const u32,
+        n_slots: usize,
+        params: &ScanParams,
+        out_slow_ptr: *mut u32,
+        out_slow_cap: usize,
+        out_tex_ptr: *mut RecordedTex,
+        out_tex_cap: usize,
+        out_renew_ptr: *mut u32,
+        out_renew_cap: usize,
+        mut reval_tile: F,
+        mut renew_frame: G,
+    ) -> Option<ScanStats>
+    where
+        F: FnMut(u64, u64, u64) -> bool,
+        G: FnMut(&StampHot, &StampCold, u64) -> FrameRenewal,
+    {
         const FX_K: u64 = 0xf135_7aea_2e62_a9c5;
         const SLOT_MARK: u32 = 0x4d54_5376;
         const FREES_MASK: u32 = 0x3_ffff;
@@ -325,6 +481,8 @@ impl BloodStampMemo {
         let mut tex_count = 0usize;
         let mut renew_count = 0usize;
         let mut tile_revalidated = 0u64;
+        let mut frame_refreshed = 0u64;
+        let mut frame_shared = 0u64;
 
         let mut i = 0usize;
         while i < n_slots {
@@ -450,6 +608,7 @@ impl BloodStampMemo {
                         let fl = e.flags;
                         let mut valid = true;
                         let mut needs_tile_reval = false;
+                        let mut needs_frame_reval = false;
 
                         if is_kind0 && unsafe { *frees_ptr.add((w1 & FREES_MASK) as usize) } != e.frees {
                             valid = false;
@@ -467,7 +626,7 @@ impl BloodStampMemo {
                                 {
                                     valid = false;
                                 } else if c.tile_gen != params.tile_gen {
-                                    if reval_tile.is_some()
+                                    if REVAL
                                         && e.dev != 0
                                         && !out_renew_ptr.is_null()
                                         && renew_count < out_renew_cap
@@ -507,9 +666,13 @@ impl BloodStampMemo {
                         if valid && (fl & FLAG_HAS_KEYS) != 0 {
                             let has_k1 = (fl & FLAG_HAS_KEY1) != 0;
                             let need_tex = if recording { 1 + usize::from(has_k1) } else { 0 };
-                            if e.frame != cur_frame
-                                || (dirty_any && !dirty_filter)
+                            let frame_stale = e.frame != cur_frame;
+                            if (dirty_any && !dirty_filter)
                                 || (recording && (out_tex_ptr.is_null() || tex_count + need_tex > out_tex_cap))
+                                || (frame_stale
+                                    && (!FRAME
+                                        || out_renew_ptr.is_null()
+                                        || renew_count + usize::from(needs_tile_reval) >= out_renew_cap))
                             {
                                 valid = false;
                             } else {
@@ -537,9 +700,12 @@ impl BloodStampMemo {
                                     }
                                     emit_k1 = k1;
                                 }
-                                if valid && recording {
-                                    emit_k0 = k0;
-                                    emit_cnt = need_tex;
+                                if valid {
+                                    needs_frame_reval = FRAME && frame_stale;
+                                    if recording {
+                                        emit_k0 = k0;
+                                        emit_cnt = need_tex;
+                                    }
                                 }
                             }
                         }
@@ -563,20 +729,48 @@ impl BloodStampMemo {
                             }
                         }
 
-                        if valid && needs_tile_reval {
-                            if let Some(f) = reval_tile.as_deref_mut()
-                                && f(target, u64::from(e.size), exp_dev)
-                            {
-                                // SAFETY: `out_renew_ptr` non-null and `renew_count < out_renew_cap` checked above.
-                                unsafe { *out_renew_ptr.add(renew_count) = slot as u32 };
-                                renew_count += 1;
-                                tile_revalidated += 1;
+                        let mut tile_ok = false;
+                        if REVAL && valid && needs_tile_reval {
+                            if reval_tile(target, u64::from(e.size), exp_dev) {
+                                tile_ok = true;
                             } else {
                                 valid = false;
                             }
                         }
 
+                        let mut frame_action = FrameRenewal::None;
+                        if FRAME && valid && needs_frame_reval {
+                            let c = unsafe { &*cold_ptr.add(slot) };
+                            frame_action = renew_frame(e, c, cur_frame);
+                            if frame_action == FrameRenewal::None {
+                                valid = false;
+                            }
+                        }
+
                         if valid {
+                            if REVAL && tile_ok {
+                                let tag = if TAG_RENEW { RENEW_TILE } else { 0 };
+                                // SAFETY: `out_renew_ptr` non-null and capacity verified above.
+                                unsafe { *out_renew_ptr.add(renew_count) = (slot as u32) | tag };
+                                renew_count += 1;
+                                tile_revalidated += 1;
+                            }
+                            if FRAME && frame_action != FrameRenewal::None {
+                                let tag = match frame_action {
+                                    FrameRenewal::Refresh => {
+                                        frame_refreshed += 1;
+                                        RENEW_FRAME_REFRESH
+                                    }
+                                    FrameRenewal::Shared => {
+                                        frame_shared += 1;
+                                        RENEW_FRAME_SHARED
+                                    }
+                                    FrameRenewal::None => unreachable!(),
+                                };
+                                // SAFETY: `out_renew_ptr` non-null and capacity verified above.
+                                unsafe { *out_renew_ptr.add(renew_count) = (slot as u32) | tag };
+                                renew_count += 1;
+                            }
                             if emit_cnt != 0 {
                                 let volatile = u32::from((fl & FLAG_VOLATILE) != 0);
                                 unsafe {
@@ -629,7 +823,10 @@ impl BloodStampMemo {
             zeros,
             stopped_foreign,
             tex_count,
+            renew_count,
             tile_revalidated,
+            frame_refreshed,
+            frame_shared,
         })
     }
 }

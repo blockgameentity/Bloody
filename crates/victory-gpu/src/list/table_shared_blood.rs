@@ -100,6 +100,34 @@ fn init_admit_first(slot: &AtomicU8) -> bool {
 }
 
 #[cfg(test)]
+static TEST_GATE: AtomicU8 = AtomicU8::new(0);
+
+/// Whether the tiny Bloom/empty gate skips absent probes (default on;
+/// `VICTORY_BLOOD_TABLE_SHARED_GATE=0` probes the SwissMap every time).
+#[inline]
+fn gate_enabled() -> bool {
+    #[cfg(test)]
+    match TEST_GATE.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_gate_enabled(&ON),
+    }
+}
+
+#[cold]
+fn init_gate_enabled(slot: &AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_BLOOD_TABLE_SHARED_GATE").is_none_or(|v| v != "0");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+#[cfg(test)]
 pub(crate) fn set_test_enabled(on: Option<bool>) {
     let v = match on {
         None => 0,
@@ -109,8 +137,21 @@ pub(crate) fn set_test_enabled(on: Option<bool>) {
     TEST_MODE.store(v, Ordering::SeqCst);
 }
 
+const BLOOM_WORDS: usize = 16; // 1024-bit Bloom filter (128 bytes = 2 cache lines)
+const ABSENT_BATCH: u32 = 256;
+
+#[inline]
+fn bloom_bits(table: u64) -> (usize, u64, usize, u64) {
+    let h1 = (table >> 5).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let h2 = h1.rotate_left(29).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let b1 = (h1 >> 54) as usize; // 0..1024
+    let b2 = (h2 >> 54) as usize;
+    (b1 >> 6, 1u64 << (b1 & 63), b2 >> 6, 1u64 << (b2 & 63))
+}
+
 struct ThreadL1 {
     map: BloodTableShared,
+    bloom: [u64; BLOOM_WORDS],
     #[cfg(test)]
     clear_epoch: u64,
 }
@@ -119,9 +160,28 @@ impl ThreadL1 {
     fn new() -> Self {
         Self {
             map: BloodTableShared::with_log2(log2_cap()),
+            bloom: [0u64; BLOOM_WORDS],
             #[cfg(test)]
             clear_epoch: CLEAR_EPOCH.load(Ordering::Acquire),
         }
+    }
+
+    #[inline]
+    fn bloom_clear(&mut self) {
+        self.bloom = [0u64; BLOOM_WORDS];
+    }
+
+    #[inline]
+    fn bloom_set(&mut self, table: u64) {
+        let (w1, m1, w2, m2) = bloom_bits(table);
+        self.bloom[w1] |= m1;
+        self.bloom[w2] |= m2;
+    }
+
+    #[inline]
+    fn bloom_may_contain(&self, table: u64) -> bool {
+        let (w1, m1, w2, m2) = bloom_bits(table);
+        (self.bloom[w1] & m1) != 0 && (self.bloom[w2] & m2) != 0
     }
 
     #[inline]
@@ -131,6 +191,7 @@ impl ThreadL1 {
             let cur = CLEAR_EPOCH.load(Ordering::Acquire);
             if self.clear_epoch != cur {
                 self.map.clear();
+                self.bloom_clear();
                 self.clear_epoch = cur;
             }
         }
@@ -138,7 +199,32 @@ impl ThreadL1 {
 }
 
 thread_local! {
-    static L1: RefCell<ThreadL1> = RefCell::new(ThreadL1::new());
+    /// Heap-boxed lazily so threads with 0 admitted entries keep 8B in PT_TLS and 0B on heap.
+    static L1: RefCell<Option<Box<ThreadL1>>> = const { RefCell::new(None) };
+    static ABSENT_PENDING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn note_absent() {
+    ABSENT_PENDING.with(|p| {
+        let n = p.get() + 1;
+        if n >= ABSENT_BATCH {
+            L1_ABSENT.add(u64::from(n));
+            p.set(0);
+        } else {
+            p.set(n);
+        }
+    });
+}
+
+#[cfg(test)]
+fn flush_absent_here() {
+    ABSENT_PENDING.with(|p| {
+        let n = p.replace(0);
+        if n != 0 {
+            L1_ABSENT.add(u64::from(n));
+        }
+    });
 }
 
 /// Bumps the global clear epoch so every thread drops stale L1 entries after `table_store::clear()`.
@@ -146,15 +232,19 @@ thread_local! {
 pub(super) fn on_clear() {
     super::table_shared::clear_wide_here();
     CLEAR_EPOCH.fetch_add(1, Ordering::AcqRel);
+    flush_absent_here();
     L1.with(|c| {
-        let mut t = c.borrow_mut();
-        t.map.clear();
-        t.clear_epoch = CLEAR_EPOCH.load(Ordering::Acquire);
+        if let Some(t) = c.borrow_mut().as_deref_mut() {
+            t.map.clear();
+            t.bloom_clear();
+            t.clear_epoch = CLEAR_EPOCH.load(Ordering::Acquire);
+        }
     });
 }
 
 /// Attempts an L1 hit for `table`. On `true`, caller treats it as a settled
 /// `table_shared` hit (`HITS` and `FILL_HITS` are incremented by caller).
+#[cfg(test)]
 #[inline]
 pub(super) fn try_hit(table: u64, frame: u64) -> bool {
     if !enabled() {
@@ -163,11 +253,27 @@ pub(super) fn try_hit(table: u64, frame: u64) -> bool {
     let Some(fg) = super::table_fill::fill_gen_at(table) else {
         return false;
     };
-    let meaning_gen = super::table_cache::meaning_generation();
-    let epochs_ptr = super::table_shared::key_epochs_ptr();
+    try_hit_with_fill(table, fg, frame)
+}
+
+/// Attempts an L1 hit for `table` using an already-fetched fill generation `fg`.
+#[inline]
+pub(super) fn try_hit_with_fill(table: u64, fg: u64, frame: u64) -> bool {
+    if !enabled() {
+        return false;
+    }
+    let use_gate = gate_enabled();
     let found = L1.with(|c| {
-        let mut t = c.borrow_mut();
+        let mut guard = c.borrow_mut();
+        let Some(t) = guard.as_deref_mut() else {
+            return Probe::Absent;
+        };
         t.sync_clear();
+        if use_gate && (t.map.occupied() == 0 || !t.bloom_may_contain(table)) {
+            return Probe::Absent;
+        }
+        let meaning_gen = super::table_cache::meaning_generation();
+        let epochs_ptr = super::table_shared::key_epochs_ptr();
         // SAFETY: `key_epochs_ptr()` points to the static `[AtomicU32; 65536]` array.
         unsafe { t.map.probe_raw(table, fg << 32, meaning_gen, frame, epochs_ptr) }
     });
@@ -180,13 +286,17 @@ pub(super) fn try_hit(table: u64, frame: u64) -> bool {
             return false;
         }
         Probe::Absent => {
-            L1_ABSENT.add(1);
+            note_absent();
             return false;
         }
     };
     // Verify descriptor bytes under `table..table + len * 32` were not written since `put`.
     if super::table_cache::write_gen_for(table, u64::from(len) * 32) != digest {
-        L1.with(|c| c.borrow_mut().map.invalidate(table));
+        L1.with(|c| {
+            if let Some(t) = c.borrow_mut().as_deref_mut() {
+                t.map.invalidate(table);
+            }
+        });
         L1_STALE.add(1);
         return false;
     }
@@ -227,9 +337,14 @@ pub(super) fn put(table: u64, fill_gen: u64, meaning_gen: u64, frame: u64, len: 
         e.epoch3 = t.epoch;
     }
     L1.with(|c| {
-        let mut t = c.borrow_mut();
+        let mut guard = c.borrow_mut();
+        let t = guard.get_or_insert_with(|| Box::new(ThreadL1::new()));
         t.sync_clear();
+        if t.map.would_clear_on_put() {
+            t.bloom_clear();
+        }
         t.map.put(e);
+        t.bloom_set(table);
     });
     L1_PUTS.add(1);
 }
@@ -238,7 +353,9 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
     if !enabled() {
         return;
     }
-    let bytes = L1.with(|c| c.borrow().map.allocated_bytes() as u64);
+    let bytes = L1.with(|c| {
+        c.borrow().as_deref().map_or(0, |t| t.map.allocated_bytes() as u64)
+    });
     out.push(("table_shared.blood_l1_hit".into(), L1_HITS.get()));
     out.push(("table_shared.blood_l1_absent".into(), L1_ABSENT.get()));
     out.push(("table_shared.blood_l1_stale".into(), L1_STALE.get()));
@@ -248,7 +365,7 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
 
 #[cfg(test)]
 pub(super) fn allocated_bytes_per_thread() -> usize {
-    L1.with(|c| c.borrow().map.allocated_bytes())
+    L1.with(|c| c.borrow().as_deref().map_or(0, |t| t.map.allocated_bytes()))
 }
 
 #[cfg(test)]
@@ -497,5 +614,85 @@ mod tests {
                 allocated_bytes_per_thread()
             );
         }
+    }
+
+    #[test]
+    #[ignore = "timing: absent lookup cost with Bloom gate off vs on"]
+    fn bench_table_shared_absent() {
+        let _serial = crate::test_serial::lock();
+        let _g = Guard;
+        super::super::table_shared::test_on(true);
+        super::super::table_store::clear();
+        set_test_enabled(Some(true));
+
+        struct LowMap(u64, usize);
+        impl Drop for LowMap {
+            fn drop(&mut self) {
+                // SAFETY: owns this mmap region.
+                unsafe { libc::munmap(self.0 as *mut libc::c_void, self.1) };
+            }
+        }
+        let n_live = 64usize;
+        let n_absent = 1024usize;
+        let total = n_live + n_absent;
+        let len = total * 128;
+        let map_base = 0x7a_a000_0000u64;
+        // SAFETY: anonymous mapping at a unique low aligned address.
+        let ptr = unsafe {
+            libc::mmap(
+                map_base as *mut libc::c_void,
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        assert_eq!(ptr as u64, map_base);
+        let _map = LowMap(map_base, len);
+
+        let frame = 77u64;
+        let mg = super::super::table_cache::meaning_generation();
+        for i in 0..n_live {
+            let base = map_base + (i * 128) as u64;
+            super::super::table_fill::note_count(base, 4);
+            let fg = super::super::table_fill::fill_gen_at(base).unwrap();
+            let wg = super::super::table_cache::write_gen_for(base, 4 * 32);
+            let tex = [Tex {
+                key: 0x2000 + i * 64,
+                epoch: super::super::table_shared::key_epoch(0x2000 + i * 64),
+                volatile: false,
+            }; 1];
+            put(base, (fg << 32) | u64::from(wg), mg, frame, 4, &tex);
+        }
+        let mut absent_addrs = Vec::with_capacity(n_absent);
+        for i in 0..n_absent {
+            let base = map_base + ((n_live + i) * 128) as u64;
+            super::super::table_fill::note_count(base, 4);
+            absent_addrs.push((base, super::super::table_fill::fill_gen_at(base).unwrap()));
+        }
+
+        let iters = 400_000usize;
+        for (label, gate_on) in [("gate=0 (probe + atomic)", false), ("gate=1 (Bloom + batch)", true)] {
+            TEST_GATE.store(if gate_on { 1 } else { 2 }, Ordering::SeqCst);
+            for k in 0..20_000 {
+                let (a, fg) = absent_addrs[k & (n_absent - 1)];
+                let _ = std::hint::black_box(try_hit_with_fill(a, fg, frame));
+            }
+            let t0 = Instant::now();
+            let mut hits = 0u64;
+            for k in 0..iters {
+                let (a, fg) = absent_addrs[k & (n_absent - 1)];
+                if try_hit_with_fill(a, fg, frame) {
+                    hits += 1;
+                }
+            }
+            let el = t0.elapsed();
+            eprintln!(
+                "table_shared absent {label}: {:.2} ns/lookup (false_hits={hits}/{iters})",
+                el.as_nanos() as f64 / iters as f64,
+            );
+        }
+        TEST_GATE.store(0, Ordering::SeqCst);
     }
 }

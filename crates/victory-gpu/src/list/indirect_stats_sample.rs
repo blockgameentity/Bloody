@@ -36,10 +36,22 @@ pub(super) fn every() -> u32 {
     if let Some(n) = TEST_EVERY.with(Cell::get) {
         return n;
     }
-    static EVERY: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
-        std::env::var("VICTORY_INDIRECT_STATS_EVERY").ok().and_then(|v| v.trim().parse().ok()).map_or(8, |n: u32| n.clamp(1, 1024))
-    });
-    *EVERY
+    static EVERY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let v = EVERY.load(std::sync::atomic::Ordering::Relaxed);
+    if v != 0 {
+        return v;
+    }
+    init_every(&EVERY)
+}
+
+#[cold]
+fn init_every(slot: &std::sync::atomic::AtomicU32) -> u32 {
+    let v = std::env::var("VICTORY_INDIRECT_STATS_EVERY")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .map_or(8, |n: u32| n.clamp(1, 1024));
+    slot.store(v, std::sync::atomic::Ordering::Relaxed);
+    v
 }
 
 /// How many calls this one stands for when its words are to be read, `None` when they are not.

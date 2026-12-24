@@ -489,9 +489,9 @@ thread_local! {
     static PENDING: Pending = const { Pending::new() };
 }
 
-/// One call, and the non-zero and unread calls its reading stands for.
+/// One call, and the non-zero and unread calls its reading stands for. Returns `true` on flush.
 #[inline]
-fn batch(bucket: usize, nonzero: u32, unread: u32) {
+fn batch(bucket: usize, nonzero: u32, unread: u32) -> bool {
     PENDING.with(|p| {
         let r = &p.rows[bucket];
         r[0].set(r[0].get() + 1);
@@ -500,10 +500,12 @@ fn batch(bucket: usize, nonzero: u32, unread: u32) {
         let n = p.n.get() + 1;
         if n >= BATCH {
             p.flush();
+            true
         } else {
             p.n.set(n);
+            false
         }
-    });
+    })
 }
 
 /// The calling thread's unflushed counts, added now (tests).
@@ -529,20 +531,23 @@ pub(crate) fn note(kind: u32, address: u64, counter: Option<u64>) {
         }
         None => (0, 0),
     };
-    if batching() {
-        batch(bucket, nonzero, unread);
+    let check_log = if batching() {
+        batch(bucket, nonzero, unread)
     } else {
         add(bucket, 1, u64::from(nonzero), u64::from(unread));
-    }
-    let frame = crate::frame::current();
-    let poll = CLOCK_GATE.with(|gate| {
-        let mut g = gate.get();
-        let poll = g.should_poll(frame);
-        gate.set(g);
-        poll
-    });
-    if poll {
-        maybe_log(frame);
+        true
+    };
+    if check_log {
+        let frame = crate::frame::current();
+        let poll = CLOCK_GATE.with(|gate| {
+            let mut g = gate.get();
+            let poll = g.should_poll(frame);
+            gate.set(g);
+            poll
+        });
+        if poll {
+            maybe_log(frame);
+        }
     }
 }
 

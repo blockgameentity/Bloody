@@ -108,7 +108,7 @@ fn fast_cache_skips_owns_until_generation_changes_and_ignores_odd_gen() {
         },
     );
     let slot = fast_slot(0x40_0000, 32);
-    assert_ne!(FAST_MISS.with(|c| c[slot].get()), (0x40_0000, 32, 8));
+    assert_ne!(fast_get(slot), (0x40_0000, 32, 8));
 
     // start == 0 never uses the fast-cache sentinel.
     tile_gen.set(12);
@@ -117,15 +117,15 @@ fn fast_cache_skips_owns_until_generation_changes_and_ignores_odd_gen() {
     go(0, 64, true);
     assert!(owns_calls.get() > before);
 
-    // Widened 128-entry table stays in bounds and avoids thrashing across distinct slots.
-    assert_eq!(FAST_SLOTS, 128);
+    // Widened 1024-entry heap-boxed table stays in bounds and avoids thrashing across distinct slots.
+    assert_eq!(FAST_SLOTS, 1024);
     let mut distinct = std::collections::HashSet::new();
     for i in 0..64u64 {
         let slot = fast_slot(0x7f00_0000 + i * 0x40, 16);
         assert!(slot < FAST_SLOTS);
         distinct.insert(slot);
     }
-    assert!(distinct.len() > 16, "128-slot hash spreads addresses well beyond old 16 slots");
+    assert!(distinct.len() > 32, "1024-slot hash spreads addresses across buckets");
 }
 
 /// 300 distinct argument slots, each noted 40 times: 12,000 calls.

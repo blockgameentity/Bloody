@@ -565,3 +565,358 @@ fn bench_mixed_heap_stamp_batch() {
     super::super::heap_transient::reset();
     retire_imports(cb_base, cb_base + (16 << 20));
 }
+
+fn test_seal_of(i: u32, generation: u32) -> u32 {
+    super::super::stamp::SLOT_MARK
+        ^ i.wrapping_mul(0x9e37_79b1)
+        ^ generation.rotate_left(13).wrapping_mul(0x85eb_ca6b)
+}
+
+#[test]
+fn frame_inline_renews_refresh_and_shared() {
+    let _serial = crate::test_serial::lock();
+    TEST_TOUCH.with(|t| t.set(Some(true)));
+    TEST_ON.with(|t| t.set(Some(true)));
+    TEST_SHARED.with(|t| t.set(Some(true)));
+    frame_share::TEST_FRAME_SHARE.with(|t| t.set(Some(true)));
+    blood::TEST_ON.with(|t| t.set(Some(true)));
+    blood::TEST_BATCH.with(|t| t.set(Some(true)));
+    clear();
+
+    let key = 0x5555_0000usize;
+    let epoch = super::super::table_shared::key_epoch(key);
+    let page = Slots::low(4, 0x7c_5000_0000);
+    let table = page.at(0);
+    let (w0, w1) = (0x8000_0001u32, 0x4000_0002u32);
+    // SAFETY: 32-byte zeroed readable slot.
+    unsafe {
+        let p = table as *mut u32;
+        p.add(0).write(victory_blood::stamp_memo::VIEW_TAG);
+        p.add(1).write(w0);
+        p.add(2).write(w1);
+        p.add(3).write(0);
+        p.add(4).write(0);
+        p.add(5).write(0);
+        p.add(6).write(0);
+        p.add(7).write(test_seal_of(w0, w1));
+    }
+    let m = Memo {
+        words: [w0, w1],
+        frees: 0,
+        has_target: false,
+        volatile: false,
+        keys: [key, 0],
+        epochs: [epoch, 0],
+        frame: 10,
+        gens: 0,
+        target: 0,
+        dev: 0,
+        owner_note: 0,
+        size: 0,
+        full: 0,
+        word6: 0,
+        tile: None,
+        tex: 1,
+    };
+    blood::put(&m);
+    let mut slow = [0u32; 4];
+    let mut tex = [victory_blood::stamp_memo::RecordedTex::default(); 8];
+    let mut renew = [0u32; 8];
+    let params = victory_blood::stamp_memo::ScanParams {
+        tile_gen: 0,
+        tile_mirrors: 0,
+        cur_gens: gens_now(),
+        cur_frame: 11,
+        win_base: 0,
+        win_size: 0,
+        table_addr: table,
+        heap_start: 0,
+        heap_end: 0,
+        heap_stride: 32,
+        cfg_flags: victory_blood::stamp_memo::CFG_RECORDING | victory_blood::stamp_memo::CFG_TABLE_ALIGNED,
+        pad: 0,
+    };
+    let stats_refresh = blood::with_test_memo_mut(|memo| unsafe {
+        memo.scan_batch_record_fast_raw(
+            crate::descriptor::frees_ptr(),
+            super::super::table_shared::key_epochs_ptr(),
+            (&0u64) as *const u64,
+            super::unindexed::unindexed_bits_ptr(),
+            std::ptr::null(),
+            0,
+            table as *const u32,
+            1,
+            &params,
+            slow.as_mut_ptr(),
+            slow.len(),
+            tex.as_mut_ptr(),
+            tex.len(),
+            renew.as_mut_ptr(),
+            renew.len(),
+            false,
+            |_, _, _| false,
+            true,
+            |_, _, _| victory_blood::stamp_memo::FrameRenewal::Refresh,
+        )
+    })
+    .flatten()
+    .expect("refresh scan");
+    assert_eq!(stats_refresh.hits, 1);
+    assert_eq!(stats_refresh.slow_count, 0);
+    assert_eq!(stats_refresh.frame_refreshed, 1);
+    assert_eq!(stats_refresh.renew_count, 1);
+    assert_ne!(renew[0] & victory_blood::stamp_memo::RENEW_FRAME_REFRESH, 0);
+
+    // Seed shared with matching frame=12 so volatile slot renews via FrameRenewal::Shared.
+    let mut vm = m;
+    vm.volatile = true;
+    vm.frame = 12;
+    shared::put(&vm);
+    let mut m_old = vm;
+    m_old.frame = 10;
+    blood::clear();
+    blood::put(&m_old);
+    let mut params2 = params;
+    params2.cur_frame = 12;
+    let stats_shared = blood::with_test_memo_mut(|memo| unsafe {
+        memo.scan_batch_record_fast_raw(
+            crate::descriptor::frees_ptr(),
+            super::super::table_shared::key_epochs_ptr(),
+            (&0u64) as *const u64,
+            super::unindexed::unindexed_bits_ptr(),
+            std::ptr::null(),
+            0,
+            table as *const u32,
+            1,
+            &params2,
+            slow.as_mut_ptr(),
+            slow.len(),
+            tex.as_mut_ptr(),
+            tex.len(),
+            renew.as_mut_ptr(),
+            renew.len(),
+            false,
+            |_, _, _| false,
+            true,
+            |h, c, cf| {
+                let keys = [c.key0 as usize, c.key1 as usize];
+                let vol = (h.flags & victory_blood::stamp_memo::FLAG_VOLATILE) != 0;
+                if refresh_keys(vol, keys) {
+                    victory_blood::stamp_memo::FrameRenewal::Refresh
+                } else if frame_share::matches_shared_raw(
+                    [h.key as u32, (h.key >> 32) as u32],
+                    cf,
+                    h.frees,
+                    keys,
+                    [h.epoch0, h.epoch1],
+                    (h.flags & victory_blood::stamp_memo::FLAG_HAS_TARGET) != 0,
+                    h.target,
+                    h.dev,
+                    h.gens,
+                    h.size,
+                    h.word6,
+                    vol,
+                    c.tex,
+                    c.owner_note,
+                    c.full,
+                ) {
+                    victory_blood::stamp_memo::FrameRenewal::Shared
+                } else {
+                    victory_blood::stamp_memo::FrameRenewal::None
+                }
+            },
+        )
+    })
+    .flatten()
+    .expect("shared scan");
+    assert_eq!(stats_shared.hits, 1);
+    assert_eq!(stats_shared.slow_count, 0);
+    assert_eq!(stats_shared.frame_shared, 1);
+    assert_eq!(stats_shared.renew_count, 1);
+    assert_ne!(renew[0] & victory_blood::stamp_memo::RENEW_FRAME_SHARED, 0);
+
+    TEST_TOUCH.with(|t| t.set(None));
+    TEST_ON.with(|t| t.set(None));
+    TEST_SHARED.with(|t| t.set(None));
+    frame_share::TEST_FRAME_SHARE.with(|t| t.set(None));
+    blood::TEST_ON.with(|t| t.set(None));
+    blood::TEST_BATCH.with(|t| t.set(None));
+}
+
+#[test]
+#[ignore = "timing: dyn FnMut vs monomorphized fast_raw on 12/64-slot tables with expired tiles/frames"]
+fn bench_blood_stamp_reval_and_frame() {
+    use victory_blood::stamp_memo::{
+        CFG_RECORDING, CFG_TABLE_ALIGNED, FLAG_HAS_KEYS, FLAG_HAS_TILE, FLAG_TEX_NZ,
+        FrameRenewal, RecordedTex, ScanParams, StampCold, StampHot, record_key,
+    };
+    let _serial = crate::test_serial::lock();
+    let base_key = 0x7000_0000usize;
+    let cur_gens = gens_now();
+    let cur_frame = 100u64;
+    let page = Slots::low(64, 0x7c_6000_0000);
+    for n_slots in [12usize, 64] {
+        for stale_pct in [0usize, 5] {
+            let mut memo = victory_blood::stamp_memo::BloodStampMemo::new(12, 15);
+            for s in 0..n_slots {
+                let w0 = 0x1000_0000u32 + s as u32 * 4;
+                let w1 = 0x4000_0000u32 + s as u32;
+                let target = 0x9000_0000u64 + (s as u64) * 0x10000;
+                let dev = 0xaa00_0000u64 + (s as u64) * 0x10000;
+                let key = base_key + s * 64;
+                let epoch = super::super::table_shared::key_epoch(key);
+                let tile_stale = stale_pct > 0 && (s % 20 == 0);
+                let frame_stale = stale_pct > 0 && (s % 20 == 1 || (n_slots == 12 && s == 5));
+                // SAFETY: `page` holds 64 readable 32-byte slots.
+                unsafe {
+                    let p = page.at(s) as *mut u32;
+                    p.add(0).write(victory_blood::stamp_memo::VIEW_TAG);
+                    p.add(1).write(w0);
+                    p.add(2).write(w1);
+                    p.add(3).write(64);
+                    p.add(4).write(dev as u32);
+                    p.add(5).write((dev >> 32) as u32);
+                    p.add(6).write(0);
+                    p.add(7).write(test_seal_of(w0, w1));
+                }
+                let h = StampHot {
+                    key: record_key(w0, w1),
+                    dev,
+                    target,
+                    gens: cur_gens,
+                    frame: if frame_stale { cur_frame - 1 } else { cur_frame },
+                    size: 64,
+                    word6: 0,
+                    frees: 0,
+                    flags: FLAG_HAS_TILE | FLAG_HAS_KEYS | FLAG_TEX_NZ,
+                    epoch0: epoch,
+                    epoch1: 0,
+                };
+                let c = StampCold {
+                    key0: key as u64,
+                    key1: 0,
+                    owner_note: 0,
+                    tile_gen: if tile_stale { 2 } else { 4 },
+                    tile_mirrors: 0,
+                    full: 0,
+                    tex: 1,
+                };
+                memo.put(&h, &c);
+            }
+            let params = ScanParams {
+                tile_gen: 4,
+                tile_mirrors: 0,
+                cur_gens,
+                cur_frame,
+                win_base: 0,
+                win_size: 0,
+                table_addr: page.at(0),
+                heap_start: 0,
+                heap_end: 0,
+                heap_stride: 32,
+                cfg_flags: CFG_RECORDING | CFG_TABLE_ALIGNED,
+                pad: 0,
+            };
+            let mut slow = [0u32; 64];
+            let mut tex = [RecordedTex::default(); 128];
+            let mut renew = [0u32; 128];
+            let iters = if n_slots == 12 { 100_000usize } else { 25_000usize };
+            let mut dyn_cb = |_t: u64, _s: u64, _d: u64| true;
+
+            let measure = |label: &str, f: &mut dyn FnMut() -> (u64, u64, u64)| {
+                for _ in 0..2_000 {
+                    std::hint::black_box(f());
+                }
+                let t0 = cpu_now();
+                let (mut hits, mut tr, mut fr) = (0u64, 0u64, 0u64);
+                for _ in 0..iters {
+                    let (h, t, r) = std::hint::black_box(f());
+                    hits += h;
+                    tr += t;
+                    fr += r;
+                }
+                let el = cpu_now() - t0;
+                println!(
+                    "  n={n_slots:2} stale={stale_pct}% {label:<28} {:5.2} ns/slot | hits={hits} tile_reval={tr} frame_reval={fr}",
+                    el.as_nanos() as f64 / (iters * n_slots) as f64,
+                );
+            };
+
+            measure("reval_raw (dyn FnMut)", &mut || unsafe {
+                let s = memo
+                    .scan_batch_record_reval_raw(
+                        crate::descriptor::frees_ptr(),
+                        super::super::table_shared::key_epochs_ptr(),
+                        (&0u64) as *const u64,
+                        super::unindexed::unindexed_bits_ptr(),
+                        std::ptr::null(),
+                        0,
+                        page.at(0) as *const u32,
+                        n_slots,
+                        &params,
+                        slow.as_mut_ptr(),
+                        slow.len(),
+                        tex.as_mut_ptr(),
+                        tex.len(),
+                        renew.as_mut_ptr(),
+                        renew.len(),
+                        Some(&mut dyn_cb),
+                    )
+                    .unwrap();
+                (s.hits as u64, s.tile_revalidated as u64, 0)
+            });
+            measure("fast_raw (reval=1, frame=0)", &mut || unsafe {
+                let s = memo
+                    .scan_batch_record_fast_raw(
+                        crate::descriptor::frees_ptr(),
+                        super::super::table_shared::key_epochs_ptr(),
+                        (&0u64) as *const u64,
+                        super::unindexed::unindexed_bits_ptr(),
+                        std::ptr::null(),
+                        0,
+                        page.at(0) as *const u32,
+                        n_slots,
+                        &params,
+                        slow.as_mut_ptr(),
+                        slow.len(),
+                        tex.as_mut_ptr(),
+                        tex.len(),
+                        renew.as_mut_ptr(),
+                        renew.len(),
+                        true,
+                        |_, _, _| true,
+                        false,
+                        |_, _, _| FrameRenewal::None,
+                    )
+                    .unwrap();
+                (s.hits as u64, s.tile_revalidated as u64, s.frame_refreshed as u64)
+            });
+            measure("fast_raw (reval=1, frame=1)", &mut || unsafe {
+                let s = memo
+                    .scan_batch_record_fast_raw(
+                        crate::descriptor::frees_ptr(),
+                        super::super::table_shared::key_epochs_ptr(),
+                        (&0u64) as *const u64,
+                        super::unindexed::unindexed_bits_ptr(),
+                        std::ptr::null(),
+                        0,
+                        page.at(0) as *const u32,
+                        n_slots,
+                        &params,
+                        slow.as_mut_ptr(),
+                        slow.len(),
+                        tex.as_mut_ptr(),
+                        tex.len(),
+                        renew.as_mut_ptr(),
+                        renew.len(),
+                        true,
+                        |_, _, _| true,
+                        true,
+                        |_, _, _| FrameRenewal::Refresh,
+                    )
+                    .unwrap();
+                (s.hits as u64, s.tile_revalidated as u64, s.frame_refreshed as u64)
+            });
+        }
+    }
+}

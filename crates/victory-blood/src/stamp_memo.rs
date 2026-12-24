@@ -88,6 +88,24 @@ pub struct RecordedTex {
     pub volatile: u32,
 }
 
+/// Action bits packed in the high bits of `out_renew_ptr` entries returned by
+/// [`BloodStampMemo::scan_batch_record_fast_raw`].
+pub const RENEW_SLOT_MASK: u32 = (1 << 29) - 1;
+pub const RENEW_FRAME_SHARED: u32 = 1 << 29;
+pub const RENEW_TILE: u32 = 1 << 30;
+pub const RENEW_FRAME_REFRESH: u32 = 1 << 31;
+
+/// Outcome of an inline frame-renewal check inside [`BloodStampMemo::scan_batch_record_fast_raw`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameRenewal {
+    /// Cannot renew inline; fall back to the per-slot slow path.
+    None,
+    /// Texture residency touch succeeded; caller should update `hot[slot].frame` and publish shared.
+    Refresh,
+    /// Another thread already stamped an identical record this frame; caller updates `hot[slot].frame`.
+    Shared,
+}
+
 /// Summary returned by [`BloodStampMemo::scan_batch`] and [`BloodStampMemo::scan_batch_record`].
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct ScanStats {
@@ -98,7 +116,10 @@ pub struct ScanStats {
     pub zeros: u64,
     pub stopped_foreign: bool,
     pub tex_count: usize,
+    pub renew_count: usize,
     pub tile_revalidated: u64,
+    pub frame_refreshed: u64,
+    pub frame_shared: u64,
 }
 
 const _: () = assert!(std::mem::size_of::<StampHot>() == 64);

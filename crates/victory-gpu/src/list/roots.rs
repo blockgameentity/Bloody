@@ -251,6 +251,10 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
 }
 
 fn flush_slow(id: usize, compute: bool, w: usize, pay: bool) -> (Option<u32>, Option<u32>) {
+    enum MetaRef {
+        SameAsLast,
+        Fresh(Arc<ListMeta>),
+    }
     enum Action {
         Clean(u64, Option<u32>),
         Publish {
@@ -259,7 +263,7 @@ fn flush_slow(id: usize, compute: bool, w: usize, pay: bool) -> (Option<u32>, Op
             consts: ConstantSnapshot,
             table_mask: u64,
             sync_last: bool,
-            meta: Arc<ListMeta>,
+            meta: MetaRef,
         },
     }
     let mut due = smallvec::SmallVec::<[u64; 8]>::new();
@@ -288,13 +292,20 @@ fn flush_slow(id: usize, compute: bool, w: usize, pay: bool) -> (Option<u32>, Op
                 roots_buf.write(entry.roots[w]);
             }
             let consts = snapshot_constants(&entry.constants[w], &entry.roots[w]);
+            let meta = LAST_LIST.with(|last| {
+                let guard = last.borrow();
+                match guard.as_ref() {
+                    Some((k, m)) if *k == id && Arc::ptr_eq(m, &entry.meta) => MetaRef::SameAsLast,
+                    _ => MetaRef::Fresh(Arc::clone(&entry.meta)),
+                }
+            });
             Action::Publish {
                 addrs,
                 has_roots,
                 consts,
                 table_mask: entry.table_mask[w],
                 sync_last,
-                meta: Arc::clone(&entry.meta),
+                meta,
             }
         } else {
             Action::Clean(entry.meta.heap_dev(w), offset)
@@ -359,17 +370,29 @@ fn flush_slow(id: usize, compute: bool, w: usize, pay: bool) -> (Option<u32>, Op
             if sync_last && let Some(r) = roots {
                 store::set_last_all(w, r);
             }
-            let at = write_and_record(
-                id,
-                w,
-                compute,
-                &addrs,
-                roots,
-                &consts,
-                table_mask,
-                None,
-                Some(meta),
-            );
+            let at = match meta {
+                MetaRef::SameAsLast => write_and_record_same_last(
+                    id,
+                    w,
+                    compute,
+                    &addrs,
+                    roots,
+                    &consts,
+                    table_mask,
+                    None,
+                ),
+                MetaRef::Fresh(m) => write_and_record(
+                    id,
+                    w,
+                    compute,
+                    &addrs,
+                    roots,
+                    &consts,
+                    table_mask,
+                    None,
+                    Some(m),
+                ),
+            };
             (Some(at), Some(at))
         }
     }
@@ -408,33 +431,23 @@ pub(crate) fn publish_for(list: super::This, compute: bool) -> u32 {
     write_and_record(id, w, compute, &addrs, Some(&roots), &consts, table_mask, None, meta)
 }
 
+#[inline]
 #[allow(clippy::too_many_arguments)]
-fn write_and_record(
-    id: usize,
+fn write_slice(
     w: usize,
     compute: bool,
     addrs: &[(u32, u64)],
     roots: Option<&[Root; SLOTS]>,
     consts: &ConstantSnapshot,
-    table_mask: u64,
     precomputed_heap: Option<Option<(u32, u64)>>,
-    meta: Option<Arc<ListMeta>>,
-) -> u32 {
+) -> (u32, u64) {
     stamp_stall::root_phase(Phase::Words);
     let (words, heap_dev) = device_words_addrs(addrs, roots, consts, precomputed_heap);
     super::ei_phase::mark(super::ei_phase::Phase::FlushWords);
     #[cfg(test)]
     if tests::RECORDING.with(std::cell::Cell::get) {
-        let fallback_roots;
-        let check_roots = match roots {
-            Some(r) => r,
-            None => {
-                fallback_roots = with_list(id, |lists| lists.get(&id).map_or([Root::None; SLOTS], |e| e.roots[w]));
-                &fallback_roots
-            }
-        };
-        let uncached = words::device_words_uncached(check_roots, consts, precomputed_heap).0.to_vec();
-        tests::WRITTEN.with(|w| w.borrow_mut().push((compute, words.to_vec(), uncached)));
+        // Handled by caller when `id` is needed; no-op here if unchecked.
+        let _ = w;
     }
     stamp_stall::root_phase(Phase::Slice);
     let at = if compute {
@@ -454,6 +467,83 @@ fn write_and_record(
     };
     super::ei_phase::mark(super::ei_phase::Phase::FlushSlice);
     stamp_stall::root_phase(Phase::Carry);
+    (at, heap_dev)
+}
+
+#[cfg(test)]
+fn record_test_words(id: usize, w: usize, compute: bool, addrs: &[(u32, u64)], roots: Option<&[Root; SLOTS]>, consts: &ConstantSnapshot, precomputed_heap: Option<Option<(u32, u64)>>) {
+    if tests::RECORDING.with(std::cell::Cell::get) {
+        let (words, _) = device_words_addrs(addrs, roots, consts, precomputed_heap);
+        let fallback_roots;
+        let check_roots = match roots {
+            Some(r) => r,
+            None => {
+                fallback_roots = with_list(id, |lists| lists.get(&id).map_or([Root::None; SLOTS], |e| e.roots[w]));
+                &fallback_roots
+            }
+        };
+        let uncached = words::device_words_uncached(check_roots, consts, precomputed_heap).0.to_vec();
+        tests::WRITTEN.with(|wr| wr.borrow_mut().push((compute, words.to_vec(), uncached)));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_and_record_same_last(
+    id: usize,
+    w: usize,
+    compute: bool,
+    addrs: &[(u32, u64)],
+    roots: Option<&[Root; SLOTS]>,
+    consts: &ConstantSnapshot,
+    table_mask: u64,
+    precomputed_heap: Option<Option<(u32, u64)>>,
+) -> u32 {
+    #[cfg(test)]
+    record_test_words(id, w, compute, addrs, roots, consts, precomputed_heap);
+    let (at, heap_dev) = write_slice(w, compute, addrs, roots, consts, precomputed_heap);
+    let updated = LAST_LIST.with(|last| {
+        let guard = last.borrow();
+        if let Some((k, meta)) = guard.as_ref()
+            && *k == id
+        {
+            carry::note_cached(at, meta);
+            meta.set_offset(w, at);
+            meta.set_heap_dev(w, heap_dev);
+            meta.clean[w].store(true, std::sync::atomic::Ordering::Release);
+            true
+        } else {
+            false
+        }
+    });
+    if !updated {
+        carry::note(id, at);
+        with_list(id, |lists| {
+            let entry = lists.entry(id).or_default();
+            entry.meta.set_offset(w, at);
+            entry.meta.set_heap_dev(w, heap_dev);
+        });
+    }
+    if super::table_mirror::active() && let Some(roots) = roots {
+        mirror_tables(at, roots, table_mask);
+    }
+    at
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_and_record(
+    id: usize,
+    w: usize,
+    compute: bool,
+    addrs: &[(u32, u64)],
+    roots: Option<&[Root; SLOTS]>,
+    consts: &ConstantSnapshot,
+    table_mask: u64,
+    precomputed_heap: Option<Option<(u32, u64)>>,
+    meta: Option<Arc<ListMeta>>,
+) -> u32 {
+    #[cfg(test)]
+    record_test_words(id, w, compute, addrs, roots, consts, precomputed_heap);
+    let (at, heap_dev) = write_slice(w, compute, addrs, roots, consts, precomputed_heap);
     if let Some(meta) = meta {
         carry::note_cached(at, &meta);
         meta.set_offset(w, at);
