@@ -414,8 +414,9 @@ pub(crate) fn from_store_only(
         }
         Err(why) => {
             shared.stats.import_failed.fetch_add(1, Relaxed);
-            note_failure("a stored pipeline binary was refused", &why, &shared.stats.import_failed);
-            if keep_on_transient() && transient(&why) {
+            let is_transient = transient(&why);
+            note_failure("a stored pipeline binary was refused", &why, &shared.stats.import_failed, is_transient);
+            if keep_on_transient() && is_transient {
                 shared.stats.import_transient.fetch_add(1, Relaxed);
             } else {
                 shared.store.remove(&shared.driver, &key);
@@ -463,16 +464,26 @@ pub(crate) fn create_in(
     )
 }
 
+#[inline]
+fn contains_ascii_icase(haystack: &str, needle: &[u8]) -> bool {
+    let hay = haystack.as_bytes();
+    hay.len() >= needle.len()
+        && hay.windows(needle.len()).any(|w| {
+            w.iter()
+                .zip(needle)
+                .all(|(h, n)| h.to_ascii_lowercase() == *n)
+        })
+}
+
 /// Whether a driver answer is about the driver's state at that moment, not about
 /// the data it was given: `VK_ERROR_UNKNOWN` (the refusal storms of b11..b14) or an
 /// allocation failure. A stored binary refused this way is still good.
 pub(crate) fn transient(why: &str) -> bool {
-    let why = why.to_ascii_lowercase();
-    why.contains("unknown error")
-        || why.contains("error_unknown")
-        || why.contains("allocation has failed")
-        || why.contains("out_of_host_memory")
-        || why.contains("out_of_device_memory")
+    contains_ascii_icase(why, b"unknown error")
+        || contains_ascii_icase(why, b"error_unknown")
+        || contains_ascii_icase(why, b"allocation has failed")
+        || contains_ascii_icase(why, b"out_of_host_memory")
+        || contains_ascii_icase(why, b"out_of_device_memory")
 }
 
 /// `VICTORY_BINARY_KEEP_ON_TRANSIENT=0` = the old behaviour: any refused import
@@ -499,10 +510,10 @@ fn capture_backoff(attempt: u32) -> std::time::Duration {
 
 /// Logs the reason of a store failure (it was a `debug!` nobody saw): the first
 /// eight, then powers of two (`n` is the counter just incremented).
-fn note_failure(what: &str, why: &str, n: &AtomicU64) {
+fn note_failure(what: &str, why: &str, n: &AtomicU64, is_transient: bool) {
     let n = n.load(Relaxed);
     if n <= 8 || n.is_power_of_two() {
-        tracing::warn!(n, transient = transient(why), %why, "pipeline binary store: {what}");
+        tracing::warn!(n, transient = is_transient, %why, "pipeline binary store: {what}");
     }
 }
 
@@ -534,8 +545,9 @@ pub(crate) fn flow(
                 }
                 Err(why) => {
                     stats.import_failed.fetch_add(1, Relaxed);
-                    note_failure("a stored pipeline binary was refused", &why, &stats.import_failed);
-                    if keep_on_transient() && transient(&why) {
+                    let is_transient = transient(&why);
+                    note_failure("a stored pipeline binary was refused", &why, &stats.import_failed, is_transient);
+                    if keep_on_transient() && is_transient {
                         // A driver in a bad moment says nothing about the entry: keep
                         // it, compile this one plainly (no capture: the store already
                         // holds it) and let the next run import it.
@@ -569,7 +581,12 @@ pub(crate) fn flow(
         Ok(pipelines) => pipelines,
         Err(why) => {
             stats.capture_failed.fetch_add(1, Relaxed);
-            note_failure("a capture create was refused; compiling plainly", &why, &stats.capture_failed);
+            note_failure(
+                "a capture create was refused; compiling plainly",
+                &why,
+                &stats.capture_failed,
+                transient(&why),
+            );
             return make(p_next, true).map(|p| (p, Outcome::Plain));
         }
     };

@@ -173,8 +173,11 @@ impl Cache {
             Some(p) if p.path == path => match p.handle.join() {
                 Ok(Ok((found, body, stamp))) if found == want => Some(Ok((body, stamp))),
                 Ok(Ok((found, body, _))) => {
+                    let mapped = body.is_mapped();
                     drop(body);
-                    victory_core::arena::trim();
+                    if !mapped {
+                        victory_core::arena::trim();
+                    }
                     tracing::debug!(
                         ?path,
                         found = format_args!("{found:#x}"),

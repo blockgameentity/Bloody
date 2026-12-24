@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ash::vk;
 
 use crate::device::Device;
+#[cfg(test)]
 use crate::dynamic::PIPELINE_STATES;
 use crate::pipeline::{Layout, Pipeline, Stage};
 
@@ -191,50 +192,57 @@ pub fn missing(device: &Device) -> Vec<&'static str> {
         .collect()
 }
 
+const VERTEX_INPUT_STATES: [vk::DynamicState; 2] = [
+    vk::DynamicState::PRIMITIVE_TOPOLOGY,
+    vk::DynamicState::VERTEX_INPUT_EXT,
+];
+
+const PRE_RASTER_STATES: [vk::DynamicState; 2] = [
+    vk::DynamicState::VIEWPORT,
+    vk::DynamicState::SCISSOR,
+];
+
+const FRAGMENT_SHADER_STATES: [vk::DynamicState; 8] = [
+    vk::DynamicState::DEPTH_TEST_ENABLE,
+    vk::DynamicState::DEPTH_WRITE_ENABLE,
+    vk::DynamicState::DEPTH_COMPARE_OP,
+    vk::DynamicState::STENCIL_TEST_ENABLE,
+    vk::DynamicState::STENCIL_OP,
+    vk::DynamicState::STENCIL_COMPARE_MASK,
+    vk::DynamicState::STENCIL_WRITE_MASK,
+    vk::DynamicState::STENCIL_REFERENCE,
+];
+
+// Every state the recorder sets for a pass belongs to the part that owns it:
+// the colour blend state and its write mask are the fragment output interface's.
+// Leaving `COLOR_WRITE_MASK_EXT` out makes it static in the linked pipeline while
+// the recorder still emits `vkCmdSetColorWriteMaskEXT` after the bind
+// (VUID-vkCmdDrawIndexed-None-08608).
+const FRAGMENT_OUTPUT_STATES: [vk::DynamicState; 4] = [
+    vk::DynamicState::COLOR_BLEND_ENABLE_EXT,
+    vk::DynamicState::COLOR_BLEND_EQUATION_EXT,
+    vk::DynamicState::COLOR_WRITE_MASK_EXT,
+    vk::DynamicState::BLEND_CONSTANTS,
+];
+
 /// Which of the dynamic states each part carries.
-fn states(part: vk::GraphicsPipelineLibraryFlagsEXT) -> Vec<vk::DynamicState> {
-    use vk::DynamicState as D;
-    let of = |wanted: &[D]| {
-        PIPELINE_STATES
-            .iter()
-            .copied()
-            .filter(|s| wanted.contains(s))
-            .collect()
-    };
+fn states(part: vk::GraphicsPipelineLibraryFlagsEXT) -> &'static [vk::DynamicState] {
     if part == vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE {
-        of(&[D::VERTEX_INPUT_EXT, D::PRIMITIVE_TOPOLOGY])
+        &VERTEX_INPUT_STATES
     } else if part == vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS {
-        of(&[D::VIEWPORT, D::SCISSOR])
+        &PRE_RASTER_STATES
     } else if part == vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER {
-        of(&[
-            D::DEPTH_TEST_ENABLE,
-            D::DEPTH_WRITE_ENABLE,
-            D::DEPTH_COMPARE_OP,
-            D::STENCIL_TEST_ENABLE,
-            D::STENCIL_OP,
-            D::STENCIL_COMPARE_MASK,
-            D::STENCIL_WRITE_MASK,
-            D::STENCIL_REFERENCE,
-        ])
+        &FRAGMENT_SHADER_STATES
     } else {
-        // Every state the recorder sets for a pass belongs to the part that
-        // owns it: the colour blend state and its write mask are the
-        // fragment output interface's. Leaving `COLOR_WRITE_MASK_EXT` out
-        // makes it static in the linked pipeline while the recorder still
-        // emits `vkCmdSetColorWriteMaskEXT` after the bind
-        // (VUID-vkCmdDrawIndexed-None-08608).
-        of(&[
-            D::COLOR_BLEND_ENABLE_EXT,
-            D::COLOR_BLEND_EQUATION_EXT,
-            D::COLOR_WRITE_MASK_EXT,
-            D::BLEND_CONSTANTS,
-        ])
+        &FRAGMENT_OUTPUT_STATES
     }
 }
 
 /// The inline `VkShaderModuleCreateInfo` of each stage that has one
 /// (`maintenance5`), kept alive across the create call.
-fn inline_modules<'a>(stages: &[Stage<'a>]) -> Vec<Option<vk::ShaderModuleCreateInfo<'a>>> {
+fn inline_modules<'a>(
+    stages: &[Stage<'a>],
+) -> smallvec::SmallVec<[Option<vk::ShaderModuleCreateInfo<'a>>; 4]> {
     stages
         .iter()
         .map(|s| {
@@ -329,7 +337,7 @@ pub fn vertex_input(
     let part = vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE;
     let mut kind = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(part);
     let dynamic = states(part);
-    let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
+    let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(dynamic);
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
     let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology);
     let mut info = vk::GraphicsPipelineCreateInfo::default()
@@ -360,7 +368,7 @@ pub fn pre_raster(
     let part = vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS;
     let mut kind = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(part);
     let mut inline = inline_modules(stages);
-    let infos: Vec<vk::PipelineShaderStageCreateInfo<'_>> = stages
+    let infos: smallvec::SmallVec<[vk::PipelineShaderStageCreateInfo<'_>; 4]> = stages
         .iter()
         .zip(inline.iter_mut())
         .map(|(s, inline)| {
@@ -374,23 +382,9 @@ pub fn pre_raster(
     let has_mesh = stages
         .iter()
         .any(|s| s.stage == vk::ShaderStageFlags::MESH_EXT);
-    let dynamic: Vec<vk::DynamicState> = if has_mesh {
-        states(part)
-            .into_iter()
-            .filter(|s| {
-                !matches!(
-                    *s,
-                    vk::DynamicState::VERTEX_INPUT_EXT
-                        | vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE
-                        | vk::DynamicState::PRIMITIVE_TOPOLOGY
-                        | vk::DynamicState::PRIMITIVE_RESTART_ENABLE
-                )
-            })
-            .collect()
-    } else {
-        states(part)
-    };
-    let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
+    // `PRE_RASTER_STATES` contains only VIEWPORT and SCISSOR (none of the mesh-excluded states).
+    let dynamic = states(part);
+    let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(dynamic);
     let viewport = vk::PipelineViewportStateCreateInfo::default()
         .viewport_count(1)
         .scissor_count(1);
@@ -409,7 +403,7 @@ pub fn pre_raster(
     info.p_next = std::ptr::from_mut(&mut rendering).cast();
     let pipeline = create(device, layout.handle(), info, cache, Kind::PreRaster)?;
     if has_mesh {
-        crate::pipeline::register_mesh_pipeline(pipeline.handle());
+        pipeline.mark_mesh();
     }
     crate::indirect_clamp::writes::register_many(
         ash::vk::Handle::as_raw(pipeline.handle()),
@@ -434,7 +428,7 @@ pub fn fragment_shader(
     }
     let infos = [info_stage];
     let dynamic = states(part);
-    let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
+    let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(dynamic);
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
         .min_depth_bounds(0.0)
         .max_depth_bounds(1.0);
@@ -469,10 +463,10 @@ pub fn fragment_output(
     let part = vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_OUTPUT_INTERFACE;
     let mut kind = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(part);
     let dynamic = states(part);
-    let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
+    let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(dynamic);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-    let blends: Vec<vk::PipelineColorBlendAttachmentState> = color
+    let blends: smallvec::SmallVec<[vk::PipelineColorBlendAttachmentState; 8]> = color
         .iter()
         .map(|_| {
             vk::PipelineColorBlendAttachmentState::default()
@@ -517,7 +511,7 @@ pub fn link(
     optimized: bool,
     cache: vk::PipelineCache,
 ) -> Result<Pipeline, String> {
-    let raw: Vec<vk::Pipeline> = parts.iter().map(|p| p.handle()).collect();
+    let raw: smallvec::SmallVec<[vk::Pipeline; 4]> = parts.iter().map(|p| p.handle()).collect();
     let libraries = vk::PipelineLibraryCreateInfoKHR::default().libraries(&raw);
     let mut flags = if optimized {
         LINK_TIME_OPTIMIZATION
@@ -544,7 +538,7 @@ pub fn link(
         },
     )?;
     if has_mesh {
-        crate::pipeline::register_mesh_pipeline(pipeline.handle());
+        pipeline.mark_mesh();
     }
     let raw_handles: smallvec::SmallVec<[u64; 4]> =
         raw.iter().map(|&h| ash::vk::Handle::as_raw(h)).collect();
@@ -582,5 +576,64 @@ mod tests {
             part_flags_for(true, true, true),
             LIBRARY | RETAIN_LTO_INFO | vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT
         );
+    }
+
+    #[test]
+    fn static_part_states_match_pipeline_states_and_cover_every_entry() {
+        use vk::DynamicState as D;
+        use vk::GraphicsPipelineLibraryFlagsEXT as L;
+        let filter = |wanted: &[D]| -> Vec<D> {
+            PIPELINE_STATES
+                .iter()
+                .copied()
+                .filter(|s| wanted.contains(s))
+                .collect()
+        };
+        assert_eq!(
+            states(L::VERTEX_INPUT_INTERFACE),
+            filter(&[D::VERTEX_INPUT_EXT, D::PRIMITIVE_TOPOLOGY]).as_slice()
+        );
+        assert_eq!(
+            states(L::PRE_RASTERIZATION_SHADERS),
+            filter(&[D::VIEWPORT, D::SCISSOR]).as_slice()
+        );
+        assert_eq!(
+            states(L::FRAGMENT_SHADER),
+            filter(&[
+                D::DEPTH_TEST_ENABLE,
+                D::DEPTH_WRITE_ENABLE,
+                D::DEPTH_COMPARE_OP,
+                D::STENCIL_TEST_ENABLE,
+                D::STENCIL_OP,
+                D::STENCIL_COMPARE_MASK,
+                D::STENCIL_WRITE_MASK,
+                D::STENCIL_REFERENCE,
+            ])
+            .as_slice()
+        );
+        assert_eq!(
+            states(L::FRAGMENT_OUTPUT_INTERFACE),
+            filter(&[
+                D::COLOR_BLEND_ENABLE_EXT,
+                D::COLOR_BLEND_EQUATION_EXT,
+                D::COLOR_WRITE_MASK_EXT,
+                D::BLEND_CONSTANTS,
+            ])
+            .as_slice()
+        );
+        for s in states(L::PRE_RASTERIZATION_SHADERS) {
+            assert!(!matches!(
+                *s,
+                D::VERTEX_INPUT_EXT
+                    | D::VERTEX_INPUT_BINDING_STRIDE
+                    | D::PRIMITIVE_TOPOLOGY
+                    | D::PRIMITIVE_RESTART_ENABLE
+            ));
+        }
+        let total = states(L::VERTEX_INPUT_INTERFACE).len()
+            + states(L::PRE_RASTERIZATION_SHADERS).len()
+            + states(L::FRAGMENT_SHADER).len()
+            + states(L::FRAGMENT_OUTPUT_INTERFACE).len();
+        assert_eq!(total, PIPELINE_STATES.len());
     }
 }

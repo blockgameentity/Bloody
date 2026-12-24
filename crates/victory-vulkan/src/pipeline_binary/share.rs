@@ -41,7 +41,7 @@ pub(super) struct Id {
 }
 
 /// The identity of each of `binaries` that is big enough to share.
-pub(super) fn ids(binaries: &[Binary]) -> Vec<Option<Id>> {
+pub(super) fn ids(binaries: &[Binary]) -> smallvec::SmallVec<[Option<Id>; 4]> {
     binaries
         .iter()
         .map(|b| {
@@ -58,9 +58,9 @@ pub(super) fn ids(binaries: &[Binary]) -> Vec<Option<Id>> {
 #[derive(Debug)]
 pub(super) struct Set<H> {
     /// In the order of the entry's binaries.
-    pub handles: Vec<H>,
+    pub handles: smallvec::SmallVec<[H; 4]>,
     /// Those made for this create alone: destroyed after it.
-    pub owned: Vec<H>,
+    pub owned: smallvec::SmallVec<[H; 4]>,
     /// Whether any handle in `handles` stays on the shelf.
     pub shared: bool,
 }
@@ -83,8 +83,12 @@ impl<H> Default for Shelf<H> {
 impl<H: Copy> Shelf<H> {
     /// The handles of one entry: kept ones for the ids already on the shelf, the rest from
     /// `make(indices)` (one handle per index, in that order), the shareable ones of those kept.
-    pub fn assemble(&self, ids: &[Option<Id>], make: impl FnOnce(&[usize]) -> Result<Vec<H>, String>) -> Result<Set<H>, String> {
-        let mut found: Vec<Option<H>> = {
+    pub fn assemble(
+        &self,
+        ids: &[Option<Id>],
+        make: impl FnOnce(&[usize]) -> Result<smallvec::SmallVec<[H; 4]>, String>,
+    ) -> Result<Set<H>, String> {
+        let mut found: smallvec::SmallVec<[Option<H>; 4]> = {
             let held = self.held.lock();
             ids.iter().map(|id| id.as_ref().and_then(|id| held.iter().find(|(k, _)| k == id).map(|(_, h)| *h))).collect()
         };
@@ -96,8 +100,8 @@ impl<H: Copy> Shelf<H> {
                 self.reused_bytes.fetch_add(id.len as u64, Relaxed);
             }
         }
-        let missing: Vec<usize> = (0..ids.len()).filter(|&i| found[i].is_none()).collect();
-        let mut owned = Vec::new();
+        let missing: smallvec::SmallVec<[usize; 4]> = (0..ids.len()).filter(|&i| found[i].is_none()).collect();
+        let mut owned = smallvec::SmallVec::new();
         if !missing.is_empty() {
             let made = make(&missing)?;
             debug_assert_eq!(made.len(), missing.len());
@@ -216,7 +220,7 @@ mod tests {
             assert!(set.shared);
             assert_eq!(set.handles.len(), 2);
             assert_eq!(set.handles[1], 2, "the first create's dictionary object, every time");
-            assert_eq!(set.owned, vec![set.handles[0]]);
+            assert_eq!(set.owned.as_slice(), &[set.handles[0]]);
         }
         assert_eq!(made, vec![vec![0, 1], vec![0], vec![0]]);
         assert_eq!(shelf.counts(), (1, 2, 2 * MIN_BYTES as u64));
@@ -231,7 +235,7 @@ mod tests {
         assert_eq!(failed.unwrap_err(), "no");
         assert_eq!(shelf.counts().0, 0);
         for i in 0..MOST as u8 + 3 {
-            let set = shelf.assemble(&ids(&[binary(i, i, MIN_BYTES)]), |_| Ok(vec![u32::from(i)])).unwrap();
+            let set = shelf.assemble(&ids(&[binary(i, i, MIN_BYTES)]), |_| Ok(smallvec::smallvec![u32::from(i)])).unwrap();
             assert_eq!(set.owned.is_empty(), usize::from(i) < MOST);
         }
         assert_eq!(shelf.counts().0, MOST as u64);

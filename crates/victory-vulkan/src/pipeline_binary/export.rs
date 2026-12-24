@@ -28,7 +28,8 @@ pub(super) fn entry(device: &Device, shared: &Shared, pipeline: vk::Pipeline, ke
     if count.pipeline_binary_count == 0 {
         return Err("the pipeline has no binaries".to_owned());
     }
-    let mut handles = vec![vk::PipelineBinaryKHR::null(); count.pipeline_binary_count as usize];
+    let mut handles: smallvec::SmallVec<[vk::PipelineBinaryKHR; 4]> =
+        smallvec::smallvec![vk::PipelineBinaryKHR::null(); count.pipeline_binary_count as usize];
     let result = {
         let mut output = vk::PipelineBinaryHandlesInfoKHR::default().pipeline_binaries(&mut handles);
         // SAFETY: `handles` has room for the count the driver just gave.
@@ -63,15 +64,21 @@ fn data_of(device: &Device, shared: &Shared, binary: vk::PipelineBinaryKHR) -> R
     if size == 0 {
         return Err("vkGetPipelineBinaryDataKHR gave 0 bytes".to_owned());
     }
-    let mut data = vec![0u8; size];
-    // SAFETY: `data` has `size` bytes and outlives the call.
+    let mut data = Vec::<u8>::with_capacity(size);
+    let capacity = size;
+    // SAFETY: `data` has spare capacity for `size` bytes and outlives the call;
+    // `vkGetPipelineBinaryDataKHR` initializes `0..size` when returning `SUCCESS`.
     let result = unsafe {
         (shared.api.fp().get_pipeline_binary_data_khr)(dev, &info, &mut key, &mut size, data.as_mut_ptr().cast::<c_void>())
     };
     if result != vk::Result::SUCCESS {
         return Err(format!("vkGetPipelineBinaryDataKHR (data): {result}"));
     }
-    data.truncate(size);
+    if size > capacity {
+        return Err(format!("vkGetPipelineBinaryDataKHR returned {size} > {capacity}"));
+    }
+    // SAFETY: driver reported `SUCCESS` and wrote `size <= capacity` bytes.
+    unsafe { data.set_len(size) };
     let size = key.key_size as usize;
     if size == 0 || size > vk::MAX_PIPELINE_BINARY_KEY_SIZE_KHR {
         return Err(format!("a binary key of {size} bytes"));

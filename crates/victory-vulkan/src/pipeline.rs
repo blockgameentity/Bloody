@@ -188,15 +188,24 @@ pub fn set_binding_flags(
 static DESCRIPTOR_BUFFER_FALLBACK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Returns the device's descriptor-buffer properties when `VK_EXT_descriptor_buffer`
+/// is active and can host title sets.
+fn descriptor_buffer_props(device: &Device) -> Option<crate::descriptor::bound::Properties> {
+    if DESCRIPTOR_BUFFER_FALLBACK.load(std::sync::atomic::Ordering::Relaxed)
+        || !crate::descriptor::bound::enabled_on_device(device)
+    {
+        return None;
+    }
+    crate::descriptor::bound::Properties::query(device)
+        .ok()
+        .filter(|p| p.can_host_title_sets(PARAMETERS_SLICES, SAMPLED_COUNT))
+}
+
 /// Whether `device` should create title layouts & pipelines with
 /// `VK_EXT_descriptor_buffer` (`VICTORY_DESCRIPTOR_BUFFER != 0` and driver
 /// properties satisfy Set 0 / Set 1 / Set 2 limits).
 pub fn descriptor_buffer_active(device: &Device) -> bool {
-    !DESCRIPTOR_BUFFER_FALLBACK.load(std::sync::atomic::Ordering::Relaxed)
-        && crate::descriptor::bound::enabled_on_device(device)
-        && crate::descriptor::bound::Properties::query(device)
-            .ok()
-            .is_some_and(|p| p.can_host_title_sets(PARAMETERS_SLICES, SAMPLED_COUNT))
+    descriptor_buffer_props(device).is_some()
 }
 
 /// Set 1 binding 1: the S# sampler array (`sampler_state`).
@@ -291,25 +300,24 @@ impl Layout {
     /// cleanly to Vulkan 1.4 `pushDescriptor` (or pooled `STORAGE_BUFFER_DYNAMIC`)
     /// + `VkDescriptorSet`s for Set 1 and Set 2.
     pub fn new(device: &Device) -> Result<Layout, String> {
-        let mut use_descriptor_buffer = descriptor_buffer_active(device);
+        let db_props = descriptor_buffer_props(device);
+        let mut use_descriptor_buffer = db_props.is_some();
         // `VICTORY_PUSH_DESCRIPTORS=0`: use pooled descriptor sets for the
         // parameter block instead of Vulkan 1.4's push descriptors (fallback path).
         let want_push = device.extensions.push_descriptor
             && std::env::var_os("VICTORY_PUSH_DESCRIPTORS").is_none_or(|v| v != "0");
         let mut push_parameters = !use_descriptor_buffer && want_push;
         let mut sets = create_title_set_layouts(device, use_descriptor_buffer, push_parameters)?;
-        if use_descriptor_buffer {
-            let plan_ok = crate::descriptor::bound::Properties::query(device).and_then(|props| {
-                crate::descriptor::bound::SetBufferPlan::from_layouts(
-                    device,
-                    props,
-                    sets[0],
-                    sets[1],
-                    sets[2],
-                    PARAMETERS_SLICES,
-                    SAMPLED_COUNT,
-                )
-            });
+        if let Some(props) = db_props {
+            let plan_ok = crate::descriptor::bound::SetBufferPlan::from_layouts(
+                device,
+                props,
+                sets[0],
+                sets[1],
+                sets[2],
+                PARAMETERS_SLICES,
+                SAMPLED_COUNT,
+            );
             if let Err(why) = plan_ok {
                 tracing::warn!(
                     %why,
@@ -605,17 +613,23 @@ impl Sets {
             .image_view(image)
             .sampler(sampler)
             .image_layout(layout);
-        let info = vec![one; SAMPLED_COUNT as usize];
-        let write = [vk::WriteDescriptorSet::default()
-            .dst_set(set)
-            .dst_binding(SAMPLED_BINDING)
-            .dst_array_element(0)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .image_info(&info)];
-        // SAFETY: the write names a set this pool owns, a binding the layout
-        // declares, and an image-info array that outlives the call; the view
-        // and sampler belong to the caller and outlive the set.
-        unsafe { self.device.update_descriptor_sets(&write, &[]) };
+        const CHUNK: u32 = 1024;
+        let chunk = [one; CHUNK as usize];
+        let mut offset = 0u32;
+        while offset < SAMPLED_COUNT {
+            let count = (SAMPLED_COUNT - offset).min(CHUNK);
+            let write = [vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(SAMPLED_BINDING)
+                .dst_array_element(offset)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&chunk[..count as usize])];
+            // SAFETY: the write names a set this pool owns, a binding the layout
+            // declares, and an image-info array that outlives the call; the view
+            // and sampler belong to the caller and outlive the set.
+            unsafe { self.device.update_descriptor_sets(&write, &[]) };
+            offset += count;
+        }
         Ok(())
     }
 }
@@ -949,19 +963,47 @@ pub fn read_parameter_span(offset: u64, len: u64) -> Option<Vec<u8>> {
     Some(out)
 }
 
+const PARAMETER_SLICE_WORDS: usize = (PARAMETERS_SLICES as usize).div_ceil(64);
+
+/// Marks the 1 KiB parameter slices touched by each `(byte_offset, byte_span)` pair in a bitset.
+fn mark_slice_bits(offsets: impl IntoIterator<Item = (u64, u64)>) -> [u64; PARAMETER_SLICE_WORDS] {
+    let mut bits = [0u64; PARAMETER_SLICE_WORDS];
+    for (off, span) in offsets {
+        let first = off / PARAMETERS_SLICE_BYTES;
+        if first >= PARAMETERS_SLICES {
+            continue;
+        }
+        let last = (off.saturating_add(span.max(1) - 1) / PARAMETERS_SLICE_BYTES)
+            .min(PARAMETERS_SLICES - 1);
+        for s in first..=last {
+            let idx = s as usize;
+            bits[idx / 64] |= 1u64 << (idx % 64);
+        }
+    }
+    bits
+}
+
 pub fn read_parameter_slices(offsets: impl IntoIterator<Item = (u64, u64)>) -> Option<Vec<u8>> {
     let base = PARAMETERS.get()?;
     let mut out = vec![0u8; PARAMETERS_BYTES as usize];
-    let mut slices = std::collections::BTreeSet::new();
-    for (off, span) in offsets {
-        let first = off / PARAMETERS_SLICE_BYTES;
-        let last = off.saturating_add(span.max(1) - 1) / PARAMETERS_SLICE_BYTES;
-        slices.extend(first..=last.min(PARAMETERS_SLICES - 1));
-    }
-    for s in slices.into_iter().filter(|s| *s < PARAMETERS_SLICES) {
-        let at = (s * PARAMETERS_SLICE_BYTES) as usize;
-        // SAFETY: `at + slice` is inside the ring (`s < PARAMETERS_SLICES`), mapped for the process's life.
-        unsafe { std::ptr::copy_nonoverlapping((base + at) as *const u8, out.as_mut_ptr().add(at), PARAMETERS_SLICE_BYTES as usize) };
+    let bits = mark_slice_bits(offsets);
+    for (word_idx, mut word) in bits.into_iter().enumerate() {
+        while word != 0 {
+            let bit = word.trailing_zeros() as usize;
+            word &= word - 1;
+            let s = word_idx * 64 + bit;
+            if s < PARAMETERS_SLICES as usize {
+                let at = s * PARAMETERS_SLICE_BYTES as usize;
+                // SAFETY: `at + slice` is inside the ring (`s < PARAMETERS_SLICES`), mapped for the process's life.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        (base + at) as *const u8,
+                        out.as_mut_ptr().add(at),
+                        PARAMETERS_SLICE_BYTES as usize,
+                    )
+                };
+            }
+        }
     }
     Some(out)
 }
@@ -1069,12 +1111,29 @@ unsafe fn fill_slice(
     serial: u64,
 ) {
     unsafe {
+        const SLOTS: usize = (PARAMETERS_SLICE_BYTES / 8) as usize;
+        const SEEN_SERIAL: u8 = 1 << 0;
+        const SEEN_INDEX_OR_PTR: u8 = 1 << 1;
+        const SEEN_STAMP: u8 = 1 << 2;
+        const SEEN_MESH_PROBE: u8 = 1 << 3;
+        const _: () = assert!(POINTER_CHECK_SLOT == SLICE_INDEX_SLOT);
+        let mut seen = 0u8;
         for &(slot, value) in words {
-            let at = slot as usize * 8;
-            if at + 8 > PARAMETERS_SLICE_BYTES as usize {
+            let idx = slot as usize;
+            if idx >= SLOTS {
                 continue;
             }
-            u64_ptr.add(slot as usize).write_unaligned(value);
+            if slot == SLICE_SERIAL_SLOT {
+                seen |= SEEN_SERIAL;
+            } else if slot == SLICE_INDEX_SLOT {
+                seen |= SEEN_INDEX_OR_PTR;
+            } else if slot == SLICE_STAMP_SLOT {
+                seen |= SEEN_STAMP;
+            }
+            if slot == crate::mesh_probe::SLOT {
+                seen |= SEEN_MESH_PROBE;
+            }
+            u64_ptr.add(idx).write_unaligned(value);
         }
         // `VICTORY_PTR_CHECK`: the guard reads the imported-range table's
         // address from [`POINTER_CHECK_SLOT`], so every slice carries it. Only
@@ -1082,18 +1141,14 @@ unsafe fn fill_slice(
         // wrote there and the guard's null test refuses every access, so an
         // unchecked run is unaffected.
         if ptr_check_enabled()
-            && !words.iter().any(|(slot, _)| *slot == POINTER_CHECK_SLOT)
+            && (seen & SEEN_INDEX_OR_PTR) == 0
             && let Some(address) = crate::sanitize::table_address()
         {
             u64_ptr
                 .add(POINTER_CHECK_SLOT as usize)
                 .write_unaligned(address);
         }
-        if is_stamping
-            && !words
-                .iter()
-                .any(|(slot, _)| *slot == SLICE_STAMP_SLOT || *slot == SLICE_INDEX_SLOT)
-        {
+        if is_stamping && (seen & (SEEN_STAMP | SEEN_INDEX_OR_PTR)) == 0 {
             let seq = SLICE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             LAST_STAMP.store(seq, std::sync::atomic::Ordering::Relaxed);
             u64_ptr
@@ -1105,12 +1160,14 @@ unsafe fn fill_slice(
         }
         // `VICTORY_MESH_PROBE`: the counter buffer, in the slot the stamping would take.
         if !is_stamping
+            && (seen & SEEN_MESH_PROBE) == 0
             && let Some(address) = crate::mesh_probe::address()
-            && !words.iter().any(|(slot, _)| *slot == crate::mesh_probe::SLOT)
         {
-            u64_ptr.add(crate::mesh_probe::SLOT as usize).write_unaligned(address);
+            u64_ptr
+                .add(crate::mesh_probe::SLOT as usize)
+                .write_unaligned(address);
         }
-        if is_stamping && !words.iter().any(|(slot, _)| *slot == SLICE_SERIAL_SLOT) {
+        if is_stamping && (seen & SEEN_SERIAL) == 0 {
             u64_ptr
                 .add(SLICE_SERIAL_SLOT as usize)
                 .write_unaligned(serial);
@@ -1496,6 +1553,10 @@ impl Bound {
             db.write_sampled(slot, image, self._stand_in.sampler(), layout);
             return;
         }
+        self.write_sampled_descriptor(slot, image, layout);
+    }
+
+    fn write_sampled_descriptor(&self, slot: u32, image: vk::ImageView, layout: vk::ImageLayout) {
         let Some(set) = self.sampled_set() else {
             return;
         };
@@ -1527,7 +1588,7 @@ impl Bound {
             db.clear_sampled(slot);
             return;
         }
-        self.update_sampled(slot, self._stand_in.view(), StandIn::layout());
+        self.write_sampled_descriptor(slot, self._stand_in.view(), StandIn::layout());
     }
 
     /// Writes a UAV into slot `slot` (`1..SAMPLED_COUNT`) of Set 2, in the
@@ -1546,6 +1607,11 @@ impl Bound {
             db.write_storage(slot, vk::ImageView::from_raw(view_raw));
             return;
         }
+        self.write_storage_descriptor(slot, view_raw);
+    }
+
+    fn write_storage_descriptor(&self, slot: u32, view_raw: u64) {
+        use ash::vk::Handle as _;
         let Some(set) = self.storage_set() else { return };
         let info = [vk::DescriptorImageInfo::default()
             .image_view(vk::ImageView::from_raw(view_raw))
@@ -1570,12 +1636,14 @@ impl Bound {
         if slot == 0 || slot >= SAMPLED_COUNT {
             return;
         }
+        let stand_in_raw = self._stand_in.storage_view().as_raw();
         crate::capture::shadow::note_storage(slot, 0);
         if let Some(ref db) = self.desc_buffers {
             db.clear_storage(slot);
             return;
         }
-        self.update_storage_raw(slot, self._stand_in.storage_view().as_raw());
+        crate::desc_heap::sets::storage(slot, stand_in_raw);
+        self.write_storage_descriptor(slot, stand_in_raw);
     }
 
     /// Learns the console sampler words `words` (`VICTORY_SAMPLER_STATE=1`): the
@@ -1883,7 +1951,28 @@ pub struct Pipeline {
     binary_bytes: u64,
     /// The driver object was destroyed ahead of the drop ([`Pipeline::destroy_early`]).
     gone: std::sync::atomic::AtomicBool,
+    /// Whether this pipeline's handle is registered in the mesh-pipeline set.
+    is_mesh: std::sync::atomic::AtomicBool,
 }
+
+/// Dynamic states for mesh-shader graphics pipelines: `PIPELINE_STATES` without
+/// vertex-input / primitive-topology states.
+const MESH_PIPELINE_STATES: [vk::DynamicState; 14] = [
+    vk::DynamicState::VIEWPORT,
+    vk::DynamicState::SCISSOR,
+    vk::DynamicState::COLOR_BLEND_ENABLE_EXT,
+    vk::DynamicState::COLOR_BLEND_EQUATION_EXT,
+    vk::DynamicState::COLOR_WRITE_MASK_EXT,
+    vk::DynamicState::DEPTH_TEST_ENABLE,
+    vk::DynamicState::DEPTH_WRITE_ENABLE,
+    vk::DynamicState::DEPTH_COMPARE_OP,
+    vk::DynamicState::STENCIL_TEST_ENABLE,
+    vk::DynamicState::STENCIL_OP,
+    vk::DynamicState::STENCIL_COMPARE_MASK,
+    vk::DynamicState::STENCIL_WRITE_MASK,
+    vk::DynamicState::STENCIL_REFERENCE,
+    vk::DynamicState::BLEND_CONSTANTS,
+];
 
 impl Pipeline {
     /// A graphics pipeline from `stages` into `color` targets and, when
@@ -1908,17 +1997,18 @@ impl Pipeline {
             return Err("a graphics pipeline needs a stage".to_owned());
         }
         // Vulkan 1.4 `maintenance5`: keep inline `VkShaderModuleCreateInfo`
-        // structs alive in a fixed-size Vec so their pointers remain valid
-        // across `vkCreateGraphicsPipelines`.
-        let mut inline_modules: Vec<Option<vk::ShaderModuleCreateInfo<'_>>> = stages
-            .iter()
-            .map(|s| {
-                s.module
-                    .inline_code()
-                    .map(|code| vk::ShaderModuleCreateInfo::default().code(code))
-            })
-            .collect();
-        let infos: Vec<vk::PipelineShaderStageCreateInfo<'_>> = stages
+        // structs alive in a SmallVec so their pointers remain valid
+        // across `vkCreateGraphicsPipelines` without heap-allocating for common stage counts.
+        let mut inline_modules: smallvec::SmallVec<[Option<vk::ShaderModuleCreateInfo<'_>>; 4]> =
+            stages
+                .iter()
+                .map(|s| {
+                    s.module
+                        .inline_code()
+                        .map(|code| vk::ShaderModuleCreateInfo::default().code(code))
+                })
+                .collect();
+        let infos: smallvec::SmallVec<[vk::PipelineShaderStageCreateInfo<'_>; 4]> = stages
             .iter()
             .zip(inline_modules.iter_mut())
             .map(|(s, inline)| {
@@ -1955,24 +2045,12 @@ impl Pipeline {
         let has_mesh = stages
             .iter()
             .any(|s| s.stage == vk::ShaderStageFlags::MESH_EXT);
-        let dynamic: Vec<vk::DynamicState> = if has_mesh {
-            crate::dynamic::PIPELINE_STATES
-                .iter()
-                .copied()
-                .filter(|s| {
-                    !matches!(
-                        *s,
-                        vk::DynamicState::VERTEX_INPUT_EXT
-                            | vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE
-                            | vk::DynamicState::PRIMITIVE_TOPOLOGY
-                            | vk::DynamicState::PRIMITIVE_RESTART_ENABLE
-                    )
-                })
-                .collect()
+        let dynamic: &[vk::DynamicState] = if has_mesh {
+            &MESH_PIPELINE_STATES
         } else {
-            crate::dynamic::PIPELINE_STATES.to_vec()
+            &crate::dynamic::PIPELINE_STATES
         };
-        let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
+        let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(dynamic);
         // Culling is the console's: a title that culls back faces gets the
         // same winding rule it was compiled for, and one that culls nothing
         // (the default here) draws every triangle.
@@ -1991,7 +2069,7 @@ impl Pipeline {
             .min_depth_bounds(0.0)
             .max_depth_bounds(1.0);
         // Blend enable and equation are dynamic; every channel is written.
-        let blends: Vec<vk::PipelineColorBlendAttachmentState> = color
+        let blends: smallvec::SmallVec<[vk::PipelineColorBlendAttachmentState; 8]> = color
             .iter()
             .map(|_| {
                 vk::PipelineColorBlendAttachmentState::default()
@@ -2052,20 +2130,21 @@ impl Pipeline {
         match created {
             Ok(pipelines) => match pipelines.first() {
                 Some(pipeline) => {
-                    if has_mesh {
-                        register_mesh_pipeline(*pipeline);
-                    }
                     crate::indirect_clamp::writes::register_many(
                         vk::Handle::as_raw(*pipeline),
                         stages.iter().map(|s| s.module.code()),
                     );
-                    Ok(Pipeline::new(
+                    let built = Pipeline::new(
                         device,
                         *pipeline,
                         layout.handle(),
                         vk::PipelineBindPoint::GRAPHICS,
                         crate::pipeline_live::LiveKind::Whole,
-                    ))
+                    );
+                    if has_mesh {
+                        built.mark_mesh();
+                    }
+                    Ok(built)
                 }
                 None => Err("vkCreateGraphicsPipelines made nothing".to_owned()),
             },
@@ -2082,6 +2161,12 @@ impl Pipeline {
         kind: crate::pipeline_live::LiveKind,
     ) -> Pipeline {
         Pipeline::new(device, pipeline, layout, vk::PipelineBindPoint::GRAPHICS, kind)
+    }
+
+    /// Records that this pipeline was built with `VK_EXT_mesh_shader`.
+    pub(crate) fn mark_mesh(&self) {
+        self.is_mesh.store(true, std::sync::atomic::Ordering::Relaxed);
+        register_mesh_pipeline(self.pipeline);
     }
 
     /// The handle a bind call takes.
@@ -2127,23 +2212,145 @@ impl Pipeline {
     }
 }
 
-/// Raw handles of live graphics pipelines built with `VK_EXT_mesh_shader`.
-fn mesh_pipelines() -> &'static parking_lot::RwLock<std::collections::HashSet<u64>> {
-    static SET: std::sync::OnceLock<parking_lot::RwLock<std::collections::HashSet<u64>>> =
-        std::sync::OnceLock::new();
-    SET.get_or_init(|| parking_lot::RwLock::new(std::collections::HashSet::new()))
+/// Fast non-cryptographic hasher for raw `u64` Vulkan handles (avoids SipHash).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct U64BuildHasher;
+
+#[derive(Default)]
+pub(crate) struct U64Hasher(u64);
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+#[inline(always)]
+pub(crate) fn hash_u64(x: u64) -> u64 {
+    let z = x.wrapping_mul(FX_K);
+    z ^ (z >> 32)
+}
+
+impl std::hash::Hasher for U64Hasher {
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(FX_K);
+        }
+        self.0 = h;
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = hash_u64(self.0.rotate_left(5) ^ i);
+    }
+
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+impl std::hash::BuildHasher for U64BuildHasher {
+    type Hasher = U64Hasher;
+
+    #[inline(always)]
+    fn build_hasher(&self) -> Self::Hasher {
+        U64Hasher(0)
+    }
+}
+
+const MESH_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct MeshShard {
+    count: std::sync::atomic::AtomicUsize,
+    set: parking_lot::RwLock<Option<std::collections::HashSet<u64, U64BuildHasher>>>,
+}
+
+impl MeshShard {
+    const fn new() -> Self {
+        Self {
+            count: std::sync::atomic::AtomicUsize::new(0),
+            set: parking_lot::RwLock::new(None),
+        }
+    }
+
+    fn insert(&self, raw: u64) -> bool {
+        let mut guard = self.set.write();
+        let set = guard.get_or_insert_with(|| std::collections::HashSet::with_hasher(U64BuildHasher));
+        if set.insert(raw) {
+            self.count.fetch_add(1, std::sync::atomic::Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove(&self, raw: u64) -> bool {
+        if self.count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return false;
+        }
+        let mut guard = self.set.write();
+        if let Some(set) = guard.as_mut()
+            && set.remove(&raw)
+        {
+            self.count.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
+    fn contains(&self, raw: u64) -> bool {
+        if self.count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.set
+            .read()
+            .as_ref()
+            .is_some_and(|set| set.contains(&raw))
+    }
+}
+
+/// Sharded registry of live graphics pipelines built with `VK_EXT_mesh_shader`.
+static MESH_PIPELINES: [MeshShard; MESH_SHARDS] = [const { MeshShard::new() }; MESH_SHARDS];
+static MESH_PIPELINE_TOTAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline(always)]
+fn mesh_shard(raw: u64) -> &'static MeshShard {
+    &MESH_PIPELINES[(hash_u64(raw) as usize) & (MESH_SHARDS - 1)]
 }
 
 pub(crate) fn register_mesh_pipeline(pipeline: vk::Pipeline) {
     use ash::vk::Handle;
-    mesh_pipelines().write().insert(pipeline.as_raw());
+    let raw = pipeline.as_raw();
+    if raw == 0 {
+        return;
+    }
+    if mesh_shard(raw).insert(raw) {
+        MESH_PIPELINE_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub(crate) fn unregister_mesh_pipeline(pipeline: vk::Pipeline) {
+    use ash::vk::Handle;
+    let raw = pipeline.as_raw();
+    if raw == 0 || MESH_PIPELINE_TOTAL.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    if mesh_shard(raw).remove(raw) {
+        MESH_PIPELINE_TOTAL.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Whether `pipeline` was created with a `Stage::Mesh` (`VK_EXT_mesh_shader`).
+#[inline(always)]
 pub(crate) fn is_mesh_pipeline(pipeline: vk::Pipeline) -> bool {
     use ash::vk::Handle;
     let raw = pipeline.as_raw();
-    raw != 0 && mesh_pipelines().read().contains(&raw)
+    if raw == 0 || MESH_PIPELINE_TOTAL.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
+    mesh_shard(raw).contains(raw)
 }
 
 impl Drop for Pipeline {
@@ -2378,5 +2585,75 @@ mod tests {
         assert_eq!(next_publish_serial(false), 0);
         assert_eq!(PUBLISH_SERIAL.0.load(Ordering::Relaxed), before);
         assert!(next_publish_serial(true) > before);
+    }
+
+    #[test]
+    fn mesh_pipeline_states_match_filtered_pipeline_states() {
+        let expected: Vec<vk::DynamicState> = crate::dynamic::PIPELINE_STATES
+            .iter()
+            .copied()
+            .filter(|s| {
+                !matches!(
+                    *s,
+                    vk::DynamicState::VERTEX_INPUT_EXT
+                        | vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE
+                        | vk::DynamicState::PRIMITIVE_TOPOLOGY
+                        | vk::DynamicState::PRIMITIVE_RESTART_ENABLE
+                )
+            })
+            .collect();
+        assert_eq!(MESH_PIPELINE_STATES.as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    fn sharded_mesh_registry_tracks_register_unregister_and_spreads_aligned_handles() {
+        use ash::vk::Handle as _;
+        let mut shards_hit = 0u32;
+        for i in 1..=64u64 {
+            let h = i << 12; // page-aligned handle pattern
+            shards_hit |= 1u32 << ((hash_u64(h) as usize) & (MESH_SHARDS - 1));
+        }
+        assert!(shards_hit.count_ones() >= 12, "expected good shard spread: {shards_hit:#x}");
+
+        let p1 = vk::Pipeline::from_raw(0x1000_0001_0000);
+        let p2 = vk::Pipeline::from_raw(0x1000_0002_0000);
+        assert!(!is_mesh_pipeline(vk::Pipeline::null()));
+        assert!(!is_mesh_pipeline(p1));
+        register_mesh_pipeline(p1);
+        register_mesh_pipeline(p1); // idempotent duplicate
+        register_mesh_pipeline(p2);
+        assert!(is_mesh_pipeline(p1));
+        assert!(is_mesh_pipeline(p2));
+        unregister_mesh_pipeline(p1);
+        assert!(!is_mesh_pipeline(p1));
+        assert!(is_mesh_pipeline(p2));
+        unregister_mesh_pipeline(p1); // idempotent remove
+        unregister_mesh_pipeline(p2);
+        assert!(!is_mesh_pipeline(p2));
+        assert!(std::mem::align_of::<MeshShard>() >= 64);
+    }
+
+    #[test]
+    fn mark_slice_bits_marks_only_requested_unique_in_range_slices() {
+        let bits = mark_slice_bits([
+            (0, 16),
+            (5 * PARAMETERS_SLICE_BYTES, PARAMETERS_SLICE_BYTES),
+            (5 * PARAMETERS_SLICE_BYTES + 128, 32), // duplicate slice 5
+            (63 * PARAMETERS_SLICE_BYTES + 1000, 100), // spans slice 63 and 64
+            ((PARAMETERS_SLICES - 1) * PARAMETERS_SLICE_BYTES, 8),
+            (PARAMETERS_SLICES * PARAMETERS_SLICE_BYTES, 16), // out of range, skipped
+            (0, 0), // zero span still touches first slice
+        ]);
+
+        let expected = [0usize, 5, 63, 64, PARAMETERS_SLICES as usize - 1];
+        let mut got = Vec::new();
+        for (word_idx, mut word) in bits.into_iter().enumerate() {
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                got.push(word_idx * 64 + bit);
+            }
+        }
+        assert_eq!(got, expected);
     }
 }

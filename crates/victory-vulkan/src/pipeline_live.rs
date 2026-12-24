@@ -133,7 +133,8 @@ pub fn counts() -> Vec<(String, u64)> {
 
 /// Old raw handle -> its replacement. Entries stay for the run (8 + 8 bytes each) and go when a
 /// new pipeline gets the old raw value ([`note_made`]).
-static SUPERSEDED: RwLock<Option<HashMap<u64, u64>>> = RwLock::new(None);
+type SupersededMap = HashMap<u64, u64, crate::pipeline::U64BuildHasher>;
+static SUPERSEDED: RwLock<Option<SupersededMap>> = RwLock::new(None);
 /// `SUPERSEDED.len()`, so a bind with nothing superseded takes no lock.
 static ENTRIES: AtomicUsize = AtomicUsize::new(0);
 static REDIRECTED: AtomicU64 = AtomicU64::new(0);
@@ -145,7 +146,7 @@ pub fn supersede(old: u64, new: u64) {
         return;
     }
     let mut guard = SUPERSEDED.write();
-    let map = guard.get_or_insert_with(HashMap::new);
+    let map = guard.get_or_insert_with(|| HashMap::with_hasher(crate::pipeline::U64BuildHasher));
     for target in map.values_mut().filter(|t| **t == old) {
         *target = new;
     }

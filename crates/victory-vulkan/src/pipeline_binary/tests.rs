@@ -271,3 +271,31 @@ fn store_only_is_scoped_to_the_closure_and_the_miss_flag_is_taken_once() {
     });
     assert!(!STORE_ONLY.get());
 }
+
+#[test]
+fn pipeline_key_validates_bounds_and_derefs_to_slice() {
+    let raw = import::key_of(&[0x5a; 16]);
+    let key = import::PipelineKey::from_vk(&raw).expect("valid 16-byte key");
+    assert_eq!(&*key, &[0x5a; 16][..]);
+
+    let empty = vk::PipelineBinaryKeyKHR { key_size: 0, ..Default::default() };
+    assert!(import::PipelineKey::from_vk(&empty).is_err());
+
+    let too_large = vk::PipelineBinaryKeyKHR {
+        key_size: (vk::MAX_PIPELINE_BINARY_KEY_SIZE_KHR + 1) as u32,
+        ..Default::default()
+    };
+    assert!(import::PipelineKey::from_vk(&too_large).is_err());
+}
+
+#[test]
+fn transient_matches_ascii_case_insensitively_without_allocating() {
+    assert!(transient("DRIVER: An UnKnOwN ErRoR happened"));
+    assert!(transient("vkCreatePipelineBinariesKHR: error_unknown"));
+    assert!(transient("OUT_OF_DEVICE_MEMORY"));
+    assert!(transient("Out_Of_Host_Memory"));
+    assert!(transient("ALLOCATION HAS FAILED"));
+    assert!(!transient(""));
+    assert!(!transient("short"));
+    assert!(!transient("VK_ERROR_FORMAT_NOT_SUPPORTED"));
+}

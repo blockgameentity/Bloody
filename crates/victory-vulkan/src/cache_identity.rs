@@ -30,7 +30,10 @@ const READ: usize = 28 + 32;
 
 /// `header hex : length` of the file at `path` (`-` when it cannot be read).
 pub fn file_identity(path: &Path) -> String {
-    let (Ok(mut f), Ok(meta)) = (std::fs::File::open(path), std::fs::metadata(path)) else {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return "-".to_owned();
+    };
+    let Ok(meta) = f.metadata() else {
         return "-".to_owned();
     };
     let mut head = [0u8; READ];
@@ -41,13 +44,28 @@ pub fn file_identity(path: &Path) -> String {
             Ok(n) => got += n,
         }
     }
-    let hex: String = head[..got].iter().map(|b| format!("{b:02x}")).collect();
-    format!("{hex}:{}", meta.len())
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(got * 2 + 21);
+    for &b in &head[..got] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out.push(':');
+    use std::fmt::Write as _;
+    let _ = write!(out, "{}", meta.len());
+    out
 }
 
 /// The identity of every file of [`FILES`] under `dir`, space separated.
 pub fn identity(dir: &Path) -> String {
-    FILES.iter().map(|rel| file_identity(&dir.join(rel))).collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(FILES.len() * (READ * 2 + 22));
+    for (i, rel) in FILES.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(&file_identity(&dir.join(rel)));
+    }
+    out
 }
 
 /// The binary store's identity file (`victory_pipeline::ID_FILE`), for
@@ -86,15 +104,38 @@ pub fn index_is_binary(name: &str) -> bool {
     name.ends_with(".binary.idx")
 }
 
-/// The part of a header that does not move when the cache grows: everything
-/// but our data-length field, for a file in our format; the whole header for
-/// any other file.
-fn stable(header: &str) -> String {
+/// The part of a header that does not move when the cache grows, as `(prefix, suffix)`:
+/// everything except our data-length field for a file in our format; `(header, "")` otherwise.
+fn stable_parts(header: &str) -> (&str, &str) {
     if header.starts_with(MAGIC_HEX) && header.len() >= LENGTH_HEX.end {
-        format!("{}{}", &header[..LENGTH_HEX.start], &header[LENGTH_HEX.end..])
+        (&header[..LENGTH_HEX.start], &header[LENGTH_HEX.end..])
     } else {
-        header.to_owned()
+        (header, "")
     }
+}
+
+/// Returns whether `(a0, a1)` equals `(b0, b1)` when concatenated, without allocating.
+#[inline]
+fn concat_eq(a: (&str, &str), b: (&str, &str)) -> bool {
+    let (a0, a1) = (a.0.as_bytes(), a.1.as_bytes());
+    let (b0, b1) = (b.0.as_bytes(), b.1.as_bytes());
+    if a0.len() + a1.len() != b0.len() + b1.len() {
+        return false;
+    }
+    a0.iter().chain(a1).eq(b0.iter().chain(b1))
+}
+
+/// Returns whether `(a0, a1)` is a strict prefix of `(b0, b1)` when concatenated, without allocating.
+#[inline]
+fn concat_is_strict_prefix(a: (&str, &str), b: (&str, &str)) -> bool {
+    let (a0, a1) = (a.0.as_bytes(), a.1.as_bytes());
+    let (b0, b1) = (b.0.as_bytes(), b.1.as_bytes());
+    a0.len() + a1.len() < b0.len() + b1.len()
+        && a0
+            .iter()
+            .chain(a1)
+            .zip(b0.iter().chain(b1))
+            .all(|(x, y)| x == y)
 }
 
 /// Whether one file's identity still holds: same stable header (an index
@@ -103,8 +144,9 @@ fn stable(header: &str) -> String {
 fn part_holds(recorded: &str, now: &str) -> bool {
     match (recorded.split_once(':'), now.split_once(':')) {
         (Some((rh, rl)), Some((nh, nl))) => {
-            let (rs, ns) = (stable(rh), stable(nh));
-            let header = rs == ns || (rh.starts_with(MAGIC_HEX) && rs.len() < ns.len() && ns.starts_with(&rs));
+            let (rs, ns) = (stable_parts(rh), stable_parts(nh));
+            let header = concat_eq(rs, ns)
+                || (rh.starts_with(MAGIC_HEX) && concat_is_strict_prefix(rs, ns));
             header && nl.parse::<u64>().unwrap_or(0) >= rl.parse::<u64>().unwrap_or(u64::MAX)
         }
         (None, None) => recorded == now,
@@ -116,8 +158,19 @@ fn part_holds(recorded: &str, now: &str) -> bool {
 /// directory whose identity is `now`. Space-separated words that are not file
 /// identities (`translator=...`) must match exactly.
 pub fn holds(recorded: &str, now: &str) -> bool {
-    let (a, b): (Vec<&str>, Vec<&str>) = (recorded.split(' ').collect(), now.split(' ').collect());
-    a.len() == b.len() && a.iter().zip(&b).all(|(r, n)| part_holds(r, n))
+    let mut a = recorded.split(' ');
+    let mut b = now.split(' ');
+    loop {
+        match (a.next(), b.next()) {
+            (Some(r), Some(n)) => {
+                if !part_holds(r, n) {
+                    return false;
+                }
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -61,6 +61,7 @@ impl Pipeline {
             kind,
             binary_bytes,
             gone: std::sync::atomic::AtomicBool::new(false),
+            is_mesh: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -78,7 +79,9 @@ impl Pipeline {
         }
         crate::desc_heap::pipeline::unregister(self.pipeline);
         crate::wg_fold::forget(self.pipeline);
-        super::mesh_pipelines().write().remove(&vk::Handle::as_raw(self.pipeline));
+        if self.is_mesh.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            super::unregister_mesh_pipeline(self.pipeline);
+        }
         crate::pipeline_live::note_destroyed(self.kind, self.binary_bytes);
         // SAFETY: this object created the pipeline on this device, and `gone` made this the one
         // destroy; the caller says no submission names it.
