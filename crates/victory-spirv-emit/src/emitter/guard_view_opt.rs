@@ -15,12 +15,16 @@
 //!    - `W >= 2`: `%r_lim = umax(%reach, W - 1) - (W - 1)` (cached at LCA of uses)
 //!    - 6-inst (`W >= 1`): `%M = umin(%len, %r_lim)` (cached at LCA), `%ok = OpULessThan %bool %off %M`
 //!    Exact for all `u32` `(off, len, reach)` including `0` and `u32::MAX` (no overflow/underflow).
+//! 3. **Lane-condition chains ([`bool_chains`])**: `simplify_view_guards` also shares the
+//!    nested `OpLogicalAnd`/`OpLogicalOr` chains the emitter rebuilds at every level.
 //! 2. **Dominating pure-ALU CSE (`cse_pure_dom`)**: dominator-tree value numbering for pure,
 //!    total, undecorated ops (`FAbs`, `FOrdLessThan`, `UMin`, `UMax`, `ULessThan`,
 //!    `UGreaterThanEqual`, `ULessThanEqual`, `ISub`, `LogicalOr`, `LogicalAnd`), eliminating
 //!    duplicate `flushed_zero` checks (`FAbs` + `OpFOrdLessThan`) and shared guard arithmetic.
 
 use std::collections::{HashMap, HashSet};
+
+mod bool_chains;
 
 use victory_spirv::opt::{defined_id_index, rewrite_uses};
 
@@ -110,9 +114,15 @@ fn match_guard(
     Some(GuardMatch { ok_inst_idx, ok_id: o[1], bi, off_id, eff_id, fused, width })
 }
 
+/// [`hoist_view_bounds`], then [`bool_chains::share`] over the lane conditions.
+pub(crate) fn simplify_view_guards(bytes: &[u8]) -> Option<Vec<u8>> {
+    let hoisted = hoist_view_bounds(bytes);
+    bool_chains::share(hoisted.as_deref().unwrap_or(bytes)).or(hoisted)
+}
+
 /// Simplifies 4-instruction and 6-instruction dynamic view guards to hoisted `UMax`/`ISub`/`UMin`
 /// bounds plus a single `OpULessThan %off %M` per load.
-pub(crate) fn simplify_view_guards(bytes: &[u8]) -> Option<Vec<u8>> {
+fn hoist_view_bounds(bytes: &[u8]) -> Option<Vec<u8>> {
     let (w, insts) = to_words(bytes)?;
     let mut meta = scan_meta(&w, &insts);
     if meta.bool_ty == 0 || meta.u32_ty == 0 {
