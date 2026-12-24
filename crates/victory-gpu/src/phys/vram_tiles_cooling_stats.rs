@@ -1,4 +1,4 @@
-//! What the counters could not say about `cooling` (`docs/status/vram-tiles-cooling-recovery-2026-12-24.md`). Reads only, no decision uses
+//! What the counters could not say about `cooling` (`docs/status/vram-tiles-cooling-2026-12-24.md`). Reads only, no decision uses
 //! any of it.
 //!
 //! * `vram_tiles.demoted_by.<why>.pages`: **distinct** pages each demotion reason ever took. `demoted_by.fault / demoted_by.fault.pages`
@@ -21,7 +21,7 @@ use super::remap_fast::Inflight;
 use super::remap_fast::filter::on;
 use super::{REG, lease, mixedq};
 
-/// Pages probed at a time (8 MiB hashed a second).
+/// Pages probed at a time: the hard bound of a tick, 8 MiB read and hashed a second (`observe` reads kept samples, never more).
 const SAMPLES: usize = 128;
 /// Keys remembered per reason; past it the count stops growing.
 const MOST_KEYS: usize = 1 << 17;

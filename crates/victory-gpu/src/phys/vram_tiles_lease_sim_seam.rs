@@ -1,5 +1,5 @@
 //! What a shorter hold could buy when the CPU really writes a page between two GPU views, and what it costs in churn
-//! (`docs/status/vram-tiles-cooling-recovery-2026-12-24.md`). `Rule::CauseOnly` is `VICTORY_MIXED_QUARANTINE=0`: a mixed view's tiles hold
+//! (`docs/status/vram-tiles-cooling-2026-12-24.md`). `Rule::CauseOnly` is `VICTORY_MIXED_QUARANTINE=0`: a mixed view's tiles hold
 //! only as long as the cause's own cooldown (240 frames for a ban), the upper bound of every "release the hold early" policy.
 
 use super::*;
