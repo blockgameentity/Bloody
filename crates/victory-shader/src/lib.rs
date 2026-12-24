@@ -14,6 +14,7 @@ pub mod dxbc;
 pub mod dxil;
 pub mod emit;
 pub mod float_mode;
+pub mod guard_runs;
 pub mod spv_features;
 pub mod interlock;
 pub mod depth_mode;
