@@ -122,17 +122,9 @@ impl Emitter<'_> {
         let min_addr = b.constant_u64(MIN_DEVICE_ADDRESS);
         let min_ok = b.uge(bool_, addr, min_addr);
         if let Some(regs) = self.guard_regs {
+            // No outer "is there a table" branch: without one the snapshot is all zeros
+            // (`init_guard_regs`), so the hot pairs hold nothing and `used == 0` skips the search.
             let used = b.load(u32_, regs.used);
-            let zero32 = b.constant_u32(0);
-            let has_table = b.inotequal(bool_, used, zero32);
-            let live = b.logical_and(bool_, has_table, min_ok);
-            let (then_label, merge_label) = (b.reserve_label().label, b.reserve_label().label);
-            let (then_block, merge_block) = (b.at(then_label), b.at(merge_label));
-            b.selection_merge(merge_block, 0);
-            b.branch_conditional(live, then_block, merge_block);
-
-            b.label(then_label);
-            self.block = then_label;
             // The two widest ranges' `(base, end)` pairs from the entry snapshot.
             let mut fast = zero64;
             for (lo_var, hi_var) in [(regs.h1_base, regs.h1_end), (regs.h0_base, regs.h0_end)] {
@@ -148,6 +140,7 @@ impl Emitter<'_> {
             let more = b.ugt(bool_, used, two);
             let missed = b.iequal(bool_, fast, zero64);
             let search = b.logical_and(bool_, missed, more);
+            let search = b.logical_and(bool_, search, min_ok);
             let (slow_label, slow_done) = (b.reserve_label().label, b.reserve_label().label);
             let (slow_block, slow_done_block) = (b.at(slow_label), b.at(slow_done));
             b.selection_merge(slow_done_block, 0);
@@ -164,10 +157,6 @@ impl Emitter<'_> {
 
             b.label(slow_done);
             self.block = slow_done;
-            b.branch(merge_block);
-
-            b.label(merge_label);
-            self.block = merge_label;
         } else {
             let table = self.table_address(b, PtrCheck);
             let has_table = b.inotequal(bool_, table, zero64);
@@ -239,7 +228,11 @@ impl Emitter<'_> {
         let most = b.constant_u64(u64::from(u32::MAX));
         let over = b.ugt(bool_, room, most);
         let room = b.select(u64_, over, most, room);
-        let found = b.inotequal(bool_, end, zero64);
+        let mut found = b.inotequal(bool_, end, zero64);
+        if self.guard_regs.is_some() {
+            // The snapshot form has not applied the address floor yet.
+            found = b.logical_and(bool_, found, min_ok);
+        }
         let room = b.select(u64_, found, room, zero64);
         let room = b.uconvert(u32_, room);
         b.return_value(room);

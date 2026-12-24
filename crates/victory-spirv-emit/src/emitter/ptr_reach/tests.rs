@@ -409,6 +409,21 @@ fn empty_table_does_not_read_an_entry() {
 }
 
 #[test]
+fn a_range_below_the_address_floor_gives_no_reach() {
+    // Neither form may reach memory from a base under 64 KiB, even when the table (here its hot pair)
+    // holds it: the snapshot form applies the floor after the lookup.
+    for snapshot in [false, true] {
+        let (module, regs) = build(snapshot);
+        let base = 0x200;
+        let mut mem = memory(&vec![(0x100, 0x20000)], 1, base, HEADER);
+        mem.set(base + PROBE_OFFSET, 4, u64::from(SENTINEL));
+        let out = sim::run_hooked(&module, &[], &mut mem);
+        let v4 = regs.iter().find(|(r, _)| *r == Reg::V(4)).unwrap().1;
+        assert_eq!(out.vars.get(&v4).cloned(), Some(Val::Int(0)), "snapshot={snapshot}");
+    }
+}
+
+#[test]
 fn reach_per_access_form_matches_the_ranges() {
     check(false, &[1, 2, 3, 4, 5, 9, 37, 64, 255, 256], |n| n as u32);
 }
