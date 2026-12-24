@@ -158,6 +158,14 @@ struct Fence {
     cpu: u64,
 }
 
+/// High-water-mark shrink thresholds for `xqueue` containers (`VICTORY_XQUEUE_SHRINK`).
+const BACKLOG_SHRINK_CAP: usize = 64;
+const BACKLOG_KEEP: usize = 16;
+const READY_SHRINK_CAP: usize = 64;
+const READY_KEEP: usize = 16;
+const FENCE_SHRINK_CAP: usize = 4096;
+const FENCE_KEEP_MIN: usize = 1024;
+
 /// See the module doc.
 pub struct Model<P> {
     lanes: [Lane; 2],
@@ -174,6 +182,8 @@ pub struct Model<P> {
     precise: bool,
     /// `VICTORY_LABEL_JOIN_WAIT`: a joined label's point is also a GPU wait on its own lane.
     label_wait: bool,
+    /// `VICTORY_XQUEUE_SHRINK`: shrink idle/evicted containers past high-water marks.
+    shrink: bool,
     /// Number of queues with `hold.is_some()` (kept in sync at every hold transition).
     held_count: usize,
     /// What the label path did (`labels`).
@@ -193,6 +203,7 @@ impl<P> Default for Model<P> {
             unissued: (0, 0),
             precise: false,
             label_wait: false,
+            shrink: true,
             held_count: 0,
             labels: Default::default(),
         }
@@ -200,6 +211,42 @@ impl<P> Default for Model<P> {
 }
 
 impl<P> Model<P> {
+    /// Enables or disables high-water-mark shrink-back for model containers.
+    pub fn set_shrink(&mut self, on: bool) {
+        self.shrink = on;
+    }
+
+    /// Whether high-water-mark shrink-back is enabled.
+    pub fn shrink_enabled(&self) -> bool {
+        self.shrink
+    }
+
+    fn shrink_fences_if_sparse(&mut self) {
+        if !self.shrink {
+            return;
+        }
+        let cap = self.fences.capacity();
+        let len = self.fences.len();
+        if cap > FENCE_SHRINK_CAP && len.saturating_mul(4) < cap {
+            self.fences.shrink_to(len.max(FENCE_KEEP_MIN));
+        }
+    }
+
+    /// Shrinks empty `backlog` / `ready` buffers that spiked above their high-water marks.
+    pub(super) fn shrink_idle(&mut self) {
+        if !self.shrink {
+            return;
+        }
+        if self.ready.is_empty() && self.ready.capacity() > READY_SHRINK_CAP {
+            self.ready.shrink_to(READY_KEEP);
+        }
+        for q in self.queues.values_mut() {
+            if q.backlog.is_empty() && q.backlog.capacity() > BACKLOG_SHRINK_CAP {
+                q.backlog.shrink_to(BACKLOG_KEEP);
+            }
+        }
+    }
+
     /// Only the immediate tail can share its existing retirement epoch.
     pub(super) fn merge_tail(&mut self, queue: QueueId, lane: QueueLane, value_wait: bool) -> Option<(&mut P, u64)> {
         if value_wait { return None; }
@@ -579,6 +626,7 @@ impl<P> Model<P> {
     /// A title fence is gone: holds on it are ended without a point.
     pub fn forget_fence(&mut self, fence: FenceId) {
         self.fences.remove(&fence);
+        self.shrink_fences_if_sparse();
         let released = self.release_where(|h| h.0 == fence, None);
         self.stats.resolved_by_force += released;
     }
@@ -591,3 +639,44 @@ pub use async_issue::Callback;
 
 #[cfg(test)]
 mod merge_tests;
+
+#[cfg(test)]
+mod shrink_tests {
+    use super::*;
+
+    #[test]
+    fn shrink_idle_trims_spiked_backlog_and_ready_when_enabled() {
+        let mut m: Model<u64> = Model::new();
+        for i in 0..200u64 {
+            m.submit_deferred(1, QueueLane::Graphics, false, i, 1);
+        }
+        assert!(m.queues[&1].backlog.capacity() > BACKLOG_SHRINK_CAP);
+        m.ready.reserve(200);
+        assert!(m.ready.capacity() > READY_SHRINK_CAP);
+
+        m.queues.get_mut(&1).unwrap().backlog.clear();
+        m.ready.clear();
+
+        m.set_shrink(false);
+        m.shrink_idle();
+        assert!(m.queues[&1].backlog.capacity() > BACKLOG_SHRINK_CAP);
+        assert!(m.ready.capacity() > READY_SHRINK_CAP);
+
+        m.set_shrink(true);
+        m.shrink_idle();
+        assert!(m.queues[&1].backlog.capacity() <= BACKLOG_SHRINK_CAP);
+        assert!(m.ready.capacity() <= READY_SHRINK_CAP);
+    }
+
+    #[test]
+    fn shrink_fences_trims_sparse_table_after_eviction_or_forget() {
+        let mut m: Model<u8> = Model::new();
+        m.set_precise(true);
+        m.fences.reserve(8192);
+        let spiked_cap = m.fences.capacity();
+        assert!(spiked_cap > FENCE_SHRINK_CAP);
+        m.fences.insert(1, Fence::default());
+        m.forget_fence(1);
+        assert!(m.fences.capacity() < spiked_cap, "expected shrink from {spiked_cap}");
+    }
+}

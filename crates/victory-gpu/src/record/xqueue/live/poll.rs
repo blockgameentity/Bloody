@@ -65,7 +65,12 @@ impl<P: Send + 'static> Live<P> {
         loop {
             if !st.model.has_holds() {
                 st.since.clear();
+                if st.model.shrink_enabled() && st.since.capacity() > SINCE_SHRINK_CAP {
+                    st.since.shrink_to(SINCE_KEEP);
+                }
+                st.poll_waiters += 1;
                 self.poll_wake.wait(&mut st);
+                st.poll_waiters -= 1;
                 continue;
             }
             MutexGuard::unlocked(&mut st, || std::thread::sleep(every));
@@ -77,7 +82,13 @@ impl<P: Send + 'static> Live<P> {
             if space_may_open && st.space_waiters > 0 {
                 self.space.notify_all();
             }
-            if HOLDING.load(Relaxed) < before {
+            let fast = fast_wake_on();
+            let should_wake = if fast {
+                st.model.has_ready() && st.wake_waiters > 0
+            } else {
+                HOLDING.load(Relaxed) < before
+            };
+            if should_wake {
                 self.wake.notify_one();
             }
         }

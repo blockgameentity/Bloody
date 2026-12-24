@@ -155,11 +155,63 @@ impl AtomicStats {
 
 static STATS: AtomicStats = AtomicStats::new();
 
+/// `VICTORY_XQUEUE_FAST_WAKE` (default ON, `=0` reverts): skip spurious `Condvar::notify_one()`
+/// syscalls when no waiter is parked on `wake`/`poll_wake`, and wake the release worker whenever
+/// `has_ready()` is true after polling.
+#[inline]
+pub(super) fn fast_wake_on() -> bool {
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_default_on(&ON, "VICTORY_XQUEUE_FAST_WAKE"),
+    }
+}
+
+/// `VICTORY_XQUEUE_SHRINK` (default ON, `=0` reverts): shrink idle/evicted `xqueue` containers
+/// (`backlog`, `ready`, `fences`, `since`) back from high-water spikes.
+#[inline]
+pub(super) fn shrink_on() -> bool {
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_default_on(&ON, "VICTORY_XQUEUE_SHRINK"),
+    }
+}
+
+/// `VICTORY_XQUEUE_TRIM` (default ON, `=0` reverts): run rate-limited
+/// `victory_core::arena::trim_thread_soon()` when `xqueue-release` drains to idle so its
+/// thread-local mimalloc heap does not retain peak burst segments.
+#[inline]
+pub(super) fn xqueue_trim_on() -> bool {
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_default_on(&ON, "VICTORY_XQUEUE_TRIM"),
+    }
+}
+
+#[cold]
+fn init_default_on(slot: &std::sync::atomic::AtomicU8, name: &str) -> bool {
+    let on = !std::env::var(name).is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+const SINCE_SHRINK_CAP: usize = 64;
+const SINCE_KEEP: usize = 8;
+
 struct State<P> {
     model: Model<P>,
     since: FxHashMap<QueueId, Instant>,
     space_waiters: usize,
     drained_waiters: usize,
+    wake_waiters: usize,
+    poll_waiters: usize,
+    published_stats: Option<Stats>,
+    published_lstats: Option<super::model::LabelStats>,
 }
 
 /// See the module doc. `issue` runs a ticket (and must call [`Live::issued`]);
@@ -197,11 +249,16 @@ impl<P: Send + 'static> Live<P> {
                     let mut m = Model::new();
                     m.set_precise(label_points_on());
                     m.set_label_wait(label_wait_on());
+                    m.set_shrink(shrink_on());
                     m
                 },
                 since: FxHashMap::default(),
                 space_waiters: 0,
                 drained_waiters: 0,
+                wake_waiters: 0,
+                poll_waiters: 0,
+                published_stats: None,
+                published_lstats: None,
             }),
             wake: Condvar::new(),
             poll_wake: Condvar::new(),
@@ -238,12 +295,11 @@ impl<P: Send + 'static> Live<P> {
         LABEL_RELEASED.fetch_add(released, Relaxed);
         if released > 0 {
             released_now();
-            self.kick(&st);
+            self.kick(&mut st);
         }
     }
 
-
-    fn publish(&self, st: &MutexGuard<'_, State<P>>) -> (u64, u64) {
+    fn publish(&self, st: &mut MutexGuard<'_, State<P>>) -> (u64, u64) {
         let prev_holding = HOLDING.load(Relaxed);
         let holding = st.model.hold_count() as u64;
         if holding != prev_holding {
@@ -257,21 +313,35 @@ impl<P: Send + 'static> Live<P> {
         if OLDEST.load(Relaxed) != oldest {
             OLDEST.store(oldest, Relaxed);
         }
-        STATS.store(st.model.stats);
-        labels::LSTATS.store(st.model.labels);
+        let fast = fast_wake_on();
+        let stats = st.model.stats;
+        if !fast || st.published_stats != Some(stats) {
+            STATS.store(stats);
+            st.published_stats = Some(stats);
+        }
+        let lstats = st.model.labels;
+        if !fast || st.published_lstats != Some(lstats) {
+            labels::LSTATS.store(lstats);
+            st.published_lstats = Some(lstats);
+        }
         (prev_holding, holding)
     }
 
-    fn kick(&'static self, st: &MutexGuard<'_, State<P>>) {
+    fn kick(&'static self, st: &mut MutexGuard<'_, State<P>>) {
         let (prev_holding, holding) = self.publish(st);
+        let fast = fast_wake_on();
         if holding > 0 && poll::thread_on() && (prev_holding == 0 || holding > prev_holding) {
             // Started with the first hold, not at the worker's next idle: the worker may be inside a submission.
             self.start_poller();
-            self.poll_wake.notify_one();
+            if !fast || st.poll_waiters > 0 {
+                self.poll_wake.notify_one();
+            }
         }
         if st.model.has_ready() || (!poll::thread_on() && holding > 0) {
             self.start();
-            self.wake.notify_one();
+            if !fast || st.wake_waiters > 0 {
+                self.wake.notify_one();
+            }
         }
     }
 
@@ -289,7 +359,7 @@ impl<P: Send + 'static> Live<P> {
     pub fn submit(&'static self, queue: QueueId, lane: QueueLane, value_wait: bool, payload: P) -> Option<Ticket<P>> {
         let mut st = self.st();
         let admit = st.model.submit(queue, lane, value_wait, payload);
-        self.kick(&st);
+        self.kick(&mut st);
         match admit {
             Admit::Now(t) => Some(t),
             Admit::Held => None,
@@ -307,7 +377,7 @@ impl<P: Send + 'static> Live<P> {
                 drop(st);
                 callback.call(point);
             }
-            None => self.kick(&st),
+            None => self.kick(&mut st),
         }
     }
 
@@ -318,14 +388,14 @@ impl<P: Send + 'static> Live<P> {
         if st.space_waiters > 0 {
             self.space.notify_all();
         }
-        self.kick(&st);
+        self.kick(&mut st);
     }
 
     /// `Signal`: `Told::Now` = tell the fence (at once or when the GPU passes the point).
     pub fn signal(&'static self, queue: QueueId, fence: FenceId, value: u64) -> Told {
         let mut st = self.st();
         let told = st.model.signal(queue, fence, value);
-        self.kick(&st);
+        self.kick(&mut st);
         told
     }
 
@@ -342,7 +412,7 @@ impl<P: Send + 'static> Live<P> {
         if st.model.wait(queue, fence, value, cpu, self.holds) {
             st.since.entry(queue).or_insert_with(Instant::now);
         }
-        self.kick(&st);
+        self.kick(&mut st);
     }
 
     /// A fence reached `value` on the CPU (a set, a told signal, a write).
@@ -353,7 +423,7 @@ impl<P: Send + 'static> Live<P> {
         let mut st = self.st();
         if st.model.cpu_reached(fence, value) > 0 {
             released_now();
-            self.kick(&st);
+            self.kick(&mut st);
         }
     }
 
@@ -374,7 +444,7 @@ impl<P: Send + 'static> Live<P> {
         if dropped > 0 {
             tracing::warn!(dropped, "xqueue: a queue was released with work held behind a wait; it never runs");
         }
-        self.publish(&st);
+        self.publish(&mut st);
         if st.space_waiters > 0 {
             self.space.notify_all();
         }
@@ -383,16 +453,17 @@ impl<P: Send + 'static> Live<P> {
     pub fn forget_fence(&'static self, fence: FenceId) {
         let mut st = self.st();
         st.model.forget_fence(fence);
-        self.kick(&st);
+        self.kick(&mut st);
     }
 
     fn worker(&'static self) {
         loop {
             let next = {
                 let mut st = self.st();
+                let mut trimmed = false;
                 loop {
                     if let Some(n) = st.model.next() {
-                        self.publish(&st);
+                        self.publish(&mut st);
                         picked_up();
                         break n;
                     }
@@ -401,17 +472,37 @@ impl<P: Send + 'static> Live<P> {
                     }
                     if !st.model.has_holds() {
                         st.since.clear();
+                        if st.model.shrink_enabled() && st.since.capacity() > SINCE_SHRINK_CAP {
+                            st.since.shrink_to(SINCE_KEEP);
+                        }
+                        st.model.shrink_idle();
+                    }
+                    if !trimmed && xqueue_trim_on() && victory_core::arena::trim_thread_due() {
+                        trimmed = true;
+                        MutexGuard::unlocked(&mut st, victory_core::arena::trim_thread_soon);
+                        // Re-check queue state after dropping the lock for mimalloc purge.
+                        continue;
+                    }
+                    if !st.model.has_holds() {
+                        st.wake_waiters += 1;
                         self.wake.wait(&mut st);
+                        st.wake_waiters -= 1;
                         continue;
                     }
                     if poll::thread_on() {
                         // The poll thread reads the holds and wakes this one when one ends.
                         self.start_poller();
-                        self.poll_wake.notify_one();
+                        if !fast_wake_on() || st.poll_waiters > 0 {
+                            self.poll_wake.notify_one();
+                        }
                         // Bounded: a state change nobody kicked is seen within 20 ms.
+                        st.wake_waiters += 1;
                         self.wake.wait_for(&mut st, Duration::from_millis(20));
+                        st.wake_waiters -= 1;
                     } else {
+                        st.wake_waiters += 1;
                         self.wake.wait_for(&mut st, POLL);
+                        st.wake_waiters -= 1;
                         if self.poll(&mut st) && st.space_waiters > 0 {
                             self.space.notify_all();
                         }
@@ -434,7 +525,7 @@ impl<P: Send + 'static> Live<P> {
 }
 
 use release::{picked_up, released_now};
-pub use labels::{Publishing, label_join_on, label_wait_on};
+pub use labels::{Publishing, batch_labels_on, label_join_on, label_wait_on};
 pub use present::present_defer_on;
 
 /// What a submission retired now must see [`passed`] before it is freed (0 =

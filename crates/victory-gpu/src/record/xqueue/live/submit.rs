@@ -201,11 +201,11 @@ impl Live<crate::queue_issue::Pending> {
         if asynchronous {
             ASYNC_SUBMITS.fetch_add(1, Relaxed);
             st.model.submit_deferred(queue, lane, value_wait, payload, weight);
-            self.kick(&st);
+            self.kick(&mut st);
             return None;
         }
         let admit = st.model.submit_weighted(queue, lane, value_wait, payload, if present::defer_wanted() { weight } else { 0 });
-        self.kick(&st);
+        self.kick(&mut st);
         match admit {
             Admit::Now(t) => Some(t),
             Admit::Held => None,

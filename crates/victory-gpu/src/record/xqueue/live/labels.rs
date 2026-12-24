@@ -147,50 +147,96 @@ pub(super) fn unattributed(fence: FenceId) -> bool {
     fence as u64 >> 63 == 1 && PUBLISHING.load(SeqCst) > 0
 }
 
+/// `VICTORY_XQUEUE_BATCH_LABELS` (default ON, `=0` reverts): publish all label writes of a
+/// submission under a single `STATE_LOCK` acquisition and one `kick`.
+#[inline]
+pub fn batch_labels_on() -> bool {
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_default_on(&ON, "VICTORY_XQUEUE_BATCH_LABELS"),
+    }
+}
+
 impl<P: Send + 'static> Live<P> {
     /// A label write of `bytes` (4 or 8) of `value` at `at` was done by a submission just issued at
     /// `point` (`None`: it failed). Ends the holds it meets, for a waiter of either width, with the
     /// writer's point.
     pub fn label_written(&'static self, at: u64, bytes: usize, value: u64, point: Option<Point>) {
-        if !self.precise && HOLDING.load(Relaxed) == 0 {
+        self.labels_written(&[(at, bytes, value)], point);
+    }
+
+    /// Batched [`Self::label_written`]: resolves cross-width memory reads outside the model lock,
+    /// then records every label point and ends matching holds under a single lock acquisition and
+    /// at most one worker wakeup.
+    pub fn labels_written(&'static self, writes: &[(u64, usize, u64)], point: Option<Point>) {
+        if writes.is_empty() || (!self.precise && HOLDING.load(Relaxed) == 0) {
             return;
         }
-        let wide = bytes == 8;
-        let mask = if wide { u64::MAX } else { 0xFFFF_FFFF };
-        let own = label_fence(at, wide);
-        // A waiter of the other width reads what the label holds now: the low half of a 64-bit write for
-        // a 32-bit wait, memory's high half beside a 32-bit write for a 64-bit one.
-        let other = label_fence(at, !wide);
-        let cross = label_value(other);
-        let mut st = self.st();
-        let mut ended = 0;
-        for (n, (fence, v)) in [Some((own, value & mask)), cross.map(|v| (other, v))].into_iter().flatten().enumerate() {
-            let mut now = 0;
-            if let Some(p) = point {
-                now += st.model.label_issued(fence, v, p);
-                if n == 0 {
-                    LABEL_POINTS.fetch_add(1, Relaxed);
-                } else {
-                    LABEL_CROSS_POINTS.fetch_add(1, Relaxed);
-                }
-            }
-            if HOLDING.load(Relaxed) > 0 {
-                now += st.model.cpu_reached(fence, v);
-            }
-            if n == 0 {
-                LABEL_RELEASED.fetch_add(now, Relaxed);
-            } else {
-                LABEL_CROSS_RELEASED.fetch_add(now, Relaxed);
-            }
-            ended += now;
+        let mut resolved: smallvec::SmallVec<[(FenceId, u64, Option<(FenceId, u64)>, bool); 4]> =
+            smallvec::SmallVec::with_capacity(writes.len());
+        for &(at, bytes, value) in writes {
+            let wide = bytes == 8;
+            let mask = if wide { u64::MAX } else { 0xFFFF_FFFF };
+            let own = label_fence(at, wide);
+            // A waiter of the other width reads what the label holds now: the low half of a 64-bit write for
+            // a 32-bit wait, memory's high half beside a 32-bit write for a 64-bit one.
+            let other = label_fence(at, !wide);
+            let cross = label_value(other).map(|v| (other, v));
+            resolved.push((own, value & mask, cross, wide));
         }
-        LABEL_WRITES.fetch_add(1, Relaxed);
-        if !wide {
-            LABEL_WRITES_W32.fetch_add(1, Relaxed);
+        let mut st = self.st();
+        let mut ended = 0u64;
+        let mut points = 0u64;
+        let mut cross_points = 0u64;
+        let mut released = 0u64;
+        let mut cross_released = 0u64;
+        let mut writes_w32 = 0u64;
+        for (own, val, cross, wide) in resolved {
+            for (n, (fence, v)) in [Some((own, val)), cross].into_iter().flatten().enumerate() {
+                let mut now = 0;
+                if let Some(p) = point {
+                    now += st.model.label_issued(fence, v, p);
+                    if n == 0 {
+                        points += 1;
+                    } else {
+                        cross_points += 1;
+                    }
+                }
+                if st.model.has_holds() {
+                    now += st.model.cpu_reached(fence, v);
+                }
+                if n == 0 {
+                    released += now;
+                } else {
+                    cross_released += now;
+                }
+                ended += now;
+            }
+            if !wide {
+                writes_w32 += 1;
+            }
+        }
+        if points > 0 {
+            LABEL_POINTS.fetch_add(points, Relaxed);
+        }
+        if cross_points > 0 {
+            LABEL_CROSS_POINTS.fetch_add(cross_points, Relaxed);
+        }
+        if released > 0 {
+            LABEL_RELEASED.fetch_add(released, Relaxed);
+        }
+        if cross_released > 0 {
+            LABEL_CROSS_RELEASED.fetch_add(cross_released, Relaxed);
+        }
+        LABEL_WRITES.fetch_add(writes.len() as u64, Relaxed);
+        if writes_w32 > 0 {
+            LABEL_WRITES_W32.fetch_add(writes_w32, Relaxed);
         }
         if ended > 0 {
             released_now();
-            self.kick(&st);
+            self.kick(&mut st);
         }
     }
 
@@ -217,4 +263,31 @@ pub(super) fn counts() -> Vec<(&'static str, u64)> {
         ("label_hold_fence", s.holds_fence),
         ("label_evicted", s.evicted),
     ]
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use std::sync::OnceLock;
+
+    #[test]
+    fn labels_written_records_all_points_and_releases_all_matching_holds() {
+        static LIVE: OnceLock<&'static Live<u32>> = OnceLock::new();
+        let l: &'static Live<u32> = LIVE.get_or_init(|| Box::leak(Box::new(Live::new(true, |_| {}, |_, _, _| {}))));
+        let a = 0x5000_0000u64;
+        let b = 0x5000_0008u64;
+        let fa = label_fence(a, true);
+        let fb = label_fence(b, true);
+        // Two queues held on two different labels.
+        l.wait(0x101, fa, 11, 0);
+        l.wait(0x102, fb, 22, 0);
+        assert_eq!(l.st().model.hold_count(), 2);
+
+        let before_writes = LABEL_WRITES.load(Relaxed);
+        l.labels_written(&[(a, 8, 11), (b, 8, 22)], Some([7, 0]));
+        assert_eq!(l.st().model.hold_count(), 0);
+        assert!(l.label_known(fa, 11));
+        assert!(l.label_known(fb, 22));
+        assert_eq!(LABEL_WRITES.load(Relaxed) - before_writes, 2);
+    }
 }

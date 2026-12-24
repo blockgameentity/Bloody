@@ -102,7 +102,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     // reads stale bank state, while keeping SUBMITTING free during slot_wait.
     let issue_start_us = enter_us.map(|_| crate::queue_timeline::unix_us());
     let slot_wait = crate::counters::time(crate::counters::Stage::SlotWait);
-    let _turn = if is_compute { COMPUTE_ORDER.acquire() } else { GRAPHICS_ORDER.acquire() };
+    let mut _turn = Some(if is_compute { COMPUTE_ORDER.acquire() } else { GRAPHICS_ORDER.acquire() });
     let turn_us = issue_start_us.map_or(0, |s| crate::queue_timeline::unix_us().saturating_sub(s));
     let pending = if is_compute {
         shared.lock_compute().and_then(|comp| comp.slot_wait(streams.len()))
@@ -167,6 +167,10 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     crate::phys::vram_tiles_wait::carry(None);
     executing.done();
     let exec_us = exec_at.map_or(0, |t| t.elapsed().as_micros() as u64);
+    // Release the recorder lock before taking `xqueue`'s state lock or querying the
+    // lock-free timeline counter; `_submitting` still orders this submission's
+    // bookkeeping against the next submission on this lane.
+    drop(recorder);
     let after = crate::critspan::ISSUE_AFTER_EXECUTE.span();
     let ok_value = match executed {
         Ok(value) => {
@@ -180,7 +184,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
             victory_vulkan::slice_carry::carried(&slices, lane.index(), value);
             xq.issued(queue, lane, epoch, waits, Some(value));
             issued_at = Some(value);
-            completed = recorder.completed().ok();
+            completed = shared.completed_for(lane);
             Some(value)
         }
         Err(e) => {
@@ -193,7 +197,6 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     // Levels the card finished writing are read into their images with the
     // queue and the submission lock let go: a walk of a texture's memory.
     let release = crate::critspan::ISSUE_RELEASE.span();
-    drop(recorder);
     if let Some(value) = ok_value {
         crate::skin_order::issued(skin, value);
         if let Some(w) = table_watch {
@@ -231,10 +234,6 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
         crate::dxr_record::submit::retire(done);
     }
     drop(_submitting);
-    if let Some(gone) = retired_gone {
-        let _span = crate::critspan::ISSUE_FREE_RETIRED.span();
-        gone.free_later();
-    }
     drop(release);
     let _writes = crate::critspan::ISSUE_WRITES.span();
     // Its lists' values, now that what precedes them on the lane is issued: a queue held for
@@ -244,10 +243,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     let later = issued_at.filter(|_| !writes.is_empty() && crate::fence_async::wanted());
     let _publishing = (!writes.is_empty()).then(crate::record::xqueue::Publishing::begin);
     let point = issued_at.map(|value| if is_compute { [0, value] } else { [value, 0] });
-    let label = |at, bytes, v| {
-        crate::list::value_wait_diag::wrote(at, v);
-        xq.label_written(at, bytes, v, point);
-    };
+    let batch_labels = crate::record::xqueue::batch_labels_on();
     if let Some(value) = later {
         // Keep only the label notifications locally. Publish their points after handing
         // the original writes to the fence engine, in the same order as the writes.
@@ -261,16 +257,47 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
             crate::fence_async::note_in_flight(&writes);
         }
         crate::fence_async::write_after(if is_compute { [0, value] } else { [value, 0] }, writes);
-        for (at, bytes, v) in labels {
-            label(at, bytes, v);
+        if batch_labels {
+            for &(at, _, v) in &labels {
+                crate::list::value_wait_diag::wrote(at, v);
+            }
+            xq.labels_written(&labels, point);
+        } else {
+            for (at, bytes, v) in labels {
+                crate::list::value_wait_diag::wrote(at, v);
+                xq.label_written(at, bytes, v, point);
+            }
         }
+    } else if batch_labels {
+        let mut labels = smallvec::SmallVec::<[(u64, usize, u64); 4]>::new();
+        for (at, what, bytes) in writes {
+            what.write(at as *mut u8, bytes);
+            if let crate::queue::Written::Value(v) = what {
+                crate::list::value_wait_diag::wrote(at, v);
+                labels.push((at, bytes, v));
+            }
+        }
+        xq.labels_written(&labels, point);
     } else {
         for (at, what, bytes) in writes {
             what.write(at as *mut u8, bytes);
             if let crate::queue::Written::Value(v) = what {
-                label(at, bytes, v);
+                crate::list::value_wait_diag::wrote(at, v);
+                xq.label_written(at, bytes, v, point);
             }
         }
+    }
+    drop(_publishing);
+    drop(_writes);
+    // Let the next submission on this lane enter `slot_wait` while post-submit
+    // retirement freeing and `completed_on` hooks finish; guest writes,
+    // `fence_async` ordering, `Publishing`, and label points stay ordered.
+    if early_turn_on() {
+        drop(_turn.take());
+    }
+    if let Some(gone) = retired_gone {
+        let _span = crate::critspan::ISSUE_FREE_RETIRED.span();
+        gone.free_later();
     }
     if let Some(done) = completed {
         crate::texcopy::completed_on(is_compute, done);
@@ -311,4 +338,43 @@ pub(crate) fn tell_fence(fence: usize, value: u64, point: Point) {
         return;
     }
     crate::fence::set_if_live(fence, value);
+}
+
+/// `VICTORY_ISSUE_EARLY_TURN` (default ON, `=0` reverts): release the per-lane turn guard after
+/// writes, `Publishing`, and label notification finish so the next submission can enter
+/// `slot_wait` while `retired_gone.free_later()` and `completed_on` hooks run.
+#[inline]
+fn early_turn_on() -> bool {
+    use std::sync::atomic::AtomicU8;
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_early_turn(&ON),
+    }
+}
+
+#[cold]
+fn init_early_turn(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = early_turn_setting(std::env::var("VICTORY_ISSUE_EARLY_TURN").ok().as_deref());
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+fn early_turn_setting(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0" | "off" | "false"))
+}
+
+#[cfg(test)]
+mod early_turn_tests {
+    use super::early_turn_setting;
+
+    #[test]
+    fn early_turn_defaults_on_and_zero_reverts() {
+        assert!(early_turn_setting(None));
+        assert!(early_turn_setting(Some("1")));
+        assert!(!early_turn_setting(Some("0")));
+        assert!(!early_turn_setting(Some(" off ")));
+        assert!(!early_turn_setting(Some("false")));
+    }
 }

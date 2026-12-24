@@ -194,8 +194,43 @@ pub fn trim() {
     purge_thread_heap();
 }
 
-/// Minimum gap between rate-limited [`trim_soon`] and [`trim_thread_soon`] calls.
+/// Default minimum gap between rate-limited [`trim_soon`] and [`trim_thread_soon`] calls.
 const TRIM_INTERVAL_MS: u64 = 2_000;
+const MIN_TRIM_INTERVAL_MS: u64 = 100;
+const MAX_TRIM_INTERVAL_MS: u64 = 60_000;
+
+/// Parses `VICTORY_MALLOC_TRIM_INTERVAL_MS`: unset, empty, `0`, or invalid keeps
+/// the default (`2000` ms); valid values clamp to `100..=60_000` ms.
+pub fn parse_trim_interval_ms(value: Option<&str>) -> u64 {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return TRIM_INTERVAL_MS;
+    };
+    match raw.parse::<u64>() {
+        Ok(ms) if ms > 0 => ms.clamp(MIN_TRIM_INTERVAL_MS, MAX_TRIM_INTERVAL_MS),
+        _ => TRIM_INTERVAL_MS,
+    }
+}
+
+/// Cached minimum gap between rate-limited heap trims (`VICTORY_MALLOC_TRIM_INTERVAL_MS`,
+/// default `2000` ms).
+#[inline]
+pub fn trim_interval_ms() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static MS: AtomicU64 = AtomicU64::new(0);
+    let ms = MS.load(Relaxed);
+    if ms != 0 {
+        ms
+    } else {
+        trim_interval_ms_init(&MS)
+    }
+}
+
+#[cold]
+fn trim_interval_ms_init(slot: &std::sync::atomic::AtomicU64) -> u64 {
+    let ms = parse_trim_interval_ms(std::env::var("VICTORY_MALLOC_TRIM_INTERVAL_MS").ok().as_deref());
+    slot.store(ms, std::sync::atomic::Ordering::Relaxed);
+    ms
+}
 
 #[inline]
 fn elapsed_ms() -> u64 {
@@ -221,10 +256,10 @@ fn elapsed_ms() -> u64 {
     }
 }
 
-/// Rate-limited [`trim`] (at most once every 2 s globally for `malloc_trim(0)`,
-/// and once every 2 s *per thread* for the registered heap purge) for frequent
-/// callers like `XMemVirtualFree`, `ucrt_heap::free`, small pipeline compiles,
-/// and cache saves.
+/// Rate-limited [`trim`] (at most once every [`trim_interval_ms`] globally for
+/// `malloc_trim(0)`, and once every [`trim_interval_ms`] *per thread* for the
+/// registered heap purge) for frequent callers like `XMemVirtualFree`,
+/// `ucrt_heap::free`, small pipeline compiles, and cache saves.
 #[inline]
 pub fn trim_soon() {
     if !trim_enabled() {
@@ -238,7 +273,7 @@ fn trim_soon_on() {
 
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
     let now_ms = elapsed_ms();
-    if should_trim_at(now_ms, &LAST_MS, TRIM_INTERVAL_MS) {
+    if should_trim_at(now_ms, &LAST_MS, trim_interval_ms()) {
         trim_glibc();
     }
     // `mi_collect(true)` only purges the calling thread's mimalloc heap, so a
@@ -247,7 +282,25 @@ fn trim_soon_on() {
     trim_thread_soon_on(now_ms);
 }
 
-/// Rate-limited per-thread heap purge (at most once every 2 s *per thread*).
+std::thread_local! {
+    static THREAD_LAST_TRIM_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether calling [`trim_thread_soon`] on this thread would run a heap purge now.
+///
+/// Lets workers holding a lock check cheaply before dropping the lock to purge.
+#[inline]
+pub fn trim_thread_due() -> bool {
+    if !trim_enabled() {
+        return false;
+    }
+    let now_ms = elapsed_ms();
+    let interval_ms = trim_interval_ms();
+    THREAD_LAST_TRIM_MS.with(|cell| should_trim_thread_at(cell.get(), now_ms, interval_ms))
+}
+
+/// Rate-limited per-thread heap purge (at most once every [`trim_interval_ms`]
+/// *per thread*).
 ///
 /// Call from worker pools after temporary allocations are dropped so idle
 /// threads return unused mimalloc segments to the OS without contending on a
@@ -261,14 +314,10 @@ pub fn trim_thread_soon() {
 }
 
 fn trim_thread_soon_on(now_ms: u64) {
-    use std::cell::Cell;
-
-    thread_local! {
-        static LAST_MS: Cell<u64> = const { Cell::new(0) };
-    }
-    let should_purge = LAST_MS.with(|cell| {
+    let interval_ms = trim_interval_ms();
+    let should_purge = THREAD_LAST_TRIM_MS.with(|cell| {
         let prev = cell.get();
-        if should_trim_thread_at(prev, now_ms, TRIM_INTERVAL_MS) {
+        if should_trim_thread_at(prev, now_ms, interval_ms) {
             cell.set(now_ms.max(1));
             true
         } else {
@@ -438,5 +487,27 @@ mod tests {
         let before = PURGE_CALLS.load(Ordering::Relaxed);
         trim();
         assert!(PURGE_CALLS.load(Ordering::Relaxed) > before);
+    }
+
+    #[test]
+    fn parse_trim_interval_defaults_and_clamps() {
+        assert_eq!(parse_trim_interval_ms(None), TRIM_INTERVAL_MS);
+        assert_eq!(parse_trim_interval_ms(Some("")), TRIM_INTERVAL_MS);
+        assert_eq!(parse_trim_interval_ms(Some("0")), TRIM_INTERVAL_MS);
+        assert_eq!(parse_trim_interval_ms(Some("abc")), TRIM_INTERVAL_MS);
+        assert_eq!(parse_trim_interval_ms(Some("10")), MIN_TRIM_INTERVAL_MS);
+        assert_eq!(parse_trim_interval_ms(Some("500")), 500);
+        assert_eq!(parse_trim_interval_ms(Some("999999")), MAX_TRIM_INTERVAL_MS);
+    }
+
+    #[test]
+    fn trim_thread_due_tracks_first_and_recent_trim() {
+        std::thread::spawn(|| {
+            assert!(trim_thread_due(), "fresh thread should be due");
+            trim_thread_soon();
+            assert!(!trim_thread_due(), "immediately after trim should be throttled");
+        })
+        .join()
+        .expect("join thread");
     }
 }

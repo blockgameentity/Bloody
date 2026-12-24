@@ -106,7 +106,7 @@ impl<P> Model<P> {
         if self.held_count == 0 {
             return 0;
         }
-        let ids: Vec<(QueueId, Point)> = self
+        let ids: smallvec::SmallVec<[(QueueId, Point); 8]> = self
             .queues
             .iter()
             .filter_map(|(id, q)| q.hold.filter(|h| h.0 == fence && h.1 <= value).map(|h| (*id, h)))
@@ -168,9 +168,42 @@ impl<P> Model<P> {
 
     /// Drops every label fence nothing holds (their next wait is met by the CPU's view of the label).
     fn evict_labels(&mut self) {
-        let held: Vec<FenceId> = self.queues.values().filter_map(|q| q.hold.map(|h| h.0)).collect();
+        let held: smallvec::SmallVec<[FenceId; 8]> =
+            self.queues.values().filter_map(|q| q.hold.map(|h| h.0)).collect();
         let before = self.fences.len();
-        self.fences.retain(|f, _| !is_label(*f) || held.contains(f));
+        if held.len() > 8 {
+            let held_set: rustc_hash::FxHashSet<FenceId> = held.into_iter().collect();
+            self.fences.retain(|f, _| !is_label(*f) || held_set.contains(f));
+        } else {
+            self.fences.retain(|f, _| !is_label(*f) || held.contains(f));
+        }
         self.labels.evicted += (before - self.fences.len()) as u64;
+        self.shrink_fences_if_sparse();
+    }
+}
+
+#[cfg(test)]
+mod evict_tests {
+    use super::*;
+
+    #[test]
+    fn evict_labels_preserves_held_and_non_label_fences_and_shrinks() {
+        let mut m: Model<u8> = Model::new();
+        m.set_precise(true);
+        let held_label = (1usize << 63) | 0x40;
+        let regular_fence = 0x100usize;
+        m.record_point(regular_fence, 1, [1, 0]);
+        m.wait(1, held_label, 5, 0, true);
+        for i in 0..8192usize {
+            let f = (1usize << 63) | (0x1000 + i * 8);
+            m.fences.insert(f, Default::default());
+        }
+        let spiked_cap = m.fences.capacity();
+        assert!(spiked_cap > super::super::FENCE_SHRINK_CAP);
+
+        m.evict_labels();
+        assert!(m.fences.contains_key(&regular_fence));
+        assert_eq!(m.labels.evicted, 8192);
+        assert!(m.fences.capacity() < spiked_cap, "expected shrink from {spiked_cap}");
     }
 }
