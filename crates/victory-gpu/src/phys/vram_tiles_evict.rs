@@ -1,9 +1,12 @@
 //! Budget check, LRU eviction and the "why did it not promote" diagnostic of `vram_tiles::batch`
 //! (split out of `vram_tiles_batch.rs` to keep that file under its line cap).
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 
 use victory_devmem::GRANULE;
+use victory_devmem::vram_tiles::PageKey;
 
 use super::super::vram::config;
 use super::super::vram_host::unprotect;
@@ -33,7 +36,7 @@ pub(super) fn evict_coldest(count: usize) {
     let mut reg = REG.lock_for(super::remap_fast::Inflight::None);
     // Only discard clean host-backed copies. Pool tiles can hold unique GPU
     // writes even after a snapshot or removal of every alias.
-    let keys = reg.coldest_n(count, &|t| t.ready.is_ready() && !t.gpu_writable.load(SeqCst));
+    let keys = victims(&reg, count, false);
     let mark = unbind_mark();
     let mut retired = Vec::new();
     let mut unprotect_vas = Vec::new();
@@ -64,7 +67,7 @@ pub(super) fn evict_coldest(count: usize) {
     let clean_evicted = retired.len();
     let writable_keys = if clean_evicted < count {
         let need = count - clean_evicted;
-        reg.coldest_n(need, &|t| t.ready.is_ready() && t.gpu_writable.load(SeqCst))
+        victims(&reg, need, true)
     } else {
         Vec::new()
     };
@@ -92,6 +95,78 @@ pub(super) fn evict_coldest(count: usize) {
     }
 }
 
+/// `VICTORY_TILE_EVICT_SLABS` (default on, `=0` = plain coldest-first): the frames a tile must have gone
+/// unrequested before its slab may be drained as a whole (`VICTORY_TILE_EVICT_SLAB_AGE`, default 120).
+fn slab_drain_age() -> Option<u64> {
+    static AGE: OnceLock<Option<u64>> = OnceLock::new();
+    *AGE.get_or_init(|| {
+        if std::env::var("VICTORY_TILE_EVICT_SLABS").is_ok_and(|v| v.trim() == "0") {
+            return None;
+        }
+        Some(std::env::var("VICTORY_TILE_EVICT_SLAB_AGE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(120))
+    })
+}
+
+/// What victim selection needs of one live tile.
+struct Cand {
+    key: PageKey,
+    slab: u32,
+    last_use: u64,
+    ready: bool,
+    writable: bool,
+}
+
+fn victims(reg: &super::reglock::Registry, count: usize, writable: bool) -> Vec<PageKey> {
+    let Some(min_age) = slab_drain_age() else {
+        return reg.coldest_n(count, &|t| t.ready.is_ready() && t.gpu_writable.load(SeqCst) == writable);
+    };
+    let all: Vec<Cand> = reg
+        .keys_and_tiles()
+        .into_iter()
+        .map(|(key, t)| Cand {
+            key,
+            slab: t.slot.slab_id,
+            last_use: reg.get(key).map_or(u64::MAX, |e| e.last_use),
+            ready: t.ready.is_ready(),
+            writable: t.gpu_writable.load(SeqCst),
+        })
+        .collect();
+    pick_victims(&all, count, writable, crate::frame::current(), min_age)
+}
+
+/// Up to `count` ready tiles of the asked class. A slab is freed (`vkFreeMemory`) only when its last
+/// tile leaves, so coldest-first over the whole pool releases almost nothing. Slabs whose every live
+/// tile is ready and at least `min_age` frames unrequested go first, emptiest first, so that small
+/// successive calls keep draining the same slab; everything else follows coldest-first.
+fn pick_victims(all: &[Cand], count: usize, writable: bool, now: u64, min_age: u64) -> Vec<PageKey> {
+    if count == 0 {
+        return Vec::new();
+    }
+    // Per slab: (drainable, live tiles, newest use).
+    let mut slabs: HashMap<u32, (bool, u32, u64)> = HashMap::new();
+    for c in all {
+        let s = slabs.entry(c.slab).or_insert((true, 0, 0));
+        s.0 &= c.ready && now.saturating_sub(c.last_use) >= min_age;
+        s.1 += 1;
+        s.2 = s.2.max(c.last_use);
+    }
+    let mut order: Vec<((bool, u32, u64, u32), u64, PageKey)> = all
+        .iter()
+        .filter(|c| c.ready && c.writable == writable)
+        .map(|c| {
+            let (drain, live, newest) = slabs[&c.slab];
+            let rank = if drain { (false, live, newest, c.slab) } else { (true, 0, 0, 0) };
+            (rank, c.last_use, c.key)
+        })
+        .collect();
+    if order.len() > count {
+        order.select_nth_unstable(count);
+        order.truncate(count);
+    }
+    order.sort_unstable();
+    order.into_iter().map(|(_, _, k)| k).collect()
+}
+
 /// Diagnostic reason why the first uncovered page of `[start, start + len)` did not promote.
 pub(super) fn first_uncovered_reason(start: u64, len: u64) -> (&'static str, u64) {
     let _site = super::reglock::scope(super::reglock::Site::Census);
@@ -115,4 +190,72 @@ pub(super) fn first_uncovered_reason(start: u64, len: u64) -> (&'static str, u64
         return ("unpromoted_other", va);
     }
     ("none", lo)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeSet, HashSet};
+
+    use super::*;
+
+    fn cand(n: u64, slab: u32, last_use: u64) -> Cand {
+        Cand { key: (1, n), slab, last_use, ready: true, writable: false }
+    }
+
+    #[test]
+    fn a_cold_slab_is_drained_before_older_tiles_of_hot_slabs() {
+        // Slab 1 holds the oldest tile but also a just-requested one; slab 2 is wholly cold.
+        let all = [cand(0, 1, 1), cand(1, 1, 999), cand(2, 2, 50), cand(3, 2, 60)];
+        assert_eq!(pick_victims(&all, 2, false, 1000, 120), [(1, 2), (1, 3)]);
+        // Past the cold slabs the order is coldest-first, as before.
+        assert_eq!(pick_victims(&all, 3, false, 1000, 120), [(1, 2), (1, 3), (1, 0)]);
+    }
+
+    #[test]
+    fn a_hot_or_pending_tile_keeps_its_slab_out_of_the_drain() {
+        let mut all = [cand(0, 1, 10), cand(1, 1, 950), cand(2, 2, 20), cand(3, 2, 30), cand(4, 3, 40)];
+        all[3].ready = false;
+        // Only slab 3 qualifies; then coldest-first. The pending tile is never picked.
+        assert_eq!(pick_victims(&all, 9, false, 1000, 120), [(1, 4), (1, 0), (1, 2), (1, 1)]);
+    }
+
+    #[test]
+    fn each_class_is_picked_only_when_asked_for() {
+        let mut all = [cand(0, 1, 10), cand(1, 1, 10), cand(2, 2, 10)];
+        all[1].writable = true;
+        assert_eq!(pick_victims(&all, 9, false, 1000, 120), [(1, 2), (1, 0)]);
+        assert_eq!(pick_victims(&all, 9, true, 1000, 120), [(1, 1)]);
+        assert!(pick_victims(&all, 0, false, 1000, 120).is_empty());
+    }
+
+    /// 32 slabs of 128 tiles with ages scattered over all of them, every 8th slab in use. Evicting in
+    /// the pressure tick's steps of 16 must free whole slabs, and never touch a tile of a hot slab
+    /// while a cold slab is left.
+    #[test]
+    fn scattered_ages_free_whole_slabs_in_small_steps() {
+        let now = 100_000;
+        let mut live: Vec<Cand> = (0..32 * 128u64)
+            .map(|n| {
+                let slab = (n / 128) as u32;
+                let hot = slab % 8 == 0 && n % 128 == 7;
+                cand(n, slab, if hot { now } else { n.wrapping_mul(2_654_435_761) % 90_000 })
+            })
+            .collect();
+        let slabs = |l: &[Cand]| l.iter().map(|c| c.slab).collect::<BTreeSet<_>>().len();
+        let evict = 8 * 128;
+        let plain: HashSet<PageKey> = {
+            let mut by_age: Vec<(u64, PageKey)> = live.iter().map(|c| (c.last_use, c.key)).collect();
+            by_age.sort_unstable();
+            by_age.iter().take(evict).map(|p| p.1).collect()
+        };
+        let left_plain = live.iter().filter(|c| !plain.contains(&c.key)).map(|c| c.slab).collect::<BTreeSet<_>>().len();
+        for _ in 0..evict / 16 {
+            let out: HashSet<PageKey> = pick_victims(&live, 16, false, now, 120).into_iter().collect();
+            assert_eq!(out.len(), 16);
+            assert!(live.iter().filter(|c| out.contains(&c.key)).all(|c| c.slab % 8 != 0));
+            live.retain(|c| !out.contains(&c.key));
+        }
+        assert_eq!(left_plain, 32, "coldest-first alone frees no slab here");
+        assert_eq!(slabs(&live), 24, "8 slabs' worth of tiles evicted, 8 slabs freed");
+    }
 }
