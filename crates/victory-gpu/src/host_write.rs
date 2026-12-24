@@ -34,9 +34,21 @@ pub(crate) fn counts() -> [(&'static str, u64); 3] {
     [("direct", DIRECT.load(Relaxed)), ("refused", REFUSED.load(Relaxed)), ("fallback", FALLBACK.load(Relaxed))]
 }
 
+#[cold]
+fn init_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var("VICTORY_STORE_DIRECT").is_ok_and(|v| v.trim() == "0");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+#[inline]
 fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("VICTORY_STORE_DIRECT").is_ok_and(|v| v.trim() == "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_enabled(&ON),
+    }
 }
 
 /// The most bytes written word by word (a header; a big write is the kernel's).
@@ -44,6 +56,7 @@ const MOST: usize = 256;
 
 /// Stores `bytes` at `at` word by word through `store`; `None` when the shape is not words.
 /// The first refused word ends it (false): a header lies in one page, so the first decides.
+#[inline]
 pub(crate) fn via(store: impl Fn(u64, u64) -> bool, at: u64, bytes: &[u8]) -> Option<bool> {
     if bytes.is_empty() || bytes.len() > MOST || !bytes.len().is_multiple_of(8) || !at.is_multiple_of(8) {
         return None;
@@ -59,6 +72,7 @@ pub(crate) fn via(store: impl Fn(u64, u64) -> bool, at: u64, bytes: &[u8]) -> Op
 
 /// Writes `bytes` at `at` with the fault-safe store; `None` when it does not apply (the caller
 /// asks the kernel).
+#[inline]
 pub(crate) fn write_small(at: u64, bytes: &[u8]) -> Option<bool> {
     if !enabled() {
         return None;

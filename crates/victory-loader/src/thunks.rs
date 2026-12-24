@@ -25,7 +25,7 @@
 //! for executable memory, which `memmap2` does on both Windows and Linux. So
 //! there is one implementation of this, here, rather than one per platform.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use anyhow::{Result, bail};
 
@@ -61,14 +61,18 @@ static UNIMPLEMENTED_CALLS: AtomicU64 = AtomicU64::new(0);
 /// a crash just outside one is the title jumping to an address that was never
 /// a function. The two have the same signature in a report, so the range is
 /// recorded and reported.
-static STUBS: parking_lot::RwLock<Option<(usize, usize)>> = parking_lot::RwLock::new(None);
+static STUB_START: AtomicUsize = AtomicUsize::new(0);
+static STUB_END: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether `address` is inside the import stubs this process emitted.
+#[inline]
 pub fn in_stubs(address: usize) -> bool {
-    STUBS
-        .read()
-        .as_ref()
-        .is_some_and(|&(start, end)| (start..end).contains(&address))
+    let start = STUB_START.load(Ordering::Acquire);
+    if start == 0 {
+        return false;
+    }
+    let end = STUB_END.load(Ordering::Acquire);
+    end > start && (start..end).contains(&address)
 }
 
 /// Total number of calls that reached an unimplemented-import stub.
@@ -204,9 +208,6 @@ movq %rcx, 0x00(%rsp)\n\
 movq %rdx, 0x08(%rsp)\n\
 movq %r8,  0x10(%rsp)\n\
 movq %r9,  0x18(%rsp)\n\
-movq %rax, 0x20(%rsp)\n\
-movq %r10, 0x28(%rsp)\n\
-movq %r11, 0x30(%rsp)\n\
 movq %rdi, 0x38(%rsp)\n\
 movq %rsi, 0x140(%rsp)\n\
 movdqu %xmm0,  0x40(%rsp)\n\
@@ -301,12 +302,10 @@ impl ThunkBlock {
         let memory = memmap2::MmapMut::map_anon(len)
             .map_err(|e| anyhow::anyhow!("reserving {len} bytes for import stubs: {e}"))?;
         // Recorded before anything can call a stub, so a fault handler running
-        // on another thread sees the range.
-        {
-            let mut range = STUBS.write();
-            let start = memory.as_ptr() as usize;
-            *range = Some((start, start + memory.len()));
-        }
+        // on another thread sees the range without taking a lock.
+        let start = memory.as_ptr() as usize;
+        STUB_END.store(start + memory.len(), Ordering::Release);
+        STUB_START.store(start, Ordering::Release);
         Ok(ThunkBlock { memory, used: 0 })
     }
 
@@ -383,24 +382,16 @@ impl ThunkBlock {
                     - (&raw const victory_trace_template as usize),
             )
         };
-        let mut code = template.to_vec();
-        patch(
-            &mut code,
-            0x1111_1111_1111_1111,
-            site as *const TraceSite as u64,
-        );
-        patch(
-            &mut code,
-            0x2222_2222_2222_2222,
-            trace_enter as *const () as u64,
-        );
-        patch(&mut code, 0x3333_3333_3333_3333, site.target as u64);
-        let len = code.len();
+        let len = template.len();
         if self.used + len > self.memory.len() {
             bail!("import trace block is full");
         }
+        let dst = &mut self.memory[self.used..self.used + len];
+        dst.copy_from_slice(template);
+        patch(dst, 0x1111_1111_1111_1111, site as *const TraceSite as u64);
+        patch(dst, 0x2222_2222_2222_2222, trace_enter as *const () as u64);
+        patch(dst, 0x3333_3333_3333_3333, site.target as u64);
         let at = self.memory.as_ptr() as usize + self.used;
-        self.memory[self.used..self.used + len].copy_from_slice(&code);
         self.used += len.next_multiple_of(16);
         Ok(at)
     }
@@ -608,5 +599,15 @@ mod tests {
         assert_eq!(returned, 0);
         assert_eq!(site.calls.load(Ordering::Relaxed), 1);
         assert!(unimplemented_call_count() > before);
+    }
+
+    #[test]
+    fn in_stubs_tracks_block_range_lock_free() {
+        let mut block = ThunkBlock::new(2).expect("two stubs");
+        let at = block.emit(a_site()).expect("stub");
+        assert!(in_stubs(at));
+        assert!(in_stubs(at + THUNK_SIZE));
+        assert!(!in_stubs(at.saturating_sub(1)));
+        assert!(!in_stubs(at + 4096));
     }
 }

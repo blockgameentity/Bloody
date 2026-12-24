@@ -16,9 +16,10 @@
 //! the probe; `VICTORY_READABLE_PROBE=check` asks both, answers as the file
 //! does and counts where they differ ([`counts`]).
 
+use arc_swap::ArcSwap;
 use parking_lot::Mutex;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 /// What the title memory manager says about one address.
@@ -58,11 +59,20 @@ pub fn set_title_memory_readable_snapshots(
 static ASKED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Questions the probe answered (slot 0 of `ASKED`, kept per thread: every `readable_end` of five job threads adds one).
 static PROBED: crate::sharded::Sharded = crate::sharded::Sharded::new();
+/// Questions that fell through to the host mapping lookup (slot 1 of `ASKED`, kept per thread).
+static FILE_ASKED: crate::sharded::Sharded = crate::sharded::Sharded::new();
 const NAMES: [&str; 6] = ["probe", "file", "check_shorter", "check_longer", "check_probe_no", "check_probe_yes"];
 
 /// `(name, count)` of the counters above.
 pub(crate) fn counts() -> impl Iterator<Item = (&'static str, u64)> {
-    NAMES.iter().zip(&ASKED).enumerate().map(|(i, (n, a))| (*n, if i == 0 { PROBED.get() } else { a.load(Relaxed) }))
+    NAMES.iter().zip(&ASKED).enumerate().map(|(i, (n, a))| {
+        let v = match i {
+            0 => PROBED.get(),
+            1 => FILE_ASKED.get(),
+            _ => a.load(Relaxed),
+        };
+        (*n, v)
+    })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -72,13 +82,26 @@ enum Mode {
     Check,
 }
 
+#[cold]
+fn init_mode(slot: &AtomicU8) -> Mode {
+    let (code, m) = match std::env::var("VICTORY_READABLE_PROBE").as_deref() {
+        Ok("0") => (2, Mode::Off),
+        Ok("check") => (3, Mode::Check),
+        _ => (1, Mode::On),
+    };
+    slot.store(code, Relaxed);
+    m
+}
+
+#[inline]
 fn mode() -> Mode {
-    static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_READABLE_PROBE").as_deref() {
-        Ok("0") => Mode::Off,
-        Ok("check") => Mode::Check,
-        _ => Mode::On,
-    })
+    static MODE: AtomicU8 = AtomicU8::new(0);
+    match MODE.load(Relaxed) {
+        1 => Mode::On,
+        2 => Mode::Off,
+        3 => Mode::Check,
+        _ => init_mode(&MODE),
+    }
 }
 
 /// How long a snapshot answers "readable"; an unmap inside it is the same
@@ -90,28 +113,76 @@ const TTL: Duration = Duration::from_millis(20);
 type Rows = Vec<(u64, u64, bool)>;
 
 #[cfg_attr(windows, allow(dead_code))]
-static SNAP: Mutex<(Option<Instant>, Rows)> = Mutex::new((None, Vec::new()));
+struct MapSnapshot {
+    at: Option<Instant>,
+    rows: Box<[(u64, u64, bool)]>,
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+static SNAP: LazyLock<ArcSwap<MapSnapshot>> = LazyLock::new(|| {
+    ArcSwap::from_pointee(MapSnapshot { at: None, rows: Box::new([]) })
+});
+#[cfg_attr(windows, allow(dead_code))]
+static SNAP_REFRESH: Mutex<()> = Mutex::new(());
+#[cfg_attr(windows, allow(dead_code))]
+static LAST_MAPS_BYTES: AtomicUsize = AtomicUsize::new(256 * 1024);
+
+/// Parses a slice of ASCII hex digits up to `delim`, returning `(value, next_index)`.
+#[cfg_attr(windows, allow(dead_code))]
+#[inline]
+fn parse_hex_until(bytes: &[u8], mut i: usize, delim: u8) -> Option<(u64, usize)> {
+    let start = i;
+    let mut val = 0u64;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == delim {
+            return (i > start).then_some((val, i + 1));
+        }
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as u64,
+            b'a'..=b'f' => (b - b'a' + 10) as u64,
+            b'A'..=b'F' => (b - b'A' + 10) as u64,
+            _ => return None,
+        };
+        val = val.checked_mul(16)?.checked_add(digit)?;
+        i += 1;
+    }
+    None
+}
 
 /// Parses the text of `/proc/self/maps`; lines that do not parse are skipped.
+/// Adjacent rows with identical readability are merged so [`end_in`] stays O(log n)
+/// with no linear forward walk across fragmented mappings.
 #[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn parse(text: &str) -> Rows {
-    text.lines()
-        .filter_map(|line| {
-            let mut fields = line.split(' ');
-            let (range, perms) = (fields.next()?, fields.next()?);
-            let (lo, hi) = range.split_once('-')?;
-            Some((
-                u64::from_str_radix(lo, 16).ok()?,
-                u64::from_str_radix(hi, 16).ok()?,
-                perms.starts_with('r'),
-            ))
-        })
-        .collect()
+    let mut rows: Rows = Vec::with_capacity((text.len() / 64).max(16));
+    for line in text.as_bytes().split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((lo, i)) = parse_hex_until(line, 0, b'-') else { continue };
+        let Some((hi, i)) = parse_hex_until(line, i, b' ') else { continue };
+        let Some(&perm0) = line.get(i) else { continue };
+        if hi <= lo {
+            continue;
+        }
+        let readable = perm0 == b'r';
+        if let Some(last) = rows.last_mut()
+            && last.1 == lo
+            && last.2 == readable
+        {
+            last.1 = hi;
+            continue;
+        }
+        rows.push((lo, hi, readable));
+    }
+    rows
 }
 
 /// Where the readable memory at `address` ends: the end of its mapping,
 /// extended over adjacent readable ones. `None` when it is not readable.
 #[cfg_attr(windows, allow(dead_code))]
+#[inline]
 pub(crate) fn end_in(rows: &[(u64, u64, bool)], address: u64) -> Option<u64> {
     let at = rows.partition_point(|r| r.1 <= address);
     let &(lo, hi, readable) = rows.get(at)?;
@@ -126,6 +197,140 @@ pub(crate) fn end_in(rows: &[(u64, u64, bool)], address: u64) -> Option<u64> {
         end = hi;
     }
     Some(end)
+}
+
+/// Fixed-size lock-free seqlock cache of positive readable extents `[lo, hi)` returned
+/// by `procmap::readable_range_live`, avoiding repeated `PROCMAP_QUERY` ioctls (which
+/// acquire `mmap_read_lock` and stall behind `mmap`/`mprotect` writers across 36k+ VMAs).
+/// Zero heap allocation and zero `PT_TLS`.
+#[cfg_attr(windows, allow(dead_code))]
+const EXTENT_CACHE_SLOTS: usize = 16;
+
+#[cfg_attr(windows, allow(dead_code))]
+#[repr(C, align(64))]
+struct ExtentSlot {
+    seq: AtomicU64,
+    lo: AtomicU64,
+    hi: AtomicU64,
+    expires_ns: AtomicU64,
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+impl ExtentSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            lo: AtomicU64::new(0),
+            hi: AtomicU64::new(0),
+            expires_ns: AtomicU64::new(0),
+        }
+    }
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+struct ExtentCache {
+    slots: [ExtentSlot; EXTENT_CACHE_SLOTS],
+    next: AtomicUsize,
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+impl ExtentCache {
+    const fn new() -> Self {
+        Self {
+            slots: [const { ExtentSlot::new() }; EXTENT_CACHE_SLOTS],
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn get(&self, address: u64, now_ns: impl FnOnce() -> u64) -> Option<u64> {
+        let mut cached_now: Option<u64> = None;
+        let mut now_fn = Some(now_ns);
+        for slot in &self.slots {
+            let s1 = slot.seq.load(Acquire);
+            if s1 == 0 || s1 & 1 != 0 {
+                continue;
+            }
+            let lo = slot.lo.load(Relaxed);
+            let hi = slot.hi.load(Relaxed);
+            if address < lo || address >= hi {
+                continue;
+            }
+            let exp = slot.expires_ns.load(Relaxed);
+            std::sync::atomic::fence(Acquire);
+            let s2 = slot.seq.load(Relaxed);
+            if s1 == s2 && lo <= address && address < hi {
+                let now = match cached_now {
+                    Some(n) => n,
+                    None => {
+                        let n = now_fn.take().map_or(0, |f| f());
+                        cached_now = Some(n);
+                        n
+                    }
+                };
+                if now < exp {
+                    return Some(hi);
+                }
+            }
+        }
+        None
+    }
+
+    fn put(&self, lo: u64, hi: u64, expires_ns: u64) {
+        if hi <= lo {
+            return;
+        }
+        // Reuse an existing slot covering the exact same range if present.
+        let mut idx = None;
+        for (i, slot) in self.slots.iter().enumerate() {
+            let s1 = slot.seq.load(Acquire);
+            if s1 != 0 && s1 & 1 == 0 && slot.lo.load(Relaxed) == lo && slot.hi.load(Relaxed) == hi {
+                idx = Some(i);
+                break;
+            }
+        }
+        let i = idx.unwrap_or_else(|| self.next.fetch_add(1, Relaxed) & (EXTENT_CACHE_SLOTS - 1));
+        let slot = &self.slots[i];
+        let s = slot.seq.load(Relaxed);
+        if s & 1 != 0 {
+            return;
+        }
+        if slot.seq.compare_exchange(s, s.wrapping_add(1), Acquire, Relaxed).is_err() {
+            return;
+        }
+        std::sync::atomic::fence(Release);
+        slot.lo.store(lo, Relaxed);
+        slot.hi.store(hi, Relaxed);
+        slot.expires_ns.store(expires_ns, Relaxed);
+        slot.seq.store(s.wrapping_add(2), Release);
+    }
+}
+
+#[cfg(unix)]
+static EXTENT_CACHE: ExtentCache = ExtentCache::new();
+
+#[cfg(unix)]
+#[inline]
+fn now_ns() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+#[cfg(unix)]
+#[inline]
+fn cache_ttl_ns() -> u64 {
+    static NS: AtomicU64 = AtomicU64::new(u64::MAX);
+    let v = NS.load(Relaxed);
+    if v != u64::MAX {
+        return v;
+    }
+    let ms = std::env::var("VICTORY_READABLE_CACHE_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(TTL.as_millis() as u64);
+    let ns = ms.saturating_mul(1_000_000);
+    NS.store(ns, Relaxed);
+    ns
 }
 
 /// [`end_in`] over the live mappings, from a snapshot at most [`TTL`] old, ending where a protected
@@ -145,7 +350,8 @@ pub(crate) fn readable_gens() -> Option<(u64, u64)> {
 }
 
 fn readable_end_raw(address: u64) -> Option<u64> {
-    let probe = match mode() {
+    let m = mode();
+    let probe = match m {
         Mode::Off => Probe::Unknown,
         _ => match crate::resource::range_blood::probe_readable(address) {
             Some(p) => p,
@@ -155,7 +361,7 @@ fn readable_end_raw(address: u64) -> Option<u64> {
     if probe == Probe::Unknown {
         return file_end(address);
     }
-    if mode() == Mode::On {
+    if m == Mode::On {
         PROBED.add(1);
         return match probe {
             Probe::Readable(end) => Some(end),
@@ -171,7 +377,11 @@ fn readable_end_raw(address: u64) -> Option<u64> {
         (Probe::Readable(_), None) => 5,
         _ => 0,
     };
-    ASKED[slot].fetch_add(1, Relaxed);
+    if slot == 0 {
+        PROBED.add(1);
+    } else {
+        ASKED[slot].fetch_add(1, Relaxed);
+    }
     file
 }
 
@@ -185,7 +395,7 @@ fn file_end(address: u64) -> Option<u64> {
         PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
     };
     const READABLE: u32 = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-    ASKED[1].fetch_add(1, Relaxed);
+    FILE_ASKED.add(1);
     let mut at = address;
     let mut end = None;
     // A bound on the walk: a fragmented range of tiny regions is not worth
@@ -207,26 +417,44 @@ fn file_end(address: u64) -> Option<u64> {
     end
 }
 
-/// [`readable_end`] from the file.
+/// [`readable_end`] from `PROCMAP_QUERY` (with a lock-free positive extent cache)
+/// or an RCU `ArcSwap` snapshot of `/proc/self/maps`.
 #[cfg(unix)]
 fn file_end(address: u64) -> Option<u64> {
-    ASKED[1].fetch_add(1, Relaxed);
+    FILE_ASKED.add(1);
     if procmap_on() {
+        let ttl_ns = cache_ttl_ns();
+        if ttl_ns > 0
+            && let Some(end) = EXTENT_CACHE.get(address, now_ns)
+        {
+            return Some(end);
+        }
         // One kernel lookup, no snapshot, no lock (`procmap`); an old kernel falls through.
-        if let Ok(answer) = crate::procmap::readable_end_live(address) {
-            return answer;
+        if let Ok(answer) = crate::procmap::readable_range_live(address) {
+            if ttl_ns > 0
+                && let Some((lo, hi)) = answer
+            {
+                EXTENT_CACHE.put(lo, hi, now_ns().saturating_add(ttl_ns));
+            }
+            return answer.map(|(_, hi)| hi);
         }
     }
-    let mut snap = SNAP.lock();
+    let snap = SNAP.load();
+    let stale = snap.at.is_none_or(|at| at.elapsed() > TTL);
     let mut fresh = false;
-    if snap.0.is_none_or(|at| at.elapsed() > TTL) {
-        refresh(&mut snap);
+    let found = if stale {
+        drop(snap);
+        let refreshed = refresh_snap(false);
         fresh = true;
-    }
-    let found = end_in(&snap.1, address);
+        end_in(&refreshed.rows, address)
+    } else {
+        let f = end_in(&snap.rows, address);
+        drop(snap);
+        f
+    };
     if found.is_none() && !fresh {
-        refresh(&mut snap);
-        return end_in(&snap.1, address);
+        let refreshed = refresh_snap(true);
+        return end_in(&refreshed.rows, address);
     }
     found
 }
@@ -234,15 +462,46 @@ fn file_end(address: u64) -> Option<u64> {
 /// `VICTORY_READABLE_PROCMAP=0` reads the `/proc/self/maps` snapshot again (the old path).
 #[cfg(unix)]
 fn procmap_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_READABLE_PROCMAP").map_or(true, |v| v != "0"))
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var("VICTORY_READABLE_PROCMAP").map_or(true, |v| v != "0");
+            ON.store(if on { 1 } else { 2 }, Relaxed);
+            on
+        }
+    }
 }
 
 #[cfg_attr(windows, allow(dead_code))]
-fn refresh(snap: &mut (Option<Instant>, Rows)) {
-    if let Ok(text) = std::fs::read_to_string("/proc/self/maps") {
-        *snap = (Some(Instant::now()), parse(&text));
+fn read_proc_maps() -> Option<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open("/proc/self/maps").ok()?;
+    let cap = LAST_MAPS_BYTES.load(Relaxed).max(64 * 1024);
+    let mut text = String::with_capacity(cap);
+    file.read_to_string(&mut text).ok()?;
+    LAST_MAPS_BYTES.store(text.len().saturating_add(4096), Relaxed);
+    Some(text)
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+#[cold]
+fn refresh_snap(force: bool) -> std::sync::Arc<MapSnapshot> {
+    let _guard = SNAP_REFRESH.lock();
+    let current = SNAP.load_full();
+    if !force && current.at.is_some_and(|at| at.elapsed() <= TTL) {
+        return current;
     }
+    if let Some(text) = read_proc_maps() {
+        let next = std::sync::Arc::new(MapSnapshot {
+            at: Some(Instant::now()),
+            rows: parse(&text).into_boxed_slice(),
+        });
+        SNAP.store(std::sync::Arc::clone(&next));
+        return next;
+    }
+    current
 }
 
 #[cfg(test)]
@@ -319,20 +578,71 @@ mod tests {
             hits += u64::from(crate::procmap::readable_end_live(base + (i % 27_000) * 8192).unwrap().is_some());
         }
         let query = t.elapsed() / 200_000;
-        eprintln!("maps lines {lines}: snapshot refresh {snapshot:?}, PROCMAP_QUERY {query:?} per question ({hits} hits)");
+        let cache = ExtentCache::new();
+        cache.put(base, base + 54_000 * 4096, u64::MAX);
+        let t = Instant::now();
+        let mut chits = 0u64;
+        for i in 0..200_000u64 {
+            chits += u64::from(cache.get(base + (i % 27_000) * 8192, || 0).is_some());
+        }
+        let cached = t.elapsed() / 200_000;
+        eprintln!(
+            "maps merged rows {lines}: snapshot refresh {snapshot:?}, PROCMAP_QUERY {query:?} ({hits} hits), ExtentCache {cached:?} ({chits} hits)"
+        );
     }
 
     #[test]
     fn adjacent_readable_mappings_extend_and_others_stop() {
         let _serial = crate::test_serial::lock();
         let rows = parse(
-            "1000-2000 r--p 0 00:00 0 \n2000-3000 rw-p 0 00:00 0 [heap]\n3000-4000 ---p 0 00:00 0 \n5000-6000 r--p 0 00:00 0 \n",
+            "1000-2000 r--p 0 00:00 0 \n2000-3000 rw-p 0 00:00 0 [heap]\n3000-4000 ---p 0 00:00 0 \n4000-5000 ---p 0 00:00 0 \n5000-6000 r--p 0 00:00 0 \nbadline\n\n7000-7000 r--p 0 00:00 0 \n",
         );
+        assert_eq!(rows, vec![(0x1000, 0x3000, true), (0x3000, 0x5000, false), (0x5000, 0x6000, true)]);
         assert_eq!(end_in(&rows, 0x1800), Some(0x3000));
         assert_eq!(end_in(&rows, 0x2000), Some(0x3000));
         assert_eq!(end_in(&rows, 0x3800), None);
         assert_eq!(end_in(&rows, 0x4800), None);
         assert_eq!(end_in(&rows, 0x5000), Some(0x6000));
         assert_eq!(end_in(&rows, 0x7000), None);
+    }
+
+    #[test]
+    fn extent_cache_hits_expires_and_stays_consistent_under_contention() {
+        let cache = ExtentCache::new();
+        assert_eq!(cache.get(0x1500, || 10), None);
+        cache.put(0x1000, 0x4000, 100);
+        assert_eq!(cache.get(0x1000, || 50), Some(0x4000));
+        assert_eq!(cache.get(0x3fff, || 50), Some(0x4000));
+        assert_eq!(cache.get(0x4000, || 50), None);
+        assert_eq!(cache.get(0x1500, || 100), None, "expired at deadline");
+        // Updating the same range refreshes expiry in place.
+        cache.put(0x1000, 0x4000, 200);
+        assert_eq!(cache.get(0x1500, || 150), Some(0x4000));
+
+        // Concurrent readers and writers must never observe torn (lo, hi) pairs.
+        let cache = std::sync::Arc::new(ExtentCache::new());
+        let mut handles = Vec::new();
+        for tid in 0..4u64 {
+            let cache = std::sync::Arc::clone(&cache);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..20_000u64 {
+                    let base = ((tid * 64 + (i % 32)) + 1) << 20;
+                    cache.put(base, base + 0x10_0000, u64::MAX);
+                }
+            }));
+        }
+        let reader_cache = std::sync::Arc::clone(&cache);
+        let reader = std::thread::spawn(move || {
+            for i in 0..50_000u64 {
+                let base = ((i % 256) + 1) << 20;
+                if let Some(hi) = reader_cache.get(base + 0x1000, || 0) {
+                    assert_eq!(hi, base + 0x10_0000, "torn extent observed");
+                }
+            }
+        });
+        reader.join().unwrap();
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

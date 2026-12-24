@@ -52,8 +52,12 @@ pub fn mark_resident(slot: u32) {
     }
     let word = (slot / 64) as usize;
     let bit = 1u64 << (slot % 64);
-    RESIDENT[word].fetch_or(bit, Ordering::Release);
-    WANTED[word].fetch_and(!bit, Ordering::Relaxed);
+    if (RESIDENT[word].load(Ordering::Relaxed) & bit) == 0 {
+        RESIDENT[word].fetch_or(bit, Ordering::Release);
+    }
+    if (WANTED[word].load(Ordering::Relaxed) & bit) != 0 {
+        WANTED[word].fetch_and(!bit, Ordering::Relaxed);
+    }
 }
 
 /// Marks heap slot `slot` as evicted (no longer resident).
@@ -63,24 +67,31 @@ pub fn mark_evicted(slot: u32) {
     }
     let word = (slot / 64) as usize;
     let bit = 1u64 << (slot % 64);
-    RESIDENT[word].fetch_and(!bit, Ordering::Release);
+    if (RESIDENT[word].load(Ordering::Relaxed) & bit) != 0 {
+        RESIDENT[word].fetch_and(!bit, Ordering::Release);
+    }
 }
 
 /// Records a residency miss for `slot` into the per-frame wanted bitmap
-/// (no-op if `slot` is already resident).
+/// (no-op if `slot` is already resident or already marked wanted).
 pub fn mark_wanted(slot: u32) {
     if slot >= MAX_SLOTS || is_resident(slot) {
         return;
     }
     let word = (slot / 64) as usize;
     let bit = 1u64 << (slot % 64);
-    WANTED[word].fetch_or(bit, Ordering::Relaxed);
+    if (WANTED[word].load(Ordering::Relaxed) & bit) == 0 {
+        WANTED[word].fetch_or(bit, Ordering::Relaxed);
+    }
 }
 
 /// Atomically drains every wanted slot index set since the last drain.
 pub fn drain_wanted() -> Vec<u32> {
     let mut out = Vec::new();
     for (w, cell) in WANTED.iter().enumerate() {
+        if cell.load(Ordering::Relaxed) == 0 {
+            continue;
+        }
         let mut bits = cell.swap(0, Ordering::AcqRel);
         let base = (w as u32) * 64;
         while bits != 0 {

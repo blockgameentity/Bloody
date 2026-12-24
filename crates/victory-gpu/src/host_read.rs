@@ -30,13 +30,26 @@ pub(crate) fn counts() -> [(&'static str, u64); 2] {
     [("direct", DIRECT.get()), ("fallback", FALLBACK.load(Relaxed))]
 }
 
+#[cold]
+fn init_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = !std::env::var("VICTORY_VALUE_READ_DIRECT").is_ok_and(|v| v.trim() == "0");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+#[inline]
 fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("VICTORY_VALUE_READ_DIRECT").is_ok_and(|v| v.trim() == "0"))
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_enabled(&ON),
+    }
 }
 
 /// `buf.len()` (at most 8) bytes at `at` through `load`, as the 8-aligned word that holds them;
 /// `None` when they do not fit one word or the load faults.
+#[inline]
 pub(crate) fn via(load: impl Fn(u64) -> Option<u64>, at: u64, buf: &mut [u8]) -> Option<()> {
     let base = at & !7;
     let off = (at - base) as usize;
@@ -50,6 +63,7 @@ pub(crate) fn via(load: impl Fn(u64) -> Option<u64>, at: u64, buf: &mut [u8]) ->
 
 /// Fills `buf` (at most 8 bytes) from title memory at `at`; false if it is unreadable. The direct
 /// load first, the kernel's answer for what it cannot read.
+#[inline]
 pub(crate) fn read_value(at: u64, buf: &mut [u8]) -> bool {
     if enabled()
         && let Some(load) = LOAD.get()

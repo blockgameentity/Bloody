@@ -68,8 +68,34 @@ impl TraceSite {
 /// version opened and closed the trace file per call and took a mutex each
 /// time, which was slow enough to move the boot onto a different path than
 /// the untraced one. A trace that changes what it observes is not a trace.
-static CALLS: [std::sync::atomic::AtomicUsize; TRACE_DEPTH] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; TRACE_DEPTH];
+/// One ring entry packed into a single 64-byte cache line so a traced call
+/// touches one cache line instead of five separate arrays (which also falsely
+/// shared neighboring slots across threads).
+#[repr(C, align(64))]
+struct TraceSlot {
+    site: std::sync::atomic::AtomicUsize,
+    caller: std::sync::atomic::AtomicU64,
+    args: [std::sync::atomic::AtomicU64; 4],
+    retval: std::sync::atomic::AtomicU64,
+    has_ret: std::sync::atomic::AtomicBool,
+}
+
+impl TraceSlot {
+    const fn new() -> Self {
+        Self {
+            site: std::sync::atomic::AtomicUsize::new(0),
+            caller: std::sync::atomic::AtomicU64::new(0),
+            args: [const { std::sync::atomic::AtomicU64::new(0) }; 4],
+            retval: std::sync::atomic::AtomicU64::new(0),
+            has_ret: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<TraceSlot>() == 64);
+const _: () = assert!(TRACE_DEPTH.is_power_of_two());
+
+static SLOTS: [TraceSlot; TRACE_DEPTH] = [const { TraceSlot::new() }; TRACE_DEPTH];
 static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// How many calls the ring keeps before it wraps.
@@ -158,12 +184,6 @@ pub fn leave_report(was: bool) {
     REPORTING.store(was, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Return values of each traced call, paired with whether the call has returned.
-static RETVALS: [std::sync::atomic::AtomicU64; TRACE_DEPTH] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; TRACE_DEPTH];
-static HAS_RET: [std::sync::atomic::AtomicBool; TRACE_DEPTH] =
-    [const { std::sync::atomic::AtomicBool::new(false) }; TRACE_DEPTH];
-
 /// `RetEntry::at` of a call that is not in the call ring.
 const NO_SLOT: usize = usize::MAX;
 
@@ -234,16 +254,18 @@ pub extern "C" fn trace_enter(
     let mut at = NO_SLOT;
     if ring {
         let slot = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        at = slot % TRACE_DEPTH;
-        HAS_RET[at].store(false, std::sync::atomic::Ordering::Relaxed);
-        CALLS[at].store(
+        at = slot & (TRACE_DEPTH - 1);
+        let entry = &SLOTS[at];
+        entry.has_ret.store(false, std::sync::atomic::Ordering::Relaxed);
+        entry.site.store(
             site as *const TraceSite as usize,
             std::sync::atomic::Ordering::Relaxed,
         );
-        CALLERS[at].store(orig_ret, std::sync::atomic::Ordering::Relaxed);
-        for (i, word) in [a, b, c, d].into_iter().enumerate() {
-            ARGS[at * 4 + i].store(word, std::sync::atomic::Ordering::Relaxed);
-        }
+        entry.caller.store(orig_ret, std::sync::atomic::Ordering::Relaxed);
+        entry.args[0].store(a, std::sync::atomic::Ordering::Relaxed);
+        entry.args[1].store(b, std::sync::atomic::Ordering::Relaxed);
+        entry.args[2].store(c, std::sync::atomic::Ordering::Relaxed);
+        entry.args[3].store(d, std::sync::atomic::Ordering::Relaxed);
         if site.preview != crate::trace_args::PreviewKind::None {
             crate::trace_args::capture(at, site.preview, a, b, c);
         }
@@ -280,8 +302,9 @@ pub extern "C" fn trace_leave(ret: u64) -> u64 {
         st.depth -= 1;
         let e = st.entries[st.depth];
         if e.at != NO_SLOT {
-            RETVALS[e.at].store(ret, std::sync::atomic::Ordering::Relaxed);
-            HAS_RET[e.at].store(true, std::sync::atomic::Ordering::Relaxed);
+            let entry = &SLOTS[e.at];
+            entry.retval.store(ret, std::sync::atomic::Ordering::Relaxed);
+            entry.has_ret.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         if e.begin.ns != 0 {
             victory_core::critpath::hle_end(e.family, e.begin, e.orig_ret);
@@ -289,19 +312,6 @@ pub extern "C" fn trace_leave(ret: u64) -> u64 {
         e.orig_ret
     })
 }
-
-/// The caller's return address for each traced call, one per slot.
-///
-/// Reserved: the trampoline does not pass it yet. Reading it off the spill
-/// (`0x148(%rsp)`) was tried and regressed the boot to a `0xc00000fd` before
-/// any report, so the word stays zero until the stub is reworked with the
-/// boot actually measured.
-static CALLERS: [std::sync::atomic::AtomicU64; TRACE_DEPTH] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; TRACE_DEPTH];
-
-/// The argument words of each traced call, four per slot.
-static ARGS: [std::sync::atomic::AtomicU64; TRACE_DEPTH * 4] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; TRACE_DEPTH * 4];
 
 /// The traced calls with their arguments, oldest first, at most `limit`.
 ///
@@ -337,15 +347,17 @@ pub fn recent_full(limit: usize) -> Vec<Traced> {
     let from = next.saturating_sub(TRACE_DEPTH);
     let mut out = Vec::new();
     for i in from..next {
-        let at = i % TRACE_DEPTH;
-        let site = CALLS[at].load(Relaxed);
+        let entry = &SLOTS[i & (TRACE_DEPTH - 1)];
+        let site = entry.site.load(Relaxed);
         if site != 0 {
-            let mut words = [0u64; 4];
-            for (j, word) in words.iter_mut().enumerate() {
-                *word = ARGS[at * 4 + j].load(Relaxed);
-            }
-            let caller = CALLERS[at].load(Relaxed);
-            let ret = HAS_RET[at].load(Relaxed).then(|| RETVALS[at].load(Relaxed));
+            let words = [
+                entry.args[0].load(Relaxed),
+                entry.args[1].load(Relaxed),
+                entry.args[2].load(Relaxed),
+                entry.args[3].load(Relaxed),
+            ];
+            let caller = entry.caller.load(Relaxed);
+            let ret = entry.has_ret.load(Relaxed).then(|| entry.retval.load(Relaxed));
             // SAFETY: only `trace_enter` stores here, and each site is a leaked `TraceSite`.
             out.push(Traced {
                 name: unsafe { (*(site as *const TraceSite)).name },
@@ -422,7 +434,7 @@ pub fn recent(limit: usize) -> Vec<&'static str> {
     let from = next.saturating_sub(TRACE_DEPTH);
     let mut out = Vec::with_capacity((next - from).min(limit));
     for i in from..next {
-        let at = CALLS[i % TRACE_DEPTH].load(Relaxed);
+        let at = SLOTS[i & (TRACE_DEPTH - 1)].site.load(Relaxed);
         if at != 0 {
             // SAFETY: only `trace_enter` stores here, and each one is a leaked
             // `TraceSite` that lives for the process.
@@ -460,8 +472,9 @@ pub fn write_trace() {
     // name and a newline allocates nothing.
     let from = next.saturating_sub(TRACE_DEPTH);
     for i in from..next {
-        let idx = i % TRACE_DEPTH;
-        let at = CALLS[idx].load(std::sync::atomic::Ordering::Relaxed);
+        let idx = i & (TRACE_DEPTH - 1);
+        let entry = &SLOTS[idx];
+        let at = entry.site.load(std::sync::atomic::Ordering::Relaxed);
         if at != 0 {
             // SAFETY: only `trace_enter` stores here, and each one is a leaked
             // `TraceSite` that lives for the process.
@@ -474,10 +487,10 @@ pub fn write_trace() {
                 let _ = f.write_all(&preview[..plen]);
                 let _ = f.write_all(b"\")");
             }
-            if HAS_RET[idx].load(std::sync::atomic::Ordering::Relaxed) {
+            if entry.has_ret.load(std::sync::atomic::Ordering::Relaxed) {
                 let mut hex = [0u8; 22];
                 let slice = fmt_ret_hex(
-                    RETVALS[idx].load(std::sync::atomic::Ordering::Relaxed),
+                    entry.retval.load(std::sync::atomic::Ordering::Relaxed),
                     &mut hex,
                 );
                 let _ = f.write_all(slice);
@@ -505,4 +518,28 @@ fn fmt_ret_hex(mut val: u64, buf: &mut [u8; 22]) -> &[u8] {
         buf[6 + i] = digits[n - 1 - i];
     }
     &buf[..6 + n]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trace_slot_records_caller_args_and_ret() {
+        ON.store(1, std::sync::atomic::Ordering::Relaxed);
+        let site: &'static TraceSite = Box::leak(Box::new(TraceSite::new("probe.dll!SlotTest", 0)));
+        let orig_ret = 0x1400_1234_u64;
+        let _ = trace_enter(site, 11, 22, 33, 44, orig_ret, 0, 0);
+        #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+        let returned_to = trace_leave(0xdead_beef);
+        #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+        assert_eq!(returned_to, orig_ret);
+
+        let full = recent_full(TRACE_DEPTH);
+        let entry = full.iter().rev().find(|e| e.name == "probe.dll!SlotTest").expect("slot recorded");
+        assert_eq!(entry.caller, orig_ret);
+        assert_eq!(entry.arguments, [11, 22, 33, 44]);
+        #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+        assert_eq!(entry.ret, Some(0xdead_beef));
+    }
 }

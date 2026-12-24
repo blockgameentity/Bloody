@@ -5,7 +5,7 @@
 //! `heap-scan`, `gpu_detile`) simultaneously fault on addresses in the same
 //! 64 MiB VMA or 256 MiB physical chunk.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -50,9 +50,12 @@ impl<V: Clone> Slot<V> {
     /// again or falls back), so a leader stuck in the driver never parks a
     /// title thread. `VICTORY_IMPORT_JOIN_MS=0` waits without bound.
     fn wait(&self) -> Option<V> {
+        let mut guard = self.state.lock();
+        if let Some(ref res) = *guard {
+            return res.clone();
+        }
         let bound = join_bound();
         let deadline = bound.map(|b| Instant::now() + b);
-        let mut guard = self.state.lock();
         let mut _crit = None;
         loop {
             if let Some(ref res) = *guard {
@@ -118,7 +121,7 @@ impl<K: Copy + Eq + Hash, V: Clone> Drop for LeaderGuard<'_, K, V> {
 impl<K: Copy + Eq + Hash, V: Clone> SingleFlight<K, V> {
     pub(crate) fn new() -> Self {
         Self {
-            active: Mutex::new(HashMap::new()),
+            active: Mutex::new(HashMap::default()),
         }
     }
 

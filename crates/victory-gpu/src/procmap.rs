@@ -29,16 +29,16 @@ pub(crate) enum Query {
     Unsupported,
 }
 
-/// Where readable memory at `address` ends, walking adjacent readable VMAs (one allocation is often
-/// several `/proc/self/maps` lines, as in [`crate::maps::end_in`]): `Ok(None)` when `address` is not
-/// readable, `Err(())` when `ask` says the kernel cannot answer. At most 512 VMAs are walked: a
-/// shorter extent only makes a texture wait for a later bind.
-pub(crate) fn readable_extent(
+/// Where readable memory containing `address` starts and ends, walking adjacent readable VMAs
+/// (one allocation is often several `/proc/self/maps` lines, as in [`crate::maps::end_in`]):
+/// `Ok(None)` when `address` is not readable, `Err(())` when `ask` says the kernel cannot answer.
+/// At most 512 VMAs are walked: a shorter extent only makes a texture wait for a later bind.
+pub(crate) fn readable_range(
     address: u64,
     mut ask: impl FnMut(u64) -> Query,
-) -> Result<Option<u64>, ()> {
-    let mut end = match ask(address) {
-        Query::Found(v) if v.start <= address && address < v.end => v.end,
+) -> Result<Option<(u64, u64)>, ()> {
+    let (start, mut end) = match ask(address) {
+        Query::Found(v) if v.start <= address && address < v.end => (v.start, v.end),
         Query::Found(_) | Query::Absent => return Ok(None),
         Query::Unsupported => return Err(()),
     };
@@ -48,7 +48,16 @@ pub(crate) fn readable_extent(
             _ => break,
         }
     }
-    Ok(Some(end))
+    Ok(Some((start, end)))
+}
+
+/// Where readable memory at `address` ends, walking adjacent readable VMAs.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn readable_extent(
+    address: u64,
+    ask: impl FnMut(u64) -> Query,
+) -> Result<Option<u64>, ()> {
+    readable_range(address, ask).map(|r| r.map(|(_, end)| end))
 }
 
 /// `struct procmap_query` (104 bytes).
@@ -131,9 +140,15 @@ pub(crate) fn query(_address: u64, _flags: u64) -> Query {
     Query::Unsupported
 }
 
+/// [`readable_range`] over the live process.
+pub(crate) fn readable_range_live(address: u64) -> Result<Option<(u64, u64)>, ()> {
+    readable_range(address, |a| query(a, VMA_READABLE))
+}
+
 /// [`readable_extent`] over the live process.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn readable_end_live(address: u64) -> Result<Option<u64>, ()> {
-    readable_extent(address, |a| query(a, VMA_READABLE))
+    readable_range_live(address).map(|r| r.map(|(_, end)| end))
 }
 
 #[cfg(test)]
@@ -158,7 +173,17 @@ mod tests {
     }
 
     #[test]
+    fn readable_range_returns_start_of_initial_vma_and_merged_end() {
+        let r = [(0x1000, 0x2000), (0x2000, 0x3000), (0x4000, 0x5000)];
+        assert_eq!(readable_range(0x1800, rows(&r)), Ok(Some((0x1000, 0x3000))));
+        assert_eq!(readable_range(0x2500, rows(&r)), Ok(Some((0x2000, 0x3000))));
+        assert_eq!(readable_range(0x3800, rows(&r)), Ok(None));
+        assert_eq!(readable_range(0x4000, rows(&r)), Ok(Some((0x4000, 0x5000))));
+    }
+
+    #[test]
     fn an_old_kernel_is_an_error_not_unreadable() {
         assert_eq!(readable_extent(0x1000, |_| Query::Unsupported), Err(()));
+        assert_eq!(readable_range(0x1000, |_| Query::Unsupported), Err(()));
     }
 }

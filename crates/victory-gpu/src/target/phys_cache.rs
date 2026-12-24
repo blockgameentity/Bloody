@@ -310,22 +310,26 @@ enum ProbeResult<T> {
 
 static PHYS_IMAGES: RwLock<Option<PhysCache<TrackedImage>>> = RwLock::new(None);
 static HAS_ENTRIES: AtomicBool = AtomicBool::new(false);
-static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+static STATS_REGISTERED: AtomicBool = AtomicBool::new(false);
+static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 const ST_HITS_PLACED: usize = 0;
 const ST_HITS_TARGET: usize = 1;
 const ST_SAVED_MIP0: usize = 2;
 const ST_SAVED_VRAM: usize = 3;
 const ST_WRITTEN_EVICTS: usize = 4;
-const ST_LOOKUPS_PLACED: usize = 5;
-const ST_LOOKUPS_TARGET: usize = 6;
-const ST_MISS_ABSENT_TARGET: usize = 7;
-const ST_MISS_RO_TARGET: usize = 8;
-const ST_MISS_FROM_TARGET: usize = 9;
-const ST_MISS_DEAD_TARGET: usize = 10;
-const ST_RECORDS_RO: usize = 11;
-const ST_RECORDS_RW: usize = 12;
-const ST_WRITTEN_EVICTS_RO: usize = 13;
-const ST_WRITTEN_EVICTS_RW: usize = 14;
+const ST_WRITTEN_EVICTS_RO: usize = 5;
+const ST_WRITTEN_EVICTS_RW: usize = 6;
+
+// High-frequency lookup/miss/record counters are sharded across cache lines so
+// concurrent texture threads never contend on shared atomics.
+static LOOKUPS_PLACED: crate::sharded::Sharded = crate::sharded::Sharded::new();
+static LOOKUPS_TARGET: crate::sharded::Sharded = crate::sharded::Sharded::new();
+static MISS_ABSENT_TARGET: crate::sharded::Sharded = crate::sharded::Sharded::new();
+static MISS_RO_TARGET: crate::sharded::Sharded = crate::sharded::Sharded::new();
+static MISS_FROM_TARGET: crate::sharded::Sharded = crate::sharded::Sharded::new();
+static MISS_DEAD_TARGET: crate::sharded::Sharded = crate::sharded::Sharded::new();
+static RECORDS_RO: crate::sharded::Sharded = crate::sharded::Sharded::new();
+static RECORDS_RW: crate::sharded::Sharded = crate::sharded::Sharded::new();
 
 #[cold]
 fn init_fast_write(slot: &std::sync::atomic::AtomicU8) -> bool {
@@ -347,9 +351,20 @@ fn fast_write_enabled() -> bool {
     }
 }
 
-fn register_counters() {
+#[cold]
+fn register_counters_slow() {
     static REGISTERED: Once = Once::new();
-    REGISTERED.call_once(|| crate::counters::register_provider(fields));
+    REGISTERED.call_once(|| {
+        crate::counters::register_provider(fields);
+        STATS_REGISTERED.store(true, Relaxed);
+    });
+}
+
+#[inline]
+fn register_counters() {
+    if !STATS_REGISTERED.load(Relaxed) {
+        register_counters_slow();
+    }
 }
 
 fn fields(out: &mut Vec<(String, u64)>) {
@@ -361,14 +376,14 @@ fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("phys_cache.written_evicts".into(), STATS[ST_WRITTEN_EVICTS].load(Relaxed)));
     out.push(("phys_cache.written_evicts_ro".into(), STATS[ST_WRITTEN_EVICTS_RO].load(Relaxed)));
     out.push(("phys_cache.written_evicts_rw".into(), STATS[ST_WRITTEN_EVICTS_RW].load(Relaxed)));
-    out.push(("phys_cache.lookups_placed".into(), STATS[ST_LOOKUPS_PLACED].load(Relaxed)));
-    out.push(("phys_cache.lookups_target".into(), STATS[ST_LOOKUPS_TARGET].load(Relaxed)));
-    out.push(("phys_cache.miss_absent_target".into(), STATS[ST_MISS_ABSENT_TARGET].load(Relaxed)));
-    out.push(("phys_cache.miss_ro_target".into(), STATS[ST_MISS_RO_TARGET].load(Relaxed)));
-    out.push(("phys_cache.miss_from_target".into(), STATS[ST_MISS_FROM_TARGET].load(Relaxed)));
-    out.push(("phys_cache.miss_dead_target".into(), STATS[ST_MISS_DEAD_TARGET].load(Relaxed)));
-    out.push(("phys_cache.records_ro".into(), STATS[ST_RECORDS_RO].load(Relaxed)));
-    out.push(("phys_cache.records_rw".into(), STATS[ST_RECORDS_RW].load(Relaxed)));
+    out.push(("phys_cache.lookups_placed".into(), LOOKUPS_PLACED.get()));
+    out.push(("phys_cache.lookups_target".into(), LOOKUPS_TARGET.get()));
+    out.push(("phys_cache.miss_absent_target".into(), MISS_ABSENT_TARGET.get()));
+    out.push(("phys_cache.miss_ro_target".into(), MISS_RO_TARGET.get()));
+    out.push(("phys_cache.miss_from_target".into(), MISS_FROM_TARGET.get()));
+    out.push(("phys_cache.miss_dead_target".into(), MISS_DEAD_TARGET.get()));
+    out.push(("phys_cache.records_ro".into(), RECORDS_RO.get()));
+    out.push(("phys_cache.records_rw".into(), RECORDS_RW.get()));
     out.push(("phys_cache.entries".into(), entries));
 }
 
@@ -380,10 +395,14 @@ pub(crate) fn lookup_for(
     is_placed: bool,
 ) -> Option<(Arc<TrackedImage>, u32, u32, bool)> {
     register_counters();
-    STATS[if is_placed { ST_LOOKUPS_PLACED } else { ST_LOOKUPS_TARGET }].fetch_add(1, Relaxed);
+    if is_placed {
+        LOOKUPS_PLACED.add(1);
+    } else {
+        LOOKUPS_TARGET.add(1);
+    }
     if !HAS_ENTRIES.load(Relaxed) {
         if !is_placed {
-            STATS[ST_MISS_ABSENT_TARGET].fetch_add(1, Relaxed);
+            MISS_ABSENT_TARGET.add(1);
         }
         return None;
     }
@@ -391,7 +410,7 @@ pub(crate) fn lookup_for(
         let guard = PHYS_IMAGES.read();
         let Some(cache) = guard.as_ref() else {
             if !is_placed {
-                STATS[ST_MISS_ABSENT_TARGET].fetch_add(1, Relaxed);
+                MISS_ABSENT_TARGET.add(1);
             }
             return None;
         };
@@ -401,25 +420,25 @@ pub(crate) fn lookup_for(
         ProbeResult::Hit(hit) => Some(hit),
         ProbeResult::Absent => {
             if !is_placed {
-                STATS[ST_MISS_ABSENT_TARGET].fetch_add(1, Relaxed);
+                MISS_ABSENT_TARGET.add(1);
             }
             None
         }
         ProbeResult::RoMismatch => {
             if !is_placed {
-                STATS[ST_MISS_RO_TARGET].fetch_add(1, Relaxed);
+                MISS_RO_TARGET.add(1);
             }
             None
         }
         ProbeResult::FromTooHigh => {
             if !is_placed {
-                STATS[ST_MISS_FROM_TARGET].fetch_add(1, Relaxed);
+                MISS_FROM_TARGET.add(1);
             }
             None
         }
         ProbeResult::Dead => {
             if !is_placed {
-                STATS[ST_MISS_DEAD_TARGET].fetch_add(1, Relaxed);
+                MISS_DEAD_TARGET.add(1);
             }
             // Recheck liveness under the write lock: a concurrent upload
             // may have replaced this expired entry since the read.
@@ -460,7 +479,11 @@ pub(crate) fn record(
     span: u64,
 ) {
     register_counters();
-    STATS[if shader_read_only { ST_RECORDS_RO } else { ST_RECORDS_RW }].fetch_add(1, Relaxed);
+    if shader_read_only {
+        RECORDS_RO.add(1);
+    } else {
+        RECORDS_RW.add(1);
+    }
     if fast_write_enabled()
         && HAS_ENTRIES.load(Relaxed)
         && PHYS_IMAGES
