@@ -1550,11 +1550,6 @@ pub(crate) fn next_import_start(from: u64, limit: u64) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-/// Whether a mirrored heap holds any of `base..end`.
-pub(crate) fn mirrored_overlaps(base: u64, end: u64) -> bool {
-    base < end && MIRRORS.read().overlaps(&(base..end))
-}
-
 /// The ranges of `IMPORTS` over `base..end`, sorted, clipped to it: `(start, end)`.
 pub(super) fn imported_overlaps(base: u64, end: u64) -> Vec<(u64, u64)> {
     IMPORTS.read().overlapping(&(base..end)).map(|(r, _)| (r.start.max(base), r.end.min(end))).collect()

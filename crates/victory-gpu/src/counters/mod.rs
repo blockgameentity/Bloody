@@ -301,7 +301,6 @@ pub fn fields() -> Vec<(String, u64)> {
     out.push(("import.prefault_calls".into(), PREFAULT_CALLS.load(Relaxed)));
     out.push(("import.prefault_slices".into(), PREFAULT_SLICES.load(Relaxed)));
     out.extend(crate::prefault::fields().map(|(n, v)| (n.to_string(), v)));
-    out.extend(crate::target::gpu_detile::staged::fields().map(|(n, v)| (n.to_string(), v)));
     let null = victory_vulkan::command::null_bind::counts();
     out.push(("null_binds.graphics".into(), null[0]));
     out.push(("null_binds.compute".into(), null[1]));

@@ -125,8 +125,6 @@ pub(super) enum GpuSource {
         first_offset: u32,
         pins: PinVec<victory_vulkan::mirror::Held>,
     },
-    /// A copy of the source in a staging block (`staged`), contiguous.
-    Staged { bda: u64, keep: Box<dyn Send> },
 }
 
 /// Steps across `[addr, addr + cover_len)` in 64 KiB pages, advancing over
@@ -211,12 +209,7 @@ pub(super) fn resolve_scattered_pages<T>(
 /// Resolves `[addr, addr + reads)` into either a single contiguous GPU device
 /// address or a per-64-KiB-page BDA table for `XMemMapPhysicalPagesScatter`
 /// textures spanning non-contiguous physical runs.
-pub(super) fn resolve_gpu_source(
-    addr: u64,
-    reads: u64,
-    elem_bytes: u32,
-    stage: impl FnOnce(u64, u64) -> Option<(u64, Box<dyn Send>)>,
-) -> Option<GpuSource> {
+pub(super) fn resolve_gpu_source(addr: u64, reads: u64, elem_bytes: u32) -> Option<GpuSource> {
     if reads == 0 {
         return None;
     }
@@ -279,10 +272,6 @@ pub(super) fn resolve_gpu_source(
                 }
             }
         }
-    }
-    // Nothing covers it: memory nothing else maps is copied, not imported.
-    if let Some((bda, keep)) = stage(addr, cover_len) {
-        return Some(GpuSource::Staged { bda, keep });
     }
     resolve_gpu_source_pinned(addr, cover_len)
 }
