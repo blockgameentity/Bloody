@@ -27,10 +27,10 @@ pub const START: u64 = u64::MAX - 1;
 pub const GROUP: u64 = u64::MAX - 2;
 
 /// `VICTORY_GPU_TS_HOT=<n>` (0 = off, the default): after the first window only the `n` busiest pipelines
-/// of the previous windows get a mark of their own; runs of other binds are one `GROUP` interval. Every
-/// mark is a full `ALL_COMMANDS` drain, so this removes most of the profiler's own drains
-/// (`report.txt` `timestamp marks N/frame`, and `perf tail`'s marks/frame) while the heavy kernels keep
-/// their exact times; the tail is measured as one lump, and its size is the question.
+/// of the previous windows get a mark of their own; runs of other binds are one `GROUP` interval. This
+/// removes most marks (`report.txt` `timestamp marks N/frame`, and `perf tail`'s marks/frame) while the
+/// heavy kernels keep their exact times; the tail is measured as one lump, and its size is the question.
+/// A mark costs far less than the drain its stage name suggests ([`mark_stage`]).
 pub fn hot_top() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| std::env::var("VICTORY_GPU_TS_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
@@ -110,11 +110,13 @@ pub fn union_ns(end: &mut u64, first: u64, last: u64) -> u64 {
 }
 
 /// The stage a mark is written at (`VICTORY_GPU_TIMESTAMP_STAGE`): `all` (default) is
-/// `ALL_COMMANDS`, so every mark waits for every earlier command and is a full drain of its own, one
-/// per pipeline bind; `bottom` is `BOTTOM_OF_PIPE` (the mark waits, later commands do not wait for
-/// it), `top` is `TOP_OF_PIPE` (nothing waits: an interval is the time the command processor took to
-/// reach the next bind, which includes the stalls of the barriers in between and none of the
-/// overlap a drain would hide). `victory_vulkan` gate G16 measures what each costs.
+/// `ALL_COMMANDS`: the value is written once every earlier command has finished. A timestamp write
+/// makes no later command wait, and `BOTTOM_OF_PIPE` means the same first scope in synchronization2.
+/// `top` is `TOP_OF_PIPE` (the mark waits for nothing, so an interval is the time the command
+/// processor took to reach the next bind, not the time the work took).
+/// Measured on the RTX 4090 with five real kernels (gate G22, 2026-12-20): a mark per dispatch adds
+/// 0.04 us at `ALL_COMMANDS` or `BOTTOM_OF_PIPE` and 2.61 us at `TOP_OF_PIPE`, so the default is
+/// both the cheapest and the accurate one.
 pub fn mark_stage() -> vk::PipelineStageFlags2 {
     static STAGE: OnceLock<vk::PipelineStageFlags2> = OnceLock::new();
     *STAGE.get_or_init(|| match std::env::var("VICTORY_GPU_TIMESTAMP_STAGE").as_deref().map(str::trim) {

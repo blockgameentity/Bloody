@@ -8,6 +8,14 @@
 //! the pipelines that use it are linked it is dead weight unless a later key shares it. In w116
 //! 727 fragment parts served 870 links.
 //!
+//! With the default (keep all) every part made stays for the run: `pipeline::cold_evict` retires
+//! cold links, compute and whole pipelines, never parts, and with relinks off the part maps are the
+//! only holders (w244 at 90 s: 476 pre-raster + 830 fragment live, none destroyed, 206 links
+//! destroyed). Destroying only parts with no live link is not known to be safe either: the
+//! recorded NVIDIA faults were in pipeline *creation* after parts were destroyed, which a use of
+//! the part by a live link does not by itself explain. Gate G20 phase 3 is the place to test that
+//! before any eviction.
+//!
 //! `VICTORY_GPL_PART_KEEP=<n>` (default off): after each link made on the bind path, the least
 //! recently linked parts beyond `n` pre-raster and `n` fragment parts leave the maps. An evicted
 //! part is destroyed when the last `Arc<Part>` goes (a link in progress holds one); a later key
