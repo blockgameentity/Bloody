@@ -78,6 +78,8 @@ pub struct Perf {
     pub free: Vec<String>,
     /// What the machine did to the child in the steady window (`perf host`).
     pub host: Option<crate::perf_host::Host>,
+    /// Swap and memory stalls in the steady window (`perf memory`).
+    pub memory: Option<crate::perf_memory::Memory>,
 }
 
 pub struct Inputs<'a> {
@@ -297,6 +299,8 @@ fn threads(p: &mut Perf, i: &Inputs, frames: &Counts, steady: f64) {
 
 /// The host's view of the steady window: system CPU split, run-queue waits ([`crate::perf_host`]).
 fn host(p: &mut Perf, i: &Inputs, frames: &Counts, steady: f64) {
+    let mem: Vec<_> = i.snaps.iter().filter(|s| s.unix >= steady).map(|s| (s.unix, s.mem)).collect();
+    p.memory = crate::perf_memory::window(&mem);
     let Some(last) = i.snaps.last() else { return };
     let Some(first) = i.snaps.iter().find(|s| s.unix >= steady && !s.sys.cpus.is_empty()).filter(|s| s.unix < last.unix) else { return };
     let Some(f) = frames.between(first.unix, last.unix) else { return };
@@ -398,6 +402,7 @@ impl Perf {
         if let Some(h) = &self.host {
             out.push(h.line());
         }
+        out.extend(self.memory.iter().map(crate::perf_memory::Memory::line));
         if let Some(q) = &self.queue {
             out.extend(q.lines());
         }
@@ -454,7 +459,7 @@ impl Perf {
             .map(|t| format!("{{\"name\":{},\"tid\":{},\"core_pct\":{:.2},\"ms_frame\":{}}}", json_quoted(&t.name), t.tid, t.core_pct, n(t.ms_frame)))
             .collect();
         format!(
-            "{{\"fps_p50\":{},\"fps_low1\":{},\"frame_p99_ms\":{},\"frames\":{},\"ran_s\":{:.1},\"steady_s\":{:.1},\"steady_frames\":{},\"steady_fps\":{},\"gpu_ms_frame\":{},\"gpu_busy_pct\":{},\"gpu_blocks\":{},\"first_lit_s\":{},\"gpu_blocks_all\":{},\"world_from_s\":{},\"world_via\":{},\"shown_world\":{},\"threads\":[{}],\"pipelines\":[{}],\"frame\":{},\"queue\":{},\"pacing\":{},\"mode\":{},\"host\":{}}}",
+            "{{\"fps_p50\":{},\"fps_low1\":{},\"frame_p99_ms\":{},\"frames\":{},\"ran_s\":{:.1},\"steady_s\":{:.1},\"steady_frames\":{},\"steady_fps\":{},\"gpu_ms_frame\":{},\"gpu_busy_pct\":{},\"gpu_blocks\":{},\"first_lit_s\":{},\"gpu_blocks_all\":{},\"world_from_s\":{},\"world_via\":{},\"shown_world\":{},\"threads\":[{}],\"pipelines\":[{}],\"frame\":{},\"queue\":{},\"pacing\":{},\"mode\":{},\"host\":{},\"memory\":{}}}",
             n(self.fps_p50),
             n(self.fps_low1),
             n(self.frame_p99_ms),
@@ -477,7 +482,8 @@ impl Perf {
             self.queue.as_ref().map_or("null".to_owned(), |q| q.json()),
             self.pacing.as_ref().map(Pacing::json).unwrap_or_default(),
             crate::perf_mode::classify(self).map_or_else(|| "null".to_owned(), |m| m.json()),
-            self.host.as_ref().map_or_else(|| "null".to_owned(), crate::perf_host::Host::json)
+            self.host.as_ref().map_or_else(|| "null".to_owned(), crate::perf_host::Host::json),
+            self.memory.as_ref().map_or_else(|| "null".to_owned(), crate::perf_memory::Memory::json)
         )
     }
 }

@@ -35,6 +35,8 @@ pub struct Snap {
     pub stages: Vec<(String, u64)>,
     /// System-wide CPU time per logical CPU and the load average at that moment.
     pub sys: crate::perf_host::SysStat,
+    /// Swap, reclaim and compaction of the machine, and the child's own swapped memory, at that moment.
+    pub mem: crate::perf_memory::MemStat,
 }
 
 /// `(comm, utime + stime)` of one `stat` line. The name sits in parentheses and
@@ -113,7 +115,7 @@ pub fn take(pid: u32, window_stats: Option<&Path>, counters: Option<&Path>) -> S
     }
     let frames = window_stats.and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| frames_of(&t));
     let stages = counters.and_then(|p| std::fs::read_to_string(p).ok()).map(|t| stages_of(&t)).unwrap_or_default();
-    Snap { unix: now(), frames, threads, stages, sys: crate::perf_host::SysStat::read() }
+    Snap { unix: now(), frames, threads, stages, sys: crate::perf_host::SysStat::read(), mem: crate::perf_memory::MemStat::read(pid) }
 }
 
 /// Takes a snapshot whenever [`CLOCK`] has passed.

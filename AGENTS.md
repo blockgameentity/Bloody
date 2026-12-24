@@ -341,6 +341,12 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   of ~13.7k offers 6,967 were already imported in part, 6,233 lay on a tile or shadow, 388 were physical pages, 68 too big.
 - **w254 (2026-12-24, all of wave 30, quiet machine): 17.5 fps, 57 ms/frame on the critical path** (w252: 13.1 fps, 76 ms, on a busier
   machine: load 15-22 against 7-11, E cores 76 % against 15 %, so not all of it is ours). `set_pipeline.key` 8.7 -> under 1 ms.
+- **Runs of one build spread from 10.9 to 17.5 fps, so w254 alone is not the speed.** w255 (`VICTORY_GPU_TIMESTAMPS=submit`, 15 minutes
+  later): 10.9 fps, 92 ms/frame, GPU 57.4 ms, so the per-pipeline drains do not explain the ~50 ms of GPU time. Between 40 and 60 s its
+  anonymous memory in RAM fell by 2.4 GB (w252: 1.3 GB; w253, w254: it grew) with the slice limit never hit, and threads sat in
+  `mmap`, `__rmap_walk_file` and `softleaf_entry_wait_on_locked`. Suspects, neither proved: swap (the desktop held ~20 GB there), or
+  compaction by our own `MADV_HUGEPAGE` (`VICTORY_HUGEPAGES=0` = off). Read the new `perf memory` line (`perf_memory.rs`) of the next
+  load first: swap and compaction are counted apart.
 - **Async compute** (`VICTORY_ASYNC_COMPUTE=1`, off; CPU-proved only, 2026-12-12): title queue `Signal`/`Wait` go
   through `record::xqueue` (per-lane timeline points; a `Wait` before its `Signal` holds that queue's later calls in a
   backlog, issued by `xqueue-release`; fences told when the GPU passes the signal's point while the compute lane runs).
@@ -665,7 +671,7 @@ writes `probes`, `disasm`, `calls_tail`, `stall_kind` to `report.json`.
 
 Use `scripts/load <name> [VAR=value ...] [-- soak flags]` for a normal game load instead of typing the soak line (2026-12-22; it
 replaces per-session scratch scripts that were lost on reboot). It holds the switches every w2xx run used, so runs stay
-comparable; waits until the machine is quiet (>= 14 GiB, load < 14, no compiler); prints the score lines, and `SPEED VOID` when other programs took over 20 % of the P cores during the run (compare no fps of such a run). `--warm` first warms
+comparable; waits until the machine is quiet (>= 14 GiB, load < 14, no compiler); prints the score lines, and `SPEED VOID` when other programs took over 20 % of the P cores during the run or over 1 GiB of the game was in swap (compare no fps of such a run). `--warm` first warms
 with the load's own environment, overrides included, which a hand-started `scripts/warmd` got wrong on 2026-12-16. `--dry` prints
 the commands. Examples: `scripts/load --warm w240-merged`; `scripts/load w241-rt VICTORY_RAYTRACING=on -- --dump-at 60,90`.
 **True GPU frame time:** the default `VICTORY_GPU_TIMESTAMPS=1` puts an `ALL_COMMANDS` drain at every pipeline bind, so nothing

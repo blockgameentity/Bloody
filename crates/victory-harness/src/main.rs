@@ -73,6 +73,7 @@ mod tax_spirv;
 mod perf;
 mod perf_frame;
 mod perf_host;
+mod perf_memory;
 mod perf_log;
 mod perf_mode;
 mod perf_tail;
