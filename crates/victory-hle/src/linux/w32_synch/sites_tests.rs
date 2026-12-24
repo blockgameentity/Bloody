@@ -8,6 +8,12 @@ use std::time::{Duration, Instant};
 
 use super::*;
 
+/// Turns the opt-in table on; nextest runs each test in its own process, before the switch is read.
+fn sites_on() {
+    // SAFETY: called first in each test, before anything reads the environment.
+    unsafe { std::env::set_var("VICTORY_WAIT_SITES", "1") };
+}
+
 fn event(manual: bool) -> usize {
     make(Waitable::event(manual, false))
 }
@@ -21,6 +27,7 @@ fn edges_of(waiter: &str) -> Vec<(sites::Key, sites::Edge)> {
 
 #[test]
 fn a_blocked_wait_is_an_edge_with_its_signaller_and_a_measured_wake() {
+    sites_on();
     let e = event(false);
     let ready = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&ready);
@@ -49,6 +56,7 @@ fn a_blocked_wait_is_an_edge_with_its_signaller_and_a_measured_wake() {
 
 #[test]
 fn a_timeout_is_an_edge_with_no_signaller() {
+    sites_on();
     let e = event(true);
     let r = std::thread::Builder::new().name("edge-waiter-2".into()).spawn(move || WaitForSingleObject(e, 20)).unwrap().join().unwrap();
     assert_eq!(r, WAIT_TIMEOUT);
@@ -59,6 +67,7 @@ fn a_timeout_is_an_edge_with_no_signaller() {
 
 #[test]
 fn a_semaphore_release_and_a_mutex_release_wake_with_their_stamp() {
+    sites_on();
     let s = make(Waitable::semaphore(0, 4));
     let t = std::thread::Builder::new().name("edge-waiter-3".into()).spawn(move || WaitForSingleObject(s, 5000)).unwrap();
     std::thread::sleep(Duration::from_millis(20));
@@ -121,6 +130,7 @@ fn calls_the_wrapper(e: usize) -> u32 {
 /// into that (its caller), not words our own callees left lower on the stack.
 #[test]
 fn the_call_site_is_the_wrapper_and_its_caller_not_stale_stack() {
+    sites_on();
     let (wrapper, caller) = (calls_the_wait as usize, calls_the_wrapper as usize);
     // A range of just these two functions: a debug build leaves stale return words of other code in the
     // frames, and a range of the whole test binary would take them for calls.

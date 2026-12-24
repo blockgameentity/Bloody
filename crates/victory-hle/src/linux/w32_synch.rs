@@ -1044,7 +1044,7 @@ pub(crate) fn module() -> HleModule {
     }
 }
 /// The title call site (offset into its image) of the hook running now, for `victory-gpu`'s fence
-/// poll counters (`fence::use_site_probe`); 0 when unknown or `VICTORY_WAIT_SITES=0`.
+/// poll counters (`fence::use_site_probe`); 0 when unknown or the wait graph is off (`sites::on`).
 pub fn title_call_site(marker: usize) -> u64 {
     if sites::on() { sites::call_site(marker) } else { 0 }
 }

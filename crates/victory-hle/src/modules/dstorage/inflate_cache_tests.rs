@@ -36,7 +36,7 @@ fn miss_persists_entry_and_reopen_serves_identical_bytes() {
         let cache = InflateCache::open(root.clone(), 64 << 20, 0).expect("open cache");
         let mut out = vec![0xa5u8; plain.len() + 64];
         let hits_before = HITS.load(Ordering::Relaxed);
-        let written = inflate_zlib_with_cache(Some(&cache), &packed, &mut out).expect("miss inflate");
+        let written = inflate_zlib_with_cache(Some(&cache), &packed, &mut out, Out::Title).expect("miss inflate");
         assert_eq!(written, plain.len());
         assert_eq!(&out[..written], &plain[..]);
         assert!(out[written..].iter().all(|&b| b == 0xa5), "trailing bytes untouched");
@@ -47,7 +47,7 @@ fn miss_persists_entry_and_reopen_serves_identical_bytes() {
 
         // Second lookup in same instance hits disk cache.
         let mut second = vec![0x5au8; plain.len() + 16];
-        let written2 = inflate_zlib_with_cache(Some(&cache), &packed, &mut second).expect("hit");
+        let written2 = inflate_zlib_with_cache(Some(&cache), &packed, &mut second, Out::Title).expect("hit");
         assert_eq!(written2, plain.len());
         assert_eq!(&second[..written2], &plain[..]);
         assert!(HITS.load(Ordering::Relaxed) > hits_before);
@@ -57,7 +57,7 @@ fn miss_persists_entry_and_reopen_serves_identical_bytes() {
     let reopened = InflateCache::open(root, 64 << 20, 0).expect("reopen cache");
     let mut third = vec![0u8; plain.len()];
     let hits_before = HITS.load(Ordering::Relaxed);
-    let written3 = inflate_zlib_with_cache(Some(&reopened), &packed, &mut third).expect("reopen hit");
+    let written3 = inflate_zlib_with_cache(Some(&reopened), &packed, &mut third, Out::Title).expect("reopen hit");
     assert_eq!(written3, plain.len());
     assert_eq!(third, plain);
     assert_eq!(HITS.load(Ordering::Relaxed), hits_before + 1);
@@ -74,7 +74,7 @@ fn corrupt_entries_are_rejected_removed_and_healed() {
     let cache = InflateCache::open(root, 64 << 20, 0).expect("open cache");
     let mut out = vec![0u8; plain.len()];
     assert_eq!(
-        inflate_zlib_with_cache(Some(&cache), &packed, &mut out),
+        inflate_zlib_with_cache(Some(&cache), &packed, &mut out, Out::Title),
         Ok(plain.len())
     );
     cache.flush();
@@ -88,7 +88,7 @@ fn corrupt_entries_are_rejected_removed_and_healed() {
     let corrupt_before = CORRUPT.load(Ordering::Relaxed);
     let mut out2 = vec![0u8; plain.len()];
     assert_eq!(
-        inflate_zlib_with_cache(Some(&cache), &packed, &mut out2),
+        inflate_zlib_with_cache(Some(&cache), &packed, &mut out2, Out::Title),
         Ok(plain.len())
     );
     assert_eq!(out2, plain, "must fall back to real inflate on corruption");
@@ -101,7 +101,7 @@ fn corrupt_entries_are_rejected_removed_and_healed() {
     bad_magic[0] ^= 0x01;
     fs::write(&entry_path, &bad_magic).expect("corrupt magic");
     assert_eq!(
-        inflate_zlib_with_cache(Some(&cache), &packed, &mut out2),
+        inflate_zlib_with_cache(Some(&cache), &packed, &mut out2, Out::Title),
         Ok(plain.len())
     );
     assert_eq!(out2, plain);
@@ -110,7 +110,7 @@ fn corrupt_entries_are_rejected_removed_and_healed() {
     // 3. Truncated entry -> rejected cleanly.
     fs::write(&entry_path, &original_bytes[..HEADER_LEN - 5]).expect("truncate entry");
     assert_eq!(
-        inflate_zlib_with_cache(Some(&cache), &packed, &mut out2),
+        inflate_zlib_with_cache(Some(&cache), &packed, &mut out2, Out::Title),
         Ok(plain.len())
     );
     assert_eq!(out2, plain);
@@ -121,7 +121,7 @@ fn corrupt_entries_are_rejected_removed_and_healed() {
     stale_src_crc[28] ^= 0x55;
     fs::write(&entry_path, &stale_src_crc).expect("stale src crc");
     assert_eq!(
-        inflate_zlib_with_cache(Some(&cache), &packed, &mut out2),
+        inflate_zlib_with_cache(Some(&cache), &packed, &mut out2, Out::Title),
         Ok(plain.len())
     );
     assert_eq!(out2, plain);
@@ -138,14 +138,14 @@ fn too_small_output_buffer_fails_without_deleting_valid_entry() {
     let cache = InflateCache::open(root, 64 << 20, 0).expect("open cache");
     let mut full = vec![0u8; plain.len()];
     assert_eq!(
-        inflate_zlib_with_cache(Some(&cache), &packed, &mut full),
+        inflate_zlib_with_cache(Some(&cache), &packed, &mut full, Out::Title),
         Ok(plain.len())
     );
     cache.flush();
 
     let mut tiny = vec![0u8; 512];
     assert_eq!(
-        inflate_zlib_with_cache(Some(&cache), &packed, &mut tiny),
+        inflate_zlib_with_cache(Some(&cache), &packed, &mut tiny, Out::Title),
         Err(INVALID_DATA)
     );
     assert!(cache.entry_path(&src_hash).is_file(), "valid cache entry preserved");
@@ -178,7 +178,7 @@ fn atomic_writes_leave_no_temp_files_and_reconcile_cleans_debris() {
             let cache_ref = &cache;
             s.spawn(move || {
                 let mut out = vec![0u8; plain.len()];
-                let got = inflate_zlib_with_cache(Some(cache_ref), packed, &mut out)
+                let got = inflate_zlib_with_cache(Some(cache_ref), packed, &mut out, Out::Title)
                     .expect("concurrent inflate");
                 assert_eq!(got, plain.len());
                 assert_eq!(&out[..], &plain[..]);
@@ -212,7 +212,7 @@ fn env_disable_and_cache_dir_resolution_work_cleanly() {
     let packed = deflate(&plain);
     let mut uncached = vec![0u8; plain.len()];
     let mut baseline = vec![0u8; plain.len()];
-    assert_eq!(inflate_zlib_with_cache(None, &packed, &mut uncached), Ok(plain.len()));
+    assert_eq!(inflate_zlib_with_cache(None, &packed, &mut uncached, Out::Title), Ok(plain.len()));
     assert_eq!(inflate_zlib(&packed, &mut baseline), Ok(plain.len()));
     assert_eq!(uncached, plain);
     assert_eq!(uncached, baseline);
@@ -231,7 +231,7 @@ fn bounded_store_evicts_oldest_entries_above_max_bytes() {
         let packed = deflate(&plain);
         let mut out = vec![0u8; plain.len()];
         assert_eq!(
-            inflate_zlib_with_cache(Some(&cache), &packed, &mut out),
+            inflate_zlib_with_cache(Some(&cache), &packed, &mut out, Out::Title),
             Ok(plain.len())
         );
         assert_eq!(out, plain);
@@ -246,4 +246,54 @@ fn bounded_store_evicts_oldest_entries_above_max_bytes() {
         "disk usage ({disk_bytes}) must remain bounded by cap ({cap})"
     );
     assert!(files.len() <= 2, "oldest entries must have been evicted ({} left)", files.len());
+}
+
+#[test]
+fn a_miss_into_scratch_decodes_in_place_and_persists() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let plain = sample_payload(11, 65536);
+    let packed = deflate(&plain);
+    let cache = InflateCache::open(dir.path().join("c"), 64 << 20, 0).expect("open cache");
+    let mut out = vec![0u8; plain.len()];
+    assert_eq!(inflate_zlib_with_cache(Some(&cache), &packed, &mut out, Out::Scratch), Ok(plain.len()));
+    assert_eq!(out, plain);
+    cache.flush();
+    assert!(cache.entry_path(victory_core::hash::hash(&packed).as_bytes()).is_file());
+}
+
+/// What one 64 KiB chunk costs with no cache, on a miss and on a hit. Prints `inflate bench: ..`
+/// (read it with `--no-capture`); nothing is asserted about time.
+#[test]
+fn bench_plain_miss_and_hit_per_chunk() {
+    const CHUNKS: u32 = 256;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = InflateCache::open(dir.path().join("c"), 1 << 30, 0).expect("open cache");
+    // Text-like bytes that compress about 3:1, as the title's chunks do.
+    let chunks: Vec<Vec<u8>> = (0..CHUNKS)
+        .map(|seed| {
+            let mut x = seed.wrapping_mul(0x9e37_79b9) | 1;
+            let data: Vec<u8> = (0..65536)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    (x % 7) as u8
+                })
+                .collect();
+            deflate(&data)
+        })
+        .collect();
+    let mut out = vec![0u8; 65536];
+    let mut run = |cache: Option<&InflateCache>, kind: Out| {
+        let start = std::time::Instant::now();
+        for packed in &chunks {
+            assert_eq!(inflate_zlib_with_cache(cache, packed, &mut out, kind), Ok(65536));
+        }
+        start.elapsed().as_secs_f64() * 1e6 / f64::from(CHUNKS)
+    };
+    let plain = run(None, Out::Title);
+    let miss = run(Some(&cache), Out::Title);
+    cache.flush();
+    let hit = run(Some(&cache), Out::Title);
+    eprintln!("inflate bench: per 64 KiB chunk: no cache {plain:.0} us, miss {miss:.0} us, hit {hit:.0} us");
 }

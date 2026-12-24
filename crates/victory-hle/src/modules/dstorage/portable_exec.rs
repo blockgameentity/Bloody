@@ -21,6 +21,7 @@ use std::time::Instant;
 use rayon::prelude::*;
 
 
+use super::inflate_cache::Out;
 use super::portable_reads::{Phase, bytes, lap};
 use super::queue::{DStorageFile, Instance, Request, plausible_object};
 use super::{E_INVALIDARG, E_NOTIMPL};
@@ -352,7 +353,7 @@ fn execute_read_inner(req: &Request, prefetched: Option<&Prefetched>) -> Result<
                         unpack_bcpack(source, bc_fmt, out)?;
                         Ok(out.len())
                     } else {
-                        super::inflate_cache::inflate_zlib_cached(source, out)
+                        super::inflate_cache::inflate_zlib_cached(source, out, if pages { Out::Scratch } else { Out::Title })
                     }
                 };
 
@@ -407,7 +408,7 @@ fn execute_read_inner(req: &Request, prefetched: Option<&Prefetched>) -> Result<
                     if mid.len() < cap {
                         mid.resize(cap, 0);
                     }
-                    let res = match super::inflate_cache::inflate_zlib_cached(src, &mut mid[..cap]) {
+                    let res = match super::inflate_cache::inflate_zlib_cached(src, &mut mid[..cap], Out::Scratch) {
                         Ok(n) => run_stage2(&mid[..n]),
                         Err(e) => Err(e),
                     };

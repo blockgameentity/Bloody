@@ -11,8 +11,8 @@
 //!
 //! Call sites are title return addresses found by a short scan of the stack above the hook (the same
 //! shape as `diag::title_frame`, bounded to [`SCAN_WORDS`] words and with no symbol lookup), cached
-//! nowhere: the scan runs only when a thread is about to block, or when a signal meets a blocked
-//! waiter. `VICTORY_WAIT_SITES=0` turns the whole table off (counters stay 0).
+//! nowhere: with the table on, the scan runs only when a thread is about to block, or when a signal meets a blocked
+//! waiter. The table is opt-in: `VICTORY_WAIT_SITES=1` (or `VICTORY_CRIT_PATH`) turns it on, `=0` keeps it off.
 //!
 //! Counters (`wait_edge.<waiter thread>.<site>.<signaller thread>.<site>.<field>` in
 //! `counters-*.json`, the busiest [`DUMPED`] edges): `count`, `blocked_us`, `blocked_max_us`,
@@ -35,7 +35,9 @@ const MAX_EDGES: usize = 4096;
 /// Edges written at each counter dump (the busiest by blocked time).
 const DUMPED: usize = 96;
 
-/// Whether the table runs (`VICTORY_WAIT_SITES=0` = off).
+/// Whether the table runs: `VICTORY_WAIT_SITES=1`, or the critical-path recorder (which names its
+/// waits by these sites). Off by default since a blocked wait then costs two clock reads, a stack
+/// scan and one global lock, and its signaller a clock read and a scan, on every title thread.
 #[inline]
 pub(super) fn on() -> bool {
     static ON: AtomicU8 = AtomicU8::new(0);
@@ -43,8 +45,8 @@ pub(super) fn on() -> bool {
     fn init(flag: &AtomicU8) -> bool {
         static INIT_LOCK: parking_lot::Once = parking_lot::Once::new();
         INIT_LOCK.call_once(|| {
-            let on = std::env::var("VICTORY_WAIT_SITES").is_ok_and(|v| v.trim() != "0")
-                || std::env::var_os("VICTORY_WAIT_SITES").is_none();
+            let var = std::env::var("VICTORY_WAIT_SITES").ok();
+            let on = wanted(var.as_deref(), victory_core::critpath::on());
             if on {
                 victory_gpu::counters::register_provider(fields);
             }
@@ -57,6 +59,11 @@ pub(super) fn on() -> bool {
         2 => false,
         _ => init(&ON),
     }
+}
+
+/// `VICTORY_WAIT_SITES` set wins (`0` = off); unset follows the recorder.
+fn wanted(var: Option<&str>, critpath: bool) -> bool {
+    var.map_or(critpath, |v| v.trim() != "0")
 }
 
 /// Monotonic ns since the first call (the stamp a signal leaves on its object).
@@ -298,6 +305,14 @@ pub(super) fn thread_name_for_test(slot: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_table_is_opt_in_and_the_recorder_turns_it_on() {
+        assert!(!wanted(None, false));
+        assert!(wanted(None, true));
+        assert!(wanted(Some("1"), false));
+        assert!(!wanted(Some("0"), true));
+    }
 
     #[test]
     fn an_edge_sums_blocked_time_and_counts_only_identified_wakes() {

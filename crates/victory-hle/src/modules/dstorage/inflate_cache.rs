@@ -245,6 +245,16 @@ impl InflateCache {
         }
     }
 
+    /// Whether [`Self::enqueue`] would take `len` decoded bytes now.
+    fn has_room(&self, len: usize) -> bool {
+        let max = self.inner.max_bytes;
+        if max == 0 || HEADER_LEN as u64 + len as u64 > max {
+            return false;
+        }
+        let st = self.inner.state.lock();
+        !st.closed && st.pending_bytes + len <= MAX_PENDING_BYTES
+    }
+
     /// Queues a freshly inflated payload for asynchronous atomic persistence.
     pub(super) fn enqueue(
         &self,
@@ -273,11 +283,20 @@ impl InflateCache {
     }
 }
 
+/// Whether `out` of an inflate is ordinary memory, or may be write-combined title memory that must
+/// only be written, never read back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Out {
+    Title,
+    Scratch,
+}
+
 /// Inflates `source` into `out`, consulting `cache` when enabled.
 pub(super) fn inflate_zlib_with_cache(
     cache: Option<&InflateCache>,
     source: &[u8],
     out: &mut [u8],
+    kind: Out,
 ) -> Result<usize, i32> {
     let Some(cache) = cache else {
         return inflate_zlib(source, out);
@@ -291,40 +310,39 @@ pub(super) fn inflate_zlib_with_cache(
         return Ok(hit);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-
-    // Inflate into cached thread-local RAM first so `out` (which may be
-    // write-combined memory) is only written sequentially and never read back.
-    let mut result: Result<(usize, Option<Vec<u8>>), i32> = Err(0);
+    let Ok(src_len) = u32::try_from(source.len()) else {
+        return inflate_zlib(source, out);
+    };
+    // The decoded bytes are copied only if the writer takes them: a full queue (a load inflates
+    // faster than the disk writes) used to copy every chunk and then drop the copy.
+    let keep = |decoded: &[u8]| {
+        if cache.has_room(decoded.len()) {
+            cache.enqueue(src_hash, src_len, src_crc32, decoded.to_vec());
+        }
+    };
+    if kind == Out::Scratch {
+        let written = inflate_zlib(source, out)?;
+        keep(&out[..written]);
+        return Ok(written);
+    }
+    // Inflate into cached thread-local RAM first so `out` is only written sequentially.
     MISS_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         if scratch.len() < out.len() {
             scratch.resize(out.len(), 0);
         }
-        match inflate_zlib(source, &mut scratch[..out.len()]) {
-            Ok(written) => {
-                out[..written].copy_from_slice(&scratch[..written]);
-                let can_store = (HEADER_LEN as u64 + written as u64) <= cache.max_bytes()
-                    && u32::try_from(source.len()).is_ok()
-                    && u32::try_from(written).is_ok();
-                let payload = can_store.then(|| scratch[..written].to_vec());
-                result = Ok((written, payload));
-            }
-            Err(e) => result = Err(e),
-        }
+        let result = inflate_zlib(source, &mut scratch[..out.len()]).inspect(|&written| {
+            out[..written].copy_from_slice(&scratch[..written]);
+            keep(&scratch[..written]);
+        });
         shrink_buf(&mut scratch);
-    });
-    let (written, payload) = result?;
-    if let Some(decoded) = payload
-        && let Ok(src_len) = u32::try_from(source.len())
-    {
-        cache.enqueue(src_hash, src_len, src_crc32, decoded);
-    }
-    Ok(written)
+        result
+    })
 }
 
 /// Process-wide cache entry point used by DirectStorage execution.
-pub(super) fn inflate_zlib_cached(source: &[u8], out: &mut [u8]) -> Result<usize, i32> {
-    inflate_zlib_with_cache(global_cache(), source, out)
+pub(super) fn inflate_zlib_cached(source: &[u8], out: &mut [u8], kind: Out) -> Result<usize, i32> {
+    inflate_zlib_with_cache(global_cache(), source, out, kind)
 }
 
 pub(super) fn cache_enabled_value(val: Option<&str>) -> bool {
