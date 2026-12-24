@@ -10,6 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use victory_spirv::enums::StorageClass;
 use victory_spirv::ops::Op;
 use victory_spirv::parse::Instruction;
 
@@ -49,7 +50,10 @@ impl Types {
                     (m.iter().sum(), m)
                 }
                 // Only a physical pointer is a value; the rest address memory the loop reads.
-                x if x == Op::TypePointer as u32 => (usize::from(o[1] == 5364) * 2, Vec::new()),
+                x if x == Op::TypePointer as u32 => {
+                    let physical = o[1] == StorageClass::PhysicalStorageBuffer as u32;
+                    (usize::from(physical) * 2, Vec::new())
+                }
                 _ => continue,
             };
             t.words.insert(o[0], w);
@@ -256,7 +260,7 @@ pub(crate) fn live_in(
 
 #[cfg(test)]
 mod tests {
-    use victory_spirv::enums::{StorageClass, function_control};
+    use victory_spirv::enums::function_control;
     use victory_spirv::module::Module;
     use victory_spirv::parse::parse;
 
@@ -353,7 +357,8 @@ mod tests {
         m.op(Op::TypeInt, None, Some(u64_), &[64, 0]);
         m.op(Op::TypeVector, None, Some(vec3), &[u32_.0, 3]);
         m.op(Op::TypeStruct, None, Some(strukt), &[u32_.0, u64_.0, vec3.0]);
-        m.op(Op::TypePointer, None, Some(phys), &[5364, strukt.0]);
+        let physical = StorageClass::PhysicalStorageBuffer as u32;
+        m.op(Op::TypePointer, None, Some(phys), &[physical, strukt.0]);
         m.op(Op::TypePointer, None, Some(arr), &[StorageClass::Function as u32, u32_.0]);
         let bytes = m.finish();
         let all = parse(&bytes).expect("parses");

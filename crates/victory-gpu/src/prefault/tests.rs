@@ -259,6 +259,9 @@ fn gaps_are_what_no_live_import_covers() {
 fn only_the_uncovered_part_is_populated() {
     let len = 4 << 20;
     let p = map(len);
+    // A 2 MiB huge page would make the covered MiB beside a populated one resident too.
+    // SAFETY: advice on the mapping just made.
+    unsafe { libc::madvise(p as *mut _, len, libc::MADV_NOHUGEPAGE) };
     let base = p as u64;
     let parts = super::skip::plan(base, len as u64, &[(base, base + (1 << 20)), (base + (2 << 20), base + (3 << 20))]);
     for (lo, hi) in parts {
