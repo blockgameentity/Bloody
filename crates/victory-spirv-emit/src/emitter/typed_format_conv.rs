@@ -169,6 +169,87 @@ impl Emitter<'_> {
         b.select(u32_, present, v, missing)
     }
 
+    /// [`Self::typed_decode`] with the channel known at emit time: the same value for every class, kind and
+    /// count, without the per-channel tables a run-time index needs. Offsets, masks and shift counts that do
+    /// not depend on the class are constants, x is always present, and only one `R11G11B10` mantissa width
+    /// is emitted.
+    pub(super) fn typed_decode_at(&mut self, b: &mut Builder, p: Parts, w: [Id; 2], k: usize) -> Id {
+        let (u32_, f32_, bool_) = (self.types.u32_, self.types.f32_, self.types.bool_);
+        let field = |c: usize| FIELDS[c][k];
+        let off = [0, 1, 2, 3].map(|c| field(c).0);
+        let bits = [0, 1, 2, 3].map(|c| field(c).1);
+        // Only the 16-bit class has channels (z, w) in the element's second dword.
+        let src = if k >= 2 {
+            let one = b.constant_u32(1);
+            let is16 = b.iequal(bool_, p.cls, one);
+            b.select(u32_, is16, w[1], w[0])
+        } else {
+            w[0]
+        };
+        let shifted = if off == [0; 4] {
+            src
+        } else {
+            let off = self.by_class_folded(b, p.cls, off);
+            b.shift_right_logical(u32_, src, off)
+        };
+        let bits = self.by_class_folded(b, p.cls, bits);
+        let mask = self.mask_of(b, bits);
+        let raw = b.bitwise_and(u32_, shifted, mask);
+        let rf = b.convert_u_to_f(f32_, raw);
+        let mf = b.convert_u_to_f(f32_, mask);
+        let unorm = b.fdiv(f32_, rf, mf);
+        let unorm = b.bitcast(u32_, unorm);
+        let signed = self.sext(b, raw, bits);
+        let sf = b.convert_s_to_f(f32_, signed);
+        let one = b.constant_u32(1);
+        let half_mask = b.shift_right_logical(u32_, mask, one);
+        let hm = b.convert_u_to_f(f32_, half_mask);
+        let scaled = b.fdiv(f32_, sf, hm);
+        let minus_one = b.constant_f32(-1.0);
+        let below = b.ford_less_than(bool_, scaled, minus_one);
+        let snorm = b.select(f32_, below, minus_one, scaled);
+        let snorm = b.bitcast(u32_, snorm);
+        let sint = b.bitcast(u32_, signed);
+        let pair = self.glsl(b, self.types.f32_2, Glsl::UnpackHalf2x16, &[raw]);
+        let half = b.composite_extract(f32_, pair, 0);
+        let half = b.bitcast(u32_, half);
+        // `R11G11B10` has no w: its mask is 0, so `raw` is 0 and both float decodes give +0.0.
+        let mut v = if k == 3 {
+            half
+        } else {
+            let small = self.uf_decode_c(b, raw, if k == 2 { 5 } else { 6 });
+            let three = b.constant_u32(3);
+            let is_small = b.iequal(bool_, p.cls, three);
+            b.select(u32_, is_small, small, half)
+        };
+        let is = [SINT, UINT, SNORM, UNORM].map(|kind| self.is_kind(b, p.kind, kind));
+        for (is, val) in is.into_iter().zip([sint, raw, snorm, unorm]) {
+            v = b.select(u32_, is, val, v);
+        }
+        // Every format has an x channel.
+        if k == 0 {
+            return v;
+        }
+        let kc = b.constant_u32(k as u32);
+        let present = b.ult(bool_, kc, p.cnt);
+        let missing = if k == 3 {
+            let is_int = b.logical_or(bool_, is[0], is[1]);
+            let (i1, f1) = (b.constant_u32(1), b.constant_u32(0x3F80_0000));
+            b.select(u32_, is_int, i1, f1)
+        } else {
+            b.constant_u32(0)
+        };
+        b.select(u32_, present, v, missing)
+    }
+
+    /// [`Self::by_class`], or the constant itself when every class has the same value.
+    fn by_class_folded(&mut self, b: &mut Builder, cls: Id, vals: [u32; 4]) -> Id {
+        if vals == [vals[0]; 4] {
+            return b.constant_u32(vals[0]);
+        }
+        self.by_class(b, cls, vals)
+    }
+
     /// Mantissa bits of the 11/10-bit float of channel `k`: 5 for z (10-bit), else 6.
     fn small_mbits(&mut self, b: &mut Builder, k: Id) -> Id {
         let two = b.constant_u32(2);

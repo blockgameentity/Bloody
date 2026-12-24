@@ -186,14 +186,15 @@ impl Emitter<'_> {
         self.view_bound = None;
     }
 
-    /// The generic converting body of `typed_ld`: one `typed_dec` call per named channel.
+    /// The generic converting body of `typed_ld`: each named channel's decode with its index folded
+    /// ([`Emitter::typed_decode_at`]).
     pub(super) fn typed_ld_generic(&mut self, b: &mut Builder, p: Parts, w: [Id; 2], n: usize, d16: bool) -> Id {
         if super::typed_format_branch::enabled() {
             return self.typed_ld_channels(b, p, w, n, d16);
         }
         let (u32_, u32_4) = (self.types.u32_, self.types.u32_4);
         let zero = b.constant_u32(0);
-        let vals: Vec<Id> = (0..n).map(|k| self.call_typed_dec(b, k, p.code, w)).collect();
+        let vals: Vec<Id> = (0..n).map(|k| self.typed_decode_at(b, p, w, k)).collect();
         let mut out = vec![zero; 4];
         if !d16 {
             out[..n].copy_from_slice(&vals);

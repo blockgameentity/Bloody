@@ -29,6 +29,7 @@ use victory_spirv::ops::Capability;
 
 use super::memory_guard::{MIN_DEVICE_ADDRESS, SLOT_BYTE_LEN_OFFSET, SLOT_STRIDE_OFFSET, VIEW_TAG};
 use super::names::ReadValue;
+use super::view_direct::ViewBound;
 use super::{Emitter, ImageDim, SAMPLED_COUNT, Stage, UINT_IMAGE_BIT, unsupported};
 use crate::Error;
 
@@ -172,7 +173,15 @@ impl<'a> Emitter<'a> {
 
                 b.label(slow_lbl);
                 self.block = slow_lbl;
+                let bounded = self.bound_for(base_u64).is_some();
                 for (k, &val) in vals.iter().enumerate() {
+                    if bounded {
+                        let (saved, at) = self.gate_dword(b, base_u64, offset, k as u8, span);
+                        let stored = self.guarded_store_u64(b, base_u64, at, &[val]);
+                        self.view_bound = saved;
+                        stored?;
+                        continue;
+                    }
                     let byte_pos = b.constant_u32((k as u32) * DWORD);
                     let in_stride = b.ult(self.types.bool_, byte_pos, span);
                     self.flush_and_clear_ssa(b);
@@ -221,6 +230,19 @@ impl<'a> Emitter<'a> {
 
                 b.label(slow_lbl);
                 self.block = slow_lbl;
+                if self.bound_for(base_u64).is_some() {
+                    for k in 0..n {
+                        let dst = Reg::V(reg.wrapping_add(k));
+                        let (saved, at) = self.gate_dword(b, base_u64, offset, k, span);
+                        self.view_load(b, base_u64, at, 1, |_| dst);
+                        self.view_bound = saved;
+                    }
+                    self.flush_and_clear_ssa(b);
+                    b.branch(done_blk);
+                    b.label(done_lbl);
+                    self.block = done_lbl;
+                    return Ok(());
+                }
                 let zero_i = b.constant_i32(0);
                 for k in 0..n {
                     let dst_reg = Reg::V(reg.wrapping_add(k));
@@ -253,6 +275,23 @@ impl<'a> Emitter<'a> {
             }
             self.guarded_load_u64(b, base_u64, offset, n, |k| Reg::V(reg.wrapping_add(k)))
         }
+    }
+
+    /// Dword `k` of an access through a view whose element (`span` bytes) may end inside it, under the
+    /// inline bound of `base` (the caller restores the returned bound): the access's offset, with the
+    /// bound empty when the element does not reach the dword. An empty bound admits nothing, so the
+    /// load reads zero and the store is dropped, as the skipped access of the branching form does,
+    /// without its second branch.
+    fn gate_dword(&mut self, b: &mut Builder, base: Id, offset: Id, k: u8, span: Id) -> (Option<ViewBound>, Id) {
+        let saved = self.view_bound;
+        let Some(len) = self.bound_for(base) else { return (saved, offset) };
+        let byte_pos = b.constant_u32(u32::from(k) * DWORD);
+        let in_stride = b.ult(self.types.bool_, byte_pos, span);
+        let zero = b.constant_u32(0);
+        let len = b.select(self.types.u32_, in_stride, len, zero);
+        self.view_bound = Some(ViewBound { base, len });
+        let at = if k == 0 { offset } else { b.iadd(self.types.u32_, offset, byte_pos) };
+        (saved, at)
     }
 
     /// The slot's tag selects a storage image or the usual buffer conversion.

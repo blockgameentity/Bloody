@@ -282,3 +282,67 @@ fn the_exposure_stores_land_in_texel_zero_and_one() {
         assert_eq!(host.written[0].1.map(f32::from_bits), [1.0, 2.0, 3.0, 4.0]);
     }
 }
+
+/// A MUBUF format access through a view whose element ends inside it (`texbuf.rs`, the narrow-stride path): with the
+/// inline view bound a dword past the element takes an empty bound instead of a branch of its own. Dword `k` is read
+/// and written exactly when the element reaches it (`4k < stride`) and it lies under the bound, across strides, view
+/// lengths, the end of the imported range and indices.
+#[test]
+fn a_narrow_element_under_the_inline_bound_touches_only_its_own_dwords() {
+    use super::tests_view_direct::{DATA, Mem, TABLE, calls, layout};
+    /// Bytes of `DATA` inside its imported range (`Mem::new`).
+    const REACH: u32 = 32;
+
+    // `buffer_load_format_xyzw v4, v0`, the four registers to the view's start, `buffer_store_format_xyzw v8, v0`.
+    let program = |index: u32| -> Vec<u32> {
+        let mut p = vec![0x7E00_0280 | (0x80 + index)];
+        for k in 0..4u32 {
+            p.extend([0x7E10_02FF + k * 0x2_0000, 0xC0DE_0000 + k]);
+        }
+        p.extend([0xBE84_0300, 0xBE85_0380, 0xF408_0202, 0xFA00_0000, 0xBF8C_C07F]);
+        p.extend([0xE00C_2000, 0x8002_0400, 0xBF8C_0000]);
+        p.extend([0xE078_0000, 0x8002_0400]);
+        p.extend([0xE01C_2000, 0x8002_0800, 0xBF8C_0000, 0xBF81_0000]);
+        p
+    };
+    for index in 0..4 {
+        super::view_direct::force(Some(true));
+        super::load_bounds::force(Some(false));
+        super::typed_format::force(Some(false));
+        let module = super::tests_ptr::with_guard(true, false, || compute_module_with(&program(index), 8, layout()));
+        super::typed_format::force(None);
+        super::load_bounds::force(None);
+        super::view_direct::force(None);
+        assert_eq!(calls(&module, "guarded_"), 0, "the inline bound, not the guard calls");
+        for stride in [4u32, 8, 12, 16, 20] {
+            // From 16 bytes up the length admits all three accesses: the element and the range decide.
+            for len in [16u32, 24, 28, 32, 40, 64] {
+                let mut mem = Mem::new(len, true, true, DATA);
+                mem.set(TABLE + 24, 4, u64::from(stride));
+                sim::run_hooked(&module, &[], &mut mem);
+                let mut want: Vec<u32> = (0..16).map(|k| 0x1111_1111u32.wrapping_mul(k + 1)).collect();
+                let (span, off) = (stride.min(16), index * stride);
+                // Past that, a load is bounded by the range and a store by the length too: the whole access
+                // when the element holds all four dwords, else each dword of the element on its own.
+                let loaded: Vec<u32> = (0..4)
+                    .map(|k| {
+                        let at = off + 4 * k;
+                        let end = if span == 16 { off + 16 } else { at + 4 };
+                        if 4 * k < span && end <= REACH { want[(at / 4) as usize] } else { 0 }
+                    })
+                    .collect();
+                want[..4].copy_from_slice(&loaded);
+                for k in 0..4 {
+                    let at = off + 4 * k;
+                    let end = if span == 16 { off + 16 } else { at + 4 };
+                    if 4 * k < span && end <= REACH.min(len) {
+                        want[(at / 4) as usize] = 0xC0DE_0000 + k;
+                    }
+                }
+                let got: Vec<u32> =
+                    (0..16).map(|k| sim::mem::Hooks::load(&mut mem, DATA + 4 * k, 4) as u32).collect();
+                assert_eq!(got, want, "index {index} stride {stride} len {len}");
+            }
+        }
+    }
+}
