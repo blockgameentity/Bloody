@@ -39,20 +39,25 @@ pub(super) fn site_of(marker: usize) -> u64 {
 
 /// One `GetCompletedValue` of the title: `behind` = it answered below the highest signalled value.
 pub(super) fn polled(told_ns: &AtomicU64, behind_ns: &AtomicU64, behind: bool, marker: usize) {
-    let now = crate::mono::ns();
     let mut seen_us = None;
     if behind {
-        let _ = behind_ns.compare_exchange(0, now, Ordering::AcqRel, Ordering::Relaxed);
-    } else {
+        if behind_ns.load(Ordering::Relaxed) == 0 {
+            let now = crate::mono::ns();
+            let _ = behind_ns.compare_exchange(0, now, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    } else if behind_ns.load(Ordering::Relaxed) != 0 {
         let began = behind_ns.swap(0, Ordering::AcqRel);
-        let told = told_ns.load(Ordering::Acquire);
-        // Behind, then told, then seen: the title's look came after the publication.
-        if began != 0 && told >= began {
-            let us = now.saturating_sub(told) / 1000;
-            SEEN_N.fetch_add(1, Ordering::Relaxed);
-            SEEN_US.fetch_add(us, Ordering::Relaxed);
-            SEEN_MAX_US.fetch_max(us, Ordering::Relaxed);
-            seen_us = Some(us);
+        if began != 0 {
+            let told = told_ns.load(Ordering::Acquire);
+            // Behind, then told, then seen: the title's look came after the publication.
+            if told >= began {
+                let now = crate::mono::ns();
+                let us = now.saturating_sub(told) / 1000;
+                SEEN_N.fetch_add(1, Ordering::Relaxed);
+                SEEN_US.fetch_add(us, Ordering::Relaxed);
+                SEEN_MAX_US.fetch_max(us, Ordering::Relaxed);
+                seen_us = Some(us);
+            }
         }
     }
     let site = SITE_PROBE.get().map_or(0, |probe| probe(marker));
@@ -130,5 +135,26 @@ mod tests {
         let (told, behind) = (AtomicU64::new(0), AtomicU64::new(0));
         polled(&told, &behind, true, 0);
         assert!(counts().iter().any(|(n, _)| n == "site.0.polls"), "{:?}", counts());
+    }
+
+    #[test]
+    fn repeated_behind_polls_keep_the_first_timestamp_and_caught_up_polls_skip_sampling() {
+        let (told, behind) = (AtomicU64::new(0), AtomicU64::new(0));
+        let before = SEEN_N.load(Ordering::Relaxed);
+        polled(&told, &behind, false, 0);
+        assert_eq!(behind.load(Ordering::Relaxed), 0);
+        assert_eq!(SEEN_N.load(Ordering::Relaxed), before);
+        polled(&told, &behind, true, 0);
+        let first = behind.load(Ordering::Relaxed);
+        assert_ne!(first, 0);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        polled(&told, &behind, true, 0);
+        assert_eq!(behind.load(Ordering::Relaxed), first, "repeated behind polls must keep first timestamp");
+        told.store(crate::mono::ns(), Ordering::Release);
+        polled(&told, &behind, false, 0);
+        assert_eq!(behind.load(Ordering::Relaxed), 0);
+        assert_eq!(SEEN_N.load(Ordering::Relaxed), before + 1);
+        polled(&told, &behind, false, 0);
+        assert_eq!(SEEN_N.load(Ordering::Relaxed), before + 1);
     }
 }

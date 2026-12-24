@@ -19,6 +19,8 @@
 //! semaphores are core in Vulkan 1.2, which `device/create.rs` already
 //! requires.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use ash::vk;
 
 use crate::device::Device;
@@ -113,7 +115,16 @@ pub struct Timeline {
     device: ash::Device,
     semaphore: vk::Semaphore,
     /// The value this object has signalled, so callers do not track it.
-    next: std::sync::atomic::AtomicU64,
+    next: AtomicU64,
+    /// Highest value observed complete (via `value`, `wait`, `wait_up_to`, or
+    /// `signal_host`). Timelines only move forward, so any wait <= `reached`
+    /// completes immediately without entering the driver.
+    reached: AtomicU64,
+}
+
+#[inline]
+fn wait_satisfied(reached: u64, target: u64) -> bool {
+    target == 0 || reached >= target
 }
 
 impl Timeline {
@@ -134,7 +145,8 @@ impl Timeline {
         Ok(Timeline {
             device: device.device().clone(),
             semaphore,
-            next: std::sync::atomic::AtomicU64::new(0),
+            next: AtomicU64::new(0),
+            reached: AtomicU64::new(0),
         })
     }
 
@@ -144,8 +156,10 @@ impl Timeline {
     /// polls to decide whether it can reuse a buffer.
     pub fn value(&self) -> Result<u64, String> {
         // SAFETY: the semaphore is ours and nothing destroys it here.
-        unsafe { self.device.get_semaphore_counter_value(self.semaphore) }
-            .map_err(|e| format!("vkGetSemaphoreCounterValue: {e}"))
+        let value = unsafe { self.device.get_semaphore_counter_value(self.semaphore) }
+            .map_err(|e| format!("vkGetSemaphoreCounterValue: {e}"))?;
+        self.reached.fetch_max(value, Ordering::Release);
+        Ok(value)
     }
 
     /// Blocks until the timeline reaches `value`.
@@ -154,6 +168,9 @@ impl Timeline {
     /// event object is one this backend does not need, because a value is
     /// already a waitable thing.
     pub fn wait(&self, value: u64) -> Result<(), String> {
+        if wait_satisfied(self.reached.load(Ordering::Acquire), value) {
+            return Ok(());
+        }
         if self.value()? >= value {
             return Ok(());
         }
@@ -162,7 +179,9 @@ impl Timeline {
             .values(std::slice::from_ref(&value));
         // SAFETY: the wait info borrows two locals that outlive the call.
         unsafe { self.device.wait_semaphores(&info, u64::MAX) }
-            .map_err(|e| format!("vkWaitSemaphores: {e}"))
+            .map_err(|e| format!("vkWaitSemaphores: {e}"))?;
+        self.reached.fetch_max(value, Ordering::Release);
+        Ok(())
     }
 
     /// Blocks until the timeline reaches `value`, or `timeout` passes.
@@ -172,6 +191,9 @@ impl Timeline {
     /// all, which is the whole difference between "the GPU is slow" and "the
     /// GPU will never reach this value".
     pub fn wait_up_to(&self, value: u64, timeout: std::time::Duration) -> Result<bool, String> {
+        if wait_satisfied(self.reached.load(Ordering::Acquire), value) {
+            return Ok(true);
+        }
         if self.value()? >= value {
             return Ok(true);
         }
@@ -181,7 +203,10 @@ impl Timeline {
         let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
         // SAFETY: the wait info borrows two locals that outlive the call.
         match unsafe { self.device.wait_semaphores(&info, nanos) } {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                self.reached.fetch_max(value, Ordering::Release);
+                Ok(true)
+            }
             Err(vk::Result::TIMEOUT) => Ok(false),
             Err(e) => Err(format!("vkWaitSemaphores: {e}")),
         }
@@ -213,8 +238,7 @@ impl Timeline {
             vk::Fence::null(),
         )
         .map_err(|e| format!("{e} (signal)"))?;
-        self.next
-            .fetch_max(value, std::sync::atomic::Ordering::Relaxed);
+        self.next.fetch_max(value, Ordering::Relaxed);
         Ok(())
     }
 
@@ -234,15 +258,17 @@ impl Timeline {
             vk::Fence::null(),
         )
         .map_err(|e| format!("{e} (compute signal)"))?;
-        self.next
-            .fetch_max(value, std::sync::atomic::Ordering::Relaxed);
+        self.next.fetch_max(value, Ordering::Relaxed);
         Ok(())
     }
 
     /// Inserts a zero-buffer GPU-side wait for `(self, value)` on the primary
     /// graphics queue, ordering subsequent graphics/present work after it
-    /// without stalling the CPU.
+    /// without stalling the CPU. Skipped when `value` is already known complete.
     pub fn queue_wait_on_graphics(&self, device: &Device, value: u64) -> Result<(), String> {
+        if wait_satisfied(self.reached.load(Ordering::Acquire), value) {
+            return Ok(());
+        }
         let _queue = device.queue_access();
         crate::submit2::submit(
             device,
@@ -256,7 +282,7 @@ impl Timeline {
 
     /// The next value a signal from this object would use.
     pub fn next(&self) -> u64 {
-        self.next.load(std::sync::atomic::Ordering::Relaxed) + 1
+        self.next.load(Ordering::Relaxed) + 1
     }
 
     /// The handle a submission names.
@@ -270,7 +296,9 @@ impl Timeline {
     pub fn signal_host(&self, value: u64) -> Result<(), String> {
         let info = vk::SemaphoreSignalInfo::default().semaphore(self.semaphore).value(value);
         // SAFETY: the semaphore is ours and the info borrows nothing.
-        unsafe { self.device.signal_semaphore(&info) }.map_err(|e| format!("vkSignalSemaphore: {e}"))
+        unsafe { self.device.signal_semaphore(&info) }.map_err(|e| format!("vkSignalSemaphore: {e}"))?;
+        self.reached.fetch_max(value, Ordering::Release);
+        Ok(())
     }
 
     /// Blocks until ANY of `(timeline, value)` is reached (`VK_SEMAPHORE_WAIT_ANY_BIT`), or `timeout`
@@ -278,14 +306,21 @@ impl Timeline {
     /// already, so leave such an entry out. All timelines must belong to one device.
     pub fn wait_any(items: &[(&Timeline, u64)], timeout: std::time::Duration) -> Result<bool, String> {
         let Some((first, _)) = items.first() else { return Ok(true) };
-        let semaphores: Vec<vk::Semaphore> = items.iter().map(|(t, _)| t.semaphore).collect();
-        let values: Vec<u64> = items.iter().map(|&(_, v)| v).collect();
+        let mut semaphores = smallvec::SmallVec::<[vk::Semaphore; 4]>::with_capacity(items.len());
+        let mut values = smallvec::SmallVec::<[u64; 4]>::with_capacity(items.len());
+        for &(t, v) in items {
+            if wait_satisfied(t.reached.load(Ordering::Acquire), v) {
+                return Ok(true);
+            }
+            semaphores.push(t.semaphore);
+            values.push(v);
+        }
         let info = vk::SemaphoreWaitInfo::default()
             .flags(vk::SemaphoreWaitFlags::ANY)
             .semaphores(&semaphores)
             .values(&values);
         let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
-        // SAFETY: the wait info borrows two vectors that outlive the call; the semaphores are alive.
+        // SAFETY: the wait info borrows two locals that outlive the call; the semaphores are alive.
         match unsafe { first.device.wait_semaphores(&info, nanos) } {
             Ok(()) => Ok(true),
             Err(vk::Result::TIMEOUT) => Ok(false),
@@ -318,5 +353,15 @@ mod tests {
         // timelines only go forward, which is why `fetch_max`.
         next.fetch_max(3, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(next.load(std::sync::atomic::Ordering::Relaxed) + 1, 8);
+    }
+
+    #[test]
+    fn wait_satisfied_handles_zero_and_monotonic_reached_values() {
+        assert!(wait_satisfied(0, 0));
+        assert!(!wait_satisfied(0, 1));
+        assert!(wait_satisfied(5, 0));
+        assert!(wait_satisfied(5, 4));
+        assert!(wait_satisfied(5, 5));
+        assert!(!wait_satisfied(5, 6));
     }
 }

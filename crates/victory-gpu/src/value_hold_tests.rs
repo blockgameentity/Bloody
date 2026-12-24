@@ -392,3 +392,103 @@ fn free_submissions_hand_over_labels_and_waits_in_recorded_order() {
         }
     }
 }
+
+#[test]
+fn value_hold_avoids_redundant_wait_reads() {
+    use std::cell::Cell;
+    struct CountingWait<'a> {
+        inner: TestWait,
+        met_reads: &'a Cell<usize>,
+        hold_reads: &'a Cell<usize>,
+    }
+    impl HoldItem for CountingWait<'_> {
+        fn seq(&self) -> u64 {
+            self.inner.seq
+        }
+        fn is_met(&self) -> bool {
+            self.met_reads.set(self.met_reads.get() + 1);
+            self.inner.met
+        }
+        fn hold_now(&self) -> (usize, u64, u64) {
+            self.hold_reads.set(self.hold_reads.get() + 1);
+            (TestWait::label_fence(self.inner.addr), self.inner.value, self.inner.now)
+        }
+        fn holds_for_written(&self, value: u64) -> bool {
+            value >= self.inner.value
+        }
+    }
+
+    // Met wait with label points off: 1 is_met, 0 hold_now.
+    let (m, h) = (Cell::new(0), Cell::new(0));
+    let mut off = RecordingSink::default();
+    submit_planned(
+        &mut off,
+        QueueLane::Graphics,
+        0,
+        true,
+        vec![ListInput {
+            stream: draw_stream(),
+            waits: vec![CountingWait {
+                inner: TestWait { seq: 1, addr: 0x8000_0000, value: 5, met: true, now: 5 },
+                met_reads: &m,
+                hold_reads: &h,
+            }],
+            ordered_writes: Vec::new(),
+            skin: Vec::new(),
+        }],
+        Vec::new(),
+        None,
+        0,
+    );
+    assert_eq!((m.get(), h.get()), (1, 0));
+
+    // Unmet wait with no prior flush (label points off): 1 is_met, 1 hold_now (no re-read!).
+    let (m, h) = (Cell::new(0), Cell::new(0));
+    let mut off = RecordingSink::default();
+    submit_planned(
+        &mut off,
+        QueueLane::Graphics,
+        0,
+        true,
+        vec![ListInput {
+            stream: draw_stream(),
+            waits: vec![CountingWait {
+                inner: TestWait { seq: 1, addr: 0x8000_0000, value: 5, met: false, now: 1 },
+                met_reads: &m,
+                hold_reads: &h,
+            }],
+            ordered_writes: Vec::new(),
+            skin: Vec::new(),
+        }],
+        Vec::new(),
+        None,
+        0,
+    );
+    assert_eq!((m.get(), h.get()), (1, 1));
+    assert_eq!(off.waits.len(), 1);
+
+    // Label points on + known write: 1 hold_now, 0 is_met (short-circuited).
+    let (m, h) = (Cell::new(0), Cell::new(0));
+    let mut known = RecordingSink { precise: true, known: true, ..Default::default() };
+    submit_planned(
+        &mut known,
+        QueueLane::Graphics,
+        0,
+        true,
+        vec![ListInput {
+            stream: draw_stream(),
+            waits: vec![CountingWait {
+                inner: TestWait { seq: 1, addr: 0x8000_0000, value: 5, met: false, now: 1 },
+                met_reads: &m,
+                hold_reads: &h,
+            }],
+            ordered_writes: Vec::new(),
+            skin: Vec::new(),
+        }],
+        Vec::new(),
+        None,
+        0,
+    );
+    assert_eq!((m.get(), h.get()), (0, 1));
+    assert_eq!(known.waits.len(), 1);
+}

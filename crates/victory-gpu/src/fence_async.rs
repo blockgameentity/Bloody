@@ -262,35 +262,46 @@ pub(crate) fn write_after(point: [u64; 2], writes: Vec<Write>) {
 /// Label values the lane was given a write of and the title is not told yet, by address: the GPU's
 /// side of a label, for in-list waits (`crate::list::ValueWait`).
 static IN_FLIGHT: Mutex<std::collections::BTreeMap<u64, u64>> = Mutex::new(std::collections::BTreeMap::new());
+static IN_FLIGHT_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub(crate) fn note_in_flight(writes: &[Write]) {
+    if !writes.iter().any(|&(_, what, _)| matches!(what, Written::Value(_))) {
+        return;
+    }
     let mut m = IN_FLIGHT.lock();
     for &(at, what, _) in writes {
         if let Written::Value(v) = what {
             m.insert(at, v);
         }
     }
+    IN_FLIGHT_LEN.store(m.len(), std::sync::atomic::Ordering::Release);
 }
 
 /// The newest value on its way to `at`, if one is.
+#[inline]
 pub(crate) fn in_flight(at: u64) -> Option<u64> {
+    if IN_FLIGHT_LEN.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return None;
+    }
     IN_FLIGHT.lock().get(&at).copied()
 }
 
-/// `v` is in memory at `at` now (a newer value on its way stays).
-fn landed(at: u64, v: u64) {
-    let mut m = IN_FLIGHT.lock();
-    if m.get(&at) == Some(&v) {
-        m.remove(&at);
-    }
-}
-
 fn write_now(writes: Vec<Write>) {
+    let mut landed_vals: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
     for (at, what, bytes) in writes {
         what.write(at as *mut u8, bytes);
         if let Written::Value(v) = what {
-            landed(at, v);
+            landed_vals.push((at, v));
         }
+    }
+    if !landed_vals.is_empty() && IN_FLIGHT_LEN.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        let mut m = IN_FLIGHT.lock();
+        for (at, v) in landed_vals {
+            if m.get(&at) == Some(&v) {
+                m.remove(&at);
+            }
+        }
+        IN_FLIGHT_LEN.store(m.len(), std::sync::atomic::Ordering::Release);
     }
 }
 

@@ -10,12 +10,13 @@
 //! call, which is what the caller used before.
 
 use ash::vk;
+use smallvec::SmallVec;
 
 use crate::device::Device;
 
 /// A semaphore to wait on or signal, with its timeline value (ignored for a
 /// binary semaphore).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sem {
     pub semaphore: vk::Semaphore,
     pub value: u64,
@@ -43,6 +44,34 @@ impl Sem {
     }
 }
 
+/// Appends a wait semaphore into `out`, coalescing duplicate timeline waits
+/// (`value > 0`) on the same semaphore by taking the maximum required value.
+/// Binary semaphores (`value == 0`) are always preserved as-is.
+#[inline]
+fn push_wait(out: &mut SmallVec<[Sem; 4]>, sem: Sem) {
+    if sem.value > 0 {
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|s| s.value > 0 && s.semaphore == sem.semaphore)
+        {
+            existing.value = existing.value.max(sem.value);
+            return;
+        }
+    }
+    out.push(sem);
+}
+
+/// Builds the wait slice with `(sem, val)` merged in, stack-allocated for the common case.
+#[inline]
+fn merge_transfer_wait(waits: &[Sem], sem: vk::Semaphore, val: u64) -> SmallVec<[Sem; 4]> {
+    let mut all_waits = SmallVec::<[Sem; 4]>::with_capacity(waits.len() + 1);
+    for &w in waits {
+        push_wait(&mut all_waits, w);
+    }
+    push_wait(&mut all_waits, Sem::timeline(sem, val));
+    all_waits
+}
+
 /// Submits `buffers` on the device's primary queue, waiting for `waits` (plus
 /// any pending async staging transfer barrier) and signalling `signals`, with
 /// `fence` (null for none). The caller holds the queue lock.
@@ -54,9 +83,7 @@ pub fn submit(
     fence: vk::Fence,
 ) -> Result<(), String> {
     if let Some((sem, val)) = device.pending_transfer_wait() {
-        let mut all_waits = Vec::with_capacity(waits.len() + 1);
-        all_waits.extend_from_slice(waits);
-        all_waits.push(Sem::timeline(sem, val));
+        let all_waits = merge_transfer_wait(waits, sem, val);
         submit_raw(device, device.queue(), buffers, &all_waits, signals, fence)?;
         device.mark_transfer_waited(val);
         Ok(())
@@ -90,9 +117,7 @@ pub fn submit_compute(
     fence: vk::Fence,
 ) -> Result<(), String> {
     if let Some((sem, val)) = device.pending_transfer_wait_compute() {
-        let mut all_waits = Vec::with_capacity(waits.len() + 1);
-        all_waits.extend_from_slice(waits);
-        all_waits.push(Sem::timeline(sem, val));
+        let all_waits = merge_transfer_wait(waits, sem, val);
         submit_raw(
             device,
             device.compute_queue(),
@@ -126,12 +151,18 @@ fn submit_raw(
     if !device.extensions.synchronization2 {
         return submit_v1(device, queue, buffers, waits, signals, fence);
     }
-    let wait_infos: Vec<_> = waits.iter().map(|s| s.info()).collect();
-    let signal_infos: Vec<_> = signals.iter().map(|s| s.info()).collect();
-    let buffer_infos: Vec<_> = buffers
-        .iter()
-        .map(|b| vk::CommandBufferSubmitInfo::default().command_buffer(*b))
-        .collect();
+    let mut wait_infos = SmallVec::<[vk::SemaphoreSubmitInfo<'static>; 4]>::with_capacity(waits.len());
+    for s in waits {
+        wait_infos.push(s.info());
+    }
+    let mut signal_infos = SmallVec::<[vk::SemaphoreSubmitInfo<'static>; 4]>::with_capacity(signals.len());
+    for s in signals {
+        signal_infos.push(s.info());
+    }
+    let mut buffer_infos = SmallVec::<[vk::CommandBufferSubmitInfo<'static>; 8]>::with_capacity(buffers.len());
+    for b in buffers {
+        buffer_infos.push(vk::CommandBufferSubmitInfo::default().command_buffer(*b));
+    }
     let info = vk::SubmitInfo2::default()
         .wait_semaphore_infos(&wait_infos)
         .command_buffer_infos(&buffer_infos)
@@ -152,11 +183,20 @@ fn submit_v1(
     signals: &[Sem],
     fence: vk::Fence,
 ) -> Result<(), String> {
-    let wait_semaphores: Vec<_> = waits.iter().map(|s| s.semaphore).collect();
-    let wait_values: Vec<_> = waits.iter().map(|s| s.value).collect();
-    let signal_semaphores: Vec<_> = signals.iter().map(|s| s.semaphore).collect();
-    let signal_values: Vec<_> = signals.iter().map(|s| s.value).collect();
-    let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
+    let mut wait_semaphores = SmallVec::<[vk::Semaphore; 4]>::with_capacity(waits.len());
+    let mut wait_values = SmallVec::<[u64; 4]>::with_capacity(waits.len());
+    let mut stages = SmallVec::<[vk::PipelineStageFlags; 4]>::with_capacity(waits.len());
+    for s in waits {
+        wait_semaphores.push(s.semaphore);
+        wait_values.push(s.value);
+        stages.push(vk::PipelineStageFlags::ALL_COMMANDS);
+    }
+    let mut signal_semaphores = SmallVec::<[vk::Semaphore; 4]>::with_capacity(signals.len());
+    let mut signal_values = SmallVec::<[u64; 4]>::with_capacity(signals.len());
+    for s in signals {
+        signal_semaphores.push(s.semaphore);
+        signal_values.push(s.value);
+    }
     let timeline = vk::TimelineSemaphoreSubmitInfo::default()
         .wait_semaphore_values(&wait_values)
         .signal_semaphore_values(&signal_values);
@@ -195,5 +235,31 @@ mod tests {
         drop(_queue);
         timeline.wait(5).expect("reached");
         assert!(timeline.value().unwrap() >= 5);
+    }
+
+    #[test]
+    fn merge_transfer_wait_coalesces_timeline_waits_and_keeps_binary_waits() {
+        use ash::vk::Handle;
+        let s1 = vk::Semaphore::from_raw(1);
+        let s2 = vk::Semaphore::from_raw(2);
+        let b1 = vk::Semaphore::from_raw(3);
+
+        // Existing lower timeline wait is raised in-place.
+        let merged = merge_transfer_wait(&[Sem::binary(b1), Sem::timeline(s1, 4)], s1, 9);
+        assert_eq!(merged.as_slice(), &[Sem::binary(b1), Sem::timeline(s1, 9)]);
+
+        // Existing higher timeline wait is kept unchanged.
+        let merged = merge_transfer_wait(&[Sem::timeline(s1, 12)], s1, 7);
+        assert_eq!(merged.as_slice(), &[Sem::timeline(s1, 12)]);
+
+        // Distinct semaphore is appended.
+        let merged = merge_transfer_wait(&[Sem::timeline(s1, 5)], s2, 3);
+        assert_eq!(merged.as_slice(), &[Sem::timeline(s1, 5), Sem::timeline(s2, 3)]);
+
+        // Duplicate binary waits (value == 0) are never coalesced.
+        let mut out = SmallVec::<[Sem; 4]>::new();
+        push_wait(&mut out, Sem::binary(b1));
+        push_wait(&mut out, Sem::binary(b1));
+        assert_eq!(out.len(), 2);
     }
 }

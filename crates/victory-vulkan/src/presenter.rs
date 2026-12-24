@@ -73,6 +73,8 @@ pub struct Presenter {
     pending_acquire: Option<(usize, Status)>,
     /// Lazily-initialized 2D overlay renderer (Rule 2: `None` until first non-empty draw).
     overlay: Option<overlay::OverlayRenderer>,
+    /// Cached `(format, filter)` result from `get_physical_device_format_properties`.
+    blit_filter_cache: Option<(vk::Format, vk::Filter)>,
     /// The surface, when this presenter made it (a window's): destroyed
     /// after the swapchain and before the device, which is the order its
     /// declaration gives. A struct drops its fields top to bottom, so the
@@ -184,6 +186,7 @@ impl Presenter {
             acquire_fence: vk::Fence::null(),
             pending_acquire: None,
             overlay: None,
+            blit_filter_cache: None,
             owned,
         };
         presenter.stats.mode = format!("{:?}", presenter.swapchain.present_mode());

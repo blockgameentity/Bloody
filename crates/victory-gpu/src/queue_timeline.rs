@@ -153,7 +153,7 @@ impl Drop for ExitMark {
 /// call (`C`) after them is the queue hand-over and, inline, the issue itself.
 pub struct HeadClock {
     enter_us: Option<u64>,
-    last: std::time::Instant,
+    last: Option<std::time::Instant>,
     laps: [u64; HEAD_STAGES],
 }
 
@@ -163,19 +163,20 @@ pub const HEAD_STAGES: usize = 4;
 impl HeadClock {
     /// A clock for a call that entered at `enter_us` (`None`: the timeline is off, nothing is kept).
     pub fn new(enter_us: Option<u64>) -> Self {
-        Self { enter_us, last: std::time::Instant::now(), laps: [0; HEAD_STAGES] }
+        let last = enter_us.map(|_| std::time::Instant::now());
+        Self { enter_us, last, laps: [0; HEAD_STAGES] }
     }
 
     /// Charges the time since the previous lap (or the start) to `stage`.
     pub fn lap(&mut self, stage: usize) {
-        if self.enter_us.is_none() {
+        let Some(last) = self.last else {
             return;
-        }
+        };
         let now = std::time::Instant::now();
         if let Some(slot) = self.laps.get_mut(stage) {
-            *slot += now.duration_since(self.last).as_micros() as u64;
+            *slot += now.duration_since(last).as_micros() as u64;
         }
-        self.last = now;
+        self.last = Some(now);
     }
 }
 

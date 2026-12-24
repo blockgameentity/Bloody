@@ -58,9 +58,21 @@ fn layers() -> vk::ImageSubresourceLayers {
         .layer_count(1)
 }
 
+/// Whether the swapchain image needs a black clear (and transfer->transfer barrier)
+/// before blitting a region `(x, y, w, h)` into a `(dw, dh)` image.
+#[inline]
+fn needs_clear(x: u32, y: u32, w: u32, h: u32, dw: u32, dh: u32) -> bool {
+    x != 0 || y != 0 || w != dw || h != dh
+}
+
 impl Presenter {
-    /// Whether `format` can be the source of a linear-filtered blit.
-    fn blit_filter(&self, format: vk::Format) -> Result<vk::Filter, String> {
+    /// Whether `format` can be the source of a linear-filtered blit (cached per format).
+    fn blit_filter(&mut self, format: vk::Format) -> Result<vk::Filter, String> {
+        if let Some((cached_fmt, cached_filter)) = self.blit_filter_cache
+            && cached_fmt == format
+        {
+            return Ok(cached_filter);
+        }
         // SAFETY: the adapter belongs to the instance.
         let props = unsafe {
             self.device
@@ -71,13 +83,13 @@ impl Presenter {
         if !features.contains(vk::FormatFeatureFlags::BLIT_SRC) {
             return Err(format!("{format:?} cannot be the source of a blit"));
         }
-        Ok(
-            if features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR) {
-                vk::Filter::LINEAR
-            } else {
-                vk::Filter::NEAREST
-            },
-        )
+        let filter = if features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR) {
+            vk::Filter::LINEAR
+        } else {
+            vk::Filter::NEAREST
+        };
+        self.blit_filter_cache = Some((format, filter));
+        Ok(filter)
     }
 
     /// Shows `source` in the window and presents.
@@ -305,30 +317,32 @@ impl Presenter {
                 ),
             ],
         );
-        let black = vk::ClearColorValue {
-            float32: [0.0, 0.0, 0.0, 1.0],
-        };
-        // SAFETY: the image is ours and in the layout the clear names.
-        unsafe {
-            device.cmd_clear_color_image(
-                buffer,
-                dst,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &black,
-                &[range()],
+        if needs_clear(x, y, w, h, dw, dh) {
+            let black = vk::ClearColorValue {
+                float32: [0.0, 0.0, 0.0, 1.0],
+            };
+            // SAFETY: the image is ours and in the layout the clear names.
+            unsafe {
+                device.cmd_clear_color_image(
+                    buffer,
+                    dst,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &black,
+                    &[range()],
+                );
+            }
+            pipe(
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                &[barrier(
+                    dst,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                )],
             );
         }
-        pipe(
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::TRANSFER,
-            &[barrier(
-                dst,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::AccessFlags::TRANSFER_WRITE,
-                vk::AccessFlags::TRANSFER_WRITE,
-            )],
-        );
         let region = vk::ImageBlit::default()
             .src_subresource(layers())
             .src_offsets([
@@ -487,5 +501,15 @@ mod tests {
     fn degenerate_sizes_do_not_divide_by_zero() {
         assert_eq!(fit(0, 0, 100, 100), (0, 0, 100, 100));
         assert_eq!(fit(100, 100, 0, 0), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn full_image_blit_skips_clear_while_letterboxed_blit_clears() {
+        let (x, y, w, h) = fit(1920, 1080, 1280, 720);
+        assert!(!super::needs_clear(x, y, w, h, 1280, 720));
+        let (x, y, w, h) = fit(3840, 2160, 2000, 1000);
+        assert!(super::needs_clear(x, y, w, h, 2000, 1000));
+        let (x, y, w, h) = fit(1920, 1080, 1000, 1000);
+        assert!(super::needs_clear(x, y, w, h, 1000, 1000));
     }
 }

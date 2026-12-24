@@ -5,7 +5,8 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use smallvec::SmallVec;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence as atomic_fence};
 
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -42,6 +43,9 @@ struct Fence {
     /// address.
     value: AtomicU64,
     flags: u32,
+    /// Number of entries in `waiters`, allowing `set`/`written` to skip locking
+    /// `waiters` when empty (paired via `SeqCst` fence with `set_event_on_completion`).
+    waiter_count: AtomicU32,
     /// Events to set once the value reaches theirs (handles as integers).
     waiters: Mutex<Vec<(u64, usize, std::time::Instant)>>,
     /// The highest value a queue `Signal` named for it (told or not yet): `GetCompletedValue`
@@ -52,6 +56,13 @@ struct Fence {
     /// the pair measures how long after being told the title looked (`poll_seen_*`).
     told_ns: AtomicU64,
     behind_ns: AtomicU64,
+}
+
+type ReadyWaiters = SmallVec<[(usize, std::time::Instant); 4]>;
+
+#[inline]
+fn value_addr(fence_ptr: usize) -> usize {
+    fence_ptr.wrapping_add(std::mem::offset_of!(Fence, value))
 }
 
 /// Title events registered with a value the fence had not reached (`SetEventOnCompletion`), the
@@ -68,11 +79,22 @@ static EVENT_TOLD: AtomicU64 = AtomicU64::new(0);
 static EVENT_WAIT_US: AtomicU64 = AtomicU64::new(0);
 static EVENT_WAIT_MAX_US: AtomicU64 = AtomicU64::new(0);
 
-fn told_late(since: std::time::Instant) {
-    let us = since.elapsed().as_micros() as u64;
+fn told_late_at(since: std::time::Instant, now: std::time::Instant) {
+    let us = now.saturating_duration_since(since).as_micros() as u64;
     EVENT_TOLD.fetch_add(1, Ordering::Relaxed);
     EVENT_WAIT_US.fetch_add(us, Ordering::Relaxed);
     EVENT_WAIT_MAX_US.fetch_max(us, Ordering::Relaxed);
+}
+
+fn fire_ready(ready: ReadyWaiters) {
+    if ready.is_empty() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    for (event, since) in ready {
+        told_late_at(since, now);
+        set_event(event);
+    }
 }
 
 /// `(name, value)` of the title-event counters (`fence.*` in `counters-*.json`).
@@ -119,6 +141,7 @@ pub(crate) extern "win64" fn create(
         object: Object::new(&FUNCTIONS),
         value: AtomicU64::new(initial),
         flags,
+        waiter_count: AtomicU32::new(0),
         waiters: Mutex::new(Vec::new()),
         signalled: AtomicU64::new(initial),
         told_ns: AtomicU64::new(0),
@@ -153,7 +176,6 @@ fn set_event(event: usize) {
     if event == 0 {
         return;
     }
-;
     match EVENT_SETTER.get().copied() {
         Some(set) => set(event),
         None => {
@@ -185,26 +207,28 @@ pub(crate) extern "win64" fn completed(this: This) -> u64 {
 }
 /// The title's `GetCompletedValue`.
 extern "win64" fn completed_called(this: This) -> u64 {
-    let value = completed(this);
-    POLLS.fetch_add(1, Ordering::Relaxed);
     let f = fence(this);
-    let behind = value < f.signalled.load(Ordering::Relaxed);
+    let value = f.value.load(Ordering::Acquire);
+    POLLS.fetch_add(1, Ordering::Relaxed);
+    let signalled = f.signalled.load(Ordering::Relaxed);
+    let behind = value < signalled;
     if behind {
         POLLS_BEHIND.fetch_add(1, Ordering::Relaxed);
     }
     let frame = 0u8;
-    latency::polled(&f.told_ns, &f.behind_ns, behind, std::hint::black_box(&frame) as *const u8 as usize);
+    let marker = std::hint::black_box(&frame) as *const u8 as usize;
+    latency::polled(&f.told_ns, &f.behind_ns, behind, marker);
     if victory_core::critpath::on() {
-        let site = latency::site_of(std::hint::black_box(&frame) as *const u8 as usize);
-        victory_core::critpath::poll(value, f.signalled.load(Ordering::Relaxed), site);
+        let site = latency::site_of(marker);
+        victory_core::critpath::poll(value, signalled, site);
     }
     value
 }
 extern "win64" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let fence = fence(this);
-    let mut waiters = fence.waiters.lock();
-    victory_core::critpath::arm(value, event as u64, fence.value.load(Ordering::Acquire) >= value);
-    if fence.value.load(Ordering::Acquire) >= value {
+    let cur = fence.value.load(Ordering::Acquire);
+    if cur >= value {
+        victory_core::critpath::arm(value, event as u64, true);
         if !event.is_null() {
             EVENT_READY.fetch_add(1, Ordering::Relaxed);
             set_event(event as usize);
@@ -212,11 +236,36 @@ extern "win64" fn set_event_on_completion(this: This, value: u64, event: *mut c_
         return S_OK;
     }
     if event.is_null() {
-        drop(waiters);
+        victory_core::critpath::arm(value, 0, false);
         block_until(fence, value);
         return S_OK;
     }
-    waiters.push((value, event as usize, std::time::Instant::now()));
+    let mut waiters = fence.waiters.lock();
+    let cur = fence.value.load(Ordering::Acquire);
+    victory_core::critpath::arm(value, event as u64, cur >= value);
+    if cur >= value {
+        drop(waiters);
+        EVENT_READY.fetch_add(1, Ordering::Relaxed);
+        set_event(event as usize);
+        return S_OK;
+    }
+    let since = std::time::Instant::now();
+    waiters.push((value, event as usize, since));
+    // Paired with `atomic_fence(SeqCst)` + `waiter_count.load(Relaxed)` in `set` / `written`:
+    // if a concurrent advance missed this increment, our Acquire re-read observes it.
+    fence.waiter_count.fetch_add(1, Ordering::SeqCst);
+    atomic_fence(Ordering::SeqCst);
+    if fence.value.load(Ordering::Acquire) >= value {
+        let popped = waiters.pop();
+        fence.waiter_count.fetch_sub(1, Ordering::SeqCst);
+        drop(waiters);
+        if let Some((_, ev, reg_at)) = popped {
+            EVENT_PENDING.fetch_add(1, Ordering::Relaxed);
+            told_late_at(reg_at, std::time::Instant::now());
+            set_event(ev);
+        }
+        return S_OK;
+    }
     EVENT_PENDING.fetch_add(1, Ordering::Relaxed);
     S_OK
 }
@@ -232,14 +281,13 @@ const BLOCKED_LONG: std::time::Duration = std::time::Duration::from_secs(2);
 /// value: submissions sent to the card and not waited for
 /// (`crate::host::late`), and what queues hold behind a wait.
 fn block_until(fence: &Fence, value: u64) {
+    if fence.value.load(Ordering::Acquire) >= value {
+        return;
+    }
     let _budget = crate::counters::time(crate::counters::Stage::FenceBlock);
     let start = std::time::Instant::now();
     let mut said = false;
     loop {
-        let current = fence.value.load(Ordering::Acquire);
-        if current >= value {
-            return;
-        }
         wake::park(fence, value);
         if fence.value.load(Ordering::Acquire) >= value {
             return;
@@ -254,23 +302,49 @@ fn block_until(fence: &Fence, value: u64) {
         }
     }
 }
-/// Moves the fence to `value` and sets the events that waited for it.
-pub(crate) fn set(this: This, value: u64) {
-    let fence = fence(this);
+
+/// Drains all waiters satisfied by `value` without invoking external callbacks
+/// while holding any lock.
+fn drain_ready_waiters(fence: &Fence, value: u64) -> ReadyWaiters {
+    let mut ready = ReadyWaiters::new();
+    // Dekker pair with `set_event_on_completion`: callers store `fence.value`
+    // (or complete the bottom-of-pipe write) before calling us.
+    atomic_fence(Ordering::SeqCst);
+    if fence.waiter_count.load(Ordering::Relaxed) == 0 {
+        return ready;
+    }
     let mut waiters = fence.waiters.lock();
-    fence.value.store(value, Ordering::Release);
-    // What a title thread spinning on the value (`+0x4fb0ad0`) waits for: the critical-path trace names its writer by this.
-    victory_core::critpath::value_write((&raw const fence.value) as u64, value, 8, victory_core::critpath::event::value_flags::FENCE);
-    fence.told_ns.store(crate::mono::ns(), Ordering::Release);
+    let mut removed = 0u32;
     waiters.retain(|&(wanted, event, since)| {
         let reached = wanted <= value;
         if reached {
-            told_late(since);
-            set_event(event);
+            ready.push((event, since));
+            removed += 1;
         }
         !reached
     });
-    drop(waiters);
+    if removed > 0 {
+        fence.waiter_count.fetch_sub(removed, Ordering::Relaxed);
+    }
+    ready
+}
+
+#[inline]
+fn note_told_if_behind(fence: &Fence) {
+    if fence.behind_ns.load(Ordering::Acquire) != 0 {
+        fence.told_ns.store(crate::mono::ns(), Ordering::Release);
+    }
+}
+
+/// Moves the fence to `value` and sets the events that waited for it.
+pub(crate) fn set(this: This, value: u64) {
+    let fence = fence(this);
+    fence.value.store(value, Ordering::Release);
+    // What a title thread spinning on the value (`+0x4fb0ad0`) waits for: the critical-path trace names its writer by this.
+    victory_core::critpath::value_write((&raw const fence.value) as u64, value, 8, victory_core::critpath::event::value_flags::FENCE);
+    note_told_if_behind(fence);
+    let ready = drain_ready_waiters(fence, value);
+    fire_ready(ready);
     wake::notify();
     reached_on_cpu(this as usize, value);
 }
@@ -286,7 +360,7 @@ fn reached_on_cpu(fence: usize, value: u64) {
 /// The value of the fence at `fence_ptr`, or `None` when it has been released.
 pub(crate) fn value_if_live(fence_ptr: usize) -> Option<u64> {
     let live = LIVE.lock();
-    if !live.values().any(|&f| f == fence_ptr) {
+    if live.get(&value_addr(fence_ptr)) != Some(&fence_ptr) {
         return None;
     }
     // SAFETY: live under the lock held here (see `set_if_live`).
@@ -296,15 +370,31 @@ pub(crate) fn value_if_live(fence_ptr: usize) -> Option<u64> {
 /// (`crate::fence_async` tells a value once the GPU is past it): nothing when
 /// the fence is gone, and never a value lower than the one it holds.
 pub(crate) fn set_if_live(fence_ptr: usize, value: u64) -> bool {
-    let live = LIVE.lock();
-    if !live.values().any(|&f| f == fence_ptr) {
-        return false;
-    }
-    // SAFETY: live under the lock held here (a dropping fence leaves `LIVE`
-    // under it first).
-    let fence = unsafe { &*(fence_ptr as *const Fence) };
-    if fence.value.load(Ordering::Acquire) < value {
-        set(fence_ptr as This, value);
+    let (advanced, ready) = {
+        let live = LIVE.lock();
+        if live.get(&value_addr(fence_ptr)) != Some(&fence_ptr) {
+            return false;
+        }
+        // SAFETY: live under the lock held here (a dropping fence leaves `LIVE`
+        // under it first).
+        let fence = unsafe { &*(fence_ptr as *const Fence) };
+        if fence.value.load(Ordering::Acquire) >= value {
+            return true;
+        }
+        fence.value.store(value, Ordering::Release);
+        victory_core::critpath::value_write(
+            (&raw const fence.value) as u64,
+            value,
+            8,
+            victory_core::critpath::event::value_flags::FENCE,
+        );
+        note_told_if_behind(fence);
+        (true, drain_ready_waiters(fence, value))
+    };
+    if advanced {
+        fire_ready(ready);
+        wake::notify();
+        reached_on_cpu(fence_ptr, value);
     }
     true
 }
@@ -314,29 +404,23 @@ pub(crate) fn set_if_live(fence_ptr: usize, value: u64) -> bool {
 /// console hands out its address), the events waiting for what the fence
 /// holds now are set, as a signal sets them.
 pub(crate) fn written(at: usize, bytes: usize) {
-    let live = LIVE.lock();
-    let Some((&start, &fence)) = live.range(..at + bytes).next_back() else {
-        return;
-    };
-    if start + size_of::<u64>() <= at {
-        return;
-    }
-    let fence_ptr = fence;
-    // SAFETY: a live fence: one being dropped is taken off the list first,
-    // under the lock held here.
-    let fence = unsafe { &*(fence as *const Fence) };
-    let mut waiters = fence.waiters.lock();
-    let value = fence.value.load(Ordering::Acquire);
-    fence.told_ns.store(crate::mono::ns(), Ordering::Release);
-    waiters.retain(|&(wanted, event, since)| {
-        let reached = wanted <= value;
-        if reached {
-            told_late(since);
-            set_event(event);
+    let (fence_ptr, value, ready) = {
+        let live = LIVE.lock();
+        let Some((&start, &fence_ptr)) = live.range(..at + bytes).next_back() else {
+            return;
+        };
+        if start + size_of::<u64>() <= at {
+            return;
         }
-        !reached
-    });
-    drop(waiters);
+        // SAFETY: a live fence: one being dropped is taken off the list first,
+        // under the lock held here.
+        let fence = unsafe { &*(fence_ptr as *const Fence) };
+        let value = fence.value.load(Ordering::Acquire);
+        note_told_if_behind(fence);
+        let ready = drain_ready_waiters(fence, value);
+        (fence_ptr, value, ready)
+    };
+    fire_ready(ready);
     wake::notify();
     reached_on_cpu(fence_ptr, value);
 }

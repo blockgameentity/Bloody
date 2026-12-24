@@ -158,3 +158,81 @@ fn title_event_waits_are_counted_and_timed() {
     assert!(after[3] - before[3] >= 5_000, "its wait is timed from the registration");
     assert!(get("event_wait_max_us") >= 5_000);
 }
+
+#[test]
+fn value_if_live_and_set_if_live_track_liveness_via_value_addr() {
+    let _serial = crate::test_serial::lock();
+    let mut f = std::ptr::null();
+    assert_eq!(create(std::ptr::null(), 4, 0, &FENCE_IIDS[0], &mut f), S_OK);
+    let ptr = f as usize;
+    assert_eq!(value_if_live(ptr), Some(4));
+    assert!(set_if_live(ptr, 2), "never moves value backwards");
+    assert_eq!(value_if_live(ptr), Some(4));
+    assert!(set_if_live(ptr, 9));
+    assert_eq!(value_if_live(ptr), Some(9));
+    assert_eq!(slot::<extern "win64" fn(This) -> u32>(f, 0x10)(f), 0);
+    assert_eq!(value_if_live(ptr), None);
+    assert!(!set_if_live(ptr, 12));
+}
+
+#[test]
+fn concurrent_event_registration_and_set_never_lose_a_wakeup() {
+    let _serial = crate::test_serial::lock();
+    static FIRED: AtomicU64 = AtomicU64::new(0);
+    static SEEN_SUM: AtomicU64 = AtomicU64::new(0);
+    fn record_event(ev: usize) {
+        FIRED.fetch_add(1, Ordering::Relaxed);
+        SEEN_SUM.fetch_add(ev as u64, Ordering::Relaxed);
+    }
+    // `EVENT_SETTER` is process-global; tests in this crate run in separate nextest processes.
+    use_event_setter(record_event);
+    FIRED.store(0, Ordering::Relaxed);
+    SEEN_SUM.store(0, Ordering::Relaxed);
+
+    let mut f = std::ptr::null();
+    assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+    let f_addr = f as usize;
+    let total = 200u64;
+    let expected_sum: u64 = (1..=total).sum();
+    let register = std::thread::spawn(move || {
+        let f = f_addr as This;
+        let reg = slot::<extern "win64" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48);
+        for v in 1..=total {
+            assert_eq!(reg(f, v, v as *mut c_void), S_OK);
+        }
+    });
+    let signaller = std::thread::spawn(move || {
+        let f = f_addr as This;
+        for v in 1..=total {
+            set(f, v);
+        }
+    });
+    register.join().unwrap();
+    signaller.join().unwrap();
+    set(f, total);
+    assert_eq!(FIRED.load(Ordering::Relaxed), total);
+    assert_eq!(SEEN_SUM.load(Ordering::Relaxed), expected_sum);
+    assert_eq!(fence(f).waiter_count.load(Ordering::Relaxed), 0);
+    assert_eq!(slot::<extern "win64" fn(This) -> u32>(f, 0x10)(f), 0);
+}
+
+#[test]
+fn concurrent_written_and_blocking_null_event_never_miss_a_wakeup() {
+    let _serial = crate::test_serial::lock();
+    let mut f = std::ptr::null();
+    assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+    let f_addr = f as usize;
+    let at = slot::<extern "win64" fn(This) -> u64>(f, 0x60)(f) as usize;
+    for round in 1..=50u64 {
+        let waiter = std::thread::spawn(move || {
+            let f = f_addr as This;
+            let wait = slot::<extern "win64" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48);
+            assert_eq!(wait(f, round, std::ptr::null_mut()), S_OK);
+        });
+        std::thread::yield_now();
+        crate::queue::Written::Value(round).write(at as *mut u8, 8);
+        waiter.join().unwrap();
+        assert!(completed(f) >= round);
+    }
+    assert_eq!(slot::<extern "win64" fn(This) -> u32>(f, 0x10)(f), 0);
+}

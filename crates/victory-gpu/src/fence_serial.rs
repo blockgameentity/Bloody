@@ -36,6 +36,8 @@ pub(crate) fn on() -> bool {
 /// Writes held per list (the title's list pointer), done after its submission completes, with
 /// their recording order ([`next_seq`]).
 static HELD: Mutex<Option<HashMap<usize, Vec<(u64, Written, usize, u64)>>>> = Mutex::new(None);
+/// Number of lists currently in `HELD`, allowing lock-free fast paths when empty.
+static HELD_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -47,25 +49,43 @@ pub(crate) fn next_seq() -> u64 {
 /// Holds list `list`'s bottom-of-pipe write.
 pub(crate) fn hold(list: This, at: u64, what: Written, bytes: usize) {
     let seq = next_seq();
-    HELD.lock().get_or_insert_with(HashMap::new).entry(list as usize).or_default().push((at, what, bytes, seq));
+    let mut guard = HELD.lock();
+    let m = guard.get_or_insert_with(HashMap::new);
+    m.entry(list as usize).or_default().push((at, what, bytes, seq));
+    HELD_COUNT.store(m.len(), std::sync::atomic::Ordering::Release);
 }
 
 /// The writes held for `list` with their recording order (they leave the hold).
 pub(crate) fn take_ordered(list: This) -> Vec<(u64, Written, usize, u64)> {
-    HELD.lock().as_mut().and_then(|m| m.remove(&(list as usize))).unwrap_or_default()
+    if HELD_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    let mut guard = HELD.lock();
+    let Some(m) = guard.as_mut() else {
+        return Vec::new();
+    };
+    let taken = m.remove(&(list as usize)).unwrap_or_default();
+    HELD_COUNT.store(m.len(), std::sync::atomic::Ordering::Release);
+    taken
 }
 
 /// A list reset: what it held goes with the recording.
 pub(crate) fn forget(list: This) {
-    if let Some(m) = HELD.lock().as_mut() {
-        m.remove(&(list as usize));
+    if HELD_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut guard = HELD.lock();
+    if let Some(m) = guard.as_mut() {
+        if m.remove(&(list as usize)).is_some() {
+            HELD_COUNT.store(m.len(), std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
 /// Waits (bounded) until every lane has completed what it issued so far.
 pub(crate) fn drain() {
     let Some(shared) = crate::record::shared_if_open() else { return };
-    let mut lanes = Vec::with_capacity(2);
+    let mut lanes = smallvec::SmallVec::<[_; 2]>::new();
     {
         let r = shared.lock();
         lanes.push((r.timeline_arc(), r.last_issued()));
@@ -73,20 +93,18 @@ pub(crate) fn drain() {
     if let Some(c) = shared.lock_compute() {
         lanes.push((c.timeline_arc(), c.last_issued()));
     }
+    let limit = Duration::from_secs(10);
     let began = Instant::now();
     for (timeline, value) in lanes {
-        loop {
-            match timeline.value() {
-                Ok(now) if now >= value => break,
-                Ok(_) if began.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_micros(200)),
-                Ok(now) => {
-                    tracing::warn!(value, now, "fence serialize: a lane did not complete in 10 s; telling the value anyway");
-                    break;
-                }
-                Err(e) => {
-                    tracing::warn!(%e, "fence serialize: the timeline could not be read");
-                    break;
-                }
+        let remaining = limit.saturating_sub(began.elapsed());
+        match timeline.wait_up_to(value, remaining) {
+            Ok(true) => {}
+            Ok(false) => {
+                let now = timeline.value().unwrap_or(0);
+                tracing::warn!(value, now, "fence serialize: a lane did not complete in 10 s; telling the value anyway");
+            }
+            Err(e) => {
+                tracing::warn!(%e, "fence serialize: the timeline could not be read");
             }
         }
     }
@@ -101,11 +119,18 @@ pub(crate) fn drain() {
 
 /// The writes held for `lists`, in list order (they leave the hold).
 pub(crate) fn take(lists: &[This]) -> Vec<(u64, Written, usize)> {
+    if HELD_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 || lists.is_empty() {
+        return Vec::new();
+    }
     let mut writes = Vec::new();
-    if let Some(m) = HELD.lock().as_mut() {
+    let mut guard = HELD.lock();
+    if let Some(m) = guard.as_mut() {
         for l in lists {
-            writes.extend(m.remove(&(*l as usize)).unwrap_or_default().into_iter().map(|(a, w, b, _)| (a, w, b)));
+            if let Some(items) = m.remove(&(*l as usize)) {
+                writes.extend(items.into_iter().map(|(a, w, b, _)| (a, w, b)));
+            }
         }
+        HELD_COUNT.store(m.len(), std::sync::atomic::Ordering::Release);
     }
     writes
 }
@@ -128,6 +153,9 @@ pub(crate) fn submitted(lists: &[This]) {
 /// The held 64-bit values for `at` (`Written::Value` only), with the list that holds each
 /// (diagnostics: `list::value_wait_diag`).
 pub(crate) fn held_values_at(at: u64) -> Vec<(usize, u64)> {
+    if HELD_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     if let Some(m) = HELD.lock().as_ref() {
         for (list, writes) in m {
@@ -141,4 +169,39 @@ pub(crate) fn held_values_at(at: u64) -> Vec<(usize, u64)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_count_tracks_hold_forget_take_and_queries() {
+        let _serial = crate::test_serial::lock();
+        let l1 = 0x1001 as This;
+        let l2 = 0x1002 as This;
+        assert!(take_ordered(l1).is_empty());
+        assert!(take(&[l1, l2]).is_empty());
+        assert!(held_values_at(0x5000).is_empty());
+        assert_eq!(HELD_COUNT.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        hold(l1, 0x5000, Written::Value(7), 8);
+        hold(l2, 0x5000, Written::Value(9), 8);
+        assert_eq!(HELD_COUNT.load(std::sync::atomic::Ordering::Acquire), 2);
+        let vals = held_values_at(0x5000);
+        assert_eq!(vals.len(), 2);
+
+        let taken = take_ordered(l1);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].0, 0x5000);
+        assert_eq!(HELD_COUNT.load(std::sync::atomic::Ordering::Acquire), 1);
+
+        forget(l2);
+        assert_eq!(HELD_COUNT.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert!(held_values_at(0x5000).is_empty());
+
+        hold(l1, 0x6000, Written::Value(3), 4);
+        assert_eq!(take(&[l1]).len(), 1);
+        assert_eq!(HELD_COUNT.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
 }

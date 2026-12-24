@@ -124,7 +124,8 @@ impl Stats {
     /// at most once a second (the soak ends a run with SIGKILL, so there is no
     /// exit to write at: the same convention as `VICTORY_GPU_STATS`).
     pub fn publish(&mut self, size: (u32, u32)) {
-        let Some(path) = std::env::var_os("VICTORY_WINDOW_STATS") else {
+        static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        let Some(path) = PATH.get_or_init(|| std::env::var_os("VICTORY_WINDOW_STATS").map(std::path::PathBuf::from)) else {
             return;
         };
         if self

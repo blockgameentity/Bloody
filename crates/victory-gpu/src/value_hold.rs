@@ -305,44 +305,70 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
         sink.issue_segment(pending);
     };
 
+    let label_points = sink.label_points();
     for item in inputs {
         let mut held = item.ordered_writes.into_iter().peekable();
         for wait in &item.waits {
             while let Some(w) = held.next_if(|w| w.3 < wait.seq()) {
                 push_write(&mut writes, &mut active_waits, (w.0, w.1, w.2));
             }
-            let (fence, value, _) = wait.hold_now();
-            let (wait_addr, _) = label_addr_and_bytes(fence);
-            // Met in memory (or as in flight), or a recorded write reaches it: joined to its point below.
-            let met = wait.is_met() || (sink.label_points() && sink.label_known(fence, value));
-            if (met && !sink.label_points()) || met_in_writes(&writes, wait_addr, wait) || active_waits.iter().any(|&(f, v)| f == fence && v >= value) {
-                continue;
-            }
-            if met {
-                // The writer may still be running on the other lane: follow its point (met on the CPU,
-                // so this never holds the queue).
+            let (fence, value, now) = if label_points {
                 let (fence, value, now) = wait.hold_now();
-                if now >= value || sink.label_known(fence, value) {
-                    sink.queue_wait(fence, value, now);
-                    crate::record::xqueue::note_label_joined();
+                let (wait_addr, _) = label_addr_and_bytes(fence);
+                if met_in_writes(&writes, wait_addr, wait)
+                    || active_waits.iter().any(|&(f, v)| f == fence && v >= value)
+                {
+                    continue;
                 }
-                continue;
-            }
-            if !segment.is_empty() || has_ordered_writes(&writes) || !skin.is_empty() {
+                let known = sink.label_known(fence, value);
+                if known || wait.is_met() {
+                    // The writer may still be running on the other lane: follow its point (met on the CPU,
+                    // so this never holds the queue).
+                    if now >= value || known {
+                        sink.queue_wait(fence, value, now);
+                        crate::record::xqueue::note_label_joined();
+                    }
+                    continue;
+                }
+                (fence, value, now)
+            } else {
+                if wait.is_met() {
+                    continue;
+                }
+                let (fence, value, now) = wait.hold_now();
+                let (wait_addr, _) = label_addr_and_bytes(fence);
+                if met_in_writes(&writes, wait_addr, wait)
+                    || active_waits.iter().any(|&(f, v)| f == fence && v >= value)
+                {
+                    continue;
+                }
+                (fence, value, now)
+            };
+            let flushed = !segment.is_empty() || has_ordered_writes(&writes) || !skin.is_empty();
+            if flushed {
                 cuts += 1;
                 flush(sink, &mut segment, &mut writes, &mut skin, &mut active_waits, queued_wait, false);
             }
-            // Read now: an earlier segment just issued or another queue may have written it. With label
-            // points it is still told, to follow the writer's point as above.
-            if wait.is_met() || (sink.label_points() && sink.label_known(fence, value)) {
-                if sink.label_points() {
-                    let (fence, value, now) = wait.hold_now();
-                    sink.queue_wait(fence, value, now);
-                    crate::record::xqueue::note_label_joined();
+            // Only re-read after a flush (an earlier segment just issued or another queue may have
+            // written it while flushing).
+            let (fence, value, now) = if flushed {
+                if label_points {
+                    let known = sink.label_known(fence, value);
+                    if known || wait.is_met() {
+                        let (fence, value, now) = wait.hold_now();
+                        sink.queue_wait(fence, value, now);
+                        crate::record::xqueue::note_label_joined();
+                        continue;
+                    }
+                    wait.hold_now()
+                } else if wait.is_met() {
+                    continue;
+                } else {
+                    wait.hold_now()
                 }
-                continue;
-            }
-            let (fence, value, now) = wait.hold_now();
+            } else {
+                (fence, value, now)
+            };
             queued_wait = true;
             sink.queue_wait(fence, value, now);
             if let Some((_, existing)) = active_waits.iter_mut().find(|(f, _)| *f == fence) {
