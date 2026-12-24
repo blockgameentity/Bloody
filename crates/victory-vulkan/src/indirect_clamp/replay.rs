@@ -1,7 +1,6 @@
 //! One stream's replay of a clamp [`Plan`]: records the batches the plan puts in front of a command
 //! and points the commands they cover at the ring.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -12,7 +11,7 @@ use smallvec::SmallVec;
 use super::ahead::{Ahead, POST};
 use super::gpu::{self, ELIDED_PRE, Resources, pre_barrier};
 use super::log::{POST_SHARED, PRE_SHARED, SKIPPED};
-use super::{Batch, Kind, Plan, switches};
+use super::{Batch, Kind, Map, Plan, switches};
 use crate::command::{Barrier, CommandBuffer};
 use crate::stream::Command;
 use crate::stream_opt::{PendingBarriers, WorkStages};
@@ -25,7 +24,8 @@ pub struct Replay<'p> {
     plan: &'p Plan,
     bases: Vec<Option<u64>>,
     ring: vk::Buffer,
-    writers: Vec<u64>,
+    /// The last three compute pipelines bound, oldest first.
+    writers: SmallVec<[u64; 4]>,
     /// Whether the last title memory barrier made writes visible to a compute storage read.
     covered: bool,
     /// Cached `VICTORY_CLAMP_PRE` scoped toggle for this stream recording.
@@ -33,7 +33,7 @@ pub struct Replay<'p> {
     /// Cached device clamp resources for this stream recording (avoids locking `RES` per batch).
     cached_res: Option<(u64, Option<Arc<Resources>>)>,
     /// Per-stream buffer device address cache (buffers stay live for the recording).
-    addr_cache: HashMap<vk::Buffer, u64>,
+    addr_cache: Map<vk::Buffer, u64>,
     /// The work no recorded barrier ordered before a compute read yet
     /// (`VICTORY_CLAMP_PRE=scoped`, [`super::ahead`]) and the commands already noted into it.
     ahead: Ahead,
@@ -52,11 +52,11 @@ impl<'p> Replay<'p> {
             plan,
             bases: if plan.batches.is_empty() { Vec::new() } else { vec![None; plan.batches.len()] },
             ring: vk::Buffer::null(),
-            writers: Vec::new(),
+            writers: SmallVec::new(),
             covered: false,
             scope_enabled: super::scope::enabled(),
             cached_res: None,
-            addr_cache: HashMap::new(),
+            addr_cache: Map::default(),
             ahead: Ahead::new(),
             noted: 0,
             share: switches::share(),
@@ -193,8 +193,10 @@ impl<'p> Replay<'p> {
                 (None, Some(pre)) => commands.barrier(&[pre]),
                 (None, None) => {}
             }
+            // One bind stands for the batches of a pass: nothing else binds between them.
+            let mut bound = vk::Pipeline::null();
             for &(b, batch, at) in pass {
-                gpu::record(commands, res, batch, at.0, &self.writers, &mut self.addr_cache);
+                gpu::record(commands, res, batch, at.0, &self.writers, &mut self.addr_cache, &mut bound);
                 self.bases[b] = Some(at.0);
             }
             match &mut pending {
@@ -216,7 +218,10 @@ impl<'p> Replay<'p> {
         if !self.scope_enabled {
             return pre_barrier(super::barriers(), wrapped, dirty, self.covered);
         }
-        let mut records = Vec::new();
+        if let [(_, batch, _)] = pass {
+            return self.ahead.drain(batch.records.as_deref(), wrapped);
+        }
+        let mut records = SmallVec::<[_; 16]>::new();
         let known = pass.iter().all(|(_, b, _)| match &b.records {
             Some(r) => {
                 records.extend_from_slice(r);

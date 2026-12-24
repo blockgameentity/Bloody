@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use ash::vk::Handle as _;
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 
 use super::log::{Args, BATCHES, DISPATCHES, DRAW_BATCHES, GROUPS, Note, RECORDS, SAMPLES, TABLE_DISPATCHES, account};
 pub use super::log::{Namer, set_namer};
@@ -15,7 +16,7 @@ pub use super::replay::Replay;
 use super::shader::{PUSH_BYTES, SPIRV};
 use super::pipelines::{pipeline, push_layout, table_pipeline};
 use super::table::{self, Addresses, Rule, Targets};
-use super::{Batch, Kind, Limits};
+use super::{Batch, Kind, Limits, Map};
 use crate::command::{Barrier, CommandBuffer};
 use crate::device::Device;
 use crate::heap::Heap;
@@ -326,7 +327,8 @@ pub(super) fn record(
     batch: &Batch,
     base: u64,
     writers: &[u64],
-    addr_cache: &mut std::collections::HashMap<vk::Buffer, u64>,
+    addr_cache: &mut Map<vk::Buffer, u64>,
+    bound: &mut vk::Pipeline,
 ) {
     let device = commands.backend_device();
     let (limits, plain) = match batch.kind {
@@ -355,8 +357,8 @@ pub(super) fn record(
     }
     res.notes.lock()[slot] = Some(Note {
         kind: batch.kind,
-        writers: writers.to_vec(),
-        consumers: batch.consumers.clone(),
+        writers: SmallVec::from_slice(writers),
+        consumers: SmallVec::from_slice(&batch.consumers),
         seen,
         args: Args::new(batch.groups.iter().map(|g| (addr.of(g.src) + g.src_offset, g.records))),
     });
@@ -364,8 +366,11 @@ pub(super) fn record(
     let stats_addr = res.stats.address().unwrap_or(0) + slot as u64 * SLOT_BYTES;
     let raw = device.device();
     let cb = commands.raw();
-    // SAFETY: recording is open outside a pass; the pipeline and layout match.
-    unsafe { raw.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline) };
+    if *bound != pipeline {
+        *bound = pipeline;
+        // SAFETY: recording is open outside a pass; the pipeline and layout match.
+        unsafe { raw.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline) };
+    }
     let targets = Targets { ring: ring_addr, stats: stats_addr };
     let rule = Rule { limits: &limits, draw_total: res.draw_total };
     let made = table::dispatches(batch, targets, rule, res.table.is_some(), &mut addr, |push, groups| {

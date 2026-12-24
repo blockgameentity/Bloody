@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 
 use super::Kind;
 
@@ -117,9 +118,9 @@ impl std::fmt::Display for Args {
 pub(super) struct Note {
     pub(super) kind: Kind,
     /// The last compute pipelines bound before the batch (the likely writers of the records).
-    pub(super) writers: Vec<u64>,
+    pub(super) writers: SmallVec<[u64; 3]>,
     /// Graphics pipelines bound at the batch's draws (the consumers).
-    pub(super) consumers: Vec<u64>,
+    pub(super) consumers: SmallVec<[u64; 3]>,
     pub(super) seen: [u32; 4],
     /// `device address + records` of the first copies' sources: the args
     /// buffers the batch read, to match against the title's own buffers.

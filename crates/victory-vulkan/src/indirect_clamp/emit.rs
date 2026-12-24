@@ -1,9 +1,43 @@
 //! One run of indirect commands into a [`Batch`]: its copies and the redirects into them.
 
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
 use ash::vk;
+use smallvec::SmallVec;
 
 use super::{Batch, Group, Item, Kind, MERGE_GAP, Plan, Redirect};
 use crate::stream::Command;
+
+/// A map keyed by a command index or a buffer handle: [`Plan::batch_at`] is asked for every command
+/// of a stream, which SipHash is too dear for.
+pub(super) type Map<K, V> = HashMap<K, V, BuildHasherDefault<IdHasher>>;
+
+#[derive(Default)]
+pub(super) struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        // The table takes its bucket from the low bits and its tag from the high ones.
+        self.0.rotate_left(26)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&b| self.write_u64(u64::from(b)));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+}
 
 fn align16(v: u64) -> u64 {
     (v + 15) & !15
@@ -28,12 +62,19 @@ fn span(records: u32, words: u32) -> u64 {
 /// Turns one run into a batch: items of one buffer and record size with no
 /// count word merge into shared copies when their ranges touch and their
 /// records line up.
-pub(super) fn emit(plan: &mut Plan, kind: Kind, items: Vec<Item>, consumers: Vec<u64>) {
+pub(super) fn emit(plan: &mut Plan, kind: Kind, mut items: Vec<Item>, consumers: Vec<u64>) {
     let start = items.iter().map(|i| i.index).min().unwrap_or(0);
     let batch = plan.batches.len();
-    let mut groups: Vec<Group> = Vec::new();
+    let records = items.iter().map(|i| i.record).collect();
+    let mut groups: Vec<Group> = Vec::with_capacity(items.len());
     let mut bytes = 0u64;
-    let (counted, plain): (Vec<&Item>, Vec<&Item>) = items.iter().partition(|i| i.count.is_some());
+    // Counted items first, as they came; then the plain ones by buffer, record size and offset.
+    items.sort_by_key(|i| match i.count {
+        Some(_) => (false, 0, 0, 0),
+        None => (true, vk::Handle::as_raw(i.src), i.words, i.src_offset),
+    });
+    let counted = items.partition_point(|i| i.count.is_some());
+    let (counted, plain) = items.split_at(counted);
     for item in counted {
         let dst = bytes;
         bytes = align16(bytes + span(item.records, item.words));
@@ -50,9 +91,8 @@ pub(super) fn emit(plan: &mut Plan, kind: Kind, items: Vec<Item>, consumers: Vec
         });
         place(plan, batch, item, &groups[groups.len() - 1], 0);
     }
-    let mut plain = plain;
-    plain.sort_by_key(|i| (vk::Handle::as_raw(i.src), i.words, i.src_offset));
-    let mut members: Vec<(usize, &Item)> = Vec::new();
+    // The group of each plain item.
+    let mut member_of: SmallVec<[u32; 32]> = SmallVec::with_capacity(plain.len());
     let mut open: Option<usize> = None;
     for item in plain {
         let rec = u64::from(item.words) * 4;
@@ -68,7 +108,7 @@ pub(super) fn emit(plan: &mut Plan, kind: Kind, items: Vec<Item>, consumers: Vec
             {
                 let new_end = end.max(cur.src_offset + span(cur.records, cur.words));
                 groups[g].records = ((new_end - cur.src_offset) / rec) as u32;
-                members.push((g, item));
+                member_of.push(g as u32);
             }
             _ => {
                 groups.push(Group {
@@ -81,7 +121,7 @@ pub(super) fn emit(plan: &mut Plan, kind: Kind, items: Vec<Item>, consumers: Vec
                     count_dst: 0,
                 });
                 open = Some(groups.len() - 1);
-                members.push((groups.len() - 1, item));
+                member_of.push(groups.len() as u32 - 1);
             }
         }
     }
@@ -91,19 +131,12 @@ pub(super) fn emit(plan: &mut Plan, kind: Kind, items: Vec<Item>, consumers: Vec
         g.dst = bytes;
         bytes = align16(bytes + span(g.records, g.words));
     }
-    for (g, item) in members {
-        let rel = item.src_offset - groups[g].src_offset;
-        place(plan, batch, item, &groups[g], rel);
+    for (item, &g) in plain.iter().zip(&member_of) {
+        let g = &groups[g as usize];
+        place(plan, batch, item, g, item.src_offset - g.src_offset);
     }
     plan.at.entry(start).or_default().push(batch);
-    plan.batches.push(Batch {
-        start,
-        kind,
-        groups,
-        bytes,
-        consumers,
-        records: items.iter().map(|i| i.record).collect(),
-    });
+    plan.batches.push(Batch { start, kind, groups, bytes, consumers, records });
 }
 
 /// The indirect draw `command` as a run item: `(item, is a vertex draw)`.
@@ -136,3 +169,7 @@ pub(super) fn draw_item(index: usize, command: &Command) -> Option<(Item, bool)>
     };
     (1..=super::MAX_RECORDS).contains(&it.records).then_some((it, vertex))
 }
+
+#[cfg(test)]
+#[path = "tests_emit.rs"]
+mod tests;

@@ -87,7 +87,14 @@ fn run(modules: &Modules, batch: &Batch, rule: Rule<'_>, table: bool, mem: &mut 
             (false, Kind::Draw) => &modules.draw,
             (false, _) => &modules.group,
         };
-        assert_eq!(push.len() as u32, if table { TABLE_PUSH_BYTES } else { super::shader::PUSH_BYTES });
+        if table {
+            // The header and exactly the slots it names (the simulator panics on a read past them).
+            let used = u32::from_le_bytes(push[16..20].try_into().unwrap());
+            assert_eq!(push.len() as u32, 40 + 16 * used);
+            assert!(push.len() as u32 <= TABLE_PUSH_BYTES);
+        } else {
+            assert_eq!(push.len() as u32, super::shader::PUSH_BYTES);
+        }
         for gid in 0..n * 64 {
             module.run(push, mem, gid);
         }

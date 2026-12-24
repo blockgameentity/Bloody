@@ -253,11 +253,15 @@ pub(super) fn readable_gens_quiescent() -> Option<(u64, u64, u64, u64)> {
     Some((tiles, shadow_done, maps_g, holes_g))
 }
 
+/// The generations of one call: `None` until a span needs them (a refused one, such as a VRAM
+/// granule, never does), then what [`readable_gens_quiescent`] said.
+type Gens = Option<Option<(u64, u64, u64, u64)>>;
+
 #[inline]
 fn span_readable_with_gens(
     addr: u64,
     need: u64,
-    gens_before: &mut Option<(u64, u64, u64, u64)>,
+    gens_before: &mut Gens,
     host_ok: impl FnOnce(u64, u64) -> bool,
     gens_fn: impl Fn() -> Option<(u64, u64, u64, u64)>,
     readable_end_fn: impl FnOnce(u64) -> Option<u64>,
@@ -271,7 +275,9 @@ fn span_readable_with_gens(
     if !host_ok(addr, need) {
         return false;
     }
-    if let Some(g) = *gens_before
+    // Sampled before `readable_end_fn` below, which is what the cache entry is made from.
+    let before = *gens_before.get_or_insert_with(&gens_fn);
+    if let Some(g) = before
         && READABLE_CACHE.with(|c| c.borrow_mut().contains(g, addr, end_need))
     {
         return true;
@@ -279,12 +285,12 @@ fn span_readable_with_gens(
     let Some(end) = readable_end_fn(addr) else {
         return false;
     };
-    if let Some(g) = *gens_before {
+    if let Some(g) = before {
         let g_after = gens_fn();
         if g_after == Some(g) {
             READABLE_CACHE.with(|c| c.borrow_mut().insert(g, addr, end));
         } else {
-            *gens_before = g_after;
+            *gens_before = Some(g_after);
         }
     }
     end_need <= end
@@ -299,12 +305,12 @@ fn span_readable_with(
     gens_fn: impl Fn() -> Option<(u64, u64, u64, u64)>,
     readable_end_fn: impl FnOnce(u64) -> Option<u64>,
 ) -> bool {
-    let mut gens = gens_fn();
+    let mut gens = None;
     span_readable_with_gens(addr, need, &mut gens, host_ok, gens_fn, readable_end_fn)
 }
 
 #[inline]
-fn span_readable_cached(addr: u64, need: u64, gens: &mut Option<(u64, u64, u64, u64)>) -> bool {
+fn span_readable_cached(addr: u64, need: u64, gens: &mut Gens) -> bool {
     // A promoted (VRAM) granule is not read: the read would demote it (`devmem::host_may_read`).
     // Call `maps::readable_end` directly to avoid `Stage::Readable` timer overhead per indirect call.
     span_readable_with_gens(
@@ -323,11 +329,7 @@ fn read_args(kind: u32, address: u64, counter: Option<u64>) -> (Option<u32>, [u3
         0 | 1 => 8u64,
         _ => return (None, [0u32; 3], true),
     };
-    let mut gens = if address >= 0x10000 || counter.is_some_and(|c| c >= 0x10000) {
-        readable_gens_quiescent()
-    } else {
-        None
-    };
+    let mut gens = None;
     let count_word = counter.and_then(|c| {
         span_readable_cached(c, 4, &mut gens).then(|| {
             // SAFETY: checked `c..c+4` lies in readable memory.

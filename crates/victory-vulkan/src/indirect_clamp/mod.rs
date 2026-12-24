@@ -34,8 +34,6 @@
 //! * `table` is what a batch records between its barriers: one dispatch over a table of its
 //!   ranges (`table_shader`, `VICTORY_CLAMP_TABLE`, `=0` = one dispatch a range).
 
-use std::collections::HashMap;
-
 use ash::vk;
 
 use crate::stream::Command;
@@ -86,7 +84,7 @@ pub(crate) use table::keep_push;
 pub use scope::covers_clamp_read;
 pub(crate) use ahead::POST;
 pub(crate) use null_skip::Null;
-use emit::{draw_item, emit};
+use emit::{Map, draw_item, emit};
 
 /// Bytes of one mesh-task or dispatch argument record (three `u32`).
 pub const RECORD: u64 = 12;
@@ -290,8 +288,8 @@ pub struct Redirect {
 #[derive(Debug, Default)]
 pub struct Plan {
     pub batches: Vec<Batch>,
-    at: HashMap<usize, Vec<usize>>,
-    redirects: HashMap<usize, Redirect>,
+    at: Map<usize, Vec<usize>>,
+    redirects: Map<usize, Redirect>,
     /// Indirect commands left without a batch because their pipeline bind is null ([`null_skip`]).
     pub skipped_null: u32,
     /// Indirect dispatches that share a batch with one on the other side of a barrier or pass edge.

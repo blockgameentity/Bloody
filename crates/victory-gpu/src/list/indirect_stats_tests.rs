@@ -322,3 +322,22 @@ fn bench_indirect_note() {
         println!("indirect note, 1 in {every} read: {:.1} ns/call (span cache {})", ns[ns.len() / 2], gens.is_some());
     }
 }
+
+#[test]
+fn a_refused_span_samples_no_generations_and_an_accepted_one_samples_before_the_read() {
+    let order = std::cell::RefCell::new(Vec::new());
+    let gens = || {
+        order.borrow_mut().push("gens");
+        Some((2, 0, 0, 0))
+    };
+    let end = |a: u64| {
+        order.borrow_mut().push("end");
+        Some(a + 4096)
+    };
+    // A VRAM granule: `host_may_read` refuses, and nothing else is asked.
+    assert!(!span_readable_with(0x7000_0000, 12, |_, _| false, gens, end));
+    assert!(order.borrow().is_empty());
+    // Accepted: sampled, read, and sampled again to see that nothing moved in between.
+    assert!(span_readable_with(0x7100_0000, 12, |_, _| true, gens, end));
+    assert_eq!(*order.borrow(), ["gens", "end", "gens"]);
+}

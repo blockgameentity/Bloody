@@ -26,7 +26,7 @@ use crate::stream::Command;
 pub(crate) const SLOTS: usize = 13;
 /// Bytes before the first slot: two addresses and six words.
 const HEADER: usize = 40;
-/// The table form's push block: within the 256 bytes of NVIDIA, AMD and most Intel devices.
+/// The table form's whole push block (a dispatch pushes only the slots it uses): within the 256 bytes of NVIDIA, AMD and most Intel devices.
 pub(crate) const TABLE_PUSH_BYTES: u32 = (HEADER + SLOTS * 16) as u32;
 /// The most groups one dispatch may name (the guaranteed `maxComputeWorkGroupCount`).
 const MAX_GROUPS: u32 = 65_535;
@@ -140,7 +140,8 @@ fn tables<F: FnMut(vk::Buffer) -> u64>(
     let (mut used, mut groups, mut made) = (0usize, 0u32, 0u32);
     let mut flush = |push: &mut [u8], used: &mut usize, groups: &mut u32| {
         push[16..20].copy_from_slice(&(*used as u32).to_le_bytes());
-        emit(push, *groups);
+        // Only the slots in use: the shader reads no slot at or past `n`.
+        emit(&push[..HEADER + 16 * *used], *groups);
         (*used, *groups) = (0, 0);
         made += 1;
     };
