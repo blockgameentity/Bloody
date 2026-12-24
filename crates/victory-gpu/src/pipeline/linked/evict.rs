@@ -311,6 +311,7 @@ mod tests {
         assert_eq!(keep_from(Some("many")), 0);
         assert_eq!(keep_from(Some("2")), 8);
         assert_eq!(keep_from(Some(" 400 ")), 400);
+        assert_eq!(DEFAULT_KEEP_BINARY, 0, "GPL part eviction stays off by default (NVIDIA UAF)");
         assert_eq!(keep_from_with(None, true), DEFAULT_KEEP_BINARY);
         assert_eq!(keep_from_with(Some(""), true), DEFAULT_KEEP_BINARY);
         assert_eq!(keep_from_with(Some("0"), true), 0, "explicit 0 rolls back binary-store default");

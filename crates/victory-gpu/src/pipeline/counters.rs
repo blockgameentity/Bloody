@@ -163,37 +163,233 @@ fn json(s: &Seen) -> String {
     format!("{{{}}}", body.join(","))
 }
 
+const DEFAULT_ASYNC_INTERVAL_MS: u64 = 100;
+static LAST_LOGGED_KEYS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn async_publish_enabled_from(raw: Option<&str>) -> bool {
+    raw.map(str::trim) != Some("0")
+}
+
+#[inline]
+fn async_publish_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("VICTORY_PIPELINE_STATS_ASYNC").ok();
+        async_publish_enabled_from(raw.as_deref())
+    })
+}
+
+fn async_interval_from(raw: Option<&str>) -> std::time::Duration {
+    let ms = raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_ASYNC_INTERVAL_MS);
+    std::time::Duration::from_millis(ms)
+}
+
+fn async_interval() -> std::time::Duration {
+    static D: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *D.get_or_init(|| {
+        let raw = std::env::var("VICTORY_PIPELINE_STATS_INTERVAL_MS").ok();
+        async_interval_from(raw.as_deref())
+    })
+}
+
+fn write_stats_file_to(path: &std::path::Path, text: &str) {
+    // Written beside and renamed over, so a reader that arrives mid-write
+    // (or a SIGKILL during it) sees the previous complete file.
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
 fn write_stats_file(text: &str) {
-    if let Some(path) = std::env::var_os("VICTORY_PIPELINE_STATS") {
-        // Written beside and renamed over, so a reader that arrives mid-write
-        // (or a SIGKILL during it) sees the previous complete file.
-        let path = std::path::PathBuf::from(path);
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+    if let Some(path) = std::env::var_os("VICTORY_PIPELINE_STATS").filter(|p| !p.is_empty()) {
+        write_stats_file_to(std::path::Path::new(&path), text);
+    }
+}
+
+#[derive(Default)]
+struct WriterState {
+    dirty: bool,
+    epoch: u64,
+    written_epoch: u64,
+    writes: u64,
+    stop: bool,
+}
+
+struct StatsWriter {
+    state: Mutex<WriterState>,
+    wake: parking_lot::Condvar,
+    flushed: parking_lot::Condvar,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl StatsWriter {
+    fn start(
+        interval: std::time::Duration,
+        snapshot: impl Fn() -> Option<String> + Send + 'static,
+        sink: impl Fn(&str) + Send + 'static,
+    ) -> std::sync::Arc<Self> {
+        let writer = std::sync::Arc::new(Self {
+            state: Mutex::new(WriterState::default()),
+            wake: parking_lot::Condvar::new(),
+            flushed: parking_lot::Condvar::new(),
+            thread: Mutex::new(None),
+        });
+        let bg = std::sync::Arc::clone(&writer);
+        let handle = std::thread::Builder::new()
+            .name("pipeline-stats".into())
+            .spawn(move || {
+                loop {
+                    let target_epoch = {
+                        let mut st = bg.state.lock();
+                        while !st.dirty && !st.stop {
+                            bg.wake.wait(&mut st);
+                        }
+                        if !st.dirty && st.stop {
+                            break;
+                        }
+                        st.dirty = false;
+                        st.epoch
+                    };
+                    if let Some(text) = snapshot() {
+                        sink(&text);
+                        let mut st = bg.state.lock();
+                        st.written_epoch = st.written_epoch.max(target_epoch);
+                        st.writes += 1;
+                        bg.flushed.notify_all();
+                    } else {
+                        let mut st = bg.state.lock();
+                        st.written_epoch = st.written_epoch.max(target_epoch);
+                        bg.flushed.notify_all();
+                    }
+                    if !interval.is_zero() {
+                        let deadline = std::time::Instant::now() + interval;
+                        let mut st = bg.state.lock();
+                        while !st.stop {
+                            let Some(rem) =
+                                deadline.checked_duration_since(std::time::Instant::now())
+                            else {
+                                break;
+                            };
+                            if bg.wake.wait_for(&mut st, rem).timed_out() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+        *writer.thread.lock() = handle;
+        writer
+    }
+
+    #[inline]
+    fn notify(&self) {
+        let mut st = self.state.lock();
+        st.dirty = true;
+        st.epoch = st.epoch.wrapping_add(1);
+        self.wake.notify_one();
+    }
+
+    #[cfg(test)]
+    fn flush(&self) {
+        let mut st = self.state.lock();
+        let target = st.epoch;
+        while st.written_epoch < target && !st.stop {
+            self.flushed.wait(&mut st);
         }
     }
+
+    #[cfg(test)]
+    fn writes(&self) -> u64 {
+        self.state.lock().writes
+    }
+
+    #[cfg(test)]
+    fn shutdown(&self) {
+        {
+            let mut st = self.state.lock();
+            st.stop = true;
+            self.wake.notify_all();
+        }
+        if let Some(handle) = self.thread.lock().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn global_writer() -> Option<&'static std::sync::Arc<StatsWriter>> {
+    static WRITER: std::sync::OnceLock<Option<std::sync::Arc<StatsWriter>>> =
+        std::sync::OnceLock::new();
+    WRITER
+        .get_or_init(|| {
+            let path = std::env::var_os("VICTORY_PIPELINE_STATS").filter(|p| !p.is_empty())?;
+            let path = std::path::PathBuf::from(path);
+            Some(StatsWriter::start(
+                async_interval(),
+                || {
+                    let guard = SEEN.lock();
+                    guard.as_ref().map(json)
+                },
+                move |text| write_stats_file_to(&path, text),
+            ))
+        })
+        .as_ref()
 }
 
 /// Writes the totals where `VICTORY_PIPELINE_STATS` says, and to the log at
 /// each power of two keys. Called after the miss's pipeline is made, so
 /// `made` and `refused` are current.
+///
+/// File I/O runs on a coalescing background writer thread by default so queue
+/// release (`xqueue-release`) and pipeline workers never block on `fs::write`
+/// / `fs::rename` (`VICTORY_PIPELINE_STATS_ASYNC=0` reverts to synchronous
+/// writes, still performed after releasing `SEEN`).
 pub(super) fn publish() {
-    let guard = SEEN.lock();
-    let Some(s) = guard.as_ref() else { return };
-    let text = json(s);
-    if s.keys.is_power_of_two() {
-        tracing::info!(keys = s.keys, counters = %text, "pipeline key counters");
+    let async_on = async_publish_enabled();
+    let (pow2, sync_text) = {
+        let guard = SEEN.lock();
+        let Some(s) = guard.as_ref() else { return };
+        let is_new_pow2 = s.keys.is_power_of_two()
+            && LAST_LOGGED_KEYS.swap(s.keys, Ordering::AcqRel) != s.keys;
+        if is_new_pow2 {
+            let text = json(s);
+            let sync = (!async_on).then(|| text.clone());
+            (Some((s.keys, text)), sync)
+        } else if !async_on {
+            (None, Some(json(s)))
+        } else {
+            (None, None)
+        }
+    };
+    if let Some((keys, text)) = pow2 {
+        tracing::info!(keys, counters = %text, "pipeline key counters");
     }
-    write_stats_file(&text);
+    if let Some(text) = sync_text {
+        write_stats_file(&text);
+    } else if let Some(writer) = global_writer() {
+        writer.notify();
+    }
 }
 
 /// Refreshes `VICTORY_PIPELINE_STATS` with current live queue depths (e.g. as
 /// compute lanes drain) without re-logging the power-of-two graphics line.
 pub(super) fn publish_queues() {
-    let guard = SEEN.lock();
-    let Some(s) = guard.as_ref() else { return };
-    write_stats_file(&json(s));
+    if async_publish_enabled() {
+        if let Some(writer) = global_writer() {
+            writer.notify();
+        }
+        return;
+    }
+    let text = {
+        let guard = SEEN.lock();
+        let Some(s) = guard.as_ref() else { return };
+        json(s)
+    };
+    write_stats_file(&text);
 }
 
 #[cfg(test)]
@@ -208,6 +404,66 @@ mod tests {
         assert!(text.contains("\"keys\":0,"));
         assert!(text.contains("\"queue_giant_compute\":"));
         assert!(!text.contains('['));
+    }
+
+    #[test]
+    fn async_writer_switches_default_on_and_zero_reverts() {
+        assert!(async_publish_enabled_from(None));
+        assert!(async_publish_enabled_from(Some("")));
+        assert!(async_publish_enabled_from(Some("1")));
+        assert!(!async_publish_enabled_from(Some("0")));
+        assert!(!async_publish_enabled_from(Some(" 0 ")));
+        assert_eq!(async_interval_from(None), std::time::Duration::from_millis(DEFAULT_ASYNC_INTERVAL_MS));
+        assert_eq!(async_interval_from(Some("0")), std::time::Duration::ZERO);
+        assert_eq!(async_interval_from(Some("25")), std::time::Duration::from_millis(25));
+    }
+
+    #[test]
+    fn async_stats_writer_is_non_blocking_coalesces_and_writes_atomically() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pipeline-stats.json");
+        let seq = std::sync::Arc::new(AtomicU64::new(0));
+        let sink_path = path.clone();
+        let sink_delay = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let bg_delay = std::sync::Arc::clone(&sink_delay);
+        let bg_seq = std::sync::Arc::clone(&seq);
+
+        let writer = StatsWriter::start(
+            std::time::Duration::from_millis(20),
+            move || Some(format!("{{\"keys\":{}}}", bg_seq.load(Ordering::Acquire))),
+            move |text| {
+                if bg_delay.swap(false, Ordering::AcqRel) {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
+                write_stats_file_to(&sink_path, text);
+            },
+        );
+
+        let began = std::time::Instant::now();
+        for i in 1..=50u64 {
+            seq.store(i, Ordering::Release);
+            writer.notify();
+        }
+        assert!(
+            began.elapsed() < std::time::Duration::from_millis(30),
+            "notify() must never block on slow disk sink: {:?}",
+            began.elapsed()
+        );
+        writer.flush();
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("stats file written"),
+            "{\"keys\":50}"
+        );
+        assert!(
+            writer.writes() < 50,
+            "burst of 50 updates should coalesce (writes={})",
+            writer.writes()
+        );
+        assert!(
+            !path.with_extension("tmp").exists(),
+            "atomic rename must leave no stray tmp file"
+        );
+        writer.shutdown();
     }
 }
 

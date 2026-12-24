@@ -324,6 +324,9 @@ fn containers(
             });
         }
     });
+    drop(sources);
+    crate::host_os::release_mapped_pages(&map);
+    drop(map);
     for (key, bytes) in more.into_inner() {
         found.entry(key).or_insert(ContainerBytes::Owned(bytes));
     }
@@ -515,7 +518,7 @@ fn run(archive: &std::path::Path) {
                             MISS_STOPPED.store(1, Relaxed);
                         }
                         if hit {
-                            victory_core::arena::trim_thread_soon();
+                            victory_core::arena::trim_soon();
                         }
                     }
                     DONE.fetch_add(1, Relaxed);

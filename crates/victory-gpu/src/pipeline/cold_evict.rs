@@ -40,6 +40,22 @@ pub(super) const DEFAULT_STEADY_AFTER_MS: u64 = 40_000;
 /// Never-bound primed/prelinked pipelines keep an aggressive cap in steady state.
 const NEVER_BOUND_MAX_FRAMES: u64 = 150;
 const NEVER_BOUND_MAX_MS: u64 = 10_000;
+/// Default host PSS threshold (MiB) above which cold eviction tightens its idle
+/// thresholds to shed cold compute/whole/linked pipelines before exceeding the
+/// 13.5 GiB Series X budget (`VICTORY_PIPELINE_COLD_EVICT_PRESSURE_PSS_MIB`; `0` disables).
+pub(super) const DEFAULT_PRESSURE_PSS_MIB: u64 = 10_240;
+/// Tighter frame threshold while host PSS >= pressure threshold
+/// (`VICTORY_PIPELINE_COLD_EVICT_PRESSURE_FRAMES`).
+pub(super) const DEFAULT_PRESSURE_FRAMES: u64 = 300;
+/// Tighter wall-clock idle duration (ms) while host PSS >= pressure threshold
+/// (`VICTORY_PIPELINE_COLD_EVICT_PRESSURE_IDLE_MS`).
+pub(super) const DEFAULT_PRESSURE_IDLE_MS: u64 = 15_000;
+/// Tighter never-bound thresholds once in-world and under PSS pressure.
+const PRESSURE_NEVER_BOUND_FRAMES: u64 = 60;
+const PRESSURE_NEVER_BOUND_MS: u64 = 5_000;
+/// Margin (MiB) for cheap `VmRSS` fast-path before reading `/proc/self/smaps_rollup`.
+const RSS_MARGIN_MIB: u64 = 64;
+const PSS_CHECK_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(500);
 /// Minimum frame gap between global eviction sweeps.
 const SWEEP_EVERY_FRAMES: u64 = 30;
 /// After this many cold-evict reloads on the same slot, pin it for the run so
@@ -53,6 +69,9 @@ static PARTS_EVICTED: AtomicU64 = AtomicU64::new(0);
 static RELOADED: AtomicU64 = AtomicU64::new(0);
 static PINNED: AtomicU64 = AtomicU64::new(0);
 static DESTROYED: AtomicU64 = AtomicU64::new(0);
+static PRESSURE_SWEEPS: AtomicU64 = AtomicU64::new(0);
+static TRIMS: AtomicU64 = AtomicU64::new(0);
+static TRIM_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 static NEXT_SWEEP_FRAME: AtomicU64 = AtomicU64::new(0);
 static WORLD_ENTERED_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -60,7 +79,10 @@ static WORLD_ENTERED_MS: AtomicU64 = AtomicU64::new(0);
 
 fn world_entered(now_frame: u64, now_ms: u64, in_world: bool) -> (u64, u64) {
     if !in_world {
-        return (0, 0);
+        return (
+            WORLD_ENTERED_FRAME.load(Relaxed),
+            WORLD_ENTERED_MS.load(Relaxed),
+        );
     }
     let wf = match WORLD_ENTERED_FRAME.compare_exchange(
         0,
@@ -96,6 +118,8 @@ fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("pipeline.cold_reloaded".to_owned(), RELOADED.load(Relaxed)));
     out.push(("pipeline.cold_evict_pinned".to_owned(), PINNED.load(Relaxed)));
     out.push(("pipeline.cold_destroyed".to_owned(), DESTROYED.load(Relaxed)));
+    out.push(("pipeline.cold_evict_pressure_sweeps".to_owned(), PRESSURE_SWEEPS.load(Relaxed)));
+    out.push(("pipeline.cold_evict_trims".to_owned(), TRIMS.load(Relaxed)));
 }
 
 #[inline]
@@ -152,6 +176,79 @@ fn steady_after_ms() -> u64 {
     })
 }
 
+/// `VICTORY_PIPELINE_COLD_EVICT_PRESSURE_PSS_MIB` (default `10_240`, `0` disables).
+fn pressure_pss_mib() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        let raw = std::env::var("VICTORY_PIPELINE_COLD_EVICT_PRESSURE_PSS_MIB").ok();
+        env_u64_from(raw.as_deref(), DEFAULT_PRESSURE_PSS_MIB)
+    })
+}
+
+/// `VICTORY_PIPELINE_COLD_EVICT_PRESSURE_FRAMES` (default `300`).
+fn pressure_frames() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        let raw = std::env::var("VICTORY_PIPELINE_COLD_EVICT_PRESSURE_FRAMES").ok();
+        env_u64_from(raw.as_deref(), DEFAULT_PRESSURE_FRAMES).max(1)
+    })
+}
+
+/// `VICTORY_PIPELINE_COLD_EVICT_PRESSURE_IDLE_MS` (default `15_000`).
+fn pressure_idle_ms() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        let raw = std::env::var("VICTORY_PIPELINE_COLD_EVICT_PRESSURE_IDLE_MS").ok();
+        env_u64_from(raw.as_deref(), DEFAULT_PRESSURE_IDLE_MS).max(1)
+    })
+}
+
+/// `VICTORY_PIPELINE_COLD_EVICT_TRIM` (default on; `=0` disables coalesced `arena::trim_soon()`
+/// after retired pipelines are destroyed).
+fn trim_on_drop_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_PIPELINE_COLD_EVICT_TRIM")
+            .map_or(true, |v| v.trim() != "0")
+    })
+}
+
+#[inline]
+fn pss_under_pressure_with(
+    threshold_mib: u64,
+    rss: impl Fn() -> Option<u64>,
+    pss: impl Fn() -> Option<u64>,
+) -> bool {
+    if threshold_mib == 0 {
+        return false;
+    }
+    // `Pss <= VmRSS` (with margin for SMP per-task rss_stat drift).
+    if rss().is_some_and(|r| r.saturating_add(RSS_MARGIN_MIB) < threshold_mib) {
+        return false;
+    }
+    pss().is_some_and(|p| p >= threshold_mib)
+}
+
+fn under_pss_pressure(threshold_mib: u64) -> bool {
+    if threshold_mib == 0 {
+        return false;
+    }
+    static CACHE: parking_lot::Mutex<Option<(Instant, bool)>> = parking_lot::Mutex::new(None);
+    let mut guard = CACHE.lock();
+    if let Some((at, pressure)) = *guard
+        && at.elapsed() < PSS_CHECK_COOLDOWN
+    {
+        return pressure;
+    }
+    let pressure = pss_under_pressure_with(
+        threshold_mib,
+        || crate::host_os::own_resident_mib().map(|(rss, _)| rss),
+        crate::host_os::own_pss_mib,
+    );
+    *guard = Some((Instant::now(), pressure));
+    pressure
+}
+
 /// Monotonic milliseconds since first call, plus 1 (0 means "never stamped").
 #[inline]
 pub(super) fn now_ms() -> u64 {
@@ -185,9 +282,11 @@ pub(super) struct Policy {
     pub(super) never_bound_ms: u64,
     pub(super) world_entered_frame: u64,
     pub(super) world_entered_ms: u64,
+    pub(super) under_pressure: bool,
 }
 
 impl Policy {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build(
         now_frame: u64,
         max_idle_frames: u64,
@@ -198,28 +297,77 @@ impl Policy {
         world_entered_frame: u64,
         world_entered_ms: u64,
     ) -> Self {
-        let steady = in_world || now_ms > steady_after_ms;
+        Self::build_with_pressure(
+            now_frame,
+            max_idle_frames,
+            now_ms,
+            in_world,
+            steady_after_ms,
+            steady_idle_ms,
+            world_entered_frame,
+            world_entered_ms,
+            false,
+            DEFAULT_PRESSURE_FRAMES,
+            DEFAULT_PRESSURE_IDLE_MS,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_with_pressure(
+        now_frame: u64,
+        max_idle_frames: u64,
+        now_ms: u64,
+        in_world: bool,
+        steady_after_ms: u64,
+        steady_idle_ms: u64,
+        world_entered_frame: u64,
+        world_entered_ms: u64,
+        under_pressure: bool,
+        pressure_frames: u64,
+        pressure_idle_ms: u64,
+    ) -> Self {
+        // Latch world entry once seen so a transient dip below 200 draws/frame
+        // (cutscene/pause/loading hiccup) does not suspend never-bound eviction.
+        let has_entered_world = in_world || world_entered_frame != 0;
+        let steady = has_entered_world || now_ms > steady_after_ms;
+        // When host PSS reaches the pressure threshold in steady state, tighten
+        // thresholds to shed cold compute/whole/linked pipelines before hitting
+        // the 13.5 GiB Series X budget (reloads stay protected by exponential
+        // backoff and pinning at `MAX_RELOADS_BEFORE_PIN`).
+        let (eff_max_frames, eff_min_ms, eff_never_frames, eff_never_ms) = if under_pressure && steady {
+            (
+                max_idle_frames.min(pressure_frames),
+                steady_idle_ms.min(pressure_idle_ms),
+                max_idle_frames.min(PRESSURE_NEVER_BOUND_FRAMES),
+                steady_idle_ms.min(PRESSURE_NEVER_BOUND_MS),
+            )
+        } else {
+            (
+                max_idle_frames,
+                if steady { steady_idle_ms } else { MIN_IDLE_MS },
+                max_idle_frames.min(NEVER_BOUND_MAX_FRAMES),
+                steady_idle_ms.min(NEVER_BOUND_MAX_MS),
+            )
+        };
         // Primed never-bound pipelines must NEVER be evicted before the title enters
         // the world (slow boots > 40 s otherwise evict all ~700 primed compute
         // pipelines right before gameplay starts), and once in-world their idle clock
         // starts at world entry rather than boot prime time.
-        let (never_bound_frames, never_bound_ms) = if in_world {
-            (
-                max_idle_frames.min(NEVER_BOUND_MAX_FRAMES),
-                steady_idle_ms.min(NEVER_BOUND_MAX_MS),
-            )
+        let (never_bound_frames, never_bound_ms) = if has_entered_world {
+            (eff_never_frames, eff_never_ms)
         } else {
             (0, MIN_IDLE_MS)
         };
         Self {
             now_frame,
-            max_idle_frames,
+            max_idle_frames: eff_max_frames,
             now_ms,
-            min_idle_ms: if steady { steady_idle_ms } else { MIN_IDLE_MS },
+            min_idle_ms: eff_min_ms,
             never_bound_frames,
             never_bound_ms,
             world_entered_frame,
             world_entered_ms,
+            under_pressure: under_pressure && steady,
         }
     }
 
@@ -320,17 +468,24 @@ pub(super) fn note_slot_reloaded(reload_count: &std::sync::atomic::AtomicU8) -> 
 /// Deferred destructor wrapper sent to [`crate::remap::retire`].
 /// Dropping the last `Arc<Pipeline>` here calls `vkDestroyPipeline` only after
 /// the graphics queue is past `MARGIN` submissions and async compute drained.
-struct RetiredPipeline(#[allow(dead_code)] Arc<Pipeline>);
+struct RetiredPipeline(Option<Arc<Pipeline>>);
 
 impl Drop for RetiredPipeline {
     fn drop(&mut self) {
-        DESTROYED.fetch_add(1, Relaxed);
+        let last_owner = self.0.as_ref().is_some_and(|p| Arc::strong_count(p) == 1);
+        let had_pipeline = self.0.take().is_some();
+        if had_pipeline {
+            DESTROYED.fetch_add(1, Relaxed);
+        }
+        if last_owner {
+            TRIM_DIRTY.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
 /// Retires an evicted `Pipeline` through the timeline-safe deferred destroy queue.
 pub(super) fn retire_pipeline(pipeline: Arc<Pipeline>) {
-    crate::remap::retire(Box::new(RetiredPipeline(pipeline)));
+    crate::remap::retire(Box::new(RetiredPipeline(Some(pipeline))));
 }
 
 /// Whether the live device has the binary pipeline store active (cached once true/false).
@@ -377,10 +532,15 @@ fn sweep_cold(now_frame: u64, observed_next: u64, max_idle: u64) {
     {
         return;
     }
+    if trim_on_drop_enabled() && TRIM_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        TRIMS.fetch_add(1, Relaxed);
+        victory_core::arena::trim_soon();
+    }
     let ms = now_ms();
     let in_world = super::bg_world::world_now();
     let (wf, wm) = world_entered(now_frame, ms, in_world);
-    let policy = Policy::build(
+    let under_pressure = under_pss_pressure(pressure_pss_mib());
+    let policy = Policy::build_with_pressure(
         now_frame,
         max_idle,
         ms,
@@ -389,7 +549,13 @@ fn sweep_cold(now_frame: u64, observed_next: u64, max_idle: u64) {
         steady_idle_ms(),
         wf,
         wm,
+        under_pressure,
+        pressure_frames(),
+        pressure_idle_ms(),
     );
+    if policy.under_pressure {
+        PRESSURE_SWEEPS.fetch_add(1, Relaxed);
+    }
     let compute = super::compute::evict_cold(policy);
     let graphics = super::vulkan::evict_cold(policy);
     if compute > 0 || graphics > 0 {
@@ -397,15 +563,18 @@ fn sweep_cold(now_frame: u64, observed_next: u64, max_idle: u64) {
             frame = now_frame,
             compute,
             graphics,
-            max_idle,
+            max_idle = policy.max_idle_frames,
             min_idle_ms = policy.min_idle_ms,
             never_bound_frames = policy.never_bound_frames,
             never_bound_ms = policy.never_bound_ms,
+            under_pressure = policy.under_pressure,
             total_compute = EVICTED_COMPUTE.load(Relaxed),
             total_graphics = EVICTED_GRAPHICS.load(Relaxed),
             total_never_bound = EVICTED_NEVER_BOUND.load(Relaxed),
             reloaded = RELOADED.load(Relaxed),
             pinned = PINNED.load(Relaxed),
+            pressure_sweeps = PRESSURE_SWEEPS.load(Relaxed),
+            trims = TRIMS.load(Relaxed),
             "cold-evicted binary-store-backed pipelines to deferred retire queue"
         );
     }
@@ -466,6 +635,72 @@ mod tests {
     }
 
     #[test]
+    fn pressure_tier_tightens_steady_thresholds_and_latches_world_entry() {
+        // Under PSS pressure before world entry: never-bound primed pipelines stay protected.
+        let boot_pressure = Policy::build_with_pressure(
+            13_000, 600, 50_000, false, 40_000, 30_000, 0, 0, true, 300, 15_000,
+        );
+        assert!(boot_pressure.under_pressure);
+        assert_eq!(boot_pressure.never_bound_frames, 0);
+        assert!(!boot_pressure.is_cold_for(100, 5_000, false));
+        assert!(boot_pressure.is_cold_for(12_700, 35_000, true));
+        assert!(!boot_pressure.is_cold_for(12_701, 35_000, true));
+
+        // Transient dip in `in_world` after world entry keeps never-bound eviction active.
+        let dipped = Policy::build_with_pressure(
+            2000, 600, 100_000, false, 40_000, 30_000, 1500, 60_000, true, 300, 15_000,
+        );
+        assert!(dipped.under_pressure);
+        assert_eq!(dipped.max_idle_frames, 300);
+        assert_eq!(dipped.min_idle_ms, 15_000);
+        assert_eq!(dipped.never_bound_frames, PRESSURE_NEVER_BOUND_FRAMES);
+        assert_eq!(dipped.never_bound_ms, PRESSURE_NEVER_BOUND_MS);
+        // Idle 300f / 15s: evicted under pressure (would stay live under base 600f/30s).
+        assert!(dipped.is_cold_for(1700, 85_000, true));
+        // Idle 60f / 5s never-bound: evicted under pressure.
+        assert!(dipped.is_cold_for(1940, 95_000, false));
+        assert!(!dipped.is_cold_for(1941, 95_000, false));
+
+        // Backoff still protects reloaded pipelines under pressure, and pin still pins.
+        assert!(!dipped.is_cold_with_backoff(1700, 85_000, true, 1));
+        assert!(dipped.is_cold_with_backoff(1400, 70_000, true, 1));
+        assert!(!dipped.is_cold_with_backoff(0, 0, true, MAX_RELOADS_BEFORE_PIN));
+
+        // Explicitly disabled (max_idle_frames == 0) remains disabled even under pressure.
+        let disabled = Policy::build_with_pressure(
+            2000, 0, 100_000, true, 40_000, 30_000, 1500, 60_000, true, 300, 15_000,
+        );
+        assert!(!disabled.is_cold_for(0, 0, true));
+        assert!(!disabled.is_cold_for(0, 0, false));
+    }
+
+    #[test]
+    fn pressure_pss_gate_uses_rss_fast_path_and_zero_disables() {
+        use std::cell::Cell;
+        assert!(!pss_under_pressure_with(0, || Some(20_000), || Some(20_000)));
+        let pss_calls = Cell::new(0usize);
+        assert!(!pss_under_pressure_with(
+            DEFAULT_PRESSURE_PSS_MIB,
+            || Some(7_000),
+            || {
+                pss_calls.set(pss_calls.get() + 1);
+                Some(20_000)
+            }
+        ));
+        assert_eq!(pss_calls.get(), 0, "VmRSS well below threshold skips smaps_rollup");
+        assert!(pss_under_pressure_with(
+            DEFAULT_PRESSURE_PSS_MIB,
+            || Some(12_000),
+            || {
+                pss_calls.set(pss_calls.get() + 1);
+                Some(12_160)
+            }
+        ));
+        assert_eq!(pss_calls.get(), 1);
+        assert!(!pss_under_pressure_with(DEFAULT_PRESSURE_PSS_MIB, || Some(12_000), || Some(9_000)));
+    }
+
+    #[test]
     fn reload_backoff_doubles_thresholds_and_pins_after_max_reloads() {
         let policy = Policy::build(5000, 600, 300_000, true, 40_000, 30_000, 1000, 40_000);
         // reload_count = 0 -> 600f / 30s
@@ -508,5 +743,7 @@ mod tests {
         assert!(names.contains(&"pipeline.parts_evicted"));
         assert!(names.contains(&"pipeline.cold_reloaded"));
         assert!(names.contains(&"pipeline.cold_evict_pinned"));
+        assert!(names.contains(&"pipeline.cold_evict_pressure_sweeps"));
+        assert!(names.contains(&"pipeline.cold_evict_trims"));
     }
 }
