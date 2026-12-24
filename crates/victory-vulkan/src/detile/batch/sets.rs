@@ -56,7 +56,8 @@ impl BatchProgress {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Alloc, Gens, SETS_PER_POOL};
+    use super::super::SETS_PER_POOL;
+    use crate::detile::gens::{Alloc, Gens};
     use super::*;
     use ash::vk::Handle;
 
