@@ -338,13 +338,15 @@ pub fn vertex_input(
         .input_assembly_state(&assembly)
         .dynamic_state(&dynamic_state);
     info.p_next = std::ptr::from_mut(&mut kind).cast();
-    create(
+    let p = create(
         device,
         vk::PipelineLayout::null(),
         info,
         cache,
         Kind::VertexInput,
-    )
+    )?;
+    crate::indirect_clamp::writes::register_none(ash::vk::Handle::as_raw(p.handle()));
+    Ok(p)
 }
 
 /// The pre-rasterization shaders: `stages` are the vertex shader and, for a
@@ -409,6 +411,10 @@ pub fn pre_raster(
     if has_mesh {
         crate::pipeline::register_mesh_pipeline(pipeline.handle());
     }
+    crate::indirect_clamp::writes::register_many(
+        ash::vk::Handle::as_raw(pipeline.handle()),
+        stages.iter().map(|s| s.module.code()),
+    );
     Ok(pipeline)
 }
 
@@ -445,7 +451,12 @@ pub fn fragment_shader(
         .layout(layout.handle())
         .render_pass(vk::RenderPass::null());
     info.p_next = std::ptr::from_mut(&mut rendering).cast();
-    create(device, layout.handle(), info, cache, Kind::Fragment)
+    let pipeline = create(device, layout.handle(), info, cache, Kind::Fragment)?;
+    crate::indirect_clamp::writes::register(
+        ash::vk::Handle::as_raw(pipeline.handle()),
+        stage.module.code(),
+    );
+    Ok(pipeline)
 }
 
 /// The fragment-output interface: the attachment formats of the pass.
@@ -485,13 +496,15 @@ pub fn fragment_output(
         .dynamic_state(&dynamic_state)
         .render_pass(vk::RenderPass::null());
     info.p_next = std::ptr::from_mut(&mut rendering).cast();
-    create(
+    let pipeline = create(
         device,
         vk::PipelineLayout::null(),
         info,
         cache,
         Kind::Output,
-    )
+    )?;
+    crate::indirect_clamp::writes::register_none(ash::vk::Handle::as_raw(pipeline.handle()));
+    Ok(pipeline)
 }
 
 /// The pipeline that is these four parts linked, in any order. Fast-linked
@@ -533,6 +546,12 @@ pub fn link(
     if has_mesh {
         crate::pipeline::register_mesh_pipeline(pipeline.handle());
     }
+    let raw_handles: smallvec::SmallVec<[u64; 4]> =
+        raw.iter().map(|&h| ash::vk::Handle::as_raw(h)).collect();
+    crate::indirect_clamp::writes::register_merged(
+        ash::vk::Handle::as_raw(pipeline.handle()),
+        &raw_handles,
+    );
     Ok(pipeline)
 }
 

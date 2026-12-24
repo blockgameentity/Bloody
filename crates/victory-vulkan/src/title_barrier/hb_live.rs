@@ -193,7 +193,7 @@ pub fn record_lists(lists: &[&[Command]], rules: Rules, lap: usize) -> Live {
         .map(|list| {
             let steps = tail.as_mut().and_then(Tail::list);
             if let Some(tail) = &mut tail {
-                list.iter().for_each(|c| tail.note(c));
+                list.iter().for_each(|c| tail.note_with(c, rules.null));
             }
             steps
         })
@@ -237,7 +237,9 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize, steps: Option<&[Ste
         r.ledger.enter(steps);
         clamp.enter(steps);
     }
-    let later = (rules.later && rules.ledger).then(|| Later::plan(commands, &mut r.ledger.lowering, on, starts)).flatten();
+    let later = (rules.later && rules.ledger)
+        .then(|| Later::plan_with(commands, &mut r.ledger.lowering, on, starts, rules.null))
+        .flatten();
     let elide = later.is_none().then(|| crate::frame_graph::elide::plan_with_clamp(commands, on, starts));
     let (mut dirty, mut domains, mut null) = (WorkStages::ALL, narrow::DomainState::default(), Null::default());
     let (mut last_begin, mut reopen): (Option<&Command>, Option<&Command>) = (None, None);

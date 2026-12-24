@@ -133,3 +133,31 @@ fn batches_at_one_command_share_their_barriers() {
         }
     }
 }
+
+#[test]
+fn a_read_only_graphics_draw_needs_no_clamp_pre_drain() {
+    let draw = Command::Draw { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 };
+    let bind_gfx = |p: u64| Command::BindPipeline {
+        point: vk::PipelineBindPoint::GRAPHICS,
+        pipeline: vk::Pipeline::from_raw(p),
+        layout: vk::PipelineLayout::from_raw(1),
+    };
+    let mut a = Ahead::with(true, true);
+    a.drain(None, false);
+    // Pipeline 10 is read-only; pipeline 20 may write.
+    a.work_with(&bind_gfx(10), &|p| p != 10);
+    a.work_with(&draw, &|p| p != 10);
+    assert!(a.drain(Some(&[record(0x100)]), false).is_none());
+
+    a.work_with(&bind_gfx(20), &|p| p != 10);
+    a.work_with(&draw, &|p| p != 10);
+    let pre = a.drain(Some(&[record(0x100)]), false).expect("writing draw must drain");
+    assert!(matches!(pre, Barrier::MemoryScoped { src_stage, .. } if src_stage.contains(S::ALL_GRAPHICS)));
+
+    // Unbound (0) graphics pipeline stays conservative.
+    let mut b = Ahead::with(true, true);
+    b.drain(None, false);
+    b.work(&draw);
+    assert!(b.drain(Some(&[record(0x100)]), false).is_some());
+}
+

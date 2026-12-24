@@ -62,8 +62,8 @@ pub fn scan(words: &[u32]) -> Writes {
             25 if count >= 4 && words[i + 3] == 5 => {
                 texel_buffers = true;
             }
-            // OpCapability UntypedPointersKHR (4473).
-            17 if count >= 2 && words[i + 1] == 4473 => return all,
+            // OpCapability TransformFeedback (53) or UntypedPointersKHR (4473): unclassified writes.
+            17 if count >= 2 && matches!(words[i + 1], 53 | 4473) => return all,
             _ => {}
         }
         i += count;
@@ -107,9 +107,61 @@ pub fn scan(words: &[u32]) -> Writes {
 
 static BOOK: RwLock<Option<HashMap<u64, Writes>>> = RwLock::new(None);
 
-/// Records what compute pipeline `handle` (raw `VkPipeline`) may write.
+/// Records what compute or single-stage pipeline `handle` (raw `VkPipeline`) may write.
 pub fn register(handle: u64, words: &[u32]) {
+    if handle == 0 {
+        return;
+    }
     BOOK.write().get_or_insert_with(HashMap::new).insert(handle, scan(words));
+}
+
+/// Records that `handle` (e.g. a vertex-input or fragment-output library with no shaders)
+/// writes no buffer memory.
+pub fn register_none(handle: u64) {
+    if handle == 0 {
+        return;
+    }
+    BOOK.write().get_or_insert_with(HashMap::new).insert(handle, Writes::default());
+}
+
+/// Records the union of what all shader modules of graphics pipeline `handle` may write.
+pub fn register_many<'a>(handle: u64, modules: impl IntoIterator<Item = &'a [u32]>) {
+    if handle == 0 {
+        return;
+    }
+    let mut combined = Writes::default();
+    let mut any = false;
+    for words in modules {
+        any = true;
+        let w = scan(words);
+        combined.pointer |= w.pointer;
+        combined.image |= w.image;
+        if combined.pointer && combined.image {
+            break;
+        }
+    }
+    if any {
+        BOOK.write().get_or_insert_with(HashMap::new).insert(handle, combined);
+    }
+}
+
+/// Records the union of what linked pipeline library `parts` may write for `handle`.
+pub fn register_merged(handle: u64, parts: &[u64]) {
+    if handle == 0 {
+        return;
+    }
+    let mut book = BOOK.write();
+    let map = book.get_or_insert_with(HashMap::new);
+    let mut combined = Writes::default();
+    for &part in parts {
+        let w = map.get(&part).copied().unwrap_or(Writes { pointer: true, image: true });
+        combined.pointer |= w.pointer;
+        combined.image |= w.image;
+        if combined.pointer && combined.image {
+            break;
+        }
+    }
+    map.insert(handle, combined);
 }
 
 /// What the pipeline may write; an unknown pipeline may write everything.
@@ -177,5 +229,37 @@ mod tests {
         assert!(of(0xdead_beef_0001).any());
         register(0xdead_beef_0002, &module(&[0x0001_00fd]));
         assert!(!of(0xdead_beef_0002).any());
+    }
+
+    #[test]
+    fn graphics_stage_union_and_library_merge_track_writes() {
+        let bare = module(&[0x0001_00fd]);
+        let ssbo_store = module(&[
+            0x0004_0020, 2, 12, 1, // OpTypePointer StorageBuffer
+            0x0004_003b, 2, 4, 12, // OpVariable
+            0x0003_003e, 4, 9, // OpStore
+        ]);
+        let tf_cap = module(&[0x0002_0011, 53]); // OpCapability TransformFeedback
+        assert!(scan(&tf_cap).any());
+
+        // Read-only VS + FS graphics pipeline.
+        register_many(0xdead_beef_0101, [bare.as_slice(), bare.as_slice()]);
+        assert!(!of(0xdead_beef_0101).any());
+        // Read-only VS + writing FS graphics pipeline.
+        register_many(0xdead_beef_0102, [bare.as_slice(), ssbo_store.as_slice()]);
+        assert!(of(0xdead_beef_0102).pointer);
+
+        // Library parts merged into linked pipelines.
+        register_none(0xdead_beef_0201); // VI
+        register_none(0xdead_beef_0202); // FO
+        register(0xdead_beef_0203, &bare); // PreRaster (read-only)
+        register(0xdead_beef_0204, &bare); // Fragment (read-only)
+        register(0xdead_beef_0205, &ssbo_store); // Fragment (writes)
+        register_merged(0xdead_beef_0301, &[0xdead_beef_0201, 0xdead_beef_0202, 0xdead_beef_0203, 0xdead_beef_0204]);
+        assert!(!of(0xdead_beef_0301).any());
+        register_merged(0xdead_beef_0302, &[0xdead_beef_0201, 0xdead_beef_0202, 0xdead_beef_0203, 0xdead_beef_0205]);
+        assert!(of(0xdead_beef_0302).any());
+        register_merged(0xdead_beef_0303, &[0xdead_beef_0201, 0xdead_beef_9999]);
+        assert!(of(0xdead_beef_0303).any(), "an unknown part keeps may_write");
     }
 }

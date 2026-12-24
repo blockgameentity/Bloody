@@ -1,7 +1,7 @@
 //! The rules over [`super::ledger`] one at a time: what a later barrier orders, barriers in a pass,
 //! dropped dispatches, and what goes from list to list. `tests_live.rs` checks them over random streams.
 
-use ash::vk::{AccessFlags2 as A, PipelineBindPoint as Point, PipelineStageFlags2 as S};
+use ash::vk::{AccessFlags2 as A, Handle as _, PipelineBindPoint as Point, PipelineStageFlags2 as S};
 
 use super::hb::{ATTACHMENT, Item};
 use super::hb_live::{Live, Rules, broken, record, record_lists};
@@ -173,3 +173,80 @@ fn a_clamp_batch_in_front_of_a_bind_reads_behind_the_barrier() {
     assert_eq!(live.batches, 1);
     assert_eq!(broken(&t.commands, &t.accesses, &t.records, &live), Vec::<String>::new());
 }
+
+/// A clamp batch standing in front of a pure state command (e.g. `BindPipeline`) flushes pending
+/// barriers before running, so it must part the barriers on either side in `Later::plan`.
+#[test]
+fn a_clamp_batch_on_a_state_command_parts_barriers() {
+    use super::later::{Later, Lowering};
+    use crate::stream::Command;
+    let b0 = barrier(SHADING, UAV, SHADING, UAV);
+    let b1 = barrier(S::COMPUTE_SHADER, UAV, SHADING, UAV);
+    let commands = [
+        Command::Dispatch { x: 1, y: 1, z: 1 },
+        Command::Barrier(vec![b0]),
+        Command::BindPipeline {
+            point: Point::COMPUTE,
+            pipeline: ash::vk::Pipeline::from_raw(5),
+            layout: ash::vk::PipelineLayout::from_raw(1),
+        },
+        Command::Barrier(vec![b1]),
+        Command::Dispatch { x: 1, y: 1, z: 1 },
+    ];
+    let mut lowering = Lowering::default();
+    let later = Later::plan_with(&commands, &mut lowering, |_, _| true, |i| i == 2, true)
+        .expect("barriers planned");
+    // The batch at index 2 is CS work and parts barriers: b0 must not be trimmed using b1
+    // for CS (it must still wait for CS before the clamp batch).
+    let cov = later.of(1);
+    assert_eq!(cov.len(), 1);
+    assert_eq!(cov[0] & super::columns::CS, 0, "b0 must not defer CS past clamp batch: {cov:#x?}");
+}
+
+/// When `VICTORY_BARRIER_NULL_WORK=0`, a null-bound dispatch is NOT skipped before flush/reopen
+/// in `stream.rs`, so `Later::plan_with(..., false)` and `Tail::note_with(..., false)` must both
+/// treat it as parting barriers rather than erasing it.
+#[test]
+fn through_null_false_keeps_null_dispatch_as_barrier_part() {
+    use super::entry::{Step, Tail};
+    use super::later::{Later, Lowering};
+    use crate::stream::Command;
+    let b = barrier(SHADING, UAV, SHADING, UAV);
+    let null_bind = Command::BindPipeline {
+        point: Point::COMPUTE,
+        pipeline: ash::vk::Pipeline::null(),
+        layout: ash::vk::PipelineLayout::from_raw(1),
+    };
+    let disp = Command::Dispatch { x: 1, y: 1, z: 1 };
+    let commands = [
+        null_bind.clone(),
+        Command::Barrier(vec![b]),
+        disp.clone(),
+        Command::Barrier(vec![b]),
+    ];
+    let mut lowering = Lowering::default();
+    // With through_null=true, the null dispatch is completely skipped (no CS work added, no part).
+    let on = Later::plan_with(&commands, &mut lowering, |_, _| true, |_| false, true).unwrap();
+    // With through_null=false, the null dispatch still flushes pending barriers (parts=true),
+    // though it produces no GPU work.
+    let off = Later::plan_with(&commands, &mut lowering, |_, _| true, |_| false, false).unwrap();
+    assert_eq!(on.of(1).len(), 1);
+    assert_eq!(off.of(1).len(), 1);
+    // In `Tail::note_with(..., false)`, loose non-parting work before a null-bound dispatch is
+    // flushed into a `Work` step because the dispatch flushes pending barriers.
+    let clear = Command::ClearTarget {
+        image: ash::vk::Image::from_raw(9),
+        format: ash::vk::Format::R8G8B8A8_UNORM,
+        value: crate::stream::ClearValue::Color([0.0; 4]),
+        area: None,
+    };
+    let mut tail_off = Tail::default();
+    tail_off.note_with(&null_bind, false);
+    tail_off.note_with(&Command::Barrier(vec![b]), false);
+    tail_off.note_with(&clear, false);
+    tail_off.note_with(&disp, false);
+    tail_off.note_with(&Command::Barrier(vec![b]), false);
+    let steps = tail_off.list().unwrap();
+    assert!(steps.iter().any(|s| matches!(s, Step::Work(_))), "expected loose clear flushed: {steps:?}");
+}
+

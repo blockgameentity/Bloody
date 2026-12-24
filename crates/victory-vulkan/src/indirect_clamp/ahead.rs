@@ -26,6 +26,10 @@ pub(crate) struct Ahead {
     ranged: Writers,
     hint: Option<DispatchHint>,
     pipeline: u64,
+    gfx_pipeline: u64,
+    /// Single-entry caches avoiding repeated `writes::BOOK` read-lock + hash lookups inside a stream.
+    last_cs_write: (u64, bool),
+    last_gfx_write: (u64, bool),
     null: Null,
     once: bool,
     ranges: bool,
@@ -43,6 +47,9 @@ impl Ahead {
             ranged: Writers::default(),
             hint: None,
             pipeline: 0,
+            gfx_pipeline: 0,
+            last_cs_write: (0, true),
+            last_gfx_write: (0, true),
             null: Null::default(),
             once,
             ranges,
@@ -61,7 +68,55 @@ impl Ahead {
 
     /// A command was recorded.
     pub fn work(&mut self, command: &Command) {
-        self.work_with(command, &|pipeline| writes::of(pipeline).any());
+        if !self.ranges {
+            return self.since.work(command);
+        }
+        self.null.note(command);
+        match command {
+            Command::BindPipeline { point: vk::PipelineBindPoint::COMPUTE, pipeline, .. } => {
+                self.pipeline = pipeline.as_raw();
+            }
+            Command::BindPipeline { point: vk::PipelineBindPoint::GRAPHICS, pipeline, .. } => {
+                self.gfx_pipeline = pipeline.as_raw();
+            }
+            Command::DispatchHint(h) => self.hint = Some(h.clone()),
+            Command::Dispatch { .. } | Command::DispatchIndirect { .. } => {
+                let hint = self.hint.take();
+                if null_skip::enabled() && self.null.compute() {
+                    return;
+                }
+                let may = if self.last_cs_write.0 == self.pipeline {
+                    self.last_cs_write.1
+                } else {
+                    let w = writes::of(self.pipeline).any();
+                    self.last_cs_write = (self.pipeline, w);
+                    w
+                };
+                match hint.as_ref().map(|h| &h.writes) {
+                    Some(WriteSet::Known(_) | WriteSet::Heap(_)) => {
+                        self.ranged.note(may, hint.as_ref());
+                    }
+                    _ if may => self.since.work(command),
+                    _ => {}
+                }
+            }
+            c if crate::stream_opt::is_draw(c) => {
+                if null_skip::enabled() && self.null.graphics() {
+                    return;
+                }
+                let may = if self.last_gfx_write.0 == self.gfx_pipeline {
+                    self.last_gfx_write.1
+                } else {
+                    let w = writes::of(self.gfx_pipeline).any();
+                    self.last_gfx_write = (self.gfx_pipeline, w);
+                    w
+                };
+                if may {
+                    self.since.work(c);
+                }
+            }
+            _ => self.since.work(command),
+        }
     }
 
     pub fn work_with(&mut self, command: &Command, may_write: &dyn Fn(u64) -> bool) {
@@ -72,6 +127,9 @@ impl Ahead {
         match command {
             Command::BindPipeline { point: vk::PipelineBindPoint::COMPUTE, pipeline, .. } => {
                 self.pipeline = pipeline.as_raw();
+            }
+            Command::BindPipeline { point: vk::PipelineBindPoint::GRAPHICS, pipeline, .. } => {
+                self.gfx_pipeline = pipeline.as_raw();
             }
             Command::DispatchHint(h) => self.hint = Some(h.clone()),
             Command::Dispatch { .. } | Command::DispatchIndirect { .. } => {
@@ -87,7 +145,12 @@ impl Ahead {
                     _ => {}
                 }
             }
-            c if crate::stream_opt::is_draw(c) && null_skip::enabled() && self.null.graphics() => {}
+            c if crate::stream_opt::is_draw(c) => {
+                if (null_skip::enabled() && self.null.graphics()) || !may_write(self.gfx_pipeline) {
+                    return;
+                }
+                self.since.work(c);
+            }
             _ => self.since.work(command),
         }
     }

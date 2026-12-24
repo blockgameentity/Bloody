@@ -389,7 +389,7 @@ impl<P> Model<P> {
         if self.held_count == 0 {
             return 0;
         }
-        let ids: Vec<QueueId> = self.queues.iter().filter(|(_, q)| q.hold.is_some_and(&held)).map(|(id, _)| *id).collect();
+        let ids: smallvec::SmallVec<[QueueId; 8]> = self.queues.iter().filter(|(_, q)| q.hold.is_some_and(&held)).map(|(id, _)| *id).collect();
         self.held_count -= ids.len();
         for &id in &ids {
             let q = self.queues.get_mut(&id).expect("listed queue");

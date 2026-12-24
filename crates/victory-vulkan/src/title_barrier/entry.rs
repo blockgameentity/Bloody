@@ -85,6 +85,11 @@ impl Tail {
 
     /// `command` of the list, which the recorder records.
     pub fn note(&mut self, command: &Command) {
+        self.note_with(command, crate::indirect_clamp::through_null_enabled());
+    }
+
+    /// [`Self::note`] with an explicit `through_null` (`VICTORY_BARRIER_NULL_WORK`).
+    pub(super) fn note_with(&mut self, command: &Command, through_null: bool) {
         if crate::stream_opt::is_pure_state(command) {
             self.null.note(command);
             return;
@@ -95,7 +100,17 @@ impl Tail {
                 b => self.push(Step::Barrier(*b)),
             }),
             Command::BeginRendering { .. } => self.lost = true,
-            c if self.null.drops(c) => {}
+            c if self.null.drops(c) => {
+                let is_dispatch = matches!(c, Command::Dispatch { .. } | Command::DispatchIndirect { .. });
+                if !(through_null && is_dispatch) {
+                    // Not skipped in `stream.rs`: pending barriers flush before it, so any loose
+                    // work before it is ordered relative to barriers after it.
+                    let loose = std::mem::take(&mut self.loose);
+                    if loose != 0 {
+                        self.push(Step::Work(loose));
+                    }
+                }
+            }
             c => match work_of(c) {
                 Some(cols) if parts_barriers(c) || matches!(self.steps.last(), Some(Step::Work(_))) => {
                     let loose = std::mem::take(&mut self.loose);
@@ -136,13 +151,18 @@ impl Tail {
     }
 }
 
-/// Where a planned list keeps its steps until it is recorded. A copy of the list has none: it was
-/// not planned.
+/// Planned per-list state carried from `Stream::plan_layouts` into `Stream::record_with`.
+/// A copy of the list has none: it was not planned.
 #[derive(Default)]
 pub(crate) struct Slot {
-    steps: parking_lot::Mutex<Option<Box<[Step]>>>,
+    planned: parking_lot::Mutex<Option<Planned>>,
     /// Not this list is recorded but a copy with other barriers (`command::sanitize_stream_for_compute`).
     replaced: AtomicBool,
+}
+
+struct Planned {
+    steps: Option<Box<[Step]>>,
+    clamp_plan: Option<Box<crate::indirect_clamp::Plan>>,
 }
 
 impl Clone for Slot {
@@ -155,13 +175,26 @@ impl Clone for Slot {
 const PLANNED: vk::ImageLayout = vk::ImageLayout::PREINITIALIZED;
 
 impl Slot {
-    /// Keeps `steps` for the recording that starts from `seed`.
+    /// Keeps `steps` (and optional precomputed `clamp_plan`) for the recording that starts from `seed`.
+    #[cfg(test)]
     pub fn plan(&self, steps: Option<Box<[Step]>>, seed: &mut crate::target_layout::LayoutMap) {
-        if steps.is_some() {
+        self.plan_with_clamp(steps, None, seed);
+    }
+
+    /// Keeps `steps` and `clamp_plan` for the recording that starts from `seed`.
+    pub fn plan_with_clamp(
+        &self,
+        steps: Option<Box<[Step]>>,
+        clamp_plan: Option<Box<crate::indirect_clamp::Plan>>,
+        seed: &mut crate::target_layout::LayoutMap,
+    ) {
+        if steps.is_some() || clamp_plan.is_some() {
             let state = crate::target_layout::TargetState { layout: PLANNED, ..Default::default() };
             seed.entries.insert(0, state);
+            *self.planned.lock() = Some(Planned { steps, clamp_plan });
+        } else {
+            *self.planned.lock() = None;
         }
-        *self.steps.lock() = steps;
     }
 
     /// The list is recorded as a copy with other barriers: what it leaves ordered is not known.
@@ -173,16 +206,24 @@ impl Slot {
         self.replaced.load(Relaxed)
     }
 
-    /// The steps, if this recording is the one that was planned: a list can be recorded again, on its
-    /// own or behind others, and then nothing is known.
-    pub fn take(&self) -> Option<Box<[Step]>> {
+    /// The planned entry steps and precomputed clamp plan, if this recording is the one that was
+    /// planned: a list can be recorded again, on its own or behind others, and then nothing is reused.
+    pub fn take_with_clamp(&self) -> (Option<Box<[Step]>>, Option<Box<crate::indirect_clamp::Plan>>) {
         if crate::target_layout::get(vk::Image::null()) != PLANNED {
-            return None;
+            return (None, None);
         }
         crate::target_layout::set(vk::Image::null(), vk::ImageLayout::UNDEFINED);
-        let steps = self.steps.lock().take();
-        SEEDED.fetch_add(u64::from(steps.is_some()), Relaxed);
-        steps
+        let Some(p) = self.planned.lock().take() else {
+            return (None, None);
+        };
+        SEEDED.fetch_add(u64::from(p.steps.is_some()), Relaxed);
+        (p.steps, p.clamp_plan)
+    }
+
+    /// The entry steps, if this recording is the one that was planned.
+    #[cfg(test)]
+    pub fn take(&self) -> Option<Box<[Step]>> {
+        self.take_with_clamp().0
     }
 }
 
@@ -233,5 +274,19 @@ mod tests {
         let seeds = Stream::plan_layouts(&lists);
         let known: Vec<bool> = lists.iter().zip(seeds).map(|(l, s)| taken(l, s).is_some()).collect();
         assert_eq!(known, [false, false, true]);
+    }
+
+    #[test]
+    fn a_planned_list_reuses_its_clamp_plan_once() {
+        let s = Stream::from_commands(vec![Command::Dispatch { x: 1, y: 1, z: 1 }]);
+        let mut seed = Stream::plan_layouts(std::slice::from_ref(&s)).into_iter().next().unwrap();
+        let (_, taken_plan) = crate::target_layout::with_local_layouts(seed.clone(), || s.entry_with_clamp()).0;
+        assert!(taken_plan.is_some(), "first take reuses the precomputed clamp plan");
+        let (_, second) = crate::target_layout::with_local_layouts(seed.clone(), || s.entry_with_clamp()).0;
+        assert!(second.is_none(), "second take does not reuse");
+        let _ = Stream::plan_layouts(std::slice::from_ref(&s));
+        seed = Default::default();
+        let (_, unplanned) = crate::target_layout::with_local_layouts(seed, || s.clone().entry_with_clamp()).0;
+        assert!(unplanned.is_none(), "clone has no precomputed plan");
     }
 }

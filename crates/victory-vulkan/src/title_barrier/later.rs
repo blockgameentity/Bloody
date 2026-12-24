@@ -29,20 +29,14 @@ use crate::command::Barrier;
 use crate::indirect_clamp::Null;
 use crate::stream::Command;
 
-/// Default off (w243 visual bisect: caused detached face mesh + shadowmask GPU overlap);
-/// `=1|on|true` opts in for Wave 22-D debugging.
+/// Default on (`VICTORY_BARRIER_LATER=0|off|false` opts out).
 #[inline]
 pub(crate) fn enabled() -> bool {
     static ON: AtomicU8 = AtomicU8::new(0);
     match ON.load(Relaxed) {
         2 => true,
         1 => false,
-        _ => {
-            let on = std::env::var("VICTORY_BARRIER_LATER")
-                .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
-            ON.store(if on { 2 } else { 1 }, Relaxed);
-            on
-        }
+        _ => init_flag(&ON, "VICTORY_BARRIER_LATER"),
     }
 }
 
@@ -149,11 +143,30 @@ impl Later {
         keeps: impl Fn(&Command, usize) -> bool,
         starts_batch: impl Fn(usize) -> bool,
     ) -> Option<Later> {
+        Self::plan_with(
+            commands,
+            lowering,
+            keeps,
+            starts_batch,
+            crate::indirect_clamp::through_null_enabled(),
+        )
+    }
+
+    /// [`Self::plan`] with an explicit `through_null` (`VICTORY_BARRIER_NULL_WORK`).
+    pub(super) fn plan_with(
+        commands: &[Command],
+        lowering: &mut Lowering,
+        keeps: impl Fn(&Command, usize) -> bool,
+        starts_batch: impl Fn(usize) -> bool,
+        through_null: bool,
+    ) -> Option<Later> {
         let (mut events, mut deps) = (Vec::with_capacity(commands.len() / 4), Vec::new());
         let mut null = Null::default();
         for (i, command) in commands.iter().enumerate() {
-            // A batch can stand in front of any command, a bind too.
-            let batch = starts_batch(i);
+            let is_barrier = matches!(command, Command::Barrier(_));
+            // A batch can stand in front of any non-barrier command, a bind too (`stream.rs`
+            // skips the batch check on `Command::Barrier` via `continue`).
+            let batch = !is_barrier && starts_batch(i);
             let state = crate::stream_opt::is_pure_state(command);
             if state {
                 null.note(command);
@@ -164,7 +177,8 @@ impl Later {
             if matches!(command, Command::BeginConditional { .. } | Command::BeginRendering { .. }) {
                 return None;
             }
-            let mut parts = false;
+            // A clamp batch flushes pending barriers before its dispatch (and adds `POST`).
+            let mut parts = batch;
             let mut work = if batch { CS } else { 0 };
             if !state && keeps(command, i) {
                 if let Command::Barrier(list) = command {
@@ -172,13 +186,22 @@ impl Later {
                         events.push(Event::Barrier(i as u32, deps.len() as u32));
                         deps.extend(list.iter().map(|b| lowering.global(b)));
                     }
-                } else if !null.drops(command) {
-                    parts = parts_barriers(command);
-                    work |= work_of(command).unwrap_or(ALL_COLS);
+                } else {
+                    let is_dispatch = matches!(command, Command::Dispatch { .. } | Command::DispatchIndirect { .. });
+                    let dropped = null.drops(command);
+                    if dropped && through_null && is_dispatch {
+                        // Skipped entirely by `stream.rs` before flush/reopen.
+                    } else if dropped {
+                        // Dropped inside `CommandBuffer`, but `stream.rs` still flushes pending barriers.
+                        parts |= parts_barriers(command);
+                    } else {
+                        parts |= parts_barriers(command);
+                        work |= work_of(command).unwrap_or(ALL_COLS);
+                    }
                 }
             }
             match events.last_mut() {
-                _ if work == 0 => {}
+                _ if work == 0 && !parts => {}
                 Some(Event::Work(w, p)) => (*w, *p) = (*w | work, *p | parts),
                 _ => events.push(Event::Work(work, parts)),
             }
@@ -268,10 +291,17 @@ fn each(mut cols: u16) -> impl Iterator<Item = usize> {
 }
 
 /// Lowered masks by barrier: a stream repeats a handful of them hundreds of times.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct Lowering {
-    seen: Vec<([u64; 4], Option<Dep>)>,
-    next: usize,
+    seen: [([u64; 4], Option<Dep>); Self::KEPT],
+    len: u8,
+    next: u8,
+}
+
+impl Default for Lowering {
+    fn default() -> Self {
+        Lowering { seen: [([0; 4], None); Self::KEPT], len: 0, next: 0 }
+    }
 }
 
 impl Lowering {
@@ -285,15 +315,20 @@ impl Lowering {
             }
             _ => return lower_global(b),
         };
-        if let Some((_, d)) = self.seen.iter().find(|(k, _)| *k == key) {
-            return *d;
+        let len = self.len as usize;
+        for &(k, d) in &self.seen[..len] {
+            if k == key {
+                return d;
+            }
         }
         let d = lower_global(b);
-        if self.seen.len() < Self::KEPT {
-            self.seen.push((key, d));
+        if len < Self::KEPT {
+            self.seen[len] = (key, d);
+            self.len += 1;
         } else {
-            self.seen[self.next] = (key, d);
-            self.next = (self.next + 1) % Self::KEPT;
+            let at = self.next as usize;
+            self.seen[at] = (key, d);
+            self.next = ((at + 1) % Self::KEPT) as u8;
         }
         d
     }

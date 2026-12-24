@@ -2055,6 +2055,10 @@ impl Pipeline {
                     if has_mesh {
                         register_mesh_pipeline(*pipeline);
                     }
+                    crate::indirect_clamp::writes::register_many(
+                        vk::Handle::as_raw(*pipeline),
+                        stages.iter().map(|s| s.module.code()),
+                    );
                     Ok(Pipeline::new(
                         device,
                         *pipeline,

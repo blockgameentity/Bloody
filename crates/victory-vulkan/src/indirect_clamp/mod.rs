@@ -300,7 +300,11 @@ pub struct Plan {
 
 impl Plan {
     /// The first batch to record in front of command `index`.
+    #[inline]
     pub fn batch_at(&self, index: usize) -> Option<(usize, &Batch)> {
+        if self.batches.is_empty() {
+            return None;
+        }
         let b = *self.at.get(&index)?.first()?;
         Some((b, &self.batches[b]))
     }
@@ -311,7 +315,11 @@ impl Plan {
     }
 
     /// The redirect of command `index`.
+    #[inline]
     pub fn redirect(&self, index: usize) -> Option<Redirect> {
+        if self.batches.is_empty() {
+            return None;
+        }
         self.redirects.get(&index).copied()
     }
 

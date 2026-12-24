@@ -760,6 +760,13 @@ impl Stream {
         self.entry.take()
     }
 
+    #[cfg(test)]
+    pub(crate) fn entry_with_clamp(
+        &self,
+    ) -> (Option<Box<[crate::title_barrier::entry::Step]>>, Option<Box<crate::indirect_clamp::Plan>>) {
+        self.entry.take_with_clamp()
+    }
+
     /// How many commands the stream holds.
     pub fn len(&self) -> usize {
         self.commands.len()
@@ -839,8 +846,16 @@ impl Stream {
         let mut last_viewport: Option<&Command> = None;
         let mut last_scissor: Option<&Command> = None;
         let mut trail = crate::viewport_trail::Trail::new(crate::viewport_trail::Policy::from_env());
-        let clamp_plan = crate::indirect_clamp::plan(&self.commands);
-        let mut clamp = crate::indirect_clamp::gpu::Replay::new(&clamp_plan);
+        let (entry_steps, planned_clamp) = self.entry.take_with_clamp();
+        let owned_clamp_plan;
+        let clamp_plan: &crate::indirect_clamp::Plan = match planned_clamp.as_deref() {
+            Some(p) => p,
+            None => {
+                owned_clamp_plan = crate::indirect_clamp::plan(&self.commands);
+                &owned_clamp_plan
+            }
+        };
+        let mut clamp = crate::indirect_clamp::gpu::Replay::new(clamp_plan);
         let mut last_cbind: Option<&Command> = None;
         let mut last_cpush: Vec<&Command> = Vec::new();
         let draw_limit: Option<usize> = {
@@ -873,7 +888,7 @@ impl Stream {
             coalesce && crate::bisect::barriers_enabled() && crate::title_barrier::ledger::enabled(),
         );
         if crate::title_barrier::entry::enabled()
-            && let Some(steps) = self.entry.take()
+            && let Some(steps) = entry_steps
         {
             ledger.enter(&steps);
             clamp.enter(&steps);
@@ -1581,13 +1596,16 @@ impl Stream {
                 .iter()
                 .map(|stream| {
                     let steps = tail.as_mut().and_then(crate::title_barrier::entry::Tail::list);
-                    let mut seed = stream.trace_layouts(snapshot, tail.as_mut());
-                    if stream.entry.is_replaced()
+                    let (mut seed, clamp_plan) = stream.trace_layouts(snapshot, tail.as_mut());
+                    let replaced = stream.entry.is_replaced();
+                    if replaced
                         && let Some(tail) = &mut tail
                     {
                         tail.forget();
                     }
-                    stream.entry.plan(steps, &mut seed);
+                    // Reuse the computed clamp plan in `record_with` when this exact stream will be recorded.
+                    let saved_clamp = (!replaced).then(|| Box::new(clamp_plan));
+                    stream.entry.plan_with_clamp(steps, saved_clamp, &mut seed);
                     seed
                 })
                 .collect()
@@ -1598,7 +1616,7 @@ impl Stream {
         &self,
         snapshot: &mut crate::target_layout::LayoutSnapshot<'_>,
         mut tail: Option<&mut crate::title_barrier::entry::Tail>,
-    ) -> crate::target_layout::LayoutMap {
+    ) -> (crate::target_layout::LayoutMap, crate::indirect_clamp::Plan) {
         use crate::target_layout::TargetWriter;
         let mut seed = snapshot.start_stream();
         let mut pass_open = false;
@@ -1606,7 +1624,7 @@ impl Stream {
         let mut last_begin: Option<&Command> = None;
         let mut reopen_pending: Option<&Command> = None;
         let mut skipped_clears: Vec<usize> = Vec::new();
-        let mut early_clamps: Vec<usize> = Vec::new();
+        let mut early_clamps: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::new();
         let mut skip_cursor: usize = 0;
         let clamp_plan = crate::indirect_clamp::plan(&self.commands);
         let reopen_dispatch = dispatch_reopen_enabled();
@@ -1786,7 +1804,7 @@ impl Stream {
                     if pass_open {
                         close_pass(&mut open, &mut seed, snapshot);
                     }
-                    let color_from: Vec<_> = color.iter().map(|(i, _, _)| snapshot.get(*i)).collect();
+                    let color_from: smallvec::SmallVec<[_; 8]> = color.iter().map(|(i, _, _)| snapshot.get(*i)).collect();
                     let depth_from = depth.map(|(i, _, _)| snapshot.get(i));
                     skipped_clears = crate::stream_opt::plan_fused_clears(
                         &self.commands,
@@ -1865,7 +1883,7 @@ impl Stream {
         if open.has_attachments() {
             close_pass(&mut open, &mut seed, snapshot);
         }
-        seed
+        (seed, clamp_plan)
     }
 }
 

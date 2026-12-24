@@ -154,8 +154,8 @@ pub(super) fn title<'a>(
 ) -> Cow<'a, [Barrier]> {
     let look = ctx.later.is_none() && ctx.allow_dst && narrow::narrow_dst_enabled();
     let covered = ctx.later.map_or(&[][..], |l| l.of(ctx.index));
-    let mut meant: Vec<Barrier> = Vec::with_capacity(barriers.len());
-    let mut out: Vec<Barrier> = Vec::with_capacity(barriers.len());
+    let mut meant: smallvec::SmallVec<[Barrier; 4]> = smallvec::SmallVec::new();
+    let mut out: smallvec::SmallVec<[Barrier; 4]> = smallvec::SmallVec::new();
     let mut same = true;
     for (entry, &b) in barriers.iter().enumerate() {
         let used = look
@@ -190,7 +190,7 @@ pub(super) fn title<'a>(
         out.extend(left);
     }
     clamp.note_recorded(&meant);
-    if same { Cow::Borrowed(barriers) } else { Cow::Owned(out) }
+    if same { Cow::Borrowed(barriers) } else { Cow::Owned(out.into_vec()) }
 }
 
 /// The counters as fields of the stats file.

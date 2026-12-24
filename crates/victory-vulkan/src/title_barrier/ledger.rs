@@ -175,6 +175,23 @@ impl Ledger {
         }
         self.fresh = 0;
         let batch = std::mem::take(&mut self.batch);
+        // Fast path: the common single global barrier with no fuzzy bits.
+        if self.unknown == 0
+            && batch.len() == 1
+            && let Pending::Global(d) = &batch[0]
+            && d.fuzzy == 0
+        {
+            let mut changed = false;
+            for e in &mut self.epochs {
+                let add = e.global(d);
+                changed |= add & !e.state != 0;
+                e.state |= add;
+            }
+            if changed {
+                self.dedup();
+            }
+            return;
+        }
         // What the attachment writes of every epoch are sure to get from the pass closes: the
         // epochs do not know their image, so only what all closes of the batch give.
         let mut closed: [Option<(u64, u64)>; 2] = [None; 2];
@@ -235,15 +252,22 @@ impl Ledger {
 
     /// Drops epochs that are the same as another of their producer.
     fn dedup(&mut self) {
-        let mut seen = [[u64::MAX; MAX_EPOCHS]; AS_WRITER as usize + 1];
+        let mut seen = [[0u64; MAX_EPOCHS]; AS_WRITER as usize + 1];
+        let mut len = [0u8; AS_WRITER as usize + 1];
         self.epochs.retain(|e| {
             // One virtual epoch per column, always.
-            let Some(states) = seen.get_mut(e.producer as usize) else { return true };
-            if states.contains(&e.state) {
+            let p = e.producer as usize;
+            if p >= len.len() {
+                return true;
+            }
+            let n = len[p] as usize;
+            let states = &mut seen[p];
+            if states[..n].contains(&e.state) {
                 return false;
             }
-            if let Some(free) = states.iter_mut().find(|s| **s == u64::MAX) {
-                *free = e.state;
+            if n < MAX_EPOCHS {
+                states[n] = e.state;
+                len[p] += 1;
             }
             true
         });
@@ -274,13 +298,24 @@ impl Ledger {
             return;
         }
         self.fresh |= cols;
+        // Gather existing epoch counts and zero-state flags in one pass instead of 2 scans per producer.
+        let mut has_zero = 0u16;
+        let mut counts = [0u8; AS_WRITER as usize + 1];
+        for e in &self.epochs {
+            if e.producer <= AS_WRITER {
+                counts[e.producer as usize] += 1;
+                if e.state == 0 {
+                    has_zero |= 1u16 << e.producer;
+                }
+            }
+        }
         for producer in 0..=AS_WRITER {
             let e = Epoch { producer, state: 0 };
-            if e.col() & cols == 0 || self.epochs.iter().any(|x| x.producer == producer && x.state == 0) {
+            if e.col() & cols == 0 || has_zero & (1u16 << producer) != 0 {
                 continue;
             }
             self.epochs.push(e);
-            if self.epochs.iter().filter(|x| x.producer == producer).count() > MAX_EPOCHS {
+            if counts[producer as usize] as usize >= MAX_EPOCHS {
                 self.merge(producer);
             }
         }

@@ -388,6 +388,8 @@ fn every_rule_on_the_ledger_alone_loses_nothing() {
         Rules { later: true, in_pass: true, ..on },
         Rules { entry: true, ..on },
         Rules { null: true, ..on },
+        Rules { entry: true, later: false, null: false, ..on },
+        Rules { later: true, in_pass: true, entry: true, null: false, ..on },
         Rules { ledger: true, later: true, in_pass: true, entry: true, ..Rules::OLD },
     ];
     fuzz(&alone, 0x51a7_e0f1_90c3_77d1, 12_000 * scale());

@@ -553,9 +553,9 @@ impl Recorder {
         let base = range.start;
         // `VICTORY_BREADCRUMBS`: each list's marker slot, armed for this value (the slot wait
         // above made the GPU done with them).
-        let writers: Vec<Option<victory_vulkan::breadcrumbs::Writer>> = match self.crumbs.as_ref() {
+        let writers: smallvec::SmallVec<[Option<victory_vulkan::breadcrumbs::Writer>; 8]> = match self.crumbs.as_ref() {
             Some(c) => (0..n).map(|i| c.arm(base + i, value)).collect(),
-            None => Vec::new(),
+            None => smallvec::SmallVec::new(),
         };
         if should_parallel_record_refs(&active_streams) {
             struct RecordTask<'a> {
@@ -616,7 +616,7 @@ impl Recorder {
                 task.final_layouts = final_layouts;
                 res
             })?;
-            let finals: Vec<_> = tasks.into_iter().map(|t| t.final_layouts).collect();
+            let finals: smallvec::SmallVec<[_; 8]> = tasks.into_iter().map(|t| t.final_layouts).collect();
             victory_vulkan::target_layout::commit_layouts(&finals);
         } else {
             for (i, stream) in active_streams.iter().copied().enumerate() {
