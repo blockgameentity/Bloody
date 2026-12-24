@@ -275,14 +275,44 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
         65 | 66 if matches!(inv.get(o[2]), Val::Phys(_)) => {
             let Val::Phys(address) = inv.get(o[2]) else { unreachable!() };
             let Ty::Pointer(pointee) = p.types[&o[0]].clone() else { panic!("a pointer type") };
-            // One index, or a block's first member and then one.
-            let last = match o.len() {
-                4 => o[3],
-                5 if inv.get(o[3]).u() == 0 => o[4],
-                _ => panic!("a physical chain of {:?}", &o[3..]),
+            let at = if let Some(&base_pointee) = p.ptr_pointee.get(&o[2]) {
+                let mut cur = base_pointee;
+                let mut off_addr = address;
+                for &idx_id in &o[3..] {
+                    let idx = inv.get(idx_id).u();
+                    match p.types.get(&cur) {
+                        Some(Ty::Array(elem, _)) => {
+                            let stride = p
+                                .array_strides
+                                .get(&cur)
+                                .copied()
+                                .unwrap_or_else(|| size_of_ty(&p.types, *elem));
+                            off_addr = off_addr.wrapping_add(u64::from(idx) * u64::from(stride));
+                            cur = *elem;
+                        }
+                        Some(Ty::Struct(fields)) => {
+                            let member_off = p
+                                .member_offsets
+                                .get(&(cur, idx))
+                                .copied()
+                                .unwrap_or_else(|| panic!("no Offset on struct {cur} member {idx}"));
+                            off_addr = off_addr.wrapping_add(u64::from(member_off));
+                            cur = fields[idx as usize];
+                        }
+                        other => panic!("a physical chain of {:?} through {other:?}", &o[3..]),
+                    }
+                }
+                off_addr
+            } else {
+                // One index, or a block's first member and then one.
+                let last = match o.len() {
+                    4 => o[3],
+                    5 if inv.get(o[3]).u() == 0 => o[4],
+                    _ => panic!("a physical chain of {:?}", &o[3..]),
+                };
+                let index = u64::from(inv.get(last).u());
+                address.wrapping_add(index * u64::from(size_of_ty(&p.types, pointee)))
             };
-            let index = u64::from(inv.get(last).u());
-            let at = address.wrapping_add(index * u64::from(size_of_ty(&p.types, pointee)));
             inv.vals.insert(o[1], Val::Phys(at));
         }
         249 => inv.pc = p.labels[&o[0]],

@@ -41,10 +41,10 @@ mod tests {
     #[test]
     fn the_promoted_passes_are_on_unless_rolled_back() {
         use super::super::{
-            const_fold_late, finite_flow, flag_pack, guard_coalesce, image_query_cse, lane_batch,
-            sampler_hoist,
+            cfg_simplify, const_fold_late, finite_flow, flag_pack, guard_coalesce,
+            image_query_cse, lane_batch, late_gvn, private_promote, sampler_hoist,
         };
-        let passes: [(&str, fn() -> bool); 7] = [
+        let passes: [(&str, fn() -> bool); 10] = [
             ("VICTORY_GUARD_COALESCE", guard_coalesce::enabled),
             ("VICTORY_FINITE_FLOW", finite_flow::enabled),
             ("VICTORY_IMAGE_QUERY_CSE", image_query_cse::enabled),
@@ -52,6 +52,9 @@ mod tests {
             ("VICTORY_LANE_BATCH", lane_batch::enabled),
             ("VICTORY_SAMPLER_HOIST", sampler_hoist::enabled),
             ("VICTORY_CONST_FOLD_LATE", const_fold_late::enabled),
+            ("VICTORY_PRIVATE_PROMOTE", private_promote::enabled),
+            ("VICTORY_LATE_GVN", late_gvn::enabled),
+            ("VICTORY_CFG_SIMPLIFY", cfg_simplify::enabled),
         ];
         for (name, enabled) in passes {
             // SAFETY: nextest runs each test in a process of its own.

@@ -224,7 +224,7 @@ impl<'a> Emitter<'a> {
 
     /// `ptr_check_search(current, addr, end, used) -> bool`: the binary search
     /// over the table's first `used` entries.
-    pub(crate) fn emit_ptr_check_search_fn(&mut self, b: &mut Builder, fn_id: Id) {
+    pub(crate) fn emit_ptr_check_search_fn(&mut self, b: &mut Builder, fn_id: Id, entry_arr: Id) {
         let bool_ = self.types.bool_;
         let u32_ = self.types.u32_;
         let u64_ = b.int(64, false);
@@ -238,16 +238,15 @@ impl<'a> Emitter<'a> {
         self.block = function.entry.label;
         self.decls_at = Some(b.function_len());
         let [current, addr, end, used] = [params[0], params[1], params[2], params[3]];
-        let array = self.physical_array(b);
-        let ptr = b.pointer(StorageClass::PhysicalStorageBuffer, array);
-        let dwords = b.convert_u_to_ptr(ptr, current);
+        let ptr = b.pointer(StorageClass::PhysicalStorageBuffer, entry_arr);
+        let entries = b.convert_u_to_ptr(ptr, current);
+        let field_ptr = b.pointer(StorageClass::PhysicalStorageBuffer, u64_);
         let admitted = self.new_variable(b, bool_);
         let lo_var = self.new_variable(b, u32_);
         let hi_var = self.new_variable(b, u32_);
         let no = b.constant_bool(false);
         let zero = b.constant_u32(0);
         let one = b.constant_u32(1);
-        let eight = b.constant_u32(8);
         b.store(admitted, no);
         b.store(lo_var, zero);
         b.store(hi_var, used);
@@ -273,12 +272,11 @@ impl<'a> Emitter<'a> {
         self.block = body;
         let sum = b.iadd(u32_, lo, hi);
         let mid = b.shift_right_logical(u32_, sum, one);
-        let shift = b.constant_u32(4);
-        let at = b.shift_left(u32_, mid, shift);
-        let entry = self.word_at(b, dwords, at);
+        let base_ptr = b.access_chain(field_ptr, entries, &[mid, zero]);
+        let entry = b.load_aligned(u64_, base_ptr, 8);
         let less = b.ult(bool_, addr, entry);
-        let span_at = b.iadd(u32_, at, eight);
-        let span = self.word_at(b, dwords, span_at);
+        let span_ptr = b.access_chain(field_ptr, entries, &[mid, one]);
+        let span = b.load_aligned(u64_, span_ptr, 8);
         let ceil = b.iadd(u64_, entry, span);
         let inside = b.ule(bool_, end, ceil);
         let mid1 = b.iadd(u32_, mid, one);

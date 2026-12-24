@@ -232,7 +232,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// Emits the body of the per-module `ptr_check_admits` helper `OpFunction`.
-    pub(crate) fn emit_ptr_check_admits_fn(&mut self, b: &mut Builder, fn_id: Id) {
+    pub(crate) fn emit_ptr_check_admits_fn(&mut self, b: &mut Builder, fn_id: Id, entry_arr: Id) {
         let bool_ = self.types.bool_;
         let count_ty = self.types.u32_;
         let u64_ = b.int(64, false);
@@ -355,7 +355,9 @@ impl<'a> Emitter<'a> {
         let first = b.constant_u32(0);
         let one = b.constant_u32(1);
         let two = b.constant_u32(2);
-        let eight = b.constant_u32(8);
+        let entry_ptr = b.pointer(StorageClass::PhysicalStorageBuffer, entry_arr);
+        let entries = b.bitcast(entry_ptr, dwords);
+        let field_ptr = b.pointer(StorageClass::PhysicalStorageBuffer, u64_);
         // When `used <= 2`, `hot0` and `hot1` already checked every range in
         // the table, so set `hi = 0` to bypass the binary search loop.
         let has_more = b.ugt(bool_, used, two);
@@ -388,9 +390,8 @@ impl<'a> Emitter<'a> {
         self.block = body;
         let sum = b.iadd(count_ty, lo, hi);
         let mid = b.shift_right_logical(count_ty, sum, one);
-        let shift = b.constant_u32(ENTRY_BYTES.trailing_zeros());
-        let at = b.shift_left(count_ty, mid, shift);
-        let entry = self.word_at(b, dwords, at);
+        let base_ptr = b.access_chain(field_ptr, entries, &[mid, first]);
+        let entry = b.load_aligned(u64_, base_ptr, 8);
         let less = b.ult(bool_, addr, entry);
         let right_label = b.reserve_label().label;
         let left_label = b.reserve_label().label;
@@ -407,8 +408,8 @@ impl<'a> Emitter<'a> {
 
         b.label(right_label);
         self.block = right_label;
-        let span_at = b.iadd(count_ty, at, eight);
-        let entry_span = self.word_at(b, dwords, span_at);
+        let span_ptr = b.access_chain(field_ptr, entries, &[mid, one]);
+        let entry_span = b.load_aligned(u64_, span_ptr, 8);
         let ceil = b.iadd(u64_, entry, entry_span);
         let below = b.ule(bool_, end, ceil);
         b.store(admitted, below);

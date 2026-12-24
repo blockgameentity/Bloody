@@ -43,6 +43,13 @@ pub(crate) struct Prep<'m> {
     /// results of float arithmetic and compares are read and written as zero
     /// (what a device with a hardware denormal mode does; `ops::ftz`).
     pub ftz32: bool,
+    /// `OpDecorate %arr ArrayStride bytes`.
+    pub array_strides: HashMap<u32, u32>,
+    /// `OpMemberDecorate %struct member Offset bytes`.
+    pub member_offsets: HashMap<(u32, u32), u32>,
+    /// Pointee type ID of pointer-producing instructions (`OpAccessChain`,
+    /// `OpInBoundsAccessChain`, `OpConvertUToPtr`, `OpBitcast`).
+    pub ptr_pointee: HashMap<u32, u32>,
 }
 
 impl Prep<'_> {
@@ -66,12 +73,20 @@ pub(crate) fn prepare<'m>(module: &'m [u8], hooks: &mut dyn Hooks) -> Prep<'m> {
     let mut var_types = HashMap::new();
     let mut body = None;
     let mut ftz32 = false;
+    let mut array_strides: HashMap<u32, u32> = HashMap::new();
+    let mut member_offsets: HashMap<(u32, u32), u32> = HashMap::new();
     for (at, i) in insts.iter().enumerate() {
         let o = &i.operands;
         match i.op {
             11 => glsl_sets.push(o[0]),
             // `OpExecutionMode %main DenormFlushToZero 32`.
             16 if o.get(1) == Some(&4460) && o.get(2) == Some(&32) => ftz32 = true,
+            71 if o.get(1) == Some(&6) => {
+                array_strides.insert(o[0], o[2]);
+            }
+            72 if o.get(2) == Some(&35) => {
+                member_offsets.insert((o[0], o[1]), o[3]);
+            }
             71 if o.get(1) == Some(&34) => slots.entry(o[0]).or_default().0 = o[2],
             71 if o.get(1) == Some(&33) => slots.entry(o[0]).or_default().1 = o[2],
             // `OpDecorate %id BuiltIn n`: a built-in a caller may preset.
@@ -198,13 +213,37 @@ pub(crate) fn prepare<'m>(module: &'m [u8], hooks: &mut dyn Hooks) -> Prep<'m> {
     let body = body.expect("a function");
     let mut narrow = HashMap::new();
     let mut labels: HashMap<u32, usize> = HashMap::new();
+    let mut ptr_pointee: HashMap<u32, u32> = HashMap::new();
     for (at, i) in insts.iter().enumerate().skip(body) {
         if i.op == 113 && let Ty::Int(bits @ (8 | 16)) = types[&i.operands[0]] {
             narrow.insert(i.operands[1], bits / 8);
+        }
+        if matches!(i.op, 65 | 66 | 120 | 124)
+            && let Some(Ty::Pointer(pt)) = i.operands.first().and_then(|t| types.get(t))
+        {
+            ptr_pointee.insert(i.operands[1], *pt);
         }
         if i.op == 248 {
             labels.insert(i.operands[0], at);
         }
     }
-    Prep { insts, narrow, types, vals, vars, class, builtins, glsl_sets, funcs, body, labels, defined, var_types, ftz32 }
+    Prep {
+        insts,
+        narrow,
+        types,
+        vals,
+        vars,
+        class,
+        builtins,
+        glsl_sets,
+        funcs,
+        body,
+        labels,
+        defined,
+        var_types,
+        ftz32,
+        array_strides,
+        member_offsets,
+        ptr_pointee,
+    }
 }

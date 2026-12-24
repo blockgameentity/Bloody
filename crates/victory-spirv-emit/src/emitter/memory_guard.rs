@@ -401,11 +401,20 @@ impl<'a> Emitter<'a> {
             self.emit_texbuf_fn(b, id);
         }
         let helpers = self.helpers;
+        let entry_arr = (helpers.admits.is_some() || helpers.search.is_some()).then(|| {
+            let u64_ = b.int(64, false);
+            let entry_ty = b.struct_of(&[u64_, u64_]);
+            b.decorate_offset(entry_ty, 0, 0);
+            b.decorate_offset(entry_ty, 1, 8);
+            let arr = b.runtime_array(entry_ty);
+            b.decorate(arr, victory_spirv::enums::Decoration::ArrayStride, &[16]);
+            arr
+        });
         if let Some(id) = helpers.admits {
-            self.emit_ptr_check_admits_fn(b, id);
+            self.emit_ptr_check_admits_fn(b, id, entry_arr.unwrap());
         }
         if let Some(id) = self.helpers.search {
-            self.emit_ptr_check_search_fn(b, id);
+            self.emit_ptr_check_search_fn(b, id, entry_arr.unwrap());
         }
         if let Some(id) = helpers.refused {
             self.emit_ptr_check_refused_fn(b, id);
