@@ -50,6 +50,21 @@ pub(crate) fn overlap(a: Range, b: Range) -> bool {
     a.1 != 0 && b.1 != 0 && a.0 < b.0.saturating_add(b.1) && b.0 < a.0.saturating_add(a.1)
 }
 
+/// Where an indirect record lies, as its dispatch's hint says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Record {
+    pub at: Range,
+    /// [`DispatchHint::args_in_uav`].
+    pub in_uav: bool,
+}
+
+impl DispatchHint {
+    /// The record of the dispatch, when it is known.
+    pub fn record(&self) -> Option<Record> {
+        self.args.map(|at| Record { at, in_uav: self.args_in_uav })
+    }
+}
+
 /// What the dispatches of the open span may have written.
 #[derive(Default)]
 pub struct Writers {
@@ -70,17 +85,23 @@ impl Writers {
     /// Whether an indirect dispatch whose record is at `args` may read something an earlier
     /// dispatch of the span wrote. An unresolved record conflicts with any write at all.
     pub fn conflicts(&self, hint: Option<&DispatchHint>) -> bool {
+        self.may_hold(hint.and_then(DispatchHint::record).as_ref())
+    }
+
+    /// Whether `record` (`None`: anywhere) may have been written.
+    pub fn may_hold(&self, record: Option<&Record>) -> bool {
         if self.unknown {
             return true;
         }
-        let args = hint.and_then(|h| h.args);
-        if self.heap && (args.is_none() || hint.is_none_or(|h| h.args_in_uav)) {
-            return true;
+        match record {
+            Some(r) => (self.heap && r.in_uav) || self.ranges.iter().any(|&w| overlap(w, r.at)),
+            None => !self.is_empty(),
         }
-        match args {
-            Some(a) => self.ranges.iter().any(|&r| overlap(r, a)),
-            None => !self.ranges.is_empty(),
-        }
+    }
+
+    /// Whether nothing was written.
+    pub fn is_empty(&self) -> bool {
+        !self.unknown && !self.heap && self.ranges.is_empty()
     }
 
     /// A dispatch joined the span. `may_write`: its pipeline's module can write memory at all

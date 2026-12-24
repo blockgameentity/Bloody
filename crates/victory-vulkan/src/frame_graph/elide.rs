@@ -17,6 +17,9 @@
 //!   after `K`, which `K` orders after all of `B`'s first scope (it is before `K`
 //!   too, in `K.src`). A barrier another one relies on is never dropped.
 //!
+//! The entries of one batch do not chain, so another entry of `K`'s own batch that would hand work on to
+//! `B` (or take it from `B`) and that `K` does not cover counts as work in between.
+//!
 //! Stages a command runs in come from [`super::stages::work_stages`], which is
 //! conservative (an indirect draw counts compute for the clamp batch, a pass's
 //! load/store counts all of graphics, a barrier inside an open pass counts the
@@ -26,6 +29,7 @@
 
 use ash::vk::PipelineStageFlags2 as S;
 
+use super::batch::{LEFT_OUT, batch_after, batch_before};
 use super::stages::{ALL_MODELLED, Scope, expand_stages, logically_earlier, logically_later, work_stages};
 use crate::command::Barrier;
 use crate::stream::Command;
@@ -142,10 +146,14 @@ impl Plan {
 pub(super) enum Event {
     /// Work in these (expanded) stages.
     Work(S),
+    /// A pass begins or ends, with work in these stages. Barriers on both sides may still be recorded
+    /// as one batch: the first ones of a pass are moved in front of it.
+    Edge(S),
     /// A dependency barrier the planner never drops (image barrier, pass open/close
     /// transition, indirect clamp pre/post barrier) whose global execution dependency
     /// can link dependency chains in either direction.
-    Dep { src_exec: S, dst_exec: S },
+    /// `title`: an entry of a title barrier command, so in one batch with its neighbours.
+    Dep { src_exec: S, dst_exec: S, title: bool },
     /// A global barrier entry; `None` scope = not modelled (kept, relied on by nothing).
     /// `must_keep` preserves at least one entry in a `Command::Barrier` that closes an
     /// open pass (or would be moved by `VICTORY_BARRIER_EARLY`), so the pass-close
@@ -167,8 +175,9 @@ pub(super) enum Event {
         exec: (S, S),
         must_keep: bool,
     },
-    /// Something whose effect on ordering is not modelled: nothing is relied on across it.
-    Forget,
+    /// Something whose effect on ordering is not modelled: nothing is relied on across it. `true`: an
+    /// entry of a title barrier command.
+    Forget(bool),
 }
 
 /// Conservative execution dependency of a pass close transition (`open_pass::close_barrier`,
@@ -179,6 +188,7 @@ fn close_dep() -> Event {
     Event::Dep {
         src_exec: logically_earlier(expand_stages(src).unwrap_or(ALL_MODELLED)),
         dst_exec: logically_later(expand_stages(dst).unwrap_or(ALL_MODELLED)),
+        title: false,
     }
 }
 
@@ -189,6 +199,7 @@ fn open_dep() -> Event {
     Event::Dep {
         src_exec: ALL_MODELLED,
         dst_exec: logically_later(expand_stages(dst).unwrap_or(ALL_MODELLED)),
+        title: false,
     }
 }
 
@@ -198,8 +209,9 @@ fn image_dep(src: S, dst: S) -> Event {
         (Some(s), Some(d)) => Event::Dep {
             src_exec: logically_earlier(s),
             dst_exec: logically_later(d),
+            title: true,
         },
-        _ => Event::Forget,
+        _ => Event::Forget(true),
     }
 }
 
@@ -234,11 +246,13 @@ pub(super) fn events_with_clamp(
             out.push(Event::Dep {
                 src_exec: ALL_MODELLED,
                 dst_exec: logically_later(S::COMPUTE_SHADER),
+                title: false,
             });
             out.push(Event::Work(S::COMPUTE_SHADER));
             out.push(Event::Dep {
                 src_exec: logically_earlier(S::COMPUTE_SHADER),
                 dst_exec: logically_later(S::DRAW_INDIRECT),
+                title: false,
             });
         }
         let Command::Barrier(barriers) = command else {
@@ -295,9 +309,12 @@ pub(super) fn events_with_clamp(
                     }
                 }
             }
-            out.push(Event::Work(stages));
+            out.push(match command {
+                Command::BeginTarget { .. } | Command::EndRendering => Event::Edge(stages),
+                _ => Event::Work(stages),
+            });
             if stages.contains(S::ALL_COMMANDS) {
-                out.push(Event::Forget);
+                out.push(Event::Forget(false));
             }
             continue;
         };
@@ -347,8 +364,8 @@ pub(super) fn events_with_clamp(
                         out.push(image_dep(src, dst));
                     }
                 }
-                Barrier::Memory { .. } => out.push(Event::Forget),
-                b if crate::stream_opt::is_generic_memory_barrier(&b) => out.push(Event::Forget),
+                Barrier::Memory { .. } => out.push(Event::Forget(true)),
+                b if crate::stream_opt::is_generic_memory_barrier(&b) => out.push(Event::Forget(true)),
                 Barrier::MemoryScoped { src_stage, dst_stage, src_access, dst_access } => {
                     let scope = Scope::new(src_stage, dst_stage, src_access, dst_access);
                     let exec = scope.map(|s| (logically_earlier(s.src_stage), logically_later(s.dst_stage)));
@@ -407,7 +424,6 @@ pub fn plan_with_clamp(
     if ev.is_empty() {
         return plan;
     }
-    const DROPPED: u8 = 1;
     const RELIED: u8 = 2;
     const MAX_WINDOW: usize = 8;
     let max_win = if window_enabled() { MAX_WINDOW } else { 1 };
@@ -417,7 +433,7 @@ pub fn plan_with_clamp(
     let mut prev: smallvec::SmallVec<[(usize, Scope, S); MAX_WINDOW]> = smallvec::SmallVec::new();
     for (i, e) in ev.iter().enumerate() {
         match *e {
-            Event::Work(s) => {
+            Event::Work(s) | Event::Edge(s) => {
                 for (_, _, since) in &mut prev {
                     *since |= s;
                 }
@@ -427,7 +443,7 @@ pub fn plan_with_clamp(
                     *since |= dst_exec;
                 }
             }
-            Event::Forget => prev.clear(),
+            Event::Forget(_) => prev.clear(),
             Event::Global { scope, exec, must_keep, .. } => {
                 plan.judged += 1;
                 let cover = match (scope, exec) {
@@ -437,7 +453,7 @@ pub fn plan_with_clamp(
                     _ => None,
                 };
                 if let Some(k) = cover {
-                    flags[i] |= DROPPED;
+                    flags[i] |= LEFT_OUT;
                     flags[k] |= RELIED;
                 } else if let (Some(s), Some((_, dst_exec))) = (scope, exec) {
                     // A kept barrier may make an earlier write available and chain
@@ -448,7 +464,7 @@ pub fn plan_with_clamp(
                     if prev.len() >= max_win {
                         prev.remove(0);
                     }
-                    prev.push((i, s, S::empty()));
+                    prev.push((i, s, batch_before(&ev, &flags, i, &s)));
                 } else {
                     prev.clear();
                 }
@@ -463,7 +479,7 @@ pub fn plan_with_clamp(
                     })
                     .flatten();
                 if let Some(k) = cover {
-                    flags[i] |= DROPPED;
+                    flags[i] |= LEFT_OUT;
                     flags[k] |= RELIED;
                 } else {
                     for (_, _, since) in &mut prev {
@@ -479,7 +495,7 @@ pub fn plan_with_clamp(
     let mut drop_count = 0usize;
     for (i, e) in ev.iter().enumerate().rev() {
         match *e {
-            Event::Work(s) => {
+            Event::Work(s) | Event::Edge(s) => {
                 for (_, until) in &mut next {
                     *until |= s;
                 }
@@ -489,9 +505,9 @@ pub fn plan_with_clamp(
                     *until |= src_exec;
                 }
             }
-            Event::Forget => next.clear(),
+            Event::Forget(_) => next.clear(),
             Event::Global { scope, exec, must_keep, .. } => {
-                if flags[i] & DROPPED != 0 {
+                if flags[i] & LEFT_OUT != 0 {
                     drop_count += 1;
                     continue;
                 }
@@ -502,7 +518,7 @@ pub fn plan_with_clamp(
                     _ => false,
                 };
                 if covered {
-                    flags[i] |= DROPPED;
+                    flags[i] |= LEFT_OUT;
                     plan.by_later += 1;
                     drop_count += 1;
                 } else if let (Some(s), Some((src_exec, _))) = (scope, exec) {
@@ -514,13 +530,13 @@ pub fn plan_with_clamp(
                     if next.len() >= max_win {
                         next.remove(0);
                     }
-                    next.push((s, S::empty()));
+                    next.push((s, batch_after(&ev, &flags, i, &s)));
                 } else {
                     next.clear();
                 }
             }
             Event::SameLayoutImage { scope, exec: (src_exec, dst_exec), must_keep, .. } => {
-                if flags[i] & DROPPED != 0 {
+                if flags[i] & LEFT_OUT != 0 {
                     drop_count += 1;
                     continue;
                 }
@@ -530,7 +546,7 @@ pub fn plan_with_clamp(
                         .rev()
                         .any(|(n, until)| n.covers(&scope) && !until.intersects(dst_exec));
                 if covered {
-                    flags[i] |= DROPPED;
+                    flags[i] |= LEFT_OUT;
                     plan.by_later += 1;
                     drop_count += 1;
                 } else {
@@ -545,7 +561,7 @@ pub fn plan_with_clamp(
         plan.dropped = Vec::with_capacity(drop_count);
         let mut same_layout_elided = 0u64;
         for (e, &f) in ev.iter().zip(&flags) {
-            if f & DROPPED == 0 {
+            if f & LEFT_OUT == 0 {
                 continue;
             }
             match e {

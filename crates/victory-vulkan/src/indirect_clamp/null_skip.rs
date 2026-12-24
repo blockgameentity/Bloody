@@ -25,14 +25,14 @@ pub fn enabled() -> bool {
 
 /// Whether the last bind of each bind point in the list so far was a null one.
 #[derive(Default)]
-pub(super) struct Null {
+pub(crate) struct Null {
     graphics: bool,
     compute: bool,
 }
 
 impl Null {
     /// Notes `command` (only binds change the state).
-    pub(super) fn note(&mut self, command: &Command) {
+    pub(crate) fn note(&mut self, command: &Command) {
         if let Command::BindPipeline {
             point, pipeline, ..
         } = command
@@ -47,12 +47,21 @@ impl Null {
     }
 
     /// Whether a draw recorded now is dropped.
-    pub(super) fn graphics(&self) -> bool {
+    pub(crate) fn graphics(&self) -> bool {
         self.graphics
     }
 
     /// Whether a dispatch recorded now is dropped.
-    pub(super) fn compute(&self) -> bool {
+    pub(crate) fn compute(&self) -> bool {
         self.compute
+    }
+
+    /// Whether the recorder drops `command` (`false` when `VICTORY_CLAMP_SKIP_NULL=0`).
+    pub(crate) fn drops(&self, command: &Command) -> bool {
+        let null = match command {
+            Command::Dispatch { .. } | Command::DispatchIndirect { .. } => self.compute,
+            c => self.graphics && crate::stream_opt::is_draw(c),
+        };
+        null && enabled()
     }
 }

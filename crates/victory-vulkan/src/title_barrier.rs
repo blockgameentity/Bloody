@@ -22,11 +22,23 @@ use crate::command::Barrier;
 use crate::stream::Command;
 use crate::stream_opt::WorkStages;
 
+mod columns;
+mod covering;
+mod judged;
+pub(crate) mod ledger;
 pub(crate) mod narrow;
 #[cfg(test)]
 mod hb;
 #[cfg(test)]
+mod hb_live;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_frame;
+#[cfg(test)]
+mod tests_ledger;
+#[cfg(test)]
+mod tests_live;
 #[cfg(test)]
 mod tests_narrow;
 
@@ -399,9 +411,11 @@ pub(crate) struct NarrowCtx<'a> {
     pub allow_dst: bool,
     pub elide: Option<&'a crate::frame_graph::elide::Plan>,
     pub starts_batch: &'a dyn Fn(usize) -> bool,
+    pub ledger: &'a mut ledger::Ledger,
 }
 
-/// Full narrowing pass for title barrier command `barriers`:
+/// Full narrowing pass for title barrier command `barriers`: by the [`ledger`] when it is on and no
+/// conditional block follows ([`judged`]), else
 /// 1. Generic `Barrier::Memory` narrowing via `stream_opt::narrow_barriers_cow` using `domains`
 ///    (when `VICTORY_BARRIER_NARROW_SCOPED` is enabled) so prior covering `MemoryScoped` barriers
 ///    also prevent stale producer domains from widening generic barriers to `mixed`.
@@ -412,14 +426,20 @@ pub(crate) fn narrowed_full_cow<'a>(
     dirty: &mut WorkStages,
     mut has_conditional_after: impl FnMut() -> bool,
     clamp: &mut crate::indirect_clamp::gpu::Replay<'_>,
-    ctx: NarrowCtx<'_>,
+    mut ctx: NarrowCtx<'_>,
 ) -> Cow<'a, [Barrier]> {
     let src_on = narrow::narrow_scoped_enabled();
     let dst_on = ctx.allow_dst && narrow::narrow_dst_enabled();
-    if !src_on && !dst_on {
+    if !src_on && !dst_on && !ctx.ledger.is_on() {
         return narrowed_cow(barriers, dirty, has_conditional_after, clamp);
     }
     let cond = has_conditional_after();
+    if ctx.ledger.is_on() && !cond {
+        let result = judged::title(barriers, clamp, &mut ctx);
+        *dirty = ctx.domains.to_work_stages();
+        barrier_census::title(if result.is_empty() { Fate::Narrowed } else { Fate::Recorded });
+        return result;
+    }
     let orig_dirty = *dirty;
     // Feed the tighter `domains` mask into `narrow_barriers_cow` when producer narrowing is on.
     let mut eff_dirty = if src_on {
@@ -488,6 +508,7 @@ pub(crate) fn narrowed_full_cow<'a>(
         Some(v) => Cow::Owned(v),
         None => base,
     };
+    result.iter().for_each(|b| ctx.ledger.issued(b));
     clamp.note_recorded(&result);
     barrier_census::title(if result.is_empty() { Fate::Narrowed } else { Fate::Recorded });
     result
@@ -544,6 +565,7 @@ pub fn fields() -> Vec<(String, u64)> {
     .map(|(n, c)| (n.to_string(), c.load(Relaxed)))
     .collect();
     out.extend(narrow::fields());
+    out.extend(judged::fields());
     out.push((
         "barrier_title_same_layout_elided".to_string(),
         crate::frame_graph::elide::same_layout_elided_total(),

@@ -19,6 +19,7 @@
 #[cfg(test)]
 mod barrier_census;
 pub mod analysis;
+mod batch;
 pub mod capture_shaders;
 pub mod elide;
 pub mod graph;

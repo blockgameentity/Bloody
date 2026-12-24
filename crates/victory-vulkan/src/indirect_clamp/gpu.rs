@@ -1,6 +1,5 @@
 //! The clamp's device side: the compute pipelines, the scratch ring, the
-//! statistics slots, and the replay that records a [`Batch`] and redirects
-//! the commands it covers.
+//! statistics slots, and the dispatches of one [`Batch`].
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
@@ -10,17 +9,17 @@ use ash::vk;
 use ash::vk::Handle as _;
 use parking_lot::Mutex;
 
-use super::log::{Args, BATCHES, DISPATCHES, DRAW_BATCHES, GROUPS, Note, RECORDS, SAMPLES, SKIPPED, TABLE_DISPATCHES, account};
+use super::log::{Args, BATCHES, DISPATCHES, DRAW_BATCHES, GROUPS, Note, RECORDS, SAMPLES, TABLE_DISPATCHES, account};
 pub use super::log::{Namer, set_namer};
+pub use super::replay::Replay;
 use super::shader::{PUSH_BYTES, SPIRV};
 use super::pipelines::{pipeline, push_layout, table_pipeline};
 use super::table::{self, Addresses, Rule, Targets};
-use super::{Batch, Kind, Limits, Plan};
+use super::{Batch, Kind, Limits};
 use crate::command::{Barrier, CommandBuffer};
 use crate::device::Device;
 use crate::heap::Heap;
 use crate::resource::Class;
-use crate::stream::Command;
 use crate::stream_opt::WorkStages;
 
 /// Scratch ring bytes: a batch is 12 bytes a record, so even a 479-draw run
@@ -64,7 +63,7 @@ pub(crate) fn dispatch_limits(axis: [u32; 3], cap: u64) -> Limits {
     Limits { axis, total: if cap == 0 { u64::MAX } else { cap } }
 }
 
-struct Resources {
+pub(super) struct Resources {
     device_raw: u64,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
@@ -178,7 +177,7 @@ fn build(device: &Device) -> Result<Resources, String> {
     })
 }
 
-fn resources(device: &Device) -> Option<Arc<Resources>> {
+pub(super) fn resources(device: &Device) -> Option<Arc<Resources>> {
     let mut guard = RES.lock();
     let raw = device.device().handle().as_raw();
     if let Some(Some(r)) = guard.as_ref()
@@ -199,8 +198,17 @@ fn resources(device: &Device) -> Option<Arc<Resources>> {
 }
 
 impl Resources {
+    /// Whether there is a shader for vertex-draw records.
+    pub(super) fn clamps_draws(&self) -> bool {
+        self.draw_pipeline.is_some()
+    }
+
+    pub(super) fn ring_buffer(&self) -> Option<vk::Buffer> {
+        self.ring.buffer()
+    }
+
     /// `(offset, wrapped)`: the ring restarted at 0, so its old contents may still be read.
-    fn alloc(&self, bytes: u64) -> Option<(u64, bool)> {
+    pub(super) fn alloc(&self, bytes: u64) -> Option<(u64, bool)> {
         if bytes > RING_BYTES / 2 {
             return None;
         }
@@ -280,205 +288,6 @@ pub(crate) fn push_bytes(
     b
 }
 
-/// One stream's replay of a [`Plan`].
-pub struct Replay<'p> {
-    plan: &'p Plan,
-    bases: Vec<Option<u64>>,
-    ring: vk::Buffer,
-    writers: Vec<u64>,
-    /// Whether the last title memory barrier made writes visible to a compute storage read.
-    covered: bool,
-    /// Cached `VICTORY_CLAMP_PRE` scoped toggle for this stream recording.
-    scope_enabled: bool,
-    /// Cached device clamp resources for this stream recording (avoids locking `RES` per batch).
-    cached_res: Option<(u64, Option<Arc<Resources>>)>,
-    /// Per-stream buffer device address cache (buffers stay live for the recording).
-    addr_cache: std::collections::HashMap<vk::Buffer, u64>,
-    /// The stages with work no recorded title barrier ordered before a compute read yet
-    /// (`VICTORY_CLAMP_PRE=scoped`, [`super::scope`]) and the commands already noted into it.
-    since: super::scope::Since,
-    noted: usize,
-}
-
-impl<'p> Replay<'p> {
-    /// A replay with nothing recorded yet.
-    pub fn new(plan: &'p Plan) -> Self {
-        super::log::SKIPPED_NULL.fetch_add(u64::from(plan.skipped_null), Relaxed);
-        Replay {
-            plan,
-            bases: if plan.batches.is_empty() { Vec::new() } else { vec![None; plan.batches.len()] },
-            ring: vk::Buffer::null(),
-            writers: Vec::new(),
-            covered: false,
-            scope_enabled: super::scope::enabled(),
-            cached_res: None,
-            addr_cache: std::collections::HashMap::new(),
-            since: super::scope::Since::new(),
-            noted: 0,
-        }
-    }
-
-    /// Notes the commands before `upto` as work (once each), for the scoped drain.
-    #[inline]
-    pub fn note_work_upto(&mut self, commands: &[Command], upto: usize) {
-        if !self.scope_enabled || self.plan.batches.is_empty() {
-            return;
-        }
-        let end = upto.min(commands.len());
-        while self.noted < end {
-            let cmd = &commands[self.noted];
-            if crate::bisect::enabled(cmd, self.noted) {
-                self.since.work(cmd);
-            }
-            self.noted += 1;
-        }
-    }
-
-    /// Notes barriers as recorded (after elision and narrowing), for the scoped drain.
-    #[inline]
-    pub fn note_recorded(&mut self, barriers: &[Barrier]) {
-        if self.scope_enabled && !self.plan.batches.is_empty() && crate::bisect::barriers_enabled() {
-            barriers.iter().for_each(|b| self.since.barrier(b));
-        }
-    }
-
-    /// Remembers a compute pipeline bind, to name the likely writer of args.
-    pub fn note_compute_bind(&mut self, pipeline: vk::Pipeline) {
-        let raw = pipeline.as_raw();
-        self.writers.retain(|w| *w != raw);
-        self.writers.push(raw);
-        if self.writers.len() > 3 {
-            self.writers.remove(0);
-        }
-    }
-
-    /// Notes a title barrier command (as recorded, after any elision): [`super::Barriers::Title`]
-    /// leans on it for the clamp's own read of the records, which only a barrier whose consumer
-    /// side includes a compute shader storage read provides ([`super::covers_clamp_read`]).
-    pub fn note_barriers(&mut self, barriers: &[Barrier]) {
-        if barriers.iter().any(super::covers_clamp_read) {
-            self.covered = true;
-        } else if barriers.iter().any(|b| !matches!(b, Barrier::Image { .. })) {
-            self.covered = false;
-        }
-    }
-
-    /// Whether the plan has a batch in front of command `index`.
-    #[inline]
-    pub fn starts_batch(&self, index: usize) -> bool {
-        self.plan.batch_at(index).is_some()
-    }
-
-    /// Records the batches in front of `index`, if the plan has any and the
-    /// device can run them (the pass must be closed). Returns whether it recorded one,
-    /// which is when the caller must put back its own compute state.
-    ///
-    /// `dirty` is the work recorded since the stream's last barrier: in
-    /// [`super::Barriers::Title`] mode the batch waits for that and nothing else.
-    pub fn run(&mut self, commands: &CommandBuffer<'_>, index: usize, dirty: WorkStages) -> bool {
-        let plan = self.plan;
-        let mut ran = false;
-        for (b, batch) in plan.batches_at(index) {
-            ran |= self.run_one(commands, b, batch, dirty);
-        }
-        ran
-    }
-
-    fn run_one(&mut self, commands: &CommandBuffer<'_>, b: usize, batch: &Batch, dirty: WorkStages) -> bool {
-        if commands.pass_is_open() {
-            return false;
-        }
-        let device = commands.backend_device();
-        let dev_raw = device.device().handle().as_raw();
-        let res = match &self.cached_res {
-            Some((cached_dev, res)) if *cached_dev == dev_raw => res.as_ref(),
-            _ => {
-                let loaded = resources(device);
-                self.cached_res = Some((dev_raw, loaded));
-                self.cached_res.as_ref().and_then(|(_, r)| r.as_ref())
-            }
-        };
-        let Some(res) = res else {
-            SKIPPED.fetch_add(1, Relaxed);
-            return false;
-        };
-        if batch.kind == Kind::Draw && res.draw_pipeline.is_none() {
-            SKIPPED.fetch_add(1, Relaxed);
-            return false;
-        }
-        let Some((base, wrapped)) = res.alloc(batch.bytes) else {
-            SKIPPED.fetch_add(1, Relaxed);
-            return false;
-        };
-        let Some(ring_buffer) = res.ring.buffer() else {
-            return false;
-        };
-        self.ring = ring_buffer;
-        record(
-            commands,
-            device,
-            res,
-            batch,
-            (base, wrapped),
-            &self.writers,
-            (dirty, self.covered),
-            self.scope_enabled,
-            &self.since,
-            &mut self.addr_cache,
-        );
-        self.bases[b] = Some(base);
-        true
-    }
-
-    /// The command to record in place of `command` once its batch ran.
-    pub fn rewrite(&self, index: usize, command: &Command) -> Option<Command> {
-        let r = self.plan.redirect(index)?;
-        let base = self.bases[r.batch]?;
-        let ring = self.ring;
-        let at = base + r.dst;
-        let count_at = r.count_dst.map(|c| base + c);
-        Some(match command {
-            Command::DrawMeshTasksIndirect { count, .. } => Command::DrawMeshTasksIndirect {
-                buffer: ring,
-                offset: at,
-                count: *count,
-            },
-            Command::DrawMeshTasksIndirectCount { max_count, .. } => {
-                Command::DrawMeshTasksIndirectCount {
-                    buffer: ring,
-                    offset: at,
-                    count_buffer: ring,
-                    count_offset: count_at?,
-                    max_count: *max_count,
-                }
-            }
-            Command::DispatchIndirect { .. } => Command::DispatchIndirect {
-                buffer: ring,
-                offset: at,
-            },
-            Command::DrawIndirect { count, .. } => Command::DrawIndirect { buffer: ring, offset: at, count: *count },
-            Command::DrawIndexedIndirect { count, .. } => {
-                Command::DrawIndexedIndirect { buffer: ring, offset: at, count: *count }
-            }
-            Command::DrawIndirectCount { max_count, .. } => Command::DrawIndirectCount {
-                buffer: ring,
-                offset: at,
-                count_buffer: ring,
-                count_offset: count_at?,
-                max_count: *max_count,
-            },
-            Command::DrawIndexedIndirectCount { max_count, .. } => Command::DrawIndexedIndirectCount {
-                buffer: ring,
-                offset: at,
-                count_buffer: ring,
-                count_offset: count_at?,
-                max_count: *max_count,
-            },
-            _ => return None,
-        })
-    }
-}
-
 /// Clamp batches recorded with no barrier in front (`VICTORY_DISPATCH_BARRIERS=title`).
 pub static ELIDED_PRE: AtomicU64 = AtomicU64::new(0);
 
@@ -509,20 +318,17 @@ pub(crate) fn address(device: &Device, buffer: vk::Buffer) -> u64 {
     unsafe { device.device().get_buffer_device_address(&info) }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record(
+/// Records `batch`'s dispatches, its copies landing at `base` of the ring. The barriers around them
+/// are the caller's ([`super::replay`]).
+pub(super) fn record(
     commands: &CommandBuffer<'_>,
-    device: &Device,
     res: &Resources,
     batch: &Batch,
-    (base, wrapped): (u64, bool),
+    base: u64,
     writers: &[u64],
-    (dirty, covered): (WorkStages, bool),
-    scope_enabled: bool,
-    since: &super::scope::Since,
     addr_cache: &mut std::collections::HashMap<vk::Buffer, u64>,
 ) {
-    use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+    let device = commands.backend_device();
     let (limits, plain) = match batch.kind {
         Kind::Mesh => (res.mesh, res.pipeline),
         Kind::Dispatch => (res.dispatch, res.pipeline),
@@ -556,19 +362,6 @@ fn record(
     });
     let ring_addr = res.ring.address().unwrap_or(0) + base;
     let stats_addr = res.stats.address().unwrap_or(0) + slot as u64 * SLOT_BYTES;
-    // Everything before (the culling kernels that wrote the records, the
-    // draws that read the ring's last contents) is ordered before the clamp.
-    let pre = if scope_enabled {
-        since.barrier_for_batch(wrapped)
-    } else {
-        pre_barrier(super::barriers(), wrapped, dirty, covered)
-    };
-    crate::barrier_census::clamp_pre(pre.as_ref());
-    if let Some(pre) = pre {
-        commands.barrier(&[pre]);
-    } else {
-        ELIDED_PRE.fetch_add(1, Relaxed);
-    }
     let raw = device.device();
     let cb = commands.raw();
     // SAFETY: recording is open outside a pass; the pipeline and layout match.
@@ -586,13 +379,6 @@ fn record(
     if res.table.is_some() {
         TABLE_DISPATCHES.fetch_add(u64::from(made), Relaxed);
     }
-    commands.barrier(&[Barrier::MemoryScoped {
-        src_stage: S::COMPUTE_SHADER,
-        dst_stage: S::DRAW_INDIRECT,
-        src_access: A::SHADER_STORAGE_WRITE,
-        dst_access: A::INDIRECT_COMMAND_READ,
-    }]);
-    crate::barrier_census::clamp_post();
     BATCHES.fetch_add(1, Relaxed);
     if batch.kind == Kind::Draw {
         DRAW_BATCHES.fetch_add(1, Relaxed);
@@ -604,16 +390,3 @@ fn record(
     );
 }
 
-#[cfg(test)]
-impl Replay<'_> {
-    /// Whether the last title memory barrier covers the clamp's read.
-    pub(super) fn covered(&self) -> bool {
-        self.covered
-    }
-
-    /// Pretends batch `b` was recorded at ring offset `base` of `ring`.
-    pub(super) fn assume(&mut self, b: usize, base: u64, ring: vk::Buffer) {
-        self.bases[b] = Some(base);
-        self.ring = ring;
-    }
-}

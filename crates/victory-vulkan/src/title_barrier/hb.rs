@@ -32,27 +32,28 @@ pub struct Access {
 pub type Accesses = HashMap<usize, Vec<Access>>;
 
 #[derive(Clone, Copy, Debug)]
-struct Dep {
+pub(super) struct Dep {
     /// Named stages: the access scopes are limited to these.
-    src: S,
-    dst: S,
+    pub(super) src: S,
+    pub(super) dst: S,
     /// With the logically earlier / later stages: the execution scopes.
-    src_exec: S,
-    dst_exec: S,
-    src_access: A,
-    dst_access: A,
+    pub(super) src_exec: S,
+    pub(super) dst_exec: S,
+    pub(super) src_access: A,
+    pub(super) dst_access: A,
     /// `Some` for an image barrier: the image its memory scopes are limited to.
-    image: Option<u64>,
+    pub(super) image: Option<u64>,
 }
 
-enum Item {
+#[derive(Debug)]
+pub(super) enum Item {
     Work(usize),
     Batch(Vec<Dep>),
 }
 
 /// A stream as issued.
 pub struct Issued {
-    items: Vec<Item>,
+    pub(super) items: Vec<Item>,
 }
 
 fn dep(src: S, dst: S, src_access: A, dst_access: A, image: Option<u64>) -> Dep {
@@ -68,7 +69,7 @@ fn dep(src: S, dst: S, src_access: A, dst_access: A, image: Option<u64>) -> Dep 
     }
 }
 
-fn lower_barrier(b: &Barrier) -> Dep {
+pub(super) fn lower_barrier(b: &Barrier) -> Dep {
     use ash::vk::Handle;
     match *b {
         Barrier::Memory { src_access, dst_access } => dep(S::ALL_COMMANDS, S::ALL_COMMANDS, src_access, dst_access, None),
@@ -522,7 +523,7 @@ fn issue_narrowed_inner(
 }
 
 impl Issued {
-    fn position(&self, command: usize) -> Option<usize> {
+    pub(super) fn position(&self, command: usize) -> Option<usize> {
         self.items.iter().position(|i| matches!(i, Item::Work(c) if *c == command))
     }
 

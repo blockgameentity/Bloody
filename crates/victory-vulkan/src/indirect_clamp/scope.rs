@@ -117,6 +117,16 @@ impl Since {
         Since::default()
     }
 
+    /// Only `stages` are unordered.
+    pub(crate) fn only(stages: S) -> Since {
+        Since(stages)
+    }
+
+    /// Work in `stages` ran.
+    pub(crate) fn add(&mut self, stages: S) {
+        self.0 |= stages;
+    }
+
     /// The stages still unordered.
     pub fn stages(&self) -> S {
         self.0

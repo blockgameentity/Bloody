@@ -855,6 +855,12 @@ impl Stream {
         let coalesce = barrier_coalesce_enabled();
         let reopen_dispatch = dispatch_reopen_enabled();
         let skip_noop_close = crate::title_barrier::skip_noop_close_enabled();
+        // What is ordered already (`VICTORY_BARRIER_LEDGER`). Told of every barrier and every piece of
+        // work below; the pending set must fold barriers for it to know what the driver gets.
+        let mut ledger = crate::title_barrier::ledger::Ledger::new(
+            coalesce && crate::bisect::barriers_enabled() && crate::title_barrier::ledger::enabled(),
+        );
+        let mut null_binds = crate::indirect_clamp::Null::default();
         let mut desc_state = crate::descriptor::bound::CommandBindState::default();
         let mut nulls = crate::null_census::Census::new();
         // `VICTORY_BARRIER_RANGES`: title barriers between dispatches whose buffer ranges do not conflict.
@@ -873,9 +879,14 @@ impl Stream {
                             run: &mut Vec<&crate::copy_memory::MemoryCopy>,
                             pending: &mut crate::stream_opt::PendingBarriers,
                             dirty: &mut crate::stream_opt::WorkStages,
-                            domains: &mut crate::title_barrier::narrow::DomainState| {
+                            domains: &mut crate::title_barrier::narrow::DomainState,
+                            ledger: &mut crate::title_barrier::ledger::Ledger| {
             if !run.is_empty() {
                 pending.flush(commands);
+                ledger.flush();
+                if !commands.pass_is_open() && run.iter().any(|c| c.size != 0) {
+                    ledger.copies();
+                }
                 crate::copy_memory::record_run(commands, run);
                 run.clear();
                 *dirty = dirty.union(crate::stream_opt::WorkStages::TRANSFER);
@@ -917,6 +928,7 @@ impl Stream {
                 if commands.pass_is_open() {
                     if open.holds_clear(*image, area, *value) {
                         crate::target_layout::record_clear_area(commands, *image, *format, *value, area, &open);
+                        ledger.graphics();
                         dirty = dirty.union(crate::stream_opt::WorkStages::GRAPHICS);
                         domains.note_stages(crate::stream_opt::WorkStages::GRAPHICS);
                     } else {
@@ -925,15 +937,16 @@ impl Stream {
                         commands.end_rendering();
                         has_draw_in_pass = false;
                         crate::barrier_census::pass_closed(crate::barrier_census::Close::Clear);
-                        pending.push(commands, open.close_barriers(), coalesce);
+                        push_close(commands, &mut open, &mut pending, &mut ledger, coalesce);
                         if !deferred_pass_barriers.is_empty() {
                             pending.push(commands, std::mem::take(&mut deferred_pass_barriers), coalesce);
                         }
                         reopen_pending = last_begin;
-                        flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains);
+                        flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
                         crate::stream_clear::clear_outside_pass(
                             commands, *image, *format, *value, area, &mut open, &mut pending, coalesce,
                         );
+                        ledger.outside_clear();
                         dirty = dirty.union(crate::stream_opt::WorkStages::TRANSFER);
                         domains.note_stages(crate::stream_opt::WorkStages::TRANSFER);
                     }
@@ -941,7 +954,9 @@ impl Stream {
                     && crate::stream_clear::begin_holds(begin, *image, area, *value)
                 {
                     reopen_pending = None;
-                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains);
+                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
+                    ledger.opens(begin);
+                    ledger.graphics();
                     let extra_skips = record_begin_target(
                         begin,
                         commands,
@@ -978,10 +993,11 @@ impl Stream {
                     dirty = dirty.union(crate::stream_opt::WorkStages::GRAPHICS);
                     domains.note_stages(crate::stream_opt::WorkStages::GRAPHICS);
                 } else {
-                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains);
+                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
                     crate::stream_clear::clear_outside_pass(
                         commands, *image, *format, *value, area, &mut open, &mut pending, coalesce,
                     );
+                    ledger.outside_clear();
                     dirty = dirty.union(crate::stream_opt::WorkStages::TRANSFER);
                     domains.note_stages(crate::stream_opt::WorkStages::TRANSFER);
                 }
@@ -994,7 +1010,7 @@ impl Stream {
                 continue;
             }
             if !run.is_empty() && !commands.pass_is_open() {
-                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains);
+                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
             }
             if let Command::Barrier(barriers) = command {
                 use crate::title_barrier::{NarrowCtx, has_draw_after_in_pass, is_noop_barrier, is_trailing_in_pass, kept, narrowed_full_cow};
@@ -1006,6 +1022,7 @@ impl Stream {
                 if commands.pass_is_open() && !in_title_pass {
                     // `BeginRendering` pass (non-title): keep legacy guard.
                     domains.mark_all();
+                    ledger.disable();
                     command.record_with_desc_state(commands, &mut desc_state)?;
                     continue;
                 }
@@ -1021,12 +1038,12 @@ impl Stream {
                     commands.end_rendering();
                     has_draw_in_pass = false;
                     crate::barrier_census::pass_closed(crate::barrier_census::Close::Barrier);
-                    pending.push(commands, open.close_barriers(), coalesce);
+                    push_close(commands, &mut open, &mut pending, &mut ledger, coalesce);
                     if !deferred_pass_barriers.is_empty() {
                         pending.push(commands, std::mem::take(&mut deferred_pass_barriers), coalesce);
                     }
                     reopen_pending = last_begin;
-                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains);
+                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
                 }
                 let narrowed = narrowed_full_cow(
                     &barriers,
@@ -1045,6 +1062,7 @@ impl Stream {
                         allow_dst: allow_drop,
                         elide: elide.as_ref(),
                         starts_batch: &starts_batch,
+                        ledger: &mut ledger,
                     },
                 );
                 if can_defer_or_skip {
@@ -1063,7 +1081,7 @@ impl Stream {
                     commands.end_rendering();
                     has_draw_in_pass = false;
                     crate::barrier_census::pass_closed(crate::barrier_census::Close::Barrier);
-                    pending.push(commands, open.close_barriers(), coalesce);
+                    push_close(commands, &mut open, &mut pending, &mut ledger, coalesce);
                     if !deferred_pass_barriers.is_empty() {
                         pending.push(commands, std::mem::take(&mut deferred_pass_barriers), coalesce);
                     }
@@ -1085,15 +1103,19 @@ impl Stream {
                     if !matches!(command, Command::BeginTarget { .. }) {
                         crate::barrier_census::pass_closed(crate::barrier_census::Close::Clamp);
                     }
-                    pending.push(commands, open.close_barriers(), coalesce);
+                    push_close(commands, &mut open, &mut pending, &mut ledger, coalesce);
                     if !deferred_pass_barriers.is_empty() {
                         pending.push(commands, std::mem::take(&mut deferred_pass_barriers), coalesce);
                     }
                     reopen_pending = last_begin;
                 }
-                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains);
-                pending.flush(commands);
-                if clamp.run(commands, command_index, dirty) {
+                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
+                if !clamp.shares() {
+                    pending.flush(commands);
+                }
+                let ran = clamp.run(commands, command_index, dirty, Some((&mut pending, coalesce)));
+                ledger.clamp(clamp.drains(), clamp.shares());
+                if ran {
                     // The batch bound its own compute pipeline and push
                     // constants: put the title's back.
                     for again in last_cbind.into_iter().chain(last_cpush.iter().copied()) {
@@ -1118,12 +1140,12 @@ impl Stream {
                     commands.end_rendering();
                     has_draw_in_pass = false;
                     crate::barrier_census::pass_closed(crate::barrier_census::Close::Dispatch);
-                    pending.push(commands, open.close_barriers(), coalesce);
+                    push_close(commands, &mut open, &mut pending, &mut ledger, coalesce);
                     if !deferred_pass_barriers.is_empty() {
                         pending.push(commands, std::mem::take(&mut deferred_pass_barriers), coalesce);
                     }
                     reopen_pending = last_begin;
-                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains);
+                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
                 }
                 pending.flush(commands);
                 redirected
@@ -1141,6 +1163,7 @@ impl Stream {
                 }
                 dirty = dirty.union(crate::stream_opt::command_work_stages(command));
                 domains.note_command(command);
+                ledger.command(command, null_binds.drops(command));
                 continue;
             }
             if matches!(command, Command::EndRendering) {
@@ -1151,7 +1174,7 @@ impl Stream {
                 skip_cursor = 0;
                 if commands.pass_is_open() {
                     commands.end_rendering();
-                    pending.push(commands, open.close_barriers(), coalesce);
+                    push_close(commands, &mut open, &mut pending, &mut ledger, coalesce);
                 }
                 if !deferred_pass_barriers.is_empty() {
                     pending.push(commands, std::mem::take(&mut deferred_pass_barriers), coalesce);
@@ -1164,12 +1187,12 @@ impl Stream {
                 has_draw_in_pass = false;
                 if commands.pass_is_open() {
                     commands.end_rendering();
-                    pending.push(commands, open.close_barriers(), coalesce);
+                    push_close(commands, &mut open, &mut pending, &mut ledger, coalesce);
                 }
                 if !deferred_pass_barriers.is_empty() {
                     pending.push(commands, std::mem::take(&mut deferred_pass_barriers), coalesce);
                 }
-                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains);
+                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
                 let pass_cmp = pass_depth_compare(&self.commands, command_index);
                 let prepared = if let Command::BeginTarget {
                     color,
@@ -1207,6 +1230,14 @@ impl Stream {
                     |i| clamp.starts_batch(i),
                 );
                 let mut front = Vec::new();
+                // The attachments' transitions go to the driver before what is in `front`, or with
+                // it when none of them waits for anything (`record_begin_target_prepared`).
+                if let Some((opens, ..)) = &prepared {
+                    ledger.images(opens);
+                    if !opens.iter().all(|b| matches!(b, Barrier::Image { src, .. } if src.is_empty())) {
+                        ledger.flush();
+                    }
+                }
                 let starts_batch = |i: usize| clamp_plan.batch_at(i).is_some();
                 for &index in &early {
                     use crate::title_barrier::{NarrowCtx, kept, narrowed_full_cow};
@@ -1230,11 +1261,14 @@ impl Stream {
                                 allow_dst: true,
                                 elide: elide.as_ref(),
                                 starts_batch: &starts_batch,
+                                ledger: &mut ledger,
                             },
                         );
                         if !narrowed.is_empty() {
                             if front.is_empty() {
-                                front.push(crate::title_barrier::empty_close_order(command));
+                                let close = crate::title_barrier::empty_close_order(command);
+                                ledger.issued(&close);
+                                front.push(close);
                             }
                             for &b in narrowed.iter() {
                                 crate::stream_opt::coalesce_one(&mut front, b);
@@ -1263,8 +1297,9 @@ impl Stream {
                     front,
                     |commands| {
                         if let Some(batch_idx) = early_clamp
-                            && clamp.run(commands, batch_idx, dirty)
+                            && clamp.run(commands, batch_idx, dirty, None)
                         {
+                            ledger.clamp(clamp.drains(), false);
                             for again in last_cbind.into_iter().chain(last_cpush.iter().copied()) {
                                 again.record_with_desc_state(commands, &mut desc_state)?;
                             }
@@ -1274,6 +1309,7 @@ impl Stream {
                         Ok(())
                     },
                 )?;
+                ledger.graphics();
                 crate::title_barrier::merge_skips(&mut skipped_clears, &early);
                 skip_cursor = 0;
                 last_begin = Some(command);
@@ -1315,6 +1351,7 @@ impl Stream {
                 skipped_clears.clear();
                 skip_cursor = 0;
                 pending.flush(commands);
+                ledger.disable();
                 command.record_with_desc_state(commands, &mut desc_state)?;
                 commands.set_stencil_reference(stencil_reference);
                 if let Some(bind) = held.take() {
@@ -1337,7 +1374,9 @@ impl Stream {
                 && !commands.pass_is_open()
                 && let Some(begin) = reopen_pending.take()
             {
-                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains);
+                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
+                ledger.opens(begin);
+                ledger.graphics();
                 record_begin_target(
                     begin,
                     commands,
@@ -1430,6 +1469,8 @@ impl Stream {
             }
             dirty = dirty.union(crate::stream_opt::command_work_stages(command));
             domains.note_command(command);
+            null_binds.note(command);
+            ledger.command(command, null_binds.drops(command));
             match command {
                 Command::BindPipeline {
                     point: vk::PipelineBindPoint::GRAPHICS,
@@ -1463,13 +1504,13 @@ impl Stream {
             commands.end_rendering();
         }
         if open.has_attachments() {
-            pending.push(commands, open.close_barriers(), coalesce);
+            push_close(commands, &mut open, &mut pending, &mut ledger, coalesce);
         }
         if !deferred_pass_barriers.is_empty() {
             pending.push(commands, std::mem::take(&mut deferred_pass_barriers), coalesce);
         }
         if !run.is_empty() {
-            flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains);
+            flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
         }
         pending.flush(commands);
         if let Some(w) = crumbs {
@@ -1823,6 +1864,19 @@ pub(crate) fn record_begin_target(
         |_| Ok(()),
     )
     .unwrap_or_default()
+}
+
+/// Hands the transitions of the pass that just ended to the pending set.
+fn push_close(
+    commands: &CommandBuffer<'_>,
+    open: &mut crate::target_layout::OpenPass,
+    pending: &mut crate::stream_opt::PendingBarriers,
+    ledger: &mut crate::title_barrier::ledger::Ledger,
+    coalesce: bool,
+) {
+    let barriers = open.close_barriers();
+    ledger.images(&barriers);
+    pending.push(commands, barriers, coalesce);
 }
 
 type PreparedBeginTarget = (

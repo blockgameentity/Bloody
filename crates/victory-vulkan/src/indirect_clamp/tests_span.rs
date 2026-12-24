@@ -253,7 +253,7 @@ fn precise_without_a_hint_is_exact() {
 
 #[test]
 fn precise_counts_direct_dispatches_and_forgets_at_a_barrier() {
-    use super::plan_oracle;
+    use super::{plan_joined, plan_oracle};
     let w = [(0x500, 16)];
     let cmds = [
         bind(9), hint(Some(&[]), Some((0x500, 12))), ind(0),
@@ -262,8 +262,11 @@ fn precise_counts_direct_dispatches_and_forgets_at_a_barrier() {
         title_barrier(),
         bind(9), hint(Some(&[]), Some((0x500, 12))), ind(24), // new span, writer forgotten
     ];
-    let p = plan_oracle(&cmds, Barriers::Precise, &oracle);
-    assert_eq!(p.batches.len(), 3);
+    assert_eq!(plan_joined(&cmds, Barriers::Precise, &oracle, false).batches.len(), 3);
+    // Joined, the span behind the writer goes on over the barrier: nothing in it writes 0x500.
+    let p = plan_joined(&cmds, Barriers::Precise, &oracle, true);
+    assert_eq!((p.batches.len(), p.joined), (2, 1));
+    assert_eq!(p.redirect(8).unwrap().batch, p.redirect(12).unwrap().batch);
     // A pipeline that cannot write is ignored whatever the hint says.
     let ro = [bind(9), hint(None, Some((0, 12))), ind(0), bind(9), hint(None, Some((0, 12))), ind(12)];
     assert_eq!(plan_oracle(&ro, Barriers::Precise, &oracle).batches.len(), 1);
@@ -334,7 +337,11 @@ fn has_arg_dep(
     }
 }
 
-fn ref_precise_batches(cmds: &[Command]) -> Vec<(usize, Vec<usize>)> {
+fn ends_span(cmd: &Command, join: bool) -> bool {
+    matches!(cmd, Command::CopyBuffer { .. }) || !join && matches!(cmd, Command::Barrier(_) | Command::EndRendering)
+}
+
+fn ref_precise_batches(cmds: &[Command], join: bool) -> Vec<(usize, Vec<usize>)> {
     use super::precise::DispatchHint;
     let mut batches = Vec::new();
     let (mut cur_items, mut span_writers) = (Vec::<usize>::new(), Vec::<(bool, Option<DispatchHint>)>::new());
@@ -343,7 +350,7 @@ fn ref_precise_batches(cmds: &[Command]) -> Vec<(usize, Vec<usize>)> {
         if let Command::BindPipeline { point: vk::PipelineBindPoint::COMPUTE, pipeline, .. } = cmd {
             compute = pipeline.as_raw();
         }
-        if !cur_items.is_empty() && matches!(cmd, Command::Barrier(_) | Command::CopyBuffer { .. } | Command::EndRendering) {
+        if !cur_items.is_empty() && ends_span(cmd, join) {
             batches.push((cur_items[0], std::mem::take(&mut cur_items)));
             span_writers.clear();
         }
@@ -374,14 +381,19 @@ fn ref_precise_batches(cmds: &[Command]) -> Vec<(usize, Vec<usize>)> {
 }
 
 fn assert_precise_differential(cmds: &[Command]) {
-    use super::plan_oracle;
-    let precise = plan_oracle(cmds, Barriers::Precise, &oracle);
-    let precise_again = plan_oracle(cmds, Barriers::Precise, &oracle);
+    assert_differential(cmds, false);
+    assert_differential(cmds, true);
+}
+
+fn assert_differential(cmds: &[Command], join: bool) {
+    use super::{plan_joined, plan_oracle};
+    let precise = plan_joined(cmds, Barriers::Precise, &oracle, join);
+    let precise_again = plan_joined(cmds, Barriers::Precise, &oracle, join);
     assert_eq!(precise.batches, precise_again.batches, "planner must be deterministic");
     for i in 0..cmds.len() {
         assert_eq!(precise.redirect(i), precise_again.redirect(i));
     }
-    let expected = ref_precise_batches(cmds);
+    let expected = ref_precise_batches(cmds, join);
     assert_eq!(precise.batches.len(), expected.len());
     for (b_idx, (exp_start, exp_items)) in expected.iter().enumerate() {
         assert_eq!(precise.batches[b_idx].start, *exp_start);
@@ -409,7 +421,7 @@ fn assert_precise_differential(cmds: &[Command]) {
             let b = &precise.batches[r.batch];
             assert!(b.kind == Kind::Dispatch && b.start <= j);
             for i in b.start..j {
-                assert!(!matches!(cmds[i], Command::Barrier(_) | Command::CopyBuffer { .. } | Command::EndRendering));
+                assert!(!ends_span(&cmds[i], join));
                 if matches!(cmds[i], Command::Dispatch { .. } | Command::DispatchIndirect { .. }) {
                     assert!(!has_arg_dep(oracle(pipe_at[i]), hint_at[i], hint_at[j]), "batch {} crossed real dependency {i}->{j}", r.batch);
                 }
@@ -434,7 +446,7 @@ fn assert_precise_differential(cmds: &[Command]) {
     let title = plan_oracle(cmds, Barriers::Title, &oracle);
     let exact = plan_oracle(cmds, Barriers::Exact, &oracle);
     let all = plan_oracle(cmds, Barriers::All, &oracle);
-    assert!(title.batches.len() <= precise.batches.len() && exact.batches.len() <= all.batches.len());
+    assert!((join || title.batches.len() <= precise.batches.len()) && exact.batches.len() <= all.batches.len());
     if !super::writes::same_pipeline_ok() {
         assert!(precise.batches.len() <= exact.batches.len());
     }

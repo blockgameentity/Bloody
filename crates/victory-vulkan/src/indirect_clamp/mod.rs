@@ -40,6 +40,7 @@ use ash::vk;
 
 use crate::stream::Command;
 
+mod ahead;
 pub mod draw;
 pub mod gpu;
 mod log;
@@ -49,8 +50,10 @@ mod null_skip;
 mod one_dim;
 mod pipelines;
 pub mod precise;
+mod replay;
 pub mod scope;
 pub mod shader;
+mod switches;
 mod table;
 mod table_shader;
 pub mod writes;
@@ -62,6 +65,8 @@ pub(crate) mod tests;
 mod tests_null;
 #[cfg(test)]
 mod tests_hoist;
+#[cfg(test)]
+mod tests_ahead;
 #[cfg(test)]
 mod tests_draw;
 #[cfg(test)]
@@ -78,7 +83,9 @@ pub use null_skip::enabled as skip_null_enabled;
 pub use one_dim::clamp_record;
 pub(crate) use table::keep_push;
 pub use scope::covers_clamp_read;
-use emit::emit;
+pub(crate) use ahead::POST;
+pub(crate) use null_skip::Null;
+use emit::{draw_item, emit};
 
 /// Bytes of one mesh-task or dispatch argument record (three `u32`).
 pub const RECORD: u64 = 12;
@@ -264,6 +271,8 @@ pub struct Batch {
     /// Raw handles of the graphics pipelines bound at the batch's draws (first three, for the
     /// log: the consumer of a zeroed record).
     pub consumers: Vec<u64>,
+    /// Where the records lie in the title's memory; `None`: not known for all of them.
+    pub records: Option<Vec<precise::Record>>,
 }
 
 /// Where one command's arguments went.
@@ -284,6 +293,8 @@ pub struct Plan {
     redirects: HashMap<usize, Redirect>,
     /// Indirect commands left without a batch because their pipeline bind is null ([`null_skip`]).
     pub skipped_null: u32,
+    /// Indirect dispatches that share a batch with one on the other side of a barrier or pass edge.
+    pub joined: u32,
 }
 
 impl Plan {
@@ -317,6 +328,8 @@ struct Item {
     /// Words of one record (3, 4 or 5).
     words: u32,
     count: Option<(vk::Buffer, u64)>,
+    /// Where the record lies in title memory, when the recorder said.
+    record: Option<precise::Record>,
 }
 
 /// Commands a run of draws may contain without anything being written that
@@ -351,36 +364,6 @@ fn note_consumer(list: &mut Vec<u64>, bound: u64) {
     }
 }
 
-/// The indirect draw `command` as a run item: `(item, is a vertex draw)`.
-fn draw_item(index: usize, command: &Command) -> Option<(Item, bool)> {
-    let item = |buffer: &vk::Buffer, offset: &u64, records: u32, words: u32, count: Option<(vk::Buffer, u64)>| Item {
-        index,
-        src: *buffer,
-        src_offset: *offset,
-        records,
-        words,
-        count,
-    };
-    let (it, vertex) = match command {
-        Command::DrawMeshTasksIndirect { buffer, offset, count } => (item(buffer, offset, *count, 3, None), false),
-        Command::DrawMeshTasksIndirectCount { buffer, offset, count_buffer, count_offset, max_count } => {
-            (item(buffer, offset, *max_count, 3, Some((*count_buffer, *count_offset))), false)
-        }
-        Command::DrawIndirect { buffer, offset, count } => (item(buffer, offset, *count, DRAW_WORDS, None), true),
-        Command::DrawIndexedIndirect { buffer, offset, count } => {
-            (item(buffer, offset, *count, INDEXED_WORDS, None), true)
-        }
-        Command::DrawIndirectCount { buffer, offset, count_buffer, count_offset, max_count } => {
-            (item(buffer, offset, *max_count, DRAW_WORDS, Some((*count_buffer, *count_offset))), true)
-        }
-        Command::DrawIndexedIndirectCount { buffer, offset, count_buffer, count_offset, max_count } => {
-            (item(buffer, offset, *max_count, INDEXED_WORDS, Some((*count_buffer, *count_offset))), true)
-        }
-        _ => return None,
-    };
-    (1..=MAX_RECORDS).contains(&it.records).then_some((it, vertex))
-}
-
 /// Plans the clamp for `commands`.
 ///
 /// A run is the commands from one indirect draw to the next command that can
@@ -404,7 +387,14 @@ pub fn plan_with(commands: &[Command], mode: Barriers) -> Plan {
 /// [`plan_with`] with the answer to "may the compute pipeline with this raw handle write
 /// memory" given ([`Barriers::Exact`] asks it).
 pub fn plan_oracle(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -> bool) -> Plan {
-    let mut plan = place_batches(commands, mode, may_write);
+    plan_joined(commands, mode, may_write, scope::enabled() && switches::join())
+}
+
+/// [`plan_oracle`], and whether a [`Barriers::Precise`] span goes on over barriers
+/// ([`switches::join`]). The clamp's own drain must then know every writer the barriers in between
+/// would have ordered, which only the scoped one does.
+pub(crate) fn plan_joined(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -> bool, join: bool) -> Plan {
+    let mut plan = place_batches(commands, mode, may_write, join);
     if hoist::enabled() {
         hoist::apply(&mut plan, commands);
     }
@@ -414,10 +404,10 @@ pub fn plan_oracle(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64)
 /// [`plan_with`] with every batch still in front of its first indirect command.
 #[cfg(test)]
 pub(crate) fn plan_unhoisted(commands: &[Command], mode: Barriers) -> Plan {
-    place_batches(commands, mode, &|pipeline| writes::of(pipeline).any())
+    place_batches(commands, mode, &|pipeline| writes::of(pipeline).any(), scope::enabled() && switches::join())
 }
 
-fn place_batches(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -> bool) -> Plan {
+fn place_batches(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -> bool, join: bool) -> Plan {
     let mut plan = Plan::default();
     if !enabled() {
         return plan;
@@ -425,6 +415,8 @@ fn place_batches(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -
     let spans = mode != Barriers::All;
     let exact = mode == Barriers::Exact;
     let precise = mode == Barriers::Precise;
+    let join = join && precise;
+    let mut crossed = false;
     let mut wr = precise::Writers::default();
     let mut hint: Option<&precise::DispatchHint> = None;
     // The compute pipeline bound, and whether a dispatch of the open span may have written.
@@ -443,13 +435,16 @@ fn place_batches(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -
         if let Command::BindPipeline { point: vk::PipelineBindPoint::COMPUTE, pipeline, .. } = command {
             compute = vk::Handle::as_raw(*pipeline);
         }
-        if spans && !run.disp.is_empty() && !continues_span(command) {
+        if spans && !run.disp.is_empty() && !(continues_span(command) || join && run.disp.len() < MAX_SPAN && crosses_span(command)) {
             let disp = std::mem::take(&mut run.disp);
             emit(&mut plan, Kind::Dispatch, disp, Vec::new());
         }
         if run.disp.is_empty() {
             writers.clear();
             wr.clear();
+            crossed = false;
+        } else {
+            crossed |= !continues_span(command);
         }
         let drawn = if in_conditional { None } else { draw_item(index, command) };
         match command {
@@ -459,6 +454,7 @@ fn place_batches(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -
                 plan.skipped_null += 1;
             }
             Command::DispatchIndirect { buffer, offset } if !in_conditional => {
+                let h = hint.take();
                 let item = Item {
                     index,
                     src: *buffer,
@@ -466,10 +462,10 @@ fn place_batches(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -
                     records: 1,
                     words: 3,
                     count: None,
+                    record: h.and_then(precise::DispatchHint::record),
                 };
                 let mut disp = std::mem::take(&mut run.disp);
                 flush(&mut plan, &mut run);
-                let h = hint.take();
                 // An earlier dispatch of the span may have written this record.
                 let conflict = if precise {
                     !disp.is_empty() && wr.conflicts(h)
@@ -481,6 +477,8 @@ fn place_batches(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -
                     writers.clear();
                     wr.clear();
                 }
+                plan.joined += u32::from(crossed && !disp.is_empty());
+                crossed = false;
                 run.disp = disp;
                 if spans {
                     writes::note_writer(&mut writers, exact && may_write(compute), compute);
@@ -496,7 +494,7 @@ fn place_batches(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -
             // open dispatch span's say (the title would have put a barrier in between).
             Command::Dispatch { .. } if spans && !in_conditional => {
                 writes::note_writer(&mut writers, exact && !run.disp.is_empty() && may_write(compute), compute);
-                if precise && !run.disp.is_empty() {
+                if precise && !run.disp.is_empty() && !(join && skip_null && null.compute()) {
                     wr.note(may_write(compute), hint);
                 }
                 hint = None;
@@ -544,6 +542,20 @@ fn place_batches(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -
 fn continues_span(command: &Command) -> bool {
     matches!(command, Command::Dispatch { .. } | Command::DispatchIndirect { .. })
         || crate::stream_opt::is_pure_state(command)
+}
+
+/// Most dispatches in one span that crosses barriers.
+const MAX_SPAN: usize = 4096;
+
+/// Commands a [`Barriers::Precise`] span may go on over ([`switches::join`]): they write no buffer.
+/// The barrier may be there to order a dispatch before a record's read, but that dispatch either
+/// ends the span (it may write a later record, [`precise::Writers`]) or ran before the span, where
+/// the drain in front of the batch waits for it ([`ahead`]).
+fn crosses_span(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Barrier { .. } | Command::BeginTarget { .. } | Command::EndRendering | Command::ClearTarget { .. }
+    )
 }
 
 fn flush(plan: &mut Plan, run: &mut Run) {

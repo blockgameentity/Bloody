@@ -3,6 +3,7 @@
 use ash::vk;
 
 use super::{Batch, Group, Item, Kind, MERGE_GAP, Plan, Redirect};
+use crate::stream::Command;
 
 fn align16(v: u64) -> u64 {
     (v + 15) & !15
@@ -101,5 +102,37 @@ pub(super) fn emit(plan: &mut Plan, kind: Kind, items: Vec<Item>, consumers: Vec
         groups,
         bytes,
         consumers,
+        records: items.iter().map(|i| i.record).collect(),
     });
+}
+
+/// The indirect draw `command` as a run item: `(item, is a vertex draw)`.
+pub(super) fn draw_item(index: usize, command: &Command) -> Option<(Item, bool)> {
+    let item = |buffer: &vk::Buffer, offset: &u64, records: u32, words: u32, count: Option<(vk::Buffer, u64)>| Item {
+        index,
+        src: *buffer,
+        src_offset: *offset,
+        records,
+        words,
+        count,
+        record: None,
+    };
+    let (it, vertex) = match command {
+        Command::DrawMeshTasksIndirect { buffer, offset, count } => (item(buffer, offset, *count, 3, None), false),
+        Command::DrawMeshTasksIndirectCount { buffer, offset, count_buffer, count_offset, max_count } => {
+            (item(buffer, offset, *max_count, 3, Some((*count_buffer, *count_offset))), false)
+        }
+        Command::DrawIndirect { buffer, offset, count } => (item(buffer, offset, *count, super::DRAW_WORDS, None), true),
+        Command::DrawIndexedIndirect { buffer, offset, count } => {
+            (item(buffer, offset, *count, super::INDEXED_WORDS, None), true)
+        }
+        Command::DrawIndirectCount { buffer, offset, count_buffer, count_offset, max_count } => {
+            (item(buffer, offset, *max_count, super::DRAW_WORDS, Some((*count_buffer, *count_offset))), true)
+        }
+        Command::DrawIndexedIndirectCount { buffer, offset, count_buffer, count_offset, max_count } => {
+            (item(buffer, offset, *max_count, super::INDEXED_WORDS, Some((*count_buffer, *count_offset))), true)
+        }
+        _ => return None,
+    };
+    (1..=super::MAX_RECORDS).contains(&it.records).then_some((it, vertex))
 }

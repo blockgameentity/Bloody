@@ -132,7 +132,7 @@ fn batch(kind: Kind, mut groups: Vec<Group>) -> Batch {
             bytes += 16;
         }
     }
-    Batch { start: 0, kind, groups, bytes, consumers: Vec::new() }
+    Batch { start: 0, kind, groups, bytes, consumers: Vec::new(), records: None }
 }
 
 fn rule(limits: &Limits) -> Rule<'_> {
