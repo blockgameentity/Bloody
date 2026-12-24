@@ -148,6 +148,27 @@ pub(super) fn encode_tex_slot(
     view_dxgi: u32,
     shape: ViewShape,
 ) -> u32 {
+    encode_tex_slot_for(slot, desc, plane, view_dxgi, shape, ViewUse::Sampled(None))
+}
+
+/// What the stamped slot is for, as far as `DEPTH_IMAGE_BIT` cares.
+#[derive(Clone, Copy)]
+pub(super) enum ViewUse {
+    /// An SRV, with the key of the target that owns the image it shows when the caller knows it.
+    Sampled(Option<usize>),
+    /// A UAV: always a colour view (a depth resource's is its colour twin, `depth_twin`).
+    Storage,
+}
+
+/// [`encode_tex_slot`] for a caller that knows the view's use.
+fn encode_tex_slot_for(
+    slot: u32,
+    desc: Option<&crate::resource::ResourceDesc>,
+    plane: crate::target::Plane,
+    view_dxgi: u32,
+    shape: ViewShape,
+    used: ViewUse,
+) -> u32 {
     if slot == 0 {
         return 0;
     }
@@ -181,7 +202,7 @@ pub(super) fn encode_tex_slot(
         },
     );
     let mut encoded = slot | dim_bits;
-    if sampler_state_on() && is_depth_view(desc, plane, view_dxgi) {
+    if sampler_state_on() && depth_bit(desc, image_fmt, plane, view_dxgi, shape, used) {
         encoded |= victory_vulkan::pipeline::DEPTH_IMAGE_BIT;
     }
     if is_uint {
@@ -404,7 +425,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
             let slot = crate::pipeline::vulkan::bind_sampled_texture(res, first, plane, view_dxgi, shape);
             retry_binding = slot == 0 && desc.is_some_and(|d| d.vulkan_image().is_ok());
             memo.resource_texture(res, slot);
-            encode_tex_slot(slot, desc.as_ref(), plane, view_dxgi, shape)
+            encode_tex_slot_for(slot, desc.as_ref(), plane, view_dxgi, shape, ViewUse::Sampled(Some(res)))
         }
         View::Unordered(res, _, uav_desc) if res != 0 && target_host.is_none() => {
             let view_dxgi = uav_desc.map_or(0, |d| d[0]);
@@ -414,7 +435,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
             super::table_shared::note_texture(res, true);
             let slot = crate::pipeline::vulkan::bind_storage_texture(res, first, view_dxgi, shape);
             memo.storage_texture(res, slot);
-            let enc = encode_tex_slot(slot, desc.as_ref(), crate::target::Plane::Default, view_dxgi, shape);
+            let enc = encode_tex_slot_for(slot, desc.as_ref(), crate::target::Plane::Default, view_dxgi, shape, ViewUse::Storage);
             let (enc, width) = super::texbuf::apply(res as u64, enc, desc.as_ref(), view_dxgi, dev_addr, first);
             texbuf_width = width;
             enc
@@ -464,7 +485,9 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
                 });
                 0
             };
-            encode_tex_slot(slot, Some(&desc), plane, view_dxgi, shape)
+            // The image the view shows: a GPU-written alias's when there is one.
+            let owner = (slot != 0).then(|| crate::hazard::placed_owner(addr, &desc));
+            encode_tex_slot_for(slot, Some(&desc), plane, view_dxgi, shape, ViewUse::Sampled(owner))
         }
         View::Placed(true, res_words, view_words) if res_words[0] != 1 => {
             let addr = u64::from(view_words[10]) | (u64::from(view_words[11]) << 32);
@@ -479,7 +502,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
                 crate::pipeline::vulkan::bind_storage_placed(addr, &desc, first, view_dxgi, shape)
             };
             memo.storage_texture(addr as usize, slot);
-            let enc = encode_tex_slot(slot, Some(&desc), crate::target::Plane::Default, view_dxgi, shape);
+            let enc = encode_tex_slot_for(slot, Some(&desc), crate::target::Plane::Default, view_dxgi, shape, ViewUse::Storage);
             let (enc, width) = super::texbuf::apply(addr, enc, Some(&desc), view_dxgi, dev_addr, first);
             texbuf_width = width;
             enc
@@ -568,8 +591,91 @@ mod tests;
 #[path = "stamp_bench.rs"]
 mod bench;
 
-/// Whether the view a slot is stamped for samples a depth format, the one a
-/// comparison sampler may read (`DEPTH_IMAGE_BIT`).
+/// `VICTORY_DEPTH_VIEW_BACKING` (default on): `DEPTH_IMAGE_BIT` follows the format
+/// of the image the view shows, not the SRV's colour spelling of it (`R16_UNORM`
+/// of a `D16_UNORM` shadow map). `0`/`off`/`false`: [`is_depth_view`] alone.
+fn depth_view_backing_on() -> bool {
+    #[cfg(test)]
+    if DEPTH_VIEW_BACKING_OFF_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| depth_view_backing_from(std::env::var("VICTORY_DEPTH_VIEW_BACKING").ok().as_deref()))
+}
+
+fn depth_view_backing_from(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| ["0", "off", "false"].iter().any(|off| v.trim().eq_ignore_ascii_case(off)))
+}
+
+#[cfg(test)]
+pub(super) static DEPTH_VIEW_BACKING_OFF_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Depth flags stamped (whole stamps only, memo hits not counted); those the old
+/// rule would not have set; those it set that the image refuses.
+static DEPTH_VIEWS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn count_depth_view(flag: bool, old: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        crate::counters::register_provider(|out| {
+            let names = ["stamp.depth_view_total", "stamp.depth_view_from_backing", "stamp.depth_view_refused_by_backing"];
+            out.extend(names.iter().zip(&DEPTH_VIEWS).map(|(name, n)| ((*name).to_owned(), n.load(Relaxed))));
+        });
+    });
+    for (n, hit) in DEPTH_VIEWS.iter().zip([flag, flag && !old, old && !flag]) {
+        if hit {
+            n.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// Whether the slot gets `DEPTH_IMAGE_BIT`. `desc_fmt` is the raw `VkFormat` of
+/// the image `desc` becomes, the answer when no target says otherwise.
+fn depth_bit(
+    desc: Option<&crate::resource::ResourceDesc>,
+    desc_fmt: Option<i32>,
+    plane: crate::target::Plane,
+    view_dxgi: u32,
+    shape: ViewShape,
+    used: ViewUse,
+) -> bool {
+    let old = is_depth_view(desc, plane, view_dxgi);
+    if !depth_view_backing_on() {
+        if old {
+            count_depth_view(true, true);
+        }
+        return old;
+    }
+    let flag = match used {
+        // Only these formats spell a view of a depth image: no lookup for the rest.
+        ViewUse::Sampled(owner) if matches!(view_dxgi, 0 | 19..=22 | 39..=47 | 53..=59 | 118..=120) => owner
+            .and_then(crate::target::info_of_key)
+            .map(|info| info.bits)
+            .or(desc_fmt)
+            .map_or(old, |bits| {
+                backing_is_depth(ash::vk::Format::from_raw(bits), plane, view_dxgi, shape.swizzle)
+            }),
+        ViewUse::Sampled(_) | ViewUse::Storage => false,
+    };
+    if flag || old {
+        count_depth_view(flag, old);
+    }
+    flag
+}
+
+/// Whether a sampled view of an image in `format` has the depth aspect a
+/// comparison sampler needs: not the stencil plane, and red still the depth
+/// (an SRV mapping that moves it keeps the software compare).
+fn backing_is_depth(format: ash::vk::Format, plane: crate::target::Plane, view_dxgi: u32, swizzle: u16) -> bool {
+    victory_vulkan::format::has_depth_aspect(format)
+        && plane != crate::target::Plane::Stencil
+        && !victory_vulkan::format::is_stencil_srv(view_dxgi)
+        && matches!(swizzle & 7, 0 | 1)
+}
+
+/// The rule of `VICTORY_DEPTH_VIEW_BACKING=0`: the view's format as spelled, and
+/// the image's only when the view names none.
 fn is_depth_view(
     desc: Option<&crate::resource::ResourceDesc>,
     plane: crate::target::Plane,

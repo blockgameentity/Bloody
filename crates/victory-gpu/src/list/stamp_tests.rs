@@ -526,3 +526,103 @@ fn placed_texture_uav_with_dev_addr_is_not_texbuf_tagged() {
     crate::pipeline::vulkan::forget_texture_slots(placed_addr as usize);
     retire_imports(placed_addr, u64::from(total_sz.max(4096)));
 }
+
+/// Sampler state on and, when asked, the backing rule off; both restored on drop.
+struct DepthSwitches;
+impl DepthSwitches {
+    fn set(backing_off: bool) -> Self {
+        super::SAMPLER_STATE_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
+        super::DEPTH_VIEW_BACKING_OFF_TEST.store(backing_off, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+impl Drop for DepthSwitches {
+    fn drop(&mut self) {
+        super::SAMPLER_STATE_TEST.store(false, std::sync::atomic::Ordering::Relaxed);
+        super::DEPTH_VIEW_BACKING_OFF_TEST.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn flagged(desc: &crate::resource::ResourceDesc, view_dxgi: u32, used: ViewUse) -> bool {
+    let plane = crate::target::Plane::from_dxgi(view_dxgi);
+    let word = encode_tex_slot_for(9, Some(desc), plane, view_dxgi, ViewShape::PLAIN, used);
+    word & victory_vulkan::pipeline::DEPTH_IMAGE_BIT != 0
+}
+
+fn tex(format: u32, flags: u32) -> crate::resource::ResourceDesc {
+    crate::resource::ResourceDesc::sampled(format, 256, 256).with_mips_and_flags(1, flags)
+}
+
+fn depth_counter(name: &str) -> u64 {
+    crate::counters::fields().into_iter().find_map(|(k, v)| (k == name).then_some(v)).unwrap_or(0)
+}
+
+#[test]
+fn a_colour_spelled_srv_of_a_depth_image_carries_the_depth_flag() {
+    let _serial = crate::test_serial::lock();
+    let _on = DepthSwitches::set(false);
+    let srv = ViewUse::Sampled(None);
+    // `ALLOW_DEPTH_STENCIL` (0x2) makes the typeless families depth images.
+    let shadow = [(tex(53, 2), 56), (tex(55, 2), 56), (tex(39, 2), 41), (tex(40, 2), 41), (tex(19, 2), 41), (tex(44, 2), 46)];
+    let before = depth_counter("stamp.depth_view_from_backing");
+    for (desc, view) in shadow {
+        assert!(flagged(&desc, view, srv), "view {view}");
+    }
+    // All but the last (`R24_UNORM_X8`, a depth code) are flags the old rule missed.
+    assert_eq!(depth_counter("stamp.depth_view_from_backing") - before, 5);
+    assert!(depth_counter("stamp.depth_view_total") >= 6);
+    for (desc, view) in [(tex(56, 0), 56), (tex(53, 0), 56), (tex(41, 0), 41), (tex(39, 4), 41), (tex(39, 0), 0)] {
+        assert!(!flagged(&desc, view, srv), "colour image, view {view}");
+    }
+    // A depth code over a colour image is no depth view either.
+    assert!(!flagged(&tex(39, 0), 40, srv));
+    assert!(!flagged(&tex(19, 2), 22, srv), "stencil plane");
+    let stencil = encode_tex_slot(9, Some(&tex(19, 2)), crate::target::Plane::Stencil, 0, ViewShape::PLAIN);
+    assert_eq!(stencil & victory_vulkan::pipeline::DEPTH_IMAGE_BIT, 0);
+}
+
+#[test]
+fn a_uav_of_a_depth_resource_is_its_colour_twin() {
+    let _serial = crate::test_serial::lock();
+    let _on = DepthSwitches::set(false);
+    for view in [0, 41, 56] {
+        assert!(!flagged(&tex(39, 2), view, ViewUse::Storage), "view {view}");
+    }
+}
+
+/// The image's format decides, whatever the SRV's description says (a GPU-written alias).
+#[test]
+fn the_backing_image_and_the_red_mapping_decide_the_depth_flag() {
+    use ash::vk::Format as F;
+    use crate::target::Plane;
+    for f in [F::D16_UNORM, F::D32_SFLOAT, F::D32_SFLOAT_S8_UINT, F::D24_UNORM_S8_UINT] {
+        assert!(backing_is_depth(f, Plane::Default, 56, 0), "{f:?}");
+        assert!(!backing_is_depth(f, Plane::Stencil, 0, 0), "{f:?}");
+        assert!(!backing_is_depth(f, Plane::Default, 47, 0), "{f:?}");
+    }
+    for f in [F::R16_UNORM, F::R32_SFLOAT] {
+        assert!(!backing_is_depth(f, Plane::Default, 56, 0));
+        assert!(!backing_is_depth(f, Plane::Depth, 40, 0));
+    }
+    // Red from red (identity or explicit R) compares; red from G, zero or one does not.
+    assert!(backing_is_depth(F::D32_SFLOAT, Plane::Default, 41, 1));
+    for red in [2, 5, 6] {
+        assert!(!backing_is_depth(F::D32_SFLOAT, Plane::Default, 41, red));
+    }
+}
+
+#[test]
+fn depth_view_backing_off_is_the_old_rule() {
+    let _serial = crate::test_serial::lock();
+    let _off = DepthSwitches::set(true);
+    let srv = ViewUse::Sampled(None);
+    assert!(!flagged(&tex(53, 2), 56, srv));
+    assert!(!flagged(&tex(39, 2), 41, srv));
+    // The old rule believes a depth code, and the description when the view names no format.
+    assert!(flagged(&tex(39, 0), 40, srv));
+    assert!(flagged(&tex(39, 2), 0, ViewUse::Storage));
+    for off in ["0", "off", " FALSE "] {
+        assert!(!depth_view_backing_from(Some(off)));
+    }
+    assert!(depth_view_backing_from(None) && depth_view_backing_from(Some("1")));
+}
