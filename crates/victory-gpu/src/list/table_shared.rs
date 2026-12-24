@@ -185,6 +185,50 @@ pub(super) fn note_texture(key: usize, volatile: bool) {
     });
 }
 
+/// Stack 1024-bit Bloom filter (2 probes, zero heap alloc, zero TLS) to avoid
+/// O(N*M) linear scans when deduplicating wide texture dependency batches.
+struct TexBloom([u64; 16]);
+
+impl TexBloom {
+    #[inline]
+    fn new() -> Self {
+        Self([0; 16])
+    }
+
+    #[inline]
+    fn hash(key: usize) -> (usize, u64, usize, u64) {
+        let h = (key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let h2 = h.rotate_left(31).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let b0 = (h >> 54) as usize; // 10 bits: 0..1024
+        let b1 = (h2 >> 54) as usize;
+        (b0 >> 6, 1u64 << (b0 & 63), b1 >> 6, 1u64 << (b1 & 63))
+    }
+
+    #[inline]
+    fn insert(&mut self, key: usize) {
+        let (w0, m0, w1, m1) = Self::hash(key);
+        self.0[w0] |= m0;
+        self.0[w1] |= m1;
+    }
+
+    /// Returns `true` if `key` is definitely absent (and records it in the filter).
+    #[inline]
+    fn test_and_set_absent(&mut self, key: usize) -> bool {
+        let (w0, m0, w1, m1) = Self::hash(key);
+        let absent = (self.0[w0] & m0) == 0 || (self.0[w1] & m1) == 0;
+        if absent {
+            self.0[w0] |= m0;
+            self.0[w1] |= m1;
+        }
+        absent
+    }
+    /// Returns `true` if `key` is absent from `existing` (and records it in the filter).
+    #[inline]
+    fn should_push(&mut self, existing: &[Tex], key: usize) -> bool {
+        self.test_and_set_absent(key) || !existing.iter().any(|t| t.key == key)
+    }
+}
+
 /// Appends a batch of already-validated texture dependencies emitted by `scan_batch_record_raw`
 /// under a single TLS borrow of `USED`.
 #[inline]
@@ -194,9 +238,22 @@ pub(super) fn note_texture_batch(items: &[victory_blood::stamp_memo::RecordedTex
     }
     USED.with(|u| {
         let mut u = u.borrow_mut();
+        if u.len() + items.len() <= 8 {
+            for item in items {
+                let key = item.key as usize;
+                if key != 0 && !u.iter().any(|t| t.key == key) {
+                    u.push(Tex { key, epoch: item.epoch, volatile: item.volatile != 0 });
+                }
+            }
+            return;
+        }
+        let mut bloom = TexBloom::new();
+        for t in u.iter() {
+            bloom.insert(t.key);
+        }
         for item in items {
             let key = item.key as usize;
-            if key != 0 && !u.iter().any(|t| t.key == key) {
+            if key != 0 && bloom.should_push(&u, key) {
                 u.push(Tex { key, epoch: item.epoch, volatile: item.volatile != 0 });
             }
         }
@@ -753,14 +810,63 @@ fn used_textures(prev: Option<Prev>, reuse: Option<SmallVec<[Tex; 16]>>) -> Smal
         if all.capacity() < all.len() + u.len() {
             all.reserve(u.len());
         }
-        for t in u.iter().copied() {
-            if !all.iter().any(|o| o.key == t.key) {
-                all.push(t);
+        if all.len() + u.len() <= 8 {
+            for t in u.iter().copied() {
+                if !all.iter().any(|o| o.key == t.key) {
+                    all.push(t);
+                }
+            }
+        } else {
+            let mut bloom = TexBloom::new();
+            for o in all.iter() {
+                bloom.insert(o.key);
+            }
+            for t in u.iter().copied() {
+                if bloom.should_push(&all, t.key) {
+                    all.push(t);
+                }
             }
         }
         u.clear();
         all
     })
+}
+
+#[test]
+fn note_texture_batch_dedups_small_and_large_batches() {
+    use victory_blood::stamp_memo::RecordedTex;
+    USED.with(|u| u.borrow_mut().clear());
+    let small = [
+        RecordedTex { key: 0, epoch: 1, volatile: 0 },
+        RecordedTex { key: 10, epoch: 2, volatile: 0 },
+        RecordedTex { key: 20, epoch: 3, volatile: 1 },
+        RecordedTex { key: 10, epoch: 9, volatile: 1 },
+    ];
+    note_texture_batch(&small);
+    let after_small: Vec<(usize, u32, bool)> =
+        USED.with(|u| u.borrow().iter().map(|t| (t.key, t.epoch, t.volatile)).collect());
+    assert_eq!(after_small, vec![(10, 2, false), (20, 3, true)]);
+
+    // Wide batch (>8) with zeros, existing keys, internal duplicates, and 150 distinct keys.
+    let mut large = Vec::new();
+    large.push(RecordedTex { key: 0, epoch: 0, volatile: 0 });
+    large.push(RecordedTex { key: 10, epoch: 99, volatile: 1 });
+    for k in 100usize..250 {
+        large.push(RecordedTex { key: k as u64, epoch: k as u32, volatile: (k & 1) as u32 });
+        if k % 5 == 0 {
+            large.push(RecordedTex { key: k as u64, epoch: 999, volatile: 1 });
+        }
+    }
+    note_texture_batch(&large);
+    let got: Vec<(usize, u32, bool)> =
+        USED.with(|u| u.borrow().iter().map(|t| (t.key, t.epoch, t.volatile)).collect());
+    assert_eq!(got.len(), 2 + 150);
+    assert_eq!(got[0], (10, 2, false));
+    assert_eq!(got[1], (20, 3, true));
+    for (i, k) in (100usize..250).enumerate() {
+        assert_eq!(got[2 + i], (k, k as u32, (k & 1) != 0));
+    }
+    USED.with(|u| u.borrow_mut().clear());
 }
 
 #[cfg(test)]

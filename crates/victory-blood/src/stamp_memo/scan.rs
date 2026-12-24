@@ -302,6 +302,98 @@ impl BloodStampMemo {
         }
     }
 
+    /// Invokes the compact 1-pointer (`%rdi`, zero stack spills) Blood v0.0.22 AVX2
+    /// `victory_blood_stamp_scan_record_compact` kernel using a pre-populated [`RecordScanArgs`].
+    ///
+    /// # Safety
+    /// Every non-zero pointer in `args` must be valid for the duration of the call with
+    /// capacities matching `args.mask`, `args.n_slots`, `args.out_tex_cap`, and `args.trans_bits_len`,
+    /// and the fixed-size global table lengths (`FREES_LEN`, `EPOCH_LEN`, `DIRTY_WORDS`, `UNINDEXED_WORDS`).
+    #[inline]
+    pub unsafe fn call_record_compact(args: &mut RecordScanArgs) -> Option<ScanStats> {
+        let ok = unsafe { victory_blood_stamp_scan_record_compact(args as *mut RecordScanArgs) };
+        if ok == 1 {
+            Some(ScanStats {
+                scanned_len: args.out_scanned_len as usize,
+                slow_count: args.out_slow_count as usize,
+                hits: args.out_hits,
+                kind0_hits: args.out_kind0_hits,
+                zeros: args.out_zeros,
+                stopped_foreign: args.out_stopped_foreign != 0,
+                tex_count: args.out_tex_count as usize,
+                renew_count: 0,
+                tile_revalidated: 0,
+                frame_refreshed: 0,
+                frame_shared: 0,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Populates a [`RecordScanArgs`] pointing at `self`'s current buffers and calls
+    /// [`Self::call_record_compact`].
+    ///
+    /// # Safety
+    /// Same as [`Self::scan_batch_record_raw`].
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn scan_batch_record_compact_raw(
+        &self,
+        frees_ptr: *const u32,
+        key_epochs_ptr: *const u32,
+        dirty_bits_ptr: *const u64,
+        unindexed_bits_ptr: *const u64,
+        trans_bits_ptr: *const u64,
+        trans_bits_len: usize,
+        table_words_ptr: *const u32,
+        n_slots: usize,
+        params: &ScanParams,
+        out_slow_ptr: *mut u32,
+        out_slow_cap: usize,
+        out_tex_ptr: *mut RecordedTex,
+        out_tex_cap: usize,
+    ) -> Option<ScanStats> {
+        debug_assert!(out_slow_cap >= n_slots);
+        let mut args = RecordScanArgs {
+            ctrl_ptr: self.ctrl.as_ptr() as u64,
+            hot_ptr: self.hot.as_ptr() as u64,
+            cold_ptr: self.cold.as_ptr() as u64,
+            frees_ptr: frees_ptr as u64,
+            key_epochs_ptr: key_epochs_ptr as u64,
+            dirty_bits_ptr: dirty_bits_ptr as u64,
+            unindexed_bits_ptr: unindexed_bits_ptr as u64,
+            trans_bits_ptr: trans_bits_ptr as u64,
+            table_words_ptr: table_words_ptr as u64,
+            out_slow_ptr: out_slow_ptr as u64,
+            out_tex_ptr: out_tex_ptr as u64,
+            mask: self.mask,
+            n_slots: n_slots as u64,
+            out_tex_cap: out_tex_cap as u64,
+            cur_gens: params.cur_gens,
+            cur_frame: params.cur_frame,
+            win_base: params.win_base,
+            win_size: params.win_size,
+            table_addr: params.table_addr,
+            heap_start: params.heap_start,
+            heap_end: params.heap_end,
+            heap_stride: params.heap_stride,
+            tile_gen: params.tile_gen,
+            tile_mirrors: params.tile_mirrors,
+            trans_bits_len: trans_bits_len as u64,
+            cfg_flags: params.cfg_flags,
+            pad: 0,
+            out_scanned_len: 0,
+            out_slow_count: 0,
+            out_hits: 0,
+            out_kind0_hits: 0,
+            out_zeros: 0,
+            out_stopped_foreign: 0,
+            out_tex_count: 0,
+        };
+        unsafe { Self::call_record_compact(&mut args) }
+    }
+
     /// Updates `cold[slot].tile_gen` for a slot index returned in `out_renew_ptr` by
     /// [`Self::scan_batch_record_reval_raw`] or [`Self::scan_batch_record_fast_raw`],
     /// strictly after the caller verified no race occurred.

@@ -795,85 +795,283 @@ fn bench_blood_vs_rust_record_scan() {
     let mut epochs = vec![0u32; EPOCH_LEN];
     let dirty = vec![0u64; DIRTY_WORDS];
     let unindexed = vec![!0u64; UNINDEXED_WORDS];
-    let mut memo = BloodStampMemo::new(12, 12);
     let eb = |key: u64| ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 48) as usize & 0xffff;
 
-    let mut table = vec![0u32; 16 * 8];
-    for s in 0..12u32 {
-        if s < 7 {
-            // CBV
+    let mut table = vec![0u32; 256 * 8];
+    let mut memo_big = BloodStampMemo::new(12, 12);
+    for s in 0..256u32 {
+        if s % 12 < 7 {
             let w1 = 100 + s;
             let w2 = (1u32 << 30) | (s + 1);
             let dev = 0xd000_0000 + u64::from(s) * 256;
             let target = 0x6000_0000 + u64::from(s) * 256;
-            memo.put(
-                &StampHot {
-                    key: record_key(w1, w2), dev, target, gens: 5, size: 256, word6: 16,
-                    flags: FLAG_HAS_TARGET, ..Default::default()
-                },
-                &StampCold::default(),
-            );
+            let h = StampHot {
+                key: record_key(w1, w2), dev, target, gens: 5, size: 256, word6: 16,
+                flags: FLAG_HAS_TARGET, ..Default::default()
+            };
+            memo_big.put(&h, &StampCold::default());
             write_slot(&mut table, s as usize, w1, w2, 256, dev, 16);
         } else {
-            // Texture
             let tk = 0x70_0000_0000u64 + u64::from(s) * 0x10000;
             epochs[eb(tk)] = 3;
             let w1 = 200 + s;
             let w2 = (2u32 << 30) | (s + 1);
-            memo.put(
-                &StampHot {
-                    key: record_key(w1, w2), frame: 12, word6: 0x1000 + s,
-                    flags: FLAG_HAS_KEYS | FLAG_TEX_NZ, epoch0: 3, ..Default::default()
-                },
-                &StampCold { key0: tk, tex: 0x1000 + s, ..Default::default() },
-            );
+            let h = StampHot {
+                key: record_key(w1, w2), frame: 12, word6: 0x1000 + s,
+                flags: FLAG_HAS_KEYS | FLAG_TEX_NZ, epoch0: 3, ..Default::default()
+            };
+            let c = StampCold { key0: tk, tex: 0x1000 + s, ..Default::default() };
+            memo_big.put(&h, &c);
             write_slot(&mut table, s as usize, w1, w2, 0, 0, 0x1000 + s);
         }
     }
-    table[12 * 8] = 0xdead_beef;
+    let mut slow = [0u32; 256];
+    let mut tex = [RecordedTex::default(); 512];
     let params = ScanParams {
         cur_gens: 5, cur_frame: 12,
         cfg_flags: CFG_RECORDING | CFG_KIND0_ON | CFG_TABLE_ALIGNED | CFG_TRACK_UNINDEXED,
         ..Default::default()
     };
-    let mut slow = [0u32; 16];
-    let mut tex = [RecordedTex::default(); 32];
-    let iters = 500_000usize;
 
-    let t0 = std::time::Instant::now();
-    let mut hits_r = 0u64;
-    for _ in 0..iters {
-        let st = unsafe {
+    for n_active in [12usize, 32, 64, 256] {
+        let cap = (n_active + 1).min(256);
+        let saved = table[n_active.min(255) * 8];
+        if n_active < 256 {
+            table[n_active * 8] = 0xdead_beef;
+        }
+        let iters = 2_400_000usize / n_active;
+        let t0 = std::time::Instant::now();
+        let mut hits_r = 0u64;
+        for _ in 0..iters {
+            let st = unsafe {
+                memo_big.scan_batch_record_raw(
+                    frees.as_ptr(), epochs.as_ptr(), dirty.as_ptr(), unindexed.as_ptr(),
+                    std::ptr::null(), 0, table.as_ptr(), cap, &params,
+                    slow.as_mut_ptr(), 256, tex.as_mut_ptr(), 512,
+                )
+            }.unwrap();
+            hits_r += st.hits;
+        }
+        let d_rust = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        let mut hits_b = 0u64;
+        for _ in 0..iters {
+            let st = unsafe {
+                memo_big.scan_batch_record_blood_raw(
+                    frees.as_ptr(), epochs.as_ptr(), dirty.as_ptr(), unindexed.as_ptr(),
+                    std::ptr::null(), 0, table.as_ptr(), cap, &params,
+                    slow.as_mut_ptr(), 256, tex.as_mut_ptr(), 512,
+                )
+            }.unwrap();
+            hits_b += st.hits;
+        }
+        let d_blood = t1.elapsed();
+
+        let mut args = RecordScanArgs {
+            ctrl_ptr: memo_big.ctrl.as_ptr() as u64,
+            hot_ptr: memo_big.hot.as_ptr() as u64,
+            cold_ptr: memo_big.cold.as_ptr() as u64,
+            frees_ptr: frees.as_ptr() as u64,
+            key_epochs_ptr: epochs.as_ptr() as u64,
+            dirty_bits_ptr: dirty.as_ptr() as u64,
+            unindexed_bits_ptr: unindexed.as_ptr() as u64,
+            trans_bits_ptr: 0,
+            table_words_ptr: table.as_ptr() as u64,
+            out_slow_ptr: slow.as_mut_ptr() as u64,
+            out_tex_ptr: tex.as_mut_ptr() as u64,
+            mask: memo_big.mask,
+            n_slots: cap as u64,
+            out_tex_cap: 512,
+            cur_gens: params.cur_gens,
+            cur_frame: params.cur_frame,
+            win_base: params.win_base,
+            win_size: params.win_size,
+            table_addr: params.table_addr,
+            heap_start: params.heap_start,
+            heap_end: params.heap_end,
+            heap_stride: params.heap_stride,
+            tile_gen: params.tile_gen,
+            tile_mirrors: params.tile_mirrors,
+            trans_bits_len: 0,
+            cfg_flags: params.cfg_flags,
+            ..Default::default()
+        };
+        let t2 = std::time::Instant::now();
+        let mut hits_cc = 0u64;
+        for _ in 0..iters {
+            let st = unsafe { BloodStampMemo::call_record_compact(&mut args) }.unwrap();
+            hits_cc += st.hits;
+        }
+        let d_cached = t2.elapsed();
+        if n_active < 256 {
+            table[n_active * 8] = saved;
+        }
+        assert_eq!(hits_r, hits_b);
+        assert_eq!(hits_r, hits_cc);
+        let ns_r = d_rust.as_nanos() as f64 / iters as f64;
+        let ns_b = d_blood.as_nanos() as f64 / iters as f64;
+        let ns_cc = d_cached.as_nanos() as f64 / iters as f64;
+        eprintln!(
+            "record_scan {n_active:3}-slot (4k-entry memo): Rust {ns_r:6.1} ns ({:4.2} ns/s) | Blood26 {ns_b:6.1} ns ({:4.2} ns/s, {:.2}x) | BloodCompact {ns_cc:6.1} ns ({:4.2} ns/s, {:.2}x)",
+            ns_r / n_active as f64,
+            ns_b / n_active as f64, ns_r / ns_b,
+            ns_cc / n_active as f64, ns_r / ns_cc,
+        );
+    }
+}
+
+#[test]
+fn scan_batch_record_compact_matches_rust_and_legacy_blood() {
+    let mut frees = vec![0u32; FREES_LEN];
+    let mut epochs = vec![0u32; EPOCH_LEN];
+    let mut dirty = vec![0u64; DIRTY_WORDS];
+    let unindexed = vec![!0u64; UNINDEXED_WORDS];
+    let trans_bits = [0b0101u64]; // slots 0 and 2 transient, slot 1 indexed
+    let mut memo = BloodStampMemo::new(6, 10);
+
+    let eb = |key: u64| ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 48) as usize & 0xffff;
+    let db = |key: u64| {
+        let mut x = key >> 4;
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        ((x >> 32) as usize) & 0x0f_ffff
+    };
+
+    // Slot 0: CBV hit
+    let k0 = record_key(10, (1u32 << 30) | 1);
+    memo.put(
+        &StampHot {
+            key: k0, dev: 0xd000_0100, target: 0x6000_0100, gens: 5, size: 256, word6: 16,
+            flags: FLAG_HAS_TARGET, ..Default::default()
+        },
+        &StampCold::default(),
+    );
+    // Slot 1: single-key volatile texture
+    let tk1 = 0x70_0001_0000u64;
+    epochs[eb(tk1)] = 4;
+    memo.put(
+        &StampHot {
+            key: record_key(20, (2u32 << 30) | 2), frame: 12, word6: 0x1111,
+            flags: FLAG_HAS_KEYS | FLAG_TEX_NZ | FLAG_VOLATILE, epoch0: 4, ..Default::default()
+        },
+        &StampCold { key0: tk1, tex: 0x1111, ..Default::default() },
+    );
+    // Slot 2: dual-key texture
+    let tk2a = 0x70_0002_0000u64;
+    let tk2b = 0x70_0003_0000u64;
+    epochs[eb(tk2a)] = 7;
+    epochs[eb(tk2b)] = 8;
+    memo.put(
+        &StampHot {
+            key: record_key(30, (2u32 << 30) | 3), frame: 12, word6: 0x2222,
+            flags: FLAG_HAS_KEYS | FLAG_HAS_KEY1 | FLAG_TEX_NZ, epoch0: 7, epoch1: 8, ..Default::default()
+        },
+        &StampCold { key0: tk2a, key1: tk2b, tex: 0x2222, ..Default::default() },
+    );
+    // Slot 3: kind0 valid
+    frees[40] = 2;
+    memo.put(
+        &StampHot {
+            key: record_key(40, 4), dev: 0xd000_0400, target: 0x6000_0400, gens: 5, size: 64, frees: 2,
+            word6: 0x3333, flags: FLAG_HAS_TARGET | FLAG_KIND0, ..Default::default()
+        },
+        &StampCold::default(),
+    );
+    // Slot 4: dirty texture -> slow
+    let tk4 = 0x70_0005_0000u64;
+    epochs[eb(tk4)] = 3;
+    let d4 = db(tk4);
+    dirty[d4 >> 6] |= 1u64 << (d4 & 63);
+    memo.put(
+        &StampHot {
+            key: record_key(50, (2u32 << 30) | 5), frame: 12, word6: 0x4444,
+            flags: FLAG_HAS_KEYS | FLAG_TEX_NZ, epoch0: 3, ..Default::default()
+        },
+        &StampCold { key0: tk4, tex: 0x4444, ..Default::default() },
+    );
+    // Slot 5: valid tile proof
+    memo.put(
+        &StampHot {
+            key: record_key(60, (1u32 << 30) | 6), dev: 0xe000_0000, target: 0x1_0000, size: 256,
+            gens: u64::MAX, flags: FLAG_HAS_TARGET | FLAG_HAS_TILE, ..Default::default()
+        },
+        &StampCold { tile_gen: 12, tile_mirrors: 5, full: 256, ..Default::default() },
+    );
+    // Slot 6: stale tile proof -> slow
+    memo.put(
+        &StampHot {
+            key: record_key(70, (1u32 << 30) | 7), dev: 0xe000_1000, target: 0x2_0000, size: 256,
+            gens: u64::MAX, flags: FLAG_HAS_TARGET | FLAG_HAS_TILE, ..Default::default()
+        },
+        &StampCold { tile_gen: 10, tile_mirrors: 5, full: 256, ..Default::default() },
+    );
+
+    let mut table = vec![0u32; 16 * 8];
+    write_slot(&mut table, 0, 10, (1u32 << 30) | 1, 256, 0xd000_0100, 16);
+    write_slot(&mut table, 1, 20, (2u32 << 30) | 2, 0, 0, 0x1111);
+    write_slot(&mut table, 2, 30, (2u32 << 30) | 3, 0, 0, 0x2222);
+    write_slot(&mut table, 3, 40, 4, 64, 0xd000_0400, 0x3333);
+    write_slot(&mut table, 4, 50, (2u32 << 30) | 5, 0, 0, 0x4444);
+    write_slot(&mut table, 5, 60, (1u32 << 30) | 6, 256, 0xe000_0000, 0);
+    write_slot(&mut table, 6, 70, (1u32 << 30) | 7, 256, 0xe000_1000, 0);
+    // Slots 7..11 are zero (tests 4-slot zero-skip)
+    // Slot 12: foreign terminator
+    table[12 * 8] = 0xdead_beef;
+
+    for (rec, heap_on, tex_cap) in [(false, false, 0usize), (true, false, 16), (true, false, 2), (true, true, 16)] {
+        let mut cfg = CFG_DIRTY_ANY | CFG_DIRTY_FILTER | CFG_KIND0_ON | CFG_TABLE_ALIGNED | CFG_TRACK_UNINDEXED;
+        if rec { cfg |= CFG_RECORDING; }
+        if heap_on { cfg |= CFG_TRANS_ON; }
+        let params = ScanParams {
+            cur_gens: 5,
+            cur_frame: 12,
+            win_base: 0xe000_0000,
+            win_size: 0x10_0000,
+            table_addr: if heap_on { 0x5000_0000 } else { 0 },
+            heap_start: if heap_on { 0x5000_0000 } else { 0 },
+            heap_end: if heap_on { 0x5000_0060 } else { 0 }, // covers slots 0, 1, 2
+            heap_stride: 32,
+            tile_gen: 12,
+            tile_mirrors: 5,
+            cfg_flags: cfg,
+            pad: 0,
+        };
+        let (mut sr, mut sb, mut sc) = ([0u32; 16], [0u32; 16], [0u32; 16]);
+        let (mut tr, mut tb, mut tc) = (
+            [RecordedTex::default(); 16],
+            [RecordedTex::default(); 16],
+            [RecordedTex::default(); 16],
+        );
+        let (tbp, tbl) = if heap_on { (trans_bits.as_ptr(), trans_bits.len()) } else { (std::ptr::null(), 0) };
+        let r = unsafe {
             memo.scan_batch_record_raw(
                 frees.as_ptr(), epochs.as_ptr(), dirty.as_ptr(), unindexed.as_ptr(),
-                std::ptr::null(), 0, table.as_ptr(), 16, &params,
-                slow.as_mut_ptr(), 16, tex.as_mut_ptr(), 32,
+                tbp, tbl, table.as_ptr(), 16, &params,
+                sr.as_mut_ptr(), 16, tr.as_mut_ptr(), tex_cap,
             )
         }.unwrap();
-        hits_r += st.hits;
-    }
-    let d_rust = t0.elapsed();
-
-    let t1 = std::time::Instant::now();
-    let mut hits_b = 0u64;
-    for _ in 0..iters {
-        let st = unsafe {
+        let b = unsafe {
             memo.scan_batch_record_blood_raw(
                 frees.as_ptr(), epochs.as_ptr(), dirty.as_ptr(), unindexed.as_ptr(),
-                std::ptr::null(), 0, table.as_ptr(), 16, &params,
-                slow.as_mut_ptr(), 16, tex.as_mut_ptr(), 32,
+                tbp, tbl, table.as_ptr(), 16, &params,
+                sb.as_mut_ptr(), 16, tb.as_mut_ptr(), tex_cap,
             )
         }.unwrap();
-        hits_b += st.hits;
+        let c = unsafe {
+            memo.scan_batch_record_compact_raw(
+                frees.as_ptr(), epochs.as_ptr(), dirty.as_ptr(), unindexed.as_ptr(),
+                tbp, tbl, table.as_ptr(), 16, &params,
+                sc.as_mut_ptr(), 16, tc.as_mut_ptr(), tex_cap,
+            )
+        }.unwrap();
+        assert_eq!(c, r, "rec={rec} heap_on={heap_on} tex_cap={tex_cap}");
+        assert_eq!(c, b, "rec={rec} heap_on={heap_on} tex_cap={tex_cap}");
+        assert_eq!(&sc[..c.slow_count], &sr[..r.slow_count]);
+        assert_eq!(&sc[..c.slow_count], &sb[..b.slow_count]);
+        assert_eq!(&tc[..c.tex_count], &tr[..r.tex_count]);
+        assert_eq!(&tc[..c.tex_count], &tb[..b.tex_count]);
     }
-    let d_blood = t1.elapsed();
-    assert_eq!(hits_r, hits_b);
-    let ns_r = d_rust.as_nanos() as f64 / iters as f64;
-    let ns_b = d_blood.as_nanos() as f64 / iters as f64;
-    eprintln!(
-        "record_scan 12-slot (7 CBV + 5 tex): Rust {ns_r:.1} ns/table ({:.1} ns/slot) vs Blood v0.0.22 {ns_b:.1} ns/table ({:.1} ns/slot) => {:.2}x",
-        ns_r / 12.0,
-        ns_b / 12.0,
-        ns_r / ns_b,
-    );
 }

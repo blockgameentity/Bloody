@@ -232,3 +232,121 @@ fn pattern_bda_cache_hits_and_resets_on_device_change() {
     assert_eq!(cache.get(200, k2), None);
 }
 
+#[test]
+#[ignore]
+fn bench_gpu_detile_source_fast_vs_pinned() {
+    use std::hint::black_box;
+    use std::sync::{Arc, Barrier};
+    use std::time::Instant;
+
+    let _serial = crate::test_serial::lock();
+    // Force `vram_tiles::owns` to walk the (empty) published map instead of short-circuiting on LIVE==0.
+    struct ResetLive;
+    impl Drop for ResetLive {
+        fn drop(&mut self) {
+            crate::phys::vram_tiles::test_set_live(0);
+        }
+    }
+    crate::phys::vram_tiles::test_set_live(1);
+    let _reset = ResetLive;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let pins: Arc<parking_lot::Mutex<Vec<(u64, u64)>>> = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let active_pins = Arc::new(AtomicUsize::new(0));
+
+    let addr = 0x2_0000_0000u64;
+    const COVER_LEN: u64 = PAGE_BYTES;
+
+    let fast_once = |va: u64| {
+        let g0 = crate::phys::vram_tiles::generation();
+        if (g0 & 1) == 0 && !crate::phys::vram_tiles::owns(va, COVER_LEN) {
+            std::sync::atomic::fence(Ordering::Acquire);
+            black_box(crate::phys::vram_tiles::generation() == g0)
+        } else {
+            false
+        }
+    };
+    let pinned_once = |va: u64, pins: &parking_lot::Mutex<Vec<(u64, u64)>>, active: &AtomicUsize| {
+        let lo = va & !(PAGE_BYTES - 1);
+        let hi = lo + PAGE_BYTES;
+        {
+            let mut g = pins.lock();
+            g.push((lo, hi));
+            active.fetch_add(1, Ordering::SeqCst);
+        }
+        let owned = crate::phys::vram_tiles::owns(va, COVER_LEN);
+        {
+            let mut g = pins.lock();
+            if let Some(i) = g.iter().position(|&p| p == (lo, hi)) {
+                g.swap_remove(i);
+                active.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        black_box(owned)
+    };
+
+    // Single-threaded baseline: 200_000 iterations.
+    let iters_1t = 200_000usize;
+    for _ in 0..10_000 {
+        black_box(fast_once(addr));
+        black_box(pinned_once(addr, &pins, &active_pins));
+    }
+    let t0 = Instant::now();
+    for i in 0..iters_1t {
+        black_box(fast_once(addr + ((i & 63) as u64) * PAGE_BYTES));
+    }
+    let fast_1t = t0.elapsed();
+
+    let t1 = Instant::now();
+    for i in 0..iters_1t {
+        black_box(pinned_once(addr + ((i & 63) as u64) * PAGE_BYTES, &pins, &active_pins));
+    }
+    let pinned_1t = t1.elapsed();
+
+    eprintln!(
+        "gpu_detile/source guard (1T, {iters_1t} calls): pinned={:.1} ns/call | fast={:.1} ns/call | speedup={:.2}x",
+        pinned_1t.as_nanos() as f64 / iters_1t as f64,
+        fast_1t.as_nanos() as f64 / iters_1t as f64,
+        pinned_1t.as_nanos() as f64 / fast_1t.as_nanos().max(1) as f64,
+    );
+
+    // 4-thread contention on `vram_tiles::PINS` mutex + `ACTIVE_PINS` SeqCst RMW.
+    let threads = 4usize;
+    let iters_mt = 100_000usize;
+    let run_mt = |use_fast: bool| {
+        let bar = Arc::new(Barrier::new(threads));
+        let handles: Vec<_> = (0..threads)
+            .map(|tid| {
+                let bar = Arc::clone(&bar);
+                let pins = Arc::clone(&pins);
+                let active_pins = Arc::clone(&active_pins);
+                std::thread::spawn(move || {
+                    let base = addr + (tid as u64) * 0x1000_0000;
+                    bar.wait();
+                    let t = Instant::now();
+                    for i in 0..iters_mt {
+                        let va = base + ((i & 63) as u64) * PAGE_BYTES;
+                        if use_fast {
+                            black_box(fast_once(va));
+                        } else {
+                            black_box(pinned_once(va, &pins, &active_pins));
+                        }
+                    }
+                    t.elapsed()
+                })
+            })
+            .collect();
+        let max_ns = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().as_nanos())
+            .max()
+            .unwrap();
+        max_ns as f64 / iters_mt as f64
+    };
+    let pinned_4t_ns = run_mt(false);
+    let fast_4t_ns = run_mt(true);
+    eprintln!(
+        "gpu_detile/source guard (4T, {iters_mt} calls/thread): pinned={pinned_4t_ns:.1} ns/call | fast={fast_4t_ns:.1} ns/call | speedup={:.2}x",
+        pinned_4t_ns / fast_4t_ns.max(0.01),
+    );
+}

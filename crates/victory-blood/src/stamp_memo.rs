@@ -122,9 +122,78 @@ pub struct ScanStats {
     pub frame_shared: u64,
 }
 
-const _: () = assert!(std::mem::size_of::<StampHot>() == 64);
-const _: () = assert!(std::mem::size_of::<StampCold>() == 48);
-const _: () = assert!(std::mem::size_of::<ScanParams>() == 88);
+/// Compact single-pointer argument + output block for `victory_blood_stamp_scan_record_compact`.
+/// Passed as 1 pointer (`%rdi`, zero stack spills). Layout shared with `kernels::RecordScanArgs`.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct RecordScanArgs {
+    pub ctrl_ptr: u64,
+    pub hot_ptr: u64,
+    pub cold_ptr: u64,
+    pub frees_ptr: u64,
+    pub key_epochs_ptr: u64,
+    pub dirty_bits_ptr: u64,
+    pub unindexed_bits_ptr: u64,
+    pub trans_bits_ptr: u64,
+    pub table_words_ptr: u64,
+    pub out_slow_ptr: u64,
+    pub out_tex_ptr: u64,
+    pub mask: u64,
+    pub n_slots: u64,
+    pub out_tex_cap: u64,
+    pub cur_gens: u64,
+    pub cur_frame: u64,
+    pub win_base: u64,
+    pub win_size: u64,
+    pub table_addr: u64,
+    pub heap_start: u64,
+    pub heap_end: u64,
+    pub heap_stride: u64,
+    pub tile_gen: u64,
+    pub tile_mirrors: u64,
+    pub trans_bits_len: u64,
+    pub cfg_flags: u32,
+    pub pad: u32,
+    pub out_scanned_len: u64,
+    pub out_slow_count: u64,
+    pub out_hits: u64,
+    pub out_kind0_hits: u64,
+    pub out_zeros: u64,
+    pub out_stopped_foreign: u64,
+    pub out_tex_count: u64,
+}
+
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<StampHot>() == 64);
+    assert!(offset_of!(StampHot, key) == 0);
+    assert!(offset_of!(StampHot, dev) == 8);
+    assert!(offset_of!(StampHot, target) == 16);
+    assert!(offset_of!(StampHot, gens) == 24);
+    assert!(offset_of!(StampHot, frame) == 32);
+    assert!(offset_of!(StampHot, size) == 40);
+    assert!(offset_of!(StampHot, word6) == 44);
+    assert!(offset_of!(StampHot, frees) == 48);
+    assert!(offset_of!(StampHot, flags) == 52);
+    assert!(offset_of!(StampHot, epoch0) == 56);
+    assert!(offset_of!(StampHot, epoch1) == 60);
+
+    assert!(size_of::<StampCold>() == 48);
+    assert!(offset_of!(StampCold, key0) == 0);
+    assert!(offset_of!(StampCold, key1) == 8);
+    assert!(offset_of!(StampCold, owner_note) == 16);
+    assert!(offset_of!(StampCold, tile_gen) == 24);
+    assert!(offset_of!(StampCold, tile_mirrors) == 32);
+    assert!(offset_of!(StampCold, full) == 40);
+    assert!(offset_of!(StampCold, tex) == 44);
+
+    assert!(size_of::<RecordedTex>() == 16);
+    assert!(size_of::<ScanParams>() == 88);
+    assert!(size_of::<RecordScanArgs>() == 264);
+    assert!(offset_of!(RecordScanArgs, mask) == 88);
+    assert!(offset_of!(RecordScanArgs, cfg_flags) == 200);
+    assert!(offset_of!(RecordScanArgs, out_scanned_len) == 208);
+};
 
 unsafe extern "C" {
     fn victory_blood_stamp_memo_put(
@@ -239,6 +308,8 @@ unsafe extern "C" {
         out_stats: *mut u64,
         out_stats_len: usize,
     ) -> u32;
+
+    fn victory_blood_stamp_scan_record_compact(args: *mut RecordScanArgs) -> u32;
 }
 
 /// Key for a descriptor record `[w0, w1, w2]`.

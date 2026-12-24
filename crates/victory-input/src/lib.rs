@@ -46,6 +46,8 @@ pub use keyboard::Keyboard;
 pub use pad::{Pad, PadState, Trigger, bits};
 pub use registry::Registry;
 
+use std::collections::HashSet;
+
 use parking_lot::Mutex;
 
 /// Why an input system could not be opened.
@@ -73,6 +75,8 @@ struct Inner {
     keyboard: Option<Keyboard>,
     /// The connected pads and the state their events built.
     registry: Registry,
+    /// Devices already logged as ignored for having no gamepad layout; cleared on disconnect.
+    ignored: HashSet<gilrs::GamepadId>,
     /// The last state built, so a poll with no change costs no rebuild.
     last: PadState,
 }
@@ -103,8 +107,9 @@ impl Devices {
     fn open(keyboard: bool) -> Result<Devices, InputError> {
         let gamepads = gilrs::Gilrs::new()?;
         let mut registry = Registry::default();
+        let mut ignored = HashSet::new();
         for (id, pad) in gamepads.gamepads() {
-            if usable(&pad) {
+            if record_usable(&mut ignored, id, pad.name(), is_mapped(&pad)) {
                 registry.connected(usize::from(id), pad.name());
             }
         }
@@ -118,6 +123,7 @@ impl Devices {
                 gamepads,
                 keyboard: if keyboard { Keyboard::open() } else { None },
                 registry,
+                ignored,
                 last: PadState::default(),
             }),
         })
@@ -168,7 +174,7 @@ impl Devices {
         inner
             .gamepads
             .gamepads()
-            .find(|(_, pad)| usable(pad))
+            .find(|(_, pad)| is_mapped(pad))
             .map(|(_, pad)| (pad.name().to_owned(), pad.vendor_id()))
     }
 
@@ -182,18 +188,33 @@ impl Devices {
 /// for. A keyboard or a mouse with a joystick interface (a QMK board'"'"'s "System
 /// Control") shows up as a gamepad with no mapping and only `Unknown` buttons;
 /// taking it for player one would answer an idle pad over the keyboard.
-fn usable(pad: &gilrs::Gamepad<'_>) -> bool {
+fn is_mapped(pad: &gilrs::Gamepad<'_>) -> bool {
     // Without an SDL layout, only a driver that still reports a face button
     // (a kernel-mapped pad) is one.
-    let mapped = match pad.mapping_source() {
+    match pad.mapping_source() {
         gilrs::MappingSource::SdlMappings => true,
         gilrs::MappingSource::Driver => pad.button_code(gilrs::Button::South).is_some(),
         gilrs::MappingSource::None => false,
-    };
-    if !mapped {
-        tracing::info!(pad = pad.name(), "ignoring a device with no gamepad layout");
     }
-    mapped
+}
+
+/// Tracks ignored unmapped devices so `"ignoring a device with no gamepad layout"`
+/// is logged at most once per device until it disconnects (or becomes mapped).
+fn record_usable<K: Eq + std::hash::Hash>(
+    ignored: &mut HashSet<K>,
+    id: K,
+    name: &str,
+    mapped: bool,
+) -> bool {
+    if mapped {
+        ignored.remove(&id);
+        true
+    } else {
+        if ignored.insert(id) {
+            tracing::info!(pad = name, "ignoring a device with no gamepad layout");
+        }
+        false
+    }
 }
 
 impl Inner {
@@ -201,8 +222,13 @@ impl Inner {
     /// the buttons and axes in between).
     fn drain(&mut self) {
         while let Some(gilrs::Event { id, event, .. }) = self.gamepads.next_event() {
+            if matches!(event, gilrs::EventType::Disconnected) {
+                self.ignored.remove(&id);
+                self.registry.disconnected(usize::from(id));
+                continue;
+            }
             let pad = self.gamepads.gamepad(id);
-            if !usable(&pad) {
+            if !record_usable(&mut self.ignored, id, pad.name(), is_mapped(&pad)) {
                 continue;
             }
             let name = pad.name().to_owned();
@@ -210,9 +236,7 @@ impl Inner {
                 gilrs::EventType::Connected => {
                     self.registry.connected(usize::from(id), &name);
                 }
-                gilrs::EventType::Disconnected => {
-                    self.registry.disconnected(usize::from(id));
-                }
+                gilrs::EventType::Disconnected => unreachable!(),
                 other => {
                     self.registry.apply(usize::from(id), &name, other);
                 }
@@ -235,5 +259,85 @@ impl Inner {
             // with an unplugged controller sees.
             None => PadState::idle(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tracing::field::Visit;
+    use tracing::{Event, Subscriber};
+    use tracing_subscriber_stub::CountLayer;
+
+    /// Minimal `tracing::Subscriber` counting `"ignoring a device with no gamepad layout"` events
+    /// without adding a dev-dependency to `Cargo.toml`.
+    mod tracing_subscriber_stub {
+        use super::*;
+
+        pub(super) struct CountLayer(pub(super) &'static AtomicUsize);
+
+        struct MsgVisitor(bool);
+
+        impl Visit for MsgVisitor {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message"
+                    && format!("{value:?}").contains("ignoring a device with no gamepad layout")
+                {
+                    self.0 = true;
+                }
+            }
+        }
+
+        impl Subscriber for CountLayer {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut v = MsgVisitor(false);
+                event.record(&mut v);
+                if v.0 {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+    }
+
+    #[test]
+    fn unmapped_device_logs_once_per_connection_and_clears_on_disconnect_or_mapping() {
+        static LOGGED: AtomicUsize = AtomicUsize::new(0);
+        LOGGED.store(0, Ordering::Relaxed);
+        let _guard = tracing::subscriber::set_default(CountLayer(&LOGGED));
+
+        let mut ignored = HashSet::new();
+        // Repeated events from device 1 emit exactly one INFO log.
+        for _ in 0..1000 {
+            assert!(!record_usable(&mut ignored, 1usize, "QMK System Control", false));
+        }
+        assert_eq!(LOGGED.load(Ordering::Relaxed), 1);
+        assert!(ignored.contains(&1));
+
+        // Second distinct device logs once too.
+        assert!(!record_usable(&mut ignored, 2usize, "Mouse Consumer Control", false));
+        assert!(!record_usable(&mut ignored, 2usize, "Mouse Consumer Control", false));
+        assert_eq!(LOGGED.load(Ordering::Relaxed), 2);
+
+        // Disconnect clears device 1 so a later unmapped reconnect logs once again.
+        ignored.remove(&1);
+        assert!(!record_usable(&mut ignored, 1usize, "QMK System Control", false));
+        assert!(!record_usable(&mut ignored, 1usize, "QMK System Control", false));
+        assert_eq!(LOGGED.load(Ordering::Relaxed), 3);
+
+        // Mapped device succeeds without logging and clears its ignored entry.
+        assert!(record_usable(&mut ignored, 2usize, "Xbox Wireless Controller", true));
+        assert!(!ignored.contains(&2));
+        assert_eq!(LOGGED.load(Ordering::Relaxed), 3);
     }
 }

@@ -1,19 +1,42 @@
 //! Resolve source addresses afresh for each detile, retaining the pins through submission.
 use super::{PAGE_BYTES, PageBdaScratch, PinVec};
 use rustc_hash::FxHashSet;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::Arc;
 
 type Span<T> = (u64, u64, Option<Arc<T>>);
+
+#[cold]
+fn init_fast_source(slot: &AtomicU8) -> bool {
+    let on = !std::env::var_os("VICTORY_GPU_DETILE_FAST_SOURCE").is_some_and(|v| v == "0");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+/// Whether already-imported/mirrored GPU detile sources skip the global `vram_tiles::PINS`
+/// mutex and `SeqCst` counter via an even-generation `owns()`-validated fast path
+/// (default ON; `VICTORY_GPU_DETILE_FAST_SOURCE=0` reverts to always pinning).
+#[inline]
+pub(super) fn fast_source_enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_fast_source(&ON),
+    }
+}
 
 /// Probe the first page fragment and use the returned extent to decide
 /// contiguous vs scatter. An existing import already covers its first byte,
 /// so import_at there would only return that same buffer. A partial mirror
 /// can hide a longer import: preserve the whole-range lookup's precedence.
+/// `import` returns `true` when an import was made (or already existed); when it
+/// returns `false`, skip the redundant second lookup.
 fn first_span<T>(
     addr: u64,
     len: u64,
     mut lookup: impl FnMut(u64, u64) -> Option<Span<T>>,
-    mut import: impl FnMut(u64),
+    mut import: impl FnMut(u64) -> bool,
 ) -> Option<Span<T>> {
     let first = len.min(PAGE_BYTES - (addr & (PAGE_BYTES - 1)));
     if let Some(span) = lookup(addr, first) {
@@ -24,12 +47,61 @@ fn first_span<T>(
             return Some(full);
         }
     }
-    import(addr);
+    if !import(addr) {
+        return None;
+    }
     let span = lookup(addr, first)?;
     if span.1 < len && span.2.is_none() {
         return lookup(addr, len).or(Some(span));
     }
     Some(span)
+}
+
+enum FastSource<T> {
+    Contiguous(Span<T>),
+    Scattered { first_offset: u32 },
+}
+
+/// Attempts to resolve `[addr, addr + cover_len)` purely from existing `MIRRORS`/`IMPORTS`
+/// without acquiring `vram_tiles::PINS` or calling `demote_for_texture`/`import_at`.
+///
+/// Soundness: `vram_tiles::store_map` brackets every `PUBLISHED` swap with odd/even
+/// `begin_publish()`/`end_publish()` increments. Observing an even `g0`, `!owns(addr, cover_len)`,
+/// resolving strictly from `MIRRORS`/`IMPORTS`, and re-observing `get_gen() == g0` guarantees no
+/// live tile overlapped `[addr, addr + cover_len)` during the lookup, and no `pin_user_pages`
+/// import syscall runs on this path.
+fn resolve_unpinned_fast<T>(
+    addr: u64,
+    cover_len: u64,
+    page_bdas: &mut Vec<u64>,
+    pins: &mut PinVec<T>,
+    mut get_gen: impl FnMut() -> u64,
+    mut owns: impl FnMut(u64, u64) -> bool,
+    mut lookup: impl FnMut(u64, u64) -> Option<Span<T>>,
+) -> Option<FastSource<T>> {
+    let g0 = get_gen();
+    if (g0 & 1) != 0 || owns(addr, cover_len) {
+        return None;
+    }
+    let first_len = cover_len.min(PAGE_BYTES - (addr & (PAGE_BYTES - 1)));
+    let mut span = lookup(addr, first_len)?;
+    if span.1 < cover_len && span.2.is_none()
+        && let Some(full) = lookup(addr, cover_len)
+    {
+        span = full;
+    }
+    if span.1 >= cover_len {
+        return (get_gen() == g0).then_some(FastSource::Contiguous(span));
+    }
+    let mut first = Some(span);
+    let first_offset = resolve_scattered_pages(addr, cover_len, page_bdas, pins, |seg_va, seg_len| {
+        if seg_va == addr {
+            first.take()
+        } else {
+            lookup(seg_va, seg_len)
+        }
+    })?;
+    (get_gen() == g0).then_some(FastSource::Scattered { first_offset })
 }
 
 pub(super) enum GpuSource {
@@ -139,6 +211,61 @@ pub(super) fn resolve_gpu_source(addr: u64, reads: u64, elem_bytes: u32) -> Opti
     } else {
         reads
     };
+    if fast_source_enabled() {
+        let g0 = crate::phys::vram_tiles::generation();
+        if (g0 & 1) == 0 && !crate::phys::vram_tiles::owns(addr, cover_len) {
+            let first_len = cover_len.min(PAGE_BYTES - (addr & (PAGE_BYTES - 1)));
+            if let Some(mut span) = crate::resource::device_address_pinned_span(addr, first_len) {
+                if span.1 < cover_len && span.2.is_none()
+                    && let Some(full) = crate::resource::device_address_pinned_span(addr, cover_len)
+                {
+                    span = full;
+                }
+                if span.1 >= cover_len {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                    if crate::phys::vram_tiles::generation() == g0 {
+                        return Some(GpuSource::Contiguous {
+                            bda: span.0,
+                            pin: span.2,
+                        });
+                    }
+                } else {
+                    let est_pages = ((addr & (PAGE_BYTES - 1)).saturating_add(cover_len))
+                        .div_ceil(PAGE_BYTES)
+                        .min(65_536) as usize;
+                    let mut page_bdas = PageBdaScratch::take(est_pages);
+                    let mut pins: PinVec<victory_vulkan::mirror::Held> = PinVec::new();
+                    let mut first = Some(span);
+                    if let Some(first_offset) = resolve_scattered_pages(
+                        addr,
+                        cover_len,
+                        &mut page_bdas.0,
+                        &mut pins,
+                        |seg_va, seg_len| {
+                            if seg_va == addr {
+                                first.take()
+                            } else {
+                                crate::resource::device_address_pinned_span(seg_va, seg_len)
+                            }
+                        },
+                    ) {
+                        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                        if crate::phys::vram_tiles::generation() == g0 {
+                            return Some(GpuSource::Scattered {
+                                page_bdas,
+                                first_offset,
+                                pins,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    resolve_gpu_source_pinned(addr, cover_len)
+}
+
+fn resolve_gpu_source_pinned(addr: u64, cover_len: u64) -> Option<GpuSource> {
     // Batched detile runs on its own timeline (not tracked by `sparse_window::ORDER`), so reading
     // an unpinned `vram_tiles` sparse-window BDA can race with tile demotion and read zeros.
     // Demote any overlapping tiles (e.g. partial boundary pages or `inplace::remake`) first so
@@ -157,9 +284,7 @@ pub(super) fn resolve_gpu_source(addr: u64, reads: u64, elem_bytes: u32) -> Opti
         addr,
         cover_len,
         crate::resource::device_address_pinned_span,
-        |va| {
-            crate::resource::import_at(va);
-        },
+        |va| crate::resource::import_at(va).is_some(),
     )?;
     if available >= cover_len {
         return Some(GpuSource::Contiguous { bda, pin });
@@ -167,7 +292,9 @@ pub(super) fn resolve_gpu_source(addr: u64, reads: u64, elem_bytes: u32) -> Opti
     let mut first = Some((bda, available, pin));
 
     // Scattered fallback: step through `[addr, addr + cover_len)` by covering span.
-    let est_pages = ((addr & (PAGE_BYTES - 1)).saturating_add(cover_len)).div_ceil(PAGE_BYTES).min(65_536) as usize;
+    let est_pages = ((addr & (PAGE_BYTES - 1)).saturating_add(cover_len))
+        .div_ceil(PAGE_BYTES)
+        .min(65_536) as usize;
     let mut page_bdas = PageBdaScratch::take(est_pages);
     let mut pins: PinVec<victory_vulkan::mirror::Held> = PinVec::new();
     let first_offset = resolve_scattered_pages(
@@ -182,7 +309,7 @@ pub(super) fn resolve_gpu_source(addr: u64, reads: u64, elem_bytes: u32) -> Opti
             match crate::resource::device_address_pinned_span(seg_va, seg_len) {
                 Some(span) => Some(span),
                 None => {
-                    crate::resource::import_at(seg_va);
+                    crate::resource::import_at(seg_va)?;
                     crate::resource::device_address_pinned_span(seg_va, seg_len)
                 }
             }
@@ -244,20 +371,136 @@ mod tests {
         use std::cell::Cell;
         for covered in [false, true] {
             let imports = Cell::new(0);
+            let lookups = Cell::new(0);
             let result = first_span(
                 0x10008,
                 32,
                 |_, min| {
+                    lookups.set(lookups.get() + 1);
                     assert_eq!(min, 32);
                     (covered && imports.get() == 1).then(|| (9, 32, Some(Arc::new(1))))
                 },
                 |va| {
                     assert_eq!(va, 0x10008);
                     imports.set(imports.get() + 1);
+                    covered
                 },
             );
             assert_eq!(imports.get(), 1);
+            assert_eq!(lookups.get(), if covered { 2 } else { 1 });
             assert_eq!(result.is_some(), covered);
         }
+    }
+
+    #[test]
+    fn unpinned_fast_path_accepts_stable_contiguous_and_scattered_and_rejects_races_or_tiles() {
+        use std::cell::Cell;
+        let p0 = Arc::new(10u32);
+        let p1 = Arc::new(20u32);
+        let mut page_bdas = Vec::new();
+        let mut pins = PinVec::new();
+
+        // Contiguous hit with even stable generation and no overlapping tile.
+        let res = resolve_unpinned_fast(
+            0x10000,
+            2 * PAGE_BYTES,
+            &mut page_bdas,
+            &mut pins,
+            || 4,
+            |_, _| false,
+            |_, _| Some((0xA000_0000, 2 * PAGE_BYTES, Some(Arc::clone(&p0)))),
+        );
+        assert!(matches!(res, Some(FastSource::Contiguous((0xA000_0000, _, _)))));
+
+        // Scattered hit across two already-imported spans with stable generation.
+        let res = resolve_unpinned_fast(
+            0x10000,
+            2 * PAGE_BYTES,
+            &mut page_bdas,
+            &mut pins,
+            || 6,
+            |_, _| false,
+            |va, _| {
+                if va == 0x10000 {
+                    Some((0xA000_0000, PAGE_BYTES, Some(Arc::clone(&p0))))
+                } else {
+                    Some((0xB000_0000, PAGE_BYTES, Some(Arc::clone(&p1))))
+                }
+            },
+        );
+        assert!(matches!(res, Some(FastSource::Scattered { first_offset: 0 })));
+        assert_eq!(page_bdas, vec![0xA000_0000, 0xB000_0000]);
+        assert_eq!(pins.len(), 2);
+
+        // Partial mirror does not hide a longer contiguous import.
+        let res = resolve_unpinned_fast(
+            0x10000,
+            2 * PAGE_BYTES,
+            &mut page_bdas,
+            &mut pins,
+            || 8,
+            |_, _| false,
+            |_, min| {
+                if min == PAGE_BYTES {
+                    Some((1, PAGE_BYTES, None))
+                } else {
+                    Some((2, 2 * PAGE_BYTES, Some(Arc::clone(&p0))))
+                }
+            },
+        );
+        assert!(matches!(res, Some(FastSource::Contiguous((2, _, _)))));
+
+        // Odd generation (publish in flight) falls back.
+        let res = resolve_unpinned_fast::<u32>(
+            0x10000,
+            PAGE_BYTES,
+            &mut page_bdas,
+            &mut pins,
+            || 5,
+            |_, _| panic!("must not query owns during odd gen"),
+            |_, _| panic!("must not lookup during odd gen"),
+        );
+        assert!(res.is_none());
+
+        // Tile-owned range falls back.
+        let res = resolve_unpinned_fast::<u32>(
+            0x10000,
+            PAGE_BYTES,
+            &mut page_bdas,
+            &mut pins,
+            || 4,
+            |_, _| true,
+            |_, _| panic!("must not lookup owned tile"),
+        );
+        assert!(res.is_none());
+
+        // Generation bumped mid-lookup falls back.
+        let g = Cell::new(4u64);
+        let res = resolve_unpinned_fast(
+            0x10000,
+            PAGE_BYTES,
+            &mut page_bdas,
+            &mut pins,
+            || {
+                let v = g.get();
+                g.set(v + 2);
+                v
+            },
+            |_, _| false,
+            |_, _| Some((0xA000_0000, PAGE_BYTES, Some(Arc::clone(&p0)))),
+        );
+        assert!(res.is_none());
+
+        // Missing page in scattered range falls back.
+        let res = resolve_unpinned_fast(
+            0x10000,
+            2 * PAGE_BYTES,
+            &mut page_bdas,
+            &mut pins,
+            || 4,
+            |_, _| false,
+            |va, _| (va == 0x10000).then(|| (0xA000_0000, PAGE_BYTES, Some(Arc::clone(&p0)))),
+        );
+        assert!(res.is_none());
     }
 }
