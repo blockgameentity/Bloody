@@ -70,9 +70,32 @@ impl HostBuffer {
     /// [`HostBuffer::new`], shared (`CONCURRENT`) by `families` when they are two or more: a
     /// copy source both title queues read (`ptr_pagedir`'s mirror).
     pub fn with_families(device: &Device, bytes: u64, families: Option<&[u32]>) -> Result<HostBuffer, String> {
+        Self::with_usage(device, bytes, families, vk::BufferUsageFlags::empty())
+    }
+
+    /// A host buffer a shader reads by device address (`STORAGE_BUFFER | SHADER_DEVICE_ADDRESS` on top
+    /// of the copy usages), and that address. `Err` on a device without `bufferDeviceAddress`.
+    pub fn addressed(device: &Device, bytes: u64) -> Result<(HostBuffer, u64), String> {
+        if !device.extensions.buffer_device_address {
+            return Err("no bufferDeviceAddress".to_owned());
+        }
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        let buffer = Self::with_usage(device, bytes, None, usage)?;
+        let info = vk::BufferDeviceAddressInfo::default().buffer(buffer.buffer);
+        // SAFETY: bound just above, with the device-address usage.
+        let address = unsafe { device.device().get_buffer_device_address(&info) };
+        Ok((buffer, address))
+    }
+
+    /// The mapping's base, for a writer that copies from a raw pointer.
+    pub fn base(&self) -> Option<std::ptr::NonNull<u8>> {
+        self.heap.pointer()
+    }
+
+    fn with_usage(device: &Device, bytes: u64, families: Option<&[u32]>, extra: vk::BufferUsageFlags) -> Result<HostBuffer, String> {
         let mut info = vk::BufferCreateInfo::default()
             .size(bytes.max(1))
-            .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
+            .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | extra)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         if let Some(f) = families.filter(|f| f.len() > 1) {
             info = info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f);

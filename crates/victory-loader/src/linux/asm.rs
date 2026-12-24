@@ -45,6 +45,9 @@ use super::context::{Context, RuntimeFunction};
 // probe_put(address rdi, value rsi) -> eax: 1 after storing the 8 bytes, or 0 when the store
 // faulted (at victory_seh_probe_put_store, recovered the same way).
 //
+// probe_copy(dst rdi, src rsi, len rdx) -> eax: 1 after copying the bytes, or 0 when the copy
+// faulted (at victory_seh_probe_copy_rep, recovered the same way; a prefix may be copied).
+//
 // The two function entries (frame call, boundary) and their UNWIND_INFO are RVAs from
 // victory_seh_asm_base, so they are all in this section.
 core::arch::global_asm!(
@@ -268,6 +271,17 @@ victory_seh_probe_put_store:
     movl $1, %eax
     ret
 
+    .globl victory_seh_probe_copy
+    .hidden victory_seh_probe_copy
+victory_seh_probe_copy:
+    movq %rdx, %rcx
+    .globl victory_seh_probe_copy_rep
+    .hidden victory_seh_probe_copy_rep
+victory_seh_probe_copy_rep:
+    rep movsb
+    movl $1, %eax
+    ret
+
     .p2align 2
 victory_seh_frame_info:
     .byte 0x19, 0, 39, 0
@@ -354,6 +368,8 @@ unsafe extern "C" {
     static victory_seh_probe_store: u8;
     fn victory_seh_probe_put(address: u64, value: u64) -> u32;
     static victory_seh_probe_put_store: u8;
+    fn victory_seh_probe_copy(dst: *mut u8, src: u64, len: usize) -> u32;
+    static victory_seh_probe_copy_rep: u8;
 }
 
 unsafe extern "win64" {
@@ -438,13 +454,24 @@ pub(crate) fn write64(address: u64, value: u64) -> bool {
     unsafe { victory_seh_probe_put(address, value) != 0 }
 }
 
+/// Copies `len` bytes from `src` to `dst`, or false where the copy would fault (with the signal
+/// handler installed). A false answer may have copied a prefix.
+///
+/// # Safety
+/// `dst` is writable for `len` bytes and no one else's.
+pub(crate) unsafe fn copy(dst: *mut u8, src: u64, len: usize) -> bool {
+    // SAFETY: the destination is the caller's promise; a fault on the source is recovered.
+    unsafe { victory_seh_probe_copy(dst, src, len) != 0 }
+}
+
 /// Where a fault at `rip` continues if it is a probe's load or store.
 pub(crate) fn probe_recovery(rip: u64) -> Option<u64> {
-    let (load, store, put, fail) = (
+    let (load, store, put, copy, fail) = (
         &raw const victory_seh_probe_load as u64,
         &raw const victory_seh_probe_store as u64,
         &raw const victory_seh_probe_put_store as u64,
+        &raw const victory_seh_probe_copy_rep as u64,
         &raw const victory_seh_probe_fail as u64,
     );
-    (rip == load || rip == store || rip == put).then_some(fail)
+    (rip == load || rip == store || rip == put || rip == copy).then_some(fail)
 }
