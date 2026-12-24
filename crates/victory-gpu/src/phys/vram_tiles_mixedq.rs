@@ -19,6 +19,7 @@
 //! 60 frames, only a relapse doubles it, and a view that is mixed for another view's sake waits for that one and is not remembered. In
 //! w237 these holds were most of the 235 MB a frame of `cooling` reads: 910 views held 600 frames or more, 153 of them ever mixed again.
 //! `VICTORY_MIXED_QUARANTINE_FRAMES` / `_MAX_FRAMES` set the first hold and the cap of either rule.
+//! **Since 2026-12-24** a hold also ends when nobody uses the views it is for: `vram_tiles_lease.rs` (`VICTORY_QUARANTINE_LEASE`).
 //!
 //! **What does not change.** What the GPU reads: a quarantined page is a host page, which is what the demotion made it. The view is the unit:
 //! pages of a view never demoted by the fallback are never held (a test proves a never-mixed view loses no promotion). Memory is bounded: a
@@ -155,6 +156,25 @@ pub(super) struct Quarantine {
     /// When the tiles' own hold would have ended (the cause's, else `now`): what `withheld` counts from.
     pub base: u64,
     pub keys: Vec<PageKey>,
+    /// The pages of `keys` that belong to other views, taken along (`vram_tiles_lease.rs`).
+    pub joined: Vec<PageKey>,
+}
+
+impl Quarantine {
+    /// Adds the tiles among the joined pages to `keys`, the tiles the view itself covers.
+    pub(super) fn join_into(&self, reg: &Registry, keys: &mut Vec<PageKey>) {
+        if !self.joined.is_empty() {
+            keys.extend(self.joined.iter().copied().filter(|&k| reg.get(k).is_some()));
+            keys.sort_unstable();
+            keys.dedup();
+        }
+    }
+}
+
+/// The tile page an address shows whole now, by the XMem books.
+pub(super) fn key_at(va: u64) -> Option<PageKey> {
+    let run = super::super::run_at(va).filter(|r| r.fd >= 0 && r.va <= va && r.va + r.len >= va + GRANULE)?;
+    Some((run.backing, (run.offset + (va - run.va)) / GRANULE))
 }
 
 /// The tile pages behind the granules of `[start, start + len)` (`key_of` = the XMem books' answer for a granule address).
@@ -196,11 +216,16 @@ pub(super) fn admit(start: u64, len: u64, cause: Cause, cause_hold: Option<u64>,
             until
         }
     };
-    let keys = keys_of(start, len, |va| {
-        let run = super::super::run_at(va).filter(|r| r.fd >= 0 && r.va <= va && r.va + r.len >= va + GRANULE)?;
-        Some((run.backing, (run.offset + (va - run.va)) / GRANULE))
-    });
-    Some(Quarantine { until, base: cause_hold.unwrap_or(now), keys })
+    let mut keys = keys_of(start, len, key_at);
+    let lease = super::lease::frames();
+    if lease == 0 {
+        return Some(Quarantine { until, base: cause_hold.unwrap_or(now), keys, joined: Vec::new() });
+    }
+    // The hold is the view's: a tile of it that is let go early has nothing else to wait for (`base` = now).
+    let root = !matches!(cause, Cause::Collateral(_));
+    let joined = super::lease::LEASES.admit(start, len, &keys, until, root, now, (lease, super::lease::join_enabled()));
+    keys.extend_from_slice(&joined);
+    Some(Quarantine { until, base: now, keys, joined })
 }
 
 /// The hold the view's tiles are demoted with: the longer of the cause's and the quarantine's.
@@ -231,12 +256,13 @@ pub(super) fn cooling(reg: &Registry, key: PageKey, now: u64) -> bool {
 
 /// The tick's cooldown sweep: ends the quarantines that are over, then `has_expired_cooldown`.
 pub(super) fn expire(reg: &mut Registry, now: u64) -> bool {
+    let freed = super::lease::sweep(reg, now, max_pages());
     let n = reg.sweep_quarantine(now);
-    if n != 0 {
-        EXPIRED.fetch_add(n as u64, Relaxed);
+    EXPIRED.fetch_add(n as u64, Relaxed);
+    if n != 0 || freed {
         ACTIVE.store(reg.quarantine_len() as u64, Relaxed);
     }
-    reg.has_expired_cooldown(now)
+    reg.has_expired_cooldown(now) || freed
 }
 
 pub(super) fn counts(out: &mut Vec<(String, u64)>) {

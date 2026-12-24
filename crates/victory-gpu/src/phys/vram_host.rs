@@ -20,6 +20,21 @@ use crate::devmem::backing::Held;
 use crate::phys::PhysRun;
 use crate::record::QueueLane;
 
+#[cfg(unix)]
+#[path = "vram_host_guard.rs"]
+mod guard;
+/// No guard markers on this host.
+#[cfg(not(unix))]
+mod guard {
+    type R = Result<(), String>;
+    pub(super) fn on() -> bool { false }
+    pub(super) fn close(_: &[(u64, u64)], _: bool) -> R { Ok(()) }
+    pub(super) fn open(_: &[(u64, u64)]) -> R { Ok(()) }
+    pub(super) fn forget(_: &[(u64, u64)]) {}
+    pub(in crate::phys) fn counts(_: &mut Vec<(String, u64)>) {}
+}
+pub(super) use guard::counts as guard_counts;
+
 /// One chunk of a backing, in device-local memory in place of the host import.
 pub(crate) struct Chunk {
     heap: DeviceHeap,
@@ -225,9 +240,9 @@ fn each_granule(ranges: &[(u64, u64)], mut f: impl FnMut(u64)) {
 pub(super) fn protect(ranges: &[(u64, u64)]) -> Result<(), String> {
     let trap = crate::devmem::trap::ensure().ok_or("no trap")?;
     each_granule(ranges, |g| trap.protected(g));
-    let r = crate::devmem::backing::protect(ranges, true);
+    let r = if guard::on() { guard::close(ranges, false) } else { crate::devmem::backing::protect(ranges, true) };
     if r.is_err() {
-        let _ = crate::devmem::backing::protect(ranges, false);
+        let _ = open_pages(ranges);
         each_granule(ranges, |g| trap.unprotected(g));
     }
     r
@@ -239,19 +254,27 @@ pub(super) fn protect_read(ranges: &[(u64, u64)]) -> Result<(), String> {
     each_granule(ranges, |g| trap.protected(g));
     let r = reprotect(ranges, true);
     if r.is_err() {
-        let _ = crate::devmem::backing::protect(ranges, false);
+        let _ = open_pages(ranges);
         each_granule(ranges, |g| trap.unprotected(g));
     }
     r
 }
 
+/// Title pages read-write again, however they were closed; the trap's counts stay.
+pub(super) fn open_pages(ranges: &[(u64, u64)]) -> Result<(), String> {
+    if guard::on() { guard::open(ranges) } else { crate::devmem::backing::protect(ranges, false) }
+}
+
 pub(super) fn unprotect(ranges: &[(u64, u64)]) {
-    let _ = crate::devmem::backing::protect(ranges, false);
+    let _ = open_pages(ranges);
     forget(ranges);
 }
 
 /// The trap's counts down, no protection change (the mapping there is not ours any more).
 pub(super) fn forget(ranges: &[(u64, u64)]) {
+    if guard::on() {
+        guard::forget(ranges);
+    }
     if let Some(trap) = crate::devmem::host::TRAP.get() {
         each_granule(ranges, |g| trap.unprotected(g));
     }
@@ -299,6 +322,12 @@ fn reprotect(ranges: &[(u64, u64)], read: bool) -> Result<(), String> {
         let prot = if read { libc::PROT_READ } else { libc::PROT_NONE };
         let coalesced = coalesce_ranges(ranges);
         let target = coalesced.as_deref().unwrap_or(ranges);
+        if guard::on() {
+            if !read {
+                return guard::close(target, true);
+            }
+            guard::note_closed(target);
+        }
         for &(a, l) in target {
             crate::devmem::orphan::note_range(a, l);
             // SAFETY: protected title views of a VRAM chunk (the book's lock is held: no remap
@@ -307,7 +336,7 @@ fn reprotect(ranges: &[(u64, u64)], read: bool) -> Result<(), String> {
                 return Err(format!("mprotect {a:#x}+{l:#x}: {}", std::io::Error::last_os_error()));
             }
         }
-        Ok(())
+        if guard::on() { guard::lift(target) } else { Ok(()) }
     }
     #[cfg(not(unix))]
     {

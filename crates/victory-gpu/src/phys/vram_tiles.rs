@@ -51,6 +51,7 @@ pub(crate) mod coherent;
 #[path = "vram_tiles_hot.rs"] pub(crate) mod hot;
 #[path = "vram_tiles_mixedq.rs"] mod mixedq;
 #[path = "vram_tiles_backoff.rs"] mod backoff;
+#[path = "vram_tiles_lease.rs"] mod lease;
 #[path = "vram_tiles_reglock.rs"] mod reglock;
 #[path = "vram_tiles_remap.rs"] mod remap_fast;
 #[path = "vram_tiles_phase.rs"] mod phase;
@@ -585,6 +586,7 @@ pub(crate) fn uncovered_reason(start: u64, len: u64) -> &'static str {
 
 /// [`uncovered_reason`] with the first page that caused it.
 pub(crate) fn uncovered_reason_at(start: u64, len: u64) -> (&'static str, u64) {
+    lease::touch(start, len); // the GPU reads it from the host now
     let found = batch::first_uncovered_reason(start, len);
     if found.0 == "cooling" {
         let _site = reglock::scope(reglock::Site::Census);

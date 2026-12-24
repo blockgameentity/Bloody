@@ -56,7 +56,7 @@ fn the_keys_of_a_view_are_its_backed_granules_once() {
 
 #[test]
 fn the_tiles_hold_is_the_longer_of_the_cause_and_the_quarantine() {
-    let q = Quarantine { until: 500, base: 0, keys: Vec::new() };
+    let q = Quarantine { until: 500, base: 0, keys: Vec::new(), joined: Vec::new() };
     assert_eq!(hold(None, Some(&q)), Some(500));
     assert_eq!(hold(Some(900), Some(&q)), Some(900));
     assert_eq!(hold(Some(30), Some(&q)), Some(500));

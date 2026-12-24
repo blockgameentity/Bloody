@@ -105,6 +105,10 @@ fn punch(run: &[(PageKey, Arc<TileState>)]) {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "vram_tiles_punch_stress.rs"]
+mod stress;
+
 #[cfg(test)]
 mod tests {
     use super::*;

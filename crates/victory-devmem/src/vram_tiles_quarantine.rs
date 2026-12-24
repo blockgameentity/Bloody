@@ -73,6 +73,42 @@ impl<T> TileRegistry<T> {
         self.quarantine.pages.get(&key).is_some_and(|r| now >= r.base && now < r.until && !r.withheld.replace(true))
     }
 
+    /// The frame `key`'s cooldown would end without its quarantine (0 = nothing but a quarantine, or nothing at all, holds it at `now`).
+    pub fn own_cooldown(&self, key: PageKey, now: u64) -> u64 {
+        let until = self.host_cooldowns.get(&key).map_or(0, |&(u, _)| u);
+        match self.quarantine.pages.get(&key) {
+            Some(r) if r.until > now && until <= r.until => r.base,
+            _ => until,
+        }
+        .max(if self.host_pages.contains(&key) { u64::MAX } else { 0 })
+    }
+
+    /// Ends `key`'s quarantine at `want` instead of later (`want <= now` = now), because the views it was held for are gone. The page then
+    /// cools as long as it would have without the quarantine (`base`), and keeps its strikes; a longer hold somebody else gave it stays.
+    /// `true`: nothing but the quarantine held it, so a promoter may take it from now on.
+    pub fn shorten_quarantine(&mut self, key: PageKey, want: u64, now: u64) -> bool {
+        let Some(rec) = self.quarantine.pages.get_mut(&key).filter(|r| r.until > now && want < r.until) else { return false };
+        let (was, base) = (rec.until, rec.base);
+        if want > now {
+            rec.until = want;
+            self.quarantine.next = self.quarantine.next.min(want);
+        } else {
+            self.quarantine.pages.remove(&key);
+        }
+        let Some(&(until, strike)) = self.host_cooldowns.get(&key) else { return false };
+        if until != was {
+            return false;
+        }
+        let end = want.max(base);
+        if end <= now && strike == 0 {
+            self.host_cooldowns.remove(&key);
+        } else {
+            self.host_cooldowns.insert(key, (end, strike));
+            self.next_cooldown_frame = self.next_cooldown_frame.min(end);
+        }
+        end <= now
+    }
+
     /// Forgets the quarantines that ended by `now`; returns how many.
     pub fn sweep_quarantine(&mut self, now: u64) -> usize {
         if now < self.quarantine.next {
@@ -166,5 +202,36 @@ mod tests {
         assert_eq!(r.quarantine_pages(&[(1, 2)], 1000, 0, 700, 64), 1);
         assert!(r.note_withheld((1, 2), 700));
         assert!(r.has_expired_cooldown(1000) && !r.is_quarantined((1, 2), 1000));
+    }
+
+    #[test]
+    fn a_shortened_quarantine_leaves_the_page_its_ordinary_cooldown_its_strikes_and_other_holds() {
+        let mut r = reg();
+        // Free but for the quarantine: promotable at once, and nothing is left in either book.
+        r.quarantine_pages(&[(1, 0)], 900, 0, 10, 64);
+        assert!(r.shorten_quarantine((1, 0), 0, 20));
+        assert!(!r.is_host_or_cooling((1, 0), 20) && r.quarantine_len() == 0 && r.cooldown_until((1, 0)).is_none());
+        // Struck by the CPU until 40: it cools until then, and the strike is remembered after.
+        r.insert_tile((1, 1), 0, &[P], false);
+        r.demote_page_cooldown((1, 1), 10, 30, 3, false);
+        r.quarantine_pages(&[(1, 1)], 900, 0, 10, 64);
+        assert_eq!(r.own_cooldown((1, 1), 20), 40);
+        assert!(!r.shorten_quarantine((1, 1), 0, 20));
+        assert!(r.is_host_or_cooling((1, 1), 39) && !r.is_host_or_cooling((1, 1), 40));
+        r.insert_tile((1, 1), 0, &[P], false);
+        r.demote_page_cooldown((1, 1), 100, 30, 3, false);
+        assert_eq!(r.cooldown_until((1, 1)), Some(160), "strike 2: 60 frames");
+        // Another live view still needs it until 300: shorter, not ended.
+        r.quarantine_pages(&[(1, 2)], 900, 0, 10, 64);
+        assert!(!r.shorten_quarantine((1, 2), 300, 20));
+        assert!(r.is_host_or_cooling((1, 2), 299) && !r.is_host_or_cooling((1, 2), 300));
+        assert_eq!(r.sweep_quarantine(300), 1);
+        // A longer hold from somebody else is not touched; a page in no quarantine is not either.
+        r.quarantine_pages(&[(1, 3)], 900, 0, 10, 64);
+        r.hold_pages(&[(1, 3), (1, 4)], 2000);
+        assert!(!r.shorten_quarantine((1, 3), 0, 20) && !r.shorten_quarantine((1, 4), 0, 20));
+        assert!(r.is_host_or_cooling((1, 3), 1999) && r.is_host_or_cooling((1, 4), 1999));
+        r.mark_host((1, 5));
+        assert_eq!(r.own_cooldown((1, 5), 20), u64::MAX, "banned");
     }
 }

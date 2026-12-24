@@ -1,0 +1,246 @@
+//! A model of the promoter, `keep_whole` and the CPU over overlapping views, with and without leases. The registry, the hold planner, the cause
+//! and the lease book are the real ones; which views exist, how long they are used and what the CPU writes is made up (the shape of w237/w241:
+//! most held views never come back, most fallbacks are for a neighbour's sake). It ranks the rules; it is no forecast of a run's bytes.
+
+use super::super::super::backoff;
+use super::super::super::cause::{Cause, fold, hold_until};
+use super::super::super::mixedq::{Seen, plan_backoff};
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Rule {
+    /// Holds run to their planned end.
+    Old,
+    /// Frames of the first lease.
+    Lease(u64),
+    /// And used neighbours join a fallback.
+    LeaseJoin(u64),
+    /// Not built (it needs `resource.rs`): a mixed view reads host memory and its clean tiles stay for the views that are whole.
+    Dual,
+}
+
+impl Rule {
+    fn lease(self) -> Option<(u64, bool)> {
+        match self {
+            Rule::Lease(n) => Some((n, false)),
+            Rule::LeaseJoin(n) => Some((n, true)),
+            Rule::Old | Rule::Dual => None,
+        }
+    }
+}
+
+/// When a used view renews its lease.
+#[derive(Clone, Copy, PartialEq)]
+enum Signal {
+    /// As the runtime: a host view by the census (1 frame in 16), any view when tiles changed since the last frame (stamped again).
+    Runtime,
+    /// Never after its fallback: the worst a missing signal can do.
+    Lost,
+}
+
+struct V {
+    pages: std::ops::Range<u64>,
+    used: std::ops::Range<u64>,
+    /// The CPU writes this page at these frames.
+    writes: Vec<(u64, u64)>,
+    seen: Option<Seen>,
+}
+
+/// What the made-up world does.
+#[derive(Clone, Copy, PartialEq)]
+enum World {
+    /// World views in use all the time; the CPU writes a page of one in 32 of them now and then.
+    Quiet,
+    /// And a short-lived view every 25 frames over the end of a group, whose first pages the CPU fills while it is new.
+    Streamed,
+    /// The CPU writes a page of one world view in four every 250 to 600 frames: the views relapse.
+    Relapsing,
+}
+
+#[derive(Default, Debug)]
+struct Out {
+    /// Pages of used views read from the host, summed over frames.
+    host: u64,
+    reads: u64,
+    fallbacks: u64,
+    collateral: u64,
+    demoted: u64,
+    promoted: u64,
+}
+
+struct Rng(u64);
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % n
+    }
+}
+
+/// `chains` groups of four world views, each view sharing its last page with the next of its group.
+fn world(seed: u64, frames: u64, chains: u64, kind: World) -> Vec<V> {
+    let mut r = Rng(seed);
+    let mut out = Vec::new();
+    let mut ends = Vec::new();
+    let mut at = 0;
+    for c in 0..chains {
+        for i in 0..4 {
+            let n = 4 + r.below(24);
+            let mut writes = Vec::new();
+            if i == 0 && (c % 8 == 0 || kind == World::Relapsing) {
+                let period = if kind == World::Relapsing { 250 + r.below(350) } else { 700 + r.below(900) };
+                writes = (1..frames / period).map(|k| (k * period, at + 1)).collect();
+            }
+            out.push(V { pages: at..at + n, used: 0..frames, writes, seen: None });
+            at += n - 1;
+        }
+        ends.push(at);
+        at += 9; // room for a streamed view past the group's last page
+    }
+    if kind == World::Streamed {
+        for t in (100..frames).step_by(25) {
+            let end = ends[r.below(chains) as usize];
+            let life = 20 + r.below(100);
+            let writes = (0..1 + r.below(2)).map(|k| (t + 9 + k * 11, end + r.below(2))).collect();
+            out.push(V { pages: end..end + 3 + r.below(6), used: t..t + life, writes, seen: None });
+        }
+    }
+    out
+}
+
+fn run(mut views: Vec<V>, frames: u64, rule: Rule, signal: Signal) -> Out {
+    let (l, mut reg, mut o) = (Leases::new(), Reg::default(), Out::default());
+    let mut born: FxHashMap<PageKey, u64> = FxHashMap::default();
+    let mut changed = true;
+    for now in 1..=frames {
+        if now % 16 == 0 {
+            if let Some((lease, _)) = rule.lease() {
+                l.sweep(&mut reg, now, lease, CAP, key_of);
+            }
+            reg.sweep_quarantine(now);
+            reg.has_expired_cooldown(now);
+        }
+        let used: Vec<usize> = (0..views.len()).filter(|&i| views[i].used.contains(&now)).collect();
+        let was_changed = std::mem::replace(&mut changed, false);
+        // The CPU.
+        for &i in &used {
+            for &(_, p) in views[i].writes.iter().filter(|w| w.0 == now) {
+                if reg.get((1, p)).is_some() {
+                    let b = born[&(1, p)];
+                    backoff::cpu_touch(&mut reg, (1, p), b, now, now - b < 8, (30, 3));
+                    reg.mark_cpu_struck((1, p));
+                    (o.demoted, changed) = (o.demoted + 1, true);
+                }
+            }
+        }
+        // The promoter: 96 pages a frame that a used view wants.
+        let mut budget = 96;
+        for &i in &used {
+            for p in views[i].pages.clone() {
+                if budget > 0 && reg.get((1, p)).is_none() && !reg.is_host_or_cooling((1, p), now) {
+                    reg.insert_tile((1, p), 0, &[va(p)], false);
+                    born.insert((1, p), now);
+                    (o.promoted, budget, changed) = (o.promoted + 1, budget - 1, true);
+                }
+            }
+        }
+        // The stamps.
+        for &i in &used {
+            let r = views[i].pages.clone();
+            let n = r.end - r.start;
+            let host = r.clone().filter(|&p| reg.get((1, p)).is_none()).count() as u64;
+            if signal == Signal::Runtime && (was_changed || host == n && now % 16 == 0) {
+                touch(&l, r.clone(), now);
+            }
+            o.reads += n;
+            if host == 0 {
+                continue;
+            }
+            o.host += n;
+            if host == n || rule == Rule::Dual || !r.clone().any(|p| reg.is_host_or_cooling((1, p), now)) {
+                continue; // all host, or a gap the promoter closes next
+            }
+            let missing = r.clone().map(|p| (1, p)).filter(|&k| reg.get(k).is_none());
+            let cause = missing.fold(Cause::Other, |c, k| fold(c, &reg, k, now, true));
+            let root = !matches!(cause, Cause::Collateral(_));
+            let mut until = hold_until(cause, now).unwrap_or(now);
+            if root {
+                let (last, end, repeats) = plan_backoff(views[i].seen, now, 60, 19_200, cause == Cause::Permanent);
+                until = until.max(end);
+                views[i].seen = Some(Seen { hash: 1, last, repeats, until });
+            }
+            let mut k = keys(r.clone());
+            if let Some(lease) = rule.lease() {
+                k.extend(l.admit(va(r.start), n * P, &k, until, root, now, lease));
+            }
+            let base = if rule.lease().is_none() { hold_until(cause, now).unwrap_or(now) } else { now };
+            reg.quarantine_pages(&k, until, base, now, CAP);
+            for k in k {
+                o.demoted += u64::from(reg.demote_page_hold(k, until).is_some());
+            }
+            (o.fallbacks, o.collateral, changed) = (o.fallbacks + 1, o.collateral + u64::from(!root), true);
+        }
+    }
+    o
+}
+
+fn sum(rule: Rule, signal: Signal, chains: u64, kind: World) -> Out {
+    const FRAMES: u64 = 3600;
+    (1..=3).map(|seed| run(world(seed, FRAMES, chains, kind), FRAMES, rule, signal)).fold(Out::default(), |a, b| Out {
+        host: a.host + b.host,
+        reads: a.reads + b.reads,
+        fallbacks: a.fallbacks + b.fallbacks,
+        collateral: a.collateral + b.collateral,
+        demoted: a.demoted + b.demoted,
+        promoted: a.promoted + b.promoted,
+    })
+}
+
+fn say(what: &str, o: &[(Rule, Out)]) {
+    for (rule, o) in o {
+        eprintln!(
+            "{what:<34} {:<14} host {:5.2} % of page reads | fallbacks {:5} (collateral {:5}) | demoted {:6} | promoted {:6}",
+            format!("{rule:?}"),
+            100.0 * o.host as f64 / o.reads as f64,
+            o.fallbacks,
+            o.collateral,
+            o.demoted,
+            o.promoted
+        );
+    }
+}
+
+#[test]
+fn leases_cut_host_reads_and_fallbacks_when_held_views_go_away() {
+    let o = [Rule::Old, Rule::Lease(64), Rule::LeaseJoin(64)].map(|r| (r, sum(r, Signal::Runtime, 24, World::Streamed)));
+    say("streamed views over world views", &o);
+    let [(_, old), (_, lease), (_, join)] = o;
+    assert!(lease.host < old.host && join.host < old.host);
+    assert!(join.fallbacks < old.fallbacks && join.demoted <= old.demoted + old.demoted / 10);
+}
+
+#[test]
+fn nothing_gets_worse_when_every_held_view_stays_in_use() {
+    for (what, kind) in [("world views only", World::Quiet), ("relapsing world views", World::Relapsing)] {
+        let o = [Rule::Old, Rule::LeaseJoin(64)].map(|r| (r, sum(r, Signal::Runtime, 24, kind)));
+        say(what, &o);
+        let [(_, old), (_, new)] = o;
+        assert!(new.fallbacks <= old.fallbacks && new.host <= old.host + old.host / 50, "{new:?} against {old:?}");
+    }
+}
+
+#[test]
+fn a_lost_signal_costs_a_bounded_number_of_fallbacks() {
+    let o = [Rule::Old, Rule::LeaseJoin(64)].map(|r| (r, sum(r, Signal::Lost, 24, World::Streamed)));
+    say("no use of a view is ever seen", &o);
+    let [(_, old), (_, new)] = o;
+    assert!(new.fallbacks <= old.fallbacks * 2, "{new:?} against {old:?}");
+}
+
+/// Prints only: how the first lease's length trades fallbacks for host reads, and what dual residency would leave.
+#[test]
+fn the_length_of_a_lease_and_the_ceiling() {
+    let rules = [Rule::LeaseJoin(16), Rule::LeaseJoin(64), Rule::LeaseJoin(256), Rule::Dual];
+    let o = rules.map(|r| (r, sum(r, Signal::Runtime, 24, World::Streamed)));
+    say("streamed views over world views", &o);
+    assert!(o[3].1.host < o[1].1.host);
+}

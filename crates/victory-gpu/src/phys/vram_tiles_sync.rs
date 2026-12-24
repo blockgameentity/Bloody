@@ -442,7 +442,8 @@ pub(super) fn demote_mixed_range(start: u64, len: u64, hold: Option<u64>, q: Opt
             super::mixedq::record(&mut reg, q); // in the lookup scope: no extra `REG` wait
         }
         super::demote::count_reg_scope();
-        let keys = reg.live_keys_in_va_range(start, len);
+        let mut keys = reg.live_keys_in_va_range(start, len);
+        q.inspect(|q| q.join_into(&reg, &mut keys));
         let hint = if super::demote::merge_enabled() {
             super::demote::sorted_hint(keys.iter().filter_map(|&k| reg.get(k).map(|e| (k, e.tile.clone()))).collect())
         } else {

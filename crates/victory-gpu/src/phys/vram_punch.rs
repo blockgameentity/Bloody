@@ -157,7 +157,7 @@ impl Ledger {
 
 /// Held shared by every writer of title backing bytes from before its first write to after
 /// `backing_written`; the punch takes it exclusively (tried).
-static WRITERS: RwLock<()> = RwLock::new(());
+pub(super) static WRITERS: RwLock<()> = RwLock::new(());
 
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

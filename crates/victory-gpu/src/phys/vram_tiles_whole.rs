@@ -21,6 +21,7 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.gap_promoted".into(), GAP_PROMOTED.load(Relaxed)));
     out.push(("vram_tiles.mixed_held".into(), MIXED_HELD.load(Relaxed)));
     mixedq::counts(out);
+    super::lease::counts(out);
     super::backoff::counts(out);
     blocker::counts(out);
 }
@@ -80,6 +81,7 @@ pub(crate) fn keep_whole(start: u64, len: u64) {
         kw::count_exit(kw::Exit::Fast);
         return;
     }
+    super::lease::touch(start, len);
     let generation = super::stamp::generation();
     let gen_even = generation & 1 == 0;
     let memo = gen_even && kw::memo_enabled();

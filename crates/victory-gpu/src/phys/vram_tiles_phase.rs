@@ -313,7 +313,7 @@ pub(super) fn reopen_mapped(mut pages: Vec<u64>) {
     pages.retain(|&va| crate::phys::run_at(va)
         .is_some_and(|r| r.va <= va && r.va.saturating_add(r.len) >= va + GRANULE));
     for range in super::fast::coalesce_page_ranges(pages) {
-        if let Err(why) = crate::devmem::backing::protect(&[range], false) {
+        if let Err(why) = vram_host::open_pages(&[range]) {
             tracing::warn!(why, "failed to reopen remapped tile view");
         }
     }
@@ -497,6 +497,7 @@ pub(super) fn fail_tile(
 
 pub(crate) fn push(out: &mut Vec<(String, u64)>) {
     open::push(out);
+    vram_host::guard_counts(out);
     for (name, cell) in [
         ("scan_wall_us", &SCAN_WALL), ("scan_cpu_us", &SCAN_CPU),
         ("make_wall_us", &MAKE_WALL), ("make_cpu_us", &MAKE_CPU),
