@@ -21,10 +21,75 @@ fn view_subresource_range(
     range
 }
 
+const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+
+/// Leaf userspace gate around `vkCreateImageView` / `vkDestroyImageView` on NVIDIA.
+/// Never held across any other lock, wait, or callback.
+static VIEW_DRIVER_GATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+static VIEW_GATE_WAIT: crate::waitstat::Stat = crate::waitstat::Stat::lock_named("vk_view_gate");
+static CREATE_IMAGE_VIEW: crate::waitstat::Stat = crate::waitstat::Stat::dur_named("vk_create_image_view");
+static DESTROY_IMAGE_VIEW: crate::waitstat::Stat = crate::waitstat::Stat::dur_named("vk_destroy_image_view");
+
+/// `0` = uninitialized, `1` = forced off (`=0`), `2` = forced on (`=1`), `3` = auto (NVIDIA only).
+static VIEW_GATE_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cold]
+fn init_view_gate_mode() -> u8 {
+    let mode = match std::env::var("VICTORY_VK_VIEW_GATE").ok().as_deref() {
+        Some("0") => 1,
+        Some("1") => 2,
+        _ => 3,
+    };
+    VIEW_GATE_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
+    mode
+}
+
+#[inline]
+fn view_gate_for(vendor_id: u32) -> bool {
+    let mode = match VIEW_GATE_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => init_view_gate_mode(),
+        m => m,
+    };
+    view_gate_for_mode(mode, vendor_id)
+}
+
+#[inline]
+fn view_gate_for_mode(mode: u8, vendor_id: u32) -> bool {
+    match mode {
+        1 => false,
+        2 => true,
+        _ => vendor_id == NVIDIA_VENDOR_ID,
+    }
+}
+
+#[inline]
+fn create_raw_view(
+    device: &Device,
+    info: &vk::ImageViewCreateInfo<'_>,
+) -> Result<ImageView, vk::Result> {
+    let gate = view_gate_for(device.vendor_id());
+    // SAFETY: caller guarantees `info.image` is live, `p_next` locals outlive
+    // the call, and `info.subresource_range` is valid for the image.
+    let view = {
+        let _guard = gate.then(|| VIEW_GATE_WAIT.lock(&VIEW_DRIVER_GATE));
+        let _t = CREATE_IMAGE_VIEW.time();
+        unsafe { device.device().create_image_view(info, None) }
+    }?;
+    if crate::desc_heap::asked_once() {
+        crate::desc_heap::views::note(view, info);
+    }
+    Ok(ImageView {
+        device: device.device_shared(),
+        view,
+        gate,
+    })
+}
+
 /// A view of an image: what a descriptor and a rendering pass actually name.
 pub struct ImageView {
     device: std::sync::Arc<ash::Device>,
     view: vk::ImageView,
+    gate: bool,
 }
 
 impl ImageView {
@@ -68,15 +133,7 @@ impl ImageView {
             .view_type(d.view_type())
             .format(format)
             .subresource_range(view_subresource_range(&d, range));
-        // SAFETY: the image is live (borrowed) and the range is inside what
-        // it was created with.
-        let view = unsafe { device.device().create_image_view(&info, None) }
-            .map_err(|e| format!("vkCreateImageView: {e}"))?;
-        crate::desc_heap::views::note(view, &info);
-        Ok(ImageView {
-            device: device.device_shared(),
-            view,
-        })
+        create_raw_view(device, &info).map_err(|e| format!("vkCreateImageView: {e}"))
     }
 
     /// A view of one mip and one array slice, in the image's own format: every aspect of the
@@ -120,15 +177,7 @@ impl ImageView {
             usage = usage.usage(d.usage & !vk::ImageUsageFlags::STORAGE);
             info.p_next = std::ptr::from_mut(&mut usage).cast();
         }
-        // SAFETY: the image is live (borrowed) and the range is inside what
-        // it was created with.
-        let view = unsafe { device.device().create_image_view(&info, None) }
-            .map_err(|e| format!("vkCreateImageView: {e}"))?;
-        crate::desc_heap::views::note(view, &info);
-        Ok(ImageView {
-            device: device.device_shared(),
-            view,
-        })
+        create_raw_view(device, &info).map_err(|e| format!("vkCreateImageView: {e}"))
     }
 
     /// A whole-image view with an explicit aspect mask and component swizzle.
@@ -256,15 +305,7 @@ impl ImageView {
             .format(format)
             .subresource_range(view_subresource_range(&d, range));
         info.p_next = std::ptr::from_mut(&mut usage_info).cast();
-        // SAFETY: the image is live (borrowed), `usage_info` outlives the call,
-        // and the range is inside what the image was created with.
-        let view = unsafe { device.device().create_image_view(&info, None) }
-            .map_err(|e| format!("vkCreateImageView: {e}"))?;
-        crate::desc_heap::views::note(view, &info);
-        Ok(ImageView {
-            device: device.device_shared(),
-            view,
-        })
+        create_raw_view(device, &info).map_err(|e| format!("vkCreateImageView: {e}"))
     }
 
     /// O14: A view with an explicit `min_lod` clamp (`VK_EXT_image_view_min_lod`),
@@ -287,15 +328,7 @@ impl ImageView {
             .format(format)
             .subresource_range(view_subresource_range(&d, range));
         info.p_next = std::ptr::from_mut(&mut min_lod_info).cast();
-        // SAFETY: `image` is live, both `p_next` locals outlive the call, and
-        // `range` is inside the image's levels/layers.
-        let view = unsafe { device.device().create_image_view(&info, None) }
-            .map_err(|e| format!("vkCreateImageView (min_lod): {e}"))?;
-        crate::desc_heap::views::note(view, &info);
-        Ok(ImageView {
-            device: device.device_shared(),
-            view,
-        })
+        create_raw_view(device, &info).map_err(|e| format!("vkCreateImageView (min_lod): {e}"))
     }
 
     /// The view format and usage [`ImageView::cast_for_dxgi`] would build, or
@@ -364,15 +397,7 @@ impl ImageView {
             usage_info = usage_info.usage(usage);
             info.p_next = std::ptr::from_mut(&mut usage_info).cast();
         }
-        // SAFETY: the image is live (borrowed), `usage_info` outlives the call
-        // and the caller checked the range against the image's layers/mips.
-        let view = unsafe { device.device().create_image_view(&info, None) }
-            .map_err(|e| format!("vkCreateImageView ({view_type:?}): {e}"))?;
-        crate::desc_heap::views::note(view, &info);
-        Ok(ImageView {
-            device: device.device_shared(),
-            view,
-        })
+        create_raw_view(device, &info).map_err(|e| format!("vkCreateImageView ({view_type:?}): {e}"))
     }
 
     /// Creates a format-cast view for a typed DXGI view format (`view_dxgi`) on
@@ -410,8 +435,12 @@ impl ImageView {
 
 impl Drop for ImageView {
     fn drop(&mut self) {
-        crate::desc_heap::views::forget(self.view);
+        if crate::desc_heap::asked_once() {
+            crate::desc_heap::views::forget(self.view);
+        }
         // SAFETY: this object created the view and holds the device clone.
+        let _guard = self.gate.then(|| VIEW_GATE_WAIT.lock(&VIEW_DRIVER_GATE));
+        let _t = DESTROY_IMAGE_VIEW.time();
         unsafe { self.device.destroy_image_view(self.view, None) };
     }
 }
@@ -541,5 +570,14 @@ mod tests {
         let r1 = view_subresource_range(&d1, range);
         assert_eq!(r1.base_array_layer, 2);
         assert_eq!(r1.layer_count, 1, "TYPE_1D view requires layerCount=1");
+    }
+
+    #[test]
+    fn view_gate_defaults_to_nvidia_and_honors_override() {
+        const AMD: u32 = 0x1002;
+        assert!(view_gate_for_mode(3, NVIDIA_VENDOR_ID), "auto gates NVIDIA");
+        assert!(!view_gate_for_mode(3, AMD), "auto skips non-NVIDIA");
+        assert!(!view_gate_for_mode(1, NVIDIA_VENDOR_ID), "=0 disables everywhere");
+        assert!(view_gate_for_mode(2, AMD), "=1 forces on everywhere");
     }
 }

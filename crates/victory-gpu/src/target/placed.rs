@@ -48,6 +48,30 @@ fn insert_aliased_target(
     shape: ViewShape,
     frame: u64,
 ) -> Option<u64> {
+    // If a sibling worker already inserted this exact `TrackedImage` at `key`,
+    // reuse its views instead of creating and immediately destroying duplicates.
+    let already_same = TARGETS.with_ref(key, |target| {
+        if !std::sync::Arc::ptr_eq(&target._tracked, &tracked) {
+            return None;
+        }
+        target.touch_frame(frame);
+        Some(cached_view_from(target, first, plane, view_dxgi, shape))
+    });
+    if let Some(Some(probed)) = already_same {
+        if let Some(hit) = probed {
+            return hit;
+        }
+        let reused = TARGETS.with_mut(key, |target| {
+            if !std::sync::Arc::ptr_eq(&target._tracked, &tracked) {
+                return None;
+            }
+            target.touch_frame(frame);
+            Some(view_from(device, target, first, plane, view_dxgi, shape))
+        });
+        if let Some(Some(hit)) = reused {
+            return hit;
+        }
+    }
     let img_desc = tracked.image.description();
     let view = ImageView::with_range(device, &tracked.image, tracked.image.whole(), img_desc.format).ok()?;
     let (depth_view, stencil_view) = plane_views(device, &tracked.image);

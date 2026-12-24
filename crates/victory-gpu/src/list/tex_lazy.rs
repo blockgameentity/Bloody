@@ -16,12 +16,58 @@ use rustc_hash::FxHashMap;
 use crate::resource::ResourceDesc;
 use crate::sharded::Sharded;
 
+fn default_workers(cpus: usize) -> usize {
+    (cpus / 3).clamp(3, 8)
+}
+
+fn pace_enabled_with(var: Option<&str>) -> bool {
+    !matches!(var, Some("0"))
+}
+
+fn worker_count_with(cpus: usize, pace_on: bool, nvidia: bool, explicit: Option<&str>) -> usize {
+    if let Some(n) = explicit.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0) {
+        return n.clamp(1, 8);
+    }
+    if pace_on && nvidia {
+        2
+    } else {
+        default_workers(cpus)
+    }
+}
+
+#[cold]
+fn init_pace(slot: &AtomicU8) -> bool {
+    let on = pace_enabled_with(std::env::var("VICTORY_TEX_MAKE_PACE").ok().as_deref());
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+/// Whether NVIDIA pacing + in-flight address deduplication is enabled
+/// (default ON; `VICTORY_TEX_MAKE_PACE=0` restores legacy worker count and disables dedup).
+#[inline]
+fn pace_enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_pace(&ON),
+    }
+}
+
 fn workers() -> usize {
-    (std::thread::available_parallelism().map_or(4, |n| n.get()) / 3).clamp(3, 8)
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let nvidia = crate::record::shared().is_none_or(|r| r.device().vendor_id() == 0x10DE);
+    worker_count_with(
+        cpus,
+        pace_enabled(),
+        nvidia,
+        std::env::var("VICTORY_TEX_MAKE_WORKERS").ok().as_deref(),
+    )
 }
 
 const QUEUE_MOST: usize = (victory_vulkan::pipeline::SAMPLED_COUNT / 2) as usize;
 const RETRY_AFTER: Duration = Duration::from_millis(100);
+const ADDR_SCAN_LIMIT: usize = 64;
 
 #[cold]
 fn init_enabled(slot: &AtomicU8) -> bool {
@@ -143,11 +189,60 @@ pub(super) struct Wants {
     queued: usize,
     cap: usize,
     watch: Watch,
+    /// Active `want.addr` counts currently in `Phase::Making` so two workers
+    /// never race to create the same GPU texture simultaneously.
+    making_addrs: FxHashMap<u64, u32>,
+    /// True when at least one worker skipped a queued item because its `addr`
+    /// was already in `making_addrs`, so `finish` wakes waiters once released.
+    deferred_waiting: bool,
+    /// Whether in-flight `addr` deduplication is enabled for this queue.
+    dedup_addrs: bool,
 }
 
 impl Wants {
     pub(super) fn new(cap: usize) -> Wants {
-        Wants { cap, watch: Watch::new(cap.saturating_mul(2).max(64)), ..Wants::default() }
+        Wants {
+            cap,
+            watch: Watch::new(cap.saturating_mul(2).max(64)),
+            dedup_addrs: true,
+            ..Wants::default()
+        }
+    }
+
+    pub(super) fn with_dedup(cap: usize, dedup_addrs: bool) -> Wants {
+        Wants {
+            dedup_addrs,
+            ..Wants::new(cap)
+        }
+    }
+
+    #[inline]
+    fn mark_making(&mut self, addr: u64) {
+        if self.dedup_addrs {
+            *self.making_addrs.entry(addr).or_insert(0) += 1;
+        }
+    }
+
+    #[inline]
+    fn unmark_making(&mut self, addr: u64) -> bool {
+        if !self.dedup_addrs {
+            return false;
+        }
+        let Some(cnt) = self.making_addrs.get_mut(&addr) else {
+            return false;
+        };
+        if *cnt <= 1 {
+            self.making_addrs.remove(&addr);
+            true
+        } else {
+            *cnt -= 1;
+            false
+        }
+    }
+
+    #[inline]
+    fn addr_busy(&self, addr: u64) -> bool {
+        self.dedup_addrs && self.making_addrs.contains_key(&addr)
     }
 
     #[cfg(test)]
@@ -168,6 +263,7 @@ impl Wants {
         mut dropped: Option<&mut Vec<u64>>,
     ) -> (Owe, usize) {
         self.watch.remove(slot);
+        let mut unmark = None;
         let out = match self.entries.get_mut(&slot) {
             Some(e) if e.want == want => match e.phase {
                 Phase::Queued | Phase::Making => return (Owe::Pending, 0),
@@ -180,6 +276,9 @@ impl Wants {
                 }
             },
             Some(e) => {
+                if e.phase == Phase::Making {
+                    unmark = Some(e.want.addr);
+                }
                 if e.phase != Phase::Queued {
                     self.queued += 1;
                     self.order.push_back(slot);
@@ -195,6 +294,9 @@ impl Wants {
                 Owe::Queued
             }
         };
+        if let Some(addr) = unmark {
+            self.unmark_making(addr);
+        }
         let mut dropped_n = 0usize;
         while self.queued > self.cap || self.order.len() > 2 * self.cap + 16 {
             let Some(old) = self.order.pop_front() else { break };
@@ -213,14 +315,49 @@ impl Wants {
     }
 
     pub(super) fn take(&mut self) -> Option<(u64, Want)> {
+        let mut deferred_n = 0u64;
+        let out = self.take_inner(&mut deferred_n);
+        if deferred_n > 0 {
+            ADDR_DEFERRED.add(deferred_n);
+        }
+        out
+    }
+
+    fn take_inner(&mut self, deferred_n: &mut u64) -> Option<(u64, Want)> {
+        let mut deferred: smallvec::SmallVec<[u64; 16]> = smallvec::SmallVec::new();
+        let mut scanned = 0usize;
+        let mut picked = None;
         while let Some(slot) = self.order.pop_back() {
-            if let Some(e) = self.entries.get_mut(&slot) && e.phase == Phase::Queued {
-                e.phase = Phase::Making;
-                self.queued -= 1;
-                return Some((slot, e.want));
+            let Some(e) = self.entries.get_mut(&slot) else { continue };
+            if e.phase != Phase::Queued {
+                continue;
+            }
+            let addr = e.want.addr;
+            if self.dedup_addrs && self.making_addrs.contains_key(&addr) {
+                *deferred_n += 1;
+                deferred.push(slot);
+                scanned += 1;
+                if scanned >= ADDR_SCAN_LIMIT {
+                    break;
+                }
+                continue;
+            }
+            let want = e.want;
+            e.phase = Phase::Making;
+            self.queued -= 1;
+            self.mark_making(addr);
+            picked = Some((slot, want));
+            break;
+        }
+        if !deferred.is_empty() {
+            for slot in deferred.into_iter().rev() {
+                self.order.push_back(slot);
+            }
+            if picked.is_none() {
+                self.deferred_waiting = true;
             }
         }
-        None
+        picked
     }
 
     fn take_watch(
@@ -230,13 +367,30 @@ impl Wants {
         slot_live: impl Fn(u64, &[u32; 3]) -> bool,
         addr_ready: impl Fn(u64) -> bool,
     ) -> Option<(u64, Want)> {
-        while let Some((slot, want)) = self.watch.pop_ready(now, max_scan, &slot_live, &addr_ready) {
+        let mut deferred_n = 0u64;
+        for _ in 0..max_scan {
+            let Some((slot, want)) = self.watch.pop_ready(now, max_scan, &slot_live, &addr_ready) else {
+                break;
+            };
+            if self.addr_busy(want.addr) {
+                self.watch.push(slot, want, now);
+                self.deferred_waiting = true;
+                deferred_n += 1;
+                continue;
+            }
             match self.entries.get_mut(&slot) {
                 Some(e) if matches!(e.phase, Phase::Queued | Phase::Making) => continue,
                 Some(e) => { e.want = want; e.phase = Phase::Making; }
                 None => { self.entries.insert(slot, Entry { want, phase: Phase::Making }); }
             }
+            self.mark_making(want.addr);
+            if deferred_n > 0 {
+                ADDR_DEFERRED.add(deferred_n);
+            }
             return Some((slot, want));
+        }
+        if deferred_n > 0 {
+            ADDR_DEFERRED.add(deferred_n);
         }
         None
     }
@@ -252,6 +406,7 @@ impl Wants {
         addr_ready: impl Fn(u64) -> bool,
     ) {
         out.clear();
+        let mut deferred_n = 0u64;
         if watch_turn {
             while out.len() < max {
                 let Some(job) = self.take_watch(now, max_scan, &slot_live, &addr_ready) else { break };
@@ -259,7 +414,7 @@ impl Wants {
             }
         }
         while out.len() < max {
-            let Some(job) = self.take() else { break };
+            let Some(job) = self.take_inner(&mut deferred_n) else { break };
             out.push(job);
         }
         if !watch_turn {
@@ -268,12 +423,15 @@ impl Wants {
                 out.push(job);
             }
         }
+        if deferred_n > 0 {
+            ADDR_DEFERRED.add(deferred_n);
+        }
     }
 
     pub(super) fn finish(&mut self, slot: u64, want: &Want, made: bool, now: Instant) -> Finish {
         let Some(e) = self.entries.get_mut(&slot) else { return Finish::Superseded };
         if e.want != *want || e.phase != Phase::Making { return Finish::Superseded; }
-        if made {
+        let out = if made {
             self.entries.remove(&slot);
             self.watch.remove(slot);
             Finish::Write
@@ -281,6 +439,18 @@ impl Wants {
             e.phase = Phase::Failed(now);
             self.watch.push(slot, *want, now + RETRY_AFTER);
             Finish::Failed
+        };
+        self.unmark_making(want.addr);
+        out
+    }
+
+    #[inline]
+    pub(super) fn take_wake_deferred(&mut self) -> bool {
+        if self.deferred_waiting && (self.queued > 0 || !self.watch.is_empty()) {
+            self.deferred_waiting = false;
+            true
+        } else {
+            false
         }
     }
 
@@ -288,18 +458,28 @@ impl Wants {
 
     pub(super) fn retire_range(&mut self, start: u64, end: u64) {
         if !self.entries.is_empty() {
+            let mut released_addrs: smallvec::SmallVec<[u64; 16]> = smallvec::SmallVec::new();
             self.entries.retain(|&slot, e| {
                 let keep = slot < start || slot >= end;
-                if !keep && e.phase == Phase::Queued {
-                    self.queued = self.queued.saturating_sub(1);
+                if !keep {
+                    match e.phase {
+                        Phase::Queued => self.queued = self.queued.saturating_sub(1),
+                        Phase::Making => released_addrs.push(e.want.addr),
+                        Phase::Failed(_) => {}
+                    }
                 }
                 keep
             });
+            for addr in released_addrs {
+                self.unmark_making(addr);
+            }
         }
         self.watch.retire_range(start, end);
         if self.entries.is_empty() {
             self.order.clear();
             self.queued = 0;
+            self.making_addrs.clear();
+            self.deferred_waiting = false;
         }
     }
 }
@@ -327,6 +507,8 @@ static MADE: Sharded = Sharded::new();
 static FAILED: Sharded = Sharded::new();
 static BUDGET_REFUSED: Sharded = Sharded::new();
 static SUPERSEDED: Sharded = Sharded::new();
+static ADDR_DEFERRED: Sharded = Sharded::new();
+static WORKERS_STARTED: AtomicU64 = AtomicU64::new(0);
 static HIGH: AtomicU64 = AtomicU64::new(0);
 static NOW: AtomicU64 = AtomicU64::new(0);
 static ZERO_ADDRESS: Sharded = Sharded::new();
@@ -342,6 +524,8 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("owed", OWED.get()), ("queued", QUEUED.get()), ("refused_no_address", NO_ADDRESS.get()),
         ("dropped", DROPPED.get()), ("made", MADE.get()), ("failed", FAILED.get()),
         ("budget_refused", BUDGET_REFUSED.get()), ("superseded", SUPERSEDED.get()),
+        ("addr_deferred", ADDR_DEFERRED.get()), ("workers", WORKERS_STARTED.load(Relaxed)),
+        ("pace_enabled", u64::from(pace_enabled())),
         ("queue_high", HIGH.load(Relaxed)), ("queue_now", NOW.load(Relaxed)),
         ("stored_zero_address", ZERO_ADDRESS.get()),
     ] {
@@ -390,11 +574,17 @@ pub(super) fn slot_readable(slot: u64) -> bool {
 
 pub(crate) fn retire_range(start: u64, end: u64) {
     if end <= start { return; }
-    let mut state = STATE.lock();
-    if let Some(wants) = state.as_mut() {
-        wants.retire_range(start, end);
-        NOW.store(wants.queued() as u64, Relaxed);
-    }
+    let wake_deferred = {
+        let mut state = STATE.lock();
+        if let Some(wants) = state.as_mut() {
+            wants.retire_range(start, end);
+            NOW.store(wants.queued() as u64, Relaxed);
+            wants.take_wake_deferred()
+        } else {
+            false
+        }
+    };
+    if wake_deferred { WAKE.notify_all(); }
 }
 
 pub(super) fn host_addr_readable(addr: u64) -> bool {
@@ -406,7 +596,13 @@ fn ensure_started() {
     STARTED.call_once(|| {
         crate::counters::register_provider(fields);
         let count = workers();
-        tracing::info!(workers = count, cap = QUEUE_MOST, "placed textures are made on tex-make threads (VICTORY_TEX_LAZY=0: inline)");
+        WORKERS_STARTED.store(count as u64, Relaxed);
+        tracing::info!(
+            workers = count,
+            pace = pace_enabled(),
+            cap = QUEUE_MOST,
+            "placed textures are made on tex-make threads (VICTORY_TEX_LAZY=0: inline; VICTORY_TEX_MAKE_PACE=0: legacy)"
+        );
         for n in 0..count {
             if let Err(why) = std::thread::Builder::new().name(format!("tex-make-{n}")).spawn(run) {
                 tracing::warn!(%why, "a texture making thread did not start");
@@ -439,7 +635,7 @@ pub(super) fn owe(slot: u64, want: Want, dev_addr: u64) -> OweOutcome {
         if !slot_readable(slot) || crate::descriptor::record_at(slot) != Some(want.words) {
             return OweOutcome::Refused;
         }
-        let wants = state.get_or_insert_with(|| Wants::new(QUEUE_MOST));
+        let wants = state.get_or_insert_with(|| Wants::with_dedup(QUEUE_MOST, pace_enabled()));
         let (result, dropped_n) = wants.owe_count(slot, want, Instant::now());
         if result != Owe::Cooldown {
             clear_slot_qword(slot);
@@ -572,7 +768,7 @@ fn make_batch(batch: &mut Vec<(u64, Want)>, built: &mut Vec<(u64, Want, u32, u32
         retire_failed(&mut built[flushed..], &failed_keys);
     }
     let (mut made_n, mut superseded_n, mut failed_n, mut zero_addr_n) = (0u64, 0u64, 0u64, 0u64);
-    {
+    let wake_deferred = {
         let mut state = STATE.lock();
         let Some(wants) = state.as_mut() else { built.clear(); return };
         let now = Instant::now();
@@ -600,7 +796,9 @@ fn make_batch(batch: &mut Vec<(u64, Want)>, built: &mut Vec<(u64, Want, u32, u32
             }
         }
         NOW.store(wants.queued() as u64, Relaxed);
-    }
+        wants.take_wake_deferred()
+    };
+    if wake_deferred { WAKE.notify_all(); }
     if zero_addr_n > 0 { ZERO_ADDRESS.add(zero_addr_n); }
     if made_n > 0 { MADE.add(made_n); }
     if superseded_n > 0 { SUPERSEDED.add(superseded_n); }
