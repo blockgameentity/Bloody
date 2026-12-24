@@ -27,11 +27,11 @@
 //! (default `96`, `0` = unlimited); over-cap binds keep the plain pipeline and
 //! increment `quad_mask.capped`.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 
 use super::Shader;
 use super::draw_state::State;
@@ -119,7 +119,7 @@ pub(crate) fn twin_priority(spirv_bytes: usize) -> usize {
 #[derive(Default)]
 struct TwinBudget {
     /// Kept-pixel bitmask (`1 << (pixels & 0xf)`) of admitted twins per source hash.
-    admitted: HashMap<String, u16>,
+    admitted: FxHashMap<String, u16>,
     count: usize,
 }
 
@@ -186,11 +186,11 @@ fn twin_hash(source: &str, pixels: u8) -> String {
 
 /// The twin of pixel shader `source` keeping `pixels`, made once.
 pub(crate) fn twin_of(source: &Arc<Shader>, pixels: u8) -> Arc<Shader> {
-    static TWINS: Mutex<Option<HashMap<(String, u8), Arc<Shader>>>> = Mutex::new(None);
+    static TWINS: Mutex<Option<FxHashMap<(String, u8), Arc<Shader>>>> = Mutex::new(None);
     let plain = source.source_hash().to_owned();
     TWINS
         .lock()
-        .get_or_insert_with(HashMap::new)
+        .get_or_insert_with(FxHashMap::default)
         .entry((plain.clone(), pixels))
         .or_insert_with(|| {
             let hash = OnceLock::new();

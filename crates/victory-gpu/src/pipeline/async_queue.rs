@@ -204,7 +204,8 @@ impl Queue {
             .min_by_key(|(_, e)| e.score(self.bound_first, self.deferred_last, cheap))
             .map(|(idx, _)| idx)?;
         // Not counted in `pops`: aging measures this lane's own service.
-        Some(self.jobs.remove(best).job)
+        // `swap_remove` is O(1); equal scores never tie because `seq` is unique.
+        Some(self.jobs.swap_remove(best).job)
     }
 
     pub(super) fn pop(&mut self) -> Option<Job> {
@@ -246,44 +247,102 @@ impl Queue {
 
     fn take(&mut self, best: usize) -> Option<(Job, bool)> {
         self.pops += 1;
-        // `remove`, not `swap_remove`: equal scores never tie (seq is unique),
-        // so order in the vec does not matter, but keep it stable to read.
-        let e = self.jobs.remove(best);
+        // `swap_remove` is O(1): equal scores never tie (`seq` is unique),
+        // so position in `self.jobs` has no effect on service order.
+        let e = self.jobs.swap_remove(best);
         Some((e.job, e.needs_permit))
     }
 
     /// The index [`Self::pop_where`] would serve (front jobs aside).
+    ///
+    /// Evaluates `any_plain`, `any_wanted`, aged candidates, and the best
+    /// scored candidate in a single pass with one urgency load per job.
     fn select(&self, permit_free: bool) -> Option<usize> {
         let pops = self.pops;
-        let permitted = |e: &QueuedJob| permit_free || !e.needs_permit;
-        // `deferred_last`: aging never lifts a deferred job over another one.
-        let any_plain = self.deferred_last && self.jobs.iter().any(|e| permitted(e) && !e.deferred());
-        let eligible = |e: &QueuedJob| permitted(e) && !(any_plain && e.deferred());
-        // With `bound_first`, aging only lifts a job nobody asked for while no
-        // asked-for job waits: a primed giant must not take every 4th permit.
-        let any_wanted = self.bound_first && self.jobs.iter().any(|e| eligible(e) && !e.unwanted());
-        let oldest_aged = (pops % AGED_EVERY == 0)
-            .then(|| {
-                self.jobs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| eligible(e) && e.aged(pops) && !(any_wanted && e.unwanted()))
-                    .min_by_key(|(_, e)| e.seq)
-                    .map(|(idx, _)| idx)
-            })
-            .flatten();
-        match oldest_aged {
-            Some(idx) => Some(idx),
-            None => {
-                let cheap = cheap_first();
-                self.jobs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| permitted(e))
-                    .min_by_key(|(_, entry)| entry.score(self.bound_first, self.deferred_last, cheap))
-                    .map(|(idx, _)| idx)
+        let check_aged = pops % AGED_EVERY == 0;
+        let cheap = cheap_first();
+        let bound_first = self.bound_first;
+        let deferred_last = self.deferred_last;
+
+        let mut any_plain = false;
+        let mut any_plain_wanted = false;
+        let mut any_def_wanted = false;
+
+        // Track oldest aged entry per (deferred, unwanted) bucket so exact
+        // eligibility rules resolve after the single scan.
+        let mut aged_pw: Option<(u64, usize)> = None;
+        let mut aged_pu: Option<(u64, usize)> = None;
+        let mut aged_dw: Option<(u64, usize)> = None;
+        let mut aged_du: Option<(u64, usize)> = None;
+
+        let mut best_scored: Option<((bool, bool, bool, usize, usize, u64), usize)> = None;
+
+        let update_min = |slot: &mut Option<(u64, usize)>, seq: u64, idx: usize| {
+            if slot.is_none_or(|(best_seq, _)| seq < best_seq) {
+                *slot = Some((seq, idx));
+            }
+        };
+
+        for (idx, e) in self.jobs.iter().enumerate() {
+            if !permit_free && e.needs_permit {
+                continue;
+            }
+            let raw_urgency = e.urgency.as_ref().map_or(0, |b| b.load(Ordering::Relaxed));
+            let unwanted = raw_urgency == 0;
+            let deferred = e.deferred();
+            if !deferred {
+                any_plain = true;
+                if !unwanted {
+                    any_plain_wanted = true;
+                }
+            } else if !unwanted {
+                any_def_wanted = true;
+            }
+            if check_aged && e.aged(pops) {
+                match (deferred, unwanted) {
+                    (false, false) => update_min(&mut aged_pw, e.seq, idx),
+                    (false, true) => update_min(&mut aged_pu, e.seq, idx),
+                    (true, false) => update_min(&mut aged_dw, e.seq, idx),
+                    (true, true) => update_min(&mut aged_du, e.seq, idx),
+                }
+            }
+            let tier = e.priority >> 24;
+            let size = e.priority & ((1 << 24) - 1);
+            let urgency = raw_urgency.min(MAX_URGENCY) as usize;
+            let score = (
+                cheap && !e.cheap,
+                deferred_last && deferred,
+                bound_first && unwanted,
+                tier,
+                size / (1 + urgency),
+                e.seq,
+            );
+            if best_scored.is_none_or(|(best_score, _)| score < best_score) {
+                best_scored = Some((score, idx));
             }
         }
+
+        if check_aged {
+            let exclude_deferred = deferred_last && any_plain;
+            let exclude_unwanted = bound_first && (any_plain_wanted || (!exclude_deferred && any_def_wanted));
+            let mut oldest: Option<(u64, usize)> = aged_pw;
+            if !exclude_unwanted && let Some(c) = aged_pu && oldest.is_none_or(|(s, _)| c.0 < s) {
+                oldest = Some(c);
+            }
+            if !exclude_deferred {
+                if let Some(c) = aged_dw && oldest.is_none_or(|(s, _)| c.0 < s) {
+                    oldest = Some(c);
+                }
+                if !exclude_unwanted && let Some(c) = aged_du && oldest.is_none_or(|(s, _)| c.0 < s) {
+                    oldest = Some(c);
+                }
+            }
+            if let Some((_, idx)) = oldest {
+                return Some(idx);
+            }
+        }
+
+        best_scored.map(|(_, idx)| idx)
     }
 }
 
@@ -537,5 +596,78 @@ mod tests {
             v
         };
         assert_eq!(run(), run());
+    }
+
+    #[test]
+    fn select_single_pass_matches_reference() {
+        let _serial = crate::test_serial::lock();
+        let ref_select = |q: &Queue, permit_free: bool| -> Option<usize> {
+            let cheap = cheap_first();
+            let eligible = |e: &QueuedJob| permit_free || !e.needs_permit;
+            let any_plain = q.jobs.iter().any(|e| eligible(e) && !e.deferred());
+            let any_wanted = q
+                .jobs
+                .iter()
+                .any(|e| eligible(e) && (!q.deferred_last || !any_plain || !e.deferred()) && !e.unwanted());
+            let aged = (q.pops % AGED_EVERY == 0)
+                .then(|| {
+                    q.jobs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| {
+                            eligible(e)
+                                && e.aged(q.pops)
+                                && (!q.deferred_last || !any_plain || !e.deferred())
+                                && (!q.bound_first || !any_wanted || !e.unwanted())
+                        })
+                        .min_by_key(|(_, e)| e.seq)
+                        .map(|(i, _)| i)
+                })
+                .flatten();
+            aged.or_else(|| {
+                q.jobs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| eligible(e))
+                    .min_by_key(|(_, e)| e.score(q.bound_first, q.deferred_last, cheap))
+                    .map(|(i, _)| i)
+            })
+        };
+
+        for bound_first in [false, true] {
+            for deferred_last in [false, true] {
+                for permit_free in [false, true] {
+                    for pops in [AGING_POPS * AGED_EVERY, AGING_POPS * AGED_EVERY + 1] {
+                        let mut q = Queue { bound_first, deferred_last, ..Queue::default() };
+                        // Mix plain/deferred, wanted/unwanted, cheap/cold, permit/non-permit, aged/fresh.
+                        for i in 0..24usize {
+                            let deferred = i % 3 == 0;
+                            let wanted = i % 2 == 0;
+                            let cheap = i % 4 == 0;
+                            let permit = i % 5 == 0;
+                            let born = if i % 2 == 0 { 0 } else { pops };
+                            let priority = (if deferred { DEFERRED_TIER + (i % 2) } else { i % 3 } << 24)
+                                + (i * 97 + 13);
+                            let urgency = wanted.then(|| Arc::new(AtomicU64::new(((i % 7) + 1) as u64)));
+                            q.jobs.push(QueuedJob {
+                                priority,
+                                seq: (23 - i) as u64,
+                                born,
+                                urgency,
+                                needs_permit: permit,
+                                cheap,
+                                job: Box::new(|| {}),
+                            });
+                        }
+                        q.pops = pops;
+                        assert_eq!(
+                            q.select(permit_free),
+                            ref_select(&q, permit_free),
+                            "bound_first={bound_first} deferred_last={deferred_last} permit_free={permit_free} pops={pops}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

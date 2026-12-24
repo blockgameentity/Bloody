@@ -11,12 +11,12 @@
 //! tokens cheap. `VICTORY_SLOW_LIST=0` = off (every book token is cheap).
 //! Log: `slow list: these book tokens are not cheap`.
 
-use std::collections::HashSet;
 use std::io::Write;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use parking_lot::Mutex;
+use parking_lot::RwLock;
+use rustc_hash::FxHashSet;
 
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -34,13 +34,13 @@ pub(super) fn threshold() -> Duration {
     }))
 }
 
-static SLOW: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static SLOW: RwLock<Option<FxHashSet<String>>> = RwLock::new(None);
 
 /// The tokens of a list's text (one per line, `#` comments and blanks skipped;
 /// a `-<token>` line removes an earlier one: that build was fast later, e.g.
 /// once the binary store held it).
-pub(super) fn parse(text: &str) -> HashSet<String> {
-    let mut set = HashSet::new();
+pub(super) fn parse(text: &str) -> FxHashSet<String> {
+    let mut set = FxHashSet::default();
     for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         match l.strip_prefix('-') {
             Some(token) => _ = set.remove(token),
@@ -72,12 +72,12 @@ pub(super) fn load() {
         .map(|t| parse(&t))
         .unwrap_or_default();
     tracing::info!(tokens = set.len(), "slow list: these book tokens are not cheap");
-    SLOW.lock().get_or_insert_with(HashSet::new).extend(set);
+    SLOW.write().get_or_insert_with(FxHashSet::default).extend(set);
 }
 
 /// Whether `token` is known slow.
 pub(super) fn contains(token: &str) -> bool {
-    enabled() && SLOW.lock().as_ref().is_some_and(|s| s.contains(token))
+    enabled() && SLOW.read().as_ref().is_some_and(|s| s.contains(token))
 }
 
 /// Records a finished compile of `token`: slow ones join the set and the file.
@@ -85,9 +85,24 @@ pub(crate) fn note(token: &str, took: Duration) {
     if !enabled() {
         return;
     }
-    let mut slow = SLOW.lock();
-    let set = slow.get_or_insert_with(HashSet::new);
-    if took < threshold() {
+    let fast = took < threshold();
+    {
+        let guard = SLOW.read();
+        if let Some(set) = guard.as_ref() {
+            let present = set.contains(token);
+            if fast && !present {
+                return;
+            }
+            if !fast && present {
+                return;
+            }
+        } else if fast {
+            return;
+        }
+    }
+    let mut slow = SLOW.write();
+    let set = slow.get_or_insert_with(FxHashSet::default);
+    if fast {
         if set.remove(token) {
             drop(slow);
             append(&format!("-{token}"));

@@ -9,12 +9,12 @@
 //! at each power-of-two total) the most frequent distinct binds are logged with
 //! a reason class, the age of their last null bind and their count.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 
 use super::Shader;
 use super::draw_state::State;
@@ -22,9 +22,49 @@ use super::draw_state::State;
 /// Totals per distinct `(site, reason, shaders)`, and per `(site, reason)`.
 #[derive(Default)]
 struct Seen {
-    distinct: HashMap<String, Entry>,
-    by_reason: HashMap<(&'static str, &'static str), u64>,
+    distinct: FxHashMap<u128, Entry>,
+    by_reason: FxHashMap<(&'static str, &'static str), u64>,
     last_batch: Option<Instant>,
+}
+
+/// Zero-allocation 128-bit key for `(site, why, shaders)` on the null-bind path.
+fn entry_key(site: &'static str, why: &'static str, shaders: &[Arc<Shader>]) -> u128 {
+    let mut buf = [0u8; 512];
+    let mut len = 0usize;
+    let push = |buf: &mut [u8; 512], len: &mut usize, src: &[u8]| -> bool {
+        let Some(end) = len.checked_add(src.len()) else { return false };
+        if end > buf.len() {
+            return false;
+        }
+        buf[*len..end].copy_from_slice(src);
+        *len = end;
+        true
+    };
+    let ok = push(&mut buf, &mut len, site.as_bytes())
+        && push(&mut buf, &mut len, &[0])
+        && push(&mut buf, &mut len, why.as_bytes())
+        && push(&mut buf, &mut len, &[0])
+        && shaders.iter().all(|s| {
+            push(&mut buf, &mut len, s.stage.as_bytes())
+                && push(&mut buf, &mut len, &[0])
+                && push(&mut buf, &mut len, s.hash().as_bytes())
+                && push(&mut buf, &mut len, &[0])
+        });
+    if ok {
+        return xxhash_rust::xxh3::xxh3_128(&buf[..len]);
+    }
+    let mut h = xxhash_rust::xxh3::Xxh3::new();
+    h.update(site.as_bytes());
+    h.update(&[0]);
+    h.update(why.as_bytes());
+    h.update(&[0]);
+    for s in shaders {
+        h.update(s.stage.as_bytes());
+        h.update(&[0]);
+        h.update(s.hash().as_bytes());
+        h.update(&[0]);
+    }
+    h.digest128()
 }
 
 /// One distinct bind of no pipeline: how often, why, and when it last happened.
@@ -73,11 +113,12 @@ fn reason(draw: &State, shaders: &[Arc<Shader>], skipped: bool) -> &'static str 
 /// Records that a bind of `shaders` at `site` became a bind of no pipeline.
 pub(crate) fn note(site: &'static str, draw: &State, shaders: &[Arc<Shader>], skipped: bool) {
     let why = reason(draw, shaders, skipped);
+    let key = entry_key(site, why, shaders);
     let total = TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = Instant::now();
     let mut guard = SEEN.lock();
     let seen = guard.get_or_insert_with(Default::default);
     *seen.by_reason.entry((site, why)).or_default() += 1;
-    let key = format!("{site} {why} {shaders:?}");
     let entry = seen.distinct.entry(key).or_insert_with(|| Entry {
         count: 0,
         code: code_of(why),
@@ -86,19 +127,19 @@ pub(crate) fn note(site: &'static str, draw: &State, shaders: &[Arc<Shader>], sk
             .map(|s| format!("{}:{}", s.stage, s.hash()))
             .collect::<Vec<_>>()
             .join(","),
-        last: Instant::now(),
+        last: now,
     });
     entry.count += 1;
-    entry.last = Instant::now();
+    entry.last = now;
     let first = entry.count == 1;
     let distinct = seen.distinct.len();
     if first && distinct <= 200 {
         tracing::info!(site, why, stages = ?shaders, distinct, "a title pipeline binds as no pipeline");
     }
-    let due = seen.last_batch.is_none_or(|at| at.elapsed() >= BATCH_EVERY);
+    let due = seen.last_batch.is_none_or(|at| now.saturating_duration_since(at) >= BATCH_EVERY);
     if total.is_power_of_two() || due {
         tracing::info!(total, distinct, by_reason = ?seen.by_reason, "binds of no pipeline so far");
-        seen.last_batch = Some(Instant::now());
+        seen.last_batch = Some(now);
         batch(seen, total);
     }
 }
@@ -117,4 +158,36 @@ fn batch(seen: &Seen, total: u64) {
 /// Binds of no pipeline so far (the settled-frame gate).
 pub(crate) fn total() -> u64 {
     TOTAL.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_key_distinguishes_fields_and_matches_streaming_over_512_bytes() {
+        let _serial = crate::test_serial::lock();
+        let vs = super::super::test_shader_with_hash("vertex", "0123456789abcdef");
+        let ps1 = super::super::test_shader_with_hash("pixel", "aaaaaaaaaaaaaaaa");
+        let ps2 = super::super::test_shader_with_hash("pixel", "bbbbbbbbbbbbbbbb");
+        let k_base = entry_key("draw", "why-a", &[Arc::clone(&vs), Arc::clone(&ps1)]);
+        assert_eq!(k_base, entry_key("draw", "why-a", &[Arc::clone(&vs), Arc::clone(&ps1)]));
+        assert_ne!(k_base, entry_key("dispatch", "why-a", &[Arc::clone(&vs), Arc::clone(&ps1)]));
+        assert_ne!(k_base, entry_key("draw", "why-b", &[Arc::clone(&vs), Arc::clone(&ps1)]));
+        assert_ne!(k_base, entry_key("draw", "why-a", &[Arc::clone(&vs), Arc::clone(&ps2)]));
+        assert_ne!(k_base, entry_key("draw", "why-a", &[Arc::clone(&ps1), Arc::clone(&vs)]));
+
+        // Force > 512 bytes so the streaming Xxh3 fallback executes.
+        let many: Vec<Arc<Shader>> = (0..32).map(|_| Arc::clone(&ps1)).collect();
+        let streamed = entry_key("draw", "why-a", &many);
+        let mut h = xxhash_rust::xxh3::Xxh3::new();
+        h.update(b"draw\0why-a\0");
+        for s in &many {
+            h.update(s.stage.as_bytes());
+            h.update(&[0]);
+            h.update(s.hash().as_bytes());
+            h.update(&[0]);
+        }
+        assert_eq!(streamed, h.digest128());
+    }
 }

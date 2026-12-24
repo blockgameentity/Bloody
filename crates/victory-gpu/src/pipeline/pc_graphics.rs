@@ -1,10 +1,10 @@
 //! Live PC graphics shader toggles (Vignette twin substitution & RT compute gate).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 
 use super::Shader;
 
@@ -28,7 +28,7 @@ pub const VIGNETTE_TWINS: [(&str, &str); 6] = [
     ("b9c5d11e41e3d11b", "69e4a36f22cd1dd8"),
 ];
 
-static TWINS: Mutex<Option<HashMap<String, Arc<Shader>>>> = Mutex::new(None);
+static TWINS: Mutex<Option<FxHashMap<String, Arc<Shader>>>> = Mutex::new(None);
 
 /// Enables or disables live `*WithVignette` pixel shader substitution.
 pub fn set_vignette_enabled(enabled: bool) {
@@ -119,7 +119,7 @@ pub(crate) fn note_shader(shader: &Arc<Shader>) {
     if VIGNETTE_TWINS.iter().any(|&(_, clean)| clean == h) {
         TWINS
             .lock()
-            .get_or_insert_with(HashMap::new)
+            .get_or_insert_with(FxHashMap::default)
             .entry(h.to_owned())
             .or_insert_with(|| Arc::clone(shader));
     }
@@ -130,7 +130,7 @@ pub(crate) fn note_shader(shader: &Arc<Shader>) {
 fn register_twin_for_test(hash: &str, shader: Arc<Shader>) {
     TWINS
         .lock()
-        .get_or_insert_with(HashMap::new)
+        .get_or_insert_with(FxHashMap::default)
         .insert(hash.to_owned(), shader);
 }
 
@@ -142,7 +142,7 @@ fn find_or_unpack_twin(twin_hash: &str) -> Option<Arc<Shader>> {
         let shader = super::archived_shader("pixel", bytes);
         TWINS
             .lock()
-            .get_or_insert_with(HashMap::new)
+            .get_or_insert_with(FxHashMap::default)
             .insert(twin_hash.to_owned(), Arc::clone(&shader));
         return Some(shader);
     }
@@ -170,6 +170,14 @@ fn effective_shaders_slice(
     mut lookup_twin: impl FnMut(&str) -> Option<Arc<Shader>>,
 ) -> Option<Vec<Arc<Shader>>> {
     if vignette_on {
+        return None;
+    }
+    // Zero-allocation fast-path: skip allocating `Vec<Arc<Shader>>` on every
+    // non-vignette draw bind when Vignette is disabled.
+    if !shaders
+        .iter()
+        .any(|s| s.stage == "pixel" && vignette_twin_hash(s.hash()).is_some())
+    {
         return None;
     }
     let mut swapped_any = false;
@@ -240,10 +248,10 @@ mod tests {
             assert_eq!(swapped[1].hash(), clean);
         }
 
-        // Non-vignette pixel shader passes through untouched when vignette is off.
+        // Non-vignette pixel shader passes through untouched without calling lookup_twin.
         let regular_ps = super::super::test_shader_with_hash("pixel", "aaaaaaaaaaaaaaaa");
         assert!(
-            effective_shaders_slice(&[vs, regular_ps], false, |_| None).is_none()
+            effective_shaders_slice(&[vs, regular_ps], false, |_| panic!("must not look up twin")).is_none()
         );
 
         set_vignette_enabled(false);

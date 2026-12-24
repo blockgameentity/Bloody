@@ -1146,7 +1146,7 @@ pub(super) fn slot_state(draw: &State, shaders: &[Arc<Shader>]) -> &'static str 
         draw.bind_topology.unwrap_or_else(|| draw.topology_class()),
         draw,
     );
-    let Some(slot) = MADE.get().and_then(|m| m.lock().get(&key).cloned()) else {
+    let Some(slot) = existing_slot_for(key) else {
         return "never asked for under this pass's formats";
     };
     if slot.is_refused() {

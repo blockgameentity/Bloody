@@ -2,11 +2,10 @@
 //! sampled views for image loads, keeping
 //! slot 0 reserved for unbound/skipped `OpImageWrite`s.
 
-use std::collections::HashMap;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use parking_lot::Mutex;
+use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::vulkan::BOUND;
@@ -21,22 +20,30 @@ pub(crate) const STORAGE_PLACED_BASE: u32 = victory_vulkan::pipeline::SAMPLED_CO
 
 /// By resource handle: `(view_dxgi, set2_slot, desc)` entries.
 type StorageEntries = SmallVec<[(u64, u32, Option<ResourceDesc>); 2]>;
-static STORAGE_SLOTS: Mutex<Option<HashMap<usize, StorageEntries>>> = Mutex::new(None);
+static STORAGE_SLOTS: RwLock<Option<FxHashMap<usize, StorageEntries>>> = RwLock::new(None);
 
 /// By placed address: `(first_mip, view_dxgi, set2_slot, desc)` entries.
 type StoragePlacedEntries = SmallVec<[(u32, u64, u32, ResourceDesc); 2]>;
-static STORAGE_PLACED_SLOTS: Mutex<Option<HashMap<u64, StoragePlacedEntries>>> = Mutex::new(None);
+
+#[repr(align(64))]
+struct StoragePlacedShard(RwLock<Option<FxHashMap<u64, StoragePlacedEntries>>>);
+
+// 64 cache-line-aligned RwLock shards matching `textures::placed_slots`:
+// concurrent hits share read locks without false sharing across threads.
+#[inline]
+fn storage_placed_slots(addr: u64) -> &'static RwLock<Option<FxHashMap<u64, StoragePlacedEntries>>> {
+    static SHARDS: [StoragePlacedShard; 64] = [const { StoragePlacedShard(RwLock::new(None)) }; 64];
+    &SHARDS[(addr.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize].0
+}
 
 /// Raw `VkImageView` currently stored in each Set 2 slot (`1..SAMPLED_COUNT`).
-static STORAGE_SLOT_VIEWS: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+/// Direct `.bss` array avoids `OnceLock` and heap indirection on slot updates/clears.
+static STORAGE_SLOT_VIEWS: [AtomicU64; victory_vulkan::pipeline::SAMPLED_COUNT as usize] =
+    [const { AtomicU64::new(0) }; victory_vulkan::pipeline::SAMPLED_COUNT as usize];
 
+#[inline]
 fn storage_slot_views() -> &'static [AtomicU64] {
-    STORAGE_SLOT_VIEWS.get_or_init(|| {
-        (0..victory_vulkan::pipeline::SAMPLED_COUNT)
-            .map(|_| AtomicU64::new(0))
-            .collect::<Vec<_>>()
-            .into_boxed_slice()
-    })
+    &STORAGE_SLOT_VIEWS
 }
 
 fn record_storage_slot_view(slot: u32, view_raw: u64) {
@@ -50,10 +57,7 @@ pub(crate) fn clear_storage_slot_if(slot: u32, view_raw: u64) {
     if slot == 0 || view_raw == 0 {
         return;
     }
-    let Some(views) = STORAGE_SLOT_VIEWS.get() else {
-        return;
-    };
-    let Some(cell) = views.get(slot as usize) else {
+    let Some(cell) = STORAGE_SLOT_VIEWS.get(slot as usize) else {
         return;
     };
     if cell
@@ -71,11 +75,17 @@ pub(crate) fn clear_storage_slot_if(slot: u32, view_raw: u64) {
 
 /// Removes cached Set 2 slot mappings for `key` (both ordinary and placed UAVs).
 pub(crate) fn forget_storage_slots(key: usize) {
-    if let Some(m) = STORAGE_SLOTS.lock().as_mut() {
+    if STORAGE_SLOTS.read().as_ref().is_some_and(|m| m.contains_key(&key))
+        && let Some(m) = STORAGE_SLOTS.write().as_mut()
+    {
         m.remove(&key);
     }
-    if let Some(m) = STORAGE_PLACED_SLOTS.lock().as_mut() {
-        m.remove(&(key as u64));
+    let placed_key = key as u64;
+    let shard = storage_placed_slots(placed_key);
+    if shard.read().as_ref().is_some_and(|m| m.contains_key(&placed_key))
+        && let Some(m) = shard.write().as_mut()
+    {
+        m.remove(&placed_key);
     }
 }
 
@@ -123,14 +133,14 @@ pub(crate) fn bind_storage_texture(resource: usize, first: u32, view_dxgi: u32, 
     let view_key = shape.key(view_dxgi) | (u64::from(first.min(15)) << 28);
     let now = crate::resource::description_of(resource as crate::object::This);
     {
-        let mut guard = STORAGE_SLOTS.lock();
+        let guard = STORAGE_SLOTS.read();
         if let Some(entries) = guard.as_ref().and_then(|m| m.get(&resource)) {
             let desc_matches = entries.iter().all(|(_, _, then)| *then == now);
             if !desc_matches || crate::hazard::stale(resource) {
-                if let Some(m) = guard.as_mut() {
+                drop(guard);
+                if let Some(m) = STORAGE_SLOTS.write().as_mut() {
                     m.remove(&resource);
                 }
-                drop(guard);
                 crate::hazard::retiring(resource, if desc_matches { crate::hazard::Reason::Stale } else { crate::hazard::Reason::DescChanged });
                 crate::target::retire(resource);
             } else if let Some(&(_, slot, _)) = entries.iter().find(|&&(f, _, _)| f == view_key) {
@@ -157,8 +167,8 @@ pub(crate) fn bind_storage_texture(resource: usize, first: u32, view_dxgi: u32, 
         return 0;
     };
     {
-        let mut guard = STORAGE_SLOTS.lock();
-        let entries = guard.get_or_insert_with(HashMap::new).entry(resource).or_default();
+        let mut guard = STORAGE_SLOTS.write();
+        let entries = guard.get_or_insert_with(FxHashMap::default).entry(resource).or_default();
         if let Some(existing) = entries.iter_mut().find(|(f, _, _)| *f == view_key) {
             *existing = (view_key, slot, now);
         } else {
@@ -190,15 +200,16 @@ pub(crate) fn bind_storage_placed(
         return 0;
     }
     let view_key = shape.key(view_dxgi);
+    let shard = storage_placed_slots(addr);
     {
-        let mut guard = STORAGE_PLACED_SLOTS.lock();
+        let guard = shard.read();
         if let Some(entries) = guard.as_ref().and_then(|m| m.get(&addr)) {
             let desc_matches = entries.iter().all(|(_, _, _, then)| then == desc);
             if !desc_matches || crate::hazard::stale(addr as usize) {
-                if let Some(m) = guard.as_mut() {
+                drop(guard);
+                if let Some(m) = shard.write().as_mut() {
                     m.remove(&addr);
                 }
-                drop(guard);
                 crate::hazard::retiring(addr as usize, if desc_matches { crate::hazard::Reason::Stale } else { crate::hazard::Reason::DescChanged });
                 crate::target::retire(addr as usize);
             } else if let Some(&(_, _, slot, _)) =
@@ -227,8 +238,8 @@ pub(crate) fn bind_storage_placed(
         return 0;
     };
     {
-        let mut guard = STORAGE_PLACED_SLOTS.lock();
-        let entries = guard.get_or_insert_with(HashMap::new).entry(addr).or_default();
+        let mut guard = shard.write();
+        let entries = guard.get_or_insert_with(FxHashMap::default).entry(addr).or_default();
         if let Some(existing) = entries
             .iter_mut()
             .find(|(f, v, _, _)| *f == first && *v == view_key)
@@ -259,15 +270,15 @@ fn said_storage_bind() -> bool {
 
 #[cfg(test)]
 pub(crate) fn test_seed_storage_slot(resource: usize, view_dxgi: u32, slot: u32, desc: Option<ResourceDesc>) {
-    let mut guard = STORAGE_SLOTS.lock();
-    let entries = guard.get_or_insert_with(HashMap::new).entry(resource).or_default();
+    let mut guard = STORAGE_SLOTS.write();
+    let entries = guard.get_or_insert_with(FxHashMap::default).entry(resource).or_default();
     entries.push((u64::from(view_dxgi), slot, desc));
 }
 
 #[cfg(test)]
 pub(crate) fn test_seed_storage_placed_slot(addr: u64, first: u32, view_dxgi: u32, slot: u32, desc: ResourceDesc) {
-    let mut guard = STORAGE_PLACED_SLOTS.lock();
-    let entries = guard.get_or_insert_with(HashMap::new).entry(addr).or_default();
+    let mut guard = storage_placed_slots(addr).write();
+    let entries = guard.get_or_insert_with(FxHashMap::default).entry(addr).or_default();
     entries.push((first, u64::from(view_dxgi), slot, desc));
 }
 
@@ -292,19 +303,19 @@ mod tests {
         let res = 0x7777_0000usize;
         let desc = ResourceDesc::sampled(39, 240, 135).with_mips_and_flags(1, 0x4);
         {
-            let mut guard = STORAGE_SLOTS.lock();
-            let entries = guard.get_or_insert_with(HashMap::new).entry(res).or_default();
+            let mut guard = STORAGE_SLOTS.write();
+            let entries = guard.get_or_insert_with(FxHashMap::default).entry(res).or_default();
             entries.push((42, 5, Some(desc)));
             entries.push((41, 6, Some(desc)));
         }
         {
-            let mut guard = STORAGE_PLACED_SLOTS.lock();
-            let entries = guard.get_or_insert_with(HashMap::new).entry(res as u64).or_default();
+            let mut guard = storage_placed_slots(res as u64).write();
+            let entries = guard.get_or_insert_with(FxHashMap::default).entry(res as u64).or_default();
             entries.push((0, 42, STORAGE_PLACED_BASE + 3, desc));
         }
         assert_eq!(
             STORAGE_SLOTS
-                .lock()
+                .read()
                 .as_ref()
                 .unwrap()
                 .get(&res)
@@ -313,10 +324,10 @@ mod tests {
         );
         // `forget_texture_slots` clears both Set 1 and Set 2 slot maps.
         super::super::textures::forget_texture_slots(res);
-        assert!(STORAGE_SLOTS.lock().as_ref().is_none_or(|m| !m.contains_key(&res)));
+        assert!(STORAGE_SLOTS.read().as_ref().is_none_or(|m| !m.contains_key(&res)));
         assert!(
-            STORAGE_PLACED_SLOTS
-                .lock()
+            storage_placed_slots(res as u64)
+                .read()
                 .as_ref()
                 .is_none_or(|m| !m.contains_key(&(res as u64)))
         );

@@ -9,7 +9,7 @@
 //! leaves them out of the scan (`VICTORY_STORE_PREFETCH_ABSENT=0` = scan for every wanted hash, as
 //! before; a replaced archive changes the stamp and re-scans).
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 use std::path::Path;
 
 /// File name inside the cache directory.
@@ -28,16 +28,16 @@ pub(super) fn stamp(archive: &Path) -> Option<String> {
 }
 
 /// The hashes `text` lists, if its first line is `stamp`.
-pub(super) fn parse(text: &str, stamp: &str) -> HashSet<String> {
+pub(super) fn parse(text: &str, stamp: &str) -> FxHashSet<String> {
     let mut lines = text.lines();
     if lines.next().map(str::trim) != Some(stamp) {
-        return HashSet::new();
+        return FxHashSet::default();
     }
     lines.map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
 }
 
 /// The file's text for `absent` (sorted, so a rerun writes the same bytes).
-pub(super) fn render(stamp: &str, absent: &HashSet<String>) -> String {
+pub(super) fn render(stamp: &str, absent: &FxHashSet<String>) -> String {
     let mut sorted: Vec<&str> = absent.iter().map(String::as_str).collect();
     sorted.sort_unstable();
     let mut out = format!("{stamp}\n");
@@ -49,13 +49,13 @@ pub(super) fn render(stamp: &str, absent: &HashSet<String>) -> String {
 }
 
 /// `wanted` without what an earlier scan of the same archive did not find.
-pub(super) fn left_to_scan(wanted: &HashSet<String>, absent: &HashSet<String>) -> HashSet<String> {
+pub(super) fn left_to_scan(wanted: &FxHashSet<String>, absent: &FxHashSet<String>) -> FxHashSet<String> {
     wanted.difference(absent).cloned().collect()
 }
 
 /// The wanted hashes a completed scan did not find, merged with the older absent list (a hash that
 /// was found this time is dropped: the archive is the same, but the list must not grow stale).
-pub(super) fn after_scan(wanted: &HashSet<String>, found: &HashSet<String>) -> HashSet<String> {
+pub(super) fn after_scan(wanted: &FxHashSet<String>, found: &FxHashSet<String>) -> FxHashSet<String> {
     wanted.difference(found).cloned().collect()
 }
 
@@ -63,7 +63,7 @@ pub(super) fn after_scan(wanted: &HashSet<String>, found: &HashSet<String>) -> H
 mod tests {
     use super::*;
 
-    fn set(items: &[&str]) -> HashSet<String> {
+    fn set(items: &[&str]) -> FxHashSet<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
     }
 

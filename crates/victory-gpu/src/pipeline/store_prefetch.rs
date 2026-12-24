@@ -32,7 +32,6 @@
 //! `VICTORY_STORE_PREFETCH_ABSENT=0` scans the archive for every wanted hash (see `store_prefetch_absent`).
 //! Counters: `store_prefetch.{planned,done,imported,prelinked,reused,missed,no_container,front,stopped,ms}`.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -257,7 +256,7 @@ enum ContainerBytes {
 /// Containers of `wanted` hashes: first from what earlier runs kept (a hash of a few thousand
 /// small buffers, no inflating or copying), then the rest from the archive on `threads` threads.
 fn containers(
-    wanted_hex: &HashSet<String>,
+    wanted_hex: &FxHashSet<String>,
     archive: &std::path::Path,
     threads: usize,
 ) -> (FxHashMap<u64, ContainerBytes>, bool) {
@@ -416,6 +415,7 @@ fn run(archive: &std::path::Path) {
         entries.retain(|e| !is_depth_only(e));
     }
     prioritize_core(&mut entries, &hot_text);
+    drop(hot_text);
     PLANNED.store(entries.len() as u64, Relaxed);
     if entries.is_empty() {
         return;
@@ -436,16 +436,18 @@ fn run(archive: &std::path::Path) {
     }
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let threads = env_num("VICTORY_STORE_PREFETCH_THREADS", (cores / 4).clamp(2, 8) as u64) as usize;
-    let wanted: HashSet<String> = entries.iter().flat_map(|e| e.hashes().into_iter().map(str::to_owned)).collect();
+    let wanted: FxHashSet<String> = entries.iter().flat_map(|e| e.hashes().into_iter().map(str::to_owned)).collect();
+    let wanted_len = wanted.len();
     let stamp = absent::enabled().then(|| absent::stamp(archive)).flatten();
     let absent_known = stamp
         .as_deref()
         .map(|s| absent::parse(&read(absent::FILE), s))
         .unwrap_or_default();
     let to_scan = absent::left_to_scan(&wanted, &absent_known);
+    drop(wanted);
     let (containers, scanned) = containers(&to_scan, archive, threads);
     if let (true, Some(stamp)) = (scanned, stamp.as_deref()) {
-        let found: HashSet<String> = containers.keys().map(|k| format!("{k:016x}")).collect();
+        let found: FxHashSet<String> = containers.keys().map(|k| format!("{k:016x}")).collect();
         let now_absent = absent::after_scan(&to_scan, &found);
         let mut all = absent_known.clone();
         all.extend(now_absent);
@@ -453,8 +455,10 @@ fn run(archive: &std::path::Path) {
             let _ = std::fs::write(dir.join(absent::FILE), absent::render(stamp, &all));
         }
     }
+    drop(absent_known);
+    drop(to_scan);
     tracing::info!(
-        entries = entries.len(), hashes = wanted.len(), found = containers.len(), threads,
+        entries = entries.len(), hashes = wanted_len, found = containers.len(), threads,
         ms = began.elapsed().as_millis() as u64,
         "store prefetch: containers found, importing the book's graphics parts from the binary store"
     );

@@ -301,6 +301,7 @@ pub(super) fn archived(blocks: &[Block]) -> Vec<(&'static str, &'static [u8])> {
     static STAGE_BY_PTR: std::sync::OnceLock<
         parking_lot::Mutex<rustc_hash::FxHashMap<usize, Option<&'static str>>>,
     > = std::sync::OnceLock::new();
+    let map = STAGE_BY_PTR.get_or_init(|| parking_lot::Mutex::new(Default::default()));
     let mut out: Vec<(&'static str, &'static [u8])> = Vec::new();
     for block in blocks.iter().filter(|b| b.len >= 64) {
         let Some(container) =
@@ -309,14 +310,7 @@ pub(super) fn archived(blocks: &[Block]) -> Vec<(&'static str, &'static [u8])> {
             continue;
         };
         let ptr = container.as_ptr() as usize;
-        let map = STAGE_BY_PTR.get_or_init(|| parking_lot::Mutex::new(Default::default()));
-        let found_stage = if let Some(&cached) = map.lock().get(&ptr) {
-            cached
-        } else {
-            let computed = stage(container);
-            map.lock().insert(ptr, computed);
-            computed
-        };
+        let found_stage = *map.lock().entry(ptr).or_insert_with(|| stage(container));
         let Some(stage) = found_stage else {
             continue;
         };

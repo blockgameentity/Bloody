@@ -12,11 +12,11 @@
 //! `counters-*.json`) and each mismatching (shader, location, format) warned once.
 //! It reads the module only; nothing it does changes a module or a key.
 
-use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 const MAGIC: u32 = 0x0723_0203;
 const OP_ENTRY_POINT: u32 = 15;
@@ -53,46 +53,54 @@ pub(crate) fn class(format: i32) -> Kind {
     }
 }
 
+#[inline]
+fn word_at(spirv: &[u8], idx: usize) -> u32 {
+    let off = idx * 4;
+    u32::from_le_bytes([spirv[off], spirv[off + 1], spirv[off + 2], spirv[off + 3]])
+}
+
 /// `(Location, class)` of every `Output` variable of a fragment module that has a
 /// `Location` (built-ins such as `FragDepth` have none). A second output at one
 /// location (dual-source `Index 1`) is listed too: it blends into the same attachment.
 /// Empty for any other module.
 pub(crate) fn outputs(spirv: &[u8]) -> Vec<(u32, Kind)> {
-    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-    if words.len() < 5 || words[0] != MAGIC {
+    let word_len = spirv.len() / 4;
+    if word_len < 5 || word_at(spirv, 0) != MAGIC {
         return Vec::new();
     }
     let mut fragment = false;
-    let mut location: HashMap<u32, u32> = HashMap::new();
-    let mut scalar: HashMap<u32, Kind> = HashMap::new();
-    let mut vector: HashMap<u32, u32> = HashMap::new();
-    let mut pointer: HashMap<u32, u32> = HashMap::new();
+    let mut location: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut scalar: FxHashMap<u32, Kind> = FxHashMap::default();
+    let mut vector: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut pointer: FxHashMap<u32, u32> = FxHashMap::default();
     let mut variables: Vec<(u32, u32)> = Vec::new();
     let mut at = 5;
-    while at < words.len() {
-        let len = (words[at] >> 16) as usize;
-        if len == 0 || at + len > words.len() {
+    while at < word_len {
+        let header = word_at(spirv, at);
+        let len = (header >> 16) as usize;
+        if len == 0 || at + len > word_len {
             break;
         }
-        let w = &words[at..at + len];
-        match (w[0] & 0xffff, len) {
-            (OP_ENTRY_POINT, 3..) => fragment |= w[1] == EXECUTION_MODEL_FRAGMENT,
-            (OP_DECORATE, 4..) if w[2] == DECORATION_LOCATION => {
-                location.insert(w[1], w[3]);
+        match (header & 0xffff, len) {
+            (OP_ENTRY_POINT, 3..) => fragment |= word_at(spirv, at + 1) == EXECUTION_MODEL_FRAGMENT,
+            (OP_DECORATE, 4..) if word_at(spirv, at + 2) == DECORATION_LOCATION => {
+                location.insert(word_at(spirv, at + 1), word_at(spirv, at + 3));
             }
             (OP_TYPE_INT, 4) => {
-                scalar.insert(w[1], if w[3] == 0 { Kind::Uint } else { Kind::Sint });
+                scalar.insert(word_at(spirv, at + 1), if word_at(spirv, at + 3) == 0 { Kind::Uint } else { Kind::Sint });
             }
             (OP_TYPE_FLOAT, 3..) => {
-                scalar.insert(w[1], Kind::Float);
+                scalar.insert(word_at(spirv, at + 1), Kind::Float);
             }
             (OP_TYPE_VECTOR, 4) => {
-                vector.insert(w[1], w[2]);
+                vector.insert(word_at(spirv, at + 1), word_at(spirv, at + 2));
             }
-            (OP_TYPE_POINTER, 4) if w[2] == STORAGE_OUTPUT => {
-                pointer.insert(w[1], w[3]);
+            (OP_TYPE_POINTER, 4) if word_at(spirv, at + 2) == STORAGE_OUTPUT => {
+                pointer.insert(word_at(spirv, at + 1), word_at(spirv, at + 3));
             }
-            (OP_VARIABLE, 4..) if w[3] == STORAGE_OUTPUT => variables.push((w[1], w[2])),
+            (OP_VARIABLE, 4..) if word_at(spirv, at + 3) == STORAGE_OUTPUT => {
+                variables.push((word_at(spirv, at + 1), word_at(spirv, at + 2)));
+            }
             _ => {}
         }
         at += len;
@@ -134,11 +142,11 @@ fn fields(out: &mut Vec<(String, u64)>) {
 }
 
 /// Pixel shader hash -> its outputs, read once ([`note`]).
-static KINDS: OnceLock<Mutex<HashMap<String, Vec<(u32, Kind)>>>> = OnceLock::new();
+static KINDS: OnceLock<Mutex<FxHashMap<String, Vec<(u32, Kind)>>>> = OnceLock::new();
 
 /// Reads pixel shader `hash`'s outputs from its module, once per hash.
 pub(crate) fn note(hash: &str, spirv: &[u8]) {
-    let map = KINDS.get_or_init(|| Mutex::new(HashMap::new()));
+    let map = KINDS.get_or_init(|| Mutex::new(FxHashMap::default()));
     if map.lock().contains_key(hash) {
         return;
     }
@@ -168,8 +176,8 @@ fn check_kinds(hash: &str, kinds: &[(u32, Kind)], color: &[i32]) {
         return;
     }
     MISMATCH.fetch_add(1, Ordering::Relaxed);
-    static SAID: OnceLock<Mutex<HashSet<(String, u32, i32)>>> = OnceLock::new();
-    let said = SAID.get_or_init(|| Mutex::new(HashSet::new()));
+    static SAID: OnceLock<Mutex<FxHashSet<(String, u32, i32)>>> = OnceLock::new();
+    let said = SAID.get_or_init(|| Mutex::new(FxHashSet::default()));
     for (at, kind, format) in bad {
         if said.lock().insert((hash.to_owned(), at, format)) {
             tracing::warn!(

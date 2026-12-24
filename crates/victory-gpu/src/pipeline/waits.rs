@@ -22,10 +22,11 @@
 //! the waited-on set in the form the next warm reads (`waited-pipelines.txt`).
 //! `<name>` is the title's shader name (`-` before the names table loaded).
 
-use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 
 /// How often the still-open waits are logged.
 pub(crate) const OPEN_EVERY: Duration = Duration::from_secs(10);
@@ -51,7 +52,7 @@ pub(crate) struct Wait {
 
 #[derive(Default)]
 pub(crate) struct Book {
-    open: HashMap<usize, Wait>,
+    open: FxHashMap<usize, Wait>,
     last_batch: Option<Instant>,
 }
 
@@ -100,6 +101,8 @@ impl Book {
 }
 
 static BOOK: Mutex<Option<Book>> = Mutex::new(None);
+/// Number of currently open waits in `BOOK` so `worked`/`finished` skip locking when empty.
+static OPEN_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// The title's name for the first of `hashes` that has one, `-` otherwise.
 fn name_of(hashes: &[String]) -> String {
@@ -154,6 +157,9 @@ pub(crate) fn blocked(id: usize, make: impl FnOnce() -> (String, Vec<String>)) -
         let mut guard = BOOK.lock();
         let book = guard.get_or_insert_with(Book::default);
         let first = book.blocked(id, now, frame, make);
+        if first {
+            OPEN_COUNT.fetch_add(1, Ordering::Release);
+        }
         (first, book.due_batch(now))
     };
     if let Some(open) = batch {
@@ -164,7 +170,14 @@ pub(crate) fn blocked(id: usize, make: impl FnOnce() -> (String, Vec<String>)) -
 
 /// The pipeline in slot `id` was made (`made`) or refused.
 pub(crate) fn finished(id: usize, made: bool) {
-    let Some(w) = BOOK.lock().as_mut().and_then(|b| b.finished(id)) else {
+    if OPEN_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let Some(w) = BOOK.lock().as_mut().and_then(|b| {
+        let w = b.finished(id)?;
+        OPEN_COUNT.fetch_sub(1, Ordering::Release);
+        Some(w)
+    }) else {
         return;
     };
     let now = Instant::now();
@@ -173,6 +186,9 @@ pub(crate) fn finished(id: usize, made: bool) {
 
 /// A worker spent `took` (just ended) on the pipeline in slot `id`.
 pub(crate) fn worked(id: usize, took: Duration) {
+    if OPEN_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
     if let Some(b) = BOOK.lock().as_mut() {
         b.worked(id, took, Instant::now());
     }

@@ -15,18 +15,23 @@
 //! made again from the memory as it is now. Textures the GPU writes are never
 //! checked (their memory is not what they show).
 
-use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use parking_lot::Mutex;
+use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
 
 use crate::resource::ResourceDesc;
 
 /// Placed textures made again because the CPU rewrote them.
-static REMADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REMADE: AtomicU64 = AtomicU64::new(0);
+
+/// Number of entries currently tracked in `SEEN` (lets `rewritten`/`forget` skip
+/// locking completely when empty).
+static SEEN_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// `addr -> (hash of the bytes the image was made from, frame last checked)`.
-static SEEN: Mutex<Option<HashMap<u64, (u64, u64)>>> = Mutex::new(None);
+static SEEN: RwLock<Option<FxHashMap<u64, (u64, u64)>>> = RwLock::new(None);
 
 /// The largest texture checked, in bytes (`0` = off).
 fn limit() -> u64 {
@@ -68,15 +73,32 @@ fn hash(bytes: &[u8]) -> u64 {
 pub(super) fn made(addr: u64, desc: &ResourceDesc) {
     let Some(bytes) = span(addr, desc) else { return };
     let h = hash(bytes);
-    SEEN.lock().get_or_insert_with(HashMap::new).insert(addr, (h, crate::frame::current()));
+    let mut guard = SEEN.write();
+    let map = guard.get_or_insert_with(FxHashMap::default);
+    if map.insert(addr, (h, crate::frame::current())).is_none() {
+        SEEN_COUNT.fetch_add(1, Ordering::Release);
+    }
 }
 
 /// Whether the CPU rewrote the placed texture at `addr` since its image was made.
 /// Checked at most once a frame per texture.
 pub(super) fn rewritten(addr: u64, desc: &ResourceDesc) -> bool {
+    if SEEN_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     let frame = crate::frame::current();
+    // Shared read fast-path: hits for already-checked or untracked addresses never
+    // serialize the 64 cache-line-aligned `placed_slots` shards behind a write lock.
     {
-        let mut seen = SEEN.lock();
+        let seen = SEEN.read();
+        match seen.as_ref().and_then(|s| s.get(&addr)) {
+            None => return false,
+            Some(&(_, checked)) if checked == frame => return false,
+            Some(_) => {}
+        }
+    }
+    {
+        let mut seen = SEEN.write();
         match seen.as_mut().and_then(|s| s.get_mut(&addr)) {
             None => return false,
             Some((_, checked)) if *checked == frame => return false,
@@ -85,13 +107,21 @@ pub(super) fn rewritten(addr: u64, desc: &ResourceDesc) -> bool {
     }
     let Some(bytes) = span(addr, desc) else { return false };
     let now = hash(bytes);
-    let mut seen = SEEN.lock();
+    {
+        let seen = SEEN.read();
+        match seen.as_ref().and_then(|s| s.get(&addr)) {
+            None => return false,
+            Some(&(then, _)) if then == now => return false,
+            Some(_) => {}
+        }
+    }
+    let mut seen = SEEN.write();
     let Some((then, _)) = seen.as_mut().and_then(|s| s.get_mut(&addr)) else { return false };
     if *then == now {
         return false;
     }
     *then = now;
-    let n = REMADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let n = REMADE.fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 4 || n.is_power_of_two() {
         tracing::info!(remade = n, addr = format_args!("{addr:#x}"), "a placed texture the CPU rewrote is made again from its memory");
     }
@@ -100,8 +130,14 @@ pub(super) fn rewritten(addr: u64, desc: &ResourceDesc) -> bool {
 
 /// Forgets `addr` (its image was retired for another reason).
 pub(super) fn forget(addr: u64) {
-    if let Some(seen) = SEEN.lock().as_mut() {
-        seen.remove(&addr);
+    if SEEN_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if SEEN.read().as_ref().is_some_and(|s| s.contains_key(&addr))
+        && let Some(seen) = SEEN.write().as_mut()
+        && seen.remove(&addr).is_some()
+    {
+        SEEN_COUNT.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -116,5 +152,29 @@ mod tests {
         assert_eq!(hash(&a), hash(&b));
         b[4000] = 1;
         assert_ne!(hash(&a), hash(&b));
+    }
+
+    #[test]
+    fn seen_count_stays_in_sync_across_forget() {
+        let _serial = crate::test_serial::lock();
+        let before = SEEN_COUNT.load(Ordering::Acquire);
+        let addr = 0xDEAD_BEEF_0000u64;
+        {
+            let mut guard = SEEN.write();
+            let map = guard.get_or_insert_with(FxHashMap::default);
+            if map.insert(addr, (1, 0)).is_none() {
+                SEEN_COUNT.fetch_add(1, Ordering::Release);
+            }
+            // Overwrite must not double-count.
+            if map.insert(addr, (2, 1)).is_none() {
+                SEEN_COUNT.fetch_add(1, Ordering::Release);
+            }
+        }
+        assert_eq!(SEEN_COUNT.load(Ordering::Acquire), before + 1);
+        forget(addr);
+        assert_eq!(SEEN_COUNT.load(Ordering::Acquire), before);
+        // Forgetting again is a no-op.
+        forget(addr);
+        assert_eq!(SEEN_COUNT.load(Ordering::Acquire), before);
     }
 }
