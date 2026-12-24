@@ -118,3 +118,15 @@ fn a_cooling_view_is_told_by_its_most_lasting_page() {
     assert_eq!((t[Page::Never as usize], name(&t)), (1, "never"));
     assert_eq!(t.iter().sum::<u64>(), 8, "every page once");
 }
+
+#[test]
+fn a_view_held_back_only_by_the_pages_it_shares_is_told_from_one_with_a_hard_page_inside() {
+    let p = GRANULE;
+    let pages = |s: [Page; 4]| -> Vec<(u64, Page)> { s.iter().enumerate().map(|(i, &s)| (i as u64 * p, s)).collect() };
+    let (start, len) = (p / 2, 3 * p);
+    assert_eq!(hard_at_edges(&pages([Page::Cpu, Page::Quarantine, Page::Open, Page::Banned]), start, len), Some((true, 2)));
+    assert_eq!(hard_at_edges(&pages([Page::Cpu, Page::Cpu, Page::Open, Page::Tile]), start, len), Some((false, 2)));
+    assert_eq!(hard_at_edges(&pages([Page::Quarantine; 4]), start, len), None);
+    // An end that covers its page whole shares it with nobody.
+    assert_eq!(hard_at_edges(&pages([Page::Cpu, Page::Open, Page::Open, Page::Open]), 0, 4 * p), Some((false, 1)));
+}

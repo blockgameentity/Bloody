@@ -25,6 +25,7 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     super::lease::counts(out);
     super::backoff::counts(out);
     blocker::counts(out);
+    super::cooling_stats::counts(out);
 }
 
 fn whole_now(start: u64, len: u64) -> bool {

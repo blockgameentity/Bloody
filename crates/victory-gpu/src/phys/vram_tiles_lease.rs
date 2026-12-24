@@ -91,6 +91,9 @@ struct View {
     /// fault, no strike.
     cools: u64,
     looked: usize,
+    /// The latest end of a CPU touch's own cooldown among them, and whether one can never be a tile (the class counters).
+    struck: u64,
+    hard: bool,
     /// How many of its pages were asked whether they can ever be tiles, near the end of its hold.
     asked: usize,
     /// When the last reason for its hold ends, a neighbour's included, by the last settling.
@@ -251,7 +254,7 @@ impl Leases {
             }
             let own = if root { until } else { 0 };
             book.insert(slot, View {
-                id, lo, hi, keys: keys.into(), next_to: SmallVec::new(), until, own, dropped: false, shift, cools: 0, looked: 0, asked: 0, blocked: until,
+                id, lo, hi, keys: keys.into(), next_to: SmallVec::new(), until, own, dropped: false, shift, cools: 0, looked: 0, struck: 0, hard: false, asked: 0, blocked: until,
             });
             self.seats[slot].id.store(id, Relaxed);
             self.seats[slot].seen.store(now, Relaxed);
@@ -282,13 +285,22 @@ impl Leases {
                 v.own = 0;
             }
             (v.until, v.dropped, v.blocked) = (until, false, until);
-            (v.cools, v.looked, v.asked) = (0, 0, 0);
+            (v.cools, v.looked, v.asked, v.struck, v.hard) = (0, 0, 0, 0, false);
             extra.extend(v.keys.iter().copied().filter(|&k| set.insert(k)));
             walk.extend(v.next_to.iter().filter(|&&s| met.insert(s)));
             JOINED_VIEWS.fetch_add(1, Relaxed);
         }
         JOINED_PAGES.fetch_add(extra.len() as u64, Relaxed);
         extra
+    }
+
+    /// Up to `most` page addresses of held views, from a place that moves with `now` (the write probe samples them).
+    pub(super) fn held_pages(&self, now: u64, most: usize) -> Vec<u64> {
+        let book = self.book.lock();
+        let n = book.views.len();
+        let from = now as usize % n.max(1);
+        let held = (0..n).filter_map(|i| book.views[(from + i) % n].as_ref().filter(|v| v.held(now)));
+        held.flat_map(|v| (v.lo..v.hi).step_by(GRANULE as usize).skip(now as usize % 4).step_by(3)).take(most).collect()
     }
 
     #[cfg(test)]

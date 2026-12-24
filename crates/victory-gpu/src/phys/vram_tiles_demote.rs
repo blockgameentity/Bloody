@@ -220,6 +220,7 @@ fn demote_entry(
     };
     if let Some((_, aliases)) = &out {
         super::hot::note_demote(policy, aliases);
+        super::cooling_stats::note_demoted(policy.slot(), key);
     }
     out
 }

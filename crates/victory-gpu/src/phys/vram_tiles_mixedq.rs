@@ -266,7 +266,9 @@ pub(super) fn expire(reg: &mut Registry, now: u64, freed: bool) -> bool {
 
 /// The tick's sweep of the view leases, before [`expire`] and outside `REG` (it takes it in short steps).
 pub(super) fn leases(now: u64) -> bool {
-    super::lease::tick(now, max_pages())
+    let freed = super::lease::tick(now, max_pages());
+    super::cooling_stats::probe(now);
+    freed
 }
 
 pub(super) fn counts(out: &mut Vec<(String, u64)>) {

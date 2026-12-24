@@ -123,6 +123,18 @@ fn page_state<T>(reg: &TileRegistry<T>, va: u64, key: Option<PageKey>, now: u64)
 /// Pages of a view by [`Page`].
 type Tally = [u64; PAGE_NAMES.len()];
 
+/// Whether every page that keeps the view off for longer than a hold of ours (CPU, banned, never) is one it only partly covers:
+/// the first or last page, shared with a neighbour. `None`: no such page.
+fn hard_at_edges(states: &[(u64, Page)], start: u64, len: u64) -> Option<(bool, usize)> {
+    let end = start.saturating_add(len);
+    let hard = states.iter().filter(|s| matches!(s.1, Page::Cpu | Page::Banned | Page::Never));
+    let (n, edges) = hard.fold((0, true), |(n, edges), &(va, _)| (n + 1, edges && (va < start || va + GRANULE > end)));
+    (n != 0).then_some((edges, n))
+}
+
+static EDGE_ONLY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static FEW_HARD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// The index in [`VERDICT_NAMES`]: the most lasting reason among the pages.
 fn verdict(t: &Tally) -> usize {
     [Page::Never, Page::Banned, Page::Cpu].iter().position(|&p| t[p as usize] != 0).map_or(0, |i| 3 - i)
@@ -141,15 +153,26 @@ pub(super) fn note_cooling(start: u64, len: u64) {
     }
     let now = crate::frame::current();
     let mut tally = Tally::default();
+    let mut states = Vec::new();
     for chunk in pages(start, len, super::super::run_at).chunks(PAGES_PER_SCOPE) {
         let reg = REG.lock_for(Inflight::None);
         for &(va, key) in chunk {
-            tally[page_state(&reg, va, key, now) as usize] += 1;
+            let state = page_state(&reg, va, key, now);
+            tally[state as usize] += 1;
+            states.push((va, state));
         }
     }
     let v = verdict(&tally);
     VIEWS[v].fetch_add(1, Relaxed);
     BYTES[v].fetch_add(len, Relaxed);
+    if let Some((edges, n)) = hard_at_edges(&states, start, len) {
+        for (on, cell) in [(edges, &EDGE_ONLY), (n <= 2, &FEW_HARD)] {
+            if on {
+                cell[0].fetch_add(1, Relaxed);
+                cell[1].fetch_add(len, Relaxed);
+            }
+        }
+    }
     for (cell, n) in PAGE_BYTES.iter().zip(tally) {
         cell.fetch_add(n * GRANULE, Relaxed);
     }
@@ -175,6 +198,10 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
         out.push((format!("vram_tiles.cooling.{name}_bytes"), BYTES[i].load(Relaxed)));
     }
     out.push(("vram_tiles.cooling.view_bytes".into(), total));
+    for (name, cell) in [("edge_only", &EDGE_ONLY), ("few_hard", &FEW_HARD)] {
+        out.push((format!("vram_tiles.cooling.{name}_views"), cell[0].load(Relaxed)));
+        out.push((format!("vram_tiles.cooling.{name}_bytes"), cell[1].load(Relaxed)));
+    }
     out.push(("vram_tiles.cooling.large_view_bytes".into(), LARGE_BYTES.load(Relaxed)));
     for (name, cell) in PAGE_NAMES.iter().zip(&PAGE_BYTES) {
         out.push((format!("vram_tiles.cooling.page.{name}_bytes"), cell.load(Relaxed)));
