@@ -1,7 +1,7 @@
 //! Reclaim duplicate memfd pages in bounded, contiguous runs.
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+use std::sync::atomic::{AtomicU64, Ordering::{Relaxed, SeqCst}};
 
 use victory_devmem::GRANULE;
 use victory_devmem::vram_tiles::PageKey;
@@ -18,8 +18,39 @@ fn covered(aliases: &BTreeSet<u64>, views: &[(u64, u64, u64)], offset: u64) -> b
             .all(|(&alias, &(va, len, off))| alias == va && len == GRANULE && off == offset)
 }
 
+/// Whether a title view of a tile's page is held by something that reads the host page without faulting: a host import of it
+/// (`held`: an import pins the pages it was made from, so after a punch it keeps showing those, and a demotion that writes VRAM
+/// back into the file and rebinds the import would show the GPU the old bytes) or an import being made right now (`pinned`).
+fn host_held(views: &[(u64, u64, u64)], held: impl Fn(u64, u64) -> bool, pinned: impl Fn(u64) -> bool) -> bool {
+    views.iter().any(|&(va, len, _)| held(va, len) || pinned(va))
+}
+
+/// Whether the backing page of `tile` still holds what a readback just wrote there. A batched snapshot drops the tiles' gates
+/// before it opens the views, and the tick may punch in between: opening them then would show the CPU zeros, and the tile,
+/// no longer `PROT_NONE`, would be demoted without a second readback.
+pub(super) fn may_expose(tile: &TileState) -> bool {
+    !tile.punched.load(SeqCst)
+}
+
+static SKIPPED_HELD: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn counts(out: &mut Vec<(String, u64)>) {
+    out.push(("vram_tiles.punch_skipped_held".into(), SKIPPED_HELD.load(Relaxed)));
+}
+
+/// The chunked physical import (`VICTORY_PHYS_IMPORT`, default on) pins every page it covers, so a punch frees nothing, and a
+/// chunk being made is not in [`CHUNKS`] yet, so a punch could land under its pin. No punching with it.
+fn phys_imports() -> bool {
+    let on = super::super::mode() == super::super::Mode::On;
+    if on {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!("VICTORY_VRAM_TILES_PUNCH does nothing with VICTORY_PHYS_IMPORT on: the imports pin the pages"));
+    }
+    on
+}
+
 pub(super) fn punch_tiles(tiles: &[(PageKey, Arc<TileState>)]) {
-    if tiles.is_empty() || !vram_punch::tiles_punch_enabled() {
+    if tiles.is_empty() || !vram_punch::tiles_punch_enabled() || phys_imports() {
         return;
     }
     let Some((chunk, _)) = chunk_geometry() else {
@@ -47,6 +78,16 @@ pub(super) fn punch_tiles(tiles: &[(PageKey, Arc<TileState>)]) {
         }
         let (batch, tail) = rest.split_at(n);
         rest = tail;
+        // Asked before `REG`: the import table has its own lock. No new import covers a tile (`host_gap_for`, the pins).
+        let held: Vec<bool> = batch
+            .iter()
+            .map(|&((backing, page), _)| {
+                let imported = |va: u64, len: u64| !crate::resource::imported_overlaps(va, va + len).is_empty();
+                let held = host_held(&views(backing, page * GRANULE, GRANULE), imported, super::pin::overlaps_va);
+                SKIPPED_HELD.fetch_add(u64::from(held), Relaxed);
+                held
+            })
+            .collect();
         let Some(_writers) = vram_punch::try_write_lock() else {
             return;
         };
@@ -68,6 +109,7 @@ pub(super) fn punch_tiles(tiles: &[(PageKey, Arc<TileState>)]) {
                 (at + GRANULE - 1) / chunk == index
                     && tile.ready.is_ready()
                     && !tile.dead.load(SeqCst)
+                    && !held[i]
                     && !tile.punched.load(Relaxed)
                     && !tile.snapshot_started.load(SeqCst)
                     && !tile.upload_failed.load(SeqCst)
@@ -77,6 +119,8 @@ pub(super) fn punch_tiles(tiles: &[(PageKey, Arc<TileState>)]) {
                             && e.prot_none
                             // Its host page is being read (`VICTORY_MIXED_HOST_VIEW=2`).
                             && !reg.host_viewed(*key)
+                            // The CPU's bytes on a seam page are in the backing until the next flush.
+                            && !reg.is_seam(*key)
                             && covered(&e.aliases, &views(backing, at, GRANULE), at)
                             && e.aliases.iter().all(|&va| reg.owner(va) == Some(*key))
                     })
@@ -114,6 +158,14 @@ mod stress;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_an_import_holds_or_is_importing_is_not_punched() {
+        let views = [(GRANULE, GRANULE, 0), (3 * GRANULE, GRANULE, 0)];
+        assert!(!host_held(&views, |_, _| false, |_| false));
+        assert!(host_held(&views, |va, _| va == 3 * GRANULE, |_| false), "one imported alias is enough");
+        assert!(host_held(&views, |_, _| false, |va| va == GRANULE));
+    }
 
     #[test]
     fn only_exact_live_alias_coverage_allows_reclamation() {

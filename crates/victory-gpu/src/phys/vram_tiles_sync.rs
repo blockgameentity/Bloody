@@ -308,7 +308,8 @@ pub(super) fn snapshot_batch(start: u64, len: u64) -> bool {
         if entry.pending || !entry.prot_none || !Arc::ptr_eq(&entry.tile, &tile) {
             continue;
         }
-        if entry.rearms != rearms || (crate::devmem::issued() != issued && !fault::stale_accept(key)) {
+        // Punched since the readback (the gates were let go): the file holds zeros, so the views stay closed.
+        if entry.rearms != rearms || !super::punch::may_expose(&tile) || (crate::devmem::issued() != issued && !fault::stale_accept(key)) {
             stale = true;
             readback::STALE.fetch_add(1, Relaxed);
             continue;

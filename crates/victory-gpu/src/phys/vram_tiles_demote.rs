@@ -180,6 +180,8 @@ impl DemotePolicy {
 /// Whether the host copy of `tile` may be older than VRAM: it can hold GPU-written bytes.
 fn must_readback(policy: DemotePolicy, tile: &TileState, e: &TileEntry<Arc<TileState>>) -> bool {
     policy == DemotePolicy::Written
+        // Its backing page was given back: VRAM holds the only copy.
+        || tile.punched.load(SeqCst)
         || policy != DemotePolicy::HostViewed
             && (tile.gpu_writable.load(SeqCst)
                 || e.prot_none

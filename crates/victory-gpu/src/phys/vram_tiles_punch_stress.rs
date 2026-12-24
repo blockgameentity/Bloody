@@ -248,3 +248,21 @@ fn a_punch_frees_the_pages_and_only_tiles_with_bytes_take_pages_again() {
     w.check(side(), 3, &mut buf);
     w.check(side(), 4, &mut buf);
 }
+
+#[test]
+fn a_punch_between_a_snapshots_readback_and_its_views_opening_is_seen() {
+    let w = World::new();
+    assert!(w.cpu(side(), 2, &mut fill(2, 5), true));
+    w.promote(2);
+    let p = &w.pages[2];
+    {
+        // The readback, as `read_tiles_batched` does it: under the gate, which it lets go before the views open.
+        let _gate = p.tile.gate.lock();
+        write_back((1, 2), &p.tile, &fill(2, 6)).unwrap();
+        p.tile.punched.store(false, SeqCst);
+    }
+    assert!(may_expose(&p.tile));
+    w.punch(2);
+    assert!(is_hole(w.fd, 2 * GRANULE, GRANULE), "the bytes read back are gone");
+    assert!(!may_expose(&p.tile), "so the views must stay closed");
+}

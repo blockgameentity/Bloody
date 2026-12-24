@@ -705,6 +705,7 @@ fn counts_provider(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.readback_bytes".into(), READBACK_BYTES.load(Relaxed)));
     out.push(("vram_tiles.punched_bytes".into(), PUNCHED_BYTES.load(Relaxed)));
     out.push(("vram_tiles.punch_calls".into(), PUNCH_CALLS.load(Relaxed)));
+    punch::counts(out);
     readback::counts(out); super::vram_tiles_wait::counts(out); reglock::push(out); remap_fast::push_stats(out); kw::push(out);
     fault::push_stats(out);
     if let Some(pool) = POOL.get() {
