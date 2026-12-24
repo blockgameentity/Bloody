@@ -18,6 +18,8 @@ enum Rule {
     /// `LeaseJoin(180)` with `VICTORY_MIXED_HOST_VIEW`: a mixed view reads host memory and its tiles stay, when all of them are clean. `.0` % of
     /// the 32-page stretches hold GPU-writable or GPU-written pages, whose views fall back as before (w242: 61 % of the fallback tiles).
     HostView(u64),
+    /// No quarantine: the tiles hold as long as their cause.
+    CauseOnly,
 }
 
 impl Rule {
@@ -26,7 +28,7 @@ impl Rule {
             Rule::Lease(n) => Some((n, false)),
             Rule::LeaseJoin(n) => Some((n, true)),
             Rule::HostView(_) => Some((180, true)),
-            Rule::Old => None,
+            Rule::Old | Rule::CauseOnly => None,
         }
     }
 
@@ -88,6 +90,8 @@ struct Out {
     promoted: u64,
     /// Mixed views read from the host over their tiles, frames of them.
     served: u64,
+    /// The most often one page went to the host.
+    worst_page: u64,
 }
 
 struct Rng(u64);
@@ -141,6 +145,7 @@ fn run(mut views: Vec<V>, frames: u64, rule: Rule, signal: Signal) -> Out {
     let (l, mut reg, mut o) = (Leases::new(), Reg::default(), Out::default());
     let mut born: FxHashMap<PageKey, u64> = FxHashMap::default();
     let mut changed = true;
+    let mut homes: FxHashMap<PageKey, u64> = FxHashMap::default();
     for now in 1..=frames {
         if now % 16 == 0 {
             if let Some((lease, _)) = rule.lease() {
@@ -158,6 +163,7 @@ fn run(mut views: Vec<V>, frames: u64, rule: Rule, signal: Signal) -> Out {
                     let b = born[&(1, p)];
                     backoff::cpu_touch(&mut reg, (1, p), b, now, now - b < 8, (30, 3));
                     reg.mark_cpu_struck((1, p));
+                    *homes.entry((1, p)).or_default() += 1;
                     (o.demoted, changed) = (o.demoted + 1, true);
                 }
             }
@@ -197,7 +203,7 @@ fn run(mut views: Vec<V>, frames: u64, rule: Rule, signal: Signal) -> Out {
             let cause = missing.fold(Cause::Other, |c, k| fold(c, &reg, k, now, true));
             let root = !matches!(cause, Cause::Collateral(_));
             let mut until = hold_until(cause, now).unwrap_or(now);
-            if root {
+            if root && rule != Rule::CauseOnly {
                 let (last, end, repeats) = plan_backoff(views[i].seen, now, 60, 19_200, cause == Cause::Permanent);
                 until = until.max(end);
                 views[i].seen = Some(Seen { hash: 1, last, repeats, until });
@@ -207,13 +213,19 @@ fn run(mut views: Vec<V>, frames: u64, rule: Rule, signal: Signal) -> Out {
                 k.extend(l.admit(va(r.start), n * P, &k, until, root, now, lease));
             }
             let base = if rule.lease().is_none() { hold_until(cause, now).unwrap_or(now) } else { now };
-            reg.quarantine_pages(&k, until, base, now, CAP);
+            if rule != Rule::CauseOnly {
+                reg.quarantine_pages(&k, until, base, now, CAP);
+            }
             for k in k {
-                o.demoted += u64::from(reg.demote_page_hold(k, until).is_some());
+                if reg.demote_page_hold(k, until).is_some() {
+                    o.demoted += 1;
+                    *homes.entry(k).or_default() += 1;
+                }
             }
             (o.fallbacks, o.collateral, changed) = (o.fallbacks + 1, o.collateral + u64::from(!root), true);
         }
     }
+    o.worst_page = homes.values().copied().max().unwrap_or(0);
     o
 }
 
@@ -227,20 +239,22 @@ fn sum(rule: Rule, signal: Signal, chains: u64, kind: World) -> Out {
         demoted: a.demoted + b.demoted,
         promoted: a.promoted + b.promoted,
         served: a.served + b.served,
+        worst_page: a.worst_page.max(b.worst_page),
     })
 }
 
 fn say(what: &str, o: &[(Rule, Out)]) {
     for (rule, o) in o {
         eprintln!(
-            "{what:<34} {:<14} host {:5.2} % of page reads | fallbacks {:5} (collateral {:5}) | demoted {:6} | promoted {:6} | served {:6}",
+            "{what:<34} {:<14} host {:5.2} % of page reads | fallbacks {:5} (collateral {:5}) | demoted {:6} | promoted {:6} | served {:6} | a page went home at most {}",
             format!("{rule:?}"),
             100.0 * o.host as f64 / o.reads as f64,
             o.fallbacks,
             o.collateral,
             o.demoted,
             o.promoted,
-            o.served
+            o.served,
+            o.worst_page
         );
     }
 }
@@ -305,3 +319,6 @@ fn host_views_over_clean_tiles_cut_fallbacks_and_host_reads() {
         assert!(all.host < live.host && all.demoted < live.demoted);
     }
 }
+
+#[path = "vram_tiles_lease_sim_seam.rs"]
+mod seam;

@@ -27,6 +27,7 @@ static SWEEP_US: AtomicU64 = AtomicU64::new(0);
 static SWEEP_MAX_US: AtomicU64 = AtomicU64::new(0);
 static STEPS: AtomicU64 = AtomicU64::new(0);
 static UNFINISHED: AtomicU64 = AtomicU64::new(0);
+static HELD_PAGE_S: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// What a sweep did.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -122,6 +123,13 @@ fn look<T>(
     let (near, renewed) = (book.sweep.near, book.sweep.renewed);
     for v in book.views.iter_mut().flatten().filter(|v| v.held(now)) {
         let part = &v.keys[v.looked..v.keys.len().min(v.looked + *left)];
+        for &k in part {
+            if reg.is_host(k) {
+                v.hard = true;
+            } else if reg.is_struck_at(k, now) {
+                v.struck = v.struck.max(reg.own_cooldown(k, now));
+            }
+        }
         v.cools = part.iter().map(|&k| reg.own_cooldown(k, now)).filter(|&u| u != u64::MAX).fold(v.cools, u64::max);
         (v.looked, *left) = (v.looked + part.len(), *left - part.len());
         if v.looked != v.keys.len() {
@@ -137,11 +145,41 @@ fn look<T>(
             *left -= 1;
             // Banned, excluded, or nothing the tiles can take behind it.
             if reg.owner(va).is_none() && (reg.is_va_excluded(va) || key_of(va).is_none_or(|k| reg.is_host(k))) {
-                (v.own, v.asked) = (renewed, pages);
+                (v.own, v.asked, v.hard) = (renewed, pages, true);
             }
         }
     }
     true
+}
+
+/// The pages of the held views by what still justifies the hold of their group: a page that can never be a tile, else a CPU touch
+/// whose own cooldown still runs, else nothing but our planned holds (`held_page_s.{hard,cpu,plan}`, summed once a second).
+fn justified(book: &Book, now: u64) -> [u64; 3] {
+    let held = |s: usize| book.views[s].as_ref().filter(|v| v.held(now));
+    let mut met = vec![false; book.views.len()];
+    let (mut out, mut group) = ([0; 3], Vec::new());
+    for first in 0..book.views.len() {
+        if met[first] || held(first).is_none() {
+            continue;
+        }
+        met[first] = true;
+        group.clear();
+        group.push(first);
+        let (mut hard, mut struck, mut pages, mut at) = (false, 0, 0, 0);
+        while let Some(v) = group.get(at).and_then(|&s| held(s)) {
+            at += 1;
+            (hard, struck, pages) = (hard || v.hard, struck.max(v.struck), pages + v.keys.len() as u64);
+            for &n in &v.next_to {
+                let n = usize::from(n);
+                if !met[n] && held(n).is_some() {
+                    met[n] = true;
+                    group.push(n);
+                }
+            }
+        }
+        out[if hard { 0 } else if struck > now { 1 } else { 2 }] += pages;
+    }
+    out
 }
 
 /// Works out until when each group of views is blocked, holds views on, and drops or shortens the ones held for a neighbour that is gone.
@@ -240,6 +278,9 @@ pub(in super::super) fn tick(now: u64, max_pages: usize) -> bool {
         // The lock is not fair: let the threads that wait for it in.
         std::thread::sleep(std::time::Duration::from_micros(100));
     }
+    for (cell, n) in HELD_PAGE_S.iter().zip(justified(&LEASES.book.lock(), now)) {
+        cell.fetch_add(n, Relaxed);
+    }
     DROPPED.fetch_add(out.dropped as u64, Relaxed);
     UNROOTED.fetch_add(out.unrooted as u64, Relaxed);
     EXTENDED.fetch_add(out.extended as u64, Relaxed);
@@ -247,8 +288,11 @@ pub(in super::super) fn tick(now: u64, max_pages: usize) -> bool {
     out.freed != 0
 }
 
-pub(super) fn counts() -> [(&'static str, u64); 4] {
+pub(super) fn counts() -> [(&'static str, u64); 7] {
     [
+        ("held_page_s.hard", HELD_PAGE_S[0].load(Relaxed)),
+        ("held_page_s.cpu", HELD_PAGE_S[1].load(Relaxed)),
+        ("held_page_s.plan", HELD_PAGE_S[2].load(Relaxed)),
         ("sweep_us", SWEEP_US.load(Relaxed)),
         ("sweep_max_us", SWEEP_MAX_US.load(Relaxed)),
         ("sweep_steps", STEPS.load(Relaxed)),

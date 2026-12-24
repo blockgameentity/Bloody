@@ -34,6 +34,7 @@ mod demote;
 #[path = "vram_tiles_cause.rs"]
 mod cause;
 #[path = "vram_tiles_blocker.rs"] mod blocker;
+#[path = "vram_tiles_cooling_stats.rs"] mod cooling_stats;
 #[path = "vram_tiles_readback.rs"] mod readback;
 #[path = "vram_tiles_whole.rs"]
 mod whole;

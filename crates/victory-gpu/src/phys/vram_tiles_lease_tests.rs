@@ -228,3 +228,16 @@ fn bench_steps_and_touch() {
 
 #[path = "vram_tiles_lease_sim.rs"]
 mod sim;
+
+#[test]
+fn held_pages_are_the_pages_of_held_views_only() {
+    let (l, mut reg) = (Leases::new(), Reg::default());
+    assert!(l.held_pages(5, 100).is_empty());
+    fall(&l, &mut reg, 0..12, 1000, true, 100);
+    fall(&l, &mut reg, 40..52, 110, true, 100);
+    for now in [200, 201, 202, 203] {
+        let got = l.held_pages(now, 100);
+        assert!(!got.is_empty() && got.iter().all(|&a| (va(0)..va(12)).contains(&a)), "{got:?}");
+    }
+    assert_eq!(l.held_pages(200, 2).len(), 2);
+}
