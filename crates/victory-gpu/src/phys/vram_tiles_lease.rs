@@ -1,4 +1,4 @@
-//! View leases on the mixed-view quarantine (`VICTORY_QUARANTINE_LEASE`, frames, default 64; `=0` = every hold runs to its planned end).
+//! View leases on the mixed-view quarantine (`VICTORY_QUARANTINE_LEASE`, frames, default 180; `=0` = every hold runs to its planned end).
 //!
 //! **Why (w241 against w240).** Faster promotion moved 200 MB a frame from `not_promoted` to `cooling` and `banned` instead of taking it off
 //! PCIe: the GPU read 353 MB a frame from the host, 341 before. The cooling is our own. Quarantines held 37k pages (2.48 GB), the CPU had
@@ -18,21 +18,32 @@
 //! * a fallback takes the *known, used* views that share a page with it along in the same demotion (`VICTORY_QUARANTINE_JOIN=0` = off).
 //!   Each would be mixed at its next stamp and make a fallback of its own: a stall, a protection pass and a publish.
 //!
+//! **The first lease (2026-12-24, w242).** 64 frames dropped 335 views, of which 169 came back inside their hold: each a fallback (7.4 ms) that a
+//! longer look would have saved. A view the GPU reads in place is seen by the census once in 16 frames at best, and one stamped once and
+//! reused is seen only then. Now 180, doubled at each relapse (360, 720, .. 2880): `returning_views_*` in the model.
+//!
+//! **What a sweep costs (`vram_tiles_lease_sweep.rs`).** It held `REG` for up to 7.4 ms (w242). It now works on views, not pages, and does what is
+//! left per page in steps of [`sweep::STEP_PAGES`], each its own `REG` scope.
+//!
 //! What the GPU reads does not change: held pages are host pages, promoted pages are uploaded as ever. A view is named by the 64 KiB pages it
-//! spans. Bounded: [`SLOTS`] views (direct-mapped; a view that loses its slot is held as without leases), [`MAX_VIEW_PAGES`] and
+//! spans. Bounded: [`SLOTS`] views (two to a place; a view that loses its slot is held as without leases), [`MAX_VIEW_PAGES`] and
 //! [`MAX_PAGES`]. `touch` is one load while nothing is booked, one probe otherwise.
 
-use std::sync::OnceLock;
+use std::collections::VecDeque;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use victory_devmem::GRANULE;
-use victory_devmem::vram_tiles::{PageKey, TileRegistry};
+use victory_devmem::vram_tiles::PageKey;
 
-use super::backoff::GRID_FRAMES;
+#[path = "vram_tiles_lease_sweep.rs"]
+mod sweep;
+pub(super) use sweep::tick;
 
-pub(super) const SLOTS: usize = 2048;
+pub(super) const SLOTS: usize = 4096;
 /// A view of more pages (256 MiB) is not leased.
 const MAX_VIEW_PAGES: usize = 4096;
 /// Pages remembered over all views.
@@ -41,8 +52,6 @@ const MAX_PAGES: usize = 1 << 17;
 const MAX_SHIFT: u32 = 4;
 /// Frames an unused view whose hold is over stays known.
 const HISTORY: u64 = 4096;
-/// Rounds of the reachability walks: a chain of views longer than this ends early (that view is held as without leases).
-const MAX_ROUNDS: usize = 64;
 
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static UNROOTED: AtomicU64 = AtomicU64::new(0);
@@ -52,13 +61,11 @@ static EXTENDED: AtomicU64 = AtomicU64::new(0);
 static JOINED_VIEWS: AtomicU64 = AtomicU64::new(0);
 static JOINED_PAGES: AtomicU64 = AtomicU64::new(0);
 static EVICTED: AtomicU64 = AtomicU64::new(0);
-static SWEEP_US: AtomicU64 = AtomicU64::new(0);
-static SWEEP_MAX_US: AtomicU64 = AtomicU64::new(0);
 
 /// Frames of a first lease; 0 = off.
 pub(super) fn frames() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("VICTORY_QUARANTINE_LEASE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64))
+    *N.get_or_init(|| std::env::var("VICTORY_QUARANTINE_LEASE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(180))
 }
 
 pub(super) fn join_enabled() -> bool {
@@ -71,13 +78,23 @@ struct View {
     /// Its 64 KiB pages, as addresses (`[lo, hi)`) and as backing pages.
     lo: u64,
     hi: u64,
-    keys: Vec<PageKey>,
+    keys: Arc<[PageKey]>,
+    /// The booked views that share a page with it.
+    next_to: SmallVec<[u16; 6]>,
     /// When its pages' hold ends, or would have ended if it was dropped.
     until: u64,
     /// When its own reason ends (0: held for another view's sake only).
     own: u64,
     dropped: bool,
     shift: u32,
+    /// The latest end of a cooldown of its pages' own, over the first `looked` of them. It cannot move while they are held: no tile, no
+    /// fault, no strike.
+    cools: u64,
+    looked: usize,
+    /// How many of its pages were asked whether they can ever be tiles, near the end of its hold.
+    asked: usize,
+    /// When the last reason for its hold ends, a neighbour's included, by the last settling.
+    blocked: u64,
 }
 
 impl View {
@@ -91,20 +108,12 @@ struct Seat {
     seen: AtomicU64,
 }
 
-/// What a sweep did.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Swept {
-    pub dropped: usize,
-    pub unrooted: usize,
-    pub extended: usize,
-    /// Pages a promoter may take again.
-    pub freed: usize,
-}
-
 struct Book {
     views: Vec<Option<View>>,
+    /// The views over each page.
+    index: FxHashMap<PageKey, SmallVec<[u16; 4]>>,
     pages: usize,
-    last_sweep: u64,
+    sweep: sweep::State,
 }
 
 pub(super) struct Leases {
@@ -123,8 +132,51 @@ fn id_of(lo: u64, hi: u64) -> u64 {
     ((lo / GRANULE).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (hi / GRANULE).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)).rotate_left(29) | 1
 }
 
-fn slot_of(id: u64) -> usize {
-    (id >> 24) as usize % SLOTS
+/// The first of the two slots of `id`.
+fn pair_of(id: u64) -> usize {
+    (id >> 24) as usize % SLOTS & !1
+}
+
+impl Book {
+    const fn new() -> Self {
+        Self {
+            views: Vec::new(),
+            index: FxHashMap::with_hasher(rustc_hash::FxBuildHasher),
+            pages: 0,
+            sweep: sweep::State { frame: 0, near: 0, renewed: 0, work: VecDeque::new() },
+        }
+    }
+
+    fn insert(&mut self, slot: usize, mut v: View) {
+        for &k in v.keys.iter() {
+            let over = self.index.entry(k).or_default();
+            for &o in over.iter() {
+                if !v.next_to.contains(&o) {
+                    self.views[usize::from(o)].as_mut().unwrap().next_to.push(slot as u16);
+                    v.next_to.push(o);
+                }
+            }
+            over.push(slot as u16);
+        }
+        self.pages += v.keys.len();
+        self.views[slot] = Some(v);
+    }
+
+    fn remove(&mut self, slot: usize) -> Option<View> {
+        let v = self.views[slot].take()?;
+        for k in v.keys.iter() {
+            let over = self.index.get_mut(k).unwrap();
+            over.retain(|o| usize::from(*o) != slot);
+            if over.is_empty() {
+                self.index.remove(k);
+            }
+        }
+        for &o in &v.next_to {
+            self.views[usize::from(o)].as_mut().unwrap().next_to.retain(|n| usize::from(*n) != slot);
+        }
+        self.pages -= v.keys.len();
+        Some(v)
+    }
 }
 
 impl Leases {
@@ -132,7 +184,7 @@ impl Leases {
         Self {
             seats: [const { Seat { id: AtomicU64::new(0), seen: AtomicU64::new(0) } }; SLOTS],
             len: AtomicUsize::new(0),
-            book: Mutex::new(Book { views: Vec::new(), pages: 0, last_sweep: 0 }),
+            book: Mutex::new(Book::new()),
         }
     }
 
@@ -144,14 +196,27 @@ impl Leases {
         }
         let (lo, hi) = pages_of(start, len);
         let id = id_of(lo, hi);
-        let seat = &self.seats[slot_of(id)];
-        if seat.id.load(Relaxed) == id && seat.seen.load(Relaxed) != now {
-            seat.seen.store(now, Relaxed);
+        let at = pair_of(id);
+        for seat in &self.seats[at..at + 2] {
+            if seat.id.load(Relaxed) == id && seat.seen.load(Relaxed) != now {
+                seat.seen.store(now, Relaxed);
+            }
         }
     }
 
-    fn in_use(&self, v: &View, now: u64, lease: u64) -> bool {
-        now.saturating_sub(self.seats[slot_of(v.id)].seen.load(Relaxed)) <= lease << v.shift
+    fn in_use(&self, slot: usize, v: &View, now: u64, lease: u64) -> bool {
+        now.saturating_sub(self.seats[slot].seen.load(Relaxed)) <= lease << v.shift
+    }
+
+    /// The slot of `id`: its own, else a free one of its two, else that of the view that is not held, or was seen longer ago.
+    fn slot_for(&self, book: &Book, id: u64, now: u64) -> usize {
+        let at = pair_of(id);
+        let age = |s: usize| match &book.views[s] {
+            Some(v) if v.id == id => (0, 0),
+            None => (1, 0),
+            Some(v) => (2 + u8::from(v.held(now)), self.seats[s].seen.load(Relaxed)),
+        };
+        if age(at + 1) < age(at) { at + 1 } else { at }
     }
 
     /// Books the fallback of `[start, start + len)` (pages `keys`, held until `until`; `root`: for a reason of its own, not for another
@@ -161,16 +226,14 @@ impl Leases {
     ) -> Vec<PageKey> {
         let (lo, hi) = pages_of(start, len);
         let id = id_of(lo, hi);
-        let slot = slot_of(id);
         let mut book = self.book.lock();
+        let book = &mut *book;
         if book.views.is_empty() {
             book.views.resize_with(SLOTS, || None);
         }
-        let old = book.views[slot].take();
-        if let Some(v) = &old {
-            book.pages -= v.keys.len();
-            self.len.fetch_sub(1, Relaxed);
-        }
+        let slot = self.slot_for(book, id, now);
+        let old = book.remove(slot);
+        self.len.fetch_sub(usize::from(old.is_some()), Relaxed);
         let mut shift = 0;
         match old {
             Some(v) if v.id == id => {
@@ -184,11 +247,12 @@ impl Leases {
         let mut extra = Vec::new();
         if keys.len() <= MAX_VIEW_PAGES && book.pages + keys.len() <= MAX_PAGES {
             if join {
-                extra = self.join(&mut book, keys, until, now, lease);
+                extra = self.join(book, keys, until, now, lease);
             }
-            book.pages += keys.len();
             let own = if root { until } else { 0 };
-            book.views[slot] = Some(View { id, lo, hi, keys: keys.to_vec(), until, own, dropped: false, shift });
+            book.insert(slot, View {
+                id, lo, hi, keys: keys.into(), next_to: SmallVec::new(), until, own, dropped: false, shift, cools: 0, looked: 0, asked: 0, blocked: until,
+            });
             self.seats[slot].id.store(id, Relaxed);
             self.seats[slot].seen.store(now, Relaxed);
             self.len.fetch_add(1, Relaxed);
@@ -202,167 +266,35 @@ impl Leases {
     fn join(&self, book: &mut Book, keys: &[PageKey], until: u64, now: u64, lease: u64) -> Vec<PageKey> {
         let mut set: FxHashSet<PageKey> = keys.iter().copied().collect();
         let mut extra = Vec::new();
-        for _ in 0..MAX_ROUNDS {
-            let mut grew = false;
-            for v in book.views.iter_mut().flatten() {
-                if v.held(now) && v.until >= until || !self.in_use(v, now, lease) || !v.keys.iter().any(|k| set.contains(k)) {
-                    continue;
-                }
-                if set.len() + v.keys.len() > MAX_VIEW_PAGES {
-                    continue;
-                }
-                // Mixed by this fallback, for this fallback's sake: no reason of its own unless one still runs.
-                if !v.held(now) {
-                    v.own = 0;
-                }
-                (v.until, v.dropped) = (until, false);
-                extra.extend(v.keys.iter().copied().filter(|&k| set.insert(k)));
-                JOINED_VIEWS.fetch_add(1, Relaxed);
-                grew = true;
+        let mut met: FxHashSet<u16> = FxHashSet::default();
+        let mut walk: VecDeque<u16> = VecDeque::new();
+        for k in keys {
+            walk.extend(book.index.get(k).into_iter().flatten().filter(|&&s| met.insert(s)));
+        }
+        while let Some(slot) = walk.pop_front() {
+            let slot = usize::from(slot);
+            let v = book.views[slot].as_mut().unwrap();
+            if v.held(now) && v.until >= until || !self.in_use(slot, v, now, lease) || set.len() + v.keys.len() > MAX_VIEW_PAGES {
+                continue;
             }
-            if !grew {
-                break;
+            // Mixed by this fallback, for this fallback's sake: no reason of its own unless one still runs.
+            if !v.held(now) {
+                v.own = 0;
             }
+            (v.until, v.dropped, v.blocked) = (until, false, until);
+            (v.cools, v.looked, v.asked) = (0, 0, 0);
+            extra.extend(v.keys.iter().copied().filter(|&k| set.insert(k)));
+            walk.extend(v.next_to.iter().filter(|&&s| met.insert(s)));
+            JOINED_VIEWS.fetch_add(1, Relaxed);
         }
         JOINED_PAGES.fetch_add(extra.len() as u64, Relaxed);
         extra
-    }
-
-    /// Drops the views nobody uses, holds on the used ones that would be mixed again at once, and releases pages held for nobody. Runs in the
-    /// tick, before the ended holds are swept. `key_of`: the page an address shows now.
-    pub(super) fn sweep<T>(
-        &self, reg: &mut TileRegistry<T>, now: u64, lease: u64, max_pages: usize, key_of: impl Fn(u64) -> Option<PageKey>,
-    ) -> Swept {
-        let mut out = Swept::default();
-        if self.len.load(Relaxed) == 0 {
-            return out;
-        }
-        let mut book = self.book.lock();
-        let book = &mut *book;
-        // Holds that end before the sweep after next are looked at now.
-        let step = now.saturating_sub(std::mem::replace(&mut book.last_sweep, now)).min(1024);
-        let near = now.saturating_add((2 * step).max(GRID_FRAMES));
-        let renewed = near.saturating_add(4 * GRID_FRAMES).checked_next_multiple_of(GRID_FRAMES).unwrap_or(u64::MAX);
-        let (mut gone, mut ending) = (Vec::new(), false);
-        for slot in 0..book.views.len() {
-            let Some(v) = &mut book.views[slot] else { continue };
-            let idle = now.saturating_sub(self.seats[slot].seen.load(Relaxed));
-            if v.held(now) {
-                if !self.in_use(v, now, lease) {
-                    v.dropped = true;
-                    out.dropped += 1;
-                    gone.push(slot);
-                } else if v.until <= near {
-                    if never_whole(reg, v, &key_of) {
-                        v.own = renewed;
-                    }
-                    ending = true;
-                }
-            } else if v.until <= now && idle > HISTORY {
-                book.pages -= v.keys.len();
-                book.views[slot] = None;
-                self.seats[slot].id.store(0, Relaxed);
-                self.len.fetch_sub(1, Relaxed);
-            }
-        }
-        if gone.is_empty() && !ending {
-            return out;
-        }
-        self.settle(reg, book, now, near, max_pages, &mut gone, &mut out);
-        out
-    }
-
-    /// Works out how long each used view's pages are needed (`need`), holds views on, drops the unrooted and releases.
-    #[allow(clippy::too_many_arguments)]
-    fn settle<T>(
-        &self, reg: &mut TileRegistry<T>, book: &mut Book, now: u64, near: u64, max_pages: usize, gone: &mut Vec<usize>, out: &mut Swept,
-    ) {
-        // How long a view is blocked: by its own reason or a page's own cooldown to begin with, then by what it shares pages with.
-        let mut need: FxHashMap<PageKey, u64> = FxHashMap::default();
-        let mut open: Vec<(usize, u64)> = Vec::new();
-        for (slot, v) in book.views.iter().enumerate() {
-            let Some(v) = v.as_ref().filter(|v| v.held(now)) else { continue };
-            let pages = v.keys.iter().map(|&k| reg.own_cooldown(k, now)).filter(|&u| u != u64::MAX).max().unwrap_or(0);
-            open.push((slot, v.own.max(pages)));
-        }
-        for &(slot, blocked) in open.iter().filter(|o| o.1 > now) {
-            raise(&mut need, &book.views[slot].as_ref().unwrap().keys, blocked);
-        }
-        for _ in 0..MAX_ROUNDS {
-            let mut grew = false;
-            for (slot, blocked) in &mut open {
-                let keys = &book.views[*slot].as_ref().unwrap().keys;
-                let most = keys.iter().filter_map(|k| need.get(k)).copied().max().unwrap_or(0);
-                if most > *blocked {
-                    *blocked = most;
-                    raise(&mut need, keys, most);
-                    grew = true;
-                }
-            }
-            if !grew {
-                break;
-            }
-        }
-        for &(slot, blocked) in &open {
-            let v = book.views[slot].as_mut().unwrap();
-            if blocked <= now {
-                v.dropped = true;
-                out.unrooted += 1;
-                gone.push(slot);
-            } else if v.until <= near && blocked > v.until {
-                v.until = blocked;
-                reg.quarantine_pages(&v.keys, blocked, now, now, max_pages);
-                out.extended += 1;
-            } else if blocked < v.until {
-                // It was held on for a neighbour that is gone: back to what still blocks it.
-                v.until = blocked;
-                gone.push(slot);
-            }
-        }
-        // `need` has every view still held, so a page goes only as far as the last of them allows.
-        for &slot in gone.iter() {
-            for &k in &book.views[slot].as_ref().unwrap().keys {
-                out.freed += usize::from(reg.shorten_quarantine(k, need.get(&k).copied().unwrap_or(0), now));
-            }
-        }
     }
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.len.load(Relaxed)
     }
-}
-
-fn raise(need: &mut FxHashMap<PageKey, u64>, keys: &[PageKey], until: u64) {
-    for &k in keys {
-        let e = need.entry(k).or_insert(0);
-        *e = (*e).max(until);
-    }
-}
-
-/// A page of the view can be no tile however long we wait: banned, excluded, or nothing the tiles can take behind it.
-fn never_whole<T>(reg: &TileRegistry<T>, v: &View, key_of: &impl Fn(u64) -> Option<PageKey>) -> bool {
-    (v.lo / GRANULE..v.hi / GRANULE).any(|g| {
-        let va = g * GRANULE;
-        reg.owner(va).is_none() && (reg.is_va_excluded(va) || key_of(va).is_none_or(|k| reg.is_host(k)))
-    })
-}
-
-/// [`Leases::sweep`] over the live books; `true`: a page may be promoted again.
-pub(super) fn sweep(reg: &mut super::reglock::Registry, now: u64, max_pages: usize) -> bool {
-    if frames() == 0 {
-        return false;
-    }
-    let clock = std::time::Instant::now();
-    let s = LEASES.sweep(reg, now, frames(), max_pages, super::mixedq::key_at);
-    let us = clock.elapsed().as_micros() as u64;
-    SWEEP_US.fetch_add(us, Relaxed);
-    SWEEP_MAX_US.fetch_max(us, Relaxed);
-    DROPPED.fetch_add(s.dropped as u64, Relaxed);
-    UNROOTED.fetch_add(s.unrooted as u64, Relaxed);
-    EXTENDED.fetch_add(s.extended as u64, Relaxed);
-    RELEASED_PAGES.fetch_add(s.freed as u64, Relaxed);
-    s.freed != 0
 }
 
 /// The view is stamped or read now (`keep_whole`, the placement census).
@@ -385,9 +317,10 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
         ("joined_views", JOINED_VIEWS.load(Relaxed)),
         ("joined_pages", JOINED_PAGES.load(Relaxed)),
         ("evicted", EVICTED.load(Relaxed)),
-        ("sweep_us", SWEEP_US.load(Relaxed)),
-        ("sweep_max_us", SWEEP_MAX_US.load(Relaxed)),
-    ] {
+    ]
+    .into_iter()
+    .chain(sweep::counts())
+    {
         out.push((format!("vram_tiles.lease.{name}"), v));
     }
 }

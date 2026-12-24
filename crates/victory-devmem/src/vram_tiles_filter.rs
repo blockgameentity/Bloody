@@ -22,8 +22,8 @@ use crate::GRANULE;
 const COUNT_LOG2: u32 = 18;
 const COUNTS: usize = 1 << COUNT_LOG2;
 /// 2^40 bytes of address space in 64 KiB pages.
-const VA_PAGES: u64 = 1 << 24;
-const VA_WORDS: usize = (VA_PAGES / 64) as usize;
+pub(super) const VA_PAGES: u64 = 1 << 24;
+pub(super) const VA_WORDS: usize = (VA_PAGES / 64) as usize;
 
 /// Made for a `static`: 3 MiB of zeroes the host only backs where they are touched.
 pub struct LiveFilters {
@@ -47,7 +47,7 @@ fn slot(backing: u64, page: u64) -> usize {
 }
 
 /// The words `[lo, hi)` (byte addresses below 2^40) touches, each with the mask of its pages in the range.
-fn words(lo: u64, hi: u64) -> impl Iterator<Item = (usize, u64)> {
+pub(super) fn words(lo: u64, hi: u64) -> impl Iterator<Item = (usize, u64)> {
     let (first, end) = (lo / GRANULE, hi.div_ceil(GRANULE));
     (first / 64..end.div_ceil(64)).map(move |w| {
         let from = first.saturating_sub(w * 64).min(63);

@@ -227,7 +227,7 @@ fn failed_protection_wakes_pending_fault_and_exclusion_without_a_live_slot() {
         },
         keep: Arc::downgrade(&run.keep),
         fd: crate::devmem::backing::Held::of(&run).unwrap(),
-        ready: Ready::pending(), dead: false.into(), gpu_writable: true.into(),
+        ready: Ready::pending(), dead: false.into(), gpu_writable: true.into(), wrote: false.into(),
         upload_failed: false.into(), punched: false.into(), gate: parking_lot::Mutex::new(()),
         snapshot_started: false.into(), guest_snapshots: 0.into(), born: [0; 2], born_frame: 0,
     });

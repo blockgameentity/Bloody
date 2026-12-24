@@ -76,11 +76,9 @@ const RW: (bool, bool) = (true, true);
 const RO: (bool, bool) = (true, false);
 const NONE: (bool, bool) = (false, false);
 
-/// Switches guards on for this process (nextest runs a test per process). `false`: a kernel without them, nothing to test.
+/// Guards are the default: nothing to switch on. `false`: a kernel without them, nothing to test.
 fn guards() -> bool {
-    // SAFETY: before any other thread of the test exists.
-    unsafe { std::env::set_var("VICTORY_VRAM_TILES_GUARD", "1") };
-    let on = on();
+    let on = std::env::var("VICTORY_VRAM_TILES_GUARD").map_or(true, |v| v != "0") && on();
     if !on {
         eprintln!("skipped: no guard markers on this kernel");
     }
@@ -145,6 +143,81 @@ fn a_hole_is_reported_and_leaves_nothing_closed() {
     assert!(close(&all, false).is_err(), "as `mprotect` does");
     let _ = open_pages(&all);
     assert_eq!([m.access(m.at(0)), m.access(m.at(2)), m.access(m.at(3))], [RW; 3]);
+}
+
+/// Every opener of title pages outside this module opens a page closed here, over holes too, and the page can be closed and opened again.
+#[test]
+fn the_orphan_openers_open_pages_closed_with_guards() {
+    if !guards() {
+        return;
+    }
+    let m = Mem::new(6);
+    let (lifts, falls) = (LIFTS.load(Relaxed), FALLBACKS.load(Relaxed));
+    close(&[(m.at(0), 6 * P)], false).unwrap();
+    assert_eq!(FALLBACKS.load(Relaxed), falls, "a memfd view takes the marker");
+    assert!(marker::used() && (0..6).all(|g| m.access(m.at(g)) == NONE));
+    // The fault hook on a stray page: known as ours although no `mprotect` ever closed it.
+    assert!(orphan::ever_closed(m.at(2)) && orphan::recover(m.at(2) + 9, false));
+    assert_eq!([m.access(m.at(2)), m.access(m.at(2) + 4096)], [RW, NONE], "the page that faulted");
+    // SAFETY: a granule of our own mapping; `Mem` unmaps the rest.
+    assert_eq!(unsafe { libc::munmap(m.at(4) as *mut _, P as usize) }, 0);
+    crate::devmem::backing::protect(&[(m.at(0), 6 * P)], false).unwrap();
+    assert_eq!([0, 1, 2, 3, 5].map(|g| m.access(m.at(g) + 5 * 4096)), [RW; 5]);
+    assert_eq!(LIFTS.load(Relaxed), lifts, "not through this module");
+    // The book still says they are closed: the next round is not confused by it.
+    close(&[(m.at(1), P)], false).unwrap();
+    assert_eq!(m.access(m.at(1)), NONE);
+    open_pages(&[(m.at(1), P)]).unwrap();
+    assert_eq!(m.access(m.at(1)), RW);
+    // A page left `PROT_READ` by a snapshot, forgotten, then closed again: opening it gives back the write too.
+    reprotect_read(&[(m.at(5), P)]).unwrap();
+    forget(&[(m.at(5), P)]);
+    close(&[(m.at(5), P)], false).unwrap();
+    open_pages(&[(m.at(5), P)]).unwrap();
+    assert_eq!(m.access(m.at(5)), RW);
+}
+
+/// Plain loads and stores (no `process_vm_*`) on pages opened by each path: a marker left behind kills the test process.
+#[test]
+fn pages_opened_by_every_path_take_plain_loads_and_stores() {
+    if !guards() {
+        return;
+    }
+    let m = Mem::new(3);
+    let openers: [&dyn Fn(u64); 3] = [
+        &|va| open_pages(&[(va, P)]).unwrap(),
+        &|va| orphan::open_rw(va, P).unwrap(),
+        &|va| (0..16).for_each(|i| assert!(orphan::recover(va + i * 4096, false))),
+    ];
+    for (g, open) in openers.iter().enumerate() {
+        let va = m.at(g as u64);
+        for _ in 0..3 {
+            close(&[(va, P)], false).unwrap();
+            open(va);
+            for o in (0..P).step_by(512) {
+                // SAFETY: our own mapping, open.
+                unsafe {
+                    let p = (va + o) as *mut u8;
+                    assert_eq!(p.read_volatile(), byte(g as u64));
+                    p.write_volatile(byte(g as u64));
+                }
+            }
+        }
+    }
+    m.intact();
+}
+
+/// `=0` keeps `mprotect`, and nothing of this module runs.
+#[test]
+fn switched_off_pages_close_with_mprotect_alone() {
+    // SAFETY: before any other thread of the test exists.
+    unsafe { std::env::set_var("VICTORY_VRAM_TILES_GUARD", "0") };
+    let m = Mem::new(2);
+    assert!(!on());
+    crate::devmem::backing::protect(&[(m.at(0), P)], true).unwrap();
+    assert_eq!([m.access(m.at(0)), m.access(m.at(1))], [NONE, RW]);
+    open_pages(&[(m.at(0), P)]).unwrap();
+    assert!(m.access(m.at(0)) == RW && !marker::used() && INSTALLS.load(Relaxed) == 0);
 }
 
 /// Threads that own 16 granules each take them through every order of steps the tiles take while others map and fault.

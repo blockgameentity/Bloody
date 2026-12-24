@@ -26,7 +26,7 @@ fn tile() -> Arc<TileState> {
         },
         keep: Arc::downgrade(&run.keep),
         fd: crate::devmem::backing::Held::of(&run).unwrap(),
-        ready, dead: false.into(), gpu_writable: false.into(), upload_failed: false.into(), punched: false.into(),
+        ready, dead: false.into(), gpu_writable: false.into(), wrote: false.into(), upload_failed: false.into(), punched: false.into(),
         gate: parking_lot::Mutex::new(()), snapshot_started: false.into(), guest_snapshots: 0.into(), born: [0; 2], born_frame: 0,
     })
 }

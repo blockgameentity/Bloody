@@ -18,12 +18,15 @@ use rangemap::RangeMap;
 
 const MIRROR_TAG: u64 = 1 << 63;
 const NO_TILES_TAG: u64 = 1 << 62;
+/// Beside the tile generation: a run of the host copy that may lie over granted tiles (`room::contiguous_host`). A grant, and whatever ends
+/// one, moves the generation.
+const HOST_TAG: u64 = 1 << 61;
 
 #[derive(Clone, Copy)]
 struct Run {
     mirrors_gen: u64,
     imports_gen: u64,
-    /// `MIRROR_TAG` = mirror range, `NO_TILES_TAG` = host run without tile map, else even `tiles_gen`.
+    /// `MIRROR_TAG` = mirror range, `NO_TILES_TAG` = host run without tile map, `HOST_TAG` | generation = host run over granted tiles, else even `tiles_gen`.
     tiles_tag: u64,
     lo: u64,
     hi: u64, // 0 = empty sentinel
@@ -63,6 +66,8 @@ fn enabled() -> bool {
 /// this address and backing, and the map's generation then.
 struct Keys {
     with_tiles: bool,
+    /// The walk is of the host copy (`hostview::walks_host`).
+    host: bool,
     tiles_gen: u64,
     tiles_tag: u64,
     mirrors_gen: u64,
@@ -76,20 +81,25 @@ impl Keys {
     fn now(tiles: Option<&std::sync::Arc<victory_devmem::vram_tiles::TileMap>>, address: u64, dev_addr: u64) -> Keys {
         let with_tiles = tiles.is_some_and(|map| crate::phys::vram_tiles::written::allowed() || map.device_address(address) == Some(dev_addr));
         let tiles_gen = if with_tiles { crate::phys::vram_tiles::generation() } else { 0 };
-        let tiles_tag = if with_tiles { tiles_gen } else { NO_TILES_TAG };
+        let host = with_tiles && super::walks_host(dev_addr);
+        let tiles_tag = match (with_tiles, host) {
+            (true, true) => tiles_gen | HOST_TAG,
+            (true, false) => tiles_gen,
+            _ => NO_TILES_TAG,
+        };
         let (mirrors_gen, imports_gen) = super::tables_generation();
-        Keys { with_tiles, tiles_gen, tiles_tag, mirrors_gen, imports_gen, current: tiles_gen & 1 == 0 }
+        Keys { with_tiles, host, tiles_gen, tiles_tag, mirrors_gen, imports_gen, current: tiles_gen & 1 == 0 }
     }
 
     #[inline]
     fn now_fast(address: u64, dev_addr: u64) -> Keys {
         if !crate::phys::vram_tiles::enabled() {
             let (mirrors_gen, imports_gen) = super::tables_generation();
-            return Keys { with_tiles: false, tiles_gen: 0, tiles_tag: NO_TILES_TAG, mirrors_gen, imports_gen, current: true };
+            return Keys { with_tiles: false, host: false, tiles_gen: 0, tiles_tag: NO_TILES_TAG, mirrors_gen, imports_gen, current: true };
         }
         if !crate::phys::vram_tiles::written::allowed() && !crate::phys::vram_tiles::is_window_bda(dev_addr) {
             let (mirrors_gen, imports_gen) = super::tables_generation();
-            return Keys { with_tiles: false, tiles_gen: 0, tiles_tag: NO_TILES_TAG, mirrors_gen, imports_gen, current: true };
+            return Keys { with_tiles: false, host: false, tiles_gen: 0, tiles_tag: NO_TILES_TAG, mirrors_gen, imports_gen, current: true };
         }
         let tiles = crate::phys::vram_tiles::snapshot();
         Self::now(tiles.as_deref(), address, dev_addr)
@@ -150,8 +160,8 @@ pub(super) fn device_room_for(address: u64, dev_addr: u64) -> Option<u64> {
         } else {
             let imports = super::IMPORTS.read();
             let tiles_ref = if with_tiles { tiles.as_deref().map(|map| map.as_ref()) } else { None };
-            let (room, capped) = super::room::contiguous_capped(address, &imports, tiles_ref);
-            if let Some(r) = room.filter(|&r| r != 0 && !capped && !overlaps_any(&mirrors, address, address.saturating_add(r))) {
+            let (room, capped, whole_run) = super::room::walk(address, &imports, tiles_ref, k.host);
+            if let Some(r) = room.filter(|&r| r != 0 && !capped && whole_run && !overlaps_any(&mirrors, address, address.saturating_add(r))) {
                 run = Some(Run { mirrors_gen, imports_gen, tiles_tag, lo: address, hi: address + r });
             }
             room

@@ -47,7 +47,7 @@ pub(crate) fn tracking() -> bool {
     if TEST_TRACKING.load(Relaxed) {
         return true;
     }
-    super::enabled() && (!allowed() || super::coherent::wants_marks())
+    super::enabled() && (!allowed() || super::coherent::wants_marks() || super::hostview::wants_marks())
 }
 
 /// Tests and benches: report tracking on without a device.
@@ -62,6 +62,21 @@ pub(super) static DEMOTED: AtomicU64 = AtomicU64::new(0);
 
 /// The most bytes one UAV range marks: a view of a whole heap is not a write of all of it.
 const RANGE_MOST: u64 = 256 << 20;
+
+/// The ranges longer than [`RANGE_MOST`], whole. Their pages past it are not marked one by one, but a host view over a tile must not
+/// trust one of them ([`recorded`]).
+static BIG: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+static BIG_ANY: AtomicBool = AtomicBool::new(false);
+
+fn note_big(start: u64, len: u64) {
+    let end = start.saturating_add(len);
+    let mut big = BIG.write();
+    if !big.iter().any(|&(lo, hi)| lo <= start && end <= hi) {
+        big.retain(|&(lo, hi)| !(start <= lo && hi <= end));
+        big.push((start, end));
+        BIG_ANY.store(true, Release);
+    }
+}
 
 struct ThreadWritten {
     /// Ranges this thread already marked (a dispatch repeats its views every frame).
@@ -148,6 +163,9 @@ pub(crate) fn note(ranges: &[(u64, u64)]) -> u64 {
         REPEAT.with(|r| r.remember(key, tiles_gen));
     }
     let mut newly = still_live;
+    for &(start, len) in fresh.iter().filter(|r| r.1 > RANGE_MOST) {
+        note_big(start, len);
+    }
     if !fresh.is_empty() {
         let mut total_pages = 0u64;
         for &(start, len) in &fresh {
@@ -195,16 +213,19 @@ pub(crate) fn note(ranges: &[(u64, u64)]) -> u64 {
             }
         }
     }
+    // The marks are in: a tile whose host copy a view reads goes home before the writer resolves its address. (Only the ranges new to
+    // this thread: it did this for the others when it marked them, and a marked page gets no grant.)
+    let viewed = if fresh.is_empty() { 0 } else { super::hostview::written(&fresh) };
     if newly.is_empty() {
-        return 0;
+        return viewed;
     }
-    // `GPU_WRITTEN=1`: the marks only classify pages (`coherent::defer_new`); nothing is demoted.
+    // `GPU_WRITTEN=1`: the marks only classify pages (`coherent::defer_new`, `hostview`); no other tile is demoted.
     if allowed() {
-        return 0;
+        return viewed;
     }
     // Check `REG` directly (not `PUBLISHED`) after dropping `PAGES`: pairs with `batch`'s
     // `any_on_host` check under `REG` so an in-flight promotion can never slip past.
-    let mut total = 0u64;
+    let mut total = viewed;
     for (start, len) in newly {
         let demoted = super::sync::demote_written_range(start, len);
         if demoted != 0 {
@@ -235,6 +256,8 @@ pub(crate) fn test_state(reset: bool) -> (Vec<u64>, [u64; 3]) {
         let mut pages = PAGES.write();
         *pages = None;
         PAGES_NONEMPTY.store(false, Release);
+        BIG.write().clear();
+        BIG_ANY.store(false, Release);
         for c in [&MARKED, &SKIPPED, &DEMOTED] {
             c.store(0, Relaxed);
         }
@@ -248,6 +271,11 @@ pub(crate) fn test_state(reset: bool) -> (Vec<u64>, [u64; 3]) {
 #[inline]
 pub(super) fn marked(va: u64) -> bool {
     PAGES_NONEMPTY.load(Acquire) && PAGES.read().as_ref().is_some_and(|s| s.contains(&(va / GRANULE)))
+}
+
+/// Whether a GPU command may have been recorded writing the page at `va`: [`marked`], and the ranges too long to mark by page.
+pub(super) fn recorded(va: u64) -> bool {
+    marked(va) || (BIG_ANY.load(Acquire) && BIG.read().iter().any(|&(lo, hi)| lo < va.saturating_add(GRANULE) && va < hi))
 }
 
 /// Whether the page at `va` must stay on the host (counted as a skip).

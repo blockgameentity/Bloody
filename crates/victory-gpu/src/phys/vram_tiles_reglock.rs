@@ -280,6 +280,7 @@ impl RegLock {
         if let Some(f) = super::remap_fast::filter::filters() {
             reg.attach_filters(f);
         }
+        reg.attach_host_views(&super::hostview::VIEWS);
         Self(Mutex::new(reg))
     }
 

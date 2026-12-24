@@ -86,10 +86,8 @@ fn open_for_write(ranges: &[(u64, u64)]) -> Result<(), String> {
     {
         let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::TileProtect);
         for &(a, l) in ranges {
-            // SAFETY: protected title views of tiles (the registry lock is held: no remap races it).
-            if unsafe { libc::mprotect(a as *mut _, l as usize, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
-                return Err(format!("mprotect {a:#x}+{l:#x}: {}", std::io::Error::last_os_error()));
-            }
+            // Protected title views of tiles (the registry lock is held: no remap races it). Not a bare `mprotect`: a guard marker outlives it.
+            crate::devmem::orphan::open_rw(a, l)?;
         }
         Ok(())
     }

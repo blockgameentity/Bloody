@@ -31,6 +31,8 @@ mod guard {
     pub(super) fn close(_: &[(u64, u64)], _: bool) -> R { Ok(()) }
     pub(super) fn open(_: &[(u64, u64)]) -> R { Ok(()) }
     pub(super) fn forget(_: &[(u64, u64)]) {}
+    pub(super) fn note_closed(_: &[(u64, u64)]) {}
+    pub(super) fn lift(_: &[(u64, u64)]) {}
     pub(in crate::phys) fn counts(_: &mut Vec<(String, u64)>) {}
 }
 pub(super) use guard::counts as guard_counts;
@@ -336,7 +338,10 @@ fn reprotect(ranges: &[(u64, u64)], read: bool) -> Result<(), String> {
                 return Err(format!("mprotect {a:#x}+{l:#x}: {}", std::io::Error::last_os_error()));
             }
         }
-        if guard::on() { guard::lift(target) } else { Ok(()) }
+        if guard::on() {
+            guard::lift(target);
+        }
+        Ok(())
     }
     #[cfg(not(unix))]
     {

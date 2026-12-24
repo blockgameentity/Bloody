@@ -1541,7 +1541,7 @@ pub(crate) fn imported_base(address: u64) -> Option<u64> {
 }
 
 /// The start of the first import that begins at or after `from` and before `limit` (`u64::MAX`: none).
-pub(super) fn next_import_start(from: u64, limit: u64) -> u64 {
+pub(crate) fn next_import_start(from: u64, limit: u64) -> u64 {
     IMPORTS
         .read()
         .overlapping(&(from..limit.max(from + 1)))
@@ -1600,7 +1600,38 @@ fn device_room_for_tables(address: u64, dev_addr: u64) -> Option<u64> {
     {
         return room::contiguous(address, &IMPORTS.read(), None);
     }
-    room::contiguous(address, &IMPORTS.read(), tiles_ref)
+    room::walk(address, &IMPORTS.read(), tiles_ref, walks_host(dev_addr)).0
+}
+
+/// Whether the room of `dev_addr` is that of a host copy which may go on over tiles (`VICTORY_MIXED_HOST_VIEW`).
+#[inline]
+fn walks_host(dev_addr: u64) -> bool {
+    crate::phys::vram_tiles::hostview::walks_host(dev_addr)
+}
+
+/// Bytes from `address` the host imports hold as one device range, whatever tiles lie over them; `None` when it is not imported, its import
+/// is the tile window's, or a mirrored heap answers there.
+pub(crate) fn host_view_room(address: u64) -> Option<u64> {
+    if MIRRORS.read().contains_key(&address) {
+        return None;
+    }
+    let all = IMPORTS.read();
+    let (range, &(_, device, _)) = all.get_key_value(&address)?;
+    if crate::phys::vram_tiles::is_window_bda(device + (address - range.start)) {
+        return None;
+    }
+    room::contiguous(address, &all, None)
+}
+
+/// The import buffer of a mixed view read through the host copy of its tiles (`vram_tiles::hostview`), made whole when a window went since
+/// the grant; `None`: no such view, the caller goes on as before.
+fn mixed_host_view(address: u64, size: u64, single_buffer: bool) -> Option<u64> {
+    use crate::phys::vram_tiles::{hostview, owns};
+    if !hostview::active() || !owns(address, size) || !hostview::covered(address, size) {
+        return None;
+    }
+    let (buffer, _, room) = same_buffer_import(address)?;
+    (!single_buffer || room >= size).then_some(buffer)
 }
 
 /// What lies at the end of a view's device-contiguous room ([`room_end`]).
@@ -2173,7 +2204,7 @@ fn import_span_impl(address: u64, byte_size: u64, single_buffer: bool) -> Option
                 .then(|| device_place(address).map(|(buffer, _)| buffer))
                 .flatten()
         };
-        if let Some(buffer) = covered {
+        if let Some(buffer) = covered.or_else(|| mixed_host_view(address, byte_size, single_buffer)) {
             return Some(buffer);
         }
     }
@@ -2710,11 +2741,13 @@ fn same_buffer_import(address: u64) -> Option<(u64, u64, u64)> {
 }
 
 /// Contiguous single-buffer host import covering `[address, address + size)` when host RAM is
-/// authoritative (plain mode, read-only tiles, or no promoted tile overlaps the span).
+/// authoritative (plain mode, read-only tiles, no promoted tile overlaps the span, or every one that does is a clean copy granted a host
+/// view, `vram_tiles::hostview`; a GPU write marks its range first, which leaves none in it).
 fn host_import_covers(address: u64, size: u64) -> Option<(u64, u64, u64)> {
     let tile_owned_rw = crate::phys::vram_tiles::enabled()
         && crate::phys::vram_tiles::written::allowed()
-        && crate::phys::vram_tiles::owns(address, size);
+        && crate::phys::vram_tiles::owns(address, size)
+        && !crate::phys::vram_tiles::hostview::host_view_ok(address, size);
     if tile_owned_rw {
         return None;
     }

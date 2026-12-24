@@ -15,12 +15,16 @@
 //!    never cleared: "this granule was closed by us at least once").
 //! 2. [`recover`]: called by the SIGSEGV hook when nothing answered. A fault whose bucket holds no count in a
 //!    granule we once closed is a stray protection of ours (nothing can be waiting for it: the count is 0), so the
-//!    page is opened (`mprotect`, async-signal-safe) and the access retried instead of reaching the title's SEH.
+//!    page is opened (`mprotect` and the guard marker off, `marker.rs`; both async-signal-safe) and the access retried instead of reaching the title's SEH.
 //!    Counted (`orphan.recovered`), the first addresses are logged once from the counters thread.
 //!    `VICTORY_ORPHAN_RECOVER=0` = old (the access violation).
 //! 3. A fault in a bucket that *is* counted but that nobody answered is only counted (`orphan.passed_closed`):
 //!    opening a page a live tile may still own would lose the tile's coherence, so that case stays loud.
-//! 4. [`open_rw`]: the shared "open these pages" call, safe against a hole in the range (see there).
+//! 4. [`open_rw`]: the shared "open these pages" call, safe against a hole in the range and against guard markers (see there).
+
+#[cfg(unix)]
+#[path = "marker.rs"]
+pub(crate) mod marker;
 
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::OnceLock;
@@ -111,7 +115,7 @@ pub(crate) fn classify(on: bool, ever: bool, watched: bool) -> Verdict {
 }
 
 /// For the SIGSEGV hook once `on_fault_meta` said "not ours": opens the page of `addr` when that is provably our
-/// stray protection. Async-signal-safe (atomics and one `mprotect`). `true`: retry the access.
+/// stray protection. Async-signal-safe (atomics, `mprotect`, `madvise`). `true`: retry the access.
 pub(crate) fn recover(addr: u64, watched: bool) -> bool {
     if MODE.load(Relaxed) != 1 {
         return false;
@@ -145,8 +149,16 @@ fn note_first(addr: u64) {
 
 #[cfg(unix)]
 fn open_page(page: u64) -> bool {
+    // The faulting code may be between a failed call and its look at `errno`.
+    // SAFETY: this thread's own `errno`.
+    let errno = unsafe { *libc::__errno_location() };
     // SAFETY: a protection change of one page of title memory we closed; a failure is reported by the return value.
-    unsafe { libc::mprotect(page as *mut _, PAGE as usize, libc::PROT_READ | libc::PROT_WRITE) == 0 }
+    let open = unsafe { libc::mprotect(page as *mut _, PAGE as usize, libc::PROT_READ | libc::PROT_WRITE) == 0 };
+    // A guard marker outlives `mprotect`: without this the retried access would fault here for ever.
+    marker::lift(page, PAGE);
+    // SAFETY: as above.
+    unsafe { *libc::__errno_location() = errno };
+    open
 }
 
 #[cfg(not(unix))]
@@ -154,7 +166,7 @@ fn open_page(_page: u64) -> bool {
     false
 }
 
-/// `mprotect(READ | WRITE)` over `[a, a + l)` that does not stop at a hole.
+/// `mprotect(READ | WRITE)` over `[a, a + l)` that does not stop at a hole, and the guard markers off (after it: a page lifted is a page open).
 ///
 /// **Why.** Linux applies `mprotect` VMA by VMA and stops at the first gap with `ENOMEM`: the pages *after* the
 /// gap keep their old protection. A range we closed whole, whose middle the title then unmapped, was opened
@@ -163,6 +175,14 @@ fn open_page(_page: u64) -> bool {
 /// by one past a failure, and an unmapped page (nothing to open) is not an error.
 #[cfg(unix)]
 pub(crate) fn open_rw(a: u64, l: u64) -> Result<(), String> {
+    let r = mprotect_rw(a, l);
+    // Whatever it answered: the pages it did open must not stay closed by a marker.
+    marker::lift(a, l);
+    r
+}
+
+#[cfg(unix)]
+fn mprotect_rw(a: u64, l: u64) -> Result<(), String> {
     let rw = libc::PROT_READ | libc::PROT_WRITE;
     // SAFETY: a protection change of title memory the books say we mapped.
     if unsafe { libc::mprotect(a as *mut _, l as usize, rw) } == 0 {

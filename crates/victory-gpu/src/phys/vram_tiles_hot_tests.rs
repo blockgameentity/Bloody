@@ -141,6 +141,7 @@ fn every_demote_policy_has_its_own_counter_slot() {
         DemotePolicy::MixedCooldown,
         DemotePolicy::MixedHold(3),
         DemotePolicy::TextureCooldown(2),
+        DemotePolicy::HostViewed,
     ];
     let mut seen: Vec<usize> = all.iter().map(|p| p.slot()).collect();
     seen.sort_unstable();

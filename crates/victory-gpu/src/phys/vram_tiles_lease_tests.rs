@@ -1,4 +1,6 @@
+use super::sweep::Swept;
 use super::*;
+use victory_devmem::vram_tiles::TileRegistry;
 
 type Reg = TileRegistry<u32>;
 const P: u64 = GRANULE;
@@ -177,7 +179,7 @@ fn a_fallback_takes_the_used_views_over_its_pages_along_and_leaves_the_others() 
 fn the_book_is_bounded_and_touch_is_free_when_it_is_empty() {
     let l = Leases::new();
     l.touch(va(0), P, 5);
-    assert_eq!(l.seats[slot_of(id_of(va(0), va(1)))].seen.load(Relaxed), 0);
+    assert_eq!(l.seats[pair_of(id_of(va(0), va(1)))].seen.load(Relaxed), 0);
     for i in 0..3 * SLOTS as u64 {
         l.admit(va(i * 8), 8 * P, &keys(i * 8..i * 8 + 8), 1000, true, 10, L);
     }
@@ -193,23 +195,35 @@ fn the_book_is_bounded_and_touch_is_free_when_it_is_empty() {
     assert_eq!((l.len(), l.book.lock().pages), (0, 0), "forgotten after their holds and the history");
 }
 
-/// Prints what a sweep costs under `REG` with w241's book (589 views and more, 37k pages) when something ends, and `touch` alone.
+/// What one `REG` scope of a sweep costs with w241's book (640 views in one chain, 39k pages), when nothing, everything of its pages, or holds
+/// end, against the rule it must meet: no step does more than its pages, and all steps together do all of it.
 #[test]
-fn bench_sweep_and_touch() {
+fn bench_steps_and_touch() {
     let (l, mut reg) = (Leases::new(), Reg::default());
     for i in 0..640u64 {
         fall(&l, &mut reg, i * 60..i * 60 + 61, 1000, i % 3 == 0, 100);
     }
-    let mut us = Vec::new();
-    for now in [120, 940, 950, 960] {
-        (0..640).for_each(|i| touch(&l, i * 60..i * 60 + 61, now));
-        let t = std::time::Instant::now();
-        l.sweep(&mut reg, now, 1024, CAP, key_of);
-        us.push(t.elapsed().as_micros());
+    for (what, now, used) in [("idle", 120, true), ("holds ending", 940, true), ("again", 950, true), ("all dropped", 2990, false)] {
+        if used {
+            (0..640).for_each(|i| touch(&l, i * 60..i * 60 + 61, now));
+        }
+        let (mut us, mut out) = (Vec::new(), Swept::default());
+        loop {
+            let t = std::time::Instant::now();
+            let more = l.step(&mut reg, now, 1024, CAP, &key_of, &mut out);
+            us.push(t.elapsed().as_micros());
+            if !more {
+                break;
+            }
+        }
+        let (n, all) = (us.len(), us.iter().sum::<u128>());
+        us.sort_unstable();
+        eprintln!("sweep, {what:<13} {n:3} steps, {all:5} us in all, a step p50 {:3} p99 {:3} max {:3} us; {out:?}", us[n / 2], us[n * 99 / 100], us[n - 1]);
+        assert!(n <= 4 * 39_000 / sweep::STEP_PAGES);
     }
     let t = std::time::Instant::now();
-    (0..100_000u64).for_each(|i| touch(&l, i % 640 * 60..i % 640 * 60 + 61, 1000 + i / 640));
-    eprintln!("sweep of 640 views, 39k pages: {us:?} us (idle, then with holds ending); touch {} ns", t.elapsed().as_nanos() / 100_000);
+    (0..100_000u64).for_each(|i| touch(&l, i % 640 * 60..i % 640 * 60 + 61, 3000 + i / 640));
+    eprintln!("touch {} ns", t.elapsed().as_nanos() / 100_000);
 }
 
 #[path = "vram_tiles_lease_sim.rs"]

@@ -379,6 +379,7 @@ fn promote_batch(batch_runs: &[BatchRun]) -> (u64, bool) {
                 ready: super::super::vram_ready::Ready::pending(),
                 dead: AtomicBool::new(false),
                 gpu_writable: AtomicBool::new(cand.prot_none),
+                wrote: AtomicBool::new(false),
                 upload_failed: AtomicBool::new(false),
                 punched: AtomicBool::new(false),
                 gate: Mutex::new(()),

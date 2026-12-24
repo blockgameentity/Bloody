@@ -157,6 +157,8 @@ pub(super) enum DemotePolicy {
     MixedHold(u64),
     /// A tile under a texture's GPU source (`texhyg`): cools per strike, host-banned past `n` strikes.
     TextureCooldown(u32),
+    /// A clean tile whose host copy a view reads, about to be written by the GPU (`hostview`): home as it is, nothing to read back.
+    HostViewed,
 }
 
 impl DemotePolicy {
@@ -170,6 +172,7 @@ impl DemotePolicy {
             DemotePolicy::MixedCooldown => 4,
             DemotePolicy::MixedHold(_) => 5,
             DemotePolicy::TextureCooldown(_) => 6,
+            DemotePolicy::HostViewed => 7,
         }
     }
 }
@@ -177,9 +180,10 @@ impl DemotePolicy {
 /// Whether the host copy of `tile` may be older than VRAM: it can hold GPU-written bytes.
 fn must_readback(policy: DemotePolicy, tile: &TileState, e: &TileEntry<Arc<TileState>>) -> bool {
     policy == DemotePolicy::Written
-        || tile.gpu_writable.load(SeqCst)
-        || e.prot_none
-        || e.aliases.iter().any(|&va| crate::devmem::pool::is_gpu_writable(va))
+        || policy != DemotePolicy::HostViewed
+            && (tile.gpu_writable.load(SeqCst)
+                || e.prot_none
+                || e.aliases.iter().any(|&va| crate::devmem::pool::is_gpu_writable(va)))
 }
 
 fn demote_entry(
@@ -189,7 +193,7 @@ fn demote_entry(
     policy: DemotePolicy,
 ) -> Option<(TileEntry<Arc<TileState>>, Vec<u64>)> {
     let out = match policy {
-        DemotePolicy::NoBan | DemotePolicy::Written => reg.demote_page(key, false, false),
+        DemotePolicy::NoBan | DemotePolicy::Written | DemotePolicy::HostViewed => reg.demote_page(key, false, false),
         DemotePolicy::MarkHost => reg.demote_page(key, true, false),
         DemotePolicy::FaultCooldown => {
             let (base, strikes) = super::fault::fault_cooldown();

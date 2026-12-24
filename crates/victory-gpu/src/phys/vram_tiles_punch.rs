@@ -75,6 +75,8 @@ pub(super) fn punch_tiles(tiles: &[(PageKey, Arc<TileState>)]) {
                     && reg.get(*key).is_some_and(|e| {
                         Arc::ptr_eq(tile, &e.tile)
                             && e.prot_none
+                            // Its host page is being read (`VICTORY_MIXED_HOST_VIEW=2`).
+                            && !reg.host_viewed(*key)
                             && covered(&e.aliases, &views(backing, at, GRANULE), at)
                             && e.aliases.iter().all(|&va| reg.owner(va) == Some(*key))
                     })

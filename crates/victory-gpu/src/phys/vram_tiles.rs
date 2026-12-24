@@ -39,6 +39,8 @@ mod cause;
 mod whole;
 #[path = "vram_tiles_hostbind.rs"]
 mod hostbind;
+#[path = "vram_tiles_hostview.rs"]
+pub(crate) mod hostview;
 #[path = "vram_tiles_seam_model.rs"]
 mod seam_model;
 #[path = "vram_tiles_seam.rs"]
@@ -94,6 +96,8 @@ pub(super) struct TileState {
     pub(super) dead: AtomicBool,
     // Sticky across snapshots and removal of the last pool alias.
     pub(super) gpu_writable: AtomicBool,
+    /// A GPU write was recorded through an alias that is gone since (`hostview::dropping`).
+    pub(super) wrote: AtomicBool,
     pub(super) upload_failed: AtomicBool,
     pub(super) punched: AtomicBool,
     pub(super) gate: Mutex<()>,
@@ -165,6 +169,10 @@ static PUNCH_CALLS: AtomicU64 = AtomicU64::new(0);
 /// Whether tile-backed sparse VRAM is active on this discrete GPU. Bypasses completely on UMA.
 #[inline]
 pub(crate) fn enabled() -> bool {
+    #[cfg(test)]
+    if TEST_ENABLED.load(Relaxed) {
+        return true;
+    }
     static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     // Acquire pairs with Release in `init_enabled` so `WIN_BASE`/`WIN_SIZE` are visible once `2`.
     match STATE.load(std::sync::atomic::Ordering::Acquire) {
@@ -173,6 +181,10 @@ pub(crate) fn enabled() -> bool {
         _ => init_enabled(&STATE),
     }
 }
+
+/// Tests: the engine is on without a device (`hostview` drives the resource paths over it).
+#[cfg(test)]
+static TEST_ENABLED: AtomicBool = AtomicBool::new(false);
 
 #[cold]
 fn init_enabled(state: &std::sync::atomic::AtomicU8) -> bool {

@@ -330,6 +330,13 @@ pub(super) fn adding_aliases() -> bool {
 /// Remaps can add another VA to the same key, so this rare case excludes
 /// all remap edits. Gates serialize demotion, eviction and seam writes.
 pub(super) fn add_live_aliases(adds: &[(PageKey, u64)]) {
+    let mut refused = Vec::new();
+    add_live_aliases_gated(adds, &mut refused);
+    super::hostview::alias_demotes(&refused);
+}
+
+/// [`add_live_aliases`] under the tiles' gates; `refused`: tiles that must go home instead (`hostview::alias_refused`).
+fn add_live_aliases_gated(adds: &[(PageKey, u64)], refused: &mut Vec<PageKey>) {
     use super::{REG, batch::alias, pin, written};
     let mut tiles: Vec<_> = {
         let reg = REG.lock_for(super::remap_fast::Inflight::None);
@@ -355,6 +362,10 @@ pub(super) fn add_live_aliases(adds: &[(PageKey, u64)]) {
         if !Arc::ptr_eq(tile, &e.tile) || reg.owner(*va).is_some() || reg.is_va_excluded(*va)
             || pin::overlaps_va(*va) || written::keep_on_host(*va)
         {
+            continue;
+        }
+        if super::hostview::alias_refused(&reg, *key, *va) {
+            refused.push(*key);
             continue;
         }
         let old: Vec<_> = e.aliases.iter().copied().collect();

@@ -389,6 +389,8 @@ pub struct TileRegistry<T> {
     excluded_dirty: bool,
     /// Lock-free mirror of the tile keys and exclusions (`vram_tiles_filter.rs`).
     filters: Option<&'static LiveFilters>,
+    /// Lock-free grants of host views over tiles (`vram_tiles_hostview.rs`).
+    host_views: Option<&'static HostViews>,
     pub tick: u64,
     pub placed_tiles: u64,
     pub cpu_demotions: u32,
@@ -403,7 +405,7 @@ impl<T> Default for TileRegistry<T> {
             next_cooldown_frame: u64::MAX, exposed: BTreeSet::new(),
             pn_log: std::cell::RefCell::default(), light_ok: std::cell::Cell::new(false),
             excluded_vas: BTreeSet::new(), freed_vas: BTreeSet::new(), lost_vas: BTreeSet::new(),
-            tiles_dirty: false, excluded_dirty: false, filters: None,
+            tiles_dirty: false, excluded_dirty: false, filters: None, host_views: None,
             tick: 0, placed_tiles: 0, cpu_demotions: 0,
         }
     }
@@ -588,6 +590,7 @@ impl<T> TileRegistry<T> {
             aliases.insert(va_page);
             self.freed_vas.remove(&va_page);
             self.lost_vas.remove(&va_page);
+            self.host_view_of_new_tile(va_page);
             self.va_to_page.insert(va_page, key);
             self.pending_vas.remove(&va_page);
             if prot_none { self.pn_vas.insert(va_page); } else { self.pn_vas.remove(&va_page); }
@@ -620,6 +623,7 @@ impl<T> TileRegistry<T> {
         if entry.pending { self.pending_vas.insert(va_page); } else { self.pending_vas.remove(&va_page); }
         if entry.prot_none { self.pn_vas.insert(va_page); } else { self.pn_vas.remove(&va_page); }
         if light { self.pn_log.borrow_mut().note(va_page, Some((entry.pending, entry.prot_none)), light::SPANS | light::PN); }
+        self.host_view_of_new_alias(key, va_page);
         true
     }
 
@@ -765,6 +769,9 @@ impl<T> TileRegistry<T> {
 #[path = "vram_tiles_filter.rs"]
 mod filter;
 pub use filter::LiveFilters;
+#[path = "vram_tiles_hostview.rs"]
+mod hostview;
+pub use hostview::HostViews;
 #[path = "vram_tiles_light.rs"]
 mod light;
 #[path = "vram_tiles_lru.rs"]

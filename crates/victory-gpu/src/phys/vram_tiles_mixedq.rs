@@ -254,15 +254,19 @@ pub(super) fn cooling(reg: &Registry, key: PageKey, now: u64) -> bool {
     cooling
 }
 
-/// The tick's cooldown sweep: ends the quarantines that are over, then `has_expired_cooldown`.
-pub(super) fn expire(reg: &mut Registry, now: u64) -> bool {
-    let freed = super::lease::sweep(reg, now, max_pages());
+/// The tick's cooldown sweep: ends the quarantines that are over, then `has_expired_cooldown`. `freed`: [`leases`] gave a page back.
+pub(super) fn expire(reg: &mut Registry, now: u64, freed: bool) -> bool {
     let n = reg.sweep_quarantine(now);
     EXPIRED.fetch_add(n as u64, Relaxed);
     if n != 0 || freed {
         ACTIVE.store(reg.quarantine_len() as u64, Relaxed);
     }
     reg.has_expired_cooldown(now) || freed
+}
+
+/// The tick's sweep of the view leases, before [`expire`] and outside `REG` (it takes it in short steps).
+pub(super) fn leases(now: u64) -> bool {
+    super::lease::tick(now, max_pages())
 }
 
 pub(super) fn counts(out: &mut Vec<(String, u64)>) {

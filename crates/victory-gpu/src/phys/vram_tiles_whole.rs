@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use victory_devmem::vram_tiles::TileMap;
 
-use super::{LIVE, MAX_ENSURE_SPAN, PUBLISHED, batch, blocker, cause, demote_overlapping_held, hostbind, kw, mixedq, promotion_off, seam, whole_views};
+use super::{LIVE, MAX_ENSURE_SPAN, PUBLISHED, batch, blocker, cause, demote_overlapping_held, hostbind, hostview, kw, mixedq, promotion_off, seam, whole_views};
 
 pub(super) fn mixed(map: &TileMap, start: u64, len: u64) -> bool {
     map.owns_any(start, len) && map.device_room(start).is_none_or(|room| room < len)
@@ -21,13 +21,16 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.gap_promoted".into(), GAP_PROMOTED.load(Relaxed)));
     out.push(("vram_tiles.mixed_held".into(), MIXED_HELD.load(Relaxed)));
     mixedq::counts(out);
+    hostview::counts(out);
     super::lease::counts(out);
     super::backoff::counts(out);
     blocker::counts(out);
 }
 
 fn whole_now(start: u64, len: u64) -> bool {
-    !mixed(&PUBLISHED.load(), start, len) || crate::resource::device_room(start).is_some_and(|room| room >= len)
+    !mixed(&PUBLISHED.load(), start, len)
+        || hostview::serves(start, len)
+        || crate::resource::device_room(start).is_some_and(|room| room >= len)
 }
 
 const PAGE_MASK: u64 = !(victory_devmem::GRANULE - 1);
@@ -41,8 +44,8 @@ fn single_page_base(start: u64, len: u64) -> Option<u64> {
     start.checked_add(len - 1).is_some_and(|last| (last & PAGE_MASK) == page).then_some(page)
 }
 
-/// `whole_now`, and whether the answer came from the tile map alone (no tile of the view in the map, or the view inside
-/// one span) so it holds for as long as the map does: the memo keeps those.
+/// `whole_now`, and whether the answer came from the tile map alone (no tile of the view in the map, the view inside one span, or every
+/// tile of it granted a host view: a grant ends only with a publish) so it holds for as long as the map does: the memo keeps those.
 /// Returns `(whole, memoable, page_memoable)`.
 fn whole_now_memoable(start: u64, len: u64, page: Option<u64>) -> (bool, bool, bool) {
     let map = PUBLISHED.load();
@@ -58,12 +61,16 @@ fn whole_now_memoable(start: u64, len: u64, page: Option<u64>) -> (bool, bool, b
         return (true, true, page_ok);
     }
     drop(map);
+    if hostview::serves(start, len) {
+        return (true, true, false);
+    }
     (crate::resource::device_room(start).is_some_and(|room| room >= len), false, false)
 }
 
 /// Keep a mixed view whole: first try eagerly promoting missing gap pages into VRAM tiles; then bind a
 /// CPU-hot boundary page as host memory (`VICTORY_VRAM_TILES_HOSTBIND`); if still mixed (e.g. a cooling
-/// interior page), demote overlapping tiles with cooldown.
+/// interior page), read it whole from the host while its tiles are clean copies (`VICTORY_MIXED_HOST_VIEW`,
+/// `vram_tiles_hostview.rs`); else demote overlapping tiles with cooldown.
 ///
 /// 7.1 M calls in w217, almost all of them whole already: the common exit takes no `REG` scope (two clocks and shared counters,
 /// `VICTORY_KEEP_WHOLE_FAST=0` = the old entry) and asks the per-thread memo before the map (`VICTORY_KEEP_WHOLE_MEMO=0` = no memo).
@@ -139,6 +146,10 @@ fn make_whole(start: u64, len: u64) {
     kw::FALLBACK_HOSTBIND_US.fetch_add(clock.elapsed().as_micros() as u64, Relaxed);
     if bound {
         kw::FALLBACK_HOSTBIND.fetch_add(1, Relaxed);
+        crate::list::heap_roots::on_imports_retired(&range);
+        return;
+    }
+    if hostview::grant(start, len) {
         crate::list::heap_roots::on_imports_retired(&range);
         return;
     }

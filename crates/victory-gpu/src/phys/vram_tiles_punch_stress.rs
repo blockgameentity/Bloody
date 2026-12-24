@@ -65,7 +65,7 @@ impl World {
                         },
                         keep: Arc::downgrade(&run.keep),
                         fd: crate::devmem::backing::Held::of(&run).unwrap(),
-                        ready, dead: false.into(), gpu_writable: true.into(), upload_failed: false.into(), punched: false.into(),
+                        ready, dead: false.into(), gpu_writable: true.into(), wrote: false.into(), upload_failed: false.into(), punched: false.into(),
                         gate: Mutex::new(()), snapshot_started: false.into(), guest_snapshots: 0.into(), born: [0; 2], born_frame: 0,
                     }),
                     vram: Mutex::new(None),

@@ -15,8 +15,9 @@ enum Rule {
     Lease(u64),
     /// And used neighbours join a fallback.
     LeaseJoin(u64),
-    /// Not built (it needs `resource.rs`): a mixed view reads host memory and its clean tiles stay for the views that are whole.
-    Dual,
+    /// `LeaseJoin(180)` with `VICTORY_MIXED_HOST_VIEW`: a mixed view reads host memory and its tiles stay, when all of them are clean. `.0` % of
+    /// the 32-page stretches hold GPU-writable or GPU-written pages, whose views fall back as before (w242: 61 % of the fallback tiles).
+    HostView(u64),
 }
 
 impl Rule {
@@ -24,8 +25,15 @@ impl Rule {
         match self {
             Rule::Lease(n) => Some((n, false)),
             Rule::LeaseJoin(n) => Some((n, true)),
-            Rule::Old | Rule::Dual => None,
+            Rule::HostView(_) => Some((180, true)),
+            Rule::Old => None,
         }
+    }
+
+    /// Whether a mixed view over tile `page` is granted it.
+    fn clean(self, page: u64) -> bool {
+        let block = (page / 32 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40;
+        matches!(self, Rule::HostView(dirty) if block % 100 >= dirty)
     }
 }
 
@@ -41,9 +49,18 @@ enum Signal {
 struct V {
     pages: std::ops::Range<u64>,
     used: std::ops::Range<u64>,
+    /// In use for the first `.0` frames of every `.1` (`.2`: where it starts in them).
+    turns: (u64, u64, u64),
     /// The CPU writes this page at these frames.
     writes: Vec<(u64, u64)>,
     seen: Option<Seen>,
+}
+
+impl V {
+    fn in_use(&self, now: u64) -> bool {
+        let (on, all, at) = self.turns;
+        self.used.contains(&now) && (now + at) % all < on
+    }
 }
 
 /// What the made-up world does.
@@ -55,6 +72,9 @@ enum World {
     Streamed,
     /// The CPU writes a page of one world view in four every 250 to 600 frames: the views relapse.
     Relapsing,
+    /// `Relapsing`, and every view is used in turns: 40 to 160 frames, then not for 70 to 170. w242: half of the views dropped after 64 frames
+    /// came back inside their hold.
+    Returning,
 }
 
 #[derive(Default, Debug)]
@@ -66,6 +86,8 @@ struct Out {
     collateral: u64,
     demoted: u64,
     promoted: u64,
+    /// Mixed views read from the host over their tiles, frames of them.
+    served: u64,
 }
 
 struct Rng(u64);
@@ -86,11 +108,19 @@ fn world(seed: u64, frames: u64, chains: u64, kind: World) -> Vec<V> {
         for i in 0..4 {
             let n = 4 + r.below(24);
             let mut writes = Vec::new();
-            if i == 0 && (c % 8 == 0 || kind == World::Relapsing) {
-                let period = if kind == World::Relapsing { 250 + r.below(350) } else { 700 + r.below(900) };
+            let relapses = matches!(kind, World::Relapsing | World::Returning);
+            if i == 0 && (c % 8 == 0 || relapses) {
+                let period = if relapses { 250 + r.below(350) } else { 700 + r.below(900) };
                 writes = (1..frames / period).map(|k| (k * period, at + 1)).collect();
             }
-            out.push(V { pages: at..at + n, used: 0..frames, writes, seen: None });
+            let turns = if kind == World::Returning {
+                let on = 40 + r.below(120);
+                let all = on + 70 + r.below(100);
+                (on, all, r.below(all))
+            } else {
+                (1, 1, 0)
+            };
+            out.push(V { pages: at..at + n, used: 0..frames, turns, writes, seen: None });
             at += n - 1;
         }
         ends.push(at);
@@ -101,7 +131,7 @@ fn world(seed: u64, frames: u64, chains: u64, kind: World) -> Vec<V> {
             let end = ends[r.below(chains) as usize];
             let life = 20 + r.below(100);
             let writes = (0..1 + r.below(2)).map(|k| (t + 9 + k * 11, end + r.below(2))).collect();
-            out.push(V { pages: end..end + 3 + r.below(6), used: t..t + life, writes, seen: None });
+            out.push(V { pages: end..end + 3 + r.below(6), used: t..t + life, turns: (1, 1, 0), writes, seen: None });
         }
     }
     out
@@ -119,7 +149,7 @@ fn run(mut views: Vec<V>, frames: u64, rule: Rule, signal: Signal) -> Out {
             reg.sweep_quarantine(now);
             reg.has_expired_cooldown(now);
         }
-        let used: Vec<usize> = (0..views.len()).filter(|&i| views[i].used.contains(&now)).collect();
+        let used: Vec<usize> = (0..views.len()).filter(|&i| views[i].in_use(now)).collect();
         let was_changed = std::mem::replace(&mut changed, false);
         // The CPU.
         for &i in &used {
@@ -156,8 +186,12 @@ fn run(mut views: Vec<V>, frames: u64, rule: Rule, signal: Signal) -> Out {
                 continue;
             }
             o.host += n;
-            if host == n || rule == Rule::Dual || !r.clone().any(|p| reg.is_host_or_cooling((1, p), now)) {
+            if host == n || !r.clone().any(|p| reg.is_host_or_cooling((1, p), now)) {
                 continue; // all host, or a gap the promoter closes next
+            }
+            if r.clone().all(|p| rule.clean(p) || reg.get((1, p)).is_none()) {
+                o.served += 1; // `hostview::grant`: before the cause, the hold and the lease are asked
+                continue;
             }
             let missing = r.clone().map(|p| (1, p)).filter(|&k| reg.get(k).is_none());
             let cause = missing.fold(Cause::Other, |c, k| fold(c, &reg, k, now, true));
@@ -192,19 +226,21 @@ fn sum(rule: Rule, signal: Signal, chains: u64, kind: World) -> Out {
         collateral: a.collateral + b.collateral,
         demoted: a.demoted + b.demoted,
         promoted: a.promoted + b.promoted,
+        served: a.served + b.served,
     })
 }
 
 fn say(what: &str, o: &[(Rule, Out)]) {
     for (rule, o) in o {
         eprintln!(
-            "{what:<34} {:<14} host {:5.2} % of page reads | fallbacks {:5} (collateral {:5}) | demoted {:6} | promoted {:6}",
+            "{what:<34} {:<14} host {:5.2} % of page reads | fallbacks {:5} (collateral {:5}) | demoted {:6} | promoted {:6} | served {:6}",
             format!("{rule:?}"),
             100.0 * o.host as f64 / o.reads as f64,
             o.fallbacks,
             o.collateral,
             o.demoted,
-            o.promoted
+            o.promoted,
+            o.served
         );
     }
 }
@@ -236,11 +272,33 @@ fn a_lost_signal_costs_a_bounded_number_of_fallbacks() {
     assert!(new.fallbacks <= old.fallbacks * 2, "{new:?} against {old:?}");
 }
 
-/// Prints only: how the first lease's length trades fallbacks for host reads, and what dual residency would leave.
+/// The first lease of 64 frames against the default: views that rest for a while are not let go to be taken back.
 #[test]
-fn the_length_of_a_lease_and_the_ceiling() {
-    let rules = [Rule::LeaseJoin(16), Rule::LeaseJoin(64), Rule::LeaseJoin(256), Rule::Dual];
-    let o = rules.map(|r| (r, sum(r, Signal::Runtime, 24, World::Streamed)));
+fn returning_views_fall_back_less_with_the_longer_first_lease() {
+    let o = [Rule::LeaseJoin(64), Rule::LeaseJoin(120), Rule::LeaseJoin(180), Rule::LeaseJoin(240)].map(|r| (r, sum(r, Signal::Runtime, 24, World::Returning)));
+    say("views used in turns", &o);
+    assert!(o[2].1.fallbacks < o[0].1.fallbacks && o[2].1.demoted < o[0].1.demoted);
+}
+
+/// How the first lease's length trades fallbacks for host reads (printed).
+#[test]
+fn the_length_of_a_lease() {
+    let o = [Rule::LeaseJoin(16), Rule::LeaseJoin(64), Rule::LeaseJoin(180)].map(|r| (r, sum(r, Signal::Runtime, 24, World::Streamed)));
     say("streamed views over world views", &o);
-    assert!(o[3].1.host < o[1].1.host);
+    assert!(o[2].1.fallbacks <= o[0].1.fallbacks);
+}
+
+/// `VICTORY_MIXED_HOST_VIEW` off and on: fallback demotions and pages read from the host, by how much of the memory the GPU writes.
+#[test]
+fn host_views_over_clean_tiles_cut_fallbacks_and_host_reads() {
+    for (what, kind) in [("streamed views over world views", World::Streamed), ("relapsing world views", World::Relapsing), ("views used in turns", World::Returning)] {
+        let rules = [Rule::LeaseJoin(180), Rule::HostView(100), Rule::HostView(61), Rule::HostView(0)];
+        let o = rules.map(|r| (r, sum(r, Signal::Runtime, 24, kind)));
+        say(what, &o);
+        let [(_, off), (_, none), (_, live), (_, all)] = o;
+        assert_eq!((none.host, none.fallbacks, none.served), (off.host, off.fallbacks, 0), "nothing clean: nothing changes");
+        assert_eq!(all.fallbacks, 0);
+        assert!(live.fallbacks < off.fallbacks && live.host < off.host && live.demoted < off.demoted, "{live:?} against {off:?}");
+        assert!(all.host < live.host && all.demoted < live.demoted);
+    }
 }

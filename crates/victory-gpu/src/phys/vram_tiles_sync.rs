@@ -74,11 +74,12 @@ pub(super) fn on_remapped(start: u64, len: u64) {
         runs.push((at, end, run));
         at = (end.saturating_add(GRANULE - 1) & !(GRANULE - 1)).max(at + GRANULE);
     }
-    let (dropped_ranges, reopen, written_demotes) = {
+    let (dropped_ranges, reopen, written_demotes, viewed_demotes) = {
         let mut reg = REG.lock();
         super::remap_fast::drain_pending_clear_rejected(&mut reg);
         let mark = unbind_mark();
         for (va, key) in reg.views_in(lo, hi) {
+            super::hostview::dropping(&reg, va, key);
             if let Some(e) = reg.get(key) {
                 victory_vulkan::sparse_window::enqueue_unbind_after(va, GRANULE, e.tile.slot.memory, mark);
             }
@@ -90,7 +91,7 @@ pub(super) fn on_remapped(start: u64, len: u64) {
             reg.clear_rejected_views();
         }
         let mut remapped_adds: Vec<(PageKey, u64)> = Vec::new();
-        let mut written_demotes: Vec<PageKey> = Vec::new();
+        let (mut written_demotes, mut viewed_demotes): (Vec<PageKey>, Vec<PageKey>) = (Vec::new(), Vec::new());
         for &(mut at, run_end, ref run) in &runs {
             let first_page = (run.offset + (at - run.va)) / GRANULE;
             let last_page = (run.offset + (run_end.max(at + 1) - 1 - run.va)) / GRANULE;
@@ -104,6 +105,8 @@ pub(super) fn on_remapped(start: u64, len: u64) {
                     let tile = e.tile.clone();
                     if super::written::keep_on_host(at) {
                         written_demotes.push(key);
+                    } else if super::hostview::alias_refused(&reg, key, at) {
+                        viewed_demotes.push(key);
                     } else if geom.contains_range(at, GRANULE)
                         && !in_heap(at)
                         && !reg.is_va_excluded(at)
@@ -130,17 +133,13 @@ pub(super) fn on_remapped(start: u64, len: u64) {
         // have landed on the replacement. Restore only complete physical
         // pages that weren't rearmed, never a placeholder or a new owner.
         reopen.extend(dropped.iter().copied().filter(|&va| reg.owner(va).is_none()));
-        (fast::coalesce_page_ranges(dropped), reopen, written_demotes)
+        (fast::coalesce_page_ranges(dropped), reopen, written_demotes, viewed_demotes)
     };
     super::phase::reopen_mapped(reopen);
     forget(&dropped_ranges);
     drop(remap);
-    if !written_demotes.is_empty() {
-        let d = demote_written_keys(&written_demotes);
-        if d != 0 {
-            super::written::DEMOTED.fetch_add(d, Relaxed);
-        }
-    }
+    super::hostview::alias_demotes(&viewed_demotes);
+    super::written::DEMOTED.fetch_add(demote_written_keys(&written_demotes), Relaxed);
     if fast {
         fast::bump_skip_epoch();
     }
@@ -526,6 +525,8 @@ pub(super) fn tick() {
     super::super::vram_sparse::drain();
     let Ok(cfg) = config() else { return };
     let fast = fast::fast_enabled();
+    let now = crate::frame::current();
+    let freed = fast && super::mixedq::leases(now);
     let mut punch_candidates = Vec::new();
     let (changed, expired, dead_ranges) = {
         let mut reg = REG.lock_for(super::remap_fast::Inflight::None);
@@ -562,7 +563,7 @@ pub(super) fn tick() {
                 }
             }
         }
-        let expired = fast && super::mixedq::expire(&mut reg, crate::frame::current());
+        let expired = fast && super::mixedq::expire(&mut reg, now, freed);
         if changed {
             publish_prot(&reg);
             crate::list::stamp_memo::note_import_retired();

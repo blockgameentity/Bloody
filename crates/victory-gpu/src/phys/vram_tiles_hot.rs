@@ -307,8 +307,8 @@ pub(super) fn pick(ranges: Vec<(u64, u64)>) -> (Vec<(u64, u64)>, Vec<(u64, u64)>
 }
 
 /// Demotions by cause (one slot per [`DemotePolicy`]).
-pub(super) static DEMOTED_BY: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
-const DEMOTED_NAMES: [&str; 7] = ["no_ban", "written", "mark_host", "fault", "mixed", "mixed_hold", "texture"];
+pub(super) static DEMOTED_BY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+const DEMOTED_NAMES: [&str; 8] = ["no_ban", "written", "mark_host", "fault", "mixed", "mixed_hold", "texture", "host_viewed"];
 
 /// Tiles demoted because the CPU touched them: each stopped a thread of the title in the fault service.
 pub(super) fn fault_demotions() -> u64 {
