@@ -110,9 +110,8 @@ impl Emitter<'_> {
             return [w0, zero];
         }
         let is8 = self.element_is8(b, code);
-        let w1_var = self.new_variable(b, u32_);
-        b.store(w1_var, zero);
         self.flush_and_clear_ssa(b);
+        let pred = b.at(b.current_label().expect("typed_words pred"));
         let (go, skip) = (b.reserve_label().label, b.reserve_label().label);
         let (go_at, skip_at) = (b.at(go), b.at(skip));
         b.selection_merge(skip_at, 0);
@@ -123,12 +122,12 @@ impl Emitter<'_> {
         let next = b.iadd(u32_, aligned, four);
         let w = self.load_dwords(b, base, next, 1);
         let w = b.bitcast(u32_, w);
-        b.store(w1_var, w);
         self.flush_and_clear_ssa(b);
+        let go_end = b.at(b.current_label().expect("typed_words go_end"));
         b.branch(skip_at);
         b.label(skip);
         self.block = skip;
-        let w1 = b.load(u32_, w1_var);
+        let w1 = b.phi(u32_, &[(w, go_end), (zero, pred)]);
         [w0, w1]
     }
 
@@ -186,15 +185,16 @@ impl Emitter<'_> {
         self.view_bound = None;
     }
 
-    /// The generic converting body of `typed_ld`: each named channel's decode with its index folded
-    /// ([`Emitter::typed_decode_at`]).
+    /// The generic converting body of `typed_ld`: all `n` channels decoded with shared class/kind
+    /// predicates, bitfield extracts, and packed f16/R11G11B10 float unpacks
+    /// ([`Emitter::typed_decode_channels`]).
     pub(super) fn typed_ld_generic(&mut self, b: &mut Builder, p: Parts, w: [Id; 2], n: usize, d16: bool) -> Id {
         if super::typed_format_branch::enabled() {
             return self.typed_ld_channels(b, p, w, n, d16);
         }
         let (u32_, u32_4) = (self.types.u32_, self.types.u32_4);
         let zero = b.constant_u32(0);
-        let vals: Vec<Id> = (0..n).map(|k| self.typed_decode_at(b, p, w, k)).collect();
+        let vals = self.typed_decode_channels(b, p, w, n);
         let mut out = vec![zero; 4];
         if !d16 {
             out[..n].copy_from_slice(&vals);

@@ -116,19 +116,31 @@ impl Emitter<'_> {
                     is_small,
                     u32_4,
                     |s, b| {
-                        let m11 = b.constant_u32(0x7FF);
+                        let f32_ = s.types.f32_;
+                        let (m11, sh4) = (b.constant_u32(0x7FF), b.constant_u32(4));
                         let r0 = b.bitwise_and(u32_, w[0], m11);
-                        let mut vals = vec![s.uf_decode_c(b, r0, 6)];
+                        let r0_h = b.shift_left(u32_, r0, sh4);
+                        let mut vals = Vec::with_capacity(n);
                         if n >= 2 {
-                            let sh11 = b.constant_u32(11);
-                            let sh = b.shift_right_logical(u32_, w[0], sh11);
-                            let raw1 = b.bitwise_and(u32_, sh, m11);
-                            vals.push(s.uf_decode_c(b, raw1, 6));
+                            let (sh11, sh20) = (b.constant_u32(11), b.constant_u32(20));
+                            let s1 = b.shift_right_logical(u32_, w[0], sh11);
+                            let raw1 = b.bitwise_and(u32_, s1, m11);
+                            let r1_h = b.shift_left(u32_, raw1, sh20);
+                            let rg = b.bitwise_or(u32_, r0_h, r1_h);
+                            let p0 = s.glsl(b, s.types.f32_2, Glsl::UnpackHalf2x16, &[rg]);
+                            let f0 = b.composite_extract(f32_, p0, 0);
+                            let f1 = b.composite_extract(f32_, p0, 1);
+                            vals.push(b.bitcast(u32_, f0));
+                            vals.push(b.bitcast(u32_, f1));
+                        } else {
+                            let p0 = s.glsl(b, s.types.f32_2, Glsl::UnpackHalf2x16, &[r0_h]);
+                            let f0 = b.composite_extract(f32_, p0, 0);
+                            vals.push(b.bitcast(u32_, f0));
                         }
                         if n >= 3 {
                             let (sh22, m10) = (b.constant_u32(22), b.constant_u32(0x3FF));
-                            let sh = b.shift_right_logical(u32_, w[0], sh22);
-                            let raw2 = b.bitwise_and(u32_, sh, m10);
+                            let s2 = b.shift_right_logical(u32_, w[0], sh22);
+                            let raw2 = b.bitwise_and(u32_, s2, m10);
                             vals.push(s.uf_decode_c(b, raw2, 5));
                         }
                         if n >= 4 {

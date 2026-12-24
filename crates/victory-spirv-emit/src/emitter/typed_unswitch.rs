@@ -16,7 +16,7 @@
 //!
 //! Needs a loop with one outside predecessor that ends in `OpBranch`, whose only exit is its merge block, whose values are
 //! used only inside it, and typed branches that are closed regions. A loop of more than `VICTORY_TYPED_UNSWITCH_MAX`
-//! instructions (default 16000), with fewer than `VICTORY_TYPED_UNSWITCH_MIN` (8) typed branches, or reading more than `VICTORY_TYPED_UNSWITCH_CODES` distinct codes (default 96) stays.
+//! instructions (default 16000), with fewer than `VICTORY_TYPED_UNSWITCH_MIN` (8) typed branches, with more than 200 duplicated non-typed instructions per typed branch, or reading more than `VICTORY_TYPED_UNSWITCH_CODES` distinct codes (default 96) stays.
 //! Loops inside an unswitched one are not unswitched again. The codes are descriptor words, uniform in practice; a
 //! per-lane split of the two versions would still compute each lane's own answer.
 
@@ -182,9 +182,10 @@ fn round(words: &[u32], formats: &[u32], extracts: &[(u32, u32)], done: &mut Has
     // Every id defined in `[a, b)` is used only there.
     let closed = |a: usize, b: usize| (a..b).all(|i| defined_at(i).is_none_or(|k| used.get(&ops(i)[k]).is_none_or(|&(lo, hi)| lo >= a && hi < b)));
 
+    const MAX_INSNS_PER_SITE: usize = 200;
     let max_size = env_num("VICTORY_TYPED_UNSWITCH_MAX", 16000);
     let max_codes = env_num("VICTORY_TYPED_UNSWITCH_CODES", 96);
-    let min_sites = env_num("VICTORY_TYPED_UNSWITCH_MIN", 1).max(1);
+    let min_sites = env_num("VICTORY_TYPED_UNSWITCH_MIN", 8).max(1);
     // Loops, largest first: (header label index, merge label index).
     let mut loops: Vec<(usize, usize)> = Vec::new();
     for i in fs..fe {
@@ -269,8 +270,17 @@ fn round(words: &[u32], formats: &[u32], extracts: &[(u32, u32)], done: &mut Has
         let mut codes: Vec<FormatVal> = sites.iter().map(|s| s.code).collect();
         codes.sort_unstable();
         codes.dedup();
-        tr(&format!("{} sites, {} codes", sites.len(), codes.len()));
-        if sites.len() < min_sites || codes.len() > max_codes {
+        let (mut typed_len, mut prev_end) = (0usize, 0usize);
+        for s in &sites {
+            let start = s.t.max(prev_end);
+            if s.p > start {
+                typed_len += s.p - start;
+                prev_end = s.p;
+            }
+        }
+        let plain_len = (mi - h).saturating_sub(typed_len);
+        tr(&format!("{} sites, {} codes, {} plain ({}/site)", sites.len(), codes.len(), plain_len, plain_len.checked_div(sites.len()).unwrap_or(0)));
+        if sites.len() < min_sites || codes.len() > max_codes || plain_len > sites.len().saturating_mul(MAX_INSNS_PER_SITE) {
             continue;
         }
         for &(h2, m2) in &loops {

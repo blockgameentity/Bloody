@@ -87,30 +87,15 @@ impl Emitter<'_> {
 
 
     /// An unsigned 11- or 10-bit float (`mbits` mantissa bits, 5 exponent bits) as f32 bits (constant `mbits`).
+    /// Zero-padded to f16 (`raw << (10 - mbits)`): identical sign (0), exponent bias (15), subnormals, and `+Inf`;
+    /// NaN payloads are quieted by the f16 unpack.
     pub(super) fn uf_decode_c(&mut self, b: &mut Builder, raw: Id, mbits: u32) -> Id {
-        let (u32_, f32_, bool_) = (self.types.u32_, self.types.f32_, self.types.bool_);
-        let mb = b.constant_u32(mbits);
-        let e_raw = b.shift_right_logical(u32_, raw, mb);
-        let m_mask = b.constant_u32((1 << mbits) - 1);
-        let m = b.bitwise_and(u32_, raw, m_mask);
-        let m_up = b.constant_u32(23 - mbits);
-        let mant = b.shift_left(u32_, m, m_up);
-        let bias = b.constant_u32(112);
-        let e_f = b.iadd(u32_, e_raw, bias);
-        let c23 = b.constant_u32(23);
-        let e_bits = b.shift_left(u32_, e_f, c23);
-        let normal = b.bitwise_or(u32_, e_bits, mant);
-        let inf = b.constant_u32(0x7F80_0000);
-        let special = b.bitwise_or(u32_, inf, mant);
-        let denorm_scale = b.constant_f32(f32::from_bits((113 - mbits) << 23));
-        let mf = b.convert_u_to_f(f32_, m);
-        let dn = b.fmul(f32_, mf, denorm_scale);
-        let dn = b.bitcast(u32_, dn);
-        let (zero, thirty_one) = (b.constant_u32(0), b.constant_u32(31));
-        let e_zero = b.iequal(bool_, e_raw, zero);
-        let e_max = b.iequal(bool_, e_raw, thirty_one);
-        let r = b.select(u32_, e_zero, dn, normal);
-        b.select(u32_, e_max, special, r)
+        let (u32_, f32_) = (self.types.u32_, self.types.f32_);
+        let sh = b.constant_u32(10 - mbits);
+        let half = b.shift_left(u32_, raw, sh);
+        let pair = self.glsl(b, self.types.f32_2, super::trans::Glsl::UnpackHalf2x16, &[half]);
+        let f = b.composite_extract(f32_, pair, 0);
+        b.bitcast(u32_, f)
     }
 
 

@@ -214,3 +214,61 @@ fn the_dispatch_executes_fewer_instructions_per_access() {
     }
     assert!(sum_new < sum_old, "executed {sum_new} instructions vs {sum_old}");
 }
+
+/// Count GLSL.std.450 `UnpackHalf2x16` (extinst opcode 58) and `OpVariable` instructions inside the named function.
+fn fn_op_counts(spirv: &[u8], name: &str) -> (usize, usize, usize, usize) {
+    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let mut i = 5;
+    let mut target_id = None;
+    let mut in_fn = false;
+    let (mut unpack_half, mut vars, mut sextract, mut uextract) = (0, 0, 0, 0);
+    while i < words.len() {
+        let len = (words[i] >> 16) as usize;
+        let op = words[i] & 0xffff;
+        if len == 0 {
+            break;
+        }
+        let ops = &words[i + 1..i + len];
+        if op == Op::Name as u32 && ops.len() >= 2 {
+            let bytes: Vec<u8> = ops[1..].iter().flat_map(|w| w.to_le_bytes()).collect();
+            if bytes.starts_with(format!("{name}\0").as_bytes()) {
+                target_id = Some(ops[0]);
+            }
+        } else if op == Op::Function as u32 && ops.len() >= 2 {
+            in_fn = Some(ops[1]) == target_id;
+        } else if op == Op::FunctionEnd as u32 {
+            in_fn = false;
+        } else if in_fn {
+            if op == Op::ExtInst as u32 && ops.len() >= 4 && ops[3] == 58 {
+                unpack_half += 1;
+            } else if op == Op::Variable as u32 {
+                vars += 1;
+            } else if op == Op::BitFieldSExtract as u32 {
+                sextract += 1;
+            } else if op == Op::BitFieldUExtract as u32 {
+                uextract += 1;
+            }
+        }
+        i += len;
+    }
+    (unpack_half, vars, sextract, uextract)
+}
+
+#[test]
+fn outlined_typed_ld_uses_bitfield_extracts_packed_unpack_half_and_phi_w1() {
+    let (op, _, _) = ops(false)[3]; // load xyzw
+    let generic = module([MARK; 4], op, 0, false, false, true);
+    assert_eq!(validate(&generic), None);
+    let (unpack_half, vars, sextract, uextract) = fn_op_counts(&generic, "typed_ld");
+    assert_eq!(vars, 0, "typed_words should use OpPhi, not OpVariable for w1");
+    assert!(sextract > 0 && uextract > 0, "expected bitfield extracts: s={sextract} u={uextract}");
+    assert!(unpack_half <= 2, "expected <= 2 UnpackHalf2x16 in typed_ld_generic, got {unpack_half}");
+
+    let branched = module([MARK; 4], op, 0, true, false, true);
+    assert_eq!(validate(&branched), None);
+    let (b_unpack_half, b_vars, _, _) = fn_op_counts(&branched, "typed_ld");
+    assert_eq!(b_vars, 0, "branched typed_words should use OpPhi, not OpVariable for w1");
+    // R11G11B10 packs RG (1) + B (1) and f16 packs xy (1) + zw (1).
+    assert!(b_unpack_half <= 4, "expected <= 4 UnpackHalf2x16 in branched typed_ld, got {b_unpack_half}");
+}
+

@@ -103,12 +103,12 @@ impl Emitter<'_> {
     }
 
     pub(super) fn sext(&mut self, b: &mut Builder, raw: Id, bits: Id) -> Id {
-        let (u32_, i32_) = (self.types.u32_, self.types.i32_);
-        let thirty_two = b.constant_u32(32);
-        let sh = b.isub(u32_, thirty_two, bits);
-        let left = b.shift_left(u32_, raw, sh);
-        let left = b.bitcast(i32_, left);
-        b.shift_right_arithmetic(i32_, left, sh)
+        let i32_ = self.types.i32_;
+        let zero = b.constant_u32(0);
+        let raw_i = b.bitcast(i32_, raw);
+        let id = b.id();
+        b.module().op(victory_spirv::ops::Op::BitFieldSExtract, Some(i32_), Some(id), &[raw_i.0, zero.0, bits.0]);
+        id
     }
 
     /// Channel `k` of the element (`w0`, `w1` already shifted to the element), as register bits.
@@ -169,85 +169,151 @@ impl Emitter<'_> {
         b.select(u32_, present, v, missing)
     }
 
-    /// [`Self::typed_decode`] with the channel known at emit time: the same value for every class, kind and
-    /// count, without the per-channel tables a run-time index needs. Offsets, masks and shift counts that do
-    /// not depend on the class are constants, x is always present, and only one `R11G11B10` mantissa width
-    /// is emitted.
-    pub(super) fn typed_decode_at(&mut self, b: &mut Builder, p: Parts, w: [Id; 2], k: usize) -> Id {
-        let (u32_, f32_, bool_) = (self.types.u32_, self.types.f32_, self.types.bool_);
-        let field = |c: usize| FIELDS[c][k];
-        let off = [0, 1, 2, 3].map(|c| field(c).0);
-        let bits = [0, 1, 2, 3].map(|c| field(c).1);
-        // Only the 16-bit class has channels (z, w) in the element's second dword.
-        let src = if k >= 2 {
-            let one = b.constant_u32(1);
-            let is16 = b.iequal(bool_, p.cls, one);
-            b.select(u32_, is16, w[1], w[0])
-        } else {
-            w[0]
+    /// Decodes channels `0..n` of the element (`w[0]`, `w[1]` already shifted to the element) as register bits.
+    /// Shares the class/kind predicates and channel-0/1 field descriptors across channels, extracts raw and
+    /// sign-extended fields via `OpBitField{U,S}Extract`, and decodes both f16 (`cls == 1`) and `R11G11B10`
+    /// (`cls == 3`, zero-padded to positive f16) with one `UnpackHalf2x16` per pair of channels.
+    pub(super) fn typed_decode_channels(&mut self, b: &mut Builder, p: Parts, w: [Id; 2], n: usize) -> Vec<Id> {
+        let (u32_, i32_, f32_, bool_) = (self.types.u32_, self.types.i32_, self.types.f32_, self.types.bool_);
+        let (zero, one, two, three) = (b.constant_u32(0), b.constant_u32(1), b.constant_u32(2), b.constant_u32(3));
+        // Compute class and kind predicates once for all `n` channels.
+        let c0 = b.iequal(bool_, p.cls, zero);
+        let c1 = b.iequal(bool_, p.cls, one);
+        let c2 = b.iequal(bool_, p.cls, two);
+        let is_small = b.iequal(bool_, p.cls, three);
+        let is_sint = self.is_kind(b, p.kind, SINT);
+        let is_uint = self.is_kind(b, p.kind, UINT);
+        let is_snorm = self.is_kind(b, p.kind, SNORM);
+        let is_unorm = self.is_kind(b, p.kind, UNORM);
+        let is_unsigned = b.logical_or(bool_, is_unorm, is_uint);
+        let is_norm = b.logical_or(bool_, is_unorm, is_snorm);
+        let is_int = b.logical_or(bool_, is_uint, is_sint);
+        let bfe = |b: &mut Builder, op: victory_spirv::ops::Op, ty: Id, base: Id, off: Id, bits: Id| {
+            let id = b.id();
+            b.module().op(op, Some(ty), Some(id), &[base.0, off.0, bits.0]);
+            id
         };
-        let shifted = if off == [0; 4] {
-            src
-        } else {
-            let off = self.by_class_folded(b, p.cls, off);
-            b.shift_right_logical(u32_, src, off)
+        let sel_u4 = |b: &mut Builder, vals: [u32; 4]| {
+            let [a, d, e, f] = vals.map(|v| b.constant_u32(v));
+            let r = b.select(u32_, c2, e, f);
+            let r = b.select(u32_, c1, d, r);
+            b.select(u32_, c0, a, r)
         };
-        let bits = self.by_class_folded(b, p.cls, bits);
-        let mask = self.mask_of(b, bits);
-        let raw = b.bitwise_and(u32_, shifted, mask);
-        let rf = b.convert_u_to_f(f32_, raw);
-        let mf = b.convert_u_to_f(f32_, mask);
-        let unorm = b.fdiv(f32_, rf, mf);
-        let unorm = b.bitcast(u32_, unorm);
-        let signed = self.sext(b, raw, bits);
-        let sf = b.convert_s_to_f(f32_, signed);
-        let one = b.constant_u32(1);
-        let half_mask = b.shift_right_logical(u32_, mask, one);
-        let hm = b.convert_u_to_f(f32_, half_mask);
-        let scaled = b.fdiv(f32_, sf, hm);
+        let sel_u3 = |b: &mut Builder, vals: [u32; 3]| {
+            let [a, d, e] = vals.map(|v| b.constant_u32(v));
+            let r = b.select(u32_, c1, d, e);
+            b.select(u32_, c0, a, r)
+        };
+        let sel_f4 = |b: &mut Builder, vals: [f32; 4]| {
+            let [a, d, e, f] = vals.map(|v| b.constant_f32(v));
+            let r = b.select(f32_, c2, e, f);
+            let r = b.select(f32_, c1, d, r);
+            b.select(f32_, c0, a, r)
+        };
+        let sel_f3 = |b: &mut Builder, vals: [f32; 3]| {
+            let [a, d, e] = vals.map(|v| b.constant_f32(v));
+            let r = b.select(f32_, c1, d, e);
+            b.select(f32_, c0, a, r)
+        };
+        // Channel 0 and channel 1 always share their bit width and norm divisor.
+        let bits0 = sel_u4(b, [8, 16, 10, 11]);
+        let mf0 = sel_f4(b, [255.0, 65535.0, 1023.0, 2047.0]);
+        let hm0 = sel_f4(b, [127.0, 32767.0, 511.0, 1023.0]);
+        let den0 = b.select(f32_, is_unorm, mf0, hm0);
+        let w0_i = b.bitcast(i32_, w[0]);
+        let mut raws = Vec::with_capacity(n);
+        let mut signeds = Vec::with_capacity(n);
+        let mut dens = Vec::with_capacity(n);
+        raws.push(bfe(b, victory_spirv::ops::Op::BitFieldUExtract, u32_, w[0], zero, bits0));
+        signeds.push(bfe(b, victory_spirv::ops::Op::BitFieldSExtract, i32_, w0_i, zero, bits0));
+        dens.push(den0);
+        if n >= 2 {
+            raws.push(bfe(b, victory_spirv::ops::Op::BitFieldUExtract, u32_, w[0], bits0, bits0));
+            signeds.push(bfe(b, victory_spirv::ops::Op::BitFieldSExtract, i32_, w0_i, bits0, bits0));
+            dens.push(den0);
+        }
+        if n >= 3 {
+            // Only the 16-bit class stores channels 2 and 3 in the element's second dword.
+            let src23 = b.select(u32_, c1, w[1], w[0]);
+            let src23_i = b.bitcast(i32_, src23);
+            let off2 = sel_u4(b, [16, 0, 20, 22]);
+            let bits2 = sel_u3(b, [8, 16, 10]);
+            raws.push(bfe(b, victory_spirv::ops::Op::BitFieldUExtract, u32_, src23, off2, bits2));
+            signeds.push(bfe(b, victory_spirv::ops::Op::BitFieldSExtract, i32_, src23_i, off2, bits2));
+            let mf2 = sel_f3(b, [255.0, 65535.0, 1023.0]);
+            let hm2 = sel_f3(b, [127.0, 32767.0, 511.0]);
+            dens.push(b.select(f32_, is_unorm, mf2, hm2));
+            if n >= 4 {
+                // `R11G11B10` (class 3) has only 3 channels, so channel 3 is always masked off by `present`.
+                let off3 = sel_u3(b, [24, 16, 30]);
+                let bits3 = sel_u3(b, [8, 16, 2]);
+                raws.push(bfe(b, victory_spirv::ops::Op::BitFieldUExtract, u32_, src23, off3, bits3));
+                signeds.push(bfe(b, victory_spirv::ops::Op::BitFieldSExtract, i32_, src23_i, off3, bits3));
+                let mf3 = sel_f3(b, [255.0, 65535.0, 3.0]);
+                let hm3 = sel_f3(b, [127.0, 32767.0, 1.0]);
+                dens.push(b.select(f32_, is_unorm, mf3, hm3));
+            }
+        }
+        // Pack R11G11B10 fields into positive f16 pairs so f16 and R11G11B10 share 1-2 `UnpackHalf2x16` ops.
+        let mut floats = Vec::with_capacity(n);
+        let sh4 = b.constant_u32(4);
+        let r0_h = b.shift_left(u32_, raws[0], sh4);
+        let p0_small = if n >= 2 {
+            let sh20 = b.constant_u32(20);
+            let r1_h = b.shift_left(u32_, raws[1], sh20);
+            b.bitwise_or(u32_, r0_h, r1_h)
+        } else {
+            r0_h
+        };
+        let p0_in = b.select(u32_, is_small, p0_small, w[0]);
+        let p0 = self.glsl(b, self.types.f32_2, Glsl::UnpackHalf2x16, &[p0_in]);
+        let f0 = b.composite_extract(f32_, p0, 0);
+        floats.push(b.bitcast(u32_, f0));
+        if n >= 2 {
+            let f1 = b.composite_extract(f32_, p0, 1);
+            floats.push(b.bitcast(u32_, f1));
+        }
+        if n >= 3 {
+            let sh5 = b.constant_u32(5);
+            let b_h = b.shift_left(u32_, raws[2], sh5);
+            let p1_in = b.select(u32_, is_small, b_h, w[1]);
+            let p1 = self.glsl(b, self.types.f32_2, Glsl::UnpackHalf2x16, &[p1_in]);
+            let f2 = b.composite_extract(f32_, p1, 0);
+            floats.push(b.bitcast(u32_, f2));
+            if n >= 4 {
+                let f3 = b.composite_extract(f32_, p1, 1);
+                floats.push(b.bitcast(u32_, f3));
+            }
+        }
+        // `raw` is at most 16 bits, so `ConvertSToF(bitcast<i32>(raw))` equals `ConvertUToF(raw)` bit-for-bit,
+        // and UNORM values are always >= 0 so clamping below -1.0 is a no-op for UNORM.
         let minus_one = b.constant_f32(-1.0);
-        let below = b.ford_less_than(bool_, scaled, minus_one);
-        let snorm = b.select(f32_, below, minus_one, scaled);
-        let snorm = b.bitcast(u32_, snorm);
-        let sint = b.bitcast(u32_, signed);
-        let pair = self.glsl(b, self.types.f32_2, Glsl::UnpackHalf2x16, &[raw]);
-        let half = b.composite_extract(f32_, pair, 0);
-        let half = b.bitcast(u32_, half);
-        // `R11G11B10` has no w: its mask is 0, so `raw` is 0 and both float decodes give +0.0.
-        let mut v = if k == 3 {
-            half
-        } else {
-            let small = self.uf_decode_c(b, raw, if k == 2 { 5 } else { 6 });
-            let three = b.constant_u32(3);
-            let is_small = b.iequal(bool_, p.cls, three);
-            b.select(u32_, is_small, small, half)
-        };
-        let is = [SINT, UINT, SNORM, UNORM].map(|kind| self.is_kind(b, p.kind, kind));
-        for (is, val) in is.into_iter().zip([sint, raw, snorm, unorm]) {
-            v = b.select(u32_, is, val, v);
+        let mut out = Vec::with_capacity(n);
+        for k in 0..n {
+            let raw_i = b.bitcast(i32_, raws[k]);
+            let sel_i = b.select(i32_, is_unsigned, raw_i, signeds[k]);
+            let num_f = b.convert_s_to_f(f32_, sel_i);
+            let scaled = b.fdiv(f32_, num_f, dens[k]);
+            let below = b.ford_less_than(bool_, scaled, minus_one);
+            let norm_f = b.select(f32_, below, minus_one, scaled);
+            let norm = b.bitcast(u32_, norm_f);
+            let int_u = b.bitcast(u32_, sel_i);
+            let int_or_f = b.select(u32_, is_int, int_u, floats[k]);
+            let mut v = b.select(u32_, is_norm, norm, int_or_f);
+            if k > 0 {
+                let kc = b.constant_u32(k as u32);
+                let present = b.ult(bool_, kc, p.cnt);
+                let missing = if k == 3 {
+                    let (i1, f1) = (b.constant_u32(1), b.constant_u32(0x3F80_0000));
+                    b.select(u32_, is_int, i1, f1)
+                } else {
+                    zero
+                };
+                v = b.select(u32_, present, v, missing);
+            }
+            out.push(v);
         }
-        // Every format has an x channel.
-        if k == 0 {
-            return v;
-        }
-        let kc = b.constant_u32(k as u32);
-        let present = b.ult(bool_, kc, p.cnt);
-        let missing = if k == 3 {
-            let is_int = b.logical_or(bool_, is[0], is[1]);
-            let (i1, f1) = (b.constant_u32(1), b.constant_u32(0x3F80_0000));
-            b.select(u32_, is_int, i1, f1)
-        } else {
-            b.constant_u32(0)
-        };
-        b.select(u32_, present, v, missing)
-    }
-
-    /// [`Self::by_class`], or the constant itself when every class has the same value.
-    fn by_class_folded(&mut self, b: &mut Builder, cls: Id, vals: [u32; 4]) -> Id {
-        if vals == [vals[0]; 4] {
-            return b.constant_u32(vals[0]);
-        }
-        self.by_class(b, cls, vals)
+        out
     }
 
     /// Mantissa bits of the 11/10-bit float of channel `k`: 5 for z (10-bit), else 6.
@@ -259,36 +325,16 @@ impl Emitter<'_> {
     }
 
     /// An unsigned 11- or 10-bit float (`mbits` mantissa bits, 5 exponent bits) as f32 bits.
+    /// Zero-padded to f16 (`raw << (10 - mbits)`): identical sign (0), exponent bias (15), subnormals, and `+Inf`;
+    /// NaN payloads are quieted by the f16 unpack, matching `uf_decode_c` and `typed_decode_channels`.
     fn uf_decode(&mut self, b: &mut Builder, raw: Id, mbits: Id) -> Id {
-        let (u32_, f32_, bool_) = (self.types.u32_, self.types.f32_, self.types.bool_);
-        let c = |b: &mut Builder, v: u32| b.constant_u32(v);
-        let one = c(b, 1);
-        let e_raw = b.shift_right_logical(u32_, raw, mbits);
-        let m_top = b.shift_left(u32_, one, mbits);
-        let m_mask = b.isub(u32_, m_top, one);
-        let m = b.bitwise_and(u32_, raw, m_mask);
-        let c23 = c(b, 23);
-        let m_up = b.isub(u32_, c23, mbits);
-        let mant = b.shift_left(u32_, m, m_up);
-        let bias = c(b, 112);
-        let e_f = b.iadd(u32_, e_raw, bias);
-        let e_sh23 = c(b, 23);
-        let e_bits = b.shift_left(u32_, e_f, e_sh23);
-        let normal = b.bitwise_or(u32_, e_bits, mant);
-        let inf = c(b, 0x7F80_0000);
-        let special = b.bitwise_or(u32_, inf, mant);
-        let c141 = c(b, 127 - 14);
-        let sc_e = b.isub(u32_, c141, mbits);
-        let sc_e = b.shift_left(u32_, sc_e, c23);
-        let denorm_scale = b.bitcast(f32_, sc_e);
-        let mf = b.convert_u_to_f(f32_, m);
-        let dn = b.fmul(f32_, mf, denorm_scale);
-        let dn = b.bitcast(u32_, dn);
-        let (zero, thirty_one) = (c(b, 0), c(b, 31));
-        let e_zero = b.iequal(bool_, e_raw, zero);
-        let e_max = b.iequal(bool_, e_raw, thirty_one);
-        let r = b.select(u32_, e_zero, dn, normal);
-        b.select(u32_, e_max, special, r)
+        let (u32_, f32_) = (self.types.u32_, self.types.f32_);
+        let ten = b.constant_u32(10);
+        let sh = b.isub(u32_, ten, mbits);
+        let half = b.shift_left(u32_, raw, sh);
+        let pair = self.glsl(b, self.types.f32_2, Glsl::UnpackHalf2x16, &[half]);
+        let f = b.composite_extract(f32_, pair, 0);
+        b.bitcast(u32_, f)
     }
 
     /// Channel `k`'s field for a store: `(value in place already masked to its bits)`. `f` is the
