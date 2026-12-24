@@ -250,3 +250,39 @@ fn through_null_false_keeps_null_dispatch_as_barrier_part() {
     assert!(steps.iter().any(|s| matches!(s, Step::Work(_))), "expected loose clear flushed: {steps:?}");
 }
 
+
+/// A list of the usual size is planned without the heap; a spike of over a thousand barriers in one
+/// (w245: 1,072 in a submit) spills and is planned the same way, chain by chain.
+#[test]
+fn a_plan_stays_off_the_heap_and_a_spike_is_planned_the_same() {
+    use super::later::Later;
+    use crate::stream::Command;
+    let chain = |dispatches: usize| {
+        let mut t = title();
+        for _ in 0..dispatches {
+            t.dispatch(&[0], &[0], false, None);
+            uav(&mut t);
+        }
+        t.begin(ATTACHMENT);
+        t.draw(ATTACHMENT, &[0], &[], None, false);
+        let later = Later::plan(&t.commands, &mut Default::default(), |_, _| true, |_| false).unwrap();
+        let cols: Vec<Vec<u16>> = (0..t.commands.len())
+            .filter(|&i| matches!(t.commands[i], Command::Barrier(_)))
+            .map(|i| later.of(i).to_vec())
+            .collect();
+        // The happens-before check is quadratic: the short chain is enough for it.
+        if dispatches <= 8 {
+            let live = record(&t.commands, Rules { later: true, ..ON }, usize::MAX);
+            assert_eq!(broken(&t.commands, &t.accesses, &t.records, &live), Vec::<String>::new());
+        }
+        (later.on_heap(), cols)
+    };
+    let (heap, few) = chain(8);
+    assert!(!heap);
+    let (heap, many) = chain(1072);
+    assert!(heap);
+    // Every barrier but the last leaves the same columns to the one behind it.
+    assert_eq!((few.len(), many.len()), (8, 1072));
+    assert!(few[0][0] != 0 && few.last().unwrap()[0] == 0);
+    assert!(many[..1071].iter().all(|c| *c == few[0]) && many[1071] == few[7]);
+}

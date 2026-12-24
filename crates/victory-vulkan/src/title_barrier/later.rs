@@ -23,6 +23,8 @@
 
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
+use smallvec::SmallVec;
+
 use super::columns::*;
 use super::narrow::init_flag;
 use crate::command::Barrier;
@@ -127,11 +129,14 @@ enum Event {
 }
 
 /// By barrier command, for each entry the columns a later barrier orders.
+///
+/// A plan is made for every list recorded: it and what it is made from stay on the stack for a list
+/// of the usual size (some 8 barriers a submission).
 #[derive(Default)]
 pub(crate) struct Later {
     /// `(command, its first entry in `cols`)`, by command.
-    at: Vec<(u32, u32)>,
-    cols: Vec<u16>,
+    at: SmallVec<[(u32, u32); 16]>,
+    cols: SmallVec<[u16; 32]>,
 }
 
 impl Later {
@@ -160,7 +165,8 @@ impl Later {
         starts_batch: impl Fn(usize) -> bool,
         through_null: bool,
     ) -> Option<Later> {
-        let (mut events, mut deps) = (Vec::with_capacity(commands.len() / 4), Vec::new());
+        let mut events: SmallVec<[Event; 64]> = SmallVec::new();
+        let mut deps: SmallVec<[Option<Dep>; 24]> = SmallVec::new();
         let mut null = Null::default();
         for (i, command) in commands.iter().enumerate() {
             let is_barrier = matches!(command, Command::Barrier(_));
@@ -221,7 +227,7 @@ impl Later {
 }
 
 fn back(events: &[Event], deps: &[Option<Dep>]) -> Later {
-    let mut out = Later { at: Vec::with_capacity(events.len()), cols: vec![0; deps.len()] };
+    let mut out = Later { at: SmallVec::new(), cols: SmallVec::from_elem(0, deps.len()) };
     let (mut covers, mut live) = ([Cover::default(); COLS], 0u16);
     // The entries of an event's barrier command end where the next one's begin.
     let (mut at, mut end) = (events.len(), deps.len());
@@ -279,6 +285,14 @@ fn back(events: &[Event], deps: &[Option<Dep>]) -> Later {
     }
     out.at.reverse();
     out
+}
+
+#[cfg(test)]
+impl Later {
+    /// Whether the plan itself took memory from the heap.
+    pub(super) fn on_heap(&self) -> bool {
+        self.at.spilled() || self.cols.spilled()
+    }
 }
 
 /// The columns of a set, by number.

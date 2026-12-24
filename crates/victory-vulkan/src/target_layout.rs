@@ -14,12 +14,18 @@
 //! lists of one queue.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use ash::vk;
 use ash::vk::Handle;
 use parking_lot::Mutex;
+
+#[path = "target_layout_hash.rs"]
+mod hash;
+pub(crate) use hash::HandleMap;
+#[path = "target_layout_wide.rs"]
+mod wide;
+pub use wide::{barrier_extent, widen_barriers};
 
 static LAYOUTS: LazyLock<Mutex<GlobalState>> = LazyLock::new(|| Mutex::new(GlobalState::default()));
 
@@ -152,7 +158,7 @@ impl TargetState {
 
 #[derive(Clone, Debug, Default)]
 struct GlobalState {
-    entries: HashMap<u64, TargetState>,
+    entries: HandleMap<TargetState>,
     compute_epoch: u64,
     graphics_epoch: u64,
 }
@@ -160,7 +166,7 @@ struct GlobalState {
 /// Per-stream image layout and writer table keyed by raw `VkImage` handle.
 #[derive(Clone, Debug, Default)]
 pub struct LayoutMap {
-    pub(crate) entries: HashMap<u64, TargetState>,
+    pub(crate) entries: HandleMap<TargetState>,
     pub(crate) compute_epoch: u64,
     pub(crate) graphics_epoch: u64,
 }
@@ -294,8 +300,8 @@ pub fn with_local_layouts<R>(initial: LayoutMap, f: impl FnOnce() -> R) -> (R, L
 /// Read-mostly overlay over global `LAYOUTS` used by the sequential pre-pass
 /// that computes per-stream entry layouts before parallel recording.
 pub struct LayoutSnapshot<'a> {
-    base: &'a HashMap<u64, TargetState>,
-    overrides: HashMap<u64, TargetState>,
+    base: &'a HandleMap<TargetState>,
+    overrides: HandleMap<TargetState>,
     compute_epoch: u64,
     graphics_epoch: u64,
 }
@@ -304,7 +310,7 @@ impl LayoutSnapshot<'_> {
     /// Creates an empty seed `LayoutMap` stamped with the current planned epochs.
     pub fn start_stream(&self) -> LayoutMap {
         LayoutMap {
-            entries: HashMap::new(),
+            entries: HandleMap::default(),
             compute_epoch: self.compute_epoch,
             graphics_epoch: self.graphics_epoch,
         }
@@ -373,7 +379,7 @@ pub fn plan_with<R>(f: impl FnOnce(&mut LayoutSnapshot<'_>) -> R) -> R {
     let guard = LAYOUTS.lock();
     let mut snapshot = LayoutSnapshot {
         base: &guard.entries,
-        overrides: HashMap::new(),
+        overrides: HandleMap::default(),
         compute_epoch: guard.compute_epoch,
         graphics_epoch: guard.graphics_epoch,
     };
@@ -398,7 +404,7 @@ pub fn commit_layouts(maps: &[LayoutMap]) {
 /// `image` is gone: a new image may get its handle, and starts undefined.
 pub fn forget(image: vk::Image) {
     LAYOUTS.lock().entries.remove(&image.as_raw());
-    WIDE.lock().remove(&image.as_raw());
+    wide::forget(image);
 }
 
 /// What a pass does with an attachment found in `layout`: keep it, or clear
@@ -575,24 +581,6 @@ pub fn record_clear_outside_area(
         }
     }
     set_writer(image, vk::ImageLayout::GENERAL, TargetWriter::TRANSFER);
-}
-
-/// Images whose barriers must cover every mip and slice, because passes draw
-/// into sub-views of them (`VICTORY_TARGET_SUBVIEWS`): `image -> (mips, layers)`.
-/// A barrier over mip 0 / slice 0 only would leave the other subresources in
-/// `UNDEFINED`, and a transition from `UNDEFINED` on re-open discards them.
-static WIDE: LazyLock<Mutex<HashMap<u64, (u32, u32)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// Makes every later barrier of `image` cover its `mips` x `layers`.
-pub fn widen_barriers(image: vk::Image, mips: u32, layers: u32) {
-    if mips > 1 || layers > 1 {
-        WIDE.lock().insert(image.as_raw(), (mips.max(1), layers.max(1)));
-    }
-}
-
-/// `(mips, layers)` a barrier of `image` covers: `(1, 1)` unless widened.
-pub fn barrier_extent(image: vk::Image) -> (u32, u32) {
-    WIDE.lock().get(&image.as_raw()).copied().unwrap_or((1, 1))
 }
 
 #[cfg(test)]

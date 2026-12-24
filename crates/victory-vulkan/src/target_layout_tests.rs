@@ -209,3 +209,19 @@ fn a_depth_target_left_in_its_attachment_layout_is_loaded() {
     let (d, s, _, _) = plan.depth.expect("depth plan");
     assert_eq!((d, s), (vk::AttachmentLoadOp::LOAD, vk::AttachmentLoadOp::LOAD));
 }
+
+/// Handles as a driver hands them out (aligned addresses, small counters) spread over both halves of
+/// the hash a table uses: the low bits pick the bucket, the top seven tag the slot.
+#[test]
+fn the_handle_hash_spreads_aligned_and_counted_handles() {
+    use std::hash::{BuildHasher, BuildHasherDefault};
+    use super::hash::HandleHasher;
+    let build = BuildHasherDefault::<HandleHasher>::default();
+    for step in [1u64, 16, 4096, 1 << 20] {
+        let hashes: Vec<u64> = (0..1024).map(|i| build.hash_one(0x7f00_0000_0000 + i * step)).collect();
+        let buckets: std::collections::HashSet<u64> = hashes.iter().map(|h| h & 1023).collect();
+        let tags: std::collections::HashSet<u64> = hashes.iter().map(|h| h >> 57).collect();
+        assert!(buckets.len() > 550, "step {step}: {} of 1024 buckets", buckets.len());
+        assert!(tags.len() > 100, "step {step}: {} of 128 tags", tags.len());
+    }
+}
