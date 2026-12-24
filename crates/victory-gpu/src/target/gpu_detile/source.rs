@@ -6,6 +6,17 @@ use std::sync::Arc;
 
 type Span<T> = (u64, u64, Option<Arc<T>>);
 
+/// Parts of `dur.gpu_detile_source.*`: the calls that left the lock-free path (`_pinned`, imports
+/// included) and each `import_at` among them (`_import`: a new range's `vkAllocateMemory`, or the
+/// wait for the thread already making it).
+static PINNED: victory_vulkan::waitstat::Stat = victory_vulkan::waitstat::Stat::dur_named("gpu_detile_source_pinned");
+static IMPORT: victory_vulkan::waitstat::Stat = victory_vulkan::waitstat::Stat::dur_named("gpu_detile_source_import");
+
+fn timed_import(va: u64) -> Option<u64> {
+    let _time = IMPORT.time();
+    crate::resource::import_at(va)
+}
+
 #[cold]
 fn init_fast_source(slot: &AtomicU8) -> bool {
     let on = !std::env::var_os("VICTORY_GPU_DETILE_FAST_SOURCE").is_some_and(|v| v == "0");
@@ -266,6 +277,7 @@ pub(super) fn resolve_gpu_source(addr: u64, reads: u64, elem_bytes: u32) -> Opti
 }
 
 fn resolve_gpu_source_pinned(addr: u64, cover_len: u64) -> Option<GpuSource> {
+    let _time = PINNED.time();
     // Batched detile runs on its own timeline (not tracked by `sparse_window::ORDER`), so reading
     // an unpinned `vram_tiles` sparse-window BDA can race with tile demotion and read zeros.
     // Demote any overlapping tiles (e.g. partial boundary pages or `inplace::remake`) first so
@@ -284,7 +296,7 @@ fn resolve_gpu_source_pinned(addr: u64, cover_len: u64) -> Option<GpuSource> {
         addr,
         cover_len,
         crate::resource::device_address_pinned_span,
-        |va| crate::resource::import_at(va).is_some(),
+        |va| timed_import(va).is_some(),
     )?;
     if available >= cover_len {
         return Some(GpuSource::Contiguous { bda, pin });
@@ -309,7 +321,7 @@ fn resolve_gpu_source_pinned(addr: u64, cover_len: u64) -> Option<GpuSource> {
             match crate::resource::device_address_pinned_span(seg_va, seg_len) {
                 Some(span) => Some(span),
                 None => {
-                    crate::resource::import_at(seg_va)?;
+                    timed_import(seg_va)?;
                     crate::resource::device_address_pinned_span(seg_va, seg_len)
                 }
             }
