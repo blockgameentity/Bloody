@@ -672,3 +672,43 @@ fn bool_select_opt_wave10_rules_and_name_hygiene() {
         }
     }
 }
+
+#[test]
+fn mask_select_words_combine_their_conditions() {
+    let mut b = Builder::new();
+    let (void, bool_, u32_, _i32, u64_, arr_u64, sb_var, main_id) = sb_header(&mut b);
+    b.entry_point(ExecutionModel::GlCompute, main_id, "main", &[]);
+    b.execution_mode(main_id, ExecutionMode::LocalSize, &[1, 1, 1]);
+    let (f, _) = b.function_with_params_at(main_id, "main", void, &[], 0);
+    let x = load_slot(&mut b, u32_, u64_, arr_u64, sb_var, 0);
+    let out_base = load_slot(&mut b, u32_, u64_, arr_u64, sb_var, 1);
+    let x = b.uconvert(u32_, x);
+    let (zero, one, three, nine) = (b.constant_u32(0), b.constant_u32(1), b.constant_u32(3), b.constant_u32(9));
+    let (p, q) = (b.ult(bool_, x, three), b.ult(bool_, nine, x));
+    let mask = |b: &mut Builder, c| b.select(u32_, c, one, zero);
+    let (a0, a1) = (mask(&mut b, p), mask(&mut b, q));
+    let and = b.bitwise_and(u32_, a0, a1);
+    let r = b.ult(bool_, x, nine);
+    let s = b.ult(bool_, three, x);
+    let (o0, o1) = (mask(&mut b, r), mask(&mut b, s));
+    let or = b.bitwise_or(u32_, o0, o1);
+    store_outputs(&mut b, u64_, u32_, out_base, &[and, or]);
+    b.return_void();
+    b.end_function(f);
+
+    let before = b.finish();
+    validate(&before);
+    let after = bool_select_opt::run(&before).expect("mask selects should combine");
+    let after = super::guard_coalesce::pure_dce(&after).unwrap_or(after);
+    validate(&after);
+    assert_eq!(count_op(&after, Op::BitwiseAnd) + count_op(&after, Op::BitwiseOr), 0);
+    for x in [0u32, 2, 3, 9, 10, u32::MAX] {
+        let run = |m: &[u8]| {
+            let mut h = BufHooks::new(vec![u64::from(x), 0x2000_0000]);
+            h.mapped.push((0x2000_0000, 0x2000_0008));
+            sim::run_hooked(m, &[], &mut h);
+            h.read_words(0x2000_0000, 2)
+        };
+        assert_eq!(run(&after), run(&before), "x={x}");
+    }
+}

@@ -61,3 +61,44 @@ fn clamp_bit_maps_nan_to_zero_on_min_max() {
     assert_eq!(clamped(0x110, NAN, NAN), 0);
     assert_eq!(clamped(0x10f, NAN, NAN), 0);
 }
+
+/// `med3(x, k1, k2)` with two constant bounds is emitted as `min(max(x, lo), hi)`: every
+/// position of `x`, both orders of the bounds, `neg`/`abs` on them, NaN, zeros, infinities and denormals.
+#[test]
+fn med3_with_constant_bounds() {
+    // Inline constants: +0, 0.5, 1.0, -1.0, and the integer 1 (a denormal as a float).
+    const BOUNDS: [(u32, u32); 5] = [(128, 0), (240, 0x3f00_0000), (242, 0x3f80_0000), (243, 0xbf80_0000), (129, 1)];
+    const X: [u32; 11] =
+        [NAN, 0x3f80_0000, 0x3e80_0000, 0x40a0_0000, 0xc000_0000, 0, 0x8000_0000, 0x7f80_0000, 0xff80_0000, 1, 0x8000_0001];
+    let mut bad = Vec::new();
+    for &(k1, w1) in &BOUNDS {
+        for &(k2, w2) in &BOUNDS {
+            for at in 0..3 {
+                for (neg, abs) in [(0u32, 0u32), (1, 0), (0, 1)] {
+                    let slots = [(V0, k1, k2), (k1, V0, k2), (k1, k2, V0)];
+                    let src = [slots[at].0, slots[at].1, slots[at].2];
+                    // Modifiers on the first bound only.
+                    let first = if at == 0 { 1 } else { 0 };
+                    let mods = Mods { neg: neg << first, abs: abs << first, ..Mods::default() };
+                    for &x in &X {
+                        let got = run_emitted(&[mov(0, x), vop3m(0x157, DST, src, mods)]);
+                        let w1 = if abs != 0 { w1 & 0x7fff_ffff } else { w1 } ^ (neg << 31);
+                        let mut want = [w1, w2];
+                        let mut all = [0; 3];
+                        for (slot, value) in all.iter_mut().enumerate() {
+                            *value = if slot == at { x } else { want[0] };
+                            if slot != at {
+                                want.rotate_left(1);
+                            }
+                        }
+                        let want = oracle(Op::VMed3F32, &all);
+                        if !float_bits_eq(got, want) {
+                            bad.push(format!("med3{all:x?} k=({k1},{k2}) got {got:#x} want {want:#x}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} mismatches: {:?}", bad.len(), &bad[..bad.len().min(10)]);
+}

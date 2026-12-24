@@ -18,6 +18,7 @@
 //! - Single-use nested `OpSelect(c1, OpSelect(c2, a, b), b)` -> `OpSelect(c1 && c2, a, b)` (and twins)
 //! - `OpLogicalAnd`/`OpLogicalOr` identities, absorption, and idempotence
 //! - Distribute unary/binary int/bit ops into `OpSelect(c, k1, k2)` when const-equal or single-use
+//! - `OpBitwiseAnd`/`Or` of two single-use `OpSelect(c, k, 0)` -> one select of `c1 && c2` / `c1 || c2`
 //! - Exact bitwise absorption/complements and `(x & m1) | (x & m2)` factoring
 //! - Single-use `(x >>u off) & mask` -> `OpBitFieldUExtract` and `(x << s1) >> s2` -> `BitField*Extract`/`And`
 //! - `IAdd`/`ISub`/`IMul`/`BitwiseOr`/`BitwiseXor`/`Not`/`Shift*`/int-relop exact identities
@@ -371,6 +372,29 @@ fn try_simplify(
         }
         matches!(def_op(id), Some((_, bo)) if bo.len() >= 2 && bo[0] == want)
     };
+
+    // `select(a, k, 0) & select(b, k, 0)` -> `select(a && b, k, 0)` (and `|` -> `||`): the lane-mask
+    // words the compares leave. One instruction fewer, and a following `!= 0` then folds to the bool.
+    if matches!(i.op, OP_BITWISE_AND | OP_BITWISE_OR) && o.len() == 4 && meta.is_scalar_int32(ty) {
+        let arm = |id: u32| -> Option<(u32, u32)> {
+            let (OP_SELECT, so) = def_op(id)? else { return None };
+            let zero = |x: u32| meta.const_int32.get(&x).is_some_and(|&(t, v)| t == ty && v == 0);
+            (so.len() == 5 && so[0] == ty && single_use(id) && zero(so[4])).then(|| (so[2], so[3]))
+        };
+        if let (Some((ca, ka)), Some((cb, kb))) = (arm(o[2]), arm(o[3]))
+            && ka == kb
+            && meta.const_int32.get(&ka).is_some_and(|&(t, _)| t == ty)
+        {
+            let both = meta.bound;
+            meta.bound += 1;
+            let logic = if i.op == OP_BITWISE_AND { OP_LOGICAL_AND } else { OP_LOGICAL_OR };
+            let zero = meta.int32_const(ty, 0);
+            return Some(Action::ReplaceWithPrefix {
+                prefix: vec![encode(logic, &[meta.bool_ty, both, ca, cb])],
+                rep: encode(OP_SELECT, &[ty, res, both, ka, zero]),
+            });
+        }
+    }
 
     match i.op {
         // OpIEqual / OpINotEqual: select-of-const folding, nested select, single-const select.

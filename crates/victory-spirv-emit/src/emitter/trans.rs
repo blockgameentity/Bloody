@@ -8,11 +8,12 @@
 //! in a dword, and a translated dword holds one f32 — so those are
 //! converted rather than approximated.
 
+use victory_shader::gfx10::{Operand, Valu};
 use victory_shader::ir::Inst;
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
 
-use super::operands::register_of;
+use super::operands::{const_value, register_of};
 use super::{Emitter, unsupported};
 use crate::Error;
 
@@ -343,7 +344,11 @@ impl<'a> Emitter<'a> {
                 let a = self.float_of(b, inst, v.src[0], Some(&v), 0)?;
                 let c = self.float_of(b, inst, v.src[1], Some(&v), 1)?;
                 let d = self.float_of(b, inst, v.src[2], Some(&v), 2)?;
-                self.three(b, name, a, c, d, true)
+                if name == "v_med3_f32" && nan_minmax() {
+                    self.med3_f32(b, inst, &v, [a, c, d])
+                } else {
+                    self.three(b, name, a, c, d, true)
+                }
             }
             "v_min3_i32" | "v_max3_i32" | "v_med3_i32" | "v_min3_u32" | "v_max3_u32"
             | "v_med3_u32" => {
@@ -415,6 +420,45 @@ impl<'a> Emitter<'a> {
             tokens.last().copied().unwrap_or_default()
         };
         result == "f32" || name == "v_mul_f32_legacy"
+    }
+
+    /// `v_med3_f32` under the console's NaN rule, with the tests the operands leave needless dropped.
+    ///
+    /// Two constant bounds (`med3(x, 0, 1)`, the usual clamp): `min(max(x, lo), hi)` is exact, a NaN `x`
+    /// included (it answers `lo`, which is `min3` of the three). Otherwise only the operands the facts do
+    /// not prove finite are tested for NaN.
+    fn med3_f32(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, src: [Id; 3]) -> Id {
+        let (f32_, bool_) = (self.types.f32_, self.types.bool_);
+        let k = [0, 1, 2].map(|at| constant_source(v, at).filter(|x| !x.is_nan()));
+        for x in 0..3 {
+            let (i, j) = ((x + 1) % 3, (x + 2) % 3);
+            if let (Some(ki), Some(kj)) = (k[i], k[j]) {
+                let (lo, hi) = if ki.total_cmp(&kj).is_le() { (src[i], src[j]) } else { (src[j], src[i]) };
+                let raised = self.glsl(b, f32_, Glsl::NMax, &[src[x], lo]);
+                return self.glsl(b, f32_, Glsl::NMin, &[raised, hi]);
+            }
+        }
+        let [a, c, d] = src;
+        let low = self.glsl(b, f32_, Glsl::NMin, &[a, c]);
+        let high = self.glsl(b, f32_, Glsl::NMax, &[a, c]);
+        let middle = self.glsl(b, f32_, Glsl::NMin, &[high, d]);
+        let median = self.glsl(b, f32_, Glsl::NMax, &[low, middle]);
+        let mut any = None;
+        for (at, &operand) in src.iter().enumerate() {
+            if self.facts.operand(inst, v, at) & super::finite::FIN != 0 {
+                continue;
+            }
+            let nan = b.isnan(bool_, operand);
+            any = Some(match any {
+                Some(seen) => b.logical_or(bool_, seen, nan),
+                None => nan,
+            });
+        }
+        let Some(any) = any else {
+            return median;
+        };
+        let min3 = self.glsl(b, f32_, Glsl::NMin, &[low, d]);
+        b.select(f32_, any, min3, median)
     }
 
     /// `min3`/`max3`/`med3` of `a`, `c`, `d`: two two-input picks, since
@@ -497,6 +541,25 @@ impl<'a> Emitter<'a> {
 pub(crate) fn nan_minmax() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_NAN_MINMAX").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Source `at` as the value it has when it is a literal or inline constant, `abs` and `neg` applied.
+fn constant_source(v: &Valu, at: usize) -> Option<f32> {
+    if v.sdwa.is_some() || v.dpp.is_some() {
+        return None;
+    }
+    let mut bits = match *v.src.get(at)? {
+        Operand::Literal(word) => word,
+        Operand::Const(code @ (128..=208 | 240..=248)) => const_value(code) as u32,
+        _ => return None,
+    };
+    if v.abs >> at & 1 != 0 {
+        bits &= 0x7fff_ffff;
+    }
+    if v.neg >> at & 1 != 0 {
+        bits ^= 0x8000_0000;
+    }
+    Some(f32::from_bits(bits))
 }
 
 /// `VICTORY_CVT_RPI` (on unless `0`, keyed): `v_cvt_rpi_i32_f32` is `floor(x + 0.5)` as the ISA says, not
