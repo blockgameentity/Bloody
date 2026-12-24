@@ -1270,6 +1270,36 @@ mod record_call {
         crate::img_dump::after_work(this, false, record);
     }
 
+    /// Pushes a multi-dispatch indirect run under a single `list.vulkan` lock acquisition.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_dispatch_indirect_run(
+        this: This,
+        sets: Option<Command>,
+        buf: u64,
+        base_offset: u64,
+        address: u64,
+        stride: u32,
+        max: u32,
+    ) {
+        use victory_vulkan::stream::handles::buffer;
+        if let Some(mut list) = super::vulkan(this) {
+            let stream = list.stream_mut();
+            if let Some(sets) = sets {
+                stream.push(sets);
+            }
+            for i in 0..max {
+                let off = u64::from(i) * u64::from(stride);
+                if let Some(hint) = crate::dispatch_hint::hint(this as usize, Some(address + off)) {
+                    stream.push(hint);
+                }
+                stream.push(Command::DispatchIndirect {
+                    buffer: buffer(buf),
+                    offset: base_offset + off,
+                });
+            }
+        }
+    }
+
     /// `ExecuteIndirect` on Vulkan for single-argument `Draw` (0), `DrawIndexed`
     /// (1), `Dispatch` (2 / 105), and `DispatchMesh` (10) signatures.
     pub(super) fn execute_indirect(
@@ -1324,10 +1354,12 @@ mod record_call {
             None => None,
         };
         super::ei_phase::mark(super::ei_phase::Phase::Spans);
+        victory_core::critpath::record_part(victory_core::critpath::event::FAM_INDIRECT_SPANS);
         match kind {
             0 => {
                 let sets = super::state::flush_roots_cmd(this, false);
                 super::ei_phase::mark(super::ei_phase::Phase::Flush);
+                victory_core::critpath::record_part(victory_core::critpath::event::FAM_INDIRECT_FLUSH);
                 let cmd = match count_span {
                     Some(c) => Command::DrawIndirectCount {
                         buffer: buffer(args.0),
@@ -1354,6 +1386,7 @@ mod record_call {
             1 => {
                 let sets = super::state::flush_roots_cmd(this, false);
                 super::ei_phase::mark(super::ei_phase::Phase::Flush);
+                victory_core::critpath::record_part(victory_core::critpath::event::FAM_INDIRECT_FLUSH);
                 let cmd = match count_span {
                     Some(c) => Command::DrawIndexedIndirectCount {
                         buffer: buffer(args.0),
@@ -1380,6 +1413,7 @@ mod record_call {
             2 | 105 => {
                 let sets = super::state::flush_roots_cmd(this, true);
                 super::ei_phase::mark(super::ei_phase::Phase::Flush);
+                victory_core::critpath::record_part(victory_core::critpath::event::FAM_INDIRECT_FLUSH);
                 if max == 1 {
                     let hint = crate::dispatch_hint::hint(this as usize, Some(address));
                     if let Some(mut list) = super::vulkan(this) {
@@ -1396,29 +1430,14 @@ mod record_call {
                         });
                     }
                 } else {
-                    if let Some(sets) = sets {
-                        record(this, sets);
-                    }
-                    for i in 0..max {
-                        let off = u64::from(i) * u64::from(stride);
-                        let hint = crate::dispatch_hint::hint(this as usize, Some(address + off));
-                        if let Some(mut list) = super::vulkan(this) {
-                            let stream = list.stream_mut();
-                            if let Some(hint) = hint {
-                                stream.push(hint);
-                            }
-                            stream.push(Command::DispatchIndirect {
-                                buffer: buffer(args.0),
-                                offset: args.1 + off,
-                            });
-                        }
-                    }
+                    push_dispatch_indirect_run(this, sets, args.0, args.1, address, stride, max);
                 }
                 true
             }
             10 => {
                 let sets = super::state::flush_roots_cmd(this, false);
                 super::ei_phase::mark(super::ei_phase::Phase::Flush);
+                victory_core::critpath::record_part(victory_core::critpath::event::FAM_INDIRECT_FLUSH);
                 if crate::mesh_fallback::enabled() {
                     if let Some(sets) = sets {
                         record(this, sets);
@@ -1691,6 +1710,7 @@ extern "win64" fn execute_indirect(
         ei_phase::mark(ei_phase::Phase::Notes);
         indirect_stats::note(*kind, address, counter);
         ei_phase::mark(ei_phase::Phase::Stats);
+        victory_core::critpath::record_part(victory_core::critpath::event::FAM_INDIRECT_NOTES);
         let is_compute = *kind == 2 || *kind == 105;
         if is_compute {
             crate::compute_hooks::run(this as usize, false);
@@ -1705,8 +1725,10 @@ extern "win64" fn execute_indirect(
             return;
         }
         ei_phase::mark(ei_phase::Phase::Skip);
+        victory_core::critpath::record_part(victory_core::critpath::event::FAM_INDIRECT_HOOKS);
         ran = record_call::execute_indirect(this, *kind, stride, max, address, counter);
         ei_phase::mark(ei_phase::Phase::Record);
+        victory_core::critpath::record_part(victory_core::critpath::event::FAM_INDIRECT_RECORD);
         if crate::args_log::enabled() {
             crate::args_log::note(this as usize, *kind, address, max, ran);
         }

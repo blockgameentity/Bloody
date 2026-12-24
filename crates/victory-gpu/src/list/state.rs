@@ -343,8 +343,10 @@ pub(super) fn root(this: This, compute: bool, slot: u32, address: u64, is_table:
         crate::phys::vram_tiles_wait::record_list(this as usize, &[(address, len)]);
         crate::phys::vram_tiles::written::note_range(address, len);
     }
+    victory_core::critpath::record_part(victory_core::critpath::event::FAM_ROOT_UAV);
     super::root_kinds::note(compute, slot, uav);
     super::roots::set_for(this, compute, slot, address, is_table);
+    victory_core::critpath::record_part(victory_core::critpath::event::FAM_ROOT_STAMP);
 }
 
 /// `SetGraphicsRootDescriptorTable`.

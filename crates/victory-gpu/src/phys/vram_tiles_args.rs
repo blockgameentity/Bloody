@@ -42,7 +42,7 @@ use victory_devmem::GRANULE;
 /// Most pages kept: arguments are small, a run has tens of them.
 const PAGES_MOST: usize = 4096;
 /// Most bytes one call keeps (`stride * max` of a long run is not a page count worth trusting).
-const RANGE_MOST: u64 = 4 << 20;
+pub(crate) const RANGE_MOST: u64 = 4 << 20;
 const LOG_FIRST: u64 = 16;
 
 static PAGES: RwLock<Option<FxHashSet<u64>>> = RwLock::new(None);
@@ -54,7 +54,7 @@ static SKIPS: AtomicU64 = AtomicU64::new(0);
 static OVERFLOW: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    /// Ranges this thread kept already (a kernel repeats its arguments every frame).
+    /// Ranges (or page pairs when `VICTORY_EI_NOTES_PAGE!=0`) this thread kept already.
     static SEEN: RefCell<FxHashSet<(u64, u64)>> = RefCell::new(FxHashSet::default());
 }
 
@@ -80,6 +80,34 @@ fn init_switch(state: &AtomicU8) -> bool {
     on
 }
 
+/// Test hook: 0 = env decides, 1 = on, 2 = off.
+#[cfg(test)]
+pub(crate) static PAGE_KEYED_FORCE: AtomicU8 = AtomicU8::new(0);
+
+/// `VICTORY_EI_NOTES_PAGE` (default on; `=0` = byte-exact `(start, len)` keys in `SEEN` and `ei_notes`).
+#[inline]
+pub(crate) fn page_keyed() -> bool {
+    #[cfg(test)]
+    match PAGE_KEYED_FORCE.load(Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_page_keyed(&STATE),
+    }
+}
+
+#[cold]
+fn init_page_keyed(state: &AtomicU8) -> bool {
+    let on = switch_on(std::env::var_os("VICTORY_EI_NOTES_PAGE").as_deref());
+    state.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 /// Whether arguments pages are kept host: tiles on, GPU-written pages allowed to be tiles (otherwise they all
 /// stay host), switch on.
 #[inline]
@@ -92,8 +120,14 @@ pub(crate) fn active() -> bool {
 }
 
 /// Inclusive page indices of a non-empty range.
-fn pages_of(start: u64, len: u64) -> (u64, u64) {
+#[inline]
+pub(crate) fn pages_of(start: u64, len: u64) -> (u64, u64) {
     (start / GRANULE, start.saturating_add(len.max(1) - 1) / GRANULE)
+}
+
+#[cfg(test)]
+pub(crate) fn clear_seen_here() {
+    SEEN.with(|s| s.borrow_mut().clear());
 }
 
 /// `[start, start + len)` is read as indirect arguments or an indirect count by a recorded command.
@@ -102,12 +136,18 @@ pub(crate) fn note(start: u64, len: u64) {
         return;
     }
     let len = len.min(RANGE_MOST);
+    let key = if page_keyed() {
+        let (lo, hi) = pages_of(start, len);
+        (lo | (1u64 << 63), hi)
+    } else {
+        (start, len)
+    };
     let repeat = SEEN.with(|s| {
         let mut s = s.borrow_mut();
         if s.len() > 1 << 14 {
             s.clear();
         }
-        !s.insert((start, len))
+        !s.insert(key)
     });
     // A repeat is free unless a tile came back under it (it cannot while the page is kept; a promotion
     // that was in flight when the page was first noted is retired by the promoter's walk, this is the fast way).
@@ -183,7 +223,7 @@ fn forget(start: u64, pages: u64) {
 
 /// Whether the page at `va` holds indirect arguments (the promoter leaves it on the host).
 #[inline]
-pub(super) fn contains(va: u64) -> bool {
+pub(crate) fn contains(va: u64) -> bool {
     PAGES_NONEMPTY.load(Acquire) && PAGES.read().as_ref().is_some_and(|s| s.contains(&(va / GRANULE)))
 }
 

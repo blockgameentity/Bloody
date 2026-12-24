@@ -318,6 +318,20 @@ pub(crate) fn current_compute_shader(list_id: usize) -> Option<(String, String, 
     Some((hash.to_string(), label, compiled))
 }
 
+/// Reads the bound compute shader hash on `list_id` without cloning or building its label.
+pub(crate) fn with_compute_shader<R>(list_id: usize, f: impl FnOnce(&str, bool) -> R) -> Option<R> {
+    let g = list_shard(list_id).lock();
+    let (hash, compiled) = g.as_ref()?.get(&list_id)?;
+    Some(f(hash.as_ref(), *compiled))
+}
+
+/// Reads the bound compute shader `Arc<str>` on `list_id` without building its label.
+pub(crate) fn with_compute_shader_arc<R>(list_id: usize, f: impl FnOnce(&std::sync::Arc<str>, bool) -> R) -> Option<R> {
+    let g = list_shard(list_id).lock();
+    let (hash, compiled) = g.as_ref()?.get(&list_id)?;
+    Some(f(hash, *compiled))
+}
+
 /// Avoid cloning the shader name and label on every unrelated dispatch.
 pub(crate) fn matching_compute(list_id: usize, kernels: &[String], trace: bool) -> Option<(String, bool)> {
     let g = list_shard(list_id).lock();

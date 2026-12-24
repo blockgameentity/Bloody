@@ -132,19 +132,130 @@ pub(crate) fn has_kernels() -> bool {
     }
 }
 
+/// Test hook: 0 = env decides, 1 = on, 2 = off.
+#[cfg(test)]
+pub(crate) static AUDIT_LABEL_CACHE_FORCE: AtomicU8 = AtomicU8::new(0);
+
+/// `VICTORY_AUDIT_LABEL_CACHE` (default on; `=0` = old uncached shader-label/audit paths).
+#[inline]
+pub(crate) fn audit_label_cache_on() -> bool {
+    #[cfg(test)]
+    match AUDIT_LABEL_CACHE_FORCE.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = std::env::var_os("VICTORY_AUDIT_LABEL_CACHE").is_none_or(|v| v != "0");
+        ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
+    }
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(),
+    }
+}
+
 /// The label (`hash(name)`) of the compute program bound on `list` when `VICTORY_PLACEMENT_KERNELS` names it (`vram_shadow/audit.rs`).
+#[cfg(test)]
 pub(crate) fn named_label(list: usize) -> Option<String> {
     if !has_kernels() {
         return None;
     }
+    if audit_label_cache_on() {
+        return named_label_arc(list).map(|a| a.as_ref().to_owned());
+    }
     let filter = kernels();
     if HAS_NAME_FILTERS.load(Ordering::Relaxed) == 1 {
-        // Hash-prefix filters only: avoid cloning shader hash or building `label` on non-matches.
         let (hash, _) = crate::indirect_audit::matching_compute(list, filter, true)?;
         return Some(victory_shaders::names::label(&hash));
     }
     let (hash, label, _) = crate::indirect_audit::current_compute_shader(list)?;
     filter.iter().any(|p| filter_matches(p, &hash, &label)).then_some(label)
+}
+
+/// Zero-alloc cached counterpart to [`named_label`] for the per-flush audit path (`scratch_audit.rs`).
+pub(crate) fn named_label_arc(list: usize) -> Option<std::sync::Arc<str>> {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    if !has_kernels() {
+        return None;
+    }
+    let filter = kernels();
+    if !audit_label_cache_on() {
+        if HAS_NAME_FILTERS.load(Ordering::Relaxed) == 1 {
+            let (hash, _) = crate::indirect_audit::matching_compute(list, filter, true)?;
+            return Some(Arc::from(victory_shaders::names::label(&hash)));
+        }
+        let (hash, label, _) = crate::indirect_audit::current_compute_shader(list)?;
+        return filter.iter().any(|p| filter_matches(p, &hash, &label)).then(|| Arc::from(label));
+    }
+    const CACHE_LEN: usize = 64;
+    struct Entry {
+        loaded: bool,
+        hash: Option<Arc<str>>,
+        matched: Option<Arc<str>>,
+    }
+    impl Entry {
+        const fn empty() -> Self {
+            Self { loaded: false, hash: None, matched: None }
+        }
+    }
+    thread_local! {
+        static CACHE: RefCell<Option<Box<[Entry; CACHE_LEN]>>> = const { RefCell::new(None) };
+    }
+    #[inline]
+    fn slot_of(hash: &str) -> usize {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        hash.hash(&mut h);
+        (h.finish() >> 58) as usize
+    }
+    let loaded = victory_shaders::names::loaded();
+    let hash_only = HAS_NAME_FILTERS.load(Ordering::Relaxed) == 1;
+    crate::indirect_audit::with_compute_shader_arc(list, |hash, _| {
+        let idx = slot_of(hash.as_ref());
+        let cached = CACHE.with(|c| {
+            let guard = c.borrow();
+            let entry = &guard.as_deref()?[idx];
+            if entry.loaded != loaded {
+                return None;
+            }
+            let ch = entry.hash.as_ref()?;
+            if Arc::ptr_eq(ch, hash) || ch.as_ref() == hash.as_ref() {
+                Some(entry.matched.clone())
+            } else {
+                None
+            }
+        });
+        if let Some(hit) = cached {
+            return hit;
+        }
+        let matched: Option<Arc<str>> = if hash_only {
+            filter
+                .iter()
+                .any(|p| hash.starts_with(p))
+                .then(|| Arc::from(victory_shaders::names::label(hash.as_ref())))
+        } else {
+            let label = victory_shaders::names::label(hash.as_ref());
+            filter
+                .iter()
+                .any(|p| filter_matches(p, hash.as_ref(), &label))
+                .then(|| Arc::from(label))
+        };
+        let hash_clone = Arc::clone(hash);
+        let matched_clone = matched.clone();
+        CACHE.with(|c| {
+            let mut guard = c.borrow_mut();
+            let arr = guard.get_or_insert_with(|| Box::new(std::array::from_fn(|_| Entry::empty())));
+            arr[idx] = Entry { loaded, hash: Some(hash_clone), matched: matched_clone };
+        });
+        matched
+    })
+    .flatten()
 }
 
 /// A view of the dispatch: `(access, start, len)`.
@@ -333,5 +444,50 @@ mod tests {
         assert!(!contains_ascii_ignore_case("ab", "abc"));
         assert!(!contains_ascii_ignore_case("ABC", ""));
         assert!(!contains_ascii_ignore_case("deferred_tiled", "smh_sim"));
+    }
+
+    #[test]
+    fn cached_named_label_matches_uncached_path() {
+        let _serial = crate::test_serial::lock();
+        // Ensure `kernels()` initializes with a `name:` filter if unset.
+        let list = 0x9991usize;
+        crate::indirect_audit::note_compute_pipeline(list, "fa264909039d99a6", true);
+        AUDIT_LABEL_CACHE_FORCE.store(2, Ordering::Relaxed);
+        let old = named_label(list);
+        AUDIT_LABEL_CACHE_FORCE.store(1, Ordering::Relaxed);
+        let new1 = named_label_arc(list).map(|a| a.as_ref().to_owned());
+        let new2 = named_label_arc(list).map(|a| a.as_ref().to_owned());
+        assert_eq!(old, new1);
+        assert_eq!(old, new2);
+        crate::indirect_audit::clear_compute_list(list);
+        AUDIT_LABEL_CACHE_FORCE.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    #[ignore = "bench: VICTORY_PLACEMENT_KERNELS=fa264909,name:smh_sim cargo nextest run --release -p victory-gpu named_label_bench --run-ignored all --no-capture"]
+    fn named_label_bench() {
+        let _serial = crate::test_serial::lock();
+        // SAFETY: benchmark test run in its own nextest process before kernels() init.
+        unsafe { std::env::set_var("VICTORY_PLACEMENT_KERNELS", "fa264909,name:smh_sim") };
+        let list = 0x9992usize;
+        crate::indirect_audit::note_compute_pipeline(list, "4105abc0ddf4ac32", true);
+        const ITERS: usize = 300_000;
+        for round in 0..4u32 {
+            let order = if round % 2 == 0 { [2u8, 1u8] } else { [1u8, 2u8] };
+            for mode in order {
+                AUDIT_LABEL_CACHE_FORCE.store(mode, Ordering::Relaxed);
+                let t0 = std::time::Instant::now();
+                let mut hits = 0usize;
+                for _ in 0..ITERS {
+                    if std::hint::black_box(named_label_arc(list)).is_some() {
+                        hits += 1;
+                    }
+                }
+                let ns = t0.elapsed().as_nanos() as f64 / ITERS as f64;
+                println!("named_label round={round} cached={}: {ns:.1} ns/call (hits={hits})", mode == 1);
+            }
+        }
+        crate::indirect_audit::clear_compute_list(list);
+        AUDIT_LABEL_CACHE_FORCE.store(0, Ordering::Relaxed);
     }
 }

@@ -18,7 +18,7 @@ pub(super) fn after_flush(id: usize) {
         return;
     }
     let scratch_on = may_scratch && crate::indirect_audit::matching_compute(id, scratch::kernels(), false).is_some();
-    let named = if may_named { crate::placement_kernels::named_label(id) } else { None };
+    let named = if may_named { crate::placement_kernels::named_label_arc(id) } else { None };
     if !scratch_on && named.is_none() {
         return;
     }

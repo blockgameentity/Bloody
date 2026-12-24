@@ -103,8 +103,11 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     }
 }
 
-/// `(kernel hash, host, len)` of a view -> its last class and how many times it was seen.
+/// `(kernel hash, host, len)` of a view -> its last class and how many times it was seen (`=0` path).
 static SAID: LazyLock<Mutex<HashMap<(String, u64, u64), (Class, u64)>>> = LazyLock::new(Default::default);
+/// Nested `hash -> (host, len) -> (class, count)` so hits borrow `&str` with zero allocation.
+static SAID_FAST: LazyLock<Mutex<(usize, rustc_hash::FxHashMap<String, rustc_hash::FxHashMap<(u64, u64), (Class, u64)>>)>> =
+    LazyLock::new(Default::default);
 
 /// Where `[host, host + len)` lies against the shadow table, with the shadow's buffer for the window check.
 fn locate(host: u64, len: u64) -> (Where, Option<(u64, u64)>, u128) {
@@ -135,13 +138,37 @@ pub(crate) fn view(label: &str, list: usize, root: usize, slot_no: u64, host: u6
     let class = classify(stamped, at, table, cut, crate::phys::vram_tiles::is_window_bda(stamped));
     C_AUDITED.fetch_add(1, Relaxed);
     BY_CLASS[slot(class)].fetch_add(1, Relaxed);
-    let hash = label.split('(').next().unwrap_or(label).to_owned();
-    {
+    let hash_str = label.split('(').next().unwrap_or(label);
+    if crate::placement_kernels::audit_label_cache_on() {
+        let mut said = SAID_FAST.lock();
+        let (count, map) = &mut *said;
+        if *count > 4096 {
+            map.clear();
+            *count = 0;
+        }
+        let inner = match map.get_mut(hash_str) {
+            Some(m) => m,
+            None => map.entry(hash_str.to_owned()).or_default(),
+        };
+        let mut inserted = false;
+        let e = inner.entry((host, len)).or_insert_with(|| {
+            inserted = true;
+            (class, 0)
+        });
+        if inserted {
+            *count += 1;
+        }
+        e.1 += 1;
+        if e.1 > 1 && e.0 == class {
+            return;
+        }
+        e.0 = class;
+    } else {
         let mut said = SAID.lock();
         if said.len() > 4096 {
             said.clear();
         }
-        let e = said.entry((hash, host, len)).or_insert((class, 0));
+        let e = said.entry((hash_str.to_owned(), host, len)).or_insert((class, 0));
         e.1 += 1;
         if e.1 > 1 && e.0 == class {
             return;
@@ -206,5 +233,51 @@ mod tests {
             assert!(seen.insert(name));
         }
         assert_eq!(CLASSES.len(), BY_CLASS.len());
+    }
+
+    #[test]
+    fn said_fast_matches_legacy_said_counts() {
+        let _serial = crate::test_serial::lock();
+        let before_c = C_CHANGES.load(Relaxed);
+        let before_a = C_AUDITED.load(Relaxed);
+        crate::placement_kernels::AUDIT_LABEL_CACHE_FORCE.store(2, Relaxed);
+        view("deadbeef(Test:CS)", 0x100, 0, 0, 0x2000_0000, 8192, 0x2000_0000);
+        view("deadbeef(Test:CS)", 0x100, 0, 0, 0x2000_0000, 8192, 0x2000_0000);
+        let old_changes = C_CHANGES.load(Relaxed) - before_c;
+        let old_audited = C_AUDITED.load(Relaxed) - before_a;
+        assert_eq!((old_audited, old_changes), (2, 1));
+
+        let before_c2 = C_CHANGES.load(Relaxed);
+        let before_a2 = C_AUDITED.load(Relaxed);
+        crate::placement_kernels::AUDIT_LABEL_CACHE_FORCE.store(1, Relaxed);
+        view("feedface(Test:CS)", 0x100, 0, 0, 0x2000_0000, 8192, 0x2000_0000);
+        view("feedface(Test:CS)", 0x100, 0, 0, 0x2000_0000, 8192, 0x2000_0000);
+        let new_changes = C_CHANGES.load(Relaxed) - before_c2;
+        let new_audited = C_AUDITED.load(Relaxed) - before_a2;
+        assert_eq!((new_audited, new_changes), (2, 1));
+        crate::placement_kernels::AUDIT_LABEL_CACHE_FORCE.store(0, Relaxed);
+    }
+
+    #[test]
+    #[ignore = "bench: cargo nextest run --release -p victory-gpu audit_view_bench --run-ignored all --no-capture"]
+    fn audit_view_bench() {
+        let _serial = crate::test_serial::lock();
+        const ITERS: usize = 200_000;
+        let label = "4105abc0ddf4ac32(smh_sim_3:CS_SolvePerVertConstraint)";
+        for round in 0..4u32 {
+            let order = if round % 2 == 0 { [2u8, 1u8] } else { [1u8, 2u8] };
+            for mode in order {
+                crate::placement_kernels::AUDIT_LABEL_CACHE_FORCE.store(mode, Relaxed);
+                // Warm the single entry so we measure steady-state hits.
+                view(label, 0x100, 0, 0, 0x2000_0000, 8192, 0x2000_0000);
+                let t0 = std::time::Instant::now();
+                for _ in 0..ITERS {
+                    view(label, 0x100, 0, 0, 0x2000_0000, 8192, 0x2000_0000);
+                }
+                let ns = t0.elapsed().as_nanos() as f64 / ITERS as f64;
+                println!("audit_view round={round} fast={}: {ns:.1} ns/call", mode == 1);
+            }
+        }
+        crate::placement_kernels::AUDIT_LABEL_CACHE_FORCE.store(0, Relaxed);
     }
 }

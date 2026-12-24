@@ -538,7 +538,12 @@ fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg) {
         if cfg.is_small_or_medium(len) {
             let ok = *kernel_ok.get_or_insert_with(|| {
                 let filter = small_kernels();
-                filter.is_empty() || crate::indirect_audit::current_compute_shader(list).is_some_and(|(h, _, _)| kernel_allowed(filter, &h))
+                filter.is_empty()
+                    || if crate::placement_kernels::audit_label_cache_on() {
+                        crate::indirect_audit::with_compute_shader(list, |h, _| kernel_allowed(filter, h)).unwrap_or(false)
+                    } else {
+                        crate::indirect_audit::current_compute_shader(list).is_some_and(|(h, _, _)| kernel_allowed(filter, &h))
+                    }
             });
             if !ok {
                 continue;
