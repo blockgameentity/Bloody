@@ -21,10 +21,11 @@ use victory_spirv::enums::StorageClass;
 
 use super::Emitter;
 
-/// Whether the translation picks samplers from S# (the cache keys carry the
-/// variable: `shader_cache::KEYED`, `fast_cache`, `emitter` key).
+/// Whether the translation picks samplers from S# (default on; `0`/`off`/`false`
+/// disables; the cache keys carry the variable: `shader_cache::KEYED`, `fast_cache`,
+/// `emitter` key).
 pub(crate) fn sampler_state_on() -> bool {
-    std::env::var("VICTORY_SAMPLER_STATE").is_ok_and(|v| v == "1")
+    super::switch::default_on("VICTORY_SAMPLER_STATE")
 }
 
 /// The hash steps on SPIR-V `i32` ids (multiply and xor wrap; the shift is logical).

@@ -53,8 +53,11 @@ fn salt() -> String {
 pub fn salt_of(wave: u32, get: impl Fn(&str) -> Option<String>) -> String {
     let mut s = format!("{STATE_VERSION} wave={wave}");
     // Set 1 gains a sampler binding even for modules without image samples.
-    // Keep existing default-layout keys valid.
-    if get("VICTORY_SAMPLER_STATE").as_deref() == Some("1") {
+    // Default is on; omit the suffix only for the 0/off/false rollback so both
+    // existing =1 and legacy-off warm-index keys stay valid.
+    let sampler_off = get("VICTORY_SAMPLER_STATE")
+        .is_some_and(|v| ["0", "off", "false"].iter().any(|off| v.trim().eq_ignore_ascii_case(off)));
+    if !sampler_off {
         s.push_str(" VICTORY_SAMPLER_STATE=1");
     }
     for name in SALT_VARS {
@@ -327,8 +330,12 @@ mod tests {
         assert_eq!(plain, salt_of(32, |_| None));
         assert_ne!(plain, salt_of(64, |_| None), "wave width");
         let samplers = |value: &str| salt_of(32, |k| (k == "VICTORY_SAMPLER_STATE").then(|| value.into()));
-        assert_eq!(plain, samplers("0"));
-        assert_ne!(plain, samplers("1"), "Set 1 changes even for identical SPIR-V");
+        assert_eq!(plain, samplers("1"), "default is on");
+        assert_eq!(plain, samplers("true"), "any non-off value is on");
+        assert_ne!(plain, samplers("0"), "Set 1 changes even for identical SPIR-V");
+        assert_eq!(samplers("0"), samplers("off"));
+        assert_eq!(samplers("0"), samplers("false"));
+        assert_eq!(samplers("0"), samplers(" OFF "));
         let stats = salt_of(32, |k| (k == "VICTORY_SHADER_STATS").then(|| "1".into()));
         assert_ne!(plain, stats, "capture-statistics flag is in the driver's key");
         let d1 = salt_of(32, |k| (k == "VICTORY_SASS_DUMP").then(|| "/tmp/a".into()));

@@ -91,12 +91,32 @@ fn max_log2() -> u32 {
     init_max_log2(&N)
 }
 
+/// Whether inline batch tile-proof revalidation is enabled in `scan_table_record_raw`
+/// (default on; `VICTORY_BLOOD_TILE_REVALIDATE=0` disables).
+#[inline]
+pub(in crate::list) fn tile_revalidate_enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_tile_revalidate_enabled(&ON),
+    }
+}
+
+#[cold]
+fn init_tile_revalidate_enabled(slot: &AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_BLOOD_TILE_REVALIDATE").is_none_or(|v| v != "0");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
 #[cold]
 fn init_max_log2(slot: &AtomicU32) -> u32 {
+    // Starts at init=12 (4k) and only grows to 32k when a thread exceeds 14,336 live records.
     let v = std::env::var("VICTORY_BLOOD_STAMP_MEMO_LOG2")
         .ok()
         .and_then(|v| v.parse().ok())
-        .map_or(14, |n: u32| n.clamp(6, 18));
+        .map_or(15, |n: u32| n.clamp(6, 18));
     slot.store(v, Ordering::Relaxed);
     v
 }
@@ -543,14 +563,20 @@ pub(in crate::list) unsafe fn scan_table_record_raw(
         return None;
     }
     let ctx = build_scan_ctx(table_host, n_slots, true);
+    let use_reval = tile_revalidate_enabled() && ctx.params.tile_gen & 1 == 0;
+    let mut renew_slots = std::mem::MaybeUninit::<[u32; 256]>::uninit();
+    let renew_ptr = renew_slots.as_mut_ptr().cast::<u32>();
+    let mut reval_fn = |target: u64, size: u64, dev: u64| {
+        crate::phys::vram_tiles::device_address_for(target, size) == Some(dev)
+    };
     let stats = BLOOD_MEMO.with(|cell| {
-        let guard = cell.borrow();
-        let table = guard.as_ref()?;
+        let mut guard = cell.borrow_mut();
+        let table = guard.as_mut()?;
         TEX_SCRATCH.with(|s| {
             let mut tex_buf = s.get_or_init(alloc_tex_scratch).borrow_mut();
             // SAFETY: static global arrays match exact constants; caller guarantees `table_host` readability.
-            unsafe {
-                table.scan_batch_record_raw(
+            let stats = unsafe {
+                table.scan_batch_record_reval_raw(
                     crate::descriptor::frees_ptr(),
                     super::super::table_shared::key_epochs_ptr(),
                     ctx.dirty_bits_ptr,
@@ -564,29 +590,42 @@ pub(in crate::list) unsafe fn scan_table_record_raw(
                     out_slow_cap,
                     tex_buf.as_mut_ptr(),
                     tex_buf.len(),
+                    renew_ptr,
+                    256,
+                    if use_reval { Some(&mut reval_fn) } else { None },
                 )
+            }?;
+            if scan_raced(&ctx) {
+                return None;
             }
+            if stats.tile_revalidated != 0 {
+                // SAFETY: `stats.tile_revalidated <= out_renew_cap (256)` entries initialized by scanner.
+                let renewed = unsafe {
+                    std::slice::from_raw_parts(renew_ptr, stats.tile_revalidated as usize)
+                };
+                for &slot in renewed {
+                    table.set_cold_tile_gen(slot as usize, ctx.params.tile_gen);
+                }
+            }
+            if stats.tex_count != 0 {
+                super::super::table_shared::note_texture_batch(&tex_buf[..stats.tex_count]);
+            }
+            Some(stats)
         })
     })?;
-    if scan_raced(&ctx) {
-        return None;
-    }
-    if stats.tex_count != 0 {
-        TEX_SCRATCH.with(|s| {
-            let tex_buf = s.get_or_init(alloc_tex_scratch).borrow();
-            super::super::table_shared::note_texture_batch(&tex_buf[..stats.tex_count]);
-        });
-    }
     Some(stats)
 }
 
 #[inline]
-pub(in crate::list) fn note_batch_hits(hits: u64, kind0_hits: u64) {
+pub(in crate::list) fn note_batch_hits(hits: u64, kind0_hits: u64, tile_revalidated: u64) {
     if hits != 0 {
         super::count_add(super::C::Unwritten, hits as u32);
         super::count_add(super::C::Hit, hits as u32);
     }
     if kind0_hits != 0 {
         super::count_add(super::C::Kind0Hit, kind0_hits as u32);
+    }
+    if tile_revalidated != 0 {
+        super::count_add(super::C::TileRevalidated, tile_revalidated as u32);
     }
 }

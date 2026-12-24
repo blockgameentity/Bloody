@@ -274,3 +274,291 @@ fn tile_proof_requires_current_generations_whole_extent_and_page_mark() {
         assert_eq!(blood.hits, hits);
     }
 }
+
+#[test]
+fn inline_tile_revalidation_renews_only_valid_expired_proofs() {
+    let frees = vec![0u32; FREES_LEN];
+    let mut epochs = vec![0u32; EPOCH_LEN];
+    let dirty = vec![0u64; DIRTY_WORDS];
+    let mut unindexed = vec![0u64; UNINDEXED_WORDS];
+    let mut memo = BloodStampMemo::new(6, 10);
+    let mut table = [0u32; 24]; // 3 slots
+    let params = ScanParams {
+        win_base: 0xd000_0000,
+        win_size: 0x20000,
+        tile_gen: 14, // bumped from 12
+        tile_mirrors: 5,
+        cur_frame: 7,
+        cfg_flags: CFG_TABLE_ALIGNED | CFG_TRACK_UNINDEXED | CFG_RECORDING,
+        ..Default::default()
+    };
+    let t0 = 0x1_0000u64;
+    let d0 = params.win_base;
+    let t1 = 0x1_1000u64;
+    let d1 = params.win_base + 0x1000;
+    let t2 = 0x1_2000u64;
+    let d2 = params.win_base + 0x2000;
+    unindexed[0] = (1 << (t0 >> 12)) | (1 << (t1 >> 12)) | (1 << (t2 >> 12));
+
+    let tk0 = 0xaa00_1000u64;
+    let b0 = ((tk0.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 48) as usize & 0xffff;
+    epochs[b0] = 3;
+
+    // Slot 0: buffer with expired tile_gen=12, valid mirrors=5, revalidation succeeds.
+    memo.put(
+        &StampHot {
+            key: record_key(1, 1 << 30),
+            dev: d0,
+            target: t0,
+            size: 256,
+            gens: u64::MAX,
+            flags: FLAG_HAS_TILE | FLAG_HAS_TARGET,
+            ..Default::default()
+        },
+        &StampCold { tile_gen: 12, tile_mirrors: 5, full: 256, ..Default::default() },
+    );
+    write_slot(&mut table, 0, 1, 1 << 30, 256, d0, 0);
+
+    // Slot 1: texture with expired tile_gen=12, revalidation succeeds -> emits RecordedTex.
+    memo.put(
+        &StampHot {
+            key: record_key(2, 2 << 30),
+            dev: d1,
+            target: t1,
+            size: 256,
+            frame: 7,
+            gens: u64::MAX,
+            epoch0: 3,
+            flags: FLAG_HAS_TILE | FLAG_HAS_TARGET | FLAG_HAS_KEYS,
+            ..Default::default()
+        },
+        &StampCold { key0: tk0, tile_gen: 12, tile_mirrors: 5, full: 256, ..Default::default() },
+    );
+    write_slot(&mut table, 1, 2, 2 << 30, 256, d1, 0);
+
+    // Slot 2: buffer with expired tile_gen=12, revalidation returns false -> slow path, no tex/renew.
+    memo.put(
+        &StampHot {
+            key: record_key(3, 1 << 30),
+            dev: d2,
+            target: t2,
+            size: 256,
+            gens: u64::MAX,
+            flags: FLAG_HAS_TILE | FLAG_HAS_TARGET,
+            ..Default::default()
+        },
+        &StampCold { tile_gen: 12, tile_mirrors: 5, full: 256, ..Default::default() },
+    );
+    write_slot(&mut table, 2, 3, 1 << 30, 256, d2, 0);
+
+    let mut slow = [0u32; 3];
+    let mut tex = [RecordedTex::default(); 4];
+    let mut renew = [0u32; 3];
+    let mut calls = 0usize;
+    let mut reval = |target: u64, size: u64, dev: u64| {
+        calls += 1;
+        size == 256 && ((target == t0 && dev == d0) || (target == t1 && dev == d1))
+    };
+
+    let stats = unsafe {
+        memo.scan_batch_record_reval_raw(
+            frees.as_ptr(),
+            epochs.as_ptr(),
+            dirty.as_ptr(),
+            unindexed.as_ptr(),
+            std::ptr::null(),
+            0,
+            table.as_ptr(),
+            3,
+            &params,
+            slow.as_mut_ptr(),
+            slow.len(),
+            tex.as_mut_ptr(),
+            tex.len(),
+            renew.as_mut_ptr(),
+            renew.len(),
+            Some(&mut reval),
+        )
+    }
+    .expect("reval scan");
+    assert_eq!(calls, 3);
+    assert_eq!(stats.hits, 2);
+    assert_eq!(stats.tile_revalidated, 2);
+    assert_eq!(stats.slow_count, 1);
+    assert_eq!(&slow[..1], &[2]);
+    assert_eq!(stats.tex_count, 1);
+    assert_eq!(tex[0], RecordedTex { key: tk0, epoch: 3, volatile: 0 });
+
+    // Before commit: cold tile_gen is still 12 (safe on race rollback).
+    for &idx in &renew[..2] {
+        assert_eq!(memo.cold[idx as usize].tile_gen, 12);
+    }
+    for &idx in &renew[..2] {
+        memo.set_cold_tile_gen(idx as usize, params.tile_gen);
+    }
+    // Second pass hits directly without invoking reval closure.
+    let mut calls2 = 0usize;
+    let mut reval2 = |target: u64, size: u64, dev: u64| {
+        calls2 += 1;
+        target == t2 && size == 256 && dev == d2
+    };
+    let stats2 = unsafe {
+        memo.scan_batch_record_reval_raw(
+            frees.as_ptr(),
+            epochs.as_ptr(),
+            dirty.as_ptr(),
+            unindexed.as_ptr(),
+            std::ptr::null(),
+            0,
+            table.as_ptr(),
+            3,
+            &params,
+            slow.as_mut_ptr(),
+            slow.len(),
+            tex.as_mut_ptr(),
+            tex.len(),
+            renew.as_mut_ptr(),
+            renew.len(),
+            Some(&mut reval2),
+        )
+    }
+    .expect("second pass");
+    assert_eq!(calls2, 1, "renewed slots must hit without revalidating again");
+    assert_eq!(stats2.hits, 3);
+    assert_eq!(stats2.tile_revalidated, 1);
+    assert_eq!(stats2.slow_count, 0);
+
+    // Odd tile_gen, mismatched mirrors, and partial view never invoke reval closure.
+    for (tg, tm, full) in [(15, 5, 256), (14, 6, 256), (14, 5, 512)] {
+        let mut p = params;
+        p.tile_gen = tg;
+        p.tile_mirrors = tm;
+        memo.put(
+            &StampHot {
+                key: record_key(4, 1 << 30),
+                dev: d0,
+                target: t0,
+                size: 256,
+                gens: u64::MAX,
+                flags: FLAG_HAS_TILE | FLAG_HAS_TARGET,
+                ..Default::default()
+            },
+            &StampCold { tile_gen: 12, tile_mirrors: 5, full, ..Default::default() },
+        );
+        let mut g_table = [0u32; 8];
+        write_slot(&mut g_table, 0, 4, 1 << 30, 256, d0, 0);
+        let mut called = false;
+        let mut never = |_, _, _| {
+            called = true;
+            true
+        };
+        let st = unsafe {
+            memo.scan_batch_record_reval_raw(
+                frees.as_ptr(),
+                epochs.as_ptr(),
+                dirty.as_ptr(),
+                unindexed.as_ptr(),
+                std::ptr::null(),
+                0,
+                g_table.as_ptr(),
+                1,
+                &p,
+                slow.as_mut_ptr(),
+                1,
+                tex.as_mut_ptr(),
+                4,
+                renew.as_mut_ptr(),
+                1,
+                Some(&mut never),
+            )
+        }
+        .unwrap();
+        assert!(!called, "tg={tg} tm={tm} full={full}");
+        assert_eq!(st.hits, 0);
+        assert_eq!(st.slow_count, 1);
+    }
+}
+
+#[test]
+#[ignore = "timing: inline tile revalidation vs slow-path bailout"]
+fn bench_tile_revalidate() {
+    let frees = vec![0u32; FREES_LEN];
+    let epochs = vec![0u32; EPOCH_LEN];
+    let dirty = vec![0u64; DIRTY_WORDS];
+    let unindexed = vec![u64::MAX; UNINDEXED_WORDS];
+    let mut memo = BloodStampMemo::new(12, 15);
+    let mut table = [0u32; 12 * 8];
+    let base = 0xd000_0000u64;
+    for s in 0..12u32 {
+        let target = 0x1_0000 + u64::from(s) * 0x1000;
+        let dev = base + u64::from(s) * 0x1000;
+        memo.put(
+            &StampHot {
+                key: record_key(s + 1, 1 << 30),
+                dev,
+                target,
+                size: 256,
+                gens: u64::MAX,
+                flags: FLAG_HAS_TILE | FLAG_HAS_TARGET,
+                ..Default::default()
+            },
+            &StampCold { tile_gen: 12, tile_mirrors: 5, full: 256, ..Default::default() },
+        );
+        write_slot(&mut table, s as usize, s + 1, 1 << 30, 256, dev, 0);
+    }
+    let mut slow = [0u32; 16];
+    let mut renew = [0u32; 16];
+    let iters = 200_000usize;
+    let params = ScanParams {
+        win_base: base,
+        win_size: 0x10_0000,
+        tile_gen: 14,
+        tile_mirrors: 5,
+        cfg_flags: CFG_TABLE_ALIGNED | CFG_TRACK_UNINDEXED,
+        ..Default::default()
+    };
+
+    let t0 = std::time::Instant::now();
+    let mut slow_total = 0usize;
+    for _ in 0..iters {
+        let st = unsafe {
+            memo.scan_batch_record_reval_raw(
+                frees.as_ptr(), epochs.as_ptr(), dirty.as_ptr(), unindexed.as_ptr(),
+                std::ptr::null(), 0, table.as_ptr(), 12, &params,
+                slow.as_mut_ptr(), 16, std::ptr::null_mut(), 0,
+                renew.as_mut_ptr(), 16, None,
+            )
+        }
+        .unwrap();
+        slow_total += st.slow_count;
+    }
+    let el_old = t0.elapsed();
+
+    let mut reval_fn = |_: u64, _: u64, _: u64| true;
+    let t1 = std::time::Instant::now();
+    let mut hits_total = 0u64;
+    for iter in 0..iters {
+        let mut p = params;
+        // Simulate publish every 16 tables (so 1 in 16 revalidates, 15 in 16 hit renewed proof).
+        p.tile_gen = 14 + ((iter as u64 / 16) * 2);
+        let st = unsafe {
+            memo.scan_batch_record_reval_raw(
+                frees.as_ptr(), epochs.as_ptr(), dirty.as_ptr(), unindexed.as_ptr(),
+                std::ptr::null(), 0, table.as_ptr(), 12, &p,
+                slow.as_mut_ptr(), 16, std::ptr::null_mut(), 0,
+                renew.as_mut_ptr(), 16, Some(&mut reval_fn),
+            )
+        }
+        .unwrap();
+        for &idx in &renew[..st.tile_revalidated as usize] {
+            memo.set_cold_tile_gen(idx as usize, p.tile_gen);
+        }
+        hits_total += st.hits;
+    }
+    let el_new = t1.elapsed();
+    eprintln!(
+        "tile_reval 12-slot (publish/16): old bailout {:.1} ns/table (slow={slow_total}) vs inline reval {:.1} ns/table (hits={hits_total})",
+        el_old.as_nanos() as f64 / iters as f64,
+        el_new.as_nanos() as f64 / iters as f64,
+    );
+}

@@ -115,8 +115,10 @@ fn encode_tex_slot_flags_uint_formats_typeless_views_and_stencil_plane() {
     assert_eq!(encode_tex_slot(19, Some(&r32_typeless), Plane::Default, 41, ViewShape::PLAIN), 19);
     assert_eq!(encode_tex_slot(19, Some(&r32_typeless), Plane::Default, 0, ViewShape::PLAIN), 19);
     assert_eq!(encode_tex_slot(19, None, Plane::Default, 42, ViewShape::PLAIN), 19 | bit);
-    // Combined D32S8 target: Depth SRV stays float, Stencil SRV sets UINT_IMAGE_BIT.
-    assert_eq!(encode_tex_slot(23, Some(&d32_s8), Plane::Depth, 21, ViewShape::PLAIN), 23);
+    // Combined D32S8 target: Depth SRV stays float (with DEPTH_IMAGE_BIT when sampler state is on),
+    // Stencil SRV sets UINT_IMAGE_BIT.
+    let depth_bit = if super::sampler_state_on() { victory_vulkan::pipeline::DEPTH_IMAGE_BIT } else { 0 };
+    assert_eq!(encode_tex_slot(23, Some(&d32_s8), Plane::Depth, 21, ViewShape::PLAIN), 23 | depth_bit);
     assert_eq!(encode_tex_slot(24, Some(&d32_s8), Plane::Stencil, 22, ViewShape::PLAIN), 24 | bit);
     assert_eq!(encode_tex_slot(25, None, Plane::Stencil, 22, ViewShape::PLAIN), 25 | bit);
     // UAV MipSlice extraction for TEXTURE2D (4), TEXTURE2DARRAY (5), and TEXTURE3D (8).

@@ -1,4 +1,5 @@
-//! Console samplers (S#) as Vulkan samplers (`VICTORY_SAMPLER_STATE=1`, off).
+//! Console samplers (S#) as Vulkan samplers (`VICTORY_SAMPLER_STATE`, default on;
+//! `0`/`off`/`false` disables).
 //!
 //! Set 1 binding 1 is an array of [`SAMPLER_COUNT`] samplers. A translated
 //! `image_sample*` computes `victory_shader::sampler_state::index` from the
@@ -16,7 +17,13 @@ use victory_shader::sampler_state::{COMPARE_HALF, SAMPLER_COUNT, Sharp, canonica
 /// Whether the switch is on (and the layout carries the array).
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLER_STATE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| enabled_from(std::env::var_os("VICTORY_SAMPLER_STATE").as_deref()))
+}
+
+pub(crate) fn enabled_from(value: Option<&std::ffi::OsStr>) -> bool {
+    !value
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|v| ["0", "off", "false"].iter().any(|off| v.trim().eq_ignore_ascii_case(off)))
 }
 
 /// The set and binding of the array in Set 1.

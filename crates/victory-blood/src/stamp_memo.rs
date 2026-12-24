@@ -98,6 +98,7 @@ pub struct ScanStats {
     pub zeros: u64,
     pub stopped_foreign: bool,
     pub tex_count: usize,
+    pub tile_revalidated: u64,
 }
 
 const _: () = assert!(std::mem::size_of::<StampHot>() == 64);

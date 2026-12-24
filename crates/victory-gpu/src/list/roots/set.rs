@@ -25,12 +25,24 @@ fn exclude_table_if_needed(address: u64) {
     }
     const TABLE_BYTES: u64 = 8192;
     let pages = crate::phys::vram_tiles::host_pages(address, TABLE_BYTES);
+    const CACHE_LEN: usize = 64;
+    const EMPTY: (u64, u64) = (u64::MAX, u64::MAX);
+    #[inline]
+    fn slot_of(pages: (u64, u64)) -> usize {
+        let h = pages.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ pages.1.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        (h >> 58) as usize
+    }
     thread_local! {
-        static FAST: std::cell::RefCell<[(u64, u64); 4]> =
-            const { std::cell::RefCell::new([(u64::MAX, u64::MAX); 4]) };
+        /// Heap-boxed direct-mapped cache (keeps `PT_TLS` at 8 bytes).
+        static FAST: std::cell::RefCell<Option<Box<[(u64, u64); CACHE_LEN]>>> = const { std::cell::RefCell::new(None) };
         static SEEN: std::cell::RefCell<rustc_hash::FxHashSet<(u64, u64)>> = Default::default();
     }
-    if FAST.with(|f| f.borrow().contains(&pages)) {
+    let idx = slot_of(pages);
+    let fast_hit = FAST.with(|f| {
+        let guard = f.borrow();
+        guard.as_ref().is_some_and(|a| a[idx] == pages)
+    });
+    if fast_hit {
         return;
     }
     let fresh = SEEN.with(|s| {
@@ -41,9 +53,9 @@ fn exclude_table_if_needed(address: u64) {
         s.insert(pages)
     });
     FAST.with(|f| {
-        let mut a = f.borrow_mut();
-        a.rotate_right(1);
-        a[0] = pages;
+        let mut guard = f.borrow_mut();
+        let a = guard.get_or_insert_with(|| Box::new([EMPTY; CACHE_LEN]));
+        a[idx] = pages;
     });
     if fresh {
         crate::phys::vram_tiles::exclude_host_range(address, TABLE_BYTES);

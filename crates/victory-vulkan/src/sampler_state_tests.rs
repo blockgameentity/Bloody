@@ -66,8 +66,15 @@ fn defaults_are_the_stand_ins() {
 }
 
 #[test]
-fn the_switch_is_off_by_default() {
-    assert!(std::env::var_os("VICTORY_SAMPLER_STATE").is_some() || !enabled());
+fn the_switch_is_on_by_default() {
+    assert!(std::env::var_os("VICTORY_SAMPLER_STATE").is_some() || enabled());
+    assert!(enabled_from(None));
+    assert!(enabled_from(Some(std::ffi::OsStr::new("1"))));
+    assert!(enabled_from(Some(std::ffi::OsStr::new("on"))));
+    assert!(enabled_from(Some(std::ffi::OsStr::new("true"))));
+    for off in ["0", "off", "false", "OFF", " 0 "] {
+        assert!(!enabled_from(Some(std::ffi::OsStr::new(off))), "{off:?}");
+    }
 }
 
 #[test]

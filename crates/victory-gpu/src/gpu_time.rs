@@ -129,12 +129,69 @@ struct Window {
     /// Every interval of the window by length ([`crate::gpu_time_all`]).
     hist: crate::gpu_time_all::Hist,
     index: u64,
+    /// Per-lane `(first, last)` GPU nanosecond spans in `Mode::PerBuffer`,
+    /// sorted and union-merged at window flush so out-of-order slot resolution
+    /// never clamps older submissions to 0.
+    per_buffer_spans: [Vec<(u64, u64)>; 2],
+}
+
+impl Window {
+    fn new(index: u64) -> Self {
+        Self {
+            began: Instant::now(),
+            by_pipeline: HashMap::new(),
+            overflow: 0,
+            hist: Default::default(),
+            index,
+            per_buffer_spans: [Vec::new(), Vec::new()],
+        }
+    }
+
+    fn record_per_buffer(&mut self, compute: bool, first: u64, last: u64) {
+        self.per_buffer_spans[usize::from(compute)].push((first, last));
+    }
+
+    /// Replaces `by_pipeline[START].0` with the exact sorted-and-merged union GPU time
+    /// across both lanes for all `PerBuffer` intervals collected in this window.
+    fn finalize_per_buffer(&mut self) -> Option<f64> {
+        if self.per_buffer_spans[0].is_empty() && self.per_buffer_spans[1].is_empty() {
+            return None;
+        }
+        let gfx_ns = union_merged_ns(&mut self.per_buffer_spans[0]);
+        let cmp_ns = union_merged_ns(&mut self.per_buffer_spans[1]);
+        let union_ms = (gfx_ns.saturating_add(cmp_ns)) as f64 * 1e-6;
+        self.by_pipeline.entry(timestamps::START).or_default().0 = union_ms;
+        Some(union_ms)
+    }
+}
+
+/// Exact union duration (ns) of possibly out-of-order, overlapping `(first, last)` intervals.
+fn union_merged_ns(spans: &mut [(u64, u64)]) -> u64 {
+    if spans.is_empty() {
+        return 0;
+    }
+    spans.sort_unstable_by_key(|&(first, last)| (first, last));
+    let mut total = 0u64;
+    let mut end = 0u64;
+    let mut have_active = false;
+    for &(first, last) in spans.iter() {
+        if last <= first {
+            continue;
+        }
+        if !have_active || first >= end {
+            total = total.saturating_add(last - first);
+            end = last;
+            have_active = true;
+        } else if last > end {
+            total = total.saturating_add(last - end);
+            end = last;
+        }
+    }
+    total
 }
 
 static WINDOW_NOW: Mutex<Option<Window>> = Mutex::new(None);
 static WINDOWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Where each lane's last timed buffer ended (GPU ns), for `VICTORY_GPU_TIMESTAMPS=submit`.
-static LAST_END: Mutex<[u64; 2]> = Mutex::new([0; 2]);
 
 /// Adds a completed buffer's intervals to the window, and logs the window
 /// once it is [`WINDOW`] old.
@@ -142,32 +199,29 @@ fn charge(pool: &TimestampPool, ticks: &mut Vec<u64>, compute: bool, value: u64,
     let Some((intervals, span)) = pool.resolve_into(ticks) else {
         return;
     };
-    // One interval per buffer in per-buffer mode: keep only what the previous buffers did not cover.
-    let mut covered = None;
-    if timestamps::mode() == timestamps::Mode::PerBuffer
+    let per_buffer = timestamps::mode() == timestamps::Mode::PerBuffer;
+    let own_span_ns = span.map(|(first, last)| last.saturating_sub(first));
+    let mut guard = WINDOW_NOW.lock();
+    let window = guard.get_or_insert_with(|| {
+        Window::new(WINDOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    });
+    if per_buffer
         && let Some((first, last)) = span
     {
-        let ns = timestamps::union_ns(&mut LAST_END.lock()[usize::from(compute)], first, last);
-        covered = Some(ns as f64 * 1e-6);
+        window.record_per_buffer(compute, first, last);
     }
-    let mut guard = WINDOW_NOW.lock();
-    let window = guard.get_or_insert_with(|| Window {
-        began: Instant::now(),
-        by_pipeline: HashMap::new(),
-        overflow: 0,
-        hist: Default::default(),
-        index: WINDOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-    });
     let mut timed_ms = 0.0;
     let arms = crate::ab::variants::on();
     for (label, ms) in intervals {
-        let ms = covered.unwrap_or(ms);
+        let ms = if per_buffer { own_span_ns.map_or(ms, |ns| ns as f64 * 1e-6) } else { ms };
         if arms {
             crate::ab::variants::interval(label, ms, frame);
         }
         timed_ms += ms;
         let entry = window.by_pipeline.entry(label).or_default();
-        entry.0 += ms;
+        if !per_buffer {
+            entry.0 += ms;
+        }
         entry.1 += 1;
         window.hist.add(ms);
     }
@@ -175,15 +229,21 @@ fn charge(pool: &TimestampPool, ticks: &mut Vec<u64>, compute: bool, value: u64,
     let done = if window.began.elapsed() >= WINDOW { guard.take() } else { None };
     drop(guard);
     if let Some((first, last)) = span {
-        crate::queue_timeline::gpu_span(compute, value, slot, first, last, (timed_ms * 1000.0) as u64);
+        let duration_us = if per_buffer {
+            last.saturating_sub(first) / 1000
+        } else {
+            (timed_ms * 1000.0) as u64
+        };
+        crate::queue_timeline::gpu_span(compute, value, slot, first, last, duration_us);
     }
-    if let Some(done) = done {
-        log(&done);
+    if let Some(mut done) = done {
+        log(&mut done);
     }
 }
 
-fn log(window: &Window) {
+fn log(window: &mut Window) {
     let secs = window.began.elapsed().as_secs_f64();
+    let _ = window.finalize_per_buffer();
     let total: f64 = window.by_pipeline.values().map(|(ms, _)| ms).sum();
     let mut busiest: Vec<_> = window.by_pipeline.iter().collect();
     busiest.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
@@ -255,4 +315,56 @@ fn retune_hot(index: u64, busiest: &[(&u64, &(f64, u64))]) {
     }
     let skip = |l: u64| matches!(l, timestamps::START | timestamps::GROUP | 0);
     timestamps::set_hot(busiest.iter().map(|(l, _)| **l).filter(|l| !skip(*l)).take(n).chain(crate::ab::variants::handles()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_buffer_union_handles_out_of_order_resolution() {
+        // Mirrors w241: submission 106018 resolves before older recycled slots
+        // 105799, 105579, 105376. Streaming LAST_END clamps all three older slots to 0.
+        let mut spans = vec![
+            (40_000_000, 54_000_000), // 106018 (14 ms, arrives first)
+            (26_000_000, 40_000_000), // 105799 (14 ms, arrives second)
+            (13_000_000, 26_000_000), // 105579 (13 ms, arrives third)
+            (0, 13_000_000),          // 105376 (13 ms, arrives fourth)
+        ];
+        let mut last_end = 0u64;
+        let streamed_old: u64 = spans
+            .iter()
+            .map(|&(a, b)| timestamps::union_ns(&mut last_end, a, b))
+            .sum();
+        assert_eq!(streamed_old, 14_000_000, "old streaming union clamps older slots to 0");
+        assert_eq!(union_merged_ns(&mut spans), 54_000_000, "exact union recovers all 54 ms");
+    }
+
+    #[test]
+    fn per_buffer_union_merges_overlapping_and_nested_intervals() {
+        let mut spans = vec![
+            (500, 600), // disjoint
+            (100, 300), // overlaps [200, 400]
+            (150, 250), // nested inside [100, 300]
+            (200, 400), // extends [100, 300] to 400
+            (350, 350), // zero-length ignored
+            (800, 700), // inverted ignored
+        ];
+        // Covered: [100, 400) = 300, [500, 600) = 100 -> total 400.
+        assert_eq!(union_merged_ns(&mut spans), 400);
+        assert_eq!(union_merged_ns(&mut []), 0);
+    }
+
+    #[test]
+    fn window_finalize_per_buffer_keeps_lanes_separate_and_sums_unions() {
+        let mut w = Window::new(0);
+        // Graphics lane: 10 ms + 15 ms (out-of-order, overlapping by 5 ms) = 20 ms.
+        w.record_per_buffer(false, 15_000_000, 30_000_000);
+        w.record_per_buffer(false, 10_000_000, 20_000_000);
+        // Compute lane: 8 ms overlapping in wall time with graphics lane.
+        w.record_per_buffer(true, 12_000_000, 20_000_000);
+        let union_ms = w.finalize_per_buffer().expect("has per-buffer spans");
+        assert!((union_ms - 28.0).abs() < 1e-6, "got {union_ms}");
+        assert!((w.by_pipeline[&timestamps::START].0 - 28.0).abs() < 1e-6);
+    }
 }

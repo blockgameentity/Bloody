@@ -62,9 +62,9 @@ const MAX_TABLE_SLOT: u8 = 20;
 /// must also add `VICTORY_SAMPLER_STATE` to the three cache-key lists.
 pub const SAMPLER_STATE_IN_HEAP_FORM: bool = true;
 
-/// Whether `VICTORY_SAMPLER_STATE=1` asked for the S# to be honoured.
+/// Whether `VICTORY_SAMPLER_STATE` (default on; `0`/`off`/`false` disables) asked for the S# to be honoured.
 fn sampler_state_requested() -> bool {
-    std::env::var_os("VICTORY_SAMPLER_STATE").is_some_and(|v| v == "1")
+    super::switch::default_on("VICTORY_SAMPLER_STATE")
 }
 
 /// Whether heap form may be used, given the two switches.

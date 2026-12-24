@@ -70,6 +70,8 @@ fn ops(module: &[u8]) -> Vec<u32> {
 #[test]
 fn the_sampler_comes_from_the_s_sharp() {
     // Off: nothing changes (no sampler array, no OpSampledImage, no Dref).
+    // SAFETY: this test owns its process (nextest).
+    unsafe { std::env::set_var("VICTORY_SAMPLER_STATE", "0") };
     let lz = mimg_dim(1, 0x27, 10, 0, 0xF, false, false);
     let c_lz = mimg_dim(1, 0x2f, 10, 0, 0x1, false, false);
     let off = ops(&translate(&lz, None).spirv);
@@ -188,7 +190,7 @@ fn a_sharp_word_built_by_bit_reverse_is_a_literal() {
 #[test]
 fn a_point_sharp_samples_the_texel_centre_under_the_stand_in() {
     // SAFETY: this test owns its process (nextest).
-    unsafe { std::env::remove_var("VICTORY_SAMPLER_STATE") };
+    unsafe { std::env::set_var("VICTORY_SAMPLER_STATE", "0") };
     let lz = mimg_dim(1, 0x27, 10, 0, 0xF, false, false);
     let point = [0x92, 0x00c0_0000, 0x1400_0000, 0];
     let snapped = translate(&lz, Some(point));
@@ -238,7 +240,7 @@ fn skip_own_bypasses_point_snap_under_sampler_state() {
 fn image_query_cse_skips_levels_for_lz_and_cse_repeats() {
     // SAFETY: this test owns its process (nextest).
     unsafe {
-        std::env::remove_var("VICTORY_SAMPLER_STATE");
+        std::env::set_var("VICTORY_SAMPLER_STATE", "0");
         std::env::remove_var("VICTORY_POINT_SNAP_SKIP_OWN");
         std::env::set_var("VICTORY_IMAGE_QUERY_CSE", "1");
     }
@@ -259,7 +261,7 @@ fn image_query_cse_skips_levels_for_lz_and_cse_repeats() {
 fn point_snap_explicit_lod_clamps_before_convert_f_to_s() {
     // SAFETY: this test owns its process (nextest).
     unsafe {
-        std::env::remove_var("VICTORY_SAMPLER_STATE");
+        std::env::set_var("VICTORY_SAMPLER_STATE", "0");
         std::env::remove_var("VICTORY_POINT_SNAP_SKIP_OWN");
         std::env::remove_var("VICTORY_POINT_SNAP");
     }
