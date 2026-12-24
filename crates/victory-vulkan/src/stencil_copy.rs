@@ -53,6 +53,20 @@ fn staging(commands: &CommandBuffer<'_>, bytes: u64) -> Option<vk::Buffer> {
     buffer
 }
 
+fn src_barrier_scope(
+    src_was: vk::ImageLayout,
+    src_writer: crate::target_layout::TargetWriter,
+) -> (vk::ImageLayout, vk::PipelineStageFlags2, vk::AccessFlags2) {
+    use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
+    let (src_stage, src_access) = if src_was == L::UNDEFINED || src_writer.is_empty() {
+        (S::ALL_COMMANDS, A::MEMORY_WRITE)
+    } else {
+        src_writer.src_scope()
+    };
+    let from = if src_was == L::UNDEFINED { L::GENERAL } else { src_was };
+    (from, src_stage, src_access)
+}
+
 /// Records the copy of `src` (an `R8_UINT` colour image in `GENERAL`, written
 /// by compute) into the stencil aspect of `dst` (left in `GENERAL`), over
 /// `extent` at the origin. Outside a render pass only.
@@ -63,6 +77,8 @@ pub fn record(commands: &CommandBuffer<'_>, src: vk::Image, dst: vk::Image, dst_
     }
     let bytes = u64::from(extent.0) * u64::from(extent.1);
     let Some(buffer) = staging(commands, bytes) else { return };
+    let (src_was, src_writer) = crate::target_layout::state_of(src);
+    let (src_from, src_stage, src_access) = src_barrier_scope(src_was, src_writer);
     let (dst_was, dst_writer) = crate::target_layout::state_of(dst);
     let (dst_stage, dst_src_access) = dst_writer.src_scope();
     let dst_aspect = crate::format::aspect(dst_format);
@@ -74,15 +90,15 @@ pub fn record(commands: &CommandBuffer<'_>, src: vk::Image, dst: vk::Image, dst_
             .image_extent(vk::Extent3D { width: extent.0, height: extent.1, depth: 1 })
     };
     let device = commands.device();
-    // The twin: compute wrote it; the staging buffer: the last copy read it.
+    // The twin: use tracked writer stage when known; the staging buffer: the last copy read it.
     let before = [
         vk::ImageMemoryBarrier2::default()
             .image(src)
             .subresource_range(sub(vk::ImageAspectFlags::COLOR))
-            .old_layout(L::GENERAL)
+            .old_layout(src_from)
             .new_layout(L::GENERAL)
-            .src_stage_mask(S::ALL_COMMANDS)
-            .src_access_mask(A::MEMORY_WRITE)
+            .src_stage_mask(src_stage)
+            .src_access_mask(src_access)
             .dst_stage_mask(S::COPY)
             .dst_access_mask(A::TRANSFER_READ),
         vk::ImageMemoryBarrier2::default()
@@ -97,14 +113,14 @@ pub fn record(commands: &CommandBuffer<'_>, src: vk::Image, dst: vk::Image, dst_
     ];
     let staged = [vk::BufferMemoryBarrier2::default()
         .buffer(buffer)
-        .size(vk::WHOLE_SIZE)
+        .size(bytes)
         .src_stage_mask(S::COPY)
         .src_access_mask(A::TRANSFER_READ | A::TRANSFER_WRITE)
         .dst_stage_mask(S::COPY)
         .dst_access_mask(A::TRANSFER_WRITE)];
     let written = [vk::BufferMemoryBarrier2::default()
         .buffer(buffer)
-        .size(vk::WHOLE_SIZE)
+        .size(bytes)
         .src_stage_mask(S::COPY)
         .src_access_mask(A::TRANSFER_WRITE)
         .dst_stage_mask(S::COPY)
@@ -130,4 +146,24 @@ pub fn record(commands: &CommandBuffer<'_>, src: vk::Image, dst: vk::Image, dst_
         device.cmd_pipeline_barrier2(commands.raw(), &vk::DependencyInfo::default().image_memory_barriers(&after));
     }
     crate::target_layout::set_writer(dst, L::GENERAL, crate::target_layout::TargetWriter::TRANSFER);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::src_barrier_scope;
+    use crate::target_layout::TargetWriter;
+    use ash::vk;
+
+    #[test]
+    fn src_barrier_scope_narrows_known_compute_writer_and_falls_back_when_unknown() {
+        let (from, stage, access) = src_barrier_scope(vk::ImageLayout::GENERAL, TargetWriter::COMPUTE);
+        assert_eq!(from, vk::ImageLayout::GENERAL);
+        assert_eq!(stage, vk::PipelineStageFlags2::COMPUTE_SHADER);
+        assert_eq!(access, vk::AccessFlags2::SHADER_WRITE);
+
+        let (from, stage, access) = src_barrier_scope(vk::ImageLayout::UNDEFINED, TargetWriter::NONE);
+        assert_eq!(from, vk::ImageLayout::GENERAL);
+        assert_eq!(stage, vk::PipelineStageFlags2::ALL_COMMANDS);
+        assert_eq!(access, vk::AccessFlags2::MEMORY_WRITE);
+    }
 }

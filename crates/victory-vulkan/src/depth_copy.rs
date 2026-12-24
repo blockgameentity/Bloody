@@ -220,6 +220,24 @@ fn pipeline_for(
     Ok((cache.pipe_layout, pipe))
 }
 
+/// Returns `(depth_load_op, dst_pre_barrier_access)`. The fullscreen triangle
+/// overwrites every pixel's depth unconditionally (`CompareOp::ALWAYS`,
+/// `depth_write_enable = true`, no discard), so `LOAD_OP_DONT_CARE` is always
+/// valid for depth inside `render_area`; `DEPTH_STENCIL_ATTACHMENT_READ` is
+/// only needed when an existing stencil plane must be preserved via `LOAD`.
+fn depth_load_and_access(
+    dst_was: vk::ImageLayout,
+    has_stencil: bool,
+) -> (vk::AttachmentLoadOp, vk::AccessFlags2) {
+    let dst_access = if has_stencil && dst_was != vk::ImageLayout::UNDEFINED {
+        vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+            | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+    } else {
+        vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+    };
+    (vk::AttachmentLoadOp::DONT_CARE, dst_access)
+}
+
 /// Records one fullscreen depth copy outside an active render pass.
 pub fn record(commands: &CommandBuffer<'_>, copy: &DepthCopy) {
     use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
@@ -261,6 +279,8 @@ pub fn record(commands: &CommandBuffer<'_>, copy: &DepthCopy) {
     };
     let src_aspect = crate::format::aspect(copy.src_format);
     let dst_aspect = crate::format::aspect(copy.dst_format);
+    let has_stencil = crate::format::has_depth_and_stencil(copy.dst_format);
+    let (depth_load, dst_access) = depth_load_and_access(dst_was, has_stencil);
     let before = [
         Barrier::Image {
             image: copy.src_image,
@@ -280,21 +300,15 @@ pub fn record(commands: &CommandBuffer<'_>, copy: &DepthCopy) {
             src: dst_stage,
             dst: S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
             src_access: dst_src_access,
-            dst_access: A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            dst_access,
         },
     ];
     commands.barrier(&before);
-    let depth_load = if dst_was == L::UNDEFINED {
-        vk::AttachmentLoadOp::DONT_CARE
-    } else {
-        vk::AttachmentLoadOp::LOAD
-    };
     let depth_att = vk::RenderingAttachmentInfo::default()
         .image_view(copy.dst_view)
         .image_layout(L::GENERAL)
         .load_op(depth_load)
         .store_op(vk::AttachmentStoreOp::STORE);
-    let has_stencil = crate::format::has_depth_and_stencil(copy.dst_format);
     let stencil_load = if dst_was == L::UNDEFINED {
         vk::AttachmentLoadOp::CLEAR
     } else {
@@ -425,5 +439,25 @@ mod tests {
             assert!(spv.len() >= 5);
             assert_eq!(spv[0], 0x0723_0203);
         }
+    }
+
+    #[test]
+    fn depth_load_is_dont_care_and_stencil_read_only_when_loaded() {
+        use vk::{AccessFlags2 as A, AttachmentLoadOp as L, ImageLayout as IL};
+        assert_eq!(
+            depth_load_and_access(IL::GENERAL, false),
+            (L::DONT_CARE, A::DEPTH_STENCIL_ATTACHMENT_WRITE)
+        );
+        assert_eq!(
+            depth_load_and_access(IL::UNDEFINED, true),
+            (L::DONT_CARE, A::DEPTH_STENCIL_ATTACHMENT_WRITE)
+        );
+        assert_eq!(
+            depth_load_and_access(IL::GENERAL, true),
+            (
+                L::DONT_CARE,
+                A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE
+            )
+        );
     }
 }

@@ -40,15 +40,17 @@
 
 mod commands;
 mod levels;
+mod reserve;
 mod submit;
 pub mod memory;
 pub mod plan;
 pub mod ring;
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ash::vk;
 use parking_lot::Mutex;
@@ -153,13 +155,13 @@ struct State {
 }
 
 /// Command buffers and the value counter, held across record + submit so
-/// values reach the queue in order.
+/// values reach the queue in order. Lists stay sorted by timeline value.
 struct Submit {
     pool: vk::CommandPool,
     /// `(timeline value, buffer)`: reusable once the timeline reached it.
-    free: Vec<(u64, vk::CommandBuffer)>,
+    free: VecDeque<(u64, vk::CommandBuffer)>,
     transfer_pool: Option<vk::CommandPool>,
-    free_transfer: Vec<(u64, vk::CommandBuffer)>,
+    free_transfer: VecDeque<(u64, vk::CommandBuffer)>,
     /// Highest timeline value submitted on `device.queue()`, awaited before
     /// the next async transfer submission so signals stay strictly monotonic.
     last_graphics_value: u64,
@@ -167,8 +169,6 @@ struct Submit {
     /// before the next graphics-queue staging submission even if a prior
     /// graphics frame already marked `TransferSync` waited.
     last_transfer_value: u64,
-    /// Last timeline value observed complete, to avoid redundant driver queries.
-    last_seen_done: u64,
     next: u64,
 }
 
@@ -178,20 +178,37 @@ enum Home {
     Overflow { id: u64 },
 }
 
+enum StagedBuffer {
+    Ring,
+    Overflow(Arc<HostBuffer>),
+}
+
 struct Staged {
-    buffer: Arc<HostBuffer>,
+    buffer: StagedBuffer,
     offset: u64,
     home: Home,
+}
+
+impl Staged {
+    #[inline]
+    fn buffer<'a>(&'a self, uploads: &'a Uploads) -> &'a HostBuffer {
+        match &self.buffer {
+            StagedBuffer::Ring => &uploads.ring,
+            StagedBuffer::Overflow(buffer) => buffer,
+        }
+    }
 }
 
 /// The staging ring and everything that submits from it.
 pub struct Uploads {
     device: ash::Device,
     limits: Limits,
-    ring: Arc<HostBuffer>,
+    ring: HostBuffer,
     overflow_max: u64,
     state: Mutex<State>,
     submit: Mutex<Submit>,
+    /// Highest timeline value observed complete across all staging callers.
+    last_seen_done: AtomicU64,
     timeline: Timeline,
 }
 
@@ -268,18 +285,18 @@ impl Uploads {
                 overflow_bytes: 0,
                 next_overflow: 0,
             }),
-            ring: Arc::new(ring),
+            ring,
             overflow_max,
             submit: Mutex::new(Submit {
                 pool,
-                free: Vec::new(),
+                free: VecDeque::new(),
                 transfer_pool,
-                free_transfer: Vec::new(),
+                free_transfer: VecDeque::new(),
                 last_graphics_value: 0,
                 last_transfer_value: 0,
-                last_seen_done: 0,
                 next: 0,
             }),
+            last_seen_done: AtomicU64::new(0),
             timeline,
         })
     }
@@ -391,174 +408,6 @@ impl Uploads {
         Ok(())
     }
 
-    /// Frees what the timeline has passed.
-    fn retire(&self) {
-        let Ok(done) = self.timeline.value() else {
-            return;
-        };
-        let gone: Vec<Arc<HostBuffer>> = {
-            let mut state = self.state.lock();
-            state.ring.retire(done);
-            let mut gone = Vec::new();
-            let mut at = 0;
-            while at < state.overflow.len() {
-                let o = &state.overflow[at];
-                // `strong_count == 1`: the writer that made it has let go
-                // (it seals the buffer before it drops its handle, so a
-                // sealed buffer can still be in the writer's hands).
-                if o.value.is_some_and(|v| v <= done) && Arc::strong_count(&o.buffer) == 1 {
-                    let o = state.overflow.swap_remove(at);
-                    state.overflow_bytes -= o.buffer.size().min(state.overflow_bytes);
-                    gone.push(o.buffer);
-                } else {
-                    at += 1;
-                }
-            }
-            gone
-        };
-        for buffer in gone {
-            if let Some(buffer) = Arc::into_inner(buffer) {
-                // SAFETY: the timeline passed the copy that read it and the
-                // list held the only handle.
-                unsafe { buffer.destroy(&self.device) };
-            }
-        }
-    }
-
-    /// A range of `plan.size` bytes: from the ring, or a one-off buffer.
-    fn reserve(&self, device: &Device, plan: &Plan) -> Result<Staged, String> {
-        let size = plan.size;
-        let big = size > self.ring.size() / BIG_FRACTION;
-        if !big {
-            // Fast path: allocate without a `vkGetSemaphoreCounterValue` ioctl
-            // when the ring has ample headroom and no overflow buffers await free.
-            let (fast_slot, need_retire) = {
-                let mut state = self.state.lock();
-                let need = !state.overflow.is_empty() || state.ring.used() > self.ring.size() / 2;
-                let slot = if !need { state.ring.alloc(size, plan.align) } else { None };
-                if slot.is_some() {
-                    RING_HIGH.fetch_max(state.ring.used(), Relaxed);
-                }
-                (slot, need || slot.is_none())
-            };
-            if let Some(slot) = fast_slot {
-                return Ok(Staged {
-                    buffer: Arc::clone(&self.ring),
-                    offset: slot.offset,
-                    home: Home::Ring { id: slot.id },
-                });
-            }
-            if need_retire {
-                self.retire();
-            }
-            let started = Instant::now();
-            let mut waited = false;
-            loop {
-                let (slot, oldest) = {
-                    let mut state = self.state.lock();
-                    let slot = state.ring.alloc(size, plan.align);
-                    if slot.is_some() {
-                        RING_HIGH.fetch_max(state.ring.used(), Relaxed);
-                    }
-                    (slot, state.ring.oldest_value())
-                };
-                if let Some(slot) = slot {
-                    return Ok(Staged {
-                        buffer: Arc::clone(&self.ring),
-                        offset: slot.offset,
-                        home: Home::Ring { id: slot.id },
-                    });
-                }
-                if !MAY_WAIT.with(Cell::get) || started.elapsed() >= RING_WAIT {
-                    break;
-                }
-                if !waited {
-                    waited = true;
-                    WAITS.fetch_add(1, Relaxed);
-                }
-                match oldest {
-                    Some(v) => {
-                        let _ = self.timeline.wait_up_to(v, Duration::from_millis(2));
-                    }
-                    None => std::thread::sleep(Duration::from_micros(200)),
-                }
-                self.retire();
-            }
-        } else {
-            self.retire();
-        }
-        self.overflow(device, size)
-    }
-
-    /// A one-off host buffer of `size` bytes, if the cap allows.
-    fn overflow(&self, device: &Device, size: u64) -> Result<Staged, String> {
-        {
-            let state = self.state.lock();
-            if state.overflow_bytes + size > self.overflow_max {
-                REFUSED.fetch_add(1, Relaxed);
-                return Err(format!(
-                    "staging ring full and {} MiB of one-off buffers in flight (VICTORY_STAGING_OVERFLOW_MIB)",
-                    state.overflow_bytes >> 20
-                ));
-            }
-        }
-        // Allocated outside the lock (a vkAllocateMemory is milliseconds).
-        let buffer = Arc::new(HostBuffer::new(device, size)?);
-        let mut state = self.state.lock();
-        let id = state.next_overflow;
-        state.next_overflow += 1;
-        state.overflow_bytes += buffer.size();
-        state.overflow.push(Overflow {
-            id,
-            buffer: Arc::clone(&buffer),
-            value: None,
-        });
-        OVERFLOWS.fetch_add(1, Relaxed);
-        OVERFLOW_BYTES.fetch_add(size, Relaxed);
-        Ok(Staged {
-            buffer,
-            offset: 0,
-            home: Home::Overflow { id },
-        })
-    }
-
-    fn seal(&self, home: &Home, value: u64) {
-        let mut state = self.state.lock();
-        match *home {
-            Home::Ring { id } => state.ring.seal(id, value),
-            Home::Overflow { id } => {
-                if let Some(o) = state.overflow.iter_mut().find(|o| o.id == id) {
-                    o.value = Some(value);
-                }
-            }
-        }
-    }
-
-    /// Writes the rows, records the copy and puts it on the queue.
-    fn copy(&self, device: &Device, job: Job<'_>) -> Result<(), String> {
-        let staged = self.reserve(device, &job.plan)?;
-        let written = (|| {
-            // SAFETY: the ring hands this range to this call alone, and the
-            // GPU reads it only after the submission below.
-            let dst = unsafe { staged.buffer.bytes_mut(staged.offset, job.plan.size) }
-                .ok_or_else(|| "the staging range is outside its buffer".to_owned())?;
-            plan::copy_rows(&job.plan, job.src, dst)
-                .ok_or_else(|| "the source is shorter than its rows".to_owned())
-        })();
-        let sent = written.and_then(|()| self.submit_copy(device, &job, &staged));
-        match sent {
-            Ok(value) => {
-                self.seal(&staged.home, value);
-                BYTES.fetch_add(job.plan.size, Relaxed);
-                Ok(())
-            }
-            Err(e) => {
-                // Never submitted: free at once.
-                self.seal(&staged.home, 0);
-                Err(e)
-            }
-        }
-    }
 }
 
 impl Drop for Uploads {
@@ -577,11 +426,7 @@ impl Drop for Uploads {
                     buffer.destroy(&self.device);
                 }
             }
-        }
-        // The ring buffer has no other holder at drop.
-        if let Some(ring) = Arc::get_mut(&mut self.ring) {
-            // SAFETY: idle above.
-            unsafe { ring.destroy_in_place(&self.device) };
+            self.ring.destroy_in_place(&self.device);
         }
     }
 }

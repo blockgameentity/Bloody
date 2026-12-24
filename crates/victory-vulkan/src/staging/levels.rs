@@ -15,6 +15,8 @@ use super::{BYTES, Job, UPLOADS, Uploads};
 use crate::device::Device;
 use crate::image::Image;
 
+const STACK_REGIONS: usize = 16;
+
 /// The planned levels of an upload and the staging bytes they take: each
 /// level's offset from the range's start, aligned to its plan's alignment.
 pub(super) fn layout(
@@ -22,12 +24,14 @@ pub(super) fn layout(
     (width, height, depth): (u32, u32, u32),
     levels: &[((u32, u32), &[u8])],
     limits: plan::Limits,
-) -> Result<(Vec<(Plan, u64)>, u64), String> {
-    let mut plans = Vec::with_capacity(levels.len());
+) -> Result<(smallvec::SmallVec<[(Plan, u64); STACK_REGIONS]>, u64), String> {
+    let block = crate::footprint::block_size(format)
+        .ok_or_else(|| format!("{format:?} has no known byte size"))?;
+    let mut plans = smallvec::SmallVec::with_capacity(levels.len());
     let mut total = 0u64;
     for &((mip, _), src) in levels {
         let (w, h, d) = plan::level_extent_3d(width, height, depth, mip);
-        let plan = plan::plan_3d(format, w, h, d, Rect::whole(w, h), limits)
+        let plan = plan::plan_3d_with_block(block, w, h, d, Rect::whole(w, h), limits)
             .ok_or_else(|| format!("{format:?} has no known byte size"))?;
         let need = plan.src_pitch * plan.rows;
         if (src.len() as u64) < need {
@@ -106,43 +110,52 @@ impl Uploads {
         levels: &[((u32, u32), &[u8])],
         to_layout: vk::ImageLayout,
     ) -> Result<(), String> {
+        if levels.is_empty() {
+            return Ok(());
+        }
         let d = image.description();
         if let Some(&((mip, layer), _)) =
             levels.iter().find(|((m, l), _)| *m >= d.mips || *l >= d.array_layers())
         {
             return Err(format!("mip {mip} layer {layer} is outside the image"));
         }
-        let (plans, total) = layout(d.format, (d.width, d.height, d.depth), levels, self.limits)?;
-        let Some(&(first, _)) = plans.first() else {
-            return Ok(());
-        };
-        if plans.len() == 1 {
+        // Single-level fast path: skip multi-level layout bookkeeping entirely.
+        if let &[((mip, layer), src)] = levels {
+            let (w, h, depth) = plan::level_extent_3d(d.width, d.height, d.depth, mip);
+            let plan = plan::plan_3d(d.format, w, h, depth, Rect::whole(w, h), self.limits)
+                .ok_or_else(|| format!("{:?} has no known byte size", d.format))?;
+            let need = plan.src_pitch * plan.rows;
+            if (src.len() as u64) < need {
+                return Err(format!("{} bytes for mip {mip}, which needs {need}", src.len()));
+            }
             let job = Job {
                 image,
                 from: vk::ImageLayout::UNDEFINED,
                 to: to_layout,
-                sub: levels[0].0,
-                plan: first,
-                src: levels[0].1,
+                sub: (mip, layer),
+                plan,
+                src,
             };
             self.copy(device, job)?;
             UPLOADS.fetch_add(1, Relaxed);
             return Ok(());
         }
+        let (plans, total) = layout(d.format, (d.width, d.height, d.depth), levels, self.limits)?;
+        let first = plans[0].0;
         let whole = Plan { size: total, ..first };
         let staged = self.reserve(device, &whole)?;
+        let buf = staged.buffer(self);
         let written = (|| {
             for (&(plan, at), &(_, src)) in plans.iter().zip(levels) {
                 // SAFETY: the ring hands this range to this call alone, and
                 // the GPU reads it only after the submission below.
-                let dst = unsafe { staged.buffer.bytes_mut(staged.offset + at, plan.size) }
+                let dst = unsafe { buf.bytes_mut(staged.offset + at, plan.size) }
                     .ok_or_else(|| "the staging range is outside its buffer".to_owned())?;
                 plan::copy_rows(&plan, src, dst).ok_or_else(|| "the source is shorter than its rows".to_owned())?;
             }
             Ok::<(), String>(())
         })();
         // Avoid heap allocation for typical mip chains (<= 16 levels).
-        const STACK_REGIONS: usize = 16;
         let sent = written.and_then(|()| {
             if plans.len() <= STACK_REGIONS {
                 let mut stack = [vk::BufferImageCopy::default(); STACK_REGIONS];

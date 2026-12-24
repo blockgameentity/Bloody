@@ -184,3 +184,95 @@ fn read_levels_returns_every_requested_level_tight() {
     assert_eq!(got[0], level1);
     assert_eq!(got[1], level0);
 }
+
+#[test]
+fn for_each_batch_coalesces_contiguous_and_batches_same_pair() {
+    use ash::vk::Handle as _;
+    let (a, b, c) = (
+        vk::Buffer::from_raw(1),
+        vk::Buffer::from_raw(2),
+        vk::Buffer::from_raw(3),
+    );
+    let m = |src, src_offset, dst, dst_offset, size| MemoryCopy {
+        src,
+        src_offset,
+        dst,
+        dst_offset,
+        size,
+        note: 0,
+    };
+    let copies = [
+        // Three contiguous slices (with a zero-sized entry in the middle) -> 1 region.
+        m(a, 0, b, 100, 16),
+        m(a, 999, c, 999, 0),
+        m(a, 16, b, 116, 32),
+        m(a, 48, b, 148, 8),
+        // Non-contiguous same pair -> same batch, 2nd region.
+        m(a, 256, b, 512, 64),
+        // Different pair -> new batch, never reordered.
+        m(b, 0, c, 0, 128),
+        // Back to (a, b) -> new batch after (b, c).
+        m(a, 320, b, 576, 32),
+    ];
+    let refs: Vec<&MemoryCopy> = copies.iter().collect();
+    let mut batches = Vec::new();
+    crate::copy_memory::for_each_batch(&refs, |src, dst, regions| {
+        batches.push((src, dst, regions.to_vec()));
+    });
+    assert_eq!(batches.len(), 3);
+    assert_eq!((batches[0].0, batches[0].1), (a, b));
+    assert_eq!(batches[0].2.len(), 2);
+    assert_eq!(
+        (batches[0].2[0].src_offset, batches[0].2[0].dst_offset, batches[0].2[0].size),
+        (0, 100, 56)
+    );
+    assert_eq!(
+        (batches[0].2[1].src_offset, batches[0].2[1].dst_offset, batches[0].2[1].size),
+        (256, 512, 64)
+    );
+    assert_eq!((batches[1].0, batches[1].1), (b, c));
+    assert_eq!(batches[1].2.len(), 1);
+    assert_eq!(batches[1].2[0].size, 128);
+    assert_eq!((batches[2].0, batches[2].1), (a, b));
+    assert_eq!(batches[2].2.len(), 1);
+    assert_eq!(
+        (batches[2].2[0].src_offset, batches[2].2[0].dst_offset, batches[2].2[0].size),
+        (320, 576, 32)
+    );
+}
+
+#[test]
+fn for_each_batch_splits_overlapping_self_copies() {
+    use ash::vk::Handle as _;
+    let buf = vk::Buffer::from_raw(7);
+    let m = |src_offset, dst_offset, size| MemoryCopy {
+        src: buf,
+        src_offset,
+        dst: buf,
+        dst_offset,
+        size,
+        note: 0,
+    };
+    // Self-copy `0->8 (8)` then `8->16 (8)` must NOT coalesce or share a call.
+    let overlapping = [m(0, 8, 8), m(8, 16, 8)];
+    let refs: Vec<&MemoryCopy> = overlapping.iter().collect();
+    let mut batches = Vec::new();
+    crate::copy_memory::for_each_batch(&refs, |src, dst, regions| {
+        batches.push((src, dst, regions.to_vec()));
+    });
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[0].2[0].size, 8);
+    assert_eq!(batches[1].2[0].size, 8);
+
+    // Disjoint contiguous self-copy `0->100 (8)` + `8->108 (8)` DOES coalesce.
+    let disjoint = [m(0, 100, 8), m(8, 108, 8)];
+    let refs: Vec<&MemoryCopy> = disjoint.iter().collect();
+    batches.clear();
+    crate::copy_memory::for_each_batch(&refs, |src, dst, regions| {
+        batches.push((src, dst, regions.to_vec()));
+    });
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].2.len(), 1);
+    assert_eq!(batches[0].2[0].size, 16);
+}
+

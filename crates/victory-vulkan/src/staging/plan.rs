@@ -144,7 +144,19 @@ pub fn plan_3d(
     rect: Rect,
     limits: Limits,
 ) -> Option<Plan> {
-    let (bw, bh, element) = crate::footprint::block_size(format)?;
+    let block = crate::footprint::block_size(format)?;
+    plan_3d_with_block(block, level_width, level_height, level_depth, rect, limits)
+}
+
+/// Like [`plan_3d`], using a pre-fetched `(block_w, block_h, element_bytes)`.
+pub(super) fn plan_3d_with_block(
+    (bw, bh, element): (u32, u32, u64),
+    level_width: u32,
+    level_height: u32,
+    level_depth: u32,
+    rect: Rect,
+    limits: Limits,
+) -> Option<Plan> {
     let (bw, bh) = (u64::from(bw), u64::from(bh));
     if rect.width == 0 || rect.height == 0 || level_depth == 0 {
         return None;
@@ -213,15 +225,32 @@ pub fn copy_rows(plan: &Plan, src: &[u8], dst: &mut [u8]) -> Option<()> {
         );
         return Some(());
     }
-    let (row, pitch, src_pitch) = (
-        plan.row_bytes as usize,
-        plan.pitch as usize,
-        plan.src_pitch as usize,
-    );
-    for r in 0..plan.rows as usize {
-        let from = first.checked_add(r.checked_mul(src_pitch)?)?;
-        let to = r * pitch;
-        dst[to..to + row].copy_from_slice(src.get(from..from.checked_add(row)?)?);
+    let rows = usize::try_from(plan.rows).ok()?;
+    if rows == 0 {
+        return Some(());
+    }
+    let row = usize::try_from(plan.row_bytes).ok()?;
+    let pitch = usize::try_from(plan.pitch).ok()?;
+    let src_pitch = usize::try_from(plan.src_pitch).ok()?;
+    let last_row = rows - 1;
+    let src_end = first.checked_add(last_row.checked_mul(src_pitch)?.checked_add(row)?)?;
+    if src.len() < src_end {
+        return None;
+    }
+    // `dst.len() >= size == last_row * pitch + row` was verified above, and
+    // `src.len() >= src_end` guarantees every row slice is in bounds.
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    for r in 0..rows {
+        // SAFETY: `r <= last_row`, so both spans lie inside `src` and `dst`,
+        // and Rust aliasing rules guarantee `src` and `dst` do not overlap.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src_ptr.add(first + r * src_pitch),
+                dst_ptr.add(r * pitch),
+                row,
+            );
+        }
     }
     Some(())
 }

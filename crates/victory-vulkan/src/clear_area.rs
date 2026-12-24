@@ -70,7 +70,7 @@ pub fn clip_rects(rects: &[[i32; 4]], extent: vk::Extent2D) -> Clipped {
         return Clipped::Whole;
     }
     let (w, h) = (i64::from(extent.width), i64::from(extent.height));
-    let mut out = Vec::with_capacity(rects.len());
+    let mut out = Vec::new();
     for &[l, t, r, b] in rects {
         let (l, t) = (i64::from(l).clamp(0, w), i64::from(t).clamp(0, h));
         let (r, b) = (i64::from(r).clamp(0, w), i64::from(b).clamp(0, h));
@@ -79,6 +79,9 @@ pub fn clip_rects(rects: &[[i32; 4]], extent: vk::Extent2D) -> Clipped {
         }
         if l == 0 && t == 0 && r == w && b == h {
             return Clipped::Whole;
+        }
+        if out.is_empty() {
+            out.reserve(rects.len());
         }
         out.push(vk::Rect2D {
             offset: vk::Offset2D { x: l as i32, y: t as i32 },

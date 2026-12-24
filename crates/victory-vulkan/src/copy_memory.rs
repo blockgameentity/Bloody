@@ -36,11 +36,98 @@ pub struct MemoryCopy {
     pub note: u64,
 }
 
+fn ranges_overlap(a_start: u64, a_size: u64, b_start: u64, b_size: u64) -> bool {
+    let a_end = a_start.saturating_add(a_size);
+    let b_end = b_start.saturating_add(b_size);
+    a_start < b_end && b_start < a_end
+}
+
+/// Whether `next` can be placed in the same `vkCmdCopyBuffer` call as `batch`
+/// (same `(src, dst)` buffers). For self-copies (`src == dst`), checks that
+/// the union of source regions does not overlap the union of destination
+/// regions (`VUID-vkCmdCopyBuffer-pRegions-00117`).
+fn can_batch_into(batch: &[vk::BufferCopy], next: &MemoryCopy, same_buffer: bool) -> bool {
+    if !same_buffer {
+        return true;
+    }
+    !ranges_overlap(next.src_offset, next.size, next.dst_offset, next.size)
+        && batch.iter().all(|b| {
+            !ranges_overlap(b.src_offset, b.size, next.dst_offset, next.size)
+                && !ranges_overlap(b.dst_offset, b.size, next.src_offset, next.size)
+        })
+}
+
+/// Tries to merge `next` into `prev` when both source and destination byte
+/// ranges are immediately contiguous. Callers must check [`can_batch_into`]
+/// first so merged self-copy ranges remain disjoint.
+fn try_coalesce(prev: &mut vk::BufferCopy, next: &MemoryCopy) -> bool {
+    let Some(src_end) = prev.src_offset.checked_add(prev.size) else {
+        return false;
+    };
+    let Some(dst_end) = prev.dst_offset.checked_add(prev.size) else {
+        return false;
+    };
+    if src_end != next.src_offset || dst_end != next.dst_offset {
+        return false;
+    }
+    let Some(new_size) = prev.size.checked_add(next.size) else {
+        return false;
+    };
+    prev.size = new_size;
+    true
+}
+
+/// Groups consecutive non-zero `copies` into coalesced `vkCmdCopyBuffer`
+/// batches, calling `emit(src, dst, regions)` for each batch in order.
+pub(crate) fn for_each_batch(
+    copies: &[&MemoryCopy],
+    mut emit: impl FnMut(vk::Buffer, vk::Buffer, &[vk::BufferCopy]),
+) {
+    let mut cur: Option<(vk::Buffer, vk::Buffer)> = None;
+    let mut batch: smallvec::SmallVec<[vk::BufferCopy; 16]> = smallvec::SmallVec::new();
+    for c in copies {
+        if c.size == 0 {
+            continue;
+        }
+        let pair = (c.src, c.dst);
+        let same_buffer = c.src == c.dst;
+        if cur == Some(pair) && can_batch_into(&batch, c, same_buffer) {
+            if let Some(last) = batch.last_mut()
+                && try_coalesce(last, c)
+            {
+                continue;
+            }
+            batch.push(vk::BufferCopy {
+                src_offset: c.src_offset,
+                dst_offset: c.dst_offset,
+                size: c.size,
+            });
+            continue;
+        }
+        if let Some((src, dst)) = cur.replace(pair) {
+            emit(src, dst, &batch);
+            batch.clear();
+        }
+        batch.push(vk::BufferCopy {
+            src_offset: c.src_offset,
+            dst_offset: c.dst_offset,
+            size: c.size,
+        });
+    }
+    if let Some((src, dst)) = cur {
+        emit(src, dst, &batch);
+    }
+}
+
 /// Records a run of copies, between a barrier that makes what ran before
 /// visible to them and one that makes them visible to what runs after. The
 /// copies in a run are of different ranges and need nothing between them: a
 /// title's compressor issues dozens in a row, and the replay gathers them
 /// (a copy recorded inside a rendering pass waits for the pass to close).
+///
+/// Consecutive copies sharing `(src, dst)` are batched into one
+/// `vkCmdCopyBuffer` call, and immediately contiguous ranges are coalesced
+/// into a single `VkBufferCopy` region.
 pub fn record_run(commands: &CommandBuffer<'_>, copies: &[&MemoryCopy]) {
     use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
     if commands.pass_is_open() || copies.iter().all(|c| c.size == 0) {
@@ -62,9 +149,15 @@ pub fn record_run(commands: &CommandBuffer<'_>, copies: &[&MemoryCopy]) {
         dst_access: A::MEMORY_READ | A::MEMORY_WRITE,
     };
     commands.barrier(&[pre]);
-    for c in copies {
-        commands.copy_buffer(c.src, c.src_offset, c.dst, c.dst_offset, c.size);
-    }
+    for_each_batch(copies, |src, dst, regions| {
+        // SAFETY: recording is open outside a pass; both buffers are valid and
+        // synchronized by `pre`/`post`, and `regions` borrows for the call.
+        unsafe {
+            commands
+                .device()
+                .cmd_copy_buffer(commands.raw(), src, dst, regions);
+        }
+    });
     commands.barrier(&[post]);
 }
 
@@ -380,7 +473,15 @@ pub fn record_to_buffer(commands: &CommandBuffer<'_>, r: &ImageToBuffer) {
         writer.union(crate::target_layout::TargetWriter::TRANSFER)
     };
     crate::target_layout::set_writer(r.image, L::GENERAL, next_writer);
-    let regions = regions(r);
+    let single;
+    let owned;
+    let regions: &[vk::BufferImageCopy] = if r.grid.0 == 0 || r.grid.1 == 0 {
+        single = [region(r)];
+        &single
+    } else {
+        owned = regions(r);
+        &owned
+    };
     // SAFETY: recording is open outside a pass, the image is in `GENERAL`
     // (the barrier above), `buffer` is an import of the title's memory made
     // with `TRANSFER_DST` (the caller found it with `device_span`), and the
@@ -391,7 +492,7 @@ pub fn record_to_buffer(commands: &CommandBuffer<'_>, r: &ImageToBuffer) {
             r.image,
             L::GENERAL,
             r.buffer,
-            &regions,
+            regions,
         )
     };
     commands.barrier(&[Barrier::MemoryScoped {

@@ -197,24 +197,24 @@ fn barrier2(
     let (src, dst, src_access, dst_access) = match (opening, transfer_only) {
         (true, true) => (
             S::NONE,
-            S::ALL_TRANSFER,
+            S::COPY,
             vk::AccessFlags2::NONE,
             vk::AccessFlags2::TRANSFER_WRITE,
         ),
         (false, true) => (
-            S::ALL_TRANSFER,
+            S::COPY,
             S::NONE,
             vk::AccessFlags2::TRANSFER_WRITE,
             vk::AccessFlags2::NONE,
         ),
         (true, false) => (
             S::ALL_COMMANDS,
-            S::ALL_TRANSFER,
+            S::COPY,
             ALL_WRITES,
             vk::AccessFlags2::TRANSFER_WRITE,
         ),
         (false, false) => (
-            S::ALL_TRANSFER,
+            S::COPY,
             S::ALL_COMMANDS,
             vk::AccessFlags2::TRANSFER_WRITE,
             if to == vk::ImageLayout::GENERAL {

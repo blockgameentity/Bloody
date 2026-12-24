@@ -25,11 +25,56 @@ fn cross_queue_wait(other_queue_last: u64, done: u64) -> Option<u64> {
     (other_queue_last > done).then_some(other_queue_last)
 }
 
+fn pop_ready_cb(
+    list: &mut std::collections::VecDeque<(u64, vk::CommandBuffer)>,
+    done: u64,
+) -> Option<vk::CommandBuffer> {
+    if list.front().is_some_and(|&(v, _)| v <= done) {
+        list.pop_front().map(|(_, cb)| cb)
+    } else {
+        None
+    }
+}
+
+fn has_ready_cb(
+    list: &std::collections::VecDeque<(u64, vk::CommandBuffer)>,
+    done: u64,
+) -> bool {
+    list.front().is_some_and(|&(v, _)| v <= done)
+}
+
 impl Uploads {
     /// Records and submits; answers the timeline value the copy signals.
     pub(super) fn submit_copy(&self, device: &Device, job: &Job<'_>, staged: &Staged) -> Result<u64, String> {
         let region = [plan::region(&job.plan, staged.offset, job.image.format(), job.sub)];
         self.submit_regions(device, job.image, job.from, job.to, &region, staged)
+    }
+
+    fn take_or_alloc_cb(
+        &self,
+        pool: vk::CommandPool,
+        free_list: &mut std::collections::VecDeque<(u64, vk::CommandBuffer)>,
+        done: u64,
+        label: &str,
+    ) -> Result<vk::CommandBuffer, String> {
+        if let Some(cb) = pop_ready_cb(free_list, done) {
+            // SAFETY: the timeline passed its last submission, and the
+            // pool is externally synchronised by `submit`'s lock.
+            unsafe {
+                self.device
+                    .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
+            }
+            .map_err(|e| format!("vkResetCommandBuffer ({label}): {e}"))?;
+            Ok(cb)
+        } else {
+            let info = vk::CommandBufferAllocateInfo::default()
+                .command_pool(pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            // SAFETY: the pool is ours and locked.
+            Ok(unsafe { self.device.allocate_command_buffers(&info) }
+                .map_err(|e| format!("vkAllocateCommandBuffers ({label}): {e}"))?[0])
+        }
     }
 
     /// Records `region` (copies out of `staged`'s buffer into `image`, which
@@ -55,24 +100,18 @@ impl Uploads {
         } else {
             submit.last_transfer_value
         };
-        let mut done = submit.last_seen_done;
-        let has_ready_cb = {
+        let mut done = self.observed_done();
+        let (list_non_empty, ready) = {
             let list = if use_transfer_pool {
                 &submit.free_transfer
             } else {
                 &submit.free
             };
-            list.iter().any(|&(v, _)| v <= done)
+            (!list.is_empty(), has_ready_cb(list, done))
         };
-        let list_non_empty = if use_transfer_pool {
-            !submit.free_transfer.is_empty()
-        } else {
-            !submit.free.is_empty()
-        };
-        if (list_non_empty && !has_ready_cb) || other_last > done {
-            if let Ok(fresh) = self.timeline.value() {
+        if (list_non_empty && !ready) || other_last > done {
+            if let Ok(fresh) = self.poll_done() {
                 done = done.max(fresh);
-                submit.last_seen_done = done;
             }
         }
         let (pool, free_list) = if let Some(tp) = submit.transfer_pool.filter(|_| use_transfer_pool) {
@@ -80,28 +119,7 @@ impl Uploads {
         } else {
             (submit.pool, &mut submit.free)
         };
-        let cb = match free_list.iter().position(|&(v, _)| v <= done) {
-            Some(at) => {
-                let (_, cb) = free_list.swap_remove(at);
-                // SAFETY: the timeline passed its last submission, and the
-                // pool is externally synchronised by `submit`'s lock.
-                unsafe {
-                    self.device
-                        .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
-                }
-                .map_err(|e| format!("vkResetCommandBuffer (staging): {e}"))?;
-                cb
-            }
-            None => {
-                let info = vk::CommandBufferAllocateInfo::default()
-                    .command_pool(pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1);
-                // SAFETY: the pool is ours and locked.
-                unsafe { self.device.allocate_command_buffers(&info) }
-                    .map_err(|e| format!("vkAllocateCommandBuffers (staging): {e}"))?[0]
-            }
-        };
+        let cb = self.take_or_alloc_cb(pool, free_list, done, "staging")?;
         let value = submit.next + 1;
         let graphics_wait = cross_queue_wait(submit.last_graphics_value, done);
         let transfer_wait = cross_queue_wait(submit.last_transfer_value, done);
@@ -112,7 +130,7 @@ impl Uploads {
             from,
             to_layout,
             region,
-            staged.buffer.buffer(),
+            staged.buffer(self).buffer(),
             use_transfer_queue,
         );
         let sent = recorded.and_then(|()| {
@@ -182,17 +200,17 @@ impl Uploads {
                 }
                 submit.next = value;
                 if use_transfer_pool {
-                    submit.free_transfer.push((value, cb));
+                    submit.free_transfer.push_back((value, cb));
                 } else {
-                    submit.free.push((value, cb));
+                    submit.free.push_back((value, cb));
                 }
                 Ok(value)
             }
             Err(e) => {
                 if use_transfer_pool {
-                    submit.free_transfer.push((0, cb));
+                    submit.free_transfer.push_front((0, cb));
                 } else {
-                    submit.free.push((0, cb));
+                    submit.free.push_front((0, cb));
                 }
                 Err(e)
             }
@@ -211,29 +229,16 @@ impl Uploads {
         if from == vk::ImageLayout::GENERAL {
             return Ok(());
         }
-        let done = self.timeline.value().unwrap_or(0);
-        let cb = match submit.free.iter().position(|&(v, _)| v <= done) {
-            Some(at) => {
-                let (_, cb) = submit.free.swap_remove(at);
-                // SAFETY: the timeline passed its last submission, and the
-                // pool is externally synchronised by `submit`'s lock.
-                unsafe {
-                    self.device
-                        .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
-                }
-                .map_err(|e| format!("vkResetCommandBuffer (transition): {e}"))?;
-                cb
+        let mut done = self.observed_done();
+        let need_poll = (!submit.free.is_empty() && !has_ready_cb(&submit.free, done))
+            || submit.last_transfer_value > done;
+        if need_poll {
+            if let Ok(fresh) = self.poll_done() {
+                done = done.max(fresh);
             }
-            None => {
-                let info = vk::CommandBufferAllocateInfo::default()
-                    .command_pool(submit.pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1);
-                // SAFETY: the pool is ours and locked.
-                unsafe { self.device.allocate_command_buffers(&info) }
-                    .map_err(|e| format!("vkAllocateCommandBuffers (transition): {e}"))?[0]
-            }
-        };
+        }
+        let pool = submit.pool;
+        let cb = self.take_or_alloc_cb(pool, &mut submit.free, done, "transition")?;
         let value = submit.next + 1;
         let transfer_wait = cross_queue_wait(submit.last_transfer_value, done);
         let recorded =
@@ -268,12 +273,12 @@ impl Uploads {
             Ok(()) => {
                 submit.last_graphics_value = value;
                 submit.next = value;
-                submit.free.push((value, cb));
+                submit.free.push_back((value, cb));
                 crate::target_layout::set(image.handle(), vk::ImageLayout::GENERAL);
                 Ok(())
             }
             Err(e) => {
-                submit.free.push((0, cb));
+                submit.free.push_front((0, cb));
                 Err(e)
             }
         }
@@ -282,7 +287,9 @@ impl Uploads {
 
 #[cfg(test)]
 mod tests {
-    use super::cross_queue_wait;
+    use super::{cross_queue_wait, has_ready_cb, pop_ready_cb};
+    use ash::vk::{self, Handle as _};
+    use std::collections::VecDeque;
 
     #[test]
     fn cross_queue_waits_enforce_strict_monotonicity_both_directions() {
@@ -295,5 +302,25 @@ mod tests {
         // Transfer -> graphics: graphics staging upload waits for unreached
         // transfer value even after a frame submit marked TransferSync waited.
         assert_eq!(cross_queue_wait(100, 99), Some(100));
+    }
+
+    #[test]
+    fn ready_cb_deque_recycles_in_o1_order() {
+        let mut q = VecDeque::new();
+        assert!(!has_ready_cb(&q, 10));
+        assert_eq!(pop_ready_cb(&mut q, 10), None);
+        let c1 = vk::CommandBuffer::from_raw(1);
+        let c2 = vk::CommandBuffer::from_raw(2);
+        let c3 = vk::CommandBuffer::from_raw(3);
+        q.push_back((5, c1));
+        q.push_back((9, c2));
+        // Failed submit goes to the front for immediate reuse.
+        q.push_front((0, c3));
+        assert!(has_ready_cb(&q, 0));
+        assert_eq!(pop_ready_cb(&mut q, 0), Some(c3));
+        assert!(!has_ready_cb(&q, 4));
+        assert_eq!(pop_ready_cb(&mut q, 5), Some(c1));
+        assert_eq!(pop_ready_cb(&mut q, 5), None);
+        assert_eq!(pop_ready_cb(&mut q, 9), Some(c2));
     }
 }

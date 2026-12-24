@@ -203,7 +203,8 @@ pub(crate) fn host_upload_levels(
     }
     let description = image.description();
     let aspect = crate::format::aspect(description.format);
-    let mut regions = Vec::with_capacity(levels.len());
+    let mut regions: smallvec::SmallVec<[vk::MemoryToImageCopy; 16]> =
+        smallvec::SmallVec::with_capacity(levels.len());
     let mut total_bytes = 0u64;
     for &((mip, layer), rows) in levels {
         if mip >= description.mips || layer >= description.array_layers() {

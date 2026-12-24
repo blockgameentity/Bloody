@@ -95,6 +95,41 @@ pub fn record(commands: &CommandBuffer<'_>, r: &ImageRegion) {
     } else {
         src_was
     };
+    let to_aspect = crate::format::aspect(r.to_format);
+    let attach_access = if to_aspect.contains(vk::ImageAspectFlags::COLOR) {
+        A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE
+    } else {
+        A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE
+    };
+    if r.from == r.to {
+        commands.barrier(&[Barrier::Image {
+            image: r.from,
+            aspect: crate::format::aspect(r.from_format) | to_aspect,
+            from: src_from,
+            to: L::GENERAL,
+            src: src_stage | dst_stage,
+            dst: S::COPY,
+            src_access: src_access | dst_src_access,
+            dst_access: A::TRANSFER_READ | A::TRANSFER_WRITE,
+        }]);
+        commands.copy_image_regions(r.from, r.to, &[region(r)]);
+        crate::target_layout::set_writer(r.to, L::GENERAL, crate::target_layout::TargetWriter::TRANSFER);
+        commands.barrier(&[Barrier::Image {
+            image: r.to,
+            aspect: to_aspect,
+            from: L::GENERAL,
+            to: L::GENERAL,
+            src: S::COPY,
+            dst: S::ALL_COMMANDS,
+            src_access: A::TRANSFER_WRITE,
+            dst_access: A::SHADER_READ
+                | A::SHADER_WRITE
+                | A::TRANSFER_READ
+                | A::TRANSFER_WRITE
+                | attach_access,
+        }]);
+        return;
+    }
     let before = [
         Barrier::Image {
             image: r.from,
@@ -102,17 +137,17 @@ pub fn record(commands: &CommandBuffer<'_>, r: &ImageRegion) {
             from: src_from,
             to: L::GENERAL,
             src: src_stage,
-            dst: S::ALL_TRANSFER,
+            dst: S::COPY,
             src_access,
             dst_access: A::TRANSFER_READ,
         },
         Barrier::Image {
             image: r.to,
-            aspect: crate::format::aspect(r.to_format),
+            aspect: to_aspect,
             from: dst_was,
             to: L::GENERAL,
             src: dst_stage,
-            dst: S::ALL_TRANSFER,
+            dst: S::COPY,
             src_access: dst_src_access,
             dst_access: A::TRANSFER_WRITE,
         },
@@ -120,18 +155,12 @@ pub fn record(commands: &CommandBuffer<'_>, r: &ImageRegion) {
     commands.barrier(&before);
     commands.copy_image_regions(r.from, r.to, &[region(r)]);
     crate::target_layout::set_writer(r.to, L::GENERAL, crate::target_layout::TargetWriter::TRANSFER);
-    let to_aspect = crate::format::aspect(r.to_format);
-    let attach_access = if to_aspect.contains(vk::ImageAspectFlags::COLOR) {
-        A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE
-    } else {
-        A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE
-    };
     let after = Barrier::Image {
         image: r.to,
         aspect: to_aspect,
         from: L::GENERAL,
         to: L::GENERAL,
-        src: S::ALL_TRANSFER,
+        src: S::COPY,
         dst: S::ALL_GRAPHICS | S::COMPUTE_SHADER | S::ALL_TRANSFER,
         src_access: A::TRANSFER_WRITE,
         dst_access: A::SHADER_READ
@@ -149,7 +178,7 @@ pub fn record(commands: &CommandBuffer<'_>, r: &ImageRegion) {
         aspect: crate::format::aspect(r.from_format),
         from: L::GENERAL,
         to: src_from,
-        src: S::ALL_TRANSFER,
+        src: S::COPY,
         dst: S::ALL_COMMANDS,
         src_access: A::NONE,
         dst_access: A::NONE,
