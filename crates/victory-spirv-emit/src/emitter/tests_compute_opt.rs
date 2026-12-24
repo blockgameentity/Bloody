@@ -415,10 +415,15 @@ fn speculation_hoists_guarded_resolves_of_sibling_arms() {
     // The same two sites but without the role are never speculated: the old behaviour.
     assert_eq!(compute_opt_lca::run_with(two.clone(), &Roles { table: vec![tbl2], ..Roles::default() }, true), two);
 
-    // Five sites on arms a path takes one of: not anticipated, hoisted only when speculation is on.
-    let (many, tbl3) = ladder_resolves(5);
+    // Five conditional sites in a row: a chain, too short to be worth a call ahead of its first condition.
+    let (chain, tbl5) = ladder_resolves(5);
+    let roles5 = Roles { table: vec![tbl5], speculable: vec![tbl5], ..Roles::default() };
+    assert_eq!(compute_opt_lca::run_with(chain.clone(), &roles5, true), chain);
+
+    // Nine of them, none on every path: hoisted only when speculation is on.
+    let (many, tbl3) = ladder_resolves(9);
     assert_eq!(validate(&many), None);
-    assert_eq!(count_op(&many, Op::FunctionCall), 5);
+    assert_eq!(count_op(&many, Op::FunctionCall), 9);
     let roles3 = Roles { table: vec![tbl3], speculable: vec![tbl3], ..Roles::default() };
     assert_eq!(compute_opt_lca::run_with(many.clone(), &roles3, false), many, "no speculation without the switch");
     assert_eq!(
@@ -429,6 +434,88 @@ fn speculation_hoists_guarded_resolves_of_sibling_arms() {
     let out = compute_opt_lca::run_with(many, &roles3, true);
     assert_eq!(validate(&out), None, "hoisted module valid");
     assert_eq!(count_op(&out, Op::FunctionCall), 1);
+}
+
+/// A repeat every path makes moves up only a few dominator levels (`MAX_GAP`) under
+/// `VICTORY_RESOLVE_SPECULATE`: further, its result stays live too long. The opt-in pass has no such limit.
+#[test]
+fn a_repeat_every_path_makes_is_not_hoisted_far() {
+    for (levels, moved) in [(1, true), (3, true), (12, false)] {
+        let (spirv, tbl) = deep_arms(levels);
+        assert_eq!(validate(&spirv), None);
+        let roles = Roles { table: vec![tbl], ..Roles::default() };
+        let late = compute_opt_lca::run_with(spirv.clone(), &roles, true);
+        assert_eq!(validate(&late), None);
+        assert_eq!(count_op(&late, Op::FunctionCall), if moved { 1 } else { 2 }, "{levels} levels");
+        assert_eq!(count_op(&compute_opt_lca::run(spirv, &roles), Op::FunctionCall), 1);
+    }
+}
+
+/// `if (sel == 0) { levels diamonds; call } else { levels diamonds; call }`, the calls equal: both paths make one.
+fn deep_arms(levels: usize) -> (Vec<u8>, u32) {
+    let (mut m, main) = base_module(ExecutionModel::GlCompute);
+    let (void, u32_, bool_ty, f_main, f_tbl, ptr_wg) = (m.id(), m.id(), m.id(), m.id(), m.id(), m.id());
+    m.op(Op::TypeVoid, None, Some(void), &[]);
+    m.op(Op::TypeInt, None, Some(u32_), &[32, 0]);
+    m.op(Op::TypeBool, None, Some(bool_ty), &[]);
+    m.op(Op::TypeFunction, None, Some(f_main), &[void.0]);
+    m.op(Op::TypeFunction, None, Some(f_tbl), &[u32_.0, u32_.0]);
+    m.op(Op::TypePointer, None, Some(ptr_wg), &[StorageClass::Workgroup as u32, u32_.0]);
+    let (c0, wg, tbl) = (m.id(), m.id(), m.id());
+    m.op(Op::Constant, Some(u32_), Some(c0), &[0]);
+    m.op(Op::Variable, Some(ptr_wg), Some(wg), &[StorageClass::Workgroup as u32]);
+    m.op(Op::Function, Some(u32_), Some(tbl), &[function_control::DONT_INLINE, f_tbl.0]);
+    let (p, hl) = (m.id(), m.id());
+    m.op(Op::FunctionParameter, Some(u32_), Some(p), &[]);
+    m.op(Op::Label, None, Some(hl), &[]);
+    m.op(Op::ReturnValue, None, None, &[p.0]);
+    m.op(Op::FunctionEnd, None, None, &[]);
+    m.op(Op::Function, Some(void), Some(main), &[function_control::NONE, f_main.0]);
+    let (entry, sel, c, end) = (m.id(), m.id(), m.id(), m.id());
+    m.op(Op::Label, None, Some(entry), &[]);
+    m.op(Op::Load, Some(u32_), Some(sel), &[wg.0]);
+    m.op(Op::IEqual, Some(bool_ty), Some(c), &[sel.0, c0.0]);
+    let arms = [m.id(), m.id()];
+    m.op(Op::SelectionMerge, None, None, &[end.0, 0]);
+    m.op(Op::BranchConditional, None, None, &[c.0, arms[0].0, arms[1].0]);
+    for arm in arms {
+        m.op(Op::Label, None, Some(arm), &[]);
+        for _ in 0..levels {
+            let (then_b, merge) = (m.id(), m.id());
+            m.op(Op::SelectionMerge, None, None, &[merge.0, 0]);
+            m.op(Op::BranchConditional, None, None, &[c.0, then_b.0, merge.0]);
+            m.op(Op::Label, None, Some(then_b), &[]);
+            m.op(Op::Store, None, None, &[wg.0, c0.0]);
+            m.op(Op::Branch, None, None, &[merge.0]);
+            m.op(Op::Label, None, Some(merge), &[]);
+        }
+        let r = m.id();
+        m.op(Op::FunctionCall, Some(u32_), Some(r), &[tbl.0, c0.0]);
+        m.op(Op::Store, None, None, &[wg.0, r.0]);
+        m.op(Op::Branch, None, None, &[end.0]);
+    }
+    m.op(Op::Label, None, Some(end), &[]);
+    m.op(Op::Return, None, None, &[]);
+    m.op(Op::FunctionEnd, None, None, &[]);
+    (m.finish(), tbl.0)
+}
+
+/// The late hoist runs by default (`VICTORY_RESOLVE_SPECULATE=0` turns it off), in compute modules only.
+#[test]
+fn the_late_hoist_is_on_by_default_for_compute_only() {
+    compute_opt::force_speculate(None);
+    if std::env::var_os("VICTORY_RESOLVE_SPECULATE").is_none() && std::env::var_os("VICTORY_PTR_CHECK").is_none() {
+        assert!(compute_opt::speculate());
+    }
+    let (spirv, tbl) = ladder_resolves(9);
+    let roles = Roles { table: vec![tbl], speculable: vec![tbl], ..Roles::default() };
+    for (on, stage, calls) in [(true, Stage::Compute, 1), (false, Stage::Compute, 9), (true, Stage::Pixel, 9)] {
+        compute_opt::force_speculate(Some(on));
+        let mut out = spirv.clone();
+        compute_opt::apply_speculate(stage, &mut out, &roles);
+        assert_eq!(count_op(&out, Op::FunctionCall), calls, "on {on}, {stage:?}");
+    }
+    compute_opt::force_speculate(None);
 }
 
 /// `n` sibling arms of a switch (`n - 1` cases and a default), each calling the helper with one constant

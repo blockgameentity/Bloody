@@ -39,6 +39,19 @@ const OP_SWITCH: u32 = Op::Switch as u32;
 /// several of them (one per store of a skinning kernel), and the call is a chain of dependent loads.
 const SPECULATE_MIN_SITES: usize = 3;
 
+/// The limits of the hoist under `VICTORY_RESOLVE_SPECULATE`, from device timings (RTX 4090, 2026-12-24). A moved
+/// resolve saves calls, but its result stays live from the new place to the last use.
+///
+/// A repeat every path makes moves up at most this many dominator levels: moves over 1-5 levels won 4-7 %, moves over
+/// 8 and 11 levels cost the raymarch gathers (168 registers) 4-5 %.
+const MAX_GAP: usize = 5;
+/// The same for a repeat a path may not need: the meshlet culls win 12-14 % over 6-9 levels, the tile passes
+/// that lost moved theirs over 11-25.
+const MAX_SPECULATIVE_GAP: usize = 10;
+/// A chain of conditional sites (one path meets them all) is no divergent choice between arms: ahead of its
+/// condition the call only pays off when there are at least this many.
+const SPECULATE_MIN_CHAIN: usize = 8;
+
 type CallKey = (u32, u32, Vec<u32>);
 
 pub(crate) fn run(spirv: Vec<u8>, roles: &Roles) -> Vec<u8> {
@@ -84,6 +97,31 @@ fn anticipated(succ: &[Vec<usize>], from: usize, sites: &[(usize, usize, u32)]) 
         }
     }
     true
+}
+
+/// The most blocks of `sites` one path from `from` meets, back edges left out.
+fn sites_on_a_path(succ: &[Vec<usize>], from: usize, sites: &[(usize, usize, u32)]) -> usize {
+    let mut own = vec![0usize; succ.len()];
+    for &(bi, _, _) in sites {
+        own[bi] = 1;
+    }
+    // Depth first: a block's count is known once all its successors are (`None` still open: a back edge).
+    let (mut best, mut seen) = (vec![None; succ.len()], vec![false; succ.len()]);
+    let mut stack = vec![(from, 0usize)];
+    seen[from] = true;
+    while let Some((u, next)) = stack.last_mut() {
+        if let Some(&v) = succ[*u].get(*next) {
+            *next += 1;
+            if !seen[v] {
+                seen[v] = true;
+                stack.push((v, 0));
+            }
+        } else {
+            best[*u] = Some(own[*u] + succ[*u].iter().filter_map(|&v| best[v]).max().unwrap_or(0));
+            stack.pop();
+        }
+    }
+    best[from].unwrap_or(0)
 }
 
 fn lca_blk(idom: &[usize], depth: &[usize], mut a: usize, mut b: usize) -> usize {
@@ -308,7 +346,19 @@ fn hoist_round(spirv: &[u8], roles: &Roles, speculate: bool) -> Option<Vec<u8>> 
         // A repeat the path may not need: only the guarded `_root` resolves, and only when there are enough
         // of them that one call ahead of the branch is cheaper than the one or two a path makes.
         let speculative = speculate && sites.len() >= SPECULATE_MIN_SITES && roles.speculable.contains(&key.1);
-        if !args_ok || !(speculative || anticipated(&succ, lca, &sites)) {
+        if !args_ok {
+            continue;
+        }
+        let gap = sites.iter().map(|&(bi, _, _)| depth[bi] - depth[lca]).min().unwrap_or(0);
+        let wanted = if anticipated(&succ, lca, &sites) {
+            !speculate || gap <= MAX_GAP
+        } else {
+            speculative && gap <= MAX_SPECULATIVE_GAP && {
+                let path = sites_on_a_path(&succ, lca, &sites);
+                sites.len() > path || path >= SPECULATE_MIN_CHAIN
+            }
+        };
+        if !wanted {
             continue;
         }
         moving_res.insert(sites[0].2);

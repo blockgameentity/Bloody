@@ -48,6 +48,11 @@ struct CseKey {
 }
 
 pub(crate) fn run(spirv: &[u8]) -> Option<Vec<u8>> {
+    run_with(spirv, true)
+}
+
+/// [`run`]; `prune`: also fold the branches the pass left constant ([`super::dead_branches::fold`]).
+pub(crate) fn run_with(spirv: &[u8], prune: bool) -> Option<Vec<u8>> {
     if spirv.len() < 20 || spirv.len() % 4 != 0 {
         return None;
     }
@@ -72,7 +77,8 @@ pub(crate) fn run(spirv: &[u8]) -> Option<Vec<u8>> {
     } else {
         spirv.to_vec()
     };
-    if let Some(folded) = super::dead_branches::fold(&bytes)
+    if prune
+        && let Some(folded) = super::dead_branches::fold(&bytes)
         && folded.len() <= bytes.len()
     {
         bytes = folded;

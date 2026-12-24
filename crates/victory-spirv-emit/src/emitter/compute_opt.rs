@@ -11,7 +11,8 @@
 //! 4. `inline_auto::pinned_ids`: keeps `ptr_check_search` `DontInline` for compute
 //!    shaders unless `VICTORY_GUARD_SPLIT_SEARCH=0`, avoiding huge loop/helper bloat.
 //!
-//! Default off (`VICTORY_COMPUTE_OPT` unset or `!= "1"`). Keyed in both
+//! Default off (`VICTORY_COMPUTE_OPT` unset or `!= "1"`), except that `VICTORY_RESOLVE_SPECULATE`
+//! (default on) runs 2 and then 1 at the late step ([`apply_speculate`]). Both are keyed in both
 //! `victory_shaders::emitter::KEYED` and `victory_shaders::fast_cache::PROBE_VARS`.
 
 use victory_spirv::ops::{ExecutionModel, Op};
@@ -63,20 +64,21 @@ pub(crate) fn force_speculate(on: Option<bool>) {
     FORCE_SPEC.with(|f| f.set(on));
 }
 
-/// `VICTORY_RESOLVE_SPECULATE=1` (off by default, keyed in both shader caches): in a compute module
-/// the LCA hoist also runs without `VICTORY_COMPUTE_OPT`, and it hoists the guarded `_root` table
-/// resolves (`roles.speculable`) that sit in sibling arms (a uniform `if (view == A) .. else ..`
-/// repeated at every store of a skinning kernel) onto a block that dominates them all, although a path
-/// takes only one arm. The call is pure and range-checked inside (a table pointer under 64 KiB or an
-/// offset past the table's reach gives zeros), so the extra call on a path costs one resolve where its
-/// own arms repeat it at every site. With the pointer guard off (`VICTORY_PTR_CHECK=0`) nothing bounds
-/// the offset, so the switch does nothing there.
+/// `VICTORY_RESOLVE_SPECULATE` (default on since 2026-12-24, `=0` = off; keyed in both shader caches): in a
+/// compute module the SSA pass and the LCA hoist also run without `VICTORY_COMPUTE_OPT`, and the hoist moves
+/// the guarded `_root` table resolves (`roles.speculable`) that sit in sibling arms (a uniform
+/// `if (view == A) .. else ..` repeated at every store of a skinning kernel) onto a block that dominates them
+/// all, although a path takes only one arm. The call is pure and range-checked inside (a table pointer under
+/// 64 KiB or an offset past the table's reach gives zeros), so the extra call on a path costs one resolve
+/// where its own arms repeat it at every site; lanes that diverge into the arms paid for each of them anyway.
+/// With the pointer guard off (`VICTORY_PTR_CHECK=0`) nothing bounds the offset, so the switch does nothing
+/// there.
 pub(crate) fn speculate() -> bool {
     #[cfg(test)]
     if let Some(on) = FORCE_SPEC.with(|f| f.get()) {
         return on;
     }
-    std::env::var_os("VICTORY_RESOLVE_SPECULATE").is_some_and(|v| v == "1") && super::ptr_check::enabled()
+    std::env::var_os("VICTORY_RESOLVE_SPECULATE").is_none_or(|v| v != "0") && super::ptr_check::enabled()
 }
 
 /// Hoists duplicate `roles.table` resolves to their nearest common dominator
@@ -98,7 +100,7 @@ pub(crate) fn apply_speculate(stage: Stage, spirv: &mut Vec<u8>, roles: &Roles) 
         return;
     }
     if !enabled() {
-        ssa_fold(spirv);
+        ssa_fold(spirv, false);
     }
     let orig = std::mem::take(spirv);
     *spirv = super::compute_opt_lca::run_with(orig, roles, true);
@@ -120,11 +122,13 @@ pub(crate) fn apply_post(stage: Stage, spirv: &mut Vec<u8>) {
     if stage != Stage::Compute || !enabled() {
         return;
     }
-    ssa_fold(spirv);
+    ssa_fold(spirv, true);
 }
 
-fn ssa_fold(spirv: &mut Vec<u8>) {
-    if let Some(out) = super::compute_opt_ssa::run(spirv)
+/// The SSA pass; `prune` also runs [`super::dead_branches::fold`] over its result. The default path leaves that
+/// out: on an RTX 4090 it cost `CS_ReconstructRaymarch*` and `CS_ScreenProbes_Inject` 7 % (2026-12-24).
+fn ssa_fold(spirv: &mut Vec<u8>, prune: bool) {
+    if let Some(out) = super::compute_opt_ssa::run_with(spirv, prune)
         && out.len() <= spirv.len()
     {
         *spirv = out;
