@@ -106,7 +106,12 @@ impl Ledger {
             | Command::EndQuery { .. }
             | Command::BeginConditional { .. }
             | Command::EndConditional => self.work(work_stages(command)),
-            // Copies and builds record barriers of their own.
+            // Raw transfer/clear commands emit no barriers of their own (`command/transfer.rs`).
+            Command::CopyBuffer { .. }
+            | Command::CopyBufferToImage { .. }
+            | Command::CopyImage { .. }
+            | Command::ClearColorImage { .. } => self.work_in(XFER),
+            // Copies and builds that record barriers of their own.
             c => self.opaque(work_stages(c)),
         }
     }

@@ -711,7 +711,22 @@ impl CommandBuffer<'_> {
         // separate recording path or a change to the order of image transitions.
         let mut memory = smallvec::SmallVec::new();
         let mut images = smallvec::SmallVec::<[vk::ImageMemoryBarrier2<'_>; 4]>::new();
+        let mut saw_mem = false;
+        let mut saw_scoped_all = false;
         for &barrier in barriers {
+            match barrier {
+                Barrier::Memory { .. } => saw_mem = true,
+                Barrier::MemoryScoped {
+                    src_stage,
+                    dst_stage,
+                    ..
+                } if src_stage.contains(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    && dst_stage.contains(vk::PipelineStageFlags2::ALL_COMMANDS) =>
+                {
+                    saw_scoped_all = true;
+                }
+                _ => {}
+            }
             if let Some(global) = barrier.memory() {
                 memory.push(global);
             } else if let Some(image) = barrier.image_barrier() {
@@ -725,15 +740,28 @@ impl CommandBuffer<'_> {
         if dropped > 0 {
             crate::barrier_census::note_same_layout_dropped(dropped);
         }
+        let pre_fold_len = memory.len();
         let folded = super::reduce::fold_same_layout(&mut memory, &mut images);
+        let folded_all = folded > 0
+            && memory[pre_fold_len..].iter().any(|m| {
+                m.src_stage_mask.contains(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    && m.dst_stage_mask.contains(vk::PipelineStageFlags2::ALL_COMMANDS)
+            });
         if folded > 0 {
             crate::barrier_census::note_same_layout_folded(folded);
             reduce_memory_barriers(&mut memory);
+            if !images.is_empty() {
+                let extra = super::reduce::same_layout_images(&memory, &mut images);
+                if extra > 0 {
+                    crate::barrier_census::note_same_layout_dropped(extra);
+                }
+            }
         }
         if memory.is_empty() && images.is_empty() {
             return;
         }
         crate::barrier_census::call(&memory, &images);
+        crate::barrier_ask::note_emitted(&memory, &images, saw_mem, saw_scoped_all, folded_all);
         let dependency = vk::DependencyInfo::default()
             .memory_barriers(&memory)
             .image_memory_barriers(&images);
@@ -1171,16 +1199,41 @@ fn is_plain_same_layout(img: &vk::ImageMemoryBarrier2<'_>) -> bool {
         && img.src_queue_family_index == img.dst_queue_family_index
 }
 
+#[inline]
+fn exec_stage_covers(sup: &vk::ImageMemoryBarrier2<'_>, sub: &vk::ImageMemoryBarrier2<'_>) -> bool {
+    use crate::frame_graph::stages::{expand_stages, logically_earlier, logically_later};
+    matches!(
+        (
+            expand_stages(sup.src_stage_mask),
+            expand_stages(sup.dst_stage_mask),
+            expand_stages(sub.src_stage_mask),
+            expand_stages(sub.dst_stage_mask),
+        ),
+        (Some(ss), Some(sd), Some(bs), Some(bd))
+            if logically_earlier(ss).contains(bs) && logically_later(sd).contains(bd)
+    )
+}
+
 /// Coalesces and deduplicates redundant same-layout `ImageMemoryBarrier2` entries
 /// targeting the exact same image, subresource range, layout, and queue family.
+/// Also drops plain same-layout execution-only entries with an empty sync scope.
 /// Returns the number of entries removed.
 fn dedup_same_layout_images(
     images: &mut smallvec::SmallVec<[vk::ImageMemoryBarrier2<'_>; 4]>,
 ) -> usize {
-    if images.len() < 2 {
+    if images.is_empty() {
         return 0;
     }
     let before = images.len();
+    images.retain(|img| {
+        !(is_plain_same_layout(img)
+            && img.src_access_mask.is_empty()
+            && img.dst_access_mask.is_empty()
+            && (img.src_stage_mask.is_empty() || img.dst_stage_mask.is_empty()))
+    });
+    if images.len() < 2 {
+        return before - images.len();
+    }
     let mut i = 0;
     while i < images.len() {
         if !is_plain_same_layout(&images[i]) {
@@ -1208,15 +1261,20 @@ fn dedup_same_layout_images(
         let mut k = 0;
         while k < images.len() {
             let sub = &images[k];
+            let sub_exec_only = sub.src_access_mask.is_empty() && sub.dst_access_mask.is_empty();
             if is_plain_same_layout(sub)
                 && (0..images.len()).any(|j| {
                     j != k
                         && is_plain_same_layout(&images[j])
                         && same_image_range(&images[j], sub)
-                        && expanded_stage_covers(images[j].src_stage_mask, sub.src_stage_mask)
-                        && expanded_stage_covers(images[j].dst_stage_mask, sub.dst_stage_mask)
-                        && expanded_access_covers(images[j].src_access_mask, sub.src_access_mask)
-                        && expanded_access_covers(images[j].dst_access_mask, sub.dst_access_mask)
+                        && if sub_exec_only {
+                            exec_stage_covers(&images[j], sub)
+                        } else {
+                            expanded_stage_covers(images[j].src_stage_mask, sub.src_stage_mask)
+                                && expanded_stage_covers(images[j].dst_stage_mask, sub.dst_stage_mask)
+                                && expanded_access_covers(images[j].src_access_mask, sub.src_access_mask)
+                                && expanded_access_covers(images[j].dst_access_mask, sub.dst_access_mask)
+                        }
                 })
             {
                 let _ = images.remove(k);
@@ -1296,6 +1354,29 @@ mod tests {
     }
 
     #[test]
+    fn reduce_memory_barriers_preserves_visibility_and_availability_only_barriers() {
+        let vis_only = vk::MemoryBarrier2::default()
+            .src_stage_mask(S::NONE)
+            .dst_stage_mask(S::COMPUTE_SHADER)
+            .dst_access_mask(A::SHADER_READ);
+        let avail_only = vk::MemoryBarrier2::default()
+            .src_stage_mask(S::COPY)
+            .dst_stage_mask(S::NONE)
+            .src_access_mask(A::TRANSFER_WRITE);
+        let exec_empty_src = vk::MemoryBarrier2::default()
+            .src_stage_mask(S::NONE)
+            .dst_stage_mask(S::COMPUTE_SHADER);
+        let exec_empty_dst = vk::MemoryBarrier2::default()
+            .src_stage_mask(S::COPY)
+            .dst_stage_mask(S::NONE);
+        let mut batch = smallvec::smallvec![vis_only, avail_only, exec_empty_src, exec_empty_dst];
+        reduce_memory_barriers(&mut batch);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].dst_access_mask, A::SHADER_READ);
+        assert_eq!(batch[1].src_access_mask, A::TRANSFER_WRITE);
+    }
+
+    #[test]
     fn dedup_same_layout_images_merges_and_subsumes_only_matching_same_layout() {
         let img = vk::Image::from_raw(1);
         let other = vk::Image::from_raw(2);
@@ -1320,6 +1401,36 @@ mod tests {
         assert_eq!(dropped, 2);
         assert_eq!(images.len(), 3);
         assert_eq!(images[0].dst_access_mask, A::SHADER_READ | A::SHADER_WRITE);
+    }
+
+    #[test]
+    fn dedup_same_layout_images_drops_empty_stage_exec_and_subsumes_exec_via_order() {
+        let img = vk::Image::from_raw(9);
+        let base = |src_s, dst_s, src_a, dst_a| {
+            vk::ImageMemoryBarrier2::default()
+                .image(img)
+                .subresource_range(whole())
+                .old_layout(L::GENERAL)
+                .new_layout(L::GENERAL)
+                .src_stage_mask(src_s)
+                .dst_stage_mask(dst_s)
+                .src_access_mask(src_a)
+                .dst_access_mask(dst_a)
+        };
+        // Lone empty-stage execution-only barrier drops.
+        let mut lone = smallvec::smallvec![base(S::NONE, S::COMPUTE_SHADER, A::NONE, A::NONE)];
+        assert_eq!(dedup_same_layout_images(&mut lone), 1);
+        assert!(lone.is_empty());
+
+        // Execution-only barrier covered by logically earlier src and logically later dst drops.
+        let wider = base(S::COLOR_ATTACHMENT_OUTPUT, S::EARLY_FRAGMENT_TESTS, A::NONE, A::NONE);
+        let narrower = base(S::FRAGMENT_SHADER, S::COLOR_ATTACHMENT_OUTPUT, A::NONE, A::NONE);
+        let avail_only = base(S::COPY, S::NONE, A::TRANSFER_WRITE, A::NONE);
+        let mut batch = smallvec::smallvec![wider, narrower, avail_only];
+        assert_eq!(dedup_same_layout_images(&mut batch), 1);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].src_stage_mask, S::COLOR_ATTACHMENT_OUTPUT);
+        assert_eq!(batch[1].src_access_mask, A::TRANSFER_WRITE);
     }
 }
 

@@ -58,6 +58,17 @@ static UAV_UAV: AtomicU64 = AtomicU64::new(0);
 static READ_READ: AtomicU64 = AtomicU64::new(0);
 static LEGACY: AtomicU64 = AtomicU64::new(0);
 static LEGACY_BEGIN_ONLY: AtomicU64 = AtomicU64::new(0);
+static EMITTED_ALL_TO_ALL_MEM: AtomicU64 = AtomicU64::new(0);
+static EMITTED_ALL_TO_ALL_SCOPED: AtomicU64 = AtomicU64::new(0);
+static EMITTED_ALL_TO_ALL_FOLDED: AtomicU64 = AtomicU64::new(0);
+static EMITTED_ALL_TO_ALL_EMPTY_ACCESS: AtomicU64 = AtomicU64::new(0);
+static EMITTED_XFER_TO_ALL_ALL_TRANSFER: AtomicU64 = AtomicU64::new(0);
+static EMITTED_XFER_TO_ALL_COPY: AtomicU64 = AtomicU64::new(0);
+static EMITTED_XFER_TO_ALL_HOST: AtomicU64 = AtomicU64::new(0);
+static EMITTED_IMG_ALL_SRC: AtomicU64 = AtomicU64::new(0);
+static EMITTED_IMG_ALL_DST: AtomicU64 = AtomicU64::new(0);
+static SANITIZE_ALL_SRC: AtomicU64 = AtomicU64::new(0);
+static SANITIZE_ALL_DST: AtomicU64 = AtomicU64::new(0);
 /// Pipeline syncs by `(flags, control)`, with the count.
 static SYNCS: Mutex<Vec<((u32, u32), u64)>> = Mutex::new(Vec::new());
 const MAX_SYNC_KINDS: usize = 32;
@@ -119,6 +130,64 @@ pub fn sync(flags: u32, control: u32) {
     count(&SYNCS, (flags, control));
 }
 
+/// Counts one `sanitize_stage_and_access` fallback to `ALL_COMMANDS` on a compute queue.
+pub fn note_sanitize_all(is_src: bool) {
+    if is_src {
+        SANITIZE_ALL_SRC.fetch_add(1, Relaxed);
+    } else {
+        SANITIZE_ALL_DST.fetch_add(1, Relaxed);
+    }
+}
+
+/// Records fine-grained provenance for emitted `ALL_COMMANDS` memory/image drains
+/// right alongside [`crate::barrier_census::call`].
+pub fn note_emitted(
+    memory: &[ash::vk::MemoryBarrier2<'_>],
+    images: &[ash::vk::ImageMemoryBarrier2<'_>],
+    saw_mem: bool,
+    saw_scoped_all: bool,
+    folded_all: bool,
+) {
+    use crate::barrier_census::{Class, class};
+    use ash::vk::PipelineStageFlags2 as S;
+
+    for m in memory {
+        let src_cls = class(m.src_stage_mask);
+        let dst_cls = class(m.dst_stage_mask);
+        if src_cls == Class::All && dst_cls == Class::All {
+            if saw_mem {
+                EMITTED_ALL_TO_ALL_MEM.fetch_add(1, Relaxed);
+            }
+            if saw_scoped_all {
+                EMITTED_ALL_TO_ALL_SCOPED.fetch_add(1, Relaxed);
+            }
+            if folded_all {
+                EMITTED_ALL_TO_ALL_FOLDED.fetch_add(1, Relaxed);
+            }
+            if m.src_access_mask.is_empty() && m.dst_access_mask.is_empty() {
+                EMITTED_ALL_TO_ALL_EMPTY_ACCESS.fetch_add(1, Relaxed);
+            }
+        } else if src_cls == Class::Transfer && dst_cls == Class::All {
+            if m.src_stage_mask.contains(S::ALL_TRANSFER) {
+                EMITTED_XFER_TO_ALL_ALL_TRANSFER.fetch_add(1, Relaxed);
+            } else if m.src_stage_mask.contains(S::COPY) {
+                EMITTED_XFER_TO_ALL_COPY.fetch_add(1, Relaxed);
+            }
+            if m.dst_stage_mask.contains(S::HOST) {
+                EMITTED_XFER_TO_ALL_HOST.fetch_add(1, Relaxed);
+            }
+        }
+    }
+    for img in images {
+        if img.src_stage_mask.contains(S::ALL_COMMANDS) {
+            EMITTED_IMG_ALL_SRC.fetch_add(1, Relaxed);
+        }
+        if img.dst_stage_mask.contains(S::ALL_COMMANDS) {
+            EMITTED_IMG_ALL_DST.fetch_add(1, Relaxed);
+        }
+    }
+}
+
 /// The counters as fields of the stats file.
 pub fn fields() -> Vec<(String, u64)> {
     let mut out: Vec<(String, u64)> = [
@@ -133,6 +202,17 @@ pub fn fields() -> Vec<(String, u64)> {
         ("read_to_read", &READ_READ),
         ("legacy", &LEGACY),
         ("legacy_begin_only", &LEGACY_BEGIN_ONLY),
+        ("emitted_all_to_all_mem", &EMITTED_ALL_TO_ALL_MEM),
+        ("emitted_all_to_all_scoped", &EMITTED_ALL_TO_ALL_SCOPED),
+        ("emitted_all_to_all_folded", &EMITTED_ALL_TO_ALL_FOLDED),
+        ("emitted_all_to_all_empty_access", &EMITTED_ALL_TO_ALL_EMPTY_ACCESS),
+        ("emitted_xfer_to_all_all_transfer", &EMITTED_XFER_TO_ALL_ALL_TRANSFER),
+        ("emitted_xfer_to_all_copy", &EMITTED_XFER_TO_ALL_COPY),
+        ("emitted_xfer_to_all_host", &EMITTED_XFER_TO_ALL_HOST),
+        ("emitted_img_all_src", &EMITTED_IMG_ALL_SRC),
+        ("emitted_img_all_dst", &EMITTED_IMG_ALL_DST),
+        ("sanitize_all_src", &SANITIZE_ALL_SRC),
+        ("sanitize_all_dst", &SANITIZE_ALL_DST),
     ]
     .into_iter()
     .map(|(n, c)| (format!("barrier_ask_{n}"), c.load(Relaxed)))
@@ -178,5 +258,56 @@ mod tests {
         sync(0xab, 0xcd);
         let n = fields().into_iter().find(|f| f.0 == "barrier_ask_sync_flagsab_controlcd").map(|f| f.1);
         assert_eq!(n, Some(2));
+    }
+
+    #[test]
+    fn emitted_drains_and_sanitize_fallbacks_are_counted_by_provenance() {
+        use ash::vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+        let get = |name: &str| fields().into_iter().find(|f| f.0 == name).map(|f| f.1).unwrap_or(0);
+        let base_mem = get("barrier_ask_emitted_all_to_all_mem");
+        let base_scoped = get("barrier_ask_emitted_all_to_all_scoped");
+        let base_folded = get("barrier_ask_emitted_all_to_all_folded");
+        let base_empty = get("barrier_ask_emitted_all_to_all_empty_access");
+        let base_xfer_all = get("barrier_ask_emitted_xfer_to_all_all_transfer");
+        let base_xfer_copy = get("barrier_ask_emitted_xfer_to_all_copy");
+        let base_xfer_host = get("barrier_ask_emitted_xfer_to_all_host");
+        let base_img_src = get("barrier_ask_emitted_img_all_src");
+        let base_img_dst = get("barrier_ask_emitted_img_all_dst");
+        let base_san_src = get("barrier_ask_sanitize_all_src");
+        let base_san_dst = get("barrier_ask_sanitize_all_dst");
+
+        let mem = [
+            ash::vk::MemoryBarrier2::default()
+                .src_stage_mask(S::ALL_COMMANDS)
+                .dst_stage_mask(S::ALL_COMMANDS),
+            ash::vk::MemoryBarrier2::default()
+                .src_stage_mask(S::ALL_TRANSFER)
+                .dst_stage_mask(S::ALL_COMMANDS | S::HOST)
+                .src_access_mask(A::TRANSFER_WRITE)
+                .dst_access_mask(A::MEMORY_READ | A::HOST_READ),
+            ash::vk::MemoryBarrier2::default()
+                .src_stage_mask(S::COPY)
+                .dst_stage_mask(S::ALL_COMMANDS)
+                .src_access_mask(A::TRANSFER_WRITE)
+                .dst_access_mask(A::MEMORY_READ),
+        ];
+        let imgs = [ash::vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(S::ALL_COMMANDS)
+            .dst_stage_mask(S::ALL_COMMANDS)];
+        note_emitted(&mem, &imgs, true, false, true);
+        note_sanitize_all(true);
+        note_sanitize_all(false);
+
+        assert!(get("barrier_ask_emitted_all_to_all_mem") >= base_mem + 1);
+        assert!(get("barrier_ask_emitted_all_to_all_scoped") >= base_scoped);
+        assert!(get("barrier_ask_emitted_all_to_all_folded") >= base_folded + 1);
+        assert!(get("barrier_ask_emitted_all_to_all_empty_access") >= base_empty + 1);
+        assert!(get("barrier_ask_emitted_xfer_to_all_all_transfer") >= base_xfer_all + 1);
+        assert!(get("barrier_ask_emitted_xfer_to_all_copy") >= base_xfer_copy + 1);
+        assert!(get("barrier_ask_emitted_xfer_to_all_host") >= base_xfer_host + 1);
+        assert!(get("barrier_ask_emitted_img_all_src") >= base_img_src + 1);
+        assert!(get("barrier_ask_emitted_img_all_dst") >= base_img_dst + 1);
+        assert!(get("barrier_ask_sanitize_all_src") >= base_san_src + 1);
+        assert!(get("barrier_ask_sanitize_all_dst") >= base_san_dst + 1);
     }
 }

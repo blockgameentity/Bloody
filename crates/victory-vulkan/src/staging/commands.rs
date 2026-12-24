@@ -51,6 +51,7 @@ pub(super) fn record(
     commands.begin()?;
     let dev = commands.device();
     let sync2 = device.extensions.synchronization2;
+    let ray_tracing = device.extensions.ray_tracing.ray_tracing_pipeline;
     if sync2 {
         barrier2(
             dev,
@@ -61,6 +62,7 @@ pub(super) fn record(
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             true,
             transfer_only,
+            ray_tracing,
         );
     } else {
         barrier1(
@@ -72,6 +74,7 @@ pub(super) fn record(
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             true,
             transfer_only,
+            ray_tracing,
         );
     }
     // SAFETY: recording is open; the image is made with `TRANSFER_DST` and is
@@ -96,6 +99,7 @@ pub(super) fn record(
             to_layout,
             false,
             transfer_only,
+            ray_tracing,
         );
     } else {
         barrier1(
@@ -107,14 +111,91 @@ pub(super) fn record(
             to_layout,
             false,
             transfer_only,
+            ray_tracing,
         );
     }
     commands.end()
 }
 
+/// Computes `(src_stage, dst_stage, src_access, dst_access)` for a standalone
+/// `synchronization2` layout transition on the graphics queue.
+fn transition2_masks(
+    from: vk::ImageLayout,
+    to: vk::ImageLayout,
+    ray_tracing: bool,
+) -> (
+    vk::PipelineStageFlags2,
+    vk::PipelineStageFlags2,
+    vk::AccessFlags2,
+    vk::AccessFlags2,
+) {
+    use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
+    let src_access = if from == L::UNDEFINED {
+        A::NONE
+    } else {
+        ALL_WRITES
+    };
+    let shaders = S::ALL_GRAPHICS
+        | S::COMPUTE_SHADER
+        | if ray_tracing {
+            S::RAY_TRACING_SHADER_KHR
+        } else {
+            S::NONE
+        };
+    let (dst_stage, dst_access) = match to {
+        L::SHADER_READ_ONLY_OPTIMAL => (shaders, A::SHADER_READ | A::INPUT_ATTACHMENT_READ),
+        L::READ_ONLY_OPTIMAL => (
+            shaders,
+            A::SHADER_READ | A::INPUT_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_READ,
+        ),
+        L::GENERAL => (shaders | S::ALL_TRANSFER, ALL_READS | ALL_WRITES),
+        _ => (S::ALL_COMMANDS, ALL_READS | ALL_WRITES),
+    };
+    (S::ALL_COMMANDS, dst_stage, src_access, dst_access)
+}
+
+/// Version-1 spelling of [`transition2_masks`].
+fn transition1_masks(
+    from: vk::ImageLayout,
+    to: vk::ImageLayout,
+    ray_tracing: bool,
+) -> (
+    vk::PipelineStageFlags,
+    vk::PipelineStageFlags,
+    vk::AccessFlags,
+    vk::AccessFlags,
+) {
+    use vk::{AccessFlags as A, ImageLayout as L, PipelineStageFlags as S};
+    let src_access = if from == L::UNDEFINED {
+        A::empty()
+    } else {
+        A::MEMORY_WRITE
+    };
+    let shaders = S::ALL_GRAPHICS
+        | S::COMPUTE_SHADER
+        | if ray_tracing {
+            S::RAY_TRACING_SHADER_KHR
+        } else {
+            S::empty()
+        };
+    let (dst_stage, dst_access) = match to {
+        L::SHADER_READ_ONLY_OPTIMAL => (shaders, A::SHADER_READ | A::INPUT_ATTACHMENT_READ),
+        L::READ_ONLY_OPTIMAL => (
+            shaders,
+            A::SHADER_READ | A::INPUT_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_READ,
+        ),
+        L::GENERAL => (
+            shaders | S::TRANSFER,
+            A::MEMORY_READ | A::MEMORY_WRITE,
+        ),
+        _ => (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE),
+    };
+    (S::ALL_COMMANDS, dst_stage, src_access, dst_access)
+}
+
 /// Records a standalone layout transition for `image` (`from -> to`) on `cb`,
-/// synchronizing all prior GPU writes and making it visible to all later reads
-/// and writes on the graphics queue.
+/// synchronizing all prior GPU writes and making it visible to the destination
+/// layout's consumer stages on the graphics queue.
 pub(super) fn record_transition(
     device: &Device,
     cb: vk::CommandBuffer,
@@ -129,17 +210,15 @@ pub(super) fn record_transition(
     let mut commands = CommandBuffer::adopt(device, cb);
     commands.begin()?;
     let dev = commands.device();
+    let ray_tracing = device.extensions.ray_tracing.ray_tracing_pipeline;
     if device.extensions.synchronization2 {
-        let src_access = if from == vk::ImageLayout::UNDEFINED {
-            vk::AccessFlags2::NONE
-        } else {
-            ALL_WRITES
-        };
+        let (src_stage, dst_stage, src_access, dst_access) =
+            transition2_masks(from, to, ray_tracing);
         let barrier = [vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_stage_mask(src_stage)
+            .dst_stage_mask(dst_stage)
             .src_access_mask(src_access)
-            .dst_access_mask(ALL_READS | ALL_WRITES)
+            .dst_access_mask(dst_access)
             .old_layout(from)
             .new_layout(to)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -150,14 +229,11 @@ pub(super) fn record_transition(
         // SAFETY: recording is open and `synchronization2` is enabled.
         unsafe { dev.cmd_pipeline_barrier2(cb, &info) };
     } else {
-        let src_access = if from == vk::ImageLayout::UNDEFINED {
-            vk::AccessFlags::empty()
-        } else {
-            vk::AccessFlags::MEMORY_WRITE
-        };
+        let (src_stage, dst_stage, src_access, dst_access) =
+            transition1_masks(from, to, ray_tracing);
         let barrier = [vk::ImageMemoryBarrier::default()
             .src_access_mask(src_access)
-            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(dst_access)
             .old_layout(from)
             .new_layout(to)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -168,8 +244,8 @@ pub(super) fn record_transition(
         unsafe {
             dev.cmd_pipeline_barrier(
                 cb,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::ALL_COMMANDS,
+                src_stage,
+                dst_stage,
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
@@ -180,8 +256,58 @@ pub(super) fn record_transition(
     commands.end()
 }
 
+/// Computes `(src_stage, dst_stage, src_access, dst_access)` for the opening
+/// or closing `synchronization2` barrier around a staged `CopyBufferToImage`.
+fn barrier2_masks(
+    from: vk::ImageLayout,
+    to: vk::ImageLayout,
+    opening: bool,
+    transfer_only: bool,
+    ray_tracing: bool,
+) -> (
+    vk::PipelineStageFlags2,
+    vk::PipelineStageFlags2,
+    vk::AccessFlags2,
+    vk::AccessFlags2,
+) {
+    use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
+    let shaders = S::ALL_GRAPHICS
+        | S::COMPUTE_SHADER
+        | if ray_tracing {
+            S::RAY_TRACING_SHADER_KHR
+        } else {
+            S::NONE
+        };
+    match (opening, transfer_only) {
+        (true, true) => (S::NONE, S::COPY, A::NONE, A::TRANSFER_WRITE),
+        (false, true) => (S::COPY, S::NONE, A::TRANSFER_WRITE, A::NONE),
+        (true, false) => (
+            S::ALL_COMMANDS,
+            S::COPY,
+            if from == L::UNDEFINED {
+                A::NONE
+            } else {
+                ALL_WRITES
+            },
+            A::TRANSFER_WRITE,
+        ),
+        (false, false) => {
+            let (dst, dst_access) = match to {
+                L::SHADER_READ_ONLY_OPTIMAL => (shaders, A::SHADER_READ | A::INPUT_ATTACHMENT_READ),
+                L::READ_ONLY_OPTIMAL => (
+                    shaders,
+                    A::SHADER_READ | A::INPUT_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_READ,
+                ),
+                L::GENERAL => (shaders | S::ALL_TRANSFER, ALL_READS | ALL_WRITES),
+                _ => (S::ALL_COMMANDS, ALL_READS),
+            };
+            (S::COPY, dst, A::TRANSFER_WRITE, dst_access)
+        }
+    }
+}
+
 /// `opening`: before the copy (everything earlier -> the transfer), else
-/// after it (the transfer -> everything later).
+/// after it (the transfer -> consumer stages for `to`).
 #[allow(clippy::too_many_arguments)]
 fn barrier2(
     dev: &ash::Device,
@@ -192,38 +318,10 @@ fn barrier2(
     to: vk::ImageLayout,
     opening: bool,
     transfer_only: bool,
+    ray_tracing: bool,
 ) {
-    use vk::PipelineStageFlags2 as S;
-    let (src, dst, src_access, dst_access) = match (opening, transfer_only) {
-        (true, true) => (
-            S::NONE,
-            S::COPY,
-            vk::AccessFlags2::NONE,
-            vk::AccessFlags2::TRANSFER_WRITE,
-        ),
-        (false, true) => (
-            S::COPY,
-            S::NONE,
-            vk::AccessFlags2::TRANSFER_WRITE,
-            vk::AccessFlags2::NONE,
-        ),
-        (true, false) => (
-            S::ALL_COMMANDS,
-            S::COPY,
-            ALL_WRITES,
-            vk::AccessFlags2::TRANSFER_WRITE,
-        ),
-        (false, false) => (
-            S::COPY,
-            S::ALL_COMMANDS,
-            vk::AccessFlags2::TRANSFER_WRITE,
-            if to == vk::ImageLayout::GENERAL {
-                ALL_READS | ALL_WRITES
-            } else {
-                ALL_READS
-            },
-        ),
-    };
+    let (src, dst, src_access, dst_access) =
+        barrier2_masks(from, to, opening, transfer_only, ray_tracing);
     let barrier = [vk::ImageMemoryBarrier2::default()
         .src_stage_mask(src)
         .dst_stage_mask(dst)
@@ -241,6 +339,58 @@ fn barrier2(
     unsafe { dev.cmd_pipeline_barrier2(cb, &info) };
 }
 
+/// The version-1 spelling of [`barrier2_masks`].
+fn barrier1_masks(
+    from: vk::ImageLayout,
+    to: vk::ImageLayout,
+    opening: bool,
+    transfer_only: bool,
+    ray_tracing: bool,
+) -> (
+    vk::PipelineStageFlags,
+    vk::PipelineStageFlags,
+    vk::AccessFlags,
+    vk::AccessFlags,
+) {
+    use vk::{AccessFlags as A, ImageLayout as L, PipelineStageFlags as S};
+    let shaders = S::ALL_GRAPHICS
+        | S::COMPUTE_SHADER
+        | if ray_tracing {
+            S::RAY_TRACING_SHADER_KHR
+        } else {
+            S::empty()
+        };
+    match (opening, transfer_only) {
+        (true, true) => (S::TOP_OF_PIPE, S::TRANSFER, A::empty(), A::TRANSFER_WRITE),
+        (false, true) => (S::TRANSFER, S::BOTTOM_OF_PIPE, A::TRANSFER_WRITE, A::empty()),
+        (true, false) => (
+            S::ALL_COMMANDS,
+            S::TRANSFER,
+            if from == L::UNDEFINED {
+                A::empty()
+            } else {
+                A::MEMORY_WRITE
+            },
+            A::TRANSFER_WRITE,
+        ),
+        (false, false) => {
+            let (dst, dst_access) = match to {
+                L::SHADER_READ_ONLY_OPTIMAL => (shaders, A::SHADER_READ | A::INPUT_ATTACHMENT_READ),
+                L::READ_ONLY_OPTIMAL => (
+                    shaders,
+                    A::SHADER_READ | A::INPUT_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_READ,
+                ),
+                L::GENERAL => (shaders | S::TRANSFER, A::MEMORY_READ | A::MEMORY_WRITE),
+                _ => (
+                    S::ALL_COMMANDS,
+                    A::MEMORY_READ | A::SHADER_READ | A::TRANSFER_READ,
+                ),
+            };
+            (S::TRANSFER, dst, A::TRANSFER_WRITE, dst_access)
+        }
+    }
+}
+
 /// The version-1 spelling of [`barrier2`].
 #[allow(clippy::too_many_arguments)]
 fn barrier1(
@@ -252,40 +402,10 @@ fn barrier1(
     to: vk::ImageLayout,
     opening: bool,
     transfer_only: bool,
+    ray_tracing: bool,
 ) {
-    use vk::PipelineStageFlags as S;
-    let (src, dst, src_access, dst_access) = match (opening, transfer_only) {
-        (true, true) => (
-            S::TOP_OF_PIPE,
-            S::TRANSFER,
-            vk::AccessFlags::empty(),
-            vk::AccessFlags::TRANSFER_WRITE,
-        ),
-        (false, true) => (
-            S::TRANSFER,
-            S::BOTTOM_OF_PIPE,
-            vk::AccessFlags::TRANSFER_WRITE,
-            vk::AccessFlags::empty(),
-        ),
-        (true, false) => (
-            S::ALL_COMMANDS,
-            S::TRANSFER,
-            vk::AccessFlags::MEMORY_WRITE,
-            vk::AccessFlags::TRANSFER_WRITE,
-        ),
-        (false, false) => (
-            S::TRANSFER,
-            S::ALL_COMMANDS,
-            vk::AccessFlags::TRANSFER_WRITE,
-            if to == vk::ImageLayout::GENERAL {
-                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE
-            } else {
-                vk::AccessFlags::MEMORY_READ
-                    | vk::AccessFlags::SHADER_READ
-                    | vk::AccessFlags::TRANSFER_READ
-            },
-        ),
-    };
+    let (src, dst, src_access, dst_access) =
+        barrier1_masks(from, to, opening, transfer_only, ray_tracing);
     let barrier = [vk::ImageMemoryBarrier::default()
         .src_access_mask(src_access)
         .dst_access_mask(dst_access)
@@ -307,4 +427,82 @@ fn barrier1(
             &barrier,
         )
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vk::{AccessFlags as A1, AccessFlags2 as A2, ImageLayout as L, PipelineStageFlags as S1, PipelineStageFlags2 as S2};
+
+    #[test]
+    fn staged_closing_barriers_narrow_known_layouts_and_include_rt_only_when_enabled() {
+        let sro_no_rt = barrier2_masks(L::TRANSFER_DST_OPTIMAL, L::SHADER_READ_ONLY_OPTIMAL, false, false, false);
+        assert_eq!(sro_no_rt.0, S2::COPY);
+        assert_eq!(sro_no_rt.1, S2::ALL_GRAPHICS | S2::COMPUTE_SHADER);
+        assert!(!sro_no_rt.1.contains(S2::ALL_COMMANDS));
+        assert_eq!(sro_no_rt.2, A2::TRANSFER_WRITE);
+        assert_eq!(sro_no_rt.3, A2::SHADER_READ | A2::INPUT_ATTACHMENT_READ);
+
+        let ro_rt = barrier2_masks(L::TRANSFER_DST_OPTIMAL, L::READ_ONLY_OPTIMAL, false, false, true);
+        assert_eq!(
+            ro_rt.1,
+            S2::ALL_GRAPHICS | S2::COMPUTE_SHADER | S2::RAY_TRACING_SHADER_KHR
+        );
+        assert!(ro_rt.3.contains(A2::DEPTH_STENCIL_ATTACHMENT_READ));
+
+        let general = barrier2_masks(L::TRANSFER_DST_OPTIMAL, L::GENERAL, false, false, false);
+        assert_eq!(general.1, S2::ALL_GRAPHICS | S2::COMPUTE_SHADER | S2::ALL_TRANSFER);
+        assert!(!general.1.contains(S2::ALL_COMMANDS));
+        assert_eq!(general.3, ALL_READS | ALL_WRITES);
+
+        let other = barrier2_masks(L::TRANSFER_DST_OPTIMAL, L::COLOR_ATTACHMENT_OPTIMAL, false, false, false);
+        assert_eq!(other.1, S2::ALL_COMMANDS);
+
+        let sro1 = barrier1_masks(L::TRANSFER_DST_OPTIMAL, L::SHADER_READ_ONLY_OPTIMAL, false, false, true);
+        assert_eq!(sro1.0, S1::TRANSFER);
+        assert_eq!(sro1.1, S1::ALL_GRAPHICS | S1::COMPUTE_SHADER | S1::RAY_TRACING_SHADER_KHR);
+        assert_eq!(sro1.3, A1::SHADER_READ | A1::INPUT_ATTACHMENT_READ);
+
+        let gen1 = barrier1_masks(L::TRANSFER_DST_OPTIMAL, L::GENERAL, false, false, false);
+        assert_eq!(gen1.1, S1::ALL_GRAPHICS | S1::COMPUTE_SHADER | S1::TRANSFER);
+        assert_eq!(gen1.3, A1::MEMORY_READ | A1::MEMORY_WRITE);
+    }
+
+    #[test]
+    fn staged_opening_and_transition_barriers_skip_src_access_from_undefined() {
+        let open_undef = barrier2_masks(L::UNDEFINED, L::TRANSFER_DST_OPTIMAL, true, false, false);
+        assert_eq!(open_undef, (S2::ALL_COMMANDS, S2::COPY, A2::NONE, A2::TRANSFER_WRITE));
+
+        let open_gen = barrier2_masks(L::GENERAL, L::TRANSFER_DST_OPTIMAL, true, false, false);
+        assert_eq!(open_gen, (S2::ALL_COMMANDS, S2::COPY, ALL_WRITES, A2::TRANSFER_WRITE));
+
+        let xfer_open = barrier2_masks(L::UNDEFINED, L::TRANSFER_DST_OPTIMAL, true, true, false);
+        assert_eq!(xfer_open, (S2::NONE, S2::COPY, A2::NONE, A2::TRANSFER_WRITE));
+
+        let xfer_close = barrier2_masks(L::TRANSFER_DST_OPTIMAL, L::SHADER_READ_ONLY_OPTIMAL, false, true, false);
+        assert_eq!(xfer_close, (S2::COPY, S2::NONE, A2::TRANSFER_WRITE, A2::NONE));
+
+        let tr_undef = transition2_masks(L::UNDEFINED, L::SHADER_READ_ONLY_OPTIMAL, false);
+        assert_eq!(tr_undef.0, S2::ALL_COMMANDS);
+        assert_eq!(tr_undef.1, S2::ALL_GRAPHICS | S2::COMPUTE_SHADER);
+        assert_eq!(tr_undef.2, A2::NONE);
+        assert_eq!(tr_undef.3, A2::SHADER_READ | A2::INPUT_ATTACHMENT_READ);
+
+        let tr_gen = transition2_masks(L::COLOR_ATTACHMENT_OPTIMAL, L::GENERAL, true);
+        assert_eq!(
+            tr_gen.1,
+            S2::ALL_GRAPHICS | S2::COMPUTE_SHADER | S2::ALL_TRANSFER | S2::RAY_TRACING_SHADER_KHR
+        );
+        assert_eq!(tr_gen.2, ALL_WRITES);
+        assert_eq!(tr_gen.3, ALL_READS | ALL_WRITES);
+
+        let tr_other = transition2_masks(L::GENERAL, L::TRANSFER_SRC_OPTIMAL, false);
+        assert_eq!(tr_other.1, S2::ALL_COMMANDS);
+
+        let tr1 = transition1_masks(L::UNDEFINED, L::GENERAL, false);
+        assert_eq!(tr1.0, S1::ALL_COMMANDS);
+        assert_eq!(tr1.1, S1::ALL_GRAPHICS | S1::COMPUTE_SHADER | S1::TRANSFER);
+        assert_eq!(tr1.2, A1::empty());
+        assert_eq!(tr1.3, A1::MEMORY_READ | A1::MEMORY_WRITE);
+    }
 }

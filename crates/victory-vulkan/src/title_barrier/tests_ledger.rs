@@ -97,6 +97,54 @@ fn opaque_work_settles_nothing() {
     assert!(!dropped(&mut l, &uav()));
 }
 
+#[test]
+fn barrier_free_copy_and_clear_commands_do_not_poison_other() {
+    use crate::stream::Command;
+    for cmd in [
+        Command::CopyBuffer {
+            src: vk::Buffer::null(),
+            src_offset: 0,
+            dst: vk::Buffer::null(),
+            dst_offset: 0,
+            size: 64,
+        },
+        Command::CopyBufferToImage {
+            src: vk::Buffer::null(),
+            src_offset: 0,
+            image: vk::Image::null(),
+            extent: vk::Extent2D { width: 4, height: 4 },
+        },
+        Command::CopyImage {
+            from: vk::Image::null(),
+            to: vk::Image::null(),
+            extent: vk::Extent2D { width: 4, height: 4 },
+        },
+        Command::ClearColorImage {
+            image: vk::Image::null(),
+            layout: L::GENERAL,
+            color: [0.0; 4],
+        },
+    ] {
+        let mut l = Ledger::new(true);
+        let full = Barrier::Memory {
+            src_access: crate::command::ALL_WRITES,
+            dst_access: crate::command::ALL_READS | crate::command::ALL_WRITES,
+        };
+        l.issued(&full);
+        l.command(&cmd, false);
+        let Barrier::MemoryScoped { src_stage, dst_stage, .. } = narrowed(&mut l, &full) else {
+            panic!("expected {} to keep ledger narrowing intact", cmd.name());
+        };
+        assert_eq!(src_stage, S::ALL_TRANSFER, "{}", cmd.name());
+        assert_eq!(dst_stage, S::ALL_COMMANDS, "{}", cmd.name());
+        assert!(
+            dropped(&mut l, &uav()),
+            "{} must not reopen shader writes or poison OTHER",
+            cmd.name()
+        );
+    }
+}
+
 fn image(from: L, to: L, src: S, src_access: A, dst: S, dst_access: A) -> Barrier {
     let (image, aspect) = (vk::Image::from_raw(7), vk::ImageAspectFlags::COLOR);
     Barrier::Image { image, aspect, from, to, src, dst, src_access, dst_access }

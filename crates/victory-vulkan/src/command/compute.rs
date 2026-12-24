@@ -147,10 +147,12 @@ pub fn streams_are_compute_eligible(streams: &[Stream]) -> bool {
 fn sanitize_stage_and_access(
     stage: vk::PipelineStageFlags2,
     access: vk::AccessFlags2,
+    is_src: bool,
 ) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
     let mut s = stage & COMPUTE_STAGES;
     if !stage.is_empty() && s.is_empty() {
         s = vk::PipelineStageFlags2::ALL_COMMANDS;
+        crate::barrier_ask::note_sanitize_all(is_src);
     }
     let a = access & COMPUTE_ACCESS;
     if !s.contains(vk::PipelineStageFlags2::ALL_COMMANDS) {
@@ -193,8 +195,8 @@ pub fn sanitize_barrier_for_compute(barrier: Barrier) -> Barrier {
             src_access,
             dst_access,
         } => {
-            let (src_stage, src_access) = sanitize_stage_and_access(src_stage, src_access);
-            let (dst_stage, dst_access) = sanitize_stage_and_access(dst_stage, dst_access);
+            let (src_stage, src_access) = sanitize_stage_and_access(src_stage, src_access, true);
+            let (dst_stage, dst_access) = sanitize_stage_and_access(dst_stage, dst_access, false);
             Barrier::MemoryScoped {
                 src_stage,
                 dst_stage,
@@ -212,8 +214,8 @@ pub fn sanitize_barrier_for_compute(barrier: Barrier) -> Barrier {
             src_access,
             dst_access,
         } => {
-            let (src, src_access) = sanitize_stage_and_access(src, src_access);
-            let (dst, dst_access) = sanitize_stage_and_access(dst, dst_access);
+            let (src, src_access) = sanitize_stage_and_access(src, src_access, true);
+            let (dst, dst_access) = sanitize_stage_and_access(dst, dst_access, false);
             Barrier::Image {
                 image,
                 aspect,
@@ -374,6 +376,14 @@ mod tests {
         assert!(src_access.contains(vk::AccessFlags2::MEMORY_WRITE));
         assert!(dst_access.contains(vk::AccessFlags2::INDIRECT_COMMAND_READ));
 
+        let get = |name: &str| {
+            crate::barrier_ask::fields()
+                .into_iter()
+                .find(|f| f.0 == name)
+                .map(|f| f.1)
+                .unwrap_or(0)
+        };
+        let base_san_src = get("barrier_ask_sanitize_all_src");
         let scoped = sanitize_barrier_for_compute(Barrier::MemoryScoped {
             src_stage: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
             dst_stage: vk::PipelineStageFlags2::VERTEX_SHADER
@@ -394,6 +404,7 @@ mod tests {
         assert_eq!(dst_stage, vk::PipelineStageFlags2::COMPUTE_SHADER);
         assert_eq!(src_access, vk::AccessFlags2::NONE);
         assert_eq!(dst_access, vk::AccessFlags2::SHADER_READ);
+        assert!(get("barrier_ask_sanitize_all_src") >= base_san_src + 1);
 
         // Already-clean stream is borrowed without cloning.
         let mut clean = Stream::new();
