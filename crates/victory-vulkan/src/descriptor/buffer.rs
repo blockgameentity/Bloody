@@ -872,7 +872,25 @@ impl super::super::command::CommandBuffer<'_> {
                 offsets.len()
             ));
         }
-        let loader = loader(self.backend_device())?;
+        let device = self.backend_device();
+        if let Some(state) = super::bound::lookup_layout(layout)
+            && state.device_handle() == device.device().handle()
+        {
+            // SAFETY: recording is open, the sets are declared by `layout`, and
+            // both slices borrow for the call.
+            unsafe {
+                state.loader().cmd_set_descriptor_buffer_offsets(
+                    self.raw(),
+                    point,
+                    layout,
+                    first_set,
+                    slots,
+                    offsets,
+                )
+            };
+            return Ok(());
+        }
+        let loader = loader(device)?;
         // SAFETY: recording is open, the sets are declared by `layout`, and
         // both slices borrow for the call.
         unsafe {

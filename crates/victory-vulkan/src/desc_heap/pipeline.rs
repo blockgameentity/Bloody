@@ -41,8 +41,10 @@ pub fn needs_legacy(spirv: &[u32]) -> bool {
     false
 }
 
-fn heap_set() -> &'static parking_lot::RwLock<std::collections::HashSet<u64>> {
-    static SET: std::sync::OnceLock<parking_lot::RwLock<std::collections::HashSet<u64>>> =
+static HEAP_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn heap_set() -> &'static parking_lot::RwLock<crate::descriptor::fx::FxHashSet<u64>> {
+    static SET: std::sync::OnceLock<parking_lot::RwLock<crate::descriptor::fx::FxHashSet<u64>>> =
         std::sync::OnceLock::new();
     SET.get_or_init(Default::default)
 }
@@ -50,18 +52,25 @@ fn heap_set() -> &'static parking_lot::RwLock<std::collections::HashSet<u64>> {
 /// Records `pipeline` as a heap pipeline (no layout; block by push data).
 pub fn register(pipeline: vk::Pipeline) {
     use ash::vk::Handle as _;
-    heap_set().write().insert(pipeline.as_raw());
+    if heap_set().write().insert(pipeline.as_raw()) {
+        HEAP_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Forgets a destroyed heap pipeline.
 pub fn unregister(pipeline: vk::Pipeline) {
     use ash::vk::Handle as _;
-    heap_set().write().remove(&pipeline.as_raw());
+    if heap_set().write().remove(&pipeline.as_raw()) {
+        HEAP_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Whether `pipeline` was made by [`make_raw`] and registered.
 pub fn is_heap(pipeline: vk::Pipeline) -> bool {
     use ash::vk::Handle as _;
+    if HEAP_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
     heap_set().read().contains(&pipeline.as_raw())
 }
 

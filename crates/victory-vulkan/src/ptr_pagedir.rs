@@ -58,26 +58,32 @@ pub fn requested() -> bool {
 /// overlapping *and* touching ones merged (`sanitize::ImportTable::of`'s rule), never
 /// truncated.
 pub fn merged(imports: impl IntoIterator<Item = (u64, u64)>) -> Vec<(u64, u64)> {
-    let mut given: Vec<(u64, u64)> = imports
-        .into_iter()
-        .filter(|&(_, span)| span != 0)
-        .filter_map(|(base, span)| Some((base, base.checked_add(span)?)))
-        .collect();
-    given.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(given.len());
-    for (base, end) in given {
-        match out.last_mut() {
-            Some(last) if base <= last.1 => last.1 = last.1.max(end),
-            _ => out.push((base, end)),
-        }
-    }
+    let mut out = Vec::new();
+    merged_into(imports, &mut out);
     out
 }
 
-/// Whether `ranges` (merged, sorted) cover `addr`.
-fn covered(ranges: &[(u64, u64)], addr: u64) -> bool {
-    let at = ranges.partition_point(|r| r.1 <= addr);
-    ranges.get(at).is_some_and(|r| r.0 <= addr)
+/// [`merged`] writing into a caller-provided buffer (reused across publishes).
+fn merged_into(imports: impl IntoIterator<Item = (u64, u64)>, out: &mut Vec<(u64, u64)>) {
+    out.clear();
+    out.extend(
+        imports
+            .into_iter()
+            .filter(|&(_, span)| span != 0)
+            .filter_map(|(base, span)| Some((base, base.checked_add(span)?))),
+    );
+    out.sort_unstable();
+    let mut write = 0usize;
+    for read in 0..out.len() {
+        let (base, end) = out[read];
+        if write > 0 && base <= out[write - 1].1 {
+            out[write - 1].1 = out[write - 1].1.max(end);
+        } else {
+            out[write] = (base, end);
+            write += 1;
+        }
+    }
+    out.truncate(write);
 }
 
 /// The state of directory page `page` under `ranges` (merged, sorted).
@@ -93,12 +99,34 @@ pub fn page_state(ranges: &[(u64, u64)], page: u64) -> u32 {
     }
 }
 
+/// Directory word `w` under `ranges`, advancing `cursor` across consecutive sorted words
+/// so each page is O(1) amortized instead of binary-searching 16 times per word.
+fn word_with_cursor(ranges: &[(u64, u64)], w: usize, cursor: &mut usize) -> u32 {
+    let mut lo = (w as u64 * u64::from(PAGEDIR_PAGES_PER_WORD)) << PAGEDIR_PAGE_BITS;
+    let mut at = *cursor;
+    let mut acc = 0u32;
+    for k in 0..PAGEDIR_PAGES_PER_WORD {
+        let hi = lo + (1 << PAGEDIR_PAGE_BITS);
+        while at < ranges.len() && ranges[at].1 <= lo {
+            at += 1;
+        }
+        let state = match ranges.get(at) {
+            Some(&(base, end)) if base <= lo && end >= hi => PAGE_FULL,
+            Some(&(base, _)) if base < hi => PAGE_PARTIAL,
+            _ => PAGE_NONE,
+        };
+        acc |= state << (k * PAGEDIR_STATE_BITS);
+        lo = hi;
+    }
+    *cursor = at;
+    acc
+}
+
 /// Directory word `w` under `ranges`.
 pub fn word(ranges: &[(u64, u64)], w: usize) -> u32 {
-    let first = w as u64 * u64::from(PAGEDIR_PAGES_PER_WORD);
-    (0..PAGEDIR_PAGES_PER_WORD).fold(0u32, |acc, k| {
-        acc | page_state(ranges, first + u64::from(k)) << (k * PAGEDIR_STATE_BITS)
-    })
+    let word_lo = (w as u64 * u64::from(PAGEDIR_PAGES_PER_WORD)) << PAGEDIR_PAGE_BITS;
+    let mut cursor = ranges.partition_point(|r| r.1 <= word_lo);
+    word_with_cursor(ranges, w, &mut cursor)
 }
 
 /// Whether no extent reaches at or past the directory's coverage (2^40).
@@ -109,10 +137,14 @@ pub fn complete(ranges: &[(u64, u64)]) -> bool {
 /// The whole directory under `ranges` (tests, and a reference for [`changed_words`]).
 pub fn build(ranges: &[(u64, u64)]) -> Vec<u32> {
     let mut out = vec![0u32; PAGEDIR_WORDS];
+    let mut cursor = 0usize;
+    let mut next_w = 0usize;
     for &(base, end) in ranges {
-        for w in words_of(base, end) {
-            out[w] = word(ranges, w);
+        let ws = words_of(base, end);
+        for w in ws.start.max(next_w)..ws.end {
+            out[w] = word_with_cursor(ranges, w, &mut cursor);
         }
+        next_w = next_w.max(ws.end);
     }
     out
 }
@@ -127,28 +159,70 @@ fn words_of(base: u64, end: u64) -> std::ops::Range<usize> {
     (base >> shift) as usize..(((end - 1) >> shift) + 1) as usize
 }
 
+/// Streams merged, sorted, disjoint word ranges covering every byte whose coverage differs
+/// between `old` and `new` (both merged, sorted). O(old.len() + new.len()), zero allocations.
+fn for_each_diff_word_range(
+    old: &[(u64, u64)],
+    new: &[(u64, u64)],
+    mut f: impl FnMut(std::ops::Range<usize>),
+) {
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut in_old = false;
+    let mut in_new = false;
+    let mut diff_start: Option<u64> = None;
+    let mut pending: Option<std::ops::Range<usize>> = None;
+    loop {
+        let next_old = old.get(i).map(|r| if in_old { r.1 } else { r.0 });
+        let next_new = new.get(j).map(|r| if in_new { r.1 } else { r.0 });
+        let x = match (next_old, next_new) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
+        };
+        if next_old == Some(x) {
+            if in_old {
+                i += 1;
+            }
+            in_old = !in_old;
+        }
+        if next_new == Some(x) {
+            if in_new {
+                j += 1;
+            }
+            in_new = !in_new;
+        }
+        let differs = in_old != in_new;
+        match (diff_start, differs) {
+            (None, true) => diff_start = Some(x),
+            (Some(s), false) => {
+                diff_start = None;
+                let ws = words_of(s, x);
+                if !ws.is_empty() {
+                    match pending.as_mut() {
+                        Some(last) if ws.start <= last.end => last.end = last.end.max(ws.end),
+                        Some(last) => {
+                            let done = std::mem::replace(last, ws);
+                            f(done);
+                        }
+                        None => pending = Some(ws),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(last) = pending {
+        f(last);
+    }
+}
+
 /// The words that can differ between the directory of `old` and of `new` (both merged,
 /// sorted): those over an address whose coverage changed. A page's state depends only
 /// on which of its bytes are covered, so no other word moves.
 pub fn changed_words(old: &[(u64, u64)], new: &[(u64, u64)]) -> Vec<std::ops::Range<usize>> {
-    let mut cuts: Vec<u64> = old.iter().chain(new).flat_map(|r| [r.0, r.1]).collect();
-    cuts.sort_unstable();
-    cuts.dedup();
     let mut out: Vec<std::ops::Range<usize>> = Vec::new();
-    for pair in cuts.windows(2) {
-        let (x, y) = (pair[0], pair[1]);
-        if covered(old, x) == covered(new, x) {
-            continue;
-        }
-        let ws = words_of(x, y);
-        if ws.is_empty() {
-            continue;
-        }
-        match out.last_mut() {
-            Some(last) if ws.start <= last.end => last.end = last.end.max(ws.end),
-            _ => out.push(ws),
-        }
-    }
+    for_each_diff_word_range(old, new, |ws| out.push(ws));
     out
 }
 
@@ -210,6 +284,7 @@ pub struct PageDir {
     address: u64,
     header: usize,
     ranges: Vec<(u64, u64)>,
+    scratch: Vec<(u64, u64)>,
     header_word: u64,
     stage: Option<Stage>,
 }
@@ -224,39 +299,81 @@ impl PageDir {
     pub unsafe fn new(mapped: usize, address: u64, header: usize) -> PageDir {
         // SAFETY: the caller's mapping covers BYTES.
         unsafe { std::ptr::write_bytes(mapped as *mut u8, 0, BYTES) };
-        PageDir { mapped, address, header, ranges: Vec::new(), header_word: 0, stage: None }
+        PageDir {
+            mapped,
+            address,
+            header,
+            ranges: Vec::new(),
+            scratch: Vec::new(),
+            header_word: 0,
+            stage: None,
+        }
     }
 
     /// Brings the words up to `imports` (only the changed ones), then the header word.
     /// Answers how many words were written. In the staged form the changed words are queued
     /// for every title queue's next submission.
     pub fn update(&mut self, imports: impl IntoIterator<Item = (u64, u64)>) -> usize {
-        let new = merged(imports);
-        let mut written = 0;
-        for span in changed_words(&self.ranges, &new) {
-            for w in span.clone() {
-                // SAFETY: `w < PAGEDIR_WORDS` (`words_of` clips to the coverage); one
-                // aligned u32 store, so a reader sees the old or the new word.
-                unsafe { std::ptr::write_volatile((self.mapped + 4 * w) as *mut u32, word(&new, w).to_le()) };
-                written += 1;
-            }
-            if let Some(stage) = self.stage.as_mut() {
-                stage.pending.add(span);
-            }
+        let mut new = std::mem::take(&mut self.scratch);
+        merged_into(imports, &mut new);
+        if new == self.ranges && self.header_word == header_word(self.address, &new) {
+            self.scratch = new;
+            return 0;
         }
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        let mut written = 0usize;
+        let mut old_cursor = 0usize;
+        let mut new_cursor = 0usize;
+        let old = &self.ranges;
+        let mapped = self.mapped;
+        let mut stage_opt = self.stage.as_mut();
+        for_each_diff_word_range(old, &new, |span| {
+            let span_end = span.end;
+            let mut run_start: Option<usize> = None;
+            for w in span {
+                let old_val = if old.is_empty() {
+                    0
+                } else {
+                    word_with_cursor(old, w, &mut old_cursor)
+                };
+                let new_val = word_with_cursor(&new, w, &mut new_cursor);
+                if new_val != old_val {
+                    // SAFETY: `w < PAGEDIR_WORDS` (`words_of` clips to the coverage); one
+                    // aligned u32 store, so a reader sees the old or the new word.
+                    unsafe { std::ptr::write_volatile((mapped + 4 * w) as *mut u32, new_val.to_le()) };
+                    written += 1;
+                    if run_start.is_none() {
+                        run_start = Some(w);
+                    }
+                } else if let Some(s) = run_start.take()
+                    && let Some(st) = stage_opt.as_mut()
+                {
+                    st.pending.add(s..w);
+                }
+            }
+            if let Some(s) = run_start
+                && let Some(st) = stage_opt.as_mut()
+            {
+                st.pending.add(s..span_end);
+            }
+        });
         let hw = header_word(self.address, &new);
+        if written > 0 || hw != self.header_word {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        }
         if hw != self.header_word {
             // SAFETY: inside the guard header (`PAGEDIR_HEADER_AT + 8 <= 256`), 8-aligned.
             unsafe { std::ptr::write_volatile((self.header + PAGEDIR_HEADER_AT as usize) as *mut u64, hw.to_le()) };
             self.header_word = hw;
         }
-        self.ranges = new;
+        self.scratch = std::mem::replace(&mut self.ranges, new);
         written
     }
 }
 
 static PAGEDIR: Mutex<Option<PageDir>> = Mutex::new(None);
+
+/// Whether the directory is open (a lock-free test for [`publish`]'s common case).
+static OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the directory is staged (a lock-free test for [`prologue`]'s common case).
 static STAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -297,6 +414,7 @@ pub fn open(device: &crate::device::Device, header: usize) -> Result<(), String>
     );
     STAGED.store(dir.stage.is_some(), std::sync::atomic::Ordering::Release);
     *PAGEDIR.lock() = Some(dir);
+    OPEN.store(true, std::sync::atomic::Ordering::Release);
     Ok(())
 }
 
@@ -346,6 +464,9 @@ fn open_staged(device: &crate::device::Device, header: usize) -> Result<PageDir,
 
 /// Updates the directory to `imports` (`sanitize::write_table`, every publish).
 pub fn publish(imports: impl IntoIterator<Item = (u64, u64)>) {
+    if !OPEN.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     if let Some(dir) = PAGEDIR.lock().as_mut() {
         let was = complete(&dir.ranges);
         dir.update(imports);

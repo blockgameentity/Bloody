@@ -263,3 +263,21 @@ fn a_mirror_takes_a_descriptor_at_the_titles_high_water_index() {
     // the device.
     unsafe { heap.destroy(device.device()) };
 }
+
+#[test]
+fn pipeline_is_heap_tracks_register_and_unregister_without_double_counting() {
+    let a = vk::Pipeline::from_raw(0x1110);
+    let b = vk::Pipeline::from_raw(0x2220);
+    assert!(!pipeline::is_heap(a));
+    pipeline::register(a);
+    pipeline::register(a); // duplicate insert must not double-count
+    pipeline::register(b);
+    assert!(pipeline::is_heap(a));
+    assert!(pipeline::is_heap(b));
+    pipeline::unregister(a);
+    pipeline::unregister(a); // duplicate remove must not underflow
+    assert!(!pipeline::is_heap(a));
+    assert!(pipeline::is_heap(b));
+    pipeline::unregister(b);
+    assert!(!pipeline::is_heap(b));
+}

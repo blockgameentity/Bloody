@@ -1,6 +1,5 @@
 //! Per-layout descriptor-buffer state and per-command-buffer bind cache.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -10,10 +9,12 @@ use parking_lot::RwLock;
 
 use super::SetBufferPlan;
 use crate::command::CommandBuffer;
+use crate::descriptor::fx::FxHashMap;
 use crate::pipeline::PARAMETERS_SLICE_BYTES;
 
 /// Shared immutable command-buffer binding metadata registered per `VkPipelineLayout`.
 pub struct BindingState {
+    device_handle: vk::Device,
     loader: ash::ext::descriptor_buffer::Device,
     plan: SetBufferPlan,
     bindings: [(u64, vk::BufferUsageFlags); 2],
@@ -23,18 +24,28 @@ pub struct BindingState {
 
 impl BindingState {
     pub(super) fn new(
+        device_handle: vk::Device,
         loader: ash::ext::descriptor_buffer::Device,
         plan: SetBufferPlan,
         bindings: [(u64, vk::BufferUsageFlags); 2],
         binding_count: usize,
     ) -> Self {
         Self {
+            device_handle,
             loader,
             plan,
             bindings,
             binding_count,
             alive: AtomicBool::new(true),
         }
+    }
+
+    pub(crate) fn device_handle(&self) -> vk::Device {
+        self.device_handle
+    }
+
+    pub(crate) fn loader(&self) -> &ash::ext::descriptor_buffer::Device {
+        &self.loader
     }
 
     /// Emits `vkCmdBindDescriptorBuffersEXT` for this layout's descriptor buffer(s).
@@ -110,9 +121,9 @@ impl BindingState {
     }
 }
 
-fn registry() -> &'static RwLock<HashMap<u64, Arc<BindingState>>> {
-    static MAP: OnceLock<RwLock<HashMap<u64, Arc<BindingState>>>> = OnceLock::new();
-    MAP.get_or_init(|| RwLock::new(HashMap::new()))
+fn registry() -> &'static RwLock<FxHashMap<u64, Arc<BindingState>>> {
+    static MAP: OnceLock<RwLock<FxHashMap<u64, Arc<BindingState>>>> = OnceLock::new();
+    MAP.get_or_init(|| RwLock::new(FxHashMap::default()))
 }
 
 pub(super) fn register(layout_raw: u64, state: Arc<BindingState>) {

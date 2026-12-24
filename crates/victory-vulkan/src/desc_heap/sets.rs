@@ -22,18 +22,10 @@ pub const SET1_BASE: u32 = 360_000;
 /// First heap index of Set 2.
 pub const SET2_BASE: u32 = SET1_BASE + crate::pipeline::SAMPLED_COUNT;
 
-/// Whether the mirror is asked for at all, decided once.
-fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(super::asked)
-}
-
 fn write(index: u32, ty: vk::DescriptorType, view_raw: u64, layout: vk::ImageLayout) {
-    use ash::vk::Handle as _;
     let Some(stored) = views::lookup(view_raw) else {
         return;
     };
-    let _ = vk::ImageView::from_raw(view_raw);
     super::with(|mirror| {
         stored.with_info(|info| {
             if let Err(e) = mirror.write_image_as(index, ty, info, layout) {
@@ -45,14 +37,14 @@ fn write(index: u32, ty: vk::DescriptorType, view_raw: u64, layout: vk::ImageLay
 
 /// Set 1 `slot` now holds `view_raw` (a sampled view) in `layout`.
 pub fn sampled(slot: u32, view_raw: u64, layout: vk::ImageLayout) {
-    if on() {
+    if super::asked_once() {
         write(SET1_BASE + slot, vk::DescriptorType::SAMPLED_IMAGE, view_raw, layout);
     }
 }
 
 /// Set 2 `slot` now holds `view_raw` (a storage view, `GENERAL`).
 pub fn storage(slot: u32, view_raw: u64) {
-    if on() {
+    if super::asked_once() {
         write(SET2_BASE + slot, vk::DescriptorType::STORAGE_IMAGE, view_raw, vk::ImageLayout::GENERAL);
     }
 }
@@ -60,7 +52,7 @@ pub fn storage(slot: u32, view_raw: u64) {
 /// Fills both regions with the stand-in views and writes the shared sampler, so
 /// no slot a shader can reach is zero bytes. One-time, at the first `Bound`.
 pub fn prefill(sampled_view: u64, storage_view: u64, sampler: &vk::SamplerCreateInfo<'_>) {
-    if !on() {
+    if !super::asked_once() {
         return;
     }
     super::with(|mirror| {
@@ -74,24 +66,28 @@ pub fn prefill(sampled_view: u64, storage_view: u64, sampler: &vk::SamplerCreate
     };
     let began = std::time::Instant::now();
     super::with(|mirror| {
-        for slot in 0..crate::pipeline::SAMPLED_COUNT {
-            s.with_info(|i| {
-                let _ = mirror.write_image_as(
-                    SET1_BASE + slot,
-                    vk::DescriptorType::SAMPLED_IMAGE,
-                    i,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                );
-            });
-            t.with_info(|i| {
-                let _ = mirror.write_image_as(
-                    SET2_BASE + slot,
-                    vk::DescriptorType::STORAGE_IMAGE,
-                    i,
-                    vk::ImageLayout::GENERAL,
-                );
-            });
-        }
+        s.with_info(|i| {
+            if let Err(e) = mirror.write_images_repeat(
+                SET1_BASE,
+                crate::pipeline::SAMPLED_COUNT,
+                vk::DescriptorType::SAMPLED_IMAGE,
+                i,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            ) {
+                tracing::warn!("heap set 1 prefill: {e}");
+            }
+        });
+        t.with_info(|i| {
+            if let Err(e) = mirror.write_images_repeat(
+                SET2_BASE,
+                crate::pipeline::SAMPLED_COUNT,
+                vk::DescriptorType::STORAGE_IMAGE,
+                i,
+                vk::ImageLayout::GENERAL,
+            ) {
+                tracing::warn!("heap set 2 prefill: {e}");
+            }
+        });
     });
     tracing::info!(ms = began.elapsed().as_secs_f64() * 1e3, "heap sets 1 and 2 filled with the stand-ins");
 }

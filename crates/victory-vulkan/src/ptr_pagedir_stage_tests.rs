@@ -71,3 +71,13 @@ fn placement_defaults_to_device_local_except_on_uma() {
     assert_eq!(placement(false), Placement::Staged);
     assert_eq!(placement(true), Placement::Host, "UMA: device-local host-visible is the same memory");
 }
+
+#[test]
+fn record_copies_spills_past_inline_capacity_and_sums_bytes() {
+    let ranges: Vec<Range<usize>> = (0..24).map(|k| (k * 4)..(k * 4 + 2)).collect();
+    let mut log = Log::default();
+    let bytes = record_copies(&mut log, &ranges);
+    assert_eq!(bytes, 24 * 2 * 4);
+    assert_eq!(log.0.len(), 3);
+    assert_eq!(log.0[1].split_whitespace().count(), 1 + 24);
+}

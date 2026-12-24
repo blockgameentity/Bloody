@@ -11,7 +11,6 @@
 //! holds the default (the stand-in sampler / a less-equal comparison one).
 
 use ash::vk;
-use std::collections::HashMap;
 use victory_shader::sampler_state::{COMPARE_HALF, SAMPLER_COUNT, Sharp, canonical, dense_index, index};
 
 /// Whether the switch is on (and the layout carries the array).
@@ -152,16 +151,16 @@ pub fn reduction_mode(w: [u32; 4], compare: bool, caps: Caps) -> Option<vk::Samp
 pub struct Registry {
     device: ash::Device,
     caps: Caps,
-    made: parking_lot::Mutex<State>,
+    made: parking_lot::RwLock<State>,
 }
 
 #[derive(Default)]
 struct State {
     /// NEVER has zero comparison bits, exactly like a plain sample. The
     /// Vulkan compareEnable flag must therefore be part of the object key.
-    made: HashMap<([u32; 4], bool), vk::Sampler>,
+    made: crate::descriptor::fx::FxHashMap<([u32; 4], bool), vk::Sampler>,
     /// Indices already include the comparison half.
-    slots: HashMap<u32, [u32; 4]>,
+    slots: crate::descriptor::fx::FxHashMap<u32, [u32; 4]>,
     collisions: u32,
 }
 
@@ -174,7 +173,7 @@ impl Registry {
         Registry {
             device: device.device().clone(),
             caps: Caps::query(device),
-            made: parking_lot::Mutex::new(State::default()),
+            made: parking_lot::RwLock::new(State::default()),
         }
     }
 
@@ -186,11 +185,26 @@ impl Registry {
     /// hashed slots addressed by dynamic sampler words. Keep the two separate:
     /// literal metadata can omit comparison bits irrelevant to a plain sample.
     pub fn learn(&self, w: [u32; 4], literal: bool, mut write: impl FnMut(u32, vk::Sampler)) -> u32 {
+        let keys = [canonical(w, false), canonical(w, true)];
+        let slots = if literal {
+            [dense_index(w, false), dense_index(w, true)]
+        } else {
+            [index(w, false), index(w, true)]
+        };
+        // Fast path: repeat hits for already-learned S# only take a shared read lock.
+        {
+            let st = self.made.read();
+            if st.slots.get(&slots[0]) == Some(&keys[0])
+                && st.slots.get(&slots[1]) == Some(&keys[1])
+            {
+                return 0;
+            }
+        }
         let mut fresh = 0;
-        let mut st = self.made.lock();
-        for compare in [false, true] {
-            let key = canonical(w, compare);
-            let slot = if literal { dense_index(w, compare) } else { index(w, compare) };
+        let mut st = self.made.write();
+        for (i, compare) in [false, true].into_iter().enumerate() {
+            let key = keys[i];
+            let slot = slots[i];
             if let Some(have) = st.slots.get(&slot) {
                 if *have != key {
                     st.collisions += 1;
@@ -228,17 +242,17 @@ impl Registry {
     }
 
     pub fn made(&self) -> usize {
-        self.made.lock().made.len()
+        self.made.read().made.len()
     }
 
     pub fn collisions(&self) -> u32 {
-        self.made.lock().collisions
+        self.made.read().collisions
     }
 }
 
 impl Drop for Registry {
     fn drop(&mut self) {
-        for s in self.made.lock().made.values() {
+        for s in self.made.get_mut().made.values() {
             // SAFETY: made by this registry on this device.
             unsafe { self.device.destroy_sampler(*s, None) };
         }

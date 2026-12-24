@@ -30,10 +30,12 @@ impl SamplerArray {
         if !crate::sampler_state::enabled() {
             return Ok(None);
         }
+        let mut v12 = vk::PhysicalDeviceVulkan12Properties::default();
         let mut p = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
+        p.p_next = std::ptr::from_mut(&mut v12).cast();
         let mut q = vk::PhysicalDeviceProperties2::default();
         q.p_next = std::ptr::from_mut(&mut p).cast();
-        // SAFETY: the structs live across the query.
+        // SAFETY: all structs live across the single chained query.
         unsafe {
             device
                 .instance()
@@ -42,11 +44,6 @@ impl SamplerArray {
         // The array and the combined-image-sampler array both count as samplers
         // in the set: the adapter must allow both (NVIDIA and Pascal report
         // 1M+; a smaller limit turns the switch off with this error).
-        let mut v12 = vk::PhysicalDeviceVulkan12Properties::default();
-        let mut q12 = vk::PhysicalDeviceProperties2::default();
-        q12.p_next = std::ptr::from_mut(&mut v12).cast();
-        // SAFETY: the structs live across the query.
-        unsafe { device.instance().get_physical_device_properties2(device.physical(), &mut q12) };
         let need = SAMPLER_COUNT + crate::pipeline::SAMPLED_COUNT;
         if v12.max_descriptor_set_update_after_bind_samplers < need
             || v12.max_per_stage_descriptor_update_after_bind_samplers < need
@@ -85,20 +82,12 @@ impl SamplerArray {
             bytes
         };
         let (plain, compare) = (encode(stand_in_sampler), encode(me._compare_default.handle()));
-        for i in 0..SAMPLER_COUNT {
-            let bytes = if i < COMPARE_HALF {
-                &plain[..size]
-            } else {
-                &compare[..size]
-            };
-            // SAFETY: bounds checked above against Set 1's size.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    base.add((me.first + u64::from(i) * size as u64) as usize),
-                    size,
-                );
-            }
+        // SAFETY: bounds checked above against Set 1's size.
+        unsafe {
+            let plain_dst = base.add(me.first as usize);
+            fill_repeated(plain_dst, &plain[..size], COMPARE_HALF as usize);
+            let cmp_dst = plain_dst.add(COMPARE_HALF as usize * size);
+            fill_repeated(cmp_dst, &compare[..size], (SAMPLER_COUNT - COMPARE_HALF) as usize);
         }
         Ok(Some(me))
     }

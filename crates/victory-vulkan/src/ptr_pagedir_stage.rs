@@ -96,13 +96,16 @@ impl Pending {
 /// Inserts `r` into the sorted, merged `list`, merging overlapping and touching ranges.
 fn insert(list: &mut Vec<Range<usize>>, r: Range<usize>) {
     let first = list.partition_point(|x| x.end < r.start);
-    let last = list.partition_point(|x| x.start <= r.end);
+    let last = first + list[first..].partition_point(|x| x.start <= r.end);
     if first == last {
         list.insert(first, r);
     } else {
         let start = list[first].start.min(r.start);
         let end = list[last - 1].end.max(r.end);
-        list.splice(first..last, std::iter::once(start..end));
+        list[first] = start..end;
+        if last - first > 1 {
+            list.drain(first + 1..last);
+        }
     }
     if list.len() > MAX_RANGES {
         let all = list[0].start..list[list.len() - 1].end;
@@ -145,14 +148,27 @@ pub trait Record {
 /// Records the update of `ranges`: nothing when there are none, else [`BEFORE`], the copies,
 /// [`AFTER`]. Answers the bytes copied.
 pub fn record_copies(rec: &mut impl Record, ranges: &[Range<usize>]) -> u64 {
-    let regions = regions(ranges);
+    let mut regions: smallvec::SmallVec<[vk::BufferCopy; 16]> = smallvec::SmallVec::new();
+    let mut total = 0u64;
+    for r in ranges {
+        if r.is_empty() {
+            continue;
+        }
+        let size = 4 * r.len() as u64;
+        regions.push(vk::BufferCopy {
+            src_offset: 4 * r.start as u64,
+            dst_offset: 4 * r.start as u64,
+            size,
+        });
+        total += size;
+    }
     if regions.is_empty() {
         return 0;
     }
     rec.barrier(BEFORE);
     rec.copy(&regions);
     rec.barrier(AFTER);
-    regions.iter().map(|r| r.size).sum()
+    total
 }
 
 /// A command buffer as a [`Record`]: mirror -> device.

@@ -276,3 +276,30 @@ fn write_mapped_bytes_copies_exact_bytes_across_sizes_and_alignments() {
         assert!(dst.0[offset + len..].iter().all(|&b| b == 0));
     }
 }
+
+#[test]
+fn fill_repeated_copies_exact_patterns_across_sizes_and_alignments() {
+    #[repr(align(16))]
+    struct Buf([u8; 256]);
+
+    for (offset, stride, count) in [
+        (0usize, 4usize, 10usize),
+        (2, 4, 5),
+        (0, 8, 8),
+        (4, 8, 4),
+        (0, 32, 6),
+        (1, 7, 9),
+        (0, 8, 0),
+    ] {
+        let mut dst = Buf([0xEEu8; 256]);
+        let pattern: Vec<u8> = (0..stride).map(|i| (i as u8).wrapping_mul(29).wrapping_add(5)).collect();
+        // SAFETY: `offset + stride * count <= 256`.
+        unsafe { super::fill_repeated(dst.0.as_mut_ptr().add(offset), &pattern, count) };
+        for i in 0..count {
+            let at = offset + i * stride;
+            assert_eq!(&dst.0[at..at + stride], &pattern[..]);
+        }
+        assert!(dst.0[..offset].iter().all(|&b| b == 0xEE));
+        assert!(dst.0[offset + stride * count..].iter().all(|&b| b == 0xEE));
+    }
+}

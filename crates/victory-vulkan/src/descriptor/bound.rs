@@ -171,14 +171,13 @@ impl BoundDescriptorBuffers {
             // SAFETY: `img` outlives `get_descriptor` and `stand_in_sampled` has `cis_size` bytes.
             unsafe { loader.get_descriptor(&info, &mut stand_in_sampled) };
         }
-        for slot in 0..plan.sampled_count {
-            let dst_off = plan.sampled_slot_write_offset(slot).unwrap() as usize;
-            // SAFETY: `dst_off + cis_size <= sampled_buffer.size()` by `SetBufferPlan`.
+        // SAFETY: `set1_base_offset + set1_binding_offset + sampled_count * cis_size <= sampled_buffer.size()` by `SetBufferPlan`.
+        if let Some(first_off) = plan.sampled_slot_write_offset(0) {
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    stand_in_sampled.as_ptr(),
-                    samp_base.add(dst_off),
-                    cis_size,
+                fill_repeated(
+                    samp_base.add(first_off as usize),
+                    &stand_in_sampled,
+                    plan.sampled_count as usize,
                 );
             }
         }
@@ -196,14 +195,13 @@ impl BoundDescriptorBuffers {
             // SAFETY: `img` outlives `get_descriptor` and `stand_in_storage` has `si_size` bytes.
             unsafe { loader.get_descriptor(&info, &mut stand_in_storage) };
         }
-        for slot in 0..plan.sampled_count {
-            let dst_off = plan.storage_slot_write_offset(slot).unwrap() as usize;
-            // SAFETY: `dst_off + si_size <= resource_buffer.size()` by `SetBufferPlan`.
+        // SAFETY: `set2_base_offset + set2_binding_offset + sampled_count * si_size <= resource_buffer.size()` by `SetBufferPlan`.
+        if let Some(first_off) = plan.storage_slot_write_offset(0) {
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    stand_in_storage.as_ptr(),
-                    res_base.add(dst_off),
-                    si_size,
+                fill_repeated(
+                    res_base.add(first_off as usize),
+                    &stand_in_storage,
+                    plan.sampled_count as usize,
                 );
             }
         }
@@ -227,6 +225,7 @@ impl BoundDescriptorBuffers {
         };
         let layout_raw = layout_handle.as_raw();
         let state = Arc::new(BindingState::new(
+            device.device().handle(),
             loader.clone(),
             plan,
             bindings,
@@ -415,6 +414,33 @@ unsafe fn write_mapped_bytes(dst: *mut u8, src: &[u8]) {
         // SAFETY: `dst` is valid for `src.len()` bytes and disjoint from `src`.
         unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
         std::sync::atomic::fence(Ordering::Release);
+    }
+}
+
+/// Repeats `pattern` `count` times starting at `dst` (used once at init to fill Set 1/2
+/// and the sampler array with their stand-in bytes).
+///
+/// # Safety
+/// `dst..dst + pattern.len() * count` must be valid, writable, and disjoint from `pattern`.
+unsafe fn fill_repeated(dst: *mut u8, pattern: &[u8], count: usize) {
+    let stride = pattern.len();
+    if stride == 0 || count == 0 {
+        return;
+    }
+    let addr = dst as usize;
+    if stride == 8 && addr.is_multiple_of(8) {
+        let word = u64::from_ne_bytes(pattern.try_into().unwrap());
+        // SAFETY: `dst` is 8-aligned and valid for `count` u64s.
+        unsafe { std::slice::from_raw_parts_mut(dst.cast::<u64>(), count).fill(word) };
+    } else if stride == 4 && addr.is_multiple_of(4) {
+        let word = u32::from_ne_bytes(pattern.try_into().unwrap());
+        // SAFETY: `dst` is 4-aligned and valid for `count` u32s.
+        unsafe { std::slice::from_raw_parts_mut(dst.cast::<u32>(), count).fill(word) };
+    } else {
+        for i in 0..count {
+            // SAFETY: caller guarantees `dst..dst + stride * count` is valid and disjoint.
+            unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), dst.add(i * stride), stride) };
+        }
     }
 }
 

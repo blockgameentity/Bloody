@@ -228,3 +228,87 @@ fn the_directory_is_four_mib_and_its_header_word_fits_the_guard_header() {
     assert_eq!(BYTES, 4 << 20);
     assert!(PAGEDIR_HEADER_AT as usize + 8 <= crate::sanitize_publish::HEADER_BYTES);
 }
+
+#[test]
+fn two_pointer_changed_words_matches_reference_and_cursor_matches_word() {
+    fn covered_ref(ranges: &[(u64, u64)], addr: u64) -> bool {
+        let at = ranges.partition_point(|r| r.1 <= addr);
+        ranges.get(at).is_some_and(|r| r.0 <= addr)
+    }
+    fn changed_words_ref(old: &[(u64, u64)], new: &[(u64, u64)]) -> Vec<std::ops::Range<usize>> {
+        let mut cuts: Vec<u64> = old.iter().chain(new).flat_map(|r| [r.0, r.1]).collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+        for pair in cuts.windows(2) {
+            let (x, y) = (pair[0], pair[1]);
+            if covered_ref(old, x) == covered_ref(new, x) {
+                continue;
+            }
+            let ws = words_of(x, y);
+            if ws.is_empty() {
+                continue;
+            }
+            match out.last_mut() {
+                Some(last) if ws.start <= last.end => last.end = last.end.max(ws.end),
+                _ => out.push(ws),
+            }
+        }
+        out
+    }
+
+    let mut r = Lcg(0xCAFE_BABE);
+    let mut old = merged(imports(&mut r, 25));
+    for round in 0..80 {
+        let mut raw = imports(&mut r, 20);
+        if round % 5 == 0 {
+            // Touching edges and ranges crossing SPAN.
+            raw.push((SPAN - 0x4000, 0x1_0000));
+            raw.push((0x5_0000_0000, 0x1000));
+            raw.push((0x5_0000_1000, 0x2000));
+        }
+        let new = merged(raw);
+        let got = changed_words(&old, &new);
+        let want = changed_words_ref(&old, &new);
+        assert_eq!(got, want, "round {round}");
+        let mut cursor = 0usize;
+        for span in &got {
+            for w in span.clone() {
+                assert_eq!(word_with_cursor(&new, w, &mut cursor), word(&new, w), "round {round} word {w}");
+            }
+        }
+        old = new;
+    }
+}
+
+#[test]
+fn partial_to_partial_and_identical_updates_skip_writes_and_staged_copies() {
+    let mut mirror = vec![0u32; PAGEDIR_WORDS];
+    let mut header = [0u64; 32];
+    // SAFETY: both buffers are live for the test and large enough.
+    let mut dir = unsafe { PageDir::new(mirror.as_mut_ptr() as usize, 0x9_0000_0000, header.as_mut_ptr() as usize) };
+    dir.stage = Some(Stage { mirror: ash::vk::Buffer::null(), device: ash::vk::Buffer::null(), pending: Pending::default() });
+    let page = 0x5_0000_0000u64;
+    let first = [(page, 0x1000)];
+    assert_eq!(dir.update(first), 1);
+    assert_eq!(dir.stage.as_mut().unwrap().pending.take(0).len(), 1);
+    assert_eq!(dir.stage.as_mut().unwrap().pending.take(1).len(), 1);
+
+    // Identical publish writes and queues nothing.
+    assert_eq!(dir.update(first), 0);
+    assert!(dir.stage.as_ref().unwrap().pending.is_empty(0));
+    assert!(dir.stage.as_ref().unwrap().pending.is_empty(1));
+
+    // Adding another 4 KiB import inside the same already-PARTIAL 64 KiB page keeps the
+    // directory word identical, so neither mapped writes nor staged GPU copies/barriers occur.
+    let both = [(page, 0x1000), (page + 0x4000, 0x1000)];
+    assert_eq!(dir.update(both), 0);
+    assert!(dir.stage.as_ref().unwrap().pending.is_empty(0));
+    assert!(dir.stage.as_ref().unwrap().pending.is_empty(1));
+
+    // Completing the rest of the 64 KiB page transitions PARTIAL -> FULL, writing & staging 1 word.
+    let full = [(page, 1u64 << PAGEDIR_PAGE_BITS)];
+    assert_eq!(dir.update(full), 1);
+    let w = (page >> 20) as usize;
+    assert_eq!(dir.stage.as_mut().unwrap().pending.take(0), vec![w..w + 1]);
+}

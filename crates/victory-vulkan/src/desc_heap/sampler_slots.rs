@@ -16,15 +16,17 @@
 //! Slot 0 is the answer when no heap is bound or a range is full.
 
 use ash::vk;
-use std::collections::HashMap;
 use victory_shader::emit::{SAMPLER_FIRST_HASHED, SAMPLER_HASHED_SLOTS};
 use victory_shader::sampler_state::{canonical, dense_index, index};
 
+use crate::descriptor::fx::FxHashMap;
 use crate::sampler_state::{Caps, create_info, reduction_mode};
 
 static CAPS: std::sync::OnceLock<Caps> = std::sync::OnceLock::new();
-static LITERAL: parking_lot::Mutex<Option<HashMap<u32, [u32; 4]>>> = parking_lot::Mutex::new(None);
-static HASHED: parking_lot::Mutex<Option<HashMap<u32, [u32; 4]>>> = parking_lot::Mutex::new(None);
+static LITERAL: parking_lot::RwLock<Option<FxHashMap<u32, [u32; 4]>>> =
+    parking_lot::RwLock::new(None);
+static HASHED: parking_lot::RwLock<Option<FxHashMap<u32, [u32; 4]>>> =
+    parking_lot::RwLock::new(None);
 /// Run-time S# that landed on a slot another S# holds.
 pub static COLLISIONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -66,9 +68,23 @@ pub fn slot_of(w: [u32; 4]) -> u32 {
     let Some(&caps) = CAPS.get() else {
         return 0;
     };
-    let mut guard = LITERAL.lock();
-    let taken = guard.get_or_insert_with(HashMap::new);
-    let mut slot = preferred(key);
+    let start = preferred(key);
+    {
+        let guard = LITERAL.read();
+        if let Some(taken) = guard.as_ref() {
+            let mut slot = start;
+            for _ in 1..SAMPLER_FIRST_HASHED {
+                match taken.get(&slot) {
+                    Some(have) if *have == key => return slot,
+                    Some(_) => slot = 1 + slot % (SAMPLER_FIRST_HASHED - 1),
+                    None => break,
+                }
+            }
+        }
+    }
+    let mut guard = LITERAL.write();
+    let taken = guard.get_or_insert_with(FxHashMap::default);
+    let mut slot = start;
     for _ in 1..SAMPLER_FIRST_HASHED {
         match taken.get(&slot) {
             Some(have) if *have == key => return slot,
@@ -94,8 +110,14 @@ pub fn learn_bucket(w: [u32; 4]) {
     };
     let key = canonical(w, false);
     let slot = hashed_slot(index(w, false));
-    let mut guard = HASHED.lock();
-    let taken = guard.get_or_insert_with(HashMap::new);
+    {
+        let guard = HASHED.read();
+        if guard.as_ref().and_then(|t| t.get(&slot)) == Some(&key) {
+            return;
+        }
+    }
+    let mut guard = HASHED.write();
+    let taken = guard.get_or_insert_with(FxHashMap::default);
     match taken.get(&slot) {
         Some(have) if *have == key => {}
         Some(_) => {

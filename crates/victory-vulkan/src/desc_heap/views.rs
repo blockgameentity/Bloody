@@ -2,11 +2,11 @@
 //! a heap descriptor is written from a `VkImageViewCreateInfo`, and the
 //! descriptor-buffer path only ever has the view handle.
 
-use std::collections::HashMap;
-
 use ash::vk;
 use ash::vk::Handle as _;
-use parking_lot::Mutex;
+use parking_lot::RwLock;
+
+use crate::descriptor::fx::FxHashMap;
 
 /// What the descriptor needs of a view.
 #[derive(Clone, Copy)]
@@ -43,15 +43,15 @@ impl Stored {
     }
 }
 
-fn table() -> &'static Mutex<HashMap<u64, Stored>> {
-    static T: std::sync::OnceLock<Mutex<HashMap<u64, Stored>>> = std::sync::OnceLock::new();
+fn table() -> &'static RwLock<FxHashMap<u64, Stored>> {
+    static T: std::sync::OnceLock<RwLock<FxHashMap<u64, Stored>>> = std::sync::OnceLock::new();
     T.get_or_init(Default::default)
 }
 
 /// Records the view `raw` made from `info` (a no-op unless the heap is asked
 /// for).
 pub fn note(raw: vk::ImageView, info: &vk::ImageViewCreateInfo<'_>) {
-    if !super::asked() {
+    if !super::asked_once() {
         return;
     }
     let mut usage = None;
@@ -70,7 +70,7 @@ pub fn note(raw: vk::ImageView, info: &vk::ImageViewCreateInfo<'_>) {
         }
         next = node.p_next;
     }
-    table().lock().insert(
+    table().write().insert(
         raw.as_raw(),
         Stored {
             image: info.image.as_raw(),
@@ -86,12 +86,12 @@ pub fn note(raw: vk::ImageView, info: &vk::ImageViewCreateInfo<'_>) {
 
 /// Forgets a destroyed view (its handle may be reused).
 pub fn forget(raw: vk::ImageView) {
-    if super::asked() {
-        table().lock().remove(&raw.as_raw());
+    if super::asked_once() {
+        table().write().remove(&raw.as_raw());
     }
 }
 
 /// The stored create info of view `raw`.
 pub fn lookup(raw: u64) -> Option<Stored> {
-    table().lock().get(&raw).copied()
+    table().read().get(&raw).copied()
 }

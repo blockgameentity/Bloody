@@ -143,6 +143,13 @@ impl Record {
         self.wants.len()
     }
 
+    /// Pre-sizes storage so batched writes up to `len` do not repeatedly reallocate.
+    pub(super) fn reserve_to(&mut self, len: usize) {
+        if self.wants.len() < len {
+            self.wants.reserve(len - self.wants.len());
+        }
+    }
+
     /// Whether nothing has been written.
     pub fn is_empty(&self) -> bool {
         self.wants.is_empty()

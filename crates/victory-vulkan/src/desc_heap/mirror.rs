@@ -492,7 +492,8 @@ impl Mirror {
         view: &vk::ImageViewCreateInfo<'_>,
         layout: vk::ImageLayout,
     ) -> Result<(), String> {
-        if self.record.wants(index, Want::image(view)) {
+        let want = Want::image(view);
+        if self.record.wants(index, want) {
             return Ok(());
         }
         let dest = self.resource_dest(index, self.sizes.image)?;
@@ -506,7 +507,74 @@ impl Mirror {
         // every pointee outlives the call.
         unsafe { self.api.write_resource_descriptors(&[info], &[dest]) }
             .map_err(|e| format!("vkWriteResourceDescriptorsEXT(index {index}): {e}"))?;
-        self.note(index, Want::image(view));
+        self.note(index, want);
+        Ok(())
+    }
+
+    /// Writes `count` consecutive slots starting at `start_index` with the same image view,
+    /// batching `vkWriteResourceDescriptorsEXT` in stack chunks (used by Set 1/2 stand-in prefill).
+    pub(super) fn write_images_repeat(
+        &mut self,
+        start_index: u32,
+        count: u32,
+        ty: vk::DescriptorType,
+        view: &vk::ImageViewCreateInfo<'_>,
+        layout: vk::ImageLayout,
+    ) -> Result<(), String> {
+        if count == 0 {
+            return Ok(());
+        }
+        let end = start_index
+            .checked_add(count)
+            .ok_or_else(|| format!("descriptor heap range {start_index}+{count} overflows u32"))?;
+        if u64::from(end) > self.resources.layout.slots() {
+            return Err(format!(
+                "descriptor heap range {start_index}..{end} is past the last slot ({} slots of {STRIDE} bytes)",
+                self.resources.layout.slots()
+            ));
+        }
+        let want = Want::image(view);
+        self.record.reserve_to(end as usize);
+        let image = vk::ImageDescriptorInfoEXT::default()
+            .view(view)
+            .layout(layout);
+        let mut proto = vk::ResourceDescriptorInfoEXT::default().ty(ty);
+        proto.data = vk::ResourceDescriptorDataEXT { p_image: &image };
+
+        const CHUNK: usize = 256;
+        let infos = [proto; CHUNK];
+        let mut dests = [range(std::ptr::null_mut(), 0); CHUNK];
+        let mut written_indices = [0u32; CHUNK];
+        let mut pending = 0usize;
+        let size = self.sizes.image;
+
+        for index in start_index..end {
+            if self.record.wants(index, want) {
+                continue;
+            }
+            let off = super::index_offset(index) as usize;
+            // SAFETY: `index < end <= self.resources.layout.slots()`, so `off + size` is in the user range.
+            dests[pending] = range(unsafe { self.resources.mapped.add(off) }, size);
+            written_indices[pending] = index;
+            pending += 1;
+            if pending == CHUNK {
+                // SAFETY: all `dests[..pending]` lie inside the user range and `image` outlives the call.
+                unsafe { self.api.write_resource_descriptors(&infos[..pending], &dests[..pending]) }
+                    .map_err(|e| format!("vkWriteResourceDescriptorsEXT(batch {start_index}..{end}): {e}"))?;
+                for &idx in &written_indices[..pending] {
+                    self.note(idx, want);
+                }
+                pending = 0;
+            }
+        }
+        if pending > 0 {
+            // SAFETY: all `dests[..pending]` lie inside the user range and `image` outlives the call.
+            unsafe { self.api.write_resource_descriptors(&infos[..pending], &dests[..pending]) }
+                .map_err(|e| format!("vkWriteResourceDescriptorsEXT(batch {start_index}..{end}): {e}"))?;
+            for &idx in &written_indices[..pending] {
+                self.note(idx, want);
+            }
+        }
         Ok(())
     }
 
