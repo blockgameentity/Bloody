@@ -100,6 +100,20 @@ pub(super) enum State {
     Deferred,
 }
 
+#[repr(align(64))]
+struct Aligned<T>(T);
+
+impl<T> std::ops::Deref for Aligned<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+#[repr(align(64))]
+struct HeapRange(AtomicU64, AtomicU64);
+
 struct Heap {
     start: u64,
     count: u32,
@@ -110,6 +124,8 @@ struct Heap {
     last_sweep: Option<std::time::Instant>,
     dirty: Vec<(u64, u32)>,
     retries: Option<rustc_hash::FxHashMap<usize, ([u32; 3], u8, std::time::Instant)>>,
+    next_retry_due: Option<std::time::Instant>,
+    retry_bounds: Option<(usize, usize)>,
     rescan: bool,
 }
 
@@ -117,7 +133,8 @@ impl Heap {
     const fn empty(start: u64, count: u32, step: u64, rescan: bool) -> Self {
         Self {
             start, count, step, seen: Vec::new(), cursor: 0, high_written: 0,
-            last_sweep: None, dirty: Vec::new(), retries: None, rescan,
+            last_sweep: None, dirty: Vec::new(), retries: None,
+            next_retry_due: None, retry_bounds: None, rescan,
         }
     }
 }
@@ -141,7 +158,13 @@ impl DirtyPending {
 
     fn note_wrote(&mut self, start: u64, step: u64, at: u64, count: u32) -> u64 {
         let step_nz = step.max(1);
-        let end = at.saturating_sub(start) / step_nz + u64::from(count);
+        let delta = at.saturating_sub(start);
+        let first = if step_nz.is_power_of_two() {
+            delta >> step_nz.trailing_zeros()
+        } else {
+            delta / step_nz
+        };
+        let end = first + u64::from(count);
         self.high_written = self.high_written.max(end as usize);
         if !self.rescan && !heap_scan::coalesce_dirty_tail(&mut self.dirty, start, step_nz, at, count) {
             if self.dirty.len() >= DIRTY_MOST {
@@ -161,12 +184,13 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap::empty(0, 0, 32, false));
 static DIRTY_PENDING: Mutex<DirtyPending> = Mutex::new(DirtyPending::empty());
 
 /// The heap's address range and descriptor stride, for the cheap test in [`wrote`] and [`start_addr`].
-static RANGE: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
+/// Cache-line isolated from the frequently written worker flags below.
+static RANGE: HeapRange = HeapRange(AtomicU64::new(0), AtomicU64::new(0));
 static STEP: AtomicU64 = AtomicU64::new(32);
 /// Serializes [`word`] / worker publishes so two threads never race on the same slots.
 static PUBLISH: Mutex<()> = Mutex::new(());
 static PUBLISH_LOCK: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("heap_publish");
-static FAST_DEV_ADDR: AtomicU64 = AtomicU64::new(0);
+static FAST_DEV_ADDR: Aligned<AtomicU64> = Aligned(AtomicU64::new(0));
 static FAST_NEEDS_WORK: AtomicBool = AtomicBool::new(true);
 static FAST_NEXT_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_PUBLISH_MS: AtomicU64 = AtomicU64::new(0);
@@ -302,16 +326,24 @@ pub(crate) fn on_imports_retired(ranges: &[(u64, u64)]) {
         FAST_DEV_ADDR.store(0, Ordering::Release);
         FAST_NEEDS_WORK.store(true, Ordering::Release);
     }
+    if ranges.len() == 1 {
+        let (s, e) = ranges[0];
+        super::stamp_index::retired(s, e);
+        return;
+    }
     let mut sorted = ranges.to_vec();
     sorted.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(sorted.len());
-    for (s, e) in sorted {
-        match merged.last_mut() {
-            Some(last) if s <= last.1 => last.1 = last.1.max(e),
-            _ => merged.push((s, e)),
+    let mut write = 0usize;
+    for i in 1..sorted.len() {
+        let (s, e) = sorted[i];
+        if s <= sorted[write].1 {
+            sorted[write].1 = sorted[write].1.max(e);
+        } else {
+            write += 1;
+            sorted[write] = (s, e);
         }
     }
-    for (s, e) in merged {
+    for &(s, e) in &sorted[..=write] {
         super::stamp_index::retired(s, e);
     }
 }
@@ -391,6 +423,12 @@ pub(super) fn heap_bounds() -> (u64, u64) {
     (lo, hi)
 }
 
+/// The published heap's `(start, end)` bounds (lock-free, Relaxed).
+#[inline]
+pub(super) fn heap_bounds_relaxed() -> (u64, u64) {
+    (RANGE.0.load(Ordering::Relaxed), RANGE.1.load(Ordering::Relaxed))
+}
+
 /// Whether `[start, start + len_bytes)` overlaps the published heap range.
 #[inline]
 pub(super) fn overlaps_heap(start: u64, len_bytes: u64) -> bool {
@@ -409,10 +447,25 @@ pub(super) fn test_range(start: u64, end: u64) {
 /// The title wrote `count` descriptors at `at` (a create call or a copy).
 pub(crate) fn wrote(at: u64, count: u32) {
     super::table_cache::bump_range(at, at.saturating_add(u64::from(count.max(1)) * 32));
+    if count == 0 {
+        return;
+    }
     let hi = RANGE.1.load(Ordering::Acquire);
     let lo = RANGE.0.load(Ordering::Relaxed);
     if at < lo || at >= hi {
         return;
+    }
+    let step_hint = STEP.load(Ordering::Relaxed);
+    if step_hint == 32 {
+        let ep = super::heap_transient::epoch();
+        if super::heap_transient::all_marked_in(lo, at, count)
+            && super::heap_transient::epoch() == ep
+            && RANGE.0.load(Ordering::Acquire) == lo
+            && RANGE.1.load(Ordering::Acquire) == hi
+        {
+            crate::target::prep::wrote(at, count, 32);
+            return;
+        }
     }
     let Some((end, step)) = ({
         let mut pending = DIRTY_PENDING.lock();
@@ -481,7 +534,13 @@ impl Heap {
     #[cfg_attr(not(test), allow(dead_code))]
     fn note_wrote(&mut self, at: u64, count: u32) -> (u64, u64) {
         let step = self.step.max(1);
-        let end = at.saturating_sub(self.start) / step + u64::from(count);
+        let delta = at.saturating_sub(self.start);
+        let first = if step.is_power_of_two() {
+            delta >> step.trailing_zeros()
+        } else {
+            delta / step
+        };
+        let end = first + u64::from(count);
         self.high_written = self.high_written.max(end as usize);
         if !self.rescan && !heap_scan::coalesce_dirty_tail(&mut self.dirty, self.start, step, at, count) {
             if self.dirty.len() >= DIRTY_MOST { self.rescan = true; } else { self.dirty.push((at, count)); }
@@ -530,14 +589,22 @@ impl Heap {
         let _gather = crate::counters::time(crate::counters::Stage::Gather);
         let count = self.count as usize;
         if count == 0 || self.start == 0 { return (Vec::new(), Vec::new(), 0); }
+        let step = self.step.max(1);
+        let step_shift = step.is_power_of_two().then(|| step.trailing_zeros());
+        let div_step = |delta: u64| match step_shift {
+            Some(sh) => delta >> sh,
+            None => delta / step,
+        };
         let readable = crate::resource::readable_end(self.start)
-            .map_or(0, |end| (end.saturating_sub(self.start) / self.step.max(1)) as usize)
+            .map_or(0, |end| div_step(end.saturating_sub(self.start)) as usize)
             .min(count);
         if readable == 0 { return (Vec::new(), Vec::new(), 0); }
         self.drain_pending();
         if self.seen.len() != count {
             self.seen = vec![([0; 3], if init_done { State::Done } else { State::Open }); count];
         }
+        let skip_bits = (step == 32 && self.start == heap_start() && super::heap_transient::enabled())
+            .then(super::heap_transient::bits);
         let (mut ranges, mut sweep, mut retry_slots) = GATHER_SCRATCH.with(|cell| {
             let mut s = cell.borrow_mut();
             s.ranges.clear();
@@ -557,11 +624,10 @@ impl Heap {
             ranges.clear();
             ranges.push((0, readable));
         } else {
-            let step = self.step.max(1);
             if !self.dirty.is_empty() {
                 ranges.reserve(self.dirty.len());
                 for &(at, len) in &self.dirty {
-                    let first = (at.saturating_sub(self.start) / step) as usize;
+                    let first = div_step(at.saturating_sub(self.start)) as usize;
                     let end = first.saturating_add(len as usize).min(readable);
                     if first < end { ranges.push((first, end)); }
                 }
@@ -570,13 +636,26 @@ impl Heap {
             if !retry_slots.is_empty() {
                 self.reopen_into(&retry_slots, readable, &mut ranges);
             }
-            if let Some(retries) = self.retries.as_ref() && !retries.is_empty() {
-                for (&i, &(_, _, due)) in retries {
+            if self.next_retry_due.is_some_and(|next| next <= now)
+                && let Some(retries) = self.retries.as_mut()
+            {
+                let mut next_due: Option<std::time::Instant> = None;
+                let mut bounds: Option<(usize, usize)> = None;
+                let use_skip = skip_bits.is_some();
+                retries.retain(|&i, &mut (_, _, due)| {
+                    if use_skip && super::heap_transient::is_index(i) {
+                        return false;
+                    }
                     if i < readable && due <= now {
                         self.seen[i].1 = State::Open;
                         ranges.push((i, i + 1));
                     }
-                }
+                    next_due = Some(next_due.map_or(due, |cur| cur.min(due)));
+                    bounds = Some(bounds.map_or((i, i), |(lo, hi)| (lo.min(i), hi.max(i))));
+                    true
+                });
+                self.next_retry_due = next_due;
+                self.retry_bounds = bounds;
             }
             if fast_scan() {
                 let due = self
@@ -593,11 +672,14 @@ impl Heap {
         }
         retry_slots.clear();
         let mut ranges = heap_scan::merge_ranges(ranges);
-        let mut sweep = heap_scan::subtract_ranges(heap_scan::merge_ranges(sweep), &ranges);
         let (jobs, high, looked) =
-            heap_scan::scan_ranges(&self.seen, self.start, self.step, &ranges, |i, words| Job { i, words });
-        let (later, high_later, looked_later) =
-            heap_scan::scan_ranges(&self.seen, self.start, self.step, &sweep, |i, words| Job { i, words });
+            heap_scan::scan_ranges_skip(&self.seen, self.start, self.step, &ranges, skip_bits, |i, words| Job { i, words });
+        let (later, high_later, looked_later) = if sweep.is_empty() {
+            (Vec::new(), 0, 0)
+        } else {
+            sweep = heap_scan::subtract_ranges(heap_scan::merge_ranges(sweep), &ranges);
+            heap_scan::scan_ranges_skip(&self.seen, self.start, self.step, &sweep, skip_bits, |i, words| Job { i, words })
+        };
         ranges.clear();
         sweep.clear();
         GATHER_SCRATCH.with(|cell| {
@@ -617,9 +699,17 @@ impl Heap {
     /// their in-bounds `(i, i + 1)` ranges to `out`.
     fn reopen_into(&mut self, slots: &[u64], readable: usize, out: &mut Vec<(usize, usize)>) {
         let step = self.step.max(1);
+        let step_shift = step.is_power_of_two().then(|| step.trailing_zeros());
         for &at in slots {
-            let i = (at.saturating_sub(self.start) / step) as usize;
-            if at >= self.start && i < readable && let Some(seen) = self.seen.get_mut(i) {
+            if at < self.start {
+                continue;
+            }
+            let delta = at - self.start;
+            let i = match step_shift {
+                Some(sh) => (delta >> sh) as usize,
+                None => (delta / step) as usize,
+            };
+            if i < readable && let Some(seen) = self.seen.get_mut(i) {
                 seen.1 = State::Open;
                 out.push((i, i + 1));
             }
@@ -641,25 +731,44 @@ impl Heap {
     /// words so permanently unmapped slots do not spin forever.
     fn record_retry(&mut self, i: usize, words: [u32; 3], now: std::time::Instant) {
         let map = self.retries.get_or_insert_with(Default::default);
+        let due = now + RETRY_DELAY;
         match map.get(&i).copied() {
             Some((prev_words, attempts, _)) if prev_words == words => {
                 if attempts >= MAX_RETRIES {
                     map.remove(&i);
+                    if map.is_empty() {
+                        self.next_retry_due = None;
+                        self.retry_bounds = None;
+                    }
                 } else {
-                    map.insert(i, (words, attempts + 1, now + RETRY_DELAY));
+                    map.insert(i, (words, attempts + 1, due));
+                    self.next_retry_due = Some(self.next_retry_due.map_or(due, |cur| cur.min(due)));
+                    self.retry_bounds = Some(self.retry_bounds.map_or((i, i), |(lo, hi)| (lo.min(i), hi.max(i))));
                 }
             }
             _ => {
                 if map.len() < RETRY_MOST {
-                    map.insert(i, (words, 1, now + RETRY_DELAY));
+                    map.insert(i, (words, 1, due));
+                    self.next_retry_due = Some(self.next_retry_due.map_or(due, |cur| cur.min(due)));
+                    self.retry_bounds = Some(self.retry_bounds.map_or((i, i), |(lo, hi)| (lo.min(i), hi.max(i))));
                 }
             }
         }
     }
 
     fn clear_retry(&mut self, i: usize) {
-        if let Some(map) = self.retries.as_mut() && !map.is_empty() {
+        let Some((lo, hi)) = self.retry_bounds else {
+            return;
+        };
+        if i < lo || i > hi {
+            return;
+        }
+        if let Some(map) = self.retries.as_mut() {
             map.remove(&i);
+            if map.is_empty() {
+                self.next_retry_due = None;
+                self.retry_bounds = None;
+            }
         }
     }
 

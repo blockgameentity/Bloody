@@ -33,30 +33,31 @@ fn bucket(tex_addr: u64) -> usize {
 }
 
 #[inline]
-fn shard(tex_addr: u64) -> &'static Mutex<Option<OwnerMap>> {
-    &OWNERS[bucket(tex_addr) >> 7].0
+fn shard_of_bucket(b: usize) -> &'static Mutex<Option<OwnerMap>> {
+    &OWNERS[b >> 7].0
 }
 
 /// Slot `slot_addr` was stamped for the placed texture at `tex_addr`.
 pub(crate) fn note(slot_addr: u64, tex_addr: u64) {
-    let bucket = bucket(tex_addr);
-    if RECENT.with(|r| VERSIONS.seen(r, bucket, tex_addr, slot_addr)) {
+    let b = bucket(tex_addr);
+    if RECENT.with(|r| VERSIONS.seen(r, b, tex_addr, slot_addr)) {
         return;
     }
-    let mut g = OWNER_LOCK.lock(shard(tex_addr));
+    let mut g = OWNER_LOCK.lock(shard_of_bucket(b));
     let m = g.get_or_insert_with(FxHashMap::default);
     let v = m.entry(tex_addr).or_default();
-    if !v.contains(&slot_addr) && v.len() < PER_TEXTURE {
+    if v.len() < PER_TEXTURE && !v.contains(&slot_addr) {
         v.push(slot_addr);
     }
     // A full list also stays full until take invalidates this bucket.
-    RECENT.with(|r| VERSIONS.remember(r, bucket, tex_addr, slot_addr));
+    RECENT.with(|r| VERSIONS.remember(r, b, tex_addr, slot_addr));
 }
 
 /// The slots stamped for the texture at `tex_addr`, forgotten (a new stamp notes them again).
 pub(crate) fn take(tex_addr: u64) -> Vec<u64> {
-    let mut g = OWNER_LOCK.lock(shard(tex_addr));
-    VERSIONS.invalidate(bucket(tex_addr));
+    let b = bucket(tex_addr);
+    let mut g = OWNER_LOCK.lock(shard_of_bucket(b));
+    VERSIONS.invalidate(b);
     g.as_mut()
         .and_then(|owners| owners.remove(&tex_addr))
         .map(SmallVec::into_vec)

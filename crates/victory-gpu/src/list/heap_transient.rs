@@ -81,11 +81,11 @@ fn register() {
 /// The heap index of `at`, when it lies in the published heap and below the map's reach.
 #[inline]
 fn index(at: u64) -> Option<usize> {
-    let start = super::heap_roots::heap_start();
-    if at < start || !super::heap_roots::in_heap(at) {
+    let (lo, hi) = super::heap_roots::heap_bounds_relaxed();
+    if at < lo || at >= hi {
         return None;
     }
-    let i = ((at - start) >> 5) as usize;
+    let i = ((at - lo) >> 5) as usize;
     (i < MAX_SLOTS).then_some(i)
 }
 
@@ -115,13 +115,46 @@ pub(super) fn mark(table: u64, count: u64) {
     }
 }
 
+/// Whether slot index `i` (relative to the active heap's base at stride 32) is marked transient.
+#[inline]
+pub(super) fn is_index(i: usize) -> bool {
+    i < MAX_SLOTS && (BITS[i >> 6].load(Relaxed) >> (i & 63)) & 1 != 0
+}
+
+/// Whether every slot in `[at, at + count * 32)` (already known to lie in a stride-32 heap starting
+/// at `start`) is marked transient.
+#[inline]
+pub(super) fn all_marked_in(start: u64, at: u64, count: u32) -> bool {
+    if count == 0 || at < start || !enabled() {
+        return false;
+    }
+    let first = ((at - start) >> 5) as usize;
+    let Some(last) = first.checked_add(count as usize) else {
+        return false;
+    };
+    if last > MAX_SLOTS {
+        return false;
+    }
+    let mut i = first;
+    while i < last {
+        let (w, b) = (i >> 6, i & 63);
+        let take = (64 - b).min(last - i);
+        let mask = if take == 64 { !0 } else { ((1u64 << take) - 1) << b };
+        if BITS[w].load(Relaxed) & mask != mask {
+            return false;
+        }
+        i += take;
+    }
+    true
+}
+
 /// Whether the slot at `at` was ever part of a table fill.
 #[inline]
 pub(super) fn is(at: u64) -> bool {
     if !enabled() {
         return false;
     }
-    index(at).is_some_and(|i| BITS[i >> 6].load(Relaxed) >> (i & 63) & 1 != 0)
+    index(at).is_some_and(is_index)
 }
 
 /// Whether `at` is a heap slot that [`super::stamp_index`] and [`super::heap_owners`] keep an entry for: in the
@@ -138,18 +171,22 @@ pub(super) fn all_unindexed(table: u64, count: u64) -> bool {
     if count == 0 {
         return true;
     }
-    if !super::heap_roots::overlaps_heap(table, count.saturating_mul(32)) {
+    let (lo, hi) = super::heap_roots::heap_bounds_relaxed();
+    let len_bytes = count.saturating_mul(32);
+    if !(table < hi && table.saturating_add(len_bytes) > lo) {
         return true;
     }
-    if !enabled() {
+    if !enabled() || table < lo {
         return false;
     }
-    let Some(first) = index(table) else { return false };
-    let last_slot = table.saturating_add(count.saturating_mul(32).saturating_sub(1));
-    if !super::heap_roots::in_heap(last_slot) {
+    let last_slot = table.saturating_add(len_bytes.saturating_sub(1));
+    if last_slot >= hi {
         return false;
     }
-    let last = first + count as usize;
+    let first = ((table - lo) >> 5) as usize;
+    let Some(last) = first.checked_add(count as usize) else {
+        return false;
+    };
     if last > MAX_SLOTS {
         return false;
     }
@@ -176,6 +213,11 @@ pub(super) fn jobs_dropped(n: usize) {
 
 /// Raw pointer and word count of `BITS` for read-only Blood AVX2 heap-indexed checks.
 pub(super) const BITS_WORDS: usize = WORDS;
+
+#[inline]
+pub(super) fn bits() -> &'static [AtomicU64] {
+    &BITS
+}
 
 #[inline]
 pub(super) fn bits_ptr() -> *const u64 {

@@ -87,10 +87,21 @@ pub(super) fn subtract_ranges(from: Vec<(usize, usize)>, cut: &[(usize, usize)])
     out
 }
 
+/// Computes `delta / step` when `delta` is an exact multiple of `step`, using a
+/// mask/shift fast path for power-of-two descriptor strides (e.g. 32 bytes).
+#[inline]
+pub(super) fn offset_if_aligned(delta: u64, step: u64) -> Option<u64> {
+    if step.is_power_of_two() {
+        (delta & (step - 1) == 0).then_some(delta >> step.trailing_zeros())
+    } else {
+        delta.is_multiple_of(step).then_some(delta / step)
+    }
+}
+
 /// Attempts to merge `(at, count)` into one of the last 8 entries of `dirty`
-/// in O(1) when it overlaps or immediately follows that entry at a `step`-aligned
-/// offset, preventing interleaved writes from filling `dirty` and triggering a
-/// full-heap rescan.
+/// in O(1) when it overlaps or is immediately adjacent (forward or backward) at
+/// a `step`-aligned offset, preventing interleaved or reverse-order writes from
+/// filling `dirty` and triggering a full-heap rescan.
 pub(super) fn coalesce_dirty_tail(
     dirty: &mut Vec<(u64, u32)>,
     start: u64,
@@ -98,19 +109,38 @@ pub(super) fn coalesce_dirty_tail(
     at: u64,
     count: u32,
 ) -> bool {
+    if at < start {
+        return false;
+    }
     const TAIL_SCAN: usize = 8;
     let first = dirty.len().saturating_sub(TAIL_SCAN);
     for entry in dirty[first..].iter_mut().rev() {
-        if entry.0 < start || at < entry.0 || !(at - entry.0).is_multiple_of(step) {
+        if entry.0 < start {
             continue;
         }
-        let off = (at - entry.0) / step;
-        if off > u64::from(entry.1) {
+        if at >= entry.0 {
+            let Some(off) = offset_if_aligned(at - entry.0, step) else {
+                continue;
+            };
+            if off > u64::from(entry.1) {
+                continue;
+            }
+            let Ok(merged) = u32::try_from(u64::from(entry.1).max(off + u64::from(count))) else {
+                return false;
+            };
+            entry.1 = merged;
+            return true;
+        }
+        let Some(lead) = offset_if_aligned(entry.0 - at, step) else {
+            continue;
+        };
+        if lead > u64::from(count) {
             continue;
         }
-        let Ok(merged) = u32::try_from(u64::from(entry.1).max(off + u64::from(count))) else {
+        let Ok(merged) = u32::try_from(u64::from(count).max(lead + u64::from(entry.1))) else {
             return false;
         };
+        entry.0 = at;
         entry.1 = merged;
         return true;
     }
@@ -123,7 +153,8 @@ pub(super) fn read_descriptor(start: u64, step: u64, i: usize) -> [u32; 3] {
     unsafe { ((start + i as u64 * step) as *const [u32; 3]).read_unaligned() }
 }
 
-fn scan_chunk_into<J>(
+#[inline]
+fn scan_unmasked_into<J>(
     seen: &[([u32; 3], State)],
     start: u64,
     step: u64,
@@ -149,14 +180,80 @@ fn scan_chunk_into<J>(
     high
 }
 
-/// Scans disjoint descriptor `ranges`, running across [`scan_pool`] when the
-/// total descriptor count reaches [`PARALLEL_SCAN_MIN`] and spans more than one
-/// [`SCAN_CHUNK`]-sized work batch.
-pub(super) fn scan_ranges<J: Send>(
+fn scan_chunk_into<J>(
+    seen: &[([u32; 3], State)],
+    start: u64,
+    step: u64,
+    lo: usize,
+    hi: usize,
+    skip_bits: Option<&[std::sync::atomic::AtomicU64]>,
+    jobs: &mut Vec<J>,
+    build_job: &impl Fn(usize, [u32; 3]) -> J,
+) -> usize {
+    let Some(bits) = skip_bits else {
+        return scan_unmasked_into(seen, start, step, lo, hi, jobs, build_job);
+    };
+    let mut high = 0usize;
+    let mut cur = lo;
+    while cur < hi {
+        let word_idx = cur >> 6;
+        let bit = cur & 63;
+        let take = (64 - bit).min(hi - cur);
+        let mask = if take == 64 { !0u64 } else { ((1u64 << take) - 1) << bit };
+        let w = bits
+            .get(word_idx)
+            .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
+            & mask;
+        if w == mask {
+            cur += take;
+            continue;
+        }
+        let end = cur + take;
+        if w == 0 {
+            high = high.max(scan_unmasked_into(seen, start, step, cur, end, jobs, build_job));
+        } else {
+            let mut addr = start + cur as u64 * step;
+            for (i, &(then, state)) in seen[cur..end].iter().enumerate() {
+                let idx = cur + i;
+                if (w >> (idx & 63)) & 1 == 0 {
+                    // SAFETY: `idx` is within the readable descriptor range starting at `start`.
+                    let words = unsafe { (addr as *const [u32; 3]).read_unaligned() };
+                    if (words[0] | words[1] | words[2]) != 0 {
+                        high = idx + 1;
+                    }
+                    if then != words || state == State::Open {
+                        jobs.push(build_job(idx, words));
+                    }
+                }
+                addr = addr.wrapping_add(step);
+            }
+        }
+        cur = end;
+    }
+    high
+}
+
+/// Merges two `(jobs, high)` accumulators in left-to-right order.
+#[inline]
+fn merge_scan_acc<J>(mut left: (Vec<J>, usize), right: (Vec<J>, usize)) -> (Vec<J>, usize) {
+    if left.0.is_empty() {
+        return (right.0, left.1.max(right.1));
+    }
+    left.0.extend(right.0);
+    left.1 = left.1.max(right.1);
+    left
+}
+
+/// Scans disjoint descriptor `ranges`, skipping any slot whose bit is set in
+/// `skip_bits` (64 slots at a time when a whole word is set). Runs across
+/// [`scan_pool`] when the total descriptor count reaches [`PARALLEL_SCAN_MIN`]
+/// and spans more than one [`SCAN_CHUNK`]-sized work batch.
+pub(super) fn scan_ranges_skip<J: Send>(
     seen: &[([u32; 3], State)],
     start: u64,
     step: u64,
     ranges: &[(usize, usize)],
+    skip_bits: Option<&[std::sync::atomic::AtomicU64]>,
     build_job: impl Fn(usize, [u32; 3]) -> J + Sync,
 ) -> (Vec<J>, usize, usize) {
     let looked: usize = ranges.iter().map(|&(lo, hi)| hi - lo).sum();
@@ -167,8 +264,39 @@ pub(super) fn scan_ranges<J: Send>(
         let mut jobs = Vec::new();
         let mut high = 0usize;
         for &(lo, hi) in ranges {
-            high = high.max(scan_chunk_into(seen, start, step, lo, hi, &mut jobs, &build_job));
+            high = high.max(scan_chunk_into(seen, start, step, lo, hi, skip_bits, &mut jobs, &build_job));
         }
+        return (jobs, high, looked);
+    }
+
+    // Fast path for a single large span (e.g. full rescan): avoid allocating
+    // `spans`/`batches` and fold one `Vec` per rayon worker split in order.
+    if ranges.len() == 1 {
+        let (r0, r1) = ranges[0];
+        let n_chunks = looked.div_ceil(SCAN_CHUNK);
+        let (jobs, high) = match scan_pool() {
+            Some(pool) => pool.install(|| {
+                (0..n_chunks)
+                    .into_par_iter()
+                    .fold(
+                        || (Vec::new(), 0usize),
+                        |mut acc, c| {
+                            let lo = r0 + c * SCAN_CHUNK;
+                            let hi = (lo + SCAN_CHUNK).min(r1);
+                            acc.1 = acc.1.max(scan_chunk_into(
+                                seen, start, step, lo, hi, skip_bits, &mut acc.0, &build_job,
+                            ));
+                            acc
+                        },
+                    )
+                    .reduce(|| (Vec::new(), 0usize), merge_scan_acc)
+            }),
+            None => {
+                let mut jobs = Vec::new();
+                let high = scan_chunk_into(seen, start, step, r0, r1, skip_bits, &mut jobs, &build_job);
+                (jobs, high)
+            }
+        };
         return (jobs, high, looked);
     }
 
@@ -202,45 +330,71 @@ pub(super) fn scan_ranges<J: Send>(
         let mut jobs = Vec::new();
         let mut high = 0usize;
         for &(lo, hi) in &spans {
-            high = high.max(scan_chunk_into(seen, start, step, lo, hi, &mut jobs, &build_job));
+            high = high.max(scan_chunk_into(seen, start, step, lo, hi, skip_bits, &mut jobs, &build_job));
         }
         return (jobs, high, looked);
     }
 
-    let scan_batch = |&(b_lo, b_hi): &(usize, usize)| -> (Vec<J>, usize) {
-        let mut jobs = Vec::new();
-        let mut high = 0usize;
+    let fold_batch = |mut acc: (Vec<J>, usize), &(b_lo, b_hi): &(usize, usize)| -> (Vec<J>, usize) {
         for &(lo, hi) in &spans[b_lo..b_hi] {
-            high = high.max(scan_chunk_into(seen, start, step, lo, hi, &mut jobs, &build_job));
+            acc.1 = acc.1.max(scan_chunk_into(seen, start, step, lo, hi, skip_bits, &mut acc.0, &build_job));
         }
-        (jobs, high)
+        acc
     };
 
-    let partials: Vec<(Vec<J>, usize)> = match scan_pool() {
-        Some(pool) => pool.install(|| batches.par_iter().map(scan_batch).collect()),
-        None => batches.iter().map(scan_batch).collect(),
+    let (jobs, high) = match scan_pool() {
+        Some(pool) => pool.install(|| {
+            batches
+                .par_iter()
+                .fold(|| (Vec::new(), 0usize), fold_batch)
+                .reduce(|| (Vec::new(), 0usize), merge_scan_acc)
+        }),
+        None => batches.iter().fold((Vec::new(), 0usize), fold_batch),
     };
-    let total_jobs: usize = partials.iter().map(|(v, _)| v.len()).sum();
-    let mut jobs = Vec::with_capacity(total_jobs);
-    let mut high = 0usize;
-    for (chunk_jobs, chunk_high) in partials {
-        jobs.extend(chunk_jobs);
-        high = high.max(chunk_high);
-    }
     (jobs, high, looked)
 }
 
+/// Scans disjoint descriptor `ranges`, running across [`scan_pool`] when the
+/// total descriptor count reaches [`PARALLEL_SCAN_MIN`] and spans more than one
+/// [`SCAN_CHUNK`]-sized work batch.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn scan_ranges<J: Send>(
+    seen: &[([u32; 3], State)],
+    start: u64,
+    step: u64,
+    ranges: &[(usize, usize)],
+    build_job: impl Fn(usize, [u32; 3]) -> J + Sync,
+) -> (Vec<J>, usize, usize) {
+    scan_ranges_skip(seen, start, step, ranges, None, build_job)
+}
+
+/// Stamps queued descriptor `jobs` into `out`, reusing `out`'s allocation on
+/// both the serial and parallel paths.
+pub(super) fn map_jobs_into<J: Sync, R: Send>(
+    jobs: &[J],
+    out: &mut Vec<R>,
+    f: impl Fn(&J) -> R + Sync,
+) {
+    if jobs.len() >= PARALLEL_STAMP_MIN
+        && let Some(pool) = scan_pool()
+    {
+        pool.install(|| jobs.par_iter().with_min_len(32).map(&f).collect_into_vec(out));
+        return;
+    }
+    out.clear();
+    out.reserve(jobs.len());
+    out.extend(jobs.iter().map(f));
+}
+
 /// Stamps queued descriptor `jobs`, using [`scan_pool`] for large batches.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn map_jobs<J: Sync, R: Send>(
     jobs: &[J],
     f: impl Fn(&J) -> R + Sync,
 ) -> Vec<R> {
-    if jobs.len() >= PARALLEL_STAMP_MIN
-        && let Some(pool) = scan_pool()
-    {
-        return pool.install(|| jobs.par_iter().with_min_len(32).map(&f).collect());
-    }
-    jobs.iter().map(f).collect()
+    let mut out = Vec::new();
+    map_jobs_into(jobs, &mut out, f);
+    out
 }
 
 #[cfg(test)]
@@ -353,5 +507,59 @@ mod tests {
         let results = map_jobs(&jobs, |&i| i * 3 + 1);
         let expected: Vec<usize> = (0..600).map(|i| i * 3 + 1).collect();
         assert_eq!(results, expected);
+    }
+
+    #[test]
+    fn coalesce_dirty_tail_merges_backward_adjacent_and_overlapping() {
+        let _serial = crate::test_serial::lock();
+        let start = 0x1000u64;
+        let step = 32u64;
+        let mut dirty = vec![(start + 10 * step, 3)];
+        assert!(coalesce_dirty_tail(&mut dirty, start, step, start + 8 * step, 2));
+        assert_eq!(dirty, vec![(start + 8 * step, 5)]);
+        assert!(coalesce_dirty_tail(&mut dirty, start, step, start + 6 * step, 4));
+        assert_eq!(dirty, vec![(start + 6 * step, 7)]);
+        assert!(!coalesce_dirty_tail(&mut dirty, start, step, start + 4 * step, 1));
+        assert!(!coalesce_dirty_tail(&mut dirty, start, step, start + 5 * step + 16, 1));
+    }
+
+    #[test]
+    fn scan_ranges_skip_bypasses_full_and_partial_transient_blocks() {
+        let _serial = crate::test_serial::lock();
+        let mut mem = vec![[0u32; 8]; 192];
+        for (i, slot) in mem.iter_mut().enumerate() {
+            slot[0] = i as u32 + 1;
+        }
+        let seen = vec![([0; 3], State::Done); mem.len()];
+        let skip = [
+            std::sync::atomic::AtomicU64::new(!0u64), // 0..64: all skipped
+            std::sync::atomic::AtomicU64::new(0x0000_0000_FFFF_0000), // 64..128: middle 16 skipped
+            std::sync::atomic::AtomicU64::new(0u64), // 128..192: none skipped
+        ];
+        let (jobs, high, looked) = scan_ranges_skip(
+            &seen,
+            mem.as_ptr() as u64,
+            32,
+            &[(0, mem.len())],
+            Some(&skip),
+            |i, words| (i, words[0]),
+        );
+        assert_eq!(looked, 192);
+        assert_eq!(high, 192);
+        let got: Vec<usize> = jobs.into_iter().map(|(i, _)| i).collect();
+        let expected: Vec<usize> = (64..80).chain(96..192).collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn map_jobs_into_reuses_output_allocation_in_parallel() {
+        let _serial = crate::test_serial::lock();
+        let jobs: Vec<usize> = (0..512).collect();
+        let mut out = Vec::with_capacity(512);
+        let ptr = out.as_ptr();
+        map_jobs_into(&jobs, &mut out, |&i| i * 2);
+        assert_eq!(out.as_ptr(), ptr);
+        assert_eq!(out.len(), 512);
+        assert_eq!(out[511], 1022);
     }
 }

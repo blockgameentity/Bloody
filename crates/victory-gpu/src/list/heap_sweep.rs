@@ -44,6 +44,9 @@ pub(super) fn enabled() -> bool {
 /// Whether the record `words` may be stamped later: a view that is not an unordered-access one.
 /// A record that decodes to nothing stays inline (its stamp is a few loads).
 pub(super) fn deferrable(words: [u32; 3]) -> bool {
+    if words[0] != u32::from_le_bytes(*b"vVIE") {
+        return false;
+    }
     matches!(
         crate::descriptor::view_of_record(words),
         Some(View::Constant(..) | View::Placed(false, ..) | View::Shader(..))
@@ -96,6 +99,7 @@ pub(super) fn submit(start: u64, count: u32, step: u64, jobs: Vec<Job>) -> Resul
 }
 
 fn run() {
+    let mut results = Vec::new();
     loop {
         let batch = {
             let mut batches = QUEUE.batches.lock();
@@ -108,8 +112,10 @@ fn run() {
         };
         let began = std::time::Instant::now();
         let n = batch.jobs.len();
-        let results = super::heap_stamp::stamp_jobs(batch.start, batch.step, &batch.jobs);
-        super::heap_stamp::commit(batch.start, batch.count, batch.step, results, true);
+        results.clear();
+        super::heap_stamp::stamp_jobs_into(batch.start, batch.step, &batch.jobs, &mut results);
+        super::heap_stamp::commit_slice(batch.start, batch.count, batch.step, &results, true);
+        results.clear();
         QUEUE.pending.fetch_sub(n, Ordering::Relaxed);
         crate::counters::heap_sweep_async(n as u64, began.elapsed().as_micros() as u64);
         if n >= 256 || began.elapsed().as_millis() >= 20 {

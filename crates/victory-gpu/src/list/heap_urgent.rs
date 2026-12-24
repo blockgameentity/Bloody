@@ -36,8 +36,11 @@ const ROUNDS: usize = 4;
 const SPINS: u32 = 64;
 const STRIPES: usize = 1024;
 
+#[repr(align(64))]
+struct Stripe(Mutex<()>);
+
 /// One lock per slot stripe, held from a slot's resolve to its write.
-static STRIPE: [Mutex<()>; STRIPES] = [const { Mutex::new(()) }; STRIPES];
+static STRIPE: [Stripe; STRIPES] = [const { Stripe(Mutex::new(())) }; STRIPES];
 
 static BATCHES: AtomicU64 = AtomicU64::new(0);
 static STAMPED: AtomicU64 = AtomicU64::new(0);
@@ -219,7 +222,7 @@ impl Drop for Flushing {
 }
 
 fn stripe(slot: u64) -> &'static Mutex<()> {
-    &STRIPE[(slot >> 5) as usize & (STRIPES - 1)]
+    &STRIPE[(slot >> 5) as usize & (STRIPES - 1)].0
 }
 
 impl Urgent {

@@ -67,13 +67,22 @@ pub(crate) enum Verdict {
 
 /// The index of `table` in a heap at `start` with `step`-byte descriptors, and
 /// `None` when it is not on a descriptor boundary inside `count` descriptors.
+#[inline]
 pub(crate) fn index_of(table: u64, start: u64, step: u64, count: u32) -> Option<u32> {
     let rel = table.checked_sub(start)?;
     let step = step.max(1);
-    if rel % step != 0 {
-        return None;
-    }
-    let index = u32::try_from(rel / step).ok()?;
+    let q = if step.is_power_of_two() {
+        if rel & (step - 1) != 0 {
+            return None;
+        }
+        rel >> step.trailing_zeros()
+    } else {
+        if rel % step != 0 {
+            return None;
+        }
+        rel / step
+    };
+    let index = u32::try_from(q).ok()?;
     (index < count).then_some(index)
 }
 

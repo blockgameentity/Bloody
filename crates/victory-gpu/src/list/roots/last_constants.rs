@@ -135,9 +135,15 @@ impl Registry {
                 }
             }
         }
-        merged.sort_by_key(|m| m.0);
-        let list: ConstantList = merged.iter().map(|m| (m.2, m.3)).collect();
-        snapshot_constants(&list, roots)
+        merged.sort_unstable_by_key(|m| m.0);
+        let mut out = ConstantSnapshot::new();
+        for &(_, _, slot, ref slot_buf) in &merged {
+            let len = usize::from(slot_buf.1).min(super::store::MAX_CONSTANTS);
+            if roots[usize::from(slot)] == Root::Constants && len > 0 {
+                out.push(u32::from(slot), &slot_buf.0[..len]);
+            }
+        }
+        out
     }
 }
 

@@ -595,13 +595,18 @@ fn frame_dump_tables(roots: &[Root; SLOTS], consts: &ConstantSnapshot) -> [u64; 
     ]
 }
 
-fn log_graphics_publish(addrs: &[(u32, u64)]) {
+fn next_graphics_publish_log() -> Option<u64> {
     thread_local! { static SAID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
     let n = SAID.with(|c| {
         let n = c.get() + 1;
         c.set(n);
         n
     });
+    (n <= 4 || n == 32 || n.is_power_of_two()).then_some(n)
+}
+
+#[cold]
+fn log_graphics_publish(n: u64, addrs: &[(u32, u64)]) {
     if n <= 3 || n == 8 || n == 32 {
         let resolved: Vec<(u32, String)> = addrs
             .iter()
@@ -615,7 +620,9 @@ fn log_graphics_publish(addrs: &[(u32, u64)]) {
 }
 
 fn publish_graphics_addrs(addrs: &[(u32, u64)], words: &[(u32, u64)]) -> u32 {
-    log_graphics_publish(addrs);
+    if let Some(n) = next_graphics_publish_log() {
+        log_graphics_publish(n, addrs);
+    }
     victory_vulkan::pipeline::write_parameters(words)
 }
 
@@ -624,7 +631,9 @@ fn publish_graphics_words(
     consts: &ConstantSnapshot,
     words: &[(u32, u64)],
 ) -> u32 {
-    log_graphics_publish(&collect_roots(roots));
+    if let Some(n) = next_graphics_publish_log() {
+        log_graphics_publish(n, &collect_roots(roots));
+    }
     let at = victory_vulkan::pipeline::write_parameters(words);
     if crate::frame_dump::active() {
         crate::frame_dump::record_root_tables(at, frame_dump_tables(roots, consts));

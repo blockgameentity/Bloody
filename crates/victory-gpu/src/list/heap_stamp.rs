@@ -57,11 +57,17 @@ pub(super) fn prepare_jobs(
 ) -> (Vec<Job>, usize) {
     let transient = heap_transient::enabled();
     let (start, step) = (heap.start, heap.step.max(1));
+    let direct_transient = transient && step == 32;
     let mut dropped = 0usize;
     let mut settled = 0usize;
     if transient || skip_empty {
         jobs.retain(|job| {
-            if transient && heap_transient::is(start + job.i as u64 * step) {
+            let is_trans = if direct_transient {
+                heap_transient::is_index(job.i)
+            } else {
+                transient && heap_transient::is(start + job.i as u64 * step)
+            };
+            if is_trans {
                 heap.seen[job.i] = (job.words, State::Done);
                 heap.clear_retry(job.i);
                 dropped += 1;
@@ -77,20 +83,29 @@ pub(super) fn prepare_jobs(
             true
         });
     }
-    let mut deferred = Vec::new();
+    let mut deferred = if !later.is_empty() && heap_sweep::enabled() {
+        Vec::with_capacity(later.len())
+    } else {
+        Vec::new()
+    };
     for job in later {
-        if transient && heap_transient::is(start + job.i as u64 * step) {
+        let is_trans = if direct_transient {
+            heap_transient::is_index(job.i)
+        } else {
+            transient && heap_transient::is(start + job.i as u64 * step)
+        };
+        if is_trans {
             heap.seen[job.i] = (job.words, State::Done);
             heap.clear_retry(job.i);
             dropped += 1;
             settled += 1;
-        } else if heap_sweep::deferrable(job.words) {
-            heap.seen[job.i] = (job.words, State::Deferred);
-            deferred.push(job);
         } else if skip_empty && job.words[0] != VIEW_TAG {
             heap.seen[job.i] = (job.words, State::Done);
             heap.clear_retry(job.i);
             settled += 1;
+        } else if heap_sweep::deferrable(job.words) {
+            heap.seen[job.i] = (job.words, State::Deferred);
+            deferred.push(job);
         } else {
             jobs.push(job);
         }
@@ -124,8 +139,9 @@ fn stamp_one(start: u64, step: u64, job: &Job) -> Stamped {
     (job.i, job.words, state, retry)
 }
 
-/// Stamps `jobs` into `out`, reusing `out`'s allocation on the serial path and
-/// hoisting `(stamp_index::epoch(), Keys::now())` via [`crate::list::stamp_cbv::ScanGuard`].
+/// Stamps `jobs` into `out`, reusing `out`'s allocation on both the serial and
+/// parallel paths and hoisting `(stamp_index::epoch(), Keys::now())` via
+/// [`crate::list::stamp_cbv::ScanGuard`].
 pub(super) fn stamp_jobs_into(start: u64, step: u64, jobs: &[Job], out: &mut Vec<Stamped>) {
     if jobs.is_empty() {
         out.clear();
@@ -134,17 +150,10 @@ pub(super) fn stamp_jobs_into(start: u64, step: u64, jobs: &[Job], out: &mut Vec
     #[cfg(test)]
     drop(STAMP_GATE.lock());
     let _scan = crate::list::stamp_cbv::ScanGuard::enter();
-    if jobs.len() < heap_scan::PARALLEL_STAMP_MIN {
-        out.clear();
-        out.reserve(jobs.len());
-        for job in jobs {
-            out.push(stamp_one(start, step, job));
-        }
-    } else {
-        *out = heap_scan::map_jobs(jobs, |job| stamp_one(start, step, job));
-    }
+    heap_scan::map_jobs_into(jobs, out, |job| stamp_one(start, step, job));
 }
 
+#[cfg(test)]
 pub(super) fn stamp_jobs(start: u64, step: u64, jobs: &[Job]) -> Vec<Stamped> {
     let mut out = Vec::new();
     stamp_jobs_into(start, step, jobs, &mut out);
@@ -154,6 +163,7 @@ pub(super) fn stamp_jobs(start: u64, step: u64, jobs: &[Job]) -> Vec<Stamped> {
 /// Records what [`stamp_jobs`] left in `seen`. `deferred_only`: the results of the `heap-sweep`
 /// thread, which write a slot only while it is still marked `Deferred` for the words stamped (a
 /// publish that found newer words owns the slot since).
+#[cfg(test)]
 pub(super) fn commit(start: u64, count: u32, step: u64, results: Vec<Stamped>, deferred_only: bool) {
     commit_slice(start, count, step, &results, deferred_only);
 }
@@ -168,6 +178,7 @@ pub(super) fn commit_slice(start: u64, count: u32, step: u64, results: &[Stamped
     }
     let mut readable: Option<usize> = None;
     let mut now: Option<std::time::Instant> = None;
+    let mut has_retries = heap.retries.as_ref().is_some_and(|m| !m.is_empty());
     let step_safe = step.max(1);
     for &(i, words, state, retry) in results {
         if deferred_only && heap.seen[i] != (words, State::Deferred) {
@@ -189,8 +200,10 @@ pub(super) fn commit_slice(start: u64, count: u32, step: u64, results: &[Stamped
         if retry {
             let t = *now.get_or_insert_with(std::time::Instant::now);
             heap.record_retry(i, words, t);
-        } else {
+            has_retries = true;
+        } else if has_retries {
             heap.clear_retry(i);
+            has_retries = heap.retry_bounds.is_some();
         }
     }
     if deferred_only {

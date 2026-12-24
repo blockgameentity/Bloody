@@ -12,6 +12,8 @@ fn heap_over(mem: &[[u32; 8]]) -> Heap {
         last_sweep: None,
         dirty: Vec::new(),
         retries: None,
+        next_retry_due: None,
+        retry_bounds: None,
         rescan: false,
     }
 }
