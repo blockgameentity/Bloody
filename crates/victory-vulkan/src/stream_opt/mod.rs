@@ -1,6 +1,7 @@
 //! Stream-level barrier narrowing, coalescing, and `LOAD_OP_CLEAR` fusion for
 //! [`crate::stream::Stream`].
 
+pub(crate) mod binds;
 mod pass;
 
 pub use pass::{

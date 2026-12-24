@@ -897,6 +897,7 @@ impl Stream {
         let through_null = crate::indirect_clamp::through_null_enabled();
         let mut desc_state = crate::descriptor::bound::CommandBindState::default();
         let mut nulls = crate::null_census::Census::new();
+        let mut bound_buffers = crate::stream_opt::binds::BoundBuffers::new(crate::stream_opt::binds::enabled());
         // `VICTORY_BARRIER_RANGES`: title barriers between dispatches whose buffer ranges do not conflict.
         // Planned first: the elision below then sees the stream without them.
         let ranged = crate::barrier_ranges::plan_for(&self.commands, crate::bisect::enabled);
@@ -1254,7 +1255,10 @@ impl Stream {
                     pending.push(commands, std::mem::take(&mut deferred_pass_barriers), coalesce);
                 }
                 flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
-                let pass_cmp = pass_depth_compare(&self.commands, command_index);
+                // Only an `UNDEFINED` depth clear reads it: a pass with no depth is not scanned.
+                let pass_cmp = matches!(command, Command::BeginTarget { depth: Some(_), .. })
+                    .then(|| pass_depth_compare(&self.commands, command_index))
+                    .flatten();
                 let prepared = if let Command::BeginTarget {
                     color,
                     depth,
@@ -1517,10 +1521,10 @@ impl Stream {
                 }
                 _ => {}
             }
-            redirected
-                .as_ref()
-                .unwrap_or(command)
-                .record_with_desc_state(commands, &mut desc_state)?;
+            let emitted = redirected.as_ref().unwrap_or(command);
+            if !bound_buffers.redundant(emitted) {
+                emitted.record_with_desc_state(commands, &mut desc_state)?;
+            }
             if is_draw_cmd {
                 crate::target_layout::note_graphics_draw();
             } else if matches!(
@@ -1887,8 +1891,10 @@ impl Stream {
     }
 }
 
+/// `VICTORY_DISPATCH_REOPEN`, read once: recording and the layout plan ask it for every list.
 fn dispatch_reopen_enabled() -> bool {
-    std::env::var_os("VICTORY_DISPATCH_REOPEN").is_none_or(|v| v != "0")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DISPATCH_REOPEN").is_none_or(|v| v != "0"))
 }
 
 /// Returns the first `DynamicState::DepthCompare` set inside the pass starting
