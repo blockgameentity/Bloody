@@ -176,11 +176,16 @@ pub(super) fn title<'a>(
             same = false;
             continue;
         };
-        if !cut {
-            ctx.domains.note_barrier(&cur, false);
+        let cov = covered.get(entry).copied().unwrap_or(0);
+        let left = ctx.ledger.title(cur, ctx.allow_drop, cov);
+        if cov == 0 {
+            if !cut {
+                ctx.domains.note_barrier(&cur, false);
+            }
+            meant.push(cur);
+        } else if let Some(l) = left {
+            meant.push(l);
         }
-        meant.push(cur);
-        let left = ctx.ledger.title(cur, ctx.allow_drop, covered.get(entry).copied().unwrap_or(0));
         same &= left.is_some_and(|l| narrow::barrier_eq(&l, &b));
         out.extend(left);
     }

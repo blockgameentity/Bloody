@@ -243,7 +243,7 @@ mod tests {
 
     #[test]
     fn ready_eviction_requires_store_backed_and_never_bound_policy() {
-        let policy = crate::pipeline::cold_evict::Policy::build(1000, 600, 60_000, true, 40_000, 30_000);
+        let policy = crate::pipeline::cold_evict::Policy::build(1000, 600, 60_000, true, 40_000, 30_000, 500, 20_000);
         // Never-bound uses 150 frames / 10_000 ms in steady state.
         assert!(!is_ready_cold(false, 800, 40_000, policy), "non-store-backed is never evicted");
         assert!(!is_ready_cold(true, 900, 40_000, policy), "too few frames");

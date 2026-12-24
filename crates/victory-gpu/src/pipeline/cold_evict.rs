@@ -55,6 +55,33 @@ static PINNED: AtomicU64 = AtomicU64::new(0);
 static DESTROYED: AtomicU64 = AtomicU64::new(0);
 
 static NEXT_SWEEP_FRAME: AtomicU64 = AtomicU64::new(0);
+static WORLD_ENTERED_FRAME: AtomicU64 = AtomicU64::new(0);
+static WORLD_ENTERED_MS: AtomicU64 = AtomicU64::new(0);
+
+fn world_entered(now_frame: u64, now_ms: u64, in_world: bool) -> (u64, u64) {
+    if !in_world {
+        return (0, 0);
+    }
+    let wf = match WORLD_ENTERED_FRAME.compare_exchange(
+        0,
+        now_frame.max(1),
+        std::sync::atomic::Ordering::AcqRel,
+        Relaxed,
+    ) {
+        Ok(_) => now_frame.max(1),
+        Err(prev) => prev,
+    };
+    let wm = match WORLD_ENTERED_MS.compare_exchange(
+        0,
+        now_ms.max(1),
+        std::sync::atomic::Ordering::AcqRel,
+        Relaxed,
+    ) {
+        Ok(_) => now_ms.max(1),
+        Err(prev) => prev,
+    };
+    (wf, wm)
+}
 
 fn register_counters() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -156,6 +183,8 @@ pub(super) struct Policy {
     pub(super) min_idle_ms: u64,
     pub(super) never_bound_frames: u64,
     pub(super) never_bound_ms: u64,
+    pub(super) world_entered_frame: u64,
+    pub(super) world_entered_ms: u64,
 }
 
 impl Policy {
@@ -166,26 +195,31 @@ impl Policy {
         in_world: bool,
         steady_after_ms: u64,
         steady_idle_ms: u64,
+        world_entered_frame: u64,
+        world_entered_ms: u64,
     ) -> Self {
         let steady = in_world || now_ms > steady_after_ms;
-        if steady {
-            Self {
-                now_frame,
-                max_idle_frames,
-                now_ms,
-                min_idle_ms: steady_idle_ms,
-                never_bound_frames: max_idle_frames.min(NEVER_BOUND_MAX_FRAMES),
-                never_bound_ms: steady_idle_ms.min(NEVER_BOUND_MAX_MS),
-            }
+        // Primed never-bound pipelines must NEVER be evicted before the title enters
+        // the world (slow boots > 40 s otherwise evict all ~700 primed compute
+        // pipelines right before gameplay starts), and once in-world their idle clock
+        // starts at world entry rather than boot prime time.
+        let (never_bound_frames, never_bound_ms) = if in_world {
+            (
+                max_idle_frames.min(NEVER_BOUND_MAX_FRAMES),
+                steady_idle_ms.min(NEVER_BOUND_MAX_MS),
+            )
         } else {
-            Self {
-                now_frame,
-                max_idle_frames,
-                now_ms,
-                min_idle_ms: MIN_IDLE_MS,
-                never_bound_frames: max_idle_frames,
-                never_bound_ms: MIN_IDLE_MS,
-            }
+            (0, MIN_IDLE_MS)
+        };
+        Self {
+            now_frame,
+            max_idle_frames,
+            now_ms,
+            min_idle_ms: if steady { steady_idle_ms } else { MIN_IDLE_MS },
+            never_bound_frames,
+            never_bound_ms,
+            world_entered_frame,
+            world_entered_ms,
         }
     }
 
@@ -221,10 +255,10 @@ impl Policy {
         } else {
             is_cold(
                 self.now_frame,
-                last_frame,
+                last_frame.max(self.world_entered_frame),
                 self.never_bound_frames.saturating_mul(mult),
                 self.now_ms,
-                last_ms,
+                last_ms.max(self.world_entered_ms),
                 self.never_bound_ms.saturating_mul(mult),
             )
         }
@@ -344,13 +378,17 @@ fn sweep_cold(now_frame: u64, observed_next: u64, max_idle: u64) {
         return;
     }
     let ms = now_ms();
+    let in_world = super::bg_world::world_now();
+    let (wf, wm) = world_entered(now_frame, ms, in_world);
     let policy = Policy::build(
         now_frame,
         max_idle,
         ms,
-        super::bg_world::world_now(),
+        in_world,
         steady_after_ms(),
         steady_idle_ms(),
+        wf,
+        wm,
     );
     let compute = super::compute::evict_cold(policy);
     let graphics = super::vulkan::evict_cold(policy);
@@ -399,12 +437,22 @@ mod tests {
 
     #[test]
     fn policy_distinguishes_boot_never_bound_and_ever_bound_thresholds() {
-        let boot = Policy::build(1000, 600, 25_000, false, 40_000, 30_000);
+        let boot = Policy::build(1000, 600, 25_000, false, 40_000, 30_000, 0, 0);
         assert_eq!(boot.min_idle_ms, MIN_IDLE_MS);
-        assert_eq!(boot.never_bound_ms, MIN_IDLE_MS);
+        assert_eq!(boot.never_bound_frames, 0);
         assert!(!boot.is_cold_for(100, 5_000, false), "boot splash never evicts primed pipelines");
 
-        let steady = Policy::build(2000, 600, 100_000, true, 40_000, 30_000);
+        // Slow boot (> 40 s) before world entry still protects never-bound primed pipelines.
+        let slow_boot = Policy::build(13_000, 600, 50_000, false, 40_000, 30_000, 0, 0);
+        assert_eq!(slow_boot.min_idle_ms, 30_000);
+        assert_eq!(slow_boot.never_bound_frames, 0);
+        assert!(!slow_boot.is_cold_for(100, 5_000, false), "slow boot must not evict primed pipelines");
+
+        // First in-world frames anchor never-bound age to world entry (13400 / 50s).
+        let world_start = Policy::build(13_450, 600, 55_000, true, 40_000, 30_000, 13_400, 50_000);
+        assert!(!world_start.is_cold_for(100, 5_000, false), "primed pipelines survive initial world frames");
+
+        let steady = Policy::build(2000, 600, 100_000, true, 40_000, 30_000, 1500, 60_000);
         assert_eq!(steady.min_idle_ms, 30_000);
         assert_eq!(steady.never_bound_frames, 150);
         assert_eq!(steady.never_bound_ms, 10_000);
@@ -415,16 +463,11 @@ mod tests {
         assert!(!steady.is_cold_for(1650, 80_000, true));
         // Idle 600 frames / 30 s: ever-bound is eligible for eviction.
         assert!(steady.is_cold_for(1400, 70_000, true));
-
-        // After steady_after_ms even if in_world flag is false.
-        let uptime = Policy::build(2000, 600, 40_001, false, 40_000, 30_000);
-        assert_eq!(uptime.min_idle_ms, 30_000);
-        assert_eq!(uptime.never_bound_ms, 10_000);
     }
 
     #[test]
     fn reload_backoff_doubles_thresholds_and_pins_after_max_reloads() {
-        let policy = Policy::build(5000, 600, 300_000, true, 40_000, 30_000);
+        let policy = Policy::build(5000, 600, 300_000, true, 40_000, 30_000, 1000, 40_000);
         // reload_count = 0 -> 600f / 30s
         assert!(policy.is_cold_with_backoff(4400, 270_000, true, 0));
         // reload_count = 1 -> 1200f / 60s (NOT re-evicted at base 600f / 30s)

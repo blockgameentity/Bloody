@@ -29,14 +29,20 @@ use crate::command::Barrier;
 use crate::indirect_clamp::Null;
 use crate::stream::Command;
 
-/// Default on, `=0|off|false` is the look ahead of before.
+/// Default off (w243 visual bisect: caused detached face mesh + shadowmask GPU overlap);
+/// `=1|on|true` opts in for Wave 22-D debugging.
 #[inline]
 pub(crate) fn enabled() -> bool {
     static ON: AtomicU8 = AtomicU8::new(0);
     match ON.load(Relaxed) {
         2 => true,
         1 => false,
-        _ => init_flag(&ON, "VICTORY_BARRIER_LATER"),
+        _ => {
+            let on = std::env::var("VICTORY_BARRIER_LATER")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+            ON.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
     }
 }
 
