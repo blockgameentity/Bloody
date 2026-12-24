@@ -41,11 +41,13 @@ static EVICTED: AtomicU64 = AtomicU64::new(0);
 static REFUSED_BIG: AtomicU64 = AtomicU64::new(0);
 static REFUSED_CAP: AtomicU64 = AtomicU64::new(0);
 static REFUSED_FAULT: AtomicU64 = AtomicU64::new(0);
+/// Sources [`eligible`] refused, by its first reason: tiled, imported, physical, unreadable.
+static INELIGIBLE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static HELD: AtomicU64 = AtomicU64::new(0);
 static HELD_PEAK: AtomicU64 = AtomicU64::new(0);
 
 /// `(name, value)` for the counters dump.
-pub(crate) fn fields() -> [(&'static str, u64); 9] {
+pub(crate) fn fields() -> [(&'static str, u64); 13] {
     [
         ("detile_stage.copies", COPIES.load(Relaxed)),
         ("detile_stage.bytes", BYTES.load(Relaxed)),
@@ -54,6 +56,10 @@ pub(crate) fn fields() -> [(&'static str, u64); 9] {
         ("detile_stage.refused_big", REFUSED_BIG.load(Relaxed)),
         ("detile_stage.refused_cap", REFUSED_CAP.load(Relaxed)),
         ("detile_stage.refused_fault", REFUSED_FAULT.load(Relaxed)),
+        ("detile_stage.refused_tiled", INELIGIBLE[0].load(Relaxed)),
+        ("detile_stage.refused_imported", INELIGIBLE[1].load(Relaxed)),
+        ("detile_stage.refused_physical", INELIGIBLE[2].load(Relaxed)),
+        ("detile_stage.refused_unreadable", INELIGIBLE[3].load(Relaxed)),
         ("detile_stage.held_bytes", HELD.load(Relaxed)),
         ("detile_stage.held_peak_bytes", HELD_PEAK.load(Relaxed)),
     ]
@@ -216,10 +222,19 @@ pub(super) trait Memory {
 /// Whether `[addr, addr + len)` can be copied instead of imported.
 pub(super) fn eligible(memory: &impl Memory, addr: u64, len: u64) -> bool {
     let Some(end) = addr.checked_add(len) else { return false };
-    !memory.tiled(addr, len)
-        && !memory.imported(addr, end)
-        && !memory.physical(addr, end)
-        && memory.readable_end(addr).is_some_and(|r| r >= end)
+    let why = if memory.tiled(addr, len) {
+        0
+    } else if memory.imported(addr, end) {
+        1
+    } else if memory.physical(addr, end) {
+        2
+    } else if memory.readable_end(addr).is_none_or(|r| r < end) {
+        3
+    } else {
+        return true;
+    };
+    INELIGIBLE[why].fetch_add(1, Relaxed);
+    false
 }
 
 struct Title;

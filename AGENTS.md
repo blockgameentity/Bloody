@@ -671,7 +671,7 @@ writes `probes`, `disasm`, `calls_tail`, `stall_kind` to `report.json`.
 
 Use `scripts/load <name> [VAR=value ...] [-- soak flags]` for a normal game load instead of typing the soak line (2026-12-22; it
 replaces per-session scratch scripts that were lost on reboot). It holds the switches every w2xx run used, so runs stay
-comparable; waits until the machine is quiet (>= 14 GiB, load < 14, no `rustc`); prints the score lines. `--warm` first warms
+comparable; waits until the machine is quiet (>= 14 GiB, load < 14, no compiler); prints the score lines, and `SPEED VOID` when other programs took over 20 % of the P cores during the run (compare no fps of such a run). `--warm` first warms
 with the load's own environment, overrides included, which a hand-started `scripts/warmd` got wrong on 2026-12-16. `--dry` prints
 the commands. Examples: `scripts/load --warm w240-merged`; `scripts/load w241-rt VICTORY_RAYTRACING=on -- --dump-at 60,90`.
 **True GPU frame time:** the default `VICTORY_GPU_TIMESTAMPS=1` puts an `ALL_COMMANDS` drain at every pipeline bind, so nothing
