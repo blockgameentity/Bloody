@@ -630,13 +630,14 @@ pub(super) fn owe(slot: u64, want: Want, dev_addr: u64) -> OweOutcome {
         ensure_started();
     }
     OWED.add(1);
+    let now = Instant::now();
     let (result, dropped_n) = {
         let mut state = STATE.lock();
         if !slot_readable(slot) || crate::descriptor::record_at(slot) != Some(want.words) {
             return OweOutcome::Refused;
         }
         let wants = state.get_or_insert_with(|| Wants::with_dedup(QUEUE_MOST, pace_enabled()));
-        let (result, dropped_n) = wants.owe_count(slot, want, Instant::now());
+        let (result, dropped_n) = wants.owe_count(slot, want, now);
         if result != Owe::Cooldown {
             clear_slot_qword(slot);
         }
@@ -768,10 +769,10 @@ fn make_batch(batch: &mut Vec<(u64, Want)>, built: &mut Vec<(u64, Want, u32, u32
         retire_failed(&mut built[flushed..], &failed_keys);
     }
     let (mut made_n, mut superseded_n, mut failed_n, mut zero_addr_n) = (0u64, 0u64, 0u64, 0u64);
+    let now = Instant::now();
     let wake_deferred = {
         let mut state = STATE.lock();
         let Some(wants) = state.as_mut() else { built.clear(); return };
-        let now = Instant::now();
         for (slot, want, tex, encoded) in built.drain(..) {
             let outcome = wants.finish(slot, &want, tex != 0, now);
             let final_outcome = if outcome == Finish::Write {

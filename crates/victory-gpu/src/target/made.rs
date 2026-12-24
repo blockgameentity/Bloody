@@ -178,8 +178,12 @@ fn insert_made(
 ) {
     // Update the lock-free bounding box before publishing into `BY_KEY`/`BUCKETS`
     // so concurrent `memory_changed` queries never skip a newly inserted span.
-    MADE_MIN.fetch_min(start, Ordering::Release);
-    MADE_MAX.fetch_max(end, Ordering::Release);
+    if start < MADE_MIN.load(Ordering::Acquire) {
+        MADE_MIN.fetch_min(start, Ordering::Release);
+    }
+    if end > MADE_MAX.load(Ordering::Acquire) {
+        MADE_MAX.fetch_max(end, Ordering::Release);
+    }
     let detach_old = {
         let shard = &BY_KEY[key_shard_idx(key)];
         let mut guard = shard.map.write();

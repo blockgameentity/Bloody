@@ -195,13 +195,35 @@ pub(crate) fn prepare_committed_storage_bind(addr: u64, storage_key: usize) -> b
         return false;
     }
     let placed_key = addr as usize;
-    let has_placed = TARGETS.contains(placed_key) || super::DESCRIPTIONS.contains(placed_key);
+    let has_placed = TARGETS.contains(placed_key)
+        || super::DESCRIPTIONS.contains(placed_key)
+        || crate::hazard::has_unwritten_sampled(placed_key);
     if !has_placed || crate::hazard::gpu_written(placed_key) {
         return false;
     }
     super::made::retire(placed_key);
     super::reopen_dead::reopen(&[placed_key]);
     true
+}
+
+/// Retires any non-GPU-written placed SRV targets overlapping `[addr, addr + span(desc))`
+/// before a committed UAV binds that memory.
+fn prepare_committed_storage_bind_desc(addr: u64, storage_key: usize, desc: &ResourceDesc) -> bool {
+    let mut retired = prepare_committed_storage_bind(addr, storage_key);
+    if addr < 0x10000 {
+        return retired;
+    }
+    let size = crate::hazard::span(desc);
+    let mut overlaps = crate::hazard::unwritten_placed_overlaps(addr, size, storage_key);
+    overlaps.retain(|&pk| pk != addr as usize && !crate::hazard::gpu_written(pk));
+    if !overlaps.is_empty() {
+        for &pk in &overlaps {
+            super::made::retire(pk);
+        }
+        super::reopen_dead::reopen(&overlaps);
+        retired = true;
+    }
+    retired
 }
 
 /// Read-first helper shared by [`storage_view`] and [`storage_placed_view`].
@@ -260,8 +282,8 @@ pub(crate) fn storage_view(
         return super::depth_twin::storage_view_for_depth(device, key, &img, view_dxgi, first, shape);
     }
     if let Some((ptr, desc)) = crate::resource::texture_memory(resource) {
-        prepare_committed_storage_bind(ptr as u64, key);
-        crate::hazard::note_bind(crate::hazard::Side::Storage, key, ptr as u64, &desc, "uav_committed");
+        prepare_committed_storage_bind_desc(ptr as u64, key, &desc);
+        crate::hazard::note_committed_storage_bind(key, ptr as u64, &desc, "uav_committed");
     }
     if let Err(why) = victory_vulkan::upload::transition_to_general(device, &img) {
         tracing::warn!(
@@ -490,5 +512,53 @@ mod tests {
 
         super::super::made::retire(placed_key);
         let _ = crate::list::heap_owners::reopen_for(addr);
+    }
+
+    /// Reproduces the w248 frame-14767 `uav_after_srv` regression:
+    /// `this_key=0x2006e85f000 this=[0x70e2900000,0x70e2c90000) other_key=0x70e2900000 other_gpu_written=false dim=3 fmt=42 2048x456 mips=1 flags=0x300004`.
+    #[test]
+    fn orphan_overlapping_and_raced_placed_srvs_do_not_trigger_uav_after_srv_on_committed_uav() {
+        let _serial = crate::test_serial::lock();
+        let addr = 0x70_e290_0000u64;
+        let sub_addr = 0x70_e2a0_0000u64;
+        let committed_key = 0x200_6e85_f000usize;
+        let desc = ResourceDesc::sampled(42, 2048, 456).with_mips_and_flags(1, 0x30_0004);
+        let sub_desc = ResourceDesc::sampled(42, 512, 256).with_mips_and_flags(1, 0x30_0004);
+
+        let before = counter("hazard.stale_image_read.uav_after_srv");
+
+        // 1. Orphaned placed SRV at exact address (in hazard only, absent from TARGETS/DESCRIPTIONS).
+        note_bind(Side::Sampled, addr as usize, addr, &desc, "srv_placed");
+        // 2. Overlapping placed SRV at a sub-offset within [addr, addr + 0x390000).
+        note_bind(Side::Sampled, sub_addr as usize, sub_addr, &sub_desc, "srv_placed");
+        crate::list::heap_owners::note(0x9000_3000, addr);
+        crate::list::heap_owners::note(0x9000_3020, sub_addr);
+
+        assert!(prepare_committed_storage_bind_desc(addr, committed_key, &desc));
+        assert!(!crate::hazard::has_unwritten_sampled(addr as usize));
+        assert!(!crate::hazard::has_unwritten_sampled(sub_addr as usize));
+        assert_eq!(crate::list::heap_owners::reopen_for(addr), 0);
+        assert_eq!(crate::list::heap_owners::reopen_for(sub_addr), 0);
+
+        // 3. Simulate a concurrent tex-make finishing placed SRV right between prepare and committed bind.
+        note_bind(Side::Sampled, addr as usize, addr, &desc, "srv_placed");
+        crate::list::heap_owners::note(0x9000_3040, addr);
+        crate::hazard::note_committed_storage_bind(committed_key, addr, &desc, "uav_committed");
+
+        let after = counter("hazard.stale_image_read.uav_after_srv");
+        assert_eq!(after, before, "superseded placed SRVs must not raise uav_after_srv");
+        assert_eq!(written_alias(addr, &desc), Some(committed_key));
+        assert!(!crate::hazard::has_unwritten_sampled(addr as usize));
+        assert_eq!(crate::list::heap_owners::reopen_for(addr), 0);
+
+        // 4. A committed SRV overlapping the same range MUST still raise uav_after_srv.
+        let other_committed = 0x200_6e85_f800usize;
+        note_bind(Side::Sampled, other_committed, addr, &desc, "srv_committed");
+        crate::hazard::note_committed_storage_bind(committed_key, addr, &desc, "uav_committed");
+        let after_real = counter("hazard.stale_image_read.uav_after_srv");
+        assert_eq!(after_real, before + 1, "real committed-SRV overlap must still trigger uav_after_srv");
+
+        super::super::made::retire(other_committed);
+        super::super::made::retire(committed_key);
     }
 }

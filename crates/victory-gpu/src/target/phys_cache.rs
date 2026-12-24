@@ -230,10 +230,15 @@ impl<T> PhysCache<T> {
         shader_read_only: bool,
         span: u64,
     ) {
-        if self.would_skip_record(&key, from, shader_read_only) {
-            return;
+        if let Some(existing) = self.entries.get(&key) {
+            if existing.from <= from
+                && existing.shader_read_only == shader_read_only
+                && existing.item.strong_count() > 0
+            {
+                return;
+            }
+            self.remove_entry(&key);
         }
-        self.remove_entry(&key);
         let key = Arc::new(key);
         self.entries.insert(
             key.clone(),

@@ -259,7 +259,6 @@ pub(crate) fn sampled_placed_view(
             return Some(hit);
         }
     }
-    crate::hazard::note_bind(crate::hazard::Side::Sampled, addr as usize, addr, desc, "srv_placed");
     let key = addr as usize;
     super::gpu_detile::wait_if_pending_owner(key);
     let layout = TextureLayout::new(desc);
@@ -285,7 +284,18 @@ pub(crate) fn sampled_placed_view(
         shape,
     ) {
         match hit {
-            Ok(res) => return res,
+            Ok(Some(res)) => {
+                crate::hazard::note_bind_with_span(
+                    crate::hazard::Side::Sampled,
+                    key,
+                    addr,
+                    desc,
+                    None,
+                    "srv_placed",
+                );
+                return Some(res);
+            }
+            Ok(None) => return None,
             Err(()) => {
                 // Made from a later level than this view reads: make it again.
                 crate::hazard::retiring(key, crate::hazard::Reason::MipBase);
@@ -327,6 +337,22 @@ pub(crate) fn sampled_placed_view(
         && let Some((tracked, cached_from, cached_shift, _)) =
             phys_cache::lookup_for(pk, base, Some(true), key, true)
     {
+        if let Some(owner) = crate::hazard::written_alias(addr, desc) {
+            super::gpu_detile::wait_if_pending_owner(owner);
+            if let Some(Ok(Some(hit))) = read_first_alias_view(
+                device,
+                owner,
+                frame,
+                None,
+                first,
+                plane,
+                view_dxgi,
+                resource_dxgi,
+                shape,
+            ) {
+                return Some(hit);
+            }
+        }
         super::gpu_detile::wait_if_pending_image(tracked.image.raw());
         if let Some(raw) = insert_aliased_target(
             device,
@@ -341,6 +367,14 @@ pub(crate) fn sampled_placed_view(
             shape,
             frame,
         ) {
+            crate::hazard::note_bind_with_span(
+                crate::hazard::Side::Sampled,
+                key,
+                addr,
+                desc,
+                Some(span),
+                "srv_placed",
+            );
             phys_cache::note_hit(true, &tracked, pk);
             uploaded_with_phys(key, addr, span, desc, Some(pk.clone()), true);
             return Some((raw, true));
@@ -420,12 +454,38 @@ pub(crate) fn sampled_placed_view(
         let _ = victory_vulkan::upload::transition_to_general(device, &tracked.image);
     }
     let _post = PLACED_POST.time();
+    if let Some(owner) = crate::hazard::written_alias(addr, desc)
+        && owner != key
+    {
+        if batching {
+            super::gpu_detile::unmark_pending_owner(key, image_raw);
+        }
+        super::made::retire(key);
+        super::gpu_detile::wait_if_pending_owner(owner);
+        if let Some(Ok(Some(hit))) = read_first_alias_view(
+            device,
+            owner,
+            frame,
+            None,
+            first,
+            plane,
+            view_dxgi,
+            resource_dxgi,
+            shape,
+        ) {
+            return Some(hit);
+        }
+        return None;
+    }
     let (raw, sro) = if let Some(raw) = created_view_raw
         && view_first.saturating_sub(mip_shift) == 0
         && plane == Plane::Default
         && view_dxgi == 0
         && !shape.own_view()
     {
+        if !TARGETS.contains(key) {
+            return None;
+        }
         (raw, !tracked.image.is_general())
     } else {
         let probed = TARGETS.with_ref(key, |target| {
@@ -448,6 +508,14 @@ pub(crate) fn sampled_placed_view(
                 .flatten()?,
         }
     };
+    crate::hazard::note_bind_with_span(
+        crate::hazard::Side::Sampled,
+        key,
+        addr,
+        desc,
+        Some(span),
+        "srv_placed",
+    );
     if let Some(ref pk) = phys_key {
         phys_cache::record(pk.clone(), &tracked, base, mip_shift, key, true, span);
     }

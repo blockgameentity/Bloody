@@ -144,6 +144,9 @@ pub(crate) fn remake(
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
+    if DESCRIPTIONS.get(key).as_ref() != Some(desc) {
+        return refuse(1);
+    }
     // Others wait on this claim and look again at the same image.
     let _held = match prep::claim(key) {
         prep::Claim::Mine(g) => Some(g),

@@ -27,9 +27,13 @@ pub(super) const DEFAULT_CAP_MIB: u64 = 3840;
 pub(super) const DEFAULT_MAX_CAP_MIB: u64 = 4608;
 pub(super) const DEFAULT_MIN_AGE_FRAMES: u64 = 450;
 const COOLDOWN_IDLE_FRAMES: u64 = 64;
-const COOLDOWN_PRESSURE_FRAMES: u64 = 64;
+const COOLDOWN_PRESSURE_FRAMES: u64 = 16;
 const HYSTERESIS_PCT: u64 = 90;
 const MAX_EVICT_PER_SWEEP: usize = 256;
+const MIN_AGE_PRESSURE_LOW_REOPEN: u64 = 30;
+const MIN_AGE_PRESSURE_MED_REOPEN: u64 = 90;
+const MIN_AGE_PRESSURE_HIGH_REOPEN: u64 = 180;
+const SHRINK_INTERVAL_FRAMES: u64 = 64;
 const CAP_STEP_BYTES: u64 = 256 << 20;
 const CAP_DECAY_BYTES: u64 = 256 << 20;
 const REOPEN_WINDOW_FRAMES: u64 = 2400;
@@ -55,9 +59,11 @@ const MAX_ADAPTIVE_BUDGET_PCT: u64 = 60;
 pub(super) const DEPTH_USAGE_BIT: u32 = 0x20;
 
 static LAST_SWEEP_FRAME: AtomicU64 = AtomicU64::new(0);
+static LAST_SHRINK_FRAME: AtomicU64 = AtomicU64::new(0);
 static LAST_HIT_LIMIT: AtomicU64 = AtomicU64::new(0);
 static LIVE_READONLY_BYTES: AtomicU64 = AtomicU64::new(0);
 static EFFECTIVE_CAP_BYTES: AtomicU64 = AtomicU64::new(0);
+static EFFECTIVE_MIN_AGE_FRAMES: AtomicU64 = AtomicU64::new(DEFAULT_MIN_AGE_FRAMES);
 static EVICTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static FREED_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SWEEPS_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -535,12 +541,67 @@ impl SkipCounts {
     }
 }
 
+/// Pressure-scaled minimum age floor (frames) based on recent reopen thrash %.
+pub(super) fn pressure_age_floor(base_min_age: u64, reopen_pct: u64) -> u64 {
+    let floor = if reopen_pct <= THRASH_LOW_PCT {
+        MIN_AGE_PRESSURE_LOW_REOPEN
+    } else if reopen_pct <= 10 {
+        MIN_AGE_PRESSURE_MED_REOPEN
+    } else {
+        MIN_AGE_PRESSURE_HIGH_REOPEN
+    };
+    floor.min(base_min_age)
+}
+
+/// Scales minimum eviction age linearly from `base_min_age` at 0% overshoot down
+/// to `pressure_age_floor(base_min_age, reopen_pct)` at >= 25% overshoot above `effective_cap`.
+pub(super) fn effective_min_age(
+    base_min_age: u64,
+    live_bytes: u64,
+    effective_cap: u64,
+    reopen_pct: u64,
+) -> u64 {
+    if effective_cap == 0 || live_bytes <= effective_cap {
+        return base_min_age;
+    }
+    let floor = pressure_age_floor(base_min_age, reopen_pct);
+    if base_min_age <= floor {
+        return base_min_age;
+    }
+    let overshoot = live_bytes - effective_cap;
+    let full_scale = (effective_cap / 4).max(1);
+    if overshoot >= full_scale {
+        return floor;
+    }
+    let reduction = ((base_min_age - floor) as u128 * overshoot as u128 / full_scale as u128) as u64;
+    base_min_age - reduction
+}
+
+/// Scales per-sweep victim limit with overshoot above `effective_cap` so large
+/// overshoots drain promptly under `COOLDOWN_PRESSURE_FRAMES`.
+pub(super) fn effective_max_evict(live_bytes: u64, effective_cap: u64) -> usize {
+    if effective_cap == 0 || live_bytes <= effective_cap {
+        return MAX_EVICT_PER_SWEEP;
+    }
+    let overshoot_pct = (live_bytes - effective_cap).saturating_mul(100) / effective_cap;
+    if overshoot_pct >= 50 {
+        2048
+    } else if overshoot_pct >= 25 {
+        1024
+    } else if overshoot_pct >= 10 {
+        512
+    } else {
+        MAX_EVICT_PER_SWEEP
+    }
+}
+
 pub(super) fn fields(out: &mut Vec<(String, u64)>) {
     let s = settings();
     let eff = EFFECTIVE_CAP_BYTES.load(Relaxed);
     out.push(("residency.readonly_cap_bytes".into(), s.cap_bytes));
     out.push(("residency.readonly_cap_max_bytes".into(), s.max_cap_bytes));
     out.push(("residency.readonly_cap_effective_bytes".into(), if eff != 0 { eff } else { s.cap_bytes }));
+    out.push(("residency.readonly_cap_effective_min_age".into(), EFFECTIVE_MIN_AGE_FRAMES.load(Relaxed)));
     out.push(("residency.readonly_live_bytes".into(), LIVE_READONLY_BYTES.load(Relaxed)));
     out.push(("residency.readonly_cap_evicted".into(), EVICTED_TOTAL.load(Relaxed)));
     out.push(("residency.readonly_cap_freed_bytes".into(), FREED_BYTES_TOTAL.load(Relaxed)));
@@ -566,7 +627,8 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
 /// Returns `(evicted_count, estimated_unique_freed_bytes)`.
 pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
     let s = settings();
-    if s.cap_bytes == 0 || current_frame == 0 || current_frame <= s.min_age_frames {
+    let min_possible_age = MIN_AGE_PRESSURE_LOW_REOPEN.min(s.min_age_frames);
+    if s.cap_bytes == 0 || current_frame == 0 || current_frame <= min_possible_age {
         return (0, 0);
     }
     let cooldown = if LAST_HIT_LIMIT.load(Relaxed) != 0 {
@@ -586,7 +648,7 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
     }
     SWEEPS_TOTAL.fetch_add(1, Relaxed);
 
-    let effective_cap = if s.thrash_guard {
+    let (effective_cap, reopen_pct) = if s.thrash_guard {
         let vram_budget = victory_vulkan::budget::current()
             .filter(|b| b.budget > 0)
             .map(|b| b.budget);
@@ -602,7 +664,7 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
                 EFFECTIVE_CAP_BYTES.store(effective_cap_bytes, Relaxed);
                 LAST_REOPEN_PCT.store(reopen_pct, Relaxed);
                 BACKOFF_ACTIVE.store(0, Relaxed);
-                effective_cap_bytes
+                (effective_cap_bytes, reopen_pct)
             }
             SweepDecision::Backoff {
                 effective_cap_bytes,
@@ -649,14 +711,16 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
     } else {
         EFFECTIVE_CAP_BYTES.store(s.cap_bytes, Relaxed);
         BACKOFF_ACTIVE.store(0, Relaxed);
-        s.cap_bytes
+        (s.cap_bytes, 0)
     };
 
-    let min_frame = current_frame - s.min_age_frames;
+    let age_floor = pressure_age_floor(s.min_age_frames, reopen_pct);
+    let floor_frame = current_frame.checked_sub(age_floor);
     let placed_keys = super::made::placed_readonly_keys();
     let mut skips = SkipCounts::default();
     if placed_keys.is_empty() {
         LIVE_READONLY_BYTES.store(0, Relaxed);
+        EFFECTIVE_MIN_AGE_FRAMES.store(s.min_age_frames, Relaxed);
         LAST_HIT_LIMIT.store(0, Relaxed);
         skips.store();
         return (0, 0);
@@ -664,8 +728,8 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
 
     // Measure unique live read-only VRAM across placed `UPLOADED` non-writable
     // non-depth non-GENERAL targets (the exact pool evictable via
-    // `heap_owners::reopen_for`), and gather cold candidates in one
-    // shard-at-a-time pass.
+    // `heap_owners::reopen_for`), and gather cold candidates down to
+    // `age_floor` in one shard-at-a-time pass.
     let feedback_active = super::feedback::active();
     let mut seen_tracked: rustc_hash::FxHashSet<usize> =
         rustc_hash::FxHashSet::with_capacity_and_hasher(placed_keys.len(), Default::default());
@@ -674,10 +738,6 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
     for key in placed_keys {
         if !UPLOADED.contains(key) {
             skips.not_uploaded += 1;
-            continue;
-        }
-        if DESCRIPTIONS.get(key).is_some_and(|d| d.gpu_writable()) {
-            skips.writable_desc += 1;
             continue;
         }
         let probed = TARGETS.with_ref(key, |t| {
@@ -708,7 +768,7 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
         if seen_tracked.insert(tracked_ptr) {
             unique_bytes = unique_bytes.saturating_add(vram);
         }
-        if last_used <= min_frame {
+        if floor_frame.is_some_and(|ff| last_used <= ff) {
             candidates.push((key, last_used, vram, tracked_ptr, strong_count, is_general, usage));
         } else {
             skips.young += 1;
@@ -716,15 +776,39 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
     }
     LIVE_READONLY_BYTES.store(unique_bytes, Relaxed);
     if unique_bytes <= effective_cap {
+        EFFECTIVE_MIN_AGE_FRAMES.store(s.min_age_frames, Relaxed);
+        let base_min_frame = current_frame.checked_sub(s.min_age_frames);
+        skips.young += candidates
+            .iter()
+            .filter(|c| base_min_frame.is_none_or(|mf| c.1 > mf))
+            .count() as u64;
         LAST_HIT_LIMIT.store(0, Relaxed);
         skips.store();
         return (0, 0);
     }
 
+    let eff_min_age = effective_min_age(s.min_age_frames, unique_bytes, effective_cap, reopen_pct);
+    let eff_max_evict = effective_max_evict(unique_bytes, effective_cap);
+    EFFECTIVE_MIN_AGE_FRAMES.store(eff_min_age, Relaxed);
+    let Some(min_frame) = current_frame.checked_sub(eff_min_age) else {
+        skips.young += candidates.len() as u64;
+        LAST_HIT_LIMIT.store(0, Relaxed);
+        skips.store();
+        return (0, 0);
+    };
+
     // Apply all remaining safety guards only when actually over the cap.
     let cold: Vec<ColdCandidate> = candidates
         .into_iter()
         .filter_map(|(key, last_used, vram_bytes, tracked_ptr, strong_count, is_general, usage)| {
+            if last_used > min_frame {
+                skips.young += 1;
+                return None;
+            }
+            if DESCRIPTIONS.get(key).is_some_and(|d| d.gpu_writable()) {
+                skips.writable_desc += 1;
+                return None;
+            }
             if crate::hazard::gpu_written(key) {
                 skips.hazard += 1;
                 return None;
@@ -784,7 +868,7 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
     let ((victims, freed), fb_pinned_skipped) = pick_cold_victims_mode(
         cold,
         need_free,
-        MAX_EVICT_PER_SWEEP,
+        eff_max_evict,
         allow_pinned,
         &|k| super::feedback::pinned(k, current_frame),
     );
@@ -792,7 +876,7 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
     skips.pinned = pinned_skipped;
     skips.store();
 
-    let hit_limit = victims.len() >= MAX_EVICT_PER_SWEEP && freed < need_free;
+    let hit_limit = victims.len() >= eff_max_evict && freed < need_free;
     LAST_HIT_LIMIT.store(u64::from(hit_limit), Relaxed);
 
     if victims.is_empty() {
@@ -820,7 +904,14 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
         }
         REOPEN_SLOTS_TOTAL.fetch_add(reopen_slots, Relaxed);
         super::residency::add_reopened_slots(reopen_slots);
-        super::residency::shrink_maps();
+        let prev_shrink = LAST_SHRINK_FRAME.load(Relaxed);
+        if current_frame >= prev_shrink.saturating_add(SHRINK_INTERVAL_FRAMES)
+            && LAST_SHRINK_FRAME
+                .compare_exchange(prev_shrink, current_frame, AcqRel, Relaxed)
+                .is_ok()
+        {
+            super::residency::shrink_maps();
+        }
         let total = EVICTED_TOTAL.fetch_add(evicted, Relaxed) + evicted;
         FREED_BYTES_TOTAL.fetch_add(freed, Relaxed);
         tracing::info!(
@@ -830,6 +921,9 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
             live_mib = unique_bytes >> 20,
             cap_mib = effective_cap >> 20,
             base_cap_mib = s.cap_bytes >> 20,
+            eff_min_age,
+            eff_max_evict,
+            reopen_pct,
             reopen_slots,
             pinned_skipped,
             hit_limit,
@@ -1209,5 +1303,39 @@ mod tests {
         super::super::made::retire(k_placed_ro);
         super::super::made::retire(k_committed_ro);
         super::super::made::retire(k_writable);
+    }
+
+    #[test]
+    fn pressure_scaled_min_age_and_max_evict_drain_large_overshoots_without_thrash() {
+        let cap = 3840u64 << 20;
+        let base_age = DEFAULT_MIN_AGE_FRAMES;
+
+        // At or below cap: unchanged base_min_age and default 256 limit.
+        assert_eq!(effective_min_age(base_age, cap, cap, 0), base_age);
+        assert_eq!(effective_min_age(base_age, cap - (100 << 20), cap, 0), base_age);
+        assert_eq!(effective_max_evict(cap, cap), MAX_EVICT_PER_SWEEP);
+
+        // 12.5% overshoot at 0% reopen scales age halfway toward 30f floor and raises batch to 512.
+        let over_125 = cap + cap / 8;
+        assert_eq!(effective_min_age(base_age, over_125, cap, 0), (base_age + MIN_AGE_PRESSURE_LOW_REOPEN) / 2);
+        assert_eq!(effective_max_evict(over_125, cap), 512);
+
+        // >= 25% overshoot hits floor (30f when reopen_pct <= 2%, 90f <= 10%, 180f > 10%) and 1024 batch.
+        let over_25 = cap + cap / 4;
+        assert_eq!(effective_min_age(base_age, over_25, cap, 0), MIN_AGE_PRESSURE_LOW_REOPEN);
+        assert_eq!(effective_min_age(base_age, over_25, cap, 2), MIN_AGE_PRESSURE_LOW_REOPEN);
+        assert_eq!(effective_min_age(base_age, over_25, cap, 5), MIN_AGE_PRESSURE_MED_REOPEN);
+        assert_eq!(effective_min_age(base_age, over_25, cap, 15), MIN_AGE_PRESSURE_HIGH_REOPEN);
+        assert_eq!(effective_max_evict(over_25, cap), 1024);
+
+        // w248 scenario (5.70 GiB vs 3.75 GiB cap, ~52% overshoot, 0% reopen): 30f age, 2048 batch.
+        let w248_live = 5837u64 << 20;
+        let w248_cap = 3840u64 << 20;
+        assert_eq!(effective_min_age(base_age, w248_live, w248_cap, 0), 30);
+        assert_eq!(effective_max_evict(w248_live, w248_cap), 2048);
+
+        // Custom smaller base_min_age is never raised by pressure floor.
+        assert_eq!(pressure_age_floor(20, 0), 20);
+        assert_eq!(effective_min_age(20, w248_live, w248_cap, 0), 20);
     }
 }

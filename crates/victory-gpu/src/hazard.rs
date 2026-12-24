@@ -20,9 +20,10 @@
 //! them; the counters go to the counters file through a provider.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-use rustc_hash::FxHashMap;
+use parking_lot::RwLock;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::resource::ResourceDesc;
@@ -77,14 +78,9 @@ impl Tracker {
         self.bind_inner(side, key, start, size, shape, frame).0
     }
 
-    /// [`Self::bind`], also returning `(prev_written, now_written)` so `note_bind` avoids two extra lookups.
-    fn bind_inner(&mut self, side: Side, key: usize, start: u64, size: u64, shape: Shape, frame: u64) -> (SmallVec<[Found; 2]>, bool, bool) {
-        let end = start.saturating_add(size.max(1));
+    fn find_overlaps(&self, side: Side, key: usize, start: u64, end: u64) -> SmallVec<[Found; 2]> {
         let mut found: SmallVec<[Found; 2]> = SmallVec::new();
-        // An earlier image overlaps only if s + span > start. Bound both
-        // ends before walking the tree under the shared tracker lock.
         let lower = start.saturating_sub(self.max_span.saturating_sub(1));
-        self.max_span = self.max_span.max(end - start);
         for (&s, list) in self.by_start.range(lower..end) {
             for e in list {
                 if e.key != key && e.end > start && (side == Side::Storage || e.written) {
@@ -98,6 +94,14 @@ impl Tracker {
                 }
             }
         }
+        found
+    }
+
+    /// [`Self::bind`], also returning `(prev_written, now_written)` so `note_bind` avoids two extra lookups.
+    fn bind_inner(&mut self, side: Side, key: usize, start: u64, size: u64, shape: Shape, frame: u64) -> (SmallVec<[Found; 2]>, bool, bool) {
+        let end = start.saturating_add(size.max(1));
+        let found = self.find_overlaps(side, key, start, end);
+        self.max_span = self.max_span.max(end - start);
         let old_start = self.starts.get(&key).copied();
         if old_start == Some(start)
             && let Some(list) = self.by_start.get_mut(&start)
@@ -240,6 +244,9 @@ thread_local! {
     static ALIAS_FORMAT_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// GPU-written (`Side::Storage`) entries (~hundreds) isolated from the tens of thousands of
+/// read-only `Side::Sampled` placed textures so `Sampled` binds and `retire` never contend on
+/// a single global write lock.
 static TRACKER: crate::target::counted::CountedRwLock<Option<Tracker>> = crate::target::counted::CountedRwLock::new(None, "hazard");
 static STALE_READ: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -248,6 +255,249 @@ static ALIASED: AtomicU64 = AtomicU64::new(0);
 static ALIAS_REFUSED: AtomicU64 = AtomicU64::new(0);
 static SUPERSEDED: AtomicU64 = AtomicU64::new(0);
 static BINDS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// 64-way sharded read-only `Side::Sampled` state (same lock order as `target::made`:
+/// `SAMPLED_KEYS[k]` -> `SAMPLED_BUCKETS[b]`).
+const SAMPLED_BUCKET_SHIFT: u32 = 22;
+const SAMPLED_KEY_SHARDS: usize = 64;
+const SAMPLED_BUCKET_SHARDS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct SampledEntry {
+    start: u64,
+    end: u64,
+    shape: Shape,
+}
+
+#[repr(align(64))]
+struct SampledKeyShard {
+    map: RwLock<Option<FxHashMap<usize, SampledEntry>>>,
+    count: AtomicUsize,
+}
+
+impl SampledKeyShard {
+    const fn new() -> Self {
+        Self {
+            map: RwLock::new(None),
+            count: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[repr(align(64))]
+struct SampledBucketShard {
+    map: RwLock<Option<FxHashMap<u64, Vec<(usize, u64, u64)>>>>,
+    count: AtomicUsize,
+}
+
+impl SampledBucketShard {
+    const fn new() -> Self {
+        Self {
+            map: RwLock::new(None),
+            count: AtomicUsize::new(0),
+        }
+    }
+}
+
+static SAMPLED_KEYS: [SampledKeyShard; SAMPLED_KEY_SHARDS] = [const { SampledKeyShard::new() }; SAMPLED_KEY_SHARDS];
+static SAMPLED_BUCKETS: [SampledBucketShard; SAMPLED_BUCKET_SHARDS] = [const { SampledBucketShard::new() }; SAMPLED_BUCKET_SHARDS];
+static SAMPLED_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn sampled_key_shard_idx(key: usize) -> usize {
+    let mut x = key as u64 >> 4;
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    ((x ^ (x >> 33)) as usize) & (SAMPLED_KEY_SHARDS - 1)
+}
+
+#[inline]
+fn sampled_bucket_shard_idx(bucket: u64) -> usize {
+    (bucket.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize & (SAMPLED_BUCKET_SHARDS - 1)
+}
+
+fn sampled_buckets_add(key: usize, start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    let b0 = start >> SAMPLED_BUCKET_SHIFT;
+    let b1 = (end - 1) >> SAMPLED_BUCKET_SHIFT;
+    for b in b0..=b1 {
+        let shard = &SAMPLED_BUCKETS[sampled_bucket_shard_idx(b)];
+        let mut guard = shard.map.write();
+        let map = guard.get_or_insert_with(FxHashMap::default);
+        map.entry(b).or_default().push((key, start, end));
+        shard.count.store(map.len(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn sampled_buckets_remove(key: usize, start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    let b0 = start >> SAMPLED_BUCKET_SHIFT;
+    let b1 = (end - 1) >> SAMPLED_BUCKET_SHIFT;
+    for b in b0..=b1 {
+        let shard = &SAMPLED_BUCKETS[sampled_bucket_shard_idx(b)];
+        if shard.count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            continue;
+        }
+        let mut guard = shard.map.write();
+        if let Some(map) = guard.as_mut()
+            && let Some(list) = map.get_mut(&b)
+        {
+            list.retain(|&(k, s, e)| !(k == key && s == start && e == end));
+            if list.is_empty() {
+                map.remove(&b);
+                shard.count.store(map.len(), std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+}
+
+fn sampled_upsert(key: usize, start: u64, end: u64, shape: Shape) -> bool {
+    let shard = &SAMPLED_KEYS[sampled_key_shard_idx(key)];
+    if shard.count.load(std::sync::atomic::Ordering::Acquire) > 0
+        && shard
+            .map
+            .read()
+            .as_ref()
+            .and_then(|m| m.get(&key))
+            .is_some_and(|e| e.start == start && e.end == end && e.shape == shape)
+    {
+        return false;
+    }
+    let mut guard = shard.map.write();
+    let map = guard.get_or_insert_with(FxHashMap::default);
+    let prev = map.insert(key, SampledEntry { start, end, shape });
+    if let Some(old) = prev {
+        if old.start != start || old.end != end {
+            sampled_buckets_remove(key, old.start, old.end);
+            sampled_buckets_add(key, start, end);
+            true
+        } else {
+            old.shape != shape
+        }
+    } else {
+        shard.count.fetch_add(1, std::sync::atomic::Ordering::Release);
+        SAMPLED_COUNT.fetch_add(1, Relaxed);
+        sampled_buckets_add(key, start, end);
+        true
+    }
+}
+
+fn sampled_remove(key: usize) -> bool {
+    let shard = &SAMPLED_KEYS[sampled_key_shard_idx(key)];
+    if shard.count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
+    let mut guard = shard.map.write();
+    let Some(old) = guard.as_mut().and_then(|m| m.remove(&key)) else {
+        return false;
+    };
+    shard.count.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    SAMPLED_COUNT.fetch_sub(1, Relaxed);
+    sampled_buckets_remove(key, old.start, old.end);
+    true
+}
+
+fn sampled_overlaps(start: u64, end: u64, exclude_key: usize) -> SmallVec<[Found; 2]> {
+    let mut out = SmallVec::new();
+    if end <= start || SAMPLED_COUNT.load(Relaxed) == 0 {
+        return out;
+    }
+    let b0 = start >> SAMPLED_BUCKET_SHIFT;
+    let b1 = (end - 1) >> SAMPLED_BUCKET_SHIFT;
+    let mut candidates: SmallVec<[usize; 8]> = SmallVec::new();
+    let mut seen: Option<FxHashSet<usize>> = (b1 > b0).then(FxHashSet::default);
+    for b in b0..=b1 {
+        let shard = &SAMPLED_BUCKETS[sampled_bucket_shard_idx(b)];
+        if shard.count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            continue;
+        }
+        let guard = shard.map.read();
+        if let Some(list) = guard.as_ref().and_then(|m| m.get(&b)) {
+            for &(k, s, e) in list {
+                if k != exclude_key && s < end && e > start {
+                    if let Some(set) = seen.as_mut()
+                        && !set.insert(k)
+                    {
+                        continue;
+                    }
+                    candidates.push(k);
+                }
+            }
+        }
+    }
+    for k in candidates {
+        let shard = &SAMPLED_KEYS[sampled_key_shard_idx(k)];
+        if shard.count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            continue;
+        }
+        let guard = shard.map.read();
+        if let Some(e) = guard.as_ref().and_then(|m| m.get(&k))
+            && e.start < end
+            && e.end > start
+        {
+            out.push(Found {
+                other_key: k,
+                other_start: e.start,
+                other_end: e.end,
+                other_written: false,
+                other_storage_frame: 0,
+            });
+        }
+    }
+    out
+}
+
+fn sampled_has_overlap(start: u64, end: u64, exclude_key: usize) -> bool {
+    if end <= start || SAMPLED_COUNT.load(Relaxed) == 0 {
+        return false;
+    }
+    let b0 = start >> SAMPLED_BUCKET_SHIFT;
+    let b1 = (end - 1) >> SAMPLED_BUCKET_SHIFT;
+    for b in b0..=b1 {
+        let shard = &SAMPLED_BUCKETS[sampled_bucket_shard_idx(b)];
+        if shard.count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            continue;
+        }
+        let guard = shard.map.read();
+        if let Some(list) = guard.as_ref().and_then(|m| m.get(&b))
+            && list.iter().any(|&(k, s, e)| k != exclude_key && s < end && e > start)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `key` is currently tracked as an unwritten `Sampled` image.
+pub(crate) fn has_unwritten_sampled(key: usize) -> bool {
+    let shard = &SAMPLED_KEYS[sampled_key_shard_idx(key)];
+    if shard.count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
+    shard
+        .map
+        .read()
+        .as_ref()
+        .is_some_and(|m| m.contains_key(&key))
+}
+
+/// Returns all unwritten placed `Sampled` keys (`other_key as u64 == other_start`)
+/// overlapping `[start, start + size.max(1))` other than `exclude_key`.
+pub(crate) fn unwritten_placed_overlaps(start: u64, size: u64, exclude_key: usize) -> Vec<usize> {
+    if start < 0x10000 {
+        return Vec::new();
+    }
+    let end = start.saturating_add(size.max(1));
+    sampled_overlaps(start, end, exclude_key)
+        .into_iter()
+        .filter(|f| f.other_key as u64 == f.other_start)
+        .map(|f| f.other_key)
+        .collect()
+}
 
 #[inline]
 fn register() {
@@ -282,13 +532,15 @@ impl Reason {
     }
 }
 
-fn span(desc: &ResourceDesc) -> u64 {
+pub(crate) fn span(desc: &ResourceDesc) -> u64 {
     crate::resource::texture_layout(desc).map_or(1, |t| t.size.max(1))
 }
 
 const BLOOM_WORDS: usize = 256;
 static WRITTEN_COUNT: AtomicU64 = AtomicU64::new(0);
 static WRITTEN_GEN: AtomicU64 = AtomicU64::new(0);
+static WRITTEN_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
+static WRITTEN_MAX: AtomicU64 = AtomicU64::new(0);
 static WRITTEN_BLOOM: [AtomicU64; BLOOM_WORDS] = [const { AtomicU64::new(0) }; BLOOM_WORDS];
 
 #[inline]
@@ -305,18 +557,33 @@ fn bloom_insert(v: u64) {
     }
 }
 
+fn note_written_span(start: u64, end: u64) {
+    if start < WRITTEN_MIN.load(std::sync::atomic::Ordering::Acquire) {
+        WRITTEN_MIN.fetch_min(start, std::sync::atomic::Ordering::Release);
+    }
+    if end > WRITTEN_MAX.load(std::sync::atomic::Ordering::Acquire) {
+        WRITTEN_MAX.fetch_max(end, std::sync::atomic::Ordering::Release);
+    }
+}
+
 fn rebuild_written_bloom(t: &Tracker) {
     let g = WRITTEN_GEN.load(Relaxed);
     WRITTEN_GEN.store(g.wrapping_add(1), std::sync::atomic::Ordering::SeqCst);
     WRITTEN_BLOOM.iter().for_each(|w| w.store(0, Relaxed));
     let mut count = 0u64;
+    let mut min_s = u64::MAX;
+    let mut max_e = 0u64;
     for (&start, list) in &t.by_start {
         for e in list.iter().filter(|e| e.written) {
             count += 1;
+            min_s = min_s.min(start);
+            max_e = max_e.max(e.end);
             bloom_insert(start);
             bloom_insert(e.key as u64);
         }
     }
+    WRITTEN_MIN.store(min_s, std::sync::atomic::Ordering::Release);
+    WRITTEN_MAX.store(max_e, std::sync::atomic::Ordering::Release);
     WRITTEN_COUNT.store(count, std::sync::atomic::Ordering::Release);
     WRITTEN_GEN.store(g.wrapping_add(2), std::sync::atomic::Ordering::Release);
 }
@@ -332,34 +599,44 @@ fn maybe_written(v: u64) -> bool {
     WRITTEN_GEN.load(Relaxed) != g1 || hit
 }
 
+#[inline]
+fn maybe_written_range(start: u64, end: u64) -> bool {
+    let g1 = WRITTEN_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if g1 & 1 != 0 { return true; }
+    if WRITTEN_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 { return false; }
+    let min = WRITTEN_MIN.load(std::sync::atomic::Ordering::Acquire);
+    let max = WRITTEN_MAX.load(std::sync::atomic::Ordering::Acquire);
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+    WRITTEN_GEN.load(Relaxed) != g1 || (end > min && start < max)
+}
+
 /// A title-texture image was bound as `side` (a Set 1 sampled view or a Set 2
 /// storage view). `key` is the target key, `addr` the title memory it shows.
 pub(crate) fn note_bind(side: Side, key: usize, addr: u64, desc: &ResourceDesc, via: &str) {
-    if addr < 0x10000 { return; }
-    register();
-    BINDS[side as usize].fetch_add(1, Relaxed);
-    let (size, frame, shape) = (span(desc), crate::frame::current(), desc.shape_summary());
-    let end = addr.saturating_add(size.max(1));
-    if TRACKER.read().as_ref().is_some_and(|t| t.bind_is_noop(side, key, addr, end, shape, frame)) {
-        return;
-    }
-    let found = {
-        let mut g = TRACKER.write();
-        let t = g.get_or_insert_with(Tracker::default);
-        let (found, prev, now_written) = t.bind_inner(side, key, addr, size, shape, frame);
-        if now_written {
-            bloom_insert(addr);
-            bloom_insert(key as u64);
-            if !prev { WRITTEN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release); }
-        } else if prev {
-            rebuild_written_bloom(t);
-        }
-        found
-    };
-    if side == Side::Storage && key as u64 != addr {
-        supersede(&found);
-    }
-    // Only the diagnostics are capped. supersede needs every stale image.
+    note_bind_inner(side, key, addr, None, desc, via, false);
+}
+
+/// Like [`note_bind`], reusing a precomputed byte `span` when the caller already
+/// resolved `texture_layout(desc)` (skips a duplicate layout lookup).
+pub(crate) fn note_bind_with_span(
+    side: Side,
+    key: usize,
+    addr: u64,
+    desc: &ResourceDesc,
+    known_span: Option<u64>,
+    via: &str,
+) {
+    note_bind_inner(side, key, addr, known_span, desc, via, false);
+}
+
+/// Records a committed `STORAGE_IMAGE` bind (`uav_committed`) and cleanly
+/// retires + reopens any overlapping unwritten placed SRVs without raising a
+/// false `uav_after_srv` hazard.
+pub(crate) fn note_committed_storage_bind(key: usize, addr: u64, desc: &ResourceDesc, via: &str) {
+    note_bind_inner(Side::Storage, key, addr, None, desc, via, true);
+}
+
+fn log_stale_reads(found: SmallVec<[Found; 2]>, side: Side, key: usize, addr: u64, size: u64, frame: u64, shape: Shape, via: &str) {
     for f in found.into_iter().take(4) {
         let n = STALE_READ[side as usize].fetch_add(1, Relaxed);
         if n < LOG_FIRST {
@@ -378,6 +655,139 @@ pub(crate) fn note_bind(side: Side, key: usize, addr: u64, desc: &ResourceDesc, 
             );
         }
     }
+}
+
+fn note_bind_inner(
+    side: Side,
+    key: usize,
+    addr: u64,
+    known_span: Option<u64>,
+    desc: &ResourceDesc,
+    via: &str,
+    committed_storage: bool,
+) {
+    if addr < 0x10000 { return; }
+    register();
+    BINDS[side as usize].fetch_add(1, Relaxed);
+    let frame = crate::frame::current();
+    let shape = desc.shape_summary();
+
+    if side == Side::Sampled {
+        let key_maybe_written = maybe_written(key as u64);
+        if !key_maybe_written {
+            let shard = &SAMPLED_KEYS[sampled_key_shard_idx(key)];
+            if shard.count.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                let fast_hit = shard.map.read().as_ref().and_then(|m| m.get(&key).copied());
+                if let Some(e) = fast_hit
+                    && e.start == addr
+                    && e.shape == shape
+                    && known_span.is_none_or(|s| e.end == addr.saturating_add(s.max(1)))
+                    && !maybe_written_range(addr, e.end)
+                {
+                    return;
+                }
+            }
+        }
+        let size = known_span.unwrap_or_else(|| span(desc));
+        let end = addr.saturating_add(size.max(1));
+        if key_maybe_written
+            && let Some(found_in_written) = {
+                let r = TRACKER.read();
+                r.as_ref().and_then(|t| {
+                    t.entry(key)?;
+                    if t.bind_is_noop(Side::Sampled, key, addr, end, shape, frame) {
+                        Some(None)
+                    } else {
+                        Some(Some(()))
+                    }
+                })
+            }
+        {
+            match found_in_written {
+                None => return,
+                Some(()) => {
+                    let found = {
+                        let mut g = TRACKER.write();
+                        let t = g.get_or_insert_with(Tracker::default);
+                        let (found, prev, now_written) = t.bind_inner(Side::Sampled, key, addr, size, shape, frame);
+                        if now_written {
+                            note_written_span(addr, end);
+                            bloom_insert(addr);
+                            bloom_insert(key as u64);
+                            if !prev { WRITTEN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release); }
+                        } else if prev {
+                            rebuild_written_bloom(t);
+                        }
+                        found
+                    };
+                    sampled_remove(key);
+                    log_stale_reads(found, side, key, addr, size, frame, shape, via);
+                    return;
+                }
+            }
+        }
+
+        if sampled_upsert(key, addr, end, shape) {
+            // Publish SAMPLED entry before checking WRITTEN_MIN/MAX/COUNT so concurrent
+            // Side::Storage writes cannot miss both directions.
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        }
+        if !maybe_written_range(addr, end) {
+            return;
+        }
+        let found = TRACKER
+            .read()
+            .as_ref()
+            .map_or_else(SmallVec::new, |t| t.find_overlaps(Side::Sampled, key, addr, end));
+        log_stale_reads(found, side, key, addr, size, frame, shape, via);
+        return;
+    }
+
+    let size = known_span.unwrap_or_else(|| span(desc));
+    let end = addr.saturating_add(size.max(1));
+    if !sampled_has_overlap(addr, end, key)
+        && TRACKER.read().as_ref().is_some_and(|t| t.bind_is_noop(Side::Storage, key, addr, end, shape, frame))
+    {
+        return;
+    }
+    sampled_remove(key);
+    let mut found = {
+        let mut g = TRACKER.write();
+        let t = g.get_or_insert_with(Tracker::default);
+        let (found, prev, _) = t.bind_inner(Side::Storage, key, addr, size, shape, frame);
+        note_written_span(addr, end);
+        bloom_insert(addr);
+        bloom_insert(key as u64);
+        if !prev {
+            WRITTEN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        found
+    };
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    let sampled_hits = sampled_overlaps(addr, end, key);
+    if committed_storage && key as u64 != addr {
+        let mut reopen_keys = Vec::new();
+        for f in sampled_hits {
+            if f.other_key as u64 == f.other_start {
+                if sampled_remove(f.other_key) {
+                    SUPERSEDED.fetch_add(1, Relaxed);
+                    crate::target::retire(f.other_key);
+                    reopen_keys.push(f.other_key);
+                }
+            } else {
+                found.push(f);
+            }
+        }
+        if !reopen_keys.is_empty() {
+            crate::target::reopen_dead::reopen(&reopen_keys);
+        }
+    } else {
+        found.extend(sampled_hits);
+        if key as u64 != addr {
+            supersede(&found);
+        }
+    }
+    log_stale_reads(found, side, key, addr, size, frame, shape, via);
 }
 
 /// The key of a GPU-written image (of another key) a placed SRV of `desc` at
@@ -453,6 +863,10 @@ pub(crate) fn retiring(key: usize, reason: Reason) {
 
 /// `key` has no image any more.
 pub(crate) fn forget(key: usize) {
+    let _ = sampled_remove(key);
+    if !maybe_written(key as u64) {
+        return;
+    }
     if let Some(t) = TRACKER.write().as_mut() && let Some((true, _, _)) = t.forget(key) {
         rebuild_written_bloom(t);
     }
@@ -490,9 +904,10 @@ fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("hazard.placed_image_superseded".into(), SUPERSEDED.load(Relaxed)));
     out.push(("hazard.binds.sampled".into(), BINDS[0].load(Relaxed)));
     out.push(("hazard.binds.storage".into(), BINDS[1].load(Relaxed)));
-    let (images, written) = TRACKER.read().as_ref().map_or((0, 0), |t| {
-        t.by_start.values().flatten().fold((0u64, 0u64), |(n, w), e| (n + 1, w + u64::from(e.written)))
+    let written = TRACKER.read().as_ref().map_or(0, |t| {
+        t.by_start.values().flatten().filter(|e| e.written).count() as u64
     });
+    let images = written.saturating_add(SAMPLED_COUNT.load(Relaxed));
     out.push(("hazard.images".into(), images));
     out.push(("hazard.images_gpu_written".into(), written));
 }
