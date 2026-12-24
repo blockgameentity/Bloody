@@ -54,6 +54,11 @@ pub(crate) fn one_sided(stage: crate::module::Stage) -> bool {
         && std::env::var_os("VICTORY_LEGACY_MUL_FACTS").is_none_or(|v| v != "two-sided")
 }
 
+/// Whether `legacy_one_side` runs at all: the facts are on and not held to the two-sided emission.
+pub(crate) fn both_sides() -> bool {
+    enabled() && std::env::var_os("VICTORY_LEGACY_MUL_FACTS").is_none_or(|v| v != "two-sided")
+}
+
 /// How the two factors of a legacy product relate.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Relation {

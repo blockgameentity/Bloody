@@ -16,6 +16,8 @@
 //! - Cascades `OpLogicalOr(false, y) -> y`, `OpLogicalAnd(false, y) -> false`,
 //!   `OpLogicalOr(true, y) -> true`, `OpLogicalAnd(true, y) -> y`,
 //!   `OpSelect(false, a, b) -> b`, `OpSelect(true, a, b) -> a`.
+//! - Settles the comparisons of a saturating float-to-int conversion (`x >= 2^31 | 2^32`, `x >= 0`,
+//!   `x == x`) from the range of `x`, so the clamp selects fold where the value fits the integer.
 //! - Drops now-dead undecorated `GLSL FAbs` instructions and runs
 //!   [`super::guard_coalesce::pure_dce`] to clean up dead comparisons, selects,
 //!   negates, and bitcasts.
@@ -48,6 +50,9 @@ const OP_FSUB: u32 = Op::FSub as u32;
 const OP_FMUL: u32 = Op::FMul as u32;
 const OP_FDIV: u32 = Op::FDiv as u32;
 const OP_FORD_EQ: u32 = Op::FOrdEqual as u32;
+const OP_FORD_GTE: u32 = Op::FOrdGreaterThanEqual as u32;
+const OP_DREF_IMPLICIT: u32 = Op::ImageSampleDrefImplicitLod as u32;
+const OP_DREF_EXPLICIT: u32 = Op::ImageSampleDrefExplicitLod as u32;
 const OP_CONVERT_S_TO_F: u32 = Op::ConvertSToF as u32;
 const OP_CONVERT_U_TO_F: u32 = Op::ConvertUToF as u32;
 const OP_BITWISE_AND: u32 = Op::BitwiseAnd as u32;
@@ -559,7 +564,8 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
             }
             match i.op {
                 OP_PHI | OP_COPY_OBJECT | OP_BITCAST | OP_FNEGATE | OP_FADD | OP_FSUB | OP_FMUL
-                | OP_FDIV | OP_SELECT | OP_CONVERT_S_TO_F | OP_CONVERT_U_TO_F => true,
+                | OP_FDIV | OP_SELECT | OP_CONVERT_S_TO_F | OP_CONVERT_U_TO_F
+                | OP_DREF_IMPLICIT | OP_DREF_EXPLICIT => true,
                 OP_COMPOSITE_EXTRACT if o.len() == 4 && o[3] <= 1 && unpack_half.contains_key(&o[2]) => {
                     true
                 }
@@ -632,6 +638,10 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
                         } else {
                             Domain::TOP
                         }
+                    }
+                    // A depth comparison, filtered or not, is a weighted mean of zeros and ones.
+                    OP_DREF_IMPLICIT | OP_DREF_EXPLICIT => {
+                        Domain::from_bits(0).join(Domain::from_bits(1.0f32.to_bits()))
                     }
                     OP_FNEGATE if o.len() == 3 => get_d(&dom, o[2]).apply_mods(false, true),
                     OP_FADD if o.len() == 4 => add_domain(get_d(&dom, o[2]), get_d(&dom, o[3])),
@@ -746,6 +756,37 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
                                 bound: &mut u32,
                                 new_consts: &mut Vec<Vec<u32>>|
          -> u32 { meta.bool_false(bound, new_consts) };
+
+        // The three questions `trans.rs`' saturating float-to-int conversion asks that a range can answer:
+        // `x >= 2^31 | 2^32` (never, NaN included), `x >= 0` and `x == x` (always). `x < -2^31` is the
+        // `OpFOrdLessThan` rule below. Matched by their constants only, so no other comparison is touched.
+        for idx in fstart + 1..fend {
+            let i = insts[idx];
+            let o = ops_of(&w, i);
+            if !matches!(i.op, OP_FORD_EQ | OP_FORD_GTE)
+                || o.len() != 4
+                || o[0] != meta.bool_ty
+                || meta.decorated.contains(&o[1])
+                || type_of.get(&o[2]).copied() != Some(f32_ty)
+            {
+                continue;
+            }
+            let (res, x, y) = (o[1], resolve_f32(o[2]), resolve_f32(o[3]));
+            let known = saturation_compare(i.op, x == y, get_d(&dom, x), const_f32.get(&y).copied());
+            let Some(known) = known else { continue };
+            let id = if !known {
+                ensure_false(&mut meta, &mut bound, &mut new_consts)
+            } else {
+                if true_id == 0 {
+                    true_id = bound;
+                    bound += 1;
+                    new_consts.push(encode(OP_CONSTANT_TRUE, &[meta.bool_ty, true_id]));
+                }
+                true_id
+            };
+            drop_inst.insert(idx);
+            fn_remap.insert(res, id);
+        }
 
         for _ in 0..4 {
             let mut round = false;
@@ -888,9 +929,10 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
                 let _ = rewrite_uses(i.op as u16, ops, |id| flat.get(&id).copied().unwrap_or(id));
             }
         }
-        if one_sided {
+        if super::legacy_facts::both_sides() {
             let ids = super::legacy_one_side::Ids { f32_: f32_ty, glsl: meta.glsl_id, consts: &const_f32 };
-            let made = super::legacy_one_side::rewrites(&w, &insts, (fstart, fend), &ids, |x| get_d(&dom, x), &mut bound);
+            let range = |x| get_d(&dom, x);
+            let made = super::legacy_one_side::rewrites(&w, &insts, (fstart, fend), &ids, one_sided, range, &mut bound);
             any_change |= !made.is_empty();
             replaced.extend(made.into_iter().filter(|(k, _)| !drop_inst.contains(k)));
         }
@@ -1072,6 +1114,24 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
         cur = cleaned;
     }
     Some(cur)
+}
+
+/// The answer to `x >= y` / `x == y` when the range of `x` settles it, for the comparisons of a
+/// saturating float-to-int conversion only (`y` = `2^31`, `2^32`, `+0.0`, or `x` itself).
+fn saturation_compare(op: u32, same: bool, x: Domain, y: Option<u32>) -> Option<bool> {
+    let nan_only = !x.has_non_nan() && x.may_nan;
+    let number = x.has_non_nan() && !x.may_nan;
+    if op == OP_FORD_EQ {
+        return (same && number).then_some(true);
+    }
+    let y = f32::from_bits(y?);
+    if y == 2_147_483_648.0 || y == 4_294_967_296.0 {
+        (nan_only || (x.has_non_nan() && x.hi < y)).then_some(false)
+    } else if y.to_bits() == 0 {
+        (number && x.lo >= 0.0).then_some(true)
+    } else {
+        None
+    }
 }
 
 /// Drops dead undecorated `GLSL FAbs` instructions (which `guard_coalesce::pure_dce`

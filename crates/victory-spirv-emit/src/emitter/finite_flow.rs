@@ -1319,6 +1319,14 @@ pub(super) fn div_domain(a: Domain, b: Domain) -> Domain {
             return out;
         }
     }
+    // A finite number over a positive one with no upper bound (`1 / NMax(eps, x)`): between `0` and `a / b.lo`.
+    if !a.may_nan && !b.may_nan && a.is_finite() && b.lo >= f32::MIN_POSITIVE && b.hi == f32::INFINITY {
+        let lo = next_down_n(round_down_f32((a.lo as f64 / b.lo as f64).min(0.0)), 4);
+        let hi = next_up_n(round_up_f32((a.hi as f64 / b.lo as f64).max(0.0)), 4);
+        if lo.is_finite() && hi.is_finite() {
+            return normalize_ftz(lo, hi, true, true);
+        }
+    }
     // General NZN case: if `|a| >= min_a > 0` and `|b| <= 2^125`, then
     // `a / ±0 = ±inf`, `a / NaN = NaN`, `±inf / finite = ±inf`, and `|a / b| >= min_a / max_b`.
     if a.min_abs >= f32::MIN_POSITIVE && b.lo >= -RCP_SAFE_MAX && b.hi <= RCP_SAFE_MAX {

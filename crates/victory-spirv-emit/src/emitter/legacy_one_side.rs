@@ -6,6 +6,7 @@
 //!
 //! - **one side sure**: a factor finite and never zero gives `fma(a, c, +0.0)`; a factor finite keeps only its own test
 //!   (the proof is with `legacy.rs`'s `one_sided`);
+//! - **both finite**: `fma(a, c, +0.0)` with no test at all, in every stage: no zero can meet a non-finite value;
 //! - **a floor below**: `fma(a, c, +0.0)` alone when every reader answers a NaN as it answers `+0.0`. The plain product
 //!   differs from the expansion in one way: it is a NaN where the expansion is `+0.0`. `NMax(x, k)`, `NClamp(x, k, ..)`
 //!   and `x > k` for a constant `k >= +0.0` cannot tell the two apart, and a further product read only by such readers
@@ -29,7 +30,8 @@ const GLSL_FMA: u32 = 50;
 const GLSL_NMAX: u32 = 80;
 const GLSL_NCLAMP: u32 = 81;
 
-/// Whether the module's stage takes the one-sided rules (`legacy_facts::one_sided`).
+/// Whether the module's stage takes the one-sided and floor rules (`legacy_facts::one_sided`); the rule for two
+/// finite factors needs only `legacy_facts::both_sides`.
 pub(super) fn wanted(w: &[u32], insts: &[Inst]) -> bool {
     use crate::module::Stage;
     let model = insts.iter().find(|i| i.op == Op::EntryPoint as u32).map(|&i| ops_of(w, i)[0]);
@@ -66,6 +68,7 @@ pub(super) fn rewrites(
     insts: &[Inst],
     (start, end): (usize, usize),
     ids: &Ids,
+    one_sided: bool,
     domain: impl Fn(u32) -> Domain,
     bound: &mut u32,
 ) -> HashMap<usize, Vec<u32>> {
@@ -91,6 +94,13 @@ pub(super) fn rewrites(
     for (&id, p) in super::guard_spv::in_order(&f.products) {
         let fma = |id: u32| encode(OP_EXT_INST, &[ids.f32_, id, ids.glsl, GLSL_FMA, p.factors[0], p.factors[1], p.zero]);
         let k = f.def[&id];
+        if p.factors.iter().all(|&x| domain(x).is_finite()) {
+            out.insert(k, fma(id));
+            continue;
+        }
+        if !one_sided {
+            continue;
+        }
         if f.floored(id, &domain, &mut floored) {
             out.insert(k, fma(id));
             continue;
