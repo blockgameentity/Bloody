@@ -79,7 +79,6 @@ cells!(
     DEMOTE_REG_SCOPES, DEMOTE_REG_MERGED, DEMOTE_HINTED, DEMOTE_TILES_READBACK, DEMOTE_TILES_CLEAN,
     // Why the fallback demoted: the cause of the view's uncovered pages (`cause::of_view`), whether it was a view this process demoted before.
     FALLBACK_CAUSE_UNTIL, FALLBACK_CAUSE_PERMANENT, FALLBACK_CAUSE_OTHER, FALLBACK_REPEAT_VIEWS,
-    OVERLAP_NO_BAN, DEMOTE_UNSUBMITTED_SKIPS, SNAPSHOT_UNSUBMITTED_SKIPS,
 );
 
 /// Whether the calling thread is inside `keep_whole` (a job thread, not the worker, the finisher or a fault server).
@@ -405,8 +404,6 @@ pub(crate) fn push(out: &mut Vec<(String, u64)>) {
         ("demote_tiles_readback", &DEMOTE_TILES_READBACK), ("demote_tiles_clean", &DEMOTE_TILES_CLEAN),
         ("fallback_cause_until", &FALLBACK_CAUSE_UNTIL), ("fallback_cause_permanent", &FALLBACK_CAUSE_PERMANENT),
         ("fallback_cause_other", &FALLBACK_CAUSE_OTHER), ("fallback_repeat_views", &FALLBACK_REPEAT_VIEWS),
-        ("overlap_no_ban", &OVERLAP_NO_BAN), ("demote_unsubmitted_skips", &DEMOTE_UNSUBMITTED_SKIPS),
-        ("snapshot_unsubmitted_skips", &SNAPSHOT_UNSUBMITTED_SKIPS),
         ("pace_owed_us", &PACE_OWED_US), ("pace_paid_us", &PACE_PAID_US), ("pace_skipped_us", &PACE_SKIPPED_US),
     ] {
         out.push((format!("vram_tiles.keep_whole.{name}"), cell.load(Relaxed)));

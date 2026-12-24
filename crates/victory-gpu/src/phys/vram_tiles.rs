@@ -571,24 +571,13 @@ pub(crate) fn pin_host_import(start: u64, len: u64) -> Option<pin::HostImportPin
     enabled().then(|| pin::acquire(start, len)).flatten()
 }
 
-/// Demotes any live or pending tiles overlapping `[start, start + len)` without cooldown/strikes
-/// when not called from mixed-view quarantine/hold fallback (`NoBan`).
+/// Demotes any live or pending tiles overlapping `[start, start + len)` with cooldown.
 pub(crate) fn demote_overlapping(start: u64, len: u64) -> usize {
-    demote_overlapping_inner(start, len, None, None, false)
+    demote_overlapping_held(start, len, None, None)
 }
 
 /// [`demote_overlapping`] with the tiles cooling until `hold` (no strike) instead of an escalating cooldown.
 fn demote_overlapping_held(start: u64, len: u64, hold: Option<u64>, q: Option<&mixedq::Quarantine>) -> usize {
-    demote_overlapping_inner(start, len, hold, q, true)
-}
-
-fn demote_overlapping_inner(
-    start: u64,
-    len: u64,
-    hold: Option<u64>,
-    q: Option<&mixedq::Quarantine>,
-    cool: bool,
-) -> usize {
     if !enabled() || len == 0 {
         return 0;
     }
@@ -596,7 +585,7 @@ fn demote_overlapping_inner(
     let (mut at, end, mut done) = (start, start.saturating_add(len.min(MAX_ENSURE_SPAN)), 0);
     while at < end {
         let bytes = (end - at).min(64 << 20);
-        done += sync::demote_mixed_range(at, bytes, hold, q.filter(|_| at == start), cool);
+        done += sync::demote_mixed_range(at, bytes, hold, q.filter(|_| at == start));
         at += bytes;
     }
     done
