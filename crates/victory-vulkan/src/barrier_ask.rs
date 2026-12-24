@@ -61,11 +61,34 @@ static LEGACY_BEGIN_ONLY: AtomicU64 = AtomicU64::new(0);
 /// Pipeline syncs by `(flags, control)`, with the count.
 static SYNCS: Mutex<Vec<((u32, u32), u64)>> = Mutex::new(Vec::new());
 const MAX_SYNC_KINDS: usize = 32;
+/// Enhanced-barrier `(sync before, sync after)` words of which a side translates to
+/// `ALL_COMMANDS` (`SYNC_ALL`, ray-tracing, split or unknown bits), with the count: the words
+/// behind the recorder's title-made full drains.
+static FULL: Mutex<Vec<((u32, u32), u64)>> = Mutex::new(Vec::new());
+
+/// Whether the recorder translates either side of these words to `ALL_COMMANDS`.
+fn drains(sync_before: u32, sync_after: u32) -> bool {
+    [sync_before, sync_after]
+        .into_iter()
+        .any(|s| crate::command::d3d12_sync_to_stage(s).contains(ash::vk::PipelineStageFlags2::ALL_COMMANDS))
+}
+
+fn count(table: &Mutex<Vec<((u32, u32), u64)>>, key: (u32, u32)) {
+    let mut kinds = table.lock();
+    if let Some(k) = kinds.iter_mut().find(|k| k.0 == key) {
+        k.1 += 1;
+    } else if kinds.len() < MAX_SYNC_KINDS {
+        kinds.push((key, 1));
+    }
+}
 
 /// One enhanced barrier of group kind `kind`.
 pub fn enhanced(kind: u32, words: [u32; 4]) {
     if let Some(k) = KINDS.get(kind as usize) {
         k.fetch_add(1, Relaxed);
+    }
+    if drains(words[0], words[1]) {
+        count(&FULL, (words[0], words[1]));
     }
     let s = shape(words);
     for (yes, counter) in [
@@ -93,12 +116,7 @@ pub fn legacy(flags: u32) {
 
 /// One console pipeline sync (`flags`, `control`).
 pub fn sync(flags: u32, control: u32) {
-    let mut kinds = SYNCS.lock();
-    if let Some(k) = kinds.iter_mut().find(|k| k.0 == (flags, control)) {
-        k.1 += 1;
-    } else if kinds.len() < MAX_SYNC_KINDS {
-        kinds.push(((flags, control), 1));
-    }
+    count(&SYNCS, (flags, control));
 }
 
 /// The counters as fields of the stats file.
@@ -120,6 +138,7 @@ pub fn fields() -> Vec<(String, u64)> {
     .map(|(n, c)| (format!("barrier_ask_{n}"), c.load(Relaxed)))
     .collect();
     out.extend(SYNCS.lock().iter().map(|((f, c), n)| (format!("barrier_ask_sync_flags{f:x}_control{c:x}"), *n)));
+    out.extend(FULL.lock().iter().map(|((b, a), n)| (format!("barrier_ask_full_before{b:x}_after{a:x}"), *n)));
     out
 }
 
@@ -138,6 +157,19 @@ mod tests {
         assert!(!shape([0x80, 0x80, 0, 0x80]).read_to_read, "common may have been written");
         let all = shape([SYNC_ALL, SYNC_ALL, 0x10, 0x10]);
         assert!(all.sync_all && !all.compute_only);
+    }
+
+    #[test]
+    fn only_words_translated_to_all_commands_are_kept_as_full_drains() {
+        for (before, after) in [(SYNC_ALL, 0x80), (0x80, SYNC_ALL), (0x200, 0x80_0000), (SYNC_SPLIT, 0x80), (0x10_0000, 0x80)] {
+            assert!(drains(before, after), "{before:x} {after:x}");
+        }
+        for (before, after) in [(0, 0), (0x80, 0x800), (0x1000, 0x20), (0x200, 0x8000)] {
+            assert!(!drains(before, after), "{before:x} {after:x}");
+        }
+        enhanced(1, [0x200, 0x80_0000, 0x400, 0x10]);
+        let n = fields().into_iter().find(|f| f.0 == "barrier_ask_full_before200_after800000").map(|f| f.1);
+        assert_eq!(n, Some(1));
     }
 
     #[test]

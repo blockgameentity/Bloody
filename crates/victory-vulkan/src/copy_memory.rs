@@ -20,6 +20,7 @@
 use ash::vk;
 
 use crate::command::{Barrier, CommandBuffer};
+use crate::target_layout::TargetWriter;
 
 /// Bytes of one title memory range into another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -443,6 +444,19 @@ pub fn row_length(pitch_bytes: u64, element: u64, block_w: u32, width: u32) -> O
     (texels >= width).then_some(texels)
 }
 
+/// The writer to track for an image once its read back's barrier and copy are recorded.
+///
+/// An unknown history (never tracked, or `ALL`) was waited for by that barrier,
+/// `ALL_COMMANDS -> ALL_TRANSFER`, so the next barrier of the image only has to chain on the
+/// transfer stage. A known writer stays beside the transfer.
+fn writer_after_read_back(was: vk::ImageLayout, writer: TargetWriter) -> TargetWriter {
+    if was == vk::ImageLayout::UNDEFINED || writer.contains(TargetWriter::ALL) {
+        TargetWriter::TRANSFER
+    } else {
+        writer.union(TargetWriter::TRANSFER)
+    }
+}
+
 /// Records the read back. The image is taken as the GPU left it (a
 /// never-recorded one counts as `GENERAL`, as in [`crate::copy_region`]) and
 /// stays in `GENERAL`, the layout a title's target is sampled in.
@@ -467,12 +481,7 @@ pub fn record_to_buffer(commands: &CommandBuffer<'_>, r: &ImageToBuffer) {
         src_access,
         dst_access: A::TRANSFER_READ,
     }]);
-    let next_writer = if was == L::UNDEFINED {
-        crate::target_layout::TargetWriter::ALL
-    } else {
-        writer.union(crate::target_layout::TargetWriter::TRANSFER)
-    };
-    crate::target_layout::set_writer(r.image, L::GENERAL, next_writer);
+    crate::target_layout::set_writer(r.image, L::GENERAL, writer_after_read_back(was, writer));
     let single;
     let owned;
     let regions: &[vk::BufferImageCopy] = if r.grid.0 == 0 || r.grid.1 == 0 {
@@ -546,6 +555,22 @@ mod tests {
             (c.buffer_offset, c.buffer_row_length, c.buffer_image_height),
             (512, 16, 0)
         );
+    }
+
+    /// A read back behind an unknown history leaves only the transfer to wait
+    /// for; a known writer is never forgotten, nor is the copy's own read.
+    #[test]
+    fn a_read_back_narrows_only_an_unknown_writer() {
+        use vk::{ImageLayout as L, PipelineStageFlags2 as S};
+        for (was, writer) in [(L::UNDEFINED, TargetWriter::NONE), (L::GENERAL, TargetWriter::ALL)] {
+            let next = writer_after_read_back(was, writer);
+            assert_eq!(next, TargetWriter::TRANSFER);
+            assert_eq!(next.src_scope().0, S::ALL_TRANSFER, "chains on the read back's barrier");
+        }
+        for known in [TargetWriter::COLOR, TargetWriter::DEPTH_STENCIL, TargetWriter::COMPUTE, TargetWriter::GRAPHICS_SHADER] {
+            let next = writer_after_read_back(L::GENERAL, known);
+            assert!(next.contains(known) && next.contains(TargetWriter::TRANSFER), "{known:?}");
+        }
     }
 
     /// A pitch in bytes becomes a row length in texels: 256 bytes of RGBA8
