@@ -84,6 +84,7 @@ mod picture_diff;
 mod picture_stats;
 mod shown_dumps;
 mod procfs;
+mod pss_clock;
 mod ptrace_frames;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod ptrace_stop;

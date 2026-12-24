@@ -22,9 +22,8 @@ use crate::sample;
 
 /// How often a run's CPU and I/O counters are read while it is alive.
 const SAMPLE_CLOCK: Duration = Duration::from_millis(10);
-/// How often `/proc/<pid>/smaps_rollup` is sampled for the child's
-/// proportional set size (PSS) ceiling check and report.
-const PSS_CLOCK: Duration = Duration::from_secs(1);
+/// How often the once-a-second probes run (`crate::pss_clock` says when the PSS walk does).
+const PROBE_CLOCK: Duration = Duration::from_secs(1);
 /// How long a child may sit at zero resident memory before the harness takes
 /// it for gone and stops watching. Long enough that a genuinely empty page set
 /// (a process that has just forked) is not mistaken for one, short enough that
@@ -174,7 +173,7 @@ pub fn soak_with_env(
     };
     let mut current_pss = pss_start;
     let mut pss_peak = pss_start;
-    let mut pss_sampled = Instant::now();
+    let (mut pss_sampled, mut pss_rss) = (Instant::now(), rss_peak);
     let vram_sampler = crate::vram_proc::Sampler::start(child.id());
     let mut thread_cpu = crate::thread_cpu::Sampler::start(child.id(), Some(window_stats_path.as_path())).with_counters(paths.counters.clone());
     let (mut idle_probe, mut vram_watch, mut profiler) = (crate::idle_probe::Probe::new(&options.idle_probe, options.for_duration / 2), crate::vram_watch::Watch::new(options.max_vram), crate::profiler::Profiler::new(&options.profile_threads, options.profile_hz, options.for_duration / 2));
@@ -257,14 +256,14 @@ pub fn soak_with_env(
             procfs::resident_of(child.id())
         };
         rss_peak = rss_peak.max(current_rss).max(peak.load(Ordering::Relaxed));
-        if pss_sampled.elapsed() >= PSS_CLOCK {
+        if crate::pss_clock::due(pss_sampled.elapsed(), current_pss, pss_rss, current_rss, max_rss) {
             let p = procfs::pss_of(child.id());
             current_pss = if p > 0 { p } else { current_rss };
             pss_peak = pss_peak.max(current_pss);
-            pss_sampled = Instant::now();
+            (pss_sampled, pss_rss) = (Instant::now(), current_rss);
         }
         thread_cpu.tick(child.id(), Some(window_stats_path.as_path()));
-        if lit_sampled.elapsed() >= PSS_CLOCK {
+        if lit_sampled.elapsed() >= PROBE_CLOCK {
             lit_sampled = Instant::now();
             idle_probe.tick(child.id(), began.elapsed());
             profiler.tick(child.id(), began.elapsed());

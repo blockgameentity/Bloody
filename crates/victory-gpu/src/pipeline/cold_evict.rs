@@ -18,6 +18,9 @@ use std::time::Instant;
 
 use victory_vulkan::pipeline::Pipeline;
 
+mod pressure;
+mod sweeper;
+
 /// Slot lifecycle states for evictable pipeline slots (compute and graphics).
 pub(super) const STATE_EMPTY: u8 = 0;
 pub(super) const STATE_READY: u8 = 1;
@@ -53,9 +56,6 @@ pub(super) const DEFAULT_PRESSURE_IDLE_MS: u64 = 15_000;
 /// Tighter never-bound thresholds once in-world and under PSS pressure.
 const PRESSURE_NEVER_BOUND_FRAMES: u64 = 60;
 const PRESSURE_NEVER_BOUND_MS: u64 = 5_000;
-/// Margin (MiB) for cheap `VmRSS` fast-path before reading `/proc/self/smaps_rollup`.
-const RSS_MARGIN_MIB: u64 = 64;
-const PSS_CHECK_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(500);
 /// Minimum frame gap between global eviction sweeps.
 const SWEEP_EVERY_FRAMES: u64 = 30;
 /// After this many cold-evict reloads on the same slot, pin it for the run so
@@ -211,42 +211,6 @@ fn trim_on_drop_enabled() -> bool {
         std::env::var("VICTORY_PIPELINE_COLD_EVICT_TRIM")
             .map_or(true, |v| v.trim() != "0")
     })
-}
-
-#[inline]
-fn pss_under_pressure_with(
-    threshold_mib: u64,
-    rss: impl Fn() -> Option<u64>,
-    pss: impl Fn() -> Option<u64>,
-) -> bool {
-    if threshold_mib == 0 {
-        return false;
-    }
-    // `Pss <= VmRSS` (with margin for SMP per-task rss_stat drift).
-    if rss().is_some_and(|r| r.saturating_add(RSS_MARGIN_MIB) < threshold_mib) {
-        return false;
-    }
-    pss().is_some_and(|p| p >= threshold_mib)
-}
-
-fn under_pss_pressure(threshold_mib: u64) -> bool {
-    if threshold_mib == 0 {
-        return false;
-    }
-    static CACHE: parking_lot::Mutex<Option<(Instant, bool)>> = parking_lot::Mutex::new(None);
-    let mut guard = CACHE.lock();
-    if let Some((at, pressure)) = *guard
-        && at.elapsed() < PSS_CHECK_COOLDOWN
-    {
-        return pressure;
-    }
-    let pressure = pss_under_pressure_with(
-        threshold_mib,
-        || crate::host_os::own_resident_mib().map(|(rss, _)| rss),
-        crate::host_os::own_pss_mib,
-    );
-    *guard = Some((Instant::now(), pressure));
-    pressure
 }
 
 /// Monotonic milliseconds since first call, plus 1 (0 means "never stamped").
@@ -505,7 +469,7 @@ pub(super) fn binary_store_active() -> bool {
     }
 }
 
-/// Called from hot bind paths when `frame` advances; at most one thread sweeps
+/// Called from hot bind paths when `frame` advances; at most one sweep is asked for
 /// every [`SWEEP_EVERY_FRAMES`] frames once `now_frame >= max_idle.min(NEVER_BOUND_MAX_FRAMES)`.
 #[inline]
 pub(super) fn maybe_sweep(now_frame: u64) {
@@ -517,11 +481,11 @@ pub(super) fn maybe_sweep(now_frame: u64) {
     if now_frame < next {
         return;
     }
-    sweep_cold(now_frame, next, max_idle);
+    ask_sweep(now_frame, next);
 }
 
 #[cold]
-fn sweep_cold(now_frame: u64, observed_next: u64, max_idle: u64) {
+fn ask_sweep(now_frame: u64, observed_next: u64) {
     if !binary_store_active() {
         return;
     }
@@ -532,6 +496,12 @@ fn sweep_cold(now_frame: u64, observed_next: u64, max_idle: u64) {
     {
         return;
     }
+    sweeper::ask(now_frame);
+}
+
+/// One sweep over every pipeline slot, on the sweeper thread.
+fn sweep(now_frame: u64) {
+    static PRESSURE: parking_lot::Mutex<Option<pressure::Gate>> = parking_lot::Mutex::new(None);
     if trim_on_drop_enabled() && TRIM_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel) {
         TRIMS.fetch_add(1, Relaxed);
         victory_core::arena::trim_soon();
@@ -539,10 +509,15 @@ fn sweep_cold(now_frame: u64, observed_next: u64, max_idle: u64) {
     let ms = now_ms();
     let in_world = super::bg_world::world_now();
     let (wf, wm) = world_entered(now_frame, ms, in_world);
-    let under_pressure = under_pss_pressure(pressure_pss_mib());
+    let under_pressure = PRESSURE.lock().get_or_insert_default().over(
+        pressure_pss_mib(),
+        Instant::now(),
+        || crate::host_os::own_resident_mib().map(|(rss, _)| rss),
+        crate::host_os::own_pss_mib,
+    );
     let policy = Policy::build_with_pressure(
         now_frame,
-        max_idle,
+        evict_frames(),
         ms,
         in_world,
         steady_after_ms(),
@@ -581,169 +556,4 @@ fn sweep_cold(now_frame: u64, observed_next: u64, max_idle: u64) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn evict_frames_defaults_to_600_and_zero_disables() {
-        assert_eq!(DEFAULT_EVICT_FRAMES, 600);
-        assert_eq!(DEFAULT_STEADY_IDLE_MS, 30_000);
-        assert_eq!(evict_frames_from(None), DEFAULT_EVICT_FRAMES);
-        assert_eq!(evict_frames_from(Some("")), DEFAULT_EVICT_FRAMES);
-        assert_eq!(evict_frames_from(Some("bogus")), DEFAULT_EVICT_FRAMES);
-        assert_eq!(evict_frames_from(Some("0")), 0);
-        assert_eq!(evict_frames_from(Some(" 300 ")), 300);
-    }
-
-    #[test]
-    fn is_cold_requires_both_frame_and_wall_time_idle() {
-        assert!(!is_cold(1000, 100, 0, 20_000, 1_000, 5_000), "disabled");
-        assert!(!is_cold(699, 100, 600, 20_000, 1_000, 5_000), "too few frames");
-        assert!(!is_cold(700, 100, 600, 5_999, 1_000, 5_000), "fast loading screen: too little wall time");
-        assert!(is_cold(700, 100, 600, 6_000, 1_000, 5_000), "both thresholds met");
-        assert!(!is_cold(50, 100, 600, 20_000, 1_000, 5_000), "saturating sub prevents underflow");
-    }
-
-    #[test]
-    fn policy_distinguishes_boot_never_bound_and_ever_bound_thresholds() {
-        let boot = Policy::build(1000, 600, 25_000, false, 40_000, 30_000, 0, 0);
-        assert_eq!(boot.min_idle_ms, MIN_IDLE_MS);
-        assert_eq!(boot.never_bound_frames, 0);
-        assert!(!boot.is_cold_for(100, 5_000, false), "boot splash never evicts primed pipelines");
-
-        // Slow boot (> 40 s) before world entry still protects never-bound primed pipelines.
-        let slow_boot = Policy::build(13_000, 600, 50_000, false, 40_000, 30_000, 0, 0);
-        assert_eq!(slow_boot.min_idle_ms, 30_000);
-        assert_eq!(slow_boot.never_bound_frames, 0);
-        assert!(!slow_boot.is_cold_for(100, 5_000, false), "slow boot must not evict primed pipelines");
-
-        // First in-world frames anchor never-bound age to world entry (13400 / 50s).
-        let world_start = Policy::build(13_450, 600, 55_000, true, 40_000, 30_000, 13_400, 50_000);
-        assert!(!world_start.is_cold_for(100, 5_000, false), "primed pipelines survive initial world frames");
-
-        let steady = Policy::build(2000, 600, 100_000, true, 40_000, 30_000, 1500, 60_000);
-        assert_eq!(steady.min_idle_ms, 30_000);
-        assert_eq!(steady.never_bound_frames, 150);
-        assert_eq!(steady.never_bound_ms, 10_000);
-        // Idle 180 frames / 12 s: bound stays warm, never-bound is evicted.
-        assert!(!steady.is_cold_for(1820, 88_000, true));
-        assert!(steady.is_cold_for(1820, 88_000, false));
-        // Idle 350 frames / 20 s: still warm for ever-bound (w242 thrashed at 300/15s).
-        assert!(!steady.is_cold_for(1650, 80_000, true));
-        // Idle 600 frames / 30 s: ever-bound is eligible for eviction.
-        assert!(steady.is_cold_for(1400, 70_000, true));
-    }
-
-    #[test]
-    fn pressure_tier_tightens_steady_thresholds_and_latches_world_entry() {
-        // Under PSS pressure before world entry: never-bound primed pipelines stay protected.
-        let boot_pressure = Policy::build_with_pressure(
-            13_000, 600, 50_000, false, 40_000, 30_000, 0, 0, true, 300, 15_000,
-        );
-        assert!(boot_pressure.under_pressure);
-        assert_eq!(boot_pressure.never_bound_frames, 0);
-        assert!(!boot_pressure.is_cold_for(100, 5_000, false));
-        assert!(boot_pressure.is_cold_for(12_700, 35_000, true));
-        assert!(!boot_pressure.is_cold_for(12_701, 35_000, true));
-
-        // Transient dip in `in_world` after world entry keeps never-bound eviction active.
-        let dipped = Policy::build_with_pressure(
-            2000, 600, 100_000, false, 40_000, 30_000, 1500, 60_000, true, 300, 15_000,
-        );
-        assert!(dipped.under_pressure);
-        assert_eq!(dipped.max_idle_frames, 300);
-        assert_eq!(dipped.min_idle_ms, 15_000);
-        assert_eq!(dipped.never_bound_frames, PRESSURE_NEVER_BOUND_FRAMES);
-        assert_eq!(dipped.never_bound_ms, PRESSURE_NEVER_BOUND_MS);
-        // Idle 300f / 15s: evicted under pressure (would stay live under base 600f/30s).
-        assert!(dipped.is_cold_for(1700, 85_000, true));
-        // Idle 60f / 5s never-bound: evicted under pressure.
-        assert!(dipped.is_cold_for(1940, 95_000, false));
-        assert!(!dipped.is_cold_for(1941, 95_000, false));
-
-        // Backoff still protects reloaded pipelines under pressure, and pin still pins.
-        assert!(!dipped.is_cold_with_backoff(1700, 85_000, true, 1));
-        assert!(dipped.is_cold_with_backoff(1400, 70_000, true, 1));
-        assert!(!dipped.is_cold_with_backoff(0, 0, true, MAX_RELOADS_BEFORE_PIN));
-
-        // Explicitly disabled (max_idle_frames == 0) remains disabled even under pressure.
-        let disabled = Policy::build_with_pressure(
-            2000, 0, 100_000, true, 40_000, 30_000, 1500, 60_000, true, 300, 15_000,
-        );
-        assert!(!disabled.is_cold_for(0, 0, true));
-        assert!(!disabled.is_cold_for(0, 0, false));
-    }
-
-    #[test]
-    fn pressure_pss_gate_uses_rss_fast_path_and_zero_disables() {
-        use std::cell::Cell;
-        assert!(!pss_under_pressure_with(0, || Some(20_000), || Some(20_000)));
-        let pss_calls = Cell::new(0usize);
-        assert!(!pss_under_pressure_with(
-            DEFAULT_PRESSURE_PSS_MIB,
-            || Some(7_000),
-            || {
-                pss_calls.set(pss_calls.get() + 1);
-                Some(20_000)
-            }
-        ));
-        assert_eq!(pss_calls.get(), 0, "VmRSS well below threshold skips smaps_rollup");
-        assert!(pss_under_pressure_with(
-            DEFAULT_PRESSURE_PSS_MIB,
-            || Some(12_000),
-            || {
-                pss_calls.set(pss_calls.get() + 1);
-                Some(12_160)
-            }
-        ));
-        assert_eq!(pss_calls.get(), 1);
-        assert!(!pss_under_pressure_with(DEFAULT_PRESSURE_PSS_MIB, || Some(12_000), || Some(9_000)));
-    }
-
-    #[test]
-    fn reload_backoff_doubles_thresholds_and_pins_after_max_reloads() {
-        let policy = Policy::build(5000, 600, 300_000, true, 40_000, 30_000, 1000, 40_000);
-        // reload_count = 0 -> 600f / 30s
-        assert!(policy.is_cold_with_backoff(4400, 270_000, true, 0));
-        // reload_count = 1 -> 1200f / 60s (NOT re-evicted at base 600f / 30s)
-        assert!(!policy.is_cold_with_backoff(4400, 270_000, true, 1));
-        assert!(!policy.is_cold_with_backoff(3801, 240_000, true, 1));
-        assert!(!policy.is_cold_with_backoff(3800, 240_001, true, 1));
-        assert!(policy.is_cold_with_backoff(3800, 240_000, true, 1));
-        // reload_count = 2 -> 2400f / 120s
-        assert!(!policy.is_cold_with_backoff(3800, 240_000, true, 2));
-        assert!(policy.is_cold_with_backoff(2600, 180_000, true, 2));
-        // reload_count >= 3 -> pinned forever
-        assert!(!policy.is_cold_with_backoff(0, 0, true, MAX_RELOADS_BEFORE_PIN));
-        assert!(!policy.is_cold_with_backoff(0, 0, false, MAX_RELOADS_BEFORE_PIN));
-    }
-
-    #[test]
-    fn note_slot_reloaded_increments_and_pins_once() {
-        let _serial = crate::test_serial::lock();
-        let count = std::sync::atomic::AtomicU8::new(0);
-        assert!(!note_slot_reloaded(&count));
-        assert_eq!(count.load(Relaxed), 1);
-        assert!(!note_slot_reloaded(&count));
-        assert_eq!(count.load(Relaxed), 2);
-        assert!(note_slot_reloaded(&count), "3rd reload pins the slot");
-        assert_eq!(count.load(Relaxed), 3);
-        assert!(!note_slot_reloaded(&count), "already pinned, counted only once");
-        assert_eq!(count.load(Relaxed), 4);
-    }
-
-    #[test]
-    fn counters_report_expected_names() {
-        let mut out = Vec::new();
-        fields(&mut out);
-        let names: Vec<&str> = out.iter().map(|(k, _)| k.as_str()).collect();
-        assert!(names.contains(&"pipeline.cold_evicted_compute"));
-        assert!(names.contains(&"pipeline.cold_evicted_graphics"));
-        assert!(names.contains(&"pipeline.cold_evicted_never_bound"));
-        assert!(names.contains(&"pipeline.parts_evicted"));
-        assert!(names.contains(&"pipeline.cold_reloaded"));
-        assert!(names.contains(&"pipeline.cold_evict_pinned"));
-        assert!(names.contains(&"pipeline.cold_evict_pressure_sweeps"));
-        assert!(names.contains(&"pipeline.cold_evict_trims"));
-    }
-}
+mod tests;
