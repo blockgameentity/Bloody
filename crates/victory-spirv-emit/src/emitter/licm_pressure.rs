@@ -18,6 +18,8 @@ use victory_spirv::parse::Instruction;
 pub(crate) struct Types {
     words: HashMap<u32, usize>,
     members: HashMap<u32, Vec<usize>>,
+    /// Bool types: predicates, no register ([`block_peaks`]).
+    bools: HashSet<u32>,
     /// `VICTORY_LICM_REGS=exact`: [`live_in`] also reads the operands of statements (a branch
     /// condition, a switch selector, an image write), which the default estimate skips.
     exact: bool,
@@ -32,7 +34,10 @@ impl Types {
         for i in all {
             let o = i.operands();
             let (w, m): (usize, Vec<usize>) = match i.op {
-                x if x == Op::TypeBool as u32 => (1, Vec::new()),
+                x if x == Op::TypeBool as u32 => {
+                    t.bools.insert(o[0]);
+                    (1, Vec::new())
+                }
                 x if x == Op::TypeInt as u32 || x == Op::TypeFloat as u32 => ((o[1] as usize).div_ceil(32), Vec::new()),
                 x if x == Op::TypeVector as u32 => {
                     let e = t.words.get(&o[1]).copied().unwrap_or(1);
@@ -70,6 +75,139 @@ impl Types {
         self.exact = exact;
         self
     }
+}
+
+/// Per block, the most dwords of values live at any one instruction of it: results of the body
+/// priced by their type (a struct or vector read only through `OpCompositeExtract` costs the members
+/// extracted, a bool nothing) and the `words` of the register-file variables, live from a store to the
+/// last load. [`live_in`] only sees what enters a loop; a loop body of thousands of lines keeps far
+/// more than that live, and whatever the hoist adds sits on top of this peak.
+///
+/// `succ`: successor blocks per block; `blocks`: instruction range per block.
+pub(crate) fn block_peaks(
+    body: &[Instruction<'_>],
+    blocks: &[(usize, usize)],
+    succ: &[&[usize]],
+    types: &Types,
+    vars: &HashMap<u32, usize>,
+) -> Vec<usize> {
+    let mut extracted: HashMap<u32, HashSet<u32>> = HashMap::new();
+    for i in body.iter().filter(|i| i.op == Op::CompositeExtract as u32) {
+        let o = i.operands();
+        if o.len() >= 4 {
+            extracted.entry(o[2]).or_default().insert(o[3]);
+        }
+    }
+    // Dense numbering of the values that cost a register.
+    let mut index: HashMap<u32, usize> = HashMap::new();
+    let mut cost: Vec<usize> = Vec::new();
+    for i in body {
+        let o = i.operands();
+        let (id, words) = if i.op == Op::Variable as u32 && o.len() >= 2 {
+            (o[1], vars.get(&o[1]).copied().unwrap_or(0))
+        } else if super::licm::has_result(i) && !types.bools.contains(&o[0]) {
+            let words = match (extracted.get(&o[1]), types.members.get(&o[0])) {
+                (Some(set), Some(m)) => set.iter().map(|&x| m.get(x as usize).copied().unwrap_or(1)).sum(),
+                _ => types.dwords(o[0]).unwrap_or(0),
+            };
+            (o[1], words)
+        } else {
+            continue;
+        };
+        if words > 0 {
+            index.insert(id, cost.len());
+            cost.push(words);
+        }
+    }
+    let set_words = cost.len().div_ceil(64);
+    let block_of_label: HashMap<u32, usize> = blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(b, &(first, _))| Some((body.get(first.checked_sub(1)?)?.operands()[0], b)))
+        .collect();
+    // What each instruction defines and reads; a phi reads at the end of its predecessor.
+    let mut defs: Vec<Option<usize>> = vec![None; body.len()];
+    let mut uses: Vec<Vec<usize>> = vec![Vec::new(); body.len()];
+    let mut phi_out = vec![vec![0u64; set_words]; blocks.len()];
+    for (k, i) in body.iter().enumerate() {
+        let o = i.operands();
+        if i.op == Op::Phi as u32 {
+            defs[k] = o.get(1).and_then(|r| index.get(r).copied());
+            for pair in o[2..].chunks_exact(2) {
+                if let (Some(&v), Some(&p)) = (index.get(&pair[0]), block_of_label.get(&pair[1])) {
+                    phi_out[p][v / 64] |= 1 << (v % 64);
+                }
+            }
+        } else if i.op == Op::Store as u32 && vars.contains_key(&o[0]) {
+            defs[k] = index.get(&o[0]).copied();
+            uses[k].extend(index.get(&o[1]).copied());
+        } else if i.op != Op::Variable as u32 && i.op != Op::Label as u32 {
+            let result = super::licm::has_result(i);
+            if result {
+                defs[k] = index.get(&o[1]).copied();
+            }
+            let used = &mut uses[k];
+            let mut read = |id: u32| used.extend(index.get(&id).copied());
+            if !super::compute_opt::visit_value_uses(i.op as u16, o, &mut read) {
+                o.iter().skip(if result { 2 } else { 0 }).for_each(|&w| read(w));
+            }
+        }
+    }
+    let live_out = |b: usize, live_in: &[Vec<u64>]| {
+        let mut live = phi_out[b].clone();
+        for &s in succ[b] {
+            live.iter_mut().zip(&live_in[s]).for_each(|(a, b)| *a |= b);
+        }
+        live
+    };
+    let mut live_in = vec![vec![0u64; set_words]; blocks.len()];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (b, &(first, end)) in blocks.iter().enumerate().rev() {
+            let mut live = live_out(b, &live_in);
+            for k in (first..end).rev() {
+                if let Some(d) = defs[k] {
+                    live[d / 64] &= !(1 << (d % 64));
+                }
+                for &u in &uses[k] {
+                    live[u / 64] |= 1 << (u % 64);
+                }
+            }
+            if live != live_in[b] {
+                live_in[b] = live;
+                changed = true;
+            }
+        }
+    }
+    blocks
+        .iter()
+        .enumerate()
+        .map(|(b, &(first, end))| {
+            let mut live = live_out(b, &live_in);
+            let mut now: usize = (0..cost.len()).filter(|&v| live[v / 64] >> (v % 64) & 1 != 0).map(|v| cost[v]).sum();
+            let mut peak = now;
+            for k in (first..end).rev() {
+                if body[k].op == Op::Phi as u32 {
+                    continue;
+                }
+                if let Some(d) = defs[k] {
+                    if live[d / 64] >> (d % 64) & 1 != 0 {
+                        live[d / 64] &= !(1 << (d % 64));
+                        now -= cost[d];
+                    }
+                }
+                for &u in &uses[k] {
+                    if live[u / 64] >> (u % 64) & 1 == 0 {
+                        live[u / 64] |= 1 << (u % 64);
+                        now += cost[u];
+                    }
+                }
+                peak = peak.max(now);
+            }
+            peak
+        })
+        .collect()
 }
 
 /// Dwords of the values a loop reads that are defined in the function body outside it.
@@ -189,6 +327,22 @@ mod tests {
             2,
             "the loop's own branch also reads c, a bool defined before it"
         );
+    }
+
+    #[test]
+    fn the_peak_counts_what_is_live_at_the_worst_instruction_and_no_bools() {
+        let bytes = module();
+        let all = parse(&bytes).expect("parses");
+        let start = all.iter().position(|i| i.op == Op::Function as u32).expect("function");
+        let stop = all.iter().position(|i| i.op == Op::FunctionEnd as u32).expect("end");
+        let body = &all[start + 1..stop];
+        let firsts: Vec<usize> = (0..body.len()).filter(|&k| body[k].op == Op::Label as u32).map(|k| k + 1).collect();
+        let spans: Vec<(usize, usize)> =
+            firsts.iter().enumerate().map(|(b, &f)| (f, firsts.get(b + 1).map_or(body.len(), |&n| n - 1))).collect();
+        let succ: [&[usize]; 3] = [&[1], &[1, 2], &[]];
+        let peaks = block_peaks(body, &spans, &succ, &Types::of(&all), &HashMap::new());
+        // p lives through the loop; q is never read; c is a predicate.
+        assert_eq!(peaks, [1, 1, 0]);
     }
 
     #[test]

@@ -137,6 +137,67 @@ impl Uses {
     }
 }
 
+/// Each loop's worst instruction under the [`peak`] limit; empty when there is none to apply.
+pub(crate) struct Peaks<'a> {
+    sets: &'a [HashSet<usize>],
+    words: Vec<usize>,
+    limit: usize,
+    spare: usize,
+}
+
+impl<'a> Peaks<'a> {
+    /// `sets`/`members`: the loops' blocks; `block` (the liveness of the whole body) only runs when needed.
+    pub(crate) fn of<'m>(
+        capped: bool,
+        sets: &'a [HashSet<usize>],
+        block: impl FnOnce() -> Vec<usize>,
+        members: impl Iterator<Item = &'m [usize]>,
+    ) -> Peaks<'a> {
+        let limit = peak().filter(|_| capped && !sets.is_empty());
+        let words = match limit {
+            Some(_) => {
+                let block = block();
+                members.map(|m| m.iter().map(|&b| block[b]).max().unwrap_or(0)).collect()
+            }
+            None => Vec::new(),
+        };
+        let (limit, spare) = limit.unwrap_or((usize::MAX, 0));
+        Peaks { sets, words, limit, spare }
+    }
+
+    pub(crate) fn of_loop(&self, index: usize) -> Option<usize> {
+        self.words.get(index).copied()
+    }
+
+    /// `room` of the live-in cap, under the limit: what is left below it above the worst loop inside
+    /// `in_loop`, and never less than the spare. A loop already past it takes its `candidates`
+    /// (`(call, the calls its move needs)`, priced by `words`) only if all of them fit in the spare.
+    pub(crate) fn room(
+        &self,
+        room: usize,
+        in_loop: &HashSet<usize>,
+        candidates: &[(usize, Vec<usize>)],
+        words: impl Fn(usize) -> usize,
+    ) -> usize {
+        let worst = self.words.iter().zip(self.sets).filter(|(_, s)| s.is_subset(in_loop)).map(|(&w, _)| w).max();
+        let Some(worst) = worst else { return room };
+        if worst < self.limit {
+            return room.min((self.limit - worst).max(self.spare));
+        }
+        let calls: HashSet<usize> = candidates.iter().flat_map(|c| c.1.iter().copied()).collect();
+        if calls.into_iter().map(words).sum::<usize>() <= self.spare { room } else { 0 }
+    }
+
+    /// `added` dwords now stay live through `in_loop` and every loop inside it.
+    pub(crate) fn add(&mut self, in_loop: &HashSet<usize>, added: usize) {
+        for (w, s) in self.words.iter_mut().zip(self.sets) {
+            if s.is_subset(in_loop) {
+                *w += added;
+            }
+        }
+    }
+}
+
 /// The default cap of values a hoisted loop keeps live from before it, in dwords
 /// (`VICTORY_LICM_REGS`): `CS_Gather_Classified_0`'s outer loop holds 74 with the resolves
 /// numbered (`VICTORY_GVN_ROOT=1`), 374 without, where the hoist alone would spill.
@@ -151,7 +212,8 @@ pub(crate) fn regs(vars: bool) -> Option<usize> {
     let cap = parse_regs(v.as_deref()).0;
     // `vars` (`VICTORY_LICM_VARS`, [`super::licm_vars`]) counts the register file's dwords too, which the
     // default of 96 was not tuned for: with the cap unset, it is [`VARS_REGS`].
-    if cap == Some(DEFAULT_REGS) && v.as_deref().is_none_or(|s| s.is_empty() || s == "exact") && vars {
+    let base = parse_peak(v.as_deref()).0;
+    if cap == Some(DEFAULT_REGS) && base.is_none_or(|s| s.is_empty() || s == "exact") && vars {
         return Some(VARS_REGS);
     }
     cap
@@ -171,8 +233,41 @@ pub(crate) fn exact() -> bool {
     parse_regs(std::env::var("VICTORY_LICM_REGS").ok().as_deref()).1
 }
 
+/// The default of [`peak`]'s limit, in dwords of this estimate at the time of the hoist: the big loops of
+/// `CS_GenerateShadowMasks_*` read 224-233 then (168 registers on the device).
+pub(crate) const DEFAULT_PEAK: usize = 160;
+/// The default of [`peak`]'s spare: the hoist a loop past the limit still takes whole. The loops of
+/// `CS_Gather_*`, `298a2e62` and `5b5e531f` move 4-5 resolves (and are as full), the shadow masks 14-15.
+pub(crate) const DEFAULT_SPARE: usize = 32;
+
+/// `(limit, spare)`: a loop whose worst instruction already keeps `limit` dwords live
+/// ([`super::licm_pressure::block_peaks`]) takes a hoist of at most `spare` dwords, or none of it.
+/// [`regs`] only bounds what enters a loop, and on `CS_GenerateShadowMasks_*` it let 14 resolves into a
+/// loop whose body was already full (estimated peak 217 -> 280 dwords, 168 registers).
+/// `VICTORY_LICM_REGS=[<cap>,]peak:<limit>[/<spare>]`, `peak:off` = no limit; none either with the cap off.
+pub(crate) fn peak() -> Option<(usize, usize)> {
+    parse_peak(std::env::var("VICTORY_LICM_REGS").ok().as_deref()).1
+}
+
+/// A `VICTORY_LICM_REGS` value without its `peak:` part, and the peak limit it names.
+fn parse_peak(v: Option<&str>) -> (Option<&str>, Option<(usize, usize)>) {
+    let default = (DEFAULT_PEAK, DEFAULT_SPARE);
+    let Some(v) = v else { return (None, Some(default)) };
+    let (rest, peak) = match v.split_once("peak:") {
+        Some((rest, peak)) => (rest.trim_end_matches(','), peak),
+        None => (v, ""),
+    };
+    let (limit, spare) = peak.split_once('/').unwrap_or((peak, ""));
+    let peak = match limit {
+        "off" | "all" => None,
+        n => Some((n.parse().unwrap_or(default.0), spare.parse().unwrap_or(default.1))),
+    };
+    (Some(rest), peak)
+}
+
 /// `(cap, exact)` of a `VICTORY_LICM_REGS` value.
 fn parse_regs(v: Option<&str>) -> (Option<usize>, bool) {
+    let v = parse_peak(v).0;
     let (exact, cap) = match v {
         Some(s) if s == "exact" => (true, ""),
         Some(s) if s.starts_with("exact:") => (true, &s["exact:".len()..]),
@@ -251,6 +346,25 @@ mod tests {
         for (value, cap, exact) in cases {
             assert_eq!(parse_regs(value), (cap, exact), "VICTORY_LICM_REGS={value:?}");
         }
+    }
+
+    #[test]
+    fn the_peak_part_is_split_off_the_cap() {
+        let default = Some((DEFAULT_PEAK, DEFAULT_SPARE));
+        let cases: [(Option<&str>, Option<&str>, Option<(usize, usize)>); 7] = [
+            (None, None, default),
+            (Some("40"), Some("40"), default),
+            (Some("40,peak:200"), Some("40"), Some((200, DEFAULT_SPARE))),
+            (Some("peak:200/8"), Some(""), Some((200, 8))),
+            (Some("peak:off"), Some(""), None),
+            (Some("exact:64,peak:90"), Some("exact:64"), Some((90, DEFAULT_SPARE))),
+            (Some("off,peak:nonsense"), Some("off"), default),
+        ];
+        for (value, rest, peak) in cases {
+            assert_eq!(parse_peak(value), (rest, peak), "VICTORY_LICM_REGS={value:?}");
+        }
+        assert_eq!(parse_regs(Some("peak:90")), (Some(DEFAULT_REGS), false));
+        assert_eq!(parse_regs(Some("40,peak:90")), (Some(40), false));
     }
 
     /// One call result per case, each followed by what the program does with it.

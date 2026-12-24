@@ -22,6 +22,10 @@
 //! hoist keeps every such class live across the whole loop for a resolve that one branch needs; on
 //! `CS_GenerateShadowMasks_*` that is 13 views of 4-6 live dwords (`docs/status/register-pressure-2026-12-21.md`).
 //!
+//! The cap only sees what enters a loop, so a second limit (`peak:<n>/<spare>` of the same variable, default
+//! 160/32) takes the loop's worst instruction: a loop already there takes a small hoist or none
+//! (`licm_budget::peak`).
+//!
 //! `VICTORY_LICM_VARS` (keyed; `auto` default, `1` always, `0` off): the register cap also counts the register-file
 //! variables live into a loop (`licm_vars.rs`; the cap then defaults to 128). On `CS_GenerateShadowMasks_*` the cap used
 //! to see 45 of the 110 dwords the 26k-line loop keeps live and let 61 more join (`docs/status/shadowmask-regs-2026-12-21.md`).
@@ -308,27 +312,29 @@ fn round(spirv: &[u8], roles: &Roles, vars: bool) -> Option<Vec<u8>> {
             super::licm_pressure::live_in(body, &block_of, set, &types, &def, indices)
         }).collect()
     } else { Vec::new() };
+    // The register file's dwords, and each loop's worst instruction before anything moves.
+    let words: HashMap<u32, usize> = fvars
+        .iter()
+        .filter(|v| !escaped.contains(v))
+        .filter_map(|v| Some((*v, types.dwords(*ptr_to.get(res_ty.get(v)?)?)?)))
+        .collect();
+    let spans: Vec<(usize, usize)> = blocks.iter().map(|b| (b.first, b.end)).collect();
+    let succ: Vec<&[usize]> = blocks.iter().map(|b| b.succ.as_slice()).collect();
     if regs.is_some() && vars {
-        // The register file's own dwords live into each loop count against the cap (`licm_vars`).
-        let words: HashMap<u32, usize> = fvars
-            .iter()
-            .filter(|v| !escaped.contains(v))
-            .filter_map(|v| Some((*v, types.dwords(*ptr_to.get(res_ty.get(v)?)?)?)))
-            .collect();
-        let spans: Vec<(usize, usize)> = blocks.iter().map(|b| (b.first, b.end)).collect();
-        let succ: Vec<&[usize]> = blocks.iter().map(|b| b.succ.as_slice()).collect();
+        // The variables live into each loop count against the cap (`licm_vars`).
         let vars = super::licm_vars::live_in(body, &spans, &succ, &words);
         for (l, (h, _, _)) in lives.iter_mut().zip(&loops) {
             *l += vars[*h];
         }
     }
+    let mut peaks = super::licm_budget::Peaks::of(regs.is_some(), &sets, || super::licm_pressure::block_peaks(body, &spans, &succ, &types, &words), loops.iter().map(|l| l.2.as_slice()));
     for (li, (h, latches, members)) in loops.iter().enumerate() {
         let in_loop: HashSet<usize> = members.iter().copied().collect();
         let outside: Vec<usize> = preds[*h].iter().copied().filter(|p| !latches.contains(p)).collect();
         let trace = std::env::var_os("VICTORY_LICM_TRACE").is_some();
         let calls_in = |bk: usize| (blocks[bk].first..blocks[bk].end).filter(|&k| body[k].op == Op::FunctionCall as u32 && movable_call(&body[k], roles, true)).count();
         if trace {
-            eprintln!("LICM loop header=%{} live_in_words={}", body[blocks[*h].first - 1].operands()[0], lives[li]);
+            eprintln!("LICM loop header=%{} live_in_words={} peak_words={:?}", body[blocks[*h].first - 1].operands()[0], lives[li], peaks.of_loop(li));
             let total: usize = members.iter().map(|&bk| calls_in(bk)).sum();
             let dom_calls: usize = members.iter().filter(|&&bk| latches.iter().all(|&l| dominates(&dom, bk, l))).map(|&bk| calls_in(bk)).sum();
             eprintln!("LICM loop header=%{} blocks={} latches={} outside_preds={} resolves={} in_dominating_blocks={} writes_sb={}", body[blocks[*h].first - 1].operands()[0], members.len(), latches.len(), outside.len(), total, dom_calls, writes_sb);
@@ -416,6 +422,7 @@ fn round(spirv: &[u8], roles: &Roles, vars: bool) -> Option<Vec<u8>> {
                     if trace {
                         eprintln!("LICM   register room {room} words, {} table candidates", table_cands.len());
                     }
+                    let room = peaks.room(room, &in_loop, &table_cands, w);
                     picked.extend(super::licm_budget::pick(table_cands, w, room));
                 }
                 picked
@@ -431,6 +438,7 @@ fn round(spirv: &[u8], roles: &Roles, vars: bool) -> Option<Vec<u8>> {
                         lives[m] += added;
                     }
                 }
+                peaks.add(&in_loop, added);
             }
         }
         let allowed_cls: HashSet<u32> = allowed.iter().filter_map(|k| cls_of.get(k).copied()).collect();

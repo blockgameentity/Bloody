@@ -122,6 +122,18 @@ fn auto_takes_the_variable_aware_cap_only_where_the_loop_runs_no_more_calls() {
 }
 
 #[test]
+fn a_loop_past_the_peak_limit_takes_a_small_hoist_or_none() {
+    // Three one-dword results; the loop's body keeps a few dwords live at its worst instruction.
+    assert_eq!(hoisted("96,peak:1/0"), 0, "past the limit and no spare: nothing joins it");
+    assert_eq!(hoisted("96,peak:1/2"), 0, "three dwords do not fit in a spare of two: none of them");
+    assert_eq!(hoisted("96,peak:1/3"), 3, "a hoist that fits in the spare moves whole");
+    assert_eq!(hoisted("96,peak:100/0"), 3, "far under the limit: the cap alone decides");
+    assert_eq!(hoisted("96,peak:off"), 3, "no limit");
+    assert_eq!(hoisted("peak:1/0"), 0, "the limit alone keeps the default cap");
+    assert_eq!(hoisted("off,peak:1/0"), 3, "no cap: no limit either");
+}
+
+#[test]
 fn the_mode_names() {
     use super::licm_vars::{Mode, parse};
     assert_eq!(parse(None), Mode::Auto);
