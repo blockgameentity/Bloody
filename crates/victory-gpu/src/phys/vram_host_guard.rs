@@ -26,7 +26,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::devmem::orphan::{self, marker};
 
@@ -44,6 +44,10 @@ static INSTALLS: AtomicU64 = AtomicU64::new(0);
 static LIFTS: AtomicU64 = AtomicU64::new(0);
 static MPROTECT_SAVED: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static LIFTS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// Granules a marker may be on: entered before every install, left when a lift covers the granule. An opener outside this module may
+/// leave one entered (one `madvise` too many), never a marker unentered.
+static MARKED: Mutex<Option<FxHashSet<u64>>> = Mutex::new(None);
 
 /// Not switched off, and supported by this kernel.
 pub(super) fn on() -> bool {
@@ -72,6 +76,7 @@ pub(super) fn close(ranges: &[(u64, u64)], rearm: bool) -> Result<(), String> {
         // And known to the fault hook, as every page we close (`orphan.rs`).
         orphan::note_range(a, l);
         INSTALLS.fetch_add(1, Relaxed);
+        MARKED.lock().get_or_insert_default().extend(granules(a, l));
         if marker::install(a, l).is_err() {
             // Not a mapping that takes guards, or a hole in it: the old way, which reports a hole.
             FALLBACKS.fetch_add(1, Relaxed);
@@ -87,10 +92,33 @@ pub(super) fn note_closed(ranges: &[(u64, u64)]) {
     book(|b| super::each_granule(ranges, |g| _ = b.insert(g, Under::Closed)));
 }
 
-/// Takes the guards off; what the mapping allows then holds.
+fn granules(a: u64, l: u64) -> impl Iterator<Item = u64> {
+    (a / victory_devmem::GRANULE..(a + l).div_ceil(victory_devmem::GRANULE)).map(|g| g * victory_devmem::GRANULE)
+}
+
+/// Takes the guards off; what the mapping allows then holds. A `madvise` only where [`close`] may have left a marker: every read-only
+/// re-protect comes here, and most of those pages never had one (w243: 35,774 lifts for 2,311 installs).
 pub(super) fn lift(ranges: &[(u64, u64)]) {
-    LIFTS.fetch_add(ranges.len() as u64, Relaxed);
-    ranges.iter().for_each(|&(a, l)| marker::lift(a, l));
+    let parts = take_marked(ranges);
+    LIFTS.fetch_add(parts.len() as u64, Relaxed);
+    LIFTS_SKIPPED.fetch_add(u64::from(parts.is_empty() && !ranges.is_empty()), Relaxed);
+    parts.iter().for_each(|&(a, l)| marker::lift(a, l));
+}
+
+/// The parts of `ranges` on marked granules, adjacent ones joined; a granule covered whole is forgotten.
+fn take_marked(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    let mut marked = MARKED.lock();
+    let Some(set) = marked.as_mut().filter(|s| !s.is_empty()) else { return out };
+    each_whole(ranges, |g, whole| {
+        if if whole { set.remove(&g) } else { set.contains(&g) } {
+            match out.last_mut() {
+                Some(r) if r.0 + r.1 == g => r.1 += victory_devmem::GRANULE,
+                _ => out.push((g, victory_devmem::GRANULE)),
+            }
+        }
+    });
+    clip(&out, ranges)
 }
 
 /// Opens pages, however they were closed. `mprotect` first, so that a page lifted is a page open.
@@ -153,7 +181,7 @@ pub(super) fn forget(ranges: &[(u64, u64)]) {
 }
 
 pub(in crate::phys) fn counts(out: &mut Vec<(String, u64)>) {
-    for (name, v) in [("installs", &INSTALLS), ("lifts", &LIFTS), ("mprotect_saved", &MPROTECT_SAVED), ("fallbacks", &FALLBACKS)] {
+    for (name, v) in [("installs", &INSTALLS), ("lifts", &LIFTS), ("lifts_skipped", &LIFTS_SKIPPED), ("mprotect_saved", &MPROTECT_SAVED), ("fallbacks", &FALLBACKS)] {
         out.push((format!("vram_tiles.guard.{name}"), v.load(Relaxed)));
     }
 }

@@ -192,6 +192,56 @@ fn a_tile_whose_host_page_may_be_older_is_refused() {
     REG.lock().unmark_seam(w.key(7));
 }
 
+/// `=2` on GPU-writable memory: no view is granted over a tile a write was *declared* for, in any order of writes, promotions and grants.
+#[test]
+fn trusting_marks_serves_no_declared_write_over_gpu_writable_tiles() {
+    let _serial = crate::test_serial::lock();
+    const N: u64 = 64;
+    let w = World::new(N);
+    w.promote(0..N);
+    FORCE.store(Mode::Marks as u8, SeqCst);
+    for p in 0..N {
+        w.state(p).gpu_writable.store(true, SeqCst);
+    }
+    let mut marked = [false; N as usize];
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let (mut granted, mut refused) = (0, 0);
+    for _ in 0..4000 {
+        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        let p = (x >> 33) % N;
+        if (x >> 20) % 64 == 0 {
+            written::note(&[(w.at(p) + 8, 16)]);
+            marked[p as usize] = true;
+            if !w.is_tile(p) {
+                w.promote([p]);
+                w.state(p).gpu_writable.store(true, SeqCst);
+            }
+        }
+        let n = 1 + (x >> 8) % 4;
+        let pages = p..(p + n).min(N);
+        let dirty = pages.clone().any(|q| marked[q as usize] && w.is_tile(q));
+        let len = (pages.end - p) * P;
+        assert_eq!(try_grant(w.at(p), len).is_ok(), !dirty, "{pages:?}");
+        assert!(!dirty || !host_view_ok(w.at(p), len));
+        if dirty { refused += 1 } else { granted += 1 }
+    }
+    assert!(granted > 0 && refused > 0, "{granted} granted, {refused} refused");
+}
+
+/// Why `=2` is not the default: a store through a pointer no record declares (a shader that builds its own address, a root UAV past the
+/// 16 MiB its mark reaches) leaves a GPU-writable tile looking clean, and the view reads the older host page. The strict mode refuses it.
+#[test]
+fn a_write_nobody_declared_is_invisible_to_marks_and_only_the_strict_mode_is_safe() {
+    let _serial = crate::test_serial::lock();
+    let w = World::new(4);
+    w.promote(0..4);
+    w.state(1).gpu_writable.store(true, SeqCst);
+    // The GPU writes page 1 here, and tells nobody.
+    assert_eq!(try_grant(w.at(1), P), Err(Why::GpuWritable));
+    FORCE.store(Mode::Marks as u8, SeqCst);
+    assert_eq!(try_grant(w.at(1), P), Ok(()), "stale: served from the host");
+}
+
 #[test]
 fn a_view_with_no_single_host_range_is_refused() {
     let _serial = crate::test_serial::lock();

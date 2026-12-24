@@ -311,3 +311,17 @@ fn bench_guard_against_mprotect() {
     });
     m.intact();
 }
+
+/// Only pages a marker was installed on cost a `madvise`: a read-only tile's re-protect lifts nothing.
+#[test]
+fn a_lift_touches_only_the_parts_a_marker_may_be_on() {
+    let _serial = crate::test_serial::lock();
+    let g = victory_devmem::GRANULE;
+    let at = 0x3f_0000_0000u64;
+    assert!(take_marked(&[(at, 4 * g)]).is_empty(), "never closed");
+    MARKED.lock().get_or_insert_default().extend(granules(at + g, 2 * g));
+    // A lift of part of a granule leaves it marked: its other part may still be closed.
+    assert_eq!(take_marked(&[(at + g, g / 2)]), [(at + g, g / 2)]);
+    assert_eq!(take_marked(&[(at, 4 * g)]), [(at + g, 2 * g)], "adjacent granules are one call");
+    assert!(take_marked(&[(at, 4 * g)]).is_empty(), "lifted whole: forgotten");
+}

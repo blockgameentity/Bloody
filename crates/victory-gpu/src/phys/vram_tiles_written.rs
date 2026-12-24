@@ -18,6 +18,9 @@ use victory_devmem::GRANULE;
 #[path = "vram_tiles_args.rs"]
 pub(crate) mod args;
 
+#[path = "vram_tiles_ring.rs"]
+pub(crate) mod ring;
+
 /// Whether GPU-written pages may become tiles (default off: safe; `=1` opts into the old behaviour).
 #[inline]
 pub(crate) fn allowed() -> bool {
@@ -287,6 +290,10 @@ pub(super) fn keep_on_host(va: u64) -> bool {
         args::skipped();
         return true;
     }
+    if ring::contains(va) {
+        ring::skipped();
+        return true;
+    }
     if allowed() {
         return false;
     }
@@ -305,6 +312,10 @@ pub(super) fn any_on_host(vas: &[u64]) -> bool {
     }
     if args::any(vas) {
         args::skipped();
+        return true;
+    }
+    if ring::any(vas) {
+        ring::skipped();
         return true;
     }
     if allowed() || vas.is_empty() {
@@ -326,6 +337,9 @@ pub(super) fn any_on_host(vas: &[u64]) -> bool {
 pub(super) fn reason(va: u64) -> Option<&'static str> {
     if args::contains(va) {
         return Some("indirect_args");
+    }
+    if ring::contains(va) {
+        return Some("skin_ring");
     }
     if allowed() {
         return None;

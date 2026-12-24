@@ -23,9 +23,10 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
+use rustc_hash::FxHashSet;
 
 const DEFAULT_HASHES: &str = "043bea6cf0fba4c9,120d128596b86238,1d0180fc0ce5d640,26ca23b3f1490d6b,296a6bf9814a8d98,\
 32763db3bd41f5f8,5fa5215d921cf7a9,8df13f178f238e11,a5dbc51c92c38f03,a6e9e407473e7d9f,\
@@ -44,7 +45,7 @@ fn hashes() -> Option<&'static HashSet<String>> {
         crate::counters::register_provider(crate::skin_order::fields);
         let list = std::env::var("VICTORY_SKIN_ALLOC_HASHES").unwrap_or_else(|_| DEFAULT_HASHES.into());
         tracing::warn!("VICTORY_SKIN_ALLOC=1: ped skinning output ranges are read at every dispatch (diagnostics)");
-        Some(list.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect())
+        Some(parse_hashes(&list))
     })
     .as_ref()
 }
@@ -99,8 +100,58 @@ pub(crate) fn on_present() {
     }
 }
 
+/// Lists whose bound compute program is a skinning kernel, for [`keep_ring_host`] (kept with every diagnostic off).
+static RING_LISTS: RwLock<Option<FxHashSet<usize>>> = RwLock::new(None);
+static RING_ANY: AtomicBool = AtomicBool::new(false);
+
+fn ring_hashes() -> &'static HashSet<String> {
+    static SET: OnceLock<HashSet<String>> = OnceLock::new();
+    SET.get_or_init(|| parse_hashes(&std::env::var("VICTORY_SKIN_ALLOC_HASHES").unwrap_or_else(|_| DEFAULT_HASHES.into())))
+}
+
+fn parse_hashes(list: &str) -> HashSet<String> {
+    list.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect()
+}
+
+fn note_ring_list(list: usize, skinning: bool) {
+    if skinning {
+        RING_LISTS.write().get_or_insert_default().insert(list);
+        RING_ANY.store(true, Release);
+    } else if ring_bound(list) {
+        RING_LISTS.write().get_or_insert_default().remove(&list);
+    }
+}
+
+fn ring_bound(list: usize) -> bool {
+    RING_ANY.load(Acquire) && RING_LISTS.read().as_ref().is_some_and(|s| s.contains(&list))
+}
+
+/// A dispatch of `list` is being recorded: the buffers a skinning kernel writes stay host memory (`phys/vram_tiles_ring.rs`,
+/// `VICTORY_SKIN_RING_HOST`). Called for each of the dispatch's write lists; a repeat costs two descriptor reads.
+pub(crate) fn keep_ring_host(list: usize) {
+    use crate::phys::vram_tiles::written::ring;
+    if !ring_bound(list) || !ring::active() {
+        return;
+    }
+    let params = crate::list::roots::parameters_of(list as crate::object::This, true);
+    let Some(table) = params.iter().find(|p| p.0 == 0).map(|p| p.1) else { return };
+    let mut demoted = 0;
+    // Both output views: the job word picks one per job.
+    for at in [0x300, 0x320] {
+        if let (Some(host), Some(len)) = crate::frame_dump::host_and_full(crate::descriptor::view(table + at)) {
+            demoted += ring::note(host, len);
+        }
+    }
+    if demoted != 0 {
+        crate::list::roots::refresh_compute_roots(list as crate::object::This);
+    }
+}
+
 /// A compute program was bound on `list` (`ready`: with a pipeline).
 pub(crate) fn set_pipeline(list: usize, hash: &str, ready: bool) {
+    if crate::phys::vram_tiles::written::ring::switch() {
+        note_ring_list(list, ring_hashes().contains(hash));
+    }
     let Some(set) = hashes() else { return };
     let mut bound = BOUND.lock();
     let map = bound.get_or_insert_with(HashMap::new);
@@ -349,6 +400,17 @@ mod tests {
         assert_eq!(super::strides(0x4001_b0c1), (8, 12));
         assert_eq!(super::strides(0x5000_0000), (4, 8));
         assert_eq!(super::strides(0x0101_b904), (8, 0));
+    }
+
+    #[test]
+    fn a_list_is_a_skinning_list_until_another_program_is_bound() {
+        assert!(super::ring_hashes().contains("d296ec86f929151f"));
+        super::note_ring_list(0x51, true);
+        assert!(super::ring_bound(0x51) && !super::ring_bound(0x52));
+        super::note_ring_list(0x52, false);
+        assert!(super::ring_bound(0x51));
+        super::note_ring_list(0x51, false);
+        assert!(!super::ring_bound(0x51));
     }
 
     #[test]

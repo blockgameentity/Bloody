@@ -292,10 +292,13 @@ fn the_length_of_a_lease() {
 #[test]
 fn host_views_over_clean_tiles_cut_fallbacks_and_host_reads() {
     for (what, kind) in [("streamed views over world views", World::Streamed), ("relapsing world views", World::Relapsing), ("views used in turns", World::Returning)] {
-        let rules = [Rule::LeaseJoin(180), Rule::HostView(100), Rule::HostView(61), Rule::HostView(0)];
+        // 61 = the default (w242: GPU-writable or written). 13 = `=2` if only the written share stays dirty (w243: 129 written
+        // refusals beside 853 GPU-writable ones; an assumption about tiles whose marks were never looked at, not a measurement).
+        let rules = [Rule::LeaseJoin(180), Rule::HostView(100), Rule::HostView(61), Rule::HostView(13), Rule::HostView(0)];
         let o = rules.map(|r| (r, sum(r, Signal::Runtime, 24, kind)));
         say(what, &o);
-        let [(_, off), (_, none), (_, live), (_, all)] = o;
+        let [(_, off), (_, none), (_, live), (_, marks), (_, all)] = o;
+        assert!(marks.fallbacks < live.fallbacks && marks.host < live.host && marks.demoted < live.demoted, "{marks:?} against {live:?}");
         assert_eq!((none.host, none.fallbacks, none.served), (off.host, off.fallbacks, 0), "nothing clean: nothing changes");
         assert_eq!(all.fallbacks, 0);
         assert!(live.fallbacks < off.fallbacks && live.host < off.host && live.demoted < off.demoted, "{live:?} against {off:?}");

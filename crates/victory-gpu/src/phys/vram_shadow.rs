@@ -491,6 +491,16 @@ pub(crate) fn note_dispatch(list: usize, ranges: &[(u64, u64)]) {
     if ranges.is_empty() {
         return;
     }
+    // The pre-skinning output ring is one copy: no tile and no shadow (`vram_tiles_ring.rs`).
+    crate::skin_alloc::keep_ring_host(list);
+    let ring = crate::phys::vram_tiles::written::ring::overlaps;
+    let kept: smallvec::SmallVec<[(u64, u64); 8]>;
+    let ranges = if ranges.iter().any(|&(s, l)| ring(s, l)) {
+        kept = ranges.iter().copied().filter(|&(s, l)| !ring(s, l)).collect();
+        &kept[..]
+    } else {
+        ranges
+    };
     let cfg = range_cfg();
     scratch::note_with(list, ranges, cfg.min_bytes, cfg.max_bytes);
     note_ranges_with(list, ranges, cfg);

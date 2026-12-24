@@ -14,7 +14,11 @@
 //!   (`TileState::wrote`).
 //!
 //! `VICTORY_MIXED_HOST_VIEW=2` leaves the second point out and trusts the marks alone (61 % of w242's fallback tiles are GPU-writable
-//! memory): an experiment, not the default.
+//! memory; w243 refused 853 views for it and 129 for a mark): an experiment, not the default. Under it a GPU write is seen only when it is
+//! declared. Declared: UAV descriptors at creation and at every restamp, root UAVs (up to 16 MiB from the address), copy destinations,
+//! read-backs, deferred writes and query results, and each dispatch's walked root tables. **Not declared:** a store through an address the
+//! shader builds or loads from memory that the walk does not read, any such store of a graphics shader (draws are not walked), a root UAV
+//! past its 16 MiB. Nothing reports a write into a sparse tile, so no rule here can find these: the default stays strict.
 //!
 //! **From clean to written.** With the switch on, every GPU write path marks its range (`written::tracking`) *before* it resolves an address
 //! (UAV stamps, root UAVs, copy destinations, read-backs, dispatch write lists). The order that makes it safe:
