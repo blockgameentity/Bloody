@@ -6,9 +6,40 @@ use super::*;
 const G: u64 = GRANULE;
 
 #[test]
-fn the_switch_is_on_unless_it_is_zero() {
-    assert!(switch_on(None) && switch_on(Some(OsStr::new("1"))));
-    assert!(!switch_on(Some(OsStr::new("0"))));
+fn the_switch_names_three_modes_and_the_shadow_is_the_default() {
+    let of = |v: &str| parse(Some(OsStr::new(v)));
+    assert_eq!(parse(None), Mode::Shadow);
+    assert_eq!(of("1"), Mode::Shadow);
+    assert_eq!(of("0"), Mode::Off);
+    assert_eq!((of("host"), of("2")), (Mode::Host, Mode::Host));
+}
+
+/// The two rings of w243/w244 (25 and 50 MiB): never tiles; a shadow may take them unless `host`.
+#[test]
+fn the_ring_takes_no_tiles_and_takes_a_shadow_unless_it_is_kept_on_the_host() {
+    let _serial = crate::test_serial::lock();
+    super::super::TEST_TRACKING.store(true, SeqCst);
+    for (ring, len) in [(0x3f_0000_0000u64, 50u64 << 20), (0x3f_1000_0000, 25 << 20)] {
+        note(ring, len);
+        for (mode, shadow) in [(Mode::Shadow, true), (Mode::Host, false)] {
+            MODE.store(mode as u8, SeqCst);
+            assert!(super::super::keep_on_host(ring) && super::super::keep_on_host(ring + len - G), "no tiles in {mode:?}");
+            assert_eq!(!kept_from_shadows(ring, len), shadow, "{mode:?}");
+        }
+        // Under the default size cap, and no unaligned edge for the CPU to share.
+        let plan = crate::phys::vram_shadow::plan_of_ring(ring, len).expect("a plan");
+        assert_eq!(plan, (ring, ring + len));
+        MODE.store(Mode::Host as u8, SeqCst);
+        assert!(!fast_track(ring, len), "nothing is hurried that may not be shadowed");
+        MODE.store(Mode::Shadow as u8, SeqCst);
+        assert!(!fast_track(ring, len + G), "a view reaching past the ring waits as any other");
+        assert!(fast_track(ring, len));
+        assert!(!fast_track(ring, len), "once");
+        RANGES.write().retain(|&(a, _)| a != ring);
+        FAST_TRACKED.lock().retain(|&(a, _)| a != ring);
+    }
+    MODE.store(0, SeqCst);
+    super::super::TEST_TRACKING.store(false, SeqCst);
 }
 
 #[test]

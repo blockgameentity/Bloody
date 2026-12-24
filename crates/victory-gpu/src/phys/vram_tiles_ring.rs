@@ -1,25 +1,28 @@
-//! The pre-skinning output ring stays host memory (`VICTORY_SKIN_RING_HOST`, default on; `=0` = old).
+//! The pre-skinning output ring gets no sparse tiles (`VICTORY_SKIN_RING_HOST`; unset/`1` = VRAM shadow, `host`/`2` = host memory, `0` = old).
 //!
 //! **The defect (RW tiles, `VICTORY_VRAM_TILES_GPU_WRITTEN=1`)**, the same one `vram_tiles_args.rs` fixes for indirect arguments: a command
 //! names the host import or the VRAM tile of a page at the moment it is *recorded*, and the promoter publishes whenever it likes. A skinning
 //! dispatch recorded while its ring page is host writes the host import; the page is promoted (the tile is a copy of the bytes from before
 //! the dispatch ran); the mesh draw recorded after reads the tile and gets the ring's previous content: vertices of another frame or another
-//! character. The promoter copies without waiting for any GPU work, and a recorded, unsubmitted list cannot be waited for at all.
+//! character. The promoter copies without waiting for any GPU work, and a recorded, unsubmitted list cannot be waited for at all. It also
+//! promotes 64 KiB at a time, which cuts the 50 MiB view at its first gap.
 //!
-//! **The fix.** The buffers a ped skinning kernel writes (`skin_alloc::keep_ring_host`) are kept off tiles and off VRAM shadows from the
-//! first dispatch on: a tile already there is read back and demoted, the promoter skips the pages. Writer and reader then name one copy.
-//! Cost: the mesh programs read skinned positions over PCIe, as under `GPU_WRITTEN=0`. Inactive there (every written page is host) and with
-//! tiles off.
+//! **The rule.** The buffers a ped skinning kernel writes (`skin_alloc::keep_ring_host`) are kept off tiles from the first dispatch on: a
+//! tile already there is read back and demoted, the promoter skips the pages. By default the whole buffer may still become one VRAM shadow
+//! (`vram_shadow.rs`): one window over the whole range, published after a GPU wait. w244 kept it off shadows too and paid +12.5 ms/frame
+//! (`CS_PedStandardSkinning_*` 0.026 -> 2.0 ms a bind over PCIe). `host` is that behaviour.
 //!
-//! **Not covered.** The first dispatch per buffer: a draw of an earlier list recorded against the tile. One frame. A range is never
-//! released: title memory reused after the ring is freed stays host. Hooked from `vram_shadow::note_dispatch`, which runs while tiles
-//! report writes.
+//! **Not covered.** The first dispatch per buffer: a draw of an earlier list recorded against a tile. One frame. The one switch to the
+//! shadow: the GPU wait covers what was submitted, so a list recorded before the window was published and submitted after the copy writes
+//! the stale host bytes. One frame, once per shadow (`ring_host.unshadowed` counts the dispatches recorded before a shadow served them).
+//! A range is never released: title memory reused after the ring is freed stays off tiles. Hooked from `vram_shadow::note_dispatch`, so
+//! with shadows off (`VICTORY_VRAM_SHADOW=0`) the ring is not noted at all.
 //!
-//! Counters `vram_tiles.ring_host.{ranges,notes,demoted,skips,overflow}`.
+//! Counters `vram_tiles.ring_host.{mode,ranges,notes,memo_hits,demoted,skips,overflow,unshadowed,fast_tracked,shadows}`.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use victory_devmem::GRANULE;
 
 /// Ring buffers are a handful of large allocations.
@@ -34,23 +37,94 @@ static NOTES: AtomicU64 = AtomicU64::new(0);
 static DEMOTED: AtomicU64 = AtomicU64::new(0);
 static SKIPS: AtomicU64 = AtomicU64::new(0);
 static OVERFLOW: AtomicU64 = AtomicU64::new(0);
+static MEMO_HITS: AtomicU64 = AtomicU64::new(0);
+static UNSHADOWED: AtomicU64 = AtomicU64::new(0);
+static SHADOWS: AtomicU64 = AtomicU64::new(0);
+/// Ranges that had their one early shadow attempt.
+static FAST_TRACKED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
-/// `VICTORY_SKIN_RING_HOST` (default on; `=0` = old).
-pub(crate) fn switch() -> bool {
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    match STATE.load(Relaxed) {
-        1 => false,
-        2 => true,
+/// What `VICTORY_SKIN_RING_HOST` asks for the ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// Not noted: tiles and shadows treat it as any buffer.
+    Off = 1,
+    /// No tiles; a VRAM shadow may take it (default).
+    Shadow = 2,
+    /// No tiles and no shadow: host memory.
+    Host = 3,
+}
+
+static MODE: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn mode() -> Mode {
+    match MODE.load(Relaxed) {
+        1 => Mode::Off,
+        2 => Mode::Shadow,
+        3 => Mode::Host,
         _ => {
-            let on = switch_on(std::env::var_os("VICTORY_SKIN_RING_HOST").as_deref());
-            STATE.store(if on { 2 } else { 1 }, Relaxed);
-            on
+            let mode = parse(std::env::var_os("VICTORY_SKIN_RING_HOST").as_deref());
+            MODE.store(mode as u8, Relaxed);
+            mode
         }
     }
 }
 
-fn switch_on(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_none_or(|v| v != "0")
+fn parse(value: Option<&std::ffi::OsStr>) -> Mode {
+    match value {
+        Some(v) if v == "0" => Mode::Off,
+        Some(v) if v == "host" || v == "2" => Mode::Host,
+        _ => Mode::Shadow,
+    }
+}
+
+/// Whether skinning output is noted at all.
+pub(crate) fn switch() -> bool {
+    mode() != Mode::Off
+}
+
+/// The tile map generation: a note that found nothing to do stays right until it moves.
+pub(crate) fn generation() -> u64 {
+    super::super::generation()
+}
+
+/// A repeat the caller answered from its own memo.
+pub(crate) fn memo_hits(n: u64) {
+    MEMO_HITS.fetch_add(n, Relaxed);
+}
+
+/// Whether `[start, start + len)` may not be shadowed (`host` mode).
+pub(crate) fn kept_from_shadows(start: u64, len: u64) -> bool {
+    mode() == Mode::Host && overlaps(start, len)
+}
+
+/// A dispatch writes a kept range that no shadow serves yet: its output goes to host memory.
+pub(crate) fn note_unshadowed() {
+    UNSHADOWED.fetch_add(1, Relaxed);
+}
+
+/// Whether the shadow worker may skip its age delay for `[start, start + len)`: a range wholly inside the ring, once. The delay only
+/// filters short-lived buffers; creation waits for the GPU either way.
+pub(crate) fn fast_track(start: u64, len: u64) -> bool {
+    if mode() != Mode::Shadow || empty() || !within(start, len) {
+        return false;
+    }
+    let mut tried = FAST_TRACKED.lock();
+    if tried.len() >= MOST || tried.contains(&(start, len)) {
+        return false;
+    }
+    tried.push((start, len));
+    true
+}
+
+/// A shadow was made over `[start, start + len)`.
+pub(crate) fn note_shadow(start: u64, len: u64) {
+    if overlaps(start, len) {
+        SHADOWS.fetch_add(1, Relaxed);
+    }
+}
+
+fn within(start: u64, len: u64) -> bool {
+    RANGES.read().iter().any(|&(a, b)| a <= start && start.saturating_add(len) <= b)
 }
 
 /// Whether ring pages have to be kept: tiles on, GPU-written pages allowed to be tiles, switch on.
@@ -85,7 +159,7 @@ pub(crate) fn note(start: u64, len: u64) -> u64 {
     let demoted = super::super::sync::demote_written_range(lo, hi - lo);
     DEMOTED.fetch_add(demoted, Relaxed);
     if !known {
-        tracing::info!(start = format_args!("{lo:#x}"), len = hi - lo, demoted, "vram_tiles: skinning output kept on the host");
+        tracing::info!(start = format_args!("{lo:#x}"), len = hi - lo, demoted, mode = ?mode(), "vram_tiles: skinning output kept off tiles");
     }
     demoted
 }
@@ -136,7 +210,13 @@ pub(super) fn skipped() {
 
 fn fields(out: &mut Vec<(String, u64)>) {
     for (n, v) in [
+        // 2 = shadow (default), 3 = host.
+        ("mode", mode() as u64),
         ("ranges", RANGES.read().len() as u64),
+        ("memo_hits", MEMO_HITS.load(Relaxed)),
+        ("unshadowed", UNSHADOWED.load(Relaxed)),
+        ("fast_tracked", FAST_TRACKED.lock().len() as u64),
+        ("shadows", SHADOWS.load(Relaxed)),
         ("notes", NOTES.load(Relaxed)),
         ("demoted", DEMOTED.load(Relaxed)),
         ("skips", SKIPS.load(Relaxed)),

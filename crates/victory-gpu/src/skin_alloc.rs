@@ -113,37 +113,108 @@ fn parse_hashes(list: &str) -> HashSet<String> {
     list.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect()
 }
 
+/// Moves with every change of [`RING_LISTS`].
+static RING_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 fn note_ring_list(list: usize, skinning: bool) {
+    if ring_bound(list) == skinning {
+        return;
+    }
+    let mut lists = RING_LISTS.write();
+    let lists = lists.get_or_insert_default();
     if skinning {
-        RING_LISTS.write().get_or_insert_default().insert(list);
+        lists.insert(list);
         RING_ANY.store(true, Release);
-    } else if ring_bound(list) {
-        RING_LISTS.write().get_or_insert_default().remove(&list);
+    } else {
+        lists.remove(&list);
+    }
+    RING_EPOCH.fetch_add(1, Release);
+}
+
+/// Whether `list` has a skinning kernel bound. Asked on every bind and dispatch: a thread remembers its last answer.
+fn ring_bound(list: usize) -> bool {
+    thread_local!(static LAST: std::cell::Cell<(u64, usize, bool)> = const { std::cell::Cell::new((u64::MAX, 0, false)) });
+    if !RING_ANY.load(Acquire) {
+        return false;
+    }
+    let epoch = RING_EPOCH.load(Acquire);
+    let (e, l, bound) = LAST.get();
+    if e == epoch && l == list {
+        return bound;
+    }
+    let bound = RING_LISTS.read().as_ref().is_some_and(|s| s.contains(&list));
+    LAST.set((epoch, list, bound));
+    bound
+}
+
+/// The two output views of a skinning dispatch, as the descriptor records name them, under one tile map generation.
+type RingSeen = ([Option<[u32; 3]>; 2], u64);
+
+/// The last few [`RingSeen`] of this thread that needed nothing done (the title alternates between a few rings).
+#[derive(Clone, Copy)]
+struct RingMemo {
+    seen: [Option<RingSeen>; 4],
+    next: usize,
+    hits: u64,
+}
+
+/// Memo hits a thread collects before it adds them to the shared counter.
+const HITS_BATCH: u64 = 256;
+
+impl RingMemo {
+    const fn new() -> Self {
+        Self { seen: [None; 4], next: 0, hits: 0 }
+    }
+
+    fn hit(&mut self, key: RingSeen) -> bool {
+        let hit = self.seen.contains(&Some(key));
+        self.hits += u64::from(hit);
+        hit
+    }
+
+    fn remember(&mut self, key: RingSeen) {
+        self.seen[self.next % self.seen.len()] = Some(key);
+        self.next = self.next.wrapping_add(1);
     }
 }
 
-fn ring_bound(list: usize) -> bool {
-    RING_ANY.load(Acquire) && RING_LISTS.read().as_ref().is_some_and(|s| s.contains(&list))
-}
-
-/// A dispatch of `list` is being recorded: the buffers a skinning kernel writes stay host memory (`phys/vram_tiles_ring.rs`,
-/// `VICTORY_SKIN_RING_HOST`). Called for each of the dispatch's write lists; a repeat costs two descriptor reads.
+/// A dispatch of `list` is being recorded: the buffers a skinning kernel writes take no tiles (`phys/vram_tiles_ring.rs`,
+/// `VICTORY_SKIN_RING_HOST`). Called for each of the dispatch's write lists; a repeat costs the list's roots and two record reads.
 pub(crate) fn keep_ring_host(list: usize) {
     use crate::phys::vram_tiles::written::ring;
     if !ring_bound(list) || !ring::active() {
         return;
     }
-    let params = crate::list::roots::parameters_of(list as crate::object::This, true);
+    let mut params = smallvec::SmallVec::new();
+    crate::list::roots::parameters_into(list as crate::object::This, true, &mut params);
     let Some(table) = params.iter().find(|p| p.0 == 0).map(|p| p.1) else { return };
-    let mut demoted = 0;
     // Both output views: the job word picks one per job.
-    for at in [0x300, 0x320] {
-        if let (Some(host), Some(len)) = crate::frame_dump::host_and_full(crate::descriptor::view(table + at)) {
+    let records = [0x300, 0x320].map(|at| crate::descriptor::record_at(table + at));
+    let generation = ring::generation();
+    thread_local!(static MEMO: RefCell<RingMemo> = const { RefCell::new(RingMemo::new()) });
+    let key = (records, generation);
+    let hit = MEMO.with_borrow_mut(|m| {
+        let hit = m.hit(key);
+        if hit && m.hits >= HITS_BATCH {
+            ring::memo_hits(std::mem::take(&mut m.hits));
+        }
+        hit
+    });
+    if hit {
+        return;
+    }
+    let (mut demoted, mut noted) = (0, 0);
+    for record in records.into_iter().flatten() {
+        if let (Some(host), Some(len)) = crate::frame_dump::host_and_full(crate::descriptor::view_of_record(record)) {
             demoted += ring::note(host, len);
+            noted += 1;
         }
     }
     if demoted != 0 {
         crate::list::roots::refresh_compute_roots(list as crate::object::This);
+    } else if noted != 0 && generation & 1 == 0 && ring::generation() == generation {
+        // Every view it names is kept and shows no tile: nothing to redo until the tile map moves.
+        MEMO.with_borrow_mut(|m| m.remember(key));
     }
 }
 
@@ -411,6 +482,22 @@ mod tests {
         assert!(super::ring_bound(0x51));
         super::note_ring_list(0x51, false);
         assert!(!super::ring_bound(0x51));
+    }
+
+    #[test]
+    fn a_memo_answers_only_the_same_views_under_the_same_tile_map() {
+        let views = |i| [Some([1, i, 1]), None];
+        let mut m = super::RingMemo::new();
+        assert!(!m.hit((views(7), 2)));
+        m.remember((views(7), 2));
+        assert!(m.hit((views(7), 2)));
+        assert!(!m.hit((views(7), 4)), "a new tile map: the demotion check runs again");
+        assert!(!m.hit((views(8), 2)), "another view: it may be a new ring");
+        for i in 0..4 {
+            m.remember((views(10 + i), 2));
+        }
+        assert!(!m.hit((views(7), 2)), "bounded");
+        assert_eq!(m.hits, 1);
     }
 
     #[test]

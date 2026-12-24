@@ -310,6 +310,20 @@ impl Queue {
         }
     }
 
+    /// A cooldown or a hold ended: the pages that made a walk fruitless may be free now, and the backoff would keep them quiet for up to
+    /// its cap (8 s). Pulls every range quiet for longer than [`RETRY_AFTER`] from now back to that. The strikes stay, so a range that is
+    /// still fruitless backs off as before. Returns how many.
+    fn lift_backoff(&mut self, now: Instant) -> u64 {
+        let mut lifted = 0;
+        for (_, at) in self.held.values_mut() {
+            if at.is_some_and(|t| t > now) {
+                *at = Some(now);
+                lifted += 1;
+            }
+        }
+        lifted
+    }
+
     /// The most consecutive fruitless walks any range overlapping `[lo, hi)` has.
     fn strikes_in(&self, lo: u64, hi: u64) -> u8 {
         let hit = self.strikes.range(..hi).rev().take_while(|(_, v)| v.0 > lo);
@@ -376,6 +390,21 @@ fn backoff_cap() -> Duration {
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+
+/// `VICTORY_PROMOTE_COOLED` (default on, `=0` = a backoff runs its time whatever cooled).
+fn cooled_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PROMOTE_COOLED").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The tick found a cooldown or a hold over ([`Queue::lift_backoff`]). Every promotion still passes the books' own checks.
+pub(super) fn cooled() {
+    if !cooled_enabled() {
+        return;
+    }
+    let lifted = QUEUE.lock().as_mut().map_or(0, |q| q.lift_backoff(Instant::now()));
+    stats::LIFTED.fetch_add(lifted, Relaxed);
+}
 static WAKE: Condvar = Condvar::new();
 static STARTED_FAST: AtomicBool = AtomicBool::new(false);
 pub(super) static REQUESTED: AtomicU64 = AtomicU64::new(0);

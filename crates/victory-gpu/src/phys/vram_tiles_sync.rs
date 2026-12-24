@@ -570,6 +570,10 @@ pub(super) fn tick() {
         }
         (changed, expired, dead_ranges)
     };
+    // Before the epoch moves: a thread that asks again because of it must find the queue's quiet lifted.
+    if expired {
+        super::promote::cooled();
+    }
     if fast && (changed || expired) {
         fast::bump_skip_epoch();
     }

@@ -443,6 +443,34 @@ fn without_a_cap_every_walk_is_asked_again_after_the_base_time() {
 }
 
 #[test]
+fn a_cooldown_that_ended_cuts_the_backoff_to_the_base_time_and_keeps_the_strikes() {
+    let (mut q, t0) = (Queue::default(), Instant::now());
+    let at = |s: f64| t0 + Duration::from_secs_f64(s);
+    for t in [0.0, 2.0, 6.0] {
+        q.push(BASE, P, at(t));
+        assert_eq!(walk(&mut q, at(t), true, CAP), 1);
+    }
+    // Quiet for 8 s from 6.0; the cooldown ends at 7.0.
+    assert_eq!(q.push(BASE, P, at(8.9)), NOTHING);
+    assert_eq!(q.lift_backoff(at(9.0)), 1);
+    assert_eq!(q.lift_backoff(at(9.5)), 0, "nothing left to lift");
+    assert_eq!(q.push(BASE, P, at(10.9)), NOTHING);
+    assert_eq!(q.push(BASE, P, at(11.0)), ADDED);
+    assert_eq!(walk(&mut q, at(11.0), true, CAP), 1);
+    assert_eq!(q.push(BASE, P, at(18.9)), NOTHING, "still fruitless: the full 8 s again");
+}
+
+#[test]
+fn lifting_leaves_the_base_time_and_in_flight_ranges_alone() {
+    let (mut q, t0) = (Queue::default(), Instant::now());
+    q.push(BASE, P, t0);
+    let batch = q.take();
+    assert_eq!(q.lift_backoff(t0), 0, "in flight");
+    q.finish_with(&batch, &[true], t0, CAP);
+    assert_eq!(q.lift_backoff(t0 + Duration::from_millis(1)), 0, "one strike is the base time");
+}
+
+#[test]
 fn strikes_follow_their_bytes_through_cuts() {
     let (mut q, t0) = (Queue::default(), Instant::now());
     q.set_strikes(BASE, BASE + 8 * P, 3);

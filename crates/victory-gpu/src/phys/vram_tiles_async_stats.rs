@@ -24,6 +24,8 @@ pub(super) static ENSURE_WALL_US: AtomicU64 = AtomicU64::new(0);
 pub(super) static ENSURE_CPU_US: AtomicU64 = AtomicU64::new(0);
 pub(super) static RETIRE_WALL_US: AtomicU64 = AtomicU64::new(0);
 pub(super) static RETIRE_CPU_US: AtomicU64 = AtomicU64::new(0);
+/// Ranges whose backoff a cooldown that ended cut short (`Queue::lift_backoff`).
+pub(super) static LIFTED: AtomicU64 = AtomicU64::new(0);
 
 /// One timed stretch of the worker.
 pub(super) struct Drain {
@@ -65,6 +67,7 @@ pub(crate) fn push(out: &mut Vec<(String, u64)>) {
         ("ensure_cpu_us", &ENSURE_CPU_US),
         ("retire_wall_us", &RETIRE_WALL_US),
         ("retire_cpu_us", &RETIRE_CPU_US),
+        ("backoff_lifted", &LIFTED),
     ] {
         out.push((format!("vram_tiles.async.{name}"), cell.load(Relaxed)));
     }

@@ -249,6 +249,7 @@ pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
         crate::resource::devmem_retract_for(start, len, retract_limit());
     }
     C_CREATED.fetch_add(1, Relaxed);
+    crate::phys::vram_tiles::written::ring::note_shadow(start, len);
     if plan.is_small() {
         C_SMALL_CREATED.fetch_add(1, Relaxed);
     }

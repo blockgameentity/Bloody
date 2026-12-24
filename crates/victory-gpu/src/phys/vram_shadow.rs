@@ -491,16 +491,22 @@ pub(crate) fn note_dispatch(list: usize, ranges: &[(u64, u64)]) {
     if ranges.is_empty() {
         return;
     }
-    // The pre-skinning output ring is one copy: no tile and no shadow (`vram_tiles_ring.rs`).
+    // The pre-skinning output ring takes no tiles; a shadow only unless `VICTORY_SKIN_RING_HOST=host` (`vram_tiles_ring.rs`).
     crate::skin_alloc::keep_ring_host(list);
-    let ring = crate::phys::vram_tiles::written::ring::overlaps;
+    use crate::phys::vram_tiles::written::ring;
     let kept: smallvec::SmallVec<[(u64, u64); 8]>;
-    let ranges = if ranges.iter().any(|&(s, l)| ring(s, l)) {
-        kept = ranges.iter().copied().filter(|&(s, l)| !ring(s, l)).collect();
-        &kept[..]
-    } else {
-        ranges
-    };
+    let mut ranges = ranges;
+    if !ring::empty() {
+        for &(s, l) in ranges {
+            if ring::overlaps(s, l) && !serves(s, l) {
+                ring::note_unshadowed();
+            }
+        }
+        if ranges.iter().any(|&(s, l)| ring::kept_from_shadows(s, l)) {
+            kept = ranges.iter().copied().filter(|&(s, l)| !ring::kept_from_shadows(s, l)).collect();
+            ranges = &kept[..];
+        }
+    }
     let cfg = range_cfg();
     scratch::note_with(list, ranges, cfg.min_bytes, cfg.max_bytes);
     note_ranges_with(list, ranges, cfg);
@@ -602,7 +608,10 @@ fn kernel_filter_matters(ranges: &[(u64, u64)]) -> bool {
 fn ripe() -> Vec<(u64, u64)> {
     let mut c = CANDS.lock();
     let (hits, delay) = (min_hits(), std::time::Duration::from_millis(delay_ms()));
-    let out: Vec<(u64, u64)> = c.seen.iter().filter(|(_, e)| e.hits >= hits && e.first.elapsed() >= delay).map(|(k, _)| *k).collect();
+    // The skinning ring does not wait out the delay: every frame before its shadow is a frame of PCIe writes.
+    let ring = crate::phys::vram_tiles::written::ring::fast_track;
+    let out: Vec<(u64, u64)> =
+        c.seen.iter().filter(|(k, e)| e.hits >= hits && (e.first.elapsed() >= delay || ring(k.0, k.1))).map(|(k, _)| *k).collect();
     for k in &out {
         c.seen.remove(k);
     }
@@ -612,6 +621,14 @@ fn ripe() -> Vec<(u64, u64)> {
     }
     out
 }
+/// Tests: the trapped-page plan a large range gets under the configured limits, as `(start, end)`.
+#[cfg(test)]
+pub(crate) fn plan_of_ring(start: u64, len: u64) -> Option<(u64, u64)> {
+    let cfg = range_cfg();
+    let plan = plan::Plan::of(start, len, cfg.min_bytes, cfg.max_bytes, MIN_PAGES).ok()?;
+    (cfg.is_candidate_len(len) && plan.edges().is_empty()).then_some((plan.start, plan.end))
+}
+
 // ---- hooks ----
 
 /// Whether the 64 KiB page at `va` must stay off the tile promoter: a shadow's bytes touch its granule (a tile
