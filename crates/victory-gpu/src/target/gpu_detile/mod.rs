@@ -259,20 +259,12 @@ pub(super) fn try_detile_layout(
     } else {
         texture.size
     };
-    if addr < 0x10000 || reads == 0 {
+    let orig_mips = d.mips + mip_shift;
+    let count = orig_mips.saturating_sub(base) as usize * d.layers as usize;
+    if addr < 0x10000 || reads == 0 || count == 0 {
         FALLBACK_UNCOVERED.fetch_add(1, Relaxed);
         return false;
     }
-    let resolving = GPU_SOURCE.time();
-    let resolved = crate::phys::vram_tiles::without_promotion(|| {
-        resolve_gpu_source(addr, reads, expected_elem)
-    });
-    drop(resolving);
-    let Some(source) = resolved else {
-        FALLBACK_UNCOVERED.fetch_add(1, Relaxed);
-        return false;
-    };
-
     let tables = layout.pattern_tables();
     let is_linear = layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR;
     let pattern_key = if is_linear {
@@ -291,6 +283,16 @@ pub(super) fn try_detile_layout(
             lens: (bw as u64) | ((bh as u64) << 32),
         }
     };
+    let resolving = GPU_SOURCE.time();
+    let resolved = crate::phys::vram_tiles::without_promotion(|| {
+        resolve_gpu_source(addr, reads, expected_elem)
+    });
+    drop(resolving);
+    let Some(source) = resolved else {
+        FALLBACK_UNCOVERED.fetch_add(1, Relaxed);
+        return false;
+    };
+
     let all_shaders = shaders();
     let device_raw = device.device().handle().as_raw();
     let cached_bda = PATTERN_BDA_CACHE.with(|cell| {
@@ -330,8 +332,6 @@ pub(super) fn try_detile_layout(
         GpuSource::Scattered { first_offset, .. } => (0u64, true, *first_offset),
     };
 
-    let orig_mips = d.mips + mip_shift;
-    let count = orig_mips.saturating_sub(base) as usize * d.layers as usize;
     let mut dispatches = smallvec::SmallVec::<[victory_vulkan::detile::DetileDispatch; 16]>::with_capacity(count);
     for layer in 0..d.layers {
         for mip in base..orig_mips {

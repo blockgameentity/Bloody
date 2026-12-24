@@ -209,6 +209,36 @@ unsafe extern "C" {
         out_stats: *mut u64,
         out_stats_len: usize,
     ) -> u32;
+
+    #[allow(clippy::too_many_arguments)]
+    fn victory_blood_stamp_scan_record_batch(
+        ctrl: *const u8,
+        ctrl_len: usize,
+        hot: *const StampHot,
+        hot_len: usize,
+        cold: *const StampCold,
+        cold_len: usize,
+        mask: u64,
+        frees: *const u32,
+        frees_len: usize,
+        key_epochs: *const u32,
+        key_epochs_len: usize,
+        dirty_bits: *const u64,
+        dirty_bits_len: usize,
+        unindexed_bits: *const u64,
+        unindexed_bits_len: usize,
+        trans_bits: *const u64,
+        trans_bits_len: usize,
+        table_words: *const u32,
+        table_words_len: usize,
+        params: *const ScanParams,
+        out_slow: *mut u32,
+        out_slow_len: usize,
+        out_tex: *mut RecordedTex,
+        out_tex_len: usize,
+        out_stats: *mut u64,
+        out_stats_len: usize,
+    ) -> u32;
 }
 
 /// Key for a descriptor record `[w0, w1, w2]`.

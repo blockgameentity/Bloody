@@ -91,6 +91,15 @@ pub struct ScanParams {
     tile_mirrors: u64
 }
 
+/// Validated texture dependency emitted by `victory_blood_stamp_scan_record_batch`.
+/// Shared `#[repr(C)]` layout with `victory_blood::stamp_memo::RecordedTex`.
+@repr(C) @derive(Copy)
+pub struct RecordedTex {
+    key: u64
+    epoch: u32
+    volatile: u32
+}
+
 @inline(always) @overflow(wrap)
 fn stamp_seal_of(i: u32, generation: u32) -> u32 {
     SLOT_MARK ^ (i * 0x9e37_79b1u32) ^ (((generation << 13) | (generation >> 19)) * 0x85eb_ca6bu32)
@@ -608,6 +617,336 @@ pub fn victory_blood_stamp_scan_batch(
     1
 }
 
+/// Recording-aware batch scanner matching `victory_blood_stamp_scan_batch` semantics while
+/// validating same-frame texture hits under `CFG_RECORDING` and emitting their
+/// `(key, epoch, volatile)` dependencies into `out_tex[..tex_count]`.
+///
+/// Rare slots (stale frame, expired tile proof, `out_tex` overflow, interior tile marks,
+/// dirty/epoch mismatch, or wrong stamped tail) are appended to `out_slow`.
+///
+/// `out_stats` (len >= 7):
+/// - `[0]`: `scanned_len`
+/// - `[1]`: `slow_count`
+/// - `[2]`: `hits`
+/// - `[3]`: `kind0_hits`
+/// - `[4]`: `zeros`
+/// - `[5]`: `stopped_foreign` (0 or 1)
+/// - `[6]`: `tex_count`
+///
+/// Returns 1 on success, 0 on invalid arguments (caller falls back to Rust loop).
+@c_fn("victory_blood_stamp_scan_record_batch", signal_safe: true) @overflow(wrap)
+pub fn victory_blood_stamp_scan_record_batch(
+    ctrl: [u8],
+    hot: [StampHot],
+    cold: [StampCold],
+    mask: u64,
+    frees: [u32],
+    key_epochs: [u32],
+    dirty_bits: [u64],
+    unindexed_bits: [u64],
+    trans_bits: [u64],
+    table_words: [u32],
+    params: ScanParams,
+    mut out_slow: [u32],
+    mut out_tex: [RecordedTex],
+    mut out_stats: [u64],
+) -> u32 {
+    let n_slots = table_words.len() / 8
+    if mask > 0x0fff_ffff
+        || ctrl.len() < mask + 17
+        || hot.len() < mask + 1
+        || cold.len() < mask + 1
+        || frees.len() != STAMP_FREES_LEN
+        || key_epochs.len() != STAMP_EPOCH_LEN
+        || dirty_bits.len() != STAMP_DIRTY_WORDS
+        || unindexed_bits.len() != STAMP_UNINDEXED_WORDS
+        || out_slow.len() < n_slots
+        || out_stats.len() < 7
+    {
+        return 0
+    }
+    let cfg = params.cfg_flags
+    let dirty_any = (cfg & STAMP_CFG_DIRTY_ANY) != 0
+    let dirty_filter = (cfg & STAMP_CFG_DIRTY_FILTER) != 0
+    let kind0_on = (cfg & STAMP_CFG_KIND0_ON) != 0
+    let live_vulkan = (cfg & STAMP_CFG_LIVE_VULKAN) != 0
+    let recording = (cfg & STAMP_CFG_RECORDING) != 0
+    let aligned = (cfg & STAMP_CFG_TABLE_ALIGNED) != 0
+    let track_unindexed = (cfg & STAMP_CFG_TRACK_UNINDEXED) != 0
+    let trans_on = (cfg & STAMP_CFG_TRANS_ON) != 0
+    let cur_gens = params.cur_gens
+    let cur_frame = params.cur_frame
+    let win_base = params.win_base
+    let win_size = params.win_size
+    let table_addr = params.table_addr
+    let heap_start = params.heap_start
+    let heap_end = params.heap_end
+    let heap_stride = params.heap_stride
+    let p_tile_gen = params.tile_gen
+    let p_tile_mirrors = params.tile_mirrors
+    let heap_active = heap_start != heap_end
+    let trans_bits_len = trans_bits.len()
+    let out_tex_cap = out_tex.len()
+    let empty_vec = std.simd.u8x16.splat(STAMP_CTRL_EMPTY)
+
+    let scanned_len = n_slots
+    let slow_count: u64 = 0
+    let hits: u64 = 0
+    let kind0_hits: u64 = 0
+    let zeros: u64 = 0
+    let stopped_foreign: u64 = 0
+    let tex_count: u64 = 0
+
+    let i: u64 = 0
+    while i < n_slots {
+        let off = i * 8
+        let w0 = table_words[off]
+        if w0 != STAMP_VIEW_TAG {
+            if w0 == 0 && table_words[off + 1] == 0 && table_words[off + 2] == 0 {
+                if i + 4 <= n_slots {
+                    let z = table_words[off + 8]
+                        | table_words[off + 9]
+                        | table_words[off + 10]
+                        | table_words[off + 16]
+                        | table_words[off + 17]
+                        | table_words[off + 18]
+                        | table_words[off + 24]
+                        | table_words[off + 25]
+                        | table_words[off + 26]
+                    if z == 0 {
+                        zeros += 4
+                        i += 4
+                        continue
+                    }
+                }
+                zeros += 1
+                i += 1
+                continue
+            }
+            scanned_len = i + 1
+            stopped_foreign = 1
+            break
+        }
+        let w1 = table_words[off + 1]
+        let w2 = table_words[off + 2]
+        let kind = w2 >> STAMP_KIND_SHIFT
+        let is_kind0 = kind == 0
+        if !aligned || (kind != 1 && kind != 2 && !(is_kind0 && kind0_on)) {
+            out_slow[slow_count] = i.to_u32()
+            slow_count += 1
+            i += 1
+            continue
+        }
+        if heap_active {
+            let slot_addr = table_addr + (i << 5)
+            if slot_addr >= heap_start && slot_addr < heap_end {
+                let is_trans = false
+                if trans_on && trans_bits_len != 0 {
+                    let delta = slot_addr - heap_start
+                    if heap_stride == 32 {
+                        if (delta & 31) == 0 {
+                            let idx = delta >> 5
+                            let w_idx = idx >> 6
+                            if w_idx < trans_bits_len && ((trans_bits[w_idx] >> (idx & 63)) & 1) != 0 {
+                                is_trans = true
+                            }
+                        }
+                    } else if heap_stride != 0 && (delta % heap_stride) == 0 {
+                        let idx = delta / heap_stride
+                        let w_idx = idx >> 6
+                        if w_idx < trans_bits_len && ((trans_bits[w_idx] >> (idx & 63)) & 1) != 0 {
+                            is_trans = true
+                        }
+                    }
+                }
+                if !is_trans {
+                    out_slow[slow_count] = i.to_u32()
+                    slow_count += 1
+                    i += 1
+                    continue
+                }
+            }
+        }
+
+        let k = w1.to_u64() | (w2.to_u64() << 32)
+        let h = k * STAMP_FX_K
+        let tag = (h >> 57).to_u8()
+        let tag_vec = std.simd.u8x16.splat(tag)
+        let pos = (h >> 26) & mask
+        let step: u64 = 0
+        let found = false
+        let ok = false
+
+        loop {
+            let g = std.simd.u8x16.load(ctrl, pos)
+            let mm = std.simd.boolx16.bitmask(g == tag_vec)
+            while mm != 0 {
+                let tz = mm.trailing_zeros().to_u64()
+                let slot = (pos + tz) & mask
+                if hot[slot].key == k {
+                    found = true
+                    let fl = hot[slot].flags
+                    let h_size = hot[slot].size
+                    let h_target = hot[slot].target
+                    let valid = true
+
+                    if is_kind0 && frees[(w1 & STAMP_FREES_MASK).to_u64()] != hot[slot].frees {
+                        valid = false
+                    }
+
+                    let exp_dev: u64 = 0
+                    if valid && h_target >= 0x10000 {
+                        if (fl & STAMP_FLAG_HAS_TILE) != 0 {
+                            let c_full = cold[slot].full
+                            valid = (p_tile_gen & 1) == 0
+                                && cold[slot].tile_gen == p_tile_gen
+                                && cold[slot].tile_mirrors == p_tile_mirrors
+                                && (c_full == 0 || c_full == h_size)
+                        } else {
+                            let h_gens = hot[slot].gens
+                            valid = h_gens != U64_MAX && h_gens == cur_gens
+                        }
+                        exp_dev = hot[slot].dev
+                    }
+
+                    if valid && h_size != 0 && (fl & STAMP_FLAG_TEX_NZ) == 0 && h_target >= 0x10000 {
+                        if exp_dev == 0 || (exp_dev == h_target && live_vulkan) {
+                            valid = false
+                        }
+                    }
+
+                    if valid {
+                        let s_size = table_words[off + 3]
+                        let s_word6 = table_words[off + 6]
+                        let s_seal = table_words[off + 7]
+                        let s_dev_lo = table_words[off + 4]
+                        let s_dev_hi = table_words[off + 5]
+                        let s_dev = s_dev_lo.to_u64() | (s_dev_hi.to_u64() << 32)
+                        valid = s_size == h_size
+                            && s_word6 == hot[slot].word6
+                            && s_dev == exp_dev
+                            && s_seal == stamp_seal_of(w1, w2)
+                    }
+
+                    let emit_k0: u64 = 0
+                    let emit_k1: u64 = 0
+                    let emit_ep0: u32 = 0
+                    let emit_ep1: u32 = 0
+                    let emit_cnt: u64 = 0
+                    if valid && (fl & STAMP_FLAG_HAS_KEYS) != 0 {
+                        let has_k1 = (fl & STAMP_FLAG_HAS_KEY1) != 0
+                        let need_tex: u64 = if recording { if has_k1 { 2 } else { 1 } } else { 0 }
+                        if hot[slot].frame != cur_frame
+                            || (dirty_any && !dirty_filter)
+                            || (recording && tex_count + need_tex > out_tex_cap)
+                        {
+                            valid = false
+                        } else {
+                            let k0 = cold[slot].key0
+                            let ep0 = hot[slot].epoch0
+                            let b0 = stamp_epoch_bucket(k0)
+                            if key_epochs[b0] != ep0 {
+                                valid = false
+                            } else if dirty_any {
+                                let d0 = stamp_dirty_bucket(k0)
+                                if (dirty_bits[d0 >> 6] & (1u64 << (d0 & 63))) != 0 {
+                                    valid = false
+                                }
+                            }
+                            if valid && has_k1 {
+                                let k1 = cold[slot].key1
+                                let ep1 = hot[slot].epoch1
+                                let b1 = stamp_epoch_bucket(k1)
+                                if key_epochs[b1] != ep1 {
+                                    valid = false
+                                } else if dirty_any {
+                                    let d1 = stamp_dirty_bucket(k1)
+                                    if (dirty_bits[d1 >> 6] & (1u64 << (d1 & 63))) != 0 {
+                                        valid = false
+                                    }
+                                }
+                                emit_k1 = k1
+                                emit_ep1 = ep1
+                            }
+                            if valid && recording {
+                                emit_k0 = k0
+                                emit_ep0 = ep0
+                                emit_cnt = need_tex
+                            }
+                        }
+                    }
+
+                    if valid && track_unindexed && h_target >= 0x10000 {
+                        let needs_marks = if (fl & STAMP_FLAG_HAS_TILE) != 0 {
+                            h_size.to_u64() > 0x10000 - (h_target & 0xffff)
+                        } else {
+                            win_size != 0 && exp_dev >= win_base && (exp_dev - win_base) < win_size && h_size > 1
+                        }
+                        if needs_marks {
+                            valid = false
+                        } else {
+                            let gr = (h_target >> 12) % STAMP_UNINDEXED_GRANULES
+                            let uw = unindexed_bits[gr >> 6]
+                            if (uw & (1u64 << (gr & 63))) == 0 {
+                                valid = false
+                            }
+                        }
+                    }
+
+                    if valid {
+                        if emit_cnt != 0 {
+                            let volatile: u32 = if (fl & STAMP_FLAG_VOLATILE) != 0 { 1 } else { 0 }
+                            if tex_count < out_tex_cap {
+                                out_tex[tex_count] = RecordedTex {
+                                    key: emit_k0,
+                                    epoch: emit_ep0,
+                                    volatile: volatile,
+                                }
+                                tex_count += 1
+                            }
+                            if emit_cnt == 2 && tex_count < out_tex_cap {
+                                out_tex[tex_count] = RecordedTex {
+                                    key: emit_k1,
+                                    epoch: emit_ep1,
+                                    volatile: volatile,
+                                }
+                                tex_count += 1
+                            }
+                        }
+                        ok = true
+                    }
+                    break
+                }
+                mm = mm & (mm - 1)
+            }
+            if found { break }
+            if std.simd.boolx16.bitmask(g == empty_vec) != 0 { break }
+            step += 16
+            pos = (pos + step) & mask
+        }
+
+        if ok {
+            hits += 1
+            if is_kind0 {
+                kind0_hits += 1
+            }
+        } else {
+            out_slow[slow_count] = i.to_u32()
+            slow_count += 1
+        }
+        i += 1
+    }
+
+    out_stats[0] = scanned_len
+    out_stats[1] = slow_count
+    out_stats[2] = hits
+    out_stats[3] = kind0_hits
+    out_stats[4] = zeros
+    out_stats[5] = stopped_foreign
+    out_stats[6] = tex_count
+    1
+}
+
 extern service StampMemoSyms {
     @c_symbol("victory_blood_stamp_memo_put")
     fn put() -> std.ffi.CFn<fn(mut [u8], mut [StampHot], mut [StampCold], u64, StampHot, StampCold) -> u32>
@@ -619,9 +958,11 @@ extern service StampMemoSyms {
     fn rehash() -> std.ffi.CFn<fn([u8], [StampHot], [StampCold], u64, mut [u8], mut [StampHot], mut [StampCold], u64) -> u32>
     @c_symbol("victory_blood_stamp_scan_batch")
     fn scan_batch() -> std.ffi.CFn<fn([u8], [StampHot], [StampCold], u64, [u32], [u32], [u64], [u64], [u64], [u32], ScanParams, mut [u32], mut [u64]) -> u32>
+    @c_symbol("victory_blood_stamp_scan_record_batch")
+    fn scan_record_batch() -> std.ffi.CFn<fn([u8], [StampHot], [StampCold], u64, [u32], [u32], [u64], [u64], [u64], [u32], ScanParams, mut [u32], mut [RecordedTex], mut [u64]) -> u32>
 }
 
-/// Roots the five `@c_fn(..., signal_safe: true)` symbols in the staticlib.
+/// Roots the six `@c_fn(..., signal_safe: true)` symbols in the staticlib.
 @export("victory_blood_stamp_memo_anchor")
 pub fn victory_blood_stamp_memo_anchor() -> u64 needs { StampMemoSyms } {
     std.ffi.CFn.raw(StampMemoSyms.put())
@@ -629,4 +970,5 @@ pub fn victory_blood_stamp_memo_anchor() -> u64 needs { StampMemoSyms } {
         ^ std.ffi.CFn.raw(StampMemoSyms.lookup())
         ^ std.ffi.CFn.raw(StampMemoSyms.rehash())
         ^ std.ffi.CFn.raw(StampMemoSyms.scan_batch())
+        ^ std.ffi.CFn.raw(StampMemoSyms.scan_record_batch())
 }

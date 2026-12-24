@@ -212,6 +212,96 @@ impl BloodStampMemo {
         }
     }
 
+    /// Scans up to `n_slots` 32-byte descriptor slots via the Blood v0.0.22 AVX2
+    /// `victory_blood_stamp_scan_record_batch` kernel, validating same-frame texture hits under
+    /// `CFG_RECORDING` and emitting their `(key, epoch, volatile)` dependencies into
+    /// `out_tex_ptr[..stats.tex_count]`.
+    ///
+    /// # Safety
+    /// Same as [`Self::scan_batch_record_raw`].
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn scan_batch_record_blood_raw(
+        &self,
+        frees_ptr: *const u32,
+        key_epochs_ptr: *const u32,
+        dirty_bits_ptr: *const u64,
+        unindexed_bits_ptr: *const u64,
+        trans_bits_ptr: *const u64,
+        trans_bits_len: usize,
+        table_words_ptr: *const u32,
+        n_slots: usize,
+        params: &ScanParams,
+        out_slow_ptr: *mut u32,
+        out_slow_cap: usize,
+        out_tex_ptr: *mut RecordedTex,
+        out_tex_cap: usize,
+    ) -> Option<ScanStats> {
+        debug_assert!(out_slow_cap >= n_slots);
+        let mut stats = std::mem::MaybeUninit::<[u64; 7]>::uninit();
+        let (tb_ptr, tb_len) = if trans_bits_ptr.is_null() {
+            (std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const(), 0)
+        } else {
+            (trans_bits_ptr, trans_bits_len)
+        };
+        let (tex_ptr, tex_cap) = if out_tex_ptr.is_null() {
+            (std::ptr::NonNull::<RecordedTex>::dangling().as_ptr(), 0)
+        } else {
+            (out_tex_ptr, out_tex_cap)
+        };
+        // SAFETY: caller upholds all raw pointer readability guarantees and output capacities;
+        // `victory_blood_stamp_scan_record_batch` initializes all 7 `stats` elements before returning 1.
+        let ok = unsafe {
+            victory_blood_stamp_scan_record_batch(
+                self.ctrl.as_ptr(),
+                self.ctrl.len(),
+                self.hot.as_ptr(),
+                self.hot.len(),
+                self.cold.as_ptr(),
+                self.cold.len(),
+                self.mask,
+                frees_ptr,
+                FREES_LEN,
+                key_epochs_ptr,
+                EPOCH_LEN,
+                dirty_bits_ptr,
+                DIRTY_WORDS,
+                unindexed_bits_ptr,
+                UNINDEXED_WORDS,
+                tb_ptr,
+                tb_len,
+                table_words_ptr,
+                n_slots * 8,
+                params as *const ScanParams,
+                out_slow_ptr,
+                out_slow_cap,
+                tex_ptr,
+                tex_cap,
+                stats.as_mut_ptr().cast::<u64>(),
+                7,
+            )
+        };
+        if ok == 1 {
+            // SAFETY: kernel initialized all 7 entries on returning 1.
+            let stats = unsafe { stats.assume_init() };
+            Some(ScanStats {
+                scanned_len: stats[0] as usize,
+                slow_count: stats[1] as usize,
+                hits: stats[2],
+                kind0_hits: stats[3],
+                zeros: stats[4],
+                stopped_foreign: stats[5] != 0,
+                tex_count: stats[6] as usize,
+                renew_count: 0,
+                tile_revalidated: 0,
+                frame_refreshed: 0,
+                frame_shared: 0,
+            })
+        } else {
+            None
+        }
+    }
+
     /// Updates `cold[slot].tile_gen` for a slot index returned in `out_renew_ptr` by
     /// [`Self::scan_batch_record_reval_raw`] or [`Self::scan_batch_record_fast_raw`],
     /// strictly after the caller verified no race occurred.

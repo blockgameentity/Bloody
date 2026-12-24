@@ -295,6 +295,13 @@ pub(crate) fn count_at(table: u64) -> Option<u64> {
 /// The monotonic 29-bit fill generation for `table`, if a fresh `table_fill` record exists.
 #[inline]
 pub(super) fn fill_gen_at(table: u64) -> Option<u64> {
+    record_at(table).map(|(fg, _)| fg)
+}
+
+/// The monotonic 29-bit fill generation and slot count for `table` in a single cache-line scan,
+/// if a fresh `table_fill` record exists.
+#[inline]
+pub(super) fn record_at(table: u64) -> Option<(u64, u64)> {
     if table >= (1 << 40) || table & 31 != 0 || !HOOKED.0.load(Acquire) {
         return None;
     }
@@ -314,7 +321,7 @@ pub(super) fn fill_gen_at(table: u64) -> Option<u64> {
         if (word & TAG_MASK) == tag && word != 0 {
             let fresh = (frame.wrapping_sub(word >> 46) & 0x3_ffff) <= FRESH;
             if (slot.gen_seq.load(Relaxed) & !SET_LOCK) == g1 {
-                return fresh.then_some((g1 >> 1) & GEN_MASK);
+                return fresh.then_some(((g1 >> 1) & GEN_MASK, (word >> 35) & 0x7ff));
             }
             return None;
         }

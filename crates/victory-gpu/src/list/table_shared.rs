@@ -311,17 +311,22 @@ fn register_counters() {
 }
 
 #[inline]
-fn current_fill_gen(table: u64, len: u64) -> u64 {
-    match super::table_fill::fill_gen_at(table) {
+fn current_fill_gen_with(fg: Option<u64>, table: u64, len: u64) -> u64 {
+    match fg {
         Some(fg) => (fg << 32) | u64::from(super::table_cache::write_gen_for(table, len * 32)),
         None => 0,
     }
 }
 
+#[inline]
+fn current_fill_gen(table: u64, len: u64) -> u64 {
+    current_fill_gen_with(super::table_fill::fill_gen_at(table), table, len)
+}
+
 /// Fast O(1) check when `fill_gen` is known: avoids `max_slots_at` and WC `content_hash`.
 #[inline]
-fn check_fast(e: &mut Entry, fill_gen: u64, table: u64, frame: u64) -> Result<(), MissKind> {
-    if current_fill_gen(table, u64::from(e.len)) != fill_gen {
+fn check_fast(e: &mut Entry, fill_gen: u64, fg_now: Option<u64>, table: u64, frame: u64) -> Result<(), MissKind> {
+    if current_fill_gen_with(fg_now, table, u64::from(e.len)) != fill_gen {
         return Err(MissKind::Content);
     }
     validate(e, table, frame)
@@ -503,7 +508,7 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
         let (frame_before, gen_before) = (e.frame, e.meaning_gen);
         let fast = fill_gen != 0;
         let res = if fast {
-            check_fast(&mut e, fill_gen, table, frame)
+            check_fast(&mut e, fill_gen, fg, table, frame)
         } else {
             let Some(max) = super::table_cache::max_slots_at(table) else {
                 recycle_tex_buf(e.tex);
@@ -622,11 +627,11 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
     // Read before the old entry was validated, when there is one: what it vouches for, it vouches for up to there.
     let meaning_gen = partial_prev.as_ref().map_or_else(super::table_cache::meaning_generation, |p| p.meaning_gen);
     let keys_gen = KEYS_GEN.load(Ordering::Acquire);
-    let fg_before = super::table_fill::fill_gen_at(table);
-    let eff_max = if fg_before.is_some() {
-        super::table_fill::count_at(table).map_or(max, |n| n.min(max))
-    } else {
-        max
+    let fill_rec = super::table_fill::record_at(table);
+    let fg_before = fill_rec.map(|(fg, _)| fg);
+    let eff_max = match fill_rec {
+        Some((_, n)) => n.min(max),
+        None => max,
     };
     let wg_before = fg_before.map(|_| super::table_cache::write_gen_for(table, eff_max * 32));
     let scanned = {

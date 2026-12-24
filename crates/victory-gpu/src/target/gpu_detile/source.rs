@@ -167,7 +167,8 @@ pub(super) fn resolve_gpu_source(addr: u64, reads: u64, elem_bytes: u32) -> Opti
     let mut first = Some((bda, available, pin));
 
     // Scattered fallback: step through `[addr, addr + cover_len)` by covering span.
-    let mut page_bdas = PageBdaScratch::take(0);
+    let est_pages = ((addr & (PAGE_BYTES - 1)).saturating_add(cover_len)).div_ceil(PAGE_BYTES).min(65_536) as usize;
+    let mut page_bdas = PageBdaScratch::take(est_pages);
     let mut pins: PinVec<victory_vulkan::mirror::Held> = PinVec::new();
     let first_offset = resolve_scattered_pages(
         addr,

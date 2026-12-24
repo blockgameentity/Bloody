@@ -441,39 +441,41 @@ pub(super) fn totals() -> [u64; TALLIES] {
 fn lookup(keys: &Keys, buf: u64, size: u32) -> Option<u64> {
     let end = buf.checked_add(u64::from(size.max(1)))?;
     RUNS_HERE.with(|cell| {
-        let hit = {
-            let c = cell.borrow();
-            let mut found = None;
-            for i in 0..c.len {
-                let r = &c.runs[i];
-                if r.lo <= buf && end <= r.hi && r.keys == *keys {
-                    found = Some((i, r.device + (buf - r.lo)));
-                    break;
-                }
-            }
-            found
-        };
-        let (i, dev) = hit?;
-        if i > 0 {
-            cell.borrow_mut().runs.swap(0, i);
+        let mut c = cell.borrow_mut();
+        let len = c.len;
+        if len == 0 {
+            return None;
         }
-        Some(dev)
+        let r0 = &c.runs[0];
+        if r0.lo <= buf && end <= r0.hi && r0.keys == *keys {
+            return Some(r0.device + (buf - r0.lo));
+        }
+        for i in 1..len {
+            let r = &c.runs[i];
+            if r.lo <= buf && end <= r.hi && r.keys == *keys {
+                let dev = r.device + (buf - r.lo);
+                c.runs.swap(0, i);
+                return Some(dev);
+            }
+        }
+        None
     })
 }
 
 /// Starts a run from the answers the tables just gave for `buf..buf + size` (`dev`), when `keys` still hold.
-fn build(keys: Keys, buf: u64, size: u32, dev: u64, placed: bool) {
+/// Returns `true` if `Keys::now() == Some(keys)` was verified.
+fn build(keys: Keys, buf: u64, size: u32, dev: u64, placed: bool) -> bool {
     if dev == 0 || dev == buf || size == 0 {
-        return;
+        return false;
     }
-    let Some(span) = crate::resource::host_span(buf, u64::from(size)) else { return };
+    let Some(span) = crate::resource::host_span(buf, u64::from(size)) else { return false };
     if span.device + (buf - span.start) != dev {
-        return;
+        return false;
     }
-    let Some(room_end) = crate::resource::device_room_end(buf, dev) else { return };
+    let Some(room_end) = crate::resource::device_room_end(buf, dev) else { return false };
     let hi = span.end.min(room_end);
     if hi <= buf || Keys::now() != Some(keys) {
-        return;
+        return false;
     }
     RUNS_HERE.with(|cell| {
         let mut c = cell.borrow_mut();
@@ -498,6 +500,7 @@ fn build(keys: Keys, buf: u64, size: u32, dev: u64, placed: bool) {
         }
     });
     count(if placed { PLACED + RUN_BUILT } else { RUN_BUILT });
+    true
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -705,10 +708,14 @@ pub(super) fn stamp(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<S
             if len != size {
                 memo.unclamped(size);
             }
-            if let (Some(k), true) = (keys, len == size) {
-                build(k, buf, size, dev, lean.is_placed());
+            let keys_ok = if let (Some(k), true) = (keys, len == size) {
+                build(k, buf, size, dev, lean.is_placed())
+            } else {
+                false
+            };
+            if !(keys_ok && super::stamp_index::epoch() == since) {
+                invalidate_scan_keys();
             }
-            invalidate_scan_keys();
             (dev, len)
         }
     };

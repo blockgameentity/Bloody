@@ -308,3 +308,36 @@ fn a_filled_table_inside_the_heap_needs_no_question_where_its_memory_ends() {
     assert_eq!(filled_slots(lo + 0x100), None, "switched off");
     TEST_READABLE.with(|t| t.set(None));
 }
+
+#[test]
+fn record_at_matches_fill_gen_and_count_and_rejects_stale_or_unaligned() {
+    let _serial = crate::test_serial::lock();
+    clear();
+    let table = 0x7d_0000_2000u64;
+    assert_eq!(record_at(table), None);
+    assert_eq!(record_at(table + 8), None);
+    assert_eq!(record_at(1u64 << 40), None);
+
+    note_count(table, 17);
+    let rec = record_at(table).expect("fresh record_at");
+    assert_eq!(Some(rec.0), fill_gen_at(table));
+    assert_eq!(Some(rec.1), count_at(table));
+    assert_eq!(record_at(table + 8), None);
+    assert_eq!(record_at(1u64 << 40), None);
+
+    // Republishing advances fill_gen and updates count atomically.
+    note_count(table, 9);
+    let rec2 = record_at(table).expect("updated record_at");
+    assert_ne!(rec2.0, rec.0);
+    assert_eq!(rec2.1, 9);
+    assert_eq!(Some(rec2.0), fill_gen_at(table));
+    assert_eq!(Some(rec2.1), count_at(table));
+
+    // Expire past FRESH.
+    for _ in 0..=FRESH {
+        crate::frame::test_advance();
+    }
+    assert_eq!(record_at(table), None);
+    assert_eq!(fill_gen_at(table), None);
+    assert_eq!(count_at(table), None);
+}
