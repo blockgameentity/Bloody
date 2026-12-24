@@ -327,6 +327,9 @@ pub(super) fn uploaded_with_phys(
     if desc.gpu_writable() {
         return;
     }
+    if is_placed {
+        super::readonly_cap::note_reopened(key, crate::frame::current());
+    }
     super::mapped::keep_shadow(key, start, len);
     let end = start.saturating_add(len);
     let hash = super::content_hash::of(start, end);
@@ -522,14 +525,17 @@ pub(super) fn sample_made_window(cursor: usize, limit: usize) -> (usize, Vec<(us
 
 /// Returns all placed read-only keys tracked in `BY_KEY`.
 pub(super) fn placed_readonly_keys() -> Vec<usize> {
-    let mut out = Vec::new();
+    let est: usize = BY_KEY
+        .iter()
+        .map(|s| s.count.load(Ordering::Acquire))
+        .sum();
+    let mut out = Vec::with_capacity(est);
     for shard in &BY_KEY {
         if shard.count.load(Ordering::Acquire) == 0 {
             continue;
         }
         let guard = shard.map.read();
         if let Some(map) = guard.as_ref() {
-            out.reserve(map.len());
             for (&key, rec) in map {
                 if rec.is_placed && !rec.writable {
                     out.push(key);

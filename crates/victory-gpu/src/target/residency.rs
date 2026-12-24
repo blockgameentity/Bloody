@@ -348,26 +348,32 @@ pub(crate) fn evict_lru_if_over_budget(current_frame: u64) -> (u64, u64) {
         .into_iter()
         .filter(|&key| !DESCRIPTIONS.get(key).is_some_and(|desc| desc.gpu_writable()))
         .collect();
+    let feedback_active = super::feedback::active();
     let candidates: Vec<(u64, u64, usize)> = candidate_keys
         .into_iter()
         .filter_map(|key| {
+            let info = TARGETS.with_ref(key, |t| {
+                let is_general = t.image.is_general();
+                let usage_flags = t.image.description().usage.as_raw();
+                if is_general || (usage_flags & super::readonly_cap::DEPTH_USAGE_BIT) != 0 {
+                    return None;
+                }
+                let raw_last = t.last_used_frame.load(Ordering::Relaxed);
+                let last_used = if feedback_active {
+                    super::feedback::effective_last_used(raw_last, &t.bound_slots)
+                } else {
+                    raw_last
+                };
+                if last_used > min_frame {
+                    return None;
+                }
+                Some((last_used, t.vram_bytes.max(4096), is_general, usage_flags))
+            })??;
+            let (last_used, vram_bytes, is_general, usage_flags) = info;
             // Release after migrate: a texture whose source pages are released has its only
             // copy of the texels in VRAM (design 4.3): evicting the image would lose them.
             let released = super::made::span_of(key)
                 .is_some_and(|(s, e)| crate::devmem::released_overlaps(s, e));
-            let info = TARGETS.with_ref(key, |t| {
-                let last_used = super::feedback::effective_last_used(
-                    t.last_used_frame.load(Ordering::Relaxed),
-                    &t.bound_slots,
-                );
-                (
-                    last_used,
-                    t.vram_bytes.max(4096),
-                    t.image.is_general(),
-                    t.image.description().usage.as_raw(),
-                )
-            })?;
-            let (last_used, vram_bytes, is_general, usage_flags) = info;
             super::readonly_cap::is_evictable_readonly(
                 true,
                 false,

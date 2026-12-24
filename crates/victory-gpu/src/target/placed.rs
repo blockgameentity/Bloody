@@ -74,6 +74,7 @@ fn insert_aliased_target(
     }
     let img_desc = tracked.image.description();
     let view = ImageView::with_range(device, &tracked.image, tracked.image.whole(), img_desc.format).ok()?;
+    let created_view_raw = view.raw();
     let (depth_view, stencil_view) = plane_views(device, &tracked.image);
     let vram_bytes = tracked.vram_bytes;
     let candidate = Target {
@@ -100,6 +101,13 @@ fn insert_aliased_target(
         drop(loser);
     } else {
         DESCRIPTIONS.insert(key, *desc);
+        if first.saturating_sub(mip_shift) == 0
+            && plane == Plane::Default
+            && view_dxgi == 0
+            && !shape.own_view()
+        {
+            return Some(created_view_raw);
+        }
     }
     let probed = TARGETS.with_ref(key, |target| {
         target.touch_frame(frame);
