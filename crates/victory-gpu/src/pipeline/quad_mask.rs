@@ -20,24 +20,34 @@
 //! graphics-library part keys and the async slots need no new field. Twins are
 //! not entered in the persistent warm book (a name nothing else can find).
 //!
-//! `VICTORY_QUAD_MASK=1` turns it on (default off); it is a translation-time
-//! key, so a warm made without it does not contain the variants (they compile
-//! on first use at `DEFERRED_TIER` priority so primary pipelines are never
-//! starved). `VICTORY_QUAD_MASK_MAX_TWINS` caps distinct admitted twins
-//! (default `96`, `0` = unlimited); over-cap binds keep the plain pipeline and
-//! increment `quad_mask.capped`.
+//! On by default (`VICTORY_QUAD_MASK=0` off). Variants are not warmed: they
+//! compile on first use at `DEFERRED_TIER` priority so primary pipelines are
+//! never starved. `VICTORY_QUAD_MASK_MAX_TWINS` caps distinct admitted pixel
+//! twins (default [`DEFAULT_MAX_TWINS`], `0` = unlimited); over-cap binds keep
+//! the plain pipeline and increment `quad_mask.capped`, and
+//! `quad_mask.twins_wanted` says what the cap would have had to be.
+//!
+//! The discard-only stage of a depth-only bind is outside the cap (at most 16
+//! exist): a fading object's depth prepass drawn whole lays depth at the
+//! left-out pixels, which the complementary LOD then fails against (holes).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::Shader;
 use super::draw_state::State;
 
 /// Default cap on distinct admitted masked twin variants (`0` = unlimited).
-pub(crate) const DEFAULT_MAX_TWINS: usize = 96;
+///
+/// 96 was full within a second of the first masked draw (w248: 41,581 binds
+/// capped against 25,397 masked), so every later cross-fade drew both LODs
+/// whole. A twin costs about 2.5 MiB of driver memory (w248's footprint model:
+/// 1.4 MiB a library part, 1.1 MiB a link), so 384 is at most ~0.7 GiB more.
+/// Not measured: `quad_mask.twins_wanted` of the next load.
+pub(crate) const DEFAULT_MAX_TWINS: usize = 384;
 
 /// Binds that took a masked twin.
 static MASKED_BINDS: AtomicU64 = AtomicU64::new(0);
@@ -46,12 +56,14 @@ static MASKS_SEEN: AtomicU64 = AtomicU64::new(0);
 /// Twin pixel modules rewritten / refused / left plain.
 static REWRITTEN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
-/// Masked binds of a pipeline with no pixel stage (drawn whole).
-static NO_PIXEL_STAGE: AtomicU64 = AtomicU64::new(0);
+/// Masked depth-only binds given the discard-only stage.
+static DEPTH_ONLY: AtomicU64 = AtomicU64::new(0);
 /// Masked binds that stayed on the plain pipeline because the twin budget was full.
 static CAPPED: AtomicU64 = AtomicU64::new(0);
 /// Distinct twin variants admitted so far.
 static TWINS_ACTIVE: AtomicU64 = AtomicU64::new(0);
+/// Distinct twin variants asked for, admitted or not.
+static TWINS_WANTED: AtomicU64 = AtomicU64::new(0);
 
 fn count(counter: &AtomicU64) -> u64 {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -65,9 +77,10 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("masks_seen", &MASKS_SEEN),
         ("rewritten", &REWRITTEN),
         ("refused", &REFUSED),
-        ("no_pixel_stage", &NO_PIXEL_STAGE),
+        ("depth_only", &DEPTH_ONLY),
         ("capped", &CAPPED),
         ("twins", &TWINS_ACTIVE),
+        ("twins_wanted", &TWINS_WANTED),
     ] {
         out.push((format!("quad_mask.{name}"), counter.load(Ordering::Relaxed)));
     }
@@ -121,26 +134,26 @@ struct TwinBudget {
     /// Kept-pixel bitmask (`1 << (pixels & 0xf)`) of admitted twins per source hash.
     admitted: FxHashMap<String, u16>,
     count: usize,
+    /// Twins the cap turned away, for the demand the run had.
+    refused: FxHashSet<(String, u8)>,
 }
 
 impl TwinBudget {
+    /// Distinct twins asked for so far.
+    fn wanted(&self) -> usize {
+        self.count + self.refused.len()
+    }
+
     fn try_admit(&mut self, plain_hash: &str, pixels: u8, limit: usize) -> bool {
         let bit = 1u16 << (pixels & 0xf);
-        if let Some(bits) = self.admitted.get_mut(plain_hash) {
-            if *bits & bit != 0 {
-                return true;
-            }
-            if limit != 0 && self.count >= limit {
-                return false;
-            }
-            *bits |= bit;
-            self.count += 1;
+        if self.admitted.get(plain_hash).is_some_and(|bits| bits & bit != 0) {
             return true;
         }
         if limit != 0 && self.count >= limit {
+            self.refused.insert((plain_hash.to_owned(), pixels & 0xf));
             return false;
         }
-        self.admitted.insert(plain_hash.to_owned(), bit);
+        *self.admitted.entry(plain_hash.to_owned()).or_default() |= bit;
         self.count += 1;
         true
     }
@@ -151,6 +164,7 @@ fn try_admit_global(plain_hash: &str, pixels: u8, limit: usize) -> bool {
     let mut guard = BUDGET.lock();
     let budget = guard.get_or_insert_with(TwinBudget::default);
     let ok = budget.try_admit(plain_hash, pixels, limit);
+    TWINS_WANTED.store(budget.wanted() as u64, Ordering::Relaxed);
     if ok {
         TWINS_ACTIVE.store(budget.count as u64, Ordering::Relaxed);
     } else {
@@ -310,8 +324,9 @@ pub(crate) fn discard_only_twin(pixels: u8) -> Arc<Shader> {
 /// `shaders` with the pixel stage swapped for its twin under the mask in force,
 /// or a discard-only pixel stage appended for depth-only pipelines. Returns
 /// `None` when the switch is off, the mask keeps all four pixels, or the twin
-/// budget (`VICTORY_QUAD_MASK_MAX_TWINS`) is full for a previously unseen twin
+/// budget (`VICTORY_QUAD_MASK_MAX_TWINS`) is full for a previously unseen pixel twin
 /// (incrementing `quad_mask.capped` so the caller stays on the plain pipeline).
+/// A depth-only bind is never capped (see the module doc).
 pub(crate) fn apply(shaders: &[Arc<Shader>], draw: &State) -> Option<Vec<Arc<Shader>>> {
     apply_inner(shaders, draw, enabled(), max_twins(), try_admit_global)
 }
@@ -336,11 +351,8 @@ fn apply_inner(
         Some(shaders.iter().map(|s| if s.stage == "pixel" { twin_of(s, pixels) } else { Arc::clone(s) }).collect())
     } else {
         let discard = discard_only_twin(pixels);
-        if !admit(discard.source_hash(), pixels, limit) {
-            return None;
-        }
         let _ = count(&MASKED_BINDS);
-        let depth_only = count(&NO_PIXEL_STAGE);
+        let depth_only = count(&DEPTH_ONLY);
         if depth_only <= 8 || depth_only.is_power_of_two() {
             tracing::info!(
                 pixels = format_args!("{pixels:04b}"),
@@ -418,219 +430,5 @@ pub(crate) fn set(this: crate::object::This, mask: u64) -> bool {
 mod tests;
 
 #[cfg(test)]
-mod discard_only_tests {
-    use super::*;
-    use victory_spirv_emit::disasm::disassemble_spv;
-
-    fn validate_vulkan13(spirv: &[u8]) {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-        let Ok(mut child) = Command::new("spirv-val")
-            .args(["--target-env", "vulkan1.3", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        else {
-            panic!("spirv-val not available in PATH");
-        };
-        child.stdin.take().unwrap().write_all(spirv).unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "spirv-val --target-env vulkan1.3 failed:\n{}\n{}",
-            String::from_utf8_lossy(&out.stderr),
-            disassemble_spv(spirv).unwrap_or_default()
-        );
-    }
-
-    #[test]
-    fn discard_only_container_translates_and_validates_with_demote_and_kill() {
-        let t = victory_spirv_emit::translate(discard_only_container()).expect("empty PS container translates");
-        assert_eq!(t.stage, victory_shader::native::HwStage::Ps);
-        assert!(t.vertex_inputs.is_empty());
-        assert!(t.vertex_outputs.is_empty());
-        validate_vulkan13(&t.spirv);
-
-        for demote in [true, false] {
-            for pixels in [0u8, 0b0001, 0b0101, 0b1010, 0b1110] {
-                let m = super::super::quad_mask_spirv::masked(&t.spirv, pixels, demote)
-                    .expect("rewrite ok")
-                    .expect("fragment module rewritten");
-                validate_vulkan13(&m);
-                let text = disassemble_spv(&m).expect("disassembles");
-                assert!(text.contains("BuiltIn FragCoord"), "{text}");
-                assert!(!text.contains("EarlyFragmentTests"), "{text}");
-                assert!(!text.contains("Output"), "discard-only stage has no color outputs: {text}");
-                if demote {
-                    assert!(text.contains("OpDemoteToHelperInvocation"), "{text}");
-                    assert!(!text.contains("OpKill"), "{text}");
-                } else {
-                    assert!(text.contains("OpKill"), "{text}");
-                    assert!(!text.contains("OpDemoteToHelperInvocation"), "{text}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn discard_only_twin_is_shared_and_distinct_per_mask() {
-        let a = discard_only_twin(0b0101);
-        let b = discard_only_twin(0b0101);
-        let c = discard_only_twin(0b1010);
-        assert!(Arc::ptr_eq(&a, &b));
-        assert_ne!(a.hash(), c.hash());
-        assert_eq!(a.stage, "pixel");
-        assert_eq!(a.quad_pixels(), Some(0b0101));
-        assert_eq!(a.source_hash(), c.source_hash());
-        assert!(any_twin(&[a]));
-    }
-
-    #[test]
-    fn apply_attaches_discard_only_stage_for_depth_only_binds() {
-        let vs = crate::pipeline::test_shader_with_hash("vertex", "1122334455667788");
-        let ms = crate::pipeline::test_shader_with_hash("mesh", "8877665544332211");
-        let mut draw = State::default();
-        draw.quad_bits = Some(0b0101);
-        if enabled() {
-            let v = apply(&[vs.clone()], &draw).expect("depth-only VS gets discard-only PS");
-            assert_eq!(v.len(), 2);
-            assert!(Arc::ptr_eq(&v[0], &vs));
-            assert_eq!(v[1].stage, "pixel");
-            assert_eq!(v[1].quad_pixels(), Some(0b0101));
-
-            let m = apply(&[ms.clone()], &draw).expect("depth-only MS gets discard-only PS");
-            assert_eq!(m.len(), 2);
-            assert!(Arc::ptr_eq(&m[0], &ms));
-            assert_eq!(m[1].stage, "pixel");
-            assert_eq!(m[1].quad_pixels(), Some(0b0101));
-        } else {
-            assert!(apply(&[vs], &draw).is_none());
-        }
-    }
-
-    #[test]
-    fn discard_only_container_matches_its_source_hash() {
-        let twin = discard_only_twin(0b0011);
-        let expected = victory_core::hash::hash(discard_only_container()).to_hex()[..16].to_owned();
-        assert_eq!(twin.source_hash(), expected);
-        assert_eq!(twin.container(), discard_only_container());
-    }
-}
-
-#[cfg(test)]
-mod budget_tests {
-    use super::*;
-
-    #[test]
-    fn max_twins_env_parsing_supports_default_override_and_unlimited() {
-        assert_eq!(parse_max_twins(None), DEFAULT_MAX_TWINS);
-        assert_eq!(parse_max_twins(Some("")), DEFAULT_MAX_TWINS);
-        assert_eq!(parse_max_twins(Some("bogus")), DEFAULT_MAX_TWINS);
-        assert_eq!(parse_max_twins(Some("0")), 0);
-        assert_eq!(parse_max_twins(Some(" 64 ")), 64);
-    }
-
-    #[test]
-    fn budget_caps_new_twins_but_keeps_admitted_ones_alive() {
-        let mut budget = TwinBudget::default();
-        assert!(budget.try_admit("aaaa000000000001", 0b0001, 2));
-        assert!(budget.try_admit("aaaa000000000001", 0b0010, 2));
-        assert_eq!(budget.count, 2);
-
-        // Already-admitted twins remain usable even when the budget is full.
-        assert!(budget.try_admit("aaaa000000000001", 0b0001, 2));
-        assert!(budget.try_admit("aaaa000000000001", 0b0010, 2));
-        assert_eq!(budget.count, 2);
-
-        // New mask for the same shader or a new shader is rejected once full.
-        assert!(!budget.try_admit("aaaa000000000001", 0b0100, 2));
-        assert!(!budget.try_admit("bbbb000000000002", 0b0001, 2));
-        assert_eq!(budget.count, 2);
-
-        // Limit 0 means unlimited.
-        assert!(budget.try_admit("bbbb000000000002", 0b0001, 0));
-        assert!(budget.try_admit("cccc000000000003", 0b1110, 0));
-        assert_eq!(budget.count, 4);
-    }
-
-    #[test]
-    fn apply_over_cap_returns_none_and_increments_capped_counter() {
-        let _serial = crate::test_serial::lock();
-        let vs = crate::pipeline::test_shader_with_hash("vertex", "1111222233334444");
-        let ps1 = crate::pipeline::test_shader_with_hash("pixel", "aaaa111122223333");
-        let ps2 = crate::pipeline::test_shader_with_hash("pixel", "bbbb111122223333");
-        let mut draw = State::default();
-        draw.quad_bits = Some(0b0101);
-
-        let mut budget = TwinBudget::default();
-        let capped_before = capped_count();
-        fn admit_with(budget: &mut TwinBudget, hash: &str, pixels: u8, limit: usize) -> bool {
-            let ok = budget.try_admit(hash, pixels, limit);
-            if !ok {
-                let _ = count(&CAPPED);
-            }
-            ok
-        }
-
-        // First twin admitted under cap 1.
-        let first = apply_inner(&[vs.clone(), ps1.clone()], &draw, true, 1, |h, p, l| admit_with(&mut budget, h, p, l));
-        assert!(first.is_some());
-        assert!(any_twin(first.as_deref().unwrap()));
-        assert_eq!(capped_count(), capped_before);
-
-        // Re-binding the already-admitted twin still succeeds at cap 1.
-        let repeat = apply_inner(&[vs.clone(), ps1], &draw, true, 1, |h, p, l| admit_with(&mut budget, h, p, l));
-        assert!(repeat.is_some());
-        assert_eq!(capped_count(), capped_before);
-
-        // Second distinct twin exceeds cap 1 -> returns None (plain fallback) and counts capped.
-        let over = apply_inner(&[vs.clone(), ps2], &draw, true, 1, |h, p, l| admit_with(&mut budget, h, p, l));
-        assert!(over.is_none());
-        assert_eq!(capped_count(), capped_before + 1);
-
-        // Depth-only discard twin also respects the same budget.
-        let depth_over = apply_inner(&[vs], &draw, true, 1, |h, p, l| admit_with(&mut budget, h, p, l));
-        assert!(depth_over.is_none());
-        assert_eq!(capped_count(), capped_before + 2);
-    }
-
-    #[test]
-    fn twin_priority_sorts_strictly_after_all_primary_graphics_classes() {
-        use crate::pipeline::async_make::{GraphicsClass, graphics_priority};
-        use crate::pipeline::async_queue::DEFERRED_TIER;
-
-        let tiny_twin = twin_priority(16);
-        let huge_twin = twin_priority(10 * 1024 * 1024);
-        assert_eq!(tiny_twin >> 24, DEFERRED_TIER);
-        assert_eq!(huge_twin >> 24, DEFERRED_TIER);
-
-        for primary in [
-            graphics_priority(GraphicsClass::Lighting(0), 2 * 1024 * 1024),
-            graphics_priority(GraphicsClass::Lighting(2), 2 * 1024 * 1024),
-            graphics_priority(GraphicsClass::GBuffer, 2 * 1024 * 1024),
-            graphics_priority(GraphicsClass::Secondary, 2 * 1024 * 1024),
-        ] {
-            assert!(
-                (primary >> 24) < (tiny_twin >> 24),
-                "primary tier {} must beat twin tier {}",
-                primary >> 24,
-                tiny_twin >> 24
-            );
-        }
-    }
-
-    #[test]
-    fn enabled_defaults_on_and_disables_with_zero_off_or_false() {
-        assert!(enabled_from(None));
-        assert!(enabled_from(Some("")));
-        assert!(enabled_from(Some("1")));
-        assert!(enabled_from(Some("true")));
-        assert!(!enabled_from(Some("0")));
-        assert!(!enabled_from(Some(" 0 ")));
-        assert!(!enabled_from(Some("off")));
-        assert!(!enabled_from(Some("OFF")));
-        assert!(!enabled_from(Some("false")));
-        assert!(!enabled_from(Some(" False ")));
-    }
-}
+#[path = "quad_mask_budget_tests.rs"]
+mod budget_tests;
