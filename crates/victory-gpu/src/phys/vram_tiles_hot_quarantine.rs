@@ -215,7 +215,7 @@ pub(super) fn plan(book: &mut BTreeMap<u64, Episode>, windows: &[u64], now: u64,
         book.clear();
     }
     for &w in windows {
-        let e = backoff::next(book.get(&w).copied(), now, first, max);
+        let e = backoff::next_on(false, book.get(&w).copied(), now, first, max); // windows keep the 64-frame grid
         book.insert(w, e);
         ends.entry(e.until).or_default().push(w);
     }

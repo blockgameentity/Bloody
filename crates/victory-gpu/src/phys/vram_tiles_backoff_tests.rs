@@ -17,13 +17,14 @@ fn free_at(reg: &TileRegistry<u32>) -> Option<u64> {
 #[test]
 fn a_first_hold_is_short_and_only_a_relapse_doubles_it() {
     let first = next(None, 1000, 60, 19_200);
-    assert_eq!(first, Episode { last: 1000, until: 1088, repeats: 0 }, "1060 up to the grid");
+    assert_eq!(first, Episode { last: 1000, until: 1072, repeats: 0 }, "1060 up to the fine grid");
+    assert_eq!(next_on(false, None, 1000, 60, 19_200).until, 1088, "VICTORY_COOLING_FINE_GRID=0: the 64-frame grid");
     assert_eq!(next(Some(first), 1050, 60, 19_200), first, "inside the hold: the same episode");
     let mut e = first;
     let mut holds = Vec::new();
     for _ in 0..12 {
         e = next(Some(e), e.until + 5, 60, 19_200);
-        assert_eq!(e.until % GRID_FRAMES, 0);
+        assert_eq!(e.until % if e.until - e.last < FINE_BELOW { FINE_GRID_FRAMES } else { GRID_FRAMES }, 0);
         holds.push(e.until - e.last);
     }
     assert!(holds.windows(2).all(|w| w[0] <= w[1] + GRID_FRAMES), "{holds:?}");
@@ -162,4 +163,49 @@ fn a_page_written_once_is_back_five_times_sooner_and_a_hot_one_costs_one_demotio
     let (hot_old, hot_new) = (life_of_a_page(old, u64::MAX, 5000), life_of_a_page(new, u64::MAX, 5000));
     assert!(hot_old.2 && hot_new.2);
     assert_eq!(hot_new.1, hot_old.1 + 1, "{hot_old:?} {hot_new:?}");
+}
+
+/// A view that is mixed again `after` frames after each hold ends, for `frames` frames: `(frames held, holds)`. `after == None`: it is
+/// mixed once and never again. Every hold is one demotion and one promotion, so `holds` is the churn.
+fn life_of_a_view(fine: bool, start: u64, after: Option<u64>, frames: u64) -> (u64, u32) {
+    let (mut now, mut last, mut held, mut holds) = (start, None, 0, 0);
+    while now < start + frames {
+        let e = next_on(fine, last, now, 60, 19_200);
+        held += e.until.min(start + frames) - now;
+        holds += 1;
+        last = Some(e);
+        let Some(after) = after else { break };
+        now = e.until + after;
+    }
+    (held, holds)
+}
+
+#[test]
+fn a_view_mixed_once_is_back_sooner_on_the_fine_grid() {
+    let (mut coarse, mut fine, mut worst) = (0, 0, (0, 0));
+    for start in 1000..1064 {
+        let (c, f) = (life_of_a_view(false, start, None, 10_000).0, life_of_a_view(true, start, None, 10_000).0);
+        assert!(f <= c && f >= 60, "start {start}: {f} {c}");
+        (coarse, fine) = (coarse + c, fine + f);
+        worst = (worst.0.max(c), worst.1.max(f));
+    }
+    assert_eq!(worst, (123, 75));
+    assert!(fine * 4 < coarse * 3, "{fine} {coarse}");
+}
+
+#[test]
+fn a_thrashing_view_is_held_no_more_often_on_the_fine_grid() {
+    // Mixed again at once, a few frames after, and just inside the relapse window.
+    for after in [1, 15, RELAPSE - 1] {
+        for start in [1000, 1001, 1031, 1063] {
+            for frames in [1_000, 10_000, 100_000] {
+                let (coarse, fine) = (life_of_a_view(false, start, Some(after), frames), life_of_a_view(true, start, Some(after), frames));
+                assert!(fine.1 <= coarse.1 + 1, "after {after} start {start} frames {frames}: {fine:?} {coarse:?}");
+            }
+        }
+    }
+    // What counts as health has its floor at RELAPSE, whatever grid the hold ended on.
+    let first = next_on(true, None, 1000, 60, 19_200);
+    assert_eq!(next_on(true, Some(first), first.until + RELAPSE - 1, 60, 19_200).repeats, 1);
+    assert_eq!(next_on(true, Some(first), first.until + RELAPSE, 60, 19_200).repeats, 0);
 }

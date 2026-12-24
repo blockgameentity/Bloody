@@ -11,7 +11,8 @@
 //!   demotions counted as the CPU's.
 //!
 //! **The rules now.** A first hold is short, only a *relapse* makes the next one longer, and health is what ends a history:
-//! * a view ([`next`]): 60 frames, doubled each time it is mixed again soon after its hold ended; kept when it was whole for at least as
+//! * a view ([`next`]): 60 frames (rounded up to a 16-frame grid,
+//!   `VICTORY_COOLING_FINE_GRID`), doubled each time it is mixed again soon after its hold ended; kept when it was whole for at least as
 //!   long as it had been held (and [`RELAPSE`] frames); forgotten after four times that. A fallback inside a running hold is the same
 //!   episode and changes nothing;
 //! * a view that is mixed only because a page of it cools **for somebody else** (`cause::Cause::Collateral`) waits for that page and no
@@ -38,6 +39,12 @@ use victory_devmem::vram_tiles::{Backoff, PageKey, TileEntry, TileRegistry};
 
 /// Hold ends are rounded up to this grid, so that holds expire together.
 pub(super) const GRID_FRAMES: u64 = 64;
+/// The grid of a hold shorter than [`FINE_BELOW`] (`VICTORY_COOLING_FINE_GRID`, default on, `=0` = all holds on [`GRID_FRAMES`]). On the
+/// 64-frame grid a first view hold of 60 frames lasted 60..124; on this one 60..76. Only [`next`]'s holds (views; hot-first windows stay coarse): the
+/// CPU-touch cooldowns, probations and bans have no grid and do not change. How often a view relapses decides how often it is held,
+/// not the grid. The release is seen at the tick (once a second), so above ~60 fps the two grids are alike.
+const FINE_GRID_FRAMES: u64 = 16;
+const FINE_BELOW: u64 = 256;
 /// A view (or window) that needed its next hold sooner than this after the last one ended has relapsed.
 pub(super) const RELAPSE: u64 = 300;
 /// The most a hold doubles; the caller's `max` caps it first with the shipped numbers.
@@ -58,12 +65,17 @@ pub(super) static VIEW_RESETS: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn enabled() -> bool {
     static ON: AtomicU8 = AtomicU8::new(0);
-    match ON.load(Relaxed) {
+    switch(&ON, "VICTORY_COOLING_BACKOFF")
+}
+
+/// A default-on switch, read once.
+fn switch(cell: &AtomicU8, var: &str) -> bool {
+    match cell.load(Relaxed) {
         2 => true,
         1 => false,
         _ => {
-            let on = std::env::var("VICTORY_COOLING_BACKOFF").map_or(true, |v| v.trim() != "0");
-            ON.store(if on { 2 } else { 1 }, Relaxed);
+            let on = std::env::var(var).map_or(true, |v| v.trim() != "0");
+            cell.store(if on { 2 } else { 1 }, Relaxed);
             on
         }
     }
@@ -99,6 +111,16 @@ pub(super) struct Episode {
 
 /// The hold for something that must be held at `now` and was last held in `prev`.
 pub(super) fn next(prev: Option<Episode>, now: u64, base: u64, max: u64) -> Episode {
+    next_on(fine_grid(), prev, now, base, max)
+}
+
+/// `VICTORY_COOLING_FINE_GRID` (default on, `=0` = off).
+fn fine_grid() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    switch(&ON, "VICTORY_COOLING_FINE_GRID")
+}
+
+pub(super) fn next_on(fine: bool, prev: Option<Episode>, now: u64, base: u64, max: u64) -> Episode {
     let repeats = match prev {
         None => 0,
         Some(p) if now < p.until => return p,
@@ -115,7 +137,8 @@ pub(super) fn next(prev: Option<Episode>, now: u64, base: u64, max: u64) -> Epis
         }
     };
     let hold = base.saturating_mul(1 << repeats.min(MAX_SHIFT)).min(max.max(base));
-    let until = now.saturating_add(hold).checked_next_multiple_of(GRID_FRAMES).unwrap_or(u64::MAX);
+    let grid = if fine && hold < FINE_BELOW { FINE_GRID_FRAMES } else { GRID_FRAMES };
+    let until = now.saturating_add(hold).checked_next_multiple_of(grid).unwrap_or(u64::MAX);
     Episode { last: now, until, repeats }
 }
 
@@ -164,6 +187,7 @@ pub(super) fn importer<T>(reg: &mut TileRegistry<T>, key: PageKey, born: u64, no
 pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     for (name, v) in [
         ("on", u64::from(enabled())),
+        ("fine_grid", u64::from(fine_grid())),
         ("probations", PROBATIONS.load(Relaxed)),
         ("probation_seconds", PROBATION_SECONDS.load(Relaxed)),
         ("probation_bans", PROBATION_BANS.load(Relaxed)),
