@@ -502,6 +502,8 @@ impl PushParams {
 }
 
 #[cfg(test)]
+mod device_tests;
+#[cfg(test)]
 mod tests;
 
 /// The imports a detile reads, kept until its submission completes. When the last of them is dropped by the detile
