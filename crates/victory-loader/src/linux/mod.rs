@@ -68,6 +68,25 @@ pub fn write_u64_fault_safe(address: u64, value: u64) -> bool {
     asm::write64(address, value)
 }
 
+/// Copies `len` bytes at `src` to `dst`, false where a load would fault (unmapped, `PROT_NONE`,
+/// unmapped while copying); `dst` then holds a prefix at most. The probe of
+/// [`read_u64_fault_safe`]: needs the signal handler, takes no lock for present pages.
+///
+/// # Safety
+/// `dst` is writable for `len` bytes and no one else's.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn copy_fault_safe(dst: *mut u8, src: u64, len: usize) -> bool {
+    if !(0x10000..0x0000_8000_0000_0000).contains(&src) {
+        return false;
+    }
+    // SAFETY: forwarded from the caller.
+    unsafe { asm::copy(dst, src, len) }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[path = "copy_tests.rs"]
+mod fault_safe_copy_tests;
+
 #[cfg(all(test, target_arch = "x86_64"))]
 mod fault_safe_store_tests {
     use super::{read_u64_fault_safe, write_u64_fault_safe};

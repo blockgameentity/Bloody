@@ -10,6 +10,7 @@
 mod pending;
 mod shader;
 mod source;
+pub(crate) mod staged;
 
 use source::{GpuSource, resolve_gpu_source};
 #[cfg(test)]
@@ -285,7 +286,7 @@ pub(super) fn try_detile_layout(
     };
     let resolving = GPU_SOURCE.time();
     let resolved = crate::phys::vram_tiles::without_promotion(|| {
-        resolve_gpu_source(addr, reads, expected_elem)
+        resolve_gpu_source(addr, reads, expected_elem, |a, l| staged::source(device, a, l))
     });
     drop(resolving);
     let Some(source) = resolved else {
@@ -330,6 +331,7 @@ pub(super) fn try_detile_layout(
     let (src_bda, scattered, first_offset) = match &source {
         GpuSource::Contiguous { bda, .. } => (*bda, false, 0u32),
         GpuSource::Scattered { first_offset, .. } => (0u64, true, *first_offset),
+        GpuSource::Staged { bda, .. } => (*bda, false, 0u32),
     };
 
     let mut dispatches = smallvec::SmallVec::<[victory_vulkan::detile::DetileDispatch; 16]>::with_capacity(count);
@@ -366,6 +368,7 @@ pub(super) fn try_detile_layout(
     }
     let (page_bdas_guard, keep_alive): (Option<PageBdaScratch>, Option<Box<dyn Send>>) = match source {
         GpuSource::Contiguous { pin, .. } => (None, pin.map(keep_pin_one)),
+        GpuSource::Staged { keep, .. } => (None, Some(keep)),
         GpuSource::Scattered {
             page_bdas, pins, ..
         } => {

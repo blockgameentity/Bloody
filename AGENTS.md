@@ -333,6 +333,20 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   ~2.4 of it with the GPU idle. What may be freed is decided as before. Read `phys.retire_free_{handed,inline,us,max_us}` (`inline` > 0 = the
   4096-entry queue was full). `perf queue    before the turn` (new) splits the time before the lane turn into the call's own work, queued and
   prologue. `docs/status/submission-2026-12-22.md`.
+- **Detile sources in private memory are copied, not imported (2026-12-24, CPU-proved only; runtime switch, no warm).**
+  `VICTORY_DETILE_STAGE` (default on, `=0` old; `gpu_detile/staged.rs`): a source no import or mirror covers, with no physical
+  page, tile or shadow, is copied by the loader's fault-safe `rep movsb` into a pooled host block (`_MAX_KIB` 4096 per texture,
+  `_MIB` 64 in all) instead of importing a window (up to 64 MiB) of its mapping (w252: 1,127 such imports on `tex-make-0/1`, p50
+  2.1 ms, mean 4.6; their prefault held `mmap_lock` while title threads waited). **Bench** (`bench_copy_against_import`, ignored;
+  us per source, pin / copy): written memory 64 KiB 2 / 3.5, 1 MiB 14 / 58, 4 MiB 48 / 250, so a bare pin is cheaper per source
+  and does not disturb a competing `mmap`; fresh memory 4 MiB 500 / 146, mapper p99 0.7 ms / 8 us. The driver's own import cost is
+  not in the bench. An import served later textures for free; a copy is made every time, at record time, so a title write between
+  record and GPU execution is missed (as by the CPU detile). Check the next load: `detile_stage.{copies,bytes,refused_cap,
+  refused_big,refused_fault}`, `dur.gpu_detile_source_{stage,import}`, `t.import.tex-make-*`.
+- **The mapping count grows with VRAM tiles (read from w252, not fixed).** `smaps.t20/40/60/90`: 25.2k / 29.3k / 33.4k / 47.9k
+  mappings against 6.9k / 11.2k / 17.8k / 26.2k live tiles (+1.18 per tile overall, 0.6-1.7 per interval); anonymous VMAs grow
+  by 1.5k only. `profile-maps.txt` (partial read) shows 3.7k `r--s` memfd VMAs, each splitting an `rw-s` view: the read-only
+  `mprotect` of a tile. Imports make no VMA. A fix would be write protection that does not split (userfaultfd-wp): not tried.
 - **Async compute** (`VICTORY_ASYNC_COMPUTE=1`, off; CPU-proved only, 2026-12-12): title queue `Signal`/`Wait` go
   through `record::xqueue` (per-lane timeline points; a `Wait` before its `Signal` holds that queue's later calls in a
   backlog, issued by `xqueue-release`; fences told when the GPU passes the signal's point while the compute lane runs).

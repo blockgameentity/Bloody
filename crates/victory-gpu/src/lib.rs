@@ -49,6 +49,7 @@ mod host_read;
 #[cfg(test)]
 mod host_read_bench;
 pub use host_read::set_fault_safe_read64;
+pub use target::gpu_detile::staged::{FaultSafeCopy, set_fault_safe_copy};
 mod host_write;
 mod import_phases;
 pub use host_write::set_fault_safe_write64;

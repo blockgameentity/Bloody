@@ -257,6 +257,8 @@ pub(super) fn register() {
         victory_gpu::set_fault_safe_read64(victory_loader::linux::read_u64_fault_safe);
         #[cfg(target_arch = "x86_64")]
         victory_gpu::set_fault_safe_write64(victory_loader::linux::write_u64_fault_safe);
+        #[cfg(target_arch = "x86_64")]
+        victory_gpu::set_fault_safe_copy(victory_loader::linux::copy_fault_safe);
     });
 }
 
