@@ -164,9 +164,19 @@ pub(crate) fn enabled() -> bool {
 }
 
 fn shaders() -> victory_vulkan::detile::DetileShaders<'static> {
+    const WIDTHS: [u32; 5] = [1, 2, 4, 8, 16];
     static ALL: OnceLock<[Vec<u8>; 5]> = OnceLock::new();
-    let s = ALL.get_or_init(|| [1, 2, 4, 8, 16].map(shader::detile_spirv_bytes));
-    victory_vulkan::detile::DetileShaders { b1: &s[0], b2: &s[1], b4: &s[2], b8: &s[3], b16: &s[4] }
+    static TO_BUFFER: OnceLock<[Vec<u8>; 5]> = OnceLock::new();
+    let s = ALL.get_or_init(|| WIDTHS.map(shader::detile_spirv_bytes));
+    let t = TO_BUFFER.get_or_init(|| WIDTHS.map(shader::detile_to_buffer_spirv_bytes));
+    victory_vulkan::detile::DetileShaders {
+        b1: &s[0],
+        b2: &s[1],
+        b4: &s[2],
+        b8: &s[3],
+        b16: &s[4],
+        to_buffer: [&t[0], &t[1], &t[2], &t[3], &t[4]],
+    }
 }
 
 /// `resolve_gpu_source` of every texture (`dur.gpu_detile_source.*`): tile pin/demote, the device

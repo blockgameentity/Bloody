@@ -6,6 +6,8 @@ use std::ffi::CStr;
 
 use ash::vk;
 
+use super::BufferPipes;
+use super::record::BUF_PUSH_BYTES;
 use crate::device::Device;
 
 /// A persistently mapped host-visible BDA buffer owned by `DetileRunner`.
@@ -100,4 +102,36 @@ pub(super) fn alloc_bda_buffer(
         ptr,
         bda,
     })
+}
+
+/// The buffer path's pipelines (`shaders` by element width 1, 2, 4, 8, 16):
+/// push constants only.
+pub(super) fn make_buffer_pipelines(
+    dev: &ash::Device,
+    shaders: [&[u8]; 5],
+) -> Result<BufferPipes, String> {
+    let range = [vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        .size(BUF_PUSH_BYTES as u32)];
+    let info = vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range);
+    // SAFETY: valid create info on a live device.
+    let layout = unsafe { dev.create_pipeline_layout(&info, None) }
+        .map_err(|e| format!("vkCreatePipelineLayout (detile buffer): {e}"))?;
+    let mut pipes = [vk::Pipeline::null(); 5];
+    for (slot, spirv) in pipes.iter_mut().zip(shaders) {
+        match make_compute_pipeline(dev, layout, spirv) {
+            Ok(p) => *slot = p,
+            Err(e) => {
+                // SAFETY: nothing uses them; destroying a null handle is allowed.
+                unsafe {
+                    for p in pipes {
+                        dev.destroy_pipeline(p, None);
+                    }
+                    dev.destroy_pipeline_layout(layout, None);
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(BufferPipes { layout, pipes })
 }

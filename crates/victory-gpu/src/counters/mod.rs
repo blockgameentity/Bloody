@@ -311,6 +311,14 @@ pub fn fields() -> Vec<(String, u64)> {
     out.push(("detile_batch.batches".into(), batches));
     out.push(("detile_batch.textures".into(), textures));
     out.push(("detile_batch.pool_wait_us".into(), pool_wait_us));
+    // `VICTORY_DETILE_BUFFER`: textures written through the scratch buffer (no storage views).
+    let buffered = victory_vulkan::detile::buffer_stats();
+    out.push(("detile_buffer.textures".into(), buffered.textures));
+    out.push(("detile_buffer.views_avoided".into(), buffered.views_avoided));
+    out.push(("detile_buffer.bytes".into(), buffered.bytes));
+    out.push(("detile_buffer.scratch_bytes".into(), buffered.scratch_bytes));
+    out.push(("detile_buffer.fallback_full".into(), buffered.fallback_full));
+    out.push(("detile_buffer.fallback_too_big".into(), buffered.fallback_too_big));
     IMAGES.fields("image", &mut out);
     PLACED_RING.fields("placed", &mut out);
     SAMPLED_RING.fields("sampled", &mut out);
