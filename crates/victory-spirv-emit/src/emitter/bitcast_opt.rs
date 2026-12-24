@@ -64,7 +64,7 @@ const OP_ULESS_THAN_EQUAL: u32 = Op::ULessThanEqual as u32;
 const OP_SLESS_THAN_EQUAL: u32 = Op::SLessThanEqual as u32;
 const SC_FUNCTION: u32 = StorageClass::Function as u32;
 
-const MAX_ROUNDS: usize = 64;
+const MAX_ROUNDS: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Kind {
@@ -383,9 +383,14 @@ fn as_bitcast(
 fn is_int_sign_neutral_op(op: u32, len: usize) -> bool {
     match op {
         OP_IADD | OP_ISUB | OP_IMUL | OP_BITWISE_AND | OP_BITWISE_OR | OP_BITWISE_XOR => len == 4,
-        OP_NOT => len == 3,
+        OP_NOT | OP_SNEGATE => len == 3,
         _ => false,
     }
+}
+
+fn is_int_shift_op(op: u32, len: usize) -> bool {
+    matches!(op, OP_SHIFT_LEFT_LOGICAL | OP_SHIFT_RIGHT_LOGICAL | OP_SHIFT_RIGHT_ARITHMETIC)
+        && len == 4
 }
 
 fn is_int_eq_op(op: u32, len: usize) -> bool {
@@ -583,6 +588,13 @@ fn opt_fn(body: &mut Vec<FInst>, info: &mut ModInfo, stats: &mut Stats) -> bool 
             continue;
         }
 
+        // Cross-block duplicate scalar OpBitcast hoisting/deduplication.
+        if dedup_bitcasts(body, &mut dead, &ix, info, &mut alias, &mut before, &mut after, stats) {
+            apply_edits(body, &dead, &alias, &before, &after);
+            any_fn = true;
+            continue;
+        }
+
         // B. Type-homogeneous Function OpVariable retyping.
         retype_fn_vars(body, &mut dead, &ix, info, &mut alias, &mut touched, &mut before, &mut after, stats, &mut round_chg);
 
@@ -630,21 +642,106 @@ fn opt_fn(body: &mut Vec<FInst>, info: &mut ModInfo, stats: &mut Stats) -> bool 
     any_fn
 }
 
+#[allow(clippy::too_many_arguments)]
+fn dedup_bitcasts(
+    body: &[FInst],
+    dead: &mut [bool],
+    ix: &FnIndex,
+    info: &mut ModInfo,
+    alias: &mut HashMap<u32, u32>,
+    before: &mut HashMap<usize, Vec<FInst>>,
+    after: &mut HashMap<usize, Vec<FInst>>,
+    stats: &mut Stats,
+) -> bool {
+    let mut groups: HashMap<(u32, u32), Vec<(usize, u32)>> = HashMap::new();
+    for (idx, fi) in body.iter().enumerate() {
+        if dead[idx] || fi.op != OP_BITCAST || fi.ops.len() != 3 {
+            continue;
+        }
+        let (ty, res, src) = (fi.ops[0], fi.ops[1], fi.ops[2]);
+        if info.decorated.contains(&res) || !info.ty_kind.contains_key(&ty) {
+            continue;
+        }
+        groups.entry((src, ty)).or_default().push((idx, res));
+    }
+    let mut dup_groups: Vec<((u32, u32), Vec<(usize, u32)>)> =
+        groups.into_iter().filter(|(_, v)| v.len() >= 2).collect();
+    if dup_groups.is_empty() {
+        return false;
+    }
+    dup_groups.sort_by_key(|(_, v)| v[0].0);
+
+    let entry_pos = ix.blocks.first().and_then(|&(bs, be)| {
+        let mut p = bs + 1;
+        while p < be && (dead[p] || body[p].op == OP_VARIABLE) {
+            p += 1;
+        }
+        (p < be && p < body.len()).then_some(p)
+    });
+
+    let mut any = false;
+    for ((src, ty), list) in dup_groups {
+        if info.consts.contains_key(&src) {
+            continue;
+        }
+        let Some(&di) = ix.def_idx.get(&src) else {
+            continue;
+        };
+        if dead[di] || body[di].op == OP_VARIABLE || body[di].op == OP_BITCAST {
+            continue;
+        }
+        let canon = if let Some(pos) = hoist_cast_after_idx(src, body, dead, ix) {
+            let cid = info.alloc_id();
+            after.entry(pos).or_default().push(FInst { op: OP_BITCAST, ops: vec![ty, cid, src] });
+            cid
+        } else if body[di].op == (Op::FunctionParameter as u32)
+            && let Some(pos) = entry_pos
+        {
+            let cid = info.alloc_id();
+            before.entry(pos).or_default().push(FInst { op: OP_BITCAST, ops: vec![ty, cid, src] });
+            cid
+        } else {
+            continue;
+        };
+        let saved = list.len() - 1;
+        for (idx, res) in list {
+            dead[idx] = true;
+            alias.insert(res, canon);
+        }
+        stats.folded_bc += saved;
+        any = true;
+    }
+    any
+}
+
+struct ConsumerInfo {
+    /// Consumers that are `OpBitcast(target_ty, res)` (eliminated completely).
+    bc_drops: Vec<(usize, u32)>,
+    /// Consumers that are `OpBitcast(other_ty, res)` for a 32-bit scalar `other_ty` (re-sourced in place, net 0),
+    /// or sign-ignoring integer consumers when flipping `i32 <-> u32` (directly accept new signedness, net 0).
+    bc_retarget: HashSet<usize>,
+    /// Count of all remaining non-bitcast uses requiring a `back_id = OpBitcast(old_ty, res)`.
+    n_other: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_consumer_bitcasts(
     res: u32,
+    cur_k: Kind,
     target_k: Kind,
     body: &[FInst],
     dead: &[bool],
     ix: &FnIndex,
     info: &ModInfo,
     touched: &HashSet<u32>,
-) -> (usize, usize, Vec<(usize, u32)>) {
-    collect_consumer_bitcasts_ex(res, target_k, body, dead, ix, info, touched, None)
+) -> ConsumerInfo {
+    collect_consumer_bitcasts_ex(res, cur_k, target_k, body, dead, ix, info, touched, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn collect_consumer_bitcasts_ex(
     res: u32,
+    cur_k: Kind,
     target_k: Kind,
     body: &[FInst],
     dead: &[bool],
@@ -652,14 +749,15 @@ fn collect_consumer_bitcasts_ex(
     info: &ModInfo,
     touched: &HashSet<u32>,
     skip_self_store_var: Option<u32>,
-) -> (usize, usize, Vec<(usize, u32)>) {
-    let mut n_to_t = 0usize;
+) -> ConsumerInfo {
     let mut n_other = 0usize;
     let mut bc_drops = Vec::new();
+    let mut bc_retarget = HashSet::new();
     let Some(use_list) = ix.uses.get(&res) else {
-        return (0, 0, bc_drops);
+        return ConsumerInfo { bc_drops, bc_retarget, n_other: 0 };
     };
     let target_ty = info.kind_ty[target_k.idx()];
+    let int_flip = cur_k.is_int() && target_k.is_int();
     for &ui in use_list {
         if dead[ui] {
             continue;
@@ -675,18 +773,24 @@ fn collect_consumer_bitcasts_ex(
         }
         if u.op == OP_BITCAST
             && u.ops.len() == 3
-            && u.ops[0] == target_ty
             && u.ops[2] == res
             && !info.decorated.contains(&u.ops[1])
             && !touched.contains(&u.ops[1])
         {
-            n_to_t += 1;
-            bc_drops.push((ui, u.ops[1]));
+            if u.ops[0] == target_ty {
+                bc_drops.push((ui, u.ops[1]));
+            } else if info.ty_kind.contains_key(&u.ops[0]) {
+                bc_retarget.insert(ui);
+            } else {
+                n_other += 1;
+            }
+        } else if int_flip && is_int_sign_ignoring_consumer(u.op) {
+            bc_retarget.insert(ui);
         } else if let Some(ids) = inst_uses_sw(u.op, &u.ops) {
             n_other += ids.into_iter().filter(|&x| x == res).count();
         }
     }
-    (n_to_t, n_other, bc_drops)
+    ConsumerInfo { bc_drops, bc_retarget, n_other }
 }
 
 fn phi_block_last_idx(idx: usize, body: &[FInst], dead: &[bool], ix: &FnIndex) -> usize {
@@ -843,12 +947,21 @@ fn retype_fn_vars(
                     if !can_const_cast(cand_k, bits) {
                         gain -= 1;
                     }
-                } else if let Some((_, _, dst_k, src_k)) = as_bitcast(rhs, body, dead, ix, info)
+                } else if let Some((_, src, dst_k, src_k)) = as_bitcast(rhs, body, dead, ix, info)
                     && dst_k == cur_k
-                    && src_k == cand_k
                 {
-                    if ix.use_count.get(&rhs).copied().unwrap_or(0) == cnt {
+                    let sole = ix.use_count.get(&rhs).copied().unwrap_or(0) == cnt;
+                    if src_k == cand_k {
+                        if sole {
+                            gain += 1;
+                        }
+                    } else if let Some(&(_, bits)) = info.consts.get(&src)
+                        && can_const_cast(cand_k, bits)
+                        && sole
+                    {
                         gain += 1;
+                    } else if !sole {
+                        gain -= 1;
                     }
                 } else if cnt > 1 && hoist_cast_after_idx(rhs, body, dead, ix).is_some() {
                     gain -= 1;
@@ -857,8 +970,9 @@ fn retype_fn_vars(
                 }
             }
             for &(_, ld) in &loads {
-                let (n_to_t, n_other, _) = collect_consumer_bitcasts_ex(
+                let ci = collect_consumer_bitcasts_ex(
                     ld,
+                    cur_k,
                     cand_k,
                     body,
                     dead,
@@ -867,9 +981,7 @@ fn retype_fn_vars(
                     touched,
                     Some(vid),
                 );
-                if n_to_t > 0 {
-                    gain += n_to_t as i64 - i64::from(n_other > 0);
-                }
+                gain += ci.bc_drops.len() as i64 - i64::from(ci.n_other > 0);
             }
             if gain > 0 && best.is_none_or(|(_, bg)| gain > bg) {
                 best = Some((cand_k, gain));
@@ -924,16 +1036,54 @@ fn retype_fn_vars(
                 }
             } else if let Some((bci, src, dst_k, src_k)) = as_bitcast(rhs, body, dead, ix, info)
                 && dst_k == cur_k
-                && src_k == target_k
             {
-                if !info.consts.contains_key(&src) {
-                    touched.insert(src);
-                }
-                if ix.use_count.get(&rhs).copied().unwrap_or(0) == rhs_in_var[&rhs] {
+                let sole = ix.use_count.get(&rhs).copied().unwrap_or(0) == rhs_in_var[&rhs];
+                if src_k == target_k {
+                    if !info.consts.contains_key(&src) {
+                        touched.insert(src);
+                    }
+                    if sole {
+                        dead[bci] = true;
+                    }
+                    store_mapped.insert(rhs, src);
+                    body[si].ops[1] = src;
+                } else if sole
+                    && let Some(&(_, bits)) = info.consts.get(&src)
+                    && let Some(cid) = info.get_or_make_const(target_k, bits)
+                {
                     dead[bci] = true;
+                    store_mapped.insert(rhs, cid);
+                    body[si].ops[1] = cid;
+                } else if sole {
+                    if !info.consts.contains_key(&src) {
+                        touched.insert(src);
+                    }
+                    dead[bci] = true;
+                    let cast_id = info.alloc_id();
+                    after
+                        .entry(bci)
+                        .or_default()
+                        .push(FInst { op: OP_BITCAST, ops: vec![new_ty, cast_id, src] });
+                    store_mapped.insert(rhs, cast_id);
+                    body[si].ops[1] = cast_id;
+                } else if rhs_in_var[&rhs] > 1
+                    && let Some(pos) = hoist_cast_after_idx(src, body, dead, ix)
+                {
+                    let cast_id = info.alloc_id();
+                    after
+                        .entry(pos)
+                        .or_default()
+                        .push(FInst { op: OP_BITCAST, ops: vec![new_ty, cast_id, src] });
+                    store_mapped.insert(rhs, cast_id);
+                    body[si].ops[1] = cast_id;
+                } else {
+                    let cast_id = info.alloc_id();
+                    before
+                        .entry(si)
+                        .or_default()
+                        .push(FInst { op: OP_BITCAST, ops: vec![new_ty, cast_id, src] });
+                    body[si].ops[1] = cast_id;
                 }
-                store_mapped.insert(rhs, src);
-                body[si].ops[1] = src;
             } else if rhs_in_var[&rhs] > 1
                 && let Some(pos) = hoist_cast_after_idx(rhs, body, dead, ix)
             {
@@ -958,8 +1108,9 @@ fn retype_fn_vars(
         for (li, ld) in loads {
             touched.insert(ld);
             body[li].ops[0] = new_ty;
-            let (_n_to_t, n_other, bc_drops) = collect_consumer_bitcasts_ex(
+            let ci = collect_consumer_bitcasts_ex(
                 ld,
+                cur_k,
                 target_k,
                 body,
                 dead,
@@ -968,18 +1119,21 @@ fn retype_fn_vars(
                 touched,
                 Some(vid),
             );
-            for (bci, bc_res) in bc_drops {
+            for (bci, bc_res) in ci.bc_drops {
                 alias.insert(bc_res, ld);
                 dead[bci] = true;
                 touched.insert(bc_res);
             }
-            if n_other > 0 {
+            for &bci in &ci.bc_retarget {
+                touched.insert(body[bci].ops[1]);
+            }
+            if ci.n_other > 0 {
                 let back_id = info.alloc_id();
                 after
                     .entry(li)
                     .or_default()
                     .push(FInst { op: OP_BITCAST, ops: vec![old_ty, back_id, ld] });
-                rewrite_remaining_uses_ex(ld, back_id, li, body, dead, ix, Some(vid));
+                rewrite_remaining_uses_ex(ld, back_id, li, body, dead, ix, Some(vid), &ci.bc_retarget);
             }
         }
 
@@ -1009,9 +1163,11 @@ fn retype_int_ops(
         let len = body[idx].ops.len();
         let is_eq = is_int_eq_op(op, len);
         let is_arith = is_int_sign_neutral_op(op, len);
-        if !is_eq && !is_arith {
+        let is_shift = is_int_shift_op(op, len);
+        if !is_eq && !is_arith && !is_shift {
             continue;
         }
+        let op_end = if is_shift { 3 } else { len };
         let res = body[idx].ops[1];
         if touched.contains(&res) || info.decorated.contains(&res) {
             continue;
@@ -1022,10 +1178,10 @@ fn retype_int_ops(
         if !cur_k.is_int() {
             continue;
         }
-        if is_arith && info.ty_kind.get(&body[idx].ops[0]).copied() != Some(cur_k) {
+        if (is_arith || is_shift) && info.ty_kind.get(&body[idx].ops[0]).copied() != Some(cur_k) {
             continue;
         }
-        if len == 4 && kind_of(body[idx].ops[3], ix, info) != Some(cur_k) {
+        if !is_shift && len == 4 && kind_of(body[idx].ops[3], ix, info) != Some(cur_k) {
             continue;
         }
         let target_k = cur_k.flip_int();
@@ -1034,8 +1190,8 @@ fn retype_int_ops(
         if new_ty == 0 {
             continue;
         }
-        // Skip if any non-constant operand is already touched.
-        if body[idx].ops[2..]
+        // Skip if any non-constant retyped operand is already touched.
+        if body[idx].ops[2..op_end]
             .iter()
             .any(|id| !info.consts.contains_key(id) && touched.contains(id))
         {
@@ -1043,7 +1199,7 @@ fn retype_int_ops(
         }
 
         let mut op_cnt: HashMap<u32, usize> = HashMap::new();
-        for &a in &body[idx].ops[2..] {
+        for &a in &body[idx].ops[2..op_end] {
             *op_cnt.entry(a).or_insert(0) += 1;
         }
         let mut gain: i64 = 0;
@@ -1051,36 +1207,43 @@ fn retype_int_ops(
             if info.consts.contains_key(&a) {
                 continue;
             }
-            if let Some((_, _, dk, sk)) = as_bitcast(a, body, dead, ix, info)
+            if let Some((_, src, dk, sk)) = as_bitcast(a, body, dead, ix, info)
                 && dk == cur_k
-                && sk == target_k
             {
-                if ix.use_count.get(&a).copied().unwrap_or(0) == cnt {
+                let sole = ix.use_count.get(&a).copied().unwrap_or(0) == cnt;
+                if sk == target_k {
+                    if sole {
+                        gain += 1;
+                    }
+                } else if let Some(&(_, bits)) = info.consts.get(&src)
+                    && can_const_cast(target_k, bits)
+                    && sole
+                {
                     gain += 1;
+                } else if !sole {
+                    gain -= 1;
                 }
             } else {
                 gain -= 1;
             }
         }
-        let (n_to_t, n_other, bc_drops) = if is_arith {
-            collect_consumer_bitcasts(res, target_k, body, dead, ix, info, touched)
+        let ci = if is_arith || is_shift {
+            collect_consumer_bitcasts(res, cur_k, target_k, body, dead, ix, info, touched)
         } else {
-            (0, 0, Vec::new())
+            ConsumerInfo { bc_drops: Vec::new(), bc_retarget: HashSet::new(), n_other: 0 }
         };
-        if n_to_t > 0 {
-            gain += n_to_t as i64 - i64::from(n_other > 0);
-        }
+        gain += ci.bc_drops.len() as i64 - i64::from(ci.n_other > 0);
         if gain <= 0 {
             continue;
         }
 
         // Commit retype.
-        if is_arith {
+        if is_arith || is_shift {
             body[idx].ops[0] = new_ty;
         }
         touched.insert(res);
         let mut mapped: HashMap<u32, u32> = HashMap::new();
-        for k in 2..len {
+        for k in 2..op_end {
             let a = body[idx].ops[k];
             if let Some(&rep) = mapped.get(&a) {
                 body[idx].ops[k] = rep;
@@ -1093,15 +1256,41 @@ fn retype_int_ops(
                 info.get_or_make_const(target_k, bits).unwrap_or(a)
             } else if let Some((bci, src, dk, sk)) = as_bitcast(a, body, dead, ix, info)
                 && dk == cur_k
-                && sk == target_k
             {
-                if !info.consts.contains_key(&src) {
-                    touched.insert(src);
-                }
-                if ix.use_count.get(&a).copied().unwrap_or(0) == op_cnt[&a] {
+                let sole = ix.use_count.get(&a).copied().unwrap_or(0) == op_cnt[&a];
+                if sk == target_k {
+                    if !info.consts.contains_key(&src) {
+                        touched.insert(src);
+                    }
+                    if sole {
+                        dead[bci] = true;
+                    }
+                    src
+                } else if sole
+                    && let Some(&(_, bits)) = info.consts.get(&src)
+                    && let Some(cid) = info.get_or_make_const(target_k, bits)
+                {
                     dead[bci] = true;
+                    cid
+                } else if sole {
+                    if !info.consts.contains_key(&src) {
+                        touched.insert(src);
+                    }
+                    dead[bci] = true;
+                    let cast_id = info.alloc_id();
+                    after
+                        .entry(bci)
+                        .or_default()
+                        .push(FInst { op: OP_BITCAST, ops: vec![new_ty, cast_id, src] });
+                    cast_id
+                } else {
+                    let cast_id = info.alloc_id();
+                    before
+                        .entry(idx)
+                        .or_default()
+                        .push(FInst { op: OP_BITCAST, ops: vec![new_ty, cast_id, a] });
+                    cast_id
                 }
-                src
             } else {
                 let cast_id = info.alloc_id();
                 before
@@ -1113,19 +1302,22 @@ fn retype_int_ops(
             mapped.insert(a, rep);
             body[idx].ops[k] = rep;
         }
-        if is_arith {
-            for (bci, bc_res) in bc_drops {
+        if is_arith || is_shift {
+            for (bci, bc_res) in ci.bc_drops {
                 alias.insert(bc_res, res);
                 dead[bci] = true;
                 touched.insert(bc_res);
             }
-            if n_other > 0 {
+            for &bci in &ci.bc_retarget {
+                touched.insert(body[bci].ops[1]);
+            }
+            if ci.n_other > 0 {
                 let back_id = info.alloc_id();
                 after
                     .entry(idx)
                     .or_default()
                     .push(FInst { op: OP_BITCAST, ops: vec![old_ty, back_id, res] });
-                rewrite_remaining_uses(res, back_id, idx, body, dead, ix);
+                rewrite_remaining_uses(res, back_id, idx, body, dead, ix, &ci.bc_retarget);
             }
         }
         stats.retyped_int_ops += 1;
@@ -1209,22 +1401,28 @@ fn retype_selects(
                     if !can_const_cast(cand_k, bits) {
                         gain -= 1;
                     }
-                } else if let Some((_, _, dk, sk)) = as_bitcast(a, body, dead, ix, info)
+                } else if let Some((_, src, dk, sk)) = as_bitcast(a, body, dead, ix, info)
                     && dk == cur_k
-                    && sk == cand_k
                 {
-                    if ix.use_count.get(&a).copied().unwrap_or(0) == cnt {
+                    let sole = ix.use_count.get(&a).copied().unwrap_or(0) == cnt;
+                    if sk == cand_k {
+                        if sole {
+                            gain += 1;
+                        }
+                    } else if let Some(&(_, bits)) = info.consts.get(&src)
+                        && can_const_cast(cand_k, bits)
+                        && sole
+                    {
                         gain += 1;
+                    } else if !sole {
+                        gain -= 1;
                     }
                 } else {
                     gain -= 1;
                 }
             }
-            let (n_to_t, n_other, _) =
-                collect_consumer_bitcasts(res, cand_k, body, dead, ix, info, touched);
-            if n_to_t > 0 {
-                gain += n_to_t as i64 - i64::from(n_other > 0);
-            }
+            let ci = collect_consumer_bitcasts(res, cur_k, cand_k, body, dead, ix, info, touched);
+            gain += ci.bc_drops.len() as i64 - i64::from(ci.n_other > 0);
             if gain > 0 && best.is_none_or(|(_, bg)| gain > bg) {
                 best = Some((cand_k, gain));
             }
@@ -1258,15 +1456,41 @@ fn retype_selects(
                 }
             } else if let Some((bci, src, dk, sk)) = as_bitcast(a, body, dead, ix, info)
                 && dk == cur_k
-                && sk == target_k
             {
-                if !info.consts.contains_key(&src) {
-                    touched.insert(src);
-                }
-                if ix.use_count.get(&a).copied().unwrap_or(0) == arm_cnt[&a] {
+                let sole = ix.use_count.get(&a).copied().unwrap_or(0) == arm_cnt[&a];
+                if sk == target_k {
+                    if !info.consts.contains_key(&src) {
+                        touched.insert(src);
+                    }
+                    if sole {
+                        dead[bci] = true;
+                    }
+                    src
+                } else if sole
+                    && let Some(&(_, bits)) = info.consts.get(&src)
+                    && let Some(cid) = info.get_or_make_const(target_k, bits)
+                {
                     dead[bci] = true;
+                    cid
+                } else if sole {
+                    if !info.consts.contains_key(&src) {
+                        touched.insert(src);
+                    }
+                    dead[bci] = true;
+                    let cast_id = info.alloc_id();
+                    after
+                        .entry(bci)
+                        .or_default()
+                        .push(FInst { op: OP_BITCAST, ops: vec![new_ty, cast_id, src] });
+                    cast_id
+                } else {
+                    let cast_id = info.alloc_id();
+                    before
+                        .entry(idx)
+                        .or_default()
+                        .push(FInst { op: OP_BITCAST, ops: vec![new_ty, cast_id, a] });
+                    cast_id
                 }
-                src
             } else {
                 let cast_id = info.alloc_id();
                 before
@@ -1278,20 +1502,22 @@ fn retype_selects(
             mapped.insert(a, rep);
             body[idx].ops[k] = rep;
         }
-        let (_n_to_t, n_other, bc_drops) =
-            collect_consumer_bitcasts(res, target_k, body, dead, ix, info, touched);
-        for (bci, bc_res) in bc_drops {
+        let ci = collect_consumer_bitcasts(res, cur_k, target_k, body, dead, ix, info, touched);
+        for (bci, bc_res) in ci.bc_drops {
             alias.insert(bc_res, res);
             dead[bci] = true;
             touched.insert(bc_res);
         }
-        if n_other > 0 {
+        for &bci in &ci.bc_retarget {
+            touched.insert(body[bci].ops[1]);
+        }
+        if ci.n_other > 0 {
             let back_id = info.alloc_id();
             after
                 .entry(idx)
                 .or_default()
                 .push(FInst { op: OP_BITCAST, ops: vec![old_ty, back_id, res] });
-            rewrite_remaining_uses(res, back_id, idx, body, dead, ix);
+            rewrite_remaining_uses(res, back_id, idx, body, dead, ix, &ci.bc_retarget);
         }
         stats.retyped_selects += 1;
         *round_chg = true;
@@ -1395,9 +1621,8 @@ fn retype_phis(
             if !cands[cand_k.idx()] || info.kind_ty[cand_k.idx()] == 0 {
                 continue;
             }
-            let (n_to_t, n_other, _) =
-                collect_consumer_bitcasts(res, cand_k, body, dead, ix, info, touched);
-            if n_other > 0 && self_edge_consumer {
+            let ci = collect_consumer_bitcasts(res, cur_k, cand_k, body, dead, ix, info, touched);
+            if ci.n_other > 0 && self_edge_consumer {
                 continue;
             }
             let mut gain: i64 = 0;
@@ -1412,22 +1637,29 @@ fn retype_phis(
                     if !can_const_cast(cand_k, bits) && seen_edge_cast.insert((val, pred_lbl)) {
                         gain -= 1;
                     }
-                } else if let Some((_, _, dk, sk)) = as_bitcast(val, body, dead, ix, info)
+                } else if let Some((_, src, dk, sk)) = as_bitcast(val, body, dead, ix, info)
                     && dk == cur_k
-                    && sk == cand_k
                 {
-                    if ix.use_count.get(&val).copied().unwrap_or(0) == inc_cnt[&val]
-                        && seen_bc_saved.insert(val)
+                    let sole = ix.use_count.get(&val).copied().unwrap_or(0) == inc_cnt[&val];
+                    if sk == cand_k {
+                        if sole && seen_bc_saved.insert(val) {
+                            gain += 1;
+                        }
+                    } else if let Some(&(_, bits)) = info.consts.get(&src)
+                        && can_const_cast(cand_k, bits)
+                        && sole
                     {
-                        gain += 1;
+                        if seen_bc_saved.insert(val) {
+                            gain += 1;
+                        }
+                    } else if !sole && seen_edge_cast.insert((val, pred_lbl)) {
+                        gain -= 1;
                     }
                 } else if seen_edge_cast.insert((val, pred_lbl)) {
                     gain -= 1;
                 }
             }
-            if n_to_t > 0 {
-                gain += n_to_t as i64 - i64::from(n_other > 0);
-            }
+            gain += ci.bc_drops.len() as i64 - i64::from(ci.n_other > 0);
             if gain > 0 && best.is_none_or(|(_, bg)| gain > bg) {
                 best = Some((cand_k, gain));
             }
@@ -1471,16 +1703,48 @@ fn retype_phis(
                 }
             } else if let Some((bci, src, dk, sk)) = as_bitcast(val, body, dead, ix, info)
                 && dk == cur_k
-                && sk == target_k
             {
-                if !info.consts.contains_key(&src) {
-                    touched.insert(src);
-                }
-                if ix.use_count.get(&val).copied().unwrap_or(0) == inc_cnt[&val] {
+                let sole = ix.use_count.get(&val).copied().unwrap_or(0) == inc_cnt[&val];
+                if sk == target_k {
+                    if !info.consts.contains_key(&src) {
+                        touched.insert(src);
+                    }
+                    if sole {
+                        dead[bci] = true;
+                    }
+                    bc_mapped.insert(val, src);
+                    body[idx].ops[k] = src;
+                } else if sole
+                    && let Some(&(_, bits)) = info.consts.get(&src)
+                    && let Some(cid) = info.get_or_make_const(target_k, bits)
+                {
                     dead[bci] = true;
+                    bc_mapped.insert(val, cid);
+                    body[idx].ops[k] = cid;
+                } else if sole {
+                    if !info.consts.contains_key(&src) {
+                        touched.insert(src);
+                    }
+                    dead[bci] = true;
+                    let cast_id = info.alloc_id();
+                    after
+                        .entry(bci)
+                        .or_default()
+                        .push(FInst { op: OP_BITCAST, ops: vec![new_ty, cast_id, src] });
+                    bc_mapped.insert(val, cast_id);
+                    body[idx].ops[k] = cast_id;
+                } else {
+                    let cast_id = *edge_cast.entry((val, pred_lbl)).or_insert_with(|| {
+                        let cid = info.alloc_id();
+                        let pos = merge_insert_idx(body, ix.blocks[ix.label_to_blk[&pred_lbl]]);
+                        before
+                            .entry(pos)
+                            .or_default()
+                            .push(FInst { op: OP_BITCAST, ops: vec![new_ty, cid, val] });
+                        cid
+                    });
+                    body[idx].ops[k] = cast_id;
                 }
-                bc_mapped.insert(val, src);
-                body[idx].ops[k] = src;
             } else {
                 let cast_id = *edge_cast.entry((val, pred_lbl)).or_insert_with(|| {
                     let cid = info.alloc_id();
@@ -1494,20 +1758,22 @@ fn retype_phis(
                 body[idx].ops[k] = cast_id;
             }
         }
-        let (_n_to_t, n_other, bc_drops) =
-            collect_consumer_bitcasts(res, target_k, body, dead, ix, info, touched);
-        for (bci, bc_res) in bc_drops {
+        let ci = collect_consumer_bitcasts(res, cur_k, target_k, body, dead, ix, info, touched);
+        for (bci, bc_res) in ci.bc_drops {
             alias.insert(bc_res, res);
             dead[bci] = true;
             touched.insert(bc_res);
         }
-        if n_other > 0 {
+        for &bci in &ci.bc_retarget {
+            touched.insert(body[bci].ops[1]);
+        }
+        if ci.n_other > 0 {
             let back_id = info.alloc_id();
             after
                 .entry(last_phi)
                 .or_default()
                 .push(FInst { op: OP_BITCAST, ops: vec![old_ty, back_id, res] });
-            rewrite_remaining_uses(res, back_id, idx, body, dead, ix);
+            rewrite_remaining_uses(res, back_id, idx, body, dead, ix, &ci.bc_retarget);
         }
         stats.retyped_phis += 1;
         *round_chg = true;
@@ -1523,7 +1789,7 @@ fn merge_insert_idx(body: &[FInst], (bs, be): (usize, usize)) -> usize {
 }
 
 /// Rewrites every still-live use of `old` to `new_id`, skipping `def_idx` itself
-/// (so a self-referencing `OpPhi` keeps referencing `old`).
+/// (so a self-referencing `OpPhi` keeps referencing `old`) and `skip_idxs`.
 fn rewrite_remaining_uses(
     old: u32,
     new_id: u32,
@@ -1531,10 +1797,12 @@ fn rewrite_remaining_uses(
     body: &mut [FInst],
     dead: &[bool],
     ix: &FnIndex,
+    skip_idxs: &HashSet<usize>,
 ) {
-    rewrite_remaining_uses_ex(old, new_id, def_idx, body, dead, ix, None);
+    rewrite_remaining_uses_ex(old, new_id, def_idx, body, dead, ix, None, skip_idxs);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rewrite_remaining_uses_ex(
     old: u32,
     new_id: u32,
@@ -1543,12 +1811,13 @@ fn rewrite_remaining_uses_ex(
     dead: &[bool],
     ix: &FnIndex,
     skip_self_store_var: Option<u32>,
+    skip_idxs: &HashSet<usize>,
 ) {
     let Some(use_list) = ix.uses.get(&old) else {
         return;
     };
     for &ui in use_list {
-        if dead[ui] || ui == def_idx {
+        if dead[ui] || ui == def_idx || skip_idxs.contains(&ui) {
             continue;
         }
         let fi = &mut body[ui];

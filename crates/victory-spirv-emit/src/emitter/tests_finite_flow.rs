@@ -501,11 +501,12 @@ fn finite_flow_spv_folds_nmax_and_preserves_hazards() {
             .count()
     };
     assert_eq!(cnt_op(&before, Op::FOrdLessThan), 5);
-    assert_eq!(cnt_op(&after, Op::FOrdLessThan), 3, "only lt_y, NMax(0,x), and InverseSqrt(x) guards stay");
+    assert_eq!(cnt_op(&after, Op::FOrdLessThan), 2, "only lt_y and NMax(0,x) guards stay; InverseSqrt rewrites to FOrdEqual");
+    assert_eq!(cnt_op(&after, Op::FOrdEqual), 1, "InverseSqrt(x) guard must rewrite to OpFOrdEqual(x, +0.0)");
     assert_eq!(cnt_op(&before, Op::LogicalOr), 1);
     assert_eq!(cnt_op(&after, Op::LogicalOr), 0, "LogicalOr(false, lt_y) must fold");
     assert_eq!(cnt_fabs(&before), 5);
-    assert_eq!(cnt_fabs(&after), 3, "dead FAbs must drop");
+    assert_eq!(cnt_fabs(&after), 2, "dead FAbs must drop");
 
     let out_addr = 0x2000_0000u64;
     for &x in &EDGES {
@@ -526,4 +527,379 @@ fn finite_flow_spv_folds_nmax_and_preserves_hazards() {
         assert_eq!(run(&after), run(&before), "mismatch for x={x:#010x}");
     }
 }
+
+#[test]
+fn legacy_mul_domain_mixed_sign_non_nan() {
+    use super::finite_flow::{Domain, legacy_mul_domain};
+
+    let dom = |lo: f32, hi: f32, may_nan: bool| {
+        let mut d = Domain::TOP;
+        d.lo = lo;
+        d.hi = hi;
+        d.min_abs = 0.0;
+        d.may_nan = may_nan;
+        d
+    };
+    let pos_inf = dom(0.0, f32::INFINITY, false);
+    let neg_inf = dom(f32::NEG_INFINITY, 0.0, false);
+    let sym_unit = dom(-1.0, 1.0, false);
+    let pos_nan = dom(0.0, f32::INFINITY, true);
+
+    let d_pn = legacy_mul_domain(pos_inf, neg_inf);
+    assert!(!d_pn.may_nan, "legacy mul of non-NaN [0,+inf]*[-inf,0] maps 0*inf -> +0");
+    assert_eq!(d_pn.hi, 0.0);
+    assert_eq!(d_pn.lo, f32::NEG_INFINITY);
+
+    let d_ps = legacy_mul_domain(pos_inf, sym_unit);
+    assert!(!d_ps.may_nan, "legacy mul of non-NaN [0,+inf]*[-1,1] cannot produce NaN");
+    assert_eq!(d_ps.lo, f32::NEG_INFINITY);
+    assert_eq!(d_ps.hi, f32::INFINITY);
+
+    let d_nan = legacy_mul_domain(pos_nan, neg_inf);
+    assert!(d_nan.may_nan, "NaN input must remain may_nan");
+
+    // Finite-times-unbounded opposite sign still computes finite lower bound when both are finite,
+    // and stays <= 0.0.
+    let pos_fin = dom(0.0, 2.0, false);
+    let neg_fin = dom(-3.0, 0.0, false);
+    let d_ff = legacy_mul_domain(pos_fin, neg_fin);
+    assert!(!d_ff.may_nan);
+    assert_eq!(d_ff.hi, 0.0);
+    assert!(d_ff.lo <= -6.0);
+}
+
+#[test]
+fn finite_flow_spv_int_info_feeds_bitcast_and_convert() {
+    use std::collections::BTreeMap;
+    use victory_spirv::builder::Builder;
+    use victory_spirv::enums::{Decoration, StorageClass};
+    use victory_spirv::module::Id;
+    use victory_spirv::ops::{
+        AddressingModel, Capability, ExecutionMode, ExecutionModel, MemoryModel, Op,
+    };
+    use victory_spirv::parse::parse;
+    use super::sim::{self, mem::Hooks};
+
+    struct BufHooks {
+        storage: Vec<u64>,
+        mem: BTreeMap<u64, u8>,
+    }
+    impl Hooks for BufHooks {
+        fn storage(&mut self, _s: u32, _b: u32) -> Option<Vec<u64>> {
+            Some(self.storage.clone())
+        }
+        fn load(&mut self, a: u64, bytes: u32) -> u64 {
+            (0..u64::from(bytes)).fold(0u64, |acc, b| {
+                acc | (u64::from(*self.mem.get(&(a + b)).unwrap_or(&0)) << (8 * b))
+            })
+        }
+        fn store(&mut self, a: u64, bytes: u32, v: u64) {
+            for b in 0..u64::from(bytes) {
+                self.mem.insert(a + b, ((v >> (8 * b)) & 0xff) as u8);
+            }
+        }
+        fn lane(&self) -> u32 {
+            0
+        }
+    }
+
+    let raw = |b: &mut Builder, op: Op, ty: Id, args: &[Id]| -> Id {
+        let id = b.module.id();
+        let ops: Vec<u32> = args.iter().map(|x| x.0).collect();
+        b.module.op(op, Some(ty), Some(id), &ops);
+        id
+    };
+
+    let mut b = Builder::new();
+    b.capability(Capability::Shader);
+    b.capability(Capability::PhysicalStorageBufferAddresses);
+    b.capability(Capability::Int64);
+    b.extension("SPV_KHR_physical_storage_buffer");
+    let glsl = b.ext_inst_import("GLSL.std.450");
+    b.memory_model(AddressingModel::PhysicalStorageBuffer64, MemoryModel::Glsl450);
+
+    let void = b.void();
+    let bool_ = b.bool();
+    let u32_ = b.int(32, false);
+    let u64_ = b.int(64, false);
+    let f32_ = b.float(32);
+    let arr = b.runtime_array(u64_);
+    b.decorate(arr, Decoration::ArrayStride, &[8]);
+    let st = b.struct_of(&[arr]);
+    b.decorate(st, Decoration::Block, &[]);
+    b.decorate_offset(st, 0, 0);
+    let sb = b.variable(st, StorageClass::StorageBuffer, None);
+    b.decorate(sb, Decoration::DescriptorSet, &[0]);
+    b.decorate(sb, Decoration::Binding, &[0]);
+    let main_id = b.id();
+    b.entry_point(ExecutionModel::GlCompute, main_id, "main", &[]);
+    b.execution_mode(main_id, ExecutionMode::LocalSize, &[1, 1, 1]);
+    let (f, _) = b.function_with_params_at(main_id, "main", void, &[], 0);
+    let z_u32 = b.constant_u32(0);
+    let one_u32 = b.constant_u32(1);
+    let ptr_sb = b.pointer(StorageClass::StorageBuffer, u64_);
+    let load_u32 = |b: &mut Builder, slot: u32| {
+        let s = b.constant_u32(slot);
+        let ac = b.access_chain(ptr_sb, sb, &[z_u32, s]);
+        let v = b.load(u64_, ac);
+        b.uconvert(u32_, v)
+    };
+    let x_u = load_u32(&mut b, 0);
+    let out_ac = b.access_chain(ptr_sb, sb, &[z_u32, one_u32]);
+    let out_base = b.load(u64_, out_ac);
+    let min_pos = b.constant_f32(f32::MIN_POSITIVE);
+
+    // 1. (x & 0x007f_ffff) | 0x3f80_0000 -> always in [1.0, 2.0) -> FAbs < MIN_POSITIVE folds to false.
+    let mask_mant = b.constant_u32(0x007f_ffff);
+    let exp_one = b.constant_u32(0x3f80_0000);
+    let m = b.bitwise_and(u32_, x_u, mask_mant);
+    let unit_bits = raw(&mut b, Op::BitwiseOr, u32_, &[m, exp_one]);
+    let unit_f = b.bitcast(f32_, unit_bits);
+    let abs_unit = b.ext_inst(f32_, glsl, 4, &[unit_f]);
+    let lt_unit = b.ford_less_than(bool_, abs_unit, min_pos);
+    let out0 = b.select(u32_, lt_unit, one_u32, z_u32);
+
+    // 2. ((x >> 24) & 0xff) | 1 -> u32 in [1, 255] -> ConvertUToF is NZN -> FAbs < MIN_POSITIVE folds to false.
+    let s24 = b.constant_u32(24);
+    let shr = b.shift_right_logical(u32_, x_u, s24);
+    let nz_int = raw(&mut b, Op::BitwiseOr, u32_, &[shr, one_u32]);
+    let nz_f = b.convert_u_to_f(f32_, nz_int);
+    let abs_nz = b.ext_inst(f32_, glsl, 4, &[nz_f]);
+    let lt_nz = b.ford_less_than(bool_, abs_nz, min_pos);
+    let out1 = b.select(u32_, lt_nz, one_u32, z_u32);
+
+    // 3. BitFieldUExtract(x, 0, 8) | 0x3f00_0000 -> bitcast f32 is always normal (exp = 0x7e) -> folds to false.
+    let c8 = b.constant_u32(8);
+    let exp_half = b.constant_u32(0x3f00_0000);
+    let bfu = raw(&mut b, Op::BitFieldUExtract, u32_, &[x_u, z_u32, c8]);
+    let half_bits = raw(&mut b, Op::BitwiseOr, u32_, &[bfu, exp_half]);
+    let half_f = b.bitcast(f32_, half_bits);
+    let abs_half = b.ext_inst(f32_, glsl, 4, &[half_f]);
+    let lt_half = b.ford_less_than(bool_, abs_half, min_pos);
+    let out2 = b.select(u32_, lt_half, one_u32, z_u32);
+
+    let p_out = b.pointer(StorageClass::PhysicalStorageBuffer, u32_);
+    for (idx, val) in [out0, out1, out2].into_iter().enumerate() {
+        let a = if idx == 0 {
+            out_base
+        } else {
+            let off = b.constant_u64((idx as u64) * 4);
+            b.iadd(u64_, out_base, off)
+        };
+        let ptr = b.convert_u_to_ptr(p_out, a);
+        b.store_aligned(ptr, val, 4);
+    }
+    b.return_void();
+    b.end_function(f);
+
+    let before = b.finish();
+    assert!(crate::validate::validate(&before).reason().is_none());
+    let after = super::finite_flow_spv::run(&before).expect("IntInfo rules should fold all 3 guards");
+    assert!(crate::validate::validate(&after).reason().is_none());
+
+    let cnt_op = |m: &[u8], op: Op| parse(m).unwrap().iter().filter(|i| i.op == op as u32).count();
+    assert_eq!(cnt_op(&before, Op::FOrdLessThan), 3);
+    assert_eq!(cnt_op(&after, Op::FOrdLessThan), 0, "all 3 guards must fold via IntInfo");
+
+    let out_addr = 0x2000_0000u64;
+    for &x in &EDGES {
+        let run = |m: &[u8]| {
+            let mut h = BufHooks {
+                storage: vec![u64::from(x), out_addr],
+                mem: BTreeMap::new(),
+            };
+            sim::run_hooked(m, &[], &mut h);
+            (0..3u64)
+                .map(|i| {
+                    let a = out_addr + i * 4;
+                    (0..4u64).fold(0u32, |acc, b| acc | (u32::from(*h.mem.get(&(a + b)).unwrap_or(&0)) << (8 * b)))
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(run(&after), run(&before), "mismatch for x={x:#010x}");
+    }
+}
+
+#[test]
+fn finite_flow_spv_no_subnorm_rewrites_to_ord_equal() {
+    use std::collections::BTreeMap;
+    use victory_spirv::builder::Builder;
+    use victory_spirv::enums::{Decoration, StorageClass};
+    use victory_spirv::ops::{
+        AddressingModel, Capability, ExecutionMode, ExecutionModel, MemoryModel, Op,
+    };
+    use victory_spirv::parse::parse;
+    use super::sim::{self, mem::Hooks};
+
+    struct BufHooks {
+        storage: Vec<u64>,
+        mem: BTreeMap<u64, u8>,
+    }
+    impl Hooks for BufHooks {
+        fn storage(&mut self, _s: u32, _b: u32) -> Option<Vec<u64>> {
+            Some(self.storage.clone())
+        }
+        fn load(&mut self, a: u64, bytes: u32) -> u64 {
+            (0..u64::from(bytes)).fold(0u64, |acc, b| {
+                acc | (u64::from(*self.mem.get(&(a + b)).unwrap_or(&0)) << (8 * b))
+            })
+        }
+        fn store(&mut self, a: u64, bytes: u32, v: u64) {
+            for b in 0..u64::from(bytes) {
+                self.mem.insert(a + b, ((v >> (8 * b)) & 0xff) as u8);
+            }
+        }
+        fn lane(&self) -> u32 {
+            0
+        }
+    }
+
+    let mut b = Builder::new();
+    b.capability(Capability::Shader);
+    b.capability(Capability::PhysicalStorageBufferAddresses);
+    b.capability(Capability::Int64);
+    b.extension("SPV_KHR_physical_storage_buffer");
+    let glsl = b.ext_inst_import("GLSL.std.450");
+    b.memory_model(AddressingModel::PhysicalStorageBuffer64, MemoryModel::Glsl450);
+
+    let void = b.void();
+    let bool_ = b.bool();
+    let u32_ = b.int(32, false);
+    let u64_ = b.int(64, false);
+    let f32_ = b.float(32);
+    let v2f32_ = b.vector(f32_, 2);
+    let arr = b.runtime_array(u64_);
+    b.decorate(arr, Decoration::ArrayStride, &[8]);
+    let st = b.struct_of(&[arr]);
+    b.decorate(st, Decoration::Block, &[]);
+    b.decorate_offset(st, 0, 0);
+    let sb = b.variable(st, StorageClass::StorageBuffer, None);
+    b.decorate(sb, Decoration::DescriptorSet, &[0]);
+    b.decorate(sb, Decoration::Binding, &[0]);
+    let main_id = b.id();
+    b.entry_point(ExecutionModel::GlCompute, main_id, "main", &[]);
+    b.execution_mode(main_id, ExecutionMode::LocalSize, &[1, 1, 1]);
+    let (f, _) = b.function_with_params_at(main_id, "main", void, &[], 0);
+    let z_u32 = b.constant_u32(0);
+    let one_u32 = b.constant_u32(1);
+    let ptr_sb = b.pointer(StorageClass::StorageBuffer, u64_);
+    let load_u32 = |b: &mut Builder, slot: u32| {
+        let s = b.constant_u32(slot);
+        let ac = b.access_chain(ptr_sb, sb, &[z_u32, s]);
+        let v = b.load(u64_, ac);
+        b.uconvert(u32_, v)
+    };
+    let x_u = load_u32(&mut b, 0);
+    let y_u = load_u32(&mut b, 1);
+    let out_s = b.constant_u32(2);
+    let out_ac = b.access_chain(ptr_sb, sb, &[z_u32, out_s]);
+    let out_base = b.load(u64_, out_ac);
+    let x_f = b.bitcast(f32_, x_u);
+    let min_pos = b.constant_f32(f32::MIN_POSITIVE);
+
+    // 1. UnpackHalf2x16 -> extract 0 -> no_subnorm -> FOrdEqual(v, +0.0)
+    let uh = b.ext_inst(v2f32_, glsl, 62, &[x_u]);
+    let h0 = b.composite_extract(f32_, uh, 0);
+    let abs0 = b.ext_inst(f32_, glsl, 4, &[h0]);
+    let lt0 = b.ford_less_than(bool_, abs0, min_pos);
+    let out0 = b.select(u32_, lt0, one_u32, z_u32);
+
+    // 2. Sqrt(x) -> no_subnorm -> FOrdEqual
+    let sq = b.ext_inst(f32_, glsl, 31, &[x_f]);
+    let abs1 = b.ext_inst(f32_, glsl, 4, &[sq]);
+    let lt1 = b.ford_less_than(bool_, abs1, min_pos);
+    let out1 = b.select(u32_, lt1, one_u32, z_u32);
+
+    // 3. Floor(x) -> FNegate -> no_subnorm -> FOrdEqual
+    let fl = b.ext_inst(f32_, glsl, 8, &[x_f]);
+    let nfl = b.fnegate(f32_, fl);
+    let abs2 = b.ext_inst(f32_, glsl, 4, &[nfl]);
+    let lt2 = b.ford_less_than(bool_, abs2, min_pos);
+    let out2 = b.select(u32_, lt2, one_u32, z_u32);
+
+    // 4. Select(y != 0, ConvertUToF(y), NMax(h0, sq)) -> no_subnorm -> FOrdEqual
+    let cond = b.iequal(bool_, y_u, z_u32);
+    let uf = b.convert_u_to_f(f32_, y_u);
+    let mx = b.ext_inst(f32_, glsl, 80, &[h0, sq]);
+    let sel = b.select(f32_, cond, uf, mx);
+    let abs3 = b.ext_inst(f32_, glsl, 4, &[sel]);
+    let lt3 = b.ford_less_than(bool_, abs3, min_pos);
+    let out3 = b.select(u32_, lt3, one_u32, z_u32);
+
+    // 5. Negative: arbitrary bitcast f32 (may be f32 subnormal) keeps FOrdLessThan(FAbs(x), MIN_POSITIVE).
+    let abs4 = b.ext_inst(f32_, glsl, 4, &[x_f]);
+    let lt4 = b.ford_less_than(bool_, abs4, min_pos);
+    let out4 = b.select(u32_, lt4, one_u32, z_u32);
+
+    let p_out = b.pointer(StorageClass::PhysicalStorageBuffer, u32_);
+    for (idx, val) in [out0, out1, out2, out3, out4].into_iter().enumerate() {
+        let a = if idx == 0 {
+            out_base
+        } else {
+            let off = b.constant_u64((idx as u64) * 4);
+            b.iadd(u64_, out_base, off)
+        };
+        let ptr = b.convert_u_to_ptr(p_out, a);
+        b.store_aligned(ptr, val, 4);
+    }
+    b.return_void();
+    b.end_function(f);
+
+    let before = b.finish();
+    assert!(crate::validate::validate(&before).reason().is_none());
+    let after = super::finite_flow_spv::run(&before).expect("no_subnorm should rewrite 4 guards");
+    assert!(crate::validate::validate(&after).reason().is_none());
+
+    let cnt_op = |m: &[u8], op: Op| parse(m).unwrap().iter().filter(|i| i.op == op as u32).count();
+    let cnt_fabs = |m: &[u8]| {
+        parse(m)
+            .unwrap()
+            .iter()
+            .filter(|i| i.op == Op::ExtInst as u32 && i.operands.get(3).copied() == Some(4))
+            .count()
+    };
+    assert_eq!(cnt_op(&before, Op::FOrdLessThan), 5);
+    assert_eq!(cnt_op(&after, Op::FOrdLessThan), 1, "only arbitrary bitcast f32 guard stays");
+    assert_eq!(cnt_op(&after, Op::FOrdEqual), 4, "4 no_subnorm guards rewrite to OpFOrdEqual");
+    assert_eq!(cnt_fabs(&before), 5);
+    assert_eq!(cnt_fabs(&after), 1, "dead FAbs must drop");
+
+    // Include ±0.0, ±f16 subnormals, ±f32 subnormals, normals, ±inf, NaN.
+    let cases = [
+        0x0000_0000u32, // +0.0, f16 +0
+        0x8000_0000,    // -0.0
+        0x0000_8000,    // f16 -0
+        0x0000_0001,    // f32 min subnormal & f16 min subnormal
+        0x8000_0001,    // -f32 min subnormal
+        0x0000_8001,    // f16 -min subnormal
+        0x007f_ffff,    // f32 max subnormal
+        0x0000_03ff,    // f16 max subnormal
+        0x0080_0000,    // f32 min normal
+        0x3f80_0000,    // 1.0
+        0xbf80_0000,    // -1.0
+        0x7f80_0000,    // +inf
+        0xff80_0000,    // -inf
+        0x7fc0_0000,    // qNaN
+    ];
+    let out_addr = 0x2000_0000u64;
+    for &x in &cases {
+        for y in [0u32, 1] {
+            let run = |m: &[u8]| {
+                let mut h = BufHooks {
+                    storage: vec![u64::from(x), u64::from(y), out_addr],
+                    mem: BTreeMap::new(),
+                };
+                sim::run_hooked(m, &[], &mut h);
+                (0..5u64)
+                    .map(|i| {
+                        let a = out_addr + i * 4;
+                        (0..4u64).fold(0u32, |acc, b| acc | (u32::from(*h.mem.get(&(a + b)).unwrap_or(&0)) << (8 * b)))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(run(&after), run(&before), "mismatch for x={x:#010x} y={y}");
+        }
+    }
+}
+
 

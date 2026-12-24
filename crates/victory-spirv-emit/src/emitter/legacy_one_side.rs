@@ -22,6 +22,9 @@ use victory_spirv::ops::Op;
 
 const FMUL: u32 = Op::FMul as u32;
 const FORD_GT: u32 = Op::FOrdGreaterThan as u32;
+const FORD_GTE: u32 = Op::FOrdGreaterThanEqual as u32;
+const FORD_LTE: u32 = Op::FOrdLessThanEqual as u32;
+const OP_PHI: u32 = Op::Phi as u32;
 const GLSL_FMA: u32 = 50;
 const GLSL_NMAX: u32 = 80;
 const GLSL_NCLAMP: u32 = 81;
@@ -88,7 +91,7 @@ pub(super) fn rewrites(
     for (&id, p) in super::guard_spv::in_order(&f.products) {
         let fma = |id: u32| encode(OP_EXT_INST, &[ids.f32_, id, ids.glsl, GLSL_FMA, p.factors[0], p.factors[1], p.zero]);
         let k = f.def[&id];
-        if f.floored(id, &mut floored) {
+        if f.floored(id, &domain, &mut floored) {
             out.insert(k, fma(id));
             continue;
         }
@@ -164,7 +167,7 @@ impl Function<'_> {
     }
 
     /// Whether every reader of `x` answers a NaN as it answers `+0.0`.
-    fn floored(&self, x: u32, known: &mut HashMap<u32, bool>) -> bool {
+    fn floored(&self, x: u32, domain: &impl Fn(u32) -> Domain, known: &mut HashMap<u32, bool>) -> bool {
         if let Some(&k) = known.get(&x) {
             return k;
         }
@@ -174,17 +177,51 @@ impl Function<'_> {
         let all = users.iter().all(|&u| {
             let (i, o) = (self.insts[u], ops_of(self.w, self.insts[u]));
             let floor = |k: u32| self.ids.consts.get(&k).is_some_and(|&b| b < f32::INFINITY.to_bits());
+            let pos_floor = |k: u32| {
+                self.ids
+                    .consts
+                    .get(&k)
+                    .is_some_and(|&b| b >= f32::MIN_POSITIVE.to_bits() && b < f32::INFINITY.to_bits())
+            };
+            let nonneg_posz = |d: Domain| d.has_non_nan() && d.lo >= 0.0 && !d.may_neg_zero;
             // The zero tests of products that all go.
             if self.glsl(i, o, GLSL_FABS) {
-                return self.only_tests(o[1], known);
+                return self.only_tests(o[1], domain, known);
             }
             read = true;
             match i.op {
                 OP_FORD_LT => floor(o[2]) && o[3] == x,
                 FORD_GT => floor(o[3]) && o[2] == x,
-                _ if self.glsl(i, o, GLSL_NMAX) => floor(if o[4] == x { o[5] } else { o[4] }),
-                _ if self.glsl(i, o, GLSL_NCLAMP) => o[4] == x && floor(o[5]) && o[6] != x,
-                _ if self.factors(i, o).is_some() => self.product_of(o[1], known),
+                FORD_GTE => pos_floor(o[3]) && o[2] == x,
+                FORD_LTE => pos_floor(o[2]) && o[3] == x,
+                OP_SELECT => o[2] != x && (o[3] == x || o[4] == x) && self.floored(o[1], domain, known),
+                OP_PHI => o[0] == self.ids.f32_ && self.floored(o[1], domain, known),
+                _ if self.glsl(i, o, GLSL_NMAX) => {
+                    let other = if o[4] == x { o[5] } else { o[4] };
+                    if other != x && floor(other) {
+                        return true;
+                    }
+                    let dy = domain(other);
+                    if other != x && !dy.may_nan && nonneg_posz(dy) {
+                        true
+                    } else if other == x
+                        || (dy.may_nan && (!dy.has_non_nan() || nonneg_posz(dy)))
+                    {
+                        self.floored(o[1], domain, known)
+                    } else {
+                        false
+                    }
+                }
+                _ if self.glsl(i, o, GLSL_NCLAMP) => {
+                    o[4] == x
+                        && o[5] != x
+                        && o[6] != x
+                        && (floor(o[5]) || {
+                            let dy = domain(o[5]);
+                            !dy.may_nan && nonneg_posz(dy)
+                        })
+                }
+                _ if self.factors(i, o).is_some() => self.product_of(o[1], domain, known),
                 _ => false,
             }
         });
@@ -193,29 +230,33 @@ impl Function<'_> {
     }
 
     /// Whether the raw product `m` is read by floored values only: by its select, or itself where nothing tests it.
-    fn product_of(&self, m: u32, known: &mut HashMap<u32, bool>) -> bool {
+    fn product_of(&self, m: u32, domain: &impl Fn(u32) -> Domain, known: &mut HashMap<u32, bool>) -> bool {
         let selects = |u: &usize| {
             let o = ops_of(self.w, self.insts[*u]);
             self.insts[*u].op == OP_SELECT && o[4] == m && self.products.contains_key(&o[1])
         };
         match self.users.get(&m) {
             Some(users) if users.iter().all(selects) => {
-                users.iter().all(|&u| self.floored(ops_of(self.w, self.insts[u])[1], known))
+                users.iter().all(|&u| self.floored(ops_of(self.w, self.insts[u])[1], domain, known))
             }
             // An `fma(x, e, +0.0)` no test guards passes the difference on; a bare `x * e` could make `-0.0` of it.
-            _ => self.of(m).is_some_and(|(i, _)| i.op == OP_EXT_INST) && self.floored(m, known),
+            _ => self.of(m).is_some_and(|(i, _)| i.op == OP_EXT_INST) && self.floored(m, domain, known),
         }
     }
 
     /// Whether `|x|` is read only by zero tests of floored products.
-    fn only_tests(&self, id: u32, known: &mut HashMap<u32, bool>) -> bool {
+    fn only_tests(&self, id: u32, domain: &impl Fn(u32) -> Domain, known: &mut HashMap<u32, bool>) -> bool {
         self.users.get(&id).is_some_and(|users| {
             users.iter().all(|&u| {
                 let (i, o) = (self.insts[u], ops_of(self.w, self.insts[u]));
                 match i.op {
-                    OP_SELECT => o[2] == id && self.products.contains_key(&o[1]) && self.floored(o[1], known),
-                    OP_LOGICAL_OR => self.only_tests(o[1], known),
-                    OP_FORD_LT => o[2] == id && self.zero_tests(o[1], &mut Vec::new()).is_some() && self.only_tests(o[1], known),
+                    OP_SELECT => o[2] == id && self.products.contains_key(&o[1]) && self.floored(o[1], domain, known),
+                    OP_LOGICAL_OR => self.only_tests(o[1], domain, known),
+                    OP_FORD_LT => {
+                        o[2] == id
+                            && self.zero_tests(o[1], &mut Vec::new()).is_some()
+                            && self.only_tests(o[1], domain, known)
+                    }
                     _ => false,
                 }
             })

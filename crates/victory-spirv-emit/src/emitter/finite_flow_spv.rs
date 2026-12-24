@@ -26,16 +26,20 @@ use victory_spirv::ops::Op;
 use victory_spirv::opt::{defined_id_index, rewrite_uses};
 
 use super::finite_flow::{
-    Domain, add_domain, div_domain, exp2_domain, fma_domain, fract_domain, log2_domain, max_domain,
-    min_domain, mul_domain, round_op_domain, rsq_domain, sin_cos_domain, sqrt_domain,
+    Domain, add_domain, cvt_f32_f16_domain, div_domain, exp2_domain, fma_domain, fract_domain,
+    i32_range_to_f32_domain, known_bits_domain, log2_domain, max_domain, min_domain, mul_domain,
+    round_op_domain, rsq_domain, sin_cos_domain, sqrt_domain, u32_range_to_f32_domain,
 };
+use super::finite_flow_int::IntInfo;
 use super::guard_spv::{
     Inst, OP_BITCAST, OP_CONSTANT, OP_COPY_OBJECT, OP_EXT_INST, OP_FORD_LT, OP_FNEGATE,
-    OP_LOGICAL_AND, OP_LOGICAL_OR, OP_SELECT, OP_SWITCH, find_functions, ops_of, scan_meta,
+    OP_LOGICAL_AND, OP_LOGICAL_OR, OP_SELECT, OP_SWITCH, encode, find_functions, ops_of, scan_meta,
     to_bytes, to_words,
 };
 
+const OP_TYPE_INT: u32 = Op::TypeInt as u32;
 const OP_TYPE_FLOAT: u32 = Op::TypeFloat as u32;
+const OP_TYPE_VECTOR: u32 = Op::TypeVector as u32;
 const OP_CONSTANT_TRUE: u32 = Op::ConstantTrue as u32;
 const OP_CONSTANT_NULL: u32 = Op::ConstantNull as u32;
 const OP_PHI: u32 = Op::Phi as u32;
@@ -43,8 +47,18 @@ const OP_FADD: u32 = Op::FAdd as u32;
 const OP_FSUB: u32 = Op::FSub as u32;
 const OP_FMUL: u32 = Op::FMul as u32;
 const OP_FDIV: u32 = Op::FDiv as u32;
+const OP_FORD_EQ: u32 = Op::FOrdEqual as u32;
 const OP_CONVERT_S_TO_F: u32 = Op::ConvertSToF as u32;
 const OP_CONVERT_U_TO_F: u32 = Op::ConvertUToF as u32;
+const OP_BITWISE_AND: u32 = Op::BitwiseAnd as u32;
+const OP_BITWISE_OR: u32 = Op::BitwiseOr as u32;
+const OP_BITWISE_XOR: u32 = Op::BitwiseXor as u32;
+const OP_NOT: u32 = Op::Not as u32;
+const OP_SHL: u32 = Op::ShiftLeftLogical as u32;
+const OP_LSHR: u32 = Op::ShiftRightLogical as u32;
+const OP_ASHR: u32 = Op::ShiftRightArithmetic as u32;
+const OP_BF_UEXTRACT: u32 = Op::BitFieldUExtract as u32;
+const OP_BF_SEXTRACT: u32 = Op::BitFieldSExtract as u32;
 const OP_LABEL: u32 = Op::Label as u32;
 const OP_LOOP_MERGE: u32 = Op::LoopMerge as u32;
 const OP_SELECTION_MERGE: u32 = Op::SelectionMerge as u32;
@@ -73,12 +87,176 @@ const GLSL_LOG2: u32 = 30;
 const GLSL_SQRT: u32 = 31;
 const GLSL_INVERSE_SQRT: u32 = 32;
 const GLSL_FMA: u32 = 50;
+const GLSL_UNPACK_HALF2X16: u32 = 62;
 const GLSL_NMIN: u32 = 79;
 const GLSL_NMAX: u32 = 80;
 const GLSL_NCLAMP: u32 = 81;
 
 const MAX_ITERS: usize = 24;
 const WIDEN_AFTER: u8 = 4;
+
+fn int_and(a: IntInfo, b: IntInfo) -> IntInfo {
+    if a.empty || b.empty {
+        return IntInfo::EMPTY;
+    }
+    let zeros = a.zeros | b.zeros;
+    let ones = a.ones & b.ones;
+    IntInfo {
+        u_lo: ones,
+        u_hi: (!zeros).min(a.u_hi.min(b.u_hi)),
+        s_lo: i32::MIN,
+        s_hi: i32::MAX,
+        zeros,
+        ones,
+        empty: false,
+    }
+    .normalize()
+}
+
+fn int_or(a: IntInfo, b: IntInfo) -> IntInfo {
+    if a.empty || b.empty {
+        return IntInfo::EMPTY;
+    }
+    let zeros = a.zeros & b.zeros;
+    let ones = a.ones | b.ones;
+    IntInfo {
+        u_lo: ones.max(a.u_lo.max(b.u_lo)),
+        u_hi: !zeros,
+        s_lo: i32::MIN,
+        s_hi: i32::MAX,
+        zeros,
+        ones,
+        empty: false,
+    }
+    .normalize()
+}
+
+fn int_xor(a: IntInfo, b: IntInfo) -> IntInfo {
+    if a.empty || b.empty {
+        return IntInfo::EMPTY;
+    }
+    let zeros = (a.zeros & b.zeros) | (a.ones & b.ones);
+    let ones = (a.zeros & b.ones) | (a.ones & b.zeros);
+    IntInfo { u_lo: ones, u_hi: !zeros, s_lo: i32::MIN, s_hi: i32::MAX, zeros, ones, empty: false }
+        .normalize()
+}
+
+fn int_not(a: IntInfo) -> IntInfo {
+    if a.empty {
+        return IntInfo::EMPTY;
+    }
+    IntInfo {
+        u_lo: !a.u_hi,
+        u_hi: !a.u_lo,
+        s_lo: !a.s_hi,
+        s_hi: !a.s_lo,
+        zeros: a.ones,
+        ones: a.zeros,
+        empty: false,
+    }
+    .normalize()
+}
+
+fn int_shl(a: IntInfo, s: u32) -> IntInfo {
+    if a.empty {
+        return IntInfo::EMPTY;
+    }
+    if s >= 32 {
+        return IntInfo::TOP;
+    }
+    if s == 0 {
+        return a;
+    }
+    let zeros = (a.zeros << s) | ((1u32 << s) - 1);
+    let ones = a.ones << s;
+    let (u_lo, u_hi) = if a.u_hi <= (u32::MAX >> s) {
+        (ones.max(a.u_lo << s), (!zeros).min(a.u_hi << s))
+    } else {
+        (ones, !zeros)
+    };
+    IntInfo { u_lo, u_hi, s_lo: i32::MIN, s_hi: i32::MAX, zeros, ones, empty: false }.normalize()
+}
+
+fn int_lshr(a: IntInfo, s: u32) -> IntInfo {
+    if a.empty {
+        return IntInfo::EMPTY;
+    }
+    if s >= 32 {
+        return IntInfo::TOP;
+    }
+    if s == 0 {
+        return a;
+    }
+    let zeros = (a.zeros >> s) | (u32::MAX << (32 - s));
+    let ones = a.ones >> s;
+    IntInfo {
+        u_lo: a.u_lo >> s,
+        u_hi: a.u_hi >> s,
+        s_lo: i32::MIN,
+        s_hi: i32::MAX,
+        zeros,
+        ones,
+        empty: false,
+    }
+    .normalize()
+}
+
+fn int_ashr(a: IntInfo, s: u32) -> IntInfo {
+    if a.empty {
+        return IntInfo::EMPTY;
+    }
+    if s >= 32 {
+        return IntInfo::TOP;
+    }
+    if s == 0 {
+        return a;
+    }
+    let sign_fill = u32::MAX << (32 - s);
+    let zeros = (a.zeros >> s) | if (a.zeros & 0x8000_0000) != 0 { sign_fill } else { 0 };
+    let ones = (a.ones >> s) | if (a.ones & 0x8000_0000) != 0 { sign_fill } else { 0 };
+    IntInfo {
+        u_lo: 0,
+        u_hi: u32::MAX,
+        s_lo: a.s_lo >> s,
+        s_hi: a.s_hi >> s,
+        zeros,
+        ones,
+        empty: false,
+    }
+    .normalize()
+}
+
+fn int_bf_uextract(a: IntInfo, off: u32, count: u32) -> IntInfo {
+    if a.empty {
+        return IntInfo::EMPTY;
+    }
+    if count == 0 {
+        return IntInfo::exact(0);
+    }
+    if off >= 32 || count > 32 || off + count > 32 {
+        return IntInfo::TOP;
+    }
+    let shifted = int_lshr(a, off);
+    if count == 32 {
+        shifted
+    } else {
+        int_and(shifted, IntInfo::exact((1u32 << count) - 1))
+    }
+}
+
+fn int_bf_sextract(a: IntInfo, off: u32, count: u32) -> IntInfo {
+    if a.empty {
+        return IntInfo::EMPTY;
+    }
+    if count == 0 {
+        return IntInfo::exact(0);
+    }
+    if off >= 32 || count > 32 || off + count > 32 {
+        return IntInfo::TOP;
+    }
+    let shift = 32 - count;
+    int_ashr(int_shl(a, shift.saturating_sub(off)), shift)
+}
 
 /// Runs the post-`guard_coalesce` finite/NZN folding pass unless `VICTORY_FINITE_FLOW=0`.
 pub(crate) fn apply(spirv: &mut Vec<u8>) {
@@ -98,17 +276,31 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut f32_ty = 0u32;
+    let mut u32_ty = 0u32;
+    let mut i32_ty = 0u32;
+    let mut v2f32_ty = 0u32;
     let mut true_id = 0u32;
+    let mut zero_f32_id = 0u32;
     let mut type_of: HashMap<u32, u32> = HashMap::new();
     let mut const_f32: HashMap<u32, u32> = HashMap::new();
+    let mut const_int: HashMap<u32, u32> = HashMap::new();
     let mut bc_src: HashMap<u32, u32> = HashMap::new();
     let mut copy_src: HashMap<u32, u32> = HashMap::new();
     let mut fabs_src: HashMap<u32, u32> = HashMap::new();
+    let mut unpack_half: HashMap<u32, u32> = HashMap::new();
 
     for &i in &insts {
         let o = ops_of(&w, i);
         if i.op == OP_TYPE_FLOAT && o.len() == 2 && o[1] == 32 {
             f32_ty = o[0];
+        } else if i.op == OP_TYPE_INT && o.len() == 3 && o[1] == 32 {
+            if o[2] == 0 {
+                u32_ty = o[0];
+            } else if o[2] == 1 {
+                i32_ty = o[0];
+            }
+        } else if i.op == OP_TYPE_VECTOR && o.len() == 3 && o[2] == 2 && f32_ty != 0 && o[1] == f32_ty {
+            v2f32_ty = o[0];
         } else if i.op == OP_CONSTANT_TRUE && o.len() == 2 && o[0] == meta.bool_ty {
             true_id = o[1];
         }
@@ -119,16 +311,32 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
     if f32_ty == 0 {
         return None;
     }
+    for (&id, &bits) in &meta.const_u32 {
+        const_int.insert(id, bits);
+    }
+    for (&id, &bits) in &meta.const_i32_bits {
+        const_int.insert(id, bits);
+    }
     for &i in &insts {
         let o = ops_of(&w, i);
         match i.op {
             OP_CONSTANT if o.len() == 3 && o[0] == f32_ty => {
                 type_of.insert(o[1], f32_ty);
                 const_f32.insert(o[1], o[2]);
+                if o[2] == 0 && zero_f32_id == 0 {
+                    zero_f32_id = o[1];
+                }
             }
             OP_CONSTANT_NULL if o.len() == 2 && o[0] == f32_ty => {
                 type_of.insert(o[1], f32_ty);
                 const_f32.insert(o[1], 0);
+                if zero_f32_id == 0 {
+                    zero_f32_id = o[1];
+                }
+            }
+            OP_CONSTANT_NULL if o.len() == 2 && ((u32_ty != 0 && o[0] == u32_ty) || (i32_ty != 0 && o[0] == i32_ty)) => {
+                type_of.insert(o[1], o[0]);
+                const_int.insert(o[1], 0);
             }
             op if o.len() >= 2
                 && matches!(
@@ -162,9 +370,20 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
             {
                 fabs_src.insert(o[1], o[4]);
             }
+            OP_EXT_INST
+                if o.len() == 5
+                    && meta.glsl_id != 0
+                    && o[2] == meta.glsl_id
+                    && o[3] == GLSL_UNPACK_HALF2X16
+                    && (v2f32_ty == 0 || o[0] == v2f32_ty) =>
+            {
+                unpack_half.insert(o[1], o[4]);
+            }
             _ => {}
         }
     }
+
+    let is_int32_ty = |ty: u32| (u32_ty != 0 && ty == u32_ty) || (i32_ty != 0 && ty == i32_ty);
 
     // Resolve transparent `OpCopyObject` and matching `OpBitcast` chains to an `f32` SSA id.
     let resolve_f32 = |mut id: u32| -> u32 {
@@ -208,6 +427,124 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
         {
             continue;
         }
+
+        // Scalar 32-bit integer range / known-bits fixed-point analysis.
+        let mut int_dom: HashMap<u32, IntInfo> = HashMap::new();
+        let mut int_changes: HashMap<u32, u8> = HashMap::new();
+        for (&id, &bits) in &const_int {
+            int_dom.insert(id, IntInfo::exact(bits));
+        }
+        let is_modelled_int = |i: Inst, o: &[u32]| -> bool {
+            if o.len() < 2 || !is_int32_ty(o[0]) {
+                return false;
+            }
+            matches!(
+                i.op,
+                OP_PHI
+                    | OP_COPY_OBJECT
+                    | OP_BITCAST
+                    | OP_SELECT
+                    | OP_BITWISE_AND
+                    | OP_BITWISE_OR
+                    | OP_BITWISE_XOR
+                    | OP_NOT
+                    | OP_SHL
+                    | OP_LSHR
+                    | OP_ASHR
+                    | OP_BF_UEXTRACT
+                    | OP_BF_SEXTRACT
+            )
+        };
+        let mut modelled_int_idxs: Vec<usize> = Vec::new();
+        for idx in fstart + 1..fend {
+            let i = insts[idx];
+            let o = ops_of(&w, i);
+            if is_modelled_int(i, o) {
+                int_dom.insert(o[1], IntInfo::EMPTY);
+                modelled_int_idxs.push(idx);
+            }
+        }
+        let get_i = |int_dom: &HashMap<u32, IntInfo>, id: u32| -> IntInfo {
+            if let Some(&bits) = const_int.get(&id) {
+                return IntInfo::exact(bits);
+            }
+            if let Some(&bits) = const_f32.get(&id) {
+                return IntInfo::exact(bits);
+            }
+            int_dom.get(&id).copied().unwrap_or(IntInfo::TOP)
+        };
+        if !modelled_int_idxs.is_empty() {
+            for _ in 0..MAX_ITERS {
+                let mut changed = false;
+                for &idx in &modelled_int_idxs {
+                    let i = insts[idx];
+                    let o = ops_of(&w, i);
+                    let res = o[1];
+                    let new_i = match i.op {
+                        OP_PHI => o[2..]
+                            .chunks_exact(2)
+                            .fold(IntInfo::EMPTY, |acc, pair| acc.join(get_i(&int_dom, pair[0]))),
+                        OP_COPY_OBJECT | OP_BITCAST if o.len() == 3 => get_i(&int_dom, o[2]),
+                        OP_SELECT if o.len() == 5 => {
+                            if meta.false_id != 0 && o[2] == meta.false_id {
+                                get_i(&int_dom, o[4])
+                            } else if true_id != 0 && o[2] == true_id {
+                                get_i(&int_dom, o[3])
+                            } else {
+                                get_i(&int_dom, o[3]).join(get_i(&int_dom, o[4]))
+                            }
+                        }
+                        OP_BITWISE_AND if o.len() == 4 => {
+                            int_and(get_i(&int_dom, o[2]), get_i(&int_dom, o[3]))
+                        }
+                        OP_BITWISE_OR if o.len() == 4 => {
+                            int_or(get_i(&int_dom, o[2]), get_i(&int_dom, o[3]))
+                        }
+                        OP_BITWISE_XOR if o.len() == 4 => {
+                            int_xor(get_i(&int_dom, o[2]), get_i(&int_dom, o[3]))
+                        }
+                        OP_NOT if o.len() == 3 => int_not(get_i(&int_dom, o[2])),
+                        OP_SHL if o.len() == 4 => match get_i(&int_dom, o[3]).as_const() {
+                            Some(s) => int_shl(get_i(&int_dom, o[2]), s),
+                            None => IntInfo::TOP,
+                        },
+                        OP_LSHR if o.len() == 4 => match get_i(&int_dom, o[3]).as_const() {
+                            Some(s) => int_lshr(get_i(&int_dom, o[2]), s),
+                            None => IntInfo::TOP,
+                        },
+                        OP_ASHR if o.len() == 4 => match get_i(&int_dom, o[3]).as_const() {
+                            Some(s) => int_ashr(get_i(&int_dom, o[2]), s),
+                            None => IntInfo::TOP,
+                        },
+                        OP_BF_UEXTRACT if o.len() == 5 => {
+                            match (get_i(&int_dom, o[3]).as_const(), get_i(&int_dom, o[4]).as_const()) {
+                                (Some(off), Some(cnt)) => int_bf_uextract(get_i(&int_dom, o[2]), off, cnt),
+                                _ => IntInfo::TOP,
+                            }
+                        }
+                        OP_BF_SEXTRACT if o.len() == 5 => {
+                            match (get_i(&int_dom, o[3]).as_const(), get_i(&int_dom, o[4]).as_const()) {
+                                (Some(off), Some(cnt)) => int_bf_sextract(get_i(&int_dom, o[2]), off, cnt),
+                                _ => IntInfo::TOP,
+                            }
+                        }
+                        _ => IntInfo::TOP,
+                    };
+                    let old = int_dom.get(&res).copied().unwrap_or(IntInfo::TOP);
+                    let count = int_changes.get(&res).copied().unwrap_or(0);
+                    let next = if count >= WIDEN_AFTER { old.widen(new_i) } else { old.join(new_i) };
+                    if next != old {
+                        int_dom.insert(res, next);
+                        int_changes.insert(res, count.saturating_add(1));
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+
         let mut dom: HashMap<u32, Domain> = HashMap::new();
         let mut changes: HashMap<u32, u8> = HashMap::new();
 
@@ -223,6 +560,9 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
             match i.op {
                 OP_PHI | OP_COPY_OBJECT | OP_BITCAST | OP_FNEGATE | OP_FADD | OP_FSUB | OP_FMUL
                 | OP_FDIV | OP_SELECT | OP_CONVERT_S_TO_F | OP_CONVERT_U_TO_F => true,
+                OP_COMPOSITE_EXTRACT if o.len() == 4 && o[3] <= 1 && unpack_half.contains_key(&o[2]) => {
+                    true
+                }
                 OP_EXT_INST if o.len() >= 5 && meta.glsl_id != 0 && o[2] == meta.glsl_id => {
                     matches!(
                         o[3],
@@ -285,10 +625,10 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
                         let s = resolve_f32(o[2]);
                         if type_of.get(&s).copied() == Some(f32_ty) {
                             get_d(&dom, s)
-                        } else if let Some(&c) = meta.const_u32.get(&s) {
+                        } else if let Some(&c) = const_int.get(&s) {
                             Domain::from_bits(c)
-                        } else if let Some(&c) = meta.const_i32_bits.get(&s) {
-                            Domain::from_bits(c)
+                        } else if let Some(&ii) = int_dom.get(&s) {
+                            known_bits_domain(ii)
                         } else {
                             Domain::TOP
                         }
@@ -321,11 +661,27 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
                             get_d(&dom, o[3]).join(get_d(&dom, o[4]))
                         }
                     }
-                    OP_CONVERT_S_TO_F if o.len() == 3 => Domain::from_bits(0)
-                        .join(Domain::from_bits((-2_147_483_648.0f32).to_bits()))
-                        .join(Domain::from_bits(2_147_483_648.0f32.to_bits())),
-                    OP_CONVERT_U_TO_F if o.len() == 3 => Domain::from_bits(0)
-                        .join(Domain::from_bits(4_294_967_296.0f32.to_bits())),
+                    OP_CONVERT_S_TO_F if o.len() == 3 => {
+                        let ii = get_i(&int_dom, o[2]);
+                        i32_range_to_f32_domain(ii.s_lo, ii.s_hi)
+                    }
+                    OP_CONVERT_U_TO_F if o.len() == 3 => {
+                        let ii = get_i(&int_dom, o[2]);
+                        u32_range_to_f32_domain(ii.u_lo, ii.u_hi)
+                    }
+                    OP_COMPOSITE_EXTRACT if o.len() == 4 && o[3] <= 1 => {
+                        if let Some(&src) = unpack_half.get(&o[2]) {
+                            let ii = get_i(&int_dom, src);
+                            let half = if o[3] == 0 {
+                                int_and(ii, IntInfo::exact(0xffff))
+                            } else {
+                                int_lshr(ii, 16)
+                            };
+                            cvt_f32_f16_domain(half)
+                        } else {
+                            Domain::TOP
+                        }
+                    }
                     OP_EXT_INST if o.len() >= 5 && meta.glsl_id != 0 && o[2] == meta.glsl_id => {
                         match o[3] {
                             GLSL_FABS if o.len() == 5 => get_d(&dom, o[4]).apply_mods(true, false),
@@ -537,6 +893,155 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
             let made = super::legacy_one_side::rewrites(&w, &insts, (fstart, fend), &ids, |x| get_d(&dom, x), &mut bound);
             any_change |= !made.is_empty();
             replaced.extend(made.into_iter().filter(|(k, _)| !drop_inst.contains(k)));
+        }
+
+        // After `legacy_one_side` (which matches `FAbs(x) < 2^-126`), simplify remaining
+        // undecorated `FAbs(x) < 2^-126` into `OpFOrdEqual(x, +0.0)` when `x` can never be
+        // a nonzero subnormal (`±0.0`, normals, `±inf`, `NaN` all give the exact same result).
+        let mut no_subnorm: HashSet<u32> = HashSet::new();
+        let bit_no_subnorm = |bits: u32| (bits & 0x7fff_ffff) == 0 || (bits >> 23 & 0xff) != 0;
+        for (&id, &bits) in &const_f32 {
+            if bit_no_subnorm(bits) {
+                no_subnorm.insert(id);
+            }
+        }
+        let mut ns_cands: Vec<usize> = Vec::new();
+        for idx in fstart + 1..fend {
+            if drop_inst.contains(&idx) || replaced.contains_key(&idx) {
+                continue;
+            }
+            let i = insts[idx];
+            let o = ops_of(&w, i);
+            if o.len() < 2 || o[0] != f32_ty {
+                continue;
+            }
+            let res = o[1];
+            match i.op {
+                OP_CONVERT_U_TO_F | OP_CONVERT_S_TO_F => {
+                    no_subnorm.insert(res);
+                }
+                OP_COMPOSITE_EXTRACT if o.len() == 4 && o[3] <= 1 && unpack_half.contains_key(&o[2]) => {
+                    no_subnorm.insert(res);
+                }
+                OP_BITCAST if o.len() == 3 => {
+                    let s = resolve_f32(o[2]);
+                    if let Some(&c) = const_int.get(&s) {
+                        if bit_no_subnorm(c) {
+                            no_subnorm.insert(res);
+                        }
+                    } else if let Some(&ii) = int_dom.get(&s)
+                        && ((ii.ones & 0x7f80_0000) != 0 || (ii.zeros & 0x007f_ffff) == 0x007f_ffff)
+                    {
+                        no_subnorm.insert(res);
+                    } else if type_of.get(&s).copied() == Some(f32_ty) {
+                        ns_cands.push(idx);
+                    }
+                }
+                OP_EXT_INST if o.len() >= 5 && meta.glsl_id != 0 && o[2] == meta.glsl_id => {
+                    match o[3] {
+                        GLSL_FLOOR | GLSL_CEIL | GLSL_TRUNC | GLSL_ROUND_EVEN | GLSL_INVERSE_SQRT
+                        | GLSL_SQRT => {
+                            no_subnorm.insert(res);
+                        }
+                        GLSL_FABS | GLSL_NMIN | GLSL_NMAX | GLSL_NCLAMP => ns_cands.push(idx),
+                        _ => {}
+                    }
+                }
+                OP_FNEGATE | OP_COPY_OBJECT | OP_SELECT | OP_PHI => ns_cands.push(idx),
+                _ => {}
+            }
+        }
+        for _ in 0..MAX_ITERS {
+            let mut chg = false;
+            for &idx in &ns_cands {
+                let i = insts[idx];
+                let o = ops_of(&w, i);
+                let res = o[1];
+                if no_subnorm.contains(&res) {
+                    continue;
+                }
+                let ok = match i.op {
+                    OP_FNEGATE | OP_COPY_OBJECT if o.len() == 3 => no_subnorm.contains(&o[2]),
+                    OP_BITCAST if o.len() == 3 => no_subnorm.contains(&resolve_f32(o[2])),
+                    OP_SELECT if o.len() == 5 => {
+                        no_subnorm.contains(&o[3]) && no_subnorm.contains(&o[4])
+                    }
+                    OP_PHI if o.len() >= 4 => {
+                        let mut any_other = false;
+                        let all_ok = o[2..].chunks_exact(2).all(|p| {
+                            if p[0] == res {
+                                true
+                            } else {
+                                any_other = true;
+                                no_subnorm.contains(&p[0])
+                            }
+                        });
+                        any_other && all_ok
+                    }
+                    OP_EXT_INST if o.len() >= 5 && meta.glsl_id != 0 && o[2] == meta.glsl_id => {
+                        match o[3] {
+                            GLSL_FABS if o.len() == 5 => no_subnorm.contains(&o[4]),
+                            GLSL_NMIN | GLSL_NMAX if o.len() == 6 => {
+                                no_subnorm.contains(&o[4]) && no_subnorm.contains(&o[5])
+                            }
+                            GLSL_NCLAMP if o.len() == 7 => {
+                                no_subnorm.contains(&o[4])
+                                    && no_subnorm.contains(&o[5])
+                                    && no_subnorm.contains(&o[6])
+                            }
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                };
+                if ok {
+                    no_subnorm.insert(res);
+                    chg = true;
+                }
+            }
+            if !chg {
+                break;
+            }
+        }
+        let mut ensure_zero_f32 = |bound: &mut u32, new_consts: &mut Vec<Vec<u32>>| -> u32 {
+            if zero_f32_id == 0 {
+                let id = *bound;
+                *bound += 1;
+                new_consts.push(encode(OP_CONSTANT, &[f32_ty, id, 0]));
+                zero_f32_id = id;
+            }
+            zero_f32_id
+        };
+        for idx in fstart + 1..fend {
+            if drop_inst.contains(&idx) || replaced.contains_key(&idx) {
+                continue;
+            }
+            let i = insts[idx];
+            if i.op != OP_FORD_LT {
+                continue;
+            }
+            let o = ops_of(&w, i);
+            if o.len() != 4 || o[0] != meta.bool_ty || meta.decorated.contains(&o[1]) {
+                continue;
+            }
+            if type_of.get(&o[2]).copied() != Some(f32_ty)
+                || type_of.get(&o[3]).copied() != Some(f32_ty)
+            {
+                continue;
+            }
+            if const_f32.get(&resolve_f32(o[3])) != Some(&f32::MIN_POSITIVE.to_bits()) {
+                continue;
+            }
+            let Some(&abs_arg) = fabs_src.get(&resolve_f32(o[2])) else {
+                continue;
+            };
+            let arg = resolve_f32(abs_arg);
+            if type_of.get(&arg).copied() != Some(f32_ty) || !no_subnorm.contains(&arg) {
+                continue;
+            }
+            let zid = ensure_zero_f32(&mut bound, &mut new_consts);
+            replaced.insert(idx, encode(OP_FORD_EQ, &[meta.bool_ty, o[1], arg, zid]));
+            any_change = true;
         }
     }
 

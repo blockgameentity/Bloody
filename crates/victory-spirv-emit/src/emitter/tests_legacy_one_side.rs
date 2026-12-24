@@ -163,3 +163,193 @@ fn a_reader_that_tells_a_nan_from_a_zero_keeps_the_test() {
         assert!(!got.is_nan(), "{name}: inf * 0 is +0, got {got}");
     }
 }
+
+#[test]
+fn nmax_with_nonneg_poszero_dynamic_operand_drops_the_test() {
+    flushing_host();
+    let v6 = 262u32;
+    let make_neg = |x: u32, y: u32, z: u32| {
+        let mut p = opaque(4, x);
+        p.extend(opaque(5, y));
+        p.extend(opaque(6, z));
+        p.extend([
+            vop1(0x01, 7, v6), // v_mov_b32 v7, v6
+            vop3(0x107, 8, [V4, V5, 0]),
+            vop2(0x10, DST, 256 + 7, V8),
+            mov(8, 0),
+        ]);
+        p
+    };
+    assert!(
+        count(&module(&make_neg(0x3fc0_0000, 0x4010_0000, 0xbf80_0000)), OP_SELECT, None) >= 1,
+        "negative-capable dynamic operand must keep the test"
+    );
+
+    // Directly test legacy_one_side::rewrites with SPIR-V NMax(|v6|, p), NClamp(p, |v6|, v7),
+    // FOrdGTE/LTE(p, 0.5 / 0.0), and Select/Phi forwarding.
+    use victory_spirv::builder::Builder;
+    use victory_spirv::enums::{Decoration, StorageClass};
+    use victory_spirv::ops::{
+        AddressingModel, Capability, ExecutionMode, ExecutionModel, MemoryModel, Op,
+    };
+    use victory_spirv::parse::parse;
+
+    let build = |kind: &str| {
+        let mut b = Builder::new();
+        b.capability(Capability::Shader);
+        b.capability(Capability::PhysicalStorageBufferAddresses);
+        b.capability(Capability::Int64);
+        b.extension("SPV_KHR_physical_storage_buffer");
+        let glsl = b.ext_inst_import("GLSL.std.450");
+        b.memory_model(AddressingModel::PhysicalStorageBuffer64, MemoryModel::Glsl450);
+
+        let void = b.void();
+        let bool_ = b.bool();
+        let u32_ = b.int(32, false);
+        let u64_ = b.int(64, false);
+        let f32_ = b.float(32);
+        let arr = b.runtime_array(u64_);
+        b.decorate(arr, Decoration::ArrayStride, &[8]);
+        let st = b.struct_of(&[arr]);
+        b.decorate(st, Decoration::Block, &[]);
+        b.decorate_offset(st, 0, 0);
+        let sb = b.variable(st, StorageClass::StorageBuffer, None);
+        b.decorate(sb, Decoration::DescriptorSet, &[0]);
+        b.decorate(sb, Decoration::Binding, &[0]);
+        let main_id = b.id();
+        b.entry_point(ExecutionModel::GlCompute, main_id, "main", &[]);
+        b.execution_mode(main_id, ExecutionMode::LocalSize, &[1, 1, 1]);
+        let (f, _) = b.function_with_params_at(main_id, "main", void, &[], 0);
+        let z_u32 = b.constant_u32(0);
+        let ptr_sb = b.pointer(StorageClass::StorageBuffer, u64_);
+        let load_f32 = |b: &mut Builder, slot: u32| {
+            let s = b.constant_u32(slot);
+            let ac = b.access_chain(ptr_sb, sb, &[z_u32, s]);
+            let v = b.load(u64_, ac);
+            let u = b.uconvert(u32_, v);
+            b.bitcast(f32_, u)
+        };
+        let a = load_f32(&mut b, 0);
+        let c = load_f32(&mut b, 1);
+        let d = load_f32(&mut b, 2);
+        let out_slot = b.constant_u32(3);
+        let out_ac = b.access_chain(ptr_sb, sb, &[z_u32, out_slot]);
+        let out_addr = b.load(u64_, out_ac);
+
+        let zero_f = b.constant_f32(0.0);
+        let half_f = b.constant_f32(0.5);
+        let min_pos = b.constant_f32(f32::MIN_POSITIVE);
+        let abs_a = b.ext_inst(f32_, glsl, 4, &[a]);
+        let abs_c = b.ext_inst(f32_, glsl, 4, &[c]);
+        let z_a = b.ford_less_than(bool_, abs_a, min_pos);
+        let z_c = b.ford_less_than(bool_, abs_c, min_pos);
+        let cond = b.logical_or(bool_, z_a, z_c);
+        let raw_mul = b.fmul(f32_, a, c);
+        let prod = b.select(f32_, cond, zero_f, raw_mul);
+
+        let res_f = match kind {
+            "nmax_nonnan_nonneg" => {
+                // ConvertUToF(bitcast(d)) is non-NaN, >= 0.0, and never -0.0.
+                let du = b.bitcast(u32_, d);
+                let u_f = b.convert_u_to_f(f32_, du);
+                b.ext_inst(f32_, glsl, 80, &[u_f, prod])
+            }
+            "nmax_abs_nan_capable" => {
+                // |d| may be NaN; NMax(NaN, NaN) != NMax(NaN, +0.0) so guard must stay.
+                let abs_d = b.ext_inst(f32_, glsl, 4, &[d]);
+                b.ext_inst(f32_, glsl, 80, &[abs_d, prod])
+            }
+            "nmax_abs_floored" => {
+                // When the NMax(|d|, prod) result itself is floored, prod is floored too.
+                let abs_d = b.ext_inst(f32_, glsl, 4, &[d]);
+                let inner = b.ext_inst(f32_, glsl, 80, &[abs_d, prod]);
+                b.ext_inst(f32_, glsl, 80, &[inner, zero_f])
+            }
+            "nmax_neg" => b.ext_inst(f32_, glsl, 80, &[d, prod]),
+            "nclamp_nonnan_nonneg" => {
+                let du = b.bitcast(u32_, d);
+                let u_f = b.convert_u_to_f(f32_, du);
+                b.ext_inst(f32_, glsl, 81, &[prod, u_f, half_f])
+            }
+            "nclamp_abs_nan_capable" => {
+                let abs_d = b.ext_inst(f32_, glsl, 4, &[d]);
+                b.ext_inst(f32_, glsl, 81, &[prod, abs_d, half_f])
+            }
+            "gte_pos" => {
+                let cmp = b.ford_greater_than_equal(bool_, prod, half_f);
+                b.select(f32_, cmp, half_f, zero_f)
+            }
+            "lte_pos" => {
+                let cmp = b.ford_less_than_equal(bool_, half_f, prod);
+                b.select(f32_, cmp, half_f, zero_f)
+            }
+            "gte_zero" => {
+                let cmp = b.ford_greater_than_equal(bool_, prod, zero_f);
+                b.select(f32_, cmp, half_f, zero_f)
+            }
+            "select_floor" => {
+                let cnd = b.ford_less_than(bool_, zero_f, d);
+                let sel = b.select(f32_, cnd, prod, zero_f);
+                b.ext_inst(f32_, glsl, 80, &[sel, zero_f])
+            }
+            "phi_floor" => {
+                let cnd = b.ford_less_than(bool_, zero_f, d);
+                let bb_t = b.reserve_label();
+                let bb_f = b.reserve_label();
+                let bb_m = b.reserve_label();
+                b.selection_merge(bb_m, 0);
+                b.branch_conditional(cnd, bb_t, bb_f);
+                b.label(bb_t.label);
+                b.branch(bb_m);
+                b.label(bb_f.label);
+                b.branch(bb_m);
+                b.label(bb_m.label);
+                let ph = b.phi(f32_, &[(prod, bb_t), (zero_f, bb_f)]);
+                b.ext_inst(f32_, glsl, 80, &[ph, zero_f])
+            }
+            _ => unreachable!(),
+        };
+        let p_out = b.pointer(StorageClass::PhysicalStorageBuffer, u32_);
+        let ptr = b.convert_u_to_ptr(p_out, out_addr);
+        let res_u = b.bitcast(u32_, res_f);
+        b.store_aligned(ptr, res_u, 4);
+        b.return_void();
+        b.end_function(f);
+        b.finish()
+    };
+
+    let cnt_fma = |m: &[u8]| {
+        parse(m)
+            .unwrap()
+            .iter()
+            .filter(|i| i.op == Op::ExtInst as u32 && i.operands.get(3).copied() == Some(50))
+            .count()
+    };
+
+    for (kind, expect_drop) in [
+        ("nmax_nonnan_nonneg", true),
+        ("nmax_abs_nan_capable", false),
+        ("nmax_abs_floored", true),
+        ("nmax_neg", false),
+        ("nclamp_nonnan_nonneg", true),
+        ("nclamp_abs_nan_capable", false),
+        ("gte_pos", true),
+        ("lte_pos", true),
+        ("gte_zero", false),
+        ("select_floor", true),
+        ("phi_floor", true),
+    ] {
+        let before = build(kind);
+        assert!(crate::validate::validate(&before).reason().is_none(), "{kind} invalid before");
+        let after = super::finite_flow_spv::run(&before);
+        if expect_drop {
+            let after = after.unwrap_or_else(|| panic!("{kind}: expected legacy_one_side rewrite"));
+            assert!(crate::validate::validate(&after).reason().is_none(), "{kind} invalid after");
+            assert_eq!(cnt_fma(&after), 1, "{kind}: product must simplify to FMA");
+        } else {
+            let fmas = after.as_deref().map(cnt_fma).unwrap_or(0);
+            assert_eq!(fmas, 0, "{kind}: guard must stay");
+        }
+    }
+}
+

@@ -511,7 +511,7 @@ fn f16_to_f32_sub_scale() -> f32 {
     F16_MIN_SUB_F32
 }
 
-fn cvt_f32_f16_domain(info: IntInfo) -> Domain {
+pub(super) fn cvt_f32_f16_domain(info: IntInfo) -> Domain {
     if info.empty {
         return Domain::EMPTY;
     }
@@ -563,7 +563,7 @@ fn cvt_f32_f16_domain(info: IntInfo) -> Domain {
     }
 }
 
-fn known_bits_domain(info: IntInfo) -> Domain {
+pub(super) fn known_bits_domain(info: IntInfo) -> Domain {
     if info.empty {
         return Domain::EMPTY;
     }
@@ -603,6 +603,49 @@ fn known_bits_domain(info: IntInfo) -> Domain {
         out.hi = 0.0;
     }
     out
+}
+
+pub(super) fn u32_range_to_f32_domain(u_lo: u32, u_hi: u32) -> Domain {
+    if u_lo > u_hi {
+        return Domain::EMPTY;
+    }
+    let lo = norm_zero(round_down_f32(u_lo as f64));
+    let hi = norm_zero(round_up_f32(u_hi as f64));
+    let min_abs = if u_lo == 0 { 0.0 } else { lo.max(f32::MIN_POSITIVE) };
+    Domain {
+        lo,
+        hi,
+        min_abs,
+        empty: false,
+        may_nan: false,
+        may_neg_zero: false,
+        may_zero_or_denorm: u_lo == 0,
+    }
+}
+
+pub(super) fn i32_range_to_f32_domain(s_lo: i32, s_hi: i32) -> Domain {
+    if s_lo > s_hi {
+        return Domain::EMPTY;
+    }
+    let lo = norm_zero(round_down_f32(s_lo as f64));
+    let hi = norm_zero(round_up_f32(s_hi as f64));
+    let may_zero_or_denorm = s_lo <= 0 && s_hi >= 0;
+    let min_abs = if may_zero_or_denorm {
+        0.0
+    } else if s_lo > 0 {
+        lo.max(f32::MIN_POSITIVE)
+    } else {
+        (-hi).max(f32::MIN_POSITIVE)
+    };
+    Domain {
+        lo,
+        hi,
+        min_abs,
+        empty: false,
+        may_nan: false,
+        may_neg_zero: false,
+        may_zero_or_denorm,
+    }
 }
 
 pub(super) fn add_domain(a: Domain, b: Domain) -> Domain {
@@ -804,7 +847,7 @@ pub(super) fn mul_domain(a: Domain, b: Domain) -> Domain {
     out
 }
 
-fn legacy_mul_domain(a: Domain, b: Domain) -> Domain {
+pub(super) fn legacy_mul_domain(a: Domain, b: Domain) -> Domain {
     if a.empty || b.empty {
         return Domain::EMPTY;
     }
@@ -837,6 +880,34 @@ fn legacy_mul_domain(a: Domain, b: Domain) -> Domain {
                 d.may_zero_or_denorm = true;
             }
             return d;
+        }
+        if !a.may_nan && !b.may_nan {
+            if (a.lo >= 0.0 && b.hi <= 0.0) || (a.hi <= 0.0 && b.lo >= 0.0) {
+                let (pos, neg) = if a.lo >= 0.0 { (a, b) } else { (b, a) };
+                let lo = if pos.hi.is_finite() && neg.lo.is_finite() {
+                    norm_zero(round_down_f32(pos.hi as f64 * neg.lo as f64))
+                } else {
+                    f32::NEG_INFINITY
+                };
+                return Domain {
+                    lo,
+                    hi: 0.0,
+                    min_abs: 0.0,
+                    empty: false,
+                    may_nan: false,
+                    may_neg_zero: true,
+                    may_zero_or_denorm: true,
+                };
+            }
+            return Domain {
+                lo: f32::NEG_INFINITY,
+                hi: f32::INFINITY,
+                min_abs: 0.0,
+                empty: false,
+                may_nan: false,
+                may_neg_zero: true,
+                may_zero_or_denorm: true,
+            };
         }
         return Domain::TOP;
     }
