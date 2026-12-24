@@ -3,13 +3,21 @@
 //! 64 cache-line-aligned `RwLock` shards backed by `FxHashMap`, keyed by
 //! `(key * phi) >> 58`.
 //!
+//! A second set of shards maps an image's raw handle back to the keys holding
+//! it ([`ImageIndex`]), so `key_of_image` does not scan the table. It is changed
+//! under the key shard's write lock (lock order: key shard, then image shard;
+//! a lookup takes the image shard alone).
+//!
 //! Each multi-key or full-table caller locks one shard at a time and drops it
 //! before touching any other table (`UPLOADED`, `DESCRIPTIONS`, or another
 //! shard), preserving deadlock-free lock ordering.
 
+use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicUsize, Ordering::{Acquire, Release}};
 
-use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+#[cfg(test)]
+use parking_lot::RwLockWriteGuard;
+use parking_lot::{RwLock, RwLockReadGuard};
 use rustc_hash::FxHashMap;
 
 use crate::counters::lockstat::LockStat;
@@ -18,39 +26,130 @@ use super::Target;
 
 pub(crate) const SHARDS: usize = 256;
 
-type ShardMap = Option<FxHashMap<usize, Target>>;
+type ShardMap<V> = Option<FxHashMap<usize, V>>;
+
+/// What the table needs of a value: the raw handle of the image it holds. The
+/// same image may be held under several keys.
+pub(crate) trait HasImage {
+    fn image_raw(&self) -> u64;
+}
+
+impl HasImage for Target {
+    #[inline]
+    fn image_raw(&self) -> u64 {
+        victory_vulkan::stream::handles::image_raw(self.image.handle())
+    }
+}
+
+/// The keys holding one image. `rest` allocates only for a shared image.
+struct Keys {
+    first: usize,
+    rest: Vec<usize>,
+}
 
 #[repr(align(64))]
-struct Shard {
-    map: RwLock<ShardMap>,
+struct ImageShard(RwLock<Option<FxHashMap<u64, Keys>>>);
+
+/// Image raw handle -> the keys whose value holds it.
+struct ImageIndex {
+    shards: [ImageShard; SHARDS],
+}
+
+impl ImageIndex {
+    const fn new() -> Self {
+        Self { shards: [const { ImageShard(RwLock::new(None)) }; SHARDS] }
+    }
+
+    fn add(&self, raw: u64, key: usize) {
+        let mut guard = self.shards[shard_of(raw)].0.write();
+        match guard.get_or_insert_with(FxHashMap::default).entry(raw) {
+            Entry::Vacant(slot) => {
+                slot.insert(Keys { first: key, rest: Vec::new() });
+            }
+            Entry::Occupied(mut slot) => slot.get_mut().rest.push(key),
+        }
+    }
+
+    fn drop_key(&self, raw: u64, key: usize) {
+        let mut guard = self.shards[shard_of(raw)].0.write();
+        let Some(map) = guard.as_mut() else { return };
+        let Entry::Occupied(mut slot) = map.entry(raw) else { return };
+        let keys = slot.get_mut();
+        if keys.first != key {
+            keys.rest.retain(|&other| other != key);
+        } else if let Some(next) = keys.rest.pop() {
+            keys.first = next;
+        } else {
+            slot.remove();
+        }
+    }
+
+    /// The key of lowest `(shard, key)` holding `raw`: a table scan visits the
+    /// shards in that order, and a shared image has no other order to keep.
+    fn get(&self, raw: u64) -> Option<usize> {
+        let guard = self.shards[shard_of(raw)].0.read();
+        let keys = guard.as_ref()?.get(&raw)?;
+        std::iter::once(keys.first)
+            .chain(keys.rest.iter().copied())
+            .min_by_key(|&key| (shard_of(key as u64), key))
+    }
+
+    fn shrink(&self) {
+        for shard in &self.shards {
+            if let Some(map) = shard.0.write().as_mut()
+                && map.capacity() > map.len().saturating_mul(4).max(64)
+            {
+                map.shrink_to(map.len().saturating_mul(2).max(32));
+            }
+        }
+    }
+}
+
+#[inline]
+const fn shard_of(key: u64) -> usize {
+    (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize
+}
+
+#[repr(align(64))]
+struct Shard<V> {
+    map: RwLock<ShardMap<V>>,
     count: AtomicUsize,
 }
 
-pub(crate) struct ShardedTargets {
-    shards: [Shard; SHARDS],
+pub(crate) struct ShardedTargets<V = Target> {
+    shards: [Shard<V>; SHARDS],
+    images: ImageIndex,
     stat: LockStat,
 }
 
-impl ShardedTargets {
+impl<V: HasImage + 'static> ShardedTargets<V> {
     pub(crate) const fn new(name: &'static str) -> Self {
         Self {
             shards: [const { Shard { map: RwLock::new(None), count: AtomicUsize::new(0) } }; SHARDS],
+            images: ImageIndex::new(),
             stat: LockStat::new(name),
         }
     }
 
-    #[inline]
-    pub(crate) const fn shard_idx(key: usize) -> usize {
-        ((key as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize
+    /// The key holding the image `raw`, without touching the key shards.
+    pub(crate) fn key_of_image(&self, raw: u64) -> Option<usize> {
+        self.images.get(raw)
     }
 
     #[inline]
-    pub(crate) fn read_shard(&'static self, key: usize) -> RwLockReadGuard<'static, ShardMap> {
+    pub(crate) const fn shard_idx(key: usize) -> usize {
+        shard_of(key as u64)
+    }
+
+    #[inline]
+    pub(crate) fn read_shard(&'static self, key: usize) -> RwLockReadGuard<'static, ShardMap<V>> {
         self.stat.read(&self.shards[Self::shard_idx(key)].map)
     }
 
-    #[inline]
-    pub(crate) fn write_shard(&'static self, key: usize) -> RwLockWriteGuard<'static, ShardMap> {
+    /// Tests hold a shard with this. Nothing else may: a change made through
+    /// the guard would miss the image index.
+    #[cfg(test)]
+    pub(crate) fn write_shard(&'static self, key: usize) -> RwLockWriteGuard<'static, ShardMap<V>> {
         self.stat.write(&self.shards[Self::shard_idx(key)].map)
     }
 
@@ -67,7 +166,7 @@ impl ShardedTargets {
     }
 
     #[inline]
-    pub(crate) fn with_ref<R>(&'static self, key: usize, f: impl FnOnce(&Target) -> R) -> Option<R> {
+    pub(crate) fn with_ref<R>(&'static self, key: usize, f: impl FnOnce(&V) -> R) -> Option<R> {
         let shard = &self.shards[Self::shard_idx(key)];
         if shard.count.load(Acquire) == 0 {
             return None;
@@ -81,7 +180,7 @@ impl ShardedTargets {
     pub(crate) fn with_mut<R>(
         &'static self,
         key: usize,
-        f: impl FnOnce(&mut Target) -> R,
+        f: impl FnOnce(&mut V) -> R,
     ) -> Option<R> {
         let shard = &self.shards[Self::shard_idx(key)];
         if shard.count.load(Acquire) == 0 {
@@ -89,23 +188,32 @@ impl ShardedTargets {
         }
         let mut guard = self.stat.write(&shard.map);
         let target = guard.as_mut()?.get_mut(&key)?;
-        Some(f(target))
+        let before = target.image_raw();
+        let out = f(target);
+        let after = target.image_raw();
+        if after != before {
+            self.images.drop_key(before, key);
+            self.images.add(after, key);
+        }
+        Some(out)
     }
 
     /// Inserts `candidate` at `key` unless already present; never replaces.
     /// Returns `Some(candidate)` if it lost the race.
-    pub(crate) fn insert_first(&'static self, key: usize, candidate: Target) -> Option<Target> {
+    pub(crate) fn insert_first(&'static self, key: usize, candidate: V) -> Option<V> {
         let shard = &self.shards[Self::shard_idx(key)];
         let mut guard = self.stat.write(&shard.map);
         let map = guard.get_or_insert_with(FxHashMap::default);
+        let raw = candidate.image_raw();
         let lost = super::keep::keep_first(map, key, candidate);
         if lost.is_none() {
+            self.images.add(raw, key);
             shard.count.store(map.len(), Release);
         }
         lost
     }
 
-    pub(crate) fn remove(&'static self, key: usize) -> Option<Target> {
+    pub(crate) fn remove(&'static self, key: usize) -> Option<V> {
         let shard = &self.shards[Self::shard_idx(key)];
         if shard.count.load(Acquire) == 0 {
             return None;
@@ -113,7 +221,8 @@ impl ShardedTargets {
         let mut guard = self.stat.write(&shard.map);
         let map = guard.as_mut()?;
         let removed = map.remove(&key);
-        if removed.is_some() {
+        if let Some(value) = &removed {
+            self.images.drop_key(value.image_raw(), key);
             shard.count.store(map.len(), Release);
         }
         removed
@@ -122,7 +231,7 @@ impl ShardedTargets {
     /// Visits every live `(key, &Target)` across all shards, locking one shard
     /// at a time. Callers must NOT acquire `UPLOADED`/`DESCRIPTIONS` or another
     /// shard inside `f`.
-    pub(crate) fn for_each(&'static self, mut f: impl FnMut(usize, &Target)) {
+    pub(crate) fn for_each(&'static self, mut f: impl FnMut(usize, &V)) {
         for shard in &self.shards {
             if shard.count.load(Acquire) == 0 {
                 continue;
@@ -136,25 +245,8 @@ impl ShardedTargets {
         }
     }
 
-    /// Finds the first `Some(r)` across all shards, locking one shard at a time.
-    pub(crate) fn find_map<R>(&'static self, mut f: impl FnMut(usize, &Target) -> Option<R>) -> Option<R> {
-        for shard in &self.shards {
-            if shard.count.load(Acquire) == 0 {
-                continue;
-            }
-            let guard = self.stat.read(&shard.map);
-            if let Some(map) = guard.as_ref() {
-                for (&key, target) in map {
-                    if let Some(found) = f(key, target) {
-                        return Some(found);
-                    }
-                }
-            }
-        }
-        None
-    }
-
     pub(crate) fn shrink(&'static self) {
+        self.images.shrink();
         for shard in &self.shards {
             if shard.count.load(Acquire) == 0 {
                 continue;
@@ -177,8 +269,8 @@ mod tests {
 
     #[test]
     fn shards_are_cache_line_aligned() {
-        assert_eq!(std::mem::align_of::<Shard>(), 64);
-        assert_eq!(std::mem::size_of::<Shard>() % 64, 0);
+        assert_eq!(std::mem::align_of::<Shard<Target>>(), 64);
+        assert_eq!(std::mem::size_of::<Shard<Target>>() % 64, 0);
     }
 
     #[test]
@@ -187,7 +279,7 @@ mod tests {
         // 4 KiB and 64 KiB strided console addresses should hit every shard.
         for i in 0..1024usize {
             let addr = 0x2000_0000_0000usize + i * 0x1_0000;
-            hit[ShardedTargets::shard_idx(addr)] = true;
+            hit[<ShardedTargets>::shard_idx(addr)] = true;
         }
         let distinct = hit.iter().filter(|&&h| h).count();
         assert_eq!(distinct, SHARDS, "expected all {SHARDS} shards covered, got {distinct}");
@@ -199,11 +291,11 @@ mod tests {
         let k0 = 0x1000_0000usize;
         let k1 = (1usize..1024)
             .map(|i| k0 + i * 0x1000)
-            .find(|&k| ShardedTargets::shard_idx(k) != ShardedTargets::shard_idx(k0))
+            .find(|&k| <ShardedTargets>::shard_idx(k) != <ShardedTargets>::shard_idx(k0))
             .unwrap();
         // Holding k0's shard exclusively must allow try_write on k1's shard.
         let _g0 = super::super::TARGETS.write_shard(k0);
-        let idx1 = ShardedTargets::shard_idx(k1);
+        let idx1 = <ShardedTargets>::shard_idx(k1);
         let g1 = super::super::TARGETS.shards[idx1].map.try_write();
         assert!(g1.is_some(), "disjoint shard must remain unlocked while another shard is held");
     }
@@ -211,7 +303,7 @@ mod tests {
     #[test]
     fn concurrent_readers_share_same_shard_and_exclude_writers() {
         let key = 0x3000_0000usize;
-        let idx = ShardedTargets::shard_idx(key);
+        let idx = <ShardedTargets>::shard_idx(key);
         let readers = 4;
         let barrier = Barrier::new(readers);
 
@@ -249,7 +341,7 @@ mod tests {
                 s.spawn(move || {
                     for i in 0..256usize {
                         let key = 0x4000_0000usize + (t * 256 + i) * 0x1000;
-                        let idx = ShardedTargets::shard_idx(key);
+                        let idx = <ShardedTargets>::shard_idx(key);
                         {
                             let mut w = shards_ref[idx].0.write();
                             let map = w.get_or_insert_with(FxHashMap::default);
@@ -282,5 +374,87 @@ mod tests {
                 });
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod image_index_tests {
+    use super::*;
+
+    struct Fake(u64);
+
+    impl HasImage for Fake {
+        fn image_raw(&self) -> u64 {
+            self.0
+        }
+    }
+
+    #[test]
+    fn insert_replace_and_remove_keep_the_index_exact() {
+        static T: ShardedTargets<Fake> = ShardedTargets::new("test_images");
+        assert!(T.insert_first(1, Fake(0x10)).is_none());
+        assert_eq!(T.key_of_image(0x10), Some(1));
+        // A lost race indexes nothing.
+        assert!(T.insert_first(1, Fake(0x20)).is_some());
+        assert_eq!((T.key_of_image(0x10), T.key_of_image(0x20)), (Some(1), None));
+        // A new image under the same key drops the old handle.
+        T.with_mut(1, |v| v.0 = 0x30).unwrap();
+        assert_eq!((T.key_of_image(0x10), T.key_of_image(0x30)), (None, Some(1)));
+        assert!(T.remove(1).is_some());
+        assert_eq!(T.key_of_image(0x30), None);
+        // Removed and inserted again (retire, then remake).
+        assert!(T.insert_first(1, Fake(0x40)).is_none());
+        T.shrink();
+        assert_eq!(T.key_of_image(0x40), Some(1));
+    }
+
+    #[test]
+    fn a_shared_image_stays_found_until_its_last_key_goes() {
+        static T: ShardedTargets<Fake> = ShardedTargets::new("test_shared");
+        let keys = [0x1000usize, 0x2000, 0x3000, 0x4000];
+        for &key in &keys {
+            T.insert_first(key, Fake(0x99));
+        }
+        let mut live = keys.to_vec();
+        live.sort_by_key(|&k| (shard_of(k as u64), k));
+        // The answer is what a scan in shard order would meet first; removing it
+        // hands over to the next holder.
+        for &key in &live {
+            assert_eq!(T.key_of_image(0x99), Some(key));
+            T.remove(key);
+        }
+        assert_eq!(T.key_of_image(0x99), None);
+        assert!(T.images.shards.iter().all(|s| s.0.read().as_ref().is_none_or(|m| m.is_empty())));
+    }
+
+    /// Prints the cost of one lookup by scan and by index at 36,000 entries:
+    /// `cargo nextest run -p victory-gpu scan_against_index --release --no-capture`.
+    #[test]
+    fn scan_against_index_at_36k_entries() {
+        static T: ShardedTargets<Fake> = ShardedTargets::new("test_bench");
+        const N: usize = 36_000;
+        for i in 0..N {
+            T.insert_first(0x2000_0000 + i * 0x1000, Fake(0x7000_0000 + i as u64 * 0x40));
+        }
+        let wanted: Vec<u64> = (0..200).map(|i| 0x7000_0000 + (i * 179 % N) as u64 * 0x40).collect();
+        let scan = std::time::Instant::now();
+        let by_scan: Vec<usize> = wanted
+            .iter()
+            .map(|&raw| {
+                let mut found = None;
+                T.for_each(|key, v| {
+                    if found.is_none() && v.0 == raw {
+                        found = Some(key);
+                    }
+                });
+                found.unwrap()
+            })
+            .collect();
+        let scan = scan.elapsed();
+        let index = std::time::Instant::now();
+        let by_index: Vec<usize> = wanted.iter().map(|&raw| T.key_of_image(raw).unwrap()).collect();
+        let index = index.elapsed();
+        assert_eq!(by_scan, by_index);
+        println!("36k entries, per lookup: scan {:?}, index {:?}", scan / 200, index / 200);
     }
 }

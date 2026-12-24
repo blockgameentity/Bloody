@@ -8,6 +8,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use ash::vk;
+
 use super::{PassRecord, PipelineMeta};
 
 fn flag(v: Option<bool>) -> char {
@@ -18,30 +20,45 @@ fn flag(v: Option<bool>) -> char {
     }
 }
 
-/// The state tag of one draw.
-pub(super) fn tag(
-    test: Option<bool>,
-    write: Option<bool>,
-    cmp: Option<&str>,
-    stencil: Option<bool>,
-    stencil_cmp: Option<&str>,
-    vz: Option<(f32, f32)>,
-) -> String {
-    let z = vz.map_or_else(|| "?".to_owned(), |(a, b)| format!("{a}..{b}"));
-    format!(
-        "T{} W{} {} S{} {} z={z}",
-        flag(test),
-        flag(write),
-        cmp.unwrap_or("none"),
-        flag(stencil),
-        stencil_cmp.unwrap_or("none"),
-    )
+/// `value` as the dump prints it, `none` when nothing set it.
+pub(super) fn named<T: std::fmt::Debug>(value: Option<T>) -> String {
+    value.map_or_else(|| "none".to_owned(), |v| format!("{v:?}"))
+}
+
+/// The state of one draw, kept as values: it is turned into text only when the
+/// dump is written, not on the submit thread for every draw.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Tag {
+    pub(super) test: Option<bool>,
+    pub(super) write: Option<bool>,
+    pub(super) cmp: Option<vk::CompareOp>,
+    pub(super) stencil: Option<bool>,
+    pub(super) stencil_cmp: Option<vk::CompareOp>,
+    pub(super) vz: Option<(f32, f32)>,
+}
+
+impl std::fmt::Display for Tag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "T{} W{} {} S{} {} z=",
+            flag(self.test),
+            flag(self.write),
+            named(self.cmp),
+            flag(self.stencil),
+            named(self.stencil_cmp),
+        )?;
+        match self.vz {
+            Some((a, b)) => write!(f, "{a}..{b}"),
+            None => f.write_str("?"),
+        }
+    }
 }
 
 /// One line per distinct tag of the pass, with the pixel programs (first four
 /// hex digits) that drew under it, and `nopipe` for a draw bound to nothing.
 pub(super) fn lines(pass: &PassRecord, pipes: &HashMap<u64, PipelineMeta>) -> String {
-    let mut by: BTreeMap<&str, BTreeMap<String, usize>> = BTreeMap::new();
+    let mut by: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     for d in &pass.draws {
         let name = pipes.get(&d.key.pipeline_raw).map_or_else(
             || "nopipe".to_owned(),
@@ -50,7 +67,7 @@ pub(super) fn lines(pass: &PassRecord, pipes: &HashMap<u64, PipelineMeta>) -> St
                 pixel.chars().take(4).collect()
             },
         );
-        *by.entry(d.ds.as_str()).or_default().entry(name).or_default() += 1;
+        *by.entry(d.ds.to_string()).or_default().entry(name).or_default() += 1;
     }
     let mut out = String::new();
     for (tag, names) in by {
@@ -66,8 +83,16 @@ mod tests {
 
     #[test]
     fn a_tag_names_test_write_compare_and_z_range() {
-        let t = tag(Some(true), Some(false), Some("GREATER_OR_EQUAL"), Some(false), None, Some((0.0, 1.0)));
-        assert_eq!(t, "T1 W0 GREATER_OR_EQUAL S0 none z=0..1");
-        assert_eq!(tag(None, None, None, None, None, None), "T? W? none S? none z=?");
+        let t = Tag {
+            test: Some(true),
+            write: Some(false),
+            cmp: Some(vk::CompareOp::GREATER_OR_EQUAL),
+            stencil: Some(false),
+            stencil_cmp: None,
+            vz: Some((0.0, 1.0)),
+        };
+        assert_eq!(t.to_string(), "T1 W0 GREATER_OR_EQUAL S0 none z=0..1");
+        let unset = Tag { test: None, write: None, cmp: None, stencil: None, stencil_cmp: None, vz: None };
+        assert_eq!(unset.to_string(), "T? W? none S? none z=?");
     }
 }

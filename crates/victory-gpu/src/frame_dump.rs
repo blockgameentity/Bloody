@@ -44,9 +44,10 @@ mod quads;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use ash::vk;
 use parking_lot::Mutex;
 use victory_vulkan::stream::{Command, Stream, handles};
 
@@ -188,12 +189,12 @@ struct PassRecord {
     clear: [f32; 4],
     depth_test: Option<bool>,
     depth_write: Option<bool>,
-    depth_compare: Option<String>,
-    cull_mode: Option<String>,
+    depth_compare: Option<vk::CompareOp>,
+    cull_mode: Option<vk::CullModeFlags>,
     stencil_test: Option<bool>,
-    stencil_compare: Option<String>,
-    write_masks: Option<Vec<u8>>,
-    blend_enable: Option<Vec<bool>>,
+    stencil_compare: Option<vk::CompareOp>,
+    write_masks: Option<Arc<[u8]>>,
+    blend_enable: Option<Arc<[bool]>>,
     clear_ds: Option<(Option<f32>, Option<u8>)>,
     /// The viewport and scissor in force at the pass's first draw and where they came from.
     view: String,
@@ -217,7 +218,7 @@ struct DrawRecord {
     /// The scissor (x, y, w, h) in force at the draw: where a rect-list draw may write.
     rect: Option<[i32; 4]>,
     /// The depth/stencil/viewport-z state in force at the draw (`draw_ds::tag`).
-    ds: String,
+    ds: draw_ds::Tag,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -333,12 +334,12 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
         let mut active_rect: Option<[i32; 4]> = None;
         let mut cur_depth_test: Option<bool> = None;
         let mut cur_depth_write: Option<bool> = None;
-        let mut cur_depth_compare: Option<String> = None;
-        let mut cur_cull_mode: Option<String> = None;
+        let mut cur_depth_compare: Option<vk::CompareOp> = None;
+        let mut cur_cull_mode: Option<vk::CullModeFlags> = None;
         let mut cur_stencil_test: Option<bool> = None;
-        let mut cur_stencil_compare: Option<String> = None;
-        let mut cur_write_masks: Option<Vec<u8>> = None;
-        let mut cur_blend_enable: Option<Vec<bool>> = None;
+        let mut cur_stencil_compare: Option<vk::CompareOp> = None;
+        let mut cur_write_masks: Option<Arc<[u8]>> = None;
+        let mut cur_blend_enable: Option<Arc<[bool]>> = None;
         let mut cur_vz: Option<(f32, f32)> = None;
         let mut pending_clear_ds: Option<(Option<f32>, Option<u8>)> = None;
         let mut trail = victory_vulkan::viewport_trail::Trail::new(victory_vulkan::viewport_trail::Policy::from_env());
@@ -374,17 +375,15 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                             }
                         }
                         DynamicState::DepthCompare(op) => {
-                            let s = format!("{op:?}");
-                            cur_depth_compare = Some(s.clone());
+                            cur_depth_compare = Some(*op);
                             if let Some(p) = st.passes.last_mut() {
-                                p.depth_compare = Some(s);
+                                p.depth_compare = cur_depth_compare;
                             }
                         }
                         DynamicState::CullMode(c) => {
-                            let s = format!("{c:?}");
-                            cur_cull_mode = Some(s.clone());
+                            cur_cull_mode = Some(*c);
                             if let Some(p) = st.passes.last_mut() {
-                                p.cull_mode = Some(s);
+                                p.cull_mode = cur_cull_mode;
                             }
                         }
                         DynamicState::StencilTest(v) => {
@@ -396,21 +395,20 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                         DynamicState::StencilOp { faces, compare, .. }
                             if faces.as_raw() & 1 != 0 =>
                         {
-                            let s = format!("{compare:?}");
-                            cur_stencil_compare = Some(s.clone());
+                            cur_stencil_compare = Some(*compare);
                             if let Some(p) = st.passes.last_mut() {
-                                p.stencil_compare = Some(s);
+                                p.stencil_compare = cur_stencil_compare;
                             }
                         }
                         DynamicState::ColorWriteMask { masks, .. } => {
-                            let m: Vec<u8> = masks.iter().map(|f| f.as_raw() as u8).collect();
+                            let m: Arc<[u8]> = masks.iter().map(|f| f.as_raw() as u8).collect();
                             cur_write_masks = Some(m.clone());
                             if let Some(p) = st.passes.last_mut() {
                                 p.write_masks = Some(m);
                             }
                         }
                         DynamicState::ColorBlendEnable { enable, .. } => {
-                            let e = enable.clone();
+                            let e: Arc<[bool]> = enable.iter().copied().collect();
                             cur_blend_enable = Some(e.clone());
                             if let Some(p) = st.passes.last_mut() {
                                 p.blend_enable = Some(e);
@@ -426,14 +424,15 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                     clear,
                 } => {
                     let first_raw = color.first().map(|(img, _, _)| handles::image_raw(*img));
-                    let target_key = first_raw.and_then(crate::target::key_of_image);
-                    let color_keys: Vec<(usize, i32)> = color
-                        .iter()
-                        .filter_map(|(img, _, fmt)| {
-                            crate::target::key_of_image(handles::image_raw(*img))
-                                .map(|k| (k, handles::format_bits(*fmt)))
-                        })
-                        .collect();
+                    let mut target_key = None;
+                    let mut color_keys: Vec<(usize, i32)> = Vec::with_capacity(color.len());
+                    for (at, (img, _, fmt)) in color.iter().enumerate() {
+                        let key = crate::target::key_of_image(handles::image_raw(*img));
+                        if at == 0 {
+                            target_key = key;
+                        }
+                        color_keys.extend(key.map(|k| (k, handles::format_bits(*fmt))));
+                    }
                     let formats = color
                         .iter()
                         .map(|(_, _, fmt)| handles::format_bits(*fmt))
@@ -449,10 +448,10 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                         clear: *clear,
                         depth_test: cur_depth_test,
                         depth_write: cur_depth_write,
-                        depth_compare: cur_depth_compare.clone(),
-                        cull_mode: cur_cull_mode.clone(),
+                        depth_compare: cur_depth_compare,
+                        cull_mode: cur_cull_mode,
                         stencil_test: cur_stencil_test,
-                        stencil_compare: cur_stencil_compare.clone(),
+                        stencil_compare: cur_stencil_compare,
                         write_masks: cur_write_masks.clone(),
                         blend_enable: cur_blend_enable.clone(),
                         clear_ds: pending_clear_ds.take(),
@@ -482,10 +481,10 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                         clear: [0.0; 4],
                         depth_test: cur_depth_test,
                         depth_write: cur_depth_write,
-                        depth_compare: cur_depth_compare.clone(),
-                        cull_mode: cur_cull_mode.clone(),
+                        depth_compare: cur_depth_compare,
+                        cull_mode: cur_cull_mode,
                         stencil_test: cur_stencil_test,
-                        stencil_compare: cur_stencil_compare.clone(),
+                        stencil_compare: cur_stencil_compare,
                         write_masks: cur_write_masks.clone(),
                         blend_enable: cur_blend_enable.clone(),
                         clear_ds: pending_clear_ds.take(),
@@ -529,7 +528,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                             },
                             param_offset: active_param_offset,
                             rect: active_rect,
-                            ds: draw_ds::tag(cur_depth_test, cur_depth_write, cur_depth_compare.as_deref(), cur_stencil_test, cur_stencil_compare.as_deref(), cur_vz),
+                            ds: draw_ds::Tag { test: cur_depth_test, write: cur_depth_write, cmp: cur_depth_compare, stencil: cur_stencil_test, stencil_cmp: cur_stencil_compare, vz: cur_vz },
                         });
                     }
                 }
@@ -552,7 +551,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                             },
                             param_offset: active_param_offset,
                             rect: active_rect,
-                            ds: draw_ds::tag(cur_depth_test, cur_depth_write, cur_depth_compare.as_deref(), cur_stencil_test, cur_stencil_compare.as_deref(), cur_vz),
+                            ds: draw_ds::Tag { test: cur_depth_test, write: cur_depth_write, cmp: cur_depth_compare, stencil: cur_stencil_test, stencil_cmp: cur_stencil_compare, vz: cur_vz },
                         });
                     }
                 }
@@ -574,7 +573,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                             },
                             param_offset: active_param_offset,
                             rect: active_rect,
-                            ds: draw_ds::tag(cur_depth_test, cur_depth_write, cur_depth_compare.as_deref(), cur_stencil_test, cur_stencil_compare.as_deref(), cur_vz),
+                            ds: draw_ds::Tag { test: cur_depth_test, write: cur_depth_write, cmp: cur_depth_compare, stencil: cur_stencil_test, stencil_cmp: cur_stencil_compare, vz: cur_vz },
                         });
                     }
                 }
@@ -596,7 +595,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                             },
                             param_offset: active_param_offset,
                             rect: active_rect,
-                            ds: draw_ds::tag(cur_depth_test, cur_depth_write, cur_depth_compare.as_deref(), cur_stencil_test, cur_stencil_compare.as_deref(), cur_vz),
+                            ds: draw_ds::Tag { test: cur_depth_test, write: cur_depth_write, cmp: cur_depth_compare, stencil: cur_stencil_test, stencil_cmp: cur_stencil_compare, vz: cur_vz },
                         });
                     }
                 }
@@ -613,7 +612,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                             },
                             param_offset: active_param_offset,
                             rect: active_rect,
-                            ds: draw_ds::tag(cur_depth_test, cur_depth_write, cur_depth_compare.as_deref(), cur_stencil_test, cur_stencil_compare.as_deref(), cur_vz),
+                            ds: draw_ds::Tag { test: cur_depth_test, write: cur_depth_write, cmp: cur_depth_compare, stencil: cur_stencil_test, stencil_cmp: cur_stencil_compare, vz: cur_vz },
                         });
                     }
                 }
@@ -635,7 +634,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                             },
                             param_offset: active_param_offset,
                             rect: active_rect,
-                            ds: draw_ds::tag(cur_depth_test, cur_depth_write, cur_depth_compare.as_deref(), cur_stencil_test, cur_stencil_compare.as_deref(), cur_vz),
+                            ds: draw_ds::Tag { test: cur_depth_test, write: cur_depth_write, cmp: cur_depth_compare, stencil: cur_stencil_test, stencil_cmp: cur_stencil_compare, vz: cur_vz },
                         });
                     }
                 }

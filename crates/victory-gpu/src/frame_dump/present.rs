@@ -110,10 +110,10 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
             " depth_test={:?} depth_write={:?} depth_cmp={} stencil_test={:?} stencil_cmp={} cull={}{wm_str}{bl_str}{clear_ds_str}{}",
             pass.depth_test,
             pass.depth_write,
-            pass.depth_compare.as_deref().unwrap_or("none"),
+            super::draw_ds::named(pass.depth_compare),
             pass.stencil_test,
-            pass.stencil_compare.as_deref().unwrap_or("none"),
-            pass.cull_mode.as_deref().unwrap_or("none"),
+            super::draw_ds::named(pass.stencil_compare),
+            super::draw_ds::named(pass.cull_mode),
             pass.view,
         );
         out.push_str(&format!(

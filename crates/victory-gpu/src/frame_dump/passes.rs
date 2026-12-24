@@ -209,7 +209,7 @@ mod tests {
                 },
                 param_offset: None,
                 rect: None,
-                ds: String::new(),
+                ds: super::super::draw_ds::Tag { test: None, write: None, cmp: None, stencil: None, stencil_cmp: None, vz: None },
             });
         }
         record

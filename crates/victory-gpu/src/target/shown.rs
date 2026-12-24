@@ -95,12 +95,8 @@ pub(crate) fn source(shown: Option<usize>) -> Option<Source> {
 
 /// Returns the title resource key that owns `image_raw`, if any.
 pub(crate) fn key_of_image(image_raw: u64) -> Option<usize> {
-    TARGETS.find_map(|key, target| {
-        let raw = victory_vulkan::stream::handles::image_raw(target.image.handle());
-        (raw == image_raw).then_some(key)
-    })
+    TARGETS.key_of_image(image_raw)
 }
-
 
 /// Pixel statistics across an RGBA8 readback buffer (plus optional float diagnostics).
 #[derive(Clone, Copy, Debug, PartialEq)]
