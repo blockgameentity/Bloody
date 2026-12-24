@@ -31,6 +31,7 @@
 
 mod dump_mem;
 mod sharded;
+mod padded;
 mod spv_intern;
 mod held;
 mod fence_serial;

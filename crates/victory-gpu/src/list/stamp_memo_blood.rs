@@ -479,10 +479,14 @@ fn build_scan_ctx(table_host: u64, n_slots: usize, recording: bool) -> ScanCtx {
         cfg |= CFG_TRACK_UNINDEXED;
     }
     let (heap_lo, heap_hi) = super::super::heap_roots::heap_bounds();
-    let trans_epoch = super::super::heap_transient::epoch();
     let overlaps = heap_lo < heap_hi
         && table_host < heap_hi
         && table_host.saturating_add((n_slots as u64) * 32) > heap_lo;
+    let trans_epoch = if overlaps {
+        super::super::heap_transient::epoch()
+    } else {
+        0
+    };
     let (heap_start, heap_end, heap_stride) = if overlaps {
         (heap_lo, heap_hi, 32u64)
     } else {
@@ -529,7 +533,8 @@ fn scan_raced(ctx: &ScanCtx) -> bool {
     (ctx.params.tile_gen != u64::MAX
         && !address::Tile::from_parts(ctx.params.tile_gen, ctx.params.tile_mirrors).current())
         || super::super::stamp_index::epoch() != ctx.since
-        || super::super::heap_transient::epoch() != ctx.trans_epoch
+        || (ctx.params.heap_start != ctx.params.heap_end
+            && super::super::heap_transient::epoch() != ctx.trans_epoch)
         || super::super::heap_roots::heap_bounds() != ctx.heap_bounds
 }
 

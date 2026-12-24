@@ -71,7 +71,7 @@ pub(crate) fn test_on(on: bool) {
 /// Retire count per texture-key bucket.
 static KEY_EPOCH: [AtomicU32; KEY_BUCKETS] = [const { AtomicU32::new(0) }; KEY_BUCKETS];
 /// One step per retire of any key: a stamp that saw one is not cached.
-static KEYS_GEN: AtomicU64 = AtomicU64::new(0);
+static KEYS_GEN: crate::padded::Padded<AtomicU64> = crate::padded::Padded(AtomicU64::new(0));
 
 pub(super) fn bucket(key: usize) -> usize {
     (((key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 48) as usize & (KEY_BUCKETS - 1)
@@ -703,11 +703,13 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
         PrevState::None => (None, None),
     };
     let had_prev = partial_prev.is_some();
+    let fill_rec = super::table_fill::record_at(table);
     let max = match max_opt {
         Some(m) => m,
         // (A refill compares the entry's readable length with the table's.)
-        None => match super::table_fill::filled_slots(table)
+        None => match fill_rec
             .filter(|_| !refill_enabled())
+            .and_then(|(_, n)| super::table_fill::filled_slots_for(table, n))
             .or_else(|| super::table_cache::max_slots_at(table))
         {
             Some(m) => m,
@@ -725,7 +727,6 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
     // Read before the old entry was validated, when there is one: what it vouches for, it vouches for up to there.
     let meaning_gen = partial_prev.as_ref().map_or_else(super::table_cache::meaning_generation, |p| p.meaning_gen);
     let keys_gen = KEYS_GEN.load(Ordering::Acquire);
-    let fill_rec = super::table_fill::record_at(table);
     let fg_before = fill_rec.map(|(fg, _)| fg);
     let eff_max = match fill_rec {
         Some((_, n)) => n.min(max),
@@ -734,7 +735,13 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
     let wg_before = fg_before.map(|_| super::table_cache::write_gen_for(table, eff_max * 32));
     let scanned = {
         let _rec = RecordGuard::enter();
-        super::table_cache::stamp_table_with(table, max, partial_prev.as_ref().map(|p| &p.digests[..]))
+        super::table_cache::stamp_table_with_fill(
+            table,
+            eff_max,
+            // (No record: a fill in flight, whose count still bounds the scan.)
+            fill_rec.is_some(),
+            partial_prev.as_ref().map(|p| &p.digests[..]),
+        )
     };
     let tex = used_textures(partial_prev, reuse_tex);
     if had_prev {

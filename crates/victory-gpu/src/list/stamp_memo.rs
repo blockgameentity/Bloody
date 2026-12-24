@@ -216,7 +216,7 @@ fn set(words: [u32; 3]) -> usize {
 
 /// Bumped whenever an import is retired/displaced/moved (`heap_roots::on_import_retired`),
 /// so unrelated import additions do not trigger `Readdress` misses for already-covered views.
-static RETIRED_GEN: AtomicU64 = AtomicU64::new(1);
+static RETIRED_GEN: crate::padded::Padded<AtomicU64> = crate::padded::Padded(AtomicU64::new(1));
 
 /// A change with no range: tiles that went home (`phys::vram_tiles`). Every record is looked at again, and only one in the
 /// tile window can have moved; a change of the import or mirror tables names its range ([`retired::note_ranges`]).

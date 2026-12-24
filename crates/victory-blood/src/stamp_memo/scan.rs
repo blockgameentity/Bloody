@@ -651,8 +651,42 @@ impl BloodStampMemo {
         let heap_start = params.heap_start;
         let heap_end = params.heap_end;
         let heap_stride = params.heap_stride;
-        let heap_active = heap_start != heap_end;
         let trans_active = trans_on && !trans_bits_ptr.is_null() && trans_bits_len != 0;
+        let heap_active = if heap_start != heap_end {
+            if n_slots != 0
+                && trans_active
+                && heap_stride == 32
+                && table_addr >= heap_start
+                && ((table_addr - heap_start) & 31) == 0
+                && table_addr
+                    .checked_add((n_slots as u64) << 5)
+                    .is_some_and(|end_addr| end_addr <= heap_end)
+            {
+                let first = ((table_addr - heap_start) >> 5) as usize;
+                let last = first.checked_add(n_slots);
+                let mut all_trans = last.is_some_and(|l| l <= trans_bits_len.saturating_mul(64));
+                if all_trans {
+                    let end_idx = last.unwrap();
+                    let mut idx = first;
+                    while idx < end_idx {
+                        let (w, b) = (idx >> 6, idx & 63);
+                        let take = (64 - b).min(end_idx - idx);
+                        let mask = if take == 64 { !0u64 } else { ((1u64 << take) - 1) << b };
+                        // SAFETY: `end_idx <= trans_bits_len * 64`, so `w < trans_bits_len`.
+                        if (unsafe { *trans_bits_ptr.add(w) } & mask) != mask {
+                            all_trans = false;
+                            break;
+                        }
+                        idx += take;
+                    }
+                }
+                !all_trans
+            } else {
+                true
+            }
+        } else {
+            false
+        };
 
         let mut scanned_len = n_slots;
         let mut slow_count = 0usize;

@@ -8,7 +8,7 @@ use victory_devmem::GRANULE;
 
 use super::{FAST_HITS, MAX_ENSURE_SPAN, PUBLISHED, batch, enabled, fast, promote, promotion_off, written};
 
-static TILES_GEN: AtomicU64 = AtomicU64::new(0);
+static TILES_GEN: crate::padded::Padded<AtomicU64> = crate::padded::Padded(AtomicU64::new(0));
 
 const TILE_SLOTS: usize = 8;
 const MISS_SLOTS: usize = 64;

@@ -43,20 +43,20 @@ fn init_log2_slots(slot: &AtomicU32) -> u32 {
 }
 
 /// Slots replaced by another table, and map shards started over.
-static EVICTED: AtomicU64 = AtomicU64::new(0);
-static MAP_CLEARED: AtomicU64 = AtomicU64::new(0);
+static EVICTED: crate::sharded::Sharded = crate::sharded::Sharded::new();
+static MAP_CLEARED: crate::sharded::Sharded = crate::sharded::Sharded::new();
 /// Lookups answered by a map shard (a clone of the entry, a heap copy when it spilled).
-static MAP_HITS: AtomicU64 = AtomicU64::new(0);
+static MAP_HITS: crate::sharded::Sharded = crate::sharded::Sharded::new();
 
 pub(super) fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("table_store.slots".to_owned(), 1u64 << log2_slots()));
-    out.push(("table_store.evicted".to_owned(), EVICTED.load(Relaxed)));
-    out.push(("table_store.map_cleared".to_owned(), MAP_CLEARED.load(Relaxed)));
-    out.push(("table_store.map_hit".to_owned(), MAP_HITS.load(Relaxed)));
+    out.push(("table_store.evicted".to_owned(), EVICTED.get()));
+    out.push(("table_store.map_cleared".to_owned(), MAP_CLEARED.get()));
+    out.push(("table_store.map_hit".to_owned(), MAP_HITS.get()));
     out.push(("table_store.in_maps".to_owned(), maps::SHARDS.iter().map(|m| u64::from(m.len.load(Relaxed))).sum()));
     if ghost().is_some() {
-        out.push(("table_store.ghost_set".to_owned(), GHOST_SET.load(Relaxed)));
-        out.push(("table_store.ghost_hit".to_owned(), GHOST_HIT.load(Relaxed)));
+        out.push(("table_store.ghost_set".to_owned(), GHOST_SET.get()));
+        out.push(("table_store.ghost_hit".to_owned(), GHOST_HIT.get()));
     }
 }
 
@@ -66,8 +66,8 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
 /// nothing); near `ghost_set` says capacity or the replacement choice costs a restamp each. One false yes per
 /// ~100 misses is the filter's own noise.
 const GHOST_BITS_LOG2: u32 = 25;
-static GHOST_SET: AtomicU64 = AtomicU64::new(0);
-static GHOST_HIT: AtomicU64 = AtomicU64::new(0);
+static GHOST_SET: crate::sharded::Sharded = crate::sharded::Sharded::new();
+static GHOST_HIT: crate::sharded::Sharded = crate::sharded::Sharded::new();
 
 struct Ghost(Box<[AtomicU64]>);
 
@@ -284,14 +284,14 @@ pub(super) fn get_with_fill(table: u64) -> Option<(Entry, u64, Home)> {
             )
         });
         if found.is_some() {
-            MAP_HITS.fetch_add(1, Relaxed);
+            MAP_HITS.add(1);
             return found;
         }
     }
     if let Some(g) = ghost()
         && g.take(table)
     {
-        GHOST_HIT.fetch_add(1, Relaxed);
+        GHOST_HIT.add(1);
     }
     None
 }
@@ -357,7 +357,7 @@ pub(super) fn put_with_fill(table: u64, e: Entry, fill_gen: u64) {
             }
         }
         if maps::insert(table, (e, fill_gen)) {
-            MAP_CLEARED.fetch_add(1, Relaxed);
+            MAP_CLEARED.add(1);
         }
         return;
     }
@@ -385,10 +385,10 @@ pub(super) fn put_with_fill(table: u64, e: Entry, fill_gen: u64) {
         if let Some(k) = s.lock() {
             let was = s.table.load(Relaxed);
             if was != 0 && was != table {
-                EVICTED.fetch_add(1, Relaxed);
+                EVICTED.add(1);
                 if let Some(g) = ghost() {
                     g.insert(was);
-                    GHOST_SET.fetch_add(1, Relaxed);
+                    GHOST_SET.add(1);
                 }
             }
             s.write(table, &e, fill_gen);
@@ -539,15 +539,15 @@ mod tests {
         clear();
         let target_set = set_index(0x7f10_0000_0000);
         let colliding: Vec<u64> = (0u64..).map(|k| 0x7f10_0000_0000 + k * 0x20).filter(|&t| set_index(t) == target_set).take(5).collect();
-        let before = EVICTED.load(Relaxed);
+        let before = EVICTED.get();
         for (idx, &t) in colliding[..4].iter().enumerate() {
             put(t, entry(10 + idx as u64));
         }
-        assert_eq!(EVICTED.load(Relaxed), before, "4 colliding entries fit in one 4-way set without eviction");
+        assert_eq!(EVICTED.get(), before, "4 colliding entries fit in one 4-way set without eviction");
         assert!(colliding[..4].iter().all(|&t| get(t).is_some()));
         // 5th colliding key evicts the oldest-frame entry (colliding[0] with frame=10).
         put(colliding[4], entry(20));
-        assert_eq!(EVICTED.load(Relaxed), before + 1);
+        assert_eq!(EVICTED.get(), before + 1);
         assert!(get(colliding[0]).is_none());
         assert!(colliding[1..].iter().all(|&t| get(t).is_some()));
     }

@@ -55,7 +55,7 @@ static DIRTY: [DirtyShard; SHARDS] = [const {
     }
 }; SHARDS];
 /// Exact live mark count across all [`DIRTY`] shards: the bind path asks every time.
-static DIRTY_COUNT: AtomicUsize = AtomicUsize::new(0);
+static DIRTY_COUNT: crate::padded::Padded<AtomicUsize> = crate::padded::Padded(AtomicUsize::new(0));
 /// How many marked keys hash to each bucket: a lock-free "no" in front of [`DIRTY`] for
 /// [`is_dirty`], [`take_at`], [`forget_if_quiet`], and [`forget`].
 ///

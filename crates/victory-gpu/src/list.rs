@@ -64,6 +64,10 @@ pub(crate) mod tex_lazy;
 pub(crate) mod views;
 mod write_gen;
 
+#[cfg(test)]
+#[path = "list/table_stamp_rand_tests.rs"]
+mod table_stamp_rand_tests;
+
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(

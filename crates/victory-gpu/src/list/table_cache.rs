@@ -20,7 +20,7 @@ use rustc_hash::FxHashMap;
 use super::stamp::Stamp;
 
 /// Monotonic generation: one step per logged write.
-static TABLE_STAMP_GEN: AtomicU64 = AtomicU64::new(1);
+static TABLE_STAMP_GEN: crate::padded::Padded<AtomicU64> = crate::padded::Padded(AtomicU64::new(1));
 
 /// The latest writes, oldest first: `(generation after it, start, end)`. The
 /// generations are consecutive (a write takes the lock, then its number).
@@ -204,7 +204,7 @@ fn log_slow(start: u64, end: u64) {
 
 /// Generation of [`MEANING_LOG`]: one step per event that changes what a stamp
 /// writes without changing the descriptor bytes (imports, heap retires).
-static MEANING_GEN: AtomicU64 = AtomicU64::new(1);
+static MEANING_GEN: crate::padded::Padded<AtomicU64> = crate::padded::Padded(AtomicU64::new(1));
 static MEANING_LOG: RwLock<VecDeque<(u64, u64, u64)>> = RwLock::new(VecDeque::new());
 
 fn meaning_log(start: u64, end: u64) {
@@ -354,9 +354,19 @@ pub(crate) fn stamp_table(table_host: u64, max_slots: u64) -> Scanned {
 /// [`stamp_table`], leaving alone the record slots whose 32 bytes hash to the digest `prev` holds for their index:
 /// what a stamp left in them still holds when the caller has validated the entry that made `prev` (`table_slots`).
 pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u64]>) -> Scanned {
+    stamp_table_with_fill(table_host, max_slots, false, prev)
+}
+
+/// [`stamp_table_with`] when the caller already applied `table_fill::record_at` (`fill_checked = true`).
+pub(crate) fn stamp_table_with_fill(
+    table_host: u64,
+    max_slots: u64,
+    fill_checked: bool,
+    prev: Option<&[u64]>,
+) -> Scanned {
     let _t = crate::counters::time(crate::counters::Stage::TableStamp);
     // The title's own fill said how many slots the table has (`table_fill`).
-    let max_slots = if super::table_fill::hooked() {
+    let max_slots = if !fill_checked && super::table_fill::hooked() {
         super::table_fill::count_at(table_host).map_or(max_slots, |n| n.min(max_slots))
     } else {
         max_slots

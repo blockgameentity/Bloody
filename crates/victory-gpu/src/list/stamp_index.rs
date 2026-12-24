@@ -83,7 +83,7 @@ impl Shard {
 
 static INDEX: [Mutex<Option<Shard>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
 
-static EPOCH: AtomicU64 = AtomicU64::new(0);
+static EPOCH: crate::padded::Padded<AtomicU64> = crate::padded::Padded(AtomicU64::new(0));
 /// `(epoch after it, start, end)` of the latest retires, oldest first.
 static LOG: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 

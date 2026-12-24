@@ -346,6 +346,19 @@ fn readable_known() -> bool {
     *ON
 }
 
+/// Checks whether an already-fetched fill slot count `n` for `table` is readable from the published heap.
+#[inline]
+pub(super) fn filled_slots_for(table: u64, n: u64) -> Option<u64> {
+    if !readable_known() {
+        return None;
+    }
+    let (lo, hi) = super::heap_roots::heap_bounds();
+    if table < lo || table >= hi {
+        return None;
+    }
+    ((1..=256).contains(&n) && n * 32 <= hi - table).then_some(n)
+}
+
 /// The slots of a table the title has just filled inside its own descriptor heap: as many as the fill told, all of them
 /// readable, for the heap is mapped whole while it is published. `None` asks where the memory ends
 /// (`VICTORY_TABLE_FILL_READABLE=0` always does; w238: 21M questions of the five job threads, 1.6 s).
