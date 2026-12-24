@@ -198,6 +198,8 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut new_consts: Vec<Vec<u32>> = Vec::new();
     let mut drop_inst: HashSet<usize> = HashSet::new();
     let mut any_change = false;
+    let one_sided = super::legacy_one_side::wanted(&w, &insts);
+    let mut replaced: HashMap<usize, Vec<u32>> = HashMap::new();
 
     for (fstart, fend) in fns {
         if !insts[fstart..=fend]
@@ -514,10 +516,7 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
             }
         }
 
-        if fn_remap.is_empty() {
-            continue;
-        }
-        any_change = true;
+        any_change |= !fn_remap.is_empty();
         // Resolve transitive remap chains before rewriting uses.
         let flat: HashMap<u32, u32> = fn_remap
             .keys()
@@ -532,6 +531,12 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
             } else {
                 let _ = rewrite_uses(i.op as u16, ops, |id| flat.get(&id).copied().unwrap_or(id));
             }
+        }
+        if one_sided {
+            let ids = super::legacy_one_side::Ids { f32_: f32_ty, glsl: meta.glsl_id, consts: &const_f32 };
+            let made = super::legacy_one_side::rewrites(&w, &insts, (fstart, fend), &ids, |x| get_d(&dom, x), &mut bound);
+            any_change |= !made.is_empty();
+            replaced.extend(made.into_iter().filter(|(k, _)| !drop_inst.contains(k)));
         }
     }
 
@@ -548,7 +553,9 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
                 out.extend_from_slice(c);
             }
         }
-        if !drop_inst.contains(&idx) {
+        if let Some(words) = replaced.get(&idx) {
+            out.extend_from_slice(words);
+        } else if !drop_inst.contains(&idx) {
             out.extend_from_slice(&w[i.at..i.at + i.len]);
         }
     }

@@ -204,6 +204,44 @@ fn an_unguarded_output_store_is_caught() {
     assert!(rules(&bytes).contains(&"store_unguarded"));
 }
 
+/// The good module with `out` as the primitive indices and one guarded store of `(v, v, v)`.
+fn constant_primitive(v: impl Fn(&Ids) -> u32) -> Vec<&'static str> {
+    let mut out = 0;
+    let bytes = module(|a, i| {
+        out = i.out;
+        let (entry, w, end) = (a.id(), a.id(), a.id());
+        a.label(entry);
+        a.b(5295, &[i.c8, i.c8]);
+        let li = a.val(61, i.u32_ty, &[i.idx]);
+        let ok = a.val(176, i.bool_ty, &[li, i.c8]);
+        a.b(247, &[end, 0]);
+        a.b(250, &[ok, w, end]);
+        a.label(w);
+        let c = v(i);
+        let tri = a.val(80, i.u32_ty, &[c, c, c]);
+        let p = a.val(65, 6, &[i.out, li]);
+        a.b(62, &[p, tri]);
+        a.b(249, &[end]);
+        a.label(end);
+        a.b(253, &[]);
+    });
+    // `OpDecorate out BuiltIn PrimitiveTriangleIndicesEXT`, before the first type.
+    let mut w: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let mut at = 5;
+    while w[at] & 0xffff != 19 {
+        at += (w[at] >> 16) as usize;
+    }
+    w.splice(at..at, [(4 << 16) | 71, out, 11, 5296]);
+    rules(&w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>())
+}
+
+#[test]
+fn the_constant_primitive_index_zero_needs_no_clamp_and_any_other_does() {
+    assert_eq!(constant_primitive(|i| i.c0), Vec::<&str>::new());
+    assert_eq!(constant_primitive(|i| i.c1), ["prim_index_unclamped"]);
+    assert_eq!(constant_primitive(|i| i.c8), ["prim_index_unclamped"]);
+}
+
 #[test]
 fn a_barrier_in_a_lane_branch_is_caught_and_a_uniform_one_is_not() {
     let divergent = module(|a, i| {

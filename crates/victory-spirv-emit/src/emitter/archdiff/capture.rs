@@ -58,7 +58,7 @@ impl Captured {
         for at in (table..table + u64::from(HOT0_AT) + 32).step_by(8) {
             poke(at, 8, 0);
         }
-        poke(table + u64::from(COUNT_AT), 4, 0);
+        poke(table + u64::from(COUNT_AT), 4, 1);
         poke(table + u64::from(HOT0_AT), 8, 0x1_0000);
         poke(table + u64::from(HOT0_AT) + 8, 8, u64::MAX);
         // `VICTORY_PTR_PAGEDIR`: the admit-all directory (`fake::FAKE_DIR`, not complete).

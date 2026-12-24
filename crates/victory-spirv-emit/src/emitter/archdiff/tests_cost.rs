@@ -64,11 +64,13 @@ fn cost_dump() {
                 );
                 let facts_after = crate::emitter::legacy_facts::hits();
                 println!(
-                    "   legacy facts: same value {}, same magnitude {}, zero constant {}, fma add-zero {}",
+                    "   legacy facts: same value {}, same magnitude {}, zero constant {}, fma add-zero {}, one side sure {}, one side finite {}",
                     facts_after[0] - facts_before[0],
                     facts_after[1] - facts_before[1],
                     facts_after[2] - facts_before[2],
-                    facts_after[3] - facts_before[3]
+                    facts_after[3] - facts_before[3],
+                    facts_after[4] - facts_before[4],
+                    facts_after[5] - facts_before[5]
                 );
                 if let Ok(dir) = std::env::var("ARCHDIFF_DUMP") {
                     std::fs::write(format!("{dir}/{}.spv", e.hash), &t.spirv).unwrap();

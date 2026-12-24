@@ -16,19 +16,27 @@ use super::tests_diff6::{float_bits_eq, run_emitted};
 use super::tests_valu::{LITERAL, Mods, V2, mov, vop1, vop2, vop3, vop3m};
 
 const DST: u32 = 3;
-const V4: u32 = 260;
-const V5: u32 = 261;
+pub(super) const V4: u32 = 260;
+pub(super) const V5: u32 = 261;
 
 /// `bits * 1.0`: the value is known to the test and to nothing in `finite`.
 fn unknown(dst: u32, tmp: u32, bits: u32) -> Vec<Vec<u32>> {
     vec![mov(tmp, bits), mov(9, 1.0f32.to_bits()), vop2(0x08, dst, 256 + tmp, 256 + 9)]
 }
 
+/// `bits ^ v0`, and `v0` (the invocation's `x`) is 0 where the tests look: nothing in `finite` knows the value,
+/// which it does of [`unknown`]'s (it folds constants, so there an infinity is nonzero and a zero finite).
+pub(super) fn opaque(dst: u32, bits: u32) -> Vec<Vec<u32>> {
+    let mut xor = vop2(0x1d, dst, LITERAL, 256);
+    xor.push(bits);
+    vec![xor]
+}
+
 fn times_one(bits: u32) -> f32 {
     f32::from_bits(bits) * 1.0
 }
 
-const EDGES: [u32; 26] = [
+pub(super) const EDGES: [u32; 26] = [
     0x0000_0000, 0x8000_0000, 0x3f80_0000, 0xbf80_0000, 0x4020_0000, 0xc020_0000, 0x7f80_0000, 0xff80_0000,
     0x7fc0_0000, 0x7f7f_ffff, 0xff7f_ffff, 0x0080_0000, 0x8080_0000, 0x3f00_0000,
     // denormals, a tiny normal whose square underflows, a normal whose square is a denormal
@@ -38,11 +46,11 @@ const EDGES: [u32; 26] = [
 ];
 
 /// The exact expansion the emitter keeps.
-fn expansion(a: f32, c: f32) -> f32 {
+pub(super) fn expansion(a: f32, c: f32) -> f32 {
     if a.abs() < f32::MIN_POSITIVE || c.abs() < f32::MIN_POSITIVE { 0.0 } else { a * c }
 }
 
-fn console(a: f32, c: f32) -> u32 {
+pub(super) fn console(a: f32, c: f32) -> u32 {
     let srcs = [Source::of(a.to_bits()), Source::of(c.to_bits())];
     run_one(Op::VMulLegacyF32, &Operands::with(&srcs).denorm32(FloatMode::D3D.0 >> 4 & 3)).vector[0]
 }
@@ -117,7 +125,7 @@ fn one_value_with_other_modifiers_tests_its_magnitude_once() {
 }
 
 /// The module of `code` for the 4090's float controls (no `f32` mode), and what it computes.
-fn module_of(code: &[u32]) -> Vec<u32> {
+pub(super) fn module_of(code: &[u32]) -> Vec<u32> {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     let mut p = program(code);
     p.float_mode = Some(FloatMode::D3D);
@@ -134,7 +142,7 @@ fn module_of(code: &[u32]) -> Vec<u32> {
 }
 
 /// How many instructions of `op` (and, for `OpExtInst`, GLSL instruction `ext`) the module has.
-fn count(words: &[u32], op: u32, ext: Option<u32>) -> usize {
+pub(super) fn count(words: &[u32], op: u32, ext: Option<u32>) -> usize {
     let mut at = 5;
     let mut n = 0;
     while at < words.len() {
@@ -149,8 +157,8 @@ fn count(words: &[u32], op: u32, ext: Option<u32>) -> usize {
 
 const OP_FMUL: u32 = 133;
 const OP_FADD: u32 = 129;
-const OP_SELECT: u32 = 169;
-const OP_FORD_LESS: u32 = 184;
+pub(super) const OP_SELECT: u32 = 169;
+pub(super) const OP_FORD_LESS: u32 = 184;
 const OP_LOGICAL_OR: u32 = 166;
 const OP_EXT_INST: u32 = 12;
 const GLSL_FMA: u32 = 50;
@@ -334,8 +342,8 @@ fn a_product_of_two_nonzero_factors_that_underflows_keeps_its_sign() {
 
 #[test]
 fn unknown_pairs_and_mads_keep_the_expansion() {
-    let mut prog = unknown(4, 6, 0x7f80_0000);
-    prog.extend(unknown(5, 7, 0));
+    let mut prog = opaque(4, 0x7f80_0000);
+    prog.extend(opaque(5, 0));
     prog.push(vop3(0x107, DST, [V4, V5, 0]));
     let (hits, lifts) = (local_hits(), local_counts());
     assert_eq!(run_emitted(&prog), 0, "inf * 0 is +0");

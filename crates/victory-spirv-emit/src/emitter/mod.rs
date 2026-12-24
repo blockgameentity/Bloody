@@ -259,6 +259,7 @@ mod ptr_pagedir;
 mod soffset_range;
 mod view_bounds;
 mod view_direct;
+mod legacy_one_side;
 mod title_addr;
 mod ptr_reach;
 #[cfg(test)]
@@ -410,6 +411,8 @@ mod tests_finite_flow;
 mod tests_legacy_lift;
 #[cfg(test)]
 mod tests_legacy_facts;
+#[cfg(test)]
+mod tests_legacy_one_side;
 #[cfg(test)]
 mod tests_diff11_vodka;
 #[cfg(test)]

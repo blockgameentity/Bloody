@@ -500,21 +500,35 @@ fn deep_arms(levels: usize) -> (Vec<u8>, u32) {
     (m.finish(), tbl.0)
 }
 
-/// The late hoist runs by default (`VICTORY_RESOLVE_SPECULATE=0` turns it off), in compute modules only.
+/// The late hoist runs by default in compute and mesh modules (`VICTORY_RESOLVE_SPECULATE=0` turns it off,
+/// `=compute` for mesh), never in pixel and vertex ones.
 #[test]
-fn the_late_hoist_is_on_by_default_for_compute_only() {
+fn the_late_hoist_is_on_by_default_for_compute_and_mesh() {
     compute_opt::force_speculate(None);
     if std::env::var_os("VICTORY_RESOLVE_SPECULATE").is_none() && std::env::var_os("VICTORY_PTR_CHECK").is_none() {
         assert!(compute_opt::speculate());
     }
     let (spirv, tbl) = ladder_resolves(9);
     let roles = Roles { table: vec![tbl], speculable: vec![tbl], ..Roles::default() };
-    for (on, stage, calls) in [(true, Stage::Compute, 1), (false, Stage::Compute, 9), (true, Stage::Pixel, 9)] {
+    for (on, stage, calls) in [
+        (true, Stage::Compute, 1),
+        (false, Stage::Compute, 9),
+        (true, Stage::Mesh, 1),
+        (false, Stage::Mesh, 9),
+        (true, Stage::Pixel, 9),
+        (true, Stage::Vertex, 9),
+    ] {
         compute_opt::force_speculate(Some(on));
         let mut out = spirv.clone();
         compute_opt::apply_speculate(stage, &mut out, &roles);
         assert_eq!(count_op(&out, Op::FunctionCall), calls, "on {on}, {stage:?}");
     }
+    compute_opt::force_speculate(Some(true));
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_RESOLVE_SPECULATE", "compute") };
+    let on = [Stage::Compute, Stage::Mesh, Stage::Pixel].map(compute_opt::speculate_in);
+    unsafe { std::env::remove_var("VICTORY_RESOLVE_SPECULATE") };
+    assert_eq!(on, [true, false, false], "`=compute`");
     compute_opt::force_speculate(None);
 }
 

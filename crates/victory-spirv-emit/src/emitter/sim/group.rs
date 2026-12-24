@@ -93,7 +93,7 @@ pub fn run_group(
 /// [`run_group`] on a module already prepared (`sim::prep::prepare`): many workgroups of one big
 /// module without parsing it again for each.
 pub(crate) fn run_prepared(p: &Prep, invocations: &[Vec<(u32, Val)>], subgroup: u32, unit: usize, hooks: &mut dyn Hooks) -> Group {
-    let _ftz = super::ftz::FtzScope::enter(p.ftz32);
+    let _ftz = super::ftz::FtzScope::enter(p.ftz32 || super::ftz::host_flushes());
     let mut shared: HashMap<u32, Val> =
         p.vars.iter().filter(|(id, _)| p.shared(**id)).map(|(k, v)| (*k, v.clone())).collect();
     let mut invs: Vec<Inv> = invocations.iter().map(|b| Inv::new(p, b)).collect();

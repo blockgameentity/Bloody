@@ -19,10 +19,18 @@
 //!   gives `(+-0) + (+0) = +0`. `SignedZeroInfNanPreserve` (declared where the device offers it,
 //!   as the `fadd` form already needed) keeps the driver from folding the `+0.0`.
 //!
-//! What stays out: any rule that treats an unknown factor as "not denormal". Against the
-//! expansion a denormal factor is a zero, so `fma(a, k, +0)` for a constant `k` differs from it
-//! when `a` is denormal and the host does not flush (the RTX 4090 offers no `f32` denormal mode).
-//! `VICTORY_LIFT_LEGACY_WIDE` and `VICTORY_LEGACY_ASSUME_FINITE` keep that trade, opt-in.
+//! - **one finite factor** (`OneSideSure`, `OneSideFinite`; compute and mesh, `=two-sided` leaves
+//!   these two and `legacy_one_side` out): `legacy.rs`'s `one_sided` drops the test of the *other*
+//!   factor, and both when the finite one is never zero.
+//!
+//! Denormals: to the expansion a denormal factor is a zero, so a rule without that factor's test
+//! (`FmaAddZero` and the one-sided ones) is exact where the host's `fma` flushes its inputs. RADV
+//! and Intel declare it (`DenormFlushToZero 32`); the RTX 4090 offers no such mode but does it:
+//! every `FFMA` of 39 disassembled programs is `.FTZ`, and 8.4 M factor pairs run on the card (2.9 M
+//! with a denormal, the rest with every infinity, NaN and edge) gave the expansion's own bits each
+//! time. Its `FMUL` is *not* always `.FTZ`: these rules must emit `fma`, never `fmul`.
+//!
+//! What stays out: `VICTORY_LEGACY_ASSUME_FINITE`, which takes unknown factors as finite.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,6 +42,16 @@ use super::operands::{const_value, register_of};
 /// Whether the facts of this module are on (default; `0` or empty is off).
 pub fn enabled() -> bool {
     !std::env::var_os("VICTORY_LEGACY_MUL_FACTS").is_some_and(|v| v.is_empty() || v == "0")
+}
+
+/// Whether a product with one finite factor loses the other's test in a module of `stage`. Timed on an RTX
+/// 4090 (2026-12-24): 15 compute kernels -2.7 % and -3.1 % (two sets, weighted by their share of a frame), mesh
+/// programs a little, pixel programs nothing, so those keep the expansion; vertex programs were not timed.
+pub(crate) fn one_sided(stage: crate::module::Stage) -> bool {
+    use crate::module::Stage;
+    matches!(stage, Stage::Compute | Stage::Mesh)
+        && enabled()
+        && std::env::var_os("VICTORY_LEGACY_MUL_FACTS").is_none_or(|v| v != "two-sided")
 }
 
 /// How the two factors of a legacy product relate.
@@ -54,12 +72,14 @@ pub(crate) enum Rule {
     SameMagnitude,
     ZeroConstant,
     FmaAddZero,
+    OneSideSure,
+    OneSideFinite,
 }
 
-static HITS: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static HITS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 thread_local! {
-    static LOCAL: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+    static LOCAL: std::cell::Cell<[u64; 6]> = const { std::cell::Cell::new([0; 6]) };
 }
 
 pub(crate) fn hit(rule: Rule) {
@@ -71,13 +91,13 @@ pub(crate) fn hit(rule: Rule) {
     });
 }
 
-/// `[same value, same magnitude, zero constant, fma add-zero]` over the process.
-pub fn hits() -> [u64; 4] {
+/// `[same value, same magnitude, zero constant, fma add-zero, one side sure, one side finite]` over the process.
+pub fn hits() -> [u64; 6] {
     std::array::from_fn(|i| HITS[i].load(Ordering::Relaxed))
 }
 
 /// This thread's counters, same order (tests read them).
-pub fn local_hits() -> [u64; 4] {
+pub fn local_hits() -> [u64; 6] {
     LOCAL.with(std::cell::Cell::get)
 }
 

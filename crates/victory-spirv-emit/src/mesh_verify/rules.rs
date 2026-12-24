@@ -85,13 +85,17 @@ fn sync_slot(m: &Module, ptr: u32) -> Option<u32> {
 }
 
 /// A primitive-index store value: three components, each clamped to the last
-/// vertex and zeroed when null.
+/// vertex and zeroed when null, or the constant 0: the one index below every count (the store's guard
+/// asks for a count above 0). The late SSA fold leaves it of the default primitive, `0 > last ? last : 0`.
 fn prim_value_ok(m: &Module, val: u32, max_v: u32) -> bool {
     let Some(c) = def(m, val) else { return false };
     if c.op != Op::CompositeConstruct as u32 {
         return false;
     }
     c.operands()[2..].iter().all(|&e| {
+        if const_of(m, e) == Some(0) {
+            return true;
+        }
         let Some(nul) = def(m, e) else { return false };
         let o = nul.operands();
         if !is(&nul, Op::Select) || const_of(m, o[3]) != Some(0) {

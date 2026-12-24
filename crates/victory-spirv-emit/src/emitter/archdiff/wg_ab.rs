@@ -1,7 +1,8 @@
 //! Translation against translation: one compute or mesh program translated twice (a switch
 //! off, then on), both modules run as whole workgroups on the simulator over the same seeded
 //! memory and inputs (`wg.rs`'s setup), and every register variable of every invocation and
-//! every stored byte compared. Where the console reference cannot run a program (`s_getpc`,
+//! every stored byte compared, and of a mesh program its counts and every `Output` variable
+//! (positions, parameters, primitive indices). Where the console reference cannot run a program (`s_getpc`,
 //! `image_bvh_intersect_ray`, ...) or the program already differs from it on both sides, this
 //! still proves a translator change kept the translation's behaviour.
 
@@ -23,6 +24,10 @@ pub(super) struct Side1 {
     regs: Vec<BTreeMap<Reg, (u32, u32)>>,
     stored: BTreeMap<u64, u8>,
     pub(super) images: BTreeMap<[u32; 2], Vec<[u32; 4]>>,
+    /// Final dwords of each `Output` variable, in declaration order (ids differ between modules).
+    outputs: Vec<Vec<u64>>,
+    /// `OpSetMeshOutputsEXT` counts by invocation.
+    counts: Vec<Option<(u32, u32)>>,
     notes: Vec<String>,
     /// Simulator steps per invocation (`ARCHDIFF_PRINT_STEPS=1` prints sum and busiest invocation).
     steps: Vec<u64>,
@@ -97,7 +102,35 @@ fn simulate(program: &NativeProgram, seed: u64, host: u32, group: Option<[u32; 3
             *callees.entry(*f).or_insert(0) += n;
         }
     }
-    Ok(Side1 { regs, stored: hooks.inner.mem.stored(), images: hooks.writes, notes: g.notes, steps: g.steps, callees })
+    let outputs = output_vars(&module).iter().filter_map(|id| g.shared.get(id)).map(flat).collect();
+    Ok(Side1 { outputs, counts: g.mesh, regs, stored: hooks.inner.mem.stored(), images: hooks.writes, notes: g.notes, steps: g.steps, callees })
+}
+
+/// The `Output` variables a module declares, in order.
+fn output_vars(module: &[u8]) -> Vec<u32> {
+    let w: Vec<u32> = module.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let (mut at, mut out) = (5, Vec::new());
+    while at < w.len() && w[at] >> 16 != 0 {
+        if w[at] & 0xffff == 59 && w[at + 3] == 3 {
+            out.push(w[at + 2]);
+        }
+        at += (w[at] >> 16) as usize;
+    }
+    out
+}
+
+/// The scalars of a value, as bits.
+fn flat(v: &Val) -> Vec<u64> {
+    match v {
+        Val::Comp(c) => c.iter().flat_map(flat).collect(),
+        Val::Bool(b) => vec![u64::from(*b)],
+        Val::Int(v) => vec![u64::from(*v)],
+        Val::Long(v) | Val::Phys(v) => vec![*v],
+        Val::Half(v) => vec![u64::from(*v)],
+        Val::Float(f) => vec![u64::from(f.to_bits())],
+        Val::Double(d) => vec![d.to_bits()],
+        Val::Ptr(..) => Vec::new(),
+    }
 }
 
 /// The simulator's scheduling unit: the console wave (`width`), or `ARCHDIFF_UNIT=<n>`
@@ -165,6 +198,17 @@ pub(super) fn compare_sides(program: &NativeProgram, seed: u64, host: u32, set: 
         let first = a.images.iter().find(|(c, t)| b.images.get(*c) != Some(*t)).map(|(c, _)| *c);
         diffs.push(("image".into(), format!("{} vs {} texels written, first differing {first:?}", a.images.len(), b.images.len())));
     }
+    if a.counts != b.counts {
+        diffs.push(("mesh counts".into(), format!("off {:?} on {:?}", a.counts.first(), b.counts.first())));
+    }
+    if a.outputs.len() != b.outputs.len() {
+        diffs.push(("outputs".into(), format!("{} vs {} variables", a.outputs.len(), b.outputs.len())));
+    }
+    for (n, (x, y)) in a.outputs.iter().zip(&b.outputs).enumerate() {
+        if let Some(k) = (0..x.len().max(y.len())).find(|&k| x.get(k) != y.get(k)) {
+            diffs.push((format!("output {n}"), format!("dword {k}: off {:x?} on {:x?}", x.get(k), y.get(k))));
+        }
+    }
     // Undefined behaviour the `on` side does not add is not a difference. A read of a *register*
     // no store reached is left out: the simulator gives it a poison value, so if it mattered the
     // stores and image writes above would differ; which lanes make such a read (lanes a side runs
@@ -195,8 +239,10 @@ pub(super) fn compare_sides(program: &NativeProgram, seed: u64, host: u32, set: 
         let first = |n: &[String]| n.iter().take(2).map(|s| s.chars().take(90).collect::<String>()).collect::<Vec<_>>().join(" | ");
         diffs.push(("ub".into(), format!("notes off {} on {}, new on: {new} (off: {}; on: {})", a.notes.len(), b.notes.len(), first(&a.notes), first(&b.notes))));
     }
+    // An output nothing wrote holds zeros on both sides: only the others count as compared.
+    let written = a.outputs.iter().flatten().filter(|&&v| v != 0).count();
     if diffs.is_empty() {
-        WgVerdict::Match { invocations: a.regs.len(), registers: compared, stores: a.stored.len() + a.images.len() }
+        WgVerdict::Match { invocations: a.regs.len(), registers: compared, stores: a.stored.len() + a.images.len() + written }
     } else {
         WgVerdict::Mismatch(diffs)
     }

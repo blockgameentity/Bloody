@@ -21,6 +21,12 @@ impl Drop for FtzScope {
     }
 }
 
+/// `ARCHDIFF_HOST_FTZ=1`: a host that flushes `f32` denormals whatever the module declares, as the RTX 4090 does
+/// in `fma` (`legacy_facts`, "Denormals"). For A/B runs over random data, which is full of denormals.
+pub(crate) fn host_flushes() -> bool {
+    std::env::var_os("ARCHDIFF_HOST_FTZ").is_some()
+}
+
 /// `x`, or the zero of its sign when it is an `f32` denormal and the module flushes them. Applied
 /// to the operands and results of float arithmetic, `GLSL.std.450` float ops and compares, as a
 /// hardware denormal mode does (AMD `MODE.FP_DENORM`); not to moves, selects, bitcasts, negation

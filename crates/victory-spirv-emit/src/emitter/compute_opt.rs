@@ -65,7 +65,7 @@ pub(crate) fn force_speculate(on: Option<bool>) {
 }
 
 /// `VICTORY_RESOLVE_SPECULATE` (default on since 2026-12-24, `=0` = off; keyed in both shader caches): in a
-/// compute module the SSA pass and the LCA hoist also run without `VICTORY_COMPUTE_OPT`, and the hoist moves
+/// compute or mesh module ([`speculate_in`]) the SSA pass and the LCA hoist also run without `VICTORY_COMPUTE_OPT`, and the hoist moves
 /// the guarded `_root` table resolves (`roles.speculable`) that sit in sibling arms (a uniform
 /// `if (view == A) .. else ..` repeated at every store of a skinning kernel) onto a block that dominates them
 /// all, although a path takes only one arm. The call is pure and range-checked inside (a table pointer under
@@ -79,6 +79,21 @@ pub(crate) fn speculate() -> bool {
         return on;
     }
     std::env::var_os("VICTORY_RESOLVE_SPECULATE").is_none_or(|v| v != "0") && super::ptr_check::enabled()
+}
+
+/// Whether [`apply_speculate`] works on a module of `stage`: compute, and since 2026-12-24 mesh
+/// (`VICTORY_RESOLVE_SPECULATE=compute` = compute only, as before). The title's mesh programs are its vertex
+/// programs, with the skinning kernels' resolve ladders: 28 of them, run as compute on an RTX 4090, took 2.3 %
+/// less time together (`1d720733` -26 %, `f847621c` -25 %, `11bde143` -7 %). Pixel programs stay out although
+/// their machine code shrinks too: 15 lighting programs took the same time together (each within about 4 %), and `7989d90b` (light
+/// proxies) runs 31 % more instructions in the simulator, resolves hoisted out of arms its lanes never take.
+/// Vertex programs were not timed.
+pub(crate) fn speculate_in(stage: Stage) -> bool {
+    match stage {
+        Stage::Compute => speculate(),
+        Stage::Mesh => speculate() && std::env::var_os("VICTORY_RESOLVE_SPECULATE").is_none_or(|v| v != "compute"),
+        Stage::Pixel | Stage::Vertex => false,
+    }
 }
 
 /// Hoists duplicate `roles.table` resolves to their nearest common dominator
@@ -96,7 +111,7 @@ pub(crate) fn apply_lca(stage: Stage, spirv: &mut Vec<u8>, roles: &Roles) {
 /// two calls carry equal arguments and the hoist finds nothing). Without `VICTORY_COMPUTE_OPT` the SSA
 /// pass runs here for that purpose.
 pub(crate) fn apply_speculate(stage: Stage, spirv: &mut Vec<u8>, roles: &Roles) {
-    if stage != Stage::Compute || !speculate() || roles.table.is_empty() {
+    if !speculate_in(stage) || roles.table.is_empty() {
         return;
     }
     if !enabled() {

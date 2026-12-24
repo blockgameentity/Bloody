@@ -108,6 +108,11 @@ impl<'a> Emitter<'a> {
         let f32_ = self.types.f32_;
         if lift == Lift::No {
             let zero = b.constant_f32(0.0);
+            if relation == Relation::Apart && legacy_facts::one_sided(self.stage()) {
+                if let Some(product) = self.one_sided(b, a, c, facts, zero) {
+                    return product;
+                }
+            }
             let zero_prod = self.zero_factor(b, a, c, facts, relation);
             let product = b.fmul(f32_, a, c);
             b.select(f32_, zero_prod, zero, product)
@@ -125,6 +130,26 @@ impl<'a> Emitter<'a> {
             // `NoContraction` by the builder, so no driver fuses it with an add.
             if lift == Lift::AddZero { self.add_plus_zero(b, product) } else { product }
         }
+    }
+
+    /// The product with at most one zero test, where `finite` knows one factor `f` finite (`x` is the other).
+    ///
+    /// `fma(f, x, +0.0)` is the expansion's answer unless a zero meets an infinity or a NaN, and `f` finite leaves
+    /// one way for that: `f` zero, `x` not finite. So the test of `x` goes (`x` zero against a finite `f` is
+    /// `+-0 + +0 = +0`), and `f`'s own goes too when `f` is never zero. Denormal factors: see `legacy_facts`.
+    fn one_sided(&mut self, b: &mut Builder, a: Id, c: Id, facts: [u8; 2], zero: Id) -> Option<Id> {
+        let finite = |f: u8| f & finite::FIN != 0;
+        let sure = |f: u8| finite(f) && f & finite::NZN != 0;
+        let f32_ = self.types.f32_;
+        if sure(facts[0]) || sure(facts[1]) {
+            legacy_facts::hit(Rule::OneSideSure);
+            return Some(self.glsl(b, f32_, Glsl::Fma, &[a, c, zero]));
+        }
+        let own = if finite(facts[0]) { a } else if finite(facts[1]) { c } else { return None };
+        legacy_facts::hit(Rule::OneSideFinite);
+        let own = self.flushed_zero(b, own);
+        let product = self.glsl(b, f32_, Glsl::Fma, &[a, c, zero]);
+        Some(b.select(f32_, own, zero, product))
     }
 
     /// `v_mad_legacy_f32`: the legacy product rounded on its own, then the add (RDNA's MAD is not
