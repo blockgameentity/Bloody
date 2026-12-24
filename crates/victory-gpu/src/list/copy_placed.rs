@@ -22,7 +22,6 @@
 //! texture and `copy_texture_region` (`crates/larp-gpu/src/list.rs`) records the title's
 //! `CopyTextureRegion` on it as is, marking the destination host-written.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
@@ -114,27 +113,28 @@ pub(super) fn plan(
 }
 
 /// Copies recorded by `(source format, destination format)`, and refusals by reason.
-static RECORDED: Mutex<BTreeMap<(i32, i32), u64>> = Mutex::new(BTreeMap::new());
+static RECORDED: Mutex<Option<rustc_hash::FxHashMap<(i32, i32), u64>>> = Mutex::new(None);
 static TOTAL: AtomicU64 = AtomicU64::new(0);
 
-/// Records the copy when the source has an image under its address. `Ok(None)`: it has
+/// Records the copy when the source has an image under its address, reusing
+/// `texture_memory` pointers already fetched by the caller. `Ok(None)`: it has
 /// none there either (the caller goes on as before).
 #[allow(clippy::too_many_arguments)] // the copy's own parts
-pub(super) fn record(
+pub(super) fn record_with(
     list: This,
     dst: &CopyLocation,
+    dst_ptr: *const u8,
+    dst_desc: &crate::resource::ResourceDesc,
     at: (u32, u32),
     src: &CopyLocation,
+    src_ptr: *const u8,
+    src_desc: &crate::resource::ResourceDesc,
     subs: (Sub, Sub),
     boxed: [u32; 4],
-    src_desc: &crate::resource::ResourceDesc,
-    dst_desc: &crate::resource::ResourceDesc,
 ) -> Result<Option<&'static str>, &'static str> {
-    let (src_ptr, _) = crate::resource::texture_memory(src.resource).ok_or("the source is no texture")?;
     let Some(from_key) = copied::existing_key(src.resource, src_ptr as u64, src_desc) else {
         return Ok(None);
     };
-    let (dst_ptr, _) = crate::resource::texture_memory(dst.resource).ok_or("the destination is no texture")?;
     let queue = crate::record::shared().ok_or("no recorder")?;
     let to_key = copied::destination_key(queue.device(), dst.resource, dst_ptr as u64, dst_desc)
         .ok_or("the destination has no Vulkan image")?;
@@ -151,7 +151,7 @@ pub(super) fn record(
     let n = TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
     let first_of_pair = {
         let mut seen = RECORDED.lock();
-        let k = seen.entry((from.format, to.format)).or_default();
+        let k = seen.get_or_insert_default().entry((from.format, to.format)).or_default();
         *k += 1;
         *k == 1
     };
@@ -171,11 +171,33 @@ pub(super) fn record(
     Ok(Some("texture to texture (placed image)"))
 }
 
+/// Records the copy when the source has an image under its address. `Ok(None)`: it has
+/// none there either (the caller goes on as before).
+#[allow(dead_code, clippy::too_many_arguments)] // the copy's own parts
+pub(super) fn record(
+    list: This,
+    dst: &CopyLocation,
+    at: (u32, u32),
+    src: &CopyLocation,
+    subs: (Sub, Sub),
+    boxed: [u32; 4],
+    src_desc: &crate::resource::ResourceDesc,
+    dst_desc: &crate::resource::ResourceDesc,
+) -> Result<Option<&'static str>, &'static str> {
+    let (src_ptr, _) = crate::resource::texture_memory(src.resource).ok_or("the source is no texture")?;
+    let (dst_ptr, _) = crate::resource::texture_memory(dst.resource).ok_or("the destination is no texture")?;
+    record_with(list, dst, dst_ptr, dst_desc, at, src, src_ptr, src_desc, subs, boxed)
+}
+
 /// `copy_placed.recorded` and `copy_placed.recorded.<from>-><to>` (raw `VkFormat`s) for the counters file.
 fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("copy_placed.recorded".into(), TOTAL.load(Ordering::Relaxed)));
-    for (&(a, b), &n) in RECORDED.lock().iter() {
-        out.push((format!("copy_placed.recorded.{a}->{b}"), n));
+    if let Some(map) = RECORDED.lock().as_ref() {
+        let mut entries: Vec<_> = map.iter().map(|(&k, &v)| (k, v)).collect();
+        entries.sort_unstable_by_key(|&(k, _)| k);
+        for ((a, b), n) in entries {
+            out.push((format!("copy_placed.recorded.{a}->{b}"), n));
+        }
     }
 }
 

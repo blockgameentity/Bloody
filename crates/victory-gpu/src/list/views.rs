@@ -14,13 +14,7 @@ use parking_lot::Mutex;
 
 use super::This;
 
-/// Host addresses and stride of the most recent VB/IB binds (for `--frame-dump`).
-pub(crate) static LAST_HOST_VB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub(crate) static LAST_HOST_IB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub(crate) static LAST_STRIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// Host addresses and stride of the bind in force at the current draw. The
-/// `LAST_*` values above track calls on other lists too; these are updated
+/// Host addresses and stride of the bind in force at the current draw, updated
 /// only by the injected bind immediately before that list's own draw.
 pub(crate) static DRAW_HOST_VB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static DRAW_HOST_IB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -150,27 +144,10 @@ pub(crate) extern "win64" fn vertex_buffers(
     // input binding description, so it is recorded here before the bind. A
     // title states it once per view and the pipeline is made on first bind,
     // which is why this is state rather than an argument.
+    let first_stride = views.first().map(|v| v.stride).unwrap_or(0);
     if let Some(view) = views.first() {
-        LAST_HOST_VB.store(view.address, std::sync::atomic::Ordering::Relaxed);
         DRAW_HOST_VB.store(view.address, std::sync::atomic::Ordering::Relaxed);
         DRAW_STRIDE.store(view.stride, std::sync::atomic::Ordering::Relaxed);
-        LAST_STRIDE.store(view.stride, std::sync::atomic::Ordering::Relaxed);
-        let stride_changed = view.stride != 0
-            && crate::pipeline::draw_state::edit(this, |d| {
-                let changed = d.stride != Some(view.stride);
-                d.stride = Some(view.stride);
-                changed
-            });
-        // A changed stride is a changed vertex input, which is dynamic state:
-        // the list's stream is told, and no pipeline is re-bound.
-        if stride_changed {
-            let state = crate::pipeline::dynamic::delta(this);
-            if !state.is_empty()
-                && let Some(mut list) = super::vulkan(this)
-            {
-                list.stream_mut().extend(state);
-            }
-        }
         // What the title's vertex bytes actually hold, once per distinct stride.
         {
             use std::sync::atomic::{AtomicU64, Ordering};
@@ -236,12 +213,39 @@ pub(crate) extern "win64" fn vertex_buffers(
             );
         }
     }
-    let command = victory_vulkan::stream::Command::BindVertexBuffers { first: start, buffers: buffers[..].into() };
-    crate::pipeline::draw_state::edit(this, |d| d.vertex = Some(command.clone()));
+    // Update stride and vertex bind under one draw_state lock, reusing the
+    // existing Arc buffer slice when the same buffers are bound again.
+    let (command, stride_changed) = crate::pipeline::draw_state::edit(this, |d| {
+        let stride_changed = first_stride != 0 && {
+            let changed = d.stride != Some(first_stride);
+            d.stride = Some(first_stride);
+            changed
+        };
+        let reused = match &d.vertex {
+            Some(victory_vulkan::stream::Command::BindVertexBuffers { first, buffers: old })
+                if *first == start && old.as_ref() == buffers.as_slice() =>
+            {
+                Some(std::sync::Arc::clone(old))
+            }
+            _ => None,
+        };
+        let command = victory_vulkan::stream::Command::BindVertexBuffers {
+            first: start,
+            buffers: reused.unwrap_or_else(|| buffers[..].into()),
+        };
+        d.vertex = Some(command.clone());
+        (command, stride_changed)
+    });
     let Some(mut list) = super::vulkan(this) else {
         return;
     };
-    list.stream_mut().push(command);
+    let stream = list.stream_mut();
+    // A changed stride is a changed vertex input, which is dynamic state:
+    // the list's stream is told, and no pipeline is re-bound.
+    if stride_changed {
+        crate::pipeline::dynamic::delta_into(this, stream);
+    }
+    stream.push(command);
 }
 
 /// `IASetIndexBuffer`, translated the same way.
@@ -256,7 +260,6 @@ pub(crate) extern "win64" fn index_buffer(this: This, view: *const IndexView) {
     let Some(view) = (unsafe { view.as_ref() }) else {
         return;
     };
-    LAST_HOST_IB.store(view.address, std::sync::atomic::Ordering::Relaxed);
     DRAW_HOST_IB.store(view.address, std::sync::atomic::Ordering::Relaxed);
     let want = u64::from(view.size);
     crate::phys::vram_tiles::keep_whole(view.address, want);

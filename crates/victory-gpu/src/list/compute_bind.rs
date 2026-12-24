@@ -49,18 +49,20 @@ pub(super) fn bind(this: This, pipeline: This, f: &Compute) {
         .as_ref()
         .and_then(|_| crate::pipeline::compute::sets_command(roots::ensure_published(this, true)));
     victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_ROOTS);
+    if !this.is_null() && crate::mesh_fallback::enabled() {
+        crate::mesh_fallback::note_compute_bind(this, command.clone());
+    }
     if let Some(mut list) = vulkan(this) {
+        let stream = list.stream_mut();
         match command {
             Some(command) => {
-                crate::mesh_fallback::note_compute_bind(this, Some(command.clone()));
-                list.stream_mut().push(command);
+                stream.push(command);
                 if let Some(sets) = sets {
-                    list.stream_mut().push(sets);
+                    stream.push(sets);
                 }
             }
             None => {
-                crate::mesh_fallback::note_compute_bind(this, None);
-                list.stream_mut().push(Command::unbind(victory_vulkan::stream::handles::compute()));
+                stream.push(Command::unbind(victory_vulkan::stream::handles::compute()));
             }
         }
     }

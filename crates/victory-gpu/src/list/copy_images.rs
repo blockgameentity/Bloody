@@ -7,17 +7,36 @@
 //! copied that way; a source whose texels live in console memory (a compute
 //! pass wrote them by address) is refused by name.
 
-use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
+use rustc_hash::FxHashSet;
 use victory_vulkan::copy_region::ImageRegion;
 use victory_vulkan::stream::{Command, handles};
 
 use super::copies::CopyLocation;
 use crate::object::This;
 
-/// Copies recorded, by `(source format, destination format)`.
-static SEEN: Mutex<Option<HashMap<(i32, i32), u64>>> = Mutex::new(None);
+/// Copy `(source format, destination format)` pairs already logged once.
+static SEEN: Mutex<Option<FxHashSet<(i32, i32)>>> = Mutex::new(None);
+/// Single-slot lock-free cache for the most recently logged format pair.
+static LAST_SEEN_PAIR: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[inline]
+fn pack_pair(a: i32, b: i32) -> u64 {
+    (a as u32 as u64) | ((b as u32 as u64) << 32)
+}
+
+#[inline]
+fn first_seen_pair(from_format: i32, to_format: i32) -> bool {
+    let packed = pack_pair(from_format, to_format);
+    if LAST_SEEN_PAIR.load(Ordering::Relaxed) == packed {
+        return false;
+    }
+    let inserted = SEEN.lock().get_or_insert_default().insert((from_format, to_format));
+    LAST_SEEN_PAIR.store(packed, Ordering::Relaxed);
+    inserted
+}
 
 /// Records the copy into `list`'s stream, or says why not.
 pub(super) fn texture_to_texture(
@@ -32,8 +51,8 @@ pub(super) fn texture_to_texture(
     }
     // A subresource location's index is the union's first dword.
     let (dst_index, src_index) = (dst.footprint.offset as u32, src.footprint.offset as u32);
-    let (_, dst_desc) = crate::resource::texture_memory(dst.resource).ok_or("the destination is no texture")?;
-    let (_, src_desc) = crate::resource::texture_memory(src.resource).ok_or("the source is no texture")?;
+    let (dst_ptr, dst_desc) = crate::resource::texture_memory(dst.resource).ok_or("the destination is no texture")?;
+    let (src_ptr, src_desc) = crate::resource::texture_memory(src.resource).ok_or("the source is no texture")?;
     let (d_mip, d_layer, d_w, d_h) =
         dst_desc.subresource(dst_index).ok_or("a destination subresource out of range")?;
     let (s_mip, s_layer, s_w, s_h) =
@@ -42,33 +61,49 @@ pub(super) fn texture_to_texture(
     if right <= left || bottom <= top || right > s_w || bottom > s_h {
         return Err("an empty or outside source box");
     }
-    if !crate::target::has(src.resource) && super::copy_placed::on() {
-        // Its texels may be in the image of a placed view of its memory (the
-        // compressor's UAV): then the card copies image to image.
-        use super::copy_placed::Sub;
-        let subs = (
-            Sub { mip: s_mip, layer: s_layer, width: s_w, height: s_h },
-            Sub { mip: d_mip, layer: d_layer, width: d_w, height: d_h },
-        );
-        let boxed = [left, top, right, bottom];
-        if let Some(done) = super::copy_placed::record(list, dst, (x, y), src, subs, boxed, &src_desc, &dst_desc)? {
-            return Ok(done);
+    let Some((from, _, from_format, ..)) = crate::target::handles(src.resource) else {
+        if super::copy_placed::on() {
+            // Its texels may be in the image of a placed view of its memory (the
+            // compressor's UAV): then the card copies image to image.
+            use super::copy_placed::Sub;
+            let subs = (
+                Sub { mip: s_mip, layer: s_layer, width: s_w, height: s_h },
+                Sub { mip: d_mip, layer: d_layer, width: d_w, height: d_h },
+            );
+            let boxed = [left, top, right, bottom];
+            if let Some(done) = super::copy_placed::record_with(
+                list, dst, dst_ptr, &dst_desc, (x, y), src, src_ptr, &src_desc, subs, boxed,
+            )? {
+                return Ok(done);
+            }
         }
-    }
-    if !crate::target::has(src.resource) {
         // Its texels are in console memory (a compute pass wrote them by
         // address): the card copies the bytes, when they are the same bytes.
-        return super::copy_memory::record(list, dst, (x, y, z), src, source_box).map(|()| "texture to texture (memory)");
-    }
-    if !crate::target::has(dst.resource) {
-        // The destination is made now, as the GPU's: it is not filled from
-        // its memory (`target::sampled_view` returns an existing image as is).
-        let queue = crate::record::shared().ok_or("no recorder")?;
-        crate::target::image(queue.device(), dst.resource, &dst_desc)
-            .ok_or("the destination has no Vulkan shape")?;
-    }
-    let (from, _, from_format, ..) = crate::target::handles(src.resource).ok_or("the source has no image")?;
-    let (to, _, to_format, ..) = crate::target::handles(dst.resource).ok_or("the destination has no image")?;
+        return super::copy_memory::record_with(
+            list,
+            dst,
+            dst_ptr,
+            dst_desc,
+            (d_mip, d_layer),
+            (x, y, z),
+            src_ptr,
+            src_desc,
+            (s_mip, s_layer, s_w, s_h),
+            source_box,
+        )
+        .map(|()| "texture to texture (memory)");
+    };
+    let (to, _, to_format, ..) = match crate::target::handles(dst.resource) {
+        Some(h) => h,
+        None => {
+            // The destination is made now, as the GPU's: it is not filled from
+            // its memory (`target::sampled_view` returns an existing image as is).
+            let queue = crate::record::shared().ok_or("no recorder")?;
+            crate::target::image(queue.device(), dst.resource, &dst_desc)
+                .ok_or("the destination has no Vulkan shape")?;
+            crate::target::handles(dst.resource).ok_or("the destination has no image")?
+        }
+    };
     if !victory_vulkan::format::copy_image_formats_compatible(from_format, to_format) {
         let Some(copy) = crate::target::cross_format_depth_copy(
             src.resource,
@@ -99,13 +134,7 @@ pub(super) fn texture_to_texture(
     let mut recorded = super::vulkan(list).ok_or("no list")?;
     recorded.stream_mut().push(Command::CopyImageRegion(region));
     drop(recorded);
-    let n = {
-        let mut seen = SEEN.lock();
-        let n = seen.get_or_insert_default().entry((from_format, to_format)).or_default();
-        *n += 1;
-        *n
-    };
-    if n == 1 {
+    if first_seen_pair(from_format, to_format) {
         tracing::info!(
             source = crate::resource::summary(src.resource),
             destination = crate::resource::summary(dst.resource),
@@ -118,8 +147,6 @@ pub(super) fn texture_to_texture(
 /// `CopyResource` / `CopyResourceX` on the Vulkan host: copies a whole buffer
 /// or every `(mip, layer)` subresource of a 2D texture on the GPU.
 pub(super) fn copy_resource(list: This, dst: This, src: This) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     if dst.is_null() || src.is_null() || dst == src {
         return;
     }
@@ -144,7 +171,7 @@ pub(super) fn copy_resource(list: This, dst: This, src: This) {
     ) else {
         return;
     };
-    if !crate::target::has(src) {
+    let Some((from, _, from_format, ..)) = crate::target::handles(src) else {
         static NO_SRC: AtomicU64 = AtomicU64::new(0);
         let n = NO_SRC.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 4 || n.is_power_of_two() {
@@ -156,19 +183,21 @@ pub(super) fn copy_resource(list: This, dst: This, src: This) {
             );
         }
         return;
-    }
-    if !crate::target::has(dst) {
-        let Some(queue) = crate::record::shared() else {
-            return;
-        };
-        if crate::target::image(queue.device(), dst, &dst_desc).is_none() {
-            return;
+    };
+    let (to, _, to_format, ..) = match crate::target::handles(dst) {
+        Some(h) => h,
+        None => {
+            let Some(queue) = crate::record::shared() else {
+                return;
+            };
+            if crate::target::image(queue.device(), dst, &dst_desc).is_none() {
+                return;
+            }
+            let Some(h) = crate::target::handles(dst) else {
+                return;
+            };
+            h
         }
-    }
-    let (Some((from, _, from_format, ..)), Some((to, _, to_format, ..))) =
-        (crate::target::handles(src), crate::target::handles(dst))
-    else {
-        return;
     };
     if from == to {
         return;
@@ -187,72 +216,85 @@ pub(super) fn copy_resource(list: This, dst: This, src: This) {
         return;
     }
     let compatible = victory_vulkan::format::copy_image_formats_compatible(from_format, to_format);
-    let mut recorded_any = false;
     let mut sub_count = 0u32;
-    for index in 0u32..4096 {
-        let (Some((s_mip, s_layer, sw, sh)), Some((d_mip, d_layer, dw, dh))) =
-            (src_desc.subresource(index), dst_desc.subresource(index))
-        else {
-            break;
+    if compatible {
+        let Some(mut rec) = super::vulkan(list) else {
+            return;
         };
-        if s_mip != d_mip || s_layer != d_layer {
-            continue;
-        }
-        let extent = (sw.min(dw), sh.min(dh));
-        if compatible {
-            let region = ImageRegion {
-                from: handles::image(from),
-                to: handles::image(to),
-                from_format: handles::format(from_format),
-                to_format: handles::format(to_format),
+        let stream = rec.stream_mut();
+        let from_img = handles::image(from);
+        let to_img = handles::image(to);
+        let from_fmt = handles::format(from_format);
+        let to_fmt = handles::format(to_format);
+        for index in 0u32..4096 {
+            let (Some((s_mip, s_layer, sw, sh)), Some((d_mip, d_layer, dw, dh))) =
+                (src_desc.subresource(index), dst_desc.subresource(index))
+            else {
+                break;
+            };
+            if s_mip != d_mip || s_layer != d_layer {
+                continue;
+            }
+            stream.push(Command::CopyImageRegion(ImageRegion {
+                from: from_img,
+                to: to_img,
+                from_format: from_fmt,
+                to_format: to_fmt,
                 from_sub: (s_mip, s_layer),
                 to_sub: (d_mip, d_layer),
                 from_offset: (0, 0),
                 to_offset: (0, 0),
+                extent: (sw.min(dw), sh.min(dh)),
+            }));
+            sub_count += 1;
+        }
+    } else {
+        let mut copies = smallvec::SmallVec::<[_; 8]>::new();
+        for index in 0u32..4096 {
+            let (Some((s_mip, s_layer, sw, sh)), Some((d_mip, d_layer, dw, dh))) =
+                (src_desc.subresource(index), dst_desc.subresource(index))
+            else {
+                break;
+            };
+            if s_mip != d_mip || s_layer != d_layer {
+                continue;
+            }
+            let extent = (sw.min(dw), sh.min(dh));
+            if let Some(copy) = crate::target::cross_format_depth_copy(
+                src,
+                dst,
+                (s_mip, s_layer),
+                (d_mip, d_layer),
+                (0, 0),
+                (0, 0),
                 extent,
-            };
-            if let Some(mut rec) = super::vulkan(list) {
-                rec.stream_mut().push(Command::CopyImageRegion(region));
-                recorded_any = true;
-                sub_count += 1;
+            ) {
+                copies.push(Command::CopyDepthFromImage(copy));
+            } else {
+                static UNSUP: Mutex<Option<FxHashSet<(i32, i32)>>> = Mutex::new(None);
+                let first = UNSUP.lock().get_or_insert_default().insert((from_format, to_format));
+                if first {
+                    tracing::warn!(
+                        from_format,
+                        to_format,
+                        source = crate::resource::summary(src),
+                        destination = crate::resource::summary(dst),
+                        "CopyResource cross-format texture copy unsupported"
+                    );
+                }
             }
-        } else if let Some(copy) = crate::target::cross_format_depth_copy(
-            src,
-            dst,
-            (s_mip, s_layer),
-            (d_mip, d_layer),
-            (0, 0),
-            (0, 0),
-            extent,
-        ) {
-            if let Some(mut rec) = super::vulkan(list) {
-                rec.stream_mut().push(Command::CopyDepthFromImage(copy));
-                recorded_any = true;
-                sub_count += 1;
-            }
-        } else {
-            static UNSUP: Mutex<Option<HashMap<(i32, i32), u64>>> = Mutex::new(None);
-            let n = {
-                let mut map = UNSUP.lock();
-                let entry = map
-                    .get_or_insert_default()
-                    .entry((from_format, to_format))
-                    .or_default();
-                *entry += 1;
-                *entry
-            };
-            if n == 1 {
-                tracing::warn!(
-                    from_format,
-                    to_format,
-                    source = crate::resource::summary(src),
-                    destination = crate::resource::summary(dst),
-                    "CopyResource cross-format texture copy unsupported"
-                );
+        }
+        if !copies.is_empty()
+            && let Some(mut rec) = super::vulkan(list)
+        {
+            sub_count = copies.len() as u32;
+            let stream = rec.stream_mut();
+            for cmd in copies {
+                stream.push(cmd);
             }
         }
     }
-    if recorded_any {
+    if sub_count > 0 {
         static TEX_N: AtomicU64 = AtomicU64::new(0);
         let n = TEX_N.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 8 || n.is_power_of_two() {

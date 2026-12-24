@@ -51,13 +51,15 @@ pub(super) enum Op {
     Viewports(smallvec::SmallVec<[[f32; 6]; 1]>),
     Scissor([i32; 4]),
     SampleMask(u64),
-    /// Legacy `ResourceBarrier`: a copy of the title's array.
-    Barriers(smallvec::SmallVec<[Barrier; 2]>),
+    /// Legacy `ResourceBarrier`: a copy of the title's array (1 inline keeps `Op` within 64 bytes).
+    Barriers(smallvec::SmallVec<[Barrier; 1]>),
     /// Enhanced `Barrier`, already read (`super::enhanced_read`).
     Enhanced(Box<super::Enhanced>),
     /// `super::record_memory_barrier` (`SyncX`).
     MemoryBarrier,
 }
+
+const _: () = assert!(std::mem::size_of::<Op>() <= 64);
 
 // SAFETY: every pointer in an `Op` is a title object (list, pipeline, resource, signature) that the
 // D3D12 rules keep alive until the GPU is done with the list; the list is drained before that.
@@ -122,7 +124,7 @@ const WAKE_AT: usize = 4;
 /// How long a worker waits for the next call of the list it is on before it lets go.
 const SPIN: Duration = Duration::from_micros(30);
 
-static DEFERRED: AtomicU64 = AtomicU64::new(0);
+static DEFERRED: crate::sharded::Sharded = crate::sharded::Sharded::new();
 static WORKER_RUN: AtomicU64 = AtomicU64::new(0);
 static CALLER_RUN: AtomicU64 = AtomicU64::new(0);
 static DRAINS_WAITED: AtomicU64 = AtomicU64::new(0);
@@ -361,7 +363,7 @@ pub(super) fn take(this: This, make: impl FnOnce() -> Op) -> bool {
         return false;
     }
     super::queue_of(this).push(make());
-    DEFERRED.fetch_add(1, Relaxed);
+    DEFERRED.add(1);
     true
 }
 
@@ -378,8 +380,8 @@ pub(super) fn drain(this: This) {
 }
 
 fn fields(out: &mut Vec<(String, u64)>) {
+    out.push(("defer.deferred".into(), DEFERRED.get()));
     for (name, v) in [
-        ("deferred", &DEFERRED),
         ("worker_run", &WORKER_RUN),
         ("caller_run", &CALLER_RUN),
         ("drains", &DRAINS_WAITED),

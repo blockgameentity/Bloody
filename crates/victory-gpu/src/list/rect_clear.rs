@@ -100,9 +100,9 @@ pub(crate) fn area_for(
 /// # Safety
 ///
 /// `rects` must point at `count` rectangles, or be null.
-pub(crate) unsafe fn read_rects(count: u32, rects: *const super::Rect) -> Vec<[i32; 4]> {
+pub(crate) unsafe fn read_rects(count: u32, rects: *const super::Rect) -> smallvec::SmallVec<[[i32; 4]; 4]> {
     if count == 0 || rects.is_null() {
-        return Vec::new();
+        return smallvec::SmallVec::new();
     }
     // SAFETY: the caller vouches for `count` rectangles.
     unsafe { std::slice::from_raw_parts(rects, count as usize) }

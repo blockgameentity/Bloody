@@ -20,9 +20,8 @@
 //! too (`copy_readback`). Every call is counted by what became of it
 //! ([`Tally`]), and the counts are logged as the calls come.
 
-use std::collections::BTreeMap;
-
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 
 use super::copies::CopyLocation;
 use crate::object::This;
@@ -35,18 +34,17 @@ const FOOTPRINT: u32 = 1;
 /// those left out.
 #[derive(Default)]
 struct Tally {
-    done: BTreeMap<&'static str, u64>,
-    left_out: BTreeMap<&'static str, u64>,
+    done: FxHashMap<&'static str, u64>,
+    left_out: FxHashMap<&'static str, u64>,
+    total: u64,
 }
 
 impl Tally {
-    fn total(&self) -> u64 {
-        self.done.values().chain(self.left_out.values()).sum()
-    }
-
     fn line(&self) -> String {
-        let part = |m: &BTreeMap<&'static str, u64>| {
-            m.iter().map(|(k, n)| format!("{k}: {n}")).collect::<Vec<_>>().join("; ")
+        let part = |m: &FxHashMap<&'static str, u64>| {
+            let mut entries: Vec<_> = m.iter().collect();
+            entries.sort_unstable_by_key(|(k, _)| *k);
+            entries.into_iter().map(|(k, n)| format!("{k}: {n}")).collect::<Vec<_>>().join("; ")
         };
         format!(
             "done {} ({}); left out {} ({})",
@@ -58,18 +56,20 @@ impl Tally {
     }
 }
 
-static TALLY: Mutex<Tally> = Mutex::new(Tally { done: BTreeMap::new(), left_out: BTreeMap::new() });
+static TALLY: Mutex<Option<Tally>> = Mutex::new(None);
 
 /// Counts one call's outcome, and says the tally for the first few calls and
-/// then every 256th.
+/// then every 64th.
 fn count(outcome: Result<&'static str, &'static str>) {
     let line = {
-        let mut tally = TALLY.lock();
+        let mut guard = TALLY.lock();
+        let tally = guard.get_or_insert_with(Tally::default);
         match outcome {
             Ok(path) => *tally.done.entry(path).or_default() += 1,
             Err(why) => *tally.left_out.entry(why).or_default() += 1,
         }
-        let n = tally.total();
+        tally.total += 1;
+        let n = tally.total;
         (n <= 8 || n.is_multiple_of(64)).then(|| tally.line())
     };
     if let Some(line) = line {
@@ -103,10 +103,10 @@ pub(super) fn copy_texture_region(
         _ => Err("an unknown copy location type"),
     };
     if let Err(why) = done {
-        static SAID: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+        static SAID: Mutex<Option<FxHashMap<&'static str, u64>>> = Mutex::new(None);
         let n = {
             let mut said = SAID.lock();
-            let n = said.entry(why).or_default();
+            let n = said.get_or_insert_default().entry(why).or_default();
             *n += 1;
             *n
         };
@@ -180,16 +180,23 @@ fn buffer_to_texture(
         read(Reader::CopyRows, from, last);
         wrote(Writer::CopyRows, to, rows * row_bytes);
     }
-    for r in 0..rows {
-        // SAFETY: both ranges were checked above: the source rows lie in
-        // readable memory, the destination rows inside mip 0 of the
-        // texture's own memory, and the two are different resources.
+    if rows == 1 || (u64::from(pitch) == row_bytes && dst_row == row_bytes) {
+        // SAFETY: both ranges were checked above; contiguous rows copy as one span.
         unsafe {
-            std::ptr::copy(
-                (from + r * u64::from(pitch)) as *const u8,
-                (to + r * dst_row) as *mut u8,
-                row_bytes as usize,
-            );
+            std::ptr::copy(from as *const u8, to as *mut u8, (rows * row_bytes) as usize);
+        }
+    } else {
+        for r in 0..rows {
+            // SAFETY: both ranges were checked above: the source rows lie in
+            // readable memory, the destination rows inside mip 0 of the
+            // texture's own memory, and the two are different resources.
+            unsafe {
+                std::ptr::copy(
+                    (from + r * u64::from(pitch)) as *const u8,
+                    (to + r * dst_row) as *mut u8,
+                    row_bytes as usize,
+                );
+            }
         }
     }
     let Some(queue) = crate::record::shared() else {

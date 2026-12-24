@@ -554,8 +554,9 @@ pub(super) extern "win64" fn targets(
         return;
     };
     use victory_vulkan::stream::{Command, handles};
+    let stream = list.stream_mut();
     if let Some(sets) = pending_sets {
-        list.stream_mut().push(sets);
+        stream.push(sets);
     }
     // One pass at a time: a title that sets its targets again closes the one
     // it had, and `end_rendering` refuses a second close.
@@ -563,8 +564,8 @@ pub(super) extern "win64" fn targets(
     // and vertex buffers, *then* sets the targets and draws, so the state a
     // submission injects at the top of the pass is this one, not the list's
     // final state (`pipeline::inject::passes`).
-    list.stream_mut().push(Command::EndRendering);
-    list.stream_mut().push(Command::BeginTarget {
+    stream.push(Command::EndRendering);
+    stream.push(Command::BeginTarget {
         color: color
             .into_iter()
             .map(|(image, view, format)| {
@@ -629,8 +630,7 @@ pub(super) extern "win64" fn topology(this: This, topology: u32) {
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_OTHER_TOPOLOGY);
     use std::sync::atomic::{AtomicU64, Ordering};
     static SAID: AtomicU64 = AtomicU64::new(0);
-    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-    if n <= 8 || n.is_power_of_two() {
+    if SAID.load(Ordering::Relaxed) < 8 && SAID.fetch_add(1, Ordering::Relaxed) < 8 {
         tracing::info!(topology, "the title states a primitive topology");
     }
     // The pipeline is re-bound only when what the pipeline itself is made of

@@ -65,13 +65,12 @@ pub(super) fn record(
         return Err("an empty or outside source box");
     }
     let (w, h) = (right - left, bottom - top);
-    if !crate::target::has(src.resource) {
+    let Some((raw, _, bits, ..)) = crate::target::handles(src.resource) else {
         return Err("the source has no Vulkan image: its texels are in console memory");
-    }
+    };
     if crate::target::made_from_memory(src.resource) {
         return Err("the source image was made from memory: the memory is the answer, not the image");
     }
-    let (raw, _, bits, ..) = crate::target::handles(src.resource).ok_or("the source has no image")?;
     let vk_format = format(bits);
     let (block_w, block_h, element) =
         victory_vulkan::footprint::block_size(vk_format).ok_or("a source format with no size (depth or video)")?;
