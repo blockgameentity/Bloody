@@ -84,6 +84,66 @@ pub(super) fn same_layout_images(
     before - images.len()
 }
 
+/// Whether same-layout image barriers of one call become global ones (default on,
+/// `VICTORY_BARRIER_FOLD_IMAGES=0|off|false` keeps them).
+fn fold_enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let off = std::env::var("VICTORY_BARRIER_FOLD_IMAGES").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+            ON.store(if off { 1 } else { 2 }, Relaxed);
+            !off
+        }
+    }
+}
+
+/// A pass the recorder ended and began again over the same targets leaves one image barrier per
+/// target that changes no layout, all with the masks of their kind (colour or depth). Such a barrier
+/// is a memory dependency limited to its image: one global dependency with the same masks says all of
+/// them and more. A single one stays, there is nothing to save. Returns how many went.
+pub(super) fn fold_same_layout(
+    memory: &mut smallvec::SmallVec<[MemoryBarrier2<'_>; 4]>,
+    images: &mut smallvec::SmallVec<[ash::vk::ImageMemoryBarrier2<'_>; 4]>,
+) -> usize {
+    if images.len() < 2 || !fold_enabled() { 0 } else { fold(memory, images) }
+}
+
+fn fold(
+    memory: &mut smallvec::SmallVec<[MemoryBarrier2<'_>; 4]>,
+    images: &mut smallvec::SmallVec<[ash::vk::ImageMemoryBarrier2<'_>; 4]>,
+) -> usize {
+    let before = images.len();
+    let plain = |i: &ash::vk::ImageMemoryBarrier2<'_>| {
+        i.p_next.is_null() && i.old_layout == i.new_layout && i.src_queue_family_index == i.dst_queue_family_index
+    };
+    let same = |a: &ash::vk::ImageMemoryBarrier2<'_>, b: &ash::vk::ImageMemoryBarrier2<'_>| {
+        a.src_stage_mask == b.src_stage_mask
+            && a.dst_stage_mask == b.dst_stage_mask
+            && a.src_access_mask == b.src_access_mask
+            && a.dst_access_mask == b.dst_access_mask
+    };
+    let mut at = 0;
+    while at < images.len() {
+        let first = images[at];
+        if !plain(&first) || !images[at + 1..].iter().any(|i| plain(i) && same(&first, i)) {
+            at += 1;
+            continue;
+        }
+        images.retain(|i| !(plain(i) && same(&first, i)));
+        memory.push(
+            MemoryBarrier2::default()
+                .src_stage_mask(first.src_stage_mask)
+                .dst_stage_mask(first.dst_stage_mask)
+                .src_access_mask(first.src_access_mask)
+                .dst_access_mask(first.dst_access_mask),
+        );
+    }
+    before - images.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,5 +292,31 @@ mod tests {
         let dropped = same_layout_images(&mem, &mut images);
         assert_eq!(dropped, 2);
         assert_eq!(images.len(), 4);
+    }
+
+    #[test]
+    fn a_reopened_pass_is_one_global_dependency_per_kind_of_target() {
+        use ash::vk::{Handle, Image, ImageLayout as L, ImageMemoryBarrier2};
+        let img = |n: u64, old, new, stage, access| {
+            ImageMemoryBarrier2::default()
+                .image(Image::from_raw(n))
+                .old_layout(old)
+                .new_layout(new)
+                .src_stage_mask(stage)
+                .dst_stage_mask(stage)
+                .src_access_mask(access)
+                .dst_access_mask(access)
+        };
+        let (c, d) = (L::COLOR_ATTACHMENT_OPTIMAL, L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        let (out, early) = (S::COLOR_ATTACHMENT_OUTPUT, S::EARLY_FRAGMENT_TESTS);
+        let mut memory = smallvec::smallvec![compute()];
+        let mut images: smallvec::SmallVec<[_; 4]> = (1..=6).map(|n| img(n, c, c, out, A::COLOR_ATTACHMENT_WRITE)).collect();
+        images.push(img(7, d, d, early, A::DEPTH_STENCIL_ATTACHMENT_WRITE));
+        images.push(img(8, c, L::GENERAL, out, A::COLOR_ATTACHMENT_WRITE));
+        assert_eq!(fold(&mut memory, &mut images), 6);
+        assert_eq!(images.iter().map(|i| i.image.as_raw()).collect::<Vec<_>>(), [7, 8], "a lone one and a transition stay");
+        assert_eq!(memory.len(), 2);
+        assert_eq!((memory[1].src_stage_mask, memory[1].dst_stage_mask), (out, out));
+        assert_eq!(memory[1].src_access_mask, A::COLOR_ATTACHMENT_WRITE);
     }
 }

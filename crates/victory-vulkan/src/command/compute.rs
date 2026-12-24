@@ -270,6 +270,7 @@ pub fn sanitize_stream_for_compute(stream: &Stream) -> Cow<'_, Stream> {
     if !needs {
         return Cow::Borrowed(stream);
     }
+    stream.note_replaced();
     let mut out = Stream::new();
     for cmd in stream.commands() {
         match cmd {

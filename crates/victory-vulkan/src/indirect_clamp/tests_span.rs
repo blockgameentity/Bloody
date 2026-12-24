@@ -262,9 +262,9 @@ fn precise_counts_direct_dispatches_and_forgets_at_a_barrier() {
         title_barrier(),
         bind(9), hint(Some(&[]), Some((0x500, 12))), ind(24), // new span, writer forgotten
     ];
-    assert_eq!(plan_joined(&cmds, Barriers::Precise, &oracle, false).batches.len(), 3);
+    assert_eq!(plan_joined(&cmds, Barriers::Precise, &oracle, crate::indirect_clamp::Rules { join: false, through_null: true }).batches.len(), 3);
     // Joined, the span behind the writer goes on over the barrier: nothing in it writes 0x500.
-    let p = plan_joined(&cmds, Barriers::Precise, &oracle, true);
+    let p = plan_joined(&cmds, Barriers::Precise, &oracle, crate::indirect_clamp::Rules { join: true, through_null: true });
     assert_eq!((p.batches.len(), p.joined), (2, 1));
     assert_eq!(p.redirect(8).unwrap().batch, p.redirect(12).unwrap().batch);
     // A pipeline that cannot write is ignored whatever the hint says.
@@ -387,8 +387,8 @@ fn assert_precise_differential(cmds: &[Command]) {
 
 fn assert_differential(cmds: &[Command], join: bool) {
     use super::{plan_joined, plan_oracle};
-    let precise = plan_joined(cmds, Barriers::Precise, &oracle, join);
-    let precise_again = plan_joined(cmds, Barriers::Precise, &oracle, join);
+    let precise = plan_joined(cmds, Barriers::Precise, &oracle, crate::indirect_clamp::Rules { join: join, through_null: true });
+    let precise_again = plan_joined(cmds, Barriers::Precise, &oracle, crate::indirect_clamp::Rules { join: join, through_null: true });
     assert_eq!(precise.batches, precise_again.batches, "planner must be deterministic");
     for i in 0..cmds.len() {
         assert_eq!(precise.redirect(i), precise_again.redirect(i));

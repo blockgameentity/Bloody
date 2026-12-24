@@ -725,6 +725,10 @@ impl CommandBuffer<'_> {
         if dropped > 0 {
             crate::barrier_census::note_same_layout_dropped(dropped);
         }
+        let folded = super::reduce::fold_same_layout(&mut memory, &mut images);
+        if folded > 0 {
+            crate::barrier_census::note_same_layout_folded(folded);
+        }
         if memory.is_empty() && images.is_empty() {
             return;
         }

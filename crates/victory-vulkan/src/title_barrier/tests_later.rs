@@ -1,0 +1,175 @@
+//! The rules over [`super::ledger`] one at a time: what a later barrier orders, barriers in a pass,
+//! dropped dispatches, and what goes from list to list. `tests_live.rs` checks them over random streams.
+
+use ash::vk::{AccessFlags2 as A, PipelineBindPoint as Point, PipelineStageFlags2 as S};
+
+use super::hb::{ATTACHMENT, Item};
+use super::hb_live::{Live, Rules, broken, record, record_lists};
+use super::narrow::barrier_eq;
+use super::tests_live::{SHADING, Title, UAV, barrier};
+use crate::command::Barrier;
+
+const ON: Rules = Rules::LEDGER;
+
+fn uav(t: &mut Title) {
+    t.barrier(SHADING, UAV, SHADING, UAV);
+}
+
+fn globals(live: &Live) -> Vec<Barrier> {
+    live.calls.iter().flatten().filter(|b| matches!(b, Barrier::MemoryScoped { .. })).copied().collect()
+}
+
+fn same(got: &[Barrier], want: &[Barrier]) -> bool {
+    got.len() == want.len() && got.iter().zip(want).all(|(a, b)| barrier_eq(a, b))
+}
+
+fn title() -> Title {
+    let mut t = Title::default();
+    t.bind(Point::COMPUTE, 5);
+    t.bind(Point::GRAPHICS, 8);
+    t
+}
+
+#[test]
+fn a_chain_of_dispatches_waits_for_compute_alone_until_graphics_comes() {
+    let mut t = title();
+    uav(&mut t);
+    for _ in 0..3 {
+        t.dispatch(&[0], &[0], false, None);
+        uav(&mut t);
+    }
+    t.begin(ATTACHMENT);
+    t.draw(ATTACHMENT, &[0], &[], None, false);
+    let cs = barrier(S::COMPUTE_SHADER, UAV, S::COMPUTE_SHADER, UAV);
+    let got = globals(&record(&t.commands, Rules { later: true, ..ON }, usize::MAX));
+    let first = barrier(SHADING, UAV, S::COMPUTE_SHADER, UAV);
+    // The last one also hands the work from before the list to graphics, which the first left out.
+    let last = barrier(SHADING, UAV, SHADING, UAV);
+    assert!(same(&got, &[first, cs, cs, last]), "{got:#?}");
+}
+
+#[test]
+fn a_barrier_that_gives_less_covers_nothing() {
+    for (src, dst_access) in [(S::FRAGMENT_SHADER, UAV), (SHADING, A::SHADER_READ)] {
+        let mut t = title();
+        t.dispatch(&[], &[0], false, None);
+        uav(&mut t);
+        t.dispatch(&[0], &[1], false, None);
+        t.barrier(src, UAV, SHADING, dst_access);
+        t.begin(ATTACHMENT);
+        t.draw(ATTACHMENT, &[], &[0], None, false);
+        let live = record(&t.commands, Rules { later: true, ..ON }, usize::MAX);
+        assert_eq!(broken(&t.commands, &t.accesses, &t.records, &live), Vec::<String>::new());
+        let Barrier::MemoryScoped { dst_stage, .. } = globals(&live)[0] else { unreachable!() };
+        assert!(dst_stage.contains(S::PRE_RASTERIZATION_SHADERS | S::FRAGMENT_SHADER), "{dst_stage:?}");
+    }
+}
+
+fn begins(live: &Live) -> usize {
+    live.calls.iter().flatten().filter(|b| matches!(b, Barrier::Image { .. })).count()
+}
+
+#[test]
+fn a_barrier_that_adds_nothing_does_not_part_two_draws() {
+    let mut t = title();
+    t.dispatch(&[], &[0], false, None);
+    let made = barrier(S::COMPUTE_SHADER, UAV, S::FRAGMENT_SHADER, A::SHADER_READ);
+    t.push(crate::stream::Command::Barrier(vec![made]));
+    t.begin(ATTACHMENT);
+    t.draw(ATTACHMENT, &[0], &[], None, false);
+    t.push(crate::stream::Command::Barrier(vec![made]));
+    t.draw(ATTACHMENT, &[0], &[], None, false);
+    let of = |in_pass| begins(&record(&t.commands, Rules { later: true, in_pass, ..ON }, usize::MAX));
+    assert_eq!((of(false), of(true)), (3, 2), "open, (reopen,) close");
+}
+
+#[test]
+fn a_dropped_dispatch_parts_neither_a_pass_nor_barriers() {
+    let mut t = title();
+    t.dispatch(&[], &[0], false, None);
+    t.begin(ATTACHMENT);
+    t.draw(ATTACHMENT, &[], &[], None, false);
+    t.bind(Point::COMPUTE, 0);
+    t.dispatch(&[], &[1], false, None);
+    t.draw(ATTACHMENT, &[], &[], None, false);
+    t.push(crate::stream::Command::EndRendering);
+    uav(&mut t);
+    t.dispatch(&[], &[1], false, None);
+    t.barrier(SHADING, UAV, SHADING | S::DRAW_INDIRECT, A::INDIRECT_COMMAND_READ);
+    t.bind(Point::COMPUTE, 5);
+    t.dispatch(&[0], &[1], false, None);
+    let of = |null| record(&t.commands, Rules { null, ..ON }, usize::MAX);
+    let (before, after) = (of(false), of(true));
+    assert_eq!((begins(&before), begins(&after)), (4, 2));
+    assert!(after.calls.len() + 2 <= before.calls.len(), "{:#?} -> {:#?}", before.calls, after.calls);
+}
+
+/// Indirect dispatches on both sides of a dropped draw or dispatch take one batch.
+#[test]
+fn a_clamp_batch_goes_on_over_dropped_work() {
+    let mut t = title();
+    t.dispatch(&[0], &[1], false, Some(2));
+    t.bind(Point::GRAPHICS, 0);
+    t.draw(ATTACHMENT, &[], &[], None, true);
+    t.dispatch(&[0], &[1], false, Some(2));
+    let of = |null| record(&t.commands, Rules { null, ..ON }, usize::MAX).batches;
+    assert_eq!((of(false), of(true)), (2, 1));
+}
+
+#[test]
+fn the_barrier_at_the_head_of_a_list_repeats_nothing_of_the_list_before() {
+    let mut a = title();
+    a.dispatch(&[], &[0], false, None);
+    uav(&mut a);
+    let mut b = title();
+    uav(&mut b);
+    b.dispatch(&[0], &[], false, None);
+    let of = |entry| {
+        let live = record_lists(&[&a.commands, &b.commands], Rules { entry, ..ON }, usize::MAX);
+        live.issued.items.iter().filter(|i| matches!(i, Item::Batch(_))).count()
+    };
+    assert_eq!((of(false), of(true)), (2, 1));
+}
+
+/// A batch cut in two would let its second half take on from what only its first half gives.
+#[test]
+fn the_steps_kept_from_list_to_list_never_start_inside_a_batch() {
+    use super::entry::{Step, Tail};
+    use crate::stream::Command;
+    let of = |n: u32| barrier(S::from_raw(1 << (n % 12)), UAV, SHADING, UAV);
+    let work = Command::Dispatch { x: 1, y: 1, z: 1 };
+    for before in 0..12 {
+        let mut tail = Tail::default();
+        tail.note(&work);
+        tail.note(&Command::Barrier((0..before).map(of).collect()));
+        assert_eq!(tail.list().is_some(), (1..9).contains(&before), "{before}");
+        tail.note(&work);
+        tail.note(&Command::Barrier(vec![of(3), of(4)]));
+        let steps = tail.list().expect("a whole batch");
+        let batch = steps.iter().take_while(|s| matches!(s, Step::Barrier(_))).count();
+        assert!(batch == 0 || steps[batch..].len() == 3, "{before}: {steps:?}");
+        assert!(steps.len() <= 8, "{before}: {steps:?}");
+    }
+}
+
+/// The batch of a run of draws can stand in front of the binds before the first of them.
+#[test]
+fn a_clamp_batch_in_front_of_a_bind_reads_behind_the_barrier() {
+    let mut t = title();
+    t.dispatch(&[], &[2], true, None);
+    t.begin(ATTACHMENT);
+    t.push(crate::stream::Command::Barrier(vec![Barrier::Memory {
+        src_access: crate::command::ALL_WRITES,
+        dst_access: crate::command::ALL_READS | crate::command::ALL_WRITES,
+    }]));
+    t.bind(Point::COMPUTE, 7);
+    t.draw(ATTACHMENT, &[], &[], None, false);
+    t.draw(ATTACHMENT, &[], &[], Some(2), false);
+    t.push(crate::stream::Command::Barrier(vec![Barrier::Memory {
+        src_access: crate::command::ALL_WRITES,
+        dst_access: crate::command::ALL_READS | crate::command::ALL_WRITES,
+    }]));
+    let live = record(&t.commands, Rules::NEW, usize::MAX);
+    assert_eq!(live.batches, 1);
+    assert_eq!(broken(&t.commands, &t.accesses, &t.records, &live), Vec::<String>::new());
+}

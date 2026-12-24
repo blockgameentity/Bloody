@@ -64,6 +64,9 @@ static IMG_TO_GENERAL: AtomicU64 = AtomicU64::new(0);
 static IMG_TO_ATTACHMENT: AtomicU64 = AtomicU64::new(0);
 static IMG_SAME_LAYOUT: AtomicU64 = AtomicU64::new(0);
 static IMG_SAME_LAYOUT_DROPPED: AtomicU64 = AtomicU64::new(0);
+static IMG_SAME_LAYOUT_FOLDED: AtomicU64 = AtomicU64::new(0);
+static NULL_KEPT_PASS: AtomicU64 = AtomicU64::new(0);
+static NULL_HELD: AtomicU64 = AtomicU64::new(0);
 static R2R_DROPPED: AtomicU64 = AtomicU64::new(0);
 static IMG_OTHER: AtomicU64 = AtomicU64::new(0);
 static FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -192,6 +195,18 @@ pub fn frame() {
     FRAME_MAX.fetch_max(n, Relaxed);
 }
 
+/// A dispatch that is dropped for its null pipeline: whether an open pass went on over it, and whether
+/// barriers wait on across it.
+pub fn null_work(in_pass: bool, waiting: bool) {
+    NULL_KEPT_PASS.fetch_add(u64::from(in_pass), Relaxed);
+    NULL_HELD.fetch_add(u64::from(waiting), Relaxed);
+}
+
+/// Counts same-layout image barriers folded into global ones.
+pub fn note_same_layout_folded(n: usize) {
+    IMG_SAME_LAYOUT_FOLDED.fetch_add(n as u64, Relaxed);
+}
+
 /// Counts same-layout image barriers dropped because they were no-ops or covered by a memory barrier.
 pub fn note_same_layout_dropped(n: usize) {
     IMG_SAME_LAYOUT_DROPPED.fetch_add(n as u64, Relaxed);
@@ -217,6 +232,9 @@ pub fn fields() -> Vec<(String, u64)> {
         ("barrier_image_to_attachment", &IMG_TO_ATTACHMENT),
         ("barrier_image_same_layout", &IMG_SAME_LAYOUT),
         ("barrier_image_same_layout_dropped", &IMG_SAME_LAYOUT_DROPPED),
+        ("barrier_image_same_layout_folded", &IMG_SAME_LAYOUT_FOLDED),
+        ("barrier_null_work_kept_pass", &NULL_KEPT_PASS),
+        ("barrier_null_work_held", &NULL_HELD),
         ("barrier_r2r_dropped", &R2R_DROPPED),
         ("barrier_image_other", &IMG_OTHER),
         ("barrier_clamp_pre_full", &CLAMP_PRE_FULL),

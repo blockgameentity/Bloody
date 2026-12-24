@@ -22,12 +22,12 @@ fn after(b: &[Barrier]) -> Ledger {
     l
 }
 
-fn dropped(l: &Ledger, b: &Barrier) -> bool {
-    matches!(l.judge(b), Verdict::Drop)
+fn dropped(l: &mut Ledger, b: &Barrier) -> bool {
+    matches!(l.judge(b, 0), Verdict::Drop)
 }
 
-fn narrowed(l: &Ledger, b: &Barrier) -> Barrier {
-    match l.judge(b) {
+fn narrowed(l: &mut Ledger, b: &Barrier) -> Barrier {
+    match l.judge(b, 0) {
         Verdict::Narrow(n) => n,
         v => panic!("{v:?}"),
     }
@@ -36,19 +36,19 @@ fn narrowed(l: &Ledger, b: &Barrier) -> Barrier {
 #[test]
 fn work_from_before_the_stream_is_waited_for_once() {
     let mut l = Ledger::new(true);
-    assert!(matches!(l.judge(&uav()), Verdict::Keep), "nothing is known yet");
+    assert!(matches!(l.judge(&uav(), 0), Verdict::Keep), "nothing is known yet");
     l.issued(&uav());
-    assert!(dropped(&l, &uav()), "its twin of the same batch");
+    assert!(dropped(&mut l, &uav()), "its twin of the same batch");
     l.flush();
-    assert!(dropped(&l, &uav()), "nothing ran since");
+    assert!(dropped(&mut l, &uav()), "nothing ran since");
 }
 
 /// What `DomainState` never saw: a barrier that names neither transfers nor attachments still
 /// settles every shader write for the next one like it.
 #[test]
 fn only_the_work_since_the_last_barrier_is_waited_for() {
-    let l = after(&[uav()]);
-    let Barrier::MemoryScoped { src_stage, dst_stage, .. } = narrowed(&l, &uav()) else { panic!() };
+    let mut l = after(&[uav()]);
+    let Barrier::MemoryScoped { src_stage, dst_stage, .. } = narrowed(&mut l, &uav()) else { panic!() };
     assert_eq!((src_stage, dst_stage), (S::COMPUTE_SHADER, SHADING));
 }
 
@@ -58,11 +58,11 @@ fn a_consumer_the_last_barrier_did_not_reach_keeps_its_barrier() {
     l.issued(&uav());
     l.flush();
     let indirect = barrier(SHADING, UAV, SHADING | S::DRAW_INDIRECT, A::SHADER_READ | A::INDIRECT_COMMAND_READ);
-    let Barrier::MemoryScoped { dst_stage, .. } = narrowed(&l, &indirect) else { panic!() };
+    let Barrier::MemoryScoped { dst_stage, .. } = narrowed(&mut l, &indirect) else { panic!() };
     assert_eq!(dst_stage, S::DRAW_INDIRECT, "the shaders were served, the indirect reads were not");
     l.issued(&indirect);
     l.flush();
-    assert!(dropped(&l, &indirect));
+    assert!(dropped(&mut l, &indirect));
 }
 
 /// A read-only barrier orders the reads before it against later writes; behind one that already
@@ -73,8 +73,8 @@ fn reads_need_no_second_barrier_but_a_write_does() {
     let mut l = after(&[uav()]);
     l.issued(&read);
     l.flush();
-    assert!(dropped(&l, &read));
-    assert!(!dropped(&l, &uav()), "the dispatch's writes are not available yet");
+    assert!(dropped(&mut l, &read));
+    assert!(!dropped(&mut l, &uav()), "the dispatch's writes are not available yet");
 }
 
 #[test]
@@ -83,10 +83,10 @@ fn a_mask_the_model_does_not_know_stays_and_forgets() {
     l.issued(&uav());
     l.flush();
     let odd = barrier(S::VIDEO_DECODE_KHR, A::MEMORY_WRITE, SHADING, UAV);
-    assert!(matches!(l.judge(&odd), Verdict::Keep));
+    assert!(matches!(l.judge(&odd, 0), Verdict::Keep));
     l.issued(&odd);
     l.flush();
-    assert!(!dropped(&l, &uav()));
+    assert!(!dropped(&mut l, &uav()));
 }
 
 #[test]
@@ -94,7 +94,7 @@ fn opaque_work_settles_nothing() {
     let mut l = after(&[uav()]);
     l.issued(&uav());
     l.opaque(S::ALL_TRANSFER);
-    assert!(!dropped(&l, &uav()));
+    assert!(!dropped(&mut l, &uav()));
 }
 
 fn image(from: L, to: L, src: S, src_access: A, dst: S, dst_access: A) -> Barrier {
@@ -117,10 +117,10 @@ fn a_close_folded_into_its_reopen_reaches_no_shader() {
     l.image(&close);
     let mut closed = l.clone();
     closed.flush();
-    assert!(dropped(&closed, &sample), "a close hands the target to every shader");
+    assert!(dropped(&mut closed, &sample), "a close hands the target to every shader");
     l.image(&reopen);
     l.flush();
-    assert!(!dropped(&l, &sample), "folded, it hands it to the next pass alone");
+    assert!(!dropped(&mut l, &sample), "folded, it hands it to the next pass alone");
 }
 
 #[test]
@@ -128,10 +128,10 @@ fn off_or_disabled_it_keeps_everything() {
     let mut l = Ledger::new(false);
     l.issued(&uav());
     l.flush();
-    assert!(matches!(l.judge(&uav()), Verdict::Keep));
+    assert!(matches!(l.judge(&uav(), 0), Verdict::Keep));
     let mut l = after(&[uav()]);
     l.disable();
-    assert!(matches!(l.judge(&uav()), Verdict::Keep));
+    assert!(matches!(l.judge(&uav(), 0), Verdict::Keep));
 }
 
 #[test]
@@ -142,7 +142,7 @@ fn a_long_stream_holds_a_bounded_number_of_epochs() {
     let mut most = 0;
     for _ in 0..20_000 {
         let b = barrier(rng.pick(&stages), A::MEMORY_WRITE, rng.pick(&stages), A::MEMORY_READ);
-        match l.judge(&b) {
+        match l.judge(&b, 0) {
             Verdict::Drop => {}
             Verdict::Keep => l.issued(&b),
             Verdict::Narrow(n) => {

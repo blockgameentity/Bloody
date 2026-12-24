@@ -211,3 +211,30 @@ pub(super) fn lower_global(b: &Barrier) -> Option<Dep> {
     }
 }
 
+
+/// The pairs of each column, as state bits.
+pub(super) const PAIRS_OF: [u64; COLS] = {
+    let mut out = [0; COLS];
+    let mut i = 0;
+    while i < PAIRS.len() {
+        out[PAIRS[i].0.trailing_zeros() as usize] |= 1 << (i as u32 + VIS);
+        i += 1;
+    }
+    out
+};
+
+/// Every state bit that says something about the stages `cols`.
+pub(super) fn bits_of(cols: u16) -> u64 {
+    let mut out = u64::from(cols) | u64::from(cols) << AVAIL;
+    for (c, pairs) in PAIRS_OF.iter().enumerate() {
+        if cols & 1 << c != 0 {
+            out |= pairs;
+        }
+    }
+    out
+}
+
+/// The stages of the columns `cols`.
+pub(crate) fn stages_of(cols: u16) -> S {
+    COL_STAGES.iter().enumerate().filter(|(c, _)| cols & 1 << c != 0).fold(S::empty(), |s, (_, &c)| s | c)
+}

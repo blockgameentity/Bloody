@@ -64,6 +64,13 @@ impl<'p> Replay<'p> {
         }
     }
 
+    /// What the lists before this one left ordered ([`crate::title_barrier::entry`]).
+    pub(crate) fn enter(&mut self, steps: &[crate::title_barrier::entry::Step]) {
+        if self.scope_enabled && !self.plan.batches.is_empty() {
+            self.ahead.enter(steps);
+        }
+    }
+
     /// Notes the commands before `upto` as work (once each), for the scoped drain.
     #[inline]
     pub fn note_work_upto(&mut self, commands: &[Command], upto: usize) {

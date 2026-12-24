@@ -41,3 +41,11 @@ pub(crate) fn share() -> bool {
     static ON: AtomicU8 = AtomicU8::new(0);
     read(&ON, "VICTORY_CLAMP_SHARE")
 }
+
+/// `VICTORY_BARRIER_NULL_WORK`: a dispatch or draw the recorder drops for its null pipeline parts
+/// nothing: no pass is ended for it, the barriers on its two sides are one batch, a run of indirect
+/// draws and a span of indirect dispatches go on over it.
+pub fn through_null() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    read(&ON, "VICTORY_BARRIER_NULL_WORK")
+}

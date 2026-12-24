@@ -80,6 +80,7 @@ mod tests_table;
 
 pub use log::fields;
 pub use null_skip::enabled as skip_null_enabled;
+pub use switches::through_null as through_null_enabled;
 pub use one_dim::clamp_record;
 pub(crate) use table::keep_push;
 pub use scope::covers_clamp_read;
@@ -387,14 +388,23 @@ pub fn plan_with(commands: &[Command], mode: Barriers) -> Plan {
 /// [`plan_with`] with the answer to "may the compute pipeline with this raw handle write
 /// memory" given ([`Barriers::Exact`] asks it).
 pub fn plan_oracle(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -> bool) -> Plan {
-    plan_joined(commands, mode, may_write, scope::enabled() && switches::join())
+    let rules = Rules { join: scope::enabled() && switches::join(), through_null: switches::through_null() };
+    plan_joined(commands, mode, may_write, rules)
+}
+
+/// What a span or a run may go on over.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Rules {
+    pub join: bool,
+    /// [`switches::through_null`].
+    pub through_null: bool,
 }
 
 /// [`plan_oracle`], and whether a [`Barriers::Precise`] span goes on over barriers
 /// ([`switches::join`]). The clamp's own drain must then know every writer the barriers in between
 /// would have ordered, which only the scoped one does.
-pub(crate) fn plan_joined(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -> bool, join: bool) -> Plan {
-    let mut plan = place_batches(commands, mode, may_write, join);
+pub(crate) fn plan_joined(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -> bool, rules: Rules) -> Plan {
+    let mut plan = place_batches(commands, mode, may_write, rules);
     if hoist::enabled() {
         hoist::apply(&mut plan, commands);
     }
@@ -404,10 +414,10 @@ pub(crate) fn plan_joined(commands: &[Command], mode: Barriers, may_write: &dyn 
 /// [`plan_with`] with every batch still in front of its first indirect command.
 #[cfg(test)]
 pub(crate) fn plan_unhoisted(commands: &[Command], mode: Barriers) -> Plan {
-    place_batches(commands, mode, &|pipeline| writes::of(pipeline).any(), scope::enabled() && switches::join())
+    place_batches(commands, mode, &|pipeline| writes::of(pipeline).any(), Rules { join: scope::enabled() && switches::join(), through_null: switches::through_null() })
 }
 
-fn place_batches(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -> bool, join: bool) -> Plan {
+fn place_batches(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -> bool, rules: Rules) -> Plan {
     let mut plan = Plan::default();
     if !enabled() {
         return plan;
@@ -415,7 +425,7 @@ fn place_batches(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -
     let spans = mode != Barriers::All;
     let exact = mode == Barriers::Exact;
     let precise = mode == Barriers::Precise;
-    let join = join && precise;
+    let join = rules.join && precise;
     let mut crossed = false;
     let mut wr = precise::Writers::default();
     let mut hint: Option<&precise::DispatchHint> = None;
@@ -427,6 +437,7 @@ fn place_batches(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -
     let mut in_conditional = false;
     let mut bound = 0u64;
     let (skip_null, mut null) = (null_skip::enabled(), null_skip::Null::default());
+    let through_null = rules.through_null && skip_null;
     for (index, command) in commands.iter().enumerate() {
         null.note(command);
         if let Command::BindPipeline { point: vk::PipelineBindPoint::GRAPHICS, pipeline, .. } = command {
@@ -434,6 +445,16 @@ fn place_batches(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -
         }
         if let Command::BindPipeline { point: vk::PipelineBindPoint::COMPUTE, pipeline, .. } = command {
             compute = vk::Handle::as_raw(*pipeline);
+        }
+        // Dropped by the recorder: as if it were not there.
+        if through_null
+            && !in_conditional
+            && !matches!(command, Command::DispatchIndirect { .. })
+            && draw_item(index, command).is_none()
+            && null.drops(command)
+        {
+            hint = None;
+            continue;
         }
         if spans && !run.disp.is_empty() && !(continues_span(command) || join && run.disp.len() < MAX_SPAN && crosses_span(command)) {
             let disp = std::mem::take(&mut run.disp);

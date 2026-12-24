@@ -23,6 +23,8 @@ use ash::vk::{AccessFlags2 as A, ImageLayout, PipelineStageFlags2 as S};
 use smallvec::SmallVec;
 
 use super::columns::*;
+use super::entry::Step;
+use super::later::Lowering;
 use super::narrow::{barrier_eq, compatible_access, init_flag};
 use crate::command::Barrier;
 
@@ -117,11 +119,12 @@ pub(crate) struct Ledger {
     unknown: u16,
     /// Columns whose last work nothing was flushed after: more work there changes nothing.
     fresh: u16,
+    pub(crate) lowering: Lowering,
 }
 
 impl Ledger {
     pub fn new(on: bool) -> Self {
-        let mut l = Ledger { on, epochs: SmallVec::new(), batch: SmallVec::new(), unknown: 0, fresh: 0 };
+        let mut l = Ledger { on, epochs: SmallVec::new(), batch: SmallVec::new(), unknown: 0, fresh: 0, lowering: Lowering::default() };
         if on {
             l.epochs.extend((0..VIRTUAL).map(|producer| Epoch { producer, state: 0 }));
             l.forget(ALL_COLS);
@@ -132,6 +135,17 @@ impl Ledger {
     #[inline]
     pub fn is_on(&self) -> bool {
         self.on
+    }
+
+    /// What the lists before this one left ([`super::entry`]).
+    pub fn enter(&mut self, steps: &[Step]) {
+        for step in steps {
+            match step {
+                Step::Barrier(b) => self.issued(b),
+                Step::Work(cols) => self.work_in(*cols),
+            }
+        }
+        self.flush();
     }
 
     /// From here on every barrier is the title's own.
@@ -241,11 +255,21 @@ impl Ledger {
         if !self.on {
             return;
         }
-        self.flush();
-        let Some((_, cols)) = columns(stages) else {
-            self.disable();
+        match columns(stages) {
+            Some((_, cols)) => self.work_in(cols),
+            None => {
+                self.flush();
+                self.disable();
+            }
+        }
+    }
+
+    /// [`Self::work`] in the columns `cols`.
+    pub(super) fn work_in(&mut self, cols: u16) {
+        if !self.on {
             return;
-        };
+        }
+        self.flush();
         if cols & !self.fresh == 0 {
             return;
         }
@@ -301,7 +325,7 @@ impl Ledger {
         if !self.on {
             return;
         }
-        match lower_global(b) {
+        match self.lowering.global(b) {
             Some(d) => self.batch.push(Pending::Global(d)),
             None if matches!(b, Barrier::Image { .. }) => self.image(b),
             None => self.unknown = ALL_COLS,
@@ -347,10 +371,10 @@ impl Ledger {
         }
     }
 
-    /// What `b` would add to an epoch: `(add, missing)`, the second without what it has or gets
-    /// from the title's other barriers of the batch. Pass closes of the batch do not count: a
+    /// What `b` would add to an epoch, without what it has or gets from the title's other barriers of
+    /// the batch. Pass closes of the batch do not count: a
     /// reopen may still fold them away.
-    fn missing(&self, e: Epoch, d: &Dep) -> (u64, u64) {
+    fn missing(&self, e: Epoch, d: &Dep) -> u64 {
         let add = e.global(d);
         let mut have = e.state;
         if add & !have != 0 {
@@ -360,20 +384,22 @@ impl Ledger {
                 }
             }
         }
-        (add, add & !have)
+        add & !have
     }
 
-    /// What is left of title barrier `b`. The caller hands on the result and reports it with
+    /// What is left of title barrier `b` without the consumers in the columns `covered`, which a later
+    /// barrier orders ([`super::later`]). The caller hands on the result and reports it with
     /// [`Self::issued`].
-    pub fn judge(&self, b: &Barrier) -> Verdict {
+    pub fn judge(&mut self, b: &Barrier, covered: u16) -> Verdict {
         if !self.on {
             return Verdict::Keep;
         }
-        let Some(d) = lower_global(b).filter(|d| d.exact) else { return Verdict::Keep };
+        let Some(d) = self.lowering.global(b).filter(|d| d.exact) else { return Verdict::Keep };
+        let wanted = if covered == 0 { u64::MAX } else { !bits_of(covered) };
         let mut open: SmallVec<[(Epoch, u64); 64]> = SmallVec::new();
         let (mut src, mut need) = (0u16, 0u64);
         for &e in &self.epochs {
-            let (_, miss) = self.missing(e, &d);
+            let miss = self.missing(e, &d) & wanted;
             if miss == 0 {
                 continue;
             }
@@ -430,7 +456,7 @@ impl Ledger {
             return Verdict::Keep;
         }
         // The masks of the new barrier, judged as the driver will read them.
-        let Some(n) = lower_global(&narrow) else { return Verdict::Keep };
+        let Some(n) = self.lowering.global(&narrow) else { return Verdict::Keep };
         if open.iter().all(|&(e, miss)| miss & !e.global(&n) == 0) {
             Verdict::Narrow(narrow)
         } else {

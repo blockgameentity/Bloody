@@ -22,15 +22,19 @@ use crate::command::Barrier;
 use crate::stream::Command;
 use crate::stream_opt::WorkStages;
 
-mod columns;
+pub(crate) mod columns;
 mod covering;
+pub(crate) mod entry;
 mod judged;
+pub(crate) mod later;
 pub(crate) mod ledger;
 pub(crate) mod narrow;
 #[cfg(test)]
 mod hb;
 #[cfg(test)]
 mod hb_live;
+#[cfg(test)]
+mod tests_later;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -412,6 +416,8 @@ pub(crate) struct NarrowCtx<'a> {
     pub elide: Option<&'a crate::frame_graph::elide::Plan>,
     pub starts_batch: &'a dyn Fn(usize) -> bool,
     pub ledger: &'a mut ledger::Ledger,
+    /// What later barriers order (with it `elide` is `None`).
+    pub later: Option<&'a later::Later>,
 }
 
 /// Full narrowing pass for title barrier command `barriers`: by the [`ledger`] when it is on and no
@@ -566,6 +572,8 @@ pub fn fields() -> Vec<(String, u64)> {
     .collect();
     out.extend(narrow::fields());
     out.extend(judged::fields());
+    out.extend(later::fields());
+    out.extend(entry::fields());
     out.push((
         "barrier_title_same_layout_elided".to_string(),
         crate::frame_graph::elide::same_layout_elided_total(),

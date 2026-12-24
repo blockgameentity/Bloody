@@ -689,6 +689,8 @@ fn can_coalesce_barriers(prev: &[Barrier], next: &[Barrier]) -> bool {
 #[derive(Clone, Default)]
 pub struct Stream {
     commands: Vec<Command>,
+    /// What the lists before this one of a planned submission left ordered.
+    entry: crate::title_barrier::entry::Slot,
 }
 
 impl Stream {
@@ -745,7 +747,17 @@ impl Stream {
 
     /// A stream of `commands`, in that order.
     pub fn from_commands(commands: Vec<Command>) -> Stream {
-        Stream { commands }
+        Stream { commands, entry: Default::default() }
+    }
+
+    /// A copy with other barriers is recorded in place of this stream.
+    pub(crate) fn note_replaced(&self) {
+        self.entry.replace();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_steps(&self) -> Option<Box<[crate::title_barrier::entry::Step]>> {
+        self.entry.take()
     }
 
     /// How many commands the stream holds.
@@ -860,14 +872,33 @@ impl Stream {
         let mut ledger = crate::title_barrier::ledger::Ledger::new(
             coalesce && crate::bisect::barriers_enabled() && crate::title_barrier::ledger::enabled(),
         );
+        if crate::title_barrier::entry::enabled()
+            && let Some(steps) = self.entry.take()
+        {
+            ledger.enter(&steps);
+            clamp.enter(&steps);
+        }
         let mut null_binds = crate::indirect_clamp::Null::default();
+        let through_null = crate::indirect_clamp::through_null_enabled();
         let mut desc_state = crate::descriptor::bound::CommandBindState::default();
         let mut nulls = crate::null_census::Census::new();
         // `VICTORY_BARRIER_RANGES`: title barriers between dispatches whose buffer ranges do not conflict.
         // Planned first: the elision below then sees the stream without them.
         let ranged = crate::barrier_ranges::plan_for(&self.commands, crate::bisect::enabled);
-        // `VICTORY_BARRIER_ELIDE`: title barriers an earlier or later one already provides.
-        let elide = crate::frame_graph::elide::enabled().then(|| {
+        // `VICTORY_BARRIER_LATER`: which consumers of each title barrier a later one orders.
+        let later = (ledger.is_on() && crate::title_barrier::later::enabled())
+            .then(|| {
+                crate::title_barrier::later::Later::plan(
+                    &self.commands,
+                    &mut ledger.lowering,
+                    |c, i| crate::bisect::enabled(c, i) && !ranged.as_ref().is_some_and(|r| r.drops(i)),
+                    |i| clamp.starts_batch(i),
+                )
+            })
+            .flatten();
+        // `VICTORY_BARRIER_ELIDE`: title barriers an earlier or later one already provides (what the
+        // ledger and the plan above find themselves).
+        let elide = (later.is_none() && crate::frame_graph::elide::enabled()).then(|| {
             crate::frame_graph::elide::plan_with_clamp(
                 &self.commands,
                 |c, i| crate::bisect::enabled(c, i) && !ranged.as_ref().is_some_and(|r| r.drops(i)),
@@ -1029,7 +1060,8 @@ impl Stream {
                 let starts_batch = |i: usize| clamp_plan.batch_at(i).is_some();
                 let can_defer_or_skip = in_title_pass && skip_noop_close && run.is_empty();
                 let allow_drop = if in_title_pass {
-                    !(has_draw_in_pass && has_draw_after_in_pass(&self.commands, command_index, crate::bisect::enabled, starts_batch))
+                    later.is_some() && ledger.is_on() && crate::title_barrier::later::in_pass_enabled()
+                        || !(has_draw_in_pass && has_draw_after_in_pass(&self.commands, command_index, crate::bisect::enabled, starts_batch))
                 } else {
                     true
                 };
@@ -1063,10 +1095,14 @@ impl Stream {
                         elide: elide.as_ref(),
                         starts_batch: &starts_batch,
                         ledger: &mut ledger,
+                        later: later.as_ref(),
                     },
                 );
                 if can_defer_or_skip {
                     if narrowed.is_empty() || narrowed.iter().all(is_noop_barrier) {
+                        if has_draw_in_pass && narrowed.is_empty() {
+                            crate::title_barrier::later::note_in_pass();
+                        }
                         crate::title_barrier::note_noop_close_skipped();
                         continue;
                     }
@@ -1124,6 +1160,16 @@ impl Stream {
                     dirty = dirty.union(crate::stream_opt::WorkStages::COMPUTE);
                     domains.note_stages(crate::stream_opt::WorkStages::COMPUTE);
                 }
+            }
+            // `VICTORY_BARRIER_NULL_WORK`: a dispatch the device never sees (its pipeline is null)
+            // neither ends the pass nor parts the barriers on its two sides.
+            if through_null
+                && matches!(command, Command::Dispatch { .. } | Command::DispatchIndirect { .. })
+                && null_binds.drops(command)
+            {
+                crate::command::issued::note(false, true);
+                crate::barrier_census::null_work(commands.pass_is_open(), !pending.is_empty());
+                continue;
             }
             let redirected = clamp.rewrite(command_index, command);
             let is_outside_work = matches!(
@@ -1262,6 +1308,7 @@ impl Stream {
                                 elide: elide.as_ref(),
                                 starts_batch: &starts_batch,
                                 ledger: &mut ledger,
+                                later: later.as_ref(),
                             },
                         );
                         if !narrowed.is_empty() {
@@ -1526,10 +1573,23 @@ impl Stream {
     /// order so multiple streams can call [`Self::record_with`] in parallel
     /// without racing on global target layout state.
     pub fn plan_layouts(streams: &[Stream]) -> Vec<crate::target_layout::LayoutMap> {
+        // `VICTORY_BARRIER_ENTRY`: what each list may take as ordered already goes along.
+        let mut tail = (crate::title_barrier::entry::enabled() && crate::barrier_ranges::mode() == crate::barrier_ranges::Mode::Off)
+            .then(crate::title_barrier::entry::Tail::default);
         crate::target_layout::plan_with(|snapshot| {
             streams
                 .iter()
-                .map(|stream| stream.trace_layouts(snapshot))
+                .map(|stream| {
+                    let steps = tail.as_mut().and_then(crate::title_barrier::entry::Tail::list);
+                    let mut seed = stream.trace_layouts(snapshot, tail.as_mut());
+                    if stream.entry.is_replaced()
+                        && let Some(tail) = &mut tail
+                    {
+                        tail.forget();
+                    }
+                    stream.entry.plan(steps, &mut seed);
+                    seed
+                })
                 .collect()
         })
     }
@@ -1537,6 +1597,7 @@ impl Stream {
     fn trace_layouts(
         &self,
         snapshot: &mut crate::target_layout::LayoutSnapshot<'_>,
+        mut tail: Option<&mut crate::title_barrier::entry::Tail>,
     ) -> crate::target_layout::LayoutMap {
         use crate::target_layout::TargetWriter;
         let mut seed = snapshot.start_stream();
@@ -1622,7 +1683,14 @@ impl Stream {
                 _ => {}
             };
 
+        let through_null = crate::indirect_clamp::through_null_enabled();
+        let mut null_binds = crate::indirect_clamp::Null::default();
         for (command_index, command) in self.commands.iter().enumerate() {
+            if let Some(tail) = tail.as_deref_mut()
+                && crate::bisect::enabled(command, command_index)
+            {
+                tail.note(command);
+            }
             if skipped_clears.get(skip_cursor) == Some(&command_index) {
                 skip_cursor += 1;
                 continue;
@@ -1679,6 +1747,14 @@ impl Stream {
                 pass_open = false;
                 close_pass(&mut open, &mut seed, snapshot);
                 reopen_pending = last_begin;
+            }
+            null_binds.note(command);
+            // As the replay: a dispatch that is dropped does not end the pass.
+            if through_null
+                && matches!(command, Command::Dispatch { .. } | Command::DispatchIndirect { .. })
+                && null_binds.drops(command)
+            {
+                continue;
             }
             let is_outside_work = matches!(
                 command,

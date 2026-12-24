@@ -94,7 +94,7 @@ fn batches(between: &[Command]) -> (usize, usize) {
     let mut c = vec![bind(5), hint(&[], false, Some((0x100, 12))), ind(0)];
     c.extend_from_slice(between);
     c.extend([hint(&[], false, Some((0x200, 12))), ind(0x100)]);
-    let of = |join| plan_joined(&c, Barriers::Precise, &|_| true, join).batches.len();
+    let of = |join| plan_joined(&c, Barriers::Precise, &|_| true, crate::indirect_clamp::Rules { join: join, through_null: true }).batches.len();
     (of(false), of(true))
 }
 
@@ -122,7 +122,7 @@ fn a_writer_of_the_later_record_parts_them() {
 fn batches_at_one_command_share_their_barriers() {
     let mesh = Command::DrawMeshTasksIndirect { buffer: vk::Buffer::from_raw(7), offset: 0, count: 1 };
     let draw = Command::DrawIndirect { buffer: vk::Buffer::from_raw(8), offset: 0, count: 1 };
-    let plan: Plan = plan_joined(&[mesh, draw], Barriers::Precise, &|_| true, true);
+    let plan: Plan = plan_joined(&[mesh, draw], Barriers::Precise, &|_| true, crate::indirect_clamp::Rules { join: true, through_null: true });
     let at: Vec<usize> = (0..2).filter(|&i| plan.batch_at(i).is_some()).collect();
     for share in [false, true] {
         let mut r = Replay::with(&plan, share, true, true);

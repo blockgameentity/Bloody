@@ -1,0 +1,294 @@
+//! `VICTORY_BARRIER_LATER`: which consumers of a title barrier a later title barrier orders before
+//! any of them runs.
+//!
+//! The title's UAV barrier names every shading stage on both sides, so a chain of dispatches with a
+//! barrier behind each made every one of them wait in front of the graphics stages too, although the
+//! next graphics work stands behind the last barrier of the chain. A stage `c` of barrier `B`'s
+//! destination is left out when, going on from `B`,
+//!
+//! - a title barrier `K` comes before the next work in `c`, and `K` hands `c` at least what `B` does,
+//!   from at least `B`'s sources (so whatever `B` hits, directly or along a chain, `K` hits);
+//! - no barrier up to there takes on from `c` unless it too has at least `B`'s sources (else the
+//!   chain `work -B-> c -> further` would be lost).
+//!
+//! Barriers with nothing between them that surely flushes ([`parts_barriers`]) may go out as one: none
+//! of them covers another, and one that takes on from `c` beside `K` does not have what `K` gives.
+//!
+//! The ledger keeps what was *issued*, so `K` is judged without the part that was left out and gives
+//! it. The end of the stream counts as work everywhere: nothing is owed to the next one.
+//!
+//! One pass forward and one back over the stream. It takes the place of the look ahead of up to 512
+//! commands per barrier (`covering.rs`) and of the elision plan (`frame_graph::elide`), whose rules
+//! ("covered before", "covered after") the ledger and this give between them.
+
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+
+use super::columns::*;
+use super::narrow::init_flag;
+use crate::command::Barrier;
+use crate::indirect_clamp::Null;
+use crate::stream::Command;
+
+/// Default on, `=0|off|false` is the look ahead of before.
+#[inline]
+pub(crate) fn enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_flag(&ON, "VICTORY_BARRIER_LATER"),
+    }
+}
+
+/// Whether a title barrier between two draws of one pass may go when the ledger has it as redundant
+/// (default on, `VICTORY_BARRIER_IN_PASS=0|off|false`: it always ends the pass there).
+#[inline]
+pub(crate) fn in_pass_enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_flag(&ON, "VICTORY_BARRIER_IN_PASS"),
+    }
+}
+
+static TRIMMED: AtomicU64 = AtomicU64::new(0);
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+static IN_PASS: AtomicU64 = AtomicU64::new(0);
+
+/// A barrier behind a draw of the open pass added nothing: the pass goes on.
+pub(crate) fn note_in_pass() {
+    IN_PASS.fetch_add(1, Relaxed);
+}
+
+/// A barrier went out (`dropped`: not at all) without consumers a later one orders.
+pub(super) fn note(dropped: bool) {
+    (if dropped { &DROPPED } else { &TRIMMED }).fetch_add(1, Relaxed);
+}
+
+pub(super) fn fields() -> [(String, u64); 3] {
+    [
+        ("barrier_title_later_trimmed".to_string(), TRIMMED.load(Relaxed)),
+        ("barrier_title_in_pass_dropped".to_string(), IN_PASS.load(Relaxed)),
+        ("barrier_title_later_dropped".to_string(), DROPPED.load(Relaxed)),
+    ]
+}
+
+/// The graphics stages of a draw or a pass edge.
+pub(super) const GFX: u16 = (PIPE | PRE) & !IND;
+
+/// The columns `command` runs in; `None`: it may do anything, barriers of its own included.
+/// An indirect command reads its record even when it is clamped: the clamp may have no room.
+pub(super) fn work_of(command: &Command) -> Option<u16> {
+    Some(match command {
+        Command::Dispatch { .. } => CS,
+        Command::DispatchIndirect { .. } => CS | IND,
+        Command::Draw { .. }
+        | Command::DrawIndexed { .. }
+        | Command::DrawMeshTasks { .. }
+        | Command::MultiDraw { .. }
+        | Command::MultiDrawIndexed { .. }
+        | Command::BeginTarget { .. }
+        | Command::EndRendering => GFX,
+        c if crate::stream_opt::is_draw(c) => GFX | IND,
+        Command::ClearTarget { .. } => GFX | XFER,
+        Command::CopyMemory(_) => XFER,
+        _ => return None,
+    })
+}
+
+/// Whether the recorder hands every waiting barrier to the driver before `command`, which is not
+/// dropped. A pass edge does not (a barrier of the title may move across a pass's begin, an end only
+/// adds its own), a clear may be part of a load op, a copy waits for the end of the pass.
+pub(super) fn parts_barriers(command: &Command) -> bool {
+    matches!(command, Command::Dispatch { .. } | Command::DispatchIndirect { .. }) || crate::stream_opt::is_draw(command)
+}
+
+/// What orders the work before a point ahead of the next work in one column.
+#[derive(Clone, Copy, Default)]
+struct Cover {
+    src: u16,
+    writes: u16,
+    vis: u64,
+}
+
+impl Cover {
+    /// Whether it gives column `c` all that `d` gives it.
+    fn holds(&self, d: &Dep, c: usize) -> bool {
+        d.src_exec & !self.src == 0 && d.writes & !self.writes == 0 && d.vis & PAIRS_OF[c] & !self.vis == 0
+    }
+}
+
+enum Event {
+    /// `.1`: whatever barriers wait are recorded in front of it, whichever way the recorder takes.
+    Work(u16, bool),
+    /// Entries of barrier command `.0` from `.1` on in `deps`.
+    Barrier(u32, u32),
+}
+
+/// By barrier command, for each entry the columns a later barrier orders.
+#[derive(Default)]
+pub(crate) struct Later {
+    /// `(command, its first entry in `cols`)`, by command.
+    at: Vec<(u32, u32)>,
+    cols: Vec<u16>,
+}
+
+impl Later {
+    /// `None`: the stream holds something this does not follow (conditional rendering, a pass that is
+    /// not the title's), or no barrier. `keeps`: whether the recorder records the command.
+    pub fn plan(
+        commands: &[Command],
+        lowering: &mut Lowering,
+        keeps: impl Fn(&Command, usize) -> bool,
+        starts_batch: impl Fn(usize) -> bool,
+    ) -> Option<Later> {
+        let (mut events, mut deps) = (Vec::with_capacity(commands.len() / 4), Vec::new());
+        let mut null = Null::default();
+        for (i, command) in commands.iter().enumerate() {
+            // A batch can stand in front of any command, a bind too.
+            let batch = starts_batch(i);
+            let state = crate::stream_opt::is_pure_state(command);
+            if state {
+                null.note(command);
+                if !batch {
+                    continue;
+                }
+            }
+            if matches!(command, Command::BeginConditional { .. } | Command::BeginRendering { .. }) {
+                return None;
+            }
+            let mut parts = false;
+            let mut work = if batch { CS } else { 0 };
+            if !state && keeps(command, i) {
+                if let Command::Barrier(list) = command {
+                    if !list.is_empty() {
+                        events.push(Event::Barrier(i as u32, deps.len() as u32));
+                        deps.extend(list.iter().map(|b| lowering.global(b)));
+                    }
+                } else if !null.drops(command) {
+                    parts = parts_barriers(command);
+                    work |= work_of(command).unwrap_or(ALL_COLS);
+                }
+            }
+            match events.last_mut() {
+                _ if work == 0 => {}
+                Some(Event::Work(w, p)) => (*w, *p) = (*w | work, *p | parts),
+                _ => events.push(Event::Work(work, parts)),
+            }
+        }
+        if deps.is_empty() {
+            return None;
+        }
+        Some(back(&events, &deps))
+    }
+
+    /// The covered columns of each entry of barrier command `index` (empty: not planned).
+    pub fn of(&self, index: usize) -> &[u16] {
+        let Ok(k) = self.at.binary_search_by_key(&(index as u32), |a| a.0) else { return &[] };
+        let end = self.at.get(k + 1).map_or(self.cols.len(), |a| a.1 as usize);
+        &self.cols[self.at[k].1 as usize..end]
+    }
+}
+
+fn back(events: &[Event], deps: &[Option<Dep>]) -> Later {
+    let mut out = Later { at: Vec::with_capacity(events.len()), cols: vec![0; deps.len()] };
+    let (mut covers, mut live) = ([Cover::default(); COLS], 0u16);
+    // The entries of an event's barrier command end where the next one's begin.
+    let (mut at, mut end) = (events.len(), deps.len());
+    while at > 0 {
+        if let Event::Work(cols, _) = events[at - 1] {
+            live &= !cols;
+            at -= 1;
+            continue;
+        }
+        // The barriers that go out as one.
+        let from = events[..at].iter().rposition(|e| matches!(e, Event::Work(_, true))).map_or(0, |i| i + 1);
+        let (group_end, mut outer) = (end, live);
+        for event in events[from..at].iter().rev() {
+            match *event {
+                Event::Work(cols, _) => outer &= !cols,
+                Event::Barrier(command, first) => {
+                    out.at.push((command, first));
+                    for (d, cols) in deps[first as usize..end].iter().zip(&mut out.cols[first as usize..]) {
+                        let Some(d) = d.filter(|d| d.exact) else { continue };
+                        *cols = each(outer & d.dst_exec).filter(|&c| covers[c].holds(&d, c)).fold(0, |a, c| a | 1 << c);
+                    }
+                    end = first as usize;
+                }
+            }
+        }
+        let mut upto = group_end;
+        for event in events[from..at].iter().rev() {
+            match *event {
+                Event::Work(cols, _) => live &= !cols,
+                Event::Barrier(_, first) => {
+                    for d in deps[first as usize..upto].iter().flatten() {
+                        for c in each(d.dst_exec) {
+                            if live & 1 << c == 0 || !covers[c].holds(d, c) {
+                                covers[c] = Cover { src: d.src_exec, writes: d.writes, vis: d.vis };
+                            }
+                        }
+                        live |= d.dst_exec;
+                    }
+                    upto = first as usize;
+                }
+            }
+        }
+        let entries = &deps[end..group_end];
+        // An entry with an effect that is not known exactly takes on from everywhere.
+        if entries.iter().any(|d| !d.is_some_and(|d| d.exact)) {
+            live = 0;
+        }
+        for d in entries.iter().flatten() {
+            for c in each(live & d.src_exec) {
+                covers[c].src &= d.src_exec;
+                covers[c].writes &= d.writes;
+            }
+        }
+        at = from;
+    }
+    out.at.reverse();
+    out
+}
+
+/// The columns of a set, by number.
+fn each(mut cols: u16) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        let c = cols.trailing_zeros() as usize;
+        cols &= cols.wrapping_sub(1);
+        (c < 16).then_some(c)
+    })
+}
+
+/// Lowered masks by barrier: a stream repeats a handful of them hundreds of times.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Lowering {
+    seen: Vec<([u64; 4], Option<Dep>)>,
+    next: usize,
+}
+
+impl Lowering {
+    const KEPT: usize = 16;
+
+    /// [`lower_global`]; `None` also for an image barrier.
+    pub(super) fn global(&mut self, b: &Barrier) -> Option<Dep> {
+        let key = match *b {
+            Barrier::MemoryScoped { src_stage, dst_stage, src_access, dst_access } => {
+                [src_stage.as_raw(), dst_stage.as_raw(), src_access.as_raw(), dst_access.as_raw()]
+            }
+            _ => return lower_global(b),
+        };
+        if let Some((_, d)) = self.seen.iter().find(|(k, _)| *k == key) {
+            return *d;
+        }
+        let d = lower_global(b);
+        if self.seen.len() < Self::KEPT {
+            self.seen.push((key, d));
+        } else {
+            self.seen[self.next] = (key, d);
+            self.next = (self.next + 1) % Self::KEPT;
+        }
+        d
+    }
+}

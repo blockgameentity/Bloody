@@ -3,10 +3,12 @@
 //! barrier stands between two of them is an assumption, the kinds are the ones the live census counted.
 //! Run with `--no-capture` for the table.
 
+use std::collections::BTreeMap;
+
 use ash::vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
 
-use super::hb_live::{Live, Rules, broken, record};
-use super::tests_live::{COPYING, SHADING, Title, UAV};
+use super::hb_live::{Live, Rules, broken, record_lists};
+use super::tests_live::{COPYING, SHADING, Title, UAV, joined, split};
 use crate::barrier_census::{Class, class};
 use crate::command::Barrier;
 
@@ -32,6 +34,14 @@ fn start() -> Title {
     t
 }
 
+/// A dispatch whose pipeline is not made (54 a frame in the live run), with the title's barrier behind it.
+fn missing(t: &mut Title) {
+    t.bind(ash::vk::PipelineBindPoint::COMPUTE, 0);
+    t.dispatch(&[LISTS], &[FAR], false, None);
+    t.bind(ash::vk::PipelineBindPoint::COMPUTE, 5);
+    uav(t);
+}
+
 fn culling(kernels: u64) -> Title {
     let mut t = start();
     uav(&mut t);
@@ -42,6 +52,7 @@ fn culling(kernels: u64) -> Title {
     for _ in 0..kernels {
         t.dispatch(&[COUNTS], &[LISTS], true, None);
         uav(&mut t);
+        missing(&mut t);
     }
     t.dispatch(&[COUNTS], &[FAR], false, None);
     uav(&mut t);
@@ -109,6 +120,11 @@ fn passes(n: u64) -> Title {
         t.begin(color);
         for d in 0..6 {
             t.draw(color, &[LISTS], &[], (d % 2 == 0).then_some(ARGS), false);
+            if d == 2 && p % 8 == 0 {
+                t.bind(ash::vk::PipelineBindPoint::COMPUTE, 0);
+                t.dispatch(&[LISTS], &[FAR], false, None);
+                t.bind(ash::vk::PipelineBindPoint::COMPUTE, 5);
+            }
         }
         t.push(crate::stream::Command::EndRendering);
         t.barrier(S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_WRITE, SHADING, A::SHADER_READ);
@@ -125,11 +141,13 @@ fn passes(n: u64) -> Title {
     t
 }
 
-fn frame() -> Vec<Title> {
-    let mut f: Vec<Title> = (0..13).map(|i| culling(1 + i % 5)).collect();
-    f.extend([meshlets(6), hair(), particles(), particles(), particles(), particles()]);
-    f.extend((0..4).map(|_| passes(25)));
-    f
+/// The submissions of a frame, each the lists of one.
+fn frame() -> Vec<(Title, Vec<usize>)> {
+    let mut lists: Vec<Title> = (0..13).map(|i| culling(1 + i % 5)).collect();
+    lists.extend([meshlets(6), hair(), particles(), particles(), particles(), particles()]);
+    lists.extend((0..4).map(|_| passes(25)));
+    let mut lists = lists.into_iter().peekable();
+    std::iter::from_fn(|| lists.peek().is_some().then(|| joined(lists.by_ref().take(4).collect()))).collect()
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -139,26 +157,37 @@ struct Count {
     mixed: usize,
     batches: usize,
     drains: usize,
+    /// `POST` barriers.
+    posts: usize,
+    /// Image barriers that change no layout.
+    same: usize,
+    classes: BTreeMap<String, usize>,
 }
 
 impl Count {
     fn add(&mut self, live: &Live) {
         self.calls += live.calls.len();
-        self.batches += live.plan.batches.len();
+        self.batches += live.batches;
         for b in live.calls.iter().flatten() {
+            if let Barrier::Image { from, to, .. } = *b {
+                self.same += usize::from(from == to);
+            }
             let Barrier::MemoryScoped { src_stage, dst_stage, dst_access, .. } = *b else { continue };
             self.memory += 1;
-            self.mixed += usize::from(class(src_stage) == Class::Mixed && class(dst_stage) == Class::Mixed);
+            let (from, to) = (class(src_stage), class(dst_stage));
+            *self.classes.entry(format!("{from:?}->{to:?}")).or_default() += 1;
+            self.mixed += usize::from(from == Class::Mixed && to == Class::Mixed);
             let clamp = dst_stage == S::COMPUTE_SHADER && dst_access == A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE;
             self.drains += usize::from(clamp);
+            self.posts += usize::from(super::narrow::barrier_eq(b, &crate::indirect_clamp::POST));
         }
     }
 }
 
 fn count(rules: Rules) -> Count {
     let mut n = Count::default();
-    for t in frame() {
-        let live = record(&t.commands, rules, usize::MAX);
+    for (t, ends) in frame() {
+        let live = record_lists(&split(&t.commands, &ends), rules, usize::MAX);
         assert_eq!(broken(&t.commands, &t.accesses, &t.records, &live), Vec::<String>::new());
         n.add(&live);
     }
@@ -167,16 +196,22 @@ fn count(rules: Rules) -> Count {
 
 #[test]
 fn a_frame_of_the_titles_shape_keeps_under_half_of_its_mixed_drains() {
-    let old = count(Rules::OLD);
-    let alone = [
-        ("ledger", Rules { ledger: true, ..Rules::OLD }),
-        ("join", Rules { join: true, ..Rules::OLD }),
-        ("pre once", Rules { once: true, ..Rules::OLD }),
-        ("pre ranges", Rules { ranges: true, ..Rules::OLD }),
-        ("share", Rules { share: true, ..Rules::OLD }),
+    let (off, on) = (Rules::OLD, Rules::LEDGER);
+    let some = [
+        ("ledger", Rules { ledger: true, ..off }),
+        ("join", Rules { join: true, ..off }),
+        ("pre once", Rules { once: true, ..off }),
+        ("pre ranges", Rules { ranges: true, ..off }),
+        ("share", Rules { share: true, ..off }),
+        ("(these)", on),
+        ("+later", Rules { later: true, ..on }),
+        ("+in pass", Rules { later: true, in_pass: true, ..on }),
+        ("+entry", Rules { entry: true, ..on }),
+        ("+null", Rules { null: true, ..on }),
     ];
+    let old = count(off);
     println!("{:<11}{old:?}", "old");
-    for (name, rules) in alone {
+    for (name, rules) in some {
         println!("{name:<11}{:?}", count(rules));
     }
     let new = count(Rules::NEW);
@@ -184,4 +219,28 @@ fn a_frame_of_the_titles_shape_keeps_under_half_of_its_mixed_drains() {
     assert!(new.mixed * 2 <= old.mixed, "{old:?} -> {new:?}");
     assert!(new.batches < old.batches && new.drains * 2 <= old.drains, "{old:?} -> {new:?}");
     assert!(new.calls < old.calls && new.memory < old.memory, "{old:?} -> {new:?}");
+    let before = count(on);
+    let to_mixed = |c: &Count| c.classes.get("Compute->Mixed").copied().unwrap_or(0);
+    assert!(to_mixed(&new) * 10 <= to_mixed(&before), "{before:?} -> {new:?}");
+    assert!(new.memory < before.memory && new.mixed < before.mixed && new.calls < before.calls, "{before:?} -> {new:?}");
+    assert!(new.batches < before.batches && new.drains < before.drains, "{before:?} -> {new:?}");
+}
+
+/// CPU time of the model recorder per frame, rules taking turns. `--no-capture` for the numbers.
+#[test]
+fn the_plan_over_the_whole_stream_costs_no_more_than_the_look_ahead() {
+    let frame = frame();
+    let rules = [Rules::OLD, Rules::LEDGER, Rules { later: true, in_pass: true, ..Rules::LEDGER }, Rules::NEW];
+    let mut best = [f64::MAX; 4];
+    for _ in 0..200 {
+        for (rules, best) in rules.iter().zip(&mut best) {
+            let from = std::time::Instant::now();
+            for (t, ends) in &frame {
+                std::hint::black_box(record_lists(&split(&t.commands, ends), *rules, usize::MAX));
+            }
+            *best = best.min(from.elapsed().as_secs_f64() * 1e6);
+        }
+    }
+    println!("us/frame: old {:.0}, ledger {:.0}, +later {:.0}, all {:.0}", best[0], best[1], best[2], best[3]);
+    assert!(best[3] < best[1] * 1.5, "{best:?}");
 }

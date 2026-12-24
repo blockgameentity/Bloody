@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use ash::vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
 
 use super::ledger::{Ledger, Verdict};
-use super::{NarrowCtx, narrow};
+use super::{NarrowCtx, columns::*, later, narrow};
 use crate::command::Barrier;
-use crate::frame_graph::stages::{GRAPHICS, TRANSFER, work_stages};
+use crate::frame_graph::stages::{TRANSFER, work_stages};
 use crate::indirect_clamp::POST;
 use crate::stream::Command;
 
@@ -51,12 +51,12 @@ impl Ledger {
 
     /// A pass began, or something was drawn in it.
     pub fn graphics(&mut self) {
-        self.work(GRAPHICS & !S::DRAW_INDIRECT);
+        self.work_in(later::GFX);
     }
 
     /// A clear outside any pass, behind a transition of its own (or in a pass of its own).
     pub fn outside_clear(&mut self) {
-        self.opaque(GRAPHICS | TRANSFER);
+        self.opaque(crate::frame_graph::stages::GRAPHICS | TRANSFER);
     }
 
     /// A run of `CopyMemory` between its own two barriers, behind everything pending.
@@ -98,10 +98,10 @@ impl Ledger {
         }
         match command {
             _ if dropped => {}
-            Command::Dispatch { .. } => self.work(S::COMPUTE_SHADER),
-            Command::DispatchIndirect { .. } => self.work(S::COMPUTE_SHADER | S::DRAW_INDIRECT),
-            // Without the clamp's compute, which `work_stages` counts in.
-            c if crate::stream_opt::is_draw(c) => self.work(work_stages(c) & !S::COMPUTE_SHADER),
+            Command::Dispatch { .. } => self.work_in(CS),
+            Command::DispatchIndirect { .. } => self.work_in(CS | IND),
+            // (Without the clamp's compute, which `work_stages` counts in.)
+            c if crate::stream_opt::is_draw(c) => self.work_in(later::work_of(c).unwrap_or(ALL_COLS)),
             Command::BeginQuery { .. }
             | Command::EndQuery { .. }
             | Command::BeginConditional { .. }
@@ -112,10 +112,18 @@ impl Ledger {
     }
 
     /// Title barrier `b` as it is to be recorded, noted; `None`: nothing of it is needed.
-    /// Without `may_drop` one that adds nothing stays as it is.
-    fn title(&mut self, b: Barrier, may_drop: bool) -> Option<Barrier> {
+    /// Without `may_drop` one that adds nothing stays as it is. `covered`: the columns a later
+    /// barrier orders.
+    fn title(&mut self, b: Barrier, may_drop: bool, covered: u16) -> Option<Barrier> {
         JUDGED.fetch_add(1, Relaxed);
-        let out = match self.judge(&b) {
+        let mut verdict = self.judge(&b, covered);
+        if covered != 0 && !matches!(verdict, Verdict::Keep) {
+            later::note(matches!(verdict, Verdict::Drop));
+            if matches!(verdict, Verdict::Drop) && !may_drop {
+                verdict = self.judge(&b, 0);
+            }
+        }
+        let out = match verdict {
             Verdict::Drop if may_drop => {
                 DROPPED.fetch_add(1, Relaxed);
                 return None;
@@ -144,11 +152,12 @@ pub(super) fn title<'a>(
     clamp: &mut crate::indirect_clamp::gpu::Replay<'_>,
     ctx: &mut NarrowCtx<'_>,
 ) -> Cow<'a, [Barrier]> {
-    let look = ctx.allow_dst && narrow::narrow_dst_enabled();
+    let look = ctx.later.is_none() && ctx.allow_dst && narrow::narrow_dst_enabled();
+    let covered = ctx.later.map_or(&[][..], |l| l.of(ctx.index));
     let mut meant: Vec<Barrier> = Vec::with_capacity(barriers.len());
     let mut out: Vec<Barrier> = Vec::with_capacity(barriers.len());
     let mut same = true;
-    for &b in barriers {
+    for (entry, &b) in barriers.iter().enumerate() {
         let used = look
             .then(|| {
                 narrow::covering_dst_stages_for(
@@ -171,7 +180,7 @@ pub(super) fn title<'a>(
             ctx.domains.note_barrier(&cur, false);
         }
         meant.push(cur);
-        let left = ctx.ledger.title(cur, ctx.allow_drop);
+        let left = ctx.ledger.title(cur, ctx.allow_drop, covered.get(entry).copied().unwrap_or(0));
         same &= left.is_some_and(|l| narrow::barrier_eq(&l, &b));
         out.extend(left);
     }

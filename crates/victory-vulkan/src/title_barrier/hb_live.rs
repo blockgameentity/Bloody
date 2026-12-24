@@ -7,11 +7,13 @@ use std::collections::HashMap;
 use ash::vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
 
 use super::hb::{Access, Accesses, Issued, Item, lower_barrier};
+use super::entry::{Step, Tail};
+use super::later::Later;
 use super::ledger::Ledger;
 use super::{NarrowCtx, narrow, narrowed_full_cow};
 use crate::command::Barrier;
 use crate::indirect_clamp::gpu::Replay;
-use crate::indirect_clamp::{Barriers, Null, Plan, plan_joined};
+use crate::indirect_clamp::{Barriers, Null, plan_joined};
 use crate::open_pass::OpenPass;
 use crate::stream::Command;
 use crate::stream_opt::{PendingBarriers, WorkStages, is_draw, is_pure_state};
@@ -27,11 +29,28 @@ pub struct Rules {
     pub once: bool,
     pub ranges: bool,
     pub share: bool,
+    /// These need the ledger.
+    pub later: bool,
+    pub in_pass: bool,
+    pub entry: bool,
+    pub null: bool,
 }
 
 impl Rules {
-    pub const OLD: Rules = Rules { ledger: false, join: false, once: false, ranges: false, share: false };
-    pub const NEW: Rules = Rules { ledger: true, join: true, once: true, ranges: true, share: true };
+    pub const OLD: Rules = Rules {
+        ledger: false,
+        join: false,
+        once: false,
+        ranges: false,
+        share: false,
+        later: false,
+        in_pass: false,
+        entry: false,
+        null: false,
+    };
+    /// The ledger and the clamp's rules.
+    pub const LEDGER: Rules = Rules { ledger: true, join: true, once: true, ranges: true, share: true, ..Rules::OLD };
+    pub const NEW: Rules = Rules { later: true, in_pass: true, entry: true, null: true, ..Rules::LEDGER };
 }
 
 /// A stream as recorded.
@@ -39,7 +58,9 @@ pub struct Live {
     pub issued: Issued,
     /// Every `vkCmdPipelineBarrier2`.
     pub calls: Vec<Vec<Barrier>>,
-    pub plan: Plan,
+    pub batches: usize,
+    /// The clamp work each clamped command reads its record through.
+    pub clamped: HashMap<usize, usize>,
     /// The most epochs the ledger held.
     pub epochs: usize,
 }
@@ -160,16 +181,49 @@ impl Rec {
 /// `commands` as `Stream::record_with` hands them to the driver. The ring laps at the batches in
 /// front of `lap`.
 pub fn record(commands: &[Command], rules: Rules, lap: usize) -> Live {
-    let layouts = crate::target_layout::LayoutMap::default();
-    crate::target_layout::with_local_layouts(layouts, || record_in(commands, rules, lap)).0
+    record_lists(&[commands], rules, lap)
 }
 
-fn record_in(commands: &[Command], rules: Rules, lap: usize) -> Live {
-    let plan = plan_joined(commands, Barriers::Precise, &|p| crate::indirect_clamp::writes::of(p).any(), rules.join);
+/// The lists of one submission, as `Stream::plan_layouts` and then `record_with` of each do. Commands
+/// and clamp batches count on from list to list, `lap` too.
+pub fn record_lists(lists: &[&[Command]], rules: Rules, lap: usize) -> Live {
+    let mut tail = (rules.entry && rules.ledger).then(Tail::default);
+    let steps: Vec<_> = lists
+        .iter()
+        .map(|list| {
+            let steps = tail.as_mut().and_then(Tail::list);
+            if let Some(tail) = &mut tail {
+                list.iter().for_each(|c| tail.note(c));
+            }
+            steps
+        })
+        .collect();
+    let mut all = Live { issued: Issued { items: Vec::new() }, calls: Vec::new(), batches: 0, clamped: HashMap::new(), epochs: 0 };
+    let layouts = crate::target_layout::LayoutMap::default();
+    crate::target_layout::with_local_layouts(layouts, || {
+        let mut from = 0;
+        for (list, steps) in lists.iter().zip(steps) {
+            let one = record_in(list, rules, lap.wrapping_sub(from), steps.as_deref());
+            let work = |id: usize| if id >= CLAMP { id + all.batches } else { id + from };
+            all.clamped.extend(one.clamped.iter().map(|(&at, &by)| (at + from, work(by))));
+            all.issued.items.extend(one.issued.items.into_iter().map(|i| match i {
+                Item::Work(id) => Item::Work(work(id)),
+                i => i,
+            }));
+            all.calls.extend(one.calls);
+            all.batches += one.batches;
+            all.epochs = all.epochs.max(one.epochs);
+            from += list.len();
+        }
+    });
+    all
+}
+
+fn record_in(commands: &[Command], rules: Rules, lap: usize, steps: Option<&[Step]>) -> Live {
+    let plan = plan_joined(commands, Barriers::Precise, &|p| crate::indirect_clamp::writes::of(p).any(), crate::indirect_clamp::Rules { join: rules.join, through_null: rules.null });
     let mut clamp = Replay::with(&plan, rules.share, rules.once, rules.ranges);
     let starts = |i: usize| plan.batch_at(i).is_some();
     let on = |_: &Command, _: usize| true;
-    let elide = crate::frame_graph::elide::plan_with_clamp(commands, on, starts);
     let last_cond = crate::stream_opt::last_conditional_index(commands);
     let mut r = Rec {
         items: Vec::new(),
@@ -179,6 +233,12 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize) -> Live {
         pass: false,
         ledger: Ledger::new(rules.ledger),
     };
+    if let Some(steps) = steps {
+        r.ledger.enter(steps);
+        clamp.enter(steps);
+    }
+    let later = (rules.later && rules.ledger).then(|| Later::plan(commands, &mut r.ledger.lowering, on, starts)).flatten();
+    let elide = later.is_none().then(|| crate::frame_graph::elide::plan_with_clamp(commands, on, starts));
     let (mut dirty, mut domains, mut null) = (WorkStages::ALL, narrow::DomainState::default(), Null::default());
     let (mut last_begin, mut reopen): (Option<&Command>, Option<&Command>) = (None, None);
     let (mut deferred, mut run) = (Vec::<Barrier>::new(), Vec::<usize>::new());
@@ -198,19 +258,20 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize) -> Live {
             r.copies(&mut run);
         }
         if let Command::Barrier(barriers) = command {
-            let Some(barriers) = super::kept(index, barriers, None, Some(&elide)) else { continue };
+            let Some(barriers) = super::kept(index, barriers, None, elide.as_ref()) else { continue };
             clamp.note_barriers(&barriers);
             let in_pass = r.pass;
-            let may = !in_pass || !(drew && super::has_draw_after_in_pass(commands, index, on, starts));
+            let may = !in_pass || rules.in_pass && later.is_some() && r.ledger.is_on() || !(drew && super::has_draw_after_in_pass(commands, index, on, starts));
             let narrowed = narrowed_full_cow(&barriers, &mut dirty, || last_cond.is_some_and(|l| l > index), &mut clamp, NarrowCtx {
                 commands,
                 index,
                 domains: &mut domains,
                 allow_drop: may,
                 allow_dst: may,
-                elide: Some(&elide),
+                elide: elide.as_ref(),
                 starts_batch: &starts,
                 ledger: &mut r.ledger,
+                later: later.as_ref(),
             });
             if in_pass {
                 if narrowed.iter().all(super::is_noop_barrier) {
@@ -264,7 +325,7 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize) -> Live {
                 let mut front = Vec::new();
                 for &at in &early {
                     let Command::Barrier(barriers) = &commands[at] else { continue };
-                    let Some(barriers) = super::kept(at, barriers, None, Some(&elide)) else { continue };
+                    let Some(barriers) = super::kept(at, barriers, None, elide.as_ref()) else { continue };
                     clamp.note_barriers(&barriers);
                     let narrowed = narrowed_full_cow(&barriers, &mut dirty, || last_cond.is_some_and(|l| l > at), &mut clamp, NarrowCtx {
                         commands,
@@ -272,9 +333,10 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize) -> Live {
                         domains: &mut domains,
                         allow_drop: true,
                         allow_dst: true,
-                        elide: Some(&elide),
+                        elide: elide.as_ref(),
                         starts_batch: &starts,
                         ledger: &mut r.ledger,
+                        later: later.as_ref(),
                     });
                     if !narrowed.is_empty() && front.is_empty() {
                         let close = super::empty_close_order(command);
@@ -321,6 +383,7 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize) -> Live {
                 domains.note_command(c);
                 r.ledger.command(c, null.drops(c));
             }
+            Command::Dispatch { .. } | Command::DispatchIndirect { .. } if rules.null && null.drops(command) => {}
             c => {
                 if r.pass {
                     r.end(&mut deferred);
@@ -347,7 +410,8 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize) -> Live {
     r.flush();
     let (items, calls) = (r.items, r.calls);
     drop(clamp);
-    Live { issued: Issued { items }, calls, plan, epochs }
+    let clamped = (0..commands.len()).filter_map(|i| plan.redirect(i).map(|r| (i, CLAMP + r.batch))).collect();
+    Live { issued: Issued { items }, calls, batches: plan.batches.len(), clamped, epochs }
 }
 
 /// The title's barriers alone. Ones with nothing recorded between them are one batch, as the
@@ -392,8 +456,8 @@ pub fn broken(commands: &[Command], accesses: &Accesses, records: &Records, live
     let read = |res, stage, access| Access { res, write: false, stage, access };
     for (&at, &res) in records {
         let direct = read(res, S::DRAW_INDIRECT, A::INDIRECT_COMMAND_READ);
-        let (by, how) = match live.plan.redirect(at) {
-            Some(r) => (CLAMP + r.batch, read(res, S::COMPUTE_SHADER, A::SHADER_STORAGE_READ)),
+        let (by, how) = match live.clamped.get(&at) {
+            Some(&by) => (by, read(res, S::COMPUTE_SHADER, A::SHADER_STORAGE_READ)),
             None => (at, direct),
         };
         if by != at {

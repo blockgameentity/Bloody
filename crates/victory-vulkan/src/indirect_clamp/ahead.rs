@@ -11,10 +11,12 @@ use ash::vk::{self, AccessFlags2 as A, Handle as _, PipelineStageFlags2 as S};
 
 use super::null_skip::{self, Null};
 use super::precise::{DispatchHint, Record, WriteSet, Writers};
-use super::scope::{Since, covers_clamp_read};
+use super::scope::{Since, covers_clamp_read, writers};
 use super::{switches, writes};
 use crate::command::Barrier;
 use crate::stream::Command;
+use crate::title_barrier::columns;
+use crate::title_barrier::entry::Step;
 
 /// Work a batch's read of its records may not be ordered after yet.
 pub(crate) struct Ahead {
@@ -44,6 +46,16 @@ impl Ahead {
             null: Null::default(),
             once,
             ranges,
+        }
+    }
+
+    /// What the lists before did, on top of "anything may have run".
+    pub fn enter(&mut self, steps: &[Step]) {
+        for step in steps {
+            match step {
+                Step::Barrier(b) => self.barrier(b),
+                Step::Work(cols) => self.since.add(writers(columns::stages_of(*cols))),
+            }
         }
     }
 

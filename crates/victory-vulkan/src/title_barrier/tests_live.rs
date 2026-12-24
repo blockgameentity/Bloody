@@ -3,7 +3,7 @@
 use ash::vk::{self, AccessFlags2 as A, Handle, PipelineStageFlags2 as S};
 
 use super::hb::{ATTACHMENT, Access, Accesses};
-use super::hb_live::{Records, Rules, broken, record};
+use super::hb_live::{Records, Rules, broken, record, record_lists};
 use crate::command::{ALL_READS, ALL_WRITES, Barrier};
 use crate::indirect_clamp::precise::{DispatchHint, WriteSet};
 use crate::stream::Command;
@@ -132,11 +132,31 @@ impl Title {
     }
 }
 
+/// The lists of one submission as one stream, and where each ends.
+pub fn joined(lists: Vec<Title>) -> (Title, Vec<usize>) {
+    let (mut all, mut ends) = (Title::default(), Vec::new());
+    for t in lists {
+        let from = all.commands.len();
+        all.commands.extend(t.commands);
+        all.accesses.extend(t.accesses.into_iter().map(|(at, a)| (at + from, a)));
+        all.records.extend(t.records.into_iter().map(|(at, r)| (at + from, r)));
+        ends.push(all.commands.len());
+    }
+    (all, ends)
+}
+
+/// The lists of [`joined`].
+pub fn split<'a>(commands: &'a [Command], ends: &[usize]) -> Vec<&'a [Command]> {
+    let from = std::iter::once(0).chain(ends.iter().copied());
+    from.zip(ends).map(|(a, &b)| &commands[a..b]).collect()
+}
+
 fn target(res: u64) -> Access {
     Access { res, write: true, stage: S::COLOR_ATTACHMENT_OUTPUT, access: A::COLOR_ATTACHMENT_WRITE }
 }
 
-fn random(rng: &mut Rng) -> Title {
+/// One list; shorter ones when a submission has several.
+fn random(rng: &mut Rng, lists: u64) -> Title {
     let mut t = Title::default();
     let stages = [
         S::COMPUTE_SHADER,
@@ -167,7 +187,7 @@ fn random(rng: &mut Rng) -> Title {
     let mut color = None;
     let (mut dropped, mut conditional) = (false, false);
     t.bind(vk::PipelineBindPoint::COMPUTE, 5);
-    for _ in 0..10 + rng.below(36) {
+    for _ in 0..(10 + rng.below(36)) / lists {
         match rng.below(24) {
             0..=3 => {
                 let (r, w, heap) = (some(rng), some(rng), rng.below(3) == 0);
@@ -255,23 +275,73 @@ fn show(t: &Title) -> String {
         .collect()
 }
 
+/// `BARRIER_FUZZ_SEED=<n>`: other streams, so that a long run can be cut into parts.
+fn rng(seed: u64) -> Rng {
+    let n: u64 = std::env::var("BARRIER_FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut rng = Rng(seed ^ n.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    (0..n.min(1) * 16).for_each(|_| _ = rng.below(2));
+    rng
+}
+
 /// `BARRIER_FUZZ_SCALE=20` for a long run.
 fn scale() -> u64 {
     std::env::var("BARRIER_FUZZ_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
 }
 
+/// `t` without command `at`.
+fn without(t: &Title, ends: &[usize], at: usize) -> (Title, Vec<usize>) {
+    let to = |i: usize| i - usize::from(i > at);
+    let mut out = Title { commands: t.commands.clone(), ..Title::default() };
+    out.commands.remove(at);
+    out.accesses = t.accesses.iter().filter(|a| *a.0 != at).map(|(&i, a)| (to(i), a.clone())).collect();
+    out.records = t.records.iter().filter(|a| *a.0 != at).map(|(&i, &a)| (to(i), a)).collect();
+    (out, ends.iter().map(|&e| to(e)).collect())
+}
+
+/// The shortest stream found that still loses an order under `r`.
+fn shrunk(mut t: Title, mut ends: Vec<usize>, r: Rules, lap: usize) -> (Title, Vec<usize>) {
+    let bad = |t: &Title, ends: &[usize]| {
+        !broken(&t.commands, &t.accesses, &t.records, &record_lists(&split(&t.commands, ends), r, lap)).is_empty()
+    };
+    let mut at = 0;
+    while at < t.commands.len() {
+        let mut next = vec![without(&t, &ends, at)];
+        if let Command::Barrier(list) = &t.commands[at] {
+            for k in 0..if list.len() > 1 { list.len() } else { 0 } {
+                let mut less = Title { commands: t.commands.clone(), accesses: t.accesses.clone(), records: t.records.clone(), compute: 0 };
+                let Command::Barrier(list) = &mut less.commands[at] else { unreachable!() };
+                list.remove(k);
+                next.push((less, ends.clone()));
+            }
+        }
+        match next.into_iter().find(|(t, ends)| bad(t, ends)) {
+            Some(less) => ((t, ends), at) = (less, 0),
+            None => at += 1,
+        }
+    }
+    (t, ends)
+}
+
 fn fuzz(rules: &[Rules], seed: u64, streams: u64) {
-    let mut rng = Rng(seed);
+    let mut rng = rng(seed);
     for n in 0..streams {
-        let t = random(&mut rng);
+        // Every other time the lists of one submission.
+        let lists = if n % 2 == 0 { 1 } else { 2 + rng.below(3) };
+        let (t, ends) = joined((0..lists).map(|_| random(&mut rng, lists)).collect());
+        let lists = split(&t.commands, &ends);
         let lap = if rng.below(8) == 0 { rng.below(t.commands.len() as u64) as usize } else { usize::MAX };
         for &r in rules {
-            let live = record(&t.commands, r, lap);
+            let live = record_lists(&lists, r, lap);
             assert!(live.epochs <= 64, "{}", live.epochs);
             let lost = broken(&t.commands, &t.accesses, &t.records, &live);
-            assert!(
-                lost.is_empty(),
-                "stream {n} {r:?} lap {lap}\n{}\nlost {lost:#?}\n{}",
+            if lost.is_empty() {
+                continue;
+            }
+            let (t, ends) = shrunk(t, ends, r, lap);
+            let live = record_lists(&split(&t.commands, &ends), r, lap);
+            let lost = broken(&t.commands, &t.accesses, &t.records, &live);
+            panic!(
+                "stream {n} {r:?} lap {lap} lists {ends:?}\n{}\nlost {lost:#?}\n{}",
                 show(&t),
                 live.issued.items.iter().map(show_item).collect::<String>()
             );
@@ -286,7 +356,7 @@ fn the_old_recorder_loses_only_a_few_orders() {
     let mut rng = Rng(0x1234_5678_9abc_def1);
     let lossy = (0..20_000)
         .filter(|_| {
-            let t = random(&mut rng);
+            let t = random(&mut rng, 1);
             let live = record(&t.commands, Rules::OLD, usize::MAX);
             !broken(&t.commands, &t.accesses, &t.records, &live).is_empty()
         })
@@ -303,8 +373,24 @@ fn every_new_rule_alone_loses_nothing_the_old_recorder_keeps() {
         Rules { once: true, ..old },
         Rules { ranges: true, ..old },
         Rules { share: true, ..old },
+        Rules { null: true, ..old },
     ];
     fuzz(&alone, 0x0dd0_b0a5_1234_9871, 12_000 * scale());
+}
+
+/// Those that need the ledger, each over the ledger and the clamp's rules.
+#[test]
+fn every_rule_on_the_ledger_alone_loses_nothing() {
+    let on = Rules::LEDGER;
+    let alone = [
+        on,
+        Rules { later: true, ..on },
+        Rules { later: true, in_pass: true, ..on },
+        Rules { entry: true, ..on },
+        Rules { null: true, ..on },
+        Rules { ledger: true, later: true, in_pass: true, entry: true, ..Rules::OLD },
+    ];
+    fuzz(&alone, 0x51a7_e0f1_90c3_77d1, 12_000 * scale());
 }
 
 #[test]
