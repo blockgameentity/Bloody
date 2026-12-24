@@ -10,10 +10,13 @@
 
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*, fence};
 
-use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
 
 use super::table_shared::{Entry, Tex};
+
+#[path = "table_store_maps.rs"]
+mod maps;
+#[cfg(test)]
+use maps::{MAP_MOST, SHARDS, shard};
 
 /// 4-way set associativity over `2^19` total slots (131,072 sets).
 const WAYS: usize = 4;
@@ -50,7 +53,7 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("table_store.evicted".to_owned(), EVICTED.load(Relaxed)));
     out.push(("table_store.map_cleared".to_owned(), MAP_CLEARED.load(Relaxed)));
     out.push(("table_store.map_hit".to_owned(), MAP_HITS.load(Relaxed)));
-    out.push(("table_store.in_maps".to_owned(), SHARD_LEN.iter().map(|n| u64::from(n.load(Relaxed))).sum()));
+    out.push(("table_store.in_maps".to_owned(), maps::SHARDS.iter().map(|m| u64::from(m.len.load(Relaxed))).sum()));
     if ghost().is_some() {
         out.push(("table_store.ghost_set".to_owned(), GHOST_SET.load(Relaxed)));
         out.push(("table_store.ghost_hit".to_owned(), GHOST_HIT.load(Relaxed)));
@@ -115,9 +118,6 @@ fn init_ghost() -> Option<&'static Ghost> {
 }
 /// Textures a slot holds.
 pub(super) const INLINE_TEX: usize = 8;
-const MAP_SHARDS: usize = 8;
-/// Entries a map shard keeps before it starts over.
-const MAP_MOST: usize = 4096;
 
 #[repr(align(64))]
 struct Slot {
@@ -229,23 +229,6 @@ fn set_index(table: u64) -> usize {
     ((mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 38) as usize & (sets - 1)
 }
 
-static MAPS: [Mutex<Option<FxHashMap<u64, (Entry, u64)>>>; MAP_SHARDS] = [const { Mutex::new(None) }; MAP_SHARDS];
-/// Entries living in each map shard, stored under the shard's lock (a lookup that misses its slots takes the lock
-/// of its own shard only when that shard is not empty).
-static SHARD_LEN: [AtomicU32; MAP_SHARDS] = [const { AtomicU32::new(0) }; MAP_SHARDS];
-
-fn shard(table: u64) -> usize {
-    ((table >> 5).wrapping_mul(0x9E37_79B1) >> 7) as usize % MAP_SHARDS
-}
-
-fn map(table: u64) -> &'static Mutex<Option<FxHashMap<u64, (Entry, u64)>>> {
-    &MAPS[shard(table)]
-}
-
-fn publish_len(table: u64, m: &FxHashMap<u64, (Entry, u64)>) {
-    SHARD_LEN[shard(table)].store(m.len() as u32, Relaxed);
-}
-
 /// Where an entry was read from (to refresh or drop exactly that one).
 #[derive(Clone, Copy)]
 pub(super) enum Home {
@@ -283,8 +266,8 @@ pub(super) fn get_with_fill(table: u64) -> Option<(Entry, u64, Home)> {
             }
         }
     }
-    if SHARD_LEN[shard(table)].load(Relaxed) != 0 {
-        let found = map(table).lock().as_ref().and_then(|m| m.get(&table)).map(|(e, fg)| {
+    if let Some(shard) = maps::maybe(table) {
+        let found = shard.map.lock().as_ref().and_then(|m| m.get(&table)).map(|(e, fg)| {
             let mut tex = super::table_shared::take_tex_buf(e.tex.len());
             tex.extend_from_slice(&e.tex);
             (
@@ -332,7 +315,9 @@ pub(super) fn refresh(table: u64, home: Home, e: &Entry) {
             }
         }
         Home::Map => {
-            if let Some((m, _)) = map(table).lock().as_mut().and_then(|m| m.get_mut(&table)) {
+            if let Some(shard) = maps::maybe(table)
+                && let Some((m, _)) = shard.map.lock().as_mut().and_then(|m| m.get_mut(&table))
+            {
                 m.meaning_gen = e.meaning_gen;
                 m.frame = e.frame;
             }
@@ -350,13 +335,7 @@ pub(super) fn remove(table: u64, home: Home) {
                 s.unlock(s1);
             }
         }
-        Home::Map => {
-            if let Some(m) = map(table).lock().as_mut()
-                && m.remove(&table).is_some()
-            {
-                publish_len(table, m);
-            }
-        }
+        Home::Map => maps::remove(table),
     }
 }
 
@@ -377,14 +356,9 @@ pub(super) fn put_with_fill(table: u64, e: Entry, fill_gen: u64) {
                 s.unlock(k);
             }
         }
-        let mut g = map(table).lock();
-        let m = g.get_or_insert_with(FxHashMap::default);
-        if m.len() >= MAP_MOST {
+        if maps::insert(table, (e, fill_gen)) {
             MAP_CLEARED.fetch_add(1, Relaxed);
-            m.clear();
         }
-        m.insert(table, (e, fill_gen));
-        publish_len(table, m);
         return;
     }
     let mut victim: Option<(usize, u64)> = None;
@@ -438,10 +412,7 @@ pub(super) fn clear() {
             s.unlock(k);
         }
     }
-    for (m, n) in MAPS.iter().zip(&SHARD_LEN) {
-        *m.lock() = None;
-        n.store(0, Relaxed);
-    }
+    maps::clear();
     super::table_shared_blood::on_clear();
 }
 

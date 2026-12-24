@@ -238,7 +238,7 @@ fn an_entry_moves_between_slot_and_map() {
 fn map_shard_counts_follow_the_maps() {
     let _serial = crate::test_serial::lock();
     clear();
-    let len = |t: u64| SHARD_LEN[shard(t)].load(Relaxed);
+    let len = |t: u64| SHARDS[shard(t)].len.load(Relaxed);
     let a = same_shard(0x7a00_0000_0020, 2, 2);
     let other = same_shard(0x7a10_0000_0020, 5, 3);
     assert_eq!((len(a[0]), len(other[0])), (0, 0));
@@ -289,14 +289,14 @@ fn a_full_map_shard_starts_over() {
     for &t in &tables[..MAP_MOST] {
         put_with_fill(t, big(INLINE_TEX + 1), 1);
     }
-    assert_eq!(SHARD_LEN[6].load(Relaxed) as usize, MAP_MOST);
+    assert_eq!(SHARDS[6].len.load(Relaxed) as usize, MAP_MOST);
     assert_eq!(MAP_CLEARED.load(Relaxed), cleared);
     put_with_fill(tables[MAP_MOST], big(INLINE_TEX + 1), 1);
     assert_eq!(MAP_CLEARED.load(Relaxed), cleared + 1);
-    assert_eq!(SHARD_LEN[6].load(Relaxed), 1);
+    assert_eq!(SHARDS[6].len.load(Relaxed), 1);
     assert!(get_with_fill(tables[0]).is_none() && get_with_fill(tables[MAP_MOST]).is_some());
     put_with_fill(tables[MAP_MOST + 1], big(INLINE_TEX + 1), 1);
-    assert_eq!(SHARD_LEN[6].load(Relaxed), 2);
+    assert_eq!(SHARDS[6].len.load(Relaxed), 2);
 }
 
 /// With every way of a set holding a different table the next put takes the oldest frame, and a refreshed entry is
@@ -358,4 +358,93 @@ fn the_ghost_counts_each_return_once() {
     g.insert(evicted[0]);
     g.insert(evicted[0]);
     assert!(g.take(evicted[0]) && !g.take(evicted[0]));
+}
+
+/// The map filter says no only for a table no map holds: through a second insert of the same table, removes, and a
+/// shard starting over.
+#[test]
+fn the_map_filter_never_hides_a_kept_table() {
+    let _serial = crate::test_serial::lock();
+    clear();
+    let tables: Vec<u64> = (0..6_000u64).map(|k| 0x7400_0000_0000 + k * 0x340).collect();
+    let put = |t: u64| {
+        let (e, fg) = entry_of(t, 1, INLINE_TEX + 1);
+        put_with_fill(t, e, fg);
+    };
+    for &t in &tables {
+        put(t);
+        put(t);
+    }
+    for &t in tables.iter().step_by(2) {
+        remove(t, Home::Map);
+        remove(t, Home::Map);
+    }
+    for (i, &t) in tables.iter().enumerate() {
+        assert_eq!(get_with_fill(t).is_some(), i % 2 == 1, "table {i}");
+    }
+    for &t in tables.iter().skip(1).step_by(2) {
+        remove(t, Home::Map);
+    }
+    assert!(tables.iter().all(|&t| maps::maybe(t).is_none()), "every count back to zero");
+    let full = same_shard(0x7500_0000_0020, 3, MAP_MOST + 1);
+    for &t in &full {
+        put(t);
+    }
+    assert!(get_with_fill(full[MAP_MOST]).is_some());
+    assert_eq!(SHARDS[3].len.load(Relaxed), 1);
+    remove(full[MAP_MOST], Home::Map);
+    assert!(full.iter().all(|&t| maps::maybe(t).is_none()), "starting over forgot the counts");
+    clear();
+}
+
+/// ns per `get_with_fill` on `threads` threads over `tables`.
+fn time_gets(tables: &[u64], threads: usize) -> f64 {
+    const ROUNDS: usize = 20;
+    let start = std::time::Instant::now();
+    std::thread::scope(|s| {
+        for t in 0..threads {
+            s.spawn(move || {
+                for _ in 0..ROUNDS {
+                    for &table in tables.iter().skip(t).step_by(threads) {
+                        std::hint::black_box(get_with_fill(table).map(|e| e.1));
+                    }
+                }
+            });
+        }
+    });
+    start.elapsed().as_nanos() as f64 * threads as f64 / (ROUNDS * tables.len()) as f64
+}
+
+/// A frame's look-ups with the map shards in use, as in a run (w245: 8106 entries in maps, 1.1M misses of the store
+/// against 29k hits of a map).
+#[test]
+#[ignore = "timing: ns per store look-up, missed and hit, with entries in the map shards"]
+fn bench_table_store_lookup() {
+    let _serial = crate::test_serial::lock();
+    clear();
+    let at = |base: u64, k: u64| base + k * 0x340;
+    let wide: Vec<u64> = (0..8_000u64).map(|k| at(0x7100_0000_0000, k)).collect();
+    for &t in &wide {
+        let (e, fg) = entry_of(t, 1, INLINE_TEX + 4);
+        put_with_fill(t, e, fg);
+    }
+    let kept: Vec<u64> = (0..100_000u64).map(|k| at(0x7200_0000_0000, k)).collect();
+    for &t in &kept {
+        let (e, fg) = entry_of(t, 1, 2);
+        put_with_fill(t, e, fg);
+    }
+    let absent: Vec<u64> = (0..100_000u64).map(|k| at(0x7300_0000_0000, k)).collect();
+    for threads in [1usize, 5] {
+        let mut best = [f64::MAX; 3];
+        for _ in 0..7 {
+            best[0] = best[0].min(time_gets(&absent, threads));
+            best[1] = best[1].min(time_gets(&kept, threads));
+            best[2] = best[2].min(time_gets(&wide, threads));
+        }
+        println!(
+            "{threads} threads: miss {:6.1} ns | slot hit {:6.1} ns | map hit {:6.1} ns",
+            best[0], best[1], best[2]
+        );
+    }
+    clear();
 }

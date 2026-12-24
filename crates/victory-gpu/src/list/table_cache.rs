@@ -246,8 +246,9 @@ fn overlaps(log: &VecDeque<(u64, u64, u64)>, table: u64, end: u64, since: u64) -
 
 /// Zero slots met by table scans (never written or freed: a shader reading one gets the table's
 /// own bytes unless `VICTORY_UNTAGGED` says otherwise), and scans cut short at foreign data.
-static UNTAGGED_ZERO: AtomicU64 = AtomicU64::new(0);
-static UNTAGGED_FOREIGN: AtomicU64 = AtomicU64::new(0);
+// Bumped per table by every job thread: one line a thread.
+static UNTAGGED_ZERO: crate::sharded::Sharded = crate::sharded::Sharded::new();
+static UNTAGGED_FOREIGN: crate::sharded::Sharded = crate::sharded::Sharded::new();
 
 fn fields(out: &mut Vec<(String, u64)>) {
     for (name, v) in [
@@ -255,11 +256,11 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("miss_new", &MISSES_NEW),
         ("miss_written", &MISSES_WRITTEN),
         ("miss_old", &MISSES_OLD),
-        ("untagged_zero_slots", &UNTAGGED_ZERO),
-        ("untagged_foreign_stops", &UNTAGGED_FOREIGN),
     ] {
         out.push((format!("table_cache.{name}"), v.load(Ordering::Relaxed)));
     }
+    out.push(("table_cache.untagged_zero_slots".into(), UNTAGGED_ZERO.get()));
+    out.push(("table_cache.untagged_foreign_stops".into(), UNTAGGED_FOREIGN.get()));
     out.push(("table_cache.bump_range".into(), BUMPS_RANGE.get()));
     out.push(("table_cache.bump_all".into(), BUMPS_ALL.get()));
 }
@@ -422,10 +423,10 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
                 stats.frame_shared,
             );
             if stats.zeros != 0 {
-                UNTAGGED_ZERO.fetch_add(stats.zeros, Ordering::Relaxed);
+                UNTAGGED_ZERO.add(stats.zeros);
             }
             if stats.stopped_foreign {
-                UNTAGGED_FOREIGN.fetch_add(1, Ordering::Relaxed);
+                UNTAGGED_FOREIGN.add(1);
             }
             let len = stats.scanned_len as u64;
             if super::table_census::enabled() {
@@ -554,7 +555,7 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
             // Stop at the first non-zero non-descriptor slot so a small table
             // never walks into adjacent floats or guest objects.
             len = i + 1;
-            UNTAGGED_FOREIGN.fetch_add(1, Ordering::Relaxed);
+            UNTAGGED_FOREIGN.add(1);
             break;
         }
         if let Some(p) = prev
@@ -575,7 +576,7 @@ pub(crate) fn stamp_table_with(table_host: u64, max_slots: u64, prev: Option<&[u
         }
     }
     if zeros != 0 {
-        UNTAGGED_ZERO.fetch_add(zeros, Ordering::Relaxed);
+        UNTAGGED_ZERO.add(zeros);
     }
     if super::table_census::enabled() {
         super::table_census::note(table_host, len.min(max_slots));
