@@ -26,9 +26,9 @@ pub(super) const STATE_EVICTING: u8 = 3;
 
 /// Default frame idle threshold before a binary-store-backed pipeline is evicted.
 pub(super) const DEFAULT_EVICT_FRAMES: u64 = 600;
-/// Minimum wall-clock idle duration (ms) so fast loading screens (hundreds of
-/// frames/sec) never evict a pipeline bound only a moment earlier.
-pub(super) const MIN_IDLE_MS: u64 = 5_000;
+/// Minimum wall-clock idle duration (ms) so fast 800 FPS boot/loading screens
+/// (~20-25 s) never evict primed gameplay pipelines right before world entry.
+pub(super) const MIN_IDLE_MS: u64 = 30_000;
 /// Minimum frame gap between global eviction sweeps.
 const SWEEP_EVERY_FRAMES: u64 = 60;
 

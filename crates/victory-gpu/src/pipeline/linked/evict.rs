@@ -25,17 +25,15 @@ use rustc_hash::FxHashMap;
 /// Default per-kind GPL part retention when `VICTORY_PIPELINE_STORE=binary` is active
 /// and `VICTORY_GPL_PART_KEEP` is unset.
 ///
-/// CAUTION (`w122` caveat): `w122 side 4` (`=400`) previously SIGSEGV'd in
-/// `libnvidia-glcore+0xe8592f` (fault addr `0x200204b7`) after synchronous part
-/// destruction under live fast-linked pipelines (`docs/status/driver-host-mem-2026-12-19.md`).
-/// Wave 19-D routes destruction through `crate::remap::retire` (timeline-safe deferred
-/// destroy queue) instead of synchronous `drop`. Set `VICTORY_GPL_PART_KEEP=0` to roll back.
-const DEFAULT_KEEP_BINARY: usize = 256;
+/// Kept `0` (off) by default: live `w241` reproduced the `w122 side 4` NVIDIA driver
+/// SIGSEGV (`libnvidia-glcore+0xe8592f/35`, fault during part eviction under live
+/// fast-linked pipelines) even when part destruction is deferred via `crate::remap::retire`.
+/// Explicit `VICTORY_GPL_PART_KEEP=<n>` remains available for opt-in testing.
+const DEFAULT_KEEP_BINARY: usize = 0;
 
-/// `VICTORY_GPL_PART_KEEP`: parts of each shader kind kept, 0 = all (off).
-/// When unset and `VICTORY_PIPELINE_STORE=binary` is active, defaults to
-/// [`DEFAULT_KEEP_BINARY`]; explicit `0` or non-numeric disables (rollback).
-/// Below 8 is raised to 8 so the four parts of the pipeline being linked are never the ones to go.
+/// `VICTORY_GPL_PART_KEEP`: parts of each shader kind kept, 0 = all (off, default).
+/// Explicit positive values enable LRU part eviction; below 8 is raised to 8 so
+/// the four parts of the pipeline being linked are never the ones to go.
 #[inline]
 pub(super) fn keep() -> usize {
     static N: AtomicUsize = AtomicUsize::new(usize::MAX);
