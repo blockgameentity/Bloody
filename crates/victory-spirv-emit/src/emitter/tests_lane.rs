@@ -206,6 +206,8 @@ fn v_writelane_and_readlane_spill_lane_32_allowed_on_wave32_host() {
 fn v_readlane_dynamic_sgpr_masks_to_host_lanes() {
     victory_shader::emit::set_host_max_wave(32);
     unsafe { std::env::set_var("VICTORY_LANE_XCHG", "0") };
+    // scalar_opt folds `33 & 31` away; keep the unreferenced mask constant for inspection.
+    super::switch::off_in_this_test("VICTORY_CONST_FOLD_LATE");
     let mut words = smov(4, 33);
     words.extend(vop3(0x360, 2, [V0, 4, 0]));
     words.push(0xBF81_0000);

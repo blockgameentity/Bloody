@@ -40,13 +40,18 @@ mod tests {
     /// The switches this module reads are on in a plain run, and each has its rollback.
     #[test]
     fn the_promoted_passes_are_on_unless_rolled_back() {
-        use super::super::{finite_flow, flag_pack, guard_coalesce, image_query_cse, lane_batch};
-        let passes: [(&str, fn() -> bool); 5] = [
+        use super::super::{
+            const_fold_late, finite_flow, flag_pack, guard_coalesce, image_query_cse, lane_batch,
+            sampler_hoist,
+        };
+        let passes: [(&str, fn() -> bool); 7] = [
             ("VICTORY_GUARD_COALESCE", guard_coalesce::enabled),
             ("VICTORY_FINITE_FLOW", finite_flow::enabled),
             ("VICTORY_IMAGE_QUERY_CSE", image_query_cse::enabled),
             ("VICTORY_FLAG_PACK", flag_pack::enabled),
             ("VICTORY_LANE_BATCH", lane_batch::enabled),
+            ("VICTORY_SAMPLER_HOIST", sampler_hoist::enabled),
+            ("VICTORY_CONST_FOLD_LATE", const_fold_late::enabled),
         ];
         for (name, enabled) in passes {
             // SAFETY: nextest runs each test in a process of its own.

@@ -128,7 +128,7 @@ impl Emitter<'_> {
             b.capability(victory_spirv::ops::Capability::ImageQuery);
         }
         let image = b.image_from_sampled(image_ty, sampled);
-        let level = match lod {
+        let (level, level_zero) = match lod {
             Some(lod) if snap.max_level > 0 && !(snap.lod_zero && super::image_query_cse::enabled()) => {
                 let zero = b.constant_f32(0.0);
                 let half = b.constant_f32(0.5);
@@ -143,9 +143,9 @@ impl Emitter<'_> {
                 let last = b.isub(i32_, levels, one);
                 let limit = b.constant_i32(snap.max_level);
                 let last = self.glsl(b, i32_, Glsl::SMin, &[last, limit]);
-                self.glsl(b, i32_, Glsl::SMin, &[lod, last])
+                (self.glsl(b, i32_, Glsl::SMin, &[lod, last]), false)
             }
-            _ => b.constant_i32(0),
+            _ => (b.constant_i32(0), true),
         };
         let arrayed = img_dim == ImageDim::TwoDArray;
         let size_ty = b.vector(i32_, if arrayed { 3 } else { 2 });
@@ -196,7 +196,12 @@ impl Emitter<'_> {
         } else {
             b.composite_construct(self.types.f32_2, &moved)
         };
-        (coordinate, b.convert_s_to_f(f32_, level))
+        let lod_f = if level_zero && super::image_query_cse::enabled() {
+            b.constant_f32(0.0)
+        } else {
+            b.convert_s_to_f(f32_, level)
+        };
+        (coordinate, lod_f)
     }
 }
 

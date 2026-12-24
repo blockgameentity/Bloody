@@ -263,7 +263,9 @@ fn pure_value_op(op: u32, ops: &[u32]) -> bool {
 }
 
 fn pure_dce_op(op: u32) -> bool {
-    matches!(op, 65..=67 | 77..=84 | 109..=124 | 126..=205)
+    // Includes SampledImage (86), Image (100), ImageQuerySizeLod (103),
+    // ImageQuerySize (104), and ImageQueryLevels (106).
+    matches!(op, 65..=67 | 77..=84 | 86 | 100 | 103 | 104 | 106 | 109..=124 | 126..=205)
 }
 
 struct LabelInfo {

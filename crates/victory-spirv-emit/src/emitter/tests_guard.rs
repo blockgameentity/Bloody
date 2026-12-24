@@ -321,6 +321,9 @@ fn uint_and_float_image_load_store_with_nsa_validates() {
 /// validating cleanly with `spirv-val`.
 #[test]
 fn image_load_store_and_resinfo_3d_and_1d_validate() {
+    // The synthetic program never reads the resinfo result registers; with
+    // pure_dce_op sweeping dead OpImageQuerySizeLod, turn it off to assert emission.
+    super::switch::off_in_this_test("VICTORY_GUARD_COALESCE");
     use victory_shader::native::{RootParam, RootType};
     let layout = vec![RootParam {
         root: RootType::Table,

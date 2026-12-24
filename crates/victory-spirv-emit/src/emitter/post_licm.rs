@@ -83,6 +83,8 @@ fn finish(
     super::scalar_opt::apply(&mut spirv);
     super::cast_join::apply(&mut spirv);
     super::mem2reg_late::apply(&mut spirv);
+    super::sampler_hoist::apply(&mut spirv);
+    super::const_fold_late::apply(&mut spirv);
     super::call_free::apply(stage, &mut spirv);
     if interlock {
         match super::interlock::wrap(&spirv) {

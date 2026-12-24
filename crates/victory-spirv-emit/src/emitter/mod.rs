@@ -106,6 +106,8 @@ mod tests_bitcast_opt;
 #[cfg(test)]
 mod tests_scalar_opt;
 #[cfg(test)]
+mod tests_bloat_opt;
+#[cfg(test)]
 mod tests_bool_select_opt;
 mod const_branches;
 mod dead_branches;
@@ -139,6 +141,8 @@ mod fn_mem_opt_dse;
 mod tests_fn_mem_opt;
 pub(crate) mod bitcast_opt;
 mod cast_join;
+pub(crate) mod const_fold_late;
+pub(crate) mod sampler_hoist;
 pub(crate) mod switch;
 pub(crate) mod scalar_opt;
 pub(crate) mod flag_pack;
