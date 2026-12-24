@@ -80,6 +80,7 @@ pub(crate) fn set_for(
     if is_real_table {
         exclude_table_if_needed(address);
     }
+    victory_core::critpath::record_part(victory_core::critpath::event::FAM_ROOT_EXCLUDE);
     let at = slot as usize;
     let id = list as usize;
     let w = which(compute);
@@ -120,6 +121,7 @@ pub(crate) fn set_for(
         }
         check_table && !entry.table_cache.contains(address, cur_gen)
     });
+    victory_core::critpath::record_part(victory_core::critpath::event::FAM_ROOT_LOCK);
     if at < SLOTS {
         store::set_last(w, at, root);
     }

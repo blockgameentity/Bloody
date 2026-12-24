@@ -106,44 +106,11 @@ fn log2() -> u32 {
     }
 }
 
-/// Direct-mapped L0 cache in front of the Blood SwissMap, keyed by table host address with exact
-/// word + kind-0 `entry_frees` validation. Heap-boxed lazily inside `Memo` to keep TLS tiny.
-const L0_SLOTS: usize = 256;
-
-struct L0Slot {
-    addr: u64,
-    words_len: u8,
-    frees_len: u8,
-    uav_len: u16,
-    tables_len: u16,
-    placed_len: u16,
-    uav_other: usize,
-    words: [[u32; 3]; 16],
-    frees: [(u32, u32); 16],
-    ranges: Box<[(u64, u64)]>,
-}
-
-impl L0Slot {
-    fn empty() -> Self {
-        Self {
-            addr: 0,
-            words_len: 0,
-            frees_len: 0,
-            uav_len: 0,
-            tables_len: 0,
-            placed_len: 0,
-            uav_other: 0,
-            words: [[0; 3]; 16],
-            frees: [(0, 0); 16],
-            ranges: Box::new([]),
-        }
-    }
-}
-
-#[inline]
-fn l0_idx(addr: u64) -> usize {
-    ((addr >> 5).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize
-}
+#[path = "walk_memo_l0.rs"]
+mod l0;
+#[cfg(test)]
+pub(super) use l0::OPT_FORCE;
+use l0::{L0_SLOTS, L0Slot, l0_idx, opt_enabled};
 
 /// Direct-mapped cache for extra descriptor-table slots (`16..256`), keyed by table host address
 /// with exact word + kind-0 `entry_frees` validation. Heap-boxed lazily inside `Memo`.
@@ -327,12 +294,13 @@ pub(super) fn apply_at(addr: u64, words: &[[u32; 3]], out: &mut Roots) -> Walked
                     slot.addr = 0;
                 }
             }
-            let blood = m
-                .blood
+            let opt = opt_enabled();
+            let Memo { blood, l0, .. } = &mut *m;
+            let blood = blood
                 .get_or_insert_with(|| victory_blood::walk_memo::BloodWalkMemo::with_log2(bits + 1));
             // SAFETY: `frees_ptr` points to `1 << 18` readable `u32`s.
-            let outcome = unsafe { blood.probe(words, frees_ptr) };
-            match outcome {
+            let (outcome, frees_flat) = unsafe { blood.probe_with_frees(words, frees_ptr) };
+            let res = match outcome {
                 victory_blood::walk_memo::ProbeOutcome::Hit { uav, tables, placed, uav_other } => {
                     if !uav.is_empty() {
                         out.uav.extend_from_slice(uav);
@@ -344,21 +312,32 @@ pub(super) fn apply_at(addr: u64, words: &[[u32; 3]], out: &mut Roots) -> Walked
                         out.uav_placed.extend_from_slice(placed);
                     }
                     out.uav_other += uav_other;
-                    m.count_hit();
-                    Walked::Hit
+                    if opt
+                        && addr != 0
+                        && words.len() <= 16
+                        && frees_flat.len() <= 32
+                        && uav.len() <= usize::from(u16::MAX)
+                        && tables.len() <= usize::from(u16::MAX)
+                        && placed.len() <= usize::from(u16::MAX)
+                    {
+                        let l0 = l0.get_or_insert_with(|| (0..L0_SLOTS).map(|_| L0Slot::empty()).collect());
+                        let slot = &mut l0[l0_idx(addr)];
+                        slot.fill(addr, words, uav, tables, placed, uav_other, true);
+                        let n = frees_flat.len() / 2;
+                        slot.frees_len = n as u8;
+                        for i in 0..n {
+                            slot.frees[i] = (frees_flat[i * 2], frees_flat[i * 2 + 1]);
+                        }
+                    }
+                    Ok(Walked::Hit)
                 }
-                victory_blood::walk_memo::ProbeOutcome::Stale(h) => {
-                    m.count_miss(true);
-                    Walked::Learn(h)
-                }
-                victory_blood::walk_memo::ProbeOutcome::Learn(h) => {
-                    m.count_miss(false);
-                    Walked::Learn(h)
-                }
-                victory_blood::walk_memo::ProbeOutcome::Skip => {
-                    m.count_miss(false);
-                    Walked::Skip
-                }
+                victory_blood::walk_memo::ProbeOutcome::Stale(h) => Err((true, Walked::Learn(h))),
+                victory_blood::walk_memo::ProbeOutcome::Learn(h) => Err((false, Walked::Learn(h))),
+                victory_blood::walk_memo::ProbeOutcome::Skip => Err((false, Walked::Skip)),
+            };
+            match res {
+                Ok(w) => { m.count_hit(); w }
+                Err((stale, w)) => { m.count_miss(stale); w }
             }
         });
     }
@@ -509,31 +488,17 @@ pub(super) fn store_if_valid_at(addr: u64, words: &[[u32; 3]], hash: u64, frees:
             if addr != 0
                 && words.len() <= 16
                 && frees.len() <= 16
-                && let (Ok(uav_len), Ok(tables_len), Ok(placed_len)) = (
-                    u16::try_from(uav.len()),
-                    u16::try_from(tables.len()),
-                    u16::try_from(placed.len()),
-                )
+                && uav.len() <= usize::from(u16::MAX)
+                && tables.len() <= usize::from(u16::MAX)
+                && placed.len() <= usize::from(u16::MAX)
             {
                 let l0 = m
                     .l0
                     .get_or_insert_with(|| (0..L0_SLOTS).map(|_| L0Slot::empty()).collect());
                 let slot = &mut l0[l0_idx(addr)];
-                slot.addr = addr;
-                slot.words_len = words.len() as u8;
+                slot.fill(addr, words, uav, tables, placed, uav_other, opt_enabled());
                 slot.frees_len = frees.len() as u8;
-                slot.uav_len = uav_len;
-                slot.tables_len = tables_len;
-                slot.placed_len = placed_len;
-                slot.uav_other = uav_other;
-                slot.words[..words.len()].copy_from_slice(words);
                 slot.frees[..frees.len()].copy_from_slice(&frees);
-                let total = uav.len() + tables.len() + placed.len();
-                let mut ranges = Vec::with_capacity(total);
-                ranges.extend_from_slice(uav);
-                ranges.extend_from_slice(tables);
-                ranges.extend_from_slice(placed);
-                slot.ranges = ranges.into_boxed_slice();
             }
         });
         return;

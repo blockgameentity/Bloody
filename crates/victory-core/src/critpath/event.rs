@@ -234,4 +234,13 @@ own_families! {
     FAM_DISPATCH_HOOKS = 82 "list_record.dispatch.hooks";
     FAM_DISPATCH_ROOTS = 83 "list_record.dispatch.roots";
     FAM_DISPATCH_HINT = 84 "list_record.dispatch.hint";
+    FAM_INDIRECT_NOTES = 85 "list_record.execute_indirect.notes";
+    FAM_INDIRECT_HOOKS = 86 "list_record.execute_indirect.hooks";
+    FAM_INDIRECT_SPANS = 87 "list_record.execute_indirect.spans";
+    FAM_INDIRECT_FLUSH = 88 "list_record.execute_indirect.flush";
+    FAM_INDIRECT_RECORD = 89 "list_record.execute_indirect.record";
+    FAM_ROOT_UAV = 90 "list_record.other.root_argument.uav";
+    FAM_ROOT_EXCLUDE = 91 "list_record.other.root_argument.exclude";
+    FAM_ROOT_LOCK = 92 "list_record.other.root_argument.lock";
+    FAM_ROOT_STAMP = 93 "list_record.other.root_argument.stamp";
 }

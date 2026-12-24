@@ -74,6 +74,23 @@ fn fast_set(slot: usize, entry: (u64, u64, u64)) {
 /// Most ranges a thread remembers (a frame names a few thousand argument slots).
 const MOST: usize = 1 << 15;
 
+/// Key for `FAST_MISS` and `DONE`: 64 KiB page pair `(lo | 1<<63, hi)` when `VICTORY_EI_NOTES_PAGE!=0`
+/// and `len <= args::RANGE_MOST` (since `written::note`, `hostview::written`, `args::note`, and
+/// `vram_tiles::owns` are all 64 KiB page-granular below `RANGE_MOST`).
+#[inline]
+fn memo_key(start: u64, len: u64) -> (u64, u64) {
+    if crate::phys::vram_tiles::written::args::page_keyed()
+        && start >= 0x10000
+        && len != 0
+        && len <= crate::phys::vram_tiles::written::args::RANGE_MOST
+    {
+        let (lo, hi) = crate::phys::vram_tiles::written::args::pages_of(start, len);
+        (lo | (1u64 << 63), hi)
+    } else {
+        (start, len)
+    }
+}
+
 /// The argument range and the count word of one indirect call.
 pub(crate) fn note(address: u64, bytes: u64, counter: Option<u64>) {
     if !enabled() {
@@ -91,19 +108,21 @@ pub(crate) fn note(address: u64, bytes: u64, counter: Option<u64>) {
         }
         return;
     }
+    let ak = memo_key(address, bytes);
+    let ck = counter.map(|c| memo_key(c, 4));
     let gen_before = crate::phys::vram_tiles::generation();
     let (addr_hit, ctr_hit) = if gen_before & 1 == 0 && address != 0 {
-        let s_addr = fast_slot(address, bytes);
+        let s_addr = fast_slot(ak.0, ak.1);
         FAST_MISS.with(|c| {
             let guard = c.borrow();
             let Some(a) = guard.as_deref() else {
-                return (false, false);
+                return (false, ck.is_none());
             };
-            let ah = a[s_addr] == (address, bytes, gen_before);
-            let ch = match counter {
-                Some(ctr) if ctr != 0 => a[fast_slot(ctr, 4)] == (ctr, 4, gen_before),
-                Some(_) => false,
-                None => true,
+            let ah = a[s_addr] == (ak.0, ak.1, gen_before);
+            let ch = match (counter, ck) {
+                (Some(ctr), Some(k)) if ctr != 0 => a[fast_slot(k.0, k.1)] == (k.0, k.1, gen_before),
+                (Some(_), _) => false,
+                (None, _) => true,
             };
             (ah, ch)
         })
@@ -114,9 +133,10 @@ pub(crate) fn note(address: u64, bytes: u64, counter: Option<u64>) {
         return;
     }
     if !addr_hit {
-        memoised_gen_with(
+        memoised_gen_key(
             address,
             bytes,
+            ak,
             true,
             gen_before,
             both,
@@ -124,10 +144,11 @@ pub(crate) fn note(address: u64, bytes: u64, counter: Option<u64>) {
             crate::phys::vram_tiles::generation,
         );
     }
-    if !ctr_hit && let Some(c) = counter {
-        memoised_gen_with(
+    if !ctr_hit && let (Some(c), Some(k)) = (counter, ck) {
+        memoised_gen_key(
             c,
             4,
+            k,
             true,
             gen_before,
             both,
@@ -163,16 +184,18 @@ pub(crate) fn memoised_gen(
         if gen_before & 1 == 0 && fast_get(fast_slot(start, len)) == (start, len, gen_before) {
             return;
         }
-        memoised_gen_with(start, len, active, gen_before, full, owns, tiles_gen);
+        memoised_gen_key(start, len, (start, len), active, gen_before, full, owns, tiles_gen);
         return;
     }
-    memoised_gen_with(start, len, active, 1, full, owns, tiles_gen);
+    memoised_gen_key(start, len, (start, len), active, 1, full, owns, tiles_gen);
 }
 
 #[inline]
-fn memoised_gen_with(
+#[allow(clippy::too_many_arguments)]
+fn memoised_gen_key(
     start: u64,
     len: u64,
+    key: (u64, u64),
     active: bool,
     gen_before: u64,
     full: impl FnOnce(u64, u64),
@@ -180,11 +203,11 @@ fn memoised_gen_with(
     tiles_gen: impl Fn() -> u64,
 ) {
     if active && start != 0 {
-        if DONE.with(|d| d.borrow().contains(&(start, len))) {
+        if DONE.with(|d| d.borrow().contains(&key)) {
             let g_owns = if gen_before & 1 == 0 { gen_before } else { tiles_gen() };
             if !owns(start, len) {
                 if g_owns & 1 == 0 && tiles_gen() == g_owns {
-                    fast_set(fast_slot(start, len), (start, len, g_owns));
+                    fast_set(fast_slot(key.0, key.1), (key.0, key.1, g_owns));
                 }
                 return;
             }
@@ -197,15 +220,15 @@ fn memoised_gen_with(
                 if d.len() >= MOST {
                     d.clear();
                 }
-                d.insert((start, len));
+                d.insert(key);
             });
             if g_after & 1 == 0 && tiles_gen() == g_after {
-                fast_set(fast_slot(start, len), (start, len, g_after));
+                fast_set(fast_slot(key.0, key.1), (key.0, key.1, g_after));
             }
         }
         return;
     }
-    if active && DONE.with(|d| d.borrow().contains(&(start, len))) && !owns(start, len) {
+    if active && DONE.with(|d| d.borrow().contains(&key)) && !owns(start, len) {
         return;
     }
     full(start, len);
@@ -215,7 +238,7 @@ fn memoised_gen_with(
             if d.len() >= MOST {
                 d.clear();
             }
-            d.insert((start, len));
+            d.insert(key);
         });
     }
 }

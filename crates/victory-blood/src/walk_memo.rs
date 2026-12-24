@@ -158,8 +158,23 @@ impl BloodWalkMemo {
     /// `frees_table` must point to at least [`FREES_LEN`] readable `u32`s.
     #[inline]
     pub unsafe fn probe(&mut self, words: &[[u32; 3]], frees_table: *const u32) -> ProbeOutcome<'_> {
+        // SAFETY: forwarded to `probe_with_frees`.
+        unsafe { self.probe_with_frees(words, frees_table).0 }
+    }
+
+    /// Like [`probe`], also returning the entry's validated flat `[idx, count, ...]` frees slice
+    /// on a [`ProbeOutcome::Hit`] so callers can populate an L0 cache without re-reading `frees_table`.
+    ///
+    /// # Safety
+    /// `frees_table` must point to at least [`FREES_LEN`] readable `u32`s.
+    #[inline]
+    pub unsafe fn probe_with_frees(
+        &mut self,
+        words: &[[u32; 3]],
+        frees_table: *const u32,
+    ) -> (ProbeOutcome<'_>, &[u32]) {
         if words.is_empty() || words.len() > usize::from(u16::MAX) {
-            return ProbeOutcome::Skip;
+            return (ProbeOutcome::Skip, &[]);
         }
         let mut out_res = [0u64; 2];
         let words_u32_len = words.len() * 3;
@@ -198,16 +213,22 @@ impl BloodWalkMemo {
                 let total = u + t + p;
                 debug_assert!(r_off + total <= self.ranges_slab.len());
                 let base = &self.ranges_slab[r_off..r_off + total];
-                ProbeOutcome::Hit {
-                    uav: &base[..u],
-                    tables: &base[u..u + t],
-                    placed: &base[u + t..],
-                    uav_other: e.uav_other as usize,
-                }
+                let f_off = e.frees_off as usize;
+                let f_end = f_off + (e.frees_len as usize) * 2;
+                debug_assert!(f_end <= self.frees_slab.len());
+                (
+                    ProbeOutcome::Hit {
+                        uav: &base[..u],
+                        tables: &base[u..u + t],
+                        placed: &base[u + t..],
+                        uav_other: e.uav_other as usize,
+                    },
+                    &self.frees_slab[f_off..f_end],
+                )
             }
-            STATUS_STALE => ProbeOutcome::Stale(out_res[0]),
-            STATUS_LEARN => ProbeOutcome::Learn(out_res[0]),
-            _ => ProbeOutcome::Skip,
+            STATUS_STALE => (ProbeOutcome::Stale(out_res[0]), &[]),
+            STATUS_LEARN => (ProbeOutcome::Learn(out_res[0]), &[]),
+            _ => (ProbeOutcome::Skip, &[]),
         }
     }
 
