@@ -1,5 +1,5 @@
-//! A fixed-bucket histogram of durations, lock-free: one `fetch_add` per
-//! sample.
+//! A fixed-bucket histogram of durations, lock-free: `fetch_add`s, or plain
+//! stores when one thread writes it.
 //!
 //! Buckets are logarithmic with 8 steps per octave (about 12 % wide), so a
 //! percentile read back is within that of the sample. Values are nanoseconds;
@@ -55,6 +55,18 @@ impl Hist {
         self.count.fetch_add(1, Relaxed);
         self.sum.fetch_add(v, Relaxed);
         self.max.fetch_max(v, Relaxed);
+    }
+
+    /// [`Self::record`] for a histogram only the calling thread writes: plain
+    /// loads and stores, no locked instruction. Readers see each field whole.
+    pub(super) fn record_owned(&self, v: u64) {
+        let add = |a: &AtomicU64, n: u64| a.store(a.load(Relaxed).wrapping_add(n), Relaxed);
+        add(&self.buckets[bucket_of(v)], 1);
+        add(&self.count, 1);
+        add(&self.sum, v);
+        if v > self.max.load(Relaxed) {
+            self.max.store(v, Relaxed);
+        }
     }
 
     pub fn count(&self) -> u64 {

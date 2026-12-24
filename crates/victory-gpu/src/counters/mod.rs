@@ -3,9 +3,9 @@
 //! convention as `VICTORY_GPU_STATS`: a flat JSON object of integers, rewritten
 //! once a second because the harness ends a run with SIGKILL).
 //!
-//! * **Stages** ([`time`]): a guard that records its duration into a
-//!   histogram by stage and by thread name. 8 buckets an octave, one
-//!   `fetch_add` per sample, no locks.
+//! * **Stages** ([`time`]): a guard that records its duration (`clock`) into a
+//!   histogram by stage and by thread name (`rows`). 8 buckets an octave, plain
+//!   stores by the row's one writer, no locks.
 //! * **Objects** ([`import_made`], [`image_made`]...): imports and images made
 //!   and let go, in count and bytes.
 //! * **Memory** ([`memory`]): cache class of title memory (write-combined,
@@ -18,21 +18,25 @@
 //!
 //! Nothing here changes what the title or the recorder does.
 
+mod clock;
 mod crit;
 mod dump;
 pub(crate) mod driver_mem;
 pub mod hist;
 mod owners;
+mod rows;
 pub mod lockstat;
 pub mod memory;
 mod smaps;
+mod timer;
 mod totals;
 pub(crate) use totals::stage_totals;
+pub use timer::{Timer, time};
+use rows::{THREADS, slot};
 #[cfg(windows)]
 mod winws;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Instant;
 use parking_lot::Mutex;
 
 use hist::Hist;
@@ -114,118 +118,10 @@ const STAGE_NAMES: [&str; STAGES] = [
     "publish", "gather", "stamp", "view_decode", "bind_placed", "submit", "submit_lock", "slot_wait", "execute",
     "timeline_wait", "fence_block", "pipe_wait", "guest_wait", "present", "table_stamp", "gpu_detile", "detile_run", "placed_cached", "placed_view", "slot_bind", "note_bound", "placed_map", "stamp_cbv",
 ];
-/// Rows of thread names kept; the last row is shared by every thread past the
-/// others and is dumped as [`OVERFLOW_NAME`]. (64 was too few: a world load
-/// names ~53 guest threads plus tex-make, heap-scan and pipeline workers, and
-/// the 64th name -- `guest-32` in `dl1` -- then carried every later thread's
-/// time under its own name: its `stamp` and `guest_wait` were many threads'.)
-const THREADS: usize = 128;
 /// The shared last row's name in the dump.
 pub const OVERFLOW_NAME: &str = "other-threads";
 
 static HISTS: [[Hist; THREADS]; STAGES] = [const { [const { Hist::new() }; THREADS] }; STAGES];
-static NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-thread_local! {
-    static SLOT: Cell<u8> = const { Cell::new(u8::MAX) };
-}
-
-/// This thread's row, by its name (first use takes a lock).
-fn slot() -> usize {
-    let s = SLOT.with(Cell::get);
-    if s != u8::MAX {
-        return s as usize;
-    }
-    let name = std::thread::current().name().unwrap_or("unnamed").to_owned();
-    let mut names = NAMES.lock();
-    let at = names.iter().position(|n| *n == name).unwrap_or_else(|| {
-        if names.len() < THREADS - 1 {
-            names.push(name);
-            names.len() - 1
-        } else {
-            THREADS - 1
-        }
-    });
-    SLOT.with(|c| c.set(at as u8));
-    at
-}
-
-/// Wall timers of the hot stages: on unless `VICTORY_STAGE_TIMERS=0` (also
-/// `off`/`false`/`no`). Off, [`time`] reads no clock and records no histogram
-/// sample, so every `t.<stage>.*` row stays empty; counts, rings, imports,
-/// providers and the dump are untouched, and nothing but those rows reads a
-/// timer, so correctness does not depend on them.
-fn timers_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_timers(std::env::var("VICTORY_STAGE_TIMERS").ok().as_deref()))
-}
-
-/// `VICTORY_STAGE_TIMERS=cpu`: every timer reads this thread's CPU time instead of the wall clock (a syscall each,
-/// ~0.3 us: a diagnostic, not a default). On a machine with more runnable threads than cores a wall timer counts
-/// the time a thread waited to run again; w103 (load 45 on 28 threads): `table_stamp` p50 9 us, mean 22 us, and
-/// the five job threads' CPU 46 ms/frame in all against 27 ms/frame of that one timer.
-fn cpu_timers() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_STAGE_TIMERS").is_ok_and(|v| v.trim() == "cpu"))
-}
-
-fn thread_cpu_ns() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: `ts` is a valid out-pointer for the call.
-    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
-}
-
-fn parse_timers(value: Option<&str>) -> bool {
-    !matches!(value.map(str::trim), Some("0" | "off" | "false" | "no"))
-}
-
-/// Records the time from now to its drop into `stage`, for this thread.
-pub struct Timer {
-    stage: Stage,
-    /// `None` when stage timers are off: nothing is read or recorded.
-    began: Option<Instant>,
-    /// `VICTORY_STAGE_TIMERS=cpu`: this thread's CPU time at the start (`began` is then `None`).
-    cpu: Option<u64>,
-    /// `VICTORY_CRIT_PATH`: the critical-path recorder's begin time (0 = not recorded).
-    crit: u64,
-}
-
-pub fn time(stage: Stage) -> Timer {
-    dump::ensure();
-    let mut timer = Timer::start(stage, timers_enabled());
-    timer.crit = crit::begin(stage);
-    timer
-}
-
-impl Timer {
-    fn start(stage: Stage, enabled: bool) -> Self {
-        if enabled && cpu_timers() {
-            return Self { stage, began: None, cpu: Some(thread_cpu_ns()), crit: 0 };
-        }
-        Self { stage, began: enabled.then(Instant::now), cpu: None, crit: 0 }
-    }
-
-    /// Ends the sample without waiting for the drop.
-    pub fn done(self) {}
-}
-
-impl Drop for Timer {
-    fn drop(&mut self) {
-        if self.crit != 0
-            && let Some(mode) = crit::mode(self.stage)
-        {
-            victory_core::critpath::stage_end(self.stage as u16, self.crit, mode);
-        }
-        if let Some(began) = self.began {
-            let ns = began.elapsed().as_nanos() as u64;
-            HISTS[self.stage as usize][slot()].record(ns);
-        } else if let Some(began) = self.cpu {
-            HISTS[self.stage as usize][slot()].record(thread_cpu_ns().saturating_sub(began));
-        }
-    }
-}
-
 /// A plain counter pair, count and bytes.
 struct Live {
     made: AtomicU64,
@@ -390,10 +286,10 @@ pub fn register_provider(provider: Provider) {
 /// Every counter as `(name, value)`: what the dump writes.
 pub fn fields() -> Vec<(String, u64)> {
     let mut out = Vec::new();
-    let names = NAMES.lock().clone();
+    let names = rows::by_name();
     for (s, name) in STAGE_NAMES.iter().enumerate() {
-        for (t, thread) in names.iter().enumerate() {
-            stage_fields(name, thread, &HISTS[s][t..=t], &mut out);
+        for (thread, at) in &names {
+            stage_fields(name, thread, at.iter().map(|&t| &HISTS[s][t]), &mut out);
         }
         // Threads past the named rows (empty, and so not dumped, until one comes).
         stage_fields(name, OVERFLOW_NAME, &HISTS[s][THREADS - 1..], &mut out);
@@ -494,7 +390,7 @@ pub fn fields() -> Vec<(String, u64)> {
     out
 }
 
-fn stage_fields(stage: &str, thread: &str, hists: &[Hist], out: &mut Vec<(String, u64)>) {
+fn stage_fields<'a>(stage: &str, thread: &str, hists: impl IntoIterator<Item = &'a Hist>, out: &mut Vec<(String, u64)>) {
     let mut s = hist::Summary::new();
     for h in hists {
         h.merge_into(&mut s);
@@ -513,48 +409,6 @@ fn stage_fields(stage: &str, thread: &str, hists: &[Hist], out: &mut Vec<(String
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_timed_stage_shows_up_under_its_thread_and_in_the_total() {
-        let _serial = crate::test_serial::lock();
-        std::thread::Builder::new()
-            .name("counter-test".into())
-            .spawn(|| {
-                for _ in 0..3 {
-                    let _t = Timer::start(Stage::Detile, true);
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-        let f = fields();
-        let get = |k: &str| f.iter().find(|(n, _)| n == k).map(|(_, v)| *v);
-        assert_eq!(get("t.detile.counter-test.count"), Some(3));
-        assert_eq!(get("t.detile.all.count"), Some(3));
-        assert!(get("t.detile.all.sum_us").unwrap() >= 6000);
-        assert!(get("t.detile.counter-test.max_us").unwrap() >= 2000);
-        assert_eq!(get("t.upload.all.count"), None, "other stages are empty");
-    }
-
-    #[test]
-    fn stage_timers_switch_parses_only_explicit_off_values() {
-        for off in ["0", "off", "false", "no", " 0 "] {
-            assert!(!parse_timers(Some(off)), "{off:?}");
-        }
-        for on in ["1", "on", "", "yes"] {
-            assert!(parse_timers(Some(on)), "{on:?}");
-        }
-        assert!(parse_timers(None), "default stays on");
-    }
-
-    #[test]
-    fn disabled_stage_skips_the_clock_without_changing_global_settings() {
-        let t = Timer::start(Stage::PlacedMap, false);
-        assert!(t.began.is_none());
-        drop(t);
-        assert!(Timer::start(Stage::PlacedMap, true).began.is_some());
-    }
 
     #[test]
     fn live_counts_are_made_less_gone() {
