@@ -10,10 +10,9 @@ use victory_spirv::enums::StorageClass;
 
 use super::Emitter;
 use super::load_bounds::{Bound, FIELD_LIM4, Len, Raw, UNBOUNDED};
-use super::memory_guard::{
-    DWORD, MIN_DEVICE_ADDRESS, SLOT_BYTE_LEN_OFFSET, SLOT_DEV_ADDR_OFFSET, SLOT_STRIDE_OFFSET, VIEW_TAG,
-};
+use super::memory_guard::{MIN_DEVICE_ADDRESS, VIEW_TAG};
 use super::smem_bounds::SmemMode;
+use super::view_direct::SlotRecord;
 use crate::Error;
 
 impl<'a> Emitter<'a> {
@@ -127,19 +126,9 @@ impl<'a> Emitter<'a> {
         let array = self.physical_array(b);
         let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, array);
         let base = self.direct_ptr(b, ptr_ty, table_u64);
-        let word = |s: &mut Self, b: &mut Builder, at: u32| {
-            let off = b.constant_u32(at);
-            let at = if at == 0 { table_off } else { b.iadd(u32_, table_off, off) };
-            let ptr = s.dword_pointer(b, base, at, 0);
-            b.load_aligned(u32_, ptr, DWORD)
-        };
-        let tag = word(self, b, 0);
+        let SlotRecord { tag, byte_len, lo, hi, stride: raw_stride } = self.slot_record(b, base, table_u64, table_off);
         let want = b.constant_u32(VIEW_TAG);
         let is_view = b.iequal(bool_, tag, want);
-        let byte_len = word(self, b, SLOT_BYTE_LEN_OFFSET);
-        let lo = word(self, b, SLOT_DEV_ADDR_OFFSET);
-        let hi = word(self, b, SLOT_DEV_ADDR_OFFSET + 4);
-        let raw_stride = word(self, b, SLOT_STRIDE_OFFSET);
         let fmt_code = self.format_code_from_word(b, is_view, raw_stride);
         let stamped = self.strip(b, raw_stride);
         let lo64 = b.uconvert(u64_, lo);
@@ -164,8 +153,14 @@ impl<'a> Emitter<'a> {
         let lim = b.select(u32_, over, less, zero32);
         let keep = b.constant_u32(!3);
         let lim4 = b.bitwise_and(u32_, len, keep);
-        let per = b.udiv(u32_, len, stride);
-        let elems = b.select(u32_, bounded, per, unb);
+        // This body is emitted after `main`, so whether any call site reads the element count is
+        // known: only an `idxen` load does, and a runtime division is not worth paying for none.
+        let elems = if self.bounds.elems_used {
+            let per = b.udiv(u32_, len, stride);
+            b.select(u32_, bounded, per, unb)
+        } else {
+            unb
+        };
         let mut out = vec![addr, stride, len, lim, lim4, elems, fmt_code];
         if direct {
             out.push(self.ptr_check_reach(b, addr));
@@ -209,5 +204,37 @@ impl Emitter<'_> {
         let array = b.access_chain(array_ty, block, &[member]);
         let at = b.access_chain(ptr_ty, array, &[slot]);
         b.load(u64_, at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use victory_spirv::ops::Op;
+
+    use super::super::tests_view_direct::module;
+
+    /// Every `OpLoad` result type's component count, for loads marked `Aligned`.
+    fn aligned_loads(m: &[u8]) -> Vec<(u32, u32)> {
+        let list = victory_spirv::parse::parse(m).expect("it parses");
+        let lanes = |ty: u32| {
+            list.iter()
+                .find(|i| i.op == Op::TypeVector as u32 && i.operands[0] == ty)
+                .map_or(1, |i| i.operands[2])
+        };
+        list.iter()
+            .filter(|i| i.op == Op::Load as u32 && i.operands.len() == 5 && i.operands[3] == 2)
+            .map(|i| (lanes(i.operands[0]), i.operands[4]))
+            .collect()
+    }
+
+    /// The slot record is one dword and one `uvec4`, both `Aligned 4`, and the module is valid.
+    #[test]
+    fn a_descriptor_record_is_two_loads() {
+        for load in [1, 2] {
+            let m = module(true, 0, load, 0);
+            let loads = aligned_loads(&m);
+            assert_eq!(loads.iter().filter(|l| **l == (4, 4)).count(), 1, "{loads:?}");
+            assert_eq!(crate::validate::validate(&m).reason(), None);
+        }
     }
 }

@@ -142,6 +142,8 @@ pub(crate) struct BoundsCache {
     views: Vec<((Address, Id), TableView)>,
     /// `(helper result, field) -> extracted value`.
     fields: Vec<((Id, u32), Id)>,
+    /// Some access of the module reads the element count (not reset at a block).
+    pub(super) elems_used: bool,
 }
 
 impl BoundsCache {
@@ -285,6 +287,7 @@ impl<'a> Emitter<'a> {
 
     /// Field `k` of the view's helper result, extracted once per block.
     pub(super) fn view_field(&mut self, b: &mut Builder, view: TableView, k: u32) -> Id {
+        self.bounds.elems_used |= k == FIELD_ELEMS;
         if let Some(&(_, v)) = self.bounds.fields.iter().find(|(key, _)| *key == (view.call, k)) {
             return v;
         }

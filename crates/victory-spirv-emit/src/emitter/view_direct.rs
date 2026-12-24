@@ -123,7 +123,40 @@ pub(crate) struct View {
     pub format: Id,
 }
 
+/// The words of a stamped descriptor slot that a resolve reads.
+pub(super) struct SlotRecord {
+    pub tag: Id,
+    pub byte_len: Id,
+    pub lo: Id,
+    pub hi: Id,
+    /// Word `+24`: the stride, with the format code in its high bits.
+    pub stride: Id,
+}
+
+// The tail of the record is one vector: `+12, +16, +20, +24`.
+const _: () = assert!(
+    SLOT_DEV_ADDR_OFFSET == SLOT_BYTE_LEN_OFFSET + DWORD && SLOT_STRIDE_OFFSET == SLOT_BYTE_LEN_OFFSET + 3 * DWORD
+);
+
 impl Emitter<'_> {
+    /// Reads the record at `table_u64 + table_off` (`base`: the table as a dword array) in two
+    /// loads: the tag, and a `uvec4` over `+12..+28` (nothing past the 28 bytes the guard admits).
+    /// `Aligned 4` is all that may be claimed: the load runs before the tag is known, and an
+    /// untagged V# is only dword aligned.
+    pub(super) fn slot_record(&mut self, b: &mut Builder, base: Id, table_u64: Id, table_off: Id) -> SlotRecord {
+        let u32_ = self.types.u32_;
+        let tag_ptr = self.dword_pointer(b, base, table_off, 0);
+        let tag = b.load_aligned(u32_, tag_ptr, DWORD);
+        let ty = b.vector(u32_, 4);
+        let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, ty);
+        let at = b.constant_u32(SLOT_BYTE_LEN_OFFSET);
+        let at = b.iadd(u32_, table_off, at);
+        let ptr = self.byte_pointer(b, ptr_ty, table_u64, at);
+        let tail = b.load_aligned(ty, ptr, DWORD);
+        let [byte_len, lo, hi, stride] = [0, 1, 2, 3].map(|k| b.composite_extract(u32_, tail, k));
+        SlotRecord { tag, byte_len, lo, hi, stride }
+    }
+
     /// Whether accesses take the bounded form ([`enabled`] under the guard).
     pub(crate) fn view_direct(&self) -> bool {
         enabled()
@@ -449,17 +482,7 @@ impl Emitter<'_> {
         let array = self.physical_array(b);
         let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, array);
         let slot = self.direct_ptr(b, ptr_ty, table_u64);
-        let word = |e: &mut Self, b: &mut Builder, at: u32| {
-            let at = b.constant_u32(at);
-            let at = b.iadd(u32_, table_off, at);
-            let ptr = e.dword_pointer(b, slot, at, 0);
-            b.load_aligned(u32_, ptr, DWORD)
-        };
-        let tag = word(self, b, 0);
-        let byte_len = word(self, b, SLOT_BYTE_LEN_OFFSET);
-        let lo = word(self, b, SLOT_DEV_ADDR_OFFSET);
-        let hi = word(self, b, SLOT_DEV_ADDR_OFFSET + 4);
-        let raw_stride = word(self, b, SLOT_STRIDE_OFFSET);
+        let SlotRecord { tag, byte_len, lo, hi, stride: raw_stride } = self.slot_record(b, slot, table_u64, table_off);
         let stride = self.strip(b, raw_stride);
         let want_tag = b.constant_u32(VIEW_TAG);
         let is_view = b.iequal(bool_, tag, want_tag);
