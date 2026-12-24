@@ -7,19 +7,25 @@
 //! comparison sampler may read (`DEPTH_IMAGE_BIT`; `sampler_pick::DrefGuard`). The general path
 //! nests the second question in both arms of the first, so each site holds two hardware lookups and
 //! two whole software filters (gather, size query, weights, four compares, blend). `pcf_share`
-//! merges the filters only without comparison samplers. Here every input is made once, ahead of
-//! the branches, and the arms hold what really depends on the image type:
+//! merges the filters only without comparison samplers. Here the depth question comes first and the
+//! whole software filter is in its own arm, cold for a depth view:
 //!
 //! ```text
-//! if (array && !depth) { gather, size, weights }   // the array alias
-//! if (plain && !depth) { gather, size, weights }   // the 2D alias
 //! if (depth) { array ? OpImageSampleDref : OpImageSampleDref }   // hardware
-//! else       { four compares, blend }              // the software filter, once
+//! else {
+//!     if (array) { gather, size }                                 // the array alias
+//!     if (plain) { gather, size }                                 // the 2D alias
+//!     weights, four compares, blend                               // once
+//! }
 //! ```
 //!
-//! The gathers are siblings and not nested, so `image_query_cse` still finds the size of an image
-//! that an earlier lookup of the same view asked for. The results are those of the general path:
-//! the same samplers, the same arithmetic (`pcf`), 0 for a view that is neither alias.
+//! Nothing of the filter runs or is live on the hardware path. The results are those of the general
+//! path: the same samplers, the same arithmetic (`pcf`), 0 for a view that is neither alias
+//! (`tests_sampler_state.rs` runs both and compares the bits).
+//!
+//! **Not an outlined function.** A finished compute module is call-free (`call_free`: every
+//! `DontInline` becomes `Inline`, because one real call puts the NVIDIA driver's whole program in a
+//! mode that keeps the active mask in local memory), so a helper would be copied back into each site.
 //!
 //! **What `=1` meant until 2026-12-24** (opt-in then): the software filter of a view that is not a depth
 //! one became *one filtered depth and one compare*. That is no percentage-closer filter (a hard, displaced
@@ -28,7 +34,7 @@
 //!
 //! **[`MIN_SITES`]**: on an RTX 4090 (synthetic fixture, 16,200 groups) the 34 sites of the shadow mask
 //! `b2c93c42` ran 4-6 % faster and the 18 of `0c9f3d9e` 0-3 %, but the two gathers `30c0886e` and `390928c0`,
-//! 6 sites each, 2-3 % slower.
+//! 6 sites each, 2-3 % slower. (Measured on the earlier shape, whose gathers ran ahead of the depth branch.)
 //!
 //! `VICTORY_PCF_SHARED_TAIL=0` turns this off too. Both translation-keyed.
 
@@ -42,6 +48,9 @@ use super::image_ext::DIM_2D;
 use super::image_sample::{SampleLod, parse_sample_mods};
 use super::{Emitter, ImageDim};
 use crate::Error;
+
+/// GFX10 `dim` of a 2D-array image instruction.
+const DIM_2D_ARRAY: u8 = 5;
 
 /// `VICTORY_HW_PCF=0`: the general path for every lookup. On by default.
 fn on() -> bool {
@@ -60,11 +69,11 @@ fn is_base_level(inst: &Inst) -> bool {
     m.compare && m.lod_zero && !(m.gather || m.derivs || m.lod || m.offset || m.bias || m.clamp)
 }
 
-/// What the software filter reads of an image: the four texels and the two bilinear weights.
+/// What the software filter reads of an image: the four texels and the base level's width and height.
 #[derive(Clone, Copy)]
 struct Footprint {
     texels: Id,
-    weights: [Id; 2],
+    size: [Id; 2],
 }
 
 /// The inputs of one lookup, made ahead of its branches.
@@ -72,10 +81,9 @@ struct Lookup {
     index: Id,
     /// `(alias, whether the view is it, its coordinate)`.
     aliases: [(ImageDim, Id, Id); 2],
-    /// The comparison and the plain sampler, and whether the S# is point-filtered.
+    /// The comparison and the plain sampler.
     compare: Id,
     plain: Id,
-    point: Id,
 }
 
 impl Emitter<'_> {
@@ -121,19 +129,10 @@ impl Emitter<'_> {
             aliases: [(ImageDim::TwoDArray, is_array, array_at), (ImageDim::TwoD, is_plain, plain_at)],
             compare,
             plain: guard.plain,
-            point,
         };
 
         let hardware = b.logical_and(bool_, guard.depth, any);
-        let software = b.logical_not(bool_, hardware);
         let zero_f = b.constant_f32(0.0);
-        let nothing = b.constant_composite(f4, &[zero_f, zero_f, zero_f, zero_f]);
-        let mut found = Footprint { texels: nothing, weights: [zero_f, zero_f] };
-        for alias in 0..2 {
-            let when = b.logical_and(bool_, look.aliases[alias].1, software);
-            found = self.gather_when(b, when, &look, alias, found);
-        }
-
         let (hw, sw, merge) = (self.fresh(b), self.fresh(b), self.fresh(b));
         b.selection_merge(merge, 0);
         b.branch_conditional(hardware, hw, sw);
@@ -143,9 +142,28 @@ impl Emitter<'_> {
         b.branch(merge);
 
         self.enter(b, sw);
+        let nothing = b.constant_composite(f4, &[zero_f, zero_f, zero_f, zero_f]);
+        let mut found = Footprint { texels: nothing, size: [zero_i, zero_i] };
+        for alias in 0..2 {
+            found = self.gather_when(b, &look, alias, found);
+        }
+        // Both aliases of a 2D or 2D-array instruction read u and v from the same address words; a cube's
+        // array alias has its face coordinates moved (`sample_coordinate`).
+        let same_uv = matches!(*raw_dim & 7, DIM_2D | DIM_2D_ARRAY);
+        let weights = [0u32, 1].map(|c| {
+            let extent = found.size[c as usize];
+            let at = |b: &mut Builder| {
+                let array = b.composite_extract(f32_, array_at, c);
+                if same_uv {
+                    return array;
+                }
+                let plain = b.composite_extract(f32_, plain_at, c);
+                b.select(f32_, is_array, array, plain)
+            };
+            self.pcf_weight(b, extent, at, point)
+        });
         let passes = self.gather_compared(b, found.texels, Some((dref, guard.func)));
-        let r = self.pcf_lerp(b, passes, found.weights);
-        let r = b.composite_extract(f32_, r, 0);
+        let r = self.pcf_lerp_value(b, passes, weights);
         // A view that is neither alias reads 0, whatever the comparison says of depth 0.
         let r = b.select(f32_, any, r, zero_f);
         let filtered = b.composite_construct(f4, &[r, r, r, r]);
@@ -165,10 +183,10 @@ impl Emitter<'_> {
         *self.dref_sites.get_or_insert_with(count) >= MIN_SITES
     }
 
-    /// `before`, or the footprint in alias `alias` where `when` holds.
-    fn gather_when(&mut self, b: &mut Builder, when: Id, look: &Lookup, alias: usize, before: Footprint) -> Footprint {
-        let (dim, _, at) = look.aliases[alias];
-        let (i32_, f32_, f4) = (self.types.i32_, self.types.f32_, self.types.f32_4);
+    /// `before`, or the footprint in alias `alias` where the view is it.
+    fn gather_when(&mut self, b: &mut Builder, look: &Lookup, alias: usize, before: Footprint) -> Footprint {
+        let (dim, when, at) = look.aliases[alias];
+        let (i32_, f4) = (self.types.i32_, self.types.f32_4);
         let head = Self::here(b);
         let (then, merge) = (self.fresh(b), self.fresh(b));
         b.selection_merge(merge, 0);
@@ -182,16 +200,13 @@ impl Emitter<'_> {
         let red = b.constant_u32(0);
         let texels = b.image_gather(f4, sampled, at, red, ImageOperands::None);
         let size = self.pcf_size(b, binding.image, sampled, dim);
-        let extent = [0u32, 1].map(|c| b.composite_extract(i32_, size, c));
-        let weights = [0, 1].map(|c| {
-            self.pcf_weight(b, extent[c], |b| b.composite_extract(f32_, at, c as u32), look.point)
-        });
+        let size = [0u32, 1].map(|c| b.composite_extract(i32_, size, c));
         let end = Self::here(b);
         b.branch(merge);
         self.enter(b, merge);
         Footprint {
             texels: b.phi(f4, &[(before.texels, head), (texels, end)]),
-            weights: [0, 1].map(|c| b.phi(f32_, &[(before.weights[c], head), (weights[c], end)])),
+            size: [0, 1].map(|c| b.phi(i32_, &[(before.size[c], head), (size[c], end)])),
         }
     }
 

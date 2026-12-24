@@ -93,6 +93,12 @@ impl Emitter<'_> {
 
     /// The four compare results `passes` blended by the two weights, in all four channels.
     pub(super) fn pcf_lerp(&mut self, b: &mut Builder, passes: Id, weight: [Id; 2]) -> Id {
+        let r = self.pcf_lerp_value(b, passes, weight);
+        b.composite_construct(self.types.f32_4, &[r, r, r, r])
+    }
+
+    /// [`Self::pcf_lerp`] as the one `f32`.
+    pub(super) fn pcf_lerp_value(&mut self, b: &mut Builder, passes: Id, weight: [Id; 2]) -> Id {
         let f32_ = self.types.f32_;
         let p: Vec<Id> = (0..4).map(|k| b.composite_extract(f32_, passes, k)).collect();
         // Rows of v0 (z, w) and of v1 (y, x), each blended along u, then along v.
@@ -103,7 +109,6 @@ impl Emitter<'_> {
         };
         let top = mix(b, p[3], p[2], weight[0]);
         let bottom = mix(b, p[0], p[1], weight[0]);
-        let r = mix(b, top, bottom, weight[1]);
-        b.composite_construct(self.types.f32_4, &[r, r, r, r])
+        mix(b, top, bottom, weight[1])
     }
 }

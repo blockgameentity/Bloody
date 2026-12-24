@@ -20,6 +20,14 @@ fn mov(sdst: u32, value: u32) -> Vec<u32> {
 }
 
 fn translate(body: &[u32], sharp: Option<[u32; 4]>) -> crate::driver::Translation {
+    let t = crate::driver::translate_program(&program(body, sharp)).expect("shader translates");
+    if let Some(error) = validate(&t.spirv) {
+        panic!("shader failed spirv-val:\n{error}");
+    }
+    t
+}
+
+fn program(body: &[u32], sharp: Option<[u32; 4]>) -> NativeProgram {
     let mut words = vec![
         0xBE84_0300, // s_mov_b32 s4, s0
         0xBE85_0380, // s_mov_b32 s5, 0
@@ -37,7 +45,8 @@ fn translate(body: &[u32], sharp: Option<[u32; 4]>) -> crate::driver::Translatio
     }
     words.extend_from_slice(body);
     words.push(S_ENDPGM);
-    let program = NativeProgram {
+    let _ = ComputeIo { threads: [1, 1, 1], rsrc2: 0 };
+    NativeProgram {
         float_mode: None,
         stage: HwStage::Ps,
         wave64: false,
@@ -53,13 +62,7 @@ fn translate(body: &[u32], sharp: Option<[u32; 4]>) -> crate::driver::Translatio
         used: vec![],
         io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, cb_shader_mask: 0, patches: vec![] },
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-    };
-    let _ = ComputeIo { threads: [1, 1, 1], rsrc2: 0 };
-    let t = crate::driver::translate_program(&program).expect("shader translates");
-    if let Some(error) = validate(&t.spirv) {
-        panic!("shader failed spirv-val:\n{error}");
     }
-    t
 }
 
 fn ops(module: &[u8]) -> Vec<u32> {
@@ -238,6 +241,99 @@ fn many_shadow_lookups_compare_in_hardware_and_keep_one_exact_software_filter_ea
         assert_eq!(per_site(&c_lz, 8), [2, 2, 8, 0], "{switch}=0: a filter per arm");
         set(switch, "1");
     }
+}
+
+/// What the interpreter's host holds: a table with one view T#, and a texel that differs at every read.
+struct Views {
+    slot_word: u32,
+    reads: u32,
+}
+
+const TABLE: u64 = 0x1_0000_0000;
+
+impl super::sim::mem::Hooks for Views {
+    fn storage(&mut self, _: u32, _: u32) -> Option<Vec<u64>> {
+        Some(vec![TABLE; 64])
+    }
+    fn load(&mut self, address: u64, bytes: u32) -> u64 {
+        (0..u64::from(bytes)).fold(0, |v, k| {
+            let at = address.wrapping_add(k).wrapping_sub(TABLE);
+            let word = match at / 4 {
+                0 => super::memory_guard::VIEW_TAG,
+                6 => self.slot_word,
+                _ => 0,
+            };
+            v | u64::from((word >> (8 * (at % 4))) & 0xFF) << (8 * k)
+        })
+    }
+    fn store(&mut self, _: u64, _: u32, _: u64) {}
+    fn lane(&self) -> u32 {
+        0
+    }
+    fn texel_at(&mut self, op: u32, _: u32, _: &[u32]) -> Option<f32> {
+        // `OpImageGather` only: a different depth at every texel read, on both sides of the reference.
+        (op == Op::ImageGather as u32).then(|| {
+            self.reads += 1;
+            (self.reads * 37 % 101) as f32 / 101.0
+        })
+    }
+    fn image_query(&mut self, _: u32) -> Option<[u32; 3]> {
+        Some([7, 5, 3])
+    }
+}
+
+/// The shared software filter against the general path's (`VICTORY_HW_PCF=0`), run on the same texels: the
+/// same bits in every result register, for both aliases, a view that is neither, linear and point filters,
+/// and a cube instruction (whose array alias moves u and v).
+#[test]
+fn the_shared_software_filter_gives_the_bits_of_the_general_path() {
+    let set = |k: &str, v: &str| {
+        // SAFETY: this test owns its process (nextest).
+        unsafe { std::env::set_var(k, v) }
+    };
+    set("VICTORY_SAMPLER_STATE", "1");
+    set("VICTORY_PTR_CHECK", "0");
+    // v0 = dref, v1..=v3 = the coordinate.
+    let coords: [[f32; 4]; 3] = [[0.5, 0.3, 0.7, 1.0], [0.25, 1.4375, 1.0625, 4.0], [0.75, -0.21, 0.999, 2.0]];
+    // Slot 5 as a plain 2D view, as a 2D array, as neither, and no view.
+    let views = [5u32, 0x3000_0005, 0x1000_0005, 0];
+    let mut blended = 0;
+    for (dim, w2) in [(1u8, 0x1450_0000u32), (5, 0x1450_0000), (1, 0x1400_0000), (3, 0x1450_0000)] {
+        let sharp = [0x92 | 3 << 12, 0x00c0_0000, w2, 0];
+        for at in coords {
+            let mut body = Vec::new();
+            for (k, x) in at.iter().enumerate() {
+                body.extend([0x7E00_02FF | (k as u32) << 17, x.to_bits()]); // v_mov_b32 v<k>, x
+            }
+            for site in 0..8u8 {
+                body.extend(mimg_dim(dim, 0x2f, 8 + site, 0, 0x1, false, false));
+            }
+            for slot_word in views {
+                let results = |hw_pcf: &str| {
+                    set("VICTORY_HW_PCF", hw_pcf);
+                    let (spirv, registers) =
+                        crate::driver::translate_with_registers(&program(&body, Some(sharp))).expect("translates");
+                    assert_eq!(validate(&spirv), None);
+                    let mut host = Views { slot_word, reads: 0 };
+                    let out = super::sim::run_hooked(&spirv, &[], &mut host);
+                    let regs: Vec<u32> = (8..16u8)
+                        .map(|r| {
+                            let var = registers.iter().find(|(reg, _)| *reg == victory_shader::ir::Reg::V(r));
+                            out.vars[&var.expect("a result register").1].bits().expect("a word")
+                        })
+                        .collect();
+                    (regs, host.reads)
+                };
+                let (general, shared) = (results("0"), results("1"));
+                assert_eq!(shared, general, "dim {dim} w2 {w2:#x} at {at:?} view {slot_word:#x}");
+                // Four texels a site through either alias, none for the other two views.
+                let through_an_alias = slot_word == 5 || slot_word == 0x3000_0005;
+                assert_eq!(shared.1, if through_an_alias { 32 } else { 0 }, "dim {dim} view {slot_word:#x}");
+                blended += general.0.iter().filter(|&&r| r != 0 && r != 1.0f32.to_bits()).count();
+            }
+        }
+    }
+    assert!(blended > 50, "the blend weights must show in the results, {blended}");
 }
 
 /// The other forms keep the general path: an offset or a named level has no gathered footprint of level 0.
