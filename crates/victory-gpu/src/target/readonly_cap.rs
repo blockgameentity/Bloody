@@ -10,9 +10,9 @@
 //! `heap_owners::reopen_for`.
 //!
 //! Env switches:
-//! - `VICTORY_TEX_READONLY_CAP_MIB` (default `4608` MiB; `0` = disabled)
-//! - `VICTORY_TEX_READONLY_MAX_CAP_MIB` (default `6144` MiB; ceiling for adaptive thrash growth)
-//! - `VICTORY_TEX_READONLY_MIN_AGE` (default `600` frames)
+//! - `VICTORY_TEX_READONLY_CAP_MIB` (default `3840` MiB; `0` = disabled)
+//! - `VICTORY_TEX_READONLY_MAX_CAP_MIB` (default `4608` MiB; ceiling for adaptive thrash growth)
+//! - `VICTORY_TEX_READONLY_MIN_AGE` (default `450` frames)
 //! - `VICTORY_TEX_READONLY_THRASH_GUARD` (default `1`; `0` = disable adaptive reopen-thrash guard)
 
 use std::sync::Arc;
@@ -23,14 +23,14 @@ use rustc_hash::FxHashMap;
 
 use super::{DESCRIPTIONS, TARGETS, UPLOADED};
 
-pub(super) const DEFAULT_CAP_MIB: u64 = 4608;
-pub(super) const DEFAULT_MAX_CAP_MIB: u64 = 6144;
-pub(super) const DEFAULT_MIN_AGE_FRAMES: u64 = 600;
+pub(super) const DEFAULT_CAP_MIB: u64 = 3840;
+pub(super) const DEFAULT_MAX_CAP_MIB: u64 = 4608;
+pub(super) const DEFAULT_MIN_AGE_FRAMES: u64 = 450;
 const COOLDOWN_IDLE_FRAMES: u64 = 64;
 const COOLDOWN_PRESSURE_FRAMES: u64 = 64;
 const HYSTERESIS_PCT: u64 = 90;
 const MAX_EVICT_PER_SWEEP: usize = 256;
-const CAP_STEP_BYTES: u64 = 512 << 20;
+const CAP_STEP_BYTES: u64 = 256 << 20;
 const CAP_DECAY_BYTES: u64 = 256 << 20;
 const REOPEN_WINDOW_FRAMES: u64 = 2400;
 const REOPEN_PIN_BASE_FRAMES: u64 = 1800;
@@ -38,6 +38,8 @@ const THRASH_HIGH_PCT: u64 = 20;
 const THRASH_LOW_PCT: u64 = 2;
 const MIN_SAMPLE_EVICTIONS: u64 = 16;
 const MIN_SAMPLE_REOPENS: u64 = 8;
+const THRASH_SWEEPS_TO_RAISE: u32 = 2;
+const CAP_BUMP_COOLDOWN_FRAMES: u64 = 1200;
 const QUIET_SWEEPS_TO_DECAY: u32 = 4;
 const BACKOFF_BASE_FRAMES: u64 = 256;
 const MAX_TRACKED_KEYS: usize = 65_536;
@@ -203,6 +205,7 @@ pub(super) enum SweepDecision {
         reopen_pct: u64,
         backoff_until_frame: u64,
         thrash_triggered: bool,
+        cap_raised: bool,
     },
 }
 
@@ -215,7 +218,9 @@ pub(super) struct ThrashGuard {
     reopen_strikes: FxHashMap<usize, (u64, u32)>,
     window_evicted: u64,
     window_reopened: u64,
+    window_start_frame: u64,
     effective_cap_bytes: u64,
+    last_cap_bump_frame: u64,
     backoff_until_frame: u64,
     consecutive_thrash: u32,
     quiet_sweeps: u32,
@@ -254,8 +259,12 @@ impl ThrashGuard {
         if frame.saturating_sub(evicted_frame) > REOPEN_WINDOW_FRAMES {
             return false;
         }
-        self.window_reopened = self.window_reopened.saturating_add(1);
+        // Always pin and count live reopened textures, even if they were
+        // evicted before the current measurement window started.
         self.reopened_total = self.reopened_total.saturating_add(1);
+        if evicted_frame >= self.window_start_frame {
+            self.window_reopened = self.window_reopened.saturating_add(1);
+        }
         let entry = self.reopen_strikes.entry(key).or_insert((frame, 0));
         if frame.saturating_sub(entry.0) > Self::pin_for(entry.1).saturating_mul(4) {
             entry.1 = 0;
@@ -303,34 +312,50 @@ impl ThrashGuard {
             0
         };
 
-        let enough_samples =
-            self.window_evicted >= MIN_SAMPLE_EVICTIONS || self.window_reopened >= MIN_SAMPLE_REOPENS;
-        if enough_samples && reopen_pct >= THRASH_HIGH_PCT {
-            self.thrash_events = self.thrash_events.saturating_add(1);
-            self.consecutive_thrash = self.consecutive_thrash.saturating_add(1);
-            self.quiet_sweeps = 0;
-            self.effective_cap_bytes = self
-                .effective_cap_bytes
-                .saturating_add(CAP_STEP_BYTES)
-                .min(ceiling);
-            let backoff = BACKOFF_BASE_FRAMES << self.consecutive_thrash.saturating_sub(1).min(3);
-            self.backoff_until_frame = frame.saturating_add(backoff);
-            self.window_evicted = 0;
-            self.window_reopened = 0;
-            return SweepDecision::Backoff {
-                effective_cap_bytes: self.effective_cap_bytes,
-                reopen_pct,
-                backoff_until_frame: self.backoff_until_frame,
-                thrash_triggered: true,
-            };
-        }
-
+        // Respect active backoff before re-evaluating thrash so a single
+        // early discovery batch cannot double-trigger during its own backoff.
         if frame < self.backoff_until_frame {
             return SweepDecision::Backoff {
                 effective_cap_bytes: self.effective_cap_bytes,
                 reopen_pct,
                 backoff_until_frame: self.backoff_until_frame,
                 thrash_triggered: false,
+                cap_raised: false,
+            };
+        }
+
+        let enough_samples =
+            self.window_evicted >= MIN_SAMPLE_EVICTIONS || self.window_reopened >= MIN_SAMPLE_REOPENS;
+        if enough_samples && reopen_pct >= THRASH_HIGH_PCT {
+            self.thrash_events = self.thrash_events.saturating_add(1);
+            self.consecutive_thrash = self.consecutive_thrash.saturating_add(1);
+            self.quiet_sweeps = 0;
+            // Let pinning absorb the first sweep that discovers live bindless
+            // textures with stale `last_used_frame`; only raise the adaptive
+            // cap on sustained thrash across 2+ windows with bump cooldown.
+            let cooldown_ready = self.last_cap_bump_frame == 0
+                || frame >= self.last_cap_bump_frame.saturating_add(CAP_BUMP_COOLDOWN_FRAMES);
+            let old_cap = self.effective_cap_bytes;
+            let mut cap_raised = false;
+            if self.consecutive_thrash >= THRASH_SWEEPS_TO_RAISE && cooldown_ready {
+                let next_cap = old_cap.saturating_add(CAP_STEP_BYTES).min(ceiling);
+                if next_cap > old_cap {
+                    self.effective_cap_bytes = next_cap;
+                    self.last_cap_bump_frame = frame;
+                    cap_raised = true;
+                }
+            }
+            let backoff = BACKOFF_BASE_FRAMES << self.consecutive_thrash.saturating_sub(1).min(3);
+            self.backoff_until_frame = frame.saturating_add(backoff);
+            self.window_evicted = 0;
+            self.window_reopened = 0;
+            self.window_start_frame = frame;
+            return SweepDecision::Backoff {
+                effective_cap_bytes: self.effective_cap_bytes,
+                reopen_pct,
+                backoff_until_frame: self.backoff_until_frame,
+                thrash_triggered: true,
+                cap_raised,
             };
         }
 
@@ -338,6 +363,7 @@ impl ThrashGuard {
             self.quiet_sweeps = self.quiet_sweeps.saturating_add(1);
             self.window_evicted = 0;
             self.window_reopened = 0;
+            self.window_start_frame = frame;
             if self.quiet_sweeps >= QUIET_SWEEPS_TO_DECAY {
                 self.quiet_sweeps = 0;
                 self.consecutive_thrash = 0;
@@ -583,22 +609,38 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
                 reopen_pct,
                 backoff_until_frame,
                 thrash_triggered,
+                cap_raised,
             } => {
                 EFFECTIVE_CAP_BYTES.store(effective_cap_bytes, Relaxed);
                 LAST_REOPEN_PCT.store(reopen_pct, Relaxed);
                 BACKOFF_ACTIVE.store(1, Relaxed);
                 if thrash_triggered {
                     let events = THRASH_EVENTS_TOTAL.fetch_add(1, Relaxed) + 1;
-                    tracing::warn!(
-                        events,
-                        reopen_pct,
-                        new_cap_mib = effective_cap_bytes >> 20,
-                        base_cap_mib = s.cap_bytes >> 20,
-                        max_cap_mib = s.max_cap_bytes >> 20,
-                        backoff_until_frame,
-                        frame = current_frame,
-                        "cold read-only cap: reopen thrash detected, raising adaptive cap and backing off"
-                    );
+                    if cap_raised {
+                        tracing::warn!(
+                            events,
+                            reopen_pct,
+                            cap_raised,
+                            new_cap_mib = effective_cap_bytes >> 20,
+                            base_cap_mib = s.cap_bytes >> 20,
+                            max_cap_mib = s.max_cap_bytes >> 20,
+                            backoff_until_frame,
+                            frame = current_frame,
+                            "cold read-only cap: sustained reopen thrash, raising adaptive cap and backing off"
+                        );
+                    } else {
+                        tracing::warn!(
+                            events,
+                            reopen_pct,
+                            cap_raised,
+                            new_cap_mib = effective_cap_bytes >> 20,
+                            base_cap_mib = s.cap_bytes >> 20,
+                            max_cap_mib = s.max_cap_bytes >> 20,
+                            backoff_until_frame,
+                            frame = current_frame,
+                            "cold read-only cap: reopen thrash detected, pinning and backing off without raising cap"
+                        );
+                    }
                 }
                 LAST_HIT_LIMIT.store(0, Relaxed);
                 return (0, 0);
@@ -804,9 +846,10 @@ mod tests {
 
     #[test]
     fn settings_default_disable_and_validate() {
-        assert_eq!(DEFAULT_CAP_MIB, 4608);
-        assert_eq!(DEFAULT_MAX_CAP_MIB, 6144);
-        assert_eq!(DEFAULT_MIN_AGE_FRAMES, 600);
+        assert_eq!(DEFAULT_CAP_MIB, 3840);
+        assert_eq!(DEFAULT_MAX_CAP_MIB, 4608);
+        assert_eq!(DEFAULT_MIN_AGE_FRAMES, 450);
+        assert_eq!(CAP_STEP_BYTES, 256 << 20);
 
         let d = parse_settings(None, None);
         assert_eq!(d.cap_bytes, DEFAULT_CAP_MIB << 20);
@@ -938,9 +981,9 @@ mod tests {
     }
 
     #[test]
-    fn thrash_guard_pins_reopened_raises_cap_backs_off_and_decays_when_cold() {
-        let base = 4608 << 20;
-        let max_cap = 6144 << 20;
+    fn thrash_guard_pins_first_holds_cap_then_raises_on_sustained_thrash_and_decays() {
+        let base = 3840 << 20;
+        let max_cap = 4608 << 20;
         let budget = Some(24u64 << 30);
         let mut tg = ThrashGuard::default();
 
@@ -959,37 +1002,75 @@ mod tests {
         // Un-reopened keys remain unpinned.
         assert!(!tg.is_pinned(0xA010, 1010));
 
-        // Evaluate triggers adaptive cap bump (+512 MiB) and backoff (256 frames).
+        // First thrash sweep pins + backs off WITHOUT raising effective_cap yet.
         let d = tg.evaluate(1064, base, max_cap, budget);
         assert_eq!(
             d,
             SweepDecision::Backoff {
-                effective_cap_bytes: base + CAP_STEP_BYTES,
+                effective_cap_bytes: base,
                 reopen_pct: 50,
                 backoff_until_frame: 1064 + BACKOFF_BASE_FRAMES,
                 thrash_triggered: true,
+                cap_raised: false,
             }
         );
-        // During backoff, sweeps stay paused without double-triggering.
-        let d2 = tg.evaluate(1100, base, max_cap, budget);
+
+        // Late reopens from the pre-backoff batch (keys 10..20) still get pinned
+        // during backoff, and MUST NOT double-trigger thrash or poison the next window.
+        for k in 10..20 {
+            assert!(tg.note_reopened(0xA000 + k, 1100));
+            assert!(tg.is_pinned(0xA000 + k, 1100 + REOPEN_PIN_BASE_FRAMES - 1));
+        }
+        let d2 = tg.evaluate(1120, base, max_cap, budget);
         assert_eq!(
             d2,
             SweepDecision::Backoff {
-                effective_cap_bytes: base + CAP_STEP_BYTES,
+                effective_cap_bytes: base,
                 reopen_pct: 0,
                 backoff_until_frame: 1064 + BACKOFF_BASE_FRAMES,
                 thrash_triggered: false,
+                cap_raised: false,
             }
         );
+
+        // After backoff expires, the next window is clean (stale-batch reopens were ignored).
+        let f2 = 1064 + BACKOFF_BASE_FRAMES;
+        assert_eq!(
+            tg.evaluate(f2, base, max_cap, budget),
+            SweepDecision::Allow {
+                effective_cap_bytes: base,
+                reopen_pct: 0,
+            }
+        );
+
+        // Sustained second thrash window raises effective_cap by +256 MiB and escalates backoff.
+        for k in 0..20 {
+            tg.note_evicted(0xC000 + k, f2);
+        }
+        for k in 0..10 {
+            assert!(tg.note_reopened(0xC000 + k, f2 + 10));
+        }
+        let d3 = tg.evaluate(f2 + 64, base, max_cap, budget);
+        assert_eq!(
+            d3,
+            SweepDecision::Backoff {
+                effective_cap_bytes: base + CAP_STEP_BYTES,
+                reopen_pct: 50,
+                backoff_until_frame: f2 + 64 + BACKOFF_BASE_FRAMES * 2,
+                thrash_triggered: true,
+                cap_raised: true,
+            }
+        );
+
         // After backoff expires, cold unreferenced evictions (0% reopen) are allowed and eventually decay cap.
-        let mut frame = 1064 + BACKOFF_BASE_FRAMES;
+        let mut frame = f2 + 64 + BACKOFF_BASE_FRAMES * 2;
         for step in 0..QUIET_SWEEPS_TO_DECAY {
             for k in 0..20 {
                 tg.note_evicted(0xB000 + step as usize * 100 + k, frame);
             }
             let d_ok = tg.evaluate(frame + 64, base, max_cap, budget);
             let expected_cap = if step + 1 == QUIET_SWEEPS_TO_DECAY {
-                base + CAP_STEP_BYTES - CAP_DECAY_BYTES
+                base
             } else {
                 base + CAP_STEP_BYTES
             };
@@ -1002,13 +1083,13 @@ mod tests {
             );
             frame += 128;
         }
-        assert_eq!(tg.effective_cap(base), base + CAP_STEP_BYTES - CAP_DECAY_BYTES);
+        assert_eq!(tg.effective_cap(base), base);
     }
 
     #[test]
-    fn thrash_guard_escalates_pin_duration_and_caps_adaptive_growth() {
-        let base = 4608 << 20;
-        let max_cap = 5120 << 20; // Only +512 MiB headroom above base.
+    fn thrash_guard_escalates_pin_duration_respects_cooldown_and_caps_growth() {
+        let base = 3840 << 20;
+        let max_cap = 4352 << 20; // +512 MiB headroom (2 steps of 256 MiB).
         let mut tg = ThrashGuard::default();
 
         // First eviction+reopen pins for 1x REOPEN_PIN_BASE_FRAMES.
@@ -1024,30 +1105,64 @@ mod tests {
         assert!(tg.is_pinned(42, f2 + 5 + REOPEN_PIN_BASE_FRAMES * 2 - 1));
         assert!(!tg.is_pinned(42, f2 + 5 + REOPEN_PIN_BASE_FRAMES * 2));
 
-        // Repeated thrash never exceeds max_cap, and backoff grows.
+        // Thrash #1 (frame 200): pins + backs off, holds cap at base.
         for k in 0..10 {
             tg.note_evicted(1000 + k, 100);
             assert!(tg.note_reopened(1000 + k, 110));
         }
         match tg.evaluate(200, base, max_cap, Some(24u64 << 30)) {
-            SweepDecision::Backoff { effective_cap_bytes, backoff_until_frame, thrash_triggered, .. } => {
+            SweepDecision::Backoff { effective_cap_bytes, backoff_until_frame, thrash_triggered, cap_raised, .. } => {
                 assert!(thrash_triggered);
-                assert_eq!(effective_cap_bytes, max_cap);
+                assert!(!cap_raised);
+                assert_eq!(effective_cap_bytes, base);
                 assert_eq!(backoff_until_frame, 200 + BACKOFF_BASE_FRAMES);
             }
             other => panic!("expected backoff, got {other:?}"),
         }
+
+        // Thrash #2 (frame 600, after backoff): sustained thrash raises cap by +256 MiB.
         for k in 0..10 {
             tg.note_evicted(2000 + k, 500);
             assert!(tg.note_reopened(2000 + k, 510));
         }
         match tg.evaluate(600, base, max_cap, Some(24u64 << 30)) {
-            SweepDecision::Backoff { effective_cap_bytes, backoff_until_frame, thrash_triggered, .. } => {
+            SweepDecision::Backoff { effective_cap_bytes, backoff_until_frame, thrash_triggered, cap_raised, .. } => {
                 assert!(thrash_triggered);
-                assert_eq!(effective_cap_bytes, max_cap);
+                assert!(cap_raised);
+                assert_eq!(effective_cap_bytes, base + CAP_STEP_BYTES);
                 assert_eq!(backoff_until_frame, 600 + BACKOFF_BASE_FRAMES * 2);
             }
             other => panic!("expected escalated backoff, got {other:?}"),
+        }
+
+        // Thrash #3 (frame 1200, inside CAP_BUMP_COOLDOWN_FRAMES=1200 from frame 600):
+        // backs off without bumping cap again.
+        for k in 0..10 {
+            tg.note_evicted(3000 + k, 1150);
+            assert!(tg.note_reopened(3000 + k, 1160));
+        }
+        match tg.evaluate(1200, base, max_cap, Some(24u64 << 30)) {
+            SweepDecision::Backoff { effective_cap_bytes, thrash_triggered, cap_raised, .. } => {
+                assert!(thrash_triggered);
+                assert!(!cap_raised);
+                assert_eq!(effective_cap_bytes, base + CAP_STEP_BYTES);
+            }
+            other => panic!("expected cooldown backoff, got {other:?}"),
+        }
+
+        // Thrash #4 (frame 2300, after backoff and after cooldown from frame 600):
+        // raises cap to max_cap, never exceeding it.
+        for k in 0..10 {
+            tg.note_evicted(4000 + k, 2250);
+            assert!(tg.note_reopened(4000 + k, 2260));
+        }
+        match tg.evaluate(2300, base, max_cap, Some(24u64 << 30)) {
+            SweepDecision::Backoff { effective_cap_bytes, thrash_triggered, cap_raised, .. } => {
+                assert!(thrash_triggered);
+                assert!(cap_raised);
+                assert_eq!(effective_cap_bytes, max_cap);
+            }
+            other => panic!("expected capped backoff, got {other:?}"),
         }
     }
 
