@@ -49,3 +49,11 @@ pub fn through_null() -> bool {
     static ON: AtomicU8 = AtomicU8::new(0);
     read(&ON, "VICTORY_BARRIER_NULL_WORK")
 }
+
+/// `VICTORY_CLAMP_MERGE`: later clamp batches (mesh, vertex draw, or dispatch) move back onto an
+/// earlier batch anchor when nothing in between can write any of their records, sharing one pre
+/// barrier, one pipeline bind, and one post barrier.
+pub(crate) fn merge() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    read(&ON, "VICTORY_CLAMP_MERGE")
+}

@@ -54,13 +54,54 @@ pub(super) const COL_STAGES: [S; COLS] = [
     ),
 ];
 
+/// Whether `ALL_GRAPHICS` (which expands to include `CONDITIONAL_RENDERING_EXT`,
+/// `TRANSFORM_FEEDBACK_EXT`, and `FRAGMENT_SHADING_RATE_ATTACHMENT_KHR`) is treated as exact
+/// instead of polluting `OTHER` and blocking `later`/`ledger` (default ON;
+/// `VICTORY_BARRIER_EXACT_GFX=0|off|false` opts out).
+#[inline]
+pub(super) fn exact_gfx_enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => super::narrow::init_flag(&ON, "VICTORY_BARRIER_EXACT_GFX"),
+    }
+}
+
+/// Graphics extension stages included in `ALL_GRAPHICS` that are never active in
+/// conditional-free streams (transform feedback and fragment shading rate are unused).
+pub(super) const GFX_EXT_BITS: S = S::from_raw(
+    S::CONDITIONAL_RENDERING_EXT.as_raw()
+        | S::TRANSFORM_FEEDBACK_EXT.as_raw()
+        | S::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR.as_raw(),
+);
+
+/// Ray-tracing / acceleration-structure stages that remain part of `OTHER`.
+const RT_AS_BITS: S = S::from_raw(
+    S::ACCELERATION_STRUCTURE_BUILD_KHR.as_raw()
+        | S::ACCELERATION_STRUCTURE_COPY_KHR.as_raw()
+        | S::RAY_TRACING_SHADER_KHR.as_raw(),
+);
+
 /// The columns `stages` names whole, and the ones it names a part of.
 pub(super) fn columns(stages: S) -> Option<(u16, u16)> {
+    columns_for_dep(stages, false)
+}
+
+/// [`columns`] for dependency lowering: when `exact_gfx` is on and `stages` contains either
+/// all or none of [`GFX_EXT_BITS`] (e.g. `ALL_GRAPHICS`), those bits do not mark `OTHER` as
+/// partially touched. Bare `CONDITIONAL_RENDERING_EXT` and partial RT/AS masks stay inexact.
+fn columns_for_dep(stages: S, exact_gfx: bool) -> Option<(u16, u16)> {
     let e = expand_stages(stages)?;
+    let mask_gfx_ext = exact_gfx
+        && (!e.intersects(GFX_EXT_BITS) || e.contains(GFX_EXT_BITS))
+        && (!e.intersects(RT_AS_BITS) || e.contains(RT_AS_BITS));
+    let touched_e = if mask_gfx_ext { e & !GFX_EXT_BITS } else { e };
     let (mut full, mut touched) = (0, 0);
     for (i, &c) in COL_STAGES.iter().enumerate() {
         full |= u16::from(e.contains(c)) << i;
-        touched |= u16::from(e.intersects(c)) << i;
+        touched |= u16::from(touched_e.intersects(c)) << i;
     }
     Some((full, touched))
 }
@@ -168,7 +209,11 @@ pub(super) struct Dep {
 }
 
 pub(super) fn lower(src: S, dst: S, src_access: A, dst_access: A) -> Option<Dep> {
-    let ((s, st), (d, dt)) = (columns(src)?, columns(dst)?);
+    lower_with(src, dst, src_access, dst_access, exact_gfx_enabled())
+}
+
+pub(super) fn lower_with(src: S, dst: S, src_access: A, dst_access: A, exact_gfx: bool) -> Option<Dep> {
+    let ((s, st), (d, dt)) = (columns_for_dep(src, exact_gfx)?, columns_for_dep(dst, exact_gfx)?);
     let (sa, da) = (expand_access(src_access)?, expand_access(dst_access)?);
     let mut writes = 0;
     if sa.contains(A::SHADER_STORAGE_WRITE) {
@@ -202,10 +247,14 @@ pub(super) fn lower(src: S, dst: S, src_access: A, dst_access: A) -> Option<Dep>
 }
 
 pub(super) fn lower_global(b: &Barrier) -> Option<Dep> {
+    lower_global_with(b, exact_gfx_enabled())
+}
+
+pub(super) fn lower_global_with(b: &Barrier, exact_gfx: bool) -> Option<Dep> {
     match *b {
-        Barrier::Memory { src_access, dst_access } => lower(S::ALL_COMMANDS, S::ALL_COMMANDS, src_access, dst_access),
+        Barrier::Memory { src_access, dst_access } => lower_with(S::ALL_COMMANDS, S::ALL_COMMANDS, src_access, dst_access, exact_gfx),
         Barrier::MemoryScoped { src_stage, dst_stage, src_access, dst_access } => {
-            lower(src_stage, dst_stage, src_access, dst_access)
+            lower_with(src_stage, dst_stage, src_access, dst_access, exact_gfx)
         }
         Barrier::Image { .. } => None,
     }

@@ -286,3 +286,48 @@ fn a_plan_stays_off_the_heap_and_a_spike_is_planned_the_same() {
     assert!(few[0][0] != 0 && few.last().unwrap()[0] == 0);
     assert!(many[..1071].iter().all(|c| *c == few[0]) && many[1071] == few[7]);
 }
+
+#[test]
+fn all_graphics_is_exact_and_no_longer_blocks_later_or_ledger() {
+    use super::columns::{GFX_EXT_BITS, lower_with};
+    use super::later::Later;
+    use super::ledger::{Ledger, Verdict};
+
+    let gfx_cs = S::ALL_GRAPHICS | S::COMPUTE_SHADER;
+    let dep_on = lower_with(gfx_cs, gfx_cs, UAV, UAV, true).unwrap();
+    let dep_off = lower_with(gfx_cs, gfx_cs, UAV, UAV, false).unwrap();
+    assert!(dep_on.exact && dep_on.fuzzy == 0, "{dep_on:?}");
+    assert!(!dep_off.exact && dep_off.fuzzy != 0, "{dep_off:?}");
+
+    // Bare CONDITIONAL_RENDERING_EXT and partial RT/AS stages stay inexact.
+    assert!(!lower_with(S::CONDITIONAL_RENDERING_EXT, S::COMPUTE_SHADER, A::MEMORY_WRITE, UAV, true).unwrap().exact);
+    assert!(!lower_with(S::RAY_TRACING_SHADER_KHR, S::COMPUTE_SHADER, A::MEMORY_WRITE, UAV, true).unwrap().exact);
+    assert!(!lower_with(GFX_EXT_BITS & !S::TRANSFORM_FEEDBACK_EXT, S::COMPUTE_SHADER, A::MEMORY_WRITE, UAV, true).unwrap().exact);
+
+    // ALL_GRAPHICS barriers are trimmed by `later` and do not clear `live` for earlier barriers.
+    let mut t = title();
+    t.dispatch(&[], &[0], false, None);
+    t.barrier(gfx_cs, UAV, gfx_cs, UAV);
+    t.dispatch(&[0], &[1], false, None);
+    t.barrier(S::ALL_GRAPHICS | S::COMPUTE_SHADER, UAV, S::ALL_GRAPHICS | S::COMPUTE_SHADER, UAV);
+    t.begin(ATTACHMENT);
+    t.draw(ATTACHMENT, &[1], &[], None, false);
+    let live = record(&t.commands, Rules { later: true, ..ON }, usize::MAX);
+    assert_eq!(broken(&t.commands, &t.accesses, &t.records, &live), Vec::<String>::new());
+    let g = globals(&live);
+    assert_eq!(g.len(), 2, "{g:#?}");
+    let Barrier::MemoryScoped { dst_stage: first_dst, .. } = g[0] else { unreachable!() };
+    assert_eq!(first_dst, S::COMPUTE_SHADER, "first ALL_GRAPHICS barrier trimmed to COMPUTE_SHADER");
+
+    // `ledger` drops a duplicate ALL_GRAPHICS barrier instead of unconditionally keeping it.
+    let b = barrier(S::ALL_GRAPHICS, UAV, S::ALL_GRAPHICS, UAV);
+    let mut l = Ledger::new(true);
+    l.issued(&b);
+    l.flush();
+    assert!(matches!(l.judge(&b, 0), Verdict::Drop));
+
+    // A stray EndConditional disables Later::plan conservatively.
+    let mut cond_cmds = t.commands.clone();
+    cond_cmds.push(crate::stream::Command::EndConditional);
+    assert!(Later::plan(&cond_cmds, &mut Default::default(), |_, _| true, |_| false).is_none());
+}

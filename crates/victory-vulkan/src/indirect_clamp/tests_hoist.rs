@@ -137,3 +137,90 @@ fn random_streams_keep_every_record_read_after_its_last_possible_write() {
     }
     assert!(moved > 100, "{moved}");
 }
+
+#[test]
+fn merge_coalesces_batches_across_barriers_and_respects_writer_walls() {
+    use super::hoist::merge;
+    use super::precise::{DispatchHint, WriteSet};
+
+    let hint = |writes: &[(u64, u64)], args: Option<(u64, u64)>| {
+        Command::DispatchHint(DispatchHint {
+            writes: WriteSet::Known(writes.iter().copied().collect()),
+            args,
+            args_in_uav: false,
+            access: None,
+        })
+    };
+    let ind = |off: u64| Command::DispatchIndirect { buffer: vk::Buffer::from_raw(9), offset: off };
+    let bind_c = |raw: u64| Command::BindPipeline {
+        point: vk::PipelineBindPoint::COMPUTE,
+        pipeline: vk::Pipeline::from_raw(raw),
+        layout: vk::PipelineLayout::null(),
+    };
+
+    // DispatchIndirect + Barrier + BeginTarget + MeshIndirect with no writer between -> merged onto index 2.
+    let cmds = [
+        bind_c(10),
+        hint(&[], Some((0x100, 12))),
+        ind(0),
+        barrier(),
+        begin(),
+        mesh(0),
+    ];
+    let mut plan = plan_unhoisted(&cmds, Barriers::Precise);
+    apply(&mut plan, &cmds);
+    assert_eq!(starts(&plan), [(Kind::Dispatch, 2), (Kind::Mesh, 4)]);
+    merge(&mut plan, &cmds, Barriers::Precise, &|p| p == 99, true);
+    assert_eq!(plan.batches.len(), 2);
+    assert_eq!(plan.batches_at(2).count(), 2, "mesh batch merged onto dispatch anchor");
+    assert_eq!(plan.batches[1].start, 2);
+    assert_eq!(plan.joined, 1);
+
+    // An unknown writing dispatch blocks merging across it.
+    let walled = [
+        bind_c(10),
+        hint(&[], Some((0x100, 12))),
+        ind(0),
+        bind_c(99),
+        dispatch(),
+        barrier(),
+        begin(),
+        mesh(0),
+    ];
+    let mut walled_plan = plan_unhoisted(&walled, Barriers::Precise);
+    apply(&mut walled_plan, &walled);
+    merge(&mut walled_plan, &walled, Barriers::Precise, &|p| p == 99, true);
+    assert_eq!(walled_plan.batches[0].start, 2);
+    assert_eq!(walled_plan.batches[1].start, 6, "unknown writer prevents merging");
+
+    // Conditional rendering blocks merging across it.
+    let cond = [
+        bind_c(10),
+        hint(&[], Some((0x100, 12))),
+        ind(0),
+        Command::BeginConditional { buffer: vk::Buffer::from_raw(1), offset: 0, inverted: false },
+        Command::EndConditional,
+        begin(),
+        mesh(0),
+    ];
+    let mut cond_plan = plan_unhoisted(&cond, Barriers::Precise);
+    apply(&mut cond_plan, &cond);
+    merge(&mut cond_plan, &cond, Barriers::Precise, &|p| p == 99, true);
+    assert_eq!(cond_plan.batches[1].start, 5, "conditional edge prevents merging");
+
+    // A writing draw (unknown graphics pipeline) blocks merging across it.
+    let gfx_wall = [
+        bind_c(10),
+        hint(&[], Some((0x100, 12))),
+        ind(0),
+        begin(),
+        draw(),
+        Command::EndRendering,
+        begin(),
+        mesh(0),
+    ];
+    let mut gfx_plan = plan_unhoisted(&gfx_wall, Barriers::Precise);
+    apply(&mut gfx_plan, &gfx_wall);
+    merge(&mut gfx_plan, &gfx_wall, Barriers::Precise, &|_| false, true);
+    assert_eq!(gfx_plan.batches[1].start, 6, "unknown graphics draw may write UAVs");
+}

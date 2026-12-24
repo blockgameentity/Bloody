@@ -414,6 +414,9 @@ pub(crate) fn plan_joined(commands: &[Command], mode: Barriers, may_write: &dyn 
     if hoist::enabled() {
         hoist::apply(&mut plan, commands);
     }
+    if rules.join && switches::merge() && switches::share() {
+        hoist::merge(&mut plan, commands, mode, may_write, rules.through_null);
+    }
     plan
 }
 

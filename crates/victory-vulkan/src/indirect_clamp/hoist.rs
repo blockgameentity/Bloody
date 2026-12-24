@@ -83,3 +83,156 @@ pub(crate) fn apply(plan: &mut Plan, commands: &[Command]) {
         plan.batches[b].start = to;
     }
 }
+
+/// Moves later batches (`Mesh`, `Draw`, or `Dispatch`) back onto an earlier batch's anchor when
+/// nothing in between can write any of their records, so [`super::replay`] runs them in one clamp
+/// pass sharing a single pre barrier, pipeline bind, and post barrier.
+pub(crate) fn merge(
+    plan: &mut Plan,
+    commands: &[Command],
+    mode: super::Barriers,
+    may_write: &dyn Fn(u64) -> bool,
+    through_null: bool,
+) {
+    if plan.batches.len() < 2 {
+        return;
+    }
+    let precise = mode == super::Barriers::Precise;
+    let skip_null = super::null_skip::enabled();
+    let mut null = super::null_skip::Null::default();
+    let mut compute = 0u64;
+    let mut gfx = 0u64;
+    let mut hint: Option<&super::precise::DispatchHint> = None;
+    let mut in_conditional = false;
+    let mut anchor: Option<usize> = None;
+    let mut anchor_bytes = 0u64;
+    let mut wr = super::precise::Writers::default();
+    let mut gfx_cache = (0u64, true);
+
+    for (i, command) in commands.iter().enumerate() {
+        // Batches placed at `i` execute before `commands[i]`.
+        if !in_conditional
+            && let Some(mut here) = plan.at.remove(&i)
+        {
+            if let Some(a) = anchor
+                && a < i
+            {
+                let mut merged = smallvec::SmallVec::<[usize; 4]>::new();
+                here.retain(|&b| {
+                    let batch = &plan.batches[b];
+                    if anchor_bytes + batch.bytes > MAX_SHARED_BYTES {
+                        return true;
+                    }
+                    let safe = if wr.is_empty() {
+                        true
+                    } else {
+                        batch
+                            .records
+                            .as_deref()
+                            .is_some_and(|recs| recs.iter().all(|r| !wr.may_hold(Some(r))))
+                    };
+                    if safe {
+                        anchor_bytes += batch.bytes;
+                        merged.push(b);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !merged.is_empty() {
+                    plan.joined += merged.len() as u32;
+                    let entry = plan.at.entry(a).or_default();
+                    for b in merged {
+                        plan.batches[b].start = a;
+                        entry.push(b);
+                    }
+                }
+            }
+            if !here.is_empty() {
+                anchor = Some(i);
+                anchor_bytes = here.iter().map(|&b| plan.batches[b].bytes).sum();
+                wr.clear();
+                plan.at.insert(i, here);
+            }
+        }
+
+        null.note(command);
+        match command {
+            Command::BindPipeline { point: ash::vk::PipelineBindPoint::COMPUTE, pipeline, .. } => {
+                compute = ash::vk::Handle::as_raw(*pipeline);
+            }
+            Command::BindPipeline { point: ash::vk::PipelineBindPoint::GRAPHICS, pipeline, .. } => {
+                gfx = ash::vk::Handle::as_raw(*pipeline);
+            }
+            Command::DispatchHint(h) => hint = Some(h),
+            Command::BeginConditional { .. } => {
+                in_conditional = true;
+                anchor = None;
+                wr.clear();
+                hint = None;
+            }
+            Command::EndConditional => {
+                in_conditional = false;
+                anchor = None;
+                wr.clear();
+                hint = None;
+            }
+            Command::Dispatch { .. } | Command::DispatchIndirect { .. } => {
+                let h = hint.take();
+                if through_null && skip_null && null.compute() {
+                    continue;
+                }
+                if anchor.is_some() && may_write(compute) {
+                    let known = precise
+                        && matches!(
+                            h.map(|h| &h.writes),
+                            Some(super::precise::WriteSet::Known(_) | super::precise::WriteSet::Heap(_))
+                        );
+                    if known {
+                        wr.note(true, h);
+                    } else {
+                        anchor = None;
+                        wr.clear();
+                    }
+                }
+            }
+            c if crate::stream_opt::is_draw(c) => {
+                if skip_null && null.graphics() {
+                    continue;
+                }
+                if anchor.is_some() {
+                    let may = if gfx_cache.0 == gfx {
+                        gfx_cache.1
+                    } else {
+                        let w = super::writes::of(gfx).any();
+                        gfx_cache = (gfx, w);
+                        w
+                    };
+                    if may {
+                        anchor = None;
+                        wr.clear();
+                    }
+                }
+            }
+            // Commands that never write buffer memory.
+            Command::Barrier(_)
+            | Command::BeginTarget { .. }
+            | Command::EndRendering
+            | Command::ClearTarget { .. }
+            | Command::BeginQuery { .. }
+            | Command::EndQuery { .. }
+            | Command::CopyImageRegion(_)
+            | Command::CopyDepthFromImage(_)
+            | Command::BindDescriptorSets { .. }
+            | Command::PushDescriptorBuffer { .. }
+            | Command::PushConstants { .. } => {}
+            c if crate::stream_opt::is_pure_state(c) => {}
+            // CopyMemory, CopyImageToBuffer, Accel, BeginRendering, or any unknown command.
+            _ => {
+                anchor = None;
+                wr.clear();
+                hint = None;
+            }
+        }
+    }
+}

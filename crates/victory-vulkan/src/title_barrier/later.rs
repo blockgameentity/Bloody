@@ -180,7 +180,10 @@ impl Later {
                     continue;
                 }
             }
-            if matches!(command, Command::BeginConditional { .. } | Command::BeginRendering { .. }) {
+            if matches!(
+                command,
+                Command::BeginConditional { .. } | Command::EndConditional | Command::BeginRendering { .. }
+            ) {
                 return None;
             }
             // A clamp batch flushes pending barriers before its dispatch (and adds `POST`).
