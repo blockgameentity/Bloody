@@ -205,35 +205,74 @@ fn a_point_sharp_samples_the_texel_centre_under_the_stand_in() {
     assert!(!ops(&translate(&lz, Some(point)).spirv).contains(&(Op::ImageQuerySizeLod as u32)));
 }
 
+/// A program with many shadow lookups under the S#'s own samplers: hardware comparison on depth views, and one
+/// software filter for every other view, whichever alias it is (`dref_share`).
 #[test]
-fn hw_pcf_drops_gather_fallback_under_sampler_state() {
-    // SAFETY: this test owns its process (nextest).
-    unsafe {
-        std::env::set_var("VICTORY_SAMPLER_STATE", "1");
-        std::env::set_var("VICTORY_HW_PCF", "1");
-    }
-    let c_lz = mimg_dim(1, 0x2f, 10, 0, 0x1, false, false);
+fn many_shadow_lookups_compare_in_hardware_and_keep_one_exact_software_filter_each() {
+    let set = |k: &str, v: &str| {
+        // SAFETY: this test owns its process (nextest).
+        unsafe { std::env::set_var(k, v) }
+    };
+    set("VICTORY_SAMPLER_STATE", "1");
     let sharp_c = [0x92 | 3 << 12, 0x00c0_0000, 0x1450_0000, 0];
-    let o = ops(&translate(&c_lz, Some(sharp_c)).spirv);
-    assert!(o.contains(&(Op::ImageSampleDrefExplicitLod as u32)), "depth arm uses hardware dref");
-    assert!(!o.contains(&(Op::ImageGather as u32)), "non-depth fallback drops software gather PCF");
-    assert!(!o.contains(&(Op::ImageQuerySizeLod as u32)), "no PCF size query left");
-    assert!(o.contains(&(Op::ImageSampleExplicitLod as u32)), "non-depth fallback uses plain sample + compare");
+    // Each lookup compares with the one before it, so none is folded into another. Per lookup: hardware comparisons, footprints, compared texels, plain samples.
+    let per_site = |words: &[u32], sites: usize| {
+        let o = ops(&translate(&words.repeat(sites), Some(sharp_c)).spirv);
+        let count = |op: Op| o.iter().filter(|&&x| x == op as u32).count();
+        let compares = count(Op::FOrdLessThan) + count(Op::FOrdLessThanEqual);
+        [count(Op::ImageSampleDrefExplicitLod), count(Op::ImageGather), compares, count(Op::ImageSampleExplicitLod)].map(|n| {
+            assert_eq!(n % sites, 0, "{n} of {sites}");
+            n / sites
+        })
+    };
+    // 2D and 2D-array instructions, with and without packed results: the four texels are compared once, and
+    // never one filtered depth.
+    for (dim, d16) in [(1, false), (5, false), (1, true)] {
+        let c_lz = mimg_dim(dim, 0x2f, 0, 0, 0x1, false, d16);
+        assert_eq!(per_site(&c_lz, 8), [2, 2, 4, 0], "dim {dim}");
+        assert_eq!(per_site(&c_lz, 7), [2, 2, 8, 0], "dim {dim}: too few of them, a filter per arm");
+    }
+    let c_lz = mimg_dim(1, 0x2f, 0, 0, 0x1, false, false);
+    for switch in ["VICTORY_HW_PCF", "VICTORY_PCF_SHARED_TAIL"] {
+        set(switch, "0");
+        assert_eq!(per_site(&c_lz, 8), [2, 2, 8, 0], "{switch}=0: a filter per arm");
+        set(switch, "1");
+    }
 }
 
+/// The other forms keep the general path: an offset or a named level has no gathered footprint of level 0.
 #[test]
-fn skip_own_bypasses_point_snap_under_sampler_state() {
+fn a_shadow_lookup_with_a_level_keeps_the_general_path() {
     // SAFETY: this test owns its process (nextest).
-    unsafe {
-        std::env::set_var("VICTORY_SAMPLER_STATE", "1");
-        std::env::set_var("VICTORY_POINT_SNAP_SKIP_OWN", "1");
-    }
+    unsafe { std::env::set_var("VICTORY_SAMPLER_STATE", "1") };
+    let c_l = mimg_dim(1, 0x2c, 10, 0, 0x1, false, false);
+    let o = ops(&translate(&c_l, Some([0x92 | 3 << 12, 0x00c0_0000, 0x1450_0000, 0])).spirv);
+    assert!(!o.contains(&(Op::ImageGather as u32)));
+    assert!(o.contains(&(Op::ImageSampleDrefExplicitLod as u32)));
+}
+
+/// The S#'s own nearest sampler takes the floor: a rounding S# keeps the 1/512 texel, one that truncates is
+/// sampled as it is, and one the program does not name in constants never snaps.
+#[test]
+fn an_own_point_sampler_keeps_only_the_rounding() {
+    // SAFETY: this test owns its process (nextest).
+    unsafe { std::env::set_var("VICTORY_SAMPLER_STATE", "1") };
     let lz = mimg_dim(1, 0x27, 10, 0, 0xF, false, false);
     let point = [0x92, 0x00c0_0000, 0x1400_0000, 0];
-    let o = ops(&translate(&lz, Some(point)).spirv);
-    assert!(o.contains(&(Op::ImageSampleExplicitLod as u32)));
-    assert!(!o.contains(&(Op::ImageQuerySizeLod as u32)), "skip-own bypasses snapping");
-    assert!(!o.contains(&(Op::ImageQueryLevels as u32)));
+    // GLSL.std.450 Floor = 8.
+    let floors = |t: &crate::driver::Translation| {
+        parse(&t.spirv).unwrap().iter().filter(|i| i.op == Op::ExtInst as u32 && i.operands.get(3) == Some(&8)).count()
+    };
+    let rounds = translate(&lz, Some(point));
+    assert!(ops(&rounds.spirv).contains(&(Op::ImageQuerySizeLod as u32)), "the step is a fraction of the texel");
+    assert_eq!(floors(&rounds), 0, "the sampler takes the floor");
+    let truncates = translate(&lz, Some([0x92 | 1 << 27, 0x00c0_0000, 0x1400_0000, 0]));
+    assert!(!ops(&truncates.spirv).contains(&(Op::ImageQuerySizeLod as u32)), "TRUNC_COORD: the bare coordinate");
+    let runtime = translate(&lz, None);
+    assert!(!ops(&runtime.spirv).contains(&(Op::ImageQuerySizeLod as u32)), "an S# from memory is not known to be point");
+    // SAFETY: as above.
+    unsafe { std::env::set_var("VICTORY_POINT_SNAP_SKIP_OWN", "0") };
+    assert!(floors(&translate(&lz, Some(point))) > 0, "=0: the full snap");
 }
 
 #[test]
@@ -241,7 +280,6 @@ fn image_query_cse_skips_levels_for_lz_and_cse_repeats() {
     // SAFETY: this test owns its process (nextest).
     unsafe {
         std::env::set_var("VICTORY_SAMPLER_STATE", "0");
-        std::env::remove_var("VICTORY_POINT_SNAP_SKIP_OWN");
         std::env::set_var("VICTORY_IMAGE_QUERY_CSE", "1");
     }
     let mut body = mimg_dim(1, 0x27, 10, 0, 0xF, false, false).to_vec();
@@ -262,7 +300,6 @@ fn point_snap_explicit_lod_clamps_before_convert_f_to_s() {
     // SAFETY: this test owns its process (nextest).
     unsafe {
         std::env::set_var("VICTORY_SAMPLER_STATE", "0");
-        std::env::remove_var("VICTORY_POINT_SNAP_SKIP_OWN");
         std::env::remove_var("VICTORY_POINT_SNAP");
     }
     let sample_l = mimg_dim(1, 0x24, 10, 0, 0xF, false, false);

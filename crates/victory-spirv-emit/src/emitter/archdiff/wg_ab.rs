@@ -285,8 +285,19 @@ impl Hooks for AbHooks {
     // By coordinate, not by invocation and call count: a side that samples in lanes whose result
     // it then discards (a guarded `Select`) must not shift the texels of the lanes that keep it.
     fn texel_at(&mut self, op: u32, channel: u32, coord: &[u32]) -> Option<f32> {
-        let h = coord.iter().fold(mix(self.seed ^ u64::from(op) << 3 ^ u64::from(channel)), |h, w| mix(h ^ u64::from(*w)));
+        let nearest = super::knobs::nearest_image().filter(|_| (87..=94).contains(&op));
+        let texel_of = |(k, w): (usize, &u32)| match nearest {
+            // The texel a nearest sampler reads (`floor(u * size)`, repeated), of the first two coordinates.
+            Some(size) if k < 2 => (f64::from(f32::from_bits(*w)) * f64::from(size)).floor().rem_euclid(f64::from(size)) as u64,
+            _ => u64::from(*w),
+        };
+        let words = coord.iter().enumerate().map(texel_of);
+        let h = words.fold(mix(self.seed ^ u64::from(op) << 3 ^ u64::from(channel)), |h, w| mix(h ^ w));
         Some((h % 1000) as f32 / 1000.0)
+    }
+    fn image_query(&mut self, op: u32) -> Option<[u32; 3]> {
+        let size = super::knobs::nearest_image()?;
+        Some(if op == 106 { [1; 3] } else { [size, size, 1] })
     }
     fn image_write(&mut self, coord: [u32; 2], texel: [u32; 4]) {
         self.writes.entry(coord).or_default().push(texel);

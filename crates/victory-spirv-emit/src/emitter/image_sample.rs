@@ -25,13 +25,12 @@ use victory_spirv::enums::StorageClass;
 
 use super::body::unsupported;
 use super::trans::Glsl;
-use super::image_ext::DIM_2D;
 use super::{Emitter, ImageDim, ImageOp};
 use crate::Error;
 
 /// `(coords, grads)` per GFX10 `dim & 7`:
 /// 1D, 2D, 3D, CUBE, 1D_ARRAY, 2D_ARRAY, 2D_MSAA, 2D_MSAA_ARRAY.
-const DIM_LAYOUT: [(usize, usize); 8] = [
+pub(super) const DIM_LAYOUT: [(usize, usize); 8] = [
     (1, 1),
     (2, 2),
     (3, 3),
@@ -55,8 +54,8 @@ pub(super) struct SampleMods {
     pub(super) derivs: bool,
     grad16: bool,
     pub(super) lod: bool,
-    lod_zero: bool,
-    clamp: bool,
+    pub(super) lod_zero: bool,
+    pub(super) clamp: bool,
     pub(super) gather: bool,
 }
 
@@ -102,6 +101,9 @@ impl<'a> Emitter<'a> {
             // `VICTORY_DESC_HEAP`: the descriptor is the heap's, of the instruction's own
             // dimension; no tag to read, no alias to pick.
             return self.image_sample_as(b, inst, ImageDim::for_op(dim, ImageOp::Sample), None);
+        }
+        if self.dref_shared(b, inst, ImageDim::for_op(dim, ImageOp::Sample))? {
+            return Ok(());
         }
         self.with_sample_alias(b, inst, rsrc, ImageDim::for_op(dim, ImageOp::Sample), |s, b, d, slot| {
             s.image_sample_as(b, inst, d, slot)
@@ -228,20 +230,7 @@ impl<'a> Emitter<'a> {
 
         // 5. Coordinates matching `img_dim`: `u` (1D), `(u, v)` (2D), `(u, v, w)` (3D).
         let coord_base = cursor;
-        let coordinate = self.image_addr_for_dim(b, inst, addr, coord_base, coords, img_dim, *a16);
-        let coordinate = if img_dim == ImageDim::TwoDArray && (*dim & 7) == super::image_ext::DIM_CUBE
-        {
-            let faced = self.cube_face_coords(b, coordinate);
-            self.cube_layer(b, faced)
-        } else if img_dim == ImageDim::TwoDArray && (*dim & 7) == DIM_2D {
-            // A 2D instruction on a 2D-array view (`with_sample_alias`): its first layer.
-            let x = b.composite_extract(self.types.f32_, coordinate, 0);
-            let y = b.composite_extract(self.types.f32_, coordinate, 1);
-            let layer = b.constant_f32(0.0);
-            b.composite_construct(self.types.f32_3, &[x, y, layer])
-        } else {
-            coordinate
-        };
+        let coordinate = self.sample_coordinate(b, inst, addr, coord_base, img_dim, *dim, *a16);
 
         // 6. Trailing `_l` (explicit LOD) or `_lz` (LOD 0.0).
         // `_cl` occupies the same trailing component as `_l`, including a16 packing.
@@ -315,7 +304,6 @@ impl<'a> Emitter<'a> {
             && !mods.lod
             && !mods.offset
             && super::pcf::on()
-            && !super::pcf::hw_pcf_on()
             && super::gather::fits(img_dim)
         {
             guard.pcf = self.sampler_is_point(b, inst, sampler);

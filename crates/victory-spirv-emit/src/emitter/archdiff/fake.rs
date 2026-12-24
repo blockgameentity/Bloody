@@ -236,7 +236,7 @@ impl Mem {
                     // `ARCHDIFF_STAMP_LEN0=1`: the old length 0.
                     (Side::Native, _) => 0x1002_4fac,
                     (Side::Stamped, _) if std::env::var_os("ARCHDIFF_STAMP_LEN0").is_some() => 0,
-                    (Side::Stamped, _) => u32::MAX,
+                    (Side::Stamped, _) => super::knobs::stamp_len(),
                 };
             }
         }

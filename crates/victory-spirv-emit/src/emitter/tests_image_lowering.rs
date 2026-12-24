@@ -96,6 +96,7 @@ const SAMPLE_C_LZ: u8 = 0x2f;
 
 #[test]
 fn a_shadow_sample_without_a_comparison_sampler_compares_a_gathered_footprint() {
+    super::switch::off_in_this_test("VICTORY_SAMPLER_STATE");
     for stage in [HwStage::Ps, HwStage::Cs] {
         let body = mimg_dim(DIM_2D, SAMPLE_C_LZ, 10, 0, 0x1, false, false);
         let (module, _) = translate_stage(stage, &body);
@@ -133,6 +134,7 @@ fn victory_cube_face_coord_0_keeps_the_coordinates() {
 /// blend tail runs once on the merged texels (`pcf_share`).
 #[test]
 fn a_two_armed_shadow_sample_shares_its_compare_and_blend_tail() {
+    super::switch::off_in_this_test("VICTORY_SAMPLER_STATE");
     // SAFETY: one test per process; read once by `image_ext::array_as_2d`.
     unsafe { std::env::set_var("VICTORY_ARRAY_AS_2D", "1") };
     for (stage, d16) in [(HwStage::Ps, false), (HwStage::Cs, false), (HwStage::Cs, true)] {

@@ -121,7 +121,8 @@ pub(crate) fn prepare<'m>(module: &'m [u8], hooks: &mut dyn Hooks) -> Prep<'m> {
             42 => {
                 vals.insert(o[1], Val::Bool(false));
             }
-            43 => {
+            // A specialization constant (a literal S#'s sampler index): its default.
+            43 | 50 => {
                 let v = match &types[&o[0]] {
                     Ty::Int(64) => Val::Long(u64::from(o[2]) | u64::from(*o.get(3).unwrap_or(&0)) << 32),
                     Ty::Half => Val::Half(o[2] as u16),

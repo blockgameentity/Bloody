@@ -60,7 +60,16 @@ impl<'a> Emitter<'a> {
         } else {
             self.bound_base(b, view.addr, first)
         };
-        let masks: Vec<_> = (1..n).map(|k| (k, self.dword_ok(b, &mut bound, k))).collect();
+        // A dword of a granule the view cannot end inside is in range when the granule's first dword is.
+        let leaders = self.smem_leaders(inst, table_addr, offset_const, n);
+        let mut own = vec![None; usize::from(n)];
+        let mut masks = Vec::new();
+        for (k, &leader) in (0..n).zip(&leaders).filter(|(_, l)| **l != 0) {
+            if leader == k {
+                own[usize::from(k)] = self.dword_ok(b, &mut bound, k);
+            }
+            masks.push((k, own[usize::from(leader)]));
+        }
         self.guarded_load_u64(b, base, offset, n, |k| Reg::S(code.wrapping_add(k)))?;
         self.mask_loaded(b, &masks, |k| Reg::S(code.wrapping_add(k)));
         Ok(())

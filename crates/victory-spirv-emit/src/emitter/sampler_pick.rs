@@ -289,9 +289,9 @@ impl Emitter<'_> {
 /// sampler's index and the S#'s compare function (word 0, bits 12-14).
 #[derive(Clone, Copy)]
 pub(crate) struct DrefGuard {
-    depth: Id,
-    plain: Id,
-    func: Id,
+    pub(super) depth: Id,
+    pub(super) plain: Id,
+    pub(super) func: Id,
     /// The S#'s point flag when a non-depth image is to be compared per texel and filtered
     /// afterwards (`pcf`); `None` compares the one filtered texel (`_l`, gradients, offsets).
     pub(super) pcf: Option<Id>,

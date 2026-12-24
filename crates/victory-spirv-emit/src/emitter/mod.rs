@@ -45,6 +45,7 @@ mod frag_probe;
 mod buffer_access;
 mod gather;
 mod gather_level;
+mod dref_share;
 mod pcf;
 mod pcf_share;
 mod point_snap;
@@ -226,6 +227,7 @@ mod untagged;
 #[cfg(test)]
 mod tests_untagged;
 mod smem_bounds;
+mod smem_rows;
 mod lds;
 mod lds_access;
 mod lds_size;
@@ -775,6 +777,10 @@ pub(crate) struct Emitter<'a> {
     /// Id ranges `[lo, hi)` allocated by each SMEM load's guarded read (`gvn` numbers the
     /// calls in them under `VICTORY_GVN_SMEM=1`).
     pub(crate) smem_ids: Vec<(u32, u32)>,
+    /// How many base-level comparison samples the program holds, once one asked (`dref_share`).
+    dref_sites: Option<usize>,
+    /// Scalar values known modulo a power of two, once a load asked (`smem_rows`).
+    pub(crate) row_phases: Option<smem_rows::Phases>,
     /// Dedicated function-scope spill variables for `(vgpr, lane)` when a
     /// shader spills uniform SGPRs into VGPR lanes via `v_writelane_b32` and
     /// restores them via `v_readlane_b32` ([`spill_lanes`]: lanes `>= host_lanes`
@@ -993,6 +999,8 @@ impl<'a> Emitter<'a> {
             ssa_cache: registers::SsaCache::new(),
             facts: finite::Facts::analyze(ir),
             smem_ids: Vec::new(),
+            dref_sites: None,
+            row_phases: None,
             hi_lane_keys: spill_lanes::collect(ir, host_lanes),
             hi_lane_spills: HashMap::default(),
             lane_xchg,

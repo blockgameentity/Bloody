@@ -72,7 +72,12 @@ fn exact_ab() {
             match &v {
                 super::wg::WgVerdict::Match { .. } => matched += 1,
                 super::wg::WgVerdict::Skip(_) => skipped += 1,
-                super::wg::WgVerdict::Mismatch(_) => bad.push(format!("{} seed {seed}", e.hash)),
+                super::wg::WgVerdict::Mismatch(_) => {
+                    bad.push(format!("{} seed {seed}", e.hash));
+                    // Under `ARCHDIFF_STAMP_LEN` only a stride the length is a multiple of must match (`smem_rows`).
+                    let strides: std::collections::BTreeSet<_> = e.program.used.iter().map(|u| (format!("{:?}", u.kind), u.stride)).collect();
+                    println!("  views read: {strides:?}");
+                }
             }
             println!("  ab seed {seed}: {}", format!("{v:?}").chars().take(1500).collect::<String>());
             if std::env::var_os("ARCHDIFF_NATIVE").is_some() {

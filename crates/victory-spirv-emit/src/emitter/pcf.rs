@@ -1,15 +1,16 @@
 //! `image_sample_c*` without a comparison sampler: percentage-closer filtering made in the shader.
 //!
-//! Set 1's `VkSampler`s are not comparison samplers unless `VICTORY_SAMPLER_STATE=1` (off: the host
-//! side is unproven), so without it the `z_compare` dword was skipped and a shadow lookup
+//! Set 1's `VkSampler`s are not comparison samplers without `VICTORY_SAMPLER_STATE`, so there the
+//! `z_compare` dword was skipped and a shadow lookup
 //! (`image_sample_c_lz`: 15,155 instructions in 3,685 programs) returned the raw depth where the
 //! console returns the filtered comparison. Here the four texels of the footprint are gathered,
 //! each compared with the reference by the S#'s function (word 0, bits 12-14), and the results
 //! blended by the bilinear weights `fract(coord * size - 0.5)`, which is what a linear
 //! comparison fetch does; a point-filtered S# (word 2, bits 20-21 not 1 or 3) takes the nearest
 //! texel's result (weights rounded to 0 or 1). Level 0 (`_lz`; the title has no other `_c` form).
-//! `VICTORY_SAMPLE_C_PCF=0` keeps the raw depth (translation-keyed); with `VICTORY_SAMPLER_STATE=1`
-//! the comparison sampler does it and this stays off.
+//! `VICTORY_SAMPLE_C_PCF=0` keeps the raw depth (translation-keyed). Under `VICTORY_SAMPLER_STATE`
+//! (the default) the comparison sampler does it for depth images, the only ones it may read, and this
+//! filter stands for every other image (`sampler_pick::dref_guarded`, `dref_share`).
 
 use victory_shader::gfx10::Operand;
 use victory_shader::ir::Inst;
@@ -23,13 +24,6 @@ use super::{Emitter, ImageDim};
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_SAMPLE_C_PCF").map_or(true, |v| v.trim() != "0"))
-}
-
-/// `VICTORY_HW_PCF=1`: under `VICTORY_SAMPLER_STATE=1`, depth-flagged `image_sample_c*` uses
-/// hardware `OpImageSampleDrefExplicitLod` and the non-depth fallback uses a plain sample plus a
-/// single compare instead of the 55-instruction software gather PCF arm. Translation-keyed.
-pub(crate) fn hw_pcf_on() -> bool {
-    std::env::var_os("VICTORY_HW_PCF").is_some_and(|v| v == "1")
 }
 
 impl Emitter<'_> {

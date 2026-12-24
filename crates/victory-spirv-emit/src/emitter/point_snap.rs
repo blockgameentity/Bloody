@@ -30,10 +30,21 @@ fn on() -> bool {
     std::env::var("VICTORY_POINT_SNAP").map_or(true, |v| v.trim() != "0")
 }
 
-/// `VICTORY_POINT_SNAP_SKIP_OWN=1`: skip point snapping when `VICTORY_SAMPLER_STATE=1` binds a
-/// real `NEAREST` Vulkan sampler with the S#'s own address mode. Translation-keyed.
+/// `VICTORY_POINT_SNAP_SKIP_OWN` (default on, `=0` = the full snap; translation-keyed): under
+/// `VICTORY_SAMPLER_STATE` the host sampler is the S#'s own `NEAREST` one with its own address modes, so
+/// the texel's centre need not be computed. What is left is the console's rounding:
+///
+/// - An RTX 4090 takes exactly `floor(u * size)` for a nearest sample (measured 2026-12-24, widths 7 to
+///   16384, 63 texel boundaries each: the step is within 2/4096 of a texel of the boundary, where a round to
+///   1/256 would put it at -8/4096).
+/// - `TRUNC_COORD` S#s truncate on the console too: the coordinate goes to the sampler as it is.
+/// - Any other point S# rounds to 1/256 first, so a coordinate up to 1/512 of a texel below a boundary
+///   (`k / size` computed a few ulps low) belongs to the next texel. Leaving that out reads the texel before it,
+///   so `1 / 512` texel is added (`floor(u * size + 1/512)`, the snap's own rule): one add per axis.
+///
+/// A sampler that is not a literal, or not point-filtered in all of mag, min and mip, never snaps at all.
 pub(crate) fn skip_own_on() -> bool {
-    std::env::var_os("VICTORY_POINT_SNAP_SKIP_OWN").is_some_and(|v| v == "1")
+    super::switch::default_on("VICTORY_POINT_SNAP_SKIP_OWN")
 }
 
 /// What one point sample needs.
@@ -47,6 +58,8 @@ pub(crate) struct Snap {
     max_level: i32,
     /// `image_sample_lz`: the explicit LOD is constant 0.0.
     pub(super) lod_zero: bool,
+    /// The host sampler is this S#'s own: only the rounding is made here ([`skip_own_on`]).
+    own: bool,
 }
 
 /// The snap an S# asks for: `None` unless it point-samples one texel of one level.
@@ -70,7 +83,7 @@ fn of_sharp(w: [u32; 4], own_sampler: bool) -> Option<Snap> {
         }
     }
     let max_level = if s.mip == 0 { 0 } else { s.max_lod.round() as i32 };
-    Some(Snap { wrap, truncate: w[0] >> 27 & 1 != 0, max_level, lod_zero: false })
+    Some(Snap { wrap, truncate: w[0] >> 27 & 1 != 0, max_level, lod_zero: false, own: false })
 }
 
 impl Emitter<'_> {
@@ -80,9 +93,6 @@ impl Emitter<'_> {
             return None;
         }
         let own_sampler = super::sampler_pick::sampler_state_on();
-        if own_sampler && skip_own_on() {
-            return None;
-        }
         let Some(Operand::Scalar { code, .. }) = sampler else {
             return None;
         };
@@ -90,7 +100,11 @@ impl Emitter<'_> {
             return None;
         }
         let words = self.literal_sharp_words(inst, code)?;
-        let snap = of_sharp(words, own_sampler)?;
+        let mut snap = of_sharp(words, own_sampler)?;
+        snap.own = own_sampler && skip_own_on();
+        if snap.own && snap.truncate {
+            return None;
+        }
         // A hardware offset is added to the texel before the address mode: a wrap made here
         // would come too early.
         (!offset || snap.wrap == [false; 2]).then_some(snap)
@@ -141,6 +155,15 @@ impl Emitter<'_> {
             let extent = b.composite_extract(i32_, size, k);
             let n = b.convert_s_to_f(f32_, extent);
             let at = b.composite_extract(f32_, coordinate, k);
+            if snap.own {
+                // 1/512 of a texel, in coordinates; the sampler takes the floor and its address mode.
+                let one = b.constant_f32(1.0);
+                let nudge = b.constant_f32(1.0 / 512.0);
+                let rcp = b.fdiv(f32_, one, n);
+                let step = b.fmul(f32_, rcp, nudge);
+                moved.push(b.fadd(f32_, at, step));
+                continue;
+            }
             let mut texels = b.fmul(f32_, at, n);
             if !snap.truncate {
                 let nudge = b.constant_f32(1.0 / 512.0);
@@ -211,7 +234,7 @@ mod tests {
     fn the_snapped_coordinate_reads_the_consoles_texel() {
         for size in [1u32, 2, 3, 165, 330, 1024, 2560, 5808, 16384] {
             for truncate in [false, true] {
-                let snap = Snap { wrap: [true, false], truncate, max_level: 0, lod_zero: false };
+                let snap = Snap { wrap: [true, false], truncate, max_level: 0, lod_zero: false, own: false };
                 let step = (size / 97).max(1);
                 let mut seed = 0x2545_f491u32;
                 for n in (0..size * 2).step_by(step as usize) {
@@ -239,10 +262,34 @@ mod tests {
         }
     }
 
+    /// Under the S#'s own sampler, which takes `floor(u * size)` (measured on the RTX 4090), the added 1/512 of a
+    /// texel gives the console's texel; the bare coordinate does not just below a boundary.
+    #[test]
+    fn the_nudged_coordinate_reads_the_consoles_texel_through_a_flooring_sampler() {
+        let sampler = |u: f32, size: u32| (f64::from(u) * f64::from(size)).floor() as i64;
+        let mut bare_wrong = 0;
+        for size in [1u32, 2, 3, 165, 330, 1080, 1920, 2560, 3840, 5808] {
+            for n in (0..size * 2).step_by((size / 97).max(1) as usize) {
+                for off in [0.0f32, 0.3, 0.999, -0.0015, -0.0025, -0.01] {
+                    let u = (n as f32 + off) / size as f32 - 0.5;
+                    let exact = f64::from(u) * f64::from(size) + 1.0 / 512.0;
+                    if (exact - exact.round()).abs() < 1e-3 {
+                        continue;
+                    }
+                    let want = console_texel(u, size, false);
+                    let step = (1.0 / size as f32) * (1.0 / 512.0);
+                    assert_eq!(sampler(u + step, size), want, "size {size} u {u}");
+                    bare_wrong += u32::from(sampler(u, size) != want);
+                }
+            }
+        }
+        assert!(bare_wrong > 100, "a bare nearest sample is off by one texel below the boundaries: {bare_wrong}");
+    }
+
     /// Past the integer range the conversion saturates and the float does not: the same edge texel once clamped.
     #[test]
     fn a_far_coordinate_clamps_to_the_same_edge_either_way() {
-        let snap = Snap { wrap: [false; 2], truncate: false, max_level: 0, lod_zero: false };
+        let snap = Snap { wrap: [false; 2], truncate: false, max_level: 0, lod_zero: false, own: false };
         for u in [1e12f32, -1e12, f32::INFINITY, f32::NEG_INFINITY, 1.0, -0.25, 3.0e6] {
             let [old, new] = [false, true].map(|cheap| snapped(u, 2560, snap, 0, cheap).clamp(0.0, 1.0));
             assert!((old - new).abs() < 1e-6, "{u}: {old} {new}");
@@ -254,7 +301,7 @@ mod tests {
     #[test]
     fn only_a_one_texel_sharp_snaps() {
         let pyramid = [0x92, 0x00c0_0000, 0x1400_0000, 0];
-        assert_eq!(of_sharp(pyramid, false), Some(Snap { wrap: [false; 2], truncate: false, max_level: 12, lod_zero: false }));
+        assert_eq!(of_sharp(pyramid, false), Some(Snap { wrap: [false; 2], truncate: false, max_level: 12, lod_zero: false, own: false }));
         assert_eq!(of_sharp([0, 0x00c0_0000, 0x1400_0000, 0], false).map(|s| s.wrap), Some([true; 2]));
         assert_eq!(of_sharp([0x92, 0x00c0_0000, 0x1450_0000, 0], false), None, "bilinear");
         assert_eq!(of_sharp([0x1b6, 0x00c0_0000, 0x1400_0000, 0], false), None, "border needs its own sampler");

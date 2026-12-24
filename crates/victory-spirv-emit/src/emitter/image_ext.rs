@@ -141,6 +141,37 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    /// The coordinate of an `image_sample*` for the alias `img_dim`, from the address dwords at `base`.
+    /// `dim`: the instruction's own dimension.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sample_coordinate(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        addr: &[Operand],
+        base: usize,
+        img_dim: ImageDim,
+        dim: u8,
+        a16: bool,
+    ) -> Id {
+        let (coords, _) = super::image_sample::DIM_LAYOUT[usize::from(dim & 7)];
+        let coordinate = self.image_addr_for_dim(b, inst, addr, base, coords, img_dim, a16);
+        if img_dim != ImageDim::TwoDArray {
+            coordinate
+        } else if dim & 7 == DIM_CUBE {
+            let faced = self.cube_face_coords(b, coordinate);
+            self.cube_layer(b, faced)
+        } else if dim & 7 == DIM_2D {
+            // A 2D instruction on a 2D-array view (`with_sample_alias`): its first layer.
+            let x = b.composite_extract(self.types.f32_, coordinate, 0);
+            let y = b.composite_extract(self.types.f32_, coordinate, 1);
+            let layer = b.constant_f32(0.0);
+            b.composite_construct(self.types.f32_3, &[x, y, layer])
+        } else {
+            coordinate
+        }
+    }
+
     /// The layer of a cube sample from its hardware coordinate: `face + 8 *
     /// slice` as a float (the layer stride of a cube array is eight faces
     /// there, six in a Vulkan image), so `layer = z - 2 * floor(z / 8)`. A

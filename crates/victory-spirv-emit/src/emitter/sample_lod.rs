@@ -17,13 +17,20 @@ pub(super) fn supported() -> bool {
     features() & support::MIN_LOD != 0
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(in crate::emitter) struct SampleLod {
     pub(super) grad: Option<(Id, Id)>,
     pub(super) explicit_lod: Option<Id>,
     pub(super) bias: Option<Id>,
     pub(super) offset: Option<Id>,
     pub(super) min_lod: Option<Id>,
+}
+
+impl SampleLod {
+    /// The one level `level`, nothing else.
+    pub(in crate::emitter) fn at(level: Id) -> Self {
+        SampleLod { explicit_lod: Some(level), ..SampleLod::default() }
+    }
 }
 
 impl Emitter<'_> {
