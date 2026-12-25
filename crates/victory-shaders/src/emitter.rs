@@ -226,6 +226,8 @@ const KEYED: &[&str] = &[
     "VICTORY_UAV_TEX_BUFFER",
     // `1`: typed loads and stores dispatch once on the format kind, arms joined by `OpPhi` (`emitter/typed_format_branch.rs`).
     "VICTORY_TYPED_BRANCH",
+    // `1`: `R11G11B10_FLOAT` typed-store subnormals round to nearest even (`emitter/typed_format_conv.rs`).
+    "VICTORY_UF_SUBNORM_RTNE",
     // `0`: a typed access keeps its converting body at the site instead of one helper call (`emitter/typed_format_outline.rs`).
     "VICTORY_TYPED_OUTLINE",
     "VICTORY_TYPED_ALIGN_CALLEE",
