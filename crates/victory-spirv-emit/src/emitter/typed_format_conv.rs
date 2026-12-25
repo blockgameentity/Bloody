@@ -10,11 +10,31 @@
 //! (ties away from zero), UINT/SINT clamp to the field, f16 rounds to nearest even, the 11/10-bit
 //! floats clamp negatives to 0 and round to nearest even.
 
+use std::cell::Cell;
+
 use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
 
 use super::Emitter;
 use super::trans::Glsl;
+
+thread_local! {
+    static FORCE_UF_SUBNORM_RTNE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Tests turn `VICTORY_UF_SUBNORM_RTNE` without touching the process environment.
+#[cfg(test)]
+pub(crate) fn force_uf_subnorm_rtne(on: Option<bool>) {
+    FORCE_UF_SUBNORM_RTNE.with(|f| f.set(on));
+}
+
+/// Whether `R11G11B10_FLOAT` subnormals use IEEE round-to-nearest-even (`VICTORY_UF_SUBNORM_RTNE=1`).
+/// Off by default (keyed translator switch; requires a warm when enabled).
+pub(crate) fn uf_subnorm_rtne() -> bool {
+    FORCE_UF_SUBNORM_RTNE
+        .with(Cell::get)
+        .unwrap_or_else(|| std::env::var_os("VICTORY_UF_SUBNORM_RTNE").is_some_and(|v| v == "1"))
+}
 
 /// Kinds of the format code (bits 4..=6).
 pub(crate) const UNORM: u32 = 1;
@@ -445,8 +465,12 @@ impl Emitter<'_> {
         let sc_e = b.shift_left(u32_, sc_e, c23);
         let scale = b.bitcast(f32_, sc_e);
         let sc = b.fmul(f32_, af, scale);
-        let half_f = b.constant_f32(0.5);
-        let sc = b.fadd(f32_, sc, half_f);
+        let sc = if uf_subnorm_rtne() {
+            self.glsl(b, f32_, Glsl::RoundEven, &[sc])
+        } else {
+            let half_f = b.constant_f32(0.5);
+            b.fadd(f32_, sc, half_f)
+        };
         let dn = b.convert_f_to_u(u32_, sc);
         let v = b.select(u32_, is_norm, normal, dn);
         let limit = thirty_one;

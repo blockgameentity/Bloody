@@ -126,8 +126,12 @@ impl Emitter<'_> {
         let af = b.bitcast(f32_, abs);
         let scale = b.constant_f32(f32::from_bits((141 + mbits) << 23));
         let sc = b.fmul(f32_, af, scale);
-        let half_f = b.constant_f32(0.5);
-        let sc = b.fadd(f32_, sc, half_f);
+        let sc = if super::typed_format_conv::uf_subnorm_rtne() {
+            self.glsl(b, f32_, super::trans::Glsl::RoundEven, &[sc])
+        } else {
+            let half_f = b.constant_f32(0.5);
+            b.fadd(f32_, sc, half_f)
+        };
         let dn = b.convert_f_to_u(u32_, sc);
         let v = b.select(u32_, is_norm, normal, dn);
         let over = b.ugt(bool_, v, thirty_one);

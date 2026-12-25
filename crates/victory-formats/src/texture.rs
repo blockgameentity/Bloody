@@ -672,6 +672,17 @@ impl Layout {
             [1 << w, 1 << (elements_log2 - w), 1]
         };
         let slices = d.depth.next_multiple_of(block[2]);
+        let addressable = !d.swizzle.xor() && d.samples == 1;
+        let pattern = if addressable {
+            let kind = if thick {
+                2
+            } else {
+                usize::from(d.swizzle.display())
+            };
+            shared_pattern(kind, element_log2, block_log2)
+        } else {
+            &EMPTY_PATTERN
+        };
         let three_d = d.dimension == Dimension::Tex3d;
         // Mip depths placed by a thick layout (thin ones store depth as
         // slices).
@@ -786,6 +797,18 @@ impl Layout {
                         x >>= 1;
                     }
                 }
+                let (tx, ty) = (x * micro[0], y * micro[1]);
+                let tail_offset = if thick {
+                    if addressable {
+                        pattern[0][tx as usize] | pattern[1][ty as usize]
+                    } else {
+                        (0..6)
+                            .map(|b| (((y >> b) & 1) << (8 + 3 * b)) | (((x >> b) & 1) << (9 + 3 * b)))
+                            .sum()
+                    }
+                } else {
+                    offset
+                };
                 mips.push(Mip {
                     width: width(i),
                     height: height(i),
@@ -799,9 +822,9 @@ impl Layout {
                     },
                     offset: 0,
                     tail: Some(Tail {
-                        offset,
-                        x: x * micro[0],
-                        y: y * micro[1],
+                        offset: tail_offset,
+                        x: tx,
+                        y: ty,
                     }),
                 });
                 pitch = (pitch >> 1).max(micro[0]);
@@ -812,17 +835,6 @@ impl Layout {
         let slab = if thick { u64::from(block[2]) } else { 1 };
         let slice_size = slice_size * slab;
         let slices = slices / block[2];
-        let addressable = !d.swizzle.xor() && d.samples == 1;
-        let pattern = if addressable {
-            let kind = if thick {
-                2
-            } else {
-                usize::from(d.swizzle.display())
-            };
-            shared_pattern(kind, element_log2, block_log2)
-        } else {
-            &EMPTY_PATTERN
-        };
         Layout {
             desc: d,
             block,
@@ -2189,6 +2201,28 @@ mod tests {
         ] {
             let at = l.offset(mip, x, y, z);
             assert_eq!(at, Ok(address), "mip {mip} ({x},{y},{z})");
+        }
+    }
+
+    #[test]
+    fn thick_3d_tail_offset_matches_layout_offset() {
+        for swizzle in [Swizzle::SW_4KB_S, Swizzle::SW_64KB_S] {
+            for bpe in [1u32, 2, 4, 8, 16] {
+                let l = Layout::new(&Desc {
+                    dimension: Dimension::Tex3d,
+                    depth: 32,
+                    ..desc(32, 32, 6, bpe, swizzle)
+                })
+                .unwrap();
+                for mip in l.first_tail_mip..l.mips.len() as u32 {
+                    let tail = l.mips[mip as usize].tail.expect("tail mip");
+                    assert_eq!(
+                        l.offset(mip, 0, 0, 0),
+                        Ok(u64::from(tail.offset)),
+                        "swizzle={swizzle:?} bpe={bpe} mip={mip}"
+                    );
+                }
+            }
         }
     }
 

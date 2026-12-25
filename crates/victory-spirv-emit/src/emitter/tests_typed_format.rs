@@ -16,6 +16,7 @@ mod pin;
 mod pre_format;
 mod r8_load;
 mod r8_store;
+mod uf_rtne;
 
 const TABLE: u64 = 0x7100_0000;
 const DATA: u64 = 0x7200_0000;
