@@ -43,6 +43,8 @@ pub(super) struct Slot {
     /// A submission already waited [`wait_limit`] for this compile and it
     /// was not done: later submissions do not wait for it again.
     gave_up: AtomicBool,
+    /// A bind of a draw made once outlived its wait (`super::super::bind_wait`).
+    pub(super) bind_waited: AtomicBool,
     /// A fast-linked pipeline's optimised relink (`super::super::linked::relinks`),
     /// bound instead once it is made. The fast one stays in `live`: lists
     /// already recorded name it.

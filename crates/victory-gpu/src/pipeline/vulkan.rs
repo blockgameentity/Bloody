@@ -510,6 +510,8 @@ fn bind_or_queue_plain(
             // HDR scene lighting reaches the presented frame through the
             // composite, so its dropped draws weigh like a present pass.
             super::async_queue::note_blocked(&slot.blocked, post_or_present || lighting_or_sky);
+            // A draw the title makes once: lost now is lost for good. Without target formats it is not the draw's own pipeline.
+            let once = !color.is_empty() && super::bind_wait::drawn_once(shaders.iter().map(|s| s.hash()));
             if first {
                 let (shaders, color, elements) = (shaders.to_vec(), color.to_vec(), draw.elements.clone());
                 // In the warm book: a cache hit another lane may borrow (`lane_borrow`).
@@ -537,7 +539,7 @@ fn bind_or_queue_plain(
                 if parts_ready && !(post_or_present || lighting_or_sky) {
                     // Only a link is left: its own lane, never behind an import (`Lane::Link`).
                     super::async_make::submit_link(job);
-                } else if post_or_present || lighting_or_sky || (non_mesh && critical) || parts_ready {
+                } else if post_or_present || lighting_or_sky || (non_mesh && critical) || parts_ready || once {
                     super::async_make::submit_front(job);
                 } else {
                     // Scored by class and size, and by how many draws the
@@ -561,6 +563,10 @@ fn bind_or_queue_plain(
                 if let Some(cmd) = slot.bind_command() {
                     return Some(cmd);
                 }
+            }
+            if once {
+                let hash = shaders.last().map_or("", |s| s.hash());
+                super::bind_wait::wait(hash, super::bind_wait::limit(), &slot.bind_waited, || slot.is_finished());
             }
             if let Some(cmd) = slot.ready_command() {
                 return cmd;

@@ -20,6 +20,18 @@ const MOST_MS: u64 = 2_000;
 const BUDGET: Duration = Duration::from_secs(4);
 const POLL: Duration = Duration::from_micros(200);
 
+/// Whether a draw with these programs is one the title makes once: `*_BakeDecorations*` paints badges, name plates and tattoos into
+/// a character's textures (w290: five late pipelines of it, 1-14 ms each, one bind each). Such a graphics bind waits as a compute
+/// bind does.
+pub(super) fn drawn_once<'a>(hashes: impl Iterator<Item = &'a str>) -> bool {
+    let mut hashes = hashes;
+    hashes.any(|h| victory_shaders::names::short_ref(h).is_some_and(named_once))
+}
+
+fn named_once(name: &str) -> bool {
+    name.contains("BakeDecorations")
+}
+
 /// The switch.
 pub(crate) fn limit() -> Duration {
     static MS: OnceLock<u64> = OnceLock::new();
@@ -81,7 +93,7 @@ fn wait_in(tally: &Tally, hash: &str, limit: Duration, late: &AtomicBool, ready:
         late.store(true, Release);
     }
     if n <= 8 || n.is_power_of_two() {
-        tracing::info!(hash, made = done, us, n, "a bind waited for its compute pipeline");
+        tracing::info!(hash, made = done, us, n, "a bind waited for its pipeline");
     }
     done
 }
@@ -96,6 +108,12 @@ mod tests {
         assert_eq!(parse(Some("junk")), DEFAULT_MS);
         assert_eq!(parse(Some(" 0 ")), 0);
         assert_eq!(parse(Some("99999")), MOST_MS);
+    }
+
+    #[test]
+    fn only_the_bakes_are_draws_made_once() {
+        assert!(named_once("PS_BakeDecorations_0000") && named_once("MSNC_VS_BakeDecorations"));
+        assert!(!named_once("PS_DecorationBlend_0011") && !named_once("PS_DeferredTextured"));
     }
 
     #[test]
