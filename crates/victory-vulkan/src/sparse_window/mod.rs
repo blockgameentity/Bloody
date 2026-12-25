@@ -252,7 +252,8 @@ fn create(device: &Device) -> Option<Window> {
     } else {
         0
     };
-    let info = vk::BufferCreateInfo::default()
+    let shared = device.compute_sharing_families();
+    let mut info = vk::BufferCreateInfo::default()
         .size(size + pad)
         .flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY)
         .usage(
@@ -265,7 +266,13 @@ fn create(device: &Device) -> Option<Window> {
                 | vk::BufferUsageFlags::TRANSFER_SRC
                 | vk::BufferUsageFlags::TRANSFER_DST
                 | crate::accel::input_usage(device),
-        );
+        )
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    if let Some(families) = &shared {
+        info = info
+            .sharing_mode(vk::SharingMode::CONCURRENT)
+            .queue_family_indices(families);
+    }
     // SAFETY: a valid create info on a live device with sparse features on.
     let buffer = match unsafe { raw.create_buffer(&info, None) } {
         Ok(b) => b,
