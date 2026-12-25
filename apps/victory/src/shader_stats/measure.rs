@@ -48,7 +48,8 @@ fn set(name: &str, value: impl AsRef<std::ffi::OsStr>) {
 pub fn prepare(o: &Options) {
     // The driver's statistics, and no stored binaries (a binary imported from the store was not compiled now).
     set("VICTORY_SHADER_STATS", "1");
-    set("VICTORY_PIPELINE_STORE", "cache");
+    // `scripts/sass` asks for the binaries the driver made, in a private store (`VICTORY_PIPELINE_BINARY_DIR`).
+    set("VICTORY_PIPELINE_STORE", if std::env::var_os("VICTORY_SASS_STORE").is_some() { "binary" } else { "cache" });
     if o.cold {
         set("__GL_SHADER_DISK_CACHE", "0");
     }

@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use victory_shader::guard_dir;
 use victory_shader::ir::Reg;
 use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
 
@@ -241,8 +242,10 @@ impl Hooks for Mem {
         if (TABLE..TABLE + u64::from(COUNT_AT)).contains(&address) {
             assert!(address + u64::from(bytes) <= TABLE + 16 * self.entries);
         }
+        let dir = TABLE + guard_dir::DIR_AT as u64..TABLE + (guard_dir::CELLS_AT + guard_dir::CELLS_BYTES) as u64;
+        let absent = if dir.contains(&address) { 0 } else { 0xAB };
         (0..u64::from(bytes)).fold(0, |v, k| {
-            v | u64::from(self.bytes.get(&(address + k)).copied().unwrap_or(0xAB)) << (8 * k)
+            v | u64::from(self.bytes.get(&(address + k)).copied().unwrap_or(absent)) << (8 * k)
         })
     }
     fn store(&mut self, address: u64, bytes: u32, value: u64) {
@@ -285,6 +288,19 @@ fn memory(table: &Table, count: u32, slot0: u64, header: u64) -> Mem {
         m.set(TABLE + 16 * i as u64 + 8, 8, 1 << 40);
     }
     m.set(TABLE + u64::from(COUNT_AT), 4, u64::from(count));
+    let mut dir = vec![0u32; guard_dir::BUCKETS];
+    guard_dir::write(table.iter().map(|r| r.0), &mut dir);
+    for (i, word) in dir.iter().enumerate().filter(|(_, w)| **w != 0) {
+        m.set(TABLE + guard_dir::DIR_AT as u64 + 4 * i as u64, 4, u64::from(*word));
+    }
+    let mut cells = vec![0u32; guard_dir::BUCKETS * guard_dir::CELL_WORDS];
+    guard_dir::write_cells(table.iter().copied(), &mut cells);
+    for (i, word) in cells.iter().enumerate() {
+        // Empty cells are left out: `load` answers them as zero.
+        if *word != 0 {
+            m.set(TABLE + guard_dir::CELLS_AT as u64 + 4 * i as u64, 4, u64::from(*word));
+        }
+    }
     let mut widest: Vec<(u64, u64)> = table.clone();
     widest.sort_by_key(|(_, span)| std::cmp::Reverse(*span));
     for (k, hot) in [HOT0_AT, HOT1_AT].into_iter().enumerate() {
@@ -357,14 +373,18 @@ fn reach_of(table: &Table, base: u64) -> u64 {
 }
 
 fn check(snapshot: bool, sizes: &[usize], count_of: impl Fn(usize) -> u32) {
+    check_tables(snapshot, &sizes.iter().map(|&n| ranges(n)).collect::<Vec<_>>(), count_of);
+}
+
+fn check_tables(snapshot: bool, tables: &[Table], count_of: impl Fn(usize) -> u32) {
     let (module, regs) = build(snapshot);
     let v4 = regs
         .iter()
         .find(|(r, _)| *r == Reg::V(4))
         .map(|(_, id)| *id)
         .expect("v4 is a register");
-    for &n in sizes {
-        let table = ranges(n);
+    for table in tables {
+        let n = table.len();
         let mut bases = vec![];
         for i in [0, n / 3, n / 2, 2 * n / 3, n.saturating_sub(2), n - 1] {
             let (rb, rs) = table[i];
@@ -378,10 +398,10 @@ fn check(snapshot: bool, sizes: &[usize], count_of: impl Fn(usize) -> u32) {
         }
         for base in bases {
             for header in [HEADER, 0] {
-                let mut mem = memory(&table, count_of(n), base, header);
+                let mut mem = memory(table, count_of(n), base, header);
                 mem.set(base + PROBE_OFFSET, 4, u64::from(SENTINEL));
                 let out = sim::run_hooked(&module, &[], &mut mem);
-                let want = if header != 0 && reach_of(&table, base) >= PROBE_OFFSET + 4 {
+                let want = if header != 0 && reach_of(table, base) >= PROBE_OFFSET + 4 {
                     SENTINEL
                 } else {
                     0
@@ -390,7 +410,7 @@ fn check(snapshot: bool, sizes: &[usize], count_of: impl Fn(usize) -> u32) {
                     out.vars.get(&v4).cloned(),
                     Some(Val::Int(want)),
                     "snapshot={snapshot} n={n} base={base:#x} header={header:#x} reach={}",
-                    reach_of(&table, base)
+                    reach_of(table, base)
                 );
             }
         }
@@ -431,6 +451,76 @@ fn reach_per_access_form_matches_the_ranges() {
 #[test]
 fn reach_snapshot_form_matches_the_ranges() {
     check(true, &[3, 4, 5, 9, 37, 64, 255, 256], |n| n as u32);
+}
+
+/// `low_ranges` on whole 64 KiB pages, as imports are: the cells answer. Every fifth is off the page grid when
+/// `odd`, which marks its bucket.
+fn paged_ranges(n: usize, step: u64, odd: bool) -> Table {
+    (0..n as u64)
+        .map(|i| {
+            let off = u64::from(odd && i % 5 == 2) * 0x1000;
+            ((64 << 20) + i * step + off, (1 + i % 3) << 16)
+        })
+        .collect()
+}
+
+/// `n` ranges from 64 MiB up, `step` apart: inside the directory, one to many in a bucket.
+fn low_ranges(n: usize, step: u64) -> Table {
+    (0..n as u64).map(|i| ((64 << 20) + i * step, if i % 5 == 1 { 0x8000 } else { 0x1000 + i % 7 * 0x200 })).collect()
+}
+
+#[test]
+fn reach_with_the_directory_matches_the_ranges() {
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_GUARD_DIR", "1") };
+    let mut tables: Vec<Table> = [3, 4, 5, 9, 37, 64, 255, 256].map(ranges).to_vec();
+    for step in [0x1_0000, 0x3f_0000, 0x80_0000, 0x1234_5000, 0x4000_0000] {
+        tables.extend([3, 9, 64, 200].map(|n| low_ranges(n, step)));
+    }
+    for step in [0x4_0000, 0x28_0000, 0x80_0000, 0x1235_0000, 0x4000_0000] {
+        tables.extend([3, 9, 64, 200].map(|n| paged_ranges(n, step, false)));
+        tables.push(paged_ranges(64, step, true));
+    }
+    for snapshot in [false, true] {
+        check_tables(snapshot, &tables, |n| n as u32);
+    }
+}
+
+#[test]
+fn the_directory_replaces_the_search_steps() {
+    /// Table reads (entries and directory) of one lookup.
+    struct Counted(Mem, usize);
+    impl Hooks for Counted {
+        fn storage(&mut self, set: u32, binding: u32) -> Option<Vec<u64>> {
+            self.0.storage(set, binding)
+        }
+        fn load(&mut self, address: u64, bytes: u32) -> u64 {
+            let table = TABLE..TABLE + (guard_dir::CELLS_AT + guard_dir::CELLS_BYTES) as u64;
+            let head = TABLE + u64::from(COUNT_AT)..TABLE + guard_dir::DIR_AT as u64;
+            self.1 += usize::from(table.contains(&address) && !head.contains(&address));
+            self.0.load(address, bytes)
+        }
+        fn store(&mut self, address: u64, bytes: u32, value: u64) {
+            self.0.store(address, bytes, value);
+        }
+        fn lane(&self) -> u32 {
+            0
+        }
+    }
+    let reads = |on: bool, table: &Table| {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_GUARD_DIR", if on { "1" } else { "0" }) };
+        let (module, _) = build(true);
+        let mut mem = Counted(memory(table, 600, table[333].0 + 1, HEADER), 0);
+        let _ = sim::run_hooked(&module, &[], &mut mem);
+        mem.1
+    };
+    let paged = paged_ranges(600, 0x280_0000, false);
+    assert_eq!(reads(false, &paged), 10 + 2, "ten steps, then the entry's two words");
+    // The interpreter reads the cell's four words one by one; the module makes one 16-byte load.
+    assert_eq!(reads(true, &paged), 4, "the cell alone");
+    let odd = reads(true, &low_ranges(600, 0x280_0000));
+    assert!((4 + 3..=4 + 4).contains(&odd), "the cell, the window's word, at most one step, the entry: {odd}");
 }
 
 #[test]

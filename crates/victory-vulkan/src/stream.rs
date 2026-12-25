@@ -900,6 +900,9 @@ impl Stream {
         let through_null = crate::indirect_clamp::through_null_enabled();
         let mut desc_state = crate::descriptor::bound::CommandBindState::default();
         let mut nulls = crate::null_census::Census::new();
+        // `VICTORY_REPEAT_PROBE`: what this dispatch costs again, and twice at once.
+        let probing = crate::repeat_probe::enabled() && timing.is_some();
+        let mut probe_pipeline = vk::Pipeline::null();
         let mut bound_buffers = crate::stream_opt::binds::BoundBuffers::new(crate::stream_opt::binds::enabled());
         // `VICTORY_BARRIER_RANGES`: title barriers between dispatches whose buffer ranges do not conflict.
         // Planned first: the elision below then sees the stream without them.
@@ -962,6 +965,9 @@ impl Stream {
                 (timing.as_deref_mut(), command)
             {
                 t.mark(commands.raw(), vk::Handle::as_raw(*pipeline));
+            }
+            if probing && let Command::BindPipeline { pipeline, .. } = command {
+                probe_pipeline = *pipeline;
             }
             nulls.step(command, clamp.starts_batch(command_index));
             if let Command::ClearTarget {
@@ -1213,10 +1219,26 @@ impl Stream {
                     flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
                 }
                 pending.flush(commands);
-                redirected
-                    .as_ref()
-                    .unwrap_or(command)
-                    .record_with_desc_state(commands, &mut desc_state)?;
+                let work = redirected.as_ref().unwrap_or(command);
+                if probing
+                    && matches!(work, Command::Dispatch { .. } | Command::DispatchIndirect { .. })
+                    && let Some(t) = timing.as_deref_mut()
+                    && crate::repeat_probe::wants(probe_pipeline)
+                {
+                    let between = [Barrier::Memory {
+                        src_access: vk::AccessFlags2::MEMORY_WRITE,
+                        dst_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                    }];
+                    for (part, times) in crate::repeat_probe::STEPS {
+                        commands.barrier(&between);
+                        t.mark(commands.raw(), vk::Handle::as_raw(probe_pipeline) | part);
+                        for _ in 0..times {
+                            work.record_with_desc_state(commands, &mut desc_state)?;
+                        }
+                    }
+                } else {
+                    work.record_with_desc_state(commands, &mut desc_state)?;
+                }
                 if matches!(command, Command::CopyDepthFromImage(_)) {
                     desc_state.invalidate_all();
                 }

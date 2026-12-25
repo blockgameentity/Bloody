@@ -108,9 +108,8 @@ impl Publisher {
         // both lengths; the tail is zeroed so a stale entry is never a range.
         unsafe {
             let at = (self.mapped + offset) as *mut u8;
-            for (i, word) in words.iter().take(count).enumerate() {
-                std::ptr::copy_nonoverlapping(word.to_le_bytes().as_ptr(), at.add(i * 4), 4);
-            }
+            const { assert!(cfg!(target_endian = "little")) };
+            std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), at, count * 4);
             std::ptr::write_bytes(at.add(count * 4), 0, SLOT_BYTES - count * 4);
         }
         // The table is complete before the pointer to it can be seen.

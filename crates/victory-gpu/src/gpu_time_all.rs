@@ -54,9 +54,14 @@ fn target() -> Option<&'static PathBuf> {
 
 /// `counters-1-1.json` -> `gpu-time-all-1-1.tsv` in the same directory.
 pub(crate) fn beside_counters(counters: &std::path::Path) -> PathBuf {
+    beside(counters, "gpu-time-all")
+}
+
+/// `counters-1-1.json` -> `<what>-1-1.tsv` in the same directory.
+pub(crate) fn beside(counters: &std::path::Path, what: &str) -> PathBuf {
     let name = counters.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let stem = name.strip_suffix(".json").unwrap_or(name);
-    counters.with_file_name(format!("gpu-time-all{}.tsv", stem.strip_prefix("counters").unwrap_or("")))
+    counters.with_file_name(format!("{what}{}.tsv", stem.strip_prefix("counters").unwrap_or("")))
 }
 
 /// Whether the log and the file list every pipeline.

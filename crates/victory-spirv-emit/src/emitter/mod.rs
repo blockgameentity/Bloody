@@ -273,6 +273,7 @@ mod pixel_inputs;
 mod ptr_check;
 mod sparse_direct;
 pub(crate) mod ptr_regs;
+mod ptr_dir;
 mod ptr_pagedir;
 mod soffset_range;
 mod view_bounds;

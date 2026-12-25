@@ -243,14 +243,19 @@ impl Emitter<'_> {
     /// `VICTORY_REACH_SPLIT` one call of the module's single `ptr_check_reach_search` (the loop is not
     /// copied into every `ptr_check_reach` the driver inlines). `used >= 1`, as `reach_search` needs.
     fn reach_slow(&mut self, b: &mut Builder, current: Id, dwords: Id, addr: Id, end_var: Id, used: Id) {
-        if !self.reach_split() {
+        // One read of the address's bucket first; the search only when the bucket holds too many ranges.
+        let done = super::ptr_dir::enabled().then(|| self.begin_guard_cell(b, dwords, addr, end_var));
+        if self.reach_split() {
+            let u64_ = b.int(64, false);
+            let fn_id = *self.helpers.reach_search.get_or_insert_with(|| b.id());
+            let end = b.call(u64_, fn_id, &[current, addr, used]);
+            b.store(end_var, end);
+        } else {
             self.reach_search(b, dwords, addr, end_var, used);
-            return;
         }
-        let u64_ = b.int(64, false);
-        let fn_id = *self.helpers.reach_search.get_or_insert_with(|| b.id());
-        let end = b.call(u64_, fn_id, &[current, addr, used]);
-        b.store(end_var, end);
+        if let Some(done) = done {
+            self.end_guard_cell(b, done);
+        }
     }
 
     /// `VICTORY_REACH_SPLIT=1` (off, keyed; unset/`0` = the search inline in `ptr_check_reach`): the range
@@ -276,8 +281,8 @@ impl Emitter<'_> {
 
     /// The search for the range that holds `addr`: the last entry with `base <= addr` (the table is sorted by
     /// base and disjoint, so no earlier entry can hold it), then one containment test. Branch-free narrowing,
-    /// one 8-byte load per step and a trip count of `ceil(log2(used))` that depends on `used` alone (the same for
-    /// every lane), and every probe index is `< used`. The first form stopped at the first containing entry and
+    /// one 8-byte load per step, `ceil(log2(n))` steps over the `n` entries of the address's window
+    /// ([`Self::guard_window`]; the whole table with `VICTORY_GUARD_DIR=0`), and every probe index is `< used`. The first form stopped at the first containing entry and
     /// loaded both `base` and `span` of the probe at each step (two loads and a 64-bit add per step, plus an
     /// potentially divergent early-exit test). Both callers guarantee `used >= 1`.
     fn reach_search(&mut self, b: &mut Builder, dwords: Id, addr: Id, end_var: Id, used: Id) {
@@ -285,14 +290,16 @@ impl Emitter<'_> {
         let u32_ = self.types.u32_;
         let u64_ = b.int(64, false);
         let zero64 = b.constant_u64(0);
-        let (zero, one, eight) = (b.constant_u32(0), b.constant_u32(1), b.constant_u32(8));
+        let (one, eight) = (b.constant_u32(1), b.constant_u32(8));
         let shift = b.constant_u32(ENTRY_BYTES.trailing_zeros());
-        // The answer lies in `[idx, idx + len)` (`idx + len <= used` always); entry 0 stands for "none" until the
-        // last test says whether it holds.
+        // The answer lies in `[idx, idx + len)` (`idx + len <= used` always); its first entry stands for "none"
+        // until the last test says whether it holds.
+        let (first, past) = self.guard_window(b, dwords, addr, used);
+        let window = b.isub(u32_, past, first);
         let idx_var = self.new_variable(b, u32_);
         let len_var = self.new_variable(b, u32_);
-        b.store(idx_var, zero);
-        b.store(len_var, used);
+        b.store(idx_var, first);
+        b.store(len_var, window);
         let [header, body, next, done] = [(); 4].map(|()| b.reserve_label().label);
         let (header_block, body_block, next_block, done_block) = (b.at(header), b.at(body), b.at(next), b.at(done));
         b.branch(header_block);

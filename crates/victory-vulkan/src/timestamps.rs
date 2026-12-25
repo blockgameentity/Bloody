@@ -276,6 +276,14 @@ impl TimestampPool {
         };
         Some((interval_iter(&self.labels, raw, self.period_ns), span_ns(raw, self.period_ns)))
     }
+
+    /// Every mark as `(GPU nanoseconds, label)`, from the ticks [`Self::resolve_into`] just read into `ticks`.
+    pub fn marks<'a>(&'a self, ticks: &'a [u64]) -> impl Iterator<Item = (u64, u64)> + 'a {
+        let n = if self.labels.len() < 2 { 0 } else { self.labels.len() };
+        // An `f64` holds today's nanoseconds only to 256 ns: a 1 ns tick stays an integer.
+        let ns = move |t: u64| if self.period_ns == 1.0 { t } else { (t as f64 * f64::from(self.period_ns)) as u64 };
+        ticks.iter().take(n).zip(&self.labels).map(move |(&t, &label)| (ns(t), label))
+    }
 }
 
 impl Drop for TimestampPool {

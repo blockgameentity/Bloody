@@ -228,8 +228,8 @@ fn the_layout_matches_the_emitters() {
     assert_eq!(HOT_ENTRIES, 2, "two hot fast-path entries");
     assert_eq!(
         sanitize::TABLE_BYTES,
-        HOT_AT + HOT_ENTRIES * ENTRY_BYTES,
-        "the buffer the shader reads"
+        victory_shader::guard_dir::CELLS_AT + victory_shader::guard_dir::CELLS_BYTES,
+        "the buffer the shader reads, up to the end of the cells"
     );
     assert_eq!(
         TABLE_WORDS,

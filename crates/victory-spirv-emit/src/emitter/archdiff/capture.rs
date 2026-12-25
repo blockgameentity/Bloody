@@ -82,6 +82,13 @@ impl Captured {
             poke(table + 16 * k as u64 + 8, 8, *span);
         }
         poke(table + u64::from(COUNT_AT), 4, ranges.len().min(max) as u64);
+        let mut dir = vec![0u32; victory_shader::guard_dir::BUCKETS * (1 + victory_shader::guard_dir::CELL_WORDS)];
+        let (windows, cells) = dir.split_at_mut(victory_shader::guard_dir::BUCKETS);
+        victory_shader::guard_dir::write(ranges.iter().take(max).map(|r| r.0), windows);
+        victory_shader::guard_dir::write_cells(ranges.iter().take(max).copied(), cells);
+        for (k, word) in dir.iter().enumerate() {
+            poke(table + (victory_shader::guard_dir::DIR_AT + 4 * k) as u64, 4, u64::from(*word));
+        }
         // The two widest ranges also go in the hot slots as `(base, end)`: with two or
         // fewer entries the guard checks only those.
         let mut wide: Vec<(u64, u64)> = ranges.to_vec();

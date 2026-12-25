@@ -353,6 +353,12 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   the title's own time (20 -> 10.6 ms/frame on the critical path). `docs/status/descriptor-heaps-uncached-2026-12-25.md`.
 - **Compare two runs with `scripts/scene-diff <run A> <run B>`, never by whole-run means** (2026-12-25): ms/frame follows the cutscene (28 to 75 ms in one
   run). By it w254..w264 lie within ~6 % of w261 and no switch tried showed a gain. `docs/status/w259-w264-scene-aligned-2026-12-25.md`.
+- **The pointer guard finds its range with one read (2026-12-25, `VICTORY_GUARD_DIR`, default on, keyed; `=0` = binary search).** The search was half of a
+  small kernel's GPU time (G21 `guard-hit` against `guard-miss`); w272 is 7 % shorter a frame than w270 at the same scene, one load a side. Every table slot
+  now holds a bucket directory (`victory_shader::guard_dir`); a test that lays out a table by hand has none. `docs/status/guard-dir-2026-12-25.md`.
+- **Looking inside a kernel:** `scripts/sass <out> <hash>...` = the driver's machine code, its mix and longest path. `VICTORY_REPEAT_PROBE=<n>
+  VICTORY_GPU_MARKS=1` on a load, then `scripts/repeat-probe <run>` = cold / warm / doubled time of each dispatch (that load is ~14 % slower: no speed claims from it).
+  `scripts/gpu-counters/run` = hardware counters; sampling needs root and has never been run.
 - **Async compute with real work (w266, 2026-12-25): 6.5-10 % slower at the same scene, and it lost the device (Xid 13/109/31). Off; do not rerun
   before the fault and the label-wait cycle are explained.** `docs/status/w259-w264-scene-aligned-2026-12-25.md`.
 - **Async compute** (`VICTORY_ASYNC_COMPUTE=1`, off; CPU-proved only, 2026-12-12): title queue `Signal`/`Wait` go

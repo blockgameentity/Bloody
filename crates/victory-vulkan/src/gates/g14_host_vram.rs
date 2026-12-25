@@ -156,10 +156,15 @@ impl Drop for Buf {
 }
 
 pub(super) fn copy_buf(dev: &Device, src: vk::Buffer, dst: vk::Buffer, size: u64) -> Result<(), String> {
+    copy_buf_to(dev, src, dst, 0, size)
+}
+
+/// [`copy_buf`] to byte `at` of `dst`.
+pub(super) fn copy_buf_to(dev: &Device, src: vk::Buffer, dst: vk::Buffer, at: u64, size: u64) -> Result<(), String> {
     let pool = dev.pool()?;
     let mut cb = pool.buffer()?;
     cb.begin()?;
-    unsafe { dev.device().cmd_copy_buffer(cb.raw(), src, dst, &[vk::BufferCopy::default().size(size)]) };
+    unsafe { dev.device().cmd_copy_buffer(cb.raw(), src, dst, &[vk::BufferCopy::default().dst_offset(at).size(size)]) };
     cb.end()?;
     let fence = unsafe { dev.device().create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| e.to_string())?;
     dev.submit(&cb, &[], &[], fence)?;

@@ -20,7 +20,7 @@
 
 use ash::vk;
 
-use super::g14_host_vram::{Buf, IMPORT_RANGES, Kind, TABLE_BUF_BYTES, VIEW_TAG, copy_buf, time_dispatch};
+use super::g14_host_vram::{Buf, IMPORT_RANGES, Kind, TABLE_BUF_BYTES, VIEW_TAG, copy_buf, copy_buf_to, time_dispatch};
 use super::g14_spv::{DumpView, dump_views, load_real};
 use super::{opted_in, say};
 use crate::device::Device;
@@ -134,9 +134,9 @@ pub(super) fn fill(spec: &Spec, view: &View, i: usize) -> Vec<u8> {
 
 pub(super) fn put(dev: &Device, stage: &Buf, dst: &Buf, host: bool, at: usize, bytes: &[u8]) -> Result<(), String> {
     if host { unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.host_ptr.add(at), bytes.len()) }; return Ok(()); }
-    assert!(at == 0 && bytes.len() as u64 <= stage.size, "VRAM writes go whole through the staging buffer");
+    assert!(bytes.len() as u64 <= stage.size, "VRAM writes go whole through the staging buffer");
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), stage.host_ptr, bytes.len()) };
-    copy_buf(dev, stage.buffer, dst.buffer, bytes.len() as u64)
+    copy_buf_to(dev, stage.buffer, dst.buffer, at as u64, bytes.len() as u64)
 }
 
 pub(super) fn get(dev: &Device, stage: &Buf, src: &Buf, host: bool, at: usize, len: usize) -> Result<Vec<u8>, String> {

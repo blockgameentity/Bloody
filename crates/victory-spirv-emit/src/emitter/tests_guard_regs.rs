@@ -40,17 +40,24 @@ impl Mem {
             self.bytes.insert(a + k, (v >> (8 * k)) as u8);
         }
     }
-    fn new() -> Mem {
+    fn new(ranges: &[(u64, u64)]) -> Mem {
         let mut m = Mem { bytes: BTreeMap::new(), loads: vec![] };
         m.set(HEADER, 8, TABLE);
-        for (i, (base, span)) in RANGES.iter().enumerate() {
+        for (i, (base, span)) in ranges.iter().enumerate() {
             m.set(TABLE + 16 * i as u64, 8, *base);
             m.set(TABLE + 16 * i as u64 + 8, 8, *span);
         }
-        m.set(TABLE + u64::from(COUNT_AT), 4, RANGES.len() as u64);
-        for (hot, (base, span)) in [HOT0_AT, HOT1_AT].into_iter().zip(&RANGES) {
+        m.set(TABLE + u64::from(COUNT_AT), 4, ranges.len() as u64);
+        for (hot, (base, span)) in [HOT0_AT, HOT1_AT].into_iter().zip(ranges) {
             m.set(TABLE + u64::from(hot), 8, *base);
             m.set(TABLE + u64::from(hot) + 8, 8, base + span);
+        }
+        let mut dir = vec![0; victory_shader::guard_dir::BUCKETS];
+        victory_shader::guard_dir::write(ranges.iter().map(|r| r.0), &mut dir);
+        let mut cells = vec![0; dir.len() * victory_shader::guard_dir::CELL_WORDS];
+        victory_shader::guard_dir::write_cells(ranges.iter().copied(), &mut cells);
+        for (k, word) in dir.iter().chain(&cells).enumerate() {
+            m.set(TABLE + (victory_shader::guard_dir::DIR_AT + 4 * k) as u64, 4, u64::from(*word));
         }
         m
     }
@@ -80,8 +87,13 @@ impl Hooks for Mem {
 
 /// Whether `global_load_dword v4, v[1:2]` at `H + lane0 * 4` reached memory.
 fn load_at(lane0: u32, snapshot: bool) -> bool {
+    load_in(H, &RANGES, lane0, snapshot)
+}
+
+/// The same at `high + lane0 * 4` (`high` a multiple of 4 GiB) with `ranges` in the table.
+fn load_in(high: u64, ranges: &[(u64, u64)], lane0: u32, snapshot: bool) -> bool {
     let parts = vec![
-        mov(2, 0x40),
+        mov(2, (high >> 32) as u32),
         vec![0x3402_0082],
         {
             let mut w = vop2(0x25, 1, 255, super::tests_valu::V1);
@@ -120,13 +132,13 @@ fn load_at(lane0: u32, snapshot: bool) -> bool {
         panic!("invalid SPIR-V: {e}");
     }
     let vec3 = |x: u32| Val::Comp(vec![Val::Int(x), Val::Int(0), Val::Int(0)]);
-    let mut mem = Mem::new();
+    let mut mem = Mem::new(ranges);
     let _ = sim::run_hooked(
         &module,
         &[(41, Val::Int(lane0)), (29, Val::Int(lane0)), (26, vec3(0)), (27, vec3(lane0))],
         &mut mem,
     );
-    mem.loads.contains(&(H + u64::from(lane0) * 4))
+    mem.loads.contains(&(high + u64::from(lane0) * 4))
 }
 
 fn admitted(address: u64) -> bool {
@@ -168,6 +180,32 @@ fn the_snapshot_form_gives_the_per_access_verdicts() {
         }
     }
     assert!(yes >= 8 && no >= 6 && searched >= 4, "cases cover hot, searched and refused: {yes}/{no}/{searched}");
+}
+
+#[test]
+fn the_directory_gives_the_per_access_verdicts() {
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_GUARD_DIR", "1") };
+    // These ranges lie past the directory's span: the last bucket, always searched.
+    the_snapshot_form_gives_the_per_access_verdicts();
+    // And low ones on 64 KiB pages (two in the first bucket, one over a bucket's edge, one off the page grid).
+    const LOW: u64 = 2 << 32;
+    let ranges = [
+        (LOW + 0x1_0000, 0x4_0000),
+        (LOW + 0x10_0000, 0x4_0000),
+        (LOW + 0x7F_0000, 0x3_0000),
+        (LOW + 0x100_0000, 0x1_0000),
+        (LOW + 0x200_1000, 0x1000),
+    ];
+    let mut yes = 0;
+    for (base, span) in ranges {
+        for address in [base - 4, base, base + span - 4, base + span, (base | 0x7F_FFFF) + 1] {
+            let want = ranges.iter().any(|(b, s)| address >= *b && address + 4 <= b + s);
+            assert_eq!(load_in(LOW, &ranges, ((address - LOW) / 4) as u32, true), want, "{address:#x}");
+            yes += usize::from(want);
+        }
+    }
+    assert!(yes >= 10, "{yes}");
 }
 
 #[test]
@@ -250,9 +288,9 @@ fn reach_snapshot_matches_per_access() {
     ];
     for header in [HEADER, 0] {
         for slot0 in base_addrs {
-            let mut m_pa = ReachMem { inner: Mem::new(), slot0, header };
+            let mut m_pa = ReachMem { inner: Mem::new(&RANGES), slot0, header };
             m_pa.inner.set(slot0, 4, u64::from(sentinel));
-            let mut m_snap = ReachMem { inner: Mem::new(), slot0, header };
+            let mut m_snap = ReachMem { inner: Mem::new(&RANGES), slot0, header };
             m_snap.inner.set(slot0, 4, u64::from(sentinel));
             let out_pa = sim::run_hooked(&per_access, &[], &mut m_pa);
             let out_snap = sim::run_hooked(&snap, &[], &mut m_snap);

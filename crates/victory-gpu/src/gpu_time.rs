@@ -228,6 +228,9 @@ fn charge(pool: &TimestampPool, ticks: &mut Vec<u64>, compute: bool, value: u64,
     window.overflow += pool.overflow();
     let done = if window.began.elapsed() >= WINDOW { guard.take() } else { None };
     drop(guard);
+    if crate::gpu_marks::enabled() {
+        crate::gpu_marks::write(pool.marks(ticks), label_text);
+    }
     if let Some((first, last)) = span {
         let duration_us = if per_buffer {
             last.saturating_sub(first) / 1000
@@ -238,6 +241,23 @@ fn charge(pool: &TimestampPool, ticks: &mut Vec<u64>, compute: bool, value: u64,
     }
     if let Some(mut done) = done {
         log(&mut done);
+    }
+}
+
+/// What a mark stands for: the pipeline, or why there is none.
+fn label_text(out: &mut String, label: u64) {
+    match label {
+        timestamps::START => out.push_str("(before the first bind / after the last)"),
+        timestamps::GROUP => out.push_str("(tail group)"),
+        0 => out.push_str("(no pipeline bound)"),
+        _ => {
+            let (part, pipeline) = victory_vulkan::repeat_probe::split(label);
+            if let Some(part) = part {
+                out.push_str(part);
+                out.push(' ');
+            }
+            crate::frame_dump::write_label(out, pipeline);
+        }
     }
 }
 
@@ -262,12 +282,7 @@ fn log(window: &mut Window) {
             .iter()
             .map(|&(&label, &(ms, n))| {
                 let mut text = String::new();
-                match label {
-                    timestamps::START => text.push_str("(before the first bind / after the last)"),
-                    timestamps::GROUP => text.push_str("(tail group)"),
-                    0 => text.push_str("(no pipeline bound)"),
-                    _ => crate::frame_dump::write_label(&mut text, label),
-                }
+                label_text(&mut text, label);
                 (text, ms, n)
             })
             .collect();

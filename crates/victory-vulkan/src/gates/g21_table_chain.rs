@@ -3,7 +3,7 @@
 //! A kernel reads `block[slot]` (the parameter slice: ReBAR VRAM), the view record at `table + off` (the title's
 //! root table: in the live run a host-memory import read over PCIe) and then the data. `docs/status/table-chain-2026-12-20.md`
 //! has the chain, the static census and the hypothesis this gate decides: that the tail's flat 12-18 us per bind
-//! is the serial PCIe round trips of those table reads. Four placements of the same translated module, same
+//! is the serial PCIe round trips of those table reads. The placements of the same translated module, same
 //! dispatch, same guard (always VRAM, as live):
 //!
 //! | case | tables / view records | data views |
@@ -12,6 +12,8 @@
 //! | `mirror` | VRAM (what `VICTORY_TABLE_MIRROR` builds) | host import |
 //! | `chain-only` | host import | VRAM |
 //! | `all-vram` | VRAM | VRAM |
+//! | `guard-hit` | VRAM, one allocation | the same; the guard's table lists it as one hot range |
+//! | `guard-miss` | VRAM, one allocation | the same; every lookup searches a live-sized table |
 //!
 //! `live - mirror` is what the mirror buys; `chain-only - all-vram` is the chain with its data in VRAM; `all-vram`
 //! is the translation and the launch alone. Every case dispatches `VICTORY_G21_REPS` (default 8) times between two
@@ -47,13 +49,28 @@ pub(super) struct Case {
     pub name: &'static str,
     pub tables_host: bool,
     pub data_host: bool,
+    pub guard: Guard,
 }
 
-pub(super) const CASES: [Case; 4] = [
-    Case { name: "live", tables_host: true, data_host: true },
-    Case { name: "mirror", tables_host: false, data_host: true },
-    Case { name: "chain-only", tables_host: true, data_host: false },
-    Case { name: "all-vram", tables_host: false, data_host: false },
+/// How the pointer guard finds the case's buffers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Guard {
+    /// A range per buffer, padded to `IMPORT_RANGES`: the two widest buffers hit the hot pair.
+    Buffers,
+    /// All buffers in one allocation listed as one range: every lookup hits the hot pair.
+    Hit,
+    /// The same allocation listed as one range per buffer (gaps between them), behind two wider decoys and
+    /// `VICTORY_G21_RANGES` (600, a live run's count) entries: every lookup runs the search.
+    Miss,
+}
+
+pub(super) const CASES: [Case; 6] = [
+    Case { name: "live", tables_host: true, data_host: true, guard: Guard::Buffers },
+    Case { name: "mirror", tables_host: false, data_host: true, guard: Guard::Buffers },
+    Case { name: "chain-only", tables_host: true, data_host: false, guard: Guard::Buffers },
+    Case { name: "all-vram", tables_host: false, data_host: false, guard: Guard::Buffers },
+    Case { name: "guard-hit", tables_host: false, data_host: false, guard: Guard::Hit },
+    Case { name: "guard-miss", tables_host: false, data_host: false, guard: Guard::Miss },
 ];
 
 fn env_u32(name: &str, default: u32) -> u32 {
@@ -79,6 +96,9 @@ pub(super) struct Bufs {
 }
 
 pub(super) fn build(f: &Fixture<'_>, case: Case) -> Result<Bufs, String> {
+    if case.guard != Guard::Buffers {
+        return build_in_one(f, case);
+    }
     let (dev, stage) = (f.dev, f.stage);
     // Four data buffers the views take in turn: the kernel's loads and stores land in memory of the case's kind.
     let data: Vec<Buf> = (0..4).map(|_| Buf::alloc(dev, u64::from(f.view_len), f.align, case.data_host, false)).collect::<Result<_, _>>()?;
@@ -118,17 +138,77 @@ pub(super) fn build(f: &Fixture<'_>, case: Case) -> Result<Bufs, String> {
             ranges.push((dummy, 4096));
         }
     }
-    let table = ImportTable::of(ranges);
-    assert!(table.len() <= MAX_ENTRIES && table.dropped() == 0);
-    // The guard sits in ReBAR VRAM in a live run (`Class::Upload`): device-local here.
-    let guard = Buf::alloc(dev, HEAP_BYTES as u64, f.align, false, false)?;
-    let mut g = vec![0u8; HEADER_BYTES + SLOT_BYTES];
-    g[0..8].copy_from_slice(&(guard.addr + HEADER_BYTES as u64).to_le_bytes());
-    g[HEADER_BYTES..HEADER_BYTES + TABLE_BYTES].copy_from_slice(bytemuck::cast_slice(&table.words()));
-    put(dev, stage, &guard, false, 0, &g)?;
+    let guard = guard_table(f, ranges)?;
     words.push((POINTER_CHECK_SLOT, guard.addr));
     let param_off = write_compute_parameters(&words);
     Ok(Bufs { _data: data, _tables: tables, guard, param_off, words })
+}
+
+/// Bytes from one buffer of [`build_in_one`]'s allocation to the next. The rest is backed and in no range of
+/// `Guard::Miss`: two ranges in a bucket of the guard's directory, as most of a live load's have.
+const STRIDE: u64 = 4 << 20;
+
+/// What a live load's imports are aligned to.
+const PAGE: u64 = 1 << 16;
+
+/// [`build`] with every buffer in one device-local allocation, so `Guard::Hit` and `Guard::Miss` differ in the
+/// guard's table alone.
+fn build_in_one(f: &Fixture<'_>, case: Case) -> Result<Bufs, String> {
+    let tables = f.uses.values().filter(|u| u.table).count() as u64;
+    let arena = Buf::alloc(f.dev, (4 + tables + 1) * STRIDE, f.align, false, false)?;
+    let (mut at, mut ranges, mut parts) = (arena.addr.next_multiple_of(PAGE) - arena.addr, Vec::new(), Vec::new());
+    let mut place = |bytes: &[u8]| {
+        let (addr, span) = (arena.addr + at, (bytes.len() as u64).next_multiple_of(PAGE));
+        assert!(span < STRIDE);
+        parts.push((at, bytes.to_vec()));
+        ranges.push((addr, span));
+        at += STRIDE;
+        addr
+    };
+    let data: Vec<u64> = (1..=4u32).map(|i| place(&noise(0x9E37_79B9 ^ i.wrapping_mul(0x85EB_CA6B), f.view_len as usize))).collect();
+    let (recs, mut words) = (records(f.uses), Vec::new());
+    for (&slot, u) in f.uses {
+        if !u.table {
+            words.push((slot, data[0]));
+            continue;
+        }
+        let mut w = vec![0u32; TABLE_BUF_BYTES as usize / 4];
+        for (n, &(_, idx)) in recs.iter().filter(|(s, _)| *s == slot).enumerate() {
+            if let Some(r) = w.get_mut(idx as usize * 8..idx as usize * 8 + 8) {
+                r.copy_from_slice(&record(idx, f.view_len, data[n % data.len()], 4));
+            }
+        }
+        words.push((slot, place(bytemuck::cast_slice(&w))));
+    }
+    for (at, bytes) in &parts {
+        put(f.dev, f.stage, &arena, false, *at as usize, bytes)?;
+    }
+    let ranges = if case.guard == Guard::Hit {
+        vec![(arena.addr, arena.size)]
+    } else {
+        // Two decoys wider than any buffer take the hot pair, then narrow ones up to the live count.
+        let decoy = |i: u64| 0x7000_0000_0000_0000 + i * 0x1000_0000;
+        ranges.extend((0..2).map(|i| (decoy(i), 0x800_0000)));
+        let more = u64::from(env_u32("VICTORY_G21_RANGES", 600)).saturating_sub(ranges.len() as u64);
+        ranges.extend((2..2 + more).map(|i| (decoy(i), 4096)));
+        ranges
+    };
+    let guard = guard_table(f, ranges)?;
+    words.push((POINTER_CHECK_SLOT, guard.addr));
+    let param_off = write_compute_parameters(&words);
+    Ok(Bufs { _data: vec![arena], _tables: Vec::new(), guard, param_off, words })
+}
+
+/// The guard's header and a table of `ranges`, in ReBAR VRAM as in a live run (`Class::Upload`): device-local here.
+fn guard_table(f: &Fixture<'_>, ranges: Vec<(u64, u64)>) -> Result<Buf, String> {
+    let table = ImportTable::of(ranges);
+    assert!(table.len() <= MAX_ENTRIES && table.dropped() == 0);
+    let guard = Buf::alloc(f.dev, HEAP_BYTES as u64, f.align, false, false)?;
+    let mut g = vec![0u8; HEADER_BYTES + SLOT_BYTES];
+    g[0..8].copy_from_slice(&(guard.addr + HEADER_BYTES as u64).to_le_bytes());
+    g[HEADER_BYTES..HEADER_BYTES + TABLE_BYTES].copy_from_slice(bytemuck::cast_slice(&table.words()));
+    put(f.dev, f.stage, &guard, false, 0, &g)?;
+    Ok(guard)
 }
 
 /// Microseconds per dispatch of `runs` timed command buffers, each `reps` dispatches with a barrier between them.
@@ -194,7 +274,7 @@ fn g21_table_chain() {
     let bound = Bound::new(&dev, &layout).expect("bound");
     let (groups, runs, reps, view_kib) = (env_u32("VICTORY_G21_GROUPS", 1), env_u32("VICTORY_G21_RUNS", 101), env_u32("VICTORY_G21_REPS", 8), env_u32("VICTORY_G21_VIEW_KIB", 256));
     let view_len = view_kib * 1024;
-    let stage = Buf::alloc(&dev, u64::from(view_len).max(HEAP_BYTES as u64).max(TABLE_BUF_BYTES).next_multiple_of(4096), 4096, false, true).expect("staging");
+    let stage = Buf::alloc(&dev, u64::from(view_len).max(TABLE_BUF_BYTES).max(HEAP_BYTES as u64).next_multiple_of(4096), 4096, false, true).expect("staging");
     let align = host_p.min_imported_host_pointer_alignment.max(4096);
     let period = f64::from(p2.properties.limits.timestamp_period);
     let hashes = std::env::var("VICTORY_G21_HASH").unwrap_or_else(|_| DEFAULT_HASHES.to_owned());
@@ -227,7 +307,8 @@ fn g21_table_chain() {
         }
         let get = |n: &str| p50.iter().find(|(c, _)| *c == n).map_or(f64::NAN, |(_, m)| *m);
         let (live, mirror, chain, vram) = (get("live"), get("mirror"), get("chain-only"), get("all-vram"));
-        summaries.push(format!("{hash} live={live:.1}us mirror={mirror:.1}us (saves {:.1}us = {:.0}%) chain-only={chain:.1}us all-vram={vram:.1}us", live - mirror, 100.0 * (live - mirror) / live));
+        let (hit, miss) = (get("guard-hit"), get("guard-miss"));
+        summaries.push(format!("{hash} live={live:.1}us mirror={mirror:.1}us (saves {:.1}us = {:.0}%) chain-only={chain:.1}us all-vram={vram:.1}us guard-hit={hit:.1}us guard-miss={miss:.1}us (the search is {:.0}%)", live - mirror, 100.0 * (live - mirror) / live, 100.0 * (miss - hit) / miss));
     }
     let summary = format!("[{} groups={groups} reps={reps}]", summaries.join(" | "));
     if bad.is_empty() { say("G21", "PASS", &summary); } else { say("G21", "FAIL", &format!("{summary} {}", bad.join("; "))); }
@@ -239,8 +320,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_four_cases_isolate_the_tables_from_the_data() {
-        let names: Vec<_> = CASES.iter().map(|c| (c.name, c.tables_host, c.data_host)).collect();
+    fn the_first_four_cases_isolate_the_tables_from_the_data() {
+        let names: Vec<_> = CASES[..4].iter().map(|c| (c.name, c.tables_host, c.data_host)).collect();
         assert_eq!(names, [("live", true, true), ("mirror", false, true), ("chain-only", true, false), ("all-vram", false, false)]);
         // live - mirror moves only the tables; chain-only - all-vram moves only the tables
         assert_eq!((CASES[0].data_host == CASES[1].data_host, CASES[0].tables_host != CASES[1].tables_host), (true, true));

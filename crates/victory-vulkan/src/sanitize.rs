@@ -46,6 +46,7 @@ use std::sync::LazyLock;
 use crate::sanitize_publish::{HEAP_BYTES, Publisher};
 
 use parking_lot::Mutex;
+use victory_shader::guard_dir;
 
 /// How many merged ranges the shader's copy of this holds.
 ///
@@ -78,8 +79,11 @@ pub const HOT_ENTRIES: usize = 2;
 /// cache line as [`COUNT_AT`].
 pub const HOT_AT: usize = COUNTER_AT + 4;
 
-/// Bytes of the whole table buffer the shader reads.
-pub const TABLE_BYTES: usize = HOT_AT + HOT_ENTRIES * ENTRY_BYTES;
+/// Bytes of the whole table buffer the shader reads: the hot pairs, then the bucket directory
+/// and its cells ([`guard_dir`]).
+pub const TABLE_BYTES: usize = guard_dir::CELLS_AT + guard_dir::CELLS_BYTES;
+
+const _: () = assert!(HOT_AT + HOT_ENTRIES * ENTRY_BYTES <= guard_dir::DIR_AT);
 
 /// Words of [`TABLE_BYTES`]: what a buffer upload carries.
 pub const TABLE_WORDS: usize = TABLE_BYTES / 4;
@@ -270,12 +274,15 @@ impl ImportTable {
 
     /// The table as the `u32`s the shader reads: sorted `(base, span)` pairs
     /// little-endian, then the entry count, then the counter at zero, then
-    /// [`HOT_ENTRIES`] widest `(base, end)` pairs for the branchless fast path.
+    /// [`HOT_ENTRIES`] widest `(base, end)` pairs for the branchless fast path,
+    /// then the bucket directory and its cells.
     ///
     /// The counter is the shader's to increment; the host writes it once, to
     /// zero, so a read-back means "accesses refused since this upload".
-    pub fn words(&self) -> [u32; TABLE_WORDS] {
-        let mut out = [0u32; TABLE_WORDS];
+    ///
+    /// On the heap: the submitting thread is the title's, and its stack is the title's size.
+    pub fn words(&self) -> Vec<u32> {
+        let mut out = vec![0u32; TABLE_WORDS];
         for (i, r) in self.ranges.iter().enumerate() {
             let at = i * (ENTRY_BYTES / 4);
             out[at] = r.base as u32;
@@ -294,6 +301,9 @@ impl ImportTable {
                 out[at + 3] = (end >> 32) as u32;
             }
         }
+        let (dir, cells) = out[guard_dir::DIR_AT / 4..].split_at_mut(guard_dir::BUCKETS);
+        guard_dir::write(self.ranges.iter().map(|r| r.base), dir);
+        guard_dir::write_cells(self.ranges.iter().map(|r| (r.base, r.span)), cells);
         out
     }
 }

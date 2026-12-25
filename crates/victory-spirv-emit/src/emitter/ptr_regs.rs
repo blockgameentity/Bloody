@@ -223,7 +223,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// `ptr_check_search(current, addr, end, used) -> bool`: the binary search
-    /// over the table's first `used` entries.
+    /// over the table's first `used` entries, or the address's window of them ([`Self::guard_window`]).
     pub(crate) fn emit_ptr_check_search_fn(&mut self, b: &mut Builder, fn_id: Id, entry_arr: Id) {
         let bool_ = self.types.bool_;
         let u32_ = self.types.u32_;
@@ -248,8 +248,26 @@ impl<'a> Emitter<'a> {
         let zero = b.constant_u32(0);
         let one = b.constant_u32(1);
         b.store(admitted, no);
+        let array = self.physical_array(b);
+        let dwords_ptr = b.pointer(StorageClass::PhysicalStorageBuffer, array);
+        let dwords = b.convert_u_to_ptr(dwords_ptr, current);
         b.store(lo_var, zero);
-        b.store(hi_var, used);
+        b.store(hi_var, zero);
+        // One read of the address's bucket first: the loop below runs only when that cannot answer.
+        let cell = super::ptr_dir::enabled().then(|| {
+            let cell_end = self.new_variable(b, u64_);
+            let done = self.begin_guard_cell(b, dwords, addr, cell_end);
+            (cell_end, done)
+        });
+        let (first, past) = self.guard_window(b, dwords, addr, used);
+        b.store(lo_var, first);
+        b.store(hi_var, past);
+        if let Some((cell_end, done)) = cell {
+            self.end_guard_cell(b, done);
+            let cell_end = b.load(u64_, cell_end);
+            let inside = b.ule(bool_, end, cell_end);
+            b.store(admitted, inside);
+        }
         let header = b.reserve_label().label;
         let body = b.reserve_label().label;
         let next = b.reserve_label().label;

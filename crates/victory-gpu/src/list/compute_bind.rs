@@ -35,6 +35,12 @@ pub(super) fn bind(this: This, pipeline: This, f: &Compute) {
     } else {
         crate::taint::Bound::Pending
     };
+    if victory_vulkan::repeat_probe::enabled()
+        && let Some(Command::BindPipeline { pipeline, .. }) = &command
+        && !f.accumulates()
+    {
+        victory_vulkan::repeat_probe::allow(*pipeline);
+    }
     let list = this as usize;
     crate::target::note_compute_bound(&f.hash);
     crate::taint::set_pipeline_facts(list, &f.hash, || f.accumulates(), bound);
