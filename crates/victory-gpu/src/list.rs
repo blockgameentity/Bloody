@@ -68,6 +68,10 @@ mod write_gen;
 #[path = "list/table_stamp_rand_tests.rs"]
 mod table_stamp_rand_tests;
 
+#[cfg(test)]
+#[path = "list/title_addr_fast_tests.rs"]
+mod title_addr_fast_tests;
+
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(

@@ -803,7 +803,13 @@ fn write_record_slot(handle: u64, name: &'static str, words: [u32; 2], resource_
     if resource_slot {
         // SAFETY: a CBV/SRV/UAV slot is 32 bytes; the title just handed all of
         // it to this view, so the stamp words past `+12` are ours to claim.
-        unsafe { ((handle + 28) as *mut u32).write_unaligned(crate::list::seal_of(i, generation)) };
+        unsafe {
+            if crate::resource::title_stamp::fast_enabled() {
+                // Clear `+16..+24` before sealing so a reused slot never keeps a stale `TITLE_ADDR_TAG`.
+                ((handle + 16) as *mut u64).write_unaligned(0);
+            }
+            ((handle + 28) as *mut u32).write_unaligned(crate::list::seal_of(i, generation));
+        }
     }
     crate::list::heap_roots::wrote(handle, 1);
 }
