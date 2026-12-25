@@ -66,6 +66,7 @@ impl Mem {
         }
         let mut flat = vec![];
         victory_shader::guard_flat::update(&[], ranges, |page, word| flat.push((page, word)));
+        m.set(HEADER + victory_shader::guard_flat::WINDOW_AT as u64, 8, victory_shader::guard_flat::window_word(ranges));
         for (page, word) in flat {
             m.set(FLAT.start + 4 * page as u64, 4, u64::from(word));
         }

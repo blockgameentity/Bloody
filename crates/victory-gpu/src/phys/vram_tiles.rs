@@ -401,9 +401,9 @@ pub(crate) fn sparse_place(address: u64) -> Option<(u64, u64)> {
     let snap = PUBLISHED.load();
     let _ = snap.span_at(address)?;
     let q = crate::record::shared()?;
-    let (buf, _, geom, _) = victory_vulkan::sparse_window::buffer_info(q.device())?;
+    let (buf, geom, lead) = victory_vulkan::sparse_window::buffer_info(q.device())?;
     let off = address.checked_sub(geom.origin)?;
-    (off < geom.size).then_some((buf, off))
+    (off < geom.size).then_some((buf, lead + off))
 }
 
 /// Sparse window `(buffer, offset)` only if `[address, address + size)` is contiguously live.
@@ -418,9 +418,9 @@ pub(crate) fn sparse_place_for(address: u64, size: u64) -> Option<(u64, u64)> {
         return None;
     }
     let q = crate::record::shared()?;
-    let (buf, _, geom, _) = victory_vulkan::sparse_window::buffer_info(q.device())?;
+    let (buf, geom, lead) = victory_vulkan::sparse_window::buffer_info(q.device())?;
     let off = address.checked_sub(geom.origin)?;
-    (off.saturating_add(want) <= geom.size).then_some((buf, off))
+    (off.saturating_add(want) <= geom.size).then_some((buf, lead + off))
 }
 
 /// Single-chunk promotion entrypoint for `phys::place` callers (returns real `sparse_buffer`).
@@ -439,7 +439,7 @@ pub(crate) fn place_address(address: u64) -> Option<super::Place> {
         batch::ensure_span(address, PROMOTE_WINDOW);
     }
     let q = crate::record::shared()?;
-    let (buf, _, geom, _) = victory_vulkan::sparse_window::buffer_info(q.device())?;
+    let (buf, geom, lead) = victory_vulkan::sparse_window::buffer_info(q.device())?;
     let snap = PUBLISHED.load();
     let (_, hi) = snap.span_at(address)?;
     let va_lo = address & !(GRANULE - 1);
@@ -449,7 +449,7 @@ pub(crate) fn place_address(address: u64) -> Option<super::Place> {
         return None;
     }
     let device = snap.device_address(va_lo)?;
-    let into = va_lo.checked_sub(geom.origin)?;
+    let into = lead + va_lo.checked_sub(geom.origin)?;
     Some(super::Place { va_lo, va_hi, buffer: buf, device, into })
 }
 
@@ -460,7 +460,7 @@ pub(crate) fn import_address(address: u64) -> Option<u64> {
         return None;
     }
     let q = crate::record::shared()?;
-    let (buf, _, _, _) = victory_vulkan::sparse_window::buffer_info(q.device())?;
+    let (buf, ..) = victory_vulkan::sparse_window::buffer_info(q.device())?;
     if PUBLISHED.load().device_address(address).is_some() {
         FAST_HITS.fetch_add(1, Relaxed);
         return Some(buf);

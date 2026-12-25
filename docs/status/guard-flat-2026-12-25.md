@@ -54,3 +54,16 @@ phis naming the old block as their predecessor: an invalid module (`spirv-val`: 
 with a branch of its own, so no phi ever came from it. Fixed: such a phi now names the block the mask rejoins. All 28 compile; 1,004 rewrites
 of 502 cached pixel shaders validate. A compiler crash is worth a `spirv-val` of the module *as the driver gets it* before anything else.
 `warm-inflight.txt` beside the built index lists what a warm is compiling; `scripts/warmd` prints it after a crash.
+
+## w274: 31 % faster because the world was gone
+
+w274 (25.2 fps, -31 % against w270 at the same scene) is void. Its picture held eyes and a few props; the G-buffer at 100 s covered 5.8 %
+(w272: 88 %). The flat table answers for the first 64 GiB of device addresses, and the sparse window (512 GiB from `0x5e_fdfe0000`, where every
+VRAM tile is shown) lies past it, so all of it read 0. The warning that said so was printed once, as a warning; it is an error now. The offline
+tests had no pointer past the top except one that asserted the refusal.
+
+Fixed: the window needs no table (unbound pages read 0, `residencyNonResidentStrict`). The header's word at +56 names it; an address whose high
+dword is one of the window's reaches as far as any access goes, with no table read. The buffer has 4 GiB + 1 MiB never bound after the window, so an
+access from its last bytes ends inside the buffer, and the window starts on a 4 GiB boundary of the buffer (`lead`, added at the one bind call and
+in `buffer_info`), so the test is one 32-bit subtraction and one compare. With a 64-bit subtraction instead the longest paths were 3423 5544 6337
+3912 13046; as built: 3341 4543 5261 3204 11164 (TAA, FinalGather, MaterialMasks, TemporalResolve, ShadowMasks).

@@ -14,8 +14,14 @@
 //! a mix. That is the guarantee the rotating tables give: memory is freed only after a publish without its
 //! range and the end of every submission issued before it (`remap::take_due`), so an old word names live memory.
 //!
+//! **The sparse window** (512 GiB of device addresses the VRAM tiles are bound into, `victory_vulkan::sparse_window`) lies past
+//! the table's top: far too many pages for a word each, and it needs none. Its unbound pages read 0 and drop writes by
+//! `residencyNonResidentStrict`, so an address in it reaches as far as any access goes. The header names it in one word
+//! ([`window_word`]) and, the window starting on a 4 GiB boundary, the shader tests the address's high dword.
+//!
 //! A range that starts inside a page loses the bytes up to the next page (every import of a load is 64 KiB aligned; the
-//! host warns when one is not), and one past 64 GiB is refused: both are the safe direction.
+//! host says so when one is not), and any other range past 64 GiB is refused: safe for the device, but what it holds reads 0
+//! (w274, 2026-12-25: without the window the world was gone and the load looked 31 % faster).
 
 /// log2 of a page: 64 KiB.
 pub const PAGE_BITS: u32 = 16;
@@ -31,6 +37,25 @@ pub const PAGES: usize = ((TOP_HIGH as u64) << (32 - PAGE_BITS)) as usize;
 pub const AT: usize = 64 << 10;
 
 const _: () = assert!(AT + PAGES * 4 <= 8 << 20);
+
+/// Byte offset in the guard's header of the window's word, one `u64` ([`window_word`]).
+pub const WINDOW_AT: usize = 56;
+
+/// Bytes an access may go past its pointer: the table's words saturate there.
+const REACH: u64 = 1 << 31;
+
+/// The range the header's window word stands for: the largest one past the table's top that starts on a 4 GiB boundary, of
+/// 8 GiB or more.
+pub fn window(ranges: &[(u64, u64)]) -> Option<(u64, u64)> {
+    let past = |&&(base, span): &&(u64, u64)| base >> 32 >= u64::from(TOP_HIGH) && base as u32 == 0 && span >= 8 << 30;
+    ranges.iter().filter(past).max_by_key(|r| r.1).copied()
+}
+
+/// `base | highs` of [`window`], 0 for none: `addr` is in it when its high dword less the base's is below `highs`. Every
+/// such address has [`REACH`] bytes of the range after it, so nothing else needs checking. One word, one store.
+pub fn window_word(ranges: &[(u64, u64)]) -> u64 {
+    window(ranges).map_or(0, |(base, span)| base | (span - REACH) >> 32)
+}
 
 /// The pages a range `base .. base + span` answers for: those it covers from their first byte on, below the table's top.
 pub fn pages(base: u64, span: u64) -> std::ops::Range<usize> {
@@ -96,13 +121,18 @@ pub fn update(old: &[(u64, u64)], new: &[(u64, u64)], mut put: impl FnMut(usize,
     }
 }
 
-/// The reach of `addr` in `table`, as the shader computes it.
-pub fn reach(table: &[u32], addr: u64) -> u32 {
-    if addr >> 32 >= u64::from(TOP_HIGH) {
-        return 0;
-    }
+/// The reach of `addr` in `table` and the window of `word`, as the shader computes it.
+pub fn reach(table: &[u32], word: u64, addr: u64) -> u32 {
+    let (first, highs) = ((word >> 32) as u32, word as u32);
+    let have = if addr >> 32 < u64::from(TOP_HIGH) {
+        table[(addr >> PAGE_BITS) as usize]
+    } else if ((addr >> 32) as u32).wrapping_sub(first) < highs {
+        i32::MAX as u32
+    } else {
+        0
+    };
     let low = addr as u32 & ((1 << PAGE_BITS) - 1);
-    table[(addr >> PAGE_BITS) as usize].saturating_sub(low)
+    have.saturating_sub(low)
 }
 
 #[cfg(test)]
@@ -146,7 +176,7 @@ mod tests {
             for _ in 0..4000 {
                 let addr = next() % ((r[29].0 + r[29].1) + (1 << 18));
                 let want = r.iter().find(|(b, s)| addr >= *b && addr < b + s).map_or(0, |(b, s)| b + s - addr);
-                assert_eq!(u64::from(reach(&t, addr)), want, "{addr:#x}");
+                assert_eq!(u64::from(reach(&t, 0, addr)), want, "{addr:#x}");
             }
             assert!(r.iter().all(|&(b, s)| whole(b, s)));
         }
@@ -156,21 +186,48 @@ mod tests {
     fn wide_high_and_low_addresses() {
         let six = 6u64 << 30;
         let t = fresh(&[(1 << 32, six), ((63 << 30), 1 << 30)]);
-        assert_eq!(reach(&t, 1 << 32), i32::MAX as u32, "saturated, not wrapped");
-        assert_eq!(reach(&t, (1 << 32) + six - 1), 1);
-        assert_eq!(reach(&t, (1 << 32) + six), 0);
-        assert_eq!(reach(&t, (64 << 30) - 4), 4);
+        assert_eq!(reach(&t, 0, 1 << 32), i32::MAX as u32, "saturated, not wrapped");
+        assert_eq!(reach(&t, 0, (1 << 32) + six - 1), 1);
+        assert_eq!(reach(&t, 0, (1 << 32) + six), 0);
+        assert_eq!(reach(&t, 0, (64 << 30) - 4), 4);
         for a in [0, 8, 0xffff, 64 << 30, (1 << 48) | (1 << 32), 0x4549_5676_0000_0000 | 1 << 32, u64::MAX] {
-            assert_eq!(reach(&t, a), 0, "{a:#x}");
+            assert_eq!(reach(&t, 0, a), 0, "{a:#x}");
         }
         // Not on the grid, on page 0 or past the top: never looser than the range.
         for (b, s) in [(0x1_8000, 0x2_0000), (0x100, 0x3_0000), ((64 << 30) - (1 << 16), 1 << 17), (1 << 40, 1 << 20)] {
             assert!(!whole(b, s));
             let t = fresh(&[(b, s)]);
             for a in [b, b + 0x7fff, b + 0x8000, b + 0xffff, b + s - 1, b + s] {
-                assert!(u64::from(reach(&t, a)) <= (b + s).saturating_sub(a), "{a:#x}");
+                assert!(u64::from(reach(&t, 0, a)) <= (b + s).saturating_sub(a), "{a:#x}");
             }
         }
+    }
+
+    /// The live window (`sparse_window`): every address of its 512 GiB is admitted, none outside, and no admitted access
+    /// leaves the buffer.
+    #[test]
+    fn the_sparse_window_is_one_word() {
+        const PAD: u64 = crate::emit::SPARSE_PAD_BYTES;
+        let (base, size) = (0x5f_0000_0000u64, crate::emit::SPARSE_WINDOW_BYTES);
+        let low = (0x1_0000_0000, 0x10_0000);
+        let ranges = [low, (base, size + PAD)];
+        let (t, w) = (fresh(&ranges), window_word(&ranges));
+        assert_eq!(w, base | 128);
+        let mut next = rng(5);
+        let edges = [base, base + 4, base + 0xf9c2_78d0, base + 0x73_bad7_fe68, base + size - 4];
+        for a in edges.into_iter().chain((0..10_000).map(|_| base + next() % size)) {
+            let r = u64::from(reach(&t, w, a));
+            assert!(r >= (1 << 31) - (1 << 16) - 1, "{a:#x}");
+            assert!(a + r <= base + size + PAD, "{a:#x}");
+        }
+        for a in [0, 8, 16 << 32, base - 1, base - 4, base - (1 << 32), base + size, base + size + PAD, 1 << 48 | base, u64::MAX] {
+            assert_eq!(reach(&t, w, a), 0, "{a:#x}");
+        }
+        assert_eq!(reach(&t, w, low.0 + 16), 0x10_0000 - 16);
+        // Without the pad the last 4 GiB are given up rather than run past; a small range past the top is no window.
+        assert_eq!(window_word(&[(base, size)]), base | 127);
+        assert_eq!((window_word(&[low, (base, 1 << 30)]), window_word(&[])), (0, 0));
+        assert_eq!(window_word(&[(base - (1 << 25), size)]), 0, "not on a 4 GiB boundary");
     }
 
     #[test]

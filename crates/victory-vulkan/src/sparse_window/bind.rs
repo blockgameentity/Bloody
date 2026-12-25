@@ -81,8 +81,9 @@ impl Window {
                 let use_wait = step_ordered;
                 let sig_sems = if is_last { [timeline_sem] } else { [vk::Semaphore::null()] };
                 let sig_vals = [signal_val];
+                let part: Vec<_> = part.iter().map(|b| b.resource_offset(b.resource_offset + self.lead)).collect();
                 let buffer_binds =
-                    [vk::SparseBufferMemoryBindInfo::default().buffer(self.buffer).binds(part)];
+                    [vk::SparseBufferMemoryBindInfo::default().buffer(self.buffer).binds(&part)];
                 let mut tl = vk::TimelineSemaphoreSubmitInfo::default();
                 let mut one = vk::BindSparseInfo::default().buffer_binds(&buffer_binds);
                 if use_wait {
@@ -266,13 +267,13 @@ impl Window {
     }
 }
 
-/// Returns `(sparse_buffer_raw, window_base_bda, geometry, memory_type_bits)` if the window exists.
-pub fn buffer_info(device: &Device) -> Option<(u64, u64, Geometry, u32)> {
+/// Returns `(sparse_buffer_raw, geometry, lead)` if the window exists: window offset `o` is byte `lead + o` of the buffer.
+pub fn buffer_info(device: &Device) -> Option<(u64, Geometry, u64)> {
     if !requested() {
         return None;
     }
     let w = window(device)?;
-    Some((w.buffer.as_raw(), w.base, w.geometry, w.type_bits))
+    Some((w.buffer.as_raw(), w.geometry, w.lead))
 }
 
 /// Whether `[va, va + len)` lies completely inside the sparse window geometry.

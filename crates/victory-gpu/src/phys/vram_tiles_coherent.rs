@@ -277,7 +277,7 @@ fn window_buffer() -> Option<u64> {
 #[cold]
 fn init_window_buffer(cell: &AtomicU64) -> Option<u64> {
     let q = crate::record::shared()?;
-    let (buf, _, _, _) = victory_vulkan::sparse_window::buffer_info(q.device())?;
+    let (buf, ..) = victory_vulkan::sparse_window::buffer_info(q.device())?;
     if buf != 0 {
         cell.store(buf, Relaxed);
     }

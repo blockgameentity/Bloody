@@ -49,7 +49,8 @@ pub(crate) fn private_form() -> bool {
     }
 }
 
-/// The `Private` variables holding the snapshot. The flat table ([`super::ptr_flat`]) uses `header` and `used` only.
+/// The `Private` variables holding the snapshot. The flat table ([`super::ptr_flat`]) uses `header` and `used`, and the last two for
+/// the sparse window: its first high dword and how many it has.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GuardRegs {
     pub header: Id,
@@ -59,6 +60,8 @@ pub(crate) struct GuardRegs {
     pub h1_base: Id,
     pub h1_end: Id,
     pub used: Id,
+    pub window: Id,
+    pub window_highs: Id,
 }
 
 impl<'a> Emitter<'a> {
@@ -70,6 +73,9 @@ impl<'a> Emitter<'a> {
         let u64_ = module.builder().int(64, false);
         let u32_ = module.u32_ty;
         let mut g = |ty| module.global(ty, StorageClass::Private).id;
+        let used = g(u32_);
+        let flat = super::ptr_flat::enabled();
+        let [window, window_highs] = [(); 2].map(|()| if flat { g(u32_) } else { used });
         self.guard_regs = Some(GuardRegs {
             header: g(u64_),
             current: g(u64_),
@@ -77,7 +83,9 @@ impl<'a> Emitter<'a> {
             h0_end: g(u64_),
             h1_base: g(u64_),
             h1_end: g(u64_),
-            used: g(u32_),
+            used,
+            window,
+            window_highs,
         });
     }
 

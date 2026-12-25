@@ -2,11 +2,11 @@
 //! for an address is one word of a flat page table ([`victory_shader::guard_flat`]).
 //!
 //! `reach = max(word - low, 0)` (signed), with `low` the address's offset in its 64 KiB page: no hot ranges to hold in
-//! registers and compare with, no cell to decode, no search. The table lies at a fixed offset from the header, so
-//! the entry block reads the parameter slot and nothing else. Only the form that keeps the guard's state in
+//! registers and compare with, no cell to decode, no search. The table lies at a fixed offset from the header. An address past
+//! it is in the sparse window (its high dword is one of the window's, read once at entry) or refused. Only the form that keeps the guard's state in
 //! `Private` variables has it ([`super::ptr_regs::private_form`]).
 
-use victory_shader::guard_flat::{AT, PAGE_BITS, TOP_HIGH};
+use victory_shader::guard_flat::{AT, PAGE_BITS, TOP_HIGH, WINDOW_AT};
 use victory_spirv::Id;
 use victory_spirv::builder::Builder;
 use victory_spirv::enums::StorageClass;
@@ -29,17 +29,42 @@ impl Emitter<'_> {
         self.guard_regs.is_some() && enabled()
     }
 
-    /// `main`'s entry block: the header's address, and the first high dword past the table: 0 without a header, so
-    /// that no address passes and nothing is read.
+    /// `main`'s entry block: the header's address, the first high dword past the table and the window's base and size:
+    /// 0 without a header, so that no address passes and nothing is read.
     pub(super) fn init_guard_flat(&mut self, b: &mut Builder, regs: GuardRegs) {
         let (u32_, bool_) = (self.types.u32_, self.types.bool_);
         let header = self.table_address(b, PtrCheck);
         let null = b.constant_u64(0);
         let has = b.inotequal(bool_, header, null);
         let (top, none) = (b.constant_u32(TOP_HIGH), b.constant_u32(0));
-        let top = b.select(u32_, has, top, none);
         b.store(regs.header, header);
+        for var in [regs.used, regs.window, regs.window_highs] {
+            b.store(var, none);
+        }
+        let [read, done] = [(); 2].map(|()| b.reserve_label().label);
+        let (read_block, done_block) = (b.at(read), b.at(done));
+        b.selection_merge(done_block, 0);
+        b.branch_conditional(has, read_block, done_block);
+
+        b.label(read);
+        self.block = read;
         b.store(regs.used, top);
+        let u64_ = b.int(64, false);
+        let at = b.constant_u64(WINDOW_AT as u64);
+        let at = b.iadd(u64_, header, at);
+        let ptr = b.pointer(StorageClass::PhysicalStorageBuffer, u64_);
+        let ptr = b.convert_u_to_ptr(ptr, at);
+        let word = b.load_aligned(u64_, ptr, 8);
+        let half = b.constant_u32(32);
+        let first = b.shift_right_logical(u64_, word, half);
+        let first = b.uconvert(u32_, first);
+        b.store(regs.window, first);
+        let highs = b.uconvert(u32_, word);
+        b.store(regs.window_highs, highs);
+        b.branch(done_block);
+
+        b.label(done);
+        self.block = done;
     }
 
     /// How many bytes from `addr` (a `u64`) stay inside the one range that holds it, saturated; 0 for none.
@@ -47,11 +72,18 @@ impl Emitter<'_> {
         let (u32_, bool_) = (self.types.u32_, self.types.bool_);
         let u64_ = b.int(64, false);
         let zero = b.constant_u32(0);
-        let word_var = self.new_variable(b, u32_);
-        b.store(word_var, zero);
         let half = b.constant_u32(32);
         let high = b.shift_right_logical(u64_, addr, half);
         let high = b.uconvert(u32_, high);
+        // In the window? No table read then: its pages are bound or read 0.
+        let word_var = self.new_variable(b, u32_);
+        let first = b.load(u32_, regs.window);
+        let nth = b.isub(u32_, high, first);
+        let highs = b.load(u32_, regs.window_highs);
+        let inside = b.ult(bool_, nth, highs);
+        let most = b.constant_u32(i32::MAX as u32);
+        let start = b.select(u32_, inside, most, zero);
+        b.store(word_var, start);
         let top = b.load(u32_, regs.used);
         let near = b.ult(bool_, high, top);
         let [read, done] = [(); 2].map(|()| b.reserve_label().label);

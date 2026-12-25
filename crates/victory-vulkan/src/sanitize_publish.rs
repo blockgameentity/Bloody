@@ -64,18 +64,20 @@ pub fn put_flat(heap: &mut [u8], ranges: &[(u64, u64)]) {
     guard_flat::update(&[], ranges, |page, word| {
         heap[guard_flat::AT + page * 4..][..4].copy_from_slice(&word.to_le_bytes());
     });
+    heap[guard_flat::WINDOW_AT..][..8].copy_from_slice(&guard_flat::window_word(ranges).to_le_bytes());
 }
 
 /// Says once when the flat table cannot answer for all of a
-/// range: its first bytes, or those past 64 GiB, are refused.
-fn warn_if_off_grid(ranges: &[(u64, u64)]) {
+/// range: its first bytes, or those past 64 GiB that are not the sparse window, are refused.
+fn say_if_refused(ranges: &[(u64, u64)]) {
     static SAID: std::sync::Once = std::sync::Once::new();
-    if let Some((base, span)) = ranges.iter().find(|(b, s)| !victory_shader::guard_flat::whole(*b, *s)) {
+    let window = guard_flat::window(ranges);
+    if let Some((base, span)) = ranges.iter().find(|r| Some(**r) != window && !guard_flat::whole(r.0, r.1)) {
         SAID.call_once(|| {
-            tracing::warn!(
+            tracing::error!(
                 base = format_args!("{base:#x}"),
                 span = format_args!("{span:#x}"),
-                "the guard's flat table refuses a part of this import (not on a 64 KiB page, or past 64 GiB): VICTORY_GUARD_FLAT=0"
+                "the guard's flat table refuses a part of this import (not on a 64 KiB page, or past 64 GiB), what it holds reads 0: VICTORY_GUARD_FLAT=0"
             );
         });
     }
@@ -138,7 +140,9 @@ impl Publisher {
     /// Changes the flat table into the one of `ranges` (sorted, disjoint `(base, span)`): each page whose range changed
     /// gets its final word in one store.
     pub fn publish_flat(&mut self, ranges: Vec<(u64, u64)>) {
-        warn_if_off_grid(&ranges);
+        say_if_refused(&ranges);
+        // SAFETY: inside the header, 8-byte aligned; base and size in one store.
+        unsafe { ((self.mapped + guard_flat::WINDOW_AT) as *mut u64).write_volatile(guard_flat::window_word(&ranges).to_le()) };
         let table = (self.mapped + guard_flat::AT) as *mut u32;
         // SAFETY: `update` names pages below `PAGES`, inside the mapping (`HEAP_BYTES`), 4-byte aligned.
         guard_flat::update(&self.flat, &ranges, |page, word| unsafe { table.add(page).write_volatile(word.to_le()) });
@@ -210,6 +214,11 @@ mod tests {
         unsafe { *((at + offset) as *const u32) }
     }
 
+    fn read64(at: usize) -> u64 {
+        // SAFETY: as above.
+        unsafe { *(at as *const u64) }
+    }
+
     #[test]
     fn a_published_table_is_never_written_again_while_it_can_be_read() {
         let (_keep, at) = heap();
@@ -268,13 +277,17 @@ mod tests {
         let reach = |addr: u64| {
             // SAFETY: the flat table lies inside the heap.
             let table = unsafe { std::slice::from_raw_parts((at + guard_flat::AT) as *const u32, guard_flat::PAGES) };
-            guard_flat::reach(table, addr)
+            guard_flat::reach(table, read64(at + guard_flat::WINDOW_AT), addr)
         };
         let (a, b) = ((0x1000_0000, 0x4_0000), (0x2000_0000, 0x2_0000));
         p.publish_flat(vec![a, b]);
         assert_eq!((reach(a.0 + 8), reach(b.0), reach(a.0 + a.1)), (0x3_fff8, 0x2_0000, 0));
         // One goes, the other grows; the tables' own slots do not touch it.
+        let window = (0x5f_0000_0000, 516 << 30);
+        p.publish_flat(vec![(b.0, 0x8_0000), window]);
+        assert!(reach(window.0 + (460 << 30)) > 1 << 30);
         p.publish_flat(vec![(b.0, 0x8_0000)]);
+        assert_eq!(reach(window.0 + (460 << 30)), 0);
         for n in 0..GENERATIONS as u32 + 1 {
             p.publish(&table_of(n));
         }

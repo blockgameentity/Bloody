@@ -309,6 +309,7 @@ fn memory(table: &Table, count: u32, slot0: u64, header: u64) -> Mem {
     for (page, word) in flat {
         m.set(HEADER + (guard_flat::AT + 4 * page) as u64, 4, u64::from(word));
     }
+    m.set(HEADER + guard_flat::WINDOW_AT as u64, 8, guard_flat::window_word(table));
     let mut widest: Vec<(u64, u64)> = table.clone();
     widest.sort_by_key(|(_, span)| std::cmp::Reverse(*span));
     for (k, hot) in [HOT0_AT, HOT1_AT].into_iter().enumerate() {
@@ -514,6 +515,26 @@ fn reach_with_the_flat_table_matches_the_ranges() {
         mem.set(base + PROBE_OFFSET, 4, u64::from(SENTINEL));
         let out = sim::run_hooked(&module, &[], &mut mem);
         assert_eq!(out.vars.get(&v4).cloned(), Some(Val::Int(0)), "{base:#x}");
+    }
+    // The sparse window past the top: read all over it, refused on both sides of it, the table still answering below.
+    let window = (0x5f_0000_0000, 516u64 << 30);
+    let table = vec![(0x1000_0000, 0x10_0000), window];
+    for (base, want) in [
+        (window.0, true),
+        (window.0 + 0xf9c2_78d0, true),
+        (window.0 + 0x73_bad7_fe68, true),
+        (window.0 + (512 << 30) - 64, true),
+        (window.0 + (512 << 30), false),
+        (window.0 - 0x100, false),
+        (window.0 - (1 << 32), false),
+        (0x1000_8000, true),
+        (0x1010_0000, false),
+    ] {
+        let mut mem = memory(&table, 2, base, HEADER);
+        mem.set(base + PROBE_OFFSET, 4, u64::from(SENTINEL));
+        let out = sim::run_hooked(&module, &[], &mut mem);
+        let want = if want { i64::from(SENTINEL) } else { 0 };
+        assert_eq!(out.vars.get(&v4).cloned(), Some(Val::Int(want as _)), "{base:#x}");
     }
     assert_eq!(control_of(&module, "ptr_check_reach"), Some(INLINE));
     a_range_below_the_address_floor_gives_no_reach();

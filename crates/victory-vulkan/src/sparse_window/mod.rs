@@ -133,6 +133,9 @@ struct Window {
     pad_bytes: u64,
     buffer: vk::Buffer,
     base: u64,
+    /// Bytes of the buffer before window offset 0, which put `base` on a 4 GiB boundary: added where an offset meets the
+    /// buffer itself ([`bind`]'s one call, [`buffer_info`]) and nowhere else.
+    lead: u64,
     /// The sparse buffer's `memoryTypeBits`: memory of another type is refused ([`plan::type_ok`]).
     type_bits: u32,
     /// Timeline semaphore signaled by every `vkQueueBindSparse` batch (zero CPU fence stall).
@@ -245,16 +248,20 @@ fn create(device: &Device) -> Option<Window> {
     // Default origin is 0 so the entire `[0, 512 GiB)` title reservation space fits directly.
     let origin = gib("VICTORY_SPARSE_ORIGIN_GIB").unwrap_or(0);
     let raw = device.device();
-    let pad = if direct_requested() {
+    // Never bound: an access that starts in the window's last bytes ends in the buffer (`guard_flat::window_word`).
+    let pad = {
         let p = victory_shader::emit::SPARSE_PAD_BYTES;
         let max_b = device.extensions.sparse.max_buffer_size;
         if max_b == 0 || size.saturating_add(p) <= max_b { p } else { 0 }
-    } else {
-        0
+    };
+    // Room to start the window on a 4 GiB boundary: the guard then tells its addresses by their high dword alone.
+    let slack = {
+        let max_b = device.extensions.sparse.max_buffer_size;
+        if max_b == 0 || size + pad + (4 << 30) <= max_b { 4 << 30 } else { 0 }
     };
     let shared = device.compute_sharing_families();
     let mut info = vk::BufferCreateInfo::default()
-        .size(size + pad)
+        .size(size + pad + slack)
         .flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY)
         .usage(
             vk::BufferUsageFlags::STORAGE_BUFFER
@@ -286,9 +293,11 @@ fn create(device: &Device) -> Option<Window> {
     let page = req.alignment;
     let address = vk::BufferDeviceAddressInfo::default().buffer(buffer);
     // SAFETY: made with SHADER_DEVICE_ADDRESS.
-    let base = unsafe { raw.get_buffer_device_address(&address) };
+    let start = unsafe { raw.get_buffer_device_address(&address) };
+    let lead = if slack == 0 { 0 } else { start.next_multiple_of(4 << 30) - start };
+    let base = start + lead;
     let timeline = Timeline::new(device).ok()?;
-    crate::sanitize::imported(base, size);
+    crate::sanitize::imported(base, size + pad);
     for &(at, len) in POOLS.lock().iter() {
         log_pool(&Geometry { origin, size, page }, at, len);
     }
@@ -306,6 +315,7 @@ fn create(device: &Device) -> Option<Window> {
         pad_bytes: pad,
         buffer,
         base,
+        lead,
         type_bits: req.memory_type_bits,
         timeline,
         next_signal: AtomicU64::new(0),
