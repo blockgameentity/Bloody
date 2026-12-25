@@ -93,7 +93,9 @@ fn finish(
     super::const_fold_late::apply(&mut spirv);
     super::private_promote::apply(&mut spirv);
     super::late_gvn::apply(&mut spirv);
+    super::known_range::apply(&mut spirv);
     super::cfg_simplify::apply(&mut spirv);
+    super::zero_redirect::apply(&mut spirv);
     super::call_free::apply(stage, &mut spirv);
     if interlock {
         match super::interlock::wrap(&spirv) {

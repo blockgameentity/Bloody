@@ -36,6 +36,13 @@ pub const PAGES: usize = ((TOP_HIGH as u64) << (32 - PAGE_BITS)) as usize;
 /// within the 8 MiB a load instruction's immediate offset can name, or each lookup adds it in two instructions.
 pub const AT: usize = 64 << 10;
 
+/// Byte offset from the header of bytes that are never written and always 0, before the table: what a refused load reads
+/// under `VICTORY_ZERO_REDIRECT`.
+pub const ZEROS_AT: usize = 4 << 10;
+
+/// Bytes of them.
+pub const ZEROS_BYTES: usize = AT - ZEROS_AT;
+
 const _: () = assert!(AT + PAGES * 4 <= 8 << 20);
 
 /// Byte offset in the guard's header of the window's word, one `u64` ([`window_word`]).

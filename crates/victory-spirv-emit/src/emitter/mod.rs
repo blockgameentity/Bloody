@@ -151,6 +151,8 @@ pub(crate) mod late_gvn;
 pub(crate) mod private_promote;
 pub(crate) mod sampler_hoist;
 pub(crate) mod switch;
+mod known_range;
+mod zero_redirect;
 pub(crate) mod scalar_opt;
 pub(crate) mod flag_pack;
 #[cfg(test)]

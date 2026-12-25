@@ -366,6 +366,9 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **A counter many workgroups add to must be in video memory (2026-12-25, gate G27, `VICTORY_SHARED_COUNTERS`, default on, runtime): 28 ns an add in system memory, one after the other.**
   91 kernels of a frame did that. New prices, the first valid paired A/B inside one load (`--ab-variants`, with `VICTORY_WARM_RUNS`) and its verdicts (legacy multiply, cheap bounds: not worth more work):
   `docs/status/shared-counters-2026-12-25.md`.
+- **Refused loads read a zero page, and compares with a known answer are gone (2026-12-25, `VICTORY_ZERO_REDIRECT`, `VICTORY_KNOWN_RANGE`, default on, keyed;
+  `VICTORY_SPILL_LANES` and `VICTORY_IMAGE_QUERY_NESTED` are on now too).** ~7 % less machine code in the heavy kernels; frame time not proved (one load, void). Which other
+  switches were priced and left off: `docs/status/zero-redirect-known-range-2026-12-25.md`.
 - **A run could lose 3.7 ms a frame by luck (2026-12-25, fixed): counters whose host copy was rewritten once went back to system memory for the run.** Read `vram_shadow.demoted.edge_write` and
   `vram_shadow.shared.*` before you compare two runs. Constants in system memory cost nothing (gate G29), and the title heap cannot live in video memory (G24: CPU reads 55 MB/s). `docs/status/counter-luck-2026-12-25.md`.
 - **`cargo xtask build-pgo` gave no gain (w281/w282, 2026-12-25): the record hooks wait for memory, not for instructions.** Exact execution counts of our own functions: load its

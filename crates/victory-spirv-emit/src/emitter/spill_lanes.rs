@@ -8,7 +8,7 @@
 //! variable, so the faithful form of such a slot is one more per-invocation
 //! variable, stored and loaded like the SGPR it holds.
 //!
-//! By default only the lanes `>= host_lanes` of a split wave64 (wave64 on a
+//! Without the switch only the lanes `>= host_lanes` of a split wave64 (wave64 on a
 //! 32-lane host) take that form (they have no host lane at all); the rest go
 //! through `write_lane` (a select on "this invocation is lane k") and
 //! `read_lane` (`OpGroupNonUniformShuffle` of lane k in the *own* subgroup).
@@ -19,19 +19,20 @@
 //! as `CS_SkyRadianceCache_Camera_Gather` does) is only written by invocation
 //! k when k is active, and the shuffle then reads an inactive invocation (UB).
 //!
-//! `VICTORY_SPILL_LANES=1` (default off; keyed in both shader caches) gives
+//! `VICTORY_SPILL_LANES` (default on since 2026-12-25, `=0` off; keyed in both shader caches) gives
 //! every constant lane of a pure spill VGPR the variable form, on every host
 //! width and for wave32 programs too. On a 64-lane host (the Steam Deck) it
-//! is the same rewrite: no exchange is needed there either.
+//! is the same rewrite: no exchange is needed there either. On by default for both reasons: `ffdf73bd` matches the
+//! console with it and reads inactive lanes without, and `3036945a` is 22 % shorter.
 
 use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{Program, Reg};
 
 use super::wave;
 
-/// Whether `VICTORY_SPILL_LANES=1` (default off).
+/// Whether `VICTORY_SPILL_LANES` is on (the default).
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("VICTORY_SPILL_LANES").is_some_and(|v| v == "1")
+    super::switch::default_on("VICTORY_SPILL_LANES")
 }
 
 /// The `(vgpr, lane)` slots of `ir` that become function variables: the

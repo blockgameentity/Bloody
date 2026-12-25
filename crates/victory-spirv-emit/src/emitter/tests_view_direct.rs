@@ -26,6 +26,8 @@ const REACH: u64 = 32;
 pub(super) struct Mem {
     bytes: BTreeMap<u64, u8>,
     pub(super) stores: Vec<(u64, u64)>,
+    /// Every address loaded.
+    pub(super) loads: Vec<u64>,
     /// `DATA`'s slot is stamped with this address (a stale one is outside every range).
     view_at: u64,
 }
@@ -35,7 +37,7 @@ impl Mem {
     /// [`DATA`] and `0x0101_0101 * (k + 1)` at [`ROOT`], and a guard table admitting the descriptor table,
     /// `REACH` bytes of each, through the hot pairs (`hot`) or the search alone.
     pub(super) fn new(len: u32, tag: bool, hot: bool, view_at: u64) -> Mem {
-        let mut m = Mem { bytes: BTreeMap::new(), stores: Vec::new(), view_at };
+        let mut m = Mem { bytes: BTreeMap::new(), stores: Vec::new(), loads: Vec::new(), view_at };
         m.set(TABLE, 4, if tag { 0x4549_5676 } else { 0 });
         m.set(TABLE + 12, 4, u64::from(len));
         m.set(TABLE + 16, 8, view_at);
@@ -45,6 +47,10 @@ impl Mem {
         }
         let ranges = [(TABLE, 0x1000), (DATA, REACH), (ROOT, REACH)];
         m.set(HEADER, 8, GUARD);
+        // The flat table, for a module that asks for it (`VICTORY_GUARD_FLAT=1`).
+        victory_shader::guard_flat::update(&[], &ranges, |page, word| {
+            m.set(HEADER + (victory_shader::guard_flat::AT + 4 * page) as u64, 4, u64::from(word));
+        });
         for (i, (base, span)) in ranges.iter().enumerate() {
             m.set(GUARD + 16 * i as u64, 8, *base);
             m.set(GUARD + 16 * i as u64 + 8, 8, *span);
@@ -74,6 +80,7 @@ impl Hooks for Mem {
         Some(words)
     }
     fn load(&mut self, address: u64, bytes: u32) -> u64 {
+        self.loads.push(address);
         // Unwritten data bytes read as a pattern, not 0, so a refused access is told from a read
         // of nothing; unwritten guard/descriptor bytes read 0.
         let data = |a: u64| (DATA..DATA + 0x100).contains(&a) || (ROOT..ROOT + 0x100).contains(&a);

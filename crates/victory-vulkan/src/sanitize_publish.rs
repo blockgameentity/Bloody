@@ -56,7 +56,7 @@ pub const SLOTS_AT: usize = guard_flat::AT + guard_flat::PAGES * 4;
 /// Bytes of the whole heap the publisher needs.
 pub const HEAP_BYTES: usize = SLOTS_AT + GENERATIONS * SLOT_BYTES;
 
-const _: () = assert!(HEADER_BYTES <= guard_flat::AT && SLOTS_AT.is_multiple_of(256));
+const _: () = assert!(HEADER_BYTES <= guard_flat::ZEROS_AT && SLOTS_AT.is_multiple_of(256));
 
 /// Writes the flat table of `ranges` (sorted, disjoint `(base, span)`) into the zeroed heap image `heap`: for a fixture
 /// that lays the heap out by hand.
@@ -100,10 +100,9 @@ impl Publisher {
     /// `mapped` must be a live, writable, 8-byte-aligned mapping of
     /// [`HEAP_BYTES`] bytes that outlives the publisher.
     pub unsafe fn new(mapped: usize, address: u64) -> Self {
-        // SAFETY: the caller's mapping covers the header and the flat table.
+        // SAFETY: the caller's mapping covers the header, the zeros and the flat table.
         unsafe {
-            std::ptr::write_bytes(mapped as *mut u8, 0, HEADER_BYTES);
-            std::ptr::write_bytes((mapped + guard_flat::AT) as *mut u8, 0, guard_flat::PAGES * 4);
+            std::ptr::write_bytes(mapped as *mut u8, 0, SLOTS_AT);
         }
         Self { mapped, address, published: 0, flat: Vec::new() }
     }

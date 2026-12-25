@@ -1,5 +1,5 @@
 //! Nested-guard sibling CSE helpers for [`super::image_query_cse`]
-//! (`VICTORY_IMAGE_QUERY_NESTED`, keyed, default off; `=0` off, `=1` on).
+//! (`VICTORY_IMAGE_QUERY_NESTED`, keyed, default on since 2026-12-25; `=0` off).
 //!
 //! `dref_share` places each shadow-map lookup's software gather and `OpImageQuerySizeLod` two
 //! selection levels deep:
@@ -24,9 +24,9 @@ use super::image_query_cse::{Block, Guard, PendingPhi};
 /// Maximum nesting depth tracked for nested sibling-guard offers (1 = single-level only).
 const MAX_GUARD_DEPTH: usize = 4;
 
-/// `VICTORY_IMAGE_QUERY_NESTED=1` enables nested sibling-guard CSE (`=0` / unset = off).
+/// Whether nested sibling-guard CSE is on (the default).
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("VICTORY_IMAGE_QUERY_NESTED").is_some_and(|v| v == "1")
+    super::switch::default_on("VICTORY_IMAGE_QUERY_NESTED")
 }
 
 /// One level in a nested guard chain, ordered outer -> inner.

@@ -284,10 +284,9 @@ impl Recorder {
         // rather than admitted against a stale base.
         match victory_vulkan::sanitize::open(ring.device()) {
             Ok(()) => {}
-            // A direct-mode module folds addresses into the window: without it
-            // (and its base in the header) the first access would fault the card.
-            Err(e) if victory_vulkan::sparse_window::direct_requested() => return Err(e),
-            Err(e) => tracing::warn!(why = %e, "VICTORY_PTR_CHECK: no range table"),
+            // Without the table a module's first refused access would fault the card: it reads the zeros beside the
+            // header (`VICTORY_ZERO_REDIRECT`), and a direct-mode module folds addresses into the window.
+            Err(e) => return Err(e),
         }
         if let Err(e) = victory_vulkan::table_mirror::open(ring.device()) {
             tracing::warn!(why = %e, "VICTORY_TABLE_MIRROR: no mirror, root tables stay in host memory");
