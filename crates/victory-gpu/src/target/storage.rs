@@ -279,6 +279,15 @@ pub(crate) fn storage_view(
         TARGETS.with_ref(key, |t| std::sync::Arc::clone(&t.image))?
     };
     if !img.supports_storage() {
+        if !img.is_depth() {
+            static NO_STORAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = NO_STORAGE.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::warn!(n, resource = format_args!("{key:#x}"), format = ?img.description().format,
+                    "storage view requested on non-depth image without STORAGE usage");
+            }
+            return None;
+        }
         return super::depth_twin::storage_view_for_depth(device, key, &img, view_dxgi, first, shape);
     }
     if let Some((ptr, desc)) = crate::resource::texture_memory(resource) {
