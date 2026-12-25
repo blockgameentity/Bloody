@@ -152,6 +152,8 @@ const KEYED: &[&str] = &[
     "VICTORY_LANE_UNIFORM",
     // `1`: nested-guard sibling CSE for `OpImageQuery*` and derived ops (`emitter/image_query_nested.rs`).
     "VICTORY_IMAGE_QUERY_NESTED",
+    // `1`: in-loop per-cluster dedup/hoist of speculable resolves before `inline_loops` (`emitter/inloop_lca.rs`).
+    "VICTORY_INLOOP_RESOLVE_LCA",
     // `1`: bit-pack constant-only structured-CFG Function int flag variables into uint32 words (`emitter/flag_pack.rs`).
     "VICTORY_FLAG_PACK",
     // `0`: the parameter block is not declared `NonWritable` (`module.rs`).
