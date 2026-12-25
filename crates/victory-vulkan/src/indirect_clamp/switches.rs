@@ -57,3 +57,19 @@ pub(crate) fn merge() -> bool {
     static ON: AtomicU8 = AtomicU8::new(0);
     read(&ON, "VICTORY_CLAMP_MERGE")
 }
+
+/// `VICTORY_CLAMP_BIG_TABLE`: passes with more than 13 slots or multiple batches sharing an anchor
+/// run as one compute dispatch reading a device-buffer table from an upload ring (default on,
+/// `=0` keeps the 13-slot push-constant table per batch).
+pub(crate) fn big_table() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    read(&ON, "VICTORY_CLAMP_BIG_TABLE")
+}
+
+/// `VICTORY_CLAMP_DEDUP`: reuse an already-clamped ring copy when an indirect command reads the
+/// same source range and nothing in between may have written it (default on, `=0` clamps again).
+pub(crate) fn dedup() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    read(&ON, "VICTORY_CLAMP_DEDUP")
+}
+

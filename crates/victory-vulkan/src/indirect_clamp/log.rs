@@ -27,6 +27,9 @@ pub(super) static GROUPS: AtomicU64 = AtomicU64::new(0);
 /// `vkCmdDispatch` calls the batches recorded, and those of them with a range table ([`super::table`]).
 pub(super) static DISPATCHES: AtomicU64 = AtomicU64::new(0);
 pub(super) static TABLE_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+pub(super) static BIG_TABLE_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+pub(super) static DEDUP_GROUPS: AtomicU64 = AtomicU64::new(0);
+pub(super) static DEDUP_BATCHES: AtomicU64 = AtomicU64::new(0);
 pub(super) static RECORDS: AtomicU64 = AtomicU64::new(0);
 pub(super) static SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// Indirect commands that got no batch because their pipeline bind was null ([`super::null_skip`]).
@@ -58,6 +61,9 @@ pub fn fields() -> Vec<(&'static str, u64)> {
         ("indirect.clamp_groups", GROUPS.load(Relaxed)),
         ("indirect.clamp_dispatches", DISPATCHES.load(Relaxed)),
         ("indirect.clamp_table_dispatches", TABLE_DISPATCHES.load(Relaxed)),
+        ("indirect.clamp_big_table_dispatches", BIG_TABLE_DISPATCHES.load(Relaxed)),
+        ("indirect.clamp_dedup_groups", DEDUP_GROUPS.load(Relaxed)),
+        ("indirect.clamp_dedup_batches", DEDUP_BATCHES.load(Relaxed)),
         ("indirect.clamp_records", RECORDS.load(Relaxed)),
         ("indirect.clamp_skipped", SKIPPED.load(Relaxed)),
         ("indirect.clamp_skipped_null", SKIPPED_NULL.load(Relaxed)),

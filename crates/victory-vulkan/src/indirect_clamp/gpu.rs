@@ -10,13 +10,18 @@ use ash::vk::Handle as _;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 
-use super::log::{Args, BATCHES, DISPATCHES, DRAW_BATCHES, GROUPS, Note, RECORDS, SAMPLES, TABLE_DISPATCHES, account};
+use super::big_table::{self, ENTRY_BYTES, ENTRY_WORDS, EntrySpec};
+use super::dedup::RingCursor;
+use super::log::{
+    Args, BATCHES, BIG_TABLE_DISPATCHES, DISPATCHES, DRAW_BATCHES, GROUPS, Note, RECORDS, SAMPLES, TABLE_DISPATCHES,
+    account,
+};
 pub use super::log::{Namer, set_namer};
 pub use super::replay::Replay;
 use super::shader::{PUSH_BYTES, SPIRV};
-use super::pipelines::{pipeline, push_layout, table_pipeline};
+use super::pipelines::{big_table_pipeline, pipeline, push_layout, table_pipeline};
 use super::table::{self, Addresses, Rule, Targets};
-use super::{Batch, Kind, Limits, Map};
+use super::{Batch, Group, Kind, Limits, Map};
 use crate::command::{Barrier, CommandBuffer};
 use crate::device::Device;
 use crate::heap::Heap;
@@ -25,7 +30,11 @@ use crate::stream_opt::WorkStages;
 
 /// Scratch ring bytes: a batch is 12 bytes a record, so even a 479-draw run
 /// is a few KiB; the ring is only a landing area that is reused at once.
-const RING_BYTES: u64 = 8 << 20;
+pub(crate) const RING_BYTES: u64 = 8 << 20;
+/// Headroom kept before a wrapped cursor may overwrite a dedup-reused ring copy.
+pub(crate) const RING_MARGIN: u64 = RING_BYTES / 4;
+/// Upload ring bytes for `big_table` entry tables (48 bytes/entry, ~174k entries).
+const TABLE_RING_BYTES: u64 = 8 << 20;
 /// Statistics slots; a batch takes the next one, modulo.
 const SLOTS: usize = 1024;
 /// Bytes of one slot: four counter words (`clamped`/absurd, zeroed, count
@@ -73,11 +82,15 @@ pub(super) struct Resources {
     /// The range-table shader and its wider layout (`VICTORY_CLAMP_TABLE`, [`table`]); `None`
     /// records one push and dispatch a range.
     table: Option<(vk::PipelineLayout, vk::Pipeline)>,
+    /// Extended upload-ring range-table shader (`VICTORY_CLAMP_BIG_TABLE`, [`big_table`]).
+    big_table: Option<(vk::PipelineLayout, vk::Pipeline)>,
+    table_ring: Option<Heap>,
+    table_cursor: Mutex<u64>,
     /// `VICTORY_INDIRECT_DRAW_MAX` as the shader's total.
     draw_total: u64,
     ring: Heap,
     stats: Heap,
-    cursor: AtomicU64,
+    cursor: Mutex<RingCursor>,
     slot: AtomicU64,
     mesh: Limits,
     dispatch: Limits,
@@ -159,17 +172,42 @@ fn build(device: &Device) -> Result<Resources, String> {
     let (mesh, dispatch) = limits(device);
     let draw_total = super::draw::total(super::draw::draw_max());
     let table = table_pipeline(device);
-    tracing::info!(?mesh, ?dispatch, draw_total, draws = draw_pipeline.is_some(), table = table.is_some(), "indirect clamp ready");
+    let (big_table, table_ring) = match big_table_pipeline(device) {
+        Some(pipe) => match unsafe { device.heap(Class::Upload, TABLE_RING_BYTES) } {
+            Ok(heap) if heap.address().is_some() && heap.pointer().is_some() => (Some(pipe), Some(heap)),
+            Ok(_) => {
+                tracing::warn!("indirect clamp: big range-table upload ring has no address or mapping");
+                (None, None)
+            }
+            Err(why) => {
+                tracing::warn!(%why, "indirect clamp: no big range-table upload ring");
+                (None, None)
+            }
+        },
+        None => (None, None),
+    };
+    tracing::info!(
+        ?mesh,
+        ?dispatch,
+        draw_total,
+        draws = draw_pipeline.is_some(),
+        table = table.is_some(),
+        big_table = big_table.is_some(),
+        "indirect clamp ready"
+    );
     Ok(Resources {
         device_raw: raw.handle().as_raw(),
         layout,
         pipeline: main,
         draw_pipeline,
         table,
+        big_table,
+        table_ring,
+        table_cursor: Mutex::new(0),
         draw_total,
         ring,
         stats,
-        cursor: AtomicU64::new(0),
+        cursor: Mutex::new(RingCursor::default()),
         slot: AtomicU64::new(0),
         mesh,
         dispatch,
@@ -208,28 +246,51 @@ impl Resources {
         self.ring.buffer()
     }
 
-    /// `(offset, wrapped)`: the ring restarted at 0, so its old contents may still be read.
-    pub(super) fn alloc(&self, bytes: u64) -> Option<(u64, bool)> {
+    pub(super) fn has_big_table(&self) -> bool {
+        self.big_table.is_some() && self.table_ring.is_some()
+    }
+
+    pub(super) fn ring_cursor(&self) -> RingCursor {
+        *self.cursor.lock()
+    }
+
+    /// `(offset, wrapped, epoch)`: if `wrapped`, the ring restarted at 0, so older contents may still be read.
+    pub(super) fn alloc_epoch(&self, bytes: u64) -> Option<(u64, bool, u64)> {
         if bytes > RING_BYTES / 2 {
             return None;
         }
-        let mut cur = self.cursor.load(Relaxed);
-        loop {
-            let (at, next, wrapped) = if cur + bytes > RING_BYTES {
-                (0, bytes, true)
-            } else {
-                (cur, cur + bytes, false)
-            };
-            match self.cursor.compare_exchange_weak(
-                cur,
-                next,
-                std::sync::atomic::Ordering::AcqRel,
-                Relaxed,
-            ) {
-                Ok(_) => return Some((at, wrapped)),
-                Err(actual) => cur = actual,
-            }
+        let mut cur = self.cursor.lock();
+        let (at, wrapped) = if cur.offset + bytes > RING_BYTES {
+            cur.epoch = cur.epoch.wrapping_add(1);
+            cur.offset = bytes;
+            (0, true)
+        } else {
+            let at = cur.offset;
+            cur.offset += bytes;
+            (at, false)
+        };
+        Some((at, wrapped, cur.epoch))
+    }
+
+    fn alloc_table(&self, entries: usize) -> Option<(u64, *mut u32)> {
+        let bytes = entries as u64 * ENTRY_BYTES;
+        if bytes == 0 || bytes > TABLE_RING_BYTES / 2 {
+            return None;
         }
+        let heap = self.table_ring.as_ref()?;
+        let base_addr = heap.address()?;
+        let base_ptr = heap.pointer()?.as_ptr();
+        let mut cur = self.table_cursor.lock();
+        let off = if *cur + bytes > TABLE_RING_BYTES {
+            *cur = bytes;
+            0
+        } else {
+            let off = *cur;
+            *cur += bytes;
+            off
+        };
+        // SAFETY: `off + bytes <= TABLE_RING_BYTES`, and `ENTRY_BYTES` (48) is a multiple of 4.
+        Some((base_addr + off, unsafe { base_ptr.add(off as usize).cast::<u32>() }))
     }
 }
 
@@ -319,6 +380,175 @@ pub(crate) fn address(device: &Device, buffer: vk::Buffer) -> u64 {
     unsafe { device.device().get_buffer_device_address(&info) }
 }
 
+/// One group scheduled to run in a clamp pass with its final ring offsets.
+#[derive(Clone, Copy)]
+pub(super) struct ActiveGroup<'a> {
+    pub(super) group: &'a Group,
+    /// Absolute offset inside the scratch ring.
+    pub(super) dst: u64,
+    /// Absolute offset of the clamped count word inside the scratch ring (0 when uncounted).
+    pub(super) count_dst: u64,
+}
+
+/// One batch's active (non-deduped) groups inside a clamp pass.
+pub(super) struct ActiveBatch<'a, 'g> {
+    pub(super) batch: &'a Batch,
+    pub(super) groups: &'g [ActiveGroup<'a>],
+    /// Original batch base offset when all groups are present at their relative offsets.
+    pub(super) batch_base: Option<u64>,
+}
+
+fn alloc_stats<F: FnMut(vk::Buffer) -> u64>(
+    res: &Resources,
+    batch: &Batch,
+    groups: &[ActiveGroup<'_>],
+    writers: &[u64],
+    addr: &mut Addresses<F>,
+) -> u64 {
+    let slot = res.slot.fetch_add(1, Relaxed) as usize % SLOTS;
+    let mut seen = [0u32; 4];
+    if let Some(p) = res.stats.pointer() {
+        for (k, s) in seen.iter_mut().enumerate() {
+            // SAFETY: inside the mapped statistics heap.
+            *s = unsafe {
+                p.as_ptr().cast::<u32>().add(slot * (SLOT_BYTES as usize / 4) + k).read_volatile()
+            };
+        }
+    }
+    res.notes.lock()[slot] = Some(Note {
+        kind: batch.kind,
+        writers: SmallVec::from_slice(writers),
+        consumers: SmallVec::from_slice(&batch.consumers),
+        seen,
+        args: Args::new(groups.iter().map(|ag| (addr.of(ag.group.src) + ag.group.src_offset, ag.group.records))),
+    });
+    res.stats.address().unwrap_or(0) + slot as u64 * SLOT_BYTES
+}
+
+fn account_batch(kind: Kind, groups: &[ActiveGroup<'_>]) {
+    BATCHES.fetch_add(1, Relaxed);
+    if kind == Kind::Draw {
+        DRAW_BATCHES.fetch_add(1, Relaxed);
+    }
+    GROUPS.fetch_add(groups.len() as u64, Relaxed);
+    RECORDS.fetch_add(groups.iter().map(|ag| u64::from(ag.group.records)).sum::<u64>(), Relaxed);
+}
+
+/// Records all batches of one clamp pass (between its shared pre and post barriers).
+/// Uses `big_table` when `batches.len() > 1` or total table slots exceed `table::SLOTS`.
+pub(super) fn record_pass(
+    commands: &CommandBuffer<'_>,
+    res: &Resources,
+    batches: &[ActiveBatch<'_, '_>],
+    writers: &[u64],
+    addr_cache: &mut Map<vk::Buffer, u64>,
+    bound: &mut vk::Pipeline,
+) {
+    if batches.is_empty() {
+        return;
+    }
+    let total_slots: usize = batches
+        .iter()
+        .map(|b| b.groups.iter().map(|ag| 1 + usize::from(ag.group.count.is_some())).sum::<usize>())
+        .sum();
+    let total_entries: usize = batches.iter().map(|b| b.groups.len()).sum();
+    if res.has_big_table()
+        && (batches.len() > 1 || total_slots > table::SLOTS)
+        && record_big_table(commands, res, batches, total_entries, writers, addr_cache, bound)
+    {
+        return;
+    }
+    for ab in batches {
+        if let Some(base) = ab.batch_base {
+            record(commands, res, ab.batch, base, writers, addr_cache, bound);
+        } else {
+            let mini = Batch {
+                start: ab.batch.start,
+                kind: ab.batch.kind,
+                groups: ab
+                    .groups
+                    .iter()
+                    .map(|ag| Group { dst: ag.dst, count_dst: ag.count_dst, ..*ag.group })
+                    .collect(),
+                bytes: 0,
+                consumers: ab.batch.consumers.clone(),
+                records: None,
+            };
+            record(commands, res, &mini, 0, writers, addr_cache, bound);
+        }
+    }
+}
+
+fn record_big_table(
+    commands: &CommandBuffer<'_>,
+    res: &Resources,
+    batches: &[ActiveBatch<'_, '_>],
+    total_entries: usize,
+    writers: &[u64],
+    addr_cache: &mut Map<vk::Buffer, u64>,
+    bound: &mut vk::Pipeline,
+) -> bool {
+    let Some((layout, pipeline)) = res.big_table else { return false };
+    let ring_base = res.ring.address().unwrap_or(0);
+    let mut specs = SmallVec::<[EntrySpec; 32]>::with_capacity(total_entries);
+    for ab in batches {
+        for ag in ab.groups {
+            let spec = EntrySpec {
+                kind: ab.batch.kind,
+                src: ag.group.src,
+                src_offset: ag.group.src_offset,
+                dst: ring_base + ag.dst,
+                stats: 0,
+                count: ag.group.count,
+                count_dst: if ag.group.count.is_some() { ring_base + ag.count_dst } else { 0 },
+                records: ag.group.records,
+                words: ag.group.words,
+            };
+            if !big_table::can_encode(&spec) {
+                return false;
+            }
+            specs.push(spec);
+        }
+    }
+    let Some((table_addr, table_ptr)) = res.alloc_table(specs.len()) else { return false };
+    let device = commands.backend_device();
+    let mut addr = Addresses::new(|buffer| {
+        if buffer == vk::Buffer::null() {
+            return 0;
+        }
+        *addr_cache.entry(buffer).or_insert_with(|| address(device, buffer))
+    });
+    let mut cursor = 0usize;
+    for ab in batches {
+        let stats_addr = alloc_stats(res, ab.batch, ab.groups, writers, &mut addr);
+        for spec in &mut specs[cursor..cursor + ab.groups.len()] {
+            spec.stats = stats_addr;
+        }
+        cursor += ab.groups.len();
+        account_batch(ab.batch.kind, ab.groups);
+    }
+    let raw = device.device();
+    let cb = commands.raw();
+    if *bound != pipeline {
+        *bound = pipeline;
+        // SAFETY: recording is open outside a pass; pipeline and layout match.
+        unsafe { raw.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline) };
+    }
+    let rules = big_table::Rules { mesh: res.mesh, dispatch: res.dispatch, draw_total: res.draw_total };
+    // SAFETY: `alloc_table` reserved `specs.len() * ENTRY_BYTES` in the mapped upload ring.
+    let table_out = unsafe { std::slice::from_raw_parts_mut(table_ptr, specs.len() * ENTRY_WORDS) };
+    let made = big_table::dispatches(&specs, table_addr, table_out, &rules, &mut addr, |push, groups| {
+        // SAFETY: push block matches `big_table::PUSH_BYTES`; upload writes precede submit.
+        unsafe {
+            raw.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, push);
+            raw.cmd_dispatch(cb, groups, 1, 1);
+        }
+    });
+    DISPATCHES.fetch_add(u64::from(made), Relaxed);
+    BIG_TABLE_DISPATCHES.fetch_add(u64::from(made), Relaxed);
+    true
+}
+
 /// Records `batch`'s dispatches, its copies landing at `base` of the ring. The barriers around them
 /// are the caller's ([`super::replay`]).
 pub(super) fn record(
@@ -344,26 +574,13 @@ pub(super) fn record(
         }
         *addr_cache.entry(buffer).or_insert_with(|| address(device, buffer))
     });
-    let slot = res.slot.fetch_add(1, Relaxed) as usize % SLOTS;
-    // The slot may be reused: remember what it already holds.
-    let mut seen = [0u32; 4];
-    if let Some(p) = res.stats.pointer() {
-        for (k, s) in seen.iter_mut().enumerate() {
-            // SAFETY: inside the mapped statistics heap.
-            *s = unsafe {
-                p.as_ptr().cast::<u32>().add(slot * (SLOT_BYTES as usize / 4) + k).read_volatile()
-            };
-        }
-    }
-    res.notes.lock()[slot] = Some(Note {
-        kind: batch.kind,
-        writers: SmallVec::from_slice(writers),
-        consumers: SmallVec::from_slice(&batch.consumers),
-        seen,
-        args: Args::new(batch.groups.iter().map(|g| (addr.of(g.src) + g.src_offset, g.records))),
-    });
+    let active: SmallVec<[ActiveGroup<'_>; 16]> = batch
+        .groups
+        .iter()
+        .map(|g| ActiveGroup { group: g, dst: base + g.dst, count_dst: base + g.count_dst })
+        .collect();
+    let stats_addr = alloc_stats(res, batch, &active, writers, &mut addr);
     let ring_addr = res.ring.address().unwrap_or(0) + base;
-    let stats_addr = res.stats.address().unwrap_or(0) + slot as u64 * SLOT_BYTES;
     let raw = device.device();
     let cb = commands.raw();
     if *bound != pipeline {
@@ -384,14 +601,5 @@ pub(super) fn record(
     if res.table.is_some() {
         TABLE_DISPATCHES.fetch_add(u64::from(made), Relaxed);
     }
-    BATCHES.fetch_add(1, Relaxed);
-    if batch.kind == Kind::Draw {
-        DRAW_BATCHES.fetch_add(1, Relaxed);
-    }
-    GROUPS.fetch_add(batch.groups.len() as u64, Relaxed);
-    RECORDS.fetch_add(
-        batch.groups.iter().map(|g| u64::from(g.records)).sum::<u64>(),
-        Relaxed,
-    );
+    account_batch(batch.kind, &active);
 }
-
