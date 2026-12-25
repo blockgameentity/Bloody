@@ -45,3 +45,12 @@ directory, miss: 1.66 1.63 0.95 2.81 2.56 3.49 6.58; flat: 1.28 1.28 0.95 2.28 2
 
 Wide loads take 14-23 % of the load instructions out of the five big kernels (`225f7456`: 225 -> 181) and change neither their path nor the
 small kernels' time beyond noise: kept because they cost nothing, no gain is claimed.
+
+## The first warm crashed the driver's compiler: our bug
+
+The warm for w274 ended with SIGSEGV in `libnvidia-gpucomp` on every try. Three of the 28 pipelines in flight did it alone, all quad-masked
+twins (`9e93b8cb9fa4a3a8` masks 7 and 8, `6962456be98f6e75` mask 4). `quad_mask_spirv::masked` splits the entry block for its test and left
+phis naming the old block as their predecessor: an invalid module (`spirv-val`: "is not a predecessor"). The old guard always ended the entry block
+with a branch of its own, so no phi ever came from it. Fixed: such a phi now names the block the mask rejoins. All 28 compile; 1,004 rewrites
+of 502 cached pixel shaders validate. A compiler crash is worth a `spirv-val` of the module *as the driver gets it* before anything else.
+`warm-inflight.txt` beside the built index lists what a warm is compiling; `scripts/warmd` prints it after a crash.

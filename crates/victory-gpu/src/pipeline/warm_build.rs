@@ -281,6 +281,15 @@ pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: 
     let completed: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let timed: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
     let finished = AtomicBool::new(false);
+    // `+ entry` before a compile, `- entry` after it: a crash inside the driver's compiler leaves the entries it was
+    // at, which `scripts/warmd` prints. Nothing else names them.
+    let journal = dir.as_deref().and_then(|d| std::fs::File::create(d.join("warm-inflight.txt")).ok()).map(Mutex::new);
+    let note = |mark: char, entry: &Entry| {
+        use std::io::Write;
+        if let Some(j) = &journal {
+            let _ = j.lock().write_all(format!("{mark} {}\n", entry.format()).as_bytes());
+        }
+    };
     let checkpoint = Duration::from_secs(
         std::env::var("VICTORY_WARM_CHECKPOINT_S").ok().and_then(|v| v.parse().ok()).unwrap_or(900),
     );
@@ -329,6 +338,7 @@ pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: 
                         let entry = &entries[i];
                         let _admitted = gate.enter();
                         let started = Instant::now();
+                        note('+', entry);
                         let outcome = catch_outcome(entry, || match entry {
                             Entry::Compute { hash } => match shader_of("compute", hash) {
                                 Some(sh) => usize::from(!super::compute::warm(vec![sh])),
@@ -342,6 +352,7 @@ pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: 
                                 }
                             }
                         });
+                        note('-', entry);
                         if outcome == 0 {
                             super::slow_list::note(&entry.format(), started.elapsed());
                         }

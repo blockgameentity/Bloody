@@ -165,3 +165,40 @@ fn the_demoting_variant_validates_and_never_kills() {
         assert!(!t.contains("OpKill"), "{t}");
     }
 }
+
+/// A phi fed by the entry block: after the split its value comes from the block the mask rejoins. Left alone the
+/// module is invalid and NVIDIA's compiler crashes on it (2026-12-25, `9e93b8cb9fa4a3a8`).
+#[test]
+fn a_phi_from_the_entry_block_follows_the_split() {
+    let mut module = Module::new(Stage::Pixel);
+    let v4 = module.f32_vecs[2];
+    let out = module.output_at(0, v4);
+    let coord = module.builtin(BuiltIn::FragCoord, v4);
+    let plain = module.finish("main", |b, function| {
+        let (f32_, bool_) = (b.float(32), b.bool());
+        let v4 = b.vector(f32_, 4);
+        let at = b.load(v4, coord.id);
+        let x = b.composite_extract(f32_, at, 0);
+        let (zero, one) = (b.constant_f32(0.0), b.constant_f32(1.0));
+        let near = b.ford_less_than(bool_, x, one);
+        let start = b.current_label().expect("inside a block");
+        let start = b.at(start);
+        let [then, done] = [(); 2].map(|()| b.reserve_label().label);
+        let (then_block, done_block) = (b.at(then), b.at(done));
+        b.selection_merge(done_block, 0);
+        b.branch_conditional(near, then_block, done_block);
+        b.label(then);
+        let sum = b.fadd(f32_, x, one);
+        b.branch(done_block);
+        b.label(done);
+        let v = b.phi(f32_, &[(sum, then_block), (zero, start)]);
+        let v = b.composite_construct(v4, &[v, v, v, v]);
+        b.store(out.id, v);
+        b.return_void();
+        b.end_function(function);
+    });
+    valid(&plain);
+    for demote in [false, true] {
+        valid(&masked(&plain, 0b1000, demote).unwrap().unwrap());
+    }
+}

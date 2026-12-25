@@ -43,6 +43,7 @@ const OP_SHIFT_LEFT_LOGICAL: u32 = 196;
 const OP_BITWISE_OR: u32 = 197;
 const OP_BITWISE_AND: u32 = 199;
 const OP_LABEL: u32 = 248;
+const OP_PHI: u32 = 245;
 const OP_SELECTION_MERGE: u32 = 247;
 const OP_BRANCH_CONDITIONAL: u32 = 250;
 const OP_KILL: u32 = 252;
@@ -100,6 +101,7 @@ pub(crate) fn masked(spirv: &[u8], pixels: u8, demote: bool) -> Result<Option<Ve
         .ok_or("the entry function is not in the module")?;
     // The entry block: its label, then the variables a block opens with.
     let label = spans[function..].iter().position(|s| op(s) == OP_LABEL).map(|k| k + function).ok_or("no entry block")?;
+    let entry_label = words[spans[label].start + 1];
     let mut split = label + 1;
     while spans.get(split).is_some_and(|s| op(s) == OP_VARIABLE) {
         split += 1;
@@ -243,6 +245,11 @@ pub(crate) fn masked(spirv: &[u8], pixels: u8, demote: bool) -> Result<Option<Ve
             }
             // A pixel killed here must not write depth: no early test.
             OP_EXECUTION_MODE if w[2] == EXECUTION_MODE_EARLY_FRAGMENT_TESTS && w[1] == entry_function => {}
+            // The entry block now ends at the mask's branch: what it led to is reached from `cont`.
+            OP_PHI => {
+                out.extend_from_slice(&w[..3]);
+                out.extend(w[3..].chunks(2).flat_map(|p| [p[0], if p[1] == entry_label { cont } else { p[1] }]));
+            }
             _ => out.extend_from_slice(w),
         }
     }
