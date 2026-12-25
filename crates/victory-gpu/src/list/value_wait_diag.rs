@@ -150,6 +150,7 @@ pub(crate) fn wrote(address: u64, value: u64) {
 /// Waits and label writes of each list in recording order: `(position in the list's stream,
 /// 'W' wait / 'S' write, address, value or reference)`. Kept while anything is unmet-logged.
 static EVENTS: Mutex<Option<HashMap<usize, Vec<(usize, char, u64, u64)>>>> = Mutex::new(None);
+static EVENTS_NONEMPTY: AtomicBool = AtomicBool::new(false);
 
 /// A wait (`'W'`) or a label write (`'S'`) was recorded on `list` at stream position `at`.
 pub(crate) fn event(list: This, at: usize, kind: char, address: u64, value: u64) {
@@ -157,12 +158,19 @@ pub(crate) fn event(list: This, at: usize, kind: char, address: u64, value: u64)
         return;
     }
     EVENTS.lock().get_or_insert_with(HashMap::new).entry(list as usize).or_default().push((at, kind, address, value));
+    EVENTS_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// `list` was reset or submitted: its events go.
 pub(crate) fn forget(list: This) {
+    if !EVENTS_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     if let Some(m) = EVENTS.lock().as_mut() {
         m.remove(&(list as usize));
+        if m.is_empty() {
+            EVENTS_NONEMPTY.store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 

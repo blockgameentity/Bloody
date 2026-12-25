@@ -19,13 +19,14 @@
 //! programs unknown again (the first `precise`).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{LazyLock, Once, OnceLock};
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use victory_vulkan::indirect_clamp::precise::{DispatchHint, WriteSet};
 use victory_vulkan::stream::Command;
+
+use crate::sharded::Sharded;
 
 /// What the program does with UAVs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,7 +126,14 @@ struct BoundShard(Mutex<Option<FxHashMap<usize, Bound>>>);
 static CLASSES: Mutex<Option<FxHashMap<String, Info>>> = Mutex::new(None);
 static BOUND: [BoundShard; BOUND_SHARDS] = [const { BoundShard(Mutex::new(None)) }; BOUND_SHARDS];
 /// Per program hash: `[heap_bounded, heap_unknown, unresolved_bounded, unresolved_unknown]`.
-static BY_HASH: Mutex<Option<FxHashMap<Arc<str>, [u64; 4]>>> = Mutex::new(None);
+type ByHash = FxHashMap<Arc<str>, [u64; 4]>;
+
+#[repr(align(128))]
+struct HashShard(Mutex<Option<ByHash>>);
+
+/// One map a recording thread (by [`Sharded::shard_index`]), summed for the report: one map for all took 1,189 ns a
+/// call on five threads against 54 on one.
+static BY_HASH: [HashShard; Sharded::SHARDS] = [const { HashShard(Mutex::new(None)) }; Sharded::SHARDS];
 static UNKNOWN_HASH: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("?"));
 
 #[inline]
@@ -137,13 +145,13 @@ fn bound_shard(list: usize) -> &'static Mutex<Option<FxHashMap<usize, Bound>>> {
 /// Hashes listed in the counters (the programs with the most unknown write sets).
 const TOP: usize = 24;
 
-static NONE: AtomicU64 = AtomicU64::new(0);
-static KNOWN: AtomicU64 = AtomicU64::new(0);
-static UNRESOLVED: AtomicU64 = AtomicU64::new(0);
-static HEAP: AtomicU64 = AtomicU64::new(0);
-static ARGS: AtomicU64 = AtomicU64::new(0);
-static BOUNDED: AtomicU64 = AtomicU64::new(0);
-static ARGS_FREE: AtomicU64 = AtomicU64::new(0);
+static NONE: Sharded = Sharded::new();
+static KNOWN: Sharded = Sharded::new();
+static UNRESOLVED: Sharded = Sharded::new();
+static HEAP: Sharded = Sharded::new();
+static ARGS: Sharded = Sharded::new();
+static BOUNDED: Sharded = Sharded::new();
+static ARGS_FREE: Sharded = Sharded::new();
 
 fn fields(out: &mut Vec<(String, u64)>) {
     for (name, v) in [
@@ -155,7 +163,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("dispatch_hint.bounded", &BOUNDED),
         ("dispatch_hint.args_not_in_uav", &ARGS_FREE),
     ] {
-        out.push((name.to_owned(), v.load(Relaxed)));
+        out.push((name.to_owned(), v.get()));
     }
     crate::dispatch_access::fields(out);
     let (n, saturated, bufs, textures) = crate::uav_memory::stats();
@@ -164,8 +172,14 @@ fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("uav_memory.buffer_uavs".to_owned(), bufs));
     out.push(("uav_memory.texture_uavs".to_owned(), textures));
     // The programs behind `heap` / `unresolved`, the most unknown first.
-    let guard = BY_HASH.lock();
-    let mut rows: Vec<_> = guard.iter().flatten().collect();
+    let mut sums = ByHash::default();
+    for shard in &BY_HASH {
+        for (h, c) in shard.0.lock().iter().flatten() {
+            let sum = sums.entry(Arc::clone(h)).or_default();
+            sum.iter_mut().zip(c).for_each(|(s, c)| *s += c);
+        }
+    }
+    let mut rows: Vec<_> = sums.iter().collect();
     rows.sort_by_key(|(h, c)| (std::cmp::Reverse(c[1] + c[3]), (*h).clone()));
     for (h, c) in rows.into_iter().take(TOP) {
         for (k, name) in ["heap_bounded", "heap_unknown", "unresolved_bounded", "unresolved_unknown"].iter().enumerate() {
@@ -240,19 +254,24 @@ pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
         return Some(Command::DispatchHint(DispatchHint { writes: WriteSet::Unknown, args: args.map(|a| (a, 12)), args_in_uav: true, access }));
     }
     let bump = |k: usize| {
-        BY_HASH.lock().get_or_insert_with(Default::default).entry(hash.clone()).or_default()[k] += 1;
+        let mut shard = BY_HASH[Sharded::shard_index()].0.lock();
+        let map = shard.get_or_insert_with(Default::default);
+        match map.get_mut(&*hash) {
+            Some(c) => c[k] += 1,
+            None => map.entry(Arc::clone(&hash)).or_default()[k] += 1,
+        }
     };
     // No UAV is a root address: whatever the scan misses is memory a descriptor names.
     let bounded = !info.root_uav && bound_on();
     let writes = match info.class {
         Class::None => {
-            NONE.fetch_add(1, Relaxed);
+            NONE.add(1);
             WriteSet::Known(Vec::new().into())
         }
         Class::Heap => {
-            HEAP.fetch_add(1, Relaxed);
+            HEAP.add(1);
             if bounded {
-                BOUNDED.fetch_add(1, Relaxed);
+                BOUNDED.add(1);
                 bump(0);
                 WriteSet::Heap(crate::taint::dispatch_writes(list).unwrap_or_default().into())
             } else {
@@ -262,13 +281,13 @@ pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
         }
         Class::Roots => match crate::taint::dispatch_writes(list) {
             Some(r) => {
-                KNOWN.fetch_add(1, Relaxed);
+                KNOWN.add(1);
                 WriteSet::Known(r.into())
             }
             None => {
-                UNRESOLVED.fetch_add(1, Relaxed);
+                UNRESOLVED.add(1);
                 if bounded {
-                    BOUNDED.fetch_add(1, Relaxed);
+                    BOUNDED.add(1);
                     bump(2);
                     WriteSet::Heap(Vec::new().into())
                 } else {
@@ -280,9 +299,9 @@ pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
     };
     let args_in_uav = args.is_none_or(|a| crate::uav_memory::covers(a, 12));
     if args.is_some() {
-        ARGS.fetch_add(1, Relaxed);
+        ARGS.add(1);
         if !args_in_uav {
-            ARGS_FREE.fetch_add(1, Relaxed);
+            ARGS_FREE.add(1);
         }
     }
     Some(Command::DispatchHint(DispatchHint { writes, args: args.map(|a| (a, 12)), args_in_uav, access }))

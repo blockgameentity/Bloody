@@ -130,6 +130,7 @@ impl Model {
 }
 
 static EVENTS: Mutex<Option<HashMap<usize, Vec<Event>>>> = Mutex::new(None);
+static EVENTS_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static MODEL: Mutex<Option<Model>> = Mutex::new(None);
 static ISSUE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -235,18 +236,36 @@ pub(crate) fn tick(unread: u64) {
 
 pub(crate) fn record(list: usize, event: Event) {
     EVENTS.lock().get_or_insert_with(HashMap::new).entry(list).or_default().push(event);
+    EVENTS_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// A list reset: its events go with the recording.
 pub(crate) fn forget(list: This) {
+    if !EVENTS_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     if let Some(m) = EVENTS.lock().as_mut() {
         m.remove(&(list as usize));
+        if m.is_empty() {
+            EVENTS_NONEMPTY.store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
 /// The events of `list`, at its submission.
 pub(crate) fn take(list: This) -> Vec<Event> {
-    EVENTS.lock().as_mut().and_then(|m| m.remove(&(list as usize))).unwrap_or_default()
+    if !EVENTS_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut guard = EVENTS.lock();
+    let Some(m) = guard.as_mut() else {
+        return Vec::new();
+    };
+    let out = m.remove(&(list as usize)).unwrap_or_default();
+    if m.is_empty() {
+        EVENTS_NONEMPTY.store(false, std::sync::atomic::Ordering::Release);
+    }
+    out
 }
 
 /// A submission with `events` was issued as `sub` on its lane.

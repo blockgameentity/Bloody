@@ -45,11 +45,44 @@ pub(crate) use set::{invalidate_tables_for, refresh_compute_roots, set_constants
 #[allow(unused_imports)]
 pub(crate) use set::set;
 
-/// Clears all root arguments for `list` (called on `Reset`).
+/// Clears all root arguments for `list` (called on `Release`).
 pub(crate) fn clear_list(list: super::This) {
     let id = list as usize;
     with_list(id, |lists| {
         lists.remove(&id);
+    });
+    crate::indirect_audit::clear_compute_list(id);
+}
+
+/// Resets `list`'s root state in place (called on `Reset`), avoiding `FxHashMap`
+/// churn and `Arc<ListMeta>` reallocation when `meta` is unshared.
+pub(crate) fn reset_list(list: super::This) {
+    let id = list as usize;
+    with_list(id, |lists| {
+        if let Some(entry) = lists.get_mut(&id) {
+            if entry.pristine {
+                return;
+            }
+            owed::forget(entry, 1);
+            entry.roots = [[Root::None; SLOTS]; 2];
+            entry.addr_mask = [0, 0];
+            entry.constants[0].clear();
+            entry.constants[1].clear();
+            entry.dirty = [false, false];
+            entry.last_needs_sync = [false, false];
+            entry.sigs = [0, 0];
+            entry.table_mask = [0, 0];
+            entry.table_cache.invalidate();
+            entry.compute_dead = false;
+            entry.pristine = true;
+            if Arc::strong_count(&entry.meta) == 1 {
+                entry.meta.reset();
+            } else {
+                entry.meta.clear_offset(0);
+                entry.meta.clear_offset(1);
+                entry.meta = Arc::new(ListMeta::new());
+            }
+        }
     });
     crate::indirect_audit::clear_compute_list(id);
 }
@@ -62,7 +95,16 @@ pub(super) fn set_root_signature(list: super::This, compute: bool, sig: super::T
     let w = which(compute);
     let sig_id = sig as usize;
     with_list(id, |lists| {
-        let entry = lists.entry(id).or_default();
+        let entry = if sig_id == 0 {
+            let Some(entry) = lists.get_mut(&id).filter(|e| !e.pristine) else {
+                return;
+            };
+            entry
+        } else {
+            let entry = lists.entry(id).or_default();
+            entry.pristine = false;
+            entry
+        };
         if entry.sigs[w] != sig_id {
             entry.sigs[w] = sig_id;
             entry.roots[w] = [Root::None; SLOTS];
@@ -272,7 +314,7 @@ fn flush_slow(id: usize, compute: bool, w: usize, pay: bool) -> (Option<u32>, Op
     let mut roots_buf = std::mem::MaybeUninit::<[Root; SLOTS]>::uninit();
     if !pay { stamp_stall::root_phase(Phase::List); }
     let action = with_list(id, |lists| {
-        let Some(entry) = lists.get_mut(&id) else {
+        let Some(entry) = lists.get_mut(&id).filter(|e| !e.pristine) else {
             return Action::Clean(0, None);
         };
         if pay && compute {
@@ -330,7 +372,7 @@ fn flush_slow(id: usize, compute: bool, w: usize, pay: bool) -> (Option<u32>, Op
                 || crate::frame_dump::active()
                 || super::table_mirror::active();
             let (addrs, has_roots, consts, table_mask, meta) = with_list(id, |lists| {
-                let Some(entry) = lists.get(&id) else {
+                let Some(entry) = lists.get(&id).filter(|e| !e.pristine) else {
                     if needs_full_roots {
                         roots_buf.write([Root::None; SLOTS]);
                     }
@@ -417,7 +459,7 @@ pub(crate) fn publish_for(list: super::This, compute: bool) -> u32 {
     let id = list as usize;
     let w = which(compute);
     let (addrs, roots, consts, table_mask, meta) = with_list(id, |lists| match lists.get_mut(&id) {
-        Some(entry) => {
+        Some(entry) if !entry.pristine => {
             entry.dirty[w] = false;
             entry.last_needs_sync[w] = false;
             let addrs = collect_roots_masked(&entry.roots[w], entry.addr_mask[w]);
@@ -425,7 +467,7 @@ pub(crate) fn publish_for(list: super::This, compute: bool) -> u32 {
             let consts = snapshot_constants(&entry.constants[w], &roots);
             (addrs, roots, consts, entry.table_mask[w], Some(Arc::clone(&entry.meta)))
         }
-        None => (smallvec::SmallVec::new(), [Root::None; SLOTS], ConstantSnapshot::new(), 0, None),
+        _ => (smallvec::SmallVec::new(), [Root::None; SLOTS], ConstantSnapshot::new(), 0, None),
     });
     store::set_last_all(w, &roots);
     write_and_record(id, w, compute, &addrs, Some(&roots), &consts, table_mask, None, meta)

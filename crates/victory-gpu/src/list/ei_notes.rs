@@ -108,26 +108,47 @@ pub(crate) fn note(address: u64, bytes: u64, counter: Option<u64>) {
         }
         return;
     }
-    let ak = memo_key(address, bytes);
-    let ck = counter.map(|c| memo_key(c, 4));
+    let ak = if address != 0 { memo_key(address, bytes) } else { (0, bytes) };
     let gen_before = crate::phys::vram_tiles::generation();
+    if counter.is_none() {
+        if gen_before & 1 == 0 && address != 0 {
+            let s_addr = fast_slot(ak.0, ak.1);
+            let hit = FAST_MISS.with(|c| {
+                c.borrow().as_deref().is_some_and(|a| a[s_addr] == (ak.0, ak.1, gen_before))
+            });
+            if hit {
+                return;
+            }
+        }
+        memoised_gen_key(
+            address,
+            bytes,
+            ak,
+            true,
+            gen_before,
+            both,
+            crate::phys::vram_tiles::owns,
+            crate::phys::vram_tiles::generation,
+        );
+        return;
+    }
+    let ck = counter.map(|c| memo_key(c, 4));
     let (addr_hit, ctr_hit) = if gen_before & 1 == 0 && address != 0 {
         let s_addr = fast_slot(ak.0, ak.1);
         FAST_MISS.with(|c| {
             let guard = c.borrow();
             let Some(a) = guard.as_deref() else {
-                return (false, ck.is_none());
+                return (false, false);
             };
             let ah = a[s_addr] == (ak.0, ak.1, gen_before);
             let ch = match (counter, ck) {
                 (Some(ctr), Some(k)) if ctr != 0 => a[fast_slot(k.0, k.1)] == (k.0, k.1, gen_before),
-                (Some(_), _) => false,
-                (None, _) => true,
+                _ => false,
             };
             (ah, ch)
         })
     } else {
-        (false, counter.is_none())
+        (false, false)
     };
     if addr_hit && ctr_hit {
         return;

@@ -64,6 +64,13 @@ impl History {
             out.extend_from_slice(&self.overflow.lock());
         }
     }
+
+    pub(super) fn clear(&self) {
+        let n = self.len.swap(0, Release);
+        if n > INLINE {
+            self.overflow.lock().clear();
+        }
+    }
 }
 
 /// `(slice index, lap)` of the slice at ring byte offset `offset`, as written now.

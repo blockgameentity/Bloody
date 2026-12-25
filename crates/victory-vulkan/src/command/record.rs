@@ -184,7 +184,7 @@ pub fn d3d12_sync_to_stage(sync: u32) -> vk::PipelineStageFlags2 {
 /// `COMMON` (`0`) or unmapped bits so narrowed stage masks never violate
 /// `VUID-VkMemoryBarrier2-srcAccessMask-03900..03912`.
 pub fn d3d12_access_to_vk(access: u32, is_src: bool) -> vk::AccessFlags2 {
-    use super::{ALL_READS, ALL_WRITES};
+    use super::ALL_WRITES;
     use vk::AccessFlags2 as A;
     let generic = if is_src {
         A::MEMORY_WRITE
@@ -279,7 +279,7 @@ pub fn enhanced_memory_barrier(barriers: &[[u32; 4]]) -> Option<Barrier> {
 
 /// Inner form of [`enhanced_memory_barrier`] taking the `VICTORY_BARRIER_DROP_R2R` flag.
 pub(crate) fn enhanced_memory_barrier_with(barriers: &[[u32; 4]], drop_cross_r2r: bool) -> Option<Barrier> {
-    use super::ALL_WRITES;
+    use super::{ALL_READS, ALL_WRITES};
     use crate::frame_graph::stages::expand_stages;
     use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
     let mut src_stage = S::NONE;

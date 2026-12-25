@@ -146,8 +146,12 @@ pub(crate) extern "win64" fn vertex_buffers(
     // which is why this is state rather than an argument.
     let first_stride = views.first().map(|v| v.stride).unwrap_or(0);
     if let Some(view) = views.first() {
-        DRAW_HOST_VB.store(view.address, std::sync::atomic::Ordering::Relaxed);
-        DRAW_STRIDE.store(view.stride, std::sync::atomic::Ordering::Relaxed);
+        if DRAW_HOST_VB.load(std::sync::atomic::Ordering::Relaxed) != view.address {
+            DRAW_HOST_VB.store(view.address, std::sync::atomic::Ordering::Relaxed);
+        }
+        if DRAW_STRIDE.load(std::sync::atomic::Ordering::Relaxed) != view.stride {
+            DRAW_STRIDE.store(view.stride, std::sync::atomic::Ordering::Relaxed);
+        }
         // What the title's vertex bytes actually hold, once per distinct stride.
         {
             use std::sync::atomic::{AtomicU64, Ordering};
@@ -260,7 +264,9 @@ pub(crate) extern "win64" fn index_buffer(this: This, view: *const IndexView) {
     let Some(view) = (unsafe { view.as_ref() }) else {
         return;
     };
-    DRAW_HOST_IB.store(view.address, std::sync::atomic::Ordering::Relaxed);
+    if DRAW_HOST_IB.load(std::sync::atomic::Ordering::Relaxed) != view.address {
+        DRAW_HOST_IB.store(view.address, std::sync::atomic::Ordering::Relaxed);
+    }
     let want = u64::from(view.size);
     crate::phys::vram_tiles::keep_whole(view.address, want);
     let place = crate::resource::device_place_for(view.address, want).or_else(|| {

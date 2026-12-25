@@ -10,7 +10,7 @@ pub(crate) fn publish_with(list: crate::list::This, extra: &[(u32, u64)]) -> Opt
     let w = which(false);
     let id = list as usize;
     let (roots, consts) = with_list(id, |lists| {
-        let entry = lists.get(&id)?;
+        let entry = lists.get(&id).filter(|e| !e.pristine)?;
         let roots = entry.roots[w];
         let consts = snapshot_constants(&entry.constants[w], &roots);
         Some((roots, consts))
