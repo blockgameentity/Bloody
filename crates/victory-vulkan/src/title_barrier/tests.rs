@@ -496,6 +496,79 @@ fn enhanced_barrier_read_to_read_and_indirect_guard() {
     };
     assert_eq!(src_access, A::SHADER_WRITE);
     assert!(dst_stage.contains(S::DRAW_INDIRECT));
+
+    // ALL_COMMANDS -> ALL_COMMANDS preserves concrete access masks instead of
+    // inflating SRV->SRV to ALL_WRITES -> ALL_READS | ALL_WRITES.
+    const SYNC_ALL: u32 = 0x1;
+    let Some(Barrier::Memory { src_access, dst_access }) =
+        emb(&[[SYNC_ALL, SYNC_ALL, ACC_SRV, ACC_SRV]], true)
+    else {
+        panic!("expected Memory barrier for ALL->ALL SRV");
+    };
+    assert!(src_access.is_empty());
+    assert_eq!(dst_access, A::SHADER_READ);
+
+    let Some(Barrier::Memory { src_access, dst_access }) =
+        emb(&[[SYNC_ALL, SYNC_ALL, ACC_UAV, ACC_UAV]], true)
+    else {
+        panic!("expected Memory barrier for ALL->ALL UAV");
+    };
+    assert_eq!(src_access, A::SHADER_WRITE);
+    assert_eq!(dst_access, A::SHADER_READ | A::SHADER_WRITE | A::INDIRECT_COMMAND_READ);
+}
+
+#[test]
+fn the_elision_plan_with_same_layout_and_clamp_loses_no_ordering() {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut elided = 0usize;
+    let mut ordered = 0usize;
+    let stages = [S::COMPUTE_SHADER, S::ALL_TRANSFER, S::FRAGMENT_SHADER, S::DRAW_INDIRECT, S::ALL_GRAPHICS];
+    for seed in 0..STREAMS {
+        let (mut commands, accesses) = stream(&mut rng, seed % 2 == 0);
+        // Inject same-layout image barriers (standalone and mixed with scoped barriers)
+        // to exercise SameLayoutImage elision alongside pass open/close and clamp batches.
+        for c in &mut commands {
+            if let Command::Barrier(list) = c
+                && rng.below(3) == 0
+            {
+                let src = rng.pick(&stages);
+                let dst = rng.pick(&stages);
+                list.push(Barrier::Image {
+                    image: vk::Image::from_raw(ATTACHMENT + 10 + rng.below(2)),
+                    aspect: vk::ImageAspectFlags::COLOR,
+                    from: vk::ImageLayout::GENERAL,
+                    to: vk::ImageLayout::GENERAL,
+                    src,
+                    dst,
+                    src_access: A::MEMORY_WRITE,
+                    dst_access: A::MEMORY_READ | A::MEMORY_WRITE,
+                });
+            }
+        }
+        let clamp_at: Vec<usize> = commands
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| crate::stream_opt::is_draw(c))
+            .filter(|(i, _)| (*i + seed as usize) % 2 == 0)
+            .map(|(i, _)| i)
+            .collect();
+        let starts_batch = |i: usize| clamp_at.contains(&i);
+        let plan = crate::frame_graph::elide::plan_with_clamp(&commands, |_, _| true, starts_batch);
+        elided += plan.dropped.len();
+        for early in [false, true] {
+            let old = super::hb::issue_with_opts(&commands, early, starts_batch, None);
+            let new = super::hb::issue_with_opts(&commands, early, starts_batch, Some(&plan));
+            assert_eq!(
+                lost(&old, &new, &accesses),
+                [],
+                "stream {seed} early={early} clamp={clamp_at:?} dropped={:?}{}",
+                plan.dropped,
+                show(&commands)
+            );
+            ordered += Issued::pairs(&accesses).filter(|&(i, a, j, b)| old.orders(i, a, j, b)).count();
+        }
+    }
+    assert!(elided > 500 && ordered > 10_000, "elided {elided}, ordered {ordered}");
 }
 
 /// A stream as text, for a failure message.
