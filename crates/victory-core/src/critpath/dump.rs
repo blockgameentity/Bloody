@@ -32,8 +32,52 @@ pub(super) struct Registered {
 struct Dumper {
     out: std::io::BufWriter<std::fs::File>,
     written: u64,
+    synced_to: u64,
+    dropped_to: u64,
+    pending_drop: std::collections::VecDeque<(std::time::Instant, u64)>,
     families_written: usize,
     images_written: usize,
+}
+
+/// Wait this long after kicking async writeback before calling `POSIX_FADV_DONTNEED`.
+const DROP_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Advances the async-writeback/drop pipeline for a write-once trace file.
+/// Returns `((sync_off, sync_len), (drop_off, drop_len))` when either range is non-empty.
+fn plan_write_drop(
+    written: u64,
+    synced_to: &mut u64,
+    dropped_to: &mut u64,
+    pending: &mut std::collections::VecDeque<(std::time::Instant, u64)>,
+    now: std::time::Instant,
+) -> (Option<(u64, u64)>, Option<(u64, u64)>) {
+    const PAGE: u64 = 4096;
+    let aligned = written & !(PAGE - 1);
+    let sync = if aligned > *synced_to {
+        let range = (*synced_to, aligned - *synced_to);
+        *synced_to = aligned;
+        pending.push_back((now, aligned));
+        Some(range)
+    } else {
+        None
+    };
+    let mut ready_end = *dropped_to;
+    while let Some(&(at, end)) = pending.front() {
+        if now.duration_since(at) >= DROP_AFTER {
+            ready_end = ready_end.max(end);
+            pending.pop_front();
+        } else {
+            break;
+        }
+    }
+    let drop = if ready_end > *dropped_to {
+        let range = (*dropped_to, ready_end - *dropped_to);
+        *dropped_to = ready_end;
+        Some(range)
+    } else {
+        None
+    };
+    (sync, drop)
 }
 
 pub(super) static RINGS: Mutex<Vec<Registered>> = Mutex::new(Vec::new());
@@ -52,7 +96,15 @@ pub(super) fn start(path: PathBuf, signals: bool) -> bool {
         return false;
     }
     FAMILIES.lock().extend(OWN_FAMILIES.iter().copied());
-    *DUMPER.lock() = Some(Dumper { out, written: 16, families_written: 0, images_written: 0 });
+    *DUMPER.lock() = Some(Dumper {
+        out,
+        written: 16,
+        synced_to: 0,
+        dropped_to: 0,
+        pending_drop: std::collections::VecDeque::new(),
+        families_written: 0,
+        images_written: 0,
+    });
     SIGNALS.store(u8::from(signals), Relaxed);
     STATE.store(2, Relaxed);
     let spawned = std::thread::Builder::new().name("critpath-dump".into()).spawn(|| {
@@ -128,6 +180,59 @@ pub fn flush() {
     }
     if d.out.write_all(&buf).and_then(|()| d.out.flush()).is_ok() {
         d.written += buf.len() as u64;
+        if crate::pagecache::enabled() {
+            let (sync, drop) = plan_write_drop(
+                d.written,
+                &mut d.synced_to,
+                &mut d.dropped_to,
+                &mut d.pending_drop,
+                std::time::Instant::now(),
+            );
+            if let Some((off, len)) = sync {
+                crate::pagecache::start_writeback_range(d.out.get_ref(), off, len);
+            }
+            if let Some((off, len)) = drop {
+                crate::pagecache::drop_range(d.out.get_ref(), off, len);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_drop_pipeline_aligns_and_waits_for_writeback() {
+        let t0 = std::time::Instant::now();
+        let (mut synced, mut dropped) = (0u64, 0u64);
+        let mut pending = std::collections::VecDeque::new();
+        // Sub-page write does nothing.
+        assert_eq!(plan_write_drop(16, &mut synced, &mut dropped, &mut pending, t0), (None, None));
+        // Crossing 4 KiB initiates writeback only.
+        assert_eq!(
+            plan_write_drop(10_000, &mut synced, &mut dropped, &mut pending, t0),
+            (Some((0, 8192)), None)
+        );
+        // Before DROP_AFTER nothing is dropped; second range queues behind the first.
+        let t1 = t0 + std::time::Duration::from_millis(200);
+        assert_eq!(
+            plan_write_drop(20_000, &mut synced, &mut dropped, &mut pending, t1),
+            (Some((8192, 8192)), None)
+        );
+        // After DROP_AFTER from t0 only the first range is dropped.
+        let t2 = t0 + DROP_AFTER;
+        assert_eq!(
+            plan_write_drop(20_000, &mut synced, &mut dropped, &mut pending, t2),
+            (None, Some((0, 8192)))
+        );
+        // After DROP_AFTER from t1 the second range drops too.
+        let t3 = t1 + DROP_AFTER;
+        assert_eq!(
+            plan_write_drop(20_000, &mut synced, &mut dropped, &mut pending, t3),
+            (None, Some((8192, 8192)))
+        );
+        assert!(pending.is_empty());
     }
 }
 

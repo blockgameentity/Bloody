@@ -253,6 +253,7 @@ pub(super) fn bounce_read(
             }
         }
     }
+    victory_core::pagecache::drop_range_pressed(&file.file, offset, buf.len() as u64);
     out.copy_from_slice(&buf);
     let k = BOUNCED.0.fetch_add(1, Ordering::Relaxed) + 1;
     if k <= 4 || k.is_power_of_two() {
