@@ -95,6 +95,7 @@ pub(crate) fn set_for(
     let mut deferred = false;
     let needs_stamp = with_list(id, |lists| {
         let entry = lists.entry(id).or_default();
+        entry.pristine = false;
         if at < SLOTS {
             let bit = 1u64 << at;
             if is_real_table {
@@ -113,8 +114,10 @@ pub(crate) fn set_for(
             }
             if entry.roots[w][at] != root || (!entry.dirty[w] && entry.meta.offset(w).is_none()) {
                 entry.roots[w][at] = root;
-                entry.meta.clean[w].store(false, std::sync::atomic::Ordering::Release);
-                entry.dirty[w] = true;
+                if !entry.dirty[w] {
+                    entry.meta.clean[w].store(false, std::sync::atomic::Ordering::Release);
+                    entry.dirty[w] = true;
+                }
             }
             // A compute table set while the bind point binds nothing is owed, not stamped (`owed`).
             deferred = owed::note_set(entry, w, at, table_shared);
@@ -160,6 +163,7 @@ pub(crate) fn set_constants_for(
     let slot_u8 = slot as u8;
     let updated: smallvec::SmallVec<[u32; MAX_CONSTANTS]> = with_list(id, |lists| {
         let entry = lists.entry(id).or_default();
+        entry.pristine = false;
         let was_const = entry.roots[w][at] == Root::Constants;
         if !was_const {
             entry.roots[w][at] = Root::Constants;
@@ -194,7 +198,7 @@ pub(crate) fn set_constants_for(
                 changed = true;
             }
         }
-        if changed {
+        if changed && !entry.dirty[w] {
             entry.meta.clean[w].store(false, std::sync::atomic::Ordering::Release);
             entry.dirty[w] = true;
         }
@@ -208,6 +212,9 @@ pub(crate) fn set_constants_for(
 /// Invalidates cached stamped root tables for `list` (called on barriers,
 /// syncs, and copies that could modify descriptors in GPU memory).
 pub(crate) fn invalidate_tables_for(list: crate::list::This) {
+    if crate::list::table_shared::enabled() {
+        return;
+    }
     let id = list as usize;
     with_list(id, |lists| {
         if let Some(entry) = lists.get_mut(&id) {

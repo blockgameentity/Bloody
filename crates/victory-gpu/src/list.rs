@@ -179,6 +179,12 @@ struct List {
     stamp_ticket: std::sync::atomic::AtomicU64,
     /// Calls not run yet (`VICTORY_DEFER_RECORD`, [`defer`]); made by the first deferred call.
     defer: std::sync::OnceLock<std::sync::Arc<defer::Queue>>,
+    /// True once `allocate_upload` pushed into `uploads` since the last reset.
+    has_uploads: std::sync::atomic::AtomicBool,
+    /// True once `wait_for` pushed into `VALUE_WAITS` since the last reset.
+    has_value_wait: std::sync::atomic::AtomicBool,
+    /// True once `value_wait_diag::event` recorded an event for this list since the last reset.
+    has_diag_event: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for List {
@@ -318,6 +324,9 @@ pub(crate) fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         vulkan: parking_lot::Mutex::new(crate::record::List::new()),
         stamp_ticket: std::sync::atomic::AtomicU64::new(stamp_defer::UNCLOSED),
         defer: std::sync::OnceLock::new(),
+        has_uploads: std::sync::atomic::AtomicBool::new(false),
+        has_value_wait: std::sync::atomic::AtomicBool::new(false),
+        has_diag_event: std::sync::atomic::AtomicBool::new(false),
     });
     let _ = pipeline;
     // `VICTORY_FREE_HOOKS`: the counted or free method table instead.
@@ -375,7 +384,8 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
     let _called = crate::timeline::span("the title's list Reset");
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_OTHER_RESET);
     // SAFETY: `this` is one of our lists.
-    unsafe { (*this.cast::<List>()).stamp_ticket.store(stamp_defer::UNCLOSED, std::sync::atomic::Ordering::SeqCst) };
+    let list_ref = unsafe { &*this.cast::<List>() };
+    list_ref.stamp_ticket.store(stamp_defer::UNCLOSED, std::sync::atomic::Ordering::SeqCst);
     if let Some(table) = free_hooks::table_for(crate::device::newer()) {
         // SAFETY: the title does not call into a list while it resets it.
         unsafe { (*this.cast::<List>().cast_mut()).object.set_table(table) };
@@ -384,16 +394,20 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
     crate::skin_order::forget(this);
     crate::ab::list_reset(this as usize);
     crate::phys::vram_tiles_wait::forget_list(this as usize);
-    value_wait_diag::forget(this);
+    if list_ref.has_diag_event.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        value_wait_diag::forget(this);
+    }
     // A wait recorded and never submitted goes with the recording.
-    VALUE_WAITS
-        .lock()
-        .retain(|&(list, _)| list != this as usize);
-    // Every submission of the list has run (submissions are waited for).
-    // SAFETY: the title passes one of our lists.
-    let uploads = unsafe { &(*this.cast::<List>()).uploads };
+    if list_ref.has_value_wait.swap(false, std::sync::atomic::Ordering::AcqRel)
+        && VALUE_WAITS_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0
     {
-        let mut guard = uploads.lock();
+        let mut waits = VALUE_WAITS.lock();
+        waits.retain(|&(list, _)| list != this as usize);
+        VALUE_WAITS_COUNT.store(waits.len(), std::sync::atomic::Ordering::Release);
+    }
+    // Every submission of the list has run (submissions are waited for).
+    if list_ref.has_uploads.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        let mut guard = list_ref.uploads.lock();
         guard.clear();
         if guard.capacity() > 64 {
             guard.shrink_to(64);
@@ -404,9 +418,9 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
     // recording.
     // SAFETY: as above; the title neither records into the list nor submits
     // it during its reset.
-    unsafe { (*this.cast::<List>()).vulkan.lock().reset() };
+    list_ref.vulkan.lock().reset();
     // And with it what the list had set: D3D12 state does not outlive a reset.
-    roots::clear_list(this);
+    roots::reset_list(this);
     crate::pipeline::draw_state::reset(this);
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
@@ -1060,8 +1074,9 @@ extern "win64" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut
     // SAFETY: the offset is below `align`, so `size` bytes fit after it.
     let at = unsafe { start.add(start.align_offset(align)) };
     // SAFETY: the title passes one of our lists.
-    let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().push(block);
+    let list_ref = unsafe { &*this.cast::<List>() };
+    list_ref.uploads.lock().push(block);
+    list_ref.has_uploads.store(true, std::sync::atomic::Ordering::Release);
     at
 }
 
@@ -1104,8 +1119,9 @@ mod state;
 mod free_hooks;
 
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    DRAWS_EVER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let at = crate::sharded::Sharded::shard_index();
+    DRAWS.add_at(at, 1);
+    DRAWS_EVER.add_at(at, 1);
 }
 
 /// `(rendering passes opened, pipelines bound)` since the previous call.
@@ -1129,11 +1145,11 @@ pub(crate) fn take_state_counts() -> (u64, u64) {
 }
 
 /// Every draw recorded since the start (the warm-up start watches it).
-static DRAWS_EVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DRAWS_EVER: crate::sharded::Sharded = crate::sharded::Sharded::new();
 
 /// Draws recorded since the start, any kind ([`take_counts`] empties its own count).
 pub(crate) fn draws_ever() -> u64 {
-    DRAWS_EVER.load(std::sync::atomic::Ordering::Relaxed)
+    DRAWS_EVER.get()
 }
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
@@ -1750,7 +1766,7 @@ extern "win64" fn execute_indirect(
     if ran {
         return;
     }
-    INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    INDIRECT.add(1);
     static SEEN: parking_lot::Mutex<Vec<usize>> = parking_lot::Mutex::new(Vec::new());
     let mut seen = SEEN.lock();
     if !seen.contains(&(signature as usize)) {
@@ -1768,23 +1784,22 @@ extern "win64" fn execute_indirect(
 
 /// Indirect executions dropped since the last call.
 pub(crate) fn take_indirect() -> u64 {
-    INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
+    INDIRECT.take()
 }
-static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static INDIRECT: crate::sharded::Sharded = crate::sharded::Sharded::new();
 fn count_dispatch() {
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    DISPATCHES.add(1);
 }
 extern "win64" fn dispatch(_: This) {
     count_dispatch();
 }
-static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DRAWS: crate::sharded::Sharded = crate::sharded::Sharded::new();
+static DISPATCHES: crate::sharded::Sharded = crate::sharded::Sharded::new();
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches
 /// recorded since the last call.
 pub(crate) fn take_counts() -> (u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
+    (DRAWS.take(), DISPATCHES.take())
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when
@@ -1863,6 +1878,7 @@ impl ValueWait {
 
 /// The waits lists recorded since their last reset, by list.
 static VALUE_WAITS: parking_lot::Mutex<Vec<(usize, ValueWait)>> = parking_lot::Mutex::new(Vec::new());
+static VALUE_WAITS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The waits of the submitted `lists` that are not met yet (taken from
 /// them): what the console's GPU would stop at. The title orders work
@@ -1925,6 +1941,7 @@ fn take_waits_of(lists: &[This]) -> (bool, Vec<Taken>) {
         }
         None => true,
     });
+    VALUE_WAITS_COUNT.store(waits.len(), std::sync::atomic::Ordering::Release);
     drop(waits);
     (!taken.is_empty(), taken)
 }
@@ -1994,7 +2011,7 @@ pub(crate) fn take_value_waits_any(queue: usize, lists: &[This]) -> bool {
 pub(crate) fn take_value_waits(queue: usize, lists: &[This]) -> (bool, Vec<Vec<ValueWait>>) {
     value_wait_diag::submission();
     let mut per = vec![Vec::new(); lists.len()];
-    if VALUE_WAITS.lock().is_empty() {
+    if VALUE_WAITS_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return (false, per);
     }
     let (found, taken) = take_waits_of(lists);
@@ -2038,7 +2055,15 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
     // The list is cut here, and the wait stands before what follows.
     let at = vulkan(this).map_or(0, |l| l.stream().len());
     value_wait_diag::event(this, at, 'W', address, reference);
-    VALUE_WAITS.lock().push((this as usize, wait));
+    if !this.is_null() {
+        // SAFETY: `this` is one of our lists.
+        let list_ref = unsafe { &*this.cast::<List>() };
+        list_ref.has_diag_event.store(true, std::sync::atomic::Ordering::Release);
+        list_ref.has_value_wait.store(true, std::sync::atomic::Ordering::Release);
+    }
+    let mut waits = VALUE_WAITS.lock();
+    waits.push((this as usize, wait));
+    VALUE_WAITS_COUNT.store(waits.len(), std::sync::atomic::Ordering::Release);
 }
 extern "win64" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
     wait_for(this, address, comparison, reference, false);
@@ -2142,21 +2167,25 @@ fn enhanced_read(count: u32, groups: *const u8) -> Enhanced {
         return read;
     }
     if !skip_barriers() {
-        let mut raw: Vec<[u32; 4]> = Vec::new();
+        let drop_split = victory_vulkan::title_barrier::split_begin_drop();
+        let mut dropped = 0u64;
+        let mut raw: smallvec::SmallVec<[[u32; 4]; 8]> = smallvec::SmallVec::new();
         // SAFETY: `groups` points to `count` title barrier groups (or null).
         let parsed = unsafe {
             group_barriers(groups, count, |kind, words| {
                 victory_vulkan::barrier_ask::enhanced(kind, words);
-                raw.push(words);
+                if drop_split && victory_vulkan::title_barrier::is_droppable_begin(words) {
+                    dropped += 1;
+                } else {
+                    raw.push(words);
+                }
             })
         };
         if !parsed {
             read.memory = EnhancedMemory::Full;
             return read;
         }
-        if victory_vulkan::title_barrier::split_begin_drop() {
-            victory_vulkan::title_barrier::drop_split_begins(&mut raw);
-        }
+        victory_vulkan::title_barrier::note_split_dropped(dropped);
         if let Some(b) = victory_vulkan::command::enhanced_memory_barrier(&raw) {
             read.memory = EnhancedMemory::One(b);
         }
@@ -2328,6 +2357,10 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     if let Written::Value(v) = what {
         let at = vulkan(this).map_or(0, |l| l.stream().len());
         value_wait_diag::event(this, at, 'S', address, v);
+        if !this.is_null() {
+            // SAFETY: `this` is one of our lists.
+            unsafe { (*this.cast::<List>()).has_diag_event.store(true, std::sync::atomic::Ordering::Release) };
+        }
     }
     if crate::fence_serial::on() || crate::overlap::policy().hold_writes || value_wait_hold() {
         crate::fence_serial::hold(this, address, what, bytes);
@@ -2462,3 +2495,7 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod hook_benches;
+#[cfg(test)]
+mod hook_opt_tests;

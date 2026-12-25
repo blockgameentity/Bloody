@@ -139,6 +139,17 @@ impl ListMeta {
     pub(super) fn set_heap_dev(&self, w: usize, dev: u64) {
         self.heap_dev[w].store(dev, Ordering::Relaxed);
     }
+
+    pub(super) fn reset(&self) {
+        self.clean[0].store(false, Ordering::Release);
+        self.clean[1].store(false, Ordering::Release);
+        self.offsets[0].store(0, Ordering::Relaxed);
+        self.offsets[1].store(0, Ordering::Relaxed);
+        self.owes_tables.store(false, Ordering::Release);
+        self.heap_dev[0].store(0, Ordering::Relaxed);
+        self.heap_dev[1].store(0, Ordering::Relaxed);
+        self.history.clear();
+    }
 }
 
 /// Consolidated per-command-list root state (`[0]` graphics, `[1]` compute).
@@ -158,6 +169,8 @@ pub(super) struct ListRoots {
     pub(super) compute_dead: bool,
     /// Compute slots whose table was set while the bind point was dead and not stamped yet.
     pub(super) owed: u64,
+    /// Set by `reset_list` so readers treat a retained empty slot the same as an absent entry.
+    pub(super) pristine: bool,
 }
 
 impl Drop for ListRoots {
@@ -181,6 +194,7 @@ impl Default for ListRoots {
             table_cache: TableStampCache::default(),
             compute_dead: false,
             owed: 0,
+            pristine: false,
         }
     }
 }

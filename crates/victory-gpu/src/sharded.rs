@@ -26,15 +26,28 @@ impl Sharded {
     }
 
     #[inline]
-    pub(crate) fn add(&self, n: u64) {
-        // `try_with`: a thread being torn down adds to shard 0 rather than panicking.
-        let at = MINE.try_with(|m| *m).unwrap_or(0);
+    pub(crate) fn shard_index() -> usize {
+        // `try_with`: a thread being torn down uses shard 0 rather than panicking.
+        MINE.try_with(|m| *m).unwrap_or(0)
+    }
+
+    #[inline]
+    pub(crate) fn add_at(&self, at: usize, n: u64) {
         self.0[at].0.fetch_add(n, Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn add(&self, n: u64) {
+        self.add_at(Self::shard_index(), n);
     }
 
     #[allow(dead_code)]
     pub(crate) fn get(&self) -> u64 {
         self.0.iter().map(|l| l.0.load(Relaxed)).sum()
+    }
+
+    pub(crate) fn take(&self) -> u64 {
+        self.0.iter().map(|l| l.0.swap(0, Relaxed)).sum()
     }
 }
 

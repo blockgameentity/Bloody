@@ -124,7 +124,15 @@ pub(super) fn note_set(entry: &mut ListRoots, w: usize, at: usize, table: bool) 
 /// The compute bind point of `list` is dead (its pipeline binds nothing) or live.
 pub(crate) fn set_compute_state(list: crate::object::This, dead: bool) {
     let id = list as usize;
-    with_list(id, |lists| lists.entry(id).or_default().compute_dead = dead);
+    with_list(id, |lists| {
+        if dead {
+            let entry = lists.entry(id).or_default();
+            entry.pristine = false;
+            entry.compute_dead = true;
+        } else if let Some(entry) = lists.get_mut(&id).filter(|e| !e.pristine) {
+            entry.compute_dead = false;
+        }
+    });
 }
 
 /// The tables a live compute dispatch is about to read that were set while the bind point was dead: taken
@@ -161,13 +169,17 @@ pub(super) fn pay(due: smallvec::SmallVec<[u64; 8]>) {
 pub(crate) fn pay_for(list: crate::object::This) {
     let id = list as usize;
     let mut due = smallvec::SmallVec::new();
-    with_list(id, |lists| take_due(lists.entry(id).or_default(), &mut due));
+    with_list(id, |lists| {
+        if let Some(entry) = lists.get_mut(&id).filter(|e| !e.pristine) {
+            take_due(entry, &mut due);
+        }
+    });
     pay(due);
 }
 
 /// A bind point's roots were cleared.
 pub(super) fn forget(entry: &mut ListRoots, w: usize) {
-    if w == 1 {
+    if w == 1 && entry.owed != 0 {
         FORGOTTEN.fetch_add(u64::from(entry.owed.count_ones()), Relaxed);
         entry.owed = 0;
         entry.meta.owes_tables.store(false, std::sync::atomic::Ordering::Release);
