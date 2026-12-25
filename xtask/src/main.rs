@@ -2,6 +2,7 @@
 
 mod barriers;
 mod keys;
+mod pgo;
 mod policy;
 mod rt;
 mod split;
@@ -30,13 +31,13 @@ enum Cmd {
     },
     /// Point git at .githooks/ so every commit runs the policy check.
     InstallHooks,
-    /// O4: Profile-Guided Optimization build (`--stage generate` or `--stage use`).
+    /// The profile-guided build in three stages (`pgo.rs`): `generate`, one load, `merge`, `use`.
     BuildPgo {
-        /// `generate` (instrumented binary) or `use` (optimized build using merged `.profdata`).
+        /// `generate` (instrumented binary), `merge` (its .profraw files) or `use` (the optimised build).
         #[arg(long, default_value = "generate")]
         stage: String,
         /// Directory for PGO `.profraw` / `merged.profdata` files.
-        #[arg(long, default_value = "/tmp/victory-pgo")]
+        #[arg(long, default_value = "target/pgo-data")]
         dir: PathBuf,
     },
     /// Pre-compile every shader under the given paths (or the configured
@@ -380,36 +381,7 @@ fn main() -> Result<()> {
             println!("hooks installed: commits now run `cargo xtask policy --staged`");
             Ok(())
         }
-        Cmd::BuildPgo { stage, dir } => {
-            std::fs::create_dir_all(&dir)?;
-            let rustflags = match stage.as_str() {
-                "generate" => format!("-Cprofile-generate={}", dir.display()),
-                "use" => {
-                    let merged = dir.join("merged.profdata");
-                    anyhow::ensure!(
-                        merged.exists(),
-                        "missing {}; run `llvm-profdata merge -o {} {}/*.profraw` first",
-                        merged.display(),
-                        merged.display(),
-                        dir.display()
-                    );
-                    format!(
-                        "-Cprofile-use={} -Clto=thin -Ccodegen-units=1",
-                        merged.display()
-                    )
-                }
-                other => anyhow::bail!("--stage must be `generate` or `use`, not `{other}`"),
-            };
-            let status = Command::new("cargo")
-                .args(["build", "--release", "-p", "victory", "-p", "victory-harness"])
-                .env("RUSTFLAGS", &rustflags)
-                .current_dir(&root)
-                .status()
-                .context("running cargo build for PGO")?;
-            anyhow::ensure!(status.success(), "PGO cargo build failed");
-            println!("build-pgo ({stage}) ok: RUSTFLAGS={rustflags}");
-            Ok(())
-        }
+        Cmd::BuildPgo { stage, dir } => pgo::run(&root, &stage, &root.join(dir)),
     }
 }
 

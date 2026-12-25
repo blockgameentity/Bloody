@@ -42,6 +42,9 @@ mod ux_polish;
 mod ux_runtime;
 #[cfg(test)]
 mod overlay_renders;
+#[allow(unexpected_cfgs)]
+#[cfg(victory_pgo)]
+mod pgo;
 mod windowed;
 // The Vulkan warm is one path on every host (the Windows D3D12 `warm` went with the host D3D12).
 mod warm_compute;
@@ -288,6 +291,9 @@ fn pin_layout() {
 fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     pin_layout();
+    #[allow(unexpected_cfgs)]
+    #[cfg(victory_pgo)]
+    pgo::start();
 
     // PLAN §16 P10: glibc gives each thread its own arena and the soak measured
 

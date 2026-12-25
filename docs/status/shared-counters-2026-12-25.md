@@ -39,3 +39,12 @@ watch table does not hold gets no shadow.
 - `LANE_UNIFORM`, `IMAGE_QUERY_NESTED`, `INLOOP_RESOLVE_LCA`, `LANE_FF1_REUSE`: only `3971f541` gains (-47 %, 0.08 ms/frame).
 
 Conclusion: polishing shader code does not reach the goal; placement and the CPU path do.
+
+## After the arena fix (w280, w282) and the profile-guided build (w281)
+
+- Straddle demotions 586 -> 1 a run, small shadows made 642 -> 58, bans 91 -> 0. ms/frame at the same scene: w282 against w279 +2.4 % (noise).
+- `cargo xtask build-pgo` (profile + thin LTO + one codegen unit): **no gain** (w281 against w282 +8.9 %, quartiles +4.1..+21.8; us per hook call the same).
+  The record hooks wait for memory, not for instructions.
+- GPU frame of w282, 34.3 ms: compute 21.9 ms in 813 binds (249 of them 15-40 us, 5.8 ms; 12 over 300 us, 5.7 ms), mesh 6.7 ms, vertex 4.4 ms. No pipeline over 1 ms.
+- Swap: 3.7 GB of the game, but memory pressure stopped everything for 2.4 s of 120 (`cgroup.psi_full_us`): not the main brake.
+- The clock reads of our own timers are ~4 % of the job threads' active samples.
