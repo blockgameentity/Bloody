@@ -353,14 +353,28 @@ pub(crate) fn on_import_covered(start: u64, end: u64) {
     super::stamp_index::covered(start, end);
 }
 
+/// Whether `(start, count, step)` already matches the active view heap (lock-free fast path).
+#[inline]
+pub(crate) fn is_current(start: u64, count: u32, step: u64) -> bool {
+    let count = count.min(MOST);
+    let hi = RANGE.1.load(Ordering::Acquire);
+    let lo = RANGE.0.load(Ordering::Relaxed);
+    lo == start && STEP.load(Ordering::Relaxed) == step && hi == start.saturating_add(u64::from(count) * step)
+}
+
 /// `SetDescriptorHeaps`: remembers the view heap among `heaps`.
 pub(crate) fn set(heaps: &[crate::object::This]) {
     let Some((start, count, step)) = heaps.iter().find_map(|h| crate::descriptor::view_heap_of(*h)) else {
         return;
     };
+    set_geometry(start, count, step);
+}
+
+/// Applies a view heap geometry already extracted from the title's `ID3D12DescriptorHeap`.
+pub(crate) fn set_geometry(start: u64, count: u32, step: u64) {
     let mut heap = HEAP.lock();
     let count = count.min(MOST);
-    if heap.start == start && heap.count == count {
+    if heap.start == start && heap.count == count && heap.step == step {
         return;
     }
     invalidate_import();

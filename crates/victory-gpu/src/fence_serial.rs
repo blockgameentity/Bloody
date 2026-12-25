@@ -46,9 +46,18 @@ pub(crate) fn next_seq() -> u64 {
     SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Reserves `n` consecutive numbers in the recording order, returning the first.
+pub(crate) fn next_seq_range(n: u64) -> u64 {
+    SEQ.fetch_add(n, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Holds list `list`'s bottom-of-pipe write.
 pub(crate) fn hold(list: This, at: u64, what: Written, bytes: usize) {
-    let seq = next_seq();
+    hold_with_seq(list, at, what, bytes, next_seq());
+}
+
+/// Holds list `list`'s bottom-of-pipe write using a sequence number captured at the call.
+pub(crate) fn hold_with_seq(list: This, at: u64, what: Written, bytes: usize, seq: u64) {
     let mut guard = HELD.lock();
     let m = guard.get_or_insert_with(HashMap::new);
     m.entry(list as usize).or_default().push((at, what, bytes, seq));
