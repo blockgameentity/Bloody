@@ -27,7 +27,7 @@ fn pending(lists: usize, offset: u64) -> Pending {
 }
 
 fn mode(merge: bool, max_lists: usize) -> Mode {
-    Mode { asynchronous: false, copy_coalesce: false, merge, max_lists }
+    Mode { asynchronous: false, copy_coalesce: false, merge, merge_value_wait: false, max_lists }
 }
 
 /// A model that issues nothing by itself: the first submission stays "issuing", so later ones queue.
@@ -86,7 +86,7 @@ fn a_wait_or_a_signal_between_submissions_stops_the_merge() {
 }
 
 #[test]
-fn a_value_wait_submission_never_merges_either_way() {
+fn a_value_wait_submission_never_merges_when_switch_off() {
     let l = live();
     let m = mode(true, 24);
     assert!(l.submit_pending_in(m, Q, QueueLane::Graphics, false, pending(1, 1)).is_some());
@@ -94,6 +94,33 @@ fn a_value_wait_submission_never_merges_either_way() {
     l.submit_pending_in(m, Q, QueueLane::Graphics, true, pending(1, 3));
     assert_eq!(l.with_tail(Q, QueueLane::Graphics, |_| ()), None, "a value-wait tail is no merge target");
     l.submit_pending_in(m, Q, QueueLane::Graphics, false, pending(1, 4));
+}
+
+#[test]
+fn a_value_wait_submission_merges_when_precise_and_switch_on() {
+    let l = live();
+    let m = Mode { merge_value_wait: true, ..mode(true, 24) };
+    assert!(l.submit_pending_in(m, Q, QueueLane::Graphics, false, pending(1, 1)).is_some());
+    l.submit_pending_in(m, Q, QueueLane::Graphics, true, pending(2, 2));
+    l.submit_pending_in(m, Q, QueueLane::Graphics, true, pending(3, 3));
+    assert_eq!(
+        l.with_tail_vw(Q, QueueLane::Graphics, true, |p| (p.lists, p.streams.len(), p.slices.len())),
+        Some((5, 5, 2)),
+    );
+    // A write on the merged tail still stops any further merge ahead of that write.
+    let mut with_write = pending(1, 4);
+    with_write.writes.push((0x40, crate::queue::Written::Value(9), 8));
+    l.submit_pending_in(m, Q, QueueLane::Graphics, true, with_write);
+    assert_eq!(
+        l.with_tail_vw(Q, QueueLane::Graphics, true, |p| (p.lists, p.writes.len())),
+        Some((6, 1)),
+    );
+    l.submit_pending_in(m, Q, QueueLane::Graphics, true, pending(1, 5));
+    assert_eq!(
+        l.with_tail_vw(Q, QueueLane::Graphics, true, |p| (p.lists, p.writes.len())),
+        Some((1, 0)),
+        "never merges past a pending write",
+    );
 }
 
 #[test]
