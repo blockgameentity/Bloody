@@ -252,9 +252,11 @@ impl DynamicState {
 
 /// The dynamic states every graphics pipeline declares: what the recorder
 /// sets before a draw (`docs/vulkan-dynamic-state.md`, step 3).
-pub const PIPELINE_STATES: [vk::DynamicState; 16] = [
+pub const PIPELINE_STATES: [vk::DynamicState; 18] = [
     vk::DynamicState::VIEWPORT,
     vk::DynamicState::SCISSOR,
+    vk::DynamicState::CULL_MODE,
+    vk::DynamicState::FRONT_FACE,
     vk::DynamicState::PRIMITIVE_TOPOLOGY,
     vk::DynamicState::VERTEX_INPUT_EXT,
     vk::DynamicState::COLOR_BLEND_ENABLE_EXT,

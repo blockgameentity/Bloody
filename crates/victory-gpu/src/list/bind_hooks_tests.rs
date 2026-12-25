@@ -77,6 +77,7 @@ fn record(seed: u64, steps: usize, pipelines: &[usize]) -> Vec<String> {
                     let writes: [Arc<[u8]>; 3] = [Arc::from([]), Arc::from([0xfu8; 8]), Arc::from([7u8, 8])];
                     d.writes = writes[rng.next(3) as usize].clone();
                     d.depth_stencil = [None, Some([0x2f1, 0, 0x01ffff00]), Some([0, 0, 0])][rng.next(3) as usize];
+                    d.raster = [None, Some(0x20_1a40), Some(0x20_1a42)][rng.next(3) as usize];
                 });
                 let sent = crate::pipeline::dynamic::delta(this);
                 if let Some(mut l) = crate::list::vulkan(this) {

@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::hot_pipelines::Entry;
+use victory_vulkan::cache_identity::STATE_VERSION as GRAPHICS_STATE;
 
 const FILE: &str = "warm-spirv.idx";
 
@@ -25,9 +26,10 @@ const FILE: &str = "warm-spirv.idx";
 fn file() -> String {
     victory_vulkan::cache_identity::index_file(FILE, victory_vulkan::pipeline_binary::binary_wanted())
 }
-/// Bumped when something outside the SPIR-V changes what a pipeline compiles
-/// to (layout building, pipeline state, linking).
-const STATE_VERSION: &str = "warm-state-1";
+
+/// Bumped when something outside the SPIR-V changes what *every* pipeline compiles to (the layout). A change of
+/// the graphics states alone bumps `GRAPHICS_STATE`, so the compute giants are not built again for it.
+const SALT_VERSION: &str = "warm-state-1";
 
 /// Switches that change a pipeline without changing its SPIR-V: what is built
 /// (GPL parts or whole pipelines, mesh or its compute form), the layout
@@ -51,7 +53,7 @@ fn salt() -> String {
 
 /// [`salt`] for a host wave width and an environment.
 pub fn salt_of(wave: u32, get: impl Fn(&str) -> Option<String>) -> String {
-    let mut s = format!("{STATE_VERSION} wave={wave}");
+    let mut s = format!("{SALT_VERSION} wave={wave}");
     // Set 1 gains a sampler binding even for modules without image samples.
     // Default is on; omit the suffix only for the 0/off/false rollback so both
     // existing =1 and legacy-off warm-index keys stay valid.
@@ -122,9 +124,9 @@ pub fn state_text(entry: &Entry) -> String {
         Entry::Graphics { color, depth, topology, elements, shaders, dual } => {
             let stages: Vec<&str> = shaders.iter().map(|(s, _)| s.as_str()).collect();
             // The dual-source variant builds a rewritten pixel module (`dual_source`, version 1 of the
-            // rewrite); every other entry keeps the text, and so the key, it had.
+            // rewrite); every other entry keeps its text.
             let dual = if *dual { " dual-source-v1" } else { "" };
-            format!("g {color:?} {depth:?} {topology} {elements:?} {stages:?}{dual}")
+            format!("g {color:?} {depth:?} {topology} {elements:?} {stages:?}{dual} {GRAPHICS_STATE}")
         }
     }
 }
@@ -280,8 +282,8 @@ mod tests {
         }
         let state = entry_key(&other, &c, "t1", |_, c| Some((vec![c[0]], vec![7]))).unwrap().unwrap();
         assert_ne!(a, state);
-        // The dual-source variant is another key; the plain entry keeps the text it always had.
-        assert_eq!(state_text(&gfx("aaaaaaaaaaaaaaaa")), "g [97] None 3 [(34, 0, 0)] [\"vertex\", \"pixel\"]");
+        // The dual-source variant is another key; the plain entry names the graphics state version.
+        assert_eq!(state_text(&gfx("aaaaaaaaaaaaaaaa")), "g [97] None 3 [(34, 0, 0)] [\"vertex\", \"pixel\"] warm-state-2");
         let mut dual = gfx("aaaaaaaaaaaaaaaa");
         if let Entry::Graphics { dual: d, .. } = &mut dual {
             *d = true;

@@ -67,18 +67,12 @@ pub fn cull(d3d: u32) -> Result<vk::CullModeFlags, String> {
 
 /// Which winding is a front face, given D3D12's `FrontCounterClockwise`.
 ///
-/// The viewport here is flipped in y (`crate::stream::handles::viewport`, so the
-/// console's top-left stays the top-left), and Vulkan decides facing from a
-/// polygon's signed area in *framebuffer* coordinates: the flip reverses that
-/// sign, so the console's clockwise front is counter-clockwise here and D3D12's
-/// flag names the other winding. Reading the flag into `vk::FrontFace` as it
-/// stands is the mistake this exists to prevent: once a cull mode is live,
-/// every face is culled the wrong way round — a model showing its inside, or
-/// nothing at all where a surface was meant to be.
+/// The same winding: the viewport is flipped in y (`crate::stream::handles::viewport`) so that the picture is upright,
+/// and both APIs judge winding on the displayed picture (`raster_mode` tests it against the specification's area).
 pub fn front_face(counter_clockwise: bool) -> vk::FrontFace {
     match counter_clockwise {
-        true => vk::FrontFace::CLOCKWISE,
-        false => vk::FrontFace::COUNTER_CLOCKWISE,
+        true => vk::FrontFace::COUNTER_CLOCKWISE,
+        false => vk::FrontFace::CLOCKWISE,
     }
 }
 

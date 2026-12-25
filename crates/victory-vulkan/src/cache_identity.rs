@@ -89,6 +89,11 @@ pub fn identity_in(dir: &Path, binary: bool) -> String {
     format!("{} {BINARY_WORD}", file_identity(&store.join(victory_pipeline::ID_FILE)))
 }
 
+/// Bumped when something outside the SPIR-V changes what a *graphics* pipeline
+/// compiles to (dynamic states, linking): every index of built pipelines carries it, and `scripts/warmd` reads it from this line.
+/// 2 = cull mode and front face are dynamic states (2026-12-25).
+pub const STATE_VERSION: &str = "warm-state-2";
+
 /// The index file `base` (`warm-spirv.idx`, `warm-built.idx`, ...) of a store:
 /// the binary store keeps its own (`warm-spirv.binary.idx`), so switching the
 /// store back and forth never throws the other one's index away.

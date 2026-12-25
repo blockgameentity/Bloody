@@ -18,12 +18,12 @@ use crate::object::This;
 
 /// The calls one state means, always in this order: topology, vertex input,
 /// blend enable, blend equation, the per-target write masks, the eight of depth
-/// and stencil, blend constants.
+/// and stencil, blend constants, the culled faces and the front winding.
 pub(crate) type Block = Arc<[DynamicState]>;
 
-/// Fixed-length 14-slot block kept as `draw_state::Draw::sent` so `dynamic::delta`
+/// Fixed-length 16-slot block kept as `draw_state::Draw::sent` so `dynamic::delta`
 /// can mutate changed slots in place via `Arc::make_mut` without reallocating.
-pub(crate) type Sent = Arc<[DynamicState; 14]>;
+pub(crate) type Sent = Arc<[DynamicState; 16]>;
 
 /// `VICTORY_DEPTH_TEST=off`: no depth test or write anywhere.
 #[inline]
@@ -233,11 +233,12 @@ fn compute_blend_parts(
     (enable, equations, masks)
 }
 
-fn build_block_in(state: &State, colors: usize, has_depth: bool) -> Option<[DynamicState; 14]> {
+fn build_block_in(state: &State, colors: usize, has_depth: bool) -> Option<[DynamicState; 16]> {
     // A bind that waited for its first pass is remembered as an unbind and made
     // for real when the pass opens (`inject`): the block is the list's either way.
     let (_, shaders) = state.bind.as_ref()?;
     let (enable, equations, masks) = compute_blend_parts(state, colors);
+    let [cull, front] = super::raster_mode::states(state);
     let [d0, d1, d2, d3, d4, d5, d6, d7] = depth_states(state, has_depth);
     Some([
         topology_state(state),
@@ -254,6 +255,8 @@ fn build_block_in(state: &State, colors: usize, has_depth: bool) -> Option<[Dyna
         d6,
         d7,
         blend_constants_state(state),
+        cull,
+        front,
     ])
 }
 
@@ -282,10 +285,13 @@ fn emit_block_in(
         emit(Command::Dynamic(d));
     }
     emit(Command::Dynamic(blend_constants_state(state)));
+    for r in super::raster_mode::states(state) {
+        emit(Command::Dynamic(r));
+    }
     true
 }
 
-/// Appends the 14 dynamic-state commands for `state` in a pass of `colors`
+/// Appends the 16 dynamic-state commands for `state` in a pass of `colors`
 /// colour targets (with or without depth) directly into `out`, avoiding the
 /// intermediate `Arc<[DynamicState]>` allocation and cloning.
 pub(crate) fn push_block_in(
@@ -321,10 +327,10 @@ pub(crate) fn block(state: &State) -> Option<Block> {
 }
 
 enum SentSink<'a> {
-    InPlace(&'a mut [DynamicState; 14]),
+    InPlace(&'a mut [DynamicState; 16]),
     Deferred {
-        prev: &'a [DynamicState; 14],
-        updates: SmallVec<[(usize, DynamicState); 14]>,
+        prev: &'a [DynamicState; 16],
+        updates: SmallVec<[(usize, DynamicState); 16]>,
     },
 }
 
@@ -396,6 +402,12 @@ fn apply_partial(
                 sink.set(at, s);
             }
         }
+        for (i, s) in super::raster_mode::states(d).into_iter().enumerate() {
+            if *sink.slot(14 + i) != s {
+                emit(Command::Dynamic(s.clone()));
+                sink.set(14 + i, s);
+            }
+        }
     }
     if mask & draw_state::DIRTY_BLEND_FACTOR != 0 {
         let bf = blend_constants_state(d);
@@ -436,7 +448,7 @@ pub(crate) fn delta_with(this: This, mut emit: impl FnMut(Command)) {
             };
             if let Some(prev) = d.sent.as_ref() {
                 let mut any = false;
-                for at in 0..14 {
+                for at in 0..16 {
                     if prev[at] != now[at] {
                         emit(Command::Dynamic(now[at].clone()));
                         any = true;
@@ -513,7 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn a_block_is_fourteen_calls_in_a_fixed_order() {
+    fn a_block_is_sixteen_calls_in_a_fixed_order() {
         let _serial = crate::test_serial::lock();
         let block = block_in(&with_bind(), 2, true).expect("a bound list");
         let names: Vec<_> = block.iter().map(DynamicState::name).collect();
@@ -527,7 +539,8 @@ mod tests {
                 "set_color_write_mask"
             ]
         );
-        assert_eq!(block.len(), 14);
+        assert_eq!(block.len(), 16);
+        assert_eq!([block[14].name(), block[15].name()], ["set_cull_mode", "set_front_face"]);
         match &block[2] {
             DynamicState::ColorBlendEnable { enable, .. } => assert_eq!(enable, &[false, false]),
             other => panic!("{other:?}"),
@@ -643,12 +656,12 @@ mod tests {
         });
         draw_state::set_bind(list, Command::Barrier(Vec::new()), &shaders1);
 
-        // Initial delta sends full 14-slot block.
+        // Initial delta sends full 16-slot block.
         let before = draw_state::snapshot(list);
         let expected = full_diff(before.sent.as_ref(), &before);
         let actual = unwrap_dynamic(delta(list));
         assert_eq!(actual, expected);
-        assert_eq!(actual.len(), 14);
+        assert_eq!(actual.len(), 16);
         assert_eq!(draw_state::snapshot(list).dirty_mask, 0);
 
         // Step helper: mutate, assert delta matches fresh full block diff and clears dirty_mask.
@@ -719,6 +732,17 @@ mod tests {
         check("set_depth_stencil", &|| {
             draw_state::edit(list, |d| d.depth_stencil = Some([0x2f1, 0, 0x01ffff00]));
             assert_eq!(draw_state::snapshot(list).dirty_mask, draw_state::DIRTY_DEPTH);
+        });
+        check("set_raster", &|| {
+            draw_state::edit(list, |d| d.raster = Some(0x20_1a42));
+            assert_eq!(draw_state::snapshot(list).dirty_mask, draw_state::DIRTY_DEPTH);
+        });
+        check("set_rectangle_list", &|| {
+            draw_state::edit(list, |d| d.topology = Some(super::super::topology::RECTANGLES));
+            assert_eq!(draw_state::snapshot(list).dirty_mask, draw_state::DIRTY_TOPO | draw_state::DIRTY_DEPTH);
+        });
+        check("leave_rectangle_list", &|| {
+            draw_state::edit(list, |d| d.topology = Some(5));
         });
         check("set_formats_integer_and_no_depth", &|| {
             draw_state::edit(list, |d| d.formats = Some(Arc::new((vec![13, 97, 37], None))));

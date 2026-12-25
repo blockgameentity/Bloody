@@ -82,6 +82,7 @@ pub mod present_pace;
 pub mod presenter;
 pub mod query;
 pub mod raster;
+pub mod raster_mode;
 pub mod readback;
 pub mod readback_async;
 pub mod readback_grid;

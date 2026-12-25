@@ -197,9 +197,11 @@ const VERTEX_INPUT_STATES: [vk::DynamicState; 2] = [
     vk::DynamicState::VERTEX_INPUT_EXT,
 ];
 
-const PRE_RASTER_STATES: [vk::DynamicState; 2] = [
+const PRE_RASTER_STATES: [vk::DynamicState; 4] = [
     vk::DynamicState::VIEWPORT,
     vk::DynamicState::SCISSOR,
+    vk::DynamicState::CULL_MODE,
+    vk::DynamicState::FRONT_FACE,
 ];
 
 const FRAGMENT_SHADER_STATES: [vk::DynamicState; 8] = [
@@ -382,7 +384,7 @@ pub fn pre_raster(
     let has_mesh = stages
         .iter()
         .any(|s| s.stage == vk::ShaderStageFlags::MESH_EXT);
-    // `PRE_RASTER_STATES` contains only VIEWPORT and SCISSOR (none of the mesh-excluded states).
+    // `PRE_RASTER_STATES` contains only VIEWPORT, SCISSOR, CULL_MODE and FRONT_FACE (none of the mesh-excluded states).
     let dynamic = states(part);
     let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(dynamic);
     let viewport = vk::PipelineViewportStateCreateInfo::default()
@@ -595,7 +597,7 @@ mod tests {
         );
         assert_eq!(
             states(L::PRE_RASTERIZATION_SHADERS),
-            filter(&[D::VIEWPORT, D::SCISSOR]).as_slice()
+            filter(&[D::VIEWPORT, D::SCISSOR, D::CULL_MODE, D::FRONT_FACE]).as_slice()
         );
         assert_eq!(
             states(L::FRAGMENT_SHADER),

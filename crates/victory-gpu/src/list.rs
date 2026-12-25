@@ -897,6 +897,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
             d.blend_rest = crate::pipeline::blend_rest_of(pipeline);
             d.writes = writes;
             d.depth_stencil = crate::pipeline::depth_of(pipeline);
+            d.raster = crate::pipeline::raster_of(pipeline);
             // The console resets the quad sample mask at every SetPipelineState.
             d.quad_bits = None;
             d.int_inputs = crate::pipeline::vertex_layout::integer_inputs(&d.elements);
@@ -930,6 +931,7 @@ fn graphics_bind(this: This, pipeline: This, gfx: &crate::pipeline::bind_facts::
         d.blend_rest = std::sync::Arc::clone(&gfx.blend_rest);
         d.writes = writes;
         d.depth_stencil = gfx.depth_stencil;
+        d.raster = gfx.raster;
         // The console resets the quad sample mask at every SetPipelineState.
         d.quad_bits = None;
         d.int_inputs = gfx.int_inputs;

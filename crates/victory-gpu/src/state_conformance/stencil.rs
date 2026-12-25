@@ -165,9 +165,8 @@ fn the_stencil_reference_is_the_titles_dynamic_state() {
 /// switched on paints over the frame it was outlining and the bug it was there
 /// to show is hidden; or `DepthClipEnable` handed to `depthClampEnable`
 /// unchanged, which inverts it for every pipeline and smears the geometry a
-/// title asked to cut along the far plane; or the console's winding taken as
-/// Vulkan's under a flipped viewport, so a model culls its outside and shows
-/// its inside once a cull mode is live.
+/// title asked to cut along the far plane; or the console's winding swapped
+/// for the flipped viewport, so a model culls its outside and shows its inside.
 #[test]
 fn the_rasterizer_state_vulkan_cannot_hold_is_refused_by_name() {
     let _serial = crate::test_serial::lock();
@@ -182,9 +181,9 @@ fn the_rasterizer_state_vulkan_cannot_hold_is_refused_by_name() {
     assert_eq!(raster::cull(3), Ok(vk::CullModeFlags::BACK));
     assert!(raster::cull(0).is_err(), "an unfilled description is not \"cull nothing\"");
     assert!(raster::cull(4).is_err());
-    // The flipped viewport reverses the winding, so the two flags are crossed.
-    assert_eq!(raster::front_face(false), vk::FrontFace::COUNTER_CLOCKWISE);
-    assert_eq!(raster::front_face(true), vk::FrontFace::CLOCKWISE);
+    // The flipped viewport makes the picture upright, so the displayed winding is the console's.
+    assert_eq!(raster::front_face(false), vk::FrontFace::CLOCKWISE);
+    assert_eq!(raster::front_face(true), vk::FrontFace::COUNTER_CLOCKWISE);
     // Depth clip is Vulkan's clamp, the other way round.
     assert!(!raster::depth_clamp(true), "a clipped pipeline does not clamp");
     assert!(raster::depth_clamp(false), "a title that asked to clip off clamps instead");

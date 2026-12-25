@@ -46,6 +46,8 @@ pub(crate) struct State {
     pub(crate) blend: Option<u32>,
     /// The bound pipeline's depth and stencil words, likewise.
     pub(crate) depth_stencil: Option<[u32; 3]>,
+    /// Its `PA_SU_SC_MODE_CNTL`: culled faces and front winding (`pipeline::raster_mode`).
+    pub(crate) raster: Option<u32>,
     /// Colour and depth formats of the pass the last `OMSetRenderTargets` named.
     pub(crate) formats: Option<Arc<Formats>>,
     /// Which of `elements` are integer-typed, a bit each: the part of the input
@@ -85,6 +87,7 @@ struct DynamicMeta {
     stride: Option<u32>,
     blend: Option<u32>,
     depth_stencil: Option<[u32; 3]>,
+    raster: Option<u32>,
     blend_factor: Option<[f32; 4]>,
     bind_shaders: (*const Arc<Shader>, usize),
     elements: (*const (u32, u32, u32), usize),
@@ -107,6 +110,7 @@ impl DynamicMeta {
             stride: s.stride,
             blend: s.blend,
             depth_stencil: s.depth_stencil,
+            raster: s.raster,
             blend_factor: s.blend_factor,
             bind_shaders: match s.bind.as_ref() {
                 Some((_, shaders)) => slice_id(shaders),
@@ -124,6 +128,11 @@ impl DynamicMeta {
         let mut mask = 0u8;
         if self.topology != after.topology {
             mask |= DIRTY_TOPO;
+            // A rectangle list culls nothing (`raster_mode::states`).
+            let rectangle = Some(super::topology::RECTANGLES);
+            if (self.topology == rectangle) != (after.topology == rectangle) {
+                mask |= DIRTY_DEPTH;
+            }
         }
         if self.stride != after.stride {
             mask |= DIRTY_VERTEX | DIRTY_BLEND;
@@ -131,7 +140,7 @@ impl DynamicMeta {
         if self.blend != after.blend {
             mask |= DIRTY_BLEND;
         }
-        if self.depth_stencil != after.depth_stencil {
+        if self.depth_stencil != after.depth_stencil || self.raster != after.raster {
             mask |= DIRTY_DEPTH;
         }
         if self.blend_factor != after.blend_factor {

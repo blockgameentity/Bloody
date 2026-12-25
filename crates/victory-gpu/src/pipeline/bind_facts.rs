@@ -77,6 +77,8 @@ pub(crate) struct Graphics {
     pub(crate) blend_rest: Arc<[u32]>,
     /// The pipeline's depth and stencil words.
     pub(crate) depth_stencil: Option<[u32; 3]>,
+    /// The pipeline's `PA_SU_SC_MODE_CNTL`.
+    pub(crate) raster: Option<u32>,
     /// Precomputed `vertex_layout::integer_inputs(&elements)`.
     pub(crate) int_inputs: u32,
     /// Cached write mask once known (fixed at creation or resolved by the write-mask census).
@@ -223,6 +225,7 @@ fn build_graphics(p: &Pipeline) -> Graphics {
         blend: p.blend,
         blend_rest: Arc::clone(&p.blend_rest),
         depth_stencil: p.depth,
+        raster: p.raster,
         int_inputs,
         writes_resolved,
         writes_fallback,

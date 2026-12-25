@@ -1,5 +1,5 @@
 //! One `VkPipelineBinaryKHR` for a binary that many pipelines carry
-//! (`VICTORY_BINARY_SHARE=1`; off by default, `=0` = a new object per create).
+//! (default since 2026-12-25; `VICTORY_BINARY_SHARE=0` = a new object per create).
 //!
 //! NVIDIA's binaries of one pipeline are two: its code (tens of KiB) and one of exactly 2 MiB whose
 //! key reads `..._NVDICT_...`, a zstd dictionary that is the same bytes in every pipeline (two
@@ -10,8 +10,8 @@
 //! device goes; every later create is handed the same object.
 //!
 //! Contents decide, never the key: that store holds two different dictionaries under one key.
-//! Whether the driver then keeps one copy of it in host memory or still one per pipeline is not
-//! readable from here (gate G18 measures it).
+//! The driver then keeps one copy: w259 held 11.5 GiB of PSS at 90 s against 16.2 GiB in w254 (2,764 creates
+//! reused an object, 5.8 GB not imported), and all 16 places were taken, hence [`MOST`].
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
@@ -21,7 +21,7 @@ use victory_pipeline::Binary;
 /// Binaries below this are made per create: a pipeline's own code is tens of KiB.
 pub(super) const MIN_BYTES: usize = 512 << 10;
 /// Distinct binaries held at most (two dictionaries seen); past this they are made per create.
-const MOST: usize = 16;
+const MOST: usize = 64;
 
 /// Whether this run asks for shared binaries.
 pub(super) fn wanted() -> bool {
@@ -29,7 +29,7 @@ pub(super) fn wanted() -> bool {
 }
 
 fn wanted_in(value: Option<&str>) -> bool {
-    value.map(str::trim) == Some("1")
+    value.map(str::trim) != Some("0")
 }
 
 /// What makes two binaries the same object: the driver's key and the data.
@@ -179,11 +179,11 @@ mod tests {
     }
 
     #[test]
-    fn only_an_explicit_one_turns_it_on() {
-        assert!(wanted_in(Some("1")));
-        assert!(wanted_in(Some(" 1\n")));
-        for off in [None, Some("0"), Some(""), Some("yes")] {
-            assert!(!wanted_in(off), "{off:?}");
+    fn only_a_zero_turns_it_off() {
+        assert!(!wanted_in(Some("0")));
+        assert!(!wanted_in(Some(" 0\n")));
+        for on in [None, Some("1"), Some("")] {
+            assert!(wanted_in(on), "{on:?}");
         }
     }
 

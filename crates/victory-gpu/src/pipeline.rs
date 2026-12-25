@@ -229,6 +229,8 @@ struct Pipeline {
     /// same block (`description::depth_stencil`); `None` where nothing
     /// described them.
     depth: Option<[u32; 3]>,
+    /// `PA_SU_SC_MODE_CNTL` (`raster_mode`): culled faces and front winding.
+    raster: Option<u32>,
     /// What a compute or graphics bind reads once (`bind_facts`).
     facts: std::sync::OnceLock<Option<bind_facts::Facts>>,
 }
@@ -320,6 +322,14 @@ pub(crate) fn bound(this: This) {
             return None;
         }
         pipeline(this).depth
+    }
+
+    /// The `PA_SU_SC_MODE_CNTL` this pipeline was described with, if any.
+    pub(crate) fn raster_of(this: This) -> Option<u32> {
+        if this.is_null() {
+            return None;
+        }
+        pipeline(this).raster
     }
 
     /// The host pipeline of a title pipeline; `None` if one of its shaders does
@@ -506,6 +516,7 @@ fn hand_out(
         Vec::new(),
         None,
         None,
+        None,
         Arc::default(),
         [0xf; 8],
         iid,
@@ -550,6 +561,7 @@ fn hand_out_with_elements(
     input_elements: Vec<(u32, u32, u32)>,
     blend: Option<u32>,
     depth: Option<[u32; 3]>,
+    raster: Option<u32>,
     blend_rest: Arc<[u32]>,
     writes: impl Into<description::masks::Writes>,
     iid: *const Iid,
@@ -567,6 +579,7 @@ fn hand_out_with_elements(
         blend_rest,
         writes: writes.into(),
         depth,
+        raster,
         facts: std::sync::OnceLock::new(),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
@@ -695,6 +708,7 @@ pub(crate) extern "win64" fn create_described(
                         Vec::new(),
                         blend,
                         depth,
+                        raster_mode::described(&blocks, read),
                         description::blend_rest(&blocks, read),
                         writes,
                         iid,
@@ -782,7 +796,7 @@ pub(crate) extern "win64" fn create_stream(
     }
     let mut shaders = Vec::new();
     let mut input_elements: Vec<(u32, u32, u32)> = Vec::new();
-    let (mut stream_blend, mut stream_depth) = (None, None);
+    let (mut stream_blend, mut stream_depth, mut stream_raster) = (None, None, None);
     let mut stream_writes = [0xf; 8];
     let mut at = 0;
     while at + 8 <= desc.size {
@@ -882,6 +896,7 @@ pub(crate) extern "win64" fn create_stream(
                     stream_blend = unsafe { stream_state::blend(data) };
                     stream_writes = unsafe { stream_state::writes(data) };
                 }
+                10 => stream_raster = Some(unsafe { raster_mode::stream(data) }),
                 11 | 21 => stream_depth = Some(unsafe { stream_state::depth_stencil(data) }),
                 _ => {}
             }
@@ -893,6 +908,7 @@ pub(crate) extern "win64" fn create_stream(
         input_elements,
         stream_blend,
         stream_depth,
+        stream_raster,
         Arc::default(),
         stream_writes,
         iid,
@@ -950,6 +966,7 @@ pub(crate) fn tests_graphics_pipeline(stages: &[&'static str], seed: u8) -> This
     Box::into_raw(bind_facts::tests::graphics_pipeline(stages, seed)).cast_const().cast()
 }
 pub(crate) mod dynamic;
+pub(crate) mod raster_mode;
 pub(crate) mod dual_source;
 mod dual_source_spirv;
 pub(crate) mod quad_mask;

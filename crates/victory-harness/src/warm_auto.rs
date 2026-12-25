@@ -199,7 +199,7 @@ pub fn identity_holds(recorded: &str, now: &str) -> bool {
 /// (the SPIR-V-keyed index inside `translate --warm-pipelines` decides what a
 /// changed translator really needs).
 fn with_translator(identity: &str, translator: &str) -> String {
-    format!("{identity} translator={translator}")
+    format!("{identity} translator={translator} {}", victory_vulkan::cache_identity::STATE_VERSION)
 }
 
 /// The translator build id of `bin` (`translate --translator-id`, static).
