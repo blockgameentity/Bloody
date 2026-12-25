@@ -1,7 +1,8 @@
 //! In-place row refresh for CPU-mapped textures (such as Scaleform's glyph
 //! cache) that the title writes directly without a remap call.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -17,12 +18,35 @@ static MAPPED_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// When [`MAPPED_COUNT`] is 1, holds that sole key so [`is_mapped`] and [`keep_shadow`] skip the lock.
 static MAPPED_SINGLE: AtomicUsize = AtomicUsize::new(0);
 
-/// What a mapped texture's image was made from: `(start, bytes, when last
-/// compared)`.
-static SHADOWS: Mutex<Option<FxHashMap<usize, (u64, Vec<u8>, std::time::Instant)>>> =
-    Mutex::new(None);
-/// Lock-free live count of [`SHADOWS`].
-static SHADOWS_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// What a mapped texture's image was made from.
+struct Shadow {
+    start: u64,
+    bytes: Vec<u8>,
+    /// When last compared.
+    checked: std::time::Instant,
+}
+
+/// Each shadow has its own lock: a compare reads a whole texture and must not hold up the binds of others.
+static SHADOWS: Mutex<Option<FxHashMap<usize, Arc<Mutex<Shadow>>>>> = Mutex::new(None);
+
+const FILTER_BITS: u32 = 10;
+/// How many keys of [`SHADOWS`] fall in each bucket. Every texture bind asks whether its texture has a shadow and
+/// nearly none does, so a zero here answers without the lock. Changed under it.
+static FILTER: [AtomicU32; 1 << FILTER_BITS] = [const { AtomicU32::new(0) }; 1 << FILTER_BITS];
+
+#[inline]
+fn bucket(key: usize) -> &'static AtomicU32 {
+    &FILTER[((key as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - FILTER_BITS)) as usize]
+}
+
+/// The shadow of `key`, if it has one.
+#[inline]
+fn shadow_of(key: usize) -> Option<Arc<Mutex<Shadow>>> {
+    if bucket(key).load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    SHADOWS.lock().as_ref()?.get(&key).cloned()
+}
 
 /// Notes that the title mapped the texture `key`.
 pub(crate) fn note_mapped(key: usize) {
@@ -56,13 +80,13 @@ pub(crate) fn is_mapped(key: usize) -> bool {
 /// or for an image the GPU now owns ([`crate::list::map_readback`]).
 #[inline]
 pub(crate) fn forget_shadow(key: usize) {
-    if SHADOWS_COUNT.load(Ordering::Acquire) == 0 {
+    if bucket(key).load(Ordering::Acquire) == 0 {
         return;
     }
     if let Some(shadows) = SHADOWS.lock().as_mut()
         && shadows.remove(&key).is_some()
     {
-        SHADOWS_COUNT.store(shadows.len(), Ordering::Release);
+        bucket(key).fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -94,8 +118,9 @@ pub(super) fn keep_shadow(key: usize, start: u64, len: u64) {
     crate::counters::memory::read(crate::counters::memory::Reader::MappedCompare, start, len);
     let mut guard = SHADOWS.lock();
     let map = guard.get_or_insert_with(FxHashMap::default);
-    if map.insert(key, (start, bytes, std::time::Instant::now())).is_none() {
-        SHADOWS_COUNT.store(map.len(), Ordering::Release);
+    let shadow = Shadow { start, bytes, checked: std::time::Instant::now() };
+    if map.insert(key, Arc::new(Mutex::new(shadow))).is_none() {
+        bucket(key).fetch_add(1, Ordering::Release);
     }
 }
 
@@ -184,17 +209,16 @@ fn check_every_bind() -> bool {
 /// rewritten in place would show a torn frame. Linear textures only (a tiled
 /// one keeps its first image). `VICTORY_GLYPH_REFRESH=0` turns it off.
 ///
-/// Takes [`SHADOWS`] and [`TARGETS`] one after the other, never together:
-/// [`super::sampled_view`] takes the second inside the first.
+/// Takes [`SHADOWS`], the shadow and [`TARGETS`] one after the other, never two together.
 pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize) {
-    if SHADOWS_COUNT.load(Ordering::Acquire) == 0 || !refresh_enabled() {
+    let Some(shadow) = shadow_of(key) else { return };
+    if !refresh_enabled() {
         return;
     }
     let (snapshot, first, last) = {
-        let mut shadows = SHADOWS.lock();
-        let Some((start, bytes, checked)) = shadows.as_mut().and_then(|s| s.get_mut(&key)) else {
-            return;
-        };
+        // Another thread is comparing it now: its answer serves this bind too, as one of the last 4 ms does.
+        let Some(mut shadow) = shadow.try_lock() else { return };
+        let Shadow { start, bytes, checked } = &mut *shadow;
         // At most once per `CHECK_EVERY`: an uncapped run presents ~600
         // frames a second and the compare reads the whole texture, so one
         // per frame was a quarter of the run's CPU. A title at 60 Hz still
@@ -233,7 +257,7 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
         return;
     }
     let result = {
-        let Some(image) = TARGETS.with_ref(key, |t| std::sync::Arc::clone(&t.image)) else {
+        let Some(image) = TARGETS.with_ref(key, |t| Arc::clone(&t.image)) else {
             return;
         };
         let d = image.description();
@@ -265,9 +289,8 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
     };
     match result {
         Ok(rows) => {
-            if let Some((_, bytes, _)) = SHADOWS.lock().as_mut().and_then(|s| s.get_mut(&key)) {
-                bytes.copy_from_slice(&snapshot);
-            }
+            // A shadow made meanwhile (the image was made again) is another one and holds newer bytes.
+            shadow.lock().bytes.copy_from_slice(&snapshot);
             static SAID: AtomicU64 = AtomicU64::new(0);
             let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 4 || n.is_power_of_two() || std::env::var_os("VICTORY_GLYPH_TRACE").is_some() {
@@ -289,6 +312,33 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The filter follows the map: a key is found from `keep_shadow` to `forget_shadow`, whatever else shares
+    /// its bucket, and every bucket is back where it was after the last one goes.
+    #[test]
+    fn a_texture_has_a_shadow_from_keep_to_forget() {
+        let _serial = crate::test_serial::lock();
+        let memory = [vec![3u8; 64], vec![4u8; 64]];
+        let a = 0x7000_1230usize;
+        let b = (1..).map(|i| a + i * 16).find(|&k| std::ptr::eq(bucket(k), bucket(a))).unwrap();
+        let before = bucket(a).load(Ordering::Relaxed);
+        assert!(shadow_of(a).is_none());
+        keep_shadow(a, memory[0].as_ptr() as u64, 64);
+        assert!(shadow_of(a).is_none(), "never mapped");
+        for (key, m) in [(a, &memory[0]), (b, &memory[1]), (a, &memory[1])] {
+            note_mapped(key);
+            keep_shadow(key, m.as_ptr() as u64, 64);
+        }
+        assert_eq!(bucket(a).load(Ordering::Relaxed), before + 2);
+        assert_eq!(shadow_of(a).unwrap().lock().bytes, memory[1]);
+        forget_shadow(a);
+        forget_shadow(a);
+        assert!(shadow_of(a).is_none() && shadow_of(b).is_some());
+        forget_shadow(b);
+        assert_eq!(bucket(a).load(Ordering::Relaxed), before);
+        forget_mapped(a);
+        forget_mapped(b);
+    }
 
     /// The span of changed bytes is exact across block edges, and an equal
     /// pair has none.
