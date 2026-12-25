@@ -75,19 +75,34 @@ fn is_compute_image_layout(layout: vk::ImageLayout) -> bool {
     )
 }
 
-fn command_is_compute_eligible(command: &Command) -> bool {
+/// What a command means for a compute-only queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    /// Legal there (or records nothing at all: `DispatchHint`).
+    Legal,
+    /// Graphics state that no command of a list without draws and passes reads: left out of the recording.
+    /// Illegal to record there, harmless to drop (a list with a draw or a pass has a `Graphics` command too).
+    State,
+    /// Graphics work: the list stays on the graphics queue.
+    Graphics,
+}
+
+fn class(command: &Command) -> Class {
+    let compute_point = |point: vk::PipelineBindPoint| if point == vk::PipelineBindPoint::COMPUTE { Class::Legal } else { Class::State };
     match command {
-        Command::Barrier(barriers) => barriers.iter().all(|b| match b {
-            Barrier::Image { from, to, .. } => {
-                is_compute_image_layout(*from) && is_compute_image_layout(*to)
-            }
-            Barrier::Memory { .. } | Barrier::MemoryScoped { .. } => true,
-        }),
+        Command::Barrier(barriers) => {
+            let ok = barriers.iter().all(|b| match b {
+                Barrier::Image { from, to, .. } => is_compute_image_layout(*from) && is_compute_image_layout(*to),
+                Barrier::Memory { .. } | Barrier::MemoryScoped { .. } => true,
+            });
+            if ok { Class::Legal } else { Class::Graphics }
+        }
         Command::BindPipeline { point, .. }
         | Command::SetDescriptorOffsets { point, .. }
         | Command::BindDescriptorSets { point, .. }
-        | Command::PushDescriptorBuffer { point, .. } => *point == vk::PipelineBindPoint::COMPUTE,
+        | Command::PushDescriptorBuffer { point, .. } => compute_point(*point),
         Command::PushConstants { .. }
+        | Command::DispatchHint(_)
         | Command::BindHeaps(_)
         | Command::Dispatch { .. }
         | Command::DispatchIndirect { .. }
@@ -103,19 +118,18 @@ fn command_is_compute_eligible(command: &Command) -> bool {
         | Command::EndConditional
         | Command::ResetQueries { .. }
         | Command::WriteTimestamp { .. }
-        | Command::CopyQueryResults { .. } => true,
+        | Command::CopyQueryResults { .. } => Class::Legal,
+        Command::SetViewport(_)
+        | Command::SetScissor(_)
+        | Command::SetStencilReference(_)
+        | Command::Dynamic(_)
+        | Command::BindVertexBuffers { .. }
+        | Command::BindIndexBuffer { .. } => Class::State,
         Command::BeginRendering { .. }
         | Command::EndRendering
         | Command::BeginTarget { .. }
         | Command::ClearTarget { .. }
         | Command::CopyDepthFromImage(_)
-        | Command::SetViewport(_)
-        | Command::SetScissor(_)
-        | Command::SetStencilReference(_)
-        | Command::DispatchHint(_)
-        | Command::Dynamic(_)
-        | Command::BindVertexBuffers { .. }
-        | Command::BindIndexBuffer { .. }
         | Command::Draw { .. }
         | Command::DrawIndexed { .. }
         | Command::DrawIndirect { .. }
@@ -128,14 +142,19 @@ fn command_is_compute_eligible(command: &Command) -> bool {
         | Command::MultiDraw { .. }
         | Command::MultiDrawIndexed { .. }
         | Command::BeginQuery { .. }
-        | Command::EndQuery { .. } => false,
+        | Command::EndQuery { .. } => Class::Graphics,
     }
 }
 
 /// Returns `true` when every command in `stream` can legally execute on a
 /// compute-only (`VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT`) queue.
 pub fn stream_is_compute_eligible(stream: &Stream) -> bool {
-    stream.commands().iter().all(command_is_compute_eligible)
+    stream.commands().iter().all(|c| class(c) != Class::Graphics)
+}
+
+/// The first command of `streams` that keeps them on the graphics queue, by name (for the counters).
+pub fn first_graphics_command(streams: &[Stream]) -> Option<&'static str> {
+    streams.iter().flat_map(|s| s.commands().iter()).find(|c| class(c) == Class::Graphics).map(crate::stream::name_of)
 }
 
 /// Returns `true` when every stream in `streams` can legally execute on a
@@ -262,12 +281,13 @@ fn barrier_needs_sanitize(barrier: &Barrier) -> bool {
     }
 }
 
-/// Returns `stream` borrowed unchanged when all barriers are already
-/// compute-queue-clean, or an owned copy with sanitized barriers otherwise.
+/// Returns `stream` borrowed unchanged when it is already compute-queue-clean, or an owned copy with
+/// sanitized barriers and without graphics state otherwise. Barriers the recorder adds itself (indirect
+/// clamp, title-barrier plans) are cleaned as they are written, `CommandBuffer::barrier`.
 pub fn sanitize_stream_for_compute(stream: &Stream) -> Cow<'_, Stream> {
     let needs = stream.commands().iter().any(|cmd| match cmd {
         Command::Barrier(barriers) => barriers.iter().any(barrier_needs_sanitize),
-        _ => false,
+        _ => class(cmd) == Class::State,
     });
     if !needs {
         return Cow::Borrowed(stream);
@@ -284,6 +304,7 @@ pub fn sanitize_stream_for_compute(stream: &Stream) -> Cow<'_, Stream> {
                     .collect();
                 out.barrier(clean);
             }
+            other if class(other) == Class::State => {}
             other => out.push(other.clone()),
         }
     }
@@ -337,10 +358,23 @@ mod tests {
         });
         assert!(!stream_is_compute_eligible(&with_target));
 
-        // Graphics pipeline bind disqualifies the stream.
-        let mut with_gfx_bind = Stream::new();
-        with_gfx_bind.push(Command::unbind(handles::graphics()));
-        assert!(!stream_is_compute_eligible(&with_gfx_bind));
+        // Graphics state alone does not: it is left out of the recording. A hint records nothing
+        // (until 2026-12-25 it disqualified every list with a dispatch, so no list ever reached the lane).
+        let mut with_state = Stream::new();
+        with_state.push(Command::unbind(handles::graphics()));
+        with_state.push(Command::SetStencilReference(1));
+        with_state.push(Command::DispatchHint(crate::indirect_clamp::precise::DispatchHint {
+            writes: crate::indirect_clamp::precise::WriteSet::Unknown,
+            args: None,
+            args_in_uav: true,
+            access: None,
+        }));
+        with_state.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        assert!(stream_is_compute_eligible(&with_state));
+        assert_eq!(first_graphics_command(std::slice::from_ref(&with_state)), None);
+        let kept = sanitize_stream_for_compute(&with_state);
+        assert!(matches!(kept.commands(), [Command::DispatchHint(_), Command::Dispatch { .. }]));
+        assert!(first_graphics_command(&[with_draw]).is_some());
 
         // Image barrier with COLOR_ATTACHMENT_OPTIMAL disqualifies the stream.
         let mut with_rt_layout = Stream::new();

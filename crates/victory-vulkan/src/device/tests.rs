@@ -227,3 +227,19 @@ fn compute_plan_prefers_dedicated_family_then_second_graphics_queue() {
     assert_eq!(compute_plan(&single, 0), None);
     assert_eq!(resolve_compute_plan(&single, 0, None), None);
 }
+
+#[test]
+fn the_compute_queue_waits_once_for_each_newest_image_work_of_the_primary_queue() {
+    let sync = super::queue::TransferSync::default();
+    assert!(sync.primary_pending().is_empty());
+    sync.note_primary(0xa, 3);
+    sync.note_primary(0xb, 7);
+    sync.note_primary(0xa, 5);
+    sync.note_primary(0xa, 4); // noted late by another thread: the newest stays
+    let first = sync.primary_pending();
+    assert_eq!(first.as_slice(), [(0xa, 5), (0xb, 7)]);
+    // Work noted between the submit's look and its mark is still pending after it.
+    sync.note_primary(0xb, 8);
+    sync.primary_waited(&first);
+    assert_eq!(sync.primary_pending().as_slice(), [(0xb, 8)]);
+}

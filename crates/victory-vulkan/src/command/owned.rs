@@ -60,10 +60,12 @@ fn recording_pool() -> Option<&'static rayon::ThreadPool> {
 struct Slot {
     pool: vk::CommandPool,
     buffer: vk::CommandBuffer,
+    /// The pool is of a queue family without graphics.
+    compute_only: bool,
 }
 
 impl Slot {
-    fn allocate(device: &Device, queue_family: u32) -> Result<Slot, String> {
+    fn allocate(device: &Device, queue_family: u32, compute_only: bool) -> Result<Slot, String> {
         let info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
             .queue_family_index(queue_family);
@@ -89,7 +91,7 @@ impl Slot {
             unsafe { device.device().destroy_command_pool(pool, None) };
             return Err("vkAllocateCommandBuffers returned nothing".to_owned());
         };
-        Ok(Slot { pool, buffer })
+        Ok(Slot { pool, buffer, compute_only })
     }
 
     fn record(
@@ -107,6 +109,7 @@ impl Slot {
         }
         .map_err(|e| format!("vkResetCommandBuffer: {e}"))?;
         let mut buffer = CommandBuffer::adopt(device, self.buffer);
+        buffer.compute_only = self.compute_only;
         buffer.begin()?;
         record(&mut buffer)?;
         // A recording never ends inside a rendering pass.
@@ -207,10 +210,11 @@ impl Ring {
             return Ok(());
         }
         let extra = needed - self.slots.len();
+        let compute_only = self.queue == RingQueue::Compute && self.queue_family != self.device.graphics_family();
         self.slots.reserve(extra);
         for _ in 0..extra {
             self.slots
-                .push(Slot::allocate(&self.device, self.queue_family)?);
+                .push(Slot::allocate(&self.device, self.queue_family, compute_only)?);
         }
         Ok(())
     }

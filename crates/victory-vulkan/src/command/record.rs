@@ -532,6 +532,7 @@ impl<'a> Pool<'a> {
         Ok(buffers
             .into_iter()
             .map(|buffer| CommandBuffer {
+                compute_only: false,
                 device: self.device,
                 buffer,
                 recording: false,
@@ -561,6 +562,8 @@ impl Drop for Pool<'_> {
 /// The handle is private: a caller reaching a bare `vk::CommandBuffer` could
 /// record into it behind this type's back.
 pub struct CommandBuffer<'a> {
+    /// Whether it will run on a compute-only queue: [`barrier`](Self::barrier) leaves graphics stages and accesses out.
+    pub(crate) compute_only: bool,
     /// The backend's device, not the raw one: `barrier` has to know whether
     /// `synchronization2` was enabled, and that flag lives here.
     device: &'a Device,
@@ -600,6 +603,7 @@ impl<'a> CommandBuffer<'a> {
     /// borrow that ends with the call.
     pub(crate) fn adopt(device: &'a Device, buffer: vk::CommandBuffer) -> CommandBuffer<'a> {
         CommandBuffer {
+            compute_only: false,
             device,
             buffer,
             recording: false,
@@ -730,6 +734,7 @@ impl CommandBuffer<'_> {
         let mut saw_mem = false;
         let mut saw_scoped_all = false;
         for &barrier in barriers {
+            let barrier = if self.compute_only { super::compute::sanitize_barrier_for_compute(barrier) } else { barrier };
             match barrier {
                 Barrier::Memory { .. } => saw_mem = true,
                 Barrier::MemoryScoped {

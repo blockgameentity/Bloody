@@ -161,6 +161,7 @@ pub(super) fn run(
     };
     match sent {
         Ok(()) => {
+            device.note_primary_image_work(st.timeline.handle(), value);
             crate::target_layout::set(image.handle(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
             page::seal_slot(page_slot, value);
             if let Some(b) = buffered {

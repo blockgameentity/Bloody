@@ -310,6 +310,34 @@ pub(super) struct TransferSync {
     pub(super) submitted: AtomicU64,
     pub(super) waited: AtomicU64,
     pub(super) compute_waited: AtomicU64,
+    /// Work this crate itself submitted on the primary queue that makes images a title submission samples (staged
+    /// copies, layout transitions, GPU detiles): `(semaphore, newest value, value the compute queue waited for)`.
+    /// Queue order covers the primary queue; the compute queue has to wait for it.
+    pub(super) primary: Mutex<smallvec::SmallVec<[(u64, u64, u64); 4]>>,
+}
+
+impl TransferSync {
+    pub(super) fn note_primary(&self, semaphore: u64, value: u64) {
+        let mut all = self.primary.lock();
+        match all.iter_mut().find(|e| e.0 == semaphore) {
+            Some(e) => e.1 = e.1.max(value),
+            None => all.push((semaphore, value, 0)),
+        }
+    }
+
+    /// What the compute queue has not waited for yet, as `(semaphore, value)`.
+    pub(super) fn primary_pending(&self) -> smallvec::SmallVec<[(u64, u64); 4]> {
+        self.primary.lock().iter().filter(|e| e.1 > e.2).map(|e| (e.0, e.1)).collect()
+    }
+
+    pub(super) fn primary_waited(&self, waited: &[(u64, u64)]) {
+        let mut all = self.primary.lock();
+        for &(semaphore, value) in waited {
+            if let Some(e) = all.iter_mut().find(|e| e.0 == semaphore) {
+                e.2 = e.2.max(value);
+            }
+        }
+    }
 }
 
 pub(super) use super::device_cache::DeviceCache;
@@ -501,6 +529,23 @@ impl super::create::Device {
         self.transfer_sync
             .compute_waited
             .fetch_max(value, Ordering::Release);
+    }
+
+    /// Notes image work submitted on the primary queue outside the title's submissions, before the image is
+    /// handed out: the next compute-queue submission waits for `value` of `semaphore`. That work is already
+    /// submitted, as is all it waits for, so the wait closes no cycle.
+    pub(crate) fn note_primary_image_work(&self, semaphore: vk::Semaphore, value: u64) {
+        self.transfer_sync.note_primary(semaphore.as_raw(), value);
+    }
+
+    /// [`note_primary_image_work`](Self::note_primary_image_work) the compute queue has not waited for yet.
+    pub(crate) fn pending_primary_image_work(&self) -> smallvec::SmallVec<[(u64, u64); 4]> {
+        self.transfer_sync.primary_pending()
+    }
+
+    /// The compute queue submitted a wait for each of `waited`.
+    pub(crate) fn mark_primary_image_work_waited(&self, waited: &[(u64, u64)]) {
+        self.transfer_sync.primary_waited(waited);
     }
 
     /// Cached physical-device memory properties.

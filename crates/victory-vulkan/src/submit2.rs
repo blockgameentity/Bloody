@@ -10,6 +10,7 @@
 //! call, which is what the caller used before.
 
 use ash::vk;
+use ash::vk::Handle as _;
 use smallvec::SmallVec;
 
 use crate::device::Device;
@@ -107,7 +108,7 @@ pub fn submit_on(
 }
 
 /// Submits `buffers` on [`Device::compute_queue`], waiting for `waits` (plus
-/// any pending async staging transfer barrier not yet seen by compute) and
+/// any staged upload and any image work of ours on the primary queue not yet seen by compute) and
 /// signalling `signals`. The caller holds [`Device::compute_access`].
 pub fn submit_compute(
     device: &Device,
@@ -116,28 +117,27 @@ pub fn submit_compute(
     signals: &[Sem],
     fence: vk::Fence,
 ) -> Result<(), String> {
-    if let Some((sem, val)) = device.pending_transfer_wait_compute() {
-        let all_waits = merge_transfer_wait(waits, sem, val);
-        submit_raw(
-            device,
-            device.compute_queue(),
-            buffers,
-            &all_waits,
-            signals,
-            fence,
-        )?;
-        device.mark_transfer_waited_compute(val);
-        Ok(())
-    } else {
-        submit_raw(
-            device,
-            device.compute_queue(),
-            buffers,
-            waits,
-            signals,
-            fence,
-        )
+    let transfer = device.pending_transfer_wait_compute();
+    let primary = device.pending_primary_image_work();
+    if transfer.is_none() && primary.is_empty() {
+        return submit_raw(device, device.compute_queue(), buffers, waits, signals, fence);
     }
+    let mut all_waits = SmallVec::<[Sem; 4]>::new();
+    for &w in waits {
+        push_wait(&mut all_waits, w);
+    }
+    if let Some((sem, val)) = transfer {
+        push_wait(&mut all_waits, Sem::timeline(sem, val));
+    }
+    for &(sem, val) in &primary {
+        push_wait(&mut all_waits, Sem::timeline(vk::Semaphore::from_raw(sem), val));
+    }
+    submit_raw(device, device.compute_queue(), buffers, &all_waits, signals, fence)?;
+    if let Some((_, val)) = transfer {
+        device.mark_transfer_waited_compute(val);
+    }
+    device.mark_primary_image_work_waited(&primary);
+    Ok(())
 }
 
 fn submit_raw(

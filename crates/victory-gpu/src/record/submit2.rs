@@ -13,7 +13,7 @@
 
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
-use victory_vulkan::command::streams_are_compute_eligible;
+use victory_vulkan::command::first_graphics_command;
 use victory_vulkan::stream::{Command, Stream};
 
 /// D3D12 `D3D12_COMMAND_LIST_TYPE_COMPUTE`.
@@ -81,27 +81,62 @@ pub(crate) fn touches_image_layouts(streams: &[&Stream]) -> bool {
     })
 }
 
-/// Whether a compute-lane run of `streams` avoids cross-lane `VkImage` layout
-/// transitions and `target_layout` reads/writes that the title may not fence.
+/// Why a compute-lane run of `streams` could cross a `VkImage` layout transition or a
+/// `target_layout` read/write that the title may not fence (`None` = it cannot).
 /// Same-layout `Barrier::Image` (`from == to`) is allowed; image copies, clears
 /// and layout-changing barriers stay on graphics so image layouts remain strictly
 /// ordered on a single queue.
-fn layouts_are_writes_only(streams: &[Stream]) -> bool {
+fn layout_reason(streams: &[Stream]) -> Option<&'static str> {
     use victory_vulkan::command::Barrier;
-    !streams.iter().any(|s| {
-        s.commands().iter().any(|c| match c {
-            Command::CopyImageToBuffer(_)
-            | Command::CopyImageRegion(_)
-            | Command::CopyImage { .. }
-            | Command::CopyBufferToImage { .. }
-            | Command::ClearColorImage { .. } => true,
-            Command::Barrier(barriers) => barriers.iter().any(|b| match b {
-                Barrier::Image { from, to, .. } => from != to,
-                Barrier::Memory { .. } | Barrier::MemoryScoped { .. } => false,
-            }),
-            _ => false,
-        })
+    streams.iter().flat_map(|s| s.commands().iter()).find_map(|c| match c {
+        Command::CopyImageToBuffer(_) => Some("copy_image_to_buffer"),
+        Command::CopyImageRegion(_) | Command::CopyImage { .. } => Some("copy_image"),
+        Command::CopyBufferToImage { .. } => Some("copy_buffer_to_image"),
+        Command::ClearColorImage { .. } => Some("clear_image"),
+        Command::Barrier(barriers) => barriers
+            .iter()
+            .any(|b| matches!(b, Barrier::Image { from, to, .. } if from != to))
+            .then_some("layout_change"),
+        _ => None,
     })
+}
+
+/// Why `streams` of a compute queue stay on the graphics lane (`None` = they do not have to).
+fn refusal(streams: &[Stream]) -> Option<&'static str> {
+    if streams.iter().any(|s| s.commands().iter().any(|c| matches!(c, Command::Accel(_)))) {
+        return Some("accel");
+    }
+    first_graphics_command(streams).or_else(|| layout_reason(streams))
+}
+
+/// Compute-queue submissions by outcome: `async_lane.taken`, `async_lane.kept.<why>` and the
+/// dispatches in them. Only while `VICTORY_ASYNC_COMPUTE=1` (a few dozen submissions a frame).
+static OUTCOMES: parking_lot::Mutex<Vec<(&'static str, u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+
+fn note(outcome: &'static str, streams: &[Stream]) {
+    let work = streams
+        .iter()
+        .flat_map(|s| s.commands().iter())
+        .filter(|c| matches!(c, Command::Dispatch { .. } | Command::DispatchIndirect { .. }))
+        .count() as u64;
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| crate::counters::register_provider(outcomes));
+    let mut all = OUTCOMES.lock();
+    match all.iter_mut().find(|o| o.0 == outcome) {
+        Some(o) => {
+            o.1 += 1;
+            o.2 += work;
+        }
+        None => all.push((outcome, 1, work)),
+    }
+}
+
+fn outcomes(out: &mut Vec<(String, u64)>) {
+    for &(outcome, submits, dispatches) in OUTCOMES.lock().iter() {
+        let kept = if outcome == "taken" { "" } else { "kept." };
+        out.push((format!("async_lane.{kept}{outcome}"), submits));
+        out.push((format!("async_lane.{kept}{outcome}.dispatches"), dispatches));
+    }
 }
 
 /// Selects the Vulkan lane for a D3D12 `ExecuteCommandLists` submission.
@@ -112,16 +147,12 @@ fn layouts_are_writes_only(streams: &[Stream]) -> bool {
 /// else falls back to [`QueueLane::Graphics`] (the title queue's order across
 /// the lanes is kept by `xqueue`).
 pub fn select_lane(queue_kind: u32, async_compute_ready: bool, streams: &[Stream]) -> QueueLane {
-    if queue_kind == D3D12_COMMAND_LIST_TYPE_COMPUTE
-        && async_compute_ready
-        && !streams.iter().any(|s| s.commands().iter().any(|c| matches!(c, Command::Accel(_))))
-        && streams_are_compute_eligible(streams)
-        && layouts_are_writes_only(streams)
-    {
-        QueueLane::Compute
-    } else {
-        QueueLane::Graphics
+    if queue_kind != D3D12_COMMAND_LIST_TYPE_COMPUTE || !async_compute_ready {
+        return QueueLane::Graphics;
     }
+    let why = refusal(streams);
+    note(why.unwrap_or("taken"), streams);
+    if why.is_none() { QueueLane::Compute } else { QueueLane::Graphics }
 }
 
 #[cfg(test)]

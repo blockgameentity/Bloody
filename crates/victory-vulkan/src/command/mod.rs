@@ -87,7 +87,7 @@ mod transfer;
 
 pub use crate::submit2::Sem;
 pub use compute::{
-    sanitize_barrier_for_compute, sanitize_stream_for_compute, stream_is_compute_eligible,
+    first_graphics_command, sanitize_barrier_for_compute, sanitize_stream_for_compute, stream_is_compute_eligible,
     streams_are_compute_eligible,
 };
 pub use indirect::{MultiDraw, MultiDrawIndexed};

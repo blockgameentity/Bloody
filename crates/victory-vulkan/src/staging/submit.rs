@@ -197,6 +197,7 @@ impl Uploads {
                     device.note_transfer_submitted(value);
                 } else {
                     submit.last_graphics_value = value;
+                    device.note_primary_image_work(self.timeline.handle(), value);
                 }
                 submit.next = value;
                 if use_transfer_pool {
@@ -272,6 +273,7 @@ impl Uploads {
         match sent {
             Ok(()) => {
                 submit.last_graphics_value = value;
+                device.note_primary_image_work(self.timeline.handle(), value);
                 submit.next = value;
                 submit.free.push_back((value, cb));
                 crate::target_layout::set(image.handle(), vk::ImageLayout::GENERAL);

@@ -112,6 +112,7 @@ impl Submitter<vk::CommandBuffer> for QueueSubmitter<'_> {
             )
         };
         sent?;
+        self.device.note_primary_image_work(self.timeline, value);
         TOTAL_BATCHES.fetch_add(1, Relaxed);
         Ok(())
     }
