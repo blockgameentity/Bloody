@@ -49,6 +49,8 @@ mod seam;
 #[path = "vram_tiles_stamp.rs"] mod stamp;
 #[path = "vram_tiles_coherent.rs"]
 pub(crate) mod coherent;
+#[path = "vram_tiles_rare.rs"]
+pub(crate) mod rare;
 #[path = "vram_tiles_walk.rs"] mod walk;
 #[path = "vram_tiles_pace.rs"] mod pace;
 #[path = "vram_tiles_hot.rs"] pub(crate) mod hot;

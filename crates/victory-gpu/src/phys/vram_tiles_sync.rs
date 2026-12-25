@@ -513,6 +513,7 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
     }
     let policy = if fast::fast_enabled() { DemotePolicy::FaultCooldown } else { DemotePolicy::MarkHost };
     fault::outcome(Outcome::Demote);
+    super::rare::sent_home(addr);
     let demoted = demote_key(key, policy);
     if f.write && !ours && fault::write_ahead() {
         fault::demote_ahead(addr, f);

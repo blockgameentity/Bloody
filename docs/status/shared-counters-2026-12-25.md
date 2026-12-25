@@ -60,3 +60,9 @@ Conclusion: polishing shader code does not reach the goal; placement and the CPU
 - **`perf queue anatomy` was wrong for every run with a ring deeper than 4** (the clock join tried depths 1..4; the ring is 16): the
   offset was 8 ms off, and the GPU's wait for our recording and submitting was booked as "queued". Fixed (1..16).
 - `VICTORY_DEFER_RECORD=1` (w283): +0.8 % against w282, noise: the title's time fell, the wait for the recorders took its place. Off.
+- **w285** (`VICTORY_DEFER_RECORD=1 VICTORY_GPU_TIMESTAMPS=submit`, after the fix): 38.4 ms/frame, -4.3 % against w284, within noise. The title's threads
+  are free of the hooks, but the frame then waits for the workers (`wait.defer_drain` 11.1 ms, 7.2 of it for one long list) and the GPU alone needs
+  31.4-33.5 ms. Stays off. **The GPU is the limit now**; CPU work alone cannot take the frame under ~33 ms.
+- `compute_hooks::run` is no longer contended (record-hooks note, blocker 1): w284 `t.ch.total` 3.3 us a call, 1.8 of it the table walk
+  (`walk_memo` 70 % hits), the book 0.18.
+- `1e0c7e3e` (InstanceRotationFixup) and `61cbb9df` (PrescalarizeLightLoop) hold **no atomics**: they are no counter kernels. Only `8301c3da` is.

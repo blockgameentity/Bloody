@@ -321,6 +321,9 @@ pub(crate) fn note_forced_host(start: u64, len: u64) {
 /// Whether the promoter must leave the page at `va` on the host for now: the GPU writes it and
 /// something recorded within `quiet()` frames named its host copy.
 pub(super) fn defer_new(va: u64) -> bool {
+    if super::rare::holds(va) {
+        return true;
+    }
     if !enabled() || !super::written::allowed() || !super::written::marked(va) {
         return false;
     }

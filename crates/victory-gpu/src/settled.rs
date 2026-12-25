@@ -212,6 +212,10 @@ fn on_present_timed(frame: u64, shown: Option<usize>, movie: bool) {
 pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
     let _ = start();
     let (movie, deferred) = crate::settled_movie::take_frame_kind();
+    if crate::out_witness::enabled() {
+        let due = timed().get(NEXT.load(Ordering::Relaxed)).copied();
+        crate::out_witness::on_present(frame, due.filter(|&d| start().elapsed().as_secs_f64() >= d));
+    }
     if !timed().is_empty() {
         on_present_timed(frame, shown, movie);
     }

@@ -36,6 +36,21 @@ pub(super) fn finish_batch(
         roll_back(made, pool, now, fast);
         return;
     }
+    // A dispatch that writes one of these pages once was recorded while the copy ran: it writes the host page, so the tile must not be shown.
+    let (back, made): (Vec<_>, Vec<_>) = {
+        let aliases: Vec<Vec<u64>> = {
+            let reg = REG.lock_for(super::remap_fast::Inflight::None);
+            made.iter().map(|m| reg.get(m.key).filter(|e| Arc::ptr_eq(&e.tile, &m.tile)).map_or_else(Vec::new, |e| e.aliases.iter().copied().collect())).collect()
+        };
+        let mut aliases = aliases.into_iter();
+        made.into_iter().partition(|_| super::rare::take_back(aliases.next().unwrap_or_default()))
+    };
+    if !back.is_empty() {
+        roll_back(back, pool, now, fast);
+    }
+    if made.is_empty() {
+        return;
+    }
     let bind_span = phase::Span::begin();
     UPLOAD_BYTES.fetch_add(copied_bytes, Relaxed);
     let mut punch_list = Vec::new();

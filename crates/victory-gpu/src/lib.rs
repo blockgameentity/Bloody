@@ -97,6 +97,7 @@ mod ab;
 mod placement;
 mod placement_np;
 mod placement_defer;
+mod out_witness;
 mod bvh_audit;
 mod bvh_audit_table;
 mod placement_kernels;

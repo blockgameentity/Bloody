@@ -32,6 +32,11 @@ pub(super) fn run(list: usize, tables: &mut walk::Cache) {
             }
             mark(P::Shadow);
         }
+        // A write no frame repeats keeps its page where it is until it has run (`VICTORY_VRAM_TILES_RARE_WRITES`).
+        for ranges in [&r.uav, &r.uav_placed, extra] {
+            crate::phys::vram_tiles::rare::note(ranges);
+            crate::out_witness::note(list, ranges);
+        }
         if tracking {
             let w = |v: &[(u64, u64)]| if some(v) { crate::phys::vram_tiles::written::note(v) } else { 0 };
             let demoted = w(&r.uav) + w(&r.raw_full) + w(&r.uav_placed) + w(extra);
