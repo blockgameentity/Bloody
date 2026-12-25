@@ -11,13 +11,17 @@
 //!
 //! * [`drop_file`] / [`drop_range`]: `POSIX_FADV_DONTNEED` (clean pages only; dirty ones stay).
 //! * [`drop_range_pressed`]: the same, only while the cgroup has less than
-//!   `VICTORY_DROP_HEADROOM_MIB` (6144) free, so an unpressed run keeps its cache.
+//!   `VICTORY_DROP_HEADROOM_MIB` (6144) free, or (when `VICTORY_DROP_HOST_AVAIL_MIB`
+//!   is non-zero) while the host's `MemAvailable` is below that threshold, so an
+//!   unpressed run keeps its cache.
+//! * [`start_writeback_range`]: initiates async writeback (`sync_file_range`) for a
+//!   write-once trace file so a later [`drop_range`] can actually free the pages.
 //! * [`reclaim`]: asks the kernel to reclaim from the own cgroup (`memory.reclaim`, `swappiness=0`);
 //!   best effort, needs the file to be writable.
 //! * [`fields`]: `cgroup.*` (current, max, anon, file, file_mapped, shmem, kernel, headroom) and
 //!   `pagecache.*` (drops, bytes advised, reclaims).
 //!
-//! `VICTORY_DROP_READ_CACHE=0` turns every drop and reclaim off (the old behaviour).
+//! `VICTORY_DROP_READ_CACHE=0` turns every drop, writeback hint, and reclaim off (the old behaviour).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -54,6 +58,22 @@ fn pressed_below() -> u64 {
     *N.get_or_init(|| {
         std::env::var("VICTORY_DROP_HEADROOM_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(6144) << 20
     })
+}
+
+/// Host `MemAvailable` below which [`drop_range_pressed`] also drops:
+/// `VICTORY_DROP_HOST_AVAIL_MIB` (default `0` = disabled, exact old cgroup-only path).
+fn host_avail_below() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_DROP_HOST_AVAIL_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+    })
+}
+
+/// `MemAvailable` in bytes from `/proc/meminfo` text.
+pub fn parse_meminfo_available_bytes(text: &str) -> Option<u64> {
+    let line = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    Some(kib << 10)
 }
 
 /// A cgroup's memory numbers in bytes (`u64::MAX` limit = none).
@@ -233,6 +253,62 @@ fn headroom_cached() -> Option<u64> {
     Some(h)
 }
 
+/// Host `MemAvailable` in bytes, read at most every 100 ms (`None` off Linux).
+fn host_avail_cached() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        static LAST: parking_lot::Mutex<Option<(Instant, u64)>> = parking_lot::Mutex::new(None);
+        let mut last = LAST.lock();
+        if let Some((at, a)) = *last
+            && at.elapsed() < Duration::from_millis(100)
+        {
+            return Some(a);
+        }
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let a = parse_meminfo_available_bytes(&text)?;
+        *last = Some((Instant::now(), a));
+        Some(a)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Whether [`drop_range_pressed`] should advise `POSIX_FADV_DONTNEED`.
+pub fn should_drop_pressed(
+    cg_headroom: Option<u64>,
+    cg_below: u64,
+    host_avail: Option<u64>,
+    host_below: u64,
+) -> bool {
+    cg_headroom.is_some_and(|h| h < cg_below)
+        || (host_below > 0 && host_avail.is_some_and(|a| a < host_below))
+}
+
+/// Initiates non-blocking async writeback of `[offset, offset + len)` so a later
+/// [`drop_range`] can actually free dirty write-once trace pages.
+pub fn start_writeback_range(file: &std::fs::File, offset: u64, len: u64) {
+    if !enabled() || len == 0 {
+        return;
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: advisory async writeback hint on an open descriptor this function borrows.
+        unsafe {
+            libc::sync_file_range(
+                file.as_raw_fd(),
+                offset as libc::off64_t,
+                len as libc::off64_t,
+                libc::SYNC_FILE_RANGE_WRITE,
+            );
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let _ = (file, offset, len);
+}
+
 /// Drops `[offset, offset + len)` of `file` from the page cache (len 0 = to the end).
 pub fn drop_range(file: &std::fs::File, offset: u64, len: u64) {
     if !enabled() {
@@ -255,12 +331,15 @@ pub fn drop_file(file: &std::fs::File) {
     drop_range(file, 0, 0);
 }
 
-/// [`drop_range`] only while the cgroup is within `VICTORY_DROP_HEADROOM_MIB` of its limit.
+/// [`drop_range`] while the cgroup is within `VICTORY_DROP_HEADROOM_MIB` of its limit,
+/// or (when `VICTORY_DROP_HOST_AVAIL_MIB` > 0) while host `MemAvailable` is below it.
 pub fn drop_range_pressed(file: &std::fs::File, offset: u64, len: u64) {
     if !enabled() {
         return;
     }
-    if headroom_cached().is_some_and(|h| h < pressed_below()) {
+    let host_below = host_avail_below();
+    let host_avail = if host_below > 0 { host_avail_cached() } else { None };
+    if should_drop_pressed(headroom_cached(), pressed_below(), host_avail, host_below) {
         drop_range(file, offset, len);
     } else {
         PRESSED_SKIPS.fetch_add(1, Relaxed);
@@ -374,5 +453,34 @@ mod tests {
         let before = DROPS.load(Relaxed);
         drop_file(&f);
         assert!(DROPS.load(Relaxed) > before || !enabled());
+    }
+
+    #[test]
+    fn meminfo_available_and_pressed_policy() {
+        let txt = "MemTotal:       32645120 kB\nMemAvailable:   12345678 kB\n";
+        assert_eq!(parse_meminfo_available_bytes(txt), Some(12_345_678 << 10));
+        assert_eq!(parse_meminfo_available_bytes("MemTotal: 100 kB\n"), None);
+
+        // Host threshold 0 preserves exact old cgroup-only behavior.
+        assert!(!should_drop_pressed(Some(10), 5, Some(1), 0));
+        assert!(should_drop_pressed(Some(4), 5, Some(100), 0));
+        assert!(!should_drop_pressed(None, 5, Some(1), 0));
+
+        // Non-zero host threshold drops when host MemAvailable is below it even with cgroup headroom.
+        assert!(should_drop_pressed(Some(10), 5, Some(3), 4));
+        assert!(should_drop_pressed(None, 5, Some(3), 4));
+        assert!(!should_drop_pressed(Some(10), 5, Some(4), 4));
+        assert!(!should_drop_pressed(Some(10), 5, None, 4));
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn start_writeback_on_temp_file_is_harmless() {
+        use std::io::Write as _;
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(&[0x5au8; 8192]).unwrap();
+        f.flush().unwrap();
+        start_writeback_range(&f, 0, 8192);
+        start_writeback_range(&f, 0, 0);
     }
 }
