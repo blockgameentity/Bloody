@@ -347,6 +347,8 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   `mmap`, `__rmap_walk_file` and `softleaf_entry_wait_on_locked`. Suspects, neither proved: swap (the desktop held ~20 GB there), or
   compaction by our own `MADV_HUGEPAGE` (`VICTORY_HUGEPAGES=0` = off). Read the new `perf memory` line (`perf_memory.rs`) of the next
   load first: swap and compaction are counted apart.
+- **w256-w258 (2026-12-25, `docs/status/w256-w258-2026-12-25.md`): the GPU draws 192 W of 450 while "87 % busy", memory controller 5 %, PCIe under
+  1 GB/s: it waits on drains and latency, not on arithmetic or bandwidth. With all our hooks free the title still needs 19.2 ms a frame.**
 - **Async compute** (`VICTORY_ASYNC_COMPUTE=1`, off; CPU-proved only, 2026-12-12): title queue `Signal`/`Wait` go
   through `record::xqueue` (per-lane timeline points; a `Wait` before its `Signal` holds that queue's later calls in a
   backlog, issued by `xqueue-release`; fences told when the GPU passes the signal's point while the compute lane runs).
