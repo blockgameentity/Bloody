@@ -3029,9 +3029,20 @@ impl Memory {
         })
     }
 
-    /// `size` zeroed bytes aligned to `alignment` (a power of two).
-    pub(crate) fn zeroed(size: u64, alignment: u64) -> Result<Memory, HRESULT> {
-        Memory::new(AllocationInfo { size, alignment })
+    /// The zeroed memory of a title's descriptor heap: *cached* system memory the device can still address.
+    /// The title copies its descriptors out of these heaps into every table it fills, and our stamps read
+    /// them too. They were in the BAR window (`mirrored`, 2026-12-02..25): w268 sampled those copies, and
+    /// each was an uncached read across the bus, ~29 % of a job thread's time.
+    /// `VICTORY_DESC_HEAP_CACHED=0` = there again.
+    pub(crate) fn for_descriptors(size: u64) -> Result<Memory, HRESULT> {
+        let info = AllocationInfo { size, alignment: 64 };
+        let cached = !std::env::var("VICTORY_DESC_HEAP_CACHED").is_ok_and(|v| v.trim() == "0");
+        if cached && size > 0 && let Ok(memory) = Memory::mirrored(info, true) {
+            // SAFETY: the mapping holds at least `size` bytes and nothing else knows it yet.
+            unsafe { memory.ptr.as_ptr().write_bytes(0, size as usize) };
+            return Ok(memory);
+        }
+        Memory::new(info)
     }
 
     /// A heap whose bytes are the device's: mapped, device-local and
@@ -3045,7 +3056,7 @@ impl Memory {
     fn try_mirrored(info: AllocationInfo) -> Option<Memory> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static MIRRORED: AtomicU64 = AtomicU64::new(0);
-        match Memory::mirrored(info) {
+        match Memory::mirrored(info, false) {
             Ok(memory) => {
                 let n = MIRRORED.fetch_add(1, Ordering::Relaxed) + 1;
                 if n <= 8 || n.is_power_of_two() {
@@ -3064,12 +3075,14 @@ impl Memory {
         }
     }
 
-    fn mirrored(info: AllocationInfo) -> Result<Memory, HRESULT> {
+    fn mirrored(info: AllocationInfo, cached: bool) -> Result<Memory, HRESULT> {
         let Some(queue) = crate::record::shared() else {
             return Err(E_OUTOFMEMORY);
         };
+        use victory_vulkan::mirror::Mirror;
+        let make = if cached { Mirror::cached } else { Mirror::new };
         let mirror =
-            victory_vulkan::mirror::Mirror::new(queue.device(), info.size).map_err(|why| {
+            make(queue.device(), info.size).map_err(|why| {
                 use std::sync::atomic::{AtomicU64, Ordering};
                 static SAID: AtomicU64 = AtomicU64::new(0);
                 if SAID.fetch_add(1, Ordering::Relaxed) < 3 {

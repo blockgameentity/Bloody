@@ -91,6 +91,17 @@ impl Mirror {
     /// title's pointer arithmetic has nothing to land on -- refused here
     /// rather than half-given.
     pub fn new(device: &Device, bytes: u64) -> Result<Mirror, String> {
+        Self::in_memory(device, bytes, Class::Upload.properties())
+    }
+
+    /// [`Self::new`] in *cached* system memory: for records the CPU reads all the time and the GPU
+    /// seldom or never (a title's descriptor heaps). `new`'s memory is uncached and across the bus: every
+    /// read of it is a round trip of about a microsecond.
+    pub fn cached(device: &Device, bytes: u64) -> Result<Mirror, String> {
+        Self::in_memory(device, bytes, Class::Readback.properties())
+    }
+
+    fn in_memory(device: &Device, bytes: u64, want: ash::vk::MemoryPropertyFlags) -> Result<Mirror, String> {
         if !device.extensions.buffer_device_address {
             return Err(
                 "this adapter has no VK_KHR_buffer_device_address, so title memory cannot be \
@@ -98,8 +109,8 @@ impl Mirror {
                     .to_owned(),
             );
         }
+        // What the heap is mapped and addressed as; `want` only picks the memory under it.
         let class = Class::Upload;
-        let want = class.properties();
         let properties = device.memory_properties();
         let Some(memory_type) =
             crate::resource::memory_type(u32::MAX, &properties.memory_types, want)
@@ -112,7 +123,7 @@ impl Mirror {
         };
         let shared = device.compute_sharing_families();
         // SAFETY: `memory_type` came from this adapter's list and `class`
-        // asked for exactly the properties it has; the device outlives the
+        // or `want` asked for exactly the properties it has; the device outlives the
         // heap because `Mirror` keeps the handle it needs to free it.
         let heap = unsafe {
             Heap::new_with_usage(

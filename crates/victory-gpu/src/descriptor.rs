@@ -1371,8 +1371,12 @@ pub(crate) extern "win64" fn create_heap(
         }
         (placement.address, None)
     } else {
-        match Memory::zeroed(size, 64) {
-            Ok(memory) => (memory.address(), Some(memory)),
+        match Memory::for_descriptors(size) {
+            Ok(memory) => {
+                let at = memory.address();
+                tracing::info!(kind = desc.kind, count = desc.count, flags = desc.flags, at = format_args!("{at:#x}"), "a descriptor heap of ours");
+                (at, Some(memory))
+            }
             Err(hr) => return hr,
         }
     };
