@@ -125,6 +125,7 @@ fn group(buffer: u64, offset: u64, records: u32, words: u32, count: Option<u64>)
         count: count.map(|o| (vk::Buffer::from_raw(9), o)),
         dst: 0,
         count_dst: 0,
+        record: None,
     }
 }
 
