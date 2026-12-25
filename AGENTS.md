@@ -349,6 +349,8 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   load first: swap and compaction are counted apart.
 - **w256-w258 (2026-12-25, `docs/status/w256-w258-2026-12-25.md`): the GPU draws 192 W of 450 while "87 % busy", memory controller 5 %, PCIe under
   1 GB/s: it waits on drains and latency, not on arithmetic or bandwidth. With all our hooks free the title still needs 19.2 ms a frame.**
+- **Compare two runs with `scripts/scene-diff <run A> <run B>`, never by whole-run means** (2026-12-25): ms/frame follows the cutscene (28 to 75 ms in one
+  run). By it w254..w264 lie within ~6 % of w261 and no switch tried showed a gain. `docs/status/w259-w264-scene-aligned-2026-12-25.md`.
 - **Async compute** (`VICTORY_ASYNC_COMPUTE=1`, off; CPU-proved only, 2026-12-12): title queue `Signal`/`Wait` go
   through `record::xqueue` (per-lane timeline points; a `Wait` before its `Signal` holds that queue's later calls in a
   backlog, issued by `xqueue-release`; fences told when the GPU passes the signal's point while the compute lane runs).
