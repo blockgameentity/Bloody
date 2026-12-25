@@ -69,3 +69,9 @@
 
 `VICTORY_FAST_TABLE_FILL=1 VICTORY_WAIT_SPIN=200` ran 120 s to the end: no Xid, right pictures at 90 and 95 s. Slots a call: 4.73 + 1.01 + 1.69 in
 the three loops, 4.4 % dirty, 9.9 % null. **No speed can be read from it:** VRChat had started beside it (+28 % ms/frame against w290 at the same scene).
+
+## w293 (2026-12-25, VRChat closed): no gain, the switches stay off
+
+Same switches plus the lock-free shadow lookup of `325cb649`. Against w290 at the same scene +8.0 % ms/frame (quartiles +4.3 .. +18.8), i.e. no gain;
+critical path 38.9 against 38.1 ms, the title's own running code 6.33 against 6.01 ms, `table_stamp` 6.4 in both, `wake` 0.8 -> under the listed rows.
+4.0 GB of the game was in swap (w290: 3.6). Picture at 100 s right (the officer's badge is lit), no Xid. One load a side.
