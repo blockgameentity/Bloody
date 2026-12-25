@@ -48,6 +48,8 @@ a shader gate and compile A/Bs from other agents OOM-killed the session. Rules:
   pages reach ~7.5 GiB by 90 s and a load passes 16 GiB PSS at ~90 s), never above physical RAM. The slice is
   24 GB and `scripts/heavy` starts a job only while it has 6 GB left (`HEAVY_NEED`), so nothing heavy starts
   beside a big load.
+- `scripts/heavy` gives the slice 10 GB of swap and keeps none of it compressed in RAM (`HEAVY_SWAP=10G`, `HEAVY_ZSWAP=0`, 2026-12-25): at 4 GB, compressed, the kernel had
+  nothing left to evict and froze the game (`docs/status/freezes-swap-2026-12-25.md`). Swap in use is fine; `reclaim` stalls in `perf memory` are not.
 - At most one game load and one archive-wide job at a time across all agents: run gates, warms,
   precompiles and compile A/Bs as `HEAVY_EXCLUSIVE=1 scripts/heavy ...` (one shared lock);
   `CARGO_BUILD_JOBS=8`, `--jobs 8` for gates, `nice -n 19` for CPU jobs.
@@ -701,7 +703,7 @@ writes `probes`, `disasm`, `calls_tail`, `stall_kind` to `report.json`.
 
 Use `scripts/load <name> [VAR=value ...] [-- soak flags]` for a normal game load instead of typing the soak line (2026-12-22; it
 replaces per-session scratch scripts that were lost on reboot). It holds the switches every w2xx run used, so runs stay
-comparable; waits until the machine is quiet (>= 14 GiB, load < 14, no compiler); prints the score lines, and `SPEED VOID` when other programs took over 20 % of the P cores during the run or over 1 GiB of the game was in swap (compare no fps of such a run). `--warm` first warms
+comparable; waits until the machine is quiet (>= 14 GiB, load < 14, no compiler); prints the score lines, and `SPEED VOID` when other programs took over 20 % of the P cores during the run or the kernel stopped threads over 5,000 times to free memory (compare no fps of such a run). `--warm` first warms
 with the load's own environment, overrides included, which a hand-started `scripts/warmd` got wrong on 2026-12-16. `--dry` prints
 the commands. It also samples `nvidia-smi dmon` once a second (`<out>/gpu-dmon.txt`) and prints `gpu power ... W, MHz, memory controller %, PCIe`
 (`scripts/gpu-power`, 2026-12-25): 192 W of 450 at 87 % busy = the GPU waits on drains; a change that lets work overlap raises it. Examples: `scripts/load --warm w240-merged`; `scripts/load w241-rt VICTORY_RAYTRACING=on -- --dump-at 60,90`.

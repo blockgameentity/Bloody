@@ -78,6 +78,12 @@ pub(crate) fn push(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.walk.granule_steps".into(), STEPS.load(Relaxed)));
 }
 
+/// Which of the `n` pages of `backing` from page `first` live in a tile now (`phys::census_use`).
+pub(crate) fn tiles_among(backing: u64, first: u64, n: usize) -> Vec<bool> {
+    let reg = super::REG.lock();
+    (0..n as u64).map(|i| reg.get((backing, first + i)).is_some()).collect()
+}
+
 #[cfg(test)]
 #[path = "vram_tiles_walk_tests.rs"]
 mod tests;

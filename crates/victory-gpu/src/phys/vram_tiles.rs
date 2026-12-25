@@ -52,6 +52,7 @@ pub(crate) mod coherent;
 #[path = "vram_tiles_rare.rs"]
 pub(crate) mod rare;
 #[path = "vram_tiles_walk.rs"] mod walk;
+pub(crate) use walk::tiles_among;
 #[path = "vram_tiles_pace.rs"] mod pace;
 #[path = "vram_tiles_hot.rs"] pub(crate) mod hot;
 #[path = "vram_tiles_mixedq.rs"] mod mixedq;

@@ -1893,6 +1893,7 @@ thread_local! {
 /// host memory at all, which is the state every frame was in before this
 /// existed.
 pub(crate) fn import_at(address: u64) -> Option<u64> {
+    crate::phys::census_use::note(address, 1, crate::phys::census_use::ASKED);
     #[cfg(test)]
     if NO_IMPORT_TEST.with(std::cell::Cell::get) {
         return None;
@@ -2236,6 +2237,7 @@ fn import_span_in(
     single_buffer: bool,
     recheck_covered: bool,
 ) -> Option<u64> {
+    crate::phys::census_use::note(address, byte_size, crate::phys::census_use::ASKED);
     #[cfg(test)]
     if NO_IMPORT_TEST.with(std::cell::Cell::get) {
         return None;

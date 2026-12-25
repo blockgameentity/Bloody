@@ -86,6 +86,12 @@ pub struct Memcg {
     pub file_mapped: u64,
     pub shmem: u64,
     pub kernel: u64,
+    /// Parts of `kernel`: compressed swap still in RAM (`zswapped` = the bytes it stands for), page tables, slab, vmalloc.
+    pub zswap: u64,
+    pub zswapped: u64,
+    pub pagetables: u64,
+    pub slab: u64,
+    pub vmalloc: u64,
 }
 
 impl Memcg {
@@ -111,6 +117,11 @@ pub fn parse_stat(text: &str, into: &mut Memcg) {
             "file_mapped" => into.file_mapped = v,
             "shmem" => into.shmem = v,
             "kernel" => into.kernel = v,
+            "zswap" => into.zswap = v,
+            "zswapped" => into.zswapped = v,
+            "pagetables" => into.pagetables = v,
+            "slab" => into.slab = v,
+            "vmalloc" => into.vmalloc = v,
             _ => {}
         }
     }
@@ -394,6 +405,11 @@ pub fn fields() -> Vec<(String, u64)> {
             ("file_mapped", m.file_mapped),
             ("shmem", m.shmem),
             ("kernel", m.kernel),
+            ("zswap", m.zswap),
+            ("zswapped", m.zswapped),
+            ("pagetables", m.pagetables),
+            ("slab", m.slab),
+            ("vmalloc", m.vmalloc),
         ] {
             out.push((format!("cgroup.{k}_kb"), v >> 10));
         }

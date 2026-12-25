@@ -394,6 +394,7 @@ pub(crate) fn on_dispatch(list: usize) {
         let mut s = scratch.borrow_mut();
         let (writes, reads) = &mut *s;
         crate::taint::with_written_and_read_after_hook(list, writes, reads, |writes, reads| {
+            crate::phys::census_use::note_views([writes, reads]);
             crate::bvh_audit::on_dispatch(list, writes, reads);
             if writes.is_empty() && reads.is_empty() {
                 UNRESOLVED_BATCH.set(UNRESOLVED_BATCH.get() + 1);
@@ -436,6 +437,7 @@ pub(crate) fn on_draw(list: usize) {
     }
     note_frame(frame);
     let (_, reads) = crate::taint::written_and_read(list, false);
+    crate::phys::census_use::note_views([&[], &reads]);
     crate::bvh_audit::on_draw(list, &reads);
     DRAWS.fetch_add(DRAW_SAMPLE, Relaxed);
     if defer::enabled() {

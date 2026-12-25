@@ -334,6 +334,7 @@ pub(super) fn uploaded_with_phys(
     if is_placed {
         super::readonly_cap::note_reopened(key, crate::frame::current());
     }
+    crate::phys::census_use::note(start, len, crate::phys::census_use::TEXTURE);
     super::mapped::keep_shadow(key, start, len);
     let end = start.saturating_add(len);
     let hash = super::content_hash::of(start, end);
@@ -347,6 +348,7 @@ pub(super) fn track_writable_phys(key: usize, start: u64, len: u64, phys: PhysKe
     let end = start.saturating_add(len);
     #[cfg(target_os = "linux")]
     crate::phys::clip::rt_backed(start, len);
+    crate::phys::census_use::note(start, len, crate::phys::census_use::TARGET);
     insert_made(key, start, end, Some(phys), false, true, None);
 }
 

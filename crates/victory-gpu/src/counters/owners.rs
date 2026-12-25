@@ -51,6 +51,12 @@ const OWN: &[&str] = &[
     "cgroup.anon_kb",
     "cgroup.shmem_kb",
     "cgroup.file_kb",
+    "cgroup.kernel_kb",
+    "cgroup.zswap_kb",
+    "cgroup.zswapped_kb",
+    "cgroup.pagetables_kb",
+    "cgroup.slab_kb",
+    "cgroup.vmalloc_kb",
 ];
 
 /// Counters of the live pipelines (`pipelines.live.*`, `pipelines.made.*`, `pipelines.destroyed.*`,
@@ -139,7 +145,11 @@ pub(super) fn fields(t: u64, vmas: &[(u64, u64, u64)], counters: &[(String, u64)
             out.push((format!("smaps.t{t}.own.{name}"), *v));
         }
     }
-    let c = crate::phys::census::census(crate::phys::census::zero_scan_requested());
+    let mut uses = crate::phys::census_use::Table::default();
+    let c = crate::phys::census::census(crate::phys::census::zero_scan_requested(), &mut uses);
+    if crate::phys::census_use::on() {
+        out.extend(uses.fields().into_iter().map(|(name, v)| (format!("smaps.t{t}.chunks.{name}"), v)));
+    }
     for (name, v) in [
         ("count", c.chunks),
         ("bytes", c.bytes),

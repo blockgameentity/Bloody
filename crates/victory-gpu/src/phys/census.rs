@@ -48,7 +48,7 @@ pub(crate) fn zero_scan_requested() -> bool {
 }
 
 /// Totals over the live chunks; the zero scan only when asked for.
-pub(crate) fn census(zero_scan: bool) -> Census {
+pub(crate) fn census(zero_scan: bool, uses: &mut super::census_use::Table) -> Census {
     let live: Vec<Arc<Chunk>> = CHUNKS
         .read()
         .as_ref()
@@ -64,7 +64,10 @@ pub(crate) fn census(zero_scan: bool) -> Census {
     let mut out = Census::default();
     for c in &live {
         // SAFETY: `host_ptr..+len` is the chunk's own mapping, alive while `c` is held.
-        let counts = unsafe { scan(c.host_ptr as *const u8, c.len as usize, zero_scan) };
+        let (counts, zero) = unsafe { scan_pages(c.host_ptr as *const u8, c.len as usize, zero_scan) };
+        if zero_scan {
+            uses.add_chunk(c.backing, c.start, &granule_flags(&zero));
+        }
         out.add(c.len, counts);
         if let Some(s) = super::census_unmapped::of_chunk(c, zero_scan) {
             out.split.add(s);
@@ -79,15 +82,25 @@ pub(crate) fn census(zero_scan: bool) -> Census {
 /// `ptr` is page aligned and `ptr..ptr+len` is a live mapping of this process.
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn scan(ptr: *const u8, len: usize, zero_scan: bool) -> (u64, u64, u64) {
+    // SAFETY: the caller's promise.
+    unsafe { scan_pages(ptr, len, zero_scan) }.0
+}
+
+/// [`scan`] and which pages are resident zero pages (empty without the zero scan).
+///
+/// # Safety
+/// As [`scan`].
+#[cfg(target_os = "linux")]
+unsafe fn scan_pages(ptr: *const u8, len: usize, zero_scan: bool) -> ((u64, u64, u64), Vec<bool>) {
     let pages = len.div_ceil(PAGE);
     let mut present = vec![0u8; pages];
     // SAFETY: `present` has one byte per page of the mapping.
     if unsafe { libc::mincore(ptr as *mut _, len, present.as_mut_ptr()) } != 0 {
-        return (0, 0, 0);
+        return ((0, 0, 0), Vec::new());
     }
     let resident = present.iter().filter(|b| **b & 1 != 0).count() as u64 * PAGE as u64;
     if !zero_scan {
-        return (resident, 0, 0);
+        return ((resident, 0, 0), Vec::new());
     }
     let zero: Vec<bool> = (0..pages)
         .map(|i| {
@@ -98,12 +111,23 @@ pub(crate) unsafe fn scan(ptr: *const u8, len: usize, zero_scan: bool) -> (u64, 
             }
         })
         .collect();
-    (resident, zero_bytes(&zero), granule_bytes(&zero))
+    ((resident, zero_bytes(&zero), granule_bytes(&zero)), zero)
 }
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) unsafe fn scan(ptr: *const u8, len: usize, _zero_scan: bool) -> (u64, u64, u64) {
     (super::clip::resident_bytes(ptr, len), 0, 0)
+}
+
+#[cfg(not(target_os = "linux"))]
+unsafe fn scan_pages(ptr: *const u8, len: usize, zero_scan: bool) -> ((u64, u64, u64), Vec<bool>) {
+    // SAFETY: the caller's promise.
+    (unsafe { scan(ptr, len, zero_scan) }, Vec::new())
+}
+
+/// Per whole 64 KiB granule, whether each of its pages is a resident zero page.
+fn granule_flags(zero: &[bool]) -> Vec<bool> {
+    zero.chunks_exact(GRANULE_PAGES).map(|g| g.iter().all(|z| *z)).collect()
 }
 
 /// Bytes of the pages flagged zero.
@@ -209,7 +233,7 @@ mod tests {
     #[test]
     fn no_chunk_means_an_empty_census() {
         let _serial = crate::test_serial::lock();
-        let c = census(true);
+        let c = census(true, &mut Default::default());
         assert_eq!(c.chunks, 0);
         assert_eq!(c.bytes, 0);
     }

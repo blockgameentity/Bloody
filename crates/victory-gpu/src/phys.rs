@@ -338,6 +338,7 @@ pub(crate) mod backing_io;
 pub(crate) mod trim;
 pub(crate) use os::{View, map_view};
 pub(crate) mod census;
+pub(crate) mod census_use;
 mod census_unmapped;
 pub(crate) mod clip;
 pub(crate) mod vram;
