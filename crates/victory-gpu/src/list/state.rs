@@ -297,12 +297,21 @@ pub(super) use super::ignored_state as graphics_view;
 /// `SetDescriptorHeaps`: the view heap is the base of what a bindless shader
 /// indexes ([`super::heap_roots`]).
 pub(super) extern "win64" fn heaps(this: This, count: u32, heaps: *const This) {
-    super::defer::drain(this);
     if heaps.is_null() || count == 0 || count > 2 {
         return;
     }
     // SAFETY: the title passes `count` heap pointers.
-    super::heap_roots::set(unsafe { std::slice::from_raw_parts(heaps, count as usize) });
+    let slice = unsafe { std::slice::from_raw_parts(heaps, count as usize) };
+    let Some((start, heap_count, step)) = slice.iter().find_map(|h| crate::descriptor::view_heap_of(*h)) else {
+        return;
+    };
+    if !super::defer::is_busy(this) && super::heap_roots::is_current(start, heap_count, step) {
+        return;
+    }
+    if super::defer::take(this, || super::defer::Op::Heap { start, count: heap_count, step }) {
+        return;
+    }
+    super::heap_roots::set_geometry(start, heap_count, step);
 }
 
 /// `SetComputeRootSignature` / `SetGraphicsRootSignature`: only clear that
@@ -387,19 +396,54 @@ pub(super) extern "win64" fn root_uav_c(this: This, slot: u32, address: u64) {
     root(this, true, slot, address, false, true);
 }
 
+/// Captured arguments for `ClearRenderTargetView` / `ClearDepthStencilView`.
+pub(super) struct ClearOp {
+    pub(super) record: crate::descriptor::RtvRecord,
+    pub(super) value: victory_vulkan::stream::ClearValue,
+    pub(super) rects: smallvec::SmallVec<[[i32; 4]; 4]>,
+}
+
+// SAFETY: `record.resource` is kept alive until the list finishes (D3D12 lifetime rule).
+unsafe impl Send for ClearOp {}
+
+/// Captured arguments for `OMSetRenderTargets`.
+pub(super) struct TargetsOp {
+    pub(super) color: smallvec::SmallVec<[crate::descriptor::RtvRecord; 8]>,
+    pub(super) depth: Option<crate::descriptor::RtvRecord>,
+}
+
+// SAFETY: every `RtvRecord.resource` is kept alive until the list finishes (D3D12 lifetime rule).
+unsafe impl Send for TargetsOp {}
+
 /// `ClearRenderTargetView` / `ClearDepthStencilView` on the Vulkan path:
 /// the title's clear of the image behind `view`, recorded in its place in
 /// the list (`victory_vulkan::stream::Command::ClearTarget`). Passes load
 /// what a target holds (`victory_vulkan::target_layout`), so these clears
 /// are what clears it, as on the console.
-pub(super) fn clear_target(this: This, view: u64, value: victory_vulkan::stream::ClearValue, rects: &[[i32; 4]]) {
-    let Some(queue) = crate::record::shared() else {
-        return;
-    };
+pub(super) fn clear_target(
+    this: This,
+    view: u64,
+    value: victory_vulkan::stream::ClearValue,
+    rects: smallvec::SmallVec<[[i32; 4]; 4]>,
+) {
     let Some(record) = crate::descriptor::rtv_record(view).or_else(|| crate::descriptor::dsv_record(view)) else {
         crate::target::missed(view);
         return;
     };
+    let op = ClearOp { record, value, rects };
+    if super::defer::enabled() && !super::defer::replaying() && !this.is_null() {
+        super::defer::take(this, || super::defer::Op::Clear(Box::new(op)));
+        return;
+    }
+    clear_target_captured(this, op);
+}
+
+/// Replays a captured clear op using the `RtvRecord` snapshotted at the call.
+pub(super) fn clear_target_captured(this: This, op: ClearOp) {
+    let Some(queue) = crate::record::shared() else {
+        return;
+    };
+    let ClearOp { record, value, rects } = op;
     let depth = matches!(value, victory_vulkan::stream::ClearValue::DepthStencil { .. });
     let sub = record
         .desc_words()
@@ -410,11 +454,11 @@ pub(super) fn clear_target(this: This, view: u64, value: victory_vulkan::stream:
         return;
     };
     // The mip and slice the view names, its size, and the rectangles clipped to it.
-    let Some(area) = super::rect_clear::area_for(at.view, (at.width, at.height), (at.mip, at.layer), rects, depth)
+    let Some(area) = super::rect_clear::area_for(at.view, (at.width, at.height), (at.mip, at.layer), &rects, depth)
     else {
         return;
     };
-    super::rect_clear::say(this, depth, rects, (at.mip, at.layer));
+    super::rect_clear::say(this, depth, &rects, (at.mip, at.layer));
     let Some(mut list) = super::vulkan(this) else {
         return;
     };
@@ -429,11 +473,8 @@ pub(super) fn clear_target(this: This, view: u64, value: victory_vulkan::stream:
 /// `OMSetRenderTargets`: counted, and each target names a title resource
 /// whose Vulkan image is made here if it is not there yet.
 ///
-/// Making the image is not binding it: nothing opens a rendering pass on
-/// it yet ([`crate::target`]). What this buys is the measurement — how
-/// many of the title's targets this device can express as an image, which
-/// is the number the pass has to be written against, and a refusal names
-/// itself the first time.
+/// Captures the CPU `RtvRecord`s at the call so the title may overwrite its
+/// descriptor heap slots immediately after returning, even when deferred.
 pub(super) extern "win64" fn targets(
     this: This,
     count: u32,
@@ -441,13 +482,7 @@ pub(super) extern "win64" fn targets(
     one_range: i32,
     depth: *const u64,
 ) {
-    super::defer::drain(this);
-    crate::probe!("targets");
-    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_OTHER_RENDER_TARGETS);
     saw_targets(count);
-    let Some(queue) = crate::record::shared() else {
-        return;
-    };
     // The handles a call names: with one range, the rest follow the first
     // at the render target view size (128 bytes), as on the host path.
     let views: smallvec::SmallVec<[u64; 8]> = if handles.is_null() {
@@ -463,7 +498,46 @@ pub(super) extern "win64" fn targets(
         })
     };
     // SAFETY: the title passes a depth handle or null.
-    let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+    let depth_handle = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+    let mut color: smallvec::SmallVec<[crate::descriptor::RtvRecord; 8]> = smallvec::SmallVec::new();
+    for view in views {
+        if view == 0 {
+            continue;
+        }
+        // Check the matching tag first to avoid missing RTV on depth slots.
+        if let Some(record) = crate::descriptor::rtv_record(view).or_else(|| crate::descriptor::dsv_record(view)) {
+            color.push(record);
+        } else {
+            crate::target::missed(view);
+        }
+    }
+    let depth_rec = if depth_handle == 0 {
+        None
+    } else {
+        let rec = crate::descriptor::dsv_record(depth_handle).or_else(|| crate::descriptor::rtv_record(depth_handle));
+        if rec.is_none() {
+            crate::target::missed(depth_handle);
+        }
+        rec
+    };
+    if color.is_empty() && depth_rec.is_none() {
+        return;
+    }
+    let op = TargetsOp { color, depth: depth_rec };
+    if super::defer::enabled() && !super::defer::replaying() && !this.is_null() {
+        super::defer::take(this, || super::defer::Op::Targets(Box::new(op)));
+        return;
+    }
+    targets_captured(this, op);
+}
+
+/// Replays `OMSetRenderTargets` from `RtvRecord`s captured at the call.
+pub(super) fn targets_captured(this: This, op: TargetsOp) {
+    crate::probe!("targets");
+    let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_OTHER_RENDER_TARGETS);
+    let Some(queue) = crate::record::shared() else {
+        return;
+    };
     // What the pass names: the images and views just made, in attachment
     // order, and which of them is the depth one.
     let mut color: smallvec::SmallVec<[(u64, u64, i32); 8]> = smallvec::SmallVec::new();
@@ -473,27 +547,8 @@ pub(super) extern "win64" fn targets(
     let mut color_formats: smallvec::SmallVec<[i32; 8]> = smallvec::SmallVec::new();
     let mut depth_format: Option<i32> = None;
     let mut extent = (0u32, 0u32);
-    let last = views.len();
-    for (at, view) in views.into_iter().chain([depth]).enumerate() {
-        // A null handle is no target: a call with no depth and no colour
-        // names nothing to make, and counting it as a miss said the device
-        // could not express a target the title never named.
-        if view == 0 {
-            continue;
-        }
-        // A depth view is recorded under its own tag (`descriptor::create_dsv`)
-        // and is a target exactly as a colour view is, so both tags answer
-        // here; check the matching tag first to avoid missing RTV on depth slots.
-        let is_depth = at >= last;
-        let record = if is_depth {
-            crate::descriptor::dsv_record(view).or_else(|| crate::descriptor::rtv_record(view))
-        } else {
-            crate::descriptor::rtv_record(view).or_else(|| crate::descriptor::dsv_record(view))
-        };
-        let Some(record) = record else {
-            crate::target::missed(view);
-            continue;
-        };
+    let items = op.color.into_iter().map(|r| (false, r)).chain(op.depth.into_iter().map(|r| (true, r)));
+    for (is_depth, record) in items {
         let Some(desc) = crate::resource::description_of(record.resource) else {
             continue;
         };
@@ -519,8 +574,6 @@ pub(super) extern "win64" fn targets(
         if extent.0 == 0 {
             extent = (width, height);
         }
-        // `views` had `count` colour targets, so the handle at `last` is the
-        // depth one -- which is how the call itself names it.
         if is_depth {
             depth_pair = Some((image, handle, format));
             depth_format = Some(format);
@@ -533,10 +586,6 @@ pub(super) extern "win64" fn targets(
             color_formats.push(format);
         }
     }
-    // The pass the frames are drawn in, recorded where the title asked for
-    // it: the title sets its targets, binds its pipeline against them, and
-    // draws. A call that names no target opens nothing, which is what a
-    // title that has just finished with its pass means.
     if color.is_empty() && depth_pair.is_none() {
         return;
     }
@@ -562,10 +611,6 @@ pub(super) extern "win64" fn targets(
     }
     // One pass at a time: a title that sets its targets again closes the one
     // it had, and `end_rendering` refuses a second close.
-    // What the list has bound as this pass opens: the title binds its pipeline
-    // and vertex buffers, *then* sets the targets and draws, so the state a
-    // submission injects at the top of the pass is this one, not the list's
-    // final state (`pipeline::inject::passes`).
     stream.push(Command::EndRendering);
     stream.push(Command::BeginTarget {
         color: color
@@ -588,9 +633,6 @@ pub(super) extern "win64" fn targets(
         extent: handles::extent(extent.0.max(1), extent.1.max(1)),
         clear: [0.0, 0.0, 0.0, 1.0],
     });
-    // One line per run: the pass's area and how many attachments it has,
-    // because a viewport smaller than the target is a picture with everything
-    // outside it, which looks exactly like a black frame.
     {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SAID: AtomicU64 = AtomicU64::new(0);

@@ -836,6 +836,10 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
+    #[cfg(test)]
+    pub(crate) fn test_new(offset: u64, format: u32, width: u32, height: u32, depth: u32, row_pitch: u32) -> Self {
+        Self { offset, format, width, height, depth, row_pitch }
+    }
     /// `(format, width, height, depth, row pitch)`, in the console's numbering.
     pub(crate) fn parts(&self) -> (u32, u32, u32, u32, u32) {
         (
@@ -4177,6 +4181,24 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+#[cfg(test)]
+pub(crate) fn test_texture_2d(width: u64, height: u32, format: u32) -> This {
+    let desc = ResourceDesc {
+        dimension: 3, // TEXTURE_2D
+        alignment: 0,
+        width,
+        height,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 1, // linear
+        flags: 0,
+    };
+    test_committed(desc)
+}
 
 #[cfg(test)]
 pub(crate) fn test_buffer(width: u64) -> This {

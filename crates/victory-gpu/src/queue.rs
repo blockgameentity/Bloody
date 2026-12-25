@@ -437,6 +437,9 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
         crate::free_hooks::submit(queue_id, queue_kind, lists, enter_us, between_us);
         return;
     }
+    // Finish deferred command-list recordings in parallel so `Close`'s stamp ticket, value waits,
+    // and streams are all complete before planning this submission.
+    crate::list::finish_deferred(lists);
     // Every root table the lists noted for a deferred stamp (`VICTORY_STAMP_DEFER`) is stamped before the submission
     // is issued: the GPU reads those words. The wait is for the jobs the lists need (their close-time tickets), at the
     // issue (on the release worker with `VICTORY_SUBMIT_ASYNC`) unless the submission is cut by value waits.

@@ -77,7 +77,67 @@ fn count(outcome: Result<&'static str, &'static str>) {
     }
 }
 
-/// `CopyTextureRegion` for the Vulkan host.
+/// Deferred arguments for `CopyTextureRegion` (non-buffer-to-texture modes).
+pub(super) struct CopyTexOp {
+    pub(super) dst: CopyLocation,
+    pub(super) at: (u32, u32, u32),
+    pub(super) src: CopyLocation,
+    pub(super) source_box: Option<[u32; 6]>,
+}
+
+/// Validated `buffer_to_texture` copy with packed source rows snapshotted at call time so the
+/// title may overwrite its upload buffer as soon as `CopyTextureRegion` returns.
+pub(super) struct BufToTexCopy {
+    dst_resource: This,
+    texture: *const u8,
+    to: u64,
+    mip0: u64,
+    dst_row: u64,
+    row_bytes: u64,
+    rows: u64,
+    rect: (u32, u32, u32, u32),
+    data: Box<[u8]>,
+}
+
+// SAFETY: `dst_resource` is kept alive until the list finishes (D3D12 lifetime rule), and `texture`
+// is only written after `readable_end` confirms it is mapped; `data` is owned.
+unsafe impl Send for BufToTexCopy {}
+
+/// Logs and counts a failed `CopyTextureRegion`.
+pub(super) fn report_error(
+    dst: &CopyLocation,
+    at: (u32, u32, u32),
+    src: &CopyLocation,
+    source_box: Option<&[u32; 6]>,
+    why: &'static str,
+) {
+    static SAID: Mutex<Option<FxHashMap<&'static str, u64>>> = Mutex::new(None);
+    let n = {
+        let mut said = SAID.lock();
+        let n = said.get_or_insert_default().entry(why).or_default();
+        *n += 1;
+        *n
+    };
+    // Each reason says itself with its first copies, then at powers of two.
+    if n <= 3 || n.is_power_of_two() {
+        tracing::warn!(
+            n,
+            why,
+            at = ?at,
+            source_box = ?source_box,
+            destination_kind = dst.kind,
+            source_kind = src.kind,
+            destination = crate::resource::summary(dst.resource),
+            source = crate::resource::summary(src.resource),
+            destination_image = crate::target::has(dst.resource),
+            source_image = crate::target::has(src.resource),
+            "a texture copy left out"
+        );
+    }
+    count(Err(why));
+}
+
+/// `CopyTextureRegion` for the Vulkan host (direct path).
 pub(super) fn copy_texture_region(
     this: This,
     dst: *const CopyLocation,
@@ -93,6 +153,17 @@ pub(super) fn copy_texture_region(
     let (Some(dst), Some(src)) = (dst, src) else {
         return;
     };
+    copy_texture_region_val(this, dst, (x, y, z), src, source_box);
+}
+
+/// Replays `CopyTextureRegion` from by-value arguments.
+pub(super) fn copy_texture_region_val(
+    this: This,
+    dst: &CopyLocation,
+    (x, y, z): (u32, u32, u32),
+    src: &CopyLocation,
+    source_box: Option<&[u32; 6]>,
+) {
     let done = match (dst.kind, src.kind) {
         (SUBRESOURCE, SUBRESOURCE) => super::copy_images::texture_to_texture(this, dst, (x, y, z), src, source_box),
         (SUBRESOURCE, FOOTPRINT) => buffer_to_texture(dst, (x, y, z), src, source_box).map(|()| "buffer to texture"),
@@ -102,41 +173,31 @@ pub(super) fn copy_texture_region(
         (FOOTPRINT, _) => Err("a buffer to buffer copy through CopyTextureRegion"),
         _ => Err("an unknown copy location type"),
     };
-    if let Err(why) = done {
-        static SAID: Mutex<Option<FxHashMap<&'static str, u64>>> = Mutex::new(None);
-        let n = {
-            let mut said = SAID.lock();
-            let n = said.get_or_insert_default().entry(why).or_default();
-            *n += 1;
-            *n
-        };
-        // Each reason says itself with its first copies, then at powers of two.
-        if n <= 3 || n.is_power_of_two() {
-            tracing::warn!(
-                n,
-                why,
-                at = ?(x, y, z),
-                source_box = ?source_box,
-                destination_kind = dst.kind,
-                source_kind = src.kind,
-                destination = crate::resource::summary(dst.resource),
-                source = crate::resource::summary(src.resource),
-                destination_image = crate::target::has(dst.resource),
-                source_image = crate::target::has(src.resource),
-                "a texture copy left out"
-            );
-        }
+    match done {
+        Ok(path) => count(Ok(path)),
+        Err(why) => report_error(dst, (x, y, z), src, source_box, why),
     }
-    count(done);
 }
 
-/// The copy, or why it is not done.
-fn buffer_to_texture(
+struct BufToTexPlan {
+    texture: *const u8,
+    from: u64,
+    to: u64,
+    pitch: u64,
+    dst_row: u64,
+    mip0: u64,
+    rows: u64,
+    row_bytes: u64,
+    last: u64,
+    rect: (u32, u32, u32, u32),
+}
+
+fn plan_buf_to_tex(
     dst: &CopyLocation,
     (x, y, z): (u32, u32, u32),
     src: &CopyLocation,
     source_box: Option<&[u32; 6]>,
-) -> Result<(), &'static str> {
+) -> Result<BufToTexPlan, &'static str> {
     if dst.kind != SUBRESOURCE || src.kind != FOOTPRINT {
         return Err("not a buffer to texture copy");
     }
@@ -175,26 +236,126 @@ fn buffer_to_texture(
     if crate::resource::readable_end(texture as u64).is_none_or(|end| texture as u64 + mip0 > end) {
         return Err("the destination's mip 0 is not mapped");
     }
-    {
-        use crate::counters::memory::{Reader, Writer, read, wrote};
-        read(Reader::CopyRows, from, last);
-        wrote(Writer::CopyRows, to, rows * row_bytes);
-    }
-    if rows == 1 || (u64::from(pitch) == row_bytes && dst_row == row_bytes) {
-        // SAFETY: both ranges were checked above; contiguous rows copy as one span.
+    Ok(BufToTexPlan {
+        texture,
+        from,
+        to,
+        pitch: u64::from(pitch),
+        dst_row,
+        mip0,
+        rows,
+        row_bytes,
+        last,
+        rect: (x, y, w, h),
+    })
+}
+
+/// Validates a `buffer_to_texture` copy and snapshots the source rows for deferred replay.
+pub(super) fn capture_buf_to_tex(
+    dst: &CopyLocation,
+    at: (u32, u32, u32),
+    src: &CopyLocation,
+    source_box: Option<&[u32; 6]>,
+) -> Result<Box<BufToTexCopy>, &'static str> {
+    let p = plan_buf_to_tex(dst, at, src, source_box)?;
+    crate::counters::memory::read(crate::counters::memory::Reader::CopyRows, p.from, p.last);
+    let total = (p.rows * p.row_bytes) as usize;
+    let mut data = vec![0u8; total];
+    if p.rows == 1 || p.pitch == p.row_bytes {
+        // SAFETY: `plan_buf_to_tex` verified `[p.from, p.from + p.last)` is readable.
         unsafe {
-            std::ptr::copy(from as *const u8, to as *mut u8, (rows * row_bytes) as usize);
+            std::ptr::copy_nonoverlapping(p.from as *const u8, data.as_mut_ptr(), total);
         }
     } else {
-        for r in 0..rows {
+        for r in 0..p.rows {
+            // SAFETY: each row is inside `[p.from, p.from + p.last)` verified above.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (p.from + r * p.pitch) as *const u8,
+                    data.as_mut_ptr().add((r * p.row_bytes) as usize),
+                    p.row_bytes as usize,
+                );
+            }
+        }
+    }
+    Ok(Box::new(BufToTexCopy {
+        dst_resource: dst.resource,
+        texture: p.texture,
+        to: p.to,
+        mip0: p.mip0,
+        dst_row: p.dst_row,
+        row_bytes: p.row_bytes,
+        rows: p.rows,
+        rect: p.rect,
+        data: data.into_boxed_slice(),
+    }))
+}
+
+/// Replays a snapshotted `buffer_to_texture` copy into texture memory and refreshes its image.
+pub(super) fn apply_buf_to_tex(copy: BufToTexCopy) {
+    if crate::resource::readable_end(copy.texture as u64).is_none_or(|end| copy.texture as u64 + copy.mip0 > end) {
+        count(Err("the destination's mip 0 is not mapped"));
+        return;
+    }
+    crate::counters::memory::wrote(crate::counters::memory::Writer::CopyRows, copy.to, copy.rows * copy.row_bytes);
+    if copy.rows == 1 || copy.dst_row == copy.row_bytes {
+        // SAFETY: `mip0` bounds were verified above and `copy.data` is owned.
+        unsafe {
+            std::ptr::copy_nonoverlapping(copy.data.as_ptr(), copy.to as *mut u8, copy.data.len());
+        }
+    } else {
+        for r in 0..copy.rows {
+            // SAFETY: each row lies inside the mapped mip 0 and owned `copy.data`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    copy.data.as_ptr().add((r * copy.row_bytes) as usize),
+                    (copy.to + r * copy.dst_row) as *mut u8,
+                    copy.row_bytes as usize,
+                );
+            }
+        }
+    }
+    if let Some(queue) = crate::record::shared() {
+        let keys = [copy.dst_resource as usize, copy.texture as usize];
+        // SAFETY: `copy.texture` is readable for the whole of mip 0 (checked above).
+        let refreshed = unsafe {
+            crate::target::refresh(queue.device(), &keys, copy.texture, copy.rect)
+        };
+        if let Some(Err(why)) = refreshed {
+            tracing::warn!(%why, "a copied rectangle did not reach its image");
+        }
+    }
+    count(Ok("buffer to texture"));
+}
+
+/// The copy, or why it is not done (direct path, no snapshot allocation).
+fn buffer_to_texture(
+    dst: &CopyLocation,
+    at: (u32, u32, u32),
+    src: &CopyLocation,
+    source_box: Option<&[u32; 6]>,
+) -> Result<(), &'static str> {
+    let p = plan_buf_to_tex(dst, at, src, source_box)?;
+    {
+        use crate::counters::memory::{Reader, Writer, read, wrote};
+        read(Reader::CopyRows, p.from, p.last);
+        wrote(Writer::CopyRows, p.to, p.rows * p.row_bytes);
+    }
+    if p.rows == 1 || (p.pitch == p.row_bytes && p.dst_row == p.row_bytes) {
+        // SAFETY: both ranges were checked above; contiguous rows copy as one span.
+        unsafe {
+            std::ptr::copy(p.from as *const u8, p.to as *mut u8, (p.rows * p.row_bytes) as usize);
+        }
+    } else {
+        for r in 0..p.rows {
             // SAFETY: both ranges were checked above: the source rows lie in
             // readable memory, the destination rows inside mip 0 of the
             // texture's own memory, and the two are different resources.
             unsafe {
                 std::ptr::copy(
-                    (from + r * u64::from(pitch)) as *const u8,
-                    (to + r * dst_row) as *mut u8,
-                    row_bytes as usize,
+                    (p.from + r * p.pitch) as *const u8,
+                    (p.to + r * p.dst_row) as *mut u8,
+                    p.row_bytes as usize,
                 );
             }
         }
@@ -202,10 +363,10 @@ fn buffer_to_texture(
     let Some(queue) = crate::record::shared() else {
         return Ok(());
     };
-    let keys = [dst.resource as usize, texture as usize];
-    // SAFETY: `texture` is readable for the whole of mip 0 (checked above).
+    let keys = [dst.resource as usize, p.texture as usize];
+    // SAFETY: `p.texture` is readable for the whole of mip 0 (checked above).
     let refreshed = unsafe {
-        crate::target::refresh(queue.device(), &keys, texture, (x, y, w, h))
+        crate::target::refresh(queue.device(), &keys, p.texture, p.rect)
     };
     if let Some(Err(why)) = refreshed {
         tracing::warn!(%why, "a copied rectangle did not reach its image");
