@@ -213,6 +213,14 @@ pub(super) fn recording() -> bool {
     RECORDING.with(Cell::get)
 }
 
+#[cfg(test)]
+pub(super) fn set_recording_for_test(on: bool) {
+    RECORDING.with(|r| r.set(on));
+    if !on {
+        USED.with(|u| u.borrow_mut().clear());
+    }
+}
+
 /// Called by the stamp for every texture key a slot's stamp depends on.
 #[inline]
 pub(super) fn note_texture(key: usize, volatile: bool) {
