@@ -114,8 +114,10 @@ pub(crate) unsafe fn emulate_amd_only(uc: &mut libc::ucontext_t) -> bool {
                 uc.uc_mcontext.gregs[libc::REG_RIP as usize] = rip.wrapping_add(len as u64) as i64;
                 return true;
             }
-            // SAFETY: `code` is mapped readable for the faulting instruction.
-            if let Some(op) = unsafe { decode_sse4a(code) } {
+            // From the copy where it holds the whole instruction: another thread may be replacing the code.
+            let whole = if n >= 8 { bytes.as_ptr() } else { code };
+            // SAFETY: `whole` is the copy or the faulting instruction itself, both readable.
+            if let Some(op) = unsafe { decode_sse4a(whole) } {
                 // SAFETY: `uc` is a valid signal ucontext.
                 let Some(xmm) = (unsafe { xmm_from_ucontext(uc) }) else {
                     return false;
@@ -124,6 +126,10 @@ pub(crate) unsafe fn emulate_amd_only(uc: &mut libc::ucontext_t) -> bool {
                 uc.uc_mcontext.gregs[libc::REG_RIP as usize] =
                     rip.wrapping_add(op.len as u64) as i64;
                 super::emulate_sse4a::after_emulate(rip as usize, &bytes[..n], op);
+                return true;
+            }
+            if super::emulate_patch::settled(rip as usize) {
+                super::emulate_clzero::stale();
                 return true;
             }
             false

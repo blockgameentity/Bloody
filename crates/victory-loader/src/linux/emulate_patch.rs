@@ -84,6 +84,19 @@ pub(super) fn is_patched(at: usize) -> bool {
     DONE.iter().any(|s| s.load(Ordering::Acquire) == at)
 }
 
+/// [`is_patched`] once no patch is in flight. The new bytes are in the code some time before their site
+/// is recorded (an `mprotect` lies between, which may wait for the address space lock), and a `#UD` of the
+/// old bytes whose handler reads the code in that time finds neither the old instruction nor a patched
+/// site: w265 died of it at `+0x5084782` (`insertq`, 2026-12-25). Asked last, before giving a `#UD` up.
+pub(super) fn settled(at: usize) -> bool {
+    while PATCHING.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        std::hint::spin_loop();
+    }
+    let done = is_patched(at);
+    PATCHING.store(false, Ordering::Release);
+    done
+}
+
 /// `word` (16 aligned bytes) with `new` at `at`'s offset in it.
 fn with_patch(word: u128, at: usize, new: &[u8]) -> Option<u128> {
     let offset = at & 15;
@@ -163,10 +176,11 @@ pub(super) unsafe fn patch_code(at: usize, was: &[u8], new: &[u8]) -> bool {
         libc::mprotect(page as *mut libc::c_void, 4096, libc::PROT_READ | libc::PROT_EXEC);
         done
     };
-    PATCHING.store(false, Ordering::Release);
+    // Recorded before the lock is given up: `settled` reads the sites under it.
     if done {
         note_done(at);
     }
+    PATCHING.store(false, Ordering::Release);
     done
 }
 
@@ -214,6 +228,29 @@ mod tests {
         // A second fault at the same place (another thread): already done.
         assert!(unsafe { patch_wait(base + 3, [0x0f, 0x01, 0xfa]) });
         assert_eq!(read3(base + 3), [0x0f, 0x1f, 0x00]);
+    }
+
+    /// The code already holds the new bytes, the site is not recorded yet: a fault there is retried.
+    #[test]
+    fn a_fault_between_the_new_bytes_and_their_record_is_run_again() {
+        let page = code_page(&[0xe9, 0, 0, 0, 0, 0x90], 0x20);
+        let site = page + 0x20;
+        while PATCHING.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {}
+        let faulting = std::thread::spawn(move || {
+            // SAFETY: a zeroed `ucontext_t` with `rip` at readable code; nothing else in it is read here.
+            let mut uc: libc::ucontext_t = unsafe { std::mem::zeroed() };
+            uc.uc_mcontext.gregs[libc::REG_RIP as usize] = site as i64;
+            // SAFETY: as above.
+            let taken = unsafe { crate::linux::emulate::emulate_amd_only(&mut uc) };
+            (taken, uc.uc_mcontext.gregs[libc::REG_RIP as usize] as usize)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(!faulting.is_finished(), "gave the fault up while a patch was in flight");
+        note_done(site);
+        PATCHING.store(false, Ordering::Release);
+        assert_eq!(faulting.join().unwrap(), (true, site));
+        // An illegal instruction nobody patched is still one.
+        assert!(!settled(site + 1));
     }
 
     #[test]
