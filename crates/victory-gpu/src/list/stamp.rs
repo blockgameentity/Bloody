@@ -396,6 +396,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
     };
     // The stamped length never runs past the device range the address lies in (`stamp_room`).
     let stamped = super::stamp_room::stamped_len(target_host, dev_addr, byte_size);
+    let mut tag_ok = stamped == byte_size;
     if stamped != byte_size {
         memo.unclamped(byte_size);
         byte_size = stamped;
@@ -406,6 +407,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
     let dev_addr = match crate::dxr_view::slot_value(&view) {
         Some(top) => {
             memo.refuse();
+            tag_ok = false;
             byte_size = crate::dxr_view::slot_size(top, byte_size);
             top
         }
@@ -552,8 +554,13 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
     } else {
         let word6 = if tex_slot != 0 { tex_slot } else { buf_stride };
         // `VICTORY_TITLE_ADDR`: a buffer view's address word may be its title address.
+        // Under `VICTORY_TITLE_ADDR_FAST=1`, only unclamped non-DXR views are tagged (including kind 1/2),
+        // so a tagged slot's `+12` size is always the record's full size.
+        let fast = crate::resource::title_stamp::fast_enabled();
         let addr_word = match target_host {
-            Some(host) if tex_slot == 0 && !matches!(words[2] >> 30, 1 | 2) => crate::resource::title_stamp::word(host, dev_addr, u64::from(byte_size)),
+            Some(host) if tex_slot == 0 && (if fast { tag_ok } else { !matches!(words[2] >> 30, 1 | 2) }) => {
+                crate::resource::title_stamp::word(host, dev_addr, u64::from(byte_size))
+            }
             _ => dev_addr,
         };
         if !write_words(slot_addr, addr_word, byte_size, word6) {

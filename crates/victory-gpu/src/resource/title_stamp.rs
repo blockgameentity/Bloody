@@ -10,9 +10,10 @@
 //! - whatever a reader finds, the guard checks the translated address like any other.
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
-use victory_shader::emit::TITLE_ADDR_TAG;
+use victory_shader::emit::{TITLE_ADDR_TAG, TITLE_SPAN_BITS, TITLE_WINDOW_BASE};
 use victory_vulkan::title_pages::{GRANULE, TitleTable};
 
 use super::IMPORTS;
@@ -20,15 +21,65 @@ use super::IMPORTS;
 /// Device-local windows published into the import table (`devmem_publish`): never tagged, their memory has
 /// owners of its own.
 static WINDOWS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// Bumped whenever [`WINDOWS`] changes so `stamp_cbv::Run` can validate window-freedom lock-free.
+static WINDOWS_GEN: AtomicU64 = AtomicU64::new(0);
+
+static TAGGED: crate::sharded::Sharded = crate::sharded::Sharded::new();
+static FAST_SKIP: crate::sharded::Sharded = crate::sharded::Sharded::new();
+static RUN_TAGGED: crate::sharded::Sharded = crate::sharded::Sharded::new();
+
+fn register_counters() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        crate::counters::register_provider(|out| {
+            out.push(("title_addr.tagged".into(), TAGGED.get()));
+            out.push(("title_addr.fast_skip".into(), FAST_SKIP.get()));
+            out.push(("title_addr.run_tagged".into(), RUN_TAGGED.get()));
+        });
+    });
+}
+
+#[inline]
+pub(crate) fn add_fast_skip(n: u64) {
+    if n != 0 {
+        register_counters();
+        FAST_SKIP.add(n);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fast_skip_count() -> u64 {
+    FAST_SKIP.get()
+}
+
+#[inline]
+pub(crate) fn add_run_tagged(n: u64) {
+    if n != 0 {
+        register_counters();
+        RUN_TAGGED.add(n);
+    }
+}
+
+#[inline]
+pub(crate) fn windows_gen() -> u64 {
+    WINDOWS_GEN.load(Ordering::Acquire)
+}
 
 thread_local! {
     /// Tests: a table in place of the run's.
     static TEST_TABLE: std::cell::Cell<Option<&'static TitleTable>> = const { std::cell::Cell::new(None) };
+    /// Tests: overrides `VICTORY_TITLE_ADDR_FAST` on this thread.
+    static TEST_FAST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
 pub(crate) fn set_test_table(table: Option<&'static TitleTable>) {
     TEST_TABLE.with(|c| c.set(table));
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_fast(on: Option<bool>) {
+    TEST_FAST.with(|c| c.set(on));
 }
 
 /// Features that read a stamped address back on the host, or write it to a file another process reads: with
@@ -64,22 +115,85 @@ fn active() -> Option<&'static TitleTable> {
     (!read_back).then_some(table)
 }
 
+/// `VICTORY_TITLE_ADDR_FAST=1` (off by default, requires `VICTORY_TITLE_ADDR=1`): Stage 2b fast path
+/// tags `kind 0/1/2` unclamped buffer views, clears `+16..+24` on view creation, and skips full
+/// memo/CAS/index work for already-tagged root-table slots inside a validated `stamp_cbv::Run`.
+#[inline]
+pub(crate) fn fast_enabled() -> bool {
+    let switch = {
+        #[cfg(test)]
+        {
+            match TEST_FAST.with(std::cell::Cell::get) {
+                Some(on) => on,
+                None => fast_env(),
+            }
+        }
+        #[cfg(not(test))]
+        {
+            fast_env()
+        }
+    };
+    switch && active().is_some()
+}
+
+#[inline]
+fn fast_env() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_fast_env(&ON),
+    }
+}
+
+#[cold]
+fn init_fast_env(slot: &AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_TITLE_ADDR_FAST").is_some_and(|v| v == "1");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    if on {
+        register_counters();
+    }
+    on
+}
+
 /// The word to stamp at `+16` for the buffer view `title .. title + len` whose device address is `device`:
 /// the tagged title address when a plain import covers its whole granules and answers `device`, else
 /// `device` itself.
 pub(crate) fn word(title: u64, device: u64, len: u64) -> u64 {
-    let Some(table) = active() else { return device };
+    word_published(title, device, len).map_or(device, |(w, _, _, _)| w)
+}
+
+/// Like [`word`], also returning the exact published window-free granule span `(first, last)` and the
+/// [`windows_gen`] observed under `WINDOWS.lock()`, for caching inside `stamp_cbv::Run`.
+pub(crate) fn word_published(title: u64, device: u64, len: u64) -> Option<(u64, u64, u64, u64)> {
+    let table = active()?;
+    if device == 0 {
+        return None;
+    }
     let len = len.max(1);
+    let end = title.checked_add(len)?;
+    let first = title & !(GRANULE - 1);
+    let last = end.checked_add(GRANULE - 1)? & !(GRANULE - 1);
+    if first < TITLE_WINDOW_BASE || (last - TITLE_WINDOW_BASE) > (1u64 << TITLE_SPAN_BITS) {
+        return None;
+    }
     // Held over the write of the entries: a retire cannot slip between the question and the write.
     let imports = IMPORTS.read();
-    let Some((range, &(_, at_start, _))) = imports.get_key_value(&title) else { return device };
+    let (range, &(_, at_start, _)) = imports.get_key_value(&title)?;
     if at_start.wrapping_add(title - range.start) != device {
-        return device;
+        return None;
     }
-    if WINDOWS.lock().iter().any(|&(s, e)| s < title.saturating_add(len) && e > title) {
-        return device;
-    }
-    table.publish(range, at_start, title, len).unwrap_or(device)
+    let win_gen = {
+        let windows = WINDOWS.lock();
+        if windows.iter().any(|&(s, e)| s < last && e > first) {
+            return None;
+        }
+        WINDOWS_GEN.load(Ordering::Acquire)
+    };
+    let tagged = table.publish(range, at_start, title, len)?;
+    register_counters();
+    TAGGED.add(1);
+    Some((tagged, first, last, win_gen))
 }
 
 /// Whether the slot word `stamped` stands for the device address `device` (a tagged word whose entry says
@@ -109,6 +223,7 @@ pub(crate) fn window(va: u64, len: u64, on: bool) {
     if on {
         windows.push((va, end));
     }
+    WINDOWS_GEN.fetch_add(1, Ordering::AcqRel);
 }
 
 /// What a change of the import table leaves to do, run when it is dropped by the retire list: the entries as
