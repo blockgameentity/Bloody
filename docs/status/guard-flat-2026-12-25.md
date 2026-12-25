@@ -67,3 +67,10 @@ dword is one of the window's reaches as far as any access goes, with no table re
 access from its last bytes ends inside the buffer, and the window starts on a 4 GiB boundary of the buffer (`lead`, added at the one bind call and
 in `buffer_info`), so the test is one 32-bit subtraction and one compare. With a 64-bit subtraction instead the longest paths were 3423 5544 6337
 3912 13046; as built: 3341 4543 5261 3204 11164 (TAA, FinalGather, MaterialMasks, TemporalResolve, ShadowMasks).
+
+## w275, live: the picture is whole, 12.9 % below w270 at the same scene
+
+G-buffer 88 %, lit 94 %, final 89 % at 100 s (w272: 88, 95, 88), same shot by eye; no Xid, 0 refused, no "refuses" line. `scene-diff` against w270:
+w272 -7.3 %, w273 -9.2 %, w275 -12.9 % (quartiles -16.8 .. -6.4). Against the directory build that is 4-6 %, at the edge of the noise of single
+loads. 21.0 fps, 47.5 ms on the critical path (GPU wait 14.8, job hooks 18.5, title 8.7), GPU 42.0 ms/frame at 84 % busy; 3.1 GB of the game was
+in swap, so its fps is not comparable with other days.
