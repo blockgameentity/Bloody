@@ -25,6 +25,8 @@ pub mod mmap_census;
 pub mod frame_clock;
 pub mod guest_pin;
 pub mod hash;
+/// A job's memory from its cgroup, without holding its address-space lock.
+pub mod job_memory;
 pub mod logging;
 /// O4: AVX2 non-temporal streaming copy for bulk staging/DirectStorage writes.
 pub mod nt_copy;

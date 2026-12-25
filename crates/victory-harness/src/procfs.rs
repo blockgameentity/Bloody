@@ -92,6 +92,10 @@ pub(crate) fn pss_of(pid: u32) -> u64 {
 
 #[cfg(not(windows))]
 fn pss_of_linux(pid: u32) -> u64 {
+    // The walk below holds the child's `mmap_lock` for 0.2-0.4 s: a job in a scope of its own is read from its cgroup.
+    if let Some(bytes) = victory_core::job_memory::proportional(pid) {
+        return bytes;
+    }
     let Ok(rollup) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) else {
         return resident_of(pid);
     };
