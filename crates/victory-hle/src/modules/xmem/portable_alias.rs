@@ -460,9 +460,12 @@ pub(super) use alias_map::{alias_locked, alias_runs, alias_runs_unordered};
 /// views, and pages whose views are not all in one class.
 fn census(out: &mut Vec<(String, u64)>) {
     use victory_gpu::counters::memory::{CLASS_NAMES, CLASSES, classify};
-    // The title's `clzero` loops emulated and replaced (the loader's counters; Linux).
+    // The title's `clzero` loops and SSE4a ops emulated and replaced (loader counters; Linux).
     #[cfg(target_os = "linux")]
-    victory_loader::linux::emulate_clzero::fields(out);
+    {
+        victory_loader::linux::emulate_clzero::fields(out);
+        victory_loader::linux::emulate_sse4a::fields(out);
+    }
     let mut pages = [0u64; CLASSES];
     let (mut aliased, mut extra, mut mixed) = ([0u64; CLASSES], [0u64; CLASSES], [0u64; CLASSES]);
     let books = books();
