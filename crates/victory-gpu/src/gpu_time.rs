@@ -250,6 +250,7 @@ fn label_text(out: &mut String, label: u64) {
         timestamps::START => out.push_str("(before the first bind / after the last)"),
         timestamps::GROUP => out.push_str("(tail group)"),
         0 => out.push_str("(no pipeline bound)"),
+        _ if let Some(kind) = victory_vulkan::mark_kinds::name(label) => out.push_str(kind),
         _ => {
             let (part, pipeline) = victory_vulkan::repeat_probe::split(label);
             if let Some(part) = part {

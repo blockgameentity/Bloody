@@ -902,6 +902,7 @@ impl Stream {
         let mut nulls = crate::null_census::Census::new();
         // `VICTORY_REPEAT_PROBE`: what this dispatch costs again, and twice at once.
         let probing = crate::repeat_probe::enabled() && timing.is_some();
+        let kinds = crate::mark_kinds::enabled() && timing.is_some();
         let mut probe_pipeline = vk::Pipeline::null();
         let mut bound_buffers = crate::stream_opt::binds::BoundBuffers::new(crate::stream_opt::binds::enabled());
         // `VICTORY_BARRIER_RANGES`: title barriers between dispatches whose buffer ranges do not conflict.
@@ -965,6 +966,9 @@ impl Stream {
                 (timing.as_deref_mut(), command)
             {
                 t.mark(commands.raw(), vk::Handle::as_raw(*pipeline));
+            }
+            if kinds && let (Some(t), Some(kind)) = (timing.as_deref_mut(), crate::mark_kinds::of(command)) {
+                t.mark(commands.raw(), kind);
             }
             if probing && let Command::BindPipeline { pipeline, .. } = command {
                 probe_pipeline = *pipeline;
@@ -1066,6 +1070,9 @@ impl Stream {
                 continue;
             }
             if !run.is_empty() && !commands.pass_is_open() {
+                if kinds && let Some(t) = timing.as_deref_mut() {
+                    t.mark(commands.raw(), crate::mark_kinds::COPY_RUN);
+                }
                 flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
             }
             if let Command::Barrier(barriers) = command {
@@ -1174,6 +1181,9 @@ impl Stream {
                 if !clamp.shares() {
                     pending.flush(commands);
                 }
+                if kinds && let Some(t) = timing.as_deref_mut() {
+                    t.mark(commands.raw(), crate::mark_kinds::CLAMP);
+                }
                 let ran = clamp.run(commands, command_index, dirty, Some((&mut pending, coalesce)));
                 ledger.clamp(clamp.drains(), clamp.shares());
                 if ran {
@@ -1218,7 +1228,13 @@ impl Stream {
                     reopen_pending = last_begin;
                     flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
                 }
+                if kinds && !pending.is_empty() && let Some(t) = timing.as_deref_mut() {
+                    t.mark(commands.raw(), crate::mark_kinds::BARRIER);
+                }
                 pending.flush(commands);
+                if kinds && let Some(t) = timing.as_deref_mut() {
+                    t.mark(commands.raw(), crate::mark_kinds::WORK);
+                }
                 let work = redirected.as_ref().unwrap_or(command);
                 if probing
                     && matches!(work, Command::Dispatch { .. } | Command::DispatchIndirect { .. })

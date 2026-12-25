@@ -18,7 +18,7 @@ struct Sink {
 fn sink() -> Option<&'static Mutex<Sink>> {
     static SINK: OnceLock<Option<Mutex<Sink>>> = OnceLock::new();
     SINK.get_or_init(|| {
-        std::env::var_os("VICTORY_GPU_MARKS").filter(|v| v == "1")?;
+        std::env::var_os("VICTORY_GPU_MARKS").filter(|v| v == "1" || v == "kinds")?;
         let counters = std::path::PathBuf::from(std::env::var_os("VICTORY_COUNTERS")?);
         let path = crate::gpu_time_all::beside(&counters, "gpu-marks");
         let file = std::fs::File::create(&path).inspect_err(|why| tracing::warn!(%why, ?path, "gpu marks: no file")).ok()?;

@@ -47,6 +47,8 @@ mod g24_cpu;
 mod g24_placed_title;
 mod g24_plan;
 mod g24_probes;
+mod g25_barrier_prices;
+mod g25_host_commands;
 mod g8_clamp;
 mod g9_cache_probe;
 mod g10_direct;

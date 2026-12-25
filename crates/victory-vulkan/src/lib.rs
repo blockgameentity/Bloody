@@ -84,6 +84,7 @@ pub mod query;
 pub mod raster;
 pub mod raster_mode;
 pub mod readback;
+pub mod mark_kinds;
 pub mod repeat_probe;
 pub mod readback_async;
 pub mod readback_grid;

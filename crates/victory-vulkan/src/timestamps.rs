@@ -16,7 +16,7 @@ use ash::vk;
 use crate::device::Device;
 
 /// Number of timestamp slots per pool: marks per command buffer.
-pub const POOL_SLOTS: u32 = 2048;
+pub const POOL_SLOTS: u32 = 8192;
 
 /// The label of the interval before the buffer's first bind.
 pub const START: u64 = u64::MAX - 1;
