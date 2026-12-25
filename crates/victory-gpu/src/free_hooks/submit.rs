@@ -12,6 +12,7 @@ pub(crate) fn submit(queue_id: usize, queue_kind: u32, lists: &[This], enter_us:
     let Some(shared) = crate::record::shared() else {
         return;
     };
+    crate::list::finish_deferred(lists);
     // Deferred table stamps of lists recorded before the window are waited for as ever: once the fence
     // moves the title may reuse a table a stamp worker would still write into.
     let stamps = crate::list::stamp_defer::needed(lists.iter().map(|&l| crate::list::stamp_ticket_of(l)));

@@ -24,7 +24,27 @@ pub(crate) extern "win64" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
-    super::defer::drain(this);
+    if super::defer::enabled() && !super::defer::replaying() && !this.is_null() {
+        // SAFETY: the title passes both locations (null is tolerated), and a box when copying a subrect.
+        let (dst, src, source_box) = unsafe { (dst.as_ref().copied(), src.as_ref().copied(), source_box.as_ref().copied()) };
+        let (Some(dst), Some(src)) = (dst, src) else {
+            return;
+        };
+        if dst.kind == 0 && src.kind == 1 {
+            match super::copy_vulkan::capture_buf_to_tex(&dst, (x, y, z), &src, source_box.as_ref()) {
+                Ok(snap) => {
+                    super::defer::take(this, || super::defer::Op::CopyBufToTex(snap));
+                }
+                Err(why) => {
+                    super::copy_vulkan::report_error(&dst, (x, y, z), &src, source_box.as_ref(), why);
+                }
+            }
+        } else {
+            let op = Box::new(super::copy_vulkan::CopyTexOp { dst, at: (x, y, z), src, source_box });
+            super::defer::take(this, || super::defer::Op::CopyTextureRegion(op));
+        }
+        return;
+    }
     super::copy_vulkan::copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
