@@ -106,7 +106,11 @@ fn barriers_order_builds_against_everything_else() {
 /// access at `to` (the stages and accesses that stand for others included).
 fn orders(barrier: &Barrier, from: (Stage, Access), to: (Stage, Access)) -> bool {
     let Barrier::MemoryScoped { src_stage, dst_stage, src_access, dst_access } = *barrier else { return false };
-    let stage = |have: Stage, want: Stage| have.contains(Stage::ALL_COMMANDS) || have.contains(want);
+    let stage = |have: Stage, want: Stage| {
+        crate::frame_graph::stages::expand_stages(have)
+            .is_some_and(|exp| exp.contains(want))
+            || have.contains(want)
+    };
     let written = src_access.contains(Access::MEMORY_WRITE) || src_access.contains(from.1);
     let read = dst_access.contains(to.1)
         || (dst_access.contains(Access::MEMORY_READ) && to.1 != Access::TRANSFER_WRITE);
@@ -127,14 +131,16 @@ fn a_trace_is_ordered_after_the_build_and_the_build_after_its_inputs() {
         let trace = (stage, Access::ACCELERATION_STRUCTURE_READ_KHR);
         assert!(orders(&AFTER, built, trace), "{stage:?}");
         let cell = (Stage::ALL_TRANSFER, Access::TRANSFER_WRITE);
-        assert!(orders(&AFTER_PUBLISH, cell, (stage, Access::SHADER_READ)), "{stage:?}");
+        assert!(orders(&after_publish_for(false), cell, (stage, Access::SHADER_READ)), "{stage:?}");
+        assert!(orders(&after_publish_for(true), cell, (stage, Access::SHADER_READ)), "{stage:?}");
     }
     for writer in [(Stage::COMPUTE_SHADER, Access::SHADER_STORAGE_WRITE), (Stage::ALL_TRANSFER, Access::TRANSFER_WRITE)] {
         assert!(orders(&BEFORE, writer, input), "{writer:?}");
     }
     // A shader of an earlier command is done before the cell changes.
     let reader = (Stage::COMPUTE_SHADER, Access::MEMORY_WRITE);
-    assert!(orders(&BEFORE_PUBLISH, reader, (Stage::ALL_TRANSFER, Access::TRANSFER_WRITE)));
+    assert!(orders(&before_publish_for(false), reader, (Stage::ALL_TRANSFER, Access::TRANSFER_WRITE)));
+    assert!(orders(&before_publish_for(true), reader, (Stage::ALL_TRANSFER, Access::TRANSFER_WRITE)));
 
     let broken = |b: Barrier, f: fn(&mut Stage, &mut Access)| {
         let Barrier::MemoryScoped { src_stage, mut dst_stage, src_access, mut dst_access } = b else { panic!() };

@@ -149,6 +149,16 @@ fn transition2_masks(
             A::SHADER_READ | A::INPUT_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_READ,
         ),
         L::GENERAL => (shaders | S::ALL_TRANSFER, ALL_READS | ALL_WRITES),
+        L::COLOR_ATTACHMENT_OPTIMAL => (
+            S::COLOR_ATTACHMENT_OUTPUT,
+            A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE,
+        ),
+        L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => (
+            S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
+            A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
+        ),
+        L::TRANSFER_SRC_OPTIMAL => (S::ALL_TRANSFER, A::TRANSFER_READ),
+        L::TRANSFER_DST_OPTIMAL => (S::ALL_TRANSFER, A::TRANSFER_WRITE),
         _ => (S::ALL_COMMANDS, ALL_READS | ALL_WRITES),
     };
     (S::ALL_COMMANDS, dst_stage, src_access, dst_access)
@@ -188,6 +198,16 @@ fn transition1_masks(
             shaders | S::TRANSFER,
             A::MEMORY_READ | A::MEMORY_WRITE,
         ),
+        L::COLOR_ATTACHMENT_OPTIMAL => (
+            S::COLOR_ATTACHMENT_OUTPUT,
+            A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE,
+        ),
+        L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => (
+            S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
+            A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
+        ),
+        L::TRANSFER_SRC_OPTIMAL => (S::TRANSFER, A::TRANSFER_READ),
+        L::TRANSFER_DST_OPTIMAL => (S::TRANSFER, A::TRANSFER_WRITE),
         _ => (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE),
     };
     (S::ALL_COMMANDS, dst_stage, src_access, dst_access)
@@ -299,6 +319,16 @@ fn barrier2_masks(
                     A::SHADER_READ | A::INPUT_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_READ,
                 ),
                 L::GENERAL => (shaders | S::ALL_TRANSFER, ALL_READS | ALL_WRITES),
+                L::COLOR_ATTACHMENT_OPTIMAL => (
+                    S::COLOR_ATTACHMENT_OUTPUT,
+                    A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE,
+                ),
+                L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => (
+                    S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
+                    A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                ),
+                L::TRANSFER_SRC_OPTIMAL => (S::ALL_TRANSFER, A::TRANSFER_READ),
+                L::TRANSFER_DST_OPTIMAL => (S::ALL_TRANSFER, A::TRANSFER_WRITE),
                 _ => (S::ALL_COMMANDS, ALL_READS),
             };
             (S::COPY, dst, A::TRANSFER_WRITE, dst_access)
@@ -381,6 +411,16 @@ fn barrier1_masks(
                     A::SHADER_READ | A::INPUT_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_READ,
                 ),
                 L::GENERAL => (shaders | S::TRANSFER, A::MEMORY_READ | A::MEMORY_WRITE),
+                L::COLOR_ATTACHMENT_OPTIMAL => (
+                    S::COLOR_ATTACHMENT_OUTPUT,
+                    A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE,
+                ),
+                L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => (
+                    S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
+                    A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                ),
+                L::TRANSFER_SRC_OPTIMAL => (S::TRANSFER, A::TRANSFER_READ),
+                L::TRANSFER_DST_OPTIMAL => (S::TRANSFER, A::TRANSFER_WRITE),
                 _ => (
                     S::ALL_COMMANDS,
                     A::MEMORY_READ | A::SHADER_READ | A::TRANSFER_READ,
@@ -455,7 +495,11 @@ mod tests {
         assert!(!general.1.contains(S2::ALL_COMMANDS));
         assert_eq!(general.3, ALL_READS | ALL_WRITES);
 
-        let other = barrier2_masks(L::TRANSFER_DST_OPTIMAL, L::COLOR_ATTACHMENT_OPTIMAL, false, false, false);
+        let color_dst = barrier2_masks(L::TRANSFER_DST_OPTIMAL, L::COLOR_ATTACHMENT_OPTIMAL, false, false, false);
+        assert_eq!(color_dst.1, S2::COLOR_ATTACHMENT_OUTPUT);
+        assert_eq!(color_dst.3, A2::COLOR_ATTACHMENT_READ | A2::COLOR_ATTACHMENT_WRITE);
+
+        let other = barrier2_masks(L::TRANSFER_DST_OPTIMAL, L::PRESENT_SRC_KHR, false, false, false);
         assert_eq!(other.1, S2::ALL_COMMANDS);
 
         let sro1 = barrier1_masks(L::TRANSFER_DST_OPTIMAL, L::SHADER_READ_ONLY_OPTIMAL, false, false, true);
@@ -496,7 +540,11 @@ mod tests {
         assert_eq!(tr_gen.2, ALL_WRITES);
         assert_eq!(tr_gen.3, ALL_READS | ALL_WRITES);
 
-        let tr_other = transition2_masks(L::GENERAL, L::TRANSFER_SRC_OPTIMAL, false);
+        let tr_xfer_src = transition2_masks(L::GENERAL, L::TRANSFER_SRC_OPTIMAL, false);
+        assert_eq!(tr_xfer_src.1, S2::ALL_TRANSFER);
+        assert_eq!(tr_xfer_src.3, A2::TRANSFER_READ);
+
+        let tr_other = transition2_masks(L::GENERAL, L::PRESENT_SRC_KHR, false);
         assert_eq!(tr_other.1, S2::ALL_COMMANDS);
 
         let tr1 = transition1_masks(L::UNDEFINED, L::GENERAL, false);

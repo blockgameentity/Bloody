@@ -150,13 +150,23 @@ impl<'a> Upload<'a> {
             )
         };
         if after != vk::ImageLayout::UNDEFINED {
+            let mut dst = vk::PipelineStageFlags2::ALL_GRAPHICS
+                | vk::PipelineStageFlags2::COMPUTE_SHADER;
+            if commands
+                .backend_device()
+                .extensions
+                .ray_tracing
+                .ray_tracing_pipeline
+            {
+                dst |= vk::PipelineStageFlags2::RAY_TRACING_SHADER_KHR;
+            }
             commands.barrier(&[crate::command::Barrier::Image {
                 image: self.image.handle(),
                 aspect: crate::format::aspect(self.image.format()),
                 from: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 to: after,
                 src: vk::PipelineStageFlags2::TRANSFER,
-                dst: vk::PipelineStageFlags2::ALL_COMMANDS,
+                dst,
                 src_access: vk::AccessFlags2::TRANSFER_WRITE,
                 dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
             }]);
