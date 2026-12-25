@@ -497,24 +497,14 @@ fn enhanced_barrier_read_to_read_and_indirect_guard() {
     assert_eq!(src_access, A::SHADER_WRITE);
     assert!(dst_stage.contains(S::DRAW_INDIRECT));
 
-    // ALL_COMMANDS -> ALL_COMMANDS preserves concrete access masks instead of
-    // inflating SRV->SRV to ALL_WRITES -> ALL_READS | ALL_WRITES.
-    const SYNC_ALL: u32 = 0x1;
-    let Some(Barrier::Memory { src_access, dst_access }) =
-        emb(&[[SYNC_ALL, SYNC_ALL, ACC_SRV, ACC_SRV]], true)
-    else {
-        panic!("expected Memory barrier for ALL->ALL SRV");
-    };
-    assert!(src_access.is_empty());
-    assert_eq!(dst_access, A::SHADER_READ);
-
-    let Some(Barrier::Memory { src_access, dst_access }) =
-        emb(&[[SYNC_ALL, SYNC_ALL, ACC_UAV, ACC_UAV]], true)
-    else {
-        panic!("expected Memory barrier for ALL->ALL UAV");
-    };
-    assert_eq!(src_access, A::SHADER_WRITE);
-    assert_eq!(dst_access, A::SHADER_READ | A::SHADER_WRITE | A::INDIRECT_COMMAND_READ);
+    // ALL_COMMANDS -> ALL_COMMANDS stays the full barrier whatever the access words say.
+    for access in [ACC_SRV, ACC_UAV] {
+        let Some(Barrier::Memory { src_access, dst_access }) = emb(&[[0x1, 0x1, access, access]], true) else {
+            panic!("expected Memory barrier for ALL->ALL");
+        };
+        assert_eq!(src_access, crate::command::ALL_WRITES);
+        assert_eq!(dst_access, crate::command::ALL_READS | crate::command::ALL_WRITES);
+    }
 }
 
 #[test]

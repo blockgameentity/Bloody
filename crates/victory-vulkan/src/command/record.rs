@@ -184,7 +184,7 @@ pub fn d3d12_sync_to_stage(sync: u32) -> vk::PipelineStageFlags2 {
 /// `COMMON` (`0`) or unmapped bits so narrowed stage masks never violate
 /// `VUID-VkMemoryBarrier2-srcAccessMask-03900..03912`.
 pub fn d3d12_access_to_vk(access: u32, is_src: bool) -> vk::AccessFlags2 {
-    use super::ALL_WRITES;
+    use super::{ALL_READS, ALL_WRITES};
     use vk::AccessFlags2 as A;
     let generic = if is_src {
         A::MEMORY_WRITE
@@ -350,8 +350,9 @@ pub(crate) fn enhanced_memory_barrier_with(barriers: &[[u32; 4]], drop_cross_r2r
         return None;
     }
     if src_stage == S::ALL_COMMANDS && dst_stage == S::ALL_COMMANDS {
-        if !src_access.is_empty() {
-            dst_access |= A::INDIRECT_COMMAND_READ;
+        // The widest ask stays the widest barrier: the title named no stage, and nothing is gained by
+        // trusting its access words here.
+        return Some(Barrier::Memory { src_access: ALL_WRITES, dst_access: ALL_READS | ALL_WRITES });|= A::INDIRECT_COMMAND_READ;
         }
         return Some(Barrier::Memory {
             src_access,
