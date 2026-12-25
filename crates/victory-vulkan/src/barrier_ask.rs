@@ -48,16 +48,54 @@ pub fn shape([sync_before, sync_after, before, after]: [u32; 4]) -> Shape {
     }
 }
 
+const SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct Line(AtomicU64);
+
+struct Sharded([Line; SHARDS]);
+
+static NEXT_SHARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    static MY_SHARD: usize = NEXT_SHARD.fetch_add(1, Relaxed) % SHARDS;
+}
+
+impl Sharded {
+    const fn new() -> Self {
+        Self([const { Line(AtomicU64::new(0)) }; SHARDS])
+    }
+
+    #[inline]
+    fn idx() -> usize {
+        MY_SHARD.try_with(|m| *m).unwrap_or(0)
+    }
+
+    #[inline]
+    fn add_at(&self, at: usize, n: u64) {
+        self.0[at].0.fetch_add(n, Relaxed);
+    }
+
+    #[inline]
+    fn add(&self, n: u64) {
+        self.add_at(Self::idx(), n);
+    }
+
+    fn load(&self) -> u64 {
+        self.0.iter().map(|l| l.0.load(Relaxed)).sum()
+    }
+}
+
 /// `D3D12_BARRIER_GROUP` kinds: global, texture, buffer.
-static KINDS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-static SPLIT_BEGIN: AtomicU64 = AtomicU64::new(0);
-static SPLIT_END: AtomicU64 = AtomicU64::new(0);
-static SYNC_ALL_N: AtomicU64 = AtomicU64::new(0);
-static COMPUTE_ONLY: AtomicU64 = AtomicU64::new(0);
-static UAV_UAV: AtomicU64 = AtomicU64::new(0);
-static READ_READ: AtomicU64 = AtomicU64::new(0);
-static LEGACY: AtomicU64 = AtomicU64::new(0);
-static LEGACY_BEGIN_ONLY: AtomicU64 = AtomicU64::new(0);
+static KINDS: [Sharded; 3] = [const { Sharded::new() }; 3];
+static SPLIT_BEGIN: Sharded = Sharded::new();
+static SPLIT_END: Sharded = Sharded::new();
+static SYNC_ALL_N: Sharded = Sharded::new();
+static COMPUTE_ONLY: Sharded = Sharded::new();
+static UAV_UAV: Sharded = Sharded::new();
+static READ_READ: Sharded = Sharded::new();
+static LEGACY: Sharded = Sharded::new();
+static LEGACY_BEGIN_ONLY: Sharded = Sharded::new();
 static EMITTED_ALL_TO_ALL_MEM: AtomicU64 = AtomicU64::new(0);
 static EMITTED_ALL_TO_ALL_SCOPED: AtomicU64 = AtomicU64::new(0);
 static EMITTED_ALL_TO_ALL_FOLDED: AtomicU64 = AtomicU64::new(0);
@@ -95,33 +133,41 @@ fn count(table: &Mutex<Vec<((u32, u32), u64)>>, key: (u32, u32)) {
 
 /// One enhanced barrier of group kind `kind`.
 pub fn enhanced(kind: u32, words: [u32; 4]) {
+    let at = Sharded::idx();
     if let Some(k) = KINDS.get(kind as usize) {
-        k.fetch_add(1, Relaxed);
+        k.add_at(at, 1);
     }
     if drains(words[0], words[1]) {
         count(&FULL, (words[0], words[1]));
     }
     let s = shape(words);
-    for (yes, counter) in [
-        (s.split_begin, &SPLIT_BEGIN),
-        (s.split_end, &SPLIT_END),
-        (s.sync_all, &SYNC_ALL_N),
-        (s.compute_only, &COMPUTE_ONLY),
-        (s.uav_to_uav, &UAV_UAV),
-        (s.read_to_read, &READ_READ),
-    ] {
-        if yes {
-            counter.fetch_add(1, Relaxed);
-        }
+    if s.split_begin {
+        SPLIT_BEGIN.add_at(at, 1);
+    }
+    if s.split_end {
+        SPLIT_END.add_at(at, 1);
+    }
+    if s.sync_all {
+        SYNC_ALL_N.add_at(at, 1);
+    }
+    if s.compute_only {
+        COMPUTE_ONLY.add_at(at, 1);
+    }
+    if s.uav_to_uav {
+        UAV_UAV.add_at(at, 1);
+    }
+    if s.read_to_read {
+        READ_READ.add_at(at, 1);
     }
 }
 
 /// One legacy resource barrier with its flags.
 pub fn legacy(flags: u32) {
     const BEGIN_ONLY: u32 = 1;
-    LEGACY.fetch_add(1, Relaxed);
+    let at = Sharded::idx();
+    LEGACY.add_at(at, 1);
     if flags & BEGIN_ONLY != 0 {
-        LEGACY_BEGIN_ONLY.fetch_add(1, Relaxed);
+        LEGACY_BEGIN_ONLY.add_at(at, 1);
     }
 }
 
@@ -202,6 +248,11 @@ pub fn fields() -> Vec<(String, u64)> {
         ("read_to_read", &READ_READ),
         ("legacy", &LEGACY),
         ("legacy_begin_only", &LEGACY_BEGIN_ONLY),
+    ]
+    .into_iter()
+    .map(|(n, c)| (format!("barrier_ask_{n}"), c.load()))
+    .collect();
+    out.extend([
         ("emitted_all_to_all_mem", &EMITTED_ALL_TO_ALL_MEM),
         ("emitted_all_to_all_scoped", &EMITTED_ALL_TO_ALL_SCOPED),
         ("emitted_all_to_all_folded", &EMITTED_ALL_TO_ALL_FOLDED),
@@ -213,10 +264,7 @@ pub fn fields() -> Vec<(String, u64)> {
         ("emitted_img_all_dst", &EMITTED_IMG_ALL_DST),
         ("sanitize_all_src", &SANITIZE_ALL_SRC),
         ("sanitize_all_dst", &SANITIZE_ALL_DST),
-    ]
-    .into_iter()
-    .map(|(n, c)| (format!("barrier_ask_{n}"), c.load(Relaxed)))
-    .collect();
+    ].into_iter().map(|(n, c)| (format!("barrier_ask_{n}"), c.load(Relaxed))));
     out.extend(SYNCS.lock().iter().map(|((f, c), n)| (format!("barrier_ask_sync_flags{f:x}_control{c:x}"), *n)));
     out.extend(FULL.lock().iter().map(|((b, a), n)| (format!("barrier_ask_full_before{b:x}_after{a:x}"), *n)));
     out

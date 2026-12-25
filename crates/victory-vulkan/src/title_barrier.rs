@@ -141,7 +141,15 @@ pub fn is_droppable_begin([sync_before, sync_after, _, access_after]: [u32; 4]) 
 pub fn drop_split_begins(barriers: &mut Vec<[u32; 4]>) {
     let before = barriers.len();
     barriers.retain(|&b| !is_droppable_begin(b));
-    SPLIT_DROPPED.fetch_add((before - barriers.len()) as u64, Relaxed);
+    note_split_dropped((before - barriers.len()) as u64);
+}
+
+/// Counts `n` droppable begin halves already filtered inline.
+#[inline]
+pub fn note_split_dropped(n: u64) {
+    if n != 0 {
+        SPLIT_DROPPED.fetch_add(n, Relaxed);
+    }
 }
 
 /// Whether a legacy `ResourceBarrier` call holds begin halves only (`BEGIN_ONLY` = 1, `END_ONLY` = 2),
