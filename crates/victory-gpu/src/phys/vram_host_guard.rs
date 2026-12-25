@@ -92,6 +92,18 @@ pub(super) fn note_closed(ranges: &[(u64, u64)]) {
     book(|b| super::each_granule(ranges, |g| _ = b.insert(g, Under::Closed)));
 }
 
+/// Records granules as `Under::Open` only if not already tracked (keeps `Under::Closed` closed).
+pub(super) fn note_open_if_unknown(ranges: &[(u64, u64)]) {
+    book(|b| super::each_granule(ranges, |g| _ = b.entry(g).or_insert(Under::Open)));
+}
+
+/// True if any granule overlapping `ranges` may currently hold a guard marker.
+pub(super) fn has_guarded(ranges: &[(u64, u64)]) -> bool {
+    let marked = MARKED.lock();
+    let Some(set) = marked.as_ref().filter(|s| !s.is_empty()) else { return false };
+    ranges.iter().any(|&(a, l)| granules(a, l).any(|g| set.contains(&g)))
+}
+
 fn granules(a: u64, l: u64) -> impl Iterator<Item = u64> {
     (a / victory_devmem::GRANULE..(a + l).div_ceil(victory_devmem::GRANULE)).map(|g| g * victory_devmem::GRANULE)
 }
@@ -139,7 +151,10 @@ pub(super) fn open(ranges: &[(u64, u64)]) -> Result<(), String> {
     MPROTECT_SAVED.fetch_add(ranges.len().saturating_sub(closed.len()) as u64, Relaxed);
     // `mprotect` and the marker off (`orphan::open_rw`), one range after the other whatever the ones before answered.
     let opened = closed.iter().map(|r| crate::devmem::backing::protect(std::slice::from_ref(r), false)).fold(Ok(()), Result::and);
-    lift(&clip(&guarded, ranges));
+    super::uffd::forget_marked(&closed);
+    let open_clipped = clip(&guarded, ranges);
+    lift(&open_clipped);
+    super::uffd::clear_marked(&open_clipped);
     opened
 }
 

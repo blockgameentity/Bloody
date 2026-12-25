@@ -37,6 +37,24 @@ mod guard {
 }
 pub(super) use guard::counts as guard_counts;
 
+#[cfg(unix)]
+#[path = "vram_host_uffd.rs"]
+mod uffd;
+/// No userfaultfd write-protect on this host.
+#[cfg(not(unix))]
+mod uffd {
+    pub(super) fn on() -> bool { false }
+    pub(super) fn clear_marked(_: &[(u64, u64)]) {}
+    pub(super) fn forget(_: &[(u64, u64)]) {}
+    pub(super) fn forget_marked(_: &[(u64, u64)]) {}
+    pub(super) fn close_none_safe(ranges: &[(u64, u64)], rearm: bool) -> Result<(), String> {
+        super::guard::close(ranges, rearm)
+    }
+    pub(super) fn reprotect_read_mixed(_: &[(u64, u64)]) -> Result<(), String> { Err("unsupported".into()) }
+    pub(in crate::phys) fn counts(_: &mut Vec<(String, u64)>) {}
+}
+pub(super) use uffd::counts as uffd_counts;
+
 /// One chunk of a backing, in device-local memory in place of the host import.
 pub(crate) struct Chunk {
     heap: DeviceHeap,
@@ -242,7 +260,11 @@ fn each_granule(ranges: &[(u64, u64)], mut f: impl FnMut(u64)) {
 pub(super) fn protect(ranges: &[(u64, u64)]) -> Result<(), String> {
     let trap = crate::devmem::trap::ensure().ok_or("no trap")?;
     each_granule(ranges, |g| trap.protected(g));
-    let r = if guard::on() { guard::close(ranges, false) } else { crate::devmem::backing::protect(ranges, true) };
+    let r = if guard::on() {
+        uffd::close_none_safe(ranges, false)
+    } else {
+        crate::devmem::backing::protect(ranges, true)
+    };
     if r.is_err() {
         let _ = open_pages(ranges);
         each_granule(ranges, |g| trap.unprotected(g));
@@ -264,7 +286,11 @@ pub(super) fn protect_read(ranges: &[(u64, u64)]) -> Result<(), String> {
 
 /// Title pages read-write again, however they were closed; the trap's counts stay.
 pub(super) fn open_pages(ranges: &[(u64, u64)]) -> Result<(), String> {
-    if guard::on() { guard::open(ranges) } else { crate::devmem::backing::protect(ranges, false) }
+    if guard::on() {
+        guard::open(ranges)
+    } else {
+        crate::devmem::backing::protect(ranges, false)
+    }
 }
 
 pub(super) fn unprotect(ranges: &[(u64, u64)]) {
@@ -276,6 +302,9 @@ pub(super) fn unprotect(ranges: &[(u64, u64)]) {
 pub(super) fn forget(ranges: &[(u64, u64)]) {
     if guard::on() {
         guard::forget(ranges);
+    }
+    if uffd::on() {
+        uffd::forget(ranges);
     }
     if let Some(trap) = crate::devmem::host::TRAP.get() {
         each_granule(ranges, |g| trap.unprotected(g));
@@ -324,10 +353,28 @@ fn reprotect(ranges: &[(u64, u64)], read: bool) -> Result<(), String> {
         let prot = if read { libc::PROT_READ } else { libc::PROT_NONE };
         let coalesced = coalesce_ranges(ranges);
         let target = coalesced.as_deref().unwrap_or(ranges);
-        if guard::on() {
-            if !read {
-                return guard::close(target, true);
+        if !read {
+            if guard::on() {
+                return uffd::close_none_safe(target, true);
             }
+            for &(a, l) in target {
+                crate::devmem::orphan::note_range(a, l);
+                // SAFETY: protected title views of a VRAM chunk (the book's lock is held: no remap
+                // races it); a protection change only.
+                if unsafe { libc::mprotect(a as *mut _, l as usize, prot) } != 0 {
+                    return Err(format!("mprotect {a:#x}+{l:#x}: {}", std::io::Error::last_os_error()));
+                }
+            }
+            if uffd::on() {
+                uffd::clear_marked(target);
+            }
+            return Ok(());
+        }
+        // `read == true`: prefer `UFFDIO_WRITEPROTECT` on non-guarded pages (read-lock only, zero VMA splits).
+        if uffd::on() {
+            return uffd::reprotect_read_mixed(target);
+        }
+        if guard::on() {
             guard::note_closed(target);
         }
         for &(a, l) in target {
