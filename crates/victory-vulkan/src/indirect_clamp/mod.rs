@@ -39,6 +39,9 @@ use ash::vk;
 use crate::stream::Command;
 
 mod ahead;
+mod big_table;
+mod big_table_shader;
+mod dedup;
 pub mod draw;
 pub mod gpu;
 mod log;
@@ -75,6 +78,10 @@ mod tests_span;
 mod tests_one_dim;
 #[cfg(test)]
 mod tests_table;
+#[cfg(test)]
+mod tests_big_table;
+#[cfg(test)]
+mod tests_dedup;
 
 pub use log::fields;
 pub use null_skip::enabled as skip_null_enabled;
@@ -256,6 +263,8 @@ pub struct Group {
     pub dst: u64,
     /// Where the clamped count word lands (relative), when there is one.
     pub count_dst: u64,
+    /// Title VA range of this group's records; `None` if unknown for any member or if counted.
+    pub record: Option<precise::Record>,
 }
 
 /// The copies in front of one run of indirect commands.
@@ -278,6 +287,8 @@ pub struct Batch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Redirect {
     pub batch: usize,
+    /// Index of the owning [`Group`] inside [`Batch::groups`].
+    pub group: usize,
     /// Ring offset of its first record, relative to the batch.
     pub dst: u64,
     /// Ring offset of its clamped count word, relative to the batch.

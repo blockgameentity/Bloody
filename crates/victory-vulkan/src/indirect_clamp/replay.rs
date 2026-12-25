@@ -9,9 +9,13 @@ use ash::vk::Handle as _;
 use smallvec::SmallVec;
 
 use super::ahead::{Ahead, POST};
-use super::gpu::{self, ELIDED_PRE, Resources, pre_barrier};
-use super::log::{POST_SHARED, PRE_SHARED, SKIPPED};
-use super::{Batch, Kind, Map, Plan, switches};
+use super::dedup::{self, Cache, RingCursor};
+use super::emit::{align16, span};
+use super::gpu::{
+    self, ActiveBatch, ActiveGroup, ELIDED_PRE, RING_BYTES, RING_MARGIN, Resources, pre_barrier,
+};
+use super::log::{DEDUP_BATCHES, DEDUP_GROUPS, POST_SHARED, PRE_SHARED, SKIPPED};
+use super::{Batch, Group, Kind, Map, Plan, switches};
 use crate::command::{Barrier, CommandBuffer};
 use crate::stream::Command;
 use crate::stream_opt::{PendingBarriers, WorkStages};
@@ -19,10 +23,89 @@ use crate::stream_opt::{PendingBarriers, WorkStages};
 /// A batch about to be recorded: its number, itself, and where it landed in the ring.
 type Placed<'p> = (usize, &'p Batch, (u64, bool));
 
+struct Missing<'p> {
+    kind: Kind,
+    group: &'p Group,
+    local_off: u64,
+    local_count_off: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+enum Resolved {
+    Cached(u64, Option<u64>, u64),
+    Intra(usize, u64),
+    Miss(usize),
+}
+
+struct ChunkPlan<'p> {
+    missing: Vec<Missing<'p>>,
+    missing_bytes: u64,
+    resolved: Vec<Resolved>,
+    batches: SmallVec<[(usize, &'p Batch, usize, usize, bool); 4]>,
+    dedup_groups: u64,
+    dedup_batches: u64,
+}
+
+fn plan_dedup<'p>(
+    dedup: &Cache,
+    chunk: &[(usize, &'p Batch)],
+    cur: RingCursor,
+    upper_bound: u64,
+) -> ChunkPlan<'p> {
+    let mut missing: Vec<Missing<'p>> = Vec::new();
+    let mut missing_bytes = 0u64;
+    let mut resolved = Vec::new();
+    let mut batches = SmallVec::new();
+    let mut dedup_groups = 0u64;
+    let mut dedup_batches = 0u64;
+    for &(b, batch) in chunk {
+        let start = resolved.len();
+        let mut has_hit = false;
+        let mut has_miss = false;
+        for g in &batch.groups {
+            if let Some(hit) = dedup.lookup(batch.kind, g, |eepoch, edst| {
+                cur.is_live(eepoch, edst, RING_BYTES, upper_bound, RING_MARGIN)
+            }) {
+                resolved.push(Resolved::Cached(hit.abs_dst, hit.abs_count_dst, hit.epoch));
+                has_hit = true;
+                dedup_groups += 1;
+            } else if let Some((idx, rel)) = missing
+                .iter()
+                .enumerate()
+                .find_map(|(idx, m)| dedup::match_group(m.kind, m.group, batch.kind, g).map(|rel| (idx, rel)))
+            {
+                resolved.push(Resolved::Intra(idx, rel));
+                has_hit = true;
+                dedup_groups += 1;
+            } else {
+                let idx = missing.len();
+                let local_off = missing_bytes;
+                let mut next = align16(missing_bytes + span(g.records, g.words));
+                let local_count_off = g.count.map(|_| {
+                    let c = next;
+                    next += 16;
+                    c
+                });
+                missing_bytes = next;
+                missing.push(Missing { kind: batch.kind, group: g, local_off, local_count_off });
+                resolved.push(Resolved::Miss(idx));
+                has_miss = true;
+            }
+        }
+        if !has_miss {
+            dedup_batches += 1;
+        }
+        batches.push((b, batch, start, resolved.len(), has_hit));
+    }
+    ChunkPlan { missing, missing_bytes, resolved, batches, dedup_groups, dedup_batches }
+}
+
 /// One stream's replay of a [`Plan`].
 pub struct Replay<'p> {
     plan: &'p Plan,
     bases: Vec<Option<u64>>,
+    /// Sparse per-`(batch, group)` ring overrides for dedup hits and partially-packed batches.
+    dedup_bases: Map<(usize, usize), (u64, Option<u64>)>,
     ring: vk::Buffer,
     /// The last three compute pipelines bound, oldest first.
     writers: SmallVec<[u64; 4]>,
@@ -30,6 +113,8 @@ pub struct Replay<'p> {
     covered: bool,
     /// Cached `VICTORY_CLAMP_PRE` scoped toggle for this stream recording.
     scope_enabled: bool,
+    /// Cached `VICTORY_CLAMP_DEDUP` toggle for this stream recording.
+    dedup_enabled: bool,
     /// Cached device clamp resources for this stream recording (avoids locking `RES` per batch).
     cached_res: Option<(u64, Option<Arc<Resources>>)>,
     /// Per-stream buffer device address cache (buffers stay live for the recording).
@@ -37,6 +122,7 @@ pub struct Replay<'p> {
     /// The work no recorded barrier ordered before a compute read yet
     /// (`VICTORY_CLAMP_PRE=scoped`, [`super::ahead`]) and the commands already noted into it.
     ahead: Ahead,
+    dedup: Cache,
     noted: usize,
     share: bool,
     /// The drains the last [`Self::run`] recorded, one per clamp pass (`None`: none was needed).
@@ -51,13 +137,16 @@ impl<'p> Replay<'p> {
         Replay {
             plan,
             bases: if plan.batches.is_empty() { Vec::new() } else { vec![None; plan.batches.len()] },
+            dedup_bases: Map::default(),
             ring: vk::Buffer::null(),
             writers: SmallVec::new(),
             covered: false,
             scope_enabled: super::scope::enabled(),
+            dedup_enabled: switches::dedup(),
             cached_res: None,
             addr_cache: Map::default(),
             ahead: Ahead::new(),
+            dedup: Cache::new(),
             noted: 0,
             share: switches::share(),
             drains: SmallVec::new(),
@@ -71,17 +160,20 @@ impl<'p> Replay<'p> {
         }
     }
 
-    /// Notes the commands before `upto` as work (once each), for the scoped drain.
+    /// Notes the commands before `upto` as work (once each), for the scoped drain and dedup cache.
     #[inline]
     pub fn note_work_upto(&mut self, commands: &[Command], upto: usize) {
-        if !self.scope_enabled || self.plan.batches.is_empty() {
+        if (!self.scope_enabled && !self.dedup_enabled) || self.plan.batches.is_empty() {
             return;
         }
         let end = upto.min(commands.len());
         while self.noted < end {
             let cmd = &commands[self.noted];
-            if crate::bisect::enabled(cmd, self.noted) {
+            if self.scope_enabled && crate::bisect::enabled(cmd, self.noted) {
                 self.ahead.work(cmd);
+            }
+            if self.dedup_enabled {
+                self.dedup.note_work(cmd);
             }
             self.noted += 1;
         }
@@ -137,12 +229,6 @@ impl<'p> Replay<'p> {
     /// Records the batches in front of `index`, if the plan has any and the
     /// device can run them (the pass must be closed). Returns whether it recorded one,
     /// which is when the caller must put back its own compute state.
-    ///
-    /// `dirty` is the work recorded since the stream's last barrier: in
-    /// [`super::Barriers::Title`] mode the batch waits for that and nothing else.
-    ///
-    /// `pending` (with [`Self::shares`]) takes the barrier in front along to the driver, and keeps
-    /// the one behind until the next work is recorded.
     pub fn run(
         &mut self,
         commands: &CommandBuffer<'_>,
@@ -153,62 +239,261 @@ impl<'p> Replay<'p> {
         self.drains.clear();
         let mut pending = pending.filter(|_| self.share);
         let plan = self.plan;
-        let mut placed: SmallVec<[Placed<'p>; 4]> = SmallVec::new();
         let res = if commands.pass_is_open() { None } else { self.resources(commands) };
+        let mut candidates: SmallVec<[(usize, &'p Batch); 4]> = SmallVec::new();
         if let Some(res) = &res {
             for (b, batch) in plan.batches_at(index) {
                 if batch.kind == Kind::Draw && !res.clamps_draws() {
                     SKIPPED.fetch_add(1, Relaxed);
                     continue;
                 }
-                match res.alloc(batch.bytes) {
-                    Some(at) => placed.push((b, batch, at)),
-                    None => {
-                        SKIPPED.fetch_add(1, Relaxed);
-                    }
-                }
+                candidates.push((b, batch));
             }
         }
-        let Some((res, ring)) = res.as_ref().and_then(|r| Some((r, r.ring_buffer()?))).filter(|_| !placed.is_empty()) else {
+        let Some((res, ring)) =
+            res.as_ref().and_then(|r| Some((r, r.ring_buffer()?))).filter(|_| !candidates.is_empty())
+        else {
             if let Some((p, _)) = &mut pending {
                 p.flush(commands);
             }
             return false;
         };
         self.ring = ring;
-        let step = if self.share { placed.len() } else { 1 };
-        for pass in placed.chunks(step) {
-            let pre = self.drain(pass, dirty);
-            crate::barrier_census::clamp_pre(pre.as_ref());
-            if pre.is_none() {
-                ELIDED_PRE.fetch_add(1, Relaxed);
+        let step = if self.share { candidates.len() } else { 1 };
+        let mut recorded_any = false;
+        for chunk in candidates.chunks(step) {
+            if self.dedup_enabled {
+                recorded_any |= self.run_chunk_dedup(commands, res, chunk, dirty, &mut pending);
+            } else {
+                recorded_any |= self.run_chunk_plain(commands, res, chunk, dirty, &mut pending);
             }
-            match (&mut pending, pre) {
-                (Some((p, coalesce)), pre) => {
-                    if let Some(pre) = pre {
-                        p.push_slice(commands, &[pre], *coalesce);
-                    }
-                    p.flush(commands);
-                }
-                (None, Some(pre)) => commands.barrier(&[pre]),
-                (None, None) => {}
-            }
-            // One bind stands for the batches of a pass: nothing else binds between them.
-            let mut bound = vk::Pipeline::null();
-            for &(b, batch, at) in pass {
-                gpu::record(commands, res, batch, at.0, &self.writers, &mut self.addr_cache, &mut bound);
-                self.bases[b] = Some(at.0);
-            }
-            match &mut pending {
-                Some((p, coalesce)) => p.push_slice(commands, &[POST], *coalesce),
-                None => commands.barrier(&[POST]),
-            }
-            crate::barrier_census::clamp_post();
-            let more = pass.len() as u64 - 1;
-            PRE_SHARED.fetch_add(more, Relaxed);
-            POST_SHARED.fetch_add(more, Relaxed);
-            self.drains.push(pre);
         }
+        if !recorded_any
+            && let Some((p, _)) = &mut pending
+        {
+            p.flush(commands);
+        }
+        recorded_any
+    }
+
+    fn emit_pre_barrier(
+        &mut self,
+        commands: &CommandBuffer<'_>,
+        pre: Option<Barrier>,
+        pending: &mut Option<(&mut PendingBarriers, bool)>,
+    ) {
+        crate::barrier_census::clamp_pre(pre.as_ref());
+        if pre.is_none() {
+            ELIDED_PRE.fetch_add(1, Relaxed);
+        }
+        match (pending, pre) {
+            (Some((p, coalesce)), pre) => {
+                if let Some(pre) = pre {
+                    p.push_slice(commands, &[pre], *coalesce);
+                }
+                p.flush(commands);
+            }
+            (None, Some(pre)) => commands.barrier(&[pre]),
+            (None, None) => {}
+        }
+    }
+
+    fn emit_post_barrier(
+        &mut self,
+        commands: &CommandBuffer<'_>,
+        pending: &mut Option<(&mut PendingBarriers, bool)>,
+        batch_count: usize,
+        pre: Option<Barrier>,
+    ) {
+        match pending {
+            Some((p, coalesce)) => p.push_slice(commands, &[POST], *coalesce),
+            None => commands.barrier(&[POST]),
+        }
+        crate::barrier_census::clamp_post();
+        let more = batch_count.saturating_sub(1) as u64;
+        PRE_SHARED.fetch_add(more, Relaxed);
+        POST_SHARED.fetch_add(more, Relaxed);
+        self.drains.push(pre);
+    }
+
+    fn run_chunk_plain(
+        &mut self,
+        commands: &CommandBuffer<'_>,
+        res: &Resources,
+        chunk: &[(usize, &'p Batch)],
+        dirty: WorkStages,
+        pending: &mut Option<(&mut PendingBarriers, bool)>,
+    ) -> bool {
+        let mut placed: SmallVec<[Placed<'p>; 4]> = SmallVec::new();
+        for &(b, batch) in chunk {
+            match res.alloc_epoch(batch.bytes) {
+                Some((at, wrapped, _)) => placed.push((b, batch, (at, wrapped))),
+                None => {
+                    SKIPPED.fetch_add(1, Relaxed);
+                }
+            }
+        }
+        if placed.is_empty() {
+            return false;
+        }
+        let pre = self.drain(&placed, dirty);
+        self.emit_pre_barrier(commands, pre, pending);
+        let mut active_groups: Vec<ActiveGroup<'p>> = Vec::new();
+        let mut ranges: SmallVec<[(usize, &'p Batch, u64, usize, usize); 4]> = SmallVec::new();
+        for &(b, batch, (base, _)) in &placed {
+            let start = active_groups.len();
+            for g in &batch.groups {
+                active_groups.push(ActiveGroup {
+                    group: g,
+                    dst: base + g.dst,
+                    count_dst: if g.count.is_some() { base + g.count_dst } else { 0 },
+                });
+            }
+            ranges.push((b, batch, base, start, active_groups.len()));
+        }
+        let active_batches: SmallVec<[ActiveBatch<'p, '_>; 4]> = ranges
+            .iter()
+            .map(|&(_, batch, base, s, e)| ActiveBatch {
+                batch,
+                groups: &active_groups[s..e],
+                batch_base: Some(base),
+            })
+            .collect();
+        let mut bound = vk::Pipeline::null();
+        gpu::record_pass(commands, res, &active_batches, &self.writers, &mut self.addr_cache, &mut bound);
+        for &(b, _, base, _, _) in &ranges {
+            self.bases[b] = Some(base);
+        }
+        self.emit_post_barrier(commands, pending, placed.len(), pre);
+        true
+    }
+
+    fn run_chunk_dedup(
+        &mut self,
+        commands: &CommandBuffer<'_>,
+        res: &Resources,
+        chunk: &[(usize, &'p Batch)],
+        dirty: WorkStages,
+        pending: &mut Option<(&mut PendingBarriers, bool)>,
+    ) -> bool {
+        let upper_bound: u64 = chunk.iter().map(|(_, b)| b.bytes).sum();
+        let cur_before = res.ring_cursor();
+        let plan = plan_dedup(&self.dedup, chunk, cur_before, upper_bound);
+        if plan.missing.is_empty() {
+            for &(b, _, start, end, _) in &plan.batches {
+                for (g_idx, r) in plan.resolved[start..end].iter().enumerate() {
+                    if let Resolved::Cached(abs_dst, abs_count_dst, _) = *r {
+                        self.dedup_bases.insert((b, g_idx), (abs_dst, abs_count_dst));
+                    }
+                }
+            }
+            DEDUP_GROUPS.fetch_add(plan.dedup_groups, Relaxed);
+            DEDUP_BATCHES.fetch_add(plan.dedup_batches, Relaxed);
+            return false;
+        }
+        let Some((ring_base, wrapped, epoch)) = res.alloc_epoch(plan.missing_bytes) else {
+            SKIPPED.fetch_add(chunk.len() as u64, Relaxed);
+            return false;
+        };
+        let cur_after = res.ring_cursor();
+        if (wrapped || cur_after.epoch != cur_before.epoch)
+            && plan.resolved.iter().any(|r| match *r {
+                Resolved::Cached(abs_dst, _, hit_epoch) => {
+                    !cur_after.is_live(hit_epoch, abs_dst, RING_BYTES, 0, RING_MARGIN)
+                }
+                _ => false,
+            })
+        {
+            // A concurrent or current ring wrap invalidated a cross-pass hit; clamp afresh.
+            self.dedup.clear();
+            return self.run_chunk_plain(commands, res, chunk, dirty, pending);
+        }
+        let mut active_groups: Vec<ActiveGroup<'p>> = Vec::with_capacity(plan.missing.len());
+        let mut batch_meta: SmallVec<[(usize, &'p Batch, usize, usize, Option<u64>); 4]> = SmallVec::new();
+        let mut placed_for_drain: SmallVec<[Placed<'p>; 4]> = SmallVec::new();
+        for &(b, batch, start, end, has_hit) in &plan.batches {
+            let g_start = active_groups.len();
+            let mut batch_base: Option<u64> = (!has_hit).then_some(0);
+            for (&res_g, g) in plan.resolved[start..end].iter().zip(&batch.groups) {
+                if let Resolved::Miss(m_idx) = res_g {
+                    let m = &plan.missing[m_idx];
+                    let dst = ring_base + m.local_off;
+                    let count_dst = m.local_count_off.map_or(0, |c| ring_base + c);
+                    if active_groups.len() == g_start {
+                        if let Some(base) = batch_base.as_mut() {
+                            if dst >= g.dst {
+                                *base = dst - g.dst;
+                            } else {
+                                batch_base = None;
+                            }
+                        }
+                    } else if let Some(base) = batch_base
+                        && (dst != base + g.dst || (g.count.is_some() && count_dst != base + g.count_dst))
+                    {
+                        batch_base = None;
+                    }
+                    active_groups.push(ActiveGroup { group: g, dst, count_dst });
+                }
+            }
+            if active_groups.len() > g_start {
+                placed_for_drain.push((b, batch, (ring_base, wrapped)));
+                batch_meta.push((b, batch, g_start, active_groups.len(), batch_base));
+            }
+        }
+        let pre = self.drain(&placed_for_drain, dirty);
+        self.emit_pre_barrier(commands, pre, pending);
+        let active_batches: SmallVec<[ActiveBatch<'p, '_>; 4]> = batch_meta
+            .iter()
+            .map(|&(_, batch, s, e, batch_base)| ActiveBatch {
+                batch,
+                groups: &active_groups[s..e],
+                batch_base,
+            })
+            .collect();
+        let mut bound = vk::Pipeline::null();
+        gpu::record_pass(commands, res, &active_batches, &self.writers, &mut self.addr_cache, &mut bound);
+        for m in &plan.missing {
+            let group_bytes = align16(span(m.group.records, m.group.words)) + if m.group.count.is_some() { 16 } else { 0 };
+            if group_bytes < RING_MARGIN {
+                let abs_dst = ring_base + m.local_off;
+                let abs_count_dst = m.local_count_off.map(|c| ring_base + c);
+                self.dedup.insert(m.kind, m.group, abs_dst, abs_count_dst, epoch);
+            }
+        }
+        let mut meta_idx = 0usize;
+        for &(b, _, start, end, has_hit) in &plan.batches {
+            let has_miss = plan.resolved[start..end].iter().any(|r| matches!(r, Resolved::Miss(_)));
+            let batch_base = if has_miss {
+                let b_base = batch_meta[meta_idx].4;
+                meta_idx += 1;
+                b_base
+            } else {
+                None
+            };
+            if !has_hit
+                && let Some(base) = batch_base
+            {
+                self.bases[b] = Some(base);
+                continue;
+            }
+            for (g_idx, &r) in plan.resolved[start..end].iter().enumerate() {
+                let (abs_dst, abs_count_dst) = match r {
+                    Resolved::Cached(d, c, _) => (d, c),
+                    Resolved::Intra(m_idx, rel) => {
+                        let m = &plan.missing[m_idx];
+                        (ring_base + m.local_off + rel, m.local_count_off.map(|c| ring_base + c))
+                    }
+                    Resolved::Miss(m_idx) => {
+                        let m = &plan.missing[m_idx];
+                        (ring_base + m.local_off, m.local_count_off.map(|c| ring_base + c))
+                    }
+                };
+                self.dedup_bases.insert((b, g_idx), (abs_dst, abs_count_dst));
+            }
+        }
+        DEDUP_GROUPS.fetch_add(plan.dedup_groups, Relaxed);
+        DEDUP_BATCHES.fetch_add(plan.dedup_batches, Relaxed);
+        self.emit_post_barrier(commands, pending, active_batches.len(), pre);
         true
     }
 
@@ -248,10 +533,16 @@ impl<'p> Replay<'p> {
     /// The command to record in place of `command` once its batch ran.
     pub fn rewrite(&self, index: usize, command: &Command) -> Option<Command> {
         let r = self.plan.redirect(index)?;
-        let base = self.bases[r.batch]?;
+        let (at, count_at) = if !self.dedup_bases.is_empty()
+            && let Some(&(group_dst, group_count_dst)) = self.dedup_bases.get(&(r.batch, r.group))
+        {
+            let rel = r.dst - self.plan.batches[r.batch].groups[r.group].dst;
+            (group_dst + rel, group_count_dst)
+        } else {
+            let base = self.bases[r.batch]?;
+            (base + r.dst, r.count_dst.map(|c| base + c))
+        };
         let ring = self.ring;
-        let at = base + r.dst;
-        let count_at = r.count_dst.map(|c| base + c);
         Some(match command {
             Command::DrawMeshTasksIndirect { count, .. } => Command::DrawMeshTasksIndirect {
                 buffer: ring,

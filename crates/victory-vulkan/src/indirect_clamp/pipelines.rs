@@ -36,6 +36,26 @@ pub(super) fn table_pipeline(device: &Device) -> Option<(vk::PipelineLayout, vk:
         .ok()
 }
 
+/// The extended upload-ring table form (`VICTORY_CLAMP_BIG_TABLE`).
+pub(super) fn big_table_pipeline(device: &Device) -> Option<(vk::PipelineLayout, vk::Pipeline)> {
+    if !super::big_table::enabled() {
+        return None;
+    }
+    let need = super::big_table::PUSH_BYTES;
+    // SAFETY: a plain property query on the device's own adapter.
+    let max = unsafe { device.instance().get_physical_device_properties(device.physical()) }
+        .limits
+        .max_push_constants_size;
+    if max < need {
+        tracing::info!(max, need, "indirect clamp: push constants too small for big range table");
+        return None;
+    }
+    push_layout(device, need)
+        .and_then(|layout| Ok((layout, pipeline(device, super::big_table_shader::SPIRV, layout)?)))
+        .inspect_err(|why| tracing::warn!(%why, "indirect clamp: no big range-table shader, using 13-slot table"))
+        .ok()
+}
+
 /// A compute pipeline of `spirv` on `layout`.
 pub(super) fn pipeline(device: &Device, spirv: &[u32], layout: vk::PipelineLayout) -> Result<vk::Pipeline, String> {
     let raw = device.device();
