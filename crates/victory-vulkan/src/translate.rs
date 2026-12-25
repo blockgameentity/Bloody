@@ -123,8 +123,22 @@ impl Content {
     /// [`image`](Self::image), resolving typeless formats (`R32_TYPELESS`)
     /// using the console resource `flags` (`ALLOW_DEPTH_STENCIL = 0x2`).
     /// An integer UAV texture (`ALLOW_UNORDERED_ACCESS = 0x4`) is `MUTABLE_FORMAT` (`uav_cast`).
+    /// With `VICTORY_RT_NO_STORAGE=1` (default off; `=0` old path), colour render
+    /// targets without `ALLOW_UNORDERED_ACCESS` omit `VK_IMAGE_USAGE_STORAGE_BIT`
+    /// so NVIDIA drivers can retain lossless colour compression (DCC / fast clear).
     pub fn image_with_flags(&self, flags: u32) -> Result<Description, String> {
+        self.image_with_flags_mode(flags, rt_no_storage_enabled())
+    }
+
+    pub(crate) fn image_with_flags_mode(
+        &self,
+        flags: u32,
+        rt_no_storage: bool,
+    ) -> Result<Description, String> {
         let mut description = self.image_with(|f| format::from_console_for_flags(f, flags))?;
+        if rt_no_storage && (flags & 0x1) != 0 && (flags & 0x4) == 0 {
+            description.usage &= !vk::ImageUsageFlags::STORAGE;
+        }
         if flags & 0x4 != 0
             && (uav_cast::packs_through_uav(description.format) || description.linear_uav_dxgi().is_some())
         {
@@ -254,6 +268,22 @@ fn image_usage(format: vk::Format, image_type: vk::ImageType) -> vk::ImageUsageF
         usage
     } else {
         usage | vk::ImageUsageFlags::STORAGE
+    }
+}
+
+/// `VICTORY_RT_NO_STORAGE=1` (default off; `=0` old path): omit
+/// `VK_IMAGE_USAGE_STORAGE_BIT` on colour render targets (`ALLOW_RENDER_TARGET`
+/// without `ALLOW_UNORDERED_ACCESS`).
+fn rt_no_storage_enabled() -> bool {
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_RT_NO_STORAGE").is_some_and(|v| v == "1");
+            ON.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
     }
 }
 
@@ -631,6 +661,17 @@ mod tests {
         assert!(d3.usage.contains(vk::ImageUsageFlags::STORAGE));
         assert!(!d3.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
         assert_eq!(lut.image_bytes(), Some(33 * 33 * 33 * 4));
+
+        // VICTORY_RT_NO_STORAGE omits STORAGE only on colour render targets without UAV flag (0x4).
+        let rt_only = Content::texture(28, 1280, 720);
+        assert!(rt_only.image_with_flags_mode(0x1, false).unwrap().usage.contains(vk::ImageUsageFlags::STORAGE));
+        let rt_no_stor = rt_only.image_with_flags_mode(0x1, true).unwrap();
+        assert!(rt_no_stor.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
+        assert!(!rt_no_stor.usage.contains(vk::ImageUsageFlags::STORAGE));
+        let rt_uav = rt_only.image_with_flags_mode(0x1 | 0x4, true).unwrap();
+        assert!(rt_uav.usage.contains(vk::ImageUsageFlags::STORAGE));
+        let srv_only = rt_only.image_with_flags_mode(0x0, true).unwrap();
+        assert!(srv_only.usage.contains(vk::ImageUsageFlags::STORAGE));
 
         // Multi-mip 3D texture halves depth at each mip level: 4x4x4 -> 2x2x2 -> 1x1x1.
         let vol = Content {
