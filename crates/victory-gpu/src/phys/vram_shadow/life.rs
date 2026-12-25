@@ -395,7 +395,7 @@ fn tick() {
         if super::is_small_len(len) && super::counters::enabled() {
             // Lists recorded while nobody looked (or a range the full table does not hold) could not be repaired: the next
             // sighting starts the watch again.
-            if !super::counters::armed() || !super::counters::watches(start, len) {
+            if !super::counters::may_move(start, len) {
                 continue;
             }
             super::counters::moving();

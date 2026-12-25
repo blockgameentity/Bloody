@@ -171,7 +171,10 @@ pub(super) fn reconcile(sh: &Shadow) -> Outcome {
     }
     C_CHANGES.fetch_add(1, Relaxed);
     let taken = sh.adopted.load(Relaxed);
-    let (cap, max_runs) = super::scratch::limits(sh.scratch, adopt_cap(), MAX_RUNS);
+    // A small shadow is counters: "every word changed" is a list with the old address or a clear, once, and a ban costs more than a
+    // frame of counts (w303). The adoption cap still sends one home that is written again and again.
+    let runs = if sh.plan.is_small() { usize::MAX } else { MAX_RUNS };
+    let (cap, max_runs) = super::scratch::limits(sh.scratch, adopt_cap(), runs);
     let patch = patches_max(&ch, max_runs);
     let adopt = policy() == Policy::Adopt && taken < cap && patch.is_some();
     if policy() == Policy::Adopt && taken >= cap {

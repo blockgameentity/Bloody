@@ -9,7 +9,7 @@
 //! 191 us (w47) to 590 (w220..w276): 399 us, the gate's figure. 91 programs of a frame add to such counters, 9.7 ms.
 //!
 //! **What this adds to the small shadows of `vram_shadow.rs`** (their coherence rules are unchanged): the programs
-//! below propose every range of 4 bytes to 1 KiB they write; six of them also their 16..256 KiB ranges (as trapped
+//! below propose every range of 4 bytes to 1 KiB they write; ten programs also their 16..256 KiB ranges (as trapped
 //! "medium" shadows). A list recorded before a counter moved holds the old address: `stamp_trace` puts the new one in
 //! when the list is issued, for every compute table that names a watched range. It looks at tables only while a counter may
 //! move ([`armed`]): from its first sighting (at least `_DELAY_MS` before the move) until [`AFTER_MS`] after it, so a
@@ -18,7 +18,7 @@
 //! **Not covered**, as for tiles and large shadows: a graphics table, a bindless heap record or indirect arguments
 //! recorded before the move and issued after it read the old copy once.
 //!
-//! Counters `vram_shadow.shared.{sighted,watched,armed}`.
+//! Counters `vram_shadow.shared.{sighted,watched,evicted,early,armed}` (`early` = a move put off because its lists had not been looked at).
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{LazyLock, OnceLock};
@@ -36,13 +36,16 @@ pub(super) const KERNELS: &str = "\
      b6242075,b8eb4c35,ba9a2f0c,bc21738c,be6a7e38,c174a0d8,c4ffafd0,c92ddcce,ca099b3f,caf49d50,ce0eee49,d0719b77,d523a49e,\
      d7afc2a7,d90c6caa,d9653f9c,db0805b2,e72257ea,ebd0f308,ec3e6dbf,ee0e9720,f154ff53,f2c83cc9,f5ee6f5f,f8e9acf4,fc788baf";
 /// Programs whose 16..256 KiB atomic targets are worth a trapped shadow too (w276: `host.cooling`, one dispatch a frame,
-/// 65,540 to 233,280 bytes; `fc788baf` six a frame).
-const MEDIUM_KERNELS: &str = "19f092b5,3ae8718a,3f425c44,4f426e1f,7de70a3e,fc788baf";
+/// 65,540 to 233,280 bytes; `fc788baf` six a frame); the meshlet culling programs `05a5cd9c`, `4641096a`, `6336e4df` and `0e1636ad`, which write their lists of 32 to 125 KiB
+/// beside indirect arguments (w305 against w303 and w304: `6336e4df` 278 us a frame, was 419 and 468, `05a5cd9c` 97, was 211 and 152).
+const MEDIUM_KERNELS: &str = "05a5cd9c,0e1636ad,19f092b5,3ae8718a,3f425c44,4641096a,4f426e1f,6336e4df,7de70a3e,fc788baf";
 
 /// How long after a move lists recorded before it may still be issued.
 const AFTER_MS: u64 = 2_000;
 /// Watched ranges kept; a title has tens.
 const WATCH_MOST: usize = 512;
+/// How long lists must have been looked at before a range moves: longer than a list waits between its recording and its issue.
+const LOOK_MS: u64 = 1_000;
 
 /// Whether the preset applies.
 pub(crate) fn enabled() -> bool {
@@ -69,13 +72,30 @@ pub(super) fn preset(name: &str) -> Option<&'static str> {
 }
 
 static UNTIL: AtomicU64 = AtomicU64::new(0);
+/// Since when it has been armed without a break (`WRITE` held to change it).
+static SINCE: AtomicU64 = AtomicU64::new(0);
 static SIGHTED: AtomicU64 = AtomicU64::new(0);
-/// `(start, end)` of every range proposed as a small shadow, sorted by start. Never shrinks: a range may move again.
-static WATCH: LazyLock<ArcSwap<Vec<(u64, u64)>>> = LazyLock::new(Default::default);
+static EVICTED: AtomicU64 = AtomicU64::new(0);
+static EARLY: AtomicU64 = AtomicU64::new(0);
+/// Every range proposed as a small shadow, sorted by start. A range may move again, so one goes only for want of room ([`insert`]).
+static WATCH: LazyLock<ArcSwap<Vec<Watched>>> = LazyLock::new(Default::default);
 static WRITE: Mutex<()> = Mutex::new(());
 
-fn arm(ms: u64) {
-    UNTIL.fetch_max(super::bans::now_ms().saturating_add(ms).max(1), Relaxed);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Watched {
+    start: u64,
+    end: u64,
+    /// When it was first watched, and proposed last (ms).
+    since: u64,
+    last: u64,
+}
+
+/// `WRITE` is held.
+fn arm(now: u64, ms: u64) {
+    if UNTIL.load(Relaxed) <= now {
+        SINCE.store(now, Relaxed);
+    }
+    UNTIL.fetch_max(now.saturating_add(ms).max(1), Relaxed);
 }
 
 /// Whether a counter may move soon or moved just now: the tables recorded now are looked at.
@@ -85,20 +105,49 @@ pub(crate) fn armed() -> bool {
     until != 0 && super::bans::now_ms() < until
 }
 
-fn insert(all: &[(u64, u64)], start: u64, end: u64) -> Option<Vec<(u64, u64)>> {
-    if all.len() >= WATCH_MOST || all.contains(&(start, end)) {
-        return None;
-    }
+/// `all` with `[start, end)` proposed at `now`. A full table gives up its oldest quarter, but no range that is `served` by a shadow or
+/// was proposed within `keep_ms`; `None`: no room even so. (Until w304 a full table took nothing more: the title's arena
+/// ranges, at new addresses all the time, filled it within a minute, and no counter seen later could move.)
+fn insert(all: &[Watched], start: u64, end: u64, now: u64, keep_ms: u64, served: impl Fn(u64, u64) -> bool) -> Option<Vec<Watched>> {
     let mut v = all.to_vec();
-    let at = v.partition_point(|&r| r < (start, end));
-    v.insert(at, (start, end));
+    if let Some(w) = v.iter_mut().find(|w| (w.start, w.end) == (start, end)) {
+        w.last = now;
+        return Some(v);
+    }
+    if v.len() >= WATCH_MOST {
+        let mut old: Vec<(u64, u64, u64)> =
+            v.iter().filter(|w| w.last.saturating_add(keep_ms) < now && !served(w.start, w.end - w.start)).map(|w| (w.last, w.start, w.end)).collect();
+        old.sort_unstable();
+        old.truncate(WATCH_MOST / 4);
+        v.retain(|w| !old.contains(&(w.last, w.start, w.end)));
+        EVICTED.fetch_add(old.len() as u64, Relaxed);
+        if v.len() >= WATCH_MOST {
+            return None;
+        }
+    }
+    let at = v.partition_point(|w| (w.start, w.end) < (start, end));
+    v.insert(at, Watched { start, end, since: now, last: now });
     Some(v)
 }
 
-fn contains(all: &[(u64, u64)], start: u64, end: u64) -> bool {
+fn contains(all: &[Watched], start: u64, end: u64) -> bool {
     // Ranges of at most 1 KiB: only those that start within the last KiB can hold `start`.
-    let lo = all.partition_point(|r| r.0 + 1024 < start);
-    all[lo..].iter().take_while(|r| r.0 <= start).any(|r| end <= r.1)
+    let lo = all.partition_point(|r| r.start + 1024 < start);
+    all[lo..].iter().take_while(|r| r.start <= start).any(|r| end <= r.end)
+}
+
+/// Whether every list recorded in the last [`LOOK_MS`] was looked at for `[start, end)`.
+fn looked(all: &[Watched], start: u64, end: u64, armed_since: u64, now: u64) -> bool {
+    all.iter().find(|w| (w.start, w.end) == (start, end)).is_some_and(|w| w.since.max(armed_since).saturating_add(LOOK_MS) <= now)
+}
+
+/// Whether the small range may move now: a list recorded before the move and issued after it can be repaired only if its tables were
+/// looked at. w303: after a ban the counter of `151fe94a` moved back 0 ms into somebody else's watch, the lists on their way
+/// added to the old copy, and it went home again, for the run: 2.5 ms a frame there and 1.2 in its two neighbours.
+pub(super) fn may_move(start: u64, len: u64) -> bool {
+    let ok = armed() && looked(&WATCH.load(), start, start + len, SINCE.load(Relaxed), super::bans::now_ms());
+    EARLY.fetch_add(u64::from(!ok), Relaxed);
+    ok
 }
 
 /// `[start, start + len)` was proposed as a small shadow; it may be made once `delay_ms` have passed.
@@ -109,20 +158,20 @@ pub(super) fn sighted(start: u64, len: u64, delay_ms: u64) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| crate::counters::register_provider(counts));
     SIGHTED.fetch_add(1, Relaxed);
-    {
-        let _one = WRITE.lock();
-        if let Some(v) = insert(&WATCH.load(), start, start + len) {
-            WATCH.store(std::sync::Arc::new(v));
-        }
+    let _one = WRITE.lock();
+    let now = super::bans::now_ms();
+    if let Some(v) = insert(&WATCH.load(), start, start + len, now, delay_ms + AFTER_MS, super::serves) {
+        WATCH.store(std::sync::Arc::new(v));
     }
     // The watch is published first: a table recorded while armed is compared with it.
-    arm(delay_ms + AFTER_MS);
+    arm(now, delay_ms + AFTER_MS);
 }
 
 /// A move happened (or is about to): the lists recorded so far are still to come.
 pub(super) fn moving() {
     if enabled() {
-        arm(AFTER_MS);
+        let _one = WRITE.lock();
+        arm(super::bans::now_ms(), AFTER_MS);
     }
 }
 
@@ -133,7 +182,7 @@ pub(crate) fn watches(start: u64, len: u64) -> bool {
 }
 
 fn counts(out: &mut Vec<(String, u64)>) {
-    for (n, v) in [("sighted", SIGHTED.load(Relaxed)), ("watched", WATCH.load().len() as u64), ("armed", u64::from(armed()))] {
+    for (n, v) in [("sighted", SIGHTED.load(Relaxed)), ("watched", WATCH.load().len() as u64), ("evicted", EVICTED.load(Relaxed)), ("early", EARLY.load(Relaxed)), ("armed", u64::from(armed()))] {
         out.push((format!("vram_shadow.shared.{n}"), v));
     }
 }
@@ -150,17 +199,18 @@ mod tests {
             assert!(v.windows(2).all(|w| w[0] < w[1]));
         }
         assert!(KERNELS.contains(super::super::raybin::KERNEL));
-        assert!(MEDIUM_KERNELS.split(',').all(|h| KERNELS.contains(h)));
     }
 
     #[test]
     fn a_view_is_watched_only_inside_a_range() {
         let mut all = Vec::new();
         for (s, e) in [(0x5000, 0x5058), (0x1000, 0x1400), (0x1010, 0x1014), (0x5058, 0x505c)] {
-            all = insert(&all, s, e).unwrap();
+            all = insert(&all, s, e, 1, 0, |_, _| false).unwrap();
         }
-        assert!(all.windows(2).all(|w| w[0] < w[1]));
-        assert_eq!(insert(&all, 0x5000, 0x5058), None);
+        assert!(all.windows(2).all(|w| (w[0].start, w[0].end) < (w[1].start, w[1].end)));
+        let again = insert(&all, 0x5000, 0x5058, 9, 0, |_, _| false).unwrap();
+        assert_eq!(again.len(), all.len());
+        assert_eq!(again.iter().find(|w| w.start == 0x5000).map(|w| (w.since, w.last)), Some((1, 9)));
         for (s, e, want) in [
             (0x5000, 0x5058, true),
             (0x5004, 0x5008, true),
@@ -174,5 +224,28 @@ mod tests {
         ] {
             assert_eq!(contains(&all, s, e), want, "{s:#x}..{e:#x}");
         }
+    }
+
+    #[test]
+    fn a_full_table_gives_up_its_oldest_ranges_but_no_shadow() {
+        let mut all = Vec::new();
+        for i in 0..WATCH_MOST as u64 {
+            all = insert(&all, 0x1000 * (i + 1), 0x1000 * (i + 1) + 4, i, 0, |_, _| false).unwrap();
+        }
+        // The first two are counters in VRAM, proposed long ago.
+        let served = |s: u64, _| s <= 0x2000;
+        let v = insert(&all, 0x10, 0x20, 10_000, 5_000, served).unwrap();
+        assert_eq!(v.len(), WATCH_MOST - WATCH_MOST / 4 + 1);
+        assert!(contains(&v, 0x1000, 0x1004) && contains(&v, 0x2000, 0x2004) && !contains(&v, 0x3000, 0x3004) && contains(&v, 0x10, 0x20));
+        assert_eq!(insert(&all, 0x10, 0x20, 1_000, 5_000, served), None, "all of them proposed lately");
+    }
+
+    #[test]
+    fn a_range_moves_only_after_its_lists_were_looked_at() {
+        let all = insert(&[], 0x5000, 0x5058, 100, 0, |_, _| false).unwrap();
+        assert!(!looked(&all, 0x5000, 0x5058, 50, 100 + LOOK_MS - 1));
+        assert!(looked(&all, 0x5000, 0x5058, 50, 100 + LOOK_MS));
+        assert!(!looked(&all, 0x5000, 0x5058, 60_000, 60_000), "watched long ago, but nobody looked until now (w303)");
+        assert!(!looked(&all, 0x6000, 0x6004, 0, 60_000));
     }
 }

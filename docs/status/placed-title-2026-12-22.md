@@ -99,3 +99,7 @@ our reads then cost under 3 s of a 120 s run, on worker threads); and `lock add`
 Stay on today's memfd import (plus tiles) without `memoryMapPlaced`, without a ReBAR heap far larger than the arena,
 on unified memory (the Deck: the host pages are already the one copy), on cards under about 12 GB (the 6 GB budget
 is already at 158 %), or when the allocation or the placed map fails.
+
+## Result of G24 (2026-12-25): no
+
+CPU reads of placed video memory run at 55 to 79 MB/s and a locked add takes 25 us; `counter-luck-2026-12-25.md` has the figures.
