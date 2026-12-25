@@ -64,3 +64,8 @@
 3. A/B `VICTORY_FAST_TABLE_FILL=1` vs `=0` (and separately gate `table_fill::note` behind `free_hooks` in `victory-gpu` to measure the real free-title floor).
 4. A/B `VICTORY_WAIT_SPIN=200` vs `=0` on `free crit` `wake` (0.4 ms/fr) and `ReleaseSemaphore`/`SetEvent`/`WaitForSingleObject` cost.
 5. Check `mmap_lock` stall share (`1.13 ms/fr` in `w257-free`) separately from title code.
+
+## w292 (2026-12-25): the fast table fill runs, its speed is not known
+
+`VICTORY_FAST_TABLE_FILL=1 VICTORY_WAIT_SPIN=200` ran 120 s to the end: no Xid, right pictures at 90 and 95 s. Slots a call: 4.73 + 1.01 + 1.69 in
+the three loops, 4.4 % dirty, 9.9 % null. **No speed can be read from it:** VRChat had started beside it (+28 % ms/frame against w290 at the same scene).
