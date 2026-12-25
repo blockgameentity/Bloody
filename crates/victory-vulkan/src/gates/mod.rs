@@ -49,6 +49,7 @@ mod g24_plan;
 mod g24_probes;
 mod g25_barrier_prices;
 mod g25_host_commands;
+mod g26_stencil_copy;
 mod g8_clamp;
 mod g9_cache_probe;
 mod g10_direct;
@@ -272,6 +273,11 @@ impl Gate {
         }
         if want(vk::KHR_SHADER_UNTYPED_POINTERS_NAME) {
             link(&mut tail, &mut euntyped);
+        }
+        // G26: colour to stencil image copies. A listed extension offers its one feature.
+        let mut maintenance8 = vk::PhysicalDeviceMaintenance8FeaturesKHR::default().maintenance8(true);
+        if want(vk::KHR_MAINTENANCE8_NAME) {
+            link(&mut tail, &mut maintenance8);
         }
         let priorities = [1.0_f32];
         let queues = [vk::DeviceQueueCreateInfo::default()

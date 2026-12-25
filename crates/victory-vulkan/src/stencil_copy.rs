@@ -5,11 +5,13 @@
 //! aspect of the depth-stencil image the tiled-lighting draws test against.
 //!
 //! `vkCmdCopyImage` cannot copy a colour image into a stencil aspect (before
-//! `VK_KHR_maintenance8`), so it goes through a buffer: colour to buffer,
+//! `VK_KHR_maintenance8`), so without that extension it goes through a buffer: colour to buffer,
 //! buffer to the stencil aspect (stencil buffer data is tightly packed
 //! `S8_UINT`). Core Vulkan 1.0 copies, so every adapter (Pascal, RADV on the
 //! Deck) takes the same path; the buffer is one device-local heap per byte
-//! size, kept for the process (a 2560x1440 target needs 3.5 MiB).
+//! size, kept for the process (a 2560x1440 target needs 3.5 MiB). With it, one image copy: 268 us
+//! against 338 for that target on an RTX 4090, 127 against 268 into `D32_SFLOAT_S8_UINT` (gate G26).
+//! `VICTORY_STENCIL_COPY_DIRECT=0` = always through the buffer.
 
 use std::collections::HashMap;
 
@@ -30,6 +32,12 @@ struct Kept(Heap);
 // SAFETY: only the heap's `vk::Buffer` is read, under `STAGING`'s lock; its mapping
 // pointer (if the device-local class is host-visible) is never dereferenced here.
 unsafe impl Send for Kept {}
+
+/// `VICTORY_STENCIL_COPY_DIRECT` (on unless `0`).
+fn direct_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STENCIL_COPY_DIRECT").is_none_or(|v| v != "0"))
+}
 
 fn staging(commands: &CommandBuffer<'_>, bytes: u64) -> Option<vk::Buffer> {
     let device = commands.backend_device();
@@ -76,7 +84,11 @@ pub fn record(commands: &CommandBuffer<'_>, src: vk::Image, dst: vk::Image, dst_
         return;
     }
     let bytes = u64::from(extent.0) * u64::from(extent.1);
-    let Some(buffer) = staging(commands, bytes) else { return };
+    let direct = direct_enabled() && commands.backend_device().extensions.extras.maintenance8;
+    let buffer = if direct { vk::Buffer::null() } else {
+        let Some(buffer) = staging(commands, bytes) else { return };
+        buffer
+    };
     let (src_was, src_writer) = crate::target_layout::state_of(src);
     let (src_from, src_stage, src_access) = src_barrier_scope(src_was, src_writer);
     let (dst_was, dst_writer) = crate::target_layout::state_of(dst);
@@ -134,6 +146,21 @@ pub fn record(commands: &CommandBuffer<'_>, src: vk::Image, dst: vk::Image, dst_
         .src_access_mask(A::TRANSFER_WRITE)
         .dst_stage_mask(S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS | S::FRAGMENT_SHADER | S::COMPUTE_SHADER)
         .dst_access_mask(A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE | A::SHADER_SAMPLED_READ)];
+    if direct {
+        let straight = [vk::ImageCopy::default()
+            .src_subresource(layers(vk::ImageAspectFlags::COLOR))
+            .dst_subresource(layers(vk::ImageAspectFlags::STENCIL))
+            .extent(vk::Extent3D { width: extent.0, height: extent.1, depth: 1 })];
+        // SAFETY: recording is open and no pass is; both images are live and in GENERAL, and `maintenance8`
+        // (enabled) lets an `R8_UINT` colour aspect be copied into an `S8_UINT` stencil aspect.
+        unsafe {
+            device.cmd_pipeline_barrier2(commands.raw(), &vk::DependencyInfo::default().image_memory_barriers(&before));
+            device.cmd_copy_image(commands.raw(), src, L::GENERAL, dst, L::GENERAL, &straight);
+            device.cmd_pipeline_barrier2(commands.raw(), &vk::DependencyInfo::default().image_memory_barriers(&after));
+        }
+        crate::target_layout::set_writer(dst, L::GENERAL, crate::target_layout::TargetWriter::TRANSFER);
+        return;
+    }
     // SAFETY: recording is open and no pass is; both images and the buffer
     // are live (the twin and target belong to the caller's target, the buffer
     // to `STAGING`), the buffer holds `bytes` (`R8_UINT` and `S8_UINT` are one

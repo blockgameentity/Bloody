@@ -70,6 +70,8 @@ pub struct Extras {
     pub shader_resource_min_lod: bool,
     /// Storage widths used for byte and halfword typed UAV writes.
     pub narrow_stores: bool,
+    /// `VK_KHR_maintenance8`: image copies between a colour and a stencil aspect (`crate::stencil_copy`).
+    pub maintenance8: bool,
 }
 
 impl Extras {
@@ -95,7 +97,7 @@ impl Extras {
             "memory_budget={} memory_priority={} pageable_device_local_memory={} device_fault={}{} \
              address_binding_report={} swapchain_maintenance1={} robust_image_access2={} present_id2={} \
              present_wait2={} fifo_latest_ready={} buffer_marker={} maximal_reconvergence={} quad_control={} \
-             compute_derivatives={}/{}",
+             compute_derivatives={}/{} maintenance8={}",
             f(self.memory_budget),
             f(self.memory_priority),
             f(self.pageable_device_local_memory),
@@ -116,6 +118,7 @@ impl Extras {
             f(self.quad_control),
             f(self.compute_derivative_linear),
             f(self.compute_derivative_quads),
+            f(self.maintenance8),
         )
     }
 }
@@ -222,6 +225,7 @@ pub(super) fn query(
     let mut reconv = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
     let mut quad = vk::PhysicalDeviceShaderQuadControlFeaturesKHR::default();
     let mut deriv = vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR::default();
+    let mut m8 = vk::PhysicalDeviceMaintenance8FeaturesKHR::default();
     let mut tail: *mut c_void = std::ptr::null_mut();
     macro_rules! link {
         ($on:expr, $node:ident) => {
@@ -269,6 +273,7 @@ pub(super) fn query(
     link!(has(vk::KHR_SHADER_MAXIMAL_RECONVERGENCE_NAME), reconv);
     link!(has(vk::KHR_SHADER_QUAD_CONTROL_NAME) && has(vk::KHR_SHADER_MAXIMAL_RECONVERGENCE_NAME), quad);
     link!(has(vk::KHR_COMPUTE_SHADER_DERIVATIVES_NAME), deriv);
+    link!(has(vk::KHR_MAINTENANCE8_NAME), m8);
     let mut query = vk::PhysicalDeviceFeatures2::default();
     query.p_next = tail;
     // SAFETY: a physical device the caller's instance listed; the chain is
@@ -301,6 +306,7 @@ pub(super) fn query(
         quad_control: on(quad.shader_quad_control) && on(reconv.shader_maximal_reconvergence),
         compute_derivative_linear: on(deriv.compute_derivative_group_linear),
         compute_derivative_quads: on(deriv.compute_derivative_group_quads),
+        maintenance8: on(m8.maintenance8),
     }
 }
 
@@ -349,6 +355,7 @@ impl Extras {
             self.compute_derivative_linear || self.compute_derivative_quads,
             vk::KHR_COMPUTE_SHADER_DERIVATIVES_NAME,
         );
+        add(self.maintenance8, vk::KHR_MAINTENANCE8_NAME);
         names
     }
 }
@@ -371,6 +378,7 @@ pub(super) struct Chain {
     reconv: vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR<'static>,
     quad: vk::PhysicalDeviceShaderQuadControlFeaturesKHR<'static>,
     deriv: vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR<'static>,
+    m8: vk::PhysicalDeviceMaintenance8FeaturesKHR<'static>,
 }
 
 impl Chain {
@@ -414,6 +422,8 @@ impl Chain {
         link!(o.maximal_reconvergence || o.quad_control, reconv);
         link!(o.quad_control, quad);
         link!(o.compute_derivative_linear || o.compute_derivative_quads, deriv);
+        self.m8.maintenance8 = vk::Bool32::from(o.maintenance8);
+        link!(o.maintenance8, m8);
         tail
     }
 }
