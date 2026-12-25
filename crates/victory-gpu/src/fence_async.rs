@@ -260,8 +260,11 @@ pub(crate) fn write_after(point: [u64; 2], writes: Vec<Write>) {
 }
 
 /// Label values the lane was given a write of and the title is not told yet, by address: the GPU's
-/// side of a label, for in-list waits (`crate::list::ValueWait`).
-static IN_FLIGHT: Mutex<std::collections::BTreeMap<u64, u64>> = Mutex::new(std::collections::BTreeMap::new());
+/// side of a label, for in-list waits (`crate::list::ValueWait`). Stored as a per-address FIFO of
+/// `(value, wide)` so repeated values do not drop a newer pending write and a 32-bit write keeps
+/// memory's high half for a 64-bit reader.
+type InFlightQueue = std::collections::VecDeque<(u64, bool)>;
+static IN_FLIGHT: Mutex<std::collections::BTreeMap<u64, InFlightQueue>> = Mutex::new(std::collections::BTreeMap::new());
 static IN_FLIGHT_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub(crate) fn note_in_flight(writes: &[Write]) {
@@ -269,21 +272,44 @@ pub(crate) fn note_in_flight(writes: &[Write]) {
         return;
     }
     let mut m = IN_FLIGHT.lock();
-    for &(at, what, _) in writes {
+    for &(at, what, bytes) in writes {
         if let Written::Value(v) = what {
-            m.insert(at, v);
+            let wide = bytes == 8;
+            let val = if wide { v } else { v & 0xFFFF_FFFF };
+            m.entry(at).or_default().push_back((val, wide));
         }
     }
     IN_FLIGHT_LEN.store(m.len(), std::sync::atomic::Ordering::Release);
 }
 
 /// The newest value on its way to `at`, if one is.
+#[cfg(test)]
 #[inline]
 pub(crate) fn in_flight(at: u64) -> Option<u64> {
+    in_flight_for(at, true)
+}
+
+/// The newest value on its way to `at` as seen by a reader of width `ask_wide` (8 bytes if true,
+/// 4 bytes if false). A 32-bit in-flight write preserves memory's high 32 bits for a 64-bit read.
+#[inline]
+pub(crate) fn in_flight_for(at: u64, ask_wide: bool) -> Option<u64> {
     if IN_FLIGHT_LEN.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return None;
     }
-    IN_FLIGHT.lock().get(&at).copied()
+    let (v, written_wide) = IN_FLIGHT.lock().get(&at)?.back().copied()?;
+    if !ask_wide {
+        Some(v & 0xFFFF_FFFF)
+    } else if written_wide {
+        Some(v)
+    } else {
+        let mut hi = [0u8; 4];
+        let upper = if crate::host_read::read_value(at.wrapping_add(4), &mut hi) {
+            u64::from(u32::from_le_bytes(hi)) << 32
+        } else {
+            0
+        };
+        Some(upper | (v & 0xFFFF_FFFF))
+    }
 }
 
 fn write_now(writes: Vec<Write>) {
@@ -291,14 +317,20 @@ fn write_now(writes: Vec<Write>) {
     for (at, what, bytes) in writes {
         what.write(at as *mut u8, bytes);
         if let Written::Value(v) = what {
-            landed_vals.push((at, v));
+            let val = if bytes == 8 { v } else { v & 0xFFFF_FFFF };
+            landed_vals.push((at, val));
         }
     }
     if !landed_vals.is_empty() && IN_FLIGHT_LEN.load(std::sync::atomic::Ordering::Acquire) != 0 {
         let mut m = IN_FLIGHT.lock();
         for (at, v) in landed_vals {
-            if m.get(&at) == Some(&v) {
-                m.remove(&at);
+            if let Some(q) = m.get_mut(&at)
+                && q.front().is_some_and(|&(fv, _)| fv == v)
+            {
+                q.pop_front();
+                if q.is_empty() {
+                    m.remove(&at);
+                }
             }
         }
         IN_FLIGHT_LEN.store(m.len(), std::sync::atomic::Ordering::Release);
@@ -337,7 +369,7 @@ mod tests {
 
     #[test]
     fn a_label_on_its_way_is_seen_until_its_value_lands() {
-        let mut word = [0u32; 1];
+        let mut word = [0u32; 2];
         let at = word.as_mut_ptr() as u64;
         note_in_flight(&[(at, Written::Value(7), 4)]);
         note_in_flight(&[(at, Written::Value(8), 4)]);
@@ -346,6 +378,30 @@ mod tests {
         assert_eq!((word[0], in_flight(at)), (7, Some(8)));
         write_now(vec![(at, Written::Value(8), 4)]);
         assert_eq!((word[0], in_flight(at)), (8, None));
+    }
+
+    #[test]
+    fn duplicate_in_flight_writes_stay_visible_until_the_last_lands() {
+        let mut word = [0u32; 2];
+        let at = word.as_mut_ptr() as u64;
+        note_in_flight(&[(at, Written::Value(5), 4)]);
+        note_in_flight(&[(at, Written::Value(5), 4)]);
+        write_now(vec![(at, Written::Value(5), 4)]);
+        assert_eq!(in_flight_for(at, false), Some(5), "second pending write of 5 must remain visible");
+        write_now(vec![(at, Written::Value(5), 4)]);
+        assert_eq!(in_flight_for(at, false), None);
+    }
+
+    #[test]
+    fn a_32_bit_in_flight_write_keeps_memory_high_half_for_a_64_bit_reader() {
+        let mut words = [0x1111_2222u32, 0xAAAA_BBBBu32];
+        let at = words.as_mut_ptr() as u64;
+        note_in_flight(&[(at, Written::Value(0x0000_0042), 4)]);
+        assert_eq!(in_flight_for(at, false), Some(0x0000_0042));
+        assert_eq!(in_flight_for(at, true), Some(0xAAAA_BBBB_0000_0042));
+        write_now(vec![(at, Written::Value(0x0000_0042), 4)]);
+        assert_eq!(in_flight_for(at, true), None);
+        assert_eq!(words, [0x0000_0042, 0xAAAA_BBBB]);
     }
 
     #[test]

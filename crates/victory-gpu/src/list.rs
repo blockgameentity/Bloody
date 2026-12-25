@@ -1826,7 +1826,7 @@ impl ValueWait {
     /// issued a write of, though the title is not told it yet (`crate::fence_async::in_flight`),
     /// else what the memory holds.
     pub(crate) fn current(&self) -> Option<u64> {
-        if let Some(v) = crate::fence_async::in_flight(self.address) {
+        if let Some(v) = crate::fence_async::in_flight_for(self.address, self.wide) {
             return Some(v);
         }
         let bytes = if self.wide { 8 } else { 4 };
@@ -1966,8 +1966,8 @@ pub(crate) fn label_value(fence: usize) -> Option<u64> {
         return None;
     }
     let wide = f >> 62 & 1 == 0;
-    if let Some(v) = crate::fence_async::in_flight(f & !(3 << 62)) {
-        return Some(if wide { v } else { v & 0xFFFF_FFFF });
+    if let Some(v) = crate::fence_async::in_flight_for(f & !(3 << 62), wide) {
+        return Some(v);
     }
     let mut raw = [0u8; 8];
     let bytes = if wide { 8 } else { 4 };
