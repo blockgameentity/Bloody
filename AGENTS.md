@@ -675,7 +675,8 @@ Use `scripts/load <name> [VAR=value ...] [-- soak flags]` for a normal game load
 replaces per-session scratch scripts that were lost on reboot). It holds the switches every w2xx run used, so runs stay
 comparable; waits until the machine is quiet (>= 14 GiB, load < 14, no compiler); prints the score lines, and `SPEED VOID` when other programs took over 20 % of the P cores during the run or over 1 GiB of the game was in swap (compare no fps of such a run). `--warm` first warms
 with the load's own environment, overrides included, which a hand-started `scripts/warmd` got wrong on 2026-12-16. `--dry` prints
-the commands. Examples: `scripts/load --warm w240-merged`; `scripts/load w241-rt VICTORY_RAYTRACING=on -- --dump-at 60,90`.
+the commands. It also samples `nvidia-smi dmon` once a second (`<out>/gpu-dmon.txt`) and prints `gpu power ... W, MHz, memory controller %, PCIe`
+(`scripts/gpu-power`, 2026-12-25): 192 W of 450 at 87 % busy = the GPU waits on drains; a change that lets work overlap raises it. Examples: `scripts/load --warm w240-merged`; `scripts/load w241-rt VICTORY_RAYTRACING=on -- --dump-at 60,90`.
 **True GPU frame time:** the default `VICTORY_GPU_TIMESTAMPS=1` puts an `ALL_COMMANDS` drain at every pipeline bind, so nothing
 overlaps and its GPU ms/frame is an upper bound. `scripts/load <name> VICTORY_GPU_TIMESTAMPS=submit` marks only list ends: the real
 GPU ms/frame and fps, no per-pipeline table. Use `submit` for fps claims and `1` to find what is expensive.
