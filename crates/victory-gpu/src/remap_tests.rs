@@ -179,3 +179,53 @@ fn shutdown_frees_everything() {
     assert_eq!(frees.load(Relaxed), 3);
     assert_eq!(deferred(), (0, 24, 0));
 }
+
+/// (e) A live `SubmitGuard` on compute blocks `PendingUnlist -> Unlisted`
+/// until `finish_issued` records the compute timeline value, and free waits
+/// for that value.
+#[test]
+fn pending_unlist_waits_for_concurrent_guard_submit_and_its_timeline() {
+    let _serial = crate::test_serial::lock();
+    reset_for_test();
+    let (log, frees) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
+    retire_unlisted(import(&log, &frees), 64);
+
+    let guard = begin_guard_submit(true);
+    let gone = take_due(u64::MAX, u64::MAX, true);
+    assert!(gone.is_empty());
+    assert!(log.lock().is_empty(), "must not unlist while compute is between flush and issue");
+    assert!(matches!(RETIRED.lock()[0].thing, Deferred::PendingUnlist(_)));
+
+    guard.finish_issued(42);
+    let gone = take_due(u64::MAX, u64::MAX, true);
+    assert!(gone.is_empty());
+    assert_eq!(*log.lock(), ["unlist"]);
+    assert_eq!(RETIRED.lock()[0].due_compute, 42);
+
+    release_when(u64::MAX, 41, true);
+    assert_eq!(frees.load(Relaxed), 0, "must wait for compute submission 42");
+    release_when(u64::MAX, 42, true);
+    assert_eq!(frees.load(Relaxed), 1);
+    assert_eq!(*log.lock(), ["unlist", "free"]);
+}
+
+/// (f) Dropping a `SubmitGuard` on submit failure clears the pre-issue count
+/// so retirement does not stall.
+#[test]
+fn dropped_guard_submit_does_not_stall_retirement() {
+    let _serial = crate::test_serial::lock();
+    reset_for_test();
+    let (log, frees) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
+    retire_unlisted(import(&log, &frees), 32);
+
+    let guard = begin_guard_submit(true);
+    assert!(take_due(u64::MAX, u64::MAX, true).is_empty());
+    assert!(log.lock().is_empty());
+    drop(guard);
+
+    release_when(u64::MAX, u64::MAX, true);
+    assert_eq!(*log.lock(), ["unlist"]);
+    release_when(u64::MAX, u64::MAX, true);
+    assert_eq!(*log.lock(), ["unlist", "free"]);
+}
+
