@@ -352,12 +352,7 @@ pub(crate) fn enhanced_memory_barrier_with(barriers: &[[u32; 4]], drop_cross_r2r
     if src_stage == S::ALL_COMMANDS && dst_stage == S::ALL_COMMANDS {
         // The widest ask stays the widest barrier: the title named no stage, and nothing is gained by
         // trusting its access words here.
-        return Some(Barrier::Memory { src_access: ALL_WRITES, dst_access: ALL_READS | ALL_WRITES });|= A::INDIRECT_COMMAND_READ;
-        }
-        return Some(Barrier::Memory {
-            src_access,
-            dst_access,
-        });
+        return Some(Barrier::Memory { src_access: ALL_WRITES, dst_access: ALL_READS | ALL_WRITES });
     }
     // Always guard `DRAW_INDIRECT` (`vkCmdDispatchIndirect` /
     // `vkCmdDrawMeshTasksIndirectEXT`) when compute or graphics shader stages
