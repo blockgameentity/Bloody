@@ -150,6 +150,8 @@ const KEYED: &[&str] = &[
     "VICTORY_LANE_BATCH",
     // `1`: prove 32-lane shuffle-tree reductions uniform for `lane_batch` (`emitter/lane_uniform.rs`).
     "VICTORY_LANE_UNIFORM",
+    // `1`: nested-guard sibling CSE for `OpImageQuery*` and derived ops (`emitter/image_query_nested.rs`).
+    "VICTORY_IMAGE_QUERY_NESTED",
     // `1`: bit-pack constant-only structured-CFG Function int flag variables into uint32 words (`emitter/flag_pack.rs`).
     "VICTORY_FLAG_PACK",
     // `0`: the parameter block is not declared `NonWritable` (`module.rs`).

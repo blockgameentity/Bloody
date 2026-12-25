@@ -61,30 +61,30 @@ struct Offer {
     phi_id: Option<u32>,
 }
 
-struct Block {
-    first: usize,
-    end: usize,
-    succ: Vec<usize>,
-    preds: Vec<usize>,
-    sel_merge: Option<usize>,
-    loop_merge: Option<usize>,
+pub(super) struct Block {
+    pub(super) first: usize,
+    pub(super) end: usize,
+    pub(super) succ: Vec<usize>,
+    pub(super) preds: Vec<usize>,
+    pub(super) sel_merge: Option<usize>,
+    pub(super) loop_merge: Option<usize>,
 }
 
 /// Guard metadata for a single-predecessor arm of a 2-way `OpSelectionMerge` diamond.
 #[derive(Clone, Copy)]
-struct Guard {
-    pred: usize,
-    merge: usize,
-    false_arm: usize,
-    cond_id: u32,
-    side: bool,
+pub(super) struct Guard {
+    pub(super) pred: usize,
+    pub(super) merge: usize,
+    pub(super) false_arm: usize,
+    pub(super) cond_id: u32,
+    pub(super) side: bool,
 }
 
 /// Materialized `OpPhi` to insert right after a merge block's existing `OpPhi`s.
-struct PendingPhi {
-    ty: u32,
-    id: u32,
-    pairs: Vec<(u32, u32)>, // (value_id, pred_block_label_id)
+pub(super) struct PendingPhi {
+    pub(super) ty: u32,
+    pub(super) id: u32,
+    pub(super) pairs: Vec<(u32, u32)>, // (value_id, pred_block_label_id)
 }
 
 /// Rewrites `spirv`'s entry function to CSE repeated `OpImageQuery*` and derived ops.
@@ -405,6 +405,19 @@ fn cse(spirv: &[u8]) -> Option<Vec<u8>> {
     // Sibling-guard offers keyed by (cond_vn, side, Key).
     let mut pending_offers: Vec<Vec<(Key, Offer)>> = vec![Vec::new(); n];
     let mut active_offers: HashMap<(u32, bool, Key), Vec<Offer>> = HashMap::new();
+    // Nested sibling-guard offers (VICTORY_IMAGE_QUERY_NESTED=1) keyed by (path_key, Key).
+    struct NestedOffer {
+        key_vn: u32,
+        ty: u32,
+        res_id: u32,
+        q_block: usize,
+        chain: Vec<super::image_query_nested::GuardLink>,
+        phi_id: Option<u32>,
+    }
+    let mut pending_nested: Vec<Vec<(super::image_query_nested::NestedKey<Key>, NestedOffer)>> =
+        (0..n).map(|_| Vec::new()).collect();
+    let mut active_nested: HashMap<super::image_query_nested::NestedKey<Key>, Vec<NestedOffer>> =
+        HashMap::new();
     let mut inserted_phis: Vec<Vec<PendingPhi>> = (0..n).map(|_| Vec::new()).collect();
     let mut new_nulls: HashMap<u32, u32> = HashMap::new();
     let mut replaced: HashMap<usize, u32> = HashMap::new(); // body idx -> use_id
@@ -426,6 +439,7 @@ fn cse(spirv: &[u8]) -> Option<Vec<u8>> {
     struct Undo {
         dom_keys: Vec<Key>,
         offer_keys: Vec<(u32, bool, Key)>,
+        nested_keys: Vec<super::image_query_nested::NestedKey<Key>>,
         saved_vars: HashMap<u32, (u32, u32)>,
         vn_added: Vec<u32>,
     }
@@ -448,6 +462,14 @@ fn cse(spirv: &[u8]) -> Option<Vec<u8>> {
                         }
                     }
                 }
+                for nk in u.nested_keys {
+                    if let Some(vec) = active_nested.get_mut(&nk) {
+                        vec.pop();
+                        if vec.is_empty() {
+                            active_nested.remove(&nk);
+                        }
+                    }
+                }
                 for id in u.vn_added {
                     vn.remove(&id);
                     use_of.remove(&id);
@@ -458,6 +480,7 @@ fn cse(spirv: &[u8]) -> Option<Vec<u8>> {
                 let saved_vars = var_val.clone();
                 let mut dom_keys = Vec::new();
                 let mut offer_keys = Vec::new();
+                let mut nested_keys = Vec::new();
                 let mut vn_added = Vec::new();
 
                 // Restore/merge `var_val` at entry of `v`.
@@ -492,10 +515,24 @@ fn cse(spirv: &[u8]) -> Option<Vec<u8>> {
                     active_offers.entry(ok.clone()).or_default().push(offer);
                     offer_keys.push(ok);
                 }
+                let incoming_nested = std::mem::take(&mut pending_nested[v]);
+                for (nk, offer) in incoming_nested {
+                    active_nested.entry(nk.clone()).or_default().push(offer);
+                    nested_keys.push(nk);
+                }
 
                 let map_vn = |vn: &HashMap<u32, u32>, id: u32| vn.get(&id).copied().unwrap_or(id);
                 let g = guard_of[v];
                 let g_cond_vn = g.map(|g| map_vn(&vn, g.cond_id));
+                let chain = super::image_query_nested::guard_chain(
+                    v,
+                    &guard_of,
+                    &blocks,
+                    &idom,
+                    &is_dom,
+                    &|id| map_vn(&vn, id),
+                );
+                let full_pk = (chain.len() >= 2).then(|| super::image_query_nested::path_key(&chain));
 
                 for k in blocks[v].first..blocks[v].end {
                     let i = &body[k];
@@ -637,6 +674,58 @@ fn cse(spirv: &[u8]) -> Option<Vec<u8>> {
                         }
                     }
 
+                    // 2b. Nested sibling-guard match (VICTORY_IMAGE_QUERY_NESTED=1).
+                    // Check suffixes from innermost to outermost to minimize phi-chain depth.
+                    if query_derived
+                        && let Some(ref pk) = full_pk
+                    {
+                        let mut matched = None;
+                        for s in (0..=pk.len() - 2).rev() {
+                            let nk = (pk[s..].to_vec(), key.clone());
+                            if let Some(offer_list) = active_nested.get_mut(&nk)
+                                && let Some(offer) = offer_list.last_mut()
+                            {
+                                let phi_id = if let Some(existing) = offer.phi_id {
+                                    Some(existing)
+                                } else {
+                                    let null_id = get_null(offer.ty, &mut next_id, &mut new_nulls);
+                                    super::image_query_nested::materialize_chain(
+                                        &offer.chain,
+                                        offer.ty,
+                                        offer.res_id,
+                                        offer.q_block,
+                                        &blocks,
+                                        &labels,
+                                        &is_dom,
+                                        null_id,
+                                        &mut next_id,
+                                    )
+                                    .map(|(outer_pid, staged)| {
+                                        super::image_query_nested::commit_phis(
+                                            &mut inserted_phis,
+                                            staged,
+                                        );
+                                        offer.phi_id = Some(outer_pid);
+                                        outer_pid
+                                    })
+                                };
+                                if let Some(pid) = phi_id {
+                                    matched = Some((offer.key_vn, pid));
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some((kvn, pid)) = matched {
+                            vn.insert(res, kvn);
+                            use_of.insert(res, pid);
+                            vn_added.push(res);
+                            from_query.insert(res);
+                            from_query.insert(kvn);
+                            replaced.insert(k, pid);
+                            continue;
+                        }
+                    }
+
                     // 3. First occurrence in dominating scope: assign semantic key_vn (reusing across
                     // sibling arms for pure non-query ops) and record in dom_table with dominating use_id.
                     let kvn = if !is_query && !query_derived {
@@ -662,7 +751,7 @@ fn cse(spirv: &[u8]) -> Option<Vec<u8>> {
                         && blocks[guard.merge].loop_merge.is_none()
                     {
                         pending_offers[guard.merge].push((
-                            key,
+                            key.clone(),
                             Offer {
                                 key_vn: res,
                                 ty,
@@ -676,12 +765,31 @@ fn cse(spirv: &[u8]) -> Option<Vec<u8>> {
                             },
                         ));
                     }
+                    if query_derived
+                        && let Some(ref pk) = full_pk
+                    {
+                        for s in 0..=pk.len() - 2 {
+                            let outer_merge = chain[s].guard.merge;
+                            pending_nested[outer_merge].push((
+                                (pk[s..].to_vec(), key.clone()),
+                                NestedOffer {
+                                    key_vn: res,
+                                    ty,
+                                    res_id: res,
+                                    q_block: v,
+                                    chain: chain[s..].to_vec(),
+                                    phi_id: None,
+                                },
+                            ));
+                        }
+                    }
                 }
 
                 var_val_at_exit[v] = var_val.clone();
                 work.push(Step::Leave(Undo {
                     dom_keys,
                     offer_keys,
+                    nested_keys,
                     saved_vars,
                     vn_added,
                 }));
