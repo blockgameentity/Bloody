@@ -69,7 +69,10 @@ pub const CCTX_SPEC: Spec = Spec {
     l3_default_rva: 0x75e7598,
 };
 
-type DirtyCb = extern "win64" fn(u64, u64, u64) -> u64;
+/// `(context, slot, object, bytes)`: `bytes` is the slot's dirty word (`r9`, loaded at
+/// `+0x4d9f020`), how much of the constant buffer the refresh copies. Left out, the callee
+/// copied whatever `r9` held (w291, a write to a wild address at `+0x4d9f442`).
+type DirtyCb = extern "win64" fn(u64, u64, u64, u64) -> u64;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static NOTE_FN: AtomicUsize = AtomicUsize::new(0);
@@ -276,9 +279,10 @@ pub unsafe fn fill_scalar(base: usize, spec: &Spec, block: u64, layout: u64, tab
         let cmd = unsafe { *cmds.add(i) };
         let slot = (cmd & 0x7ff) as usize;
         let mut obj = unsafe { *l1_obj.add(slot) };
-        if unsafe { *l1_dirty.add(slot) } != 0 {
+        let bytes = unsafe { *l1_dirty.add(slot) };
+        if bytes != 0 {
             unsafe { *l1_dirty.add(slot) = 0 };
-            obj = l1_cb(ctx, slot as u64, obj);
+            obj = l1_cb(ctx, slot as u64, obj, u64::from(bytes));
             unsafe { *l1_obj.add(slot) = obj };
         }
         let desc_ptr = if obj != 0 {
@@ -315,9 +319,10 @@ pub unsafe fn fill_scalar(base: usize, spec: &Spec, block: u64, layout: u64, tab
         let cmd = unsafe { *cmds.add(i) };
         let slot = (cmd & 0x7ff) as usize;
         let mut obj = unsafe { *l3_obj.add(slot) };
-        if unsafe { *l3_dirty.add(slot) } != 0 {
+        let bytes = unsafe { *l3_dirty.add(slot) };
+        if bytes != 0 {
             unsafe { *l3_dirty.add(slot) = 0 };
-            obj = l3_cb(ctx, slot as u64, obj);
+            obj = l3_cb(ctx, slot as u64, obj, u64::from(bytes));
             unsafe { *l3_obj.add(slot) = obj };
         }
         let desc_ptr = if obj != 0 {
@@ -384,10 +389,11 @@ pub unsafe fn fill_avx2(base: usize, spec: &Spec, block: u64, layout: u64, table
             let cmd = unsafe { *cmds.add(i) };
             let slot = (cmd & 0x7ff) as usize;
             let mut obj = unsafe { *obj_arr.add(slot) };
-            if unsafe { *dirty_arr.add(slot) } != 0 {
+            let bytes = unsafe { *dirty_arr.add(slot) };
+            if bytes != 0 {
                 dirty_hits += 1;
                 unsafe { *dirty_arr.add(slot) = 0 };
-                obj = cb(ctx, slot as u64, obj);
+                obj = cb(ctx, slot as u64, obj, u64::from(bytes));
                 unsafe { *obj_arr.add(slot) = obj };
             }
             let desc_ptr = if obj != 0 {
@@ -467,10 +473,11 @@ pub unsafe fn fill_avx2(base: usize, spec: &Spec, block: u64, layout: u64, table
             let cmd = unsafe { *cmds.add(i) };
             let slot = (cmd & 0x7ff) as usize;
             let mut obj = unsafe { *obj_arr.add(slot) };
-            if unsafe { *dirty_arr.add(slot) } != 0 {
+            let bytes = unsafe { *dirty_arr.add(slot) };
+            if bytes != 0 {
                 dirty_hits += 1;
                 unsafe { *dirty_arr.add(slot) = 0 };
-                obj = cb(ctx, slot as u64, obj);
+                obj = cb(ctx, slot as u64, obj, u64::from(bytes));
                 unsafe { *obj_arr.add(slot) = obj };
             }
             let desc_ptr = if obj != 0 {

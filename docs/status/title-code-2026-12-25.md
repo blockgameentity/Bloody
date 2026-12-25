@@ -38,6 +38,10 @@
   - CPU microbenchmarks (not live): 1 thread random 64-256 MiB heap `prefetcht0` pipelining was **1.42x-2.50x** faster (1.0 -> 1.7 ns warm 1 MiB; 22.9 -> 14.0 ns on 1 GiB cold 4 KiB pages, 1.64x). **Across 5 P-core threads** (`0,2,4,6,8`, 512 MiB scattered cold dest): orig 15.8-20.7 ns vs pipe 15.4-20.5 ns (**0.87x-1.03x**, DRAM-saturated).
   - Kept OFF because live `0x4d9efd0` takes far longer per descriptor than DRAM latency alone, so a live A/B must first read `VICTORY_TABLE_FILL_STATS=1` (`l1/l2/l3_avg`, `dirty_pct`, `null_def_pct`).
   - `table_fill_fast_tests.rs` proves exact equality (32 KiB dest, block state, dirty clears, callback sequence) over 300 randomized layouts per spec (`gfx` and `cctx`) including deliberate slot aliasing and null defaults.
+  - **First live run crashed the title (w291, 36 s in, before the world): fixed.** The refresh functions take a fourth argument, `r9` = the
+    slot's dirty word = the bytes to copy; the replacement called them with three, so the copy size was a leftover register (`r9=0x77f29b90`,
+    write fault at `+0x4d9f442`). The tests used the same wrong signature on both sides. `both_match_the_titles_own_code` now runs the title's
+    machine code as the reference (`VICTORY_TITLE_EXE=<game_scarlett_master.exe>`; without it the test skips) and fails on that mistake.
 - **Ruled out (`0x4da9ec0` 18 KiB scan):** 97.1 ns scalar vs 68.3 ns AVX2 at 0% non-zero (1.42x), but **141.5 ns** at 5% non-zero (0.68x slower due to scalar re-scan). Only ~0.09 ms/fr est on crit path (0.03 ms/fr per thread) -> not patched.
 - **Optional pre-park wait spin (OFF by default: `VICTORY_WAIT_SPIN=<iters>`):**
   - Files: `crates/victory-hle/src/linux/{w32_synch.rs,w32_synch/multi.rs}`.

@@ -16,10 +16,10 @@ impl Rng {
 }
 
 static CB_RET_POOL: AtomicUsize = AtomicUsize::new(0);
-static CB_LOG: Mutex<Vec<(u8, u64, u64, u64)>> = Mutex::new(Vec::new());
+static CB_LOG: Mutex<Vec<(u8, u64, u64, u64, u64)>> = Mutex::new(Vec::new());
 
-extern "win64" fn fake_cb_l1(ctx: u64, slot: u64, old_obj: u64) -> u64 {
-    CB_LOG.lock().push((1, ctx, slot, old_obj));
+extern "win64" fn fake_cb_l1(ctx: u64, slot: u64, old_obj: u64, bytes: u64) -> u64 {
+    CB_LOG.lock().push((1, ctx, slot, old_obj, bytes));
     let pool = CB_RET_POOL.load(SeqCst) as *const u64;
     // Alternate returning NULL and returning a valid object from the pool.
     if slot & 3 == 0 {
@@ -29,14 +29,19 @@ extern "win64" fn fake_cb_l1(ctx: u64, slot: u64, old_obj: u64) -> u64 {
     }
 }
 
-extern "win64" fn fake_cb_l3(ctx: u64, slot: u64, old_obj: u64) -> u64 {
-    CB_LOG.lock().push((3, ctx, slot, old_obj));
+extern "win64" fn fake_cb_l3(ctx: u64, slot: u64, old_obj: u64, bytes: u64) -> u64 {
+    CB_LOG.lock().push((3, ctx, slot, old_obj, bytes));
     let pool = CB_RET_POOL.load(SeqCst) as *const u64;
     if slot & 5 == 0 {
         0
     } else {
         unsafe { *pool.add((slot as usize) & 63) }
     }
+}
+
+/// A dirty word: 0, or the size a refresh copies (any `u16`).
+fn dirty(rng: &mut Rng) -> u16 {
+    if rng.next() & 15 == 0 { (rng.next() as u16).max(1) } else { 0 }
 }
 
 struct Fixture {
@@ -109,7 +114,7 @@ impl Fixture {
             let p1 = if rng.next() & 7 == 0 { 0 } else { self.objs[(rng.next() as usize) & 63] };
             unsafe {
                 *((b - self.spec.l1_obj_sub) as *mut u64).add(slot) = p1;
-                *((b - self.spec.l1_dirty_sub) as *mut u16).add(slot) = u16::from(rng.next() & 15 == 0);
+                *((b - self.spec.l1_dirty_sub) as *mut u16).add(slot) = dirty(rng);
             }
         }
         for slot in 0..880usize {
@@ -120,16 +125,20 @@ impl Fixture {
             let p3 = if rng.next() & 7 == 0 { 0 } else { self.objs[(rng.next() as usize) & 63] };
             unsafe {
                 *((b - self.spec.l3_obj_sub) as *mut u64).add(slot) = p3;
-                *((b - self.spec.l3_dirty_sub) as *mut u16).add(slot) = u16::from(rng.next() & 15 == 0);
+                *((b - self.spec.l3_dirty_sub) as *mut u16).add(slot) = dirty(rng);
             }
         }
     }
 }
 
-fn check_spec(template: &Spec, seed: u64) {
+fn check_spec(template: &Spec, seed: u64, native: Option<&Native>) {
     assert!(cpu_supported(), "test host must support AVX2+BMI1");
     let mut rng = Rng(seed);
     let mut f_ref = Fixture::new(&mut rng, template);
+
+    if let Some(native) = native {
+        native.place(&f_ref);
+    }
 
     // Run 300 randomized layouts against the exact same fixture cloned per iteration.
     for round in 0..300usize {
@@ -175,7 +184,11 @@ fn check_spec(template: &Spec, seed: u64) {
 
         // Reference scalar run.
         CB_LOG.lock().clear();
-        unsafe { fill_scalar(0, &f_ref.spec, f_ref.block, layout.as_ptr() as u64, dst_ref.as_mut_ptr() as u64) };
+        let (at, table) = (layout.as_ptr() as u64, dst_ref.as_mut_ptr() as u64);
+        match native {
+            Some(native) => native.fill()(f_ref.block, at, table),
+            None => unsafe { fill_scalar(0, &f_ref.spec, f_ref.block, at, table) },
+        }
         let after_ref_block = f_ref.block_mem.clone();
         let ref_cb = CB_LOG.lock().clone();
 
@@ -194,10 +207,71 @@ fn check_spec(template: &Spec, seed: u64) {
 
 #[test]
 fn gfx_avx2_matches_scalar_on_randomized_layouts() {
-    check_spec(&GFX_SPEC, 0x1234_5678_9abc_def0);
+    check_spec(&GFX_SPEC, 0x1234_5678_9abc_def0, None);
 }
 
 #[test]
 fn cctx_avx2_matches_scalar_on_randomized_layouts() {
-    check_spec(&CCTX_SPEC, 0xfedc_ba98_7654_3210);
+    check_spec(&CCTX_SPEC, 0xfedc_ba98_7654_3210, None);
+}
+
+/// The title's own fill function in a sparse stand-in for its image: the machine code at its
+/// RVA, its two refresh functions replaced by a jump to the fakes, its default tables filled.
+struct Native {
+    base: usize,
+    spec: Spec,
+}
+
+/// Past the last default table.
+const IMAGE: usize = 0x760_0000;
+
+impl Native {
+    /// `None` without `VICTORY_TITLE_EXE` (the title is not part of this repository).
+    fn load(spec: &Spec) -> Option<Self> {
+        let exe = std::fs::read(std::env::var_os("VICTORY_TITLE_EXE")?).expect("VICTORY_TITLE_EXE is readable");
+        let image = victory_pe::ImageInfo::parse(&exe).expect("VICTORY_TITLE_EXE is a PE image");
+        let from = image.rva_to_file_offset(spec.rva as u32).expect("the fill lies in the file") as usize;
+        // SAFETY: a fresh private mapping, never unmapped.
+        let base = unsafe {
+            let prot = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+            let at = libc::mmap(std::ptr::null_mut(), IMAGE, prot, flags, -1, 0);
+            assert_ne!(at, libc::MAP_FAILED);
+            std::ptr::copy_nonoverlapping(exe.as_ptr().add(from), at.cast::<u8>().add(spec.rva), 0x240);
+            at as usize
+        };
+        Some(Self { base, spec: *spec })
+    }
+
+    fn place(&self, f: &Fixture) {
+        for (rva, to) in [(self.spec.l1_cb_rva, f.spec.l1_cb_rva), (self.spec.l3_cb_rva, f.spec.l3_cb_rva)] {
+            let mut jump = [0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            jump[6..].copy_from_slice(&(to as u64).to_le_bytes());
+            // SAFETY: inside the mapping `load` made.
+            unsafe { ((self.base + rva) as *mut [u8; 14]).write_unaligned(jump) };
+        }
+        // SAFETY: as above; the three tables do not overlap (5, 5 and 1 words).
+        unsafe {
+            ((self.base + self.spec.l1_default_rva) as *mut [u64; 5]).write_unaligned(*f.def_l1);
+            ((self.base + self.spec.l2_default_rva) as *mut [u64; 5]).write_unaligned(*f.def_l2);
+            ((self.base + self.spec.l3_default_rva) as *mut [u64; 1]).write_unaligned(*f.def_l3);
+        }
+    }
+
+    fn fill(&self) -> Note {
+        // SAFETY: the title's function, `(block, layout, table)` in the Win64 convention.
+        unsafe { std::mem::transmute::<usize, Note>(self.base + self.spec.rva) }
+    }
+}
+
+/// Against the title's machine code, not our reading of it.
+#[test]
+fn both_match_the_titles_own_code() {
+    for (spec, seed) in [(&GFX_SPEC, 0x0bad_cafe_1234_5678), (&CCTX_SPEC, 0x5ca1_ab1e_8765_4321)] {
+        let Some(native) = Native::load(spec) else {
+            eprintln!("skipped: VICTORY_TITLE_EXE is not set");
+            return;
+        };
+        check_spec(spec, seed, Some(&native));
+    }
 }
