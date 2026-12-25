@@ -255,22 +255,60 @@ const AFTER: Barrier = Barrier::MemoryScoped {
     ),
 };
 
+fn all_gpu_stages_for(ray_tracing: bool) -> vk::PipelineStageFlags2 {
+    use vk::PipelineStageFlags2 as S;
+    let mut s = S::ALL_GRAPHICS
+        | S::COMPUTE_SHADER
+        | S::DRAW_INDIRECT
+        | S::ALL_TRANSFER
+        | S::ACCELERATION_STRUCTURE_BUILD_KHR
+        | S::ACCELERATION_STRUCTURE_COPY_KHR;
+    if ray_tracing {
+        s |= S::RAY_TRACING_SHADER_KHR;
+    }
+    s
+}
+
 /// Earlier commands (their shaders read the cell and then the structure it
 /// names) are done before the cell changes.
-const BEFORE_PUBLISH: Barrier = Barrier::MemoryScoped {
-    src_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
-    dst_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
-    src_access: vk::AccessFlags2::MEMORY_WRITE,
-    dst_access: vk::AccessFlags2::TRANSFER_WRITE,
-};
+fn before_publish_for(ray_tracing: bool) -> Barrier {
+    Barrier::MemoryScoped {
+        src_stage: all_gpu_stages_for(ray_tracing),
+        dst_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
+        src_access: vk::AccessFlags2::MEMORY_WRITE,
+        dst_access: vk::AccessFlags2::TRANSFER_WRITE,
+    }
+}
 
 /// Later shaders read the new address.
-const AFTER_PUBLISH: Barrier = Barrier::MemoryScoped {
-    src_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
-    dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
-    src_access: vk::AccessFlags2::TRANSFER_WRITE,
-    dst_access: vk::AccessFlags2::MEMORY_READ,
-};
+fn after_publish_for(ray_tracing: bool) -> Barrier {
+    Barrier::MemoryScoped {
+        src_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
+        dst_stage: all_gpu_stages_for(ray_tracing),
+        src_access: vk::AccessFlags2::TRANSFER_WRITE,
+        dst_access: vk::AccessFlags2::MEMORY_READ,
+    }
+}
+
+fn before_publish(commands: &CommandBuffer<'_>) -> Barrier {
+    before_publish_for(
+        commands
+            .backend_device()
+            .extensions
+            .ray_tracing
+            .ray_tracing_pipeline,
+    )
+}
+
+fn after_publish(commands: &CommandBuffer<'_>) -> Barrier {
+    after_publish_for(
+        commands
+            .backend_device()
+            .extensions
+            .ray_tracing
+            .ray_tracing_pipeline,
+    )
+}
 
 /// Records `command` on `commands`. Nothing without the extension, or with a
 /// pass open (a stream closes its pass first; a list replayed without that
@@ -324,11 +362,11 @@ pub fn record(commands: &CommandBuffer<'_>, command: &AccelCommand) -> bool {
             commands.barrier(&[AFTER]);
         }
         AccelCommand::Publish { buffer, offset, value } => {
-            commands.barrier(&[BEFORE_PUBLISH]);
+            commands.barrier(&[before_publish(commands)]);
             // SAFETY: an 8-byte aligned cell of the caller's live buffer, outside
             // a pass (checked above).
             unsafe { commands.device().cmd_update_buffer(raw, *buffer, *offset, &value.to_le_bytes()) };
-            commands.barrier(&[AFTER_PUBLISH]);
+            commands.barrier(&[after_publish(commands)]);
         }
         AccelCommand::Copy { src, dst, mode } => {
             let info = vk::CopyAccelerationStructureInfoKHR::default().src(*src).dst(*dst).mode(*mode);
@@ -367,12 +405,7 @@ pub fn record(commands: &CommandBuffer<'_>, command: &AccelCommand) -> bool {
                     vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
                 );
             }
-            commands.barrier(&[Barrier::MemoryScoped {
-                src_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
-                dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
-                src_access: vk::AccessFlags2::TRANSFER_WRITE,
-                dst_access: vk::AccessFlags2::MEMORY_READ,
-            }]);
+            commands.barrier(&[after_publish(commands)]);
         }
     }
     true
