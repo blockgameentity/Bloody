@@ -94,7 +94,9 @@ pub(crate) fn note(list: usize, ranges: &[(u64, u64)]) {
     if ranges.is_empty() || !enabled() {
         return;
     }
-    let named = crate::indirect_audit::matching_compute(list, &KERNELS, false).is_some();
+    let named = crate::indirect_audit::matching_compute(list, &KERNELS, false);
+    let bound = named.as_ref().is_some_and(|n| n.1);
+    let named = named.is_some();
     if !named && !ANY.load(Acquire) {
         return;
     }
@@ -108,7 +110,7 @@ pub(crate) fn note(list: usize, ranges: &[(u64, u64)]) {
         if named {
             ANY.store(true, Release);
             tracing::info!(
-                "out-witness|write|{hash}|{a:#x}+{n}|device={:#x}|tile={}|frame={frame}",
+                "out-witness|write|{hash}|{a:#x}+{n}|device={:#x}|tile={}|bound={bound}|frame={frame}",
                 crate::resource::device_address_for(a, n),
                 crate::phys::vram_tiles::owns(a, n)
             );

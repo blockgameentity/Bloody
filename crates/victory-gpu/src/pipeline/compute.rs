@@ -84,8 +84,8 @@ fn bind_or_prime(shaders: &[Arc<Shader>], bound: bool) -> Option<Command> {
         // same pipeline waited on the same `OnceLock`: the Subrender job
         // threads, then the render thread waiting for them, then the title's
         // main thread, until its 30 s hang watchdog (`+0x23cf683`) fired. As
-        // for graphics, the first bind starts the compile on a worker and every
-        // bind until it is done is a bind of no pipeline: its dispatches wait.
+        // for graphics, the first bind starts the compile on a worker. A bind waits
+        // for it for a bounded time (`bind_wait`); past that it is a bind of no pipeline.
         if slot.is_empty() {
             let producer = *slot.producer.get_or_init(|| args_producer(shader_name(shader).as_deref()));
             if bound {
@@ -108,23 +108,16 @@ fn bind_or_prime(shaders: &[Arc<Shader>], bound: bool) -> Option<Command> {
                 let shaders = shaders.to_vec();
                 let lane = lane_for_container(container_bytes);
                 let binds = Arc::clone(&slot.binds);
+                let job = Arc::clone(&slot);
                 super::async_make::submit_with_binds(
                     lane,
                     priority,
                     binds,
-                    Box::new(move || build(slot, shaders, Some(lane))),
+                    Box::new(move || build(job, shaders, Some(lane))),
                 );
-            } else if bound {
-                let limit = super::producer_wait::limit();
-                let running = slot.running.load(Ordering::Acquire);
-                if super::producer_wait::should_wait(limit, producer, running, &slot.waited) {
-                    let began = std::time::Instant::now();
-                    let ready = super::producer_wait::wait_until(limit, || slot.is_finished());
-                    super::producer_wait::note(shader.hash(), ready, began.elapsed());
-                    if ready {
-                        return slot.command();
-                    }
-                }
+            }
+            if bound && super::bind_wait::wait(shader.hash(), super::bind_wait::limit(), &slot.waited, || slot.is_finished()) {
+                return slot.command();
             }
             return None;
         }
@@ -237,12 +230,10 @@ fn build(slot: Made, shaders: Vec<Arc<Shader>>, lane: Option<super::async_make::
     };
     let _unwind = super::unwind::RefuseOnUnwind {
         id: super::waits::id_of(&slot),
-        set_refused: { let s = Arc::clone(&slot); move || { s.running.store(false, Ordering::Release); s.set_refused_if_empty() } },
+        set_refused: { let s = Arc::clone(&slot); move || s.set_refused_if_empty() },
     };
-    slot.running.store(true, Ordering::Release);
     let began = std::time::Instant::now();
     let built = make(&shaders, shader, lane);
-    slot.running.store(false, Ordering::Release);
     super::waits::worked(super::waits::id_of(&slot), began.elapsed());
     match built {
         Built::Done(made, store_backed) => {
@@ -593,18 +584,14 @@ pub(super) fn evict_cold(policy: super::cold_evict::Policy) -> u64 {
     };
     let slots: Vec<Arc<Slot>> = map.lock().values().cloned().collect();
     let mut evicted = 0u64;
-    let mut never_bound = 0u64;
     for slot in slots {
-        if let Some((old, was_never_bound)) = slot.evict_if_cold(policy) {
+        if let Some(old) = slot.evict_if_cold(policy) {
             super::cold_evict::retire_pipeline(old);
             evicted += 1;
-            if was_never_bound {
-                never_bound += 1;
-            }
         }
     }
     super::cold_evict::note_evicted_compute(evicted);
-    super::cold_evict::note_evicted_never_bound(never_bound);
+    super::cold_evict::note_evicted_never_bound(evicted);
     evicted
 }
 

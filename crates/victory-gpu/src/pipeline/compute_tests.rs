@@ -113,3 +113,20 @@ fn compute_store_backed_tracks_store_hits_and_excludes_heap_form() {
     assert!(!compute_store_backed(false, true, false, true));
     assert!(!compute_store_backed(false, true, true, false));
 }
+
+/// w288: `CS_ComputeBlendshapeMappings` ran for one head, was evicted while idle and lost the next head's only dispatch.
+#[test]
+fn a_program_a_dispatch_used_is_never_evicted() {
+    let _serial = crate::test_serial::lock();
+    let policy = crate::pipeline::cold_evict::Policy::build(1_000_000, 600, 10_000_000, true, 0, 0, 1, 1);
+    // No pipeline object in either slot: an eviction shows as "empty again".
+    let slot = |bound: bool| {
+        let s = Slot::default();
+        s.test_ready(bound);
+        assert!(s.is_finished());
+        assert!(s.evict_if_cold(policy).is_none());
+        s
+    };
+    assert!(slot(true).is_finished(), "used once: kept");
+    assert!(slot(false).is_empty(), "primed and never used: goes");
+}

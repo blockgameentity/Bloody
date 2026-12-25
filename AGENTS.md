@@ -367,6 +367,10 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **Looking inside a kernel:** `scripts/sass <out> <hash>...` = the driver's machine code, its mix and longest path. `VICTORY_REPEAT_PROBE=<n>
   VICTORY_GPU_MARKS=1` on a load, then `scripts/repeat-probe <run>` = cold / warm / doubled time of each dispatch (that load is ~14 % slower: no speed claims from it).
   `scripts/gpu-counters/run` = hardware counters; sampling needs root and has never been run.
+- **A dispatch the title makes once must not be lost (2026-12-25, fixed; the slab heads).** `cold_evict` dropped idle compute pipelines and the reload lost the next head's only
+  dispatch. Used ones are now kept, and a compute bind waits up to `VICTORY_COMPUTE_BIND_WAIT_MS` (400); `compute_bind_wait.late` must be 0 on a warm cache. For "written once, wrong for good"
+  use `VICTORY_OUT_WITNESS=<hash>` first. `docs/status/lost-dispatch-2026-12-25.md`.
+- **The scene is GPU-bound (w288):** a hook cut of 2 ms on the critical path moved into the GPU wait. `docs/status/dead-dispatch-2026-12-25.md`.
 - **Async compute with real work (w266, 2026-12-25): 6.5-10 % slower at the same scene, and it lost the device (Xid 13/109/31). Off; do not rerun
   before the fault and the label-wait cycle are explained.** `docs/status/w259-w264-scene-aligned-2026-12-25.md`.
 - **Async compute** (`VICTORY_ASYNC_COMPUTE=1`, off; CPU-proved only, 2026-12-12): title queue `Signal`/`Wait` go
@@ -532,7 +536,7 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   free (`VICTORY_GIANT_PERMIT_POP=0` = old: up to 4 workers parked in the permit wait). Off-by-default switches to
   A/B live: `VICTORY_BG_PRECOMPILE_HOT=1` (bg-precompile + warm lane translate wanted computes first),
   `VICTORY_DEFERRED_LAST=1` (deferred tier after primed lit-world jobs), `VICTORY_PRIME_WAITED_FIRST=1` (boot
-  primes the waited book first), `VICTORY_PRODUCER_WAIT_MS=<=50` (culling producer waits once for a *running* compile),
+  primes the waited book first), (`VICTORY_PRODUCER_WAIT_MS` is gone: `VICTORY_COMPUTE_BIND_WAIT_MS`, default 400, covers every compute bind),
   or more translators: `VICTORY_LANE_WORKERS=bigcompute=6`. Driver time in `dl1` was 3.3 s for 732 computes (136 giants
   28-44 ms, cache hits): the compute lanes' time is **translation on the lane thread** (a big container translates in
   `BigCompute`, then moves by SPIR-V size). `waits` lines split each p50 into `(queue X s, work Y s)` (work = a worker on

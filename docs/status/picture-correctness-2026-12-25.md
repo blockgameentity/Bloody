@@ -7,7 +7,7 @@ No game load, no GPU run, no `nvidia-smi`.
 
 `w254-wave30-quiet` is the newest run with PNG captures (`w255`–`w258` have no `at-*/` PNGs).
 
-- **Stretched skin slabs / triangular shards (intermittent geometry/skinning):**
+- **Stretched skin slabs / triangular shards (intermittent):** cause found, see `lost-dispatch-2026-12-25.md`.
   - `w240-wave17a-18bde-vis-gpu/at-90/shown.png` (left behind trucker cap): cop's head/torso replaced by huge dark-teal/black stretched slabs.
   - `w251-wave28-untimed-fps/at-90/pass-7-200250e2800.png` (`+1750+250`, 450x400) & `shown.png` (`+2650+400`): diagonal skin slabs from cop's left eye/cheek toward nose/beard.
   - `w241-wave19-full-vis-gpu/at-90/pass-7-20068343000.png` (`+650+150`, 500x500) & `shown.png` (`+1000+250`): jagged triangular skin shards over/under cop's left eye. Clean in `w254/at-100/pass-7` and `w246/at-90/pass-7`.
@@ -34,7 +34,7 @@ No game load, no GPU run, no `nvidia-smi`.
 | Format | `family()` range `(60, 64)` vs `(60, 65)` | `(60, 65)` includes `A8_UNORM` | `(60, 64)` (0 callers) | **Vodka wrong**: DXGI `A8_UNORM` (65) is not in `R8_TYPELESS` (60) family |
 | Blend | `integer_target`, `dual_source`, `CB_BLEND0..7_CONTROL` | `pipeline/host.rs:167` | `VICTORY_INTEGER_BLEND` (on), `dual_source.rs`, `translate.rs` | Ported (`gfx10_blend` matches GFX10 fields) |
 | Depth | `DB_DEPTH_CONTROL` / `STENCIL_CONTROL` / `REFMASK` | `pipeline/host.rs:219` | `depth_stencil.rs` (bit 3 `DEPTH_BOUNDS_ENABLE` ignored) | `depth_bounds` unhooked (`list/state.rs:619`); 0 warnings in `w254` |
-| Raster | `cull_mode`, `front_face`, `depth_bias`, `depth_clip` | `pipeline/host.rs` passes full desc | GPL `pipeline_library.rs:391` hardcodes `NONE`, `CLOCKWISE`, `FILL`, bias/clamp off | **Major gap** (`set_cull_mode` never called; needs `PA_SU_SC_MODE_CNTL` + viewport-flip check) |
+| Raster | `cull_mode`, `front_face`, `depth_bias`, `depth_clip` | `pipeline/host.rs` passes full desc | GPL `pipeline_library.rs:391` hardcodes `NONE`, `CLOCKWISE`, `FILL`, bias/clamp off | Culling landed in `e01461dd`; depth bias still open |
 | Tiling | Thick 3D `Tail::offset` | 3D-swizzled (`larp-formats/src/texture.rs:633`) | un-swizzled 2D `offset` | **Fixed** in `victory-formats/src/texture.rs` (no warm, zero GPU cost) |
 | Tiling/Resolve | `dim`, `padded_dim`, `pattern`, `slice_size`, depth twin | `larp-formats/src/texture.rs`, `resource.rs:411` | `victory-formats/src/texture.rs`, `target/depth_twin.rs` | Match |
 

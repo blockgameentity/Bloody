@@ -1,74 +1,89 @@
-//! `VICTORY_PRODUCER_WAIT_MS=<ms>` (0 = off, the default): a bind of an
-//! indirect-argument producer (`compute::args_producer`: meshlet/instance
-//! culling) whose compile is **already running on a worker** waits up to that
-//! long, once per pipeline, for it, instead of dropping the dispatch.
+//! `VICTORY_COMPUTE_BIND_WAIT_MS=<ms>` (default 400, 0 = never, at most 2000): a title bind of a compute pipeline that is not made yet
+//! waits for it on the recording thread instead of recording no pipeline.
 //!
-//! A dropped producer dispatch costs more than its own work: every
-//! `ExecuteIndirect` reading its arguments is taint-skipped (`crate::taint`),
-//! so a G-buffer pass draws nothing that frame. But the wait is on the title's
-//! recording thread (a Subrender job thread binding at `SetPipelineState`),
-//! and an unbounded one there is what fired the title's 30 s hang watchdog
-//! (`+0x23cf683`, AGENTS.md; `VICTORY_SUBMIT_PIPELINE_WAIT_MS` bounds the
-//! graphics form to 20 ms). Hence: bounded, once per pipeline (a compile that
-//! outlived it is never waited for again), and only for a job a worker has
-//! popped -- a queued one would not finish within milliseconds, so waiting on
-//! it is pure loss. Worst case per run: producers x `<ms>` (~30 x 10 ms).
+//! A dispatch recorded with no pipeline is lost. A draw or dispatch that every frame repeats recovers a frame later; one the title makes
+//! once does not. w288: `CS_ComputeBlendshapeMappings` runs once per head; it had been cold-evicted, its reload took 7 ms, that one
+//! dispatch was dropped and the head kept an all-ones map for the rest of the scene (the "slab" heads). `CS_InitSimBuffer` (hair) is
+//! another such program. On the console a pipeline that exists can be used.
+//!
+//! The thread is one of the title's job threads, and a hang watchdog (`+0x23cf683`, 30 s) is on the other side. Hence the bounds: a
+//! pipeline that outlived the limit once is not waited for again, and once [`BUDGET`] went into waits that failed (a cold cache:
+//! real compiles of seconds each) no bind waits any more. With a warm cache every reload fits (w288: 65 compute waits, 7-376 ms).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::time::{Duration, Instant};
 
-/// The switch, in ms (0 = off).
+const DEFAULT_MS: u64 = 400;
+const MOST_MS: u64 = 2_000;
+/// Time all waits of a run may lose to pipelines that did not come in time.
+const BUDGET: Duration = Duration::from_secs(4);
+const POLL: Duration = Duration::from_micros(200);
+
+/// The switch.
 pub(crate) fn limit() -> Duration {
     static MS: OnceLock<u64> = OnceLock::new();
-    Duration::from_millis(*MS.get_or_init(|| parse(std::env::var("VICTORY_PRODUCER_WAIT_MS").ok().as_deref())))
+    Duration::from_millis(*MS.get_or_init(|| {
+        crate::counters::register_provider(fields);
+        parse(std::env::var("VICTORY_COMPUTE_BIND_WAIT_MS").ok().as_deref())
+    }))
 }
 
-/// `VICTORY_PRODUCER_WAIT_MS`, capped at 50 ms (a hang watchdog is on the other side).
-pub(crate) fn parse(v: Option<&str>) -> u64 {
-    v.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0).min(50)
+fn parse(v: Option<&str>) -> u64 {
+    v.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(DEFAULT_MS).min(MOST_MS)
 }
 
-static WAITED: AtomicU64 = AtomicU64::new(0);
-static RESCUED: AtomicU64 = AtomicU64::new(0);
-
-/// Whether this bind should wait: switch on, a producer, its compile running,
-/// and no bind waited for it before (`waited` is the slot's flag, set here).
-pub(crate) fn should_wait(limit: Duration, producer: bool, running: bool, waited: &AtomicBool) -> bool {
-    !limit.is_zero() && producer && running && !waited.swap(true, Ordering::AcqRel)
+/// What the waits of a run came to.
+#[derive(Default)]
+pub(super) struct Tally {
+    made: AtomicU64,
+    made_us: AtomicU64,
+    late: AtomicU64,
+    late_us: AtomicU64,
+    longest_us: AtomicU64,
 }
 
-/// Polls `ready` every 1 ms until it answers `true` or `limit` passes; whether it did.
-pub(crate) fn wait_until(limit: Duration, ready: impl Fn() -> bool) -> bool {
-    let deadline = Instant::now() + limit;
-    loop {
-        if ready() {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(1));
+static TALLY: Tally = Tally { made: AtomicU64::new(0), made_us: AtomicU64::new(0), late: AtomicU64::new(0), late_us: AtomicU64::new(0), longest_us: AtomicU64::new(0) };
+
+fn fields(out: &mut Vec<(String, u64)>) {
+    for (name, v) in [
+        ("made", &TALLY.made),
+        ("made_us", &TALLY.made_us),
+        ("late", &TALLY.late),
+        ("late_us", &TALLY.late_us),
+        ("longest_us", &TALLY.longest_us),
+    ] {
+        out.push((format!("compute_bind_wait.{name}"), v.load(Relaxed)));
     }
 }
 
-/// Counts one wait and logs the first ones and powers of two.
-pub(crate) fn note(hash: &str, rescued: bool, waited_for: Duration) {
-    let n = WAITED.fetch_add(1, Ordering::Relaxed) + 1;
-    let r = RESCUED.load(Ordering::Relaxed) + u64::from(rescued);
-    if rescued {
-        RESCUED.fetch_add(1, Ordering::Relaxed);
+/// Waits until `ready` or `limit`; whether it became ready. `late` = the pipeline's own "outlived a wait" flag.
+pub(super) fn wait(hash: &str, limit: Duration, late: &AtomicBool, ready: impl Fn() -> bool) -> bool {
+    wait_in(&TALLY, hash, limit, late, ready)
+}
+
+fn wait_in(tally: &Tally, hash: &str, limit: Duration, late: &AtomicBool, ready: impl Fn() -> bool) -> bool {
+    if limit.is_zero() || late.load(Acquire) || tally.late_us.load(Relaxed) >= BUDGET.as_micros() as u64 {
+        return ready();
+    }
+    let began = Instant::now();
+    let mut done = ready();
+    while !done && began.elapsed() < limit && !late.load(Acquire) {
+        std::thread::sleep(POLL);
+        done = ready();
+    }
+    let us = began.elapsed().as_micros() as u64;
+    let (count, total) = if done { (&tally.made, &tally.made_us) } else { (&tally.late, &tally.late_us) };
+    let n = count.fetch_add(1, Relaxed) + 1;
+    total.fetch_add(us, Relaxed);
+    tally.longest_us.fetch_max(us, Relaxed);
+    if !done {
+        late.store(true, Release);
     }
     if n <= 8 || n.is_power_of_two() {
-        tracing::info!(
-            hash,
-            rescued,
-            us = waited_for.as_micros() as u64,
-            waits = n,
-            rescued_total = r,
-            "an indirect-argument producer's bind waited for its running compile"
-        );
+        tracing::info!(hash, made = done, us, n, "a bind waited for its compute pipeline");
     }
+    done
 }
 
 #[cfg(test)]
@@ -76,34 +91,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_switch_is_off_by_default_and_capped() {
-        let _serial = crate::test_serial::lock();
-        assert_eq!(parse(None), 0);
-        assert_eq!(parse(Some("junk")), 0);
-        assert_eq!(parse(Some(" 8 ")), 8);
-        assert_eq!(parse(Some("5000")), 50);
+    fn the_switch_has_a_default_and_a_cap() {
+        assert_eq!(parse(None), DEFAULT_MS);
+        assert_eq!(parse(Some("junk")), DEFAULT_MS);
+        assert_eq!(parse(Some(" 0 ")), 0);
+        assert_eq!(parse(Some("99999")), MOST_MS);
     }
 
     #[test]
-    fn only_a_running_producer_is_waited_for_and_only_once() {
-        let _serial = crate::test_serial::lock();
-        let ms = Duration::from_millis(5);
-        let flag = AtomicBool::new(false);
-        assert!(!should_wait(Duration::ZERO, true, true, &flag), "off");
-        assert!(!should_wait(ms, false, true, &flag), "not a producer");
-        assert!(!should_wait(ms, true, false, &flag), "still queued");
-        assert!(should_wait(ms, true, true, &flag));
-        assert!(!should_wait(ms, true, true, &flag), "a second bind does not wait again");
+    fn a_pipeline_that_arrives_is_waited_for() {
+        let (t, late, calls) = (Tally::default(), AtomicBool::new(false), AtomicU64::new(0));
+        assert!(wait_in(&t, "aa", Duration::from_secs(5), &late, || calls.fetch_add(1, Relaxed) >= 3));
+        assert_eq!((t.made.load(Relaxed), t.late.load(Relaxed), late.load(Relaxed)), (1, 0, false));
     }
 
     #[test]
-    fn the_wait_is_bounded_and_ends_when_ready() {
-        let _serial = crate::test_serial::lock();
-        let t = Instant::now();
-        assert!(!wait_until(Duration::from_millis(5), || false));
-        let spent = t.elapsed();
-        assert!(spent >= Duration::from_millis(5) && spent < Duration::from_millis(200), "{spent:?}");
-        let calls = AtomicU64::new(0);
-        assert!(wait_until(Duration::from_secs(5), || calls.fetch_add(1, Ordering::Relaxed) >= 2));
+    fn one_that_does_not_is_waited_for_once() {
+        let (t, late) = (Tally::default(), AtomicBool::new(false));
+        let began = Instant::now();
+        assert!(!wait_in(&t, "aa", Duration::from_millis(5), &late, || false));
+        assert!(began.elapsed() >= Duration::from_millis(5));
+        assert!(late.load(Relaxed));
+        assert!(!wait_in(&t, "aa", Duration::from_secs(60), &late, || false), "answers at once");
+        assert_eq!(t.late.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn a_cold_cache_uses_the_budget_up_and_then_nothing_waits() {
+        let t = Tally::default();
+        t.late_us.store(BUDGET.as_micros() as u64, Relaxed);
+        assert!(!wait_in(&t, "aa", Duration::from_secs(60), &AtomicBool::new(false), || false));
+        assert_eq!(t.late.load(Relaxed), 0);
+        assert!(!wait_in(&Tally::default(), "aa", Duration::ZERO, &AtomicBool::new(false), || false));
     }
 }

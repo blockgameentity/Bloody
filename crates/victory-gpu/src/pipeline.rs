@@ -1020,7 +1020,7 @@ pub(crate) mod waits;
 pub(crate) mod unwind;
 mod waited_book;
 mod hot_translate;
-mod producer_wait;
+mod bind_wait;
 mod integer_inputs;
 pub(crate) mod giant_permit;
 mod giant_probe;

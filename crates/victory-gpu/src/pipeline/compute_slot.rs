@@ -36,15 +36,21 @@ pub(super) struct Slot {
     /// the buffers a later indirect call reads, `crate::taint`), so each
     /// blocked bind weighs like a presented one.
     pub(super) producer: OnceLock<bool>,
-    /// A worker is in `make` for it now (`producer_wait`).
-    pub(super) running: AtomicBool,
-    /// A bind already waited for it (`producer_wait`: once per pipeline).
+    /// It outlived a bind that waited for it (`bind_wait`): no other bind waits.
     pub(super) waited: AtomicBool,
     /// Its arms of an in-run A/B (`crate::ab`), only when it is listed.
     pub(super) ab: OnceLock<Arc<crate::ab::variants::Slot>>,
 }
 
 impl Slot {
+    /// A made, store-backed slot last used at the start of the run.
+    #[cfg(test)]
+    pub(super) fn test_ready(&self, bound: bool) {
+        self.store_backed.store(true, Ordering::Release);
+        self.ever_bound.store(bound, Ordering::Release);
+        self.state.store(STATE_READY, Ordering::Release);
+    }
+
     #[inline]
     pub(super) fn is_finished(&self) -> bool {
         matches!(self.state.load(Ordering::Acquire), STATE_READY | STATE_REFUSED)
@@ -120,20 +126,23 @@ impl Slot {
     }
 
     /// Evicts this compute pipeline to the deferred retire queue if it is
-    /// binary-store-backed, has no active A/B test, and is cold under `policy`.
-    /// Returns `(pipeline, never_bound)`.
+    /// binary-store-backed, has no active A/B test, no title dispatch has used it yet
+    /// (one that ran once may be the next head's only dispatch, `bind_wait`), and it is
+    /// cold under `policy`.
     pub(super) fn evict_if_cold(
         &self,
         policy: super::super::cold_evict::Policy,
-    ) -> Option<(Arc<Pipeline>, bool)> {
+    ) -> Option<Arc<Pipeline>> {
         if !self.store_backed.load(Ordering::Acquire) || self.ab.get().is_some() {
             return None;
         }
         let reload_count = self.reload_count.load(Ordering::Acquire);
-        let ever_bound = self.ever_bound.load(Ordering::Acquire);
+        if self.ever_bound.load(Ordering::Acquire) {
+            return None;
+        }
         let last_frame = self.last_used_frame.load(Ordering::Acquire);
         let last_ms = self.last_used_ms.load(Ordering::Acquire);
-        if !policy.is_cold_with_backoff(last_frame, last_ms, ever_bound, reload_count) {
+        if !policy.is_cold_with_backoff(last_frame, last_ms, false, reload_count) {
             return None;
         }
         self.state
@@ -141,10 +150,9 @@ impl Slot {
             .ok()?;
         // Re-check after transition in case a bind updated `ever_bound` / `last_used_frame` concurrently.
         let reload_count = self.reload_count.load(Ordering::Acquire);
-        let ever_bound = self.ever_bound.load(Ordering::Acquire);
         let last_frame = self.last_used_frame.load(Ordering::Acquire);
         let last_ms = self.last_used_ms.load(Ordering::Acquire);
-        if !policy.is_cold_with_backoff(last_frame, last_ms, ever_bound, reload_count) {
+        if self.ever_bound.load(Ordering::Acquire) || !policy.is_cold_with_backoff(last_frame, last_ms, false, reload_count) {
             self.state.store(STATE_READY, Ordering::Release);
             return None;
         }
@@ -152,12 +160,11 @@ impl Slot {
             self.state.store(STATE_EMPTY, Ordering::Release);
             return None;
         };
-        self.ever_bound.store(false, Ordering::Release);
         self.evicted.store(true, Ordering::Release);
         self.waited.store(false, Ordering::Release);
         self.started.store(false, Ordering::Release);
         self.state.store(STATE_EMPTY, Ordering::Release);
-        Some((old, !ever_bound))
+        Some(old)
     }
 
     /// The bind command of the made pipeline (the frame's A/B arm of it, when it has arms).
