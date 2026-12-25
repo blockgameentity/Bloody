@@ -286,9 +286,24 @@ impl Quick {
             if slot.load(Relaxed) != key {
                 slot.store(key, Release);
             }
-        } else if slot.load(Relaxed) == key {
+        } else if matches!(slot.load(Relaxed), v if v == key || v == key | 1) {
             slot.store(0, Release);
         }
+    }
+
+    /// `list` just bound a program the policy skips (after [`Self::set_ready`], under the book lock): its slot holds the list with
+    /// the low bit set, which no aligned list handle has. Known from the bind on, where [`Self::policy_of`] is filled by the first dropped
+    /// dispatch after it (and for the first [`POLICY_COUNTERS`] programs only): the title binds such a program for one dispatch.
+    pub(crate) fn set_dead(&self, list: usize) {
+        if list != 0 && list & 1 == 0 {
+            self.ready[ready_slot(list)].store(list as u64 | 1, Release);
+        }
+    }
+
+    /// Whether `list` is known to have a policy-skipped program bound.
+    #[inline]
+    pub(crate) fn is_dead(&self, list: usize) -> bool {
+        list != 0 && list & 1 == 0 && self.ready[ready_slot(list)].load(Acquire) == list as u64 | 1
     }
 
     /// Interns a `'static` policy reason string into `policy_strs` (called under the book lock).

@@ -168,6 +168,9 @@ impl Book {
         self.accumulating.remove(&list);
         if let Some(q) = self.quick {
             q.set_ready(list, bound == Bound::Ready);
+            if matches!(bound, Bound::Policy(_)) {
+                q.set_dead(list);
+            }
         }
     }
 

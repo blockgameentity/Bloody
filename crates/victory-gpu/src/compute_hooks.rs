@@ -87,6 +87,12 @@ pub(crate) fn run(list: usize, direct: bool) {
     phase::mark(Phase::Skin);
 }
 
+/// Whether the dispatch about to be recorded on `list` never runs and nothing of it is to be noted: the caller leaves (`taint::dead`).
+#[inline]
+pub(crate) fn dead(list: usize) -> bool {
+    !audit_active() && !skin_active() && crate::taint::dead::dispatch(list)
+}
+
 /// A runtime switch of one cut of the chain: on unless `VICTORY_CH_<NAME>=0`; tests force it.
 pub(crate) struct Switch {
     var: &'static str,

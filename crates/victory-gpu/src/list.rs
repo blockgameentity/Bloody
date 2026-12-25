@@ -1319,6 +1319,9 @@ mod record_call {
 
     /// `Dispatch(x, y, z)`.
     pub(super) fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        if crate::compute_hooks::dead(this as usize) {
+            return;
+        }
         // audit, devmem, taint, then the census (it reuses the taint walk, `VICTORY_CENSUS_HANDOFF`), skin alloc: `compute_hooks`.
         crate::compute_hooks::run(this as usize, true);
         victory_core::critpath::record_part(victory_core::critpath::event::FAM_DISPATCH_HOOKS);
@@ -1598,6 +1601,7 @@ mod record_call {
         if let Some(at) = dst.checked_add(dst_offset) {
             crate::phys::vram_tiles_wait::record_list(this as usize, &[(at, size)]);
             crate::phys::vram_tiles::written::note_range(at, size);
+            crate::phys::vram_tiles::rare::note(&[(at, size)]);
         }
         let (Some(from), Some(to)) = (
             src.checked_add(src_offset).and_then(|at| crate::resource::device_span_for(at, size)),
@@ -1807,6 +1811,9 @@ extern "win64" fn execute_indirect(
         ei_phase::mark(ei_phase::Phase::Stats);
         victory_core::critpath::record_part(victory_core::critpath::event::FAM_INDIRECT_NOTES);
         let is_compute = *kind == 2 || *kind == 105;
+        if is_compute && crate::compute_hooks::dead(this as usize) {
+            return;
+        }
         if is_compute {
             crate::compute_hooks::run(this as usize, false);
         } else if crate::compute_hooks::tex_trace_active() {
@@ -2605,6 +2612,8 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod dead_dispatch_tests;
 #[cfg(test)]
 mod hook_benches;
 #[cfg(test)]

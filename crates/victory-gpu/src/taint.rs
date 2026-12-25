@@ -43,6 +43,7 @@ mod index;
 mod draws;
 mod drop_fast;
 mod dropped;
+pub(crate) mod dead;
 mod notes;
 mod quick;
 mod walk;
@@ -181,6 +182,7 @@ static WOULD_INPUT: AtomicU64 = AtomicU64::new(0);
 static WOULD_POLICY: AtomicU64 = AtomicU64::new(0);
 
 fn fields(out: &mut Vec<(String, u64)>) {
+    out.push(("taint.dead_dispatches".into(), dead::count()));
     for (name, v) in [
         ("taint.dropped_dispatches", &DROPPED),
         ("taint.dropped_by_policy", &POLICY_DROPPED),
