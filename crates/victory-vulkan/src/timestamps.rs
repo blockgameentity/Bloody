@@ -156,6 +156,9 @@ fn span_ns(ticks: &[u64], period_ns: f32) -> Option<(u64, u64)> {
     Some((ns(*first), ns(*last)))
 }
 
+/// The device was made with `hostQueryReset` (set at its creation).
+pub(crate) static HOST_RESET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Owned `VkQueryPool` of marks for one command buffer.
 pub struct TimestampPool {
     device: ash::Device,
@@ -165,6 +168,8 @@ pub struct TimestampPool {
     labels: Vec<u64>,
     /// Marks that did not fit in this buffer's pool.
     overflow: u64,
+    /// Queries of the pool that may hold a value: what the next reset has to clear.
+    dirty: u32,
 }
 
 impl TimestampPool {
@@ -184,16 +189,25 @@ impl TimestampPool {
             period_ns: props.limits.timestamp_period,
             labels: Vec::new(),
             overflow: 0,
+            dirty: POOL_SLOTS,
         })
     }
 
     /// Resets the pool at the start of a command buffer and writes the first
     /// mark.
     pub fn reset(&mut self, cb: vk::CommandBuffer) {
+        let written = std::mem::replace(&mut self.dirty, 0).max(self.labels.len() as u32);
         self.labels.clear();
         self.overflow = 0;
-        // SAFETY: `cb` is recording and outside a render pass.
-        unsafe { self.device.cmd_reset_query_pool(cb, self.pool, 0, POOL_SLOTS) };
+        // Only what the last use wrote, and on the CPU where it can: every command buffer cleared all 8,192 queries on the GPU,
+        // which showed as idle time between command buffers (G28).
+        if HOST_RESET.load(std::sync::atomic::Ordering::Relaxed) {
+            // SAFETY: `hostQueryReset` is enabled, and the pool's last command buffer has completed: its slot is recorded again.
+            unsafe { self.device.reset_query_pool(self.pool, 0, written) };
+        } else {
+            // SAFETY: `cb` is recording and outside a render pass.
+            unsafe { self.device.cmd_reset_query_pool(cb, self.pool, 0, written) };
+        }
         self.mark(cb, START);
     }
 

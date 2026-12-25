@@ -376,6 +376,10 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   use `VICTORY_OUT_WITNESS=<hash>` first. `docs/status/lost-dispatch-2026-12-25.md`.
 - **Guarded memory is never freed by its last owner (2026-12-25): dropped while the guard table lists it, it goes back to the retired list (`remap.orphans`).** Used graphics
   pipelines are kept too (`VICTORY_PIPELINE_KEEP_USED`). `docs/status/orphan-memory-2026-12-25.md`.
+- **How much could overlap (2026-12-25): at most ~2.4 ms by perfect reordering; a chain of 13-20 ms of dependent jobs remains, so jobs on it must get cheaper.** `VICTORY_FRAME_JOBS=1` with
+  `--frame-dump` writes every job of the frame with its buffers and images (`frame-jobs.txt`). `docs/status/overlap-bound-2026-12-25.md`.
+- **Timestamped runs before w302 carry ~1.5 ms a frame of GPU gaps that were the measurement** (8,192 queries cleared per command buffer, gate G28); fixed: gaps inside a submission 9.2 -> 2.0 us.
+- **A barrier syncs only the depth/stencil planes it names** (`VICTORY_TWIN_PLANES`, default on, runtime; `=0` = both). Check: `a barrier names a depth resource ... range=`.
 - **The scene is GPU-bound (w288):** a hook cut of 2 ms on the critical path moved into the GPU wait. `docs/status/dead-dispatch-2026-12-25.md`.
 - **Async compute with real work (w266, 2026-12-25): 6.5-10 % slower at the same scene, and it lost the device (Xid 13/109/31). Off; do not rerun
   before the fault and the label-wait cycle are explained.** `docs/status/w259-w264-scene-aligned-2026-12-25.md`.

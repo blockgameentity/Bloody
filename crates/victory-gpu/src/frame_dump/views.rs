@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use crate::descriptor::View;
 
 /// A view slot's tag word (`stamp`).
-const VIEW_TAG: u32 = 0x4549_5676;
+pub(super) const VIEW_TAG: u32 = 0x4549_5676;
 /// Slots of a root table looked at (`+0x2000`: the title's tables run to about `+0x1700`).
 const SLOTS: u64 = 256;
 

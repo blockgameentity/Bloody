@@ -265,6 +265,8 @@ pub(super) struct Offered {
     pub(super) sampler_anisotropy: bool,
     pub(super) mirror_clamp: bool,
     pub(super) filter_minmax: bool,
+    /// `hostQueryReset` (Vulkan 1.2): the CPU clears timestamp pools (`timestamps`).
+    pub(super) host_query_reset: bool,
     /// `shaderFloat16` (Vulkan 1.2): native `OpCapability Float16` (`vec2<f16>`).
     pub(super) shader_float16: bool,
     pub(super) storage_write_without_format: bool,
@@ -536,6 +538,7 @@ pub(super) fn available_features(
         sampler_anisotropy: crate::sampler_state::enabled() && core.sampler_anisotropy == vk::TRUE,
         mirror_clamp: crate::sampler_state::enabled() && twelve.sampler_mirror_clamp_to_edge == vk::TRUE,
         filter_minmax: crate::sampler_state::enabled() && twelve.sampler_filter_minmax == vk::TRUE,
+        host_query_reset: twelve.host_query_reset == vk::TRUE,
         shader_float16: twelve.shader_float16 == vk::TRUE,
         storage_write_without_format: core.shader_storage_image_write_without_format == vk::TRUE,
         storage_read_without_format: core.shader_storage_image_read_without_format == vk::TRUE,

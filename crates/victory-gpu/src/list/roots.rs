@@ -507,6 +507,9 @@ fn write_slice(
     } else {
         publish_graphics_addrs(addrs, &words)
     };
+    if crate::frame_dump::jobs::enabled() {
+        crate::frame_dump::jobs::record_roots(at, compute, addrs);
+    }
     super::ei_phase::mark(super::ei_phase::Phase::FlushSlice);
     stamp_stall::root_phase(Phase::Carry);
     (at, heap_dev)

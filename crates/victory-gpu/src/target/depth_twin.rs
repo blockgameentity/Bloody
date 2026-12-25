@@ -309,9 +309,37 @@ pub(super) fn storage_view_for_depth(
     Some(raw)
 }
 
+/// The depth plane and the stencil plane, as [`barrier_planes`] bits.
+pub(crate) const BOTH_PLANES: u8 = 3;
+const DEPTH_PLANE: u8 = 1;
+const STENCIL_PLANE: u8 = 2;
+
+/// The planes a `D3D12_BARRIER_SUBRESOURCE_RANGE` names (first mip or index, mips, first slice, slices, first plane,
+/// planes). Writes to a plane it leaves out are not ended by the barrier, so its twin has nothing to sync:
+/// `CS_MaterialTilesInitial` writes only depth, and copying the stencil twin again cost 0.25 ms a frame (w301).
+/// `VICTORY_TWIN_PLANES=0` = always both.
+pub(crate) fn barrier_planes(range: [u32; 6]) -> u8 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TWIN_PLANES").is_none_or(|v| v != "0")) {
+        return BOTH_PLANES;
+    }
+    planes_of(range)
+}
+
+fn planes_of([index, mips, _, _, first, count]: [u32; 6]) -> u8 {
+    match (mips, first, count) {
+        // No mips: `index` is one subresource, or all of them. Without the layer count only 0 is surely depth.
+        (0, ..) if index == 0 => DEPTH_PLANE,
+        (0, ..) => BOTH_PLANES,
+        (_, 0, 1) => DEPTH_PLANE,
+        (_, 1, 1) => STENCIL_PLANE,
+        _ => BOTH_PLANES,
+    }
+}
+
 /// The [`DepthCopy`] commands that sync `resource`'s UAV twins into its planes: the depth
 /// twin (a fullscreen pass), then the stencil twin (buffer copies, [`DepthCopyMode::Stencil8`]).
-pub(crate) fn depth_uav_twin_copy(resource: This) -> Vec<DepthCopy> {
+pub(crate) fn depth_uav_twin_copy(resource: This, planes: u8) -> Vec<DepthCopy> {
     if !has_depth_uav_twin(resource) {
         return Vec::new();
     }
@@ -325,6 +353,7 @@ pub(crate) fn depth_uav_twin_copy(resource: This) -> Vec<DepthCopy> {
                 .into_iter()
                 .flatten()
                 .filter(|t| t.slices.len() + 1 == d.array_layers() as usize)
+                .filter(|t| planes & if t.mode == DepthCopyMode::Stencil8 { STENCIL_PLANE } else { DEPTH_PLANE } != 0)
                 .flat_map(|twin| {
                     let views = std::iter::once((&twin.read_view, &target.view))
                         .chain(twin.slices.iter().map(|(src, dst)| (src, dst)));
@@ -460,13 +489,13 @@ pub(crate) fn cross_format_depth_copy(
 /// `words` is the title's barrier header as read (enhanced: sync before/after,
 /// access before/after, layout before/after; legacy: kind, flags, state
 /// before, state after).
-pub(crate) fn note_twin_barrier(resource: This, what: &'static str, words: [u32; 6], ended: bool) {
+pub(crate) fn note_twin_barrier(resource: This, what: &'static str, words: [u32; 6], range: [u32; 6], ended: bool) {
     static SAID: AtomicU64 = AtomicU64::new(0);
     let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
     if n > 256 && !n.is_power_of_two() {
         return;
     }
-    let copies = depth_uav_twin_copy(resource);
+    let copies = depth_uav_twin_copy(resource, BOTH_PLANES);
     let copy = copies.first();
     tracing::info!(
         n,
@@ -476,6 +505,7 @@ pub(crate) fn note_twin_barrier(resource: This, what: &'static str, words: [u32;
         extent = ?copy.map(|c| c.extent),
         dst_format = ?copy.map(|c| c.dst_format),
         words = format_args!("{words:x?}"),
+        range = format_args!("{range:x?}"),
         ended,
         "a barrier names a depth resource with a UAV twin"
     );
@@ -485,6 +515,17 @@ pub(crate) fn note_twin_barrier(resource: This, what: &'static str, words: [u32;
 mod tests {
     use super::*;
     use victory_vulkan::pipeline::IMAGE_DIM_2D_ARRAY;
+
+    #[test]
+    fn a_barrier_syncs_only_the_planes_it_names() {
+        assert_eq!(planes_of([u32::MAX, 0, 0, 0, 0, 0]), BOTH_PLANES);
+        assert_eq!(planes_of([0, 0, 0, 0, 0, 0]), DEPTH_PLANE);
+        assert_eq!(planes_of([1, 0, 0, 0, 0, 0]), BOTH_PLANES);
+        assert_eq!(planes_of([0, 1, 0, 1, 0, 1]), DEPTH_PLANE);
+        assert_eq!(planes_of([0, 1, 0, 1, 1, 1]), STENCIL_PLANE);
+        assert_eq!(planes_of([0, 1, 0, 1, 0, 2]), BOTH_PLANES);
+        assert_eq!(planes_of([0, 1, 0, 1, 0, 0]), BOTH_PLANES);
+    }
 
     #[test]
     fn depth_array_requires_one_complete_depth_plane() {

@@ -597,7 +597,7 @@ fn record_barriers(this: This, barriers: &[Barrier]) {
     }
     const BEGIN_ONLY: u32 = 1;
     const UNORDERED_ACCESS: u32 = 0x8;
-    let mut syncs: smallvec::SmallVec<[This; 4]> = smallvec::SmallVec::new();
+    let mut syncs: smallvec::SmallVec<[(This, u8); 4]> = smallvec::SmallVec::new();
     for b in barriers {
         if b.kind != 0 || b.first.is_null() || (b.flags & BEGIN_ONLY) != 0 {
             continue;
@@ -607,14 +607,14 @@ fn record_barriers(this: This, barriers: &[Barrier]) {
         if crate::target::has_depth_uav_twin(b.first) {
             let ended = (before & UNORDERED_ACCESS) != 0 && (after & UNORDERED_ACCESS) == 0;
             let words = [b.kind, b.flags, before, after, 0, 0];
-            crate::target::note_twin_barrier(b.first, "legacy", words, ended);
+            crate::target::note_twin_barrier(b.first, "legacy", words, [0; 6], ended);
         }
         if (before & UNORDERED_ACCESS) != 0
             && (after & UNORDERED_ACCESS) == 0
             && crate::target::has_depth_uav_twin(b.first)
-            && !syncs.contains(&b.first)
+            && !syncs.iter().any(|s| s.0 == b.first)
         {
-            syncs.push(b.first);
+            syncs.push((b.first, crate::target::BOTH_PLANES));
         }
     }
     if !syncs.is_empty() {
@@ -2247,7 +2247,8 @@ unsafe fn group_writes(groups: *const u8, count: u32) -> GroupWrites {
 #[derive(Default)]
 pub(crate) struct Enhanced {
     memory: EnhancedMemory,
-    syncs: Vec<This>,
+    /// Depth resources whose UAV writes end here, with the planes the barrier names.
+    syncs: Vec<(This, u8)>,
 }
 
 #[derive(Default)]
@@ -2316,7 +2317,7 @@ fn enhanced_apply(this: This, read: Enhanced) {
 pub(super) unsafe fn collect_depth_twin_uav_ends(
     groups: *const u8,
     count: u32,
-    out: &mut Vec<This>,
+    out: &mut Vec<(This, u8)>,
 ) {
     const TEXTURE_KIND: u32 = 1;
     const TEXTURE_SIZE: usize = 64;
@@ -2357,9 +2358,16 @@ pub(super) unsafe fn collect_depth_twin_uav_ends(
             if !crate::target::has_depth_uav_twin(resource) {
                 continue;
             }
-            crate::target::note_twin_barrier(resource, "enhanced", header, ended_uav);
-            if ended_uav && !out.contains(&resource) {
-                out.push(resource);
+            // SAFETY: as above; `D3D12_BARRIER_SUBRESOURCE_RANGE` follows the resource.
+            let range = unsafe { base.add(32).cast::<[u32; 6]>().read_unaligned() };
+            crate::target::note_twin_barrier(resource, "enhanced", header, range, ended_uav);
+            if !ended_uav {
+                continue;
+            }
+            let planes = crate::target::barrier_planes(range);
+            match out.iter_mut().find(|s| s.0 == resource) {
+                Some(s) => s.1 |= planes,
+                None => out.push((resource, planes)),
             }
         }
     }
@@ -2367,9 +2375,9 @@ pub(super) unsafe fn collect_depth_twin_uav_ends(
 
 /// Emits `Command::CopyDepthFromImage` for each depth-UAV-twin resource whose
 /// UAV writes just ended at a barrier.
-pub(super) fn sync_depth_uav_twins(this: This, resources: &[This], via: &'static str) {
-    for &resource in resources {
-        for copy in crate::target::depth_uav_twin_copy(resource) {
+pub(super) fn sync_depth_uav_twins(this: This, resources: &[(This, u8)], via: &'static str) {
+    for &(resource, planes) in resources {
+        for copy in crate::target::depth_uav_twin_copy(resource, planes) {
         {
             static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;

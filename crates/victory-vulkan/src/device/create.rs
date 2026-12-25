@@ -356,7 +356,9 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
     let mut indexing = vk::PhysicalDeviceVulkan12Features::default()
         .storage_buffer8_bit_access(extras_offered.narrow_stores)
         .sampler_mirror_clamp_to_edge(offered.mirror_clamp)
-        .sampler_filter_minmax(offered.filter_minmax);
+        .sampler_filter_minmax(offered.filter_minmax)
+        .host_query_reset(offered.host_query_reset);
+    crate::timestamps::HOST_RESET.store(offered.host_query_reset, std::sync::atomic::Ordering::Relaxed);
     // `timelineSemaphore` is not a nicety here: `crate::sync::Timeline` is
     // what every `ID3D12Fence` becomes, and creating a timeline semaphore on
     // a device that did not enable the feature is `VUID-...-03252` -- the

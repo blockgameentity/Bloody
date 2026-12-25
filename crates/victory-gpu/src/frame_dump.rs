@@ -20,6 +20,7 @@ pub(crate) mod dispatches;
 // Image rules of a per-pass dump (PLAN §24 R3); not yet called by `passes::dump_passes`.
 mod dump;
 mod image;
+pub(crate) mod jobs;
 mod draw_ds;
 mod order;
 mod rects;
@@ -318,6 +319,9 @@ fn state() -> &'static Mutex<FrameState> {
 /// Records all passes and draws in `streams` into the current frame buffer.
 pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
     let seq = dispatches::record_streams(streams, lane);
+    if jobs::enabled() {
+        jobs::record_streams(streams, lane, seq);
+    }
     if dump_path().is_none() && !pass_targets_enabled() && probe_path().is_none() {
         return seq;
     }

@@ -59,8 +59,10 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
     // of frame 13153, the newest periodic dump 13200). `VICTORY_DUMP_SYNC=0` = the cadence only.
     let synced = total_draws > 0 && sync_due(crate::img_dump::round_frame(), frame);
     if !periodic && !synced {
+        super::jobs::on_present(None);
         return;
     }
+    super::jobs::on_present(Some(path));
     st.last_written = Some(Instant::now());
     super::views::begin_dump(frame);
     let built = Instant::now();
