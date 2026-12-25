@@ -31,11 +31,11 @@ const OP_GROUP_SHUFFLE: u32 = 345;
 const OP_GROUP_SHUFFLE_XOR: u32 = 346;
 
 const GLSL_FMIN: u32 = 37;
-const GLSL_SMIN: u32 = 38;
-const GLSL_UMIN: u32 = 39;
+const GLSL_UMIN: u32 = 38;
+const GLSL_SMIN: u32 = 39;
 const GLSL_FMAX: u32 = 40;
-const GLSL_SMAX: u32 = 41;
-const GLSL_UMAX: u32 = 42;
+const GLSL_UMAX: u32 = 41;
+const GLSL_SMAX: u32 = 42;
 const GLSL_NMIN: u32 = 79;
 const GLSL_NMAX: u32 = 80;
 

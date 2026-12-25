@@ -29,7 +29,7 @@ mod bool_chains;
 use victory_spirv::opt::{defined_id_index, rewrite_uses};
 
 use super::guard_spv::{
-    GLSL_FABS, GLSL_UMAX, GLSL_UMIN, Inst, ModMeta, OP_BITCAST, OP_COMPOSITE_EXTRACT,
+    GLSL_FABS, GLSL_SMAX, GLSL_UMAX, GLSL_UMIN, less_or_zero, Inst, ModMeta, OP_BITCAST, OP_COMPOSITE_EXTRACT,
     OP_COPY_OBJECT, OP_EXT_INST, OP_FNEGATE, OP_FORD_LT, OP_ISUB, OP_LOGICAL_AND, OP_LOGICAL_OR,
     OP_SELECT, OP_SWITCH, OP_UGT_EQ, OP_ULE, OP_ULT, build_cfg, def_id, encode, find_functions,
     in_order, lca, merge_insert_pos, ops_of, scan_meta, to_bytes,
@@ -204,12 +204,7 @@ fn hoist_view_bounds(bytes: &[u8]) -> Option<Vec<u8>> {
             let (_, pos) = place_for(uses);
             let wm1 = meta.u32_const(width - 1, &mut bound, &mut new_consts);
             let r_lim = if meta.glsl_id != 0 {
-                let (r_cap, lim) = (bound, bound + 1);
-                bound += 2;
-                let slot = insert_before.entry(pos).or_default();
-                slot.push(encode(OP_EXT_INST, &[meta.u32_ty, r_cap, meta.glsl_id, GLSL_UMAX, reach_id, wm1]));
-                slot.push(encode(OP_ISUB, &[meta.u32_ty, lim, r_cap, wm1]));
-                lim
+                less_or_zero(&meta, reach_id, wm1, &mut bound, insert_before.entry(pos).or_default())
             } else {
                 let w_c = meta.u32_const(width, &mut bound, &mut new_consts);
                 let z_c = meta.u32_const(0, &mut bound, &mut new_consts);
@@ -323,7 +318,6 @@ const GLSL_TRUNC: u32 = 3;
 const GLSL_FLOOR: u32 = 8;
 const GLSL_CEIL: u32 = 9;
 const GLSL_SMIN: u32 = 39;
-const GLSL_SMAX: u32 = 42;
 const GLSL_PACK_HALF2X16: u32 = 58;
 const GLSL_UNPACK_HALF2X16: u32 = 62;
 const GLSL_FIND_ILSB: u32 = 73;

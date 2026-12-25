@@ -22,6 +22,13 @@ pub(super) fn range_mask(words: [u32; 4], index: u64, offset: u64, lane: usize, 
     in_range(&Vsharp::from_words(words), &access)
 }
 
+/// Whether an indexed *load* of a view without a length starts past 4 GiB: the translation answers 0 there
+/// (`load_bounds.rs::index_in`) instead of reading at the wrapped offset of [`buffer_at`]. No buffer is that long.
+pub(super) fn starts_past_4g(words: [u32; 4], index: u64, stride: u64) -> bool {
+    let room = if crate::emitter::guard_spv::signed_bounds() { 1 << 31 } else { 1u64 << 32 };
+    words[2] == u32::MAX && stride > 0 && index * stride + stride > room
+}
+
 /// The address of a buffer access: `base` plus the byte offset `index * stride + voffset +
 /// inst_offset + soffset` taken mod 2^32. The translation holds a view's byte offset as a `u32`
 /// (`memory.rs::byte_offset`: no view the title makes reaches 4 GiB), and the fake memory's random
@@ -230,7 +237,8 @@ impl Native<'_> {
                 let n = if name.contains("format_") && stride != 0 { n.min((stride / 4).max(1) as u32) } else { n };
                 let words = [w(0), w(1), w(2), w(3)];
                 let (bytes, whole) = match sub { Some((b, _)) => (b, true), None => (0, name.contains("format_")) };
-                let mask = range_mask(words, index, voff + u64::from(*offset), self.lane, n, bytes, whole);
+                let past = *idxen && name.starts_with("buffer_load") && starts_past_4g(words, index, stride);
+                let mask = if past { 0 } else { range_mask(words, index, voff + u64::from(*offset), self.lane, n, bytes, whole) };
                 let mut at = super::native_mem::buffer_at(base, index * stride + voff + u64::from(*offset) + soff);
                 // `ARCHDIFF_MUBUF_ALIGN=1`: a dword access drops the offset's two low bits, as the translation
                 // does (`view_direct::byte_pointer`); without it the reference reads the unaligned bytes.
@@ -345,7 +353,8 @@ impl Native<'_> {
             (false, false) => (0, 0),
         };
         let soff = if matches!(soffset, Operand::Scalar { code: NULL, .. } | Operand::Const(128)) { 0 } else { u64::from(self.read(soffset)?) };
-        let inside = range_mask(words, index, voff + u64::from(*offset), self.lane, 2, 0, true) != 0;
+        let inside = range_mask(words, index, voff + u64::from(*offset), self.lane, 2, 0, true) != 0
+            && !(*idxen && starts_past_4g(words, index, stride));
         // The fake bases carry the stamp's magic in their low dword and are 2 bytes off a dword: the
         // translation works in whole dwords from the base's own, which real tensors start on.
         let at = buffer_at(base & !3, index * stride + voff + u64::from(*offset) + soff);

@@ -9,8 +9,8 @@ use super::guard_dyn_match::{
     OP_CONVERT_U_TO_PTR, OP_IADD, OP_LOAD, OP_PHI, OP_UCONVERT,
 };
 use super::guard_spv::{
-    GLSL_UMAX, GLSL_UMIN, Inst, ModMeta, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_EXT_INST, OP_ISUB,
-    OP_LABEL, OP_SELECT, OP_SELECTION_MERGE, OP_UGT_EQ, OP_ULT, encode, rewrite_values,
+    GLSL_UMIN, Inst, ModMeta, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_EXT_INST, OP_ISUB,
+    OP_LABEL, OP_SELECT, OP_SELECTION_MERGE, OP_UGT_EQ, OP_ULT, encode, less_or_zero, rewrite_values,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -66,11 +66,7 @@ pub(super) fn emit_chain(
     };
     let em1 = meta.u32_const(max_end - 1, bound, new_consts);
     let m_lim = if meta.glsl_id != 0 {
-        let (cap, lim) = (*bound, *bound + 1);
-        *bound += 2;
-        pre.push(encode(OP_EXT_INST, &[meta.u32_ty, cap, meta.glsl_id, GLSL_UMAX, m_lr, em1]));
-        pre.push(encode(OP_ISUB, &[meta.u32_ty, lim, cap, em1]));
-        lim
+        less_or_zero(meta, m_lr, em1, bound, &mut pre)
     } else {
         let ec = meta.u32_const(max_end, bound, new_consts);
         let zc = meta.u32_const(0, bound, new_consts);

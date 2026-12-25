@@ -88,7 +88,9 @@ fn glsl(which: u32, a: &[Val]) -> Val {
             f(0).min(f(1))
         }),
         38 => int(a[0].u().min(a[1].u())),
+        39 => int((a[0].u() as i32).min(a[1].u() as i32) as u32),
         41 => int(a[0].u().max(a[1].u())),
+        42 => int((a[0].u() as i32).max(a[1].u() as i32) as u32),
         40 | 80 => float(if f(0).is_nan() {
             f(1)
         } else if f(1).is_nan() {

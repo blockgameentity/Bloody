@@ -48,6 +48,7 @@ pub(super) fn is_id_annotation(op: u32) -> bool {
 pub(super) const GLSL_FABS: u32 = 4;
 pub(super) const GLSL_UMIN: u32 = 38;
 pub(super) const GLSL_UMAX: u32 = 41;
+pub(super) const GLSL_SMAX: u32 = 42;
 
 #[derive(Clone, Copy)]
 pub(super) struct Inst {
@@ -101,6 +102,32 @@ pub(super) fn encode(op: u32, ops: &[u32]) -> Vec<u32> {
     v.push((((ops.len() + 1) as u32) << 16) | op);
     v.extend_from_slice(ops);
     v
+}
+
+/// `VICTORY_CHEAP_BOUNDS` (default on, `=0` = the older forms; keyed): the shapes of the range checks NVIDIA's compiler
+/// turns into few instructions. Every unsigned spelling of `max(x - c, 0)` (`max(x, c) - c`, `x - min(x, c)`, a compare and
+/// a select) becomes eight, a 64-bit subtraction and its clamp; the signed one two. A length past `i32::MAX` is what the
+/// flat guard never answers ([`super::ptr_flat`]), so under it the signed form says the same.
+pub(crate) fn cheap_bounds() -> bool {
+    super::switch::default_on("VICTORY_CHEAP_BOUNDS")
+}
+
+/// Whether a guard's lengths are at most `i32::MAX`, so that [`cheap_bounds`] may subtract signed.
+pub(crate) fn signed_bounds() -> bool {
+    // Unit tests lay out no flat table: `ARCHDIFF_SIGNED_BOUNDS=1` runs them with this form all the same, over a reach
+    // cut at `i32::MAX`; any other value only cuts the reach (what still differs then is the cut, not this form).
+    let asked = cfg!(test) && std::env::var_os("ARCHDIFF_SIGNED_BOUNDS").is_some_and(|v| v == "1");
+    cheap_bounds() && (asked || super::ptr_flat::enabled())
+}
+
+/// `max(x - c, 0)` into `out`, where `x` is a guard's length: the id of the result.
+pub(super) fn less_or_zero(meta: &ModMeta, x: u32, c: u32, bound: &mut u32, out: &mut Vec<Vec<u32>>) -> u32 {
+    let (cut, less) = (*bound, *bound + 1);
+    *bound += 2;
+    let max = if signed_bounds() { GLSL_SMAX } else { GLSL_UMAX };
+    out.push(encode(OP_EXT_INST, &[meta.u32_ty, cut, meta.glsl_id, max, x, c]));
+    out.push(encode(OP_ISUB, &[meta.u32_ty, less, cut, c]));
+    less
 }
 
 pub(super) struct ModMeta {

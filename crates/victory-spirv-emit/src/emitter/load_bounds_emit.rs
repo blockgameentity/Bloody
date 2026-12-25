@@ -156,9 +156,7 @@ impl<'a> Emitter<'a> {
         let bounded = b.logical_and(bool_, is_view, has_len);
         let len = b.select(u32_, bounded, byte_len, unb);
         let three = b.constant_u32(3);
-        let over = b.ugt(bool_, len, three);
-        let less = b.isub(u32_, len, three);
-        let lim = b.select(u32_, over, less, zero32);
+        let lim = self.less_or_zero(b, len, three);
         let keep = b.constant_u32(!3);
         let lim4 = b.bitwise_and(u32_, len, keep);
         // This body is emitted after `main`, so whether any call site reads the element count is

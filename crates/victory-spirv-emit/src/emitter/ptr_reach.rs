@@ -48,7 +48,14 @@ impl Emitter<'_> {
             return b.select(self.types.u32_, live, all, zero);
         }
         let fn_id = *self.helpers.reach.get_or_insert_with(|| b.id());
-        b.call(self.types.u32_, fn_id, &[addr])
+        let reach = b.call(self.types.u32_, fn_id, &[addr]);
+        if cfg!(test) && std::env::var_os("ARCHDIFF_SIGNED_BOUNDS").is_some() && !super::ptr_flat::enabled() {
+            // As the flat guard answers: at most `i32::MAX`.
+            let most = b.constant_u32(i32::MAX as u32);
+            let long = b.ugt(self.types.bool_, reach, most);
+            return b.select(self.types.u32_, long, most, reach);
+        }
+        reach
     }
 
     /// The call `ptr_check_root_reach(slot)`: the reach of parameter-block slot `slot`'s value.

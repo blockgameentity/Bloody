@@ -127,6 +127,9 @@ pub(super) const FIELD_FORMAT: u32 = 6;
 /// (`ptr_check_reach`), so a load takes its inline bound from the same call.
 pub(super) const FIELD_REACH: u32 = 7;
 
+/// Not a field of the helper: the key [`Emitter::element_starts`] is cached under.
+const ELEMENT_STARTS: u32 = u32::MAX;
+
 /// Where a raw bound's byte length comes from.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Len {
@@ -331,6 +334,17 @@ impl<'a> Emitter<'a> {
             let elems = self.view_field(b, view, FIELD_ELEMS);
             return b.ult(bool_, index, elems);
         }
+        if super::guard_spv::cheap_bounds() {
+            let starts = self.element_starts(b, view);
+            let stride = self.view_stride(b, view);
+            let u32_ = self.types.u32_;
+            let wide = b.umul_extended(self.types.u32_pair, index, stride);
+            let (start, over) = (b.composite_extract(u32_, wide, 0), b.composite_extract(u32_, wide, 1));
+            let zero = b.constant_u32(0);
+            let fits = b.iequal(bool_, over, zero);
+            let inside = b.ult(bool_, start, starts);
+            return b.logical_and(bool_, fits, inside);
+        }
         let u64_ = b.int(64, false);
         let stride = self.view_stride(b, view);
         let len = self.view_field(b, view, FIELD_LEN);
@@ -341,6 +355,41 @@ impl<'a> Emitter<'a> {
         let end = b.iadd(u64_, start, stride);
         let inside = b.ule(bool_, end, len);
         b.logical_or(bool_, free, inside)
+    }
+
+    /// `max(len - cut, 0)` of a view's length, for a comparison with a byte offset. Under the flat guard an offset past
+    /// `i32::MAX` is refused by the guard whatever the view says, so the length is cut there and subtracted signed
+    /// ([`super::guard_spv::cheap_bounds`]).
+    pub(super) fn less_or_zero(&mut self, b: &mut Builder, len: Id, cut: Id) -> Id {
+        let (u32_, bool_) = (self.types.u32_, self.types.bool_);
+        let zero = b.constant_u32(0);
+        if !super::guard_spv::signed_bounds() {
+            let over = b.ugt(bool_, len, cut);
+            let less = b.isub(u32_, len, cut);
+            return b.select(u32_, over, less, zero);
+        }
+        let most = b.constant_u32(i32::MAX as u32);
+        let long = b.ugt(bool_, len, most);
+        let len = b.select(u32_, long, most, len);
+        let less = b.isub(u32_, len, cut);
+        let some = b.sgt(bool_, less, zero);
+        b.select(u32_, some, less, zero)
+    }
+
+    /// How many byte offsets of the view a whole element can start at: `max(len - (stride - 1), 0)`, once a block. A view
+    /// without a length has nearly all of what the guard admits ([`Self::less_or_zero`]).
+    fn element_starts(&mut self, b: &mut Builder, view: TableView) -> Id {
+        if let Some(&(_, v)) = self.bounds.fields.iter().find(|(key, _)| *key == (view.call, ELEMENT_STARTS)) {
+            return v;
+        }
+        let u32_ = self.types.u32_;
+        let stride = self.view_stride(b, view);
+        let len = self.view_field(b, view, FIELD_LEN);
+        let one = b.constant_u32(1);
+        let tail = b.isub(u32_, stride, one);
+        let starts = self.less_or_zero(b, len, tail);
+        self.bounds.fields.push(((view.call, ELEMENT_STARTS), starts));
+        starts
     }
 
     /// The range condition of a buffer load, or `None` when nothing bounds it.
@@ -543,4 +592,30 @@ impl<'a> Emitter<'a> {
         }
     }
 
+}
+
+#[cfg(test)]
+mod element_tests {
+    /// `index_in`'s arithmetic, as emitted, against `(index + 1) * stride <= len` in 64 bits.
+    #[test]
+    fn the_element_check_says_what_the_64_bit_one_does() {
+        let signed = |len: u32, tail: u32| (len.min(i32::MAX as u32).wrapping_sub(tail) as i32).max(0) as u32;
+        let unsigned = |len: u32, tail: u32| len.saturating_sub(tail);
+        let lens = [0u32, 1, 3, 4, 15, 16, 17, 47, 48, 64, 65_540, 172_800, 0x3fff_ffff, 0x7fff_fff0, 0x7fff_ffff];
+        let strides = [1u32, 2, 4, 12, 16, 48, 64, 255, 2048, 0x00ff_ffff];
+        for len in lens {
+            for stride in strides {
+                let last: u32 = len / stride;
+                let far = [0, 1, 2, last.saturating_sub(1), last, last + 1, u32::MAX / stride, (u32::MAX / stride).saturating_add(1), 1 << 31, u32::MAX];
+                for index in far {
+                    let want = (u64::from(index) + 1) * u64::from(stride) <= u64::from(len);
+                    let wide = u64::from(index) * u64::from(stride);
+                    for starts in [signed(len, stride - 1), unsigned(len, stride - 1)] {
+                        let got = wide >> 32 == 0 && (wide as u32) < starts;
+                        assert_eq!(got, want, "len {len} stride {stride} index {index}");
+                    }
+                }
+            }
+        }
+    }
 }
