@@ -83,6 +83,11 @@ pub(crate) fn force_structured_offen(on: Option<bool>) {
     STRUCT_FORCE.with(|f| f.set(on));
 }
 
+/// `VICTORY_ELEMS_DIV=1`: an indexed load is checked against `len / stride`, divided at run time (the old form; keyed).
+fn elems_by_division() -> bool {
+    std::env::var_os("VICTORY_ELEMS_DIV").is_some_and(|v| v == "1")
+}
+
 /// `VICTORY_BOUNDS_STRUCT_OFFEN=0` turns off the structured-view rule (see `Bound::loose`): on by default.
 pub(crate) fn structured_offen() -> bool {
     STRUCT_FORCE.with(Cell::get).unwrap_or_else(|| std::env::var("VICTORY_BOUNDS_STRUCT_OFFEN").map_or(true, |v| v != "0"))
@@ -282,7 +287,7 @@ impl<'a> Emitter<'a> {
             }
             None => reach,
         };
-        self.view_bound = Some(super::view_direct::ViewBound { base: view.addr, len });
+        self.view_bound = Some(super::view_direct::ViewBound { base: view.addr, len, row: None });
     }
 
     /// Field `k` of the view's helper result, extracted once per block.
@@ -318,6 +323,26 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Whether element `index` lies whole in the view: `(index + 1) * stride <= len` in 64 bits, or no length to
+    /// check. The same as `index < len / stride`, whose division is ~20 machine instructions a view.
+    fn index_in(&mut self, b: &mut Builder, view: TableView, index: Id) -> Id {
+        let bool_ = self.types.bool_;
+        if elems_by_division() {
+            let elems = self.view_field(b, view, FIELD_ELEMS);
+            return b.ult(bool_, index, elems);
+        }
+        let u64_ = b.int(64, false);
+        let stride = self.view_stride(b, view);
+        let len = self.view_field(b, view, FIELD_LEN);
+        let none = b.constant_u32(UNBOUNDED);
+        let free = b.iequal(bool_, len, none);
+        let [index, stride, len] = [index, stride, len].map(|v| b.uconvert(u64_, v));
+        let start = b.imul(u64_, index, stride);
+        let end = b.iadd(u64_, start, stride);
+        let inside = b.ule(bool_, end, len);
+        b.logical_or(bool_, free, inside)
+    }
+
     /// The range condition of a buffer load, or `None` when nothing bounds it.
     pub(super) fn load_bound(
         &mut self,
@@ -333,8 +358,7 @@ impl<'a> Emitter<'a> {
             AccessBase::Table(_) => {
                 let view = inputs.view?;
                 if let Some(index) = inputs.index {
-                    let elems = self.view_field(b, view, FIELD_ELEMS);
-                    let all = b.ult(bool_, index, elems);
+                    let all = self.index_in(b, view, index);
                     return Some(Bound { all: Some(all), raw: None, loose: None });
                 }
                 let raw = self.raw_of(b, inputs.rel, inputs.rel_const, Len::View(view));

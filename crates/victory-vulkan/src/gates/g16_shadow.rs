@@ -29,7 +29,7 @@ use super::g14_spv::{dump_views, load_real};
 use super::{opted_in, say};
 use crate::pipeline::{Bound, Layout, POINTER_CHECK_SLOT, Pipeline, write_compute_parameters};
 use crate::sanitize::{ImportTable, MAX_ENTRIES, TABLE_BYTES};
-use crate::sanitize_publish::{COUNTER_AT, FLAG_AT, HEADER_BYTES, HEAP_BYTES, SLOT_BYTES};
+use crate::sanitize_publish::{COUNTER_AT, FLAG_AT, HEADER_BYTES, HEAP_BYTES, SLOTS_AT};
 
 /// Alignment the shadow keeps: `lead = start & (KEEP - 1)` (the shadow's `device::KEEP_ALIGN`).
 const KEEP: u64 = 256;
@@ -120,9 +120,10 @@ fn run(c: &Ctx<'_>, spec: &Spec, target: usize, skew: u64, mode: Mode) -> Result
     }
     let table = ImportTable::of(ranges);
     assert!(table.len() <= MAX_ENTRIES && table.dropped() == 0);
-    let mut g = vec![0u8; HEADER_BYTES + SLOT_BYTES];
-    g[0..8].copy_from_slice(&(guard.addr + HEADER_BYTES as u64).to_le_bytes());
-    g[HEADER_BYTES..HEADER_BYTES + TABLE_BYTES].copy_from_slice(bytemuck::cast_slice(&table.words()));
+    let mut g = vec![0u8; HEAP_BYTES];
+    crate::sanitize_publish::put_flat(&mut g, &table.pairs());
+    g[0..8].copy_from_slice(&(guard.addr + SLOTS_AT as u64).to_le_bytes());
+    g[SLOTS_AT..SLOTS_AT + TABLE_BYTES].copy_from_slice(bytemuck::cast_slice(&table.words()));
     put(dev, stage, &guard, false, 0, &g)?;
     let param_off = write_compute_parameters(&[(0, tables[0].addr), (1, tables[1].addr), (POINTER_CHECK_SLOT, guard.addr)]);
     let ms = time_dispatch(dev, c.layout, c.bound, c.pipe, param_off, spec.groups, c.period)?;

@@ -187,7 +187,7 @@ impl Emitter<'_> {
             let end = b.select(u32_, overflow, max, extended);
             let zero = b.constant_u32(0);
             let len = b.select(u32_, fits, end, zero);
-            self.view_bound = Some(super::view_direct::ViewBound { base: base_u64, len });
+            self.view_bound = Some(super::view_direct::ViewBound { base: base_u64, len, row: None });
         }
         Access { base_u64, offset, ..*a }
     }

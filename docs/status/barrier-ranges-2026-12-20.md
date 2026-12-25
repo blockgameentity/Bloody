@@ -104,3 +104,10 @@ Read: `barrier_ranges_{dropped,judged,keep_*}`, `dispatch_access.{resolved,bail_
 `barrier_title_*`, `barrier_calls` per world frame, `perf gpu` ms/frame and the top-40 deltas, the lit-world
 pictures unchanged against plain (`compare` AE), no Xid and no timeline freeze. `dispatch_access.bail_*` says
 which assumption loses the most dispatches; `keep_other_work` says how much is held back by draws.
+
+## 6. Census on a live load (w273, 2026-12-25): a dead end
+
+`VICTORY_BARRIER_RANGES=census`, one load without a warm: of 1,692,717 title barriers the planner may judge **33,527 (2 %)** and
+would have dropped **0**. The rest are held back by work it does not judge, and most are already scoped or narrowed by the
+ledger. Dispatches with known ranges 1.45M, unknown 4.2M (3.97M of them `bail_program`: bindless programs). Do not enable it and do
+not measure it again; a barrier that costs time here has to be made cheaper, not dropped by address ranges.

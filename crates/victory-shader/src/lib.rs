@@ -15,6 +15,7 @@ pub mod dxil;
 pub mod emit;
 pub mod float_mode;
 pub mod guard_dir;
+pub mod guard_flat;
 pub mod guard_runs;
 pub mod spv_features;
 pub mod interlock;

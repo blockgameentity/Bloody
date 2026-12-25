@@ -33,6 +33,10 @@ impl<'a> Emitter<'a> {
             let ok = self.smem_whole_ok(b, view, at, n);
             let base = if self.view_direct() {
                 self.bind_bounded_view(b, view, Some(ok));
+                let row = self.smem_row(inst, table_addr, offset_const, n);
+                if let Some(bound) = &mut self.view_bound {
+                    bound.row = row;
+                }
                 view.addr
             } else {
                 self.bound_base(b, view.addr, Some(ok))
@@ -68,6 +72,10 @@ impl<'a> Emitter<'a> {
                 own[usize::from(k)] = self.dword_ok(b, &mut bound, k);
             }
             masks.push((k, own[usize::from(leader)]));
+        }
+        let row = self.smem_row(inst, table_addr, offset_const, n);
+        if let Some(bound) = &mut self.view_bound {
+            bound.row = row;
         }
         self.guarded_load_u64(b, base, offset, n, |k| Reg::S(code.wrapping_add(k)))?;
         self.mask_loaded(b, &masks, |k| Reg::S(code.wrapping_add(k)));
@@ -227,13 +235,13 @@ mod tests {
             .collect()
     }
 
-    /// The slot record is one dword and one `uvec4`, both `Aligned 4`, and the module is valid.
+    /// The slot record is two `uvec4`s on 16 bytes, and the module is valid.
     #[test]
     fn a_descriptor_record_is_two_loads() {
         for load in [1, 2] {
             let m = module(true, 0, load, 0);
             let loads = aligned_loads(&m);
-            assert_eq!(loads.iter().filter(|l| **l == (4, 4)).count(), 1, "{loads:?}");
+            assert_eq!(loads.iter().filter(|l| **l == (4, 16)).count(), 2, "{loads:?}");
             assert_eq!(crate::validate::validate(&m).reason(), None);
         }
     }

@@ -101,6 +101,8 @@ pub(crate) fn enabled() -> bool {
 pub(crate) struct ViewBound {
     pub base: Id,
     pub len: Id,
+    /// The access is into a constant buffer, and this is its offset modulo 16 (`wide_loads.rs`).
+    pub row: Option<u32>,
 }
 
 /// Format code field index in `resolve_table_view{_root}`'s returned struct.
@@ -140,10 +142,13 @@ const _: () = assert!(
 
 impl Emitter<'_> {
     /// Reads the record at `table_u64 + table_off` (`base`: the table as a dword array) in two
-    /// loads: the tag, and a `uvec4` over `+12..+28` (nothing past the 28 bytes the guard admits).
+    /// loads: its halves ([`Self::slot_halves`]), or without `VICTORY_WIDE_LOADS` the tag, and a `uvec4` over `+12..+28` (nothing past the 28 bytes the guard admits).
     /// `Aligned 4` is all that may be claimed: the load runs before the tag is known, and an
     /// untagged V# is only dword aligned.
     pub(super) fn slot_record(&mut self, b: &mut Builder, base: Id, table_u64: Id, table_off: Id) -> SlotRecord {
+        if super::wide_loads::enabled() {
+            return self.slot_halves(b, table_u64, table_off);
+        }
         let u32_ = self.types.u32_;
         let tag_ptr = self.dword_pointer(b, base, table_off, 0);
         let tag = b.load_aligned(u32_, tag_ptr, DWORD);
@@ -246,7 +251,7 @@ impl Emitter<'_> {
     /// (`root`, whose value `base` is) its reach.
     pub(crate) fn bind_view(&mut self, b: &mut Builder, view: Option<View>, root: Option<Address>, base: Id) {
         self.view_bound = match (view, root) {
-            (Some(v), _) => Some(ViewBound { base: v.base, len: v.len }),
+            (Some(v), _) => Some(ViewBound { base: v.base, len: v.len, row: None }),
             (None, Some(a)) if Self::bounded_root(a) => match self.parameter_slot(a.param) {
                 Ok(slot) => Some(ViewBound {
                     base,
@@ -255,6 +260,7 @@ impl Emitter<'_> {
                     } else {
                         self.root_reach(b, slot)
                     },
+                    row: None,
                 }),
                 Err(_) => None,
             },
@@ -340,8 +346,11 @@ impl Emitter<'_> {
         b.label(then_label);
         self.block = then_label;
         let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, ty);
-        let values: Vec<Id> = (0..u32::from(n / width))
-            .map(|k| {
+        let row = self.view_bound.and_then(|v| v.row);
+        let values: Vec<Id> = if let Some(row) = row {
+            self.load_rows(b, base, offset, row, n)
+        } else {
+            (0..u32::from(n / width)).map(|k| {
                 let at = match (k, b.int32_value(offset)) {
                     (0, _) => offset,
                     (_, Some(c)) => b.constant_u32(c.wrapping_add(16 * k)),
@@ -353,7 +362,8 @@ impl Emitter<'_> {
                 let at = self.byte_pointer(b, ptr_ty, base, at);
                 b.load_aligned(ty, at, DWORD)
             })
-            .collect();
+            .collect()
+        };
         b.branch(merge_block);
         b.label(merge_label);
         self.block = merge_label;

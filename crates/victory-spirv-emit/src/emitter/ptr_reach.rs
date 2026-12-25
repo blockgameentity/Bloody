@@ -115,6 +115,12 @@ impl Emitter<'_> {
         self.block = function.entry.label;
         self.decls_at = Some(b.function_len());
         let addr = params[0];
+        if let Some(regs) = self.guard_regs.filter(|_| super::ptr_flat::enabled()) {
+            let reach = self.flat_reach(b, regs, addr);
+            b.return_value(reach);
+            b.end_function(function);
+            return;
+        }
         let zero64 = b.constant_u64(0);
         // The end of the range holding `addr`, 0 while none is found.
         let end_var = self.new_variable(b, u64_);
@@ -276,7 +282,8 @@ impl Emitter<'_> {
     pub(crate) fn reach_control(&self) -> u32 {
         use victory_spirv::enums::function_control::{DONT_INLINE, INLINE};
         let control = self.helper_control();
-        if control == DONT_INLINE && fuse_enabled() { INLINE } else { control }
+        // The flat form is a dozen instructions: a call costs more than its body.
+        if control == DONT_INLINE && (fuse_enabled() || self.guard_flat()) { INLINE } else { control }
     }
 
     /// The search for the range that holds `addr`: the last entry with `base <= addr` (the table is sorted by

@@ -27,13 +27,18 @@
 //!
 //! A slot is rewritten only [`GENERATIONS`] publishes later (publishes are at
 //! most one per submission), far past any dispatch that read its pointer.
+//!
+//! Between the header and the slots lies the flat page table ([`victory_shader::guard_flat`]), the one a shader reads unless
+//! `VICTORY_GUARD_FLAT=0`. Each of its words is a whole answer, so it is changed in place, before the pointer flips.
+
+use victory_shader::guard_flat;
 
 use crate::sanitize::TABLE_BYTES;
 
 /// Table slots kept in rotation.
 pub const GENERATIONS: usize = 128;
 
-/// Bytes ahead of the first slot: the header.
+/// Bytes of the header.
 pub const HEADER_BYTES: usize = 256;
 
 /// Where the header's refused-access counter is, one `u32`.
@@ -45,14 +50,44 @@ pub const FLAG_AT: usize = 12;
 /// Bytes of one slot: [`TABLE_BYTES`] rounded to a cache-friendly multiple.
 pub const SLOT_BYTES: usize = TABLE_BYTES.next_multiple_of(256);
 
+/// Where the first slot is: after the flat table, which has to be near the header.
+pub const SLOTS_AT: usize = guard_flat::AT + guard_flat::PAGES * 4;
+
 /// Bytes of the whole heap the publisher needs.
-pub const HEAP_BYTES: usize = HEADER_BYTES + GENERATIONS * SLOT_BYTES;
+pub const HEAP_BYTES: usize = SLOTS_AT + GENERATIONS * SLOT_BYTES;
+
+const _: () = assert!(HEADER_BYTES <= guard_flat::AT && SLOTS_AT.is_multiple_of(256));
+
+/// Writes the flat table of `ranges` (sorted, disjoint `(base, span)`) into the zeroed heap image `heap`: for a fixture
+/// that lays the heap out by hand.
+pub fn put_flat(heap: &mut [u8], ranges: &[(u64, u64)]) {
+    guard_flat::update(&[], ranges, |page, word| {
+        heap[guard_flat::AT + page * 4..][..4].copy_from_slice(&word.to_le_bytes());
+    });
+}
+
+/// Says once when the flat table cannot answer for all of a
+/// range: its first bytes, or those past 64 GiB, are refused.
+fn warn_if_off_grid(ranges: &[(u64, u64)]) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if let Some((base, span)) = ranges.iter().find(|(b, s)| !victory_shader::guard_flat::whole(*b, *s)) {
+        SAID.call_once(|| {
+            tracing::warn!(
+                base = format_args!("{base:#x}"),
+                span = format_args!("{span:#x}"),
+                "the guard's flat table refuses a part of this import (not on a 64 KiB page, or past 64 GiB): VICTORY_GUARD_FLAT=0"
+            );
+        });
+    }
+}
 
 /// The header and the rotating slots, over a host-visible mapping.
 pub struct Publisher {
     mapped: usize,
     address: u64,
     published: u64,
+    /// The ranges the flat table holds.
+    flat: Vec<(u64, u64)>,
 }
 
 impl Publisher {
@@ -63,9 +98,12 @@ impl Publisher {
     /// `mapped` must be a live, writable, 8-byte-aligned mapping of
     /// [`HEAP_BYTES`] bytes that outlives the publisher.
     pub unsafe fn new(mapped: usize, address: u64) -> Self {
-        // SAFETY: the caller's mapping covers the header.
-        unsafe { std::ptr::write_bytes(mapped as *mut u8, 0, HEADER_BYTES) };
-        Self { mapped, address, published: 0 }
+        // SAFETY: the caller's mapping covers the header and the flat table.
+        unsafe {
+            std::ptr::write_bytes(mapped as *mut u8, 0, HEADER_BYTES);
+            std::ptr::write_bytes((mapped + guard_flat::AT) as *mut u8, 0, guard_flat::PAGES * 4);
+        }
+        Self { mapped, address, published: 0, flat: Vec::new() }
     }
 
     /// The mapped header (for `devmem_bitmap`).
@@ -94,7 +132,17 @@ impl Publisher {
 
     /// Byte offset of the slot generation `n` lives in.
     pub fn slot_offset(n: u64) -> usize {
-        HEADER_BYTES + (n as usize % GENERATIONS) * SLOT_BYTES
+        SLOTS_AT + (n as usize % GENERATIONS) * SLOT_BYTES
+    }
+
+    /// Changes the flat table into the one of `ranges` (sorted, disjoint `(base, span)`): each page whose range changed
+    /// gets its final word in one store.
+    pub fn publish_flat(&mut self, ranges: Vec<(u64, u64)>) {
+        warn_if_off_grid(&ranges);
+        let table = (self.mapped + guard_flat::AT) as *mut u32;
+        // SAFETY: `update` names pages below `PAGES`, inside the mapping (`HEAP_BYTES`), 4-byte aligned.
+        guard_flat::update(&self.flat, &ranges, |page, word| unsafe { table.add(page).write_volatile(word.to_le()) });
+        self.flat = ranges;
     }
 
     /// Writes `words` into the next slot, then makes it current. Returns the
@@ -213,9 +261,35 @@ mod tests {
     }
 
     #[test]
+    fn the_flat_table_follows_the_ranges_in_place() {
+        let (_keep, at) = heap();
+        // SAFETY: as above.
+        let mut p = unsafe { Publisher::new(at, 0x2000_0000) };
+        let reach = |addr: u64| {
+            // SAFETY: the flat table lies inside the heap.
+            let table = unsafe { std::slice::from_raw_parts((at + guard_flat::AT) as *const u32, guard_flat::PAGES) };
+            guard_flat::reach(table, addr)
+        };
+        let (a, b) = ((0x1000_0000, 0x4_0000), (0x2000_0000, 0x2_0000));
+        p.publish_flat(vec![a, b]);
+        assert_eq!((reach(a.0 + 8), reach(b.0), reach(a.0 + a.1)), (0x3_fff8, 0x2_0000, 0));
+        // One goes, the other grows; the tables' own slots do not touch it.
+        p.publish_flat(vec![(b.0, 0x8_0000)]);
+        for n in 0..GENERATIONS as u32 + 1 {
+            p.publish(&table_of(n));
+        }
+        assert_eq!((reach(a.0 + 8), reach(b.0 + 0x7_fffc), reach(b.0 + 0x8_0000)), (0, 4, 0));
+        let mut image = vec![0u8; HEAP_BYTES];
+        put_flat(&mut image, &[(b.0, 0x8_0000)]);
+        // SAFETY: as above.
+        let table = unsafe { std::slice::from_raw_parts((at + guard_flat::AT) as *const u8, guard_flat::PAGES * 4) };
+        assert!(image[guard_flat::AT..SLOTS_AT] == *table, "the fixtures' table is the published one");
+    }
+
+    #[test]
     fn slots_fit_the_heap_and_do_not_overlap_the_header() {
         assert!(SLOT_BYTES >= TABLE_BYTES);
-        assert_eq!(Publisher::slot_offset(0), HEADER_BYTES);
+        assert_eq!(Publisher::slot_offset(0), SLOTS_AT);
         assert_eq!(Publisher::slot_offset(GENERATIONS as u64 - 1) + SLOT_BYTES, HEAP_BYTES);
         assert!(COUNTER_AT + 4 <= HEADER_BYTES);
     }

@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use victory_shader::guard_dir;
+use victory_shader::{guard_dir, guard_flat};
 use victory_shader::ir::Reg;
 use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
 
@@ -243,7 +243,10 @@ impl Hooks for Mem {
             assert!(address + u64::from(bytes) <= TABLE + 16 * self.entries);
         }
         let dir = TABLE + guard_dir::DIR_AT as u64..TABLE + (guard_dir::CELLS_AT + guard_dir::CELLS_BYTES) as u64;
-        let absent = if dir.contains(&address) { 0 } else { 0xAB };
+        let flat = guard_flat::AT as u64..(guard_flat::AT + 4 * guard_flat::PAGES) as u64;
+        assert!(!flat.contains(&address), "the flat table of a null header is not read");
+        let flat = HEADER + flat.start..HEADER + flat.end;
+        let absent = if dir.contains(&address) || flat.contains(&address) { 0 } else { 0xAB };
         (0..u64::from(bytes)).fold(0, |v, k| {
             v | u64::from(self.bytes.get(&(address + k)).copied().unwrap_or(absent)) << (8 * k)
         })
@@ -300,6 +303,11 @@ fn memory(table: &Table, count: u32, slot0: u64, header: u64) -> Mem {
         if *word != 0 {
             m.set(TABLE + guard_dir::CELLS_AT as u64 + 4 * i as u64, 4, u64::from(*word));
         }
+    }
+    let mut flat = vec![];
+    guard_flat::update(&[], table, |page, word| flat.push((page, word)));
+    for (page, word) in flat {
+        m.set(HEADER + (guard_flat::AT + 4 * page) as u64, 4, u64::from(word));
     }
     let mut widest: Vec<(u64, u64)> = table.clone();
     widest.sort_by_key(|(_, span)| std::cmp::Reverse(*span));
@@ -484,6 +492,31 @@ fn reach_with_the_directory_matches_the_ranges() {
     for snapshot in [false, true] {
         check_tables(snapshot, &tables, |n| n as u32);
     }
+}
+
+#[test]
+fn reach_with_the_flat_table_matches_the_ranges() {
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_GUARD_FLAT", "1") };
+    let mut tables = Vec::new();
+    for step in [0x4_0000, 0x28_0000, 0x80_0000, 0x1235_0000] {
+        tables.extend([3, 9, 64, 200].map(|n| paged_ranges(n, step, false)));
+        // Ends inside a page: the word holds bytes, not pages.
+        tables.push(paged_ranges(9, step, false).into_iter().map(|(b, s)| (b, s - 0x1230)).collect());
+    }
+    check_tables(true, &tables, |n| n as u32);
+    // Past the table's top nothing is admitted, whatever the ranges say; and nothing is read there.
+    let (module, regs) = build(true);
+    let v4 = regs.iter().find(|(r, _)| *r == Reg::V(4)).unwrap().1;
+    for base in [H + 0x1_0000, (1 << 48) | 0x1000_0000, 64 << 30, u64::MAX - 0x100] {
+        let table = vec![(0x1000_0000, 0x10_0000), (H + 0x1_0000, 0x10_0000)];
+        let mut mem = memory(&table, 2, base, HEADER);
+        mem.set(base + PROBE_OFFSET, 4, u64::from(SENTINEL));
+        let out = sim::run_hooked(&module, &[], &mut mem);
+        assert_eq!(out.vars.get(&v4).cloned(), Some(Val::Int(0)), "{base:#x}");
+    }
+    assert_eq!(control_of(&module, "ptr_check_reach"), Some(INLINE));
+    a_range_below_the_address_floor_gives_no_reach();
 }
 
 #[test]

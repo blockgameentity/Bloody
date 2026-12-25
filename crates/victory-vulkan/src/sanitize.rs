@@ -1,45 +1,11 @@
 //! The host's half of `VICTORY_PTR_CHECK`: the imported-range table the
 //! emitted guard reads, built from the ranges this backend actually imported.
 //!
-//! # What this is, and what it is not
-//!
-//! The SPIR-V half (`victory-spirv-emit`'s `emitter::ptr_check`) declares one
-//! push constant -- a `u64`, the device address of a 136-byte table the host
-//! owns -- and, per `guarded_load_u64`, scans the table's
-//! [`MAX_ENTRIES`] `(base, span)` pairs for one that holds the whole access.
-//! This module is that table: the merge rule (overlapping *and* adjacent
-//! ranges are one extent), the lookup, the bound the shader's scan is written
-//! to, and the encoder for the bytes it reads. None of it needs a device.
-//!
-//! What is *not* here, deliberately: the upload. The **layout** half is done
-//! (`f3455e3`): the guard's member sits at [`crate::command::POINTER_CHECK_OFFSET`]
-//! (128, past the title's own inline constants) and `pipeline::Layout`
-//! declares that range when the switch is on, so a checked shader and its
-//! layout agree and the driver accepts them. What is missing is the *value*:
-//! nothing in this backend sets a push constant for a draw yet --
-//! [`crate::stream::Command::PushConstants`] has no producer, because a
-//! console root argument reaches the shader through the descriptor-buffer
-//! parameter block (`pipeline::PARAMETERS_SET`), not through push constants.
-//! So a `VICTORY_PTR_CHECK=1` module's guard reads an **unwritten** word — it
-//! refuses every access (the console's zero, and `refused` counts it) rather
-//! than faulting, which is the safe direction. [`table`] and
-//! [`push_constant_words`] are the two calls that wiring needs. Also, the shader's scan is
-//! bounded at eight entries and a run imports thousands of ranges, so the
-//! table keeps the eight that cover the most bytes: an access into a dropped
-//! range is *refused* (the console's zero) rather than admitted, which is the
-//! safe direction and the reason [`ImportTable::dropped`] is reported rather
-//! than hidden.
-//!
-//! # The layout the shader scans
-//!
-//! | bytes | holds |
-//! |---|---|
-//! | `0 .. 128` | eight `(base, span)` `u64` pairs, little-endian, unused entries zero |
-//! | `128` | the entry count, one `u32` ([`ImportTable::len`]) |
-//! | `132` | the refused-access counter, one `u32` -- the shader's to increment |
-//!
-//! The entries are `u64` pairs inside the `u32[]` the module already
-//! declares: low dword first, which is what [`ImportTable::words`] writes.
+//! It holds the merge rule (overlapping *and* adjacent ranges are one extent), the lookup, the bound of the shader's
+//! search and the encoder of the bytes a shader reads: [`MAX_ENTRIES`] `(base, span)` `u64` pairs, the entry count, the
+//! refused-access counter, the hot pairs and the bucket directory ([`guard_dir`]). Ranges past the bound are dropped,
+//! widest kept, and counted ([`ImportTable::dropped`]): an access into one is refused, never admitted.
+//! `sanitize_publish` puts it, and the flat table shaders read by default, where the GPU sees it.
 
 use std::sync::LazyLock;
 
@@ -227,6 +193,11 @@ impl ImportTable {
     /// The merged ranges, in address order.
     pub fn ranges(&self) -> &[Range] {
         &self.ranges
+    }
+
+    /// [`Self::ranges`] as `(base, span)` pairs.
+    pub fn pairs(&self) -> Vec<(u64, u64)> {
+        self.ranges.iter().map(|r| (r.base, r.span)).collect()
     }
 
     /// How many merged ranges were left out because the shader's scan is
@@ -589,6 +560,7 @@ fn write_table(table: &mut Publisher, built: &ImportTable) {
     // (`sanitize_publish`).
     // The page directory first: a new import's pages are FULL before the table names it.
     crate::ptr_pagedir::publish(imports());
+    table.publish_flat(built.pairs());
     table.publish(&built.words());
 }
 

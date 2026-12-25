@@ -27,6 +27,11 @@ const RANGES: [(u64, u64); 4] = [
     (H + 0xC_0000, 0x1000),
 ];
 const FILL: u32 = 0xABAB_ABAB;
+/// The flat table's place ([`victory_shader::guard_flat`]); words not set read 0.
+const FLAT: std::ops::Range<u64> = {
+    use victory_shader::guard_flat::{AT, PAGES};
+    HEADER + AT as u64..HEADER + (AT + 4 * PAGES) as u64
+};
 
 struct Mem {
     bytes: BTreeMap<u64, u8>,
@@ -59,6 +64,11 @@ impl Mem {
         for (k, word) in dir.iter().chain(&cells).enumerate() {
             m.set(TABLE + (victory_shader::guard_dir::DIR_AT + 4 * k) as u64, 4, u64::from(*word));
         }
+        let mut flat = vec![];
+        victory_shader::guard_flat::update(&[], ranges, |page, word| flat.push((page, word)));
+        for (page, word) in flat {
+            m.set(FLAT.start + 4 * page as u64, 4, u64::from(word));
+        }
         m
     }
 }
@@ -73,8 +83,9 @@ impl Hooks for Mem {
     }
     fn load(&mut self, address: u64, bytes: u32) -> u64 {
         self.loads.push(address);
+        let fill = if FLAT.contains(&address) { 0 } else { FILL };
         (0..u64::from(bytes)).fold(0, |v, k| {
-            v | u64::from(self.bytes.get(&(address + k)).copied().unwrap_or(FILL.to_le_bytes()[(k % 4) as usize])) << (8 * k)
+            v | u64::from(self.bytes.get(&(address + k)).copied().unwrap_or(fill.to_le_bytes()[(k % 4) as usize])) << (8 * k)
         })
     }
     fn store(&mut self, address: u64, bytes: u32, value: u64) {
@@ -188,14 +199,26 @@ fn the_directory_gives_the_per_access_verdicts() {
     unsafe { std::env::set_var("VICTORY_GUARD_DIR", "1") };
     // These ranges lie past the directory's span: the last bucket, always searched.
     the_snapshot_form_gives_the_per_access_verdicts();
-    // And low ones on 64 KiB pages (two in the first bucket, one over a bucket's edge, one off the page grid).
+    low_verdicts(0x1000);
+}
+
+#[test]
+fn the_flat_table_gives_the_per_access_verdicts() {
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_GUARD_FLAT", "1") };
+    low_verdicts(0);
+}
+
+/// Every range edge of a low table, against the ranges; the last range starts `odd` bytes into its page.
+fn low_verdicts(odd: u64) {
+    // Low ones on 64 KiB pages (two in the first bucket, one over a bucket's edge, one `odd`).
     const LOW: u64 = 2 << 32;
     let ranges = [
         (LOW + 0x1_0000, 0x4_0000),
         (LOW + 0x10_0000, 0x4_0000),
         (LOW + 0x7F_0000, 0x3_0000),
         (LOW + 0x100_0000, 0x1_0000),
-        (LOW + 0x200_1000, 0x1000),
+        (LOW + 0x200_0000 + odd, 0x1000),
     ];
     let mut yes = 0;
     for (base, span) in ranges {

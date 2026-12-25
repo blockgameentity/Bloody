@@ -86,6 +86,51 @@ fn a_view_that_ends_on_a_granule_reads_as_the_console_does() {
     }
 }
 
+fn wide(on: bool) {
+    // SAFETY: nextest runs each test in a process of its own.
+    unsafe { std::env::set_var("VICTORY_WIDE_LOADS", if on { "1" } else { "0" }) };
+}
+
+/// How many loads of a vector claim `align` bytes.
+fn claims(m: &[u8], align: u32) -> usize {
+    let list = victory_spirv::parse::parse(m).expect("it parses");
+    let vectors: Vec<u32> = list.iter().filter(|i| i.op == Op::TypeVector as u32).map(|i| i.operands[0]).collect();
+    list.iter()
+        .filter(|i| i.op == Op::Load as u32 && i.operands.len() == 5 && i.operands[3] == 2 && i.operands[4] == align)
+        .filter(|i| vectors.contains(&i.operands[0]))
+        .count()
+}
+
+/// `VICTORY_WIDE_LOADS`: a constant buffer's rows and the records are read whole, from any start in a row, and give the
+/// words of the narrow loads; a buffer that is not one keeps its dword alignment.
+#[test]
+fn rows_read_whole_are_the_words_read_one_by_one() {
+    rows(true);
+    crate::emitter::wide_loads::force_floor();
+    for (offset, computed) in [(0, None), (4, None), (8, None), (12, None), (16, None), (0, Some(16)), (4, Some(0)), (8, Some(0)), (12, Some(0))] {
+        let side = |on| {
+            wide(on);
+            module(offset, computed, vec![used(ResourceType::Cbv, 0)])
+        };
+        let (old, new) = (side(false), side(true));
+        assert_eq!((claims(&old, 16), claims(&old, 8)), (0, 0));
+        assert_eq!(claims(&new, 4), 0, "+{offset}");
+        for len in [0, 16, 32, 48] {
+            assert_eq!(loaded(&new, len), loaded(&old, len), "+{offset} {computed:?} len {len}");
+        }
+        // A buffer that breaks the rule: the row below it, never a load off its alignment. (The fixture imports 32
+        // bytes: from +16 such a buffer is refused.)
+        if computed.is_none() && offset < 16 {
+            let mut mem = Mem::new(48, true, true, DATA + 4);
+            sim::run_hooked(&new, &[], &mut mem);
+            let got: Vec<u64> = mem.stores.into_iter().filter(|s| s.0 != HEADER + 12).map(|s| s.1).take(4).collect();
+            assert_eq!(got, console(offset, 48), "+{offset}");
+        }
+        let records = claims(&{ wide(true); module(offset, computed, vec![used(ResourceType::Srv, 16)]) }, 16);
+        assert!(claims(&new, 16) + claims(&new, 8) > records, "+{offset}: more than the records'");
+    }
+}
+
 /// A view that ends inside a row: what is in range is never lost, and the rest of the row is the memory there.
 #[test]
 fn a_view_that_ends_inside_a_row_keeps_every_dword_in_range() {
@@ -124,7 +169,7 @@ fn a_leader_is_the_first_dword_of_its_granule() {
     assert_eq!(Granule::leaders(16, 12, 4), [0, 1, 1, 1]);
     assert_eq!(Granule::leaders(12, 4, 4), [0, 0, 2, 2]);
     assert_eq!(Granule::leaders(4, 0, 3), [0, 1, 2]);
-    assert_eq!(Granule::new(136), Granule { bytes: 136, pow2: 8 });
+    assert_eq!(Granule::new(ResourceType::Srv, 136), Granule { bytes: 136, pow2: 8, cbuffer: false });
 }
 
 /// A loop's counter keeps its residue when the step is a multiple of the modulus, and only then.

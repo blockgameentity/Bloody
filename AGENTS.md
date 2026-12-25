@@ -356,6 +356,9 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **The pointer guard finds its range with one read (2026-12-25, `VICTORY_GUARD_DIR`, default on, keyed; `=0` = binary search).** The search was half of a
   small kernel's GPU time (G21 `guard-hit` against `guard-miss`); w272 is 7 % shorter a frame than w270 at the same scene, one load a side. Every table slot
   now holds a bucket directory (`victory_shader::guard_dir`); a test that lays out a table by hand has none. `docs/status/guard-dir-2026-12-25.md`.
+- **The guard is now one word a page (2026-12-25, `VICTORY_GUARD_FLAT`, default on, keyed; `=0` = the directory above).** Longest path of five top kernels
+  16-28 % shorter, small kernels up to 23 % faster (offline). NVIDIA rules learned: keep a table within 8 MiB of its base register; write `max(a - b, 0)` signed (the unsigned
+  form is eight 64-bit instructions); a vector load below its natural alignment is split into 32-bit loads (`VICTORY_WIDE_LOADS`, default on). `docs/status/guard-flat-2026-12-25.md`.
 - **Looking inside a kernel:** `scripts/sass <out> <hash>...` = the driver's machine code, its mix and longest path. `VICTORY_REPEAT_PROBE=<n>
   VICTORY_GPU_MARKS=1` on a load, then `scripts/repeat-probe <run>` = cold / warm / doubled time of each dispatch (that load is ~14 % slower: no speed claims from it).
   `scripts/gpu-counters/run` = hardware counters; sampling needs root and has never been run.

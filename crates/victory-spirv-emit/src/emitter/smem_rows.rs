@@ -53,11 +53,13 @@ struct Granule {
     bytes: u32,
     /// The largest power of two in it: what an offset's residue survives a 32-bit wrap at.
     pow2: u32,
+    /// A constant buffer: the view starts on a row as well.
+    cbuffer: bool,
 }
 
 impl Granule {
-    fn new(bytes: u32) -> Granule {
-        Granule { bytes, pow2: 1 << bytes.trailing_zeros() }
+    fn new(kind: ResourceType, bytes: u32) -> Granule {
+        Granule { bytes, pow2: 1 << bytes.trailing_zeros(), cbuffer: kind == ResourceType::Cbv }
     }
 
     /// Per dword of an `n`-dword load, the first dword of the load in the same granule. `residue`: the
@@ -86,12 +88,13 @@ impl Emitter<'_> {
                 _ => return None,
             };
             // Two declarations of one slot: both must say the same.
-            if found.is_some_and(|f| f != bytes) {
+            let granule = Granule::new(u.kind, bytes);
+            if found.is_some_and(|f| f != granule) {
                 return None;
             }
-            found = Some(bytes);
+            found = Some(granule);
         }
-        found.map(Granule::new)
+        found
     }
 
     /// For each dword of this `n`-dword table load, the dword whose range check decides it too: itself where
@@ -106,15 +109,31 @@ impl Emitter<'_> {
             return None;
         }
         let granule = self.view_granule(table)?;
+        let (modulus, residue) = self.phase_in(inst, granule, at)?;
+        Some(Granule::leaders(modulus, residue, n))
+    }
+
+    /// Where in its row this `n`-dword load of a constant buffer starts, when that is known and the load is worth
+    /// widening (`wide_loads.rs`).
+    pub(super) fn smem_row(&mut self, inst: &Inst, table: Address, at: Option<u32>, n: u8) -> Option<u32> {
+        if n == 1 || !self.view_direct() || !self.offsets_unclamped() || !super::wide_loads::enabled() {
+            return None;
+        }
+        let granule = self.view_granule(table).filter(|g| g.cbuffer)?;
+        self.phase_in(inst, granule, at).map(|(_, residue)| residue)
+    }
+
+    /// The load's offset modulo the granule, or its power of two: `(modulus, residue)`.
+    fn phase_in(&mut self, inst: &Inst, granule: Granule, at: Option<u32>) -> Option<(u32, u32)> {
         if let Some(c) = at {
-            return Some(Granule::leaders(granule.bytes, (c & !3) % granule.bytes, n));
+            return Some((granule.bytes, (c & !3) % granule.bytes));
         }
         let Fields::Smem { offset, soffset: Operand::Scalar { code: code @ ..106, .. }, .. } = &inst.fields else { return None };
         let value = inst.read(Reg::S(*code))?;
         let low = self.row_phases.get_or_insert_with(|| Phases::new(&self.ir.blocks)).of(&self.ir.blocks, value, granule.pow2)?;
         let residue = (*offset as u32).wrapping_add(low) % granule.pow2;
         // The hardware drops the low two bits of the sum.
-        residue.is_multiple_of(DWORD).then(|| Granule::leaders(granule.pow2, residue, n))
+        residue.is_multiple_of(DWORD).then_some((granule.pow2, residue))
     }
 }
 

@@ -142,7 +142,7 @@ impl Emitter<'_> {
         let (function, params) = b.function_with_params_at(fn_id, name, ret, &tys, self.helper_control());
         self.block = function.entry.label;
         self.decls_at = Some(b.function_len());
-        self.view_bound = bounded.then(|| ViewBound { base: params[0], len: params[2] });
+        self.view_bound = bounded.then(|| ViewBound { base: params[0], len: params[2], row: None });
         (function, params)
     }
 

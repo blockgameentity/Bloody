@@ -1,0 +1,132 @@
+//! `VICTORY_WIDE_LOADS` (default on, `=0` = `Aligned 4` everywhere; keyed): 16 bytes in one machine instruction where the
+//! address is known to be on a 16-byte boundary.
+//!
+//! NVIDIA's compiler splits a vector load that claims less than its own size into one 32-bit load a component
+//! (hand-made modules, 2026-12-25: two `uvec4` reads are eight `LDG` at `Aligned 4`, two `LDG.128` at `Aligned 16`). Every
+//! load of the big kernels was such a piece. Two kinds of address are on the boundary by construction:
+//!
+//! - a **descriptor record**: descriptors are 32 bytes, in a heap or table of them;
+//! - a **constant buffer's rows**: D3D12 places a constant buffer on 256 bytes (the views of the live dumps
+//!   w243-w251 that are not structured: all on 16), and the container names the slots that hold one
+//!   (`smem_rows.rs`, which also knows where in its row a load starts).
+//!
+//! The claim is made true, not trusted: the address is rounded down first, so one that breaks the rule reads the
+//! wrong words and does not fault. A record at such an address was never stamped. Rounding down stays inside the 4 KiB
+//! page, and so inside the range the guard admitted.
+
+use victory_spirv::Id;
+use victory_spirv::builder::Builder;
+use victory_spirv::enums::StorageClass;
+
+use super::Emitter;
+use super::memory_guard::DWORD;
+use super::view_direct::SlotRecord;
+
+pub(crate) fn enabled() -> bool {
+    super::switch::default_on("VICTORY_WIDE_LOADS")
+}
+
+/// Whether a constant buffer's base is rounded down: always, but for `archdiff`, whose fake buffers all start at the
+/// stamp's magic (`0x..5676`) and never on a row. A unit test of the rows turns it on.
+#[cfg(not(test))]
+fn floors_bases() -> bool {
+    true
+}
+
+#[cfg(test)]
+thread_local! {
+    static FLOORS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn force_floor() {
+    FLOORS.with(|f| f.set(true));
+}
+
+#[cfg(test)]
+fn floors_bases() -> bool {
+    FLOORS.with(std::cell::Cell::get)
+}
+
+impl Emitter<'_> {
+    /// `n` components of `elem` at `address`, which is on `n * 4` bytes.
+    fn load_wide(&mut self, b: &mut Builder, elem: Id, address: Id, n: u32) -> Id {
+        let ty = if n == 1 { elem } else { b.vector(elem, n) };
+        let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, ty);
+        let ptr = self.direct_ptr(b, ptr_ty, address);
+        b.load_aligned(ty, ptr, n * DWORD)
+    }
+
+    /// `address` rounded down to 16 bytes.
+    fn row_floor(&mut self, b: &mut Builder, address: Id) -> Id {
+        let u64_ = b.int(64, false);
+        let mask = b.constant_u64(!15);
+        b.bitwise_and(u64_, address, mask)
+    }
+
+    /// The record at `table_u64 + table_off`, in two loads of 16 bytes.
+    pub(super) fn slot_halves(&mut self, b: &mut Builder, table_u64: Id, table_off: Id) -> SlotRecord {
+        let (u32_, u64_) = (self.types.u32_, b.int(64, false));
+        let off = b.uconvert(u64_, table_off);
+        let at = b.iadd(u64_, table_u64, off);
+        let at = self.row_floor(b, at);
+        let sixteen = b.constant_u64(16);
+        let upper = b.iadd(u64_, at, sixteen);
+        let [first, second] = [at, upper].map(|at| self.load_wide(b, u32_, at, 4));
+        let [tag, byte_len] = [0, 3].map(|k| b.composite_extract(u32_, first, k));
+        let [lo, hi, stride] = [0, 1, 2].map(|k| b.composite_extract(u32_, second, k));
+        SlotRecord { tag, byte_len, lo, hi, stride }
+    }
+
+    /// `n` dwords at `base + offset`, `offset % 16 == row` and `base` a constant buffer's: one value of up to four, or
+    /// `v4i32` chunks, as `load_chunks` answers.
+    pub(super) fn load_rows(&mut self, b: &mut Builder, base: Id, offset: Id, row: u32, n: u8) -> Vec<Id> {
+        let (i32_, u32_, u64_) = (self.types.i32_, self.types.u32_, b.int(64, false));
+        let (first, n) = (row / DWORD, u32::from(n));
+        let base = if floors_bases() { self.row_floor(b, base) } else { base };
+        // The load's own first byte; the rows follow from it by constants.
+        let at = match b.int32_value(offset) {
+            Some(c) => {
+                let c = b.constant_u64(u64::from((c & !3) - row));
+                b.iadd(u64_, base, c)
+            }
+            None => {
+                let row = b.constant_u32(row);
+                let start = b.isub(u32_, offset, row);
+                let start = b.uconvert(u64_, start);
+                b.iadd(u64_, base, start)
+            }
+        };
+        let mut words = Vec::new();
+        let mut whole = Vec::new();
+        for r in 0..(first + n).div_ceil(4) {
+            // The words of this row that are asked for.
+            let (from, to) = (first.max(4 * r) - 4 * r, (first + n).min(4 * r + 4) - 4 * r);
+            let (from, count) = match (from, to - from) {
+                (_, 1) => (from, 1),
+                (0 | 2, 2) => (from, 2),
+                _ => (0, 4),
+            };
+            let step = b.constant_u64(u64::from(16 * r + DWORD * from));
+            let address = b.iadd(u64_, at, step);
+            let value = self.load_wide(b, i32_, address, count);
+            whole.push(value);
+            for k in first.max(4 * r)..(first + n).min(4 * r + 4) {
+                words.push(if count == 1 { value } else { b.composite_extract(i32_, value, k - 4 * r - from) });
+            }
+        }
+        if first == 0 && n.is_multiple_of(4) {
+            return whole;
+        }
+        words
+            .chunks(4)
+            .map(|w| {
+                if let [one] = w {
+                    return *one;
+                }
+                let ty = b.vector(i32_, w.len() as u32);
+                b.composite_construct(ty, w)
+            })
+            .collect()
+    }
+}

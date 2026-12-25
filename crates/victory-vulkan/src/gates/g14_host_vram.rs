@@ -20,7 +20,7 @@ use crate::pipeline::{
     Pipeline, SAMPLED_SET, TYPED_FORMAT_HIGH_SHIFT, TYPED_FORMAT_LOW_SHIFT, write_compute_parameters,
 };
 use crate::sanitize::{COUNT_AT, HOT_AT, ImportTable, MAX_ENTRIES, TABLE_BYTES};
-use crate::sanitize_publish::{COUNTER_AT, FLAG_AT, HEADER_BYTES, HEAP_BYTES, SLOT_BYTES};
+use crate::sanitize_publish::{COUNTER_AT, FLAG_AT, HEADER_BYTES, HEAP_BYTES, SLOTS_AT};
 
 pub(super) const VIEW_TAG: u32 = 0x4549_5676; // "vVIE" LE
 const DATA_BYTES: u64 = 8 << 20;
@@ -234,15 +234,16 @@ impl Fixture {
         }
         let table = ImportTable::of(ranges);
         assert!(table.len() <= MAX_ENTRIES && table.dropped() == 0);
-        let mut gbytes = vec![0u8; HEADER_BYTES + SLOT_BYTES];
-        gbytes[0..8].copy_from_slice(&(self.guard.addr + HEADER_BYTES as u64).to_le_bytes());
-        gbytes[HEADER_BYTES..HEADER_BYTES + TABLE_BYTES].copy_from_slice(bytemuck::cast_slice(&table.words()));
+        let mut gbytes = vec![0u8; HEAP_BYTES];
+        crate::sanitize_publish::put_flat(&mut gbytes, &table.pairs());
+        gbytes[0..8].copy_from_slice(&(self.guard.addr + SLOTS_AT as u64).to_le_bytes());
+        gbytes[SLOTS_AT..SLOTS_AT + TABLE_BYTES].copy_from_slice(bytemuck::cast_slice(&table.words()));
         self.write_bytes(dev, &self.guard, &gbytes)
     }
     fn reset_and_verify(&self, dev: &Device, reset_only: bool) -> Result<(u32, bool), String> {
         if reset_only {
             let mut hdr = [0u8; 16];
-            hdr[0..8].copy_from_slice(&(self.guard.addr + HEADER_BYTES as u64).to_le_bytes());
+            hdr[0..8].copy_from_slice(&(self.guard.addr + SLOTS_AT as u64).to_le_bytes());
             self.write_bytes(dev, &self.guard, &hdr)?;
             self.zero_outputs(dev)?;
             return Ok((0, false));

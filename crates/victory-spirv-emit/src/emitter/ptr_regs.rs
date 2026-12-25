@@ -49,7 +49,7 @@ pub(crate) fn private_form() -> bool {
     }
 }
 
-/// The `Private` variables holding the snapshot.
+/// The `Private` variables holding the snapshot. The flat table ([`super::ptr_flat`]) uses `header` and `used` only.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GuardRegs {
     pub header: Id,
@@ -87,6 +87,9 @@ impl<'a> Emitter<'a> {
     pub(crate) fn init_guard_regs(&mut self, b: &mut Builder) {
         let Some(regs) = self.guard_regs else { return };
         let bool_ = self.types.bool_;
+        if self.guard_flat() {
+            return self.init_guard_flat(b, regs);
+        }
         let zero64 = b.constant_u64(0);
         let zero32 = b.constant_u32(0);
         let table = self.table_address(b, PtrCheck);
@@ -144,6 +147,9 @@ impl<'a> Emitter<'a> {
         offset: Id,
         span: u64,
     ) -> Id {
+        if self.guard_flat() {
+            return self.flat_admits(b, base, offset, span);
+        }
         let bool_ = self.types.bool_;
         let u64_ = b.int(64, false);
         let width = b.constant_u64(span);

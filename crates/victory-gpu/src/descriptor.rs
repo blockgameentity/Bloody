@@ -990,6 +990,15 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     (!desc.is_null()).then(|| unsafe { desc.read_unaligned() })
 }
 
+/// Says once that a constant buffer does not start on a 16-byte row, which the translator relies on.
+#[cold]
+fn cbv_off_row(address: u64) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(address = format_args!("{address:#x}"), "a constant buffer view off a 16-byte row reads the wrong words: VICTORY_WIDE_LOADS=0");
+    });
+}
+
 /// Device method.
 pub(crate) extern "win64" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
     if handle == 0 {
@@ -997,6 +1006,9 @@ pub(crate) extern "win64" fn create_cbv(_: This, desc: *const [u32; 4], handle: 
     }
     if let Some([lo, hi, size, _]) = words(desc) {
         let address = u64::from(lo) | u64::from(hi) << 32;
+        if address % 16 != 0 {
+            cbv_off_row(address);
+        }
         if inline()
             && let Some(w) = constant_words(address, size)
         {

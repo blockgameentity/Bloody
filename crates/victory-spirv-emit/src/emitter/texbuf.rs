@@ -289,7 +289,7 @@ impl<'a> Emitter<'a> {
         let in_stride = b.ult(self.types.bool_, byte_pos, span);
         let zero = b.constant_u32(0);
         let len = b.select(self.types.u32_, in_stride, len, zero);
-        self.view_bound = Some(ViewBound { base, len });
+        self.view_bound = Some(ViewBound { base, len, row: None });
         let at = if k == 0 { offset } else { b.iadd(self.types.u32_, offset, byte_pos) };
         (saved, at)
     }
