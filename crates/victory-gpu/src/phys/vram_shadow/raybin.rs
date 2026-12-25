@@ -61,6 +61,9 @@ pub(crate) fn preset_for(on: bool, name: &str) -> Option<&'static str> {
 
 /// `name` from the environment, else the preset's value.
 pub(crate) fn var(name: &str) -> Option<String> {
+    if super::counters::enabled() {
+        return std::env::var(name).ok().or_else(|| super::counters::preset(name).map(str::to_owned));
+    }
     var_with(|k| std::env::var(k).ok(), enabled(), name)
 }
 
@@ -116,7 +119,7 @@ mod tests {
 
     #[test]
     fn the_kernel_filter_matters_only_for_a_list_with_a_small_range() {
-        if !enabled() || std::env::var_os("VICTORY_VRAM_SHADOW_SMALL_KERNELS").is_some() {
+        if !enabled() || super::super::counters::enabled() || std::env::var_os("VICTORY_VRAM_SHADOW_SMALL_KERNELS").is_some() {
             return;
         }
         assert!(super::super::is_small_len(480));

@@ -390,10 +390,18 @@ fn tick() {
         }
     }
     for (start, len) in ripe() {
+        if super::is_small_len(len) && super::counters::enabled() {
+            // Lists recorded while nobody looked (or a range the full table does not hold) could not be repaired: the next
+            // sighting starts the watch again.
+            if !super::counters::armed() || !super::counters::watches(start, len) {
+                continue;
+            }
+            super::counters::moving();
+        }
         let result = create(start, len);
         super::verdict::attempt(start, len, &result);
         match result {
-            Ok(()) => {}
+            Ok(()) => super::counters::moving(),
             Err(why) => {
                 static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if SAID.fetch_add(1, Relaxed) < 24 {

@@ -50,6 +50,7 @@ mod g24_probes;
 mod g25_barrier_prices;
 mod g25_host_commands;
 mod g26_stencil_copy;
+mod g27_counter_prices;
 mod g8_clamp;
 mod g9_cache_probe;
 mod g10_direct;

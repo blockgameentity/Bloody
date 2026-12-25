@@ -72,6 +72,7 @@
 
 mod bans;
 mod coherence;
+pub(crate) mod counters;
 mod edge;
 mod device;
 mod gpu_wait;
@@ -235,16 +236,28 @@ pub(super) fn small_refresh_ticks() -> u64 {
 /// propose small ranges; empty = every program.
 fn small_kernels() -> &'static [String] {
     static V: OnceLock<Vec<String>> = OnceLock::new();
-    V.get_or_init(|| {
-        raybin::var("VICTORY_VRAM_SHADOW_SMALL_KERNELS")
-            .map(|s| s.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect())
-            .unwrap_or_default()
-    })
+    V.get_or_init(|| prefixes(raybin::var("VICTORY_VRAM_SHADOW_SMALL_KERNELS").as_deref()))
+}
+
+/// `VICTORY_VRAM_SHADOW_MEDIUM_KERNELS`: the programs that propose medium ranges (unset = those of the small ones).
+fn medium_kernels() -> &'static [String] {
+    static V: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    V.get_or_init(|| raybin::var("VICTORY_VRAM_SHADOW_MEDIUM_KERNELS").map(|s| prefixes(Some(&s)))).as_deref().unwrap_or_else(|| small_kernels())
+}
+
+/// The hash prefixes of a comma list, sorted, none a prefix of another ([`kernel_allowed`] searches them).
+fn prefixes(list: Option<&str>) -> Vec<String> {
+    let mut v: Vec<String> = list.unwrap_or_default().split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
+    v.sort();
+    v.dedup_by(|b, a| b.starts_with(a.as_str()));
+    v
 }
 
 /// Whether `hash` passes a kernel filter.
 fn kernel_allowed(filter: &[String], hash: &str) -> bool {
-    filter.is_empty() || filter.iter().any(|p| hash.starts_with(p.as_str()))
+    // Every prefix of `hash` sorts at or before it, and nothing sorts between unless it starts with that prefix.
+    let i = filter.partition_point(|p| p.as_str() <= hash);
+    filter.is_empty() || (i > 0 && hash.starts_with(filter[i - 1].as_str()))
 }
 
 /// Whether a range of `len` bytes is proposed as a small shadow.
@@ -516,7 +529,7 @@ fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg) {
     if ranges.is_empty() || !ranges.iter().any(|&(s, l)| s >= 0x10000 && cfg.is_candidate_len(l)) {
         return;
     }
-    let mut kernel_ok = None;
+    let mut kernel_ok = [None; 2];
     let frame = if cfg.hits_by_frame { crate::frame::current() } else { u64::MAX };
     // A list this thread already noted in this frame, every range of it known: nothing to do (`VICTORY_NOTE_REPEAT`; the
     // kernel filter reads the list's shader, which the list of ranges does not say).
@@ -536,8 +549,12 @@ fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg) {
             continue;
         }
         if cfg.is_small_or_medium(len) {
-            let ok = *kernel_ok.get_or_insert_with(|| {
-                let filter = small_kernels();
+            let medium = len > cfg.small_max;
+            if !medium && counters::enabled() && serves(start, len) {
+                continue;
+            }
+            let ok = *kernel_ok[usize::from(medium)].get_or_insert_with(|| {
+                let filter = if medium { medium_kernels() } else { small_kernels() };
                 filter.is_empty()
                     || if crate::placement_kernels::audit_label_cache_on() {
                         crate::indirect_audit::with_compute_shader(list, |h, _| kernel_allowed(filter, h)).unwrap_or(false)
@@ -585,11 +602,17 @@ fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg) {
                 if c.seen.len() > 4096 {
                     continue;
                 }
+                let mut first = false;
                 let e = c.seen.entry((start, len)).or_insert_with(|| {
+                    first = true;
                     C_CANDIDATES.fetch_add(1, Relaxed);
                     Cand { hits: 0, first: std::time::Instant::now(), frame: u64::MAX - 1, said: false }
                 });
                 e.hit(frame);
+                drop(c);
+                if first && len <= cfg.small_max && !standing::in_arena(start, len) && !REG.lock().banned.blocks(start, start + len, bans::now_ms()) {
+                    counters::sighted(start, len, delay_ms());
+                }
             }
         });
     }
@@ -816,14 +839,14 @@ fn register_counters() {
     ONCE.call_once(|| crate::counters::register_provider(counts));
 }
 
-/// Only an exact, live small shadow is eligible for the late table repair.
+/// Only a live small shadow that holds the whole view is eligible for the late table repair.
 pub(crate) fn small_device(start: u64, len: u64) -> Option<u64> {
     let (plan, id) = PUBLISHED.load().at(start)?;
-    if !plan.is_small() || plan.start != start || plan.len() != len {
+    if !plan.is_small() || plan.cover(start, len) != Cover::Inside {
         return None;
     }
     let sh = shadow(id)?;
-    sh.life.is_live().then(|| sh.buf.first())
+    sh.life.is_live().then(|| sh.buf.first() + (start - plan.start))
 }
 
 #[cfg(test)]

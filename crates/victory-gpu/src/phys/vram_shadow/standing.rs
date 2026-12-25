@@ -14,8 +14,12 @@
 //! not a neighbour that touches an edge) starts at the second step. Never for the run: a view the title stopped using costs a range its
 //! shadow for at most [`MAX_MS`]. Straddles while the time runs (the other job threads of the same event) are the same event.
 //!
-//! What it cannot change: which bytes a view sees. A range without a shadow is a host import or tiles, as before its first shadow. Small
-//! shadows keep their own rule (`life::straddled_twice`).
+//! **Small shadows** (w279, the first load with all shared counters in VRAM): 586 of 784 shadows went home by a straddle, nearly all 32-byte ranges
+//! of that same arena at a new address each frame, each with its GPU waits on a job thread, and they filled the table of watched counters. The
+//! rule holds for them too, and a view of at least [`ARENA_MIN`] that ever held a shadow whole keeps small ones out for as long as it is in the
+//! book: a counter without a shadow is slower, never wrong. `life::straddled_twice` still bans a range.
+//!
+//! What it cannot change: which bytes a view sees. A range without a shadow is a host import or tiles, as before its first shadow.
 //!
 //! Counters `vram_shadow.standing.{on,views,strikes,refused}`.
 
@@ -31,6 +35,8 @@ pub(super) const BASE_MS: u64 = 4_000;
 /// The longest a view is remembered after its last straddle.
 pub(super) const MAX_MS: u64 = 256_000;
 const GROWTH: u64 = 4;
+/// A view this long that holds a shadow whole is an arena to small shadows, whatever the time.
+const ARENA_MIN: u64 = 1 << 20;
 /// Views kept; past it the one whose time ends first goes.
 const KEEP: usize = 128;
 
@@ -40,6 +46,8 @@ struct View {
     len: u64,
     strikes: u32,
     until: u64,
+    /// Held a whole shadow and is at least [`ARENA_MIN`] long.
+    arena: bool,
 }
 
 /// The views that straddled a shadow lately.
@@ -59,7 +67,10 @@ impl Standing {
 
     /// The view `[start, start + len)` straddled the shadow `plan` at `now` (ms). `true`: a new event, not one more thread of a running one.
     pub(super) fn note(&mut self, start: u64, len: u64, plan: &Plan, now: u64) -> bool {
+        let holds = start <= plan.start && start.saturating_add(len) >= plan.end;
+        let arena = holds && len >= ARENA_MIN;
         if let Some(v) = self.views.iter_mut().find(|v| v.start == start && v.len == len) {
+            v.arena |= arena;
             if now < v.until {
                 return false;
             }
@@ -72,15 +83,14 @@ impl Standing {
         {
             self.views.swap_remove(i);
         }
-        let arena = start <= plan.start && start.saturating_add(len) >= plan.end;
-        let strikes = if arena { 2 } else { 1 };
-        self.views.push(View { start, len, strikes, until: now.saturating_add(hold_ms(strikes)) });
+        let strikes = if holds { 2 } else { 1 };
+        self.views.push(View { start, len, strikes, until: now.saturating_add(hold_ms(strikes)), arena });
         true
     }
 
     /// Whether a remembered view would straddle a shadow `plan` made at `now`.
     pub(super) fn blocks(&self, plan: &Plan, now: u64) -> bool {
-        self.views.iter().any(|v| now < v.until && plan.cover(v.start, v.len) == Cover::Straddles)
+        self.views.iter().any(|v| (now < v.until || v.arena && plan.is_small()) && plan.cover(v.start, v.len) == Cover::Straddles)
     }
 }
 
@@ -95,16 +105,21 @@ fn enabled() -> bool {
 
 /// A view is about to send the shadow `plan` home.
 pub(super) fn note(start: u64, len: u64, plan: &Plan) {
-    if enabled() && !plan.is_small() && BOOK.lock().note(start, len, plan, super::bans::now_ms()) {
+    if enabled() && BOOK.lock().note(start, len, plan, super::bans::now_ms()) {
         STRIKES.fetch_add(1, Relaxed);
     }
 }
 
 /// Whether no shadow may be made over `plan` now, because a view in use would send it home again.
 pub(super) fn blocks(plan: &Plan) -> bool {
-    let blocked = enabled() && !plan.is_small() && BOOK.lock().blocks(plan, super::bans::now_ms());
+    let blocked = enabled() && BOOK.lock().blocks(plan, super::bans::now_ms());
     REFUSED.fetch_add(u64::from(blocked), Relaxed);
     blocked
+}
+
+/// Whether the small range `[start, start + len)` lies in an arena view: no use watching it.
+pub(super) fn in_arena(start: u64, len: u64) -> bool {
+    enabled() && BOOK.lock().views.iter().any(|v| v.arena && start >= v.start && start + len <= v.start + v.len)
 }
 
 pub(super) fn counts(out: &mut Vec<(String, u64)>) {

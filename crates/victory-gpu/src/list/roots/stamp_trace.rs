@@ -9,6 +9,8 @@ struct Filter {
     kernels: Vec<String>,
     trace: bool,
     repair: bool,
+    /// `VICTORY_REPAIR_SMALL_BYTES=watched`: any size, any program, only ranges `counters::watches` names, only while armed.
+    watched: bool,
 }
 
 fn parse(get: impl Fn(&str) -> Option<String>) -> Option<Filter> {
@@ -25,7 +27,8 @@ fn parse(get: impl Fn(&str) -> Option<String>) -> Option<Filter> {
     } else {
         return None;
     };
-    let bytes = size.parse::<u32>().ok()? as u64;
+    let watched = !trace && size == "watched";
+    let bytes = if watched { 1024 } else { u64::from(size.parse::<u32>().ok()?) };
     let kernels: Vec<_> = names
         .split(',')
         .map(str::trim)
@@ -37,6 +40,7 @@ fn parse(get: impl Fn(&str) -> Option<String>) -> Option<Filter> {
         kernels,
         trace,
         repair,
+        watched,
     })
 }
 
@@ -58,10 +62,14 @@ pub(crate) fn enabled() -> bool {
 
 pub(super) fn after_flush(id: usize, published: bool) {
     let Some(filter) = config() else { return };
-    let Some((hash, compiled)) =
-        crate::indirect_audit::matching_compute(id, &filter.kernels, filter.trace)
-    else {
-        return;
+    let (hash, compiled) = if filter.watched {
+        if !crate::phys::vram_shadow::counters::armed() {
+            return;
+        }
+        (String::new(), true)
+    } else {
+        let Some(found) = crate::indirect_audit::matching_compute(id, &filter.kernels, filter.trace) else { return };
+        found
     };
     let w = which(true);
     let Some((roots, mask, offset)) = with_list(id, |lists| {
@@ -87,14 +95,16 @@ pub(super) fn after_flush(id: usize, published: bool) {
             // SAFETY: max_slots_at limits the scan to complete readable slots.
             let words = unsafe { (at as *const [u32; 8]).read_unaligned() };
             // A partial stamp cannot pass the size check in replace().
-            if !filter.trace && u64::from(words[3]) != filter.bytes {
+            let size = u64::from(words[3]);
+            if !filter.trace && if filter.watched { size == 0 || size > filter.bytes } else { size != filter.bytes } {
                 continue;
             }
             let view = crate::descriptor::view_of_record([words[0], words[1], words[2]]);
             let (Some(host), Some(len)) = crate::frame_dump::host_and_full(view) else {
                 continue;
             };
-            if len != filter.bytes || host < 0x10000 {
+            let wanted = if filter.watched { len == size && crate::phys::vram_shadow::counters::watches(host, len) } else { len == filter.bytes };
+            if !wanted || host < 0x10000 {
                 continue;
             }
             let stamped = u64::from(words[4]) | (u64::from(words[5]) << 32);
@@ -186,6 +196,10 @@ pub(crate) fn before_submit(slices: &[Slice]) {
             && stamp == Some(s.stamped)
             && current != s.stamped
             && repair(s, current);
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if filter.watched && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 256 {
+            continue;
+        }
         tracing::info!(
             "table-issue|at={:#x}|host={:#x}+{}|recorded={:#x}|stamp={stamp:x?}|repaired={repaired}|current={current:#x}|shadow={shadow}|match={}",
             s.at,

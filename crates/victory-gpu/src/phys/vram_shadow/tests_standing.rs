@@ -93,3 +93,19 @@ fn the_arena_sends_a_shadow_home_three_times_in_two_minutes_not_every_two_second
     assert!(old >= 70, "{old}");
     assert_eq!(new, 3, "at 0, 16 and 80 s");
 }
+
+#[test]
+fn an_arena_keeps_small_shadows_out_for_good_and_a_page_view_does_not() {
+    let small = |start| Plan::small(start, 32, 4, 1024).unwrap();
+    let mut s = Standing::new();
+    assert!(!s.blocks(&small(0xf7cf_7680), 0));
+    assert!(s.note(ARENA.0, ARENA.1, &small(0xf7cf_7680), 0));
+    // Another address of the arena, long after the time of a large shadow ran out.
+    assert!(s.blocks(&small(0xf7cf_a280), 10_000_000));
+    assert!(!s.blocks(&plan(INSIDE), 10_000_000));
+    assert!(!s.blocks(&small(0x73_40e4_ff34), 1));
+    // A 64 KiB view of a constants page: its time only.
+    let mut t = Standing::new();
+    assert!(t.note(0x7000_0000, 0x1_0000, &small(0x7000_0100), 0));
+    assert!(t.blocks(&small(0x7000_0200), 1) && !t.blocks(&small(0x7000_0200), 16_001));
+}
