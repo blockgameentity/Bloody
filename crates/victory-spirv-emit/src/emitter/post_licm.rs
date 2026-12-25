@@ -52,9 +52,13 @@ fn finish(
         spirv = super::dead_calls::run(spirv);
     }
     let above_cap = super::inline_auto::apply(stage, &mut spirv);
+    super::inloop_lca::apply(stage, &mut spirv, roles);
     super::inline_loops::apply(&mut spirv, above_cap);
     if stage != Stage::Mesh {
         super::inline_expand::apply(&mut spirv);
+    }
+    if super::lane_uniform::enabled() {
+        super::lane_batch::apply(&mut spirv);
     }
     super::reg_opt::apply(&mut spirv);
     super::const_branches::settle(&mut spirv);
