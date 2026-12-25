@@ -46,6 +46,52 @@ static COMPUTE_ISSUED: AtomicU64 = AtomicU64::new(0);
 /// reached before they go.
 static RETIRED: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 
+/// Cross-lane guard-table submit phase: counts submissions currently between
+/// `sanitize::flush_if_dirty()` and `note_issued`/`note_compute_issued`.
+/// Lock order is always `RETIRED` -> `GUARD_PHASE`; never held across `vkQueueSubmit`.
+static GUARD_PHASE: Mutex<[u64; 2]> = Mutex::new([0, 0]);
+
+/// Token held by a submission from `sanitize::flush_if_dirty()` until its
+/// queue timeline value is recorded in `ISSUED`/`COMPUTE_ISSUED`.
+pub(crate) struct SubmitGuard {
+    lane: usize,
+    finished: bool,
+}
+
+impl SubmitGuard {
+    /// Records the submitted timeline `value` and leaves the pre-issue window.
+    pub(crate) fn finish_issued(mut self, value: u64) {
+        let mut pre = GUARD_PHASE.lock();
+        if self.lane == 1 {
+            COMPUTE_ISSUED.fetch_max(value, Relaxed);
+        } else {
+            ISSUED.fetch_max(value, Relaxed);
+        }
+        pre[self.lane] = pre[self.lane].saturating_sub(1);
+        self.finished = true;
+    }
+}
+
+impl Drop for SubmitGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut pre = GUARD_PHASE.lock();
+            pre[self.lane] = pre[self.lane].saturating_sub(1);
+        }
+    }
+}
+
+/// Flushes a dirty guard table and marks this lane as having a submission in flight
+/// before `note_issued`/`note_compute_issued`, preventing `take_due` from unlisting
+/// a range out from under a concurrent lane that already observed `DIRTY == false`.
+pub(crate) fn begin_guard_submit(compute: bool) -> SubmitGuard {
+    let lane = usize::from(compute);
+    let mut pre = GUARD_PHASE.lock();
+    victory_vulkan::sanitize::flush_if_dirty();
+    pre[lane] = pre[lane].saturating_add(1);
+    SubmitGuard { lane, finished: false }
+}
+
 /// Counts for the log: imports retired, images marked, things released,
 /// remaps reported, writes reported.
 static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
@@ -263,16 +309,19 @@ fn push(thing: Deferred, bytes: u64) {
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
     RETIRED.lock().clear();
+    GUARD_PHASE.lock().fill(0);
     for a in [&ISSUED, &COMPUTE_ISSUED, &DEFERRED_BYTES, &DEFERRED_PEAK] {
         a.store(0, Relaxed);
     }
 }
 
+#[cfg(test)]
 pub(crate) fn note_issued(value: u64) {
     ISSUED.fetch_max(value, Relaxed);
 }
 
 /// Records the value the async compute queue just issued.
+#[cfg(test)]
 pub(crate) fn note_compute_issued(value: u64) {
     COMPUTE_ISSUED.fetch_max(value, Relaxed);
 }
@@ -381,20 +430,29 @@ fn take_due(graphics_done: u64, compute_done: u64, published: bool) -> Vec<Entry
                     if !timelines_done {
                         e.thing = Deferred::PendingUnlist(u);
                         kept.push(e);
-                    } else if let Some(n) = group::decide(&groups, u.owners().0)
-                        && u.unlist_among(n)
-                    {
-                        // Range is now removed from the guard table (dirty): wait for a
-                        // subsequent publish (`published` was sampled before `unlist`)
-                        // and for every submission issued up to now to finish.
-                        e.due_gfx = issued_gfx;
-                        e.due_compute = issued_compute;
-                        e.thing = Deferred::Unlisted(u);
-                        kept.push(e);
                     } else {
-                        // Shared with another live owner; nothing left the guard table.
-                        e.thing = Deferred::Shared(u);
-                        due.push(e);
+                        let pre = GUARD_PHASE.lock();
+                        if pre[0] != 0 || pre[1] != 0 {
+                            drop(pre);
+                            e.thing = Deferred::PendingUnlist(u);
+                            kept.push(e);
+                        } else if let Some(n) = group::decide(&groups, u.owners().0)
+                            && u.unlist_among(n)
+                        {
+                            // Range is now removed from the guard table (dirty): wait for a
+                            // subsequent publish (`published` was sampled before `unlist`)
+                            // and for every submission issued up to now to finish.
+                            e.due_gfx = ISSUED.load(Relaxed);
+                            e.due_compute = COMPUTE_ISSUED.load(Relaxed);
+                            drop(pre);
+                            e.thing = Deferred::Unlisted(u);
+                            kept.push(e);
+                        } else {
+                            drop(pre);
+                            // Shared with another live owner; nothing left the guard table.
+                            e.thing = Deferred::Shared(u);
+                            due.push(e);
+                        }
                     }
                 }
                 // Only made for `due`, never kept.

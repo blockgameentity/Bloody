@@ -68,6 +68,10 @@ mod write_gen;
 #[path = "list/table_stamp_rand_tests.rs"]
 mod table_stamp_rand_tests;
 
+#[cfg(test)]
+#[path = "list/title_addr_fast_tests.rs"]
+mod title_addr_fast_tests;
+
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
@@ -1828,7 +1832,7 @@ impl ValueWait {
     /// issued a write of, though the title is not told it yet (`crate::fence_async::in_flight`),
     /// else what the memory holds.
     pub(crate) fn current(&self) -> Option<u64> {
-        if let Some(v) = crate::fence_async::in_flight(self.address) {
+        if let Some(v) = crate::fence_async::in_flight_for(self.address, self.wide) {
             return Some(v);
         }
         let bytes = if self.wide { 8 } else { 4 };
@@ -1968,8 +1972,8 @@ pub(crate) fn label_value(fence: usize) -> Option<u64> {
         return None;
     }
     let wide = f >> 62 & 1 == 0;
-    if let Some(v) = crate::fence_async::in_flight(f & !(3 << 62)) {
-        return Some(if wide { v } else { v & 0xFFFF_FFFF });
+    if let Some(v) = crate::fence_async::in_flight_for(f & !(3 << 62), wide) {
+        return Some(v);
     }
     let mut raw = [0u8; 8];
     let bytes = if wide { 8 } else { 4 };
@@ -2078,24 +2082,31 @@ pub(crate) enum GroupWrites {
 ///
 /// # Safety
 /// `groups` holds `count` groups of the title, live for the call.
-unsafe fn group_barriers(groups: *const u8, count: u32, mut each: impl FnMut(u32, [u32; 4])) -> bool {
+unsafe fn group_barriers(
+    groups: *const u8,
+    count: u32,
+    mut each: impl FnMut(u32, [u32; 4]),
+) -> Result<(), victory_vulkan::barrier_ask::GroupFail> {
+    use victory_vulkan::barrier_ask::GroupFail;
     const SIZES: [usize; 3] = [16, 64, 40];
     if groups.is_null() {
-        return false;
+        return Err(GroupFail::NullGroups);
     }
     // SAFETY: the caller's.
     let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
     for g in groups {
-        let Some(&size) = SIZES.get(g.kind as usize) else { return false };
+        let Some(&size) = SIZES.get(g.kind as usize) else {
+            return Err(GroupFail::UnknownKind);
+        };
         if g.count > 0 && g.barriers.is_null() {
-            return false;
+            return Err(GroupFail::NullBarriers);
         }
         for i in 0..g.count as usize {
             // SAFETY: `count` barriers of that size, each beginning with four 32-bit values.
             each(g.kind, unsafe { g.barriers.add(i * size).cast::<[u32; 4]>().read_unaligned() });
         }
     }
-    true
+    Ok(())
 }
 
 /// What the groups say of unordered access ([`GroupWrites`]).
@@ -2114,6 +2125,7 @@ unsafe fn group_writes(groups: *const u8, count: u32) -> GroupWrites {
                 found = GroupWrites::Begun;
             }
         })
+        .is_ok()
     };
     if known { found } else { GroupWrites::Ended }
 }
@@ -2152,7 +2164,8 @@ fn enhanced_read(count: u32, groups: *const u8) -> Enhanced {
                 raw.push(words);
             })
         };
-        if !parsed {
+        if let Err(reason) = parsed {
+            victory_vulkan::barrier_ask::note_group_fail(reason);
             read.memory = EnhancedMemory::Full;
             return read;
         }

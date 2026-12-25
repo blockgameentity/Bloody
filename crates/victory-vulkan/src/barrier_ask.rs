@@ -69,6 +69,33 @@ static EMITTED_IMG_ALL_SRC: AtomicU64 = AtomicU64::new(0);
 static EMITTED_IMG_ALL_DST: AtomicU64 = AtomicU64::new(0);
 static SANITIZE_ALL_SRC: AtomicU64 = AtomicU64::new(0);
 static SANITIZE_ALL_DST: AtomicU64 = AtomicU64::new(0);
+static GROUP_FAIL_NULL_GROUPS: AtomicU64 = AtomicU64::new(0);
+static GROUP_FAIL_UNKNOWN_KIND: AtomicU64 = AtomicU64::new(0);
+static GROUP_FAIL_NULL_BARRIERS: AtomicU64 = AtomicU64::new(0);
+static R2R_DROPPED_IN_BATCH: AtomicU64 = AtomicU64::new(0);
+static R2R_KEPT_ZERO_SYNC: AtomicU64 = AtomicU64::new(0);
+static R2R_KEPT_ALL_STAGE: AtomicU64 = AtomicU64::new(0);
+static R2R_KEPT_NO_ACCESS: AtomicU64 = AtomicU64::new(0);
+static R2R_KEPT_DS_READ: AtomicU64 = AtomicU64::new(0);
+static R2R_KEPT_CROSS_STAGE: AtomicU64 = AtomicU64::new(0);
+
+/// Why `group_barriers` fell back to a full memory barrier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupFail {
+    NullGroups,
+    UnknownKind,
+    NullBarriers,
+}
+
+/// Why an enhanced barrier entry classified as read-to-read was not dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum R2rSkip {
+    ZeroSync,
+    AllStage,
+    NoAccess,
+    DsRead,
+    CrossStage,
+}
 /// Pipeline syncs by `(flags, control)`, with the count.
 static SYNCS: Mutex<Vec<((u32, u32), u64)>> = Mutex::new(Vec::new());
 const MAX_SYNC_KINDS: usize = 32;
@@ -137,6 +164,33 @@ pub fn note_sanitize_all(is_src: bool) {
     } else {
         SANITIZE_ALL_DST.fetch_add(1, Relaxed);
     }
+}
+
+/// Counts one `group_barriers` failure falling back to a full memory barrier.
+pub fn note_group_fail(reason: GroupFail) {
+    let counter = match reason {
+        GroupFail::NullGroups => &GROUP_FAIL_NULL_GROUPS,
+        GroupFail::UnknownKind => &GROUP_FAIL_UNKNOWN_KIND,
+        GroupFail::NullBarriers => &GROUP_FAIL_NULL_BARRIERS,
+    };
+    counter.fetch_add(1, Relaxed);
+}
+
+/// Counts one droppable read-to-read entry skipped individually in an enhanced barrier batch.
+pub fn note_r2r_dropped_in_batch() {
+    R2R_DROPPED_IN_BATCH.fetch_add(1, Relaxed);
+}
+
+/// Counts why an ask-classified read-to-read entry was kept.
+pub fn note_r2r_skip(reason: R2rSkip) {
+    let counter = match reason {
+        R2rSkip::ZeroSync => &R2R_KEPT_ZERO_SYNC,
+        R2rSkip::AllStage => &R2R_KEPT_ALL_STAGE,
+        R2rSkip::NoAccess => &R2R_KEPT_NO_ACCESS,
+        R2rSkip::DsRead => &R2R_KEPT_DS_READ,
+        R2rSkip::CrossStage => &R2R_KEPT_CROSS_STAGE,
+    };
+    counter.fetch_add(1, Relaxed);
 }
 
 /// Records fine-grained provenance for emitted `ALL_COMMANDS` memory/image drains
@@ -213,6 +267,15 @@ pub fn fields() -> Vec<(String, u64)> {
         ("emitted_img_all_dst", &EMITTED_IMG_ALL_DST),
         ("sanitize_all_src", &SANITIZE_ALL_SRC),
         ("sanitize_all_dst", &SANITIZE_ALL_DST),
+        ("group_fail_null_groups", &GROUP_FAIL_NULL_GROUPS),
+        ("group_fail_unknown_kind", &GROUP_FAIL_UNKNOWN_KIND),
+        ("group_fail_null_barriers", &GROUP_FAIL_NULL_BARRIERS),
+        ("r2r_dropped_in_batch", &R2R_DROPPED_IN_BATCH),
+        ("r2r_kept_zero_sync", &R2R_KEPT_ZERO_SYNC),
+        ("r2r_kept_all_stage", &R2R_KEPT_ALL_STAGE),
+        ("r2r_kept_no_access", &R2R_KEPT_NO_ACCESS),
+        ("r2r_kept_ds_read", &R2R_KEPT_DS_READ),
+        ("r2r_kept_cross_stage", &R2R_KEPT_CROSS_STAGE),
     ]
     .into_iter()
     .map(|(n, c)| (format!("barrier_ask_{n}"), c.load(Relaxed)))

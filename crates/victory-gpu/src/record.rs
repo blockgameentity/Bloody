@@ -557,6 +557,12 @@ impl Recorder {
             Some(c) => (0..n).map(|i| c.arm(base + i, value)).collect(),
             None => smallvec::SmallVec::new(),
         };
+        // Serialize `target_layout::LAYOUTS` across graphics and async compute when a submission
+        // touches image layouts (copies, clears, render passes, or layout-changing barriers).
+        // Pure compute+buffer streams only bump `compute_epoch` via `max` and never block on graphics.
+        static LAYOUT_ORDER: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _layout_guard = (async_compute_enabled() && submit2::touches_image_layouts(&active_streams))
+            .then(|| LAYOUT_ORDER.lock());
         if should_parallel_record_refs(&active_streams) {
             struct RecordTask<'a> {
                 stream: &'a victory_vulkan::stream::Stream,
@@ -564,14 +570,7 @@ impl Recorder {
                 seed: victory_vulkan::target_layout::LayoutMap,
                 final_layouts: victory_vulkan::target_layout::LayoutMap,
             }
-            let seeds = if is_compute {
-                // Compute streams never open render passes (`BeginTarget`), so
-                // their layout pre-pass touches only rare image copies; plan
-                // against the sanitized/base slice safely.
-                victory_vulkan::stream::Stream::plan_layouts(base_streams)
-            } else {
-                victory_vulkan::stream::Stream::plan_layouts(base_streams)
-            };
+            let seeds = victory_vulkan::stream::Stream::plan_layouts(base_streams);
             let mut timing_slots = if allow_timestamps {
                 self.timing
                     .prepare_many(self.ring.device(), range.clone())
@@ -639,6 +638,7 @@ impl Recorder {
                     })?;
             }
         }
+        drop(_layout_guard);
         laps.lap(exec_phase::Phase::Record);
         drop(record_watch);
         // Three steps that can wait on something that is not ours (`exec_phase`, `list::stamp_stall`).

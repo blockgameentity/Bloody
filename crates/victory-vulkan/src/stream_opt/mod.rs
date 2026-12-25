@@ -3,6 +3,7 @@
 
 pub(crate) mod binds;
 mod pass;
+pub(crate) mod pass_merge;
 
 pub use pass::{
     FusedPassClears, PendingBarriers, apply_clear_to_plan, begin_target_barriers,

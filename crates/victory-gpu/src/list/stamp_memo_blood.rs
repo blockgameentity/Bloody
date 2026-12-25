@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use victory_blood::stamp_memo::{
     BloodStampMemo, CFG_DIRTY_ANY, CFG_DIRTY_FILTER, CFG_KIND0_ON, CFG_LIVE_VULKAN,
-    CFG_RECORDING, CFG_TABLE_ALIGNED, CFG_TRACK_UNINDEXED, CFG_TRANS_ON, FLAG_HAS_KEY1,
+    CFG_RECORDING, CFG_TABLE_ALIGNED, CFG_TITLE_FAST, CFG_TRACK_UNINDEXED, CFG_TRANS_ON, FLAG_HAS_KEY1,
     FLAG_HAS_KEYS, FLAG_HAS_OWNER, FLAG_HAS_TARGET, FLAG_HAS_TILE, FLAG_KIND0, FLAG_TEX_NZ,
     FLAG_VOLATILE, FrameRenewal, RENEW_FRAME_REFRESH, RENEW_FRAME_SHARED, RENEW_SLOT_MASK,
     RENEW_TILE, RecordedTex, ScanParams, ScanStats, StampCold, StampHot, record_key,
@@ -477,6 +477,9 @@ fn build_scan_ctx(table_host: u64, n_slots: usize, recording: bool) -> ScanCtx {
     }
     if super::super::stamp_index::enabled() {
         cfg |= CFG_TRACK_UNINDEXED;
+    }
+    if crate::resource::title_stamp::fast_enabled() {
+        cfg |= CFG_TITLE_FAST;
     }
     let (heap_lo, heap_hi) = super::super::heap_roots::heap_bounds();
     let overlaps = heap_lo < heap_hi

@@ -643,6 +643,7 @@ impl BloodStampMemo {
         let aligned = (cfg & CFG_TABLE_ALIGNED) != 0;
         let track_unindexed = (cfg & CFG_TRACK_UNINDEXED) != 0;
         let trans_on = (cfg & CFG_TRANS_ON) != 0;
+        let title_fast = (cfg & CFG_TITLE_FAST) != 0;
         let cur_gens = params.cur_gens;
         let cur_frame = params.cur_frame;
         let win_base = params.win_base;
@@ -740,7 +741,10 @@ impl BloodStampMemo {
             let w2 = unsafe { *table_words_ptr.add(off + 2) };
             let kind = w2 >> 30;
             let is_kind0 = kind == 0;
-            if !aligned || (kind != 1 && kind != 2 && !(is_kind0 && kind0_on)) {
+            if !aligned
+                || (kind != 1 && kind != 2 && !(is_kind0 && kind0_on))
+                || (title_fast && (unsafe { *table_words_ptr.add(off + 5) } & 0x8000_0000) != 0)
+            {
                 unsafe { *out_slow_ptr.add(slow_count) = i as u32 };
                 slow_count += 1;
                 i += 1;

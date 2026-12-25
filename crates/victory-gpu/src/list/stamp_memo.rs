@@ -433,7 +433,13 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
         }
         count(C::Unwritten);
     } else {
-        let addr_word = if m.has_target && m.tex == 0 && !matches!(kind, 1 | 2) {
+        let fast = crate::resource::title_stamp::fast_enabled();
+        let allow_tag = if fast {
+            m.full == 0 || m.full == size
+        } else {
+            !matches!(kind, 1 | 2)
+        };
+        let addr_word = if m.has_target && m.tex == 0 && allow_tag {
             crate::resource::title_stamp::word(m.target, dev, u64::from(size))
         } else {
             dev

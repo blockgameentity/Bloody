@@ -184,7 +184,7 @@ pub fn d3d12_sync_to_stage(sync: u32) -> vk::PipelineStageFlags2 {
 /// `COMMON` (`0`) or unmapped bits so narrowed stage masks never violate
 /// `VUID-VkMemoryBarrier2-srcAccessMask-03900..03912`.
 pub fn d3d12_access_to_vk(access: u32, is_src: bool) -> vk::AccessFlags2 {
-    use super::ALL_WRITES;
+    use super::{ALL_READS, ALL_WRITES};
     use vk::AccessFlags2 as A;
     let generic = if is_src {
         A::MEMORY_WRITE
@@ -279,7 +279,7 @@ pub fn enhanced_memory_barrier(barriers: &[[u32; 4]]) -> Option<Barrier> {
 
 /// Inner form of [`enhanced_memory_barrier`] taking the `VICTORY_BARRIER_DROP_R2R` flag.
 pub(crate) fn enhanced_memory_barrier_with(barriers: &[[u32; 4]], drop_cross_r2r: bool) -> Option<Barrier> {
-    use super::{ALL_READS, ALL_WRITES};
+    use super::ALL_WRITES;
     use crate::frame_graph::stages::expand_stages;
     use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
     let mut src_stage = S::NONE;
@@ -290,6 +290,8 @@ pub(crate) fn enhanced_memory_barrier_with(barriers: &[[u32; 4]], drop_cross_r2r
     for &[sync_before, sync_after, acc_before, acc_after] in barriers {
         let s_before = d3d12_sync_to_stage(sync_before);
         let s_after = d3d12_sync_to_stage(sync_after);
+        let read_side = |a: u32| a == 0x8000_0000 || (a != 0 && a & (0x8 | 0x10 | 0x20 | 0x100 | 0x400 | 0x1000 | 0x10000) == 0);
+        let is_ask_r2r = read_side(acc_before) && read_side(acc_after);
         // Pure concrete read-to-read: no ALL/SPLIT/unknown sync bits, no COMMON (0),
         // no NO_ACCESS (0x8000_0000), no DS_READ (0x40, which may close a depth pass),
         // and no write access bits on either side.
@@ -315,7 +317,22 @@ pub(crate) fn enhanced_memory_barrier_with(barriers: &[[u32; 4]], drop_cross_r2r
         // and dragging in DRAW_INDIRECT).
         if entry_droppable_r2r {
             dropped_any_r2r = true;
+            crate::barrier_ask::note_r2r_dropped_in_batch();
             continue;
+        }
+        if is_ask_r2r {
+            use crate::barrier_ask::R2rSkip;
+            if sync_before == 0 || sync_after == 0 {
+                crate::barrier_ask::note_r2r_skip(R2rSkip::ZeroSync);
+            } else if s_before == S::ALL_COMMANDS || s_after == S::ALL_COMMANDS {
+                crate::barrier_ask::note_r2r_skip(R2rSkip::AllStage);
+            } else if acc_before == 0x8000_0000 || acc_after == 0x8000_0000 {
+                crate::barrier_ask::note_r2r_skip(R2rSkip::NoAccess);
+            } else if (acc_before | acc_after) & 0x40 != 0 {
+                crate::barrier_ask::note_r2r_skip(R2rSkip::DsRead);
+            } else if entry_concrete_r2r {
+                crate::barrier_ask::note_r2r_skip(R2rSkip::CrossStage);
+            }
         }
         src_stage |= s_before;
         dst_stage |= s_after;
@@ -333,9 +350,13 @@ pub(crate) fn enhanced_memory_barrier_with(barriers: &[[u32; 4]], drop_cross_r2r
         return None;
     }
     if src_stage == S::ALL_COMMANDS && dst_stage == S::ALL_COMMANDS {
+        // The widest ask stays the widest barrier: the title named no stage, and nothing is gained by
+        // trusting its access words here.
+        return Some(Barrier::Memory { src_access: ALL_WRITES, dst_access: ALL_READS | ALL_WRITES });|= A::INDIRECT_COMMAND_READ;
+        }
         return Some(Barrier::Memory {
-            src_access: ALL_WRITES,
-            dst_access: ALL_READS | ALL_WRITES,
+            src_access,
+            dst_access,
         });
     }
     // Always guard `DRAW_INDIRECT` (`vkCmdDispatchIndirect` /

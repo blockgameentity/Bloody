@@ -117,6 +117,29 @@ impl<P: Send + 'static> Live<P> {
     }
 }
 
+/// `VICTORY_SUBMIT_MERGE_VALUE_WAIT=0|off|false` reverts to refusing to merge
+/// submissions tagged `value_wait` even when `VICTORY_LABEL_JOIN` (`precise`) is on.
+#[inline]
+pub(super) fn merge_value_wait_on() -> bool {
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_merge_value_wait_on(&ON),
+    }
+}
+
+#[cold]
+fn init_merge_value_wait_on(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = merge_value_wait_setting(std::env::var("VICTORY_SUBMIT_MERGE_VALUE_WAIT").ok().as_deref());
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+fn merge_value_wait_setting(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0" | "off" | "false"))
+}
+
 /// What `submit_pending` may do with a new submission besides issuing it: the process's switches,
 /// or a test's.
 #[derive(Clone, Copy, Debug)]
@@ -127,6 +150,8 @@ pub(in crate::record::xqueue) struct Mode {
     pub copy_coalesce: bool,
     /// `VICTORY_SUBMIT_MERGE`: join adjacent unissued submissions of a queue.
     pub merge: bool,
+    /// `VICTORY_SUBMIT_MERGE_VALUE_WAIT`: permit merging `value_wait` submissions when `precise`.
+    pub merge_value_wait: bool,
     /// The most lists a merged submission holds.
     pub max_lists: usize,
 }
@@ -137,6 +162,7 @@ impl Mode {
             asynchronous: async_on(),
             copy_coalesce: batch::enabled(),
             merge: batch::merge_enabled(),
+            merge_value_wait: merge_value_wait_on(),
             max_lists: batch::merge_max_lists(),
         }
     }
@@ -164,9 +190,10 @@ impl Live<crate::queue_issue::Pending> {
         value_wait: bool,
         payload: crate::queue_issue::Pending,
     ) -> Option<Ticket<crate::queue_issue::Pending>> {
-        let Mode { asynchronous, copy_coalesce, merge, max_lists } = mode;
+        let Mode { asynchronous, copy_coalesce, merge, merge_value_wait, max_lists } = mode;
         let copies = copy_coalesce && !value_wait && batch::eligible(&payload);
-        let merging = merge && !value_wait;
+        let allow_vw = self.precise && merge_value_wait;
+        let merging = merge && (!value_wait || allow_vw);
         let mergeable = copies || merging;
         if !asynchronous && !mergeable {
             return self.submit(queue, lane, value_wait, payload);
@@ -177,7 +204,7 @@ impl Live<crate::queue_issue::Pending> {
             self.admit(&mut st, weight);
         }
         if mergeable
-            && let Some((prev, epoch)) = st.model.merge_tail(queue, lane, value_wait)
+            && let Some((prev, prev_vw, epoch)) = st.model.merge_tail(queue, lane, value_wait, allow_vw)
         {
             // Every adjacent pair is checked here under the model lock. At pop time
             // the same pair can only be wider or have additional writes. Popping
@@ -194,6 +221,7 @@ impl Live<crate::queue_issue::Pending> {
                 MERGED.fetch_add(1, Relaxed);
                 MERGED_LISTS.fetch_add(payload.streams.len() as u64, Relaxed);
                 batch::append_merged(prev, payload);
+                *prev_vw |= value_wait;
                 st.model.charge_merge(epoch, weight);
                 return None;
             }
@@ -222,6 +250,21 @@ impl<P: Send + 'static> Live<P> {
     /// The tail submission of `queue`'s backlog, read through `f` (tests).
     pub(in crate::record::xqueue) fn with_tail<R>(&self, queue: QueueId, lane: QueueLane, f: impl FnOnce(&mut P) -> R) -> Option<R> {
         let mut st = self.st();
-        st.model.merge_tail(queue, lane, false).map(|(p, _)| f(p))
+        st.model.merge_tail(queue, lane, false, false).map(|(p, _, _)| f(p))
+    }
+
+    /// [`Self::with_tail`], allowing a `value_wait` tail when `self.precise` is on (tests).
+    pub(in crate::record::xqueue) fn with_tail_vw<R>(&self, queue: QueueId, lane: QueueLane, allow_vw: bool, f: impl FnOnce(&mut P) -> R) -> Option<R> {
+        let mut st = self.st();
+        st.model.merge_tail(queue, lane, false, allow_vw).map(|(p, _, _)| f(p))
+    }
+}
+
+#[test]
+fn merge_value_wait_defaults_on_with_zero_rollback() {
+    assert!(merge_value_wait_setting(None));
+    assert!(merge_value_wait_setting(Some("1")));
+    for off in ["0", " off ", "false"] {
+        assert!(!merge_value_wait_setting(Some(off)));
     }
 }

@@ -75,6 +75,11 @@ fn jump_to(target: usize) -> [u8; 14] {
 /// The image is mapped and no thread runs its code yet.
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub unsafe fn hook(base: usize, size: usize, fills: &[Fill], note: Note) -> Vec<Patched> {
+    let use_fast = crate::table_fill_fast::fast_enabled();
+    let use_stats = !use_fast && crate::table_fill_fast::stats_enabled();
+    if use_fast || use_stats {
+        crate::table_fill_fast::configure(base, note);
+    }
     let mut block = match memmap2::MmapMut::map_anon(4096) {
         Ok(m) => m,
         Err(_) => return fills.iter().map(|_| Patched::Failed("no memory for the stubs")).collect(),
@@ -90,12 +95,24 @@ pub unsafe fn hook(base: usize, size: usize, fills: &[Fill], note: Note) -> Vec<
             Err(crate::code::Mismatch::Differs(found)) => out.push(Patched::Differs(found)),
             Ok(()) => {
                 let entry = base + fill.at;
-                // SAFETY: checked inside the image above.
-                let moved: [u8; MOVED] = unsafe { *(entry as *const [u8; MOVED]) };
-                let code = stub_code(entry, &moved, note);
-                block[used..used + code.len()].copy_from_slice(&code);
-                wanted.push((out.len(), entry, stubs + used));
-                used = (used + code.len()).next_multiple_of(16);
+                let target = if use_fast && let Some(fast) = crate::table_fill_fast::fast_entry_for(fill.at) {
+                    tracing::info!(site = %format_args!("{:#x}", fill.at), name = fill.name, "table fill fast AVX2 replacement enabled");
+                    fast as usize
+                } else {
+                    let chosen_note = if use_stats {
+                        crate::table_fill_fast::stats_note_for(fill.at).unwrap_or(note)
+                    } else {
+                        note
+                    };
+                    // SAFETY: checked inside the image above.
+                    let moved: [u8; MOVED] = unsafe { *(entry as *const [u8; MOVED]) };
+                    let code = stub_code(entry, &moved, chosen_note);
+                    block[used..used + code.len()].copy_from_slice(&code);
+                    let at = stubs + used;
+                    used = (used + code.len()).next_multiple_of(16);
+                    at
+                };
+                wanted.push((out.len(), entry, target));
                 out.push(Patched::Done);
             }
         }

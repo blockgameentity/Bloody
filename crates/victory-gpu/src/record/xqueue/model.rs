@@ -248,10 +248,20 @@ impl<P> Model<P> {
     }
 
     /// Only the immediate tail can share its existing retirement epoch.
-    pub(super) fn merge_tail(&mut self, queue: QueueId, lane: QueueLane, value_wait: bool) -> Option<(&mut P, u64)> {
-        if value_wait { return None; }
+    /// When `self.precise` (`VICTORY_LABEL_JOIN`) is on, `value_wait` adds no wait
+    /// in [`Model::ticket`], so `allow_value_wait` lets adjacent submits merge
+    /// without crossing any `Wait`, `Signal`, or `Run` item.
+    pub(super) fn merge_tail(&mut self, queue: QueueId, lane: QueueLane, value_wait: bool, allow_value_wait: bool) -> Option<(&mut P, &mut bool, u64)> {
+        let ignore_vw = self.precise && allow_value_wait;
+        if value_wait && !ignore_vw {
+            return None;
+        }
         match self.queues.get_mut(&queue)?.backlog.back_mut()? {
-            Item::Submit { lane: prev, value_wait: false, payload, epoch } if *prev == lane => Some((payload, *epoch)),
+            Item::Submit { lane: prev, value_wait: prev_vw, payload, epoch }
+                if *prev == lane && (ignore_vw || !*prev_vw) =>
+            {
+                Some((payload, prev_vw, *epoch))
+            }
             _ => None,
         }
     }

@@ -509,6 +509,7 @@ pub(super) fn fail_tile(
 pub(crate) fn push(out: &mut Vec<(String, u64)>) {
     open::push(out);
     vram_host::guard_counts(out);
+    vram_host::uffd_counts(out);
     for (name, cell) in [
         ("scan_wall_us", &SCAN_WALL), ("scan_cpu_us", &SCAN_CPU),
         ("make_wall_us", &MAKE_WALL), ("make_cpu_us", &MAKE_CPU),

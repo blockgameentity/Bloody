@@ -239,8 +239,8 @@ fn reaches(from: usize, to: usize) -> bool {
     (to as i64 - from as i64).abs() < REACH
 }
 
-/// Memory for `len` bytes of stub that `at` and `at + 12` both reach.
-fn room(at: usize, len: usize) -> Option<usize> {
+/// Memory for `len` bytes of stub that `at` and `at + len` both reach.
+pub(super) fn room(at: usize, len: usize) -> Option<usize> {
     while LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         std::hint::spin_loop();
     }

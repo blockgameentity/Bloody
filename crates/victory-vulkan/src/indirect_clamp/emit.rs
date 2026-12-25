@@ -39,15 +39,16 @@ impl Hasher for IdHasher {
     }
 }
 
-fn align16(v: u64) -> u64 {
+pub(super) fn align16(v: u64) -> u64 {
     (v + 15) & !15
 }
 
-fn place(plan: &mut Plan, batch: usize, item: &Item, g: &Group, rel: u64) {
+fn place(plan: &mut Plan, batch: usize, group: usize, item: &Item, g: &Group, rel: u64) {
     plan.redirects.insert(
         item.index,
         Redirect {
             batch,
+            group,
             dst: g.dst + rel,
             count_dst: item.count.map(|_| g.count_dst),
         },
@@ -55,8 +56,21 @@ fn place(plan: &mut Plan, batch: usize, item: &Item, g: &Group, rel: u64) {
 }
 
 /// Bytes of `records` records of `words` words.
-fn span(records: u32, words: u32) -> u64 {
+pub(super) fn span(records: u32, words: u32) -> u64 {
     u64::from(records) * u64::from(words) * 4
+}
+
+fn union_record(
+    a: Option<super::precise::Record>,
+    b: Option<super::precise::Record>,
+) -> Option<super::precise::Record> {
+    let (Some(a), Some(b)) = (a, b) else { return None };
+    let start = a.at.0.min(b.at.0);
+    let end = a.at.0.saturating_add(a.at.1).max(b.at.0.saturating_add(b.at.1));
+    Some(super::precise::Record {
+        at: (start, end.saturating_sub(start)),
+        in_uav: a.in_uav || b.in_uav,
+    })
 }
 
 /// Turns one run into a batch: items of one buffer and record size with no
@@ -80,6 +94,7 @@ pub(super) fn emit(plan: &mut Plan, kind: Kind, mut items: Vec<Item>, consumers:
         bytes = align16(bytes + span(item.records, item.words));
         let count_dst = bytes;
         bytes += 16;
+        let g_idx = groups.len();
         groups.push(Group {
             src: item.src,
             src_offset: item.src_offset,
@@ -88,8 +103,10 @@ pub(super) fn emit(plan: &mut Plan, kind: Kind, mut items: Vec<Item>, consumers:
             count: item.count,
             dst,
             count_dst,
+            // Count buffer address is not tracked by DispatchHint.
+            record: None,
         });
-        place(plan, batch, item, &groups[groups.len() - 1], 0);
+        place(plan, batch, g_idx, item, &groups[g_idx], 0);
     }
     // The group of each plain item.
     let mut member_of: SmallVec<[u32; 32]> = SmallVec::with_capacity(plain.len());
@@ -108,6 +125,7 @@ pub(super) fn emit(plan: &mut Plan, kind: Kind, mut items: Vec<Item>, consumers:
             {
                 let new_end = end.max(cur.src_offset + span(cur.records, cur.words));
                 groups[g].records = ((new_end - cur.src_offset) / rec) as u32;
+                groups[g].record = union_record(groups[g].record, item.record);
                 member_of.push(g as u32);
             }
             _ => {
@@ -119,6 +137,7 @@ pub(super) fn emit(plan: &mut Plan, kind: Kind, mut items: Vec<Item>, consumers:
                     count: None,
                     dst: 0,
                     count_dst: 0,
+                    record: item.record,
                 });
                 open = Some(groups.len() - 1);
                 member_of.push(groups.len() as u32 - 1);
@@ -131,9 +150,10 @@ pub(super) fn emit(plan: &mut Plan, kind: Kind, mut items: Vec<Item>, consumers:
         g.dst = bytes;
         bytes = align16(bytes + span(g.records, g.words));
     }
-    for (item, &g) in plain.iter().zip(&member_of) {
-        let g = &groups[g as usize];
-        place(plan, batch, item, g, item.src_offset - g.src_offset);
+    for (item, &g_idx) in plain.iter().zip(&member_of) {
+        let g_idx = g_idx as usize;
+        let g = &groups[g_idx];
+        place(plan, batch, g_idx, item, g, item.src_offset - g.src_offset);
     }
     plan.at.entry(start).or_default().push(batch);
     plan.batches.push(Batch { start, kind, groups, bytes, consumers, records });

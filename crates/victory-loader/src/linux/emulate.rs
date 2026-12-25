@@ -123,6 +123,7 @@ pub(crate) unsafe fn emulate_amd_only(uc: &mut libc::ucontext_t) -> bool {
                 apply_sse4a(op, xmm);
                 uc.uc_mcontext.gregs[libc::REG_RIP as usize] =
                     rip.wrapping_add(op.len as u64) as i64;
+                super::emulate_sse4a::after_emulate(rip as usize, &bytes[..n], op);
                 return true;
             }
             false
@@ -243,16 +244,16 @@ pub(super) fn cmp_flags(a: u64, b: u64) -> u32 {
 pub(super) const CMP_FLAGS: u32 = 0x8d5;
 
 #[derive(Clone, Copy)]
-struct Sse4aOp {
-    extrq: bool,
-    dst: usize,
-    src: usize,
-    imm: Option<(u8, u8)>,
-    len: usize,
+pub(super) struct Sse4aOp {
+    pub(super) extrq: bool,
+    pub(super) dst: usize,
+    pub(super) src: usize,
+    pub(super) imm: Option<(u8, u8)>,
+    pub(super) len: usize,
 }
 
 /// Decodes SSE4a `extrq`/`insertq` (register forms) without mutating state.
-unsafe fn decode_sse4a(code: *const u8) -> Option<Sse4aOp> {
+pub(super) unsafe fn decode_sse4a(code: *const u8) -> Option<Sse4aOp> {
     // SAFETY: the caller's code bytes are readable up to the instruction's end.
     let b = |i: usize| unsafe { code.add(i).read() };
     let prefix = b(0);
@@ -289,7 +290,7 @@ unsafe fn decode_sse4a(code: *const u8) -> Option<Sse4aOp> {
     })
 }
 
-fn apply_sse4a(op: Sse4aOp, xmm: &mut [M128A; 16]) {
+pub(super) fn apply_sse4a(op: Sse4aOp, xmm: &mut [M128A; 16]) {
     let fields = match op.imm {
         Some(f) => f,
         None => {

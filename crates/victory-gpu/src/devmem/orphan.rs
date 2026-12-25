@@ -25,6 +25,9 @@
 #[cfg(unix)]
 #[path = "marker.rs"]
 pub(crate) mod marker;
+#[cfg(unix)]
+#[path = "uffd_wp.rs"]
+pub(crate) mod uffd_wp;
 
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::OnceLock;
@@ -154,8 +157,9 @@ fn open_page(page: u64) -> bool {
     let errno = unsafe { *libc::__errno_location() };
     // SAFETY: a protection change of one page of title memory we closed; a failure is reported by the return value.
     let open = unsafe { libc::mprotect(page as *mut _, PAGE as usize, libc::PROT_READ | libc::PROT_WRITE) == 0 };
-    // A guard marker outlives `mprotect`: without this the retried access would fault here for ever.
+    // A guard marker or uffd-wp bit outlives `mprotect`: without this the retried access would fault for ever.
     marker::lift(page, PAGE);
+    uffd_wp::clear(page, PAGE);
     // SAFETY: as above.
     unsafe { *libc::__errno_location() = errno };
     open
@@ -176,8 +180,9 @@ fn open_page(_page: u64) -> bool {
 #[cfg(unix)]
 pub(crate) fn open_rw(a: u64, l: u64) -> Result<(), String> {
     let r = mprotect_rw(a, l);
-    // Whatever it answered: the pages it did open must not stay closed by a marker.
+    // Whatever it answered: the pages it did open must not stay closed by a marker or uffd-wp bit.
     marker::lift(a, l);
+    uffd_wp::clear(a, l);
     r
 }
 

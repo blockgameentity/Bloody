@@ -416,12 +416,40 @@ pub(crate) fn stamp_table_with_fill(
                 let _stall = super::stamp_stall::enter_table(table_host);
                 // SAFETY: `stats.slow_count <= max_slots <= 256` entries were initialized by `scan_table_raw`.
                 let slow_slice = unsafe { std::slice::from_raw_parts(slow_ptr, stats.slow_count) };
+                let fast_ctx = if crate::resource::title_stamp::fast_enabled() {
+                    super::stamp_cbv::scan_fast_keys()
+                } else {
+                    None
+                };
+                let mut skipped_tagged = 0u64;
                 for &idx in slow_slice {
                     let slot_addr = table_host + u64::from(idx) * 32;
                     // SAFETY: `idx < stats.scanned_len <= max_slots`.
                     let words = unsafe { (slot_addr as *const [u32; 3]).read_unaligned() };
+                    if let Some((keys, _, win_gen)) = fast_ctx
+                        && super::stamp_cbv::fast_skip_tagged(slot_addr, words, keys, win_gen)
+                    {
+                        skipped_tagged += 1;
+                        continue;
+                    }
                     if super::stamp::stamp_slot_with(slot_addr, Some(words)) == Stamp::Retry {
                         settled = false;
+                    }
+                }
+                if skipped_tagged != 0 {
+                    crate::resource::title_stamp::add_fast_skip(skipped_tagged);
+                    if let Some((keys, since, win_gen)) = fast_ctx
+                        && !super::stamp_cbv::scan_fast_valid(keys, since, win_gen)
+                    {
+                        super::stamp_cbv::invalidate_scan_keys();
+                        for &idx in slow_slice {
+                            let slot_addr = table_host + u64::from(idx) * 32;
+                            // SAFETY: `idx < stats.scanned_len <= max_slots`.
+                            let words = unsafe { (slot_addr as *const [u32; 3]).read_unaligned() };
+                            if super::stamp::stamp_slot_with(slot_addr, Some(words)) == Stamp::Retry {
+                                settled = false;
+                            }
+                        }
                     }
                 }
             }
@@ -539,6 +567,12 @@ pub(crate) fn stamp_table_with_fill(
             next_deps = hints[1].and_then(memo);
         }
     }
+    let fast_ctx = if !witness.on() && crate::resource::title_stamp::fast_enabled() {
+        super::stamp_cbv::scan_fast_keys()
+    } else {
+        None
+    };
+    let mut skipped_tagged = 0u64;
     for i in 0..max_slots {
         if prefetch {
             let at = i as usize % DIST;
@@ -578,11 +612,33 @@ pub(crate) fn stamp_table_with_fill(
         if witness.skip(slot_addr) {
             continue;
         }
+        if let Some((keys, _, win_gen)) = fast_ctx
+            && super::stamp_cbv::fast_skip_tagged(slot_addr, words, keys, win_gen)
+        {
+            skipped_tagged += 1;
+            continue;
+        }
         if super::stamp::stamp_slot_with(slot_addr, Some(words)) == Stamp::Retry {
             settled = false;
             witness.retried();
         } else {
             witness.record(slot_addr, words);
+        }
+    }
+    if skipped_tagged != 0 {
+        crate::resource::title_stamp::add_fast_skip(skipped_tagged);
+        if let Some((keys, since, win_gen)) = fast_ctx
+            && !super::stamp_cbv::scan_fast_valid(keys, since, win_gen)
+        {
+            super::stamp_cbv::invalidate_scan_keys();
+            for i in 0..len.min(max_slots) {
+                let slot_addr = table_host + i * 32;
+                // SAFETY: `i < max_slots`.
+                let words = unsafe { (slot_addr as *const [u32; 3]).read_unaligned() };
+                if words[0] == 0x4549_5676 && super::stamp::stamp_slot_with(slot_addr, Some(words)) == Stamp::Retry {
+                    settled = false;
+                }
+            }
         }
     }
     if zeros != 0 {

@@ -101,6 +101,19 @@ pub fn record(commands: &CommandBuffer<'_>, r: &ImageRegion) {
     } else {
         A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE
     };
+    let dst_stages = S::ALL_GRAPHICS
+        | S::COMPUTE_SHADER
+        | S::ALL_TRANSFER
+        | if commands
+            .backend_device()
+            .extensions
+            .ray_tracing
+            .ray_tracing_pipeline
+        {
+            S::RAY_TRACING_SHADER_KHR
+        } else {
+            S::NONE
+        };
     if r.from == r.to {
         commands.barrier(&[Barrier::Image {
             image: r.from,
@@ -120,7 +133,7 @@ pub fn record(commands: &CommandBuffer<'_>, r: &ImageRegion) {
             from: L::GENERAL,
             to: L::GENERAL,
             src: S::COPY,
-            dst: S::ALL_COMMANDS,
+            dst: dst_stages,
             src_access: A::TRANSFER_WRITE,
             dst_access: A::SHADER_READ
                 | A::SHADER_WRITE
@@ -161,7 +174,7 @@ pub fn record(commands: &CommandBuffer<'_>, r: &ImageRegion) {
         from: L::GENERAL,
         to: L::GENERAL,
         src: S::COPY,
-        dst: S::ALL_GRAPHICS | S::COMPUTE_SHADER | S::ALL_TRANSFER,
+        dst: dst_stages,
         src_access: A::TRANSFER_WRITE,
         dst_access: A::SHADER_READ
             | A::SHADER_WRITE
@@ -179,7 +192,7 @@ pub fn record(commands: &CommandBuffer<'_>, r: &ImageRegion) {
         from: L::GENERAL,
         to: src_from,
         src: S::COPY,
-        dst: S::ALL_COMMANDS,
+        dst: dst_stages,
         src_access: A::NONE,
         dst_access: A::NONE,
     };

@@ -134,18 +134,27 @@ pub fn record_run(commands: &CommandBuffer<'_>, copies: &[&MemoryCopy]) {
     if commands.pass_is_open() || copies.iter().all(|c| c.size == 0) {
         return;
     }
-    // Queue-agnostic `ALL_COMMANDS` + `MEMORY_*` on the non-transfer side
-    // covers prior/subsequent work on both graphics and compute-only queues
-    // without emitting graphics-only stage/access bits on a compute queue.
+    let mut gpu = S::ALL_GRAPHICS
+        | S::COMPUTE_SHADER
+        | S::DRAW_INDIRECT
+        | S::ALL_TRANSFER;
+    if commands
+        .backend_device()
+        .extensions
+        .ray_tracing
+        .ray_tracing_pipeline
+    {
+        gpu |= S::RAY_TRACING_SHADER_KHR;
+    }
     let pre = Barrier::MemoryScoped {
-        src_stage: S::ALL_COMMANDS,
+        src_stage: gpu,
         dst_stage: S::ALL_TRANSFER,
         src_access: A::MEMORY_WRITE,
         dst_access: A::TRANSFER_READ | A::TRANSFER_WRITE,
     };
     let post = Barrier::MemoryScoped {
         src_stage: S::ALL_TRANSFER,
-        dst_stage: S::ALL_COMMANDS,
+        dst_stage: gpu,
         src_access: A::TRANSFER_WRITE,
         dst_access: A::MEMORY_READ | A::MEMORY_WRITE,
     };
@@ -504,9 +513,22 @@ pub fn record_to_buffer(commands: &CommandBuffer<'_>, r: &ImageToBuffer) {
             regions,
         )
     };
+    let mut dst_stage = S::ALL_GRAPHICS
+        | S::COMPUTE_SHADER
+        | S::DRAW_INDIRECT
+        | S::ALL_TRANSFER
+        | S::HOST;
+    if commands
+        .backend_device()
+        .extensions
+        .ray_tracing
+        .ray_tracing_pipeline
+    {
+        dst_stage |= S::RAY_TRACING_SHADER_KHR;
+    }
     commands.barrier(&[Barrier::MemoryScoped {
         src_stage: S::ALL_TRANSFER,
-        dst_stage: S::ALL_COMMANDS | S::HOST,
+        dst_stage,
         src_access: A::TRANSFER_WRITE,
         dst_access: A::MEMORY_READ | A::MEMORY_WRITE | A::HOST_READ,
     }]);

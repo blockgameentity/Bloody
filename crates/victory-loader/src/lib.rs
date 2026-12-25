@@ -21,6 +21,7 @@
 
 pub mod boot_patches;
 pub mod table_fill;
+pub mod table_fill_fast;
 mod code;
 pub mod crash_log;
 pub mod exports;

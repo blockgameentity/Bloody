@@ -150,12 +150,13 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
         shared.lock()
     };
     locking.done();
-    {
+    let guard_submit = {
         let _span = crate::critspan::ISSUE_REVALIDATE.span();
-        victory_vulkan::sanitize::flush_if_dirty();
+        let guard = crate::remap::begin_guard_submit(is_compute);
         // `VICTORY_TABLE_MIRROR`: a copy of a root table whose source moved since the publish is made again now.
         crate::list::table_mirror::revalidate(&slices);
-    }
+        guard
+    };
     recorder.note_blocked(blocked);
     // The queue value the card has completed, for what waits on it after the
     // locks are let go (`crate::texcopy`).
@@ -179,11 +180,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
         Ok(value) => {
             // What a remap retired is freed once both queues are past it
             // (`crate::remap`); noted before the model lets a remap gate pass.
-            if is_compute {
-                crate::remap::note_compute_issued(value);
-            } else {
-                crate::remap::note_issued(value);
-            }
+            guard_submit.finish_issued(value);
             victory_vulkan::slice_carry::carried(&slices, lane.index(), value);
             xq.issued(queue, lane, epoch, waits, Some(value));
             issued_at = Some(value);

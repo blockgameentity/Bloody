@@ -24,6 +24,7 @@ pub const CFG_RECORDING: u32 = 16;
 pub const CFG_TABLE_ALIGNED: u32 = 32;
 pub const CFG_TRACK_UNINDEXED: u32 = 64;
 pub const CFG_TRANS_ON: u32 = 128;
+pub const CFG_TITLE_FAST: u32 = 256;
 
 const CTRL_EMPTY: u8 = 0xff;
 
