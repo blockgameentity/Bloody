@@ -351,6 +351,8 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   1 GB/s: it waits on drains and latency, not on arithmetic or bandwidth. With all our hooks free the title still needs 19.2 ms a frame.**
 - **Never give the CPU memory of `Class::Upload` to read** (uncached, ~1 us a read). The title's descriptor heaps were in it until 2026-12-25: half of
   the title's own time (20 -> 10.6 ms/frame on the critical path). `docs/status/descriptor-heaps-uncached-2026-12-25.md`.
+- **Four switches loaded on 2026-12-25 (w293..w295), none a gain, all off:** `VICTORY_FAST_TABLE_FILL`, `VICTORY_WAIT_SPIN`, `VICTORY_TITLE_ADDR(_FAST)` (VRAM tiles are not tagged:
+  34k of ~55M), `VICTORY_VRAM_TILES_UFFD_WP` (35k registrations take the lock it was to spare). Do not rerun unchanged. `docs/status/{title-code,table-stamp,mmap-lock}-2026-12-25.md`.
 - **Compare two runs with `scripts/scene-diff <run A> <run B>`, never by whole-run means** (2026-12-25): ms/frame follows the cutscene (28 to 75 ms in one
   run). By it w254..w264 lie within ~6 % of w261 and no switch tried showed a gain. `docs/status/w259-w264-scene-aligned-2026-12-25.md`.
 - **The pointer guard finds its range with one read (2026-12-25, `VICTORY_GUARD_DIR`, default on, keyed; `=0` = binary search).** The search was half of a
