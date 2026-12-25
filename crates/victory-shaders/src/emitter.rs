@@ -147,6 +147,7 @@ const KEYED: &[&str] = &[
     // `0`: an unused subgroup vote / ballot stays (`emitter/dead_calls.rs`).
     "VICTORY_DEAD_SUBGROUP",
     // `1`: batch wave64 cross-half exact exchanges and fold reduction broadcasts (`emitter/lane_batch.rs`).
+    "VICTORY_LANE_FF1_REUSE",
     "VICTORY_LANE_BATCH",
     // `1`: bit-pack constant-only structured-CFG Function int flag variables into uint32 words (`emitter/flag_pack.rs`).
     "VICTORY_FLAG_PACK",
