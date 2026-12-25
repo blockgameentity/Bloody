@@ -29,6 +29,8 @@ use parking_lot::Mutex;
 mod free_thread;
 #[path = "remap_group.rs"]
 mod group;
+#[path = "remap_orphan.rs"]
+mod orphan;
 pub(crate) use free_thread::fields as free_fields;
 
 /// Submissions a retired thing outlives the last one issued when it was
@@ -85,6 +87,7 @@ impl Drop for SubmitGuard {
 /// before `note_issued`/`note_compute_issued`, preventing `take_due` from unlisting
 /// a range out from under a concurrent lane that already observed `DIRTY == false`.
 pub(crate) fn begin_guard_submit(compute: bool) -> SubmitGuard {
+    orphan::install();
     let lane = usize::from(compute);
     let mut pre = GUARD_PHASE.lock();
     victory_vulkan::sanitize::flush_if_dirty();
@@ -478,6 +481,7 @@ fn take_due(graphics_done: u64, compute_done: u64, published: bool) -> Vec<Entry
 
 /// Frees every retired thing now: the device is idle or going away.
 pub fn release_all() {
+    orphan::stop();
     free_thread::drain();
     let all: Vec<Entry> = std::mem::take(&mut *RETIRED.lock());
     finish(all);

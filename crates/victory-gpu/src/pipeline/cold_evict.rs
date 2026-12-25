@@ -122,6 +122,14 @@ fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("pipeline.cold_evict_trims".to_owned(), TRIMS.load(Relaxed)));
 }
 
+/// `VICTORY_PIPELINE_KEEP_USED` (default on, `=0` = a used graphics pipeline that idles is dropped too): dropping one
+/// loses the draws of its next use while it is made again (w289: 905 dropped, 547 made again, 1,738 graphics binds of
+/// nothing). Used compute pipelines always stay (`compute_slot`).
+pub(super) fn keep_used() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_KEEP_USED").is_none_or(|v| v != "0"))
+}
+
 #[inline]
 pub(super) fn evict_frames_from(raw: Option<&str>) -> u64 {
     match raw.map(str::trim) {

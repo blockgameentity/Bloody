@@ -47,6 +47,7 @@ mod depth_class_tests;
 pub mod depth_stencil;
 pub mod desc_heap;
 pub mod device_heap;
+pub mod guarded;
 pub mod image_rows;
 pub mod tex_feedback;
 pub mod descriptor;

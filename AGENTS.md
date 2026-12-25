@@ -370,6 +370,8 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **A dispatch the title makes once must not be lost (2026-12-25, fixed; the slab heads).** `cold_evict` dropped idle compute pipelines and the reload lost the next head's only
   dispatch. Used ones are now kept, and a compute bind waits up to `VICTORY_COMPUTE_BIND_WAIT_MS` (400); `compute_bind_wait.late` must be 0 on a warm cache. For "written once, wrong for good"
   use `VICTORY_OUT_WITNESS=<hash>` first. `docs/status/lost-dispatch-2026-12-25.md`.
+- **Guarded memory is never freed by its last owner (2026-12-25): dropped while the guard table lists it, it goes back to the retired list (`remap.orphans`).** Used graphics
+  pipelines are kept too (`VICTORY_PIPELINE_KEEP_USED`). `docs/status/orphan-memory-2026-12-25.md`.
 - **The scene is GPU-bound (w288):** a hook cut of 2 ms on the critical path moved into the GPU wait. `docs/status/dead-dispatch-2026-12-25.md`.
 - **Async compute with real work (w266, 2026-12-25): 6.5-10 % slower at the same scene, and it lost the device (Xid 13/109/31). Off; do not rerun
   before the fault and the label-wait cycle are explained.** `docs/status/w259-w264-scene-aligned-2026-12-25.md`.

@@ -430,10 +430,14 @@ impl Drop for Mirror {
 mod tests;
 
 
-/// The memory and buffer of one [`import`], owned: dropping it frees both.
+/// The memory and buffer of one [`import`], owned: dropping it frees both, or hands them to whoever waits for the GPU
+/// when the guard table still lists them ([`crate::guarded`]).
 /// Kept by the caller for as long as any submitted command may name the
 /// buffer, and dropped only once the GPU is past them.
-pub struct Held {
+pub struct Held(crate::guarded::Guarded<HeldMemory>);
+
+/// What a [`Held`] owns; its drop frees at once.
+struct HeldMemory {
     device: ash::Device,
     memory: ash::vk::DeviceMemory,
     buffer: ash::vk::Buffer,
@@ -451,12 +455,7 @@ impl Held {
         buffer: ash::vk::Buffer,
         base: u64,
     ) -> Held {
-        Held {
-            device: device.device().clone(),
-            memory,
-            buffer,
-            base,
-        }
+        Held(crate::guarded::Guarded::new(HeldMemory { device: device.device().clone(), memory, buffer, base }))
     }
 }
 
@@ -465,16 +464,22 @@ impl Held {
     /// without freeing anything: called at retire time, so the table that no
     /// longer admits it is on the GPU long before [`Drop`] frees the memory.
     pub fn unlist(&self) {
-        crate::sanitize::retired_at(self.base);
+        self.0.unlist();
     }
 
     /// The raw `VkBuffer` handle of this import: what an `IMPORTS` value names it by.
     pub fn buffer_id(&self) -> u64 {
-        ash::vk::Handle::as_raw(self.buffer)
+        ash::vk::Handle::as_raw(self.0.buffer)
     }
 }
 
-impl Drop for Held {
+impl crate::guarded::Listed for HeldMemory {
+    fn unlist(&self) {
+        crate::sanitize::retired_at(self.base);
+    }
+}
+
+impl Drop for HeldMemory {
     fn drop(&mut self) {
         // The address is one a shader can no longer reach. A table that still
         // held it would admit exactly the access `VICTORY_PTR_CHECK` exists to

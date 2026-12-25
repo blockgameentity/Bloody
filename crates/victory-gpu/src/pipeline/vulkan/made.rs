@@ -180,7 +180,7 @@ impl Slot {
 
     /// Cold-evicts this graphics pipeline if it is binary-store-backed, has no
     /// optimised relink, and meets `policy`. Also evicts cold never-bound
-    /// prelinked pipelines waiting in `self.ready`.
+    /// prelinked pipelines waiting in `self.ready`. One that a draw has used stays (`cold_evict::keep_used`).
     /// Returns `(pipeline, was_never_bound)`.
     pub(super) fn evict_if_cold(
         &self,
@@ -198,6 +198,9 @@ impl Slot {
         let last_frame = self.last_used_frame.load(Ordering::Acquire);
         let last_ms = self.last_used_ms.load(Ordering::Acquire);
         let ever_bound = self.ever_bound.load(Ordering::Acquire);
+        if ever_bound && super::super::cold_evict::keep_used() {
+            return None;
+        }
         if !policy.is_cold_with_backoff(last_frame, last_ms, ever_bound, reload_count) {
             return None;
         }
@@ -208,7 +211,8 @@ impl Slot {
         let last_frame = self.last_used_frame.load(Ordering::Acquire);
         let last_ms = self.last_used_ms.load(Ordering::Acquire);
         let ever_bound = self.ever_bound.load(Ordering::Acquire);
-        if !policy.is_cold_with_backoff(last_frame, last_ms, ever_bound, reload_count) {
+        // Asked again: a bind may have used it since.
+        if (ever_bound && super::super::cold_evict::keep_used()) || !policy.is_cold_with_backoff(last_frame, last_ms, ever_bound, reload_count) {
             self.state.store(STATE_READY, Ordering::Release);
             return None;
         }
@@ -461,6 +465,27 @@ pub(super) type Built = (Arc<Pipeline>, Option<super::super::linked::Linked>, bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// w289: 905 used graphics pipelines were dropped while idle; the draws of their next use were lost.
+    #[test]
+    fn a_pipeline_a_draw_used_is_never_evicted() {
+        let _serial = crate::test_serial::lock();
+        let policy = super::super::super::cold_evict::Policy::build(1_000_000, 600, 10_000_000, true, 0, 0, 1, 1);
+        // No pipeline object in either slot: an eviction shows as "empty again".
+        let slot = |bound: bool| {
+            let s = Slot::default();
+            s.store_backed.store(true, Ordering::Release);
+            s.started.store(true, Ordering::Release);
+            s.last_used_frame.store(1, Ordering::Release);
+            s.last_used_ms.store(1, Ordering::Release);
+            s.ever_bound.store(bound, Ordering::Release);
+            s.state.store(STATE_READY, Ordering::Release);
+            assert!(s.evict_if_cold(policy).is_none());
+            s
+        };
+        assert!(slot(true).is_finished(), "used once: kept");
+        assert!(slot(false).is_empty(), "never used: goes");
+    }
 
     #[test]
     fn an_unstarted_slot_never_waits() {

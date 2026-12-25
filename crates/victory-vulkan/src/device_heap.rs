@@ -51,10 +51,34 @@ pub enum Lane {
 /// How long a [`Lane::Transfer`] submission waits for the queue's lock.
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 
-pub struct DeviceHeap {
+/// A device-local buffer in the guard's table: dropped while still listed, it is handed to whoever waits for the GPU
+/// ([`crate::guarded`]).
+pub struct DeviceHeap(crate::guarded::Guarded<HeapMemory>);
+
+/// What a [`DeviceHeap`] owns; its drop frees at once.
+pub struct HeapMemory {
     device: ash::Device,
     heap: Heap,
     memory_type: u32,
+}
+
+// SAFETY: the heap is `Class::Device`, never mapped: no pointer inside, only Vulkan handles, destroyed once by whichever
+// thread drops it.
+unsafe impl Send for HeapMemory {}
+
+impl std::ops::Deref for DeviceHeap {
+    type Target = HeapMemory;
+    fn deref(&self) -> &HeapMemory {
+        &self.0
+    }
+}
+
+impl crate::guarded::Listed for HeapMemory {
+    fn unlist(&self) {
+        if let Some(address) = self.heap.address() {
+            crate::sanitize::retired_at(address);
+        }
+    }
 }
 
 /// The type to allocate: device-local and not host-visible, else any device-local one.
@@ -96,7 +120,7 @@ impl DeviceHeap {
         let heap = unsafe { Heap::new_with_usage(device.device(), memory_type, Class::Device, bytes, true, families, crate::accel::input_usage(device)) }?;
         let address = heap.address().filter(|&a| a != 0).ok_or("a device heap reports no device address")?;
         crate::sanitize::imported(address, heap.size());
-        Ok(DeviceHeap { device: device.device().clone(), heap, memory_type })
+        Ok(DeviceHeap(crate::guarded::Guarded::new(HeapMemory { device: device.device().clone(), heap, memory_type })))
     }
 
     /// The heap's `VkDeviceMemory` and its memory type index (`VICTORY_VRAM_SPARSE` binds it into
@@ -113,9 +137,7 @@ impl DeviceHeap {
     /// Takes the heap's range out of the pointer guard's table now (the memory stays until
     /// [`Drop`], once the GPU is past every submission that may name it).
     pub fn unlist(&self) {
-        if let Some(address) = self.heap.address() {
-            crate::sanitize::retired_at(address);
-        }
+        self.0.unlist();
     }
 
     /// Records `record` between two full barriers into a one-time command buffer, submits it on
@@ -273,7 +295,7 @@ impl DeviceHeap {
 }
 
 
-impl Drop for DeviceHeap {
+impl Drop for HeapMemory {
     fn drop(&mut self) {
         if let Some(address) = self.heap.address() {
             crate::sanitize::retired_at(address);
