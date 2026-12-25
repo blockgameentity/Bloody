@@ -218,6 +218,7 @@ pub(crate) use exact_regions::exact_structure;
 pub(crate) use lane_exact::retrying as lane_exact_retrying;
 mod lane_xchg;
 pub(crate) mod lane_batch;
+mod lane_uniform;
 mod wave_reduce;
 pub mod whole_wave;
 pub mod split_hazard;

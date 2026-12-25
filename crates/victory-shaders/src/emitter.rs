@@ -148,6 +148,8 @@ const KEYED: &[&str] = &[
     "VICTORY_DEAD_SUBGROUP",
     // `1`: batch wave64 cross-half exact exchanges and fold reduction broadcasts (`emitter/lane_batch.rs`).
     "VICTORY_LANE_BATCH",
+    // `1`: prove 32-lane shuffle-tree reductions uniform for `lane_batch` (`emitter/lane_uniform.rs`).
+    "VICTORY_LANE_UNIFORM",
     // `1`: bit-pack constant-only structured-CFG Function int flag variables into uint32 words (`emitter/flag_pack.rs`).
     "VICTORY_FLAG_PACK",
     // `0`: the parameter block is not declared `NonWritable` (`module.rs`).

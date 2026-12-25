@@ -56,6 +56,9 @@ fn finish(
     if stage != Stage::Mesh {
         super::inline_expand::apply(&mut spirv);
     }
+    if super::lane_uniform::enabled() {
+        super::lane_batch::apply(&mut spirv);
+    }
     super::reg_opt::apply(&mut spirv);
     super::const_branches::settle(&mut spirv);
     super::mem2reg::apply(&mut spirv);

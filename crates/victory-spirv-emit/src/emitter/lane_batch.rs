@@ -178,6 +178,8 @@ struct ModuleCtx {
     new_consts: Vec<Inst>,
     const_val: HashMap<u32, u32>,
     local_idx_var: u32,
+    sub_local_id_var: u32,
+    glsl_ext_id: u32,
     wg_array: u32,
     wave_bank_size: u32,
     has_shuffle_cap: bool,
@@ -230,6 +232,8 @@ fn detect_context(header: &[u32; 5], insts: &[Inst]) -> Option<ModuleCtx> {
     let mut ptr_ty_info: HashMap<u32, (u32, u32)> = HashMap::default(); // id -> (sc, pointee)
     let mut arr_info: HashMap<u32, (u32, u32)> = HashMap::default(); // id -> (elem_ty, len_id)
     let mut local_idx_var = 0;
+    let mut sub_local_id_var = 0;
+    let mut glsl_ext_id = 0;
     let mut has_shuffle_cap = false;
     let mut wg_vars: Vec<(u32, u32)> = Vec::new(); // (var_id, ptr_ty)
     let mut fn_vars: HashSet<u32> = HashSet::default();
@@ -238,6 +242,11 @@ fn detect_context(header: &[u32; 5], insts: &[Inst]) -> Option<ModuleCtx> {
 
     for i in insts {
         match i.op {
+            11 if i.ops.len() >= 2
+                && victory_spirv::parse::read_string(&i.ops[1..]).as_deref() == Some("GLSL.std.450") =>
+            {
+                glsl_ext_id = i.ops[0];
+            }
             OP_CAPABILITY if i.ops.first() == Some(&CAP_GROUP_NON_UNIFORM_SHUFFLE) => {
                 has_shuffle_cap = true;
             }
@@ -263,6 +272,9 @@ fn detect_context(header: &[u32; 5], insts: &[Inst]) -> Option<ModuleCtx> {
             }
             OP_DECORATE if i.ops.len() >= 3 && i.ops[1] == OP_BUILTIN && i.ops[2] == BUILTIN_LOCAL_INVOCATION_INDEX => {
                 local_idx_var = i.ops[0];
+            }
+            OP_DECORATE if i.ops.len() >= 3 && i.ops[1] == OP_BUILTIN && i.ops[2] == 41 => {
+                sub_local_id_var = i.ops[0];
             }
             OP_VARIABLE if i.ops.len() >= 3 && i.ops[2] == SC_INPUT => {
                 input_vars.insert(i.ops[1]);
@@ -353,6 +365,8 @@ fn detect_context(header: &[u32; 5], insts: &[Inst]) -> Option<ModuleCtx> {
         new_consts: Vec::new(),
         const_val,
         local_idx_var,
+        sub_local_id_var,
+        glsl_ext_id,
         wg_array,
         wave_bank_size,
         has_shuffle_cap,
@@ -491,9 +505,15 @@ fn is_subgroup_uniform(val: u32, defs: &HashMap<u32, &Inst>, ctx: &ModuleCtx, de
         OP_BITCAST | OP_COPY_OBJECT if i.ops.len() == 3 => {
             is_subgroup_uniform(i.ops[2], defs, ctx, depth - 1)
         }
-        // A shuffle combined with its input only proves pairwise agreement
-        // at best. It does not establish a complete reduction over 32 lanes.
-        _ => false,
+        // A complete disjoint 32-lane shuffle/permlane tree reduction proves subgroup uniformity
+        // when VICTORY_LANE_UNIFORM=1 (`lane_uniform.rs`).
+        _ => super::lane_uniform::is_shuffle_tree_uniform(
+            val,
+            |id| defs.get(&id).map(|i| (i.op, i.ops.as_slice())),
+            |id| ctx.const_val.get(&id).copied(),
+            ctx.sub_local_id_var,
+            ctx.glsl_ext_id,
+        ),
     }
 }
 
