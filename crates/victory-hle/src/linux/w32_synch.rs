@@ -168,9 +168,22 @@ struct State {
 struct Waitable {
     state: Mutex<State>,
     changed: Condvar,
+    /// Advisory readiness count (`> 0` when signalled / unowned) for optional
+    /// pre-park spinning (`VICTORY_WAIT_SPIN`, off by default). Correctness is
+    /// always decided under `state.lock()`.
+    ready_hint: AtomicU32,
 }
 
 impl Waitable {
+    #[inline]
+    fn sync_hint(&self, state: &State) {
+        let v = match state.kind {
+            Kind::Event | Kind::Semaphore => state.count,
+            Kind::Mutex => u32::from(state.owner == 0),
+        };
+        self.ready_hint.store(v, Ordering::Release);
+    }
+
     fn event(manual: bool, initial: bool) -> Self {
         Self {
             state: Mutex::new(State {
@@ -191,6 +204,7 @@ impl Waitable {
                 crit: victory_core::critpath::Stamp::default(),
             }),
             changed: Condvar::new(),
+            ready_hint: AtomicU32::new(u32::from(initial)),
         }
     }
 
@@ -215,6 +229,7 @@ impl Waitable {
                 crit: victory_core::critpath::Stamp::default(),
             }),
             changed: Condvar::new(),
+            ready_hint: AtomicU32::new(u32::from(!owned)),
         }
     }
 
@@ -238,6 +253,7 @@ impl Waitable {
                 crit: victory_core::critpath::Stamp::default(),
             }),
             changed: Condvar::new(),
+            ready_hint: AtomicU32::new(count),
         }
     }
 
@@ -454,8 +470,30 @@ fn caller() -> usize {
     address
 }
 
+/// Cached spin count before parking on a `Waitable` (`VICTORY_WAIT_SPIN=<iters>`, default 0 = off).
+#[inline]
+fn wait_spin_iters() -> u32 {
+    static ITERS: AtomicU32 = AtomicU32::new(u32::MAX);
+    #[cold]
+    fn init(slot: &AtomicU32) -> u32 {
+        let v = std::env::var("VICTORY_WAIT_SPIN")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+            .min(100_000);
+        slot.store(v, Ordering::Relaxed);
+        v
+    }
+    let v = ITERS.load(Ordering::Relaxed);
+    if v == u32::MAX { init(&ITERS) } else { v }
+}
+
 /// Waits for `handle` to be ready, and says how the wait ended.
 fn wait_one(handle: usize, milliseconds: u32, marker: usize) -> u32 {
+    wait_one_with_spin(handle, milliseconds, marker, wait_spin_iters())
+}
+
+fn wait_one_with_spin(handle: usize, milliseconds: u32, marker: usize, spin_iters: u32) -> u32 {
     let Some(object) = object(handle) else {
         teb::set_last_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
@@ -465,12 +503,37 @@ fn wait_one(handle: usize, milliseconds: u32, marker: usize) -> u32 {
     if Waitable::ready(&state) {
         if Waitable::toggles(&state) {
             Waitable::take(&mut state);
+            object.sync_hint(&state);
         }
         return WAIT_OBJECT_0;
     }
     // Zero-timeout poll on an unsignalled object: immediate `WAIT_TIMEOUT`.
     if milliseconds == 0 {
         return WAIT_TIMEOUT;
+    }
+    if spin_iters > 0 {
+        drop(state);
+        for _ in 0..spin_iters {
+            std::hint::spin_loop();
+            if object.ready_hint.load(Ordering::Acquire) > 0 {
+                let mut re = object.state.lock();
+                if Waitable::ready(&re) {
+                    if Waitable::toggles(&re) {
+                        Waitable::take(&mut re);
+                        object.sync_hint(&re);
+                    }
+                    return WAIT_OBJECT_0;
+                }
+            }
+        }
+        state = object.state.lock();
+        if Waitable::ready(&state) {
+            if Waitable::toggles(&state) {
+                Waitable::take(&mut state);
+                object.sync_hint(&state);
+            }
+            return WAIT_OBJECT_0;
+        }
     }
     let crit_begin = victory_core::critpath::wait_begin();
     let _budget = victory_gpu::counters::time(victory_gpu::counters::Stage::GuestWait);
@@ -532,6 +595,7 @@ fn wait_one(handle: usize, milliseconds: u32, marker: usize) -> u32 {
         if Waitable::ready(&state) {
             if Waitable::toggles(&state) {
                 Waitable::take(&mut state);
+                object.sync_hint(&state);
             }
             finish(state, false);
             return WAIT_OBJECT_0;
@@ -592,6 +656,7 @@ pub extern "win64" fn SetEvent(handle: usize) -> i32 {
     {
         let mut state = object.state.lock();
         state.count = 1;
+        object.sync_hint(&state);
         note_signal(&mut state, marker);
         if state.waiters > 0 {
             if state.manual {
@@ -611,7 +676,9 @@ pub extern "win64" fn ResetEvent(handle: usize) -> i32 {
         teb::set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     };
-    object.state.lock().count = 0;
+    let mut state = object.state.lock();
+    state.count = 0;
+    object.sync_hint(&state);
     1
 }
 
@@ -661,6 +728,7 @@ pub extern "win64" fn ReleaseMutex(handle: usize) -> i32 {
         state.recursion = state.recursion.saturating_sub(1);
         if state.recursion == 0 {
             state.owner = 0;
+            object.sync_hint(&state);
             stamp_for_waiters(&mut state, marker);
             if state.waiters > 0 {
                 object.changed.notify_one();
@@ -734,6 +802,7 @@ pub extern "win64" fn ReleaseSemaphore(handle: usize, release: i32, previous: *m
                 unsafe { previous.write_unaligned(state.count as i32) };
             }
             state.count = had;
+            object.sync_hint(&state);
             note_signal(&mut state, marker);
             if state.waiters > 0 {
                 if release == 1 {
@@ -831,6 +900,7 @@ fn wait_multiple(count: u32, handles: *const usize, wait_all: i32, milliseconds:
             if Waitable::ready(&state) {
                 if Waitable::toggles(&state) {
                     Waitable::take(&mut state);
+                    found.sync_hint(&state);
                 }
                 return WAIT_OBJECT_0 + index as u32;
             }
@@ -853,6 +923,7 @@ fn wait_multiple(count: u32, handles: *const usize, wait_all: i32, milliseconds:
                     if Waitable::ready(&state) {
                         if Waitable::toggles(&state) {
                             Waitable::take(&mut state);
+                            found.sync_hint(&state);
                         }
                         return WAIT_OBJECT_0 + index as u32;
                     }
@@ -868,6 +939,7 @@ fn wait_multiple(count: u32, handles: *const usize, wait_all: i32, milliseconds:
                 if Waitable::ready(&state) {
                     if Waitable::toggles(&state) {
                         Waitable::take(&mut state);
+                        found.sync_hint(&state);
                     }
                     return WAIT_OBJECT_0 + index as u32;
                 }
@@ -886,6 +958,7 @@ fn wait_multiple(count: u32, handles: *const usize, wait_all: i32, milliseconds:
                 let mut state = found.state.lock();
                 if Waitable::toggles(&state) {
                     Waitable::take(&mut state);
+                    found.sync_hint(&state);
                 }
             }
             return WAIT_OBJECT_0;
@@ -1342,6 +1415,40 @@ mod tests {
         let one = handles_of(&[c]);
         assert_eq!(WaitForMultipleObjects(1, one.as_ptr(), 0, 10), WAIT_OBJECT_0);
         assert_eq!(WaitForMultipleObjects(1, one.as_ptr(), 0, 10), WAIT_TIMEOUT);
+    }
+
+    #[test]
+    fn wait_one_with_spin_preserves_event_semaphore_and_mutex_semantics() {
+        let ev = make(Waitable::event(false, false));
+        let obj = object(ev).unwrap();
+        assert_eq!(obj.ready_hint.load(Ordering::Acquire), 0);
+        assert_eq!(wait_one_with_spin(ev, 5, 0, 200), WAIT_TIMEOUT);
+        for _ in 0..32 {
+            let waiter = std::thread::spawn(move || wait_one_with_spin(ev, INFINITE, 0, 500));
+            std::thread::yield_now();
+            assert_eq!(SetEvent(ev), 1);
+            assert_eq!(waiter.join().unwrap(), WAIT_OBJECT_0);
+            assert_eq!(obj.ready_hint.load(Ordering::Acquire), 0);
+        }
+
+        let sem = make(Waitable::semaphore(0, 4));
+        let sem_obj = object(sem).unwrap();
+        assert_eq!(ReleaseSemaphore(sem, 2, std::ptr::null_mut()), 1);
+        assert_eq!(sem_obj.ready_hint.load(Ordering::Acquire), 2);
+        assert_eq!(wait_one_with_spin(sem, 0, 0, 100), WAIT_OBJECT_0);
+        assert_eq!(sem_obj.ready_hint.load(Ordering::Acquire), 1);
+        assert_eq!(wait_one_with_spin(sem, 0, 0, 100), WAIT_OBJECT_0);
+        assert_eq!(sem_obj.ready_hint.load(Ordering::Acquire), 0);
+        assert_eq!(wait_one_with_spin(sem, 2, 0, 100), WAIT_TIMEOUT);
+
+        let mtx = make(Waitable::mutex(true));
+        let mtx_obj = object(mtx).unwrap();
+        assert_eq!(mtx_obj.ready_hint.load(Ordering::Acquire), 0);
+        let waiter = std::thread::spawn(move || wait_one_with_spin(mtx, INFINITE, 0, 500));
+        std::thread::yield_now();
+        assert_eq!(ReleaseMutex(mtx), 1);
+        assert_eq!(waiter.join().unwrap(), WAIT_OBJECT_0);
+        assert_eq!(mtx_obj.ready_hint.load(Ordering::Acquire), 0);
     }
 }
 

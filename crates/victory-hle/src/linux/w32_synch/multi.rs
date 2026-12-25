@@ -55,6 +55,7 @@ fn try_once(objects: &[&'static Waitable], all: bool) -> Option<u32> {
             let mut state = o.state.lock();
             if Waitable::toggles(&state) {
                 Waitable::take(&mut state);
+                o.sync_hint(&state);
             }
         }
         return Some(WAIT_OBJECT_0);
@@ -64,6 +65,7 @@ fn try_once(objects: &[&'static Waitable], all: bool) -> Option<u32> {
         if Waitable::ready(&state) {
             if Waitable::toggles(&state) {
                 Waitable::take(&mut state);
+                o.sync_hint(&state);
             }
             return Some(WAIT_OBJECT_0 + index as u32);
         }
