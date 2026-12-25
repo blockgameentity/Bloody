@@ -882,6 +882,9 @@ impl Stream {
         let coalesce = barrier_coalesce_enabled();
         let reopen_dispatch = dispatch_reopen_enabled();
         let skip_noop_close = crate::title_barrier::skip_noop_close_enabled();
+        let merge_same_target = draw_limit.is_none()
+            && crate::stream_opt::pass_merge::merge_same_target_enabled();
+        let mut merge_skip_begin: Option<usize> = None;
         // What is ordered already (`VICTORY_BARRIER_LEDGER`). Told of every barrier and every piece of
         // work below; the pending set must fold barriers for it to know what the driver gets.
         let mut ledger = crate::title_barrier::ledger::Ledger::new(
@@ -1229,6 +1232,25 @@ impl Stream {
                 continue;
             }
             if matches!(command, Command::EndRendering) {
+                if merge_same_target
+                    && commands.pass_is_open()
+                    && deferred_pass_barriers.is_empty()
+                    && run.is_empty()
+                    && let Some(prev) = last_begin
+                    && let Some(next_idx) = crate::stream_opt::pass_merge::mergeable_same_target(
+                        &self.commands,
+                        command_index,
+                        prev,
+                        crate::bisect::enabled,
+                        |i| clamp.starts_batch(i),
+                    )
+                {
+                    merge_skip_begin = Some(next_idx);
+                    skipped_clears.clear();
+                    skip_cursor = 0;
+                    crate::barrier_census::note_same_target_merged();
+                    continue;
+                }
                 reopen_pending = None;
                 last_begin = None;
                 has_draw_in_pass = false;
@@ -1244,6 +1266,10 @@ impl Stream {
                 continue;
             }
             if matches!(command, Command::BeginTarget { .. }) {
+                if merge_skip_begin == Some(command_index) {
+                    merge_skip_begin = None;
+                    continue;
+                }
                 reopen_pending = None;
                 draws_in_pass = 0;
                 has_draw_in_pass = false;
@@ -1632,6 +1658,8 @@ impl Stream {
         let mut skip_cursor: usize = 0;
         let clamp_plan = crate::indirect_clamp::plan(&self.commands);
         let reopen_dispatch = dispatch_reopen_enabled();
+        let merge_same_target = crate::stream_opt::pass_merge::merge_same_target_enabled();
+        let mut merge_skip_begin: Option<usize> = None;
 
         let close_pass =
             |open: &mut crate::target_layout::OpenPass,
@@ -1804,6 +1832,10 @@ impl Stream {
             }
             match command {
                 Command::BeginTarget { color, depth, .. } => {
+                    if merge_skip_begin == Some(command_index) {
+                        merge_skip_begin = None;
+                        continue;
+                    }
                     reopen_pending = None;
                     if pass_open {
                         close_pass(&mut open, &mut seed, snapshot);
@@ -1848,6 +1880,22 @@ impl Stream {
                     pass_open = true;
                 }
                 Command::EndRendering => {
+                    if merge_same_target
+                        && pass_open
+                        && let Some(prev) = last_begin
+                        && let Some(next_idx) = crate::stream_opt::pass_merge::mergeable_same_target(
+                            &self.commands,
+                            command_index,
+                            prev,
+                            crate::bisect::enabled,
+                            |i| clamp_plan.batch_at(i).is_some(),
+                        )
+                    {
+                        merge_skip_begin = Some(next_idx);
+                        skipped_clears.clear();
+                        skip_cursor = 0;
+                        continue;
+                    }
                     reopen_pending = None;
                     last_begin = None;
                     skipped_clears.clear();
