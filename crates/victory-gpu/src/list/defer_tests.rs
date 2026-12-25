@@ -1,5 +1,4 @@
-//! A scripted run of title list calls, recorded inline and recorded through the queue: the same
-//! commands and the same root arguments, whoever runs the queue.
+//! Direct-against-queued tests and bench for `VICTORY_DEFER_RECORD=1`.
 
 use super::*;
 use crate::list::roots::tests::{RECORDING, WRITTEN};
@@ -12,11 +11,12 @@ fn new_list() -> This {
 }
 
 fn free(l: This) {
+    crate::fence_serial::forget(l);
+    list::VALUE_WAITS.lock().retain(|&(id, _)| id != l as usize);
     // SAFETY: made by `Box::into_raw` in `new_list`; nothing uses it any more.
     drop(unsafe { Box::from_raw(l.cast_mut().cast::<List>()) });
 }
 
-/// One command as text; handles and the values the calls carry, not ring offsets.
 fn line(c: &Command) -> String {
     match c {
         Command::Barrier(bs) => bs
@@ -51,6 +51,7 @@ fn line(c: &Command) -> String {
         Command::DrawIndirectCount { offset, count_offset, max_count, .. } => format!("drawcnt {offset} {count_offset} {max_count}"),
         Command::DrawIndexedIndirectCount { offset, count_offset, max_count, .. } => format!("drawicnt {offset} {count_offset} {max_count}"),
         Command::DrawMeshTasksIndirectCount { offset, count_offset, max_count, .. } => format!("meshcnt {offset} {count_offset} {max_count}"),
+        Command::CopyBuffer { dst, src, .. } => format!("copybuf {dst:?} {src:?}"),
         other => format!("{:?}", std::mem::discriminant(other)),
     }
 }
@@ -59,8 +60,7 @@ fn recorded(l: This) -> Vec<String> {
     list::vulkan(l).unwrap().stream().commands().iter().map(line).collect()
 }
 
-/// Title memory the calls name by pointer: written before a call, overwritten right after it. The
-/// console copies what these hold into its command buffer at the call, so a queued run must too.
+/// Title memory the calls name by pointer: written before a call, scribbled right after it.
 struct Title {
     words: Box<[u64; 64]>,
     scribbles: u64,
@@ -81,18 +81,15 @@ impl Title {
     }
 }
 
-/// What the calls name: the same for every run, so two runs record the same addresses.
 struct World {
-    /// Root tables (readable, stamped into).
     tables: u64,
-    /// Address range with a fake import: vertex and index buffers.
     vertices: u64,
-    /// The indirect argument and count buffer, imported too.
     arguments: This,
+    arguments2: This,
     signatures: [This; 4],
 }
 
-// SAFETY: title objects, used by one test at a time.
+// SAFETY: title objects, used by serialized tests.
 unsafe impl Send for World {}
 // SAFETY: as above.
 unsafe impl Sync for World {}
@@ -103,21 +100,23 @@ fn world() -> &'static World {
     static WORLD: std::sync::OnceLock<World> = std::sync::OnceLock::new();
     WORLD.get_or_init(|| {
         let arguments = crate::resource::test_buffer(SPAN);
+        let arguments2 = crate::resource::test_buffer(SPAN);
         let (bytes, _) = crate::resource::buffer_bytes(arguments).expect("a buffer has bytes");
-        // Real memory: `vertex_buffers` looks at the bytes of a new stride.
+        let (bytes2, _) = crate::resource::buffer_bytes(arguments2).expect("a buffer has bytes");
         let vertices = Box::leak(vec![0u8; SPAN as usize].into_boxed_slice()).as_ptr() as u64;
         crate::resource::hold_import_at(bytes as u64, SPAN, 41, 0xd100_0000_0000, 0);
+        crate::resource::hold_import_at(bytes2 as u64, SPAN, 43, 0xd300_0000_0000, 0);
         crate::resource::hold_import_at(vertices, SPAN, 42, 0xd200_0000_0000, 0);
         World {
             tables: Box::leak(vec![0u8; 1 << 16].into_boxed_slice()).as_ptr() as u64,
             vertices,
             arguments,
+            arguments2,
             signatures: [(16, 0), (20, 1), (12, 2), (12, 10)].map(|(stride, kind)| crate::signature::test_signature(stride, kind)),
         }
     })
 }
 
-/// `n` pseudo-random calls on `l` through the same entry points the title uses.
 fn script(l: This, seed: u64, n: usize) {
     let mut s = seed | 1;
     let mut next = move || {
@@ -132,7 +131,7 @@ fn script(l: This, seed: u64, n: usize) {
     for _ in 0..n {
         let r = next();
         let (a, b) = ((r >> 8) as u32 % 97, (r >> 24) as u32 % 13);
-        match r % 20 {
+        match r % 24 {
             0 => state::draw(l, a + 1, b + 1, a, b),
             1 => state::draw_indexed(l, a + 1, b + 1, a, -(b as i32), 0),
             2 => state::dispatch(l, a + 1, b + 1, 1),
@@ -159,9 +158,8 @@ fn script(l: This, seed: u64, n: usize) {
             10 => state::stencil_ref(l, a),
             11 => list::sync(l, 0, 0, 0, 0),
             12 => {
-                // An enhanced global barrier: one group of one 16-byte barrier (sync and access, before and after).
                 let at = title.put(&[0u64; 4]).cast::<u8>().cast_mut();
-                // SAFETY: 32 bytes of the title's words: the group (16), then its barrier (16).
+                // SAFETY: 32 bytes of `title.words`: group (16), then barrier (16).
                 unsafe {
                     at.add(16).cast::<[u32; 4]>().write([0x80, 0x800 << (b % 2), 0x10, 0x200]);
                     at.cast::<list::Group>().write(list::Group { kind: 0, count: 1, barriers: at.add(16) });
@@ -190,6 +188,22 @@ fn script(l: This, seed: u64, n: usize) {
                 let count = if a % 3 == 0 { world.arguments } else { std::ptr::null() };
                 list::execute_indirect(l, signature, 1 + a % 3, world.arguments, u64::from(a) * 20, count, u64::from(b) * 4);
             }
+            19 => list::copy_buffer_region(l, world.arguments2, u64::from(a) * 16, world.arguments, u64::from(b) * 16, 64),
+            20 => list::copy_memory(l, world.vertices + 0x2000 + u64::from(a) * 16, world.vertices + u64::from(b) * 16, 32, 0),
+            21 => list::copy_resource(l, world.arguments2, world.arguments),
+            22 => {
+                // `targets` / `clear_rtv` / `clear_dsv` with CPU descriptor slot overwritten right after.
+                let slot = title.put(&[0u64; 16]) as u64;
+                crate::descriptor::create_rtv(std::ptr::null(), world.arguments, std::ptr::null(), slot);
+                if a % 3 == 0 {
+                    let color = [1.0f32, 0.25, 0.5, 1.0];
+                    let rect = list::Rect { left: 0, top: 0, right: 4, bottom: 4 };
+                    list::clear_rtv(l, slot, &color, 1, &rect);
+                } else {
+                    let hs = [slot];
+                    state::targets(l, 1, hs.as_ptr(), 0, std::ptr::null());
+                }
+            }
             _ => state::topology(l, 4 + b % 2),
         }
         title.scribble();
@@ -216,11 +230,14 @@ impl Drop for Mode {
 fn run(seed: u64, n: usize, on: bool, no_wake: bool) -> Run {
     let _mode = Mode::set(on, no_wake);
     let l = new_list();
-    // The root words are noted by the thread that publishes them: this one when no worker is woken.
     WRITTEN.with(|w| w.borrow_mut().clear());
     RECORDING.set(true);
     script(l, seed, n);
     list::close(l);
+    if on {
+        // `Close` returns immediately now; drain before reading thread-local `WRITTEN` or `recorded`.
+        drain(l, DrainReason::Test);
+    }
     RECORDING.set(false);
     let words = WRITTEN.with(|w| format!("{:?}", w.borrow()));
     let words = if no_wake { words } else { String::new() };
@@ -232,11 +249,11 @@ fn run(seed: u64, n: usize, on: bool, no_wake: bool) -> Run {
 #[test]
 fn the_queue_records_what_the_calls_record() {
     let _serial = crate::test_serial::lock();
-    for seed in 1.. 200u64 {
+    for seed in 1..200u64 {
         let inline = run(seed, 600, false, true);
         let queued = run(seed, 600, true, true);
         assert!(inline.0.len() > 150, "the script records: {}", inline.0.len());
-        for kind in ["vertex ", "index ", "dispatchi ", "meshind ", "drawind ", "viewport", "scissor"] {
+        for kind in ["vertex ", "index ", "dispatchi ", "meshind ", "drawind ", "viewport", "scissor", "copybuf "] {
             assert!(inline.0.iter().any(|c| c.starts_with(kind)), "seed {seed} records no {kind}");
         }
         assert!(inline.3.len() > 1000, "root words are noted");
@@ -262,6 +279,169 @@ fn workers_keep_a_lists_order_and_close_finishes_it() {
 }
 
 #[test]
+fn close_returns_immediately_and_submit_finishes_lists_in_parallel() {
+    let _serial = crate::test_serial::lock();
+    {
+        let expected = {
+            let _mode = Mode::set(false, true);
+            let l = new_list();
+            state::stencil_ref(l, 11);
+            state::dispatch(l, 2, 3, 4);
+            let out = recorded(l);
+            free(l);
+            out
+        };
+        assert!(expected.iter().any(|c| c == "stencil 11"));
+        assert!(expected.iter().any(|c| c == "dispatch 2 3 4"));
+        let _mode = Mode::set(true, true);
+        let l = new_list();
+        state::stencil_ref(l, 11);
+        state::dispatch(l, 2, 3, 4);
+        assert_eq!(list::close(l), 0);
+        // With `NO_WAKE`, `Close` did not drain: recording is still empty and list is unclosed.
+        let raw = unsafe { &*l.cast::<List>() }.vulkan.lock().len();
+        assert_eq!(raw, 0, "Close must not drain synchronously");
+        assert_eq!(list::stamp_ticket_of(l), list::stamp_defer::UNCLOSED);
+        list::finish_deferred(&[l]);
+        assert_ne!(list::stamp_ticket_of(l), list::stamp_defer::UNCLOSED);
+        assert_eq!(recorded(l), expected);
+        free(l);
+    }
+
+    let want: Vec<_> = (1..=4u64).map(|s| run(s, 500, false, true).0).collect();
+    let _mode = Mode::set(true, false);
+    let lists: Vec<This> = (0..4).map(|_| new_list()).collect();
+    for (i, &l) in lists.iter().enumerate() {
+        script(l, i as u64 + 1, 500);
+        list::close(l);
+    }
+    let streams = list::vulkan_streams(&lists).expect("streams");
+    assert_eq!(streams.len(), 4);
+    for (i, stream) in streams.iter().enumerate() {
+        let got: Vec<String> = stream.commands().iter().map(line).collect();
+        assert_eq!(want[i], got, "list {i}");
+    }
+    for l in lists {
+        free(l);
+    }
+}
+
+#[test]
+fn buf_to_tex_snapshots_source_rows_before_overwrite() {
+    let _serial = crate::test_serial::lock();
+    let _mode = Mode::set(true, true);
+    let tex = crate::resource::test_texture_2d(16, 8, 65); // A8_UNORM: 1 byte per pixel, 1x1 block
+    let buf = crate::resource::test_buffer(1024);
+    let (tex_ptr, _) = crate::resource::texture_memory(tex).expect("texture memory");
+    let (buf_ptr, _) = crate::resource::buffer_bytes(buf).expect("buffer bytes");
+    // SAFETY: newly allocated test buffers.
+    unsafe { std::ptr::write_bytes(tex_ptr.cast_mut(), 0, 16 * 8) };
+    let mut expected = [0u8; 6 * 4];
+    for r in 0..4usize {
+        for c in 0..6usize {
+            let b = (0x20 + r * 16 + c) as u8;
+            expected[r * 6 + c] = b;
+            // SAFETY: row pitch is 64, buffer is 1024 bytes.
+            unsafe { buf_ptr.add(r * 64 + c).write(b) };
+        }
+    }
+    let l = new_list();
+    let dst = list::CopyLocation {
+        resource: tex,
+        kind: 0,
+        footprint: crate::resource::PlacedFootprint::test_new(0, 0, 0, 0, 0, 0),
+    };
+    let src = list::CopyLocation {
+        resource: buf,
+        kind: 1,
+        footprint: crate::resource::PlacedFootprint::test_new(0, 65, 16, 8, 1, 64),
+    };
+    let src_box = [0u32, 0, 0, 6, 4, 1];
+    list::copy_texture_region(l, &dst, 2, 1, 0, &src, &src_box);
+    // Overwrite the upload buffer immediately after `CopyTextureRegion` returns.
+    // SAFETY: buffer is 1024 bytes.
+    unsafe { std::ptr::write_bytes(buf_ptr, 0xEE, 1024) };
+    // Verify the copy has not run yet.
+    // SAFETY: texture memory is 16 * 8 bytes.
+    assert_eq!(unsafe { *tex_ptr.add(1 * 16 + 2) }, 0);
+    drain(l, DrainReason::Test);
+    for r in 0..4usize {
+        for c in 0..6usize {
+            // SAFETY: inside 16 * 8 texture memory.
+            let got = unsafe { *tex_ptr.add((1 + r) * 16 + (2 + c)) };
+            assert_eq!(got, expected[r * 6 + c], "row {r} col {c}");
+        }
+    }
+    free(l);
+}
+
+#[test]
+fn writes_waits_queries_and_targets_keep_order_and_capture_inputs() {
+    let _serial = crate::test_serial::lock();
+    let _mode = Mode::set(true, true);
+    let l = new_list();
+    let mut mem = Box::new([0u64; 4]);
+    let a0 = mem.as_mut_ptr() as u64;
+    let a1 = unsafe { mem.as_mut_ptr().add(1) } as u64;
+    let qbuf = crate::resource::test_buffer(64);
+    let (qptr, _) = crate::resource::buffer_bytes(qbuf).expect("qbuf bytes");
+
+    list::write32(l, a0, 0x1234, 0, 0);
+    list::wait_value(l, a0, 7, 0x1234);
+    list::write64(l, a1, 0xDEAD_BEEF_CAFE_BABE, 0, 0);
+    list::wait_value64(l, a1, 7, 0xDEAD_BEEF_CAFE_BABE);
+    list::resolve_queries(l, std::ptr::null(), 1, 0, 2, qbuf, 0);
+
+    // Nothing ran yet.
+    assert_eq!(mem[0], 0);
+    assert_eq!(mem[1], 0);
+    assert!(list::VALUE_WAITS.lock().iter().all(|&(id, _)| id != l as usize));
+
+    drain(l, DrainReason::Test);
+    let waits: Vec<_> = list::VALUE_WAITS.lock().iter().filter(|&&(id, _)| id == l as usize).map(|&(_, w)| w).collect();
+    assert_eq!(waits.len(), 2);
+    if crate::fence_serial::on() || crate::overlap::policy().hold_writes || list::value_wait_hold() {
+        let held = crate::fence_serial::take_ordered(l);
+        assert_eq!(held.len(), 4);
+        assert_eq!((held[0].0, held[0].2), (a0, 4));
+        assert!(matches!(held[0].1, crate::queue::Written::Value(0x1234)));
+        assert_eq!((held[1].0, held[1].2), (a1, 8));
+        assert!(matches!(held[1].1, crate::queue::Written::Value(0xDEAD_BEEF_CAFE_BABE)));
+        assert_eq!((held[2].0, held[2].2), (qptr as u64, 8));
+        assert!(matches!(held[2].1, crate::queue::Written::Value(1)));
+        assert_eq!((held[3].0, held[3].2), (qptr as u64 + 8, 8));
+        assert!(matches!(held[3].1, crate::queue::Written::Value(1)));
+        assert!(
+            held[0].3 < waits[0].seq
+                && waits[0].seq < held[1].3
+                && held[1].3 < waits[1].seq
+                && waits[1].seq < held[2].3
+                && held[2].3 < held[3].3,
+            "call-time seq order preserved across writes, waits, and query resolves"
+        );
+    } else {
+        assert_eq!(mem[0], 0x1234);
+        assert_eq!(mem[1], 0xDEAD_BEEF_CAFE_BABE);
+        // SAFETY: 2 * 8 bytes inside 64-byte `qbuf`.
+        assert_eq!(unsafe { qptr.cast::<u64>().read() }, 1);
+        assert_eq!(unsafe { qptr.cast::<u64>().add(1).read() }, 1);
+        assert!(waits[0].seq < waits[1].seq, "call-time seq order preserved");
+    }
+
+    // `targets` captures `RtvRecord` before the slot is overwritten and queues without draining.
+    let mut slot = [0u64; 16];
+    let slot_addr = slot.as_mut_ptr() as u64;
+    crate::descriptor::create_rtv(std::ptr::null(), qbuf, std::ptr::null(), slot_addr);
+    let hs = [slot_addr];
+    state::targets(l, 1, hs.as_ptr(), 0, std::ptr::null());
+    slot.fill(0x5555_5555_5555_5555);
+    assert!(is_busy(l));
+    drain(l, DrainReason::Test);
+    assert!(!is_busy(l));
+    free(l);
+}
+
+#[test]
 fn a_call_is_deferred_and_a_reader_finishes_it() {
     let _serial = crate::test_serial::lock();
     let _mode = Mode::set(true, true);
@@ -282,27 +462,24 @@ fn a_reset_list_drops_nothing_it_was_told_and_a_freed_one_runs_nothing() {
     let l = new_list();
     let allocator = 1usize as This;
     state::stencil_ref(l, 1);
-    // `Reset` runs what is queued, then empties the recording.
     list::reset(l, allocator, std::ptr::null());
     assert!(recorded(l).is_empty());
     state::stencil_ref(l, 2);
     free(l);
 }
 
-/// `cargo nextest run -p victory-gpu --release --run-ignored only bench_defer --no-capture`: what a call
-/// costs the thread that makes it, inline and queued with a worker running (lists of 600 calls, as
-/// the title's job threads record them one after another), and what `Close` then adds.
+/// `cargo nextest run -p victory-gpu --release --run-ignored only bench_defer --no-capture`
 #[test]
 #[ignore]
 fn bench_defer() {
     let _serial = crate::test_serial::lock();
     const CALLS: usize = 600;
-    const LISTS: u64 = 400;
-    for round in 0..5 {
+    const LISTS: u64 = 200;
+    for round in 0..4 {
         for on in [round % 2 == 0, round % 2 != 0] {
             let _mode = Mode::set(on, false);
             let l = new_list();
-            let (mut calls, mut close) = (0u128, 0u128);
+            let (mut calls, mut close, mut finish1) = (0u128, 0u128, 0u128);
             for i in 0..LISTS {
                 let t = std::time::Instant::now();
                 script(l, i + 1, CALLS);
@@ -310,15 +487,38 @@ fn bench_defer() {
                 let t = std::time::Instant::now();
                 list::close(l);
                 close += t.elapsed().as_nanos();
+                let t = std::time::Instant::now();
+                list::finish_deferred(&[l]);
+                finish1 += t.elapsed().as_nanos();
                 list::reset(l, 1usize as This, std::ptr::null());
             }
             free(l);
+
+            let group = [new_list(), new_list(), new_list(), new_list()];
+            let mut finish4 = 0u128;
+            for i in 0..(LISTS / 4) {
+                for (j, &g) in group.iter().enumerate() {
+                    script(g, i * 4 + j as u64 + 1, CALLS);
+                    list::close(g);
+                }
+                let t = std::time::Instant::now();
+                list::finish_deferred(&group);
+                finish4 += t.elapsed().as_nanos();
+                for &g in &group {
+                    list::reset(g, 1usize as This, std::ptr::null());
+                }
+            }
+            for g in group {
+                free(g);
+            }
             let n = u128::from(LISTS) * CALLS as u128;
             println!(
-                "defer {}: {} ns a call on the recording thread, close {} us a list",
+                "defer {}: {} ns/call, close {} us/list, finish1 {} us/list, finish4 {} us/4-lists",
                 if on { "on " } else { "off" },
                 calls / n,
-                close / u128::from(LISTS) / 1000
+                close / u128::from(LISTS) / 1000,
+                finish1 / u128::from(LISTS) / 1000,
+                finish4 / u128::from(LISTS / 4) / 1000,
             );
         }
     }

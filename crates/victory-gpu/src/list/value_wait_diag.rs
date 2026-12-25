@@ -152,9 +152,15 @@ pub(crate) fn wrote(address: u64, value: u64) {
 static EVENTS: Mutex<Option<HashMap<usize, Vec<(usize, char, u64, u64)>>>> = Mutex::new(None);
 static EVENTS_NONEMPTY: AtomicBool = AtomicBool::new(false);
 
+/// Whether `event` still records wait/write positions (stops after the first 8 logged submits).
+#[inline]
+pub(crate) fn logging_events() -> bool {
+    LOGGED_SUBMITS.load(Relaxed) < 8
+}
+
 /// A wait (`'W'`) or a label write (`'S'`) was recorded on `list` at stream position `at`.
 pub(crate) fn event(list: This, at: usize, kind: char, address: u64, value: u64) {
-    if LOGGED_SUBMITS.load(Relaxed) >= 8 {
+    if !logging_events() {
         return;
     }
     EVENTS.lock().get_or_insert_with(HashMap::new).entry(list as usize).or_default().push((at, kind, address, value));

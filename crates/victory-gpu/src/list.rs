@@ -356,7 +356,7 @@ extern "win64" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HRE
     object::answer(LIST, iid, object::is(iid, &LIST_IIDS).then_some(this), out)
 }
 extern "win64" fn list_release(this: This) -> u32 {
-    defer::drain(this);
+    defer::drain(this, defer::DrainReason::Release);
     object::release_boxed::<List>(this)
 }
 extern "win64" fn list_type(this: This) -> u32 {
@@ -371,17 +371,28 @@ pub(crate) fn stamp_ticket_of(list: This) -> u64 {
     // SAFETY: the title passes one of our lists.
     unsafe { (*list.cast::<List>()).stamp_ticket.load(std::sync::atomic::Ordering::SeqCst) }
 }
-extern "win64" fn close(this: This) -> HRESULT {
-    defer::drain(this);
-    victory_core::critpath::list_closed();
-    let _called = crate::timeline::span("the title's Close");
-    // Everything the recording noted for the stamp pool has a ticket at or below this one.
+/// Marks `this` unclosed until its deferred `Op::Close` has executed.
+pub(super) fn mark_unclosed(this: This) {
+    // SAFETY: `this` is one of our lists.
+    unsafe { (*this.cast::<List>()).stamp_ticket.store(stamp_defer::UNCLOSED, std::sync::atomic::Ordering::SeqCst) };
+}
+/// Stores the list's close-time stamp ticket after all prior ops have run.
+pub(super) fn mark_closed(this: This) {
     // SAFETY: `this` is one of our lists.
     unsafe { (*this.cast::<List>()).stamp_ticket.store(stamp_defer::list_closed(), std::sync::atomic::Ordering::SeqCst) };
+}
+extern "win64" fn close(this: This) -> HRESULT {
+    victory_core::critpath::list_closed();
+    let _called = crate::timeline::span("the title's Close");
+    if defer::close(this) {
+        return S_OK;
+    }
+    // Everything the recording noted for the stamp pool has a ticket at or below this one.
+    mark_closed(this);
     S_OK
 }
 extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
-    defer::drain(this);
+    defer::drain(this, defer::DrainReason::Reset);
     if allocator.is_null() {
         return E_INVALIDARG;
     }
@@ -527,7 +538,20 @@ extern "win64" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
-    defer::drain(this);
+    if defer::take(this, || defer::Op::CopyBuffer { dst, dst_offset, src, src_offset, len }) {
+        return;
+    }
+    copy_buffer_region_now(this, dst, dst_offset, src, src_offset, len);
+}
+
+pub(super) fn copy_buffer_region_now(
+    this: This,
+    dst: This,
+    dst_offset: u64,
+    src: This,
+    src_offset: u64,
+    len: u64,
+) {
     roots::invalidate_tables_for(this);
     // Recorded on every target: the two host addresses are the buffers the
     // stream names, which is the console's own model.
@@ -601,7 +625,13 @@ fn record_barriers(this: This, barriers: &[Barrier]) {
 
 
 extern "win64" fn copy_resource(this: This, dst: This, src: This) {
-    defer::drain(this);
+    if defer::take(this, || defer::Op::CopyResource { dst, src }) {
+        return;
+    }
+    copy_resource_now(this, dst, src);
+}
+
+pub(super) fn copy_resource_now(this: This, dst: This, src: This) {
     roots::invalidate_tables_for(this);
     copy_images::copy_resource(this, dst, src);
 }
@@ -636,18 +666,15 @@ extern "win64" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
-    defer::drain(this);
-    {
-        // Recorded where the title asked for it: passes load their targets,
-        // so this is what clears one. Rectangles are kept (`rect_clear`).
-        // SAFETY: the title passes four floats (null is tolerated).
-        let Some(colour) = (unsafe { color.as_ref() }).copied() else {
-            return;
-        };
-        // SAFETY: the title passes `count` rectangles.
-        let rects = unsafe { rect_clear::read_rects(count, rects) };
-        state::clear_target(this, handle, victory_vulkan::stream::ClearValue::Color(colour), &rects);
-    }
+    // Recorded where the title asked for it: passes load their targets,
+    // so this is what clears one. Rectangles and CPU descriptor are kept (`rect_clear`, `state::clear_target`).
+    // SAFETY: the title passes four floats (null is tolerated).
+    let Some(colour) = (unsafe { color.as_ref() }).copied() else {
+        return;
+    };
+    // SAFETY: the title passes `count` rectangles.
+    let rects = unsafe { rect_clear::read_rects(count, rects) };
+    state::clear_target(this, handle, victory_vulkan::stream::ClearValue::Color(colour), rects);
 }
 
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
@@ -661,36 +688,40 @@ extern "win64" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
-    defer::drain(this);
-    {
-        // Flags: 1 depth, 2 stencil. Recorded as the colour clear is.
-        // SAFETY: the title passes `count` rectangles.
-        let rects = unsafe { rect_clear::read_rects(count, rects) };
-        state::clear_target(
-            this,
-            handle,
-            victory_vulkan::stream::ClearValue::DepthStencil {
-                depth: (flags & 1 != 0).then_some(depth),
-                stencil: (flags & 2 != 0).then_some(stencil),
-            },
-            &rects,
-        );
-    }
+    // Flags: 1 depth, 2 stencil. Recorded as the colour clear is.
+    // SAFETY: the title passes `count` rectangles.
+    let rects = unsafe { rect_clear::read_rects(count, rects) };
+    state::clear_target(
+        this,
+        handle,
+        victory_vulkan::stream::ClearValue::DepthStencil {
+            depth: (flags & 1 != 0).then_some(depth),
+            stencil: (flags & 2 != 0).then_some(stencil),
+        },
+        rects,
+    );
 }
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "win64" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
-    defer::drain(this);
+    if dst == 0 || src == 0 || len == 0 || dst == src {
+        return;
+    }
+    if defer::take(this, || defer::Op::CopyMemory { dst, src, len }) {
+        return;
+    }
+    copy_memory_now(this, dst, src, len);
+}
+
+pub(super) fn copy_memory_now(this: This, dst: u64, src: u64, len: u64) {
     roots::invalidate_tables_for(this);
-    if dst != 0 && src != 0 && len > 0 && dst != src {
-        record_call::copy_buffer(this, dst, 0, src, 0, len);
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static MEM_COPY_N: AtomicU64 = AtomicU64::new(0);
-        let n = MEM_COPY_N.fetch_add(1, Ordering::Relaxed) + 1;
-        if n <= 8 || n.is_power_of_two() {
-            tracing::info!(n, dst = format_args!("{dst:#x}"), src = format_args!("{src:#x}"), len, "CopyMemoryToMemoryX recorded");
-        }
+    record_call::copy_buffer(this, dst, 0, src, 0, len);
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static MEM_COPY_N: AtomicU64 = AtomicU64::new(0);
+    let n = MEM_COPY_N.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::info!(n, dst = format_args!("{dst:#x}"), src = format_args!("{src:#x}"), len, "CopyMemoryToMemoryX recorded");
     }
 }
 
@@ -742,6 +773,20 @@ extern "win64" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// resolved.
 extern "win64" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
 
+fn query_shape(kind: u32) -> (Written, u64) {
+    const OCCLUSION: u32 = 0;
+    const BINARY: u32 = 1;
+    const TIMESTAMP: u32 = 2;
+    const PIPELINE_STATISTICS: u32 = 3;
+    match kind {
+        OCCLUSION => (Written::Value(1 << 20), 8),
+        BINARY => (Written::Value(1), 8),
+        TIMESTAMP => (Written::GpuTimestamp, 8),
+        PIPELINE_STATISTICS => (Written::Value(0), 88),
+        _ => (Written::Value(0), 16),
+    }
+}
+
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
 /// (type 2) are the GPU clock then; occlusion counts (0) say a million
@@ -758,34 +803,46 @@ extern "win64" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
-    defer::drain(this);
-    const OCCLUSION: u32 = 0;
-    const BINARY: u32 = 1;
-    const TIMESTAMP: u32 = 2;
-    const PIPELINE_STATISTICS: u32 = 3;
-    let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
+    if count == 0 {
+        return;
+    }
+    let Some((_, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
     };
-    let (what, bytes) = match kind {
-        OCCLUSION => (Written::Value(1 << 20), 8),
-        BINARY => (Written::Value(1), 8),
-        TIMESTAMP => (Written::GpuTimestamp, 8),
-        PIPELINE_STATISTICS => (Written::Value(0), 88),
-        _ => (Written::Value(0), 16),
-    };
+    let (_, bytes) = query_shape(kind);
     let Some(end) = offset.checked_add(u64::from(count) * bytes) else {
         return;
     };
     if end > size {
         return;
     }
+    let pieces = bytes / 8;
+    let seq_base = crate::fence_serial::next_seq_range(u64::from(count) * pieces);
+    if defer::take(this, || defer::Op::ResolveQueries { buffer, offset, seq_base, kind, count }) {
+        return;
+    }
+    resolve_queries_at(this, kind, count, buffer, offset, seq_base);
+}
+
+pub(super) fn resolve_queries_at(this: This, kind: u32, count: u32, buffer: This, offset: u64, seq_base: u64) {
+    let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
+        return;
+    };
+    let (what, bytes) = query_shape(kind);
+    let Some(end) = offset.checked_add(u64::from(count) * bytes) else {
+        return;
+    };
+    if end > size {
+        return;
+    }
+    let pieces = bytes / 8;
     for i in 0..u64::from(count) {
         // Wider results are written as 8-byte pieces.
-        for piece in 0..bytes / 8 {
+        for piece in 0..pieces {
             // SAFETY: inside the buffer, checked above.
             let at = unsafe { data.add((offset + i * bytes + piece * 8) as usize) };
             let what = if piece == 0 { what } else { Written::Value(0) };
-            defer_write(this, at as u64, what, 8);
+            defer_write_with_seq(this, at as u64, what, 8, seq_base + i * pieces + piece);
         }
     }
 }
@@ -1609,6 +1666,11 @@ fn queue_if_any(this: This) -> Option<&'static std::sync::Arc<defer::Queue>> {
     unsafe { &*this.cast::<List>() }.defer.get()
 }
 
+/// Finishes every list of a submission in parallel before reading their tickets, waits, or streams.
+pub(crate) fn finish_deferred(lists: &[This]) {
+    defer::finish_lists(lists);
+}
+
 pub(crate) fn vulkan(this: This) -> Option<parking_lot::MutexGuard<'static, crate::record::List>> {
     if this.is_null() {
         return None;
@@ -1618,7 +1680,7 @@ pub(crate) fn vulkan(this: This) -> Option<parking_lot::MutexGuard<'static, crat
     let list = unsafe { &*this.cast::<List>() };
     // A reader of the recording never sees it with calls still queued.
     if let Some(queue) = list.defer.get() {
-        queue.drain();
+        queue.drain(defer::DrainReason::VulkanRead);
     }
     Some(list.vulkan.lock())
 }
@@ -1647,12 +1709,15 @@ pub(crate) fn vulkan_streams(lists: &[This]) -> Option<Vec<victory_vulkan::strea
     if lists.iter().any(|l| l.is_null()) {
         return None;
     }
+    defer::finish_lists(lists);
     let mut streams = Vec::with_capacity(lists.len());
     for &this in lists {
         // SAFETY: verified non-null above; caller holds the lists for this submission.
         let list = unsafe { &*this.cast::<List>() };
-        if let Some(queue) = list.defer.get() {
-            queue.drain();
+        if let Some(queue) = list.defer.get()
+            && queue.is_busy()
+        {
+            queue.drain(defer::DrainReason::Submit);
         }
         let guard = list.vulkan.lock();
         let src = guard.stream();
@@ -2039,9 +2104,16 @@ pub(crate) fn take_value_waits(queue: usize, lists: &[This]) -> (bool, Vec<Vec<V
 
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
-    defer::drain(this);
+    let seq = crate::fence_serial::next_seq();
+    if defer::take(this, || defer::Op::Wait { address, reference, seq, comparison, wide }) {
+        return;
+    }
+    wait_for_op(this, address, comparison, reference, wide, seq);
+}
+
+pub(super) fn wait_for_op(this: This, address: u64, comparison: u32, reference: u64, wide: bool, seq: u64) {
     let wait = ValueWait {
-        seq: crate::fence_serial::next_seq(),
+        seq,
         address,
         comparison,
         reference,
@@ -2059,13 +2131,17 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         );
     }
     // The list is cut here, and the wait stands before what follows.
-    let at = vulkan(this).map_or(0, |l| l.stream().len());
-    value_wait_diag::event(this, at, 'W', address, reference);
     if !this.is_null() {
         // SAFETY: `this` is one of our lists.
-        let list_ref = unsafe { &*this.cast::<List>() };
-        list_ref.has_diag_event.store(true, std::sync::atomic::Ordering::Release);
-        list_ref.has_value_wait.store(true, std::sync::atomic::Ordering::Release);
+        unsafe { (*this.cast::<List>()).has_value_wait.store(true, std::sync::atomic::Ordering::Release) };
+    }
+    if value_wait_diag::logging_events() {
+        let at = vulkan(this).map_or(0, |l| l.stream().len());
+        value_wait_diag::event(this, at, 'W', address, reference);
+        if !this.is_null() {
+            // SAFETY: as above.
+            unsafe { (*this.cast::<List>()).has_diag_event.store(true, std::sync::atomic::Ordering::Release) };
+        }
     }
     let mut waits = VALUE_WAITS.lock();
     waits.push((this as usize, wait));
@@ -2331,20 +2407,38 @@ extern "win64" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 extern "win64" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
-    defer::drain(this);
-    defer_write(this, address, Written::Value(u64::from(value)), 4);
-    value_written(this, address, u64::from(value));
+    if address == 0 {
+        return;
+    }
+    let seq = crate::fence_serial::next_seq();
+    let v = u64::from(value);
+    if defer::take(this, || defer::Op::Write { address, value: v, seq, kind: 0, bytes: 4 }) {
+        return;
+    }
+    defer_write_with_seq(this, address, Written::Value(v), 4, seq);
+    value_written(this, address, v);
 }
 extern "win64" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
-    defer::drain(this);
+    if address == 0 {
+        return;
+    }
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
-    let what = match flags {
-        GPU_TIMESTAMP => Written::GpuTimestamp,
-        SYSTEM_TIMESTAMP => Written::SystemTimestamp,
+    let seq = crate::fence_serial::next_seq();
+    let kind = match flags {
+        GPU_TIMESTAMP => 1,
+        SYSTEM_TIMESTAMP => 2,
+        _ => 0,
+    };
+    if defer::take(this, || defer::Op::Write { address, value, seq, kind, bytes: 8 }) {
+        return;
+    }
+    let what = match kind {
+        1 => Written::GpuTimestamp,
+        2 => Written::SystemTimestamp,
         _ => Written::Value(value),
     };
-    defer_write(this, address, what, 8);
+    defer_write_with_seq(this, address, what, 8, seq);
     if let Written::Value(value) = what {
         value_written(this, address, value);
     }
@@ -2363,13 +2457,15 @@ fn value_written(this: This, address: u64, value: u64) {
     let _ = (this, address, value);
 }
 
-fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
+pub(super) fn defer_write_with_seq(this: This, address: u64, what: Written, bytes: usize, seq: u64) {
     if address == 0 {
         return;
     }
     crate::phys::vram_tiles_wait::record_list(this as usize, &[(address, bytes as u64)]);
     crate::phys::vram_tiles::written::note_range(address, bytes as u64);
-    if let Written::Value(v) = what {
+    if let Written::Value(v) = what
+        && value_wait_diag::logging_events()
+    {
         let at = vulkan(this).map_or(0, |l| l.stream().len());
         value_wait_diag::event(this, at, 'S', address, v);
         if !this.is_null() {
@@ -2378,10 +2474,9 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
         }
     }
     if crate::fence_serial::on() || crate::overlap::policy().hold_writes || value_wait_hold() {
-        crate::fence_serial::hold(this, address, what, bytes);
+        crate::fence_serial::hold_with_seq(this, address, what, bytes, seq);
         return;
     }
-    let _ = this;
     if let Written::Value(v) = what {
         value_wait_diag::wrote(address, v);
     }
