@@ -359,6 +359,11 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **The guard is now one word a page (2026-12-25, `VICTORY_GUARD_FLAT`, default on, keyed; `=0` = the directory above).** Longest path of five top kernels
   16-28 % shorter, small kernels up to 23 % faster (offline). NVIDIA rules learned: keep a table within 8 MiB of its base register; write `max(a - b, 0)` signed (the unsigned
   form is eight 64-bit instructions); a vector load below its natural alignment is split into 32-bit loads (`VICTORY_WIDE_LOADS`, default on). `docs/status/guard-flat-2026-12-25.md`.
+- **A counter many workgroups add to must be in video memory (2026-12-25, gate G27, `VICTORY_SHARED_COUNTERS`, default on, runtime): 28 ns an add in system memory, one after the other.**
+  91 kernels of a frame did that. New prices, the first valid paired A/B inside one load (`--ab-variants`, with `VICTORY_WARM_RUNS`) and its verdicts (legacy multiply, cheap bounds: not worth more work):
+  `docs/status/shared-counters-2026-12-25.md`.
+- **`cargo xtask build-pgo` gave no gain (w281/w282, 2026-12-25): the record hooks wait for memory, not for instructions.** Exact execution counts of our own functions: load its
+  `generate` build, then `llvm-profdata show --counts --all-functions`.
 - **Looking inside a kernel:** `scripts/sass <out> <hash>...` = the driver's machine code, its mix and longest path. `VICTORY_REPEAT_PROBE=<n>
   VICTORY_GPU_MARKS=1` on a load, then `scripts/repeat-probe <run>` = cold / warm / doubled time of each dispatch (that load is ~14 % slower: no speed claims from it).
   `scripts/gpu-counters/run` = hardware counters; sampling needs root and has never been run.
