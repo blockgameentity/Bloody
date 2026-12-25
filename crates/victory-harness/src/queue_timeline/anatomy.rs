@@ -68,8 +68,9 @@ impl Row {
     }
 }
 
-/// Ring depths tried for the clock join.
-const DEPTHS: [usize; 4] = [1, 2, 3, 4];
+/// Ring depths tried for the clock join: up to the largest ring (`VICTORY_RING_DEPTH` 16). Until 2026-12-25 it stopped at 4: a
+/// ring of 16 was joined 8 ms off, which moved the GPU's wait for our recording to "queued".
+const DEPTHS: std::ops::RangeInclusive<usize> = 1..=16;
 /// A slot wait shorter than this is not a wake-up.
 const MIN_WAIT_US: u64 = 500;
 /// Calibration bucket, Unix us.
@@ -132,7 +133,7 @@ pub(super) fn calibrate(rows: &[Row]) -> Option<(usize, std::collections::BTreeM
         r.sort_by(f64::total_cmp);
         Some(percentile(&r, 0.75) - percentile(&r, 0.25))
     };
-    let depth = DEPTHS.iter().copied().filter_map(|d| iqr(d).map(|i| (d, i))).min_by(|a, b| a.1.total_cmp(&b.1))?.0;
+    let depth = DEPTHS.filter_map(|d| iqr(d).map(|i| (d, i))).min_by(|a, b| a.1.total_cmp(&b.1))?.0;
     let mut by_bucket: std::collections::BTreeMap<u64, Vec<f64>> = Default::default();
     for (enter, x) in residuals(rows, depth) {
         by_bucket.entry(enter / BUCKET_US).or_default().push(x);
@@ -382,6 +383,11 @@ mod tests {
         assert!(a.prep_ms + a.wait_ms + a.exec_ms < 0.2 * a.gap_ms, "ours {a:?}");
         let lines = a.lines().join("\n");
         assert!(lines.contains("ring depth 3") && lines.contains("K=inf"), "{lines}");
+    }
+
+    #[test]
+    fn the_clock_join_finds_a_ring_of_sixteen() {
+        assert_eq!(analyze(&trace(16, 48, 40, 60_000, 1_000), 40.0).unwrap().depth, 16);
     }
 
     #[test]

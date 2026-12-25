@@ -82,6 +82,7 @@ mod life;
 mod plan;
 pub(crate) mod raybin;
 mod recent;
+mod refresh;
 pub(crate) mod audit;
 pub(crate) mod scratch;
 mod screen;

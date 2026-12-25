@@ -48,3 +48,15 @@ Conclusion: polishing shader code does not reach the goal; placement and the CPU
 - GPU frame of w282, 34.3 ms: compute 21.9 ms in 813 binds (249 of them 15-40 us, 5.8 ms; 12 over 300 us, 5.7 ms), mesh 6.7 ms, vertex 4.4 ms. No pipeline over 1 ms.
 - Swap: 3.7 GB of the game, but memory pressure stopped everything for 2.4 s of 120 (`cgroup.psi_full_us`): not the main brake.
 - The clock reads of our own timers are ~4 % of the job threads' active samples.
+
+## Afterwards (w283, w284, 2026-12-25)
+
+- **The change had a cost of its own, now gone.** Each small shadow was copied back to host memory four times a second with its own
+  allocation, command pool, submission and fence (58 shadows, 230 a second). The driver's locks they took made every
+  `vkQueueSubmit` of the title's queue 115 us instead of 44, and `vkQueueBindSparse` 71 instead of 45 (`exec_phase.*`, w276..w278
+  against w281..w283). `victory_vulkan::gather` + `vram_shadow/refresh.rs`: one submission a tick for all of them, objects kept.
+  w284 against w282 at the same scene: **-9.2 % ms/frame** (26.0 fps, 39.6 ms); submit 40 us, sparse 39 us; GPU idle 10.0 -> 5.0 ms/frame.
+  One load a side, both with ~4 GB in swap; picture at 100 s right.
+- **`perf queue anatomy` was wrong for every run with a ring deeper than 4** (the clock join tried depths 1..4; the ring is 16): the
+  offset was 8 ms off, and the GPU's wait for our recording and submitting was booked as "queued". Fixed (1..16).
+- `VICTORY_DEFER_RECORD=1` (w283): +0.8 % against w282, noise: the title's time fell, the wait for the recorders took its place. Off.

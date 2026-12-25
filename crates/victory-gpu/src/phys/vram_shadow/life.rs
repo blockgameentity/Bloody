@@ -26,7 +26,7 @@ use super::plan::Plan;
 use super::watch::{self, Phase};
 use super::{gpu_wait, standing};
 use super::{
-    C_BACKING_UPLOADS, C_BYTES_UP, C_CREATED, C_EDGE_CHECKS, C_FAILED, C_REFUSED, C_REFUSED_CPU, C_SMALL_CREATED, C_SMALL_REFRESHES, MIN_PAGES, NEXT_ID, PUBLISHED, REG,
+    C_BACKING_UPLOADS, C_BYTES_UP, C_CREATED, C_EDGE_CHECKS, C_FAILED, C_REFUSED, C_REFUSED_CPU, C_SMALL_CREATED, MIN_PAGES, NEXT_ID, PUBLISHED, REG,
     budget, max_bytes, min_bytes, publish, register_counters, ripe,
 };
 use crate::phys::vram_host::protect;
@@ -368,6 +368,7 @@ fn tick() {
     static TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n_tick = TICKS.fetch_add(1, Relaxed);
     let all: Vec<Arc<Shadow>> = REG.lock().by_id.values().cloned().collect();
+    let mut due = Vec::new();
     for sh in all {
         if sh.keep.iter().any(|k| k.strong_count() == 0) {
             demote(&sh, Cause::Remap, true);
@@ -379,7 +380,7 @@ fn tick() {
         }
         let outcome = edge::reconcile(&sh);
         if outcome == Outcome::Clean && sh.plan.is_small() && n_tick % super::small_refresh_ticks() == 0 {
-            refresh_small(&sh);
+            due.push(sh.clone());
         }
         drop(gate);
         C_EDGE_CHECKS.fetch_add(1, Relaxed);
@@ -389,6 +390,7 @@ fn tick() {
             super::window::check(&sh);
         }
     }
+    super::refresh::all(&due);
     for (start, len) in ripe() {
         if super::is_small_len(len) && super::counters::enabled() {
             // Lists recorded while nobody looked (or a range the full table does not hold) could not be repaired: the next
@@ -485,19 +487,6 @@ pub(super) fn log_fault(sh: &Shadow, addr: u64, f: Fault, ours: bool) {
 }
 
 // ---- small shadows ----
-
-/// The shadow's bytes into the host copy, which becomes the new baseline (the gate is held, the CPU has not
-/// stored into the range since the last compare). A CPU read of the range sees these bytes: stale by at most
-/// `VICTORY_VRAM_SHADOW_SMALL_REFRESH` ticks, never poison. The GPU may be writing the shadow meanwhile: the
-/// copy is then a mix of two dispatches, which a CPU read of GPU scratch cannot tell from a race of its own.
-fn refresh_small(sh: &Shadow) {
-    let mut bytes = vec![0u8; sh.plan.len() as usize];
-    if sh.buf.read(0, &mut bytes).is_err() || write_host(&sh.segs, 0, &bytes).is_none() {
-        return;
-    }
-    C_SMALL_REFRESHES.fetch_add(1, Relaxed);
-    *sh.edges.lock() = vec![(0, bytes)];
-}
 
 /// A small shadow starting at `start` went home because a view straddled it: the second time, the range is
 /// banned (a 64 KiB view over a constants page would otherwise recreate it, with a GPU idle wait, forever).

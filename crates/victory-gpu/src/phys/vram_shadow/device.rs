@@ -74,6 +74,11 @@ impl Buf {
         self.heap.upload_patches(device()?, Lane::Transfer, self.lead, patches)
     }
 
+    /// The first `len` bytes of the range, for a gathered read.
+    pub(super) fn span(&self, len: u64) -> victory_vulkan::gather::Span<'_> {
+        victory_vulkan::gather::Span { heap: &self.heap, offset: self.lead, len }
+    }
+
     /// Reads `out.len()` bytes from `off` in the range.
     pub(super) fn read(&self, off: u64, out: &mut [u8]) -> Result<(), String> {
         self.heap.read_on(device()?, Lane::Transfer, self.lead + off, out)
