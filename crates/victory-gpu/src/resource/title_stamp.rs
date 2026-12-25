@@ -106,7 +106,7 @@ fn active() -> Option<&'static TitleTable> {
     let table = victory_vulkan::title_pages::installed()?;
     static READ_BACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let read_back = *READ_BACK.get_or_init(|| {
-        let found = HOST_READERS.iter().find(|v| std::env::var_os(v).is_some());
+        let found = HOST_READERS.iter().find(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()));
         if let Some(v) = found {
             tracing::warn!(switch = v, "VICTORY_TITLE_ADDR: nothing is tagged, this switch reads stamped addresses");
         }

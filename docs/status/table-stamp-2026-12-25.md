@@ -72,3 +72,17 @@ ns/slot because `placed::lookup` + `note_texture` + `placed_owner` dominate the 
   both warm, `scripts/gpu`). Read GPU ms/frame (especially `b2c93c42`, `19f092b5`, `e93df671`, `0c9f3d9e`,
   `edd83d08`), `table_stamp` critical-path ms/frame, `title_addr.{tagged,fast_skip,run_tagged}`,
   `ptr_guard.refused`, and picture parity. Keep off unless CPU savings exceed the GPU delta.
+
+## First live run (w294, 2026-12-25): right picture, no fault, nothing gained, because nearly nothing is tagged
+
+`VICTORY_TITLE_ADDR=1 VICTORY_TITLE_ADDR_FAST=1`, own warm (4,470 pipelines). Picture at 100 s right, no Xid, `ptr_guard.refused` 0.
+Same scene: +2.5 % ms/frame against w290 (quartiles -1.6 .. +12.3), -2.4 % against w293. `table_stamp` on the path 6.6 ms (6.4 without).
+
+- **`fast_skip` 33,509 and `tagged` 112,255 of ~55 M memo hits.** `word_published` tags a view only when a plain host import answers its address;
+  30,503 live VRAM tiles (1.9 GB) answer for most of what the title reads.
+- **The shader half looks free:** GPU 32.4 ms/frame against 31.9 (w290) and 34.0 (w293). That is with few tagged words; the lookup is in every program.
+- **To make it pay** the table has to name tiles too, and then an entry changes while lists in flight still read through it, under the
+  tile ring's own rules for promotion and demotion. At most ~2 ms of the critical path. Not started.
+- `scripts/load` sets `VICTORY_PLACEMENT_KERNELS`, which turns tagging off (`HOST_READERS`): pass `VICTORY_PLACEMENT_KERNELS=` (empty now
+  counts as unset). `scripts/warmd` now counts the set keyed switches, before it called such a warm "up to date".
+- The officer's nameplate is drawn in this run's picture (black in w246, w251, w254): `e5c2e25b`.
