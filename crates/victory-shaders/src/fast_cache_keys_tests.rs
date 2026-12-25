@@ -12,6 +12,8 @@ include!("../build_test_only.rs");
 /// Read by the translator, and not a cause of different SPIR-V for the same container.
 const NOT_OUTPUT: &[&str] = &[
     // Dumps and traces: files and log lines beside the module.
+    // An ignored test reads modules from it.
+    "VICTORY_CHECK_SPV_DIR",
     "VICTORY_LICM_TRACE",
     "VICTORY_EMIT_CENSUS",
     "VICTORY_PROLOGUE_STATS",
