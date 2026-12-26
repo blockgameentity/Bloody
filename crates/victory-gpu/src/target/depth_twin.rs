@@ -294,6 +294,9 @@ pub(super) fn storage_view_for_depth(
     })?;
     if installed {
         register_depth_uav_twin(key);
+        if stencil && let Some(copy) = stencil_twin_copy(key as This) {
+            super::twin_window::twin_made(&copy);
+        }
         tracing::info!(
             key = format_args!("{key:#x}"),
             width = twin_desc.width,
@@ -314,9 +317,9 @@ pub(crate) const BOTH_PLANES: u8 = 3;
 const DEPTH_PLANE: u8 = 1;
 const STENCIL_PLANE: u8 = 2;
 
-/// `planes` but the stencil.
-pub(crate) fn without_stencil(planes: u8) -> u8 {
-    planes & !STENCIL_PLANE
+/// The copy of `resource`'s stencil twin into its stencil plane, if it has one.
+pub(super) fn stencil_twin_copy(resource: This) -> Option<DepthCopy> {
+    depth_uav_twin_copy(resource, STENCIL_PLANE).pop()
 }
 
 /// The planes a `D3D12_BARRIER_SUBRESOURCE_RANGE` names (first mip or index, mips, first slice, slices, first plane,

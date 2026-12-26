@@ -598,6 +598,7 @@ fn record_barriers(this: This, barriers: &[Barrier]) {
     const BEGIN_ONLY: u32 = 1;
     const UNORDERED_ACCESS: u32 = 0x8;
     let mut syncs: smallvec::SmallVec<[(This, u8); 4]> = smallvec::SmallVec::new();
+    let mut begun: smallvec::SmallVec<[(This, bool); 4]> = smallvec::SmallVec::new();
     for b in barriers {
         if b.kind != 0 || b.first.is_null() || (b.flags & BEGIN_ONLY) != 0 {
             continue;
@@ -608,6 +609,9 @@ fn record_barriers(this: This, barriers: &[Barrier]) {
             let ended = (before & UNORDERED_ACCESS) != 0 && (after & UNORDERED_ACCESS) == 0;
             let words = [b.kind, b.flags, before, after, 0, 0];
             crate::target::note_twin_barrier(b.first, "legacy", words, [0; 6], ended);
+        }
+        if (after & UNORDERED_ACCESS) != 0 && crate::target::twin_window::on() {
+            begun.push((b.first, (before & UNORDERED_ACCESS) != 0));
         }
         if (before & UNORDERED_ACCESS) != 0
             && (after & UNORDERED_ACCESS) == 0
@@ -620,6 +624,7 @@ fn record_barriers(this: This, barriers: &[Barrier]) {
     if !syncs.is_empty() {
         sync_depth_uav_twins(this, &syncs, "barrier");
     }
+    begin_twin_windows(this, &begun);
 }
 
 
@@ -2250,8 +2255,8 @@ pub(crate) struct Enhanced {
     memory: EnhancedMemory,
     /// Depth resources whose UAV writes end here, with the planes the barrier names.
     syncs: Vec<(This, u8)>,
-    /// Those whose UAV writes begin here.
-    begun: Vec<This>,
+    /// Those whose UAV writes begin here, and whether they already could be written (`twin_window.rs`; empty when it is off).
+    begun: Vec<(This, bool)>,
 }
 
 #[derive(Default)]
@@ -2284,6 +2289,7 @@ fn enhanced_read(count: u32, groups: *const u8) -> Enhanced {
         };
         if let Err(reason) = parsed {
             victory_vulkan::barrier_ask::note_group_fail(reason);
+            crate::target::twin_window::barrier_unread();
             read.memory = EnhancedMemory::Full;
             return read;
         }
@@ -2308,10 +2314,15 @@ fn enhanced_apply(this: This, read: Enhanced) {
     if !read.syncs.is_empty() {
         sync_depth_uav_twins(this, &read.syncs, "barrier_groups");
     }
-    if !read.begun.is_empty()
-        && let Some(mut rec) = vulkan(this)
-    {
-        read.begun.iter().for_each(|&r| rec.stream_mut().open_window(r as usize));
+    begin_twin_windows(this, &read.begun);
+}
+
+/// Marks where shaders may write the stencil twins of `begun` (`twin_window.rs`).
+fn begin_twin_windows(this: This, begun: &[(This, bool)]) {
+    for &(resource, from_uav) in begun {
+        if let Some(mark) = crate::target::twin_window::begin(resource, from_uav) {
+            record(this, mark);
+        }
     }
 }
 
@@ -2326,7 +2337,7 @@ pub(super) unsafe fn collect_depth_twin_uav_ends(
     groups: *const u8,
     count: u32,
     out: &mut Vec<(This, u8)>,
-    begun: &mut Vec<This>,
+    begun: &mut Vec<(This, bool)>,
 ) {
     const TEXTURE_KIND: u32 = 1;
     const TEXTURE_SIZE: usize = 64;
@@ -2360,9 +2371,9 @@ pub(super) unsafe fn collect_depth_twin_uav_ends(
             let access_after = header[3];
             let layout_before = header[4];
             let layout_after = header[5];
-            let ended_uav = ((access_before & ACC_UAV) != 0 || is_uav_layout(layout_before))
-                && (access_after & ACC_UAV) == 0
-                && !is_uav_layout(layout_after);
+            let from_uav = (access_before & ACC_UAV) != 0 || is_uav_layout(layout_before);
+            let to_uav = (access_after & ACC_UAV) != 0 || is_uav_layout(layout_after);
+            let ended_uav = from_uav && !to_uav;
             let resource = unsafe { base.add(24).cast::<This>().read_unaligned() };
             if !crate::target::has_depth_uav_twin(resource) {
                 continue;
@@ -2371,8 +2382,8 @@ pub(super) unsafe fn collect_depth_twin_uav_ends(
             let range = unsafe { base.add(32).cast::<[u32; 6]>().read_unaligned() };
             crate::target::note_twin_barrier(resource, "enhanced", header, range, ended_uav);
             if !ended_uav {
-                if is_uav_layout(layout_after) && !is_uav_layout(layout_before) {
-                    begun.push(resource);
+                if to_uav && crate::target::twin_window::on() {
+                    begun.push((resource, from_uav));
                 }
                 continue;
             }
@@ -2389,9 +2400,6 @@ pub(super) unsafe fn collect_depth_twin_uav_ends(
 /// UAV writes just ended at a barrier.
 pub(super) fn sync_depth_uav_twins(this: This, resources: &[(This, u8)], via: &'static str) {
     for &(resource, planes) in resources {
-        // Writers that touch depth alone leave the stencil twin as it was synced last (`twin_window.rs`).
-        let depth_only = vulkan(this).is_some_and(|mut r| crate::target::twin_window::stencil_untouched(r.stream_mut().close_window(resource as usize)));
-        let planes = if depth_only { crate::target::without_stencil(planes) } else { planes };
         for copy in crate::target::depth_uav_twin_copy(resource, planes) {
         {
             static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

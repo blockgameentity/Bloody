@@ -691,23 +691,9 @@ pub struct Stream {
     commands: Vec<Command>,
     /// What the lists before this one of a planned submission left ordered.
     entry: crate::title_barrier::entry::Slot,
-    /// `(key, first command)` of the open windows ([`Stream::open_window`]).
-    windows: Vec<(usize, usize)>,
 }
 
 impl Stream {
-    /// What is recorded from here on belongs to the window `key` (a resource shaders may write), until it is closed or the stream cleared.
-    pub fn open_window(&mut self, key: usize) {
-        self.windows.retain(|w| w.0 != key);
-        self.windows.push((key, self.commands.len()));
-    }
-
-    /// Ends the window `key`: its commands, `None` if it was not opened in this recording.
-    pub fn close_window(&mut self, key: usize) -> Option<&[Command]> {
-        let i = self.windows.iter().position(|w| w.0 == key)?;
-        self.commands.get(self.windows.swap_remove(i).1..)
-    }
-
     /// An empty stream.
     pub fn new() -> Stream {
         Stream::default()
@@ -761,7 +747,7 @@ impl Stream {
 
     /// A stream of `commands`, in that order.
     pub fn from_commands(commands: Vec<Command>) -> Stream {
-        Stream { commands, entry: Default::default(), windows: Vec::new() }
+        Stream { commands, entry: Default::default() }
     }
 
     /// A copy with other barriers is recorded in place of this stream.
@@ -806,7 +792,6 @@ impl Stream {
     pub fn clear(&mut self) {
         const MAX_RETAINED_COMMANDS: usize = 4096;
         self.commands.clear();
-        self.windows.clear();
         if self.commands.capacity() > MAX_RETAINED_COMMANDS {
             self.commands.shrink_to(MAX_RETAINED_COMMANDS);
         }
