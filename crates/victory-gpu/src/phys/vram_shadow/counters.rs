@@ -44,6 +44,11 @@ pub(super) const KERNELS: &str = "\
 /// beside indirect arguments (w305 against w303 and w304: `6336e4df` 278 us a frame, was 419 and 468, `05a5cd9c` 97, was 211 and 152).
 const MEDIUM_KERNELS: &str = "05a5cd9c,0e1636ad,19f092b5,3ae8718a,3f425c44,4641096a,4f426e1f,6336e4df,7de70a3e,fc788baf";
 
+/// `CS_ResetShadowMaskScreenBounds`: clears the 3,072 bytes of light bounds every frame. The light proxies add to them from the
+/// pixel stage, which proposes nothing itself: two atomics a tile and light in system memory were 0.7 to 1.5 ms a frame (w303, w324,
+/// w325), 0.1 to 0.3 in the runs that had them in video memory (w308..w313). Ranges up to 4 KiB of this program only.
+const WIDE_KERNELS: &str = "d840c795";
+
 /// How long after a move lists recorded before it may still be issued.
 const AFTER_MS: u64 = 2_000;
 /// Watched ranges kept; a title has tens.
@@ -68,6 +73,8 @@ pub(super) fn preset(name: &str) -> Option<&'static str> {
         "VICTORY_VRAM_SHADOW_SMALL_CAP" => "128",
         "VICTORY_VRAM_SHADOW_MEDIUM" => "1",
         "VICTORY_VRAM_SHADOW_MEDIUM_KERNELS" => MEDIUM_KERNELS,
+        "VICTORY_VRAM_SHADOW_WIDE_KERNELS" => WIDE_KERNELS,
+        "VICTORY_VRAM_SHADOW_WIDE_MAX_KIB" => "4",
         "VICTORY_REPAIR_SMALL_STAMP" => "1",
         "VICTORY_REPAIR_SMALL_BYTES" => "watched",
         "VICTORY_REPAIR_SMALL_KERNELS" => "*",

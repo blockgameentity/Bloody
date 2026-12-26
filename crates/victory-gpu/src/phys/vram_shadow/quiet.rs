@@ -270,6 +270,34 @@ mod tests {
     }
 
     #[test]
+    fn the_light_bounds_are_a_small_range_of_their_reset_program_alone() {
+        let cfg = super::super::range_cfg();
+        if !super::super::counters::enabled() || cfg.steady || !cfg.hits_by_frame || !super::super::scratch::enabled() {
+            return; // switches of the environment
+        }
+        assert_eq!((cfg.small_max, cfg.wide_max), (1024, 4096));
+        let list = 0x5c4a_9103;
+        let proposed = |r: (u64, u64)| super::super::CANDS.lock().seen.get(&r).map_or(0, |c| c.hits);
+        let r = [(0x7e50_0000_3000u64, 3072u64)];
+        // On the list of the small ranges, not on that of the wide ones.
+        crate::indirect_audit::note_compute_pipeline(list, "151fe94a551b2bbe", true);
+        assert!(noted(list, &r));
+        assert_eq!(proposed(r[0]), 0);
+        crate::indirect_audit::note_compute_pipeline(list, "d840c79500000000", true);
+        assert!(noted(list, &r));
+        assert_eq!(proposed(r[0]), 1);
+        // Neither its shorter nor its longer ranges: it is on no other list.
+        for (i, len) in [64u64, 1024, 4100, 65_536].into_iter().enumerate() {
+            let r = [(0x7e50_0010_0000 + ((i as u64) << 20), len)];
+            noted(list, &r);
+            assert_eq!(proposed(r[0]), 0, "{len}");
+        }
+        // The worker takes it as a small one: nothing trapped.
+        assert!(super::super::is_small_len(3072) && !super::super::is_medium_len(3072));
+        assert!(super::super::plan::Plan::small(r[0].0, 3072, super::super::small_min(), super::super::wide_max()).unwrap().is_small());
+    }
+
+    #[test]
     fn a_program_change_between_lookup_and_note_cannot_be_cached() {
         let cfg = super::super::range_cfg();
         if !super::super::counters::enabled() || cfg.steady || !cfg.hits_by_frame || !super::super::scratch::enabled() {

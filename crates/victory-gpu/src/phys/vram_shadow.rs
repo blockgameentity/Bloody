@@ -223,6 +223,19 @@ pub(super) fn small_max() -> u64 {
     *V.get_or_init(|| knob("VICTORY_VRAM_SHADOW_SMALL_MAX_KIB", 32) << 10)
 }
 
+/// The programs of [`wide_max`].
+fn wide_kernels() -> &'static [String] {
+    static V: OnceLock<Vec<String>> = OnceLock::new();
+    V.get_or_init(|| prefixes(raybin::var("VICTORY_VRAM_SHADOW_WIDE_KERNELS").as_deref()))
+}
+
+/// The small maximum for the few programs of `VICTORY_VRAM_SHADOW_WIDE_KERNELS` (`counters::WIDE_KERNELS`): their ranges up to
+/// `_WIDE_MAX_KIB` are small ones too. [`small_max`] without such a list.
+pub(super) fn wide_max() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| if wide_kernels().is_empty() { 0 } else { knob("VICTORY_VRAM_SHADOW_WIDE_MAX_KIB", 4) << 10 }.max(small_max()))
+}
+
 /// Most small shadows alive at once.
 pub(super) fn small_cap() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
@@ -263,9 +276,10 @@ fn kernel_allowed(filter: &[String], hash: &str) -> bool {
     filter.is_empty() || (i > 0 && hash.starts_with(filter[i - 1].as_str()))
 }
 
-/// Whether a range of `len` bytes is proposed as a small shadow (by the lists of programs; any program's: `steady.rs`).
+/// Whether a range of `len` bytes is proposed as a small shadow (by the lists of programs, the longer ones by [`wide_kernels`] only;
+/// any program's: `steady.rs`).
 fn is_small_len(len: u64) -> bool {
-    small_enabled() && len >= small_min() && len <= small_max() && len < min_bytes()
+    small_enabled() && len >= small_min() && len <= wide_max() && len < min_bytes()
 }
 
 /// Whether a range between the small maximum and the large minimum is proposed (`VICTORY_VRAM_SHADOW_MEDIUM`, default
@@ -276,7 +290,7 @@ fn is_small_len(len: u64) -> bool {
 fn is_medium_len(len: u64) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| small_enabled() && !small_kernels().is_empty() && raybin::var("VICTORY_VRAM_SHADOW_MEDIUM").is_none_or(|v| v != "0"));
-    on && len > small_max() && len < min_bytes() && len >= MIN_PAGES * 4096
+    on && len > wide_max() && len < min_bytes() && len >= MIN_PAGES * 4096
 }
 
 /// The live shadows by id, the ranges that may not be shadowed again, and the bytes held.
@@ -463,6 +477,8 @@ pub(super) struct RangeCfg {
     pub(super) small_only: bool,
     pub(super) small_min: u64,
     pub(super) small_max: u64,
+    /// Up to here for the programs of `wide_kernels`.
+    pub(super) wide_max: u64,
     pub(super) medium_enabled: bool,
     pub(super) small_kernels_empty: bool,
     /// Ranges under `min_bytes` of any program are looked at (`steady.rs`).
@@ -472,8 +488,8 @@ pub(super) struct RangeCfg {
 impl RangeCfg {
     #[inline]
     fn is_small_or_medium(&self, len: u64) -> bool {
-        (self.small_enabled && len >= self.small_min && len <= self.small_max && len < self.min_bytes)
-            || (self.medium_enabled && len > self.small_max && len < self.min_bytes && len >= MIN_PAGES * 4096)
+        (self.small_enabled && len >= self.small_min && len <= self.wide_max && len < self.min_bytes)
+            || (self.medium_enabled && len > self.wide_max && len < self.min_bytes && len >= MIN_PAGES * 4096)
     }
 
     #[inline]
@@ -500,6 +516,7 @@ pub(super) fn range_cfg() -> &'static RangeCfg {
             small_only: small_only(),
             small_min: small_min(),
             small_max: small_max(),
+            wide_max: wide_max(),
             medium_enabled: small_enabled && !small_kernels_empty && raybin::var("VICTORY_VRAM_SHADOW_MEDIUM").is_none_or(|v| v != "0"),
             small_kernels_empty,
             steady: steady::enabled(),
@@ -547,16 +564,16 @@ fn note_dispatch_now(list: usize, ranges: &[(u64, u64)], program: Option<Option<
     quiet.min(note_ranges_with(list, ranges, cfg, program))
 }
 
-/// What the kernel lists say of the program bound on `list`: small ranges, medium ranges, read back by the CPU.
-fn kernel_kind(list: usize, program: Option<Option<&std::sync::Arc<str>>>) -> [bool; 3] {
+/// What the kernel lists say of the program bound on `list`: small ranges, medium ranges, read back by the CPU, small ranges up to `wide_max`.
+fn kernel_kind(list: usize, program: Option<Option<&std::sync::Arc<str>>>) -> [bool; 4] {
     let (small, medium) = (small_kernels(), medium_kernels());
-    let of = |h: &str| [kernel_allowed(small, h), kernel_allowed(medium, h), steady::reads_back(h)];
+    let of = |h: &str| [kernel_allowed(small, h), kernel_allowed(medium, h), steady::reads_back(h), kernel_allowed(wide_kernels(), h)];
     let found = match program {
         Some(bound) => bound.map(|h| of(h)),
         None if crate::placement_kernels::audit_label_cache_on() => crate::indirect_audit::with_compute_shader(list, |h, _| of(h)),
         None => crate::indirect_audit::current_compute_shader(list).map(|(h, _, _)| of(&h)),
     };
-    found.unwrap_or([small.is_empty(), medium.is_empty(), false])
+    found.unwrap_or([small.is_empty(), medium.is_empty(), false, false])
 }
 
 /// `ranges` were written in `frame`: into the steady book, once a thread and frame (what a read-back program writes, always).
@@ -586,7 +603,7 @@ fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg, program:
         return quiet::Quiet::Always;
     }
     // Whether the program is on the list of small and of medium ranges, and whether the CPU reads what it writes.
-    let mut kernel: Option<[bool; 3]> = None;
+    let mut kernel: Option<[bool; 4]> = None;
     let frame = if cfg.hits_by_frame { crate::frame::current() } else { u64::MAX };
     // A list this thread already noted in this frame, every range of it known: nothing to do (`VICTORY_NOTE_REPEAT`; the
     // kernel filter reads the list's shader, which the list of ranges does not say).
@@ -608,12 +625,13 @@ fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg, program:
         }
         let listed = cfg.is_small_or_medium(len);
         if listed || cfg.steady && len >= 4 && len < cfg.min_bytes {
-            let medium = len > cfg.small_max;
+            let medium = len > cfg.wide_max;
+            let which = if medium { 1 } else if len > cfg.small_max { 3 } else { 0 };
             if (!medium && counters::enabled() || cfg.steady) && serves(start, len) {
                 continue;
             }
             let of = *kernel.get_or_insert_with(|| kernel_kind(list, program));
-            if !(listed && of[usize::from(medium)]) {
+            if !(listed && of[which]) {
                 if cfg.steady {
                     steady_buf.push((start, len));
                 }
@@ -664,7 +682,7 @@ fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg, program:
                 });
                 e.hit(frame);
                 drop(c);
-                if first && len <= cfg.small_max && !standing::in_arena(start, len) && !REG.lock().banned.blocks(start, start + len, bans::now_ms()) {
+                if first && len <= cfg.wide_max && !standing::in_arena(start, len) && !REG.lock().banned.blocks(start, start + len, bans::now_ms()) {
                     counters::sighted(start, len, delay_ms());
                 }
             }

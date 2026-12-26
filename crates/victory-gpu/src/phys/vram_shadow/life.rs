@@ -142,7 +142,7 @@ pub(super) fn create(start: u64, len: u64, steady: bool) -> Result<(), Why> {
     let plan = if steady {
         super::steady::plan(start, len).ok_or(super::plan::Refuse::NoWholePage)
     } else if super::is_small_len(len) {
-        Plan::small(start, len, super::small_min(), super::small_max())
+        Plan::small(start, len, super::small_min(), super::wide_max())
     } else if super::is_medium_len(len) {
         // Between the small maximum and the large minimum (`VICTORY_VRAM_SHADOW_MEDIUM`): trapped pages, edge checks, as a large one.
         Plan::of(start, len, len, max_bytes(), MIN_PAGES)
