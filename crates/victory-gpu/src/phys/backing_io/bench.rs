@@ -156,12 +156,12 @@ fn bench_scratch_pool() {
     for at in 0..FILE >> 20 {
         assert!(write_mode(true, fd, (at as u64) << 20, &chunk));
     }
-    let pool = Pool::new(32 << 20);
-    for threads in [1usize, 6] {
+    for (threads, cap_mib) in [(1usize, 32usize), (2, 32), (6, 32), (6, 64), (6, 128)] {
+        let pool = &Pool::new(cap_mib << 20);
         let mut us: [Vec<f64>; 2] = Default::default();
         for round in 0..10 {
             let side = round % 2;
-            let on = (side == 1).then_some(&pool);
+            let on = (side == 1).then_some(pool);
             let t = Instant::now();
             std::thread::scope(|s| {
                 for w in 0..threads {
@@ -186,7 +186,7 @@ fn bench_scratch_pool() {
             us[side].push(t.elapsed().as_secs_f64() * 1e6 / 200.0);
         }
         us.iter_mut().for_each(|v| v.sort_by(f64::total_cmp));
-        println!("{threads} threads: us a batch of four runs, stack a thread {:.0}, pool {:.0} (medians of 5)", us[0][2], us[1][2]);
+        println!("{threads} threads, pool of {cap_mib} MiB: us a batch of four runs, stack a thread {:.0}, pool {:.0} (medians of 5)", us[0][2], us[1][2]);
     }
     // SAFETY: our fd.
     unsafe { libc::close(fd) };
