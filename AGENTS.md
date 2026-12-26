@@ -731,7 +731,7 @@ writes `probes`, `disasm`, `calls_tail`, `stall_kind` to `report.json`.
 ### The standard load: `scripts/load`
 
 Use `scripts/load <name> [VAR=value ...] [-- soak flags]` for a normal game load instead of typing the soak line (2026-12-22; it
-replaces per-session scratch scripts that were lost on reboot). It holds the switches every w2xx run used, so runs stay
+replaces per-session scratch scripts that were lost on reboot). It holds the switches every w2xx run used (since 2026-12-26 also `VICTORY_DROP_HOST_AVAIL_MIB=12288`: files read once leave the page cache while under 12 GiB are available), so runs stay
 comparable; waits until the machine is quiet (>= 14 GiB, load < 14, no compiler); prints the score lines. When other programs took over 20 % of the P cores or the kernel stopped threads over 5,000 times to free memory, it prints `whole-run means VOID` if at least 5 scene windows are clean (compare only those, with `--vs`), else `SPEED VOID` (compare nothing). `--warm` first warms
 with the load's own environment, overrides included, which a hand-started `scripts/warmd` got wrong on 2026-12-16. `--dry` prints
 the commands. It also samples `nvidia-smi dmon` once a second (`<out>/gpu-dmon.txt`) and prints `gpu power ... W, MHz, memory controller %, PCIe`
