@@ -6,6 +6,8 @@
 //! its remaining order does not need. The switch-off order may itself have been a barrier some lanes never reach, so a
 //! pair is a question, not a fault. Write after write and atomic after atomic are left out. `=all` prints every pair,
 //! not the first 16.
+//! `ARCHDIFF_LDS_ORDER=open` lists every program with an unordered pair, whatever the switch does to it; `lds_open_runs`
+//! (`archdiff/tests_lds_open.rs`) then says whether data makes such a pair race.
 //! `ARCHDIFF_SHARD=i/n` runs a part (48 parts, four at a time: about a minute).
 
 use std::collections::BTreeSet;
@@ -156,6 +158,16 @@ fn lds_order_census() {
         };
         let new: Vec<_> = on.pairs.difference(&off.pairs).collect();
         let gone = off.barriers.difference(&on.barriers).count();
+        if std::env::var("ARCHDIFF_LDS_ORDER").is_ok_and(|v| v == "open") {
+            if !on.pairs.is_empty() {
+                open += 1;
+                let names = accesses(e);
+                let StageIo::Cs(cs) = &e.program.io else { continue };
+                let list: Vec<String> = on.pairs.iter().map(|(a, b)| format!("{}>{}", names[*a], names[*b])).collect();
+                println!("open {} {} bytes {} threads {:?} barriers {} own {} pairs {} {}", e.hash, e.name, e.program.code.len(), cs.threads, on.barriers.len(), on.own, list.len(), list.join(" "));
+            }
+            continue;
+        }
         if gone == 0 && new.is_empty() {
             continue;
         }
@@ -170,4 +182,10 @@ fn lds_order_census() {
         );
     }
     println!("lds order census: {} programs, {refused} refused, {lost} lose barriers or order, {open} with new pairs", programs.len());
+}
+
+/// The unordered pairs of a program as code offsets, with the switches as they are.
+pub(in super::super) fn open_pairs(e: &Entry) -> BTreeSet<(usize, usize)> {
+    let at: Vec<usize> = accesses(e).iter().filter_map(|a| usize::from_str_radix(&a[..a.len() - 1], 16).ok()).collect();
+    order(e).map(|o| o.pairs.iter().map(|(a, b)| (at[*a], at[*b])).collect()).unwrap_or_default()
 }

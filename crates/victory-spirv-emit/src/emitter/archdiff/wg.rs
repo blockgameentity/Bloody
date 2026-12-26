@@ -88,6 +88,9 @@ pub(super) fn native_group(
                 if steps > limit {
                     break Err("bound: the native program does not stop".to_owned());
                 }
+                if list[r.pc].name().is_some_and(|n| n.starts_with("ds_")) {
+                    REACHED.with_borrow_mut(|m| *m.entry(list[r.pc].offset).or_default() |= n.wave.exec);
+                }
                 if pcs {
                     // `ARCHDIFF_PCS_SGPR=<n>`: also the SGPR pair n, n+1 and SCC before the instruction.
                     let s = std::env::var("ARCHDIFF_PCS_SGPR").ok().and_then(|v| v.parse::<usize>().ok());
@@ -148,6 +151,8 @@ thread_local! {
     // Exercise two guest wave32s in one physical subgroup.
     /// As `ARCHDIFF_PROD=1`: the module a run gets, compared by its stores alone (no register map).
     pub(super) static PROD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The reference's LDS instructions so far, by code offset, and the lanes that ran them.
+    pub(super) static REACHED: std::cell::RefCell<BTreeMap<usize, u64>> = const { std::cell::RefCell::new(BTreeMap::new()) };
     pub(super) static WIDE_HOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

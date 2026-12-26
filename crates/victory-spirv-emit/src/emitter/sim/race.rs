@@ -130,6 +130,50 @@ impl Races {
     }
 }
 
+/// The races of two halves of one console wave, all of them: what the console's lockstep orders and we may not. Only
+/// between [`InsideWaves::collect`] and [`InsideWaves::taken`]; two waves need a barrier of the program on both sides.
+#[derive(Default)]
+pub(crate) struct InsideWaves {
+    races: Races,
+    /// `(place, earlier access, later access)` and the first pair of invocations.
+    found: BTreeMap<(Vec<usize>, &'static str, &'static str), (usize, usize)>,
+}
+
+thread_local! {
+    static INSIDE: std::cell::RefCell<Option<InsideWaves>> = const { std::cell::RefCell::new(None) };
+}
+
+impl InsideWaves {
+    pub fn collect() {
+        INSIDE.set(Some(InsideWaves::default()));
+    }
+
+    pub fn taken() -> BTreeMap<(Vec<usize>, &'static str, &'static str), (usize, usize)> {
+        INSIDE.take().unwrap_or_default().found
+    }
+}
+
+fn inside(f: impl FnOnce(&mut InsideWaves)) {
+    INSIDE.with_borrow_mut(|i| i.as_mut().map(f));
+}
+
+pub(super) fn inside_waves_start(subgroup: usize, invocations: usize) {
+    inside(|i| i.races = Races::new(subgroup, invocations));
+}
+
+pub(super) fn inside_waves_barrier() {
+    inside(|i| i.races.barrier());
+}
+
+pub(super) fn inside_waves(var: u32, path: &[usize], invocation: usize, access: Access) {
+    inside(|i| {
+        let own: Vec<usize> = std::iter::once(invocation / 64).chain(path.iter().copied()).collect();
+        for race in i.races.access(var, &own, invocation, access) {
+            i.found.entry((race.path[1..].to_vec(), race.access.name(), access.name())).or_insert((race.invocation, invocation));
+        }
+    });
+}
+
 #[cfg(test)]
 #[path = "race_tests.rs"]
 mod tests;

@@ -181,7 +181,7 @@ pub mod mem;
 
 pub mod group;
 pub(crate) mod prep;
-mod race;
+pub(crate) mod race;
 mod step;
 
 thread_local! {

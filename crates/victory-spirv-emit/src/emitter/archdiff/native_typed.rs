@@ -117,7 +117,8 @@ impl Native<'_> {
             // (zero on a lane `ARCHDIFF_TEXEL_LANES` leaves out).
             let t = if super::run::texel_lane_on(self.lane) { super::run::texel_alt(self.lane).filter(|_| *dim & 7 != 2).unwrap_or(t) } else { [0.0; 4] };
             let mut k = 0u8;
-            for c in (0..4).filter(|c| dmask >> c & 1 != 0) {
+            // A gather fills four registers whatever channel its mask names.
+            for c in (0..4).filter(|c| gather || dmask >> c & 1 != 0) {
                 self.write32(&Operand::Vector { reg: reg + k, dwords: 1 }, t[c].to_bits())?;
                 k += 1;
             }

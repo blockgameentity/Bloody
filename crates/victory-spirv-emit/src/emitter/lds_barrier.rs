@@ -38,7 +38,7 @@
 mod graph;
 mod loops;
 #[cfg(test)]
-mod order;
+pub(super) mod order;
 mod read_first;
 pub(super) mod tile_loop;
 

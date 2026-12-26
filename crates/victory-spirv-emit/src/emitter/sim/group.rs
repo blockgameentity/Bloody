@@ -112,6 +112,7 @@ pub(crate) fn run_prepared(p: &Prep, invocations: &[Vec<(u32, Val)>], subgroup: 
             inv.vars.insert(var, super::poison_of(&p.types, t, &mut seed));
         }
     }
+    super::race::inside_waves_start(subgroup as usize, invs.len());
     let mut watch = Watch { races: Races::new(subgroup as usize, invs.len()), ..Watch::default() };
     watch.undefined = shared.keys().filter(|v| !p.defined.contains(*v)).copied().collect();
     // Ready, waiting at a barrier, ended.
@@ -125,10 +126,13 @@ pub(crate) fn run_prepared(p: &Prep, invocations: &[Vec<(u32, Val)>], subgroup: 
     let mut notes = Vec::new();
     let unit = unit.max(1);
     let units = invs.len().div_ceil(unit);
+    // `ARCHDIFF_UPPER_FIRST=1`: the last unit first. A lane that rewrites what a lower one still reads shows only so.
+    let upper_first = std::env::var_os("ARCHDIFF_UPPER_FIRST").is_some_and(|v| v != "0");
     let mut released = 0usize;
     let mut split_barriers = std::collections::HashSet::new();
     loop {
-        let Some(u) = (0..units).find(|u| (u * unit..((u + 1) * unit).min(invs.len())).any(|k| state[k] == S::Ready))
+        let ready = |u: &usize| (u * unit..((u + 1) * unit).min(invs.len())).any(|k| state[k] == S::Ready);
+        let Some(u) = (if upper_first { (0..units).rev().find(ready) } else { (0..units).find(ready) })
         else {
             let waiting = state.iter().filter(|s| **s == S::Barrier).count();
             if waiting == 0 {
@@ -151,6 +155,7 @@ pub(crate) fn run_prepared(p: &Prep, invocations: &[Vec<(u32, Val)>], subgroup: 
             }
             released += 1;
             watch.races.barrier();
+            super::race::inside_waves_barrier();
             state.iter_mut().filter(|s| **s == S::Barrier).for_each(|s| *s = S::Ready);
             continue;
         };

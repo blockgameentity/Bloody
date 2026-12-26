@@ -70,6 +70,7 @@ impl Watch {
         if reads && self.undefined.contains(&var) {
             self.note(1, var, format!("undefined: workgroup %{var} read before any store (invocation {})", inv.index));
         }
+        super::race::inside_waves(var, path, inv.index, access);
         for race in self.races.access(var, path, inv.index, access) {
             let (at, first, now) = (&race.path, race.invocation, inv.index);
             let (kind, what) = match (race.access, access) {
