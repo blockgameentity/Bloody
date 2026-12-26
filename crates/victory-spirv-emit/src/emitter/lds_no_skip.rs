@@ -56,6 +56,11 @@ fn one_split_wave(program: &NativeProgram, p: &Program) -> bool {
         && cs.threads.iter().map(|t| (*t).max(1)).product::<u32>() == wave::CONSOLE_WAVE
 }
 
+/// Whether no LDS access of the program can meet another lane's, so that its phases need no barrier (`lds_stack`).
+pub(super) fn own_stacks(program: &NativeProgram, p: &Program, st: &Structured) -> bool {
+    strict() && one_split_wave(program, p) && super::lds_stack::own_slots(p, st)
+}
+
 /// Per block: the emitter exchanges the halves' words there (`Emitter::guarded`: `site_ok`, in structured
 /// flow), and the wave is the workgroup, so every invocation has one answer.
 pub(super) fn exact_points(program: &NativeProgram, p: &Program, st: &Structured) -> Vec<bool> {
@@ -278,6 +283,7 @@ pub(super) fn retry(
     if !enabled()
         || !one_split_wave(program, p)
         || p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
+        || own_stacks(program, p, st)
     {
         return None;
     }

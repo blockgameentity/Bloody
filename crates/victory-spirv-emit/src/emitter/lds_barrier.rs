@@ -164,7 +164,7 @@ impl SplitWaveLdsPlan {
                 )
             })
         });
-        if !has_lds_write {
+        if !has_lds_write || super::lds_no_skip::own_stacks(program, ir, st) {
             return Self::default();
         }
 

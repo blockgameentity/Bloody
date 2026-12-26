@@ -61,7 +61,7 @@ fn phases() -> Vec<u32> {
 }
 
 /// `if (lane < limit) { body }`, `limit` at most 64, by an EXEC mask skip.
-fn skipped(limit: u32, body: &[u32], threads: [u32; 3]) -> NativeProgram {
+pub(super) fn skipped(limit: u32, body: &[u32], threads: [u32; 3]) -> NativeProgram {
     let mut w = vec![V_CMP_GT_VCC_V0 | (128 + limit), S_AND_SAVEEXEC_S0_VCC, S_CBRANCH_EXECZ | body.len() as u32];
     w.extend(body);
     w.push(S_ENDPGM);

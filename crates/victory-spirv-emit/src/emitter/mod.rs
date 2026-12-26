@@ -74,6 +74,7 @@ mod cfg_dom;
 mod cfg_graph;
 pub mod barrier_flow;
 mod barrier_shared;
+mod lds_stack;
 pub(crate) mod barrier_uniform;
 mod barrier_no_skip;
 mod cfg_norm;
@@ -434,6 +435,8 @@ mod tests_guard_regs;
 mod tests_barrier_flow;
 #[cfg(test)]
 mod tests_barrier_shared;
+#[cfg(test)]
+mod tests_lds_stack;
 #[cfg(test)]
 mod tests_barrier_closed;
 #[cfg(test)]
