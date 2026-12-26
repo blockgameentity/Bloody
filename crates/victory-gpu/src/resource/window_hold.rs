@@ -1,4 +1,4 @@
-//! `VICTORY_SHADOW_WINDOW_HOLD=1` (off): a host import never leaves a live device-local window displaced.
+//! `VICTORY_SHADOW_WINDOW_HOLD` (default on, `=0` = off): a host import never leaves a live device-local window displaced.
 //!
 //! `register_import` and `hold_chunk` enter a host range over whatever the table holds, live shadow windows included. The
 //! 250 ms tick (`phys/vram_shadow/window.rs`) puts such a window back, but until then every stamp over it answers the host
@@ -130,7 +130,7 @@ fn on() -> bool {
         return true;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_WINDOW_HOLD").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_WINDOW_HOLD").is_none_or(|v| v != "0"))
 }
 
 fn max_holds() -> u32 {

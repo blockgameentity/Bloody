@@ -401,13 +401,13 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   **VRAM shadows default on (w137, 2026-12-19):** `VICTORY_VRAM_SHADOW` (`=0` = off; discrete GPUs only) gives a
   GPU-written range at a page offset its own device buffer. w137: 10.5 fps, GPU 77.3 ms/frame vs plain 8.3 / 9.4 fps,
   91.4 / 88.1 ms; GatherCopy (eed314ce, 7-10 ms) left the top list; picture unchanged (lit 90-91 %). `_SMALL=1` adds nothing (10.1).
-  **Shadows lost by luck (2026-12-26, all three off, runtime, no warm; loaded together in w332 and w345, where no window was lost and `993228c8` kept its shadow):** `VICTORY_SHADOW_WINDOW_HOLD=1`: a host import no longer
+  **Shadows lost by luck (2026-12-26, runtime, no warm; w332, w345, w379: no window lost, `993228c8` kept its shadow, picture right, frame time the same as a lucky run):** `VICTORY_SHADOW_WINDOW_HOLD` (default on, `=0` = old): a host import no longer
   displaces a live shadow's window until the next 250 ms tick (`993228c8` 0.02 or 0.95 ms a frame by luck; read `vram_shadow.window.hold.*`, `window.lost` should fall to ~0).
-  `VICTORY_SHADOW_EDGE_REWRITES=<n>` (try 2): a large shadow adopts n whole-edge rewrites before it goes home with a ban (`edge.rewrites_adopted`, `demoted.edge_write`).
+  `VICTORY_SHADOW_EDGE_REWRITES=<n>` (default 2, `=0` = old): a large shadow adopts n whole-edge rewrites before it goes home with a ban (`edge.rewrites_adopted`, `demoted.edge_write`).
   `VICTORY_SHADOW_CANDS_EXPIRE=1`: the table of candidates was full of ranges seen once in every run since w300, so a range whose ban had ended often never came back
   (read `vram_shadow.cands.{turned_away,expired}`; `unripe` over 4,096 = full). In w332 it kept the trace of the small ranges armed to the end of the run
   (`execute_indirect.flush` 1.1 -> 13.2 ms a frame); since then a range is looked at only when ripe and possible (`cands.obstructed`, `shared.armed` must end 0; w345 still ended at 1, `flush_bind` 6.2 us against 1.3: do not use `=1`).
-  `VICTORY_SHADOW_CANDS_EXPIRE=home` (never loaded): only large ranges an edge write sent home get past the full table; arms nothing (`cands.home_{kept,taken}`). Load line: `VICTORY_SHADOW_WINDOW_HOLD=1 VICTORY_SHADOW_EDGE_REWRITES=2 VICTORY_SHADOW_CANDS_EXPIRE=home`.
+  `VICTORY_SHADOW_CANDS_EXPIRE=home` (off; w379: no case came up): only large ranges an edge write sent home get past the full table; arms nothing (`cands.home_{kept,taken}`).
   `VICTORY_TRACE_TABLES=1` (2026-12-26, **off**, runtime, no warm, never loaded, CPU-proved only): the armed trace keeps, a thread, which slots of a table name a watched range, and looks only at those
   while the bytes stay the same. For loads with `VICTORY_SHADOW_CANDS_EXPIRE=1`, which stay armed (w345, w372: about 6.5 ms a frame), and the first seconds of any load. Bench, five threads: -58 % a flush with no new table of four, -13 % with two, +16 % with
   all new. Read `vram_shadow.trace.tables_{hit,miss}`: under half hits = not worth it. `CANDS_EXPIRE=home` arms nothing and does not need it.
@@ -519,7 +519,7 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   `--frame-dump` writes every job of the frame with its buffers and images (`frame-jobs.txt`). `docs/status/overlap-bound-2026-12-25.md`.
 - **Timestamped runs before w302 carry ~1.5 ms a frame of GPU gaps that were the measurement** (8,192 queries cleared per command buffer, gate G28); fixed: gaps inside a submission 9.2 -> 2.0 us.
 - **A barrier syncs only the depth/stencil planes it names** (`VICTORY_TWIN_PLANES`, default on, runtime; `=0` = both). Check: `a barrier names a depth resource ... range=`.
-- **`VICTORY_STENCIL_LAZY=1` (2026-12-26, off, runtime, no warm, never run on a device):** stencil views of the lighting mask show its `R8_UINT` twin, and the
+- **`VICTORY_STENCIL_LAZY` (default on since 2026-12-26, `=0` = old; runtime, no warm; w373b, w379: ~2 copies a frame left out, no demand, pictures right, clamps and barriers 1.74 -> 1.48 ms):** stencil views of the lighting mask show its `R8_UINT` twin, and the
   real plane is filled only before a draw that may test it, a copy or a partial clear (`target/twin_stencil.rs`; ~0.5 ms a frame to save). Expect
   `stencil_lazy.left_out` ~2 a frame and `views_served` > 0; `kept.*`, `demand.*`, `back` near 0. Off with async compute, the isolator, `VICTORY_DISPATCH_REOPEN=0`
   and `VICTORY_CAPTURE`. A dump of the attachment itself may show an old stencil; the dump of a stencil *view* follows the twin.
@@ -598,7 +598,7 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   `VICTORY_ROOM_CACHE` (default on; `resource/room_cache.rs`) and `VICTORY_COVERED_FAST` (default on) answer a whole stamp's room and
   `fixed` checks from the thread's last run instead of 5-6 shared guards (`bench_whole_stamp`, 4 threads 908 -> 469 ns).
   `stamp_memo.whole_{entry,constant,placed,other}` split whole stamps by record kind.
-- **`VICTORY_LOW_STAMP=1` (2026-12-26, off, runtime, no warm, CPU-proved only, never loaded; flippable with `--ab-switches`):** root-table views of the title's low arena (`0xf4700000` to 4 GiB,
+- **`VICTORY_LOW_STAMP` (default on since 2026-12-26, `=0` = old; runtime, no warm, flippable; w380 paired: `t.table_stamp` -11.5 % [-20.1, -1.9], frame not told apart):** root-table views of the title's low arena (`0xf4700000` to 4 GiB,
   one import for the whole run, ~99 % of the views really stamped in w361) are stamped by adding a constant, before the memo is asked. A shadow, tile, mirror or gap goes the old way, and low
   ranges are no longer offered for VRAM tiles. Read `low_stamp.{tables,whole_tables,stamped,written,left,no_head,moved,looked_up}`. `list/stamp_cbv/low.rs`, `resource/low_arena.rs`.
 - **The notes of a dispatch have one memo, and its root tables one question about how far they are readable (2026-12-26, `VICTORY_CH_NOTE_GROUP`, `VICTORY_CH_END_MEMO`,

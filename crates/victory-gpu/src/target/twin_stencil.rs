@@ -1,5 +1,5 @@
 //! Serves stencil views from the `R8_UINT` twin and fills the real stencil plane only before something uses it
-//! (`VICTORY_STENCIL_LAZY=1`, off by default, runtime, no warm).
+//! (`VICTORY_STENCIL_LAZY`, on by default, `=0` = off, runtime, no warm).
 //!
 //! `CS_GenerateMaterialMasks` writes the stencil of the 2560x1440 lighting mask (DXGI 118, `D24_UNORM_S8_UINT` here) through its
 //! twin, and every UAV end copied the twin into the plane: ~250 us, twice a frame. No draw tests that stencil (w242..w301); six
@@ -78,7 +78,7 @@ static STATE: Mutex<State> = Mutex::new(State::new());
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_STENCIL_LAZY").is_some_and(|v| v == "1")
+        let on = std::env::var_os("VICTORY_STENCIL_LAZY").is_none_or(|v| v != "0")
             && super::twin_window::one_order()
             && crate::framecap::dir().is_none();
         if on {

@@ -63,7 +63,7 @@ fn adopt_cap() -> u64 {
 /// Most runs a [`rewrites_allowed`] adoption takes (the scratch shadows' figure): both edges hold fewer than 8,192 bytes.
 const REWRITE_RUNS: usize = 4096;
 
-/// `VICTORY_SHADOW_EDGE_REWRITES=<n>` (0 = off, the default): a large shadow adopts up to `n` changes of more than [`MAX_RUNS`]
+/// `VICTORY_SHADOW_EDGE_REWRITES=<n>` (default 2, 0 = off): a large shadow adopts up to `n` changes of more than [`MAX_RUNS`]
 /// runs before one of them sends it home.
 ///
 /// w300..w327: 39 homes with a ban of `0x734e651550` (128 runs, one dword an element) and `0x734d403c00` (81 runs), many at the first
@@ -72,7 +72,7 @@ const REWRITE_RUNS: usize = 4096;
 /// host's), so the adoption loses nothing the way home does not lose; a range written so again and again still goes home.
 fn rewrites_allowed() -> u32 {
     static V: OnceLock<u32> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("VICTORY_SHADOW_EDGE_REWRITES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    *V.get_or_init(|| std::env::var("VICTORY_SHADOW_EDGE_REWRITES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
 }
 
 /// The run limit of one check: a small shadow has none, a large one [`REWRITE_RUNS`] while it has rewrites left.

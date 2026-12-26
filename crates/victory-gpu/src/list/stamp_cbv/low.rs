@@ -1,5 +1,5 @@
 //! The views of a root table that lie in the title's low arena, stamped by arithmetic before the memo is asked
-//! (`VICTORY_LOW_STAMP=1`, off by default, runtime: no shader changes and no warm).
+//! (`VICTORY_LOW_STAMP`, on by default, `=0` = off, runtime: no shader changes and no warm).
 //!
 //! In w361 ~99 % of the buffer and constant views that are really stamped name an address under 4 GiB, and that whole
 //! arena is one import made in the first second ([`crate::resource::low_arena`]): the device address is the title
@@ -41,7 +41,7 @@ fn enabled() -> bool {
         1 => false,
         2 => true,
         _ => {
-            let on = std::env::var_os("VICTORY_LOW_STAMP").is_some_and(|v| v == "1");
+            let on = std::env::var_os("VICTORY_LOW_STAMP").is_none_or(|v| v != "0");
             ON.store(if on { 2 } else { 1 }, Relaxed);
             on
         }
