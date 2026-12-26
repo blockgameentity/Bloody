@@ -105,6 +105,7 @@ fn finish(
     super::const_fold_late::apply(&mut spirv);
     super::private_promote::apply(&mut spirv);
     super::late_gvn::apply(&mut spirv);
+    super::movrel_range::apply(&mut spirv);
     super::known_range::apply(&mut spirv);
     super::bounds_unswitch::apply(&mut spirv);
     super::cfg_simplify::apply(&mut spirv);

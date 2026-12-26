@@ -435,6 +435,8 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   is decided in `resolve_batch_order.rs`: root slots and guard words always, a view record only where the console never loads that table offset after a write, barrier or cache invalidation of its own, data never.
   Needs a warm; read the `mesh` column of `scripts/repeat-probe`. archdiff with the flat guard: `VICTORY_GUARD_FLAT=1 VICTORY_GUARD_TABLE_REGS=1`, `ARCHDIFF_FLAT_HOLES=<n>` refuses pages,
   `ARCHDIFF_SWITCH_ON=<value>` is the A/B of a switch that is off by default.
+- **Indexed register moves (2026-12-26, `VICTORY_MOVREL_NARROW=1`, off, keyed; never run on a device).** `v_movrels/v_movreld` chose among every register up to the program's last, in a loop over the lanes' indices.
+  With the switch each lane uses its own index at once (`movrel_own.rs`) and only registers the index can name stay (`movrel_range.rs`). For `61cbb9df` CS_PrescalarizeLightLoop: 12 of 33 by hand proof.
 - **Refused loads read a zero page, and compares with a known answer are gone (2026-12-25, `VICTORY_ZERO_REDIRECT`, `VICTORY_KNOWN_RANGE`, default on, keyed;
   `VICTORY_SPILL_LANES` and `VICTORY_IMAGE_QUERY_NESTED` are on now too).** ~7 % less machine code in the heavy kernels; frame time not proved (one load, void). Which other
   switches were priced and left off: `docs/status/zero-redirect-known-range-2026-12-25.md`.

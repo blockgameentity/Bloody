@@ -158,6 +158,7 @@ mod tests_mask_words;
 #[cfg(test)]
 mod tests_lightatlas_pre;
 mod tests_readfirst_mov;
+mod tests_movrel;
 mod tests_sampler_heap;
 mod tests_untagged_probe;
 mod tl_dump;

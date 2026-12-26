@@ -119,6 +119,10 @@ impl<'a> Emitter<'a> {
         if let Some(word) = self.take_wave_reduce(b) {
             return Ok(word);
         }
+        // The lanes' register indices, one a trip: each lane its own (`movrel_own.rs`).
+        if self.reads_own_index(inst) {
+            return Ok(self.bits_of(b, inst, v.src[0]));
+        }
         let i32_ = self.types.i32_;
         let group = b.constant_u32(3);
         // `v_mov vN, sK` + this read: the SGPR (`readfirst_mov.rs`).

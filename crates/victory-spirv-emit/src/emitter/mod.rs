@@ -155,6 +155,8 @@ pub(crate) mod sampler_hoist;
 pub(crate) mod switch;
 mod bounds_unswitch;
 mod known_range;
+mod movrel_own;
+mod movrel_range;
 mod zero_redirect;
 mod resolve_batch;
 mod resolve_batch_flat;
