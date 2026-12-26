@@ -14,6 +14,7 @@
 //! `VICTORY_STENCIL_COPY_DIRECT=0` = always through the buffer.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ash::vk;
 use ash::vk::Handle as _;
@@ -37,6 +38,27 @@ unsafe impl Send for Kept {}
 fn direct_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_STENCIL_COPY_DIRECT").is_none_or(|v| v != "0"))
+}
+
+/// The copies `(from, to)` that had to be left out since [`take_refused`]; kept only once somebody watches.
+static REFUSED: Mutex<Vec<(vk::Image, vk::Image)>> = Mutex::new(Vec::new());
+static WATCHED: AtomicBool = AtomicBool::new(false);
+
+/// From now on [`take_refused`] tells which copies were not made (`VICTORY_STENCIL_LAZY`).
+pub fn watch_refusals() {
+    WATCHED.store(true, Ordering::Relaxed);
+}
+
+/// The copies `(from, to)` left out since the last call: a pass that could not be closed was open, or there was no staging heap. A
+/// plane that was never written is not among them, as there was nothing to copy.
+pub fn take_refused() -> Vec<(vk::Image, vk::Image)> {
+    std::mem::take(&mut *REFUSED.lock())
+}
+
+fn refuse(from: vk::Image, to: vk::Image) {
+    if WATCHED.load(Ordering::Relaxed) {
+        REFUSED.lock().push((from, to));
+    }
 }
 
 fn staging(commands: &CommandBuffer<'_>, bytes: u64) -> Option<vk::Buffer> {
@@ -80,13 +102,16 @@ fn src_barrier_scope(
 /// `extent` at the origin. Outside a render pass only.
 pub fn record(commands: &CommandBuffer<'_>, src: vk::Image, dst: vk::Image, dst_format: vk::Format, extent: (u32, u32)) {
     use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
-    if commands.pass_is_open() || extent.0 == 0 || extent.1 == 0 || !crate::format::aspect(dst_format).contains(vk::ImageAspectFlags::STENCIL) {
+    if extent.0 == 0 || extent.1 == 0 || !crate::format::aspect(dst_format).contains(vk::ImageAspectFlags::STENCIL) {
         return;
+    }
+    if commands.pass_is_open() {
+        return refuse(src, dst);
     }
     let bytes = u64::from(extent.0) * u64::from(extent.1);
     let direct = direct_enabled() && commands.backend_device().extensions.extras.maintenance8;
     let buffer = if direct { vk::Buffer::null() } else {
-        let Some(buffer) = staging(commands, bytes) else { return };
+        let Some(buffer) = staging(commands, bytes) else { return refuse(src, dst) };
         buffer
     };
     let (src_was, src_writer) = crate::target_layout::state_of(src);
@@ -180,13 +205,16 @@ pub fn record(commands: &CommandBuffer<'_>, src: vk::Image, dst: vk::Image, dst_
 pub fn record_back(commands: &CommandBuffer<'_>, src: vk::Image, src_format: vk::Format, dst: vk::Image, extent: (u32, u32)) {
     use vk::{AccessFlags2 as A, ImageAspectFlags as Aspect, ImageLayout as L, PipelineStageFlags2 as S};
     let (src_was, src_writer) = crate::target_layout::state_of(src);
-    if commands.pass_is_open() || extent.0 == 0 || extent.1 == 0 || src_was == L::UNDEFINED {
+    if extent.0 == 0 || extent.1 == 0 || src_was == L::UNDEFINED {
         return;
+    }
+    if commands.pass_is_open() {
+        return refuse(src, dst);
     }
     let bytes = u64::from(extent.0) * u64::from(extent.1);
     let direct = direct_enabled() && commands.backend_device().extensions.extras.maintenance8;
     let buffer = if direct { vk::Buffer::null() } else {
-        let Some(buffer) = staging(commands, bytes) else { return };
+        let Some(buffer) = staging(commands, bytes) else { return refuse(src, dst) };
         buffer
     };
     let layers = |aspect| vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1);
@@ -265,6 +293,19 @@ pub fn record_back(commands: &CommandBuffer<'_>, src: vk::Image, src_format: vk:
 #[cfg(test)]
 mod tests {
     use super::src_barrier_scope;
+
+    #[test]
+    fn refused_copies_are_kept_only_for_a_watcher() {
+        use ash::vk::Handle as _;
+        let image = ash::vk::Image::from_raw;
+        super::refuse(image(1), image(2));
+        assert!(super::take_refused().is_empty());
+        super::watch_refusals();
+        super::refuse(image(1), image(2));
+        assert_eq!(super::take_refused(), [(image(1), image(2))]);
+        assert!(super::take_refused().is_empty());
+    }
+
     use crate::target_layout::TargetWriter;
     use ash::vk;
 

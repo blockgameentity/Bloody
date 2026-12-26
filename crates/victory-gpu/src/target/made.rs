@@ -640,6 +640,7 @@ struct RetiredTarget(super::Target);
 
 impl Drop for RetiredTarget {
     fn drop(&mut self) {
+        super::twin_stencil::plane_gone(&self.0.image);
         let whole_raw = self.0.view.raw();
         let depth_raw = self.0.depth_view.as_ref().map(|v| v.raw());
         let stencil_raw = self.0.stencil_view.as_ref().map(|v| v.raw());

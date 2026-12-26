@@ -52,9 +52,10 @@ fn clear(stencil: Option<u8>) -> Command {
 
 /// A pair whose sides are equal.
 fn settled() -> State {
-    let mut state = State { pairs: Vec::new(), plane_views: Vec::new() };
+    let mut state = State::new();
     state.made(&copy_of(DepthCopyMode::Stencil8, TWIN));
     state.pairs[0].newest = Side::Same;
+    state.pairs[0].cleared = true;
     state
 }
 
@@ -161,6 +162,7 @@ fn a_named_plane_and_shared_planes_keep_their_copies() {
     let mut state = settled();
     state.made(&copy_of(DepthCopyMode::Stencil8, 0x12));
     state.pairs[1].newest = Side::Same;
+    state.pairs[1].cleared = true;
     let (edits, did) = walk(&mut state, &[uav_end(), RUN]);
     assert_eq!(did, [Did::KeptShared, Did::Back], "the other twin follows the plane");
     assert!(!edits.iter().any(|(_, e)| matches!(e, Edit::Remove)));
@@ -172,8 +174,14 @@ fn a_new_twin_starts_with_the_planes_stencil_and_a_dead_one_is_forgotten() {
     state.made(&copy_of(DepthCopyMode::Stencil8, TWIN));
     assert_eq!(state.pairs.len(), 1);
     let (edits, did) = walk(&mut state, &[RUN]);
-    assert_eq!((copies(&edits), did), ((vec![], vec![0]), vec![Did::Back]));
-    let Some((_, Edit::Insert(Command::CopyDepthFromImage(back)))) = edits.first() else { panic!("no copy") };
+    assert_eq!((copies(&edits), did), ((vec![], vec![0]), vec![Did::Cleared, Did::Back]));
+    // A plane never written has nothing to copy: the bytes under the copy are the clear's, not the memory's.
+    let [(0, Edit::Insert(Command::ClearColorImage { image, color, .. })), (0, Edit::Insert(Command::Barrier(_))), (0, Edit::Insert(Command::CopyDepthFromImage(back)))] =
+        &edits[..]
+    else {
+        panic!("not a clear, its barrier and the copy")
+    };
+    assert_eq!((*image, *color), (handles::image(TWIN), [0.0; 4]));
     assert_eq!((back.src_format, back.dst_format, back.mode), (D24S8, vk::Format::R8_UINT, DepthCopyMode::Stencil8));
     state.pairs.clear();
     assert!(walk(&mut state, &[uav_end(), RUN]).0.is_empty(), "an unknown twin's copy stays");
@@ -212,5 +220,81 @@ fn every_decision_has_its_name() {
     assert_eq!(NAMES[Did::KeptShared as usize], "kept.shared");
     assert_eq!(NAMES[Did::ForPlaneView as usize], "demand.plane_view");
     assert_eq!(NAMES[Did::Back as usize], "back");
-    assert_eq!(Did::Back as usize + 1, NAMES.len());
+    assert_eq!(NAMES[Did::Cleared as usize], "twin_cleared");
+    assert_eq!(NAMES[Did::Refused as usize], "refused");
+    assert_eq!(Did::Refused as usize + 1, NAMES.len());
+}
+
+/// One submission: what is owed from earlier ones, then its lists.
+fn submit(state: &mut State, refused: &[(u64, u64)], list: &[Command]) -> Vec<Did> {
+    let refused: Vec<_> = refused.iter().map(|&(from, to)| (handles::image(from), handles::image(to))).collect();
+    let mut did = Vec::new();
+    state.begin(&refused, |d| did.push(d));
+    did.extend(walk(state, list).1);
+    did
+}
+
+#[test]
+fn a_twin_is_cleared_once() {
+    let mut state = State::new();
+    state.made(&copy_of(DepthCopyMode::Stencil8, TWIN));
+    assert_eq!(submit(&mut state, &[], &[RUN]), [Did::Cleared, Did::Back]);
+    assert_eq!(submit(&mut state, &[], &[RUN]), []);
+}
+
+#[test]
+fn a_failed_submission_leaves_every_pair_as_it_was_before() {
+    // The first back copy never ran: the twin still holds nothing and must not count as the truth.
+    let mut state = State::new();
+    state.made(&copy_of(DepthCopyMode::Stencil8, TWIN));
+    submit(&mut state, &[], &[RUN]);
+    state.failed();
+    assert!(state.pairs[0].newest == Side::Plane && !state.pairs[0].cleared);
+    assert_eq!(submit(&mut state, &[], &[RUN]), [Did::Cleared, Did::Back]);
+
+    // A UAV write that ran, then a demand copy that did not.
+    submit(&mut state, &[], &[uav_end()]);
+    let test = [TEST_ON, NO_WRITES, pass(PLANE), DRAW, END];
+    assert_eq!(submit(&mut state, &[], &test), [Did::ForDraw]);
+    state.failed();
+    assert_eq!(submit(&mut state, &[], &test), [Did::ForDraw]);
+
+    // A UAV write that did not run leaves the plane as good as the twin.
+    submit(&mut state, &[], &[uav_end()]);
+    state.failed();
+    assert_eq!(submit(&mut state, &[], &test), []);
+
+    // A twin made between the submission and its failure keeps its own state.
+    submit(&mut state, &[], &[uav_end()]);
+    state.made(&copy_of(DepthCopyMode::Stencil8, TWIN));
+    state.failed();
+    assert!(state.pairs[0].newest == Side::Plane && !state.pairs[0].cleared);
+}
+
+#[test]
+fn a_refused_copy_is_owed_again() {
+    let test = [TEST_ON, NO_WRITES, pass(PLANE), DRAW, END];
+    let mut state = settled();
+    submit(&mut state, &[], &[uav_end()]);
+    assert_eq!(submit(&mut state, &[], &test), [Did::ForDraw]);
+    assert_eq!(submit(&mut state, &[(TWIN, PLANE)], &test), [Did::Refused, Did::ForDraw]);
+    assert_eq!(submit(&mut state, &[], &test), []);
+
+    assert_eq!(submit(&mut state, &[], &[clear(Some(0)), RUN]), [Did::Back]);
+    assert_eq!(submit(&mut state, &[(PLANE, TWIN)], &[RUN]), [Did::Refused, Did::Back]);
+
+    // The twin was written since: the lost copy back is of no use any more.
+    submit(&mut state, &[], &[clear(Some(0)), RUN, uav_end()]);
+    assert_eq!(submit(&mut state, &[(PLANE, TWIN)], &[RUN]), []);
+    assert_eq!(submit(&mut state, &[(0x77, 0x78)], &[RUN]), [], "images of no pair");
+}
+
+#[test]
+fn a_dead_plane_is_named_no_more() {
+    let mut state = settled();
+    state.plane_views.push(handles::image(PLANE));
+    state.plane_views.push(handles::image(0x99));
+    state.plane_gone(handles::image(PLANE));
+    assert_eq!(state.plane_views, [handles::image(0x99)]);
+    assert_eq!(submit(&mut state, &[], &[uav_end()]), [Did::LeftOut], "the handle's next image is served");
 }
