@@ -33,6 +33,20 @@ pub fn check(sides: &[Arm], variants: bool, env: impl Fn(&str) -> Option<String>
         }
     }
 
+    if !named("VICTORY_LOW_STAMP").is_empty() {
+        // `victory_gpu::list::table_cache::stamp_table_with_fill` and `stamp_cbv::low`: the low pass is never asked, in either arm.
+        let is = |name: &str, value: &str| base(name).as_deref() == Some(value);
+        let off = ["VICTORY_STAMP_MEMO", "VICTORY_BLOOD_STAMP_MEMO"].into_iter().find(|n| is(n, "0"));
+        let taken = ["VICTORY_TITLE_ADDR_FAST", "VICTORY_HOST_RT"].into_iter().find(|n| is(n, "1"));
+        let watched = ["VICTORY_DUMP_VIEWS", "VICTORY_DESC_TRACE"].into_iter().find(|n| on(n));
+        if let Some(name) = off.or(taken).or(watched) {
+            bail!("--ab-switches: VICTORY_LOW_STAMP does nothing in a run with {name}={}", base(name).unwrap_or_default());
+        }
+        if ["VICTORY_CBV_FAST", "VICTORY_PLACED_FAST"].into_iter().all(|n| is(n, "0") || is(n, "memo")) {
+            bail!("--ab-switches: VICTORY_LOW_STAMP does nothing with both VICTORY_CBV_FAST and VICTORY_PLACED_FAST at 0 or memo");
+        }
+    }
+
     let rings = named("VICTORY_QUEUE_OVERLAP");
     if !rings.is_empty() {
         let own = base("VICTORY_QUEUE_OVERLAP");
@@ -91,6 +105,25 @@ mod tests {
         assert!(!refused("VICTORY_ISSUE_AHEAD=4", false, &[("VICTORY_BREADCRUMBS", "0")]));
         assert!(refused("VICTORY_ISSUE_AHEAD=4", false, &[("VICTORY_BREADCRUMBS", "1")]));
         assert!(!refused("VICTORY_ISSUE_AHEAD=0", false, &[("VICTORY_ISSUE_AHEAD", "4")]));
+    }
+
+    #[test]
+    fn low_stamps_are_refused_where_no_table_takes_them() {
+        let side = "VICTORY_LOW_STAMP=1";
+        assert!(!refused(side, false, &[]));
+        assert!(!refused(side, false, &[("VICTORY_HOST_RT", "0"), ("VICTORY_STAMP_MEMO", "1"), ("VICTORY_CBV_FAST", "0")]));
+        for base in [
+            ("VICTORY_STAMP_MEMO", "0"),
+            ("VICTORY_BLOOD_STAMP_MEMO", "0"),
+            ("VICTORY_TITLE_ADDR_FAST", "1"),
+            ("VICTORY_HOST_RT", "1"),
+            ("VICTORY_DUMP_VIEWS", "top:20"),
+        ] {
+            assert!(refused(side, false, &[base]), "{base:?}");
+            assert!(refused("VICTORY_LOW_STAMP=0", false, &[("VICTORY_LOW_STAMP", "1"), base]), "{base:?}");
+            assert!(!refused("VICTORY_BIND_FACTS=0", false, &[base]), "{base:?}");
+        }
+        assert!(refused(side, false, &[("VICTORY_CBV_FAST", "0"), ("VICTORY_PLACED_FAST", "memo")]));
     }
 
     #[test]
