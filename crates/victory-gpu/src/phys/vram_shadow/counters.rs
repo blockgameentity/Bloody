@@ -59,11 +59,6 @@ pub(super) const WIDE_KERNELS: &str = "1436802b:16,40c2f696:12,d840c795:4,d887f4
 /// The longest range that is watched (a medium one is under the large minimum, 256 KiB).
 pub(crate) const LONGEST: u64 = 256 << 10;
 
-/// `CS_ResetShadowMaskScreenBounds`: clears the 3,072 bytes of light bounds every frame. The light proxies add to them from the
-/// pixel stage, which proposes nothing itself: two atomics a tile and light in system memory were 0.7 to 1.5 ms a frame (w303, w324,
-/// w325), 0.1 to 0.3 in the runs that had them in video memory (w308..w313). Ranges up to 4 KiB of this program only.
-const WIDE_KERNELS: &str = "d840c795";
-
 /// How long after a move lists recorded before it may still be issued.
 const AFTER_MS: u64 = 2_000;
 /// Watched ranges kept; a title has tens.
