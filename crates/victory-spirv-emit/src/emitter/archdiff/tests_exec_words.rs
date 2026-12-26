@@ -215,7 +215,114 @@ fn xor_complement_under_wqm_keeps_lane_bit() {
     ];
     words.extend(vop3(0x101, 8, [128, ONES, 4])); // v_cndmask_b32 v8, 0, -1, s[4:5]
     let p = program(words, true);
-    let _guard = EnvGuard::set("VICTORY_MASK_LANE_BITS_QUAD", "1");
+    let _guard = std::env::var_os("VICTORY_MASK_LANE_BITS_QUAD")
+        .is_none()
+        .then(|| EnvGuard::set("VICTORY_MASK_LANE_BITS_QUAD", "1"));
+    for host in [32, 64] {
+        compare(&p, &[8], host);
+    }
+}
+
+/// `and`/`or`/`andn2`/`orn2` save/write-EXEC and plain mask ops with a complement source
+/// (`s_not` / `s_xor -1`) and lanes outside `EXEC`, both wave64 (32/64-lane host) and wave32.
+#[test]
+fn saveexec_and_mask_ops_with_complement_outside_exec() {
+    let _g1 = std::env::var_os("VICTORY_SAVEEXEC_EXEC")
+        .is_none()
+        .then(|| EnvGuard::set("VICTORY_SAVEEXEC_EXEC", "1"));
+    let _g2 = std::env::var_os("VICTORY_MASK_LANE_BITS_QUAD")
+        .is_none()
+        .then(|| EnvGuard::set("VICTORY_MASK_LANE_BITS_QUAD", "1"));
+
+    let cmp20 = 0x7c00_0000 | (0xc1 << 17) | (128 + 20);
+    let cmp40 = 0x7c00_0000 | (0xc1 << 17) | (128 + 40);
+    // Outer EXEC: lanes 0..40 (and also lanes 20..63 via literal in separate cases).
+    let outer_exec = || [vec![cmp40, sop1(4, EXEC, VCC)], vec![cmp20]].concat();
+    let sel_s2 = || [vec![sop1(4, EXEC, ONES)], vop3(0x101, 8, [128, ONES, 2])].concat();
+    let sel_exec = || [vec![sop1(4, 2, EXEC)], sel_s2()].concat();
+
+    // Wave64 cases with `s_not_b64` and `s_xor_b64 -1` as complement source.
+    for (comp_name, comp_inst) in [
+        ("not", vec![sop1(8, 4, VCC)]),
+        ("xor_neg1", vec![sop2(0x13, 4, VCC, ONES)]),
+    ] {
+        for (name, body) in [
+            ("and_saveexec", [vec![sop1(0x24, 6, 4)], sel_exec()].concat()),
+            ("or_saveexec", [vec![sop1(0x25, 6, 4)], sel_exec()].concat()),
+            ("and_saveexec_saved", [vec![sop1(0x24, 2, 4)], sel_s2()].concat()),
+            ("or_saveexec_saved", [vec![sop1(0x25, 2, 4)], sel_s2()].concat()),
+            ("andn2_wrexec", [vec![sop1(0x3a, 2, 4)], sel_s2()].concat()),
+            ("andn2_wrexec_exec", [vec![sop1(0x3a, 6, 4)], sel_exec()].concat()),
+            ("and_plain", [vec![sop2(0x0f, 2, 4, EXEC)], sel_s2()].concat()),
+            ("or_plain", [vec![sop2(0x11, 2, 4, EXEC)], sel_s2()].concat()),
+            ("andn2_plain", [vec![sop2(0x15, 2, 4, EXEC)], sel_s2()].concat()),
+            ("orn2_plain", [vec![sop2(0x17, 2, 4, EXEC)], sel_s2()].concat()),
+        ] {
+            eprintln!("w64 {comp_name} {name}");
+            let words = [outer_exec(), comp_inst.clone(), body].concat();
+            let p = program(words, true);
+            for host in [32, 64] {
+                compare(&p, &[8], host);
+            }
+        }
+    }
+
+    // Wave32 cases with `s_not_b32` / `s_xor_b32 -1` and lanes outside EXEC.
+    let cmp10 = 0x7c00_0000 | (0xc1 << 17) | (128 + 10);
+    let cmp_lt20 = 0x7c00_0000 | (0xc4 << 17) | (128 + 20); // v0 < 20 (lanes 0..19)
+    let sel_s2_w32 = || [vec![sop1(3, EXEC, ONES)], vop3(0x101, 8, [128, ONES, 2])].concat();
+    let sel_exec_w32 = || [vec![sop1(3, 2, EXEC)], sel_s2_w32()].concat();
+    for (comp_name, comp_inst) in [
+        ("not", vec![sop1(7, 4, VCC)]),
+        ("xor_neg1", vec![sop2(0x12, 4, VCC, ONES)]),
+    ] {
+        for (name, body) in [
+            ("and_saveexec_b32", [vec![sop1(0x3c, 6, 4)], sel_exec_w32()].concat()),
+            ("or_saveexec_b32", [vec![sop1(0x3d, 6, 4)], sel_exec_w32()].concat()),
+            ("andn2_wrexec_b32", [vec![sop1(0x47, 2, 4)], sel_s2_w32()].concat()),
+            ("andn2_b32", [vec![sop2(0x14, 2, 4, EXEC)], sel_s2_w32()].concat()),
+            ("orn2_b32", [vec![sop2(0x16, 2, 4, EXEC)], sel_s2_w32()].concat()),
+        ] {
+            eprintln!("w32 {comp_name} {name}");
+            let words = [
+                vec![cmp_lt20, sop1(3, EXEC, VCC), cmp10],
+                comp_inst.clone(),
+                body,
+            ]
+            .concat();
+            let p = program(words, false);
+            compare(&p, &[8], 32);
+        }
+    }
+}
+
+/// Regression for `c758e27261b19279` block 14 (`0x250..0x25c`): under `s_wqm_b64`,
+/// `s_xor_b64 s[4:5], vcc, -1` feeds `s_and_saveexec_b64 s[4:5], s[4:5]`, which enters
+/// `quad_fix`. `lane_bits::observed` must keep `s_xor_b64` observed so `quad_fix` does not
+/// read the raw `0xfffffffe` complement as nonzero.
+#[test]
+fn saveexec_complement_under_wqm_keeps_source_lane_bit() {
+    let _g1 = std::env::var_os("VICTORY_SAVEEXEC_EXEC")
+        .is_none()
+        .then(|| EnvGuard::set("VICTORY_SAVEEXEC_EXEC", "1"));
+    let _g2 = std::env::var_os("VICTORY_MASK_LANE_BITS_QUAD")
+        .is_none()
+        .then(|| EnvGuard::set("VICTORY_MASK_LANE_BITS_QUAD", "1"));
+
+    let cmp19 = 0x7c00_0000 | (0xc1 << 17) | (128 + 19);
+    let cmp40 = 0x7c00_0000 | (0xc1 << 17) | (128 + 40);
+    let mut words = vec![
+        sop1(4, 6, ONES),            // s_mov_b64 s[6:7], -1
+        cmp19,                       // v_cmp_lt_u32 vcc, 19, v0
+        sop1(0x0a, EXEC, VCC),       // s_wqm_b64 exec, vcc
+        cmp40,                       // v_cmp_lt_u32 vcc, 40, v0
+        sop2(0x13, 4, VCC, ONES),    // s_xor_b64 s[4:5], vcc, -1
+        sop1(0x24, 4, 4),            // s_and_saveexec_b64 s[4:5], s[4:5]
+        sop2(0x15, 6, 6, EXEC),      // s_andn2_b64 s[6:7], s[6:7], exec
+        sop1(4, EXEC, ONES),         // s_mov_b64 exec, -1
+    ];
+    words.extend(vop3(0x101, 8, [128, ONES, 6])); // v_cndmask_b32 v8, 0, -1, s[6:7]
+    let p = program(words, true);
     for host in [32, 64] {
         compare(&p, &[8], host);
     }

@@ -340,26 +340,51 @@ impl<'a> Emitter<'a> {
             // cheaper than refusing. Instead the whole word is reversed by
             // shifting each bit: 32 shifts is *worse* than the refusal, so
             // this is refused with a reason that names the work.
-            // `s_and_saveexec_b64`: EXEC anded with the two sources, with the
-            // old mask saved first. The emitter keeps a mask's dword as data
-            // (per-lane execution is the guard, `guard.rs`), so this is the
-            // save and the recomputation, in that order.
-            "s_and_saveexec_b64" | "s_and_saveexec_b32" => {
-                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
-                let narrowed = b.bitwise_and(i32_, a, c);
-                let second = src.get(1).copied().unwrap_or(a_reg);
-                let high = self.mask_high(b, inst, name, a_reg, second, super::masks::MaskOp::And);
-                self.save_exec(b, dst, narrowed, high);
-                return Ok(());
-            }
-            // `s_or_saveexec_b32/b64`: the same shape as `and_saveexec`, with
-            // the union instead of the intersection.
-            "s_or_saveexec_b32" | "s_or_saveexec_b64" => {
-                let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
-                let widened = b.bitwise_or(i32_, a, c);
-                let second = src.get(1).copied().unwrap_or(a_reg);
-                let high = self.mask_high(b, inst, name, a_reg, second, super::masks::MaskOp::Or);
-                self.save_exec(b, dst, widened, high);
+            // `s_and_saveexec_b32/b64`, `s_or_saveexec_b32/b64`: SOP1 instructions
+            // `D = EXEC; EXEC = S0 op EXEC`.
+            // `VICTORY_SAVEEXEC_EXEC=0` (keyed, default on): legacy `S0 op S0`. Unset/`1`:
+            // combine per-lane truth of `S0` and `EXEC` (0 or 1).
+            "s_and_saveexec_b64" | "s_and_saveexec_b32" | "s_or_saveexec_b32" | "s_or_saveexec_b64" => {
+                let is_or = name.starts_with("s_or_");
+                if std::env::var_os("VICTORY_SAVEEXEC_EXEC").is_none_or(|v| v != "0") {
+                    let bool_ = self.types.bool_;
+                    let zero = b.constant_i32(0);
+                    let one = b.constant_i32(1);
+                    let exec_lo = self.load_reg_i32(b, Reg::S(victory_shader::ir::EXEC));
+                    let a_bit = b.inotequal(bool_, a, zero);
+                    let e_bit = b.inotequal(bool_, exec_lo, zero);
+                    let bit = if is_or {
+                        b.logical_or(bool_, a_bit, e_bit)
+                    } else {
+                        b.logical_and(bool_, a_bit, e_bit)
+                    };
+                    let out_lo = b.select(i32_, bit, one, zero);
+                    let high = if self.ir.wave64 && name.ends_with("_b64") {
+                        let a_hi = self.high_dword(b, inst, a_reg);
+                        let exec_hi = self.load_reg_i32(b, Reg::S(victory_shader::ir::EXEC + 1));
+                        let a_hi_bit = b.inotequal(bool_, a_hi, zero);
+                        let e_hi_bit = b.inotequal(bool_, exec_hi, zero);
+                        let hi_bit = if is_or {
+                            b.logical_or(bool_, a_hi_bit, e_hi_bit)
+                        } else {
+                            b.logical_and(bool_, a_hi_bit, e_hi_bit)
+                        };
+                        Some(b.select(i32_, hi_bit, one, zero))
+                    } else {
+                        None
+                    };
+                    self.save_exec(b, dst, out_lo, high);
+                } else {
+                    let c = self.scalar_operand(b, inst, src.get(1).copied().unwrap_or(a_reg));
+                    let second = src.get(1).copied().unwrap_or(a_reg);
+                    let (out, op) = if is_or {
+                        (b.bitwise_or(i32_, a, c), super::masks::MaskOp::Or)
+                    } else {
+                        (b.bitwise_and(i32_, a, c), super::masks::MaskOp::And)
+                    };
+                    let high = self.mask_high(b, inst, name, a_reg, second, op);
+                    self.save_exec(b, dst, out, high);
+                }
                 return Ok(());
             }
             // `s_ff1_i32_b32`: the index of the least significant set bit, or

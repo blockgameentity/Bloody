@@ -277,6 +277,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_LITERAL_MASK",
     "VICTORY_MASK_LANE_BITS",
     "VICTORY_MASK_LANE_BITS_QUAD",
+    "VICTORY_SAVEEXEC_EXEC",
     "VICTORY_WRITELANE_NO_EXEC",
     "VICTORY_STALE_LANES",
     // `0`: V# dword 2 / T# words 1..=5 from a table slot are memory's, not count / shape (`counted_views.rs`, `tsharp.rs`).

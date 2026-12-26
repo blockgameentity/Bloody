@@ -79,6 +79,7 @@ const KEYED: &[&str] = &[
     "VICTORY_LITERAL_MASK",
     "VICTORY_MASK_LANE_BITS",
     "VICTORY_MASK_LANE_BITS_QUAD",
+    "VICTORY_SAVEEXEC_EXEC",
     "VICTORY_WRITELANE_NO_EXEC",
     "VICTORY_STALE_LANES",
     // Keyed by the node test's answer (`victory_shader::bvh_miss::key_value`), which the builder
