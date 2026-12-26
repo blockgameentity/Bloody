@@ -152,6 +152,7 @@ mod tests_material_masks;
 mod pictures;
 mod tests_code_patch;
 mod tests_pyramid;
+mod tests_aces_lut;
 mod tests_lightatlas;
 #[cfg(test)]
 mod tests_mask_words;

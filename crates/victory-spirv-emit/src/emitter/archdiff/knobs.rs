@@ -4,7 +4,8 @@
 //! * `ARCHDIFF_TEXEL3D=<v0,v1,v2,v3>` (floats or `0x` bits): what a **3D** image load answers on both
 //!   sides, in place of `ARCHDIFF_TEXEL` (which answers every dimension). The reference tells 3D
 //!   by the instruction's `dim`; the translation by an `OpImageFetch` with a 3-component
-//!   coordinate (a 2D-array fetch looks the same: none is made by the programs this serves).
+//!   coordinate (a 2D-array fetch looks the same: none is made by the programs this serves). A 3D *sample* of the
+//!   translation answers `ARCHDIFF_TEXEL`: give both the same value for a program that samples a 3D image.
 //! * `ARCHDIFF_SLOT3D=<hex byte offset>,...`: 32-byte descriptors, by offset in their table window, whose
 //!   stamped form carries the 3D dimension tag. The translation reads a load through the alias the
 //!   tag names; the default tag (2D) makes it skip a 3D load, whatever `ARCHDIFF_TEXEL3D` says.
