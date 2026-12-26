@@ -35,6 +35,8 @@ pub(super) struct Tag {
     pub(super) stencil: Option<bool>,
     pub(super) stencil_cmp: Option<vk::CompareOp>,
     pub(super) vz: Option<(f32, f32)>,
+    /// The depth bias where it is on: constant, clamp, slope.
+    pub(super) bias: Option<[f32; 3]>,
 }
 
 impl std::fmt::Display for Tag {
@@ -49,8 +51,12 @@ impl std::fmt::Display for Tag {
             named(self.stencil_cmp),
         )?;
         match self.vz {
-            Some((a, b)) => write!(f, "{a}..{b}"),
-            None => f.write_str("?"),
+            Some((a, b)) => write!(f, "{a}..{b}")?,
+            None => f.write_str("?")?,
+        }
+        match self.bias {
+            Some([constant, clamp, slope]) => write!(f, " bias={constant}/{clamp}/{slope}"),
+            None => Ok(()),
         }
     }
 }
@@ -90,9 +96,12 @@ mod tests {
             stencil: Some(false),
             stencil_cmp: None,
             vz: Some((0.0, 1.0)),
+            bias: None,
         };
         assert_eq!(t.to_string(), "T1 W0 GREATER_OR_EQUAL S0 none z=0..1");
-        let unset = Tag { test: None, write: None, cmp: None, stencil: None, stencil_cmp: None, vz: None };
+        let biased = Tag { bias: Some([1.0, 0.0, 1.5]), ..t };
+        assert_eq!(biased.to_string(), "T1 W0 GREATER_OR_EQUAL S0 none z=0..1 bias=1/0/1.5");
+        let unset = Tag { test: None, write: None, cmp: None, stencil: None, stencil_cmp: None, vz: None, bias: None };
         assert_eq!(unset.to_string(), "T? W? none S? none z=?");
     }
 }

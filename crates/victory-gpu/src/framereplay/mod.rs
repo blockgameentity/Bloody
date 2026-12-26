@@ -281,6 +281,7 @@ pub fn indirect_args(path: &Path, index: usize) -> Result<String, String> {
                 | victory_vulkan::capture::cmd::DynRec::StencilCompareMask(_)
                 | victory_vulkan::capture::cmd::DynRec::DepthBoundsTest(_)
                 | victory_vulkan::capture::cmd::DynRec::DepthBiasEnable(_)
+                | victory_vulkan::capture::cmd::DynRec::DepthBias(_)
                 | victory_vulkan::capture::cmd::DynRec::CullMode(_)),
             ) => {
                 let _ = writeln!(s, "  #{ci} {d:?}");

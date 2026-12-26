@@ -345,6 +345,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
         let mut cur_write_masks: Option<Arc<[u8]>> = None;
         let mut cur_blend_enable: Option<Arc<[bool]>> = None;
         let mut cur_vz: Option<(f32, f32)> = None;
+        let mut cur_bias: Option<[f32; 3]> = None;
         let mut pending_clear_ds: Option<(Option<f32>, Option<u8>)> = None;
         let mut trail = victory_vulkan::viewport_trail::Trail::new(victory_vulkan::viewport_trail::Policy::from_env());
         for cmd in stream.commands() {
@@ -384,6 +385,8 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                                 p.depth_compare = cur_depth_compare;
                             }
                         }
+                        DynamicState::DepthBias { constant, clamp, slope } => cur_bias = Some([*constant, *clamp, *slope]),
+                        DynamicState::DepthBiasEnable(false) => cur_bias = None,
                         DynamicState::CullMode(c) => {
                             cur_cull_mode = Some(*c);
                             if let Some(p) = st.passes.last_mut() {
@@ -532,7 +535,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                             },
                             param_offset: active_param_offset,
                             rect: active_rect,
-                            ds: draw_ds::Tag { test: cur_depth_test, write: cur_depth_write, cmp: cur_depth_compare, stencil: cur_stencil_test, stencil_cmp: cur_stencil_compare, vz: cur_vz },
+                            ds: draw_ds::Tag { test: cur_depth_test, write: cur_depth_write, cmp: cur_depth_compare, stencil: cur_stencil_test, stencil_cmp: cur_stencil_compare, vz: cur_vz, bias: cur_bias },
                         });
                     }
                 }
@@ -555,7 +558,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                             },
                             param_offset: active_param_offset,
                             rect: active_rect,
-                            ds: draw_ds::Tag { test: cur_depth_test, write: cur_depth_write, cmp: cur_depth_compare, stencil: cur_stencil_test, stencil_cmp: cur_stencil_compare, vz: cur_vz },
+                            ds: draw_ds::Tag { test: cur_depth_test, write: cur_depth_write, cmp: cur_depth_compare, stencil: cur_stencil_test, stencil_cmp: cur_stencil_compare, vz: cur_vz, bias: cur_bias },
                         });
                     }
                 }
@@ -577,7 +580,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                             },
                             param_offset: active_param_offset,
                             rect: active_rect,
-                            ds: draw_ds::Tag { test: cur_depth_test, write: cur_depth_write, cmp: cur_depth_compare, stencil: cur_stencil_test, stencil_cmp: cur_stencil_compare, vz: cur_vz },
+                            ds: draw_ds::Tag { test: cur_depth_test, write: cur_depth_write, cmp: cur_depth_compare, stencil: cur_stencil_test, stencil_cmp: cur_stencil_compare, vz: cur_vz, bias: cur_bias },
                         });
                     }
                 }
@@ -599,7 +602,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                             },
                             param_offset: active_param_offset,
                             rect: active_rect,
-                            ds: draw_ds::Tag { test: cur_depth_test, write: cur_depth_write, cmp: cur_depth_compare, stencil: cur_stencil_test, stencil_cmp: cur_stencil_compare, vz: cur_vz },
+                            ds: draw_ds::Tag { test: cur_depth_test, write: cur_depth_write, cmp: cur_depth_compare, stencil: cur_stencil_test, stencil_cmp: cur_stencil_compare, vz: cur_vz, bias: cur_bias },
                         });
                     }
                 }
@@ -616,7 +619,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                             },
                             param_offset: active_param_offset,
                             rect: active_rect,
-                            ds: draw_ds::Tag { test: cur_depth_test, write: cur_depth_write, cmp: cur_depth_compare, stencil: cur_stencil_test, stencil_cmp: cur_stencil_compare, vz: cur_vz },
+                            ds: draw_ds::Tag { test: cur_depth_test, write: cur_depth_write, cmp: cur_depth_compare, stencil: cur_stencil_test, stencil_cmp: cur_stencil_compare, vz: cur_vz, bias: cur_bias },
                         });
                     }
                 }
@@ -638,7 +641,7 @@ pub(crate) fn record_submission(streams: &[Stream], lane: &'static str) -> u64 {
                             },
                             param_offset: active_param_offset,
                             rect: active_rect,
-                            ds: draw_ds::Tag { test: cur_depth_test, write: cur_depth_write, cmp: cur_depth_compare, stencil: cur_stencil_test, stencil_cmp: cur_stencil_compare, vz: cur_vz },
+                            ds: draw_ds::Tag { test: cur_depth_test, write: cur_depth_write, cmp: cur_depth_compare, stencil: cur_stencil_test, stencil_cmp: cur_stencil_compare, vz: cur_vz, bias: cur_bias },
                         });
                     }
                 }

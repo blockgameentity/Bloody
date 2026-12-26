@@ -14,6 +14,8 @@ struct State {
     masks: BTreeMap<u32, u32>,
     constants: [f32; 4],
     depth: (bool, bool, i32),
+    /// Constant, clamp, slope.
+    bias: Option<[f32; 3]>,
 }
 
 impl State {
@@ -26,6 +28,8 @@ impl State {
             DynRec::DepthTest(on) => self.depth.0 = *on,
             DynRec::DepthWrite(on) => self.depth.1 = *on,
             DynRec::DepthCompare(op) => self.depth.2 = *op,
+            DynRec::DepthBias(bits) => self.bias = Some(bits.map(f32::from_bits)),
+            DynRec::DepthBiasEnable(false) => self.bias = None,
             _ => {}
         }
     }
@@ -47,7 +51,7 @@ impl State {
         };
         let (test, write, op) = self.depth;
         (0..targets).map(one).collect::<String>()
-            + &format!("    constants {:?}, depth test {test} write {write} {:?}\n", self.constants, vk::CompareOp::from_raw(op))
+            + &format!("    constants {:?}, depth test {test} write {write} {:?}{}\n", self.constants, vk::CompareOp::from_raw(op), self.bias.map_or_else(String::new, |b| format!(", bias (constant, clamp, slope) {b:?}")))
     }
 }
 
