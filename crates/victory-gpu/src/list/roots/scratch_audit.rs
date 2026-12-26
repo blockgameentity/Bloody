@@ -7,13 +7,37 @@
 //! `host` = the import table itself no longer answers the shadow there (a window overwritten by a host import:
 //! `vram_shadow.window.*`), `host_stale` = the table answers the shadow and the slot holds something else (a
 //! stamp cache or a copied slot), `no_shadow` = no live shadow over exactly that range.
+//!
+//! The named kernels' audit (`vram_shadow.audit.*`, `shadow-audit|` lines) looks at one frame in `VICTORY_SHADOW_AUDIT_EVERY`
+//! (default `1` = every dispatch, `0` = off). w309 audited 5.17M views on the title's recording threads.
+//! For cheaper diagnostics, `17` samples each phase of a 2 to 16 buffer ring over time.
+//! Scratch kernels' own audit (`vram_shadow.scratch.*`) still sees every dispatch.
 use super::{Root, which, with_list};
 use crate::phys::vram_shadow::scratch::{self, live_device};
 
-/// Also feeds `vram_shadow.audit.*` for every kernel `VICTORY_PLACEMENT_KERNELS` names (each view, not only marked ranges).
+/// Named audits: one frame in this many (`VICTORY_SHADOW_AUDIT_EVERY`).
+const DEFAULT_EVERY: u64 = 1;
+
+fn every_from(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse().ok()).unwrap_or(DEFAULT_EVERY)
+}
+
+fn every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| every_from(std::env::var("VICTORY_SHADOW_AUDIT_EVERY").ok().as_deref()))
+}
+
+/// Whether the named kernels' dispatches recorded in `frame` are audited.
+#[inline]
+fn named_due(frame: u64, every: u64) -> bool {
+    crate::placement::due(frame, every)
+}
+
+/// Also feeds `vram_shadow.audit.*` for every kernel `VICTORY_PLACEMENT_KERNELS` names (each view, not only marked ranges),
+/// on the frames [`named_due`] picks.
 pub(super) fn after_flush(id: usize) {
     let may_scratch = scratch::any_marked() && crate::indirect_audit::any_scratch_bound() && scratch::enabled();
-    let may_named = crate::placement_kernels::has_kernels();
+    let may_named = crate::placement_kernels::has_kernels() && named_due(crate::frame::current(), every());
     if !may_scratch && !may_named {
         return;
     }
@@ -58,5 +82,42 @@ pub(super) fn after_flush(id: usize) {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_rate_is_read_and_junk_is_the_default() {
+        assert_eq!(every_from(None), DEFAULT_EVERY);
+        assert_eq!(every_from(Some("junk")), DEFAULT_EVERY);
+        assert_eq!(every_from(Some(" 1 ")), 1);
+        assert_eq!(every_from(Some("0")), 0);
+    }
+
+    #[test]
+    fn one_is_every_frame_and_zero_is_none() {
+        assert!((0..100).all(|f| named_due(f, 1)));
+        assert!(!(0..100).any(|f| named_due(f, 0)));
+    }
+
+    /// A view the title places in one of `ring` buffers in turn is audited in each of them.
+    #[test]
+    fn sampling_every_seventeenth_frame_sees_every_phase_of_a_ring() {
+        for ring in 2..=16u64 {
+            let mut seen = vec![false; ring as usize];
+            for f in (0..17 * ring).filter(|&f| named_due(f, 17)) {
+                seen[(f % ring) as usize] = true;
+            }
+            assert!(seen.iter().all(|&s| s), "ring of {ring}: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn default_is_full_and_sampling_is_explicit() {
+        assert_eq!(every_from(None), 1);
+        assert_eq!((0..17 * 100).filter(|&f| named_due(f, 17)).count(), 100);
     }
 }
