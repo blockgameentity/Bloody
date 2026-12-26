@@ -57,3 +57,31 @@ submitting thread (an estimate too).
 
 A table longer than its area is cut, though programs read up to slot 253: those reads land in another slice's area. And its digest sees neither
 a renewed stamp nor a raw CPU write. Do not use `=1`.
+
+## `VICTORY_TABLE_MIRROR=issue-all`: draws too, and what may change after the copy (CPU-proved only)
+
+Off by default, runtime, no warm. Every slice already owned 1 KiB of video memory, so draws add none: 64 MiB in all. At most
+`VICTORY_TABLE_MIRROR_DRAWS` (10,000) draw slices a frame. Slices of one submission that name the same table share its copy.
+CPU cost a slice: BENCH_LINE
+
+Read from the code: is anything written after the copy and before the GPU reads it? Part 1 (`=issue`) had real holes. Both modes now:
+
+| what | before | now |
+|---|---|---|
+| submission cut at a value wait (default on) | the last segment copied and patched slices that earlier segments may be reading | each segment copies its own lists' slices |
+| list executed again | overwrote the copy the first execution may read | root words go back to the title's tables, the copy is left alone |
+| stamp renewed between the copy and `vkQueueSubmit` | lost | copied again after the last renewal (`resettled`) |
+| table or constants a GPU command may write | copied if in the heap | in place (`gpu_writes.rs`: one bit a page, never cleared) |
+| texture still being made (`tex_lazy`) | the copy kept the stand-in | in place (`owed`) |
+| fill count forgotten since the publish | copied at the old length | in place (`grown`) |
+| counter-shadow repair of `stamp_trace` | off with any mirror | off only with `=1` |
+
+Not proved: a title write after `ExecuteCommandLists` (D3D12 forbids it; `table_mirror.issue.audit.late_write` samples one table in 64
+and must be 0); a GPU write through another address of the same physical page; a committed texture without an image yet, whose
+record looks like a null view.
+
+Load: `scripts/load w340-issue-all VICTORY_TABLE_MIRROR=issue-all -- --vs target/loop/w331-base`, best beside one with `=issue`. Read
+`table_mirror.issue.{slices,draws,tables,shared,no_count,grown,gpu_written,owed,over_budget,rerun,resettled}` and `issue.revalidate`.
+A high `gpu_written` with few `tables` = the GPU writes into the heap's pages and the switch does little.
+
+The same cut submissions make `stamp_trace::before_submit` look at all slices with the last segment only, in the default mode too: not changed.

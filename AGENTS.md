@@ -1127,7 +1127,8 @@ must feature-detect and keep a working fallback for older GPUs (no ReBAR, no des
   validation layer made it 1-3 us).
 - **G34, first read of a new root table and constants (2026-12-26, not run yet):** system against video memory, every dispatch reading lines
   none read before. G21 and G29 repeated one table, so they timed cached lines. It decides `VICTORY_TABLE_MIRROR=issue` (off, runtime, no warm,
-  CPU-proved only): compute tables and constants up to 512 B copied into video memory at the submission; read `table_mirror.issue.*`. Do not use
+  CPU-proved only): compute tables and constants up to 512 B copied into video memory at the submission; read `table_mirror.issue.*`. `=issue-all` (off, CPU-proved only)
+  does draws too, in the same 64 MiB; `table_mirror.issue.audit.late_write` must be 0. Do not use
   `=1` (long tables are cut). `docs/status/small-dispatch-latency-2026-12-26.md`.
 - **P4B image blocks on the RTX 4090: PASS** (2026-12-04). BAR1 is charged
   per memory object (256 MiB block), not per image: 256 x 4 MiB images in
