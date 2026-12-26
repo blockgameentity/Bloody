@@ -421,77 +421,80 @@ fn apply_partial(
 /// Calls `emit` for each dynamic-state command list `this`'s stream still needs
 /// after a change of state, updating the remembered `sent` block in place.
 /// Avoids constructing or returning an intermediate `SmallVec<[Command; 16]>`.
-pub(crate) fn delta_with(this: This, mut emit: impl FnMut(Command)) {
-    draw_state::with_existing(this, |d| {
-        if d.sent_gen == Some(d.state_gen) && d.sent.is_some() {
-            return;
-        }
-        let Some(formats) = d.formats.as_ref() else {
+pub(crate) fn delta_with(this: This, emit: impl FnMut(Command)) {
+    draw_state::with_existing(this, |d| delta_on(d, emit));
+}
+
+/// [`delta_with`] on a list's entry the caller has locked.
+pub(super) fn delta_on(d: &mut draw_state::Draw, mut emit: impl FnMut(Command)) {
+    if d.sent_gen == Some(d.state_gen) && d.sent.is_some() {
+        return;
+    }
+    let Some(formats) = d.formats.as_ref() else {
+        return;
+    };
+    if d.bind.is_none() {
+        return;
+    }
+    let colors = formats.0.len();
+    let has_depth = formats.1.is_some();
+    let mask = d.dirty_mask;
+    let state_gen = d.state_gen;
+
+    if d.sent.is_some() && mask == 0 {
+        d.sent_gen = Some(state_gen);
+        return;
+    }
+
+    if d.sent.is_none() || mask == draw_state::DIRTY_ALL {
+        let Some(now) = build_block_in(d, colors, has_depth) else {
             return;
         };
-        if d.bind.is_none() {
-            return;
-        }
-        let colors = formats.0.len();
-        let has_depth = formats.1.is_some();
-        let mask = d.dirty_mask;
-        let state_gen = d.state_gen;
-
-        if d.sent.is_some() && mask == 0 {
-            d.sent_gen = Some(state_gen);
-            return;
-        }
-
-        if d.sent.is_none() || mask == draw_state::DIRTY_ALL {
-            let Some(now) = build_block_in(d, colors, has_depth) else {
-                return;
-            };
-            if let Some(prev) = d.sent.as_ref() {
-                let mut any = false;
-                for at in 0..16 {
-                    if prev[at] != now[at] {
-                        emit(Command::Dynamic(now[at].clone()));
-                        any = true;
-                    }
+        if let Some(prev) = d.sent.as_ref() {
+            let mut any = false;
+            for at in 0..16 {
+                if prev[at] != now[at] {
+                    emit(Command::Dynamic(now[at].clone()));
+                    any = true;
                 }
-                if any {
-                    *Arc::make_mut(d.sent.as_mut().unwrap()) = now;
-                }
-            } else {
-                for call in &now {
-                    emit(Command::Dynamic(call.clone()));
-                }
-                d.sent = Some(Arc::new(now));
             }
-            d.dirty_mask = 0;
-            d.sent_gen = Some(state_gen);
-            return;
-        }
-
-        // Partial update: recompute and diff only the slot groups marked dirty.
-        // Move `sent` out so `&*d` is disjoint with `&mut sent` (preserving exact
-        // `Arc` refcount for the in-place fast path when uniquely owned).
-        let mut sent = d.sent.take().unwrap();
-        let shaders = d.bind.as_ref().unwrap().1.as_ref();
-        if let Some(dst) = Arc::get_mut(&mut sent) {
-            let mut sink = SentSink::InPlace(dst);
-            apply_partial(d, shaders, colors, has_depth, mask, &mut sink, emit);
+            if any {
+                *Arc::make_mut(d.sent.as_mut().unwrap()) = now;
+            }
         } else {
-            let mut sink = SentSink::Deferred { prev: &sent, updates: SmallVec::new() };
-            apply_partial(d, shaders, colors, has_depth, mask, &mut sink, emit);
-            if let SentSink::Deferred { updates, .. } = sink
-                && !updates.is_empty()
-            {
-                let dst = Arc::make_mut(&mut sent);
-                for (at, s) in updates {
-                    dst[at] = s;
-                }
+            for call in &now {
+                emit(Command::Dynamic(call.clone()));
             }
+            d.sent = Some(Arc::new(now));
         }
-        d.sent = Some(sent);
         d.dirty_mask = 0;
         d.sent_gen = Some(state_gen);
-    });
+        return;
+    }
+
+    // Partial update: recompute and diff only the slot groups marked dirty.
+    // Move `sent` out so `&*d` is disjoint with `&mut sent` (preserving exact
+    // `Arc` refcount for the in-place fast path when uniquely owned).
+    let mut sent = d.sent.take().unwrap();
+    let shaders = d.bind.as_ref().unwrap().1.as_ref();
+    if let Some(dst) = Arc::get_mut(&mut sent) {
+        let mut sink = SentSink::InPlace(dst);
+        apply_partial(d, shaders, colors, has_depth, mask, &mut sink, emit);
+    } else {
+        let mut sink = SentSink::Deferred { prev: &sent, updates: SmallVec::new() };
+        apply_partial(d, shaders, colors, has_depth, mask, &mut sink, emit);
+        if let SentSink::Deferred { updates, .. } = sink
+            && !updates.is_empty()
+        {
+            let dst = Arc::make_mut(&mut sent);
+            for (at, s) in updates {
+                dst[at] = s;
+            }
+        }
+    }
+    d.sent = Some(sent);
+    d.dirty_mask = 0;
+    d.sent_gen = Some(state_gen);
 }
 
 /// Appends the dynamic-state commands list `this`'s stream still needs directly

@@ -1043,8 +1043,11 @@ fn finish_graphics_bind(
         // still shared is copied whole by the change.
         drop(draw);
         // Kept as the list's state as well: its submission re-emits it
-        // into each pass.
-        crate::pipeline::vulkan::remember_bind(this, shaders, command.clone());
+        // into each pass. With `VICTORY_BIND_ONE_LOCK` it is filed below, with the delta: nothing in between reads it.
+        let one_lock = crate::pipeline::draw_state::BIND_ONE_LOCK.on();
+        if !one_lock {
+            crate::pipeline::vulkan::remember_bind(this, shaders, command.clone());
+        }
         victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_STATE);
         // What the pipeline no longer bakes, for this list's stream.
         let offset = roots::ensure_published(this, false);
@@ -1052,13 +1055,19 @@ fn finish_graphics_bind(
         victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_ROOTS);
         if let Some(mut list) = vulkan(this) {
             let stream = list.stream_mut();
+            let filed = one_lock.then(|| command.clone());
             stream.push(command);
             // The sets its shaders read, right after the bind: a draw with
             // a pipeline and no descriptor set is `-08600`.
             if let Some(sets) = sets {
                 stream.push(sets);
             }
-            crate::pipeline::dynamic::delta_into(this, stream);
+            match filed {
+                Some(command) => crate::pipeline::draw_state::set_bind_and_delta(this, command, shaders, |c| stream.push(c)),
+                None => crate::pipeline::dynamic::delta_into(this, stream),
+            }
+        } else if one_lock {
+            crate::pipeline::vulkan::remember_bind(this, shaders, command);
         }
         victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_DELTA);
         state::pushed_pipeline();

@@ -42,6 +42,12 @@ fn said(command: &Command) -> String {
 
 /// Runs `steps` random hooks over four lists and says what each list recorded and holds.
 fn record(seed: u64, steps: usize, pipelines: &[usize]) -> Vec<String> {
+    record_noting(seed, steps, pipelines, 17, false)
+}
+
+/// [`record`], with the held state said every `every` steps; with `refuse`, a bind in four finds no pipeline
+/// (the caller holds no `TestReady`).
+fn record_noting(seed: u64, steps: usize, pipelines: &[usize], every: usize, refuse: bool) -> Vec<String> {
     let lists: Vec<*mut crate::list::List> =
         (0..4).map(|_| Box::into_raw(crate::list::boxed(0, std::ptr::null(), false))).collect();
     let mut rng = Rng(seed);
@@ -50,7 +56,10 @@ fn record(seed: u64, steps: usize, pipelines: &[usize]) -> Vec<String> {
         let at = rng.next(lists.len() as u64) as usize;
         let this: This = lists[at].cast_const().cast();
         match rng.next(14) {
-            0..=2 => crate::list::set_pipeline(this, pipelines[rng.next(pipelines.len() as u64) as usize] as This),
+            0..=2 => {
+                let _ready = (refuse && rng.next(4) != 0).then(crate::pipeline::vulkan::TestReady::new);
+                crate::list::set_pipeline(this, pipelines[rng.next(pipelines.len() as u64) as usize] as This);
+            }
             3 => state::topology(this, [1, 3, 4, 5, 17][rng.next(5) as usize]),
             4 => {
                 let factor = [rng.next(2) as f32; 4];
@@ -92,16 +101,21 @@ fn record(seed: u64, steps: usize, pipelines: &[usize]) -> Vec<String> {
                 }
             }
         }
-        if step % 17 == 0 {
+        if step % every == 0 {
             let draw = crate::pipeline::draw_state::snapshot(this);
             out.push(format!(
-                "{step} {at} {:?} {:?} {:?} {:?} {:?} {}",
+                "{step} {at} {:?} {:?} {:?} {:?} {:?} {} {:?} {:?} {:#x} {:?} {:?}",
                 draw.topology,
                 draw.stride,
                 draw.formats,
                 draw.blend_factor,
                 draw.sent,
-                draw.opens.len()
+                draw.opens.len(),
+                draw.state_gen,
+                draw.sent_gen,
+                draw.dirty_mask,
+                draw.bind_topology,
+                draw.bind.as_ref().map(|(command, shaders)| (said(command), shaders.as_ptr())),
             ));
         }
     }
@@ -149,6 +163,40 @@ fn random_hook_sequences_record_the_same_with_the_cuts_on_and_off() {
         }
         assert!(old.iter().any(|line| line.contains("VertexInput")), "seed {seed}: no vertex input was recorded");
     }
+}
+
+/// `VICTORY_BIND_ONE_LOCK`: the same commands in the same order, and the same bind, `sent` block and dirty mask
+/// after every step, as filing the bind and working out its delta under a lock each.
+#[test]
+fn one_lock_records_the_commands_of_three() {
+    let _serial = crate::test_serial::lock();
+    let _ = victory_shaders::names::install(None, std::path::Path::new("/nonexistent/shaders.rpf"));
+    let one_lock = &crate::pipeline::draw_state::BIND_ONE_LOCK.force;
+    let mut pipelines: Vec<usize> = Vec::new();
+    for seed in [0xb1u8, 0xb2, 0xb3] {
+        let p = crate::pipeline::tests_graphics_pipeline(&["vertex", "pixel"], seed);
+        for shader in crate::pipeline::shaders_of(p).iter().filter(|s| s.stage == "vertex") {
+            shader.set_inputs(&[(0, 3), (1, 4)]);
+        }
+        pipelines.push(p as usize);
+    }
+    pipelines.push(crate::pipeline::tests_graphics_pipeline(&["mesh", "pixel"], 0xb8) as usize);
+    let (mut refused, mut deltas) = (0, 0);
+    for seed in 1..=6u64 {
+        one_lock.store(2, Relaxed);
+        let three = record_noting(seed * 0x51f1_5eed, 600, &pipelines, 1, true);
+        one_lock.store(1, Relaxed);
+        let one = record_noting(seed * 0x51f1_5eed, 600, &pipelines, 1, true);
+        one_lock.store(0, Relaxed);
+        assert_eq!(three.len(), one.len(), "seed {seed}");
+        for (a, b) in three.iter().zip(&one) {
+            assert_eq!(a, b, "seed {seed}");
+        }
+        refused += three.iter().filter(|l| l.starts_with("nulls") && !l.ends_with(": 0")).count();
+        deltas += three.iter().filter(|l| l.starts_with("list") && l.contains("VertexInput")).count();
+    }
+    assert!(refused > 0, "no bind was refused");
+    assert!(deltas > 0, "no bind sent a delta");
 }
 
 /// With the recorder on, each hook writes the family that names it, and the long ones their parts

@@ -354,19 +354,33 @@ pub(crate) fn edit_and_snapshot(this: crate::object::This, change: impl FnOnce(&
 /// reusing the existing `Arc<Shaders>` when the same pipeline is bound again and
 /// setting `DIRTY_VERTEX | DIRTY_BLEND | DIRTY_DEPTH` only when the shaders change.
 pub(crate) fn set_bind(this: crate::object::This, command: Command, shaders: &Shaders) {
+    with_list(this, |d| bind_on(d, command, shaders));
+}
+
+fn bind_on(d: &mut Draw, command: Command, shaders: &Shaders) {
+    d.state_gen = d.state_gen.wrapping_add(1);
+    let state = Arc::make_mut(&mut d.state);
+    let topo = state.topology_class();
+    state.bind_topology = Some(topo);
+    if let Some((old_cmd, old_shaders)) = state.bind.as_mut()
+        && Arc::ptr_eq(old_shaders, shaders)
+    {
+        *old_cmd = command;
+        return;
+    }
+    state.bind = Some((command, Arc::clone(shaders)));
+    d.dirty_mask |= DIRTY_VERTEX | DIRTY_BLEND | DIRTY_DEPTH;
+}
+
+/// `VICTORY_BIND_ONE_LOCK=1` (off by default): a graphics bind files itself and works out its dynamic-state
+/// delta under one shard lock ([`set_bind_and_delta`]), not one each.
+pub(crate) static BIND_ONE_LOCK: Switch = Switch::opt_in("VICTORY_BIND_ONE_LOCK");
+
+/// [`set_bind`] and then `dynamic::delta_with`, under one shard lock. `emit` runs under it, as it does there.
+pub(crate) fn set_bind_and_delta(this: crate::object::This, command: Command, shaders: &Shaders, emit: impl FnMut(Command)) {
     with_list(this, |d| {
-        d.state_gen = d.state_gen.wrapping_add(1);
-        let state = Arc::make_mut(&mut d.state);
-        let topo = state.topology_class();
-        state.bind_topology = Some(topo);
-        if let Some((old_cmd, old_shaders)) = state.bind.as_mut()
-            && Arc::ptr_eq(old_shaders, shaders)
-        {
-            *old_cmd = command;
-            return;
-        }
-        state.bind = Some((command, Arc::clone(shaders)));
-        d.dirty_mask |= DIRTY_VERTEX | DIRTY_BLEND | DIRTY_DEPTH;
+        bind_on(d, command, shaders);
+        super::dynamic::delta_on(d, emit);
     });
 }
 
