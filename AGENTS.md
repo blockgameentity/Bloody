@@ -555,6 +555,9 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   `bench_kind0_frames` now prints CPU time and a primed-shared-level line (4 threads: 20.3 -> 16.2 ms/frame/thread, 60k
   whole stamps -> 0). The live per-record cost (~1 us per table slot, vs 75 ns in the bench) is not explained by the code:
   profile it with `--profile-threads guest-23,guest-24,heap-scan-0,heap-scan-1`.
+- **Compaction interrupts every core 1-4 million times a second (2026-12-26, measured beside w366).** The kernel tries to move the title's pages, which the driver has pinned: ~14
+  interrupts a try, about a fifth of each recording thread's time. `VICTORY_NO_THP=1` (off, runtime, no warm, never loaded; `--ab-switches` knows it): no huge pages for the process, so its faults no longer ask for compaction.
+  Read `pages/s could not be moved | M TLB interrupts/s` at the end of `perf memory`. `docs/status/tlb-shootdowns-2026-12-26.md`.
 - **`VICTORY_HOST_SLIM=1` (2026-12-26, off, runtime, no warm, CPU-proved only, never loaded): four cuts of our own host memory, no answer changes.** Each has its own variable that wins (`=0`/`=1`):
   `VICTORY_VIEW_NUMBERS` (views table keeps each shape once; read `views.{shapes,index_bytes}`: the map is ~970 MiB at the 4,194,304 shapes a half hour of play reaches, the slim index ~72),
   `VICTORY_SHADER_BORROW` (stream pipelines' containers read from the kept file; `shader_bytes.{owned_bytes,borrowed_bytes}`, counted with it off too), `VICTORY_CRIT_RING_LAZY` (`critpath.ring_bytes`, ~53 MiB

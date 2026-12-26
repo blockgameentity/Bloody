@@ -125,7 +125,7 @@ pub(super) unsafe fn attach(
         );
         return false;
     }
-    if commits && size >= (2 << 20) && !env_on("VICTORY_HUGEPAGES_OFF") {
+    if commits && size >= (2 << 20) && !victory_core::thp::refused() && !env_on("VICTORY_HUGEPAGES_OFF") {
         // SAFETY: advice on the mapping we just installed.
         if !std::env::var_os("VICTORY_HUGEPAGES").is_some_and(|v| v == "0") {
             unsafe { libc::madvise(mapped, size, libc::MADV_HUGEPAGE) };

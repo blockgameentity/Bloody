@@ -154,7 +154,7 @@ fn map_shared_call(addr: usize, len: usize, backing: &Arc<Backing>, offset: usiz
         // The 32-bit arena (descriptor heap, root tables, constants) is shown in pieces; a piece without the advice
         // splits the block it shares with its neighbour.
         let low = addr + len <= 1 << 32 && victory_core::huge::enabled();
-        if (len >= 2 * 1024 * 1024 || low) && hugepages_enabled() {
+        if (len >= 2 * 1024 * 1024 && !victory_core::thp::refused() || low) && hugepages_enabled() {
             libc::madvise(addr as *mut c_void, len, libc::MADV_HUGEPAGE);
         }
         if low && hugepages_enabled() {

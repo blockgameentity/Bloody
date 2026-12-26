@@ -305,6 +305,7 @@ pub fn fields() -> Vec<(String, u64)> {
         stage_fields(name, "all", &HISTS[s], &mut out);
     }
     out.extend(victory_core::huge::fields());
+    out.extend(victory_core::thp::fields());
     IMPORTS.fields("import", &mut out);
     out.push(("import.hits".into(), IMPORT_HITS.load(Relaxed)));
     out.push(("import.prefault_calls".into(), PREFAULT_CALLS.load(Relaxed)));

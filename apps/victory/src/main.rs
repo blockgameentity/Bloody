@@ -300,6 +300,8 @@ fn main() -> Result<()> {
     // SAFETY: nothing has started a thread or loaded Vulkan yet.
     unsafe { victory_vulkan::pipeline_binary::driver_cache::turn_off_for_store() };
 
+    victory_core::thp::init();
+
     // PLAN §16 P10: glibc gives each thread its own arena and the soak measured
 
     // 25 of them holding 1.5 GiB (PLAN §3). `VICTORY_ARENA_MAX` caps that, and

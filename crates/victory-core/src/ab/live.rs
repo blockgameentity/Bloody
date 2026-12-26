@@ -42,6 +42,7 @@ pub enum Live {
     SliceLines,
     GpuTimestamps,
     QueueOverlap,
+    NoThp,
 }
 
 /// Every flippable switch, by its variable.
@@ -78,6 +79,8 @@ pub const SWITCHES: &[(&str, Live)] = &[
     ("VICTORY_GPU_TIMESTAMPS", Live::GpuTimestamps),
     // Fewer banks of the ring that was made, never one.
     ("VICTORY_QUEUE_OVERLAP", Live::QueueOverlap),
+    // Told to the kernel by [`set`] itself; nobody asks for it here.
+    ("VICTORY_NO_THP", Live::NoThp),
 ];
 
 /// The most banks `VICTORY_QUEUE_OVERLAP` makes, and makes without the variable (`victory_gpu::overlap`).
@@ -116,6 +119,7 @@ pub fn note(s: Live) -> Option<&'static str> {
              65,536-slice ring in its block on. A gain is real, `not told apart` is no answer; take long blocks (60 or more)",
         ),
         Live::GpuTimestamps => Some("GPU time by pipeline covers only the blocks that marked every bind: judge the `frame` row alone"),
+        Live::NoThp => Some("the kernel may go on compacting for a while after a flip: take a settle of 8 or more"),
         _ => None,
     }
 }
@@ -214,6 +218,9 @@ pub fn set(s: Live, value: Option<u8>) {
     TOUCHED.fetch_or(1 << s as usize, Relaxed);
     OVERRIDE[s as usize].store(value.map_or(UNSET, |n| n.saturating_add(1)), Relaxed);
     ARMED.store(true, Relaxed);
+    if s == Live::NoThp {
+        crate::thp::flip(value.map(|n| n != 0));
+    }
 }
 
 /// `VICTORY_NAME=value` of an arm as `(switch, number)`; the refusal names what and why.

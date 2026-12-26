@@ -348,6 +348,7 @@ fn hugepages(mapped: *mut c_void, size: usize, commits: bool) {
     {
         static HUGEPAGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if commits
+            && !victory_core::thp::refused()
             && size >= (2 << 20)
             && *HUGEPAGES
                 .get_or_init(|| !std::env::var_os("VICTORY_HUGEPAGES").is_some_and(|v| v == "0"))

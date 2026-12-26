@@ -23,6 +23,10 @@ pub struct MemStat {
     pub reclaim_stalls: u64,
     pub compact_stalls: u64,
     pub migrated_pages: u64,
+    /// Pages the kernel tried to move and could not (pinned ones: each try interrupts every core of the process).
+    pub migrate_failed: u64,
+    /// `TLB` of `/proc/interrupts`, all cores: requests to drop translations.
+    pub tlb_shootdowns: u64,
     pub child_swap_kib: u64,
     pub child_major_faults: u64,
     /// The child's cgroup; `None` where it has no readable `memory.pressure`.
@@ -52,11 +56,18 @@ pub fn parse_vmstat(text: &str) -> MemStat {
             "pswpout" => m.swap_out_pages = v,
             "compact_stall" => m.compact_stalls = v,
             "pgmigrate_success" => m.migrated_pages = v,
+            "pgmigrate_fail" => m.migrate_failed = v,
             k if k.starts_with("allocstall_") => m.reclaim_stalls += v,
             _ => {}
         }
     }
     m
+}
+
+/// The `TLB` row of a `/proc/interrupts` text, summed over the cores (0 without one).
+pub fn parse_tlb_shootdowns(text: &str) -> u64 {
+    let row = text.lines().find_map(|l| l.trim_start().strip_prefix("TLB:"));
+    row.map_or(0, |r| r.split_whitespace().map_while(|w| w.parse::<u64>().ok()).sum())
 }
 
 /// `VmSwap` of a `/proc/<pid>/status` text, KiB (anonymous memory only; shared pages are not in it).
@@ -108,6 +119,7 @@ impl MemStat {
                 child_swap_kib: parse_vm_swap(&text(format!("/proc/{pid}/status"))).unwrap_or(0),
                 child_major_faults: parse_major_faults(&text(format!("/proc/{pid}/stat"))).unwrap_or(0),
                 pressure: read_pressure(pid),
+                tlb_shootdowns: parse_tlb_shootdowns(&text("/proc/interrupts".to_owned())),
                 ..parse_vmstat(&text("/proc/vmstat".to_owned()))
             }
         }
@@ -229,6 +241,8 @@ pub struct Memory {
     pub reclaim_stalls: u64,
     pub compact_stalls: u64,
     pub migrated_mib: f64,
+    pub migrate_failed_per_s: f64,
+    pub tlb_shootdowns_per_s: f64,
     pub pressure: PressureWindow,
 }
 
@@ -250,6 +264,8 @@ pub fn window(window: &[(f64, MemStat)]) -> Option<Memory> {
         reclaim_stalls: grown(|m| m.reclaim_stalls),
         compact_stalls: grown(|m| m.compact_stalls),
         migrated_mib: grown(|m| m.migrated_pages) as f64 * PAGE_MIB,
+        migrate_failed_per_s: grown(|m| m.migrate_failed) as f64 / (last.0 - first.0),
+        tlb_shootdowns_per_s: grown(|m| m.tlb_shootdowns) as f64 / (last.0 - first.0),
         pressure: pressure_window(window),
     })
 }
@@ -262,7 +278,7 @@ impl Memory {
 
     pub fn line(&self) -> String {
         format!(
-            "perf memory   the child: {:.0} MiB in swap at most, {} major faults | whole machine over {:.0} s: swap in {:.0} MiB, out {:.0} MiB | stalls: {} reclaim, {} compaction | {:.0} MiB of pages migrated",
+            "perf memory   the child: {:.0} MiB in swap at most, {} major faults | whole machine over {:.0} s: swap in {:.0} MiB, out {:.0} MiB | stalls: {} reclaim, {} compaction | {:.0} MiB of pages migrated, {:.0} pages/s could not be moved | {:.2} M TLB interrupts/s",
             self.child_swap_peak_mib,
             self.child_major_faults,
             self.seconds,
@@ -271,12 +287,14 @@ impl Memory {
             self.reclaim_stalls,
             self.compact_stalls,
             self.migrated_mib,
+            self.migrate_failed_per_s,
+            self.tlb_shootdowns_per_s / 1e6,
         )
     }
 
     pub fn json(&self) -> String {
         format!(
-            "{{\"seconds\":{:.1},\"child_swap_peak_mib\":{:.1},\"child_major_faults\":{},\"swap_in_mib\":{:.1},\"swap_out_mib\":{:.1},\"reclaim_stalls\":{},\"compact_stalls\":{},\"migrated_mib\":{:.1},\"cgroup_pressure\":{}}}",
+            "{{\"seconds\":{:.1},\"child_swap_peak_mib\":{:.1},\"child_major_faults\":{},\"swap_in_mib\":{:.1},\"swap_out_mib\":{:.1},\"reclaim_stalls\":{},\"compact_stalls\":{},\"migrated_mib\":{:.1},\"migrate_failed_per_s\":{:.0},\"tlb_shootdowns_per_s\":{:.0},\"cgroup_pressure\":{}}}",
             self.seconds,
             self.child_swap_peak_mib,
             self.child_major_faults,
@@ -285,6 +303,8 @@ impl Memory {
             self.reclaim_stalls,
             self.compact_stalls,
             self.migrated_mib,
+            self.migrate_failed_per_s,
+            self.tlb_shootdowns_per_s,
             self.pressure.json(),
         )
     }
@@ -298,6 +318,7 @@ mod tests {
     fn vmstat_sums_the_reclaim_stalls_of_every_zone() {
         let m = parse_vmstat("pswpin 5\npswpout 7\nallocstall_normal 2\nallocstall_movable 3\ncompact_stall 11\npgmigrate_success 13\npgmigrate_fail 99\n");
         assert_eq!((m.swap_in_pages, m.swap_out_pages, m.reclaim_stalls, m.compact_stalls, m.migrated_pages), (5, 7, 5, 11, 13));
+        assert_eq!(m.migrate_failed, 99);
         assert!(m.known && !parse_vmstat("").known);
     }
 
@@ -306,6 +327,15 @@ mod tests {
         assert_eq!(parse_vm_swap("VmRSS:\t 10 kB\nVmSwap:\t  2048 kB\n"), Some(2048));
         // state ppid pgrp session tty tpgid flags minflt cminflt majflt
         assert_eq!(parse_major_faults("12 (a) b) S 1 2 3 4 5 6 100 101 42 0 9 9"), Some(42));
+    }
+
+    #[test]
+    fn tlb_interrupts_are_summed_over_the_cores() {
+        assert_eq!(parse_tlb_shootdowns("            CPU0       CPU1\n RES:  9  9  Rescheduling\n TLB:  12  30   TLB shootdowns\n"), 42);
+        assert_eq!(parse_tlb_shootdowns(""), 0);
+        let at = |tlb, fail| MemStat { known: true, tlb_shootdowns: tlb, migrate_failed: fail, ..MemStat::default() };
+        let m = window(&[(0.0, at(5, 1)), (2.0, at(3_000_005, 201))]).unwrap();
+        assert!(m.line().ends_with("0 MiB of pages migrated, 100 pages/s could not be moved | 1.50 M TLB interrupts/s"), "{}", m.line());
     }
 
     #[test]
