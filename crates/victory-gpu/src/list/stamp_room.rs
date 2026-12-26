@@ -29,6 +29,8 @@ static CUT_GAP: AtomicU64 = AtomicU64::new(0);
 static CUT_OTHER: AtomicU64 = AtomicU64::new(0);
 static CUT_SAME: AtomicU64 = AtomicU64::new(0);
 static CUT_POOL: AtomicU64 = AtomicU64::new(0);
+/// Cuts of a page or more that leave at least half of the view.
+static TAIL_CUT: AtomicU64 = AtomicU64::new(0);
 /// Short clamps whose cut-off tail is readable title memory (a run/import seam, not unbacked pages).
 static TAIL_READABLE: AtomicU64 = AtomicU64::new(0);
 
@@ -66,7 +68,7 @@ fn register_counters() {
 
 fn fields(out: &mut Vec<(String, u64)>) {
     for (name, v) in
-        [("checked", &CHECKED), ("clamped", &CLAMPED), ("clamped_bytes", &CLAMPED_BYTES), ("unbacked", &UNBACKED), ("clamped_short", &SHORT), ("cut_gap", &CUT_GAP), ("cut_other_buffer", &CUT_OTHER), ("cut_same_buffer", &CUT_SAME), ("cut_in_pool", &CUT_POOL), ("clamped_short_tail_readable", &TAIL_READABLE)]
+        [("checked", &CHECKED), ("clamped", &CLAMPED), ("clamped_bytes", &CLAMPED_BYTES), ("unbacked", &UNBACKED), ("clamped_short", &SHORT), ("clamped_tail", &TAIL_CUT), ("cut_gap", &CUT_GAP), ("cut_other_buffer", &CUT_OTHER), ("cut_same_buffer", &CUT_SAME), ("cut_in_pool", &CUT_POOL), ("clamped_short_tail_readable", &TAIL_READABLE)]
     {
         out.push((format!("stamp_room.{name}"), v.load(Ordering::Relaxed)));
     }
@@ -126,8 +128,10 @@ pub(crate) fn stamped_len(host: Option<u64>, dev_addr: u64, byte_size: u32) -> u
         Room::Clamped => {
             CLAMPED.fetch_add(1, Ordering::Relaxed);
             CLAMPED_BYTES.fetch_add(u64::from(byte_size - len), Ordering::Relaxed);
-            if byte_size < (1 << 30) && u64::from(len) * 2 < u64::from(byte_size) {
-                SHORT.fetch_add(1, Ordering::Relaxed);
+            // Under half is left, or a page and more is gone (w345: 6,202 cuts of ~57 KB that nothing named).
+            let short = u64::from(len) * 2 < u64::from(byte_size);
+            if byte_size < (1 << 30) && (short || byte_size - len >= 4096) {
+                (if short { &SHORT } else { &TAIL_CUT }).fetch_add(1, Ordering::Relaxed);
                 let end = crate::resource::room_end(host);
                 let by = match end {
                     Some(crate::resource::RoomEnd::Gap) => &CUT_GAP,

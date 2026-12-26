@@ -327,6 +327,8 @@ mod span_memo;
 mod covered_bench;
 #[path = "resource/span_fail.rs"]
 mod span_fail;
+#[path = "resource/span_trim.rs"]
+mod span_trim;
 #[path = "resource/span_pool.rs"]
 mod span_pool;
 #[path = "resource/own_block.rs"]
@@ -2067,7 +2069,7 @@ const MAX_SPAN_IMPORT: u64 = 512 << 20;
 /// infinite ping-pong loop.
 ///
 /// Returns `Some((merged_base, merged_end))` when the union fits within
-/// `max_span` and is continuously readable (`readable(merged_base) >= merged_end`),
+/// `max_span`, trimmed to its readable part around the range ([`span_trim`]),
 /// or `None` when coalescing cannot safely absorb the overlapping held ranges
 /// (caller must NOT overwrite existing held ranges).
 fn coalesce_span_plan(
@@ -2079,12 +2081,10 @@ fn coalesce_span_plan(
 ) -> Option<(u64, u64)> {
     let mut lo = base;
     let mut hi = target_end;
-    let mut touched_held = false;
     for _ in 0..8 {
         let mut grew = false;
         for r in held_ranges {
             if r.start < hi && r.end > lo {
-                touched_held = true;
                 if r.start < lo {
                     lo = r.start;
                     grew = true;
@@ -2105,16 +2105,8 @@ fn coalesce_span_plan(
     if hi - lo > max_span {
         return None;
     }
-    if touched_held && lo < base {
-        let avail = readable(lo)? & !4095;
-        if avail < hi {
-            return None;
-        }
-    } else if hi > target_end {
-        let avail = readable(lo)? & !4095;
-        if avail < hi {
-            return None;
-        }
+    if lo < base || hi > target_end {
+        return span_trim::readable_part((base, target_end), (lo, hi), readable);
     }
     Some((lo, hi))
 }
