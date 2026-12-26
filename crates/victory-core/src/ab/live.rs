@@ -23,6 +23,7 @@ pub enum Live {
     TaintBindShards,
     RootWordReuse,
     PreciseDeep,
+    Breadcrumbs,
 }
 
 /// Every flippable switch, by its variable.
@@ -41,6 +42,7 @@ pub const SWITCHES: &[(&str, Live)] = &[
     ("VICTORY_TAINT_BIND_SHARDS", Live::TaintBindShards),
     ("VICTORY_ROOT_WORD_REUSE", Live::RootWordReuse),
     ("VICTORY_PRECISE_DEEP", Live::PreciseDeep),
+    ("VICTORY_BREADCRUMBS", Live::Breadcrumbs),
 ];
 
 /// Named refusals with their reason (others: "not in the list").

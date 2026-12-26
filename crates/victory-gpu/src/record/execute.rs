@@ -178,7 +178,11 @@ impl Recorder {
         let base = range.start;
         // `VICTORY_BREADCRUMBS`: each list's marker slot, armed for this value (the slot wait
         // above made the GPU done with them).
-        let writers: smallvec::SmallVec<[Option<victory_vulkan::breadcrumbs::Writer>; 8]> = match self.crumbs.as_ref() {
+        let marks = self.crumbs.clone().filter(|_| {
+            use victory_core::ab::live;
+            live::get(live::Live::Breadcrumbs) != Some(false)
+        });
+        let writers: smallvec::SmallVec<[Option<victory_vulkan::breadcrumbs::Writer>; 8]> = match marks.as_ref() {
             Some(c) => (0..n).map(|i| c.arm(base + i, value)).collect(),
             None => smallvec::SmallVec::new(),
         };
@@ -313,7 +317,7 @@ impl Recorder {
         // next submission waited on it forever, holding the queue.
         self.mark_submitted(range, value);
         let lane = if is_compute { "compute" } else { "graphics" };
-        let table = crumbs::set(self.crumbs.as_ref(), lane, &active_streams, base);
+        let table = crumbs::set(marks.as_ref(), lane, &active_streams, base);
         let stuck = std::sync::Arc::new(snapshot(base_streams, table));
         if is_compute {
             crumbs::note_compute(value, &stuck, &self.timeline);
