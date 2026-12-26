@@ -1,0 +1,110 @@
+use super::*;
+
+const HOST: u64 = 0x11;
+const VRAM: u64 = 0x22;
+/// The culled meshlet list of w355.
+const LIST: u64 = 0x73_2d50_1c20;
+
+fn buf(b: u64) -> handles::Buffer {
+    handles::buffer(b)
+}
+
+fn notes(all: &[(Place, Range)]) -> FxHashMap<Place, Range> {
+    all.iter().copied().collect()
+}
+
+/// The shadow over the first 32 KiB of `LIST`, 0x20 into its buffer.
+fn shadowed((a, n): Range) -> Option<Place> {
+    (a >= LIST && a + n <= LIST + 32_768).then(|| (VRAM, 0x20 + a - LIST))
+}
+
+/// Every kind of indirect command, reading its arguments at `HOST + 0x100` and its count at `HOST + 0x200`.
+fn every_kind() -> Vec<Command> {
+    let (buffer, count_buffer) = (buf(HOST), buf(HOST));
+    let (offset, count_offset, count, max_count) = (0x100, 0x200, 1, 1);
+    vec![
+        Command::DrawIndirect { buffer, offset, count },
+        Command::DrawIndexedIndirect { buffer, offset, count },
+        Command::DrawMeshTasksIndirect { buffer, offset, count },
+        Command::DispatchIndirect { buffer, offset },
+        Command::DrawIndirectCount { buffer, offset, count_buffer, count_offset, max_count },
+        Command::DrawIndexedIndirectCount { buffer, offset, count_buffer, count_offset, max_count },
+        Command::DrawMeshTasksIndirectCount { buffer, offset, count_buffer, count_offset, max_count },
+    ]
+}
+
+#[test]
+fn the_bad_records_of_the_logs_are_the_edge_poison() {
+    let b = super::super::coherence::poison_bytes(32);
+    let word = |i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+    assert_eq!([word(0), word(1), word(2)], [0xf2ed_e8e3, 0xe6e1_fcf7, 0xfaf5_f0eb]);
+}
+
+#[test]
+fn every_indirect_command_reads_its_arguments_and_its_count_from_the_shadow() {
+    let mut streams = vec![Stream::default(), Stream::from_commands(every_kind())];
+    let n = notes(&[((HOST, 0x100), (LIST, 12)), ((HOST, 0x200), (LIST + 0x400, 4))]);
+    let named = find(&streams, &n);
+    assert_eq!(named.0.len(), 7 + 3);
+    assert_eq!(named.repair_with(&mut streams, shadowed), 10);
+    for c in streams[1].commands() {
+        assert_eq!(place(c, false), Some((VRAM, 0x20)), "{}", c.name());
+        assert!(place(c, true).is_none_or(|p| p == (VRAM, 0x420)), "{}", c.name());
+    }
+    assert_eq!(named.repair_with(&mut streams, shadowed), 0, "nothing left to do");
+}
+
+#[test]
+fn what_no_shadow_serves_or_nobody_noted_stays() {
+    let mut streams = vec![Stream::from_commands(vec![
+        Command::DispatchIndirect { buffer: buf(HOST), offset: 0x100 },
+        Command::DispatchIndirect { buffer: buf(HOST), offset: 0x140 },
+        Command::Dispatch { x: 1, y: 1, z: 1 },
+        Command::DispatchIndirect { buffer: buf(HOST + 1), offset: 0x100 },
+    ])];
+    // The first lies in no shadow, the second was not noted, the last is another buffer.
+    let n = notes(&[((HOST, 0x100), (LIST + 32_768 - 8, 12))]);
+    let named = find(&streams, &n);
+    assert_eq!(named.0.len(), 1);
+    assert_eq!(named.repair_with(&mut streams, shadowed), 0);
+    assert_eq!(place(&streams[0].commands()[0], false), Some((HOST, 0x100)));
+}
+
+#[test]
+fn a_repair_keeps_the_order_of_the_commands_and_the_widened_barriers() {
+    let mut s = Stream::from_commands(vec![
+        Command::Dispatch { x: 7, y: 1, z: 1 },
+        Command::DispatchIndirect { buffer: buf(HOST), offset: 0x100 },
+        Command::Dispatch { x: 8, y: 1, z: 1 },
+    ]);
+    s.set_widened_indirect_ordinals(vec![3, 5]);
+    let mut streams = vec![s];
+    let named = find(&streams, &notes(&[((HOST, 0x100), (LIST, 12))]));
+    assert_eq!(named.repair_with(&mut streams, shadowed), 1);
+    assert_eq!(streams[0].widened_indirect_ordinals(), [3, 5]);
+    let c = streams[0].commands();
+    assert!(matches!((&c[0], &c[2]), (Command::Dispatch { x: 7, .. }, Command::Dispatch { x: 8, .. })));
+}
+
+#[test]
+fn a_submission_is_held_only_for_the_range_its_arguments_lie_in() {
+    let streams = [Stream::from_commands(every_kind())];
+    let named = find(&streams, &notes(&[((HOST, 0x100), (LIST + 0x40, 12))]));
+    assert!(named.touches(LIST, LIST + 32_768) && named.touches(LIST + 0x4b, LIST + 0x100));
+    assert!(!named.touches(LIST, LIST + 0x40) && !named.touches(LIST + 0x4c, LIST + 0x100));
+    assert!(!Named::default().touches(0, u64::MAX));
+}
+
+/// The way through the statics: a run of dispatches in a watched range, one record of it outside.
+#[test]
+fn a_run_is_noted_record_by_record_while_its_range_may_move() {
+    let _serial = crate::test_serial::lock();
+    let at = 0x5e_0000_1c20;
+    assert!(counters::enabled() && enabled(), "both are on by default");
+    counters::sighted(at, 0x40, 1_000);
+    note((0xabc0, 0x1000), at, 12, 0x20, 3);
+    let streams = [Stream::from_commands((0..3).map(|i| Command::DispatchIndirect { buffer: buf(0xabc0), offset: 0x1000 + i * 0x20 }).collect())];
+    let ranges: Vec<Range> = named(&streams).0.iter().map(|u| u.range).collect();
+    assert_eq!(ranges, [(at, 12), (at + 0x20, 12)], "the third lies past the range");
+    assert!(inside(at, 0x40) && !inside(at + 0x40, 0x40));
+}

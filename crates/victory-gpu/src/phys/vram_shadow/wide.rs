@@ -106,9 +106,14 @@ pub(super) fn note_read_back(start: u64, len: u64, frame: u64) -> bool {
 
 /// Whether the wide range must stay where it is: the CPU reads bytes of it, or its move cannot be sealed.
 pub(super) fn refused(start: u64, len: u64) -> bool {
-    let no = READ_BACK.lock().holds(start, start + len) || BROKE.lock().iter().any(|&(s, n)| s == start && n >= BREAKS);
+    let no = READ_BACK.lock().holds(start, start + len) || gave_up(start);
     REFUSED.fetch_add(u64::from(no), Relaxed);
     no
+}
+
+/// Whether the seal of the range broke too often to be tried again.
+pub(super) fn gave_up(start: u64) -> bool {
+    BROKE.lock().iter().any(|&(s, n)| s == start && n >= BREAKS)
 }
 
 /// The seal of a move broke.

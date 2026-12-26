@@ -89,6 +89,7 @@ mod recent;
 mod refresh;
 pub(crate) mod audit;
 mod admit;
+pub(crate) mod args;
 pub(crate) mod scratch;
 mod screen;
 pub(crate) mod seal;
@@ -288,6 +289,7 @@ fn counts(out: &mut Vec<(String, u64)>) {
     steady::counts(out);
     quiet::counts(out);
     seal::counts(out);
+    args::counts(out);
     wide::counts(out);
     recent::counts(out);
     out.push(("vram_shadow.trap_redundant_releases".into(), hold::C_REDUNDANT.load(Relaxed)));

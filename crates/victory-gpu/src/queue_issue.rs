@@ -89,7 +89,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     let Ticket { queue, lane, waits, payload, epoch } = t;
     let Pending { streams, queue_kind, lists, slices, tables, enter_us, between_us, planned_us, writes, skin, tile_writes, stamp_ticket, ahead } = payload;
     let _issue = crate::critspan::ISSUE.span();
-    let (streams, recorded) = match ahead {
+    let (streams, mut recorded) = match ahead {
         Some(ahead) => ahead.take(),
         None => (streams, None),
     };
@@ -146,7 +146,11 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     }
     // Per-lane submit lock acquired AFTER slot_wait so GPU waits never stall
     // shown_async / dump_async / framecap or other SUBMITTING waiters.
-    let issuing = crate::list::roots::stamp_trace::before_submit(tables.as_deref().unwrap_or(&slices));
+    let args = crate::phys::vram_shadow::args::named(&streams);
+    let issuing = crate::list::roots::stamp_trace::before_submit(tables.as_deref().unwrap_or(&slices), |start, end| args.touches(start, end));
+    if args.repair(&mut streams) {
+        recorded = None;
+    }
     let locking = crate::counters::time(crate::counters::Stage::SubmitLock);
     let _submitting = if is_compute { crate::record::lock_compute_submitting() } else { crate::record::lock_submitting() };
     locking.done();

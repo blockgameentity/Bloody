@@ -244,7 +244,7 @@ pub(super) fn create(start: u64, len: u64, by: By) -> Result<(), Why> {
     // Until this is dropped no list that names the range is issued (`seal.rs`).
     let mut seal = None;
     let watched = plan.is_small() || super::counters::watches_medium(len);
-    let sealed = watched && super::counters::enabled() && super::wide::sealed(by == By::Wide);
+    let sealed = watched && super::counters::enabled() && super::wide::sealed(by == By::Wide || super::args::inside(start, len) && !super::wide::gave_up(start));
     let idle = gpu_wait::idle_ungated(&mut gate, || {
         if !sealed {
             return true;

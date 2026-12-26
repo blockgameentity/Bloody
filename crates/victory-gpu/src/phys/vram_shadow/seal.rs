@@ -7,8 +7,8 @@
 //! For a counter that is cleared every frame that is one wrong frame. A table that lives from frame to frame (`CS_Primary_UpdateVirtualTable`)
 //! keeps the hole.
 //!
-//! **The seal.** For the wide ranges (`wide.rs`; `VICTORY_SHADOW_SEAL=all`: every watched one, `=0`: none) the creation, once the backlog is issued,
-//! closes the range: a submission with a noted table slot in it waits in [`enter`], before the submit lock. Submissions already past that point
+//! **The seal.** For the wide ranges and those that hold indirect arguments (`wide.rs`, `args.rs`; `VICTORY_SHADOW_SEAL=all`: every watched one, `=0`: none) the creation, once the backlog is issued,
+//! closes the range: a submission with a noted table slot or argument record in it waits in [`enter`], before the submit lock. Submissions already past that point
 //! are waited for ([`drained`]), then the GPU, then the range is copied and published, and the seal opens: the
 //! submission repairs its slots against the live shadow.
 //!

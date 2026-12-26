@@ -207,6 +207,13 @@ pub(super) fn execute_indirect(
         }
         None => None,
     };
+    // A command of a run of dispatches is one record; every other kind names its first record only.
+    let records = if matches!(kind, 2 | 105) { max } else { 1 };
+    let bytes = if records == 1 { needed } else { min_bytes };
+    crate::phys::vram_shadow::args::note((args.0, args.1), address, bytes, u64::from(stride), records);
+    if let (Some(at), Some(span)) = (counter, count_span) {
+        crate::phys::vram_shadow::args::note((span.0, span.1), at, 4, 0, 1);
+    }
     super::ei_phase::mark(super::ei_phase::Phase::Spans);
     victory_core::critpath::record_part(victory_core::critpath::event::FAM_INDIRECT_SPANS);
     match kind {

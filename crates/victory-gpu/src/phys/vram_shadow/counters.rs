@@ -18,8 +18,8 @@
 //! **What the trace loses** ([`lost`]) makes the lists recorded so far as good as not looked at: the ranges concerned wait
 //! [`LOOK_MS`] again. From [`begin`] until [`AFTER_MS`] after a move the trace drops nothing.
 //!
-//! **Not covered**, as for tiles and large shadows: a root pointer (`vram_shadow.trace.raw_root`), a bindless heap record or
-//! indirect arguments recorded before the move and issued after it name the old copy once.
+//! **Not covered**, as for tiles and large shadows: a root pointer (`vram_shadow.trace.raw_root`), a bindless heap record
+//! recorded before the move and issued after it name the old copy once. Indirect arguments are repaired by `args.rs`.
 //!
 //! Counters `vram_shadow.shared.{sighted,watched,evicted,early,lost,put_off,armed}` (`early` = a move put off, once a tick, because its lists had
 //! not been looked at; `put_off` = those of them that only a loss put off; `lost` = losses told).
