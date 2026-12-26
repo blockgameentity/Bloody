@@ -261,7 +261,7 @@ fn build(slot: Made, shaders: Vec<Arc<Shader>>, lane: Option<super::async_make::
 /// Added to the queue priority of normal (non-critical) compute shaders so
 /// critical world-rendering passes always sort ahead of them while still
 /// running shortest-job-first within each tier.
-const NORMAL_TIER: usize = 1 << 24;
+pub(super) const NORMAL_TIER: usize = 1 << 24;
 
 /// Added to the queue priority of ray-tracing compute shaders so tiled
 /// lighting, culling and material-mask shaders compile ahead of them.

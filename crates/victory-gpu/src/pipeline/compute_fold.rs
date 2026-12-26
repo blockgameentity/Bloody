@@ -84,6 +84,12 @@ fn sibling_lane(spirv_bytes: usize) -> super::async_make::Lane {
     }
 }
 
+/// Queue priority of a deferred sibling: the normal tier, shortest first. Its base runs meanwhile, so it never goes
+/// ahead of a core pass whose dispatches are dropped until it is made (`compute::rt_adjusted`).
+fn sibling_priority(spirv_bytes: usize) -> usize {
+    super::compute::NORMAL_TIER.saturating_add(spirv_bytes)
+}
+
 /// Makes and registers `base`'s sibling when `VICTORY_WG_FOLD` asks and `spirv` folds.
 /// Under `VICTORY_WG_FOLD_LAZY=1`, defers compilation until the first direct dispatch with `x >= k` ([`Siblings`]).
 pub(super) fn attach(
@@ -129,7 +135,7 @@ pub(super) fn attach(
         let lane = sibling_lane(spirv_bytes);
         super::async_make::submit_prioritized(
             lane,
-            spirv_bytes,
+            sibling_priority(spirv_bytes),
             Box::new(move || {
                 let Some(queue) = crate::record::shared() else {
                     return;
@@ -139,6 +145,8 @@ pub(super) fn attach(
                     .then(|| super::giant_permit::acquire_for(spirv_bytes));
                 if let Some(sibling) = build_sibling(device, layout, cache, &hash, &folded, indirect) {
                     victory_vulkan::wg_fold::finish_pending(base_handle, generation, sibling);
+                    // The base was saved when it was made; this compile came after that.
+                    super::vk_cache::save_compute_soon();
                 }
             }),
         );

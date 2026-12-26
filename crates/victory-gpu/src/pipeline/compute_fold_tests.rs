@@ -19,3 +19,21 @@ fn the_offline_warm_builds_siblings_eagerly() {
     assert!(body.contains("Siblings::Eager") && !body.contains("Siblings::AsSet"), "{body}");
     assert_eq!(src.matches("Siblings::Eager").count(), 1, "a run's binds follow the switch");
 }
+
+#[test]
+fn a_deferred_sibling_queues_in_the_normal_tier_behind_every_core_pass() {
+    use crate::pipeline::compute::{GIANT_SPIRV, NORMAL_TIER};
+    assert_eq!(sibling_priority(4096), NORMAL_TIER + 4096);
+    // A core pass queues with its bare size.
+    assert!(sibling_priority(1) > GIANT_SPIRV);
+    assert!(sibling_priority(1024) < sibling_priority(2048), "shortest first");
+}
+
+/// The base's own save may be over by the time a deferred sibling is compiled.
+#[test]
+fn a_deferred_sibling_is_saved_to_the_pipeline_cache() {
+    let src = include_str!("compute_fold.rs");
+    let job = src.split_once("submit_prioritized(").unwrap().1;
+    let made = job.find("build_sibling(").unwrap();
+    assert!(job[made..].contains("save_compute_soon()"));
+}
