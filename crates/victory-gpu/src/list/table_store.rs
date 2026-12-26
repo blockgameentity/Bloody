@@ -19,6 +19,8 @@ mod maps;
 use maps::{MAP_MOST, SHARDS, shard};
 #[path = "table_store_tags.rs"]
 mod tags;
+#[path = "table_store_recent.rs"]
+pub(super) mod recent;
 
 /// `VICTORY_TABLE_STORE_AHEAD=1` (runtime, off by default; turns the tag probe on too): a look-up that misses asks
 /// for the way the put after its stamp will take, and that put finds the oldest way in way 0's line ([`Slot::ages`]).
@@ -89,6 +91,7 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("table_store.map_cleared".to_owned(), MAP_CLEARED.get()));
     out.push(("table_store.map_hit".to_owned(), MAP_HITS.get()));
     out.push(("table_store.in_maps".to_owned(), maps::SHARDS.iter().map(|m| u64::from(m.len.load(Relaxed))).sum()));
+    recent::fields(out);
     if ghost().is_some() {
         out.push(("table_store.ghost_set".to_owned(), GHOST_SET.get()));
         out.push(("table_store.ghost_hit".to_owned(), GHOST_HIT.get()));
@@ -330,7 +333,40 @@ fn pull_victim(arr: &[Slot], table: u64, frame: u64) {
 #[derive(Clone, Copy)]
 pub(super) enum Home {
     Slot(usize, u32),
+    /// In the array of filled tables ([`recent`]).
+    Recent(usize, u32),
     Map,
+}
+
+/// What a look-up found.
+pub(super) enum Found {
+    Entry(Entry, u64, Home),
+    /// The table's entry is of an earlier fill, so of no use: a content miss.
+    Refilled,
+    Absent,
+}
+
+/// Whether tables the fill hook tells of live in [`recent`]. Not with the two switches that compare a refilled table
+/// with its old entry, which is gone there.
+#[inline]
+pub(super) fn recent_on() -> bool {
+    recent::enabled() && !super::table_slots::enabled() && !super::table_shared::refill_enabled()
+}
+
+/// The entry of `table`, whose fill record says `fill` (`None` = the hook knows nothing of it) in frame `frame`.
+#[inline]
+pub(super) fn find(table: u64, fill: Option<u64>, frame: u64) -> Found {
+    if let Some(fill) = fill
+        && recent_on()
+    {
+        let miss = match recent::array().get(table, fill, frame) {
+            recent::Got::Entry(e, fill_gen, i, s1) => return Found::Entry(e, fill_gen, Home::Recent(i, s1)),
+            recent::Got::Refilled => Found::Refilled,
+            recent::Got::Absent => Found::Absent,
+        };
+        return get_in_maps(table).map_or(miss, |(e, fg, home)| Found::Entry(e, fg, home));
+    }
+    get_with_fill_big(table).map_or(Found::Absent, |(e, fg, home)| Found::Entry(e, fg, home))
 }
 
 /// The entry of `table` in the slots of `arr`; `tagged` looks only at ways whose tag matches.
@@ -369,11 +405,18 @@ fn get_slot(arr: &[Slot], table: u64, tagged: bool) -> Option<(Entry, u64, Home)
     None
 }
 
-/// The entry and `fill_gen` of `table`, if stored and read whole.
+/// The entry and `fill_gen` of `table`, wherever a look-up now would find it (tests).
+#[cfg(test)]
 pub(super) fn get_with_fill(table: u64) -> Option<(Entry, u64, Home)> {
-    if let found @ Some(_) = get_slot(slots(), table, tagged()) {
-        return found;
+    match find(table, super::table_fill::fill_gen_at(table), crate::frame::current()) {
+        Found::Entry(e, fg, home) => Some((e, fg, home)),
+        _ => None,
     }
+}
+
+/// The entry of `table` in the map shards.
+#[inline]
+fn get_in_maps(table: u64) -> Option<(Entry, u64, Home)> {
     if let Some(shard) = maps::maybe(table) {
         let found = shard.map.lock().as_ref().and_then(|m| m.get(&table)).map(|(e, fg)| {
             let mut tex = super::table_shared::take_tex_buf(e.tex.len());
@@ -395,6 +438,17 @@ pub(super) fn get_with_fill(table: u64) -> Option<(Entry, u64, Home)> {
             MAP_HITS.add(1);
             return found;
         }
+    }
+    None
+}
+
+/// The entry and `fill_gen` of `table` in the big array or the maps, if read whole.
+fn get_with_fill_big(table: u64) -> Option<(Entry, u64, Home)> {
+    if let found @ Some(_) = get_slot(slots(), table, tagged()) {
+        return found;
+    }
+    if let found @ Some(_) = get_in_maps(table) {
+        return found;
     }
     if let Some(g) = ghost()
         && g.take(table)
@@ -418,6 +472,7 @@ pub(super) fn get(table: u64) -> Option<(Entry, Home)> {
 pub(super) fn refresh(table: u64, home: Home, e: &Entry) {
     match home {
         Home::Slot(i, s1) => refresh_slot(slots(), i, s1, e, ahead()),
+        Home::Recent(i, s1) => recent::array().refresh(i, s1, e),
         Home::Map => {
             if let Some(shard) = maps::maybe(table)
                 && let Some((m, _)) = shard.map.lock().as_mut().and_then(|m| m.get_mut(&table))
@@ -445,6 +500,7 @@ fn refresh_slot(arr: &[Slot], i: usize, s1: u32, e: &Entry, aged: bool) {
 pub(super) fn remove(table: u64, home: Home) {
     match home {
         Home::Slot(i, s1) => remove_slot(slots(), i, s1, tagged()),
+        Home::Recent(i, s1) => recent::array().remove(i, s1),
         Home::Map => maps::remove(table),
     }
 }
@@ -462,6 +518,9 @@ fn remove_slot(arr: &[Slot], i: usize, s1: u32, tagged: bool) {
 
 /// Stores `e` and `fill_gen` for `table` into the 4-way set (or map shard).
 pub(super) fn put_with_fill(table: u64, e: Entry, fill_gen: u64) {
+    if fill_gen != 0 && recent_on() && recent::array().put(table, &e, fill_gen) {
+        return;
+    }
     if e.tex.len() > INLINE_TEX {
         // Clear any inline slot for this table before spilling into the map.
         forget_slots(slots(), table, tagged());
@@ -582,6 +641,7 @@ pub(super) fn clear() {
         }
     }
     maps::clear();
+    recent::array().clear();
     super::table_shared_blood::on_clear();
 }
 

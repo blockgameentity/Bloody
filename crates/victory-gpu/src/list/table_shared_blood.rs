@@ -378,6 +378,7 @@ mod tests {
     impl Drop for Guard {
         fn drop(&mut self) {
             set_test_enabled(None);
+            super::super::table_store::recent::TEST_ON.with(|t| t.set(None));
             super::super::table_shared::test_on(false);
         }
     }
@@ -389,6 +390,8 @@ mod tests {
         super::super::table_shared::test_on(true);
         super::super::table_store::clear();
         set_test_enabled(Some(true));
+        // (This level is asked only without the array of filled tables.)
+        super::super::table_store::recent::TEST_ON.with(|t| t.set(Some(false)));
 
         struct LowMap(u64, usize);
         impl Drop for LowMap {
@@ -500,6 +503,8 @@ mod tests {
         super::super::table_shared::test_on(true);
         super::super::table_store::clear();
         set_test_enabled(Some(true));
+        // (This level is asked only without the array of filled tables.)
+        super::super::table_store::recent::TEST_ON.with(|t| t.set(Some(false)));
         const TABLES: u64 = 5_000;
         let base = 0x7a_a000_0000u64;
         let len = ((TABLES + 1) * 128) as usize;
@@ -624,6 +629,8 @@ mod tests {
         super::super::table_shared::test_on(true);
         super::super::table_store::clear();
         set_test_enabled(Some(true));
+        // (This level is asked only without the array of filled tables.)
+        super::super::table_store::recent::TEST_ON.with(|t| t.set(Some(false)));
 
         struct LowMap(u64, usize);
         impl Drop for LowMap {

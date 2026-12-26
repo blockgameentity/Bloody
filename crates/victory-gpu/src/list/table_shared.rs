@@ -480,7 +480,7 @@ thread_local! {
 /// Whether a table the title filled again is compared with what was stamped, whole (`VICTORY_TABLE_REFILL_SAME=1`).
 /// Off since w116: 63 `refill_same` against 921k `refill_diff` in 70 s. `table_slots` compares slot by slot instead.
 #[inline]
-fn refill_enabled() -> bool {
+pub(super) fn refill_enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_REFILL.with(Cell::get) {
         return on;
@@ -601,7 +601,11 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
     }
     let fg = super::table_fill::fill_gen_at(table);
     let hooked = fg.is_some();
-    if wide::try_hit(table, frame) || fg.is_some_and(|fg| super::table_shared_blood::try_hit_with_fill(table, fg, frame)) {
+    // The filled tables' own array answers in as few lines as the Blood level (w335: 1,482 hits of 15.8M probes there).
+    let blood = !super::table_store::recent_on() || super::table_shared_blood::admit_first();
+    if wide::try_hit(table, frame)
+        || (blood && fg.is_some_and(|fg| super::table_shared_blood::try_hit_with_fill(table, fg, frame)))
+    {
         HITS.add(1);
         if hooked {
             FILL_HITS.add(1);
@@ -610,7 +614,9 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
     }
     let mut max_opt: Option<u64> = None;
     let mut prev = PrevState::None;
-    if let Some((mut e, fill_gen, home)) = super::table_store::get_with_fill(table) {
+    let found = super::table_store::find(table, fg, frame);
+    let refilled = matches!(found, super::table_store::Found::Refilled);
+    if let super::table_store::Found::Entry(mut e, fill_gen, home) = found {
         let (frame_before, gen_before) = (e.frame, e.meaning_gen);
         let fast = fill_gen != 0;
         let res = if fast {
@@ -633,7 +639,9 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
                     super::table_store::refresh(table, home, &e);
                 }
                 if fast && e.tex.len() <= super::table_shared_blood::MOST_TEXTURES {
-                    super::table_shared_blood::put(table, fill_gen, e.meaning_gen, e.frame, e.len, &e.tex);
+                    if blood {
+                        super::table_shared_blood::put(table, fill_gen, e.meaning_gen, e.frame, e.len, &e.tex);
+                    }
                 } else {
                     wide::put(table, &e, fill_gen);
                 }
@@ -665,6 +673,8 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
                 super::table_store::remove(table, home);
             }
         }
+    } else if refilled {
+        MISS_CONTENT.add(1);
     } else {
         MISS_NEW.add(1);
     }

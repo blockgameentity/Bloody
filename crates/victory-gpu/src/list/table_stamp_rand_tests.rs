@@ -78,6 +78,8 @@ impl Drop for ModeGuard {
         heap_roots::test_range(0, 0);
         heap_transient::reset();
         table_fill::clear();
+        table_store::recent::TEST_ON.with(|t| t.set(None));
+        table_store::recent::TEST_SETS.with(|t| t.set(0));
         table_store::test_mode(None, 0);
         stamp_memo::clear();
     }
@@ -304,6 +306,7 @@ fn store_ahead_matches_reference_bytes_under_eviction() {
     let heap = (page.base, page.base + (TABLES * TABLE_STRIDE * 32) as u64);
     for seed in [0x082e_fa98_ec4e_6c89, 0x4528_21e6_38d0_1377, 0xbe54_66cf_34e9_0c6c] {
         let expected = run_stream(&page, false, heap, seed, 240);
+        table_store::recent::TEST_ON.with(|t| t.set(Some(false)));
         for ahead in [false, true] {
             table_store::test_mode(Some(ahead), 1);
             let before = table_store::test_evicted();
@@ -315,4 +318,32 @@ fn store_ahead_matches_reference_bytes_under_eviction() {
             }
         }
     }
+}
+
+/// `VICTORY_TABLE_RECENT`: the same random run (refills, descriptor writes, moved imports, retired textures, frames, repeated
+/// binds) leaves the bytes the reference path writes with the array of filled tables off and on, on one set (eight
+/// tables over four ways: evictions) and on all.
+#[test]
+fn recent_tables_hold_the_reference_bytes_on_and_off() {
+    let _serial = crate::test_serial::lock();
+    let _guard = ModeGuard;
+    let page = LowPage::new(0x7b_4000_0000, TABLES * TABLE_STRIDE * 32 + 4096);
+    let heap = (page.base, page.base + (TABLES * TABLE_STRIDE * 32) as u64);
+    let mut evicted = 0;
+    for seed in 1..=24u64 {
+        let seed = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let expected = run_stream(&page, false, heap, seed, 400);
+        for (on, sets) in [(false, 0), (true, 1), (true, 0)] {
+            table_store::recent::TEST_ON.with(|t| t.set(Some(on)));
+            table_store::recent::TEST_SETS.with(|t| t.set(sets));
+            let before = table_store::recent::test_evicted();
+            let actual = run_stream(&page, true, heap, seed, 400);
+            evicted += table_store::recent::test_evicted() - before;
+            assert_eq!(actual.len(), expected.len());
+            for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(a, e, "seed {seed:#x} recent {on} sets {sets}: step {i}");
+            }
+        }
+    }
+    assert!(evicted > 100, "{evicted} evictions");
 }

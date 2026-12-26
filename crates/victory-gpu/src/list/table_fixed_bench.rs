@@ -231,3 +231,37 @@ fn bench_owed_tables() {
     retire_imports(cb, cb + (64 << 20));
     retire_imports(tex, tex + (TEXTURES << 16));
 }
+
+/// The same refilled tables through the whole of `table_shared::ensure`, stamps included, with their entries in the big array and
+/// in the array of filled tables (`VICTORY_TABLE_RECENT`), taking turns in one process.
+#[test]
+#[ignore = "timing: ns per refilled root table, VICTORY_TABLE_RECENT off against on"]
+fn bench_table_ensure_recent() {
+    use super::super::table_store::recent::TEST_ON;
+    let _serial = crate::test_serial::lock();
+    let (cb, tex) = (0x6600_0000_0000u64, 0x72_0000_0000u64);
+    let (heap, _) = world(cb, tex);
+    let page = Slots::low(super::bench::PAGE + 16, 0x7a_0000_0000);
+    for (mib, name) in [(0usize, "warm"), (4, "cold 4 MiB")] {
+        COLD_MIB.with(|c| c.set(mib));
+        for len in [1usize, 12] {
+            let mut ns: [Vec<f64>; 2] = Default::default();
+            for round in 0..9 {
+                for turn in 0..2 {
+                    let side = (round + turn) % 2;
+                    TEST_ON.with(|t| t.set(Some(side == 1)));
+                    ns[side].push(run(&heap, &page, cb, len, false));
+                }
+            }
+            let [off, on] = ns.map(|mut v| {
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            });
+            println!("{name}: {len:>2} slots a table: off {off:>6.0} -> on {on:>6.0} ns/table (median of 9)");
+        }
+    }
+    TEST_ON.with(|t| t.set(None));
+    COLD_MIB.with(|c| c.set(0));
+    retire_imports(cb, cb + (64 << 20));
+    retire_imports(tex, tex + (TEXTURES << 16));
+}
