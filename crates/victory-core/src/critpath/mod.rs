@@ -89,6 +89,10 @@ pub(crate) fn origin() -> &'static (Instant, u64) {
 /// ns on the recorder's clock, never 0.
 #[inline]
 pub fn now_ns() -> u64 {
+    #[cfg(test)]
+    if let Some(t) = tests::fake_clock() {
+        return t;
+    }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         let base = ORIGIN_NS.load(Relaxed);

@@ -7,9 +7,11 @@
 //! the walk exactly as the uncut hook was: they only divide its time.
 //!
 //! Cost while the recorder is on: two clock reads a hook and one a cut. Events are one per family per burst,
-//! not per call.
+//! not per call. `VICTORY_CRIT_PARTS=0` leaves the cuts out (default on): the hooks keep their totals and calls, the
+//! parts have no rows, and a cut costs two relaxed loads. Use it for a run whose frame rate is the claim.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use super::event::{self, FAM_RECORD_OTHER};
 use super::{LOCAL, burst_add_local, flush_bursts, now_ns, on};
@@ -66,11 +68,30 @@ fn open(family: u16) -> RecGuard {
     RecGuard { family, begin, nested0, holds }
 }
 
-/// Gives the time since the open hook's begin, or its last cut, to `part` (nothing while the recorder is off or
-/// outside a hook).
+/// `VICTORY_CRIT_PARTS`: 0 = not read yet, 1 = off, 2 = on.
+pub(super) static PARTS_ON: AtomicU8 = AtomicU8::new(0);
+
+#[inline]
+fn parts_on() -> bool {
+    match PARTS_ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_parts(),
+    }
+}
+
+#[cold]
+fn init_parts() -> bool {
+    let on = std::env::var("VICTORY_CRIT_PARTS").map_or(true, |v| !matches!(v.trim(), "0" | "off"));
+    PARTS_ON.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+/// Gives the time since the open hook's begin, or its last cut, to `part` (nothing while the recorder is off,
+/// outside a hook, or with `VICTORY_CRIT_PARTS=0`).
 #[inline]
 pub fn record_part(part: u16) {
-    if on() {
+    if on() && parts_on() {
         cut(part);
     }
 }

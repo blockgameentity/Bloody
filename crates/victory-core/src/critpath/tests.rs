@@ -150,6 +150,73 @@ fn the_parts_of_a_hook_and_what_is_left_of_it_add_up_to_its_time() {
     assert_eq!(hook.busy + books.busy + roots.busy + stage.busy, hook.last - hook.first, "nothing is counted twice or lost");
 }
 
+thread_local! {
+    /// `(time, reads so far)` of this thread's clock while a test drives it by hand.
+    static FAKE: Cell<Option<(u64, u32)>> = const { Cell::new(None) };
+}
+
+/// The driven clock's time, counting the read; `None` = the real clock.
+pub(super) fn fake_clock() -> Option<u64> {
+    FAKE.with(|f| {
+        let (t, reads) = f.get()?;
+        f.set(Some((t, reads + 1)));
+        Some(t)
+    })
+}
+
+/// Two hook calls with cuts, a stage span and a hook inside, on a driven clock: every live burst as
+/// `(family, calls, busy, first, last)`, and how often the clock was read.
+fn hooks_on_a_driven_clock(parts: bool) -> (Vec<(u16, u64, u64, u64, u64)>, u32) {
+    record::PARTS_ON.store(if parts { 2 } else { 1 }, Relaxed);
+    flush_bursts();
+    FAKE.set(Some((1_000, 0)));
+    let pass = |ns: u64| FAKE.with(|f| f.set(f.get().map(|(t, reads)| (t + ns, reads))));
+    for _ in 0..2 {
+        let _g = record_hook(event::FAM_RECORD_PIPELINE);
+        pass(20);
+        record_part(event::FAM_PIPELINE_BOOKS);
+        let t = stage_begin();
+        pass(300);
+        stage_end(23, t, StageMode::Burst);
+        pass(7);
+        record_part(event::FAM_PIPELINE_ROOTS);
+        {
+            let _inner = record_hook(event::FAM_OTHER_TOPOLOGY);
+            pass(11);
+        }
+        pass(5);
+        record_part(event::FAM_PIPELINE_BOOKS);
+        pass(2);
+    }
+    let reads = FAKE.take().unwrap().1;
+    let mut rows: Vec<_> = LOCAL.with(|l| {
+        (0..NB).map(|i| l.bursts[i].get()).filter(|b| b.count > 0).map(|b| (b.family, b.count, b.busy, b.first, b.last)).collect()
+    });
+    rows.sort_unstable();
+    flush_bursts();
+    (rows, reads)
+}
+
+#[test]
+fn hooks_keep_their_totals_and_calls_without_their_parts() {
+    let _ = started();
+    let (with, with_reads) = hooks_on_a_driven_clock(true);
+    let (without, without_reads) = hooks_on_a_driven_clock(false);
+    let is_part = |f: u16| matches!(f, event::FAM_PIPELINE_BOOKS | event::FAM_PIPELINE_ROOTS);
+    let parts: u64 = with.iter().filter(|r| is_part(r.0)).map(|r| r.2).sum();
+    // The inner hook's 11 ns are in its own row and in the outer hook's part (or the outer hook, uncut).
+    assert_eq!(parts, 2 * (20 + 7 + 11 + 5), "the cuts were made");
+    // The hook with what its parts took is the uncut hook; every other row is the same row.
+    let whole: Vec<_> = with
+        .iter()
+        .filter(|r| !is_part(r.0))
+        .map(|&(f, calls, busy, first, last)| (f, calls, if f == event::FAM_RECORD_PIPELINE { busy + parts } else { busy }, first, last))
+        .collect();
+    assert_eq!(without, whole);
+    assert_eq!(without.iter().map(|r| r.0).collect::<Vec<_>>(), [23, event::FAM_RECORD_PIPELINE, event::FAM_OTHER_TOPOLOGY], "no part has a row");
+    assert_eq!(with_reads - without_reads, 6, "a cut left out reads no clock");
+}
+
 #[test]
 fn every_hook_family_has_its_own_burst_slot() {
     let _ = started();
