@@ -169,6 +169,12 @@ pub(crate) fn takes(compute: bool) -> bool {
     active() && takes_in(vk::mode(), compute)
 }
 
+/// Whether the mirror copies at the publish: what is written into a table after that is lost on it.
+#[inline]
+pub(crate) fn at_publish() -> bool {
+    active() && vk::mode() == Some(vk::Mode::Publish)
+}
+
 /// [`takes`] of an open mirror in `mode`: `=issue` serves compute only.
 fn takes_in(mode: Option<vk::Mode>, compute: bool) -> bool {
     compute || mode != Some(vk::Mode::Issue)
@@ -182,10 +188,10 @@ fn digest(src: u64, len: u32) -> u64 {
 /// The copy of `tables` (`(root slot, table address)`, in slot order) into slice `idx`'s area, after the
 /// slice at ring offset `at` was written in lap `lap`. Patches the slice's root words; returns how many tables
 /// went to the device.
-pub(crate) fn after_publish(at: u32, lap_idx: (u32, u64), tables: &[(u32, u64)]) -> usize {
+pub(crate) fn after_publish(at: u32, lap_idx: (u32, u64), tables: &[(u32, u64)], compute: bool) -> usize {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    if vk::mode() == Some(vk::Mode::Issue) {
-        issue::noted(lap_idx, tables);
+    if vk::mode().is_some_and(vk::Mode::at_issue) {
+        issue::noted(lap_idx, tables, !compute);
         return 0;
     }
     let Some(area) = vk::area() else { return 0 };
@@ -274,13 +280,32 @@ pub(super) fn publish_into(
 /// Just before a submission is recorded: every slice it carries is looked at; a copy whose source moved since
 /// it was made is made again. A slice rewritten in a later lap (`lap` differs) is not this submission's any more.
 pub(crate) fn revalidate(slices: &[(u32, u64)]) {
-    if vk::mode() == Some(vk::Mode::Issue) {
+    if vk::mode().is_some_and(vk::Mode::at_issue) {
         return issue::copy(slices);
     }
     let Some(area) = vk::area() else { return };
     revalidate_with(area, &RECS, slices, digest, |src, len| {
         super::table_cache::max_slots_at(src).is_some_and(|slots| slots * 32 >= u64::from(len))
     });
+}
+
+/// After the last renewal of stamps before the submit (`record`), on the thread that called [`revalidate`].
+#[inline]
+pub(crate) fn settle() {
+    if crate::gpu_writes::on() {
+        issue::settle();
+    }
+}
+
+/// The submission [`revalidate`] prepared was made as `value` of `lane` (`None`: it was refused).
+#[inline]
+pub(crate) fn issued(lane: crate::record::QueueLane, value: Option<u64>) {
+    if crate::gpu_writes::on() {
+        match value {
+            Some(value) => issue::issued(lane, value),
+            None => issue::failed(),
+        }
+    }
 }
 
 pub(super) fn revalidate_with(

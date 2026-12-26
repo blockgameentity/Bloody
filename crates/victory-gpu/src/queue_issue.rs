@@ -29,6 +29,9 @@ pub(crate) struct Pending {
     pub lists: usize,
     /// Root-parameter slices its lists wrote: stamped with the carrier at issue.
     pub slices: Vec<(u32, u64)>,
+    /// Slices its own lists read, for `VICTORY_TABLE_MIRROR=issue` (`None`: `slices`). They differ in a cut submission,
+    /// where the last segment carries the slices of all (`crate::value_hold`).
+    pub tables: Option<Vec<(u32, u64)>>,
     /// `ExecuteCommandLists` time (Unix us) when the queue timeline is kept.
     pub enter_us: Option<u64>,
     /// Title time since the previous `ExecuteCommandLists` returned (us), same condition.
@@ -46,6 +49,18 @@ pub(crate) struct Pending {
     pub stamp_ticket: u64,
     /// Its lists are recorded ahead, and with that (`VICTORY_ISSUE_AHEAD`); `streams` is empty then.
     pub ahead: Option<crate::ahead::Marked>,
+}
+
+impl Pending {
+    /// Takes over the slices of `next`, whose lists run after this one's in the same submission.
+    pub(crate) fn join_slices(&mut self, next: &mut Pending) {
+        if self.tables.is_some() || next.tables.is_some() {
+            let mut all = self.tables.take().unwrap_or_else(|| self.slices.clone());
+            all.append(next.tables.as_mut().unwrap_or(&mut next.slices.clone()));
+            self.tables = Some(all);
+        }
+        self.slices.append(&mut next.slices);
+    }
 }
 
 /// `VICTORY_ISSUE_UNLOCKED` (see `unlocked`).
@@ -72,7 +87,7 @@ static COMPUTE_ORDER: LaneOrder = LaneOrder::new("compute");
 /// Records and submits `t` on its lane, after its cross-lane waits.
 pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) {
     let Ticket { queue, lane, waits, payload, epoch } = t;
-    let Pending { streams, queue_kind, lists, slices, enter_us, between_us, planned_us, writes, skin, tile_writes, stamp_ticket, ahead } = payload;
+    let Pending { streams, queue_kind, lists, slices, tables, enter_us, between_us, planned_us, writes, skin, tile_writes, stamp_ticket, ahead } = payload;
     let _issue = crate::critspan::ISSUE.span();
     let (streams, recorded) = match ahead {
         Some(ahead) => ahead.take(),
@@ -131,7 +146,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     }
     // Per-lane submit lock acquired AFTER slot_wait so GPU waits never stall
     // shown_async / dump_async / framecap or other SUBMITTING waiters.
-    let issuing = crate::list::roots::stamp_trace::before_submit(&slices);
+    let issuing = crate::list::roots::stamp_trace::before_submit(tables.as_deref().unwrap_or(&slices));
     let locking = crate::counters::time(crate::counters::Stage::SubmitLock);
     let _submitting = if is_compute { crate::record::lock_compute_submitting() } else { crate::record::lock_submitting() };
     locking.done();
@@ -163,8 +178,8 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     let guard_submit = {
         let _span = crate::critspan::ISSUE_REVALIDATE.span();
         let guard = crate::remap::begin_guard_submit(is_compute);
-        // `VICTORY_TABLE_MIRROR`: a copy whose source moved since the publish is made again now (`=issue`: made now).
-        crate::list::table_mirror::revalidate(&slices);
+        // `VICTORY_TABLE_MIRROR`: a copy whose source moved since the publish is made again now (`=issue`, `=issue-all`: made now).
+        crate::list::table_mirror::revalidate(tables.as_deref().unwrap_or(&slices));
         guard
     };
     recorder.note_blocked(blocked);
@@ -187,6 +202,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     // bookkeeping against the next submission on this lane.
     drop(recorder);
     let after = crate::critspan::ISSUE_AFTER_EXECUTE.span();
+    crate::list::table_mirror::issued(lane, executed.as_ref().ok().copied());
     let ok_value = match executed {
         Ok(value) => {
             // What a remap retired is freed once both queues are past it

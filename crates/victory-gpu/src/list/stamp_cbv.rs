@@ -479,6 +479,11 @@ pub(super) fn stamp(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<S
     stamp_parsed(slot, words, heap, view(words).map(|(lean, _)| lean))
 }
 
+/// Whether the record is a placed view of a texture (its slot word is 0 while the image is still being made).
+pub(super) fn placed_texture(words: [u32; 3]) -> bool {
+    crate::descriptor::placed_record(words).is_some_and(|(id, at)| at != 0 && placed::lookup(id).is_none())
+}
+
 #[cfg(test)]
 #[path = "stamp_cbv_tests.rs"]
 mod tests;

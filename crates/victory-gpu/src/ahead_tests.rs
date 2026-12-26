@@ -9,7 +9,7 @@ fn pending(lists: usize) -> Pending {
         streams: (0..lists).map(|_| Stream::from_commands(vec![Command::Dispatch { x: 1, y: 1, z: 1 }])).collect(),
         lists,
         queue_kind: 3,
-        slices: vec![],
+        slices: vec![], tables: None,
         enter_us: None,
         between_us: 0,
         planned_us: 0,

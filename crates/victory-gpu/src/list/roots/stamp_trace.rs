@@ -403,7 +403,7 @@ fn repair(s: Sample, current: u64) -> bool {
         || current == 0
         || current == s.host
         || !s.at.is_multiple_of(8)
-        || crate::list::table_mirror::active()
+        || crate::list::table_mirror::at_publish()
         || crate::phys::vram_shadow::small_device(s.host, s.len) != Some(current)
     {
         return false;

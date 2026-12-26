@@ -586,7 +586,7 @@ fn write_and_record_same_last(
         });
     }
     if super::table_mirror::takes(compute) && let Some(roots) = roots {
-        mirror_tables(at, roots, table_mask);
+        mirror_tables(at, roots, table_mask, compute);
     }
     at
 }
@@ -624,13 +624,13 @@ fn write_and_record(
         });
     }
     if super::table_mirror::takes(compute) && let Some(roots) = roots {
-        mirror_tables(at, roots, table_mask);
+        mirror_tables(at, roots, table_mask, compute);
     }
     at
 }
 
 /// `VICTORY_TABLE_MIRROR`: the tables of the slice just written at `at`, in root order, get a device-local copy.
-fn mirror_tables(at: u32, roots: &[Root; SLOTS], mask: u64) {
+fn mirror_tables(at: u32, roots: &[Root; SLOTS], mask: u64, compute: bool) {
     let mut tables = smallvec::SmallVec::<[(u32, u64); 8]>::new();
     let mut bits = mask;
     while bits != 0 && tables.len() < 8 {
@@ -640,7 +640,7 @@ fn mirror_tables(at: u32, roots: &[Root; SLOTS], mask: u64) {
             tables.push((slot as u32, a));
         }
     }
-    super::table_mirror::after_publish(at, carry::slice_at(at), &tables);
+    super::table_mirror::after_publish(at, carry::slice_at(at), &tables, compute);
 }
 
 /// `[r0, r1, r2]` host addresses of the root tables in force (the frame dump's `[VIEWS]`).

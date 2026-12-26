@@ -107,7 +107,7 @@ pub(super) fn mergeable(prev: &Pending, next: &Pending, max_lists: usize) -> boo
 /// its writes done once the merged one has run. `prev` keeps its call's timeline stamps.
 pub(super) fn append_merged(prev: &mut Pending, mut next: Pending) {
     prev.streams.append(&mut next.streams);
-    prev.slices.append(&mut next.slices);
+    prev.join_slices(&mut next);
     prev.lists += next.lists;
     prev.stamp_ticket = prev.stamp_ticket.max(next.stamp_ticket);
     prev.writes = next.writes;
@@ -142,7 +142,7 @@ pub(super) fn append(prev: &mut Pending, mut next: Pending) {
             dependency,
         ])]));
     prev.streams.append(&mut next.streams);
-    prev.slices.append(&mut next.slices);
+    prev.join_slices(&mut next);
     prev.lists += next.lists;
     prev.stamp_ticket = prev.stamp_ticket.max(next.stamp_ticket);
 }
@@ -173,6 +173,7 @@ mod tests {
             lists: 1,
             queue_kind: 3,
             slices: vec![(0, offset)],
+            tables: None,
             enter_us: None,
             between_us: 0,
             planned_us: 0,
@@ -203,6 +204,21 @@ mod tests {
             p.streams[2].commands(),
             [Command::CopyBuffer { src_offset: 8, .. }]
         ));
+    }
+
+    #[test]
+    fn the_tables_of_a_cut_submission_stay_with_its_own_lists_when_it_is_joined() {
+        // A segment that reads slice 4 and carries nothing, then a whole submission; then the other way round.
+        let segment = || Pending { slices: vec![], tables: Some(vec![(0, 4)]), ..copy(4) };
+        let mut a = segment();
+        append_merged(&mut a, copy(8));
+        assert_eq!((a.slices, a.tables), (vec![(0, 8)], Some(vec![(0, 4), (0, 8)])));
+        let mut b = copy(8);
+        append(&mut b, segment());
+        assert_eq!((b.slices, b.tables), (vec![(0, 8)], Some(vec![(0, 8), (0, 4)])));
+        let mut c = copy(8);
+        append(&mut c, copy(12));
+        assert_eq!(c.tables, None);
     }
 
     fn list(n: usize, offset: u64) -> Pending {

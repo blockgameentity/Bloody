@@ -31,7 +31,7 @@ pub(crate) fn submit(queue_id: usize, queue_kind: u32, lists: &[This], enter_us:
         streams,
         queue_kind,
         lists: lists.len(),
-        slices,
+        slices, tables: None,
         enter_us,
         between_us,
         planned_us: enter_us.map_or(0, |_| crate::queue_timeline::unix_us()),

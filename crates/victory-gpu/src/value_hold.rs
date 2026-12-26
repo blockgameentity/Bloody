@@ -227,6 +227,8 @@ struct ListInput<W> {
     waits: Vec<W>,
     ordered_writes: Vec<(u64, Written, usize, u64)>,
     skin: Vec<crate::skin_order::Event>,
+    /// The slices the list wrote, when each segment must know its own (`VICTORY_TABLE_MIRROR=issue`).
+    tables: Option<Vec<(u32, u64)>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -245,6 +247,8 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
     let mut segment: Vec<Stream> = Vec::new();
     let mut writes: Vec<(u64, Written, usize)> = Vec::new();
     let mut skin: Vec<crate::skin_order::Event> = Vec::new();
+    // `Some` from the start when the lists tell theirs: a last segment without a list of its own reads no table.
+    let mut tables: Option<Vec<(u32, u64)>> = inputs.iter().any(|i| i.tables.is_some()).then(Vec::new);
     // (fence, value) already held via `queue_wait` at the head of the current un-flushed segment.
     let mut active_waits: Vec<(usize, u64)> = Vec::new();
     let mut issued_any = false;
@@ -254,6 +258,7 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
                      segment: &mut Vec<Stream>,
                      writes: &mut Vec<(u64, Written, usize)>,
                      skin: &mut Vec<crate::skin_order::Event>,
+                     tables: &mut Option<Vec<(u32, u64)>>,
                      active_waits: &mut Vec<(usize, u64)>,
                      queued_wait: bool,
                      last: bool| {
@@ -294,6 +299,7 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
             streams: std::mem::take(segment),
             queue_kind,
             slices: if last { slices.take().unwrap_or_default() } else { Vec::new() },
+            tables: tables.as_mut().map(std::mem::take),
             enter_us,
             between_us,
             planned_us: enter_us.map_or(0, |_| crate::queue_timeline::unix_us()),
@@ -348,7 +354,7 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
             let flushed = !segment.is_empty() || has_ordered_writes(&writes) || !skin.is_empty();
             if flushed {
                 cuts += 1;
-                flush(sink, &mut segment, &mut writes, &mut skin, &mut active_waits, queued_wait, false);
+                flush(sink, &mut segment, &mut writes, &mut skin, &mut tables, &mut active_waits, queued_wait, false);
             }
             // Only re-read after a flush (an earlier segment just issued or another queue may have
             // written it while flushing).
@@ -382,17 +388,21 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
             segment.push(item.stream);
         }
         skin.extend(item.skin);
+        if let Some(mut own) = item.tables {
+            tables.get_or_insert_default().append(&mut own);
+        }
         for w in held {
             push_write(&mut writes, &mut active_waits, (w.0, w.1, w.2));
         }
     }
-    flush(sink, &mut segment, &mut writes, &mut skin, &mut active_waits, queued_wait, true);
+    flush(sink, &mut segment, &mut writes, &mut skin, &mut tables, &mut active_waits, queued_wait, true);
     cuts
 }
 
 /// Issues (or queues behind a hold) the submission in segments.
 pub(crate) fn submit(shared: &'static Shared, s: Submission<'_>) {
     let Submission { queue, queue_kind, lane, value_wait, lists, streams, holds, slices, enter_us, between_us } = s;
+    let per_list = crate::gpu_writes::on();
     let inputs: Vec<ListInput<ValueWait>> = streams
         .into_iter()
         .zip(lists.iter().copied())
@@ -402,6 +412,7 @@ pub(crate) fn submit(shared: &'static Shared, s: Submission<'_>) {
             waits,
             ordered_writes: crate::fence_serial::take_ordered(list),
             skin: crate::skin_order::take(list),
+            tables: per_list.then(|| crate::list::roots::carry::of(&[list])),
         })
         .collect();
     let mut sink = LiveSink { shared, queue, lane, value_wait };

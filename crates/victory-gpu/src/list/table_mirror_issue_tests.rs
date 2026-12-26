@@ -4,18 +4,22 @@ use super::*;
 
 const DEV: u64 = 0x6000_0000_0000;
 
+const TEXTURE: u32 = 0x7e87;
+
 /// A piece of the title's heap: plain memory on 32 bytes, with the fill counts the hook would tell.
 struct Heap {
     mem: Vec<u8>,
     at: usize,
     counts: RefCell<Vec<(u64, u64)>>,
+    /// Ranges a GPU command writes.
+    written: Vec<(u64, u64)>,
 }
 
 impl Heap {
     fn new(bytes: usize) -> Heap {
         let mem = vec![0x3cu8; bytes + 32];
         let at = mem.as_ptr() as usize;
-        Heap { at: at.next_multiple_of(32) - at, mem, counts: RefCell::default() }
+        Heap { at: at.next_multiple_of(32) - at, mem, counts: RefCell::default(), written: Vec::new() }
     }
     fn addr(&self, off: usize) -> u64 {
         (self.mem.as_ptr() as usize + self.at + off) as u64
@@ -37,6 +41,16 @@ impl Heap {
 }
 
 impl Source for Heap {
+    fn in_heap(&self, addr: u64, len: u32) -> bool {
+        self.holds(addr, len)
+    }
+    fn gpu_writes(&self, addr: u64, len: u32) -> bool {
+        self.written.iter().any(|w| w.0 < addr + u64::from(len) && addr < w.1)
+    }
+    /// Here a texture's record is one whose second word says so.
+    fn is_texture(&self, words: [u32; 3]) -> bool {
+        words[1] == TEXTURE
+    }
     fn holds(&self, addr: u64, len: u32) -> bool {
         addr >= self.addr(0) && addr + u64::from(len) <= self.mem.as_ptr() as u64 + self.mem.len() as u64
     }
@@ -57,9 +71,15 @@ fn area(bytes: u32, slices: usize) -> (Vec<u8>, Area) {
 
 type Words = Vec<(u32, u64)>;
 
+/// A submission of its own.
 fn issue(a: &Area, recs: &Recs, h: &Heap, slices: &[(u32, u64)]) -> Vec<(u32, Words)> {
+    static SERIAL: AtomicU64 = AtomicU64::new(1);
+    pass(a, recs, h, slices, SERIAL.fetch_add(1, Relaxed), false, &|| true)
+}
+
+fn pass(a: &Area, recs: &Recs, h: &Heap, slices: &[(u32, u64)], serial: u64, again: bool, budget: &dyn Fn() -> bool) -> Vec<(u32, Words)> {
     let out = RefCell::new(Vec::new());
-    copy_with(a, recs, slices, h, |i, w| {
+    copy_with(a, recs, slices, h, &Run { serial, again, budget }, |i, w| {
         out.borrow_mut().push((i, w.to_vec()));
         true
     });
@@ -79,7 +99,7 @@ fn a_table_and_its_constants_are_copied_as_they_are_at_the_issue() {
     let k = h.addr(256);
     h.cbv(0, k, 40);
     h.table(0, 2);
-    note(1024, &recs, (1, 7), &[(0, h.addr(0))], &h);
+    note(1024, &recs, (1, 7), &[(0, h.addr(0))], false, &h);
     assert!(buf.iter().all(|&b| b == 0xEE), "a publish copies nothing");
     // Raw writes after the publish, which no hook sees.
     h.bytes(256, 40).fill(0x77);
@@ -101,7 +121,7 @@ fn what_cannot_be_copied_whole_keeps_its_address() {
     let recs = Recs::new(4);
     let mut h = Heap::new(4096);
     h.table(0, 7);
-    note(256, &recs, (0, 1), &[(0, h.addr(0)), (1, h.addr(512)), (2, 0)], &h);
+    note(256, &recs, (0, 1), &[(0, h.addr(0)), (1, h.addr(512)), (2, 0)], false, &h);
     assert!(issue(&a, &recs, &h, &[(0, 1)]).is_empty(), "7 slots and the pad pass 256 bytes; 512 has no count");
     assert!(buf.iter().all(|&b| b == 0xEE));
     // Constants outside the heap, too large, off a row, without room, and a record the stamp refused.
@@ -112,26 +132,129 @@ fn what_cannot_be_copied_whole_keeps_its_address() {
             h.bytes(64 + 12, 12).fill(0);
         }
         h.table(64, 1);
-        note(256, &recs, (2, 1), &[(3, h.addr(64))], &h);
+        note(256, &recs, (2, 1), &[(3, h.addr(64))], false, &h);
         assert_eq!(issue(&a, &recs, &h, &[(2, 1)]), [(2, vec![(3, DEV + 512)])]);
         assert_eq!(&buf[512..544], &h.bytes(64, 32)[..], "{from:#x}+{size}: the record is copied unchanged");
     }
 }
 
 #[test]
-fn a_table_that_grew_is_given_back_and_another_lap_is_left_alone() {
+fn a_table_that_grew_or_whose_fill_is_forgotten_is_never_copied() {
     let _serial = crate::test_serial::lock();
-    let (_buf, a) = area(256, 2);
+    let (buf, a) = area(256, 2);
     let recs = Recs::new(2);
     let h = Heap::new(512);
     let t = h.addr(0);
     h.table(0, 1);
-    note(256, &recs, (0, 5), &[(0, t)], &h);
+    note(256, &recs, (0, 5), &[(0, t)], false, &h);
     assert!(issue(&a, &recs, &h, &[(0, 6), (9, 5)]).is_empty(), "another lap's slice, and one outside the ring");
-    assert_eq!(issue(&a, &recs, &h, &[(0, 5)]), [(0, vec![(0, DEV)])]);
     h.table(0, 3);
-    assert_eq!(issue(&a, &recs, &h, &[(0, 5)]), [(0, vec![(0, t + 0x1000_0000)])], "a list run again: the root names the title's table");
-    assert!(issue(&a, &recs, &h, &[(0, 5)]).is_empty(), "and stays there");
+    assert!(issue(&a, &recs, &h, &[(0, 5)]).is_empty());
+    note(256, &recs, (1, 5), &[(0, t)], false, &h);
+    h.counts.borrow_mut().clear();
+    assert!(issue(&a, &recs, &h, &[(1, 5)]).is_empty());
+    assert!(buf.iter().all(|&b| b == 0xEE));
+}
+
+#[test]
+fn a_list_run_again_gets_its_own_table_back_and_the_copy_is_not_touched() {
+    let _serial = crate::test_serial::lock();
+    let (buf, a) = area(256, 1);
+    let recs = Recs::new(1);
+    let mut h = Heap::new(512);
+    let t = h.addr(0);
+    h.table(0, 1);
+    note(256, &recs, (0, 5), &[(0, t)], false, &h);
+    // Twice in one submission: one copy.
+    assert_eq!(issue(&a, &recs, &h, &[(0, 5), (0, 5)]), [(0, vec![(0, DEV)])]);
+    let first = buf.clone();
+    h.bytes(0, 32).fill(0x99);
+    assert_eq!(issue(&a, &recs, &h, &[(0, 5)]), [(0, vec![(0, t + 0x1000_0000)])]);
+    assert_eq!(buf, first, "the first submission may still read it");
+    assert!(issue(&a, &recs, &h, &[(0, 5)]).is_empty(), "and it stays there");
+}
+
+#[test]
+fn a_second_pass_of_the_same_submission_copies_what_the_first_one_moved() {
+    let _serial = crate::test_serial::lock();
+    let (buf, a) = area(256, 3);
+    let recs = Recs::new(3);
+    let mut h = Heap::new(512);
+    for (i, off) in [(0u32, 0usize), (1, 128), (2, 0)] {
+        h.table(off, 1);
+        note(256, &recs, (i, 1), &[(0, h.addr(off))], true, &h);
+    }
+    let all = [(0, 1), (1, 1), (2, 1)];
+    let left = std::cell::Cell::new(1);
+    let one = || left.replace(0) != 0;
+    assert_eq!(pass(&a, &recs, &h, &all, 9, false, &one), [(0, vec![(0, DEV)])], "the budget holds one draw");
+    h.bytes(0, 32).fill(0x55);
+    assert_eq!(pass(&a, &recs, &h, &all, 9, true, &one), [(0, vec![(0, DEV)])], "no budget is asked for it again");
+    assert!(buf[..32].iter().all(|&b| b == 0x55), "the renewed stamp is in the copy");
+    // What may not be copied by now goes back.
+    h.table(0, 2);
+    assert_eq!(pass(&a, &recs, &h, &all, 9, true, &one), [(0, vec![(0, h.addr(0) + 0x1000_0000)])]);
+}
+
+#[test]
+fn slices_of_one_submission_share_a_copy() {
+    let _serial = crate::test_serial::lock();
+    let (buf, a) = area(256, 4);
+    let recs = Recs::new(4);
+    let h = Heap::new(1024);
+    h.table(0, 1);
+    h.table(128, 1);
+    note(256, &recs, (0, 1), &[(0, h.addr(0))], true, &h);
+    note(256, &recs, (1, 1), &[(2, h.addr(0)), (3, h.addr(128))], true, &h);
+    note(256, &recs, (2, 1), &[(0, h.addr(0))], false, &h);
+    assert_eq!(
+        issue(&a, &recs, &h, &[(0, 1), (1, 1)]),
+        [(0, vec![(0, DEV)]), (1, vec![(2, DEV), (3, DEV + 256)])],
+        "the second slice's area holds only what is new"
+    );
+    assert!(buf[256 + 128..].iter().all(|&b| b == 0xEE));
+    assert_eq!(issue(&a, &recs, &h, &[(2, 1)]), [(2, vec![(0, DEV + 512)])], "another submission makes its own");
+}
+
+#[test]
+fn what_the_gpu_may_write_stays_in_place() {
+    let _serial = crate::test_serial::lock();
+    let (buf, a) = area(256, 2);
+    let recs = Recs::new(2);
+    let mut h = Heap::new(1024);
+    let k = h.addr(512);
+    h.cbv(0, k, 32);
+    h.table(0, 1);
+    note(256, &recs, (0, 1), &[(0, h.addr(0))], false, &h);
+    note(256, &recs, (1, 1), &[(0, h.addr(0))], false, &h);
+    h.written = vec![(k + 31, k + 32)];
+    assert_eq!(issue(&a, &recs, &h, &[(0, 1)]), [(0, vec![(0, DEV)])]);
+    assert_eq!(u64_at(&buf, 16), k + 0x1000_0000, "the copied record names the title's constants");
+    h.written = vec![(h.addr(0), h.addr(1))];
+    assert!(issue(&a, &recs, &h, &[(1, 1)]).is_empty());
+}
+
+#[test]
+fn a_table_with_a_texture_still_owed_stays_in_place() {
+    let _serial = crate::test_serial::lock();
+    let (_buf, a) = area(256, 2);
+    let recs = Recs::new(2);
+    let mut h = Heap::new(512);
+    h.table(0, 2);
+    h.bytes(32 + 4, 4).copy_from_slice(&TEXTURE.to_le_bytes());
+    h.bytes(32 + 24, 4).fill(0);
+    note(256, &recs, (0, 1), &[(0, h.addr(0))], false, &h);
+    note(256, &recs, (1, 1), &[(0, h.addr(0))], false, &h);
+    assert!(issue(&a, &recs, &h, &[(0, 1)]).is_empty());
+    h.bytes(32 + 24, 4).fill(1);
+    assert_eq!(issue(&a, &recs, &h, &[(1, 1)]).len(), 1, "made: copied");
+}
+
+#[test]
+fn the_budget_counts_a_frame() {
+    let b = Budget(AtomicU64::new(0));
+    assert!(b.take(7, 2) && b.take(7, 2) && !b.take(7, 2));
+    assert!(b.take(8, 2) && !b.take(9, 0));
 }
 
 #[test]
@@ -144,14 +267,16 @@ fn two_tables_take_the_area_before_any_constants() {
     h.cbv(0, k, 64);
     h.table(0, 1);
     h.table(128, 1);
-    note(256, &recs, (0, 1), &[(0, h.addr(0)), (1, h.addr(128))], &h);
+    note(256, &recs, (0, 1), &[(0, h.addr(0)), (1, h.addr(128))], false, &h);
     assert_eq!(issue(&a, &recs, &h, &[(0, 1)]), [(0, vec![(0, DEV), (1, DEV + 128)])]);
     assert_eq!(u64_at(&buf, 16), k + 0x1000_0000, "no room is left: the record keeps the title's constants");
 }
 
 #[test]
-fn only_compute_slices_are_noted_in_this_mode() {
+fn draws_are_noted_by_issue_all_only() {
     let on = |mode, compute| super::super::takes_in(Some(mode), compute);
     assert!(on(vk::Mode::Issue, true) && !on(vk::Mode::Issue, false));
-    assert!(on(vk::Mode::Publish, true) && on(vk::Mode::Publish, false), "the older mode serves both");
+    for mode in [vk::Mode::IssueAll, vk::Mode::Publish] {
+        assert!(on(mode, true) && on(mode, false));
+    }
 }

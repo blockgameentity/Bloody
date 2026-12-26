@@ -279,6 +279,7 @@ impl Recorder {
         drop(step);
         let step = exec_phase::watch(crate::list::stamp_stall::Kind::ExecUrgent, value);
         crate::list::heap_roots::flush_urgent();
+        crate::list::table_mirror::settle();
         laps.sub(exec_phase::Phase::Urgent);
         drop(step);
         let step = exec_phase::watch(crate::list::stamp_stall::Kind::ExecSparse, value);

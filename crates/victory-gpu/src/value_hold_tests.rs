@@ -99,18 +99,21 @@ fn adjacent_lists_waiting_on_same_or_lower_fence_value_coalesce() {
             waits: vec![TestWait { seq: 1, addr, value: 10, met: false, now: 5 }],
             ordered_writes: Vec::new(),
             skin: Vec::new(),
+            tables: None,
         },
         ListInput {
             stream: draw_stream(),
             waits: vec![TestWait { seq: 2, addr, value: 10, met: false, now: 5 }],
             ordered_writes: Vec::new(),
             skin: Vec::new(),
+            tables: None,
         },
         ListInput {
             stream: draw_stream(),
             waits: vec![TestWait { seq: 3, addr, value: 8, met: false, now: 5 }],
             ordered_writes: Vec::new(),
             skin: Vec::new(),
+            tables: None,
         },
     ];
     let mut sink = RecordingSink::default();
@@ -132,12 +135,14 @@ fn higher_wait_or_intervening_lower_write_splits_when_required() {
             waits: vec![TestWait { seq: 1, addr, value: 10, met: false, now: 0 }],
             ordered_writes: vec![(addr, Written::Value(5), 8, 2)],
             skin: Vec::new(),
+            tables: None,
         },
         ListInput {
             stream: draw_stream(),
             waits: vec![TestWait { seq: 3, addr, value: 8, met: false, now: 5 }],
             ordered_writes: Vec::new(),
             skin: Vec::new(),
+            tables: None,
         },
     ];
     let mut sink = RecordingSink::default();
@@ -160,12 +165,14 @@ fn local_segment_write_satisfies_later_wait_without_cutting() {
             waits: Vec::new(),
             ordered_writes: vec![(addr, Written::Value(12), 8, 1)],
             skin: Vec::new(),
+            tables: None,
         },
         ListInput {
             stream: draw_stream(),
             waits: vec![wait],
             ordered_writes: Vec::new(),
             skin: Vec::new(),
+            tables: None,
         },
     ];
     let mut sink = RecordingSink::default();
@@ -184,12 +191,14 @@ fn timestamp_only_empty_segment_does_not_force_split_before_wait() {
             waits: Vec::new(),
             ordered_writes: vec![(0x5000, Written::GpuTimestamp, 8, 1)],
             skin: Vec::new(),
+            tables: None,
         },
         ListInput {
             stream: draw_stream(),
             waits: vec![TestWait { seq: 2, addr, value: 4, met: false, now: 0 }],
             ordered_writes: Vec::new(),
             skin: Vec::new(),
+            tables: None,
         },
     ];
     let mut sink = RecordingSink::default();
@@ -210,12 +219,14 @@ fn trailing_state_only_list_after_cut_still_delivers_slices() {
             waits: Vec::new(),
             ordered_writes: Vec::new(),
             skin: Vec::new(),
+            tables: None,
         },
         ListInput {
             stream: state,
             waits: vec![TestWait { seq: 2, addr, value: 9, met: false, now: 0 }],
             ordered_writes: Vec::new(),
             skin: Vec::new(),
+            tables: None,
         },
     ];
     let mut sink = RecordingSink::default();
@@ -233,6 +244,7 @@ fn already_met_waits_do_not_block_empty_slice_carry() {
         waits: vec![TestWait { seq: 1, addr: 0x7000_0000, value: 1, met: true, now: 1 }],
         ordered_writes: Vec::new(),
         skin: Vec::new(),
+        tables: None,
     }];
     let mut sink = RecordingSink { completed: Some(11), ..Default::default() };
     let cuts = submit_planned(&mut sink, QueueLane::Graphics, 0, true, inputs, vec![(2, 77)], None, 0);
@@ -249,6 +261,7 @@ fn a_met_wait_is_joined_to_its_label_point_only_with_label_points() {
         waits: vec![TestWait { seq: 1, addr, value: 7, met, now }],
         ordered_writes: Vec::new(),
         skin: Vec::new(),
+        tables: None,
     };
     // Off: a wait the memory already meets is skipped (the single lane runs in order).
     let mut off = RecordingSink::default();
@@ -282,6 +295,7 @@ fn a_wait_a_recorded_write_reaches_is_joined_not_cut() {
                 waits: if i == 1 { vec![TestWait { seq: 1, addr, value: 7, met: false, now: 3 }] } else { Vec::new() },
                 ordered_writes: Vec::new(),
                 skin: Vec::new(),
+                tables: None,
             })
             .collect()
     };
@@ -356,7 +370,7 @@ fn free_submissions_hand_over_labels_and_waits_in_recorded_order() {
                         recorded.push(Err((addr, value, met)));
                     }
                 }
-                ListInput { stream: Stream::new(), waits, ordered_writes, skin: Vec::new() }
+                ListInput { stream: Stream::new(), waits, ordered_writes, skin: Vec::new(), tables: None }
             })
             .collect();
         let mut sink = OrderSink::default();
@@ -435,6 +449,7 @@ fn value_hold_avoids_redundant_wait_reads() {
             }],
             ordered_writes: Vec::new(),
             skin: Vec::new(),
+            tables: None,
         }],
         Vec::new(),
         None,
@@ -459,6 +474,7 @@ fn value_hold_avoids_redundant_wait_reads() {
             }],
             ordered_writes: Vec::new(),
             skin: Vec::new(),
+            tables: None,
         }],
         Vec::new(),
         None,
@@ -484,6 +500,7 @@ fn value_hold_avoids_redundant_wait_reads() {
             }],
             ordered_writes: Vec::new(),
             skin: Vec::new(),
+            tables: None,
         }],
         Vec::new(),
         None,
@@ -491,4 +508,32 @@ fn value_hold_avoids_redundant_wait_reads() {
     );
     assert_eq!((m.get(), h.get()), (0, 1));
     assert_eq!(known.waits.len(), 1);
+}
+
+#[test]
+fn each_segment_knows_the_slices_of_its_own_lists() {
+    let addr = 0x3000_0000u64;
+    let list = |seq, value, own: Vec<(u32, u64)>, tables: bool| ListInput {
+        stream: draw_stream(),
+        waits: vec![TestWait { seq, addr, value, met: false, now: 0 }],
+        ordered_writes: Vec::new(),
+        skin: Vec::new(),
+        tables: tables.then_some(own),
+    };
+    for on in [true, false] {
+        let mut lists = vec![list(1, 10, vec![(1, 7), (2, 7)], on), list(2, 20, vec![(3, 7)], on)];
+        // The last segment has no draw of its own, only a value to write.
+        lists.push(ListInput { stream: Stream::new(), ordered_writes: vec![(addr, Written::Value(40), 8, 9)], ..list(3, 30, vec![], on) });
+        let mut sink = RecordingSink::default();
+        let all = vec![(1, 7), (2, 7), (3, 7)];
+        assert_eq!(submit_planned(&mut sink, QueueLane::Graphics, 0, true, lists, all.clone(), None, 0), 2);
+        let tables: Vec<_> = sink.segments.iter().map(|s| s.tables.clone()).collect();
+        if on {
+            assert_eq!(tables, [Some(vec![(1, 7), (2, 7)]), Some(vec![(3, 7)]), Some(vec![])]);
+        } else {
+            assert_eq!(tables, [None, None, None]);
+        }
+        assert_eq!(sink.segments[2].slices, all, "the last segment still carries them all");
+        assert!(sink.segments[..2].iter().all(|s| s.slices.is_empty()));
+    }
 }
