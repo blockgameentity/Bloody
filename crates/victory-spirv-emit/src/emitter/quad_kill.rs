@@ -1,4 +1,4 @@
-//! Alpha-killed pixels that run on for their quad (`VICTORY_QUAD_KILL`, keyed, off by default).
+//! Alpha-killed pixels that run on for their quad (`VICTORY_QUAD_KILL`, keyed, on by default).
 //!
 //! The console leaves a pixel program after an alpha test only when no lane of the wave is live;
 //! until then a killed pixel runs on beside its live neighbours, whose implicit derivatives, texture

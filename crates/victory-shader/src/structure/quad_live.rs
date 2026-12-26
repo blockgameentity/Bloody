@@ -35,8 +35,8 @@ use victory_spirv::det::{HashMap, HashSet};
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Exit as IrExit, Inst, Program, Reg, Value};
 
-/// `VICTORY_QUAD_KILL` (keyed; unset or `0` = every killed pixel ends at once): `1` asks the quad where
-/// its lanes are together, `all` never leaves early.
+/// `VICTORY_QUAD_KILL` (keyed): `1`, the default, asks the quad where its lanes are together; `0` = every killed
+/// pixel ends at once, `all` never leaves early.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Off,
@@ -46,9 +46,9 @@ pub enum Mode {
 
 pub fn mode() -> Mode {
     match std::env::var("VICTORY_QUAD_KILL").as_deref().map(str::trim) {
-        Ok("1") => Mode::Ask,
+        Ok("0" | "off") => Mode::Off,
         Ok("all") => Mode::GoOn,
-        _ => Mode::Off,
+        _ => Mode::Ask,
     }
 }
 

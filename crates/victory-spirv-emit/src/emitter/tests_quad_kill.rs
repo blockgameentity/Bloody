@@ -63,7 +63,7 @@ fn switch(value: Option<&str>) {
     unsafe {
         match value {
             Some(v) => std::env::set_var("VICTORY_QUAD_KILL", v),
-            None => std::env::remove_var("VICTORY_QUAD_KILL"),
+            None => std::env::set_var("VICTORY_QUAD_KILL", "0"),
         }
     }
 }
@@ -262,7 +262,7 @@ fn a_store_among_the_dead_keeps_the_old_form() {
     assert!(module(&body).0 == plain);
 }
 
-/// Unset is `0`, and a program with no kill does not change with the switch on.
+/// Unset is `1`, and a program with no kill does not change with the switch on.
 #[test]
 fn the_switch_off_changes_nothing() {
     switch(None);
@@ -272,5 +272,9 @@ fn the_switch_off_changes_nothing() {
     assert_eq!(swaps(&unset), 0);
     switch(Some("1"));
     assert!(module(&neighbours()).0 == plain);
-    assert_eq!(swaps(&module(&cutout(5)).0), 2);
+    let on = module(&cutout(5)).0;
+    assert_eq!(swaps(&on), 2);
+    // SAFETY: as in `switch`.
+    unsafe { std::env::remove_var("VICTORY_QUAD_KILL") };
+    assert!(module(&cutout(5)).0 == on);
 }

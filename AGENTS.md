@@ -220,7 +220,7 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       at offset 124, instead of one a mask. Every pipeline layout gains the range, so the first use may need a whole pipeline warm (no
       retranslation). Old `|quad:<hex>` book lines read as `|quad:dyn`; the shared book then holds both kinds, each run reads its own.
     - `VICTORY_INTERLOCK`: fragment shader interlock for the 10 POPS programs, found by `DB_SHADER_CONTROL` bit 16.
-    - `VICTORY_QUAD_KILL` (2026-12-26, **off**, CPU-proved only, not run on a device): an alpha-killed pixel runs on while its quad has a live one
+    - `VICTORY_QUAD_KILL` (default on (`1`) since 2026-12-26, `=0` = old, keyed; w369b: hair and fence edges clean, w381 paired: +0.017 ms a frame over 154 programs, whole frame +0.0 %): an alpha-killed pixel runs on while its quad has a live one
       (`=1`, a quad vote at the kill) or to the export (`=all`), so implicit derivatives, texture levels and quad reads of its neighbours stay
       defined at cutout edges (hair, foliage, fences). Programs whose stores are not proved silent keep the old form. `docs/vodka-rules.md`.
       4,859 of 12,056 pixel programs change, 205 of the 1,105 bound ones sample or read the quad past a kill; median +1.8 % (`=1`) / +0.5 % (`=all`) SPIR-V.
