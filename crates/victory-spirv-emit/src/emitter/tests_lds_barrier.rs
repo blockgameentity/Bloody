@@ -384,3 +384,111 @@ fn a_uniform_scalar_early_exit_does_not_lose_the_lds_barrier() {
     assert_eq!(count(&translated.spirv, Op::ControlBarrier), 1, "write and read are one barrier apart");
     // (It sits inside the selection of the uniform branch, which every invocation takes alike.)
 }
+
+/// One block writes a shared tile. A self-loop reads it twice, then the
+/// outer latch either starts a fresh tile or returns.
+fn tiled_loop() -> Vec<u32> {
+    let mut w = vec![
+        0x3402_0282, // 0: v_lshlrev_b32 v1, 2, v0
+        0xBE84_0380, // 1: s_mov_b32 s4, 0
+    ];
+    w.extend(ds(DS_WRITE_B32, 0, 1, 0, 0, 0)); // 2..3
+    w.push(0xBE85_0380); // 4: s_mov_b32 s5, 0
+    w.extend(ds(DS_READ_B32, 3, 1, 0, 0, 0)); // 5..6
+    w.extend([
+        0x8005_8105, // 7: s_add_u32 s5, s5, 1
+        0xBF0A_8205, // 8: s_cmp_lt_u32 s5, 2
+        0xBF85_FFFB, // 9: s_cbranch_scc1 -> 5
+        0x8004_8104, // 10: s_add_u32 s4, s4, 1
+        0xBF0A_8204, // 11: s_cmp_lt_u32 s4, 2
+        0xBF85_FFF5, // 12: s_cbranch_scc1 -> 2
+        0xBF81_0000, // 13: s_endpgm
+    ]);
+    w
+}
+
+fn tile_barriers(code: &[u32], group: [u32; 3], host: u32) -> usize {
+    let t = with_host_wave(host, || crate::driver::translate_program(&make_cs(code, group, true)).unwrap());
+    assert_eq!(validate(&t.spirv), None);
+    count(&t.spirv, Op::ControlBarrier)
+}
+
+#[test]
+fn shared_tile_brackets_read_loop_only_on_a_split_console_wave() {
+    let words = tiled_loop();
+    assert_eq!(tile_barriers(&words, [8, 8, 1], 32), 2);
+    assert_eq!(tile_barriers(&words, [8, 8, 1], 64), 0);
+    assert_eq!(tile_barriers(&words, [8, 4, 1], 32), 0);
+    assert_eq!(tile_barriers(&words, [8, 16, 1], 32), 0);
+}
+
+#[test]
+fn shared_tile_rejects_nonuniform_inner_or_outer_backedge() {
+    for compare in [8, 11] {
+        let mut words = tiled_loop();
+        // An uninitialized system SGPR is not a uniform trip bound.
+        words[compare] = (words[compare] & !0xff00) | 0x1a00;
+        assert_eq!(tile_barriers(&words, [8, 8, 1], 32), 0, "compare at {compare}");
+    }
+}
+
+#[test]
+fn shared_tile_barriers_surround_the_read_loop() {
+    let program = make_cs(&tiled_loop(), [8, 8, 1], true);
+    let t = with_host_wave(32, || crate::driver::translate_program(&program).unwrap());
+    let insts = parse(&t.spirv).unwrap();
+    let positions = |op: Op| insts.iter().enumerate().filter(|(_, i)| i.op == op as u32)
+        .map(|(i, _)| i).collect::<Vec<_>>();
+    let barriers = positions(Op::ControlBarrier);
+    let loops = positions(Op::LoopMerge);
+    assert_eq!(barriers.len(), 2);
+    assert_eq!(loops.len(), 2);
+    let inner = loops[1];
+    let end = insts[inner].operands[0];
+    let merge = positions(Op::Label).into_iter().find(|&at| insts[at].operands[0] == end).unwrap();
+    assert!(loops[0] < barriers[0] && barriers[0] < inner && inner < merge && merge < barriers[1]);
+}
+
+#[test]
+fn divergent_prior_trips_cannot_share_the_tile_loop_budget() {
+    // Prepend a second scalar counter loop. Its bound is either 2 or the
+    // uninitialized system SGPR s26, which may differ between subgroups.
+    for (cmp, expected) in [(0xBF0A_8206, 2), (0xBF0A_1A06, 0)] {
+        let mut words = vec![0xBE86_0380, 0x8006_8106, cmp, 0xBF85_FFFD];
+        words.extend(tiled_loop());
+        assert_eq!(tile_barriers(&words, [8, 8, 1], 32), expected, "{cmp:x}");
+    }
+}
+
+#[test]
+fn reloaded_bound_can_alias_a_tile_producer_store() {
+    use victory_shader::native::{RootParam, RootType};
+    for store in [false, true] {
+        let mut words = tiled_loop();
+        words[11] = 0xBF0A_0804; // s_cmp_lt_u32 s4, s8
+        words[12] -= if store { 4 } else { 2 }; // include the new load and optional store in the loop
+        words.splice(11..11, [0xF408_0201, 0xFA00_0020]); // s_load_dwordx4 s[8:11], s[2:3], 0x20
+        if store {
+            // Write a UAV in the same loop. A distinct descriptor is not
+            // by itself proof that the underlying memory cannot alias.
+            words.splice(4..4, [0xE210_2000, 0x8003_0000]); // buffer_store_format_d16_x v0, v0, s[12:15], 0 idxen
+        }
+        let mut code = vec![0xF408_0301, 0xFA00_0040]; // s_load_dwordx4 s[12:15], s[2:3], 0x40
+        code.extend(words);
+        let mut p = make_cs(&code, [8, 8, 1], true);
+        p.io = StageIo::Cs(ComputeIo { rsrc2: RSRC2 | 4 << 1, threads: [8, 8, 1] });
+        p.layout = vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 2, slot: 0 }];
+        let t = with_host_wave(32, || crate::driver::translate_program(&p).unwrap());
+        assert_eq!(validate(&t.spirv), None);
+        assert_eq!(count(&t.spirv, Op::ControlBarrier), if store { 0 } else { 2 });
+    }
+}
+
+#[test]
+fn disabling_tile_sync_reproduces_the_original_emission() {
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_LDS_TILE_LOOP", "0") };
+    let n = tile_barriers(&tiled_loop(), [8, 8, 1], 32);
+    unsafe { std::env::remove_var("VICTORY_LDS_TILE_LOOP") };
+    assert_eq!(n, 0);
+}

@@ -28,6 +28,7 @@ const OP_ENTRY_POINT: u32 = 15;
 const OP_FUNCTION: u32 = 54;
 const OP_FUNCTION_END: u32 = 56;
 const OP_FUNCTION_CALL: u32 = 57;
+const OP_CONTROL_BARRIER: u32 = 224;
 const OP_PHI: u32 = 245;
 const OP_LOOP_MERGE: u32 = 246;
 const OP_SELECTION_MERGE: u32 = 247;
@@ -209,6 +210,12 @@ fn round(words: &[u32], formats: &[u32], extracts: &[(u32, u32)], done: &mut Has
         // A merge block no path reaches (`OpLabel; OpUnreachable`, laid out at the function's end) that only this loop names.
         let stub = |t: u32| label_at.get(&t).is_some_and(|&l| !inside(l) && op(l + 1) == OP_UNREACHABLE && refs.iter().filter(|&&(_, x)| x == t).all(|&(i, _)| inside(i)));
         let tr = |m: &str| if std::env::var_os("VICTORY_TYPED_UNSWITCH_TRACE").is_some() { eprintln!("unswitch loop h={h} len={}: {m}", mi - h) };
+        // A lane-dependent branch around two copies would send different
+        // invocations to different dynamic instances of a workgroup barrier.
+        if (h..mi).any(|i| op(i) == OP_CONTROL_BARRIER) {
+            tr("barrier");
+            continue;
+        }
         let [(pt, th)] = entering[..] else { tr(&format!("{} entries", entering.len())); continue };
         if th != hid || op(pt) != OP_BRANCH || !refs.iter().filter(|&&(i, _)| inside(i)).all(|&(_, t)| in_label(t) || t == mid || stub(t)) {
             tr("entry or exit shape");

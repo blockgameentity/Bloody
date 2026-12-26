@@ -199,6 +199,7 @@ const KEYED: &[&str] = &[
     "VICTORY_LANE_EXACT_LOOPS",
     // `0`: LDS barriers only at blocks post-dominating the entry (`emitter/lds_barrier.rs`).
     "VICTORY_LDS_BARRIER_UNIFORM",
+    "VICTORY_LDS_TILE_LOOP", // Synchronize split-wave tile production and reuse in uniform loops.
     "VICTORY_LANE_EXACT_WAVES",
     // `0`: a mesh position that is not finite is exported as is, not as NaN (`emitter/mesh_cull.rs`); `w`: also `|w|` < eps.
     "VICTORY_MESH_CULL",

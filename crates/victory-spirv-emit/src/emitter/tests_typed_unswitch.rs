@@ -86,6 +86,10 @@ fn set_env(name: &str, value: Option<&str>) {
 
 /// Build a loop with `n_sites` invariant typed branches and `extra_plain` padding `OpIAdd` instructions.
 fn module_with_sites(n_sites: usize, extra_plain: usize) -> (Vec<u8>, u32) {
+    dense_loop(n_sites, extra_plain, false)
+}
+
+fn dense_loop(n_sites: usize, extra_plain: usize, barrier: bool) -> (Vec<u8>, u32) {
     let mut m = Module::new();
     m.op(Op::Capability, None, None, &[Capability::Shader as u32]);
     m.op(Op::MemoryModel, None, None, &[AddressingModel::Logical as u32, MemoryModel::Glsl450 as u32]);
@@ -102,6 +106,9 @@ fn module_with_sites(n_sites: usize, extra_plain: usize) -> (Vec<u8>, u32) {
     m.op(Op::ConstantTrue, Some(boolean), Some(yes), &[]);
     m.op(Op::Constant, Some(u32_), Some(zero), &[0]);
     m.op(Op::Constant, Some(u32_), Some(one), &[1]);
+    let (scope, semantics) = (m.id(), m.id());
+    m.op(Op::Constant, Some(u32_), Some(scope), &[2]);
+    m.op(Op::Constant, Some(u32_), Some(semantics), &[0x108]);
     m.op(Op::Function, Some(u32_), Some(format), &[function_control::DONT_INLINE, fn_helper.0]);
     let (p, l) = (m.id(), m.id());
     m.op(Op::FunctionParameter, Some(u32_), Some(p), &[]);
@@ -135,6 +142,9 @@ fn module_with_sites(n_sites: usize, extra_plain: usize) -> (Vec<u8>, u32) {
         cur = join;
     }
     m.op(Op::Label, None, Some(cur), &[]);
+    if barrier {
+        m.op(Op::ControlBarrier, None, None, &[scope.0, scope.0, semantics.0]);
+    }
     let mut acc = one;
     for _ in 0..extra_plain {
         let next = m.id();
@@ -278,4 +288,14 @@ fn composite_extract_from_invariant_bounds_call_unswitches() {
     assert_eq!((report.loops, report.branches), (1, 1));
     assert_eq!(validate(&out), None, "composite-extract unswitched module must be valid");
     assert_eq!(count(&out, Op::LoopMerge), 2);
+}
+
+#[test]
+fn a_shared_tile_barrier_must_keep_one_dynamic_instance() {
+    let (input, format) = dense_loop(8, 0, true);
+    assert_eq!(validate(&input), None);
+    assert_eq!(count(&input, Op::ControlBarrier), 1);
+    let (out, report) = run(&input, &[format]);
+    assert_eq!(report.loops, 0);
+    assert_eq!(input, out);
 }

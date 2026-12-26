@@ -72,6 +72,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_LANE_EXACT_LOOPS",
     // `0`: LDS barriers only at blocks post-dominating the entry (`emitter/lds_barrier.rs`).
     "VICTORY_LDS_BARRIER_UNIFORM",
+    "VICTORY_LDS_TILE_LOOP", // Synchronize split-wave tile production and reuse in uniform loops.
     "VICTORY_LANE_EXACT_WAVES",
     "VICTORY_CLASS_CONST",
     "VICTORY_READFIRST_PURE",
