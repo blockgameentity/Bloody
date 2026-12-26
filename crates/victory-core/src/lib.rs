@@ -16,6 +16,8 @@ pub mod ab;
 /// `VICTORY_ARENA_MAX`: how many glibc malloc arenas this process may make.
 pub mod arena;
 pub mod heap_sample;
+/// `VICTORY_HOST_SLIM=1`: the cuts of our own host memory.
+pub mod slim;
 pub mod config;
 /// `VICTORY_CRIT_PATH=1`: the critical-path event recorder and its file format.
 pub mod critpath;

@@ -221,11 +221,19 @@ fn register(l: &Local) {
         return;
     }
     let tid = rings.len() as u16;
-    let ring: &'static Ring = Box::leak(Box::new(Ring::new(RING_EVENTS)));
+    static LAZY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| crate::slim::wanted("VICTORY_CRIT_RING_LAZY"));
+    let ring = if *LAZY { Ring::lazy(RING_EVENTS) } else { Ring::new(RING_EVENTS) };
+    let ring: &'static Ring = Box::leak(Box::new(ring));
     let name = std::thread::current().name().map_or_else(|| format!("unnamed-{tid}"), str::to_owned);
     rings.push(Registered { tid, name, ring, cursor: 0, named: false, os_tid: wchan::os_tid() });
     l.tid.set(tid);
     l.ring.set(Some(ring));
+}
+
+/// Rings made and the bytes of them in memory, for the counters.
+pub fn ring_memory() -> (u64, u64) {
+    let rings = RINGS.lock();
+    (rings.len() as u64, rings.iter().map(|r| r.ring.resident() as u64).sum())
 }
 
 /// This thread's small id (registering it), or [`NO_THREAD`] when off.

@@ -13,7 +13,7 @@ use super::event::Event;
 struct Slot([AtomicU64; 8]);
 
 pub struct Ring {
-    slots: Box<[Slot]>,
+    slots: Slots,
     mask: u64,
     /// Events written so far (the next index). Written by the owner only.
     head: AtomicU64,
@@ -28,12 +28,79 @@ pub struct Read {
     pub next: u64,
 }
 
+/// The slots: written when made, or pages the kernel hands out as events are written (never given back: a ring lives
+/// as long as the process).
+enum Slots {
+    Written(Box<[Slot]>),
+    Lazy(&'static [Slot]),
+}
+
+impl std::ops::Deref for Slots {
+    type Target = [Slot];
+
+    #[inline]
+    fn deref(&self) -> &[Slot] {
+        match self {
+            Slots::Written(s) => s,
+            Slots::Lazy(s) => s,
+        }
+    }
+}
+
+/// `cap` empty slots nobody has written yet. A mapping of its own: an allocator may hand out used memory and clear it.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn untouched(cap: usize) -> Option<&'static [Slot]> {
+    let bytes = cap.checked_mul(size_of::<Slot>())?;
+    // SAFETY: a new private anonymous mapping, zeroed and page aligned (a slot asks for 64); all-zero bytes are eight
+    // atomics of 0; it is never unmapped, so `'static` holds.
+    unsafe {
+        let p = libc::mmap(
+            std::ptr::null_mut(),
+            bytes,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if p == libc::MAP_FAILED {
+            return None;
+        }
+        // A huge page would back the whole ring at its first event.
+        libc::madvise(p, bytes, libc::MADV_NOHUGEPAGE);
+        Some(std::slice::from_raw_parts(p.cast::<Slot>(), cap))
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn untouched(_cap: usize) -> Option<&'static [Slot]> {
+    None
+}
+
 impl Ring {
     /// A ring of at least `capacity` events (rounded up to a power of two, at least 2).
     pub fn new(capacity: usize) -> Ring {
         let cap = capacity.max(2).next_power_of_two();
         let slots: Vec<Slot> = (0..cap).map(|_| Slot(Default::default())).collect();
-        Ring { slots: slots.into_boxed_slice(), mask: cap as u64 - 1, head: AtomicU64::new(0) }
+        Ring { slots: Slots::Written(slots.into_boxed_slice()), mask: cap as u64 - 1, head: AtomicU64::new(0) }
+    }
+
+    /// The same ring, its memory taken page by page as events are written and never given back
+    /// (`VICTORY_CRIT_RING_LAZY=1`: most threads of a run write a few hundred events, a ring is 1 MiB).
+    pub fn lazy(capacity: usize) -> Ring {
+        let cap = capacity.max(2).next_power_of_two();
+        match untouched(cap) {
+            Some(s) => Ring { slots: Slots::Lazy(s), mask: cap as u64 - 1, head: AtomicU64::new(0) },
+            None => Ring::new(cap),
+        }
+    }
+
+    /// Bytes of slots in memory: all of them, or those written so far.
+    pub fn resident(&self) -> usize {
+        let all = self.slots.len() * size_of::<Slot>();
+        match self.slots {
+            Slots::Written(_) => all,
+            Slots::Lazy(_) => (self.written() as usize).saturating_mul(size_of::<Slot>()).next_multiple_of(4096).min(all),
+        }
     }
 
     pub fn capacity(&self) -> usize {
@@ -78,5 +145,15 @@ impl Ring {
         let torn = (safe_from - start) as usize;
         events.drain(..torn.min(events.len()));
         Read { events, lost: safe_from.saturating_sub(from), next: end }
+    }
+
+    /// Pages of the slots the kernel has in memory.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn resident_pages(&self) -> usize {
+        let mut pages = vec![0u8; (self.slots.len() * size_of::<Slot>()).div_ceil(4096)];
+        // SAFETY: the range is the ring's own page-aligned mapping and `pages` has a byte for each page.
+        let r = unsafe { libc::mincore(self.slots.as_ptr().cast_mut().cast(), pages.len() * 4096, pages.as_mut_ptr()) };
+        assert_eq!(r, 0);
+        pages.iter().filter(|p| **p & 1 != 0).count()
     }
 }

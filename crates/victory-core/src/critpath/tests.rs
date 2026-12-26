@@ -313,3 +313,31 @@ fn a_fault_wait_names_its_family_the_faulting_instruction_and_the_service_thread
     assert!(w.c >= w.a && w.c <= w.t, "the answer's stamp lies inside the park");
     assert_eq!(unpack_site(w.d as u32), (0, 0x1234));
 }
+
+/// A lazy ring gives what a written one gives, wrapped or not.
+#[test]
+fn a_lazy_ring_reads_like_a_written_one() {
+    let (a, b) = (Ring::new(64), Ring::lazy(64));
+    for n in 0..200u64 {
+        for r in [&a, &b] {
+            r.push(&Event::from_words([n, n * 3, 0, n, 0, 0, 0, 0]));
+        }
+        let (x, y) = (a.read_from(n / 2), b.read_from(n / 2));
+        assert_eq!((x.lost, x.next, x.events.len()), (y.lost, y.next, y.events.len()));
+        assert!(x.events.iter().zip(&y.events).all(|(x, y)| x.words() == y.words()));
+    }
+    assert_eq!((a.capacity(), b.capacity()), (64, 64));
+}
+
+/// The point of it: a ring few events went into holds the pages of those events.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lazy_ring_holds_only_the_pages_written() {
+    let ring = Ring::lazy(RING_EVENTS);
+    assert_eq!(ring.resident_pages(), 0);
+    for n in 0..100u64 {
+        ring.push(&Event::from_words([n; 8]));
+    }
+    assert_eq!((ring.resident_pages(), ring.resident()), (2, 8192));
+    assert_eq!(Ring::new(RING_EVENTS).resident(), 1 << 20);
+}
