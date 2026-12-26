@@ -117,8 +117,8 @@ fn keeps_way_back(len: u64, cause: Cause) -> bool {
 
 /// A shadow over `[start, start + len)` went home for `cause`. No lock is held.
 pub(super) fn went_home(start: u64, len: u64, cause: Cause) {
-    if mode() == Mode::Home && keeps_way_back(len, cause) {
-        super::CANDS.lock().went_home((start, len));
+    if mode() == Mode::Home {
+        super::CANDS.lock().went_home_for((start, len), cause);
     }
 }
 
@@ -135,6 +135,15 @@ impl Cands {
             TURNED_AWAY.fetch_add(1, Relaxed);
         }
         takes
+    }
+
+    /// Keeps the way back of `range`, or ends it: a store by the CPU after an earlier edge write shows whose memory it is.
+    fn went_home_for(&mut self, range: (u64, u64), cause: Cause) {
+        if keeps_way_back(range.1, cause) {
+            self.went_home(range);
+        } else if matches!(cause, Cause::Cpu { write: true, .. }) {
+            self.home.remove(&range);
+        }
     }
 
     /// `range` is taken from now on, however full the table is.
@@ -360,6 +369,20 @@ mod tests {
         for cause in [Cause::Cpu { write: true, ours: false }, Cause::Cpu { write: false, ours: false }, Cause::Straddle, Cause::Remap] {
             assert!(!keeps_way_back(R.1, cause));
         }
+    }
+
+    #[test]
+    fn a_store_by_the_cpu_ends_the_way_back_an_edge_write_gave() {
+        let mut c = full();
+        c.went_home_for(R, Cause::EdgeWrite);
+        for cause in [Cause::Cpu { write: false, ours: false }, Cause::Straddle, Cause::Remap] {
+            c.went_home_for(R, cause);
+            assert!(c.takes(R), "{cause:?} says nothing of who writes it");
+        }
+        c.went_home_for(R, Cause::Cpu { write: true, ours: false });
+        assert!(!c.takes(R));
+        c.went_home_for(R, Cause::EdgeWrite);
+        assert!(c.takes(R));
     }
 
     #[test]
