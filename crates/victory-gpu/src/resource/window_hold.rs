@@ -121,13 +121,13 @@ static CAPPED: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 thread_local! {
     /// Tests: the switch, on this thread only.
-    pub(crate) static TEST_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static TEST_ON: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 fn on() -> bool {
     #[cfg(test)]
-    if TEST_ON.with(std::cell::Cell::get) {
-        return true;
+    if let Some(on) = TEST_ON.with(std::cell::Cell::get) {
+        return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_WINDOW_HOLD").is_none_or(|v| v != "0"))

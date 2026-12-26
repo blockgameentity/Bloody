@@ -153,13 +153,16 @@ fn a_window_is_held_a_bounded_number_of_times() {
 struct On;
 impl On {
     fn new() -> On {
-        TEST_ON.with(|c| c.set(true));
+        On::set(true)
+    }
+    fn set(on: bool) -> On {
+        TEST_ON.with(|c| c.set(Some(on)));
         On
     }
 }
 impl Drop for On {
     fn drop(&mut self) {
-        TEST_ON.with(|c| c.set(false));
+        TEST_ON.with(|c| c.set(None));
     }
 }
 
@@ -178,6 +181,7 @@ fn chunk(va: u64, len: u64) {
 fn the_run_table_keeps_a_published_window_only_with_the_switch() {
     let _serial = crate::test_serial::lock();
     let (va, w, len) = (0x7a40_0000_0000u64, 0x7a40_0010_0550u64, 0x2_0000u64);
+    let off = On::set(false);
     devmem_publish(w, len, 5, 0xe500_0000_0050, 0x50);
     chunk(va, 1 << 21);
     assert_eq!(
@@ -188,6 +192,7 @@ fn the_run_table_keeps_a_published_window_only_with_the_switch() {
     devmem_retract(w, len, true);
     retire_imports(va, va + (1 << 21));
 
+    drop(off);
     let _on = On::new();
     devmem_publish(w, len, 5, 0xe500_0000_0050, 0x50);
     chunk(va, 1 << 21);

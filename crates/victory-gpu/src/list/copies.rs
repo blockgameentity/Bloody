@@ -63,6 +63,7 @@ pub(crate) extern "win64" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+#[inline(never)] // One address: `free_hooks` tests the tables by it.
 pub(crate) extern "win64" fn resolve(
     this: This,
     dst: This,
