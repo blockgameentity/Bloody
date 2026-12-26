@@ -260,7 +260,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_LITERAL_MASK",
     // `0`: V# dword 2 / T# words 1..=5 from a table slot are memory's, not count / shape (`counted_views.rs`, `tsharp.rs`).
     "VICTORY_COUNTED_VIEWS", "VICTORY_TSHARP_FIELDS",
-    // `1`: proven f32-only `s_buffer_load_dwordx8` constants are not rewritten as T#s (`tsharp_reads.rs`).
+    // `1`: proven `s_buffer_load_dwordx8` constants (f32, table index) are not rewritten as T#s (`tsharp_reads.rs`).
     "VICTORY_TSHARP_CONSTANTS",
     // `0`: no per-program GFX10 code replacements (`victory_shader::code_patch`); `all`: also the opt-in ones.
     "VICTORY_CODE_PATCH",

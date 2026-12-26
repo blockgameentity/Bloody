@@ -98,6 +98,7 @@ mod whole_wave_ab;
 mod tests_carry_mask;
 mod mask_write_census;
 mod tsharp_census;
+mod tsharp_excluded;
 mod tests_tsharp_archdiff;
 mod wave_info;
 mod report;

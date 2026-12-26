@@ -21,9 +21,11 @@ use victory_shader::ir::{Exit, Inst, Program, Reg, Value};
 
 use super::names::dwords;
 use super::operands::const_value;
+use super::tsharp_index::is_table_index;
 
 /// `VICTORY_TSHARP_CONSTANTS` (off unless `1`): exclude `s_buffer_load_dwordx8` loads
-/// positively proven to be consumed only as `f32` numeric operands.
+/// positively proven to be consumed only as `f32` numeric operands, or as those and a table
+/// index (`tsharp_index.rs`).
 pub(crate) fn deflate_constants() -> bool {
     std::env::var_os("VICTORY_TSHARP_CONSTANTS").is_some_and(|v| v == "1")
 }
@@ -57,8 +59,10 @@ pub struct DescLoad {
     pub as_buffer: bool,
     /// True for an `s_buffer_load_dwordx8` with at least one `f32` numeric consumer and
     /// every reachable use positively proven `f32` numeric (no phis, spills, indirects,
-    /// descriptor uses, or non-`f32` consumers).
+    /// descriptor uses, or non-`f32` consumers but a table index of another word, `tsharp_index.rs`).
     pub proven_numeric_const: bool,
+    /// Bit `k`: word `k` was let through by the table-index rule (`tsharp_index.rs`).
+    pub index_words: u8,
     pub reads: Vec<NumericRead>,
 }
 
@@ -145,7 +149,7 @@ pub fn analyse(p: &Program) -> Vec<DescLoad> {
     analyse_with(p, deflate_constants())
 }
 
-pub(super) fn analyse_with(p: &Program, prove_constants: bool) -> Vec<DescLoad> {
+pub(crate) fn analyse_with(p: &Program, prove_constants: bool) -> Vec<DescLoad> {
     let mut loads: Vec<DescLoad> = Vec::new();
     let mut by_offset: HashMap<usize, usize> = HashMap::new();
     let mut origin: HashMap<Value, (usize, u8)> = HashMap::new();
@@ -315,7 +319,8 @@ fn is_proven_f32_use(inst: &Inst, reg: Reg) -> bool {
 }
 
 /// Proves `s_buffer_load_dwordx8` loads are plain `f32` constants; bails conservatively on any
-/// indirect control flow, M0-relative register access, phi, spill, implicit preserve, or non-`f32` use.
+/// indirect control flow, M0-relative register access, phi, spill, implicit preserve, or non-`f32` use
+/// other than the table index of `tsharp_index.rs` (its conditions are listed there).
 fn prove_numeric_constants(p: &Program, by_offset: &HashMap<usize, usize>, loads: &mut [DescLoad]) {
     let candidate: Vec<bool> = loads
         .iter()
@@ -336,8 +341,11 @@ fn prove_numeric_constants(p: &Program, by_offset: &HashMap<usize, usize>, loads
         }
     }
     let mut disqualified = vec![false; loads.len()];
-    let mut numeric_uses = vec![0usize; loads.len()];
+    // Bit `k`: word `k` has a proven `f32` use / is a table index.
+    let mut f32_words = vec![0u8; loads.len()];
+    let mut index_words = vec![0u8; loads.len()];
     let mut origin: HashMap<Value, usize> = HashMap::new();
+    let mut word_of: HashMap<Value, u8> = HashMap::new();
     for block in &p.blocks {
         for inst in &block.insts {
             let Some(&at) = by_offset.get(&inst.machine.offset) else { continue };
@@ -372,6 +380,7 @@ fn prove_numeric_constants(p: &Program, by_offset: &HashMap<usize, usize>, loads
                     continue;
                 }
                 seen_mask |= bit;
+                word_of.insert(val, r - load.code);
                 if let Some(prev) = origin.insert(val, at)
                     && prev != at
                 {
@@ -400,6 +409,9 @@ fn prove_numeric_constants(p: &Program, by_offset: &HashMap<usize, usize>, loads
                         }
                         None => {
                             origin.insert(dv, at);
+                            if let Some(&w) = word_of.get(&sv) {
+                                word_of.insert(dv, w);
+                            }
                             changed = true;
                         }
                     }
@@ -438,8 +450,14 @@ fn prove_numeric_constants(p: &Program, by_offset: &HashMap<usize, usize>, loads
                 if copy_pairs.is_some_and(|pairs| pairs.iter().flatten().any(|&(sv, _)| sv == val)) {
                     continue;
                 }
+                let Some(&word) = word_of.get(&val) else {
+                    disqualified[at] = true;
+                    continue;
+                };
                 if is_proven_f32_use(inst, reg) {
-                    numeric_uses[at] = numeric_uses[at].saturating_add(1);
+                    f32_words[at] |= 1 << word;
+                } else if !disqualified[at] && is_table_index(p, inst, word, val) {
+                    index_words[at] |= 1 << word;
                 } else {
                     disqualified[at] = true;
                 }
@@ -447,8 +465,9 @@ fn prove_numeric_constants(p: &Program, by_offset: &HashMap<usize, usize>, loads
         }
     }
     for (at, load) in loads.iter_mut().enumerate() {
-        if candidate[at] && !disqualified[at] && numeric_uses[at] > 0 {
+        if candidate[at] && !disqualified[at] && f32_words[at] & !index_words[at] != 0 {
             load.proven_numeric_const = true;
+            load.index_words = index_words[at];
         }
     }
 }

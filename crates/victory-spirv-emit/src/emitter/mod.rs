@@ -256,10 +256,13 @@ mod lds;
 mod lds_access;
 mod lds_size;
 mod counted_views;
+mod tsharp_index;
 pub(crate) mod tsharp_reads;
 mod tsharp;
 #[cfg(test)]
 mod tests_tsharp;
+#[cfg(test)]
+mod tests_tsharp_index;
 #[cfg(test)]
 mod tests_counted_views;
 mod lds_barrier;

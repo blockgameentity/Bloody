@@ -291,7 +291,7 @@ const KEYED: &[&str] = &[
     "VICTORY_COUNTED_VIEWS",
     // `0`: words 1..=5 of a T# a program reads as numbers are the stamp's, not the image's shape (`tsharp.rs`).
     "VICTORY_TSHARP_FIELDS",
-    // `1`: proven f32-only `s_buffer_load_dwordx8` constants are not rewritten as T#s (`tsharp_reads.rs`).
+    // `1`: proven `s_buffer_load_dwordx8` constants (f32, table index) are not rewritten as T#s (`tsharp_reads.rs`).
     "VICTORY_TSHARP_CONSTANTS",
     // `0`: no per-program GFX10 code replacements (`victory_shader::code_patch`); `all`: also the opt-in ones.
     "VICTORY_CODE_PATCH",

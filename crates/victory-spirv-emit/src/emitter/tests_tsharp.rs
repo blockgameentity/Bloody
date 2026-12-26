@@ -10,7 +10,7 @@ use victory_shader::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootT
 use super::sim::{self, Val, mem::Hooks};
 
 const TABLE: u64 = 0x7100_0000;
-const TAG: u32 = 0x4549_5676;
+pub(super) const TAG: u32 = 0x4549_5676;
 
 fn layout() -> Vec<RootParam> {
     vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 0, slot: 0 }]
@@ -49,7 +49,7 @@ fn program(dim: u32) -> NativeProgram {
     }
 }
 
-struct Slot {
+pub(super) struct Slot {
     bytes: BTreeMap<u64, u8>,
     /// `(width, height, depth or layers, levels)` the image query answers.
     shape: [u32; 4],
@@ -225,7 +225,7 @@ fn a_t_sharp_taken_only_by_stores_still_declares_the_queried_alias() {
 
 const DATA: u64 = 0x7300_0000;
 
-fn sbuf_program(tail: &[u32]) -> NativeProgram {
+pub(super) fn sbuf_program(tail: &[u32]) -> NativeProgram {
     let mut words = vec![
         0xBE84_0300, 0xBE85_0380, // s4 = s0, s5 = 0
         0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
@@ -237,7 +237,7 @@ fn sbuf_program(tail: &[u32]) -> NativeProgram {
     NativeProgram { vgprs: 24, code: words.iter().flat_map(|w| w.to_le_bytes()).collect(), ..program(1) }
 }
 
-fn sbuf_load(tail: &[u32]) -> super::tsharp_reads::DescLoad {
+pub(super) fn sbuf_load(tail: &[u32]) -> super::tsharp_reads::DescLoad {
     let p = victory_shader::spill::build(&sbuf_program(tail)).expect("builds");
     super::tsharp_reads::analyse_with(&p, true)
         .into_iter()
@@ -245,7 +245,7 @@ fn sbuf_load(tail: &[u32]) -> super::tsharp_reads::DescLoad {
         .expect("the s_buffer_load_dwordx8 load")
 }
 
-fn with_constants_switch<T>(fields_on: bool, const_on: bool, body: impl FnOnce() -> T) -> T {
+pub(super) fn with_constants_switch<T>(fields_on: bool, const_on: bool, body: impl FnOnce() -> T) -> T {
     static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let _guard = LOCK.lock();
     let before = std::env::var_os("VICTORY_TSHARP_CONSTANTS");
@@ -262,7 +262,7 @@ fn with_constants_switch<T>(fields_on: bool, const_on: bool, body: impl FnOnce()
     out
 }
 
-fn stamped_const_slot(words: &[u32; 8]) -> Slot {
+pub(super) fn stamped_const_slot(words: &[u32; 8]) -> Slot {
     let vsharp = [TAG, 0, 0, 32, DATA as u32, (DATA >> 32) as u32, 0, 0];
     let mut bytes = BTreeMap::new();
     for (base, src) in [(TABLE, &vsharp), (DATA, words)] {
@@ -275,7 +275,7 @@ fn stamped_const_slot(words: &[u32; 8]) -> Slot {
     Slot { bytes, shape: [1000, 600, 1, 10] }
 }
 
-fn fma_s16_s17() -> Vec<u32> {
+pub(super) fn fma_s16_s17() -> Vec<u32> {
     let mut t = super::tests_valu::vop3(0x14b, 0, [16, 242, 244]); // v_fma_f32 v0, s16, 1.0, 2.0
     t.extend(super::tests_valu::vop3(0x14b, 1, [17, 242, 244])); // v_fma_f32 v1, s17, 1.0, 2.0
     t
