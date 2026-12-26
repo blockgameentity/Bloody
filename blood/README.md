@@ -1,6 +1,6 @@
 # Blood trial
 
-A test of [Blood](https://blood-lang.org) 0.0.19 (early pre-alpha) on three questions: a real kernel (texture detiling,
+A test of [Blood](https://blood-lang.org) 0.0.19 (early pre-alpha; the kernels build with 0.0.23 since 2026-12-26) on three questions: a real kernel (texture detiling,
 `victory_formats::texture::Layout::detile`, one thread), calls in the title's Windows convention, and compile time at 50,000 lines.
 
 - `kernels/detile.blood`: the Rust walk ported as it is.
@@ -12,7 +12,8 @@ A test of [Blood](https://blood-lang.org) 0.0.19 (early pre-alpha) on three ques
 - `crates/victory-blood`: builds the Blood library (`build.rs`), calls it through the C ABI, checks it and times it.
 
 ```sh
-sh install.sh --version 0.0.19      # from the Blood repository, into ~/.blood
+blood toolchain install 0.0.23      # beside the installed one, in ~/.blood; the first time: install.sh of the Blood repository
+blood toolchain default 0.0.23      # `package.blood` pins the same version: move both together
 scripts/shell cargo nextest run -p victory-blood
 scripts/shell cargo bench -p victory-blood
 ```
