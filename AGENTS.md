@@ -448,6 +448,10 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **Indexed register moves (2026-12-26, `VICTORY_MOVREL_NARROW=1`, off, keyed; never run on a device).** `v_movrels/v_movreld` chose among every register up to the program's last, in a loop over the lanes' indices.
   With the switch each lane uses its own index at once (`movrel_own.rs`) and only registers the index can name stay (`movrel_range.rs`). `61cbb9df` CS_PrescalarizeLightLoop: 12 of 33 registers, 142 -> 100 selects, both lane loops gone; needs a warm.
   Of 23 archive programs with such a move 11 change (7 compute, 4 `MS_VS_OctaSLOD*` mesh; 0 of 3 pixel).
+- **`VICTORY_BOUNDS_UNSWITCH=outer` (2026-12-26, off, keyed; CPU-proved only, never run on a device; needs a warm):** a loop that tests the sizes of views it does not change is
+  emitted twice, loops inside it included, and one test before it picks the copy without those tests (`=1`: innermost loops only, measured before as no gain). In the march loop of `30c0886e` 181 -> 1
+  address selects a trip; the console makes no such test in code. 22 of 1,327 compute programs under 12,000 bytes change, and `30c0886e`, `390928c0`, `627e7923`, `e93df671`. SPIR-V of a changed program grows by
+  up to 85 %. Judge it by `--ab-variants`: the longest path of `scripts/sass` runs through the slow copy.
 - **What a keyed switch changes in the archive (2026-12-26):** `CENSUS_OFF='VAR=0' CENSUS_ON='VAR=1' cargo nextest run -p victory-spirv-emit --lib switch_census --no-capture` lists every program it changes with
   its counts, `spirv-val`, old against new on seeded workgroups and against the console. `CENSUS_CODE=0..12000` leaves the giants out; more switches at the top of `archdiff/tests_switch_census.rs`.
 - **Refused loads read a zero page, and compares with a known answer are gone (2026-12-25, `VICTORY_ZERO_REDIRECT`, `VICTORY_KNOWN_RANGE`, default on, keyed;

@@ -61,6 +61,11 @@ impl Made {
 /// `acc = 0; for (i = 0; i < trips; i++) { groups x { p = reach_ok ? load : 0; acc = acc * 3 + (part_ok ? p : 0) + (size > 171 ?
 /// p : 7) } if (i == 5) break; } out = acc + i`. `inside`: the size is read again on every trip. `extra` goes into the body.
 fn module(groups: usize, inside: bool, extra: &[u32]) -> Vec<u8> {
+    module_with(groups, inside, extra, BODY)
+}
+
+/// The same; `extra` ends in the block `tail`.
+fn module_with(groups: usize, inside: bool, extra: &[u32], tail: u32) -> Vec<u8> {
     let mut m = Made { w: vec![0x0723_0203, 0x0001_0300, 0, 0, 0], next: FIRST };
     let sum = m.fresh();
     m.op(Op::Capability, &[1]);
@@ -111,7 +116,7 @@ fn module(groups: usize, inside: bool, extra: &[u32]) -> Vec<u8> {
         size = m.value(Op::Load, U32, &[SIZE]);
         part_ok = m.value(Op::ULessThanEqual, BOOL, &[PART_END, size]);
     }
-    let (mut block, mut so_far) = (BODY, acc);
+    let (mut block, mut so_far) = (tail, acc);
     for _ in 0..groups {
         let (load, join) = (m.fresh(), m.fresh());
         let guard = if inside { part_ok } else { reach_ok };
@@ -163,6 +168,7 @@ fn execute(module: &[u8], [size, reach, trips]: [u32; 3]) -> Ran {
     let (w, insts) = to_words(module).expect("words");
     let memory = HashMap::from([(SIZE, size), (REACH, reach), (TRIPS, trips), (DATA, 0x0123_4567)]);
     let mut v: HashMap<u32, u32> = HashMap::new();
+    let mut pairs: HashMap<u32, [u32; 2]> = HashMap::new();
     let mut labels = HashMap::new();
     for (k, &i) in insts.iter().enumerate() {
         let o = ops_of(&w, i);
@@ -204,6 +210,11 @@ fn execute(module: &[u8], [size, reach, trips]: [u32; 3]) -> Ran {
             OP_UGT => Some(u32::from(value(2) > value(3))),
             OP_LOGICAL_AND => Some(value(2) & value(3)),
             OP_COPY_OBJECT => Some(value(2)),
+            _ if op == Op::CompositeConstruct as u32 => {
+                pairs.insert(o[1], [value(2), value(3)]);
+                None
+            }
+            OP_EXTRACT => Some(pairs[&o[2]][o[3] as usize]),
             OP_SELECT => {
                 ran.selects += 1;
                 Some(value(if value(2) != 0 { 3 } else { 4 }))
@@ -241,6 +252,113 @@ fn on() {
     unsafe { std::env::set_var("VICTORY_BOUNDS_UNSWITCH", "1") };
 }
 
+/// Values of [`module`]'s entry block.
+const TRIPS_READ: u32 = 103;
+const PART_OK: u32 = 107;
+/// Labels and values of what the tests put into the body.
+const SUB: [u32; 9] = [12, 13, 14, 15, 16, 17, 18, 19, 26];
+
+/// `for (j = 0; j < 2; j++) { out = part_ok ? j : 7 }`, and the block it ends in.
+fn inner_loop() -> (Vec<u32>, u32) {
+    let [head, body, next, after, j, j_next, more, word, _] = SUB;
+    let mut m = Made { w: Vec::new(), next: 0 };
+    m.op(Op::Branch, &[head]);
+    m.op(Op::Label, &[head]);
+    m.op(Op::Phi, &[U32, j, num(0), BODY, j_next, next]);
+    m.op(Op::ULessThan, &[BOOL, more, j, num(2)]);
+    m.op(Op::LoopMerge, &[after, next, 0]);
+    m.op(Op::BranchConditional, &[more, body, after]);
+    m.op(Op::Label, &[body]);
+    m.op(Op::Select, &[U32, word, PART_OK, j, num(7)]);
+    m.op(Op::Store, &[OUT, word]);
+    m.op(Op::Branch, &[next]);
+    m.op(Op::Label, &[next]);
+    m.op(Op::IAdd, &[U32, j_next, j, num(1)]);
+    m.op(Op::Branch, &[head]);
+    m.op(Op::Label, &[after]);
+    (m.w, after)
+}
+
+/// A third size (the trips) tested behind `trips == 1`, and the block it ends in; `always`: on every trip.
+fn side_path(always: bool) -> (Vec<u32>, u32) {
+    let [side, after, once, ok, word, ..] = SUB;
+    let mut m = Made { w: Vec::new(), next: 0 };
+    let test = |m: &mut Made| {
+        m.op(Op::UGreaterThan, &[BOOL, ok, TRIPS_READ, LAST]);
+        m.op(Op::Select, &[U32, word, ok, num(1), num(7)]);
+        m.op(Op::Store, &[OUT, word]);
+    };
+    if always {
+        test(&mut m);
+    }
+    m.op(Op::IEqual, &[BOOL, once, TRIPS_READ, num(1)]);
+    m.op(Op::SelectionMerge, &[after, 0]);
+    m.op(Op::BranchConditional, &[once, side, after]);
+    m.op(Op::Label, &[side]);
+    if !always {
+        test(&mut m);
+    }
+    m.op(Op::Branch, &[after]);
+    m.op(Op::Label, &[after]);
+    (m.w, after)
+}
+
+/// The compares of the test before the loop.
+fn asked(module: &[u8]) -> usize {
+    let (_, insts) = to_words(module).expect("words");
+    let label = insts.iter().skip_while(|i| i.op != OP_LABEL).skip(1).position(|i| i.op == OP_LABEL).expect("a second block");
+    let first = insts.iter().position(|i| i.op == OP_LABEL).expect("a block") + 1 + label;
+    insts[first + 1..].iter().take_while(|i| i.op != OP_SELECTION_MERGE).filter(|i| i.op != OP_LOGICAL_AND).count()
+}
+
+#[test]
+fn outer_copies_a_loop_with_the_loops_in_it() {
+    let (extra, tail) = inner_loop();
+    let old = module_with(3, false, &extra, tail);
+    assert_eq!(validate(&old), None);
+    assert_eq!(run(&old, Mode::Inner), (old.clone(), 0), "neither loop alone qualifies");
+    // SAFETY: as in `on`.
+    unsafe { std::env::set_var("VICTORY_BOUNDS_UNSWITCH", "outer") };
+    let mut new = old.clone();
+    apply(&mut new);
+    assert_eq!(validate(&new), None);
+    assert_eq!(count(&new, Op::LoopMerge), 4, "two loops twice, none a third time");
+    for size in [0, 147, 148, 163, 164, 171, 172, u32::MAX] {
+        for reach in [0, 207, 208, u32::MAX] {
+            for trips in [0, 1, 3, 9] {
+                let given = [size, reach, trips];
+                let (was, is) = (execute(&old, given), execute(&new, given));
+                assert_eq!((is.out, is.loads), (was.out, was.loads), "{given:?}");
+                let fast = size >= 172 && reach >= 208;
+                assert_eq!(is.selects, if fast { 1 } else { was.selects }, "{given:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn outer_asks_only_for_sizes_of_every_trip() {
+    for (always, compares) in [(false, 2), (true, 3)] {
+        let (extra, tail) = side_path(always);
+        let old = module_with(3, false, &extra, tail);
+        assert_eq!(validate(&old), None);
+        let (new, loops) = run(&old, Mode::Outer);
+        assert_eq!(loops, 1);
+        assert_eq!(validate(&new), None);
+        assert_eq!(asked(&new), compares, "always: {always}");
+        for trips in [0, 1, 3] {
+            for size in [171, 172] {
+                let given = [size, 208, trips];
+                let (was, is) = (execute(&old, given), execute(&new, given));
+                assert_eq!((is.out, is.loads), (was.out, was.loads), "{given:?}");
+            }
+        }
+        // The side path keeps its one select; the rest of the loop has none.
+        let is = execute(&new, [172, 208, 1]);
+        assert_eq!(is.selects, if always { execute(&old, [172, 208, 1]).selects } else { 2 });
+    }
+}
+
 fn count(module: &[u8], op: Op) -> usize {
     to_words(module).expect("words").1.iter().filter(|i| i.op == op as u32).count()
 }
@@ -271,7 +389,7 @@ fn the_same_words_and_loads_for_every_size() {
 #[test]
 fn one_compare_a_size_stands_before_the_loop() {
     let old = module(3, false, &[]);
-    let (new, loops) = run(&old);
+    let (new, loops) = run(&old, Mode::Inner);
     assert_eq!(loops, 1);
     assert_eq!(validate(&new), None);
     let (w, insts) = to_words(&new).expect("words");
@@ -283,7 +401,7 @@ fn one_compare_a_size_stands_before_the_loop() {
     assert_eq!([ops_of(&w, entry[0])[3], ops_of(&w, entry[1])[3]], [LAST, REACH_END], "the largest end of each size");
     assert_eq!(count(&new, Op::Decorate), 2, "the copy keeps its decorations");
     // The same module again, and nothing left to do.
-    assert_eq!(run(&old).0, new);
+    assert_eq!(run(&old, Mode::Inner).0, new);
 }
 
 #[test]
@@ -304,6 +422,132 @@ fn what_does_not_qualify_stays() {
         ("lanes in different copies would miss each other at the barrier", module(3, false, &encode(224, &[num(2), num(2), num(0)]))),
     ] {
         assert_eq!(validate(&m), None, "{why}");
-        assert_eq!(run(&m), (m.clone(), 0), "{why}");
+        assert_eq!(run(&m, Mode::Inner), (m.clone(), 0), "{why}");
+    }
+}
+
+/// `module` with `global` before its functions, `entry` at the end of the entry block, and each instruction passed by `edit`.
+fn patched(module: &[u8], global: &[u32], entry: &[u32], mut edit: impl FnMut(u32, &mut Vec<u32>) -> u32) -> Vec<u8> {
+    let (w, insts) = to_words(module).expect("words");
+    let mut out = w[..5].to_vec();
+    let (mut functions, mut blocks) = (0, 0);
+    for &i in &insts {
+        if i.op == OP_FUNCTION {
+            functions += 1;
+            if functions == 1 {
+                out.extend(global);
+            }
+        }
+        if i.op == OP_BRANCH && blocks == 0 {
+            blocks = 1;
+            out.extend(entry);
+        }
+        let mut o = ops_of(&w, i).to_vec();
+        let op = edit(i.op, &mut o);
+        out.extend(encode(op, &o));
+    }
+    to_bytes(&out)
+}
+
+/// Values of [`module`]'s entry block, and ids for what the tests below add.
+const SIZE_READ: u32 = 101;
+const REACH_READ: u32 = 102;
+const PAIR_TYPE: u32 = 27;
+const PAIR: u32 = 28;
+
+#[test]
+fn a_field_taken_in_the_loop_of_a_record_read_before_it_counts() {
+    let field = SUB[0];
+    let extract = encode(OP_EXTRACT, &[U32, field, PAIR, 0]);
+    let old = patched(
+        &module(3, false, &extract),
+        &encode(Op::TypeVector as u32, &[PAIR_TYPE, U32, 2]),
+        &encode(Op::CompositeConstruct as u32, &[PAIR_TYPE, PAIR, SIZE_READ, REACH_READ]),
+        |op, o| {
+            if op == OP_UGT && o[3] == LAST {
+                o[2] = field;
+            }
+            op
+        },
+    );
+    assert_eq!(validate(&old), None);
+    for mode in [Mode::Inner, Mode::Outer] {
+        let (new, loops) = run(&old, mode);
+        assert_eq!(loops, 1);
+        assert_eq!(validate(&new), None);
+        for size in [0, 148, 164, 171, 172, u32::MAX] {
+            for reach in [207, 208] {
+                let given = [size, reach, 3];
+                let (was, is) = (execute(&old, given), execute(&new, given));
+                assert_eq!((is.out, is.loads), (was.out, was.loads), "{given:?}");
+                let fast = size >= 172 && reach >= 208;
+                assert_eq!(is.selects, if fast { 1 } else { was.selects }, "{given:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn subgroup_operations_need_sizes_no_lane_differs_in() {
+    let [read, read_type, label, elected, word, ..] = SUB;
+    let base = module(3, false, &encode(333, &[BOOL, elected, num(3)]));
+    // Both sizes come from `read()`, whose body is given; `fill`: blocks before the entry block.
+    let with = |body: &[u32], fill: &[u32]| {
+        let called = patched(&base, &encode(Op::TypeFunction as u32, &[read_type, U32]), &[], |op, o| {
+            if op == Op::Load as u32 && (o[1] == SIZE_READ || o[1] == REACH_READ) {
+                o[2] = read;
+                return Op::FunctionCall as u32;
+            }
+            op
+        });
+        let (mut w, insts) = to_words(&called).expect("words");
+        let entry = insts.iter().find(|i| i.op == OP_LABEL).expect("a block").at;
+        w.splice(entry..entry, fill.iter().copied());
+        w.splice(5..5, encode(Op::Capability as u32, &[61]));
+        w.extend(encode(OP_FUNCTION, &[U32, read, 0, read_type]));
+        w.extend(encode(OP_LABEL, &[label]));
+        w.extend(body);
+        w.extend(encode(OP_FUNCTION_END, &[]));
+        to_bytes(&w)
+    };
+    let back = |id: u32| encode(Op::ReturnValue as u32, &[id]);
+    let same = with(&back(num(7)), &[]);
+    assert_eq!(validate(&same), None);
+    let (new, loops) = run(&same, Mode::Outer);
+    assert_eq!((loops, validate(&new)), (1, None));
+    assert_eq!(run(&same, Mode::Inner).1, 0, "`=1` is as it was");
+    assert_eq!(run(&base, Mode::Outer).1, 0, "read without a call from a lane's own variable");
+
+    // The size is a variable's; how it was filled decides.
+    let own = [encode(Op::Load as u32, &[U32, word, DATA]), back(word)].concat();
+    let [.., first, side, given, asks] = SUB;
+    let load = encode(Op::Load as u32, &[U32, given, TRIPS]);
+    let store = |value: u32| encode(Op::Store as u32, &[DATA, value]);
+    let to_entry = encode(OP_BRANCH, &[ENTRY]);
+    let open = [encode(OP_LABEL, &[first]), load].concat();
+    let plain = |value: u32| [open.clone(), store(value), to_entry.clone()].concat();
+    let behind = |left: u32| {
+        [
+            open.clone(),
+            encode(Op::IEqual as u32, &[BOOL, asks, left, num(7)]),
+            encode(OP_SELECTION_MERGE, &[ENTRY, 0]),
+            encode(OP_BRANCH_CONDITIONAL, &[asks, side, ENTRY]),
+            encode(OP_LABEL, &[side]),
+            store(num(7)),
+            to_entry.clone(),
+        ]
+        .concat()
+    };
+    for (why, fill, loops) in [
+        ("never filled", Vec::new(), 0),
+        ("a constant", plain(num(7)), 1),
+        ("a lane's own value", plain(given), 0),
+        ("behind a branch all lanes take alike", behind(num(5)), 1),
+        ("behind a branch lanes differ in", behind(given), 0),
+    ] {
+        let old = with(&own, &fill);
+        assert_eq!(validate(&old), None, "{why}");
+        let (new, copied) = run(&old, Mode::Outer);
+        assert_eq!((copied, validate(&new)), (loops, None), "{why}");
     }
 }

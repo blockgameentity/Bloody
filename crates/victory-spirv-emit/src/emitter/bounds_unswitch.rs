@@ -1,4 +1,4 @@
-//! `VICTORY_BOUNDS_UNSWITCH` (`=1` on, default off; keyed): an innermost loop that tests the sizes of views it does not change is
+//! `VICTORY_BOUNDS_UNSWITCH` (`=1` or `=outer`, default off; keyed): an innermost loop that tests the sizes of views it does not change is
 //! emitted twice, and one test before it picks the copy without those tests.
 //!
 //! A guarded load asks `end <= size` with a constant `end`. For a view bound outside the loop the answer never changes,
@@ -20,6 +20,11 @@
 //! out, one with barriers, subgroup operations, implicit derivatives or calls (lanes may take different copies), one under
 //! [`MIN_SITES`] uses, over [`MAX_INSTS`] instructions or over [`MAX_BOUNDS`] sizes.
 //!
+//! `=outer`: the outermost loop that qualifies is copied, with the loops in it, up to [`MAX_OUTER`] instructions. The march
+//! loops hold most of the tests and are not innermost. One view that is absent would send the whole dispatch to the loop as it
+//! was, so only sizes the loop tests on every trip are asked for; a view read on a side path alone keeps its tests. A loop
+//! with subgroup operations is copied when every size asked for is the same in all lanes ([`uniform`]).
+//!
 //! Runs after [`super::known_range`], when the guards are inlined and variables are phis, and before
 //! [`super::zero_redirect`], which would turn the branches of both copies into address selects.
 
@@ -39,12 +44,15 @@ const OP_NOT: u32 = Op::LogicalNot as u32;
 const OP_CONSTANT_TRUE: u32 = Op::ConstantTrue as u32;
 const OP_PARAMETER: u32 = Op::FunctionParameter as u32;
 const OP_UNREACHABLE: u32 = 255;
+const OP_EXTRACT: u32 = Op::CompositeExtract as u32;
 const NON_UNIFORM: u32 = 5300;
 
 /// Uses of dropped conditions below which a second copy is not worth its code.
 const MIN_SITES: usize = 8;
 /// Instructions of the largest loop copied.
 const MAX_INSTS: usize = 4000;
+/// The same for [`Mode::Outer`], the loops inside counted.
+const MAX_OUTER: usize = 12_000;
 /// Sizes the entry test compares at most.
 const MAX_BOUNDS: usize = 16;
 /// Loops copied in one module at most.
@@ -52,16 +60,27 @@ const MAX_LOOPS: usize = 8;
 /// Conjunctions and selects followed below a condition.
 const MAX_DEPTH: usize = 8;
 
-pub(crate) fn enabled() -> bool {
-    std::env::var("VICTORY_BOUNDS_UNSWITCH").is_ok_and(|v| v.trim() == "1")
+/// Which loops are copied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    /// Loops that hold no other.
+    Inner,
+    /// The outermost that qualifies; only sizes it tests on every trip.
+    Outer,
+}
+
+fn mode() -> Option<Mode> {
+    match std::env::var("VICTORY_BOUNDS_UNSWITCH").ok()?.trim() {
+        "1" => Some(Mode::Inner),
+        "outer" => Some(Mode::Outer),
+        _ => None,
+    }
 }
 
 /// Copies the loops, then folds what the constant conditions of the fast copies decide.
 pub(crate) fn apply(spirv: &mut Vec<u8>) {
-    if !enabled() {
-        return;
-    }
-    let (out, loops) = run(spirv);
+    let Some(mode) = mode() else { return };
+    let (out, loops) = run(spirv, mode);
     if loops == 0 {
         return;
     }
@@ -76,10 +95,10 @@ pub(crate) fn apply(spirv: &mut Vec<u8>) {
 }
 
 /// The module with its loops unswitched, and how many were. The dropped conditions are the constant `true`, not folded yet.
-pub(super) fn run(bytes: &[u8]) -> (Vec<u8>, usize) {
+pub(super) fn run(bytes: &[u8], mode: Mode) -> (Vec<u8>, usize) {
     let (mut cur, mut loops, mut done) = (bytes.to_vec(), 0, HashSet::new());
     while loops < MAX_LOOPS
-        && let Some(next) = round(&cur, &mut done)
+        && let Some(next) = round(&cur, mode, &mut done)
     {
         cur = next;
         loops += 1;
@@ -88,7 +107,7 @@ pub(super) fn run(bytes: &[u8]) -> (Vec<u8>, usize) {
 }
 
 /// The first loop not in `done` (header labels) that qualifies, copied.
-fn round(bytes: &[u8], done: &mut HashSet<u32>) -> Option<Vec<u8>> {
+fn round(bytes: &[u8], mode: Mode, done: &mut HashSet<u32>) -> Option<Vec<u8>> {
     let (w, insts) = to_words(bytes)?;
     let m = Code::new(&w, &insts);
     for (start, end) in find_functions(&insts) {
@@ -100,16 +119,26 @@ fn round(bytes: &[u8], done: &mut HashSet<u32>) -> Option<Vec<u8>> {
                 continue;
             }
             let Some(&merge) = m.labels.get(&m.ops(at)[0]).filter(|&&x| x > at && x < end) else { continue };
-            if merge - head > MAX_INSTS || (at + 1..merge).any(|i| insts[i].op == OP_LOOP_MERGE) {
+            let within: Vec<usize> = (at + 1..merge).filter(|&i| insts[i].op == OP_LOOP_MERGE).collect();
+            let fits = match mode {
+                Mode::Inner => merge - head <= MAX_INSTS && within.is_empty(),
+                Mode::Outer => merge - head <= MAX_OUTER,
+            };
+            if !fits {
                 continue;
             }
-            let Some(shape) = m.shape(start, end, head, merge) else { continue };
+            let Some(shape) = m.shape(start, end, head, merge, mode) else { continue };
             if cfg.is_none() {
                 cfg = Some(build_cfg(&w, &insts, start, end)?);
             }
-            let Some(plan) = cfg.as_ref().and_then(|cfg| m.plan(cfg, &shape)) else { continue };
+            let Some(plan) = cfg.as_ref().and_then(|cfg| m.plan(cfg, &shape, mode, m.ops(at)[1])) else { continue };
             if let Some((out, copy)) = m.rebuild(&shape, &plan) {
-                done.insert(copy);
+                done.insert(copy[&m.ops(head)[0]]);
+                // The loops inside went with it: neither of their two copies is copied again.
+                for i in within {
+                    let inner = (head..i).rev().find(|&i| insts[i].op == OP_LABEL)?;
+                    done.extend([m.ops(inner)[0], copy[&m.ops(inner)[0]]]);
+                }
                 return Some(to_bytes(&out));
             }
         }
@@ -128,6 +157,11 @@ fn needs_other_lanes(op: u32) -> bool {
         | 224 // OpControlBarrier
         | 261..=271 | 333..=366 // group and subgroup operations
         | 4096..)
+}
+
+/// Subgroup operations: right in either copy when the whole subgroup is in it.
+fn subgroup(op: u32) -> bool {
+    matches!(op, 333..=366)
 }
 
 /// `size >= least`, as the module spells it.
@@ -152,6 +186,8 @@ struct Shape {
     pre: u32,
     /// Merge blocks inside the loop nothing reaches, laid out elsewhere (`OpLabel`, `OpUnreachable`).
     stubs: Vec<u32>,
+    /// It holds subgroup operations: every lane must take the same copy.
+    together: bool,
 }
 
 struct Plan {
@@ -202,11 +238,11 @@ impl<'a> Code<'a> {
         }
     }
 
-    fn shape(&self, start: usize, end: usize, head: usize, merge: usize) -> Option<Shape> {
+    fn shape(&self, start: usize, end: usize, head: usize, merge: usize, mode: Mode) -> Option<Shape> {
         let (head_id, merge_id) = (self.ops(head)[0], self.ops(merge)[0]);
         let inside = |i: usize| (head..merge).contains(&i);
         let within = |t: u32| self.labels.get(&t).is_some_and(|&l| inside(l));
-        let (mut pre, mut block) = (None, 0);
+        let (mut pre, mut block, mut together) = (None, 0, false);
         let (mut stubs, mut others) = (HashSet::new(), HashSet::new());
         for i in start..end {
             let op = self.insts[i].op;
@@ -214,7 +250,9 @@ impl<'a> Code<'a> {
                 block = self.ops(i)[0];
             }
             if inside(i) {
-                if op == OP_SWITCH || needs_other_lanes(op) {
+                if mode == Mode::Outer && subgroup(op) {
+                    together = true;
+                } else if op == OP_SWITCH || needs_other_lanes(op) {
                     return None;
                 }
                 for &t in self.targets(i).iter().filter(|&&t| t != merge_id && !within(t)) {
@@ -248,14 +286,14 @@ impl<'a> Code<'a> {
         }
         let mut stubs: Vec<u32> = stubs.into_iter().collect();
         stubs.sort_unstable();
-        Some(Shape { start, end, head, merge, pre: pre?, stubs })
+        Some(Shape { start, end, head, merge, pre: pre?, stubs, together })
     }
 
-    fn plan(&self, cfg: &FnCfg, s: &Shape) -> Option<Plan> {
-        let mut known: HashSet<u32> = HashSet::new();
+    /// What to test and to drop; `next` is the loop's continue target.
+    fn plan(&self, cfg: &FnCfg, s: &Shape, mode: Mode, next: u32) -> Option<Plan> {
+        // The checks among the conditions, and where each is used.
+        let mut checks: BTreeMap<u32, (Vec<Bound>, Vec<usize>)> = BTreeMap::new();
         let mut refused: HashSet<u32> = HashSet::new();
-        let mut tests: BTreeMap<u32, Bound> = BTreeMap::new();
-        let mut sites = 0;
         for i in s.head + 1..s.merge {
             let o = self.ops(i);
             let conditions = match self.insts[i].op {
@@ -265,29 +303,41 @@ impl<'a> Code<'a> {
                 _ => continue,
             };
             for &c in conditions {
-                if known.contains(&c) {
-                    sites += 1;
+                if let Some((_, sites)) = checks.get_mut(&c) {
+                    sites.push(i);
                 } else if !refused.contains(&c) {
                     let mut needs = Vec::new();
-                    if !self.needs(s, c, MAX_DEPTH, &mut needs) || !needs.iter().all(|b| self.dominates(cfg, b.size, s.pre)) {
+                    if !self.needs(s, c, MAX_DEPTH, &mut needs) || !needs.iter().all(|b| self.dominates(cfg, self.source(s, b.size), s.pre)) {
                         refused.insert(c);
                         continue;
                     }
-                    known.insert(c);
-                    sites += 1;
-                    for b in needs {
-                        let widest = tests.entry(b.size).or_insert(b);
-                        if widest.least < b.least {
-                            *widest = b;
-                        }
-                    }
+                    checks.insert(c, (needs, vec![i]));
                 }
             }
         }
+        if mode == Mode::Outer {
+            let next = self.block(cfg, *self.labels.get(&next)?)?;
+            let every_trip = |i: usize| self.block(cfg, i).is_some_and(|b| lca(cfg, b, next) == b);
+            let asked: HashSet<u32> = checks
+                .values()
+                .filter(|(_, sites)| sites.iter().any(|&i| every_trip(i)))
+                .flat_map(|(needs, _)| needs.iter().map(|b| b.size))
+                .collect();
+            let asked = if s.together { self.uniform(s, asked) } else { asked };
+            checks.retain(|_, (needs, _)| needs.iter().all(|b| asked.contains(&b.size)));
+        }
+        let mut tests: BTreeMap<u32, Bound> = BTreeMap::new();
+        for &b in checks.values().flat_map(|(needs, _)| needs) {
+            let widest = tests.entry(b.size).or_insert(b);
+            if widest.least < b.least {
+                *widest = b;
+            }
+        }
+        let sites: usize = checks.values().map(|(_, sites)| sites.len()).sum();
         if sites < MIN_SITES || tests.is_empty() || tests.len() > MAX_BOUNDS {
             return None;
         }
-        Some(Plan { known, tests: tests.into_values().collect(), live: self.live(s)? })
+        Some(Plan { known: checks.into_keys().collect(), tests: tests.into_values().collect(), live: self.live(s)? })
     }
 
     /// Adds to `out` what must hold for the condition `id` to be true; `false` when it is no bounds check of this kind.
@@ -321,21 +371,43 @@ impl<'a> Code<'a> {
             }
             out.truncate(mark);
         }
-        let before = at < s.head;
-        if before {
+        if at < s.head {
             out.push(b);
+            return true;
         }
-        before
+        // A field, taken in the loop, of a record read before it: the first of its kind stands for all.
+        let field = self.insts[at].op == OP_EXTRACT && self.defs.get(&o[2]).is_some_and(|&from| from < s.head);
+        if field {
+            let same = |i: &usize| self.insts[*i].op == OP_EXTRACT && self.ops(*i)[2..] == o[2..];
+            let first = (s.head..=at).find(same).unwrap_or(at);
+            out.push(Bound { size: self.ops(first)[1], ..b });
+        }
+        field
+    }
+
+    /// The value from before the loop that `size` is, or is a field of.
+    fn source(&self, s: &Shape, size: u32) -> u32 {
+        self.field(s, size).map_or(size, |at| self.ops(at)[2])
+    }
+
+    /// The instruction that takes `size` from its record, when that stands in the loop.
+    fn field(&self, s: &Shape, size: u32) -> Option<usize> {
+        self.defs.get(&size).copied().filter(|&at| at >= s.head)
     }
 
     fn constant(&self, id: u32) -> Option<u32> {
         self.meta.const_u32.get(&id).or_else(|| self.meta.const_i32_bits.get(&id)).copied()
     }
 
+    /// The block that holds the instruction `at`, if anything reaches it.
+    fn block(&self, cfg: &FnCfg, at: usize) -> Option<usize> {
+        let b = cfg.blocks.partition_point(|b| b.2 <= at);
+        cfg.blocks.get(b).is_some_and(|x| x.1 <= at && cfg.reachable[b]).then_some(b)
+    }
+
     /// Whether the value `id` can be used at the end of the block `label`.
     fn dominates(&self, cfg: &FnCfg, id: u32, label: u32) -> bool {
-        let block = |at: usize| cfg.blocks.iter().position(|b| (b.1..b.2).contains(&at)).filter(|&b| cfg.reachable[b]);
-        let at = |map: &HashMap<u32, usize>, id: u32| map.get(&id).and_then(|&at| block(at));
+        let at = |map: &HashMap<u32, usize>, id: u32| map.get(&id).and_then(|&at| self.block(cfg, at));
         match (at(&self.defs, id), at(&self.labels, label)) {
             (Some(a), Some(b)) => lca(cfg, a, b) == a,
             _ => false,
@@ -376,8 +448,8 @@ impl<'a> Code<'a> {
         (s.merge + 1..s.end).find(|&i| self.insts[i].op != OP_PHI).unwrap_or(s.end)
     }
 
-    /// The module with both copies, and the header label of the fast one.
-    fn rebuild(&self, s: &Shape, p: &Plan) -> Option<(Vec<u32>, u32)> {
+    /// The module with both copies, and what each value and label of the loop is called in the fast one.
+    fn rebuild(&self, s: &Shape, p: &Plan) -> Option<(Vec<u32>, HashMap<u32, u32>)> {
         let (head, merge) = (self.ops(s.head)[0], self.ops(s.merge)[0]);
         let mut bound = self.w[3];
         let mut fresh = || {
@@ -410,8 +482,13 @@ impl<'a> Code<'a> {
         let mut fast: Vec<u32> = encode(OP_LABEL, &[entry]);
         let mut all = None;
         for t in &p.tests {
+            let size = self.field(s, t.size).map_or(t.size, |at| {
+                let (o, id) = (self.ops(at), fresh());
+                fast.extend(encode(OP_EXTRACT, &[&[o[0], id][..], &o[2..]].concat()));
+                id
+            });
             let ok = fresh();
-            let (a, b) = if t.first { (t.constant, t.size) } else { (t.size, t.constant) };
+            let (a, b) = if t.first { (t.constant, size) } else { (size, t.constant) };
             fast.extend(encode(t.op, &[self.meta.bool_ty, ok, a, b]));
             all = Some(match all {
                 None => ok,
@@ -503,9 +580,12 @@ impl<'a> Code<'a> {
             }
         }
         out[3] = bound;
-        Some((out, copy[&head]))
+        Some((out, copy))
     }
 }
+
+#[path = "bounds_unswitch_uniform.rs"]
+mod uniform;
 
 #[cfg(test)]
 #[path = "bounds_unswitch_tests.rs"]
