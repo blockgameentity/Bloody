@@ -168,6 +168,8 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
     - No switch (2026-12-26, CPU-proved only, needs a warm): an LDS barrier due under an open lane guard of the entry block is emitted (d2c25592: `ds_write`, then
       `ds_or` raced between the halves); in other blocks still only with `VICTORY_LDS_NO_SKIP=1`. And `VICTORY_MASK_LANE_BITS` (default on) handles EXEC halves written from
       registers and 64-bit constants whose dwords differ.
+    - `VICTORY_LANE_FF1_REUSE`, `VICTORY_LANE_UNIFORM`, `VICTORY_INLOOP_RESOLVE_LCA` = `auto` (2026-12-26, off, no A/B yet): on only in programs where one
+      exchanged wave mask answers three or more later ones (`3971f541`). `docs/status/lane-auto-2026-12-26.md`.
     - `VICTORY_LANE_EXACT_WAVES`: the exact plan for k x 64-thread groups (tiled shadow writers).
     - `VICTORY_LDS_BARRIER_UNIFORM`.
     - `VICTORY_INTERP_F16`: `v_interp_p2_f16` writes an f16 into op_sel[3]'s half.

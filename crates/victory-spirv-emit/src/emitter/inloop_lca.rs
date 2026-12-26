@@ -1,5 +1,5 @@
 //! In-loop per-cluster deduplication/hoisting of repeated `_root` table resolves
-//! (`VICTORY_INLOOP_RESOLVE_LCA`, keyed, default off; `=0` / unset = off, `=1` = on).
+//! (`VICTORY_INLOOP_RESOLVE_LCA`, keyed, default off; `=0` / unset = off, `=1` = on, `=auto` = `lane_auto.rs`).
 //!
 //! In `post_licm.rs`, `inline_loops::apply` clones helpers (dropping them from `roles.speculable`)
 //! and `inline_expand::apply` runs before `compute_opt::apply_speculate` and `licm_cluster::apply`,
@@ -38,9 +38,11 @@ const MIN_CHAIN: usize = 8;
 const MAX_CLONE_OPS: usize = 16;
 const NOT_FOUND: usize = usize::MAX;
 
-/// `VICTORY_INLOOP_RESOLVE_LCA=1` enables in-loop resolve LCA deduplication (`=0` / unset = off).
+/// `VICTORY_INLOOP_RESOLVE_LCA=1` enables in-loop resolve LCA deduplication (`=0` / unset = off,
+/// `=auto` = only in programs of the shape in `lane_auto.rs`).
 pub(crate) fn enabled() -> bool {
     std::env::var_os("VICTORY_INLOOP_RESOLVE_LCA").is_some_and(|v| v == "1")
+        || super::lane_auto::on("VICTORY_INLOOP_RESOLVE_LCA")
 }
 
 /// Runs in-loop resolve LCA deduplication on compute modules when enabled.

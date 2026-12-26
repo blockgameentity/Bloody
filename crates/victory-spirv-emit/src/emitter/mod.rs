@@ -232,6 +232,7 @@ pub(crate) use lane_exact::retrying as lane_exact_retrying;
 pub(crate) use lds_no_skip::{falling_back as lds_falling_back, refuse as lds_refuse};
 mod lane_xchg;
 pub(crate) mod lane_batch;
+pub(crate) mod lane_auto;
 pub(crate) mod lane_ff1_reuse;
 mod lane_uniform;
 mod wave_reduce;

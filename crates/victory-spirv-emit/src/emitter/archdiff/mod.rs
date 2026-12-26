@@ -135,6 +135,7 @@ mod tests;
 mod spill_table;
 mod tests_bvh_builder;
 mod tests_exec_words;
+mod tests_lane_auto;
 mod tests_literal_mask;
 mod tests_atomic;
 mod tests_typed;

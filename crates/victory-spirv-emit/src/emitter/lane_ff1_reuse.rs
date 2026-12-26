@@ -1,4 +1,4 @@
-//! Cross-block wave64 ballot / `s_ff1_i32_b64` reuse (`VICTORY_LANE_FF1_REUSE`, default off; `=1` on, `=0` off; keyed).
+//! Cross-block wave64 ballot / `s_ff1_i32_b64` reuse (`VICTORY_LANE_FF1_REUSE`, default off; `=1` on, `=0` off, `=auto` = `lane_auto.rs`; keyed).
 //!
 //! `lane_batch.rs` only eliminates duplicate `Ballot(%cond)` exchanges within a single basic block, and never
 //! reuses a ballot for `s_ff1_i32_b64 exec` (`wave_first_set` in `lane_rendezvous.rs`). After `mem2reg` and `gvn`
@@ -79,9 +79,13 @@ pub(crate) struct Stats {
     pub(crate) barriers_after: usize,
     pub(crate) ff1_reused: usize,
     pub(crate) dup_ballots: usize,
+    /// The most removed exchanges one ballot answers on one path, without the repeats inside one block that
+    /// `lane_batch` joins by itself (`lane_auto.rs`).
+    pub(crate) on_one_path: usize,
 }
 
-/// Whether `VICTORY_LANE_FF1_REUSE` is enabled (default off; `1`, `on`, `true` = on, `0` / unset = off).
+/// Whether `VICTORY_LANE_FF1_REUSE` is enabled (default off; `1`, `on`, `true` = on, `0` / unset = off,
+/// `auto` = only in programs of the shape in `lane_auto.rs`).
 pub(crate) fn enabled() -> bool {
     std::env::var_os("VICTORY_LANE_FF1_REUSE")
         .and_then(|v| v.into_string().ok())
@@ -89,9 +93,10 @@ pub(crate) fn enabled() -> bool {
             let v = v.trim();
             v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
         })
+        || super::lane_auto::on("VICTORY_LANE_FF1_REUSE")
 }
 
-/// Applies `lane_ff1_reuse` in place when `VICTORY_LANE_FF1_REUSE=1`.
+/// Applies `lane_ff1_reuse` in place when [`enabled`].
 pub(crate) fn apply(spirv: &mut Vec<u8>) {
     if !enabled() {
         return;
@@ -1163,6 +1168,27 @@ fn optimize_function(
     if eliminated == 0 {
         return None;
     }
+    let mut answered: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &idx in &order {
+        let (src, repeat) = match decisions[idx] {
+            Decision::Keep => continue,
+            Decision::ReuseFf1 { src } => (src, false),
+            Decision::ReuseBallot { src } => (src, true),
+        };
+        let blk = exchanges[idx].blk;
+        let joined = repeat
+            && (blk == exchanges[src].blk
+                || order.iter().take_while(|&&e| e != idx).any(|&e| {
+                    exchanges[e].blk == blk && matches!(decisions[e], Decision::ReuseBallot { src: s } if s == src)
+                }));
+        if !joined {
+            answered.entry(src).or_insert_with(|| vec![0; n])[blk] += 1;
+        }
+    }
+    for (src, weight) in &answered {
+        let path = super::lane_auto::heaviest_path(&succs, exchanges[*src].blk, weight);
+        stats.on_one_path = stats.on_one_path.max(path);
+    }
 
     // Prepare constants needed for re-banking and any FF1 recomputation.
     let c0_u = ctx.const_u32(0);
@@ -1437,14 +1463,18 @@ pub(crate) fn run(spirv: &[u8]) -> Option<(Vec<u8>, Stats)> {
 }
 
 #[cfg(test)]
+#[path = "lane_auto_tests.rs"]
+mod lane_auto_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn i(op: u32, ops: Vec<u32>) -> Inst {
+    pub(super) fn i(op: u32, ops: Vec<u32>) -> Inst {
         Inst { op, ops }
     }
 
-    fn base_module() -> Vec<Inst> {
+    pub(super) fn base_module() -> Vec<Inst> {
         // IDs:
         // 1=void, 2=bool, 3=uint, 4=int, 5=v4uint, 6=fn_ty, 7=arr[128]u32,
         // 8=ptr_wg_arr, 9=ptr_wg_u32, 10=ptr_in_u32, 11=ptr_fn_u32, 12=GLSL.std.450
@@ -1492,7 +1522,7 @@ mod tests {
         ]
     }
 
-    fn emit_ex(out: &mut Vec<Inst>, ld: u32, st_ac: u32, ld_ac: u32, st_val: u32) -> u32 {
+    pub(super) fn emit_ex(out: &mut Vec<Inst>, ld: u32, st_ac: u32, ld_ac: u32, st_val: u32) -> u32 {
         out.push(i(OP_STORE, vec![st_ac, st_val]));
         out.push(i(OP_CONTROL_BARRIER, vec![22, 22, 27]));
         out.push(i(OP_LOAD, vec![3, ld, ld_ac]));

@@ -49,6 +49,7 @@ fn finish(
     interlock: bool,
     hoisted: bool,
 ) -> Vec<u8> {
+    let start = super::lane_auto::undecided().then(|| spirv.clone());
     if hoisted {
         super::compute_opt::apply_lca(stage, &mut spirv, roles);
     }
@@ -86,6 +87,11 @@ fn finish(
     }
     super::guard_coalesce::apply(&mut spirv);
     super::finite_flow_spv::apply(&mut spirv);
+    if let Some(start) = start
+        && super::lane_auto::holds(&spirv)
+    {
+        return super::lane_auto::matched(|| finish(stage, program, start, roles, protected, interlock, hoisted));
+    }
     super::lane_ff1_reuse::apply(&mut spirv);
     super::lane_batch::apply(&mut spirv);
     super::guard_coalesce::apply_post_lane_batch(&mut spirv);

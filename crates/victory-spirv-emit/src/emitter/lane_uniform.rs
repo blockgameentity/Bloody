@@ -1,4 +1,4 @@
-//! Exact 32-lane shuffle-tree reduction uniformity proof (`VICTORY_LANE_UNIFORM`, keyed, default off).
+//! Exact 32-lane shuffle-tree reduction uniformity proof (`VICTORY_LANE_UNIFORM`, keyed, default off; `auto` = `lane_auto.rs`).
 //!
 //! `lane_batch::is_subgroup_uniform` only accepts native `OpGroupNonUniform*` `Reduce` instructions.
 //! On RDNA2, compilers lower subgroup reductions (`v_min_f32`/`v_max_f32` over a tile in
@@ -42,9 +42,11 @@ const GLSL_NMAX: u32 = 80;
 const MAX_STEPS: usize = 12;
 const MAX_EXPR_DEPTH: u32 = 16;
 
-/// `VICTORY_LANE_UNIFORM=1` enables shuffle-tree uniformity proofs in `lane_batch` (`=0` / unset = off).
+/// `VICTORY_LANE_UNIFORM=1` enables shuffle-tree uniformity proofs in `lane_batch` (`=0` / unset = off,
+/// `=auto` = only in programs of the shape in `lane_auto.rs`).
 pub(crate) fn enabled() -> bool {
     std::env::var_os("VICTORY_LANE_UNIFORM").is_some_and(|v| v == "1")
+        || super::lane_auto::on("VICTORY_LANE_UNIFORM")
 }
 
 /// Associative-commutative binary operation accepted in a 32-lane reduction tree.
