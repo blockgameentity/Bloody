@@ -69,6 +69,7 @@ static NULL_KEPT_PASS: AtomicU64 = AtomicU64::new(0);
 static NULL_HELD: AtomicU64 = AtomicU64::new(0);
 static R2R_DROPPED: AtomicU64 = AtomicU64::new(0);
 static SAME_TARGET_MERGED: AtomicU64 = AtomicU64::new(0);
+static SAME_TARGET_HELD: AtomicU64 = AtomicU64::new(0);
 static IMG_OTHER: AtomicU64 = AtomicU64::new(0);
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 static FRAME_NOW: AtomicU64 = AtomicU64::new(0);
@@ -218,9 +219,11 @@ pub fn note_r2r_dropped() {
     R2R_DROPPED.fetch_add(1, Relaxed);
 }
 
-/// Counts adjacent `EndRendering` + `BeginTarget` pairs merged on identical targets.
-pub fn note_same_target_merged() {
+/// Counts adjacent `EndRendering` + `BeginTarget` pairs merged on identical targets; `held`: over
+/// barriers that wait for the pass's close (`VICTORY_MERGE_HELD_BARRIER`).
+pub fn note_same_target_merged(held: bool) {
     SAME_TARGET_MERGED.fetch_add(1, Relaxed);
+    SAME_TARGET_HELD.fetch_add(u64::from(held), Relaxed);
 }
 
 /// The counters as `(name, value)` fields of the stats file.
@@ -243,6 +246,7 @@ pub fn fields() -> Vec<(String, u64)> {
         ("barrier_null_work_held", &NULL_HELD),
         ("barrier_r2r_dropped", &R2R_DROPPED),
         ("barrier_same_target_merged", &SAME_TARGET_MERGED),
+        ("barrier_same_target_merged_held", &SAME_TARGET_HELD),
         ("barrier_image_other", &IMG_OTHER),
         ("barrier_clamp_pre_full", &CLAMP_PRE_FULL),
         ("barrier_clamp_pre_scoped", &CLAMP_PRE_SCOPED),

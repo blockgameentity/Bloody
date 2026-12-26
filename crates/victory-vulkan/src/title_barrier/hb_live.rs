@@ -17,7 +17,7 @@ use crate::indirect_clamp::gpu::Replay;
 use crate::indirect_clamp::{Barriers, Null, plan_joined};
 use crate::open_pass::OpenPass;
 use crate::stream::Command;
-use crate::stream_opt::{PendingBarriers, WorkStages, is_draw, is_pure_state};
+use crate::stream_opt::{PendingBarriers, WorkStages, is_draw, is_pure_state, pass_merge};
 use crate::target_layout::TargetWriter;
 
 /// Work ids from here on are clamp batches.
@@ -37,6 +37,8 @@ pub struct Rules {
     pub null: bool,
     /// `VICTORY_INDIRECT_READ_EXACT=1`.
     pub exact: bool,
+    /// `VICTORY_MERGE_HELD_BARRIER=1`.
+    pub merge: bool,
     /// Indirect commands are clamped.
     pub clamp: bool,
 }
@@ -53,6 +55,7 @@ impl Rules {
         entry: false,
         null: false,
         exact: false,
+        merge: false,
         clamp: true,
     };
     /// The ledger and the clamp's rules.
@@ -70,6 +73,10 @@ pub struct Live {
     pub clamped: HashMap<usize, usize>,
     /// The most epochs the ledger held.
     pub epochs: usize,
+    /// The pass of each draw: rasterisation order orders the attachment accesses of one pass.
+    pub pass_of: HashMap<usize, usize>,
+    /// Binds of the same targets the open pass went on over with a barrier waiting.
+    pub merged: usize,
 }
 
 struct Rec {
@@ -78,6 +85,7 @@ struct Rec {
     pending: PendingBarriers,
     open: OpenPass,
     pass: bool,
+    passes: usize,
     ledger: Ledger,
 }
 
@@ -155,6 +163,7 @@ impl Rec {
         self.open.depth_view = depth.map(|(_, v, _)| v);
         self.open.extent = *extent;
         self.pass = true;
+        self.passes += 1;
     }
 
     fn reopen(&mut self, begin: &Command) {
@@ -205,7 +214,8 @@ pub fn record_lists(lists: &[&[Command]], rules: Rules, lap: usize) -> Live {
             steps
         })
         .collect();
-    let mut all = Live { issued: Issued { items: Vec::new() }, calls: Vec::new(), batches: 0, clamped: HashMap::new(), epochs: 0 };
+    let mut all = Live { issued: Issued { items: Vec::new() }, calls: Vec::new(), batches: 0, clamped: HashMap::new(), epochs: 0, pass_of: HashMap::new(), merged: 0 };
+    let mut passes = 0;
     let layouts = crate::target_layout::LayoutMap::default();
     crate::target_layout::with_local_layouts(layouts, || {
         let mut from = 0;
@@ -220,6 +230,9 @@ pub fn record_lists(lists: &[&[Command]], rules: Rules, lap: usize) -> Live {
             all.calls.extend(one.calls);
             all.batches += one.batches;
             all.epochs = all.epochs.max(one.epochs);
+            all.merged += one.merged;
+            all.pass_of.extend(one.pass_of.iter().map(|(&at, &pass)| (at + from, pass + passes)));
+            passes += list.len() + 1;
             from += list.len();
         }
     });
@@ -244,6 +257,7 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize, steps: Option<&[Ste
         pending: PendingBarriers::default(),
         open: OpenPass::default(),
         pass: false,
+        passes: 0,
         ledger: Ledger::new(rules.ledger),
     };
     if let Some(steps) = steps {
@@ -259,6 +273,7 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize, steps: Option<&[Ste
     let (mut deferred, mut run) = (Vec::<Barrier>::new(), Vec::<usize>::new());
     let (mut skip, mut early_clamps) = (Vec::<usize>::new(), Vec::<usize>::new());
     let (mut drew, mut epochs) = (false, 0);
+    let (mut pass_of, mut merged) = (HashMap::new(), 0);
     for (index, command) in commands.iter().enumerate() {
         clamp.note_work_upto(commands, index);
         epochs = epochs.max(r.ledger.len());
@@ -320,6 +335,18 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize, steps: Option<&[Ste
             domains.note_stages(WorkStages::COMPUTE);
         }
         match command {
+            Command::EndRendering
+                if rules.merge
+                    && !exact.is_pending()
+                    && r.pass
+                    && pass_merge::may_wait(&deferred, true)
+                    && run.is_empty()
+                    && let Some(next) = last_begin
+                        .and_then(|prev| pass_merge::mergeable_same_target(commands, index, prev, on, starts)) =>
+            {
+                skip = vec![next];
+                merged += usize::from(!deferred.is_empty());
+            }
             Command::EndRendering => {
                 (reopen, last_begin, drew) = (None, None, false);
                 if r.pass {
@@ -418,6 +445,9 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize, steps: Option<&[Ste
                     r.items.push(Item::Work(index));
                 }
                 if is_draw(c) {
+                    if r.pass {
+                        pass_of.insert(index, r.passes);
+                    }
                     crate::target_layout::note_graphics_draw();
                 }
                 dirty = dirty.union(crate::stream_opt::command_work_stages(c));
@@ -455,7 +485,7 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize, steps: Option<&[Ste
     let (items, calls) = (r.items, r.calls);
     drop(clamp);
     let clamped = (0..commands.len()).filter_map(|i| plan.redirect(i).map(|r| (i, CLAMP + r.batch))).collect();
-    Live { issued: Issued { items }, calls, batches: plan.batches.len(), clamped, epochs }
+    Live { issued: Issued { items }, calls, batches: plan.batches.len(), clamped, epochs, pass_of, merged }
 }
 
 /// The title's barriers alone. Ones with nothing recorded between them are one batch, as the
@@ -492,7 +522,12 @@ fn ordered(i: &Issued, a: usize, x: Access, b: usize, y: Access) -> bool {
 pub fn broken(commands: &[Command], accesses: &Accesses, records: &Records, live: &Live) -> Vec<String> {
     let promise = promise(commands, |i| accesses.contains_key(&i) || records.contains_key(&i));
     let mut out = Vec::new();
+    let target = |a: Access| a.stage == S::COLOR_ATTACHMENT_OUTPUT;
+    let one_pass = |i, j| live.pass_of.get(&i).is_some_and(|p| live.pass_of.get(&j) == Some(p));
     for (i, a, j, b) in Issued::pairs(accesses) {
+        if target(a) && target(b) && one_pass(i, j) {
+            continue;
+        }
         if ordered(&promise, i, a, j, b) && !ordered(&live.issued, i, a, j, b) {
             out.push(format!("{i} -> {j}: {a:?} {b:?}"));
         }

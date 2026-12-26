@@ -940,6 +940,7 @@ impl Stream {
         let skip_noop_close = crate::title_barrier::skip_noop_close_enabled();
         let merge_same_target = draw_limit.is_none()
             && crate::stream_opt::pass_merge::merge_same_target_enabled();
+        let merge_held = crate::stream_opt::pass_merge::merge_held_enabled();
         let mut merge_skip_begin: Option<usize> = None;
         // What is ordered already (`VICTORY_BARRIER_LEDGER`). Told of every barrier and every piece of
         // work below; the pending set must fold barriers for it to know what the driver gets.
@@ -1365,7 +1366,7 @@ impl Stream {
                 if merge_same_target
                     && !indirect_exact.is_pending()
                     && commands.pass_is_open()
-                    && deferred_pass_barriers.is_empty()
+                    && crate::stream_opt::pass_merge::may_wait(&deferred_pass_barriers, merge_held)
                     && run.is_empty()
                     && let Some(prev) = last_begin
                     && let Some(next_idx) = crate::stream_opt::pass_merge::mergeable_same_target(
@@ -1379,7 +1380,7 @@ impl Stream {
                     merge_skip_begin = Some(next_idx);
                     skipped_clears.clear();
                     skip_cursor = 0;
-                    crate::barrier_census::note_same_target_merged();
+                    crate::barrier_census::note_same_target_merged(!deferred_pass_barriers.is_empty());
                     continue;
                 }
                 reopen_pending = None;

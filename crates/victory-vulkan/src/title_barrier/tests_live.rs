@@ -151,6 +151,45 @@ pub fn split<'a>(commands: &'a [Command], ends: &[usize]) -> Vec<&'a [Command]> 
     from.zip(ends).map(|(a, &b)| &commands[a..b]).collect()
 }
 
+/// `t` with some of its passes bound again in the middle, most behind a barrier between attachment
+/// accesses, as the title draws a shadow map.
+fn rebound(rng: &mut Rng, t: Title) -> Title {
+    let mut out = Title::default();
+    let (mut color, mut conditional) = (None, false);
+    let write = A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE;
+    for (at, c) in t.commands.into_iter().enumerate() {
+        match &c {
+            Command::BeginTarget { color: c, .. } => color = Some(c[0].0.as_raw()),
+            Command::EndRendering => color = None,
+            Command::BeginConditional { .. } => conditional = true,
+            Command::EndConditional => conditional = false,
+            _ => {}
+        }
+        if let Some(color) = color
+            && !conditional
+            && crate::stream_opt::is_draw(&c)
+            && rng.below(2) == 0
+        {
+            match rng.below(8) {
+                0 => {}
+                1 => out.barrier(S::COLOR_ATTACHMENT_OUTPUT, write, S::FRAGMENT_SHADER, A::SHADER_READ),
+                _ => out.barrier(S::COLOR_ATTACHMENT_OUTPUT, write, S::COLOR_ATTACHMENT_OUTPUT, write),
+            }
+            out.push(Command::EndRendering);
+            out.begin(color);
+        }
+        let now = out.commands.len();
+        if let Some(a) = t.accesses.get(&at) {
+            out.accesses.insert(now, a.clone());
+        }
+        if let Some(&r) = t.records.get(&at) {
+            out.records.insert(now, r);
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn target(res: u64) -> Access {
     Access { res, write: true, stage: S::COLOR_ATTACHMENT_OUTPUT, access: A::COLOR_ATTACHMENT_WRITE }
 }
@@ -323,16 +362,30 @@ fn shrunk(mut t: Title, mut ends: Vec<usize>, r: Rules, lap: usize) -> (Title, V
 }
 
 fn fuzz(rules: &[Rules], seed: u64, streams: u64) {
+    fuzz_over(rules, seed, streams, |_, t| t);
+}
+
+/// How often a pass went on over a bind of its own targets with a barrier waiting.
+fn fuzz_over(rules: &[Rules], seed: u64, streams: u64, shape: impl Fn(&mut Rng, Title) -> Title) -> usize {
+    let mut merged = 0;
     let mut rng = rng(seed);
     for n in 0..streams {
         // Every other time the lists of one submission.
         let lists = if n % 2 == 0 { 1 } else { 2 + rng.below(3) };
-        let (t, ends) = joined((0..lists).map(|_| random(&mut rng, lists)).collect());
+        let (t, ends) = joined(
+            (0..lists)
+                .map(|_| {
+                    let t = random(&mut rng, lists);
+                    shape(&mut rng, t)
+                })
+                .collect(),
+        );
         let lists = split(&t.commands, &ends);
         let lap = if rng.below(8) == 0 { rng.below(t.commands.len() as u64) as usize } else { usize::MAX };
         for &r in rules {
             let live = record_lists(&lists, r, lap);
             assert!(live.epochs <= 64, "{}", live.epochs);
+            merged += live.merged;
             let lost = broken(&t.commands, &t.accesses, &t.records, &live);
             if lost.is_empty() {
                 continue;
@@ -347,6 +400,40 @@ fn fuzz(rules: &[Rules], seed: u64, streams: u64) {
             );
         }
     }
+    merged
+}
+
+/// `VICTORY_MERGE_HELD_BARRIER=1`: alone, over the ledger and with everything else.
+#[test]
+fn a_pass_that_goes_on_over_an_attachment_barrier_loses_nothing() {
+    let (seed, n) = (0x2f3b_9a61_77c0_5e15, 12_000 * scale());
+    assert_eq!(fuzz_over(&[Rules::OLD, Rules::NEW], seed, n, rebound), 0);
+    let on = |r| Rules { merge: true, ..r };
+    let merged = fuzz_over(&[on(Rules::OLD), on(Rules::LEDGER), on(Rules::NEW)], seed, n, rebound);
+    assert!(merged as u64 > n / 10, "{merged}");
+}
+
+/// The title's shadow map: four binds of it, a barrier between each. One pass, and the barriers
+/// come out behind its close, in front of the dispatch that reads it.
+#[test]
+fn a_shadow_map_bound_four_times_is_one_pass() {
+    let write = A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE;
+    let mut t = Title::default();
+    t.bind(vk::PipelineBindPoint::COMPUTE, 5);
+    t.bind(vk::PipelineBindPoint::GRAPHICS, 8);
+    for _ in 0..4 {
+        t.begin(ATTACHMENT);
+        t.draw(ATTACHMENT, &[], &[], None, false);
+        t.barrier(S::COLOR_ATTACHMENT_OUTPUT, write, S::COLOR_ATTACHMENT_OUTPUT, write);
+        t.push(Command::EndRendering);
+    }
+    t.barrier(S::COLOR_ATTACHMENT_OUTPUT, write, S::COMPUTE_SHADER, A::SHADER_READ);
+    t.dispatch(&[ATTACHMENT], &[1], false, None);
+    let of = |merge| record(&t.commands, Rules { merge, ..Rules::NEW }, usize::MAX);
+    let passes = |merge| of(merge).pass_of.values().collect::<std::collections::HashSet<_>>().len();
+    assert_eq!((passes(false), passes(true), of(true).merged), (4, 1, 3));
+    assert!(of(true).calls.len() + 3 <= of(false).calls.len(), "{:#?}", of(true).calls);
+    assert!(broken(&t.commands, &t.accesses, &t.records, &of(true)).is_empty());
 }
 
 /// The rules before the ledger drop a barrier that only a chain through a second, unrelated barrier needed

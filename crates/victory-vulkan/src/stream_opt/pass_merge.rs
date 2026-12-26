@@ -10,25 +10,69 @@
 //! `vkCmdBeginRendering` with `LOAD_OP_LOAD`. Skipping both commands keeps
 //! the pass open and preserves live viewport, scissor, stencil, pipeline, and
 //! descriptor state.
+//!
+//! `VICTORY_MERGE_HELD_BARRIER=1` (default off, runtime, no warm; turns the merge above on too): the
+//! title puts a depth write -> depth test barrier between two binds of one shadow map. Such a barrier
+//! waits in the pass for its close, and the merge above never happens while one waits. With this
+//! switch it does when all that waits is between attachment accesses ([`may_wait`]): inside one pass
+//! rasterisation order already orders those. The barriers go on waiting and come out where the
+//! merged pass closes, so what follows the pass is ordered as before.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use ash::vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+
+use crate::command::Barrier;
 use crate::stream::Command;
 
 use super::is_pure_state;
 
 /// Whether same-target pass merging is enabled (`VICTORY_MERGE_SAME_TARGET=1`,
-/// default off; `=0` explicitly keeps the old close+reopen path).
+/// default off; `=0` explicitly keeps the old close+reopen path), or [`merge_held_enabled`].
 pub fn merge_same_target_enabled() -> bool {
     static ON: AtomicU8 = AtomicU8::new(0);
-    match ON.load(Ordering::Relaxed) {
+    switch(&ON, "VICTORY_MERGE_SAME_TARGET") || merge_held_enabled()
+}
+
+/// Whether a merge may leave attachment barriers waiting (`VICTORY_MERGE_HELD_BARRIER=1`, default off).
+pub fn merge_held_enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    switch(&ON, "VICTORY_MERGE_HELD_BARRIER")
+}
+
+fn switch(on: &AtomicU8, name: &str) -> bool {
+    match on.load(Ordering::Relaxed) {
         1 => false,
         2 => true,
         _ => {
-            let on = std::env::var_os("VICTORY_MERGE_SAME_TARGET").is_some_and(|v| v == "1");
-            ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-            on
+            let set = std::env::var_os(name).is_some_and(|v| v == "1");
+            on.store(if set { 2 } else { 1 }, Ordering::Relaxed);
+            set
         }
+    }
+}
+
+/// Whether the barriers that wait for the pass's close let it stay open over a bind of the same
+/// targets: none wait, or (`held`) each orders attachment accesses only, in the same stages on both
+/// sides (so that one that comes out later still links what it linked).
+pub fn may_wait(waiting: &[Barrier], held: bool) -> bool {
+    waiting.is_empty() || held && waiting.iter().all(only_attachments)
+}
+
+fn only_attachments(b: &Barrier) -> bool {
+    let stages = S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS | S::COLOR_ATTACHMENT_OUTPUT;
+    let accesses = A::DEPTH_STENCIL_ATTACHMENT_READ
+        | A::DEPTH_STENCIL_ATTACHMENT_WRITE
+        | A::COLOR_ATTACHMENT_READ
+        | A::COLOR_ATTACHMENT_WRITE;
+    match *b {
+        Barrier::MemoryScoped { src_stage, dst_stage, src_access, dst_access } => {
+            !src_stage.is_empty()
+                && src_stage == dst_stage
+                && stages.contains(src_stage)
+                && accesses.contains(src_access | dst_access)
+        }
+        Barrier::Memory { .. } | Barrier::Image { .. } => false,
     }
 }
 
@@ -116,7 +160,6 @@ pub fn mergeable_same_target(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::Barrier;
     use ash::vk::{self, Handle as _};
 
     fn begin(color: u64, depth: Option<u64>, w: u32, h: u32) -> Command {
@@ -169,6 +212,31 @@ mod tests {
             mergeable_same_target(&cmds, 2, &b1, |_, _| true, |_| false),
             Some(4)
         );
+    }
+
+    #[test]
+    fn only_attachment_barriers_may_wait() {
+        let scoped = |src: u64, dst: u64, src_access, dst_access| Barrier::MemoryScoped {
+            src_stage: S::from_raw(src),
+            dst_stage: S::from_raw(dst),
+            src_access,
+            dst_access,
+        };
+        let (w, r) = (A::DEPTH_STENCIL_ATTACHMENT_WRITE, A::DEPTH_STENCIL_ATTACHMENT_READ);
+        let depth = scoped(0x300, 0x300, w, r | w);
+        let color = scoped(0x400, 0x400, A::COLOR_ATTACHMENT_WRITE, A::COLOR_ATTACHMENT_READ);
+        assert!(may_wait(&[], false) && !may_wait(&[depth], false));
+        assert!(may_wait(&[], true) && may_wait(&[depth, color], true));
+        for bad in [
+            scoped(0x300, 0x380, w, r),
+            scoped(0x300, 0x800, w, A::SHADER_READ),
+            scoped(0x300, 0x300, w, r | A::MEMORY_READ),
+            scoped(0x400, 0x300, A::COLOR_ATTACHMENT_WRITE, r),
+            scoped(0, 0, A::NONE, A::NONE),
+            Barrier::Memory { src_access: w, dst_access: r },
+        ] {
+            assert!(!may_wait(&[bad], true) && !may_wait(&[depth, bad], true), "{bad:?}");
+        }
     }
 
     #[test]
