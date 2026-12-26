@@ -365,9 +365,12 @@ fn an_s_barrier_behind_a_uniform_branch_in_a_divergent_arm_is_divergent() {
     );
     let ir = victory_shader::spill::build(&p).expect("ir");
     let st = structure::structure(&ir).expect("structure");
-    set(false);
-    assert_eq!(classify(&p, &ir, &st), BarrierFlow::Uniform, "the default relation, not closed");
-    set(true);
+    for on in [false, true] {
+        set(on);
+        assert_eq!(classify(&p, &ir, &st), BarrierFlow::Uniform, "the default relation, not closed");
+    }
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_BARRIER_CLOSED", "1") };
     assert_eq!(classify(&p, &ir, &st), BarrierFlow::Divergent);
 }
 

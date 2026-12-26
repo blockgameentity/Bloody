@@ -17,7 +17,11 @@ fn set(value: &str) {
 fn auto_applies_to_the_program_of_many_mask_questions_only() {
     let Some(data) = archive::open() else { return };
     // SAFETY: as above.
-    unsafe { std::env::set_var("ARCHDIFF_HASH", "3971f541,8301c3da") };
+    // The default VICTORY_LDS_NO_SKIP leaves these switches nothing to save here (26 barriers a side).
+    unsafe {
+        std::env::set_var("ARCHDIFF_HASH", "3971f541,8301c3da");
+        std::env::set_var("VICTORY_LDS_NO_SKIP", "0");
+    }
     let programs = archive::compute(&data, "", usize::MAX);
     assert_eq!(programs.len(), 2, "both are in the archive");
     for e in &programs {
