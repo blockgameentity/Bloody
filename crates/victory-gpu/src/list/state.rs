@@ -458,7 +458,10 @@ pub(super) fn clear_target(
 
 /// Replays a captured clear op using the `RtvRecord` snapshotted at the call.
 pub(super) fn clear_target_captured(this: This, op: ClearOp) {
-    super::stamp_late::settle(super::stamp_late::Why::Clear);
+    // A table set earlier may be about to make the image; one that is there stays (as for `OMSetRenderTargets`).
+    if super::stamp_late::waiting() && !crate::target::attach::has_image(op.record.resource) {
+        super::stamp_late::settle(super::stamp_late::Why::Clear);
+    }
     let Some(queue) = crate::record::shared() else {
         return;
     };

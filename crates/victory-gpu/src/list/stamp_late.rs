@@ -11,8 +11,8 @@
 //!
 //! **What reads the result, and where it waits** ([`settle`]: everything set so far, by any thread, is stamped):
 //! - the GPU: first thing in `queue::submit_to_vulkan` ([`join`]), before the streams and `map_readback` are read;
-//! - texture copies and target clears, which look an image up that a stamp may have to make;
-//! - `OMSetRenderTargets`, only when it has to make an image (a stamp never retires one that a target uses: it retires
+//! - texture copies, which look an image up that a stamp may have to make;
+//! - target clears and `OMSetRenderTargets`, only when the image is not there (a stamp never retires one that a target uses: it retires
 //!   placed images, or those of a resource that was replaced);
 //! - a barrier in or out of unordered access on a depth texture, whose twin a stamp makes;
 //! - `stamp_trace` while a small range may move into VRAM, and `scratch_audit`, which read the stamped words;

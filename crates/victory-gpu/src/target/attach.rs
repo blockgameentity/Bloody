@@ -231,6 +231,13 @@ fn ensure_and_attach_with<T>(
     ensure_then_attach()
 }
 
+/// Whether `resource` has the image its description asks for: nothing set earlier can still make it.
+pub(crate) fn has_image(resource: This) -> bool {
+    let key = resource as usize;
+    TARGETS.with_ref(key, |_| ()).is_some()
+        && crate::resource::description_of(resource).is_some_and(|d| super::DESCRIPTIONS.get(key).as_ref() == Some(&d))
+}
+
 /// Tests: an attachment asked for whose image is there, or has to be made by `make`.
 #[cfg(test)]
 pub(crate) fn test_attach(there: bool, make: impl FnOnce()) {
