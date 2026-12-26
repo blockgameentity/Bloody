@@ -360,6 +360,11 @@ pub(crate) fn covers_view(address: u64, device: u64, bytes: u64) -> bool {
         && snap.device_room(address).is_some_and(|room| room >= bytes)
 }
 
+/// Whether ready tiles serve every byte of a small range (`vram_shadow/tiled.rs`).
+pub(crate) fn holds_small(start: u64, len: u64) -> bool {
+    LIVE.load(Relaxed) != 0 && enabled() && crate::phys::vram_shadow::tiled::holds(&PUBLISHED.load(), start, len)
+}
+
 /// O(log N) window BDA lookup without allocating/promoting.
 #[inline]
 pub(crate) fn device_address_of(address: u64) -> Option<u64> {

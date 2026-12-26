@@ -68,6 +68,8 @@ pub(super) struct Shadow {
 pub(super) enum Why {
     Plan(super::plan::Refuse),
     Banned,
+    /// VRAM tiles serve it already (`tiled.rs`).
+    Tiled,
     /// A view in use straddles it (`standing.rs`): it would go home at that view's next resolution.
     Standing,
     Overlap,
@@ -170,6 +172,11 @@ fn over_budget(reg: &super::Reg, len: u64, small: bool) -> bool {
     reg.bytes + len > budget() || (small && reg.by_id.values().filter(|s| s.plan.is_small()).count() >= super::small_cap())
 }
 
+/// Whether the range stays on the VRAM tiles that serve it (`tiled.rs`).
+pub(super) fn on_tiles(start: u64, len: u64, wide: bool) -> bool {
+    plan_for(start, len, if wide { By::Wide } else { By::Lists }).is_ok_and(|p| super::tiled::stays(&p))
+}
+
 /// Whether [`create`] would refuse the range at once, for what is known without touching it (no counter, no log).
 pub(super) fn obstructed(start: u64, len: u64, wide: bool) -> bool {
     let Ok(plan) = plan_for(start, len, if wide { By::Wide } else { By::Lists }) else { return true };
@@ -177,7 +184,7 @@ pub(super) fn obstructed(start: u64, len: u64, wide: bool) -> bool {
         let reg = REG.lock();
         (reg.banned.blocks(plan.start, plan.end, super::bans::now_ms()), over_budget(&reg, len, plan.is_small()))
     };
-    banned || full || !PUBLISHED.load().overlapping(start, len).is_empty() || standing::would_block(&plan) || super::screen::would_ban(start, len, plan.is_small())
+    banned || full || !PUBLISHED.load().overlapping(start, len).is_empty() || standing::would_block(&plan) || super::screen::would_ban(start, len, plan.is_small()) || super::tiled::stays(&plan)
 }
 
 pub(super) fn create(start: u64, len: u64, by: By) -> Result<(), Why> {
@@ -198,6 +205,9 @@ pub(super) fn create(start: u64, len: u64, by: By) -> Result<(), Why> {
     }
     if standing::blocks(&plan) {
         return refuse(Why::Standing);
+    }
+    if super::tiled::leaves(&plan) {
+        return refuse(Why::Tiled);
     }
     if super::screen::banned(start, len, plan.is_small()) {
         return refuse(Why::Excluded);

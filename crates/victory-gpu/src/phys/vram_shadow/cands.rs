@@ -58,6 +58,9 @@ fn ripe_unasked(e: &mut Cand, hits: u32) -> bool {
 
 /// Whether to look at tables for `[start, start + len)` from now on; then its delay starts now too. No lock is held.
 pub(super) fn watch_starts(start: u64, len: u64, wide: bool) -> bool {
+    if super::life::on_tiles(start, len, wide) {
+        return false;
+    }
     if !on() {
         return !super::REG.lock().banned.blocks(start, start + len, super::bans::now_ms());
     }

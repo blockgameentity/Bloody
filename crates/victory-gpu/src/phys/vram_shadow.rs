@@ -96,6 +96,7 @@ pub(crate) mod seal;
 mod standing;
 pub(crate) mod steady;
 mod table;
+pub(in crate::phys) mod tiled;
 mod verdict;
 mod watch;
 mod read_back;
@@ -294,6 +295,7 @@ fn counts(out: &mut Vec<(String, u64)>) {
     args::counts(out);
     wide::counts(out);
     recent::counts(out);
+    tiled::counts(out);
     out.push(("vram_shadow.trap_redundant_releases".into(), hold::C_REDUNDANT.load(Relaxed)));
 }
 
