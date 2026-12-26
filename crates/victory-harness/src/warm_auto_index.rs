@@ -33,9 +33,16 @@ pub fn identity_holds(recorded: &str, now: &str) -> bool {
 /// (the SPIR-V-keyed index inside `translate --warm-pipelines` decides what a
 /// changed translator really needs).
 pub(super) fn with_translator(identity: &str, translator: &str) -> String {
+    with_translator_in(identity, translator, |name| std::env::var(name).ok())
+}
+
+/// [`with_translator`] for an environment. The fold is always named, the default too: an index from before it was
+/// recorded cannot say which siblings it holds, so it is dropped once (the SPIR-V-keyed index then skips what is built).
+pub(super) fn with_translator_in(identity: &str, translator: &str, get: impl Fn(&str) -> Option<String>) -> String {
     // Run-time quad masks change every pipeline's layout and read a book's twins as others.
     let quad = if victory_vulkan::command::quad_mask_dynamic() { " quad-mask=dynamic" } else { "" };
-    format!("{identity} translator={translator} {}{quad}", victory_vulkan::cache_identity::STATE_VERSION)
+    let fold = victory_vulkan::wg_fold::warm_word(get);
+    format!("{identity} translator={translator} {}{quad} {fold}", victory_vulkan::cache_identity::STATE_VERSION)
 }
 
 /// The translator build id of `bin` (`translate --translator-id`, static).

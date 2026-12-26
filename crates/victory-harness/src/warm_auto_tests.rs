@@ -1,5 +1,6 @@
-use super::index::with_translator;
 use std::time::Duration;
+
+use super::index::{with_translator, with_translator_in};
 use super::translate::{over_ceiling, warm_jobs};
 use super::*;
 
@@ -322,6 +323,45 @@ fn an_index_of_the_layout_before_the_fold_push_range_is_dropped() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A soak started with another `VICTORY_WG_FOLD*` found "all in the built index" and ran without its siblings.
+#[test]
+fn an_index_is_true_for_one_fold_setting_only() {
+    let under = |set: &[(&str, &str)]| {
+        with_translator_in("ab:100 -", "t1", |name| set.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned()))
+    };
+    let plain = under(&[]);
+    assert!(identity_holds(&plain, &under(&[("VICTORY_WG_FOLD", "1"), ("VICTORY_WG_FOLD_MAX_KIB", "512"), ("VICTORY_WG_FOLD_SUBGROUP", "0")])));
+    let others = [
+        under(&[("VICTORY_WG_FOLD", "0")]),
+        under(&[("VICTORY_WG_FOLD", "128")]),
+        under(&[("VICTORY_WG_FOLD_MAX_KIB", "2048")]),
+        under(&[("VICTORY_WG_FOLD_SUBGROUP", "1")]),
+    ];
+    for (i, other) in others.iter().enumerate() {
+        assert!(!identity_holds(&plain, other), "{other}");
+        assert!(!identity_holds(other, &plain), "{other}");
+        assert!(others[..i].iter().all(|o| !identity_holds(o, other)), "{other}");
+    }
+    assert_eq!(under(&[("VICTORY_WG_FOLD", "0"), ("VICTORY_WG_FOLD_MAX_KIB", "9")]), others[0], "off has no siblings to differ in");
+}
+
+/// An index written before the fold was recorded does not say which siblings it holds.
+#[test]
+fn an_index_that_names_no_fold_is_dropped() {
+    let dir = tmp("index-fold");
+    let done: HashSet<String> = [C1.to_owned()].into();
+    save_index(&dir, &done, "t1").unwrap();
+    assert_eq!(load_index(&dir, Some("t1")), done);
+    let path = dir.join(INDEX);
+    let now = std::fs::read_to_string(&path).unwrap();
+    let (identity, rest) = now.split_once('\n').unwrap();
+    let old = identity.split(' ').filter(|w| !w.starts_with("wg-fold=")).collect::<Vec<_>>().join(" ");
+    assert_ne!(identity, old);
+    std::fs::write(&path, format!("{old}\n{rest}")).unwrap();
+    assert!(load_index(&dir, Some("t1")).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `scripts/warmd` signs a finished pass by itself: it takes the first `warm-state-N` of `cache_identity.rs` and the
 /// switches it lists by name (`--key-vars` prints translation switches only).
 #[test]
@@ -333,6 +373,9 @@ fn warmd_signs_the_state_version_and_the_layout_switches() {
     let keyed = warmd.lines().find(|l| l.trim_start().starts_with("keyed=")).unwrap();
     let named = keyed.split_once("for v in ").unwrap().1.split_once("$(").unwrap().0;
     let named: Vec<&str> = named.split_whitespace().collect();
-    assert_eq!(named, ["VICTORY_QUAD_MASK_DYNAMIC", "VICTORY_WG_FOLD"]);
+    let fold = ["VICTORY_WG_FOLD", "VICTORY_WG_FOLD_MAX_KIB", "VICTORY_WG_FOLD_SUBGROUP"];
+    assert_eq!(named[0], "VICTORY_QUAD_MASK_DYNAMIC");
+    assert_eq!(named[1..], fold);
+    assert!(named.iter().all(|v| PIPELINE_VARS.contains(v)), "an A/B side splits its warm by the same switches");
     assert!(warmd.lines().any(|l| l.trim_start().starts_with("sig=") && l.contains("$sv") && l.contains("$keyed")));
 }

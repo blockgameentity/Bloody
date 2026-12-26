@@ -88,9 +88,11 @@ pub const MAX_SPIRV_BYTES: usize = 512 * 1024;
 /// such a module costs seconds on the async worker, once, then the pipeline cache.
 pub fn max_spirv_bytes() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        std::env::var("VICTORY_WG_FOLD_MAX_KIB").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(MAX_SPIRV_BYTES, |k| k * 1024)
-    })
+    *CAP.get_or_init(|| max_spirv_bytes_from(std::env::var("VICTORY_WG_FOLD_MAX_KIB").ok().as_deref()))
+}
+
+fn max_spirv_bytes_from(var: Option<&str>) -> usize {
+    var.and_then(|v| v.trim().parse::<usize>().ok()).map_or(MAX_SPIRV_BYTES, |k| k * 1024)
 }
 
 /// `VICTORY_FOLD_LAZY_BIND=1` (default off): a bind of a pipeline that has a folded sibling is not recorded; the
@@ -117,7 +119,21 @@ pub fn lazy_enabled() -> bool {
 /// Whether `VICTORY_WG_FOLD_SUBGROUP=1` asks for the subgroup-aware fold (default off).
 pub fn subgroup_fold_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_WG_FOLD_SUBGROUP").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| subgroup_fold_from(std::env::var("VICTORY_WG_FOLD_SUBGROUP").ok().as_deref()))
+}
+
+fn subgroup_fold_from(var: Option<&str>) -> bool {
+    var == Some("1")
+}
+
+/// Which folded siblings a warm under the environment `get` builds, as one word for the identity of an index of
+/// built pipelines (no space or `:`, see `cache_identity::holds`): `wg-fold=64/524288/0` is threads, size cap in
+/// bytes and the subgroup fold. Effective values, so a default spelled out is the default.
+pub fn warm_word(get: impl Fn(&str) -> Option<String>) -> String {
+    let Some(threads) = target_from(get("VICTORY_WG_FOLD").as_deref()) else { return "wg-fold=off".to_owned() };
+    let cap = max_spirv_bytes_from(get("VICTORY_WG_FOLD_MAX_KIB").as_deref());
+    let subgroup = subgroup_fold_from(get("VICTORY_WG_FOLD_SUBGROUP").as_deref());
+    format!("wg-fold={threads}/{cap}/{}", u8::from(subgroup))
 }
 
 pub fn target_from(var: Option<&str>) -> Option<u32> {
