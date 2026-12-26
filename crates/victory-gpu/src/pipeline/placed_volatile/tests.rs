@@ -60,7 +60,7 @@ impl Sim {
     fn commit(&mut self, seen: Option<u64>, hash: u64, frame: u64, uploaded: bool) {
         // The old order hashed here, not before the upload.
         let (hash, frame) = if self.ordered { (hash, frame) } else { (self.memory, self.frame) };
-        self.book.commit(self.ordered, A, seen, hash, frame, uploaded);
+        self.book.commit(self.ordered, A, seen, hash, frame, uploaded, None);
     }
 
     /// A bind of the texture: `status`, or a make when there is no image.
@@ -165,6 +165,60 @@ fn a_reused_image_keeps_the_hash_it_was_uploaded_with() {
     assert!(!run(true));
 }
 
+#[test]
+fn the_ordered_rules_are_the_default() {
+    assert!(ordered_from(None));
+    assert!(ordered_from(Some("1")));
+    assert!(!ordered_from(Some("0")));
+}
+
+/// Fault 1 on real memory: the upload (here nothing) read the old bytes, then the title rewrites
+/// them, then the image is noted.
+#[test]
+fn a_rewrite_between_the_upload_and_the_note_is_found_in_real_memory() {
+    let _serial = crate::test_serial::lock();
+    let desc = ResourceDesc::sampled(71, 256, 256);
+    let size = crate::resource::texture_layout(&desc).expect("BC1 layout").size as usize;
+    for on in [false, true] {
+        with_rules(on, || {
+            let mut memory = vec![0u8; size];
+            let addr = memory.as_mut_ptr() as u64;
+            let before = before(addr, &desc);
+            // SAFETY: `memory` lives to the end of this pass and nothing else borrows it.
+            unsafe { std::ptr::write_volatile((addr as *mut u8).add(100), 1) };
+            made(addr, &desc, &before, true);
+            crate::frame::test_advance();
+            let Status::Due(due) = status(addr, &desc) else { panic!("a new frame asks for a check") };
+            compare(addr, &desc, due);
+            assert_eq!(status(addr, &desc) == Status::Dirty, on);
+            forget(addr, seen(addr));
+            drop(memory);
+        });
+    }
+}
+
+/// Fault 4: a second address is handed an image filled before the CPU rewrote the shared pages.
+#[test]
+fn an_image_reused_from_another_address_is_held_to_its_own_bytes() {
+    let run = |ordered, record: Option<u64>, shown| {
+        let mut b = Book::new();
+        if let Some(h) = record {
+            b.commit(ordered, A, None, h, 1, true, None);
+        }
+        let seen = b.get(A).map(|r| r.id);
+        // The memory hashes to 2 now.
+        b.commit(ordered, A, seen, 2, 1, false, shown);
+        b.status(A, 1)
+    };
+    assert_eq!(run(false, None, Some(1)), Status::Same, "the old order takes it for the new bytes");
+    assert_eq!(run(true, None, Some(1)), Status::Dirty);
+    // A record left by an image that was evicted says nothing about this one.
+    assert_eq!(run(true, Some(2), Some(1)), Status::Dirty);
+    // Current, or nothing known: no remake.
+    assert_eq!(run(true, None, Some(2)), Status::Same);
+    assert_eq!(run(true, None, None), Status::Same);
+}
+
 /// Two uploads of different bytes at once: which one the image ends up with is not known.
 #[test]
 fn two_uploads_of_different_bytes_leave_the_record_dirty() {
@@ -189,9 +243,9 @@ fn two_uploads_of_different_bytes_leave_the_record_dirty() {
 fn forget_leaves_a_record_made_since() {
     let run = |ordered| {
         let mut b = Book::new();
-        b.commit(ordered, A, None, 1, 1, true);
+        b.commit(ordered, A, None, 1, 1, true, None);
         let seen = b.get(A).map(|r| r.id);
-        b.commit(ordered, A, seen, 2, 1, true);
+        b.commit(ordered, A, seen, 2, 1, true, None);
         b.forget(ordered, A, seen);
         b.status(A, 2)
     };
@@ -199,7 +253,7 @@ fn forget_leaves_a_record_made_since() {
     assert!(matches!(run(true), Status::Due(_)));
     // The record the caller did see goes.
     let mut b = Book::new();
-    b.commit(true, A, None, 1, 1, true);
+    b.commit(true, A, None, 1, 1, true, None);
     let seen = b.get(A).map(|r| r.id);
     assert!(b.forget(true, A, seen));
     assert!(!b.forget(true, A, seen));
@@ -237,7 +291,7 @@ fn an_unreadable_texture_does_not_use_up_the_frames_check() {
     for on in [false, true] {
         with_rules(on, || {
             assert!(span(addr, &desc).is_none());
-            if SEEN.write().commit(on, addr, None, 1, crate::frame::current(), true) {
+            if SEEN.write().commit(on, addr, None, 1, crate::frame::current(), true, None) {
                 SEEN_COUNT.fetch_add(1, Ordering::Release);
             }
             crate::frame::test_advance();

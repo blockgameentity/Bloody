@@ -140,6 +140,8 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
     - `VICTORY_VRAM_POOL` is **off** (`=1` = old). See the first bullet below.
     - `VICTORY_STAMP_FILL` on, with `VICTORY_STAMP_FILL_WINDOW_MIB=1` and `_MAX_MIB` bounding the live bytes.
     - `VICTORY_BG_PRECOMPILE_POLICY=book` (`=auto` = old archive-wide speculation during a load).
+    - `VICTORY_PLACED_VOLATILE_ORDERED` (default on 2026-12-26, CPU-proved only, no warm; `=0` = old): a small placed texture is hashed before its
+      upload, not after, so a CPU rewrite in between is no longer lost. Read `placed_volatile.{hashes,hash_bytes,rewritten,reused_old}`.
   - **Emitter (keyed, so a change needs a warm):**
     - `VICTORY_LANE_EXACT_LOOPS=narrow`. The default; `=0` = old split plan, `=1` = every region.
     - `VICTORY_ROTATED_LOOPS` (default on 2026-12-19; `=0` = node splitting): a rotated loop entered at two blocks by one

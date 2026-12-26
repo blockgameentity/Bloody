@@ -160,6 +160,7 @@ mod probe;
 pub(crate) use probe::probe_dump;
 mod refused;
 mod shaped;
+pub(crate) mod shared_bytes;
 pub(crate) mod residency;
 pub(crate) mod shown;
 pub(crate) mod shown_async;

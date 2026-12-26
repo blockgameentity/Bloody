@@ -343,6 +343,7 @@ fn placed_texture_lookup(
         };
         if removed {
             cache_miss(if !desc_matches { &MISS_DESC } else if stale || pending_remake { &MISS_STALE } else { &MISS_REWRITTEN });
+            super::placed_volatile::unshare_rewritten(addr);
             super::placed_volatile::forget(addr, seen);
             crate::hazard::retiring(addr as usize, if desc_matches { crate::hazard::Reason::Stale } else { crate::hazard::Reason::DescChanged });
             crate::target::retire(addr as usize);
@@ -471,6 +472,7 @@ pub(crate) fn make_placed_texture(
             }
         } else {
             if in_batch { crate::target::gpu_detile::unmark_pending_owner(addr as usize, 0); }
+            super::placed_volatile::unshare_rewritten(addr);
             super::placed_volatile::forget(addr, before.seen);
             if let Some(m) = placed_slots(addr).write().as_mut() {
                 m.remove(&addr);

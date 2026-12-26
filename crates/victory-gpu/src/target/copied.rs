@@ -66,17 +66,25 @@ pub(crate) fn destination_key(
         return Some(key);
     }
     if addr >= 0x10000 && crate::resource::at_title_address(resource) {
-        let seen = placed_volatile::seen(addr);
-        let mut uploaded = false;
-        super::sampled_placed_view(device, addr, desc, 0, Plane::Default, 0, ViewShape::PLAIN, &mut uploaded)?;
-        if uploaded {
-            // The copy goes into a new image: a record of the one before must not call it rewritten.
-            placed_volatile::forget(addr, seen);
-        }
+        filled(addr, |uploaded| {
+            super::sampled_placed_view(device, addr, desc, 0, Plane::Default, 0, ViewShape::PLAIN, uploaded)
+        })?;
         return has_key(addr as usize).then_some(addr as usize);
     }
     super::sampled_view(device, resource, 0, Plane::Default, 0, ViewShape::PLAIN)?;
     has_key(resource as usize).then_some(resource as usize)
+}
+
+/// Runs `make` for the texture at `addr`. If it filled a new image, the record of the one before is
+/// forgotten (it must not call the copy's image rewritten), but not one another thread made meanwhile.
+fn filled<R>(addr: u64, make: impl FnOnce(&mut bool) -> Option<R>) -> Option<R> {
+    let seen = placed_volatile::seen(addr);
+    let mut uploaded = false;
+    let made = make(&mut uploaded)?;
+    if uploaded {
+        placed_volatile::forget(addr, seen);
+    }
+    Some(made)
 }
 
 /// One side's image, as a copy names it.
@@ -115,6 +123,37 @@ pub(crate) fn written_by_copy(key: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The make step is the hook: another thread notes its image of the texture while it runs.
+    #[test]
+    fn a_copy_forgets_only_the_record_it_saw() {
+        let _serial = crate::test_serial::lock();
+        let desc = ResourceDesc::sampled(71, 256, 256);
+        let size = crate::resource::texture_layout(&desc).expect("BC1 layout").size as usize;
+        let memory = vec![0u8; size];
+        let addr = memory.as_ptr() as u64;
+        let note = || placed_volatile::made(addr, &desc, &placed_volatile::before(addr, &desc), true);
+
+        note();
+        let first = placed_volatile::seen(addr);
+        assert!(first.is_some());
+        filled(addr, |uploaded| {
+            note();
+            *uploaded = true;
+            Some(())
+        });
+        let second = placed_volatile::seen(addr);
+        assert!(second.is_some() && second != first, "the other thread's record is kept");
+
+        // Nobody else: the record of the image before goes, and stays when the image was reused.
+        filled(addr, |_| Some(()));
+        assert_eq!(placed_volatile::seen(addr), second);
+        filled(addr, |uploaded| {
+            *uploaded = true;
+            Some(())
+        });
+        assert_eq!(placed_volatile::seen(addr), None);
+    }
 
     #[test]
     fn low_addresses_have_only_the_object_key() {

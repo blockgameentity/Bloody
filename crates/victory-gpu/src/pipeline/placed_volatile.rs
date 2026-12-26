@@ -15,8 +15,8 @@
 //! made again from the memory as it is now. Textures the GPU writes are never
 //! checked (their memory is not what they show).
 //!
-//! `VICTORY_PLACED_VOLATILE_ORDERED=1` (off, runtime, no warm) closes three gaps in which
-//! a rewrite went unseen; the default is the old order:
+//! `VICTORY_PLACED_VOLATILE_ORDERED` (default on since 2026-12-26, runtime, no warm; `=0` = the
+//! old order) closes four gaps in which a rewrite went unseen:
 //!
 //! * the hash is taken before the upload reads the memory ([`before`]), not after the
 //!   image is made: a rewrite in between then costs one remake too many instead of
@@ -25,7 +25,11 @@
 //! * a frame counts as checked once the comparison is done, not when it starts. A second
 //!   thread that asks meanwhile hashes too (nobody waits), and a texture whose memory
 //!   could not be read is asked about again. A rewritten one stays `dirty` until its
-//!   image is made again, so every thread gets the same answer.
+//!   image is made again, so every thread gets the same answer;
+//! * an image reused from another address over the same pages (`phys_cache`) is compared by the
+//!   hash it was filled with (`target::shared_bytes`), not taken to show the memory of now.
+//!
+//! The upload is hashed once either way, before it instead of after. `placed_volatile.*` counts.
 //!
 //! A rewrite that puts the old bytes back before the next check cannot be seen by a hash.
 
@@ -36,9 +40,24 @@ use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 
 use crate::resource::ResourceDesc;
+use crate::sharded::Sharded;
+use crate::target::shared_bytes;
 
 /// Placed textures made again because the CPU rewrote them.
 static REMADE: AtomicU64 = AtomicU64::new(0);
+
+/// Textures hashed, and their bytes.
+static HASHES: Sharded = Sharded::new();
+static HASHED_BYTES: Sharded = Sharded::new();
+/// Images reused from another address that showed older bytes than the memory.
+static REUSED_OLD: AtomicU64 = AtomicU64::new(0);
+
+fn fields(out: &mut Vec<(String, u64)>) {
+    out.push(("placed_volatile.hashes".to_owned(), HASHES.get()));
+    out.push(("placed_volatile.hash_bytes".to_owned(), HASHED_BYTES.get()));
+    out.push(("placed_volatile.rewritten".to_owned(), REMADE.load(Ordering::Relaxed)));
+    out.push(("placed_volatile.reused_old".to_owned(), REUSED_OLD.load(Ordering::Relaxed)));
+}
 
 /// Number of entries currently tracked in `SEEN` (lets `status`/`forget` skip
 /// locking completely when empty).
@@ -150,13 +169,23 @@ impl Book {
     }
 
     /// An image for `addr` is there, `hash` taken in `frame` when the record's id was `seen`.
-    /// `uploaded`: this caller filled it (else it was there already). Whether the address is new.
-    fn commit(&mut self, ordered: bool, addr: u64, seen: Option<u64>, hash: u64, frame: u64, uploaded: bool) -> bool {
+    /// `uploaded`: this caller filled it (else it was there already, and `shown` is the hash noted
+    /// for it, if any). Whether the address is new.
+    #[allow(clippy::too_many_arguments)]
+    fn commit(
+        &mut self, ordered: bool, addr: u64, seen: Option<u64>, mut hash: u64, frame: u64, uploaded: bool, shown: Option<u64>,
+    ) -> bool {
         let mut dirty = false;
-        if ordered && let Some(r) = self.get(addr) {
-            if !uploaded {
+        if ordered && !uploaded {
+            if self.get(addr).is_some_and(|r| r.dirty || shown.is_none_or(|h| h == r.hash)) {
                 return false;
             }
+            // A record of the bytes the image shows, not of the memory.
+            if let Some(shown) = shown {
+                dirty = shown != hash;
+                hash = shown;
+            }
+        } else if ordered && let Some(r) = self.get(addr) {
             // Another thread uploaded since `seen` was read. Which upload the image shows is
             // not known, so different bytes mean: make it again.
             if Some(r.id) != seen {
@@ -186,14 +215,18 @@ thread_local! {
     pub(super) static TEST_HASHED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// `VICTORY_PLACED_VOLATILE_ORDERED=1` (module docs).
+fn ordered_from(var: Option<&str>) -> bool {
+    var != Some("0")
+}
+
+/// `VICTORY_PLACED_VOLATILE_ORDERED` (module docs).
 fn ordered() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_ORDERED.with(std::cell::Cell::get) {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_VOLATILE_ORDERED").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| ordered_from(std::env::var("VICTORY_PLACED_VOLATILE_ORDERED").ok().as_deref()))
 }
 
 /// The largest texture checked, in bytes (`0` = off).
@@ -229,6 +262,10 @@ pub(crate) fn checked(addr: u64, desc: &ResourceDesc) -> bool {
 }
 
 fn hash(bytes: &[u8]) -> u64 {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| crate::counters::register_provider(fields));
+    HASHES.add(1);
+    HASHED_BYTES.add(bytes.len() as u64);
     xxhash_rust::xxh3::xxh3_64(bytes)
 }
 
@@ -241,7 +278,7 @@ pub(crate) fn seen(addr: u64) -> Option<u64> {
 }
 
 /// The placed texture at `addr` as it was before an upload read it.
-pub(super) struct Before {
+pub(crate) struct Before {
     pub(super) seen: Option<u64>,
     /// Hash and the frame it was begun in; `None` when it is not checked (or under the old order).
     bytes: Option<(u64, u64)>,
@@ -253,13 +290,13 @@ fn hashed(addr: u64, desc: &ResourceDesc) -> Option<(u64, u64)> {
 }
 
 /// Call before anything reads the texture's memory, with no lock held.
-pub(super) fn before(addr: u64, desc: &ResourceDesc) -> Before {
+pub(crate) fn before(addr: u64, desc: &ResourceDesc) -> Before {
     let seen = seen(addr);
     Before { seen, bytes: if ordered() { hashed(addr, desc) } else { None } }
 }
 
 /// Notes that the placed texture at `addr` has an image. `uploaded`: it was filled since `before`.
-pub(super) fn made(addr: u64, desc: &ResourceDesc, before: &Before, uploaded: bool) {
+pub(crate) fn made(addr: u64, desc: &ResourceDesc, before: &Before, uploaded: bool) {
     let ordered = ordered();
     let bytes = if ordered { before.bytes } else { hashed(addr, desc) };
     let Some((hash, frame)) = bytes else {
@@ -269,9 +306,25 @@ pub(super) fn made(addr: u64, desc: &ResourceDesc, before: &Before, uploaded: bo
         }
         return;
     };
+    let key = addr as usize;
+    let shown = if ordered && !uploaded { shared_bytes::of(key) } else { None };
+    if ordered && uploaded {
+        shared_bytes::note(key, hash);
+    }
+    if shown.is_some_and(|h| h != hash) {
+        REUSED_OLD.fetch_add(1, Ordering::Relaxed);
+    }
     let mut book = SEEN.write();
-    if book.commit(ordered, addr, before.seen, hash, frame, uploaded) {
+    if book.commit(ordered, addr, before.seen, hash, frame, uploaded, shown) {
         SEEN_COUNT.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Call before retiring `addr`'s image: if it is known to show old bytes, another address's image
+/// cache must not hand it back to the remake. Nothing under the old order (it keeps no such record).
+pub(super) fn unshare_rewritten(addr: u64) {
+    if SEEN_COUNT.load(Ordering::Acquire) != 0 && SEEN.read().get(addr).is_some_and(|r| r.dirty) {
+        shared_bytes::unshare(addr as usize);
     }
 }
 

@@ -23,6 +23,8 @@ pub(crate) struct TrackedImage {
     pub(crate) image: Arc<Image>,
     pub(crate) mip0_bytes: u64,
     pub(crate) vram_bytes: u64,
+    /// Hash of the title memory it was filled from, `0` = not noted (`shared_bytes`).
+    pub(super) bytes: AtomicU64,
 }
 
 impl TrackedImage {
@@ -33,6 +35,7 @@ impl TrackedImage {
             image: Arc::new(image),
             mip0_bytes,
             vram_bytes,
+            bytes: AtomicU64::new(0),
         })
     }
 }
@@ -255,6 +258,13 @@ impl<T> PhysCache<T> {
 
     pub(crate) fn detach_va(&mut self, key: &PhysKey, _va_key: usize, content_changed: bool) {
         if self.would_detach(key, content_changed) {
+            let _ = self.remove_entry(key);
+        }
+    }
+
+    /// Removes `key`'s entry if it still names `item`, not an image another address made since.
+    fn drop_image(&mut self, key: &PhysKey, item: &Arc<T>) {
+        if self.entries.get(key).is_some_and(|e| std::ptr::eq(e.item.as_ptr(), Arc::as_ptr(item))) {
             let _ = self.remove_entry(key);
         }
     }
@@ -523,6 +533,17 @@ pub(crate) fn detach_va(key: &PhysKey, va_key: usize, content_changed: bool) {
     }
 }
 
+/// `tracked` shows old bytes: `key` no longer finds it.
+pub(super) fn drop_image(key: &PhysKey, tracked: &Arc<TrackedImage>) {
+    if !HAS_ENTRIES.load(Relaxed) {
+        return;
+    }
+    if let Some(cache) = PHYS_IMAGES.write().as_mut() {
+        cache.drop_image(key, tracked);
+        HAS_ENTRIES.store(!cache.entries.is_empty(), Relaxed);
+    }
+}
+
 pub(crate) fn invalidate_written_range(start: u64, end: u64) {
     if !HAS_ENTRIES.load(Relaxed) || end <= start {
         return;
@@ -599,6 +620,22 @@ mod tests {
         drop(replacement);
         writer.detach_va(&k, 2, false);
         assert!(writer.by_page.is_empty());
+    }
+
+    /// An image of old bytes leaves the cache though another address holds it; one made since stays.
+    #[test]
+    fn only_the_image_named_is_dropped() {
+        let mut cache = PhysCache::default();
+        let (old, new) = (Arc::new(1), Arc::new(2));
+        let k = key(0);
+        cache.record(k.clone(), &old, 0, 0, 1, true, 65536);
+        cache.detach_va(&k, 1, false);
+        assert!(cache.probe(&k, 0, None).unwrap().is_some(), "a plain retire leaves it for the remake to find");
+        cache.drop_image(&k, &old);
+        assert!(cache.probe(&k, 0, None).unwrap().is_none());
+        cache.record(k.clone(), &new, 0, 0, 2, true, 65536);
+        cache.drop_image(&k, &old);
+        assert_eq!(*cache.probe(&k, 0, None).unwrap().unwrap().0, 2);
     }
 
     #[test]
