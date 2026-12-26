@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use super::{Folded, Skip, X_PUSH_OFFSET};
+use super::{Folded, Limits, Skip, X_PUSH_OFFSET};
 
 const MAGIC: u32 = 0x0723_0203;
 
@@ -145,9 +145,9 @@ fn scope_of_op(text: &[u32], consts: &HashMap<u32, u32>) -> Option<u32> {
     text.get(3).and_then(|id| consts.get(id)).copied()
 }
 
-/// `subgroup`: the device's subgroup width when ops on subgroups may be folded (see
-/// `subgroup_ok_shape`), `None` refuses any module with one.
-pub(super) fn fold(spirv: &[u8], threads: u32, indirect: bool, subgroup: Option<u32>) -> Res<Folded> {
+/// `limits.subgroup`: the device's subgroup width when ops on subgroups may be folded (see
+/// `subgroup_ok_shape`), 0 refuses any module with one.
+pub(super) fn fold(spirv: &[u8], threads: u32, indirect: bool, limits: Limits) -> Res<Folded> {
     let m = parse(spirv)?;
     let w = &m.words;
     let entries: Vec<&Span> = m.spans.iter().filter(|s| m.op(s) == OP_ENTRY_POINT).collect();
@@ -176,7 +176,7 @@ pub(super) fn fold(spirv: &[u8], threads: u32, indirect: bool, subgroup: Option<
         return Err("workgroup already wide");
     }
     let mut k = threads.div_ceil(volume as u32);
-    k = k.min(1024 / local[0].max(1)).min(1024 / volume as u32);
+    k = k.min(limits.size_x / local[0].max(1)).min(limits.invocations / volume as u32);
     if k < 2 {
         return Err("no room to fold");
     }
@@ -209,7 +209,7 @@ pub(super) fn fold(spirv: &[u8], threads: u32, indirect: bool, subgroup: Option<
     // Subgroup ops fold only when an original group is a whole number of the device's subgroups laid
     // out along x (then invocation `i` of the folded group is lane `i % width` of the same group's
     // subgroup as before, and a surplus group's subgroups return together).
-    let subgroup_ok_shape = subgroup.is_some_and(|sg| sg > 0 && local[1] == 1 && local[2] == 1 && local[0] % sg == 0);
+    let subgroup_ok_shape = limits.subgroup > 0 && local[1] == 1 && local[2] == 1 && local[0] % limits.subgroup == 0;
     let mut uint_consts: HashMap<u32, u32> = HashMap::new();
     for s in &m.spans[..first_fn] {
         if m.op(s) == OP_CONSTANT && s.len() == 4 {

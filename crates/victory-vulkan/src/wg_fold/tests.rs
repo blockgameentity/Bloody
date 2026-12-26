@@ -108,6 +108,33 @@ fn k_follows_the_threads_and_the_shape() {
 }
 
 #[test]
+fn a_fold_stays_within_the_devices_limits() {
+    let k = |local, threads, limits| fold_within(&module(local, None, &[]), threads, false, limits).map(|f| f.k);
+    let small = Limits { size_x: 128, invocations: 128, subgroup: 0 };
+    assert_eq!(k([8, 1, 1], 64, small), Ok(8));
+    assert_eq!(k([8, 1, 1], 512, small), Ok(16), "128 invocations, not 512");
+    assert_eq!(k([4, 8, 1], 512, small), Ok(4), "the invocations of all three axes");
+    assert_eq!(k([8, 1, 1], 512, Limits { size_x: 32, ..small }), Ok(4), "the x axis");
+    assert_eq!(k([8, 1, 1], 512, Limits { size_x: 8, ..small }), Err("no room to fold"));
+    // The RTX 4090's numbers are the constants this had.
+    assert_eq!((k([8, 1, 1], 512, Limits::OFFLINE), k([8, 1, 1], 4096, Limits::OFFLINE)), (Ok(64), Ok(128)));
+    let mut vk_limits = vk::PhysicalDeviceLimits::default();
+    vk_limits.max_compute_work_group_size = [1024; 3];
+    vk_limits.max_compute_work_group_invocations = 1024;
+    assert_eq!(Limits::of(&vk_limits, 32), Limits::OFFLINE);
+}
+
+#[test]
+fn a_subgroup_module_folds_for_the_devices_own_width() {
+    let k = |local, subgroup| {
+        let m = module_c(local, None, &scope_consts(), &[ballot(20)]);
+        fold_within(&m, 128, false, Limits { subgroup, ..Limits::OFFLINE }).map(|f| f.k)
+    };
+    assert_eq!((k([32, 1, 1], 32), k([64, 1, 1], 64)), (Ok(4), Ok(2)));
+    assert_eq!(k([32, 1, 1], 64), Err("a subgroup operation"), "half a wave of a 64-lane device");
+}
+
+#[test]
 fn a_module_that_sees_other_invocations_is_left_alone() {
     // NumWorkgroups (24), LocalInvocationIndex (29), SubgroupLocalInvocationId (41), loaded.
     for builtin in [24, 29, 41] {

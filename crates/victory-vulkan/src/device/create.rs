@@ -177,6 +177,9 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
     };
 
     let subgroup_size = crate::subgroup::query_size(&instance, chosen.physical);
+    // SAFETY: the adapter was enumerated from `instance`, which is live.
+    let limits = unsafe { instance.get_physical_device_properties(chosen.physical) }.limits;
+    crate::wg_fold::set_limits(crate::wg_fold::Limits::of(&limits, subgroup_size));
     let device_cache = queue::DeviceCache::query(&instance, chosen.physical, &logical, &extensions);
     crate::vram_ledger::init(&device_cache.memory_properties);
 

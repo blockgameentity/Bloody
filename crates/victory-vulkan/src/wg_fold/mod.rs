@@ -136,6 +136,42 @@ pub fn warm_word(get: impl Fn(&str) -> Option<String>) -> String {
     format!("wg-fold={threads}/{cap}/{}", u8::from(subgroup))
 }
 
+/// What the device allows a folded workgroup to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// `maxComputeWorkGroupSize[0]`.
+    pub size_x: u32,
+    /// `maxComputeWorkGroupInvocations`.
+    pub invocations: u32,
+    /// The width of a subgroup, 0 = unknown (no module with subgroup operations folds).
+    pub subgroup: u32,
+}
+
+impl Limits {
+    /// Without a device (offline tools): the RTX 4090's.
+    pub const OFFLINE: Limits = Limits { size_x: 1024, invocations: 1024, subgroup: 32 };
+
+    /// From a device's own numbers.
+    pub fn of(limits: &vk::PhysicalDeviceLimits, subgroup: u32) -> Limits {
+        Limits {
+            size_x: limits.max_compute_work_group_size[0],
+            invocations: limits.max_compute_work_group_invocations,
+            subgroup,
+        }
+    }
+}
+
+static LIMITS: parking_lot::RwLock<Limits> = parking_lot::RwLock::new(Limits::OFFLINE);
+
+/// Called when a device is made: later folds are for it.
+pub(crate) fn set_limits(limits: Limits) {
+    *LIMITS.write() = limits;
+}
+
+fn limits() -> Limits {
+    *LIMITS.read()
+}
+
 pub fn target_from(var: Option<&str>) -> Option<u32> {
     match var.map(str::trim) {
         None | Some("") | Some("1") => Some(64),
@@ -186,14 +222,17 @@ pub fn fold_subgroup(spirv: &[u8], threads: u32, indirect: bool, subgroup_size: 
     if spirv.len() > max_spirv_bytes() {
         return Err("module too large to compile twice");
     }
-    rewrite::fold(spirv, threads, indirect, (subgroup_size > 0).then_some(subgroup_size))
+    fold_within(spirv, threads, indirect, Limits { subgroup: subgroup_size, ..limits() })
+}
+
+/// [`fold_subgroup`] for a device of `limits`.
+fn fold_within(spirv: &[u8], threads: u32, indirect: bool, limits: Limits) -> Result<Folded, Skip> {
+    rewrite::fold(spirv, threads, indirect, limits)
 }
 
 /// [`fold`] at the asked-for width; `None` when off or not foldable.
 pub fn folded(spirv: &[u8]) -> Option<Folded> {
-    // The subgroup fold is made for the width the modules were translated for on NVIDIA (wave 32); a
-    // device of another width refuses it at pipeline creation and the warm entry just stays unused.
-    let subgroup = if subgroup_fold_enabled() { 32 } else { 0 };
+    let subgroup = if subgroup_fold_enabled() { limits().subgroup } else { 0 };
     fold_subgroup(spirv, target()?, false, subgroup).ok()
 }
 
