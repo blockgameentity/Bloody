@@ -2,7 +2,8 @@
 //!
 //! A hook family's name is `list_record.<hook>`, and a part of it (or, under `other`, a method) is
 //! `list_record.<hook>.<name>` (`victory_core::critpath::event::OWN_FAMILIES`). A recording from before the
-//! names had parts gives the same rows without them. `table_stamp` has a row of its own beside them.
+//! names had parts gives the same rows without them. `table_stamp`, `table_fill` and
+//! `descriptor.*` have rows of their own beside them.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -13,8 +14,11 @@ fn ms(ns: f64) -> f64 {
     ns / 1e6
 }
 
-/// `list_record.<hook>` of a hook family's name (any other name is its own group).
+/// `list_record.<hook>` of a hook family's name, `descriptor` of the descriptor calls (any other name is its own group).
 pub(super) fn hook_group(name: &str) -> &str {
+    if name.starts_with("descriptor.") {
+        return "descriptor";
+    }
     if !name.starts_with("list_record.") {
         return name;
     }
@@ -50,7 +54,7 @@ impl Analysis {
             let calls = f.hook_calls.iter().map(|(&(th, fam), &c)| (th, fam, 0.0, c));
             for (th, fam, ns, calls) in ns.chain(calls) {
                 let name = self.family(fam);
-                if !name.starts_with("list_record") && name != "table_stamp" {
+                if !name.starts_with("list_record") && !name.starts_with("descriptor.") && !matches!(name.as_str(), "table_stamp" | "table_fill") {
                     continue;
                 }
                 let group = hook_group(&name).to_owned();
@@ -83,5 +87,24 @@ impl Analysis {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hook_group;
+
+    #[test]
+    fn a_family_goes_to_the_row_of_its_hook() {
+        for (name, group) in [
+            ("list_record.barrier", "list_record.barrier"),
+            ("list_record.other.dynamic_state", "list_record.other"),
+            ("descriptor.create", "descriptor"),
+            ("descriptor.copy", "descriptor"),
+            ("table_fill", "table_fill"),
+            ("table_stamp", "table_stamp"),
+        ] {
+            assert_eq!(hook_group(name), group);
+        }
     }
 }

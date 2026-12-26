@@ -200,10 +200,11 @@ impl Event {
 ///
 /// A name has up to three dot segments: `list_record.<hook>` or `list_record.<hook>.<part>`. A part is a
 /// stretch of a hook's own time cut out by `record_part`; what no part takes stays in the hook's family.
-/// `list_record.other.<method>` are the small state hooks, one family each.
+/// `list_record.other.<method>` are the small state hooks, one family each. `descriptor.*` and `table_fill` are calls
+/// outside a list: descriptor creation and copies, and the note the title's own table fill sends us.
 pub const FAMILY_OWN: u16 = 64;
 /// Ids `FAMILY_OWN .. FAMILY_OWN + OWN_SLOTS` are the recorder's own.
-pub const OWN_SLOTS: u16 = 32;
+pub const OWN_SLOTS: u16 = 48;
 
 macro_rules! own_families {
     ($($id:ident = $value:literal $name:literal;)*) => {
@@ -243,4 +244,15 @@ own_families! {
     FAM_ROOT_EXCLUDE = 91 "list_record.other.root_argument.exclude";
     FAM_ROOT_LOCK = 92 "list_record.other.root_argument.lock";
     FAM_ROOT_STAMP = 93 "list_record.other.root_argument.stamp";
+    // The small hooks (`record_small`): counted as title code until 2026-12-26.
+    FAM_RECORD_BARRIER = 94 "list_record.barrier";
+    FAM_RECORD_COPY = 95 "list_record.copy";
+    FAM_OTHER_STATE = 96 "list_record.other.dynamic_state";
+    FAM_OTHER_SIGNATURE = 97 "list_record.other.root_signature";
+    FAM_OTHER_HEAPS = 98 "list_record.other.heaps";
+    FAM_OTHER_CLOSE = 99 "list_record.other.close";
+    FAM_OTHER_LABELS = 100 "list_record.other.labels";
+    FAM_DESCRIPTOR_CREATE = 101 "descriptor.create";
+    FAM_DESCRIPTOR_COPY = 102 "descriptor.copy";
+    FAM_TABLE_FILL = 103 "table_fill";
 }

@@ -13,6 +13,7 @@ fn cbv_off_row(address: u64) {
 
 /// Device method.
 pub(crate) extern "win64" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_DESCRIPTOR_CREATE);
     if handle == 0 {
         return;
     }
@@ -39,6 +40,7 @@ pub(crate) extern "win64" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_DESCRIPTOR_CREATE);
     if handle == 0 {
         return;
     }
@@ -57,6 +59,7 @@ pub(crate) extern "win64" fn create_uav(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_DESCRIPTOR_CREATE);
     if handle == 0 {
         return;
     }
@@ -83,6 +86,7 @@ pub(crate) extern "win64" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_DESCRIPTOR_CREATE);
     if handle == 0 {
         return;
     }
@@ -105,6 +109,7 @@ pub(crate) extern "win64" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_DESCRIPTOR_CREATE);
     if handle == 0 {
         return;
     }
@@ -255,6 +260,7 @@ fn sharp_slot(handle: u64, desc: victory_shader::sampler_state::Desc) -> bool {
 
 /// Device method.
 pub(crate) extern "win64" fn create_sampler(_: This, desc: *const [u32; 13], handle: u64) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_DESCRIPTOR_CREATE);
     if let Some(desc) = words(desc) {
         if sharp_slot(handle, victory_shader::sampler_state::Desc::from_d3d12(&desc)) {
             return;
@@ -265,6 +271,7 @@ pub(crate) extern "win64" fn create_sampler(_: This, desc: *const [u32; 13], han
 
 /// Device method 0x1e8.
 pub(crate) extern "win64" fn create_sampler_x(_: This, desc: *const [u32; 27], handle: u64) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_DESCRIPTOR_CREATE);
     if let Some(desc) = words(desc) {
         if sharp_slot(handle, victory_shader::sampler_state::Desc::from_console(&desc)) {
             return;
@@ -275,6 +282,12 @@ pub(crate) extern "win64" fn create_sampler_x(_: This, desc: *const [u32; 27], h
 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "win64" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_DESCRIPTOR_COPY);
+    copy_run(count, dst, src, kind);
+}
+
+/// One run of a copy.
+pub(super) fn copy_run(count: u32, dst: u64, src: u64, kind: u32) {
     let Some(step) = increment(kind).map(u64::from) else {
         return;
     };

@@ -275,8 +275,10 @@ pub(crate) fn wait_for_op(this: This, address: u64, comparison: u32, reference: 
     VALUE_WAITS_COUNT.store(waits.len(), std::sync::atomic::Ordering::Release);
 }
 pub(super) extern "win64" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_OTHER_LABELS);
     wait_for(this, address, comparison, reference, false);
 }
 pub(super) extern "win64" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_OTHER_LABELS);
     wait_for(this, address, comparison, reference, true);
 }

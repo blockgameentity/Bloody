@@ -32,6 +32,7 @@ pub(super) extern "win64" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_OTHER_LABELS);
     if count == 0 {
         return;
     }
@@ -80,6 +81,7 @@ pub(crate) fn resolve_queries_at(this: This, kind: u32, count: u32, buffer: This
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 pub(super) extern "win64" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_OTHER_LABELS);
     if address == 0 {
         return;
     }
@@ -92,6 +94,7 @@ pub(super) extern "win64" fn write32(this: This, address: u64, value: u32, _flus
     value_written(this, address, v);
 }
 pub(super) extern "win64" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_OTHER_LABELS);
     if address == 0 {
         return;
     }

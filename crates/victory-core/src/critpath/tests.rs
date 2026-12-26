@@ -233,6 +233,20 @@ fn every_hook_family_has_its_own_burst_slot() {
 }
 
 #[test]
+fn small_hooks_go_with_the_parts() {
+    let _ = started();
+    flush_bursts();
+    let was = record::PARTS_ON.swap(1, Relaxed);
+    drop(record_small(event::FAM_RECORD_BARRIER));
+    assert!(burst(event::FAM_RECORD_BARRIER).is_none(), "left out with VICTORY_CRIT_PARTS=0");
+    record::PARTS_ON.store(2, Relaxed);
+    drop(record_small(event::FAM_RECORD_BARRIER));
+    assert_eq!(burst(event::FAM_RECORD_BARRIER).map(|b| b.count), Some(1));
+    flush_bursts();
+    record::PARTS_ON.store(was, Relaxed);
+}
+
+#[test]
 fn off_by_default_and_a_wait_before_start_records_nothing() {
     assert!(!on() || std::env::var_os("VICTORY_CRIT_PATH").is_some());
     assert_eq!(wait_begin() == 0, !on());

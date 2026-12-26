@@ -8,7 +8,9 @@
 //!
 //! Cost while the recorder is on: two clock reads a hook and one a cut. Events are one per family per burst,
 //! not per call. `VICTORY_CRIT_PARTS=0` leaves the cuts out (default on): the hooks keep their totals and calls, the
-//! parts have no rows, and a cut costs two relaxed loads. Use it for a run whose frame rate is the claim.
+//! parts have no rows, and a cut costs two relaxed loads. Use it for a run whose frame rate is the claim. It leaves the
+//! small hooks ([`record_small`]: barriers, copies, dynamic state, descriptors, table fills) out as well: their time is
+//! then in the title's row, as it was for every run before 2026-12-26.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -49,6 +51,15 @@ pub struct RecGuard {
 #[inline]
 pub fn record_hook(family: u16) -> RecGuard {
     let mut guard = if on() { open(family) } else { RecGuard { family, begin: 0, nested0: 0, holds: false, pmc: false } };
+    guard.pmc = hook_pmc::hook_begin(family);
+    guard
+}
+
+/// [`record_hook`] for a call so short that the two clock reads are a good part of it: left out with
+/// `VICTORY_CRIT_PARTS=0`.
+#[inline]
+pub fn record_small(family: u16) -> RecGuard {
+    let mut guard = if on() && parts_on() { open(family) } else { RecGuard { family, begin: 0, nested0: 0, holds: false, pmc: false } };
     guard.pmc = hook_pmc::hook_begin(family);
     guard
 }

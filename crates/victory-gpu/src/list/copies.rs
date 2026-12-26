@@ -24,6 +24,7 @@ pub(crate) extern "win64" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_RECORD_COPY);
     if super::defer::enabled() && !super::defer::replaying() && !this.is_null() {
         // SAFETY: the title passes both locations (null is tolerated), and a box when copying a subrect.
         let (dst, src, source_box) = unsafe { (dst.as_ref().copied(), src.as_ref().copied(), source_box.as_ref().copied()) };

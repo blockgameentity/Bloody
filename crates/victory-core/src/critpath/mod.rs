@@ -38,7 +38,7 @@ mod wchan;
 
 pub use dump::{default_path, default_path_for, flush, register_family, register_image};
 pub use hle::{HleBegin, hle_begin, hle_end, hle_family, hle_mode, HleMode};
-pub use record::{RecGuard, list_closed, record_hook, record_part};
+pub use record::{RecGuard, list_closed, record_hook, record_part, record_small};
 pub use spin::{SPIN_GAP_NS, set_spin_gap_ns, spin_call, value_write};
 use dump::{RINGS, Registered, start};
 

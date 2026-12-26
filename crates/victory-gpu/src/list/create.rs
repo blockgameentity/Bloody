@@ -149,6 +149,7 @@ pub(crate) fn mark_closed(this: This) {
 }
 pub(super) extern "win64" fn close(this: This) -> HRESULT {
     victory_core::critpath::list_closed();
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_OTHER_CLOSE);
     let _called = crate::timeline::span("the title's Close");
     if defer::close(this) {
         return S_OK;

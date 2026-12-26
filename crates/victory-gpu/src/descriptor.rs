@@ -280,6 +280,7 @@ pub(crate) extern "win64" fn create_rtv(
     desc: *const [u32; 6],
     handle: u64,
 ) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_DESCRIPTOR_CREATE);
     if handle == 0 {
         return;
     }
@@ -303,6 +304,7 @@ pub(crate) extern "win64" fn create_dsv(
     desc: *const [u32; 6],
     handle: u64,
 ) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_DESCRIPTOR_CREATE);
     create_rtv(this, resource, desc, handle);
     if handle != 0 {
         // SAFETY: just written by `create_rtv`.
@@ -348,6 +350,7 @@ pub(crate) extern "win64" fn copy(
     src_sizes: *const u32,
     kind: u32,
 ) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_DESCRIPTOR_COPY);
     let Some(step) = increment(kind) else {
         return;
     };
@@ -381,7 +384,7 @@ pub(crate) extern "win64" fn copy(
                 di += 1;
             }
             let n = left.min(room);
-            copy_simple(std::ptr::null(), n, to, from, kind);
+            create::copy_run(n, to, from, kind);
             let bytes = u64::from(n) * step64;
             (to, from, room, left) = (to + bytes, from + bytes, room - n, left - n);
         }

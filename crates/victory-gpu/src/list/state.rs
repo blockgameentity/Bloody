@@ -201,6 +201,7 @@ pub(super) extern "win64" fn dispatch_mesh_x(
 /// reads. Dynamic state (`crate::pipeline::dynamic`); null is D3D12's default,
 /// all ones.
 pub(super) extern "win64" fn blend_factor(this: This, factor: *const [f32; 4]) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_OTHER_STATE);
     // SAFETY: the title passes four floats or null.
     if super::defer::take(this, || super::defer::Op::BlendFactor(unsafe { factor.as_ref() }.copied())) {
         return;
@@ -300,6 +301,7 @@ pub(super) use super::ignored_state as graphics_view;
 /// `SetDescriptorHeaps`: the view heap is the base of what a bindless shader
 /// indexes ([`super::heap_roots`]).
 pub(super) extern "win64" fn heaps(this: This, count: u32, heaps: *const This) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_OTHER_HEAPS);
     if heaps.is_null() || count == 0 || count > 2 {
         return;
     }
@@ -328,6 +330,7 @@ pub(super) extern "win64" fn heaps(this: This, count: u32, heaps: *const This) {
 /// bind point's root arguments when the signature handle actually changes
 /// (per D3D12/D3D12X, re-binding the same signature preserves inline constants).
 pub(super) extern "win64" fn compute_root_signature(this: This, sig: This) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_OTHER_SIGNATURE);
     if super::defer::take(this, || super::defer::Op::RootSignature { compute: true, signature: sig }) {
         return;
     }
@@ -335,6 +338,7 @@ pub(super) extern "win64" fn compute_root_signature(this: This, sig: This) {
 }
 
 pub(super) extern "win64" fn graphics_root_signature(this: This, sig: This) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_OTHER_SIGNATURE);
     if super::defer::take(this, || super::defer::Op::RootSignature { compute: false, signature: sig }) {
         return;
     }
@@ -664,6 +668,7 @@ pub(super) fn targets_captured(this: This, op: TargetsOp) {
 /// `OMSetStencilRef`: the reference the pipelines that test the stencil
 /// compare with (Scaleform's mask level), recorded where the title set it.
 pub(super) extern "win64" fn stencil_ref(this: This, reference: u32) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_OTHER_STATE);
     if super::defer::take(this, || super::defer::Op::StencilRef(reference)) {
         return;
     }
@@ -738,6 +743,7 @@ pub(super) use super::views::{index_buffer, vertex_buffers};
 /// `RSSetViewports`: the title's first viewport as the dynamic viewport (it
 /// was applied for only the first four calls of a run: world-rel-167-ts).
 pub(super) extern "win64" fn viewports(this: This, count: u32, views: *const [f32; 6]) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_OTHER_STATE);
     if views.is_null() || count == 0 {
         return;
     }
@@ -780,6 +786,7 @@ fn scissor_test_full() -> bool {
 
 /// `RSSetScissorRects`: the title's first scissor (it was ignored here).
 pub(super) extern "win64" fn scissors(this: This, count: u32, rects: *const [i32; 4]) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_OTHER_STATE);
     if rects.is_null() || count == 0 || scissor_test_full() {
         return;
     }

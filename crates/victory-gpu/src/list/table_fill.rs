@@ -195,6 +195,7 @@ pub extern "win64" fn note(_block: u64, layout: u64, table: u64) {
     if layout < 0x10000 || !enabled() {
         return;
     }
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_TABLE_FILL);
     // SAFETY: the layout the title's fill is about to read, title data.
     let count = u64::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
     note_count_inner(table, count);

@@ -67,6 +67,7 @@ pub(super) fn record_memory_barrier(this: This) {
 
 /// Returns the console's barrier "actions" (none).
 pub(super) extern "win64" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_RECORD_BARRIER);
     // `VICTORY_BARRIER_TEST=skip` records the dependency without recording
     // the barrier: the experiment that says whether a submission's barriers are
     // what the GPU faults on, when nothing in the validation layers names the
@@ -91,6 +92,7 @@ pub(super) extern "win64" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_RECORD_COPY);
     if defer::take(this, || defer::Op::CopyBuffer { dst, dst_offset, src, src_offset, len }) {
         return;
     }
@@ -181,6 +183,7 @@ fn record_barriers(this: This, barriers: &[Barrier]) {
 }
 
 pub(super) extern "win64" fn copy_resource(this: This, dst: This, src: This) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_RECORD_COPY);
     if defer::take(this, || defer::Op::CopyResource { dst, src }) {
         return;
     }
@@ -211,6 +214,7 @@ pub(super) extern "win64" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_RECORD_COPY);
     // Recorded where the title asked for it: passes load their targets,
     // so this is what clears one. Rectangles and CPU descriptor are kept (`rect_clear`, `state::clear_target`).
     // SAFETY: the title passes four floats (null is tolerated).
@@ -233,6 +237,7 @@ pub(super) extern "win64" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_RECORD_COPY);
     // Flags: 1 depth, 2 stencil. Recorded as the colour clear is.
     // SAFETY: the title passes `count` rectangles.
     let rects = unsafe { rect_clear::read_rects(count, rects) };
@@ -250,6 +255,7 @@ pub(super) extern "win64" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 pub(super) extern "win64" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_RECORD_COPY);
     if dst == 0 || src == 0 || len == 0 || dst == src {
         return;
     }

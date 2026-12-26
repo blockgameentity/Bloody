@@ -301,6 +301,7 @@ pub(crate) fn sync_depth_uav_twins(this: This, resources: &[(This, u8)], via: &'
 /// first, so only their ordering matters: scoped stage/access barriers from
 /// the title's `SyncBefore`/`SyncAfter`/`AccessBefore`/`AccessAfter`.
 pub(super) extern "win64" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_RECORD_BARRIER);
     if count == 0 {
         return;
     }
