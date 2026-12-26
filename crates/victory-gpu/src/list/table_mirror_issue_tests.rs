@@ -13,13 +13,17 @@ struct Heap {
     counts: RefCell<Vec<(u64, u64)>>,
     /// Ranges a GPU command writes.
     written: Vec<(u64, u64)>,
+    /// The same as the live books say it.
+    writes: Window,
+    /// Ranges whose newest bytes are in video memory.
+    away: Vec<(u64, u64)>,
 }
 
 impl Heap {
     fn new(bytes: usize) -> Heap {
         let mem = vec![0x3cu8; bytes + 32];
         let at = mem.as_ptr() as usize;
-        Heap { at: at.next_multiple_of(32) - at, mem, counts: RefCell::default(), written: Vec::new() }
+        Heap { at: at.next_multiple_of(32) - at, mem, counts: RefCell::default(), written: Vec::new(), writes: Window::default(), away: Vec::new() }
     }
     fn addr(&self, off: usize) -> u64 {
         (self.mem.as_ptr() as usize + self.at + off) as u64
@@ -44,8 +48,14 @@ impl Source for Heap {
     fn in_heap(&self, addr: u64, len: u32) -> bool {
         self.holds(addr, len)
     }
-    fn gpu_writes(&self, addr: u64, len: u32) -> bool {
-        self.written.iter().any(|w| w.0 < addr + u64::from(len) && addr < w.1)
+    fn gpu_writes(&self, addr: u64, len: u32, table: bool) -> Hit {
+        if self.written.iter().any(|w| w.0 < addr + u64::from(len) && addr < w.1) {
+            return Hit::Any;
+        }
+        self.writes.recorded(addr, u64::from(len), table.then_some(1))
+    }
+    fn elsewhere(&self, addr: u64, len: u32) -> bool {
+        self.away.iter().any(|w| w.0 < addr + u64::from(len) && addr < w.1)
     }
     /// Here a texture's record is one whose second word says so.
     fn is_texture(&self, words: [u32; 3]) -> bool {
@@ -231,6 +241,64 @@ fn what_the_gpu_may_write_stays_in_place() {
     assert_eq!(issue(&a, &recs, &h, &[(0, 1)]), [(0, vec![(0, DEV)])]);
     assert_eq!(u64_at(&buf, 16), k + 0x1000_0000, "the copied record names the title's constants");
     h.written = vec![(h.addr(0), h.addr(1))];
+    assert!(issue(&a, &recs, &h, &[(1, 1)]).is_empty());
+}
+
+/// w353: the title's tables, constants and indirect arguments lie side by side in one pool, and one view covers it all.
+#[test]
+fn tables_beside_arguments_the_gpu_writes_are_copied_and_the_arguments_are_not() {
+    use crate::gpu_writes::{program::How, uses::window};
+    let _serial = crate::test_serial::lock();
+    let (buf, a) = area(256, 4);
+    let recs = Recs::new(4);
+    let mut h = Heap::new(4096);
+    // Slice 0: a table of plain constants. Slice 1: a table whose record names the arguments. Slice 2: a "table" that is the arguments.
+    let (args, plain) = (h.addr(2048), h.addr(1024));
+    h.cbv(0, plain, 32);
+    h.table(0, 1);
+    h.cbv(64, args, 32);
+    h.table(64, 1);
+    h.table(2048, 1);
+    // Each step is a new lap of the ring: a slice sent twice is not copied again.
+    let step = |h: &Heap, lap: u64| {
+        for (i, at) in [0, 64, 2048].into_iter().enumerate() {
+            note(256, &recs, (i as u32, lap), &[(0, h.addr(at))], false, h);
+        }
+        issue(&a, &recs, h, &[(0, lap), (1, lap), (2, lap)])
+    };
+    // The range the program writes is known: only what overlaps it stays.
+    h.writes = window(&[(args, 64, How::Any)], false);
+    assert_eq!(step(&h, 1), [(0, vec![(0, DEV)]), (1, vec![(0, DEV + 256)])]);
+    assert_eq!(u64_at(&buf, 16), DEV + 128, "constants no command writes are copied too");
+    assert_eq!(u64_at(&buf, 256 + 16), args + 0x1000_0000, "the arguments are read where the GPU writes them");
+    // The view of the whole pool, with single dwords at offsets nobody knows: nothing by default.
+    let pool = [(h.addr(0), 4096, How::Dwords)];
+    h.writes = window(&pool, false);
+    assert!(step(&h, 2).is_empty());
+    // With the switch tables are copied, and no constants.
+    h.writes = window(&pool, true);
+    assert_eq!(step(&h, 3), [(0, vec![(0, DEV)]), (1, vec![(0, DEV + 256)]), (2, vec![(0, DEV + 512)])]);
+    assert_eq!((u64_at(&buf, 16), u64_at(&buf, 256 + 16)), (plain + 0x1000_0000, args + 0x1000_0000));
+    // A program that may store whole records there leaves all in place.
+    h.writes = window(&[(h.addr(0), 4096, How::Any)], true);
+    assert!(step(&h, 4).is_empty());
+}
+
+#[test]
+fn what_lives_in_video_memory_stays_in_place() {
+    let _serial = crate::test_serial::lock();
+    let (buf, a) = area(256, 2);
+    let recs = Recs::new(2);
+    let mut h = Heap::new(1024);
+    let k = h.addr(512);
+    h.cbv(0, k, 32);
+    h.table(0, 1);
+    note(256, &recs, (0, 1), &[(0, h.addr(0))], false, &h);
+    note(256, &recs, (1, 1), &[(0, h.addr(0))], false, &h);
+    h.away = vec![(k, k + 1)];
+    assert_eq!(issue(&a, &recs, &h, &[(0, 1)]), [(0, vec![(0, DEV)])]);
+    assert_eq!(u64_at(&buf, 16), k + 0x1000_0000);
+    h.away = vec![(h.addr(0), h.addr(1))];
     assert!(issue(&a, &recs, &h, &[(1, 1)]).is_empty());
 }
 

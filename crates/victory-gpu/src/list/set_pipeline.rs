@@ -9,6 +9,7 @@ pub(super) extern "win64" fn set_pipeline(this: This, pipeline: This) {
     crate::probe!("set_pipeline");
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_PIPELINE);
     crate::pipeline::bound(pipeline);
+    crate::gpu_writes::uses::bound(this as usize, pipeline);
     // A compute or graphics pipeline's facts (`pipeline::bind_facts`): the same bind without what its container fixed.
     if !victory_vulkan::mesh_probe::loop_limit_count()
         && let Some(facts) = crate::pipeline::bind_facts::get(pipeline)

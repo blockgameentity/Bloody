@@ -32,6 +32,8 @@ pub(crate) struct Pending {
     /// Slices its own lists read, for `VICTORY_TABLE_MIRROR=issue` (`None`: `slices`). They differ in a cut submission,
     /// where the last segment carries the slices of all (`crate::value_hold`).
     pub tables: Option<Vec<(u32, u64)>>,
+    /// What its lists may write into the title's descriptor heap (`crate::gpu_writes`); of a cut submission, all its lists.
+    pub heap_writes: crate::gpu_writes::uses::Set,
     /// `ExecuteCommandLists` time (Unix us) when the queue timeline is kept.
     pub enter_us: Option<u64>,
     /// Title time since the previous `ExecuteCommandLists` returned (us), same condition.
@@ -60,6 +62,7 @@ impl Pending {
             self.tables = Some(all);
         }
         self.slices.append(&mut next.slices);
+        self.heap_writes.join(&next.heap_writes);
     }
 }
 
@@ -89,7 +92,7 @@ static COMPUTE_ORDER: LaneOrder = LaneOrder::new("compute");
 /// Records and submits `t` on its lane, after its cross-lane waits.
 pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) {
     let Ticket { queue, lane, waits, payload, epoch } = t;
-    let Pending { streams, queue_kind, lists, slices, tables, enter_us, between_us, planned_us, writes, skin, tile_writes, stamp_ticket, ahead } = payload;
+    let Pending { streams, queue_kind, lists, slices, tables, heap_writes, enter_us, between_us, planned_us, writes, skin, tile_writes, stamp_ticket, ahead } = payload;
     let _issue = crate::critspan::ISSUE.span();
     let (streams, mut recorded) = match ahead {
         Some(ahead) => ahead.take(),
@@ -185,7 +188,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
         let _span = crate::critspan::ISSUE_REVALIDATE.span();
         let guard = crate::remap::begin_guard_submit(is_compute);
         // `VICTORY_TABLE_MIRROR`: a copy whose source moved since the publish is made again now (`=issue`, `=issue-all`: made now).
-        crate::list::table_mirror::revalidate(tables.as_deref().unwrap_or(&slices));
+        crate::list::table_mirror::revalidate(tables.as_deref().unwrap_or(&slices), &heap_writes);
         guard
     };
     recorder.note_blocked(blocked);
@@ -208,6 +211,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     // bookkeeping against the next submission on this lane.
     drop(recorder);
     let after = crate::critspan::ISSUE_AFTER_EXECUTE.span();
+    crate::gpu_writes::uses::issued(lane, executed.as_ref().ok().copied(), heap_writes);
     crate::list::table_mirror::issued(lane, executed.as_ref().ok().copied());
     let ok_value = match executed {
         Ok(value) => {

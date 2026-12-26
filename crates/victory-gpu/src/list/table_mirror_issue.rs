@@ -17,8 +17,9 @@
 //! - **The title writes before `ExecuteCommandLists`**, with or without a call of ours: the copy is made later than that. Filled
 //!   with more slots than were noted, or no fill known any more: in place.
 //! - **The title writes after it**: D3D12 forbids that while the list may run. `audit` samples whether it happens.
-//! - **The GPU writes the table or the constants**, in this submission or another: `crate::gpu_writes` knows every page a
-//!   recorded command may write; such a table, or such constants, stay in place.
+//! - **The GPU writes the table or the constants**, in this submission or one still running: `crate::gpu_writes` knows what the
+//!   recorded commands may write; such a table, or such constants, stay in place. A write that is over is in the title's memory
+//!   and so in the copy, unless the range lives in video memory (`elsewhere`): in place.
 //! - **A stamp is renewed** (memory moved): [`settle`] runs after the last renewal before the submit and copies again when one
 //!   happened. After the submit the old addresses stay good (`crate::remap` keeps retired memory until the GPU is past it).
 //! - **A texture still owed** (`tex_lazy` writes its slot into the title's record when the image is made): in place.
@@ -45,6 +46,8 @@ use parking_lot::Mutex;
 use smallvec::SmallVec;
 use victory_vulkan::pipeline::{PARAMETERS_SLICE_BYTES, PARAMETERS_SLICES};
 use victory_vulkan::table_mirror::{self as vk, Area, MAX_TABLES};
+
+use crate::gpu_writes::uses::{Hit, Set, Window};
 
 #[path = "table_mirror_audit.rs"]
 mod audit;
@@ -108,16 +111,19 @@ macro_rules! tallies {
         mod tally { $(pub(super) static $name: super::AtomicU64 = super::AtomicU64::new(0);)* }
         fn fields(out: &mut Vec<(String, u64)>) {
             $(out.push((concat!("table_mirror.issue.", stringify!($name)).to_owned(), tally::$name.load(Relaxed)));)*
-            out.push(("table_mirror.issue.gpu_write_pages".to_owned(), crate::gpu_writes::pages()));
+            crate::gpu_writes::uses::fields(out);
             audit::fields(out);
         }
     };
 }
 
 // slices, draws: slices with a moved table, and those of draws among them. tables: copied. shared: served by an earlier copy.
-// Left in place: no_count, too_long, grown, gpu_written(_consts), owed, over_budget. rerun: lists executed again. resettled:
+// Left in place: no_count (by draw or dispatch below it), too_long, grown, gpu_written(_consts), elsewhere, owed, over_budget.
+// under_dwords: copied by `VICTORY_TABLE_MIRROR_DWORDS`. rerun: lists executed again. resettled:
 // submissions copied again for a renewed stamp. restored: root words given back.
-tallies!(slices, draws, tables, shared, consts, bytes, no_count, too_long, grown, gpu_written, gpu_written_consts, owed, over_budget, rerun, resettled, restored);
+tallies!(
+    slices, draws, tables, shared, consts, bytes, no_count, no_count_draw_root0, no_count_draw, no_count_dispatch, too_long, grown, gpu_written, gpu_written_consts, elsewhere, under_dwords, owed, over_budget, rerun, resettled, restored
+);
 
 fn add(c: &AtomicU64, n: u64) {
     c.fetch_add(n, Relaxed);
@@ -133,8 +139,10 @@ trait Source {
     fn count(&self, table: u64) -> Option<u64>;
     /// The address a slice names the table by when it has no copy.
     fn device(&self, table: u64) -> u64;
-    /// A GPU command may write a byte of the range.
-    fn gpu_writes(&self, addr: u64, len: u32) -> bool;
+    /// What a GPU command may still do to the range; `table`: a table its fill wrote whole.
+    fn gpu_writes(&self, addr: u64, len: u32, table: bool) -> Hit;
+    /// The range's newest bytes are not in the title's memory.
+    fn elsewhere(&self, addr: u64, len: u32) -> bool;
     /// The record (its first three words) is of a texture; asked only when its slot word is 0.
     fn is_texture(&self, words: [u32; 3]) -> bool;
 }
@@ -142,12 +150,13 @@ trait Source {
 struct Live {
     /// The whole heap was readable when the call began.
     whole: bool,
+    writes: Window,
 }
 
 impl Live {
-    fn now() -> Self {
+    fn now(own: &Set) -> Self {
         let (lo, hi) = crate::list::heap_roots::heap_bounds();
-        Self { whole: lo != 0 && lo < hi && crate::resource::readable_end(lo).is_some_and(|e| e >= hi) }
+        Self { whole: lo != 0 && lo < hi && crate::resource::readable_end(lo).is_some_and(|e| e >= hi), writes: Window::now(own) }
     }
 }
 
@@ -164,8 +173,12 @@ impl Source for Live {
     fn device(&self, table: u64) -> u64 {
         crate::resource::device_address_of(table)
     }
-    fn gpu_writes(&self, addr: u64, len: u32) -> bool {
-        crate::gpu_writes::may_write(addr, u64::from(len))
+    fn gpu_writes(&self, addr: u64, len: u32, table: bool) -> Hit {
+        let filled = table.then(|| crate::list::table_fill::frame_at(addr)).flatten();
+        self.writes.hit(addr, u64::from(len), filled)
+    }
+    fn elsewhere(&self, addr: u64, len: u32) -> bool {
+        crate::phys::vram_shadow::may_hold(addr, u64::from(len)) || crate::phys::vram_tiles::owns(addr, u64::from(len))
     }
     fn is_texture(&self, words: [u32; 3]) -> bool {
         crate::list::stamp_cbv::placed_texture(words)
@@ -177,7 +190,7 @@ pub(super) fn noted((idx, lap): (u32, u64), tables: &[(u32, u64)], draw: bool) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     let Some(area) = vk::area() else { return };
     ONCE.call_once(|| crate::counters::register_provider(fields));
-    note(area.area(), &RECS, (idx, lap), wanted(tables), draw, &Live { whole: false });
+    note(area.area(), &RECS, (idx, lap), wanted(tables), draw, &Live { whole: false, writes: Window::default() });
 }
 
 /// `tables`, or none while an in-run A/B (`--ab-switches VICTORY_TABLE_MIRROR=0`) has the mirror off: the slice keeps the
@@ -195,6 +208,7 @@ fn note(area: u32, recs: &Recs, (idx, lap): (u32, u64), tables: &[(u32, u64)], d
         }
         let Some(count) = src.count(at).filter(|&c| c != 0) else {
             add(&tally::no_count, 1);
+            add(if draw && slot == 0 { &tally::no_count_draw_root0 } else if draw { &tally::no_count_draw } else { &tally::no_count_dispatch }, 1);
             continue;
         };
         let len = count as u32 * 32;
@@ -263,20 +277,22 @@ struct Current {
     slices: Vec<(u32, u64)>,
     serial: u64,
     epoch: u64,
+    /// What the submission itself may write.
+    writes: Set,
     samples: Vec<audit::Sample>,
 }
 
 thread_local! { static CURRENT: RefCell<Current> = RefCell::default(); }
 
-fn run_live(area: &Area, slices: &[(u32, u64)], serial: u64, again: bool) -> Vec<audit::Sample> {
+fn run_live(area: &Area, slices: &[(u32, u64)], serial: u64, again: bool, own: &Set) -> Vec<audit::Sample> {
     let (frame, cap) = (crate::frame::current(), draws_cap());
     let run = Run { serial, again, budget: &|| BUDGET.take(frame, cap) };
-    copy_with(area, &RECS, slices, &Live::now(), &run, |idx, words| vk::patch_slice(idx * PARAMETERS_SLICE_BYTES as u32, words))
+    copy_with(area, &RECS, slices, &Live::now(own), &run, |idx, words| vk::patch_slice(idx * PARAMETERS_SLICE_BYTES as u32, words))
 }
 
 /// Just before a submission is recorded: the tables of every slice its lists use are copied and its root words name the
 /// copies. [`settle`], then [`issued`] or [`failed`], follow on the same thread.
-pub(super) fn copy(slices: &[(u32, u64)]) {
+pub(super) fn copy(slices: &[(u32, u64)], own: &Set) {
     static SERIAL: AtomicU64 = AtomicU64::new(1);
     let Some(area) = vk::area() else { return };
     audit::check();
@@ -284,10 +300,11 @@ pub(super) fn copy(slices: &[(u32, u64)]) {
     let epoch = crate::list::stamp_index::epoch();
     crate::list::heap_roots::flush_urgent();
     let serial = SERIAL.fetch_add(1, Relaxed);
-    let samples = run_live(area, slices, serial, false);
+    let samples = run_live(area, slices, serial, false, own);
     CURRENT.with_borrow_mut(|c| {
         c.slices.clear();
         c.slices.extend_from_slice(slices);
+        c.writes.clone_from(own);
         (c.serial, c.epoch, c.samples) = (serial, epoch, samples);
     });
 }
@@ -301,7 +318,7 @@ pub(super) fn settle() {
             return;
         }
         c.epoch = epoch;
-        c.samples = run_live(area, &c.slices, c.serial, true);
+        c.samples = run_live(area, &c.slices, c.serial, true, &c.writes);
         add(&tally::resettled, 1);
     });
 }
@@ -377,7 +394,7 @@ fn one(
     patch: &impl Fn(u32, &[(u32, u64)]) -> bool,
 ) {
     let mut words = SmallVec::<[(u32, u64); MAX_TABLES]>::new();
-    let mut fresh = SmallVec::<[(usize, u32); MAX_TABLES]>::new();
+    let mut fresh = SmallVec::<[(usize, u32, bool); MAX_TABLES]>::new();
     let mut moved = 0u8;
     // Tables first, then constants: a table is never put out by the constants of the one before it.
     let mut at = 0u32;
@@ -386,17 +403,17 @@ fn one(
             words.push((t.slot, dev));
             moved |= 1 << i;
             add(&tally::shared, 1);
-        } else if table(area, t, src, at, buf) {
+        } else if let Some(trust) = table(area, t, src, at, buf) {
             words.push((t.slot, area.device(idx, at)));
             moved |= 1 << i;
-            fresh.push((i, at));
+            fresh.push((i, at, trust));
             at += vk::footprint(t.len);
         } else if r.moved & 1 << i != 0 {
             words.push((t.slot, src.device(t.src)));
             add(&tally::restored, 1);
         }
     }
-    for &(i, off) in &fresh {
+    for &(i, off, _) in &fresh {
         for rec in (off..off + r.t[i].len).step_by(32) {
             at = constants(area, idx, at, rec as usize, buf, src);
         }
@@ -405,10 +422,10 @@ fn one(
         return;
     }
     r.moved = moved;
-    for &(i, off) in &fresh {
+    for &(i, off, trust) in &fresh {
         shared.keep(&r.t[i], area.device(idx, off));
         // SAFETY: `table` found the source readable.
-        audit::sample(samples, || unsafe { audit::Sample::of(r.t[i].src, r.t[i].len, &|at, len| src.holds(at, len)) });
+        audit::sample(samples, trust, |records| unsafe { audit::Sample::of(r.t[i].src, r.t[i].len, records, &|at, len| src.holds(at, len)) });
     }
     if moved != 0 {
         add(&tally::slices, 1);
@@ -418,29 +435,39 @@ fn one(
     add(&tally::bytes, u64::from(at));
 }
 
-/// The table and its zero pad to byte `at` of `buf`. `false`: it stays in place.
-fn table(area: &Area, t: &Table, src: &impl Source, at: u32, buf: &mut [u8]) -> bool {
+/// The table and its zero pad to byte `at` of `buf`. `None`: it stays in place. `Some(true)`: it was copied although a program
+/// that writes single dwords could reach it (`VICTORY_TABLE_MIRROR_DWORDS`).
+fn table(area: &Area, t: &Table, src: &impl Source, at: u32, buf: &mut [u8]) -> Option<bool> {
     // Filled again since with more slots than were noted, the copy would be cut; without a count nobody knows.
     if src.count(t.src).is_none_or(|c| c * 32 > u64::from(t.len)) {
         add(&tally::grown, 1);
-        return false;
+        return None;
     }
     if at + vk::footprint(t.len) > area.area() || !src.holds(t.src, t.len) {
-        return false;
+        return None;
     }
-    if src.gpu_writes(t.src, t.len) {
-        add(&tally::gpu_written, 1);
-        return false;
+    if src.elsewhere(t.src, t.len) {
+        add(&tally::elsewhere, 1);
+        return None;
     }
+    let trust = match src.gpu_writes(t.src, t.len, true) {
+        Hit::No => false,
+        Hit::Dwords => true,
+        Hit::Any => {
+            add(&tally::gpu_written, 1);
+            return None;
+        }
+    };
     let (bytes, pad) = buf[at as usize..(at + vk::footprint(t.len)) as usize].split_at_mut(t.len as usize);
     // SAFETY: `holds` said `t.src..t.src + t.len` is readable; `bytes` is `t.len` long.
     unsafe { std::ptr::copy_nonoverlapping(t.src as *const u8, bytes.as_mut_ptr(), bytes.len()) };
     pad.fill(0);
     if bytes.chunks_exact(32).any(|b| word(b, 24) == 0 && src.is_texture(title_words(b))) {
         add(&tally::owed, 1);
-        return false;
+        return None;
     }
-    true
+    add(&tally::under_dwords, u64::from(trust));
+    Some(trust)
 }
 
 fn word(b: &[u8], i: usize) -> u32 {
@@ -466,7 +493,7 @@ fn constants(area: &Area, idx: u32, at: u32, rec: usize, buf: &mut [u8], src: &i
     if end > area.area() || !src.holds(from, size) {
         return at;
     }
-    if src.gpu_writes(from, size) {
+    if src.elsewhere(from, size) || src.gpu_writes(from, size, false) != Hit::No {
         add(&tally::gpu_written_consts, 1);
         return at;
     }

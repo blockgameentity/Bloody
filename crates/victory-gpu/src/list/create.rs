@@ -175,6 +175,7 @@ pub(super) extern "win64" fn reset(this: This, allocator: This, pipeline: This) 
     crate::ab::list_reset(this as usize);
     crate::reuse_census::reset(this as usize);
     crate::phys::vram_tiles_wait::forget_list(this as usize);
+    crate::gpu_writes::uses::forget(this as usize);
     if list_ref.has_diag_event.swap(false, std::sync::atomic::Ordering::AcqRel) {
         value_wait_diag::forget(this);
     }

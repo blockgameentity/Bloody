@@ -254,6 +254,7 @@ pub(crate) fn twin_of(source: &Arc<Shader>, pixels: u8) -> Arc<Shader> {
             let hash = OnceLock::new();
             let _ = hash.set(twin_hash(&plain, pixels));
             Arc::new(Shader {
+                unordered: Default::default(),
                 stage: source.stage,
                 hash,
                 container: source.container.clone(),
@@ -356,6 +357,7 @@ pub(crate) fn discard_only_twin(pixels: u8) -> Arc<Shader> {
     static SOURCE: OnceLock<Arc<Shader>> = OnceLock::new();
     let source = SOURCE.get_or_init(|| {
         Arc::new(Shader {
+            unordered: Default::default(),
             stage: "pixel",
             hash: OnceLock::new(),
             container: std::borrow::Cow::Borrowed(discard_only_container()),

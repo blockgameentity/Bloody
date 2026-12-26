@@ -35,6 +35,8 @@ pub(super) struct Sample {
     len: u32,
     title: u64,
     stamp: u64,
+    /// The constants are left out: they were not copied, and may change.
+    records: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,14 +49,15 @@ pub(super) enum Change {
 impl Sample {
     /// # Safety
     /// `src..src + len` is readable, and so is what `holds` says yes to (constants it refuses were not copied).
-    pub(super) unsafe fn of(src: u64, len: u32, holds: &dyn Fn(u64, u32) -> bool) -> Self {
+    pub(super) unsafe fn of(src: u64, len: u32, records: bool, holds: &dyn Fn(u64, u32) -> bool) -> Self {
         let (mut title, mut stamp) = (Xxh3::new(), Xxh3::new());
         for at in (src..src + u64::from(len)).step_by(32) {
             // SAFETY: the caller's.
             let rec = unsafe { (at as *const [u8; 32]).read_unaligned() };
             title.update(&rec[..12]);
             stamp.update(&rec[12..]);
-            if let Some((from, size)) = crate::descriptor::constant_view(super::title_words(&rec))
+            if !records
+                && let Some((from, size)) = crate::descriptor::constant_view(super::title_words(&rec))
                 && (1..=super::MAX_CONST).contains(&size)
                 && holds(from, size)
             {
@@ -64,7 +67,7 @@ impl Sample {
                 title.update(&bytes[..size as usize]);
             }
         }
-        Self { src, len, title: title.digest(), stamp: stamp.digest() }
+        Self { src, len, title: title.digest(), stamp: stamp.digest(), records }
     }
 
     /// What differs in memory now.
@@ -73,7 +76,7 @@ impl Sample {
     /// As [`Self::of`].
     pub(super) unsafe fn change(&self, holds: &dyn Fn(u64, u32) -> bool) -> Change {
         // SAFETY: the caller's.
-        let now = unsafe { Self::of(self.src, self.len, holds) };
+        let now = unsafe { Self::of(self.src, self.len, self.records, holds) };
         if now.title != self.title {
             Change::Title
         } else if now.stamp != self.stamp {
@@ -84,11 +87,11 @@ impl Sample {
     }
 }
 
-/// Takes one table in [`EVERY`].
-pub(super) fn sample(out: &mut Vec<Sample>, of: impl FnOnce() -> Sample) {
+/// Takes one table in [`EVERY`], and every one copied on `trust` (its records only).
+pub(super) fn sample(out: &mut Vec<Sample>, trust: bool, of: impl FnOnce(bool) -> Sample) {
     static N: AtomicU64 = AtomicU64::new(0);
-    if N.fetch_add(1, Relaxed).is_multiple_of(EVERY) && out.len() < KEPT {
-        out.push(of());
+    if (trust || N.fetch_add(1, Relaxed).is_multiple_of(EVERY)) && out.len() < KEPT {
+        out.push(of(trust));
     }
 }
 
@@ -110,7 +113,7 @@ pub(super) fn check() {
     let Some(shared) = crate::record::shared_if_open() else { return };
     let mut running = RUNNING.lock();
     if !running.is_empty() {
-        let live = Live::now();
+        let live = Live::now(&Default::default());
         check_with(&mut running, &|at, len| live.holds(at, len), |lane| shared.completed_for(lane));
     }
 }
@@ -156,7 +159,7 @@ mod tests {
         let src = mem.as_mut_ptr() as u64;
         crate::descriptor::create_cbv(std::ptr::null_mut(), &[from as u32, (from >> 32) as u32, 64, 0], src);
         // SAFETY: `mem` holds two records.
-        let s = unsafe { Sample::of(src, 64, &|_, _| true) };
+        let s = unsafe { Sample::of(src, 64, false, &|_, _| true) };
         assert_eq!(unsafe { s.change(&|_, _| true) }, Change::None);
         let looked = || (LOOKED.load(Relaxed), LATE_WRITE.load(Relaxed), LATE_STAMP.load(Relaxed));
         let before = looked();

@@ -242,6 +242,27 @@ fn buffer_of_slot(slot_addr: u64) -> Result<([u32; 3], crate::descriptor::View, 
     Ok((words, view, target, bytes, stride))
 }
 
+/// The buffer ranges a write through the descriptor at `slot_addr` can reach: the view's window, and its append counter's
+/// buffer. Nothing for a slot that holds no unordered buffer view: an image is no title memory.
+pub(crate) fn uav_ranges(slot_addr: u64) -> smallvec::SmallVec<[(u64, u64); 2]> {
+    use crate::descriptor::View;
+    let mut out = smallvec::SmallVec::new();
+    if let Ok((_, view, at, len, _)) = buffer_of_slot(slot_addr)
+        && matches!(view, View::Unordered(..) | View::Placed(true, ..))
+    {
+        if len != 0 {
+            out.push((at, u64::from(len)));
+        }
+        if let View::Unordered(_, counter, _) = view
+            && counter != 0
+            && let Some((at, len)) = crate::resource::buffer_bytes(counter as crate::object::This)
+        {
+            out.push((at as u64, len));
+        }
+    }
+    out
+}
+
 /// The window of a resource's `buffer` that `desc` views (all of it without one).
 fn resource_window(buffer: Option<(u64, u64)>, desc: Option<&[u32; 10]>, unordered: bool) -> Option<(u64, u32, u32)> {
     let (ptr, sz) = buffer?;
@@ -277,7 +298,6 @@ pub(super) fn restamp_buffer_slot(slot_addr: u64, heap_index: Option<usize>) -> 
     if matches!(view, View::Unordered(..) | View::Placed(true, ..)) {
         crate::phys::vram_tiles_wait::note_view(target_host, u64::from(byte_size).max(1));
         crate::phys::vram_tiles::written::note_range(target_host, u64::from(byte_size).max(1));
-        crate::gpu_writes::note(target_host, u64::from(byte_size).max(1));
     }
     let since = crate::list::stamp_index::epoch();
     let orig_size = byte_size;

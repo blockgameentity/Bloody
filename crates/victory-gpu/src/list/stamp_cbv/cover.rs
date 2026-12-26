@@ -160,7 +160,7 @@ pub(in crate::list) fn fast_skip_tagged(slot_addr: u64, words: [u32; 3], keys: K
         }
         2 => {
             let recording = super::super::table_shared::recording();
-            let note_writes = tiles_on || crate::gpu_writes::on();
+            let note_writes = tiles_on;
             if recording || note_writes {
                 let Some((id, addr)) = crate::descriptor::placed_record(words) else { return false };
                 if addr == 0 {
@@ -176,7 +176,6 @@ pub(in crate::list) fn fast_skip_tagged(slot_addr: u64, words: [u32; 3], keys: K
                         let len = u64::from(size).max(1);
                         crate::phys::vram_tiles_wait::note_view(title, len);
                         crate::phys::vram_tiles::written::note_range(title, len);
-                        crate::gpu_writes::note(title, len);
                     }
                 } else if recording {
                     let owner = addr as usize;

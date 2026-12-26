@@ -136,7 +136,7 @@ pub(crate) fn defer_write_with_seq(this: This, address: u64, what: Written, byte
     }
     crate::phys::vram_tiles_wait::record_list(this as usize, &[(address, bytes as u64)]);
     crate::phys::vram_tiles::written::note_range(address, bytes as u64);
-    crate::gpu_writes::note(address, bytes as u64);
+    crate::gpu_writes::uses::wrote(this as usize, address, bytes as u64);
     if let Written::Value(v) = what
         && value_wait_diag::logging_events()
     {

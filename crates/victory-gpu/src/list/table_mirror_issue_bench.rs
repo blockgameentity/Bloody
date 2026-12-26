@@ -14,6 +14,7 @@ const STEP: usize = 512;
 struct Mem {
     lo: u64,
     hi: u64,
+    writes: Window,
 }
 
 impl Source for Mem {
@@ -31,9 +32,14 @@ impl Source for Mem {
     fn device(&self, table: u64) -> u64 {
         table
     }
-    fn gpu_writes(&self, addr: u64, len: u32) -> bool {
+    fn gpu_writes(&self, addr: u64, len: u32, table: bool) -> Hit {
         // Past the book's 2^40 the answer is "yes": ask it about an address of the title's kind, and answer no.
-        black_box(crate::gpu_writes::may_write(addr & 0xff_ffff_ffff, u64::from(len)));
+        let filled = table.then(|| crate::list::table_fill::frame_at(addr)).flatten();
+        black_box(self.writes.hit(addr & 0xff_ffff_ffff, u64::from(len), filled));
+        Hit::No
+    }
+    fn elsewhere(&self, addr: u64, len: u32) -> bool {
+        black_box(crate::phys::vram_shadow::may_hold(addr, u64::from(len)) || crate::phys::vram_tiles::owns(addr, u64::from(len)));
         false
     }
     fn is_texture(&self, words: [u32; 3]) -> bool {
@@ -55,7 +61,7 @@ fn bench_table_issue() {
     let _serial = crate::test_serial::lock();
     let mut heap = vec![1u64; SLICES * STEP / 8 + 8];
     let lo = (heap.as_mut_ptr() as u64).next_multiple_of(32);
-    let mem = Mem { lo, hi: lo + (SLICES * STEP) as u64 };
+    let mem = Mem { lo, hi: lo + (SLICES * STEP) as u64, writes: Window::default() };
     for i in 0..SLICES as u64 {
         let table = lo + i * STEP as u64;
         let from = table + TABLE as u64;

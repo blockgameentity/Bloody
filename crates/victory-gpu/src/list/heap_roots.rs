@@ -33,6 +33,7 @@ mod light;
 mod heap_scan;
 #[path = "heap_stamp.rs"]
 pub(super) mod heap_stamp;
+pub(crate) use heap_stamp::uav_ranges;
 #[path = "heap_sweep.rs"]
 mod heap_sweep;
 
@@ -431,7 +432,7 @@ pub(super) fn heap_start() -> u64 { RANGE.0.load(Ordering::Relaxed) }
 
 /// The published heap's `(start, end)` bounds (lock-free).
 #[inline]
-pub(super) fn heap_bounds() -> (u64, u64) {
+pub(crate) fn heap_bounds() -> (u64, u64) {
     let hi = RANGE.1.load(Ordering::Acquire);
     let lo = RANGE.0.load(Ordering::Relaxed);
     (lo, hi)

@@ -540,7 +540,7 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     } else {
         Vec::new()
     };
-    let pending = crate::queue_issue::Pending { streams, queue_kind, lists: lists.len(), slices, tables: None, enter_us, between_us, planned_us: enter_us.map_or(0, |_| crate::queue_timeline::unix_us()), writes: Vec::new(), skin, tile_writes: crate::phys::vram_tiles_wait::of_lists(lists.iter().map(|&l| l as usize)), stamp_ticket: if join_late { stamp_ticket } else { 0 }, ahead: None };
+    let pending = crate::queue_issue::Pending { streams, queue_kind, lists: lists.len(), slices, tables: None, heap_writes: crate::gpu_writes::uses::of_lists(lists.iter().map(|&l| l as usize)), enter_us, between_us, planned_us: enter_us.map_or(0, |_| crate::queue_timeline::unix_us()), writes: Vec::new(), skin, tile_writes: crate::phys::vram_tiles_wait::of_lists(lists.iter().map(|&l| l as usize)), stamp_ticket: if join_late { stamp_ticket } else { 0 }, ahead: None };
     drop(plan_span);
     // Issued now, or held behind a `Wait` whose `Signal` has not come
     // (`crate::record::xqueue`): then the release worker issues it, in order.

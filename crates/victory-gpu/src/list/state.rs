@@ -223,6 +223,7 @@ pub(super) extern "win64" fn blend_factor(this: This, factor: *const [f32; 4]) {
 /// a draw, dispatch, or indirect execution, returning the descriptor-set bind
 /// command (if any) so callers can emit it under the same stream lock.
 pub(super) fn flush_roots_cmd(this: This, compute: bool) -> Option<victory_vulkan::stream::Command> {
+    crate::gpu_writes::uses::work(this as usize, compute);
     let offset = super::roots::flush_if_dirty(this, compute)?;
     let bind = if compute {
         crate::pipeline::compute::sets_command(offset)
@@ -356,14 +357,13 @@ pub(super) fn root(this: This, compute: bool, slot: u32, address: u64, is_table:
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_OTHER_ROOT_ARGUMENT);
     if uav
         && address >= 0x10000
-        && (crate::phys::vram_tiles::written::tracking() || crate::phys::vram_tiles_wait::ledger_on() || crate::gpu_writes::on())
+        && (crate::phys::vram_tiles::written::tracking() || crate::phys::vram_tiles_wait::ledger_on())
     {
         // (`maps` directly: the `readable` stage timer costs more than the answer.)
         let len = crate::maps::readable_end(address)
             .map_or(4096, |e| e.saturating_sub(address).min(16 << 20).max(1));
         crate::phys::vram_tiles_wait::record_list(this as usize, &[(address, len)]);
         crate::phys::vram_tiles::written::note_range(address, len);
-        crate::gpu_writes::note(address, len);
     }
     victory_core::critpath::record_part(victory_core::critpath::event::FAM_ROOT_UAV);
     super::root_kinds::note(compute, slot, uav);

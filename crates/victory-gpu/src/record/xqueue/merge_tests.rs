@@ -15,7 +15,7 @@ fn pending(lists: usize, offset: u64) -> Pending {
         streams: (0..lists).map(|_| Stream::from_commands(vec![Command::Dispatch { x: 1, y: 1, z: 1 }])).collect(),
         lists,
         queue_kind: 3,
-        slices: vec![(0, offset)], tables: None,
+        slices: vec![(0, offset)], tables: None, heap_writes: Default::default(),
         enter_us: None,
         between_us: 0,
         planned_us: 0,

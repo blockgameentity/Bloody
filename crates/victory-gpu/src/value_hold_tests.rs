@@ -117,7 +117,7 @@ fn adjacent_lists_waiting_on_same_or_lower_fence_value_coalesce() {
         },
     ];
     let mut sink = RecordingSink::default();
-    let cuts = submit_planned(&mut sink, QueueLane::Graphics, 0, true, inputs, vec![(1, 99)], None, 0);
+    let cuts = submit_planned(&mut sink, QueueLane::Graphics, 0, true, inputs, vec![(1, 99)], Default::default(), None, 0);
     assert_eq!(cuts, 0);
     assert_eq!(sink.waits.len(), 1, "coalesced into one xqueue wait");
     assert_eq!(sink.segments.len(), 1, "coalesced into one Vulkan submission");
@@ -146,7 +146,7 @@ fn higher_wait_or_intervening_lower_write_splits_when_required() {
         },
     ];
     let mut sink = RecordingSink::default();
-    let cuts = submit_planned(&mut sink, QueueLane::Graphics, 0, true, inputs, Vec::new(), None, 0);
+    let cuts = submit_planned(&mut sink, QueueLane::Graphics, 0, true, inputs, Vec::new(), Default::default(), None, 0);
     assert_eq!(cuts, 1);
     assert_eq!(sink.waits.len(), 2);
     assert_eq!(sink.segments.len(), 2);
@@ -176,7 +176,7 @@ fn local_segment_write_satisfies_later_wait_without_cutting() {
         },
     ];
     let mut sink = RecordingSink::default();
-    let cuts = submit_planned(&mut sink, QueueLane::Graphics, 0, true, inputs, Vec::new(), None, 0);
+    let cuts = submit_planned(&mut sink, QueueLane::Graphics, 0, true, inputs, Vec::new(), Default::default(), None, 0);
     assert_eq!(cuts, 0);
     assert!(sink.waits.is_empty());
     assert_eq!(sink.segments.len(), 1);
@@ -202,7 +202,7 @@ fn timestamp_only_empty_segment_does_not_force_split_before_wait() {
         },
     ];
     let mut sink = RecordingSink::default();
-    let cuts = submit_planned(&mut sink, QueueLane::Graphics, 0, true, inputs, Vec::new(), None, 0);
+    let cuts = submit_planned(&mut sink, QueueLane::Graphics, 0, true, inputs, Vec::new(), Default::default(), None, 0);
     assert_eq!(cuts, 0);
     assert_eq!(sink.segments.len(), 1);
     assert_eq!(sink.segments[0].writes.len(), 1);
@@ -230,7 +230,7 @@ fn trailing_state_only_list_after_cut_still_delivers_slices() {
         },
     ];
     let mut sink = RecordingSink::default();
-    let cuts = submit_planned(&mut sink, QueueLane::Graphics, 0, true, inputs, vec![(3, 42)], None, 0);
+    let cuts = submit_planned(&mut sink, QueueLane::Graphics, 0, true, inputs, vec![(3, 42)], Default::default(), None, 0);
     assert_eq!(cuts, 1);
     assert_eq!(sink.segments.len(), 2);
     assert!(sink.segments[0].slices.is_empty());
@@ -247,7 +247,7 @@ fn already_met_waits_do_not_block_empty_slice_carry() {
         tables: None,
     }];
     let mut sink = RecordingSink { completed: Some(11), ..Default::default() };
-    let cuts = submit_planned(&mut sink, QueueLane::Graphics, 0, true, inputs, vec![(2, 77)], None, 0);
+    let cuts = submit_planned(&mut sink, QueueLane::Graphics, 0, true, inputs, vec![(2, 77)], Default::default(), None, 0);
     assert_eq!(cuts, 0);
     assert!(sink.segments.is_empty());
     assert_eq!(sink.carried, vec![(vec![(2, 77)], QueueLane::Graphics, 11)]);
@@ -265,21 +265,21 @@ fn a_met_wait_is_joined_to_its_label_point_only_with_label_points() {
     };
     // Off: a wait the memory already meets is skipped (the single lane runs in order).
     let mut off = RecordingSink::default();
-    assert_eq!(submit_planned(&mut off, QueueLane::Compute, 2, true, vec![list(true, 9)], Vec::new(), None, 0), 0);
+    assert_eq!(submit_planned(&mut off, QueueLane::Compute, 2, true, vec![list(true, 9)], Vec::new(), Default::default(), None, 0), 0);
     assert!(off.waits.is_empty());
     // On: it still goes to the model, which joins the point of the write that met it; it never cuts
     // the submission (the value is there, so the queue cannot hold).
     let mut on = RecordingSink { precise: true, ..Default::default() };
-    assert_eq!(submit_planned(&mut on, QueueLane::Compute, 2, true, vec![list(true, 9)], Vec::new(), None, 0), 0);
+    assert_eq!(submit_planned(&mut on, QueueLane::Compute, 2, true, vec![list(true, 9)], Vec::new(), Default::default(), None, 0), 0);
     assert_eq!(on.waits, vec![(TestWait::label_fence(addr), 7, 9)]);
     assert_eq!(on.segments.len(), 1);
     // A met wait whose second read no longer reaches the value is left alone (never a hold from here).
     let mut raced = RecordingSink { precise: true, ..Default::default() };
-    submit_planned(&mut raced, QueueLane::Compute, 2, true, vec![list(true, 3)], Vec::new(), None, 0);
+    submit_planned(&mut raced, QueueLane::Compute, 2, true, vec![list(true, 3)], Vec::new(), Default::default(), None, 0);
     assert!(raced.waits.is_empty());
     // An unmet wait still holds in both modes, and is not counted twice.
     let mut unmet = RecordingSink { precise: true, ..Default::default() };
-    submit_planned(&mut unmet, QueueLane::Compute, 2, true, vec![list(false, 3)], Vec::new(), None, 0);
+    submit_planned(&mut unmet, QueueLane::Compute, 2, true, vec![list(false, 3)], Vec::new(), Default::default(), None, 0);
     assert_eq!(unmet.waits.len(), 1);
 }
 
@@ -300,16 +300,16 @@ fn a_wait_a_recorded_write_reaches_is_joined_not_cut() {
             .collect()
     };
     let mut known = RecordingSink { precise: true, known: true, ..Default::default() };
-    assert_eq!(submit_planned(&mut known, QueueLane::Graphics, 0, true, list(2), Vec::new(), None, 0), 0, "no cut");
+    assert_eq!(submit_planned(&mut known, QueueLane::Graphics, 0, true, list(2), Vec::new(), Default::default(), None, 0), 0, "no cut");
     assert_eq!(known.segments.len(), 1, "one Vulkan submission");
     assert_eq!(known.waits, vec![(TestWait::label_fence(addr), 7, 3)], "joined, with the value memory has");
     // The writer is not issued: it cuts the submission and holds, as before.
     let mut unknown = RecordingSink { precise: true, ..Default::default() };
-    assert_eq!(submit_planned(&mut unknown, QueueLane::Graphics, 0, true, list(2), Vec::new(), None, 0), 1);
+    assert_eq!(submit_planned(&mut unknown, QueueLane::Graphics, 0, true, list(2), Vec::new(), Default::default(), None, 0), 1);
     assert_eq!(unknown.segments.len(), 2);
     // With label points off a known write changes nothing (the sink says so).
     let mut off = RecordingSink { known: true, ..Default::default() };
-    assert_eq!(submit_planned(&mut off, QueueLane::Graphics, 0, true, list(2), Vec::new(), None, 0), 1);
+    assert_eq!(submit_planned(&mut off, QueueLane::Graphics, 0, true, list(2), Vec::new(), Default::default(), None, 0), 1);
 }
 
 /// What a queue is handed, in order: a hold, or the label writes of one issued segment.
@@ -374,7 +374,7 @@ fn free_submissions_hand_over_labels_and_waits_in_recorded_order() {
             })
             .collect();
         let mut sink = OrderSink::default();
-        submit_planned(&mut sink, QueueLane::Graphics, 0, true, inputs, Vec::new(), None, 0);
+        submit_planned(&mut sink, QueueLane::Graphics, 0, true, inputs, Vec::new(), Default::default(), None, 0);
 
         let mut issued = Vec::new();
         // For each issued write, how many hand-overs came before its segment.
@@ -452,6 +452,7 @@ fn value_hold_avoids_redundant_wait_reads() {
             tables: None,
         }],
         Vec::new(),
+        Default::default(),
         None,
         0,
     );
@@ -477,6 +478,7 @@ fn value_hold_avoids_redundant_wait_reads() {
             tables: None,
         }],
         Vec::new(),
+        Default::default(),
         None,
         0,
     );
@@ -503,6 +505,7 @@ fn value_hold_avoids_redundant_wait_reads() {
             tables: None,
         }],
         Vec::new(),
+        Default::default(),
         None,
         0,
     );
@@ -526,7 +529,7 @@ fn each_segment_knows_the_slices_of_its_own_lists() {
         lists.push(ListInput { stream: Stream::new(), ordered_writes: vec![(addr, Written::Value(40), 8, 9)], ..list(3, 30, vec![], on) });
         let mut sink = RecordingSink::default();
         let all = vec![(1, 7), (2, 7), (3, 7)];
-        assert_eq!(submit_planned(&mut sink, QueueLane::Graphics, 0, true, lists, all.clone(), None, 0), 2);
+        assert_eq!(submit_planned(&mut sink, QueueLane::Graphics, 0, true, lists, all.clone(), Default::default(), None, 0), 2);
         let tables: Vec<_> = sink.segments.iter().map(|s| s.tables.clone()).collect();
         if on {
             assert_eq!(tables, [Some(vec![(1, 7), (2, 7)]), Some(vec![(3, 7)]), Some(vec![])]);

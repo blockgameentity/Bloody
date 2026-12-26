@@ -85,6 +85,8 @@ pub(crate) struct Shader {
     /// A quad-masked twin of a pixel shader (`quad_mask`): the plain shader's
     /// hash and the kept pixels. Its own `hash` names the variant.
     twin: Option<(String, u8)>,
+    /// The unordered views its programs name (`crate::gpu_writes`), found at its first bind that asks.
+    pub(crate) unordered: OnceLock<crate::gpu_writes::program::Program>,
     /// An in-run A/B's module in place of the translation (`ab_shader`); its own `hash` names it too.
     module: Option<Arc<victory_shaders::fast_cache::CachedSpirv>>,
 }
@@ -148,6 +150,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 hash,
                 inputs: OnceLock::new(),
                 twin: None,
+            unordered: OnceLock::new(),
                 module: None,
                 container: shader_borrow::keep(identity, bytes),
             })
@@ -172,6 +175,7 @@ fn archived_shader(stage: &'static str, bytes: &'static [u8]) -> Arc<Shader> {
                 hash: OnceLock::new(),
                 inputs: OnceLock::new(),
                 twin: None,
+            unordered: OnceLock::new(),
                 module: None,
                 container: std::borrow::Cow::Borrowed(bytes),
             })
@@ -189,6 +193,7 @@ pub(super) fn test_shader_with_hash(stage: &'static str, hex16: &str) -> Arc<Sha
         hash,
         inputs: OnceLock::new(),
         twin: None,
+        unordered: OnceLock::new(),
         module: None,
         container: std::borrow::Cow::Borrowed(b""),
     })

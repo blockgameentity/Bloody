@@ -323,6 +323,12 @@ pub(crate) fn serves(start: u64, len: u64) -> bool {
     may_overlap(start, len) && PUBLISHED.load().cover(start, len).0 == Cover::Inside
 }
 
+/// Whether a live shadow serves a byte of `[start, start + len)`: the title's memory may not hold its newest bytes.
+#[inline]
+pub(crate) fn may_hold(start: u64, len: u64) -> bool {
+    may_overlap(start, len) && PUBLISHED.load().cover(start, len).0 != Cover::Outside
+}
+
 /// The shadow `id`, with `REG` released before the caller goes on. Never write `if let Some(sh) =
 /// REG.lock()...` and demote inside: the guard lives through the whole `if let` body and the demotion takes
 /// `REG` again to unlist the shadow, a self-deadlock (w132/w133: `guest-19` parked in `Unlist` on a straddle

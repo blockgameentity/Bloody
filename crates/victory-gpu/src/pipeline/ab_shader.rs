@@ -25,6 +25,7 @@ impl Shader {
         let hash = OnceLock::new();
         let _ = hash.set(arm_hash(self.hash(), arm));
         Arc::new(Shader {
+            unordered: Default::default(),
             stage: self.stage,
             hash,
             container: self.container.clone(),

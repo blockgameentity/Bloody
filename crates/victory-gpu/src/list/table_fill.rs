@@ -292,6 +292,15 @@ pub(crate) fn count_at(table: u64) -> Option<u64> {
     None
 }
 
+/// The frame (`crate::frame::current`) of the last fill of `table`, while [`count_at`] knows it.
+pub(super) fn frame_at(table: u64) -> Option<u64> {
+    let now = crate::frame::current();
+    let set = &SETS_ARR[set_index(table)];
+    let word = set.slots.iter().map(|s| s.note.load(Acquire)).find(|w| *w != 0 && (*w & TAG_MASK) == table >> 5)?;
+    let age = now.wrapping_sub(word >> 46) & 0x3_ffff;
+    (table < 1 << 40 && table & 31 == 0 && age <= FRESH).then(|| now - age.min(now))
+}
+
 /// The monotonic 29-bit fill generation for `table`, if a fresh `table_fill` record exists.
 #[inline]
 pub(super) fn fill_gen_at(table: u64) -> Option<u64> {

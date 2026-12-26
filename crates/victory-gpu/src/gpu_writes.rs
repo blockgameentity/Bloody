@@ -1,15 +1,15 @@
-//! Title pages a GPU command was ever recorded writing, for the table copies of `VICTORY_TABLE_MIRROR=issue`
-//! (`list/table_mirror_issue.rs`): a table or constant buffer on one is not copied, because the copy would miss a write that
-//! runs between the submission and the read.
+//! What GPU commands may write, for the table copies of `VICTORY_TABLE_MIRROR=issue` (`list/table_mirror_issue.rs`): a table or
+//! constant buffer such a command can reach is not copied, because the copy would miss a write that runs between the
+//! submission and the read.
 //!
-//! One bit a 4 KiB page of the first 2^40 bytes, where all title memory lies (32 MiB of zero pages, of which only the touched
-//! ones exist). A bit is never cleared: a view may be used again at any time without a word to us. Told by every recorded
-//! write whose range is exact, or capped (a root UAV: to the end of its memory, at most 16 MiB):
-//! stamped buffer UAVs, root UAVs, append counters, copy destinations, texture read backs, values written by the queue.
-//!
-//! `vram_tiles::written` is not asked: it runs only with tiles, marks indirect *arguments* too, and marks whole resources.
+//! [`uses`] keeps what recorded commands may write into the resource heap's memory, by list and by running submission. A write no
+//! list can be named for (a texture read back) is kept here for good, one bit a 4 KiB page of the first 2^40 bytes, where
+//! all title memory lies (32 MiB of zero pages, of which only the touched ones exist).
 //!
 //! Not seen: a write through another title address of the same physical page.
+
+pub(crate) mod program;
+pub(crate) mod uses;
 
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
@@ -65,7 +65,7 @@ pub(crate) fn on() -> bool {
     victory_vulkan::table_mirror::mode().is_some_and(|m| m.at_issue())
 }
 
-/// A GPU command that writes `start..start + len` was recorded (or a view that allows it was stamped).
+/// Some GPU command writes `start..start + len`, now or later.
 #[inline]
 pub(crate) fn note(start: u64, len: u64) {
     if on() && start >= 0x10000 && len != 0 {

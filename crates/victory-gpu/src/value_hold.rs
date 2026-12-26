@@ -239,6 +239,7 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
     skip_empty: bool,
     inputs: Vec<ListInput<W>>,
     slices: Vec<(u32, u64)>,
+    heap_writes: crate::gpu_writes::uses::Set,
     enter_us: Option<u64>,
     between_us: u64,
 ) -> usize {
@@ -300,6 +301,7 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
             queue_kind,
             slices: if last { slices.take().unwrap_or_default() } else { Vec::new() },
             tables: tables.as_mut().map(std::mem::take),
+            heap_writes: heap_writes.clone(),
             enter_us,
             between_us,
             planned_us: enter_us.map_or(0, |_| crate::queue_timeline::unix_us()),
@@ -423,6 +425,7 @@ pub(crate) fn submit(shared: &'static Shared, s: Submission<'_>) {
         skip_empty_enabled(),
         inputs,
         slices,
+        crate::gpu_writes::uses::of_lists(lists.iter().map(|&l| l as usize)),
         enter_us,
         between_us,
     );

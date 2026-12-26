@@ -279,9 +279,9 @@ pub(super) fn publish_into(
 
 /// Just before a submission is recorded: every slice it carries is looked at; a copy whose source moved since
 /// it was made is made again. A slice rewritten in a later lap (`lap` differs) is not this submission's any more.
-pub(crate) fn revalidate(slices: &[(u32, u64)]) {
+pub(crate) fn revalidate(slices: &[(u32, u64)], writes: &crate::gpu_writes::uses::Set) {
     if vk::mode().is_some_and(vk::Mode::at_issue) {
-        return issue::copy(slices);
+        return issue::copy(slices, writes);
     }
     let Some(area) = vk::area() else { return };
     revalidate_with(area, &RECS, slices, digest, |src, len| {

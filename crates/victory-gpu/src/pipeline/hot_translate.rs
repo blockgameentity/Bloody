@@ -127,6 +127,7 @@ mod tests {
 
     fn shader(tag: &str) -> Arc<Shader> {
         Arc::new(Shader {
+            unordered: Default::default(),
             stage: "compute",
             hash: OnceLock::new(),
             container: std::borrow::Cow::Owned(tag.as_bytes().to_vec()),

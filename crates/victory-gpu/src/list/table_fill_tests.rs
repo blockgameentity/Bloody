@@ -59,6 +59,8 @@ fn a_noted_count_bounds_the_scan_until_it_goes_stale() {
     note_count(table, 5);
     assert_eq!(count_at(table), Some(5));
     assert_eq!(count_at(table + 32), None, "another address");
+    assert!(frame_at(table).is_some_and(|f| f + FRESH >= crate::frame::current() && f <= crate::frame::current()));
+    assert_eq!(frame_at(table + 32), None);
 }
 
 #[test]

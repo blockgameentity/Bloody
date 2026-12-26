@@ -572,6 +572,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut bw = BookWriter::open(dir.clone()).expect("open writer");
         let s1 = Arc::new(Shader {
+            unordered: Default::default(),
             stage: "vertex",
             hash: OnceLock::new(),
             container: std::borrow::Cow::Owned(b"shader-one".to_vec()),
@@ -580,6 +581,7 @@ mod tests {
             module: None,
         });
         let s2 = Arc::new(Shader {
+            unordered: Default::default(),
             stage: "pixel",
             hash: OnceLock::new(),
             container: std::borrow::Cow::Owned(b"shader-two".to_vec()),

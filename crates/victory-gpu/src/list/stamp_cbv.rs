@@ -212,7 +212,6 @@ impl Lean {
             let len = u64::from(self.size).max(1);
             crate::phys::vram_tiles_wait::note_view(self.buf, len);
             crate::phys::vram_tiles::written::note_range(self.buf, len);
-            crate::gpu_writes::note(self.buf, len);
         }
     }
 }

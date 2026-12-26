@@ -174,6 +174,7 @@ mod tests {
             queue_kind: 3,
             slices: vec![(0, offset)],
             tables: None,
+            heap_writes: Default::default(),
             enter_us: None,
             between_us: 0,
             planned_us: 0,
