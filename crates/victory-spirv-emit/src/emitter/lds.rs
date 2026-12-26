@@ -64,6 +64,13 @@ impl<'a> Emitter<'a> {
                 self.store_i32(b, Reg::V(dst_reg), read);
                 return Ok(());
             }
+            if let Some(read) = self.quad_swizzle(b, value, &table) {
+                let Some(Operand::Vector { reg: dst_reg, .. }) = *dst else {
+                    return Err(unsupported(inst));
+                };
+                self.store_i32(b, Reg::V(dst_reg), read);
+                return Ok(());
+            }
             let Some(lane) = self.lane_index(b).ok() else {
                 return Err(unsupported(inst));
             };
@@ -184,10 +191,7 @@ impl<'a> Emitter<'a> {
     /// instruction a ballot of `true` is EXEC ([`Self::shuffle_from_exec`]).
     fn source_in_exec(&mut self, b: &mut Builder, index: Id) -> Id {
         let (u32_, bool_) = (self.types.u32_, self.types.bool_);
-        let group = b.constant_u32(super::dpp::SUBGROUP);
-        let uvec4 = b.vector(u32_, 4);
-        let yes = b.constant_bool(true);
-        let ballot = b.group_ballot(uvec4, group, yes);
+        let ballot = self.exec_ballot(b);
         // A subgroup has at most 64 invocations: the bit is in `.x` or `.y`.
         let x = b.composite_extract(u32_, ballot, 0);
         let y = b.composite_extract(u32_, ballot, 1);

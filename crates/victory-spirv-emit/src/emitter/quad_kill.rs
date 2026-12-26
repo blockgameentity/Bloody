@@ -101,7 +101,7 @@ pub fn with_quads(p: &Program, st: &Structured, mode: Mode) -> Result<Structured
 /// Per block: whether some lanes of a quad may be there without the others, i.e. it lies between a
 /// branch lanes take apart and the block they meet in again. A kill's own way out is not followed:
 /// the whole quad takes it.
-fn apart(st: &Structured) -> Vec<bool> {
+pub(super) fn apart(st: &Structured) -> Vec<bool> {
     let n = st.exits.len();
     let mut parts = vec![false; n];
     let succ: Vec<Vec<usize>> = (0..n)

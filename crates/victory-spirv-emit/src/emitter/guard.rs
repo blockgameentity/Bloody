@@ -55,6 +55,8 @@ pub(crate) struct Guards {
     /// While a cross-lane instruction runs in every lane ([`cross_lane`]): its guard, so a
     /// DPP read of a lane outside it gives 0 as the console does without `fi`.
     pub(crate) cross_condition: Option<Id>,
+    /// The block of an instruction being emitted with no guard at all: every lane that reached the block runs it.
+    pub(crate) every_lane: Option<usize>,
 }
 
 /// A VALU instruction that reads other lanes' registers (DPP, `v_permlane16/x16`) and writes
@@ -227,7 +229,9 @@ impl<'a> Emitter<'a> {
             self.lds_barrier_before_inst(b, i, inst);
             self.lane_xchg_before_inst(b, i, inst);
             self.lane_xchg.collective = self.is_collective(inst);
+            self.guards.every_lane = Some(i);
             self.instruction(b, inst);
+            self.guards.every_lane = None;
             self.lane_xchg.collective = false;
             self.lds_barrier_after_inst(i, inst);
             return;

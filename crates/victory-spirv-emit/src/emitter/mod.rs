@@ -217,6 +217,9 @@ mod sampled_array;
 mod image_load;
 mod image_sample;
 mod pick_reuse;
+mod quad_swizzle;
+#[cfg(test)]
+mod tests_quad_swizzle;
 mod sampler_pick;
 mod image_store;
 mod interp;
@@ -887,6 +890,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) lane_free_dsts: std::collections::HashSet<Reg>,
     /// Whether `GroupNonUniformQuad` was declared.
     pub(crate) quad_cap: bool,
+    /// Quad broadcasts of `ds_swizzle_b32` in pixel programs ([`quad_swizzle`], opt-in).
+    pub(crate) quad_swizzle: quad_swizzle::QuadSwizzle,
 }
 
 impl<'a> Emitter<'a> {
@@ -1096,6 +1101,7 @@ impl<'a> Emitter<'a> {
             raw_mode: false,
             lane_free_dsts: lane_free::dsts(ir),
             quad_cap: false,
+            quad_swizzle: quad_swizzle::QuadSwizzle::plan(program.stage, st),
         }
     }
 
