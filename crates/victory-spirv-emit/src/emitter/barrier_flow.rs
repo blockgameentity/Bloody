@@ -55,7 +55,10 @@ pub fn classify(program: &NativeProgram, p: &Program, st: &Structured) -> Barrie
     }
     let succ: Vec<Vec<usize>> = p.blocks.iter().map(|b| b.exit.successors()).collect();
     let ipdom = immediate_post_dominators(n, &succ);
-    let ctrl = divergent_control(program, p, st, &succ, &ipdom);
+    // `VICTORY_LDS_NO_SKIP`: closed over nested branches here too. No skip counts as the wave's test: that
+    // would take programs off the machine, which the switch is not about.
+    let closed: Option<&[bool]> = if super::lds_no_skip::enabled() { Some(&[]) } else { None };
+    let ctrl = divergent_control(program, p, st, &succ, &ipdom, closed);
     if barriers.iter().any(|&b| ctrl[b]) {
         return BarrierFlow::Divergent;
     }
@@ -71,13 +74,25 @@ pub fn classify(program: &NativeProgram, p: &Program, st: &Structured) -> Barrie
 /// can send lanes of one workgroup different ways (the analysis `classify` uses). All false when this
 /// pass cannot read the program's exits (the safe side).
 pub(super) fn workgroup_uniform_blocks(program: &NativeProgram, p: &Program, st: &Structured) -> Vec<bool> {
+    uniform_with(program, p, st, None)
+}
+
+/// [`workgroup_uniform_blocks`] with control dependence closed over nested branches: a block behind a
+/// uniform branch *inside* a divergent arm is reached by that arm's lanes only. `waves[b]`: the skip at
+/// block `b` is the console wave's test, exchanged by both host halves, and the wave is the workgroup, so
+/// it goes one way for all (`lds_no_skip::wave_sites`).
+pub(super) fn workgroup_uniform_closed(program: &NativeProgram, p: &Program, st: &Structured, waves: &[bool]) -> Vec<bool> {
+    uniform_with(program, p, st, Some(waves))
+}
+
+fn uniform_with(program: &NativeProgram, p: &Program, st: &Structured, closed: Option<&[bool]>) -> Vec<bool> {
     let n = p.blocks.len();
     if st.exits.len() != n || st.exits.iter().any(|e| matches!(e, LaneExit::Indirect)) {
         return vec![false; n];
     }
     let succ: Vec<Vec<usize>> = p.blocks.iter().map(|b| b.exit.successors()).collect();
     let ipdom = immediate_post_dominators(n, &succ);
-    divergent_control(program, p, st, &succ, &ipdom).into_iter().map(|c| !c).collect()
+    divergent_control(program, p, st, &succ, &ipdom, closed).into_iter().map(|c| !c).collect()
 }
 
 /// `VICTORY_LDS_BARRIER_UNIFORM` (on unless `0`, keyed): `lds_barrier.rs` also puts its barriers at
@@ -178,13 +193,14 @@ fn control_dependent(
 }
 
 /// The blocks control dependent on a branch that can send lanes of one
-/// workgroup different ways.
+/// workgroup different ways. `closed`: see [`workgroup_uniform_closed`].
 fn divergent_control(
     program: &NativeProgram,
     p: &Program,
     st: &Structured,
     succ: &[Vec<usize>],
     ipdom: &[usize],
+    closed: Option<&[bool]>,
 ) -> Vec<bool> {
     let n = p.blocks.len();
     let max = p
@@ -265,12 +281,17 @@ fn divergent_control(
             }
         }
         let next: Vec<bool> = (0..n)
-            .map(|b| match st.exits[b] {
+            // Closed: a branch only some lanes reach decides for those lanes only.
+            .map(|b| (closed.is_some() && ctrl[b]) || match st.exits[b] {
                 LaneExit::Branch { when, .. } => st.bools.support(when).iter().any(|a| match a {
                     Atom::Uniform(v) => tainted[v.0 as usize],
                     Atom::Lane(v) if scalar_cmp => lane_def
                         .get(v)
                         .is_none_or(|inst| lane_bit_tainted(inst, &tainted, uniform.is_some())),
+                    // The one answer of a wave test every invocation took part in.
+                    Atom::WaveNone(x) if closed.is_some_and(|w| w.get(*x as usize).copied().unwrap_or(false)) => {
+                        ctrl[*x as usize]
+                    }
                     _ => true,
                 }),
                 _ => false,

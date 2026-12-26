@@ -261,6 +261,7 @@ mod tests_tsharp;
 #[cfg(test)]
 mod tests_counted_views;
 mod lds_barrier;
+mod lds_no_skip;
 mod lds_rmw;
 mod machine;
 mod literal_mask;
@@ -402,6 +403,8 @@ mod tests_barrier_flow;
 mod tests_barrier_no_skip;
 #[cfg(test)]
 mod tests_lds_barrier;
+#[cfg(test)]
+mod tests_lds_no_skip;
 #[cfg(test)]
 mod tests_compute;
 #[cfg(test)]
@@ -1555,7 +1558,8 @@ impl<'a> Emitter<'a> {
                 self.mesh_probe_plan_sites(b);
             }
             let mut t = crate::phases::Phases::new("run");
-            self.cfg = structure::Structured::of_with(&self.ir.blocks, &self.st.exits, self.norm_level);
+            let held = lds_no_skip::held_blocks(self);
+            self.cfg = structure::Structured::of_with(&self.ir.blocks, &self.st.exits, self.norm_level, &held);
             t.tick("structure::of_with");
             self.emit_structured(b);
             t.tick("emit_structured");

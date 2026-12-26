@@ -72,7 +72,7 @@ pub struct NormNode {
     pub succs: Vec<usize>,
     /// Approximate instruction cost (for clone budget accounting).
     pub inst_cost: usize,
-    /// Whether this node contains an explicit `s_barrier` (never cloned).
+    /// Whether this node holds an `s_barrier`, or a barrier the emitter adds (`held`): never cloned.
     pub has_barrier: bool,
 }
 
@@ -91,12 +91,15 @@ pub struct NormCfg {
     once: bool,
     /// Cross-arm join splitting may clone a region that holds whole loops.
     clone_loops: bool,
+    /// Barrier blocks may be sunk (sinking moves a block, it makes no copy): with `held` blocks only, so
+    /// that programs without them keep their graph.
+    sink_barriers: bool,
 }
 
 impl NormCfg {
     /// Builds and normalizes a virtual CFG from the IR blocks and lane exits.
     pub fn build(blocks: &[victory_shader::ir::Block], exits: &[LaneExit]) -> Self {
-        Self::build_with(blocks, exits, 0)
+        Self::build_with(blocks, exits, 0, &[])
     }
 
     /// [`Self::build`], with retry-level loop normalization: every multi-exit
@@ -105,10 +108,14 @@ impl NormCfg {
     /// validation archive-wide (their loops nest fine through trampolines
     /// without an exit dispatcher), so the driver asks for it only after the
     /// default nesting was refused.
+    ///
+    /// `held[b]`: the emitter may put a workgroup barrier into block `b` (`lds_no_skip::held_blocks`). A copy
+    /// for each incoming edge would let lanes of one workgroup wait at different barriers (Xid 109).
     pub fn build_with(
         blocks: &[victory_shader::ir::Block],
         exits: &[LaneExit],
         level: u8,
+        held: &[bool],
     ) -> Self {
         let sink_first = level == super::structure::SINK_FIRST;
         let level = if sink_first { 1 } else { level };
@@ -124,7 +131,8 @@ impl NormCfg {
                 .insts
                 .iter()
                 .any(|inst| matches!(inst.name(), "s_endpgm" | "s_trap"));
-            let has_barrier = blk.insts.iter().any(|inst| inst.name() == "s_barrier");
+            let has_barrier = held.get(i).copied().unwrap_or(false)
+                || blk.insts.iter().any(|inst| inst.name() == "s_barrier");
             let succs = match exits.get(i).copied() {
                 _ if ends_early && matches!(exits.get(i), Some(LaneExit::End) | None) => {
                     Vec::new()
@@ -160,6 +168,7 @@ impl NormCfg {
             passes: if extended { MAX_LOOP_PASSES } else { 16 },
             once: level >= 2 || (extended && once_at_level1()),
             clone_loops: level >= 2,
+            sink_barriers: held.contains(&true),
         };
         let clone_budget = MIN_CLONE_BUDGET_INSTS.max((orig_insts * 3) / 4);
         let mut cloned_insts = 0usize;

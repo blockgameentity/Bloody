@@ -118,7 +118,7 @@ fn returning_arms_leave_one_reconvergence_target() {
             exit: Exit::End,
         })
         .collect();
-    let cfg = Structured::of_with(&blocks, &exits, EARLY_JOIN);
+    let cfg = Structured::of_with(&blocks, &exits, EARLY_JOIN, &[]);
     assert_eq!(cfg.selections[&0].eff_merge, Target::Block(3));
     assert_eq!(cfg.norm.nodes.len(), 7);
 }

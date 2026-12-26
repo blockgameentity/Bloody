@@ -119,6 +119,8 @@ pub(crate) struct SplitWaveLdsPlan {
     pub(crate) needs_machine_block_sync: Vec<bool>,
     /// True iff any uniform block `b > 0` needs sync in state-machine mode.
     pub(crate) needs_machine_sync: bool,
+    /// Whether the structured form may emit one of this plan's barriers in block `b`.
+    pub(crate) emits: Vec<bool>,
     /// Current dirty LDS phase inside the block being emitted.
     pub(crate) phase: LdsPhase,
     /// Whether a lane guard was closed since the last LDS write/atomic.
@@ -192,7 +194,11 @@ impl SplitWaveLdsPlan {
             // hang; it just does not post-dominate the entry. Without this the lens-flare mip chains
             // (`CS_GeneratePowerOfTwoMips`: ds_write by lane 32, ds_read by lane 0 in one console
             // wave, no `s_barrier`) got no barrier at all (archdiff `ub:race`, host 32 only).
-            let wg_uniform = super::barrier_flow::workgroup_uniform_blocks(program, ir, st);
+            let wg_uniform = if super::lds_no_skip::enabled() {
+                super::lds_no_skip::uniform_blocks(program, ir, st)
+            } else {
+                super::barrier_flow::workgroup_uniform_blocks(program, ir, st)
+            };
             let after_exit = super::barrier_flow::reachable_from_exits(n, &successors, &guarded_early_exit);
             tile_boundaries = tile_loop::boundaries(
                 ir, &wg_uniform, &guarded_early_exit, &in_cycle, (local_size, host_lanes),
@@ -305,6 +311,16 @@ impl SplitWaveLdsPlan {
             })
             .collect();
         let needs_machine_sync = needs_machine_block_sync.iter().any(|&v| v);
+        // At its start, between two accesses, at its end, or at an end of a tile's read phase.
+        let emits: Vec<bool> = (0..n)
+            .map(|b| {
+                let mut accesses = ir.blocks[b].insts.iter().filter_map(lds_access);
+                let written = accesses.any(|a| a != LdsAccess::Read);
+                let inside = written && (accesses.next().is_some() || has_lds_access_after[b]);
+                (uniform_blocks[b] && (needs_entry_barrier[b] || inside))
+                    || tile_boundaries.is_some_and(|ends| ends.contains(&b))
+            })
+            .collect();
 
         Self {
             active: true,
@@ -314,6 +330,7 @@ impl SplitWaveLdsPlan {
             has_lds_access_after,
             needs_machine_block_sync,
             needs_machine_sync,
+            emits,
             phase: LdsPhase::Clean,
             guard_closed_since_write: false,
         }

@@ -84,7 +84,7 @@ impl NormCfg {
                 || preds[t].len() < 2
                 || loops.contains_key(&t)
                 || merges.contains(&t)
-                || self.nodes[t].has_barrier
+                || (self.nodes[t].has_barrier && !self.sink_barriers)
             {
                 continue;
             }
