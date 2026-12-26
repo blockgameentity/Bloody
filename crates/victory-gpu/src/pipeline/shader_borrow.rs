@@ -1,4 +1,4 @@
-//! `VICTORY_SHADER_BORROW=1` (runtime, off, no warm; part of `VICTORY_HOST_SLIM=1`): a container the title passes in a
+//! `VICTORY_SHADER_BORROW` (runtime, default on, `=0` = copied, no warm; part of `VICTORY_HOST_SLIM`): a container the title passes in a
 //! stream pipeline is read from the kept file of unpacked containers ([`super::native_unpacked`]) where it holds the
 //! same bytes, instead of from a copy on our heap that is never let go.
 //!

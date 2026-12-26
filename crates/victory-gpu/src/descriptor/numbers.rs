@@ -1,4 +1,4 @@
-//! From a value to its number in an append-only or reused list (`VICTORY_VIEW_NUMBERS=1`, off; runtime, no warm).
+//! From a value to its number in an append-only or reused list (`VICTORY_VIEW_NUMBERS`, default on, `=0` = the map; runtime, no warm).
 //!
 //! The views table kept every shape and every entry twice: in its list and again as the key of a hash map. A placed
 //! shape is 116 bytes and the title makes new ones all the time (4,194,304 after half an hour, `ownerless_cap`): the

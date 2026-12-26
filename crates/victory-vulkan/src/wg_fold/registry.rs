@@ -12,7 +12,7 @@ use crate::pipeline::Pipeline;
 pub(crate) type EnqueueFn = Box<dyn FnOnce(u64) + Send + Sync + 'static>;
 
 enum State<P> {
-    /// Foldable sibling registered under `VICTORY_WG_FOLD_LAZY=1`, not yet queued.
+    /// Foldable sibling registered under `VICTORY_WG_FOLD_LAZY`, not yet queued.
     Pending(Option<EnqueueFn>),
     /// Sibling compile was queued once (or failed); do not queue again.
     Queued,
@@ -303,7 +303,7 @@ pub fn register(base: vk::Pipeline, folded: Pipeline, k: u32, indirect: bool) {
     crate::target_layout::world_changed();
 }
 
-/// Registers a foldable sibling under `VICTORY_WG_FOLD_LAZY=1` without building it yet.
+/// Registers a foldable sibling under `VICTORY_WG_FOLD_LAZY` without building it yet.
 /// `enqueue` runs at most once, on the first direct dispatch with `x >= k`, outside the registry lock.
 pub fn register_pending(
     base: vk::Pipeline,

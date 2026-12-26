@@ -85,7 +85,7 @@ impl Ring {
     }
 
     /// The same ring, its memory taken page by page as events are written and never given back
-    /// (`VICTORY_CRIT_RING_LAZY=1`: most threads of a run write a few hundred events, a ring is 1 MiB).
+    /// (`VICTORY_CRIT_RING_LAZY`, default on: most threads of a run write a few hundred events, a ring is 1 MiB).
     pub fn lazy(capacity: usize) -> Ring {
         let cap = capacity.max(2).next_power_of_two();
         match untouched(cap) {

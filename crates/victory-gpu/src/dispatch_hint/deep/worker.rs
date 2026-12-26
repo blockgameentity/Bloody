@@ -12,7 +12,7 @@ use super::Proof;
 
 type Job = (NativeProgram, &'static Proof);
 
-/// By code length, then the order asked in.
+/// By code length; the proof's address only keeps two programs of one length apart (no order is meant).
 static QUEUE: Mutex<BTreeMap<(usize, Reverse<usize>), Job>> = Mutex::new(BTreeMap::new());
 static ASKED: Condvar = Condvar::new();
 

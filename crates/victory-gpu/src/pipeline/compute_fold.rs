@@ -91,7 +91,7 @@ fn sibling_priority(spirv_bytes: usize) -> usize {
 }
 
 /// Makes and registers `base`'s sibling when `VICTORY_WG_FOLD` asks and `spirv` folds.
-/// Under `VICTORY_WG_FOLD_LAZY=1`, defers compilation until the first direct dispatch with `x >= k` ([`Siblings`]).
+/// Under `VICTORY_WG_FOLD_LAZY` (default on), defers compilation until the first direct dispatch with `x >= k` ([`Siblings`]).
 pub(super) fn attach(
     device: &Device,
     layout: &'static Layout,
