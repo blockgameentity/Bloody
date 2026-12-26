@@ -31,7 +31,8 @@
 //! symbolically (per lane, which source lanes reached it and how often), and only an
 //! exact match is replaced. Integer ops only: a float reduction's order and
 //! NaN rules differ. A wave64 program on a 32-lane host is two subgroups and
-//! is left to `lane_exact`. `VICTORY_WAVE_REDUCE=0` turns the plan off.
+//! is left to `lane_exact`. `VICTORY_WAVE_REDUCE=0` turns the plan off;
+//! `wave_small.rs` has the groups of one subgroup.
 
 use std::collections::HashSet;
 

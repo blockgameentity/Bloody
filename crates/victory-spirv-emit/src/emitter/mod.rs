@@ -245,6 +245,7 @@ pub(crate) mod lane_ff1_reuse;
 mod lane_uniform;
 mod wave_reduce;
 mod wave_scan;
+mod wave_small;
 pub mod whole_wave;
 pub mod quad_kill;
 #[cfg(test)]
@@ -957,7 +958,7 @@ impl<'a> Emitter<'a> {
         let lane_xchg = lane_xchg::LaneXchg::analyze(program, ir, st, host_lanes);
         let split = ir.wave64 && host_lanes < wave::CONSOLE_WAVE;
         let exact_uniform = (split && lane_xchg.exact).then_some(lane_xchg.uniform.as_slice());
-        let wave_reduce = wave_reduce::WaveReduce::plan(ir, split, exact_uniform);
+        let wave_reduce = wave_reduce::WaveReduce::plan(ir, split && !wave_small::one_subgroup(program, host_lanes), exact_uniform);
         let wave_scan = wave_scan::WaveScan::plan(ir, exact_uniform.filter(|_| host_lanes == 32));
         Emitter {
             program,

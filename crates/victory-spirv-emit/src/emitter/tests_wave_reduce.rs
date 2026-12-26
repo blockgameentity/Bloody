@@ -99,6 +99,10 @@ fn an_incomplete_butterfly_is_not_a_reduction() {
 }
 
 fn wave64_module(words: &[u32]) -> Vec<u8> {
+    wave64_module_of(words, 64)
+}
+
+fn wave64_module_of(words: &[u32], threads: u32) -> Vec<u8> {
     use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
     let program = NativeProgram {
         float_mode: None,
@@ -107,7 +111,7 @@ fn wave64_module(words: &[u32]) -> Vec<u8> {
         vgprs: 64,
         layout: vec![],
         used: vec![],
-        io: StageIo::Cs(ComputeIo { rsrc2: 1 << 7, threads: [64, 1, 1] }),
+        io: StageIo::Cs(ComputeIo { rsrc2: 1 << 7, threads: [threads, 1, 1] }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let translation = victory_shader::emit::with_host_max_wave(32, || {
@@ -150,6 +154,16 @@ fn split_wave64_exact_min_uses_one_group_reduce_and_one_barrier() {
     let module = wave64_module(&words);
     assert_eq!(count(&module, Op::GroupNonUniformUMin), 1);
     assert_eq!(count(&module, Op::ControlBarrier), 1);
+
+    // `VICTORY_WAVE_REDUCE_SMALL`: a group of one host subgroup has no other half to ask. (The butterfly's own
+    // shuffles stay for the VGPRs it leaves behind.)
+    let small = |on: &str| {
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { std::env::set_var("VICTORY_WAVE_REDUCE_SMALL", on) };
+        let module = wave64_module_of(&words, 1);
+        [Op::GroupNonUniformUMin, Op::ControlBarrier].map(|k| count(&module, k))
+    };
+    assert_eq!((small("1"), small("0")), ([1, 0], [0, 0]));
 }
 
 #[test]
