@@ -154,3 +154,5 @@ pub(crate) static BOOK_FX: Switch = Switch::new("VICTORY_CH_BOOK_FX", None);
 pub(crate) static BOOK_LEAN: Switch = Switch::new("VICTORY_CH_BOOK_LEAN", Some(Live::ChBookLean));
 /// `VICTORY_CH_PARAMS_ONCE`: a dispatch's two table walks share one read of the list's root addresses.
 pub(crate) static PARAMS_ONCE: Switch = Switch::new("VICTORY_CH_PARAMS_ONCE", Some(Live::ChParamsOnce));
+/// `VICTORY_CH_END_MEMO`: how far a root table is readable is asked once a stretch (`readable_memo`).
+pub(crate) static END_MEMO: Switch = Switch::new("VICTORY_CH_END_MEMO", Some(Live::ChEndMemo));

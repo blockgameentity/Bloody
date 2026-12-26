@@ -107,9 +107,9 @@ fn bench_chain() {
     crate::phys::vram_tiles::written::TEST_TRACKING.store(false, Relaxed);
 }
 
-use crate::compute_hooks::{BOOK_FX, BOOK_LEAN, EXTRA_COUNT_FIRST, PARAMS_ONCE, ROOTS_POOL, SKIP_EMPTY, Switch};
+use crate::compute_hooks::{BOOK_FX, BOOK_LEAN, END_MEMO, EXTRA_COUNT_FIRST, PARAMS_ONCE, ROOTS_POOL, SKIP_EMPTY, Switch};
 
-pub(super) const ALL: [&Switch; 6] = [&SKIP_EMPTY, &EXTRA_COUNT_FIRST, &ROOTS_POOL, &BOOK_FX, &BOOK_LEAN, &PARAMS_ONCE];
+pub(super) const ALL: [&Switch; 7] = [&SKIP_EMPTY, &EXTRA_COUNT_FIRST, &ROOTS_POOL, &BOOK_FX, &BOOK_LEAN, &PARAMS_ONCE, &END_MEMO];
 
 /// Forces exactly the switches in `on`, and gives the global book new maps (a map keeps the hasher it was made with).
 pub(super) fn set(on: &[&Switch]) {

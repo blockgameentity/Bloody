@@ -251,6 +251,12 @@ pub(crate) fn readable_cap(address: u64, end: Option<u64>) -> Option<u64> {
     Some(capped)
 }
 
+/// Whether [`readable_cap`] is answered by the shadows and the tiles alone, which both have a generation (not by the pool's trap).
+#[inline]
+pub(crate) fn capped_by_tables() -> bool {
+    super::vram_tiles::enabled() || LIVE.load(Relaxed) == 0
+}
+
 /// Whether any 2 MiB bucket of `start..end` holds a protected granule.
 pub(crate) fn span_watched(trap: &victory_devmem::park::Trap, start: u64, end: u64) -> bool {
     static SCAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

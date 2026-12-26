@@ -63,7 +63,7 @@ fn walk_params_into(
         if addr < 0x10000 {
             continue;
         }
-        let Some(end) = crate::resource::readable_end(addr) else { continue };
+        let Some(end) = crate::readable_memo::end(addr) else { continue };
         let avail_slots = end.saturating_sub(addr) / 32;
         let max_slots = avail_slots.min(16);
         let mut head_is_table: Option<bool> = None;

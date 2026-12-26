@@ -663,6 +663,22 @@ pub(crate) fn test_begin_publish() { stamp::begin_publish(); }
 #[cfg(test)]
 pub(crate) fn test_end_publish() { stamp::end_publish(); }
 
+/// `end`, or the first protected page of the published map before it (`readable_memo`).
+pub(crate) fn published_end(address: u64, end: u64) -> u64 {
+    if LIVE.load(Relaxed) == 0 { end } else { PUBLISHED.load().readable_end(address, end) }
+}
+#[cfg(test)]
+pub(crate) fn test_set_enabled(on: bool) { TEST_ENABLED.store(on, Relaxed); }
+/// Tests and benches: exactly the pages `sorted` are protected tiles.
+#[cfg(test)]
+pub(crate) fn test_protect(sorted: &[u64]) {
+    let reg: TileRegistry<Arc<TileState>> = TileRegistry::default();
+    store_map(&reg, TileMap::build(sorted.iter().map(|&p| (p, true)), 0, 0, 1 << 47));
+    stamp::begin_publish();
+    LIVE.store(sorted.len() as u64, Relaxed);
+    stamp::end_publish();
+}
+
 pub(crate) fn readable_cap(address: u64, end: Option<u64>) -> Option<u64> {
     let end = end?;
     if LIVE.load(Relaxed) == 0 {
