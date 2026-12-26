@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use crate::resource::title_stamp::census;
 
 use super::stamp::{self, Stamp};
+use super::stamp_cas;
 use super::stamp_cbv_placed as placed;
 use super::stamp_memo::{self, Fill};
 
@@ -47,6 +48,8 @@ use runs::{DECLINED, Keys, PLACED, RUNS, RUNS_HERE, RUN_BUILT, RUN_HIT, Run, WHO
 use runs::{FLUSH_AT, SCAN_CACHE, SCAN_EMPTY, SCAN_OUTSIDE, SCAN_VALID, TALLIES, TALLY, TOTALS, Tally, lookup};
 #[cfg(test)]
 pub(super) use runs::{clear, totals};
+mod low;
+pub(super) use low::{Rest, low_pass};
 mod cover;
 pub(super) use cover::{fast_skip_tagged, scan_fast_keys, scan_fast_valid};
 use cover::{build, lookup_tagged, update_run_published};

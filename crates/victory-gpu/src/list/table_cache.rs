@@ -392,6 +392,20 @@ pub(crate) fn stamp_table_with_fill(
         && !crate::desc_trace::enabled()
         && !crate::phys::vram_tiles::coherent::observing()
     {
+        // The views of the low arena first (`VICTORY_LOW_STAMP`): the scan gets the slots from the first to the last other
+        // view, as a table of its own.
+        let low = super::stamp_cbv::low_pass(table_host, max_slots as usize);
+        if let Some(rest) = &low
+            && rest.first >= rest.end
+        {
+            dump_table(table_host, table_host + max_slots * 32);
+            return low_scanned(table_host, max_slots, rest, true);
+        }
+        let (whole_table, whole_slots) = (table_host, max_slots);
+        let (table_host, max_slots) = match &low {
+            Some(rest) => (table_host + rest.first as u64 * 32, (rest.end - rest.first) as u64),
+            None => (table_host, max_slots),
+        };
         let mut slow = std::mem::MaybeUninit::<[u32; 256]>::uninit();
         let slow_ptr = slow.as_mut_ptr().cast::<u32>();
         let scan_res = if super::table_shared::recording() && super::stamp_memo::blood::record_batch_enabled() {
@@ -403,14 +417,26 @@ pub(crate) fn stamp_table_with_fill(
             // `scan_table_raw` writes only `0..stats.slow_count`.
             unsafe { super::stamp_memo::blood::scan_table_raw(table_host, max_slots as usize, slow_ptr, 256) }
         };
-        if let Some(stats) = scan_res {
-            dump_table(table_host, table_host + max_slots * 32);
+        if let Some(mut stats) = scan_res {
+            dump_table(whole_table, whole_table + whole_slots * 32);
+            if let Some(rest) = &low {
+                // SAFETY: the scan wrote the first `slow_count` entries.
+                let listed = unsafe { std::slice::from_raw_parts_mut(slow_ptr, stats.slow_count) };
+                let mut kept = 0;
+                for at in 0..listed.len() {
+                    if !rest.done(rest.first + listed[at] as usize) {
+                        listed[kept] = listed[at];
+                        kept += 1;
+                    }
+                }
+                stats.slow_count = kept;
+            }
             // If `hits > 0 && zeros < 4` and no slot in `0..4` went to `slow_idx`, at least one
             // of the first 4 slots was a valid memoized record, so `is_table` is guaranteed true.
             // SAFETY: `slow_ptr[0]` is initialized when `stats.slow_count != 0`.
             let no_early_slow = stats.slow_count == 0 || unsafe { *slow_ptr } >= 4;
             let guaranteed_table = stats.hits > 0 && stats.zeros < 4 && no_early_slow;
-            if !guaranteed_table && !probe_is_table(table_host, probe) {
+            if low.is_none() && !guaranteed_table && !probe_is_table(table_host, probe) {
                 return Scanned { settled: true, len: probe as u64, skipped: 0 };
             }
             let mut settled = true;
@@ -466,6 +492,9 @@ pub(crate) fn stamp_table_with_fill(
                 stats.frame_refreshed,
                 stats.frame_shared,
             );
+            if let Some(rest) = &low {
+                return low_scanned(whole_table, whole_slots, rest, settled);
+            }
             if stats.zeros != 0 {
                 UNTAGGED_ZERO.add(stats.zeros);
             }
@@ -654,6 +683,21 @@ pub(crate) fn stamp_table_with_fill(
         super::table_census::note(table_host, len.min(max_slots));
     }
     Scanned { settled, len, skipped }
+}
+
+/// The answer for a table whose low views [`super::stamp_cbv::low_pass`] stamped.
+fn low_scanned(table_host: u64, max_slots: u64, rest: &super::stamp_cbv::Rest, settled: bool) -> Scanned {
+    if rest.zeros != 0 {
+        UNTAGGED_ZERO.add(rest.zeros);
+    }
+    if rest.foreign {
+        UNTAGGED_FOREIGN.add(1);
+    }
+    let len = rest.len as u64;
+    if super::table_census::enabled() {
+        super::table_census::note(table_host, len.min(max_slots));
+    }
+    Scanned { settled, len, skipped: 0 }
 }
 
 /// Checks whether any of the first `probe` slots is a valid view record (matching the

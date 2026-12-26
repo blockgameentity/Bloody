@@ -451,9 +451,19 @@ pub(crate) fn on_draw(list: usize) {
 /// A descriptor stamp answered `tile` (a VRAM tile address) or a host import for a view of `bytes`.
 #[inline]
 pub(crate) fn note_stamp(tile: bool, bytes: u64) {
+    add_stamps(if tile { 0 } else { 2 }, 1, bytes);
+}
+
+/// `n` stamps of `bytes` in all, on the host.
+#[inline]
+pub(crate) fn note_stamps(n: u64, bytes: u64) {
+    add_stamps(2, n, bytes);
+}
+
+#[inline]
+fn add_stamps(k: usize, n: u64, bytes: u64) {
     let mut b = STAMP_BATCH.get();
-    let k = if tile { 0 } else { 2 };
-    b[k] += 1;
+    b[k] += n;
     b[k + 1] += bytes;
     if b[0] + b[2] >= 256 {
         for (s, v) in STAMP.iter().zip(b) {

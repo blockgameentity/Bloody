@@ -17,7 +17,7 @@ pub(super) fn lookup_tagged(keys: &Keys, buf: u64, size: u32, win_gen: u64, fast
         if r0.lo <= buf && end <= r0.hi && r0.keys == *keys {
             let dev = r0.device + (buf - r0.lo);
             let tag = (fast_on && r0.pub_lo <= buf && end <= r0.pub_hi && r0.win_gen == win_gen)
-                .then_some(victory_shader::emit::TITLE_ADDR_TAG | (buf - victory_shader::emit::TITLE_WINDOW_BASE));
+                .then(|| victory_shader::emit::TITLE_ADDR_TAG | (buf - victory_shader::emit::TITLE_WINDOW_BASE));
             return Some((dev, tag));
         }
         for i in 1..len {
@@ -25,7 +25,7 @@ pub(super) fn lookup_tagged(keys: &Keys, buf: u64, size: u32, win_gen: u64, fast
             if r.lo <= buf && end <= r.hi && r.keys == *keys {
                 let dev = r.device + (buf - r.lo);
                 let tag = (fast_on && r.pub_lo <= buf && end <= r.pub_hi && r.win_gen == win_gen)
-                    .then_some(victory_shader::emit::TITLE_ADDR_TAG | (buf - victory_shader::emit::TITLE_WINDOW_BASE));
+                    .then(|| victory_shader::emit::TITLE_ADDR_TAG | (buf - victory_shader::emit::TITLE_WINDOW_BASE));
                 c.runs.swap(0, i);
                 return Some((dev, tag));
             }

@@ -378,6 +378,8 @@ pub(crate) use import_cache::root_memo;
 mod overlay;
 #[path = "resource/title_stamp.rs"]
 pub(crate) mod title_stamp;
+#[path = "resource/low_arena.rs"]
+pub(crate) mod low_arena;
 #[path = "resource/import_heal.rs"]
 mod import_heal;
 pub(crate) use snapshot::{ImportRange, import_ranges, imported_spans, read_mirror, stamped_span};

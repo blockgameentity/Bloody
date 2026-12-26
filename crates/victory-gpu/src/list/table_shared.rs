@@ -223,6 +223,12 @@ pub(super) fn set_recording_for_test(on: bool) {
     }
 }
 
+/// The keys told since recording began.
+#[cfg(test)]
+pub(super) fn used_for_test() -> Vec<usize> {
+    USED.with(|u| u.borrow().items.iter().map(|t| t.key).collect())
+}
+
 /// Called by the stamp for every texture key a slot's stamp depends on.
 #[inline]
 pub(super) fn note_texture(key: usize, volatile: bool) {
