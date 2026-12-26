@@ -1,7 +1,8 @@
 //! `image_store`s in the whole-workgroup diff (`ARCHDIFF_IMAGES=1`). Without it a program whose
 //! output is a storage image matches whatever it writes: nothing of it is compared.
 //!
-//! 2D stores only, by coordinate (which image is not told apart). The reference keeps the dmask
+//! 2D, 3D and 2D-array stores, by coordinate (which image is not told apart; a 3D one needs its
+//! descriptor named in `ARCHDIFF_SLOT3D`, or the translation skips the store). The reference keeps the dmask
 //! channels of each store, the translation's `OpImageWrite` its whole texel.
 
 use std::cell::RefCell;
@@ -13,7 +14,7 @@ use super::native::Native;
 use super::run::{near, same};
 use super::wg::Tally;
 
-type Texels = BTreeMap<(u32, u32), Vec<[Option<u32>; 4]>>;
+type Texels = BTreeMap<[u32; 3], Vec<[Option<u32>; 4]>>;
 
 thread_local! {
     static NATIVE: RefCell<Option<Texels>> = const { RefCell::new(None) };
@@ -35,8 +36,9 @@ pub(super) fn native(n: &Native, f: &Fields) -> Result<(), String> {
         return Ok(());
     }
     let Fields::Image { data: Operand::Vector { reg, .. }, addr, dmask, dim, a16, d16, .. } = f else { return Ok(()) };
-    if *dim & 7 != 1 || *d16 {
-        SKIPPED.with(|s| s.borrow_mut().insert(if *d16 { "d16" } else { "not 2D" }));
+    let deep = matches!(*dim & 7, 2 | 5);
+    if !(deep || *dim & 7 == 1) || *d16 {
+        SKIPPED.with(|s| s.borrow_mut().insert(if *d16 { "d16" } else { "1D, cube or MSAA" }));
         return Ok(());
     }
     let word = |k: usize| match addr.as_slice() {
@@ -45,9 +47,9 @@ pub(super) fn native(n: &Native, f: &Fields) -> Result<(), String> {
     };
     let at = if *a16 {
         let w = word(0)?;
-        (w & 0xffff, w >> 16)
+        [w & 0xffff, w >> 16, if deep { word(1)? & 0xffff } else { 0 }]
     } else {
-        (word(0)?, word(1)?)
+        [word(0)?, word(1)?, if deep { word(2)? } else { 0 }]
     };
     let mut texel = [None; 4];
     let mut packed = 0;
@@ -63,8 +65,8 @@ pub(super) fn native(n: &Native, f: &Fields) -> Result<(), String> {
 }
 
 /// The translation's `OpImageWrite`.
-pub(super) fn translated(coord: [u32; 2], texel: [u32; 4]) {
-    TRANSLATED.with(|t| t.borrow_mut().entry((coord[0], coord[1])).or_default().push(texel.map(Some)));
+pub(super) fn translated(coord: [u32; 3], texel: [u32; 4]) {
+    TRANSLATED.with(|t| t.borrow_mut().entry(coord).or_default().push(texel.map(Some)));
 }
 
 /// Adds a mismatch class per kind of difference, and says how many stores were compared.
@@ -73,9 +75,13 @@ pub(super) fn compare(out: &mut Tally) {
     let translated = TRANSLATED.with(|t| std::mem::take(&mut *t.borrow_mut()));
     let near_ok = std::env::var_os("ARCHDIFF_NEAR").is_some();
     let count = |m: &Texels| m.values().map(Vec::len).sum::<usize>();
+    // A picture of zeros agrees whatever the program did: say how much there was to disagree on.
+    let words = || native.values().flatten().flatten().flatten().filter(|w| **w != 0);
     println!(
-        "  images: {} native stores, {} translated, skipped {:?}",
+        "  images: {} native stores ({} words not 0, {} distinct), {} translated, skipped {:?}",
         count(&native),
+        words().count(),
+        words().collect::<BTreeSet<_>>().len(),
         count(&translated),
         SKIPPED.with(|s| s.borrow().clone())
     );

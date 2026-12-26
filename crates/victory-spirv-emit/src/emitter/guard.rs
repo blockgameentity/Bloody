@@ -239,7 +239,7 @@ impl<'a> Emitter<'a> {
             Fields::Image { .. } if !super::body::has_store(inst) => Shape::Select,
             _ if cross_lane(inst) => Shape::Select,
             // A lane-free chain runs in every lane, its word kept in a shadow (`lane_free.rs`).
-            Fields::Valu(_) if inst.lane_free => Shape::Select,
+            Fields::Valu(_) | Fields::Buffer { .. } if inst.lane_free => Shape::Select,
             _ => Shape::Branch,
         };
         // Not when an LDS barrier is due here: it goes between two selections, never inside one.

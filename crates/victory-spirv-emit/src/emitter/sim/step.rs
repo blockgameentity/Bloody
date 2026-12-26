@@ -417,7 +417,10 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
             };
             let mut four = [0u32; 4];
             four[..texel.len().min(4)].copy_from_slice(&texel[..texel.len().min(4)]);
-            hooks.image_write(coord_of(&inv.get(o[1])), four);
+            let at = inv.get(o[1]);
+            let [x, y] = coord_of(&at);
+            let z = if let Val::Comp(p) = &at { p.get(2).map_or(0, |v| v.u()) } else { 0 };
+            hooks.image_write_at([x, y, z], four);
         }
         61 | 227 => {
             let Val::Ptr(var, path) = inv.get(o[2]) else { panic!("load through a non-pointer") };

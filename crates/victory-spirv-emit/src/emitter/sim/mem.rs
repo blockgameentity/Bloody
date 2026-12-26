@@ -42,6 +42,10 @@ pub trait Hooks {
     fn image_slot(&mut self, _slot: u32) {}
     /// `OpImageWrite` of a storage image: texel bits `texel` at `coord` (ignored by default).
     fn image_write(&mut self, _coord: [u32; 2], _texel: [u32; 4]) {}
+    /// The same store with its third coordinate (depth or layer, 0 for a 2D one).
+    fn image_write_at(&mut self, coord: [u32; 3], texel: [u32; 4]) {
+        self.image_write([coord[0], coord[1]], texel);
+    }
     /// `OpImageRead` of a storage image at `coord`, as raw texel bits; `None` answers zero.
     fn image_read(&mut self, _coord: [u32; 2]) -> Option<[u32; 4]> {
         None

@@ -26,20 +26,23 @@ fn rfl_sites() {
 
 /// `ARCHDIFF_NAME=<substring>`: every wave64 compute program whose record name contains it, with
 /// its collective lane instructions and whether the exact plan is wanted with
-/// `VICTORY_READFIRST_PURE` off and on (host wave 32).
+/// `VICTORY_READFIRST_PURE` off and on (host wave 32); `ARCHDIFF_RFL_SWITCH=<VAR=value>` compares
+/// that value against `0` instead.
 #[test]
 #[ignore = "reads shaders.rpf"]
 fn rfl_census() {
     let Some(data) = archive::open() else { return };
     let name = std::env::var("ARCHDIFF_NAME").unwrap_or_default();
+    let switch = std::env::var("ARCHDIFF_RFL_SWITCH").unwrap_or_else(|_| "VICTORY_READFIRST_PURE=1".into());
+    let (var, on) = switch.split_once('=').expect("VAR=value");
     let (mut total, mut freed) = (0, 0);
     for e in archive::compute(&data, &name, usize::MAX) {
         if !e.program.wave64 {
             continue;
         }
-        let side = |pure: &str| {
+        let side = |value: &str| {
             // SAFETY: single-threaded test body.
-            unsafe { std::env::set_var("VICTORY_READFIRST_PURE", pure) };
+            unsafe { std::env::set_var(var, value) };
             let p = victory_shader::spill::build(&e.program).ok()?;
             let coll: Vec<String> = p
                 .blocks
@@ -51,7 +54,7 @@ fn rfl_census() {
             let wanted = victory_shader::emit::with_host_max_wave(32, || crate::emitter::lane_exact_wanted(&e.program, &p));
             Some((coll, wanted))
         };
-        let (Some((c0, w0)), Some((c1, w1))) = (side("0"), side("1")) else { continue };
+        let (Some((c0, w0)), Some((c1, w1))) = (side("0"), side(on)) else { continue };
         total += 1;
         if w0 && !w1 {
             freed += 1;

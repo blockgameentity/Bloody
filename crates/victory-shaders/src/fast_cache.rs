@@ -80,6 +80,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_LANE_EXACT_FAR",
     "VICTORY_CLASS_CONST",
     "VICTORY_READFIRST_PURE",
+    "VICTORY_READFIRST_WIDE", // default on, `0`|`chains`: lane reads of loop-uniform words make no exchange (`victory_shader::lane_free_wide`).
     "VICTORY_FOLD_INT",
     "VICTORY_WAVE_REDUCE",
     "VICTORY_WAVE_SCAN",

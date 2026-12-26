@@ -24,6 +24,7 @@ pub mod depth_mode;
 pub mod gfx10;
 pub mod io;
 pub mod lane_free;
+pub mod lane_free_wide;
 pub mod ir;
 pub mod native;
 pub mod pack2;

@@ -170,6 +170,9 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       particle, glass families) read a wrong value before. `docs/status/pack2-row2-2026-12-22.md`.
     - `VICTORY_SAMPLER_HEAP` (default on 2026-12-26; `=0` = old): samplers a program takes from the sampler heap are read from the heap, not from
       root table 0 (870 of 3,092 modules; wrong ped cap, fence, wall and lens textures). `docs/status/sampler-heap-2026-12-26.md`.
+    - `VICTORY_READFIRST_WIDE` (default on 2026-12-26, CPU-proved only; `=0` = old, `=chains` = no buffer loads): a `v_readfirstlane` of a word that is
+      the same in every lane (loop counters, words made by other lane reads, loads at one address) makes no workgroup barrier. 117 archive programs
+      change, 69 leave the exact plan; `9e89c994` (fog volumes) 28 barriers -> 0.
     - `VICTORY_SAMPLE_C_PCF`: z-compare of `image_sample_c*` when `SAMPLER_STATE` is off; it used to return raw depth.
     - `VICTORY_GATHER_LEVEL`, `VICTORY_CS_SAMPLE_GRAD`, `VICTORY_A16_BIAS`, `VICTORY_CUBE_FACE_COORD`.
     - `VICTORY_QUAD_MASK_DYNAMIC` (2026-12-26, **off**, not run yet; not keyed): one quad-mask pixel twin a program, the mask in a push-constant word

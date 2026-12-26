@@ -35,7 +35,7 @@ pub fn enabled() -> bool {
 }
 
 /// VALU ops that compute their result from their sources alone, in every lane alike.
-fn pure_op(name: &str) -> bool {
+pub(crate) fn pure_op(name: &str) -> bool {
     matches!(
         name,
         "v_mov_b32"
@@ -92,7 +92,7 @@ fn pure_op(name: &str) -> bool {
 }
 
 /// SALU ops on dwords whose result is a function of their operands alone (no mask, no SCC read).
-fn pure_salu(name: &str) -> bool {
+pub(crate) fn pure_salu(name: &str) -> bool {
     matches!(
         name,
         "s_mov_b32"
@@ -124,7 +124,7 @@ fn pure_salu(name: &str) -> bool {
     )
 }
 
-fn special_scalar(code: u8) -> bool {
+pub(crate) fn special_scalar(code: u8) -> bool {
     matches!(code, VCC | 107 | M0 | EXEC | 127)
 }
 
@@ -205,7 +205,10 @@ pub fn mark(p: &mut Program) -> usize {
     }
     let mut chain: HashSet<(usize, usize)> = HashSet::new();
     let mut reads: Vec<(usize, usize)> = Vec::new();
-    {
+    let wide = crate::lane_free_wide::mode();
+    if wide != crate::lane_free_wide::Wide::Off {
+        (reads, chain) = crate::lane_free_wide::sites(p, wide);
+    } else {
         let mut facts = Facts::new(p);
         for (b, block) in p.blocks.iter().enumerate() {
             for (i, inst) in block.insts.iter().enumerate() {
@@ -238,7 +241,7 @@ pub fn mark(p: &mut Program) -> usize {
 }
 
 /// The EXEC values `inst` runs under.
-fn exec_of(inst: &Inst) -> (Option<Value>, Option<Value>) {
+pub(crate) fn exec_of(inst: &Inst) -> (Option<Value>, Option<Value>) {
     (inst.read(Reg::S(EXEC)), inst.read(Reg::S(EXEC + 1)))
 }
 
