@@ -262,6 +262,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_BUILT_STRIDE",
     // `0`: `v_cndmask_b32` on a constant SGPR mask tests the word, not the lane's bit (`literal_mask.rs`).
     "VICTORY_LITERAL_MASK",
+    "VICTORY_MASK_LANE_BITS",
     // `0`: V# dword 2 / T# words 1..=5 from a table slot are memory's, not count / shape (`counted_views.rs`, `tsharp.rs`).
     "VICTORY_COUNTED_VIEWS", "VICTORY_TSHARP_FIELDS",
     // `1`: proven `s_buffer_load_dwordx8` constants (f32, table index) are not rewritten as T#s (`tsharp_reads.rs`).

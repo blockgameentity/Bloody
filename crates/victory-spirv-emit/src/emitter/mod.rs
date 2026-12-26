@@ -272,6 +272,7 @@ mod loop_budget;
 mod scalar_alias;
 mod lds_rmw;
 mod machine;
+mod lane_bits;
 mod literal_mask;
 mod mask_words;
 mod masks;
@@ -825,6 +826,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) merged_slots: merged_slot::MergedSlots,
     /// Lane masks read as data ([`mask_words`]).
     pub(crate) mask_words: mask_words::MaskWords,
+    /// Mask writes whose word is not the lane's bit ([`lane_bits`]).
+    lane_bits: lane_bits::LaneBits,
     /// SGPR values that are a constant dword ([`literal_mask`]).
     literal_words: victory_spirv::det::HashMap<victory_shader::ir::Value, u32>,
     /// Intra-block SSA register cache ([`registers::SsaCache`]).
@@ -1055,6 +1058,7 @@ impl<'a> Emitter<'a> {
             heap_img: None,
             merged_slots: merged_slot::MergedSlots::collect(ir, res),
             mask_words: Default::default(),
+            lane_bits: lane_bits::LaneBits::plan(ir, st, &literal_mask::constant_words(ir)),
             literal_words: literal_mask::constant_words(ir),
             ssa_cache: registers::SsaCache::new(),
             facts: finite::Facts::analyze(ir),

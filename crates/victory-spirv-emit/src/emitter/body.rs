@@ -124,6 +124,7 @@ impl<'a> Emitter<'a> {
         }
         self.lane_free_enter(inst);
         self.mask_words_before(b, inst);
+        let half = self.lane_bits_before(b, inst);
         let result = match &inst.fields {
             // The transcendental and three-input families have no core
             // opcode, so they are dispatched before the arithmetic arms.
@@ -143,6 +144,7 @@ impl<'a> Emitter<'a> {
         if let Some(from) = non_uniform {
             self.decorate_non_uniform(b, from);
         }
+        self.lane_bits_after(b, inst, half);
         self.mask_words_after(b, inst);
         self.probe_after(b, inst);
         self.lane_free_leave(b, inst);

@@ -563,7 +563,7 @@ impl Emitter<'_> {
     }
 
     /// The lane bit of a mask `inst` has just made, its atoms captured first.
-    fn lane_bit_now(&mut self, b: &mut Builder, inst: &Inst, mask: Bool) -> Option<Id> {
+    pub(super) fn lane_bit_now(&mut self, b: &mut Builder, inst: &Inst, mask: Bool) -> Option<Id> {
         self.capture_atoms(b, &inst.writes);
         self.lane_bit(b, mask)
     }

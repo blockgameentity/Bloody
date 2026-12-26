@@ -862,7 +862,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// The `i32` a scalar operand holds.
-    fn scalar_operand(
+    pub(super) fn scalar_operand(
         &mut self,
         b: &mut Builder,
         inst: &Inst,

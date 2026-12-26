@@ -147,7 +147,8 @@ pub struct Structured {
 }
 
 impl Structured {
-    pub(crate) fn mask_bits(&self, low: Value, high: Option<Value>) -> Option<Bool> {
+    /// The lane's bit of the mask in these dwords (`high`: wave64), as it was used.
+    pub fn mask_bits(&self, low: Value, high: Option<Value>) -> Option<Bool> {
         match high {
             Some(high) => self.paired_masks.get(&(low, high)),
             None => self.masks.get(&low),

@@ -23,14 +23,18 @@ fn inputs(lo: u32, hi: u32) -> Vec<u32> {
     words.extend(vop2(ADD, 5, 129, V0 + 5)); // v5 += 1
     words.extend(vop1(MOV, 2, V0));
     words.extend(vop1(MOV, 3, V0));
+    words.extend(vop1(MOV, 12, 128));
+    words.extend(vop1(MOV, 13, 128));
     words.extend([0xBEFE_03FF, lo, 0xBEFF_03FF, hi]); // s_mov_b32 exec_lo/exec_hi
     words
 }
 
-/// The result under EXEC (`v8`) and in every lane (`v9`), and the word read from lane 31 (`v10`).
+/// The result under EXEC (`v8`, through `v12`: the harness does not count a lane whose only store is the
+/// first one) and in every lane (`v9`), and the word read from lane 31 (`v10`).
 fn outputs() -> Vec<u32> {
-    let mut words = vop1(MOV, 8, V0 + 2);
+    let mut words = vop1(MOV, 12, V0 + 2);
     words.push(0xBEFE_04C1); // s_mov_b64 exec, -1
+    words.extend(vop1(MOV, 8, V0 + 12));
     words.extend(vop1(MOV, 9, V0 + 2));
     words.extend(vop1(MOV, 10, 10));
     words
@@ -94,10 +98,11 @@ fn two_wave_scans_that_share_their_scratch_match_the_console() {
     turn_on();
     let mut words = inputs(0x0FF0_00FF, 0xF000_1111);
     words.extend(SCAN);
-    words.extend(vop1(MOV, 11, V0 + 2));
+    words.extend(vop1(MOV, 13, V0 + 2));
     words.extend(vop2(ADD, 5, V0 + 2, V0 + 5)); // the second scan sums the first one's results
     words.extend(SCAN);
     words.extend(outputs());
+    words.extend(vop1(MOV, 11, V0 + 13));
     let p = program(words, true);
     assert_eq!(count(&translate(&p, 32), Op::GroupNonUniformIAdd), 2);
     compare(&p, &[8, 9, 10, 11], 32);
