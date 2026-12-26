@@ -1,5 +1,5 @@
-//! `VICTORY_RESOLVE_BATCH` (default off; keyed; `=1` mesh programs, `=all` pixel, vertex and compute programs too, `=all:<n>` the
-//! same with n dwords a group): the view records a program needs are fetched together.
+//! `VICTORY_RESOLVE_BATCH` (keyed; default `=all`, every stage; `=0` off, `=1` mesh programs only, `=all:<n>` n dwords a group): the view
+//! records a program needs are fetched together.
 //!
 //! `resolve_table_bounds_root(slot, offset)` reads a view's record from the title's table and then the guard's word for the
 //! address in it; both reads sit behind a branch on what the read before them said, so every call is two waits of its own and
@@ -47,9 +47,10 @@ const ATOMICS: std::ops::RangeInclusive<u32> = 227..=242;
 /// 147 rounds; 87, 82 and 75 with 40, 72 and 1000 dwords; b89c24c5: 73 dwords live at once; 81, 95 and 125).
 const DEFAULT_DWORDS: usize = 40;
 
-/// Whether every stage is taken, and the dwords a group may hold: `=1` the default, a larger number itself; `None` when off.
+/// Whether every stage is taken (unset: yes), and the dwords a group may hold: `=1` the default, a larger number itself; `None` when off.
+/// On since w354 (2026-12-26): half the binds of 283 compute programs with it took 0.21 ms a frame less in all [-0.27, -0.16].
 fn setting() -> Option<(bool, usize)> {
-    let v = std::env::var("VICTORY_RESOLVE_BATCH").ok()?;
+    let Ok(v) = std::env::var("VICTORY_RESOLVE_BATCH") else { return Some((true, DEFAULT_DWORDS)) };
     let (every, dwords) = match v.trim().strip_prefix("all") {
         Some("") => (true, 1),
         Some(n) => (true, n.strip_prefix(':')?.parse().ok()?),

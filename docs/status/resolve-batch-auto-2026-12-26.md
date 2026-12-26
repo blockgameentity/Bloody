@@ -1,7 +1,7 @@
 # `VICTORY_RESOLVE_BATCH=auto`: no rule found, not built (2026-12-26, w354-batch, no device run)
 
 Asked: a structural rule that keeps the kernels `=all` makes faster and leaves the slower ones alone. **None the emitter can evaluate
-holds up on shader files it was not fitted on.** No switch was added; `VICTORY_RESOLVE_BATCH` is as before, off.
+holds up on shader files it was not fitted on.** No switch was added; `VICTORY_RESOLVE_BATCH=all` became the default the same day, for its net gain.
 
 ## What was read
 

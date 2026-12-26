@@ -442,7 +442,7 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **A counter many workgroups add to must be in video memory (2026-12-25, gate G27, `VICTORY_SHARED_COUNTERS`, default on, runtime): 28 ns an add in system memory, one after the other.**
   91 kernels of a frame did that. New prices, the first valid paired A/B inside one load (`--ab-variants`, with `VICTORY_WARM_RUNS`) and its verdicts (legacy multiply, cheap bounds: not worth more work):
   `docs/status/shared-counters-2026-12-25.md`.
-- **`VICTORY_RESOLVE_BATCH=1` (2026-12-26, off, keyed, mesh programs; CPU-proved only, never run on a device; `=<n>` = dwords a group, default 40):** the view records a mesh program needs
+- **`VICTORY_RESOLVE_BATCH` (keyed; default `=all` since 2026-12-26: 283 compute kernels -0.21 ms a frame in sum, w354, two mesh depth pipelines -1 to -5 %, w359; pixel programs not measured; `=0` off, `=1` = mesh programs only, `=<n>` = dwords a group, default 40):** the view records a mesh program needs
   are fetched side by side, as on the console, not one after another behind branches. Skinned depth draws are that chain: 15520833 147 -> 87 serial load rounds on its longest path, 8b5761c2 40 -> 19.
   `=all` (or `all:<n>`) does the same for compute and pixel programs: 40 small compute kernels 1,208 -> 723 serial rounds in all, 20 pixel programs 2,679 -> 1,725 (static count). What may pass a write
   is decided in `resolve_batch_order.rs`: root slots and guard words always, a view record only where the console never loads that table offset after a write, barrier or cache invalidation of its own, data never.
