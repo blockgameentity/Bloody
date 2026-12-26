@@ -46,9 +46,9 @@ pub fn run(opts: &Options) -> Result<String, String> {
     let device = shared.device();
     let (layout, bound) = crate::pipeline::vulkan::world(device).ok_or("no pipeline layout / descriptor sets")?;
     let meta = open.meta.clone();
-    // The captured modules and the views made here must agree on the type of a plain 2D view.
+    // The captured modules and the views made here must agree on the type of a plain 2D view: not a matter of `--allow-incomplete`.
     let twins = victory_vulkan::image::array_twin::asked(|name| meta.env.get(name).map(String::as_str));
-    if twins != victory_vulkan::image::array_twin::on() && !opts.allow_incomplete {
+    if twins != victory_vulkan::image::array_twin::on() {
         return Err(format!(
             "{text}refusing to replay: the capture was made with VICTORY_SAMPLED_ARRAYS={}, set the same here",
             u8::from(twins)

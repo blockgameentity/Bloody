@@ -24,7 +24,7 @@ fn view_subresource_range(
 const NVIDIA_VENDOR_ID: u32 = 0x10DE;
 
 /// Leaf userspace gate around `vkCreateImageView` / `vkDestroyImageView` on NVIDIA.
-/// Never held across any other lock, wait, or callback.
+/// Never held across a wait or callback. The one lock taken under it is the leaf table of `array_twin`.
 static VIEW_DRIVER_GATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 static VIEW_GATE_WAIT: crate::waitstat::Stat = crate::waitstat::Stat::lock_named("vk_view_gate");
 static CREATE_IMAGE_VIEW: crate::waitstat::Stat = crate::waitstat::Stat::dur_named("vk_create_image_view");
