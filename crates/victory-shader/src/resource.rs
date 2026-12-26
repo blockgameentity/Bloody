@@ -417,6 +417,12 @@ impl<'a> Tracer<'a> {
             o[v.0 as usize] = Some(Term::Value(v));
         }
         let order = crate::ir::reverse_postorder(&self.p.blocks);
+        let unset = crate::unset_sgpr::unset(&self.p.inputs, self.stage, n);
+        // Known wherever the join is: a constant, or a value the program starts with.
+        let known = |t: Term| match t {
+            Term::Const(_) => true,
+            Term::Value(v) => self.inputs[v.0 as usize].is_some(),
+        };
         for _ in 0..MAX_ROUNDS {
             let mut changed = false;
             for &b in &order {
@@ -428,9 +434,12 @@ impl<'a> Tracer<'a> {
                         .iter()
                         .filter_map(|a| o[a.0 as usize])
                         .filter(|&t| t != own);
-                    let new = args
+                    let is_unset = |t: Term| matches!(t, Term::Value(v) if unset[v.0 as usize]);
+                    let mut set = args.clone().filter(|&t| !is_unset(t));
+                    let one_set = set.next().filter(|&first| known(first) && set.all(|t| t == first));
+                    let new = one_set.or_else(|| args
                         .next()
-                        .map(|first| if args.all(|t| t == first) { first } else { own });
+                        .map(|first| if args.all(|t| t == first) { first } else { own }));
                     if new.is_some() && new != o[phi.value.0 as usize] {
                         o[phi.value.0 as usize] = new;
                         changed = true;

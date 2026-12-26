@@ -38,6 +38,7 @@ pub mod signature;
 pub mod spill;
 pub use victory_spirv as spirv;
 pub mod structure;
+mod unset_sgpr;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

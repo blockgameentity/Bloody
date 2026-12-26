@@ -88,6 +88,7 @@ fn todays_ab_switches_are_classified() {
         "VICTORY_BARRIER_NO_SKIP",
         "VICTORY_LDS_NO_SKIP",
         "VICTORY_LDS_READ_FIRST",
+        "VICTORY_UNSET_SGPR",
         "VICTORY_SDWA_SOURCES",
         "VICTORY_LDS_LOOP_BARRIERS",
         "VICTORY_WAVE_REDUCE_SMALL",
