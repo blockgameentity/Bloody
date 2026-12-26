@@ -114,13 +114,28 @@ impl Native<'_> {
                 let (Some(d @ Operand::Vector { .. }), [src, sel, ..]) = (v.dst, v.src.as_slice()) else {
                     return Err("ref: operands of v_writelane_b32".into());
                 };
-                self.tainting = self.tainted(src);
+                (self.tainting, self.masking) = (self.tainted(src), self.is_mask(src));
                 let (value, lane) = (self.read(src)?, self.read(sel)? as usize & 63);
-                let keep = self.lane;
-                self.lane = lane;
-                let r = self.write32(&d, value);
+                let Operand::Vector { reg, .. } = d else { unreachable!() };
+                self.wave.vgpr[reg as usize][lane] = value;
+                self.set_writer(Key::V(reg));
+                // The other lanes hold other spilled words: this one's marks are its own.
+                self.taint_key(Key::Lane(reg, lane as u8));
+                self.masking = false;
+                Ok(true)
+            }
+            ("v_readlane_b32", Fields::Valu(v)) => {
+                let (Some(d), [src @ Operand::Vector { reg, .. }, sel, ..]) = (v.dst, v.src.as_slice()) else {
+                    return Ok(false);
+                };
+                let lane = self.read(sel)? as usize & if self.wave64 { 63 } else { 31 };
+                let slot = Key::Lane(*reg, lane as u8);
+                let keep = std::mem::replace(&mut self.lane, lane);
+                (self.tainting, self.masking) = (self.tainted(src), self.mask_keys.contains(&slot));
                 self.lane = keep;
-                r.map(|()| true)
+                self.write32(&d, self.wave.vgpr[*reg as usize][lane])?;
+                self.masking = false;
+                Ok(true)
             }
             ("ds_swizzle_b32" | "ds_permute_b32" | "ds_bpermute_b32", Fields::Ds { dst, addr, data, offset0, offset1, .. }) => {
                 let (Some(d @ Operand::Vector { .. }), Some(Operand::Vector { reg: a, .. })) = (dst, addr) else {

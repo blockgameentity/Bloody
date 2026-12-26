@@ -6,7 +6,7 @@
 //!
 //! Each side is translated for all programs at once (the switches are process-wide, so never both together). A program whose
 //! modules differ gets a row: counts, `spirv-val`, the two modules run against each other on seeded workgroups, and each
-//! against the console reference. A pixel program is run only with `ARCHDIFF_PS_AS_CS=1`.
+//! against the console reference (final registers, memory and image stores; the module a run gets by its stores). A pixel program is run only with `ARCHDIFF_PS_AS_CS=1`.
 //! Fails on an invalid module, a program with more barriers than before, or a result that is new and wrong.
 
 use rayon::prelude::*;
@@ -72,7 +72,15 @@ fn switch_census() {
     // Against the console, a side at a time.
     let console = |list: &str| -> Vec<Vec<WgVerdict>> {
         set(list);
-        let one = |&k: &usize| (7..7 + seeds).map(|seed| wg::compare(&programs[k].program, seed, HOST, None)).collect();
+        // Registers and stores of the probe build (its images too), then the stores of the module a run gets.
+        let both = |program, seed| {
+            super::wg_images::ON.set(true);
+            wg::PROD.set(false);
+            let probe = wg::compare(program, seed, HOST, None);
+            wg::PROD.set(matches!(probe, WgVerdict::Match { .. }));
+            if wg::PROD.get() { wg::compare(program, seed, HOST, None) } else { probe }
+        };
+        let one = |&k: &usize| (7..7 + seeds).map(|seed| both(&programs[k].program, seed)).collect();
         changed.par_iter().map(one).collect()
     };
     let (native_off, native_on) = (console(&off), console(&on));

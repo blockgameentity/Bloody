@@ -24,6 +24,7 @@ use victory_shader::native::{HwStage, NativeProgram, StageIo};
 use super::fake::{Mem, Side};
 use super::native::{Flow, Key, Native};
 use super::run::{GUARD_HEADER, SimHooks, near, panic_text, same, setup, silence_panics};
+use crate::emitter::reg_opt_meta::keeping_registers;
 use crate::emitter::sim::{Val, group};
 
 /// The outcome of one (program, seed) workgroup.
@@ -145,6 +146,8 @@ fn threads(program: &NativeProgram) -> Option<[u32; 3]> {
 
 thread_local! {
     // Exercise two guest wave32s in one physical subgroup.
+    /// As `ARCHDIFF_PROD=1`: the module a run gets, compared by its stores alone (no register map).
+    pub(super) static PROD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static WIDE_HOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -251,10 +254,10 @@ fn translate_memo(program: &NativeProgram, host: u32) -> Result<Translated, Stri
         catch_unwind(AssertUnwindSafe(|| {
             // The register probe forces structured execution. In particular it
             // cannot observe races in the barrier state machine used at runtime.
-            if std::env::var_os("ARCHDIFF_PROD").is_some() {
+            if PROD.get() || std::env::var_os("ARCHDIFF_PROD").is_some() {
                 crate::driver::translate_program(program).map(|t| (t.spirv, Vec::new()))
             } else {
-                crate::driver::translate_with_registers(program)
+                keeping_registers(|| crate::driver::translate_with_registers(program))
             }
         }))
     });
@@ -265,10 +268,49 @@ fn translate_memo(program: &NativeProgram, host: u32) -> Result<Translated, Stri
     Ok(t)
 }
 
+/// [`compare_once`], and what the simulator says of reads before any store settled by a second run: a register no
+/// lane wrote yet is read for a value nothing uses (the high half of a root pointer, the old texel a masked lane keeps),
+/// on the console too. Random bits there must not reach memory or an image, or the notes stand.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compare_translated(
+    program: &NativeProgram,
+    p: &ir::Program,
+    s: &super::run::Setup,
+    seed: u64,
+    host: u32,
+    live: Option<&BTreeSet<Reg>>,
+    t: [u32; 3],
+    total: usize,
+    width: usize,
+    runs: &[WaveRun],
+    native_mem: &Mem,
+) -> Result<WgVerdict, String> {
+    let once = |live| compare_once(program, p, s, seed, host, live, t, total, width, runs, native_mem);
+    let unset = |c: &str| c.starts_with("ub:undefined: %");
+    match once(live)? {
+        WgVerdict::Mismatch(classes) if classes.iter().all(|c| unset(&c.0)) => {
+            let none = BTreeSet::new();
+            let stores = |v| matches!(v, WgVerdict::Mismatch(c) if c.iter().any(|c| !unset(&c.0)));
+            for poison in [0x5eed, 0xdead_beef] {
+                if stores(crate::emitter::sim::with_poison(poison, || once(Some(&none)))?) {
+                    return Ok(WgVerdict::Mismatch(classes));
+                }
+            }
+            Ok(WgVerdict::Match { invocations: total, registers: 0, stores: native_mem.log.len() })
+        }
+        WgVerdict::Mismatch(mut classes) => {
+            // Beside a real difference they say nothing yet.
+            classes.sort_by_key(|c| unset(&c.0));
+            Ok(WgVerdict::Mismatch(classes))
+        }
+        v => Ok(v),
+    }
+}
+
 /// The translation of `program`, as one workgroup of host subgroups, against the reference's
 /// `runs` and `native_mem`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn compare_translated(
+fn compare_once(
     program: &NativeProgram,
     p: &ir::Program,
     s: &super::run::Setup,
@@ -360,11 +402,13 @@ pub(super) fn compare_translated(
     for (k, vars) in g.vars.iter().enumerate() {
         let (r, lane) = (&runs[k / width], k % width);
         let sg = k / subgroup as usize;
-        for (key, writer) in r.writer.iter().filter(|(k, _)| !r.taint.contains(k) && !r.masks.contains(k)) {
+        let marked = |k: &Key| [&r.taint, &r.masks].iter().any(|m| m.contains(k) || matches!(k, Key::V(n) if m.contains(&Key::Lane(*n, lane as u8))));
+        for (key, writer) in r.writer.iter().filter(|(k, _)| !marked(k)) {
             let (reg, want) = match key {
                 Key::S(n) => (Reg::S(*n), r.wave.sgpr[*n as usize]),
                 Key::V(n) => (Reg::V(*n), r.wave.vgpr[*n as usize][lane]),
                 Key::Scc => (Reg::Scc, u32::from(r.wave.scc)),
+                Key::Lane(..) => continue,
             };
             if live.is_some_and(|l| !l.contains(&reg)) {
                 continue;

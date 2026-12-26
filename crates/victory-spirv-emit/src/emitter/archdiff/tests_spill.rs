@@ -63,18 +63,17 @@ fn live() -> BTreeSet<Reg> {
     [Reg::V(1), Reg::S(4)].into_iter().collect()
 }
 
-/// The old form on a split wave: the upper host subgroup shuffles its own lane
-/// 2 (console lane 34), which `write_lane` never wrote, so v1/s4 differ from
-/// the console in invocations 32..63. With the switch every invocation holds
-/// the slot and the whole workgroup matches the reference.
+/// A split wave: the slot is read back in the upper host subgroup too, by the exchange over the whole workgroup in the
+/// old form and from a variable with the switch. (The old form was once expected to differ here; what differed was a
+/// load of a register nobody set, which reaches no result.)
 #[test]
 fn low_lane_spill_matches_the_console_on_a_split_wave() {
     let prog = program(false);
-    let off = with_switch(false, || wg::compare(&prog, 7, 32, Some(&live())));
-    assert!(matches!(off, WgVerdict::Mismatch(_)), "old form differs from the console: {off:?}");
     for seed in 7..10 {
-        let on = with_switch(true, || wg::compare(&prog, seed, 32, Some(&live())));
-        assert!(matches!(on, WgVerdict::Match { .. }), "seed {seed}: {on:?}");
+        for on in [false, true] {
+            let verdict = with_switch(on, || wg::compare(&prog, seed, 32, Some(&live())));
+            assert!(matches!(verdict, WgVerdict::Match { .. }), "switch {on}, seed {seed}: {verdict:?}");
+        }
     }
 }
 

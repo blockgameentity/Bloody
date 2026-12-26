@@ -131,6 +131,9 @@ impl Native<'_> {
                     // A T# field a test lays over a window (`fake::TSHARP_SLOTS`) is meant to agree.
                     self.tainting = window && !super::fake::tsharp_agreed(at + 4 * u64::from(k));
                     let v = if mask >> k & 1 != 0 { self.mem.read(at + 4 * u64::from(k), 4) as u32 } else { 0 };
+                    if window {
+                        super::wg_images::loaded(*d + k as u8, at + 4 * u64::from(k));
+                    }
                     self.write32(&Operand::Scalar { code: *d + k as u8, dwords: 1 }, v)?;
                 }
                 Ok(true)

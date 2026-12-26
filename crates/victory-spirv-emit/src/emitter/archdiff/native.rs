@@ -23,6 +23,8 @@ pub enum Key {
     S(u8),
     V(u8),
     Scc,
+    /// One lane of a VGPR, written by `v_writelane_b32` (a spilled SGPR): taint and mask marks only.
+    Lane(u8, u8),
 }
 
 /// What a finished native run leaves.
@@ -251,7 +253,9 @@ impl Native<'_> {
             Operand::Scalar { code, dwords } if code <= 105 || (108..=123).contains(&code) => {
                 (0..dwords.max(1)).any(|k| self.taint.contains(&Key::S(code + k)))
             }
-            Operand::Vector { reg, dwords } => (0..dwords.max(1)).any(|k| self.taint.contains(&Key::V(reg + k))),
+            Operand::Vector { reg, dwords } => {
+                (0..dwords.max(1)).any(|k| self.taint.contains(&Key::V(reg + k)) || self.taint.contains(&Key::Lane(reg + k, self.lane as u8)))
+            }
             _ => false,
         }
     }
@@ -340,6 +344,9 @@ impl Native<'_> {
                 self.wave.vgpr[reg as usize][self.lane] = v;
                 self.set_writer(Key::V(reg));
                 self.taint_key(Key::V(reg));
+                let slot = Key::Lane(reg, self.lane as u8);
+                self.taint.remove(&slot);
+                self.mask_keys.remove(&slot);
             }
             _ => return Err("ref: write to a non-register".into()),
         }

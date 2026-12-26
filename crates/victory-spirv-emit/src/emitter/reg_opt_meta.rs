@@ -238,6 +238,28 @@ pub(super) fn inst_uses(op: u32, ops: &[u32]) -> Option<Vec<u32>> {
     Some(out)
 }
 
+#[cfg(test)]
+thread_local! {
+    static KEEP_REGISTERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f` with every function's locals counted as its result, whatever it writes: the passes that ask
+/// [`fn_has_external_effect`] then keep the last store of each register and leave it a variable. A comparison of final
+/// registers needs it: a store whose value was forwarded to its readers is dead at the exit, and without it the
+/// variable still holds the register's value before that.
+#[cfg(test)]
+pub(super) fn keeping_registers<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            KEEP_REGISTERS.set(self.0);
+        }
+    }
+    let _back = Back(KEEP_REGISTERS.replace(true));
+    // The builder's own pass drops such stores first, when the module is finished.
+    victory_spirv::opt::with_function_variables_kept(f)
+}
+
 pub(super) fn fn_has_external_effect(
     meta: &Meta,
     words: &[u32],
@@ -245,6 +267,10 @@ pub(super) fn fn_has_external_effect(
     funcs: &[(usize, usize)],
     is_fn_var: &[bool],
 ) -> Vec<bool> {
+    #[cfg(test)]
+    if KEEP_REGISTERS.get() {
+        return vec![false; meta.bound];
+    }
     let mut has_write = vec![false; meta.bound];
     let mut has_ret = vec![false; meta.bound];
     let mut edges: Vec<(usize, usize)> = Vec::new();

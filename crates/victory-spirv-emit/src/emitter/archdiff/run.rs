@@ -10,6 +10,7 @@ use victory_shader::native::{HwStage, NativeProgram, RootType, StageIo};
 
 use super::fake::{Mem, Side, WINDOW, mix};
 use super::native::{self, Key};
+use crate::emitter::reg_opt_meta::keeping_registers;
 use crate::emitter::sim::{self, Val, mem::Hooks};
 
 /// The outcome of one (program, seed, lane) case.
@@ -310,7 +311,7 @@ fn compare_inner(program: &NativeProgram, seed: u64, lane: usize, live: Option<&
     }
     let done = native::run(&list, program.wave64, s.wave.clone(), s.lane, &mut native_mem, std::env::var("ARCHDIFF_NATIVE_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000), s.pointers.clone())?;
 
-    let (module, registers) = catch_unwind(AssertUnwindSafe(|| crate::driver::translate_with_registers(program)))
+    let (module, registers) = catch_unwind(AssertUnwindSafe(|| keeping_registers(|| crate::driver::translate_with_registers(program))))
         .map_err(|p| format!("translate: panic {}", panic_text(p)))?
         .map_err(|e| format!("translate: {}", short(&e.to_string())))?;
     if let Ok(dir) = std::env::var("ARCHDIFF_DUMP") {
@@ -395,6 +396,7 @@ fn compare_inner(program: &NativeProgram, seed: u64, lane: usize, live: Option<&
             Key::S(n) => (Reg::S(*n), done.wave.sgpr[*n as usize]),
             Key::V(n) => (Reg::V(*n), done.wave.vgpr[*n as usize][lane]),
             Key::Scc => (Reg::Scc, u32::from(done.wave.scc)),
+            Key::Lane(..) => continue,
         };
         if live.is_some_and(|l| !l.contains(&reg)) {
             continue;
