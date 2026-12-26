@@ -894,10 +894,14 @@ pub(crate) extern "win64" fn create_stream(
             let data = unsafe { desc.stream.add(at + 4) };
             match kind {
                 8 => {
+                    unsafe { ignored_census::blend(data) };
                     stream_blend = unsafe { stream_state::blend(data) };
                     stream_writes = unsafe { stream_state::writes(data) };
                 }
-                10 => stream_raster = Some(unsafe { raster_mode::stream(data) }),
+                10 => {
+                    unsafe { ignored_census::raster(data) };
+                    stream_raster = Some(unsafe { raster_mode::stream(data) });
+                }
                 11 | 21 => {
                     stream_depth = Some(unsafe { stream_state::depth_stencil(data) });
                     if kind == 21 {
@@ -974,6 +978,7 @@ pub(crate) fn tests_graphics_pipeline(stages: &[&'static str], seed: u8) -> This
 pub(crate) mod dynamic;
 pub(crate) mod raster_mode;
 pub(crate) mod depth_census;
+pub(crate) mod ignored_census;
 pub(crate) mod dual_source;
 mod dual_source_spirv;
 pub(crate) mod quad_mask;

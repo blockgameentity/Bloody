@@ -20,6 +20,14 @@ fn depth_bounds_stand_at_the_title_s_slot_and_are_counted() {
     }
 }
 
+/// The title's state flush (`+0x32638`) calls 0x3f0; older lists have it at 0x3e0.
+#[test]
+fn the_shading_rate_stands_at_the_title_s_slot() {
+    for (newer, offset) in [(false, 0x3e0), (true, 0x3f0)] {
+        assert_eq!(list_table(newer)[offset / 8], crate::pipeline::ignored_census::shading_rate as *const ());
+    }
+}
+
 #[test]
 fn enhanced_barrier_sync_and_access_translate_to_scoped_vk_masks() {
     let _serial = crate::test_serial::lock();
