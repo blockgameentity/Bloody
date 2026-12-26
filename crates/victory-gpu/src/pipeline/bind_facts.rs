@@ -89,6 +89,8 @@ pub(crate) struct Graphics {
     pub(crate) mesh_hash: Option<Arc<str>>,
     /// `(skipped, why)` by whether `settled_movie::skip_all_movies()` is enabled.
     skip: [OnceLock<(bool, Option<&'static str>)>; 2],
+    /// The host pipelines it was bound as (`VICTORY_BIND_KEY_CACHE=1`).
+    pub(crate) keys: super::vulkan::kept::Keys,
 }
 
 fn writes_arc(masks: [u8; 8]) -> Arc<[u8]> {
@@ -231,6 +233,7 @@ fn build_graphics(p: &Pipeline) -> Graphics {
         writes_fallback,
         mesh_hash,
         skip: Default::default(),
+        keys: Default::default(),
     }
 }
 

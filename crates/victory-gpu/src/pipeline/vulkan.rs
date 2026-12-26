@@ -136,6 +136,7 @@ fn try_ready_command(key: u128) -> Option<Option<Command>> {
     })
 }
 
+pub(crate) mod kept;
 mod made;
 pub(crate) mod superseded;
 pub(crate) use made::stranded;

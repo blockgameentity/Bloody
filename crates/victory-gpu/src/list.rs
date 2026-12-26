@@ -977,7 +977,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
             d.quad_bits = None;
             d.int_inputs = crate::pipeline::vertex_layout::integer_inputs(&d.elements);
         });
-        finish_graphics_bind(this, &shaders, skipped, draw);
+        finish_graphics_bind(this, &shaders, skipped, draw, None);
     }
 }
 
@@ -1011,7 +1011,7 @@ fn graphics_bind(this: This, pipeline: This, gfx: &crate::pipeline::bind_facts::
         d.quad_bits = None;
         d.int_inputs = gfx.int_inputs;
     });
-    finish_graphics_bind(this, shaders, skipped, draw);
+    finish_graphics_bind(this, shaders, skipped, draw, Some(&gfx.keys));
 }
 
 fn finish_graphics_bind(
@@ -1019,9 +1019,10 @@ fn finish_graphics_bind(
     shaders: &crate::pipeline::draw_state::Shaders,
     skipped: bool,
     draw: crate::pipeline::draw_state::Draw,
+    keys: Option<&crate::pipeline::vulkan::kept::Keys>,
 ) {
     victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_STATE);
-    let command = crate::pipeline::vulkan::bind_command(&draw, shaders).filter(|_| !skipped);
+    let command = crate::pipeline::vulkan::kept::bind(&draw, shaders, keys).filter(|_| !skipped);
     victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_KEY);
     if let Some(command) = command {
         // Our snapshot is let go before the list's state changes: a state
