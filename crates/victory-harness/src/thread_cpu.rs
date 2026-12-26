@@ -65,7 +65,7 @@ pub fn parse_run_delay(text: &str) -> Option<u64> {
     text.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// The stage timers (`t.<stage>.<thread>.sum_us` and `.count`) of a counters file
+/// The stage timers (`t.<stage>.<thread>.sum_us` and `.count`) and `hook_pmc.*` of a counters file
 /// (a flat JSON object of integers).
 pub fn stages_of(json: &str) -> Vec<(String, u64)> {
     json.trim().trim_start_matches('{').trim_end_matches('}')
@@ -73,7 +73,7 @@ pub fn stages_of(json: &str) -> Vec<(String, u64)> {
         .filter_map(|kv| {
             let (k, v) = kv.split_once(':')?;
             let k = k.trim().trim_matches('"');
-            (k.starts_with("t.") && (k.ends_with(".sum_us") || k.ends_with(".count"))).then_some(())?;
+            (k.starts_with("hook_pmc.") || k.starts_with("t.") && (k.ends_with(".sum_us") || k.ends_with(".count"))).then_some(())?;
             Some((k.to_owned(), v.trim().parse().ok()?))
         })
         .collect()

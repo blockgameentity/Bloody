@@ -397,6 +397,7 @@ pub fn fields() -> Vec<(String, u64)> {
     memory::fields(&mut out);
     crate::descriptor::view_fields(&mut out);
     crate::pipeline::shader_borrow::fields(&mut out);
+    out.extend(victory_core::hook_pmc::counts());
     let (rings, bytes) = victory_core::critpath::ring_memory();
     out.extend([("critpath.rings".to_owned(), rings), ("critpath.ring_bytes".to_owned(), bytes)]);
     // Called with no lock held: a provider may take locks of its own.

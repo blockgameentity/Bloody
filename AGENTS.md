@@ -473,6 +473,11 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   Depth-only mesh draws are probed too (2026-12-26, never run on a device; `VICTORY_REPEAT_PROBE_DRAWS=<n>`, default the same n, `=0` none): mesh / raster / miss / doubled per pipeline.
   Take an odd n, or the same draw of a pipeline is sampled every frame. Which depth and stencil states may be repeated, and why: `repeat_probe/draws.rs`.
   `scripts/gpu-counters/run` = hardware counters; sampling needs root and has never been run.
+- **Why a record hook is slow (2026-12-26): `VICTORY_HOOK_PMC=1`** (off, runtime, no warm, no game load yet; `=<n>` = one span in n, 1 = 64). Hardware counters of the title's recording
+  threads around `table_stamp`, `root_argument.stamp`, `execute_indirect.flush`, `set_pipeline.key`, `dispatch.hooks` and the title's code between hooks; `report.txt` gets a `perf pmc` line a span (steady window):
+  wall and on-CPU ns, kernel share, GHz, SMT sibling, IPC, L2 and DRAM misses and TLB walks a call, share of cycles in walks, load stalls and a starved front end. Counters `hook_pmc.<span>.<event>`.
+  Needs `perf_event_paranoid` <= 2 and a hybrid Intel CPU; samples on E cores are dropped (`lost`). Misses are retired loads only: no stores, no prefetches. `title` needs `VICTORY_CRIT_PATH=1` (it drops
+  stretches with a wait) and holds our hooks that have no guard. Do not run `perf` on the title meanwhile: all eight counters of a P-core thread are in use.
 - **What a draw's time follows (2026-12-26): `VICTORY_DRAW_STATS=<n>`** (off; **needs its own warm**: the query features are in the driver's pipeline keys, w337 found 33 of 937 parts; run `scripts/load --warm <name> VICTORY_GPU_TIMESTAMPS=1 VICTORY_DRAW_STATS=31`) puts pipeline
   statistics queries around the draws of one frame in n. `<out>/draw-stats.tsv`, and in `report.txt` the `draw stats` table: the 30 dearest draw pipelines of the steady window with ms/frame,
   ns per fragment, ns per mesh workgroup, us per draw and frag/px (fragments per pixel of the whole target: the least the overdraw can be). `--rereport` prints it again from the file (second half of the run).

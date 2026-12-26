@@ -42,21 +42,25 @@ pub struct Timer {
     cpu: Option<u64>,
     /// `VICTORY_CRIT_PATH`: the critical-path recorder's begin time (0 = not recorded).
     crit: u64,
+    /// `VICTORY_HOOK_PMC`: this table stamp is a sample.
+    pmc: bool,
 }
 
 pub fn time(stage: Stage) -> Timer {
     dump::ensure();
     let mut timer = Timer::start(stage, timers_enabled());
     timer.crit = crit::begin(stage);
+    // Last here and first in the drop: the clocks are not the stamp's.
+    timer.pmc = matches!(stage, Stage::TableStamp) && victory_core::hook_pmc::table_begin();
     timer
 }
 
 impl Timer {
     fn start(stage: Stage, enabled: bool) -> Self {
         if enabled && cpu_timers() {
-            return Self { stage, began: None, cpu: Some(thread_cpu_ns()), crit: 0 };
+            return Self { stage, began: None, cpu: Some(thread_cpu_ns()), crit: 0, pmc: false };
         }
-        Self { stage, began: enabled.then(clock::now), cpu: None, crit: 0 }
+        Self { stage, began: enabled.then(clock::now), cpu: None, crit: 0, pmc: false }
     }
 
     /// Ends the sample without waiting for the drop.
@@ -66,6 +70,9 @@ impl Timer {
 impl Drop for Timer {
     #[inline]
     fn drop(&mut self) {
+        if self.pmc {
+            victory_core::hook_pmc::table_end();
+        }
         if self.crit != 0
             && let Some(mode) = crit::mode(self.stage)
         {

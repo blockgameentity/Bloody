@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use super::event::{self, FAM_RECORD_OTHER};
 use super::{LOCAL, burst_add_local, flush_bursts, now_ns, on};
+use crate::hook_pmc;
 
 /// Parts one hook call can name; a further one stays in the hook's own time.
 const PARTS: usize = 8;
@@ -41,14 +42,15 @@ pub struct RecGuard {
     nested0: u64,
     /// This guard holds the thread's open hook (a hook inside a hook does not: the parts stay the outer one's).
     holds: bool,
+    /// `VICTORY_HOOK_PMC` runs: its hook ends with this one.
+    pmc: bool,
 }
 
 #[inline]
 pub fn record_hook(family: u16) -> RecGuard {
-    if !on() {
-        return RecGuard { family, begin: 0, nested0: 0, holds: false };
-    }
-    open(family)
+    let mut guard = if on() { open(family) } else { RecGuard { family, begin: 0, nested0: 0, holds: false, pmc: false } };
+    guard.pmc = hook_pmc::hook_begin(family);
+    guard
 }
 
 fn open(family: u16) -> RecGuard {
@@ -65,7 +67,7 @@ fn open(family: u16) -> RecGuard {
         })
         .unwrap_or((0, false));
     let family = if family < event::FAMILY_OWN { FAM_RECORD_OTHER } else { family };
-    RecGuard { family, begin, nested0, holds }
+    RecGuard { family, begin, nested0, holds, pmc: false }
 }
 
 /// `VICTORY_CRIT_PARTS`: 0 = not read yet, 1 = off, 2 = on.
@@ -91,8 +93,12 @@ fn init_parts() -> bool {
 /// outside a hook, or with `VICTORY_CRIT_PARTS=0`).
 #[inline]
 pub fn record_part(part: u16) {
+    let pmc = hook_pmc::part_end(part);
     if on() && parts_on() {
         cut(part);
+    }
+    if pmc {
+        hook_pmc::part_done();
     }
 }
 
@@ -140,6 +146,9 @@ impl Drop for RecGuard {
                 let inner = l.nested.get().saturating_sub(self.nested0);
                 burst_add_local(l, self.family, self.begin, end, end.saturating_sub(self.begin).saturating_sub(inner));
             });
+        }
+        if self.pmc {
+            hook_pmc::hook_end();
         }
     }
 }

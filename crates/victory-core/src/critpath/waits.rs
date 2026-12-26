@@ -43,6 +43,7 @@ pub(super) fn signal_on(handle: u64, site: u64) {
 /// The begin time of a wait that is about to block (0 when off).
 #[inline]
 pub fn wait_begin() -> u64 {
+    crate::hook_pmc::title_waits();
     if !on() {
         return 0;
     }
@@ -113,6 +114,7 @@ pub fn wait_end(begin: u64, handle: u64, site: u64, signal: Stamp, result: u32, 
 
 /// A `Sleep` ended.
 pub fn sleep_end(begin: u64, milliseconds: u32) {
+    crate::hook_pmc::title_waits();
     if begin == 0 {
         return;
     }

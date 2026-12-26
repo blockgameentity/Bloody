@@ -52,6 +52,7 @@ impl Run {
 /// address and target in. Returns whether the call parked on a futex.
 #[inline]
 pub fn spin_call(t: u64, caller: u64, addr: u64, target: u64) -> bool {
+    crate::hook_pmc::title_waits();
     let record = on();
     let parking = park::enabled();
     if !record && !parking {
