@@ -36,6 +36,7 @@ pub mod thunks;
 pub mod trace;
 mod trace_args;
 mod trace_crit;
+pub mod turn_limit;
 pub mod ultrawide;
 
 pub use crash_log::{log_crash, log_crashes_to, note_title_output};

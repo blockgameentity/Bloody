@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use super::{native_1440p, pc_graphics as pc};
-use victory_loader::{boot_patches, frame_rate, table_fill, ultrawide};
+use victory_loader::{boot_patches, frame_rate, table_fill, turn_limit, ultrawide};
 
 type Named = (String, Range<usize>);
 
@@ -16,6 +16,7 @@ fn ranges() -> Vec<Named> {
     for site in &boot_patches::SITES {
         add("boot patch", site.at, site.len);
     }
+    add("turn limit", turn_limit::SITE.at, turn_limit::SITE.len);
     for site in &frame_rate::SITES {
         add("frame rate", site.at, site.len);
     }

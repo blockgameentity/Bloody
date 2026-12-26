@@ -21,6 +21,19 @@ pub fn apply_boot_patches(base: usize, size: usize) {
     }
 }
 
+/// `VICTORY_TURN_LIMIT=0` (off by default): a fast camera turn is no longer taken for a camera cut
+/// (`victory_loader::turn_limit`).
+#[cfg(any(windows, target_os = "linux"))]
+pub fn apply_turn_limit(base: usize, size: usize) {
+    use victory_loader::turn_limit::{SITE, lift, lifted};
+    if !lifted(std::env::var("VICTORY_TURN_LIMIT").ok().as_deref()) {
+        return;
+    }
+    // SAFETY: the image stays mapped and nothing of it has run yet.
+    let done = unsafe { lift(base, size) };
+    println!("turn limit     +{:#x}: {done:?} (VICTORY_TURN_LIMIT=0)", SITE.at);
+}
+
 /// `VICTORY_TABLE_FILL_HOOK=0` disables it (on by default): the title's
 /// descriptor-table fills tell `victory_gpu` each table's slot count and
 /// fill generation, so a table is stamped over its own slots with zero WC

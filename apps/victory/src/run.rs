@@ -180,6 +180,7 @@ pub fn run(
     let size = image.info().size_of_image as usize;
     if execute {
         boot_patch_run::apply_boot_patches(image.base(), size);
+        boot_patch_run::apply_turn_limit(image.base(), size);
         boot_patch_run::apply_table_fill_hook(image.base(), size);
         apply_frame_rate(image.base(), size);
         boot_patch_run::apply_ultrawide(image.base(), size, matches!(console, Console::SeriesX))?;

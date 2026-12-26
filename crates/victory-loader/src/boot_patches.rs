@@ -140,6 +140,29 @@ pub fn wanted(spec: Option<&str>, name: &str) -> bool {
     }
 }
 
+/// Writes `site`'s code over the title's, if the bytes there are the ones expected. Every byte of
+/// the site is written: what the code leaves is int3, so nothing of the title's is left to fall into.
+///
+/// # Safety
+/// The image of `size` bytes stays mapped at `base` and no thread runs its code yet.
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) unsafe fn patch(base: usize, size: usize, site: &Site) -> Patched {
+    let code = (site.code)(base + site.at);
+    let mut all = code.clone();
+    all.resize(site.len.max(code.len()), 0xcc);
+    // SAFETY: the caller's image, mapped for `size` bytes.
+    match unsafe { crate::code::matches(base, size, site.at, site.len, site.hash) } {
+        Err(crate::code::Mismatch::Outside) => Patched::Failed("outside the image"),
+        Err(crate::code::Mismatch::Differs(found)) => Patched::Differs(found),
+        Ok(()) if code.len() > site.len => Patched::Failed("the code is longer than the site"),
+        // SAFETY: inside the image (checked above); nothing runs it yet.
+        Ok(()) => match unsafe { crate::code::write(base + site.at, &all) } {
+            Ok(()) => Patched::Done,
+            Err(why) => Patched::Failed(why),
+        },
+    }
+}
+
 /// Applies each of `sites` the environment asks for to the image of `size`
 /// bytes at `base`. What became of each, said in the log too.
 ///
@@ -155,25 +178,11 @@ pub unsafe fn apply(base: usize, size: usize, sites: &[Site]) -> Vec<Patched> {
     sites
         .iter()
         .map(|site| {
-            let done = if !wanted(spec.as_deref(), site.name) {
-                Patched::Off
+            let done = if wanted(spec.as_deref(), site.name) {
+                // SAFETY: the caller's image, which nothing runs yet.
+                unsafe { patch(base, size, site) }
             } else {
-                let code = (site.code)(base + site.at);
-                // Every byte of the site is written: what the code leaves is
-                // int3, so nothing of the title's loop is left to fall into.
-                let mut all = code.clone();
-                all.resize(site.len.max(code.len()), 0xcc);
-                // SAFETY: the caller's image, mapped for `size` bytes.
-                match unsafe { crate::code::matches(base, size, site.at, site.len, site.hash) } {
-                    Err(crate::code::Mismatch::Outside) => Patched::Failed("outside the image"),
-                    Err(crate::code::Mismatch::Differs(found)) => Patched::Differs(found),
-                    Ok(()) if code.len() > site.len => Patched::Failed("the code is longer than the site"),
-                    // SAFETY: inside the image (checked above); nothing runs it yet.
-                    Ok(()) => match unsafe { crate::code::write(base + site.at, &all) } {
-                        Ok(()) => Patched::Done,
-                        Err(why) => Patched::Failed(why),
-                    },
-                }
+                Patched::Off
             };
             let at = format_args!("{:#x}", site.at);
             match &done {
