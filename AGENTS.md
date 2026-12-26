@@ -529,6 +529,10 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   `bench_kind0_frames` now prints CPU time and a primed-shared-level line (4 threads: 20.3 -> 16.2 ms/frame/thread, 60k
   whole stamps -> 0). The live per-record cost (~1 us per table slot, vs 75 ns in the bench) is not explained by the code:
   profile it with `--profile-threads guest-23,guest-24,heap-scan-0,heap-scan-1`.
+- **`VICTORY_HOST_SLIM=1` (2026-12-26, off, runtime, no warm, CPU-proved only, never loaded): four cuts of our own host memory, no answer changes.** Each has its own variable that wins (`=0`/`=1`):
+  `VICTORY_VIEW_NUMBERS` (views table keeps each shape once; read `views.{shapes,index_bytes}`: the map is ~970 MiB at the 4,194,304 shapes a half hour of play reaches, the slim index ~72),
+  `VICTORY_SHADER_BORROW` (stream pipelines' containers read from the kept file; `shader_bytes.{owned_bytes,borrowed_bytes}`, counted with it off too), `VICTORY_CRIT_RING_LAZY` (`critpath.ring_bytes`, ~53 MiB
+  of the standard load) and `VICTORY_TABLE_STORE_SMALL` (24 MiB for the 96 MiB array while `VICTORY_TABLE_RECENT` is on; `table_store.used`, `table_store.evicted` must stay near 0).
 - **Filled root tables have a small array of their own (2026-12-26, `VICTORY_TABLE_RECENT`, default on, runtime, no warm, CPU-proved only; `=0` = the 96 MiB array).** w335: 16M look-ups of
   tables the title had just filled read four cold lines each to find nothing. Read `list_record.other.root_argument.stamp`, `table_store.recent_evicted` and `table_shared.{hit,fill_hit}` (hits must not
   fall: a lost entry is a stamp made again). `_LOG2` = 15 (32,768 entries). `VICTORY_TABLE_SLOT_SKIP=1` and `VICTORY_TABLE_REFILL_SAME=1` turn it off.
