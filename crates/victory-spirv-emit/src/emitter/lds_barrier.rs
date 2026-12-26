@@ -36,6 +36,7 @@
 //!      once `unblocked_cnt == 0`.
 
 mod graph;
+mod read_first;
 pub(super) mod tile_loop;
 
 pub(crate) use graph::blocks_in_cycles;
@@ -125,6 +126,8 @@ pub(crate) struct SplitWaveLdsPlan {
     pub(crate) phase: LdsPhase,
     /// Whether a lane guard was closed since the last LDS write/atomic.
     pub(crate) guard_closed_since_write: bool,
+    /// Reads a write must not overtake (`VICTORY_LDS_READ_FIRST`).
+    read_first: read_first::ReadFirst,
 }
 
 impl SplitWaveLdsPlan {
@@ -311,13 +314,14 @@ impl SplitWaveLdsPlan {
             })
             .collect();
         let needs_machine_sync = needs_machine_block_sync.iter().any(|&v| v);
+        let read_first = read_first::ReadFirst::analyze(ir, &successors, &uniform_blocks);
         // At its start, between two accesses, at its end, or at an end of a tile's read phase.
         let emits: Vec<bool> = (0..n)
             .map(|b| {
                 let mut accesses = ir.blocks[b].insts.iter().filter_map(lds_access);
                 let written = accesses.any(|a| a != LdsAccess::Read);
                 let inside = written && (accesses.next().is_some() || has_lds_access_after[b]);
-                (uniform_blocks[b] && (needs_entry_barrier[b] || inside))
+                (uniform_blocks[b] && (needs_entry_barrier[b] || inside || read_first.emits(ir, b)))
                     || tile_boundaries.is_some_and(|ends| ends.contains(&b))
             })
             .collect();
@@ -333,6 +337,7 @@ impl SplitWaveLdsPlan {
             emits,
             phase: LdsPhase::Clean,
             guard_closed_since_write: false,
+            read_first,
         }
     }
 }
@@ -340,6 +345,7 @@ impl SplitWaveLdsPlan {
 impl<'a> Emitter<'a> {
     /// Emits `OpControlBarrier(Workgroup, Workgroup, AcquireRelease | WorkgroupMemory)`.
     pub(crate) fn emit_workgroup_lds_barrier(&mut self, b: &mut Builder) {
+        self.lds_plan.read_first.pending = false;
         self.flush_and_clear_ssa(b);
         let scope = b.constant_u32(WORKGROUP);
         let semantics = b.constant_u32(ACQUIRE_RELEASE_WORKGROUP);
@@ -353,6 +359,7 @@ impl<'a> Emitter<'a> {
         if !self.lds_plan.active {
             return;
         }
+        self.lds_plan.read_first.enter(block);
         if let Some(machine) = self.machine {
             if self.lds_plan.needs_machine_block_sync[block]
                 && let (Some(waiting), Some(last_blk)) =
@@ -424,6 +431,9 @@ impl<'a> Emitter<'a> {
         let Some(acc) = lds_access(inst) else {
             return false;
         };
+        if self.lds_plan.read_first.pending && acc != LdsAccess::Read {
+            return true;
+        }
         match (self.lds_plan.phase, acc) {
             (LdsPhase::Clean, _) => false,
             (LdsPhase::DirtyWrite, LdsAccess::Read | LdsAccess::Atomic) => true,
@@ -441,6 +451,7 @@ impl<'a> Emitter<'a> {
         if inst.name() == "s_barrier" {
             self.lds_plan.phase = LdsPhase::Clean;
             self.lds_plan.guard_closed_since_write = false;
+            self.lds_plan.read_first.pending = false;
             return;
         }
         match lds_access(inst) {
@@ -452,7 +463,8 @@ impl<'a> Emitter<'a> {
                 self.lds_plan.phase = LdsPhase::DirtyAtomic;
                 self.lds_plan.guard_closed_since_write = false;
             }
-            Some(LdsAccess::Read) | None => {}
+            Some(LdsAccess::Read) => self.lds_plan.read_first.read(),
+            None => {}
         }
     }
 
@@ -464,10 +476,10 @@ impl<'a> Emitter<'a> {
             self.emit_workgroup_lds_barrier(b);
             return;
         }
+        let written = self.lds_plan.phase != LdsPhase::Clean && self.lds_plan.has_lds_access_after[block];
         if !self.lds_plan.active
             || !self.lds_plan.uniform_blocks[block]
-            || self.lds_plan.phase == LdsPhase::Clean
-            || !self.lds_plan.has_lds_access_after[block]
+            || !(written || self.lds_plan.read_first.due_at_exit(block))
             || (self.machine.is_some() && block > 0)
         {
             return;

@@ -447,6 +447,8 @@ mod tests_lds_holes;
 #[cfg(test)]
 mod tests_lds_reload;
 #[cfg(test)]
+mod tests_lds_read_first;
+#[cfg(test)]
 mod tests_lds_no_skip;
 #[cfg(test)]
 mod tests_compute;

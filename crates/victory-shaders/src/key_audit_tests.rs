@@ -87,6 +87,7 @@ fn todays_ab_switches_are_classified() {
         "VICTORY_BARRIER_UNIFORM_VALU",
         "VICTORY_BARRIER_NO_SKIP",
         "VICTORY_LDS_NO_SKIP",
+        "VICTORY_LDS_READ_FIRST",
         "VICTORY_BARRIER_CLOSED",
         "VICTORY_GVN_LATE",
         "VICTORY_ROTATED_LOOPS",
