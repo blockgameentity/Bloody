@@ -27,7 +27,8 @@ pub(in crate::list) const MOST: usize = 16;
 pub(in crate::list) const CAP: u64 = 512;
 /// Jobs a ring remembers, the finished ones for `order::join`.
 const LOG: u64 = 2048;
-const WAKE: u64 = 16;
+/// Bench, 4 / 8 / 16: joins 0.9 / 1.6 / 2.4 ms a frame, a set 0.55 / 0.35 / 0.2 us, process CPU least at 16.
+const WAKE: u64 = 8;
 /// Longer is waste: at the live rate a thread sets a table every ~35 us, so 30 us kept five helpers spinning all frame.
 const SPIN: Duration = Duration::from_micros(2);
 /// A waiting thread spins this long on a table somebody else is at, then gives its CPU away between looks.
