@@ -6,7 +6,7 @@
 //! 1/256 of a texel and takes the floor (`point_snap.rs`); the module has already moved it to that
 //! texel. Only for programs whose samplers are such, and with one size for all sampled images.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use victory_shader::gfx10::{Fields, Operand};
 
@@ -25,6 +25,32 @@ pub(super) struct Pictures {
 
 thread_local! {
     pub(super) static PICTURES: RefCell<Option<Pictures>> = const { RefCell::new(None) };
+    /// In place of [`PICTURES`], for a program that only loads: channel `.2` of texel `(.0, .1)`, of
+    /// every image alike (the binding is not in it).
+    pub(super) static COLOURS: Cell<Option<fn(u32, u32, u32) -> f32>> = const { Cell::new(None) };
+}
+
+/// The reference's `image_load` of a 2D image under [`COLOURS`].
+fn native_colours(n: &mut Native, name: &str, f: &Fields, colour: fn(u32, u32, u32) -> f32) -> Result<bool, String> {
+    let Fields::Image { data: Operand::Vector { reg, .. }, addr, dmask, dim, a16, d16: false, tfe: false, .. } = f else {
+        return Err(format!("ref: colours: {name} operands"));
+    };
+    if *dim & 7 != 1 || name != "image_load" {
+        return Err(format!("ref: colours: {name} of dim {dim}"));
+    }
+    if n.wave.exec >> n.lane & 1 == 0 {
+        return Ok(true);
+    }
+    let word = |k: usize| match addr.as_slice() {
+        [Operand::Vector { reg, .. }] => n.read(&Operand::Vector { reg: reg + k as u8, dwords: 1 }),
+        many => n.read(&many[k]),
+    };
+    let first = word(0)?;
+    let [x, y] = if *a16 { [first & 0xffff, first >> 16] } else { [first, word(1)?] };
+    for (k, channel) in (0..4).filter(|c| dmask >> c & 1 != 0).enumerate() {
+        n.write32(&Operand::Vector { reg: reg + k as u8, dwords: 1 }, colour(x, y, channel).to_bits())?;
+    }
+    Ok(true)
 }
 
 /// The texel a point sample at `u` (0..1) reads of `size`, on the console.
@@ -35,6 +61,9 @@ pub(super) fn point_texel(u: f32, size: u32) -> u32 {
 
 /// The reference's `image_sample_lz` / `image_load` of a 2D image; `false` without pictures.
 pub(super) fn native(n: &mut Native, name: &str, f: &Fields) -> Result<bool, String> {
+    if let Some(colour) = COLOURS.get() {
+        return native_colours(n, name, f, colour);
+    }
     if PICTURES.with(|p| p.borrow().is_none()) {
         return Ok(false);
     }
@@ -70,6 +99,9 @@ pub(super) fn native(n: &mut Native, name: &str, f: &Fields) -> Result<bool, Str
 
 /// The module's sample (`op` 87..=94) or fetch (95) at the coordinate words `coord`.
 pub(super) fn translated(op: u32, channel: u32, coord: &[u32]) -> Option<f32> {
+    if let (Some(colour), 95, &[x, y, ..]) = (COLOURS.get(), op, coord) {
+        return Some(colour(x, y, channel));
+    }
     PICTURES.with(|p| {
         let p = p.borrow();
         let p = p.as_ref()?;
