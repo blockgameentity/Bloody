@@ -20,9 +20,9 @@
 //! started-but-not-finished / never-started; `victory-gpu`'s `record::crumbs` keeps the
 //! command index -> (pipeline, kind, size) table and prints it when a timeline wait runs long.
 //!
-//! `VICTORY_BREADCRUMBS`: default on (`all`: draws, dispatches, pass open/close, clears,
-//! copies, acceleration-structure builds); `coarse` leaves draws out (dispatches, passes,
-//! copies); `0`/`off` none. Nothing here touches a pipeline, a shader or a translation key.
+//! `VICTORY_BREADCRUMBS`: off by default since 2026-12-26 (w358, paired in one load: without them a frame is
+//! 6.5 % shorter, 95 % interval 2.8 to 10.0). `1`/`all`: draws, dispatches, pass open/close, clears, copies,
+//! acceleration-structure builds; `coarse` leaves draws out. Turn them on to name a stuck command. Nothing here touches a pipeline, a shader or a translation key.
 //! `CopyMemory` runs are recorded later than their place in the stream (gathered between
 //! draws) and are not tracked.
 
@@ -66,10 +66,10 @@ pub fn mode() -> Mode {
     *MODE.get_or_init(|| parse(std::env::var("VICTORY_BREADCRUMBS").ok().as_deref()))
 }
 
-/// The switch's value as a [`Mode`] (unset or anything unknown = [`Mode::All`]).
+/// The switch's value as a [`Mode`] (unset = off; anything unknown = [`Mode::All`]).
 pub fn parse(value: Option<&str>) -> Mode {
     match value.map(str::trim) {
-        Some("0" | "off" | "none") => Mode::Off,
+        None | Some("" | "0" | "off" | "none") => Mode::Off,
         Some("coarse" | "dispatch" | "dispatches") => Mode::Coarse,
         _ => Mode::All,
     }
@@ -197,8 +197,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_switch_defaults_on() {
-        assert_eq!(parse(None), Mode::All);
+    fn the_switch_defaults_off() {
+        assert_eq!(parse(None), Mode::Off);
         assert_eq!(parse(Some("1")), Mode::All);
         assert_eq!(parse(Some("0")), Mode::Off);
         assert_eq!(parse(Some("off")), Mode::Off);

@@ -718,6 +718,8 @@ Rules:
   trouble (every `nvidia-smi` call has a 10 s deadline; one that does not
   answer is card-level), and a child still alive 5 s after SIGKILL (stuck
   tearing down a hung channel) is card-level.
+- **A stuck submission is named by pipeline only unless the run had `VICTORY_BREADCRUMBS=1`** (off by default since 2026-12-26: two markers a
+  command cost 6.5 % of a frame, w358, paired). Turn them on for a load that is meant to find a hang; an `--ab-switches` side needs them on in the base.
 - **Card-level signs get reported to the user at once**: `vkCreateDevice`
   failing, Xid 8/62/79/119/120/154/175, `GPU is probably locked`, `can't alloc
   VA space`, `FAULT_UNBOUND_INST_BLOCK`, `TLB invalidation failed`, `GSP

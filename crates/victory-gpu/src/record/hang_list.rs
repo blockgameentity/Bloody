@@ -104,6 +104,9 @@ impl Stuck {
         if self.crumbs.as_ref().is_none_or(|c| c.lane != "compute") {
             out.extend(super::crumbs::compute_lane(label));
         }
+        if out.is_empty() && !victory_vulkan::breadcrumbs::enabled() {
+            out.push("no breadcrumbs in this run: VICTORY_BREADCRUMBS=1 names the command".to_owned());
+        }
         out
     }
 
@@ -199,7 +202,7 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         let rows: Vec<&str> = text.lines().collect();
         assert_eq!(rows[0], "stuck submission value=77 lists=1 pipelines=120 unbound_work=0");
-        assert_eq!(rows.len(), 121, "header and every pipeline");
+        assert_eq!(rows.len(), 122, "header, the breadcrumb hint and every pipeline");
         assert_eq!(rows[1], "#0 compute:0000000000000078(CS_120) draws=0 dispatches=120 max_work=1");
         for raw in 1..=120u64 {
             assert!(text.contains(&format!("(CS_{raw}) ")), "pipeline {raw} missing");

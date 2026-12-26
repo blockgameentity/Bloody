@@ -26,9 +26,16 @@ fn stream() -> Stream {
     s
 }
 
+/// Turns the markers on. Nextest runs each test in a process of its own, where nothing has read the switch yet.
+fn on() {
+    // SAFETY: as above; no other thread of the test reads the environment.
+    unsafe { std::env::set_var("VICTORY_BREADCRUMBS", "1") };
+}
+
 #[test]
 fn the_table_holds_each_tracked_command_with_its_bind_points_pipeline() {
     let _serial = crate::test_serial::lock();
+    on();
     let l = list(&stream(), 7);
     assert_eq!(l.slot, 7);
     let rows: Vec<(u32, &str, u64)> = l.crumbs.iter().map(|c| (c.index, c.kind, c.pipeline)).collect();
@@ -43,6 +50,7 @@ fn the_table_holds_each_tracked_command_with_its_bind_points_pipeline() {
 #[test]
 fn the_markers_name_the_command_in_flight_and_what_never_started() {
     let _serial = crate::test_serial::lock();
+    on();
     const V: u64 = 9263;
     let lists = vec![list(&stream(), 0), list(&stream(), 1), list(&stream(), 2)];
     // List 0 done; list 1 finished cmd 3, started 4 and 6 (top 7), not 7; list 2 never reached.
@@ -69,6 +77,7 @@ fn the_markers_name_the_command_in_flight_and_what_never_started() {
 #[test]
 fn a_slot_without_words_or_armed_for_another_value_is_unarmed() {
     let _serial = crate::test_serial::lock();
+    on();
     let lists = vec![list(&stream(), 0), list(&stream(), 5000)];
     let read = |slot: usize| -> Option<Slot> { (slot == 0).then_some([1, 1, 2, 2]) };
     let d = decode_all(2, "compute", &lists, &read, &label, &Peek::none());
@@ -111,6 +120,7 @@ fn indirect_stream() -> Stream {
 #[test]
 fn each_crumb_keeps_the_root_block_of_its_bind_point() {
     let _serial = crate::test_serial::lock();
+    on();
     let l = list(&indirect_stream(), 0);
     let rows: Vec<(u32, &str, Option<u64>)> = l.crumbs.iter().map(|c| (c.index, c.kind, c.block)).collect();
     assert_eq!(
@@ -124,6 +134,7 @@ fn each_crumb_keeps_the_root_block_of_its_bind_point() {
 #[test]
 fn in_flight_indirect_commands_show_their_argument_words_and_root_block() {
     let _serial = crate::test_serial::lock();
+    on();
     use super::super::crumbs_peek::ROOT_WORDS;
     const V: u64 = 9569;
     let lists = vec![list(&indirect_stream(), 0)];
@@ -159,6 +170,7 @@ fn argument_words_are_read_from_title_memory_without_faulting() {
     use super::super::crumbs_peek::read_args;
     use crate::resource::ImportRange;
     let _serial = crate::test_serial::lock();
+    on();
     let words: Box<[u32; 5]> = Box::new([7, 8, 9, 10, 11]);
     let base = words.as_ptr() as u64;
     let ranges = [
@@ -177,6 +189,7 @@ fn argument_words_are_read_from_title_memory_without_faulting() {
 #[test]
 fn a_finished_submission_reads_back_as_all_finished() {
     let _serial = crate::test_serial::lock();
+    on();
     let mut recorder = match super::super::Recorder::open(c"victory breadcrumbs test", &[], 2) {
         Ok(Some(r)) => r,
         Ok(None) => return,
@@ -201,11 +214,12 @@ fn a_finished_submission_reads_back_as_all_finished() {
 }
 
 /// The marker cost on this device: 20k tracked commands that do nothing, recorded and run;
-/// compare with `VICTORY_BREADCRUMBS=0`. `--run-ignored only --no-capture`; skips without a driver.
+/// `VICTORY_BREADCRUMBS=1` against none. `--run-ignored only --no-capture`; skips without a driver.
 #[test]
 #[ignore = "a measurement, run by hand"]
 fn marker_cost() {
     let _serial = crate::test_serial::lock();
+    on();
     let Ok(Some(mut recorder)) = super::super::Recorder::open(c"victory breadcrumbs cost", &[], 2) else { return };
     let mut s = Stream::new();
     for _ in 0..20_000 {
