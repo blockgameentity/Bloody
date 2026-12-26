@@ -190,6 +190,25 @@ fn init_enabled(on_cell: &std::sync::atomic::AtomicU8) -> bool {
     on
 }
 
+/// One tree walk instead of two in [`lookup_host_span`] (off; `VICTORY_BLOOD_RANGE_FUSED=1` = on).
+#[inline]
+fn fused() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY_BLOOD_RANGE_FUSED").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// `(device address, start, end)` of the import holding `address`.
+#[inline]
+fn dev_and_span(eytz: &EytzRanges, address: u64, fused: bool) -> Option<(u64, u64, u64)> {
+    if fused {
+        return eytz.lookup_span_one(address);
+    }
+    let dev = eytz.lookup_one(address)?;
+    let (lo, hi) = eytz.span_one(address)?;
+    Some((dev, lo, hi))
+}
+
 #[cfg(test)]
 pub(crate) fn set_test_enabled(on: Option<bool>) {
     let v = match on {
@@ -388,20 +407,23 @@ pub(super) struct HostImportSpan {
 /// full non-mirror import span and validated generations so callers can populate `ROOT_LAST`.
 #[inline]
 pub(super) fn lookup_host_span(address: u64) -> Option<HostImportSpan> {
+    lookup_host_span_with(address, fused())
+}
+
+#[inline]
+fn lookup_host_span_with(address: u64, fused: bool) -> Option<HostImportSpan> {
     if !enabled() {
         return None;
     }
     let (mg, ig) = current_gens();
     let guard = SNAP.load();
     let (snap_mg, snap_ig, dev, lo, hi) = if guard.mirrors_gen == mg && guard.imports_gen == ig {
-        let dev = guard.eytz.lookup_one(address)?;
-        let (lo, hi) = guard.eytz.span_one(address)?;
+        let (dev, lo, hi) = dev_and_span(&guard.eytz, address, fused)?;
         (guard.mirrors_gen, guard.imports_gen, dev, lo, hi)
     } else {
         drop(guard);
         let snap = rebuild_snapshot();
-        let dev = snap.eytz.lookup_one(address)?;
-        let (lo, hi) = snap.eytz.span_one(address)?;
+        let (dev, lo, hi) = dev_and_span(&snap.eytz, address, fused)?;
         (snap.mirrors_gen, snap.imports_gen, dev, lo, hi)
     };
     let (mg2, ig2) = current_gens();
@@ -469,6 +491,40 @@ mod tests {
         assert!(snap2.eytz.lookup_batch(&addrs, &mut out));
         for &v in &out {
             assert_eq!(v, RANGE_MISS);
+        }
+    }
+
+    #[test]
+    fn fused_host_span_matches_two_searches() {
+        let _serial = crate::test_serial::lock();
+        let base = 0x6c00_0000_0000u64;
+        let dev = 0xf200_0000_0000u64;
+        let answer = |a, fused| {
+            lookup_host_span_with(a, fused)
+                .map(|s| (s.start, s.end, s.device, s.mirrors_gen, s.imports_gen))
+        };
+        for k in 0..9u64 {
+            super::super::hold_import(base + k * 0x20_0000, 0x10_0000, 60 + k, dev + k * 0x10_0000);
+        }
+        let mut hits = 0;
+        for k in 0..9u64 {
+            let lo = base + k * 0x20_0000;
+            for a in [lo - 1, lo, lo + 0x1234, lo + 0xf_ffff, lo + 0x10_0000] {
+                let got = answer(a, true);
+                assert_eq!(got, answer(a, false), "{a:#x}");
+                if let Some((start, end, device, ..)) = got {
+                    assert_eq!((start, end, device), (lo, lo + 0x10_0000, dev + k * 0x10_0000));
+                    hits += 1;
+                }
+            }
+        }
+        assert_eq!(hits, 27);
+        // The fused walk meets the retired table first, so it takes the rebuild path.
+        super::super::retire_imports(base, base + 9 * 0x20_0000);
+        for k in 0..9u64 {
+            let a = base + k * 0x20_0000 + 0x1234;
+            assert_eq!(answer(a, true), None);
+            assert_eq!(answer(a, false), None);
         }
     }
 

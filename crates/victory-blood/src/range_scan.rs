@@ -110,6 +110,19 @@ unsafe extern "C" {
         out_span_len: usize,
     ) -> u32;
 
+    fn victory_blood_range_eytz_lookup_span_one(
+        e_bases: *const u64,
+        e_bases_len: usize,
+        e_ends: *const u64,
+        e_ends_len: usize,
+        e_devs: *const u64,
+        e_devs_len: usize,
+        n: u64,
+        addr: u64,
+        out: *mut u64,
+        out_len: usize,
+    ) -> u32;
+
     fn victory_blood_range_scan_small_batch(
         bases: *const u64,
         bases_len: usize,
@@ -485,6 +498,52 @@ impl EytzRanges {
         };
         (hit == 1).then_some((out[0], out[1]))
     }
+
+    /// `lookup_one` and `span_one` in one tree walk: `Some((dev, lo, hi))` iff both answer.
+    #[inline]
+    pub fn lookup_span_one(&self, addr: u64) -> Option<(u64, u64, u64)> {
+        if self.n == 0 || self.e_devs.len() < self.n + 1 {
+            return None;
+        }
+        let mut out = [0u64; 3];
+        // SAFETY: all slices are valid and live for the duration of the call.
+        let hit = unsafe {
+            victory_blood_range_eytz_lookup_span_one(
+                self.e_bases.as_ptr(),
+                self.e_bases.len(),
+                self.e_ends.as_ptr(),
+                self.e_ends.len(),
+                self.e_devs.as_ptr(),
+                self.e_devs.len(),
+                self.n as u64,
+                addr,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        (hit == 1).then_some((out[0], out[1], out[2]))
+    }
+}
+
+/// Rust twin of [`EytzRanges::lookup_span_one`] (same layout, one walk): the benchmark's baseline.
+#[inline]
+pub fn rust_eytz_lookup_span(e: &EytzRanges, addr: u64) -> Option<(u64, u64, u64)> {
+    let n = e.n;
+    if n == 0 || e.e_devs.len() < n + 1 {
+        return None;
+    }
+    let mut k = 1usize;
+    while k <= n {
+        k = (k << 1) | usize::from(e.e_bases[k] <= addr);
+    }
+    let j = k >> (k.trailing_zeros() + 1);
+    let hi = e.e_ends[j];
+    if j == 0 || addr >= hi {
+        return None;
+    }
+    let lo = e.e_bases[j];
+    let dev = e.e_devs[j].wrapping_add(addr - lo);
+    (dev != RANGE_MISS).then_some((dev, lo, hi))
 }
 
 /// Scalar `eytz_pred` for single-address fallback when batching isn't available.
@@ -550,6 +609,163 @@ mod tests {
         let i = sorted.partition_point(|&(b, _)| b <= addr);
         let &(lo, hi) = i.checked_sub(1).and_then(|j| sorted.get(j))?;
         (addr < hi).then_some((lo, hi))
+    }
+
+    fn two_searches(e: &EytzRanges, a: u64) -> Option<(u64, u64, u64)> {
+        let dev = e.lookup_one(a)?;
+        let (lo, hi) = e.span_one(a)?;
+        Some((dev, lo, hi))
+    }
+
+    fn next(x: &mut u64) -> u64 {
+        *x ^= *x << 13;
+        *x ^= *x >> 7;
+        *x ^= *x << 17;
+        *x
+    }
+
+    /// `n` disjoint ranges of random length; about a quarter touch the one before.
+    fn random_ranges(n: usize, first: u64, seed: &mut u64) -> Vec<(u64, u64, u64)> {
+        let mut at = first;
+        (0..n)
+            .map(|_| {
+                let r = next(seed);
+                let lo = at + if r & 3 == 0 { 0 } else { (r >> 8) & 0xf_ffff };
+                at = lo + 1 + ((r >> 32) & 0xf_ffff);
+                (lo, at, next(seed) >> 16)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fused_lookup_span_matches_two_searches_and_rust() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut cases = vec![
+            Vec::new(),
+            vec![(0, 1, 0)],
+            vec![(0, u64::MAX, 7)],
+            // The device address runs into the miss value, then wraps.
+            vec![(0x1000, 0x2000, u64::MAX - 0x10), (0x2000, u64::MAX, 5)],
+        ];
+        for n in (1..=33).chain([127, 128, 513, 4096]) {
+            for first in [0, 0x10_0000] {
+                cases.push(random_ranges(n, first, &mut seed));
+            }
+        }
+        for ranges in cases {
+            let e = EytzRanges::from_tuples(ranges.clone());
+            let top = ranges.last().map_or(0x1000, |r| r.1).saturating_add(0x1000);
+            let mut addrs = vec![0, 1, 0x100f, 0x1010, 0x1011, u64::MAX - 1, u64::MAX];
+            for &(b, end, _) in &ranges {
+                addrs.extend([b.wrapping_sub(1), b, b + (end - b) / 2, end - 1, end]);
+            }
+            addrs.extend((0..512).map(|_| next(&mut seed) % top));
+            for a in addrs {
+                let i = ranges.partition_point(|r| r.0 <= a);
+                let want = i
+                    .checked_sub(1)
+                    .map(|i| ranges[i])
+                    .filter(|r| a < r.1)
+                    .map(|(lo, hi, dev)| (dev.wrapping_add(a - lo), lo, hi))
+                    .filter(|r| r.0 != RANGE_MISS);
+                let n = ranges.len();
+                assert_eq!(e.lookup_span_one(a), want, "fused n={n} a={a:#x}");
+                assert_eq!(two_searches(&e, a), want, "two searches n={n} a={a:#x}");
+                assert_eq!(rust_eytz_lookup_span(&e, a), want, "rust n={n} a={a:#x}");
+            }
+        }
+        // A layout without device addresses has nothing to answer.
+        let spans = EytzRanges::from_spans(vec![(1, 9)]);
+        assert_eq!(spans.lookup_span_one(4), None);
+        assert_eq!(rust_eytz_lookup_span(&spans, 4), None);
+    }
+
+    fn status_kib(key: &str) -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                let line = s.lines().find(|l| l.starts_with(key))?;
+                line.split_whitespace().nth(1)?.parse().ok()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Median ns a query of each arm; `dep` makes every address wait for the answer before it.
+    #[test]
+    #[ignore = "timing: run with --release"]
+    fn bench_fused_lookup_span() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ROUNDS: usize = 21;
+        const QUERIES: usize = 1 << 16;
+
+        fn run(
+            e: &EytzRanges,
+            queries: &[u64],
+            dep: bool,
+            f: impl Fn(&EytzRanges, u64) -> Option<(u64, u64, u64)>,
+        ) -> (f64, u64) {
+            let mask = black_box(if dep { 0u64 } else { 1 });
+            let mut acc = 0u64;
+            let t = Instant::now();
+            for &q in queries {
+                let a = if dep { q ^ (acc & mask) } else { q };
+                if let Some((dev, lo, hi)) = f(e, a) {
+                    acc = acc.rotate_left(5) ^ dev ^ lo ^ hi;
+                }
+            }
+            let ns = t.elapsed().as_nanos() as f64 / queries.len() as f64;
+            (ns, black_box(acc))
+        }
+
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        for n in [64usize, 1024, 16384] {
+            let ranges = random_ranges(n, 0x10_0000, &mut seed);
+            let top = ranges[n - 1].1;
+            let e = EytzRanges::from_tuples(ranges);
+            let queries: Vec<u64> = (0..QUERIES).map(|_| next(&mut seed) % top).collect();
+            let hits = queries.iter().filter(|&&a| e.lookup_span_one(a).is_some()).count();
+            for dep in [false, true] {
+                let rss = status_kib("VmRSS:");
+                let mut ns: [Vec<f64>; 3] = Default::default();
+                for round in 0..ROUNDS {
+                    let mut sums = [0u64; 3];
+                    for step in 0..3 {
+                        let arm = (round + step) % 3;
+                        let (t, sum) = match arm {
+                            0 => run(&e, &queries, dep, two_searches),
+                            1 => run(&e, &queries, dep, |e, a| e.lookup_span_one(a)),
+                            _ => run(&e, &queries, dep, rust_eytz_lookup_span),
+                        };
+                        ns[arm].push(t);
+                        sums[arm] = sum;
+                    }
+                    assert!(sums[0] == sums[1] && sums[1] == sums[2], "{sums:?}");
+                }
+                let [two, fused, rust] = ns.map(|mut v| {
+                    v.sort_by(f64::total_cmp);
+                    v[ROUNDS / 2]
+                });
+                eprintln!(
+                    "n={n} {} hits={:.0}%: blood two {two:.2} ns | blood fused {fused:.2} ns (x{:.2}) | \
+                     rust fused {rust:.2} ns (x{:.2})",
+                    if dep { "dependent" } else { "independent" },
+                    hits as f64 * 100.0 / QUERIES as f64,
+                    two / fused,
+                    two / rust,
+                );
+                eprintln!(
+                    "  memory: layout {} B shared by all arms (walked {} B), queries {} B, \
+                     out buffer 16 B two / 24 B fused / 0 B rust, RSS {rss} -> {} KiB, peak {} KiB",
+                    e.allocated_bytes(),
+                    e.search_bytes(),
+                    std::mem::size_of_val(&queries[..]),
+                    status_kib("VmRSS:"),
+                    status_kib("VmHWM:"),
+                );
+            }
+        }
     }
 
     #[test]
