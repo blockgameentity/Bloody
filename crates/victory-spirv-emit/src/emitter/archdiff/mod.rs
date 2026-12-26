@@ -106,6 +106,7 @@ mod quad_kill_census;
 mod tests_carry_mask;
 mod mask_write_census;
 mod lane_bits_census;
+mod word_mask_census;
 mod tsharp_census;
 mod tsharp_excluded;
 mod tests_tsharp_archdiff;
