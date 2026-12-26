@@ -145,6 +145,9 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       replaced in the same bind. Read `placed_volatile.{hashes,hash_bytes,rewritten,reused_old}`.
       The same switch makes the record and hash behind `target::stale` before the upload, for textures of any size (`target/made_fill.rs`): a
       reported write during an upload was lost. A reused image has no hash, so a mark on it always costs a remake (`dirty.unhashed`).
+    - `VICTORY_PLACED_VOLATILE_SUBMIT=1` (2026-12-26, **off**, CPU-proved only, no warm): small placed textures the CPU keeps rewriting (the occlusion
+      buffer) are compared with their memory again before each submission and written again in place. A bind compares once per `frame::current()`,
+      which counts the title's frame-origin waits, not recorded frames. Read `placed_volatile.submit.{checks,rewritten,refused}`.
   - **Emitter (keyed, so a change needs a warm):**
     - `VICTORY_LANE_EXACT_LOOPS=narrow`. The default; `=0` = old split plan, `=1` = every region.
     - `VICTORY_ROTATED_LOOPS` (default on 2026-12-19; `=0` = node splitting): a rotated loop entered at two blocks by one

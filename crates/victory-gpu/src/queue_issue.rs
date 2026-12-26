@@ -101,6 +101,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     // Stamp what retired imports left owed in the heap before the wait for a ring slot and before the submit and recorder
     // locks: it overlaps the GPU's work there, and the flush the recorder runs before the submit finds it done.
     crate::list::heap_roots::flush_urgent();
+    crate::pipeline::placed_volatile::submit::before_submit(shared.device());
     // Hold per-lane turn across slot_wait + submit so k+1 never overtakes k or
     // reads stale bank state, while keeping SUBMITTING free during slot_wait.
     let issue_start_us = enter_us.map(|_| crate::queue_timeline::unix_us());

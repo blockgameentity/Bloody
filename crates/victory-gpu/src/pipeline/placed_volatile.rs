@@ -33,7 +33,11 @@
 //! The same switch orders the hash and the record behind `target::stale` (`target/made_fill.rs`).
 //! The upload is hashed once either way, before it instead of after. `placed_volatile.*` counts.
 //!
+//! `VICTORY_PLACED_VOLATILE_SUBMIT=1` compares the ones rewritten often again before each submission ([`submit`]).
+//!
 //! A rewrite that puts the old bytes back before the next check cannot be seen by a hash.
+
+pub(crate) mod submit;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -59,6 +63,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("placed_volatile.hash_bytes".to_owned(), HASHED_BYTES.get()));
     out.push(("placed_volatile.rewritten".to_owned(), REMADE.load(Ordering::Relaxed)));
     out.push(("placed_volatile.reused_old".to_owned(), REUSED_OLD.load(Ordering::Relaxed)));
+    submit::fields(out);
 }
 
 /// Number of entries currently tracked in `SEEN` (lets `status`/`forget` skip
@@ -359,6 +364,7 @@ pub(super) fn compare(addr: u64, desc: &ResourceDesc, due: Due) -> bool {
     let ordered = ordered();
     let outcome = SEEN.write().publish(ordered, addr, due, now);
     if outcome == Outcome::Rewritten {
+        submit::rewritten(addr, desc, due.frame);
         let n = REMADE.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 4 || n.is_power_of_two() {
             tracing::info!(remade = n, addr = format_args!("{addr:#x}"), "a placed texture the CPU rewrote is made again from its memory");
