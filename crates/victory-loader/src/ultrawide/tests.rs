@@ -40,7 +40,20 @@ fn stock(site: Site) -> Vec<u8> {
         .chain(&UI_HEIGHT_LOADS)
         .chain(&PAGE_ARRAY)
         .chain(&ASPECT_CALL);
-    let changed = [SCREEN_RECT, UI_PIXEL_W, UI_PIXEL_H, FOV_BASE, CANVAS_FIT];
+    let changed = [
+        SCREEN_RECT,
+        UI_PIXEL_W,
+        UI_PIXEL_H,
+        FOV_BASE,
+        CANVAS_FIT,
+        MOVIE_DRAW,
+    ];
+    if site == MOVIE_COLOUR {
+        return vec![0x81, 0xcd, 0x56, 0x34, 0x12, 0]; // or ebp, 123456h
+    }
+    if site == BARS_TOP {
+        return vec![0xc4, 0xe2, 0x79, 0x18, 0x15, 0, 0, 0, 0]; // vbroadcastss xmm2, [..]
+    }
     if !loads.chain(&changed).any(|s| *s == site) {
         return vec![0x90; site.len];
     }
@@ -226,7 +239,7 @@ fn every_site_is_edited_once_and_none_overlap() {
     let mut ranges: Vec<(usize, usize)> =
         sites::all().iter().map(|s| (s.at, s.at + s.len)).collect();
     ranges.sort_unstable();
-    assert_eq!(ranges.len(), 120);
+    assert_eq!(ranges.len(), 124);
     assert!(ranges.windows(2).all(|w| w[0].1 <= w[1].0));
     assert!(sites::all().iter().all(|s| s.hash.len() == 32));
     let p = plan(WIDE);
@@ -247,7 +260,7 @@ fn our_code_leads_nowhere_else() {
     let code = decode(p.asm.code(), BLOCK);
     let starts: Vec<u64> = code.iter().map(Instruction::ip).collect();
     let mut outside: Vec<u64> = sites::all().iter().map(|s| (s.at + s.len) as u64).collect();
-    outside.extend([0x4fa_3249, 0x4fa_322c, 0x7b_cd50]);
+    outside.extend([0x4fa_3249, 0x4fa_322c, 0x7b_cd50, 0x5_1b60, 0x3a1_ae00]);
     for i in &code {
         assert!(!i.is_invalid(), "{:#x}", i.ip());
         let near = i.near_branch_target();
@@ -491,6 +504,8 @@ fn map_group() {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
+mod cinema;
+#[cfg(any(windows, target_os = "linux"))]
 mod in_memory {
     use super::super::install;
     use super::*;
@@ -518,7 +533,7 @@ mod in_memory {
         let base = image.as_ptr() as usize;
         // SAFETY: our own memory; none of it runs but the getter below.
         let done = unsafe { install(base, IMAGE, WIDE, &checked) }.expect("patched");
-        assert_eq!(done.sites, 120);
+        assert_eq!(done.sites, 124);
         assert!(done.block >= base + IMAGE);
         let p = build(WIDE, done.block - base, &stock);
         for edit in &p.edits {
@@ -552,7 +567,7 @@ mod in_memory {
         // SAFETY: our own memory, and nothing runs it.
         let why = unsafe { install(base, IMAGE, WIDE, &checked) }.expect_err("refused");
         assert!(
-            why.contains("1 of 120") && why.contains("+0x2324701"),
+            why.contains("1 of 124") && why.contains("+0x2324701"),
             "{why}"
         );
         // Not `checked`: its hashes are ours, and `stock` knows a site by its whole value.

@@ -23,7 +23,7 @@
 //!
 //! What is done, a file each: the output and scene size and the pools for it (`resolution`), the
 //! cameras' aspect ratio (`camera`), the UI's composite, canvases, loading art and pause submenus
-//! (`ui`), the HUD (`hud`) and the pause map (`map`). `sites` lists every place written to, by length
+//! (`ui`), the HUD (`hud`), the pause map (`map`), cinematic bars and movies (`cinema`). `sites` lists every place written to, by length
 //! and hash. Our code and data are one block near the image (`near`).
 //!
 //! It is all or nothing: every site is checked before anything is made, and a write that fails takes
@@ -31,6 +31,7 @@
 
 mod asm;
 mod camera;
+mod cinema;
 mod hud;
 mod map;
 #[cfg(any(windows, target_os = "linux"))]

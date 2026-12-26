@@ -46,7 +46,15 @@ pub mod data {
     pub const UI_TO_SCREEN: usize = CODE + 0x60;
     /// `f32`: 1 / the stage's scale.
     pub const STAGE_UNSCALE: usize = CODE + 0x70;
-    pub const END: usize = CODE + 0x80;
+    /// Three `f32`s: the picture ratio from which bars go at the top, the one side bars are measured
+    /// against, and the picture ratio below which that one is used.
+    pub const BARS: usize = CODE + 0x74;
+    /// Four `f32`s each: a movie's share of its target, and the target's centre.
+    pub const MOVIE_SCALE: usize = CODE + 0x80;
+    pub const MOVIE_CENTRE: usize = CODE + 0x90;
+    /// Two `f32`s: what asks for a black movie, and above which vertex opacity one was asked for.
+    pub const MOVIE_BLACK: usize = CODE + 0xa0;
+    pub const END: usize = CODE + 0xb0;
 }
 
 /// One replacement of the title's bytes, as long as its site.
@@ -167,6 +175,7 @@ pub fn build<'a>(output: Output, block: usize, stock: &'a dyn Fn(Site) -> Vec<u8
     super::ui::plan(&mut plan);
     super::hud::plan(&mut plan);
     super::map::plan(&mut plan);
+    super::cinema::plan(&mut plan);
     assert!(plan.asm.code().len() <= CODE, "our code is past its pages");
     plan
 }

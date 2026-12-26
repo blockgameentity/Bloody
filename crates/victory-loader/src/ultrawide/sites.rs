@@ -88,7 +88,7 @@ pub const ASPECT_CALL: [Site; 12] = [
     site(0xe45f87, 5, "a18c22c7c1c553ee77d38614e0244eb3"),
 ];
 /// The getter's other three callers, which keep 16:9 (`docs/ultrawide.md` says why): the cinematic
-/// bars, the aim offset of a framed shot, and the distance that fits a box into the view.
+/// bars (but see [`BARS_TOP`]), the aim offset of a framed shot, and the distance that fits a box into the view.
 pub const ASPECT_KEPT: [usize; 3] = [0x1914852, 0x1d5030d, 0x4a24418];
 /// The multiply by 16:9 in the field-of-view scaling.
 pub const FOV_BASE: Site = site(0x4163240, 8, "4a9f763fccb524a3e44eb8d64ce9709c");
@@ -138,6 +138,14 @@ pub const CAM_SIZE: [Site; 5] = [
     site(0x2a7d82e, 8, "fd3ef04675af7c3ab55371f1aedbe4c7"),
     site(0x22c76d2, 7, "a7f3b6eaa152ab52a6498ed0c20f4340"),
 ];
+/// `vbroadcastss` of 16:9, the ratio cinematic bars at the top and bottom are measured against.
+pub const BARS_TOP: Site = site(0x19148c9, 9, "e23b5c415882908186b14428e4e0f43c");
+/// `vinsertps` of the ratio (`xmm6`) side bars are measured against, beside the picture's (`xmm1`).
+pub const BARS_SIDE: Site = site(0x1914912, 6, "ab09c20a316e5ea362389bbc1275a55a");
+/// The call that draws a full-screen movie.
+pub const MOVIE_DRAW: Site = site(0x2349b09, 5, "b7f01aa1a6a6157049a3c42046c6f56c");
+/// `or` that makes a movie's vertices white.
+pub const MOVIE_COLOUR: Site = site(0x3a182f3, 6, "b1f74b9765fbdfcbf2ebadbf2c4f570e");
 /// Every instruction with a RIP-relative operand on the UI's width.
 pub const UI_WIDTH_LOADS: [Site; 33] = [
     site(0x323910e, 7, "c8ba05f697bd71517b353ca708175427"),
@@ -242,6 +250,10 @@ pub fn all() -> Vec<Site> {
         CURSOR_X,
         CURSOR_Y,
         CURSOR_DRAW,
+        BARS_TOP,
+        BARS_SIDE,
+        MOVIE_DRAW,
+        MOVIE_COLOUR,
     ];
     all.extend(PAGE_ARRAY);
     all.extend(ASPECT_CALL);
