@@ -959,6 +959,9 @@ impl Stream {
         // `VICTORY_REPEAT_PROBE`: what this dispatch costs again, and twice at once.
         let probing = crate::repeat_probe::enabled() && timing.is_some();
         let kinds = crate::mark_kinds::enabled() && timing.is_some();
+        // `VICTORY_GPU_MARKS=copies`; the probe marks its own dispatches.
+        let mut copy_marks =
+            (crate::mark_kinds::copies_enabled() && timing.is_some() && !probing).then(crate::mark_kinds::Copies::default);
         let mut probe_pipeline = vk::Pipeline::null();
         let mut draw_probe = crate::repeat_probe::draws::Probe::new(timing.is_some());
         let mut bound_buffers = crate::stream_opt::binds::BoundBuffers::new(crate::stream_opt::binds::enabled());
@@ -1040,6 +1043,9 @@ impl Stream {
             }
             if kinds && let (Some(t), Some(kind)) = (timing.as_deref_mut(), crate::mark_kinds::of(command)) {
                 t.mark(commands.raw(), kind);
+            }
+            if let (Some(t), Some(label)) = (timing.as_deref_mut(), copy_marks.as_mut().and_then(|m| m.step(command))) {
+                t.mark(commands.raw(), label);
             }
             if probing && let Command::BindPipeline { pipeline, .. } = command {
                 probe_pipeline = *pipeline;
