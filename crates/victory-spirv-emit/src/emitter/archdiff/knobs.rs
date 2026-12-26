@@ -265,3 +265,10 @@ pub(super) fn nearest_image() -> Option<u32> {
     static SIZE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| std::env::var("ARCHDIFF_NEAREST").ok().and_then(|v| v.parse().ok()))
 }
+
+/// `ARCHDIFF_GROUP=<x>,<y>,<z>`: the workgroup id of both sides, in place of the seed's small one.
+pub(super) fn group() -> Option<[u32; 3]> {
+    let v = std::env::var("ARCHDIFF_GROUP").ok()?;
+    let words: Vec<u32> = v.split(',').filter_map(|w| w.trim().parse().ok()).collect();
+    words.try_into().ok()
+}

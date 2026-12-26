@@ -69,12 +69,14 @@ impl Hooks for SimHooks {
         Some(texel()[channel as usize % 4])
     }
     fn texel_at(&mut self, op: u32, channel: u32, coord: &[u32]) -> Option<f32> {
+        if let Some(t) = super::pictures::translated(op, channel, coord) { return Some(t); }
         // A 3D fetch (`knobs.rs`): three coordinate words.
         match super::knobs::texel3d() {
             Some(t) if op == 95 && coord.len() == 3 => Some(t[channel as usize % 4]),            _ => self.texel(op, channel),
         }
     }
     fn image_query(&mut self, op: u32) -> Option<[u32; 3]> {
+        if let Some(q) = super::pictures::query(op) { return Some(q); }
         let [w, h, d, levels] = super::fake::TSHARP_SHAPE.with(std::cell::Cell::get)?;
         Some(if op == 106 { [levels; 3] } else { [w, h, d] })
     }
@@ -220,7 +222,7 @@ pub(super) fn setup(program: &NativeProgram, p: &ir::Program, io: &io::Io, seed:
             other => return Err(format!("input: root parameter {other:?}")),
         }
     }
-    let group = [(seed % 5) as u32, (seed / 5 % 3) as u32, (seed / 15 % 2) as u32];
+    let group = super::knobs::group().unwrap_or([(seed % 5) as u32, (seed / 5 % 3) as u32, (seed / 15 % 2) as u32]);
     let t = threads;
     let l = lane as u32;
     let local = [l % t[0].max(1), l / t[0].max(1) % t[1].max(1), l / (t[0].max(1) * t[1].max(1))];

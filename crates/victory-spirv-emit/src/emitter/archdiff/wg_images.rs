@@ -14,11 +14,13 @@ use super::native::Native;
 use super::run::{near, same};
 use super::wg::Tally;
 
-type Texels = BTreeMap<[u32; 3], Vec<[Option<u32>; 4]>>;
+pub(super) type Texels = BTreeMap<[u32; 3], Vec<[Option<u32>; 4]>>;
 
 thread_local! {
     static NATIVE: RefCell<Option<Texels>> = const { RefCell::new(None) };
     static TRANSLATED: RefCell<Texels> = const { RefCell::new(BTreeMap::new()) };
+    /// The translation's stores of the last [`compare`], for a test that knows what they must be.
+    pub(super) static LAST: RefCell<Texels> = const { RefCell::new(BTreeMap::new()) };
     static SKIPPED: RefCell<BTreeSet<&'static str>> = const { RefCell::new(BTreeSet::new()) };
 }
 
@@ -73,6 +75,7 @@ pub(super) fn translated(coord: [u32; 3], texel: [u32; 4]) {
 pub(super) fn compare(out: &mut Tally) {
     let Some(native) = NATIVE.with(|n| n.borrow_mut().take()) else { return };
     let translated = TRANSLATED.with(|t| std::mem::take(&mut *t.borrow_mut()));
+    LAST.with(|l| l.borrow_mut().clone_from(&translated));
     let near_ok = std::env::var_os("ARCHDIFF_NEAR").is_some();
     let count = |m: &Texels| m.values().map(Vec::len).sum::<usize>();
     // A picture of zeros agrees whatever the program did: say how much there was to disagree on.
