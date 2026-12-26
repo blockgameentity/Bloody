@@ -163,7 +163,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     let guard_submit = {
         let _span = crate::critspan::ISSUE_REVALIDATE.span();
         let guard = crate::remap::begin_guard_submit(is_compute);
-        // `VICTORY_TABLE_MIRROR`: a copy of a root table whose source moved since the publish is made again now.
+        // `VICTORY_TABLE_MIRROR`: a copy whose source moved since the publish is made again now (`=issue`: made now).
         crate::list::table_mirror::revalidate(&slices);
         guard
     };

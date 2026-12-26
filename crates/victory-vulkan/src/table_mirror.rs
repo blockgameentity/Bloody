@@ -1,5 +1,5 @@
-//! `VICTORY_TABLE_MIRROR=1` (off by default): the stamped root tables of a draw or dispatch, copied into
-//! device-local memory beside the root-parameter slice that names them.
+//! `VICTORY_TABLE_MIRROR=1` or `=issue` (off by default; [`Mode`]): the stamped root tables of a draw or dispatch,
+//! copied into device-local memory beside the root-parameter slice that names them.
 //!
 //! # Why
 //!
@@ -41,6 +41,9 @@ use crate::pipeline::{PARAMETERS_SLICES, PARAMETERS_SLICE_BYTES};
 /// Default bytes of the area every parameter slice owns (64 table slots of 32 bytes).
 pub const DEFAULT_AREA_BYTES: u32 = 2048;
 
+/// [`DEFAULT_AREA_BYTES`] of [`Mode::Issue`] (64 MiB in all): 30 table slots, or fewer and their constants.
+pub const ISSUE_AREA_BYTES: u32 = 1024;
+
 /// Alignment of a table's copy inside its area.
 pub const ALIGN: u32 = 64;
 
@@ -50,16 +53,43 @@ pub const PAD: u32 = 64;
 /// Tables one area can hold at most.
 pub const MAX_TABLES: usize = 4;
 
-/// Whether the switch asks for the mirror (`VICTORY_TABLE_MIRROR=1`). Read once.
+/// When a table is copied.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// `VICTORY_TABLE_MIRROR=1`: at the publish, again at the issue when its digest moved.
+    Publish,
+    /// `VICTORY_TABLE_MIRROR=issue`: once, just before the submission that carries the slice is recorded, compute
+    /// slices only, the small constant buffers its records name with it (`victory-gpu` `list/table_mirror_issue.rs`).
+    Issue,
+}
+
+/// `capture`: a frame capture is on. It finds the tables by the addresses in the slices, which `Issue` has moved by then.
+fn mode_of(v: Option<&str>, capture: bool) -> Option<Mode> {
+    match v.map(str::trim) {
+        Some("1") => Some(Mode::Publish),
+        Some("issue") if !capture => Some(Mode::Issue),
+        _ => None,
+    }
+}
+
+/// What `VICTORY_TABLE_MIRROR` asks for. Read once.
+pub fn mode() -> Option<Mode> {
+    static MODE: OnceLock<Option<Mode>> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let capture = std::env::var_os("VICTORY_CAPTURE").is_some_and(|v| !v.is_empty() && v != "0");
+        mode_of(std::env::var("VICTORY_TABLE_MIRROR").ok().as_deref(), capture)
+    })
+}
+
+/// Whether the switch asks for the mirror.
 pub fn requested() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_MIRROR").is_some_and(|v| v == "1"))
+    mode().is_some()
 }
 
 /// Bytes of one slice's area (`VICTORY_TABLE_MIRROR_AREA`, a multiple of [`ALIGN`], 256..=16384).
 pub fn area_bytes_from_env() -> u32 {
     let asked = std::env::var("VICTORY_TABLE_MIRROR_AREA").ok().and_then(|v| v.trim().parse::<u32>().ok());
-    clamp_area(asked.unwrap_or(DEFAULT_AREA_BYTES))
+    clamp_area(asked.unwrap_or(if mode() == Some(Mode::Issue) { ISSUE_AREA_BYTES } else { DEFAULT_AREA_BYTES }))
 }
 
 /// `bytes` rounded up to [`ALIGN`] and held to 256..=16384.
@@ -119,6 +149,17 @@ impl Area {
     /// The device address of byte `off` of slice `idx`'s area.
     pub fn device(&self, idx: u32, off: u32) -> u64 {
         self.dev + u64::from(idx) * u64::from(self.area) + u64::from(off)
+    }
+
+    /// Copies `bytes` to byte `off` of slice `idx`'s area. `false`, and nothing written, when they leave it.
+    pub fn put(&self, idx: u32, off: u32, bytes: &[u8]) -> bool {
+        if u64::from(idx) >= PARAMETERS_SLICES || off as usize + bytes.len() > self.area as usize {
+            return false;
+        }
+        let to = (self.ptr + idx as usize * self.area as usize + off as usize) as *mut u8;
+        // SAFETY: inside the mapping (checked above), which nothing else borrows; `bytes` is ordinary memory.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len()) };
+        true
     }
 
     /// Copies `len` bytes from `src` to byte `off` of slice `idx`'s area, then zeroes the [`PAD`] after them,
@@ -300,6 +341,24 @@ mod tests {
         assert!(!patch_at(base, slice, &[(64, 1)]), "a constants slot is not a root word");
         assert!(!patch_at(base, crate::pipeline::PARAMETERS_BYTES as u32 - 4, &[(0, 1)]), "a slice outside the ring is refused");
         assert_eq!(word(0), before);
+    }
+
+    #[test]
+    fn the_switch_names_when_the_copy_is_made() {
+        assert_eq!(mode_of(None, false), None);
+        assert_eq!(mode_of(Some("0"), false), None);
+        assert_eq!(mode_of(Some("1"), true), Some(Mode::Publish));
+        assert_eq!(mode_of(Some(" issue "), false), Some(Mode::Issue));
+        assert_eq!(mode_of(Some("issue"), true), None, "off in a frame capture");
+    }
+
+    #[test]
+    fn put_stays_inside_the_slices_area() {
+        let (buf, a) = arena(256);
+        assert!(a.put(2, 192, &[5; 64]));
+        assert!(!a.put(2, 193, &[6; 64]) && !a.put(PARAMETERS_SLICES as u32, 0, &[6]));
+        assert!(buf[704..768].iter().all(|&b| b == 5));
+        assert!(buf[..704].iter().chain(&buf[768..]).all(|&b| b == 0xAA));
     }
 
     #[test]

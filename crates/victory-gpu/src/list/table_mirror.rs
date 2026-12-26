@@ -31,6 +31,9 @@
 //! Counters (`counters-*.json`): `table_mirror.{published,tables,bytes,not_table,over_budget,outside_heap,
 //! unreadable,refreshed,stale_records}`.
 
+#[path = "table_mirror_issue.rs"]
+mod issue;
+
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
@@ -160,6 +163,17 @@ pub(crate) fn active() -> bool {
     vk::area().is_some()
 }
 
+/// Whether a publish of compute (else graphics) roots tells the mirror its tables.
+#[inline]
+pub(crate) fn takes(compute: bool) -> bool {
+    active() && takes_in(vk::mode(), compute)
+}
+
+/// [`takes`] of an open mirror in `mode`: `=issue` serves compute only.
+fn takes_in(mode: Option<vk::Mode>, compute: bool) -> bool {
+    compute || mode != Some(vk::Mode::Issue)
+}
+
 /// The digest of a source: descriptor writes over it and the title's fill generation of the table.
 fn digest(src: u64, len: u32) -> u64 {
     u64::from(super::table_cache::write_gen_for(src, u64::from(len))) | (super::table_fill::fill_gen_at(src).unwrap_or(0) << 32)
@@ -170,6 +184,10 @@ fn digest(src: u64, len: u32) -> u64 {
 /// went to the device.
 pub(crate) fn after_publish(at: u32, lap_idx: (u32, u64), tables: &[(u32, u64)]) -> usize {
     static ONCE: std::sync::Once = std::sync::Once::new();
+    if vk::mode() == Some(vk::Mode::Issue) {
+        issue::noted(lap_idx, tables);
+        return 0;
+    }
     let Some(area) = vk::area() else { return 0 };
     ONCE.call_once(|| crate::counters::register_provider(fields));
     let items = items_of(area.area(), tables, super::heap_roots::in_heap, |a| super::table_cache::max_slots_at(a), |a| {
@@ -256,6 +274,9 @@ pub(super) fn publish_into(
 /// Just before a submission is recorded: every slice it carries is looked at; a copy whose source moved since
 /// it was made is made again. A slice rewritten in a later lap (`lap` differs) is not this submission's any more.
 pub(crate) fn revalidate(slices: &[(u32, u64)]) {
+    if vk::mode() == Some(vk::Mode::Issue) {
+        return issue::copy(slices);
+    }
     let Some(area) = vk::area() else { return };
     revalidate_with(area, &RECS, slices, digest, |src, len| {
         super::table_cache::max_slots_at(src).is_some_and(|slots| slots * 32 >= u64::from(len))

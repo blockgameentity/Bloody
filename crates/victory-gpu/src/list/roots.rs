@@ -585,7 +585,7 @@ fn write_and_record_same_last(
             sampler_heap::note(&entry.meta, w, sampler_dev);
         });
     }
-    if super::table_mirror::active() && let Some(roots) = roots {
+    if super::table_mirror::takes(compute) && let Some(roots) = roots {
         mirror_tables(at, roots, table_mask);
     }
     at
@@ -623,7 +623,7 @@ fn write_and_record(
             sampler_heap::note(&entry.meta, w, sampler_dev);
         });
     }
-    if super::table_mirror::active() && let Some(roots) = roots {
+    if super::table_mirror::takes(compute) && let Some(roots) = roots {
         mirror_tables(at, roots, table_mask);
     }
     at
