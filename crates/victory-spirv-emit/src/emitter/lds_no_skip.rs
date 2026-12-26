@@ -58,7 +58,7 @@ fn one_split_wave(program: &NativeProgram, p: &Program) -> bool {
 
 /// Per block: the emitter exchanges the halves' words there (`Emitter::guarded`: `site_ok`, in structured
 /// flow), and the wave is the workgroup, so every invocation has one answer.
-fn exact_points(program: &NativeProgram, p: &Program, st: &Structured) -> Vec<bool> {
+pub(super) fn exact_points(program: &NativeProgram, p: &Program, st: &Structured) -> Vec<bool> {
     exact_plan(program, p, st).0
 }
 
@@ -137,8 +137,12 @@ pub(super) fn held_blocks(e: &Emitter<'_>, level: u8) -> Vec<bool> {
         .map(|b| e.lds_plan.emits.get(b).copied().unwrap_or(false) || exchanges(e, b))
         .collect();
     // The entry block has no edge into it: nothing copies it.
-    if held.iter().skip(1).any(|&h| h) && PLAN.get() == Plan::Armed {
-        PLAN.set(Plan::Held);
+    if held.iter().skip(1).any(|&h| h) {
+        match PLAN.get() {
+            Plan::Armed => PLAN.set(Plan::Held),
+            Plan::NoLoops => PLAN.set(Plan::NoLoopsHeld),
+            _ => {}
+        }
     }
     held
 }
@@ -198,19 +202,34 @@ enum Plan {
     Held,
     /// No nesting emits them once.
     Refused,
-    /// The second run: no new wave test, no block held.
+    /// [`Plan::Armed`] again, without the barriers in loops (`lds_barrier/loops.rs`).
+    NoLoops,
+    /// [`Plan::NoLoops`] with a block held.
+    NoLoopsHeld,
+    /// The last run: no new wave test, no block held.
     Old,
 }
 
 thread_local! {
     static PLAN: Cell<Plan> = const { Cell::new(Plan::Idle) };
+    /// The run asked for barriers in a loop.
+    static IN_LOOPS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether this run may put LDS barriers in loops (`VICTORY_LDS_LOOP_BARRIERS`, `lds_barrier/loops.rs`).
+pub(super) fn loops_wanted() -> bool {
+    let wanted = enabled()
+        && !matches!(PLAN.get(), Plan::NoLoops | Plan::NoLoopsHeld)
+        && std::env::var_os("VICTORY_LDS_LOOP_BARRIERS").is_none_or(|v| v != "0");
+    IN_LOOPS.set(IN_LOOPS.get() || wanted);
+    wanted
 }
 
 /// Called when no nesting was legal, before the per-lane state machine. True where blocks were held: the
 /// machine makes no exchange outside the entry block, so the plan built on those exchanges ends here and
 /// [`falling_back`] runs the whole translation with the old plan.
 pub(crate) fn refuse() -> bool {
-    let held = PLAN.get() == Plan::Held;
+    let held = matches!(PLAN.get(), Plan::Held | Plan::NoLoopsHeld);
     if held {
         PLAN.set(Plan::Refused);
     }
@@ -230,9 +249,17 @@ pub(crate) fn falling_back<T>(f: impl Fn() -> Result<T, crate::Error>) -> Result
         }
     }
     let _restore = Restore(PLAN.replace(Plan::Armed));
+    IN_LOOPS.set(false);
     let first = f();
     if PLAN.get() != Plan::Refused {
         return first;
+    }
+    if IN_LOOPS.get() {
+        PLAN.set(Plan::NoLoops);
+        let second = f();
+        if PLAN.get() != Plan::Refused {
+            return second;
+        }
     }
     tracing::info!("VICTORY_LDS_NO_SKIP: a block with a barrier cannot be emitted once: the old plan");
     PLAN.set(Plan::Old);

@@ -182,6 +182,18 @@ fn an_lds_phase_after_a_uniform_loop_survives_a_spent_budget() {
     met_with_the_switch(&lds_after_a_loop());
 }
 
+/// The barriers of `VICTORY_LDS_LOOP_BARRIERS`, three trips of them.
+#[test]
+fn an_lds_phase_in_a_uniform_loop_survives_a_spent_budget() {
+    let p = after_the_spender(&uniform_loop(6, 3, &straight()));
+    met_with_the_switch(&p);
+    let barriers = |p: &NativeProgram| count(&module(p, true), Op::ControlBarrier);
+    let with = barriers(&p);
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_LDS_LOOP_BARRIERS", "0") };
+    assert!(with > barriers(&p), "the loop's own");
+}
+
 #[test]
 fn an_s_barrier_in_a_uniform_loop_survives_a_spent_budget() {
     let p = s_barrier_in_a_loop();

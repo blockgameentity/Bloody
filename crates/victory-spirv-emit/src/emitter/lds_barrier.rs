@@ -36,6 +36,7 @@
 //!      once `unblocked_cnt == 0`.
 
 mod graph;
+mod loops;
 mod read_first;
 pub(super) mod tile_loop;
 
@@ -191,6 +192,7 @@ impl SplitWaveLdsPlan {
             .map(|b| reachable[b] && post_dom_entry[b] && !in_cycle[b] && !guarded_early_exit[b])
             .collect();
         let mut tile_boundaries = None;
+        let mut in_loops = vec![false; n];
         if super::barrier_flow::lds_uniform_branches() {
             // A block behind a *workgroup-uniform* branch (an early `s_cbranch_scc1` to `s_endpgm` on
             // a constant, say) is reached by every invocation or by none, so a barrier there cannot
@@ -206,10 +208,14 @@ impl SplitWaveLdsPlan {
             tile_boundaries = tile_loop::boundaries(
                 ir, &wg_uniform, &guarded_early_exit, &in_cycle, (local_size, host_lanes),
             );
+            // The tile rule orders its whole loop with two barriers a trip.
+            if tile_boundaries.is_none() {
+                in_loops = loops::points(program, ir, st, &in_cycle, &wg_uniform);
+            }
             for b in 0..n {
-                if reachable[b] && !in_cycle[b] && !guarded_early_exit[b] && wg_uniform[b] && !after_exit[b] {
-                    uniform_blocks[b] = true;
-                }
+                let may = reachable[b] && !guarded_early_exit[b] && !after_exit[b];
+                in_loops[b] &= may;
+                uniform_blocks[b] |= may && (in_loops[b] || !in_cycle[b] && wg_uniform[b]);
             }
         }
 
@@ -308,6 +314,7 @@ impl SplitWaveLdsPlan {
             .map(|b| {
                 b > 0
                     && uniform_blocks[b]
+                    && !in_loops[b]
                     && (needs_entry_barrier[b]
                         || blk_has_internal_lds[b]
                         || (dirty_in[b] && has_lds_access_after[b]))

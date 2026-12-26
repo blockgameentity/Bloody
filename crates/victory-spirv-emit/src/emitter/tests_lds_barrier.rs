@@ -385,6 +385,13 @@ fn a_uniform_scalar_early_exit_does_not_lose_the_lds_barrier() {
     // (It sits inside the selection of the uniform branch, which every invocation takes alike.)
 }
 
+/// The barriers in loops that `lds_barrier/loops.rs` adds where the tile rule does not apply, off: these tests are
+/// about the tile rule (`other_loops_get_barriers_every_lane_meets` has the default).
+fn tile_rule_only() {
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_LDS_LOOP_BARRIERS", "0") };
+}
+
 /// One block writes a shared tile. A self-loop reads it twice, then the
 /// outer latch either starts a fresh tile or returns.
 fn tiled_loop() -> Vec<u32> {
@@ -415,6 +422,7 @@ fn tile_barriers(code: &[u32], group: [u32; 3], host: u32) -> usize {
 
 #[test]
 fn shared_tile_brackets_read_loop_only_on_a_split_console_wave() {
+    tile_rule_only();
     let words = tiled_loop();
     assert_eq!(tile_barriers(&words, [8, 8, 1], 32), 2);
     assert_eq!(tile_barriers(&words, [8, 8, 1], 64), 0);
@@ -424,6 +432,7 @@ fn shared_tile_brackets_read_loop_only_on_a_split_console_wave() {
 
 #[test]
 fn shared_tile_rejects_nonuniform_inner_or_outer_backedge() {
+    tile_rule_only();
     for compare in [8, 11] {
         let mut words = tiled_loop();
         // An uninitialized system SGPR is not a uniform trip bound.
@@ -451,6 +460,7 @@ fn shared_tile_barriers_surround_the_read_loop() {
 
 #[test]
 fn divergent_prior_trips_cannot_share_the_tile_loop_budget() {
+    tile_rule_only();
     // Prepend a second scalar counter loop. Its bound is either 2 or the
     // uninitialized system SGPR s26, which may differ between subgroups.
     for (cmp, expected) in [(0xBF0A_8206, 2), (0xBF0A_1A06, 0)] {
@@ -510,9 +520,31 @@ fn a_loaded_tile_bound_is_agreed_on_with_no_skip() {
 
 #[test]
 fn disabling_tile_sync_reproduces_the_original_emission() {
+    tile_rule_only();
     // SAFETY: nextest runs each test in its own process.
     unsafe { std::env::set_var("VICTORY_LDS_TILE_LOOP", "0") };
     let n = tile_barriers(&tiled_loop(), [8, 8, 1], 32);
     unsafe { std::env::remove_var("VICTORY_LDS_TILE_LOOP") };
     assert_eq!(n, 0);
+}
+
+/// The shapes the tile rule refuses, with `VICTORY_LDS_LOOP_BARRIERS` at its default: a barrier only in a loop the
+/// whole workgroup goes round together, never in one bounded by a word lanes may disagree on (s26).
+#[test]
+fn other_loops_get_barriers_every_lane_meets() {
+    let unknown = |at: usize| {
+        let mut words = tiled_loop();
+        words[at] = (words[at] & !0xff00) | 0x1a00;
+        words
+    };
+    assert_eq!(tile_barriers(&unknown(11), [8, 8, 1], 32), 0, "the outer loop's trips differ");
+    // The inner loop's trips differ: the barriers are the outer loop's, around it.
+    let program = make_cs(&unknown(8), [8, 8, 1], true);
+    let t = with_host_wave(32, || crate::driver::translate_program(&program).unwrap());
+    let insts = parse(&t.spirv).unwrap();
+    let positions = |op: Op| (0..insts.len()).filter(|&i| insts[i].op == op as u32).collect::<Vec<_>>();
+    let (barriers, loops) = (positions(Op::ControlBarrier), positions(Op::LoopMerge));
+    let merge = |at: usize| positions(Op::Label).into_iter().find(|&l| insts[l].operands[0] == insts[at].operands[0]).unwrap();
+    assert_eq!((barriers.len(), loops.len()), (2, 2));
+    assert!(barriers.iter().all(|&b| !(loops[1]..merge(loops[1])).contains(&b)), "{barriers:?} {loops:?}");
 }
