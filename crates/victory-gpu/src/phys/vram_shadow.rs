@@ -80,6 +80,7 @@ mod gpu_wait;
 mod hold;
 mod home;
 mod life;
+pub(crate) mod named;
 mod plan;
 mod quiet;
 pub(crate) mod raybin;
@@ -408,6 +409,7 @@ fn counts(out: &mut Vec<(String, u64)>) {
     audit::counts(out);
     watch::counts(out);
     gpu_wait::counts(out);
+    named::counts(out);
     standing::counts(out);
     steady::counts(out);
     quiet::counts(out);
@@ -717,6 +719,19 @@ fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg, program:
 #[cfg(test)]
 fn kernel_filter_matters(ranges: &[(u64, u64)]) -> bool {
     range_cfg().kernel_filter_matters(ranges)
+}
+
+/// `[start, start + len)` is a candidate, seen in `frame` (`named.rs`).
+fn propose(start: u64, len: u64, frame: u64) {
+    let mut c = CANDS.lock();
+    if !c.takes((start, len)) {
+        return;
+    }
+    let fresh = || {
+        C_CANDIDATES.fetch_add(1, Relaxed);
+        Cand::new(false)
+    };
+    c.seen.entry((start, len)).or_insert_with(fresh).hit(frame);
 }
 
 /// The candidates ripe for a shadow now, and whether as a wide one, removed from the list. One that has waited long without the hits is

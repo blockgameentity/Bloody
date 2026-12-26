@@ -154,6 +154,8 @@ pub(super) fn create(start: u64, len: u64, by: By) -> Result<(), Why> {
         super::steady::plan(start, len).ok_or(super::plan::Refuse::NoWholePage)
     } else if by == By::Wide {
         Plan::small(start, len, super::small_min(), super::steady::SMALL_MAX)
+    } else if let Some(plan) = super::named::short_plan(start, len) {
+        plan
     } else if super::is_small_len(len) {
         Plan::small(start, len, super::small_min(), super::small_max())
     } else if super::is_medium_len(len) {
@@ -284,6 +286,7 @@ pub(super) fn create(start: u64, len: u64, by: By) -> Result<(), Why> {
         crate::resource::devmem_retract_for(start, len, retract_limit());
     }
     C_CREATED.fetch_add(1, Relaxed);
+    super::named::made(start, len);
     crate::phys::vram_tiles::written::ring::note_shadow(start, len);
     if plan.is_small() {
         C_SMALL_CREATED.fetch_add(1, Relaxed);
@@ -341,10 +344,16 @@ fn fill_edges(sh: &Shadow) -> Result<Vec<Edge>, String> {
         let b = read_host(&sh.segs, 0, sh.plan.len()).ok_or("host bytes")?;
         return Ok(vec![Edge { off: 0, expect: b.clone(), orig: b, poisoned: false }]);
     }
+    // A named buffer keeps its own bytes there (`named.rs`).
+    let kept = super::named::holds(sh.plan.start, sh.plan.len());
     let mut out = Vec::new();
     for (at, n) in sh.plan.edges() {
         let off = at - sh.plan.start;
         let orig = read_host(&sh.segs, off, n).ok_or("edge bytes")?;
+        if kept {
+            out.push(Edge { off, expect: orig.clone(), orig, poisoned: false });
+            continue;
+        }
         let poison = poison_bytes(n as usize);
         write_host(&sh.segs, off, &poison).ok_or("poison")?;
         out.push(Edge { off, expect: poison, orig, poisoned: true });

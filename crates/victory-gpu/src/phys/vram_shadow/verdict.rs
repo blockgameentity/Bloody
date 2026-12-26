@@ -55,7 +55,7 @@ pub(super) fn unripe_after() -> Duration {
 /// Whether a range below [`VERDICT_MIN`] is said: only the small and medium ranges a `_SMALL_KERNELS` list asked for
 /// (w137 could not tell whether `fa264909`'s 3 KiB and 183 KiB UAVs were ever tried), with a cap of their own.
 fn wanted(len: u64) -> bool {
-    len >= VERDICT_MIN || super::is_small_len(len) || super::is_medium_len(len) || len <= super::range_cfg().wide_max && len > super::small_max()
+    len >= VERDICT_MIN || super::is_small_len(len) || super::is_medium_len(len) || len <= super::range_cfg().wide_max && len > super::small_max() || super::named::is_list_len(len)
 }
 
 const MAX_SMALL_LINES: usize = 128;

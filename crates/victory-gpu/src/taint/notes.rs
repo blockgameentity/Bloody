@@ -30,6 +30,7 @@ pub(super) fn run(list: usize, tables: &mut walk::Cache) {
                     crate::phys::vram_shadow::note_dispatch(list, ranges);
                 }
             }
+            crate::phys::vram_shadow::named::note(list);
             mark(P::Shadow);
         }
         // A write no frame repeats keeps its page where it is until it has run (`VICTORY_VRAM_TILES_RARE_WRITES`).

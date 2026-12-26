@@ -97,7 +97,17 @@ impl World {
         self.create_plan(plan, false)
     }
 
+    /// A trapped shadow whose edges keep the host's bytes (`named.rs`).
+    pub(super) fn create_kept(&mut self, plan: Plan) -> bool {
+        let edges = plan.edges().iter().map(|&(s, l)| ((s - plan.start) as usize, self.host[off(s)..off(s) + l as usize].to_vec())).collect();
+        self.create_with(plan, false, Some(edges))
+    }
+
     fn create_plan(&mut self, plan: Plan, force: bool) -> bool {
+        self.create_with(plan, force, None)
+    }
+
+    fn create_with(&mut self, plan: Plan, force: bool, kept: Option<Vec<(usize, Vec<u8>)>>) -> bool {
         let banned = self.banned.iter().any(|&(s, e)| s < plan.end && plan.start < e);
         if !(force || may_create(self.queue.is_empty(), banned, self.sh.is_some())) {
             return false;
@@ -106,7 +116,9 @@ impl World {
         let dev = self.host[off(plan.start)..off(plan.end)].to_vec();
         // The edge bytes are the shadow's now: the host copy is poisoned, so a CPU store of any value
         // (a memset of zeros over zeros included) differs from it at the next check.
-        let edges = if plan.is_small() {
+        let edges = if let Some(kept) = kept {
+            kept
+        } else if plan.is_small() {
             vec![(0, self.host[off(plan.start)..off(plan.end)].to_vec())]
         } else {
             plan.edges()
