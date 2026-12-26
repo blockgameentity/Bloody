@@ -22,11 +22,13 @@
 pub mod audio_config;
 mod audio_ctl;
 mod audio_device;
+mod audio_title_clock;
 pub mod audio_mix;
 pub mod audio_out;
 pub mod combase;
 pub mod media_foundation;
 pub mod mmdevapi;
+mod title_wait;
 pub mod ucrt_convert;
 pub mod ucrt_filesystem;
 pub mod ucrt_heap;

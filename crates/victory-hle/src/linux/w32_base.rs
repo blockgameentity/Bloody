@@ -75,8 +75,11 @@ fn now_filetime() -> FileTime {
 }
 
 /// The title's time in 100ns units since 1601 (following `frame_clock` when
-/// `VICTORY_FRAME_STEP` is set, PLAN §24 R1).
+/// `VICTORY_FRAME_STEP` is set, PLAN §24 R1, and `world_clock` while it is locked).
 pub(crate) fn filetime_now() -> u64 {
+    if let Some(ns) = victory_core::world_clock::wall() {
+        return EPOCH_100NS + ns / 100;
+    }
     match victory_core::frame_clock::wall_start() {
         Some(start) => {
             let elapsed = victory_core::frame_clock::now().unwrap_or(0);
@@ -243,6 +246,10 @@ fn monotonic() -> std::time::Duration {
     if let Some(ns) = victory_core::frame_clock::now() {
         return std::time::Duration::from_nanos(ns);
     }
+    // `VICTORY_FRAME_CLOCK`: the same from the first world frame on, `clock` before it.
+    if let Some(ns) = victory_core::world_clock::query(clock::now_ns) {
+        return std::time::Duration::from_nanos(ns);
+    }
     clock::now()
 }
 
@@ -251,7 +258,7 @@ fn monotonic_ns() -> u64 {
     if let Some(ns) = victory_core::frame_clock::now() {
         return ns;
     }
-    clock::now_ns()
+    victory_core::world_clock::query(clock::now_ns).unwrap_or_else(clock::now_ns)
 }
 
 /// Whether the title's time is the locked clock (`VICTORY_FRAME_STEP`, PLAN
@@ -266,46 +273,12 @@ fn locked() -> bool {
 /// so a `Sleep`, a timeout and a timestamp cannot disagree about what time it
 /// is. `QueryPerformanceCounter` and `GetTickCount64` reach the locked clock
 /// through [`monotonic`] instead, because they are the same instant in ns.
-#[inline]
-fn titled_ns() -> u64 {
+#[cfg(test)]
+pub(crate) fn titled_ns() -> u64 {
     monotonic_ns()
 }
 
-/// When a wait of the title's time ends.
-///
-/// Two clocks have two epochs -- the host's `Instant` counts from a point of
-/// its own and the locked clock from `0` at the first use -- so a locked
-/// deadline is kept in the title's ns and compared there.
-enum Deadline {
-    Real(std::time::Instant),
-    Locked(u64),
-}
-
-impl Deadline {
-    /// A deadline `milliseconds` of the title's time from now.
-    fn after(milliseconds: u32) -> Deadline {
-        if locked() {
-            return Deadline::Locked(titled_ns() + u64::from(milliseconds) * 1_000_000);
-        }
-        Deadline::Real(
-            std::time::Instant::now() + std::time::Duration::from_millis(u64::from(milliseconds)),
-        )
-    }
-
-    /// How long is left of it, or `None` once it has passed.
-    fn left(&self) -> Option<std::time::Duration> {
-        match *self {
-            Deadline::Real(until) => {
-                let now = std::time::Instant::now();
-                (now < until).then(|| until - now)
-            }
-            Deadline::Locked(until) => {
-                let now = titled_ns();
-                (now < until).then(|| std::time::Duration::from_nanos(until - now))
-            }
-        }
-    }
-}
+use super::title_wait::Deadline;
 
 /// `QueryPerformanceCounter`: the monotonic clock in ticks.
 pub unsafe extern "win64" fn QueryPerformanceCounter(out: *mut i64) -> c_int {
@@ -381,6 +354,9 @@ pub extern "win64" fn SwitchToThread() -> c_int {
 /// `frame_clock::break_after` of real time without a present, which is what
 /// lets that loop reach its present. The yield is so a loop that sleeps on a
 /// lock still lets its peer run.
+///
+/// With `VICTORY_FRAME_CLOCK`, after the first world frame, it does wait (`world_clock::sleep`): the title's hang
+/// watchdog counts thirty `Sleep(1000)` without a frame.
 pub extern "win64" fn Sleep(milliseconds: u32) {
     if milliseconds == 0 || locked() {
         std::thread::yield_now();
@@ -389,6 +365,10 @@ pub extern "win64" fn Sleep(milliseconds: u32) {
     let crit = victory_core::critpath::wait_begin();
     let _sleep_end = CritSleep(crit, milliseconds);
     let _budget = victory_gpu::counters::time(victory_gpu::counters::Stage::GuestWait);
+    if victory_core::world_clock::locked() {
+        victory_core::world_clock::sleep(std::time::Duration::from_millis(u64::from(milliseconds)));
+        return;
+    }
     let scale = clock::scale();
     if scale == 1.0 {
         std::thread::sleep(std::time::Duration::from_millis(u64::from(milliseconds)));

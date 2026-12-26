@@ -108,6 +108,12 @@ pub(super) struct CallbackState {
 }
 
 impl CallbackState {
+    /// Whether every running source holds the next `frames`.
+    pub(super) fn filled(&self, frames: usize) -> bool {
+        let need = frames * self.layout.channels();
+        self.producers.iter().all(|p| !p.running.load(Ordering::Acquire) || p.dropped.load(Ordering::Acquire) || p.cons.occupied_len() >= need)
+    }
+
     pub(super) fn mix_into(&mut self, frames: usize) -> &[f32] {
         let ch = self.layout.channels();
         let need = frames * ch;
@@ -478,6 +484,11 @@ impl Mixer {
             self.host.close();
             return Ok(self.start_discard(DEFAULT_RATE, Layout::Stereo, "muted (VICTORY_MUTE=1)"));
         }
+        if victory_core::world_clock::locks() {
+            // A sound device plays in real time.
+            self.host.close();
+            return Ok(self.start_discard(DEFAULT_RATE, Layout::Stereo, "discard (VICTORY_FRAME_CLOCK)"));
+        }
         match self.host.open(requested) {
             Ok((name, rate, layout)) => {
                 HOST_RATE.store(rate, Ordering::Release);
@@ -507,7 +518,11 @@ impl Mixer {
         HOST_CHANNELS.store(layout.channels(), Ordering::Release);
         self.clear_rings();
         self.init_dump_if_needed(rate, layout);
-        self.discard_quit = Some(audio_device::spawn_discard_clock(Arc::clone(&self.cb), rate));
+        self.discard_quit = Some(if victory_core::world_clock::locks() {
+            super::audio_title_clock::spawn(Arc::clone(&self.cb), rate)
+        } else {
+            audio_device::spawn_discard_clock(Arc::clone(&self.cb), rate)
+        });
         self.device_name = Some(label.to_owned());
         label.to_owned()
     }

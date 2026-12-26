@@ -240,7 +240,7 @@ impl Queue {
         let queue = self.clone();
         std::thread::spawn(move || {
             guest_thread();
-            std::thread::sleep(Duration::from_millis(delay_ms.into()));
+            victory_core::world_clock::sleep(Duration::from_millis(delay_ms.into()));
             // Gone if the queue was terminated meanwhile, which canceled it.
             let task = lock(&queue.delayed).remove(&id);
             if let Some(task) = task {

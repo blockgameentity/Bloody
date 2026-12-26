@@ -807,11 +807,14 @@ extern "win64" fn present(
     // and what that frees runs in its own order, before anything is forced.
     // shortcut: what a queue still holds at a present runs now, whatever
     // its fence: a wait is not kept across frames.
+    // `VICTORY_FRAME_CLOCK`: a second without a present counts from this one's end.
+    let _held = victory_core::world_clock::hold();
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     victory_vulkan::stats::frame_presented();
     crate::present_timeline::presented();
     crate::screen::presented();
     victory_core::frame_clock::note_present();
+    victory_core::world_clock::on_present(frame, crate::list::draws_ever);
     // The picture this present shows, when the run asked for one.
     //
     // `VICTORY_SCREENSHOT` is the harness's `--screenshot` and

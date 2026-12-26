@@ -37,11 +37,7 @@ pub extern "win64" fn MFShutdown() -> i32 {
 
 /// `MFGetSystemTime`: the platform's own clock, in 100-ns units.
 pub extern "win64" fn MFGetSystemTime() -> i64 {
-    /// 1970-01-01 in 100-ns units since 1601.
-    const EPOCH: u64 = 116_444_736_000_000_000;
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| (since.as_nanos() as u64 / 100 + EPOCH) as i64)
+    super::w32_base::filetime_now() as i64
 }
 
 /// `MFCreateAttributes`: no attribute store to hand out.

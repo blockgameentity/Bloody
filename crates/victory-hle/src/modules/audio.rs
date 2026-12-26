@@ -762,10 +762,15 @@ struct State {
     /// Messages lost to a full queue since the last one queued.
     dropped: u32,
     since: Instant,
+    /// The title's clock then, with `VICTORY_FRAME_CLOCK`.
+    since_title: Option<u64>,
 }
 
 impl State {
     fn usec(&self) -> u64 {
+        if let (Some(then), Some(now)) = (self.since_title, victory_core::world_clock::peek()) {
+            return now.saturating_sub(then) / 1_000;
+        }
         self.since.elapsed().as_micros() as u64
     }
 
@@ -954,6 +959,7 @@ pub extern "win64" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
             capacity: 0,
             dropped: 0,
             since: Instant::now(),
+            since_title: victory_core::world_clock::peek(),
         }),
     });
     // SAFETY: checked non-null.

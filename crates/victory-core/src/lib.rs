@@ -30,6 +30,8 @@ pub mod critpath;
 pub mod mmap_census;
 /// The title clock locked to presents (`VICTORY_FRAME_STEP`).
 pub mod frame_clock;
+/// The same from the first world frame on (`VICTORY_FRAME_CLOCK`).
+pub mod world_clock;
 pub mod guest_pin;
 pub mod hash;
 /// `VICTORY_HOOK_PMC=1`: hardware counters around sampled record hooks.

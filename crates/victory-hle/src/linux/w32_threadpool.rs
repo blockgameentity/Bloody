@@ -206,7 +206,7 @@ pub unsafe extern "win64" fn SetThreadpoolTimer(
         .name("tp-timer".into())
         .spawn(move || {
             victory_loader::linux::thread::attach_current();
-            std::thread::sleep(wait);
+            victory_core::world_clock::sleep(wait);
             loop {
                 // SAFETY: `at` is a leaked box this module made.
                 if !unsafe { (*(at as *const Timer)).running.load(Ordering::SeqCst) } {
@@ -216,7 +216,7 @@ pub unsafe extern "win64" fn SetThreadpoolTimer(
                 if period == 0 {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(u64::from(period)));
+                victory_core::world_clock::sleep(Duration::from_millis(u64::from(period)));
             }
         });
 }

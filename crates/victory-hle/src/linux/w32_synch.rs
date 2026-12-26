@@ -57,59 +57,9 @@ const INFINITE: u32 = u32::MAX;
 /// stall is noticed and reported, large enough not to spin.
 const WAIT_SLICE: Duration = Duration::from_millis(250);
 
-/// Whether the title's time is the locked clock (`VICTORY_FRAME_STEP`, PLAN
-/// §24 R1).
-fn locked() -> bool {
-    victory_core::frame_clock::enabled()
-}
-
-/// The title's time in ns: the locked clock when the switch is on, the host's
-/// monotonic clock when it is not. A wait's deadline is measured in it, so a
-/// timeout and the title's own `QueryPerformanceCounter` cannot disagree.
-fn titled_ns() -> u64 {
-    match victory_core::frame_clock::now() {
-        Some(ns) => ns,
-        None => {
-            static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-            START.get_or_init(Instant::now).elapsed().as_nanos() as u64
-        }
-    }
-}
-
-/// When a wait of the title's time ends.
-///
-/// Two clocks have two epochs -- the host's `Instant` counts from a point of
-/// its own and the locked clock from `0` at the first use -- so a locked
-/// deadline is kept in the title's ns and compared there. Unset, it is the
-/// `Instant` it always was.
-enum Deadline {
-    Real(Instant),
-    Locked(u64),
-}
-
-impl Deadline {
-    /// A deadline `milliseconds` of the title's time from now.
-    fn after(milliseconds: u32) -> Deadline {
-        if locked() {
-            return Deadline::Locked(titled_ns() + u64::from(milliseconds) * 1_000_000);
-        }
-        Deadline::Real(Instant::now() + Duration::from_millis(u64::from(milliseconds)))
-    }
-
-    /// How long is left of it, or `None` once it has passed.
-    fn left(&self) -> Option<Duration> {
-        match *self {
-            Deadline::Real(until) => {
-                let now = Instant::now();
-                (now < until).then(|| until - now)
-            }
-            Deadline::Locked(until) => {
-                let now = titled_ns();
-                (now < until).then(|| Duration::from_nanos(until - now))
-            }
-        }
-    }
-}
+use super::title_wait::Deadline;
+#[cfg(test)]
+use super::w32_base::titled_ns;
 
 /// `ERROR_INVALID_HANDLE`.
 const ERROR_INVALID_HANDLE: u32 = 6;
@@ -539,16 +489,9 @@ fn wait_one_with_spin(handle: usize, milliseconds: u32, marker: usize, spin_iter
     let _budget = victory_gpu::counters::time(victory_gpu::counters::Stage::GuestWait);
     let sites_on = sites::on();
     let trace = wait_trace_enabled();
-    let need_real_now = trace || sites_on || (milliseconds != INFINITE && !locked());
-    let entry_now = need_real_now.then(Instant::now);
-    let deadline = (milliseconds != INFINITE).then(|| {
-        if locked() {
-            Deadline::Locked(titled_ns() + u64::from(milliseconds) * 1_000_000)
-        } else {
-            let now = entry_now.unwrap_or_else(Instant::now);
-            Deadline::Real(now + Duration::from_millis(u64::from(milliseconds)))
-        }
-    });
+    let timed_real = milliseconds != INFINITE && !victory_core::frame_clock::enabled() && !victory_core::world_clock::locked();
+    let entry_now = (trace || sites_on || timed_real).then(Instant::now);
+    let deadline = (milliseconds != INFINITE).then(|| Deadline::after_from(milliseconds, entry_now));
     let began = trace.then(|| entry_now.unwrap_or_else(Instant::now));
     let mut said = false;
     // The wait graph (`sites`): this wait's title call site and start, and a count the signallers see.
