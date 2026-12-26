@@ -483,7 +483,15 @@ fn query_descriptor_buffer(
     desc_buf.descriptor_buffer == vk::TRUE
 }
 
-fn query_descriptor_heap(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+fn query_descriptor_heap(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    offered: bool,
+) -> bool {
+    // Without the extension its struct may not be in the chain (`VUID-VkPhysicalDeviceFeatures2-pNext-pNext`).
+    if !offered {
+        return false;
+    }
     let mut heap = vk::PhysicalDeviceDescriptorHeapFeaturesEXT::default();
     let mut query = vk::PhysicalDeviceFeatures2::default();
     query.p_next = std::ptr::from_mut(&mut heap).cast::<std::ffi::c_void>();
@@ -582,7 +590,11 @@ pub(super) fn available_features(
             physical,
             exts.iter().any(|name| name == "VK_EXT_descriptor_buffer"),
         ),
-        descriptor_heap: query_descriptor_heap(instance, physical),
+        descriptor_heap: query_descriptor_heap(
+            instance,
+            physical,
+            exts.iter().any(|name| name == "VK_EXT_descriptor_heap"),
+        ),
         pipeline_binary: query_pipeline_binary(
             instance,
             physical,
