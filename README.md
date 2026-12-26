@@ -53,38 +53,27 @@ cargo build --release -p victory
 
 ## Current Status
 
-Measured 2026-12-20 on an i7-14700K, 31 GiB RAM, RTX 4090 (driver 620.85.02), warm shader cache, windowed 80 s loads
-of the intro cutscene at 3840x2160, ray tracing off (`target/loop/w153-ab/0-plain` for the numbers, `target/loop/p4-hair`
-for the picture).
+Measured 2026-12-26 on an i7-14700K, 31 GiB RAM, RTX 4090, warm shader cache, windowed 120 s loads of the intro cutscene at
+3840x2160, ray tracing off (`target/loop/w335-nodict` for the frame times, `target/loop/w352-hair` for the picture).
 
-![The intro cutscene at night: two lit characters with raised hands; her hair is a flat yellow-olive](docs/status/p4-hair-night-street.jpg)
+![The intro cutscene at night: a police officer and the lead, both lit red by the patrol car](docs/status/w352-at90.jpg)
 
-*The presented frame at 64 s. Skin, cloth, the cap, the beard, the street lamp, bokeh and the chromatic vignette are
-lit and resolved. **Her hair is wrong**: flat yellow-olive instead of brown. The hair shader reads a 2560×1440 R8
-render target at `table0+0x1400`. All 3,686,400 texels were zero in the p3 capture. The old dump always printed
-`gpu_written=false` for committed images, so that flag could not establish whether the texture had a writer.
-The cause of the colour difference remains open.*
+*The presented frame at 90 s. The officer's face, badge, shoulder patch and tattoos and the lead's skin and hair are resolved;
+earlier builds stretched the officer's face and drew square holes in the hair.*
 
-- **Stability**: no Xid, no device loss, no GPU timeline freeze in the last 14 loads. The guest crash in
-  `vcruntime140.dll` (a double release of shadow trap counts) is fixed (`VICTORY_SHADOW_TRAP_ONCE`); 1 load in the
-  last 14 died in the older title-side crash at `+0x4e9b54a`. All 921 pipelines a run asked for were made, 0 refused.
-- **What's drawn**: the cutscene plays as a lit 3D scene: G-buffer 91 %, lit 91 %, final 86 % of the frame. The black
-  road of 2026-12-17 is fixed.
-- **What's wrong in the picture**: hair lighting (above). Red pupils in some shots may be the title's retroreflective
-  eye material; unverified.
-- **Frame time**: **10.8 fps steady** (95 ms per frame), up from 4.72 fps on the w92
-  baseline (2026-12-17), still far from the 300 fps target. CPU-bound (GPU busy 62 %, 59.6 ms of GPU work per frame): the
-  title's five job threads spend most of their time in our descriptor-table stamping (`table_stamp` 52.7 ms per frame
-  summed over threads). The top GPU program is a screen-probe ray binning pass at 2.5-3.2 ms per frame; four of the top
-  five compute kernels compile to the driver's 168-register cap with spills.
-- **Run-to-run spread**: identical loads land at ~10-12.5 fps or at ~5.5 fps. The slow mode is the same work done
-  slower, with other processes on the P cores (30 % in one slow run). `scripts/gpu` now moves other jobs' builds to the
-  E cores during a GPU run (`scripts/quiet-host`); not measured yet.
-- **Memory**: host PSS peaks at 19.2 GiB, VRAM at 8.75 GiB, over the long-term budgets (13.5 GiB Series X, 6 GB GTX 1060).
-- **Ray tracing**: opt-in (`VICTORY_HOST_RT=1`), not tested in a full game load.
+- **Stability**: no Xid and no device loss in the loads of 2026-12-26. All 1,615 pipelines the run asked for were made, 0 refused.
+- **Frame time**: **32.1 fps steady** (31.0 ms per frame, 1 % low 22.3 fps), up from 10.8 fps on 2026-12-20. This is about half of the
+  60 fps minimum. GPU-bound: 29.4 ms of GPU work per frame, spread over many pipelines; the dearest one takes 0.9 ms. The
+  scene matters: light shots need about 15 ms of GPU time, heavy ones 37 ms.
+- **What's wrong in the picture**: small square artefacts on the patrol car in some shots, whose cause is not proved. In an ultrawide run
+  (`VICTORY_OUTPUT=3440x1440`) one exterior wall panel was missing; cause unknown.
+- **Memory**: host PSS 14.9 to 15.6 GiB and 12.1 GiB of video memory allocated at 90 s, over the long-term budgets (13.5 GiB
+  Series X, 6 GB GTX 1060).
+- **Run-to-run spread**: other programs on the machine and memory reclaim void many timed loads, so changes are judged by paired
+  A/B inside one load (`--ab-switches`, `--ab-variants`).
+- **Ray tracing**: opt-in and off in every figure above.
 
-Per-run measurements: `docs/status/w136-w137-h3-2026-12-19.md` (w142-w153), `docs/status/hair-p3-2026-12-20.md`,
-`docs/status/w153-mode-spread-2026-12-20.md`, `docs/status/job-thread-hooks-2026-12-20.md`.
+Per-run measurements and the switches behind them: `docs/status/` and `AGENTS.md`.
 
 ---
 
