@@ -194,6 +194,9 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
     - `VICTORY_TAA_WIDTH` (2026-12-26, on only with a `VICTORY_OUTPUT` that is not 16:9; `=0` = the title's 2560) and `VICTORY_PYRAMID_4X3`
       (the same rule; the 4x3 depth pyramid reads all 12 texels, so nothing seen through a gap is culled): CPU-proved only. `VICTORY_OUTPUT` is in the key as the width written, so an
       ultrawide run warms a folder of its own and a normal run's does not move. `docs/ultrawide.md`.
+    - `VICTORY_QUAD_SWIZZLE=1` (2026-12-26, **off**, CPU-proved only, needs a warm): the title's hand-made `ddx`/`ddy` (`ds_swizzle_b32` quad broadcasts) in
+      pixel programs are one quad operation where the quad is together, and share one ballot a block elsewhere. Terrain -12 %, foliage -7 %, ped -1 %
+      SPIR-V instructions; more with `VICTORY_QUAD_KILL=1`. `emitter/quad_swizzle.rs`.
     - `VICTORY_SAMPLE_C_PCF`: z-compare of `image_sample_c*` when `SAMPLER_STATE` is off; it used to return raw depth.
     - `VICTORY_GATHER_LEVEL`, `VICTORY_CS_SAMPLE_GRAD`, `VICTORY_A16_BIAS`, `VICTORY_CUBE_FACE_COORD`.
     - `VICTORY_QUAD_MASK_DYNAMIC` (2026-12-26, **off**, not run yet; not keyed): one quad-mask pixel twin a program, the mask in a push-constant word
