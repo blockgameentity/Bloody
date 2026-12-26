@@ -13,6 +13,9 @@ use crate::phys::vram_shadow::counters;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+#[path = "trace_tables.rs"]
+mod trace_tables;
+
 struct Filter {
     bytes: u64,
     kernels: Vec<String>,
@@ -107,6 +110,7 @@ pub(super) fn after_flush(id: usize, compute: bool, published: bool) {
     // One snapshot for all slots: a range watched from now on asks for lists recorded later (`counters::LOOK_MS`).
     let watch = counters::watching();
     let resolve = if filter.watched && trace_memo::enabled() { trace_memo::resolve } else { trace_memo::look_up };
+    let by_table = filter.watched && trace_tables::enabled();
     for (root, base) in roots {
         if base < 0x10000 {
             continue;
@@ -123,7 +127,10 @@ pub(super) fn after_flush(id: usize, compute: bool, published: bool) {
         let count = crate::list::count_at(base);
         // A table of unknown length is stamped as far as it can be read.
         let known = if filter.watched { max } else { 128 };
-        for slot in 0..max.min(count.unwrap_or(known)).min(256) {
+        let slots = max.min(count.unwrap_or(known)).min(256);
+        let marks = by_table.then(|| trace_tables::marks(base, slots, filter.bytes, &watch));
+        let every = if marks.is_some() { 0 } else { slots };
+        for slot in marks.into_iter().flat_map(trace_tables::slots).chain(0..every) {
             let at = base + slot * 32;
             // SAFETY: max_slots_at limits the scan to complete readable slots.
             let words = unsafe { (at as *const [u32; 8]).read_unaligned() };
@@ -253,6 +260,9 @@ pub(crate) fn counts(out: &mut Vec<(String, u64)>) {
     let pending = PENDING.lock().len() as u64;
     let c = |v: &AtomicU64| v.load(Relaxed);
     for (n, v) in [("pending", pending), ("full", c(&FULL)), ("slice_full", c(&SLICE_FULL)), ("cut", c(&CUT)), ("raw_root", c(&RAW_ROOT))] {
+        out.push((format!("vram_shadow.trace.{n}"), v));
+    }
+    for (n, v) in trace_tables::counts() {
         out.push((format!("vram_shadow.trace.{n}"), v));
     }
 }

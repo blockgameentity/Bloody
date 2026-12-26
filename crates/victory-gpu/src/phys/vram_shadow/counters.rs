@@ -137,6 +137,8 @@ pub(crate) struct Watch {
     ranges: Vec<Watched>,
     /// A bit for every 64 KiB page (folded) that holds bytes of a range: nearly every view is told apart by this alone. Empty: no range.
     pages: Vec<u64>,
+    /// A hash of the ranges' bounds: two watches with the same one hold the same views.
+    names: u64,
 }
 
 fn page_bit(page: u64) -> (usize, u64) {
@@ -151,7 +153,14 @@ impl Watch {
             let (word, bit) = page_bit(page);
             pages[word] |= bit;
         }
-        Watch { ranges, pages }
+        let names = ranges.iter().fold(ranges.len() as u64, |h, r| {
+            [r.start, r.end].iter().fold(h, |h, v| (h.rotate_left(23) ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        });
+        Watch { ranges, pages, names }
+    }
+
+    pub(crate) fn names(&self) -> u64 {
+        self.names
     }
 
     /// Whether `[start, start + len)` lies in a watched range.

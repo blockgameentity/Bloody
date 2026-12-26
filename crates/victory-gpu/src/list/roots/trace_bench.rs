@@ -10,9 +10,9 @@ use crate::phys::vram_shadow::counters;
 const TABLES: u64 = 4;
 const SLOTS: u64 = 12;
 const LISTS: usize = 64;
-/// Bytes from one table to the next in [`arena`], and tables there: six threads, two rounds.
+/// Bytes from one table to the next in [`arena`], and tables there: six threads, up to five rounds.
 const STEP: u64 = 512;
-const ROOM: u64 = 12 * LISTS as u64 * TABLES;
+const ROOM: u64 = 30 * LISTS as u64 * TABLES;
 
 /// Where all tables lie.
 fn arena() -> u64 {
@@ -20,10 +20,11 @@ fn arena() -> u64 {
     *AT.get_or_init(|| (Box::leak(vec![0u8; ((ROOM + 1) * STEP) as usize].into_boxed_slice()).as_ptr() as u64 + STEP - 1) & !(STEP - 1))
 }
 
-fn next_table() -> u64 {
+/// [`TABLES`] tables side by side.
+fn next_tables() -> u64 {
     static USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = USED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    assert!(n < ROOM);
+    let n = USED.fetch_add(TABLES, std::sync::atomic::Ordering::Relaxed);
+    assert!(n + TABLES <= ROOM);
     arena() + n * STEP
 }
 
@@ -39,14 +40,15 @@ pub(crate) fn placed(unordered: bool, address: u64, elements: u32) -> View {
 }
 
 /// `LISTS` lists with [`TABLES`] tables each: constant, placed and resource views, stamped, none of them watched.
-fn lists(first: usize, buffers: &[crate::object::This]) -> Vec<usize> {
+fn lists(first: usize, buffers: &[crate::object::This]) -> Vec<(usize, u64)> {
     (0..LISTS)
         .map(|n| {
             let id = first + n * 0x10;
             let list = id as crate::object::This;
             super::super::clear_list(list);
+            let first = next_tables();
             for t in 0..TABLES {
-                let base = next_table();
+                let base = first + t * STEP;
                 for s in 0..SLOTS {
                     let k = (n as u64 * TABLES + t) * SLOTS + s;
                     let at = base + s * 32;
@@ -61,20 +63,26 @@ fn lists(first: usize, buffers: &[crate::object::This]) -> Vec<usize> {
                 }
                 super::super::set_for(list, true, t as u32, base, true);
             }
-            id
+            (id, first)
         })
         .collect()
 }
 
-fn run(lists: &[usize], calls: usize) -> f64 {
+/// `fresh`: tables of a dispatch that are new at every call (a slot's stamp changes).
+fn run(lists: &[(usize, u64)], calls: usize, fresh: u64) -> f64 {
     let t = std::time::Instant::now();
     for i in 0..calls {
-        after_flush(lists[i % lists.len()], true, true);
+        let (list, first) = lists[i % lists.len()];
+        for n in 0..fresh {
+            // SAFETY: a slot of a table that is this list's alone.
+            unsafe { ((first + n * STEP + 16) as *mut u32).write_volatile(0x1234_0000 + i as u32) };
+        }
+        after_flush(list, true, true);
     }
     t.elapsed().as_nanos() as f64 / calls as f64
 }
 
-fn round(what: &str, buffers: &[usize]) {
+fn round(what: &str, buffers: &[usize], fresh: u64) {
     let threads: Vec<_> = (0..5usize)
         .map(|i| {
             let buffers = buffers.to_vec();
@@ -82,16 +90,16 @@ fn round(what: &str, buffers: &[usize]) {
                 crate::resource::NO_IMPORT_TEST.with(|n| n.set(true));
                 let buffers: Vec<_> = buffers.iter().map(|&b| b as crate::object::This).collect();
                 let own = lists(0x5b_0000 + i * 0x1_0000, &buffers);
-                run(&own, 2_000);
-                run(&own, 40_000)
+                run(&own, 2_000, fresh);
+                run(&own, 40_000, fresh)
             })
         })
         .collect();
     let five = threads.into_iter().map(|t| t.join().unwrap()).fold(0.0, f64::max);
     let buffers: Vec<_> = buffers.iter().map(|&b| b as crate::object::This).collect();
     let own = lists(0x5a_0000, &buffers);
-    run(&own, 2_000);
-    println!("{what}: 1 thread {:.0} ns a dispatch | 5 threads {five:.0} (worst thread)", run(&own, 40_000));
+    run(&own, 2_000, fresh);
+    println!("{what}: 1 thread {:.0} ns a dispatch | 5 threads {five:.0} (worst thread)", run(&own, 40_000, fresh));
 }
 
 #[test]
@@ -105,11 +113,13 @@ fn bench_trace_after_flush() {
     });
     crate::resource::NO_IMPORT_TEST.with(|n| n.set(true));
     let buffers: Vec<usize> = (0..256).map(|_| crate::resource::test_buffer(4096) as usize).collect();
-    round("not armed", &buffers);
+    round("not armed", &buffers, 0);
     // As many watched ranges as w332 had.
     for i in 0..439u64 {
         counters::sighted(0x7320_0000_0000 + i * 0x1_3000, 64, 3_600_000);
     }
     assert!(counters::armed());
-    round("armed", &buffers);
+    for (what, fresh) in [("armed, all four tables as before", 0), ("armed, one table new", 1), ("armed, two new", 2), ("armed, all new", 4)] {
+        round(what, &buffers, fresh);
+    }
 }
