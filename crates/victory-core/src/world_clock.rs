@@ -11,6 +11,8 @@
 //! - **Nothing hangs on it.** Without a present for [`STALL_NS`] of real time the clock runs on at 1/[`STALL_RATE`] of real time until
 //!   the next one. Each such stretch is counted ([`Status::stalls`]): title time after it is no longer `n * step`. Time inside our own
 //!   present (a dump, a picture) is held and does not count ([`hold`]).
+//! - **A present waits for the sound** of the frame before it ([`sound_due`]): the title renders sound in real time, and its cutscenes
+//!   follow the sound it really rendered. So a locked run is no faster than `VICTORY_FRAME_CLOCK_SOUND_MS` allows (30 fps at 10).
 //! - **Waits** ([`Deadline`]): a timeout or `Sleep` up to one step long ends after that much real or title time, whichever is first; a
 //!   longer one is title time.
 //!
@@ -34,6 +36,8 @@ const MARGIN_NS: u64 = 1_000;
 /// Real time without a present after which the clock runs on.
 pub const STALL_NS: u64 = 1_000_000_000;
 pub const STALL_RATE: u64 = 4;
+/// Longest a present waits for the sound of the frame before it ([`sound_due`]).
+const SOUND_WAIT: Duration = Duration::from_millis(250);
 /// Longest nap of a wait before it looks at the clock again.
 const SLICE: Duration = Duration::from_millis(4);
 /// Presents whose title time is kept for work done after the present returned.
@@ -304,6 +308,26 @@ pub fn wall() -> Option<u64> {
     Some(c.wall.load(Acquire) + c.read(step, real_ns(), true).saturating_sub(c.base.load(Acquire)))
 }
 
+/// Title ns at which the sound clock takes its next period; `u64::MAX` = nothing to wait for.
+static SOUND_DUE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The sound clock (`audio_title_clock`) says when its next period is due; `None` = presents do not wait for it.
+pub fn sound_due(at: Option<u64>) {
+    SOUND_DUE.store(at.unwrap_or(u64::MAX), Release);
+}
+
+/// Waits until every period due by `floor` was taken; `false` = `limit` ran out first.
+fn wait_sound(due: &AtomicU64, floor: u64, limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    while due.load(Acquire) <= floor {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_micros(250));
+    }
+    true
+}
+
 /// Present `frame`; `draws_total` = the draws and indirect calls the title recorded so far.
 #[inline]
 pub fn on_present(frame: u64, draws_total: impl Fn() -> u64) {
@@ -313,6 +337,13 @@ pub fn on_present(frame: u64, draws_total: impl Fn() -> u64) {
 }
 
 fn on_present_of(c: &Clock, frame: u64, draws_total: u64) {
+    if c.locked().is_some() && !wait_sound(&SOUND_DUE, c.floor.load(Acquire), SOUND_WAIT) {
+        static LATE: AtomicU64 = AtomicU64::new(0);
+        let late = LATE.fetch_add(1, Relaxed) + 1;
+        if late.is_power_of_two() {
+            tracing::warn!(late, "world clock: a present went on before the sound of the last frame was taken");
+        }
+    }
     let real = real_ns();
     match c.present(frame, draws_total, real, host_ns, wall_ns()) {
         Step::Boot => return,

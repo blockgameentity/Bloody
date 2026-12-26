@@ -182,3 +182,20 @@ fn waits_end_with_and_without_presents() {
     sleep(Duration::from_millis(100));
     assert!(began.elapsed() >= Duration::from_millis(900) && began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
 }
+
+#[test]
+fn a_present_waits_for_the_sound_of_the_frame_before_it() {
+    let due = AtomicU64::new(u64::MAX);
+    assert!(wait_sound(&due, 7, Duration::ZERO), "no sound clock: nothing to wait for");
+    due.store(5, Release);
+    assert!(!wait_sound(&due, 7, Duration::from_millis(5)), "a sound clock that hangs holds a present only so long");
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(20));
+            due.store(8, Release);
+        });
+        let began = Instant::now();
+        assert!(wait_sound(&due, 7, Duration::from_secs(10)));
+        assert!(began.elapsed() >= Duration::from_millis(15), "{:?}", began.elapsed());
+    });
+}
