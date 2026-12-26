@@ -3,15 +3,18 @@
 //! A view names its resources by address. [`super::view`] lets go of the lock of [`VIEWS`] before it answers, so a
 //! caller that then read the resource could read one another thread had just freed. The last release of a resource
 //! calls [`forget`], which takes that lock alone, *before* the resource's `Box` exists again
-//! (`resource::before_free`): under the shared lock, a resource named by a live entry is whole.
+//! (`resource::pin`): under the shared lock, a resource named by a live entry is whole.
 //!
 //! Lock order: [`VIEWS`] is a leaf. [`read_buffers`] takes no lock and releases nothing, and `forget` is called with
 //! no other lock held. Do not call anything here with the lock of [`VIEWS`] held (a waiting writer would stop the
 //! second read). No lock is added: each of these takes the one shared lock the plain lookup took, and holds it for
 //! the one or two resource reads longer.
+//!
+//! What takes longer than a read (making a texture's image) goes on after the lock with a [`Pin`] taken under it.
 
 use super::batch_memo::Bufs;
 use super::*;
+use crate::resource::{ResourceDesc, pin::Pin};
 
 /// The memory and size of the buffers `view` names, `[resource, counter]`; `None` for a texture or no resource.
 /// Only while the resources cannot be freed: under the lock of [`VIEWS`], with the view's entry live.
@@ -43,6 +46,30 @@ fn read_live<R>(words: [u32; 3], read: impl FnOnce(&View) -> R) -> Option<(View,
 /// [`view_of_record`] and the buffers the view names.
 pub(crate) fn view_and_buffers_of_record(words: [u32; 3]) -> Option<(View, Bufs)> {
     read_live(words, read_buffers)
+}
+
+/// [`view_and_buffers_of_record`] and, for a view of a texture, that texture pinned: it can be read until the [`Pin`]
+/// is dropped, whoever releases it meanwhile.
+pub(crate) fn pinned_view_of_record(words: [u32; 3]) -> Option<(View, Bufs, Option<Pin>)> {
+    let (view, (buffers, pin)) = read_live(words, |v| (read_buffers(v), Pin::texture(v.resources()[0] as This)))?;
+    #[cfg(test)]
+    if let Some(then) = AFTER_LOOKUP.take() {
+        then(view.resources()[0]);
+    }
+    Some((view, buffers, pin))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Called once with the resource of the next [`pinned_view_of_record`], the lock let go.
+    pub(crate) static AFTER_LOOKUP: std::cell::Cell<Option<fn(usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`view`] and, for a view of a texture resource, the texture's memory address and description.
+pub(crate) fn view_and_texture(handle: u64) -> Option<(View, Option<(u64, ResourceDesc)>)> {
+    read_live(record_at(handle)?, |v| {
+        crate::resource::texture_memory(v.resources()[0] as This).map(|(at, desc)| (at as u64, desc))
+    })
 }
 
 /// [`view`] and the buffers the view names.

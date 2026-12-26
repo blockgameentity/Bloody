@@ -249,3 +249,43 @@ fn heap_mirroring_preserves_the_fallback_buffer_stamp() {
     assert_eq!(crate::descriptor::record_at(slot), Some(words));
     crate::descriptor::forget(buf as usize);
 }
+
+/// The title releases a texture between a stamp's lookup of its view and the bind that reads it: the stamp reads a
+/// whole resource (it is pinned, `resource::pin`), and the release, on the stamp's own thread here, does not hang.
+#[test]
+fn a_texture_released_inside_its_stamp_is_not_freed_under_it() {
+    use crate::descriptor::live::AFTER_LOOKUP;
+    fn release(key: usize) {
+        let this = key as crate::object::This;
+        assert_eq!(crate::object::slot::<extern "win64" fn(crate::object::This) -> u32>(this, 0x10)(this), 0);
+    }
+    let _serial = crate::test_serial::lock();
+    let _on = On::new();
+    for storage in [false, true] {
+        let desc = ResourceDesc::sampled(28, 64, 64).with_mips_and_flags(1, if storage { 4 } else { 0 });
+        let tex = crate::resource::test_committed(desc);
+        let key = tex as usize;
+        let freed = crate::resource::pin::test_freed(key);
+        // The slot is found only if the bind reads the resource's true description.
+        let view = if storage {
+            crate::pipeline::vulkan::test_seed_storage_slot(key, 0, 77, Some(desc));
+            View::Unordered(key, 0, None)
+        } else {
+            let mem = crate::resource::texture_memory(tex).map(|(p, d)| (p as usize, d));
+            crate::pipeline::vulkan::test_seed_sampled_slot_with(key, Plane::Default, 0, 77, mem);
+            View::Shader(key, None)
+        };
+        let s = Slots::new(2);
+        for i in 0..2 {
+            crate::descriptor::test_record(s.at(i), view.clone());
+        }
+        AFTER_LOOKUP.set(Some(release));
+        stamp_slot(s.at(0));
+        assert!(AFTER_LOOKUP.take().is_none(), "the release ran inside the stamp");
+        assert_eq!(crate::resource::pin::test_freed(key), freed, "freed under the stamp");
+        assert_eq!(word6(s.at(0)) & 0xffff, 77, "storage {storage}: the bind read the resource");
+        assert_eq!(stamp_slot(s.at(1)), Stamp::Nothing, "its views are gone");
+        release(crate::resource::test_buffer(0x100) as usize);
+        assert_eq!(crate::resource::pin::test_freed(key), freed + 1);
+    }
+}

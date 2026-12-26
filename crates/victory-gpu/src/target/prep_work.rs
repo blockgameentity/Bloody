@@ -267,14 +267,18 @@ fn look(slot: u64) {
         C.skipped_claimed.fetch_add(1, Relaxed);
         return;
     };
-    // Claimed: a release of `res` now waits for this make (`prep::dying`), so
-    // if the slot still names it, it is alive until the claim ends.
-    if names(slot) != Some(res) || crate::target::has(res as This) {
+    // Claimed: a release of `res` now waits for this make (`prep::dying`), up to a bound. Pinned: past it, `res` is
+    // still not freed. The pin goes before the claim, so the release that waited frees it itself.
+    let named = crate::descriptor::record_at(slot).and_then(crate::descriptor::live::pinned_view_of_record);
+    let Some((View::Shader(now, _), _, Some(pin))) = named else {
+        C.skipped_other.fetch_add(1, Relaxed);
+        return;
+    };
+    if now != res || crate::target::has(res as This) {
         C.skipped_other.fetch_add(1, Relaxed);
         return;
     }
-    let readable_only = crate::resource::texture_memory(res as This).is_some_and(|(_, d)| !d.gpu_writable());
-    let Some(recorder) = crate::record::shared().filter(|_| readable_only) else {
+    let Some(recorder) = crate::record::shared().filter(|_| !pin.desc().gpu_writable()) else {
         C.skipped_gpu_written.fetch_add(1, Relaxed);
         return;
     };

@@ -86,7 +86,7 @@ fn uav_twin_or(uav: bool, key: usize, view_dxgi: u32, own: Option<ImageInfo>) ->
 
 /// The texture view at `at` (a 32-byte table slot), or `None` for anything else.
 pub(crate) fn image_view(at: u64) -> Option<ImageView> {
-    let view = crate::descriptor::view(at)?;
+    let (view, texture) = crate::descriptor::live::view_and_texture(at)?;
     let w6 = super::record_words(at).map_or(0, |w| w[6]);
     let enc = decode_enc(w6);
     match view {
@@ -118,10 +118,8 @@ pub(crate) fn image_view(at: u64) -> Option<ImageView> {
             })
         }
         View::Shader(r, d) | View::Unordered(r, _, d) => {
-            if crate::resource::buffer_address(r as _).is_some() {
-                return None;
-            }
-            let (ptr, desc) = crate::resource::texture_memory(r as _)?;
+            // `None`: a buffer.
+            let (mem, desc) = texture?;
             let (dim, fmt, width, height, mips, flags) = desc.shape_summary();
             let uav = matches!(view, View::Unordered(..));
             Some(ImageView {
@@ -134,7 +132,7 @@ pub(crate) fn image_view(at: u64) -> Option<ImageView> {
                 mips,
                 flags,
                 view_fmt: d.map_or(0, |d| d[0]),
-                mem: ptr as u64,
+                mem,
                 key: r,
                 aliased: false,
                 gpu_written: crate::hazard::gpu_written(r),

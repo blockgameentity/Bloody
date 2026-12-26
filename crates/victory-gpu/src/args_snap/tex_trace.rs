@@ -43,14 +43,13 @@ fn config() -> &'static Option<Config> {
     })
 }
 
-/// One texture view of a table: `(kind, resource)`, or `None` for anything else.
-fn texture_of(view: &View) -> Option<(&'static str, usize, u32)> {
-    let (kind, r, view_dxgi) = match view {
-        View::Shader(r, d) => ("srv", *r, d.map_or(0, |d| d[0])),
-        View::Unordered(r, _, d) => ("uav", *r, d.map_or(0, |d| d[0])),
-        _ => return None,
-    };
-    crate::resource::buffer_address(r as _).is_none().then_some((kind, r, view_dxgi))
+/// A view of a resource: `(kind, resource, format)`, or `None` for anything else.
+fn resource_of(view: &View) -> Option<(&'static str, usize, u32)> {
+    match view {
+        View::Shader(r, d) => Some(("srv", *r, d.map_or(0, |d| d[0]))),
+        View::Unordered(r, _, d) => Some(("uav", *r, d.map_or(0, |d| d[0]))),
+        _ => None,
+    }
 }
 
 fn record_words(at: u64) -> Option<[u32; 8]> {
@@ -95,7 +94,7 @@ pub(crate) fn dispatch(label: &str, params: &[(u32, u64)]) {
         let Some(end) = crate::resource::readable_end(table) else { continue };
         for slot in 0..(end.saturating_sub(table) / 32).min(160) {
             let at = table + slot * 32;
-            let Some(view) = crate::descriptor::view(at) else { continue };
+            let Some((view, texture)) = crate::descriptor::live::view_and_texture(at) else { continue };
             if let View::Placed(uav, res, desc) = &view {
                 let addr = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
                 let d = crate::resource::ResourceDesc::from_words(*res);
@@ -118,8 +117,8 @@ pub(crate) fn dispatch(label: &str, params: &[(u32, u64)]) {
                 }
                 continue;
             }
-            let Some((kind, r, view_dxgi)) = texture_of(&view) else { continue };
-            let Some((ptr, d)) = crate::resource::texture_memory(r as _) else { continue };
+            let Some((kind, r, view_dxgi)) = resource_of(&view) else { continue };
+            let Some((mem, d)) = texture else { continue };
             let (dim, fmt, w, h, mips, flags) = d.shape_summary();
             if kind == "uav" && cfg.uav_sizes.contains(&(w, h)) {
                 writes_size = Some((w, h, fmt));
@@ -129,7 +128,7 @@ pub(crate) fn dispatch(label: &str, params: &[(u32, u64)]) {
                 let _ = write!(
                     lines,
                     "\n  root {root} table {table:#x} slot {slot} {kind} res={r:#x} dim={dim} fmt={fmt} {w}x{h} mips={mips} flags={flags:#x} view_dxgi={view_dxgi} mem={:#x} stamped_slot={} enc={w6:#x}",
-                    ptr as u64,
+                    mem,
                     w6 & (victory_vulkan::pipeline::SAMPLED_COUNT - 1),
                 );
             }

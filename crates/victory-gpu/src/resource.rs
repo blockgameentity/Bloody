@@ -325,6 +325,8 @@ mod stamp_fill;
 mod stamp_fill_window;
 #[path = "resource/reimport.rs"]
 mod reimport;
+#[path = "resource/pin.rs"]
+pub(crate) mod pin;
 #[path = "resource/window_check.rs"]
 pub(crate) mod window_check;
 #[path = "resource/window_restore.rs"]
@@ -3308,8 +3310,8 @@ struct Resource {
     heap: HeapProperties,
     heap_flags: u32,
     backing: Backing,
+    pins: pin::Pins,
 }
-
 
 
 
@@ -3707,8 +3709,8 @@ pub(crate) fn description_of(this: This) -> Option<ResourceDesc> {
     if this.is_null() {
         return None;
     }
-    // SAFETY: the title passes one of our resources. It outlives the read:
-    // the object is not released from inside its own method.
+    // SAFETY: one of our resources, held by the caller: the title during its
+    // own call, or a `pin::Pin` for one a view names.
     Some(unsafe { (*this.cast::<Resource>()).desc })
 }
 
@@ -3744,7 +3746,7 @@ pub(crate) fn summary(this: This) -> String {
     )
 }
 
-/// A texture's console memory and description; `None` for buffers.
+/// A texture's console memory and description; `None` for buffers. Held by the caller, as [`description_of`].
 pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     if this.is_null() {
         return None;
@@ -3840,22 +3842,11 @@ fn hand_out_resource(
         heap,
         heap_flags,
         backing,
+        pins: pin::Pins::new(),
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
-
-/// The last reference to a resource went: what names it lets go of it, before it is an exclusive `Box` again
-/// (not `Drop`: `descriptor::live` reads a resource under the lock `forget` takes).
-fn before_free(this: This) {
-    let key = this as usize;
-    // A `tex-prep` worker making this texture finishes first, and none starts.
-    crate::target::prep::dying(key);
-    crate::target::retire_resource(key);
-    crate::descriptor::forget(key);
-    crate::target::prep::dead(key);
-}
-
 
 pub(crate) extern "win64" fn create_committed(
     _: This,
@@ -4077,7 +4068,7 @@ extern "win64" fn resource_query(this: This, iid: *const Iid, out: *mut This) ->
     )
 }
 extern "win64" fn resource_release(this: This) -> u32 {
-    object::release_boxed_after::<Resource>(this, before_free)
+    pin::release(this)
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.

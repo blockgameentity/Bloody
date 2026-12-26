@@ -21,8 +21,8 @@
 //!   (bounded by `VICTORY_TEX_PREP_WAIT_MS`, default 100; past it, it goes on
 //!   as before this module and counts `tex_prep.wait_expired`) and looks again,
 //!   so no caller gets an image still being made. A released resource marks its
-//!   key dying first and waits for a worker's claim, so a worker never reads a
-//!   freed resource (a worker claims, then checks that the slot still names it).
+//!   key dying first and waits (bounded) for a worker's claim; a worker claims,
+//!   then pins what the slot names (`resource::pin`), so it is never freed under it.
 //! * **Fresh.** A worker hashes the texture's memory (xxh3 over the span the
 //!   image is made from) before making it. The first stamp that finds the image
 //!   hashes the memory again under the claim; equal = the image is what an

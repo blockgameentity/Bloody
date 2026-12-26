@@ -339,9 +339,9 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
     let _stamp = crate::counters::time(crate::counters::Stage::Stamp);
     let mut memo = super::stamp_memo::Fill::begin(words);
     let decode = crate::counters::time(crate::counters::Stage::ViewDecode);
-    let decoded = crate::descriptor::live::view_and_buffers_of_record(words);
+    let decoded = crate::descriptor::live::pinned_view_of_record(words);
     decode.done();
-    let Some((view, [buffer, _])) = decoded else {
+    let Some((view, [buffer, _], held)) = decoded else {
         return if expected.is_some() { Stamp::Done } else { Stamp::Nothing };
     };
     super::stamp_cbv::note_whole_placed(&view);
@@ -422,7 +422,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
         View::Shader(res, srv_desc) if res != 0 && target_host.is_none() => {
             let view_dxgi = srv_desc.map_or(0, |d| d[0]);
             let plane = crate::target::Plane::from_dxgi(view_dxgi);
-            let desc = crate::resource::description_of(res as super::This);
+            let desc = held.as_ref().map(crate::resource::pin::Pin::desc);
             let shape = resolved_shape(false, srv_desc.as_ref().map(|d| &d[..]), desc.as_ref());
             let first = if plane == crate::target::Plane::Default { srv_desc.map_or(0, |d| committed_mip(crate::resource::first_mip(&d), false)) } else { 0 };
             super::table_shared::note_texture(res, true);
@@ -433,7 +433,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
         }
         View::Unordered(res, _, uav_desc) if res != 0 && target_host.is_none() => {
             let view_dxgi = uav_desc.map_or(0, |d| d[0]);
-            let desc = crate::resource::description_of(res as super::This);
+            let desc = held.as_ref().map(crate::resource::pin::Pin::desc);
             let shape = resolved_shape(true, uav_desc.as_ref().map(|d| &d[..]), desc.as_ref());
             let first = uav_desc.map_or(0, |d| committed_mip(uav_first_mip(&d), true));
             super::table_shared::note_texture(res, true);

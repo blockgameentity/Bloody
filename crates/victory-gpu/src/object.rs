@@ -201,12 +201,12 @@ thread_local! {
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
-    release_boxed_after::<T>(this, |_| {})
+    release_boxed_after::<T>(this, |_| true)
 }
 
 /// [`release_boxed`] that calls `before` when the last reference went, while the object is still whole and shared:
-/// what other threads find the object by must go there, not in `Drop`, which runs under an exclusive `Box`.
-pub(crate) fn release_boxed_after<T>(this: This, before: impl FnOnce(This)) -> u32 {
+/// what other threads find the object by must go there, not in `Drop`. `false`: `before` took over freeing it.
+pub(crate) fn release_boxed_after<T>(this: This, before: impl FnOnce(This) -> bool) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
@@ -221,7 +221,7 @@ pub(crate) fn release_boxed_after<T>(this: This, before: impl FnOnce(This)) -> u
                     data.remove(&key);
                 }
             }
-            before(this);
+            if !before(this) { return 0; }
             #[cfg(test)]
             if let Some(look) = BEFORE_BOX.get() {
                 look(address);

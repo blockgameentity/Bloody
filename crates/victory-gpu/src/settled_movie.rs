@@ -54,9 +54,10 @@ pub(crate) fn after_quad(this: crate::object::This, count: u32, instances: u32) 
         .into_iter().find(|&(root, _)| root == 0) else { return };
     let planes = [1, 2, 3].map(|slot| {
         use crate::descriptor::View;
-        let desc = match crate::descriptor::view(table.checked_add(slot * 32)?)? {
+        let (view, texture) = crate::descriptor::live::view_and_texture(table.checked_add(slot * 32)?)?;
+        let desc = match view {
             View::Placed(false, words, _) => crate::resource::ResourceDesc::from_words(words),
-            View::Shader(resource, _) => crate::resource::texture_memory(resource as _)?.1,
+            View::Shader(..) => texture?.1,
             _ => return None,
         };
         let (dim, fmt, width, height, _, _) = desc.shape_summary();
