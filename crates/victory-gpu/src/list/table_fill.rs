@@ -13,6 +13,9 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 
+#[path = "table_fill_ahead.rs"]
+mod ahead;
+
 /// Total entries across all sets (same 65,536-slot budget as before).
 const ENTRIES: usize = 1 << 16;
 /// 4-way set-associative: 4 slots x 16 bytes = 64 bytes (one cache line per set).
@@ -73,18 +76,20 @@ impl Set {
 struct AlignedBool(AtomicBool);
 
 #[repr(align(64))]
-struct AlignedCounts([AtomicU64; 4]);
+struct AlignedCounts([AtomicU64; NAMES.len()]);
 
 static SETS_ARR: [Set; SETS] = [const { Set::new() }; SETS];
 /// Separate read-mostly line so `hooked()` never bounces against `COUNTS` writes.
 static HOOKED: AlignedBool = AlignedBool(AtomicBool::new(false));
-static COUNTS: AlignedCounts = AlignedCounts([const { AtomicU64::new(0) }; 4]);
-const NAMES: [&str; 4] = ["noted", "used", "absent", "unnoted"];
+static COUNTS: AlignedCounts = AlignedCounts([const { AtomicU64::new(0) }; NAMES.len()]);
+const NAMES: [&str; 6] = ["noted", "used", "absent", "unnoted", "ahead_hit", "ahead_miss"];
 enum C {
     Noted,
     Used,
     Absent,
     Unnoted,
+    AheadHit,
+    AheadMiss,
 }
 
 #[inline]
@@ -156,7 +161,7 @@ fn pick_victim(set: &Set, frame: u64) -> usize {
 }
 
 thread_local! {
-    static HERE: [std::cell::Cell<u32>; 4] = const { [const { std::cell::Cell::new(0) }; 4] };
+    static HERE: [std::cell::Cell<u32>; NAMES.len()] = const { [const { std::cell::Cell::new(0) }; NAMES.len()] };
 }
 
 /// Counted per thread and added in batches (one shared line per table bind on every
@@ -199,6 +204,15 @@ pub extern "win64" fn note(_block: u64, layout: u64, table: u64) {
     // SAFETY: the layout the title's fill is about to read, title data.
     let count = u64::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
     note_count_inner(table, count);
+    if ahead::enabled() {
+        let (next, hit) = ahead::step(layout, table, count);
+        if let Some(next) = next {
+            ahead::fetch_to_write(&SETS_ARR[set_index(next)]);
+        }
+        if let Some(hit) = hit {
+            add(if hit { C::AheadHit } else { C::AheadMiss });
+        }
+    }
 }
 
 #[inline]
