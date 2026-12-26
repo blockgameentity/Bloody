@@ -27,6 +27,7 @@ pub mod gpu_strikes;
 pub mod hot_pipelines;
 pub mod inrun;
 pub mod inrun_report;
+pub mod inrun_total;
 pub mod host_notes;
 pub mod hot_shaders;
 pub mod idle_probe;

@@ -35,6 +35,8 @@ pub struct Row {
 #[derive(Clone, Debug, Default)]
 pub struct Section {
     pub head: Vec<String>,
+    /// The variants' result: sums over a cycle (`inrun_total`). The variant rows below are attribution.
+    pub totals: Vec<crate::inrun_total::Total>,
     pub rows: Vec<Row>,
     pub notes: Vec<String>,
 }
@@ -190,6 +192,7 @@ impl Section {
         for (i, v) in d.switches.iter().enumerate() {
             out.head.push(format!("s{} = {v} (switches: blocks of {} frames, {} not measured)", i + 1, d.switch_block, d.settle));
         }
+        out.totals = crate::inrun_total::totals(d, &mut out.notes);
         variants(d, &mut out);
         if !d.switches.is_empty() {
             switches(d, crit, from_s, &mut out);
@@ -209,6 +212,7 @@ impl Section {
 
     pub fn lines(&self) -> Vec<String> {
         let mut out: Vec<String> = self.head.iter().map(|l| format!("ab            {l}")).collect();
+        out.extend(self.totals.iter().map(crate::inrun_total::Total::line));
         for r in &self.rows {
             let s = &r.stat;
             let binds = if r.kind == "variant" { format!(", intervals {}/{}", r.binds.0, r.binds.1) } else { String::new() };
@@ -235,15 +239,16 @@ impl Section {
                     "base_intervals": r.binds.0, "arm_intervals": r.binds.1})
             })
             .collect();
-        json!({"head": self.head, "rows": rows, "notes": self.notes})
+        let totals: Vec<Value> = self.totals.iter().map(crate::inrun_total::Total::json).collect();
+        json!({"head": self.head, "totals": totals, "rows": rows, "notes": self.notes})
     }
 
     /// `delta ab` for every row the previous report's `ab` section also has (same key and arm variables).
     pub fn vs_lines(&self, prev: &Value) -> Vec<String> {
-        let Some(rows) = prev.get("ab").and_then(|a| a.get("rows")).and_then(Value::as_array) else {
-            return Vec::new();
-        };
-        self.rows
+        let list = |of: &str| prev.get("ab").and_then(|a| a.get(of)).and_then(Value::as_array).cloned().unwrap_or_default();
+        let (rows, totals) = (list("rows"), list("totals"));
+        let totals = self.totals.iter().filter_map(|t| t.vs_line(&totals));
+        let rows = self.rows
             .iter()
             .filter_map(|r| {
                 let p = rows.iter().find(|p| p["kind"] == r.kind && p["key"] == r.key.as_str() && p["env"] == r.arm_env.as_str())?;
@@ -257,8 +262,8 @@ impl Section {
                     r.stat.change_pct,
                     r.stat.verdict.text()
                 ))
-            })
-            .collect()
+            });
+        totals.chain(rows).collect()
     }
 }
 
@@ -324,7 +329,7 @@ mod tests {
         assert_eq!(row("switch", "crit hooks").stat.verdict, stats::Verdict::Faster);
         assert_eq!(row("switch", "t.table_stamp").stat.verdict, stats::Verdict::NotToldApart);
         let prev = json!({ "ab": s.json() });
-        assert_eq!(s.vs_lines(&prev).len(), s.rows.len());
+        assert_eq!(s.vs_lines(&prev).len(), s.rows.len() + s.totals.len());
         assert!(s.lines().iter().any(|l| l.contains("CS_Sim") && l.contains("slower")), "{:?}", s.lines());
         assert!(Section::load(Path::new("/nonexistent/ab-run-0.tsv"), None).notes[0].starts_with("no run file"));
     }

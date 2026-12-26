@@ -14,6 +14,7 @@ use victory_core::ab::{self, Arm, Schedule, file::RunData};
 
 pub(crate) mod switches;
 pub(crate) mod variants;
+pub(crate) mod frames;
 pub(crate) mod interface;
 mod list;
 pub(crate) use list::{frame_now, frame_scope, list_reset, list_scope, scoped_frame};

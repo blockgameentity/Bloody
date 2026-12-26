@@ -89,3 +89,10 @@ scripts/load --warm ab-first -- --for 240 --ab-switch-block 20 \
 ```
 
 Then `rg '^ab ' target/loop/ab-first/report.txt`. `s1` (the null arm) must read `not told apart`.
+
+## Totals are the result (2026-12-26)
+
+`ab total`, `ab family` and `ab total frame` (`victory-harness/src/inrun_total.rs`) sum a cycle before they compare the arms. Time that
+overlap moves between two programs stays inside the sum; a program's own row can be wrong by 10 % either way. The change is the 20 % trimmed
+mean of the cycles' differences in ms/frame with Yuen's interval (`stats::change`). The run file's `frame` lines
+(`victory-gpu/src/ab/frames.rs`) hold the busy time of the graphics queue per cycle and arm, the first frame of each arm left out.

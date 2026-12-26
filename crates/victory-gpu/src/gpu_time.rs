@@ -179,7 +179,7 @@ impl Window {
 }
 
 /// Exact union duration (ns) of possibly out-of-order, overlapping `(first, last)` intervals.
-fn union_merged_ns(spans: &mut [(u64, u64)]) -> u64 {
+pub(crate) fn union_merged_ns(spans: &mut [(u64, u64)]) -> u64 {
     if spans.is_empty() {
         return 0;
     }
@@ -248,6 +248,9 @@ fn charge(pool: &TimestampPool, ticks: &mut Vec<u64>, compute: bool, value: u64,
         crate::draw_stats::add(frame, &spans, lost);
     }
     if let Some((first, last)) = span {
+        if arms && !compute {
+            crate::ab::frames::span(frame, first, last);
+        }
         let duration_us = if per_buffer {
             last.saturating_sub(first) / 1000
         } else {

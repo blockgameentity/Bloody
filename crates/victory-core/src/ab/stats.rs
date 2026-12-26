@@ -65,15 +65,9 @@ fn median(v: impl Iterator<Item = f64>) -> f64 {
     if v.len() % 2 == 1 { v[mid] } else { (v[mid - 1] + v[mid]) / 2.0 }
 }
 
-/// Lower is better (milliseconds): `(a, b)` per cycle, `a` the base. Pairs with a value `<= 0` are left out.
-pub fn paired(pairs: &[(f64, f64)]) -> Option<Paired> {
-    let used: Vec<(f64, f64)> = pairs.iter().copied().filter(|&(a, b)| a > 0.0 && b > 0.0).collect();
-    let n = used.len();
-    if n == 0 {
-        return None;
-    }
-    let mut d: Vec<f64> = used.iter().map(|(a, b)| (b / a).ln()).collect();
-    d.sort_by(f64::total_cmp);
+/// The trimmed mean of the sorted `d` and half its 95 % interval (Yuen: Student's t over the winsorized variance).
+fn trimmed(d: &[f64]) -> (f64, f64) {
+    let n = d.len();
     // Under `MIN_PAIRS` there is no verdict anyway: every pair counts.
     let cut = if n < MIN_PAIRS { 0 } else { (n as f64 * TRIM) as usize };
     let kept = &d[cut..n - cut];
@@ -86,8 +80,11 @@ pub fn paired(pairs: &[(f64, f64)]) -> Option<Paired> {
     } else {
         t95(kept.len() - 1) * (var * (n as f64 - 1.0) / (kept.len() * (kept.len() - 1)) as f64).sqrt()
     };
-    let pct = |x: f64| (x.exp() - 1.0) * 100.0;
-    let verdict = if n < MIN_PAIRS {
+    (mean, half)
+}
+
+fn verdict(pairs: usize, mean: f64, half: f64) -> Verdict {
+    if pairs < MIN_PAIRS {
         Verdict::TooFewPairs
     } else if mean + half < 0.0 {
         Verdict::Faster
@@ -95,7 +92,49 @@ pub fn paired(pairs: &[(f64, f64)]) -> Option<Paired> {
         Verdict::Slower
     } else {
         Verdict::NotToldApart
+    }
+}
+
+/// A change in the values' own unit, for sums of a cycle (`b - a`), where the parts must add up.
+#[derive(Clone, Copy, Debug)]
+pub struct Change {
+    pub pairs: usize,
+    /// Trimmed mean of the base's values.
+    pub base: f64,
+    /// Trimmed mean of the pairs' differences and its 95 % interval.
+    pub change: f64,
+    pub low: f64,
+    pub high: f64,
+    pub verdict: Verdict,
+}
+
+/// As [`paired`], of the differences and not of the ratios.
+pub fn change(pairs: &[(f64, f64)]) -> Option<Change> {
+    let used: Vec<(f64, f64)> = pairs.iter().copied().filter(|&(a, b)| a > 0.0 && b > 0.0).collect();
+    if used.is_empty() {
+        return None;
+    }
+    let of = |value: fn(&(f64, f64)) -> f64| {
+        let mut v: Vec<f64> = used.iter().map(value).collect();
+        v.sort_by(f64::total_cmp);
+        trimmed(&v)
     };
+    let (mean, half) = of(|(a, b)| b - a);
+    let base = of(|p| p.0).0;
+    Some(Change { pairs: used.len(), base, change: mean, low: mean - half, high: mean + half, verdict: verdict(used.len(), mean, half) })
+}
+
+/// Lower is better (milliseconds): `(a, b)` per cycle, `a` the base. Pairs with a value `<= 0` are left out.
+pub fn paired(pairs: &[(f64, f64)]) -> Option<Paired> {
+    let used: Vec<(f64, f64)> = pairs.iter().copied().filter(|&(a, b)| a > 0.0 && b > 0.0).collect();
+    let n = used.len();
+    if n == 0 {
+        return None;
+    }
+    let mut d: Vec<f64> = used.iter().map(|(a, b)| (b / a).ln()).collect();
+    d.sort_by(f64::total_cmp);
+    let (mean, half) = trimmed(&d);
+    let pct = |x: f64| (x.exp() - 1.0) * 100.0;
     Some(Paired {
         pairs: n,
         a: median(used.iter().map(|p| p.0)),
@@ -103,7 +142,7 @@ pub fn paired(pairs: &[(f64, f64)]) -> Option<Paired> {
         change_pct: pct(mean),
         low_pct: pct(mean - half),
         high_pct: pct(mean + half),
-        verdict,
+        verdict: verdict(n, mean, half),
     })
 }
 
@@ -160,6 +199,19 @@ mod tests {
         let p = paired(&v).unwrap();
         assert_eq!(p.verdict, Verdict::Faster, "{p:?}");
         assert!((p.change_pct + 3.0).abs() < 2.0 && p.high_pct - p.low_pct < 6.0, "{p:?}");
+    }
+
+    #[test]
+    fn a_change_in_milliseconds_is_bounded_and_survives_stalls() {
+        let mut pairs: Vec<(f64, f64)> = run(1.0, 11, 300).into_iter().map(|(a, b)| (a, a - 0.2 + (b - a) / 20.0)).collect();
+        for p in pairs.iter_mut().step_by(12) {
+            p.1 += 40.0;
+        }
+        let c = change(&pairs).unwrap();
+        assert_eq!((c.pairs, c.verdict), (300, Verdict::Faster), "{c:?}");
+        assert!((c.change + 0.2).abs() < 0.01 && c.low < c.change && c.change < c.high, "{c:?}");
+        assert_eq!(change(&pairs[1..5]).unwrap().verdict, Verdict::TooFewPairs);
+        assert!(change(&[(0.0, 1.0)]).is_none());
     }
 
     #[test]

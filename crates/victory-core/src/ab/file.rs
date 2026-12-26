@@ -46,6 +46,9 @@ pub struct RunData {
     /// `(hash, cycle, arm)` -> `(gpu ms, intervals)`.
     pub samples: BTreeMap<(String, u64, usize), (f64, u64)>,
     pub fallbacks: BTreeMap<(String, usize), Fallbacks>,
+    /// `(cycle, arm)` -> `(ms the graphics queue was busy, frames)`: every pipeline of the arm's frames, listed or
+    /// not. Older run files have none.
+    pub frames: BTreeMap<(u64, usize), (f64, u64)>,
     /// Why the arm of a hash was refused.
     pub refusals: BTreeMap<(String, usize), String>,
     pub blocks: Vec<Block>,
@@ -66,6 +69,9 @@ impl RunData {
         }
         for ((h, cycle, arm), (ms, n)) in &self.samples {
             let _ = writeln!(t, "sample\t{h}\t{cycle}\t{arm}\t{ms:.6}\t{n}");
+        }
+        for ((cycle, arm), (ms, n)) in &self.frames {
+            let _ = writeln!(t, "frame\t{cycle}\t{arm}\t{ms:.6}\t{n}");
         }
         for ((h, arm), f) in &self.fallbacks {
             let _ = writeln!(t, "fallback\t{h}\t{arm}\t{}\t{}\t{}\t{}", f.pending, f.missing, f.identical, f.refused);
@@ -110,6 +116,9 @@ impl RunData {
                 let key = ((*f.get(1)?).to_owned(), num(2)?, num(3)? as usize);
                 self.samples.insert(key, (f.get(4)?.parse().ok()?, num(5)?));
             }
+            "frame" => {
+                self.frames.insert((num(1)?, num(2)? as usize), (f.get(3)?.parse().ok()?, num(4)?));
+            }
             "fallback" => {
                 let v = Fallbacks { pending: num(3)?, missing: num(4)?, identical: num(5)?, refused: num(6)? };
                 self.fallbacks.insert(((*f.get(1)?).to_owned(), num(2)? as usize), v);
@@ -153,6 +162,7 @@ mod tests {
         let mut d = RunData { variants: vec!["VICTORY_GVN_ROOT=0".into()], variant_block: 1, switches: vec!["VICTORY_BIND_FACTS=0".into()], switch_block: 60, settle: 5, ..Default::default() };
         d.hashes.insert("ab12".into(), "CS_X".into());
         d.samples.insert(("ab12".into(), 3, 1), (1.5, 4));
+        d.frames.insert((3, 1), (210.5, 7));
         d.fallbacks.insert(("ab12".into(), 1), Fallbacks { pending: 2, missing: 1, identical: 0, refused: 0 });
         d.refusals.insert(("ab12".into(), 1), "pixel ab12: input location 5".into());
         d.blocks.push(Block { cycle: 0, arm: 1, first: 60, last: 114, frames: 55, wall_ns: 1_000_000, at_s: 1.0, timers: vec![("table_stamp".into(), 5, 2)] });

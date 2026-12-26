@@ -32,6 +32,7 @@ mod gpu_strikes;
 mod hot_pipelines;
 mod inrun;
 mod inrun_report;
+mod inrun_total;
 mod host_notes;
 mod hot_shaders;
 mod idle_probe;

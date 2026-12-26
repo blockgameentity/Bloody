@@ -24,6 +24,7 @@ pub(crate) struct Plan {
     slots: Mutex<Vec<Arc<dyn Reported>>>,
     handles: RwLock<HashMap<u64, (Arc<str>, usize)>>,
     samples: Mutex<BTreeMap<(Arc<str>, u64, usize), (f64, u64)>>,
+    pub(super) frames: super::frames::Frames,
 }
 
 /// How an arm's pipeline came out.
@@ -140,7 +141,7 @@ impl Plan {
             return Err(format!("{} names no shader hash (8 digits or more each)", ab::HASHES_ENV));
         }
         let schedule = Schedule::new(arms.len() + 1, block);
-        Ok(Self { arms, hashes, schedule, slots: Default::default(), handles: Default::default(), samples: Default::default() })
+        Ok(Self { arms, hashes, schedule, slots: Default::default(), handles: Default::default(), samples: Default::default(), frames: Default::default() })
     }
 
     pub(crate) fn lists(&self, hash: &str) -> bool {
@@ -196,6 +197,7 @@ impl Plan {
         for ((hash, cycle, arm), v) in self.samples.lock().iter() {
             d.samples.insert((hash.to_string(), *cycle, *arm), *v);
         }
+        d.frames = self.frames.sums();
     }
 }
 
