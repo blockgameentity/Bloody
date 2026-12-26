@@ -33,6 +33,7 @@ static C_GAP: AtomicU64 = AtomicU64::new(0);
 static C_BYTES: AtomicU64 = AtomicU64::new(0);
 static C_CAPPED: AtomicU64 = AtomicU64::new(0);
 static C_OUTRANKED: AtomicU64 = AtomicU64::new(0);
+static C_DISPLACED_ON_HOME: AtomicU64 = AtomicU64::new(0);
 
 /// A shadow younger than this is left alone: its creation publishes the window after the gate is released.
 const SETTLE_MS: u128 = 1000;
@@ -126,6 +127,28 @@ pub(super) fn check(sh: &Arc<Shadow>) {
     }
 }
 
+/// Read-only check right before an `EdgeWrite` demotion so a displaced window is never hidden by `Outcome::Home`.
+pub(super) fn note_displaced_on_home(sh: &Arc<Shadow>) {
+    if !applies_in(mode(), sh.scratch) || !sh.life.is_live() {
+        return;
+    }
+    let (start, len) = (sh.plan.start, sh.plan.len());
+    if let Some(Window::Displaced { at, by }) = window_state(start, len, sh.buf.buffer, sh.buf.first()) {
+        let n = C_DISPLACED_ON_HOME.fetch_add(1, Relaxed);
+        if n < 24 {
+            tracing::info!(
+                start = format_args!("{start:#x}"),
+                len,
+                at = format_args!("{at:#x}"),
+                by = ?by.map(|(a, b, buf, dev)| format!("{a:#x}..{b:#x} buffer={buf:#x} device={dev:#x}")),
+                shadow = format_args!("{:#x}", sh.buf.first()),
+                age_ms = sh.born.elapsed().as_millis() as u64,
+                "VICTORY_VRAM_SHADOW: window was displaced when EdgeWrite sent the shadow home"
+            );
+        }
+    }
+}
+
 pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     crate::resource::window_hold::counts(out);
     for (n, v) in [
@@ -138,6 +161,7 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
         ("gone_meanwhile", &C_GONE),
         ("capped", &C_CAPPED),
         ("outranked", &C_OUTRANKED),
+        ("displaced_on_home", &C_DISPLACED_ON_HOME),
     ] {
         out.push((format!("vram_shadow.window.{n}"), v.load(Relaxed)));
     }

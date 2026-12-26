@@ -187,7 +187,7 @@ fn note_steady(ranges: &mut smallvec::SmallVec<[(u64, u64); 8]>, frame: u64, rea
     false
 }
 
-fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg, program: Option<Option<&std::sync::Arc<str>>>) -> quiet::Quiet {
+pub(super) fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg, program: Option<Option<&std::sync::Arc<str>>>) -> quiet::Quiet {
     if ranges.is_empty() || !ranges.iter().any(|&(s, l)| s >= 0x10000 && cfg.is_candidate_len(l)) {
         return quiet::Quiet::Always;
     }
@@ -224,6 +224,9 @@ fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg, program:
             if of.read_back && len <= cfg.wide_max {
                 counting |= wide::note_read_back(start, len, frame);
             }
+            if cands::on() && serves(start, len) {
+                continue;
+            }
             let made = if listed { cfg.admits(&of, len) } else { None };
             wide = made == Some(Made::Wide);
             if made.is_none() || wide && wide::refused(start, len) {
@@ -232,7 +235,7 @@ fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg, program:
                 }
                 continue;
             }
-        } else if len < cfg.min_bytes || cfg.small_only {
+        } else if len < cfg.min_bytes || cfg.small_only || cands::on() && serves(start, len) {
             continue;
         }
         any_cand = true;

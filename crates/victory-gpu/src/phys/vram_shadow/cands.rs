@@ -58,7 +58,17 @@ pub(super) fn watch_starts(start: u64, len: u64, wide: bool) -> bool {
     true
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: the switch, on this thread only.
+    pub(super) static TEST_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(super) fn on() -> bool {
+    #[cfg(test)]
+    if TEST_ON.with(std::cell::Cell::get) {
+        return true;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_CANDS_EXPIRE").is_some_and(|v| v == "1"))
 }
@@ -158,6 +168,74 @@ mod tests {
             c.seen.keys().collect::<Vec<_>>(),
             vec![&R],
             "a ripe one waits for the worker"
+        );
+    }
+
+    #[test]
+    fn a_served_large_shadow_is_skipped_only_with_cands_expire() {
+        let _serial = crate::test_serial::lock();
+        let (start, len) = (0x7a90_0001_550u64, 1_536_000u64);
+        let old_ticks = super::super::life::TEST_NO_TICKS.swap(true, Relaxed);
+        let old_snap = super::super::PUBLISHED.load_full();
+        let old_seen = std::mem::take(&mut super::super::CANDS.lock().seen);
+        struct Guard {
+            old_ticks: bool,
+            old_snap: std::sync::Arc<super::super::table::Snapshot>,
+            old_seen: Option<std::collections::HashMap<(u64, u64), Cand>>,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                TEST_ON.with(|c| c.set(false));
+                if let Some(seen) = self.old_seen.take() {
+                    super::super::CANDS.lock().seen = seen;
+                }
+                let _reg = super::super::REG.lock();
+                super::super::publish(self.old_snap.as_ref().clone());
+                super::super::life::TEST_NO_TICKS.store(self.old_ticks, Relaxed);
+            }
+        }
+        let _guard = Guard { old_ticks, old_snap: old_snap.clone(), old_seen: Some(old_seen) };
+        let plan = super::super::plan::Plan::of(start, len, 4096, 1 << 30, 1).unwrap();
+        {
+            let _reg = super::super::REG.lock();
+            super::super::publish(old_snap.with(plan, 9_999_001).unwrap());
+        }
+        let cfg = super::super::range_cfg();
+        TEST_ON.with(|c| c.set(true));
+        crate::frame::test_advance();
+        super::super::notes::test_clear_seen();
+        super::super::notes::note_ranges_with(0, &[(start, len)], cfg, None);
+        assert!(
+            !super::super::CANDS.lock().seen.contains_key(&(start, len)),
+            "live shadow must not churn CANDS or attempts.overlap under CANDS_EXPIRE"
+        );
+        TEST_ON.with(|c| c.set(false));
+        crate::frame::test_advance();
+        super::super::notes::test_clear_seen();
+        super::super::notes::note_ranges_with(0, &[(start, len)], cfg, None);
+        assert!(
+            super::super::CANDS.lock().seen.contains_key(&(start, len)),
+            "default behavior is unchanged with CANDS_EXPIRE off"
+        );
+    }
+
+    #[test]
+    fn obstructed_reports_true_when_budget_is_full() {
+        let _serial = crate::test_serial::lock();
+        let (start, len) = (0x7a91_0001_550u64, 1_536_000u64);
+        assert!(
+            !super::super::life::obstructed(start, len, false),
+            "fresh range should not be obstructed when budget has room"
+        );
+        let old_bytes = {
+            let mut reg = super::super::REG.lock();
+            std::mem::replace(&mut reg.bytes, super::super::budget::budget())
+        };
+        let blocked = super::super::life::obstructed(start, len, false);
+        super::super::REG.lock().bytes = old_bytes;
+        assert!(
+            blocked,
+            "full budget must obstruct so ripe candidates do not re-arm the trace"
         );
     }
 }

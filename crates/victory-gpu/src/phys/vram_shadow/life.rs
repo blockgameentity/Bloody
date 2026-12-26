@@ -166,11 +166,18 @@ fn plan_for(start: u64, len: u64, by: By) -> Result<Plan, super::plan::Refuse> {
     }
 }
 
+fn over_budget(reg: &super::Reg, len: u64, small: bool) -> bool {
+    reg.bytes + len > budget() || (small && reg.by_id.values().filter(|s| s.plan.is_small()).count() >= super::small_cap())
+}
+
 /// Whether [`create`] would refuse the range at once, for what is known without touching it (no counter, no log).
 pub(super) fn obstructed(start: u64, len: u64, wide: bool) -> bool {
     let Ok(plan) = plan_for(start, len, if wide { By::Wide } else { By::Lists }) else { return true };
-    let banned = REG.lock().banned.blocks(plan.start, plan.end, super::bans::now_ms());
-    banned || !PUBLISHED.load().overlapping(start, len).is_empty() || standing::would_block(&plan) || super::screen::would_ban(start, len, plan.is_small())
+    let (banned, full) = {
+        let reg = REG.lock();
+        (reg.banned.blocks(plan.start, plan.end, super::bans::now_ms()), over_budget(&reg, len, plan.is_small()))
+    };
+    banned || full || !PUBLISHED.load().overlapping(start, len).is_empty() || standing::would_block(&plan) || super::screen::would_ban(start, len, plan.is_small())
 }
 
 pub(super) fn create(start: u64, len: u64, by: By) -> Result<(), Why> {
@@ -185,7 +192,7 @@ pub(super) fn create(start: u64, len: u64, by: By) -> Result<(), Why> {
         if !may_create(true, banned, overlaps) {
             return refuse(if banned { Why::Banned } else { Why::Overlap });
         }
-        if reg.bytes + len > budget() || (plan.is_small() && reg.by_id.values().filter(|s| s.plan.is_small()).count() >= super::small_cap()) {
+        if over_budget(&reg, len, plan.is_small()) {
             return refuse(Why::Budget);
         }
     }
@@ -460,6 +467,7 @@ fn tick() {
         drop(gate);
         C_EDGE_CHECKS.fetch_add(1, Relaxed);
         if outcome == Outcome::Home {
+            super::window::note_displaced_on_home(&sh);
             demote(&sh, Cause::EdgeWrite, true);
         } else {
             super::window::check(&sh);
