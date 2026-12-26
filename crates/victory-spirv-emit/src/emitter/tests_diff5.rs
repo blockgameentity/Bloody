@@ -36,12 +36,16 @@ fn sopc(op: u32, ssrc0: u32, ssrc1: u32) -> Vec<u32> {
 }
 
 fn run_emitted(parts: &[Vec<u32>]) -> (u32, u32, u32) {
+    run_emitted_at(true, parts)
+}
+
+fn run_emitted_at(wave64: bool, parts: &[Vec<u32>]) -> (u32, u32, u32) {
     let mut words: Vec<u32> = parts.iter().flatten().copied().collect();
     words.push(0xBF81_0000);
     let program = NativeProgram {
         float_mode: None,
         stage: HwStage::Cs,
-        wave64: true,
+        wave64,
         vgprs: 8,
         layout: vec![],
         used: vec![],
@@ -436,7 +440,8 @@ fn differential_scalar_sopk_cselect_and_bfe64() {
     //    s_andn2_wrexec_{b32,b64}, s_wqm_{b32,b64}
     // s_and_saveexec_b32 (0x3c) & s_or_saveexec_b32 (0x3d): saves old exec_lo to dst
     for &(name, op) in &[("s_and_saveexec_b32", 0x3cu32), ("s_or_saveexec_b32", 0x3du32)] {
-        let (saved, _, _) = run_emitted(&[
+        // The mask of a wave32 program: under wave64 these name half an EXEC, whose register holds the lane's bit.
+        let (saved, _, _) = run_emitted_at(false, &[
             smov(126, 0x1234_5678),
             smov(S0, 0x0f0f_0f0f),
             sop1(op, SDST, S0),
@@ -459,7 +464,7 @@ fn differential_scalar_sopk_cselect_and_bfe64() {
         }
     }
     // s_andn2_wrexec_b32 (0x47) & s_andn2_wrexec_b64 (0x3a): D = S0 & ~EXEC; EXEC = D
-    let (g32, _, _) = run_emitted(&[
+    let (g32, _, _) = run_emitted_at(false, &[
         smov(126, 0x00ff_00ff),
         smov(S0, 0xffff_1234),
         sop1(0x47, SDST, S0),

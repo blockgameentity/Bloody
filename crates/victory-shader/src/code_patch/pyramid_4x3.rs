@@ -1,4 +1,4 @@
-//! `VICTORY_PYRAMID_4X3=1` (off by default): the 4x3 start of the depth pyramid reads all 12 depth
+//! `VICTORY_PYRAMID_4X3=1` (off by default, NOT PROVED: its tests are unfinished): the 4x3 start of the depth pyramid reads all 12 depth
 //! texels of a tile.
 //!
 //! `depth_pyramid:CS_InitDepthPyramid4x3` (ours 3935a8f814c8dd55) and
