@@ -95,6 +95,7 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     for (n, c) in KINDS.iter().zip(&COUNTS) {
         out.push((format!("vram_shadow.attempts.{n}"), c.load(Relaxed)));
     }
+    super::cands::counts(out);
     out.push(("vram_shadow.unripe".into(), UNRIPE.load(Relaxed)));
 }
 

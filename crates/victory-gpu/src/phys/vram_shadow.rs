@@ -71,6 +71,7 @@
 //! `_HOME_MS` (4000, 0 = unbounded), `_FILL_MS` (4000), `_CPU_SCREEN` (1), `_CENSUS_MS` (3000: the thread census of a stuck op).
 
 mod bans;
+mod cands;
 mod coherence;
 pub(crate) mod counters;
 mod edge;
@@ -426,6 +427,7 @@ struct Cands {
 struct Cand {
     hits: u32,
     first: std::time::Instant,
+    last: std::time::Instant,
     frame: u64,
     said: bool,
     /// Proposed by a program of `wide.rs` as a small one.
@@ -433,11 +435,17 @@ struct Cand {
 }
 
 impl Cand {
+    fn new(wide: bool) -> Cand {
+        let now = std::time::Instant::now();
+        Cand { hits: 0, first: now, last: now, frame: u64::MAX - 1, said: false, wide }
+    }
+
     /// A sighting in `frame` (`u64::MAX` = by thread: every first sighting of a thread counts). Another thread's
     /// sighting in the same frame is the same hit.
     fn hit(&mut self, frame: u64) {
         if frame == u64::MAX || self.frame != frame {
             self.hits += 1;
+            self.last = std::time::Instant::now();
             self.frame = frame;
         }
     }
@@ -661,14 +669,14 @@ fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg, program:
                 pure = false;
                 life::start_worker();
                 let mut c = CANDS.lock();
-                if c.seen.len() > 4096 {
+                if !c.takes((start, len)) {
                     continue;
                 }
                 let mut first = false;
                 let e = c.seen.entry((start, len)).or_insert_with(|| {
                     first = true;
                     C_CANDIDATES.fetch_add(1, Relaxed);
-                    Cand { hits: 0, first: std::time::Instant::now(), frame: u64::MAX - 1, said: false, wide }
+                    Cand::new(wide)
                 });
                 e.hit(frame);
                 e.wide |= wide;
@@ -724,6 +732,7 @@ fn ripe() -> Vec<(u64, u64, bool)> {
         e.said = true;
         verdict::unripe(k.0, k.1, e.hits);
     }
+    c.expire(hits, verdict::unripe_after());
     out
 }
 /// Tests: the trapped-page plan a large range gets under the configured limits, as `(start, end)`.

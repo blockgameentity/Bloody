@@ -74,7 +74,7 @@ fn a_cpu_store_into_the_256_byte_edge_sends_the_shadow_home_and_keeps_the_cpus_b
 #[test]
 fn a_candidate_noted_by_one_thread_in_two_frames_has_two_hits_and_two_threads_in_one_frame_one() {
     use super::Cand;
-    let fresh = || Cand { hits: 0, first: std::time::Instant::now(), frame: u64::MAX - 1, said: false };
+    let fresh = || Cand::new(false);
     // By frame: GatherCopy is recorded by one job thread every frame.
     let mut c = fresh();
     c.hit(100);
