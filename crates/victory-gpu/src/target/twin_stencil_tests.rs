@@ -1,5 +1,7 @@
 //! Which side of a stencil pair is newest across lists and submissions, and the copies that follow from it.
 
+use victory_vulkan::dynamic::DynamicState;
+
 use super::*;
 
 const RUN: Command = Command::Dispatch { x: 160, y: 90, z: 1 };
@@ -50,6 +52,22 @@ fn clear(stencil: Option<u8>) -> Command {
     }
 }
 
+/// The edits as text: place, what is done, and the images of a copy.
+fn words(edits: &[(usize, Edit)]) -> Vec<String> {
+    let word = |(at, edit): &(usize, Edit)| match edit {
+        Edit::Remove => format!("{at} remove"),
+        Edit::Insert(Command::CopyDepthFromImage(c)) => format!("{at} copy {:?} {:?}", c.src_image, c.dst_image),
+        Edit::Insert(Command::ClearColorImage { image, .. }) => format!("{at} clear {image:?}"),
+        Edit::Insert(Command::Barrier(b)) => format!("{at} barrier {b:?}"),
+        Edit::Insert(c) => format!("{at} {}", c.name()),
+    };
+    edits.iter().map(word).collect()
+}
+
+fn left(state: &State) -> Vec<(Side, bool)> {
+    state.pairs.iter().map(|p| (p.newest, p.cleared)).collect()
+}
+
 /// A pair whose sides are equal.
 fn settled() -> State {
     let mut state = State::new();
@@ -60,9 +78,15 @@ fn settled() -> State {
 }
 
 fn walk(state: &mut State, list: &[Command]) -> (Vec<(usize, Edit)>, Vec<Did>) {
+    let mut other = state.clone();
     let mut did = Vec::new();
-    let edits = state.walk(list, |d| did.push(d));
+    let edits = state.walk(list, None, |d| did.push(d));
     assert!(edits.is_sorted_by_key(|(at, _)| *at));
+    // The same by the index.
+    let mut did_too = Vec::new();
+    let edits_too = other.walk(list, Some(Index::of(list).images()), |d| did_too.push(d));
+    assert_eq!((words(&edits_too), &did_too), (words(&edits), &did));
+    assert_eq!(left(&other), left(state));
     (edits, did)
 }
 
@@ -298,3 +322,6 @@ fn a_dead_plane_is_named_no_more() {
     assert_eq!(state.plane_views, [handles::image(0x99)]);
     assert_eq!(submit(&mut state, &[], &[uav_end()]), [Did::LeftOut], "the handle's next image is served");
 }
+
+#[path = "twin_stencil_walk_tests.rs"]
+mod walks;

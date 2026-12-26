@@ -169,7 +169,9 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     } else { None };
     // The order of the submissions is final here (`VICTORY_TWIN_WINDOW`).
     crate::target::twin_window::apply(&mut streams);
-    crate::target::twin_stencil::apply(&mut streams);
+    if crate::target::twin_stencil::apply(&mut streams) {
+        recorded = None;
+    }
     let mut sems = smallvec::SmallVec::<[victory_vulkan::command::Sem; 1]>::new();
     for (l, &v) in waits.iter().enumerate() {
         if let Some(sem) = shared.wait_sem(lane_of(l), v) {

@@ -27,11 +27,14 @@ use parking_lot::Mutex;
 use victory_vulkan::command::Barrier;
 use victory_vulkan::depth_copy::{DepthCopy, DepthCopyMode};
 use victory_vulkan::device::Device;
-use victory_vulkan::dynamic::DynamicState;
-use victory_vulkan::stream::{ClearValue, Command, Stream, handles};
+use victory_vulkan::stream::{ClearValue, Command, Index, Stream, handles};
 use victory_vulkan::view_shape::ViewShape;
 
 use super::{TARGETS, This, UPLOADED};
+
+#[path = "twin_stencil_kinds.rs"]
+mod kinds;
+use kinds::{Kind, Stencil, kind};
 
 /// What a walk decided, as counter indices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,10 +178,11 @@ pub(crate) fn failed() {
     }
 }
 
-/// Rewrites a submission's stencil copies. Called in issue order, under the graphics submit lock.
-pub(crate) fn apply(streams: &mut [Stream]) {
+/// Rewrites a submission's stencil copies. Called in issue order, under the graphics submit lock. Whether a stream changed: what was
+/// recorded of it ahead is void.
+pub(crate) fn apply(streams: &mut [Stream]) -> bool {
     if !on() {
-        return;
+        return false;
     }
     let began = std::time::Instant::now();
     let count = |did: Did| {
@@ -187,16 +191,19 @@ pub(crate) fn apply(streams: &mut [Stream]) {
     let refused = victory_vulkan::stencil_copy::take_refused();
     let mut state = STATE.lock();
     state.begin(&refused, count);
+    let mut changed = false;
     if !state.pairs.is_empty() {
         for stream in streams {
-            let edits = state.walk(stream.commands(), count);
+            let edits = state.walk(stream.commands(), stream.index().map(Index::images), count);
             if !edits.is_empty() {
+                changed = true;
                 *stream = Stream::from_commands(edited(std::mem::take(stream).into_commands(), edits));
             }
         }
     }
     drop(state);
     WALK_NS.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    changed
 }
 
 /// One change to a command list, at an index of the old list.
@@ -238,6 +245,7 @@ enum Side {
 }
 
 /// A stencil twin and the plane it stands for.
+#[derive(Clone)]
 struct Pair {
     /// The copy twin -> plane, as the recorder makes it.
     copy: DepthCopy,
@@ -276,42 +284,8 @@ impl Attached {
     }
 }
 
-/// The dynamic stencil state of a command list. `None`: not set in it, so anything.
-#[derive(Default)]
-struct Stencil {
-    test: Option<bool>,
-    write_mask: Option<u32>,
-    /// Front and back: every operation is `KEEP`.
-    keeps: [Option<bool>; 2],
-}
-
-impl Stencil {
-    fn note(&mut self, state: &DynamicState) {
-        match state {
-            DynamicState::StencilTest(on) => self.test = Some(*on),
-            DynamicState::StencilWriteMask(mask) => self.write_mask = Some(*mask),
-            DynamicState::StencilOp { faces, fail, pass, depth_fail, .. } => {
-                let keeps = [fail, pass, depth_fail].iter().all(|op| **op == vk::StencilOp::KEEP);
-                for (at, face) in [vk::StencilFaceFlags::FRONT, vk::StencilFaceFlags::BACK].into_iter().enumerate() {
-                    if faces.contains(face) {
-                        self.keeps[at] = Some(keeps);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn tests(&self) -> bool {
-        self.test != Some(false)
-    }
-
-    fn writes(&self) -> bool {
-        self.tests() && self.write_mask.is_none_or(|m| m & 0xff != 0) && self.keeps != [Some(true); 2]
-    }
-}
-
 /// What the submissions issued so far left in every pair.
+#[derive(Clone)]
 struct State {
     pairs: Vec<Pair>,
     /// Images whose stencil plane a descriptor names.
@@ -430,8 +404,14 @@ impl State {
         }
     }
 
-    /// Walks one command buffer's commands and returns the changes, ascending by index.
-    fn walk(&mut self, commands: &[Command], did: impl FnMut(Did)) -> Vec<(usize, Edit)> {
+    /// Whether the next command may matter whatever it is: a plane waits to be copied back, or the open pass may test one.
+    fn all_matter(&self, attached: Attached) -> bool {
+        self.pairs.iter().any(|p| p.newest == Side::Plane || attached.is(p.copy.dst_image))
+    }
+
+    /// Walks one command buffer's commands and returns the changes, ascending by index. `images`: where its passes, clears and
+    /// image copies are ([`Index::images`]), if known. The commands between them are looked at only while they may matter.
+    fn walk(&mut self, commands: &[Command], images: Option<&[u32]>, did: impl FnMut(Did)) -> Vec<(usize, Edit)> {
         let mut out = Out { edits: Vec::new(), did };
         let mut attached = Attached::None;
         let mut stencil = Stencil::default();
@@ -447,7 +427,19 @@ impl State {
         for p in self.pairs.iter_mut().filter(|p| self.plane_views.contains(&p.copy.dst_image)) {
             out.demand(0, p, Did::ForPlaneView);
         }
-        for (i, c) in commands.iter().enumerate() {
+        let mut images = images.map(|at| at.iter().map(|&i| i as usize).peekable());
+        // The commands before `noted` are in `stencil`.
+        let (mut next, mut noted) = (0, 0);
+        loop {
+            let i = match &mut images {
+                Some(images) if !self.all_matter(attached) => {
+                    while images.next_if(|&i| i < next).is_some() {}
+                    images.next().unwrap_or(commands.len())
+                }
+                _ => next,
+            };
+            let Some(c) = commands.get(i) else { break };
+            next = i + 1;
             // Draws of the pass that wrote the plane cannot sample it before a barrier; everything else may.
             let inside = matches!(kind(c), Kind::Draw | Kind::State);
             for p in self.pairs.iter_mut().filter(|p| p.newest == Side::Plane) {
@@ -458,7 +450,6 @@ impl State {
                 }
             }
             match c {
-                Command::Dynamic(state) => stencil.note(state),
                 Command::BeginTarget { depth, .. } => {
                     attached = depth.map_or(Attached::None, |(image, _, _)| Attached::Image(image));
                 }
@@ -480,7 +471,12 @@ impl State {
                 Command::CopyBufferToImage { image, .. } => self.copied(i, None, Some(*image), &mut out),
                 Command::CopyImageToBuffer(r) if r.stencil => self.copied(i, Some(r.image), None, &mut out),
                 Command::ClearColorImage { image, .. } => self.twin_written(*image),
-                _ if kind(c) == Kind::Draw && stencil.tests() => {
+                _ if kind(c) == Kind::Draw && self.pairs.iter().any(|p| attached.is(p.copy.dst_image)) => {
+                    commands[noted..i].iter().for_each(|c| stencil.note(c));
+                    noted = i;
+                    if !stencil.tests() {
+                        continue;
+                    }
                     for p in self.pairs.iter_mut().filter(|p| attached.is(p.copy.dst_image)) {
                         out.demand(i, p, Did::ForDraw);
                         if stencil.writes() {
@@ -534,49 +530,6 @@ impl State {
             }
         }
         (out.did)(kept.unwrap_or(Did::LeftOut));
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Draw,
-    /// Sets state; samples nothing and ends no pass.
-    State,
-    Other,
-}
-
-fn kind(c: &Command) -> Kind {
-    match c {
-        Command::Draw { .. }
-        | Command::DrawIndexed { .. }
-        | Command::DrawIndirect { .. }
-        | Command::DrawIndexedIndirect { .. }
-        | Command::DrawIndirectCount { .. }
-        | Command::DrawIndexedIndirectCount { .. }
-        | Command::DrawMeshTasks { .. }
-        | Command::DrawMeshTasksIndirect { .. }
-        | Command::DrawMeshTasksIndirectCount { .. }
-        | Command::MultiDraw { .. }
-        | Command::MultiDrawIndexed { .. } => Kind::Draw,
-        Command::BindPipeline { .. }
-        | Command::PushConstants { .. }
-        | Command::BindHeaps(_)
-        | Command::SetDescriptorOffsets { .. }
-        | Command::BindDescriptorSets { .. }
-        | Command::PushDescriptorBuffer { .. }
-        | Command::SetViewport(_)
-        | Command::SetScissor(_)
-        | Command::SetStencilReference(_)
-        | Command::Dynamic(_)
-        | Command::BindVertexBuffers { .. }
-        | Command::BindIndexBuffer { .. }
-        | Command::DispatchHint(_)
-        | Command::WriteTimestamp { .. }
-        // The end itself samples nothing; what follows it gets the copy, outside the pass.
-        | Command::EndRendering
-        // Clears of the open pass's attachments: a copy between them and its draws would split it.
-        | Command::ClearTarget { .. } => Kind::State,
-        _ => Kind::Other,
     }
 }
 
