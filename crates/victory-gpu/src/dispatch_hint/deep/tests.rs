@@ -364,3 +364,20 @@ fn archive_programs_are_proved() {
 
 /// `ptfx_CS_PreRenderSprite`.
 const SPRITE: &str = "8301c3dac2f4a732";
+
+#[test]
+fn how_a_program_writes_is_read_from_its_code() {
+    use stores::{How, how};
+    let slots = [(1, 7), (0, 238), (0, 3)];
+    let p = program(&[&store_root1(0xe0, NO_REG), &store_root0(0x1dc0)], &[(8, 7), (10, 238), (10, 3)]);
+    assert_eq!(how(&p, &slots), [How::Dwords, How::Dwords, How::Never]);
+    // buffer_store_dwordx2 (0x1d) in place of buffer_store_dword (0x1c).
+    let mut wide = store_root0(0x1dc0);
+    wide[2] = 0xE074_0000;
+    let p = program(&[&store_root1(0xe0, NO_REG), &wide], &[(8, 7), (10, 238)]);
+    let got = how(&p, &slots);
+    assert_eq!((got[0], got[1]), (How::Dwords, How::Any));
+    // One write at a slot nobody knows may go through any of them.
+    let p = program(&[&store_root1(0xe0, S12)], &[(8, 7), (10, 238)]);
+    assert_eq!(how(&p, &slots), [How::Any; 3]);
+}

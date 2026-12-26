@@ -413,5 +413,7 @@ pub(super) fn alone(range: Range, look: impl FnOnce(u64, u64) -> Option<bool>) -
     }
 }
 
+pub(crate) mod stores;
+
 #[cfg(test)]
 mod tests;

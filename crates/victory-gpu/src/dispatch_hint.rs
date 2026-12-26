@@ -30,7 +30,7 @@ use victory_vulkan::stream::Command;
 
 use crate::sharded::Sharded;
 
-mod deep;
+pub(crate) mod deep;
 
 /// What the program does with UAVs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
