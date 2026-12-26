@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+#[path = "mapped_rows.rs"]
+mod rows;
+
 use super::TARGETS;
 use crate::resource::ResourceDesc;
 
@@ -29,6 +32,7 @@ static MAPPED_SINGLE: AtomicUsize = AtomicUsize::new(0);
 struct Shadow {
     start: u64,
     len: usize,
+    desc: ResourceDesc,
     /// What the image shows of `start..start + len`; `None` = not known, the next check writes all of it.
     bytes: Option<Vec<u8>>,
     /// When last compared.
@@ -40,8 +44,8 @@ struct Shadow {
 }
 
 impl Shadow {
-    fn new(start: u64, len: usize, bytes: Option<Vec<u8>>) -> Shadow {
-        Shadow { start, len, bytes, checked: Instant::now(), writing: false, written: None }
+    fn new(start: u64, len: usize, desc: &ResourceDesc, bytes: Option<Vec<u8>>) -> Shadow {
+        Shadow { start, len, desc: *desc, bytes, checked: Instant::now(), writing: false, written: None }
     }
 }
 
@@ -90,17 +94,17 @@ pub(crate) fn note_map(key: usize, desc: &ResourceDesc) {
         return;
     }
     let Some((start, end)) = super::made::span_of(key) else { return };
-    unknown(key, start, end - start);
+    unknown(key, start, end - start, desc);
     // Caches that skip a bind may hold it, and the refresh runs at binds.
     crate::list::table_cache::bump_texture(key);
 }
 
 /// Gives `key` a shadow that knows nothing, unless it has one: that is of a thread that made the image meanwhile.
-fn unknown(key: usize, start: u64, len: u64) {
+fn unknown(key: usize, start: u64, len: u64, desc: &ResourceDesc) {
     let mut guard = SHADOWS.lock();
     let map = guard.get_or_insert_with(FxHashMap::default);
     if !map.contains_key(&key) {
-        insert(map, key, Shadow::new(start, len as usize, None));
+        insert(map, key, Shadow::new(start, len as usize, desc, None));
     }
 }
 
@@ -215,7 +219,7 @@ pub(super) fn keep_shadow(key: usize, start: u64, len: u64, desc: &ResourceDesc)
     // mapped and readable.
     let bytes = unsafe { copy_of(start, len as usize) };
     let mut guard = SHADOWS.lock();
-    insert(guard.get_or_insert_with(FxHashMap::default), key, Shadow::new(start, len as usize, Some(bytes)));
+    insert(guard.get_or_insert_with(FxHashMap::default), key, Shadow::new(start, len as usize, desc, Some(bytes)));
 }
 
 /// An upload of `start..start + len` into `key`'s image, begun before anything reads the memory.
@@ -261,7 +265,7 @@ impl Upload {
         });
         let bytes = self.bytes.filter(|_| alone && !crossed);
         if bytes.is_some() || packed(&self.desc) {
-            insert(map, self.key, Shadow::new(self.start, self.len, bytes));
+            insert(map, self.key, Shadow::new(self.start, self.len, &self.desc, bytes));
         }
     }
 }
@@ -269,7 +273,7 @@ impl Upload {
 /// `key` was handed an image filled earlier for another address: what the memory held then is not known.
 pub(super) fn reused(key: usize, start: u64, len: u64, desc: &ResourceDesc) {
     if is_mapped(key) && packed(desc) {
-        unknown(key, start, len);
+        unknown(key, start, len, desc);
     }
 }
 
@@ -365,7 +369,8 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
         return;
     }
     let Some((snapshot, changed)) = due(key, &shadow) else { return };
-    let result = write_rows(device, key, &snapshot, changed);
+    let desc = shadow.lock().desc;
+    let result = write_rows(device, key, &desc, &snapshot, changed);
     finish(key, &shadow, matches!(result, Some(Ok(_))).then_some(snapshot));
     match result {
         Some(Ok(rows)) => {
@@ -463,31 +468,15 @@ fn finish(key: usize, shadow: &Arc<Mutex<Shadow>>, shown: Option<Vec<u8>>) {
 fn write_rows(
     device: &victory_vulkan::device::Device,
     key: usize,
+    desc: &ResourceDesc,
     snapshot: &[u8],
     changed: Option<(usize, usize)>,
 ) -> Option<Result<(u32, u32), String>> {
     let image = TARGETS.with_ref(key, |t| Arc::clone(&t.image))?;
-    let d = image.description();
-    if !d.is_2d() {
-        return None;
-    }
-    let row = victory_vulkan::upload::byte_size(d.format, d.width, 1)?;
-    let whole = victory_vulkan::upload::byte_size(d.format, d.width, d.height)?;
-    if row == 0 || whole < row || whole as usize > snapshot.len() {
-        return None;
-    }
-    let (first, last) = changed.unwrap_or((0, whole as usize - 1));
-    if last as u64 >= whole {
-        return None;
-    }
-    // In rows of blocks, then in texels: a compressed row is 4 texels high.
-    let block_h = d.height.div_ceil((whole / row) as u32).max(1);
-    let (top, bottom) = (first as u64 / row, last as u64 / row + 1);
-    let y = top as u32 * block_h;
-    let rect = (0, y, d.width, ((bottom - top) as u32 * block_h).min(d.height - y));
-    // SAFETY: `snapshot` holds the whole of mip 0 (`whole` bytes, checked).
-    let sent = unsafe { victory_vulkan::upload::refresh_region(device, &image, snapshot.as_ptr(), rect) };
-    Some(sent.map(|()| (rect.1, rect.1 + rect.3)))
+    let w = rows::write(desc, &image.description(), snapshot, changed)?;
+    // SAFETY: `w.rows` holds the whole of mip 0, packed.
+    let sent = unsafe { victory_vulkan::upload::refresh_region(device, &image, w.rows.as_ptr(), w.rect) };
+    Some(sent.map(|()| (w.rect.1, w.rect.1 + w.rect.3)))
 }
 
 /// Tests: what the next check of `key` would write (see [`rewritten`]); nothing is written.

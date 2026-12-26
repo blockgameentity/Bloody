@@ -1,0 +1,59 @@
+use super::*;
+use crate::resource::texture_layout;
+
+/// Linear title memory with a different byte in every texel's place, and the packed level by level answer.
+struct Case {
+    desc: ResourceDesc,
+    d: Description,
+    memory: Vec<u8>,
+}
+
+/// `format`: DXGI 61 (R8), 28 (RGBA8) or 71 (BC1).
+fn case(format: u32, w: u32, h: u32, mips: u16, layers: u16) -> Case {
+    let desc = ResourceDesc::sampled(format, u64::from(w), h)
+        .with_mips_and_flags(mips, 0)
+        .with_depth_or_array(layers)
+        .with_layout(1);
+    let d = desc.vulkan_image().unwrap();
+    let size = texture_layout(&desc).unwrap().size as usize;
+    let memory = (0..size as u32).map(|i| (i.wrapping_mul(0x9e37_79b9) >> 24) as u8).collect();
+    Case { desc, d, memory }
+}
+
+impl Case {
+    /// Where element `(x, y)` of a level lies, by the layout library.
+    fn at(&self, mip: u32, layer: u32, x: u32, y: u32) -> usize {
+        texture_layout(&self.desc).unwrap().planes[0].layout.offset(mip, x, y, layer).unwrap() as usize
+    }
+
+    fn level(&self, mip: u32, layer: u32) -> Vec<u8> {
+        let t = texture_layout(&self.desc).unwrap();
+        let (l, m) = (&t.planes[0].layout, &t.planes[0].layout.mips[mip as usize]);
+        let mut out = Vec::new();
+        for y in 0..m.height {
+            for x in 0..m.width {
+                let at = self.at(mip, layer, x, y);
+                out.extend_from_slice(&self.memory[at..at + l.desc.element_bytes as usize]);
+            }
+        }
+        out
+    }
+}
+
+#[test]
+fn padded_rows_are_written_packed_and_at_their_own_height() {
+    for (format, w, h, block) in [(61, 100, 40, 1), (28, 70, 33, 1), (71, 100, 40, 4)] {
+        let c = case(format, w, h, 1, 1);
+        let last_row = h.div_ceil(block) - 1;
+        assert!(c.at(0, 0, 0, 1) * h.div_ceil(block) as usize > c.level(0, 0).len(), "padded");
+        let all = write(&c.desc, &c.d, &c.memory, None).unwrap();
+        assert_eq!((all.rect, &*all.rows), ((0, 0, w, h), &c.level(0, 0)[..]));
+        // One byte in row 5, then one in the last.
+        let at = c.at(0, 0, 3, 5);
+        let one = write(&c.desc, &c.d, &c.memory, Some((at, at))).unwrap();
+        assert_eq!((one.rect, &*one.rows), ((0, 5 * block, w, block), &c.level(0, 0)[..]));
+        let at = c.at(0, 0, 0, last_row);
+        let end = write(&c.desc, &c.d, &c.memory, Some((at, at))).unwrap();
+        assert_eq!(end.rect, (0, last_row * block, w, h - last_row * block));
+    }
+}
