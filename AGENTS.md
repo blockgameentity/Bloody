@@ -139,7 +139,7 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
   - **Runtime:**
     - `VICTORY_VRAM_POOL` is **off** (`=1` = old). See the first bullet below.
     - `VICTORY_HUGE_TABLES=1` (2026-12-26, **off**, no warm, never run live): 2 MiB pages for the recent root tables' array, the statics a stamp reads and
-      the title's descriptor heap (its root tables lie in it). Read `huge_tables.blocks_{asked,made}` (made far under asked = the machine had no 2 MiB
+      the title's 32-bit arena (descriptor heap, root tables, constants; `low_arena.rs` moves unshown pages to fitting file offsets). Read `huge_tables.blocks_{asked,made}` (made far under asked = the machine had no 2 MiB
       blocks to give) and `smaps.t<N>.huge.*` (kB on 2 MiB entries by class, `low4g`, `statics`; written with the switch off too).
       `docs/status/huge-tables-2026-12-26.md`.
     - `VICTORY_IMAGE_SLABS` (default on since 2026-12-26, no warm; `=0` = old): images under 60 KiB share 64 KiB classes (`blocks/slab.rs`);

@@ -112,7 +112,7 @@ pub extern "win64" fn XMemAllocatePhysicalPages(
     }
     drop(t);
     #[cfg(target_os = "linux")]
-    if size >= (16 << 20) {
+    if size >= (16 << 20) && !super::low_arena::allocated(first, n) {
         let weak_backing = Arc::downgrade(&backing);
         let keep: std::sync::Weak<dyn std::any::Any + Send + Sync> = weak_backing;
         victory_gpu::prewarm_physical_backing(
@@ -197,6 +197,25 @@ pub extern "win64" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> i3
     drop(gone);
     1
 }
+/// The file offset of page `num`.
+#[cfg(target_os = "linux")]
+fn offset_of(num: usize) -> Option<usize> {
+    table().read().get(num).map(|s| s.index * PAGE)
+}
+
+/// Puts the `n` pages from number `first` on a new backing, `lead` pages into it (`low_arena`: nobody was shown them).
+#[cfg(target_os = "linux")]
+fn move_tail(first: usize, n: usize, lead: usize) -> bool {
+    let Some(slices) = super::low_arena::fresh(n, lead) else { return false };
+    let mut t = table().write();
+    let Some(part) = t.pages.get_mut(first >> 4..(first >> 4) + n) else { return false };
+    if part.iter().any(Option::is_none) {
+        return false; // Some were freed.
+    }
+    part.iter_mut().zip(slices).for_each(|(p, s)| *p = Some(s));
+    true
+}
+
 /// `XMemMapPhysicalPages(address, n, pages) -> *mut c_void`.
 pub unsafe extern "win64" fn XMemMapPhysicalPages(
     address: *mut c_void,
@@ -215,6 +234,8 @@ pub unsafe extern "win64" fn XMemMapPhysicalPages(
         return address;
     }
     let numbers = unsafe { std::slice::from_raw_parts(pages, n) };
+    #[cfg(target_os = "linux")]
+    super::low_arena::showing(Some(address as usize), numbers, move_tail, offset_of);
     // Fast path for the common single-page map (65k+ calls at boot): zero heap allocation.
     if n == 1 {
         let single = [table().read().get(numbers[0]).cloned()];
@@ -291,6 +312,8 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
         return 1;
     }
     let numbers = unsafe { std::slice::from_raw_parts(pages, n) };
+    #[cfg(target_os = "linux")]
+    super::low_arena::showing(None, numbers, move_tail, offset_of);
     let slices: smallvec::SmallVec<[Option<PageSlice>; 8]> = {
         let t = table().read();
         numbers.iter().map(|&num| t.get(num).cloned()).collect()
@@ -548,66 +571,9 @@ pub(super) fn test_backing() -> Arc<Backing> {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod write_tests {
-    use super::*;
-
-    fn slice(index: usize, backing: &Arc<Backing>) -> PageSlice {
-        PageSlice { backing: Arc::clone(backing), index }
-    }
-
-    /// A DirectStorage read into a protected VRAM pool view goes through the backing: the bytes land
-    /// at the pages' backing offsets (across a run boundary), the title address is never touched (it
-    /// is a made-up one here), and the pool is told one range per run of consecutive pages.
-    #[test]
-    fn a_write_by_title_address_lands_in_the_backing_pages() {
-        let backing = test_backing();
-        let at = 0x7f3c_5a00_0000usize;
-        super::super::alias::record(at, &slice(3, &backing), 2);
-        super::super::alias::record(at + 2 * PAGE, &slice(9, &backing), 1);
-        let data: Vec<u8> = (0..2 * PAGE).map(|i| (i % 251) as u8).collect();
-        assert!(write_virtual(at + 8, &data));
-        let read = |off: usize, n: usize| {
-            let mut out = vec![0u8; n];
-            // SAFETY: a read of our own memfd into `out`.
-            let got = unsafe { libc::pread(backing.id(), out.as_mut_ptr().cast(), n, off as libc::off_t) };
-            assert_eq!(got, n as isize);
-            out
-        };
-        assert_eq!(read(3 * PAGE + 8, 2 * PAGE - 8), data[..2 * PAGE - 8]);
-        assert_eq!(read(9 * PAGE, 8), data[2 * PAGE - 8..]);
-        assert_eq!(read(9 * PAGE + 8, 4), [0; 4], "nothing past the write");
-        let slices = super::super::alias::slices_for(at + 8, data.len()).unwrap();
-        let id = Arc::as_ptr(&backing) as u64;
-        let ranges = backing_ranges(&slices, 8, data.len());
-        assert_eq!(ranges, vec![(id, (3 * PAGE + 8) as u64, (2 * PAGE - 8) as u64), (id, 9 * PAGE as u64, 8)]);
-        assert!(!write_virtual(at + 3 * PAGE, &[1]), "not a physical page");
-        super::super::alias::forget(at, 3 * PAGE);
-    }
-}
+#[path = "portable_pages_write_tests.rs"]
+mod write_tests;
 
 #[cfg(test)]
-mod unmap_run_tests {
-    use super::*;
-
-    fn at(page: usize) -> *mut c_void {
-        (0x7f00_0000_0000usize + page * PAGE) as *mut c_void
-    }
-
-    #[test]
-    fn consecutive_addresses_are_one_run_and_a_gap_or_a_null_starts_another() {
-        let addrs = [at(4), at(5), at(6), at(9), std::ptr::null_mut(), at(10), at(2)];
-        let base = 0x7f00_0000_0000usize;
-        assert_eq!(
-            unmap_runs(&addrs, true),
-            vec![(base + 4 * PAGE, 3 * PAGE), (base + 9 * PAGE, 2 * PAGE), (base + 2 * PAGE, PAGE)],
-            "a null is skipped (pages 9 and 10 still touch), a gap or a lower address starts a new run"
-        );
-    }
-
-    #[test]
-    fn with_merging_off_every_page_is_its_own_run() {
-        let addrs = [at(1), at(2), at(3)];
-        assert_eq!(unmap_runs(&addrs, false).len(), 3);
-        assert_eq!(unmap_runs(&addrs, false).iter().map(|r| r.1).sum::<usize>(), 3 * PAGE);
-    }
-}
+#[path = "portable_pages_unmap_tests.rs"]
+mod unmap_run_tests;

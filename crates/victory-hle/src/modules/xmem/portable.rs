@@ -63,6 +63,9 @@ use crate::{HleModule, hle_export};
 mod alias;
 #[path = "map_runs.rs"]
 mod map_runs;
+#[cfg(target_os = "linux")]
+#[path = "low_arena.rs"]
+mod low_arena;
 #[path = "dest_lock.rs"]
 mod dest_lock;
 #[cfg(target_os = "linux")]
