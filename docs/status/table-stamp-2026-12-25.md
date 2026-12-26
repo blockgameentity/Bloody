@@ -86,3 +86,14 @@ Same scene: +2.5 % ms/frame against w290 (quartiles -1.6 .. +12.3), -2.4 % again
 - `scripts/load` sets `VICTORY_PLACEMENT_KERNELS`, which turns tagging off (`HOST_READERS`): pass `VICTORY_PLACEMENT_KERNELS=` (empty now
   counts as unset). `scripts/warmd` now counts the set keyed switches, before it called such a warm "up to date".
 - The officer's nameplate is drawn in this run's picture (black in w246, w251, w254): `e5c2e25b`.
+
+## Census: why a stamp is not tagged (`VICTORY_TITLE_ADDR_CENSUS=1`, 2026-12-26, off, runtime, no warm, never loaded)
+
+Add it to any planned load; it needs neither `VICTORY_TITLE_ADDR` nor a tag. About 1 stamp in 64 of each thread is asked why
+`word_published` would refuse it: `title_addr.why.<reason>.<constants|buffers>` (`resource/title_census.rs`; raw samples).
+
+- **Reach of a second window, a length in the entry and tile entries:** `ok + low + high + partial_first + partial_last + tile`.
+  **Not reachable:** `no_import`, `other_device`, `shadow`, `misaligned`. `past_import` (the view itself runs out of its import) is open.
+- A view with several reasons counts under the hardest one, so a low address that is also misaligned is `misaligned`, not `low`.
+- **Samples cover run hits and stamps from the tables, not memo or batch-scan hits.** Weigh the shares with `cbv_fast.*memo_hit` and
+  `stamp_memo.{hit,kind0_hit}`: a tile's recurring views are answered by the memo, so `tile` reads too low.

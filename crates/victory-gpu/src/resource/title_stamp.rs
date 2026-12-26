@@ -13,10 +13,13 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
-use victory_shader::emit::{TITLE_ADDR_TAG, TITLE_SPAN_BITS, TITLE_WINDOW_BASE};
+use victory_shader::emit::{TITLE_ADDR_TAG, TITLE_ENTRY_SHIFT, TITLE_SPAN_BITS, TITLE_WINDOW_BASE};
 use victory_vulkan::title_pages::{GRANULE, TitleTable};
 
 use super::IMPORTS;
+
+#[path = "title_census.rs"]
+pub(crate) mod census;
 
 /// Device-local windows published into the import table (`devmem_publish`): never tagged, their memory has
 /// owners of its own.
@@ -171,29 +174,150 @@ pub(crate) fn word_published(title: u64, device: u64, len: u64) -> Option<(u64, 
         return None;
     }
     let len = len.max(1);
-    let end = title.checked_add(len)?;
-    let first = title & !(GRANULE - 1);
-    let last = end.checked_add(GRANULE - 1)? & !(GRANULE - 1);
-    if first < TITLE_WINDOW_BASE || (last - TITLE_WINDOW_BASE) > (1u64 << TITLE_SPAN_BITS) {
-        return None;
-    }
+    // Asked before the lock: many addresses are outside.
+    let (first, last) = granules(title, len)?;
+    outside(first, last).is_none().then_some(())?;
     // Held over the write of the entries: a retire cannot slip between the question and the write.
     let imports = IMPORTS.read();
-    let (range, &(_, at_start, _)) = imports.get_key_value(&title)?;
-    if at_start.wrapping_add(title - range.start) != device {
-        return None;
-    }
-    let win_gen = {
-        let windows = WINDOWS.lock();
-        if windows.iter().any(|&(s, e)| s < last && e > first) {
-            return None;
-        }
-        WINDOWS_GEN.load(Ordering::Acquire)
-    };
+    let Plain { range, at_start, first, last, win_gen } = refusal(&imports, title, device, len, false).ok()?;
     let tagged = table.publish(range, at_start, title, len)?;
     register_counters();
     TAGGED.add(1);
     Some((tagged, first, last, win_gen))
+}
+
+/// Why a buffer view is not stamped with its title address, or `Ok`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Why {
+    Ok,
+    /// Below the table's window, and nothing else against it.
+    Low,
+    /// Past the window's end, and nothing else against it.
+    High,
+    /// No import holds the address, or it has no device address.
+    NoImport,
+    /// The import there has another device address than the stamp (a mirrored heap, a change under way).
+    OtherDevice,
+    /// The stamp's address is a VRAM tile's.
+    Tile,
+    /// A device-local window (a VRAM shadow) lies on its granules.
+    Shadow,
+    /// The low 12 bits of title and device address differ, or an entry cannot hold the device address.
+    Misaligned,
+    /// The view itself runs past the end of its import.
+    PastImport,
+    /// The import starts inside the view's first granule.
+    PartialFirst,
+    /// The import ends inside the view's last granule.
+    PartialLast,
+}
+
+impl Why {
+    /// In the order of the discriminants.
+    pub(crate) const ALL: [Why; 11] = [
+        Why::Ok,
+        Why::Low,
+        Why::High,
+        Why::NoImport,
+        Why::OtherDevice,
+        Why::Tile,
+        Why::Shadow,
+        Why::Misaligned,
+        Why::PastImport,
+        Why::PartialFirst,
+        Why::PartialLast,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Why::Ok => "ok",
+            Why::Low => "low",
+            Why::High => "high",
+            Why::NoImport => "no_import",
+            Why::OtherDevice => "other_device",
+            Why::Tile => "tile",
+            Why::Shadow => "shadow",
+            Why::Misaligned => "misaligned",
+            Why::PastImport => "past_import",
+            Why::PartialFirst => "partial_first",
+            Why::PartialLast => "partial_last",
+        }
+    }
+}
+
+/// A view that can be tagged: the import that holds its granules `first..last`, and the [`windows_gen`] at which
+/// no window lay on them.
+struct Plain<'a> {
+    range: &'a Range<u64>,
+    at_start: u64,
+    first: u64,
+    last: u64,
+    win_gen: u64,
+}
+
+/// The granules `title .. title + len` touches, as `(first byte, end)`.
+fn granules(title: u64, len: u64) -> Option<(u64, u64)> {
+    let end = title.checked_add(len)?.checked_add(GRANULE - 1)?;
+    Some((title & !(GRANULE - 1), end & !(GRANULE - 1)))
+}
+
+/// On which side the granules `first..last` leave the table's window.
+fn outside(first: u64, last: u64) -> Option<Why> {
+    if first < TITLE_WINDOW_BASE {
+        Some(Why::Low)
+    } else {
+        (last - TITLE_WINDOW_BASE > (1u64 << TITLE_SPAN_BITS)).then_some(Why::High)
+    }
+}
+
+/// Whether the view `title .. title + len`, stamped with `device`, can be tagged. Where several reasons are against
+/// it the one named is the hardest to lift: `Low`, `High` and the partial granules (a second window, a length in the
+/// entry) come last, so a low address that is also misaligned counts as misaligned. `on_tile`: `device` is a VRAM tile's.
+fn refusal<'a>(
+    imports: &'a rangemap::RangeMap<u64, (u64, u64, u64)>,
+    title: u64,
+    device: u64,
+    len: u64,
+    on_tile: bool,
+) -> Result<Plain<'a>, Why> {
+    if device == 0 {
+        return Err(Why::NoImport);
+    }
+    if on_tile {
+        return Err(Why::Tile);
+    }
+    let len = len.max(1);
+    let (first, last) = granules(title, len).ok_or(Why::High)?;
+    let (range, &(_, at_start, _)) = imports.get_key_value(&title).ok_or(Why::NoImport)?;
+    if at_start.wrapping_add(title - range.start) != device {
+        return Err(Why::OtherDevice);
+    }
+    let win_gen = {
+        let windows = WINDOWS.lock();
+        if windows.iter().any(|&(s, e)| s < last && e > first) {
+            return Err(Why::Shadow);
+        }
+        WINDOWS_GEN.load(Ordering::Acquire)
+    };
+    // What `TitleTable::publish` can write: whole 4 KiB units that fit a `u32`, at both ends.
+    let at_first = device.wrapping_sub(title - first);
+    let fits = |at: u64| at != 0 && at & ((1 << TITLE_ENTRY_SHIFT) - 1) == 0 && at >> TITLE_ENTRY_SHIFT <= u64::from(u32::MAX);
+    if !fits(at_first) || !fits(at_first.wrapping_add(last - first - GRANULE)) {
+        return Err(Why::Misaligned);
+    }
+    if title + len > range.end {
+        return Err(Why::PastImport);
+    }
+    if first < range.start {
+        return Err(Why::PartialFirst);
+    }
+    if last > range.end {
+        return Err(Why::PartialLast);
+    }
+    match outside(first, last) {
+        Some(why) => Err(why),
+        None => Ok(Plain { range, at_start, first, last, win_gen }),
+    }
 }
 
 /// Whether the slot word `stamped` stands for the device address `device` (a tagged word whose entry says
@@ -214,7 +338,7 @@ pub(crate) fn changing(range: Range<u64>) {
 
 /// `va .. va + len` is (`on`) or no longer is a device-local window.
 pub(crate) fn window(va: u64, len: u64, on: bool) {
-    if active().is_none() {
+    if active().is_none() && !census::enabled() {
         return;
     }
     let mut windows = WINDOWS.lock();

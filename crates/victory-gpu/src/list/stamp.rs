@@ -394,6 +394,13 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
         }
         _ => 0,
     };
+    if let Some(host) = target_host
+        && !matches!(view, View::Placed(_, res, _) if res[0] != 1)
+    {
+        use crate::resource::title_stamp::census::{self, Class};
+        let class = if matches!(view, View::Constant(..)) { Class::Constants } else { Class::Buffers };
+        census::note(class, host, dev_addr, u64::from(byte_size));
+    }
     // The stamped length never runs past the device range the address lies in (`stamp_room`).
     let stamped = super::stamp_room::stamped_len(target_host, dev_addr, byte_size);
     let mut tag_ok = stamped == byte_size;

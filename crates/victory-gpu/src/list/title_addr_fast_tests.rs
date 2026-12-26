@@ -354,6 +354,61 @@ fn reused_slot_clears_stale_title_tag_under_fast_mode() {
     title_stamp::set_test_table(None);
 }
 
+/// `VICTORY_TITLE_ADDR_CENSUS=1`: each of the stamp's ways to a buffer's address is sampled, a texture's is not, and
+/// the slot holds what it holds without the census.
+#[test]
+fn the_census_sees_each_way_a_buffer_is_stamped_and_changes_no_word() {
+    use title_stamp::census::{self, Class};
+    const N: u64 = 6_400;
+    let _serial = crate::test_serial::lock();
+    title_stamp::set_test_table(None);
+    stamp_memo::TEST_ON.with(|t| t.set(Some(false)));
+    lay_out(9);
+    let buf = vec![[0u64; 4]; 4];
+    let slot = (buf.as_ptr() as u64 + 31) & !31;
+    let placed = |res: [u32; 14]| View::Placed(false, res, buffer_view(false, BASE + 0x400, 0, 64, 16, false));
+    let mut texture = buffer_res(64);
+    texture[0] = 3;
+    let views = [
+        (View::Constant(BASE + 0x200, 256), Some(Class::Constants)),
+        (placed(buffer_res(1 << 18)), Some(Class::Buffers)),
+        (placed(texture), None),
+    ];
+    for mode in [stamp_cbv::Mode::Off, stamp_cbv::Mode::Memo, stamp_cbv::Mode::Front] {
+        stamp_cbv::TEST_MODE.with(|m| m.set(Some(mode)));
+        stamp_cbv::TEST_PLACED.with(|m| m.set(Some(mode)));
+        for (view, class) in &views {
+            stamp_cbv::clear();
+            let stamp = |on: bool| {
+                census::set_test_on(on);
+                crate::descriptor::test_record(slot, view.clone());
+                let _ = super::stamp::stamp_slot(slot);
+                // SAFETY: `slot..slot + 32` is owned by `buf`.
+                unsafe { (slot as *const [u32; 8]).read() }
+            };
+            let plain = stamp(false);
+            let before = [census::samples(Class::Constants), census::samples(Class::Buffers)];
+            for _ in 0..N {
+                assert_eq!(stamp(true), plain, "{mode:?}");
+            }
+            census::set_test_on(false);
+            let got = [census::samples(Class::Constants) - before[0], census::samples(Class::Buffers) - before[1]];
+            for (i, n) in got.into_iter().enumerate() {
+                if class.is_some_and(|c| c as usize == i) {
+                    assert!((60..150).contains(&n), "{mode:?} {class:?}: {n} samples of {N}");
+                } else {
+                    assert_eq!(n, 0, "{mode:?} {class:?}");
+                }
+            }
+        }
+    }
+    retire_imports(BASE - (1 << 20), BASE + SPAN + (1 << 22));
+    stamp_cbv::clear();
+    stamp_cbv::TEST_MODE.with(|m| m.set(None));
+    stamp_cbv::TEST_PLACED.with(|m| m.set(None));
+    stamp_memo::TEST_ON.with(|t| t.set(None));
+}
+
 #[test]
 #[ignore = "timing: Stage 2b (VICTORY_TITLE_ADDR_FAST=1) vs Stage 2 vs untagged on w254-like 12-slot tables"]
 fn bench_title_addr_fast() {

@@ -34,6 +34,8 @@
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
+use crate::resource::title_stamp::census;
+
 use super::stamp::{self, Stamp};
 use super::stamp_cbv_placed as placed;
 use super::stamp_memo::{self, Fill};
@@ -736,6 +738,11 @@ impl Lean {
     }
 
     #[inline]
+    fn class(&self) -> census::Class {
+        if self.is_placed() { census::Class::Buffers } else { census::Class::Constants }
+    }
+
+    #[inline]
     fn counter(&self, i: usize) -> usize {
         if self.is_placed() { PLACED + i } else { i }
     }
@@ -899,6 +906,7 @@ pub(super) fn run_stamp_or_parse(
     if keys.tiles_on() {
         crate::phys::vram_tiles::maybe_request_promote(lean.buf, size64);
     }
+    census::note(lean.class(), lean.buf, dev, size64);
     let addr_word = if let Some(tag) = cached_tag {
         crate::resource::title_stamp::add_run_tagged(1);
         tag
@@ -954,6 +962,7 @@ pub(super) fn stamp_parsed(
             if keys.is_some_and(Keys::tiles_on) {
                 crate::phys::vram_tiles::maybe_request_promote(buf, size64);
             }
+            census::note(lean.class(), buf, dev, size64);
             let addr_word = if let Some(tag) = cached_tag {
                 crate::resource::title_stamp::add_run_tagged(1);
                 tag
@@ -977,6 +986,7 @@ pub(super) fn stamp_parsed(
             count(lean.counter(WHOLE));
             let addr = crate::resource::stamp_device_address(buf, size64);
             let dev = if addr == buf && stamp::live_vulkan() { 0 } else { addr };
+            census::note(lean.class(), buf, dev, size64);
             let len = super::stamp_room::stamped_len(Some(buf), dev, size);
             if len != size {
                 memo.unclamped(size);
