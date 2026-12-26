@@ -88,6 +88,7 @@ mod tests_sgpr_uniform;
 mod tests_wave_branches;
 mod tests_mbcnt;
 mod tests_lane_groups;
+mod tests_wave_scan;
 mod tests_hair_tiles;
 mod tests_whole_wave;
 mod tests_exact_waves;

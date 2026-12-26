@@ -231,6 +231,7 @@ pub(crate) mod lane_batch;
 pub(crate) mod lane_ff1_reuse;
 mod lane_uniform;
 mod wave_reduce;
+mod wave_scan;
 pub mod whole_wave;
 pub mod split_hazard;
 mod split_uniform;
@@ -380,6 +381,8 @@ mod tests_lane_rendezvous;
 mod tests_lane_xchg;
 #[cfg(test)]
 mod tests_wave_reduce;
+#[cfg(test)]
+mod tests_wave_scan;
 #[cfg(test)]
 mod tests_mesh_alloc;
 #[cfg(test)]
@@ -845,6 +848,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) lane_xchg: lane_xchg::LaneXchg,
     /// Whole-wave reductions as one group operation ([`wave_reduce`]).
     pub(crate) wave_reduce: wave_reduce::WaveReduce,
+    /// Whole-wave exclusive prefix sums as one group operation ([`wave_scan`], opt-in).
+    pub(crate) wave_scan: wave_scan::WaveScan,
     /// `Atom::WaveNone` of each block, once its branch made it ([`whole_wave`]).
     pub(crate) wave_none: HashMap<usize, Id>,
     /// Constant-shape cross-lane reads as their own subgroup operation ([`lane_native`]).
@@ -922,6 +927,7 @@ impl<'a> Emitter<'a> {
         let split = ir.wave64 && host_lanes < wave::CONSOLE_WAVE;
         let exact_uniform = (split && lane_xchg.exact).then_some(lane_xchg.uniform.as_slice());
         let wave_reduce = wave_reduce::WaveReduce::plan(ir, split, exact_uniform);
+        let wave_scan = wave_scan::WaveScan::plan(ir, exact_uniform.filter(|_| host_lanes == 32));
         Emitter {
             program,
             ir,
@@ -1059,6 +1065,7 @@ impl<'a> Emitter<'a> {
             hi_lane_spills: HashMap::default(),
             lane_xchg,
             wave_reduce,
+            wave_scan,
             wave_none: HashMap::default(),
             lane_native_on: lane_native::enabled(),
             sgpr_uniform: scalar_uniform::enabled(),
@@ -1475,7 +1482,8 @@ impl<'a> Emitter<'a> {
         if self.split_wave() && self.use_machine {
             self.wave_reduce.restrict_to_block0();
         }
-        if !self.wave_reduce.is_empty() {
+        self.settle_wave_scans();
+        if !self.wave_reduce.is_empty() || !self.wave_scan.is_empty() {
             module.builder().capability(victory_spirv::ops::Capability::GroupNonUniformArithmetic);
         }
         if !self.heap_plan.is_empty() {

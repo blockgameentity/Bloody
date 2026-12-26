@@ -122,7 +122,10 @@ impl Emitter<'_> {
             .skip(start)
             .take(32)
         {
-            if self.udiv.skips((block, n)) || self.wave_reduce.reads.contains_key(&(block, n)) {
+            if self.udiv.skips((block, n))
+                || self.wave_reduce.reads.contains_key(&(block, n))
+                || self.wave_scan.reads_at((block, n))
+            {
                 break;
             }
             if guards.get(n) != guards.get(start) {

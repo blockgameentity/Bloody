@@ -498,7 +498,9 @@ impl<'a> Emitter<'a> {
                 // (`wave_reduce.rs`); a uniform point on a split wave
                 // exchanged it through workgroup memory already
                 // (`lane_xchg.rs`).
-                if let Some(word) = self.take_wave_reduce(b) {
+                if let Some(word) = self.wave_scan_low(b, inst) {
+                    word?
+                } else if let Some(word) = self.take_wave_reduce(b) {
                     word
                 } else if let Some(&(site, word)) = self.lane_xchg.read_words.last()
                     && site == self.site

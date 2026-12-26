@@ -67,7 +67,7 @@ impl<'a> Emitter<'a> {
             // A memory access's address is found by the site the tracer
             // recorded, which is this instruction's place in the program.
             self.site = (i, at);
-            if self.udiv.skips((i, at)) {
+            if self.udiv.skips((i, at)) || self.wave_scan_replaces(b, inst) {
                 continue;
             }
             let census_from = emit_census::enabled().then(|| b.function_len());

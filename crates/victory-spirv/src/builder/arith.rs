@@ -243,6 +243,14 @@ impl Builder {
         id
     }
 
+    /// `OpGroupNonUniform<op>` with group operation ExclusiveScan (2): `op` over the active
+    /// invocations of `group` before this one, and the identity in the first.
+    pub fn group_exclusive_scan(&mut self, ty: Id, op: Op, group: Id, value: Id) -> Id {
+        let id = self.module.id();
+        self.module.op(op, Some(ty), Some(id), &[group.0, 2, value.0]);
+        id
+    }
+
     /// `OpGroupNonUniformBroadcastFirst`: one lane's value, every lane.
     pub fn group_broadcast_first(&mut self, ty: Id, group: Id, value: Id) -> Id {
         let id = self.module.id();

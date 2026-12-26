@@ -5,7 +5,7 @@ use victory_shader::ir::Reg;
 use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
 use victory_spirv::ops::Op;
 
-fn program(mut words: Vec<u32>, wide: bool) -> NativeProgram {
+pub(super) fn program(mut words: Vec<u32>, wide: bool) -> NativeProgram {
     let mut init: Vec<_> = (8..12).flat_map(|r| vop1(1, r, 128)).collect();
     init.extend([0xbf82_0001, 0xbf80_0000]);
     init.append(&mut words);
@@ -26,7 +26,7 @@ fn program(mut words: Vec<u32>, wide: bool) -> NativeProgram {
     }
 }
 
-fn compare(p: &NativeProgram, regs: &[u8], host: u32) {
+pub(super) fn compare(p: &NativeProgram, regs: &[u8], host: u32) {
     let live = regs.iter().copied().map(Reg::V).collect();
     wg::WIDE_HOST.set(true);
     let result = wg::compare(p, 7, host, Some(&live));
