@@ -632,6 +632,11 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **`VICTORY_STAMP_FRAME_KEEP` (default on since 2026-12-26, `=0` = old; runtime, no warm, flippable; w370 paired: `t.stamp` -51 % [-65, -31], `table_stamp` -10 % [-18, -2], frame not told apart):** the first stamp of a frame for a texture of a
   resource object (`stamp_memo.miss_frame`, ~950 a frame in w359, 16 % of `table_stamp`) touches the image and gives the kept answer instead of going the whole way. Read `stamp_frame_keep.{hit,absent,changed,no_image}`,
   `t.stamp.*` and `t.table_stamp.*`; `stamp_memo.whole_entry` counts its hits too. A global "nothing changed since" epoch was priced first: it moves ~46 times a frame, so no table would pass. `list/stamp_frame_keep.rs`.
+- **`VICTORY_STAMP_LATE=1` (2026-12-26, off, runtime, no warm, CPU-proved only, never loaded; flippable with `--ab-switches`):** the hook only queues a root table; one helper thread a recording thread
+  (`stamp-late-N`, E cores, `VICTORY_STAMP_LATE_CPUS=p` = P cores) stamps behind it in the same order. Submissions, copies, clears, new targets, depth-twin barriers and the shadow trace wait for what is queued.
+  Bench at load 40-70: a set 4.8 -> 0.7 us at about the live rate, but joins wait 1.2 ms a frame (6-9 ms when tables come four times faster) and the process burns 25-85 ms more CPU a frame. Judge it by the
+  `frame` row alone. Read `stamp_late.{queued,in_place.*,conflict_refilled,helped,helper_us,behind_most,wait.<why>,wait.<why>_us}`; `panicked` must be 0. `list/stamp_late.rs`.
+  The older `VICTORY_STAMP_DEFER=1` (w195, w197: slower, single loads) spreads tables over shards, loses their order, and keeps shared counters out of VRAM (`stamp_trace::covers`): do not load it.
 - **Slot witnesses, read from w123 (2026-12-19, CPU-proved only; runtime switches, no warm).** w123: `table_stamp` 67-70 ms/frame over
   five job threads, ~5k tables/frame, ~10 of a table's ~10.7 slots are copies of stamped heap records (`unwritten` 16.6M of 23.5M hits)
   and every address-keyed layer misses (`table_shared` miss_new 1.04M + miss_content 1.27M; `table_slots` applied to 1.9 % of the content
