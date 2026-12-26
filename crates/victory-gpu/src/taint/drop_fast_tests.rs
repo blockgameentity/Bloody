@@ -234,3 +234,45 @@ fn the_lean_lookup_is_the_lookup_and_the_count() {
     assert_eq!(old.top_drops(100), new.top_drops(100));
     assert!(Book::with_fast(false).drop_facts(1).is_none(), "the linear book asks the old two calls");
 }
+
+#[test]
+fn policy_drop_flush_leaves_no_skew_without_manual_flush() {
+    let _serial = crate::test_serial::lock();
+    FORCE.store(0x100 | u64::from(BATCH), Relaxed);
+    drop_fast::flush_local();
+    let d0 = DROPPED.load(Relaxed);
+    let p0 = POLICY_DROPPED.load(Relaxed);
+    for _ in 0..256 {
+        drop_fast::bump(drop_fast::Tally::Policy, 1);
+        drop_fast::bump(drop_fast::Tally::Dropped, 1);
+    }
+    // Read shared atomics directly (as counters-1-1.json does, without flush_local()).
+    assert_eq!(DROPPED.load(Relaxed) - d0, 256);
+    assert_eq!(POLICY_DROPPED.load(Relaxed) - p0, 256);
+    FORCE.store(0, Relaxed);
+}
+
+#[test]
+fn non_policy_drop_is_counted_immediately_without_batch_flush() {
+    let _serial = crate::test_serial::lock();
+    FORCE.store(0x100 | u64::from(MERGE | MEMO | BATCH | QUICK), Relaxed);
+    crate::phys::vram_tiles::written::TEST_TRACKING.store(true, Relaxed);
+    crate::frame::test_advance();
+    let list = 0x7c_0000usize;
+    let buffers: Vec<usize> = (0..2).map(|k| crate::resource::test_buffer(0x1000 * (k + 1)) as usize).collect();
+    fill(list, SHAPE, 1, &buffers);
+    book_lock().set_pipeline(list, "deadbeef00001234", Bound::Pending);
+    let before_np = NON_POLICY_DROPPED.load(Relaxed);
+    let before_p = {
+        drop_fast::flush_local();
+        POLICY_DROPPED.load(Relaxed)
+    };
+    on_dispatch(list);
+    assert_eq!(NON_POLICY_DROPPED.load(Relaxed) - before_np, 1, "counted immediately, unbatched");
+    drop_fast::flush_local();
+    assert_eq!(POLICY_DROPPED.load(Relaxed) - before_p, 0, "pending drop is not a policy drop");
+    assert_eq!(crate::pipeline::compute::slot_state("deadbeef00001234"), "missing");
+    crate::list::roots::clear_list(list as crate::object::This);
+    FORCE.store(0, Relaxed);
+    crate::phys::vram_tiles::written::TEST_TRACKING.store(false, Relaxed);
+}

@@ -34,8 +34,10 @@ pub(crate) fn dispatch(list: usize) -> bool {
     if !super::quick_summary().is_dead(list) || super::draws::mode() == super::draws::Mode::All {
         return false;
     }
-    super::drop_fast::bump(super::drop_fast::Tally::Dropped, 1);
+    // Policy before Dropped: `bump(Tally::Dropped, 1)` flushes the whole thread batch at FLUSH_EVERY,
+    // so bumping Dropped first permanently left DROPPED - POLICY_DROPPED == +1 per active thread.
     super::drop_fast::bump(super::drop_fast::Tally::Policy, 1);
+    super::drop_fast::bump(super::drop_fast::Tally::Dropped, 1);
     COUNT.add(1);
     true
 }

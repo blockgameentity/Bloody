@@ -27,15 +27,23 @@ impl Found {
     }
 }
 
+/// First non-policy dispatch drops logged unconditionally (never masked by policy-drop volume).
+const NON_POLICY_LOG_LIMIT: u64 = 32;
+
 /// A dropped dispatch of `list` in `frame`.
 pub(super) fn note(list: usize, tables: &mut walk::Cache, found: Found, frame: u64) {
     let r = tables.roots();
     let DropFacts { args_producer, policy } = found.facts;
+    // Policy before Dropped: `bump(Tally::Dropped, 1)` flushes the whole thread batch at FLUSH_EVERY,
+    // so bumping Dropped first permanently left DROPPED - POLICY_DROPPED == +1 per active thread.
+    let non_policy = if policy.is_some() {
+        drop_fast::bump(Tally::Policy, 1);
+        None
+    } else {
+        Some(super::NON_POLICY_DROPPED.fetch_add(1, Relaxed) + 1)
+    };
     let n = drop_fast::bump(Tally::Dropped, 1);
     let free = policy.is_some() && policy_free();
-    if policy.is_some() {
-        drop_fast::bump(Tally::Policy, 1);
-    }
     let (how, ranges) = resolve(&r, || args_producer);
     // A free policy skip adds notes only (the old rules' counts): when the frame's `extra` list is already full,
     // both range lists are empty, or the same ranges were already noted in this epoch, `add_extra` is a no-op.
@@ -74,31 +82,50 @@ pub(super) fn note(list: usize, tables: &mut walk::Cache, found: Found, frame: u
         }
     }
     drop_fast::bump(Tally::Ranges, ranges.len() as u64);
-    if say(n) {
+    if let Some(np) = non_policy {
+        if np <= NON_POLICY_LOG_LIMIT || say(np) {
+            let (hash, label) = {
+                let b = book_lock();
+                let found_pair = b.hash_and_label_of(list);
+                match (found_pair, &found.full) {
+                    (Some((h, l)), Some(d)) => (h, d.label.clone()),
+                    (Some(pair), None) => pair,
+                    (None, Some(d)) => ("?".into(), d.label.clone()),
+                    (None, None) => ("?".into(), "?".into()),
+                }
+            };
+            let pipeline_state = crate::pipeline::compute::slot_state(&hash);
+            tracing::warn!(
+                hash = &*hash,
+                name = &*label,
+                list = format_args!("{list:#x}"),
+                frame,
+                pipeline_state,
+                how,
+                ranges = ?hex(ranges),
+                inputs_not_tainted = ?hex(&r.raw_inputs),
+                non_policy_dropped = np,
+                dropped = n,
+                "taint: a compute dispatch was dropped (no policy), its writes are tainted for the frame"
+            );
+        }
+    } else if let Some(why) = policy
+        && say(n)
+    {
         let label: Arc<str> = match &found.full {
             Some(d) => d.label.clone(),
             None => book_lock().label_of(list).unwrap_or_else(|| "?".into()),
         };
-        match policy {
-            Some(why) => tracing::warn!(
-                producer = &*label,
-                why,
-                how,
-                tainted = !free,
-                ranges = ?hex(ranges),
-                inputs_not_tainted = ?hex(&r.raw_inputs),
-                dropped = n,
-                "taint: a compute dispatch was skipped by policy, not a pending compile"
-            ),
-            None => tracing::warn!(
-                producer = &*label,
-                how,
-                ranges = ?hex(ranges),
-                inputs_not_tainted = ?hex(&r.raw_inputs),
-                dropped = n,
-                "taint: a compute dispatch was dropped (pending compile), its writes are tainted for the frame"
-            ),
-        }
+        tracing::warn!(
+            producer = &*label,
+            why,
+            how,
+            tainted = !free,
+            ranges = ?hex(ranges),
+            inputs_not_tainted = ?hex(&r.raw_inputs),
+            dropped = n,
+            "taint: a compute dispatch was skipped by policy, not a pending compile"
+        );
     }
     if top_drops_due() {
         top_drops(&book_lock());

@@ -96,6 +96,7 @@ pub(crate) fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         has_uploads: std::sync::atomic::AtomicBool::new(false),
         has_value_wait: std::sync::atomic::AtomicBool::new(false),
         has_diag_event: std::sync::atomic::AtomicBool::new(false),
+        policy_draw: std::sync::atomic::AtomicU8::new(crate::work_books::DRAW_NONE),
     });
     let _ = pipeline;
     // `VICTORY_FREE_HOOKS`: the counted or free method table instead.
@@ -166,6 +167,7 @@ pub(super) extern "win64" fn reset(this: This, allocator: This, pipeline: This) 
     // SAFETY: `this` is one of our lists.
     let list_ref = unsafe { &*this.cast::<List>() };
     list_ref.stamp_ticket.store(stamp_defer::UNCLOSED, std::sync::atomic::Ordering::SeqCst);
+    list_ref.policy_draw.store(crate::work_books::DRAW_NONE, std::sync::atomic::Ordering::Relaxed);
     if let Some(table) = free_hooks::table_for(crate::device::newer()) {
         // SAFETY: the title does not call into a list while it resets it.
         unsafe { (*this.cast::<List>().cast_mut()).object.set_table(table) };

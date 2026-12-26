@@ -189,6 +189,7 @@ fn quick_answered() {
 
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static POLICY_DROPPED: AtomicU64 = AtomicU64::new(0);
+static NON_POLICY_DROPPED: AtomicU64 = AtomicU64::new(0);
 static UNRESOLVED: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static CASCADED: AtomicU64 = AtomicU64::new(0);
@@ -207,6 +208,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
     for (name, v) in [
         ("taint.dropped_dispatches", &DROPPED),
         ("taint.dropped_by_policy", &POLICY_DROPPED),
+        ("taint.dropped_non_policy", &NON_POLICY_DROPPED),
         ("taint.unresolved", &UNRESOLVED),
         ("taint.skipped_indirect", &SKIPPED),
         ("taint.cascaded_dispatches", &CASCADED),

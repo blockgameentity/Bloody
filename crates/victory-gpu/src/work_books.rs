@@ -27,6 +27,23 @@ static INDIRECT_REFUSED: AtomicU64 = AtomicU64::new(0);
 static THREAD_DIMS: AtomicU64 = AtomicU64::new(0);
 static THREAD_DIMS_LIVE: AtomicU64 = AtomicU64::new(0);
 static MOVIE_BINDS: AtomicU64 = AtomicU64::new(0);
+static MOVIE_DRAWS: Sharded = Sharded::new();
+static POLICY_DRAWS: Sharded = Sharded::new();
+
+/// Draw policy classification stored on a command list at graphics bind time.
+pub(crate) const DRAW_NONE: u8 = 0;
+pub(crate) const DRAW_MOVIE: u8 = 1;
+pub(crate) const DRAW_POLICY: u8 = 2;
+
+/// Maps a graphics pipeline skip reason to a draw policy counter class.
+/// Anything unknown counts as [`DRAW_NONE`] so a real loss is never hidden.
+pub(crate) fn draw_policy(why: Option<&str>) -> u8 {
+    match why {
+        Some("movie decoding disabled by skip-all policy") => DRAW_MOVIE,
+        Some("VICTORY_SKIP_PIPELINES") => DRAW_POLICY,
+        _ => DRAW_NONE,
+    }
+}
 
 /// The class of a skip reason (`pipeline::skip_reason`) in a counter's name.
 fn class(why: &str) -> &'static str {
@@ -79,6 +96,27 @@ pub(crate) fn movie_bind() {
     MOVIE_BINDS.fetch_add(1, Relaxed);
 }
 
+/// A draw recorded while a policy-skipped graphics pipeline was bound on the list.
+#[cold]
+pub(crate) fn policy_draw(kind: u8) {
+    match kind {
+        DRAW_MOVIE => {
+            register();
+            MOVIE_DRAWS.add(1);
+        }
+        DRAW_POLICY => {
+            register();
+            POLICY_DRAWS.add(1);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn draw_counts() -> (u64, u64) {
+    (MOVIE_DRAWS.get(), POLICY_DRAWS.get())
+}
+
 pub(crate) fn register() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
@@ -96,6 +134,8 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("thread_dims", THREAD_DIMS.load(Relaxed)),
         ("thread_dims_live", THREAD_DIMS_LIVE.load(Relaxed)),
         ("movie_binds", MOVIE_BINDS.load(Relaxed)),
+        ("movie_draws", MOVIE_DRAWS.get()),
+        ("policy_draws", POLICY_DRAWS.get()),
     ] {
         out.push((format!("work.{name}"), v));
     }
@@ -132,5 +172,23 @@ mod tests {
         thread_dimensions(true);
         thread_dimensions(false);
         assert_eq!(at(), (before.0 + 2, before.1 + 1));
+    }
+
+    #[test]
+    fn draw_policy_counts_only_known_graphics_policy_skips() {
+        assert_eq!(draw_policy(Some("movie decoding disabled by skip-all policy")), DRAW_MOVIE);
+        assert_eq!(draw_policy(Some("VICTORY_SKIP_PIPELINES")), DRAW_POLICY);
+        assert_eq!(draw_policy(Some("ray tracing off")), DRAW_NONE);
+        assert_eq!(draw_policy(Some("binary shaders off")), DRAW_NONE);
+        assert_eq!(draw_policy(Some("unknown reason")), DRAW_NONE);
+        assert_eq!(draw_policy(None), DRAW_NONE);
+
+        let before = (MOVIE_DRAWS.get(), POLICY_DRAWS.get());
+        policy_draw(DRAW_NONE);
+        policy_draw(DRAW_MOVIE);
+        policy_draw(DRAW_MOVIE);
+        policy_draw(DRAW_POLICY);
+        policy_draw(99);
+        assert_eq!((MOVIE_DRAWS.get(), POLICY_DRAWS.get()), (before.0 + 2, before.1 + 1));
     }
 }

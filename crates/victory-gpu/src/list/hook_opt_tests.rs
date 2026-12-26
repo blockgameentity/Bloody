@@ -309,3 +309,34 @@ fn an_indirect_call_is_counted_by_its_signature() {
     let now = list::asked_ever();
     assert_eq!((now.0 - asked.0, now.1 - asked.1), (3, 2));
 }
+
+#[test]
+fn policy_draws_follow_list_flag_and_reset() {
+    let _serial = crate::test_serial::lock();
+    let raw = new_list();
+    let l: This = raw.cast_const().cast();
+    let before = crate::work_books::draw_counts();
+
+    list::set_policy_draw(l, crate::work_books::DRAW_MOVIE);
+    list::record_call::draw(l, 3, 1, 0, 0);
+    list::record_call::draw_indexed(l, 6, 1, 0, 0, 0);
+    assert_eq!(crate::work_books::draw_counts(), (before.0 + 2, before.1));
+
+    list::set_policy_draw(l, crate::work_books::DRAW_POLICY);
+    list::record_call::draw(l, 3, 1, 0, 0);
+    assert_eq!(crate::work_books::draw_counts(), (before.0 + 2, before.1 + 1));
+
+    // A non-policy bind clears the flag so normal draws never increment movie_draws/policy_draws.
+    list::set_policy_draw(l, crate::work_books::DRAW_NONE);
+    list::record_call::draw(l, 3, 1, 0, 0);
+    assert_eq!(crate::work_books::draw_counts(), (before.0 + 2, before.1 + 1));
+
+    // List reset clears the flag too.
+    list::set_policy_draw(l, crate::work_books::DRAW_MOVIE);
+    let _ = list::reset(l, l, std::ptr::null());
+    list::record_call::draw(l, 3, 1, 0, 0);
+    assert_eq!(crate::work_books::draw_counts(), (before.0 + 2, before.1 + 1));
+
+    // SAFETY: created by `new_list` above.
+    drop(unsafe { Box::from_raw(raw) });
+}

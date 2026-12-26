@@ -572,4 +572,13 @@ impl Book {
         let bind = lists.get(&list)?;
         self.infos.get(&*bind.hash).map(|i| i.label.clone())
     }
+
+    /// The shader hash and label of the producer `list` bound, if it is still known.
+    pub(crate) fn hash_and_label_of(&self, list: usize) -> Option<(Arc<str>, Arc<str>)> {
+        let lists = self.binds.lock(list);
+        let bind = lists.get(&list)?;
+        let hash = bind.hash.clone();
+        let label = self.infos.get(&*hash).map_or_else(|| hash.clone(), |i| i.label.clone());
+        Some((hash, label))
+    }
 }

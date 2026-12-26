@@ -41,7 +41,8 @@ pub(super) extern "win64" fn set_pipeline(this: This, pipeline: This) {
         // not be made, so its draws and dispatches are dropped. The host
         // path checks it in `draw.rs`; without this the switch did nothing
         // on a Vulkan target, and a bisect with it measured nothing.
-        let skipped = crate::pipeline::is_skipped(pipeline);
+        let skip_why = crate::pipeline::skip_reason(pipeline);
+        let skipped = skip_why.is_some();
         crate::screen::note_bind(shaders.iter().map(|s| (s.stage, s.hash())));
         crate::settled_movie::note_bind_for_movie(shaders.iter().map(|s| (s.stage, s.hash())));
         // `VICTORY_LOOP_LIMIT_COUNT=1`: name every bound program's bucket for `loop limit hit: <hash> <name> N`.
@@ -74,7 +75,7 @@ pub(super) extern "win64" fn set_pipeline(this: This, pipeline: This) {
             if let Some(cs) = shaders.iter().find(|s| s.stage == "compute") {
                 let bound = if command.is_some() {
                     crate::taint::Bound::Ready
-                } else if let Some(why) = skipped.then(|| crate::pipeline::skip_reason(pipeline)).flatten() {
+                } else if let Some(why) = skip_why {
                     crate::taint::Bound::Policy(why)
                 } else {
                     crate::taint::Bound::Pending
@@ -133,13 +134,13 @@ pub(super) extern "win64" fn set_pipeline(this: This, pipeline: This) {
             d.quad_bits = None;
             d.int_inputs = crate::pipeline::vertex_layout::integer_inputs(&d.elements);
         });
-        finish_graphics_bind(this, &shaders, skipped, draw, None);
+        finish_graphics_bind(this, &shaders, skipped, skip_why, draw, None);
     }
 }
 
 fn graphics_bind(this: This, pipeline: This, gfx: &crate::pipeline::bind_facts::Graphics) {
     let (shaders, screen_bits) = gfx.shaders_and_screen_bits();
-    let (skipped, _) = gfx.skipped(pipeline);
+    let (skipped, skip_why) = gfx.skipped(pipeline);
     if crate::screen::log_enabled() {
         crate::screen::note_bind(shaders.iter().map(|s| (s.stage, s.hash())));
     } else {
@@ -171,13 +172,14 @@ fn graphics_bind(this: This, pipeline: This, gfx: &crate::pipeline::bind_facts::
         d.quad_bits = None;
         d.int_inputs = gfx.int_inputs;
     });
-    finish_graphics_bind(this, shaders, skipped, draw, Some(&gfx.keys));
+    finish_graphics_bind(this, shaders, skipped, skip_why, draw, Some(&gfx.keys));
 }
 
 fn finish_graphics_bind(
     this: This,
     shaders: &crate::pipeline::draw_state::Shaders,
     skipped: bool,
+    skip_why: Option<&'static str>,
     draw: crate::pipeline::draw_state::Draw,
     keys: Option<&crate::pipeline::vulkan::kept::Keys>,
 ) {
@@ -189,6 +191,7 @@ fn finish_graphics_bind(
     let command = crate::pipeline::vulkan::kept::bind(&draw, shaders, keys).filter(|_| !skipped);
     victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_KEY);
     if let Some(command) = command {
+        set_policy_draw(this, crate::work_books::DRAW_NONE);
         // Our snapshot is let go before the list's state changes: a state
         // still shared is copied whole by the change.
         drop(draw);
@@ -222,6 +225,12 @@ fn finish_graphics_bind(
         victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_DELTA);
         state::pushed_pipeline();
     } else {
+        let policy = if skipped {
+            crate::work_books::draw_policy(skip_why)
+        } else {
+            crate::work_books::DRAW_NONE
+        };
+        set_policy_draw(this, policy);
         // A pipeline this target could not make: none is bound from here,
         // so the draws after it are refused rather than run through the
         // pipeline before it. Measured: with the previous pipeline left

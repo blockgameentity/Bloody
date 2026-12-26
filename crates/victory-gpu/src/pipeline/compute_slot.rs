@@ -61,6 +61,21 @@ impl Slot {
         !self.is_finished()
     }
 
+    /// Human-readable pipeline state for diagnostic logs (never mutates the slot).
+    pub(super) fn state_name(&self) -> &'static str {
+        match self.state.load(Ordering::Acquire) {
+            STATE_READY => "ready",
+            STATE_REFUSED => "refused",
+            STATE_EVICTING => "evicting",
+            _ if self.evicted.load(Ordering::Acquire) => {
+                if self.started.load(Ordering::Acquire) { "evicted+compiling" } else { "evicted" }
+            }
+            _ if self.waited.load(Ordering::Acquire) => "waited_late",
+            _ if self.started.load(Ordering::Acquire) => "compiling",
+            _ => "not_started",
+        }
+    }
+
     #[inline]
     fn touch_frame(&self) {
         if !self.ever_bound.load(Ordering::Relaxed) {

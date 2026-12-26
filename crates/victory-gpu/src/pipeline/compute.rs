@@ -46,6 +46,18 @@ fn slot_for_hash(hash: &str) -> Arc<Slot> {
     slot
 }
 
+/// Current state of the compute pipeline for `hash` without creating or mutating a slot.
+pub(crate) fn slot_state(hash: &str) -> &'static str {
+    let Some(made) = MADE.get() else {
+        return "no_map";
+    };
+    let map = made.lock();
+    match map.get(hash) {
+        Some(slot) => slot.state_name(),
+        None => "missing",
+    }
+}
+
 /// One pipeline's slot: the map is locked to find or add it and not while it
 /// is built, so a compile blocks only the lookups of that same pipeline (with
 /// async compiling off; on, it blocks nothing).

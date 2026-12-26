@@ -226,6 +226,8 @@ struct List {
     has_value_wait: std::sync::atomic::AtomicBool,
     /// True once `value_wait_diag::event` recorded an event for this list since the last reset.
     has_diag_event: std::sync::atomic::AtomicBool,
+    /// Graphics policy skip currently bound on this list (`work_books::DRAW_*`).
+    policy_draw: std::sync::atomic::AtomicU8,
 }
 
 impl Drop for List {
@@ -377,6 +379,25 @@ fn count_draw() {
     let at = crate::sharded::Sharded::shard_index();
     DRAWS.add_at(at, 1);
     DRAWS_EVER.add_at(at, 1);
+}
+
+#[inline]
+pub(super) fn set_policy_draw(this: This, policy: u8) {
+    if !this.is_null() {
+        // SAFETY: the title passes one of our lists.
+        unsafe { (*this.cast::<List>()).policy_draw.store(policy, std::sync::atomic::Ordering::Relaxed) };
+    }
+}
+
+#[inline]
+pub(super) fn note_policy_draw(this: This) {
+    if !this.is_null() {
+        // SAFETY: the title passes one of our lists.
+        let policy = unsafe { (*this.cast::<List>()).policy_draw.load(std::sync::atomic::Ordering::Relaxed) };
+        if policy != crate::work_books::DRAW_NONE {
+            crate::work_books::policy_draw(policy);
+        }
+    }
 }
 
 /// One `ExecuteIndirect`: a dispatch when its signature says so. `draws_ever` counts it either way, as `free_hooks` asks for "draws and

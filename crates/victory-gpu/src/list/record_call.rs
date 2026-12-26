@@ -27,6 +27,7 @@ pub(super) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
     if crate::phys::vram_shadow::audit::consumers_active() {
         crate::phys::vram_shadow::audit::on_draw(this as usize, "draw");
     }
+    super::note_policy_draw(this);
     record(
         this,
         Command::Draw {
@@ -60,6 +61,7 @@ pub(super) fn draw_indexed(
     if crate::phys::vram_shadow::audit::consumers_active() {
         crate::phys::vram_shadow::audit::on_draw(this as usize, "draw_indexed");
     }
+    super::note_policy_draw(this);
     record(
         this,
         Command::DrawIndexed {
@@ -112,6 +114,7 @@ pub(super) fn draw_mesh_tasks(this: This, x: u32, y: u32, z: u32) {
     if crate::mesh_fallback::enabled() && crate::mesh_fallback::record(this, crate::mesh_fallback::Work::Direct { x, y, z }) {
         return;
     }
+    super::note_policy_draw(this);
     record(this, Command::DrawMeshTasks { x, y, z });
     crate::skin_alloc::on_draw(this);
     crate::img_dump::after_work(this, false, record);
@@ -240,6 +243,7 @@ pub(super) fn execute_indirect(
                 if let Some(sets) = sets {
                     stream.push(sets);
                 }
+                super::note_policy_draw(this);
                 stream.push(cmd);
             }
             true
@@ -267,6 +271,7 @@ pub(super) fn execute_indirect(
                 if let Some(sets) = sets {
                     stream.push(sets);
                 }
+                super::note_policy_draw(this);
                 stream.push(cmd);
             }
             true
@@ -335,6 +340,7 @@ pub(super) fn execute_indirect(
                 if let Some(sets) = sets {
                     stream.push(sets);
                 }
+                super::note_policy_draw(this);
                 stream.push(cmd);
             }
             true
