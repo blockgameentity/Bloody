@@ -7,6 +7,7 @@ use ash::vk;
 use super::slabs::{BatchTileUpload, SLAB_SIZE, SlabGpu, TILE_SIZE, TILES_PER_SLAB, pick_strict_device_local};
 use crate::device::Device;
 use crate::staging::memory::HostBuffer;
+use crate::vram_ledger::Ledger as _;
 
 pub(super) const TRANSFER_LOCK_WAIT: Duration = Duration::from_secs(2);
 pub(super) const FENCE_WAIT_NS: u64 = 20_000_000_000;
@@ -99,7 +100,7 @@ pub(super) fn create_slab(device: &Device, required_type_bits: u32) -> Result<Sl
     let bytes = req.size.max(SLAB_SIZE);
     let alloc = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(memory_type);
     // SAFETY: valid allocation info.
-    let memory = match unsafe { raw.allocate_memory(&alloc, None) } {
+    let memory = match unsafe { raw.allocate_counted(&alloc) } {
         Ok(m) => m,
         Err(e) => {
             // SAFETY: buffer unbound.
@@ -112,7 +113,7 @@ pub(super) fn create_slab(device: &Device, required_type_bits: u32) -> Result<Sl
         // SAFETY: created above.
         unsafe {
             raw.destroy_buffer(buffer, None);
-            raw.free_memory(memory, None);
+            raw.free_counted(memory);
         }
         return Err(format!("slab bind_buffer_memory: {e}"));
     }

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use ash::vk;
 
 use crate::device::Device;
+use crate::vram_ledger::Ledger as _;
 
 /// The buffer a capture copies into, and when it last did.
 pub(super) struct Capture {
@@ -83,7 +84,7 @@ impl Capture {
             .allocation_size(need.size)
             .memory_type_index(index);
         // SAFETY: a plain allocation of the size the buffer asked for.
-        let memory = unsafe { d.allocate_memory(&alloc, None) }
+        let memory = unsafe { d.allocate_counted(&alloc) }
             .map_err(|e| format!("vkAllocateMemory (capture): {e}"))?;
         // SAFETY: the memory is host-visible and fresh; binding and mapping it
         // once, for the life of the buffer.
@@ -180,7 +181,7 @@ impl Capture {
         unsafe {
             d.unmap_memory(self.memory);
             d.destroy_buffer(self.buffer, None);
-            d.free_memory(self.memory, None);
+            d.free_counted(self.memory);
         }
         self.buffer = vk::Buffer::null();
         self.memory = vk::DeviceMemory::null();

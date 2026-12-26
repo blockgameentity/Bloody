@@ -33,6 +33,7 @@ use ash::vk;
 use super::table::{Entry, STRIDE, address_of, index_of};
 use crate::device::Device;
 use crate::resource::{Class, memory_type};
+use crate::vram_ledger::Ledger as _;
 
 /// The sizes `VK_EXT_descriptor_buffer` reports for the descriptors a console
 /// heap can hold.
@@ -476,7 +477,7 @@ impl Buffer {
         allocate.p_next = hint.link(std::ptr::from_mut(&mut flags).cast());
         // SAFETY: the memory type index came from the caller, who resolved
         // it against this adapter's memory types.
-        let memory = match unsafe { device.allocate_memory(&allocate, None) } {
+        let memory = match unsafe { device.allocate_counted(&allocate) } {
             Ok(memory) => memory,
             Err(e) => {
                 // SAFETY: the buffer exists and this function owns it.
@@ -489,7 +490,7 @@ impl Buffer {
         if let Err(e) = unsafe { device.bind_buffer_memory(buffer, memory, 0) } {
             // SAFETY: both were created above and are owned here.
             unsafe {
-                device.free_memory(memory, None);
+                device.free_counted(memory);
                 device.destroy_buffer(buffer, None);
             }
             return Err(format!("vkBindBufferMemory(descriptor): {e}"));
@@ -508,7 +509,7 @@ impl Buffer {
                 Err(e) => {
                     // SAFETY: as above, in the reverse order of creation.
                     unsafe {
-                        device.free_memory(memory, None);
+                        device.free_counted(memory);
                         device.destroy_buffer(buffer, None);
                     }
                     return Err(format!("vkMapMemory(descriptor): {e}"));
@@ -571,7 +572,7 @@ impl Drop for Buffer {
         // SAFETY: both were created by this object; destroy buffer before freeing its memory.
         unsafe {
             self.device.destroy_buffer(self.buffer, None);
-            self.device.free_memory(self.memory, None);
+            self.device.free_counted(self.memory);
         }
     }
 }

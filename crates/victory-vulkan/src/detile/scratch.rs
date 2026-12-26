@@ -20,6 +20,7 @@ use crate::staging::ring::Ring;
 use super::plan::{self, Region};
 use super::{DetileDispatch, DetileStatic};
 use smallvec::SmallVec;
+use crate::vram_ledger::Ledger as _;
 
 /// Scratch ranges are aligned to this (a multiple of [`super::plan::REGION_ALIGN`]).
 const ALIGN: u64 = 256;
@@ -301,7 +302,7 @@ fn alloc(device: &Device, size: u64) -> Result<(vk::Buffer, u64), String> {
             .memory_type_index(index as u32);
         ai.p_next = std::ptr::from_mut(&mut flags).cast();
         // SAFETY: valid allocate info with the device-address flag.
-        unsafe { dev.allocate_memory(&ai, None) }
+        unsafe { dev.allocate_counted(&ai) }
             .map_err(|e| format!("vkAllocateMemory (detile scratch): {e}"))
     });
     let memory = match made {
@@ -317,7 +318,7 @@ fn alloc(device: &Device, size: u64) -> Result<(vk::Buffer, u64), String> {
         // SAFETY: neither is in use.
         unsafe {
             dev.destroy_buffer(buffer, None);
-            dev.free_memory(memory, None);
+            dev.free_counted(memory);
         }
         return Err(format!("vkBindBufferMemory (detile scratch): {e}"));
     }

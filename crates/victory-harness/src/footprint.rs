@@ -41,6 +41,8 @@ pub struct Footprint {
     pub vram_ledger: bool,
     /// The driver's own usage figure at the sample (`usage_device_bytes`).
     pub vram_usage: u64,
+    /// Every `vkAllocateMemory` by owner at the same sample (`vram_alloc.*`): runs since 2026-12-26.
+    pub allocations: Option<crate::footprint_vram::Allocations>,
     /// `--max-vram` peaks, MiB: the whole card and the child's own (0 = not read).
     pub vram_peak_card: u64,
     pub vram_peak_own: u64,
@@ -79,6 +81,7 @@ impl Footprint {
             f.host_pss = get(fields, &format!("{p}pss_kb")).unwrap_or(0) << 10;
             f.vram_usage = get(fields, &format!("{p}usage_device_bytes")).unwrap_or(0);
             f.arena_heaps = get(fields, &format!("{p}arena_heaps")).unwrap_or(0);
+            f.allocations = crate::footprint_vram::Allocations::from_fields(fields, &p);
             f.driver = crate::footprint_driver::Driver::from_fields(fields, t);
             for (n, v) in fields {
                 let Some(rest) = n.strip_prefix(&p).and_then(|r| r.strip_suffix(".pss_kb")) else { continue };
@@ -209,6 +212,9 @@ impl Footprint {
                     out.push(format!("  {} driver usage figure (all VRAM, samples)", g(self.vram_usage)));
                 }
             }
+            if let Some(allocations) = &self.allocations {
+                out.extend(allocations.lines(self.at_s, self.vram_usage));
+            }
             if self.vram_pool[1] > 0 {
                 let [_, n, cpu, pressure] = self.vram_pool;
                 out.push(format!("  {} title GPU-only pool born in VRAM, no host copy ({n} chunks; demoted cpu {cpu}, pressure {pressure})", g(self.vram_pool[0])));
@@ -230,7 +236,7 @@ impl Footprint {
             })
             .collect();
         format!(
-            "{{\"at_s\":{},\"host_pss\":{},\"title_memfd\":{},\"title_anon\":{},\"other_anon\":{},\"arenas\":{},\"arena_heaps\":{},\"pipeline_cache\":[{},{},{},{},{}],\"mimalloc\":{},\"files\":{},\"heap\":{},\"rest\":{},\"host_budget_gib\":{HOST_BUDGET_GIB},\"vram_total\":{},\"vram_textures\":{},\"vram_writable\":{},\"vram_other\":{},\"vram_usage\":{},\"vram_pool\":{},\"vram_peak_card_mib\":{},\"vram_peak_own_mib\":{},\"vram_budget_gib\":{VRAM_BUDGET_GIB},\"idle\":[{}],\"driver\":{},\"note\":{}}}",
+            "{{\"at_s\":{},\"host_pss\":{},\"title_memfd\":{},\"title_anon\":{},\"other_anon\":{},\"arenas\":{},\"arena_heaps\":{},\"pipeline_cache\":[{},{},{},{},{}],\"mimalloc\":{},\"files\":{},\"heap\":{},\"rest\":{},\"host_budget_gib\":{HOST_BUDGET_GIB},\"vram_total\":{},\"vram_textures\":{},\"vram_writable\":{},\"vram_other\":{},\"vram_usage\":{},\"vram_pool\":{},\"vram_peak_card_mib\":{},\"vram_peak_own_mib\":{},\"vram_budget_gib\":{VRAM_BUDGET_GIB},\"idle\":[{}],\"vram_alloc\":{},\"driver\":{},\"note\":{}}}",
             self.at_s,
             self.host_pss,
             self.title_memfd,
@@ -256,6 +262,7 @@ impl Footprint {
             self.vram_peak_card,
             self.vram_peak_own,
             idle.join(","),
+            self.allocations.as_ref().map_or_else(|| "null".to_owned(), crate::footprint_vram::Allocations::json),
             self.driver.as_ref().map_or_else(|| "null".to_owned(), crate::footprint_driver::Driver::json),
             json_quoted("PSS bytes; other_anon = title .data + driver host memory (+ glibc arenas in runs before the arena split); pipeline_cache = [loaded, saves, merges, heap_copy_max, save_ms_max]")
         )

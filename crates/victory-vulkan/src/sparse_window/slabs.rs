@@ -14,6 +14,7 @@ pub use super::slabs_copy::relax_fence_wait;
 pub use super::slabs_async::PendingTiles;
 use crate::device::Device;
 use crate::staging::memory::HostBuffer;
+use crate::vram_ledger::Ledger as _;
 
 /// Fixed sparse tile granularity: 64 KiB.
 pub const TILE_SIZE: u64 = 64 << 10;
@@ -241,7 +242,7 @@ impl TileSlabPool {
             // SAFETY: unbinds above ensured no GPU PTE references `g.memory` and `TileLease` retired.
             unsafe {
                 self.raw.destroy_buffer(g.buffer, None);
-                self.raw.free_memory(g.memory, None);
+                self.raw.free_counted(g.memory);
             }
             self.bytes_allocated.fetch_sub(g.bytes, std::sync::atomic::Ordering::Relaxed);
             self.slabs_freed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -443,7 +444,7 @@ impl Drop for TileSlabPool {
             // SAFETY: pool is dropping; all slab unbinds completed above.
             unsafe {
                 self.raw.destroy_buffer(g.buffer, None);
-                self.raw.free_memory(g.memory, None);
+                self.raw.free_counted(g.memory);
             }
         }
     }

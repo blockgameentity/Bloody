@@ -21,6 +21,7 @@ use ash::vk;
 
 use crate::MemoryMode;
 use crate::device::Device;
+use crate::vram_ledger::Ledger as _;
 
 pub mod array_twin;
 mod description;
@@ -270,7 +271,7 @@ impl Image {
             match memory {
                 Memory::Dedicated(memory) => unsafe {
                     device.device().destroy_image(image, None);
-                    device.device().free_memory(memory, None);
+                    device.device().free_counted(memory);
                 },
                 Memory::Block(placed) => {
                     unsafe { device.device().destroy_image(image, None) };
@@ -428,7 +429,7 @@ impl Drop for Image {
         crate::target_layout::forget(self.image);
         unsafe { self.device.destroy_image(self.image, None) };
         match self.memory {
-            Memory::Dedicated(memory) => unsafe { self.device.free_memory(memory, None) },
+            Memory::Dedicated(memory) => unsafe { self.device.free_counted(memory) },
             Memory::Block(placed) => crate::blocks::release(&self.device, placed),
         }
     }
@@ -466,7 +467,7 @@ fn dedicated(
     let _t = DEDICATED_ALLOC.time();
     // SAFETY: the size and index came from the driver's own requirements for
     // this image, which is the one `info` names.
-    unsafe { device.device().allocate_memory(&allocate, None) }
+    unsafe { device.device().allocate_named(&allocate, if target { "image_dedicated_target" } else { "image_dedicated" }) }
         .map(Memory::Dedicated)
         .map_err(|e| format!("vkAllocateMemory (image): {e}"))
 }

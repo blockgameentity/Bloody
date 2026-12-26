@@ -138,6 +138,7 @@ pub mod upload;
 pub mod waitstat;
 /// Warming the pipeline cache: the driver's compiled code, made ahead of a run.
 pub mod warm;
+pub mod vram_ledger;
 pub mod wg_fold;
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 use ash::vk;
 use parking_lot::Mutex;
 use std::sync::Arc;
-use victory_vulkan::{device::Device, suballoc::Suballoc};
+use victory_vulkan::{device::Device, suballoc::Suballoc, vram_ledger::Ledger as _};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -33,7 +33,7 @@ impl Drop for Slab {
                 d.unmap_memory(self.memory);
             }
             d.destroy_buffer(self.buffer, None);
-            d.free_memory(self.memory, None);
+            d.free_counted(self.memory);
         }
     }
 }
@@ -79,7 +79,7 @@ impl Slab {
                 .allocation_size(req.size)
                 .memory_type_index(ty);
             alloc.p_next = std::ptr::from_mut(&mut flags).cast();
-            slab.memory = d.allocate_memory(&alloc, None).ok()?;
+            slab.memory = d.allocate_counted(&alloc).ok()?;
             d.bind_buffer_memory(buffer, slab.memory, 0).ok()?;
             if matches!(kind, Kind::Upload | Kind::Cells) {
                 slab.host = Some(d.map_memory(slab.memory, 0, size, vk::MemoryMapFlags::empty()).ok()? as usize);

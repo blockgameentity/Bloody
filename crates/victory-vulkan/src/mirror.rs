@@ -25,6 +25,7 @@ use ash::vk::Handle as _;
 use crate::device::Device;
 use crate::heap::Heap;
 use crate::resource::Class;
+use crate::vram_ledger::Ledger as _;
 
 /// `VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT`.
 ///
@@ -325,7 +326,7 @@ pub fn import(
     allocate.p_next = std::ptr::from_mut(&mut import).cast();
     // SAFETY: the create info names a live host range of `bytes` from a
     // memory type the driver said can have it, and `import` outlives the call.
-    let memory = match unsafe { device.device().allocate_memory(&allocate, None) } {
+    let memory = match unsafe { device.device().import_counted(&allocate) } {
         Ok(memory) => memory,
         Err(e) => {
             return Err(format!(
@@ -364,7 +365,7 @@ pub fn import(
         Ok(buffer) => buffer,
         Err(e) => {
             // SAFETY: allocated just above and unused.
-            unsafe { device.device().free_memory(memory, None) };
+            unsafe { device.device().free_counted(memory) };
             return Err(format!("vkCreateBuffer({bytes}): {e}"));
         }
     };
@@ -373,7 +374,7 @@ pub fn import(
         // SAFETY: both were created above.
         unsafe {
             device.device().destroy_buffer(buffer, None);
-            device.device().free_memory(memory, None);
+            device.device().free_counted(memory);
         }
         return Err(format!("vkBindBufferMemory(import): {e}"));
     }
@@ -492,7 +493,7 @@ impl Drop for HeldMemory {
         // once no submitted command can name the buffer.
         unsafe {
             self.device.destroy_buffer(self.buffer, None);
-            self.device.free_memory(self.memory, None);
+            self.device.free_counted(self.memory);
         }
     }
 }

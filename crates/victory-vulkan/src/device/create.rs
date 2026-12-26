@@ -178,6 +178,7 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
 
     let subgroup_size = crate::subgroup::query_size(&instance, chosen.physical);
     let device_cache = queue::DeviceCache::query(&instance, chosen.physical, &logical, &extensions);
+    crate::vram_ledger::init(&device_cache.memory_properties);
 
     let executable_info = extensions.extras.shader_stats
         .then(|| ash::khr::pipeline_executable_properties::Device::load(&instance, &logical));

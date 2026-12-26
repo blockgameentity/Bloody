@@ -51,6 +51,7 @@ mod kernel_fault;
 mod gpu_clocks;
 mod footprint;
 mod footprint_driver;
+mod footprint_vram;
 mod free_hooks;
 mod lit_shown;
 mod lit_world;

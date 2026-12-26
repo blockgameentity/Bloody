@@ -125,6 +125,7 @@ fn sample(t: u64, age: f64) {
     for (name, v) in victory_vulkan::budget::fields() {
         out.push((format!("smaps.t{t}.{name}"), v));
     }
+    out.extend(victory_vulkan::vram_ledger::fields().into_iter().map(|(name, v)| (format!("smaps.t{t}.{name}"), v)));
     out.push((format!("smaps.t{t}.took_ms"), began.elapsed().as_millis() as u64));
     SAMPLES.lock().extend(out);
 }

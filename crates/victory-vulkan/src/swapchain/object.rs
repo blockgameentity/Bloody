@@ -288,6 +288,7 @@ impl Swapchain {
         {
             super::hdr::apply_hdr_metadata(instance, device, handle, lum);
         }
+        crate::vram_ledger::swapchain_made(device, handle, images.len(), extent);
         Ok(Swapchain {
             device: device.clone(),
             loader,
@@ -530,6 +531,7 @@ impl Drop for Swapchain {
         if let Some(instance) = self.fse_acquired.take() {
             super::fullscreen::release(&instance, &self.device, self.handle);
         }
+        crate::vram_ledger::swapchain_gone(&self.device, self.handle);
         // SAFETY: the swapchain was created by this object and the device
         // outlives it (we hold a clone, so it cannot have been dropped).
         unsafe { self.loader.destroy_swapchain(self.handle, None) };

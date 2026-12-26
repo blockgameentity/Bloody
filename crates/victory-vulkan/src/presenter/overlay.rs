@@ -14,6 +14,7 @@ use bytemuck::{Pod, Zeroable};
 use super::overlay_spv::{FRAG_SPV, VERT_SPV};
 use crate::device::Device;
 use crate::overlay::{GlyphAtlas, OverlayDrawList};
+use crate::vram_ledger::Ledger as _;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -243,7 +244,7 @@ impl OverlayRenderer {
             // SAFETY: caller waited on `in_flight` fence before recording this frame.
             unsafe {
                 dev.destroy_buffer(self.vb_buf, None);
-                dev.free_memory(self.vb_mem, None);
+                dev.free_counted(self.vb_mem);
             }
             self.vb_buf = buf;
             self.vb_mem = mem;
@@ -395,17 +396,17 @@ impl Drop for OverlayRenderer {
         // SAFETY: `Presenter::drop` idles the queue before dropping its fields.
         unsafe {
             dev.destroy_buffer(self.vb_buf, None);
-            dev.free_memory(self.vb_mem, None);
+            dev.free_counted(self.vb_mem);
             dev.destroy_buffer(self.atlas_staging_buf, None);
-            dev.free_memory(self.atlas_staging_mem, None);
+            dev.free_counted(self.atlas_staging_mem);
             dev.destroy_buffer(self.sheet_staging_buf, None);
-            dev.free_memory(self.sheet_staging_mem, None);
+            dev.free_counted(self.sheet_staging_mem);
             dev.destroy_image_view(self.sheet_view, None);
             dev.destroy_image(self.sheet_image, None);
-            dev.free_memory(self.sheet_mem, None);
+            dev.free_counted(self.sheet_mem);
             dev.destroy_image_view(self.atlas_view, None);
             dev.destroy_image(self.atlas_image, None);
-            dev.free_memory(self.atlas_mem, None);
+            dev.free_counted(self.atlas_mem);
             dev.destroy_sampler(self.sampler, None);
             dev.destroy_descriptor_pool(self.desc_pool, None);
             dev.destroy_pipeline(self.pipeline, None);
@@ -452,11 +453,10 @@ fn create_host_buffer(
         vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
     )?;
     let mem = unsafe {
-        dev.allocate_memory(
+        dev.allocate_counted(
             &vk::MemoryAllocateInfo::default()
                 .allocation_size(req.size)
                 .memory_type_index(mem_type),
-            None,
         )
     }
     .map_err(|e| format!("overlay buffer memory: {e}"))?;
@@ -495,11 +495,10 @@ fn create_atlas_image(
     let req = unsafe { dev.get_image_memory_requirements(image) };
     let mem_type = find_memory_type(device, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
     let mem = unsafe {
-        dev.allocate_memory(
+        dev.allocate_counted(
             &vk::MemoryAllocateInfo::default()
                 .allocation_size(req.size)
                 .memory_type_index(mem_type),
-            None,
         )
     }
     .map_err(|e| format!("overlay atlas memory: {e}"))?;

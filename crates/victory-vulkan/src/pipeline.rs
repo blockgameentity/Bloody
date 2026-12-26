@@ -22,6 +22,7 @@ use ash::vk;
 use crate::device::Device;
 use crate::device::ShaderModule;
 use crate::image::{Image, ImageView, Sampler};
+use crate::vram_ledger::Ledger as _;
 
 /// The one descriptor set every emitted module declares.
 ///
@@ -1384,7 +1385,7 @@ impl Bound {
         };
         // SAFETY: the type index is one of this adapter's and the size is the
         // driver's own requirement.
-        let memory = match unsafe { raw.allocate_memory(&allocate, None) } {
+        let memory = match unsafe { raw.allocate_counted(&allocate) } {
             Ok(memory) => memory,
             Err(e) => {
                 // SAFETY: as above.
@@ -1397,7 +1398,7 @@ impl Bound {
         if let Err(e) = unsafe { raw.bind_buffer_memory(buffer, memory, 0) } {
             // SAFETY: both were created above, in the reverse order.
             unsafe {
-                raw.free_memory(memory, None);
+                raw.free_counted(memory);
                 raw.destroy_buffer(buffer, None);
             }
             return Err(format!("vkBindBufferMemory(parameters): {e}"));
@@ -1417,7 +1418,7 @@ impl Bound {
             Err(e) => {
                 // SAFETY: as above, in the reverse order of creation.
                 unsafe {
-                    raw.free_memory(memory, None);
+                    raw.free_counted(memory);
                     raw.destroy_buffer(buffer, None);
                 }
                 return Err(format!("vkMapMemory(parameters): {e}"));
@@ -1429,7 +1430,7 @@ impl Bound {
                 Err(e) => {
                     unsafe {
                         raw.destroy_buffer(buffer, None);
-                        raw.free_memory(memory, None);
+                        raw.free_counted(memory);
                     }
                     return Err(e);
                 }
@@ -1465,7 +1466,7 @@ impl Bound {
                     drop(stand_in);
                     unsafe {
                         raw.destroy_buffer(buffer, None);
-                        raw.free_memory(memory, None);
+                        raw.free_counted(memory);
                     }
                     return Err(e);
                 }
@@ -1487,7 +1488,7 @@ impl Bound {
             Err(e) => {
                 // SAFETY: both were created above, in the reverse order.
                 unsafe {
-                    raw.free_memory(memory, None);
+                    raw.free_counted(memory);
                     raw.destroy_buffer(buffer, None);
                 }
                 return Err(e);
@@ -1500,7 +1501,7 @@ impl Bound {
             {
                 drop(sets);
                 unsafe {
-                    raw.free_memory(memory, None);
+                    raw.free_counted(memory);
                     raw.destroy_buffer(buffer, None);
                 }
                 return Err(e);
@@ -1511,7 +1512,7 @@ impl Bound {
             Err(e) => {
                 drop(sets);
                 unsafe {
-                    raw.free_memory(memory, None);
+                    raw.free_counted(memory);
                     raw.destroy_buffer(buffer, None);
                 }
                 return Err(e);
@@ -1530,7 +1531,7 @@ impl Bound {
         ) {
             drop(sets);
             unsafe {
-                raw.free_memory(memory, None);
+                raw.free_counted(memory);
                 raw.destroy_buffer(buffer, None);
             }
             return Err(e);
@@ -1804,7 +1805,7 @@ impl Drop for Bound {
         // that keeps it alive until after this call.
         unsafe {
             self.device.destroy_buffer(self.buffer, None);
-            self.device.free_memory(self.memory, None);
+            self.device.free_counted(self.memory);
         }
     }
 }

@@ -90,6 +90,7 @@ pub fn pick_type(types: &[vk::MemoryType], bits: u32) -> Option<u32> {
 
 
 impl DeviceHeap {
+    #[track_caller]
     pub fn new(device: &Device, bytes: u64) -> Result<DeviceHeap, String> {
         let shared = device.compute_sharing_families();
         Self::make(device, bytes, shared.as_ref().map(|f| f.as_slice()))
@@ -98,6 +99,7 @@ impl DeviceHeap {
     /// A heap every queue family of the device may use without an ownership transfer (graphics,
     /// async compute, transfer): a [`Lane::Transfer`] fill or copy is then seen by the title's
     /// queues as is.
+    #[track_caller]
     pub fn new_all_queues(device: &Device, bytes: u64) -> Result<DeviceHeap, String> {
         let mut families = vec![device.graphics_family(), device.compute_family(), device.transfer_family()];
         families.sort_unstable();
@@ -105,6 +107,7 @@ impl DeviceHeap {
         Self::make(device, bytes, (families.len() > 1).then_some(families.as_slice()))
     }
 
+    #[track_caller]
     fn make(device: &Device, bytes: u64, families: Option<&[u32]>) -> Result<DeviceHeap, String> {
         if !device.extensions.buffer_device_address {
             return Err("no VK_KHR_buffer_device_address".into());

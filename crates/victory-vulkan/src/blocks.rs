@@ -27,6 +27,7 @@ pub(crate) mod policy;
 mod replay_tests;
 
 use policy::Policy;
+use crate::vram_ledger::Ledger as _;
 
 /// One block's numbers: [`crate::image_alloc`] owns them, so the portable
 /// allocator and this device side cannot disagree about what a block is.
@@ -472,7 +473,7 @@ pub fn place(device: &ash::Device, memory_type: u32, request: &Request) -> Resul
         drop(creating);
         // A block that cannot hold its own first request would be a leak.
         // SAFETY: the allocation was made just above and is bound to nothing.
-        unsafe { device.free_memory(memory, None) };
+        unsafe { device.free_counted(memory) };
         return Err(format!(
             "a {size} byte block cannot hold a {want} byte image at alignment {}",
             request.alignment
@@ -522,7 +523,7 @@ pub fn release(device: &ash::Device, placed: Placed) {
     };
     if let Some(block) = emptied {
         // SAFETY: no live range is left in it, so no image is bound to it.
-        unsafe { device.free_memory(block.memory, None) };
+        unsafe { device.free_counted(block.memory) };
     }
 }
 
@@ -537,7 +538,7 @@ fn create(device: &ash::Device, memory_type: u32, size: u64) -> Result<vk::Devic
     info.p_next = hint.link(std::ptr::null());
     // SAFETY: one allocation of a type the adapter reported, with a
     // descriptor and a hint that outlive the call.
-    unsafe { device.allocate_memory(&info, None) }
+    unsafe { device.allocate_named(&info, "image_block") }
         .map_err(|e| format!("vkAllocateMemory ({size} byte image block, type {memory_type}): {e}"))
 }
 

@@ -63,12 +63,14 @@ pub struct HostBuffer {
 
 impl HostBuffer {
     /// A buffer of at least `bytes`, usable as a copy source.
+    #[track_caller]
     pub fn new(device: &Device, bytes: u64) -> Result<HostBuffer, String> {
         Self::with_families(device, bytes, None)
     }
 
     /// [`HostBuffer::new`], shared (`CONCURRENT`) by `families` when they are two or more: a
     /// copy source both title queues read (`ptr_pagedir`'s mirror).
+    #[track_caller]
     pub fn with_families(device: &Device, bytes: u64, families: Option<&[u32]>) -> Result<HostBuffer, String> {
         let mut info = vk::BufferCreateInfo::default()
             .size(bytes.max(1))

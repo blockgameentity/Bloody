@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ash::vk;
 
 use crate::resource::{Class, HEAP_ALIGNMENT, claim, reservation_size};
+use crate::vram_ledger::Ledger as _;
 
 /// A heap of device memory and the CPU pointer that stands for it.
 pub struct Heap {
@@ -59,6 +60,7 @@ impl Heap {
     /// must have the properties `class` requires — checked by
     /// [`crate::resource::missing`]. The caller also owns the guarantee
     /// that nothing else frees `device` while this heap lives.
+    #[track_caller]
     pub unsafe fn new(
         device: &ash::Device,
         memory_type: u32,
@@ -78,6 +80,7 @@ impl Heap {
     ///
     /// Same as [`Heap::new`]; any provided `queue_families` must be valid,
     /// distinct family indices on `device`.
+    #[track_caller]
     pub unsafe fn new_shared(
         device: &ash::Device,
         memory_type: u32,
@@ -92,6 +95,7 @@ impl Heap {
 
     /// # Safety
     /// As for new_shared, with any extensions required by extra enabled.
+    #[track_caller]
     pub(crate) unsafe fn new_with_usage(
         device: &ash::Device, memory_type: u32, class: Class, bytes: u64,
         addressable: bool, queue_families: Option<&[u32]>, extra: vk::BufferUsageFlags,
@@ -131,7 +135,7 @@ impl Heap {
         info.p_next = hint.link(info.p_next);
         // SAFETY: the caller vouches for `memory_type`, and `info` describes
         // one allocation with an outliving descriptor.
-        let memory = unsafe { device.allocate_memory(&info, None) }.map_err(|e| {
+        let memory = unsafe { device.allocate_counted(&info) }.map_err(|e| {
             tracing::error!(size, memory_type, "vkAllocateMemory failed: {e}");
             format!("vkAllocateMemory({size} bytes) failed: {e}")
         })?;
@@ -168,7 +172,7 @@ impl Heap {
                             device.unmap_memory(memory);
                             let _ = p;
                         }
-                        device.free_memory(memory, None);
+                        device.free_counted(memory);
                     }
                     return Err(e);
                 }
@@ -321,7 +325,7 @@ impl Heap {
             unsafe { device.unmap_memory(self.memory) };
         }
         // SAFETY: allocated by this heap and not freed before.
-        unsafe { device.free_memory(self.memory, None) };
+        unsafe { device.free_counted(self.memory) };
     }
 }
 

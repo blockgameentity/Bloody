@@ -8,6 +8,7 @@ use ash::vk;
 
 use super::{Fp, Slot, WORDS, Writer};
 use crate::device::Device;
+use crate::vram_ledger::Ledger as _;
 
 /// Ring slots one buffer covers (a slot past it records without markers).
 pub const SLOTS: usize = 4096;
@@ -96,10 +97,10 @@ impl Crumbs {
         let index = index.ok_or_else(|| fail("no host-visible coherent memory type".to_owned()))?;
         let alloc = vk::MemoryAllocateInfo::default().allocation_size(needs.size).memory_type_index(index);
         // SAFETY: one allocation of a type the adapter listed.
-        let memory = unsafe { raw.allocate_memory(&alloc, None) }.map_err(|e| fail(format!("vkAllocateMemory: {e}")))?;
+        let memory = unsafe { raw.allocate_counted(&alloc) }.map_err(|e| fail(format!("vkAllocateMemory: {e}")))?;
         let free = |e: String| {
             // SAFETY: allocated above and not in use.
-            unsafe { raw.free_memory(memory, None) };
+            unsafe { raw.free_counted(memory) };
             fail(e)
         };
         // SAFETY: `memory` fits `buffer` (its own requirements) and nothing is bound to it.
@@ -164,7 +165,7 @@ impl Drop for Crumbs {
         unsafe {
             raw.unmap_memory(self.memory);
             raw.destroy_buffer(self.buffer, None);
-            raw.free_memory(self.memory, None);
+            raw.free_counted(self.memory);
         }
     }
 }

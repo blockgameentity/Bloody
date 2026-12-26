@@ -9,6 +9,7 @@ use ash::vk;
 use super::BufferPipes;
 use super::record::BUF_PUSH_BYTES;
 use crate::device::Device;
+use crate::vram_ledger::Ledger as _;
 
 /// A persistently mapped host-visible BDA buffer owned by `DetileRunner`.
 pub(super) struct BdaBuffer {
@@ -84,7 +85,7 @@ pub(super) fn alloc_bda_buffer(
         .memory_type_index(mem_type);
     alloc.p_next = std::ptr::from_mut(&mut flags).cast();
     // SAFETY: valid allocate info with DEVICE_ADDRESS flag.
-    let mem = unsafe { dev.allocate_memory(&alloc, None) }
+    let mem = unsafe { dev.allocate_counted(&alloc) }
         .map_err(|e| format!("vkAllocateMemory ({label}): {e}"))?;
     // SAFETY: `mem` satisfies `req` for `buf`.
     unsafe { dev.bind_buffer_memory(buf, mem, 0) }

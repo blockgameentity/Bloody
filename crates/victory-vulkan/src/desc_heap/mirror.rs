@@ -23,6 +23,7 @@ use ash::vk;
 use super::record::{Record, Want};
 use super::{Layout, MAX_HEAP_BYTES, STRIDE, TITLE_HIGHEST, asked, worth_asking};
 use crate::device::Device;
+use crate::vram_ledger::Ledger as _;
 
 /// A `VkHostAddressRangeEXT` over `at` of `size` bytes.
 fn range(at: *mut u8, size: u64) -> vk::HostAddressRangeEXT<'static> {
@@ -172,7 +173,7 @@ impl Slab {
         allocate.p_next = std::ptr::from_mut(&mut flags).cast();
         // SAFETY: the node outlives the call, and the buffer asks for an
         // address so the memory must be allocated with `DEVICE_ADDRESS`.
-        let memory = match unsafe { dev.allocate_memory(&allocate, None) } {
+        let memory = match unsafe { dev.allocate_counted(&allocate) } {
             Ok(memory) => memory,
             Err(e) => {
                 // SAFETY: created above and never bound to memory.
@@ -207,7 +208,7 @@ impl Slab {
             // SAFETY: both were allocated above and neither is in use.
             unsafe {
                 dev.destroy_buffer(buffer, None);
-                dev.free_memory(memory, None);
+                dev.free_counted(memory);
             }
             return Err(format!(
                 "no bind offset under {pad} bytes gives a device address aligned to {}",
@@ -223,7 +224,7 @@ impl Slab {
                     // that outlives this function.
                     unsafe {
                         dev.destroy_buffer(buffer, None);
-                        dev.free_memory(memory, None);
+                        dev.free_counted(memory);
                     }
                     return Err(format!("vkMapMemory({memory_size} bytes): {e}"));
                 }
@@ -274,7 +275,7 @@ impl Slab {
         unsafe {
             dev.unmap_memory(self.memory);
             dev.destroy_buffer(self.buffer, None);
-            dev.free_memory(self.memory, None);
+            dev.free_counted(self.memory);
         }
     }
 }

@@ -307,6 +307,7 @@ pub fn fields() -> Vec<(String, u64)> {
     out.push(("stamp.calls".into(), STAMP_CALLS.iter().map(|c| c.0.load(Relaxed)).sum()));
     out.extend(victory_core::pagecache::fields());
     victory_vulkan::waitstat::fields(&mut out);
+    out.extend(victory_vulkan::vram_ledger::fields());
     let (batches, textures, pool_wait_us) = victory_vulkan::detile::batch_stats();
     out.push(("detile_batch.batches".into(), batches));
     out.push(("detile_batch.textures".into(), textures));

@@ -22,6 +22,7 @@ use ash::vk::Handle;
 use super::pending::PendingBind;
 use super::{COUNT, TYPE_REFUSED, window};
 use crate::device::Device;
+use crate::vram_ledger::Ledger as _;
 
 /// One imported memfd page (`len` bytes at file offset `offset`). Dropping it frees the memory and
 /// unmaps the page: unbind it first ([`retire_host_page`]) and let the GPU pass its last use.
@@ -65,7 +66,7 @@ impl Drop for HostPage {
         // SAFETY: the memory was made on this device and the caller unbound it (`retire_host_page`) and waited
         // for the GPU; the mapping is ours alone.
         unsafe {
-            self.device.free_memory(self.memory, None);
+            self.device.free_counted(self.memory);
             libc::munmap(self.map, self.len);
         }
     }
@@ -118,7 +119,7 @@ pub fn import_page(device: &Device, fd: i32, offset: u64, len: u64) -> Result<Ho
     let mut alloc = vk::MemoryAllocateInfo::default().allocation_size(len).memory_type_index(ty);
     alloc.p_next = std::ptr::from_mut(&mut import).cast();
     // SAFETY: a live, page-aligned host range of `len` bytes in a type the driver offered for it.
-    match unsafe { device.device().allocate_memory(&alloc, None) } {
+    match unsafe { device.device().import_counted(&alloc) } {
         Ok(memory) => Ok(HostPage { memory, device: device.device().clone(), map, len: len as usize, memory_type: ty, conforming }),
         Err(e) => unmap(format!("vkAllocateMemory(import {len}): {e}")),
     }

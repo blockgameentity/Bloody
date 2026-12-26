@@ -50,6 +50,7 @@ impl Device {
         (props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU, heaps)
     }
 
+    #[track_caller]
     pub unsafe fn heap(&self, class: Class, bytes: u64) -> Result<Heap, String> {
         // SAFETY: the device is live, which `&self` guarantees.
         let properties = unsafe {
@@ -86,6 +87,7 @@ impl Device {
     /// # Safety
     ///
     /// As for [`Self::heap`].
+    #[track_caller]
     pub unsafe fn heap_cached_addressed(&self, bytes: u64) -> Result<Heap, String> {
         // SAFETY: the device is live, which `&self` guarantees.
         let properties = unsafe {
