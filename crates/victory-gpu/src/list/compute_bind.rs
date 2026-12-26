@@ -31,6 +31,7 @@ pub(super) fn bind(this: This, pipeline: This, f: &Compute) {
     let bound = if command.is_some() {
         crate::taint::Bound::Ready
     } else if let Some(why) = why {
+        crate::work_books::policy_bind(&f.left_out, &f.hash, why);
         crate::taint::Bound::Policy(why)
     } else {
         crate::taint::Bound::Pending

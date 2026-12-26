@@ -291,3 +291,21 @@ fn root_signature_and_constants_leave_expected_state_after_reset() {
     // SAFETY: created by `new_list` above.
     drop(unsafe { Box::from_raw(raw) });
 }
+
+/// An `ExecuteIndirect` of a compute signature is a dispatch the title asked for, as it is one to the recorder: counted as a draw it
+/// made `drawn/draws` read 0.6-0.8 on a run that lost nothing.
+#[test]
+fn an_indirect_call_is_counted_by_its_signature() {
+    let _serial = crate::test_serial::lock();
+    let l: This = new_list().cast_const().cast();
+    let _ = list::take_counts();
+    let (ever, asked) = (list::draws_ever(), list::asked_ever());
+    for (kind, stride, want) in [(2, 12, (0, 1)), (105, 12, (0, 1)), (0, 16, (1, 0)), (1, 20, (1, 0)), (10, 12, (1, 0))] {
+        let signature = crate::signature::test_signature(stride, kind);
+        list::execute_indirect(l, signature, 1, std::ptr::null(), 0, std::ptr::null(), 0);
+        assert_eq!(list::take_counts(), want, "kind {kind}");
+    }
+    assert_eq!(list::draws_ever() - ever, 5, "free_hooks looks at draws and indirect calls together");
+    let now = list::asked_ever();
+    assert_eq!((now.0 - asked.0, now.1 - asked.1), (3, 2));
+}

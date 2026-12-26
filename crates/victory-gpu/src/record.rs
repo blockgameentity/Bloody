@@ -234,6 +234,7 @@ impl Recorder {
         }
         victory_shader::emit::set_robustness(clamps.null_descriptor, clamps.buffer_access);
         // POPS programs are made with the fragment shader interlock where the device has it (`interlock.unsupported` otherwise).
+        crate::work_books::register();
         crate::interlock_counters::init(device.extensions.fragment_shader_interlock);
         crate::pipeline::quad_mask::init(device.extensions.demote_to_helper);
         // The denormal execution modes this device takes (`VK_KHR_shader_float_controls`): stated

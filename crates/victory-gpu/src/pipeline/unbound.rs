@@ -95,12 +95,14 @@ const BATCH_TOP: usize = 80;
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 static TOTAL: AtomicU64 = AtomicU64::new(0);
 
+const MOVIE: &str = "movie decoding disabled by skip-all policy";
+
 /// The reason `shaders` have no bind in the state `draw`.
 fn reason(draw: &State, shaders: &[Arc<Shader>], skipped: bool) -> &'static str {
     if shaders.is_empty() {
         "the pipeline has no shader container"
     } else if crate::settled_movie::skipped_movie(shaders).is_some() {
-        "movie decoding disabled by skip-all policy"
+        MOVIE
     } else if skipped || super::skipped_among(shaders).is_some() {
         "skipped by VICTORY_SKIP_PIPELINES"
     } else if draw.formats.is_none() {
@@ -113,6 +115,10 @@ fn reason(draw: &State, shaders: &[Arc<Shader>], skipped: bool) -> &'static str 
 /// Records that a bind of `shaders` at `site` became a bind of no pipeline.
 pub(crate) fn note(site: &'static str, draw: &State, shaders: &[Arc<Shader>], skipped: bool) {
     let why = reason(draw, shaders, skipped);
+    // One bind is noted again when its pass opens: only the title's own call counts.
+    if why == MOVIE && site == "set_pipeline" {
+        crate::work_books::movie_bind();
+    }
     let key = entry_key(site, why, shaders);
     let total = TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
     let now = Instant::now();

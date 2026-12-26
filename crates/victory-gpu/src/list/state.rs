@@ -190,7 +190,9 @@ pub(super) extern "win64" fn dispatch_mesh_x(
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_DRAW);
     count_draw();
     if indirect != 0 {
-        let _ = record_call::execute_indirect(this, 10, 12, 1, indirect, None);
+        if !record_call::execute_indirect(this, 10, 12, 1, indirect, None) {
+            crate::work_books::indirect_refused();
+        }
     } else {
         record_call::draw_mesh_tasks(this, x, 1, 1);
     }

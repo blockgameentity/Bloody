@@ -297,6 +297,7 @@ pub(super) extern "win64" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flag
         } else {
             static TD_N: AtomicU64 = AtomicU64::new(0);
             let td = TD_N.fetch_add(1, Ordering::Relaxed) + 1;
+            crate::work_books::thread_dimensions(crate::taint::dead::policy_bound(this as usize));
             let cs = crate::indirect_audit::current_compute_shader(this as usize);
             let hash = cs.as_ref().map(|(h, _, _)| h.as_str()).unwrap_or("none");
             let first_for_hash = {

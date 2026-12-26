@@ -95,6 +95,7 @@ pub(crate) mod shader_traits;
 pub(crate) mod indirect_audit;
 mod args_log;
 mod taint;
+mod work_books;
 mod compute_phase;
 mod compute_hooks;
 mod reuse_census;

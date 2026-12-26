@@ -44,6 +44,8 @@ pub(crate) struct Compute {
     accumulates: OnceLock<bool>,
     /// `(skipped, why)` by whether ray tracing is on (the movie policy only names pixel programs).
     skip: [OnceLock<(bool, Option<&'static str>)>; 2],
+    /// The count of binds left out by policy, made at the first one.
+    pub(crate) left_out: OnceLock<&'static crate::work_books::Program>,
 }
 
 impl Compute {
@@ -208,6 +210,7 @@ fn build(p: &Pipeline) -> Option<Facts> {
         shader,
         accumulates: OnceLock::new(),
         skip: Default::default(),
+        left_out: OnceLock::new(),
     }))
 }
 

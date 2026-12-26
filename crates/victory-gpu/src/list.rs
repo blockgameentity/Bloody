@@ -98,7 +98,7 @@ mod queries;
 pub(super) use queries::{defer_write_with_seq, resolve_queries_at};
 use queries::{resolve_queries, write32, write64};
 mod execute;
-pub(crate) use execute::{finish_deferred, take_counts, vulkan, vulkan_streams};
+pub(crate) use execute::{asked_ever, finish_deferred, take_counts, vulkan, vulkan_streams};
 #[cfg(test)]
 pub(crate) use execute::vulkan_stream;
 use execute::{DRAWS, count_dispatch, execute_indirect, queue_if_any, queue_of};
@@ -378,6 +378,17 @@ fn count_draw() {
     DRAWS_EVER.add_at(at, 1);
 }
 
+/// One `ExecuteIndirect`: a dispatch when its signature says so. `draws_ever` counts it either way, as `free_hooks` asks for "draws and
+/// indirect calls".
+fn count_indirect(compute: bool) {
+    if compute {
+        count_dispatch();
+        DRAWS_EVER.add(1);
+    } else {
+        count_draw();
+    }
+}
+
 /// `(rendering passes opened, pipelines bound)` since the previous call.
 ///
 /// Both counts exist because a frame can be refused a draw by either gate --
@@ -401,7 +412,7 @@ pub(crate) fn take_state_counts() -> (u64, u64) {
 /// Every draw recorded since the start (the warm-up start watches it).
 static DRAWS_EVER: crate::sharded::Sharded = crate::sharded::Sharded::new();
 
-/// Draws recorded since the start, any kind ([`take_counts`] empties its own count).
+/// Draws and indirect calls recorded since the start ([`take_counts`] empties its own count).
 pub(crate) fn draws_ever() -> u64 {
     DRAWS_EVER.get()
 }

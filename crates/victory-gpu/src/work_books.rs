@@ -1,0 +1,136 @@
+//! `work.*` for the counters file: what the title asked for against what the card was asked to run, and why the rest was left out.
+//!
+//! `asked` is counted at the hooks (an indirect call counts once, as a draw or a dispatch by its signature), `issued` at the recorder's
+//! gate, so the two differ by what was left out and by the lists not submitted yet. `work.policy.<class>.<hash>` are the *binds* of each
+//! compute program a switch leaves out (ray tracing off, no BVH builder): the title binds one for one dispatch, and the dropped
+//! dispatches themselves are `taint.dropped_by_policy`. The soak's `work` lines read all of it (`report_work.rs`).
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Once, OnceLock};
+
+use parking_lot::Mutex;
+
+use crate::sharded::Sharded;
+
+/// Programs exported by name, the most bound first.
+const TOP: usize = 24;
+
+/// One program a switch leaves out.
+pub(crate) struct Program {
+    hash: Arc<str>,
+    why: &'static str,
+    binds: Sharded,
+}
+
+static PROGRAMS: Mutex<Vec<&'static Program>> = Mutex::new(Vec::new());
+static INDIRECT_REFUSED: AtomicU64 = AtomicU64::new(0);
+static THREAD_DIMS: AtomicU64 = AtomicU64::new(0);
+static THREAD_DIMS_LIVE: AtomicU64 = AtomicU64::new(0);
+static MOVIE_BINDS: AtomicU64 = AtomicU64::new(0);
+
+/// The class of a skip reason (`pipeline::skip_reason`) in a counter's name.
+fn class(why: &str) -> &'static str {
+    match why {
+        "binary shaders off" => "builder",
+        "ray tracing off" => "rt",
+        "VICTORY_SKIP_PIPELINES" => "switch",
+        _ => "other",
+    }
+}
+
+/// A compute program left out by policy was bound; `cell` is the pipeline's own.
+#[inline]
+pub(crate) fn policy_bind(cell: &OnceLock<&'static Program>, hash: &Arc<str>, why: &'static str) {
+    cell.get_or_init(|| program(hash, why)).binds.add(1);
+}
+
+/// The entry of `hash` and `why`, made once: several pipeline objects share one program.
+#[cold]
+fn program(hash: &Arc<str>, why: &'static str) -> &'static Program {
+    register();
+    let mut all = PROGRAMS.lock();
+    if let Some(p) = all.iter().find(|p| p.hash == *hash && p.why == why) {
+        return p;
+    }
+    // Kept for the run: one per program the policy names, some dozens.
+    let p: &'static Program = Box::leak(Box::new(Program { hash: Arc::clone(hash), why, binds: Sharded::new() }));
+    all.push(p);
+    p
+}
+
+/// An indirect call that could not be recorded.
+pub(crate) fn indirect_refused() {
+    register();
+    INDIRECT_REFUSED.fetch_add(1, Relaxed);
+}
+
+/// A `DispatchX` in thread dimensions, which is not recorded; `policy`: its program is one the policy leaves out anyway.
+pub(crate) fn thread_dimensions(policy: bool) {
+    register();
+    THREAD_DIMS.fetch_add(1, Relaxed);
+    if !policy {
+        THREAD_DIMS_LIVE.fetch_add(1, Relaxed);
+    }
+}
+
+/// A graphics bind left out because movies are skipped.
+pub(crate) fn movie_bind() {
+    register();
+    MOVIE_BINDS.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn register() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| crate::counters::register_provider(fields));
+}
+
+fn fields(out: &mut Vec<(String, u64)>) {
+    let (draws, dispatches) = crate::list::asked_ever();
+    let issued = |(_, issued): (u64, u64)| issued;
+    for (name, v) in [
+        ("asked.draws", draws),
+        ("asked.dispatches", dispatches),
+        ("issued.draws", issued(victory_vulkan::command::issued::draws())),
+        ("issued.dispatches", issued(victory_vulkan::command::issued::dispatches())),
+        ("indirect_refused", INDIRECT_REFUSED.load(Relaxed)),
+        ("thread_dims", THREAD_DIMS.load(Relaxed)),
+        ("thread_dims_live", THREAD_DIMS_LIVE.load(Relaxed)),
+        ("movie_binds", MOVIE_BINDS.load(Relaxed)),
+    ] {
+        out.push((format!("work.{name}"), v));
+    }
+    let mut programs: Vec<(u64, &Program)> = PROGRAMS.lock().iter().map(|p| (p.binds.get(), *p)).collect();
+    programs.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+    out.push(("work.policy_binds".into(), programs.iter().map(|(n, _)| n).sum()));
+    out.push(("work.policy_programs".into(), programs.len() as u64));
+    for (n, p) in programs.into_iter().take(TOP) {
+        out.push((format!("work.policy.{}.{}", class(p.why), p.hash), n));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binds_of_one_program_are_summed_over_its_pipelines_and_named() {
+        let hash: Arc<str> = "00000000feedbeef".into();
+        let (a, b) = (OnceLock::new(), OnceLock::new());
+        policy_bind(&a, &hash, "ray tracing off");
+        policy_bind(&a, &hash, "ray tracing off");
+        policy_bind(&b, &Arc::from("00000000feedbeef"), "ray tracing off");
+        let mut out = Vec::new();
+        fields(&mut out);
+        let named: Vec<_> = out.iter().filter(|(n, _)| n.ends_with("feedbeef")).collect();
+        assert_eq!(named, [&("work.policy.rt.00000000feedbeef".to_owned(), 3)]);
+    }
+
+    #[test]
+    fn a_live_program_is_told_from_a_skipped_one() {
+        let at = || (THREAD_DIMS.load(Relaxed), THREAD_DIMS_LIVE.load(Relaxed));
+        let before = at();
+        thread_dimensions(true);
+        thread_dimensions(false);
+        assert_eq!(at(), (before.0 + 2, before.1 + 1));
+    }
+}

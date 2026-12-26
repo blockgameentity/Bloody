@@ -107,8 +107,10 @@ pub(super) extern "win64" fn execute_indirect(
     }
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_INDIRECT);
     let _ei = ei_phase::begin();
-    count_draw();
-    let Some((stride, args)) = crate::signature::layout(signature) else {
+    let layout = crate::signature::layout(signature);
+    count_indirect(matches!(layout, Some((_, [[2 | 105, ..]]))));
+    let Some((stride, args)) = layout else {
+        crate::work_books::indirect_refused();
         return;
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
@@ -195,6 +197,7 @@ pub(super) extern "win64" fn execute_indirect(
         return;
     }
     INDIRECT.add(1);
+    crate::work_books::indirect_refused();
     static SEEN: parking_lot::Mutex<Vec<usize>> = parking_lot::Mutex::new(Vec::new());
     let mut seen = SEEN.lock();
     if !seen.contains(&(signature as usize)) {
@@ -227,5 +230,17 @@ static DISPATCHES: crate::sharded::Sharded = crate::sharded::Sharded::new();
 /// Draws (any kind, mesh and indirect included) and compute dispatches
 /// recorded since the last call.
 pub(crate) fn take_counts() -> (u64, u64) {
-    (DRAWS.take(), DISPATCHES.take())
+    let (draws, dispatches) = (DRAWS.take(), DISPATCHES.take());
+    TAKEN[0].fetch_add(draws, std::sync::atomic::Ordering::Relaxed);
+    TAKEN[1].fetch_add(dispatches, std::sync::atomic::Ordering::Relaxed);
+    (draws, dispatches)
+}
+
+/// What [`take_counts`] has handed out so far.
+static TAKEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Draws and dispatches the title asked for since the start. A read beside a [`take_counts`] may miss what is being taken.
+pub(crate) fn asked_ever() -> (u64, u64) {
+    let taken = |i: usize| TAKEN[i].load(std::sync::atomic::Ordering::Relaxed);
+    (taken(0) + DRAWS.get(), taken(1) + DISPATCHES.get())
 }
