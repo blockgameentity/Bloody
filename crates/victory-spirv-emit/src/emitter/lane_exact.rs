@@ -210,7 +210,7 @@ impl LaneXchg {
             }
             false
         };
-        let uniform: Vec<bool> = if loops_wanted() {
+        let mut uniform: Vec<bool> = if loops_wanted() {
             control_uniform(&succ, &divergent, &early, &reach)
         } else {
             (0..n)
@@ -222,6 +222,12 @@ impl LaneXchg {
                 })
                 .collect()
         };
+        // `Flow` takes a word one wave shares for one the workgroup shares. With several waves in the group a
+        // wave can go into an exchange alone, and its barrier waits for all of them.
+        if super::lds_no_skip::strict() && several_waves(program) {
+            let group = super::barrier_flow::workgroup_uniform_closed(program, ir, st, Default::default());
+            uniform.iter_mut().zip(group).for_each(|(at, all)| *at &= all);
+        }
         // `VICTORY_LANE_EXACT_TRACE=1`: why each block is or is not a uniform point (census aid).
         if std::env::var_os("VICTORY_LANE_EXACT_TRACE").is_some() {
             for blk in 0..n {

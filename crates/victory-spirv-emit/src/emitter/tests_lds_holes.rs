@@ -229,6 +229,14 @@ fn the_fallback_keeps_the_closed_analysis() {
     }
 }
 
+#[test]
+fn a_wave_that_goes_alone_makes_no_exchange() {
+    let p = one_wave_goes_in();
+    assert!(!hangs(&p, false, 128, 0).0.is_empty(), "control: 64 invocations wait for the other wave");
+    let (on, _) = hangs(&p, true, 128, 0);
+    assert!(on.is_empty(), "{on:?}");
+}
+
 /// Unset is `0`, for every program of the barrier tests on both host widths. `LDS_DIGESTS=1` prints a digest of
 /// each such module, to compare two builds.
 #[test]
