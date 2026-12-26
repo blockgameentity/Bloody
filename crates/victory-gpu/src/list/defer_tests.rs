@@ -332,10 +332,14 @@ fn buf_to_tex_snapshots_source_rows_before_overwrite() {
     let _mode = Mode::set(true, true);
     let tex = crate::resource::test_texture_2d(16, 8, 65); // A8_UNORM: 1 byte per pixel, 1x1 block
     let buf = crate::resource::test_buffer(1024);
-    let (tex_ptr, _) = crate::resource::texture_memory(tex).expect("texture memory");
+    let (tex_ptr, desc) = crate::resource::texture_memory(tex).expect("texture memory");
+    // The console pads a linear row, so the texture says where its elements lie.
+    let texture = crate::resource::texture_layout(&desc).expect("a layout");
+    let layout = &texture.planes[0].layout;
+    let at = |x: usize, y: usize| layout.offset(0, x as u32, y as u32, 0).expect("an element") as usize;
     let (buf_ptr, _) = crate::resource::buffer_bytes(buf).expect("buffer bytes");
     // SAFETY: newly allocated test buffers.
-    unsafe { std::ptr::write_bytes(tex_ptr.cast_mut(), 0, 16 * 8) };
+    unsafe { std::ptr::write_bytes(tex_ptr.cast_mut(), 0, layout.size as usize) };
     let mut expected = [0u8; 6 * 4];
     for r in 0..4usize {
         for c in 0..6usize {
@@ -362,13 +366,13 @@ fn buf_to_tex_snapshots_source_rows_before_overwrite() {
     // SAFETY: buffer is 1024 bytes.
     unsafe { std::ptr::write_bytes(buf_ptr, 0xEE, 1024) };
     // Verify the copy has not run yet.
-    // SAFETY: texture memory is 16 * 8 bytes.
-    assert_eq!(unsafe { *tex_ptr.add(1 * 16 + 2) }, 0);
+    // SAFETY: an element of the texture.
+    assert_eq!(unsafe { *tex_ptr.add(at(2, 1)) }, 0);
     drain(l, DrainReason::Test);
     for r in 0..4usize {
         for c in 0..6usize {
-            // SAFETY: inside 16 * 8 texture memory.
-            let got = unsafe { *tex_ptr.add((1 + r) * 16 + (2 + c)) };
+            // SAFETY: an element of the texture.
+            let got = unsafe { *tex_ptr.add(at(2 + c, 1 + r)) };
             assert_eq!(got, expected[r * 6 + c], "row {r} col {c}");
         }
     }

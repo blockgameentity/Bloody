@@ -399,7 +399,7 @@ pub fn import(
         // SAFETY: both were created above and nothing names them yet.
         unsafe {
             device.device().destroy_buffer(buffer, None);
-            device.device().free_memory(memory, None);
+            device.device().free_counted(memory);
         }
         return Err(e);
     }
