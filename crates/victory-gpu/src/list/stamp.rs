@@ -15,6 +15,22 @@ use super::stamp_cas;
 use super::stamp_view::{buffer_view_window, committed_mip, uav_first_mip};
 use super::tex_lazy::{self, Want};
 
+mod depth_view;
+use depth_view::depth_bit;
+#[cfg(test)]
+use depth_view::{backing_is_depth, depth_view_backing_from};
+#[cfg(test)]
+pub(super) use depth_view::DEPTH_VIEW_BACKING_OFF_TEST;
+mod encode;
+pub(super) use encode::{ViewUse, encode_tex_slot, resolved_shape};
+#[cfg(test)]
+pub(super) use encode::with_mapping;
+use encode::encode_tex_slot_for;
+#[cfg(test)]
+use encode::{array_shape, sampler_state_on};
+#[cfg(test)]
+pub(super) use encode::SAMPLER_STATE_TEST;
+
 /// Word `+28` of a CBV/SRV/UAV slot whose record we wrote (`descriptor::record`)
 /// and still own. The title reuses freed descriptor pages for its own data: its
 /// page allocator (`+0x4e9b480`) puts a 24-byte list node anywhere a reused
@@ -120,146 +136,6 @@ pub(super) fn write_changed(slot_addr: u64, dev_addr: u64, byte_size: u32, tex_s
 /// Stamps refused because the slot no longer carries its seal (the title's
 /// data over a stale record that still reads as a view).
 pub(crate) static REFUSED_UNSEALED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Encodes a Set 1 / Set 2 texture slot for word `+24` (`s[rsrc + 6]`), setting
-/// [`victory_vulkan::pipeline::UINT_IMAGE_BIT`] when `plane == Plane::Stencil`,
-/// when `view_dxgi` (non-zero typed SRV/UAV format) resolves to an unsigned or signed
-/// integer Vulkan format (`*_UINT`), or when `desc` itself does, and stamping
-/// the image dimension tag: the resolved `shape`'s (array, cube) or the
-/// plain one of `desc.dimension` (`IMAGE_DIM_1D` / `IMAGE_DIM_2D` / `IMAGE_DIM_3D`).
-/// `VICTORY_SAMPLER_STATE=1` is read once per process by `victory_vulkan::sampler_state`; a test
-/// flips this under `test_serial` instead of setting the variable (only the first reader in a
-/// process would honour that).
-#[cfg(test)]
-pub(super) static SAMPLER_STATE_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn sampler_state_on() -> bool {
-    #[cfg(test)]
-    if SAMPLER_STATE_TEST.load(std::sync::atomic::Ordering::Relaxed) {
-        return true;
-    }
-    victory_vulkan::sampler_state::enabled()
-}
-
-pub(super) fn encode_tex_slot(
-    slot: u32,
-    desc: Option<&crate::resource::ResourceDesc>,
-    plane: crate::target::Plane,
-    view_dxgi: u32,
-    shape: ViewShape,
-) -> u32 {
-    encode_tex_slot_for(slot, desc, plane, view_dxgi, shape, ViewUse::Sampled(None))
-}
-
-/// What the stamped slot is for, as far as `DEPTH_IMAGE_BIT` cares.
-#[derive(Clone, Copy)]
-pub(super) enum ViewUse {
-    /// An SRV, with the key of the target that owns the image it shows when the caller knows it.
-    Sampled(Option<usize>),
-    /// A UAV: always a colour view (a depth resource's is its colour twin, `depth_twin`).
-    Storage,
-}
-
-/// [`encode_tex_slot`] for a caller that knows the view's use.
-fn encode_tex_slot_for(
-    slot: u32,
-    desc: Option<&crate::resource::ResourceDesc>,
-    plane: crate::target::Plane,
-    view_dxgi: u32,
-    shape: ViewShape,
-    used: ViewUse,
-) -> u32 {
-    if slot == 0 {
-        return 0;
-    }
-    let view_fmt = (view_dxgi != 0)
-        .then(|| victory_vulkan::format::from_console(view_dxgi))
-        .flatten();
-    let is_uint = plane == crate::target::Plane::Stencil
-        || match view_fmt {
-            Some(fmt) => victory_vulkan::format::is_integer(fmt),
-            None => desc.is_some_and(|d| {
-                d.vulkan_image()
-                    .ok()
-                    .is_some_and(|img| victory_vulkan::format::is_integer(img.format))
-            }),
-        };
-    let kind = ImageKind::from_resource_dimension(desc.map_or(3, crate::resource::ResourceDesc::dimension));
-    let dim_bits = shape.tag_for(kind);
-    if !shape.is_plain() {
-        victory_vulkan::view_shape::note_stamped_shape();
-    }
-    let image_fmt = desc.and_then(|d| d.vulkan_image().ok()).map(|i| i.format.as_raw());
-    super::stamp_census::note(
-        view_dxgi,
-        image_fmt,
-        if plane == crate::target::Plane::Stencil {
-            "stencil"
-        } else if is_uint {
-            "uint"
-        } else {
-            "float"
-        },
-    );
-    let mut encoded = slot | dim_bits;
-    if sampler_state_on() && depth_bit(desc, image_fmt, plane, view_dxgi, shape, used) {
-        encoded |= victory_vulkan::pipeline::DEPTH_IMAGE_BIT;
-    }
-    if is_uint {
-        encoded |= victory_vulkan::pipeline::UINT_IMAGE_BIT;
-    }
-    encoded
-}
-
-/// The shape of the view `view` (a D3D12 SRV or UAV description) asks for of the
-/// image `desc` becomes: an array, cube or 1D-array view when the image can
-/// serve it, else [`ViewShape::PLAIN`] (counted in `imgview.fallback_*`), so the
-/// tag stamped and the view built always agree. Under `VICTORY_SRV_SWIZZLE=1`
-/// an SRV's shape also carries its `Shader4ComponentMapping` (word 2), so the
-/// view built for it applies the mapping and keys apart from other mappings.
-pub(super) fn resolved_shape(
-    unordered: bool,
-    view: Option<&[u32]>,
-    desc: Option<&crate::resource::ResourceDesc>,
-) -> ViewShape {
-    let shape = array_shape(unordered, view, desc);
-    with_mapping(shape, unordered, view, victory_vulkan::component_mapping::enabled())
-}
-
-/// `shape` with the SRV mapping of `view` when `on` (a UAV takes none: a
-/// storage view must keep the identity).
-pub(super) fn with_mapping(shape: ViewShape, unordered: bool, view: Option<&[u32]>, on: bool) -> ViewShape {
-    if !on || unordered {
-        return shape;
-    }
-    let code = view.and_then(|v| v.get(2)).map_or(0, |&m| victory_vulkan::component_mapping::code(m));
-    victory_vulkan::component_mapping::note_shape(code);
-    shape.with_swizzle(code)
-}
-
-/// [`resolved_shape`]'s array / cube part.
-fn array_shape(
-    unordered: bool,
-    view: Option<&[u32]>,
-    desc: Option<&crate::resource::ResourceDesc>,
-) -> ViewShape {
-    let (Some(view), Some(desc)) = (view, desc) else {
-        return ViewShape::PLAIN;
-    };
-    let req = view_shape::request(unordered, view);
-    if !matches!(req.view_dimension, 3 | 5 | 6 | 7 | 9 | 10) {
-        return ViewShape::PLAIN;
-    }
-    let kind = ImageKind::from_resource_dimension(desc.dimension());
-    let (shape, why) = view_shape::resolve(req, kind, desc.array_layers());
-    if let Some(why) = why {
-        view_shape::note_fallback(why);
-        if why != Fallback::Multisampled {
-            tracing::debug!(?why, ?req, "an array view falls back to the plain 2D one");
-        }
-    }
-    shape
-}
 
 /// Stamps one 32-byte descriptor slot (see `roots::stamp_table_slots`).
 #[cfg(test)]
@@ -606,109 +482,3 @@ mod tests;
 #[cfg(test)]
 #[path = "stamp_bench.rs"]
 mod bench;
-
-/// `VICTORY_DEPTH_VIEW_BACKING` (default on): `DEPTH_IMAGE_BIT` follows the format
-/// of the image the view shows, not the SRV's colour spelling of it (`R16_UNORM`
-/// of a `D16_UNORM` shadow map). `0`/`off`/`false`: [`is_depth_view`] alone.
-fn depth_view_backing_on() -> bool {
-    #[cfg(test)]
-    if DEPTH_VIEW_BACKING_OFF_TEST.load(std::sync::atomic::Ordering::Relaxed) {
-        return false;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| depth_view_backing_from(std::env::var("VICTORY_DEPTH_VIEW_BACKING").ok().as_deref()))
-}
-
-fn depth_view_backing_from(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| ["0", "off", "false"].iter().any(|off| v.trim().eq_ignore_ascii_case(off)))
-}
-
-#[cfg(test)]
-pub(super) static DEPTH_VIEW_BACKING_OFF_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Depth flags stamped (whole stamps only, memo hits not counted); those the old
-/// rule would not have set; those it set that the image refuses.
-static DEPTH_VIEWS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-
-fn count_depth_view(flag: bool, old: bool) {
-    use std::sync::atomic::Ordering::Relaxed;
-    static REGISTER: std::sync::Once = std::sync::Once::new();
-    REGISTER.call_once(|| {
-        crate::counters::register_provider(|out| {
-            let names = ["stamp.depth_view_total", "stamp.depth_view_from_backing", "stamp.depth_view_refused_by_backing"];
-            out.extend(names.iter().zip(&DEPTH_VIEWS).map(|(name, n)| ((*name).to_owned(), n.load(Relaxed))));
-        });
-    });
-    for (n, hit) in DEPTH_VIEWS.iter().zip([flag, flag && !old, old && !flag]) {
-        if hit {
-            n.fetch_add(1, Relaxed);
-        }
-    }
-}
-
-/// Whether the slot gets `DEPTH_IMAGE_BIT`. `desc_fmt` is the raw `VkFormat` of
-/// the image `desc` becomes, the answer when no target says otherwise.
-fn depth_bit(
-    desc: Option<&crate::resource::ResourceDesc>,
-    desc_fmt: Option<i32>,
-    plane: crate::target::Plane,
-    view_dxgi: u32,
-    shape: ViewShape,
-    used: ViewUse,
-) -> bool {
-    let old = is_depth_view(desc, plane, view_dxgi);
-    if !depth_view_backing_on() {
-        if old {
-            count_depth_view(true, true);
-        }
-        return old;
-    }
-    let flag = match used {
-        // Only these formats spell a view of a depth image: no lookup for the rest.
-        ViewUse::Sampled(owner) if matches!(view_dxgi, 0 | 19..=22 | 39..=47 | 53..=59 | 118..=120) => owner
-            .and_then(crate::target::info_of_key)
-            .map(|info| info.bits)
-            .or(desc_fmt)
-            .map_or(old, |bits| {
-                backing_is_depth(ash::vk::Format::from_raw(bits), plane, view_dxgi, shape.swizzle)
-            }),
-        ViewUse::Sampled(_) | ViewUse::Storage => false,
-    };
-    if flag || old {
-        count_depth_view(flag, old);
-    }
-    flag
-}
-
-/// Whether a sampled view of an image in `format` has the depth aspect a
-/// comparison sampler needs: not the stencil plane, and red still the depth
-/// (an SRV mapping that moves it keeps the software compare).
-fn backing_is_depth(format: ash::vk::Format, plane: crate::target::Plane, view_dxgi: u32, swizzle: u16) -> bool {
-    victory_vulkan::format::has_depth_aspect(format)
-        && plane != crate::target::Plane::Stencil
-        && !victory_vulkan::format::is_stencil_srv(view_dxgi)
-        && matches!(swizzle & 7, 0 | 1)
-}
-
-/// The rule of `VICTORY_DEPTH_VIEW_BACKING=0`: the view's format as spelled, and
-/// the image's only when the view names none.
-fn is_depth_view(
-    desc: Option<&crate::resource::ResourceDesc>,
-    plane: crate::target::Plane,
-    view_dxgi: u32,
-) -> bool {
-    use victory_vulkan::format;
-    if plane == crate::target::Plane::Stencil || format::is_stencil_srv(view_dxgi) {
-        return false;
-    }
-    if plane == crate::target::Plane::Depth || format::is_depth_srv(view_dxgi) {
-        return true;
-    }
-    let from_view = (view_dxgi != 0).then(|| format::from_console(view_dxgi)).flatten();
-    match from_view {
-        Some(f) => format::has_depth_aspect(f),
-        None => desc
-            .and_then(|d| d.vulkan_image().ok())
-            .is_some_and(|img| format::has_depth_aspect(img.format)),
-    }
-}
