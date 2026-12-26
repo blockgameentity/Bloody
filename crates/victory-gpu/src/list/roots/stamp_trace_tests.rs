@@ -111,3 +111,23 @@ fn a_cut_stamp_cannot_be_repaired_and_stops_the_move() {
     assert!(!traced(at));
     assert!(!counters::may_move(RANGE.0, RANGE.1));
 }
+
+#[test]
+fn an_armed_trace_waits_for_tables_stamped_late() {
+    use crate::list::stamp_late;
+    let _serial = crate::test_serial::lock();
+    crate::list::table_shared::TEST_ON.with(|t| t.set(true));
+    stamp_late::TEST_ON.with(|t| t.set(Some(true)));
+    stamp_late::queue::HOLD.store(true, std::sync::atomic::Ordering::SeqCst);
+    counters::sighted(RANGE.0, RANGE.1, 3_600_000);
+    for (list, compute) in [(0x5a40, true), (0x5a50, false)] {
+        let (queued, waits) = (stamp_late::counter("queued"), stamp_late::counter("wait.trace"));
+        assert!(traced(flush_table(list, compute, RANGE.1 as u32)), "compute {compute}");
+        assert!(stamp_late::counter("queued") > queued);
+        assert!(stamp_late::counter("wait.trace") > waits, "compute {compute}");
+        assert!(!stamp_late::waiting());
+    }
+    stamp_late::queue::HOLD.store(false, std::sync::atomic::Ordering::SeqCst);
+    stamp_late::TEST_ON.with(|t| t.set(None));
+    crate::list::table_shared::TEST_ON.with(|t| t.set(false));
+}

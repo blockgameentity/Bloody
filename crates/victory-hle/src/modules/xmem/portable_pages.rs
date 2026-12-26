@@ -188,6 +188,7 @@ pub extern "win64" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> i3
     if pages.is_null() {
         return 0;
     }
+    victory_gpu::before_unmap();
     let numbers = unsafe { std::slice::from_raw_parts(pages, n) };
     let mut t = table().write();
     let gone: Vec<PageSlice> = numbers.iter().filter_map(|&num| t.remove(num)).collect();
@@ -225,6 +226,7 @@ pub unsafe extern "win64" fn XMemMapPhysicalPages(
     if address.is_null() || n == 0 {
         return std::ptr::null_mut();
     }
+    victory_gpu::before_unmap();
     if pages.is_null() {
         let _writer = super::dest_lock::range(address as usize, n * PAGE);
         super::alias::forget(address as usize, n * PAGE);
@@ -299,6 +301,7 @@ pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() || n == 0 {
         return 0;
     }
+    victory_gpu::before_unmap();
     let addrs = unsafe { std::slice::from_raw_parts(addresses, n) };
     if pages.is_null() {
         // One `mmap` per run of consecutive addresses instead of one per page: each is a write of the

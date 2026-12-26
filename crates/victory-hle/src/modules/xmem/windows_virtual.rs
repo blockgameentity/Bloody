@@ -189,6 +189,7 @@ pub(super) unsafe extern "win64" fn title_virtual_free(
     size: usize,
     kind: u32,
 ) -> BOOL {
+    victory_gpu::before_unmap();
     let at = address as usize;
     if kind & MEM_RELEASE != 0 && kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         let arena = ARENAS.lock().remove(&at);

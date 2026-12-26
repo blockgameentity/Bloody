@@ -50,6 +50,12 @@ pub struct Object {
 unsafe impl Sync for Object {}
 
 impl Object {
+    /// Whether the next `Release` is the last one.
+    #[inline]
+    pub(crate) fn last_reference(&self) -> bool {
+        self.refs.load(Ordering::Relaxed) == 1
+    }
+
     pub(crate) const fn new<const N: usize>(table: &'static Table<N>) -> Self {
         Object {
             functions: table.0.as_ptr(),

@@ -266,6 +266,9 @@ pub(crate) fn storage_view(
     if key == 0 {
         return None;
     }
+    if !crate::hazard::gpu_written(key) {
+        crate::list::stamp_late::before_first_write();
+    }
     let frame = crate::frame::current();
     let existing = TARGETS.with_ref(key, |target| {
         target.touch_frame(frame);
@@ -371,6 +374,9 @@ pub(crate) fn storage_placed_view(
         return None;
     }
     let key = addr as usize;
+    if !crate::hazard::gpu_written(key) {
+        crate::list::stamp_late::before_first_write();
+    }
     let frame = crate::frame::current();
     let existing = TARGETS.with_ref(key, |target| {
         target.touch_frame(frame);

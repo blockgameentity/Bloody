@@ -226,7 +226,20 @@ fn ensure_and_attach_with<T>(
         }
         return attach_miss();
     }
+    // A table set earlier may be about to make this image, from the title's memory.
+    crate::list::stamp_late::settle(crate::list::stamp_late::Why::Target);
     ensure_then_attach()
+}
+
+/// Tests: an attachment asked for whose image is there, or has to be made by `make`.
+#[cfg(test)]
+pub(crate) fn test_attach(there: bool, make: impl FnOnce()) {
+    let hit = || there.then_some((Some(1u64), AttachHit::Base));
+    let made = || {
+        make();
+        Some(1)
+    };
+    assert_eq!(ensure_and_attach_with(0x1000, hit, || true, |_| {}, || None, made), Some(1));
 }
 
 /// Ensures `resource` has an image matching `desc` and resolves its attachment
@@ -247,8 +260,6 @@ pub(crate) fn ensure_and_attach(
         |kind| record_hit(kind, sub),
         || attachment_write(device, resource, sub),
         || {
-            // A table set earlier may be about to make this image, from the title's memory.
-            crate::list::stamp_late::settle(crate::list::stamp_late::Why::Target);
             super::image(device, resource, desc)?;
             attachment(device, resource, sub)
         },

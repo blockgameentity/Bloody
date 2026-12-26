@@ -1,8 +1,9 @@
 //! Five recording threads and a submitting one: tables stamped as they are set against stamped behind (`stamp_late`),
-//! helpers on the E and on the P cores. Same shape as `bench_stamp_defer`: every table a new fill, 8..12 slots, 6 joins'
+//! helpers in four places (`LATE_BENCH`): `e` the E cores, `smt` the other
+//! thread of each recording P core, `free` the P cores nobody records on, `p` any P core. Recording threads have a core each. Same shape as `bench_stamp_defer`: every table a new fill, 8..12 slots, 6 joins'
 //! worth of lists a frame; `COLD` KiB of other memory are read before each set, `SPIN` ns of other recording follow it.
 //!
-//! Per mode: the set on the recording thread, its wall time a frame, the wait of the joins, and the **CPU time of the whole
+//! `helpers`: their CPU time a frame, and how much of it is stamping; the rest is spinning and waking up. Per mode: the set on the recording thread, its wall time a frame, the wait of the joins, and the **CPU time of the whole
 //! process** a frame (spinning helpers included, less the pure `SPIN` of the recording threads, which is the same).
 //!
 //! `cargo nextest run -p victory-gpu --release --run-ignored only bench_stamp_late --no-capture`
@@ -31,17 +32,18 @@ fn process_cpu() -> Duration {
     Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
 }
 
-/// `(set ns a table, wall ms a frame, join us a frame, process CPU ms a frame, helped, wakes)`
-fn run(on: bool, heap: &Slots, pages: &[Slots], cold: usize, spin_ns: u64) -> [f64; 6] {
+/// `(set ns a table, wall ms a frame, join us a frame, process CPU ms a frame, helped, wakes, helpers' CPU us, their stamps us)`
+fn run(on: bool, heap: &Slots, pages: &[Slots], cold: usize, spin_ns: u64) -> [f64; 8] {
     table_store::clear();
     table_fill::clear();
     let pin = p_cores();
+    let hybrid = pin.is_some();
     let (closed, over) = (AtomicUsize::new(0), AtomicBool::new(false));
     let start = Barrier::new(THREADS + 1);
-    let names = ["wait.submit_us", "helped", "wakes"];
-    let mut before = [0; 3];
+    let names = ["wait.submit_us", "helped", "wakes", "helper_cpu_us", "helper_us"];
+    let mut before = [0; 5];
     let mut cpu = Duration::ZERO;
-    let mut out = [0.0; 6];
+    let mut out = [0.0; 8];
     std::thread::scope(|s| {
         let threads: Vec<_> = pages
             .iter()
@@ -49,8 +51,8 @@ fn run(on: bool, heap: &Slots, pages: &[Slots], cold: usize, spin_ns: u64) -> [f
             .map(|(t, page)| {
                 let (start, closed) = (&start, &closed);
                 s.spawn(move || {
-                    if let Some(p) = &pin {
-                        set_mask(p);
+                    if hybrid {
+                        queue::pin(&[2 * if on { queue::my_ring() } else { t } as u32]);
                     }
                     stamp_late::TEST_ON.with(|o| o.set(Some(on)));
                     stamp_defer::TEST_ON.with(|o| o.set(Some(false)));
@@ -87,6 +89,9 @@ fn run(on: bool, heap: &Slots, pages: &[Slots], cold: usize, spin_ns: u64) -> [f
                             set += at.elapsed();
                             spin(spin_ns);
                             if (n + 1) % LIST == 0 {
+                                if on {
+                                    stamp_late::closed();
+                                }
                                 closed.fetch_add(1, SeqCst);
                             }
                         }
@@ -96,6 +101,9 @@ fn run(on: bool, heap: &Slots, pages: &[Slots], cold: usize, spin_ns: u64) -> [f
             })
             .collect();
         let submit = s.spawn(|| {
+            if let Some(p) = &pin {
+                set_mask(p);
+            }
             let mut taken = 0;
             while !over.load(SeqCst) {
                 if closed.load(SeqCst) >= taken + JOIN_EVERY {
@@ -120,7 +128,7 @@ fn run(on: bool, heap: &Slots, pages: &[Slots], cold: usize, spin_ns: u64) -> [f
     stamp_late::join();
     let spun = (spin_ns as f64) * (TABLES * THREADS) as f64 / 1e6;
     out[3] = (process_cpu() - cpu).as_secs_f64() * 1e3 / FRAMES as f64 - spun;
-    for (o, (name, was)) in [2, 4, 5].into_iter().zip(names.iter().zip(before)) {
+    for (o, (name, was)) in [2, 4, 5, 6, 7].into_iter().zip(names.iter().zip(before)) {
         out[o] = (counter(name) - was) as f64 / FRAMES as f64;
     }
     out
@@ -134,12 +142,18 @@ fn bench_stamp_late() {
     let (heap, _) = world(cb, tex);
     let pages: Vec<Slots> = (0..THREADS).map(|t| Slots::low(PAGE + 1, 0x7a_0000_0000 + t as u64 * 0x40_0000)).collect();
     // Helpers are made once a process: one placement a run.
-    let p = std::env::var("LATE_BENCH").is_ok_and(|v| v == "p");
-    queue::E_CORES.store(usize::from(!p), SeqCst);
+    let place = std::env::var("LATE_BENCH").unwrap_or_else(|_| "e".into());
+    let p = victory_core::tune::preferred_cpus().unwrap_or_default();
+    *queue::CPUS.lock() = match place.as_str() {
+        "smt" => (0..THREADS as u32).map(|n| vec![2 * n + 1]).collect(),
+        "free" => vec![p.iter().copied().filter(|&c| c >= 2 * THREADS as u32).collect(); queue::MOST],
+        "p" => vec![p; queue::MOST],
+        _ => Vec::new(),
+    };
     // The first is the live rate (w367: ~4,000 tables in a frame of 32 ms).
     for (cold, spin_ns) in [(0, 35_000), (0, 8_000), (1, 8_000), (1, 2_000)] {
-        println!("== cold {cold} MiB, {spin_ns} ns of other recording a table, helpers on the {} cores", if p { "P" } else { "E" });
-        let mut sides = [[[0.0; 6]; 5]; 2];
+        println!("== cold {cold} MiB, {spin_ns} ns of other recording a table, helpers: {place}");
+        let mut sides = [[[0.0; 8]; 5]; 2];
         for round in 0..5 {
             for side in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
                 sides[side][round] = run(side == 1, &heap, &pages, cold, spin_ns);
@@ -153,8 +167,8 @@ fn bench_stamp_late() {
             };
             let (set, wall, join, cpu) = (mid(0), mid(1), mid(2), mid(3));
             println!(
-                "  {name:<9} set {:>6.0} ns/table [{:.0}, {:.0}] | recording {:>6.2} ms/frame [{:.2}, {:.2}] | joins {:>5.0} us/frame [{:.0}, {:.0}] | process CPU {:>6.1} ms/frame [{:.1}, {:.1}] | helped {:.0}, wakes {:.0} a frame",
-                set.0, set.1, set.2, wall.0, wall.1, wall.2, join.0, join.1, join.2, cpu.0, cpu.1, cpu.2, mid(4).0, mid(5).0,
+                "  {name:<9} set {:>6.0} ns/table [{:.0}, {:.0}] | recording {:>6.2} ms/frame [{:.2}, {:.2}] | joins {:>5.0} us/frame [{:.0}, {:.0}] | process CPU {:>6.1} ms/frame [{:.1}, {:.1}] | helped {:.0}, wakes {:.0} a frame | helpers {:.1} ms, {:.1} of it stamps",
+                set.0, set.1, set.2, wall.0, wall.1, wall.2, join.0, join.1, join.2, cpu.0, cpu.1, cpu.2, mid(4).0, mid(5).0, mid(6).0 / 1e3, mid(7).0 / 1e3,
             );
         }
     }

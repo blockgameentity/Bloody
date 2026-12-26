@@ -223,6 +223,8 @@ struct List {
     defer: std::sync::OnceLock<std::sync::Arc<defer::Queue>>,
     /// True once `allocate_upload` pushed into `uploads` since the last reset.
     has_uploads: std::sync::atomic::AtomicBool,
+    /// Submitted since the last reset ([`stamp_late`]).
+    submitted: std::sync::atomic::AtomicBool,
     /// True once `wait_for` pushed into `VALUE_WAITS` since the last reset.
     has_value_wait: std::sync::atomic::AtomicBool,
     /// True once `value_wait_diag::event` recorded an event for this list since the last reset.

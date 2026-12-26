@@ -97,6 +97,7 @@ pub(crate) fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         has_value_wait: std::sync::atomic::AtomicBool::new(false),
         has_diag_event: std::sync::atomic::AtomicBool::new(false),
         policy_draw: std::sync::atomic::AtomicU8::new(crate::work_books::DRAW_NONE),
+        submitted: std::sync::atomic::AtomicBool::new(false),
     });
     let _ = pipeline;
     // `VICTORY_FREE_HOOKS`: the counted or free method table instead.
@@ -123,6 +124,10 @@ pub(super) extern "win64" fn list_query(this: This, iid: *const Iid, out: *mut T
 }
 pub(super) extern "win64" fn list_release(this: This) -> u32 {
     defer::drain(this, defer::DrainReason::Release);
+    // SAFETY: `this` is one of our lists, alive until the release below.
+    if !unsafe { &*this.cast::<List>() }.submitted.load(std::sync::atomic::Ordering::Acquire) {
+        stamp_late::before_release(this);
+    }
     object::release_boxed::<List>(this)
 }
 pub(super) extern "win64" fn list_type(this: This) -> u32 {
@@ -151,6 +156,7 @@ pub(super) extern "win64" fn close(this: This) -> HRESULT {
     victory_core::critpath::list_closed();
     let _crit = victory_core::critpath::record_small(victory_core::critpath::event::FAM_OTHER_CLOSE);
     let _called = crate::timeline::span("the title's Close");
+    stamp_late::closed();
     if defer::close(this) {
         return S_OK;
     }
@@ -167,6 +173,10 @@ pub(super) extern "win64" fn reset(this: This, allocator: This, pipeline: This) 
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_OTHER_RESET);
     // SAFETY: `this` is one of our lists.
     let list_ref = unsafe { &*this.cast::<List>() };
+    // Thrown away: the tables it set are the title's again. A submission waited for them already.
+    if !list_ref.submitted.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        stamp_late::settle(stamp_late::Why::Reset);
+    }
     list_ref.stamp_ticket.store(stamp_defer::UNCLOSED, std::sync::atomic::Ordering::SeqCst);
     list_ref.policy_draw.store(crate::work_books::DRAW_NONE, std::sync::atomic::Ordering::Relaxed);
     if let Some(table) = free_hooks::table_for(crate::device::newer()) {

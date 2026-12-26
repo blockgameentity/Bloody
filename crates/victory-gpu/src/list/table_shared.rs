@@ -83,6 +83,7 @@ pub(crate) fn bump_key(key: usize) {
     KEYS_GEN.fetch_add(1, Ordering::AcqRel);
     KEY_EPOCH[bucket(key)].fetch_add(1, Ordering::AcqRel);
     KEYS_GEN.fetch_add(1, Ordering::AcqRel);
+    super::stamp_late::queue::order::retired();
 }
 
 /// The retire count of texture `key`'s bucket (the stamp memo keeps it beside
@@ -593,11 +594,18 @@ pub(super) struct Miss {
     late: bool,
     /// The fill generation the table had when it was set, of a stamp that must not touch a later fill (`stamp_late`).
     noted: Option<Option<u64>>,
+    /// Leaves no entry: the title may still be writing the table (`stamp_late`).
+    once: bool,
 }
 
 impl Miss {
     pub(super) fn late_of(mut self, noted: Option<u64>) -> Self {
         self.noted = Some(noted);
+        self.late()
+    }
+
+    pub(super) fn once(mut self) -> Self {
+        self.once = true;
         self.late()
     }
 
@@ -693,7 +701,7 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
     } else {
         MISS_NEW.add(1);
     }
-    Lookup::Stamp(Miss { max_opt, prev, late: false, noted: None })
+    Lookup::Stamp(Miss { max_opt, prev, late: false, noted: None, once: false })
 }
 
 struct RecordGuard;
@@ -718,8 +726,9 @@ impl Drop for RecordGuard {
 
 /// The stamp half of [`ensure`]: stamps the table a [`lookup`] missed and keeps the entry. Reads the table's bytes
 /// and the generations now, whichever thread this is, so a table the title rewrote since is stamped as it is.
-pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
-    let Miss { max_opt, prev, late, noted } = miss;
+/// `false`: left alone, the title filled it again ([`Miss::late_of`]).
+pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) -> bool {
+    let Miss { max_opt, prev, late, noted, once } = miss;
     // A stamp that waited in a queue (`stamp_defer`) neither uses nor leaves slot digests: the title may fill the table
     // while it runs, and a digest read from a slot that is not stamped yet (a write whose bump has not come) would
     // make a later stamp leave that slot alone (found by `stamp_defer_tests`: 8 of 25 streams).
@@ -743,7 +752,7 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
         for tex in partial_prev.map(|p| p.tex).into_iter().chain(reuse_tex) {
             recycle_tex_buf(tex);
         }
-        return;
+        return false;
     }
     let max = match max_opt {
         Some(m) => m,
@@ -761,7 +770,7 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
                 if let Some(t) = reuse_tex {
                     recycle_tex_buf(t);
                 }
-                return;
+                return true;
             }
         },
     };
@@ -798,10 +807,10 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
     let digests = (fg_before.is_some() && !late && super::table_slots::enabled()).then(|| super::table_slots::digests(table, scanned.len));
     // A retire during the stamp may have come between a slot's lookup and its
     // epoch's read: such a stamp is used once and not kept.
-    if !scanned.settled || KEYS_GEN.load(Ordering::Acquire) != keys_gen {
+    if once || !scanned.settled || KEYS_GEN.load(Ordering::Acquire) != keys_gen {
         UNCACHED.add(1);
         recycle_tex_buf(tex);
-        return;
+        return true;
     }
     let fill_gen = if let (Some(fg), Some(wb)) = (fg_before, wg_before) {
         // Never sample the cached generation *after* verifying the stamp.
@@ -818,7 +827,7 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
         {
             UNCACHED.add(1);
             recycle_tex_buf(tex);
-            return;
+            return true;
         }
         (fg << 32) | u64::from(digest)
     } else {
@@ -843,6 +852,7 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
         super::table_shared_blood::put(table, fill_gen, entry.meaning_gen, entry.frame, entry.len, &entry.tex);
     }
     super::table_store::put_with_fill(table, entry, fill_gen);
+    true
 }
 
 /// Whether anything will read the content hash of the entry a stamp leaves (`VICTORY_TABLE_HASH_LAZY=0` = always hashed).

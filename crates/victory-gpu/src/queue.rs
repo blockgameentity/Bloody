@@ -961,6 +961,7 @@ extern "win64" fn copy_page_mappings(
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's CopyPageMappings");
+    crate::list::stamp_late::settle(crate::list::stamp_late::Why::Unmap);
     // With the switch: what the title sent before runs first (see above).
     let batches = (count > 0).then(|| {
         // SAFETY: the title passes `count` batches.

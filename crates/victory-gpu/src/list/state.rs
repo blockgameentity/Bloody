@@ -457,6 +457,7 @@ pub(super) fn clear_target(
 
 /// Replays a captured clear op using the `RtvRecord` snapshotted at the call.
 pub(super) fn clear_target_captured(this: This, op: ClearOp) {
+    super::stamp_late::settle(super::stamp_late::Why::Clear);
     let Some(queue) = crate::record::shared() else {
         return;
     };
@@ -467,7 +468,6 @@ pub(super) fn clear_target_captured(this: This, op: ClearOp) {
         .map_or(crate::target::attach::ViewSub { mip: 0, first: 0, size: 1 }, |w| {
             crate::target::attach::view_sub(w, depth)
         });
-    super::stamp_late::settle(super::stamp_late::Why::Clear);
     let Some(at) = crate::target::attach::attachment(queue.device(), record.resource, sub) else {
         return;
     };

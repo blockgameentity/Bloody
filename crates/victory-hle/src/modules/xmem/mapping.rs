@@ -63,6 +63,9 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
     attributes: u64,
     protection: u32,
 ) -> *mut c_void {
+    if !address.is_null() {
+        victory_gpu::before_unmap();
+    }
     if hle_trace_enabled() {
         static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -420,6 +423,7 @@ pub unsafe extern "win64" fn XMemVirtualFree(
     if address.is_null() {
         return 1;
     }
+    victory_gpu::before_unmap();
     let addr = address as usize;
     if (free_type & MEM_DECOMMIT) != 0 && (free_type & MEM_RELEASE) == 0 {
         // `ca45c242` made this a no-op, blaming `MADV_DONTNEED` for crashes at

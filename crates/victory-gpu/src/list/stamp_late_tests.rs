@@ -1,5 +1,5 @@
 //! `stamp_late`: tables stamped behind the recording thread hold the bytes and the cache entries the stamp in place
-//! leaves, in the thread's order; no wait returns early; a table filled again is left to its next set.
+//! leaves, in the thread's order; no wait returns early; a table filled again is stamped at the join.
 //!
 //! `cargo nextest run -p victory-gpu --lib late_tests`
 
@@ -37,9 +37,9 @@ fn import(n: u64) {
 }
 
 /// Fills, sets, descriptor writes, texture retires, import moves and waits at random; at the end every table is set.
-/// `shared`: other threads run streams too, so this one leaves the imports alone.
-fn stream(seed: u64, heap: &Slots, page: &Slots, on: bool, shared: bool) {
-    late(Some(on));
+/// `on(n)`: the switch at call `n`. `shared`: other threads run streams too, so this one leaves the imports alone.
+fn stream(seed: u64, heap: &Slots, page: &Slots, on: fn(usize) -> bool, shared: bool) {
+    late(Some(on(0)));
     let mut rng = Rng(seed);
     let set = |t: usize| stamp_late::ensure(page.at(t * CELL));
     if !shared {
@@ -48,7 +48,8 @@ fn stream(seed: u64, heap: &Slots, page: &Slots, on: bool, shared: bool) {
     for t in 0..TABLES {
         fill(&mut rng, heap, page, t);
     }
-    for _ in 0..5000 {
+    for n in 0..5000 {
+        late(Some(on(n)));
         let t = rng.below(TABLES as u64) as usize;
         let k = rng.below(1 << 20);
         match rng.below(40) {
@@ -98,12 +99,12 @@ fn late_stamps_leave_the_bytes_and_the_cache_of_stamps_in_place() {
     let slots = TABLES * CELL;
     for seed in [0x51u64, 0x1234_5678_9abc, 0xdead_beef, 7, 99, 0xabc_def1] {
         fresh();
-        stream(seed, &heap, &here, false, false);
+        stream(seed, &heap, &here, |_| false, false);
         let want = answers(&here);
         assert!(want.iter().any(|a| *a) && want.iter().any(|a| !a), "the retires reach some tables and not all");
         fresh();
         let before = counter("queued");
-        stream(seed, &heap, &behind, true, false);
+        stream(seed, &heap, &behind, |_| true, false);
         assert!(counter("queued") > before + 1000);
         assert!(bytes(&here, slots) == bytes(&behind, slots), "seed {seed:#x}: {}", first_difference(&here, &behind, slots));
         // A stamp that raced a retire is used and not kept, so the late side may miss where the other one hits; never the reverse.
@@ -125,13 +126,13 @@ fn five_threads_at_once_leave_the_bytes_of_each_alone() {
     let slots = TABLES * CELL;
     fresh();
     for (t, (here, _)) in pages.iter().enumerate() {
-        stream(100 + t as u64, &heap, here, false, true);
+        stream(100 + t as u64, &heap, here, |_| false, true);
     }
     fresh();
     std::thread::scope(|s| {
         for (t, (_, behind)) in pages.iter().enumerate() {
             let heap = &heap;
-            s.spawn(move || stream(100 + t as u64, heap, behind, true, true));
+            s.spawn(move || stream(100 + t as u64, heap, behind, |_| true, true));
         }
     });
     for (t, (here, behind)) in pages.iter().enumerate() {
@@ -168,7 +169,7 @@ fn a_wait_returns_with_every_table_set_before_it_stamped_in_the_order_they_were_
 }
 
 #[test]
-fn a_table_filled_again_is_left_to_its_next_set() {
+fn a_table_filled_again_is_stamped_at_the_join_and_vouched_for_by_nobody() {
     let _serial = crate::test_serial::lock();
     let (heap, _) = world(CB, TEX);
     let page = Slots::low(PAGE + 1, 0x7b_0c00_0000);
@@ -181,13 +182,22 @@ fn a_table_filled_again_is_left_to_its_next_set() {
     fill(&mut Rng(5), &heap, &page, 0);
     let (conflicts, bare) = (counter("conflict_refilled"), unstamped(&page, 1));
     assert!(bare > 0);
-    stamp_late::join();
+    stamp_late::settle(Why::Copy);
     assert_eq!(counter("conflict_refilled"), conflicts + 1);
-    assert_eq!(unstamped(&page, 1), bare, "nothing is written into a fill nobody set yet");
+    assert_eq!(unstamped(&page, 1), bare, "the helper writes nothing into a fill that may go on");
     assert_eq!(unstamped(&page, 2), bare, "the other table is stamped");
+    // A list may read the new fill without another set.
+    stamp_late::join();
+    assert_eq!(unstamped(&page, 1), 0, "the submission does");
+    let kept = || matches!(table_shared::lookup(page.at(0), crate::frame::current()), table_shared::Lookup::Done);
+    assert!(!kept(), "no entry vouches for slots still to be written");
+    // The rest of the fill comes, with no hook of its own, and then its set.
+    // SAFETY: slots of the test's own buffers.
+    unsafe { std::ptr::write_bytes((page.at(0) + 12) as *mut u8, 0, 16) };
     stamp_late::ensure(page.at(0));
     stamp_late::join();
     assert_eq!(unstamped(&page, 1), 0);
+    assert!(kept());
     queue::HOLD.store(false, SeqCst);
     done(heap);
 }
@@ -254,3 +264,6 @@ fn rings_are_given_back_and_threads_past_the_last_ring_stamp_here() {
     }
     done(heap);
 }
+
+#[path = "stamp_late_wait_tests.rs"]
+mod wait_tests;

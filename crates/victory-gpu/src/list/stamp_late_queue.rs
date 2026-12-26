@@ -4,24 +4,32 @@
 //! tables itself. A table counts as done when its stamp is finished, so one number answers a wait.
 //!
 //! The helper spins [`SPIN`] on an empty ring, then parks. A push wakes it only once [`WAKE`] tables wait (a futex call is
-//! 2..5 us, as much as a stamp); fewer stay until the next push or until somebody waits for them and stamps them.
+//! 2..5 us, as much as a stamp), the list's `Close` with any; what is left somebody who waits stamps.
 
 use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}, fence};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}, fence};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use victory_core::ab::live;
 
 use super::Why;
+
+#[path = "stamp_late_order.rs"]
+pub(in crate::list) mod order;
+
 use crate::padded::Padded;
 
 /// Threads that get a ring; the title records on five.
 pub(in crate::list) const MOST: usize = 16;
 /// Tables a ring holds: a helper further behind than this costs the submission more than it saves here.
 pub(in crate::list) const CAP: u64 = 512;
-const WAKE: u64 = 4;
-const SPIN: Duration = Duration::from_micros(30);
+/// Jobs a ring remembers, the finished ones for `order::join`.
+const LOG: u64 = 2048;
+const WAKE: u64 = 16;
+/// Longer is waste: at the live rate a thread sets a table every ~35 us, so 30 us kept five helpers spinning all frame.
+const SPIN: Duration = Duration::from_micros(2);
 /// A waiting thread spins this long on a table somebody else is at, then gives its CPU away between looks.
 const WAIT_SPIN: Duration = Duration::from_micros(50);
 /// No generation (`Option<u64>` in one word; generations have 29 bits).
@@ -30,7 +38,18 @@ const NO_GEN: u64 = u64::MAX;
 struct Job {
     table: AtomicU64,
     noted: AtomicU64,
+    /// `order::now` at the set.
+    time: AtomicU64,
+    /// The A/B switches the thread had latched at the set.
+    view: live::Packed,
+    /// [`STAMPED`], or why the next join has to see to it.
+    left: AtomicU8,
 }
+
+const STAMPED: u8 = 0;
+/// The title had filled it again.
+const REFILLED: u8 = 1;
+const PANICKED: u8 = 2;
 
 pub(super) struct Ring {
     /// Tables queued so far. Written by the owner.
@@ -48,6 +67,8 @@ pub(super) struct Ring {
     panicked: AtomicU64,
     behind_most: AtomicU64,
     helper_ns: AtomicU64,
+    /// The helper's CPU time in all, as it last parked.
+    helper_cpu_ns: AtomicU64,
     jobs: Box<[Job]>,
 }
 
@@ -86,8 +107,8 @@ enum Seat {
 
 thread_local! {
     static MINE: RefCell<Seat> = const { RefCell::new(Seat::Unasked) };
-    /// This thread is inside a queued stamp.
-    static RUNNING: Cell<bool> = const { Cell::new(false) };
+    /// This thread is inside the queued stamp of a table set then; 0 = in none.
+    static RUNNING: Cell<u64> = const { Cell::new(0) };
 }
 
 impl Ring {
@@ -104,12 +125,13 @@ impl Ring {
             panicked: AtomicU64::new(0),
             behind_most: AtomicU64::new(0),
             helper_ns: AtomicU64::new(0),
-            jobs: (0..CAP).map(|_| Job { table: AtomicU64::new(0), noted: AtomicU64::new(0) }).collect(),
+            helper_cpu_ns: AtomicU64::new(0),
+            jobs: (0..LOG).map(|_| Job { table: AtomicU64::new(0), noted: AtomicU64::new(0), time: AtomicU64::new(0), view: live::Packed::new(), left: AtomicU8::new(STAMPED) }).collect(),
         }
     }
 
     fn at(&self, n: u64) -> &Job {
-        &self.jobs[(n % CAP) as usize]
+        &self.jobs[(n % LOG) as usize]
     }
 
     /// Runs the oldest table when it is below `upto`. The caller holds `claim`.
@@ -120,14 +142,17 @@ impl Ring {
         }
         let job = self.at(n);
         let (table, noted) = (job.table.load(Relaxed), job.noted.load(Relaxed));
-        RUNNING.set(true);
-        let ran = std::panic::catch_unwind(|| super::run(table, (noted != NO_GEN).then_some(noted)));
-        RUNNING.set(false);
-        match ran {
-            Ok(true) => {}
-            Ok(false) => add(&self.conflicts, 1),
-            // Said by the panic hook; a wait must not hang on it.
-            Err(_) => add(&self.panicked, 1),
+        let ran = under(job, || std::panic::catch_unwind(|| super::run(table, (noted != NO_GEN).then_some(noted))));
+        let (left, count) = match ran {
+            Ok(true) => (STAMPED, None),
+            Ok(false) => (REFILLED, Some(&self.conflicts)),
+            // The hook said so; a wait must not hang on it.
+            Err(_) => (PANICKED, Some(&self.panicked)),
+        };
+        job.left.store(left, Relaxed);
+        if let Some(count) = count {
+            add(count, 1);
+            order::left_over();
         }
         self.done.0.store(n + 1, Release);
         true
@@ -153,11 +178,18 @@ impl Ring {
         ran
     }
 
-    fn wake(&self) {
+    /// Tables queued and not done. `done` first: it never passes a `tail` read later.
+    fn open(&self) -> u64 {
+        let done = self.done.0.load(Acquire);
+        self.tail.0.load(Acquire) - done
+    }
+
+    /// Wakes a parked helper that has `least` tables to do.
+    fn wake(&self, least: u64) {
         // Against the helper's `parked` store and its second look at `tail`.
         fence(SeqCst);
         if self.parked.0.load(Relaxed)
-            && self.tail.0.load(Relaxed) - self.done.0.load(Relaxed) >= WAKE
+            && self.open() >= least
             && self.parked.0.swap(false, SeqCst)
             && let Some(helper) = self.helper.get()
         {
@@ -170,9 +202,10 @@ impl Ring {
         loop {
             let mut idle: Option<Instant> = None;
             loop {
-                let (tail, done) = (self.tail.0.load(Acquire), self.done.0.load(Relaxed));
-                if !held() && tail != done && let Some(_claim) = self.claim.0.try_lock() {
+                if !held() && self.open() != 0 && let Some(_claim) = self.claim.0.try_lock() {
                     let started = Instant::now();
+                    let done = self.done.0.load(Relaxed);
+                    let tail = self.tail.0.load(Acquire);
                     if tail - done > self.behind_most.load(Relaxed) {
                         self.behind_most.store(tail - done, Relaxed);
                     }
@@ -187,9 +220,10 @@ impl Ring {
                 }
                 std::hint::spin_loop();
             }
+            self.helper_cpu_ns.store(thread_cpu_ns(), Relaxed);
             self.parked.0.store(true, SeqCst);
             fence(SeqCst);
-            if self.tail.0.load(Relaxed) - self.done.0.load(Relaxed) >= WAKE && !held() {
+            if self.open() >= WAKE && !held() {
                 self.parked.0.store(false, Relaxed);
                 continue;
             }
@@ -211,6 +245,31 @@ impl Ring {
             }
         }
     }
+}
+
+/// Runs a stamp of `job` as its thread would have at the set: the same switches, and its place in the order.
+fn under<R>(job: &Job, stamp: impl FnOnce() -> R) -> R {
+    struct Back(u64);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            RUNNING.set(self.0);
+        }
+    }
+    let _back = Back(RUNNING.replace(job.time.load(Relaxed).max(1)));
+    live::with(job.view.load(), stamp)
+}
+
+/// This thread's CPU time; 0 where there is no such clock.
+fn thread_cpu_ns() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: a clock read into a local.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+        t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+    }
+    #[cfg(not(target_os = "linux"))]
+    0
 }
 
 /// Adds to a counter only one thread writes at a time.
@@ -250,6 +309,10 @@ fn seat() -> Seat {
     let ring: &'static Ring = Box::leak(Box::new(Ring::new()));
     let made = std::thread::Builder::new().name(format!("stamp-late-{n}")).spawn(move || {
         // A thread starts with its maker's CPUs, for a recording thread the P cores.
+        #[cfg(test)]
+        if let Some(cpus) = CPUS.lock().get(n) {
+            pin(cpus);
+        }
         if e_cores() {
             victory_core::topology::pin_background_worker();
         }
@@ -265,15 +328,37 @@ fn seat() -> Seat {
 /// `VICTORY_STAMP_LATE_CPUS`: `e` (default) or `p`, the recording threads' own CPUs.
 fn e_cores() -> bool {
     #[cfg(test)]
-    if let n @ (0 | 1) = E_CORES.load(SeqCst) {
-        return n == 1;
+    if !CPUS.lock().is_empty() {
+        return false;
     }
     !std::env::var("VICTORY_STAMP_LATE_CPUS").is_ok_and(|v| v.trim() == "p")
 }
 
-/// Tests (bench): 0 = P cores, 1 = E cores, for helpers made from now on.
 #[cfg(test)]
-pub(in crate::list) static E_CORES: AtomicUsize = AtomicUsize::new(2);
+pub(in crate::list) fn pin(cpus: &[u32]) {
+    // SAFETY: a CPU mask of this thread, from a local.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        cpus.iter().for_each(|&c| libc::CPU_SET(c as usize, &mut set));
+        assert_eq!(libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set), 0);
+    }
+}
+
+/// Tests (bench): the number of this thread's ring, taken now if it has none.
+#[cfg(test)]
+pub(in crate::list) fn my_ring() -> usize {
+    MINE.with_borrow_mut(|s| {
+        if matches!(s, Seat::Unasked) {
+            *s = seat();
+        }
+        let Seat::Ring(mine) = s else { panic!("no ring is free") };
+        rings().position(|r| std::ptr::eq(r, mine.ring)).unwrap()
+    })
+}
+
+/// Tests (bench): the CPUs of the helper of each ring; empty = as a run has them.
+#[cfg(test)]
+pub(in crate::list) static CPUS: Mutex<Vec<Vec<u32>>> = Mutex::new(Vec::new());
 
 /// Whether any thread ever queued a table: until then every wait is this one load.
 #[inline]
@@ -304,20 +389,18 @@ pub(super) fn push(table: u64, noted: Option<u64>) -> Result<(), Refused> {
         let job = ring.at(tail);
         job.table.store(table, Relaxed);
         job.noted.store(noted.unwrap_or(NO_GEN), Relaxed);
+        job.time.store(order::now(), Relaxed);
+        job.view.store(live::current());
         ring.tail.0.store(tail + 1, Release);
-        ring.wake();
+        ring.wake(WAKE);
         Ok(())
     })
 }
 
-/// Stamps what this thread still has queued.
-pub(super) fn settle_own() {
-    let ring = MINE.with_borrow(|s| if let Seat::Ring(m) = s { Some(m.ring) } else { None });
-    if let Some(ring) = ring {
-        let tail = ring.tail.0.load(Relaxed);
-        if ring.done.0.load(Acquire) < tail {
-            wait(Why::Own, &[(ring, tail)]);
-        }
+/// The thread closed a list: a submission is near.
+pub(super) fn wake_own() {
+    if let Some(ring) = MINE.with_borrow(|s| if let Seat::Ring(m) = s { Some(m.ring) } else { None }) {
+        ring.wake(1);
     }
 }
 
@@ -336,7 +419,7 @@ pub(super) fn settle_all(why: Why) {
 
 fn wait(why: Why, open: &[(&'static Ring, u64)]) {
     // A stamp never waits for the queue it is in.
-    if RUNNING.get() {
+    if RUNNING.get() != 0 {
         return;
     }
     let started = Instant::now();
@@ -348,7 +431,7 @@ fn wait(why: Why, open: &[(&'static Ring, u64)]) {
 }
 
 /// The rings' counters, added up.
-pub(super) fn totals() -> [(&'static str, u64); 7] {
+pub(super) fn totals() -> [(&'static str, u64); 8] {
     let sum = |f: fn(&Ring) -> &AtomicU64| rings().map(|r| f(r).load(Relaxed)).sum::<u64>();
     [
         ("queued", sum(|r| &r.tail.0)),
@@ -356,6 +439,7 @@ pub(super) fn totals() -> [(&'static str, u64); 7] {
         ("panicked", sum(|r| &r.panicked)),
         ("wakes", sum(|r| &r.wakes)),
         ("helper_us", sum(|r| &r.helper_ns) / 1000),
+        ("helper_cpu_us", sum(|r| &r.helper_cpu_ns) / 1000),
         ("threads", rings().count() as u64),
         ("behind_most", rings().map(|r| r.behind_most.load(Relaxed)).max().unwrap_or(0)),
     ]

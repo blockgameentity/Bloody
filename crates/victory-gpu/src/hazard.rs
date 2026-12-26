@@ -844,6 +844,9 @@ fn supersede(found: &[Found]) {
         if f.other_key as u64 == f.other_start && !f.other_written {
             SUPERSEDED.fetch_add(1, Relaxed);
             crate::target::retire(f.other_key);
+        } else if !f.other_written && crate::list::stamp_late::queued_any() {
+            // Its image stays; tables that name it, maybe stamped before their turn, ask for the written one.
+            crate::list::table_shared::bump_key(f.other_key);
         }
     }
 }

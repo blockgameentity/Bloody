@@ -468,6 +468,7 @@ extern "win64" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT 
     object::answer(DESCRIPTOR_HEAP, iid, found, out)
 }
 extern "win64" fn release(this: This) -> u32 {
+    crate::list::stamp_late::before_release(this);
     object::release_boxed::<Heap>(this)
 }
 extern "win64" fn desc(this: This, out: *mut HeapDesc) {

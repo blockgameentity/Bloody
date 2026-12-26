@@ -313,6 +313,7 @@ pub unsafe extern "win64" fn XMemFreeDefault(address: *mut c_void, attributes: u
         return;
     }
     let _ = attributes;
+    victory_gpu::before_unmap();
     // SAFETY: the console's contract is that `address` came from `XMemAlloc`
     // and is freed once, so the header before it is a live block's header.
     let (block, header) = unsafe { Header::from_payload(address.cast::<u8>()) };

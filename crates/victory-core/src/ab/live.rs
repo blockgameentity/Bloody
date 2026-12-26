@@ -174,6 +174,38 @@ pub fn current() -> Option<View> {
     ARMED.load(Relaxed).then(|| LATCHED.get().unwrap_or_else(|| std::array::from_fn(|i| OVERRIDE[i].load(Relaxed))))
 }
 
+const PACKED: usize = (SWITCHES.len() + 1).div_ceil(8);
+
+/// A [`current`] that one thread leaves for another in shared memory (a queue's slot). A load beside a store may mix
+/// two views; whoever reads must know the slot is its own.
+pub struct Packed([AtomicU64; PACKED]);
+
+impl Packed {
+    #[expect(clippy::new_without_default)]
+    pub const fn new() -> Packed {
+        Packed([const { AtomicU64::new(0) }; PACKED])
+    }
+
+    #[inline]
+    pub fn store(&self, view: Option<View>) {
+        let Some(view) = view else { return self.0[0].store(0, Relaxed) };
+        for (w, to) in self.0.iter().enumerate() {
+            // Byte 0 says there is a view, the switches follow.
+            let byte = |i: usize| if i == 0 { 1 } else { view.get(i - 1).copied().unwrap_or(0) };
+            to.store(u64::from_le_bytes(std::array::from_fn(|i| byte(w * 8 + i))), Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn load(&self) -> Option<View> {
+        if self.0[0].load(Relaxed) == 0 {
+            return None;
+        }
+        let words: [[u8; 8]; PACKED] = std::array::from_fn(|w| self.0[w].load(Relaxed).to_le_bytes());
+        Some(std::array::from_fn(|i| words.as_flattened()[i + 1]))
+    }
+}
+
 /// Runs `f` under `view`, then gives this thread its own back.
 #[inline]
 pub fn with<R>(view: Option<View>, f: impl FnOnce() -> R) -> R {

@@ -134,7 +134,7 @@ pub(crate) fn copy_buffer_region_now(
 /// A barrier on a *buffer* keeps the console's stronger reading: buffers have
 /// no host resource to name, so a barrier on one waits for every shader write
 /// before it, and the recorded access masks say so.
-fn record_barriers(this: This, barriers: &[Barrier]) {
+pub(super) fn record_barriers(this: This, barriers: &[Barrier]) {
     if barriers.is_empty() {
         return;
     }

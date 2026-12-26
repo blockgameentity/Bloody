@@ -23,6 +23,11 @@ pub(super) fn queue_if_any(this: This) -> Option<&'static std::sync::Arc<defer::
 /// Finishes every list of a submission in parallel before reading their tickets, waits, or streams.
 pub(crate) fn finish_deferred(lists: &[This]) {
     defer::finish_lists(lists);
+    // `stamp_late::join` follows.
+    for &list in lists.iter().filter(|l| !l.is_null()) {
+        // SAFETY: the title submits lists of ours, which live through the call.
+        unsafe { &*list.cast::<List>() }.submitted.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 pub(crate) fn vulkan(this: This) -> Option<parking_lot::MutexGuard<'static, crate::record::List>> {

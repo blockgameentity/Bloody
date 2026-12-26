@@ -266,6 +266,21 @@ pub fn note_anon_memfd(at: u64, size: u64) {
     devmem::pool::note_anon_memfd(at, size);
 }
 
+/// The title is about to take memory away or its write permission: root tables still queued for a stamp
+/// (`VICTORY_STAMP_LATE`) are stamped first. Call it with no lock held.
+#[inline]
+pub fn before_unmap() {
+    UNMAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    list::stamp_late::settle(list::stamp_late::Why::Unmap);
+}
+
+static UNMAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Calls of [`before_unmap`] (`stamp_late.unmaps`).
+pub fn unmaps_told() -> u64 {
+    UNMAPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Forgets an `anon_memfd`-backed `XMemVirtualAlloc` arena on release.
 pub fn forget_anon_memfd(at: u64) {
     devmem::pool::forget_anon_memfd(at);

@@ -3257,6 +3257,7 @@ extern "win64" fn heap_query(this: This, iid: *const Iid, out: *mut This) -> HRE
     object::answer(HEAP, iid, object::is(iid, &HEAP_IIDS).then_some(this), out)
 }
 extern "win64" fn heap_release(this: This) -> u32 {
+    crate::list::stamp_late::before_release(this);
     object::release_boxed::<Heap>(this)
 }
 extern "win64" fn heap_desc(this: This, out: *mut HeapDesc) {
@@ -3281,7 +3282,7 @@ enum Backing {
 impl Drop for Backing {
     fn drop(&mut self) {
         if let Backing::Placed { heap, .. } = *self {
-            heap_release(heap);
+            object::release_boxed::<Heap>(heap);
         }
     }
 }
@@ -4051,7 +4052,12 @@ extern "win64" fn resource_query(this: This, iid: *const Iid, out: *mut This) ->
     )
 }
 extern "win64" fn resource_release(this: This) -> u32 {
+    crate::list::stamp_late::before_release(this);
     pin::release(this)
+}
+#[cfg(test)]
+pub(crate) fn test_release(this: This) -> u32 {
+    resource_release(this)
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.

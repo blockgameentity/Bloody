@@ -1125,6 +1125,9 @@ pub unsafe extern "win64" fn VirtualProtect(
         0x40 | 0x80 => libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
         _ => libc::PROT_READ | libc::PROT_WRITE,
     };
+    if prot & libc::PROT_WRITE == 0 {
+        victory_gpu::before_unmap();
+    }
     // Memory the XMem books know answers "readable" from them: told around
     // the call, so a read racing it is never promised more than it gets.
     let done = crate::modules::xmem::host_protected(
