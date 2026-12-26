@@ -20,6 +20,7 @@ fn main() {
         "range_scan.blood",
         "table_shared.blood",
         "walk_memo.blood",
+        "taint_tail.blood",
     ] {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }
