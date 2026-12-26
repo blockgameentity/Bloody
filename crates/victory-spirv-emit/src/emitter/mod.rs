@@ -206,6 +206,7 @@ mod image_dim;
 mod image_atomic;
 mod image_ext;
 mod image_lod;
+mod sampled_array;
 mod image_load;
 mod image_sample;
 mod sampler_pick;
@@ -358,6 +359,8 @@ mod tests_image_ops;
 mod tests_sampler_state;
 #[cfg(test)]
 mod tests_image_dims;
+#[cfg(test)]
+mod tests_sampled_array;
 #[cfg(test)]
 mod tests_lane;
 #[cfg(test)]
@@ -1164,6 +1167,13 @@ impl<'a> Emitter<'a> {
                 {
                     ext_want_sampled[k][0] = true;
                 }
+                // `VICTORY_SAMPLED_ARRAYS`: whatever reads a view tagged 2D reads its array twin.
+                if op != ImageOp::Store
+                    && let Some(k) = sampled_array::alias(img_dim).ext_index()
+                {
+                    ext_want_sampled[k][0] = true;
+                    ext_want_sampled[k][1] |= op == ImageOp::Load;
+                }
                 if name.starts_with("image_store") {
                     match img_dim {
                         ImageDim::OneD => store_1d = true,
@@ -1200,7 +1210,7 @@ impl<'a> Emitter<'a> {
                 ImageDim::OneD => samp_1d = true,
                 ImageDim::ThreeD => samp_3d = true,
                 d => {
-                    if let Some(k) = d.ext_index() {
+                    if let Some(k) = sampled_array::alias(d).ext_index() {
                         ext_want_sampled[k][0] = true;
                     }
                 }

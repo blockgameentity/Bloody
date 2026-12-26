@@ -22,6 +22,7 @@ use ash::vk;
 use crate::MemoryMode;
 use crate::device::Device;
 
+pub mod array_twin;
 mod description;
 mod reqs_cache;
 mod view;

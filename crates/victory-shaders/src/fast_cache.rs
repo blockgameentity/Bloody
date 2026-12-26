@@ -56,6 +56,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_COMPUTE_DERIV",
     // `emitter::image_ext::array_as_2d`: a 2D sample of a 2D-array view.
     "VICTORY_ARRAY_AS_2D",
+    // `emitter::sampled_array`: Set 1 holds array twins of the plain 2D views (the runtime reads it too).
+    "VICTORY_SAMPLED_ARRAYS",
     "VICTORY_FRAGMENT_TEST",
     "VICTORY_FRAGMENT_TEST_ONLY",
     "VICTORY_FRAGMENT_PROBE",

@@ -450,6 +450,12 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
             for index in &o[3..] {
                 path.push(inv.get(*index).u() as usize);
             }
+            // `UniformConstant`: a descriptor array.
+            if p.class.get(&var) == Some(&0)
+                && let Some(&slot) = path.last()
+            {
+                hooks.image_slot(slot as u32);
+            }
             inv.vals.insert(o[1], Val::Ptr(var, path));
         }
         op if super::rayq::is_ray_query(op) => super::rayq::step(inv, hooks, op, o),

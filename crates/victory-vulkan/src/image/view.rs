@@ -73,8 +73,17 @@ fn create_raw_view(
     let view = {
         let _guard = gate.then(|| VIEW_GATE_WAIT.lock(&VIEW_DRIVER_GATE));
         let _t = CREATE_IMAGE_VIEW.time();
-        unsafe { device.device().create_image_view(info, None) }
-    }?;
+        // SAFETY: as above; the drop of the `ImageView` forgets the twin first.
+        unsafe {
+            let raw = device.device();
+            let view = raw.create_image_view(info, None)?;
+            if let Err(e) = super::array_twin::make(raw, view, info) {
+                raw.destroy_image_view(view, None);
+                return Err(e);
+            }
+            view
+        }
+    };
     if crate::desc_heap::asked_once() {
         crate::desc_heap::views::note(view, info);
     }
@@ -438,10 +447,16 @@ impl Drop for ImageView {
         if crate::desc_heap::asked_once() {
             crate::desc_heap::views::forget(self.view);
         }
-        // SAFETY: this object created the view and holds the device clone.
+        let twin = super::array_twin::forget(self.view);
+        // SAFETY: this object created the view (and its twin) and holds the device clone.
         let _guard = self.gate.then(|| VIEW_GATE_WAIT.lock(&VIEW_DRIVER_GATE));
         let _t = DESTROY_IMAGE_VIEW.time();
-        unsafe { self.device.destroy_image_view(self.view, None) };
+        unsafe {
+            if let Some(twin) = twin {
+                self.device.destroy_image_view(twin, None);
+            }
+            self.device.destroy_image_view(self.view, None);
+        }
     }
 }
 

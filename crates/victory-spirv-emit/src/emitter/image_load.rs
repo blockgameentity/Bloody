@@ -223,9 +223,10 @@ impl<'a> Emitter<'a> {
                 b.capability(victory_spirv::ops::Capability::ImageQuery);
             }
             let index = b.select(self.types.i32_, dim_ok, raw_index, zero_i);
-            let image = self.sampled_image_at(b, index, img_dim);
-            let u32_2 = b.vector(u32_, 2);
-            let size = b.image_query_size_lod(u32_2, image, lod);
+            let alias = super::sampled_array::alias(img_dim);
+            let image = self.sampled_image_at(b, index, alias);
+            let size_ty = b.vector(u32_, if alias == ImageDim::TwoDArray { 3 } else { 2 });
+            let size = b.image_query_size_lod(size_ty, image, lod);
             let width = b.composite_extract(u32_, size, 0);
             let height = b.composite_extract(u32_, size, 1);
             let levels = if want_levels {
@@ -322,6 +323,7 @@ impl<'a> Emitter<'a> {
 
         let zero = b.constant_i32(0);
         let coordinate = self.image_int_coord(b, inst, addr, img_dim, *a16);
+        let (alias, coordinate) = self.fetched_alias(b, img_dim, coordinate);
         // A multisampled fetch names its sample (the last address component)
         // instead of a level.
         let operand_val = if img_dim.is_ms() {
@@ -377,7 +379,7 @@ impl<'a> Emitter<'a> {
         // so bitmasks are never flushed by FTZ or rejected by VUID 07753.
         b.label(uint_lbl);
         self.block = uint_lbl;
-        let uint_b = self.types.sampled_binding(img_dim, true);
+        let uint_b = self.types.sampled_binding(alias, true);
         let ptr_u = b.pointer(StorageClass::UniformConstant, uint_b.sampled);
         let at_u = b.access_chain(ptr_u, uint_b.block, &[index]);
         let sampled_u = b.load(uint_b.sampled, at_u);
@@ -411,7 +413,7 @@ impl<'a> Emitter<'a> {
         // Floating-point / normalized path (`UNORM`, `SFLOAT`, `SRGB`, depth).
         b.label(float_lbl);
         self.block = float_lbl;
-        let float_b = self.types.sampled_binding(img_dim, false);
+        let float_b = self.types.sampled_binding(alias, false);
         let ptr_f = b.pointer(StorageClass::UniformConstant, float_b.sampled);
         let at_f = b.access_chain(ptr_f, float_b.block, &[index]);
         let sampled_f = b.load(float_b.sampled, at_f);

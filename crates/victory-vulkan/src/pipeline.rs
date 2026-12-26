@@ -614,7 +614,7 @@ impl Sets {
             ));
         };
         let one = vk::DescriptorImageInfo::default()
-            .image_view(image)
+            .image_view(crate::image::array_twin::sampled(image))
             .sampler(sampler)
             .image_layout(layout);
         const CHUNK: u32 = 1024;
@@ -1400,7 +1400,7 @@ impl Bound {
                 layout.handle(),
                 layout.sets(),
                 params_address,
-                stand_in.view(),
+                crate::image::array_twin::sampled(stand_in.view()),
                 stand_in.sampler(),
                 StandIn::layout(),
                 stand_in.storage_view(),
@@ -1554,7 +1554,7 @@ impl Bound {
         }
         crate::desc_heap::sets::sampled(slot, ash::vk::Handle::as_raw(image), layout);
         if let Some(ref db) = self.desc_buffers {
-            db.write_sampled(slot, image, self._stand_in.sampler(), layout);
+            db.write_sampled(slot, crate::image::array_twin::sampled(image), self._stand_in.sampler(), layout);
             return;
         }
         self.write_sampled_descriptor(slot, image, layout);
@@ -1565,7 +1565,7 @@ impl Bound {
             return;
         };
         let info = [vk::DescriptorImageInfo::default()
-            .image_view(image)
+            .image_view(crate::image::array_twin::sampled(image))
             .sampler(self._stand_in.sampler())
             .image_layout(layout)];
         let write = [vk::WriteDescriptorSet::default()

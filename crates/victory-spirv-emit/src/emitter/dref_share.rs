@@ -80,7 +80,7 @@ struct Footprint {
 struct Lookup {
     index: Id,
     /// `(alias, whether the view is it, its coordinate)`.
-    aliases: [(ImageDim, Id, Id); 2],
+    aliases: Vec<(ImageDim, Id, Id)>,
     /// The comparison and the plain sampler.
     compare: Id,
     plain: Id,
@@ -124,9 +124,17 @@ impl Emitter<'_> {
         let is_plain = b.logical_and(bool_, bound, is_plain);
         let any = b.logical_or(bool_, is_array, is_plain);
         self.tex_mark(b, index, any);
+        // `VICTORY_SAMPLED_ARRAYS`: a plain view is an array view too, and a 2D instruction's coordinates
+        // for the two are the same.
+        let (twin, twin_at) = self.sampled_alias(b, ImageDim::TwoD, plain_at, false);
+        let aliases = if plain_2d && twin == ImageDim::TwoDArray {
+            vec![(twin, any, array_at)]
+        } else {
+            vec![(ImageDim::TwoDArray, is_array, array_at), (twin, is_plain, twin_at)]
+        };
         let look = Lookup {
             index,
-            aliases: [(ImageDim::TwoDArray, is_array, array_at), (ImageDim::TwoD, is_plain, plain_at)],
+            aliases,
             compare,
             plain: guard.plain,
         };
@@ -144,7 +152,7 @@ impl Emitter<'_> {
         self.enter(b, sw);
         let nothing = b.constant_composite(f4, &[zero_f, zero_f, zero_f, zero_f]);
         let mut found = Footprint { texels: nothing, size: [zero_i, zero_i] };
-        for alias in 0..2 {
+        for alias in 0..look.aliases.len() {
             found = self.gather_when(b, &look, alias, found);
         }
         // Both aliases of a 2D or 2D-array instruction read u and v from the same address words; a cube's
@@ -214,6 +222,9 @@ impl Emitter<'_> {
     fn hardware_compare(&mut self, b: &mut Builder, look: &Lookup, dref: Id) -> Id {
         let level = b.constant_f32(0.0);
         let lod = SampleLod::at(level);
+        if let &[(dim, _, at)] = look.aliases.as_slice() {
+            return self.emit_sample_call(b, look.index, dim, at, lod, Some(look.compare), Some(dref), None);
+        }
         let blocks = [self.fresh(b), self.fresh(b)];
         let merge = self.fresh(b);
         b.selection_merge(merge, 0);

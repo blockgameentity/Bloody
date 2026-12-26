@@ -44,12 +44,19 @@ impl Emitter<'_> {
             return self.store_lod_pair(b, inst, [zero, zero]);
         }
         let (dim, rsrc) = (*dim, *rsrc);
-        self.with_sample_alias(b, inst, rsrc, ImageDim::for_op(dim, ImageOp::Sample), |s, b, d, _| {
-            s.image_get_lod_as(b, inst, d)
+        self.with_sample_alias(b, inst, rsrc, ImageDim::for_op(dim, ImageOp::Sample), |s, b, d, slot| {
+            s.image_get_lod_as(b, inst, d, slot.filter(|slot| slot.either))
         })
     }
 
-    fn image_get_lod_as(&mut self, b: &mut Builder, inst: &Inst, img_dim: ImageDim) -> Result<(), Error> {
+    /// `either`: the one slot of `sampled_array`, readable whatever the tag was.
+    fn image_get_lod_as(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        img_dim: ImageDim,
+        either: Option<super::image_ext::CheckedSlot>,
+    ) -> Result<(), Error> {
         let Fields::Image { addr, rsrc, dim, a16, .. } = &inst.fields else {
             return Err(unsupported(inst));
         };
@@ -65,17 +72,26 @@ impl Emitter<'_> {
         };
         let count = LOD_COORDS[usize::from(*dim & 7)];
         let coordinate = self.image_addr_for_dim(b, inst, addr, 0, count, coord_dim, *a16);
-        let (raw_index, _, dim_ok) = self.image_slot_info(b, inst, *rsrc, img_dim);
+        let single = either.is_some();
+        let (raw_index, dim_ok) = if let Some(slot) = either {
+            (slot.index, slot.tag_ok)
+        } else {
+            let (index, _, ok) = self.image_slot_info(b, inst, *rsrc, img_dim);
+            (index, ok)
+        };
+        let alias = super::sampled_array::alias(img_dim);
         let zero_i = b.constant_i32(0);
         let f32_2 = self.types.f32_2;
         let query = |s: &mut Self, b: &mut Builder, index| {
-            let binding = s.types.sampled_binding(img_dim, false);
+            let binding = s.types.sampled_binding(alias, false);
             let ptr = b.pointer(StorageClass::UniformConstant, binding.sampled);
             let at = b.access_chain(ptr, binding.block, &[index]);
             let sampled = b.load(binding.sampled, at);
             b.image_query_lod(f32_2, sampled, coordinate)
         };
-        let lod = if img_dim == ImageDim::TwoD {
+        let lod = if single {
+            query(self, b, raw_index)
+        } else if img_dim == ImageDim::TwoD {
             let index = b.select(self.types.i32_, dim_ok, raw_index, zero_i);
             query(self, b, index)
         } else {

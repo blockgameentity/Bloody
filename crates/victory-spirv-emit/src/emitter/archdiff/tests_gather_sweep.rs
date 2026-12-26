@@ -145,3 +145,44 @@ fn local_light_march_sweep() {
     }
     assert_eq!(seen.len(),33);
 }
+
+/// `VICTORY_SAMPLED_ARRAYS`: image samples of the three programs it was made for, off and on.
+/// `cargo nextest run -p victory-spirv-emit sampled_arrays_census --run-ignored all --no-capture`
+#[test]
+#[ignore = "reads the title's shader archive"]
+fn sampled_arrays_census() {
+    use victory_spirv::parse::parse;
+    let data = archive::open().expect("title archive");
+    // PS (material), PS_DeferredPedTexturedNC, CS_TAA2_Resolve.
+    let mut left = vec!["a08d5dedcc10d0b7", "4768db2bb62abfb1", "225f7456a170b50e"];
+    for record in sgd5::records(&data) {
+        if left.is_empty() { break }
+        let Some(bytes) = record.unpack() else { continue };
+        let hash = archive::hash16(&bytes);
+        let Some(at) = left.iter().position(|h| *h == hash) else { continue };
+        left.remove(at);
+        let container = Container::parse(&bytes).unwrap();
+        let programs = native_programs(container.part(FourCC::DXIL).unwrap().data).unwrap();
+        for program in programs.iter().filter(|p| matches!(p.stage, HwStage::Ps | HwStage::Cs)) {
+            let list = victory_shader::gfx10::decode(&program.code).unwrap();
+            let console = list
+                .iter()
+                .filter(|i| i.name().is_some_and(|n| n.starts_with("image_sample") || n.starts_with("image_gather4")))
+                .count();
+            let count = |on: &str| {
+                // SAFETY: this test runs alone under nextest.
+                unsafe { std::env::set_var("VICTORY_SAMPLED_ARRAYS", on) };
+                let module = victory_shader::emit::with_program(&hash, || crate::driver::translate_program(program))
+                    .unwrap_or_else(|e| panic!("{hash}: {e}"))
+                    .spirv;
+                assert_eq!(crate::validate::validate(&module), crate::validate::Validity::Valid, "{hash} on={on}");
+                let ops = parse(&module).unwrap().iter().filter(|i| matches!(i.op, 87..=94 | 96 | 97)).count();
+                (ops, module.len())
+            };
+            let (off, on) = (count("0"), count("1"));
+            println!("{hash} {:?}: console {console}, off {} ({} B), on {} ({} B)", program.stage, off.0, off.1, on.0, on.1);
+            assert!(on.0 < off.0, "{hash}: {} -> {}", off.0, on.0);
+        }
+    }
+    assert!(left.is_empty(), "not in the archive: {left:?}");
+}

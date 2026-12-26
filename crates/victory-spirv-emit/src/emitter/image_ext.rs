@@ -17,11 +17,13 @@ pub(super) const DIM_CUBE: u8 = 3;
 pub(super) const DIM_2D: u8 = 1;
 
 /// Values that dominate the exact alias arm. Only that arm knows its slot is
-/// nonzero and the descriptor dimension matches.
+/// nonzero and the descriptor dimension matches; with `either` it knows neither.
 pub(super) struct CheckedSlot {
     pub index: Id,
     pub is_uint: Id,
     pub tag_ok: Id,
+    /// `sampled_array`: there is one arm. The slot is 0 (the stand-in) where the tag is not `tag_ok`.
+    pub either: bool,
 }
 
 impl<'a> Emitter<'a> {
@@ -61,6 +63,10 @@ impl<'a> Emitter<'a> {
     ) -> Result<(), Error> {
         if dim != ImageDim::TwoD || !array_as_2d() {
             return self.with_image_alias(b, inst, rsrc, dim, body);
+        }
+        if super::sampled_array::on() {
+            let slot = self.either_slot(b, inst, rsrc);
+            return body(self, b, ImageDim::TwoDArray, Some(slot));
         }
         self.two_armed(b, inst, rsrc, ImageDim::TwoDArray, ImageDim::TwoD, body)
     }
@@ -117,7 +123,7 @@ impl<'a> Emitter<'a> {
 
         b.label(ext_lbl);
         self.block = ext_lbl;
-        body(self, b, ext, Some(CheckedSlot { index, is_uint, tag_ok }))?;
+        body(self, b, ext, Some(CheckedSlot { index, is_uint, tag_ok, either: false }))?;
         let left = finish(self, b);
         let left_end = b.at(b.current_label().expect("exact image alias"));
         b.branch(merge_at);

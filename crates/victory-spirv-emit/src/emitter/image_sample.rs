@@ -231,6 +231,8 @@ impl<'a> Emitter<'a> {
         // 5. Coordinates matching `img_dim`: `u` (1D), `(u, v)` (2D), `(u, v, w)` (3D).
         let coord_base = cursor;
         let coordinate = self.sample_coordinate(b, inst, addr, coord_base, img_dim, *dim, *a16);
+        let plain = img_dim == ImageDim::TwoD; // by its tag; the alias may be the array twin's
+        let (img_dim, coordinate) = self.sampled_alias(b, img_dim, coordinate, heap);
 
         // 6. Trailing `_l` (explicit LOD) or `_lz` (LOD 0.0).
         // `_cl` occupies the same trailing component as `_l`, including a16 packing.
@@ -326,7 +328,7 @@ impl<'a> Emitter<'a> {
         }
         let zero_i = b.constant_i32(0);
         // Under `pcf_share` the two simple paths below hand the gather over instead of blending it.
-        let split = pcf && !heap && self.pcf_split.is_some() && (slot.is_some() || (img_dim == ImageDim::TwoD && dref.is_none()));
+        let split = pcf && !heap && self.pcf_split.is_some() && (slot.is_some() || (plain && dref.is_none()));
         self.pcf_arm(split);
         let texel = if heap {
             let sampled = self.heap_sampled(b, img_dim, hslot)?;
@@ -347,11 +349,11 @@ impl<'a> Emitter<'a> {
                     raw
                 }
             }
-        } else if slot.is_some() {
+        } else if slot.as_ref().is_some_and(|s| !s.either || dref.is_none()) {
             // The alias branch checked the slot and dimension. A depth
             // comparison still has to select the correct sampler below.
             self.emit_sample_call(b, raw_index, img_dim, coordinate, lod, pick, dref, guard)
-        } else if img_dim == ImageDim::TwoD && dref.is_none() {
+        } else if plain && dref.is_none() {
             let index = b.select(self.types.i32_, dim_ok, raw_index, zero_i);
             self.emit_sample_call(b, index, img_dim, coordinate, lod, pick, dref, guard)
         } else {

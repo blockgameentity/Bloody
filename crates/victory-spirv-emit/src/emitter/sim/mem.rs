@@ -38,6 +38,8 @@ pub trait Hooks {
     fn image_query(&mut self, _op: u32) -> Option<[u32; 3]> {
         None
     }
+    /// An access chain into a Set 1 / Set 2 image array named descriptor slot `slot`.
+    fn image_slot(&mut self, _slot: u32) {}
     /// `OpImageWrite` of a storage image: texel bits `texel` at `coord` (ignored by default).
     fn image_write(&mut self, _coord: [u32; 2], _texel: [u32; 4]) {}
     /// `OpImageRead` of a storage image at `coord`, as raw texel bits; `None` answers zero.

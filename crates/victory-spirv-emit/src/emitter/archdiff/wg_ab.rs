@@ -285,6 +285,11 @@ impl Hooks for AbHooks {
     // By coordinate, not by invocation and call count: a side that samples in lanes whose result
     // it then discards (a guarded `Select`) must not shift the texels of the lanes that keep it.
     fn texel_at(&mut self, op: u32, channel: u32, coord: &[u32]) -> Option<f32> {
+        // Layer 0 of an array view is the plain 2D view's texel (`sampled_array`: one side has the layer).
+        let coord = match coord {
+            [_, _, 0] => &coord[..2],
+            _ => coord,
+        };
         let nearest = super::knobs::nearest_image().filter(|_| (87..=94).contains(&op));
         let texel_of = |(k, w): (usize, &u32)| match nearest {
             // The texel a nearest sampler reads (`floor(u * size)`, repeated), of the first two coordinates.
