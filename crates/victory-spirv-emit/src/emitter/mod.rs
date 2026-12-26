@@ -224,6 +224,7 @@ pub(crate) mod wave_branches;
 pub(crate) use lane_exact::exact_wanted as lane_exact_wanted;
 pub(crate) use exact_regions::exact_structure;
 pub(crate) use lane_exact::retrying as lane_exact_retrying;
+pub(crate) use lds_no_skip::{falling_back as lds_falling_back, refuse as lds_refuse};
 mod lane_xchg;
 pub(crate) mod lane_batch;
 pub(crate) mod lane_ff1_reuse;

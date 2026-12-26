@@ -407,3 +407,103 @@ fn no_barrier_is_under_a_lane_dependent_branch() {
     }
     assert!(barriers > 0, "there is something to check");
 }
+
+/// `v_readfirstlane_b32 s2, v8` and `v_add_nc_u32 v8, 5, v0`: the wave's word is 5, lane 32's own is 37.
+const V_READFIRSTLANE_S2_V8: u32 = 0x7E04_0508;
+const V_ADD_V8_5_V0: u32 = 0x4A10_0085;
+/// `v_add_nc_u32 v3, s2, v3`.
+const V_ADD_V3_S2_V3: u32 = 0x4A06_0602;
+
+/// [`shared_join`] with the lane read in block 7 and the LDS read in block 8: the uniform block between the
+/// two phases, which groups 1 and 3 may skip, has no LDS access and so no barrier of the LDS plan.
+fn lane_read_between_phases() -> NativeProgram {
+    let mut w = vec![V_MOV_V1_0, V_MOV_V2_1, V_ADD_V8_5_V0, group_is(3), S_CBRANCH_SCC1 | 9]; // 0
+    w.extend([group_is(1), S_CBRANCH_SCC1 | 9]); // 1
+    w.extend([V_CMP_GT_VCC_V0 | (128 + 32), S_CBRANCH_VCCZ | 2]); // 2
+    w.extend([V_MOV_V5_0, S_BRANCH | 7]); // 3
+    w.extend(DS_WRITE_V1_V2); // 4
+    w.push(S_BRANCH | 4);
+    w.extend([V_MOV_V5_0, S_BRANCH | 2]); // 5
+    w.extend([V_MOV_V5_0, S_BRANCH | 1]); // 6
+    w.push(V_READFIRSTLANE_S2_V8); // 7
+    w.extend(DS_READ_V3_V1); // 8
+    w.extend([V_ADD_V3_S2_V3, S_ENDPGM]);
+    program(&w, [64, 1, 1])
+}
+
+/// The blocks held on the way to the module, and the LDS plan's share of them.
+fn held(p: &NativeProgram) -> (ir::Program, Structured, Vec<bool>, Vec<bool>) {
+    let (ir, st) = planned(p);
+    let io = victory_shader::io::raise(&ir, p).expect("io");
+    let res = victory_shader::resource::track(&ir, &p.layout, p.stage, Some(&st)).expect("resources");
+    let (held, emits) = {
+        let mut e = super::Emitter::new(p, &ir, &st, &io, &res);
+        e.plan_mask_words();
+        (super::lds_no_skip::held_blocks(&e), e.lds_plan.emits.clone())
+    };
+    (ir, st, held, emits)
+}
+
+#[test]
+fn a_block_with_a_lane_exchange_is_not_copied() {
+    use super::structure::{EARLY_JOIN, EARLY_JOIN_SPLIT, SINK_FIRST};
+    let (ir, st, held, emits) = held(&lane_read_between_phases());
+    assert_eq!(ir.blocks.len(), 9);
+    assert!(!emits.get(7).copied().unwrap_or(false), "no barrier of the LDS plan: {emits:?}");
+    assert!(held[7], "{held:?}");
+    let copies = |level: u8, held: &[bool]| {
+        let cfg = super::structure::Structured::of_with(&ir.blocks, &st.exits, level, held);
+        cfg.norm.nodes.iter().filter(|n| n.kind == NormKind::Block(7)).count()
+    };
+    assert!(copies(0, &emits) > 1, "the copying this is about");
+    for level in [0, 1, 2, SINK_FIRST, EARLY_JOIN, EARLY_JOIN_SPLIT] {
+        assert_eq!(copies(level, &held), 1, "level {level}");
+    }
+}
+
+/// Run: both halves take the first lane's word and read what the upper half wrote.
+#[test]
+fn a_lane_exchange_between_two_phases_is_met_by_every_lane() {
+    let p = lane_read_between_phases();
+    for group_x in 0..4 {
+        let (v3, notes) = sums_in(&p, true, 32, group_x);
+        assert!(notes.is_empty(), "group {group_x}: {notes:?}");
+        if group_x == 0 {
+            assert_eq!(v3, vec![6; 64]);
+        }
+    }
+    assert_eq!(count(&module(&p, true), Op::Switch), 0, "still structured");
+}
+
+/// `skipped(phases)`, then a branch whose two arms each go to either of two last blocks, both with a lane
+/// read (`lane_reads`) or without. Every branch is uniform, but the graph nests only with the ends copied.
+fn crossed_ends(lane_reads: bool) -> NativeProgram {
+    let end = if lane_reads { V_READFIRSTLANE_S2_V0 } else { V_MOV_V5_0 };
+    let body = phases();
+    let mut w = vec![V_CMP_GT_VCC_V0 | (128 + 64), S_AND_SAVEEXEC_S0_VCC, S_CBRANCH_EXECZ | body.len() as u32];
+    w.extend(body);
+    w.push(0xBEFE_0400); // s_mov_b64 exec, s[0:1]
+    w.extend([group_is(3), S_CBRANCH_SCC1 | 3]); // d -> a | b
+    w.extend([group_is(1), S_CBRANCH_SCC1 | 5, S_BRANCH | 2]); // b -> p | t
+    w.extend([group_is(2), S_CBRANCH_SCC1 | 2]); // a -> p | t
+    w.extend([end, S_ENDPGM]); // t
+    w.extend([end, S_ENDPGM]); // p
+    program(&w, [64, 1, 1])
+}
+
+/// Where a block cannot be held, the whole program is the old plan's: not the state machine, and not the
+/// new plan with the exchange copied.
+#[test]
+fn a_program_whose_exchange_cannot_be_held_keeps_the_old_plan() {
+    victory_shader::emit::set_host_max_wave(32);
+    let p = crossed_ends(true);
+    let on = module(&p, true);
+    assert_eq!(count(&on, Op::Switch), 0, "no state machine");
+    assert!(on == module(&p, false), "the module of the switch off");
+    // Control: with nothing to hold in the two ends the same graph takes the new plan.
+    let free = crossed_ends(false);
+    assert!(module(&free, true) != module(&free, false));
+    // The switch is back for the next program of this thread.
+    let next = skipped(64, &phases(), [64, 1, 1]);
+    assert!(module(&next, true) != module(&next, false));
+}

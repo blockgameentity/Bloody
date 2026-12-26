@@ -15,10 +15,12 @@
 //!
 //! A barrier some invocations miss hangs the card (Xid 109), so the switch is stricter than the default in
 //! two ways, for every compute program: control dependence is closed over nested branches wherever a barrier
-//! is placed or kept in structured flow (`barrier_flow`), and a block that may get a barrier is never copied
-//! by `cfg_norm` ([`held_blocks`]). Blocks on a cycle or behind a guarded exit are left out by
-//! `lds_barrier.rs`.
+//! is placed or kept in structured flow (`barrier_flow`), and a block that may get a barrier, of the LDS plan
+//! or of an exchange between the halves, is never copied by `cfg_norm` ([`held_blocks`]). A program that
+//! does not nest with those blocks emitted once is translated as with the switch off ([`falling_back`]).
+//! Blocks on a cycle or behind a guarded exit are left out by `lds_barrier.rs`.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use victory_shader::ir::Program;
@@ -26,13 +28,14 @@ use victory_shader::native::{HwStage, NativeProgram, StageIo};
 use victory_shader::structure::{self, Structured};
 
 use super::barrier_flow::workgroup_uniform_closed;
+use super::lane_rendezvous::is_collective_kind;
 use super::lane_xchg::LaneXchg;
 use super::lds_barrier::{LdsAccess, blocks_in_cycles, lds_access};
 use super::wave_branches::{entered, wave_tests};
 use super::{Emitter, wave};
 
 pub(super) fn enabled() -> bool {
-    std::env::var_os("VICTORY_LDS_NO_SKIP").is_some_and(|v| v == "1")
+    std::env::var_os("VICTORY_LDS_NO_SKIP").is_some_and(|v| v == "1") && PLAN.get() != Plan::Old
 }
 
 /// Whether the workgroup is exactly one console wave64, run as two 32-lane host subgroups.
@@ -62,20 +65,91 @@ pub(super) fn uniform_blocks(program: &NativeProgram, p: &Program, st: &Structur
     workgroup_uniform_closed(program, p, st, &wave_sites(program, p, st))
 }
 
-/// Blocks the structured form must emit once: those that may get a barrier of the LDS plan, or the exchange
-/// of a wave's test. `cfg_norm` copies a block shared by several arms, one copy an arm, and lanes that came
-/// by different arms would wait at different barriers. Empty without the switch.
+/// Blocks the structured form must emit once: those that may get a barrier of the LDS plan, and those where
+/// the emitter exchanges the halves' words with barriers of its own ([`exchanges`]). `cfg_norm` copies a
+/// block shared by several arms, one copy an arm, and lanes that came by different arms would wait at
+/// different barriers, or read a word nobody published. Empty without the switch.
 pub(super) fn held_blocks(e: &Emitter<'_>) -> Vec<bool> {
     if !enabled() {
         return Vec::new();
     }
-    let at = |v: &[bool], b: usize| v.get(b).copied().unwrap_or(false);
-    (0..e.ir.blocks.len())
-        .map(|b| {
-            let test = e.lane_xchg.exact && e.st.wave_skips.contains_key(&b) && at(&e.lane_xchg.uniform, b);
-            at(&e.lds_plan.emits, b) || test
-        })
-        .collect()
+    let held: Vec<bool> = (0..e.ir.blocks.len())
+        .map(|b| e.lds_plan.emits.get(b).copied().unwrap_or(false) || exchanges(e, b))
+        .collect();
+    // The entry block has no edge into it: nothing copies it.
+    if held.iter().skip(1).any(|&h| h) && PLAN.get() == Plan::Armed {
+        PLAN.set(Plan::Held);
+    }
+    held
+}
+
+/// Whether the emitter may exchange words between the halves in block `b`: at a uniform point, for a
+/// cross-lane instruction, a mask read as a number, a whole-wave reduction or a wave's test. A block named
+/// here that makes none in the end is only not copied.
+fn exchanges(e: &Emitter<'_>, b: usize) -> bool {
+    let xchg = &e.lane_xchg;
+    if !(xchg.exact || xchg.barrier) || !xchg.uniform.get(b).copied().unwrap_or(false) {
+        return false;
+    }
+    e.st.wave_skips.contains_key(&b)
+        || e.wave_reduce.starts.keys().any(|site| site.0 == b)
+        || e.ir.blocks[b]
+            .insts
+            .iter()
+            .enumerate()
+            .any(|(at, inst)| is_collective_kind(inst) || e.mask_words.may_ballot((b, at), inst))
+}
+
+/// Where the translation on this thread stands with its held blocks.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Plan {
+    /// Nobody would run the translation again ([`falling_back`] is not around it).
+    Idle,
+    /// Nothing held yet.
+    Armed,
+    /// Some block must be emitted once.
+    Held,
+    /// No nesting emits them once.
+    Refused,
+    /// The second run: as with the switch off.
+    Old,
+}
+
+thread_local! {
+    static PLAN: Cell<Plan> = const { Cell::new(Plan::Idle) };
+}
+
+/// Called when no nesting was legal, before the per-lane state machine. True where blocks were held: the
+/// machine makes no exchange outside the entry block, so the plan built on those exchanges ends here and
+/// [`falling_back`] runs the whole translation without the switch.
+pub(crate) fn refuse() -> bool {
+    let held = PLAN.get() == Plan::Held;
+    if held {
+        PLAN.set(Plan::Refused);
+    }
+    held
+}
+
+/// Runs a translation, and again as with the switch off if its blocks could not be held.
+pub(crate) fn falling_back<T>(f: impl Fn() -> Result<T, crate::Error>) -> Result<T, crate::Error> {
+    if !enabled() {
+        return f();
+    }
+    // A worker survives a translator panic.
+    struct Restore(Plan);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PLAN.set(self.0);
+        }
+    }
+    let _restore = Restore(PLAN.replace(Plan::Armed));
+    let first = f();
+    if PLAN.get() != Plan::Refused {
+        return first;
+    }
+    tracing::info!("VICTORY_LDS_NO_SKIP: a block with a barrier cannot be emitted once: the old plan");
+    PLAN.set(Plan::Old);
+    f()
 }
 
 /// `st` with each per-lane skip over several LDS phases made the wave's test, where every invocation

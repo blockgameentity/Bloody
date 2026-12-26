@@ -107,7 +107,9 @@ pub fn translate_full(
     // The signature rows' types and interpolation, when the part is the program's own (a merged
     // stage keeps its description elsewhere).
     let psv = psv.filter(|p| p.is_stage(program.stage));
-    let mut t = crate::emitter::lane_exact_retrying(|| translate_once(program, force_machine, psv.clone(), &pack2))?;
+    let mut t = crate::emitter::lane_exact_retrying(|| {
+        crate::emitter::lds_falling_back(|| translate_once(program, force_machine, psv.clone(), &pack2))
+    })?;
     // `VICTORY_SPIRV_OPT` (off): `spirv-opt -O` over the giant compute modules (`crate::opt`).
     crate::opt::apply(program.stage, &mut t.spirv);
     Ok(t)
@@ -265,6 +267,9 @@ pub fn emit_with(
                 Err(Err(e)) => return Err(e),
                 Err(Ok(why)) => last = why,
             }
+        }
+        if crate::emitter::lds_refuse() {
+            return Err(Error::Invalid(last));
         }
         last
     };
@@ -517,7 +522,7 @@ pub fn mesh_census(program: &NativeProgram) -> Result<MeshCensus, Error> {
 pub(crate) fn translate_with_registers(
     program: &NativeProgram,
 ) -> Result<(Vec<u8>, Vec<(victory_shader::ir::Reg, u32)>), Error> {
-    crate::emitter::lane_exact_retrying(|| registers_once(program))
+    crate::emitter::lane_exact_retrying(|| crate::emitter::lds_falling_back(|| registers_once(program)))
 }
 
 #[cfg(test)]
@@ -543,6 +548,7 @@ fn registers_once(
         }
     }
     if let Some(gap) = &emitter.gap {
+        crate::emitter::lds_refuse();
         return Err(gap_error(gap));
     }
     let registers = emitter.vars.iter().map(|(reg, id)| (*reg, id.0)).collect();

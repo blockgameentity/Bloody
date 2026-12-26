@@ -204,6 +204,13 @@ impl MaskWords {
         plan
     }
 
+    /// Whether the instruction at `site` may ballot a mask: it reads one as a number or writes one that is kept.
+    pub(super) fn may_ballot(&self, site: Site, inst: &Inst) -> bool {
+        self.uses.contains_key(&site)
+            || self.scc.contains(&site)
+            || inst.writes.iter().any(|(_, v)| self.needed.contains(v))
+    }
+
     /// The registers `needed` names.
     fn codes(&self, ir: &Program) -> Vec<u8> {
         let mut codes: Vec<u8> = ir
