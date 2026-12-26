@@ -105,6 +105,9 @@ pub(super) struct Exchanged<'a> {
     pub(super) waves: &'a [bool],
     /// `v_readfirstlane_b32`s in the block are exchanged (`lds_no_skip::exact_points`).
     pub(super) reads: &'a [bool],
+    /// Each half loads a scalar word itself: one a store of the program can fall between is not uniform
+    /// (`scalar_alias`). Always so with `VICTORY_LDS_NO_SKIP`.
+    pub(super) reloads: bool,
 }
 
 /// [`workgroup_uniform_blocks`] with control dependence closed over nested branches: a block behind a
@@ -277,7 +280,7 @@ fn divergent_control(
         Default::default()
     };
     // Each half loads a scalar word itself: a store of the program may fall between the two.
-    let reloads = (closed.is_some() && super::lds_no_skip::strict()).then(|| super::scalar_alias::Reloads::of(p, succ));
+    let reloads = closed.is_some_and(|k| k.reloads || super::lds_no_skip::strict()).then(|| super::scalar_alias::Reloads::of(p, succ));
     let mut divergent = vec![false; n];
     let mut ctrl = vec![false; n];
     loop {

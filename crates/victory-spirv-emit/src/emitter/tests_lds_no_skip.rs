@@ -216,7 +216,7 @@ fn group_is(n: u32) -> u32 {
 
 /// The review's graph: 0 uniform -> 1|5; 1 uniform -> 2|6; 2 divergent -> 3|4; 3, 4, 5 -> 7; 6 -> 8;
 /// 7 -> 8. Block 4 (lanes 32..63) writes LDS, block 7 reads it. In group 0 every lane passes 2.
-fn shared_join() -> NativeProgram {
+pub(super) fn shared_join() -> NativeProgram {
     let mut w = vec![V_MOV_V1_0, V_MOV_V2_1, group_is(3), S_CBRANCH_SCC1 | 9]; // 0
     w.extend([group_is(1), S_CBRANCH_SCC1 | 9]); // 1
     w.extend([V_CMP_GT_VCC_V0 | (128 + 32), S_CBRANCH_VCCZ | 2]); // 2

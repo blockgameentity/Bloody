@@ -29,7 +29,7 @@ fn s_inc(d: u32) -> u32 {
 fn s_cmp_lt(s: u32, n: u32) -> u32 {
     0xBF0A_0000 | (128 + n) << 8 | s
 }
-fn s_cmp_eq(s: u32, n: u32) -> u32 {
+pub(super) fn s_cmp_eq(s: u32, n: u32) -> u32 {
     0xBF06_0000 | (128 + n) << 8 | s
 }
 /// A branch `op` back over `words` words before it.
@@ -38,7 +38,7 @@ fn back(op: u32, words: usize) -> u32 {
 }
 
 /// `do { body; s<n> += 1 } while (s<n> < trips)`: one count for the whole workgroup.
-fn uniform_loop(n: u32, trips: u32, body: &[u32]) -> Vec<u32> {
+pub(super) fn uniform_loop(n: u32, trips: u32, body: &[u32]) -> Vec<u32> {
     let mut w = vec![s_mov(n, 0)];
     w.extend(body);
     w.extend([s_inc(n), s_cmp_lt(n, trips), back(S_CBRANCH_SCC1, body.len() + 2)]);
@@ -47,7 +47,7 @@ fn uniform_loop(n: u32, trips: u32, body: &[u32]) -> Vec<u32> {
 
 /// Eight times a loop of one trip in lanes 0..32 and seven in lanes 32..64: 0 and 48 back edges, none of
 /// the loops near [`LIMIT`].
-fn spender() -> Vec<u32> {
+pub(super) fn spender() -> Vec<u32> {
     uniform_loop(
         5,
         8,
@@ -105,15 +105,15 @@ fn endless_loop() -> NativeProgram {
     after_the_spender(&[s_cmp_eq(4, 3), S_CBRANCH_SCC1 | 2, S_BARRIER, back(S_BRANCH, 1)])
 }
 
-fn table() -> Vec<RootParam> {
+pub(super) fn table() -> Vec<RootParam> {
     vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 2, slot: 0 }]
 }
 
-const LOAD_VIEW_AND_WORD: [u32; 4] = [
+pub(super) const LOAD_VIEW_AND_WORD: [u32; 4] = [
     0xF408_0201, 0xFA00_0020, // s_load_dwordx4 s[8:11], s[2:3], 0x20
     0xF420_0304, 0xFA00_0000, // s_buffer_load_dword s12, s[8:11], 0
 ];
-const STORE_V4: [u32; 2] = [0xE070_0000, 0x8002_0400]; // buffer_store_dword v4, off, s[8:11], 0
+pub(super) const STORE_V4: [u32; 2] = [0xE070_0000, 0x8002_0400]; // buffer_store_dword v4, off, s[8:11], 0
 
 /// `s12 = view[0]; [between]; if (s12 != 0) { LDS phases }; [store]`.
 fn behind_a_loaded_word(between: &[u32], store: bool) -> NativeProgram {
@@ -164,7 +164,7 @@ fn hangs(p: &NativeProgram, on: bool, threads: u32, group_x: u32) -> (Vec<String
     (missed(&run.notes).into_iter().cloned().collect(), spirv)
 }
 
-fn limited() {
+pub(super) fn limited() {
     // SAFETY: nextest runs each test in its own process; the limit is read once, by the first translation.
     unsafe { std::env::set_var("VICTORY_LOOP_LIMIT", LIMIT.to_string()) };
 }

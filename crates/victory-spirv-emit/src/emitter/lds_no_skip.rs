@@ -105,16 +105,16 @@ pub(super) fn uniform_blocks(program: &NativeProgram, p: &Program, st: &Structur
     }
     let reads = exact_points(program, p, st);
     let waves = tests_at(st, &reads);
-    workgroup_uniform_closed(program, p, st, Exchanged { waves: &waves, reads: &reads })
+    workgroup_uniform_closed(program, p, st, Exchanged { waves: &waves, reads: &reads, reloads: true })
 }
 
 /// Blocks the structured form must emit once: those that may get a barrier of the LDS plan, and those where
 /// the emitter exchanges the halves' words with barriers of its own ([`exchanges`]). `cfg_norm` copies a
 /// block shared by several arms, one copy an arm, and lanes that came by different arms would wait at
-/// different barriers, or read a word nobody published. Empty without the switch.
+/// different barriers, or read a word nobody published. Without the switch: only what `barrier_no_skip` holds.
 pub(super) fn held_blocks(e: &Emitter<'_>) -> Vec<bool> {
     if !enabled() {
-        return Vec::new();
+        return super::barrier_no_skip::held_blocks(e);
     }
     let held: Vec<bool> = (0..e.ir.blocks.len())
         .map(|b| e.lds_plan.emits.get(b).copied().unwrap_or(false) || exchanges(e, b))

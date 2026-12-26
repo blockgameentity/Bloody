@@ -13,7 +13,11 @@
 //! follows it (the console would pair that one with a barrier of the body). What cannot be proved keeps
 //! the state machine. The answer of `barrier_flow::classify` on the new structure decides: a barrier is
 //! only ever left in structured flow where that analysis says the workgroup arrives together, and
-//! `driver.rs` asks it again.
+//! `driver.rs` asks it again. That answer is the default's, which leaves three ways to a barrier only some
+//! lanes reach, so [`all_arrive`] asks more of a program this switch lifts: control dependence closed over
+//! nested branches, no branch on a scalar word the program may store between two subgroups' loads, and no
+//! loop before a barrier (a spent loop budget ends one subgroup's loop early). A program the switch does not
+//! lift is translated as without it.
 //!
 //! `VICTORY_BARRIER_NO_SKIP=1` (keyed; off by default until measured).
 
@@ -24,9 +28,11 @@ use victory_shader::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use victory_shader::native::{HwStage, NativeProgram};
 use victory_shader::structure::{self, Structured};
 
-use super::barrier_flow::{BarrierFlow, classify};
+use super::barrier_flow::{BarrierFlow, Exchanged, classify, workgroup_uniform_closed};
+use super::lane_xchg::LaneXchg;
 use super::lane_rendezvous::is_collective_kind;
-use super::lds_barrier::blocks_in_cycles;
+use super::lds_barrier::{SplitWaveLdsPlan, blocks_in_cycles};
+use super::{Emitter, wave};
 use super::wave_branches::{entered, wave_tests};
 
 /// `VICTORY_BARRIER_NO_SKIP=1`; nothing to gain with every barrier on the machine.
@@ -68,8 +74,46 @@ pub(super) fn retry(
     let trial = settle(structure::structure_plan(p, enter, wave).ok()?);
     // A descriptor waterfall may need the lane branches for its proof: never lose a translation.
     (classify(program, p, &trial) == BarrierFlow::Uniform
+        && all_arrive(program, p, &trial, &succ, &cyclic)
         && victory_shader::resource::track(p, &program.layout, program.stage, Some(&trial)).is_ok())
     .then_some(trial)
+}
+
+/// The blocks of a lifted program that may get a barrier of the LDS plan: `cfg_norm` must not copy them, one
+/// copy an arm (`s_barrier` blocks it never copies). No nesting without a copy: the state machine. Empty for
+/// every other program.
+pub(super) fn held_blocks(e: &Emitter<'_>) -> Vec<bool> {
+    let (program, p, st) = (e.program, e.ir, e.st);
+    if !enabled() || program.stage != HwStage::Cs || super::lane_exact::exact_wanted(program, p) {
+        return Vec::new();
+    }
+    let succ: Vec<Vec<usize>> = p.blocks.iter().map(|b| b.exit.successors()).collect();
+    let cyclic = blocks_in_cycles(succ.len(), &succ);
+    let enter = entered(p, st);
+    if (0..succ.len()).any(|b| enter[b] && quiet_region(p, &succ, &cyclic, b)) {
+        e.lds_plan.emits.clone()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Whether every invocation of the workgroup meets every barrier the structured module of `st` holds: the
+/// program's own and those of the LDS plan.
+fn all_arrive(program: &NativeProgram, p: &Program, st: &Structured, succ: &[Vec<usize>], cyclic: &[bool]) -> bool {
+    let host = wave::host_lanes();
+    // An exchange between subgroups waits at barriers of its own (opt-in modes; the exact plan is not lifted).
+    if LaneXchg::analyze(program, p, st, host).size.is_some() {
+        return false;
+    }
+    let emits = SplitWaveLdsPlan::analyze(program, p, st, host).emits;
+    let met = workgroup_uniform_closed(program, p, st, Exchanged { reloads: true, ..Default::default() });
+    let mut behind_loop = cyclic.to_vec();
+    for b in (0..succ.len()).filter(|&b| cyclic[b]) {
+        behind_loop.iter_mut().zip(reach(succ, b, None)).for_each(|(to, from)| *to |= from);
+    }
+    (0..succ.len())
+        .filter(|&b| emits.get(b) == Some(&true) || p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
+        .all(|b| met[b] && !behind_loop[b])
 }
 
 /// Whether block `b` ends in a mask skip over a body that holds an `s_barrier` and that a console wave

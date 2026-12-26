@@ -136,3 +136,103 @@ fn the_switch_off_is_the_old_module() {
     let uniform = program(&[0xBF06_8002, 0xBF85_0001, V_MOV_V1_0, S_BARRIER, S_ENDPGM]);
     assert!(module(&uniform, Some("1")) == module(&uniform, None));
 }
+
+const S_CBRANCH_SCC0: u32 = 0xBF84_0000;
+const S_CBRANCH_SCC1: u32 = 0xBF85_0000;
+
+/// The module with the switch, and the simulator's notes of barriers some of the 128 invocations miss.
+fn lifted(p: &NativeProgram) -> (Vec<u8>, Vec<String>) {
+    victory_shader::emit::set_host_max_wave(32);
+    let on = module(p, Some("1"));
+    let inv: Vec<_> = (0..THREADS[0]).map(|i| group::builtins(i, THREADS, [0; 3], 32)).collect();
+    let run = group::run_group(&on, &inv, 32, 32, &mut mem::NoMemory);
+    (on, run.notes.into_iter().filter(|n| n.starts_with("barrier")).collect())
+}
+
+/// Every invocation meets every barrier, because the program stays on the machine.
+fn left_on_the_machine(p: &NativeProgram, why: &str) {
+    let (on, missed) = lifted(p);
+    assert!(missed.is_empty(), "{why}: {missed:?}");
+    assert_eq!(count(&on, Op::Switch), 1, "{why}");
+    refused(p, why);
+}
+
+/// `before; if (v0 == 0) { s_barrier; body }`, group id x in s4.
+fn behind(before: &[u32], body: &[u32]) -> NativeProgram {
+    let mut w = before.to_vec();
+    w.extend([V_CMP_EQ_VCC_0_V0, S_AND_SAVEEXEC_S0_VCC, S_CBRANCH_EXECZ | (body.len() + 1) as u32, S_BARRIER]);
+    w.extend(body);
+    w.push(S_ENDPGM);
+    super::tests_lds_no_skip::program(&w, THREADS)
+}
+
+/// `if (lane) { if (group == 0) { s_barrier } }`: the inner branch is uniform, its arm is one lane's.
+#[test]
+fn a_barrier_behind_a_uniform_branch_in_a_lanes_arm_is_refused() {
+    let inner = [super::tests_lds_holes::s_cmp_eq(4, 0), S_CBRANCH_SCC0 | 1, S_BARRIER, V_MOV_V1_0];
+    let mut body = vec![V_CMP_EQ_VCC_0_V0, S_CBRANCH_VCCZ | inner.len() as u32];
+    body.extend(inner);
+    body.push(V_MOV_V1_0);
+    left_on_the_machine(&behind(&[], &body), "control dependence is not closed");
+    // Control: without the lane's branch around it, the barrier is met by all.
+    let (on, missed) = lifted(&behind(&[], &inner));
+    assert!(missed.is_empty(), "{missed:?}");
+    assert_eq!(count(&on, Op::Switch), 0);
+}
+
+/// Half the lanes spend the budget of all loops, so a uniform loop before the barrier ends early in them.
+#[test]
+fn a_barrier_after_a_spent_loop_budget_is_refused() {
+    use super::tests_lds_holes::{limited, s_cmp_eq, spender, uniform_loop};
+    limited();
+    let mut before = spender();
+    before.extend(uniform_loop(6, 3, &[]));
+    let body = [s_cmp_eq(6, 3), S_CBRANCH_SCC0 | 1, S_BARRIER, V_MOV_V1_0];
+    left_on_the_machine(&behind(&before, &body), "a loop before the barrier");
+}
+
+/// Each subgroup loads the word itself, and a faster one may have stored it by then.
+#[test]
+fn a_barrier_behind_a_word_the_program_stores_is_refused() {
+    use super::tests_lds_holes::{LOAD_VIEW_AND_WORD, STORE_V4, s_cmp_eq, table};
+    victory_shader::emit::set_host_max_wave(32);
+    let with = |first: &[u32], last: &[u32]| {
+        let mut w = LOAD_VIEW_AND_WORD.to_vec();
+        w.extend([V_CMP_EQ_VCC_0_V0, S_AND_SAVEEXEC_S0_VCC]);
+        let mut body = first.to_vec();
+        body.extend([S_BARRIER, s_cmp_eq(12, 0), S_CBRANCH_SCC1 | 1, S_BARRIER, V_MOV_V1_0]);
+        body.extend(last);
+        w.push(S_CBRANCH_EXECZ | body.len() as u32);
+        w.extend(body);
+        w.push(S_ENDPGM);
+        NativeProgram { layout: table(), ..super::tests_lds_no_skip::program(&w, THREADS) }
+    };
+    refused(&with(&STORE_V4, &[]), "a store between two subgroups' loads");
+    // Control, and the matmul kernels' order: the store comes behind a barrier, so behind every load.
+    assert_eq!(count(&module(&with(&[], &STORE_V4), Some("1")), Op::Switch), 0);
+}
+
+/// The LDS plan's own barrier in a block that nests only with a copy for each arm.
+#[test]
+fn a_block_with_an_lds_barrier_is_not_copied() {
+    let join = super::tests_lds_no_skip::shared_join();
+    let words: Vec<u32> = join.code.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let p = behind(&[], &words[..words.len() - 1]);
+    let (on, missed) = lifted(&p);
+    assert!(missed.is_empty(), "{missed:?}");
+    if count(&on, Op::Switch) == 0 {
+        assert_eq!(count(&on, Op::ControlBarrier), 2, "the program's and the join's, once each");
+    }
+}
+
+/// What the default already runs structured is not the switch's: same module, right or wrong.
+#[test]
+fn a_program_the_machine_does_not_hold_is_not_touched() {
+    victory_shader::emit::set_host_max_wave(32);
+    for (name, p) in super::tests_barrier_flow::programs() {
+        let off = module(&p, None);
+        if count(&off, Op::Switch) == 0 {
+            assert!(module(&p, Some("1")) == off, "{name}");
+        }
+    }
+}
