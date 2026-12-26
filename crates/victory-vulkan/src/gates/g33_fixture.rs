@@ -47,7 +47,7 @@ pub struct Rig<'a> {
     /// One mesh record, and a count of 1 behind it.
     pub args: vk::Buffer,
     pub marks: vk::QueryPool,
-    layout: vk::PipelineLayout,
+    pub layout: vk::PipelineLayout,
     empty_layout: vk::PipelineLayout,
     chain: u64,
     images: [vk::Image; 2],
@@ -255,7 +255,7 @@ fn range() -> vk::ImageSubresourceRange {
 }
 
 /// Depth only, always passing and writing, viewport and scissor dynamic.
-fn pipeline(g: &Gate, layout: vk::PipelineLayout, words: &[u32], stage: vk::ShaderStageFlags) -> vk::Pipeline {
+pub fn pipeline(g: &Gate, layout: vk::PipelineLayout, words: &[u32], stage: vk::ShaderStageFlags) -> vk::Pipeline {
     let d = &g.device;
     // SAFETY: words of the validator's making; destroyed below.
     let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None) }.expect("module");
