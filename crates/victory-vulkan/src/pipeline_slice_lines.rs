@@ -144,7 +144,7 @@ pub(super) fn forget() {
 #[inline]
 pub(super) fn patched(at: usize) {
     let slice = PARAMETERS_SLICE_BYTES as usize;
-    let mut mark = |byte: usize| {
+    let mark = |byte: usize| {
         let bit = 1 << (byte % slice / LINE_BYTES);
         if byte / slice < SLICES && entry(byte / slice).load(Relaxed) & (BUSY | bit) != bit {
             entry(byte / slice).fetch_or(bit, AcqRel);
