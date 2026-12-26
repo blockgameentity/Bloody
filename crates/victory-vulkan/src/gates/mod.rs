@@ -53,6 +53,8 @@ mod g26_stencil_copy;
 mod g27_counter_prices;
 mod g28_list_boundary;
 mod g29_constant_home;
+mod g30_kernels;
+mod g30_load_spelling;
 mod g8_clamp;
 mod g9_cache_probe;
 mod g10_direct;
@@ -281,6 +283,11 @@ impl Gate {
         let mut maintenance8 = vk::PhysicalDeviceMaintenance8FeaturesKHR::default().maintenance8(true);
         if want(vk::KHR_MAINTENANCE8_NAME) {
             link(&mut tail, &mut maintenance8);
+        }
+        // G30: the machine code of its pipelines.
+        let mut binaries = vk::PhysicalDevicePipelineBinaryFeaturesKHR::default().pipeline_binaries(true);
+        if want(vk::KHR_PIPELINE_BINARY_NAME) {
+            link(&mut tail, &mut binaries);
         }
         let priorities = [1.0_f32];
         let queues = [vk::DeviceQueueCreateInfo::default()
