@@ -160,6 +160,8 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       before (~8,600 pipelines a run, shadow casters by their values). Dynamic state: no key and no translation moves, but every graphics pipeline
       needs **one warm** (`warm-state-5`); the switch itself needs none. Read `depth_bias.*` and the `depth bias: constant=...` log lines (first 32); a
       frame dump's `depth:` tag ends in `bias=constant/clamp/slope`.
+    - `VICTORY_ALIAS_CENSUS=1` (2026-12-26, **off**, a count, frees nothing, no warm, not run yet): which render-target images share console pages, which are idle,
+      and which the title's own barriers gave up (`LayoutAfter = UNDEFINED`, not begun again). Read `alias_census.*` and `<out>/alias-census.tsv` (one line an image).
     - `VICTORY_FORMAT_STAND_IN=1` (**off**, not run yet, no warm): a B5G5R5A1 / B4G4R4A4 / R9G9B9E5 texture with unordered access is made as RGBA8 /
       RGBA16F where the device cannot store to it. The title has one such full-screen target (86); without the switch its compute writes are lost.
       And the shadow of a CPU-mapped texture (glyph cache, `target/mapped.rs`): copied before the upload and, for packed linear rows,

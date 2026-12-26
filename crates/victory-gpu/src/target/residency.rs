@@ -147,6 +147,7 @@ static LAST_MAINTAIN_FRAME: AtomicU64 = AtomicU64::new(0);
 /// and P6 driver-budget LRU eviction.
 pub(crate) fn maintain(current_frame: u64) {
     super::footprint::register();
+    super::alias_census::register();
     if current_frame != 0 {
         let prev = LAST_MAINTAIN_FRAME.load(Ordering::Relaxed);
         if prev >= current_frame {

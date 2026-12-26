@@ -116,6 +116,7 @@ mod depth_twin;
 pub(crate) mod twin_stencil;
 pub(crate) mod twin_window;
 pub(crate) mod feedback;
+pub(crate) mod alias_census;
 pub(crate) mod footprint;
 pub(crate) use depth_twin::{
     BOTH_PLANES, barrier_planes, cross_format_depth_copy, depth_uav_twin_copy, has_any_depth_uav_twin, has_depth_uav_twin,

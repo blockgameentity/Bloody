@@ -1,0 +1,97 @@
+use super::*;
+
+const ALL: [u32; 6] = [u32::MAX, 0, 0, 0, 0, 0];
+const MIB: u64 = 1 << 20;
+
+fn row(key: u64, pages: std::ops::Range<u64>, last_use: u64) -> Row {
+    Row {
+        key,
+        start: key << 24,
+        pages: pages.map(|p| (7, p * PAGE)).collect(),
+        alloc: 2 * MIB,
+        texels: MIB,
+        last_use,
+        ..Row::default()
+    }
+}
+
+#[test]
+fn only_whole_barriers_from_or_to_undefined_are_signals() {
+    // The two forms w352's log shows for its 2560x1440 depth target.
+    assert_eq!(signal_of(UNDEFINED, 3, ALL), Some(Signal::On));
+    assert_eq!(signal_of(6, UNDEFINED, ALL), Some(Signal::Off));
+    assert_eq!(signal_of(4, 6, ALL), None);
+    assert_eq!(signal_of(UNDEFINED, UNDEFINED, ALL), None);
+    // One subresource, or a range of mips: the rest of the texture keeps its contents.
+    assert_eq!(signal_of(6, UNDEFINED, [0; 6]), None);
+    assert_eq!(signal_of(6, UNDEFINED, [0, 1, 0, 1, 0, 1]), None);
+}
+
+#[test]
+fn pages_of_two_images_are_counted_once_in_the_union() {
+    let rows = [row(1, 0..4, 1000), row(2, 2..6, 1000), row(3, 10..12, 1000), Row { alloc: MIB, last_use: 1000, ..Row::default() }];
+    let (s, shared) = summarize(&rows, 1000);
+    assert_eq!(shared, [2, 2, 0, 0]);
+    assert_eq!((s.shown_bytes, s.union_bytes), (10 * PAGE, 8 * PAGE));
+    assert_eq!(s.shared, Tally { n: 2, bytes: 4 * MIB });
+    assert_eq!(s.unknown, Tally { n: 1, bytes: MIB });
+    assert_eq!((s.images, s.texel_bytes), (Tally { n: 4, bytes: 7 * MIB }, 3 * MIB));
+    assert_eq!((s.same_start, s.idle), (Tally::default(), Tally::default()));
+}
+
+#[test]
+fn the_same_page_offset_of_another_backing_is_not_shared() {
+    let mut other = row(2, 0..4, 0);
+    other.pages.iter_mut().for_each(|p| p.0 = 8);
+    let (s, _) = summarize(&[row(1, 0..4, 0), other], 0);
+    assert_eq!(s.shared, Tally::default());
+    assert_eq!(s.union_bytes, 8 * PAGE);
+}
+
+#[test]
+fn an_idle_image_is_covered_only_when_used_images_show_all_its_pages() {
+    let now = 5000;
+    // 1 is idle and covered by 2 and 3; 4 is idle with one page of its own; 5 shares only with 6, idle too.
+    let rows = [
+        row(1, 0..4, 10),
+        row(2, 0..2, now),
+        row(3, 2..4, now),
+        row(4, 3..5, 10),
+        row(5, 20..22, 10),
+        row(6, 20..22, 10),
+    ];
+    let (s, _) = summarize(&rows, now);
+    assert_eq!(s.idle.n, 4);
+    assert_eq!(s.idle_covered, Tally { n: 1, bytes: 2 * MIB });
+}
+
+#[test]
+fn two_images_at_one_address_are_told() {
+    let mut b = row(2, 0..4, 0);
+    b.start = 1 << 24;
+    assert_eq!(summarize(&[row(1, 0..4, 0), b, row(3, 8..9, 0)], 0).0.same_start.n, 2);
+}
+
+#[test]
+fn dead_needs_the_titles_word_time_and_no_use_since() {
+    let mut s = Signals::default();
+    s.note(Signal::On, 100);
+    s.note(Signal::Off, 200);
+    let with = |signals, last_use| Row { signals: Some(signals), last_use, ..Row::default() };
+    assert!(with(s, 200).dead(200 + IDLE_FRAMES));
+    assert!(!with(s, 200).dead(199 + IDLE_FRAMES), "too soon");
+    assert!(!with(s, 201).dead(5000), "used by us after the title's word");
+    s.note(Signal::On, 300);
+    assert!(!with(s, 200).dead(5000), "begun again");
+    assert!(!Row::default().dead(5000), "the title never said so");
+    assert_eq!((s.ons, s.offs, s.last_on, s.last_off), (2, 1, 300, 200));
+}
+
+#[test]
+fn every_line_of_the_table_has_the_columns_of_its_head() {
+    let mut r = row(1, 0..4, 0);
+    r.shape = "8x8\t1\t1\t28\t0x5\tR8\t0x1".into();
+    let text = table(&[r], &[0], 0);
+    let lines: Vec<_> = text.lines().skip(1).map(|l| l.split('\t').count()).collect();
+    assert_eq!(lines, [22, 22]);
+}

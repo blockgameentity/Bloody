@@ -134,11 +134,37 @@ pub(super) fn enhanced_read(count: u32, groups: *const u8) -> Enhanced {
             read.memory = EnhancedMemory::One { barrier, indirect_widened };
         }
     }
+    if !groups.is_null() && crate::target::alias_census::on() {
+        // SAFETY: title passed `count` barrier groups for this call.
+        unsafe { census_textures(groups, count) };
+    }
     if !groups.is_null() && crate::target::has_any_depth_uav_twin() {
         // SAFETY: title passed `count` barrier groups for this call.
         unsafe { collect_depth_twin_uav_ends(groups, count, &mut read.syncs, &mut read.begun) };
     }
     read
+}
+
+/// Tells the alias census every texture barrier of the groups (`VICTORY_ALIAS_CENSUS=1`).
+///
+/// # Safety
+/// As [`group_barriers`]; the resources named are live.
+unsafe fn census_textures(groups: *const u8, count: u32) {
+    // SAFETY: the caller's.
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    for g in groups.iter().filter(|g| g.kind == 1 && !g.barriers.is_null()) {
+        for i in 0..g.count as usize {
+            // SAFETY: 64 bytes each: six words, the resource at 24, the subresource range at 32.
+            unsafe {
+                let base = g.barriers.add(i * 64);
+                crate::target::alias_census::note_barrier(
+                    base.add(24).cast::<This>().read_unaligned(),
+                    base.cast::<[u32; 6]>().read_unaligned(),
+                    base.add(32).cast::<[u32; 6]>().read_unaligned(),
+                );
+            }
+        }
+    }
 }
 
 pub(super) fn enhanced_apply(this: This, read: Enhanced) {

@@ -397,6 +397,15 @@ impl Image {
         self.description.format
     }
 
+    /// What the driver took for it: more than its texels (alignment, compression state, extra planes).
+    pub fn allocated_bytes(&self) -> u64 {
+        match self.memory {
+            Memory::Block(placed) => placed.size,
+            // SAFETY: a live image of this device; the answer is what `dedicated` allocated.
+            Memory::Dedicated(_) => unsafe { self.device.get_image_memory_requirements(self.image) }.size,
+        }
+    }
+
     /// Its size in texels.
     pub fn extent(&self) -> vk::Extent2D {
         vk::Extent2D {

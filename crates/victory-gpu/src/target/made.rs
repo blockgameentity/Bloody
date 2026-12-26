@@ -330,7 +330,7 @@ pub(super) fn phys_of_made(key: usize) -> Option<PhysKey> {
     shard.map.read().as_ref().and_then(|m| m.get(&key).and_then(|r| r.phys.clone()))
 }
 
-fn span_of_made(key: usize) -> Option<(u64, u64)> {
+pub(super) fn span_of_made(key: usize) -> Option<(u64, u64)> {
     let shard = &BY_KEY[key_shard_idx(key)];
     if shard.count.load(Ordering::Acquire) == 0 {
         return None;
