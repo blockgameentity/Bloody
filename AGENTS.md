@@ -421,6 +421,9 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   (read `vram_shadow.cands.{turned_away,expired}`; `unripe` over 4,096 = full). In w332 it kept the trace of the small ranges armed to the end of the run
   (`execute_indirect.flush` 1.1 -> 13.2 ms a frame); since then a range is looked at only when ripe and possible (`cands.obstructed`, `shared.armed` must end 0; w345 still ended at 1, `flush_bind` 6.2 us against 1.3: do not use `=1`).
   `VICTORY_SHADOW_CANDS_EXPIRE=home` (off; w379: no case came up): only large ranges an edge write sent home get past the full table; arms nothing (`cands.home_{kept,taken}`).
+  **`VICTORY_SHADOW_CANDS_LARGE` (2026-12-26, default on, `=0` = old; runtime, no warm, CPU-proved only, never loaded): ranges of 256 KiB and more have room of their own among the candidates.** w401: the table was full 8 s after the first world
+  frame, the skinning rings (25 + 50 MiB) were first written at 22 s and never got a shadow: skinning 15 -> 380-730 us a dispatch, 157 W, GPU 50-73 ms a frame where w400 took 15-33. Arms nothing. A range that comes while the table is full needs 8 frames, not 2.
+  Read `vram_tiles.ring_host.shadows` (must be 2; `unshadowed` a few hundred, not a million), `vram_shadow.cands.large.{taken,moved_late,turned_away}` (the last 0) and `attempts.budget` (0). `cands_large.rs`.
   `VICTORY_TRACE_TABLES=1` (2026-12-26, **off**, runtime, no warm, never loaded, CPU-proved only): the armed trace keeps, a thread, which slots of a table name a watched range, and looks only at those
   while the bytes stay the same. For loads with `VICTORY_SHADOW_CANDS_EXPIRE=1`, which stay armed (w345, w372: about 6.5 ms a frame), and the first seconds of any load. Bench, five threads: -58 % a flush with no new table of four, -13 % with two, +16 % with
   all new. Read `vram_shadow.trace.tables_{hit,miss}`: under half hits = not worth it. `CANDS_EXPIRE=home` arms nothing and does not need it.

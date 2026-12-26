@@ -70,7 +70,7 @@ fn a_range_that_is_refused_again_and_again_does_not_keep_the_trace_armed() {
     // What is seen once goes after 8 s, with its switch.
     let share = armed_share(15, 10, |_| note(&ranges));
     println!("refused ranges, table full at the start: armed {:.0} % of the frames", share * 100.0);
-    CANDS.lock().seen.clear();
+    *CANDS.lock() = Default::default();
     let share = armed_share(12, 5, |_| note(&ranges));
     println!("refused ranges, table with room: armed {:.0} % of the frames", share * 100.0);
     assert!(share < 0.05 || !super::cands::on());

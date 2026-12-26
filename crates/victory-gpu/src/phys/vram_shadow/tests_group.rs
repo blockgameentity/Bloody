@@ -68,7 +68,7 @@ fn script(group: bool, arm: u64, seed: u64) -> Vec<Books> {
         written::ring::test_reset();
         wide::test_reset();
         scratch::test_reset();
-        CANDS.lock().seen.clear();
+        *CANDS.lock() = Default::default();
         written::TEST_ASKED.lock().clear();
         vram_tiles::test_protect(&[]);
         {
@@ -116,7 +116,7 @@ fn script(group: bool, arm: u64, seed: u64) -> Vec<Books> {
                 }
                 11 if rng.below(4) == 0 => {
                     // The worker took the candidates, and this thread's `SEEN` was full.
-                    CANDS.lock().seen.clear();
+                    *CANDS.lock() = Default::default();
                     notes::test_clear_seen();
                 }
                 9 if rng.below(12) == 0 => {

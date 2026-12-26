@@ -8,6 +8,8 @@ pub(super) struct Cands {
     pub(super) seen: HashMap<(u64, u64), Cand>,
     /// Large ranges an edge write sent home (`cands::went_home`): taken even by a full table.
     pub(super) home: std::collections::HashSet<(u64, u64)>,
+    /// How many of `seen` are large (`cands_large.rs`).
+    pub(super) large: usize,
 }
 
 pub(super) struct Cand {
@@ -20,12 +22,14 @@ pub(super) struct Cand {
     pub(super) wide: bool,
     /// Its tables were asked for (`cands::watch_due`).
     pub(super) asked: bool,
+    /// Large, and sighted while the table had no room for it: it needs more hits (`cands_large.rs`).
+    pub(super) late: bool,
 }
 
 impl Cand {
     pub(super) fn new(wide: bool) -> Cand {
         let now = std::time::Instant::now();
-        Cand { hits: 0, first: now, last: now, frame: u64::MAX - 1, said: false, wide, asked: false }
+        Cand { hits: 0, first: now, last: now, frame: u64::MAX - 1, said: false, wide, asked: false, late: false }
     }
 
     /// A sighting in `frame` (`u64::MAX` = by thread: every first sighting of a thread counts). Another thread's
@@ -265,7 +269,7 @@ pub(super) fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCf
                         true
                     }
                 };
-                if !fresh {
+                if !fresh || cands_large::skips(start, len) {
                     continue;
                 }
                 pure = false;
@@ -275,9 +279,8 @@ pub(super) fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCf
                     continue;
                 }
                 let mut first = false;
-                let e = c.seen.entry((start, len)).or_insert_with(|| {
+                let e = c.enter((start, len), || {
                     first = true;
-                    C_CANDIDATES.fetch_add(1, Relaxed);
                     Cand::new(wide)
                 });
                 e.hit(frame);
@@ -332,11 +335,7 @@ pub(super) fn propose(start: u64, len: u64, frame: u64) {
     if !c.takes((start, len)) {
         return;
     }
-    let fresh = || {
-        C_CANDIDATES.fetch_add(1, Relaxed);
-        Cand::new(false)
-    };
-    c.seen.entry((start, len)).or_insert_with(fresh).hit(frame);
+    c.enter((start, len), || Cand::new(false)).hit(frame);
 }
 
 /// The candidates ripe for a shadow now, and whether as a wide one, removed from the list. One that has waited long without the hits is
@@ -347,14 +346,16 @@ pub(super) fn ripe() -> Vec<(u64, u64, bool)> {
     // The skinning ring does not wait out the delay: every frame before its shadow is a frame of PCIe writes.
     let ring = crate::phys::vram_tiles::written::ring::fast_track;
     let out: Vec<(u64, u64, bool)> =
-        c.seen.iter().filter(|(k, e)| e.hits >= hits && (e.first.elapsed() >= delay || ring(k.0, k.1))).map(|(k, e)| (k.0, k.1, e.wide)).collect();
+        c.seen.iter().filter(|(k, e)| e.hits >= e.need(hits) && (e.first.elapsed() >= delay || ring(k.0, k.1))).map(|(k, e)| (k.0, k.1, e.wide)).collect();
     for k in &out {
-        c.seen.remove(&(k.0, k.1));
+        let late = c.seen.remove(&(k.0, k.1)).is_some_and(|e| e.late);
+        cands_large::moved(late);
     }
     for (k, e) in c.seen.iter_mut().filter(|(_, e)| !e.said && e.hits < hits && e.first.elapsed() >= verdict::unripe_after()) {
         e.said = true;
         verdict::unripe(k.0, k.1, e.hits);
     }
     c.expire(hits, verdict::unripe_after());
+    c.settle_large(hits, verdict::unripe_after());
     out
 }

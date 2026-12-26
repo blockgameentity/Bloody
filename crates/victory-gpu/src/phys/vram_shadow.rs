@@ -72,6 +72,7 @@
 
 mod bans;
 mod cands;
+mod cands_large;
 mod budget;
 mod coherence;
 pub(crate) mod counters;

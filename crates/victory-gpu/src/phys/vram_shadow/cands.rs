@@ -36,7 +36,7 @@ use super::coherence::Cause;
 use super::{Cand, Cands};
 
 /// Candidates kept at once.
-const MAX: usize = 4096;
+pub(super) const MAX: usize = 4096;
 /// Ranges kept by [`Cands::went_home`]; a run has tens of large shadows.
 const MAX_HOME: usize = 256;
 
@@ -125,6 +125,9 @@ pub(super) fn went_home(start: u64, len: u64, cause: Cause) {
 impl Cands {
     /// Whether a sighting of `range` is taken.
     pub(super) fn takes(&self, range: (u64, u64)) -> bool {
+        if super::cands_large::is(range) {
+            return self.takes_large(range);
+        }
         let mut takes = self.takes_with(range, on());
         // Empty unless `=home`: a full table costs a turned-away sighting one more look.
         if !takes && self.home.contains(&range) {
@@ -154,7 +157,7 @@ impl Cands {
     }
 
     fn takes_with(&self, range: (u64, u64), on: bool) -> bool {
-        self.seen.len() <= MAX || on && self.seen.contains_key(&range)
+        self.seen.len().saturating_sub(self.large_counted()) <= MAX || on && self.seen.contains_key(&range)
     }
 
     /// Drops the candidates short of `hits` that were last written longer ago than `idle`.
@@ -181,6 +184,7 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     out.push(("vram_shadow.cands.obstructed".into(), OBSTRUCTED.load(Relaxed)));
     out.push(("vram_shadow.cands.home_kept".into(), HOME_KEPT.load(Relaxed)));
     out.push(("vram_shadow.cands.home_taken".into(), HOME_TAKEN.load(Relaxed)));
+    super::cands_large::counts(out);
 }
 
 #[cfg(test)]
@@ -189,7 +193,9 @@ mod tests {
 
     const R: (u64, u64) = (0x73_4e65_1550, 1_536_000);
 
+    /// The rules below are those of a table without room of its own for large ranges.
     fn full() -> Cands {
+        super::super::cands_large::TEST_OFF.with(|c| c.set(true));
         let mut c = Cands::default();
         for i in 0..=MAX as u64 {
             let mut e = Cand::new(false);
@@ -273,6 +279,7 @@ mod tests {
             super::super::publish(old_snap.with(plan, 9_999_001).unwrap());
         }
         let cfg = super::super::range_cfg();
+        super::super::cands_large::TEST_OFF.with(|c| c.set(true));
         TEST_ON.with(|c| c.set(true));
         crate::frame::test_advance();
         super::super::notes::test_clear_seen();
@@ -287,7 +294,7 @@ mod tests {
         super::super::notes::note_ranges_with(0, &[(start, len)], cfg, None);
         assert!(
             super::super::CANDS.lock().seen.contains_key(&(start, len)),
-            "default behavior is unchanged with CANDS_EXPIRE off"
+            "unchanged with both CANDS_EXPIRE and CANDS_LARGE off"
         );
     }
 
