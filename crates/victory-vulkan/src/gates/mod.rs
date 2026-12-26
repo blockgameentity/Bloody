@@ -57,6 +57,8 @@ mod g30_kernels;
 mod g30_load_spelling;
 mod g32_memory;
 mod g32_pipeline_routes;
+mod g33_draw_separators;
+mod g33_fixture;
 mod g8_clamp;
 mod g9_cache_probe;
 mod g10_direct;
@@ -252,6 +254,7 @@ impl Gate {
             .buffer_device_address_capture_replay(v12.buffer_device_address_capture_replay == vk::TRUE)
             .runtime_descriptor_array(v12.runtime_descriptor_array == vk::TRUE)
             .timeline_semaphore(v12.timeline_semaphore == vk::TRUE)
+            .draw_indirect_count(v12.draw_indirect_count == vk::TRUE)
             .descriptor_indexing(v12.descriptor_indexing == vk::TRUE);
         let mut e13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(v13.dynamic_rendering == vk::TRUE)
@@ -290,6 +293,11 @@ impl Gate {
         let mut binaries = vk::PhysicalDevicePipelineBinaryFeaturesKHR::default().pipeline_binaries(true);
         if want(vk::KHR_PIPELINE_BINARY_NAME) {
             link(&mut tail, &mut binaries);
+        }
+        // G33: a listed extension offers `meshShader`.
+        let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true);
+        if want(vk::EXT_MESH_SHADER_NAME) {
+            link(&mut tail, &mut mesh);
         }
         let priorities = [1.0_f32];
         let queues = [vk::DeviceQueueCreateInfo::default()
