@@ -219,6 +219,7 @@ const KEYED: &[&str] = &[
     "VICTORY_READFIRST_PURE",
     "VICTORY_FOLD_INT",
     "VICTORY_WAVE_REDUCE",
+    "VICTORY_WAVE_SCAN",
     // `0`: constant-shape cross-lane reads keep the generic shuffle (`emitter/lane_native.rs`).
     "VICTORY_LANE_NATIVE",
     // `0`: a lane read into an SGPR stays inside its lane guard (`emitter/scalar_uniform.rs`).

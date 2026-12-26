@@ -82,6 +82,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_READFIRST_PURE",
     "VICTORY_FOLD_INT",
     "VICTORY_WAVE_REDUCE",
+    "VICTORY_WAVE_SCAN",
     // `0`: constant-shape cross-lane reads keep the generic shuffle (`emitter/lane_native.rs`).
     "VICTORY_LANE_NATIVE",
     // `0`: an SGPR lane read stays guarded (`scalar_uniform.rs`); per-lane skips of whole-wave regions (`whole_wave.rs`).

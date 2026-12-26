@@ -53,7 +53,7 @@ pub(crate) fn enabled() -> bool {
     std::env::var_os("VICTORY_READ_LOAD_CSE").is_some_and(|v| v == "1")
 }
 
-/// Whether the native program asks for memory newer than its caches hold: an access with `glc` or `slc`, or an invalidation of
+/// Whether the native program asks for memory newer than its caches hold: an access with `glc`, `slc` or `dlc`, or an invalidation of
 /// the scalar data cache (`s_dcache_inv*`) or of a vector cache level (`*_gl0_inv`, `*_gl1_inv`). A repeated load may then be
 /// there to see another value. Not `s_dcache_wb` (it writes back) nor `s_icache_inv` (instructions).
 pub(super) fn wants_fresh(program: &Program) -> bool {
@@ -64,7 +64,7 @@ pub(super) fn wants_fresh(program: &Program) -> bool {
             Fields::Smem { cache, .. }
             | Fields::Buffer { cache, .. }
             | Fields::Image { cache, .. }
-            | Fields::Flat { cache, .. } => cache.glc || cache.slc,
+            | Fields::Flat { cache, .. } => cache.glc || cache.slc || cache.dlc,
             _ => false,
         };
         invalidates || past_caches
