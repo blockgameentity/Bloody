@@ -97,8 +97,10 @@ pub use compute::{
 pub use indirect::{MultiDraw, MultiDrawIndexed};
 pub(crate) use indirect_exact::{
     IndirectExactTracker, barriers_cover_indirect_read, count_widened_followups,
-    is_indirect_consumer, pass_has_indirect_consumer,
+    indirect_census_enabled,
 };
+#[cfg(test)]
+pub(crate) use indirect_exact::widened as indirect_widened;
 pub use indirect_exact::indirect_read_exact_enabled;
 pub use owned::{Ring, RingQueue};
 #[cfg(test)]

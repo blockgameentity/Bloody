@@ -34,6 +34,8 @@ mod hb;
 #[cfg(test)]
 mod hb_live;
 #[cfg(test)]
+mod tests_indirect;
+#[cfg(test)]
 mod tests_later;
 #[cfg(test)]
 mod tests;

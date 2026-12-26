@@ -2,6 +2,7 @@
 //! pending set and layout tracking, in the order the recorder calls them, into the happens-before
 //! checker's [`Issued`]. And the promise it is held to: what the title's own barriers order.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use ash::vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
@@ -34,6 +35,10 @@ pub struct Rules {
     pub in_pass: bool,
     pub entry: bool,
     pub null: bool,
+    /// `VICTORY_INDIRECT_READ_EXACT=1`.
+    pub exact: bool,
+    /// Indirect commands are clamped.
+    pub clamp: bool,
 }
 
 impl Rules {
@@ -47,6 +52,8 @@ impl Rules {
         in_pass: false,
         entry: false,
         null: false,
+        exact: false,
+        clamp: true,
     };
     /// The ledger and the clamp's rules.
     pub const LEDGER: Rules = Rules { ledger: true, join: true, once: true, ranges: true, share: true, ..Rules::OLD };
@@ -220,7 +227,13 @@ pub fn record_lists(lists: &[&[Command]], rules: Rules, lap: usize) -> Live {
 }
 
 fn record_in(commands: &[Command], rules: Rules, lap: usize, steps: Option<&[Step]>) -> Live {
-    let plan = plan_joined(commands, Barriers::Precise, &|p| crate::indirect_clamp::writes::of(p).any(), crate::indirect_clamp::Rules { join: rules.join, through_null: rules.null });
+    let plan = if rules.clamp {
+        plan_joined(commands, Barriers::Precise, &|p| crate::indirect_clamp::writes::of(p).any(), crate::indirect_clamp::Rules { join: rules.join, through_null: rules.null })
+    } else {
+        crate::indirect_clamp::Plan::default()
+    };
+    let redirected = |i: usize| plan.redirect(i).is_some();
+    let mut exact = crate::command::IndirectExactTracker::new(rules.exact);
     let mut clamp = Replay::with(&plan, rules.share, rules.once, rules.ranges);
     let starts = |i: usize| plan.batch_at(i).is_some();
     let on = |_: &Command, _: usize| true;
@@ -260,9 +273,11 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize, steps: Option<&[Ste
             r.copies(&mut run);
         }
         if let Command::Barrier(barriers) = command {
-            let Some(barriers) = super::kept(index, barriers, None, elide.as_ref()) else { continue };
-            clamp.note_barriers(&barriers);
             let in_pass = r.pass;
+            let titled = exact.title(commands, index, barriers, in_pass);
+            let elided = if matches!(titled, Cow::Owned(_)) { None } else { elide.as_ref() };
+            let Some(barriers) = super::kept(index, &titled, None, elided) else { continue };
+            clamp.note_barriers(&barriers);
             let may = !in_pass || rules.in_pass && later.is_some() && r.ledger.is_on() || !(drew && super::has_draw_after_in_pass(commands, index, on, starts));
             let narrowed = narrowed_full_cow(&barriers, &mut dirty, || last_cond.is_some_and(|l| l > index), &mut clamp, NarrowCtx {
                 commands,
@@ -275,6 +290,7 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize, steps: Option<&[Ste
                 ledger: &mut r.ledger,
                 later: later.as_ref(),
             });
+            exact.note_emitted_barriers(&narrowed);
             if in_pass {
                 if narrowed.iter().all(super::is_noop_barrier) {
                     continue;
@@ -327,7 +343,8 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize, steps: Option<&[Ste
                 let mut front = Vec::new();
                 for &at in &early {
                     let Command::Barrier(barriers) = &commands[at] else { continue };
-                    let Some(barriers) = super::kept(at, barriers, None, elide.as_ref()) else { continue };
+                    let titled = exact.title(commands, at, barriers, false);
+                    let Some(barriers) = super::kept(at, &titled, None, elide.as_ref()) else { continue };
                     clamp.note_barriers(&barriers);
                     let narrowed = narrowed_full_cow(&barriers, &mut dirty, || last_cond.is_some_and(|l| l > at), &mut clamp, NarrowCtx {
                         commands,
@@ -340,12 +357,16 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize, steps: Option<&[Ste
                         ledger: &mut r.ledger,
                         later: later.as_ref(),
                     });
+                    exact.note_emitted_barriers(&narrowed);
                     if !narrowed.is_empty() && front.is_empty() {
                         let close = super::empty_close_order(command);
                         r.ledger.issued(&close);
                         front.push(close);
                     }
                     narrowed.iter().for_each(|b| crate::stream_opt::coalesce_one(&mut front, *b));
+                }
+                if let Some(b) = exact.before_pass(commands, index, &early, false, &mut r.ledger) {
+                    crate::stream_opt::coalesce_one(&mut front, b);
                 }
                 r.opens(command, &front);
                 if let Some(at) = early_clamp {
@@ -363,16 +384,34 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize, steps: Option<&[Ste
                 dirty = dirty.union(WorkStages::GRAPHICS);
                 domains.note_stages(WorkStages::GRAPHICS);
             }
+            // (A clear that does not reopen its pass goes the way of a copy below.)
+            Command::ClearTarget { image, value, area, .. }
+                if !r.pass
+                    && reopen.is_some_and(|b| crate::stream_clear::begin_holds(b, *image, area.as_deref(), *value)) =>
+            {
+                let begin = reopen.take().expect("asked above");
+                let owed = exact.before_pass(commands, index, &[], false, &mut r.ledger);
+                r.push(owed.as_slice());
+                r.reopen(begin);
+                r.items.push(Item::Work(index));
+                drew = false;
+                dirty = dirty.union(WorkStages::GRAPHICS);
+                domains.note_stages(WorkStages::GRAPHICS);
+            }
             c if is_pure_state(c) => null.note(c),
             c if is_draw(c) || matches!(c, Command::BeginConditional { .. } | Command::EndConditional) => {
                 if !matches!(c, Command::EndConditional)
                     && !r.pass
                     && let Some(begin) = reopen.take()
                 {
+                    let owed = exact.before_pass(commands, index, &[], redirected(index), &mut r.ledger);
+                    r.push(owed.as_slice());
                     r.reopen(begin);
                 }
                 drew |= !matches!(c, Command::EndConditional);
                 if !r.pass {
+                    let owed = exact.before_work(c, redirected(index), &mut r.ledger);
+                    r.push(owed.as_slice());
                     r.flush();
                 }
                 if !null.drops(c) {
@@ -392,6 +431,8 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize, steps: Option<&[Ste
                     drew = false;
                     reopen = last_begin;
                 }
+                let owed = exact.before_work(c, redirected(index), &mut r.ledger);
+                r.push(owed.as_slice());
                 r.flush();
                 if !null.drops(c) {
                     r.items.push(Item::Work(index));
@@ -409,6 +450,7 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize, steps: Option<&[Ste
     r.close();
     r.push(&deferred);
     r.copies(&mut run);
+    r.push(exact.at_end().as_slice());
     r.flush();
     let (items, calls) = (r.items, r.calls);
     drop(clamp);

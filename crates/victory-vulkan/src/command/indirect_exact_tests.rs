@@ -4,11 +4,11 @@
 use ash::vk::{self, AccessFlags2 as A, Handle as _, PipelineStageFlags2 as S};
 
 use super::super::indirect_exact::{
-    IndirectExactTracker, WidenedFollowups, count_widened_followups, is_indirect_consumer,
-    needs_indirect_widening, pass_has_indirect_consumer,
+    IndirectExactTracker, WidenedFollowups, count_widened_followups, needs_indirect_widening,
 };
 use super::{Barrier, enhanced_memory_barrier_full};
 use crate::stream::{Command, Stream};
+use crate::title_barrier::ledger::Ledger;
 
 const SYNC_VERTEX: u32 = 0x8;
 const SYNC_COMPUTE: u32 = 0x80;
@@ -72,43 +72,44 @@ enum Event {
     EndPass,
 }
 
-/// Drives the exact `IndirectExactTracker` protocol used by `Stream::record_with`
-/// on a recorded command slice (no Vulkan device required).
+/// Hands `commands` to the [`IndirectExactTracker`] as `Stream::record_with` does and lists what is
+/// recorded, with every title barrier kept as it comes back. The rules that drop barriers and the
+/// pass that a clear reopens are in `title_barrier/tests_indirect.rs`.
 fn replay_exact(
     commands: &[Command],
     exact: bool,
     clamped: impl Fn(usize) -> bool,
 ) -> Vec<Event> {
     let mut tracker = IndirectExactTracker::new(exact);
+    let mut ledger = Ledger::new(false);
     let mut out = Vec::new();
     let mut pass_open = false;
     let mut reopen = false;
+    let push = |out: &mut Vec<Event>, barriers: &[Barrier]| {
+        out.extend(barriers.iter().map(|&b| {
+            let (ss, ds, sa, da) = scoped(Some(b));
+            Event::Barrier(ss, ds, sa, da)
+        }));
+    };
     for (idx, cmd) in commands.iter().enumerate() {
-        match cmd {
+        let tag = match cmd {
             Command::Barrier(barriers) => {
+                let titled = tracker.title(commands, idx, barriers, pass_open);
+                tracker.note_emitted_barriers(&titled);
                 if pass_open {
                     pass_open = false;
                     reopen = true;
                     out.push(Event::EndPass);
                 }
-                tracker.note_raw_barriers(barriers);
-                tracker.note_emitted_barriers(barriers);
-                for &b in barriers {
-                    let (ss, ds, sa, da) = scoped(Some(b));
-                    out.push(Event::Barrier(ss, ds, sa, da));
-                }
+                push(&mut out, &titled);
+                continue;
             }
             Command::BeginTarget { .. } => {
-                if tracker.is_pending()
-                    && pass_has_indirect_consumer(commands, idx + 1, &[])
-                    && let Some(b) = tracker.take_barrier(false)
-                {
-                    let (ss, ds, sa, da) = scoped(Some(b));
-                    out.push(Event::Barrier(ss, ds, sa, da));
-                }
+                push(&mut out, tracker.before_pass(commands, idx, &[], false, &mut ledger).as_slice());
                 pass_open = true;
                 reopen = false;
                 out.push(Event::BeginPass);
+                continue;
             }
             Command::EndRendering => {
                 if pass_open {
@@ -116,58 +117,32 @@ fn replay_exact(
                     out.push(Event::EndPass);
                 }
                 reopen = false;
+                continue;
             }
-            Command::Dispatch { .. } => out.push(Event::Work("dispatch")),
-            Command::DispatchIndirect { .. } => {
-                let is_clamped = clamped(idx);
-                if !is_clamped
-                    && !pass_open
-                    && let Some(b) = tracker.take_barrier(false)
-                {
-                    let (ss, ds, sa, da) = scoped(Some(b));
-                    out.push(Event::Barrier(ss, ds, sa, da));
-                }
-                out.push(Event::Work(if is_clamped { "dispatch_ind_clamped" } else { "dispatch_ind" }));
-            }
-            Command::Draw { .. } | Command::DrawIndirect { .. } | Command::BeginConditional { .. } => {
-                if !pass_open && reopen {
-                    if tracker.is_pending()
-                        && ((is_indirect_consumer(cmd) && !clamped(idx))
-                            || pass_has_indirect_consumer(commands, idx + 1, &[]))
-                        && let Some(b) = tracker.take_barrier(false)
-                    {
-                        let (ss, ds, sa, da) = scoped(Some(b));
-                        out.push(Event::Barrier(ss, ds, sa, da));
-                    }
-                    pass_open = true;
-                    reopen = false;
-                    out.push(Event::BeginPass);
-                } else if !pass_open
-                    && is_indirect_consumer(cmd)
-                    && !clamped(idx)
-                    && let Some(b) = tracker.take_barrier(false)
-                {
-                    let (ss, ds, sa, da) = scoped(Some(b));
-                    out.push(Event::Barrier(ss, ds, sa, da));
-                }
-                let tag = match cmd {
-                    Command::Draw { .. } => "draw",
-                    Command::DrawIndirect { .. } => "draw_ind",
-                    Command::BeginConditional { .. } => "cond",
-                    _ => unreachable!(),
-                };
-                out.push(Event::Work(tag));
-            }
-            _ => {}
+            Command::Dispatch { .. } => "dispatch",
+            Command::DispatchIndirect { .. } if clamped(idx) => "dispatch_ind_clamped",
+            Command::DispatchIndirect { .. } => "dispatch_ind",
+            Command::Draw { .. } => "draw",
+            Command::DrawIndirect { .. } => "draw_ind",
+            Command::BeginConditional { .. } => "cond",
+            _ => unreachable!("not used by these tests"),
+        };
+        let in_pass = !matches!(cmd, Command::Dispatch { .. } | Command::DispatchIndirect { .. });
+        if in_pass && !pass_open && reopen {
+            push(&mut out, tracker.before_pass(commands, idx, &[], clamped(idx), &mut ledger).as_slice());
+            pass_open = true;
+            reopen = false;
+            out.push(Event::BeginPass);
         }
+        if !pass_open {
+            push(&mut out, tracker.before_work(cmd, clamped(idx), &mut ledger).as_slice());
+        }
+        out.push(Event::Work(tag));
     }
     if pass_open {
         out.push(Event::EndPass);
     }
-    if let Some(b) = tracker.take_barrier(true) {
-        let (ss, ds, sa, da) = scoped(Some(b));
-        out.push(Event::Barrier(ss, ds, sa, da));
-    }
+    push(&mut out, tracker.at_end().as_slice());
     out
 }
 
@@ -271,8 +246,12 @@ fn clamped_dispatch_skips_injection_but_unclamped_draw_still_gets_it() {
     let b1 = enhanced_memory_barrier_full(&[[SYNC_COMPUTE, SYNC_COMPUTE, ACC_UAV, ACC_UAV]], true, false, true).0.unwrap();
     let cmds = [dispatch(), Command::Barrier(vec![b1]), dispatch_indirect()];
     let clamped_only = replay_exact(&cmds, true, |i| i == 2);
-    // Only the narrowed title barrier; clamp POST orders the ring copy.
-    assert_eq!(clamped_only.iter().filter(|e| matches!(e, Event::Barrier(..))).count(), 1);
+    // Nothing in front of the clamped dispatch (the clamp's own barriers order its record and the ring
+    // copy); the end of the stream still hands the write on, for the next command buffer.
+    assert_eq!(clamped_only.len(), 4);
+    assert!(matches!(clamped_only[1], Event::Barrier(_, ds, _, _) if !ds.contains(S::DRAW_INDIRECT)));
+    assert_eq!(clamped_only[2], Event::Work("dispatch_ind_clamped"));
+    assert!(matches!(clamped_only[3], Event::Barrier(_, S::DRAW_INDIRECT, _, A::INDIRECT_COMMAND_READ)));
 
     let mixed = [dispatch(), Command::Barrier(vec![b1]), dispatch_indirect(), begin_target(), draw_indirect(), Command::EndRendering];
     let events = replay_exact(&mixed, true, |i| i == 2);
@@ -310,10 +289,15 @@ fn reopen_after_in_pass_barrier_protects_later_draw_indirect() {
     let cmds = [begin_target(), draw(), Command::Barrier(vec![b1]), draw(), draw_indirect(), Command::EndRendering];
     let events = replay_exact(&cmds, true, |_| false);
     let second_begin = events.iter().rposition(|e| *e == Event::BeginPass).unwrap();
+    // The title's own barrier, widened again: nothing is added beside it.
     assert!(matches!(
         events[second_begin - 1],
-        Event::Barrier(_, ds, _, da) if ds == S::DRAW_INDIRECT && da == A::INDIRECT_COMMAND_READ
+        Event::Barrier(ss, ds, _, da)
+            if ss.contains(S::COMPUTE_SHADER)
+                && ds.contains(S::DRAW_INDIRECT)
+                && da.contains(A::INDIRECT_COMMAND_READ)
     ));
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::Barrier(..))).count(), 1);
 }
 
 #[test]

@@ -281,14 +281,19 @@ pub fn enhanced_memory_barrier(barriers: &[[u32; 4]]) -> Option<Barrier> {
 
 /// Like [`enhanced_memory_barrier`], also reporting whether the barrier lacked
 /// `D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT` (`0x200`) and was widened with
-/// `DRAW_INDIRECT | INDIRECT_COMMAND_READ`.
+/// `DRAW_INDIRECT | INDIRECT_COMMAND_READ` (only under `VICTORY_INDIRECT_READ_EXACT=census`, else `false`).
 pub fn enhanced_memory_barrier_info(barriers: &[[u32; 4]]) -> (Option<Barrier>, bool) {
-    enhanced_memory_barrier_full(
+    let (barrier, widened) = enhanced_memory_barrier_full(
         barriers,
         drop_r2r_enabled(),
         sync_none_enabled(),
         super::indirect_exact::indirect_read_exact_enabled(),
-    )
+    );
+    let counted = widened && super::indirect_exact::indirect_census_enabled();
+    if counted {
+        crate::barrier_ask::note_indirect_widened();
+    }
+    (barrier, counted)
 }
 
 /// Whether half-open read-to-read entries are kept from widening their siblings
@@ -450,21 +455,19 @@ fn enhanced_memory_barrier_full(
     // With `VICTORY_INDIRECT_READ_EXACT=1`, leave the widening out when the
     // title did not ask for `INDIRECT_ARGUMENT` (`0x200`); `Stream::record_with`
     // injects one consumer barrier before the next unclamped indirect consumer.
-    let want_widen = super::indirect_exact::needs_indirect_widening(
-        src_stage, dst_stage, src_access, dst_access,
-    );
     let mut widened_without_bit = false;
-    if dst_access.contains(A::INDIRECT_COMMAND_READ) {
-        dst_stage |= S::DRAW_INDIRECT;
-        dst_access |= A::INDIRECT_COMMAND_READ;
-    } else if want_widen {
-        if exact_indirect {
+    if dst_access.contains(A::INDIRECT_COMMAND_READ)
+        || super::indirect_exact::guards_indirect(src_stage, dst_stage, src_access)
+    {
+        let without_bit = super::indirect_exact::needs_indirect_widening(
+            src_stage, dst_stage, src_access, dst_access,
+        );
+        if without_bit && exact_indirect {
             crate::barrier_ask::note_indirect_exact_omitted();
         } else {
             dst_stage |= S::DRAW_INDIRECT;
             dst_access |= A::INDIRECT_COMMAND_READ;
-            widened_without_bit = true;
-            crate::barrier_ask::note_indirect_widened();
+            widened_without_bit = without_bit;
         }
     }
     (

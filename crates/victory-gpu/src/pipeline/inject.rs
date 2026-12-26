@@ -21,7 +21,7 @@ fn opens_pass(command: &Command) -> bool {
 ///
 /// The commands are moved into the result, not cloned: the stream is the
 /// list's own recording, handed over for submission.
-pub(crate) fn passes(stream: Stream, draw: &Draw, nulls: &[std::sync::Arc<State>]) -> Stream {
+pub(crate) fn passes(mut stream: Stream, draw: &Draw, nulls: &[std::sync::Arc<State>]) -> Stream {
     crate::probe!("inject_passes");
     if draw.bind.is_none() {
         return stream;
@@ -60,7 +60,7 @@ pub(crate) fn passes(stream: Stream, draw: &Draw, nulls: &[std::sync::Arc<State>
     let mut last_graphics_sets_idx: Option<usize> = None;
     let mut current_opening_idx: Option<usize> = None;
     let graphics_point = victory_vulkan::stream::handles::graphics();
-    let widened_indirect = stream.widened_indirect_ordinals().to_vec();
+    let widened_indirect = stream.take_widened_indirect_ordinals();
     let commands = stream.into_commands();
     // Up to sixteen commands follow each opening: bind, sets, the dynamic block, vertex, index.
     let mut with = Vec::with_capacity(commands.len() + openings * 16);

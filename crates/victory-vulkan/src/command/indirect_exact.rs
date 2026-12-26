@@ -6,30 +6,66 @@
 //! consumer (or before opening the render pass that holds it, or at end of
 //! stream so command buffers split across submissions stay ordered).
 //!
-//! Also holds the pure follow-up counter for the default (widened) path.
+//! [`IndirectExactTracker`] takes every decision; `Stream::record_with` only hands over what it returns:
+//! [`title`](IndirectExactTracker::title) at a title barrier, [`before_pass`](IndirectExactTracker::before_pass)
+//! where a pass is opened or reopened, [`before_work`](IndirectExactTracker::before_work) at an indirect command
+//! outside a pass, [`at_end`](IndirectExactTracker::at_end) at the end of the stream.
+//!
+//! `VICTORY_INDIRECT_READ_EXACT=census` records as with the switch off and counts what follows each
+//! widened barrier (`barrier_ask_indirect_widened*`). Off, nothing is counted.
+
+use std::borrow::Cow;
 
 use ash::vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
 
 use super::Barrier;
 use crate::frame_graph::stages::{expand_access, expand_stages};
 use crate::stream::Command;
+use crate::title_barrier::ledger::Ledger;
 
-/// Whether `VICTORY_INDIRECT_READ_EXACT=1` is enabled (off by default, runtime).
+const OFF: u8 = 1;
+const EXACT: u8 = 2;
+const CENSUS: u8 = 3;
+
+/// What `VICTORY_INDIRECT_READ_EXACT` asks for, read once.
 #[inline]
-pub fn indirect_read_exact_enabled() -> bool {
-    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    match ON.load(std::sync::atomic::Ordering::Relaxed) {
-        2 => true,
-        1 => false,
-        _ => init_indirect_read_exact(&ON),
+fn mode() -> u8 {
+    static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => init_mode(&MODE),
+        m => m,
     }
 }
 
 #[cold]
-fn init_indirect_read_exact(slot: &std::sync::atomic::AtomicU8) -> bool {
-    let on = std::env::var("VICTORY_INDIRECT_READ_EXACT").is_ok_and(|v| v.trim() == "1");
-    slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-    on
+fn init_mode(slot: &std::sync::atomic::AtomicU8) -> u8 {
+    let mode = match std::env::var("VICTORY_INDIRECT_READ_EXACT").as_deref().map(str::trim) {
+        Ok("1") => EXACT,
+        Ok("census") => CENSUS,
+        _ => OFF,
+    };
+    slot.store(mode, std::sync::atomic::Ordering::Relaxed);
+    mode
+}
+
+/// Whether `VICTORY_INDIRECT_READ_EXACT=1` is enabled (off by default, runtime).
+#[inline]
+pub fn indirect_read_exact_enabled() -> bool {
+    mode() == EXACT
+}
+
+/// Whether widened barriers and what follows them are counted (`=census`).
+#[inline]
+pub(crate) fn indirect_census_enabled() -> bool {
+    mode() == CENSUS
+}
+
+/// Whether a write barrier with these scopes must also reach indirect command fetch.
+#[inline]
+pub(crate) fn guards_indirect(src_stage: S, dst_stage: S, src_access: A) -> bool {
+    !src_access.is_empty()
+        && (dst_stage.intersects(S::COMPUTE_SHADER | S::ALL_GRAPHICS | S::VERTEX_SHADER)
+            || src_stage.intersects(S::COMPUTE_SHADER))
 }
 
 /// True when a scoped memory barrier carries writes that the legacy widening
@@ -44,10 +80,28 @@ pub(crate) fn needs_indirect_widening(
 ) -> bool {
     let already_indirect = dst_access.contains(A::INDIRECT_COMMAND_READ)
         || (dst_stage.contains(S::DRAW_INDIRECT) && dst_access.contains(A::MEMORY_READ));
-    !src_access.is_empty()
-        && (dst_stage.intersects(S::COMPUTE_SHADER | S::ALL_GRAPHICS | S::VERTEX_SHADER)
-            || src_stage.intersects(S::COMPUTE_SHADER))
-        && !already_indirect
+    guards_indirect(src_stage, dst_stage, src_access) && !already_indirect
+}
+
+/// Whether the widening was left out of `b`.
+fn is_omitted(b: &Barrier) -> bool {
+    matches!(*b, Barrier::MemoryScoped { src_stage, dst_stage, src_access, dst_access }
+        if needs_indirect_widening(src_stage, dst_stage, src_access, dst_access))
+}
+
+/// `b` as it is recorded with the switch off.
+pub(crate) fn widened(b: Barrier) -> Barrier {
+    match b {
+        Barrier::MemoryScoped { src_stage, dst_stage, src_access, dst_access } if is_omitted(&b) => {
+            Barrier::MemoryScoped {
+                src_stage,
+                dst_stage: dst_stage | S::DRAW_INDIRECT,
+                src_access,
+                dst_access: dst_access | A::INDIRECT_COMMAND_READ,
+            }
+        }
+        b => b,
+    }
 }
 
 /// True for indirect draw and dispatch commands (used for follow-up counters).
@@ -75,7 +129,7 @@ pub(crate) fn is_indirect_consumer(command: &Command) -> bool {
 /// True when `commands[start..]` contains an indirect consumer before the
 /// current pass ends (`EndRendering`, `BeginTarget`, `BeginRendering`).
 /// Indices in `skip_early` (already hoisted barriers) are ignored.
-pub(crate) fn pass_has_indirect_consumer(
+fn pass_has_indirect_consumer(
     commands: &[Command],
     start: usize,
     skip_early: &[usize],
@@ -150,15 +204,88 @@ impl IndirectExactTracker {
         self.enabled && !self.src_stage.is_empty()
     }
 
+    /// Title barrier command `index`, before any rule may drop it: what to record of it.
+    ///
+    /// Outside a title pass (`in_title_pass` false) an omitted widening is owed to the next consumer. In
+    /// one that is open and goes on to an indirect consumer nothing could be put in front of that
+    /// consumer once the barrier is dropped, so there the widened barrier comes back (`Cow::Owned`). The
+    /// elision plan was made without the widening and must not judge it; the ledger may, and drops it
+    /// only when the indirect read is ordered already. Nothing older can be owed at that point:
+    /// [`Self::before_pass`] of the open pass saw the same consumer.
+    pub(crate) fn title<'a>(
+        &mut self,
+        commands: &[Command],
+        index: usize,
+        barriers: &'a [Barrier],
+        in_title_pass: bool,
+    ) -> Cow<'a, [Barrier]> {
+        if !self.enabled {
+            return Cow::Borrowed(barriers);
+        }
+        if in_title_pass
+            && barriers.iter().any(is_omitted)
+            && pass_has_indirect_consumer(commands, index + 1, &[])
+        {
+            return Cow::Owned(barriers.iter().copied().map(widened).collect());
+        }
+        self.note_raw_barriers(barriers);
+        Cow::Borrowed(barriers)
+    }
+
+    /// The barrier to record before the pass that command `index` opens or reopens. `skip_early`:
+    /// barrier commands moved in front of it. `redirected`: `index` reads a clamped copy.
+    pub(crate) fn before_pass(
+        &mut self,
+        commands: &[Command],
+        index: usize,
+        skip_early: &[usize],
+        redirected: bool,
+        ledger: &mut Ledger,
+    ) -> Option<Barrier> {
+        if !self.is_pending()
+            || !(is_indirect_consumer(&commands[index]) && !redirected
+                || pass_has_indirect_consumer(commands, index + 1, skip_early))
+        {
+            return None;
+        }
+        self.take_for(ledger)
+    }
+
+    /// The barrier to record before `command`, which runs outside any pass.
+    pub(crate) fn before_work(
+        &mut self,
+        command: &Command,
+        redirected: bool,
+        ledger: &mut Ledger,
+    ) -> Option<Barrier> {
+        if !self.is_pending() || redirected || !is_indirect_consumer(command) {
+            return None;
+        }
+        self.take_for(ledger)
+    }
+
+    /// The barrier to record behind the last command: a consumer may be in the next command buffer.
+    pub(crate) fn at_end(&mut self) -> Option<Barrier> {
+        self.take_barrier(true)
+    }
+
+    /// [`Self::take_barrier`], told to the ledger: a title barrier in the pass then need not end it for
+    /// what this one ordered.
+    fn take_for(&mut self, ledger: &mut Ledger) -> Option<Barrier> {
+        let b = self.take_barrier(false)?;
+        ledger.issued(&b);
+        Some(b)
+    }
+
     /// Records any write barriers whose `DRAW_INDIRECT` widening was left out
     /// (called before `kept`/`narrow` so elision never hides an omitted write).
-    pub(crate) fn note_raw_barriers(&mut self, barriers: &[Barrier]) {
+    fn note_raw_barriers(&mut self, barriers: &[Barrier]) {
         if !self.enabled {
             return;
         }
         for &b in barriers {
-            if let Barrier::MemoryScoped { src_stage, dst_stage, src_access, dst_access } = b
-                && needs_indirect_widening(src_stage, dst_stage, src_access, dst_access)
+            if let Barrier::MemoryScoped { src_stage, src_access, .. } = b
+                && is_omitted(&b)
             {
                 self.src_stage |= src_stage;
                 self.src_access |= src_access;
@@ -179,7 +306,7 @@ impl IndirectExactTracker {
 
     /// Consumes the pending `(src_stage, src_access) -> (DRAW_INDIRECT,
     /// INDIRECT_COMMAND_READ)` barrier if one is owed, counting it in `barrier_ask`.
-    pub(crate) fn take_barrier(&mut self, end_of_stream: bool) -> Option<Barrier> {
+    fn take_barrier(&mut self, end_of_stream: bool) -> Option<Barrier> {
         if !self.is_pending() {
             return None;
         }

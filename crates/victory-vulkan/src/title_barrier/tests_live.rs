@@ -156,7 +156,7 @@ fn target(res: u64) -> Access {
 }
 
 /// One list; shorter ones when a submission has several.
-fn random(rng: &mut Rng, lists: u64) -> Title {
+pub fn random(rng: &mut Rng, lists: u64) -> Title {
     let mut t = Title::default();
     let stages = [
         S::COMPUTE_SHADER,
