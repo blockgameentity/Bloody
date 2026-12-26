@@ -531,6 +531,10 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   `--frame-dump` writes every job of the frame with its buffers and images (`frame-jobs.txt`). `docs/status/overlap-bound-2026-12-25.md`.
 - **Timestamped runs before w302 carry ~1.5 ms a frame of GPU gaps that were the measurement** (8,192 queries cleared per command buffer, gate G28); fixed: gaps inside a submission 9.2 -> 2.0 us.
 - **A barrier syncs only the depth/stencil planes it names** (`VICTORY_TWIN_PLANES`, default on, runtime; `=0` = both). Check: `a barrier names a depth resource ... range=`.
+- **The submission's searches no longer walk every command (2026-12-26, both default on, `=0` = old; runtime, no warm, same results, CPU-proved only, never loaded).** `VICTORY_STREAM_INDEX`: a stream notes while it is
+  recorded where its image commands and indirect calls lie (`victory-vulkan/src/stream/index.rs`); the stencil twin, the shadow arguments, the read-back copies and the pass count look only there. A new search over a stream's
+  commands should use it, and a new `Command` about images or indirect arguments must be added to `index::class`. `VICTORY_STUCK_LATER`: what a submission holds is counted only if a stuck GPU is reported, not under the submit
+  lock each time. Read `stencil_lazy.walk_us` (0.31 ms a world frame in w379) and `exec_phase.*`. Bench: `walk_cost` tests, `--release --run-ignored all`.
 - **`VICTORY_STENCIL_LAZY` (default on since 2026-12-26, `=0` = old; runtime, no warm; w373b, w379: ~2 copies a frame left out, no demand, pictures right, clamps and barriers 1.74 -> 1.48 ms):** stencil views of the lighting mask show its `R8_UINT` twin, and the
   real plane is filled only before a draw that may test it, a copy or a partial clear (`target/twin_stencil.rs`; ~0.5 ms a frame to save). Expect
   `stencil_lazy.left_out` ~2 a frame and `views_served` > 0; `kept.*`, `demand.*`, `back` near 0. Off with async compute, the isolator, `VICTORY_DISPATCH_REOPEN=0`
