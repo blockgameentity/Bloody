@@ -161,7 +161,7 @@ impl Mirror {
         // one `VICTORY_PTR_CHECK`'s table must hold (`crate::sanitize`).
         if let Err(e) = crate::guard_form::admit(placement.device_address, placement.size, false) {
             // SAFETY: made above on this device and not handed out.
-            unsafe { heap.destroy(device.device()) };
+            unsafe { heap.destroy(device) };
             return Err(e);
         }
         crate::sanitize::imported(placement.device_address, placement.size);
