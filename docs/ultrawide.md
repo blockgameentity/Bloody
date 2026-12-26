@@ -4,7 +4,7 @@
 size. Off by default: unset, empty, `0` or `off` changes nothing in the title. It is the only variable to
 set, and `victory_core::output` is its only parser (`OFF` counts too; taller than wide or wider than 4:1 is
 refused). Ported from [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) (MIT) at 9f5c60f.
-**Not yet run or compiled when this was written (2026-12-26).**
+**Run once (w325, 2026-12-26): the 3D world is right. Menus, map and movies were not looked at.**
 
     scripts/load --warm uw1-3440 VICTORY_OUTPUT=3440x1440 -- --dump-at 60,90
 
@@ -40,6 +40,31 @@ refused). Ported from [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) (M
   | `4a24418` | distance at which a box fits the view | kept: 16:9 stands farther back, so the box always fits; the real ratio moves the camera closer than on the console |
 - **Protection:** a patched page gets its own section's protection back (constants were left executable on
   Linux); a page that does not take it ends the run.
-- **Known imperfect, as upstream says:** some title cards and the intro cutscene are stretched.
+- **Known imperfect, as upstream says:** some title cards and the intro cutscene are stretched. Not patched
+  (2026-12-26): the disassembly names the code that can stretch, not which of it draws them. Read, not run:
+
+  | what draws | how it scales | |
+  |---|---|---|
+  | movie widget with byte `+0x90` bit 0 set (`2349780`, draws at `2349b09`) | four constant corners (0,0)..(1,1) under a viewport of its own; no aspect, and the widget's rect is not used | stretches a 16:9 movie on any wider target |
+  | movie widget without it (`2349bd0`, `2349d80`) | the widget's own rect, `+0x1c` x, y, width, height | as even as the layout that made the rect |
+  | movie queue (`3a1bbf0`, entries at `91875a0`) | corners of the entry | nothing found that writes a corner or a movie into an entry: looks unused in this build |
+  | `db6510` | the same constant corners, for every open movie | purpose not known: may be a movie's own texture, which must not get bars |
+  | UI canvas (`7bd520`) | mode 1 stretches each axis, 2 fits, 3 covers, 0 leaves alone | `CANVAS_FIT` evens out mode 1 for a design of exactly 3840x2160; another size is still stretched |
+
+  Bars on the first row would also need something black behind them, which the code does not show. The run
+  that settles it (movies on; every movie a load opened so far was 16:9, 3840x2160 or 2560x1440):
+
+      scripts/load uw-movie VICTORY_OUTPUT=3440x1440 -- --no-skip-movie --dump-at 5,10,15,20,25,30,35,40,45,50,60,70,80 \
+        --break '0x2349780:50,0x2349bd0:50:[rcx+0x24],0xdb667d:20,0x12a5051:3000:[r9],0x12a5056:3000:[r14]'
+
+  In `run-*.log.probes`: a hit on `2349780` = the full-screen path; `2349bd0` prints the rect's width and
+  height; `12a5051` a canvas's design size and `12a5056` its x and y scale (two floats), unequal = a
+  stretched canvas. Look at the pictures nearest each `Bink movie width=` line and the chapter card. With
+  movies skipped those lines came 4, 14, 31, 45 and 69 s after the first present (w325).
+- **Safe zone: uses the real width** (from the code). The safe-zone box (`5c61a0`) asks the screen for its size,
+  whose getters (`4f21f10`, `4f21f00`) read the UI's size, 5160x2160 here. Its inset is `size * (1 - fraction) / 2`
+  an axis, the fraction the setting's or 1.0 x 0.95 when there is none, and it scales its children by
+  `min(width / 3840, height / 2160)`, 1 here. So left and right anchors sit at the wide picture's edges, not at a
+  16:9 box's. Only UI inside such a box follows it; which HUD parts are is authored data, not read.
 - **Not tried:** together with `VICTORY_DLSS`. If the larger heap cannot be made, the title does not stop
   there (its own trap is patched out in `victory-game`): expect missing targets rather than a clear message.
